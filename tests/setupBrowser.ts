@@ -21,6 +21,7 @@ import type { GenerationParityReading, PassCase } from './setup.js'
 import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkestrel/test'
 import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
 import {
+	Backbone,
 	buildHeadGGUF,
 	chooseDevice,
 	computeMemoryLayout,
@@ -28,15 +29,20 @@ import {
 	computeTopK,
 	computeWeightLayout,
 	createBackbone,
+	createBatchScheduler,
 	createHead,
 	createHTTPSource,
 	createKernelBackward,
 	createLearnJudge,
 	createLearnProvider,
+	createSampler,
 	createSerialExecutor,
 	createThreadExecutor,
+	createTokenizer,
+	digestBytes,
 	isLearnError,
 	KernelForward,
+	LLAMA_TENSORS,
 	LOAD_PIECES,
 	MEMORY_PAGE,
 	MemorySource,
@@ -75,6 +81,7 @@ import {
 	buildSeededProbeHeads,
 	buildTinyBase,
 	buildTinyHybridBase,
+	collectGeneration,
 	computeMultiplyDepth,
 	computeNormRelative,
 	computePassGamma,
@@ -2006,6 +2013,170 @@ export async function readPageStep4Backward(
 		}
 	} finally {
 		await backward.destroy()
+		device.destroy()
+	}
+}
+
+/** Carries one Step 4 Chromium WebGPU `BatchScheduler` `B=8` concurrent decode benchmark input. */
+export interface PageStep4WebGpuBatchInput {
+	readonly url: string
+	readonly limit: number
+	readonly slots: number
+	readonly tokensPerSlot: number
+	readonly rounds: number
+	readonly prompts: ReadonlyArray<ReadonlyArray<readonly number[]>>
+}
+
+/** Holds one Step 4 Chromium WebGPU `BatchScheduler` `B=8` concurrent decode benchmark reading. */
+export interface PageStep4WebGpuBatchReading {
+	readonly adapter?: PageAdapter
+	readonly features: ShaderFeatures
+	readonly slots: number
+	readonly tokensPerSlot: number
+	readonly isolatedRates: readonly number[]
+	readonly batchRates: readonly number[]
+	readonly prefixHits: number
+	readonly tokensMatch: boolean
+	readonly maxBufferBytes: number
+	readonly limitsBuffer: number
+}
+
+/**
+ * Measures `BatchScheduler` `B=8` concurrent WebGPU decode throughput against isolated sequential
+ * `Backbone` (`M=1`) on a real model served by range in Chromium, verifying prefix hits and exact
+ * greedy token parity.
+ *
+ * @param input - Served model URL, context limit, slot count, tokens per slot, rounds, and per-round prompt lists
+ * @returns Isolated and batched token rates, prefix hit count, greedy parity, and GPU buffer ceiling
+ */
+export async function readPageStep4WebGpuBatch(
+	input: PageStep4WebGpuBatchInput,
+): Promise<PageStep4WebGpuBatchReading> {
+	const adapterInfo = await readPageAdapter()
+	const source = await createHTTPSource(input.url)
+	const { size } = source
+	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
+	const bytes = new Uint8Array(size)
+	for (const [offset, length] of computePieces(0, size, piece)) {
+		bytes.set(await source.read(offset, length), offset)
+	}
+	const header = readGGUFHeader(bytes)
+	const architecture = readArchitecture(header.metadata)
+	const tokenizer = createTokenizer(header.metadata)
+	const digest = await digestBytes(bytes)
+	const weights = computeWeightLayout(architecture, input.limit, header.tensors)
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	writeWeights(memory, bytes, header, weights)
+	const context: ExecutorContext = { memory, strict: false, architecture, limit: input.limit }
+	const adapter = requireValue(
+		await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+		'a WebGPU adapter',
+	)
+	const requiredFeatures = resolveRequiredFeatures(adapter, undefined)
+	const device = await adapter.requestDevice({
+		requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), undefined),
+		...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
+	})
+	const features = readShaderFeatures(device, false)
+	const limitsBuffer = device.limits.maxBufferSize
+	const record = recordDevice(device)
+	const forward = new GraphicsForward(device, { context, weights })
+	await forward.warmup()
+	const executor = createSerialExecutor()
+	await executor.start(context)
+	const isolated = new Backbone({
+		context,
+		weights,
+		executor,
+		digest,
+		tokenizer,
+		tied: !header.tensors.some((tensor) => tensor.name === LLAMA_TENSORS['lm_head.weight']),
+		forward,
+	})
+	const scheduler = createBatchScheduler({
+		forward,
+		tokenizer,
+		architecture,
+		digest,
+		limit: input.limit,
+		slots: input.slots,
+		block: 16,
+		chunk: 64,
+		cache: 'F32',
+		prefixes: 4,
+	})
+	try {
+		const seedPrefix = input.prompts[0]?.[0]?.slice(0, 16)
+		if (seedPrefix !== undefined && seedPrefix.length === 16) {
+			await scheduler.predict(seedPrefix)
+		}
+		const isolatedRates: number[] = []
+		const batchRates: number[] = []
+		const parity = { equal: true }
+		for (const round of Array.from({ length: input.rounds + 1 }, (_, index) => index)) {
+			const prompts = input.prompts[round] ?? input.prompts[0] ?? []
+			const isoOutputs: Array<readonly number[]> = []
+			const isoStart = performance.now()
+			for (const prompt of prompts) {
+				await isolated.embed([prompt[0] === 1 ? 2 : 1], 1)
+				const [tokens] = await collectGeneration(
+					isolated.generate(prompt, {
+						limit: input.tokensPerSlot,
+						sampler: createSampler({ temperature: 0 }),
+					}),
+				)
+				isoOutputs.push(tokens)
+			}
+			const isoElapsed = performance.now() - isoStart
+			const isoTotal = isoOutputs.reduce((sum, tokens) => sum + tokens.length, 0)
+			const isoRate = (1000 * isoTotal) / isoElapsed
+
+			const batchStart = performance.now()
+			const batchResults = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: input.tokensPerSlot,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			const batchElapsed = performance.now() - batchStart
+			const batchOutputs = batchResults.map(([tokens]) => tokens)
+			const batchTotal = batchOutputs.reduce((sum, tokens) => sum + tokens.length, 0)
+			const batchRate = (1000 * batchTotal) / batchElapsed
+
+			for (const [index, tokens] of batchOutputs.entries()) {
+				const expected = isoOutputs[index] ?? []
+				if (tokens.join(',') !== expected.join(',')) parity.equal = false
+			}
+			if (round > 0) {
+				isolatedRates.push(isoRate)
+				batchRates.push(batchRate)
+			}
+		}
+		const maxBufferBytes = record.buffers.calls.reduce(
+			(largest, [buffer]) => Math.max(largest, buffer.size),
+			0,
+		)
+		return {
+			...(adapterInfo === undefined ? {} : { adapter: adapterInfo }),
+			features,
+			slots: input.slots,
+			tokensPerSlot: input.tokensPerSlot,
+			isolatedRates,
+			batchRates,
+			prefixHits: scheduler.stats().hits,
+			tokensMatch: parity.equal,
+			maxBufferBytes,
+			limitsBuffer,
+		}
+	} finally {
+		await scheduler.destroy()
+		await isolated.destroy()
+		await executor.destroy()
 		device.destroy()
 	}
 }

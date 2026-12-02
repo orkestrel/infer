@@ -7288,7 +7288,7 @@ export function emitRecur(): readonly number[] {
  * ```
  */
 /**
- * Emits a 4x8 / 4x4 register-blocked `F32` or `BF16` matrix multiply for fast mode (`strict === false`).
+ * Emits a 2x4 register-blocked `F32` or `BF16` matrix multiply for fast mode (`strict === false`).
  *
  * @param bfloat - If `true`, loads `BF16` weights and widens them; if `false`, loads `F32` weights
  * @returns The length-prefixed WebAssembly function body
@@ -7299,6 +7299,8 @@ export function emitRecur(): readonly number[] {
  * ```
  */
 export function emitFastMultiply(bfloat: boolean): readonly number[] {
+	// Uses 2x4 register tiling (8 accumulators) to stay within x86-64's 16 XMM registers without
+	// the register spills measured with 4x8 tiling on BF16.
 	const op = WASM_OPCODES
 	const simd = WASM_SIMD
 	const weights = 0
@@ -9649,6 +9651,9 @@ export function buildKernel(
 				? emitBlockMultiply(GGUF_BLOCKS.Q5_0, computeActivationBytes('Q5_0', 32), emitQ5_0Block)
 				: emitFastBlockMultiply('Q5_0', relaxedDot),
 		],
+		// WebAssembly Relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` multiplies signed `i8`
+		// activations by unsigned 7-bit (`0..127`) weights, so unsigned-code `Q5_0`/`Q4_K`/`Q6_K`
+		// use `relaxedDot` while signed `i8` (`-128..127`) `Q8_0` weights keep `i32x4.dot_i16x8_s`.
 		[
 			'multiplyQ8_0',
 			0,

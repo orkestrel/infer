@@ -2,6 +2,7 @@ import type {
 	AdapterOptions,
 	AdapterTarget,
 	Architecture,
+	CacheFormat,
 	CacheState,
 	DeltaState,
 	DeviceLimits,
@@ -10,6 +11,7 @@ import type {
 	LearnErrorCode,
 	LearnErrorContext,
 	PrefillResult,
+	RotaryPosition,
 	RoundResult,
 	ScoreResult,
 	SectionOptions,
@@ -141,6 +143,24 @@ export interface GraphicsWorkerSetup {
 }
 
 /**
+ * Carries one worker-hosted `batch` iteration's transferred logits, packed newly appended attention
+ * KV page row bytes, and updated hybrid delta states back to `WorkerForward`.
+ *
+ * @example
+ * ```ts
+ * const result: GraphicsWorkerBatchResult = { logits: [], kv: [], deltas: [] }
+ * ```
+ */
+export interface GraphicsWorkerBatchResult {
+	/** Holds fresh `[vocabulary]` logits for each readout span, in span order. */
+	readonly logits: ReadonlyArray<Float32Array<ArrayBuffer>>
+	/** Holds packed newly appended KV row bytes per span (empty when no attention block exists). */
+	readonly kv: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds updated delta window and matrix slices per span (`undefined` for non-hybrid spans). */
+	readonly deltas: ReadonlyArray<DeltaState | undefined>
+}
+
+/**
  * Names every result payload a `GraphicsWorker` sends back to `WorkerForward` with zero-copy
  * `Transferable` buffers.
  *
@@ -156,6 +176,7 @@ export type GraphicsWorkerValue =
 	| PrefillResult
 	| CacheState
 	| ScoreResult
+	| GraphicsWorkerBatchResult
 
 /**
  * Carries one serialized learn error crossing the `GraphicsWorker` boundary.
@@ -261,6 +282,26 @@ export type GraphicsWorkerRequest =
 			readonly command: 'prefixes'
 			readonly tokens: Uint32Array<ArrayBuffer>
 			readonly depth: number
+	  }
+	| {
+			readonly id: number
+			readonly command: 'batch'
+			readonly spans: ReadonlyArray<{
+				readonly entries: readonly SequenceEntry[]
+				readonly past: number
+				readonly positions: readonly RotaryPosition[]
+				readonly pages: ReadonlyArray<{
+					readonly id: number
+					readonly format: CacheFormat
+					readonly block: number
+					readonly stride: number
+					readonly byteLength: number
+					readonly buffer?: ArrayBuffer
+				}>
+				readonly deltaId?: number
+				readonly delta?: DeltaState
+				readonly readout: boolean
+			}>
 	  }
 	| {
 			readonly id: number

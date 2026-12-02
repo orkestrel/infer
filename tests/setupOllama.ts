@@ -27,6 +27,7 @@ import type {
 	PageSpeedRow,
 	PageStep4BackwardReading,
 	PageStep4GraphicsReading,
+	PageStep4WebGpuBatchReading,
 } from './setupBrowser.js'
 import type { RegistryFile } from './setupServer.js'
 import type {
@@ -37,7 +38,17 @@ import type {
 } from '../studies/generation/index.js'
 import { Browser } from '@orkestrel/browser/server'
 import { decodeBase64 } from '@orkestrel/codec'
-import { isArray, isBoolean, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import {
+	admitValue,
+	createContract,
+	isArray,
+	isBoolean,
+	isNumber,
+	isRecord,
+	isString,
+	parseJSON,
+	schemaToShape,
+} from '@orkestrel/contract'
 import { requireValue } from '@orkestrel/test'
 import { mkdirSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -55,6 +66,7 @@ import {
 	buildHeadGGUF,
 	buildImageSequence,
 	compileKernel,
+	compileSchemaGrammar,
 	countSequenceRows,
 	createBackbone,
 	createBatchScheduler,
@@ -64,11 +76,15 @@ import {
 	createKernelBackward,
 	createKernelForward,
 	createLearnJudge,
+	createLearnProvider,
+	createQwen35Format,
 	createSharedWeights,
 	createThreadExecutor,
 	decodeImage,
 	MemorySource,
 	prepareImage,
+	SchemaMask,
+	UTF8_ENCODER,
 } from '@src/core'
 import { createFileSource, createNodeThreadHost, createRangeHandler } from '@src/server'
 import { StudyGenerationDaemon } from '../studies/generation/daemons/StudyGenerationDaemon.js'
@@ -121,6 +137,7 @@ export const HARNESS_PAGE_ARMS: readonly string[] = Object.freeze([
 	'readPageGeneration',
 	'readPageStep4Graphics',
 	'readPageStep4Backward',
+	'readPageStep4WebGpuBatch',
 ])
 
 /** Holds the directory, under the workspace's `tmp/`, where the harness writes its readings and Vite its cache. */
@@ -2267,16 +2284,18 @@ export interface Step4SmolCpuSpeed {
 	readonly digest: string
 	readonly workers: number
 	readonly reading: SpeedReading
+	readonly decodeCalibration: Spread
 	readonly busy: number
 	readonly free: number
 }
 
 /**
  * Measures SmolLM2-135M `q8_0` CPU `M=1` decode rate and 1,024-token prefill latency on default
- * physical-core `NodeThreadHost` workers in fast mode.
+ * physical-core `NodeThreadHost` workers in fast mode, paired with an identical-side calibration
+ * pass.
  *
  * @param runs - The timed runs after warmup
- * @returns The measured decode rate, 1,024-token prefill latency, worker count, and host load
+ * @returns The measured decode rate, calibration spread, 1,024-token prefill latency, worker count, and host load
  */
 export async function readStep4SmolCpuSpeed(runs: number): Promise<Step4SmolCpuSpeed> {
 	const model = requireValue(
@@ -2293,15 +2312,19 @@ export async function readStep4SmolCpuSpeed(runs: number): Promise<Step4SmolCpuS
 		limit: SPEED_PREFILL,
 	})
 	try {
-		const reading = await readGenerationSpeed(backbone, {
-			...buildSpeedShape(backbone.tokenizer, card.readme),
-			runs,
-		})
+		const shape = buildSpeedShape(backbone.tokenizer, card.readme)
+		const reading = await readGenerationSpeed(backbone, { ...shape, runs })
+		const again = await readGenerationSpeed(backbone, { ...shape, runs })
+		const decodeCalibration = summarizeRatio(
+			again.runs.map((run) => run.rate),
+			reading.runs.map((run) => run.rate),
+		)
 		const after = readHostLoad()
 		return {
 			digest: backbone.digest,
 			workers,
 			reading,
+			decodeCalibration,
 			busy: computeHostBusy(before, after),
 			free: after.free,
 		}
@@ -2887,5 +2910,226 @@ export function parseStep4BackwardReply(value: unknown): PageStep4BackwardReadin
 		maxBufferBytes: value.maxBufferBytes,
 		peakLiveBufferBytes: value.peakLiveBufferBytes,
 		limitsBuffer: value.limitsBuffer,
+	}
+}
+
+/**
+ * Parses the Step 4 Chromium WebGPU `BatchScheduler` `B=8` reply returned by `readPageStep4WebGpuBatch`.
+ *
+ * @param value - The page reply
+ * @returns The parsed WebGPU batch reading, or undefined when malformed
+ */
+export function parseStep4WebGpuBatchReply(
+	value: unknown,
+): PageStep4WebGpuBatchReading | undefined {
+	if (!isRecord(value)) return undefined
+	const features = parseShaderFeatures(value.features)
+	const isolatedRates =
+		isArray(value.isolatedRates) && value.isolatedRates.every(isNumber)
+			? value.isolatedRates
+			: undefined
+	const batchRates =
+		isArray(value.batchRates) && value.batchRates.every(isNumber) ? value.batchRates : undefined
+	if (
+		features === undefined ||
+		isolatedRates === undefined ||
+		batchRates === undefined ||
+		!isNumber(value.slots) ||
+		!isNumber(value.tokensPerSlot) ||
+		!isNumber(value.prefixHits) ||
+		!isBoolean(value.tokensMatch) ||
+		!isNumber(value.maxBufferBytes) ||
+		!isNumber(value.limitsBuffer)
+	) {
+		return undefined
+	}
+	const adapter = parsePageAdapter(value.adapter)
+	return {
+		...(adapter === undefined ? {} : { adapter }),
+		features,
+		slots: value.slots,
+		tokensPerSlot: value.tokensPerSlot,
+		isolatedRates,
+		batchRates,
+		prefixHits: value.prefixHits,
+		tokensMatch: value.tokensMatch,
+		maxBufferBytes: value.maxBufferBytes,
+		limitsBuffer: value.limitsBuffer,
+	}
+}
+
+/** Holds live real-model `LearnProvider` `options.schema` grammar-masked decoding proof results. */
+export interface Step4SchemaProofReading {
+	readonly model: string
+	readonly vocabulary: number
+	readonly compileMs: number
+	readonly maskedStructuredValid: boolean
+	readonly maskedStructuredContent: string
+	readonly maskedEscapeUtf8Valid: boolean
+	readonly maskedEscapeUtf8Content: string
+	readonly maskedControlValid: boolean
+	readonly maskedControlContent: string
+	readonly unmaskedControlParsesAsJson: boolean
+	readonly unmaskedControlContent: string
+	readonly utf8TokenCount: number
+}
+
+/**
+ * Proves `LearnProvider` `options.schema` grammar-constrained decoding on a live `SmolLM2-135M` or
+ * `Qwen3.5-0.8B` (`248K` vocabulary) model over nested objects, enums, numbers, backslash escapes,
+ * multi-byte UTF-8 tokens, mask compilation latency, and an unmasked invalid-JSON control.
+ *
+ * @param target - Which live model to load (`'smollm2'` or `'qwen35'`)
+ * @returns Schema validation outcomes, mask compile latency, and unmasked negative control reading
+ */
+export async function readStep4SchemaProof(
+	target: 'smollm2' | 'qwen35',
+): Promise<Step4SchemaProofReading> {
+	const modelPath =
+		target === 'smollm2'
+			? requireValue(
+					OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
+					'the SmolLM2-135M q8_0 model',
+				).path
+			: join(QWEN35_ROOT, 'model.gguf')
+	const source = await createFileSource(modelPath)
+	const backbone = await createBackbone(source, {
+		executor: createThreadExecutor(createNodeThreadHost()),
+		strict: false,
+		limit: 512,
+	})
+	try {
+		const nestedSchema = {
+			type: 'object',
+			properties: {
+				user: {
+					type: 'object',
+					properties: {
+						name: { type: 'string' },
+						role: { enum: ['admin', 'member', 'guest'] },
+					},
+					required: ['name', 'role'],
+					additionalProperties: false,
+				},
+				score: { type: 'number' },
+				ok: { type: 'boolean' },
+			},
+			required: ['user', 'score', 'ok'],
+			additionalProperties: false,
+		} as const
+		const escapeUtf8Schema = {
+			type: 'object',
+			properties: {
+				path: { type: 'string' },
+				label: { type: 'string' },
+				count: { type: 'integer' },
+			},
+			required: ['path', 'label', 'count'],
+			additionalProperties: false,
+		} as const
+		const nestedContract = createContract(schemaToShape(nestedSchema))
+		const escapeContract = createContract(schemaToShape(escapeUtf8Schema))
+		const compileStarted = performance.now()
+		const compiledMask = new SchemaMask({
+			grammar: compileSchemaGrammar(nestedSchema),
+			tokenizer: backbone.tokenizer,
+			vocabulary: backbone.architecture.vocabulary,
+		})
+		const compileMs = performance.now() - compileStarted
+		// Count multi-byte UTF-8 tokens in the live vocabulary accepted inside string literals.
+		const sampleLogits = new Float32Array(backbone.architecture.vocabulary)
+		compiledMask.mask(compiledMask.reset(), sampleLogits)
+		let utf8TokenCount = 0
+		for (let id = 0; id < backbone.architecture.vocabulary; id += 1) {
+			const text = backbone.tokenizer.decode([id])
+			if (text.length > 0 && UTF8_ENCODER.encode(text).length > text.length) {
+				utf8TokenCount += 1
+			}
+		}
+		const provider = createLearnProvider({
+			backbone,
+			...(target === 'qwen35' ? { format: createQwen35Format() } : {}),
+			sampler: { temperature: 0 },
+			limit: 128,
+		})
+		const signal = new AbortController().signal
+		const structured = await provider.generate(
+			[
+				{
+					id: `${target}-schema-nested`,
+					role: 'user',
+					content:
+						'Return a JSON object for user name Ada with role admin, score 42.5, and ok true.',
+				},
+			],
+			signal,
+			undefined,
+			{ schema: nestedSchema },
+		)
+		const structuredParsed = parseJSON(structured.content)
+		const maskedStructuredValid =
+			structuredParsed !== undefined && admitValue(nestedContract, structuredParsed).success
+
+		const escapeUtf8 = await provider.generate(
+			[
+				{
+					id: `${target}-schema-utf8`,
+					role: 'user',
+					content:
+						'Return a JSON object with path "C:\\\\data\\\\log.txt", label "café 日本語", and count 3.',
+				},
+			],
+			signal,
+			undefined,
+			{ schema: escapeUtf8Schema },
+		)
+		const escapeParsed = parseJSON(escapeUtf8.content)
+		const maskedEscapeUtf8Valid =
+			escapeParsed !== undefined && admitValue(escapeContract, escapeParsed).success
+
+		// Negative control: same plain-English prompt fails JSON.parse unmasked, passes under schema.
+		const controlMessages = [
+			{
+				id: `${target}-schema-control`,
+				role: 'user' as const,
+				content:
+					'Write one short plain English sentence about the sky. Do not write JSON or curly braces.',
+			},
+		]
+		const unmaskedControl = await provider.generate(controlMessages, signal)
+		const unmaskedControlParsesAsJson = parseJSON(unmaskedControl.content) !== undefined
+		const maskedControl = await provider.generate(
+			[
+				{
+					id: `${target}-schema-control-masked`,
+					role: 'user',
+					content:
+						'Write one short plain English sentence about the sky. Do not write JSON or curly braces.',
+				},
+			],
+			signal,
+			undefined,
+			{ schema: nestedSchema },
+		)
+		const maskedControlParsed = parseJSON(maskedControl.content)
+		const maskedControlValid =
+			maskedControlParsed !== undefined && admitValue(nestedContract, maskedControlParsed).success
+
+		return {
+			model: target === 'smollm2' ? 'SmolLM2-135M-Instruct q8_0' : 'Qwen3.5-0.8B q8_0',
+			vocabulary: backbone.architecture.vocabulary,
+			compileMs,
+			maskedStructuredValid,
+			maskedStructuredContent: structured.content,
+			maskedEscapeUtf8Valid,
+			maskedEscapeUtf8Content: escapeUtf8.content,
+			maskedControlValid,
+			maskedControlContent: maskedControl.content,
+			unmaskedControlParsesAsJson,
+			unmaskedControlContent: unmaskedControl.content,
+			utf8TokenCount,
+		}
+	} finally {
+		await backbone.destroy()
 	}
 }

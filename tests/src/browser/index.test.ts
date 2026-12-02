@@ -43,6 +43,10 @@ describe('src browser entry', () => {
 				'extractCachedDigests',
 				'extractPieceBytes',
 				'buildPieceRange',
+				'computeDeltaStamp',
+				'matchesDeltaStamp',
+				'extractBatchPageRows',
+				'applyBatchPageRows',
 			].toSorted(),
 		)
 	})

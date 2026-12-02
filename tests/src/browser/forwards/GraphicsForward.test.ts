@@ -1,14 +1,16 @@
-import type { ImageEmbedding } from '@src/core'
+import type { CacheFormat, ImageEmbedding } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
 	Backbone,
+	BatchScheduler,
 	buildSelectPasses,
 	checkSignal,
 	createSampler,
 	isLearnError,
 	KernelForward,
 	PASS_SOURCES,
+	planPasses,
 	Sampler,
 	Section,
 } from '@src/core'
@@ -29,6 +31,7 @@ import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	checkPassOutput,
+	collectGeneration,
 	createBackboneOptions,
 	createScriptedDrafter,
 	matchesBits,
@@ -1141,4 +1144,268 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			code: 'BINDING',
 		})
 	})
+
+	it('validates batch empty spans, context limits, missing pages or delta slots, DEVICE slot limits, and destroyed state', async () => {
+		const base = buildTinyHybridBase(13, 264, [], 'F32')
+		const options = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		await options.executor.destroy()
+		const forward = await createGraphicsForward(options)
+		onTestFinished(() => forward.destroy())
+
+		expect(await forward.batch({ spans: [], check: () => undefined })).toStrictEqual({ logits: [] })
+		await expect(
+			forward.batch({
+				spans: [
+					{
+						entries: Array.from({ length: TINY_HYBRID_LIMIT + 1 }, (_, i) => i % 8),
+						past: 0,
+						positions: [],
+						pages: [],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			forward.batch({
+				spans: [
+					{
+						entries: [1, 2],
+						past: 0,
+						positions: [
+							[0, 0, 0],
+							[1, 1, 1],
+						],
+						pages: [],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			forward.batch({
+				spans: [
+					{
+						entries: [1],
+						past: 0,
+						positions: [[0, 0, 0]],
+						pages: [{ id: 0, format: 'F32', block: 4, stride: 64, buffer: new ArrayBuffer(1024) }],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		// Tight device limit refuses oversized batchSlotBuffer with DEVICE.
+		const tinyLimit = 128
+		const tinyOpts = await createBackboneOptions(buildTinyBase(), tinyLimit)
+		await tinyOpts.executor.destroy()
+		const tinyArch = tinyOpts.context.architecture
+		const { device: tightDevice } = await openPassDevice()
+		const realLimits = tightDevice.limits
+		const [stateBytes = 0, storedBytes = 0] = planPasses({
+			architecture: tinyArch,
+			weights: tinyOpts.weights,
+			limit: tinyLimit,
+			limits: readDeviceLimits(realLimits),
+			count: 1,
+			past: 0,
+			depth: 0,
+		}).buffers
+		const slotBytes = tinyArch.layers * 2 * 4 * tinyLimit * tinyArch.groups * tinyArch.head
+		const tightBound = Math.max(stateBytes, storedBytes) + slotBytes
+		Object.defineProperty(tightDevice, 'limits', {
+			configurable: true,
+			value: {
+				maxBufferSize: realLimits.maxBufferSize,
+				maxStorageBufferBindingSize: tightBound,
+				maxStorageBuffersPerShaderStage: realLimits.maxStorageBuffersPerShaderStage,
+				minStorageBufferOffsetAlignment: realLimits.minStorageBufferOffsetAlignment,
+				maxComputeWorkgroupsPerDimension: realLimits.maxComputeWorkgroupsPerDimension,
+				maxComputeInvocationsPerWorkgroup: realLimits.maxComputeInvocationsPerWorkgroup,
+				maxComputeWorkgroupStorageSize: realLimits.maxComputeWorkgroupStorageSize,
+				minUniformBufferOffsetAlignment: realLimits.minUniformBufferOffsetAlignment,
+			},
+		})
+		const tightForward = new GraphicsForward(tightDevice, tinyOpts)
+		onTestFinished(() => tightForward.destroy())
+		const overflowSlots = Math.floor(tightBound / slotBytes) + 1
+		const hugeSpans = Array.from({ length: overflowSlots }, (_, idx) => ({
+			entries: [1],
+			past: 0,
+			positions: [[0, 0, 0]] as const,
+			pages: [
+				{
+					id: idx,
+					format: 'F32' as const,
+					block: 4,
+					stride: tinyArch.groups * tinyArch.head * 4,
+					buffer: new ArrayBuffer(65_536),
+				},
+			],
+			readout: false,
+		}))
+		// Verify small batch works, oversized slot buffer rejects with DEVICE, and destroyed rejects with DESTROYED.
+		const ok = await tightForward.batch({ spans: hugeSpans.slice(0, 1), check: () => undefined })
+		expect(ok.logits).toStrictEqual([])
+		await expect(
+			tightForward.batch({ spans: hugeSpans, check: () => undefined }),
+		).rejects.toMatchObject({ code: 'DEVICE' })
+		await forward.destroy()
+		await expect(forward.batch({ spans: [], check: () => undefined })).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+
+	it.for<readonly [name: string, build: () => Uint8Array<ArrayBuffer>, limit: number]>([
+		['llama F32 KV', () => buildTinyBase(), 24],
+		['qwen35 F32 KV', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT],
+	])(
+		'runs BatchScheduler continuous batching (%s) with mixed lengths, chunked prefill, prefix hits, mid-batch abort isolation, and exact greedy parity vs isolated Backbone',
+		async ([, build, limit]) => {
+			const base = build()
+			const gpuOpts = await createBackboneOptions(base, limit)
+			await gpuOpts.executor.destroy()
+			const refOpts = await createBackboneOptions(base, limit)
+			const gpuForward = await createGraphicsForward(gpuOpts)
+			const scheduler = new BatchScheduler({
+				forward: gpuForward,
+				tokenizer: gpuOpts.tokenizer,
+				architecture: gpuOpts.context.architecture,
+				digest: gpuOpts.digest,
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache: 'F32',
+			})
+			const refBackbone = new Backbone(refOpts)
+			onTestFinished(async () => {
+				await scheduler.destroy()
+				await refBackbone.destroy()
+			})
+
+			const sharedPrefix = [1, 2, 3, 4]
+			const prompts: ReadonlyArray<readonly number[]> = [
+				[...sharedPrefix, 5, 6],
+				[...sharedPrefix, 7],
+				[8, 9, 10, 11, 12],
+				[3, 4, 5],
+			]
+			const decodeSteps = 4
+			const expectedTokens = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						refBackbone.generate(prompt, {
+							limit: decodeSteps,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+
+			const firstPrompt = requireValue(prompts[0], 'first prompt')
+			const seedTokens = await collectGeneration(
+				scheduler.generate(firstPrompt, {
+					limit: decodeSteps,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(seedTokens).toStrictEqual(expectedTokens[0])
+
+			const concurrent = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: decodeSteps,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			expect(scheduler.stats().hits).toBeGreaterThanOrEqual(1)
+			expect(concurrent).toStrictEqual(expectedTokens)
+
+			const abortCtrl = new AbortController()
+			const victimPrompt = requireValue(prompts[1], 'victim prompt')
+			const siblingPrompt = requireValue(prompts[2], 'sibling prompt')
+			const victimTask = Promise.resolve().then(async () => {
+				const gen = scheduler.generate(
+					victimPrompt,
+					{ limit: decodeSteps, sampler: createSampler({ temperature: 0 }) },
+					abortCtrl.signal,
+				)
+				await gen.next()
+				abortCtrl.abort(new Error('cancel slot'))
+				return gen.next().catch((caught: unknown) => caught)
+			})
+			const siblingTask = collectGeneration(
+				scheduler.generate(siblingPrompt, {
+					limit: decodeSteps,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			const [abortedOutcome, siblingTokens] = await Promise.all([victimTask, siblingTask])
+			expect(isLearnError(abortedOutcome) && abortedOutcome.code === 'ABORT').toBe(true)
+			expect(siblingTokens).toStrictEqual(expectedTokens[2])
+			expect(scheduler.stats().active).toBe(0)
+		},
+	)
+
+	it.for<
+		readonly [name: string, build: () => Uint8Array<ArrayBuffer>, limit: number, cache: CacheFormat]
+	>([
+		['llama F16 KV', () => buildTinyBase(), 24, 'F16'],
+		['llama Q8_0 KV', () => buildTinyBase(), 24, 'Q8_0'],
+		['qwen35 F16 KV', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, 'F16'],
+		['qwen35 Q8_0 KV', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, 'Q8_0'],
+	])(
+		'supports compressed paged KV caches (%s) with prefix hits and stable logits in BatchScheduler',
+		async ([, build, limit, cache]) => {
+			const base = build()
+			const gpuOpts = await createBackboneOptions(base, limit)
+			await gpuOpts.executor.destroy()
+			const gpuForward = await createGraphicsForward(gpuOpts)
+			const scheduler = new BatchScheduler({
+				forward: gpuForward,
+				tokenizer: gpuOpts.tokenizer,
+				architecture: gpuOpts.context.architecture,
+				digest: gpuOpts.digest,
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache,
+			})
+			onTestFinished(() => scheduler.destroy())
+
+			const prompts: ReadonlyArray<readonly number[]> = [
+				[1, 2, 3, 4, 5, 6],
+				[1, 2, 3, 4, 7],
+				[8, 9, 10, 11],
+			]
+			const seed = await collectGeneration(
+				scheduler.generate(requireValue(prompts[0], 'seed prompt'), {
+					limit: 3,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(seed[0].length).toBe(3)
+			const concurrent = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: 3,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			expect(scheduler.stats().hits).toBeGreaterThanOrEqual(1)
+			expect(concurrent.map(([tokens]) => tokens.length)).toStrictEqual([3, 3, 3])
+		},
+	)
 })

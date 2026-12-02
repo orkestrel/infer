@@ -1,16 +1,20 @@
-import type { PassDispatch } from '@src/core'
+import type { BatchPage, DeltaState, PassDispatch } from '@src/core'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
-import { PASS_SOURCES, THREAD_STATUS_SLOTS } from '@src/core'
+import { PASS_SOURCES, THREAD_STATUS_SLOTS, writeCacheRow } from '@src/core'
 import {
+	applyBatchPageRows,
 	buildPassUniforms,
 	buildPieceRange,
 	collectGraphicsBuffers,
 	computeCachedSpans,
+	computeDeltaStamp,
 	createPassBuffer,
 	createPassPipeline,
 	encodePass,
+	extractBatchPageRows,
 	extractCachedDigests,
 	extractPieceBytes,
+	matchesDeltaStamp,
 	PASS_USAGE,
 	readDevice,
 	readDeviceLimits,
@@ -426,5 +430,99 @@ describe('buildPieceRange', () => {
 			range.includes(['a.gguf']),
 			range.includes('a.gguf'),
 		]).toStrictEqual([false, false, false, false])
+	})
+})
+
+describe('computeDeltaStamp', () => {
+	it('computes an 8-element fingerprint that matches unchanged state and detects in-place mutations', () => {
+		const state: DeltaState = {
+			past: 2,
+			windows: [Float32Array.of(1, 2, 3), Float32Array.of(4, 5, 6)],
+			matrices: [Float32Array.of(7, 8, 9), Float32Array.of(10, 11, 12)],
+		}
+		const stamp = computeDeltaStamp(state)
+		expect(stamp.length).toBe(8)
+		expect(matchesDeltaStamp(state, stamp)).toBe(true)
+		expect(matchesDeltaStamp(state, new Float32Array(4))).toBe(false)
+		requireValue(state.windows[0], 'first delta window')[0] = 99
+		expect(matchesDeltaStamp(state, stamp)).toBe(false)
+	})
+})
+
+describe('matchesDeltaStamp', () => {
+	it('returns false when a matrix element changes after stamping', () => {
+		const state: DeltaState = {
+			past: 1,
+			windows: [Float32Array.of(1, 2)],
+			matrices: [Float32Array.of(3, 4, 5)],
+		}
+		const stamp = computeDeltaStamp(state)
+		expect(matchesDeltaStamp(state, stamp)).toBe(true)
+		requireValue(state.matrices[0], 'first delta matrix')[2] = -5
+		expect(matchesDeltaStamp(state, stamp)).toBe(false)
+	})
+})
+
+describe('extractBatchPageRows', () => {
+	it('packs and reapplies KV rows across multiple layers and pages losslessly', () => {
+		const block = 2
+		const span = 4
+		const stride = span * 4
+		const layers = 2
+		const pageBytes = layers * 2 * block * stride
+		const srcPages: BatchPage[] = [
+			{ id: 0, format: 'F32', block, stride, buffer: new ArrayBuffer(pageBytes) },
+			{ id: 1, format: 'F32', block, stride, buffer: new ArrayBuffer(pageBytes) },
+		]
+		const dstPages: BatchPage[] = [
+			{ id: 0, format: 'F32', block, stride, buffer: new ArrayBuffer(pageBytes) },
+			{ id: 1, format: 'F32', block, stride, buffer: new ArrayBuffer(pageBytes) },
+		]
+		for (let layer = 0; layer < layers; layer += 1) {
+			for (let pos = 0; pos < 3; pos += 1) {
+				const page = requireValue(srcPages[Math.floor(pos / block)], 'src page')
+				const inPage = pos % block
+				writeCacheRow(
+					page,
+					layer,
+					false,
+					inPage,
+					Float32Array.of(layer * 10 + pos, 1, 2, 3),
+					0,
+					span,
+				)
+				writeCacheRow(
+					page,
+					layer,
+					true,
+					inPage,
+					Float32Array.of(layer * 100 + pos, 4, 5, 6),
+					0,
+					span,
+				)
+			}
+		}
+		const packed = extractBatchPageRows(srcPages, layers, 1, 2)
+		expect(packed.byteLength).toBe(layers * 2 * 2 * stride)
+		applyBatchPageRows(dstPages, layers, 1, 2, packed)
+		const srcPage1 = requireValue(srcPages[1], 'src page 1')
+		const dstPage1 = requireValue(dstPages[1], 'dst page 1')
+		expect(Array.from(new Uint8Array(dstPage1.buffer))).toStrictEqual(
+			Array.from(new Uint8Array(srcPage1.buffer)),
+		)
+		expect(extractBatchPageRows([], 2, 0, 1).byteLength).toBe(0)
+		expect(
+			collectGraphicsBuffers({
+				logits: [Float32Array.of(1)],
+				kv: [packed],
+				deltas: [undefined],
+			}).length,
+		).toBe(2)
+	})
+})
+
+describe('applyBatchPageRows', () => {
+	it('ignores empty byte payloads without throwing', () => {
+		expect(() => applyBatchPageRows([], 0, 0, 0, new Uint8Array(0))).not.toThrow()
 	})
 })

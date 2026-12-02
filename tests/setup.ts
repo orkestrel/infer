@@ -135,11 +135,23 @@ import {
 	createTokenizer,
 	digestBytes,
 	alignOffset,
+	emitAccess,
+	emitConstant,
+	emitFloat64,
+	emitGet,
+	emitIncrement,
+	emitLoop,
+	emitNormalize,
+	emitSet,
 	encodeGGUFBigInts,
 	encodeGGUFNumbers,
 	encodeGGUFString,
 	encodeGGUFTensor,
 	encodeGGUFValue,
+	encodeName,
+	encodeSection,
+	encodeUnsigned,
+	encodeVector,
 	GGUF_ALIGNMENT,
 	GGUF_BLOCKS,
 	GGUF_KEYS,
@@ -156,6 +168,8 @@ import {
 	THREAD_FAULT_RECORDER,
 	THREAD_OPCODES,
 	UTF8_ENCODER,
+	WASM_OPCODES,
+	WASM_TYPES,
 	writeWeights,
 	computeWeightLayout,
 	computeWeightLength,
@@ -17828,4 +17842,331 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 		}
 	}
 	return cases
+}
+
+/**
+ * Compiles a standalone WebAssembly `normalize` module identical to `emitNormalize(true)` except
+ * that its strict `f64` square sum accumulates in reverse column order (`width - 1` down to `0`).
+ *
+ * @returns A compiled `WebAssembly.Module` exporting `normalize`
+ */
+export function compileReorderedNormalizeModule(): WebAssembly.Module {
+	const op = WASM_OPCODES
+	const { i32, f64, function: form } = WASM_TYPES
+	const gain = 0
+	const source = 1
+	const target = 2
+	const width = 3
+	const stride = 4
+	const spacing = 5
+	const epsLo = 6
+	const epsHi = 7
+	const start = 8
+	const end = 9
+	const row = 10
+	const col = 11
+	const src = 12
+	const dst = 13
+	const eps = 14
+	const acc = 15
+	const declaration = encodeVector([
+		[4, i32],
+		[2, f64],
+	])
+	const bodyContent = [
+		...declaration,
+		...emitGet(epsHi),
+		op.i64ExtendI32U,
+		op.i64Const,
+		...encodeUnsigned(32),
+		op.i64Shl,
+		...emitGet(epsLo),
+		op.i64ExtendI32U,
+		op.i64Or,
+		op.f64ReinterpretI64,
+		...emitSet(eps),
+		...emitGet(start),
+		...emitSet(row),
+		...emitLoop(
+			[...emitGet(row), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(source),
+				...emitGet(row),
+				...emitGet(stride),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(src),
+				...emitGet(target),
+				...emitGet(row),
+				...emitGet(spacing),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(dst),
+				...emitFloat64(0),
+				...emitSet(acc),
+				...emitGet(width),
+				...emitConstant(1),
+				op.i32Sub,
+				...emitSet(col),
+				...emitLoop(
+					[...emitGet(col), ...emitConstant(0), op.i32LtS],
+					[
+						...emitGet(acc),
+						...emitGet(src),
+						...emitGet(col),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitAccess([op.f32Load], 2, 0),
+						op.f64PromoteF32,
+						...emitGet(src),
+						...emitGet(col),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitAccess([op.f32Load], 2, 0),
+						op.f64PromoteF32,
+						op.f64Mul,
+						op.f64Add,
+						...emitSet(acc),
+						...emitIncrement(col, -1),
+					],
+				),
+				...emitFloat64(1),
+				...emitGet(acc),
+				...emitGet(width),
+				op.f64ConvertI32S,
+				op.f64Div,
+				...emitGet(eps),
+				op.f64Add,
+				op.f64Sqrt,
+				op.f64Div,
+				...emitSet(acc),
+				...emitConstant(0),
+				...emitSet(col),
+				...emitLoop(
+					[...emitGet(col), ...emitGet(width), op.i32GeS],
+					[
+						...emitGet(dst),
+						...emitGet(col),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitGet(gain),
+						...emitGet(col),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitAccess([op.f32Load], 2, 0),
+						op.f64PromoteF32,
+						...emitGet(src),
+						...emitGet(col),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitAccess([op.f32Load], 2, 0),
+						op.f64PromoteF32,
+						op.f64Mul,
+						...emitGet(acc),
+						op.f64Mul,
+						op.f32DemoteF64,
+						op.f32Store,
+						2,
+						0,
+						...emitIncrement(col, 1),
+					],
+				),
+				...emitIncrement(row, 1),
+			],
+		),
+		op.end,
+	]
+	const body = [...encodeUnsigned(bodyContent.length), ...bodyContent]
+	const types = encodeVector([
+		[form, ...encodeVector(Array.from({ length: 10 }, () => [i32])), ...encodeVector([])],
+	])
+	const imports = encodeVector([[...encodeName('env'), ...encodeName('memory'), 0x02, 0x00, 0x00]])
+	const functions = encodeVector([[0]])
+	const exportsSec = encodeVector([[...encodeName('normalize'), 0x00, 0]])
+	const code = encodeVector([body])
+	const bytes = Uint8Array.from([
+		0x00,
+		0x61,
+		0x73,
+		0x6d,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		...encodeSection(1, types),
+		...encodeSection(2, imports),
+		...encodeSection(3, functions),
+		...encodeSection(7, exportsSec),
+		...encodeSection(10, code),
+	])
+	return new WebAssembly.Module(bytes)
+}
+
+/**
+ * Runs `compileReorderedNormalizeModule()` over one `WebAssembly.Memory` normalize slice.
+ *
+ * @param memory - Kernel memory holding gain and activation rows
+ * @param gainByte - Byte offset of the gain vector
+ * @param source - Element offset of the source rows
+ * @param target - Element offset of the destination rows
+ * @param width - Elements per row
+ * @param rows - Row count
+ * @param epsilon - RMSNorm epsilon
+ */
+export function runReorderedNormalize(
+	memory: WebAssembly.Memory,
+	gainByte: number,
+	source: number,
+	target: number,
+	width: number,
+	rows: number,
+	epsilon: number,
+): void {
+	const instance = new WebAssembly.Instance(compileReorderedNormalizeModule(), {
+		env: { memory },
+	})
+	const fn = instance.exports['normalize']
+	if (typeof fn !== 'function') {
+		throw new Error('The reordered normalize module exported no normalize function.')
+	}
+	const epsBuf = new ArrayBuffer(8)
+	const epsView = new DataView(epsBuf)
+	epsView.setFloat64(0, epsilon, true)
+	Reflect.apply(fn, undefined, [
+		gainByte,
+		source * 4,
+		target * 4,
+		width,
+		width * 4,
+		width * 4,
+		epsView.getInt32(0, true),
+		epsView.getInt32(4, true),
+		0,
+		rows,
+	])
+}
+
+/**
+ * Creates a serial executor that runs every strict kernel operation normally except `normalize`,
+ * which delegates to a compiled WASM `normalize` using 4-lane SIMD reordered square accumulation
+ * (`emitNormalize(false)`) as a planted strict-accumulation negative control for `PARITY_DIGEST`.
+ *
+ * @returns An `ExecutorInterface` with reordered SIMD square accumulation in WASM `normalize`
+ */
+export function createReorderedNormalizeExecutor(): ExecutorInterface {
+	const inner = createSerialExecutor()
+	const form = 0x60
+	const i32 = WASM_TYPES.i32
+	const types = encodeVector([
+		[form, ...encodeVector(Array.from({ length: 10 }, () => [i32])), ...encodeVector([])],
+	])
+	const imports = encodeVector([[...encodeName('env'), ...encodeName('memory'), 0x02, 0x00, 0x00]])
+	const functions = encodeVector([[0]])
+	const exportsSec = encodeVector([[...encodeName('normalize'), 0x00, 0]])
+	const code = encodeVector([emitNormalize(false)])
+	const mod = new WebAssembly.Module(
+		Uint8Array.from([
+			0x00,
+			0x61,
+			0x73,
+			0x6d,
+			0x01,
+			0x00,
+			0x00,
+			0x00,
+			...encodeSection(1, types),
+			...encodeSection(2, imports),
+			...encodeSection(3, functions),
+			...encodeSection(7, exportsSec),
+			...encodeSection(10, code),
+		]),
+	)
+	const bound: Array<
+		(
+			gain: number,
+			source: number,
+			target: number,
+			width: number,
+			stride: number,
+			spacing: number,
+			epsLo: number,
+			epsHi: number,
+			start: number,
+			end: number,
+		) => void
+	> = []
+	return {
+		get shared() {
+			return inner.shared
+		},
+		async start(context, signal) {
+			await inner.start(context, signal)
+			const instance = new WebAssembly.Instance(mod, { env: { memory: context.memory } })
+			const fn = instance.exports['normalize']
+			if (typeof fn === 'function') {
+				bound.push((g, s, t, w, st, sp, lo, hi, a, b) => {
+					Reflect.apply(fn, undefined, [g, s, t, w, st, sp, lo, hi, a, b])
+				})
+			}
+		},
+		multiply(command) {
+			inner.multiply(command)
+		},
+		attend(command) {
+			inner.attend(command)
+		},
+		gate(command) {
+			inner.gate(command)
+		},
+		convolve(command) {
+			inner.convolve(command)
+		},
+		recur(command) {
+			inner.recur(command)
+		},
+		normalize(command) {
+			const run = bound[0]
+			if (run === undefined) {
+				inner.normalize?.(command)
+				return
+			}
+			const epsBuf = new ArrayBuffer(8)
+			const epsView = new DataView(epsBuf)
+			epsView.setFloat64(0, command.epsilon, true)
+			const stride = (command.stride ?? command.width) * 4
+			const spacing = (command.spacing ?? command.width) * 4
+			run(
+				command.gain,
+				command.source * 4,
+				command.target * 4,
+				command.width,
+				stride,
+				spacing,
+				epsView.getInt32(0, true),
+				epsView.getInt32(4, true),
+				0,
+				command.rows,
+			)
+		},
+		rotate(command) {
+			inner.rotate?.(command)
+		},
+		unit(command) {
+			inner.unit?.(command)
+		},
+		decay(command) {
+			inner.decay?.(command)
+		},
+		add(command) {
+			inner.add?.(command)
+		},
+		destroy() {
+			return inner.destroy()
+		},
+	}
 }

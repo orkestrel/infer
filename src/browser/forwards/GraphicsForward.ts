@@ -2,6 +2,10 @@ import type {
 	AdaptCommand,
 	AdapterInterface,
 	AttentionCache,
+	BatchCommand,
+	BatchForwardInterface,
+	BatchResult,
+	BatchSpan,
 	CacheState,
 	DeltaCache,
 	DeltaState,
@@ -38,9 +42,16 @@ import type { GraphicsForwardOptions } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	alignOffset,
+	ARCHITECTURE_FAMILIES,
 	BACKWARD_PASS_SOURCES,
+	buildAttentionPasses,
+	buildAttendPass,
 	buildConvolvePass,
+	buildCopyPass,
 	buildDecayPass,
+	buildDeltaPasses,
+	buildEmbedPasses,
+	buildFeedPasses,
 	buildMultiplyPasses,
 	buildNormalizePass,
 	buildPassAdapter,
@@ -66,6 +77,7 @@ import {
 	computePassSectionLayout,
 	computePassSubmissions,
 	computePassTable,
+	computeProjection,
 	computeRotaryAxes,
 	computeRotarySlice,
 	computeRotaryTable,
@@ -78,19 +90,23 @@ import {
 	PASS_GEMM_TILE,
 	PASS_SELECT_LIMIT,
 	planPasses,
+	readCacheRow,
 	readEmbeddingRow,
 	renderNumber,
 	resolvePassShader,
 	ROUND_ROWS,
 	VOCABULARY_STRIP,
+	writeCacheRow,
 	yieldFrame,
 	yieldTurn,
 } from '@src/core'
 import { FORWARD_CHUNK, FORWARD_TAPER, PASS_USAGE } from '../constants.js'
 import {
 	buildPassUniforms,
+	computeDeltaStamp,
 	createPassBuffer,
 	createPassPipeline,
+	matchesDeltaStamp,
 	readDeviceLimits,
 	readShaderFeatures,
 } from '../helpers.js'
@@ -99,7 +115,7 @@ import {
  * Runs a backbone's whole forward pass on a WebGPU device with persistent uniform slabs, cached
  * bind groups, ping-pong staging buffers, GPU top-k selection, feature-gated `subgroups` and
  * `shader-f16` acceleration, and full feature parity (`save`/`load`/`shift`, `prefill`/`verify`/
- * `restore`, `score`, `prefixes`, `section`, and image-embedding `predict`).
+ * `restore`, `score`, `prefixes`, `section`, `batch`, and image-embedding `predict`).
  *
  * @remarks
  * Buffer 0 holds the state (activation rows, attention KV caches, and delta caches); buffer 1 holds
@@ -118,7 +134,7 @@ import {
  * await forward.destroy()
  * ```
  */
-export class GraphicsForward implements SelectForwardInterface {
+export class GraphicsForward implements SelectForwardInterface, BatchForwardInterface {
 	readonly #device: GPUDevice
 	readonly #context: ExecutorContext
 	readonly #weights: WeightLayout
@@ -133,11 +149,19 @@ export class GraphicsForward implements SelectForwardInterface {
 	readonly #pipelines = new Map<string, Promise<GPUComputePipeline>>()
 	readonly #storageBindGroups = new Map<string, GPUBindGroup>()
 	readonly #uniformBindGroups = new Map<string, GPUBindGroup>()
+	readonly #batchSlots: Array<{
+		readonly pageIds: readonly number[]
+		readonly past: number
+		readonly lastUsed: number
+	}> = []
+	#batchDeltaSlots = new WeakMap<
+		DeltaState,
+		{ readonly slot: number; readonly past: number; readonly stamp: Float32Array }
+	>()
 	#uniformBuffer: GPUBuffer
 	#uniformCapacity: number
 	#uniformEpoch = 0
-	#stagingBuffers: readonly [GPUBuffer, GPUBuffer]
-	#stagingCapacity: number
+	#stagingBuffers: [GPUBuffer, GPUBuffer]
 	#stagingSlot = 0
 	#bufferEpoch = 0
 	#adapter: AdapterInterface | undefined
@@ -153,6 +177,11 @@ export class GraphicsForward implements SelectForwardInterface {
 	#scoreAccumCapacity = 0
 	#scoreTokenBuffer: GPUBuffer | undefined
 	#scoreTokenCapacity = 0
+	#batchSlotBuffer: GPUBuffer | undefined
+	#batchSlotCapacity = 0
+	#batchReadoutBuffer: GPUBuffer | undefined
+	#batchReadoutCapacity = 0
+	#batchClock = 0
 	#destroyed = false
 
 	/**
@@ -246,7 +275,6 @@ export class GraphicsForward implements SelectForwardInterface {
 			Math.max(4 * context.architecture.vocabulary, 4 * context.architecture.dimension, 4096),
 			16,
 		)
-		this.#stagingCapacity = initialStagingBytes
 		this.#stagingBuffers = [
 			device.createBuffer({
 				size: initialStagingBytes,
@@ -992,6 +1020,7 @@ export class GraphicsForward implements SelectForwardInterface {
 				this.#adapterBuffer = undefined
 				this.#invalidateStorageBindGroups()
 			}
+			this.#clearBatchSlots()
 			this.#adapterDigest = undefined
 			this.#adapter = undefined
 			return
@@ -1008,6 +1037,9 @@ export class GraphicsForward implements SelectForwardInterface {
 		const nextAdapter =
 			resolved === command.adapter.scale ? command.adapter : command.adapter.scaled(resolved)
 		if (this.#adapterDigest === command.adapter.digest && this.#adapterBuffer !== undefined) {
+			if (this.#adapter?.scale !== nextAdapter.scale) {
+				this.#clearBatchSlots()
+			}
 			this.#adapter = nextAdapter
 			return
 		}
@@ -1049,6 +1081,7 @@ export class GraphicsForward implements SelectForwardInterface {
 		this.#adapterBuffer = buffer
 		this.#adapterDigest = nextAdapter.digest
 		this.#adapter = nextAdapter
+		this.#clearBatchSlots()
 		this.#invalidateStorageBindGroups()
 	}
 
@@ -1066,6 +1099,7 @@ export class GraphicsForward implements SelectForwardInterface {
 				this.#sectionBuffer = undefined
 				this.#invalidateStorageBindGroups()
 			}
+			this.#clearBatchSlots()
 			this.#sectionLayout = undefined
 			this.#patch = undefined
 			return
@@ -1109,6 +1143,7 @@ export class GraphicsForward implements SelectForwardInterface {
 		this.#sectionBuffer = buffer
 		this.#sectionLayout = layout
 		this.#patch = command.patch
+		this.#clearBatchSlots()
 		this.#invalidateStorageBindGroups()
 	}
 
@@ -1340,12 +1375,294 @@ export class GraphicsForward implements SelectForwardInterface {
 		return out
 	}
 
+	/**
+	 * Runs one coalesced ragged batch iteration over packed request spans in a single WebGPU
+	 * command encoder submission and single staging readback, updating paged KV blocks and hybrid
+	 * delta states and returning fresh logits for every span with `readout: true`.
+	 *
+	 * @param command - The packed ragged spans and stop check
+	 * @returns Next-token logits per requesting span, in span order
+	 */
+	async batch(command: BatchCommand): Promise<BatchResult> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { spans, check } = command
+		if (spans.length === 0) return { logits: [] }
+		const { architecture, limit } = this.#context
+		const { dimension, vocabulary, groups, head, rotary, delta } = architecture
+		const spanRows = spans.map((span) => countSequenceRows(span.entries))
+		const total = spanRows.reduce((sum, count) => sum + count, 0)
+		if (total === 0) return { logits: [] }
+		if (total > limit) {
+			throw new LearnError(
+				`A coalesced batch iteration holds ${total} packed rows, exceeding the context limit of ${limit}.`,
+				{ code: 'ARGUMENT', context: { total, limit } },
+			)
+		}
+		const attnBlocks = this.#attentionCaches()
+		const deltaBlocks = this.#deltaCaches()
+		const attnCount = attnBlocks.length
+		const deltaCount = deltaBlocks.length
+		const rowOffsets = new Uint32Array(spans.length)
+		let rowCursor = 0
+		for (let index = 0; index < spans.length; index += 1) {
+			const span = spans[index]
+			const count = spanRows[index] ?? 0
+			rowOffsets[index] = rowCursor
+			rowCursor += count
+			if (span === undefined || count === 0) continue
+			if (span.past + count > limit) {
+				throw new LearnError(
+					`A batch span reaches position ${span.past + count}, exceeding the context limit of ${limit}.`,
+					{ code: 'ARGUMENT', context: { past: span.past, count, limit } },
+				)
+			}
+			if (attnCount > 0) {
+				const pageBlock = span.pages[0]?.block ?? 1
+				for (let step = 0; step < count; step += 1) {
+					const pos = span.past + step
+					const pageIndex = Math.floor(pos / pageBlock)
+					if (span.pages[pageIndex] === undefined) {
+						throw new LearnError(
+							`The batch span is missing physical KV page ${pageIndex} for position ${pos}.`,
+							{ code: 'ARGUMENT', context: { pageIndex, slot: pos } },
+						)
+					}
+				}
+			}
+			if (deltaCount > 0) {
+				for (let dRank = 0; dRank < deltaCount; dRank += 1) {
+					if (
+						span.delta?.windows[dRank] === undefined ||
+						span.delta.matrices[dRank] === undefined
+					) {
+						throw new LearnError(
+							`The batch span is missing an exclusive DeltaState slot for delta block ${dRank}.`,
+							{ code: 'ARGUMENT', context: { deltaRank: dRank } },
+						)
+					}
+				}
+			}
+		}
+		check()
+		const activeCount = spanRows.filter((count) => count > 0).length
+		const spanWidth = groups * head
+		const attnLayerBytes = 4 * limit * spanWidth
+		const attnSlotBytes = attnCount * 2 * attnLayerBytes
+		const winElems = delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(delta)
+		const matElems = delta === undefined ? 0 : delta.values * delta.head * delta.head
+		const deltaLayerBytes = 4 * (winElems + matElems)
+		const slotBytes = alignOffset(Math.max(16, attnSlotBytes + deltaCount * deltaLayerBytes), 16)
+		const slotBuffer = this.#ensureBatchSlotBuffer(activeCount, slotBytes)
+		const spanSlots = this.#assignBatchSlots(
+			spans,
+			spanRows,
+			slotBuffer,
+			slotBytes,
+			attnCount,
+			attnLayerBytes,
+			attnSlotBytes,
+			deltaCount,
+			winElems,
+			deltaLayerBytes,
+		)
+		const readoutRows = spans.flatMap((span, index) => {
+			const count = spanRows[index] ?? 0
+			return span.readout && count > 0 ? [(rowOffsets[index] ?? 0) + count - 1] : []
+		})
+		const readoutCount = readoutRows.length
+		const readoutBytes = 4 * readoutCount * vocabulary
+		const kvReadbackBytes = attnCount * 2 * total * spanWidth * 4
+		const deltaReadbackBytes = deltaCount * activeCount * deltaLayerBytes
+		const totalReadBytes = Math.max(4, readoutBytes + kvReadbackBytes + deltaReadbackBytes)
+		const staging = this.#acquireStaging(totalReadBytes)
+		const rotaryOverride =
+			attnCount > 0 ? this.#ensureRotaryOverrideBuffer(4 * total * rotary) : undefined
+		const maxReadoutChunk =
+			readoutCount <= 1
+				? 1
+				: Math.max(
+						1,
+						Math.floor(
+							Math.min(this.#limits.buffer, this.#limits.binding) / (4 * (dimension + vocabulary)),
+						),
+					)
+		const readoutChunkCap = Math.min(readoutCount, maxReadoutChunk)
+		const batchReadoutBuffer =
+			readoutCount > 1
+				? this.#ensureBatchReadoutBuffer(4 * readoutChunkCap * (dimension + vocabulary))
+				: undefined
+		const hasImages = spans.some((span) => span.entries.some((entry) => typeof entry !== 'number'))
+		const baseBuffers = this.#activeBuffers()
+		const rotaryBufIdx = attnCount > 0 ? baseBuffers.length : -1
+		const readoutBufIdx =
+			batchReadoutBuffer !== undefined ? baseBuffers.length + (attnCount > 0 ? 1 : 0) : -1
+		const buffers = this.#activeBuffers(rotaryOverride, batchReadoutBuffer)
+		const plan = this.#buildBatchOps({
+			spans,
+			spanRows,
+			rowOffsets,
+			spanSlots,
+			total,
+			hasImages,
+			slotBuffer,
+			slotBytes,
+			attnCount,
+			attnLayerBytes,
+			attnSlotBytes,
+			deltaCount,
+			deltaLayerBytes,
+			readoutRows,
+			readoutChunkCap,
+			batchReadoutBuffer,
+			readoutBufIdx,
+			rotaryBufIdx,
+			staging,
+			readoutBytes,
+		})
+		const passes = plan.ops.flatMap((entry) => (entry.op === 'pass' ? [entry.pass] : []))
+		const resolved = await Promise.all(
+			passes.map(async (pass) => {
+				const [source, entry] = resolvePassShader(pass, this.#features)
+				return [pass, await this.#pipeline(pass), `${entry}\n${source}`] as const
+			}),
+		)
+		check()
+		checkDestroyed(this.#destroyed, 'The forward')
+		const device = this.#device
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		try {
+			this.#uploadBatchInputs(spans, spanRows, rowOffsets, total, hasImages, rotaryOverride)
+			const alignment = device.limits.minUniformBufferOffsetAlignment
+			const [uniformValues, uniformStride] =
+				passes.length === 0
+					? ([new Uint32Array(0), alignment] as const)
+					: buildPassUniforms(passes, alignment)
+			const uniform =
+				uniformValues.byteLength > 0
+					? this.#ensureUniformCapacity(uniformValues.byteLength)
+					: this.#uniformBuffer
+			if (uniformValues.byteLength > 0) {
+				device.queue.writeBuffer(uniform, 0, uniformValues)
+			}
+			const encoder = device.createCommandEncoder()
+			this.#encodeBatchOps(encoder, plan.ops, resolved, buffers, uniform, uniformStride)
+			device.queue.submit([encoder.finish()])
+		} catch (cause) {
+			await Promise.allSettled([device.popErrorScope(), device.popErrorScope()])
+			throw cause
+		}
+		const validation = device.popErrorScope()
+		const memory = device.popErrorScope()
+		const mapped = staging.mapAsync(PASS_USAGE.map).then(
+			() => [true, undefined] as const,
+			(cause: unknown) => [false, cause] as const,
+		)
+		const [invalid, exhausted, [readable, refusal]] = await Promise.all([
+			validation,
+			memory,
+			mapped,
+		])
+		const logits: Array<Float32Array<ArrayBuffer>> = []
+		const error = invalid ?? exhausted
+		if (readable) {
+			try {
+				if (error === null) {
+					const range = staging.getMappedRange(0, totalReadBytes)
+					for (let r = 0; r < readoutCount; r += 1) {
+						logits.push(new Float32Array(range.slice(r * 4 * vocabulary, (r + 1) * 4 * vocabulary)))
+					}
+					for (const kvRec of plan.kvReadbacks) {
+						const span = spans[kvRec.spanIndex]
+						if (span === undefined) continue
+						const kView = new Float32Array(range, kvRec.keyByte, kvRec.count * spanWidth)
+						const vView = new Float32Array(range, kvRec.valByte, kvRec.count * spanWidth)
+						const pageBlock = span.pages[0]?.block ?? 1
+						for (let t = 0; t < kvRec.count; t += 1) {
+							const pos = span.past + t
+							const pageIdx = Math.floor(pos / pageBlock)
+							const inPage = pos - pageIdx * pageBlock
+							const page = span.pages[pageIdx]
+							if (page === undefined) continue
+							writeCacheRow(page, kvRec.attnRank, false, inPage, kView, t * spanWidth, spanWidth)
+							writeCacheRow(page, kvRec.attnRank, true, inPage, vView, t * spanWidth, spanWidth)
+						}
+					}
+					for (const deltaRec of plan.deltaReadbacks) {
+						const spanDelta = spans[deltaRec.spanIndex]?.delta
+						const winDst = spanDelta?.windows[deltaRec.deltaRank]
+						const matDst = spanDelta?.matrices[deltaRec.deltaRank]
+						if (winDst !== undefined && winElems > 0) {
+							winDst.set(new Float32Array(range, deltaRec.byteOffset, winElems))
+						}
+						if (matDst !== undefined && matElems > 0) {
+							matDst.set(new Float32Array(range, deltaRec.byteOffset + 4 * winElems, matElems))
+						}
+					}
+				}
+			} finally {
+				staging.unmap()
+			}
+		}
+		if (error !== null || !readable) {
+			this.#clearBatchSlots()
+			const lost = await this.#readLoss()
+			const named =
+				lost === undefined
+					? ''
+					: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
+			throw new LearnError(
+				`The graphics device refused the batch forward: ${error?.message ?? 'its readback could not be mapped'}${named}.`,
+				{
+					code: 'DEVICE',
+					context: {
+						passes: passes.length,
+						...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
+					},
+					cause: error ?? refusal,
+				},
+			)
+		}
+		for (let index = 0; index < spans.length; index += 1) {
+			const span = spans[index]
+			const count = spanRows[index] ?? 0
+			const slot = spanSlots[index] ?? -1
+			if (span === undefined || count === 0 || slot < 0) continue
+			const nextPast = span.past + count
+			const pageBlock = span.pages[0]?.block ?? 1
+			const nextPageCount = attnCount === 0 ? 0 : Math.ceil(nextPast / pageBlock)
+			const nextPageIds = span.pages.slice(0, nextPageCount).map((page) => page.id)
+			this.#batchClock += 1
+			this.#batchSlots[slot] = {
+				pageIds: nextPageIds,
+				past: nextPast,
+				lastUsed: this.#batchClock,
+			}
+			if (deltaCount > 0 && span.delta !== undefined) {
+				this.#batchDeltaSlots.set(span.delta, {
+					slot,
+					past: nextPast,
+					stamp: computeDeltaStamp(span.delta),
+				})
+			}
+		}
+		check()
+		return { logits }
+	}
+
 	/** Destroys all device buffers and the device, so every later command rejects; a second call does nothing. */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		this.#storageBindGroups.clear()
 		this.#uniformBindGroups.clear()
+		this.#clearBatchSlots()
+		this.#batchSlotBuffer?.destroy()
+		this.#batchSlotBuffer = undefined
+		this.#batchSlotCapacity = 0
+		this.#batchReadoutBuffer?.destroy()
+		this.#batchReadoutBuffer = undefined
+		this.#batchReadoutCapacity = 0
 		this.#adapterBuffer?.destroy()
 		this.#adapterBuffer = undefined
 		this.#adapterDigest = undefined
@@ -1391,8 +1708,8 @@ export class GraphicsForward implements SelectForwardInterface {
 		return hasActiveAdapter ? 3 : 2
 	}
 
-	// Builds the live ordered device buffer array matching `planPasses`.
-	#activeBuffers(rotaryOverride?: GPUBuffer): readonly GPUBuffer[] {
+	// Builds the live ordered device buffer array matching `planPasses` and optional batch readout.
+	#activeBuffers(rotaryOverride?: GPUBuffer, batchReadout?: GPUBuffer): readonly GPUBuffer[] {
 		const hasActiveAdapter =
 			this.#adapter !== undefined && this.#adapter.scale !== 0 && this.#adapterBuffer !== undefined
 		return [
@@ -1400,6 +1717,7 @@ export class GraphicsForward implements SelectForwardInterface {
 			...(hasActiveAdapter && this.#adapterBuffer !== undefined ? [this.#adapterBuffer] : []),
 			...(this.#sectionBuffer === undefined ? [] : [this.#sectionBuffer]),
 			...(rotaryOverride === undefined ? [] : [rotaryOverride]),
+			...(batchReadout === undefined ? [] : [batchReadout]),
 		]
 	}
 
@@ -1748,27 +2066,33 @@ export class GraphicsForward implements SelectForwardInterface {
 		return this.#uniformBuffer
 	}
 
-	// Acquires the next ping-pong persistent staging buffer, growing both only if capacity is exceeded.
+	// Acquires the next ping-pong persistent staging buffer, growing only that slot if exceeded.
 	#acquireStaging(byteLength: number): GPUBuffer {
 		const needed = alignOffset(Math.max(byteLength, 16), 16)
-		if (needed > this.#stagingCapacity) {
-			const nextSize = alignOffset(Math.max(needed, this.#stagingCapacity * 2), 16)
-			for (const old of this.#stagingBuffers) old.destroy()
-			this.#stagingBuffers = [
-				this.#device.createBuffer({
-					size: nextSize,
-					usage: PASS_USAGE.read | PASS_USAGE.destination,
-				}),
-				this.#device.createBuffer({
-					size: nextSize,
-					usage: PASS_USAGE.read | PASS_USAGE.destination,
-				}),
-			]
-			this.#stagingCapacity = nextSize
+		if (needed > this.#limits.buffer) {
+			throw new LearnError(
+				`A graphics forward staging readback of ${needed} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
+				{ code: 'DEVICE', context: { bytes: needed, buffer: this.#limits.buffer } },
+			)
 		}
-		const buf = this.#stagingBuffers[this.#stagingSlot & 1] ?? this.#stagingBuffers[0]
+		const slot = this.#stagingSlot & 1
 		this.#stagingSlot += 1
-		return buf
+		const current = this.#stagingBuffers[slot]
+		if (current !== undefined && needed <= current.size) return current
+		const nextSize =
+			needed > 16 * 1024 * 1024
+				? needed
+				: Math.min(
+						this.#limits.buffer,
+						alignOffset(Math.max(needed, (current?.size ?? 4096) * 2), 16),
+					)
+		current?.destroy()
+		const fresh = this.#device.createBuffer({
+			size: nextSize,
+			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		})
+		this.#stagingBuffers[slot] = fresh
+		return fresh
 	}
 
 	// Maps a persistent staging buffer, copies `byteLength` bytes out, and always unmaps it.
@@ -2196,6 +2520,857 @@ export class GraphicsForward implements SelectForwardInterface {
 				device.queue.submit([encoder.finish()])
 			}
 		}
+	}
+
+	// Clears GPU batch slot tracking metadata after adapter/section swaps, resizing, or errors.
+	#clearBatchSlots(): void {
+		this.#batchSlots.length = 0
+		this.#batchDeltaSlots = new WeakMap()
+		this.#batchClock = 0
+	}
+
+	// Lazily allocates or grows the persistent GPU `batchSlotBuffer`, throwing `DEVICE` if limits are exceeded.
+	#ensureBatchSlotBuffer(neededSlots: number, slotBytes: number): GPUBuffer {
+		const targetSlots = Math.max(1, neededSlots)
+		if (this.#batchSlotBuffer !== undefined && targetSlots <= this.#batchSlotCapacity) {
+			return this.#batchSlotBuffer
+		}
+		const totalBytes = targetSlots * slotBytes
+		if (totalBytes > this.#limits.buffer || totalBytes > this.#limits.binding) {
+			throw new LearnError(
+				`A graphics forward batch slot buffer of ${totalBytes} bytes for ${targetSlots} slots passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: {
+						slots: targetSlots,
+						bytes: totalBytes,
+						buffer: this.#limits.buffer,
+						binding: this.#limits.binding,
+					},
+				},
+			)
+		}
+		this.#batchSlotBuffer?.destroy()
+		this.#batchSlotBuffer = this.#device.createBuffer({
+			size: totalBytes,
+			usage: PASS_USAGE.source | PASS_USAGE.destination,
+		})
+		this.#batchSlotCapacity = targetSlots
+		this.#clearBatchSlots()
+		for (let slot = 0; slot < targetSlots; slot += 1) {
+			this.#batchSlots.push({ pageIds: [], past: -1, lastUsed: 0 })
+		}
+		return this.#batchSlotBuffer
+	}
+
+	// Lazily allocates or grows the multi-row batch readout scratch buffer.
+	#ensureBatchReadoutBuffer(neededBytes: number): GPUBuffer {
+		const needed = alignOffset(Math.max(neededBytes, 16), 16)
+		if (this.#batchReadoutBuffer !== undefined && needed <= this.#batchReadoutCapacity) {
+			return this.#batchReadoutBuffer
+		}
+		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
+			throw new LearnError(
+				`A graphics forward batch readout buffer of ${needed} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: needed, buffer: this.#limits.buffer, binding: this.#limits.binding },
+				},
+			)
+		}
+		this.#batchReadoutBuffer?.destroy()
+		this.#batchReadoutBuffer = createPassBuffer(this.#device, needed)
+		this.#batchReadoutCapacity = needed
+		this.#invalidateStorageBindGroups()
+		return this.#batchReadoutBuffer
+	}
+
+	// Compares two page-id prefix lists for exact identity.
+	#matchesPageIds(left: readonly number[], right: readonly number[]): boolean {
+		if (left.length !== right.length) return false
+		for (let index = 0; index < left.length; index += 1) {
+			if (left[index] !== right[index]) return false
+		}
+		return true
+	}
+
+	// Assigns each active span a unique GPU batch slot and uploads CPU KV/delta only on misses.
+	#assignBatchSlots(
+		spans: readonly BatchSpan[],
+		spanRows: readonly number[],
+		slotBuffer: GPUBuffer,
+		slotBytes: number,
+		attnCount: number,
+		attnLayerBytes: number,
+		attnSlotBytes: number,
+		deltaCount: number,
+		winElems: number,
+		deltaLayerBytes: number,
+	): readonly number[] {
+		const { groups, head } = this.#context.architecture
+		const spanWidth = groups * head
+		const capacity = this.#batchSlotCapacity
+		const claimed = new Set<number>()
+		const assigned: number[] = Array.from({ length: spans.length }, () => -1)
+		for (let index = 0; index < spans.length; index += 1) {
+			const span = spans[index]
+			const count = spanRows[index] ?? 0
+			if (span === undefined || count === 0) continue
+			const pageBlock = span.pages[0]?.block ?? 1
+			const prefixPageCount =
+				attnCount === 0 || span.past === 0 ? 0 : Math.ceil(span.past / pageBlock)
+			const prefixPageIds = span.pages.slice(0, prefixPageCount).map((page) => page.id)
+			const deltaRec = span.delta === undefined ? undefined : this.#batchDeltaSlots.get(span.delta)
+			const deltaCandidate =
+				span.past > 0 &&
+				span.delta !== undefined &&
+				deltaRec !== undefined &&
+				deltaRec.slot >= 0 &&
+				deltaRec.slot < capacity &&
+				!claimed.has(deltaRec.slot) &&
+				deltaRec.past === span.past &&
+				matchesDeltaStamp(span.delta, deltaRec.stamp)
+					? deltaRec.slot
+					: -1
+			const pageCandidate =
+				deltaCandidate >= 0 || span.past === 0 || attnCount === 0
+					? deltaCandidate
+					: this.#batchSlots.findIndex(
+							(meta, slotIdx) =>
+								!claimed.has(slotIdx) &&
+								meta.past === span.past &&
+								this.#matchesPageIds(meta.pageIds, prefixPageIds),
+						)
+			const slot = pageCandidate >= 0 ? pageCandidate : this.#pickFreeBatchSlot(claimed)
+			claimed.add(slot)
+			assigned[index] = slot
+			if (span.past === 0) {
+				this.#batchSlots[slot] = { pageIds: [], past: -1, lastUsed: 0 }
+				continue
+			}
+			const meta = this.#batchSlots[slot]
+			const kvHit =
+				attnCount === 0 ||
+				(meta !== undefined &&
+					meta.past === span.past &&
+					this.#matchesPageIds(meta.pageIds, prefixPageIds))
+			const deltaHit =
+				deltaCount === 0 ||
+				(span.delta !== undefined &&
+					deltaRec !== undefined &&
+					deltaRec.slot === slot &&
+					deltaRec.past === span.past &&
+					matchesDeltaStamp(span.delta, deltaRec.stamp))
+			if (!kvHit || !deltaHit) {
+				this.#batchSlots[slot] = { pageIds: [], past: -1, lastUsed: 0 }
+			}
+			if (!kvHit) {
+				const kBuf = new Float32Array(span.past * spanWidth)
+				const vBuf = new Float32Array(span.past * spanWidth)
+				const firstFormat = span.pages[0]?.format ?? 'F32'
+				for (let aRank = 0; aRank < attnCount; aRank += 1) {
+					if (firstFormat === 'F32') {
+						for (let pageIdx = 0; pageIdx < prefixPageCount; pageIdx += 1) {
+							const page = span.pages[pageIdx]
+							if (page === undefined) continue
+							const startPos = pageIdx * pageBlock
+							const rowsInPage = Math.min(pageBlock, span.past - startPos)
+							const elems = rowsInPage * spanWidth
+							const kByte = aRank * 2 * page.block * page.stride
+							const vByte = (aRank * 2 + 1) * page.block * page.stride
+							kBuf.set(new Float32Array(page.buffer, kByte, elems), startPos * spanWidth)
+							vBuf.set(new Float32Array(page.buffer, vByte, elems), startPos * spanWidth)
+						}
+					} else {
+						for (let pos = 0; pos < span.past; pos += 1) {
+							const pageIdx = Math.floor(pos / pageBlock)
+							const page = span.pages[pageIdx]
+							if (page === undefined) continue
+							const inPage = pos - pageIdx * pageBlock
+							readCacheRow(page, aRank, false, inPage, kBuf, pos * spanWidth, spanWidth)
+							readCacheRow(page, aRank, true, inPage, vBuf, pos * spanWidth, spanWidth)
+						}
+					}
+					const baseByte = slot * slotBytes + aRank * 2 * attnLayerBytes
+					this.#device.queue.writeBuffer(slotBuffer, baseByte, kBuf)
+					this.#device.queue.writeBuffer(slotBuffer, baseByte + attnLayerBytes, vBuf)
+				}
+			}
+			if (!deltaHit && span.delta !== undefined) {
+				for (let dRank = 0; dRank < deltaCount; dRank += 1) {
+					const win = span.delta.windows[dRank]
+					const mat = span.delta.matrices[dRank]
+					const deltaBase = slot * slotBytes + attnSlotBytes + dRank * deltaLayerBytes
+					if (win !== undefined && win.byteLength > 0) {
+						this.#device.queue.writeBuffer(
+							slotBuffer,
+							deltaBase,
+							win.buffer,
+							win.byteOffset,
+							win.byteLength,
+						)
+					}
+					if (mat !== undefined && mat.byteLength > 0) {
+						this.#device.queue.writeBuffer(
+							slotBuffer,
+							deltaBase + 4 * winElems,
+							mat.buffer,
+							mat.byteOffset,
+							mat.byteLength,
+						)
+					}
+				}
+			}
+		}
+		return assigned
+	}
+
+	// Picks the least-recently-used unclaimed GPU batch slot.
+	#pickFreeBatchSlot(claimed: ReadonlySet<number>): number {
+		let bestSlot = 0
+		let bestUsed = Number.POSITIVE_INFINITY
+		for (let slot = 0; slot < this.#batchSlotCapacity; slot += 1) {
+			if (claimed.has(slot)) continue
+			const used = this.#batchSlots[slot]?.lastUsed ?? 0
+			if (used < bestUsed) {
+				bestUsed = used
+				bestSlot = slot
+			}
+		}
+		return bestSlot
+	}
+
+	// Uploads packed token ids or multimodal embeddings and packed per-row rotary angles.
+	#uploadBatchInputs(
+		spans: readonly BatchSpan[],
+		spanRows: readonly number[],
+		rowOffsets: Uint32Array,
+		total: number,
+		hasImages: boolean,
+		rotaryOverride: GPUBuffer | undefined,
+	): void {
+		const { dimension, rotary } = this.#context.architecture
+		const { activations, residual, normed } = this.#layout
+		const [state] = this.#buffers
+		if (!hasImages) {
+			const ids = new Uint32Array(total)
+			for (let index = 0; index < spans.length; index += 1) {
+				const span = spans[index]
+				const baseRow = rowOffsets[index] ?? 0
+				if (span === undefined) continue
+				for (let step = 0; step < span.entries.length; step += 1) {
+					const entry = span.entries[step]
+					if (typeof entry === 'number') ids[baseRow + step] = entry
+				}
+			}
+			this.#device.queue.writeBuffer(state, 4 * (activations + normed), ids)
+		} else {
+			const embPatch = this.#patch?.entry('token_embd')?.values
+			const packed = new Float32Array(total * dimension)
+			for (let index = 0; index < spans.length; index += 1) {
+				const span = spans[index]
+				const count = spanRows[index] ?? 0
+				const baseRow = rowOffsets[index] ?? 0
+				if (span === undefined || count === 0) continue
+				const rows = this.#buildMultimodalRows(span.entries, 0, count, embPatch)
+				packed.set(rows, baseRow * dimension)
+			}
+			this.#device.queue.writeBuffer(state, 4 * (activations + residual), packed)
+		}
+		if (rotaryOverride !== undefined) {
+			const pairs = rotary / 2
+			const rotOut = new Float32Array(total * rotary)
+			const table = this.#rotaryTable
+			const axes = this.#rotaryAxes
+			for (let index = 0; index < spans.length; index += 1) {
+				const span = spans[index]
+				const count = spanRows[index] ?? 0
+				const baseRow = rowOffsets[index] ?? 0
+				if (span === undefined || count === 0) continue
+				for (let step = 0; step < count; step += 1) {
+					const fallback = span.past + step
+					const pos = span.positions[step]
+					const row = baseRow + step
+					for (let pair = 0; pair < pairs; pair += 1) {
+						const axis = axes[pair] ?? 3
+						const coord =
+							pos === undefined
+								? axis < 3
+									? fallback
+									: 0
+								: axis === 0
+									? pos[0]
+									: axis === 1
+										? pos[1]
+										: axis === 2
+											? pos[2]
+											: 0
+						const tableIdx = 2 * (coord * pairs + pair)
+						const outIdx = 2 * (row * pairs + pair)
+						rotOut[outIdx] = table[tableIdx] ?? 1
+						rotOut[outIdx + 1] = table[tableIdx + 1] ?? 0
+					}
+				}
+			}
+			this.#device.queue.writeBuffer(rotaryOverride, 0, rotOut)
+		}
+	}
+
+	// Plans every compute dispatch and GPU-to-GPU copy for one single-encoder batch iteration.
+	#buildBatchOps(options: {
+		readonly spans: readonly BatchSpan[]
+		readonly spanRows: readonly number[]
+		readonly rowOffsets: Uint32Array
+		readonly spanSlots: readonly number[]
+		readonly total: number
+		readonly hasImages: boolean
+		readonly slotBuffer: GPUBuffer
+		readonly slotBytes: number
+		readonly attnCount: number
+		readonly attnLayerBytes: number
+		readonly attnSlotBytes: number
+		readonly deltaCount: number
+		readonly deltaLayerBytes: number
+		readonly readoutRows: readonly number[]
+		readonly readoutChunkCap: number
+		readonly batchReadoutBuffer: GPUBuffer | undefined
+		readonly readoutBufIdx: number
+		readonly rotaryBufIdx: number
+		readonly staging: GPUBuffer
+		readonly readoutBytes: number
+	}): {
+		readonly ops: ReadonlyArray<
+			| { readonly op: 'pass'; readonly pass: PassDispatch }
+			| {
+					readonly op: 'copy'
+					readonly src: GPUBuffer
+					readonly srcOff: number
+					readonly dst: GPUBuffer
+					readonly dstOff: number
+					readonly bytes: number
+			  }
+		>
+		readonly kvReadbacks: ReadonlyArray<{
+			readonly spanIndex: number
+			readonly attnRank: number
+			readonly keyByte: number
+			readonly valByte: number
+			readonly count: number
+		}>
+		readonly deltaReadbacks: ReadonlyArray<{
+			readonly spanIndex: number
+			readonly deltaRank: number
+			readonly byteOffset: number
+		}>
+	} {
+		const {
+			spans,
+			spanRows,
+			rowOffsets,
+			spanSlots,
+			total,
+			hasImages,
+			slotBuffer,
+			slotBytes,
+			attnCount,
+			attnLayerBytes,
+			attnSlotBytes,
+			deltaLayerBytes,
+			readoutRows,
+			readoutChunkCap,
+			batchReadoutBuffer,
+			readoutBufIdx,
+			rotaryBufIdx,
+			staging,
+			readoutBytes,
+		} = options
+		const { architecture } = this.#context
+		const { family, layers, dimension, queries, groups, head, rotary, vocabulary, epsilon, delta } =
+			architecture
+		const { gated, interleaved } = ARCHITECTURE_FAMILIES[family]
+		const {
+			activations,
+			projected,
+			attended,
+			residual,
+			normed,
+			gated: gatedOff,
+			logits,
+		} = this.#layout
+		const [stateBuf] = this.#buffers
+		const state = this.#state()
+		const base = this.#layout.weights
+		const sectionBuffer = this.#sectionBufferIndex()
+		const projection = computeProjection(architecture)
+		const width = queries * head
+		const spanWidth = groups * head
+		const keyed = (gated ? 2 : 1) * width
+		const pitch = (gated ? 2 : 1) * head
+		const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
+		const channels = delta === undefined ? 0 : computeChannels(delta)
+		const inner = delta === undefined ? 0 : delta.values * delta.head
+		const layerInput = this.#input(total, 0, layers)
+		const ops: Array<
+			| { readonly op: 'pass'; readonly pass: PassDispatch }
+			| {
+					readonly op: 'copy'
+					readonly src: GPUBuffer
+					readonly srcOff: number
+					readonly dst: GPUBuffer
+					readonly dstOff: number
+					readonly bytes: number
+			  }
+		> = []
+		const kvReadbacks: Array<{
+			readonly spanIndex: number
+			readonly attnRank: number
+			readonly keyByte: number
+			readonly valByte: number
+			readonly count: number
+		}> = []
+		const deltaReadbacks: Array<{
+			readonly spanIndex: number
+			readonly deltaRank: number
+			readonly byteOffset: number
+		}> = []
+		if (!hasImages) {
+			const embPatch = this.#sectionLayout?.entries.get('top:token_embd')
+			const embedPasses = buildEmbedPasses(
+				this.#limits,
+				state,
+				embPatch === undefined
+					? { ...this.#weights.embedding, offset: this.#weights.embedding.offset - base }
+					: { offset: embPatch.offset, format: 'F32', rows: embPatch.rows },
+				{
+					columns: dimension,
+					ids: activations + normed,
+					destination: activations + residual,
+					count: total,
+					...(embPatch === undefined ? {} : { buffer: sectionBuffer }),
+				},
+			)
+			for (const pass of embedPasses) ops.push({ op: 'pass', pass })
+		}
+		let attnRank = 0
+		let deltaRank = 0
+		let kvCursor = readoutBytes
+		let deltaCursor = readoutBytes + attnCount * 2 * total * spanWidth * 4
+		for (let layer = 0; layer < layers; layer += 1) {
+			const block = this.#weights.blocks[layer]
+			const cache = this.#layout.blocks[layer]
+			if (block === undefined || cache === undefined) continue
+			if (block.mixer === 'attention' && cache.mixer === 'attention') {
+				const attnPasses = buildAttentionPasses(layerInput, layer)
+				const firstRotate = attnPasses.findIndex((pass) => pass.program === 'rotate')
+				const attendIdx = attnPasses.findIndex((pass) => pass.program === 'attend')
+				for (const pass of attnPasses.slice(0, firstRotate)) ops.push({ op: 'pass', pass })
+				ops.push({
+					op: 'pass',
+					pass: buildRotatePass(this.#limits, state, 0, {
+						base: activations + projected,
+						stride: projection,
+						heads: queries,
+						pitch,
+						pairs: rotary / 2,
+						interleaved,
+						past: 0,
+						count: total,
+						buffer: rotaryBufIdx,
+					}),
+				})
+				ops.push({
+					op: 'pass',
+					pass: buildRotatePass(this.#limits, state, 0, {
+						base: activations + projected + keyed,
+						stride: projection,
+						heads: groups,
+						pitch: head,
+						pairs: rotary / 2,
+						interleaved,
+						past: 0,
+						count: total,
+						buffer: rotaryBufIdx,
+					}),
+				})
+				for (let sIdx = 0; sIdx < spans.length; sIdx += 1) {
+					const span = spans[sIdx]
+					const count = spanRows[sIdx] ?? 0
+					const baseRow = rowOffsets[sIdx] ?? 0
+					const slot = spanSlots[sIdx] ?? -1
+					if (span === undefined || count === 0 || slot < 0) continue
+					const slotKeysByte = slot * slotBytes + attnRank * 2 * attnLayerBytes
+					const slotValsByte = slotKeysByte + attnLayerBytes
+					if (span.past > 0) {
+						const pastBytes = 4 * span.past * spanWidth
+						ops.push({
+							op: 'copy',
+							src: slotBuffer,
+							srcOff: slotKeysByte,
+							dst: stateBuf,
+							dstOff: 4 * cache.keys,
+							bytes: pastBytes,
+						})
+						ops.push({
+							op: 'copy',
+							src: slotBuffer,
+							srcOff: slotValsByte,
+							dst: stateBuf,
+							dstOff: 4 * cache.values,
+							bytes: pastBytes,
+						})
+					}
+					ops.push({
+						op: 'pass',
+						pass: buildCopyPass(this.#limits, state, {
+							count,
+							width: spanWidth,
+							source: {
+								offset: activations + projected + baseRow * projection + keyed,
+								stride: projection,
+							},
+							destination: { offset: cache.keys + span.past * spanWidth, stride: spanWidth },
+						}),
+					})
+					ops.push({
+						op: 'pass',
+						pass: buildCopyPass(this.#limits, state, {
+							count,
+							width: spanWidth,
+							source: {
+								offset: activations + projected + baseRow * projection + keyed + spanWidth,
+								stride: projection,
+							},
+							destination: { offset: cache.values + span.past * spanWidth, stride: spanWidth },
+						}),
+					})
+					ops.push({
+						op: 'pass',
+						pass: buildAttendPass(this.#limits, state, {
+							query: {
+								offset: activations + projected + baseRow * projection,
+								stride: projection,
+								pitch,
+							},
+							keys: cache.keys,
+							values: cache.values,
+							span: spanWidth,
+							destination: { offset: activations + attended + baseRow * width, stride: width },
+							past: span.past,
+							count,
+							heads: queries,
+							ratio: queries / groups,
+							width: head,
+						}),
+					})
+					const newKvBytes = 4 * count * spanWidth
+					const appendOff = 4 * span.past * spanWidth
+					ops.push({
+						op: 'copy',
+						src: stateBuf,
+						srcOff: 4 * cache.keys + appendOff,
+						dst: slotBuffer,
+						dstOff: slotKeysByte + appendOff,
+						bytes: newKvBytes,
+					})
+					ops.push({
+						op: 'copy',
+						src: stateBuf,
+						srcOff: 4 * cache.values + appendOff,
+						dst: slotBuffer,
+						dstOff: slotValsByte + appendOff,
+						bytes: newKvBytes,
+					})
+					ops.push({
+						op: 'copy',
+						src: stateBuf,
+						srcOff: 4 * cache.keys + appendOff,
+						dst: staging,
+						dstOff: kvCursor,
+						bytes: newKvBytes,
+					})
+					ops.push({
+						op: 'copy',
+						src: stateBuf,
+						srcOff: 4 * cache.values + appendOff,
+						dst: staging,
+						dstOff: kvCursor + newKvBytes,
+						bytes: newKvBytes,
+					})
+					kvReadbacks.push({
+						spanIndex: sIdx,
+						attnRank,
+						keyByte: kvCursor,
+						valByte: kvCursor + newKvBytes,
+						count,
+					})
+					kvCursor += 2 * newKvBytes
+				}
+				for (const pass of attnPasses.slice(attendIdx + 1)) ops.push({ op: 'pass', pass })
+				attnRank += 1
+			} else if (block.mixer === 'delta' && cache.mixer === 'delta' && delta !== undefined) {
+				const deltaPasses = buildDeltaPasses(layerInput, layer)
+				const convIdx = deltaPasses.findIndex((pass) => pass.program === 'convolve')
+				const recurIdx = deltaPasses.findIndex((pass) => pass.program === 'recur')
+				for (const pass of deltaPasses.slice(0, convIdx)) ops.push({ op: 'pass', pass })
+				const tapsPatch = this.#sectionLayout?.entries.get(`${layer}:ssm_conv1d`)
+				const biasPatch = this.#sectionLayout?.entries.get(`${layer}:ssm_dt`)
+				const decayPatch = this.#sectionLayout?.entries.get(`${layer}:ssm_a`)
+				for (let sIdx = 0; sIdx < spans.length; sIdx += 1) {
+					const span = spans[sIdx]
+					const count = spanRows[sIdx] ?? 0
+					const baseRow = rowOffsets[sIdx] ?? 0
+					const slot = spanSlots[sIdx] ?? -1
+					if (span === undefined || count === 0 || slot < 0) continue
+					const slotDeltaByte = slot * slotBytes + attnSlotBytes + deltaRank * deltaLayerBytes
+					const cold = span.past === 0
+					if (!cold) {
+						ops.push({
+							op: 'copy',
+							src: slotBuffer,
+							srcOff: slotDeltaByte,
+							dst: stateBuf,
+							dstOff: 4 * cache.window,
+							bytes: deltaLayerBytes,
+						})
+					}
+					const rowBase = activations + projected + baseRow * deltaStride
+					const betasBase = rowBase + channels + inner
+					ops.push({
+						op: 'pass',
+						pass: buildConvolvePass(this.#limits, state, tapsPatch?.offset ?? block.taps - base, {
+							rows: rowBase,
+							stride: deltaStride,
+							window: cache.window,
+							count,
+							channels,
+							cold,
+							...(tapsPatch === undefined ? {} : { buffer: sectionBuffer }),
+						}),
+					})
+					ops.push({
+						op: 'pass',
+						pass: buildUnitPass(this.#limits, state, {
+							base: rowBase,
+							stride: deltaStride,
+							rows: 2 * delta.keys,
+							width: delta.head,
+							epsilon,
+							count,
+						}),
+					})
+					ops.push({
+						op: 'pass',
+						pass: buildSigmoidPass(this.#limits, state, {
+							count,
+							width: delta.values,
+							source: { offset: betasBase, stride: deltaStride, span: delta.values, pitch: 0 },
+							destination: { offset: betasBase, stride: deltaStride },
+						}),
+					})
+					ops.push({
+						op: 'pass',
+						pass: buildDecayPass(
+							this.#limits,
+							state,
+							{
+								bias: biasPatch?.offset ?? block.bias - base,
+								factor: decayPatch?.offset ?? block.decay - base,
+								...(biasPatch === undefined ? {} : { biasBuffer: sectionBuffer }),
+								...(decayPatch === undefined ? {} : { factorBuffer: sectionBuffer }),
+							},
+							{ base: betasBase + delta.values, stride: deltaStride, width: delta.values, count },
+						),
+					})
+					ops.push({
+						op: 'pass',
+						pass: buildRecurPass(this.#limits, state, {
+							rows: rowBase,
+							cells: cache.matrix,
+							destination: {
+								offset: activations + gatedOff + inner + baseRow * 2 * inner,
+								spacing: 2 * inner,
+							},
+							count,
+							keys: delta.keys,
+							values: delta.values,
+							width: delta.head,
+							stride: deltaStride,
+							cold,
+						}),
+					})
+					ops.push({
+						op: 'copy',
+						src: stateBuf,
+						srcOff: 4 * cache.window,
+						dst: slotBuffer,
+						dstOff: slotDeltaByte,
+						bytes: deltaLayerBytes,
+					})
+					if (span.delta !== undefined) {
+						ops.push({
+							op: 'copy',
+							src: stateBuf,
+							srcOff: 4 * cache.window,
+							dst: staging,
+							dstOff: deltaCursor,
+							bytes: deltaLayerBytes,
+						})
+						deltaReadbacks.push({ spanIndex: sIdx, deltaRank, byteOffset: deltaCursor })
+						deltaCursor += deltaLayerBytes
+					}
+				}
+				for (const pass of deltaPasses.slice(recurIdx + 1)) ops.push({ op: 'pass', pass })
+				deltaRank += 1
+			}
+			for (const pass of buildFeedPasses(layerInput, layer)) ops.push({ op: 'pass', pass })
+		}
+		if (readoutRows.length > 0) {
+			const [normOffset, normBuffer] = this.#resolveOutputNorm()
+			const [readoutMatrix, readoutBuffer] = this.#resolveReadoutMatrix()
+			const firstReadout = readoutRows[0] ?? 0
+			const contiguous = readoutRows.every((row, index) => row === firstReadout + index)
+			if (contiguous) {
+				ops.push({
+					op: 'pass',
+					pass: buildNormalizePass(this.#limits, state, normOffset, {
+						width: dimension,
+						epsilon,
+						count: readoutRows.length,
+						heads: 1,
+						source: {
+							offset: activations + residual + firstReadout * dimension,
+							stride: dimension,
+							pitch: dimension,
+						},
+						destination: { offset: activations + normed, stride: dimension, pitch: dimension },
+						...(normBuffer === 1 ? {} : { buffer: normBuffer }),
+					}),
+				})
+			} else {
+				for (let rIdx = 0; rIdx < readoutRows.length; rIdx += 1) {
+					const srcRow = readoutRows[rIdx] ?? 0
+					ops.push({
+						op: 'pass',
+						pass: buildNormalizePass(this.#limits, state, normOffset, {
+							width: dimension,
+							epsilon,
+							count: 1,
+							heads: 1,
+							source: {
+								offset: activations + residual + srcRow * dimension,
+								stride: dimension,
+								pitch: dimension,
+							},
+							destination: {
+								offset: activations + normed + rIdx * dimension,
+								stride: dimension,
+								pitch: dimension,
+							},
+							...(normBuffer === 1 ? {} : { buffer: normBuffer }),
+						}),
+					})
+				}
+			}
+			if (readoutRows.length === 1 || batchReadoutBuffer === undefined) {
+				const multPasses = buildMultiplyPasses(this.#limits, state, readoutMatrix, {
+					columns: dimension,
+					count: 1,
+					source: activations + normed,
+					destination: { offset: activations + logits, stride: vocabulary },
+					...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
+				})
+				for (const pass of multPasses) ops.push({ op: 'pass', pass })
+				ops.push({
+					op: 'copy',
+					src: stateBuf,
+					srcOff: 4 * (activations + logits),
+					dst: staging,
+					dstOff: 0,
+					bytes: 4 * vocabulary,
+				})
+			} else {
+				for (let c0 = 0; c0 < readoutRows.length; c0 += readoutChunkCap) {
+					const cLen = Math.min(readoutChunkCap, readoutRows.length - c0)
+					const readoutState: PassBinding = {
+						buffer: readoutBufIdx,
+						offset: 0,
+						size: alignOffset(4 * cLen * (dimension + vocabulary), 16),
+					}
+					ops.push({
+						op: 'copy',
+						src: stateBuf,
+						srcOff: 4 * (activations + normed + c0 * dimension),
+						dst: batchReadoutBuffer,
+						dstOff: 0,
+						bytes: 4 * cLen * dimension,
+					})
+					const multPasses = buildMultiplyPasses(this.#limits, readoutState, readoutMatrix, {
+						columns: dimension,
+						count: cLen,
+						source: 0,
+						destination: { offset: cLen * dimension, stride: vocabulary },
+						...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
+					})
+					for (const pass of multPasses) ops.push({ op: 'pass', pass })
+					ops.push({
+						op: 'copy',
+						src: batchReadoutBuffer,
+						srcOff: 4 * cLen * dimension,
+						dst: staging,
+						dstOff: 4 * c0 * vocabulary,
+						bytes: 4 * cLen * vocabulary,
+					})
+				}
+			}
+		}
+		return { ops, kvReadbacks, deltaReadbacks }
+	}
+
+	// Encodes interleaved compute passes and GPU-to-GPU copies into one single `GPUCommandEncoder`.
+	#encodeBatchOps(
+		encoder: GPUCommandEncoder,
+		ops: ReadonlyArray<
+			| { readonly op: 'pass'; readonly pass: PassDispatch }
+			| {
+					readonly op: 'copy'
+					readonly src: GPUBuffer
+					readonly srcOff: number
+					readonly dst: GPUBuffer
+					readonly dstOff: number
+					readonly bytes: number
+			  }
+		>,
+		resolved: ReadonlyArray<
+			readonly [pass: PassDispatch, pipeline: GPUComputePipeline, key: string]
+		>,
+		buffers: readonly GPUBuffer[],
+		uniform: GPUBuffer,
+		uniformStride: number,
+	): void {
+		let openPass: GPUComputePassEncoder | undefined = undefined
+		let passCursor = 0
+		for (let index = 0; index < ops.length; index += 1) {
+			const item = ops[index]
+			if (item === undefined) continue
+			if (item.op === 'copy') {
+				if (openPass !== undefined) {
+					openPass.end()
+					openPass = undefined
+				}
+				if (item.bytes > 0) {
+					encoder.copyBufferToBuffer(item.src, item.srcOff, item.dst, item.dstOff, item.bytes)
+				}
+				continue
+			}
+			const resolvedPass = resolved[passCursor]
+			const offset = passCursor * uniformStride
+			passCursor += 1
+			if (resolvedPass === undefined) continue
+			const [pass, pipeline, key] = resolvedPass
+			if (openPass === undefined) openPass = encoder.beginComputePass()
+			this.#encodeCachedPass(openPass, buffers, pass, pipeline, key, uniform, offset, uniformStride)
+		}
+		openPass?.end()
 	}
 
 	// Returns how the device was lost, when it is lost by the time the host's queued tasks have run.

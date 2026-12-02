@@ -1,5 +1,6 @@
 import type {
 	BackwardInterface,
+	BatchForwardInterface,
 	ByteSourceInterface,
 	SelectForwardInterface,
 	ThreadHostInterface,
@@ -112,7 +113,7 @@ export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInte
 export async function createGraphicsForward(
 	options: GraphicsForwardOptions,
 	signal?: AbortSignal,
-): Promise<SelectForwardInterface> {
+): Promise<SelectForwardInterface & BatchForwardInterface> {
 	checkSignal(signal, 'The graphics forward')
 	if (!('gpu' in navigator)) {
 		throw new LearnError('The page offers no WebGPU, which the graphics forward runs on.', {
@@ -205,7 +206,7 @@ export function createGraphicsWorker(port: GraphicsWorkerPort): GraphicsWorker {
 export async function createWorkerForward(
 	options: WorkerForwardOptions,
 	signal?: AbortSignal,
-): Promise<SelectForwardInterface> {
+): Promise<SelectForwardInterface & BatchForwardInterface> {
 	checkSignal(signal, 'The graphics worker forward')
 	if (typeof Worker !== 'function') {
 		throw new LearnError('The page offers no Web Workers, which the graphics worker runs on.', {

@@ -1,6 +1,10 @@
 import type {
 	AdaptCommand,
+	BatchCommand,
+	BatchForwardInterface,
+	BatchResult,
 	CacheState,
+	DeltaState,
 	Digest,
 	EmbedCommand,
 	LoadCommand,
@@ -19,10 +23,22 @@ import type {
 	SelectResult,
 	ShiftCommand,
 } from '@src/core'
-import type { GraphicsWorkerCall, GraphicsWorkerValue } from '../types.js'
-import { isFiniteNumber, isRecord, isUndefined, literalOf } from '@orkestrel/contract'
+import type {
+	GraphicsWorkerBatchResult,
+	GraphicsWorkerCall,
+	GraphicsWorkerValue,
+} from '../types.js'
+import {
+	isArray,
+	isFiniteNumber,
+	isRecord,
+	isUint8Array,
+	isUndefined,
+	literalOf,
+} from '@orkestrel/contract'
 import {
 	checkDestroyed,
+	countSequenceRows,
 	isCacheState,
 	isPrefillResult,
 	isRoundResult,
@@ -34,10 +50,16 @@ import {
 	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
-import { projectAdapterOptions, projectSectionOptions } from '../helpers.js'
+import {
+	applyBatchPageRows,
+	computeDeltaStamp,
+	matchesDeltaStamp,
+	projectAdapterOptions,
+	projectSectionOptions,
+} from '../helpers.js'
 
 /**
- * Proxies every `ForwardInterface` and `SelectForwardInterface` command to a `GraphicsForward`
+ * Proxies every `ForwardInterface`, `SelectForwardInterface`, and `BatchForwardInterface` command to a `GraphicsForward`
  * hosted inside a dedicated Module Worker with zero main-thread WebGPU API calls and zero-copy
  * `Transferable` replies.
  *
@@ -53,11 +75,17 @@ import { projectAdapterOptions, projectSectionOptions } from '../helpers.js'
  * await forward.destroy()
  * ```
  */
-export class WorkerForward implements SelectForwardInterface {
+export class WorkerForward implements SelectForwardInterface, BatchForwardInterface {
 	readonly #worker: Worker
 	readonly #timeout: number
 	readonly #calls = new Map<number, GraphicsWorkerCall>()
 	readonly #revoke: (() => void) | undefined
+	#batchPages = new WeakMap<ArrayBuffer, { readonly id: number; readonly rows: number }>()
+	#batchDeltas = new WeakMap<
+		DeltaState,
+		{ readonly id: number; readonly past: number; readonly stamp: Float32Array }
+	>()
+	#nextDeltaId = 0
 	#nextId = 0
 	#adapterDigest: Digest | undefined
 	#failure: LearnError | undefined
@@ -196,6 +224,7 @@ export class WorkerForward implements SelectForwardInterface {
 		if (command.adapter === undefined) {
 			await this.#send({ command: 'adapt' }, () => undefined, isUndefined)
 			this.#adapterDigest = undefined
+			this.#resetBatchTracking()
 			return
 		}
 		const scale = command.scale ?? command.adapter.scale
@@ -211,6 +240,7 @@ export class WorkerForward implements SelectForwardInterface {
 				() => undefined,
 				isUndefined,
 			)
+			this.#resetBatchTracking()
 			return
 		}
 		await this.#send(
@@ -219,6 +249,7 @@ export class WorkerForward implements SelectForwardInterface {
 			isUndefined,
 		)
 		this.#adapterDigest = command.adapter.digest
+		this.#resetBatchTracking()
 	}
 
 	/** Attaches or clears an immutable full-rank `Section` patch on the worker's `GraphicsForward`. */
@@ -233,6 +264,7 @@ export class WorkerForward implements SelectForwardInterface {
 			() => undefined,
 			isUndefined,
 		)
+		this.#resetBatchTracking()
 	}
 
 	/** Evaluates teacher-forced cross-entropy `score` on the worker's `GraphicsForward`. */
@@ -253,6 +285,148 @@ export class WorkerForward implements SelectForwardInterface {
 			isUnsharedFloat32Array,
 			[copy.buffer],
 		)
+	}
+
+	/** Runs one coalesced ragged `batch` iteration on the worker's `GraphicsForward` with transferable replies. */
+	async batch(command: BatchCommand): Promise<BatchResult> {
+		checkDestroyed(this.#destroyed, 'The worker forward')
+		if (this.#failure !== undefined) throw this.#failure
+		const { spans, check } = command
+		if (spans.length === 0) return { logits: [] }
+		const spanRows = spans.map((span) => countSequenceRows(span.entries))
+		const transfer: Transferable[] = []
+		const deltaIds: Array<number | undefined> = []
+		const wireSpans = spans.map((span) => {
+			const pageBlock = span.pages[0]?.block ?? 1
+			const prefixPages = span.past === 0 ? 0 : Math.ceil(span.past / pageBlock)
+			const wirePages = span.pages.map((page, pageIdx) => {
+				if (pageIdx < prefixPages) {
+					const neededRows = Math.min(page.block, span.past - pageIdx * page.block)
+					const synced = this.#batchPages.get(page.buffer)
+					if (synced === undefined || synced.id !== page.id || synced.rows < neededRows) {
+						const copy = page.buffer.slice(0)
+						transfer.push(copy)
+						return {
+							id: page.id,
+							format: page.format,
+							block: page.block,
+							stride: page.stride,
+							byteLength: page.buffer.byteLength,
+							buffer: copy,
+						}
+					}
+				}
+				return {
+					id: page.id,
+					format: page.format,
+					block: page.block,
+					stride: page.stride,
+					byteLength: page.buffer.byteLength,
+				}
+			})
+			if (span.delta === undefined) {
+				deltaIds.push(undefined)
+				return {
+					entries: Array.from(span.entries),
+					past: span.past,
+					positions: Array.from(span.positions),
+					pages: wirePages,
+					readout: span.readout,
+				}
+			}
+			const existing = this.#batchDeltas.get(span.delta)
+			const deltaId = existing !== undefined ? existing.id : ++this.#nextDeltaId
+			if (existing === undefined) {
+				this.#batchDeltas.set(span.delta, { id: deltaId, past: -1, stamp: new Float32Array(0) })
+			}
+			deltaIds.push(deltaId)
+			const needsDeltaUpload =
+				span.past > 0 &&
+				(existing === undefined ||
+					existing.past !== span.past ||
+					!matchesDeltaStamp(span.delta, existing.stamp))
+			if (!needsDeltaUpload) {
+				return {
+					entries: Array.from(span.entries),
+					past: span.past,
+					positions: Array.from(span.positions),
+					pages: wirePages,
+					deltaId,
+					readout: span.readout,
+				}
+			}
+			const windows = span.delta.windows.map((win) => {
+				const copy = win.slice()
+				transfer.push(copy.buffer)
+				return copy
+			})
+			const matrices = span.delta.matrices.map((mat) => {
+				const copy = mat.slice()
+				transfer.push(copy.buffer)
+				return copy
+			})
+			return {
+				entries: Array.from(span.entries),
+				past: span.past,
+				positions: Array.from(span.positions),
+				pages: wirePages,
+				deltaId,
+				delta: { past: span.delta.past, windows, matrices },
+				readout: span.readout,
+			}
+		})
+		const reply = await this.#send(
+			{ command: 'batch', spans: wireSpans },
+			check,
+			(value): value is GraphicsWorkerBatchResult => this.#isBatchReply(value),
+			transfer,
+		)
+		for (let index = 0; index < spans.length; index += 1) {
+			const span = spans[index]
+			const count = spanRows[index] ?? 0
+			if (span === undefined || count === 0) continue
+			const kvBytes = reply.kv[index]
+			const firstPage = span.pages[0]
+			if (kvBytes !== undefined && kvBytes.byteLength > 0 && firstPage !== undefined) {
+				const attnLayers = kvBytes.byteLength / (2 * count * firstPage.stride)
+				if (Number.isInteger(attnLayers) && attnLayers > 0) {
+					applyBatchPageRows(span.pages, attnLayers, span.past, count, kvBytes)
+				}
+			}
+			const endPos = span.past + count
+			if (firstPage !== undefined) {
+				const touchedCount = Math.ceil(endPos / firstPage.block)
+				for (let pIdx = 0; pIdx < touchedCount; pIdx += 1) {
+					const page = span.pages[pIdx]
+					if (page === undefined) continue
+					const rowsCovered = Math.min(page.block, endPos - pIdx * page.block)
+					const prev = this.#batchPages.get(page.buffer)
+					const nextRows =
+						prev !== undefined && prev.id === page.id
+							? Math.max(prev.rows, rowsCovered)
+							: rowsCovered
+					this.#batchPages.set(page.buffer, { id: page.id, rows: nextRows })
+				}
+			}
+			const deltaUpdate = reply.deltas[index]
+			const deltaId = deltaIds[index]
+			if (span.delta !== undefined && deltaUpdate !== undefined && deltaId !== undefined) {
+				for (let dIdx = 0; dIdx < deltaUpdate.windows.length; dIdx += 1) {
+					const srcW = deltaUpdate.windows[dIdx]
+					const dstW = span.delta.windows[dIdx]
+					if (srcW !== undefined && dstW !== undefined) dstW.set(srcW)
+					const srcM = deltaUpdate.matrices[dIdx]
+					const dstM = span.delta.matrices[dIdx]
+					if (srcM !== undefined && dstM !== undefined) dstM.set(srcM)
+				}
+				this.#batchDeltas.set(span.delta, {
+					id: deltaId,
+					past: endPos,
+					stamp: computeDeltaStamp(span.delta),
+				})
+			}
+		}
+		return { logits: reply.logits }
 	}
 
 	/** Destroys the worker's `GraphicsForward` and terminates the dedicated Module Worker. */
@@ -351,6 +525,32 @@ export class WorkerForward implements SelectForwardInterface {
 		if (outcome === 'value') {
 			pending.reply.resolve(message['value'])
 		}
+	}
+
+	// Clears batch KV/delta sync maps after adapter or section changes.
+	#resetBatchTracking(): void {
+		this.#batchPages = new WeakMap()
+		this.#batchDeltas = new WeakMap()
+	}
+
+	// Narrows a worker `batch` reply carrying transferred logits, KV slices, and delta updates.
+	#isBatchReply(value: unknown): value is GraphicsWorkerBatchResult {
+		if (!isRecord(value)) return false
+		if (!isArray(value.logits) || !isArray(value.kv) || !isArray(value.deltas)) return false
+		if (!value.logits.every(isUnsharedFloat32Array)) return false
+		if (!value.kv.every((entry) => isUint8Array(entry) && entry.buffer instanceof ArrayBuffer)) {
+			return false
+		}
+		return value.deltas.every(
+			(entry) =>
+				entry === undefined ||
+				(isRecord(entry) &&
+					typeof entry.past === 'number' &&
+					isArray(entry.windows) &&
+					entry.windows.every(isUnsharedFloat32Array) &&
+					isArray(entry.matrices) &&
+					entry.matrices.every(isUnsharedFloat32Array)),
+		)
 	}
 
 	// Records a terminal worker error and rejects every pending call.

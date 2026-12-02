@@ -1,11 +1,21 @@
+import type { CacheFormat } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
-import { Adapter, Backbone, checkSignal, createSampler, Section } from '@src/core'
+import {
+	Adapter,
+	Backbone,
+	BatchScheduler,
+	checkSignal,
+	createSampler,
+	isLearnError,
+	Section,
+} from '@src/core'
 import { createGraphicsForward, createWorkerForward, WorkerForward } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildTinyBase,
 	buildTinyHybridBase,
+	collectGeneration,
 	createBackboneOptions,
 	matchesBits,
 	PASS_BLOCK_TOKENS,
@@ -200,4 +210,162 @@ describe('WorkerForward', { timeout: 120_000 }, () => {
 		const b = await worker.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
 		expect(matchesBits(a, b)).toBe(true)
 	})
+
+	it.for<readonly [name: string, build: () => Uint8Array<ArrayBuffer>, limit: number]>([
+		['llama F32', () => buildTinyBase(), 24],
+		['qwen35 F32', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT],
+	])(
+		'runs BatchScheduler over WorkerForward (%s) with zero main-thread navigator.gpu calls, prefix hits, abort isolation, and exact greedy match vs Backbone',
+		async ([, build, limit]) => {
+			const base = build()
+			const refOpts = await createBackboneOptions(base, limit)
+			const refBackbone = new Backbone(refOpts)
+			onTestFinished(() => refBackbone.destroy())
+
+			const origRequest = navigator.gpu.requestAdapter.bind(navigator.gpu)
+			const mainGpuCalls = createRecorder<readonly [options?: GPURequestAdapterOptions]>()
+			Object.defineProperty(navigator.gpu, 'requestAdapter', {
+				configurable: true,
+				value: (req?: GPURequestAdapterOptions) => {
+					mainGpuCalls.handler(req)
+					return origRequest(req)
+				},
+			})
+			onTestFinished(() => {
+				Object.defineProperty(navigator.gpu, 'requestAdapter', {
+					configurable: true,
+					value: origRequest,
+				})
+			})
+
+			const workerOpts = await createBackboneOptions(base, limit)
+			await workerOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const scheduler = new BatchScheduler({
+				forward: workerForward,
+				tokenizer: workerOpts.tokenizer,
+				architecture: workerOpts.context.architecture,
+				digest: workerOpts.digest,
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache: 'F32',
+			})
+			onTestFinished(() => scheduler.destroy())
+
+			const prompts: ReadonlyArray<readonly number[]> = [
+				[1, 2, 3, 4, 5, 6],
+				[1, 2, 3, 4, 7],
+				[8, 9, 10, 11],
+			]
+			const decodeSteps = 3
+			const expected = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						refBackbone.generate(prompt, {
+							limit: decodeSteps,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+
+			const firstRun = await collectGeneration(
+				scheduler.generate(requireValue(prompts[0], 'first prompt'), {
+					limit: decodeSteps,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(firstRun).toStrictEqual(expected[0])
+
+			const concurrent = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: decodeSteps,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			expect(scheduler.stats().hits).toBeGreaterThanOrEqual(1)
+			expect(concurrent).toStrictEqual(expected)
+
+			const abortCtrl = new AbortController()
+			const victimPrompt = requireValue(prompts[1], 'victim prompt')
+			const siblingPrompt = requireValue(prompts[2], 'sibling prompt')
+			const victimTask = Promise.resolve().then(async () => {
+				const gen = scheduler.generate(
+					victimPrompt,
+					{ limit: decodeSteps, sampler: createSampler({ temperature: 0 }) },
+					abortCtrl.signal,
+				)
+				await gen.next()
+				abortCtrl.abort(new Error('cancel worker slot'))
+				return gen.next().catch((caught: unknown) => caught)
+			})
+			const siblingTask = collectGeneration(
+				scheduler.generate(siblingPrompt, {
+					limit: decodeSteps,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			const [aborted, sibling] = await Promise.all([victimTask, siblingTask])
+			expect(isLearnError(aborted) && aborted.code === 'ABORT').toBe(true)
+			expect(sibling).toStrictEqual(expected[2])
+			expect(mainGpuCalls.count).toBe(0)
+		},
+	)
+
+	it.for<
+		readonly [name: string, build: () => Uint8Array<ArrayBuffer>, limit: number, cache: CacheFormat]
+	>([
+		['llama Q8_0', () => buildTinyBase(), 24, 'Q8_0'],
+		['qwen35 F16', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, 'F16'],
+	])(
+		'supports compressed KV pages (%s) over WorkerForward BatchScheduler with prefix hits',
+		async ([, build, limit, cache]) => {
+			const base = build()
+			const workerOpts = await createBackboneOptions(base, limit)
+			await workerOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const scheduler = new BatchScheduler({
+				forward: workerForward,
+				tokenizer: workerOpts.tokenizer,
+				architecture: workerOpts.context.architecture,
+				digest: workerOpts.digest,
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache,
+			})
+			onTestFinished(() => scheduler.destroy())
+
+			const prompts: ReadonlyArray<readonly number[]> = [
+				[1, 2, 3, 4, 5, 6],
+				[1, 2, 3, 4, 7],
+			]
+			const seed = await collectGeneration(
+				scheduler.generate(requireValue(prompts[0], 'seed prompt'), {
+					limit: 3,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(seed[0].length).toBe(3)
+			const concurrent = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: 3,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			expect(scheduler.stats().hits).toBeGreaterThanOrEqual(1)
+			expect(concurrent.map(([tokens]) => tokens.length)).toStrictEqual([3, 3])
+		},
+	)
 })

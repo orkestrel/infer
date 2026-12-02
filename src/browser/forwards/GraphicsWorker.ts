@@ -1,15 +1,31 @@
-import type { AdapterInterface, ExecutorContext, LearnErrorContext } from '@src/core'
 import type {
+	AdapterInterface,
+	Architecture,
+	BatchPage,
+	BatchSpan,
+	DeltaState,
+	ExecutorContext,
+	LearnErrorContext,
+	RotaryPosition,
+	SequenceEntry,
+} from '@src/core'
+import type {
+	GraphicsWorkerBatchResult,
 	GraphicsWorkerFault,
 	GraphicsWorkerPort,
 	GraphicsWorkerSetup,
 	GraphicsWorkerValue,
 } from '../types.js'
-import { isRecord } from '@orkestrel/contract'
+import { isArray, isArrayBuffer, isRecord } from '@orkestrel/contract'
 import {
 	Adapter,
+	computeDeltaStateSizes,
+	computeMixers,
+	countSequenceRows,
+	isCacheFormat,
 	isLearnError,
 	isPositiveInteger,
+	isUnsharedFloat32Array,
 	LearnError,
 	MEMORY_PAGE,
 	quoteFaultText,
@@ -17,6 +33,7 @@ import {
 } from '@src/core'
 import {
 	collectGraphicsBuffers,
+	extractBatchPageRows,
 	readDeviceLimits,
 	resolveRequiredFeatures,
 	resolveRequiredLimits,
@@ -39,7 +56,10 @@ import { GraphicsForward } from './GraphicsForward.js'
 export class GraphicsWorker {
 	readonly #port: GraphicsWorkerPort
 	readonly #aborted = new Set<number>()
+	readonly #batchPages = new Map<number, BatchPage>()
+	readonly #batchDeltas = new Map<number, DeltaState>()
 	#forward: GraphicsForward | undefined
+	#architecture: Architecture | undefined
 	#adapter: AdapterInterface | undefined
 	#queue: Promise<void> = Promise.resolve()
 	#destroyed = false
@@ -123,6 +143,7 @@ export class GraphicsWorker {
 				}
 				await forward.warmup()
 				this.#forward = forward
+				this.#architecture = setup.architecture
 				this.#adapter = initialAdapter
 				this.#port.postMessage({ ready: true })
 			} catch (cause) {
@@ -282,6 +303,8 @@ export class GraphicsWorker {
 			return undefined
 		}
 		if (command === 'adapt') {
+			this.#batchPages.clear()
+			this.#batchDeltas.clear()
 			const rawAdapter = message['adapter']
 			const digest = message['digest']
 			const scale = typeof message['scale'] === 'number' ? message['scale'] : undefined
@@ -315,6 +338,8 @@ export class GraphicsWorker {
 			return undefined
 		}
 		if (command === 'section') {
+			this.#batchPages.clear()
+			this.#batchDeltas.clear()
 			const rawPatch = message['patch']
 			if (rawPatch !== undefined && isRecord(rawPatch)) {
 				const next = new Section({
@@ -340,9 +365,14 @@ export class GraphicsWorker {
 			const depth = typeof message['depth'] === 'number' ? message['depth'] : 1
 			return forward.prefixes({ tokens, depth, check })
 		}
+		if (command === 'batch') {
+			return this.#runBatch(message, forward, check)
+		}
 		if (command === 'destroy') {
 			this.#destroyed = true
 			this.#adapter = undefined
+			this.#batchPages.clear()
+			this.#batchDeltas.clear()
 			await forward.destroy()
 			return undefined
 		}
@@ -350,6 +380,194 @@ export class GraphicsWorker {
 			`The graphics worker received an unknown command ${quoteFaultText(String(command))}.`,
 			{ code: 'ARGUMENT', context: { command: String(command) } },
 		)
+	}
+
+	// Reconstructs worker-side pages and delta slots, executes `forward.batch`, and packs transferable updates.
+	async #runBatch(
+		message: Readonly<Record<string, unknown>>,
+		forward: GraphicsForward,
+		check: () => void,
+	): Promise<GraphicsWorkerBatchResult> {
+		const architecture = this.#architecture
+		const rawSpans = message['spans']
+		if (architecture === undefined || !isArray(rawSpans)) {
+			throw new LearnError('The graphics worker received a malformed batch command.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const mixers = computeMixers(architecture)
+		const attnCount = mixers.filter((mixer) => mixer === 'attention').length
+		const deltaCount = mixers.filter((mixer) => mixer === 'delta').length
+		const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
+		const activePageIds = new Set<number>()
+		const spans: BatchSpan[] = rawSpans.map((rawSpan) => {
+			if (!isRecord(rawSpan) || !isArray(rawSpan['entries']) || !isArray(rawSpan['pages'])) {
+				throw new LearnError('The graphics worker received a malformed batch span.', {
+					code: 'ARGUMENT',
+				})
+			}
+			const past = typeof rawSpan['past'] === 'number' ? rawSpan['past'] : 0
+			const readout = rawSpan['readout'] === true
+			const entries = this.#narrowEntries(rawSpan['entries'])
+			const positions = isArray(rawSpan['positions'])
+				? this.#narrowPositions(rawSpan['positions'])
+				: []
+			const pages: BatchPage[] = rawSpan['pages'].map((rawPage) => {
+				if (
+					!isRecord(rawPage) ||
+					typeof rawPage['id'] !== 'number' ||
+					!isCacheFormat(rawPage['format']) ||
+					typeof rawPage['block'] !== 'number' ||
+					typeof rawPage['stride'] !== 'number' ||
+					typeof rawPage['byteLength'] !== 'number'
+				) {
+					throw new LearnError('The graphics worker received a malformed batch KV page.', {
+						code: 'ARGUMENT',
+					})
+				}
+				const pageId = rawPage['id']
+				activePageIds.add(pageId)
+				const uploaded = rawPage['buffer']
+				if (isArrayBuffer(uploaded)) {
+					const page: BatchPage = {
+						id: pageId,
+						format: rawPage['format'],
+						block: rawPage['block'],
+						stride: rawPage['stride'],
+						buffer: uploaded,
+					}
+					this.#batchPages.set(pageId, page)
+					return page
+				}
+				const existing = this.#batchPages.get(pageId)
+				if (existing !== undefined) {
+					this.#batchPages.delete(pageId)
+					this.#batchPages.set(pageId, existing)
+					return existing
+				}
+				const fresh: BatchPage = {
+					id: pageId,
+					format: rawPage['format'],
+					block: rawPage['block'],
+					stride: rawPage['stride'],
+					buffer: new ArrayBuffer(rawPage['byteLength']),
+				}
+				this.#batchPages.set(pageId, fresh)
+				return fresh
+			})
+			const deltaId = rawSpan['deltaId']
+			const rawDelta = rawSpan['delta']
+			if (typeof deltaId !== 'number') {
+				return {
+					entries,
+					past,
+					positions,
+					pages,
+					readout,
+				}
+			}
+			const existingDelta = this.#batchDeltas.get(deltaId)
+			const delta: DeltaState = existingDelta ?? {
+				past,
+				windows: Array.from({ length: deltaCount }, () => new Float32Array(windowSize)),
+				matrices: Array.from({ length: deltaCount }, () => new Float32Array(matrixSize)),
+			}
+			if (existingDelta === undefined) {
+				this.#batchDeltas.set(deltaId, delta)
+			}
+			if (isRecord(rawDelta) && isArray(rawDelta['windows']) && isArray(rawDelta['matrices'])) {
+				for (let dIdx = 0; dIdx < deltaCount; dIdx += 1) {
+					const srcW = rawDelta['windows'][dIdx]
+					const dstW = delta.windows[dIdx]
+					if (isUnsharedFloat32Array(srcW) && dstW !== undefined) dstW.set(srcW)
+					const srcM = rawDelta['matrices'][dIdx]
+					const dstM = delta.matrices[dIdx]
+					if (isUnsharedFloat32Array(srcM) && dstM !== undefined) dstM.set(srcM)
+				}
+			}
+			return {
+				entries,
+				past,
+				positions,
+				pages,
+				delta,
+				readout,
+			}
+		})
+		const spanRows = spans.map((span) => countSequenceRows(span.entries))
+		const result = await forward.batch({ spans, check })
+		const kv = spans.map((span, index) =>
+			extractBatchPageRows(span.pages, attnCount, span.past, spanRows[index] ?? 0),
+		)
+		const deltas = spans.map((span) =>
+			span.delta === undefined
+				? undefined
+				: {
+						past: span.past + (spanRows[spans.indexOf(span)] ?? 0),
+						windows: span.delta.windows.map((win) => win.slice()),
+						matrices: span.delta.matrices.map((mat) => mat.slice()),
+					},
+		)
+		if (this.#batchPages.size > 1024) {
+			for (const pageId of this.#batchPages.keys()) {
+				if (this.#batchPages.size <= 512) break
+				if (!activePageIds.has(pageId)) this.#batchPages.delete(pageId)
+			}
+		}
+		return { logits: result.logits, kv, deltas }
+	}
+
+	// Narrows wire-cloned sequence entries into typed `SequenceEntry` values.
+	#narrowEntries(raw: readonly unknown[]): readonly SequenceEntry[] {
+		const out: SequenceEntry[] = []
+		for (const item of raw) {
+			if (typeof item === 'number') {
+				out.push(item)
+				continue
+			}
+			if (
+				isRecord(item) &&
+				isRecord(item['grid']) &&
+				typeof item['grid']['width'] === 'number' &&
+				typeof item['grid']['height'] === 'number' &&
+				typeof item['grid']['columns'] === 'number' &&
+				typeof item['grid']['rows'] === 'number' &&
+				item['values'] instanceof Float32Array &&
+				typeof item['digest'] === 'string'
+			) {
+				out.push({
+					grid: {
+						width: item['grid']['width'],
+						height: item['grid']['height'],
+						columns: item['grid']['columns'],
+						rows: item['grid']['rows'],
+					},
+					values: item['values'],
+					digest: item['digest'],
+				})
+				continue
+			}
+			throw new LearnError('The graphics worker received a malformed batch sequence entry.', {
+				code: 'ARGUMENT',
+			})
+		}
+		return out
+	}
+
+	// Narrows wire-cloned rotary position tuples into typed `RotaryPosition` triples.
+	#narrowPositions(raw: readonly unknown[]): readonly RotaryPosition[] {
+		const out: RotaryPosition[] = []
+		for (const item of raw) {
+			if (
+				isArray(item) &&
+				typeof item[0] === 'number' &&
+				typeof item[1] === 'number' &&
+				typeof item[2] === 'number'
+			) {
+				out.push([item[0], item[1], item[2]])
+			}
+		}
+		return out
 	}
 
 	// Returns a cooperative pass check callback bound to one pending worker command id.

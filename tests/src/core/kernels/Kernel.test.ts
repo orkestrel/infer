@@ -6,23 +6,30 @@ import {
 	computeChannels,
 	computeMemoryLayout,
 	computeVisionLayout,
+	createSerialExecutor,
 	gateRows,
 	isLearnError,
 	Kernel,
 	multiplyRows,
 	widenTensor,
+	writeNormedRows,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	attendReferenceRows,
 	buildPassMatrix,
+	buildTinyBase,
 	buildTinyProjector,
+	computeParity,
 	computeRelativeError,
 	createEncoderOptions,
+	createReorderedNormalizeExecutor,
+	runReorderedNormalize,
 	TINY_PROJECTORS,
 	createBlockContext,
 	createContext,
 	matchesBits,
+	PARITY_DIGEST,
 	readRegion,
 	readTilePass,
 	TEST_ARCHITECTURE,
@@ -323,5 +330,51 @@ describe('Kernel', () => {
 			'ARGUMENT',
 			'ARGUMENT',
 		])
+	})
+
+	it('breaks bit-equality and PARITY_DIGEST when strict f64 square accumulation in WASM normalize is reordered', async () => {
+		const strictCtx = createContext({ strict: true, compiled: true })
+		const refCtx = createContext({ strict: true, compiled: false })
+		const reorderedCtx = createContext({ strict: true, compiled: false })
+		const width = 64
+		const gainByte = TEST_WEIGHTS
+		const sourceOff = computeActivationOffset(TEST_ARCHITECTURE, 48)
+		const targetOff = sourceOff + width
+		const strictView = new Float32Array(strictCtx.memory.buffer)
+		const refView = new Float32Array(refCtx.memory.buffer)
+		const reorderedView = new Float32Array(reorderedCtx.memory.buffer)
+		// Construct a width-64 row whose left-to-right vs reversed f64 square sum straddles an f32
+		// rounding midpoint on lane 1 (x[1] = 1.0, gain = 1.0), proving pure f64 order sensitivity.
+		const inputs = new Float32Array(width)
+		inputs[0] = 7.937249183654785
+		inputs[1] = 1
+		inputs[2] = 0.0019409217638894916
+		inputs[3] = 4.842304406338371e-7
+		for (let index = 11; index < width; index += 1) {
+			inputs[index] = 5.6545932380913655e-8
+		}
+		const gains = new Float32Array(width).fill(1)
+		for (const view of [strictView, refView, reorderedView]) {
+			view.set(gains, gainByte / 4)
+			view.set(inputs, sourceOff)
+		}
+		new Kernel(strictCtx).normalize(
+			{ gain: gainByte, source: sourceOff, target: targetOff, rows: 1, width, epsilon: 1e-6 },
+			0,
+			1,
+		)
+		writeNormedRows(refView, gainByte / 4, sourceOff, targetOff, 1, width, 1e-6)
+		runReorderedNormalize(reorderedCtx.memory, gainByte, sourceOff, targetOff, width, 1, 1e-6)
+		const strictOut = readRegion(strictCtx.memory, targetOff, width)
+		const refOut = readRegion(refCtx.memory, targetOff, width)
+		const reorderedOut = readRegion(reorderedCtx.memory, targetOff, width)
+		expect(matchesBits(strictOut, refOut)).toBe(true)
+		expect(matchesBits(strictOut, reorderedOut)).toBe(false)
+
+		const base = buildTinyBase()
+		const strictParity = await computeParity(base, createSerialExecutor())
+		const reorderedParity = await computeParity(base, createReorderedNormalizeExecutor())
+		expect(strictParity.digest).toBe(PARITY_DIGEST)
+		expect(reorderedParity.digest).not.toBe(PARITY_DIGEST)
 	})
 })

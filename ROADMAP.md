@@ -18,8 +18,9 @@ preparation loader alongside `@orkestrel/train` item 2's file formats) closed on
 `3bb22d7`, `@orkestrel/learn` `f85c7438`, `@orkestrel/train` `7f0bea4`). Step 4 (Waves 4A–4D,
 `.orkestrel/learn/designs/step4-scope-audit.md` and `.orkestrel/learn/designs/finetune-and-perf.md`)
 executes item 6 alongside pulled items 9, 11, 20a (`traceSections`), 22, 23, continuous batching
-(`BatchScheduler.step`, paged KV, prefix cache, `F16`/`Q8_0` KV), WASM SIMD (`4x4`/`4x8`, Relaxed
-`i8` dot, physical-core `NodeThreadHost`), and Chromium WebGPU acceleration (`subgroups`,
+(`BatchScheduler.step`, paged KV, prefix cache, `F16`/`Q8_0` KV across CPU and WebGPU), WASM SIMD
+(`2x4` `F32`/`BF16` and `4x4` quantized block tiling, Relaxed `i8 * u7` dot on `Q5_0`/`Q4_K`/`Q6_K`,
+adaptive worker sizing), and Chromium WebGPU acceleration (`subgroups`,
 `shader-f16`, 2D tiled GEMM, GPU `argmax`/`topK`, off-main-thread `WorkerForward`) paired with
 `@orkestrel/train` items 2, 3, 4, 5, 8, 11a (`diffWeights`), 12, and 14. The release follows in
 step 5.

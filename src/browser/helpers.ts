@@ -1,6 +1,8 @@
 import type {
 	AdapterInterface,
 	AdapterOptions,
+	BatchPage,
+	DeltaState,
 	DeviceLimits,
 	DeviceReading,
 	Digest,
@@ -274,7 +276,15 @@ export function collectGraphicsBuffers(
 									? [...value.state.windows, ...value.state.matrices]
 									: []),
 							]
-						: []
+						: 'kv' in value
+							? [
+									...value.logits,
+									...value.kv,
+									...value.deltas.flatMap((delta) =>
+										delta === undefined ? [] : [...delta.windows, ...delta.matrices],
+									),
+								]
+							: []
 	const unique = new Set<ArrayBuffer>()
 	for (const view of views) {
 		if (isArrayBuffer(view.buffer)) {
@@ -577,4 +587,142 @@ export function extractPieceBytes(
  */
 export function buildPieceRange(key: string): IDBKeyRange {
 	return IDBKeyRange.bound([key, 0], [key, Number.POSITIVE_INFINITY])
+}
+
+/**
+ * Computes a compact 8-float content fingerprint over a hybrid delta state's windows and matrices
+ * so GPU and worker slot caches detect in-place CPU mutations in constant time.
+ *
+ * @param state - The hybrid delta state to sample
+ * @returns An 8-element `Float32Array` stamp
+ *
+ * @example
+ * ```ts
+ * computeDeltaStamp({ past: 0, windows: [Float32Array.of(1, 2)], matrices: [Float32Array.of(3, 4)] }).length // 8
+ * ```
+ */
+export function computeDeltaStamp(state: DeltaState): Float32Array<ArrayBuffer> {
+	const stamp = new Float32Array(8)
+	const firstWin = state.windows[0]
+	const lastWin = state.windows[state.windows.length - 1]
+	const firstMat = state.matrices[0]
+	const lastMat = state.matrices[state.matrices.length - 1]
+	stamp[0] = firstWin?.[0] ?? 0
+	stamp[1] = firstWin?.[firstWin.length - 1] ?? 0
+	stamp[2] = lastWin?.[Math.floor((lastWin.length - 1) / 2)] ?? 0
+	stamp[3] = lastWin?.[lastWin.length - 1] ?? 0
+	stamp[4] = firstMat?.[0] ?? 0
+	stamp[5] = firstMat?.[Math.floor((firstMat.length - 1) / 2)] ?? 0
+	stamp[6] = firstMat?.[firstMat.length - 1] ?? 0
+	stamp[7] = lastMat?.[lastMat.length - 1] ?? 0
+	return stamp
+}
+
+/**
+ * Checks whether a hybrid delta state still matches a previously computed `computeDeltaStamp`
+ * fingerprint.
+ *
+ * @param state - The live delta state to inspect
+ * @param stamp - The 8-element stamp recorded on the prior writeback
+ * @returns True if every sampled element matches; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesDeltaStamp(delta, computeDeltaStamp(delta)) // true
+ * ```
+ */
+export function matchesDeltaStamp(state: DeltaState, stamp: Float32Array): boolean {
+	if (stamp.length !== 8) return false
+	const live = computeDeltaStamp(state)
+	for (let index = 0; index < 8; index += 1) {
+		if (!Object.is(live[index], stamp[index])) return false
+	}
+	return true
+}
+
+/**
+ * Extracts raw key and value row bytes for positions `[past, past + count)` across all attention
+ * layers of `pages` into one contiguous transferable byte buffer.
+ *
+ * @param pages - Physical KV pages covering `[0, past + count)`
+ * @param layers - Number of attention layers stored in each page
+ * @param past - Starting row index
+ * @param count - Number of newly appended rows to pack
+ * @returns Packed row bytes (`layers * 2 * count * stride`), or an empty buffer when `layers` or `count` is zero
+ *
+ * @example
+ * ```ts
+ * extractBatchPageRows([], 0, 0, 1).byteLength // 0
+ * ```
+ */
+export function extractBatchPageRows(
+	pages: readonly BatchPage[],
+	layers: number,
+	past: number,
+	count: number,
+): Uint8Array<ArrayBuffer> {
+	const first = pages[0]
+	if (first === undefined || layers <= 0 || count <= 0) return new Uint8Array(0)
+	const { block, stride } = first
+	const out = new Uint8Array(layers * 2 * count * stride)
+	let cursor = 0
+	for (let layer = 0; layer < layers; layer += 1) {
+		for (let side = 0; side < 2; side += 1) {
+			for (let step = 0; step < count; step += 1) {
+				const slot = past + step
+				const pageIndex = Math.floor(slot / block)
+				const page = pages[pageIndex]
+				const inPage = slot - pageIndex * block
+				if (page !== undefined) {
+					const baseByte = ((layer * 2 + side) * page.block + inPage) * page.stride
+					out.set(new Uint8Array(page.buffer, baseByte, stride), cursor)
+				}
+				cursor += stride
+			}
+		}
+	}
+	return out
+}
+
+/**
+ * Applies packed raw key and value row bytes produced by `extractBatchPageRows` back into physical
+ * KV `pages` at positions `[past, past + count)`.
+ *
+ * @param pages - Destination physical KV pages covering `[0, past + count)`
+ * @param layers - Number of attention layers stored in each page
+ * @param past - Starting row index
+ * @param count - Number of newly appended rows to write
+ * @param bytes - Packed row bytes returned across the worker boundary
+ *
+ * @example
+ * ```ts
+ * applyBatchPageRows([], 0, 0, 0, new Uint8Array(0))
+ * ```
+ */
+export function applyBatchPageRows(
+	pages: readonly BatchPage[],
+	layers: number,
+	past: number,
+	count: number,
+	bytes: Uint8Array,
+): void {
+	const first = pages[0]
+	if (first === undefined || layers <= 0 || count <= 0 || bytes.byteLength === 0) return
+	const { block, stride } = first
+	let cursor = 0
+	for (let layer = 0; layer < layers; layer += 1) {
+		for (let side = 0; side < 2; side += 1) {
+			for (let step = 0; step < count; step += 1) {
+				const slot = past + step
+				const pageIndex = Math.floor(slot / block)
+				const page = pages[pageIndex]
+				const inPage = slot - pageIndex * block
+				if (page !== undefined) {
+					const baseByte = ((layer * 2 + side) * page.block + inPage) * page.stride
+					new Uint8Array(page.buffer, baseByte, stride).set(bytes.subarray(cursor, cursor + stride))
+				}
+				cursor += stride
+			}
+		}
+	}
 }

@@ -12,11 +12,14 @@ import {
 	openHarnessPage,
 	parseStep4BackwardReply,
 	parseStep4GraphicsReply,
+	parseStep4WebGpuBatchReply,
 	readStep4BatchThroughput,
 	readStep4CpuBackward,
 	readStep4PrefixesSpeed,
 	readStep4QwenCpuSpeed,
+	readStep4SchemaProof,
 	readStep4SmolCpuSpeed,
+	renderHarnessLabel,
 	renderQwenPrompt,
 	serveModelFile,
 	summarizeRatio,
@@ -44,9 +47,11 @@ describe('Step 4 performance proofs', () => {
 			const result = await readStep4SmolCpuSpeed(SPEED_RUNS)
 			const rates = result.reading.runs.map((run) => run.rate)
 			console.info(
-				`step4 SmolLM2-135M q8_0 CPU (${result.workers} workers): decode median ${result.reading.rate.toFixed(2)} tok/s (min ${Math.min(...rates).toFixed(2)}, max ${Math.max(...rates).toFixed(2)}), 1024-tok prefill ${result.reading.prefill.toFixed(1)} ms (${((1024 * 1000) / result.reading.prefill).toFixed(1)} tok/s), first ${result.reading.first.toFixed(1)} ms; host busy ${result.busy.toFixed(3)}, ${(result.free / 2 ** 30).toFixed(1)} GiB free`,
+				`step4 SmolLM2-135M q8_0 CPU (${result.workers} workers): decode median ${result.reading.rate.toFixed(2)} tok/s (min ${Math.min(...rates).toFixed(2)}, max ${Math.max(...rates).toFixed(2)}, cal ${result.decodeCalibration.median.toFixed(3)}), 1024-tok prefill ${result.reading.prefill.toFixed(1)} ms (${((1024 * 1000) / result.reading.prefill).toFixed(1)} tok/s), first ${result.reading.first.toFixed(1)} ms; host busy ${result.busy.toFixed(3)}, ${(result.free / 2 ** 30).toFixed(1)} GiB free`,
 			)
 			expect(result.digest).toBe(model.digest)
+			expect(result.decodeCalibration.median).toBeGreaterThanOrEqual(FIRST_BAND.low)
+			expect(result.decodeCalibration.median).toBeLessThanOrEqual(FIRST_BAND.high)
 			expect(result.reading.runs.map((run) => [run.tokens.length, run.reason])).toStrictEqual(
 				result.reading.runs.map(() => [SPEED_TOKENS, 'limit']),
 			)
@@ -218,6 +223,91 @@ describe('Step 4 performance proofs', () => {
 				await host.destroy()
 				await served.destroy()
 			}
+		},
+	)
+
+	it(
+		'measures BatchScheduler B=8 concurrent decode throughput on Qwen3.5-0.8B Chromium WebGPU against isolated Backbone',
+		{ timeout: 480_000 },
+		async () => {
+			const source = await createFileSource(join(QWEN35_ROOT, 'model.gguf'))
+			const tokenizer = createTokenizer((await readGGUF(source)).metadata)
+			const baseQuestions = [
+				'Write a detailed explanation of how ocean currents shape coastal climates around the world.',
+				'Describe in detail how the four seasons change plant growth and animal behavior through the year.',
+				'Explain step by step why liquid water expands when it freezes and why ice floats on lakes.',
+				'Describe the history, landmarks, and river geography of Paris in a full detailed paragraph.',
+				'Compare the rocky inner planets and gas giant outer planets of the solar system in detail.',
+				'Explain how weather patterns, daylight length, and temperatures shift across the months of spring.',
+				'Explain step by step how place value and multiplication tables help people multiply two-digit numbers.',
+				'Describe the phases of the moon, ocean tides, and lunar eclipses in a clear detailed explanation.',
+			]
+			const systemPrefix =
+				'<|im_start|>system\nYou are a clear, accurate scientific assistant. Answer every question in complete, well-structured sentences.<|im_end|>\n<|im_start|>user\n'
+			const rounds = 2
+			const promptsByRound = Array.from({ length: rounds + 1 }, (_, round) =>
+				baseQuestions.map((question, slot) => [
+					...tokenizer.encode(
+						`${systemPrefix}${question} (${renderHarnessLabel(round, slot)})<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
+					),
+				]),
+			)
+			const served = await serveModelFile(source)
+			const host = await openHarnessPage({ switched: true, timeout: 120_000 })
+			try {
+				const reading = requireValue(
+					parseStep4WebGpuBatchReply(
+						await callHarnessPage(
+							host,
+							'readPageStep4WebGpuBatch',
+							{
+								url: served.url,
+								limit: 160,
+								slots: 8,
+								tokensPerSlot: 32,
+								rounds,
+								prompts: promptsByRound,
+							},
+							360_000,
+						),
+					),
+					'the Step 4 WebGPU BatchScheduler reading',
+				)
+				const isolatedMedian = computeMedian(reading.isolatedRates)
+				const batchMedian = computeMedian(reading.batchRates)
+				const speedup = summarizeRatio(reading.batchRates, reading.isolatedRates)
+				console.info(
+					`step4 BatchScheduler B=${reading.slots} Qwen3.5-0.8B Chromium WebGPU (${JSON.stringify(reading.adapter)}, features ${JSON.stringify(reading.features)}): batch ${batchMedian.toFixed(2)} tok/s vs isolated ${isolatedMedian.toFixed(2)} tok/s, speedup ${speedup.median.toFixed(2)}x (${speedup.low.toFixed(2)}x to ${speedup.high.toFixed(2)}x), prefixHits ${reading.prefixHits}, tokensMatch ${String(reading.tokensMatch)}, maxBuffer ${(reading.maxBufferBytes / 2 ** 20).toFixed(1)} MiB`,
+				)
+				expect(reading.adapter?.fallback).toBe(false)
+				expect(reading.maxBufferBytes).toBeLessThanOrEqual(TWO_GIB)
+				expect(reading.prefixHits).toBeGreaterThan(0)
+				expect(reading.tokensMatch).toBe(true)
+				expect(batchMedian).toBeGreaterThan(isolatedMedian)
+			} finally {
+				await host.destroy()
+				await served.destroy()
+			}
+		},
+	)
+
+	it.for<readonly [name: string, target: 'smollm2' | 'qwen35']>([
+		['SmolLM2-135M', 'smollm2'],
+		['Qwen3.5-0.8B (248K vocab)', 'qwen35'],
+	])(
+		'enforces LearnProvider options.schema on live %s across nested objects, enums, numbers, escapes, UTF-8, and unmasked invalid-JSON control',
+		{ timeout: 300_000 },
+		async ([, target]) => {
+			const proof = await readStep4SchemaProof(target)
+			console.info(
+				`step4 LearnProvider schema (${proof.model}, vocab ${proof.vocabulary}, utf8Tokens ${proof.utf8TokenCount}): compile ${proof.compileMs.toFixed(1)} ms, structuredValid ${String(proof.maskedStructuredValid)}, escapeUtf8Valid ${String(proof.maskedEscapeUtf8Valid)}, controlMaskedValid ${String(proof.maskedControlValid)}, unmaskedJson ${String(proof.unmaskedControlParsesAsJson)}`,
+			)
+			expect(proof.utf8TokenCount).toBeGreaterThan(0)
+			expect(proof.compileMs).toBeLessThan(15_000)
+			expect(proof.maskedStructuredValid).toBe(true)
+			expect(proof.maskedEscapeUtf8Valid).toBe(true)
+			expect(proof.maskedControlValid).toBe(true)
+			expect(proof.unmaskedControlParsesAsJson).toBe(false)
 		},
 	)
 })
