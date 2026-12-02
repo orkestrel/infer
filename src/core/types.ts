@@ -3378,8 +3378,14 @@ export type ForwardFunction = (
  * `load` reports the bytes of the base file read so far and the file's size: its `bytes` never
  * decrease, and it reports `bytes` equal to `size` exactly once, last. `token` reports each token a
  * generation yields, once per token, before the generator yields it. `metric` reports one named
- * measure of a generation; with no `metric` listener attached, a generation reads no clock. A
- * throwing listener never stops the work; its error reaches the `error` handler.
+ * measure of a generation or of a forward pass: `first` and `decode` per yielded token, `draft` per
+ * drafter call, and `prefill` and `restore` per forward pass, whether a generation, `predict`,
+ * `select`, or a prefill ran it. `first` is the time from the generation's start to its first token,
+ * which includes the whole prompt forward; `decode` is the time from one yield to the next, so it
+ * includes the consumer's own time between pulls. `prefill` is the rate of one forward pass over
+ * its own rows, so it differs from `first`, which also carries sampling and the generator's start.
+ * With no `metric` listener attached, a generation reads no clock. A throwing listener never stops
+ * the work; its error reaches the `error` handler.
  *
  * @example
  * ```ts

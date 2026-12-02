@@ -878,7 +878,7 @@ spinning wait with the `THREAD` code for a worker that fails after the start.
 
 Step 2's readings come from one pass of solo tickets on 2026-11-30, on the same Intel Core i7-10700
 beside an NVIDIA GeForce GTX 1660 SUPER, each case's printed lines recorded in
-the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings), and the encoder's in the same
+the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings, section `s2-read`), and the encoder's in the same
 tag. Each comparison interleaves its sides over 5 rounds after one unread round, and
 gives the median ratio with its lowest and highest round beside an identical-sides calibration
 (the generation, image, draft, and harness arms check identical-sides calibration medians inside
@@ -934,7 +934,7 @@ readings hold:
   It read 11.70 before that table, and the user's ruling of 2026-11-30 settles the reading as read
   (`tests/services/ollama/generation.test.ts`, `describe('the 640 × 480 image prompt’s first token
   against a dedicated Ollama daemon over 15 Node workers')`; the record,
-  the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings)).
+  the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings, sections `s2-read` and `s2-gelu`)).
 - **The kernels.** `harness kernels page` times each format's multiply at 1 and 64 tokens in the
   page, the median of 9 repeats. On the page's CPU kernels: `Q8_0` 0.035 and 0.255 ms against
   0.015 and 0.130 ms for F32 at its shape, `Q5_0` 0.020 and 0.295 against 0.005 and 0.130, `Q4_K`
@@ -1243,7 +1243,7 @@ backbone over `createGraphicsForward`, in the pinned Chromium on the NVIDIA card
 adapter, with the `q8_0` file served by byte range through `createRangeHandler` and its digest
 asserted. On 2026-11-30, over both halves of the set, the 197 scenarios the CPU reading reads,
 every decisive position of every stratum agrees, as recorded in
-the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings). The control subset agrees at the
+the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings, section `s2-read`). The control subset agrees at the
 bar in every stratum with its one-position shift below it, and the exponent flip in
 `blk.0.ssm_out.weight` reads below the bar and below the clean subset in every stratum. Read
 through the same fixed-length `predict` loop as the page's CPU half on Web Workers, the graphics
@@ -1290,7 +1290,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     A fast-mode body with relaxed instructions comes in when a profile shows `recur` holding a
     share of a forward worth the change: on 2026-11-29 it held 2.4% of the kernel threads' self
     time in a Qwen3.5-0.8B forward on 15 Node workers
-    (the immutable release tag `v0.0.1`, `60bd63db`, Step 2 solo readings).
+    (the immutable release tag `v0.0.1`, `60bd63db`, Step 2 solo readings, section `s2-baseline`).
   - **Arithmetic `log1p`, `cos`, and `sin`.** The softplus reads the host's `Math.log1p`, and the
     rotary table the host's `Math.cos` and `Math.sin`, in both modes, and Node and Chromium return
     doubles one unit apart from them on a share of inputs. Arithmetic functions come in when a
@@ -1341,7 +1341,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
     `'F32'`, `'F16'`, and `'Q8_0'` attention KV caches (`cache` option) across `KernelForward`,
     `GraphicsForward`, and `WorkerForward`. `DeltaState` matrices always remain `'F32'`.
   - **The Cache API beside IndexedDB:** both held the 811,843,520-byte file with equal digests in
-    Playwright's Chromium (the immutable release tag `v0.0.1`, `60bd63db`, Step 2 solo readings), so
+    Playwright's Chromium (the immutable release tag `v0.0.1`, `60bd63db`, Step 2 solo readings, section `s2-adapter`), so
     `CachedSource` keeps IndexedDB, through `@orkestrel/indexeddb`.
   - **A per-device choice among compressed files** is the consumer's policy: each compressed file
     runs on the graphics half, and the following bullet states what its timing reads.
@@ -1495,7 +1495,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   abort waits for the pass running when it lands. On the integrated Intel UHD Graphics 630, at the
   defaults, Qwen3.5-0.8B's 1,713-row prompt returned in 9 passes of 5.7 to 6.5 s, so an abort there
   waits up to about 6.5 s, which no bar covers (the immutable release tag `v0.0.1`, `60bd63db`,
-  Step 2 solo readings). A device lost after the readback fails names its loss in the `DEVICE` refusal
+  Step 2 solo readings, section `s2-submit`). A device lost after the readback fails names its loss in the `DEVICE` refusal
   only when the device reports it within one host task; a loss the graphics process reports later
   leaves the refusal without it. A bound on the abort's wait comes in when a consumer runs the
   graphics half on such a card.

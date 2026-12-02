@@ -165,6 +165,7 @@ describe('computeHostBusy', () => {
 			free: 1,
 			total: 2,
 			resident: 1,
+			own: 0,
 		}
 		const after: HostLoad = {
 			processors: [
@@ -174,6 +175,7 @@ describe('computeHostBusy', () => {
 			free: 1,
 			total: 2,
 			resident: 1,
+			own: 0,
 		}
 		expect(computeHostBusy(before, after)).toBe(0.4)
 		expect(computeHostBusy(before, before)).toBeNaN()

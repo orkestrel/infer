@@ -188,6 +188,35 @@ describe('BatchScheduler', () => {
 		expect(new Set([...backboneNames, ...names])).toStrictEqual(new Set(INFER_METRICS))
 	})
 
+	it('reports gap alone for a lone decoding request, then stall once a second request prefills beside it', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, {
+			limit: 32,
+			slots: 8,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 4,
+		})
+		onTestFinished(() => fx.destroy())
+		const heard = createRecorder<[name: InferMetricName, value: number]>()
+		fx.scheduler.emitter.on('metric', heard.handler)
+		const lead = requireValue(MIXED_PROMPTS[0], 'lead prompt')
+		await collectGeneration(fx.scheduler.generate(lead, { limit: 4 }))
+		const alone = heard.calls.map(([name]) => name)
+		expect(alone.length).toBeGreaterThan(0)
+		expect(alone.every((name) => name === 'gap')).toBe(true)
+		const opening = fx.scheduler.generate(lead, { limit: 12 })
+		await opening.next()
+		const before = heard.calls.length
+		const follower = collectGeneration(
+			fx.scheduler.generate(requireValue(MIXED_PROMPTS[1], 'follower prompt'), { limit: 4 }),
+		)
+		await Promise.all([collectGeneration(opening), follower])
+		const beside = heard.calls.slice(before).map(([name]) => name)
+		expect(beside).toContain('stall')
+		expect(beside.every((name) => name === 'gap' || name === 'stall')).toBe(true)
+	})
+
 	it('reduces attention KV bytes under F16 and Q8_0 and preserves >= 98% top-1 token agreement against isolated F32', async () => {
 		// Verify exact page-byte accounting for real model span=64 and tiny architectures.
 		expect(computeCacheRowBytes(64, 'F32')).toBe(256)

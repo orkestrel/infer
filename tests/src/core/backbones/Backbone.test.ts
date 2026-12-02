@@ -1593,6 +1593,8 @@ describe('Backbone', () => {
 			expect(heard.calls.filter(([name]) => name === 'first' || name === 'decode')).toHaveLength(
 				tokens.length,
 			)
+			const order = heard.calls.map(([name]) => name)
+			expect(order.indexOf('first')).toBeLessThan(order.indexOf('decode'))
 		})
 
 		it('reports the first and decode metrics of a generation without a drafter, one per yielded token', async () => {
@@ -1611,6 +1613,8 @@ describe('Backbone', () => {
 			)
 			expect(names.filter((name) => name === 'first')).toHaveLength(1)
 			expect(names).toContain('prefill')
+			expect(names.indexOf('first')).toBeLessThan(names.indexOf('decode'))
+			expect(names.indexOf('prefill')).toBeLessThan(names.indexOf('first'))
 			expect(names).not.toContain('draft')
 		})
 

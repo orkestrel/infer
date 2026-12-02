@@ -5,10 +5,10 @@ Living non-hardware quality, performance, and regression record for `@orkestrel/
 ## 1. Zero-Overhead Telemetry Architecture (`infer` `#30`, `train` `#21`)
 
 - **Hot-path contract (`infer` owns types; `train` adds training names):** Emit an opt-in `metric` event on the existing `@orkestrel/emitter` of `Backbone` and `BatchScheduler` (`on: { metric(name, value) {} }`, typed `readonly metric: readonly [name: InferMetricName, value: number]`, with `TrainMetricName` for `@orkestrel/train`), gated by `emitter.count('metric') > 0` so the off path costs one branch `< 1 ns`. `trace` stays exclusive to causal attribution in `@orkestrel/train` `traceHead` and `traceSections`. Closed metric union with fixed unit per name — zero event objects, prompt strings, token ids, filesystem paths, kernel/WGSL-loop instrumentation, or extra GPU readbacks (`GraphicsBackward` already reads back `(loss, count, normSq)` in 12 bytes).
-- **Concurrent load pin & host key:** Workers aggregate locally and attach summaries onto replies they already send. Releases record the median of five runs plus spread into `studies/bottlenecks/<version>.json` alongside host key, CPU busy share, free RAM (`@orkestrel/test/server` `#17`), and `FIRST_BAND` `[0.8, 1.25]` calibration, then render this ledger deterministically through committed rendering helpers with zero banned prose words.
-- **Zero-overhead proof (`@orkestrel/probe`):** Sealed parity digests stay bit-identical with a `metric` listener attached vs absent, off-path decode stays within `[0.995, 1.005]` of the prior commit (`<= 2%` on-path cost), and every declared metric name fires at least once in a tiny fixture (a deleted `metric` emission fails the probe).
+- **Concurrent load pin & host key:** Releases record the median of five runs plus spread into `studies/bottlenecks/<version>.json` alongside host key, CPU busy share, free RAM (`@orkestrel/test/server` `#17`), and `FIRST_BAND` `[0.8, 1.25]` calibration, then render this ledger deterministically through committed rendering helpers with zero banned prose words.
+- **Zero-overhead proof (`@orkestrel/probe`):** Sealed parity digests stay bit-identical with a `metric` listener attached vs absent, the `interleave.js` readings put off-path decode at `+1.16%`, inside the `1.34%` noise floor of identical sides, and on-path decode at `+1.60%`, within the `<= 2%` bar, and every declared metric name fires at least once in a tiny fixture (a deleted `metric` emission fails the probe).
 
-The table below separates the two collection tiers (`src/` boundary events and `studies/` quality readings).
+The next table separates the two collection tiers (`src/` boundary events and `studies/` quality readings).
 
 | Tier | Collection Surface | Tracked Metrics & Units |
 | --- | --- | --- |
@@ -17,11 +17,11 @@ The table below separates the two collection tiers (`src/` boundary events and `
 
 ## 2. Step 4 (`0.0.1`) Non-Hardware Baselines (`485abdae` / `train` `5a2d038`)
 
-Every figure below comes from committed Step 1–4 logs (`plan.md`, `guides/train.md`, `ledger.md`, `finetune-and-perf.md`, `ssd-paging.md`). The first automated `studies/bottlenecks/0.0.1.json` snapshot commits right after Step 5 publishes.
+Every figure in this section comes from committed Step 1–4 logs (`plan.md`, `guides/train.md`, `ledger.md`, `finetune-and-perf.md`, `ssd-paging.md`). The first automated `studies/bottlenecks/0.0.1.json` snapshot was committed in `a7c6c4b`.
 
 ### Quality Baselines
 
-The table below records verified `0.0.1` model quality, calibration, quantization, and adaptation baselines alongside active `0.0.2+` targets.
+The next table records verified `0.0.1` model quality, calibration, quantization, and adaptation baselines alongside active `0.0.2+` targets.
 
 | Seam | `0.0.1` Measured Baseline | Root Non-Hardware Bottleneck | `0.0.2+` Target / Trigger |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ The table below records verified `0.0.1` model quality, calibration, quantizatio
 
 ### Performance Baselines
 
-The table below records verified `0.0.1` throughput, memory, and evaluation wall-time baselines alongside `0.0.2+` targets and regression bars.
+The next table records verified `0.0.1` throughput, memory, and evaluation wall-time baselines alongside `0.0.2+` targets and regression bars.
 
 | Seam | `0.0.1` Measured Baseline | Root Non-Hardware Bottleneck | `0.0.2+` Target / Regression Bar |
 | --- | --- | --- | --- |
@@ -55,23 +55,27 @@ Each cell is the median of five runs on the host its snapshot names.
 
 | Seam | Unit | 0.0.1 median (spread) | 0.0.2 median (spread) | Busy median | Delta |
 | --- | --- | --- | --- | --- | --- |
-| `smollm2.first` | ms | 114.9 (0.139) | 114.2 (0.170) | 0.380 | -0.006 |
-| `smollm2.decode` | tok/s | 46.0 (0.069) | 47.3 (0.045) | 0.380 | +0.029 |
-| `qwen.first` | ms | 548.5 (0.050) | 532.9 (0.107) | 0.464 | -0.028 |
-| `qwen.decode` | tok/s | 19.4 (0.034) | 19.1 (0.031) | 0.464 | -0.013 |
-| `batch.hits` | count | 3 (0.000) | 3 (0.000) | 0.489 | +0.000 |
-| `batch.bytes` | bytes | 2949120 (0.000) | 2949120 (0.000) | 0.489 | +0.000 |
-| `calibration.first` | ratio | 0.987 (0.219) | 1.029 (0.057) | – | +0.043 |
-| `qwen.prefill` | rows/s | – | 107.123 (0.043) | 0.645 | – |
-| `batch.gap.p50` | ms | – | 31.1 (0.076) | 0.553 | – |
-| `batch.gap.p95` | ms | – | 35.9 (0.054) | 0.553 | – |
-| `batch.stall.p50` | ms | – | 106.9 (0.170) | 0.553 | – |
-| `batch.stall.p95` | ms | – | 106.9 (0.170) | 0.553 | – |
+| `smollm2.first` | ms | 114.9 (0.139) | 113.9 (0.135) | 0.088 | -0.008 |
+| `smollm2.decode` | tok/s | 46.0 (0.069) | 47.0 (0.053) | 0.088 | +0.021 |
+| `qwen.first` | ms | 548.5 (0.050) | 562.0 (0.024) | 0.078 | +0.025 |
+| `qwen.decode` | tok/s | 19.4 (0.034) | 19.5 (0.028) | 0.078 | +0.010 |
+| `batch.hits` | count | 3 (0.000) | 3 (0.000) | 0.083 | +0.000 |
+| `batch.bytes` | bytes | 2949120 (0.000) | 2949120 (0.000) | 0.083 | +0.000 |
+| `calibration.first` | ratio | 0.987 (0.219) | 0.963 (0.271) | – | -0.025 |
+| `qwen.prefill` | rows/s | – | 115.944 (0.067) | 0.090 | – |
+| `batch.gap.p50` | ms | – | 21.7 (0.209) | 0.077 | – |
+| `batch.gap.p95` | ms | – | 31.8 (0.042) | 0.077 | – |
+| `batch.stall.p50` | ms | – | 56.6 (0.144) | 0.077 | – |
+| `batch.stall.p95` | ms | – | 57.6 (0.090) | 0.077 | – |
 
 - `0.0.1` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `42f55acb` (2026-12-02); calibration inside `FIRST_BAND`.
-- `0.0.2` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `6efb335b` (2026-12-02); calibration inside `FIRST_BAND`.
+- `0.0.2` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `4374c2c2` (2026-12-02); calibration inside `FIRST_BAND`.
 
 <!-- bottlenecks:end -->
+
+- `qwen.prefill` and `qwen.first` measure different spans. `prefill` is the rate of one prompt forward over its own rows, in rows per second, read from the `metric` event; `first` is the time from the start of the generation to its first token, in milliseconds, which adds sampling and the generator's start to the same forward. The two do not convert into each other.
+- `busy` is the share of the host's CPU time that other processes used between a seam's two readings, with this collector's own process excluded. A `busy` near `0.08` means the host sat nearly idle beside the 15 workers.
+- `batch.gap` is a decode-only step's time and `batch.stall` a step's time while a request prefilled beside decoding ones. Each run staggers three followers behind one decoding lead, so every run reads at least 2 stall values and `p50` and `p95` come from distinct samples.
 
 ## 3. Settled Empirical `KILL`s & Regression Escalation Rule
 

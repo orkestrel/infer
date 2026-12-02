@@ -79,6 +79,9 @@ const METRIC_CAPACITY = 1024
 /** Holds the most tokens each batch request draws. */
 const BATCH_LIMIT = 8
 
+/** Holds the most tokens the lead request of a staggered batch run draws, enough to decode through every follower's prefill. */
+const STAGGER_LIMIT = 32
+
 /** Holds the workspace root, which this script sits one directory below. */
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -259,6 +262,28 @@ async function runBatch(
 	await Promise.all(pending)
 }
 
+async function runStaggered(
+	tokenizer: TokenizerInterface,
+	scheduler: ReturnType<typeof createBatchScheduler>,
+	seed: number,
+): Promise<void> {
+	const prefix = buildPrompt(tokenizer, seed).slice(0, BATCH_SHARED)
+	const prompts = TAILS.slice(0, BATCH_REQUESTS).map((tail) => [
+		...prefix,
+		...tokenizer.encode(tail).slice(0, 16),
+	])
+	const [lead = [], ...followers] = prompts
+	const opening = scheduler.generate(lead, { limit: STAGGER_LIMIT })
+	await opening.next()
+	const pending = [drain(opening)]
+	for (const prompt of followers) {
+		const follower = scheduler.generate(prompt, { limit: BATCH_LIMIT })
+		await follower.next()
+		pending.push(drain(follower))
+	}
+	await Promise.all(pending)
+}
+
 async function collectBatch(
 	tokenizer: TokenizerInterface,
 	scheduler: ReturnType<typeof createBatchScheduler>,
@@ -345,8 +370,11 @@ async function collectSteps(
 	for (const seed of seeds) {
 		resetTally(tally)
 		const before = readHostLoad()
-		await runBatch(tokenizer, scheduler, seed)
+		await runStaggered(tokenizer, scheduler, seed)
 		const after = readHostLoad()
+		if (tally.counts.stall < 2) {
+			throw new Error(`A staggered run reported ${tally.counts.stall} stall metrics; 2 are read.`)
+		}
 		gapP50.push(readSample(before, after, readTally(tally, 'gap', 0.5)))
 		gapP95.push(readSample(before, after, readTally(tally, 'gap', 0.95)))
 		stallP50.push(readSample(before, after, readTally(tally, 'stall', 0.5)))
