@@ -2,6 +2,7 @@
 
 | Date | Unit | Role | Carrier |
 | --- | --- | --- | --- |
+| 2026-12-02 | **Step 4 closed** (`VERDICT: PASS` across Claims `S4-C1`–`S4-C18`): Waves 4A–4E (`ecddfe8c`, `2bbbc8a4`, `485abdae`) and `../train` (`5a2d038`) shipped LoRA and surgical/LISA section fine-tuning across CPU and WebGPU, single-encoder WebGPU `BatchScheduler`, `LearnProvider` / `Sampler` parity, `@orkestrel/scaffold@^0.0.152` + `@orkestrel/test@^0.0.50`, single-word state/decision matrices across both repositories, live `40/40` sealed studies (`Qwen3.5` `adapter` `0.975/0.816` `+78/-0`, `Q8_0` `section` `0.975/0.752` `+66/-0`), and independent Round 3 closure verification | `plan-audit` (Carbon); Neon; Hydrogen; Coordinator | `.orkestrel/learn/step4-audit-verdict.md`, `485abdae`, `../train` `5a2d038` |
 | 2026-11-26 | User: stop after item 4's first chunk closes; the second chunk waits | `user` | `plan.md` § State |
 | 2026-11-28 | User: delete lane B's page and the four leftover probe folders; clean up, realign the plan, and set the goals to completion | `user` | `2d6921a`; `plan.md` § Sequence |
 | 2026-11-28 | `cpl-fable`: the plan to completion, 13 chunks, four decisions for the user | `planner` (Fable 5.2) | `plan.md` § Sequence, § Open decisions |
