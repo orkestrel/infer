@@ -20,14 +20,15 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   `DIGEST_PATTERN`, and replace infer's `SHA256_PATTERN` with it.
 - **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), but kept a
   hand-built set digest. At the next sealed read, take the set's digest from `@orkestrel/study` in
-  place of the hand-built one, after a probe proves the two equal on item 2's sealed set. Before
-  Step 7b and Step 8 open, fix five `@orkestrel/study` defects in a dedicated pass (`2.5–3.5 h`):
-  its keyed replay re-verifies the whole sealed result per trial (too slow at 336 trials); its
-  loader refuses `worker_threads`; `@orkestrel/study/server` imports `@orkestrel/agent` statically;
-  `ArtifactLoader` requires manual `STUDY_NESTED_ROOTS` entries (`tests/setupStudy.ts:1469`) instead
-  of auto-admitting transitive `node_modules/@orkestrel/*` inside trusted Study roots; and Study
-  lacks resumable trial groups within a time budget (`.orkestrel/debrief.md` D97, D104), alongside
-  optional sequential betting `e`-process early-stop hooks (`train` `#20`, Ville `alpha <= 0.05`).
+  place of the hand-built one, after a probe proves the two equal on item 2's sealed set. `@orkestrel/study@0.0.33`
+  shipped `O(1)` sealed-source replay verification (`3275dd4`) plus single-capture worker opening
+  (`f0ad4a6`). Before Step 7b and Step 8 open, fix the four remaining `@orkestrel/study` defects in a
+  dedicated pass (`2.0–3.0 h`): its loader refuses `worker_threads`; `@orkestrel/study/server`
+  imports `@orkestrel/agent` statically; `ArtifactLoader` requires manual `STUDY_NESTED_ROOTS`
+  entries (`tests/setupStudy.ts:1469`) instead of auto-admitting transitive `node_modules/@orkestrel/*`
+  inside trusted Study roots; and Study lacks resumable trial groups within a time budget
+  (`.orkestrel/debrief.md` D97, D104), alongside optional sequential betting `e`-process early-stop
+  hooks (`train` `#20`, Ville `alpha <= 0.05`).
 - **17.** Right ahead of `#30` in Step 6a (`1.0 h`), add a host-load reader to `@orkestrel/test/server`
   reading CPU busy share and free memory over a measurement, so every speed reading and `#30`
   release snapshot reads host load from one shared helper (`.claude/rules/quality.md` § Performance).
