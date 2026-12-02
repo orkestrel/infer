@@ -25,7 +25,7 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (`f0ad4a6`). Before Step 7b and Step 8 open, fix the four remaining `@orkestrel/study` defects in a
   dedicated pass (`2.0–3.0 h`): its loader refuses `worker_threads`; `@orkestrel/study/server`
   imports `@orkestrel/agent` statically; `ArtifactLoader` requires manual `STUDY_NESTED_ROOTS`
-  entries (`tests/setupStudy.ts:1469`) instead of auto-admitting transitive `node_modules/@orkestrel/*`
+  entries (`tests/setupStudy.ts:1468`) instead of auto-admitting transitive `node_modules/@orkestrel/*`
   inside trusted Study roots; and Study lacks resumable trial groups within a time budget
   (`.orkestrel/debrief.md` D97, D104), alongside optional sequential betting `e`-process early-stop
   hooks (`train` `#20`, Ville `alpha <= 0.05`).
@@ -123,7 +123,7 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   causal attribution in `@orkestrel/train` `traceHead` and `traceSections` (`D110`); add the hook
   (`BatchScheduler.stats` reuse, zero kernel loops or extra GPU readbacks, concurrent inter-token
   gap `p50`/`p95`), a
-  `@orkestrel/probe` zero-overhead receipt, and `studies/collectBottlenecks.ts` committing the initial
+  `@orkestrel/probe` metric completeness receipt alongside 20-round `interleave.js` latency check, and `studies/collectBottlenecks.ts` committing the initial
   `0.0.1` 5-run baseline JSON under `studies/bottlenecks/` before other `src` edits so `bottlenecks.md`
   updates deterministically per release.
 - **31.** **Doeblin–Thorisson Maximal Coupling in `Drafter` / `Backbone.#walk` at `T > 0`** (Step 6b,
@@ -141,16 +141,25 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   add stateless `u32` hash dithering `(seed, step, tensor, index)` to `encodeCompactTensor` (`BF16`
   overlays, zero extra bytes, exact zero-delta preservation, bit-exact `5 + 5` checkpoint resume).
 - **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step 6a
-  `0.5 h` 1-block CPU+WebGPU rehearsal, then Step 8 `3 to 4 h` if rehearsal shows `>= 15%` step-time
-  or `>= 10%` peak-memory gain; `math-physics-frontiers.md` `P6`): replace 64 sequential rank-1 steps
-  with `(I + L) T = I` triangular solves and chunk `GEMM`s (`~2.5 MiB` vs `65.0 MiB (68.16 MB)` scratch), using
-  pairwise difference decays `exp(Lambda_t - Lambda_s)` exclusively.
-  **Step 6a rehearsal ruled GO (2026-12-02, `studies/generators/rehearseWY.ts` (`tmp/units/u4-wy-rehearsal.json`, 2026-12-02, `H = 16`, `D = 128`, `C = 64`, 15 runs, one block, forward + backward)):** WebGPU `15.6 ms` sequential vs `3.2 ms` Compact `WY`
-  median (`79.5%` faster, gate `>= 15%`); CPU `390.5525 ms` vs `117.4783 ms` (`69.9%` faster); scratch
-  `65.5625 MiB (68.747264 MB)` vs `3.265625 MiB (3.424256 MB)`, `5.92%` of the `1,051.8 MiB` step peak
-  (memory gate `>= 10%` missed, so GO rests on step time). Parity max scaled error `1.5e-7` normal and `1.0e-7`
-  stiff on CPU, `9.8e-7` and `4.9e-7` on WebGPU; the naive `exp(Lambda_t) / exp(Lambda_s)` quotient returns
-  `79,872` non-finite outputs at `Lambda = -256`. Step 8 keeps this item.
+  `0.5 h` CPU+WebGPU rehearsal, then Step 8 `3 to 4 h` if rehearsal shows `>= 15%` step-time
+  or `>= 10%` peak-memory gain on the whole-step denominator; `math-physics-frontiers.md` `P6`): replace
+  64 sequential rank-1 steps with `(I + L) T = I` triangular solves and chunk `GEMM`s (`2.75 MiB`
+  WebGPU buffer scratch vs `65.50 MiB`; `3.27 MiB` vs `65.56 MiB` CPU+host arrays), using pairwise
+  difference decays `exp(Lambda_t - Lambda_s)` exclusively.
+  **Step 6a whole-step rehearsal ruled `GO` (`studies/generators/rehearseWY.ts`, `tmp/units/u4-wy-rehearsal.json`, 2026-12-02):**
+  Hardware `'timestamp-query'` profiling of real `GraphicsBackward` on `Qwen3.5-0.8B` (`L = 256`, `K = 64`,
+  `r = 8`, 3 timed steps, `17,139` compute passes per step, `0` invalid passes) measured `9,436.0 ms` full
+  wall step (`9,018.4 ms` total GPU compute passes), with `deltaRecurBwd` consuming `2,252.3 ms` (`23.87%`
+  of wall step / `24.97%` of GPU passes: `fwdTraj` `1,098.2 ms`, `bwdHead` `1,153.4 ms`, `reduceGrouped`
+  `0.78 ms`). In 15 standalone 1-block (`H = 16`, `D = 128`, `C = 64`) forward + backward runs, WebGPU
+  dropped `14.8 ms -> 3.0 ms` median (`79.7%` kernel speedup) and CPU dropped `392.81 ms -> 120.48 ms`
+  (`69.3%`), yielding **`19.03%` projected whole-step wall gain (`19.91%` GPU compute pass gain)**,
+  clearing the `>= 15%` step-time gate on the whole-step denominator. Scratch savings of `62.75 MiB`
+  WebGPU (`65.50 MiB -> 2.75 MiB`, `5.97%` of the `1,051.8 MiB` step peak) and `62.30 MiB` CPU
+  (`65.56 MiB -> 3.27 MiB`, `5.92%`) miss the `>= 10%` memory gate alone, so `GO` rests on whole-step
+  time. Parity max scaled error `1.5e-7` normal and `1.0e-7` stiff on CPU, `9.8e-7` and `4.9e-7` on
+  WebGPU; the naive `exp(Lambda_t) / exp(Lambda_s)` quotient returns `79,872` non-finite outputs at
+  `Lambda = -256`. Step 8 keeps this item.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide

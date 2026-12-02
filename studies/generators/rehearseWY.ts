@@ -5,8 +5,18 @@
 // Run from infer's root:
 //   node --experimental-strip-types studies/generators/rehearseWY.ts
 import { computeHostBusy, readHostLoad } from '@orkestrel/test/server'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import {
+	createReadStream,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs'
+import { createServer } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { dirname, extname, resolve, sep } from 'node:path'
 import { chromium } from 'playwright'
 import { resolvePinnedBrowser } from '../../configs/browsers.ts'
 
@@ -29,6 +39,7 @@ const BROWSER_ARGUMENTS = [
 	'--force_high_performance_gpu',
 	'--enable-unsafe-webgpu',
 	'--enable-features=WebGPU',
+	'--enable-dawn-features=allow_unsafe_apis',
 ]
 const PAGE_URL = 'https://rehearsal.local/'
 
@@ -116,21 +127,21 @@ function at(values: Floats, index: number): number {
 function dot(
 	a: Floats,
 	ao: number,
-	as: number,
+	aStride: number,
 	b: Floats,
 	bo: number,
 	bs: number,
 	count: number,
 ): number {
 	let sum = 0
-	for (let i = 0; i < count; i += 1) sum += at(a, ao + i * as) * at(b, bo + i * bs)
+	for (let i = 0; i < count; i += 1) sum += at(a, ao + i * aStride) * at(b, bo + i * bs)
 	return sum
 }
 
 function dot3(
 	a: Floats,
 	ao: number,
-	as: number,
+	aStride: number,
 	w: Floats,
 	wo: number,
 	b: Floats,
@@ -139,7 +150,8 @@ function dot3(
 	count: number,
 ): number {
 	let sum = 0
-	for (let i = 0; i < count; i += 1) sum += at(a, ao + i * as) * at(w, wo + i) * at(b, bo + i * bs)
+	for (let i = 0; i < count; i += 1)
+		sum += at(a, ao + i * aStride) * at(w, wo + i) * at(b, bo + i * bs)
 	return sum
 }
 
@@ -163,9 +175,9 @@ function scaleAdd(
 	}
 }
 
-function addStrided(a: Floats, ao: number, as: number, count: number): number {
+function addStrided(a: Floats, ao: number, aStride: number, count: number): number {
 	let total = 0
-	for (let i = 0; i < count; i += 1) total += at(a, ao + i * as)
+	for (let i = 0; i < count; i += 1) total += at(a, ao + i * aStride)
 	return total
 }
 
@@ -1128,6 +1140,395 @@ async function runWebGpu(normal: Inputs, stiff: Inputs): Promise<GpuReport> {
 	}
 }
 
+// ---- real GraphicsBackward step profile ------------------------------------------------------
+
+const MODEL_PATH = resolve('tmp', 'ref', 'qwen35', 'model.gguf')
+const STEP_SPAN = 256
+const STEP_SEGMENT = 64
+const STEP_RANK = 8
+const STEP_TIMED = 3
+const RECUR_ENTRIES: readonly string[] = ['fwdTraj', 'bwdHead', 'reduceGrouped']
+const MIME: Readonly<Record<string, string>> = {
+	'.js': 'text/javascript',
+	'.json': 'application/json',
+	'.html': 'text/html',
+}
+
+interface StepSample {
+	readonly wallMs: number
+	readonly passCount: number
+	readonly invalidPasses: number
+	readonly gpuTotalMs: number
+	readonly byEntryMs: Readonly<Record<string, number>>
+	readonly loss: number
+}
+
+interface StepReport {
+	readonly adapter: Readonly<Record<string, string>>
+	readonly features: readonly string[]
+	readonly deviceErrors: readonly string[]
+	readonly steps: readonly StepSample[]
+}
+
+// Installed before any page script: asks every device for 'timestamp-query', names each compute
+// pipeline by entry point, and brackets every compute pass with timestampWrites while enabled.
+const PROFILE_INIT = `(() => {
+	const CAP = 4096
+	const state = { enabled: false, feature: false, errors: [], sets: [], entries: new WeakMap(), encoders: new WeakMap(), passes: new WeakMap() }
+	globalThis.__profile = state
+	const request = GPUAdapter.prototype.requestDevice
+	GPUAdapter.prototype.requestDevice = async function (descriptor) {
+		state.feature = this.features.has('timestamp-query')
+		if (!state.feature) return request.call(this, descriptor)
+		const features = new Set((descriptor && descriptor.requiredFeatures) || [])
+		features.add('timestamp-query')
+		const device = await request.call(this, { ...descriptor, requiredFeatures: [...features] })
+		device.addEventListener('uncapturederror', (event) => state.errors.push(String(event.error && event.error.message)))
+		return device
+	}
+	const sync = GPUDevice.prototype.createComputePipeline
+	GPUDevice.prototype.createComputePipeline = function (descriptor) {
+		const pipeline = sync.call(this, descriptor)
+		state.entries.set(pipeline, descriptor.compute.entryPoint)
+		return pipeline
+	}
+	const asyncCreate = GPUDevice.prototype.createComputePipelineAsync
+	GPUDevice.prototype.createComputePipelineAsync = async function (descriptor) {
+		const pipeline = await asyncCreate.call(this, descriptor)
+		state.entries.set(pipeline, descriptor.compute.entryPoint)
+		return pipeline
+	}
+	const create = GPUDevice.prototype.createCommandEncoder
+	GPUDevice.prototype.createCommandEncoder = function (descriptor) {
+		const encoder = create.call(this, descriptor)
+		state.encoders.set(encoder, { device: this, sets: [] })
+		return encoder
+	}
+	const begin = GPUCommandEncoder.prototype.beginComputePass
+	GPUCommandEncoder.prototype.beginComputePass = function (descriptor) {
+		const held = state.encoders.get(this)
+		if (!state.enabled || held === undefined) return begin.call(this, descriptor)
+		let set = held.sets[held.sets.length - 1]
+		if (set === undefined || set.count * 2 >= CAP) {
+			set = {
+				count: 0,
+				entries: [],
+				querySet: held.device.createQuerySet({ type: 'timestamp', count: CAP }),
+				resolve: held.device.createBuffer({ size: CAP * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+				read: held.device.createBuffer({ size: CAP * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
+			}
+			held.sets.push(set)
+		}
+		const index = set.count
+		set.count += 1
+		const record = { set, index }
+		set.entries[index] = 'unknown'
+		const pass = begin.call(this, { ...descriptor, timestampWrites: { querySet: set.querySet, beginningOfPassWriteIndex: index * 2, endOfPassWriteIndex: index * 2 + 1 } })
+		state.passes.set(pass, record)
+		return pass
+	}
+	const assign = GPUComputePassEncoder.prototype.setPipeline
+	GPUComputePassEncoder.prototype.setPipeline = function (pipeline) {
+		const record = state.passes.get(this)
+		if (record !== undefined) record.set.entries[record.index] = state.entries.get(pipeline) || 'unknown'
+		return assign.call(this, pipeline)
+	}
+	const finish = GPUCommandEncoder.prototype.finish
+	GPUCommandEncoder.prototype.finish = function (descriptor) {
+		const held = state.encoders.get(this)
+		if (held !== undefined) {
+			for (const set of held.sets) {
+				this.resolveQuerySet(set.querySet, 0, set.count * 2, set.resolve, 0)
+				this.copyBufferToBuffer(set.resolve, 0, set.read, 0, set.count * 16)
+				state.sets.push(set)
+			}
+			held.sets = []
+		}
+		return finish.call(this, descriptor)
+	}
+})()`
+
+const STEP_SOURCE = `(async (args) => {
+	try {
+		const state = globalThis.__profile
+		const core = await import('/dist/src/core/index.js')
+		const browser = await import('/dist/src/browser/index.js')
+		if (!navigator.gpu) return { error: 'navigator.gpu is undefined' }
+		const probe = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+		if (probe === null) return { error: 'requestAdapter returned null' }
+		if (!probe.features.has('timestamp-query')) return { error: "adapter lacks 'timestamp-query'; features: " + [...probe.features].join(',') }
+		const info = probe.info
+		const source = await core.createHTTPSource(args.url)
+		const size = source.size
+		const piece = Math.min(core.PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / core.LOAD_PIECES))))
+		const bytes = new Uint8Array(size)
+		for (const [offset, length] of core.computePieces(0, size, piece)) bytes.set(await source.read(offset, length), offset)
+		const header = core.readGGUFHeader(bytes)
+		const architecture = core.readArchitecture(header.metadata)
+		const weights = core.computeWeightLayout(architecture, args.limit, header.tensors)
+		const pages = Math.ceil(weights.length / core.MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		core.writeWeights(memory, bytes, header, weights)
+		const context = { memory, strict: false, architecture, limit: args.limit }
+		const backward = await browser.createGraphicsBackward({ context, weights })
+		if (!state.feature) return { error: "device was created without 'timestamp-query'" }
+		const features = []
+		try {
+			await backward.configure({ mode: 'adapter', segment: args.segment, adapter: { rank: args.rank, alpha: 16, seed: 7 } })
+			const span = { tokens: Uint32Array.from(args.tokens), prompt: args.prompt }
+			const steps = []
+			for (let step = 1; step <= args.timed + 1; step += 1) {
+				const timed = step > 1
+				state.enabled = timed
+				state.sets.length = 0
+				const started = performance.now()
+				await backward.zero()
+				const reading = await backward.accumulate(span)
+				await backward.step({ step, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 })
+				const wallMs = performance.now() - started
+				state.enabled = false
+				if (!timed) continue
+				const byEntryMs = {}
+				let passCount = 0
+				let invalidPasses = 0
+				let totalNs = 0
+				for (const set of state.sets) {
+					await set.read.mapAsync(GPUMapMode.READ)
+					const stamps = new BigUint64Array(set.read.getMappedRange().slice(0))
+					set.read.unmap()
+					for (let index = 0; index < set.count; index += 1) {
+						const begin = stamps[index * 2]
+						const end = stamps[index * 2 + 1]
+						passCount += 1
+						if (end <= begin) { invalidPasses += 1; continue }
+						const ns = Number(end - begin)
+						totalNs += ns
+						const entry = set.entries[index]
+						byEntryMs[entry] = (byEntryMs[entry] || 0) + ns / 1e6
+					}
+					set.querySet.destroy()
+					set.resolve.destroy()
+					set.read.destroy()
+				}
+				steps.push({ wallMs, passCount, invalidPasses, gpuTotalMs: totalNs / 1e6, byEntryMs, loss: reading.loss })
+			}
+			return { adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description }, features, deviceErrors: state.errors, steps }
+		} finally {
+			await backward.destroy()
+		}
+	} catch (error) {
+		return { error: String(error && error.stack ? error.stack : error) }
+	}
+})`
+
+function resolveImportMap(): Readonly<Record<string, string>> {
+	const root = resolve('node_modules', '@orkestrel')
+	const entries = readdirSync(root).flatMap((name): Array<[string, string]> => {
+		try {
+			const manifest: unknown = JSON.parse(
+				readFileSync(resolve(root, name, 'package.json'), 'utf8'),
+			)
+			const exported: unknown = isRecord(manifest) ? Reflect.get(manifest, 'exports') : undefined
+			const entry: unknown = isRecord(exported) ? Reflect.get(exported, '.') : undefined
+			const imported: unknown = isRecord(entry) ? Reflect.get(entry, 'import') : undefined
+			const target: unknown = isRecord(imported) ? Reflect.get(imported, 'default') : imported
+			const path = typeof target === 'string' ? target : undefined
+			return path === undefined
+				? []
+				: [[`@orkestrel/${name}`, `/node_modules/@orkestrel/${name}/${path.replace(/^\.\//, '')}`]]
+		} catch {
+			return []
+		}
+	})
+	return Object.fromEntries(entries)
+}
+
+function serveRange(request: IncomingMessage, response: ServerResponse): void {
+	const size = statSync(MODEL_PATH).size
+	const header = request.headers.range
+	const match = header === undefined ? null : /^bytes=(\d+)-(\d*)$/.exec(header)
+	if (match === null) {
+		response.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
+		if (request.method === 'HEAD') response.end()
+		else createReadStream(MODEL_PATH).pipe(response)
+		return
+	}
+	const start = Number(match[1])
+	const end =
+		match[2] === '' || match[2] === undefined ? size - 1 : Math.min(Number(match[2]), size - 1)
+	response.writeHead(206, {
+		'content-type': 'application/octet-stream',
+		'content-length': end - start + 1,
+		'content-range': `bytes ${start}-${end}/${size}`,
+		'accept-ranges': 'bytes',
+	})
+	if (request.method === 'HEAD') response.end()
+	else createReadStream(MODEL_PATH, { start, end }).pipe(response)
+}
+
+function serveStep(request: IncomingMessage, response: ServerResponse, page: string): void {
+	const path = decodeURIComponent((request.url ?? '/').split('?')[0] ?? '/')
+	if (path === '/') {
+		response.writeHead(200, { 'content-type': 'text/html' })
+		response.end(page)
+		return
+	}
+	if (path === '/model.gguf') {
+		serveRange(request, response)
+		return
+	}
+	const file = resolve(`.${path}`)
+	const allowed = [resolve('dist'), resolve('node_modules')].some((root) =>
+		file.startsWith(root + sep),
+	)
+	if (!allowed || !existsSync(file) || !statSync(file).isFile()) {
+		response.writeHead(404)
+		response.end()
+		return
+	}
+	response.writeHead(200, { 'content-type': MIME[extname(file)] ?? 'application/octet-stream' })
+	createReadStream(file).pipe(response)
+}
+
+function readStepSample(value: unknown): StepSample {
+	if (!isRecord(value)) throw new Error('step sample is not a record')
+	const byEntry: unknown = Reflect.get(value, 'byEntryMs')
+	const numbers = ['wallMs', 'passCount', 'invalidPasses', 'gpuTotalMs', 'loss'].map((key) => {
+		const field: unknown = Reflect.get(value, key)
+		if (typeof field !== 'number') throw new Error(`step sample lacks ${key}`)
+		return field
+	})
+	if (!isRecord(byEntry)) throw new Error('step sample lacks byEntryMs')
+	return {
+		wallMs: numbers[0] ?? Number.NaN,
+		passCount: numbers[1] ?? Number.NaN,
+		invalidPasses: numbers[2] ?? Number.NaN,
+		gpuTotalMs: numbers[3] ?? Number.NaN,
+		loss: numbers[4] ?? Number.NaN,
+		byEntryMs: Object.fromEntries(
+			Object.entries(byEntry).filter(
+				(entry): entry is [string, number] => typeof entry[1] === 'number',
+			),
+		),
+	}
+}
+
+function readStepReport(value: unknown): StepReport {
+	if (!isRecord(value)) throw new Error('step page returned a non-record result')
+	const failure: unknown = Reflect.get(value, 'error')
+	if (typeof failure === 'string') throw new Error(failure)
+	const steps: unknown = Reflect.get(value, 'steps')
+	const errors: unknown = Reflect.get(value, 'deviceErrors')
+	if (!Array.isArray(steps)) throw new Error('step page returned no steps')
+	return {
+		adapter: readAdapter(value),
+		features: [],
+		deviceErrors: Array.isArray(errors) ? errors.map(String) : [],
+		steps: steps.map(readStepSample),
+	}
+}
+
+async function runStepProfile(): Promise<StepReport> {
+	const map = JSON.stringify({ imports: resolveImportMap() })
+	const page = `<html><head><script type="importmap">${map}</script></head><body></body></html>`
+	const server = createServer((request, response) => serveStep(request, response, page))
+	await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+	const address = server.address()
+	if (address === null || typeof address === 'string') throw new Error('server has no port')
+	const base = `http://127.0.0.1:${address.port}`
+	const executable = resolvePinnedBrowser()
+	const browser = await chromium.launch({
+		...(executable === undefined ? {} : { executablePath: executable }),
+		headless: true,
+		args: BROWSER_ARGUMENTS,
+	})
+	try {
+		const tab = await browser.newPage()
+		tab.on('pageerror', (error) => console.error('pageerror', error.message))
+		await tab.addInitScript({ content: PROFILE_INIT })
+		await tab.goto(`${base}/`)
+		const tokens = Array.from({ length: STEP_SPAN }, (_, index) => 1000 + ((index * 37) % 5000))
+		await tab.addScriptTag({ content: `globalThis.profileStep = ${STEP_SOURCE}` })
+		const result: unknown = await tab.evaluate(
+			(payload) => {
+				const run: unknown = Reflect.get(globalThis, 'profileStep')
+				return typeof run === 'function' ? Reflect.apply(run, undefined, [payload]) : undefined
+			},
+			{
+				url: `${base}/model.gguf`,
+				limit: STEP_SPAN,
+				tokens,
+				prompt: STEP_SEGMENT,
+				segment: STEP_SEGMENT,
+				rank: STEP_RANK,
+				timed: STEP_TIMED,
+			},
+		)
+		return readStepReport(result)
+	} finally {
+		await browser.close()
+		server.close()
+	}
+}
+
+function sumRecur(sample: StepSample): number {
+	return RECUR_ENTRIES.reduce((total, entry) => total + (sample.byEntryMs[entry] ?? 0), 0)
+}
+
+function summarizeStep(report: StepReport, seqGpuMs: number, wyGpuMs: number, savedMiB: number) {
+	const medianOf = (pick: (sample: StepSample) => number): number =>
+		computeMedian(report.steps.map(pick))
+	const fullStepMedianMs = medianOf((sample) => sample.wallMs)
+	const gpuTotalPassMs = medianOf((sample) => sample.gpuTotalMs)
+	const deltaRecurBwdMedianMs = medianOf(sumRecur)
+	const byEntryMedianMs = Object.fromEntries(
+		RECUR_ENTRIES.map((entry) => [
+			entry,
+			round(medianOf((sample) => sample.byEntryMs[entry] ?? 0)),
+		]),
+	)
+	const deltaRecurShare = deltaRecurBwdMedianMs / gpuTotalPassMs
+	const deltaRecurShareOfWall = deltaRecurBwdMedianMs / fullStepMedianMs
+	const wyRatio = wyGpuMs / seqGpuMs
+	const projectedStepTimeGain = deltaRecurShareOfWall * (1 - wyRatio)
+	const projectedStepTimeGainOfPasses = deltaRecurShare * (1 - wyRatio)
+	const projectedPeakMemGain = savedMiB / STEP_PEAK_MIB
+	const totals: Record<string, number> = {}
+	for (const sample of report.steps) {
+		for (const [entry, ms] of Object.entries(sample.byEntryMs)) {
+			totals[entry] = (totals[entry] ?? 0) + ms / report.steps.length
+		}
+	}
+	const topEntriesMs = Object.fromEntries(
+		Object.entries(totals)
+			.toSorted((a, b) => b[1] - a[1])
+			.slice(0, 12)
+			.map(([entry, ms]) => [entry, round(ms)]),
+	)
+	return {
+		shape: { L: STEP_SPAN, K: STEP_SEGMENT, r: STEP_RANK, timedSteps: STEP_TIMED },
+		stepWallMs: report.steps.map((sample) => round(sample.wallMs)),
+		stepGpuPassMs: report.steps.map((sample) => round(sample.gpuTotalMs)),
+		passCounts: report.steps.map((sample) => sample.passCount),
+		invalidPasses: report.steps.map((sample) => sample.invalidPasses),
+		losses: report.steps.map((sample) => sample.loss),
+		deviceErrors: report.deviceErrors,
+		fullStepMedianMs: round(fullStepMedianMs),
+		gpuTotalPassMs: round(gpuTotalPassMs),
+		deltaRecurBwdMedianMs: round(deltaRecurBwdMedianMs),
+		deltaRecurBwdByEntryMedianMs: byEntryMedianMs,
+		deltaRecurShare,
+		deltaRecurShareOfWall,
+		wyOverSeqGpu: wyRatio,
+		maxTheoreticalStepGain: deltaRecurShareOfWall,
+		projectedStepTimeGain,
+		projectedStepTimeGainOfPasses,
+		webgpuSavedMiB: savedMiB,
+		projectedPeakMemGain,
+		topEntriesMeanMs: topEntriesMs,
+	}
+}
+
 // ---- measurement and ruling ------------------------------------------------------------------
 
 function timeOnce(run: () => void): { ms: number; busy: number } {
@@ -1150,7 +1551,11 @@ function measureCpu(
 		wy()
 	}
 	const indexes = Array.from({ length: RUNS }, (_, index) => index)
-	const pairs = indexes.map(() => ({ seq: timeOnce(sequential), wy: timeOnce(wy) }))
+	const pairs = indexes.map((index) =>
+		index % 2 === 0
+			? { seq: timeOnce(sequential), wy: timeOnce(wy) }
+			: { wy: timeOnce(wy), seq: timeOnce(sequential) },
+	)
 	return { seq: pairs.map((pair) => pair.seq), wy: pairs.map((pair) => pair.wy) }
 }
 
@@ -1205,8 +1610,14 @@ async function main(): Promise<void> {
 		(naive.stiff.nonFinite > 0 || naive.stiff.errors >= TOLERANCE)
 	const sequentialBytes = describeBytes(measureScratch(sequentialScratch))
 	const wyBytes = describeBytes(measureScratch(wyScratch))
-	const savedMiB = Number(sequentialBytes.MiB) - Number(wyBytes.MiB)
-	const projectedPeakMemGain = savedMiB / STEP_PEAK_MIB
+	const cpuSavedMiB = Number(sequentialBytes.MiB) - Number(wyBytes.MiB)
+	const webgpuScratchBytes = {
+		sequential: (H * C * DD + H * C * D + H * DD) * 4,
+		compactWy: (H * C + 7 * H * CC + 2 * H * C * D) * 4,
+	}
+	const webgpuSavedMiB =
+		(webgpuScratchBytes.sequential - webgpuScratchBytes.compactWy) / (1024 * 1024)
+	const cpuPeakMemGain = cpuSavedMiB / STEP_PEAK_MIB
 	const timedOutputs = createOutputs()
 	const cpuLoadBefore = readHostLoad()
 	const cpu = measureCpu(
@@ -1221,25 +1632,29 @@ async function main(): Promise<void> {
 	const seqGpuMs = computeMedian(gpu.seqMs)
 	const wyGpuMs = computeMedian(gpu.wyMs)
 	const webgpuTimeGain = (seqGpuMs - wyGpuMs) / seqGpuMs
+	const stepReport = await runStepProfile()
+	const step = summarizeStep(stepReport, seqGpuMs, wyGpuMs, webgpuSavedMiB)
+	const { projectedPeakMemGain } = step
 	const cpuSeqMs = computeMedian(cpu.seq.map((sample) => sample.ms))
 	const cpuWyMs = computeMedian(cpu.wy.map((sample) => sample.ms))
 	const parityPasses =
 		cpuParity.normal.max < TOLERANCE &&
 		cpuParity.stiff.max < TOLERANCE &&
 		gpuParity.every((entry) => entry.sequential.max < TOLERANCE && entry.wy.max < TOLERANCE)
-	const timeGate = webgpuTimeGain >= TIME_GATE
+	const timeGate = step.projectedStepTimeGain >= TIME_GATE
 	const memoryGate = projectedPeakMemGain >= MEMORY_GATE
 	const verdict = parityPasses && controlPasses && (timeGate || memoryGate) ? 'GO' : 'DROP'
 	const result = {
 		item: 34,
 		shape: { H, D, C, runs: RUNS, tolerance: TOLERANCE },
-		scratch: {
+		cpuHostScratchBytes: {
 			sequential: sequentialBytes,
 			compactWy: wyBytes,
-			savedMiB,
+			savedMiB: cpuSavedMiB,
 			stepPeakMiB: STEP_PEAK_MIB,
-			projectedPeakMemGain,
+			cpuPeakMemGain,
 		},
+		graphicsBackwardStep: step,
 		cpu: {
 			sequential: summarizeTimes(cpu.seq),
 			compactWy: summarizeTimes(cpu.wy),
@@ -1263,10 +1678,7 @@ async function main(): Promise<void> {
 			stiff: describeNaive(naive.stiff),
 			controlPasses,
 		},
-		webgpuScratchBytes: {
-			sequential: (H * C * DD + H * C * D + H * DD) * 4,
-			compactWy: (H * C + 7 * H * CC + 2 * H * C * D) * 4,
-		},
+		webgpuScratchBytes: { ...webgpuScratchBytes, savedMiB: webgpuSavedMiB },
 		gates: { parityPasses, timeGate, memoryGate },
 		verdict,
 	}
@@ -1279,7 +1691,10 @@ async function main(): Promise<void> {
 				cpuMs: { sequential: round(cpuSeqMs), compactWy: round(cpuWyMs), busy: round(cpuBusy) },
 				webgpuMs: { sequential: round(seqGpuMs), compactWy: round(wyGpuMs), busy: round(gpuBusy) },
 				timeGain: webgpuTimeGain,
-				scratch: { sequential: sequentialBytes, compactWy: wyBytes, projectedPeakMemGain },
+				cpuHostScratchBytes: { sequential: sequentialBytes, compactWy: wyBytes, cpuPeakMemGain },
+				webgpuScratchBytes: result.webgpuScratchBytes,
+				graphicsBackwardStep: step,
+				gates: result.gates,
 				parity: result.parity,
 				naive: result.naiveQuotientControl,
 				gpuParity: gpuParity.map((entry) => ({
