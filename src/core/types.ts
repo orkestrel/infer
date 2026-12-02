@@ -3851,8 +3851,8 @@ export interface DrafterResult {
 }
 
 /**
- * Configures a learn judge: its identity, the backbone it embeds states with, and the heads that
- * answer its questions.
+ * Configures a learn judge: its identity, the backbone it embeds or scores states with, the heads
+ * that answer its questions, and optional constrained-choice log-likelihood `readout` fallback.
  *
  * @remarks
  * The judge binds each question to the head whose record's `signature` is the digest of the
@@ -3878,8 +3878,8 @@ export interface LearnJudgeOptions {
 }
 
 /**
- * Configures a sampler: its temperature, its top-k and top-p cuts, its presence penalty, and its
- * seed.
+ * Configures a sampler: temperature, top-k/top-p/min-p cuts, presence/frequency/repetition
+ * penalties and window, token-id logit bias, schema mask, and seed.
  *
  * @remarks
  * `temperature` is a finite number of at least 0, and 0 picks the token with the highest logit, the
@@ -4430,8 +4430,9 @@ export interface ChatTemplateOptions {
 }
 
 /**
- * Configures a learn provider: its identity, the backbone it generates with, its chat template or
- * chat format, its image encoder, its sampling, its token cap, and its stop strings.
+ * Configures a learn provider: identity, model override, backbone or scheduler, template or format,
+ * encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter,
+ * truncation, and timeout.
  *
  * @remarks
  * `id` defaults to a random UUID, and `name` defaults to `'learn'`. `template` is a chat template's
@@ -4443,7 +4444,8 @@ export interface ChatTemplateOptions {
  * provider then admits a request's `think` and `tools` and the tool calls its history holds, passes
  * them to the format, and returns the reasoning and the calls the format's parser reads. Options that
  * hold both `template` and `format` refuse with the `ARGUMENT` code. Default: none, so the provider
- * renders with a template and generates plain text. `encoder` reads the images of a request's
+ * renders with a template (passing `enableThinking` when `think` is set) and splits `<think>…</think>`
+ * reasoning through `@orkestrel/agent`'s `createThinkSplitter()`. `encoder` reads the images of a request's
  * messages beside a `format`: the provider encodes each image into the encoder's own memory and
  * generates after the image rows, which `buildImageSequence` places. Options that hold an encoder
  * that `checkImageChatOptions` refuses refuse with the `ARGUMENT` code. Default: none, so the

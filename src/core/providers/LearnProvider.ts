@@ -75,10 +75,12 @@ import { Sampler } from '../samplers/Sampler.js'
  * history holds, and passes `think` and the tools to the format's `render` and `parse`. Each settled
  * piece of text goes to the format's parser, and `stream` yields each `thinking` and `content` delta
  * the parser returns; the result's `content`, `thinking`, and `tools` are what the parser read after
- * its `stop`. Without a format, the provider renders with its template and its generation prompt,
- * with the texts of the tokenizer's `begin` and `end` tokens as `bos_token` and `eos_token`, and
- * yields each settled piece of text as a `content` delta, so the deltas join to the result's
- * `content`. `generate` returns the result alone. The result's `usage` counts the prompt's rows, one
+ * its `stop`. Without a `format`, the provider renders with its template and its generation prompt,
+ * with the texts of the tokenizer's `begin` and `end` tokens as `bos_token` and `eos_token` (passing
+ * `enableThinking` when `think` is set), and routes each settled piece of text through
+ * `@orkestrel/agent`'s `createThinkSplitter()` so `<think>…</think>` spans separate cleanly into
+ * `thinking` and `content` deltas and join into `result.thinking` and `result.content`. `generate`
+ * returns the result alone. The result's `usage` counts the prompt's rows, one
  * per token and one per image token, and the generated tokens, an end-of-generation draw included,
  * as `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
  * provider's `limit` or at the backbone's `limit`, and absent otherwise.

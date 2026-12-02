@@ -310,10 +310,11 @@ The provider's behavior, by concern:
 
 - **Rendering.** Without a `format`, each call renders the messages with the provider's template and
   its generation prompt, with the texts of the tokenizer's `begin` and `end` tokens as `bos_token`
-  and `eos_token`. The `template` option replaces the base file's template, which learn then never
-  compiles; see [Chat templates](#chat-templates). With a `format`, each call renders the messages
-  with it, passing the request's `think` and tools. A Qwen3.5 base, whose own template the subset
-  refuses, takes `createQwen35Format()` as its `format` option; see [Chat formats](#chat-formats).
+  and `eos_token` (plus `enable_thinking` when `think` is set). The `template` option replaces the
+  base file's template, which learn then never compiles; see [Chat templates](#chat-templates). With
+  a `format`, each call renders the messages with it, passing the request's `think` and tools; use
+  `createQwen35Format()` when tool calls or `Qwen35Parser` are needed alongside a Qwen3.5 base; see
+  [Chat formats](#chat-formats).
   Construction refuses a base that carries no template when the options hold neither a template nor
   a format, and a source the subset refuses, with the `FORMAT` code. It refuses, with the `ARGUMENT`
   code, a `template` option that is not a string, a `template` beside a `format`, and an `encoder`
@@ -327,11 +328,12 @@ The provider's behavior, by concern:
   holds them. A set `seed` repeats the same text on every call; without one, each call draws its
   own seed.
 - **Text.** `stream` assembles the tokens' bytes through `buildCompletion` with the `stop` strings,
-  which the text excludes. Without a `format`, it yields each settled piece of text as a `content`
-  delta, so the deltas join to the result's `content`. With a `format`, it passes each piece to the
-  format's parser and yields the `thinking` and `content` deltas the parser returns, and the result's
-  `content`, `thinking`, and tool calls are what the parser read. `generate` returns the result
-  alone.
+  which the text excludes. Without a `format`, it feeds each piece through `@orkestrel/agent`'s
+  `createThinkSplitter()` so `<think>…</think>` spans separate cleanly into `thinking` and `content`
+  deltas and join into `result.thinking` and `result.content`. With a `format`, it passes each piece
+  to the format's parser and yields the `thinking` and `content` deltas the parser returns, and the
+  result's `content`, `thinking`, and tool calls are what the parser read. `generate` returns the
+  result alone.
 - **Result.** `usage` counts the prompt's rows, one per token and one per image token, and the
   generated tokens, an end-of-generation draw included, as Ollama's `eval_count` counts it.
   `truncated` is `true` when the text ended at the provider's `limit` or at the backbone's `limit`,
@@ -339,18 +341,20 @@ The provider's behavior, by concern:
 - **Structured output and refusals.** When a request sets `options.schema`, the provider compiles
   the `@orkestrel/contract` JSON Schema through `compileSchemaGrammar` into a `SchemaMask` and
   masks disallowed token logits before sampling on both Node and browser hosts; an unsatisfiable
-  or malformed schema rejects with the `ARGUMENT` code before any forward runs. Without a `format`,
-  a request that advertises tools, sets a `think` of `true`, or carries a message with tool calls
-  rejects the same way, and without an `encoder` beside a `format`, so does a message with images.
+  or malformed schema rejects with the `ARGUMENT` code before any forward runs. Explicit `think`
+  set to `true` alongside `options.schema` rejects with `ARGUMENT`. Without a `format`, a request
+  that advertises tools or carries a message with tool calls rejects with `ARGUMENT`, and without an
+  `encoder` beside a `format`, so does a message with images.
   Each refused field is named in the error's `context`. An image a provider admits and cannot read
   rejects before any image encodes, as `encodeImages` states.
-- **Cancel.** A cancel through the call's signal throws a `ProviderAbortError` in one of two
-  shapes. When the signal has aborted before the call starts, or aborts while the images encode, its
+- **Cancel.** A cancel through the call's signal (or an elapsed per-call `timeout` option) throws a
+  `ProviderAbortError` in one of two shapes. When the signal has aborted before the call starts, or aborts while the images encode, its
   `partial` is `{ content: '' }`, with no usage, and no forward of the backbone runs. When the signal
   aborts during the generation, its `partial` holds the `content` and `thinking` the deltas carried
   and the usage so far, which counts the prompt's rows and the tokens the generation yielded. Either
   way the backbone's next call writes what a fresh backbone writes.
-- **Identity.** `model` is `learn:` followed by the base digest.
+- **Identity.** `model` defaults to `learn:` followed by the base digest unless the constructor's
+  `model` option overrides it.
 - **Control tokens in messages.** The tokenizer encodes control-token text inside a message, such
   as `<|im_end|>`, as that control token, so a message can close its own turn. The provider escapes
   none, so send it no untrusted text.
@@ -362,10 +366,12 @@ behavior, by concern:
 
 - **Binding.** The judge binds each question to the head whose record carries the question's
   signature, the digest `computeSignature` reads from what the question asks. The id a request keys
-  the question by plays no part, so one head answers its question under any id.
-- **Refusal by key.** A question no head binds, or whose bound head's labels are not its candidate
-  keys, enters `refusals` under its id, with `missing` listing every candidate key. The judge never
-  invents a probability.
+  the question by plays no part, so one head answers its question under any id. When `readout` is
+  `true`, any question without a bound head falls back to candidate-answer log-likelihood scoring
+  through the backbone's `score` seam instead of being refused.
+- **Refusal by key.** A question no head binds (when `readout` is omitted or `false`), or whose
+  bound head's labels are not its candidate keys, enters `refusals` under its id, with `missing`
+  listing every candidate key. The judge never invents a probability.
 - **The state limit.** The judge encodes the state once: a string is the text itself, and a JSON
   record or array is its `JSON.stringify` text. A state that encodes to no token, or to more than
   `backbone.limit` tokens, throws a `JudgeError` coded `QUESTION` before any inference, as does a
@@ -1386,12 +1392,11 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   [Costs and limits](#costs-and-limits)), and SmolLM2-135M-Instruct's decode stays past 3 times
   Ollama's, recorded with no bar. No reading compares learn with llama.cpp's command line, which
   comes in when a consumer runs llama.cpp in place of Ollama.
-- **Sampling.** The sampler holds a presence penalty, temperature, top-k, top-p, and a seed. It has
-  `Sampler` supports temperature, top-k, top-p, min-p, presence/frequency/repetition penalties over
-  a configurable window, per-token logit bias, and grammar masking, without typical-p, DRY (don't
-  repeat yourself), XTC (exclude top choices), mirostat, or top-n-sigma. One seed repeats learn's
-  own draws on every host, and it does not reproduce Ollama's or llama.cpp's seeded draws, which
-  waits on the package owner's word; greedy decoding is what agrees.
+- **Sampling.** `Sampler` supports temperature, top-k, top-p, min-p, presence, frequency, and
+  repetition penalties over a configurable window, per-token logit bias, and grammar masking,
+  without typical-p, DRY (don't repeat yourself), XTC (exclude top choices), mirostat, or top-n-sigma.
+  One seed repeats learn's own draws on every host, and it does not reproduce Ollama's or llama.cpp's
+  seeded draws, which waits on the package owner's word; greedy decoding is what agrees.
 - **Requests beyond plain text.** `LearnProvider` enforces `options.schema` through `SchemaMask`
   (`compileSchemaGrammar`) over `@orkestrel/contract` JSON Schemas (`object`, `array`, `string`,
   `enum`, `const`, `number`, `integer`, `boolean`, `null`, `anyOf`), rejecting unsatisfiable
@@ -1605,7 +1610,7 @@ from [`types.ts`](../src/core/types.ts):
 | `HeadInterface`         | interface | `{ digest, record, predict() }`                                                                                                                                                     | Turns a backbone feature into a calibrated distribution over its labels.                                                                                                                                                               |
 | `HeadOptions`           | interface | `{ digest, record, weights, strict }`                                                                                                                                               | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                                                                                                                   |
 | `HeadInput`             | interface | `{ backbone, signal? }`                                                                                                                                                             | Carries what `createHead` binds a head file with: the backbone it was fitted on, and the read's signal.                                                                                                                                |
-| `LearnJudgeOptions`     | interface | `{ id?, name?, backbone, heads?, readout? }`                                                                                                                                        | Configures a learn judge: its identity, the backbone it embeds states with, and the heads that answer its questions.                                                                                                                   |
+| `LearnJudgeOptions`     | interface | `{ id?, name?, backbone, heads?, readout? }`                                                                                                                                        | Configures a learn judge: its identity, the backbone it embeds or scores states with, the heads that answer its questions, and optional constrained-choice log-likelihood `readout` fallback.                                          |
 
 ### Generation, chat-template, and provider types
 
@@ -1614,29 +1619,29 @@ template a base file carries, and of the provider's options, from
 [`types.ts`](../src/core/types.ts). The template's two syntax-tree unions sit under
 [Wide declarations](#wide-declarations):
 
-| Name                        | Kind      | Signature                                                                                                                                         | Summary                                                                                                                                                                            |
-| --------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SamplerOptions`            | interface | `{ temperature?, topK?, topP?, minP?, presence?, frequency?, repeat?, window?, bias?, seed?, mask? }`                                             | Configures a sampler: its temperature, its top-k and top-p cuts, its presence penalty, and its seed.                                                                               |
-| `SamplerInterface`          | interface | `{ seed, limit?, sample(), select?() }`                                                                                                           | Draws the next token id from a backbone's next-token logits, repeatably under its seed.                                                                                            |
-| `GenerationReason`          | type      | `'end' \| 'limit' \| 'context'`                                                                                                                   | Names why a backbone's generation ended.                                                                                                                                           |
-| `GenerationOptions`         | interface | `{ sampler?, limit?, drafter?, slot?, shift? }`                                                                                                   | Configures one generation: the sampler that draws each token, the cap on new tokens, and the drafter that proposes tokens ahead.                                                   |
-| `ShiftOptions`              | interface | `{ keep?, discard? }`                                                                                                                             | Configures a generation's context shift: the rows it keeps at the front and the rows it drops after them, each time the sequence fills the backbone's `limit`.                     |
-| `GenerationResult`          | interface | `{ reason, drafter? }`                                                                                                                            | Carries how a backbone's generation ended, and what its drafter proposed.                                                                                                          |
-| `CompletionReason`          | type      | `GenerationReason \| 'stop'`                                                                                                                      | Names why a completion's text ended: a generation reason, or a stop string.                                                                                                        |
-| `CompletionResult`          | interface | `{ text, reason? }`                                                                                                                               | Carries the text a completion has settled so far, and why it ended once it has.                                                                                                    |
-| `ChatTemplateRenderOptions` | interface | `{ addGenerationPrompt?, tools?, documents?, enableThinking?, addVisionId? }`                                                                     | Configures one render of a chat template.                                                                                                                                          |
-| `ChatTemplateInterface`     | interface | `{ source, render() }`                                                                                                                            | Renders a conversation into prompt text with the chat template a base file carries.                                                                                                |
-| `ChatTemplateOptions`       | interface | `{ source, bosToken?, eosToken? }`                                                                                                                | Configures a chat template: its Jinja source and the texts its `bos_token` and `eos_token` variables hold.                                                                         |
-| `ChatFormatOptions`         | interface | `{ think?, tools? }`                                                                                                                              | Configures one render of a chat format, and the parse of the reply after it: the reasoning switch and the tools the request advertises.                                            |
-| `ChatParserResult`          | interface | `{ thinking, content, calls }`                                                                                                                    | Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.                                                                                  |
-| `ChatParserInterface`       | interface | `{ result, read(), stop() }`                                                                                                                      | Splits one reply's generated text into reasoning, content, and tool calls as the text streams.                                                                                     |
-| `ChatFormatInterface`       | interface | `{ render(), parse() }`                                                                                                                           | Renders a conversation into prompt text and opens the parser of the reply, as one model's chat format writes and reads them.                                                       |
-| `GoValue`                   | type      | `null \| boolean \| number \| string \| readonly GoValue[] \| GoObject`                                                                           | Describes a JSON value as Go's `encoding/json` package writes it, each object's members in the order they are written.                                                             |
-| `GoObject`                  | interface | `{ members }`                                                                                                                                     | Carries a JSON object as Go writes it: its members, in order.                                                                                                                      |
-| `ToolScan`                  | interface | `{ stack, name?, parameters, open?, closed }`                                                                                                     | Carries the scan of one tool call's XML, token by token, as Go's XML decoder unmarshals it.                                                                                        |
-| `Qwen35ParserState`         | type      | `'thinking' \| 'eating' \| 'content'`                                                                                                             | Names the state of Ollama's `qwen3.5` reply parser.                                                                                                                                |
-| `Qwen35ParserOptions`       | interface | `{ think?, tools? }`                                                                                                                              | Configures a `Qwen35Parser`: the tools its calls are typed by, and whether the reply opens with reasoning.                                                                         |
-| `LearnProviderOptions`      | interface | `{ id?, name?, model?, backbone, template?, format?, encoder?, sampler?, limit?, stop?, think?, replay?, shift?, drafter?, truncate?, timeout? }` | Configures a learn provider: its identity, the backbone it generates with, its chat template or chat format, its image encoder, its sampling, its token cap, and its stop strings. |
+| Name                        | Kind      | Signature                                                                                                                                         | Summary                                                                                                                                                                                                               |
+| --------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SamplerOptions`            | interface | `{ temperature?, topK?, topP?, minP?, presence?, frequency?, repeat?, window?, bias?, seed?, mask? }`                                             | Configures a sampler: temperature, top-k/top-p/min-p cuts, presence/frequency/repetition penalties and window, token-id logit bias, schema mask, and seed.                                                            |
+| `SamplerInterface`          | interface | `{ seed, limit?, sample(), select?() }`                                                                                                           | Draws the next token id from a backbone's next-token logits, repeatably under its seed.                                                                                                                               |
+| `GenerationReason`          | type      | `'end' \| 'limit' \| 'context'`                                                                                                                   | Names why a backbone's generation ended.                                                                                                                                                                              |
+| `GenerationOptions`         | interface | `{ sampler?, limit?, drafter?, slot?, shift? }`                                                                                                   | Configures one generation: the sampler that draws each token, the cap on new tokens, and the drafter that proposes tokens ahead.                                                                                      |
+| `ShiftOptions`              | interface | `{ keep?, discard? }`                                                                                                                             | Configures a generation's context shift: the rows it keeps at the front and the rows it drops after them, each time the sequence fills the backbone's `limit`.                                                        |
+| `GenerationResult`          | interface | `{ reason, drafter? }`                                                                                                                            | Carries how a backbone's generation ended, and what its drafter proposed.                                                                                                                                             |
+| `CompletionReason`          | type      | `GenerationReason \| 'stop'`                                                                                                                      | Names why a completion's text ended: a generation reason, or a stop string.                                                                                                                                           |
+| `CompletionResult`          | interface | `{ text, reason? }`                                                                                                                               | Carries the text a completion has settled so far, and why it ended once it has.                                                                                                                                       |
+| `ChatTemplateRenderOptions` | interface | `{ addGenerationPrompt?, tools?, documents?, enableThinking?, addVisionId? }`                                                                     | Configures one render of a chat template.                                                                                                                                                                             |
+| `ChatTemplateInterface`     | interface | `{ source, render() }`                                                                                                                            | Renders a conversation into prompt text with the chat template a base file carries.                                                                                                                                   |
+| `ChatTemplateOptions`       | interface | `{ source, bosToken?, eosToken? }`                                                                                                                | Configures a chat template: its Jinja source and the texts its `bos_token` and `eos_token` variables hold.                                                                                                            |
+| `ChatFormatOptions`         | interface | `{ think?, tools? }`                                                                                                                              | Configures one render of a chat format, and the parse of the reply after it: the reasoning switch and the tools the request advertises.                                                                               |
+| `ChatParserResult`          | interface | `{ thinking, content, calls }`                                                                                                                    | Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.                                                                                                                     |
+| `ChatParserInterface`       | interface | `{ result, read(), stop() }`                                                                                                                      | Splits one reply's generated text into reasoning, content, and tool calls as the text streams.                                                                                                                        |
+| `ChatFormatInterface`       | interface | `{ render(), parse() }`                                                                                                                           | Renders a conversation into prompt text and opens the parser of the reply, as one model's chat format writes and reads them.                                                                                          |
+| `GoValue`                   | type      | `null \| boolean \| number \| string \| readonly GoValue[] \| GoObject`                                                                           | Describes a JSON value as Go's `encoding/json` package writes it, each object's members in the order they are written.                                                                                                |
+| `GoObject`                  | interface | `{ members }`                                                                                                                                     | Carries a JSON object as Go writes it: its members, in order.                                                                                                                                                         |
+| `ToolScan`                  | interface | `{ stack, name?, parameters, open?, closed }`                                                                                                     | Carries the scan of one tool call's XML, token by token, as Go's XML decoder unmarshals it.                                                                                                                           |
+| `Qwen35ParserState`         | type      | `'thinking' \| 'eating' \| 'content'`                                                                                                             | Names the state of Ollama's `qwen3.5` reply parser.                                                                                                                                                                   |
+| `Qwen35ParserOptions`       | interface | `{ think?, tools? }`                                                                                                                              | Configures a `Qwen35Parser`: the tools its calls are typed by, and whether the reply opens with reasoning.                                                                                                            |
+| `LearnProviderOptions`      | interface | `{ id?, name?, model?, backbone, template?, format?, encoder?, sampler?, limit?, stop?, think?, replay?, shift?, drafter?, truncate?, timeout? }` | Configures a learn provider: identity, model override, backbone or scheduler, template or format, encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter, truncation, and timeout. |
 
 ### Image, encoder, and drafter types
 
