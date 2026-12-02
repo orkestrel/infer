@@ -1,4 +1,10 @@
-import type { Message, ProviderDelta, ProviderRequest, ProviderResult } from '@orkestrel/agent'
+import type {
+	Message,
+	ProviderDelta,
+	ProviderRequest,
+	ProviderResult,
+	ThinkingReplay,
+} from '@orkestrel/agent'
 import type { JSONSchema } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
@@ -3901,8 +3907,18 @@ export interface SamplerOptions {
 	readonly topK?: number
 	/** Holds the probability the kept highest-logit tokens reach; mirrors the `top_p` option. */
 	readonly topP?: number
+	/** Holds the minimum relative probability floor (`0` to `1`); mirrors the `min_p` option. */
+	readonly minP?: number
 	/** Holds the penalty subtracted from each recent token's logit; mirrors `presence_penalty`. */
 	readonly presence?: number
+	/** Holds the per-occurrence penalty subtracted from each recent token's logit; mirrors `frequency_penalty`. */
+	readonly frequency?: number
+	/** Holds the positive multiplicative penalty applied to recent tokens' logits; mirrors `repeat_penalty`. */
+	readonly repeat?: number
+	/** Holds the number of trailing token ids examined by recent-token penalties; `0` disables them. Default: `PRESENCE_WINDOW`. */
+	readonly window?: number
+	/** Holds additive logit offsets keyed by token id (finite numbers or `-Infinity`), applied before schema masking. */
+	readonly bias?: Readonly<Record<number, number>>
 	/** Holds the seed of the draws, an integer from 0 to 2³² − 1. */
 	readonly seed?: number
 	/** Holds an optional grammar mask that restricts each draw to schema-valid tokens. */
@@ -4448,8 +4464,10 @@ export interface LearnProviderOptions {
 	readonly id?: string
 	/** Holds the provider's display name. */
 	readonly name?: string
-	/** Holds the backbone that generates each turn. */
-	readonly backbone: BackboneInterface
+	/** Holds an optional non-empty model identifier override. Default: `${LEARN_MODEL_PREFIX}${backbone.digest}`. */
+	readonly model?: string
+	/** Holds the backbone or batch scheduler that generates each turn. */
+	readonly backbone: BackboneInterface | BatchSchedulerInterface
 	/** Holds the chat template's Jinja source rendered in place of the base file's. */
 	readonly template?: string
 	/** Holds the chat format that renders each conversation and parses each reply. */
@@ -4462,6 +4480,18 @@ export interface LearnProviderOptions {
 	readonly limit?: number
 	/** Holds the strings that end a call's text; mirrors Ollama's `stop` option. */
 	readonly stop?: readonly string[]
+	/** Holds the default reasoning switch overridden by per-call `ProviderStreamOptions.think`. */
+	readonly think?: boolean
+	/** Holds the stored-thinking replay policy exposed on `ProviderInterface.replay`. */
+	readonly replay?: ThinkingReplay
+	/** Holds optional context-shift settings forwarded to each generation. */
+	readonly shift?: ShiftOptions
+	/** Holds an optional speculative drafter forwarded to each generation. */
+	readonly drafter?: DrafterInterface
+	/** If `true`, drops leading prompt rows when the prompt exceeds `backbone.limit - 1`; if `false`, refuses over-window prompts. Default: `false`. */
+	readonly truncate?: boolean
+	/** Holds an optional per-call deadline in positive finite milliseconds, up to `MAX_TIMEOUT_MS`. */
+	readonly timeout?: number
 }
 
 /**
@@ -5379,7 +5409,7 @@ export interface CompactTensor {
  * 	name: 'output_norm.weight',
  * 	shape: [4],
  * 	values: new Float32Array(4),
- * 	grad: new Float32Array(4),
+ * 	gradients: new Float32Array(4),
  * 	first: new Float32Array(4),
  * 	second: new Float32Array(4),
  * }
@@ -5393,7 +5423,7 @@ export interface TrainSlot {
 	/** Holds the trainable `F32` parameter values. */
 	readonly values: Float32Array
 	/** Holds the accumulated `F32` gradients. */
-	readonly grad: Float32Array
+	readonly gradients: Float32Array
 	/** Holds the `F32` AdamW first-moment buffer. */
 	readonly first: Float32Array
 	/** Holds the `F32` AdamW second-moment buffer. */
@@ -5521,10 +5551,14 @@ export type SchemaNode =
 			readonly integer: boolean
 			readonly min?: number
 			readonly max?: number
-			readonly minOpen: boolean
-			readonly maxOpen: boolean
+			readonly exclusive: { readonly min: boolean; readonly max: boolean }
 	  }
-	| { readonly form: 'array'; readonly item: number; readonly min: number; readonly max?: number }
+	| {
+			readonly form: 'array'
+			readonly element: number
+			readonly min: number
+			readonly max?: number
+	  }
 	| {
 			readonly form: 'object'
 			readonly properties: readonly SchemaObjectProperty[]

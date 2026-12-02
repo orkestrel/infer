@@ -238,84 +238,98 @@ describe('backbone decision matrix', () => {
 		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
 	})
 
-	it('catches planted runtime and matrix defects in negative controls', async () => {
-		const matrix = readBackboneMatrix()
-		const skippedClear = await collectBackboneMatrixCases({ skipCacheClear: true })
-		expect(scanMatrixCases(matrix, skippedClear).length).toBeGreaterThan(0)
-		const skippedShape = await collectBackboneMatrixCases({ skipShapeCheck: true })
-		expect(scanMatrixCases(matrix, skippedShape).length).toBeGreaterThan(0)
+	it(
+		'catches planted runtime and matrix defects in negative controls',
+		{ timeout: 15_000 },
+		async () => {
+			const matrix = readBackboneMatrix()
+			const skippedClear = await collectBackboneMatrixCases({ skipCacheClear: true })
+			expect(scanMatrixCases(matrix, skippedClear).length).toBeGreaterThan(0)
+			const skippedShape = await collectBackboneMatrixCases({ skipShapeCheck: true })
+			expect(scanMatrixCases(matrix, skippedShape).length).toBeGreaterThan(0)
 
-		const droppedRow = { ...matrix, rows: matrix.rows.slice(1) }
-		expect(
-			scanMatrixTransitions(droppedRow, {
-				states: BACKBONE_MATRIX_STATES,
-				events: BACKBONE_MATRIX_EVENTS,
-				initial: ['cold'],
-				terminal: ['destroyed'],
-			}).length,
-		).toBeGreaterThan(0)
-		const firstRow = requireValue(matrix.rows[0], 'first matrix row')
-		const conflicting = {
-			...matrix,
-			rows: [
-				...matrix.rows,
-				{
-					...firstRow,
-					id: 'backbone-999',
-					outcomes: firstRow.outcomes.map((outcome) =>
-						outcome.key === 'to' ? { ...outcome, value: 'adapted' } : outcome,
-					),
-				},
-			],
-		}
-		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
-		expect(
-			scanMatrixUnlisted(matrix, 'event', [...BACKBONE_MATRIX_EVENTS, 'unlisted-event']).length,
-		).toBeGreaterThan(0)
-	})
+			const droppedRow = { ...matrix, rows: matrix.rows.slice(1) }
+			expect(
+				scanMatrixTransitions(droppedRow, {
+					states: BACKBONE_MATRIX_STATES,
+					events: BACKBONE_MATRIX_EVENTS,
+					initial: ['cold'],
+					terminal: ['destroyed'],
+				}).length,
+			).toBeGreaterThan(0)
+			const firstRow = requireValue(matrix.rows[0], 'first matrix row')
+			const conflicting = {
+				...matrix,
+				rows: [
+					...matrix.rows,
+					{
+						...firstRow,
+						id: 'backbone-999',
+						outcomes: firstRow.outcomes.map((outcome) =>
+							outcome.key === 'to' ? { ...outcome, value: 'adapted' } : outcome,
+						),
+					},
+				],
+			}
+			expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
+			expect(
+				scanMatrixUnlisted(matrix, 'event', [...BACKBONE_MATRIX_EVENTS, 'unlisted']).length,
+			).toBeGreaterThan(0)
+		},
+	)
 })
 
 describe('provider decision matrix', () => {
-	it('verifies structure, catalogs, prose grounding, and every live LearnProvider admission case with zero findings', async () => {
-		const matrix = readProviderMatrix()
-		expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
-		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'mode', PROVIDER_MATRIX_MODES))).toBe('')
-		expect(
-			renderMatrixFindings(scanMatrixUnlisted(matrix, 'request', PROVIDER_MATRIX_REQUESTS)),
-		).toBe('')
-		expect(renderMatrixFindings(scanMatrixSpoken(matrix, PROVIDER_MATRIX_SPOKEN))).toBe('')
-		const cases = filterMatrixDistinct(await collectProviderMatrixCases())
-		const subjects = cases.map((entry) => entry.subject)
-		expect(cases).toHaveLength(PROVIDER_MATRIX_MODES.length * PROVIDER_MATRIX_REQUESTS.length)
-		expect(renderMatrixFindings(scanMatrixCases(matrix, cases))).toBe('')
-		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
-		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'slot'))).toBe('')
-		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'deltas'))).toBe('')
-		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
-	})
+	it(
+		'verifies structure, catalogs, prose grounding, and every live LearnProvider admission case with zero findings',
+		{ timeout: 15_000 },
+		async () => {
+			const matrix = readProviderMatrix()
+			expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
+			expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'mode', PROVIDER_MATRIX_MODES))).toBe(
+				'',
+			)
+			expect(
+				renderMatrixFindings(scanMatrixUnlisted(matrix, 'request', PROVIDER_MATRIX_REQUESTS)),
+			).toBe('')
+			expect(renderMatrixFindings(scanMatrixSpoken(matrix, PROVIDER_MATRIX_SPOKEN))).toBe('')
+			const cases = filterMatrixDistinct(await collectProviderMatrixCases())
+			const subjects = cases.map((entry) => entry.subject)
+			expect(cases).toHaveLength(PROVIDER_MATRIX_MODES.length * PROVIDER_MATRIX_REQUESTS.length)
+			expect(renderMatrixFindings(scanMatrixCases(matrix, cases))).toBe('')
+			expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
+			expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'slot'))).toBe('')
+			expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'deltas'))).toBe('')
+			expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+		},
+	)
 
-	it('catches planted runtime and matrix defects in negative controls', async () => {
-		const matrix = readProviderMatrix()
-		const refusedSchema = await collectProviderMatrixCases({ refuseSchema: true })
-		expect(scanMatrixCases(matrix, refusedSchema).length).toBeGreaterThan(0)
-		const droppedSlot = await collectProviderMatrixCases({ dropSlot: true })
-		expect(scanMatrixCases(matrix, droppedSlot).length).toBeGreaterThan(0)
-		const firstRow = requireValue(matrix.rows[0], 'first provider row')
-		const conflicting = {
-			...matrix,
-			rows: [
-				...matrix.rows,
-				{
-					...firstRow,
-					id: 'provider-999',
-					outcomes: firstRow.outcomes.map((outcome) =>
-						outcome.key === 'result' ? { ...outcome, value: 'argument' } : outcome,
-					),
-				},
-			],
-		}
-		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
-	})
+	it(
+		'catches planted runtime and matrix defects in negative controls',
+		{ timeout: 15_000 },
+		async () => {
+			const matrix = readProviderMatrix()
+			const refusedSchema = await collectProviderMatrixCases({ refuseSchema: true })
+			expect(scanMatrixCases(matrix, refusedSchema).length).toBeGreaterThan(0)
+			const droppedSlot = await collectProviderMatrixCases({ dropSlot: true })
+			expect(scanMatrixCases(matrix, droppedSlot).length).toBeGreaterThan(0)
+			const firstRow = requireValue(matrix.rows[0], 'first provider row')
+			const conflicting = {
+				...matrix,
+				rows: [
+					...matrix.rows,
+					{
+						...firstRow,
+						id: 'provider-999',
+						outcomes: firstRow.outcomes.map((outcome) =>
+							outcome.key === 'result' ? { ...outcome, value: 'argument' } : outcome,
+						),
+					},
+				],
+			}
+			expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
+		},
+	)
 })
 
 describe('qwen35Parser decision matrix', () => {

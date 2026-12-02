@@ -1212,17 +1212,17 @@ export const BROWSER_ROUTING_MATRIX_DEVICES: readonly MatrixValue[] = Object.fre
 	'admitted',
 	'absent',
 	'fallback',
-	'over-buffer',
-	'over-binding',
-	'all-refused',
+	'buffer',
+	'binding',
+	'multiple',
 ])
 
 /** Lists the declared IndexedDB cache states verified against `tests/fixtures/matrices/browserRouting.md`. */
 export const BROWSER_ROUTING_MATRIX_CACHES: readonly MatrixValue[] = Object.freeze([
 	'cold',
-	'aborted-partial',
+	'aborted',
 	'warm',
-	'corrupt-piece',
+	'corrupt',
 	'cleared',
 ])
 
@@ -1312,11 +1312,11 @@ async function runBrowserRoutingMatrixCell(
 			? { buffer: 1024, binding: 1024 }
 			: device === 'fallback'
 				? { reading: { ...baseReading, fallback: true }, buffer: 1024, binding: 1024 }
-				: device === 'over-buffer'
+				: device === 'buffer'
 					? { reading: baseReading, buffer: PASS_LIMITS.buffer + 1, binding: 1024 }
-					: device === 'over-binding'
+					: device === 'binding'
 						? { reading: baseReading, buffer: 1024, binding: PASS_LIMITS.binding + 1 }
-						: device === 'all-refused'
+						: device === 'multiple'
 							? {
 									reading: { ...baseReading, fallback: true },
 									buffer: PASS_LIMITS.buffer + 1,
@@ -1324,7 +1324,14 @@ async function runBrowserRoutingMatrixCell(
 								}
 							: { reading: baseReading, buffer: 1024, binding: 1024 },
 	)
-	const refusal = choice.refusals.length === 0 ? 'clear' : choice.refusals.join('+')
+	const refusal =
+		choice.refusals.length === 0
+			? 'clear'
+			: choice.refusals.length > 1
+				? choice.refusals.join('+') === 'fallback+buffer+binding'
+					? 'multiple'
+					: 'mismatch'
+				: (choice.refusals[0] ?? 'clear')
 	if (choice.refusals.length > 0) {
 		if (options?.ignoreDeviceRefusal === true) {
 			return {
@@ -1344,7 +1351,7 @@ async function runBrowserRoutingMatrixCell(
 	const piece = 16
 	const database = createIndexedDBDatabase({ name, stores: CACHE_STORES })
 	try {
-		if (cache === 'aborted-partial') {
+		if (cache === 'aborted') {
 			const stop = new AbortController()
 			const partial = createCachedSource(createAbortingSource(sample, piece, stop), {
 				key,
@@ -1352,10 +1359,10 @@ async function runBrowserRoutingMatrixCell(
 				piece,
 			})
 			await partial.read(0, sample.length, stop.signal).catch(() => undefined)
-		} else if (cache === 'warm' || cache === 'corrupt-piece' || cache === 'cleared') {
+		} else if (cache === 'warm' || cache === 'corrupt' || cache === 'cleared') {
 			const warmer = createCachedSource(new MemorySource(sample), { key, name, piece })
 			await warmer.read(0, sample.length)
-			if (cache === 'corrupt-piece' || cache === 'cleared') {
+			if (cache === 'corrupt' || cache === 'cleared') {
 				const broken = sample.slice(piece, piece * 2)
 				broken[0] = (broken[0] ?? 0) ^ 0xff
 				await database.store('pieces').set({ key, index: 1, bytes: broken })
@@ -1384,7 +1391,7 @@ async function runBrowserRoutingMatrixCell(
 				},
 			}
 		} catch (error) {
-			if (options?.skipCorruptCheck === true && cache === 'corrupt-piece') {
+			if (options?.skipCorruptCheck === true && cache === 'corrupt') {
 				return {
 					label: `${device}:${cache}`,
 					subject: { device, cache },

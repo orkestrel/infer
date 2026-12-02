@@ -5,20 +5,26 @@ import type {
 	ProviderRequest,
 	ProviderResult,
 	ProviderStreamOptions,
+	ThinkingReplay,
+	ThinkSplitterInterface,
 } from '@orkestrel/agent'
 import type {
 	BackboneInterface,
+	BatchSchedulerInterface,
 	ChatFormatInterface,
 	ChatFormatOptions,
 	ChatParserInterface,
 	ChatTemplateInterface,
+	DrafterInterface,
 	EncoderInterface,
 	ImageEmbedding,
 	LearnProviderOptions,
 	SamplerOptions,
+	ShiftOptions,
 } from '../types.js'
-import { buildProviderResult, ProviderAbortError } from '@orkestrel/agent'
+import { buildProviderResult, createThinkSplitter, ProviderAbortError } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
+import { Timeout } from '@orkestrel/timeout'
 import { compileSchemaGrammar } from '../compilers.js'
 import { LEARN_MODEL_PREFIX, LEARN_PROVIDER_NAME } from '../constants.js'
 import { isLearnError, LearnError } from '../errors.js'
@@ -37,6 +43,7 @@ import {
 	encodeImages,
 	joinBytes,
 	resolveProviderSampler,
+	truncateSequence,
 } from '../helpers.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
@@ -101,20 +108,27 @@ export class LearnProvider implements ProviderInterface {
 	readonly #id: string
 	readonly #name: string
 	readonly #model: string
-	readonly #backbone: BackboneInterface
+	readonly #backbone: BackboneInterface | BatchSchedulerInterface
 	readonly #template: ChatTemplateInterface | undefined
 	readonly #format: ChatFormatInterface | undefined
 	readonly #encoder: EncoderInterface | undefined
 	readonly #sampler: SamplerOptions
 	readonly #limit: number | undefined
 	readonly #stop: readonly string[]
+	readonly #think: boolean | undefined
+	readonly #replay: ThinkingReplay
+	readonly #shift: ShiftOptions | undefined
+	readonly #drafter: DrafterInterface | undefined
+	readonly #truncate: boolean
+	readonly #timeout: number | undefined
 
 	/**
-	 * Creates a provider over a backbone, with the format option, the template option, or the base
-	 * file's chat template, and the encoder option.
+	 * Creates a provider over a backbone or batch scheduler, with the format option, the template
+	 * option, or the base file's chat template, and the encoder option.
 	 *
-	 * @param options - The provider's id, name, backbone, template or format, encoder, sampler options,
-	 * token cap, and stop strings
+	 * @param options - The provider's identity, model override, backbone or scheduler, template or
+	 * format, encoder, sampler options, token cap, stop strings, reasoning defaults, replay policy,
+	 * shift or drafter settings, truncation switch, and per-call deadline
 	 */
 	constructor(options: LearnProviderOptions) {
 		checkSamplerOptions(options.sampler ?? {})
@@ -126,11 +140,23 @@ export class LearnProvider implements ProviderInterface {
 		this.#template = options.format === undefined ? LearnProvider.#compile(options) : undefined
 		this.#id = options.id ?? crypto.randomUUID()
 		this.#name = options.name ?? LEARN_PROVIDER_NAME
-		this.#model = `${LEARN_MODEL_PREFIX}${backbone.digest}`
+		this.#model = options.model ?? `${LEARN_MODEL_PREFIX}${backbone.digest}`
 		this.#backbone = backbone
 		this.#sampler = resolveProviderSampler(options.sampler)
 		this.#limit = options.limit
 		this.#stop = [...(options.stop ?? [])]
+		this.#think = options.think
+		this.#replay = options.replay ?? 'none'
+		this.#shift =
+			options.shift === undefined
+				? undefined
+				: {
+						...(options.shift.keep === undefined ? {} : { keep: options.shift.keep }),
+						...(options.shift.discard === undefined ? {} : { discard: options.shift.discard }),
+					}
+		this.#drafter = options.drafter
+		this.#truncate = options.truncate ?? false
+		this.#timeout = options.timeout
 	}
 
 	get id(): string {
@@ -145,6 +171,10 @@ export class LearnProvider implements ProviderInterface {
 		return this.#model
 	}
 
+	get replay(): ThinkingReplay {
+		return this.#replay
+	}
+
 	/**
 	 * Generates one assistant turn and resolves the assembled result.
 	 *
@@ -154,9 +184,8 @@ export class LearnProvider implements ProviderInterface {
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
 	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; refused
-	 * when `think` is `true` without a format or alongside `schema`, and when `schema` is malformed
-	 * or unsatisfiable
-	 * @returns The turn's content, its reasoning and tool calls under a format, its usage, and whether
+	 * when `think` is `true` alongside `schema`, and when `schema` is malformed or unsatisfiable
+	 * @returns The turn's content, its reasoning and tool calls when present, its usage, and whether
 	 * it was truncated
 	 *
 	 * @example
@@ -179,8 +208,7 @@ export class LearnProvider implements ProviderInterface {
 	}
 
 	/**
-	 * Streams one assistant turn as `content` deltas, and `thinking` deltas under a format, and
-	 * returns the assembled result.
+	 * Streams one assistant turn as `content` and `thinking` deltas and returns the assembled result.
 	 *
 	 * @param messages - The conversation so far
 	 * @param signal - Cancels the call; it then throws a `ProviderAbortError` whose `partial` is
@@ -188,10 +216,9 @@ export class LearnProvider implements ProviderInterface {
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
 	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; refused
-	 * when `think` is `true` without a format or alongside `schema`, and when `schema` is malformed
-	 * or unsatisfiable
+	 * when `think` is `true` alongside `schema`, and when `schema` is malformed or unsatisfiable
 	 * @returns A generator of each settled delta, returning the turn's content, its reasoning and tool
-	 * calls under a format, its usage, and whether it was truncated
+	 * calls when present, its usage, and whether it was truncated
 	 *
 	 * @example
 	 * ```ts
@@ -207,12 +234,14 @@ export class LearnProvider implements ProviderInterface {
 	): AsyncGenerator<ProviderDelta, ProviderResult> {
 		if (signal.aborted) throw new ProviderAbortError({ content: '' })
 		const format = this.#format
-		const checkedOptions =
-			options?.schema === undefined
-				? options
-				: options.think === undefined
-					? undefined
-					: { think: options.think }
+		const requestedThink = options?.think ?? this.#think
+		const checkedOptions: ProviderStreamOptions | undefined =
+			options === undefined && this.#think === undefined
+				? undefined
+				: {
+						...(options?.schema === undefined ? {} : { schema: options.schema }),
+						...(requestedThink === undefined ? {} : { think: requestedThink }),
+					}
 		checkProviderRequest(
 			messages,
 			tools,
@@ -220,12 +249,6 @@ export class LearnProvider implements ProviderInterface {
 			format !== undefined,
 			this.#encoder !== undefined,
 		)
-		if (options?.schema !== undefined && options.think === true && format !== undefined) {
-			throw new LearnError(
-				'A learn provider refuses options.think set to true together with options.schema; constrained decoding enforces direct JSON output without a reasoning prefix.',
-				{ code: 'ARGUMENT', context: { schema: true, think: true } },
-			)
-		}
 		const { tokenizer } = this.#backbone
 		const mask =
 			options?.schema === undefined
@@ -235,69 +258,86 @@ export class LearnProvider implements ProviderInterface {
 						tokenizer,
 						vocabulary: this.#backbone.architecture.vocabulary,
 					})
-		const think = options?.think ?? (mask === undefined ? undefined : false)
+		const think = requestedThink ?? (mask === undefined ? undefined : false)
 		const settings: ChatFormatOptions = {
 			...(think === undefined ? {} : { think }),
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
 		}
 		const text =
 			format === undefined
-				? (this.#template?.render(messages, { addGenerationPrompt: true }) ?? '')
+				? (this.#template?.render(messages, {
+						addGenerationPrompt: true,
+						...(think === undefined ? {} : { enableThinking: think }),
+					}) ?? '')
 				: format.render(messages, settings)
 		const parser = format?.parse(messages, settings)
+		const splitter = format === undefined && think === true ? createThinkSplitter() : undefined
 		this.#admit(messages, text)
-		const embeddings = await this.#encode(messages, signal)
-		// An encoder reads the signal between its blocks, so an abort in the last one resolves.
-		if (embeddings.length > 0 && signal.aborted) throw new ProviderAbortError({ content: '' })
-		const prompt = buildImageSequence(tokenizer, text, embeddings)
-		const rows = countSequenceRows(prompt)
-		const slot = messages[0]?.id
-		const generation = this.#backbone.generate(
-			prompt,
-			{
-				sampler: new Sampler({
-					...this.#sampler,
-					...(mask === undefined ? {} : { mask }),
-				}),
-				...(this.#limit === undefined ? {} : { limit: this.#limit }),
-				...(slot === undefined ? {} : { slot }),
-			},
-			signal,
-		)
-		const parts: Uint8Array[] = []
-		const settled: string[] = []
-		const deltas: ProviderDelta[] = []
+		const deadline =
+			this.#timeout === undefined
+				? undefined
+				: new Timeout({ ms: Math.ceil(this.#timeout), signal })
+		deadline?.start()
+		const active = deadline === undefined ? signal : AbortSignal.any([signal, deadline.signal])
 		try {
-			for (;;) {
-				const step = await generation.next()
-				if (step.done !== true) parts.push(tokenizer.bytes(step.value))
-				const reason = step.done === true ? step.value.reason : undefined
-				const result = buildCompletion(joinBytes(parts), this.#stop, reason)
-				const piece = result.text.slice(settled.join('').length)
-				settled.push(piece)
-				const found = LearnProvider.#read(parser, piece, result.reason !== undefined)
-				deltas.push(...found)
-				yield* found
-				if (result.reason !== undefined) {
-					return LearnProvider.#assemble(
-						parser,
-						deltas,
-						computeCompletionUsage(rows, parts.length, reason),
-						result.reason === 'limit' || result.reason === 'context' ? true : undefined,
-					)
-				}
-			}
-		} catch (error) {
-			if (!signal.aborted) throw error
-			throw new ProviderAbortError(
-				LearnProvider.#assemble(
-					parser,
-					deltas,
-					computeCompletionUsage(rows, parts.length),
-					undefined,
-				),
-				isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
+			const embeddings = await this.#encode(messages, active)
+			// An encoder reads the signal between its blocks, so an abort in the last one resolves.
+			if (embeddings.length > 0 && active.aborted) throw new ProviderAbortError({ content: '' })
+			const built = buildImageSequence(tokenizer, text, embeddings)
+			const prompt = this.#truncate ? truncateSequence(built, this.#backbone.limit - 1) : built
+			const rows = countSequenceRows(prompt)
+			const slot = messages[0]?.id
+			const generation = this.#backbone.generate(
+				prompt,
+				{
+					sampler: new Sampler({
+						...this.#sampler,
+						...(mask === undefined ? {} : { mask }),
+					}),
+					...(this.#limit === undefined ? {} : { limit: this.#limit }),
+					...(slot === undefined ? {} : { slot }),
+					...(this.#shift === undefined ? {} : { shift: this.#shift }),
+					...(this.#drafter === undefined ? {} : { drafter: this.#drafter }),
+				},
+				active,
 			)
+			const parts: Uint8Array[] = []
+			const settled: string[] = []
+			try {
+				for (;;) {
+					const step = await generation.next()
+					if (step.done !== true) parts.push(tokenizer.bytes(step.value))
+					const reason = step.done === true ? step.value.reason : undefined
+					const result = buildCompletion(joinBytes(parts), this.#stop, reason)
+					const piece = result.text.slice(settled.join('').length)
+					settled.push(piece)
+					const found = LearnProvider.#read(parser, splitter, piece, result.reason !== undefined)
+					yield* found
+					if (result.reason !== undefined) {
+						return LearnProvider.#assemble(
+							parser,
+							splitter,
+							settled.join(''),
+							computeCompletionUsage(rows, parts.length, reason),
+							result.reason === 'limit' || result.reason === 'context' ? true : undefined,
+						)
+					}
+				}
+			} catch (error) {
+				if (!active.aborted) throw error
+				throw new ProviderAbortError(
+					LearnProvider.#assemble(
+						parser,
+						splitter,
+						settled.join(''),
+						computeCompletionUsage(rows, parts.length),
+						undefined,
+					),
+					isLearnError(error) && error.code === 'ABORT' ? undefined : { cause: error },
+				)
+			}
+		} finally {
+			deadline?.clear()
 		}
 	}
 
@@ -319,11 +359,12 @@ export class LearnProvider implements ProviderInterface {
 		if (grids.some(({ columns, rows }) => columns * rows > encoder.limit)) return
 		const { architecture, digest, limit, tokenizer } = this.#backbone
 		// The sequence's tags and rows depend on each image's grid alone, not on its embedding rows.
-		const sequence = buildImageSequence(
+		const built = buildImageSequence(
 			tokenizer,
 			text,
 			grids.map((grid) => ({ grid, values: new Float32Array(0), digest })),
 		)
+		const sequence = this.#truncate ? truncateSequence(built, limit - 1) : built
 		checkGeneration(sequence, {}, architecture, limit)
 	}
 
@@ -365,29 +406,49 @@ export class LearnProvider implements ProviderInterface {
 		})
 	}
 
-	// Passes one settled piece through the parser, ending it on the last piece, or yields it as content.
+	// Passes one settled piece through the format parser or think splitter, ending it on the last piece.
 	static #read(
 		parser: ChatParserInterface | undefined,
+		splitter: ThinkSplitterInterface | undefined,
 		piece: string,
 		last: boolean,
 	): readonly ProviderDelta[] {
-		if (parser === undefined) return piece.length > 0 ? [{ channel: 'content', text: piece }] : []
-		const read = piece.length > 0 ? parser.read(piece) : []
-		return last ? [...read, ...parser.stop()] : read
+		if (parser !== undefined) {
+			const read = piece.length > 0 ? parser.read(piece) : []
+			return last ? [...read, ...parser.stop()] : read
+		}
+		if (splitter === undefined) {
+			return piece.length > 0 ? [{ channel: 'content', text: piece }] : []
+		}
+		const thinkingBefore = splitter.thinking.length
+		const clean = piece.length > 0 ? splitter.split(piece) : ''
+		const tail = last ? splitter.flush() : ''
+		const thinkingDelta = splitter.thinking.slice(thinkingBefore)
+		const contentDelta = `${clean}${tail}`
+		const out: ProviderDelta[] = []
+		if (thinkingDelta.length > 0) out.push({ channel: 'thinking', text: thinkingDelta })
+		if (contentDelta.length > 0) out.push({ channel: 'content', text: contentDelta })
+		return out
 	}
 
-	// Assembles the result from the parser's reading, or from the content deltas without a parser.
+	// Assembles the result from the format parser, think splitter, or raw settled text.
 	static #assemble(
 		parser: ChatParserInterface | undefined,
-		deltas: readonly ProviderDelta[],
+		splitter: ThinkSplitterInterface | undefined,
+		text: string,
 		usage: NonNullable<ProviderResult['usage']>,
 		truncated: boolean | undefined,
 	): ProviderResult {
-		if (parser === undefined) {
-			const content = deltas.map((delta) => delta.text).join('')
-			return buildProviderResult(content, '', [], usage, truncated)
+		if (parser !== undefined) {
+			const { content, thinking, calls } = parser.result
+			return buildProviderResult(content, thinking, calls, usage, truncated)
 		}
-		const { content, thinking, calls } = parser.result
-		return buildProviderResult(content, thinking, calls, usage, truncated)
+		return buildProviderResult(
+			splitter === undefined ? text : splitter.content,
+			splitter?.thinking ?? '',
+			[],
+			usage,
+			truncated,
+		)
 	}
 }

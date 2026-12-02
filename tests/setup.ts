@@ -246,6 +246,7 @@ import {
 	createSchemaMask,
 	buildHeadAnswer,
 	isLearnError,
+	LearnError,
 	readExport,
 	SchemaMask,
 	TOKEN_TYPES,
@@ -9206,8 +9207,8 @@ export const PROVIDER_CASES: readonly ProviderCase[] = Object.freeze([
 
 /**
  * Lists the requests a learn provider refuses, each with the `context` its refusal carries:
- * advertised tools, a schema, a message carrying images, a message carrying tool calls, a `think`
- * of `true`, and every one of them in one request.
+ * advertised tools, think true alongside a schema, a message carrying images, a message carrying
+ * tool calls, and every one of them in one request.
  */
 export const PROVIDER_REFUSALS: ReadonlyArray<
 	readonly [name: string, request: ProviderRequest, context: Readonly<Record<string, unknown>>]
@@ -9221,9 +9222,9 @@ export const PROVIDER_REFUSALS: ReadonlyArray<
 		{ tools: ['lookup_order'] },
 	],
 	[
-		'a schema',
-		{ messages: PROVIDER_MESSAGES, options: { schema: { type: 'object' } } },
-		{ schema: true },
+		'think true combined with a schema',
+		{ messages: PROVIDER_MESSAGES, options: { schema: { type: 'object' }, think: true } },
+		{ schema: true, think: true },
 	],
 	[
 		'a message carrying images',
@@ -9246,7 +9247,6 @@ export const PROVIDER_REFUSALS: ReadonlyArray<
 		},
 		{ calls: ['m2'] },
 	],
-	['think set to true', { messages: PROVIDER_MESSAGES, options: { think: true } }, { think: true }],
 	[
 		'every refused field at once',
 		{
@@ -16567,88 +16567,93 @@ export async function createBackwardOptions(
 	}
 }
 
-/** Lists the requests `LearnProvider` refuses after lifting `options.schema` enforcement. */
+function waitAbortableDelay(delay: number, signal?: AbortSignal): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new LearnError('The generation aborted.', { code: 'ABORT' }))
+			return
+		}
+		const cleanup = new AbortController()
+		const timer = setTimeout(() => {
+			cleanup.abort()
+			resolve()
+		}, delay)
+		signal?.addEventListener(
+			'abort',
+			() => {
+				clearTimeout(timer)
+				reject(new LearnError('The generation aborted.', { code: 'ABORT' }))
+			},
+			{ once: true, signal: cleanup.signal },
+		)
+	})
+}
+
+/**
+ * Wraps a real backbone so each generated token after the first waits `delay` milliseconds
+ * (aborting promptly through `signal`) before yielding, letting timeout proofs verify mid-stream
+ * `ProviderAbortError` partials deterministically.
+ *
+ * @param backbone - The real underlying backbone
+ * @param delay - Milliseconds to pause between generated tokens
+ * @returns A backbone delegating every operation with paced token yields
+ */
+export function createDelayedBackbone(
+	backbone: BackboneInterface,
+	delay: number,
+): BackboneInterface {
+	return {
+		get architecture() {
+			return backbone.architecture
+		},
+		get digest() {
+			return backbone.digest
+		},
+		get tokenizer() {
+			return backbone.tokenizer
+		},
+		get strict() {
+			return backbone.strict
+		},
+		get limit() {
+			return backbone.limit
+		},
+		embed: (tokens, depth, signal) => backbone.embed(tokens, depth, signal),
+		predict: (sequence, signal) => backbone.predict(sequence, signal),
+		async *generate(prompt, options, signal) {
+			const inner = backbone.generate(prompt, options, signal)
+			for (let stepIndex = 0; ; stepIndex += 1) {
+				if (stepIndex > 0) await waitAbortableDelay(delay, signal)
+				const step = await inner.next()
+				if (step.done === true) return step.value
+				yield step.value
+			}
+		},
+		destroy: () => backbone.destroy(),
+	}
+}
+
+/** Lists the requests `LearnProvider` refuses without a format or encoder. */
 export const LEARN_PROVIDER_REFUSALS: ReadonlyArray<
 	readonly [name: string, request: ProviderRequest, context: Readonly<Record<string, unknown>>]
-> = Object.freeze([
-	[
-		'advertised tools',
-		{
-			messages: PROVIDER_MESSAGES,
-			tools: [{ name: 'lookup_order', description: 'Looks up an order by its number.' }],
-		},
-		{ tools: ['lookup_order'] },
-	],
-	[
-		'a message carrying images',
-		{ messages: [{ id: 'm1', role: 'user', content: 'hi', images: ['aGk='] }] },
-		{ images: ['m1'] },
-	],
-	[
-		'a message carrying tool calls',
-		{
-			messages: [
-				...PROVIDER_MESSAGES,
-				{
-					id: 'm2',
-					role: 'assistant',
-					content: '',
-					calls: [{ id: 'call-1', name: 'lookup_order', arguments: { order: 'BW-20931' } }],
-				},
-				{ id: 'm3', role: 'tool', content: 'Shipped.', call: 'call-1' },
-			],
-		},
-		{ calls: ['m2'] },
-	],
-	['think set to true', { messages: PROVIDER_MESSAGES, options: { think: true } }, { think: true }],
-	[
-		'every refused field at once',
-		{
-			messages: [
-				{ id: 'm1', role: 'user', content: 'hi', images: ['aGk='] },
-				{
-					id: 'm2',
-					role: 'assistant',
-					content: '',
-					calls: [{ id: 'call-1', name: 'lookup_order', arguments: {} }],
-				},
-			],
-			tools: [{ name: 'lookup_order' }, { name: 'refund_order' }],
-			options: { think: true },
-		},
-		{
-			tools: ['lookup_order', 'refund_order'],
-			think: true,
-			images: ['m1'],
-			calls: ['m2'],
-		},
-	],
-])
+> = PROVIDER_REFUSALS
 
 /** Lists the schema constructs covered in `tests/fixtures/matrices/schemaMask.md`. */
 export const SCHEMA_MASK_CONSTRUCTS = Object.freeze([
-	'objectRequired',
+	'object',
 	'enum',
-	'arrayItems',
-	'numberBounds',
-	'escapedString',
-	'anyOf',
+	'array',
+	'number',
+	'string',
+	'union',
 	'unsatisfiable',
 ] as const)
 
 /** Lists the BPE token split categories covered in `tests/fixtures/matrices/schemaMask.md`. */
-export const SCHEMA_MASK_SPLITS = Object.freeze([
-	'wholeToken',
-	'midLiteral',
-	'splitMultiByteUTF8',
-] as const)
+export const SCHEMA_MASK_SPLITS = Object.freeze(['whole', 'mid', 'multibyte'] as const)
 
 /** Lists the decoding steps covered in `tests/fixtures/matrices/schemaMask.md`. */
-export const SCHEMA_MASK_STEPS = Object.freeze([
-	'opening',
-	'interior',
-	'closingAcceptsEOS',
-] as const)
+export const SCHEMA_MASK_STEPS = Object.freeze(['opening', 'interior', 'closing'] as const)
 
 /**
  * Creates a byte-level BPE `Tokenizer` with all 256 raw single-byte tokens, multi-byte JSON piece
@@ -16705,20 +16710,20 @@ export function createSchemaTestTokenizer(): {
 }
 
 /**
- * Evaluates one `(construct, tokenSplit, step)` cell of `tests/fixtures/matrices/schemaMask.md`
+ * Evaluates one `(construct, split, step)` cell of `tests/fixtures/matrices/schemaMask.md`
  * against real `compileSchemaGrammar` and `SchemaMask` executions, returning a `MatrixCase`.
  */
 export function observeSchemaMaskMatrixCase(
 	construct: (typeof SCHEMA_MASK_CONSTRUCTS)[number],
-	tokenSplit: (typeof SCHEMA_MASK_SPLITS)[number],
+	split: (typeof SCHEMA_MASK_SPLITS)[number],
 	step: (typeof SCHEMA_MASK_STEPS)[number],
 ): MatrixCase {
-	const subject = { construct, tokenSplit, step }
+	const subject = { construct, split, step }
 	if (construct === 'unsatisfiable') {
 		const schema: SchemaDocument =
-			tokenSplit === 'wholeToken'
+			split === 'whole'
 				? { type: 'string', enum: [] }
-				: tokenSplit === 'midLiteral'
+				: split === 'mid'
 					? {
 							type: 'object',
 							properties: { a: { type: 'boolean' } },
@@ -16729,20 +16734,20 @@ export function observeSchemaMaskMatrixCase(
 		const error = captureError(() => compileSchemaGrammar(schema))
 		const refused = isLearnError(error) && error.code === 'ARGUMENT'
 		return {
-			label: `${construct}/${tokenSplit}/${step}`,
+			label: `${construct}/${split}/${step}`,
 			subject,
 			observed: {
-				outcome: refused ? 'refusedArgument' : 'admitsEOS',
-				validJSON: 'absent',
+				outcome: refused ? 'refused' : 'admitted',
+				validity: 'absent',
 			},
 		}
 	}
 	const { tokenizer, vocabulary, endId, ids } = createSchemaTestTokenizer()
 	const spec =
-		construct === 'objectRequired'
+		construct === 'object'
 			? {
 					schema:
-						tokenSplit === 'splitMultiByteUTF8'
+						split === 'multibyte'
 							? ({
 									type: 'object',
 									properties: { café: { type: 'boolean' } },
@@ -16756,9 +16761,9 @@ export function observeSchemaMaskMatrixCase(
 									additionalProperties: false,
 								} as const),
 					tokens:
-						tokenSplit === 'wholeToken'
+						split === 'whole'
 							? [ids['open_status'] ?? 0, ids['true'] ?? 0, 0x7d]
-							: tokenSplit === 'midLiteral'
+							: split === 'mid'
 								? Array.from(UTF8_ENCODER.encode('{"status":true}'))
 								: [
 										0x7b,
@@ -16773,32 +16778,32 @@ export function observeSchemaMaskMatrixCase(
 			: construct === 'enum'
 				? {
 						schema:
-							tokenSplit === 'splitMultiByteUTF8'
+							split === 'multibyte'
 								? ({ enum: ['café', 'naïve'] } as const)
 								: ({ enum: ['met', 'unmet'] } as const),
 						tokens:
-							tokenSplit === 'wholeToken'
+							split === 'whole'
 								? [ids['"met"'] ?? 0]
-								: tokenSplit === 'midLiteral'
+								: split === 'mid'
 									? Array.from(UTF8_ENCODER.encode('"unmet"'))
 									: [ids['caf_lead'] ?? 0, ids['e_cont_quote'] ?? 0],
 						interiorAt: 1,
 					}
-				: construct === 'arrayItems'
+				: construct === 'array'
 					? {
 							schema: { type: 'array', items: { type: 'string' }, minItems: 1 } as const,
 							tokens:
-								tokenSplit === 'wholeToken'
+								split === 'whole'
 									? [0x5b, ids['"met"'] ?? 0, 0x5d]
-									: tokenSplit === 'midLiteral'
+									: split === 'mid'
 										? Array.from(UTF8_ENCODER.encode('["ok"]'))
 										: [0x5b, ids['caf_lead'] ?? 0, ids['e_cont_quote'] ?? 0, 0x5d],
 							interiorAt: 2,
 						}
-					: construct === 'numberBounds'
+					: construct === 'number'
 						? {
 								schema:
-									tokenSplit === 'splitMultiByteUTF8'
+									split === 'multibyte'
 										? ({
 												type: 'object',
 												properties: { café: { type: 'integer', minimum: 10, maximum: 99 } },
@@ -16807,9 +16812,9 @@ export function observeSchemaMaskMatrixCase(
 											} as const)
 										: ({ type: 'integer', minimum: 10, maximum: 99 } as const),
 								tokens:
-									tokenSplit === 'wholeToken'
+									split === 'whole'
 										? [ids['val_15'] ?? 0]
-										: tokenSplit === 'midLiteral'
+										: split === 'mid'
 											? [0x31, 0x35]
 											: [
 													0x7b,
@@ -16820,15 +16825,15 @@ export function observeSchemaMaskMatrixCase(
 													0x35,
 													0x7d,
 												],
-								interiorAt: tokenSplit === 'splitMultiByteUTF8' ? 2 : 1,
+								interiorAt: split === 'multibyte' ? 2 : 1,
 							}
-						: construct === 'escapedString'
+						: construct === 'string'
 							? {
 									schema: { type: 'string', minLength: 2 } as const,
 									tokens:
-										tokenSplit === 'wholeToken'
+										split === 'whole'
 											? [0x22, ids['esc_n'] ?? 0, ids['esc_q'] ?? 0, 0x22]
-											: tokenSplit === 'midLiteral'
+											: split === 'mid'
 												? Array.from(UTF8_ENCODER.encode('"a\\nb"'))
 												: [
 														0x22,
@@ -16852,9 +16857,9 @@ export function observeSchemaMaskMatrixCase(
 										],
 									} as const,
 									tokens:
-										tokenSplit === 'wholeToken'
+										split === 'whole'
 											? [ids['true'] ?? 0]
-											: tokenSplit === 'midLiteral'
+											: split === 'mid'
 												? Array.from(UTF8_ENCODER.encode('{"tag":"café"}'))
 												: [
 														...Array.from(UTF8_ENCODER.encode('{"tag":')),
@@ -16887,11 +16892,11 @@ export function observeSchemaMaskMatrixCase(
 	const contract = createContract(schemaToShape(spec.schema))
 	const contractValid = parsed !== undefined && admitValue(contract, parsed).success
 	return {
-		label: `${construct}/${tokenSplit}/${step}`,
+		label: `${construct}/${split}/${step}`,
 		subject,
 		observed: {
-			outcome: endAdmitted && mask.accepts(state) ? 'admitsEOS' : 'masksEOS',
-			validJSON: step === 'closingAcceptsEOS' && contractValid ? 'valid' : 'incomplete',
+			outcome: endAdmitted && mask.accepts(state) ? 'admitted' : 'masked',
+			validity: step === 'closing' && contractValid ? 'valid' : 'incomplete',
 		},
 	}
 }
@@ -17018,44 +17023,33 @@ export function runConstrainedSampling(
 
 /** Lists every lifecycle state declared in `tests/fixtures/matrices/batchScheduler.md`. */
 export const BATCH_SCHEDULER_MATRIX_STATES = Object.freeze([
-	'Idle',
-	'Prefilling',
-	'Decoding',
-	'Settled',
-	'Aborted',
-	'Evicted',
-	'Destroyed',
+	'idle',
+	'prefilling',
+	'decoding',
+	'settled',
+	'aborted',
+	'evicted',
+	'destroyed',
 ] as const)
 
 /** Lists every mixer architecture value declared in `tests/fixtures/matrices/batchScheduler.md`. */
-export const BATCH_SCHEDULER_MATRIX_MIXERS = Object.freeze(['attention', 'hybridDelta'] as const)
+export const BATCH_SCHEDULER_MATRIX_MIXERS = Object.freeze(['attention', 'hybrid'] as const)
 
 /** Lists every prefix cache lookup value declared in `tests/fixtures/matrices/batchScheduler.md`. */
-export const BATCH_SCHEDULER_MATRIX_PREFIXES = Object.freeze([
-	'miss',
-	'exactPageHit',
-	'partialPageCow',
-] as const)
+export const BATCH_SCHEDULER_MATRIX_PREFIXES = Object.freeze(['miss', 'exact', 'partial'] as const)
 
 /** Lists every KV cache format value declared in `tests/fixtures/matrices/batchScheduler.md`. */
-export const BATCH_SCHEDULER_MATRIX_CACHES: readonly CacheFormat[] = Object.freeze([
-	'F32',
-	'F16',
-	'Q8_0',
-] as const)
+export const BATCH_SCHEDULER_MATRIX_CACHES = Object.freeze(['float', 'half', 'quantized'] as const)
 
 /** Lists every slot pressure value declared in `tests/fixtures/matrices/batchScheduler.md`. */
-export const BATCH_SCHEDULER_MATRIX_PRESSURES = Object.freeze([
-	'withinSlots',
-	'queuedBehindFullSlots',
-] as const)
+export const BATCH_SCHEDULER_MATRIX_PRESSURES = Object.freeze(['available', 'queued'] as const)
 
 /** Lists every scheduler event declared in `tests/fixtures/matrices/batchScheduler.md`. */
 export const BATCH_SCHEDULER_MATRIX_EVENTS = Object.freeze([
 	'step',
 	'adapt',
-	'abortOne',
-	'destroyAll',
+	'abort',
+	'destroy',
 ] as const)
 
 /** Holds every guard combination checked by `scanMatrixTransitions` on `batchScheduler.md`. */
@@ -17392,9 +17386,16 @@ export async function runPlantedSkippedCowControl(): Promise<boolean> {
 export async function collectBatchSchedulerMatrixCases(): Promise<readonly MatrixCase[]> {
 	const llamaBase = buildTinyBase()
 	const hybridBase = buildTinyHybridBase()
+	const cacheFormats: Readonly<
+		Record<(typeof BATCH_SCHEDULER_MATRIX_CACHES)[number], CacheFormat>
+	> = {
+		float: 'F32',
+		half: 'F16',
+		quantized: 'Q8_0',
+	}
 	const cases: MatrixCase[] = []
 	for (const mixer of BATCH_SCHEDULER_MATRIX_MIXERS) {
-		const isHybrid = mixer === 'hybridDelta'
+		const isHybrid = mixer === 'hybrid'
 		const base = isHybrid ? hybridBase : llamaBase
 		const limit = isHybrid ? TINY_HYBRID_LIMIT : 32
 		const probeOptions = await createBackboneOptions(base, limit)
@@ -17409,18 +17410,19 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 		)
 		await probeOptions.executor.destroy()
 		for (const cache of BATCH_SCHEDULER_MATRIX_CACHES) {
-			// 1. Idle -> Prefilling (miss) -> Decoding -> Settled -> Idle, plus exactPageHit & partialPageCow.
+			const cacheFormat = cacheFormats[cache]
+			// 1. idle -> prefilling (miss) -> decoding -> settled -> idle, plus exact & partial hits.
 			const fx = await createBatchSchedulerFixture(base, {
 				limit,
 				slots: 2,
 				block: 4,
 				chunk: 2,
-				cache,
+				cache: cacheFormat,
 				prefixes: 4,
 			})
 			try {
 				const idleBefore = fx.scheduler.stats()
-				// Cold 4-token prompt with chunk=2 requires 2 steps: first lands in Prefilling.
+				// Cold 4-token prompt with chunk=2 requires 2 steps: first lands in prefilling.
 				const coldGen = fx.scheduler.generate([1, 2, 3, 4], { limit: 2 })
 				const firstToken = coldGen.next()
 				const rows1 = await fx.scheduler.step()
@@ -17428,77 +17430,77 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				cases.push({
 					label: `${mixer}/${cache}/idle-miss-step`,
 					subject: {
-						from: 'Idle',
+						from: 'idle',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: rows1 > 0 && midStats.active === 1 ? 'Prefilling' : 'Idle',
+						to: rows1 > 0 && midStats.active === 1 ? 'prefilling' : 'idle',
 						pages: midStats.pages > idleBefore.pages ? 'allocated' : 'unchanged',
-						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						delta: isHybrid ? 'exclusive' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Complete prefill -> Decoding (emits first token and pauses awaiting next pull).
+				// Complete prefill -> decoding (emits first token and pauses awaiting next pull).
 				const drawn1 = await firstToken
 				const decStats = fx.scheduler.stats()
 				cases.push({
-					label: `${mixer}/${cache}/prefilling-within-step`,
+					label: `${mixer}/${cache}/prefilling-available-step`,
 					subject: {
-						from: 'Prefilling',
+						from: 'prefilling',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: !drawn1.done && decStats.active === 1 ? 'Decoding' : 'Prefilling',
+						to: !drawn1.done && decStats.active === 1 ? 'decoding' : 'prefilling',
 						pages: decStats.pages >= midStats.pages ? 'allocated' : 'unchanged',
-						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						delta: isHybrid ? 'exclusive' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Second token hits limit=2 -> Settled (frees slot pages, leaving only cached prefix page).
+				// Second token hits limit=2 -> settled (frees slot pages, leaving only cached prefix page).
 				const pagesBeforeFinish = fx.scheduler.stats().pages
 				await coldGen.next()
 				const doneResult = await coldGen.next()
 				const settledStats = fx.scheduler.stats()
 				cases.push({
-					label: `${mixer}/${cache}/decoding-within-step`,
+					label: `${mixer}/${cache}/decoding-available-step`,
 					subject: {
-						from: 'Decoding',
+						from: 'decoding',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: doneResult.done && settledStats.active === 0 ? 'Settled' : 'Decoding',
+						to: doneResult.done && settledStats.active === 0 ? 'settled' : 'decoding',
 						pages: settledStats.pages <= pagesBeforeFinish ? 'freed' : 'unchanged',
 						delta: isHybrid ? 'freed' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Step on Settled with no work returns 0 -> Idle.
+				// Step on settled with no work returns 0 -> idle.
 				const pagesSettled = fx.scheduler.stats().pages
 				const idleRows = await fx.scheduler.step()
 				cases.push({
 					label: `${mixer}/${cache}/settled-step`,
 					subject: {
-						from: 'Settled',
+						from: 'settled',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: idleRows === 0 ? 'Idle' : 'Settled',
+						to: idleRows === 0 ? 'idle' : 'settled',
 						pages: fx.scheduler.stats().pages === pagesSettled ? 'unchanged' : 'allocated',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result: 'ok',
@@ -17514,20 +17516,20 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				cases.push({
 					label: `${mixer}/${cache}/idle-exact-hit-step`,
 					subject: {
-						from: 'Idle',
+						from: 'idle',
 						mixer,
-						prefix: 'exactPageHit',
+						prefix: 'exact',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: !exactDrawn.done ? 'Decoding' : 'Prefilling',
+						to: !exactDrawn.done ? 'decoding' : 'prefilling',
 						pages:
 							hitsAfterExact > hitsBeforeExact && exactCall?.pasts[0] === 4
 								? 'shared'
 								: 'allocated',
-						delta: isHybrid ? 'snapshotLoaded' : 'absent',
+						delta: isHybrid ? 'loaded' : 'absent',
 						result: 'ok',
 					},
 				})
@@ -17541,20 +17543,19 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				const cowCall = fx.calls.calls[callsBeforeCow]?.[0]
 				const hitsAfterCow = fx.scheduler.stats().hits
 				cases.push({
-					label: `${mixer}/${cache}/idle-partial-cow-step`,
+					label: `${mixer}/${cache}/idle-partial-step`,
 					subject: {
-						from: 'Idle',
+						from: 'idle',
 						mixer,
-						prefix: 'partialPageCow',
+						prefix: 'partial',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: !cowDrawn.done ? 'Decoding' : 'Prefilling',
-						pages:
-							hitsAfterCow > hitsBeforeCow && cowCall?.pasts[0] === 6 ? 'cowCloned' : 'allocated',
-						delta: isHybrid ? 'snapshotLoaded' : 'absent',
+						to: !cowDrawn.done ? 'decoding' : 'prefilling',
+						pages: hitsAfterCow > hitsBeforeCow && cowCall?.pasts[0] === 6 ? 'cloned' : 'allocated',
+						delta: isHybrid ? 'loaded' : 'absent',
 						result: 'ok',
 					},
 				})
@@ -17563,13 +17564,13 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				await fx.destroy()
 			}
 
-			// 2. Pressure (`queuedBehindFullSlots`) for Prefilling and Decoding, plus abortOne, adapt, and destroyAll.
+			// 2. Pressure (`queued`) for prefilling and decoding, plus abort, adapt, and destroy.
 			const pfx = await createBatchSchedulerFixture(base, {
 				limit,
 				slots: 1,
 				block: 4,
 				chunk: 2,
-				cache,
+				cache: cacheFormat,
 				prefixes: 4,
 			})
 			try {
@@ -17584,89 +17585,89 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				cases.push({
 					label: `${mixer}/${cache}/prefilling-queued-step`,
 					subject: {
-						from: 'Prefilling',
+						from: 'prefilling',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'queuedBehindFullSlots',
+						pressure: 'queued',
 						event: 'step',
 					},
 					observed: {
-						to: qPrefill.active === 1 && qPrefill.queued === 1 ? 'Prefilling' : 'Decoding',
+						to: qPrefill.active === 1 && qPrefill.queued === 1 ? 'prefilling' : 'decoding',
 						pages: qPrefill.pages > 0 ? 'allocated' : 'unchanged',
-						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						delta: isHybrid ? 'exclusive' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Advance g1 into Decoding while g2 stays queued behind the occupied slot.
+				// Advance g1 into decoding while g2 stays queued behind the occupied slot.
 				const firstG1 = await p1
 				const secondG1 = await g1.next()
 				const qDecode = pfx.scheduler.stats()
 				cases.push({
 					label: `${mixer}/${cache}/decoding-queued-step`,
 					subject: {
-						from: 'Decoding',
+						from: 'decoding',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'queuedBehindFullSlots',
+						pressure: 'queued',
 						event: 'step',
 					},
 					observed: {
 						to:
 							!firstG1.done && !secondG1.done && qDecode.active === 1 && qDecode.queued === 1
-								? 'Decoding'
-								: 'Settled',
+								? 'decoding'
+								: 'settled',
 						pages: qDecode.pages > 0 ? 'allocated' : 'unchanged',
-						delta: isHybrid ? 'exclusiveF32' : 'absent',
+						delta: isHybrid ? 'exclusive' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Abort active decoding slot g1 -> Aborted (frees pages & delta without perturbing g2).
+				// Abort active decoding slot g1 -> aborted (frees pages & delta without perturbing g2).
 				const pagesBeforeAbort = pfx.scheduler.stats().pages
 				const p1Abort = g1.next()
 				ctrl1.abort()
 				const abortErr = await p1Abort.catch((caught: unknown) => caught)
 				const afterAbort = pfx.scheduler.stats()
 				cases.push({
-					label: `${mixer}/${cache}/decoding-abortOne`,
+					label: `${mixer}/${cache}/decoding-abort`,
 					subject: {
-						from: 'Decoding',
+						from: 'decoding',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
-						event: 'abortOne',
+						pressure: 'available',
+						event: 'abort',
 					},
 					observed: {
-						to: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'Aborted' : 'Decoding',
+						to: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'decoding',
 						pages: afterAbort.pages <= pagesBeforeAbort ? 'freed' : 'unchanged',
 						delta: isHybrid ? 'freed' : 'absent',
 						result: isLearnError(abortErr) && abortErr.code === 'ABORT' ? 'aborted' : 'ok',
 					},
 				})
-				// Abort g2 while queued / finish cleanup, then verify Aborted -> step -> Idle and idempotent abortOne.
+				// Abort g2 while queued / finish cleanup, then verify aborted -> step -> idle and idempotent abort.
 				ctrl2.abort()
 				await p2.catch(() => undefined)
 				const stepAfterAbort = await pfx.scheduler.step()
 				cases.push({
 					label: `${mixer}/${cache}/aborted-step`,
 					subject: {
-						from: 'Aborted',
+						from: 'aborted',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: stepAfterAbort === 0 ? 'Idle' : 'Aborted',
+						to: stepAfterAbort === 0 ? 'idle' : 'aborted',
 						pages: 'unchanged',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Also test abortOne on Prefilling, Idle, Settled, Aborted, Evicted.
+				// Also test abort on prefilling, idle, settled, aborted, evicted.
 				const ctrlPrefill = new AbortController()
 				const gPrefill = pfx.scheduler.generate([40, 41, 42, 43], { limit: 2 }, ctrlPrefill.signal)
 				const pPrefill = gPrefill.next()
@@ -17674,41 +17675,41 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				ctrlPrefill.abort()
 				const prefillAbortErr = await pPrefill.catch((caught: unknown) => caught)
 				cases.push({
-					label: `${mixer}/${cache}/prefilling-abortOne`,
+					label: `${mixer}/${cache}/prefilling-abort`,
 					subject: {
-						from: 'Prefilling',
+						from: 'prefilling',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
-						event: 'abortOne',
+						pressure: 'available',
+						event: 'abort',
 					},
 					observed: {
 						to:
 							isLearnError(prefillAbortErr) && prefillAbortErr.code === 'ABORT'
-								? 'Aborted'
-								: 'Prefilling',
+								? 'aborted'
+								: 'prefilling',
 						pages: 'freed',
 						delta: isHybrid ? 'freed' : 'absent',
 						result:
 							isLearnError(prefillAbortErr) && prefillAbortErr.code === 'ABORT' ? 'aborted' : 'ok',
 					},
 				})
-				// Idle / Settled / Aborted no-op abortOne.
-				for (const noopState of ['Idle', 'Settled', 'Aborted'] as const) {
+				// idle / settled / aborted no-op abort.
+				for (const noopState of ['idle', 'settled', 'aborted'] as const) {
 					const beforeNoop = pfx.scheduler.stats()
 					const inert = new AbortController()
 					inert.abort()
 					const afterNoop = pfx.scheduler.stats()
 					cases.push({
-						label: `${mixer}/${cache}/${noopState}-abortOne`,
+						label: `${mixer}/${cache}/${noopState}-abort`,
 						subject: {
 							from: noopState,
 							mixer,
 							prefix: 'miss',
 							cache,
-							pressure: 'withinSlots',
-							event: 'abortOne',
+							pressure: 'available',
+							event: 'abort',
 						},
 						observed: {
 							to: noopState,
@@ -17718,7 +17719,7 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 						},
 					})
 				}
-				// Populate prefix cache then adapt -> Evicted, then Evicted + abortOne and Evicted + step -> Idle.
+				// Populate prefix cache then adapt -> evicted, then evicted + abort and evicted + step -> idle.
 				await pfx.scheduler.predict([50, 51, 52, 53])
 				if (pfx.scheduler.stats().prefixes === 0) {
 					throw new Error(`Expected ${mixer}/${cache} prefix cache to populate before adapt.`)
@@ -17728,32 +17729,32 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				cases.push({
 					label: `${mixer}/${cache}/idle-adapt`,
 					subject: {
-						from: 'Idle',
+						from: 'idle',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'adapt',
 					},
 					observed: {
-						to: evictedStats.prefixes === 0 ? 'Evicted' : 'Idle',
+						to: evictedStats.prefixes === 0 ? 'evicted' : 'idle',
 						pages: evictedStats.pages === 0 ? 'cleared' : 'unchanged',
 						delta: isHybrid ? 'freed' : 'absent',
 						result: 'ok',
 					},
 				})
 				cases.push({
-					label: `${mixer}/${cache}/evicted-abortOne`,
+					label: `${mixer}/${cache}/evicted-abort`,
 					subject: {
-						from: 'Evicted',
+						from: 'evicted',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
-						event: 'abortOne',
+						pressure: 'available',
+						event: 'abort',
 					},
 					observed: {
-						to: 'Evicted',
+						to: 'evicted',
 						pages: pfx.scheduler.stats().pages === 0 ? 'unchanged' : 'freed',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result: 'ok',
@@ -17763,35 +17764,35 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				cases.push({
 					label: `${mixer}/${cache}/evicted-step`,
 					subject: {
-						from: 'Evicted',
+						from: 'evicted',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: afterEvictRows === 0 ? 'Idle' : 'Evicted',
+						to: afterEvictRows === 0 ? 'idle' : 'evicted',
 						pages: 'unchanged',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result: 'ok',
 					},
 				})
-				// Destroy -> Destroyed, second destroy -> idempotent, post-destroy step/adapt/abortOne -> DESTROYED.
+				// Destroy -> destroyed, second destroy -> idempotent, post-destroy step -> DESTROYED.
 				await pfx.scheduler.destroy()
 				const destroyedStats = pfx.scheduler.stats()
 				cases.push({
-					label: `${mixer}/${cache}/idle-destroyAll`,
+					label: `${mixer}/${cache}/idle-destroy`,
 					subject: {
-						from: 'Idle',
+						from: 'idle',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
-						event: 'destroyAll',
+						pressure: 'available',
+						event: 'destroy',
 					},
 					observed: {
-						to: destroyedStats.pages === 0 && destroyedStats.bytes === 0 ? 'Destroyed' : 'Idle',
+						to: destroyedStats.pages === 0 && destroyedStats.bytes === 0 ? 'destroyed' : 'idle',
 						pages: destroyedStats.pages === 0 ? 'cleared' : 'unchanged',
 						delta: isHybrid ? 'freed' : 'absent',
 						result: 'ok',
@@ -17799,17 +17800,17 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				})
 				await pfx.scheduler.destroy()
 				cases.push({
-					label: `${mixer}/${cache}/destroyed-destroyAll`,
+					label: `${mixer}/${cache}/destroyed-destroy`,
 					subject: {
-						from: 'Destroyed',
+						from: 'destroyed',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
-						event: 'destroyAll',
+						pressure: 'available',
+						event: 'destroy',
 					},
 					observed: {
-						to: 'Destroyed',
+						to: 'destroyed',
 						pages: 'unchanged',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result: 'ok',
@@ -17819,15 +17820,15 @@ export async function collectBatchSchedulerMatrixCases(): Promise<readonly Matri
 				cases.push({
 					label: `${mixer}/${cache}/destroyed-step`,
 					subject: {
-						from: 'Destroyed',
+						from: 'destroyed',
 						mixer,
 						prefix: 'miss',
 						cache,
-						pressure: 'withinSlots',
+						pressure: 'available',
 						event: 'step',
 					},
 					observed: {
-						to: 'Destroyed',
+						to: 'destroyed',
 						pages: 'unchanged',
 						delta: isHybrid ? 'unchanged' : 'absent',
 						result:

@@ -1,3 +1,4 @@
+import type { ThinkingReplay } from '@orkestrel/agent'
 import type {
 	AdapterGroup,
 	AdapterOptions,
@@ -9,6 +10,7 @@ import type {
 	CacheFormat,
 	CacheState,
 	DeltaState,
+	DrafterInterface,
 	ForwardInterface,
 	ForwardResult,
 	OptimizerStep,
@@ -24,6 +26,7 @@ import type {
 	SectionTarget,
 	SelectForwardInterface,
 	SelectResult,
+	ShiftOptions,
 	StepReading,
 	ThreadProgram,
 	TokenSpan,
@@ -45,6 +48,7 @@ import {
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
+	isObject,
 	isRecord,
 	isSafeInteger,
 	isString,
@@ -162,6 +166,118 @@ export function isTemperature(value: unknown): value is number {
  */
 export function isTopP(value: unknown): value is number {
 	return isPositiveNumber(value) && value <= 1
+}
+
+/**
+ * Checks whether a value is a min-p threshold: a finite number from 0 through 1, inclusive.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a finite number from 0 through 1; false otherwise
+ *
+ * @example
+ * ```ts
+ * isMinP(0.05) // true
+ * isMinP(1.1) // false
+ * ```
+ */
+export function isMinP(value: unknown): value is number {
+	return isFiniteNumber(value) && value >= 0 && value <= 1
+}
+
+/**
+ * Checks whether a value is a valid token logit-bias map: a plain record whose keys are canonical
+ * non-negative safe integer token ids and whose values are finite numbers or `-Infinity`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid token logit-bias map; false otherwise
+ *
+ * @example
+ * ```ts
+ * isLogitBias({ 0: -Infinity, 4: 1.5 }) // true
+ * isLogitBias({ 0: Number.POSITIVE_INFINITY }) // false
+ * ```
+ */
+export function isLogitBias(value: unknown): value is Readonly<Record<number, number>> {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		return Object.entries(value).every(([key, entry]) => {
+			if (!/^(?:0|[1-9][0-9]*)$/u.test(key)) return false
+			const id = Number(key)
+			if (!Number.isSafeInteger(id)) return false
+			return isNumber(entry) && (Number.isFinite(entry) || entry === Number.NEGATIVE_INFINITY)
+		})
+	})
+}
+
+/**
+ * Checks whether a value is a declared stored-thinking replay policy: `'none'`, `'turn'`, or `'all'`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ThinkingReplay`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isThinkingReplay('turn') // true
+ * isThinkingReplay('full') // false
+ * ```
+ */
+export function isThinkingReplay(value: unknown): value is ThinkingReplay {
+	return value === 'none' || value === 'turn' || value === 'all'
+}
+
+/**
+ * Checks whether a value is a valid `ShiftOptions` record with an optional non-negative integer
+ * `keep` count and an optional positive integer `discard` count.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ShiftOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isShiftOptions({ keep: 4, discard: 8 }) // true
+ * isShiftOptions({ keep: -1 }) // false
+ * ```
+ */
+export function isShiftOptions(value: unknown): value is ShiftOptions {
+	return holds(() =>
+		recordOf(
+			{
+				keep: andOf(isNonNegativeInteger, isSafeInteger),
+				discard: isPositiveInteger,
+			},
+			['keep', 'discard'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value satisfies the structural `DrafterInterface` contract (an object carrying
+ * `digest` and `base` strings, a positive `count`, and `propose` and `destroy` functions).
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `DrafterInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDrafter(null) // false
+ * ```
+ */
+export function isDrafter(value: unknown): value is DrafterInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const digest: unknown = Reflect.get(value, 'digest')
+		const base: unknown = Reflect.get(value, 'base')
+		const count: unknown = Reflect.get(value, 'count')
+		const propose: unknown = Reflect.get(value, 'propose')
+		const destroy: unknown = Reflect.get(value, 'destroy')
+		return (
+			isString(digest) &&
+			isString(base) &&
+			isPositiveInteger(count) &&
+			isFunction(propose) &&
+			isFunction(destroy)
+		)
+	})
 }
 
 /**

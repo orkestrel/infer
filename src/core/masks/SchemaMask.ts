@@ -560,7 +560,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
 		const rawNode = frame.node === -1 ? undefined : this.#grammar.nodes[frame.node]
-		const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.item : -1
+		const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.element : -1
 		const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
 		const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
 		if (!frame.spaced && SchemaMask.#isSpace(byte)) {
@@ -842,8 +842,10 @@ export class SchemaMask implements SchemaMaskInterface {
 		const integer = rawNode !== undefined && rawNode.form === 'number' ? rawNode.integer : false
 		const min = rawNode !== undefined && rawNode.form === 'number' ? rawNode.min : undefined
 		const max = rawNode !== undefined && rawNode.form === 'number' ? rawNode.max : undefined
-		const minOpen = rawNode !== undefined && rawNode.form === 'number' ? rawNode.minOpen : false
-		const maxOpen = rawNode !== undefined && rawNode.form === 'number' ? rawNode.maxOpen : false
+		const minOpen =
+			rawNode !== undefined && rawNode.form === 'number' ? rawNode.exclusive.min : false
+		const maxOpen =
+			rawNode !== undefined && rawNode.form === 'number' ? rawNode.exclusive.max : false
 		const bounded = min !== undefined || max !== undefined
 		const cap = bounded ? 18 : 24
 		if (next.length > cap) return false
@@ -963,13 +965,13 @@ export class SchemaMask implements SchemaMaskInterface {
 		if (rawNode === undefined || rawNode.form !== 'number') return true
 		if (
 			rawNode.min !== undefined &&
-			(rawNode.minOpen ? value <= rawNode.min : value < rawNode.min)
+			(rawNode.exclusive.min ? value <= rawNode.min : value < rawNode.min)
 		) {
 			return false
 		}
 		if (
 			rawNode.max !== undefined &&
-			(rawNode.maxOpen ? value >= rawNode.max : value > rawNode.max)
+			(rawNode.exclusive.max ? value >= rawNode.max : value > rawNode.max)
 		) {
 			return false
 		}

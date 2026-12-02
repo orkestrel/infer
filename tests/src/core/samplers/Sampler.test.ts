@@ -1,8 +1,18 @@
-import { createSampler, isLearnError, isSeed, Sampler } from '@src/core'
+import {
+	compileSchemaGrammar,
+	createSampler,
+	createSchemaMask,
+	createTokenizer,
+	isLearnError,
+	isSeed,
+	readGGUFHeader,
+	Sampler,
+} from '@src/core'
 import { seededRandom } from '@orkestrel/contract'
 import { captureError, invokeUnchecked } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
+	buildTinyChatBase,
 	SAMPLE_DISTRIBUTION,
 	SAMPLER_CHAIN_CASES,
 	SAMPLER_GREEDY_CASES,
@@ -156,5 +166,74 @@ describe('Sampler', () => {
 		const drawn = Array.from({ length: 32 }, () => sampler.sample(logits))
 		expect(drawn.every((id) => (logits[id] ?? Number.NaN) >= floor)).toBe(true)
 		expect(new Sampler().sample(logits)).toBe(logits.indexOf(Math.max(...logits)))
+	})
+
+	it('filters low-probability tails with minP while always keeping the top token and clearing limit', () => {
+		const logits = Float32Array.of(10, 2, 0, -5)
+		const sampler = new Sampler({ temperature: 1, minP: 0.5, seed: 7 })
+		expect(sampler.limit).toBeUndefined()
+		expect(Array.from({ length: 32 }, () => sampler.sample(logits)).every((id) => id === 0)).toBe(
+			true,
+		)
+		const wide = new Sampler({ temperature: 1, topK: 4, minP: 0, seed: 7 })
+		expect(wide.limit).toBe(4)
+	})
+
+	it('applies frequency, repeat, and custom window penalties and disables penalties when window is 0', () => {
+		const logits = Float32Array.of(3, 2.5, -1)
+		expect(new Sampler({ temperature: 0, frequency: 0.4 }).sample(logits, [0, 0])).toBe(1)
+		expect(new Sampler({ temperature: 0, repeat: 1.5 }).sample(logits, [0])).toBe(1)
+		expect(new Sampler({ temperature: 0, repeat: 2 }).sample(Float32Array.of(-1, -1.5), [0])).toBe(
+			1,
+		)
+		expect(new Sampler({ temperature: 0, frequency: 2, window: 1 }).sample(logits, [0, 2])).toBe(0)
+		const disabled = new Sampler({
+			temperature: 0,
+			presence: 5,
+			frequency: 5,
+			repeat: 2,
+			window: 0,
+		})
+		expect(disabled.limit).toBe(1)
+		expect(disabled.sample(logits, [0, 0])).toBe(0)
+	})
+
+	it('applies additive and -Infinity token bias before sampling and clears limit when non-empty', () => {
+		const logits = Float32Array.of(2, 1, 0)
+		const banned = new Sampler({ temperature: 0, bias: { 0: Number.NEGATIVE_INFINITY } })
+		expect(banned.limit).toBeUndefined()
+		expect(banned.sample(logits)).toBe(1)
+		const boosted = new Sampler({ temperature: 0, bias: { 2: 5 } })
+		expect(boosted.sample(logits)).toBe(2)
+		const empty = new Sampler({ temperature: 0, bias: {} })
+		expect(empty.limit).toBe(1)
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		const vocab = tokenizer.encode('').length >= 0 ? 270 : 270
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const forbidden = tokenizer.encode('x')[0] ?? 0
+		const maskedLogits = new Float32Array(vocab)
+		const masked = new Sampler({ temperature: 0, bias: { [forbidden]: 100 }, mask })
+		expect(masked.sample(maskedLogits)).not.toBe(forbidden)
+	})
+
+	it('refuses invalid minP, frequency, repeat, window, and bias options with ARGUMENT', () => {
+		for (const [bad, key] of [
+			[{ minP: -0.1 }, 'minP'],
+			[{ minP: 1.5 }, 'minP'],
+			[{ frequency: Number.NaN }, 'frequency'],
+			[{ repeat: 0 }, 'repeat'],
+			[{ repeat: -1 }, 'repeat'],
+			[{ window: -1 }, 'window'],
+			[{ window: 1.5 }, 'window'],
+			[{ bias: { 0: Number.POSITIVE_INFINITY } }, 'bias'],
+		] as const) {
+			const error = captureError(() => new Sampler(bad))
+			expect(isLearnError(error) && error.code).toBe('ARGUMENT')
+			expect(isLearnError(error) && Object.keys(error.context ?? {})).toContain(key)
+		}
 	})
 })

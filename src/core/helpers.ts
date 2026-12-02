@@ -140,10 +140,12 @@ import {
 	isFunction,
 	isJSONValue,
 	isMap,
+	isNonEmptyString,
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
 	isRecord,
+	isSafeInteger,
 	isSharedArrayBuffer,
 	isString,
 	isUint32Array,
@@ -312,15 +314,20 @@ import {
 	isAbsent,
 	isAdapterPair,
 	isAdapterTarget,
+	isDrafter,
 	isIntegerList,
+	isLogitBias,
+	isMinP,
 	isPositiveInteger,
 	isPositiveNumber,
 	isSectionEntry,
 	isSectionFormat,
 	isSectionTarget,
 	isSeed,
+	isShiftOptions,
 	isStop,
 	isTemperature,
+	isThinkingReplay,
 	isThreadProgram,
 	isTopP,
 } from './validators.js'
@@ -9938,6 +9945,36 @@ export function computeTopP(logits: Float32Array, order: Uint32Array, threshold:
 }
 
 /**
+ * Computes how many of the ordered tokens a min-p cut keeps: every leading token whose unscaled
+ * softmax probability is at least `threshold` times the highest token's probability, always
+ * keeping at least one token.
+ *
+ * @remarks
+ * A threshold of `0` or fewer than two candidates keeps every listed token without computing a
+ * softmax. Because `order` descends by logit, the first token carries the peak probability and the
+ * first candidate below `threshold * peak` ends the kept prefix.
+ *
+ * @param logits - The score of each token, by id
+ * @param order - The ids of the candidate tokens, highest logit first
+ * @param threshold - The minimum relative probability floor, from 0 through 1
+ * @returns The count of leading ids kept
+ *
+ * @example
+ * ```ts
+ * computeMinP(new Float32Array([4, 2, 0]), new Uint32Array([0, 1, 2]), 0.1) // 2
+ * ```
+ */
+export function computeMinP(logits: Float32Array, order: Uint32Array, threshold: number): number {
+	if (threshold <= 0 || order.length <= 1) return order.length
+	const probabilities = computeSoftmax(logits, order, 1)
+	const cutoff = threshold * (probabilities[0] ?? 0)
+	for (let index = 1; index < probabilities.length; index += 1) {
+		if ((probabilities[index] ?? 0) < cutoff) return index
+	}
+	return probabilities.length
+}
+
+/**
  * Computes which position a draw lands on: the first whose running sum of probabilities passes the
  * value times the probabilities' whole sum.
  *
@@ -9983,7 +10020,7 @@ export function computeDraw(probabilities: Float64Array, value: number): number 
  * ```
  */
 export function checkSamplerOptions(options: SamplerOptions): void {
-	const { temperature, topK, topP, presence, seed } = options
+	const { temperature, topK, topP, minP, presence, frequency, repeat, window, bias, seed } = options
 	checkFaults(
 		[
 			[
@@ -10002,9 +10039,34 @@ export function checkSamplerOptions(options: SamplerOptions): void {
 				`topP is ${renderNumber(topP)}, not a number above 0 and at most 1`,
 			],
 			[
+				{ minP },
+				minP === undefined || isMinP(minP),
+				`minP is ${renderNumber(minP)}, not a finite number from 0 through 1`,
+			],
+			[
 				{ presence },
 				presence === undefined || Number.isFinite(presence),
 				`presence is ${renderNumber(presence)}, not a finite number`,
+			],
+			[
+				{ frequency },
+				frequency === undefined || Number.isFinite(frequency),
+				`frequency is ${renderNumber(frequency)}, not a finite number`,
+			],
+			[
+				{ repeat },
+				repeat === undefined || isPositiveNumber(repeat),
+				`repeat is ${renderNumber(repeat)}, not a finite number above 0`,
+			],
+			[
+				{ window },
+				window === undefined || (isNonNegativeInteger(window) && isSafeInteger(window)),
+				`window is ${renderNumber(window)}, not a non-negative integer`,
+			],
+			[
+				{ bias },
+				bias === undefined || isLogitBias(bias),
+				'bias is not a plain record mapping non-negative integer token ids to finite numbers or -Infinity',
 			],
 			[
 				{ seed },
@@ -17565,24 +17627,29 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
 		temperature: options.temperature ?? LEARN_PROVIDER_SAMPLER.temperature,
 		topK: options.topK ?? LEARN_PROVIDER_SAMPLER.topK,
 		topP: options.topP ?? LEARN_PROVIDER_SAMPLER.topP,
+		...(options.minP === undefined ? {} : { minP: options.minP }),
 		...(options.presence === undefined ? {} : { presence: options.presence }),
+		...(options.frequency === undefined ? {} : { frequency: options.frequency }),
+		...(options.repeat === undefined ? {} : { repeat: options.repeat }),
+		...(options.window === undefined ? {} : { window: options.window }),
+		...(options.bias === undefined ? {} : { bias: options.bias }),
 		...(options.seed === undefined ? {} : { seed: options.seed }),
 	}
 }
 
 /**
- * Refuses a learn provider's token cap, stop strings, and rendering options with the `ARGUMENT`
- * code, naming every fault in one refusal.
+ * Refuses a learn provider's options with the `ARGUMENT` code, naming every fault in one refusal.
  *
  * @remarks
  * `limit` is absent or a positive integer. Each stop string holds at least one character and is
  * well-formed UTF-16, as `buildCompletion` admits it. `template` and `format` are not both set,
- * since each one renders every conversation. The error's `context` holds `limit`, the option's
- * value, when it is faulty, `stop`, the index of each faulty stop string, and `format`, `true`, when
- * both rendering options are set. The provider's sampler options are `checkSamplerOptions`'s to
- * refuse.
+ * because each one renders every conversation. `model` is absent or a non-empty string, `think`
+ * and `truncate` are absent or booleans, `replay` is absent or `'none' | 'turn' | 'all'`, `shift`
+ * is absent or a valid `ShiftOptions`, `drafter` is absent or a `DrafterInterface` (and cannot
+ * combine with `shift`), and `timeout` is absent or a positive finite number up to
+ * `MAX_TIMEOUT_MS`. The provider's sampler options are `checkSamplerOptions`'s to refuse.
  *
- * @param options - The provider's token cap, stop strings, template, and format
+ * @param options - The provider's validated options
  *
  * @example
  * ```ts
@@ -17590,7 +17657,20 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
  * ```
  */
 export function checkProviderOptions(
-	options: Pick<LearnProviderOptions, 'limit' | 'stop' | 'template' | 'format'>,
+	options: Pick<
+		LearnProviderOptions,
+		| 'model'
+		| 'limit'
+		| 'stop'
+		| 'template'
+		| 'format'
+		| 'think'
+		| 'replay'
+		| 'shift'
+		| 'drafter'
+		| 'truncate'
+		| 'timeout'
+	>,
 ): void {
 	const stops = options.stop ?? []
 	const indices = stops.flatMap((stop, index) => (isStop(stop) ? [] : [index]))
@@ -17607,9 +17687,83 @@ export function checkProviderOptions(
 				options.template === undefined || options.format === undefined,
 				'it sets both template and format, and each one renders every conversation; set one',
 			],
+			[
+				{ model: options.model },
+				options.model === undefined || isNonEmptyString(options.model),
+				`its model is ${quoteFaultText(String(options.model))}, not a non-empty string`,
+			],
+			[
+				{ think: options.think },
+				options.think === undefined || isBoolean(options.think),
+				`its think is ${String(options.think)}, not a boolean`,
+			],
+			[
+				{ replay: options.replay },
+				options.replay === undefined || isThinkingReplay(options.replay),
+				`its replay is ${quoteFaultText(String(options.replay))}, not "none", "turn", or "all"`,
+			],
+			[
+				{ shift: options.shift },
+				options.shift === undefined || isShiftOptions(options.shift),
+				'its shift does not carry a non-negative integer keep and positive integer discard',
+			],
+			[
+				{ drafter: options.drafter },
+				options.drafter === undefined || isDrafter(options.drafter),
+				'its drafter does not satisfy DrafterInterface',
+			],
+			[
+				{ shift: true, drafter: true },
+				options.shift === undefined || options.drafter === undefined,
+				'it sets both shift and drafter, and context shift runs only without a drafter',
+			],
+			[
+				{ truncate: options.truncate },
+				options.truncate === undefined || isBoolean(options.truncate),
+				`its truncate is ${String(options.truncate)}, not a boolean`,
+			],
+			[
+				{ timeout: options.timeout },
+				options.timeout === undefined ||
+					(isPositiveNumber(options.timeout) && options.timeout <= MAX_TIMEOUT_MS),
+				`its timeout is ${renderNumber(options.timeout)}, not a positive finite number up to ${MAX_TIMEOUT_MS}`,
+			],
 		],
 		(named) => `A learn provider refuses its options: ${named}.`,
 	)
+}
+
+/**
+ * Drops leading prompt entries so the retained suffix fits within `limit` cache rows, returning
+ * `sequence` unchanged when it already fits and an empty list when `limit` is below 1 or the final
+ * entry alone exceeds `limit`.
+ *
+ * @param sequence - The prompt entries (token ids and image embeddings)
+ * @param limit - Maximum cache rows to keep
+ * @returns The trailing entries fitting within `limit` rows
+ *
+ * @example
+ * ```ts
+ * truncateSequence([1, 2, 3, 4], 2) // [3, 4]
+ * ```
+ */
+export function truncateSequence(
+	sequence: readonly SequenceEntry[],
+	limit: number,
+): readonly SequenceEntry[] {
+	if (limit <= 0 || sequence.length === 0) return []
+	if (countSequenceRows(sequence) <= limit) return sequence
+	let rows = 0
+	let start = sequence.length
+	for (let index = sequence.length - 1; index >= 0; index -= 1) {
+		const entry = sequence[index]
+		const cost =
+			typeof entry === 'number' ? 1 : entry === undefined ? 0 : entry.grid.columns * entry.grid.rows
+		if (rows + cost > limit) break
+		rows += cost
+		start = index
+	}
+	return sequence.slice(start)
 }
 
 /**
@@ -17648,26 +17802,27 @@ export function encodeProviderPrompt(
  * `ARGUMENT` code, naming every refused field in one refusal.
  *
  * @remarks
- * A learn provider decodes under no schema, so it refuses an `options.schema`. A provider without a
- * chat format also renders no tool, replays no tool call, and separates no reasoning, so it refuses
- * a non-empty `tools`, an `options.think` of `true`, and every message whose `calls` holds an entry;
- * a provider with a format admits them. A provider reads images only with an encoder beside its
- * format, so without both it refuses every message whose `images` holds an entry. An empty list and a
- * `think` of `false` ask for nothing, and pass. The error's `context` holds `tools`, the advertised
- * tool names; `schema` and `think`, each `true`; and `images` and `calls`, the ids of the messages
- * that carry them.
+ * Constrained decoding enforces direct JSON output without a reasoning prefix, so setting
+ * `options.think` to `true` alongside `options.schema` is refused. A provider without a chat
+ * format renders no tool and replays no tool call, so it refuses a non-empty `tools` and every
+ * message whose `calls` holds an entry; a provider with a format admits them. A provider reads
+ * images only with an encoder beside its format, so without both it refuses every message whose
+ * `images` holds an entry. Both template and format modes admit `options.schema` and
+ * `options.think` alone. The error's `context` holds `tools`, the advertised tool names; `schema`
+ * and `think`, each `true`, when combined; and `images` and `calls`, the ids of the messages that
+ * carry them.
  *
  * @param messages - The conversation
  * @param tools - The tools the request advertises, if any
  * @param options - The request's per-call options, if any
- * @param formatted - If `true`, the provider renders with a chat format and admits tools, calls,
- * and reasoning; if `false`, it refuses them. Default: `false`
+ * @param formatted - If `true`, the provider renders with a chat format and admits tools and calls;
+ * if `false`, it refuses them. Default: `false`
  * @param encoded - If `true`, the provider holds an encoder beside its format and admits images; if
  * `false`, it refuses them. Default: `false`
  *
  * @example
  * ```ts
- * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], undefined, { think: true }) // throws a LearnError with the ARGUMENT code
+ * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], undefined, { schema: { type: 'boolean' }, think: true }) // throws a LearnError with the ARGUMENT code
  * ```
  */
 export function checkProviderRequest(
@@ -17692,14 +17847,9 @@ export function checkProviderRequest(
 				`tools advertises ${names.map((name) => quoteFaultText(name)).join(', ')}, and learn calls no tool without a chat format`,
 			],
 			[
-				{ schema: true },
-				options?.schema === undefined,
-				'options.schema asks for constrained decoding, which learn does not run',
-			],
-			[
-				{ think: true },
-				formatted || options?.think !== true,
-				'options.think is true, and learn separates no reasoning without a chat format',
+				{ schema: true, think: true },
+				options?.schema === undefined || options.think !== true,
+				'options.think is true alongside options.schema, and constrained decoding requires direct JSON output without a reasoning prefix',
 			],
 			[
 				{ images },
@@ -19292,6 +19442,96 @@ export function penalizePresence(
 	for (const id of window) {
 		if (Number.isInteger(id) && id >= 0 && id < output.length) {
 			output[id] = Math.fround((output[id] ?? 0) - penalty)
+		}
+	}
+	return output
+}
+
+/**
+ * Applies llama.cpp's recent-token repeat, frequency, and presence penalties over the last
+ * `window` token ids, returning a fresh array when any penalty applies or `logits` unchanged
+ * otherwise.
+ *
+ * @remarks
+ * For each token id appearing `count` times in the trailing window: multiplicative `repeat` scales
+ * non-positive logits by `repeat` and divides positive logits by `repeat`; `frequency` subtracts
+ * `count * frequency`; `presence` subtracts `presence`, each rounded to single precision. A
+ * `window` of `0`, an empty token list, or neutral penalties (`repeat === 1`, `frequency === 0`,
+ * `presence === 0`) returns `logits` unchanged.
+ *
+ * @param logits - The next-token logits
+ * @param tokens - The token ids the logits follow, prompt and draws
+ * @param options - The `presence`, `frequency`, `repeat`, and `window` penalty settings
+ * @returns The penalized logits
+ *
+ * @example
+ * ```ts
+ * penalizeLogits(Float32Array.of(2, 1), [0, 0], { frequency: 0.5 }) // Float32Array [1, 1]
+ * ```
+ */
+export function penalizeLogits(
+	logits: Float32Array,
+	tokens: readonly number[],
+	options: Pick<SamplerOptions, 'presence' | 'frequency' | 'repeat' | 'window'>,
+): Float32Array {
+	const presence = options.presence ?? 0
+	const frequency = options.frequency ?? 0
+	const repeat = options.repeat ?? 1
+	const window = options.window ?? PRESENCE_WINDOW
+	if (window === 0 || tokens.length === 0 || (presence === 0 && frequency === 0 && repeat === 1)) {
+		return logits
+	}
+	const counts = new Map<number, number>()
+	const start = Math.max(0, tokens.length - window)
+	for (let index = start; index < tokens.length; index += 1) {
+		const id = tokens[index]
+		if (id !== undefined && Number.isInteger(id) && id >= 0 && id < logits.length) {
+			counts.set(id, (counts.get(id) ?? 0) + 1)
+		}
+	}
+	if (counts.size === 0) return logits
+	const presence32 = Math.fround(presence)
+	const frequency32 = Math.fround(frequency)
+	const repeat32 = Math.fround(repeat)
+	const output = new Float32Array(logits)
+	for (const [id, count] of counts) {
+		const raw = output[id] ?? 0
+		const repeated =
+			repeat === 1 ? raw : raw <= 0 ? Math.fround(raw * repeat32) : Math.fround(raw / repeat32)
+		const frequent =
+			frequency === 0 ? repeated : Math.fround(repeated - Math.fround(count * frequency32))
+		output[id] = presence === 0 ? frequent : Math.fround(frequent - presence32)
+	}
+	return output
+}
+
+/**
+ * Adds token-id logit biases on a fresh copy of `logits`, setting `-Infinity` biases directly and
+ * skipping out-of-range token ids, or returns `logits` unchanged when `bias` is empty.
+ *
+ * @param logits - The next-token logits
+ * @param bias - Map of token id to finite bias or `-Infinity`
+ * @returns The biased logits
+ *
+ * @example
+ * ```ts
+ * biasLogits(Float32Array.of(1, 2), { 1: -Infinity }) // Float32Array [1, -Infinity]
+ * ```
+ */
+export function biasLogits(
+	logits: Float32Array,
+	bias: Readonly<Record<number, number>>,
+): Float32Array {
+	const entries = Object.entries(bias)
+	if (entries.length === 0) return logits
+	const output = new Float32Array(logits)
+	for (const [key, delta] of entries) {
+		const id = Number(key)
+		if (Number.isInteger(id) && id >= 0 && id < output.length) {
+			output[id] =
+				delta === Number.NEGATIVE_INFINITY
+					? Number.NEGATIVE_INFINITY
+					: Math.fround((output[id] ?? 0) + Math.fround(delta))
 		}
 	}
 	return output
@@ -25485,10 +25725,10 @@ export function multiplyTransposeSection(
  *
  * @example
  * ```ts
- * accumulateSectionGrad(new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, 2, 2)
+ * accumulateSectionGradient(new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, new Float32Array(4), 0, 2, 2, 2)
  * ```
  */
-export function accumulateSectionGrad(
+export function accumulateSectionGradient(
 	dy: Float32Array,
 	dyOffset: number,
 	dyStride: number,

@@ -217,15 +217,15 @@ export async function createWorkerForward(
 	const timeout = resolveThreadTimeout(options.timeout)
 	const { context, weights } = options
 	const layout = computeMemoryLayout(context.architecture, context.limit)
-	const baseOffset = layout.weights
-	const weightBytes = new Uint8Array(context.memory.buffer.slice(baseOffset, weights.length))
+	const offset = layout.weights
+	const bytes = new Uint8Array(context.memory.buffer.slice(offset, weights.length))
 	const setup: GraphicsWorkerSetup = {
 		architecture: context.architecture,
 		limit: context.limit,
 		strict: context.strict,
 		weights,
-		baseOffset,
-		weightBytes,
+		offset,
+		bytes,
 		...(options.request === undefined ? {} : { request: options.request }),
 		...(options.limits === undefined ? {} : { limits: options.limits }),
 		...(options.chunk === undefined ? {} : { chunk: options.chunk }),
@@ -314,7 +314,7 @@ export async function createWorkerForward(
 				},
 				{ once: true, signal: handshake.signal },
 			)
-			worker.postMessage({ address, setup }, [weightBytes.buffer])
+			worker.postMessage({ address, setup }, [bytes.buffer])
 		})
 		checkSignal(signal, 'The graphics worker forward')
 		return new WorkerForward(worker, {

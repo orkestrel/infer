@@ -13,24 +13,30 @@ import {
 	isAdapterTarget,
 	isCacheState,
 	isDeltaState,
+	isDrafter,
 	isUnsharedFloat32Array,
 	isForwardResult,
 	isIntegerList,
+	isLogitBias,
 	isMaskState,
+	isMinP,
 	isPositiveInteger,
 	isPositiveNumber,
 	isPrefillResult,
 	isRoundResult,
 	isSchemaGrammar,
 	isSeed,
+	isShiftOptions,
 	isStop,
 	isTemperature,
+	isThinkingReplay,
 	isThreadProgram,
 	isTopP,
 	KERNEL_PROGRAM,
 	SEED_LIMIT,
 	UTF8_ENCODER,
 } from '@src/core'
+import { holds, isRecord } from '@orkestrel/contract'
 import { captureError, createHostileValues } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
@@ -343,6 +349,102 @@ describe('isMaskState', () => {
 				{ key: 'done', accepted: true, threads: [{ key: 'a', frames: ['bad'] }] },
 				...createHostileValues(),
 			].some((value) => isMaskState(value)),
+		).toBe(false)
+	})
+})
+
+describe('isMinP', () => {
+	it('admits finite numbers from 0 through 1 and refuses out-of-range or non-numeric values', () => {
+		expect([0, 0.05, 0.5, 1].every((value) => isMinP(value))).toBe(true)
+		expect(
+			[
+				-0.01,
+				1.01,
+				Number.NaN,
+				Number.POSITIVE_INFINITY,
+				'0.1',
+				null,
+				...createHostileValues(),
+			].some((value) => isMinP(value)),
+		).toBe(false)
+	})
+})
+
+describe('isLogitBias', () => {
+	it('admits plain records mapping non-negative integer token ids to finite numbers or -Infinity', () => {
+		expect(isLogitBias({})).toBe(true)
+		expect(isLogitBias({ 0: 1.5, 42: Number.NEGATIVE_INFINITY, 7: -2 })).toBe(true)
+		expect(
+			[
+				{ '-1': 1 },
+				{ '01': 1 },
+				{ '1.5': 1 },
+				{ abc: 1 },
+				{ 0: Number.NaN },
+				{ 0: Number.POSITIVE_INFINITY },
+				{ 0: '1' },
+				[],
+				null,
+				...createHostileValues().filter(
+					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
+				),
+			].some((value) => isLogitBias(value)),
+		).toBe(false)
+	})
+})
+
+describe('isThinkingReplay', () => {
+	it('admits none, turn, and all and refuses other values', () => {
+		expect(['none', 'turn', 'all'].every((value) => isThinkingReplay(value))).toBe(true)
+		expect(
+			['full', '', null, 1, ...createHostileValues()].some((value) => isThinkingReplay(value)),
+		).toBe(false)
+	})
+})
+
+describe('isShiftOptions', () => {
+	it('admits valid shift option records and refuses invalid bounds or extra keys', () => {
+		expect(
+			[{}, { keep: 0 }, { keep: 4, discard: 8 }, { discard: 1 }].every((value) =>
+				isShiftOptions(value),
+			),
+		).toBe(true)
+		expect(
+			[
+				{ keep: -1 },
+				{ keep: 1.5 },
+				{ discard: 0 },
+				{ discard: -2 },
+				{ keep: 1, extra: true },
+				null,
+				...createHostileValues().filter(
+					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
+				),
+			].some((value) => isShiftOptions(value)),
+		).toBe(false)
+	})
+})
+
+describe('isDrafter', () => {
+	it('admits structural DrafterInterface values and refuses incomplete or hostile values', () => {
+		const valid = {
+			digest: 'b'.repeat(64),
+			base: 'a'.repeat(64),
+			count: 2,
+			propose: Promise.resolve.bind(Promise, []),
+			destroy: Promise.resolve.bind(Promise, undefined),
+		}
+		expect(isDrafter(valid)).toBe(true)
+		expect(
+			[
+				{ ...valid, digest: 1 },
+				{ ...valid, base: 1 },
+				{ ...valid, count: 0 },
+				{ ...valid, propose: 'bad' },
+				{ ...valid, destroy: null },
+				null,
+				...createHostileValues(),
+			].some((value) => isDrafter(value)),
 		).toBe(false)
 	})
 })

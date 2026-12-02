@@ -7,34 +7,35 @@ import type {
 	SelectResult,
 } from '../types.js'
 import { seededRandom } from '@orkestrel/contract'
-import { PASS_SELECT_LIMIT } from '../constants.js'
+import { PASS_SELECT_LIMIT, PRESENCE_WINDOW } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
+	biasLogits,
 	checkSamplerOptions,
 	computeDraw,
+	computeMinP,
 	computeSoftmax,
 	computeTopK,
 	computeTopP,
-	penalizePresence,
+	penalizeLogits,
 } from '../helpers.js'
 
 /**
- * Draws the next token id from next-token logits through llama.cpp's chain of the presence penalty,
- * top-k, top-p, temperature, and draw, repeatably under its seed.
+ * Draws the next token id from next-token logits through llama.cpp's chain of recent-token
+ * penalties, token bias, optional schema mask, top-k, top-p, min-p, temperature, and draw,
+ * repeatably under its seed.
  *
  * @remarks
- * The presence penalty opens the chain at every temperature, as llama.cpp's penalty sampler does:
- * `penalizePresence` takes `presence` off the logit of each token among the last `PRESENCE_WINDOW`
- * ids the sample reads, on a copy. At a temperature of 0 the sampler then returns the id
- * `computeTopK` puts first, the highest logit and the lowest id among equal logits, and takes no
- * draw. Above 0, it orders the tokens with `computeTopK`, keeps `topK` of them, cuts that run with
- * `computeTopP` over the unscaled logits, weighs the rest with `computeSoftmax` at its temperature,
- * and takes one draw of `seededRandom` of `@orkestrel/contract` for `computeDraw`. Every step uses
- * the arithmetic `exponentiate` and sums in the tokens' order, so one seed gives one sequence on
- * every host. A logit of `Infinity` takes every draw, shared evenly with the other kept `Infinity`
- * logits, and a logit of `-Infinity` is never drawn while a kept logit is higher. Construction
- * refuses options `checkSamplerOptions` refuses, with the `ARGUMENT` code. Without a seed, it draws
- * one from `crypto.getRandomValues`.
+ * Recent-token penalties (`repeat`, `frequency`, `presence` over the last `window` tokens) and
+ * additive `bias` open the chain at every temperature before optional schema masking. At a
+ * temperature of 0 the sampler returns the id `computeTopK` puts first, the highest logit and the
+ * lowest id among equal logits, and takes no draw. Above 0, it orders the tokens with
+ * `computeTopK`, keeps `topK` of them, cuts that run with `computeTopP` and `computeMinP` over the
+ * unscaled logits, weighs the rest with `computeSoftmax` at its temperature, and takes one draw of
+ * `seededRandom` of `@orkestrel/contract` for `computeDraw`. Every step uses the arithmetic
+ * `exponentiate` and sums in the tokens' order, so one seed gives one sequence on every host.
+ * Construction refuses options `checkSamplerOptions` refuses, with the `ARGUMENT` code. Without a
+ * seed, it draws one from `crypto.getRandomValues`.
  *
  * @example
  * ```ts
@@ -46,7 +47,12 @@ export class Sampler implements SamplerInterface {
 	readonly #temperature: number
 	readonly #topK: number | undefined
 	readonly #topP: number
+	readonly #minP: number
 	readonly #presence: number
+	readonly #frequency: number
+	readonly #repeat: number
+	readonly #window: number
+	readonly #bias: Readonly<Record<number, number>> | undefined
 	readonly #seed: number
 	readonly #random: RandomFunction
 	readonly #mask: SchemaMaskInterface | undefined
@@ -55,15 +61,23 @@ export class Sampler implements SamplerInterface {
 	/**
 	 * Creates a sampler from its options.
 	 *
-	 * @param options - The temperature, the top-k and top-p cuts, the presence penalty, the seed, and
-	 * an optional schema mask
+	 * @param options - The temperature, top-k, top-p, min-p, recent-token penalties, logit bias,
+	 * seed, and optional schema mask
 	 */
 	constructor(options: SamplerOptions = {}) {
 		checkSamplerOptions(options)
 		this.#temperature = options.temperature ?? 0
 		this.#topK = options.topK
 		this.#topP = options.topP ?? 1
+		this.#minP = options.minP ?? 0
 		this.#presence = options.presence ?? 0
+		this.#frequency = options.frequency ?? 0
+		this.#repeat = options.repeat ?? 1
+		this.#window = options.window ?? PRESENCE_WINDOW
+		this.#bias =
+			options.bias !== undefined && Object.keys(options.bias).length > 0
+				? Object.freeze({ ...options.bias })
+				: undefined
 		this.#seed =
 			options.seed ?? new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)
 		this.#random = seededRandom(this.#seed)
@@ -77,11 +91,16 @@ export class Sampler implements SamplerInterface {
 
 	/**
 	 * Holds the bounded top-k candidate count (`1` for greedy or `topK <= PASS_SELECT_LIMIT`) when
-	 * device-side selection can run without full-vocabulary readback, or `undefined` when presence
-	 * penalty, schema masking, or wide/unbounded top-k sampling requires full logits.
+	 * device-side selection can run without full-vocabulary readback, or `undefined` when recent
+	 * penalties, logit bias, min-p filtering, schema masking, or wide/unbounded top-k sampling
+	 * requires full logits.
 	 */
 	get limit(): number | undefined {
-		if (this.#presence !== 0 || this.#mask !== undefined) return undefined
+		const penalized =
+			this.#window > 0 && (this.#presence !== 0 || this.#frequency !== 0 || this.#repeat !== 1)
+		if (penalized || this.#minP > 0 || this.#bias !== undefined || this.#mask !== undefined) {
+			return undefined
+		}
 		if (this.#temperature === 0) return 1
 		if (this.#topK !== undefined && this.#topK <= PASS_SELECT_LIMIT) return this.#topK
 		return undefined
@@ -143,22 +162,34 @@ export class Sampler implements SamplerInterface {
 				context: { id: fault },
 			})
 		}
-		const penalized = penalizePresence(logits, tokens, this.#presence)
+		const penalized = penalizeLogits(logits, tokens, {
+			presence: this.#presence,
+			frequency: this.#frequency,
+			repeat: this.#repeat,
+			window: this.#window,
+		})
+		const biased = this.#bias === undefined ? penalized : biasLogits(penalized, this.#bias)
 		const mask = this.#mask
 		const state = this.#state
 		const scores =
 			mask !== undefined && state !== undefined
-				? penalized === logits
+				? biased === logits
 					? new Float32Array(logits)
-					: penalized
-				: penalized
+					: biased
+				: biased
 		if (mask !== undefined && state !== undefined) {
 			mask.mask(state, scores)
 		}
 		const order =
 			this.#temperature === 0 ? undefined : computeTopK(scores, this.#topK ?? scores.length)
-		const kept =
+		const topped =
 			order === undefined ? undefined : order.subarray(0, computeTopP(scores, order, this.#topP))
+		const kept =
+			topped === undefined
+				? undefined
+				: this.#minP > 0
+					? topped.subarray(0, computeMinP(scores, topped, this.#minP))
+					: topped
 		const token =
 			kept === undefined
 				? (computeTopK(scores, 1)[0] ?? 0)

@@ -1,7 +1,7 @@
 import { instanceOf, isNumber, recordOf } from '@orkestrel/contract'
 import { executeSync, inspectProcess } from '@orkestrel/process/server'
 import { createRecorder, waitForCondition } from '@orkestrel/test'
-import { createScratch, destroyScratch } from '@orkestrel/test/server'
+import { createScratch, destroyScratch, terminatePid } from '@orkestrel/test/server'
 import { ChildProcess, spawn } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import {
@@ -246,9 +246,7 @@ describe('StudyGenerationDaemon', () => {
 			Reflect.deleteProperty(process.env, 'SystemRoot')
 			Object.assign(process.env, inherited)
 			const pid = Number(readFileSync(marker, 'utf8'))
-			for (const survivor of [pid].filter((candidate) => inspectProcess(candidate) === true)) {
-				process.kill(survivor, 'SIGKILL')
-			}
+			terminatePid(pid)
 			await waitForCondition('the survivor ends', () => inspectProcess(pid) === false, {
 				budget: 10_000,
 			})

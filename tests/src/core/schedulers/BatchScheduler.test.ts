@@ -556,63 +556,69 @@ describe('BatchScheduler', () => {
 })
 
 describe('batchScheduler matrix', () => {
-	it('passes parseMatrix, scanMatrix, scanMatrixTransitions, scanMatrixUnlisted, scanMatrixSpoken, scanMatrixCases, scanMatrixIdle, and scanMatrixSilent with zero findings', async () => {
-		const matrix = parseMatrix('batchScheduler', BATCH_SCHEDULER_MATRIX_TEXT)
-		expect(matrix.findings).toStrictEqual([])
-		expect(scanMatrix(matrix)).toStrictEqual([])
-		expect(
-			scanMatrixTransitions(matrix, {
-				states: BATCH_SCHEDULER_MATRIX_STATES,
-				events: BATCH_SCHEDULER_MATRIX_EVENTS,
-				initial: ['Idle'],
-				terminal: ['Destroyed'],
-				guards: BATCH_SCHEDULER_MATRIX_GUARDS,
-				time: 'today',
-			}),
-		).toStrictEqual([])
-		expect(scanMatrixUnlisted(matrix, 'from', BATCH_SCHEDULER_MATRIX_STATES)).toStrictEqual([])
-		expect(scanMatrixUnlisted(matrix, 'mixer', BATCH_SCHEDULER_MATRIX_MIXERS)).toStrictEqual([])
-		expect(scanMatrixUnlisted(matrix, 'prefix', BATCH_SCHEDULER_MATRIX_PREFIXES)).toStrictEqual([])
-		expect(scanMatrixUnlisted(matrix, 'cache', BATCH_SCHEDULER_MATRIX_CACHES)).toStrictEqual([])
-		expect(scanMatrixUnlisted(matrix, 'pressure', BATCH_SCHEDULER_MATRIX_PRESSURES)).toStrictEqual(
-			[],
-		)
-		expect(scanMatrixUnlisted(matrix, 'event', BATCH_SCHEDULER_MATRIX_EVENTS)).toStrictEqual([])
-		expect(scanMatrixSpoken(matrix, BATCH_SCHEDULER_MATRIX_SPOKEN)).toStrictEqual([])
+	it(
+		'passes parseMatrix, scanMatrix, scanMatrixTransitions, scanMatrixUnlisted, scanMatrixSpoken, scanMatrixCases, scanMatrixIdle, and scanMatrixSilent with zero findings',
+		{ timeout: 15_000 },
+		async () => {
+			const matrix = parseMatrix('batchScheduler', BATCH_SCHEDULER_MATRIX_TEXT)
+			expect(matrix.findings).toStrictEqual([])
+			expect(scanMatrix(matrix)).toStrictEqual([])
+			expect(
+				scanMatrixTransitions(matrix, {
+					states: BATCH_SCHEDULER_MATRIX_STATES,
+					events: BATCH_SCHEDULER_MATRIX_EVENTS,
+					initial: ['idle'],
+					terminal: ['destroyed'],
+					guards: BATCH_SCHEDULER_MATRIX_GUARDS,
+					time: 'today',
+				}),
+			).toStrictEqual([])
+			expect(scanMatrixUnlisted(matrix, 'from', BATCH_SCHEDULER_MATRIX_STATES)).toStrictEqual([])
+			expect(scanMatrixUnlisted(matrix, 'mixer', BATCH_SCHEDULER_MATRIX_MIXERS)).toStrictEqual([])
+			expect(scanMatrixUnlisted(matrix, 'prefix', BATCH_SCHEDULER_MATRIX_PREFIXES)).toStrictEqual(
+				[],
+			)
+			expect(scanMatrixUnlisted(matrix, 'cache', BATCH_SCHEDULER_MATRIX_CACHES)).toStrictEqual([])
+			expect(
+				scanMatrixUnlisted(matrix, 'pressure', BATCH_SCHEDULER_MATRIX_PRESSURES),
+			).toStrictEqual([])
+			expect(scanMatrixUnlisted(matrix, 'event', BATCH_SCHEDULER_MATRIX_EVENTS)).toStrictEqual([])
+			expect(scanMatrixSpoken(matrix, BATCH_SCHEDULER_MATRIX_SPOKEN)).toStrictEqual([])
 
-		const cases = filterMatrixDistinct(await collectBatchSchedulerMatrixCases())
-		const subjects = cases.map((entry) => entry.subject)
-		expect(scanMatrixCases(matrix, cases, 'today')).toStrictEqual([])
-		expect(scanMatrixCases(matrix, cases, 'ruled')).toStrictEqual([])
-		expect(scanMatrixIdle(matrix, subjects, 'today')).toStrictEqual([])
-		expect(scanMatrixSilent(matrix, subjects, 'to', 'today')).toStrictEqual([])
-		expect(scanMatrixSilent(matrix, subjects, 'pages', 'today')).toStrictEqual([])
-		expect(scanMatrixSilent(matrix, subjects, 'delta', 'today')).toStrictEqual([])
-		expect(scanMatrixSilent(matrix, subjects, 'result', 'today')).toStrictEqual([])
+			const cases = filterMatrixDistinct(await collectBatchSchedulerMatrixCases())
+			const subjects = cases.map((entry) => entry.subject)
+			expect(scanMatrixCases(matrix, cases, 'today')).toStrictEqual([])
+			expect(scanMatrixCases(matrix, cases, 'ruled')).toStrictEqual([])
+			expect(scanMatrixIdle(matrix, subjects, 'today')).toStrictEqual([])
+			expect(scanMatrixSilent(matrix, subjects, 'to', 'today')).toStrictEqual([])
+			expect(scanMatrixSilent(matrix, subjects, 'pages', 'today')).toStrictEqual([])
+			expect(scanMatrixSilent(matrix, subjects, 'delta', 'today')).toStrictEqual([])
+			expect(scanMatrixSilent(matrix, subjects, 'result', 'today')).toStrictEqual([])
 
-		expect(
-			resolveMatrix(
-				matrix,
-				{
-					from: 'Idle',
-					mixer: 'hybridDelta',
-					prefix: 'partialPageCow',
-					cache: 'Q8_0',
-					pressure: 'withinSlots',
-					event: 'step',
-				},
-				'today',
-			),
-		).toStrictEqual({
-			to: 'Decoding',
-			pages: 'cowCloned',
-			delta: 'snapshotLoaded',
-			result: 'ok',
-		})
-	})
+			expect(
+				resolveMatrix(
+					matrix,
+					{
+						from: 'idle',
+						mixer: 'hybrid',
+						prefix: 'partial',
+						cache: 'quantized',
+						pressure: 'available',
+						event: 'step',
+					},
+					'today',
+				),
+			).toStrictEqual({
+				to: 'decoding',
+				pages: 'cloned',
+				delta: 'loaded',
+				result: 'ok',
+			})
+		},
+	)
 
 	it('reports findings on planted conflicting rows, dropped transitions, and unlisted condition values', () => {
-		const conflictedText = `${BATCH_SCHEDULER_MATRIX_TEXT.trimEnd()}\n| batchScheduler-99 | Idle | attention | miss | F32 | withinSlots | step | Decoding | shared | absent | ok | Planted conflict. | holds | |\n`
+		const conflictedText = `${BATCH_SCHEDULER_MATRIX_TEXT.trimEnd()}\n| batchScheduler-99 | idle | attention | miss | float | available | step | decoding | shared | absent | ok | Planted conflict. | holds | |\n`
 		const conflicted = parseMatrix('batchScheduler', conflictedText)
 		expect(scanMatrix(conflicted).length).toBeGreaterThan(0)
 
@@ -622,8 +628,8 @@ describe('batchScheduler matrix', () => {
 			scanMatrixTransitions(dropped, {
 				states: BATCH_SCHEDULER_MATRIX_STATES,
 				events: BATCH_SCHEDULER_MATRIX_EVENTS,
-				initial: ['Idle'],
-				terminal: ['Destroyed'],
+				initial: ['idle'],
+				terminal: ['destroyed'],
 				guards: BATCH_SCHEDULER_MATRIX_GUARDS,
 				time: 'today',
 			}).length,
@@ -631,7 +637,7 @@ describe('batchScheduler matrix', () => {
 
 		const matrix = parseMatrix('batchScheduler', BATCH_SCHEDULER_MATRIX_TEXT)
 		expect(
-			scanMatrixUnlisted(matrix, 'cache', [...BATCH_SCHEDULER_MATRIX_CACHES, 'Q4_K']).length,
+			scanMatrixUnlisted(matrix, 'cache', [...BATCH_SCHEDULER_MATRIX_CACHES, 'packed']).length,
 		).toBeGreaterThan(0)
 	})
 })

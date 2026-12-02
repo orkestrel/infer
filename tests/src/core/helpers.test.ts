@@ -304,10 +304,14 @@ import {
 	renderQuestion,
 	writeWeights,
 	yieldTurn,
+	biasLogits,
+	computeMinP,
+	penalizeLogits,
 	resolveProviderSampler,
 	checkProviderOptions,
 	encodeProviderPrompt,
 	checkProviderRequest,
+	truncateSequence,
 	computeCompletionUsage,
 	GGUF_KEYS,
 	LEARN_PROVIDER_SAMPLER,
@@ -7078,25 +7082,45 @@ describe('resolveProviderSampler', () => {
 			topP: 0.9,
 			seed: 0,
 		})
-		const given = Object.freeze({ temperature: 1.2, topK: 5, topP: 0.5, seed: 3 })
+		const given = Object.freeze({
+			temperature: 1.2,
+			topK: 5,
+			topP: 0.5,
+			minP: 0.05,
+			presence: 0.4,
+			frequency: 0.2,
+			repeat: 1.1,
+			window: 32,
+			bias: { 0: -1 },
+			seed: 3,
+		})
 		expect(resolveProviderSampler(given)).toStrictEqual(given)
 		expect('seed' in resolveProviderSampler({ topK: 1 })).toBe(false)
+		expect('minP' in resolveProviderSampler({ topK: 1 })).toBe(false)
 	})
 })
 
 describe('checkProviderOptions', () => {
-	it('passes an absent or positive integer limit and stop strings of at least one well-formed character', () => {
+	it('passes valid provider options including model, think, replay, shift, truncate, and timeout', () => {
 		for (const options of [
 			{},
 			{ limit: 1 },
 			{ stop: [] },
 			{ limit: 256, stop: ['\n\n', 'User:'] },
+			{
+				model: 'custom-model',
+				think: true,
+				replay: 'turn' as const,
+				shift: { keep: 4, discard: 8 },
+				truncate: true,
+				timeout: 5_000,
+			},
 		]) {
 			expect(() => checkProviderOptions(options)).not.toThrow()
 		}
 	})
 
-	it('refuses a limit that is no positive integer and each empty or ill-formed stop string with ARGUMENT, naming every fault in one refusal', () => {
+	it('refuses invalid provider option values and mutually exclusive shift plus drafter with ARGUMENT', () => {
 		for (const limit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
 			const error = captureError(() => checkProviderOptions({ limit }))
 			expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
@@ -7117,6 +7141,89 @@ describe('checkProviderOptions', () => {
 			{ limit: 0, stop: [0] },
 			'A learn provider refuses its options: its limit is 0, not a positive integer; its stop strings 0, "", are not strings of at least one character in well-formed UTF-16.',
 		])
+		expect(captureError(() => checkProviderOptions({ model: '' }))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { model: '' },
+		})
+		expect(
+			captureError(() =>
+				checkProviderOptions({
+					timeout: 0,
+					shift: { keep: -1 },
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { timeout: 0, shift: { keep: -1 } },
+		})
+		expect(
+			captureError(() =>
+				checkProviderOptions({
+					shift: { keep: 2 },
+					drafter: {
+						digest: 'b'.repeat(64),
+						base: 'a'.repeat(64),
+						count: 2,
+						propose: async () => [],
+						destroy: async () => undefined,
+					},
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { shift: true, drafter: true },
+		})
+	})
+})
+
+describe('truncateSequence', () => {
+	it('drops leading entries to fit within limit rows and leaves fitting sequences unchanged', () => {
+		const seq = [10, 20, 30, 40]
+		expect(truncateSequence(seq, 4)).toBe(seq)
+		expect(truncateSequence(seq, 2)).toStrictEqual([30, 40])
+		expect(truncateSequence(seq, 0)).toStrictEqual([])
+		const image = {
+			grid: { width: 28, height: 28, columns: 2, rows: 2 },
+			values: new Float32Array(0),
+			digest: 'a'.repeat(64),
+		}
+		expect(truncateSequence([1, image, 2, 3], 5)).toStrictEqual([2, 3])
+		expect(truncateSequence([1, image, 2], 5)).toStrictEqual([image, 2])
+		expect(truncateSequence([image], 3)).toStrictEqual([])
+	})
+})
+
+describe('computeMinP', () => {
+	it('keeps leading candidates whose probability reaches threshold times the peak probability', () => {
+		const logits = Float32Array.of(4, 2, 0)
+		const order = Uint32Array.of(0, 1, 2)
+		expect(computeMinP(logits, order, 0)).toBe(3)
+		expect(computeMinP(logits, order, 0.1)).toBe(2)
+		expect(computeMinP(logits, order, 0.5)).toBe(1)
+		expect(computeMinP(logits, order, 1)).toBe(1)
+	})
+})
+
+describe('penalizeLogits', () => {
+	it('applies repeat, frequency, and presence penalties over the trailing window without mutating input', () => {
+		const logits = Float32Array.of(4, -2, 3)
+		expect(penalizeLogits(logits, [0, 1], { window: 0, presence: 2 })).toBe(logits)
+		expect(penalizeLogits(logits, [0, 1], { repeat: 1, frequency: 0, presence: 0 })).toBe(logits)
+		const repeated = penalizeLogits(logits, [0, 1], { repeat: 2 })
+		expect(Array.from(repeated)).toStrictEqual([2, -4, 3])
+		const frequent = penalizeLogits(logits, [0, 0, 2], { frequency: 0.5, window: 2 })
+		expect(Array.from(frequent)).toStrictEqual([3.5, -2, 2.5])
+		expect(Array.from(logits)).toStrictEqual([4, -2, 3])
+	})
+})
+
+describe('biasLogits', () => {
+	it('adds finite and -Infinity token biases on a copy and returns logits unchanged when empty', () => {
+		const logits = Float32Array.of(1, 2, 3)
+		expect(biasLogits(logits, {})).toBe(logits)
+		const biased = biasLogits(logits, { 0: 2.5, 1: Number.NEGATIVE_INFINITY, 99: 5 })
+		expect(Array.from(biased)).toStrictEqual([3.5, Number.NEGATIVE_INFINITY, 3])
+		expect(Array.from(logits)).toStrictEqual([1, 2, 3])
 	})
 })
 
@@ -7183,12 +7290,16 @@ describe('checkProviderRequest', () => {
 			),
 		)
 		expect(isLearnError(error) && error.message).toBe(
-			'A learn provider refuses its request: tools advertises "lookup_order", and learn calls no tool without a chat format; options.schema asks for constrained decoding, which learn does not run; options.think is true, and learn separates no reasoning without a chat format; the messages "m\\"1" carry images, which learn reads only with an encoder beside a chat format. Send it without them.',
+			'A learn provider refuses its request: tools advertises "lookup_order", and learn calls no tool without a chat format; options.think is true alongside options.schema, and constrained decoding requires direct JSON output without a reasoning prefix; the messages "m\\"1" carry images, which learn reads only with an encoder beside a chat format. Send it without them.',
 		)
 		expect(() => checkProviderRequest(PROVIDER_MESSAGES)).not.toThrow()
+		expect(() =>
+			checkProviderRequest(PROVIDER_MESSAGES, undefined, { schema: { type: 'object' } }),
+		).not.toThrow()
+		expect(() => checkProviderRequest(PROVIDER_MESSAGES, undefined, { think: true })).not.toThrow()
 	})
 
-	it('admits tools, a think of true, and replayed calls under a chat format, and still refuses a schema and images', () => {
+	it('admits tools, think, schema alone, and replayed calls under a chat format, and refuses think true with schema and images without an encoder', () => {
 		const calls = [
 			{ id: 'm1', role: 'user' as const, content: 'hi' },
 			{
@@ -7201,6 +7312,9 @@ describe('checkProviderRequest', () => {
 		expect(() =>
 			checkProviderRequest(calls, [{ name: 'lookup_order' }], { think: true }, true),
 		).not.toThrow()
+		expect(() =>
+			checkProviderRequest(calls, [{ name: 'lookup_order' }], { schema: { type: 'object' } }, true),
+		).not.toThrow()
 		const error = captureError(() =>
 			checkProviderRequest(
 				[{ id: 'm3', role: 'user', content: 'hi', images: ['aGk='] }],
@@ -7211,7 +7325,7 @@ describe('checkProviderRequest', () => {
 		)
 		expect(isLearnError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
-			{ schema: true, images: ['m3'] },
+			{ schema: true, think: true, images: ['m3'] },
 		])
 	})
 

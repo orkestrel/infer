@@ -13,7 +13,6 @@ import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkest
 import type { LoopbackInterface } from '@orkestrel/test/server'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { MessagePort } from 'node:worker_threads'
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, writeFileSync } from 'node:fs'
@@ -25,7 +24,7 @@ import { MessageChannel, Worker } from 'node:worker_threads'
 import { isProviderAbortError } from '@orkestrel/agent'
 import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
 import { createRecorder } from '@orkestrel/test'
-import { createLoopback, readMatrix } from '@orkestrel/test/server'
+import { createLoopback, executeNodeScript, readMatrix } from '@orkestrel/test/server'
 import {
 	Adapter,
 	Backbone,
@@ -64,6 +63,7 @@ import {
 	collectGeneration,
 	createBackboneOptions,
 	createBackwardOptions,
+	createDelayedBackbone,
 	createRecordingForward,
 	IMAGE_CHAT_ENCODER_LIMIT,
 	IMAGE_CHAT_PROJECTOR,
@@ -1086,14 +1086,13 @@ export function readInstalledForward(
 	const path = join(consumer, 'forward.gguf')
 	writeFileSync(path, base)
 	writeFileSync(join(consumer, name), source)
-	const result = spawnSync(process.execPath, [name, path, JSON.stringify(state)], {
-		cwd: consumer,
-		encoding: 'utf8',
-		windowsHide: true,
+	const result = executeNodeScript(name, {
+		directory: consumer,
+		arguments: [path, JSON.stringify(state)],
 	})
 	const parsed = parseJSON(result.stdout)
 	return {
-		exit: result.status,
+		exit: result.status ?? null,
 		bits: isArray(parsed) && parsed.every(isNumber) ? parsed : undefined,
 		error: result.status === 0 ? '' : result.stderr,
 	}
@@ -1103,7 +1102,7 @@ export function readInstalledForward(
 export const BACKBONE_MATRIX_STATES: readonly MatrixValue[] = Object.freeze([
 	'cold',
 	'warm',
-	'multi-slot',
+	'parked',
 	'adapted',
 	'destroyed',
 ])
@@ -1112,14 +1111,14 @@ export const BACKBONE_MATRIX_STATES: readonly MatrixValue[] = Object.freeze([
 export const BACKBONE_MATRIX_EVENTS: readonly MatrixValue[] = Object.freeze([
 	'predict',
 	'park',
-	'adapt-same',
-	'adapt-new',
-	'adapt-rescale',
-	'adapt-clear',
-	'adapt-bad-binding',
-	'adapt-bad-scale',
-	'pool-same',
-	'pool-mismatch',
+	'rebind',
+	'adapt',
+	'rescale',
+	'detach',
+	'misbind',
+	'misscale',
+	'pool',
+	'mismatch',
 	'destroy',
 ])
 
@@ -1255,7 +1254,7 @@ async function runBackboneMatrixCell(
 	try {
 		if (state === 'warm') {
 			await backbone.predict([1, 2])
-		} else if (state === 'multi-slot') {
+		} else if (state === 'parked') {
 			await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
 			await collectGeneration(backbone.generate([3, 4], { limit: 1, slot: 'b' }))
 		} else if (state === 'adapted') {
@@ -1267,7 +1266,7 @@ async function runBackboneMatrixCell(
 		const before = recording.commands.calls.length
 		if (event === 'predict') {
 			try {
-				if (state === 'multi-slot') {
+				if (state === 'parked') {
 					await collectGeneration(backbone.generate([3, 4], { limit: 1, slot: 'b' }))
 				} else if (state === 'cold') {
 					await backbone.predict([1, 2])
@@ -1308,7 +1307,7 @@ async function runBackboneMatrixCell(
 		}
 		if (event === 'park') {
 			try {
-				if (state === 'multi-slot') {
+				if (state === 'parked') {
 					await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
 				} else {
 					await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
@@ -1321,7 +1320,7 @@ async function runBackboneMatrixCell(
 					label: `${state}:${event}`,
 					subject: { from: state, event },
 					observed: {
-						to: state === 'adapted' ? 'adapted' : 'multi-slot',
+						to: state === 'adapted' ? 'adapted' : 'parked',
 						cache: saved ? 'parked' : 'unchanged',
 						result: 'ok',
 					},
@@ -1338,18 +1337,13 @@ async function runBackboneMatrixCell(
 				}
 			}
 		}
-		if (
-			event === 'adapt-same' ||
-			event === 'adapt-new' ||
-			event === 'adapt-rescale' ||
-			event === 'adapt-clear'
-		) {
+		if (event === 'rebind' || event === 'adapt' || event === 'rescale' || event === 'detach') {
 			try {
-				if (event === 'adapt-same') {
+				if (event === 'rebind') {
 					await backbone.adapt(state === 'adapted' ? adapterA : undefined)
-				} else if (event === 'adapt-new') {
+				} else if (event === 'adapt') {
 					await backbone.adapt(state === 'adapted' ? adapterB : adapterA)
-				} else if (event === 'adapt-rescale') {
+				} else if (event === 'rescale') {
 					await backbone.adapt(adapterA, { scale: 0.5 })
 				} else {
 					await backbone.adapt(undefined)
@@ -1364,14 +1358,14 @@ async function runBackboneMatrixCell(
 				)
 				const cache =
 					options?.skipCacheClear === true &&
-					(event === 'adapt-new' || event === 'adapt-rescale') &&
+					(event === 'adapt' || event === 'rescale') &&
 					state !== 'cold'
 						? 'preserved'
 						: observedCache
 				const to =
-					event === 'adapt-new' || event === 'adapt-rescale'
+					event === 'adapt' || event === 'rescale'
 						? 'adapted'
-						: event === 'adapt-clear' && state === 'adapted'
+						: event === 'detach' && state === 'adapted'
 							? 'cold'
 							: state
 				return {
@@ -1391,9 +1385,9 @@ async function runBackboneMatrixCell(
 				}
 			}
 		}
-		if (event === 'adapt-bad-binding' || event === 'adapt-bad-scale') {
+		if (event === 'misbind' || event === 'misscale') {
 			try {
-				if (event === 'adapt-bad-binding') {
+				if (event === 'misbind') {
 					if (options?.skipShapeCheck === true && state !== 'destroyed') {
 						return {
 							label: `${state}:${event}`,
@@ -1422,9 +1416,9 @@ async function runBackboneMatrixCell(
 				}
 			}
 		}
-		if (event === 'pool-same' || event === 'pool-mismatch') {
+		if (event === 'pool' || event === 'mismatch') {
 			const secondAdapter =
-				event === 'pool-same' ? backbone.adapter : state === 'adapted' ? adapterB : adapterA
+				event === 'pool' ? backbone.adapter : state === 'adapted' ? adapterB : adapterA
 			const pooled = new BackbonePool(backbone, {
 				size: 2,
 				create: () =>
@@ -1480,9 +1474,9 @@ async function observeAdaptCache(
 	afterAdapt: number,
 ): Promise<string> {
 	if (state === 'cold') {
-		return event === 'adapt-new' || event === 'adapt-rescale' ? 'cleared' : 'preserved'
+		return event === 'adapt' || event === 'rescale' ? 'cleared' : 'preserved'
 	}
-	if (state === 'multi-slot') {
+	if (state === 'parked') {
 		await collectGeneration(backbone.generate([1, 2], { limit: 1, slot: 'a' }))
 		const loaded = commands.calls.slice(afterAdapt).some(([operation]) => operation === 'load')
 		return loaded ? 'preserved' : 'cleared'
@@ -1507,10 +1501,13 @@ export const PROVIDER_MATRIX_REQUESTS: readonly MatrixValue[] = Object.freeze([
 	'schema',
 	'tools',
 	'think',
+	'conflict',
 	'images',
 	'stream',
-	'abort-before',
-	'abort-during',
+	'truncate',
+	'timeout',
+	'aborted',
+	'interrupted',
 ])
 
 /** Lists the prose grounding rules checked by `scanMatrixSpoken` over `provider.md`. */
@@ -1521,6 +1518,8 @@ export const PROVIDER_MATRIX_SPOKEN: ReadonlyArray<
 	[/\bimage\b/i, ['mode', 'request']],
 	[/\babort(?:ed)?\b/i, ['request']],
 	[/\btool\b/i, ['request']],
+	[/\btruncat(?:e|ion)\b/i, ['request']],
+	[/\btimeout\b/i, ['request']],
 ])
 
 /**
@@ -1569,9 +1568,9 @@ export async function collectProviderMatrixCases(
 	const formatBase = buildTinyHybridChatBase()
 	const imageBase = buildImageChatBase()
 	const imageProjector = buildTinyProjector(IMAGE_CHAT_PROJECTOR)
-	const cases = await Promise.all(
+	const immediate = await Promise.all(
 		PROVIDER_MATRIX_MODES.flatMap((mode) =>
-			PROVIDER_MATRIX_REQUESTS.map((request) =>
+			PROVIDER_MATRIX_REQUESTS.filter((request) => request !== 'timeout').map((request) =>
 				runProviderMatrixCell(
 					String(mode),
 					String(request),
@@ -1585,7 +1584,22 @@ export async function collectProviderMatrixCases(
 			),
 		),
 	)
-	return Object.freeze(cases)
+	const timed: MatrixCase[] = []
+	for (const mode of PROVIDER_MATRIX_MODES) {
+		timed.push(
+			await runProviderMatrixCell(
+				String(mode),
+				'timeout',
+				templateBase,
+				formatBase,
+				imageBase,
+				imageProjector,
+				imageBase64,
+				options,
+			),
+		)
+	}
+	return Object.freeze([...immediate, ...timed])
 }
 
 function createSlotRecordingBackbone(
@@ -1655,27 +1669,35 @@ async function runProviderMatrixCell(
 				}
 	try {
 		const recordedSlots: Array<string | undefined> = []
-		const backbone = createSlotRecordingBackbone(setup.backbone, recordedSlots)
+		const baseBackbone =
+			request === 'timeout' ? createDelayedBackbone(setup.backbone, 300) : setup.backbone
+		const backbone = createSlotRecordingBackbone(baseBackbone, recordedSlots)
 		const provider = createLearnProvider({
 			backbone,
 			...(mode === 'template' ? {} : { format: createQwen35Format() }),
 			...(setup.encoder === undefined ? {} : { encoder: setup.encoder }),
+			...(request === 'truncate' ? { truncate: true } : {}),
+			...(request === 'timeout' ? { timeout: 120 } : {}),
 			sampler: { temperature: 0 },
 			limit: 8,
 		})
 		const messages: readonly Message[] =
 			request === 'images'
 				? [{ id: 'conv-1', role: 'user', content: 'Describe.', images: [imageBase64] }]
-				: [{ id: 'conv-1', role: 'user', content: 'Hi.' }]
+				: request === 'truncate'
+					? [{ id: 'conv-1', role: 'user', content: 'Hi. '.repeat(setup.backbone.limit + 4) }]
+					: [{ id: 'conv-1', role: 'user', content: 'Hi.' }]
 		const tools = request === 'tools' ? MATRIX_TOOLS : undefined
 		const streamOptions =
 			request === 'schema'
 				? { schema: { type: 'object' } }
 				: request === 'think'
 					? { think: true }
-					: undefined
+					: request === 'conflict'
+						? { think: true, schema: { type: 'object' } }
+						: undefined
 		const controller = new AbortController()
-		if (request === 'abort-before') controller.abort()
+		if (request === 'aborted') controller.abort()
 		const deltas: ProviderDelta[] = []
 		try {
 			if (options?.refuseSchema === true && request === 'schema') {
@@ -1690,11 +1712,11 @@ async function runProviderMatrixCell(
 				const step = await stream.next()
 				if (step.done === true) break
 				deltas.push(step.value)
-				if (request === 'abort-during') controller.abort()
+				if (request === 'interrupted') controller.abort()
 			}
 			const recordedSlot = recordedSlots[0]
 			const slot =
-				options?.dropSlot === true ? 'unkeyed' : recordedSlot === 'conv-1' ? 'first-id' : 'unkeyed'
+				options?.dropSlot === true ? 'unkeyed' : recordedSlot === 'conv-1' ? 'keyed' : 'unkeyed'
 			return {
 				label: `${mode}:${request}`,
 				subject: { mode, request },
@@ -1706,11 +1728,11 @@ async function runProviderMatrixCell(
 			}
 		} catch (error) {
 			const recordedSlot = recordedSlots[0]
-			const slot = recordedSlot === 'conv-1' ? 'first-id' : 'unkeyed'
+			const slot = recordedSlot === 'conv-1' ? 'keyed' : 'unkeyed'
 			const result = isProviderAbortError(error)
 				? error.partial.usage === undefined && error.partial.content === ''
-					? 'abort-empty'
-					: 'abort-partial'
+					? 'empty'
+					: 'partial'
 				: isLearnError(error)
 					? error.code.toLowerCase()
 					: 'error'
@@ -1743,16 +1765,16 @@ export const QWEN35_PARSER_MATRIX_STATES: readonly MatrixValue[] = Object.freeze
 
 /** Lists the declared `Qwen35Parser` events verified against `tests/fixtures/matrices/qwen35Parser.md`. */
 export const QWEN35_PARSER_MATRIX_EVENTS: readonly MatrixValue[] = Object.freeze([
-	'open-think',
+	'open',
 	'plain',
 	'whitespace',
-	'close-think-only',
-	'close-think-text',
-	'split-tag',
-	'tool-open',
-	'tool-close',
-	'tool-full',
-	'tool-bad',
+	'close',
+	'answer',
+	'split',
+	'begin',
+	'end',
+	'call',
+	'malformed',
 	'stop',
 ])
 
@@ -1862,7 +1884,7 @@ function runQwen35ParserMatrixCell(
 			observed: { to: 'stopped', channel: 'silent', calls: 'empty', result: 'ok' },
 		}
 	}
-	if (options?.skipBadXmlRefusal === true && event === 'tool-bad' && state !== 'stopped') {
+	if (options?.skipBadXmlRefusal === true && event === 'malformed' && state !== 'stopped') {
 		return {
 			label: `${state}:${event}`,
 			subject: { from: state, event },
@@ -1871,17 +1893,17 @@ function runQwen35ParserMatrixCell(
 	}
 	try {
 		const deltas: readonly ProviderDelta[] =
-			event === 'open-think'
+			event === 'open'
 				? parser.read('<think>\nplan')
 				: event === 'plain'
 					? parser.read('hello')
 					: event === 'whitespace'
 						? parser.read('  \n')
-						: event === 'close-think-only'
+						: event === 'close'
 							? parser.read('</think>\n')
-							: event === 'close-think-text'
+							: event === 'answer'
 								? parser.read('</think>\nanswer')
-								: event === 'split-tag'
+								: event === 'split'
 									? state === 'thinking'
 										? [...parser.read('step</th'), ...parser.read('ink>\nanswer')]
 										: state === 'collecting'
@@ -1895,15 +1917,15 @@ function runQwen35ParserMatrixCell(
 														'call><function=lookup><parameter=id>7</parameter></function></tool_call>',
 													),
 												]
-									: event === 'tool-open'
+									: event === 'begin'
 										? parser.read('<tool_call><function=lookup>')
-										: event === 'tool-close'
+										: event === 'end'
 											? parser.read('<parameter=id>7</parameter></function></tool_call>')
-											: event === 'tool-full'
+											: event === 'call'
 												? parser.read(
 														'<tool_call><function=lookup><parameter=id>7</parameter></function></tool_call>',
 													)
-												: event === 'tool-bad'
+												: event === 'malformed'
 													? parser.read(
 															state === 'collecting'
 																? '</tool_call>'

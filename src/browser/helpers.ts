@@ -276,10 +276,10 @@ export function collectGraphicsBuffers(
 									? [...value.state.windows, ...value.state.matrices]
 									: []),
 							]
-						: 'kv' in value
+						: 'pages' in value
 							? [
 									...value.logits,
-									...value.kv,
+									...value.pages,
 									...value.deltas.flatMap((delta) =>
 										delta === undefined ? [] : [...delta.windows, ...delta.matrices],
 									),

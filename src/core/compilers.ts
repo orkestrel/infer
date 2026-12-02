@@ -248,7 +248,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 			const offset = nodes.length
 			for (const entry of compiled.value.nodes) {
 				if (entry.form === 'array') {
-					nodes.push({ ...entry, item: entry.item + offset })
+					nodes.push({ ...entry, element: entry.element + offset })
 				} else if (entry.form === 'object') {
 					nodes.push({
 						...entry,
@@ -440,8 +440,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 					integer,
 					...(min === undefined ? {} : { min }),
 					...(max === undefined ? {} : { max }),
-					minOpen,
-					maxOpen,
+					exclusive: Object.freeze({ min: minOpen, max: maxOpen }),
 				}),
 			]),
 		})
@@ -473,7 +472,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 					root: 1,
 					nodes: Object.freeze([
 						Object.freeze({ form: 'any' }),
-						Object.freeze({ form: 'array', item: 0, min: 0, max: 0 }),
+						Object.freeze({ form: 'array', element: 0, min: 0, max: 0 }),
 					]),
 				})
 			}
@@ -484,7 +483,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		nodes.push(
 			Object.freeze({
 				form: 'array',
-				item: compiledItem.value.root,
+				element: compiledItem.value.root,
 				min,
 				...(maxItemsRaw === undefined ? {} : { max: maxItemsRaw }),
 			}),
@@ -542,7 +541,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		const offset = nodes.length
 		for (const entry of compiledProp.value.nodes) {
 			if (entry.form === 'array') {
-				nodes.push({ ...entry, item: entry.item + offset })
+				nodes.push({ ...entry, element: entry.element + offset })
 			} else if (entry.form === 'object') {
 				nodes.push({
 					...entry,
@@ -596,7 +595,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	if (additionalCompiled !== undefined && additionalCompiled.success) {
 		for (const entry of additionalCompiled.value.nodes) {
 			if (entry.form === 'array') {
-				nodes.push({ ...entry, item: entry.item + additionalOffset })
+				nodes.push({ ...entry, element: entry.element + additionalOffset })
 			} else if (entry.form === 'object') {
 				nodes.push({
 					...entry,

@@ -514,7 +514,7 @@ describe('extractBatchPageRows', () => {
 		expect(
 			collectGraphicsBuffers({
 				logits: [Float32Array.of(1)],
-				kv: [packed],
+				pages: [packed],
 				deltas: [undefined],
 			}).length,
 		).toBe(2)

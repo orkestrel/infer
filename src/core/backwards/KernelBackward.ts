@@ -45,7 +45,7 @@ import {
 } from '../constants.js'
 import { LearnError } from '../errors.js'
 import {
-	accumulateSectionGrad,
+	accumulateSectionGradient,
 	applyAdapterPair,
 	applySectionMatrix,
 	backwardAdapterPair,
@@ -205,11 +205,11 @@ export class KernelBackward implements BackwardInterface {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		this.#requirePlan()
 		for (const pair of this.#adapters) {
-			pair.down.grad.fill(0)
-			pair.up.grad.fill(0)
+			pair.down.gradients.fill(0)
+			pair.up.gradients.fill(0)
 		}
 		for (const entry of this.#sections.values()) {
-			entry.slot.grad.fill(0)
+			entry.slot.gradients.fill(0)
 		}
 	}
 
@@ -311,8 +311,8 @@ export class KernelBackward implements BackwardInterface {
 				const gBase = id * dimension
 				const dBase = t * dimension
 				for (let lane = 0; lane < dimension; lane += 1) {
-					embSlot.slot.grad[gBase + lane] = Math.fround(
-						(embSlot.slot.grad[gBase + lane] ?? 0) + (dResidual[dBase + lane] ?? 0),
+					embSlot.slot.gradients[gBase + lane] = Math.fround(
+						(embSlot.slot.gradients[gBase + lane] ?? 0) + (dResidual[dBase + lane] ?? 0),
 					)
 				}
 			}
@@ -340,7 +340,7 @@ export class KernelBackward implements BackwardInterface {
 		for (let s = 0; s < slots.length; s += 1) {
 			const slot = slots[s]
 			if (slot === undefined) continue
-			const grad = slot.grad
+			const grad = slot.gradients
 			for (let index = 0; index < grad.length; index += 1) {
 				const val = (grad[index] ?? 0) * gradScale
 				normSq += val * val
@@ -352,7 +352,7 @@ export class KernelBackward implements BackwardInterface {
 			for (const slot of slots) {
 				stepAdamW(
 					slot.values,
-					slot.grad,
+					slot.gradients,
 					slot.first,
 					slot.second,
 					update,
@@ -371,7 +371,7 @@ export class KernelBackward implements BackwardInterface {
 				const localStep = this.#computeSectionStep(entry, update.step)
 				stepAdamW(
 					entry.slot.values,
-					entry.slot.grad,
+					entry.slot.gradients,
 					entry.slot.first,
 					entry.slot.second,
 					update,
@@ -510,7 +510,7 @@ export class KernelBackward implements BackwardInterface {
 				slot.values.set(state.values)
 				slot.first.set(state.first)
 				slot.second.set(state.second)
-				slot.grad.fill(0)
+				slot.gradients.fill(0)
 			}
 			return
 		}
@@ -678,7 +678,7 @@ export class KernelBackward implements BackwardInterface {
 						name: `${name}.lora_a`,
 						shape: [adapter.rank, columns],
 						values: downValues,
-						grad: new Float32Array(downValues.length),
+						gradients: new Float32Array(downValues.length),
 						first: new Float32Array(downValues.length),
 						second: new Float32Array(downValues.length),
 					},
@@ -686,7 +686,7 @@ export class KernelBackward implements BackwardInterface {
 						name: `${name}.lora_b`,
 						shape: [rows, adapter.rank],
 						values: upValues,
-						grad: new Float32Array(upValues.length),
+						gradients: new Float32Array(upValues.length),
 						first: new Float32Array(upValues.length),
 						second: new Float32Array(upValues.length),
 					},
@@ -830,7 +830,7 @@ export class KernelBackward implements BackwardInterface {
 				name,
 				shape: rows === 1 ? [columns] : [rows, columns],
 				values,
-				grad: new Float32Array(size),
+				gradients: new Float32Array(size),
 				first: new Float32Array(size),
 				second: new Float32Array(size),
 			},
@@ -971,7 +971,7 @@ export class KernelBackward implements BackwardInterface {
 					name: item.name,
 					shape: item.rows === 1 ? [item.columns] : [item.rows, item.columns],
 					values: item.state.values.slice(),
-					grad: new Float32Array(item.state.values.length),
+					gradients: new Float32Array(item.state.values.length),
 					first: item.state.first.slice(),
 					second: item.state.second.slice(),
 				},
@@ -1281,14 +1281,14 @@ export class KernelBackward implements BackwardInterface {
 				strict,
 			)
 			if (activeSec !== undefined) {
-				accumulateSectionGrad(
+				accumulateSectionGradient(
 					this.#view,
 					activations + dyEl,
 					dyStride,
 					this.#view,
 					activations + xEl,
 					xStride,
-					activeSec.slot.grad,
+					activeSec.slot.gradients,
 					0,
 					sliceRows,
 					columns,
@@ -1344,8 +1344,8 @@ export class KernelBackward implements BackwardInterface {
 				columns,
 				adapterSlot.down.values,
 				adapterSlot.up.values,
-				adapterSlot.down.grad,
-				adapterSlot.up.grad,
+				adapterSlot.down.gradients,
+				adapterSlot.up.gradients,
 				sliceRows,
 				columns,
 				adapterSlot.rank,
@@ -1796,7 +1796,7 @@ export class KernelBackward implements BackwardInterface {
 			normOverride === undefined ? block.feedforward / 4 : 0,
 			dXFromFfn,
 			0,
-			normSlot?.slot.grad,
+			normSlot?.slot.gradients,
 			count,
 			dimension,
 			epsilon,
@@ -2010,14 +2010,14 @@ export class KernelBackward implements BackwardInterface {
 							strict,
 						)
 						if (readoutActiveSlot !== undefined) {
-							accumulateSectionGrad(
+							accumulateSectionGradient(
 								view,
 								activations + logits,
 								vRows,
 								view,
 								activations + normed + batch * dimension,
 								dimension,
-								readoutActiveSlot.slot.grad,
+								readoutActiveSlot.slot.gradients,
 								v0,
 								vRows,
 								dimension,
@@ -2072,7 +2072,7 @@ export class KernelBackward implements BackwardInterface {
 				normOverride === undefined ? this.#weights.norm / 4 : 0,
 				dResidual,
 				hitStart * dimension,
-				normSlot?.slot.grad,
+				normSlot?.slot.gradients,
 				hitCount,
 				dimension,
 				epsilon,
@@ -2113,13 +2113,13 @@ export class KernelBackward implements BackwardInterface {
 
 		const useF64 = segments.length > 1
 		const layerSlots = useF64 ? this.#layerSlots(layer) : []
-		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.grad))
+		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.gradients))
 
 		for (let s = segments.length - 1; s >= 0; s -= 1) {
 			const seg = segments[s]
 			if (seg === undefined) continue
 			if (useF64) {
-				for (const slot of layerSlots) slot.grad.fill(0)
+				for (const slot of layerSlots) slot.gradients.fill(0)
 			}
 			const [t0, t1] = seg
 			const segLen = t1 - t0
@@ -2334,7 +2334,7 @@ export class KernelBackward implements BackwardInterface {
 					qNormOverride === undefined ? (block.query ?? 0) / 4 : 0,
 					dQFinal,
 					0,
-					qNormSlot?.slot.grad,
+					qNormSlot?.slot.gradients,
 					segLen * queries,
 					head,
 					epsilon,
@@ -2348,7 +2348,7 @@ export class KernelBackward implements BackwardInterface {
 					kNormOverride === undefined ? (block.key ?? 0) / 4 : 0,
 					dKFinal,
 					0,
-					kNormSlot?.slot.grad,
+					kNormSlot?.slot.gradients,
 					segLen * groups,
 					head,
 					epsilon,
@@ -2431,7 +2431,7 @@ export class KernelBackward implements BackwardInterface {
 				attnNormOverride === undefined ? block.attention / 4 : 0,
 				dXFromAttn,
 				0,
-				attnNormSlot?.slot.grad,
+				attnNormSlot?.slot.gradients,
 				segLen,
 				dimension,
 				epsilon,
@@ -2495,14 +2495,14 @@ export class KernelBackward implements BackwardInterface {
 		const dsFuture = new Float64Array((CONVOLUTION_TAPS - 1) * channels)
 		const useF64 = segments.length > 1
 		const layerSlots = useF64 ? this.#layerSlots(layer) : []
-		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.grad))
+		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.gradients))
 
 		for (let s = segments.length - 1; s >= 0; s -= 1) {
 			const seg = segments[s]
 			const boundary = bounds[s]
 			if (seg === undefined || boundary === undefined) continue
 			if (useF64) {
-				for (const slot of layerSlots) slot.grad.fill(0)
+				for (const slot of layerSlots) slot.gradients.fill(0)
 			}
 			const [t0, t1] = seg
 			const segLen = t1 - t0
@@ -2736,7 +2736,7 @@ export class KernelBackward implements BackwardInterface {
 				0,
 				dRecurOut,
 				0,
-				ssmNormSlot?.slot.grad,
+				ssmNormSlot?.slot.gradients,
 				segLen * values,
 				head,
 				epsilon,
@@ -2780,8 +2780,8 @@ export class KernelBackward implements BackwardInterface {
 				dDecayVal,
 				dBetaRaw,
 				dAlphaRaw,
-				biasSlot?.slot.grad,
-				factorSlot?.slot.grad,
+				biasSlot?.slot.gradients,
+				factorSlot?.slot.gradients,
 				segLen,
 				values,
 				strict,
@@ -2839,7 +2839,7 @@ export class KernelBackward implements BackwardInterface {
 				dPostConv,
 				dsFuture,
 				dPreConv,
-				convSlot?.slot.grad,
+				convSlot?.slot.gradients,
 				segLen,
 				channels,
 				strict,
@@ -2925,7 +2925,7 @@ export class KernelBackward implements BackwardInterface {
 				attnNormOverride === undefined ? block.delta / 4 : 0,
 				dXFromDelta,
 				0,
-				attnNormSlot?.slot.grad,
+				attnNormSlot?.slot.gradients,
 				segLen,
 				dimension,
 				epsilon,
@@ -2964,7 +2964,7 @@ export class KernelBackward implements BackwardInterface {
 			const slot = slots[s]
 			const acc = totals[s]
 			if (slot === undefined || acc === undefined) continue
-			const grad = slot.grad
+			const grad = slot.gradients
 			for (let index = 0; index < grad.length; index += 1) {
 				acc[index] = (acc[index] ?? 0) + (grad[index] ?? 0)
 			}
@@ -2977,7 +2977,7 @@ export class KernelBackward implements BackwardInterface {
 			const slot = slots[s]
 			const acc = totals[s]
 			if (slot === undefined || acc === undefined) continue
-			const grad = slot.grad
+			const grad = slot.gradients
 			for (let index = 0; index < grad.length; index += 1) {
 				grad[index] = Math.fround(acc[index] ?? 0)
 			}

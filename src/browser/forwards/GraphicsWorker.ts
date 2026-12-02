@@ -113,7 +113,7 @@ export class GraphicsWorker {
 				device.pushErrorScope('validation')
 				const pages = Math.max(1, Math.ceil(setup.weights.length / MEMORY_PAGE))
 				const memory = new WebAssembly.Memory({ initial: pages })
-				new Uint8Array(memory.buffer).set(setup.weightBytes, setup.baseOffset)
+				new Uint8Array(memory.buffer).set(setup.bytes, setup.offset)
 				const context: ExecutorContext = {
 					memory,
 					strict: setup.strict,
@@ -419,7 +419,7 @@ export class GraphicsWorker {
 					!isCacheFormat(rawPage['format']) ||
 					typeof rawPage['block'] !== 'number' ||
 					typeof rawPage['stride'] !== 'number' ||
-					typeof rawPage['byteLength'] !== 'number'
+					typeof rawPage['bytes'] !== 'number'
 				) {
 					throw new LearnError('The graphics worker received a malformed batch KV page.', {
 						code: 'ARGUMENT',
@@ -450,14 +450,13 @@ export class GraphicsWorker {
 					format: rawPage['format'],
 					block: rawPage['block'],
 					stride: rawPage['stride'],
-					buffer: new ArrayBuffer(rawPage['byteLength']),
+					buffer: new ArrayBuffer(rawPage['bytes']),
 				}
 				this.#batchPages.set(pageId, fresh)
 				return fresh
 			})
-			const deltaId = rawSpan['deltaId']
-			const rawDelta = rawSpan['delta']
-			if (typeof deltaId !== 'number') {
+			const deltaSpec = rawSpan['delta']
+			if (!isRecord(deltaSpec) || typeof deltaSpec['id'] !== 'number') {
 				return {
 					entries,
 					past,
@@ -466,6 +465,8 @@ export class GraphicsWorker {
 					readout,
 				}
 			}
+			const deltaId = deltaSpec['id']
+			const rawDelta = deltaSpec['state']
 			const existingDelta = this.#batchDeltas.get(deltaId)
 			const delta: DeltaState = existingDelta ?? {
 				past,
@@ -496,7 +497,7 @@ export class GraphicsWorker {
 		})
 		const spanRows = spans.map((span) => countSequenceRows(span.entries))
 		const result = await forward.batch({ spans, check })
-		const kv = spans.map((span, index) =>
+		const pages = spans.map((span, index) =>
 			extractBatchPageRows(span.pages, attnCount, span.past, spanRows[index] ?? 0),
 		)
 		const deltas = spans.map((span) =>
@@ -514,7 +515,7 @@ export class GraphicsWorker {
 				if (!activePageIds.has(pageId)) this.#batchPages.delete(pageId)
 			}
 		}
-		return { logits: result.logits, kv, deltas }
+		return { logits: result.logits, pages, deltas }
 	}
 
 	// Narrows wire-cloned sequence entries into typed `SequenceEntry` values.

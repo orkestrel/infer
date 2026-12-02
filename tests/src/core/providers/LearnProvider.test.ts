@@ -6,6 +6,8 @@ import {
 	Backbone,
 	KernelForward,
 	createBackbone,
+	createBatchScheduler,
+	createDrafter,
 	createLearnProvider,
 	createQwen35Format,
 	createSampler,
@@ -27,12 +29,15 @@ import {
 	buildProviderChatBase,
 	buildTinyBase,
 	buildTinyChatBase,
+	buildTinyDrafterFile,
+	buildTinyHybridBase,
 	buildTinyHybridChatBase,
 	collectGeneration,
 	collectProviderStream,
 	createImageChat,
 	createJPEGChat,
 	createBackboneOptions,
+	createDelayedBackbone,
 	createRecordingBackbone,
 	createRecordingExecutor,
 	createRecordingForward,
@@ -547,18 +552,46 @@ describe('LearnProvider', () => {
 		}
 	})
 
-	it('refuses a think of true under a template option before any forward', async () => {
-		const recording = createRecordingExecutor(new SerialExecutor())
-		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
-			executor: recording.executor,
+	it('passes enableThinking in template mode and splits think tags through ThinkSplitter and createAgent', async () => {
+		const inner = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
 			limit: HYBRID_CHAT_LIMIT,
 		})
-		onTestFinished(() => backbone.destroy())
-		const provider = new LearnProvider({ backbone, template: HYBRID_OPTION_TEMPLATE })
-		await expect(
-			provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: true }),
-		).rejects.toMatchObject({ code: 'ARGUMENT', context: { think: true } })
-		expect(recording.multiplies.count).toBe(0)
+		onTestFinished(() => inner.destroy())
+		const template =
+			'{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}{% if enable_thinking is defined %}[think={{ enable_thinking }}]{% endif %}'
+		const recorded = createRecordingBackbone(inner)
+		const scripted = createScriptedBackbone(
+			recorded.backbone,
+			'<think>plan the reply</think>final answer',
+		)
+		const provider = new LearnProvider({ backbone: scripted, template, think: true })
+		const run = createAgent(provider).stream({ prompt: { content: 'hi' } })
+		const chunks: AgentChunk[] = []
+		for await (const chunk of run.events) chunks.push(chunk)
+		const result = await run.result
+		expect(
+			chunks
+				.filter((chunk) => chunk.category === 'think')
+				.map((chunk) => chunk.content)
+				.join(''),
+		).toBe('plan the reply')
+		expect(
+			chunks
+				.filter((chunk) => chunk.category === 'token')
+				.map((chunk) => chunk.content)
+				.join(''),
+		).toBe('final answer')
+		expect(result).toMatchObject({ content: 'final answer', thinking: 'plan the reply' })
+
+		const direct = new LearnProvider({ backbone: recorded.backbone, template, limit: 1 })
+		await direct.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: true })
+		await direct.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { think: false })
+		await direct.generate(PROVIDER_MESSAGES, SIGNAL)
+		const prompts = recorded.generations.calls.map(([tokens]) => inner.tokenizer.decode(tokens))
+		expect(prompts[0]).toContain('[think=True]')
+		expect(prompts[1]).toContain('[think=False]')
+		expect(prompts[2]).not.toContain('[think=')
 	})
 
 	it('rejects a prompt that fills the backbone limit and a call on a destroyed backbone with their learn errors', async () => {
@@ -1020,6 +1053,153 @@ describe('LearnProvider', () => {
 			})
 			.catch((error: unknown) => error)
 		expect(isLearnError(withThink) && withThink.code).toBe('ARGUMENT')
+		const defaultThink = new LearnProvider({
+			backbone,
+			format: createQwen35Format(),
+			think: true,
+		})
+		const fromDefault = await defaultThink
+			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: { type: 'boolean' } })
+			.catch((error: unknown) => error)
+		expect(isLearnError(fromDefault) && fromDefault.code).toBe('ARGUMENT')
 		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('honors model override, replay policy, and think constructor default with per-call override', async () => {
+		const inner = await createBackbone(new MemorySource(HYBRID_CHAT), {
+			executor: new SerialExecutor(),
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		onTestFinished(() => inner.destroy())
+		const provider = new LearnProvider({
+			backbone: createScriptedBackbone(inner, 'plain answer'),
+			format: createQwen35Format(),
+			model: 'custom-qwen',
+			replay: 'turn',
+			think: false,
+		})
+		expect([provider.model, provider.replay]).toStrictEqual(['custom-qwen', 'turn'])
+		const noThink = await provider.generate(PROVIDER_MESSAGES, SIGNAL)
+		expect(noThink.content).toBe('plain answer')
+		expect(noThink.thinking).toBeUndefined()
+		const overridden = new LearnProvider({
+			backbone: createScriptedBackbone(inner, 'reasoning\n</think>\n\nanswer'),
+			format: createQwen35Format(),
+			think: false,
+		})
+		const withThink = await overridden.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			think: true,
+		})
+		expect(withThink).toMatchObject({ thinking: 'reasoning', content: 'answer' })
+	})
+
+	it('generates through a BatchScheduler backbone for single and concurrent calls', async () => {
+		const options = await createBackboneOptions(CHAT, 64)
+		const forward = new KernelForward(options)
+		const scheduler = createBatchScheduler({
+			forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			limit: 64,
+			slots: 2,
+		})
+		onTestFinished(async () => {
+			await scheduler.destroy()
+			await forward.destroy()
+			await options.executor.destroy()
+		})
+		const provider = createLearnProvider({
+			backbone: scheduler,
+			sampler: { temperature: 0 },
+			limit: 4,
+		})
+		const [first, second] = await Promise.all([
+			provider.generate([{ id: 'a', role: 'user', content: 'hi' }], SIGNAL),
+			provider.generate([{ id: 'b', role: 'user', content: 'hello' }], SIGNAL),
+		])
+		expect(first.usage?.completion).toBe(4)
+		expect(second.usage?.completion).toBe(4)
+		expect(first.truncated).toBe(true)
+	})
+
+	it('forwards shift to backbone generation and truncates over-window prompts when truncate is true', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const truncated = new LearnProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			truncate: true,
+			shift: { keep: 2, discard: 4 },
+			limit: 6,
+		})
+		const result = await truncated.generate(PROVIDER_MESSAGES, SIGNAL)
+		expect(result.usage?.prompt).toBe(15)
+		expect(result.usage?.completion).toBe(6)
+		const tiny = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			limit: 1,
+		})
+		onTestFinished(() => tiny.destroy())
+		await expect(
+			new LearnProvider({ backbone: tiny, truncate: true }).generate(PROVIDER_MESSAGES, SIGNAL),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { rows: 0 } })
+	})
+
+	it('aborts with ProviderAbortError carrying partial content and usage when timeout expires', async () => {
+		const inner = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => inner.destroy())
+		const delayed = createDelayedBackbone(inner, 200)
+		const provider = new LearnProvider({
+			backbone: delayed,
+			sampler: { temperature: 0 },
+			timeout: 120,
+		})
+		const error = await provider
+			.generate(PROVIDER_MESSAGES, SIGNAL)
+			.catch((caught: unknown) => caught)
+		if (!isProviderAbortError(error)) {
+			throw new Error('Expected ProviderAbortError when provider timeout expires.')
+		}
+		expect(error.partial.content.length).toBeGreaterThan(0)
+		expect(error.partial.usage).toStrictEqual({ prompt: 21, completion: 1, total: 22 })
+	})
+
+	it('forwards a drafter to backbone generation and matches the undrafted greedy reply', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyHybridBase()), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: HYBRID_CHAT_LIMIT,
+		})
+		const drafter = await createDrafter(new MemorySource(buildTinyDrafterFile()), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), drafter.destroy()])
+		})
+		const undrafted = await new LearnProvider({
+			backbone,
+			template: HYBRID_OPTION_TEMPLATE,
+			sampler: { temperature: 0 },
+			limit: 4,
+		}).generate(PROVIDER_MESSAGES, SIGNAL)
+		const drafted = await new LearnProvider({
+			backbone,
+			template: HYBRID_OPTION_TEMPLATE,
+			sampler: { temperature: 0 },
+			drafter,
+			limit: 4,
+		}).generate(PROVIDER_MESSAGES, SIGNAL)
+		expect(drafted).toStrictEqual(undrafted)
 	})
 })

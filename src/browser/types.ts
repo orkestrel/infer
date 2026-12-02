@@ -110,7 +110,7 @@ export interface GraphicsBackwardOptions {
  *
  * @example
  * ```ts
- * const setup: GraphicsWorkerSetup = { architecture, limit: 128, strict: true, weights, baseOffset: 0, weightBytes: new Uint8Array(0) }
+ * const setup: GraphicsWorkerSetup = { architecture, limit: 128, strict: true, weights, offset: 0, bytes: new Uint8Array(0) }
  * ```
  */
 export interface GraphicsWorkerSetup {
@@ -123,9 +123,9 @@ export interface GraphicsWorkerSetup {
 	/** Holds the base weight layout offsets in kernel memory. */
 	readonly weights: WeightLayout
 	/** Holds the byte offset where base weights begin in kernel memory. */
-	readonly baseOffset: number
+	readonly offset: number
 	/** Holds the base weight bytes slice transferred to the worker. */
-	readonly weightBytes: Uint8Array<ArrayBuffer>
+	readonly bytes: Uint8Array<ArrayBuffer>
 	/** Holds the WebGPU adapter request options. */
 	readonly request?: GPURequestAdapterOptions
 	/** Holds requested device limits. */
@@ -143,19 +143,19 @@ export interface GraphicsWorkerSetup {
 }
 
 /**
- * Carries one worker-hosted `batch` iteration's transferred logits, packed newly appended attention
- * KV page row bytes, and updated hybrid delta states back to `WorkerForward`.
+ * Carries one worker-hosted `batch` iteration's transferred logits, packed attention KV page row
+ * bytes, and updated hybrid delta states back to `WorkerForward`.
  *
  * @example
  * ```ts
- * const result: GraphicsWorkerBatchResult = { logits: [], kv: [], deltas: [] }
+ * const result: GraphicsWorkerBatchResult = { logits: [], pages: [], deltas: [] }
  * ```
  */
 export interface GraphicsWorkerBatchResult {
 	/** Holds fresh `[vocabulary]` logits for each readout span, in span order. */
 	readonly logits: ReadonlyArray<Float32Array<ArrayBuffer>>
-	/** Holds packed newly appended KV row bytes per span (empty when no attention block exists). */
-	readonly kv: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds packed appended KV row bytes per span (empty when no attention block exists). */
+	readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
 	/** Holds updated delta window and matrix slices per span (`undefined` for non-hybrid spans). */
 	readonly deltas: ReadonlyArray<DeltaState | undefined>
 }
@@ -295,11 +295,10 @@ export type GraphicsWorkerRequest =
 					readonly format: CacheFormat
 					readonly block: number
 					readonly stride: number
-					readonly byteLength: number
+					readonly bytes: number
 					readonly buffer?: ArrayBuffer
 				}>
-				readonly deltaId?: number
-				readonly delta?: DeltaState
+				readonly delta?: { readonly id: number; readonly state?: DeltaState }
 				readonly readout: boolean
 			}>
 	  }
@@ -472,14 +471,14 @@ export interface GraphicsOverlaySlot {
  *
  * @example
  * ```ts
- * const slice: GraphicsLinearSlice = { target: 'ffn_gate', rowStart: 0, rows: 16, offset: 0 }
+ * const slice: GraphicsLinearSlice = { target: 'ffn_gate', start: 0, rows: 16, offset: 0 }
  * ```
  */
 export interface GraphicsLinearSlice {
 	/** Holds the section/adapter target identifier. */
 	readonly target: SectionTarget
 	/** Holds the starting row index in the fused matrix. */
-	readonly rowStart: number
+	readonly start: number
 	/** Holds the row count of this sub-target. */
 	readonly rows: number
 	/** Holds the element offset within each output row. */
@@ -497,139 +496,202 @@ export interface GraphicsLinearSlice {
  */
 export interface GraphicsWorkLayout {
 	/** Holds the total number of single-precision floats in the workspace buffer. */
-	readonly totalFloats: number
+	readonly floats: number
 	/** Holds the token sequence capacity this workspace covers. */
-	readonly totalLen: number
+	readonly sequence: number
 	/** Holds the maximum segment width this workspace covers. */
-	readonly segLen: number
-	/** Holds the readout strip width in vocabulary rows. */
-	readonly readoutStrip: number
-	/** Holds the readout batch size in rows. */
-	readonly readoutBatch: number
-	/** Holds the active attention layer's cached keys offset. */
-	readonly layerK: number
-	/** Holds the active attention layer's cached values offset. */
-	readonly layerV: number
-	/** Holds the active attention layer's key gradients offset. */
-	readonly layerDK: number
-	/** Holds the active attention layer's value gradients offset. */
-	readonly layerDV: number
-	/** Holds the segment input residual offset. */
-	readonly xSeg: number
-	/** Holds the segment normalized input offset. */
-	readonly xNormed: number
-	/** Holds the segment post-mixer residual offset. */
-	readonly xMid: number
-	/** Holds the segment upstream gradient offset. */
-	readonly dOut: number
-	/** Holds the segment post-mixer gradient offset. */
-	readonly dXMid: number
-	/** Holds the segment normalized gradient offset. */
-	readonly dNormed: number
-	/** Holds the segment temporary gradient offset. */
-	readonly dTmp: number
-	/** Holds the RMSNorm reciprocal-RMS scales offset. */
-	readonly normScales: number
-	/** Holds the segment projection output offset. */
-	readonly projected: number
-	/** Holds the segment projection gradient offset. */
-	readonly dProjected: number
-	/** Holds the segment gated buffer offset. */
-	readonly gated: number
-	/** Holds the segment gated gradient offset. */
-	readonly dGated: number
-	/** Holds the segment SwiGLU/gate product offset. */
-	readonly product: number
-	/** Holds the segment SwiGLU/gate product gradient offset. */
-	readonly dProduct: number
-	/** Holds the pre-norm queries offset. */
-	readonly qPreNorm: number
-	/** Holds the post-norm/rotated queries offset. */
-	readonly qRot: number
-	/** Holds the query gradients offset. */
-	readonly dQ: number
-	/** Holds the pre-norm query gradients offset. */
-	readonly dQPre: number
-	/** Holds the pre-norm keys offset. */
-	readonly kPreNorm: number
-	/** Holds the segment key gradients offset. */
-	readonly dKSeg: number
-	/** Holds the pre-norm key gradients offset. */
-	readonly dKPre: number
-	/** Holds the segment values offset. */
-	readonly vSeg: number
-	/** Holds the segment value gradients offset. */
-	readonly dVSeg: number
-	/** Holds the attention output offset. */
-	readonly attended: number
-	/** Holds the attention output gradient offset. */
-	readonly dAttended: number
-	/** Holds the post-attention gate gradient offset. */
-	readonly dGateRaw: number
-	/** Holds the online attention row maxima offset. */
-	readonly statsM: number
-	/** Holds the online attention row denominators offset. */
-	readonly statsL: number
-	/** Holds the DeltaNet convolution window offset. */
-	readonly convWin: number
-	/** Holds the DeltaNet pre-SiLU convolution sum offset. */
-	readonly convSum: number
-	/** Holds the DeltaNet pre-convolution inputs offset. */
-	readonly preConv: number
-	/** Holds the DeltaNet reverse convolution carry offset. */
-	readonly dsFuture: number
-	/** Holds the DeltaNet post-convolution outputs offset. */
-	readonly postConv: number
-	/** Holds the DeltaNet post-convolution gradients offset. */
-	readonly dPostConv: number
-	/** Holds the DeltaNet unit-normalized Q/K offset. */
-	readonly qkUnit: number
-	/** Holds the DeltaNet unit-normalized Q/K gradient offset. */
-	readonly dQkUnit: number
-	/** Holds the DeltaNet sigmoid beta offset. */
-	readonly betaSig: number
-	/** Holds the DeltaNet exponential decay offset. */
-	readonly decayVal: number
-	/** Holds the DeltaNet raw alpha offset. */
-	readonly alphaRaw: number
-	/** Holds the DeltaNet forward recurrence trajectory offset. */
-	readonly trajS: number
-	/** Holds the DeltaNet reverse recurrence state gradient offset. */
-	readonly dState: number
-	/** Holds the DeltaNet recurrence output offset. */
-	readonly recurOut: number
-	/** Holds the DeltaNet recurrence output gradient offset. */
-	readonly dRecurOut: number
-	/** Holds the DeltaNet per-value-head dQ offset. */
-	readonly dqHead: number
-	/** Holds the DeltaNet per-value-head dK offset. */
-	readonly dkHead: number
-	/** Holds the DeltaNet recurrence dV offset. */
-	readonly dvRec: number
-	/** Holds the DeltaNet sigmoid dBeta offset. */
-	readonly dBeta: number
-	/** Holds the DeltaNet exponential dDecay offset. */
-	readonly dDecay: number
-	/** Holds the DeltaNet pre-sigmoid dBeta offset. */
-	readonly dBetaRaw: number
-	/** Holds the DeltaNet pre-softplus dAlpha offset. */
-	readonly dAlphaRaw: number
-	/** Holds the DeltaNet normed output offset. */
-	readonly ssmNormed: number
-	/** Holds the DeltaNet normed output gradient offset. */
-	readonly dSsmNormed: number
-	/** Holds the DeltaNet output gate offset. */
-	readonly zGate: number
-	/** Holds the DeltaNet output gate gradient offset. */
-	readonly dZGate: number
-	/** Holds the readout strip logits offset. */
-	readonly logits: number
-	/** Holds the forward LoRA rank hidden offset. */
-	readonly loraHidden: number
-	/** Holds the backward LoRA rank hidden offset. */
-	readonly loraHiddenBwd: number
-	/** Holds the temporary LoRA projection offset. */
-	readonly loraTmp: number
+	readonly segment: number
 	/** Holds the temporary token ids offset. */
-	readonly tokenSlot: number
+	readonly tokens: number
+	/** Holds readout strip sizing and logits offsets. */
+	readonly readout: {
+		/** Holds the readout strip width in vocabulary rows. */
+		readonly strip: number
+		/** Holds the readout batch size in rows. */
+		readonly batch: number
+		/** Holds the readout strip logits offset. */
+		readonly logits: number
+	}
+	/** Holds active attention layer cached key/value offsets and gradients. */
+	readonly layer: {
+		/** Holds the active attention layer's cached keys offset. */
+		readonly keys: number
+		/** Holds the active attention layer's cached values offset. */
+		readonly values: number
+		/** Holds the active attention layer's key and value gradient offsets. */
+		readonly gradients: {
+			/** Holds the active attention layer's key gradients offset. */
+			readonly keys: number
+			/** Holds the active attention layer's value gradients offset. */
+			readonly values: number
+		}
+	}
+	/** Holds segment residual, norm, projection, gate, and product offsets. */
+	readonly residual: {
+		/** Holds the segment input residual offset. */
+		readonly input: number
+		/** Holds the segment normalized input offset. */
+		readonly normed: number
+		/** Holds the segment post-mixer residual offset. */
+		readonly middle: number
+		/** Holds the RMSNorm reciprocal-RMS scales offset. */
+		readonly scales: number
+		/** Holds the segment projection output offset. */
+		readonly projected: number
+		/** Holds the segment gated buffer offset. */
+		readonly gated: number
+		/** Holds the segment SwiGLU/gate product offset. */
+		readonly product: number
+		/** Holds gradient scratch offsets matching each residual buffer. */
+		readonly gradients: {
+			/** Holds the segment upstream gradient offset. */
+			readonly output: number
+			/** Holds the segment post-mixer gradient offset. */
+			readonly middle: number
+			/** Holds the segment normalized gradient offset. */
+			readonly normed: number
+			/** Holds the segment temporary gradient offset. */
+			readonly scratch: number
+			/** Holds the segment projection gradient offset. */
+			readonly projected: number
+			/** Holds the segment gated gradient offset. */
+			readonly gated: number
+			/** Holds the segment SwiGLU/gate product gradient offset. */
+			readonly product: number
+		}
+	}
+	/** Holds attention query, key, value, gate, and online softmax offsets. */
+	readonly attention: {
+		/** Holds query pre-norm, rotated, and gradient offsets. */
+		readonly queries: {
+			/** Holds the pre-norm queries offset. */
+			readonly raw: number
+			/** Holds the post-norm/rotated queries offset. */
+			readonly rotated: number
+			/** Holds rotated and pre-norm query gradient offsets. */
+			readonly gradients: {
+				/** Holds the pre-norm query gradients offset. */
+				readonly raw: number
+				/** Holds the query gradients offset. */
+				readonly rotated: number
+			}
+		}
+		/** Holds key pre-norm and gradient offsets. */
+		readonly keys: {
+			/** Holds the pre-norm keys offset. */
+			readonly raw: number
+			/** Holds pre-norm and segment key gradient offsets. */
+			readonly gradients: {
+				/** Holds the pre-norm key gradients offset. */
+				readonly raw: number
+				/** Holds the segment key gradients offset. */
+				readonly segment: number
+			}
+		}
+		/** Holds segment value and gradient offsets. */
+		readonly values: {
+			/** Holds the segment values offset. */
+			readonly segment: number
+			/** Holds the segment value gradients offset. */
+			readonly gradient: number
+		}
+		/** Holds the attention output offset. */
+		readonly output: number
+		/** Holds attention output and post-attention gate gradient offsets. */
+		readonly gradients: {
+			/** Holds the attention output gradient offset. */
+			readonly output: number
+			/** Holds the post-attention gate gradient offset. */
+			readonly gate: number
+		}
+		/** Holds the online attention row maxima offset. */
+		readonly maxima: number
+		/** Holds the online attention row denominators offset. */
+		readonly denominators: number
+	}
+	/** Holds DeltaNet convolution, recurrence, gate, and norm offsets. */
+	readonly delta: {
+		/** Holds causal depthwise convolution forward and backward offsets. */
+		readonly convolution: {
+			/** Holds the DeltaNet convolution window offset. */
+			readonly window: number
+			/** Holds the DeltaNet pre-SiLU convolution sum offset. */
+			readonly sum: number
+			/** Holds the DeltaNet pre-convolution inputs offset. */
+			readonly input: number
+			/** Holds the DeltaNet reverse convolution carry offset. */
+			readonly carry: number
+			/** Holds the DeltaNet post-convolution outputs offset. */
+			readonly output: number
+			/** Holds the DeltaNet post-convolution gradients offset. */
+			readonly gradient: number
+		}
+		/** Holds unit-normalized query/key forward and gradient offsets. */
+		readonly unit: {
+			/** Holds the DeltaNet unit-normalized Q/K offset. */
+			readonly values: number
+			/** Holds the DeltaNet unit-normalized Q/K gradient offset. */
+			readonly gradient: number
+		}
+		/** Holds beta, decay, alpha, and output gate offsets. */
+		readonly gates: {
+			/** Holds the DeltaNet sigmoid beta offset. */
+			readonly beta: number
+			/** Holds the DeltaNet exponential decay offset. */
+			readonly decay: number
+			/** Holds the DeltaNet raw alpha offset. */
+			readonly alpha: number
+			/** Holds the DeltaNet output gate offset. */
+			readonly output: number
+			/** Holds gate gradient offsets. */
+			readonly gradients: {
+				/** Holds the DeltaNet sigmoid dBeta offset. */
+				readonly beta: number
+				/** Holds the DeltaNet exponential dDecay offset. */
+				readonly decay: number
+				/** Holds the DeltaNet pre-sigmoid dBeta offset. */
+				readonly raw: number
+				/** Holds the DeltaNet pre-softplus dAlpha offset. */
+				readonly alpha: number
+				/** Holds the DeltaNet output gate gradient offset. */
+				readonly output: number
+			}
+		}
+		/** Holds recurrence trajectory, state, output, and gradient offsets. */
+		readonly recurrence: {
+			/** Holds the DeltaNet forward recurrence trajectory offset. */
+			readonly trajectory: number
+			/** Holds the DeltaNet reverse recurrence state gradient offset. */
+			readonly state: number
+			/** Holds the DeltaNet recurrence output offset. */
+			readonly output: number
+			/** Holds recurrence output, query, key, and value gradient offsets. */
+			readonly gradients: {
+				/** Holds the DeltaNet recurrence output gradient offset. */
+				readonly output: number
+				/** Holds the DeltaNet per-value-head dQ offset. */
+				readonly queries: number
+				/** Holds the DeltaNet per-value-head dK offset. */
+				readonly keys: number
+				/** Holds the DeltaNet recurrence dV offset. */
+				readonly values: number
+			}
+		}
+		/** Holds DeltaNet normed output and gradient offsets. */
+		readonly normed: {
+			/** Holds the DeltaNet normed output offset. */
+			readonly output: number
+			/** Holds the DeltaNet normed output gradient offset. */
+			readonly gradient: number
+		}
+	}
+	/** Holds LoRA adapter forward/backward rank hidden and scratch offsets. */
+	readonly adapter: {
+		/** Holds the forward LoRA rank hidden offset. */
+		readonly forward: number
+		/** Holds the backward LoRA rank hidden offset. */
+		readonly backward: number
+		/** Holds the temporary LoRA projection offset. */
+		readonly scratch: number
+	}
 }

@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { isRecord, isString } from '@orkestrel/contract'
 import { requireValue } from '@orkestrel/test'
+import { terminateChild } from '@orkestrel/test/server'
 import {
 	ChatTemplate,
 	GGUF_KEYS,
@@ -100,21 +101,7 @@ async function startLlamaServer(executable: string, modelPath: string): Promise<
 			if (response.ok) {
 				return {
 					url,
-					stop: async () => {
-						if (child.exitCode === null && child.signalCode === null) {
-							child.kill()
-							await new Promise<void>((resolve) => {
-								const timer = setTimeout(() => {
-									if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
-									resolve()
-								}, 3000)
-								child.once('exit', () => {
-									clearTimeout(timer)
-									resolve()
-								})
-							})
-						}
-					},
+					stop: () => terminateChild(child),
 				}
 			}
 		} catch {
@@ -122,7 +109,7 @@ async function startLlamaServer(executable: string, modelPath: string): Promise<
 		}
 		await new Promise<void>((resolve) => setTimeout(resolve, 100))
 	}
-	child.kill('SIGKILL')
+	await terminateChild(child)
 	throw new Error(`Timed out waiting for llama-server /health:\n${logs.join('')}`)
 }
 

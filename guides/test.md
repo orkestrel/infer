@@ -48,7 +48,7 @@ production code. Source: [`src/core`](../src/core), [`src/browser`](../src/brows
 [`src/server`](../src/server).
 
 This package runtime-depends on `@orkestrel/contract` for the outcome type `retryUntil` reads
-internally and for the guards every environment narrows with. Nothing from it is re-exported, and no
+internally and for the guards every environment narrows with, and on `@orkestrel/markdown` for parsing Markdown decision matrix tables internally. Nothing from either is re-exported, and no
 exported type here names a type from another `@orkestrel` package. A
 dependency on `@orkestrel/emitter` would install a second copy of it beside the one a consumer
 already pins, and the compiler reads two copies as two distinct types. A foreign type in a
@@ -116,27 +116,57 @@ Imported from `@orkestrel/test`.
 
 #### Types
 
-| Name                       | Kind      | Signature                                                                                                                                                                                                                                                                                                                     | Summary                                                                                                                                        |
-| -------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `WaitOptions`              | interface | `{ budget?, interval?, signal? }`                                                                                                                                                                                                                                                                                             | Configures a bounded asynchronous wait with an elapsed-time limit, a delay between readings, and an abort signal.                              |
-| `RetryOptions`             | interface | `{ attempts? }`                                                                                                                                                                                                                                                                                                               | Configures a bounded retry, adding an optional producer-call limit to a bounded wait's bounds.                                                 |
-| `TextWaitOptions`          | interface | `{ exact?, absent? }`                                                                                                                                                                                                                                                                                                         | Configures a bounded wait over a reading of text.                                                                                              |
-| `EventSubscriber`          | type      | `(listener: (...args: TArgs) => void) => (() => void) \| void`                                                                                                                                                                                                                                                                | Subscribes a listener to one event source.                                                                                                     |
-| `RetryObservation`         | interface | `{ last, cause }`                                                                                                                                                                                                                                                                                                             | Holds the latest produced text and producer refusal across a retry history.                                                                    |
-| `RecorderInterface`        | interface | `{ calls, count, handler, clear() }`                                                                                                                                                                                                                                                                                          | Records every call made to its handler.                                                                                                        |
-| `EventSourceInterface`     | interface | `{ on() }`                                                                                                                                                                                                                                                                                                                    | Subscribes handlers to a typed event source.                                                                                                   |
-| `RecorderMap`              | type      | `{ readonly [K in TName]: RecorderInterface<TMap[K]>; }`                                                                                                                                                                                                                                                                      | Maps event names to recorders for their delivered argument tuples.                                                                             |
-| `SignalInterface`          | interface | `{ controller, signal, count }`                                                                                                                                                                                                                                                                                               | Holds a real abort signal and controller instrumented with its live abort-listener tally.                                                      |
-| `SignalRegistration`       | type      | `readonly [ listener: EventListener \| EventListenerObject, installed: EventListener \| EventListenerObject, capture: boolean, cleanup: AbortController \| undefined ]`                                                                                                                                                       | Represents one abort listener an instrumented signal installed, as its tally holds it.                                                         |
-| `ResourceFactoryInterface` | interface | `{ created, destroyed, create(), destroy() }`                                                                                                                                                                                                                                                                                 | Represents a numbered resource factory with records of every creation and destruction.                                                         |
-| `TeardownInterface`        | interface | `{ count, add(), destroy() }`                                                                                                                                                                                                                                                                                                 | Represents the cleanup a test adds as it goes and runs once, newest first, when it is done.                                                    |
-| `TeardownHandler`          | type      | `() => void \| Promise<void>`                                                                                                                                                                                                                                                                                                 | Represents the work one teardown entry performs when the list is destroyed.                                                                    |
-| `JSONSafe`                 | type      | `unknown extends T ? T : T extends string \| number \| boolean \| null ? T : T extends ReadonlyArray<infer E> ? ReadonlyArray<JSONSafe<E>> : T extends (...args: never[]) => unknown ? never : T extends object ? object extends T ? never : { readonly [K in keyof T]: K extends symbol ? never : JSONSafe<T[K]>; } : never` | Represents the JSON-safe projection of a type: every member JSON preserves, mapped to itself, and every member it does not, mapped to `never`. |
-| `HeadersSource`            | type      | `NonNullable<ConstructorParameters<typeof Headers>[0]>`                                                                                                                                                                                                                                                                       | Covers any value the host `Headers` constructor accepts.                                                                                       |
-| `JourneyVariant`           | interface | `{ name, width, height }`                                                                                                                                                                                                                                                                                                     | Represents one theme-and-viewport pair in the form a project configuration can serialize.                                                      |
-| `StatechartStatus`         | type      | `'pending' \| 'idle' \| 'running' \| 'passed' \| 'failed'`                                                                                                                                                                                                                                                                    | Names the run state a statechart harness publishes through its status attribute.                                                               |
-| `StateTransition`          | interface | `{ name, from, event, to }`                                                                                                                                                                                                                                                                                                   | Represents one row of a statechart table: the entity's state before an event, the event, and the state that event must leave it in.            |
-| `StateScenario`            | interface | `{ transition, arrange(), act(), assert() }`                                                                                                                                                                                                                                                                                  | Drives one `StateTransition` through the three phases that prove it.                                                                           |
+| Name                       | Kind      | Signature                                                                                                                                                                                                                                                                                                                     | Summary                                                                                                                                                         |
+| -------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WaitOptions`              | interface | `{ budget?, interval?, signal? }`                                                                                                                                                                                                                                                                                             | Configures a bounded asynchronous wait with an elapsed-time limit, a delay between readings, and an abort signal.                                               |
+| `RetryOptions`             | interface | `{ attempts? }`                                                                                                                                                                                                                                                                                                               | Configures a bounded retry, adding an optional producer-call limit to a bounded wait's bounds.                                                                  |
+| `TextWaitOptions`          | interface | `{ exact?, absent? }`                                                                                                                                                                                                                                                                                                         | Configures a bounded wait over a reading of text.                                                                                                               |
+| `EventSubscriber`          | type      | `(listener: (...args: TArgs) => void) => (() => void) \| void`                                                                                                                                                                                                                                                                | Subscribes a listener to one event source.                                                                                                                      |
+| `RetryObservation`         | interface | `{ last, cause }`                                                                                                                                                                                                                                                                                                             | Holds the last produced text and producer refusal across a retry history.                                                                                       |
+| `RecorderInterface`        | interface | `{ calls, count, handler, clear() }`                                                                                                                                                                                                                                                                                          | Records every call made to its handler.                                                                                                                         |
+| `EventSourceInterface`     | interface | `{ on() }`                                                                                                                                                                                                                                                                                                                    | Subscribes handlers to a typed event source.                                                                                                                    |
+| `RecorderMap`              | type      | `{ readonly [K in TName]: RecorderInterface<TMap[K]>; }`                                                                                                                                                                                                                                                                      | Maps event names to recorders for their delivered argument tuples.                                                                                              |
+| `SignalInterface`          | interface | `{ controller, signal, count }`                                                                                                                                                                                                                                                                                               | Holds a real abort signal and controller instrumented with its live abort-listener tally.                                                                       |
+| `SignalRegistration`       | type      | `readonly [ listener: EventListener \| EventListenerObject, installed: EventListener \| EventListenerObject, capture: boolean, cleanup: AbortController \| undefined ]`                                                                                                                                                       | Represents one abort listener an instrumented signal installed, as its tally holds it.                                                                          |
+| `ResourceFactoryInterface` | interface | `{ created, destroyed, create(), destroy() }`                                                                                                                                                                                                                                                                                 | Represents a numbered resource factory with records of every creation and destruction.                                                                          |
+| `TeardownInterface`        | interface | `{ count, add(), destroy() }`                                                                                                                                                                                                                                                                                                 | Represents the cleanup a test adds as it goes and runs once, newest first, when it is done.                                                                     |
+| `TeardownHandler`          | type      | `() => void \| Promise<void>`                                                                                                                                                                                                                                                                                                 | Represents the work one teardown entry performs when the list is destroyed.                                                                                     |
+| `JSONSafe`                 | type      | `unknown extends T ? T : T extends string \| number \| boolean \| null ? T : T extends ReadonlyArray<infer E> ? ReadonlyArray<JSONSafe<E>> : T extends (...args: never[]) => unknown ? never : T extends object ? object extends T ? never : { readonly [K in keyof T]: K extends symbol ? never : JSONSafe<T[K]>; } : never` | Represents the JSON-safe projection of a type: every member JSON preserves, mapped to itself, and every member it does not, mapped to `never`.                  |
+| `HeadersSource`            | type      | `NonNullable<ConstructorParameters<typeof Headers>[0]>`                                                                                                                                                                                                                                                                       | Covers any value the host `Headers` constructor accepts.                                                                                                        |
+| `JourneyVariant`           | interface | `{ name, width, height }`                                                                                                                                                                                                                                                                                                     | Represents one theme-and-viewport pair in the form a project configuration can serialize.                                                                       |
+| `StatechartStatus`         | type      | `'pending' \| 'idle' \| 'running' \| 'passed' \| 'failed'`                                                                                                                                                                                                                                                                    | Names the run state a statechart harness publishes through its status attribute.                                                                                |
+| `StateTransition`          | interface | `{ name, from, event, to }`                                                                                                                                                                                                                                                                                                   | Represents one row of a statechart table: the entity's state before an event, the event, and the state that event must leave it in.                             |
+| `StateScenario`            | interface | `{ transition, arrange(), act(), assert() }`                                                                                                                                                                                                                                                                                  | Drives one `StateTransition` through the three phases that prove it.                                                                                            |
+| `MatrixValue`              | type      | `string \| number \| boolean`                                                                                                                                                                                                                                                                                                 | Represents one scalar value a matrix cell or subject field holds.                                                                                               |
+| `MatrixComparison`         | type      | `'equals' \| 'not' \| 'any' \| 'none' \| 'above' \| 'below' \| 'from' \| 'to' \| 'between' \| 'outside'`                                                                                                                                                                                                                      | Names the comparison a `MatrixCheck` applies between a subject field and its expected value.                                                                    |
+| `MatrixCheck`              | interface | `{ field, comparison, value }`                                                                                                                                                                                                                                                                                                | Configures one condition check read from a matrix cell.                                                                                                         |
+| `MatrixOutcome`            | interface | `{ key, value }`                                                                                                                                                                                                                                                                                                              | Represents one concluded outcome key-value pair on a matrix row.                                                                                                |
+| `MatrixPart`               | type      | `'condition' \| 'outcome'`                                                                                                                                                                                                                                                                                                    | Names whether a declared matrix column is read as a condition or concluded as an outcome.                                                                       |
+| `MatrixAxis`               | interface | `{ column, part, source }`                                                                                                                                                                                                                                                                                                    | Describes one column declared under a matrix's axes table.                                                                                                      |
+| `MatrixState`              | type      | `'holds' \| 'owed' \| 'out'`                                                                                                                                                                                                                                                                                                  | Names the implementation state of a matrix row.                                                                                                                 |
+| `MatrixTime`               | type      | `'ruled' \| 'today'`                                                                                                                                                                                                                                                                                                          | Selects whether matrix evaluation reads ruled target outcomes or current behavior.                                                                              |
+| `MatrixRow`                | interface | `{ id, checks, outcomes, why, state, unit?, today?, effect?, scope?, message?, section? }`                                                                                                                                                                                                                                    | Describes one parsed rule row of a Markdown decision matrix.                                                                                                    |
+| `MatrixRule`               | type      | `'axis' \| 'cell' \| 'column' \| 'condition' \| 'conflict' \| 'id' \| 'outcome' \| 'question' \| 'reading' \| 'state' \| 'today' \| 'transition'`                                                                                                                                                                             | Names the structural or behavioral rule flagged by a `MatrixFinding`.                                                                                           |
+| `MatrixFinding`            | interface | `{ id, rule, detail }`                                                                                                                                                                                                                                                                                                        | Describes one structural fault or behavioral mismatch reported for a matrix.                                                                                    |
+| `Matrix`                   | interface | `{ scope, question, reading, axes, rows, findings }`                                                                                                                                                                                                                                                                          | Represents a read Markdown matrix file alongside its structural parse findings.                                                                                 |
+| `MatrixSubject`            | type      | `Readonly<Record<string, MatrixValue>>`                                                                                                                                                                                                                                                                                       | Represents the flat subject evaluated against a matrix.                                                                                                         |
+| `MatrixVerdict`            | type      | `'met' \| 'unmet' \| 'unread'`                                                                                                                                                                                                                                                                                                | Names the three-valued evaluation result of checking one condition or row against a subject.                                                                    |
+| `MatrixCase`               | interface | `{ label?, subject, observed }`                                                                                                                                                                                                                                                                                               | Pairs a subject with what the real implementation was observed to produce for it.                                                                               |
+| `MatrixOwed`               | interface | `{ unit, ids }`                                                                                                                                                                                                                                                                                                               | Groups matrix row identifiers still owed under one unit name.                                                                                                   |
+| `MatrixAtom`               | interface | `{ form, check }`                                                                                                                                                                                                                                                                                                             | Represents an atomic predicate expression in the structural reasoner definition bridge.                                                                         |
+| `MatrixCompound`           | interface | `{ form, operator, operands }`                                                                                                                                                                                                                                                                                                | Represents a conjunction of conclusion atoms in the structural reasoner definition bridge.                                                                      |
+| `MatrixExpression`         | type      | `MatrixAtom \| MatrixCompound`                                                                                                                                                                                                                                                                                                | Represents a rule expression node in the structural reasoner definition bridge.                                                                                 |
+| `MatrixDefinitionRule`     | interface | `{ id, name, description, premises, conclusion }`                                                                                                                                                                                                                                                                             | Represents one compiled rule in a `MatrixDefinition`.                                                                                                           |
+| `MatrixDefinition`         | interface | `{ reasoning, id, name, strategy, rules }`                                                                                                                                                                                                                                                                                    | Represents a pure structural logical definition derived from a `Matrix`, compatible with logical reasoning engines without taking a runtime package dependency. |
+| `MatrixReasonValidation`   | interface | `{ valid, errors }`                                                                                                                                                                                                                                                                                                           | Summarizes structural validation returned by a `MatrixReasonEngine`.                                                                                            |
+| `MatrixReasonRuleResult`   | interface | `{ id, state }`                                                                                                                                                                                                                                                                                                               | Summarizes one rule's evaluated state returned by a `MatrixReasonEngine`.                                                                                       |
+| `MatrixReasonResult`       | interface | `{ reasoning, rules? }`                                                                                                                                                                                                                                                                                                       | Summarizes one subject evaluation returned by a `MatrixReasonEngine`.                                                                                           |
+| `MatrixReasonEngine`       | interface | `{ validate(), reason() }`                                                                                                                                                                                                                                                                                                    | Abstracts the minimal structural logical-reasoning interface verified against external engines in matrix parity proofs.                                         |
+| `MatrixTraceRow`           | interface | `{ id, section?, why, outcomes }`                                                                                                                                                                                                                                                                                             | Summarizes one matched rule row captured by `traceMatrix`.                                                                                                      |
+| `MatrixTraceUnread`        | interface | `{ id, fields }`                                                                                                                                                                                                                                                                                                              | Records a row whose evaluation was blocked by missing or incompatible subject fields.                                                                           |
+| `MatrixTraceConflict`      | interface | `{ key, entries }`                                                                                                                                                                                                                                                                                                            | Records multiple distinct active outcome values concluded for one outcome key.                                                                                  |
+| `MatrixTrace`              | interface | `{ subject, time, matched, unread, outcomes, conflicts }`                                                                                                                                                                                                                                                                     | Captures the full rule trace, unread blockers, outcomes, and conflicts for one subject.                                                                         |
+| `MatrixTransitionOptions`  | interface | `{ states, events, initial, terminal?, from?, event?, to?, guards?, time? }`                                                                                                                                                                                                                                                  | Configures formal state-transition model checks performed by `scanMatrixTransitions`.                                                                           |
 
 Each interface's call-signature members are listed under [Methods](#methods). `Result`, `Success`,
 and `Failure` come from `@orkestrel/contract` (mirrored at [`contract.md`](contract.md)) and are not
@@ -144,19 +174,29 @@ re-exported; `retryUntil` reads `Result` internally.
 
 The chooser wire contract is shared by the browser journey and its server command.
 
-| Name             | Kind      | Signature                | Summary                                                                               |
-| ---------------- | --------- | ------------------------ | ------------------------------------------------------------------------------------- |
-| `FixtureFile`    | interface | `{ name, mime, bytes }`  | Represents one fixture file as a name, media type, and immutable bytes.               |
-| `ChoiceOptions`  | interface | `{ keyboard?, budget? }` | Configures native file-picker activation and its bounded provider wait.               |
-| `ChooserRequest` | interface | `{ selector, files }`    | Carries a resolved file-input selector and fixture selection to the browser provider. |
+| Name                   | Kind      | Signature                | Summary                                                                               |
+| ---------------------- | --------- | ------------------------ | ------------------------------------------------------------------------------------- |
+| `FixtureFile`          | interface | `{ name, mime, bytes }`  | Represents one fixture file as a name, media type, and immutable bytes.               |
+| `ChoiceOptions`        | interface | `{ keyboard?, budget? }` | Configures native file-picker activation and its bounded provider wait.               |
+| `ChooserRequest`       | interface | `{ selector, files }`    | Carries a resolved file-input selector and fixture selection to the browser provider. |
+| `ChunkParserInterface` | interface | `{ parse() }`            | Parses incremental text chunks into zero or more decoded records.                     |
 
 #### Constants
 
-| Name                    | Kind  | Signature                                                                                                                                                                                                                                                     | Summary                                                                                  |
-| ----------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `TIMER_LEAD`            | const | `2`                                                                                                                                                                                                                                                           | Bounds how far a real timer can end short of its duration, in whole milliseconds.        |
-| `STATECHART_ATTRIBUTES` | const | `Readonly<{ status: "data-statechart-status"; passed: "data-statechart-passed"; failed: "data-statechart-failed"; total: "data-statechart-total"; scenario: "data-statechart-scenario"; result: "data-statechart-result"; state: "data-statechart-state"; }>` | Names the attributes a statechart harness publishes, keyed by the fact each one carries. |
-| `STATECHART_STATUSES`   | const | `readonly ["pending", "idle", "running", "passed", "failed"]`                                                                                                                                                                                                 | Lists every value a statechart harness reports through its `status` attribute.           |
+| Name                    | Kind  | Signature                                                                                                                                                                                                                                                     | Summary                                                                                    |
+| ----------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `TIMER_LEAD`            | const | `2`                                                                                                                                                                                                                                                           | Bounds how far a real timer can end short of its duration, in whole milliseconds.          |
+| `STATECHART_ATTRIBUTES` | const | `Readonly<{ status: "data-statechart-status"; passed: "data-statechart-passed"; failed: "data-statechart-failed"; total: "data-statechart-total"; scenario: "data-statechart-scenario"; result: "data-statechart-result"; state: "data-statechart-state"; }>` | Names the attributes a statechart harness publishes, keyed by the fact each one carries.   |
+| `STATECHART_STATUSES`   | const | `readonly ["pending", "idle", "running", "passed", "failed"]`                                                                                                                                                                                                 | Lists every value a statechart harness reports through its `status` attribute.             |
+| `MATRIX_READING`        | const | `"Reading"`                                                                                                                                                                                                                                                   | Names the required Markdown section heading explaining how matrix cells are read.          |
+| `MATRIX_AXES`           | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists the exact header cells identifying a matrix's axis declaration table.                |
+| `MATRIX_PARTS`          | const | `readonly MatrixPart[]`                                                                                                                                                                                                                                       | Lists the admitted `part` values for declared matrix axes.                                 |
+| `MATRIX_STATES`         | const | `readonly MatrixState[]`                                                                                                                                                                                                                                      | Lists the admitted `state` values for matrix rule rows.                                    |
+| `MATRIX_FIXED`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists fixed metadata column headers permitted on every rule table alongside declared axes. |
+| `MATRIX_EFFECTS`        | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists admitted qualification effects when a matrix row sets `effect`.                      |
+| `MATRIX_WORDS`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists leading operator keywords forbidden as unquoted scalar cell values.                  |
+| `MATRIX_SIGNS`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists syntax delimiters forbidden inside unquoted scalar cell values.                      |
+| `MATRIX_BOUNDS`         | const | `Readonly<Record<string, MatrixComparison>>`                                                                                                                                                                                                                  | Maps numeric boundary prefix operators in cells to `MatrixComparison` operators.           |
 
 A harness renders the attributes and a gate outside the page polls them, so the names are the whole
 contract between the two. `status`, `passed`, `failed`, and `total` belong on the harness root,
@@ -187,33 +227,77 @@ instead of propagating.
 
 #### Helpers
 
-| Name                     | Kind     | Signature                                                                                                                                                                                                                                   | Summary                                                                                                                                     |
-| ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `waitForCondition`       | function | `(description: string, condition: () => boolean \| Promise<boolean>, options?: WaitOptions) => Promise<void>`                                                                                                                               | Waits until a condition holds within an elapsed-time budget.                                                                                |
-| `retryUntil`             | function | `<T>(description: string, produce: () => T \| Promise<T>, satisfied: (value: T) => boolean, options?: RetryOptions) => Promise<T>`                                                                                                          | Repeats a producer until one produced value satisfies a predicate.                                                                          |
-| `waitForEvent`           | function | `<TArgs extends readonly unknown[]>(subscribe: EventSubscriber<TArgs>, description: string, options?: WaitOptions) => Promise<TArgs>`                                                                                                       | Waits for the first delivery from an event subscription.                                                                                    |
-| `waitForText`            | function | `(description: string, read: () => string, text: string, options?: TextWaitOptions) => Promise<string>`                                                                                                                                     | Waits until a reading of text carries an expected sentence.                                                                                 |
-| `checkBounds`            | function | `(subject: string, budget: number, interval: number) => void`                                                                                                                                                                               | Checks the resolved bounds one bounded wait runs under.                                                                                     |
-| `captureProduction`      | function | `<T>(produce: () => T \| Promise<T>) => Promise<Readonly<PromiseSettledResult<T>>>`                                                                                                                                                         | Captures a synchronous or asynchronous producer's value or exact refusal.                                                                   |
-| `renderRetryValue`       | function | `(value: unknown) => string`                                                                                                                                                                                                                | Renders a retry value as JSON, plain text, or an unreadable-value marker.                                                                   |
-| `buildRetryExhausted`    | function | `(description: string, budget: number, elapsed: number, last: string \| undefined, cause: unknown) => Error`                                                                                                                                | Builds the error `retryUntil` raises when its elapsed-time budget runs out.                                                                 |
-| `buildRefusal`           | function | `(name: string, cause: unknown) => Error`                                                                                                                                                                                                   | Builds the error a refused fixture build raises, named for the row it was building for.                                                     |
-| `dropRegistration`       | function | `(registrations: SignalRegistration[], installed: EventListener \| EventListenerObject) => SignalRegistration \| undefined`                                                                                                                 | Drops the registration an instrumented signal installed for one listener.                                                                   |
-| `decodeJSONLines`        | function | `(text: string) => readonly unknown[]`                                                                                                                                                                                                      | Decodes newline-delimited JSON values.                                                                                                      |
-| `collectSelectorClasses` | function | `(selector: string) => readonly string[]`                                                                                                                                                                                                   | Collects the class names one selector text names, decoded and without repeats.                                                              |
-| `waitForDelay`           | function | `(ms?: number) => Promise<void>`                                                                                                                                                                                                            | Waits for a host timer to elapse.                                                                                                           |
-| `waitForAbort`           | function | `(signal: AbortSignal) => Promise<void>`                                                                                                                                                                                                    | Waits until an abort signal is aborted.                                                                                                     |
-| `captureError`           | function | `(thunk: () => unknown) => unknown`                                                                                                                                                                                                         | Captures the value thrown by a thunk.                                                                                                       |
-| `requireValue`           | function | `<T>(value: T \| null \| undefined, message?: string) => T`                                                                                                                                                                                 | Narrows a value away from `null` and `undefined`, throwing when it is absent.                                                               |
-| `collect`                | function | `<T>(source: AsyncIterable<T>) => Promise<readonly T[]>`                                                                                                                                                                                    | Collects every value from an async iterable.                                                                                                |
-| `collectStream`          | function | `<T>(stream: ReadableStream<T>) => Promise<readonly T[]>`                                                                                                                                                                                   | Collects every value from a readable stream.                                                                                                |
-| `roundTripJSON`          | function | `<T>(value: T & JSONSafe<T>) => T`                                                                                                                                                                                                          | Copies a JSON value through serialization and parsing.                                                                                      |
-| `invokeUnchecked`        | function | `<T>(target: unknown, method: unknown, args: readonly unknown[]) => T`                                                                                                                                                                      | Invokes an unknown method through an explicit unchecked result contract.                                                                    |
-| `readProperty`           | function | `<T>(target: unknown, key: PropertyKey) => T`                                                                                                                                                                                               | Reads a property from an unknown object or function.                                                                                        |
-| `flattenHeaders`         | function | `(init: HeadersSource) => Readonly<Record<string, string>>`                                                                                                                                                                                 | Normalizes headers into a frozen plain record.                                                                                              |
-| `resolveRoot`            | function | `(meta: ImportMeta) => URL`                                                                                                                                                                                                                 | Resolves the parent directory of a calling module, which is the workspace root when called from the conventional `tests/setup.ts` location. |
-| `executeScenario`        | function | `<TState extends string, TEvent extends string, TContext>(scenario: StateScenario<TState, TEvent, TContext>, context: TContext) => Promise<void>`                                                                                           | Drives one statechart scenario through its arrange, act, and assert phases.                                                                 |
-| `executeScenarios`       | function | `<TState extends string, TEvent extends string, TContext>(scenarios: ReadonlyArray<StateScenario<TState, TEvent, TContext>>, build: (scenario: StateScenario<TState, TEvent, TContext>) => TContext \| Promise<TContext>) => Promise<void>` | Drives a statechart table row by row, each row against a context of its own.                                                                |
+| Name                     | Kind     | Signature                                                                                                                                                                                                                                   | Summary                                                                                                                                                                                         |
+| ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `waitForCondition`       | function | `(description: string, condition: () => boolean \| Promise<boolean>, options?: WaitOptions) => Promise<void>`                                                                                                                               | Waits until a condition holds within an elapsed-time budget.                                                                                                                                    |
+| `retryUntil`             | function | `<T>(description: string, produce: () => T \| Promise<T>, satisfied: (value: T) => boolean, options?: RetryOptions) => Promise<T>`                                                                                                          | Repeats a producer until one produced value satisfies a predicate.                                                                                                                              |
+| `waitForEvent`           | function | `<TArgs extends readonly unknown[]>(subscribe: EventSubscriber<TArgs>, description: string, options?: WaitOptions) => Promise<TArgs>`                                                                                                       | Waits for the first delivery from an event subscription.                                                                                                                                        |
+| `waitForText`            | function | `(description: string, read: () => string, text: string, options?: TextWaitOptions) => Promise<string>`                                                                                                                                     | Waits until a reading of text carries an expected sentence.                                                                                                                                     |
+| `checkBounds`            | function | `(subject: string, budget: number, interval: number) => void`                                                                                                                                                                               | Checks the resolved bounds one bounded wait runs under.                                                                                                                                         |
+| `captureProduction`      | function | `<T>(produce: () => T \| Promise<T>) => Promise<Readonly<PromiseSettledResult<T>>>`                                                                                                                                                         | Captures a synchronous or asynchronous producer's value or exact refusal.                                                                                                                       |
+| `renderRetryValue`       | function | `(value: unknown) => string`                                                                                                                                                                                                                | Renders a retry value as JSON, plain text, or an unreadable-value marker.                                                                                                                       |
+| `buildRetryExhausted`    | function | `(description: string, budget: number, elapsed: number, last: string \| undefined, cause: unknown) => Error`                                                                                                                                | Builds the error `retryUntil` raises when its elapsed-time budget runs out.                                                                                                                     |
+| `buildRefusal`           | function | `(name: string, cause: unknown) => Error`                                                                                                                                                                                                   | Builds the error a refused fixture build raises, named for the row it was building for.                                                                                                         |
+| `dropRegistration`       | function | `(registrations: SignalRegistration[], installed: EventListener \| EventListenerObject) => SignalRegistration \| undefined`                                                                                                                 | Drops the registration an instrumented signal installed for one listener.                                                                                                                       |
+| `decodeJSONLines`        | function | `(text: string) => readonly unknown[]`                                                                                                                                                                                                      | Decodes newline-delimited JSON values.                                                                                                                                                          |
+| `collectSelectorClasses` | function | `(selector: string) => readonly string[]`                                                                                                                                                                                                   | Collects the class names one selector text names, decoded and without repeats.                                                                                                                  |
+| `waitForDelay`           | function | `(ms?: number) => Promise<void>`                                                                                                                                                                                                            | Waits for a host timer to elapse.                                                                                                                                                               |
+| `waitForAbort`           | function | `(signal: AbortSignal) => Promise<void>`                                                                                                                                                                                                    | Waits until an abort signal is aborted.                                                                                                                                                         |
+| `captureError`           | function | `(thunk: () => unknown) => unknown`                                                                                                                                                                                                         | Captures the value thrown by a thunk.                                                                                                                                                           |
+| `requireValue`           | function | `<T>(value: T \| null \| undefined, message?: string) => T`                                                                                                                                                                                 | Narrows a value away from `null` and `undefined`, throwing when it is absent.                                                                                                                   |
+| `collect`                | function | `<T>(source: AsyncIterable<T>) => Promise<readonly T[]>`                                                                                                                                                                                    | Collects every value from an async iterable.                                                                                                                                                    |
+| `collectStream`          | function | `<T>(stream: ReadableStream<T>) => Promise<readonly T[]>`                                                                                                                                                                                   | Collects every value from a readable stream.                                                                                                                                                    |
+| `roundTripJSON`          | function | `<T>(value: T & JSONSafe<T>) => T`                                                                                                                                                                                                          | Copies a JSON value through serialization and parsing.                                                                                                                                          |
+| `invokeUnchecked`        | function | `<T>(target: unknown, method: unknown, args: readonly unknown[]) => T`                                                                                                                                                                      | Invokes an unknown method through an explicit unchecked result contract.                                                                                                                        |
+| `readProperty`           | function | `<T>(target: unknown, key: PropertyKey) => T`                                                                                                                                                                                               | Reads a property from an unknown object or function.                                                                                                                                            |
+| `flattenHeaders`         | function | `(init: HeadersSource) => Readonly<Record<string, string>>`                                                                                                                                                                                 | Normalizes headers into a frozen plain record.                                                                                                                                                  |
+| `resolveRoot`            | function | `(meta: ImportMeta) => URL`                                                                                                                                                                                                                 | Resolves the parent directory of a calling module, which is the workspace root when called from the conventional `tests/setup.ts` location.                                                     |
+| `executeScenario`        | function | `<TState extends string, TEvent extends string, TContext>(scenario: StateScenario<TState, TEvent, TContext>, context: TContext) => Promise<void>`                                                                                           | Drives one statechart scenario through its arrange, act, and assert phases.                                                                                                                     |
+| `executeScenarios`       | function | `<TState extends string, TEvent extends string, TContext>(scenarios: ReadonlyArray<StateScenario<TState, TEvent, TContext>>, build: (scenario: StateScenario<TState, TEvent, TContext>) => TContext \| Promise<TContext>) => Promise<void>` | Drives a statechart table row by row, each row against a context of its own.                                                                                                                    |
+| `parseMatrixValue`       | function | `(cell: string) => MatrixValue \| undefined`                                                                                                                                                                                                | Parses one Markdown table cell into a scalar boolean, finite number, or string.                                                                                                                 |
+| `parseMatrixList`        | function | `(cell: string) => readonly MatrixValue[] \| undefined`                                                                                                                                                                                     | Parses a pipe-separated cell into an ordered list of uniformly typed scalar values.                                                                                                             |
+| `parseMatrixRange`       | function | `(cell: string) => readonly [number, number] \| undefined`                                                                                                                                                                                  | Parses an inclusive numeric range cell formatted as `low..high`.                                                                                                                                |
+| `parseMatrixCheck`       | function | `(field: string, cell: string) => MatrixCheck \| undefined`                                                                                                                                                                                 | Parses a condition cell into a typed `MatrixCheck`.                                                                                                                                             |
+| `parseMatrix`            | function | `(scope: string, text: string) => Matrix`                                                                                                                                                                                                   | Parses a Markdown decision matrix document into its question, axes, rules, and parse findings.                                                                                                  |
+| `buildMatrixFinding`     | function | `(id: string, rule: MatrixRule, detail: string) => MatrixFinding`                                                                                                                                                                           | Constructs one `MatrixFinding` record.                                                                                                                                                          |
+| `scanMatrixIds`          | function | `(scope: string, ids: readonly string[]) => readonly MatrixFinding[]`                                                                                                                                                                       | Checks that every row identifier uses `<scope>-<n>` with a safe integer suffix and appears once.                                                                                                |
+| `buildMatrixRow`         | function | `(axes: readonly MatrixAxis[], header: readonly string[], cells: readonly string[], section?: string) => { readonly row: MatrixRow; readonly findings: readonly MatrixFinding[]; }`                                                         | Parses and validates one rule row from a matrix table against declared axes.                                                                                                                    |
+| `describeMatrixFinding`  | function | `(finding: MatrixFinding) => string`                                                                                                                                                                                                        | Formats one `MatrixFinding` into a compact `id: rule, detail` string.                                                                                                                           |
+| `matchesMatrixValue`     | function | `(check: MatrixCheck, held: MatrixValue) => boolean`                                                                                                                                                                                        | Evaluates whether a scalar value satisfies one `MatrixCheck`.                                                                                                                                   |
+| `readMatrixCheck`        | function | `(check: MatrixCheck, subject: MatrixSubject) => MatrixVerdict`                                                                                                                                                                             | Evaluates one `MatrixCheck` against a `MatrixSubject` using three-valued semantics.                                                                                                             |
+| `readMatrixRow`          | function | `(row: MatrixRow, subject: MatrixSubject) => MatrixVerdict`                                                                                                                                                                                 | Evaluates all checks of a `MatrixRow` under strong Kleene conjunction.                                                                                                                          |
+| `collectMatrixOutcomes`  | function | `(row: MatrixRow, time: MatrixTime) => readonly MatrixOutcome[]`                                                                                                                                                                            | Returns the active outcomes of one row for the requested `MatrixTime` view.                                                                                                                     |
+| `resolveMatrix`          | function | `(matrix: Matrix, subject: MatrixSubject, time: MatrixTime) => Readonly<Record<string, MatrixValue>>`                                                                                                                                       | Resolves the combined outcomes of every row matching a subject at the selected `MatrixTime`.                                                                                                    |
+| `collectMatrixSamples`   | function | `(checks: readonly MatrixCheck[]) => readonly MatrixValue[]`                                                                                                                                                                                | Generates representative boundary and midpoint sample values covering a set of `MatrixCheck` objects.                                                                                           |
+| `findMatrixWitness`      | function | `(left: MatrixRow, right: MatrixRow) => MatrixSubject \| undefined`                                                                                                                                                                         | Finds a concrete witness subject satisfying both matrix rows simultaneously, if one exists.                                                                                                     |
+| `matchesMatrixBoth`      | function | `(left: MatrixRow, right: MatrixRow) => boolean`                                                                                                                                                                                            | Tests whether two matrix rows can both match at least one shared subject.                                                                                                                       |
+| `scanMatrixConflicts`    | function | `(rows: readonly MatrixRow[], time: MatrixTime) => readonly MatrixFinding[]`                                                                                                                                                                | Finds pairs of rows that can match the same subject while concluding different values for a key.                                                                                                |
+| `scanMatrix`             | function | `(matrix: Matrix) => readonly MatrixFinding[]`                                                                                                                                                                                              | Validates structural parse findings and static pairwise conflicts across `'ruled'` and `'today'`.                                                                                               |
+| `scanMatrixCases`        | function | `(matrix: Matrix, cases: readonly MatrixCase[], time?: MatrixTime) => readonly MatrixFinding[]`                                                                                                                                             | Verifies a matrix against observed subject-outcome pairs from the system under test.                                                                                                            |
+| `scanMatrixSilent`       | function | `(matrix: Matrix, subjects: readonly MatrixSubject[], key: string, time?: MatrixTime) => readonly MatrixFinding[]`                                                                                                                          | Reports subjects for which no active row concludes the requested outcome key.                                                                                                                   |
+| `scanMatrixIdle`         | function | `(matrix: Matrix, subjects: readonly MatrixSubject[], time?: MatrixTime) => readonly MatrixFinding[]`                                                                                                                                       | Reports active rows that match none of the supplied real subjects.                                                                                                                              |
+| `scanMatrixUnlisted`     | function | `(matrix: Matrix, column: string, values: readonly MatrixValue[]) => readonly MatrixFinding[]`                                                                                                                                              | Reports declared values absent from every row checking the named column.                                                                                                                        |
+| `scanMatrixSpoken`       | function | `(matrix: Matrix, spoken: ReadonlyArray<readonly [pattern: RegExp, fields: readonly string[]]>) => readonly MatrixFinding[]`                                                                                                                | Reports rows whose `why` prose invokes a concept without checking any of its condition columns.                                                                                                 |
+| `collectMatrixValues`    | function | `(matrix: Matrix, column: string) => readonly MatrixValue[]`                                                                                                                                                                                | Collects every distinct literal value referenced under one condition column of a matrix.                                                                                                        |
+| `collectMatrixOwed`      | function | `(matrices: readonly Matrix[]) => readonly MatrixOwed[]`                                                                                                                                                                                    | Groups all `owed` row identifiers across matrices sorted by owning unit name.                                                                                                                   |
+| `renderMatrixOwed`       | function | `(owed: readonly MatrixOwed[]) => string`                                                                                                                                                                                                   | Formats owed matrix rows as one compact summary line per unit.                                                                                                                                  |
+| `filterMatrixDistinct`   | function | `(cases: readonly MatrixCase[]) => readonly MatrixCase[]`                                                                                                                                                                                   | Deduplicates observed `MatrixCase` records by canonical subject and observed values, keeping first occurrence order.                                                                            |
+| `traceMatrix`            | function | `(matrix: Matrix, subject: MatrixSubject, time?: MatrixTime) => MatrixTrace`                                                                                                                                                                | Evaluates a single `MatrixSubject` against a matrix and returns matched rules, unread condition blockers, combined outcomes, and intra-subject conflicts.                                       |
+| `scanMatrixTransitions`  | function | `(matrix: Matrix, options: MatrixTransitionOptions) => readonly MatrixFinding[]`                                                                                                                                                            | Checks a state-transition matrix for state-event completeness, nondeterminism, undeclared target states, terminal-state exits, forward reachability from `initial`, and unintended sink states. |
+| `renderMatrixFindings`   | function | `(findings: readonly MatrixFinding[]) => string`                                                                                                                                                                                            | Formats matrix findings grouped by rule category for concise failure messages and audit output.                                                                                                 |
+| `buildMatrixDefinition`  | function | `(matrix: Matrix, time?: MatrixTime) => MatrixDefinition`                                                                                                                                                                                   | Projects a `Matrix` into a pure structural `MatrixDefinition` assignable to logical reasoning engines without importing a reasoning package.                                                    |
+| `scanMatrixReason`       | function | `(matrix: Matrix, subjects: readonly MatrixSubject[], engine: MatrixReasonEngine, time?: MatrixTime) => readonly MatrixFinding[]`                                                                                                           | Verifies agreement between this module's evaluator and an external `MatrixReasonEngine` across representative subjects.                                                                         |
+| `dropMatrixRow`          | function | `(matrix: Matrix, id: string) => Matrix`                                                                                                                                                                                                    | Clones a matrix with the named row removed.                                                                                                                                                     |
+| `replaceMatrixRow`       | function | `(matrix: Matrix, id: string, transform: (row: MatrixRow) => MatrixRow) => Matrix`                                                                                                                                                          | Clones a matrix with the named row replaced by `transform`.                                                                                                                                     |
+| `replaceMatrixOutcome`   | function | `(matrix: Matrix, id: string, key: string, value: MatrixValue) => Matrix`                                                                                                                                                                   | Clones a matrix with one row's concluded value for `key` set to `value`.                                                                                                                        |
+| `replaceMatrixWhy`       | function | `(matrix: Matrix, id: string, why: string) => Matrix`                                                                                                                                                                                       | Clones a matrix with one row's `why` rationale replaced.                                                                                                                                        |
+| `appendMatrixConflict`   | function | `(matrix: Matrix, id: string, key: string, value: MatrixValue, duplicate?: string) => Matrix`                                                                                                                                               | Clones a matrix with an appended conflicting duplicate of row `id`.                                                                                                                             |
+| `buildMatrixSubjects`    | function | `(axes: Readonly<Record<string, readonly MatrixValue[]>>) => readonly MatrixSubject[]`                                                                                                                                                      | Builds the Cartesian product of named matrix condition axes as flat subjects.                                                                                                                   |
+| `filterMatrixRows`       | function | `(matrix: Matrix, predicate: (row: MatrixRow) => boolean) => Matrix`                                                                                                                                                                        | Clones a matrix keeping only rows that satisfy `predicate`.                                                                                                                                     |
+| `feedChunks`             | function | `<T>(parser: ChunkParserInterface<T>, chunks: readonly string[]) => readonly T[]`                                                                                                                                                           | Feeds every text chunk through a parser in order and returns the flattened records.                                                                                                             |
+| `sliceChunks`            | function | `(text: string, size: number) => readonly string[]`                                                                                                                                                                                         | Slices text into consecutive chunks of at most `size` UTF-16 code units.                                                                                                                        |
+| `buildChunkSequences`    | function | `(text: string, sizes?: readonly number[]) => ReadonlyArray<readonly string[]>`                                                                                                                                                             | Builds deterministic fixed-size and two-way split chunk sequences for chunk-invariance testing.                                                                                                 |
+| `partitionChunks`        | function | `(text: string, random: () => number) => readonly string[]`                                                                                                                                                                                 | Splits text into consecutive non-empty chunks using bounded pseudo-random step sizes.                                                                                                           |
 
 `dropRegistration` is the mechanic `createSignal`'s one-shot and scope-abort paths share, exported
 because both of them call it rather than because a consumer was expected to. Reaching it takes a
@@ -996,7 +1080,7 @@ such an element lies past the window, the `captureFrame` function offsets the ca
 or left only as far as brings the element inside, and composites the frame so a fixed element that
 starts past the window's height is not culled. The `computeOffset` function computes that move. The
 offset is written on that frame's own `style` attribute, outranks the placement the `stagePane`
-function makes, and is removed as soon as the screenshot settles. An element inside the window, or
+function makes, and is removed after the screenshot settles. An element inside the window, or
 too large for it, is not offset.
 
 The capture sends no pointer input. The staging lifts the tester to the window's origin, a scroll
@@ -1053,7 +1137,7 @@ one per scenario.
 The filename law is injective within one run: one variant is selected, and every filename is
 `<state>--<variant>.png`, or `<scope>/<state>--<variant>.png` under a `scope` handler, which names
 one scope per state. A duplicate filename therefore implies a duplicate placement, which
-`place` already refuses. Any future naming change that breaks this injectivity must reintroduce a
+`place` already refuses. Any future naming change that violates this injectivity must reintroduce a
 collision refusal before writing.
 
 ### Server
@@ -1106,6 +1190,9 @@ adds it to a run whose command line names the reporters.
 | `ProgressCancel`          | interface | `{ reason, time }`                                                                                                                                                               | Represents the first cancel a run recorded.                                                                                                                                                                                  |
 | `ProgressRun`             | interface | `{ pid, wall, state, bail, elapsed, done, planned, exact, rate, remaining, projects, running, cancel, failures, overhead, unhandled }`                                           | Represents where one run stands, read from its progress lines.                                                                                                                                                               |
 | `ProgressPluginInterface` | interface | `{ name, configureVitest() }`                                                                                                                                                    | Represents the Vitest plugin that adds one progress reporter to every run naming a progress file.                                                                                                                            |
+| `NodeScriptOptions`       | interface | `{ directory?, arguments?, environment?, input?, timeout? }`                                                                                                                     | Configures synchronous Node script execution.                                                                                                                                                                                |
+| `NodeScriptResult`        | interface | `{ status, signal, stdout, stderr, output }`                                                                                                                                     | Carries exit metadata and decoded output captured from a Node script run.                                                                                                                                                    |
+| `ChildHandle`             | interface | `{ exitCode, signalCode, pid?, once(), off(), kill() }`                                                                                                                          | Views the child-process members needed to test exit state, kill a live process, and await its `exit` event.                                                                                                                  |
 
 #### Constants
 
@@ -1118,6 +1205,8 @@ adds it to a run whose command line names the reporters.
 | `PROGRESS_MESSAGE_LIMIT`      | const | `300`                                        | Caps the characters a progress error message keeps.                                                               |
 | `PROGRESS_BRAND`              | const | `unique symbol`                              | Keys the brand every `ProgressReporter` carries, registered so that each copy of this package reads the same key. |
 | `PROGRESS_LABELS`             | const | `Readonly<Record<ProgressRelation, string>>` | Names the label a rendered progress reading prints for each failure relation.                                     |
+| `PROGRESS_STATES`             | const | `readonly ProgressState[]`                   | Lists every run state a progress reading can report.                                                              |
+| `PROGRESS_RELATIONS`          | const | `readonly ProgressRelation[]`                | Lists every failure bail relation a progress reading assigns.                                                     |
 
 #### Validators
 
@@ -1164,6 +1253,13 @@ adds it to a run whose command line names the reporters.
 | `supportsMode`            | function | `() => boolean`                                                                                                                                              | Checks whether POSIX permission bits round-trip through this host's `chmod` and `stat`.                                            |
 | `supportsCase`            | function | `() => boolean`                                                                                                                                              | Checks whether this host treats two names differing only by case as distinct files.                                                |
 | `supportsBytes`           | function | `() => boolean`                                                                                                                                              | Checks whether this host accepts a filename carrying a raw byte no UTF-8 decoder resolves.                                         |
+| `listMatrices`            | function | `(directory: string \| URL) => readonly string[]`                                                                                                            | Lists sorted Markdown matrix scopes stored inside a directory.                                                                     |
+| `readMatrix`              | function | `(directory: string \| URL, scope: string) => Matrix`                                                                                                        | Reads and parses one named Markdown matrix file inside a directory, refusing path traversal.                                       |
+| `readMatrices`            | function | `(directory: string \| URL) => readonly Matrix[]`                                                                                                            | Reads and parses every Markdown matrix file inside a directory in sorted scope order.                                              |
+| `executeNodeScript`       | function | `(path: string, options?: NodeScriptOptions) => NodeScriptResult`                                                                                            | Executes a Node script file synchronously under the current runtime binary and returns its exit metadata and decoded output.       |
+| `executeNodeProbe`        | function | `(directory: string, target: string, source: string, options?: Omit<NodeScriptOptions, 'directory'>) => string`                                              | Writes a contained Node probe script inside `directory`, runs it synchronously, and returns its trimmed combined output.           |
+| `terminatePid`            | function | `(pid: number \| undefined) => void`                                                                                                                         | Sends `SIGKILL` to a positive integer process id during cleanup without failing when the process has already exited.               |
+| `terminateChild`          | function | `(child: ChildHandle, timeout?: number) => Promise<void>`                                                                                                    | Force-kills a child process handle with `SIGKILL` and awaits its `exit` event when it has not exited already.                      |
 
 `hasScratchPath` takes a scratch's absolute path and a relative or absolute target. It checks
 containment before inspecting the root, returns `false` for a missing root or entry, and refuses a
@@ -1351,6 +1447,13 @@ adopted.release()
 | `act`     | `Promise<void> \| void` | Applies the transition's event to the arranged entity.      |
 | `assert`  | `Promise<void> \| void` | Checks that the entity reached the transition's `to` state. |
 
+#### `MatrixReasonEngine`
+
+| Method     | Returns                  | Summary                                                              |
+| ---------- | ------------------------ | -------------------------------------------------------------------- |
+| `validate` | `MatrixReasonValidation` | Validates a compiled `MatrixDefinition`.                             |
+| `reason`   | `MatrixReasonResult`     | Evaluates one `MatrixSubject` against a compiled `MatrixDefinition`. |
+
 #### `ProgressPluginInterface`
 
 | Method            | Returns | Summary                                                                                                                                                                                                                |
@@ -1369,6 +1472,20 @@ adopted.release()
 | --------- | --------------------- | ---------------------------------------------------- |
 | `read`    | `string \| undefined` | Reads one stored cookie value.                       |
 | `capture` | `readonly string[]`   | Applies every `Set-Cookie` field a response carries. |
+
+#### `ChunkParserInterface`
+
+| Method  | Returns        | Summary                                                       |
+| ------- | -------------- | ------------------------------------------------------------- |
+| `parse` | `readonly T[]` | Feeds one text chunk and returns the records decoded from it. |
+
+#### `ChildHandle`
+
+| Method | Returns   | Summary                                        |
+| ------ | --------- | ---------------------------------------------- |
+| `once` | `unknown` | Subscribes a one-shot exit listener.           |
+| `off`  | `unknown` | Removes a previously registered exit listener. |
+| `kill` | `boolean` | Sends a signal to the child process.           |
 
 #### `PortfolioInterface`
 
@@ -1742,8 +1859,8 @@ These hold across `src/core`, `src/browser`, `src/server`, and this guide.
    inserting the keys in sorted order. Read back, non-integer keys hold that order. Integer-like
    keys do not, because a plain object enumerates them numerically first: files named `0`, `2`,
    `10`, and `a.txt` insert as `0`, `10`, `2`, `a.txt` and enumerate as `0`, `2`, `10`, `a.txt`.
-   Returning a `ReadonlyMap` would keep the order and break the structural match with
-   `@orkestrel/guide`'s `SourceOptions.files` that the whole helper is shaped for, so the guarantee
+   Returning a `ReadonlyMap` would keep the order and lose the structural match with
+   `@orkestrel/guide`'s `SourceOptions.files` that the whole helper is shaped for, so the ordering rule
    narrows instead. Case is the host's decision, not this package's: whether names differing only in
    case are the same file varies by filesystem, so the suite probes the running host and asserts
    what the probe returned instead of assuming either answer.
@@ -1848,7 +1965,7 @@ These hold across `src/core`, `src/browser`, `src/server`, and this guide.
     caller to rebind; [Limits](#limits) states why that shape is refused.
 12. **`createHostileValues` is a growing totality corpus with a negative control.** Each call
     returns a frozen array of fresh values, and [Prove a guard is total](#prove-a-guard-is-total)
-    lists every member with the reading it breaks. Every member makes a naive read throw or violates
+    lists every member with the reading it causes to fail. Every member makes a naive read throw or violates
     a naive structural assumption; a total guard survives every member without throwing. Each has a
     direct probe for that failure. The negative control keeps an inert value from entering the corpus
     under a name suggesting untrusted input. Whether it accepts or refuses one is that guard's own contract. Membership
@@ -1993,7 +2110,7 @@ These hold across `src/core`, `src/browser`, `src/server`, and this guide.
     the capture borrows it gives back: the `releasePane` function returns the tester to the viewport
     it held before the staging, the capture then restores the tester's scroll position, even where
     the release rejects, and it restores the offset frame's
-    `style` attribute as soon as the screenshot settles. So the variant a frame was shot at belongs
+    `style` attribute after the screenshot settles. So the variant a frame was shot at belongs
     to that frame alone, and a suite that wants a size of its own calls the `page.viewport` method
     rather than this pair.
 19. **The statechart harness is test-side, and the markup is its whole contract.** A page cannot
@@ -2111,7 +2228,7 @@ or when a consumer appears the ruling did not consider.
 | A surface digest — `describeSurface`                                                             | Refused | Its digest format is one workspace's policy about what a summary of a surface contains, and it is assembled from the excluded `extractControls` besides. `describeTree` and `describeFocus` publish the readings a digest is built from instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | A control extractor — `extractControls`                                                          | Refused | Generalized past its one caller it is a wrapper over `querySelectorAll` that adds no boundary, invariant, composition, or narrower contract, which is what the superfluous-wrapper rule refuses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | A pointer-centre hit reading — `readHit`                                                         | Ships   | It ships as `readHit`. `extractControls` is the bar it has to clear, and it does: the centre computation composes a rectangle reading with a hit test, the `undefined` translation is this package's absence convention for a reader, and "the point is always this element's centre" is a materially narrower contract than `elementFromPoint`. `roughnotes` writes that composition inline in `App.test.ts`, `integration.test.ts`, and the `ContactForm`, `PaymentForm`, and `SubscribeForm` suites, each against the cover and the wrapped target `isReachable` cannot see.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Text resolution by selector — `resolveText`                                                      | Refused | The journey-layer contract is the one it breaks: a journey verb resolves its own target from a role and an accessible name, and one that takes a selector turns a journey into a description of the markup. Taking a node the test already holds is a different thing, which is what the element readers do; `findStyleRule` takes a selector because its subject is the stylesheet rather than a target to act on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Text resolution by selector — `resolveText`                                                      | Refused | The journey-layer contract is the one it violates: a journey verb resolves its own target from a role and an accessible name, and one that takes a selector turns a journey into a description of the markup. Taking a node the test already holds is a different thing, which is what the element readers do; `findStyleRule` takes a selector because its subject is the stylesheet rather than a target to act on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | A hand-driven timer — `terminal`, `toolbox`                                                      | Refused | `toolbox` runtime-depends on `terminal`, so the two are one implementation rather than independent demand. The shape is also `@orkestrel/terminal`'s published `TimerHandler`, which a copy here would redeclare unversioned and hand consumers a second incompatible type.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | A hand-driven clock — `mcp`, `middleware`                                                        | Refused | `AGENTS.md` bans replacing the host clock outright, so publishing one from the fleet's own test package would sanction across every workspace the substitution those rules refuse. `waitForDelay` waits on a real host timer and `waitForCondition` bounds a real elapsed interval with `performance.now()`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | A reserve-then-release port picker                                                               | Refused | It binds a port, closes it, and hands the number to a child that binds it again, and the window between that close and that rebind is a race another process on the host can win. Have the child bind `0` and report back the port it was given; `createLoopback` does exactly that for a server the test owns itself.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -2749,6 +2866,34 @@ captureError(() => roundTripJSON({ a: [{ b: NaN }] }))
 // Error: JSON values must contain finite numbers — at any depth, rather than a silent null
 ```
 
+### Slice and feed incremental chunks
+
+Incremental stream parsers accept fixed-width slices, two-way cuts, and seeded random partitions
+through `sliceChunks`, `buildChunkSequences`, `partitionChunks`, and `feedChunks`.
+
+```ts
+import type { ChunkParserInterface } from '@orkestrel/test'
+import { buildChunkSequences, feedChunks, partitionChunks, sliceChunks } from '@orkestrel/test'
+import { seededRandom } from '@orkestrel/contract'
+
+const createLineParser = (): ChunkParserInterface<string> => {
+	let pending = ''
+	return {
+		parse: (chunk) => {
+			pending += chunk
+			const parts = pending.split('\n')
+			pending = parts.pop() ?? ''
+			return parts.filter((part) => part.length > 0)
+		},
+	}
+}
+
+sliceChunks('abcde', 2) // ['ab', 'cd', 'e']
+buildChunkSequences('ab', [1]) // [['a', 'b'], ['', 'ab'], ['a', 'b'], ['ab', '']]
+partitionChunks('alpha\nbeta\n', seededRandom(1)).join('') // 'alpha\nbeta\n'
+feedChunks(createLineParser(), ['al', 'pha\nbe', 'ta\n']) // ['alpha', 'beta']
+```
+
 ### Prove a guard is total
 
 Every member throws on a naive read or violates a naive structural assumption. A total guard
@@ -2776,12 +2921,12 @@ for (const [index, value] of values.entries()) {
 ```
 
 The corpus is the positive proof input. Keep a negative control for every member too: perform the
-naive read or the naive structural reading that member is meant to break, and prove it fails the
+naive read or the naive structural reading that member causes to fail, and prove it fails the
 way the member's structure dictates. Without that control, an inert value can make the totality loop
 look stronger without exercising another untrusted-input boundary.
 
 This package's own suite carries one control per member, in corpus order, and each names the reading
-that member breaks:
+that member causes to fail:
 
 - the self-referential record — `JSON.stringify` throws on the cycle;
 - the revoked proxy — `Reflect.ownKeys` throws;
@@ -3070,6 +3215,185 @@ raises. What decides whether a row's phases run is whether its builder returned 
 returned, so a table whose context is `undefined` drives every phase of every row. Call `execute`
 again to re-run the same table from a fresh tally and a cleared state.
 
+### Read decision matrices
+
+Parse, validate, resolve, and audit Markdown decision tables against real observations:
+
+```ts
+import type { MatrixReasonEngine } from '@orkestrel/test'
+import {
+	appendMatrixConflict,
+	buildMatrixDefinition,
+	buildMatrixFinding,
+	buildMatrixRow,
+	buildMatrixSubjects,
+	collectMatrixOutcomes,
+	collectMatrixOwed,
+	collectMatrixSamples,
+	collectMatrixValues,
+	describeMatrixFinding,
+	dropMatrixRow,
+	filterMatrixDistinct,
+	filterMatrixRows,
+	findMatrixWitness,
+	matchesMatrixBoth,
+	matchesMatrixValue,
+	parseMatrix,
+	parseMatrixCheck,
+	parseMatrixList,
+	parseMatrixRange,
+	parseMatrixValue,
+	readMatrixCheck,
+	readMatrixRow,
+	renderMatrixFindings,
+	renderMatrixOwed,
+	replaceMatrixOutcome,
+	replaceMatrixRow,
+	replaceMatrixWhy,
+	resolveMatrix,
+	scanMatrix,
+	scanMatrixCases,
+	scanMatrixConflicts,
+	scanMatrixIds,
+	scanMatrixIdle,
+	scanMatrixReason,
+	scanMatrixSilent,
+	scanMatrixSpoken,
+	scanMatrixTransitions,
+	scanMatrixUnlisted,
+	traceMatrix,
+} from '@orkestrel/test'
+import { createScratch, listMatrices, readMatrices, readMatrix } from '@orkestrel/test/server'
+
+const scratch = createScratch({
+	files: {
+		'lamps.md': [
+			'# Lamps',
+			'',
+			'Whether a lamp is lit.',
+			'',
+			'## Reading',
+			'',
+			'- Each row concludes `lit`.',
+			'',
+			'## Axes',
+			'',
+			'| column | part      | from       |',
+			'| ------ | --------- | ---------- |',
+			'| switch | condition | Switch     |',
+			'| power  | condition | Watts      |',
+			'| lit    | outcome   | `yes`/`no` |',
+			'',
+			'## Rows',
+			'',
+			'| id      | switch | power | lit | why            | state     | today |',
+			'| ------- | ------ | ----- | --- | -------------- | --------- | ----- |',
+			'| lamps-1 | on     | 5..50 | yes | Enough power.  | holds     |       |',
+			'| lamps-2 | off    |       | no  | Switch is off. | owed bulb | yes   |',
+		].join('\n'),
+	},
+})
+try {
+	const scopes = listMatrices(scratch.path) // ['lamps']
+	const all = readMatrices(scratch.path)
+	const matrix = readMatrix(scratch.path, scopes[0] ?? 'lamps')
+	const parsed = parseMatrix('lamps', scratch.read('lamps.md') ?? '')
+	const check = parseMatrixCheck('power', '5..50')
+	parseMatrixValue('5') // 5
+	parseMatrixList('on | off') // ['on', 'off']
+	parseMatrixRange('5..50') // [5, 50]
+	buildMatrixRow(
+		matrix.axes,
+		['id', 'switch', 'lit', 'why', 'state'],
+		['lamps-3', 'on', 'yes', 'Ok.', 'holds'],
+	)
+	scanMatrixIds('lamps', ['lamps-1', 'lamps-2']) // []
+	buildMatrixFinding('lamps-1', 'state', 'missing reason')
+
+	const subject = { switch: 'on', power: 10 }
+	if (check !== undefined) {
+		matchesMatrixValue(check, 10) // true
+		readMatrixCheck(check, subject) // 'met'
+	}
+	const [first, second] = matrix.rows
+	if (first !== undefined && second !== undefined) {
+		readMatrixRow(first, subject) // 'met'
+		collectMatrixOutcomes(second, 'ruled')
+		matchesMatrixBoth(first, second) // false
+		findMatrixWitness(first, second) // undefined
+	}
+	collectMatrixSamples(matrix.rows.flatMap((row) => row.checks))
+	resolveMatrix(matrix, subject, 'today') // { lit: 'yes' }
+	traceMatrix(matrix, subject, 'today').outcomes // { lit: 'yes' }
+	renderMatrixFindings(scanMatrix(parsed)) // ''
+	const transitions = parseMatrix(
+		'gate',
+		[
+			'# Gate',
+			'',
+			'Gate open and close transitions.',
+			'',
+			'## Reading',
+			'',
+			'- Each cell concludes `to`.',
+			'',
+			'## Axes',
+			'',
+			'| column | part      | from       |',
+			'| ------ | --------- | ---------- |',
+			'| from   | condition | Prior      |',
+			'| event  | condition | Action     |',
+			'| to     | outcome   | Next state |',
+			'',
+			'## Transitions',
+			'',
+			'| id     | from          | event | to     | why           | state | today |',
+			'| ------ | ------------- | ----- | ------ | ------------- | ----- | ----- |',
+			'| gate-1 | closed \\| open | open  | open   | Opens gate.   | holds |       |',
+			'| gate-2 | closed \\| open | close | closed | Closes gate.  | holds |       |',
+		].join('\n'),
+	)
+	scanMatrixTransitions(transitions, {
+		states: ['closed', 'open'],
+		events: ['open', 'close'],
+		initial: ['closed'],
+	}) // []
+	scanMatrix(parsed).map(describeMatrixFinding) // []
+	scanMatrixConflicts(matrix.rows, 'ruled') // []
+	const cases = filterMatrixDistinct([{ subject, observed: { lit: 'yes' } }])
+	scanMatrixCases(matrix, cases, 'today') // []
+	scanMatrixSilent(matrix, [subject], 'lit', 'today') // []
+	scanMatrixIdle(matrix, [subject, { switch: 'off', power: 0 }], 'today') // []
+	collectMatrixValues(matrix, 'switch') // ['on', 'off']
+	scanMatrixUnlisted(matrix, 'switch', ['on', 'off']) // []
+	scanMatrixSpoken(matrix, [[/\bswitch\b/iu, ['switch']]]) // []
+	renderMatrixOwed(collectMatrixOwed(all)) // 'owed bulb: 1 rows, lamps-2'
+	const definition = buildMatrixDefinition(matrix, 'ruled')
+	const engine: MatrixReasonEngine = {
+		validate: () => ({ valid: true, errors: [] }),
+		reason: () => ({
+			reasoning: 'logical',
+			rules: [
+				{ id: 'lamps-1', state: 'met' },
+				{ id: 'lamps-2', state: 'unmet' },
+			],
+		}),
+	}
+	engine.validate(definition)
+	engine.reason(subject, definition)
+	scanMatrixReason(matrix, [subject], engine, 'today') // []
+	buildMatrixSubjects({ switch: ['on', 'off'] }) // [{ switch: 'on' }, { switch: 'off' }]
+	dropMatrixRow(matrix, 'lamps-2').rows.length // 1
+	replaceMatrixRow(matrix, 'lamps-2', (row) => ({ ...row, state: 'holds' }))
+	replaceMatrixOutcome(matrix, 'lamps-1', 'lit', 'no')
+	replaceMatrixWhy(matrix, 'lamps-1', 'Dark room.')
+	scanMatrix(appendMatrixConflict(matrix, 'lamps-1', 'lit', 'no')).length // 2
+	filterMatrixRows(matrix, (row) => row.state === 'holds').rows.length // 1
+} finally {
+	scratch.destroy()
+}
+```
+
 ### Read a source inventory
 
 The pairing `resolveRoot` and `readInventory` is what a guides-parity suite needs: the workspace
@@ -3085,13 +3409,15 @@ const root = resolveRoot(import.meta)
 
 Object.keys(readInventory(root, ['src/core'], { extensions: ['.ts'] }))
 // ['src/core/Production.ts', 'src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
-//  'src/core/index.ts', 'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/index.ts', 'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 // A named file is included whatever `extensions` says, so one call takes the root files a suite
 // needs and the source tree it walks.
 Object.keys(readInventory(root, ['package.json', 'src/core'], { extensions: ['.ts'] }))
 // ['package.json', 'src/core/Production.ts', 'src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
-//  'src/core/index.ts', 'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/index.ts', 'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 Object.keys(
 	readInventory(root, ['src/core'], {
@@ -3100,14 +3426,16 @@ Object.keys(
 	}),
 )
 // ['src/core/Production.ts', 'src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
-//  'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 // A directory key takes every key below it.
 Object.keys(
 	readInventory(root, ['src'], { extensions: ['.ts'], exclude: ['src/server', 'src/browser'] }),
 )
-// ['src/core/Production.ts', 'src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts',
-//  'src/core/helpers.ts', 'src/core/index.ts', 'src/core/types.ts', 'src/core/validators.ts']
+// ['src/core/Production.ts', 'src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
+//  'src/core/index.ts', 'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 // An exclusion also applies to a target you name, so naming one file below an excluded directory
 // does not reinstate it.
@@ -3199,7 +3527,7 @@ import { createScratch, destroyScratch } from '@orkestrel/test/server'
 const workspace = createScratch({ prefix: 'build-' })
 
 // The child that had `workspace.path` as its working directory is still shutting down.
-await destroyScratch(workspace) // resolves as soon as the host lets the directory go
+await destroyScratch(workspace) // resolves after the host lets the directory go
 ```
 
 ### Give everything back in one hook
@@ -3483,6 +3811,40 @@ resolveContained(root, `${root}/../escape.ts`) // undefined — absolute and out
 resolveContained(root, '/etc/passwd') // undefined — absolute and outside
 
 scratch.destroy()
+```
+
+### Run Node probes and stop child processes
+
+Contained child Node scripts and process cleanup share `executeNodeScript`, `executeNodeProbe`,
+`terminatePid`, and `terminateChild`.
+
+```ts
+import type { ChildHandle } from '@orkestrel/test/server'
+import { spawn } from 'node:child_process'
+import {
+	createScratch,
+	executeNodeProbe,
+	executeNodeScript,
+	terminateChild,
+	terminatePid,
+} from '@orkestrel/test/server'
+
+const scratch = createScratch({ files: { 'echo.mjs': "console.log('ready')" } })
+try {
+	executeNodeScript('echo.mjs', { directory: scratch.path }).output.trim() // 'ready'
+	executeNodeProbe(scratch.path, 'probe.mjs', "console.log('ok')") // 'ok'
+} finally {
+	scratch.destroy()
+}
+
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'])
+terminatePid(child.pid)
+await terminateChild(child)
+
+const next = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'])
+const handle: ChildHandle = next
+handle.kill('SIGKILL')
+await terminateChild(next)
 ```
 
 ### Build and mount a fixture
@@ -4295,7 +4657,9 @@ Each entry names the contracts its file proves. The test names carry the cases.
   as the `cause`, beside a non-error throw named by its type and handed back as the `cause`
   unchanged. `executeScenarios` takes a table walked in written order against a fresh context per
   row, a builder called for the row it is building and awaited when it returns a promise, and a run
-  stopped at the first failing row with the rows after it never started.
+  stopped at the first failing row with the rows after it never started. `feedChunks`, `sliceChunks`,
+  `buildChunkSequences`, and `partitionChunks` cover ordered chunk decoding, positive-integer slice
+  validation, two-way split sequences, and bounded seeded random partitions.
 - [`tests/src/core/factories.test.ts`](../tests/src/core/factories.test.ts) — the truncating
   `clear()`, `createTeardown`, and `createHostileValues` contracts. `createRecorder` records typed
   tuples in call order, and truncates a `calls` array the test
@@ -4703,7 +5067,9 @@ Each entry names the contracts its file proves. The test names carry the cases.
   below one retry interval, a signal already aborted before anything is attempted, the refused
   bounds, and — on each host by the mechanism that host actually refuses a removal for — an
   allocation held until the holder lets go, its budget exhausted with the host's own refusal as the
-  `cause` and then destroyed after the hold ends.
+  `cause` and then destroyed after the hold ends. `executeNodeScript`, `executeNodeProbe`,
+  `terminatePid`, and `terminateChild` cover synchronous Node execution, contained probe runs,
+  positive pid termination, and child `exit` listener cleanup.
 - [`tests/src/server/factories.test.ts`](../tests/src/server/factories.test.ts) — the
   `createScratch`, destroyed-allocation, and `createLoopback` contracts. `createLoopback` takes a
   real `fetch` answered from its own origin, a live keep-alive connection dropped by `destroy()`

@@ -311,7 +311,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 							format: page.format,
 							block: page.block,
 							stride: page.stride,
-							byteLength: page.buffer.byteLength,
+							bytes: page.buffer.byteLength,
 							buffer: copy,
 						}
 					}
@@ -321,7 +321,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 					format: page.format,
 					block: page.block,
 					stride: page.stride,
-					byteLength: page.buffer.byteLength,
+					bytes: page.buffer.byteLength,
 				}
 			})
 			if (span.delta === undefined) {
@@ -351,7 +351,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 					past: span.past,
 					positions: Array.from(span.positions),
 					pages: wirePages,
-					deltaId,
+					delta: { id: deltaId },
 					readout: span.readout,
 				}
 			}
@@ -370,8 +370,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 				past: span.past,
 				positions: Array.from(span.positions),
 				pages: wirePages,
-				deltaId,
-				delta: { past: span.delta.past, windows, matrices },
+				delta: { id: deltaId, state: { past: span.delta.past, windows, matrices } },
 				readout: span.readout,
 			}
 		})
@@ -385,12 +384,12 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 			const span = spans[index]
 			const count = spanRows[index] ?? 0
 			if (span === undefined || count === 0) continue
-			const kvBytes = reply.kv[index]
+			const pageBytes = reply.pages[index]
 			const firstPage = span.pages[0]
-			if (kvBytes !== undefined && kvBytes.byteLength > 0 && firstPage !== undefined) {
-				const attnLayers = kvBytes.byteLength / (2 * count * firstPage.stride)
+			if (pageBytes !== undefined && pageBytes.byteLength > 0 && firstPage !== undefined) {
+				const attnLayers = pageBytes.byteLength / (2 * count * firstPage.stride)
 				if (Number.isInteger(attnLayers) && attnLayers > 0) {
-					applyBatchPageRows(span.pages, attnLayers, span.past, count, kvBytes)
+					applyBatchPageRows(span.pages, attnLayers, span.past, count, pageBytes)
 				}
 			}
 			const endPos = span.past + count
@@ -536,9 +535,9 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 	// Narrows a worker `batch` reply carrying transferred logits, KV slices, and delta updates.
 	#isBatchReply(value: unknown): value is GraphicsWorkerBatchResult {
 		if (!isRecord(value)) return false
-		if (!isArray(value.logits) || !isArray(value.kv) || !isArray(value.deltas)) return false
+		if (!isArray(value.logits) || !isArray(value.pages) || !isArray(value.deltas)) return false
 		if (!value.logits.every(isUnsharedFloat32Array)) return false
-		if (!value.kv.every((entry) => isUint8Array(entry) && entry.buffer instanceof ArrayBuffer)) {
+		if (!value.pages.every((entry) => isUint8Array(entry) && entry.buffer instanceof ArrayBuffer)) {
 			return false
 		}
 		return value.deltas.every(

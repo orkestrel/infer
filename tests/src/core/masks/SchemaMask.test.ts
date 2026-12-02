@@ -376,13 +376,13 @@ describe('schemaMask matrix', () => {
 		expect(matrix.findings).toStrictEqual([])
 		expect(scanMatrix(matrix)).toStrictEqual([])
 		expect(scanMatrixUnlisted(matrix, 'construct', SCHEMA_MASK_CONSTRUCTS)).toStrictEqual([])
-		expect(scanMatrixUnlisted(matrix, 'tokenSplit', SCHEMA_MASK_SPLITS)).toStrictEqual([])
+		expect(scanMatrixUnlisted(matrix, 'split', SCHEMA_MASK_SPLITS)).toStrictEqual([])
 		expect(scanMatrixUnlisted(matrix, 'step', SCHEMA_MASK_STEPS)).toStrictEqual([])
 
 		const cases = filterMatrixDistinct(
 			SCHEMA_MASK_CONSTRUCTS.flatMap((construct) =>
-				SCHEMA_MASK_SPLITS.flatMap((tokenSplit) =>
-					SCHEMA_MASK_STEPS.map((step) => observeSchemaMaskMatrixCase(construct, tokenSplit, step)),
+				SCHEMA_MASK_SPLITS.flatMap((split) =>
+					SCHEMA_MASK_STEPS.map((step) => observeSchemaMaskMatrixCase(construct, split, step)),
 				),
 			),
 		)
@@ -391,28 +391,27 @@ describe('schemaMask matrix', () => {
 		expect(scanMatrixCases(matrix, cases, 'ruled')).toStrictEqual([])
 		expect(scanMatrixIdle(matrix, subjects, 'today')).toStrictEqual([])
 		expect(scanMatrixSilent(matrix, subjects, 'outcome', 'today')).toStrictEqual([])
-		expect(scanMatrixSilent(matrix, subjects, 'validJSON', 'today')).toStrictEqual([])
+		expect(scanMatrixSilent(matrix, subjects, 'validity', 'today')).toStrictEqual([])
 		expect(
 			resolveMatrix(
 				matrix,
 				{
-					construct: 'objectRequired',
-					tokenSplit: 'splitMultiByteUTF8',
-					step: 'closingAcceptsEOS',
+					construct: 'object',
+					split: 'multibyte',
+					step: 'closing',
 				},
 				'today',
 			),
-		).toStrictEqual({ outcome: 'admitsEOS', validJSON: 'valid' })
+		).toStrictEqual({ outcome: 'admitted', validity: 'valid' })
 	})
 
 	it('reports findings on planted conflicting matrix rows and unlisted constructs', () => {
-		const conflictedText = `${SCHEMA_MASK_MATRIX_TEXT.trimEnd()}\n| schemaMask-99 | objectRequired | wholeToken | opening | admitsEOS | valid | Planted conflict. | holds | |\n`
+		const conflictedText = `${SCHEMA_MASK_MATRIX_TEXT.trimEnd()}\n| schemaMask-99 | object | whole | opening | admitted | valid | Planted conflict. | holds | |\n`
 		const conflicted = parseMatrix('schemaMask', conflictedText)
 		expect(scanMatrix(conflicted).length).toBeGreaterThan(0)
 		const matrix = parseMatrix('schemaMask', SCHEMA_MASK_MATRIX_TEXT)
 		expect(
-			scanMatrixUnlisted(matrix, 'construct', [...SCHEMA_MASK_CONSTRUCTS, 'missingConstruct'])
-				.length,
+			scanMatrixUnlisted(matrix, 'construct', [...SCHEMA_MASK_CONSTRUCTS, 'missing']).length,
 		).toBeGreaterThan(0)
 	})
 })

@@ -342,16 +342,20 @@ export class GraphicsBackward implements BackwardInterface {
 			} else if (delta !== undefined) {
 				const dIdx = deltaLayerIndices.get(layer) ?? 0
 				// Zero segment-0 initial convWin and trajS[0]
-				this.#zeroWorkRange(wl.convWin, deltaWinLen)
-				this.#zeroWorkRange(wl.trajS, deltaMatLen)
+				this.#zeroWorkRange(wl.delta.convolution.window, deltaWinLen)
+				this.#zeroWorkRange(wl.delta.recurrence.trajectory, deltaMatLen)
 				for (let s = 0; s < segments.length; s += 1) {
 					const seg = segments[s]
 					if (seg === undefined) continue
 					const [t0, t1] = seg
 					// Snapshot boundary (convWin, trajS[0]) into #deltaBoundsBuf
 					const boundFloatOff = (dIdx * segments.length + s) * deltaBoundStride
-					this.#copyWorkToBounds(wl.convWin, boundFloatOff, deltaWinLen)
-					this.#copyWorkToBounds(wl.trajS, boundFloatOff + deltaWinLen, deltaMatLen)
+					this.#copyWorkToBounds(wl.delta.convolution.window, boundFloatOff, deltaWinLen)
+					this.#copyWorkToBounds(
+						wl.delta.recurrence.trajectory,
+						boundFloatOff + deltaWinLen,
+						deltaMatLen,
+					)
 					this.#deltaBlockForward(layer, block, t0, t1 - t0, wl)
 				}
 			}
@@ -1461,10 +1465,10 @@ export class GraphicsBackward implements BackwardInterface {
 		const prev = this.#workLayout
 		const needWorkRealloc =
 			prev === undefined ||
-			prev.totalLen < totalLen ||
-			prev.segLen < segLen ||
-			prev.readoutStrip < readoutStrip ||
-			prev.readoutBatch < readoutBatch
+			prev.sequence < totalLen ||
+			prev.segment < segLen ||
+			prev.readout.strip < readoutStrip ||
+			prev.readout.batch < readoutBatch
 
 		const layout = needWorkRealloc
 			? this.#computeWorkLayout({
@@ -1491,7 +1495,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 		if (needWorkRealloc) {
 			this.#workBuf?.destroy()
-			this.#workBuf = this.#createStorageBuffer(layout.totalFloats * 4, 'workspace')
+			this.#workBuf = this.#createStorageBuffer(layout.floats * 4, 'workspace')
 			this.#workLayout = layout
 		}
 		const needEntryFloats = (layers + 1) * totalLen * dimension
@@ -1524,7 +1528,7 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#tokensCapacity = totalLen
 			this.#tokensBuf = this.#createStorageBuffer(this.#tokensCapacity * 4, 'tokens')
 		}
-		const needScalars = BACKWARD_LIMITS.scalarWords + layout.readoutBatch * 4
+		const needScalars = BACKWARD_LIMITS.scalarWords + layout.readout.batch * 4
 		if (this.#scalarCapacityFloats < needScalars) {
 			this.#scalarBuf.destroy()
 			this.#scalarCapacityFloats = needScalars
@@ -1626,74 +1630,116 @@ export class GraphicsBackward implements BackwardInterface {
 			cursor += alignOffset(Math.max(4, allocs[i] ?? 0), 4)
 		}
 		return {
-			totalFloats: cursor,
-			totalLen: sizes.totalLen,
-			segLen: sizes.segLen,
-			readoutStrip: sizes.readoutStrip,
-			readoutBatch: sizes.readoutBatch,
-			layerK: offsets[0] ?? 0,
-			layerV: offsets[1] ?? 0,
-			layerDK: offsets[2] ?? 0,
-			layerDV: offsets[3] ?? 0,
-			xSeg: offsets[4] ?? 0,
-			xNormed: offsets[5] ?? 0,
-			xMid: offsets[6] ?? 0,
-			dOut: offsets[7] ?? 0,
-			dXMid: offsets[8] ?? 0,
-			dNormed: offsets[9] ?? 0,
-			dTmp: offsets[10] ?? 0,
-			normScales: offsets[11] ?? 0,
-			projected: offsets[12] ?? 0,
-			dProjected: offsets[13] ?? 0,
-			gated: offsets[14] ?? 0,
-			dGated: offsets[15] ?? 0,
-			product: offsets[16] ?? 0,
-			dProduct: offsets[17] ?? 0,
-			qPreNorm: offsets[18] ?? 0,
-			qRot: offsets[19] ?? 0,
-			dQ: offsets[20] ?? 0,
-			dQPre: offsets[21] ?? 0,
-			kPreNorm: offsets[22] ?? 0,
-			dKSeg: offsets[23] ?? 0,
-			dKPre: offsets[24] ?? 0,
-			vSeg: offsets[25] ?? 0,
-			dVSeg: offsets[26] ?? 0,
-			attended: offsets[27] ?? 0,
-			dAttended: offsets[28] ?? 0,
-			dGateRaw: offsets[29] ?? 0,
-			statsM: offsets[30] ?? 0,
-			statsL: offsets[31] ?? 0,
-			convWin: offsets[32] ?? 0,
-			convSum: offsets[33] ?? 0,
-			preConv: offsets[34] ?? 0,
-			dsFuture: offsets[35] ?? 0,
-			postConv: offsets[36] ?? 0,
-			dPostConv: offsets[37] ?? 0,
-			qkUnit: offsets[38] ?? 0,
-			dQkUnit: offsets[39] ?? 0,
-			betaSig: offsets[40] ?? 0,
-			decayVal: offsets[41] ?? 0,
-			alphaRaw: offsets[42] ?? 0,
-			trajS: offsets[43] ?? 0,
-			dState: offsets[44] ?? 0,
-			recurOut: offsets[45] ?? 0,
-			dRecurOut: offsets[46] ?? 0,
-			dqHead: offsets[47] ?? 0,
-			dkHead: offsets[48] ?? 0,
-			dvRec: offsets[49] ?? 0,
-			dBeta: offsets[50] ?? 0,
-			dDecay: offsets[51] ?? 0,
-			dBetaRaw: offsets[52] ?? 0,
-			dAlphaRaw: offsets[53] ?? 0,
-			ssmNormed: offsets[54] ?? 0,
-			dSsmNormed: offsets[55] ?? 0,
-			zGate: offsets[56] ?? 0,
-			dZGate: offsets[57] ?? 0,
-			logits: offsets[58] ?? 0,
-			loraHidden: offsets[59] ?? 0,
-			loraHiddenBwd: offsets[60] ?? 0,
-			loraTmp: offsets[61] ?? 0,
-			tokenSlot: offsets[62] ?? 0,
+			floats: cursor,
+			sequence: sizes.totalLen,
+			segment: sizes.segLen,
+			tokens: offsets[62] ?? 0,
+			readout: {
+				strip: sizes.readoutStrip,
+				batch: sizes.readoutBatch,
+				logits: offsets[58] ?? 0,
+			},
+			layer: {
+				keys: offsets[0] ?? 0,
+				values: offsets[1] ?? 0,
+				gradients: {
+					keys: offsets[2] ?? 0,
+					values: offsets[3] ?? 0,
+				},
+			},
+			residual: {
+				input: offsets[4] ?? 0,
+				normed: offsets[5] ?? 0,
+				middle: offsets[6] ?? 0,
+				scales: offsets[11] ?? 0,
+				projected: offsets[12] ?? 0,
+				gated: offsets[14] ?? 0,
+				product: offsets[16] ?? 0,
+				gradients: {
+					output: offsets[7] ?? 0,
+					middle: offsets[8] ?? 0,
+					normed: offsets[9] ?? 0,
+					scratch: offsets[10] ?? 0,
+					projected: offsets[13] ?? 0,
+					gated: offsets[15] ?? 0,
+					product: offsets[17] ?? 0,
+				},
+			},
+			attention: {
+				queries: {
+					raw: offsets[18] ?? 0,
+					rotated: offsets[19] ?? 0,
+					gradients: {
+						raw: offsets[21] ?? 0,
+						rotated: offsets[20] ?? 0,
+					},
+				},
+				keys: {
+					raw: offsets[22] ?? 0,
+					gradients: {
+						raw: offsets[24] ?? 0,
+						segment: offsets[23] ?? 0,
+					},
+				},
+				values: {
+					segment: offsets[25] ?? 0,
+					gradient: offsets[26] ?? 0,
+				},
+				output: offsets[27] ?? 0,
+				gradients: {
+					output: offsets[28] ?? 0,
+					gate: offsets[29] ?? 0,
+				},
+				maxima: offsets[30] ?? 0,
+				denominators: offsets[31] ?? 0,
+			},
+			delta: {
+				convolution: {
+					window: offsets[32] ?? 0,
+					sum: offsets[33] ?? 0,
+					input: offsets[34] ?? 0,
+					carry: offsets[35] ?? 0,
+					output: offsets[36] ?? 0,
+					gradient: offsets[37] ?? 0,
+				},
+				unit: {
+					values: offsets[38] ?? 0,
+					gradient: offsets[39] ?? 0,
+				},
+				gates: {
+					beta: offsets[40] ?? 0,
+					decay: offsets[41] ?? 0,
+					alpha: offsets[42] ?? 0,
+					output: offsets[56] ?? 0,
+					gradients: {
+						beta: offsets[50] ?? 0,
+						decay: offsets[51] ?? 0,
+						raw: offsets[52] ?? 0,
+						alpha: offsets[53] ?? 0,
+						output: offsets[57] ?? 0,
+					},
+				},
+				recurrence: {
+					trajectory: offsets[43] ?? 0,
+					state: offsets[44] ?? 0,
+					output: offsets[45] ?? 0,
+					gradients: {
+						output: offsets[46] ?? 0,
+						queries: offsets[47] ?? 0,
+						keys: offsets[48] ?? 0,
+						values: offsets[49] ?? 0,
+					},
+				},
+				normed: {
+					output: offsets[54] ?? 0,
+					gradient: offsets[55] ?? 0,
+				},
+			},
+			adapter: {
+				forward: offsets[59] ?? 0,
+				backward: offsets[60] ?? 0,
+				scratch: offsets[61] ?? 0,
+			},
 		}
 	}
 
@@ -1905,7 +1951,7 @@ export class GraphicsBackward implements BackwardInterface {
 		wl: GraphicsWorkLayout,
 	): void {
 		const { dimension } = this.#context.architecture
-		const srcByte = (layer * wl.totalLen + t0) * dimension * 4
+		const srcByte = (layer * wl.sequence + t0) * dimension * 4
 		const dstByte = dstFloatOff * 4
 		const bytes = count * dimension * 4
 		const encoder = this.#ensureEncoder()
@@ -1924,7 +1970,7 @@ export class GraphicsBackward implements BackwardInterface {
 	): void {
 		const { dimension } = this.#context.architecture
 		const srcByte = srcFloatOff * 4
-		const dstByte = (layer * wl.totalLen + t0) * dimension * 4
+		const dstByte = (layer * wl.sequence + t0) * dimension * 4
 		const bytes = count * dimension * 4
 		const encoder = this.#ensureEncoder()
 		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined) {
@@ -2184,7 +2230,7 @@ export class GraphicsBackward implements BackwardInterface {
 						columns,
 						count,
 						source: inputOffset,
-						destination: { offset: wl.loraHidden, stride: pair.rank },
+						destination: { offset: wl.adapter.forward, stride: pair.rank },
 						buffer: 2,
 					},
 				)
@@ -2196,14 +2242,14 @@ export class GraphicsBackward implements BackwardInterface {
 					{
 						columns: pair.rank,
 						count,
-						source: wl.loraHidden,
-						destination: { offset: wl.loraTmp, stride: slice.rows },
+						source: wl.adapter.forward,
+						destination: { offset: wl.adapter.scratch, stride: slice.rows },
 						buffer: 2,
 					},
 				)
 				for (const pass of upPasses) this.#dispatchCorePass(pass)
 				this.#scaleCopy({
-					source: wl.loraTmp,
+					source: wl.adapter.scratch,
 					sourceStride: slice.rows,
 					destination: outputOffset + slice.offset,
 					destinationStride: outputStride,
@@ -2253,7 +2299,7 @@ export class GraphicsBackward implements BackwardInterface {
 						columns,
 						count,
 						source: xOffset,
-						destination: { offset: wl.loraHidden, stride: pair.rank },
+						destination: { offset: wl.adapter.forward, stride: pair.rank },
 						buffer: 2,
 					},
 				)
@@ -2262,7 +2308,7 @@ export class GraphicsBackward implements BackwardInterface {
 				this.#dispatchCorePass(
 					buildOuterPass(this.#limits, state, gradBinding, {
 						left: { offset: dyOffset + slice.offset, stride: dyStride },
-						right: { offset: wl.loraHidden, stride: pair.rank },
+						right: { offset: wl.adapter.forward, stride: pair.rank },
 						destination: pair.up.offset,
 						rows: slice.rows,
 						columns: pair.rank,
@@ -2280,7 +2326,7 @@ export class GraphicsBackward implements BackwardInterface {
 						columns: pair.rank,
 						count,
 						source: { offset: dyOffset + slice.offset, stride: dyStride },
-						destination: { offset: wl.loraHiddenBwd, stride: pair.rank },
+						destination: { offset: wl.adapter.backward, stride: pair.rank },
 						accumulate: false,
 						buffer: 2,
 					},
@@ -2289,7 +2335,7 @@ export class GraphicsBackward implements BackwardInterface {
 				// dA += loraScale * dH^T @ X
 				this.#dispatchCorePass(
 					buildOuterPass(this.#limits, state, gradBinding, {
-						left: { offset: wl.loraHiddenBwd, stride: pair.rank },
+						left: { offset: wl.adapter.backward, stride: pair.rank },
 						right: { offset: xOffset, stride: columns },
 						destination: pair.down.offset,
 						rows: pair.rank,
@@ -2301,9 +2347,9 @@ export class GraphicsBackward implements BackwardInterface {
 				)
 				// dH_scaled = loraScale * dH
 				this.#scaleCopy({
-					source: wl.loraHiddenBwd,
+					source: wl.adapter.backward,
 					sourceStride: pair.rank,
-					destination: wl.loraHiddenBwd,
+					destination: wl.adapter.backward,
 					destinationStride: pair.rank,
 					count,
 					width: pair.rank,
@@ -2318,7 +2364,7 @@ export class GraphicsBackward implements BackwardInterface {
 					{
 						columns,
 						count,
-						source: { offset: wl.loraHiddenBwd, stride: pair.rank },
+						source: { offset: wl.adapter.backward, stride: pair.rank },
 						destination: { offset: dxOffset, stride: columns },
 						accumulate: true,
 						buffer: 2,
@@ -2406,16 +2452,10 @@ export class GraphicsBackward implements BackwardInterface {
 			const count = t1 - t0
 			const slice = new Uint32Array(count)
 			slice.set(tokens.subarray(t0, t1))
-			// Copy token slice from #tokensBuf into #workBuf at wl.tokenSlot
+			// Copy token slice from #tokensBuf into #workBuf at wl.tokens
 			const encoder = this.#ensureEncoder()
 			if (this.#workBuf !== undefined) {
-				encoder.copyBufferToBuffer(
-					this.#tokensBuf,
-					t0 * 4,
-					this.#workBuf,
-					wl.tokenSlot * 4,
-					count * 4,
-				)
+				encoder.copyBufferToBuffer(this.#tokensBuf, t0 * 4, this.#workBuf, wl.tokens * 4, count * 4)
 			}
 			const run =
 				embSec === undefined
@@ -2430,13 +2470,13 @@ export class GraphicsBackward implements BackwardInterface {
 						}
 			const passes = buildEmbedPasses(this.#limits, state, run, {
 				columns: dimension,
-				ids: wl.tokenSlot,
-				destination: wl.xSeg,
+				ids: wl.tokens,
+				destination: wl.residual.input,
 				count,
 				...(embSec === undefined ? {} : { buffer: embSec.buffer }),
 			})
 			for (const pass of passes) this.#dispatchCorePass(pass)
-			this.#copyWorkToEntry(wl.xSeg, 0, t0, count, wl)
+			this.#copyWorkToEntry(wl.residual.input, 0, t0, count, wl)
 		}
 	}
 
@@ -2457,15 +2497,15 @@ export class GraphicsBackward implements BackwardInterface {
 		const projection = computeProjection(architecture)
 		const state = this.#stateBinding()
 
-		this.#copyEntryToWork(layer, startPos, count, wl.xSeg, wl)
+		this.#copyEntryToWork(layer, startPos, count, wl.residual.input, wl)
 		this.#normalizeForward({
 			layer,
 			target: 'attn_norm',
 			baseByteOffset: block.attention,
-			source: wl.xSeg,
+			source: wl.residual.input,
 			sourceStride: dimension,
 			sourcePitch: dimension,
-			destination: wl.xNormed,
+			destination: wl.residual.normed,
 			destinationStride: dimension,
 			destinationPitch: dimension,
 			count,
@@ -2476,26 +2516,26 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: block.projection,
 			columns: dimension,
 			count,
-			inputOffset: wl.xNormed,
-			outputOffset: wl.projected,
+			inputOffset: wl.residual.normed,
+			outputOffset: wl.residual.projected,
 			outputStride: projection,
 			layer,
 			slices: [
-				{ target: 'attn_q', rowStart: 0, rows: keyed, offset: 0 },
-				{ target: 'attn_k', rowStart: keyed, rows: span, offset: keyed },
-				{ target: 'attn_v', rowStart: keyed + span, rows: span, offset: keyed + span },
+				{ target: 'attn_q', start: 0, rows: keyed, offset: 0 },
+				{ target: 'attn_k', start: keyed, rows: span, offset: keyed },
+				{ target: 'attn_v', start: keyed + span, rows: span, offset: keyed + span },
 			],
 			wl,
 		})
-		// Extract compact Q into wl.qRot (and K/V into layerK/layerV at startPos)
+		// Extract compact Q into wl.attention.queries.rotated (and K/V into layerK/layerV at startPos)
 		if (gated) {
 			for (let h = 0; h < queries; h += 1) {
 				this.#dispatchCorePass(
 					buildCopyPass(this.#limits, state, {
 						count,
 						width: head,
-						source: { offset: wl.projected + 2 * h * head, stride: projection },
-						destination: { offset: wl.qRot + h * head, stride: qWidth },
+						source: { offset: wl.residual.projected + 2 * h * head, stride: projection },
+						destination: { offset: wl.attention.queries.rotated + h * head, stride: qWidth },
 					}),
 				)
 			}
@@ -2504,8 +2544,8 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count,
 					width: qWidth,
-					source: { offset: wl.projected, stride: projection },
-					destination: { offset: wl.qRot, stride: qWidth },
+					source: { offset: wl.residual.projected, stride: projection },
+					destination: { offset: wl.attention.queries.rotated, stride: qWidth },
 				}),
 			)
 		}
@@ -2513,16 +2553,16 @@ export class GraphicsBackward implements BackwardInterface {
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: span,
-				source: { offset: wl.projected + keyed, stride: projection },
-				destination: { offset: wl.layerK + startPos * span, stride: span },
+				source: { offset: wl.residual.projected + keyed, stride: projection },
+				destination: { offset: wl.layer.keys + startPos * span, stride: span },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: span,
-				source: { offset: wl.projected + keyed + span, stride: projection },
-				destination: { offset: wl.layerV + startPos * span, stride: span },
+				source: { offset: wl.residual.projected + keyed + span, stride: projection },
+				destination: { offset: wl.layer.values + startPos * span, stride: span },
 			}),
 		)
 		if (normed) {
@@ -2530,10 +2570,10 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'attn_q_norm',
 				baseByteOffset: block.query ?? 0,
-				source: wl.qRot,
+				source: wl.attention.queries.rotated,
 				sourceStride: qWidth,
 				sourcePitch: head,
-				destination: wl.qRot,
+				destination: wl.attention.queries.rotated,
 				destinationStride: qWidth,
 				destinationPitch: head,
 				count,
@@ -2544,10 +2584,10 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'attn_k_norm',
 				baseByteOffset: block.key ?? 0,
-				source: wl.layerK + startPos * span,
+				source: wl.layer.keys + startPos * span,
 				sourceStride: span,
 				sourcePitch: head,
-				destination: wl.layerK + startPos * span,
+				destination: wl.layer.keys + startPos * span,
 				destinationStride: span,
 				destinationPitch: head,
 				count,
@@ -2557,7 +2597,7 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 		this.#dispatchCorePass(
 			buildRotatePass(this.#limits, state, this.#rotaryByteOffset, {
-				base: wl.qRot,
+				base: wl.attention.queries.rotated,
 				stride: qWidth,
 				heads: queries,
 				pitch: head,
@@ -2569,7 +2609,7 @@ export class GraphicsBackward implements BackwardInterface {
 		)
 		this.#dispatchCorePass(
 			buildRotatePass(this.#limits, state, this.#rotaryByteOffset, {
-				base: wl.layerK + startPos * span,
+				base: wl.layer.keys + startPos * span,
 				stride: span,
 				heads: groups,
 				pitch: head,
@@ -2584,19 +2624,19 @@ export class GraphicsBackward implements BackwardInterface {
 			'fwdStats',
 			[state],
 			[
-				wl.qRot,
-				wl.layerK,
-				wl.layerV,
-				wl.attended,
-				wl.statsM,
-				wl.statsL,
-				wl.dAttended,
-				wl.dQ,
-				wl.layerDK,
-				wl.layerDV,
+				wl.attention.queries.rotated,
+				wl.layer.keys,
+				wl.layer.values,
+				wl.attention.output,
+				wl.attention.maxima,
+				wl.attention.denominators,
+				wl.attention.gradients.output,
+				wl.attention.queries.gradients.rotated,
+				wl.layer.gradients.keys,
+				wl.layer.gradients.values,
 				startPos,
 				count,
-				wl.totalLen,
+				wl.sequence,
 				queries,
 				groups,
 				head,
@@ -2609,37 +2649,42 @@ export class GraphicsBackward implements BackwardInterface {
 				buildSigmoidPass(this.#limits, state, {
 					width: qWidth,
 					count,
-					source: { offset: wl.projected + head, stride: projection, span: head, pitch: 2 * head },
-					destination: { offset: wl.dGateRaw, stride: qWidth },
+					source: {
+						offset: wl.residual.projected + head,
+						stride: projection,
+						span: head,
+						pitch: 2 * head,
+					},
+					destination: { offset: wl.attention.gradients.gate, stride: qWidth },
 				}),
 			)
 			this.#dispatchCorePass({
 				program: 'scale',
 				bindings: [state],
 				groups: computePassGroups(Math.ceil((count * qWidth) / PASS_WORKGROUP), this.#limits),
-				parameters: [wl.attended, wl.dGateRaw, count * qWidth],
+				parameters: [wl.attention.output, wl.attention.gradients.gate, count * qWidth],
 			})
 		}
 		this.#linearGroupForward({
 			runs: [block.output],
 			columns: qWidth,
 			count,
-			inputOffset: wl.attended,
-			outputOffset: wl.xNormed,
+			inputOffset: wl.attention.output,
+			outputOffset: wl.residual.normed,
 			outputStride: dimension,
 			layer,
-			slices: [{ target: 'attn_output', rowStart: 0, rows: dimension, offset: 0 }],
+			slices: [{ target: 'attn_output', start: 0, rows: dimension, offset: 0 }],
 			wl,
 		})
 		this.#dispatchCorePass(
 			buildAddPass(this.#limits, state, {
-				base: wl.xSeg,
-				source: wl.xNormed,
+				base: wl.residual.input,
+				source: wl.residual.normed,
 				length: count * dimension,
 			}),
 		)
 		this.#feedForward(layer, block, count, wl)
-		this.#copyWorkToEntry(wl.xSeg, layer + 1, startPos, count, wl)
+		this.#copyWorkToEntry(wl.residual.input, layer + 1, startPos, count, wl)
 	}
 
 	// Runs one delta block forward for segment `[startPos, startPos + count)` -> blockEntry[layer + 1].
@@ -2660,15 +2705,15 @@ export class GraphicsBackward implements BackwardInterface {
 		const stride = computeDeltaProjection(delta)
 		const state = this.#stateBinding()
 
-		this.#copyEntryToWork(layer, startPos, count, wl.xSeg, wl)
+		this.#copyEntryToWork(layer, startPos, count, wl.residual.input, wl)
 		this.#normalizeForward({
 			layer,
 			target: 'attn_norm',
 			baseByteOffset: block.delta,
-			source: wl.xSeg,
+			source: wl.residual.input,
 			sourceStride: dimension,
 			sourcePitch: dimension,
-			destination: wl.xNormed,
+			destination: wl.residual.normed,
 			destinationStride: dimension,
 			destinationPitch: dimension,
 			count,
@@ -2679,17 +2724,17 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: block.projection,
 			columns: dimension,
 			count,
-			inputOffset: wl.xNormed,
-			outputOffset: wl.projected,
+			inputOffset: wl.residual.normed,
+			outputOffset: wl.residual.projected,
 			outputStride: stride,
 			layer,
 			slices: [
-				{ target: 'attn_qkv', rowStart: 0, rows: channels, offset: 0 },
-				{ target: 'attn_gate', rowStart: channels, rows: inner, offset: channels },
-				{ target: 'ssm_beta', rowStart: channels + inner, rows: values, offset: channels + inner },
+				{ target: 'attn_qkv', start: 0, rows: channels, offset: 0 },
+				{ target: 'attn_gate', start: channels, rows: inner, offset: channels },
+				{ target: 'ssm_beta', start: channels + inner, rows: values, offset: channels + inner },
 				{
 					target: 'ssm_alpha',
-					rowStart: channels + inner + values,
+					start: channels + inner + values,
 					rows: values,
 					offset: channels + inner + values,
 				},
@@ -2701,32 +2746,32 @@ export class GraphicsBackward implements BackwardInterface {
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: channels,
-				source: { offset: wl.projected, stride },
-				destination: { offset: wl.preConv, stride: channels },
+				source: { offset: wl.residual.projected, stride },
+				destination: { offset: wl.delta.convolution.input, stride: channels },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: inner,
-				source: { offset: wl.projected + channels, stride },
-				destination: { offset: wl.zGate, stride: inner },
+				source: { offset: wl.residual.projected + channels, stride },
+				destination: { offset: wl.delta.gates.output, stride: inner },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: values,
-				source: { offset: wl.projected + channels + inner, stride },
-				destination: { offset: wl.betaSig, stride: values },
+				source: { offset: wl.residual.projected + channels + inner, stride },
+				destination: { offset: wl.delta.gates.beta, stride: values },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: values,
-				source: { offset: wl.projected + channels + inner + values, stride },
-				destination: { offset: wl.decayVal, stride: values },
+				source: { offset: wl.residual.projected + channels + inner + values, stride },
+				destination: { offset: wl.delta.gates.decay, stride: values },
 			}),
 		)
 
@@ -2745,12 +2790,12 @@ export class GraphicsBackward implements BackwardInterface {
 				{ buffer: 3, offset: 0, size: this.#gradBuf.size },
 			],
 			[
-				wl.preConv,
-				wl.convSum,
-				wl.convWin,
-				wl.dPostConv,
-				wl.dsFuture,
-				wl.postConv,
+				wl.delta.convolution.input,
+				wl.delta.convolution.sum,
+				wl.delta.convolution.window,
+				wl.delta.convolution.gradient,
+				wl.delta.convolution.carry,
+				wl.delta.convolution.output,
 				tapWordOff,
 				0,
 				count,
@@ -2760,12 +2805,17 @@ export class GraphicsBackward implements BackwardInterface {
 			computePassGroups(Math.ceil(channels / PASS_WORKGROUP), this.#limits),
 		)
 		// Update convWin to last 3 preConv rows for the next segment
-		this.#advanceConvWindow(wl.convWin, wl.preConv, count, channels)
+		this.#advanceConvWindow(
+			wl.delta.convolution.window,
+			wl.delta.convolution.input,
+			count,
+			channels,
+		)
 
 		// Unit normalize Q and K rows in postConv (first 2 * keys * head)
 		this.#dispatchCorePass(
 			buildUnitPass(this.#limits, state, {
-				base: wl.postConv,
+				base: wl.delta.convolution.output,
 				stride: channels,
 				rows: 2 * keys,
 				width: head,
@@ -2773,21 +2823,21 @@ export class GraphicsBackward implements BackwardInterface {
 				epsilon,
 			}),
 		)
-		// Pack q, k, v compactly for deltaRecurBwd.fwdTraj (use wl.dPostConv for V since channels >= inner)
+		// Pack q, k, v compactly for deltaRecurBwd.fwdTraj (use wl.delta.convolution.gradient for V since channels >= inner)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: 2 * qkWidth,
-				source: { offset: wl.postConv, stride: channels },
-				destination: { offset: wl.qkUnit, stride: 2 * qkWidth },
+				source: { offset: wl.delta.convolution.output, stride: channels },
+				destination: { offset: wl.delta.unit.values, stride: 2 * qkWidth },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: inner,
-				source: { offset: wl.postConv + 2 * qkWidth, stride: channels },
-				destination: { offset: wl.dPostConv, stride: inner },
+				source: { offset: wl.delta.convolution.output + 2 * qkWidth, stride: channels },
+				destination: { offset: wl.delta.convolution.gradient, stride: inner },
 			}),
 		)
 		// Sigmoid on betaSig, decay on decayVal
@@ -2795,8 +2845,8 @@ export class GraphicsBackward implements BackwardInterface {
 			buildSigmoidPass(this.#limits, state, {
 				width: values,
 				count,
-				source: { offset: wl.betaSig, stride: values, span: values, pitch: values },
-				destination: { offset: wl.betaSig, stride: values },
+				source: { offset: wl.delta.gates.beta, stride: values, span: values, pitch: values },
+				destination: { offset: wl.delta.gates.beta, stride: values },
 			}),
 		)
 		const biasSec = this.#resolveSectionSource(layer, 'ssm_dt')
@@ -2813,21 +2863,21 @@ export class GraphicsBackward implements BackwardInterface {
 					...(factorSec === undefined ? {} : { factorBuffer: factorSec.buffer }),
 				},
 				{
-					base: wl.decayVal,
+					base: wl.delta.gates.decay,
 					stride: values,
 					width: values,
 					count,
 				},
 			),
 		)
-		// Split qkUnit [count, 2*qkWidth] into compact q (wl.dQkUnit) and k (wl.dQkUnit + count*qkWidth)
-		const qOff = wl.dQkUnit
-		const kOff = wl.dQkUnit + count * qkWidth
+		// Split qkUnit [count, 2*qkWidth] into compact q (wl.delta.unit.gradient) and k (wl.delta.unit.gradient + count*qkWidth)
+		const qOff = wl.delta.unit.gradient
+		const kOff = wl.delta.unit.gradient + count * qkWidth
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: qkWidth,
-				source: { offset: wl.qkUnit, stride: 2 * qkWidth },
+				source: { offset: wl.delta.unit.values, stride: 2 * qkWidth },
 				destination: { offset: qOff, stride: qkWidth },
 			}),
 		)
@@ -2835,7 +2885,7 @@ export class GraphicsBackward implements BackwardInterface {
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: qkWidth,
-				source: { offset: wl.qkUnit + qkWidth, stride: 2 * qkWidth },
+				source: { offset: wl.delta.unit.values + qkWidth, stride: 2 * qkWidth },
 				destination: { offset: kOff, stride: qkWidth },
 			}),
 		)
@@ -2847,18 +2897,18 @@ export class GraphicsBackward implements BackwardInterface {
 			[
 				qOff,
 				kOff,
-				wl.dPostConv,
-				wl.betaSig,
-				wl.decayVal,
-				wl.trajS,
-				wl.recurOut,
-				wl.dRecurOut,
-				wl.dState,
-				wl.dqHead,
-				wl.dkHead,
-				wl.dvRec,
-				wl.dBeta,
-				wl.dDecay,
+				wl.delta.convolution.gradient,
+				wl.delta.gates.beta,
+				wl.delta.gates.decay,
+				wl.delta.recurrence.trajectory,
+				wl.delta.recurrence.output,
+				wl.delta.recurrence.gradients.output,
+				wl.delta.recurrence.state,
+				wl.delta.recurrence.gradients.queries,
+				wl.delta.recurrence.gradients.keys,
+				wl.delta.recurrence.gradients.values,
+				wl.delta.gates.gradients.beta,
+				wl.delta.gates.gradients.decay,
 				count,
 				keys,
 				values,
@@ -2873,8 +2923,8 @@ export class GraphicsBackward implements BackwardInterface {
 			buildCopyPass(this.#limits, state, {
 				count: 1,
 				width: matLen,
-				source: { offset: wl.trajS + count * matLen, stride: matLen },
-				destination: { offset: wl.trajS, stride: matLen },
+				source: { offset: wl.delta.recurrence.trajectory + count * matLen, stride: matLen },
+				destination: { offset: wl.delta.recurrence.trajectory, stride: matLen },
 			}),
 		)
 		// ssm_norm + SiLU(zGate) * ssmNormed
@@ -2882,10 +2932,10 @@ export class GraphicsBackward implements BackwardInterface {
 			layer,
 			target: 'ssm_norm',
 			baseByteOffset: block.norm,
-			source: wl.recurOut,
+			source: wl.delta.recurrence.output,
 			sourceStride: inner,
 			sourcePitch: head,
-			destination: wl.ssmNormed,
+			destination: wl.delta.normed.output,
 			destinationStride: inner,
 			destinationPitch: head,
 			count,
@@ -2896,22 +2946,22 @@ export class GraphicsBackward implements BackwardInterface {
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: inner,
-				source: { offset: wl.zGate, stride: inner },
-				destination: { offset: wl.gated, stride: 2 * inner },
+				source: { offset: wl.delta.gates.output, stride: inner },
+				destination: { offset: wl.residual.gated, stride: 2 * inner },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: inner,
-				source: { offset: wl.ssmNormed, stride: inner },
-				destination: { offset: wl.gated + inner, stride: 2 * inner },
+				source: { offset: wl.delta.normed.output, stride: inner },
+				destination: { offset: wl.residual.gated + inner, stride: 2 * inner },
 			}),
 		)
 		this.#dispatchCorePass(
 			buildGatePass(this.#limits, state, {
-				source: wl.gated,
-				destination: wl.product,
+				source: wl.residual.gated,
+				destination: wl.residual.product,
 				width: inner,
 				count,
 			}),
@@ -2920,22 +2970,22 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: [block.output],
 			columns: inner,
 			count,
-			inputOffset: wl.product,
-			outputOffset: wl.xNormed,
+			inputOffset: wl.residual.product,
+			outputOffset: wl.residual.normed,
 			outputStride: dimension,
 			layer,
-			slices: [{ target: 'ssm_out', rowStart: 0, rows: dimension, offset: 0 }],
+			slices: [{ target: 'ssm_out', start: 0, rows: dimension, offset: 0 }],
 			wl,
 		})
 		this.#dispatchCorePass(
 			buildAddPass(this.#limits, state, {
-				base: wl.xSeg,
-				source: wl.xNormed,
+				base: wl.residual.input,
+				source: wl.residual.normed,
 				length: count * dimension,
 			}),
 		)
 		this.#feedForward(layer, block, count, wl)
-		this.#copyWorkToEntry(wl.xSeg, layer + 1, startPos, count, wl)
+		this.#copyWorkToEntry(wl.residual.input, layer + 1, startPos, count, wl)
 	}
 
 	// Advances the 3-row convolution history window in #workBuf after a segment of `count` rows.
@@ -3006,10 +3056,10 @@ export class GraphicsBackward implements BackwardInterface {
 			layer,
 			target: ffnNormTarget,
 			baseByteOffset: block.feedforward,
-			source: wl.xSeg,
+			source: wl.residual.input,
 			sourceStride: dimension,
 			sourcePitch: dimension,
-			destination: wl.xNormed,
+			destination: wl.residual.normed,
 			destinationStride: dimension,
 			destinationPitch: dimension,
 			count,
@@ -3020,20 +3070,20 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: block.gate,
 			columns: dimension,
 			count,
-			inputOffset: wl.xNormed,
-			outputOffset: wl.gated,
+			inputOffset: wl.residual.normed,
+			outputOffset: wl.residual.gated,
 			outputStride: 2 * width,
 			layer,
 			slices: [
-				{ target: 'ffn_gate', rowStart: 0, rows: width, offset: 0 },
-				{ target: 'ffn_up', rowStart: width, rows: width, offset: width },
+				{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
+				{ target: 'ffn_up', start: width, rows: width, offset: width },
 			],
 			wl,
 		})
 		this.#dispatchCorePass(
 			buildGatePass(this.#limits, state, {
-				source: wl.gated,
-				destination: wl.product,
+				source: wl.residual.gated,
+				destination: wl.residual.product,
 				width,
 				count,
 			}),
@@ -3042,23 +3092,23 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: [block.down],
 			columns: width,
 			count,
-			inputOffset: wl.product,
-			outputOffset: wl.xNormed,
+			inputOffset: wl.residual.product,
+			outputOffset: wl.residual.normed,
 			outputStride: dimension,
 			layer,
-			slices: [{ target: 'ffn_down', rowStart: 0, rows: dimension, offset: 0 }],
+			slices: [{ target: 'ffn_down', start: 0, rows: dimension, offset: 0 }],
 			wl,
 		})
 		this.#dispatchCorePass(
 			buildAddPass(this.#limits, state, {
-				base: wl.xSeg,
-				source: wl.xNormed,
+				base: wl.residual.input,
+				source: wl.residual.normed,
 				length: count * dimension,
 			}),
 		)
 	}
 
-	// Runs FFN recomputation + backward in #workBuf: input `wl.xMid` and `wl.dOut`, output `wl.dXMid = dOut + dXMidFromFfn`.
+	// Runs FFN recomputation + backward in #workBuf: input `wl.residual.middle` and `wl.residual.gradients.output`, output `wl.residual.gradients.middle = dOut + dXMidFromFfn`.
 	#feedBackward(layer: number, block: BlockLayout, count: number, wl: GraphicsWorkLayout): void {
 		const { family, dimension, width } = this.#context.architecture
 		const ffnNormTarget: SectionTarget = family === 'qwen35' ? 'post_attention_norm' : 'ffn_norm'
@@ -3069,10 +3119,10 @@ export class GraphicsBackward implements BackwardInterface {
 			layer,
 			target: ffnNormTarget,
 			baseByteOffset: block.feedforward,
-			source: wl.xMid,
+			source: wl.residual.middle,
 			sourceStride: dimension,
 			sourcePitch: dimension,
-			destination: wl.xNormed,
+			destination: wl.residual.normed,
 			destinationStride: dimension,
 			destinationPitch: dimension,
 			count,
@@ -3083,20 +3133,20 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: block.gate,
 			columns: dimension,
 			count,
-			inputOffset: wl.xNormed,
-			outputOffset: wl.gated,
+			inputOffset: wl.residual.normed,
+			outputOffset: wl.residual.gated,
 			outputStride: 2 * width,
 			layer,
 			slices: [
-				{ target: 'ffn_gate', rowStart: 0, rows: width, offset: 0 },
-				{ target: 'ffn_up', rowStart: width, rows: width, offset: width },
+				{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
+				{ target: 'ffn_up', start: width, rows: width, offset: width },
 			],
 			wl,
 		})
 		this.#dispatchCorePass(
 			buildGatePass(this.#limits, state, {
-				source: wl.gated,
-				destination: wl.product,
+				source: wl.residual.gated,
+				destination: wl.residual.product,
 				width,
 				count,
 			}),
@@ -3107,12 +3157,12 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: [block.down],
 			columns: width,
 			count,
-			xOffset: wl.product,
-			dyOffset: wl.dOut,
+			xOffset: wl.residual.product,
+			dyOffset: wl.residual.gradients.output,
 			dyStride: dimension,
-			dxOffset: wl.dProduct,
+			dxOffset: wl.residual.gradients.product,
 			layer,
-			slices: [{ target: 'ffn_down', rowStart: 0, rows: dimension, offset: 0 }],
+			slices: [{ target: 'ffn_down', start: 0, rows: dimension, offset: 0 }],
 			wl,
 		})
 
@@ -3121,7 +3171,7 @@ export class GraphicsBackward implements BackwardInterface {
 			'swigluBwd',
 			'main',
 			[state],
-			[wl.gated, wl.dProduct, wl.dGated, width, count],
+			[wl.residual.gated, wl.residual.gradients.product, wl.residual.gradients.gated, width, count],
 			computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), this.#limits),
 		)
 
@@ -3130,14 +3180,14 @@ export class GraphicsBackward implements BackwardInterface {
 			runs: block.gate,
 			columns: dimension,
 			count,
-			xOffset: wl.xNormed,
-			dyOffset: wl.dGated,
+			xOffset: wl.residual.normed,
+			dyOffset: wl.residual.gradients.gated,
 			dyStride: 2 * width,
-			dxOffset: wl.dNormed,
+			dxOffset: wl.residual.gradients.normed,
 			layer,
 			slices: [
-				{ target: 'ffn_gate', rowStart: 0, rows: width, offset: 0 },
-				{ target: 'ffn_up', rowStart: width, rows: width, offset: width },
+				{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
+				{ target: 'ffn_up', start: width, rows: width, offset: width },
 			],
 			wl,
 		})
@@ -3147,18 +3197,18 @@ export class GraphicsBackward implements BackwardInterface {
 			buildCopyPass(this.#limits, state, {
 				count,
 				width: dimension,
-				source: { offset: wl.dOut, stride: dimension },
-				destination: { offset: wl.dXMid, stride: dimension },
+				source: { offset: wl.residual.gradients.output, stride: dimension },
+				destination: { offset: wl.residual.gradients.middle, stride: dimension },
 			}),
 		)
 		this.#normalizeBackward({
 			layer,
 			target: ffnNormTarget,
 			baseByteOffset: block.feedforward,
-			xOffset: wl.xMid,
-			dyOffset: wl.dNormed,
-			dxOffset: wl.dXMid,
-			scalesOffset: wl.normScales,
+			xOffset: wl.residual.middle,
+			dyOffset: wl.residual.gradients.normed,
+			dxOffset: wl.residual.gradients.middle,
+			scalesOffset: wl.residual.scales,
 			rows: count,
 			width: dimension,
 			accumulateDx: true,
@@ -3185,8 +3235,8 @@ export class GraphicsBackward implements BackwardInterface {
 		const readoutBase = this.#weights.output ?? this.#weights.embedding
 		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readoutBase.format]
 		const rowBytes = (dimension / blockElements) * blockBytes
-		const stripWidth = wl.readoutStrip
-		const batchSize = wl.readoutBatch
+		const stripWidth = wl.readout.strip
+		const batchSize = wl.readout.batch
 		const singleStrip = vocabulary <= stripWidth
 		const statsOffset = BACKWARD_LIMITS.scalarWords
 		const logprobsOffset = BACKWARD_LIMITS.scalarWords + batchSize * 3
@@ -3201,22 +3251,22 @@ export class GraphicsBackward implements BackwardInterface {
 			const hitEnd = Math.min(t1, totalRows - 1)
 			if (hitEnd <= hitStart) continue
 			const hitCount = hitEnd - hitStart
-			this.#copyEntryToWork(layers, hitStart, hitCount, wl.xSeg, wl)
+			this.#copyEntryToWork(layers, hitStart, hitCount, wl.residual.input, wl)
 			this.#normalizeForward({
 				layer: undefined,
 				target: 'output_norm',
 				baseByteOffset: this.#weights.norm,
-				source: wl.xSeg,
+				source: wl.residual.input,
 				sourceStride: dimension,
 				sourcePitch: dimension,
-				destination: wl.xNormed,
+				destination: wl.residual.normed,
 				destinationStride: dimension,
 				destinationPitch: dimension,
 				count: hitCount,
 				heads: 1,
 				width: dimension,
 			})
-			this.#zeroWorkRange(wl.dNormed, hitCount * dimension)
+			this.#zeroWorkRange(wl.residual.gradients.normed, hitCount * dimension)
 
 			for (let batch = 0; batch < hitCount; batch += batchSize) {
 				const bCount = Math.min(batchSize, hitCount - batch)
@@ -3231,8 +3281,8 @@ export class GraphicsBackward implements BackwardInterface {
 						rowBytes,
 						v0,
 						vRows,
-						wl.xNormed + batch * dimension,
-						wl.logits,
+						wl.residual.normed + batch * dimension,
+						wl.readout.logits,
 						bCount,
 					)
 					this.#dispatchBwdPass(
@@ -3240,7 +3290,7 @@ export class GraphicsBackward implements BackwardInterface {
 						'stats',
 						lossBindings,
 						[
-							wl.logits,
+							wl.readout.logits,
 							targetStart,
 							statsOffset,
 							logprobsOffset,
@@ -3264,7 +3314,7 @@ export class GraphicsBackward implements BackwardInterface {
 					'finalize',
 					lossBindings,
 					[
-						wl.logits,
+						wl.readout.logits,
 						targetStart,
 						statsOffset,
 						logprobsOffset,
@@ -3292,8 +3342,8 @@ export class GraphicsBackward implements BackwardInterface {
 							rowBytes,
 							v0,
 							vRows,
-							wl.xNormed + batch * dimension,
-							wl.logits,
+							wl.residual.normed + batch * dimension,
+							wl.readout.logits,
 							bCount,
 						)
 					}
@@ -3302,7 +3352,7 @@ export class GraphicsBackward implements BackwardInterface {
 						'grad',
 						lossBindings,
 						[
-							wl.logits,
+							wl.readout.logits,
 							targetStart,
 							statsOffset,
 							logprobsOffset,
@@ -3320,8 +3370,8 @@ export class GraphicsBackward implements BackwardInterface {
 							readoutBase,
 							v0,
 							vRows,
-							wl.logits,
-							wl.dNormed + batch * dimension,
+							wl.readout.logits,
+							wl.residual.gradients.normed + batch * dimension,
 							bCount,
 						)
 					} else {
@@ -3340,8 +3390,11 @@ export class GraphicsBackward implements BackwardInterface {
 						const transPasses = buildTransposePasses(this.#limits, state, transRun, {
 							columns: dimension,
 							count: bCount,
-							source: { offset: wl.logits, stride: vRows },
-							destination: { offset: wl.dNormed + batch * dimension, stride: dimension },
+							source: { offset: wl.readout.logits, stride: vRows },
+							destination: {
+								offset: wl.residual.gradients.normed + batch * dimension,
+								stride: dimension,
+							},
 							accumulate: true,
 							...(readoutSec === undefined ? {} : { buffer: readoutSec.buffer }),
 						})
@@ -3350,8 +3403,8 @@ export class GraphicsBackward implements BackwardInterface {
 					if (readoutSec?.active !== undefined) {
 						this.#dispatchCorePass(
 							buildOuterPass(this.#limits, state, gradBinding, {
-								left: { offset: wl.logits, stride: vRows },
-								right: { offset: wl.xNormed + batch * dimension, stride: dimension },
+								left: { offset: wl.readout.logits, stride: vRows },
+								right: { offset: wl.residual.normed + batch * dimension, stride: dimension },
 								destination: readoutSec.active.offset + v0 * dimension,
 								rows: vRows,
 								columns: dimension,
@@ -3373,15 +3426,15 @@ export class GraphicsBackward implements BackwardInterface {
 				layer: undefined,
 				target: 'output_norm',
 				baseByteOffset: this.#weights.norm,
-				xOffset: wl.xSeg,
-				dyOffset: wl.dNormed,
-				dxOffset: wl.dOut,
-				scalesOffset: wl.normScales,
+				xOffset: wl.residual.input,
+				dyOffset: wl.residual.gradients.normed,
+				dxOffset: wl.residual.gradients.output,
+				scalesOffset: wl.residual.scales,
 				rows: hitCount,
 				width: dimension,
 				accumulateDx: false,
 			})
-			this.#copyWorkToDRes(wl.dOut, hitStart, hitCount)
+			this.#copyWorkToDRes(wl.residual.gradients.output, hitStart, hitCount)
 		}
 	}
 
@@ -3537,15 +3590,15 @@ export class GraphicsBackward implements BackwardInterface {
 		// Recompute full-layer K, V into layerK, layerV and zero layerDK, layerDV.
 		for (const [t0, t1] of segments) {
 			const segLen = t1 - t0
-			this.#copyEntryToWork(layer, t0, segLen, wl.xSeg, wl)
+			this.#copyEntryToWork(layer, t0, segLen, wl.residual.input, wl)
 			this.#normalizeForward({
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.attention,
-				source: wl.xSeg,
+				source: wl.residual.input,
 				sourceStride: dimension,
 				sourcePitch: dimension,
-				destination: wl.xNormed,
+				destination: wl.residual.normed,
 				destinationStride: dimension,
 				destinationPitch: dimension,
 				count: segLen,
@@ -3556,14 +3609,14 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: block.projection,
 				columns: dimension,
 				count: segLen,
-				inputOffset: wl.xNormed,
-				outputOffset: wl.projected,
+				inputOffset: wl.residual.normed,
+				outputOffset: wl.residual.projected,
 				outputStride: projection,
 				layer,
 				slices: [
-					{ target: 'attn_q', rowStart: 0, rows: keyed, offset: 0 },
-					{ target: 'attn_k', rowStart: keyed, rows: span, offset: keyed },
-					{ target: 'attn_v', rowStart: keyed + span, rows: span, offset: keyed + span },
+					{ target: 'attn_q', start: 0, rows: keyed, offset: 0 },
+					{ target: 'attn_k', start: keyed, rows: span, offset: keyed },
+					{ target: 'attn_v', start: keyed + span, rows: span, offset: keyed + span },
 				],
 				wl,
 			})
@@ -3571,16 +3624,16 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.projected + keyed, stride: projection },
-					destination: { offset: wl.layerK + t0 * span, stride: span },
+					source: { offset: wl.residual.projected + keyed, stride: projection },
+					destination: { offset: wl.layer.keys + t0 * span, stride: span },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.projected + keyed + span, stride: projection },
-					destination: { offset: wl.layerV + t0 * span, stride: span },
+					source: { offset: wl.residual.projected + keyed + span, stride: projection },
+					destination: { offset: wl.layer.values + t0 * span, stride: span },
 				}),
 			)
 			if (normed) {
@@ -3588,10 +3641,10 @@ export class GraphicsBackward implements BackwardInterface {
 					layer,
 					target: 'attn_k_norm',
 					baseByteOffset: block.key ?? 0,
-					source: wl.layerK + t0 * span,
+					source: wl.layer.keys + t0 * span,
 					sourceStride: span,
 					sourcePitch: head,
-					destination: wl.layerK + t0 * span,
+					destination: wl.layer.keys + t0 * span,
 					destinationStride: span,
 					destinationPitch: head,
 					count: segLen,
@@ -3601,7 +3654,7 @@ export class GraphicsBackward implements BackwardInterface {
 			}
 			this.#dispatchCorePass(
 				buildRotatePass(this.#limits, state, this.#rotaryByteOffset, {
-					base: wl.layerK + t0 * span,
+					base: wl.layer.keys + t0 * span,
 					stride: span,
 					heads: groups,
 					pitch: head,
@@ -3612,8 +3665,8 @@ export class GraphicsBackward implements BackwardInterface {
 				}),
 			)
 		}
-		this.#zeroWorkRange(wl.layerDK, totalLen * span)
-		this.#zeroWorkRange(wl.layerDV, totalLen * span)
+		this.#zeroWorkRange(wl.layer.gradients.keys, totalLen * span)
+		this.#zeroWorkRange(wl.layer.gradients.values, totalLen * span)
 
 		// Reverse segment sweep.
 		for (let s = segments.length - 1; s >= 0; s -= 1) {
@@ -3621,18 +3674,18 @@ export class GraphicsBackward implements BackwardInterface {
 			if (seg === undefined) continue
 			const [t0, t1] = seg
 			const segLen = t1 - t0
-			this.#copyEntryToWork(layer, t0, segLen, wl.xSeg, wl)
-			this.#copyDResToWork(t0, segLen, wl.dOut)
+			this.#copyEntryToWork(layer, t0, segLen, wl.residual.input, wl)
+			this.#copyDResToWork(t0, segLen, wl.residual.gradients.output)
 
 			// Recompute attention forward for segment s -> xMid, attended, statsM, statsL, qPreNorm, kPreNorm, qRot, projected
 			this.#normalizeForward({
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.attention,
-				source: wl.xSeg,
+				source: wl.residual.input,
 				sourceStride: dimension,
 				sourcePitch: dimension,
-				destination: wl.xNormed,
+				destination: wl.residual.normed,
 				destinationStride: dimension,
 				destinationPitch: dimension,
 				count: segLen,
@@ -3643,14 +3696,14 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: block.projection,
 				columns: dimension,
 				count: segLen,
-				inputOffset: wl.xNormed,
-				outputOffset: wl.projected,
+				inputOffset: wl.residual.normed,
+				outputOffset: wl.residual.projected,
 				outputStride: projection,
 				layer,
 				slices: [
-					{ target: 'attn_q', rowStart: 0, rows: keyed, offset: 0 },
-					{ target: 'attn_k', rowStart: keyed, rows: span, offset: keyed },
-					{ target: 'attn_v', rowStart: keyed + span, rows: span, offset: keyed + span },
+					{ target: 'attn_q', start: 0, rows: keyed, offset: 0 },
+					{ target: 'attn_k', start: keyed, rows: span, offset: keyed },
+					{ target: 'attn_v', start: keyed + span, rows: span, offset: keyed + span },
 				],
 				wl,
 			})
@@ -3660,8 +3713,8 @@ export class GraphicsBackward implements BackwardInterface {
 						buildCopyPass(this.#limits, state, {
 							count: segLen,
 							width: head,
-							source: { offset: wl.projected + 2 * h * head, stride: projection },
-							destination: { offset: wl.qPreNorm + h * head, stride: qWidth },
+							source: { offset: wl.residual.projected + 2 * h * head, stride: projection },
+							destination: { offset: wl.attention.queries.raw + h * head, stride: qWidth },
 						}),
 					)
 				}
@@ -3670,8 +3723,8 @@ export class GraphicsBackward implements BackwardInterface {
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: qWidth,
-						source: { offset: wl.projected, stride: projection },
-						destination: { offset: wl.qPreNorm, stride: qWidth },
+						source: { offset: wl.residual.projected, stride: projection },
+						destination: { offset: wl.attention.queries.raw, stride: qWidth },
 					}),
 				)
 			}
@@ -3679,8 +3732,8 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.projected + keyed, stride: projection },
-					destination: { offset: wl.kPreNorm, stride: span },
+					source: { offset: wl.residual.projected + keyed, stride: projection },
+					destination: { offset: wl.attention.keys.raw, stride: span },
 				}),
 			)
 			if (normed) {
@@ -3688,10 +3741,10 @@ export class GraphicsBackward implements BackwardInterface {
 					layer,
 					target: 'attn_q_norm',
 					baseByteOffset: block.query ?? 0,
-					source: wl.qPreNorm,
+					source: wl.attention.queries.raw,
 					sourceStride: qWidth,
 					sourcePitch: head,
-					destination: wl.qRot,
+					destination: wl.attention.queries.rotated,
 					destinationStride: qWidth,
 					destinationPitch: head,
 					count: segLen,
@@ -3703,14 +3756,14 @@ export class GraphicsBackward implements BackwardInterface {
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: qWidth,
-						source: { offset: wl.qPreNorm, stride: qWidth },
-						destination: { offset: wl.qRot, stride: qWidth },
+						source: { offset: wl.attention.queries.raw, stride: qWidth },
+						destination: { offset: wl.attention.queries.rotated, stride: qWidth },
 					}),
 				)
 			}
 			this.#dispatchCorePass(
 				buildRotatePass(this.#limits, state, this.#rotaryByteOffset, {
-					base: wl.qRot,
+					base: wl.attention.queries.rotated,
 					stride: qWidth,
 					heads: queries,
 					pitch: head,
@@ -3725,16 +3778,16 @@ export class GraphicsBackward implements BackwardInterface {
 				'fwdStats',
 				[state],
 				[
-					wl.qRot,
-					wl.layerK,
-					wl.layerV,
-					wl.attended,
-					wl.statsM,
-					wl.statsL,
-					wl.dAttended,
-					wl.dQ,
-					wl.layerDK,
-					wl.layerDV,
+					wl.attention.queries.rotated,
+					wl.layer.keys,
+					wl.layer.values,
+					wl.attention.output,
+					wl.attention.maxima,
+					wl.attention.denominators,
+					wl.attention.gradients.output,
+					wl.attention.queries.gradients.rotated,
+					wl.layer.gradients.keys,
+					wl.layer.gradients.values,
 					t0,
 					segLen,
 					totalLen,
@@ -3745,15 +3798,15 @@ export class GraphicsBackward implements BackwardInterface {
 				],
 				computePassGroups(segLen * queries, this.#limits),
 			)
-			// Save pre-gate attended in wl.dQPre temporarily if gated, and form post-gate into wl.dQ
-			const outInput = gated ? wl.dQ : wl.attended
+			// Save pre-gate attended in wl.attention.queries.gradients.raw temporarily if gated, and form post-gate into wl.attention.queries.gradients.rotated
+			const outInput = gated ? wl.attention.queries.gradients.rotated : wl.attention.output
 			if (gated) {
 				this.#dispatchCorePass(
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: qWidth,
-						source: { offset: wl.attended, stride: qWidth },
-						destination: { offset: wl.dQ, stride: qWidth },
+						source: { offset: wl.attention.output, stride: qWidth },
+						destination: { offset: wl.attention.queries.gradients.rotated, stride: qWidth },
 					}),
 				)
 				this.#dispatchCorePass(
@@ -3761,19 +3814,23 @@ export class GraphicsBackward implements BackwardInterface {
 						width: qWidth,
 						count: segLen,
 						source: {
-							offset: wl.projected + head,
+							offset: wl.residual.projected + head,
 							stride: projection,
 							span: head,
 							pitch: 2 * head,
 						},
-						destination: { offset: wl.dGateRaw, stride: qWidth },
+						destination: { offset: wl.attention.gradients.gate, stride: qWidth },
 					}),
 				)
 				this.#dispatchCorePass({
 					program: 'scale',
 					bindings: [state],
 					groups: computePassGroups(Math.ceil((segLen * qWidth) / PASS_WORKGROUP), this.#limits),
-					parameters: [wl.dQ, wl.dGateRaw, segLen * qWidth],
+					parameters: [
+						wl.attention.queries.gradients.rotated,
+						wl.attention.gradients.gate,
+						segLen * qWidth,
+					],
 				})
 			}
 			this.#linearGroupForward({
@@ -3781,16 +3838,16 @@ export class GraphicsBackward implements BackwardInterface {
 				columns: qWidth,
 				count: segLen,
 				inputOffset: outInput,
-				outputOffset: wl.xMid,
+				outputOffset: wl.residual.middle,
 				outputStride: dimension,
 				layer,
-				slices: [{ target: 'attn_output', rowStart: 0, rows: dimension, offset: 0 }],
+				slices: [{ target: 'attn_output', start: 0, rows: dimension, offset: 0 }],
 				wl,
 			})
 			this.#dispatchCorePass(
 				buildAddPass(this.#limits, state, {
-					base: wl.xMid,
-					source: wl.xSeg,
+					base: wl.residual.middle,
+					source: wl.residual.input,
 					length: segLen * dimension,
 				}),
 			)
@@ -3804,29 +3861,29 @@ export class GraphicsBackward implements BackwardInterface {
 				columns: qWidth,
 				count: segLen,
 				xOffset: outInput,
-				dyOffset: wl.dXMid,
+				dyOffset: wl.residual.gradients.middle,
 				dyStride: dimension,
-				dxOffset: wl.dAttended,
+				dxOffset: wl.attention.gradients.output,
 				layer,
-				slices: [{ target: 'attn_output', rowStart: 0, rows: dimension, offset: 0 }],
+				slices: [{ target: 'attn_output', start: 0, rows: dimension, offset: 0 }],
 				wl,
 			})
 			if (gated) {
-				// gateBwd reads pre-gate attended (wl.attended), rawGate (wl.projected), dy (wl.dAttended)
-				// writes dAttended (wl.dQPre) and dGateRaw (wl.dGateRaw)
+				// gateBwd reads pre-gate attended (wl.attention.output), rawGate (wl.residual.projected), dy (wl.attention.gradients.output)
+				// writes dAttended (wl.attention.queries.gradients.raw) and dGateRaw (wl.attention.gradients.gate)
 				this.#dispatchBwdPass(
 					'gateBwd',
 					'main',
 					[state],
 					[
-						wl.attended,
-						wl.projected,
+						wl.attention.output,
+						wl.residual.projected,
 						projection,
 						head,
 						queries,
-						wl.dAttended,
-						wl.dQPre,
-						wl.dGateRaw,
+						wl.attention.gradients.output,
+						wl.attention.queries.gradients.raw,
+						wl.attention.gradients.gate,
 						segLen,
 					],
 					computePassGroups(Math.ceil((segLen * qWidth) / PASS_WORKGROUP), this.#limits),
@@ -3835,24 +3892,24 @@ export class GraphicsBackward implements BackwardInterface {
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: qWidth,
-						source: { offset: wl.dQPre, stride: qWidth },
-						destination: { offset: wl.dAttended, stride: qWidth },
+						source: { offset: wl.attention.queries.gradients.raw, stride: qWidth },
+						destination: { offset: wl.attention.gradients.output, stride: qWidth },
 					}),
 				)
 			}
 
-			// Attention backward: bwdQ -> wl.dQ, bwdKV -> accumulates into layerDK[0..t1], layerDV[0..t1]
+			// Attention backward: bwdQ -> wl.attention.queries.gradients.rotated, bwdKV -> accumulates into layerDK[0..t1], layerDV[0..t1]
 			const attendParams = [
-				wl.qRot,
-				wl.layerK,
-				wl.layerV,
-				wl.attended,
-				wl.statsM,
-				wl.statsL,
-				wl.dAttended,
-				wl.dQ,
-				wl.layerDK,
-				wl.layerDV,
+				wl.attention.queries.rotated,
+				wl.layer.keys,
+				wl.layer.values,
+				wl.attention.output,
+				wl.attention.maxima,
+				wl.attention.denominators,
+				wl.attention.gradients.output,
+				wl.attention.queries.gradients.rotated,
+				wl.layer.gradients.keys,
+				wl.layer.gradients.values,
 				t0,
 				segLen,
 				totalLen,
@@ -3881,23 +3938,23 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.layerDK + t0 * span, stride: span },
-					destination: { offset: wl.dKSeg, stride: span },
+					source: { offset: wl.layer.gradients.keys + t0 * span, stride: span },
+					destination: { offset: wl.attention.keys.gradients.segment, stride: span },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.layerDV + t0 * span, stride: span },
-					destination: { offset: wl.dVSeg, stride: span },
+					source: { offset: wl.layer.gradients.values + t0 * span, stride: span },
+					destination: { offset: wl.attention.values.gradient, stride: span },
 				}),
 			)
 
 			// Inverse RoPE on dQ and dKSeg
 			this.#dispatchCorePass(
 				buildRotatePass(this.#limits, state, this.#rotaryByteOffset, {
-					base: wl.dQ,
+					base: wl.attention.queries.gradients.rotated,
 					stride: qWidth,
 					heads: queries,
 					pitch: head,
@@ -3910,7 +3967,7 @@ export class GraphicsBackward implements BackwardInterface {
 			)
 			this.#dispatchCorePass(
 				buildRotatePass(this.#limits, state, this.#rotaryByteOffset, {
-					base: wl.dKSeg,
+					base: wl.attention.keys.gradients.segment,
 					stride: span,
 					heads: groups,
 					pitch: head,
@@ -3928,10 +3985,10 @@ export class GraphicsBackward implements BackwardInterface {
 					layer,
 					target: 'attn_q_norm',
 					baseByteOffset: block.query ?? 0,
-					xOffset: wl.qPreNorm,
-					dyOffset: wl.dQ,
-					dxOffset: wl.dQPre,
-					scalesOffset: wl.normScales,
+					xOffset: wl.attention.queries.raw,
+					dyOffset: wl.attention.queries.gradients.rotated,
+					dxOffset: wl.attention.queries.gradients.raw,
+					scalesOffset: wl.residual.scales,
 					rows: segLen * queries,
 					width: head,
 					accumulateDx: false,
@@ -3940,10 +3997,10 @@ export class GraphicsBackward implements BackwardInterface {
 					layer,
 					target: 'attn_k_norm',
 					baseByteOffset: block.key ?? 0,
-					xOffset: wl.kPreNorm,
-					dyOffset: wl.dKSeg,
-					dxOffset: wl.dKPre,
-					scalesOffset: wl.normScales,
+					xOffset: wl.attention.keys.raw,
+					dyOffset: wl.attention.keys.gradients.segment,
+					dxOffset: wl.attention.keys.gradients.raw,
+					scalesOffset: wl.residual.scales,
 					rows: segLen * groups,
 					width: head,
 					accumulateDx: false,
@@ -3953,16 +4010,16 @@ export class GraphicsBackward implements BackwardInterface {
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: qWidth,
-						source: { offset: wl.dQ, stride: qWidth },
-						destination: { offset: wl.dQPre, stride: qWidth },
+						source: { offset: wl.attention.queries.gradients.rotated, stride: qWidth },
+						destination: { offset: wl.attention.queries.gradients.raw, stride: qWidth },
 					}),
 				)
 				this.#dispatchCorePass(
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: span,
-						source: { offset: wl.dKSeg, stride: span },
-						destination: { offset: wl.dKPre, stride: span },
+						source: { offset: wl.attention.keys.gradients.segment, stride: span },
+						destination: { offset: wl.attention.keys.gradients.raw, stride: span },
 					}),
 				)
 			}
@@ -3974,16 +4031,22 @@ export class GraphicsBackward implements BackwardInterface {
 						buildCopyPass(this.#limits, state, {
 							count: segLen,
 							width: head,
-							source: { offset: wl.dQPre + h * head, stride: qWidth },
-							destination: { offset: wl.dProjected + 2 * h * head, stride: projection },
+							source: { offset: wl.attention.queries.gradients.raw + h * head, stride: qWidth },
+							destination: {
+								offset: wl.residual.gradients.projected + 2 * h * head,
+								stride: projection,
+							},
 						}),
 					)
 					this.#dispatchCorePass(
 						buildCopyPass(this.#limits, state, {
 							count: segLen,
 							width: head,
-							source: { offset: wl.dGateRaw + h * head, stride: qWidth },
-							destination: { offset: wl.dProjected + (2 * h + 1) * head, stride: projection },
+							source: { offset: wl.attention.gradients.gate + h * head, stride: qWidth },
+							destination: {
+								offset: wl.residual.gradients.projected + (2 * h + 1) * head,
+								stride: projection,
+							},
 						}),
 					)
 				}
@@ -3992,8 +4055,8 @@ export class GraphicsBackward implements BackwardInterface {
 					buildCopyPass(this.#limits, state, {
 						count: segLen,
 						width: qWidth,
-						source: { offset: wl.dQPre, stride: qWidth },
-						destination: { offset: wl.dProjected, stride: projection },
+						source: { offset: wl.attention.queries.gradients.raw, stride: qWidth },
+						destination: { offset: wl.residual.gradients.projected, stride: projection },
 					}),
 				)
 			}
@@ -4001,28 +4064,31 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.dKPre, stride: span },
-					destination: { offset: wl.dProjected + keyed, stride: projection },
+					source: { offset: wl.attention.keys.gradients.raw, stride: span },
+					destination: { offset: wl.residual.gradients.projected + keyed, stride: projection },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: span,
-					source: { offset: wl.dVSeg, stride: span },
-					destination: { offset: wl.dProjected + keyed + span, stride: projection },
+					source: { offset: wl.attention.values.gradient, stride: span },
+					destination: {
+						offset: wl.residual.gradients.projected + keyed + span,
+						stride: projection,
+					},
 				}),
 			)
 
-			// Recompute xNormed = attn_norm(xSeg) (feedBackward reused wl.xNormed)
+			// Recompute xNormed = attn_norm(xSeg) (feedBackward reused wl.residual.normed)
 			this.#normalizeForward({
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.attention,
-				source: wl.xSeg,
+				source: wl.residual.input,
 				sourceStride: dimension,
 				sourcePitch: dimension,
-				destination: wl.xNormed,
+				destination: wl.residual.normed,
 				destinationStride: dimension,
 				destinationPitch: dimension,
 				count: segLen,
@@ -4034,15 +4100,15 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: block.projection,
 				columns: dimension,
 				count: segLen,
-				xOffset: wl.xNormed,
-				dyOffset: wl.dProjected,
+				xOffset: wl.residual.normed,
+				dyOffset: wl.residual.gradients.projected,
 				dyStride: projection,
-				dxOffset: wl.dNormed,
+				dxOffset: wl.residual.gradients.normed,
 				layer,
 				slices: [
-					{ target: 'attn_q', rowStart: 0, rows: keyed, offset: 0 },
-					{ target: 'attn_k', rowStart: keyed, rows: span, offset: keyed },
-					{ target: 'attn_v', rowStart: keyed + span, rows: span, offset: keyed + span },
+					{ target: 'attn_q', start: 0, rows: keyed, offset: 0 },
+					{ target: 'attn_k', start: keyed, rows: span, offset: keyed },
+					{ target: 'attn_v', start: keyed + span, rows: span, offset: keyed + span },
 				],
 				wl,
 			})
@@ -4051,15 +4117,15 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.attention,
-				xOffset: wl.xSeg,
-				dyOffset: wl.dNormed,
-				dxOffset: wl.dXMid,
-				scalesOffset: wl.normScales,
+				xOffset: wl.residual.input,
+				dyOffset: wl.residual.gradients.normed,
+				dxOffset: wl.residual.gradients.middle,
+				scalesOffset: wl.residual.scales,
 				rows: segLen,
 				width: dimension,
 				accumulateDx: true,
 			})
-			this.#copyWorkToDRes(wl.dXMid, t0, segLen)
+			this.#copyWorkToDRes(wl.residual.gradients.middle, t0, segLen)
 		}
 	}
 
@@ -4085,8 +4151,8 @@ export class GraphicsBackward implements BackwardInterface {
 		const state = this.#stateBinding()
 
 		// Zero reverse-time dState and dsFuture before the last segment.
-		this.#zeroWorkRange(wl.dState, matLen)
-		this.#zeroWorkRange(wl.dsFuture, winLen)
+		this.#zeroWorkRange(wl.delta.recurrence.state, matLen)
+		this.#zeroWorkRange(wl.delta.convolution.carry, winLen)
 
 		const convSec = this.#resolveSectionSource(layer, 'ssm_conv1d')
 		const tapBufIdx = convSec === undefined ? 1 : convSec.buffer
@@ -4110,20 +4176,20 @@ export class GraphicsBackward implements BackwardInterface {
 			const boundFloatOff = (deltaLayerOrd * segments.length + s) * deltaBoundStride
 
 			// Load segment inputs, boundary (convWin, trajS[0]), and upstream dOut.
-			this.#copyEntryToWork(layer, t0, segLen, wl.xSeg, wl)
-			this.#copyDResToWork(t0, segLen, wl.dOut)
-			this.#copyBoundsToWork(boundFloatOff, wl.convWin, winLen)
-			this.#copyBoundsToWork(boundFloatOff + winLen, wl.trajS, matLen)
+			this.#copyEntryToWork(layer, t0, segLen, wl.residual.input, wl)
+			this.#copyDResToWork(t0, segLen, wl.residual.gradients.output)
+			this.#copyBoundsToWork(boundFloatOff, wl.delta.convolution.window, winLen)
+			this.#copyBoundsToWork(boundFloatOff + winLen, wl.delta.recurrence.trajectory, matLen)
 
 			// Recompute segment forward from boundary.
 			this.#normalizeForward({
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.delta,
-				source: wl.xSeg,
+				source: wl.residual.input,
 				sourceStride: dimension,
 				sourcePitch: dimension,
-				destination: wl.xNormed,
+				destination: wl.residual.normed,
 				destinationStride: dimension,
 				destinationPitch: dimension,
 				count: segLen,
@@ -4134,22 +4200,22 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: block.projection,
 				columns: dimension,
 				count: segLen,
-				inputOffset: wl.xNormed,
-				outputOffset: wl.projected,
+				inputOffset: wl.residual.normed,
+				outputOffset: wl.residual.projected,
 				outputStride: stride,
 				layer,
 				slices: [
-					{ target: 'attn_qkv', rowStart: 0, rows: channels, offset: 0 },
-					{ target: 'attn_gate', rowStart: channels, rows: inner, offset: channels },
+					{ target: 'attn_qkv', start: 0, rows: channels, offset: 0 },
+					{ target: 'attn_gate', start: channels, rows: inner, offset: channels },
 					{
 						target: 'ssm_beta',
-						rowStart: channels + inner,
+						start: channels + inner,
 						rows: values,
 						offset: channels + inner,
 					},
 					{
 						target: 'ssm_alpha',
-						rowStart: channels + inner + values,
+						start: channels + inner + values,
 						rows: values,
 						offset: channels + inner + values,
 					},
@@ -4160,40 +4226,40 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: channels,
-					source: { offset: wl.projected, stride },
-					destination: { offset: wl.preConv, stride: channels },
+					source: { offset: wl.residual.projected, stride },
+					destination: { offset: wl.delta.convolution.input, stride: channels },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.projected + channels, stride },
-					destination: { offset: wl.zGate, stride: inner },
+					source: { offset: wl.residual.projected + channels, stride },
+					destination: { offset: wl.delta.gates.output, stride: inner },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: values,
-					source: { offset: wl.projected + channels + inner, stride },
-					destination: { offset: wl.betaSig, stride: values },
+					source: { offset: wl.residual.projected + channels + inner, stride },
+					destination: { offset: wl.delta.gates.beta, stride: values },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: values,
-					source: { offset: wl.projected + channels + inner + values, stride },
-					destination: { offset: wl.alphaRaw, stride: values },
+					source: { offset: wl.residual.projected + channels + inner + values, stride },
+					destination: { offset: wl.delta.gates.alpha, stride: values },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: values,
-					source: { offset: wl.alphaRaw, stride: values },
-					destination: { offset: wl.decayVal, stride: values },
+					source: { offset: wl.delta.gates.alpha, stride: values },
+					destination: { offset: wl.delta.gates.decay, stride: values },
 				}),
 			)
 			// Convolve forward -> convSum (pre-SiLU) and postConv (post-SiLU, pre-unit)
@@ -4206,12 +4272,12 @@ export class GraphicsBackward implements BackwardInterface {
 					{ buffer: 3, offset: 0, size: this.#gradBuf.size },
 				],
 				[
-					wl.preConv,
-					wl.convSum,
-					wl.convWin,
-					wl.dPostConv,
-					wl.dsFuture,
-					wl.postConv,
+					wl.delta.convolution.input,
+					wl.delta.convolution.sum,
+					wl.delta.convolution.window,
+					wl.delta.convolution.gradient,
+					wl.delta.convolution.carry,
+					wl.delta.convolution.output,
 					tapWordOff,
 					0,
 					segLen,
@@ -4225,13 +4291,13 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: 2 * qkWidth,
-					source: { offset: wl.postConv, stride: channels },
-					destination: { offset: wl.qkUnit, stride: 2 * qkWidth },
+					source: { offset: wl.delta.convolution.output, stride: channels },
+					destination: { offset: wl.delta.unit.values, stride: 2 * qkWidth },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildUnitPass(this.#limits, state, {
-					base: wl.qkUnit,
+					base: wl.delta.unit.values,
 					stride: 2 * qkWidth,
 					rows: 2 * keys,
 					width: head,
@@ -4240,14 +4306,14 @@ export class GraphicsBackward implements BackwardInterface {
 				}),
 			)
 			// Pack compact q (dQkUnit), k (dQkUnit + segLen*qkWidth), v (dPostConv) for deltaRecurBwd
-			const qOff = wl.dQkUnit
-			const kOff = wl.dQkUnit + segLen * qkWidth
-			const vOff = wl.dPostConv
+			const qOff = wl.delta.unit.gradient
+			const kOff = wl.delta.unit.gradient + segLen * qkWidth
+			const vOff = wl.delta.convolution.gradient
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: qkWidth,
-					source: { offset: wl.qkUnit, stride: 2 * qkWidth },
+					source: { offset: wl.delta.unit.values, stride: 2 * qkWidth },
 					destination: { offset: qOff, stride: qkWidth },
 				}),
 			)
@@ -4255,7 +4321,7 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: qkWidth,
-					source: { offset: wl.qkUnit + qkWidth, stride: 2 * qkWidth },
+					source: { offset: wl.delta.unit.values + qkWidth, stride: 2 * qkWidth },
 					destination: { offset: kOff, stride: qkWidth },
 				}),
 			)
@@ -4263,7 +4329,7 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.postConv + 2 * qkWidth, stride: channels },
+					source: { offset: wl.delta.convolution.output + 2 * qkWidth, stride: channels },
 					destination: { offset: vOff, stride: inner },
 				}),
 			)
@@ -4271,8 +4337,8 @@ export class GraphicsBackward implements BackwardInterface {
 				buildSigmoidPass(this.#limits, state, {
 					width: values,
 					count: segLen,
-					source: { offset: wl.betaSig, stride: values, span: values, pitch: values },
-					destination: { offset: wl.betaSig, stride: values },
+					source: { offset: wl.delta.gates.beta, stride: values, span: values, pitch: values },
+					destination: { offset: wl.delta.gates.beta, stride: values },
 				}),
 			)
 			this.#dispatchCorePass(
@@ -4287,7 +4353,7 @@ export class GraphicsBackward implements BackwardInterface {
 						...(factorSec === undefined ? {} : { factorBuffer: factorSec.buffer }),
 					},
 					{
-						base: wl.decayVal,
+						base: wl.delta.gates.decay,
 						stride: values,
 						width: values,
 						count: segLen,
@@ -4298,17 +4364,17 @@ export class GraphicsBackward implements BackwardInterface {
 				qOff,
 				kOff,
 				vOff,
-				wl.betaSig,
-				wl.decayVal,
-				wl.trajS,
-				wl.recurOut,
-				wl.dRecurOut,
-				wl.dState,
-				wl.dqHead,
-				wl.dkHead,
-				wl.dvRec,
-				wl.dBeta,
-				wl.dDecay,
+				wl.delta.gates.beta,
+				wl.delta.gates.decay,
+				wl.delta.recurrence.trajectory,
+				wl.delta.recurrence.output,
+				wl.delta.recurrence.gradients.output,
+				wl.delta.recurrence.state,
+				wl.delta.recurrence.gradients.queries,
+				wl.delta.recurrence.gradients.keys,
+				wl.delta.recurrence.gradients.values,
+				wl.delta.gates.gradients.beta,
+				wl.delta.gates.gradients.decay,
 				segLen,
 				keys,
 				values,
@@ -4326,10 +4392,10 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'ssm_norm',
 				baseByteOffset: block.norm,
-				source: wl.recurOut,
+				source: wl.delta.recurrence.output,
 				sourceStride: inner,
 				sourcePitch: head,
-				destination: wl.ssmNormed,
+				destination: wl.delta.normed.output,
 				destinationStride: inner,
 				destinationPitch: head,
 				count: segLen,
@@ -4340,22 +4406,22 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.zGate, stride: inner },
-					destination: { offset: wl.gated, stride: 2 * inner },
+					source: { offset: wl.delta.gates.output, stride: inner },
+					destination: { offset: wl.residual.gated, stride: 2 * inner },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.ssmNormed, stride: inner },
-					destination: { offset: wl.gated + inner, stride: 2 * inner },
+					source: { offset: wl.delta.normed.output, stride: inner },
+					destination: { offset: wl.residual.gated + inner, stride: 2 * inner },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildGatePass(this.#limits, state, {
-					source: wl.gated,
-					destination: wl.product,
+					source: wl.residual.gated,
+					destination: wl.residual.product,
 					width: inner,
 					count: segLen,
 				}),
@@ -4364,17 +4430,17 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: [block.output],
 				columns: inner,
 				count: segLen,
-				inputOffset: wl.product,
-				outputOffset: wl.xMid,
+				inputOffset: wl.residual.product,
+				outputOffset: wl.residual.middle,
 				outputStride: dimension,
 				layer,
-				slices: [{ target: 'ssm_out', rowStart: 0, rows: dimension, offset: 0 }],
+				slices: [{ target: 'ssm_out', start: 0, rows: dimension, offset: 0 }],
 				wl,
 			})
 			this.#dispatchCorePass(
 				buildAddPass(this.#limits, state, {
-					base: wl.xMid,
-					source: wl.xSeg,
+					base: wl.residual.middle,
+					source: wl.residual.input,
 					length: segLen * dimension,
 				}),
 			)
@@ -4387,22 +4453,22 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.zGate, stride: inner },
-					destination: { offset: wl.gated, stride: 2 * inner },
+					source: { offset: wl.delta.gates.output, stride: inner },
+					destination: { offset: wl.residual.gated, stride: 2 * inner },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.ssmNormed, stride: inner },
-					destination: { offset: wl.gated + inner, stride: 2 * inner },
+					source: { offset: wl.delta.normed.output, stride: inner },
+					destination: { offset: wl.residual.gated + inner, stride: 2 * inner },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildGatePass(this.#limits, state, {
-					source: wl.gated,
-					destination: wl.product,
+					source: wl.residual.gated,
+					destination: wl.residual.product,
 					width: inner,
 					count: segLen,
 				}),
@@ -4413,12 +4479,12 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: [block.output],
 				columns: inner,
 				count: segLen,
-				xOffset: wl.product,
-				dyOffset: wl.dXMid,
+				xOffset: wl.residual.product,
+				dyOffset: wl.residual.gradients.middle,
 				dyStride: dimension,
-				dxOffset: wl.dProduct,
+				dxOffset: wl.residual.gradients.product,
 				layer,
-				slices: [{ target: 'ssm_out', rowStart: 0, rows: dimension, offset: 0 }],
+				slices: [{ target: 'ssm_out', start: 0, rows: dimension, offset: 0 }],
 				wl,
 			})
 			// Backward through SiLU(zGate) * ssmNormed -> dGated = [dZGate, dSsmNormed]
@@ -4426,23 +4492,29 @@ export class GraphicsBackward implements BackwardInterface {
 				'swigluBwd',
 				'main',
 				[state],
-				[wl.gated, wl.dProduct, wl.dGated, inner, segLen],
+				[
+					wl.residual.gated,
+					wl.residual.gradients.product,
+					wl.residual.gradients.gated,
+					inner,
+					segLen,
+				],
 				computePassGroups(Math.ceil((segLen * inner) / PASS_WORKGROUP), this.#limits),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.dGated, stride: 2 * inner },
-					destination: { offset: wl.dZGate, stride: inner },
+					source: { offset: wl.residual.gradients.gated, stride: 2 * inner },
+					destination: { offset: wl.delta.gates.gradients.output, stride: inner },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.dGated + inner, stride: 2 * inner },
-					destination: { offset: wl.dSsmNormed, stride: inner },
+					source: { offset: wl.residual.gradients.gated + inner, stride: 2 * inner },
+					destination: { offset: wl.delta.normed.gradient, stride: inner },
 				}),
 			)
 			// Backward through ssm_norm -> dRecurOut
@@ -4450,15 +4522,15 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'ssm_norm',
 				baseByteOffset: block.norm,
-				xOffset: wl.recurOut,
-				dyOffset: wl.dSsmNormed,
-				dxOffset: wl.dRecurOut,
-				scalesOffset: wl.normScales,
+				xOffset: wl.delta.recurrence.output,
+				dyOffset: wl.delta.normed.gradient,
+				dxOffset: wl.delta.recurrence.gradients.output,
+				scalesOffset: wl.residual.scales,
 				rows: segLen * values,
 				width: head,
 				accumulateDx: false,
 			})
-			// Backward through DeltaNet recurrence (updates wl.dState in place!)
+			// Backward through DeltaNet recurrence (updates wl.delta.recurrence.state in place!)
 			this.#dispatchBwdPass(
 				'deltaRecurBwd',
 				'bwdHead',
@@ -4474,20 +4546,20 @@ export class GraphicsBackward implements BackwardInterface {
 				recurParams,
 				computePassGroups(Math.ceil((segLen * qkWidth) / PASS_WORKGROUP), this.#limits),
 			)
-			// Backward through unit-normalization of Q and K (pre-unit is in wl.postConv, post-unit in wl.qkUnit, dY in qOff/kOff)
-			// Write dPreUnit Q into wl.dPostConv[0..qkWidth], dPreUnit K into wl.dPostConv[qkWidth..2*qkWidth], dV into wl.dPostConv[2*qkWidth..channels]
+			// Backward through unit-normalization of Q and K (pre-unit is in wl.delta.convolution.output, post-unit in wl.delta.unit.values, dY in qOff/kOff)
+			// Write dPreUnit Q into wl.delta.convolution.gradient[0..qkWidth], dPreUnit K into wl.delta.convolution.gradient[qkWidth..2*qkWidth], dV into wl.delta.convolution.gradient[2*qkWidth..channels]
 			this.#dispatchBwdPass(
 				'unitBwd',
 				'main',
 				[state],
 				[
-					wl.postConv,
+					wl.delta.convolution.output,
 					channels,
-					wl.qkUnit,
+					wl.delta.unit.values,
 					2 * qkWidth,
 					qOff,
 					qkWidth,
-					wl.dPostConv,
+					wl.delta.convolution.gradient,
 					channels,
 					keys,
 					head,
@@ -4501,13 +4573,13 @@ export class GraphicsBackward implements BackwardInterface {
 				'main',
 				[state],
 				[
-					wl.postConv + qkWidth,
+					wl.delta.convolution.output + qkWidth,
 					channels,
-					wl.qkUnit + qkWidth,
+					wl.delta.unit.values + qkWidth,
 					2 * qkWidth,
 					kOff,
 					qkWidth,
-					wl.dPostConv + qkWidth,
+					wl.delta.convolution.gradient + qkWidth,
 					channels,
 					keys,
 					head,
@@ -4520,11 +4592,11 @@ export class GraphicsBackward implements BackwardInterface {
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.dvRec, stride: inner },
-					destination: { offset: wl.dPostConv + 2 * qkWidth, stride: channels },
+					source: { offset: wl.delta.recurrence.gradients.values, stride: inner },
+					destination: { offset: wl.delta.convolution.gradient + 2 * qkWidth, stride: channels },
 				}),
 			)
-			// Backward through 4-tap depthwise conv1d + SiLU (updates dsFuture in place, writes dPreConv into wl.postConv)
+			// Backward through 4-tap depthwise conv1d + SiLU (updates dsFuture in place, writes dPreConv into wl.delta.convolution.output)
 			this.#dispatchBwdPass(
 				'convolveBwd',
 				'bwd',
@@ -4534,12 +4606,12 @@ export class GraphicsBackward implements BackwardInterface {
 					{ buffer: 3, offset: 0, size: this.#gradBuf.size },
 				],
 				[
-					wl.preConv,
-					wl.convSum,
-					wl.convWin,
-					wl.dPostConv,
-					wl.dsFuture,
-					wl.postConv,
+					wl.delta.convolution.input,
+					wl.delta.convolution.sum,
+					wl.delta.convolution.window,
+					wl.delta.convolution.gradient,
+					wl.delta.convolution.carry,
+					wl.delta.convolution.output,
 					tapWordOff,
 					convSec?.active?.offset ?? 0,
 					segLen,
@@ -4559,12 +4631,12 @@ export class GraphicsBackward implements BackwardInterface {
 					{ buffer: 3, offset: 0, size: this.#gradBuf.size },
 				],
 				[
-					wl.alphaRaw,
-					wl.betaSig,
-					wl.dBeta,
-					wl.dDecay,
-					wl.dBetaRaw,
-					wl.dAlphaRaw,
+					wl.delta.gates.alpha,
+					wl.delta.gates.beta,
+					wl.delta.gates.gradients.beta,
+					wl.delta.gates.gradients.decay,
+					wl.delta.gates.gradients.raw,
+					wl.delta.gates.gradients.alpha,
 					biasWordOff,
 					factorWordOff,
 					biasSec?.active?.offset ?? 0,
@@ -4577,37 +4649,40 @@ export class GraphicsBackward implements BackwardInterface {
 				computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
 			)
 
-			// Pack [dPreConv (in wl.postConv), dZGate, dBetaRaw, dAlphaRaw] into wl.dProjected
+			// Pack [dPreConv (in wl.delta.convolution.output), dZGate, dBetaRaw, dAlphaRaw] into wl.residual.gradients.projected
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: channels,
-					source: { offset: wl.postConv, stride: channels },
-					destination: { offset: wl.dProjected, stride },
+					source: { offset: wl.delta.convolution.output, stride: channels },
+					destination: { offset: wl.residual.gradients.projected, stride },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: inner,
-					source: { offset: wl.dZGate, stride: inner },
-					destination: { offset: wl.dProjected + channels, stride },
+					source: { offset: wl.delta.gates.gradients.output, stride: inner },
+					destination: { offset: wl.residual.gradients.projected + channels, stride },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: values,
-					source: { offset: wl.dBetaRaw, stride: values },
-					destination: { offset: wl.dProjected + channels + inner, stride },
+					source: { offset: wl.delta.gates.gradients.raw, stride: values },
+					destination: { offset: wl.residual.gradients.projected + channels + inner, stride },
 				}),
 			)
 			this.#dispatchCorePass(
 				buildCopyPass(this.#limits, state, {
 					count: segLen,
 					width: values,
-					source: { offset: wl.dAlphaRaw, stride: values },
-					destination: { offset: wl.dProjected + channels + inner + values, stride },
+					source: { offset: wl.delta.gates.gradients.alpha, stride: values },
+					destination: {
+						offset: wl.residual.gradients.projected + channels + inner + values,
+						stride,
+					},
 				}),
 			)
 
@@ -4616,10 +4691,10 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.delta,
-				source: wl.xSeg,
+				source: wl.residual.input,
 				sourceStride: dimension,
 				sourcePitch: dimension,
-				destination: wl.xNormed,
+				destination: wl.residual.normed,
 				destinationStride: dimension,
 				destinationPitch: dimension,
 				count: segLen,
@@ -4630,23 +4705,23 @@ export class GraphicsBackward implements BackwardInterface {
 				runs: block.projection,
 				columns: dimension,
 				count: segLen,
-				xOffset: wl.xNormed,
-				dyOffset: wl.dProjected,
+				xOffset: wl.residual.normed,
+				dyOffset: wl.residual.gradients.projected,
 				dyStride: stride,
-				dxOffset: wl.dNormed,
+				dxOffset: wl.residual.gradients.normed,
 				layer,
 				slices: [
-					{ target: 'attn_qkv', rowStart: 0, rows: channels, offset: 0 },
-					{ target: 'attn_gate', rowStart: channels, rows: inner, offset: channels },
+					{ target: 'attn_qkv', start: 0, rows: channels, offset: 0 },
+					{ target: 'attn_gate', start: channels, rows: inner, offset: channels },
 					{
 						target: 'ssm_beta',
-						rowStart: channels + inner,
+						start: channels + inner,
 						rows: values,
 						offset: channels + inner,
 					},
 					{
 						target: 'ssm_alpha',
-						rowStart: channels + inner + values,
+						start: channels + inner + values,
 						rows: values,
 						offset: channels + inner + values,
 					},
@@ -4657,15 +4732,15 @@ export class GraphicsBackward implements BackwardInterface {
 				layer,
 				target: 'attn_norm',
 				baseByteOffset: block.delta,
-				xOffset: wl.xSeg,
-				dyOffset: wl.dNormed,
-				dxOffset: wl.dXMid,
-				scalesOffset: wl.normScales,
+				xOffset: wl.residual.input,
+				dyOffset: wl.residual.gradients.normed,
+				dxOffset: wl.residual.gradients.middle,
+				scalesOffset: wl.residual.scales,
 				rows: segLen,
 				width: dimension,
 				accumulateDx: true,
 			})
-			this.#copyWorkToDRes(wl.dXMid, t0, segLen)
+			this.#copyWorkToDRes(wl.residual.gradients.middle, t0, segLen)
 		}
 	}
 
