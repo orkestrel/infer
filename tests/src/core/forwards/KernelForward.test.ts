@@ -1,27 +1,40 @@
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
-import { Adapter, Backbone, computeMemoryLayout, isInferError, KernelForward } from '@src/core'
+import {
+	Adapter,
+	Backbone,
+	computeMemoryLayout,
+	isInferError,
+	KernelForward,
+	Section,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyWeights,
 	computeHybridRegions,
+	computeMoEReference,
 	computeReferenceFeature,
 	computeReferenceLogits,
 	computeRelativeError,
 	createBackboneOptions,
+	createBatchSchedulerFixture,
 	createRecordingExecutor,
+	createRecordingExpertPager,
 	createRecordingForward,
 	createRoundOptions,
 	HYBRID_MEMORY_DIGEST,
 	matchesBits,
 	matchesForwardRun,
 	predictCold,
+	QUANT_MOE_ARCHITECTURE,
 	readForwardRun,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
+	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 
 const BASE = buildTinyBase()
@@ -623,5 +636,219 @@ describe('KernelForward', () => {
 			check: () => undefined,
 		})
 		expect(matchesBits(resumed, expected)).toBe(true)
+	})
+
+	describe('granitemoe MoE forward, lookahead, and 3D overlays', () => {
+		it(
+			'matches the independent FP64 reference on F32 and Q4_K/Q6_K granitemoe bases across predict, verify, score, batch, and embed',
+			{ timeout: 20_000 },
+			async () => {
+				const f32Bytes = buildMoEBase({
+					architecture: TINY_MOE_ARCHITECTURE,
+					format: 'F32',
+					seed: 17,
+				})
+				const quantBytes = buildMoEBase({
+					architecture: QUANT_MOE_ARCHITECTURE,
+					format: 'Q4_K',
+					seed: 29,
+				})
+				const sequence = [1, 5, 9, 3, 12]
+				for (const [label, bytes, tolerance] of [
+					['F32', f32Bytes, 1e-4],
+					['Q4_K', quantBytes, 2e-2],
+				] as const) {
+					const refAll = computeMoEReference(bytes, sequence)
+					const refLast = Float32Array.from(
+						requireValue(refAll.at(-1), `${label} reference logits`),
+					)
+					const wasmOpts = await createRoundOptions(bytes, 16)
+					onTestFinished(() => wasmOpts.executor.destroy())
+					const wasmForward = new KernelForward(wasmOpts)
+					const wasmLogits = await wasmForward.predict({
+						sequence,
+						past: 0,
+						check: () => undefined,
+					})
+					expect(computeRelativeError(refLast, wasmLogits)).toBeLessThan(tolerance)
+
+					// Continuation from cache matches cold predict bit for bit in strict mode.
+					const splitOpts = await createRoundOptions(bytes, 16)
+					onTestFinished(() => splitOpts.executor.destroy())
+					const splitForward = new KernelForward(splitOpts)
+					await splitForward.prefill({
+						sequence: sequence.slice(0, 3),
+						past: 0,
+						check: () => undefined,
+					})
+					const continued = await splitForward.predict({
+						sequence,
+						past: 3,
+						check: () => undefined,
+					})
+					expect(matchesBits(continued, wasmLogits)).toBe(true)
+
+					// Score matches exact FP64 cross-entropy loss (prompt = 1 scores tokens 1..N-1 from rows 0..N-2).
+					const scored = await wasmForward.score({ sequence, prompt: 1, check: () => undefined })
+					let totalLoss = 0
+					for (let pos = 0; pos < sequence.length - 1; pos += 1) {
+						const row = requireValue(refAll[pos], 'ref row')
+						const target = sequence[pos + 1] ?? 0
+						let peak = Number.NEGATIVE_INFINITY
+						for (let v = 0; v < row.length; v += 1) peak = Math.max(peak, row[v] ?? 0)
+						let mass = 0
+						for (let v = 0; v < row.length; v += 1) mass += Math.exp((row[v] ?? 0) - peak)
+						totalLoss += -((row[target] ?? 0) - peak - Math.log(mass))
+					}
+					const expectedLoss = totalLoss / (sequence.length - 1)
+					expect(Math.abs(scored.loss - expectedLoss)).toBeLessThan(tolerance)
+
+					// Verify and embed run cleanly.
+					const round = await wasmForward.verify({
+						sequence,
+						past: 0,
+						count: 2,
+						check: () => undefined,
+					})
+					expect(round.logits).toHaveLength(2)
+					expect(matchesBits(requireValue(round.logits.at(-1), 'verify last'), wasmLogits)).toBe(
+						true,
+					)
+					const feature = await wasmForward.embed({
+						tokens: sequence,
+						depth: 2,
+						check: () => undefined,
+					})
+					expect(feature.length).toBe(wasmOpts.context.architecture.dimension)
+
+					// Batch forward through BatchScheduler (paged KV + custom attention.scale + MoE) matches predict.
+					const batchFixture = await createBatchSchedulerFixture(bytes, {
+						slots: 2,
+						block: 8,
+						chunk: 8,
+					})
+					onTestFinished(() => batchFixture.destroy())
+					const batchLogits = await batchFixture.scheduler.predict(sequence)
+					expect(computeRelativeError(wasmLogits, batchLogits)).toBeLessThan(1e-4)
+				}
+			},
+		)
+
+		it('produces 0-ULP bit-identical logits under 0.22-residual speculative lookahead and diverges on the unverified negative control', async () => {
+			const f32Bytes = buildMoEBase({
+				architecture: TINY_MOE_ARCHITECTURE,
+				format: 'F32',
+				seed: 41,
+			})
+			const quantBytes = buildMoEBase({
+				architecture: QUANT_MOE_ARCHITECTURE,
+				format: 'Q4_K',
+				seed: 53,
+			})
+			const sequence = [2, 7, 13, 4, 19, 8]
+			for (const bytes of [f32Bytes, quantBytes]) {
+				const baseOpts = await createRoundOptions(bytes, 16)
+				onTestFinished(() => baseOpts.executor.destroy())
+				const pagedOpts = await createRoundOptions(bytes, 16)
+				onTestFinished(() => pagedOpts.executor.destroy())
+				const recording = createRecordingExpertPager()
+				const unpaged = new KernelForward(baseOpts)
+				const paged = new KernelForward({ ...pagedOpts, pager: recording.pager })
+				const expected = await unpaged.predict({ sequence, past: 0, check: () => undefined })
+				const actual = await paged.predict({ sequence, past: 0, check: () => undefined })
+				expect(matchesBits(actual, expected)).toBe(true)
+				expect(recording.stages.length).toBeGreaterThan(0)
+				expect(recording.verifications.length).toBeGreaterThan(0)
+				for (const item of recording.verifications) {
+					expect(item.result.hits + item.result.misses).toBe(item.result.total)
+				}
+			}
+			// Negative control: when layer 1 skips exact verify on a sequence where lookahead misses at
+			// least one expert, unverified speculative routing diverges from exact routing.
+			const exact = computeMoEReference(f32Bytes, sequence)
+			const unverified = computeMoEReference(f32Bytes, sequence, { skipVerify: true })
+			let maxDiff = 0
+			for (let pos = 0; pos < sequence.length; pos += 1) {
+				const a = requireValue(exact[pos], 'exact row')
+				const b = requireValue(unverified[pos], 'unverified row')
+				for (let v = 0; v < a.length; v += 1) {
+					maxDiff = Math.max(maxDiff, Math.abs((a[v] ?? 0) - (b[v] ?? 0)))
+				}
+			}
+			expect(maxDiff).toBeGreaterThan(1e-3)
+		})
+
+		it('applies 3D MoE adapters and 3D MoE section patches cleanly without mutating base weights', async () => {
+			const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 67 })
+			const opts = await createRoundOptions(bytes, 16)
+			onTestFinished(() => opts.executor.destroy())
+			const forward = new KernelForward(opts)
+			const sequence = [1, 4, 7, 11]
+			const baseLogits = await forward.predict({ sequence, past: 0, check: () => undefined })
+			const adapter = new Adapter({
+				digest: 'a'.repeat(64),
+				family: 'granitemoe',
+				alpha: 4,
+				pairs: [
+					{
+						name: 'blk.0.ffn_gate_inp.weight',
+						layer: 0,
+						group: 'moe',
+						target: 'ffn_gate_inp',
+						slot: 'router',
+						rank: 2,
+						alpha: 4,
+						columns: 32,
+						rows: 4,
+						down: Float32Array.from({ length: 2 * 32 }, (_, i) => ((i % 5) - 2) * 0.05),
+						up: Float32Array.from({ length: 4 * 2 }, (_, i) => ((i % 3) - 1) * 0.08),
+					},
+					{
+						name: 'blk.0.ffn_gate_exps.weight',
+						layer: 0,
+						group: 'moe',
+						target: 'ffn_gate_exps',
+						slot: 'gate',
+						rank: 2,
+						alpha: 4,
+						columns: 32,
+						rows: 16,
+						experts: 4,
+						down: Float32Array.from({ length: 4 * 2 * 32 }, (_, i) => ((i % 7) - 3) * 0.03),
+						up: Float32Array.from({ length: 4 * 16 * 2 }, (_, i) => ((i % 5) - 2) * 0.04),
+					},
+				],
+			})
+			await forward.adapt({ adapter })
+			const adaptedLogits = await forward.predict({ sequence, past: 0, check: () => undefined })
+			expect(matchesBits(adaptedLogits, baseLogits)).toBe(false)
+			await forward.adapt({})
+			const restoredLogits = await forward.predict({ sequence, past: 0, check: () => undefined })
+			expect(matchesBits(restoredLogits, baseLogits)).toBe(true)
+
+			const downValues = new Float32Array(4 * 32 * 16)
+			for (let i = 0; i < downValues.length; i += 1) downValues[i] = ((i % 9) - 4) * 0.02
+			const patch = new Section({
+				digest: 'b'.repeat(64),
+				family: 'granitemoe',
+				entries: [
+					{
+						name: 'blk.1.ffn_down_exps.weight',
+						layer: 1,
+						target: 'ffn_down_exps',
+						rows: 32,
+						columns: 16,
+						experts: 4,
+						values: downValues,
+					},
+				],
+			})
+			await forward.section({ patch })
+			const patchedLogits = await forward.predict({ sequence, past: 0, check: () => undefined })
+			expect(matchesBits(patchedLogits, baseLogits)).toBe(false)
+			await forward.section({})
+			const unpatchedLogits = await forward.predict({ sequence, past: 0, check: () => undefined })
+			expect(matchesBits(unpatchedLogits, baseLogits)).toBe(true)
+		})
 	})
 })

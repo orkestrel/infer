@@ -5,6 +5,7 @@ import type {
 	DecayCommand,
 	ExecutorContext,
 	ExecutorInterface,
+	ExpertCommand,
 	GateCommand,
 	MultiplyCommand,
 	NormalizeCommand,
@@ -180,6 +181,18 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	add(command: AddCommand): void {
 		requireKernel(this.#kernel, this.#destroyed).add(command, 0, command.length)
+	}
+
+	/**
+	 * Quantizes shared MoE input rows once, then runs every routed `(token, slot)` expert pass on
+	 * the calling thread.
+	 *
+	 * @param command - The mixture-of-experts pass to run
+	 */
+	experts(command: ExpertCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		kernel.quantizeExperts(command)
+		kernel.experts(command, 0, command.count * command.active)
 	}
 
 	/** Releases the kernel; a second call does nothing. */

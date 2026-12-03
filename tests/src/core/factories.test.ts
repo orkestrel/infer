@@ -245,7 +245,8 @@ describe('createTokenizer', () => {
 				),
 			),
 		).toMatchObject({
-			message: 'The pre-tokenizer is "qwen2"; the runtime reads "smollm", "gpt-2", "qwen35".',
+			message:
+				'The pre-tokenizer is "qwen2"; the runtime reads "smollm", "refact", "gpt-2", "qwen35".',
 		})
 	})
 })

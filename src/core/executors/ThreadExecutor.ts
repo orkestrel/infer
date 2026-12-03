@@ -5,6 +5,7 @@ import type {
 	DecayCommand,
 	ExecutorContext,
 	ExecutorInterface,
+	ExpertCommand,
 	GateCommand,
 	MultiplyCommand,
 	NormalizeCommand,
@@ -34,6 +35,7 @@ import {
 	buildAttendArguments,
 	buildConvolveArguments,
 	buildDecayArguments,
+	buildExpertArguments,
 	buildGateArguments,
 	buildMultiplyArguments,
 	buildMultiplyTransposeArguments,
@@ -378,6 +380,25 @@ export class ThreadExecutor implements ExecutorInterface {
 			command.length,
 			MEMORY_ALIGNMENT,
 		)
+	}
+
+	/**
+	 * Quantizes shared MoE input rows once, then fans all `count * active` routed `(token, slot)`
+	 * expert evaluations across worker threads in a single wakeup.
+	 *
+	 * @param command - The mixture-of-experts pass to run
+	 */
+	experts(command: ExpertCommand): void {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const { context } = kernel
+		checkVisionCommand(context, 'experts')
+		kernel.quantizeExperts(command)
+		const total = command.count * command.active
+		if (context.module === undefined) {
+			kernel.experts(command, 0, total)
+			return
+		}
+		this.#dispatch(THREAD_OPCODES.experts, buildExpertArguments(context, command), total, 1)
 	}
 
 	/** Stops every worker and destroys the host; a second call does nothing. */

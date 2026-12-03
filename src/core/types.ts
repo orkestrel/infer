@@ -434,6 +434,46 @@ export interface DeltaBlock {
 }
 
 /**
+ * Describes the routed mixture-of-experts feed-forward block shape of a sparse decoder, as its
+ * `expert_count` and `expert_used_count` metadata keys record it.
+ *
+ * @example
+ * ```ts
+ * const moe: MoEBlock = { experts: 32, active: 8 }
+ * ```
+ */
+export interface MoEBlock {
+	/** Holds the total number of routed experts in each block. */
+	readonly experts: number
+	/** Holds the number of routed experts activated per token. */
+	readonly active: number
+}
+
+/**
+ * Holds explicit scalar multipliers applied to token embeddings, attention dot products, residual
+ * updates, and final vocabulary logits.
+ *
+ * @remarks
+ * `embedding` mirrors `embedding_scale`, `attention` mirrors `attention.scale`, `residual` mirrors
+ * `residual_scale`, and `logit` mirrors `logit_scale` (by which final logits are divided).
+ *
+ * @example
+ * ```ts
+ * const scales: ArchitectureScales = { embedding: 12, attention: 0.015625, residual: 0.22, logit: 6 }
+ * ```
+ */
+export interface ArchitectureScales {
+	/** Holds the positive scalar multiplier applied to token embedding rows. */
+	readonly embedding: number
+	/** Holds the positive scalar multiplier applied to query-key dot products. */
+	readonly attention: number
+	/** Holds the positive scalar multiplier applied to attention and feed-forward residual additions. */
+	readonly residual: number
+	/** Holds the positive divisor applied to final vocabulary logits. */
+	readonly logit: number
+}
+
+/**
  * Describes a decoder, as a base file's `general.architecture` and family-prefixed metadata keys
  * record it.
  *
@@ -494,6 +534,10 @@ export interface Architecture {
 	readonly delta?: DeltaBlock
 	/** Holds the rotary pairs each position axis turns, or undefined where every pair turns by one position. */
 	readonly sections?: readonly number[]
+	/** Holds the mixture-of-experts feed-forward shape, or undefined for dense feed-forward blocks. */
+	readonly moe?: MoEBlock
+	/** Holds explicit scalar multipliers for embeddings, attention, residuals, and logits. */
+	readonly scales?: ArchitectureScales
 }
 
 /**
@@ -774,6 +818,129 @@ export interface MatrixLayout {
 }
 
 /**
+ * Locates a 3D stacked weight tensor holding `experts` contiguous 2D matrices of `rows` rows each
+ * in kernel memory.
+ *
+ * @example
+ * ```ts
+ * const stack: StackedMatrixLayout = { offset: 1_048_576, format: 'Q4_K', rows: 512, experts: 32, stride: 294_912 }
+ * ```
+ */
+export interface StackedMatrixLayout extends MatrixLayout {
+	/** Holds the number of stacked expert matrices. */
+	readonly experts: number
+	/** Holds the byte stride from one expert matrix to the next. */
+	readonly stride: number
+}
+
+/**
+ * Locates the router and 3D stacked expert matrices of one mixture-of-experts feed-forward block
+ * in kernel memory.
+ *
+ * @example
+ * ```ts
+ * block.experts?.gate.experts // 32
+ * ```
+ */
+export interface ExpertFeedLayout {
+	/** Holds the resident `[experts, dimension]` F32 router matrix. */
+	readonly router: MatrixLayout
+	/** Holds the stacked `[experts, width, dimension]` expert gate matrices. */
+	readonly gate: StackedMatrixLayout
+	/** Holds the stacked `[experts, width, dimension]` expert up matrices. */
+	readonly up: StackedMatrixLayout
+	/** Holds the stacked `[experts, dimension, width]` expert down matrices. */
+	readonly down: StackedMatrixLayout
+}
+
+/**
+ * Carries the routed top-k expert indices and renormalized weights for a batch of tokens.
+ *
+ * @example
+ * ```ts
+ * const route = computeExpertRoute(logits, 32, 8, 1, true)
+ * route.indices.length // 8
+ * ```
+ */
+export interface ExpertRoute {
+	/** Holds the `count * active` selected expert indices, ordered by descending score with ascending tie-break. */
+	readonly indices: Int32Array
+	/** Holds the `count * active` renormalized routing weights summing to 1 per token. */
+	readonly weights: Float32Array
+	/** Holds the number of active experts selected per token. */
+	readonly active: number
+	/** Holds the number of routed tokens. */
+	readonly count: number
+}
+
+/**
+ * Reports hit and miss tallies recorded across 1-layer speculative expert lookahead verification.
+ *
+ * @example
+ * ```ts
+ * const result: ExpertLookaheadResult = { hits: 7, misses: 1, total: 8 }
+ * ```
+ */
+export interface ExpertLookaheadResult {
+	/** Holds the number of verified expert activations predicted by the prior layer. */
+	readonly hits: number
+	/** Holds the number of verified expert activations requiring synchronous staging. */
+	readonly misses: number
+	/** Holds the total number of verified expert activations (`hits + misses`). */
+	readonly total: number
+}
+
+/**
+ * Stages routed experts ahead of execution for mixture-of-experts layers and optionally records
+ * exact lookahead verification telemetry.
+ *
+ * @example
+ * ```ts
+ * pager.stage(1, [0, 3, 7])
+ * ```
+ */
+export interface ExpertPagerInterface {
+	/**
+	 * Stages the given expert indices for a decoder layer.
+	 *
+	 * @param layer - The zero-based decoder block index
+	 * @param experts - The distinct expert indices to stage
+	 */
+	stage(layer: number, experts: readonly number[]): void
+	/**
+	 * Verifies the exact routed experts for a decoder layer against speculative staging and returns
+	 * the resulting hit and miss tallies.
+	 *
+	 * @param layer - The zero-based decoder block index
+	 * @param experts - The exact active expert indices selected for the layer
+	 * @returns The recorded lookahead hit and miss counts
+	 */
+	verify?(layer: number, experts: readonly number[]): ExpertLookaheadResult
+}
+
+/**
+ * Locates the scratch buffers a mixture-of-experts architecture reserves in kernel memory, as
+ * 32-bit element offsets from `MemoryLayout.activations`.
+ *
+ * @example
+ * ```ts
+ * computeMemoryLayout(architecture, 32).experts?.routes // element offset of route indices
+ * ```
+ */
+export interface ExpertScratchLayout {
+	/** Holds the element offset of the 32-word WebAssembly `experts` descriptor. */
+	readonly descriptor: number
+	/** Holds the element offset of the `limit * active` `Int32` routed expert indices. */
+	readonly routes: number
+	/** Holds the element offset of the `limit * max(experts, active)` router score scratch. */
+	readonly scores: number
+	/** Holds the element offset of the `limit * active * 2 * width` per-item gate/up/quantized scratch. */
+	readonly scratch: number
+	/** Holds the element offset of the `limit * active * dimension` per-item expert output scratch. */
+	readonly output: number
+}
+
+/**
  * Locates one attention block's weights in the kernel memory, each from byte 0.
  *
  * @remarks
@@ -810,6 +977,8 @@ export interface AttentionLayout {
 	readonly gate: readonly MatrixLayout[]
 	/** Holds the down matrix. */
 	readonly down: MatrixLayout
+	/** Holds the router and stacked expert matrices when the block uses mixture-of-experts feed-forward. */
+	readonly experts?: ExpertFeedLayout
 }
 
 /**
@@ -854,6 +1023,8 @@ export interface DeltaLayout {
 	readonly gate: readonly MatrixLayout[]
 	/** Holds the down matrix. */
 	readonly down: MatrixLayout
+	/** Holds the router and stacked expert matrices when the block uses mixture-of-experts feed-forward. */
+	readonly experts?: ExpertFeedLayout
 }
 
 /**
@@ -999,6 +1170,8 @@ export interface MemoryLayout {
 	readonly logits: number
 	/** Holds the offset, from the activations, of the query gate rows. */
 	readonly gates: number
+	/** Holds the mixture-of-experts scratch offsets when the architecture declares `moe`. */
+	readonly experts?: ExpertScratchLayout
 	/** Holds the byte offset of the quantized activation rows. */
 	readonly quantized: number
 	/** Holds the byte offset where the weights begin. */
@@ -1478,6 +1651,40 @@ export interface RecurCommand {
 }
 
 /**
+ * Describes one single-wakeup mixture-of-experts execution pass spanning `count * active` routed
+ * `(token, slot)` evaluations across stacked expert weights.
+ *
+ * @example
+ * ```ts
+ * executor.experts?.(command)
+ * ```
+ */
+export interface ExpertCommand {
+	/** Holds the stacked `[experts, width, dimension]` gate weight layout. */
+	readonly gate: StackedMatrixLayout
+	/** Holds the stacked `[experts, width, dimension]` up weight layout. */
+	readonly up: StackedMatrixLayout
+	/** Holds the stacked `[experts, dimension, width]` down weight layout. */
+	readonly down: StackedMatrixLayout
+	/** Holds the element offset from activations of the `[count, dimension]` normalized input rows. */
+	readonly input: number
+	/** Holds the element offset from activations of the `[count * active]` `Int32` expert indices. */
+	readonly routes: number
+	/** Holds the element offset from activations of the `[count * active, 2 * width]` per-item scratch. */
+	readonly scratch: number
+	/** Holds the element offset from activations of the `[count * active, dimension]` per-item outputs. */
+	readonly output: number
+	/** Holds the residual model dimension `D`. */
+	readonly dimension: number
+	/** Holds the per-expert inner width `F`. */
+	readonly width: number
+	/** Holds the number of active experts per token `k`. */
+	readonly active: number
+	/** Holds the number of token rows `count`. */
+	readonly count: number
+}
+
+/**
  * Runs the forward's kernels over one WebAssembly memory, on one thread or across several.
  *
  * @remarks
@@ -1614,6 +1821,18 @@ export interface ExecutorInterface {
 	 * ```
 	 */
 	add?(command: AddCommand): void
+	/**
+	 * Runs a single-wakeup mixture-of-experts pass over `command.count * command.active` routed
+	 * `(token, slot)` expert evaluations, quantizing shared token inputs once before dispatching.
+	 *
+	 * @param command - The mixture-of-experts pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.experts?.(command)
+	 * ```
+	 */
+	experts?(command: ExpertCommand): void
 	/** Stops every thread and releases it. */
 	destroy(): Promise<void>
 }
@@ -2347,6 +2566,8 @@ export interface BackboneOptions {
 	readonly adapter?: AdapterInterface
 	/** Holds the active full-rank section patch bound to the backbone at construction. */
 	readonly patch?: SectionInterface
+	/** Holds the optional expert pager used for 1-layer speculative lookahead staging on MoE bases. */
+	readonly pager?: ExpertPagerInterface
 }
 
 /**
@@ -2395,6 +2616,8 @@ export interface BackboneInput {
 	readonly adapter?: AdapterInterface
 	/** Holds the initial full-rank section patch bound to the loaded backbone. */
 	readonly patch?: SectionInterface
+	/** Holds the optional expert pager used for lookahead prefetching and exact verification. */
+	readonly pager?: ExpertPagerInterface
 }
 
 /**
@@ -3442,6 +3665,8 @@ export interface KernelForwardOptions extends ForwardOptions {
 	readonly executor: ExecutorInterface
 	/** Holds the most rows one pass through the blocks runs, which turns chunked prefill on. */
 	readonly chunk?: number
+	/** Holds the optional expert pager used for 1-layer speculative lookahead staging on MoE bases. */
+	readonly pager?: ExpertPagerInterface
 }
 
 /**
@@ -4875,10 +5100,12 @@ export interface AdapterPair {
 	readonly rank: number
 	/** Holds the positive scaling numerator applied as `scale * (alpha / rank)`. */
 	readonly alpha: number
-	/** Holds the `[rank, columns]` row-major `lora_a` weights. */
+	/** Holds the `[rank, columns]` row-major `lora_a` weights (or `[experts, rank, columns]` for 3D expert pairs). */
 	readonly down: Float32Array
-	/** Holds the `[rows, rank]` row-major `lora_b` weights. */
+	/** Holds the `[rows, rank]` row-major `lora_b` weights (or `[experts, rows, rank]` for 3D expert pairs). */
 	readonly up: Float32Array
+	/** Holds the expert stack count for 3D expert LoRA pairs; omitted for 2D projections. */
+	readonly experts?: number
 }
 
 /**
@@ -5253,8 +5480,10 @@ export interface SectionEntry {
 	readonly rows: number
 	/** Holds the column count (vector width for 1D tensors). */
 	readonly columns: number
-	/** Holds the row-major `F32` replacement weights of length `rows * columns`. */
+	/** Holds the row-major `F32` replacement weights of length `(experts ?? 1) * rows * columns`. */
 	readonly values: Float32Array
+	/** Holds the expert stack count for 3D expert section entries; omitted for 1D and 2D tensors. */
+	readonly experts?: number
 }
 
 /**
@@ -5617,6 +5846,8 @@ export interface CompactTensor {
 	readonly halves?: Uint16Array
 	/** Holds packed Q8_0 block bytes when `format` is `'Q8_0'`. */
 	readonly bytes?: Uint8Array
+	/** Holds the expert stack count for 3D expert tensors; omitted for 1D and 2D tensors. */
+	readonly experts?: number
 }
 
 /**
@@ -5688,6 +5919,8 @@ export interface TrainAdapterSlot {
 	readonly down: TrainSlot
 	/** Holds the `[rows, rank]` `lora_b` trainable slot. */
 	readonly up: TrainSlot
+	/** Holds the expert stack count for 3D expert LoRA slots; omitted for 2D projections. */
+	readonly experts?: number
 }
 
 /**
@@ -5720,6 +5953,8 @@ export interface TrainSectionSlot {
 	readonly anchor: boolean
 	/** Holds the active trainable parameter and optimizer moment buffers. */
 	readonly slot: TrainSlot
+	/** Holds the expert stack count for 3D expert section slots; omitted for 1D and 2D tensors. */
+	readonly experts?: number
 }
 
 /**
@@ -6367,6 +6602,8 @@ export interface SharedBackboneInput {
 	readonly error?: EmitterErrorHandler
 	/** Holds the maximum parked cache slots kept by this backbone. Default: `1`. */
 	readonly slots?: number
+	/** Holds the optional expert pager used for lookahead prefetching and exact verification. */
+	readonly pager?: ExpertPagerInterface
 }
 
 /**

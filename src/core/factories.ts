@@ -438,6 +438,7 @@ export async function createBackbone(
 				...(input.on === undefined ? {} : { on: input.on }),
 				...(input.error === undefined ? {} : { error: input.error }),
 				...(input.slots === undefined ? {} : { slots: input.slots }),
+				...(input.pager === undefined ? {} : { pager: input.pager }),
 			})
 		} catch (error) {
 			try {
@@ -1123,6 +1124,7 @@ export async function createSharedBackbone(
 				...(input.on === undefined ? {} : { on: input.on }),
 				...(input.error === undefined ? {} : { error: input.error }),
 				...(input.slots === undefined ? {} : { slots: input.slots }),
+				...(input.pager === undefined ? {} : { pager: input.pager }),
 			})
 		} catch (error) {
 			try {

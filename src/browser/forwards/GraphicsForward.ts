@@ -201,6 +201,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			taper = FORWARD_TAPER,
 			features,
 		} = options
+		if (context.architecture.moe !== undefined) {
+			throw new InferError(
+				'A graphics forward does not support mixture-of-experts architectures; use KernelForward.',
+				{ code: 'UNSUPPORTED', context: { family: context.architecture.family } },
+			)
+		}
 		checkCount(chunk, 'A graphics forward', 'chunk')
 		checkCount(taper, 'A graphics forward', 'taper')
 		const limits = readDeviceLimits(device.limits)
@@ -935,10 +941,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const moved = rows - keep - discard
 		if (moved <= 0) return
 		const { family, groups, head, rotary } = this.#context.architecture
-		const { interleaved } = {
-			llama: { interleaved: true },
-			qwen35: { interleaved: false },
-		}[family]
+		const { interleaved } = ARCHITECTURE_FAMILIES[family]
 		const span = groups * head
 		const moveBytes = 4 * moved * span
 		const table = computePassTable(this.#input(1, 0, 0))

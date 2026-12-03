@@ -497,6 +497,22 @@ import {
 	createDeltaWYScratch,
 	forwardDeltaWY,
 	stepDeltaSpan,
+	backwardExpertRouter,
+	buildExpertArguments,
+	compileKernel,
+	computeExpertRoute,
+	computeLookaheadExperts,
+	computeLookaheadResult,
+	decodeFloatBits,
+	emitExperts,
+	forwardExperts,
+	GGUF_ALIGNMENT,
+	readArchitectureScales,
+	readFloatBits,
+	readMoEBlock,
+	readSection,
+	resolveArchitectureScales,
+	TOKENIZER_PATTERNS,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -518,6 +534,8 @@ import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildFixtureAdapterGGUF,
 	buildAdapterPair,
+	buildMoEBase,
+	buildMoEMetadata,
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
 	buildConfigJSON,
@@ -526,6 +544,7 @@ import {
 	buildFixtureEntries,
 	buildTinyAdapterGGUF,
 	computeAdapterReference,
+	computeRelativeError,
 	buildFixtureModel,
 	buildFixtureOutput,
 	buildFixtureTensor,
@@ -558,6 +577,8 @@ import {
 	createRecordingSource,
 	encodeBF16,
 	flipTensorBit,
+	QUANT_MOE_ARCHITECTURE,
+	TINY_MOE_ARCHITECTURE,
 	matchesBits,
 	PARITY_STATES,
 	readTinyTensor,
@@ -2591,7 +2612,8 @@ describe('readArchitecture', () => {
 		other.set('general.architecture', { encoding: 'string', value: 'toString' })
 		expect(captureError(() => readFamily(other))).toMatchObject({
 			code: 'FORMAT',
-			message: 'The file\'s architecture is "toString"; the runtime reads "llama" and "qwen35".',
+			message:
+				'The file\'s architecture is "toString"; the runtime reads "llama", "qwen35", "granitemoe".',
 			context: { key: 'general.architecture' },
 		})
 	})
@@ -2651,6 +2673,7 @@ describe('helpers decoder mixers and tensors', () => {
 		expect(ARCHITECTURE_FAMILIES).toStrictEqual({
 			llama: { interleaved: true, normed: false, gated: false },
 			qwen35: { interleaved: false, normed: true, gated: true },
+			granitemoe: { interleaved: true, normed: false, gated: false },
 		})
 		expect(Object.keys(BLOCK_TENSORS.llama.attention)).toStrictEqual(
 			Object.values(LLAMA_BLOCK_TENSORS),
@@ -4737,7 +4760,7 @@ describe('attendRows', () => {
 		view.set([1, 0, 0, 0, 0, 1, 0, 0], 0)
 		view.set([1, 0, 0, 0, 0, 2, 0, 0], 100)
 		view.set([10, 20, 30, 40, 50, 60, 70, 80], 200)
-		attendRows(memory, true, 0, 400, 800, 1200, 0, 1, 1, 4, 4, 4, 4, 0, 2)
+		attendRows(memory, true, 0, 400, 800, 1200, 0, 1, 1, 4, 4, 4, 4, 0, 0, 2)
 		expect(readRegion(memory, 300, 4)).toStrictEqual(new Float32Array([10, 20, 30, 40]))
 		const first = Math.exp(0 / 2)
 		const second = Math.exp(2 / 2)
@@ -5274,6 +5297,7 @@ describe('buildAttendArguments', () => {
 			128,
 			32,
 			64,
+			0,
 		])
 	})
 
@@ -5308,6 +5332,7 @@ describe('buildAttendArguments', () => {
 			192,
 			32,
 			64,
+			0,
 		])
 		for (const layer of [0, 2, 4]) {
 			expect(
@@ -8596,6 +8621,7 @@ describe('buildVisionAttendArguments', () => {
 			48,
 			48,
 			16,
+			0,
 		])
 		expect(buildVisionAttendArguments(context, { patches: 32 }, 31)[4]).toBe(31)
 		expect(buildVisionAttendArguments(context, { patches: 1 }, 0)[4]).toBe(0)
@@ -8644,6 +8670,7 @@ describe('buildVisionTileArguments', () => {
 			48,
 			48,
 			16,
+			0,
 		])
 		expect(buildVisionTileArguments(context, { patches: 32 }, 0, 32)[6]).toBe(32)
 		expect(buildVisionTileArguments(context, { patches: 1 }, 0, 1)[4]).toBe(0)
@@ -8711,8 +8738,8 @@ describe('computeVisionRuns', () => {
 describe('emitPositions', () => {
 	it('emits a loop over the window from position 0 to the last', () => {
 		expect(emitPositions([0x01])).toStrictEqual([
-			0x41, 0, 0x21, 19, 0x02, 0x40, 0x03, 0x40, 0x20, 19, 0x20, 18, 0x4a, 0x0d, 1, 0x01, 0x20, 19,
-			0x41, 1, 0x6a, 0x21, 19, 0x0c, 0, 0x0b, 0x0b,
+			0x41, 0, 0x21, 20, 0x02, 0x40, 0x03, 0x40, 0x20, 20, 0x20, 19, 0x4a, 0x0d, 1, 0x01, 0x20, 20,
+			0x41, 1, 0x6a, 0x21, 20, 0x0c, 0, 0x0b, 0x0b,
 		])
 	})
 })
@@ -8720,8 +8747,8 @@ describe('emitPositions', () => {
 describe('emitMember', () => {
 	it("guards a patch's step on the tile's size and points the query and target at its rows", () => {
 		expect(emitMember(2, [0x01])).toStrictEqual([
-			0x20, 68, 0x41, 2, 0x4a, 0x04, 0x40, 0x20, 34, 0x20, 8, 0x41, 8, 0x6c, 0x6a, 0x21, 17, 0x20,
-			35, 0x20, 10, 0x41, 8, 0x6c, 0x6a, 0x21, 24, 0x01, 0x0b,
+			0x20, 69, 0x41, 2, 0x4a, 0x04, 0x40, 0x20, 35, 0x20, 8, 0x41, 8, 0x6c, 0x6a, 0x21, 18, 0x20,
+			36, 0x20, 10, 0x41, 8, 0x6c, 0x6a, 0x21, 25, 0x01, 0x0b,
 		])
 	})
 })
@@ -8731,10 +8758,10 @@ describe('emitTileItem', () => {
 		const body = emitTileItem(true)
 		expect(
 			Array.from({ length: ATTEND_TILE }, (_, member) =>
-				countSequence(body, [0x20, 68, 0x41, member, 0x4a, 0x04, 0x40]),
+				countSequence(body, [0x20, 69, 0x41, member, 0x4a, 0x04, 0x40]),
 			),
 		).toStrictEqual(Array.from({ length: ATTEND_TILE }, () => 4))
-		expect(countSequence(body, [0x20, 4, 0x21, 18])).toBe(1)
+		expect(countSequence(body, [0x20, 4, 0x21, 19])).toBe(1)
 	})
 
 	it('calls the arithmetic exponential once per patch with no relaxed instruction in the strict mode, and the imported one in the fast mode', () => {
@@ -8805,6 +8832,7 @@ describe('emitAttendTile', () => {
 				'unit',
 				'decay',
 				'add',
+				'experts',
 			],
 			[
 				'multiply',
@@ -8833,6 +8861,7 @@ describe('emitAttendTile', () => {
 				'unit',
 				'decay',
 				'add',
+				'experts',
 				'exponentiate',
 			],
 		])
@@ -13295,5 +13324,253 @@ describe('stepDeltaSpan', () => {
 			}
 			expect(dot / Math.sqrt(normFast * normStrict)).toBeGreaterThan(0.99999)
 		}
+	})
+})
+
+describe('granitemoe MoE helpers', () => {
+	it('reads granitemoe metadata, scales, and refact pre-tokenizer, and refuses positive shared width using UNSUPPORTED', () => {
+		const metadata = buildMoEMetadata(TINY_MOE_ARCHITECTURE)
+		const architecture = readArchitecture(metadata)
+		expect(architecture).toStrictEqual(TINY_MOE_ARCHITECTURE)
+		expect(readMoEBlock(metadata)).toStrictEqual({ experts: 4, active: 2 })
+		expect(readArchitectureScales(metadata, 'granitemoe', 8)).toStrictEqual(
+			TINY_MOE_ARCHITECTURE.scales,
+		)
+		expect(resolveArchitectureScales(SMOLLM_ARCHITECTURE)).toStrictEqual({
+			embedding: 1,
+			attention: 1 / Math.sqrt(SMOLLM_ARCHITECTURE.head),
+			residual: 1,
+			logit: 1,
+		})
+		expect(TOKENIZER_PATTERNS.refact).toHaveLength(2)
+		const tokenizer = createTokenizer(metadata)
+		expect(tokenizer.encode('AB')).toStrictEqual([1, 2])
+
+		const sharedMetadata = buildMoEMetadata(TINY_MOE_ARCHITECTURE, [
+			['granitemoe.expert_shared_feed_forward_length', { encoding: 'uint32', value: 128 }],
+		])
+		expect(captureError(() => readArchitecture(sharedMetadata))).toMatchObject({
+			code: 'UNSUPPORTED',
+		})
+	})
+
+	it('lays out 3D stacked expert weights separately and refuses shared-expert tensors using UNSUPPORTED', () => {
+		const quantBytes = buildMoEBase({
+			architecture: QUANT_MOE_ARCHITECTURE,
+			format: 'Q4_K',
+			seed: 7,
+		})
+		const header = readGGUFHeader(quantBytes)
+		const layout = computeWeightLayout(QUANT_MOE_ARCHITECTURE, 16, header.tensors)
+		const block0 = requireValue(layout.blocks[0], 'layer 0')
+		const experts = requireValue(block0.experts, 'layer 0 experts')
+		expect(experts.router.format).toBe('F32')
+		expect(experts.router.rows).toBe(4)
+		expect(experts.gate.format).toBe('Q4_K')
+		expect(experts.gate.experts).toBe(4)
+		expect(experts.up.format).toBe('Q4_K')
+		expect(experts.up.experts).toBe(4)
+		expect(experts.gate.offset).not.toBe(experts.up.offset)
+		expect(experts.down.format).toBe('Q6_K')
+		expect(experts.down.experts).toBe(4)
+
+		const sharedBytes = buildMoEBase({
+			architecture: TINY_MOE_ARCHITECTURE,
+			format: 'F32',
+			seed: 9,
+			shared: true,
+		})
+		const sharedHeader = readGGUFHeader(sharedBytes)
+		expect(
+			captureError(() => computeWeightLayout(TINY_MOE_ARCHITECTURE, 16, sharedHeader.tensors)),
+		).toMatchObject({ code: 'UNSUPPORTED' })
+	})
+
+	it('computes MoE scratch layout without changing dense llama or hybrid qwen35 memory layouts', () => {
+		const moeLayout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
+		expect(moeLayout.experts).toBeDefined()
+		expect(moeLayout.experts?.routes).toBeGreaterThanOrEqual(0)
+		expect(computeMemoryLayout(SMOLLM_ARCHITECTURE, 8).experts).toBeUndefined()
+		expect(computeMemoryLayout(QWEN35_ARCHITECTURE, 8).experts).toBeUndefined()
+		expect(decodeFloatBits(readFloatBits(0.015625))).toBeCloseTo(0.015625, 7)
+		expect(decodeFloatBits(0)).toBe(0)
+	})
+
+	it('routes tokens via softmax, ascending tie-break top-k, and renormalization, and tracks lookahead hits and misses', () => {
+		// Exact tie between experts 1 and 2, with expert 0 strictly highest.
+		const route = computeExpertRoute(Float32Array.of(2, 1, 1, -1), 4, 2, 1, true)
+		expect(Array.from(route.indices)).toStrictEqual([0, 1])
+		expect(route.weights[0]).toBeGreaterThan(route.weights[1] ?? 0)
+		expect((route.weights[0] ?? 0) + (route.weights[1] ?? 0)).toBeCloseTo(1, 6)
+		const state = Float32Array.of(1, 0, 0, 0)
+		const gain = Float32Array.of(1, 1, 1, 1)
+		const router = Float32Array.of(2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0)
+		const predicted = computeLookaheadExperts(state, 0, gain, 0, router, 0, 4, 4, 2, 1, 1e-6, true)
+		expect(predicted).toStrictEqual([0, 1])
+		expect(computeLookaheadResult([0, 1], [0, 2])).toStrictEqual({ hits: 1, misses: 1, total: 2 })
+	})
+
+	it('matches finite differences on backwardExpertRouter across softmax and top-k renormalization', () => {
+		const logits = Float32Array.of(0.7, -0.3, 1.2, 0.1, -0.9)
+		const experts = logits.length
+		const active = 3
+		const route = computeExpertRoute(logits, experts, active, 1, true)
+		let peak = Number.NEGATIVE_INFINITY
+		for (let e = 0; e < experts; e += 1) peak = Math.max(peak, logits[e] ?? 0)
+		const probs = new Float64Array(experts)
+		let mass = 0
+		for (let e = 0; e < experts; e += 1) {
+			const v = Math.exp((logits[e] ?? 0) - peak)
+			probs[e] = v
+			mass += v
+		}
+		for (let e = 0; e < experts; e += 1) probs[e] = (probs[e] ?? 0) / mass
+		const dWeights = Float64Array.of(0.4, -0.6, 0.25)
+		const dLogits = new Float32Array(experts)
+		backwardExpertRouter(dWeights, probs, route.indices, active, experts, 1, dLogits)
+		const eps = 1e-4
+		for (let e = 0; e < experts; e += 1) {
+			const plus = logits.slice()
+			const minus = logits.slice()
+			plus[e] = (plus[e] ?? 0) + eps
+			minus[e] = (minus[e] ?? 0) - eps
+			const wPlus = computeExpertRoute(plus, experts, active, 1, true).weights
+			const wMinus = computeExpertRoute(minus, experts, active, 1, true).weights
+			let lossPlus = 0
+			let lossMinus = 0
+			for (let j = 0; j < active; j += 1) {
+				lossPlus += (dWeights[j] ?? 0) * (wPlus[j] ?? 0)
+				lossMinus += (dWeights[j] ?? 0) * (wMinus[j] ?? 0)
+			}
+			const numeric = (lossPlus - lossMinus) / (2 * eps)
+			expect(Math.abs((dLogits[e] ?? 0) - numeric)).toBeLessThan(1e-4)
+		}
+	})
+
+	it('passes granitemoe attention scale bits in buildAttendArguments and executes emitExperts matching forwardExperts', () => {
+		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 13 })
+		const header = readGGUFHeader(bytes)
+		const weights = computeWeightLayout(TINY_MOE_ARCHITECTURE, 8, header.tensors)
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeWeights(memory, bytes, header, weights)
+		const context: ExecutorContext = {
+			memory,
+			strict: true,
+			architecture: TINY_MOE_ARCHITECTURE,
+			limit: 8,
+		}
+		const attendArgs = buildAttendArguments(context, { layer: 0, count: 2, past: 0 })
+		expect(attendArgs[11]).toBe(readFloatBits(0.0625))
+
+		const layout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
+		const scratch = requireValue(layout.experts, 'moe scratch')
+		const block0 = requireValue(weights.blocks[0], 'layer 0')
+		const feed = requireValue(block0.experts, 'layer 0 experts')
+		const view = new Float32Array(memory.buffer)
+		const intView = new Int32Array(memory.buffer)
+		const count = 2
+		for (let i = 0; i < count * TINY_MOE_ARCHITECTURE.dimension; i += 1) {
+			view[layout.activations + layout.normed + i] = ((i % 7) - 3) * 0.1
+		}
+		intView[layout.activations + scratch.routes + 0] = 0
+		intView[layout.activations + scratch.routes + 1] = 2
+		intView[layout.activations + scratch.routes + 2] = 1
+		intView[layout.activations + scratch.routes + 3] = 3
+		const command = {
+			gate: feed.gate,
+			up: feed.up,
+			down: feed.down,
+			input: layout.normed,
+			routes: scratch.routes,
+			scratch: scratch.scratch,
+			output: scratch.output,
+			dimension: TINY_MOE_ARCHITECTURE.dimension,
+			width: TINY_MOE_ARCHITECTURE.width,
+			active: 2,
+			count,
+		}
+		const args = buildExpertArguments(context, command)
+		forwardExperts(memory, true, args[0], 0, count * 2)
+		const tsOut = readRegion(
+			memory,
+			layout.activations + scratch.output,
+			count * 2 * TINY_MOE_ARCHITECTURE.dimension,
+		)
+		expect(emitExperts(true).length).toBeGreaterThan(0)
+		const kernel = new Kernel({ ...context, module: requireValue(compileKernel(true, false)) })
+		kernel.experts(command, 0, count * 2)
+		const wasmOut = readRegion(
+			memory,
+			layout.activations + scratch.output,
+			count * 2 * TINY_MOE_ARCHITECTURE.dimension,
+		)
+		expect(computeRelativeError(tsOut, wasmOut)).toBeLessThan(1e-5)
+	})
+
+	it('encodes 3D expert tensors in compact section entries and reads 3D adapter and section GGUF files', async () => {
+		const values = Float32Array.from({ length: 4 * 8 * 4 }, (_, i) => ((i % 11) - 5) * 0.05)
+		const compact = encodeCompactTensor(values, 8, 4, 'F32', undefined, 4)
+		expect(compact.experts).toBe(4)
+		expect(compact.floats?.length).toBe(4 * 8 * 4)
+
+		const down = Float32Array.from({ length: 4 * 2 * 32 }, (_, i) => ((i % 7) - 3) * 0.02)
+		const up = Float32Array.from({ length: 4 * 16 * 2 }, (_, i) => ((i % 5) - 2) * 0.03)
+		const downBytes = new Uint8Array(down.buffer)
+		const upBytes = new Uint8Array(up.buffer)
+		const upOffset = alignOffset(downBytes.byteLength, GGUF_ALIGNMENT)
+		const adapterPayload = new Uint8Array(upOffset + upBytes.byteLength)
+		adapterPayload.set(downBytes, 0)
+		adapterPayload.set(upBytes, upOffset)
+		const adapterGGUF = buildGGUF(
+			new Map<string, GGUFValue>([
+				['general.architecture', { encoding: 'string', value: 'granitemoe' }],
+				['general.type', { encoding: 'string', value: 'adapter' }],
+				['adapter.type', { encoding: 'string', value: 'lora' }],
+				['adapter.lora.alpha', { encoding: 'float32', value: 4 }],
+			]),
+			[
+				{
+					name: 'blk.0.ffn_gate_exps.weight.lora_a',
+					dimensions: [32, 2, 4],
+					format: 'F32',
+					offset: 0,
+				},
+				{
+					name: 'blk.0.ffn_gate_exps.weight.lora_b',
+					dimensions: [2, 16, 4],
+					format: 'F32',
+					offset: upOffset,
+				},
+			],
+			adapterPayload,
+		)
+		const parsedAdapter = await readAdapter(new MemorySource(adapterGGUF))
+		expect(parsedAdapter.family).toBe('granitemoe')
+		expect(parsedAdapter.pairs[0]?.experts).toBe(4)
+		expect(parsedAdapter.pairs[0]?.down.length).toBe(4 * 2 * 32)
+		expect(parsedAdapter.pairs[0]?.up.length).toBe(4 * 16 * 2)
+
+		const sectionValues = Float32Array.from({ length: 4 * 32 * 16 }, (_, i) => ((i % 9) - 4) * 0.01)
+		const sectionGGUF = buildGGUF(
+			new Map<string, GGUFValue>([
+				['general.architecture', { encoding: 'string', value: 'granitemoe' }],
+				['general.type', { encoding: 'string', value: 'patch' }],
+				['orkestrel.patch.version', { encoding: 'uint32', value: 1 }],
+			]),
+			[
+				{
+					name: 'blk.1.ffn_down_exps.weight',
+					dimensions: [16, 32, 4],
+					format: 'F32',
+					offset: 0,
+				},
+			],
+			new Uint8Array(sectionValues.buffer),
+		)
+		const parsedSection = await readSection(new MemorySource(sectionGGUF))
+		expect(parsedSection.family).toBe('granitemoe')
+		expect(parsedSection.entries[0]?.experts).toBe(4)
+		expect(parsedSection.entries[0]?.values.length).toBe(4 * 32 * 16)
 	})
 })

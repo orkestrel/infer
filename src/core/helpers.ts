@@ -35,6 +35,7 @@ import type {
 	AddCommand,
 	Architecture,
 	ArchitectureFamily,
+	ArchitectureScales,
 	AttendCommand,
 	BackboneOptions,
 	BatchPage,
@@ -59,6 +60,11 @@ import type {
 	DrafterLayout,
 	DrafterResult,
 	ExecutorContext,
+	ExpertCommand,
+	ExpertFeedLayout,
+	ExpertLookaheadResult,
+	ExpertRoute,
+	ExpertScratchLayout,
 	ImageEmbedding,
 	ImageGrid,
 	ImageTensor,
@@ -105,6 +111,7 @@ import type {
 	InferErrorContext,
 	InferProviderOptions,
 	MemoryLayout,
+	MoEBlock,
 	MultiplyCommand,
 	OptimizerStep,
 	DeviceChoiceInput,
@@ -137,6 +144,7 @@ import type {
 	TrainPlan,
 	MatrixLayout,
 	NormLayout,
+	StackedMatrixLayout,
 	VisionPassDispatch,
 	VisionPassPlan,
 	VisionPassPlanInput,
@@ -179,6 +187,7 @@ import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import type { TemplateRuntimeValue } from '@orkestrel/template'
 import { normalizeTemplateValue } from '@orkestrel/template'
 import {
+	ACTIVATION_FORMATS,
 	ADAPTER_FORMATS,
 	ADAPTER_KEYS,
 	ADAPTER_TARGETS,
@@ -190,6 +199,9 @@ import {
 	CLIP_ARCHITECTURE,
 	CLIP_KEYS,
 	CLIP_PROJECTOR,
+	EXPERT_DESCRIPTOR_SLOTS,
+	EXPERT_FORMAT_CODES,
+	EXPERT_LOCALS,
 	GELU_COEFFICIENT,
 	GELU_LIMIT,
 	GELU_SCALE,
@@ -313,7 +325,6 @@ import {
 	WASM_OPCODES,
 	WASM_SIMD,
 	WASM_TYPES,
-	ACTIVATION_FORMATS,
 	PRESENCE_WINDOW,
 	QWEN35_ELEMENT_PATTERN,
 	QWEN35_RESPONSE_CLOSE,
@@ -2507,7 +2518,7 @@ export function readFamily(metadata: ReadonlyMap<string, GGUFValue>): Architectu
 			ARCHITECTURE_FAMILIES,
 		)
 			.map((family) => JSON.stringify(family))
-			.join(' and ')}.`,
+			.join(', ')}.`,
 		{ code: 'FORMAT', context: { key: GGUF_KEYS.architecture } },
 	)
 }
@@ -2578,6 +2589,107 @@ export function readDeltaBlock(
 		)
 	}
 	return delta
+}
+
+/**
+ * Resolves the effective scalar multipliers of a decoder architecture, defaulting to unit
+ * embedding, residual, and logit scales and `1 / Math.sqrt(head)` attention scale when absent.
+ *
+ * @param architecture - The decoder's shape
+ * @returns The effective `ArchitectureScales`
+ *
+ * @example
+ * ```ts
+ * resolveArchitectureScales(architecture).residual // 1 for llama, 0.22 for granitemoe
+ * ```
+ */
+export function resolveArchitectureScales(architecture: Architecture): ArchitectureScales {
+	return (
+		architecture.scales ?? {
+			embedding: 1,
+			attention: 1 / Math.sqrt(architecture.head),
+			residual: 1,
+			logit: 1,
+		}
+	)
+}
+
+/**
+ * Reads the routed mixture-of-experts feed-forward block shape from a `granitemoe` file's
+ * metadata.
+ *
+ * @remarks
+ * Refuses `expert_shared_feed_forward_length > 0` with the `UNSUPPORTED` code, and refuses missing
+ * or invalid `expert_count` or `expert_used_count` values (`active > experts`) with the `FORMAT`
+ * code.
+ *
+ * @param metadata - The base file's metadata
+ * @returns The validated `MoEBlock`
+ *
+ * @example
+ * ```ts
+ * readMoEBlock(header.metadata).active // 8
+ * ```
+ */
+export function readMoEBlock(metadata: ReadonlyMap<string, GGUFValue>): MoEBlock {
+	const sharedKey = renderArchitectureKey('granitemoe', 'shared')
+	const shared = readMetadataInteger(metadata, sharedKey) ?? 0
+	if (shared > 0) {
+		throw new InferError(
+			`The ${quoteFaultText(sharedKey)} metadata key declares a shared expert width of ${shared}; shared experts are unsupported.`,
+			{ code: 'UNSUPPORTED', context: { key: sharedKey, shared } },
+		)
+	}
+	const experts = readArchitectureInteger(metadata, 'granitemoe', 'experts')
+	const active = readArchitectureInteger(metadata, 'granitemoe', 'active')
+	if (!(experts > 0) || !(active > 0) || active > experts) {
+		throw new InferError(
+			`The granitemoe metadata declares ${experts} experts with ${active} active; both must be positive integers with active at most experts.`,
+			{ code: 'FORMAT', context: { experts, active } },
+		)
+	}
+	return Object.freeze({ experts, active })
+}
+
+/**
+ * Reads the four scalar multipliers of a decoder family's metadata, defaulting omitted scales to
+ * unit embedding, residual, and logit scales and `1 / Math.sqrt(head)` attention scale.
+ *
+ * @remarks
+ * Refuses any non-positive or non-finite scalar multiplier with the `FORMAT` code.
+ *
+ * @param metadata - The base file's metadata
+ * @param family - The decoder family
+ * @param head - The attention head width
+ * @returns The validated `ArchitectureScales`
+ *
+ * @example
+ * ```ts
+ * readArchitectureScales(header.metadata, 'granitemoe', 64).residual // 0.22
+ * ```
+ */
+export function readArchitectureScales(
+	metadata: ReadonlyMap<string, GGUFValue>,
+	family: ArchitectureFamily,
+	head: number,
+): ArchitectureScales {
+	const embedding = readMetadataNumber(metadata, renderArchitectureKey(family, 'embedding')) ?? 1
+	const attention =
+		readMetadataNumber(metadata, renderArchitectureKey(family, 'attention')) ?? 1 / Math.sqrt(head)
+	const residual = readMetadataNumber(metadata, renderArchitectureKey(family, 'residual')) ?? 1
+	const logit = readMetadataNumber(metadata, renderArchitectureKey(family, 'logit')) ?? 1
+	if (
+		!isPositiveNumber(embedding) ||
+		!isPositiveNumber(attention) ||
+		!isPositiveNumber(residual) ||
+		!isPositiveNumber(logit)
+	) {
+		throw new InferError(
+			`The ${family} metadata holds an invalid scalar multiplier; embedding, attention, residual, and logit scales must be positive finite numbers.`,
+			{ code: 'FORMAT', context: { embedding, attention, residual, logit } },
+		)
+	}
+	return Object.freeze({ embedding, attention, residual, logit })
 }
 
 /**
@@ -2659,9 +2771,9 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 	const dimension = readArchitectureInteger(metadata, family, 'dimension')
 	const blocks = readArchitectureInteger(metadata, family, 'layers')
 	const predictors =
-		family === 'llama'
-			? 0
-			: (readMetadataInteger(metadata, renderArchitectureKey(family, 'predictors')) ?? 0)
+		family === 'qwen35'
+			? (readMetadataInteger(metadata, renderArchitectureKey(family, 'predictors')) ?? 0)
+			: 0
 	const layers = blocks - predictors
 	const queries = readArchitectureInteger(metadata, family, 'queries')
 	const groups = readMetadataInteger(metadata, renderArchitectureKey(family, 'groups')) ?? queries
@@ -2677,9 +2789,24 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		renderArchitectureKey(family, 'epsilon'),
 	)
 	const head =
-		family === 'llama' ? dimension / queries : readArchitectureInteger(metadata, family, 'head')
-	const rotary = family === 'llama' ? head : readArchitectureInteger(metadata, family, 'rotary')
-	const value = family === 'llama' ? head : readArchitectureInteger(metadata, family, 'value')
+		family === 'llama'
+			? dimension / queries
+			: family === 'granitemoe'
+				? (readMetadataInteger(metadata, renderArchitectureKey(family, 'head')) ??
+					dimension / queries)
+				: readArchitectureInteger(metadata, family, 'head')
+	const rotary =
+		family === 'llama'
+			? head
+			: family === 'granitemoe'
+				? (readMetadataInteger(metadata, renderArchitectureKey(family, 'rotary')) ?? head)
+				: readArchitectureInteger(metadata, family, 'rotary')
+	const value =
+		family === 'llama'
+			? head
+			: family === 'granitemoe'
+				? (readMetadataInteger(metadata, renderArchitectureKey(family, 'value')) ?? head)
+				: readArchitectureInteger(metadata, family, 'value')
 	const counts = [dimension, layers, queries, groups, head, rotary, width, vocabulary]
 	if (
 		!counts.every((count) => count > 0) ||
@@ -2730,6 +2857,11 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		epsilon,
 	}
 	if (family === 'llama') return shape
+	if (family === 'granitemoe') {
+		const moe = readMoEBlock(metadata)
+		const scales = readArchitectureScales(metadata, family, head)
+		return { ...shape, moe, scales }
+	}
 	const sections = readRotarySections(metadata, family, rotary)
 	const architecture: Architecture = {
 		...shape,
@@ -3703,7 +3835,7 @@ export function computeTensorDimensions(
 	suffix: string,
 	architecture: Architecture,
 ): readonly number[] {
-	const { family, dimension, queries, groups, head, width, vocabulary, delta } = architecture
+	const { family, dimension, queries, groups, head, width, vocabulary, delta, moe } = architecture
 	const gated = ARCHITECTURE_FAMILIES[family].gated ? 2 : 1
 	switch (suffix) {
 		case 'token_embd.weight':
@@ -3731,6 +3863,19 @@ export function computeTensorDimensions(
 			return [width, dimension]
 		default:
 			break
+	}
+	if (moe !== undefined) {
+		switch (suffix) {
+			case 'ffn_gate_inp.weight':
+				return [dimension, moe.experts]
+			case 'ffn_gate_exps.weight':
+			case 'ffn_up_exps.weight':
+				return [dimension, width, moe.experts]
+			case 'ffn_down_exps.weight':
+				return [width, dimension, moe.experts]
+			default:
+				break
+		}
 	}
 	if (delta !== undefined) {
 		switch (suffix) {
@@ -6382,6 +6527,11 @@ export function emitAttend(strict: boolean): readonly number[] {
 		...emitConstant(2),
 		opcodes.i32Shl,
 		...emitSet(locals.stride),
+		...emitGet(locals.bits),
+		...emitConstant(0),
+		opcodes.i32Eq,
+		opcodes.if,
+		WASM_TYPES.f32,
 		opcodes.f64Const,
 		...encodeFloat64(1),
 		...emitGet(locals.head),
@@ -6389,6 +6539,10 @@ export function emitAttend(strict: boolean): readonly number[] {
 		opcodes.f64Sqrt,
 		opcodes.f64Div,
 		opcodes.f32DemoteF64,
+		opcodes.else,
+		...emitGet(locals.bits),
+		opcodes.f32ReinterpretI32,
+		opcodes.end,
 		...emitSet(locals.scale),
 		...emitGet(locals.start),
 		...emitSet(locals.item),
@@ -6616,6 +6770,11 @@ export function emitAttendTile(strict: boolean): readonly number[] {
 		...emitConstant(2),
 		opcodes.i32Shl,
 		...emitSet(locals.stride),
+		...emitGet(locals.bits),
+		...emitConstant(0),
+		opcodes.i32Eq,
+		opcodes.if,
+		WASM_TYPES.f32,
 		opcodes.f64Const,
 		...encodeFloat64(1),
 		...emitGet(locals.head),
@@ -6623,6 +6782,10 @@ export function emitAttendTile(strict: boolean): readonly number[] {
 		opcodes.f64Sqrt,
 		opcodes.f64Div,
 		opcodes.f32DemoteF64,
+		opcodes.else,
+		...emitGet(locals.bits),
+		opcodes.f32ReinterpretI32,
+		opcodes.end,
 		...emitSet(locals.scale),
 		...emitGet(locals.start),
 		...emitSet(locals.item),
@@ -9656,7 +9819,7 @@ export function buildKernel(
 	const { i32, f64, function: form } = WASM_TYPES
 	const types = encodeVector([
 		[form, ...encodeVector(Array.from({ length: 9 }, () => [i32])), ...encodeVector([])],
-		[form, ...encodeVector(Array.from({ length: 13 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 14 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector([[f64]]), ...encodeVector([[f64]])],
 		[form, ...encodeVector(Array.from({ length: 5 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 4 }, () => [i32])), ...encodeVector([])],
@@ -9664,6 +9827,7 @@ export function buildKernel(
 		[form, ...encodeVector(Array.from({ length: 11 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 10 }, () => [i32])), ...encodeVector([])],
 		[form, ...encodeVector(Array.from({ length: 7 }, () => [i32])), ...encodeVector([])],
+		[form, ...encodeVector(Array.from({ length: 3 }, () => [i32])), ...encodeVector([])],
 	])
 	const limits = shared
 		? [0x03, ...encodeUnsigned(0), ...encodeUnsigned(KERNEL_PAGES)]
@@ -9725,6 +9889,7 @@ export function buildKernel(
 		['unit', 5, emitUnit(strict)],
 		['decay', 8, emitDecay(strict)],
 		['add', 4, emitAdd()],
+		['experts', 9, emitExperts(strict)],
 	]
 	const defined: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> =
 		strict
@@ -12030,11 +12195,12 @@ export function attendRows(
 	projection: number,
 	span: number,
 	dimension: number,
+	bits: number,
 	start: number,
 	end: number,
 ): void {
 	const view = new Float32Array(memory.buffer)
-	const scale = 1 / Math.sqrt(head)
+	const scale = bits === 0 ? 1 / Math.sqrt(head) : decodeFloatBits(bits)
 	for (let item = start; item < end; item += 1) {
 		const token = Math.floor(item / heads)
 		const index = item - token * heads
@@ -14705,6 +14871,7 @@ export function buildAttendArguments(
 	number,
 	number,
 	number,
+	number,
 ] {
 	const { layer, count, past } = command
 	const { architecture, limit } = context
@@ -14722,6 +14889,7 @@ export function buildAttendArguments(
 			{ code: 'ARGUMENT', context: { layer, count, past, limit } },
 		)
 	}
+	const bits = architecture.scales === undefined ? 0 : readFloatBits(architecture.scales.attention)
 	return [
 		(layout.activations + layout.projected) * 4,
 		cache.keys * 4,
@@ -14734,6 +14902,7 @@ export function buildAttendArguments(
 		computeProjection(architecture),
 		groups * head,
 		queries * head,
+		bits,
 	]
 }
 
@@ -14761,6 +14930,7 @@ export function buildVisionAttendArguments(
 	command: VisionAttendCommand,
 	patch: number,
 ): readonly [
+	number,
 	number,
 	number,
 	number,
@@ -14807,6 +14977,7 @@ export function buildVisionAttendArguments(
 		stride,
 		stride,
 		dimension,
+		0,
 	]
 }
 
@@ -14846,8 +15017,9 @@ export function buildVisionTileArguments(
 	number,
 	number,
 	number,
+	number,
 ] {
-	const [queries, keys, values, output, past, heads, , head, projection, span, dimension] =
+	const [queries, keys, values, output, past, heads, , head, projection, span, dimension, bits] =
 		buildVisionAttendArguments(context, command, patch)
 	if (!matchesCount(count, 1) || patch + count > command.patches) {
 		throw new InferError(
@@ -14855,7 +15027,20 @@ export function buildVisionTileArguments(
 			{ code: 'ARGUMENT', context: { patches: command.patches, patch, count } },
 		)
 	}
-	return [queries, keys, values, output, past, heads, count, head, projection, span, dimension]
+	return [
+		queries,
+		keys,
+		values,
+		output,
+		past,
+		heads,
+		count,
+		head,
+		projection,
+		span,
+		dimension,
+		bits,
+	]
 }
 
 /**
@@ -15495,7 +15680,7 @@ export function computeMemoryLayout(
 	limit: number,
 	offset = 0,
 ): MemoryLayout {
-	const { family, dimension, queries, groups, head, width, vocabulary, delta } = architecture
+	const { family, dimension, queries, groups, head, width, vocabulary, delta, moe } = architecture
 	const window = delta === undefined ? 0 : (delta.taps - 1) * computeChannels(delta)
 	const activations = offset + computeActivationOffset(architecture, limit)
 	const attended = limit * computeProjectedWidth(architecture)
@@ -15505,7 +15690,21 @@ export function computeMemoryLayout(
 	const product = gated + 2 * limit * width
 	const logits = product + limit * width
 	const gates = logits + vocabulary
-	const end = gates + (ARCHITECTURE_FAMILIES[family].gated ? limit * queries * head : 0)
+	const baseEnd = gates + (ARCHITECTURE_FAMILIES[family].gated ? limit * queries * head : 0)
+	const descriptor = alignOffset(baseEnd, MEMORY_ALIGNMENT)
+	const routes = alignOffset(descriptor + 32, MEMORY_ALIGNMENT)
+	const scores = alignOffset(routes + limit * (moe?.active ?? 0), MEMORY_ALIGNMENT)
+	const scratch = alignOffset(
+		scores + limit * Math.max(moe?.experts ?? 0, moe?.active ?? 0),
+		MEMORY_ALIGNMENT,
+	)
+	const output = alignOffset(scratch + limit * (moe?.active ?? 0) * 2 * width, MEMORY_ALIGNMENT)
+	const experts: ExpertScratchLayout | undefined =
+		moe === undefined ? undefined : { descriptor, routes, scores, scratch, output }
+	const end =
+		experts === undefined || moe === undefined
+			? baseEnd
+			: experts.output + limit * moe.active * dimension
 	const quantized = alignOffset(activations + end, MEMORY_ALIGNMENT)
 	const widest = Math.max(dimension, queries * head, width)
 	return {
@@ -15525,6 +15724,7 @@ export function computeMemoryLayout(
 		product,
 		logits,
 		gates,
+		...(experts === undefined ? {} : { experts }),
 		quantized: 4 * quantized,
 		weights: 4 * alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT),
 	}
@@ -15551,15 +15751,33 @@ export function computeMemoryLayout(
  * ```
  */
 export function computeMemoryLength(architecture: Architecture, limit: number): number {
-	const { family, dimension, queries, head, width, vocabulary } = architecture
+	const { family, dimension, queries, head, width, vocabulary, moe } = architecture
 	const attended = queries * head
+	const baseEnd =
+		limit * computeProjectedWidth(architecture) +
+		(ARCHITECTURE_FAMILIES[family].gated ? 2 : 1) * limit * attended +
+		2 * limit * dimension +
+		3 * limit * width +
+		vocabulary
+	const moeEnd =
+		moe === undefined
+			? baseEnd
+			: alignOffset(
+					alignOffset(
+						alignOffset(
+							alignOffset(alignOffset(baseEnd, MEMORY_ALIGNMENT) + 32, MEMORY_ALIGNMENT) +
+								limit * moe.active,
+							MEMORY_ALIGNMENT,
+						) +
+							limit * Math.max(moe.experts, moe.active),
+						MEMORY_ALIGNMENT,
+					) +
+						limit * moe.active * 2 * width,
+					MEMORY_ALIGNMENT,
+				) +
+				limit * moe.active * dimension
 	const quantized = alignOffset(
-		computeActivationOffset(architecture, limit) +
-			limit * computeProjectedWidth(architecture) +
-			(ARCHITECTURE_FAMILIES[family].gated ? 2 : 1) * limit * attended +
-			2 * limit * dimension +
-			3 * limit * width +
-			vocabulary,
+		computeActivationOffset(architecture, limit) + moeEnd,
 		MEMORY_ALIGNMENT,
 	)
 	const widest = Math.max(dimension, attended, width)
@@ -15594,6 +15812,15 @@ export function computeWeightLayout(
 	limit: number,
 	tensors: readonly GGUFTensor[],
 ): WeightLayout {
+	const sharedTensor = tensors.find((tensor) =>
+		/^blk\.\d+\.ffn_(?:gate|up|down)_shexp\.weight$/.test(tensor.name),
+	)
+	if (sharedTensor !== undefined) {
+		throw new InferError(
+			`The file holds shared expert tensor ${quoteFaultText(sharedTensor.name)}; shared experts are unsupported.`,
+			{ code: 'UNSUPPORTED', context: { name: sharedTensor.name } },
+		)
+	}
 	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
 	const mixers = computeMixers(architecture)
 	const untied = named.has('output.weight')
@@ -15634,27 +15861,41 @@ export function computeWeightLayout(
 		}
 		const columns = dimensions[0] ?? 1
 		const rows = dimensions[1] ?? 1
+		const experts = dimensions[2] ?? 1
 		const format: WeightFormat =
-			dimensions.length === 1 || tensor.format === 'F16' ? 'F32' : tensor.format
-		return { fused, format, rows, columns }
+			dimensions.length === 1 || suffix === 'ffn_gate_inp.weight' || tensor.format === 'F16'
+				? 'F32'
+				: tensor.format
+		return { fused, format, rows, columns, experts }
 	})
 	const starts = entries.flatMap((entry, index) =>
 		index === 0 ||
 		entries[index - 1]?.fused !== entry.fused ||
-		entries[index - 1]?.format !== entry.format
+		entries[index - 1]?.format !== entry.format ||
+		entries[index - 1]?.experts !== 1 ||
+		entry.experts !== 1
 			? [index]
 			: [],
 	)
 	const runs = starts.map((start, index) => {
 		const members = entries.slice(start, starts[index + 1] ?? entries.length)
-		const first = members[0] ?? { fused: '', format: 'F32' as const, rows: 0, columns: 0 }
+		const first = members[0] ?? {
+			fused: '',
+			format: 'F32' as const,
+			rows: 0,
+			columns: 0,
+			experts: 1,
+		}
 		const rows = members.reduce((sum, member) => sum + member.rows, 0)
 		const { elements, bytes } = GGUF_BLOCKS[first.format]
+		const stride = (rows * first.columns * bytes) / elements
 		return {
 			fused: first.fused,
 			format: first.format,
 			rows,
-			size: (rows * first.columns * bytes) / elements,
+			experts: first.experts,
+			stride,
+			size: first.experts * stride,
 		}
 	})
 	const offsets = new Float64Array(runs.length)
@@ -15673,18 +15914,48 @@ export function computeWeightLayout(
 			),
 		]),
 	)
+	const stacked = new Map(
+		runs.flatMap((run, position): ReadonlyArray<readonly [string, StackedMatrixLayout]> =>
+			run.experts > 1
+				? [
+						[
+							run.fused,
+							{
+								offset: offsets[position] ?? 0,
+								format: run.format,
+								rows: run.rows,
+								experts: run.experts,
+								stride: run.stride,
+							},
+						],
+					]
+				: [],
+		),
+	)
 	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
 	const output = matrices.get('output')?.[0]
 	return {
 		embedding: matrices.get('embedding')?.[0] ?? empty,
 		...(output === undefined ? {} : { output }),
 		blocks: mixers.map((mixer, layer): BlockLayout => {
+			const router = matrices.get(`${layer}:router`)?.[0]
+			const expertGate = stacked.get(`${layer}:gate`)
+			const expertUp = stacked.get(`${layer}:up`)
+			const expertDown = stacked.get(`${layer}:down`)
+			const experts: ExpertFeedLayout | undefined =
+				router !== undefined &&
+				expertGate !== undefined &&
+				expertUp !== undefined &&
+				expertDown !== undefined
+					? { router, gate: expertGate, up: expertUp, down: expertDown }
+					: undefined
 			const shared = {
 				projection: matrices.get(`${layer}:projection`) ?? [],
 				output: matrices.get(`${layer}:output`)?.[0] ?? empty,
 				feedforward: matrices.get(`${layer}:feedforward`)?.[0]?.offset ?? 0,
-				gate: matrices.get(`${layer}:gate`) ?? [],
-				down: matrices.get(`${layer}:down`)?.[0] ?? empty,
+				gate: experts === undefined ? (matrices.get(`${layer}:gate`) ?? []) : [],
+				down: experts === undefined ? (matrices.get(`${layer}:down`)?.[0] ?? empty) : empty,
+				...(experts === undefined ? {} : { experts }),
 			}
 			const query = matrices.get(`${layer}:query`)?.[0]?.offset
 			const key = matrices.get(`${layer}:key`)?.[0]?.offset
@@ -15820,8 +16091,14 @@ export function collectBlockRuns(block: BlockLayout): ReadonlyMap<string, readon
 		),
 		['projection', block.projection],
 		['output', [block.output]],
-		['gate', block.gate],
-		['down', [block.down]],
+		...(block.experts === undefined
+			? [['gate', block.gate] as const, ['down', [block.down]] as const]
+			: [
+					['router', [block.experts.router]] as const,
+					['gate', [block.experts.gate]] as const,
+					['up', [block.experts.up]] as const,
+					['down', [block.experts.down]] as const,
+				]),
 	])
 }
 
@@ -16298,6 +16575,7 @@ export function writeSequenceRows(
 	end: number,
 	offset: number,
 	override?: Float32Array,
+	scale = 1,
 ): void {
 	const view = new Float32Array(memory.buffer)
 	let cursor = 0
@@ -16306,12 +16584,18 @@ export function writeSequenceRows(
 		if (entry === undefined || cursor >= end) break
 		if (typeof entry === 'number') {
 			if (cursor >= past) {
-				view.set(
+				const target = offset + (cursor - past) * dimension
+				const source =
 					override === undefined
 						? readEmbeddingRow(memory, embedding, dimension, entry)
-						: override.subarray(entry * dimension, (entry + 1) * dimension),
-					offset + (cursor - past) * dimension,
-				)
+						: override.subarray(entry * dimension, (entry + 1) * dimension)
+				if (scale === 1) {
+					view.set(source, target)
+				} else {
+					for (let lane = 0; lane < dimension; lane += 1) {
+						view[target + lane] = Math.fround((source[lane] ?? 0) * scale)
+					}
+				}
 			}
 			cursor += 1
 			continue
@@ -21793,6 +22077,21 @@ export function readFloatBits(value: number): number {
 }
 
 /**
+ * Decodes an IEEE-754 single-precision bit pattern held as a 32-bit integer back into a number.
+ *
+ * @param bits - The 32-bit IEEE-754 float bit pattern
+ * @returns The decoded single-precision number
+ *
+ * @example
+ * ```ts
+ * decodeFloatBits(readFloatBits(0.015625)) // 0.015625
+ * ```
+ */
+export function decodeFloatBits(bits: number): number {
+	return new Float32Array(Uint32Array.of(bits >>> 0).buffer)[0] ?? 0
+}
+
+/**
  * Computes a dispatch's workgroup counts for a number of workgroups: the x axis up to the device's
  * per-axis limit, then the y axis.
  *
@@ -24573,7 +24872,9 @@ export function checkAdapterBinding(
 		const mixer = mixers[pair.layer]
 		if (
 			(pair.group === 'attention' && mixer !== 'attention') ||
-			(pair.group === 'delta' && mixer !== 'delta')
+			(pair.group === 'delta' && mixer !== 'delta') ||
+			(pair.group === 'moe' && architecture.moe === undefined) ||
+			(pair.group === 'feedforward' && architecture.moe !== undefined)
 		) {
 			throw new InferError(
 				`The adapter pair ${quoteFaultText(pair.name)} targets a ${pair.group} block at layer ${pair.layer}; that layer is a ${mixer ?? 'unknown'} block.`,
@@ -24584,12 +24885,23 @@ export function checkAdapterBinding(
 			)
 		}
 		const expected = computeTensorDimensions(`${pair.target}.weight`, architecture)
-		if (expected.length !== 2 || expected[0] !== pair.columns || expected[1] !== pair.rows) {
+		const matchesShape =
+			expected.length === 3
+				? pair.columns === expected[0] && pair.rows === expected[1] && pair.experts === expected[2]
+				: expected.length === 2 &&
+					pair.experts === undefined &&
+					pair.columns === expected[0] &&
+					pair.rows === expected[1]
+		if (!matchesShape) {
+			const actual =
+				pair.experts === undefined
+					? [pair.columns, pair.rows]
+					: [pair.columns, pair.rows, pair.experts]
 			throw new InferError(
-				`The adapter pair ${quoteFaultText(pair.name)} has shape [${pair.columns}, ${pair.rows}]; the backbone expects [${expected.join(', ')}].`,
+				`The adapter pair ${quoteFaultText(pair.name)} has shape [${actual.join(', ')}]; the backbone expects [${expected.join(', ')}].`,
 				{
 					code: 'BINDING',
-					context: { name: pair.name, dimensions: [pair.columns, pair.rows], expected },
+					context: { name: pair.name, dimensions: actual, expected },
 				},
 			)
 		}
@@ -24701,13 +25013,15 @@ export async function readAdapter(
 				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
 			)
 		}
+		const stacked =
+			rawTarget === 'ffn_gate_exps' || rawTarget === 'ffn_up_exps' || rawTarget === 'ffn_down_exps'
+		const expectedDims = stacked ? 3 : 2
 		if (
-			tensor.dimensions.length !== 2 ||
-			!isPositiveInteger(tensor.dimensions[0]) ||
-			!isPositiveInteger(tensor.dimensions[1])
+			tensor.dimensions.length !== expectedDims ||
+			!tensor.dimensions.every((extent) => isPositiveInteger(extent))
 		) {
 			throw new InferError(
-				`The adapter tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; LoRA tensors are 2D with positive extents.`,
+				`The adapter tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; LoRA tensors require ${expectedDims} positive extents.`,
 				{ code: 'FORMAT', context: { name: tensor.name, dimensions: tensor.dimensions } },
 			)
 		}
@@ -24747,18 +25061,19 @@ export async function readAdapter(
 				{ code: 'FORMAT', context: { name } },
 			)
 		}
-		const [columns, rankA] = entry.a.dimensions
-		const [rankB, rows] = entry.b.dimensions
+		const [columns, rankA, expertsA] = entry.a.dimensions
+		const [rankB, rows, expertsB] = entry.b.dimensions
 		if (
 			columns === undefined ||
 			rankA === undefined ||
 			rankB === undefined ||
 			rows === undefined ||
-			rankA !== rankB
+			rankA !== rankB ||
+			expertsA !== expertsB
 		) {
 			throw new InferError(
-				`The adapter pair ${quoteFaultText(name)} has mismatched LoRA ranks: lora_a rank ${String(rankA)} versus lora_b rank ${String(rankB)}.`,
-				{ code: 'FORMAT', context: { name, rankA, rankB } },
+				`The adapter pair ${quoteFaultText(name)} has mismatched LoRA ranks or expert counts: lora_a [${entry.a.dimensions.join(', ')}] versus lora_b [${entry.b.dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name, rankA, rankB, expertsA, expertsB } },
 			)
 		}
 		const startA = header.offset + entry.a.offset
@@ -24791,6 +25106,7 @@ export async function readAdapter(
 				alpha,
 				down,
 				up,
+				...(expertsA === undefined ? {} : { experts: expertsA }),
 			}),
 		)
 	}
@@ -24837,6 +25153,7 @@ export function applyAdapterPair(
 	count: number,
 	scale: number,
 	strict: boolean,
+	expert?: number,
 ): void {
 	if (!isFiniteNumber(scale)) {
 		throw new InferError(
@@ -24846,14 +25163,24 @@ export function applyAdapterPair(
 	}
 	const factor = scale * (pair.alpha / pair.rank)
 	if (factor === 0 || count === 0) return
-	const { columns, rows, rank, down, up } = pair
+	const { columns, rows, rank, down, up, experts } = pair
+	if (experts !== undefined) {
+		if (expert === undefined || !Number.isInteger(expert) || expert < 0 || expert >= experts) {
+			throw new InferError(
+				`Applying a 3D expert adapter pair needs an expert index from 0 to below ${experts}; it received ${String(expert)}.`,
+				{ code: 'ARGUMENT', context: { expert, experts } },
+			)
+		}
+	}
+	const downSliceOffset = experts === undefined ? 0 : (expert ?? 0) * rank * columns
+	const upSliceOffset = experts === undefined ? 0 : (expert ?? 0) * rows * rank
 	if (strict) {
 		const hidden = new Float64Array(rank)
 		for (let row = 0; row < count; row += 1) {
 			const source = input + row * columns
 			const destination = output + row * stride
 			for (let index = 0; index < rank; index += 1) {
-				const base = index * columns
+				const base = downSliceOffset + index * columns
 				let sum = 0
 				for (let column = 0; column < columns; column += 1) {
 					sum += (view[source + column] ?? 0) * (down[base + column] ?? 0)
@@ -24861,7 +25188,7 @@ export function applyAdapterPair(
 				hidden[index] = sum
 			}
 			for (let out = 0; out < rows; out += 1) {
-				const base = out * rank
+				const base = upSliceOffset + out * rank
 				let sum = 0
 				for (let index = 0; index < rank; index += 1) {
 					sum += (up[base + index] ?? 0) * (hidden[index] ?? 0)
@@ -24877,7 +25204,7 @@ export function applyAdapterPair(
 		const source = input + row * columns
 		const destination = output + row * stride
 		for (let index = 0; index < rank; index += 1) {
-			const base = index * columns
+			const base = downSliceOffset + index * columns
 			let sum = 0
 			for (let column = 0; column < columns; column += 1) {
 				sum = Math.fround(
@@ -24887,7 +25214,7 @@ export function applyAdapterPair(
 			hidden[index] = sum
 		}
 		for (let out = 0; out < rows; out += 1) {
-			const base = out * rank
+			const base = upSliceOffset + out * rank
 			let sum = 0
 			for (let index = 0; index < rank; index += 1) {
 				sum = Math.fround(sum + Math.fround((up[base + index] ?? 0) * (hidden[index] ?? 0)))
@@ -25059,17 +25386,20 @@ export function checkSectionBinding(
 		const expected = computeTensorDimensions(suffix, architecture)
 		const columns = expected[0] ?? 1
 		const rows = expected[1] ?? 1
-		if (entry.columns !== columns || entry.rows !== rows) {
+		const experts = expected[2]
+		if (entry.columns !== columns || entry.rows !== rows || entry.experts !== experts) {
 			throw new InferError(
-				`The section entry ${quoteFaultText(entry.name)} has shape [${entry.rows}, ${entry.columns}]; the backbone expects [${rows}, ${columns}].`,
+				`The section entry ${quoteFaultText(entry.name)} has shape [${entry.rows}, ${entry.columns}${entry.experts === undefined ? '' : `, ${entry.experts}`}]; the backbone expects [${rows}, ${columns}${experts === undefined ? '' : `, ${experts}`}].`,
 				{
 					code: 'BINDING',
 					context: {
 						name: entry.name,
 						rows: entry.rows,
 						columns: entry.columns,
+						experts: entry.experts,
 						expectedRows: rows,
 						expectedColumns: columns,
+						expectedExperts: experts,
 					},
 				},
 			)
@@ -25178,13 +25508,16 @@ export async function readSection(
 				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
 			)
 		}
+		const stacked =
+			target === 'ffn_gate_exps' || target === 'ffn_up_exps' || target === 'ffn_down_exps'
 		if (
-			(tensor.dimensions.length !== 1 && tensor.dimensions.length !== 2) ||
-			!isPositiveInteger(tensor.dimensions[0]) ||
-			(tensor.dimensions.length === 2 && !isPositiveInteger(tensor.dimensions[1]))
+			(stacked
+				? tensor.dimensions.length !== 3
+				: tensor.dimensions.length !== 1 && tensor.dimensions.length !== 2) ||
+			!tensor.dimensions.every((extent) => isPositiveInteger(extent))
 		) {
 			throw new InferError(
-				`The section tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; replacement tensors are 1D or 2D with positive extents.`,
+				`The section tensor ${quoteFaultText(tensor.name)} has extents [${tensor.dimensions.join(', ')}]; replacement tensors require ${stacked ? '3D' : '1D or 2D'} positive extents.`,
 				{ code: 'FORMAT', context: { name: tensor.name, dimensions: tensor.dimensions } },
 			)
 		}
@@ -25213,6 +25546,7 @@ export async function readSection(
 		}
 		const columns = tensor.dimensions[0] ?? 1
 		const rows = tensor.dimensions[1] ?? 1
+		const experts = tensor.dimensions[2]
 		entries.push(
 			Object.freeze({
 				name: tensor.name,
@@ -25221,6 +25555,7 @@ export async function readSection(
 				rows,
 				columns,
 				values,
+				...(experts === undefined ? {} : { experts }),
 			}),
 		)
 	}
@@ -25879,6 +26214,7 @@ export function encodeCompactTensor(
 	columns: number,
 	format: SectionFormat,
 	dither?: CompactDither,
+	experts?: number,
 ): CompactTensor {
 	const resolvedDither =
 		dither === undefined
@@ -25917,7 +26253,13 @@ export function encodeCompactTensor(
 	const ditherTensor = resolvedDither?.value?.tensor ?? 0
 	const ditherOffset = resolvedDither?.value?.offset ?? 0
 	if (format === 'F32') {
-		return { format: 'F32', rows, columns, floats: values.slice() }
+		return {
+			format: 'F32',
+			rows,
+			columns,
+			floats: values.slice(),
+			...(experts === undefined ? {} : { experts }),
+		}
 	}
 	if (format === 'Q8_0' && columns % GGUF_BLOCKS.Q8_0.elements === 0) {
 		const blockElems = GGUF_BLOCKS.Q8_0.elements
@@ -25955,7 +26297,13 @@ export function encodeCompactTensor(
 				view.setInt8(dstBase + 2 + lane, Math.max(-127, Math.min(127, q)))
 			}
 		}
-		return { format: 'Q8_0', rows, columns, bytes }
+		return {
+			format: 'Q8_0',
+			rows,
+			columns,
+			bytes,
+			...(experts === undefined ? {} : { experts }),
+		}
 	}
 	const scratch = new ArrayBuffer(4)
 	const f32 = new Float32Array(scratch)
@@ -25982,7 +26330,13 @@ export function encodeCompactTensor(
 			halves[index] = (((bits + draw) >>> 0) >>> 16) & 0xffff
 		}
 	}
-	return { format: 'BF16', rows, columns, halves }
+	return {
+		format: 'BF16',
+		rows,
+		columns,
+		halves,
+		...(experts === undefined ? {} : { experts }),
+	}
 }
 
 /**
@@ -27651,9 +28005,10 @@ export function backwardAttentionTile(
 	groups: number,
 	head: number,
 	strict: boolean,
+	attentionScale?: number,
 ): void {
 	const ratio = queries / groups
-	const scale = 1 / Math.sqrt(head)
+	const scale = attentionScale ?? 1 / Math.sqrt(head)
 	const qWidth = queries * head
 	const kvSpan = groups * head
 	const dDot = new Float64Array(count * queries)
@@ -28040,7 +28395,7 @@ export function attendPagedSpan(
 	const span = groups * head
 	const width = queries * head
 	const ratio = queries / groups
-	const scale = 1 / Math.sqrt(head)
+	const scale = architecture.scales?.attention ?? 1 / Math.sqrt(head)
 	const totalPositions = past + count
 	const firstPage = pages[0]
 	const block = firstPage?.block ?? 1
@@ -29043,5 +29398,755 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		stem,
 		blocks,
 		head: headPasses,
+	}
+}
+
+/**
+ * Emits a WebAssembly format-dispatched matrix multiply call inside `emitExperts`, selecting the
+ * module's compiled multiply export for the format code stored in `EXPERT_LOCALS.format`.
+ *
+ * @param strict - If `true`, calls function index `0` for `F32`; if `false`, calls index `1`
+ * @param outputInstructions - Instructions pushing the output byte address
+ * @param rowsLocal - Local index holding output rows
+ * @param columnsLocal - Local index holding input columns
+ * @returns The emitted WebAssembly instruction bytes
+ *
+ * @example
+ * ```ts
+ * emitExpertMultiply(true, emitGet(EXPERT_LOCALS.scratch), EXPERT_LOCALS.width, EXPERT_LOCALS.dimension).length > 0 // true
+ * ```
+ */
+export function emitExpertMultiply(
+	strict: boolean,
+	outputInstructions: readonly number[],
+	rowsLocal: number,
+	columnsLocal: number,
+): readonly number[] {
+	const locals = EXPERT_LOCALS
+	const opcodes = WASM_OPCODES
+	const callArgs = [
+		...emitGet(locals.weight),
+		...emitGet(locals.input),
+		...outputInstructions,
+		...emitGet(rowsLocal),
+		...emitGet(columnsLocal),
+		...emitConstant(1),
+		...emitGet(rowsLocal),
+		...emitConstant(0),
+		...emitGet(rowsLocal),
+	]
+	const branches: ReadonlyArray<readonly [code: number, target: number]> = [
+		[EXPERT_FORMAT_CODES.F32, strict ? 0 : 1],
+		[EXPERT_FORMAT_CODES.BF16, 4],
+		[EXPERT_FORMAT_CODES.Q5_0, 5],
+		[EXPERT_FORMAT_CODES.Q8_0, 6],
+		[EXPERT_FORMAT_CODES.Q4_K, 7],
+		[EXPERT_FORMAT_CODES.Q6_K, 8],
+	]
+	return branches.flatMap(([code, target]) => [
+		...emitGet(locals.format),
+		...emitConstant(code),
+		opcodes.i32Eq,
+		opcodes.if,
+		WASM_TYPES.empty,
+		...callArgs,
+		opcodes.call,
+		target,
+		opcodes.end,
+	])
+}
+
+/**
+ * Emits a WebAssembly `i32.load` reading one 32-bit word slot from the `experts` descriptor
+ * pointer held in `EXPERT_LOCALS.descriptor`.
+ *
+ * @param slot - Zero-based 32-bit word slot index within the descriptor
+ * @returns The emitted WebAssembly instruction bytes
+ *
+ * @example
+ * ```ts
+ * emitExpertSlotLoad(EXPERT_DESCRIPTOR_SLOTS.active).length > 0 // true
+ * ```
+ */
+export function emitExpertSlotLoad(slot: number): readonly number[] {
+	return [
+		...emitGet(EXPERT_LOCALS.descriptor),
+		WASM_OPCODES.i32Load,
+		2,
+		...encodeUnsigned(slot * 4),
+	]
+}
+
+/**
+ * Emits the whole body of the kernel's single-wakeup `experts` function, length-prefixed.
+ *
+ * @remarks
+ * Iterates work indices `[start, end)` where `work = token * active + slot`. For each work entry,
+ * reads the routed expert index, runs the expert's gate and up projections into per-work scratch,
+ * applies the in-place SwiGLU gate, quantizes the gated product when the down format requires
+ * `Q8_0` or `Q8_K` activations, and writes the expert's down projection into per-work output.
+ *
+ * @param strict - If `true`, calls the strict multiply and gate exports; if `false`, the fast ones
+ * @returns The length-prefixed WebAssembly function body bytes
+ *
+ * @example
+ * ```ts
+ * emitExperts(true).length > 0 // true
+ * ```
+ */
+export function emitExperts(strict: boolean): readonly number[] {
+	const locals = EXPERT_LOCALS
+	const slots = EXPERT_DESCRIPTOR_SLOTS
+	const opcodes = WASM_OPCODES
+	const declarations = encodeVector([[13, WASM_TYPES.i32]])
+	const prologue = [
+		...emitExpertSlotLoad(slots.active),
+		...emitSet(locals.active),
+		...emitExpertSlotLoad(slots.dimension),
+		...emitSet(locals.dimension),
+		...emitExpertSlotLoad(slots.width),
+		...emitSet(locals.width),
+		...emitGet(locals.start),
+		...emitSet(locals.work),
+	]
+	const step = [
+		// token = work / active
+		...emitGet(locals.work),
+		...emitGet(locals.active),
+		opcodes.i32DivU,
+		...emitSet(locals.token),
+		// expert = i32[routes + work * 4]
+		...emitExpertSlotLoad(slots.routes),
+		...emitGet(locals.work),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		opcodes.i32Load,
+		2,
+		0,
+		...emitSet(locals.expert),
+		// scratch = scratchBase + work * width * 8
+		...emitExpertSlotLoad(slots.scratch),
+		...emitGet(locals.work),
+		...emitGet(locals.width),
+		opcodes.i32Mul,
+		...emitConstant(3),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.scratch),
+		// output = outputBase + work * dimension * 4
+		...emitExpertSlotLoad(slots.output),
+		...emitGet(locals.work),
+		...emitGet(locals.dimension),
+		opcodes.i32Mul,
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.output),
+		// Gate projection -> scratch[0..width)
+		...emitExpertSlotLoad(slots.gate),
+		...emitGet(locals.expert),
+		...emitExpertSlotLoad(slots.gate + 1),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitSet(locals.weight),
+		...emitExpertSlotLoad(slots.gate + 2),
+		...emitSet(locals.format),
+		...emitExpertSlotLoad(slots.input),
+		...emitGet(locals.token),
+		...emitExpertSlotLoad(slots.input + 1),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitSet(locals.input),
+		...emitExpertMultiply(strict, emitGet(locals.scratch), locals.width, locals.dimension),
+		// Up projection -> scratch[width..2*width)
+		...emitExpertSlotLoad(slots.up),
+		...emitGet(locals.expert),
+		...emitExpertSlotLoad(slots.up + 1),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitSet(locals.weight),
+		...emitExpertSlotLoad(slots.up + 2),
+		...emitSet(locals.format),
+		...emitExpertSlotLoad(slots.input + 2),
+		...emitGet(locals.token),
+		...emitExpertSlotLoad(slots.input + 3),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitSet(locals.input),
+		...emitGet(locals.scratch),
+		...emitGet(locals.width),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		opcodes.i32Add,
+		...emitSet(locals.quantized),
+		...emitExpertMultiply(strict, emitGet(locals.quantized), locals.width, locals.dimension),
+		// In-place SwiGLU gate: scratch[0..width) = silu(scratch[0..width)) * scratch[width..2*width)
+		...emitGet(locals.scratch),
+		...emitGet(locals.scratch),
+		...emitGet(locals.width),
+		...emitConstant(0),
+		...emitGet(locals.width),
+		opcodes.call,
+		3,
+		// Prepare down projection input (quantize into scratch[width..2*width) when required)
+		...emitExpertSlotLoad(slots.down + 2),
+		...emitSet(locals.format),
+		...emitGet(locals.scratch),
+		...emitSet(locals.input),
+		...emitGet(locals.format),
+		...emitConstant(EXPERT_FORMAT_CODES.Q5_0),
+		opcodes.i32Eq,
+		...emitGet(locals.format),
+		...emitConstant(EXPERT_FORMAT_CODES.Q8_0),
+		opcodes.i32Eq,
+		opcodes.i32Or,
+		opcodes.if,
+		WASM_TYPES.empty,
+		...emitGet(locals.scratch),
+		...emitGet(locals.quantized),
+		...emitGet(locals.width),
+		...emitConstant(1),
+		opcodes.call,
+		9,
+		...emitGet(locals.quantized),
+		...emitSet(locals.input),
+		opcodes.end,
+		...emitGet(locals.format),
+		...emitConstant(EXPERT_FORMAT_CODES.Q4_K),
+		opcodes.i32Eq,
+		...emitGet(locals.format),
+		...emitConstant(EXPERT_FORMAT_CODES.Q6_K),
+		opcodes.i32Eq,
+		opcodes.i32Or,
+		opcodes.if,
+		WASM_TYPES.empty,
+		...emitGet(locals.scratch),
+		...emitGet(locals.quantized),
+		...emitGet(locals.width),
+		...emitConstant(1),
+		opcodes.call,
+		10,
+		...emitGet(locals.quantized),
+		...emitSet(locals.input),
+		opcodes.end,
+		// Down projection -> output[0..dimension)
+		...emitExpertSlotLoad(slots.down),
+		...emitGet(locals.expert),
+		...emitExpertSlotLoad(slots.down + 1),
+		opcodes.i32Mul,
+		opcodes.i32Add,
+		...emitSet(locals.weight),
+		...emitExpertMultiply(strict, emitGet(locals.output), locals.dimension, locals.width),
+		...emitIncrement(locals.work, 1),
+	]
+	const loop = emitLoop([...emitGet(locals.work), ...emitGet(locals.end), opcodes.i32GeS], step)
+	const body = [...declarations, ...prologue, ...loop, opcodes.end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Validates an `ExpertCommand`, writes its 19-word descriptor into kernel memory, and returns
+ * the single-element argument list carrying the descriptor's byte address.
+ *
+ * @param context - The decoder executor context holding the memory and layout
+ * @param command - The mixture-of-experts execution command
+ * @returns A 1-tuple holding the descriptor byte address in linear memory
+ *
+ * @example
+ * ```ts
+ * buildExpertArguments(context, command).length // 1
+ * ```
+ */
+export function buildExpertArguments(
+	context: ExecutorContext,
+	command: ExpertCommand,
+): readonly [number] {
+	const { gate, up, down, input, routes, scratch, output, dimension, width, active, count } =
+		command
+	const layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
+	if (
+		layout.experts === undefined ||
+		![dimension, width, active, count].every((size) => matchesCount(size, 1)) ||
+		![input, routes, scratch, output].every((offset) => matchesCount(offset, 0)) ||
+		gate.experts !== up.experts ||
+		gate.experts !== down.experts
+	) {
+		throw new InferError(
+			'An expert command requires an MoE memory layout, positive dimensions and counts, and matching stacked expert counts.',
+			{ code: 'ARGUMENT', context: { dimension, width, active, count } },
+		)
+	}
+	const length = context.memory.buffer.byteLength
+	const totalWork = count * active
+	if (
+		gate.offset + gate.experts * gate.stride > length ||
+		up.offset + up.experts * up.stride > length ||
+		down.offset + down.experts * down.stride > length ||
+		4 * (layout.activations + input + count * dimension) > length ||
+		4 * (layout.activations + routes + totalWork) > length ||
+		4 * (layout.activations + scratch + totalWork * 2 * width) > length ||
+		4 * (layout.activations + output + totalWork * dimension) > length
+	) {
+		throw new InferError('An expert command reaches past the bounds of kernel memory.', {
+			code: 'ARGUMENT',
+			context: { dimension, width, active, count, length },
+		})
+	}
+	const gateAct = ACTIVATION_FORMATS[gate.format]
+	const upAct = ACTIVATION_FORMATS[up.format]
+	const inputByteAddr = 4 * (layout.activations + input)
+	const gateInputStride =
+		gateAct === 'F32' ? 4 * dimension : computeActivationBytes(gate.format, dimension)
+	const gateInputAddr = gateAct === 'F32' ? inputByteAddr : layout.quantized
+	const upInputStride =
+		upAct === 'F32' ? 4 * dimension : computeActivationBytes(up.format, dimension)
+	const upInputAddr =
+		upAct === 'F32'
+			? inputByteAddr
+			: upAct === gateAct
+				? gateInputAddr
+				: layout.quantized + alignOffset(count * gateInputStride, 4 * MEMORY_ALIGNMENT)
+	const descriptorByteAddr = 4 * (layout.activations + layout.experts.descriptor)
+	const words = new Int32Array(
+		context.memory.buffer,
+		descriptorByteAddr,
+		EXPERT_DESCRIPTOR_SLOTS.length,
+	)
+	const slots = EXPERT_DESCRIPTOR_SLOTS
+	words[slots.gate] = gate.offset | 0
+	words[slots.gate + 1] = gate.stride | 0
+	words[slots.gate + 2] = EXPERT_FORMAT_CODES[gate.format]
+	words[slots.up] = up.offset | 0
+	words[slots.up + 1] = up.stride | 0
+	words[slots.up + 2] = EXPERT_FORMAT_CODES[up.format]
+	words[slots.down] = down.offset | 0
+	words[slots.down + 1] = down.stride | 0
+	words[slots.down + 2] = EXPERT_FORMAT_CODES[down.format]
+	words[slots.input] = gateInputAddr | 0
+	words[slots.input + 1] = gateInputStride | 0
+	words[slots.input + 2] = upInputAddr | 0
+	words[slots.input + 3] = upInputStride | 0
+	words[slots.routes] = (4 * (layout.activations + routes)) | 0
+	words[slots.scratch] = (4 * (layout.activations + scratch)) | 0
+	words[slots.output] = (4 * (layout.activations + output)) | 0
+	words[slots.dimension] = dimension | 0
+	words[slots.width] = width | 0
+	words[slots.active] = active | 0
+	return [descriptorByteAddr]
+}
+
+/**
+ * Executes one reference matrix multiply for a single expert slice in `forwardExperts`.
+ *
+ * @param memory - Kernel linear memory
+ * @param format - Weight storage format
+ * @param weight - Byte address of the expert weight slice
+ * @param input - Byte address of the input activation row (f32 or quantized)
+ * @param output - Byte address of the output row
+ * @param rows - Output row count
+ * @param columns - Input column count
+ *
+ * @example
+ * ```ts
+ * multiplyExpertSlice(memory, 'F32', 0, 0, 16, 2, 4)
+ * ```
+ */
+export function multiplyExpertSlice(
+	memory: WebAssembly.Memory,
+	format: WeightFormat,
+	weight: number,
+	input: number,
+	output: number,
+	rows: number,
+	columns: number,
+): void {
+	switch (format) {
+		case 'BF16':
+			multiplyBF16Rows(memory, weight, input, output, rows, columns, 1, rows, 0, rows)
+			return
+		case 'Q5_0':
+			multiplyBlockRows(
+				memory,
+				computeQ5_0Dot,
+				'Q5_0',
+				weight,
+				input,
+				output,
+				rows,
+				columns,
+				1,
+				rows,
+				0,
+				rows,
+			)
+			return
+		case 'Q8_0':
+			multiplyBlockRows(
+				memory,
+				computeQ8_0Dot,
+				'Q8_0',
+				weight,
+				input,
+				output,
+				rows,
+				columns,
+				1,
+				rows,
+				0,
+				rows,
+			)
+			return
+		case 'Q4_K':
+			multiplyBlockRows(
+				memory,
+				computeQ4_KDot,
+				'Q4_K',
+				weight,
+				input,
+				output,
+				rows,
+				columns,
+				1,
+				rows,
+				0,
+				rows,
+			)
+			return
+		case 'Q6_K':
+			multiplyBlockRows(
+				memory,
+				computeQ6_KDot,
+				'Q6_K',
+				weight,
+				input,
+				output,
+				rows,
+				columns,
+				1,
+				rows,
+				0,
+				rows,
+			)
+			return
+		default:
+			multiplyRows(memory, weight, input, output, rows, columns, 1, rows, 0, rows)
+	}
+}
+
+/**
+ * Runs the TypeScript reference single-wakeup mixture-of-experts kernel over work indices
+ * `[start, end)`, matching the WebAssembly `experts` export bit for bit.
+ *
+ * @param memory - Kernel linear memory holding weights, descriptor, and scratch
+ * @param strict - If `true`, uses the arithmetic exponential in SwiGLU; if `false`, `Math.exp`
+ * @param descriptor - Byte address of the 19-word descriptor written by `buildExpertArguments`
+ * @param start - First `(token, slot)` work index
+ * @param end - One past the last `(token, slot)` work index
+ *
+ * @example
+ * ```ts
+ * forwardExperts(memory, true, descriptor, 0, count * active)
+ * ```
+ */
+export function forwardExperts(
+	memory: WebAssembly.Memory,
+	strict: boolean,
+	descriptor: number,
+	start: number,
+	end: number,
+): void {
+	const words = new Uint32Array(memory.buffer, descriptor, EXPERT_DESCRIPTOR_SLOTS.length)
+	const slots = EXPERT_DESCRIPTOR_SLOTS
+	const formats: readonly WeightFormat[] = ['F32', 'BF16', 'Q5_0', 'Q8_0', 'Q4_K', 'Q6_K']
+	const gateOffset = words[slots.gate] ?? 0
+	const gateStride = words[slots.gate + 1] ?? 0
+	const gateFormat = formats[words[slots.gate + 2] ?? 0] ?? 'F32'
+	const upOffset = words[slots.up] ?? 0
+	const upStride = words[slots.up + 1] ?? 0
+	const upFormat = formats[words[slots.up + 2] ?? 0] ?? 'F32'
+	const downOffset = words[slots.down] ?? 0
+	const downStride = words[slots.down + 1] ?? 0
+	const downFormat = formats[words[slots.down + 2] ?? 0] ?? 'F32'
+	const gateInputBase = words[slots.input] ?? 0
+	const gateInputStride = words[slots.input + 1] ?? 0
+	const upInputBase = words[slots.input + 2] ?? 0
+	const upInputStride = words[slots.input + 3] ?? 0
+	const routesBase = words[slots.routes] ?? 0
+	const scratchBase = words[slots.scratch] ?? 0
+	const outputBase = words[slots.output] ?? 0
+	const dimension = words[slots.dimension] ?? 0
+	const width = words[slots.width] ?? 0
+	const active = words[slots.active] ?? 1
+	const routeView = new Int32Array(memory.buffer)
+	const floatView = new Float32Array(memory.buffer)
+	const byteView = new Uint8Array(memory.buffer)
+	const downAct = ACTIVATION_FORMATS[downFormat]
+
+	for (let work = start; work < end; work += 1) {
+		const token = Math.floor(work / active)
+		const expert = routeView[routesBase / 4 + work] ?? 0
+		const workScratch = scratchBase + work * width * 8
+		const upScratch = workScratch + width * 4
+		const workOutput = outputBase + work * dimension * 4
+		multiplyExpertSlice(
+			memory,
+			gateFormat,
+			gateOffset + expert * gateStride,
+			gateInputBase + token * gateInputStride,
+			workScratch,
+			width,
+			dimension,
+		)
+		multiplyExpertSlice(
+			memory,
+			upFormat,
+			upOffset + expert * upStride,
+			upInputBase + token * upInputStride,
+			upScratch,
+			width,
+			dimension,
+		)
+		gateRows(memory, strict, workScratch, workScratch, width, 0, width)
+		const downInput = downAct === 'F32' ? workScratch : upScratch
+		if (downAct === 'Q8_0') {
+			byteView.set(quantizeQ8_0Row(floatView, workScratch / 4, width), upScratch)
+		} else if (downAct === 'Q8_K') {
+			byteView.set(quantizeQ8_KRow(floatView, workScratch / 4, width), upScratch)
+		}
+		multiplyExpertSlice(
+			memory,
+			downFormat,
+			downOffset + expert * downStride,
+			downInput,
+			workOutput,
+			dimension,
+			width,
+		)
+	}
+}
+
+/**
+ * Routes `count` tokens across `experts` experts: computes full softmax over router logits, picks
+ * the top `active` experts with ascending expert index tie-break, and renormalizes the selected
+ * probabilities to sum to 1.
+ *
+ * @param logits - Flat `[count, experts]` router logits
+ * @param experts - Total number of routed experts `E`
+ * @param active - Number of active experts per token `k`
+ * @param count - Number of tokens
+ * @param strict - If `true`, exponentiates with `exponentiate`; if `false`, `Math.exp`
+ * @returns Selected expert indices and renormalized routing weights
+ *
+ * @example
+ * ```ts
+ * computeExpertRoute(Float32Array.of(0, 1, 2, 0.5), 4, 2, 1, true).indices // Int32Array [2, 1]
+ * ```
+ */
+export function computeExpertRoute(
+	logits: Float32Array,
+	experts: number,
+	active: number,
+	count: number,
+	strict: boolean,
+): ExpertRoute {
+	const indices = new Int32Array(count * active)
+	const weights = new Float32Array(count * active)
+	const rowScores = new Float64Array(experts)
+	const probs = new Float32Array(experts)
+	for (let token = 0; token < count; token += 1) {
+		const base = token * experts
+		for (let expert = 0; expert < experts; expert += 1) {
+			rowScores[expert] = logits[base + expert] ?? 0
+		}
+		const masses = computeMasses(rowScores, strict)
+		const totalMass = masses.reduce((sum, mass) => sum + mass, 0)
+		for (let expert = 0; expert < experts; expert += 1) {
+			probs[expert] = (masses[expert] ?? 0) / totalMass
+		}
+		const chosen = computeTopK(probs, active)
+		let chosenSum = 0
+		for (let slot = 0; slot < active; slot += 1) {
+			const id = chosen[slot] ?? 0
+			chosenSum += (masses[id] ?? 0) / totalMass
+		}
+		const outBase = token * active
+		for (let slot = 0; slot < active; slot += 1) {
+			const id = chosen[slot] ?? 0
+			indices[outBase + slot] = id
+			weights[outBase + slot] = Math.fround((masses[id] ?? 0) / totalMass / chosenSum)
+		}
+	}
+	return { indices, weights, active, count }
+}
+
+/**
+ * Predicts the distinct active expert indices of the next MoE layer from the current layer's
+ * post-attention residual `x_mid` using the next layer's resident `F32` `ffn_norm` and
+ * `ffn_gate_inp` weights.
+ *
+ * @param view - Float32 activation view holding post-attention residual rows
+ * @param sourceOffset - Element offset of the first `x_mid` row (`stride = dimension`)
+ * @param normGain - Float32 view holding the next layer's `ffn_norm` gain vector
+ * @param normOffset - Element offset of the `ffn_norm` gain vector
+ * @param routerWeights - Float32 view holding the next layer's `[experts, dimension]` router weights
+ * @param routerOffset - Element offset of the router matrix
+ * @param dimension - Residual width `D`
+ * @param experts - Total expert count `E`
+ * @param active - Active experts per token `k`
+ * @param count - Number of tokens
+ * @param epsilon - RMS normalization variance floor
+ * @param strict - If `true`, uses `exponentiate` and `Float64` accumulation; otherwise `Math.exp`
+ * @param routerAdapter - Optional LoRA pair adapting the next layer's `ffn_gate_inp`
+ * @param routerScale - Optional adapter scale when `routerAdapter` is present
+ * @returns Distinct predicted expert indices in ascending order
+ *
+ * @example
+ * ```ts
+ * computeLookaheadExperts(view, 0, view, 16, view, 32, 4, 4, 2, 1, 1e-6, true).length // 2
+ * ```
+ */
+export function computeLookaheadExperts(
+	view: Float32Array,
+	sourceOffset: number,
+	normGain: Float32Array,
+	normOffset: number,
+	routerWeights: Float32Array,
+	routerOffset: number,
+	dimension: number,
+	experts: number,
+	active: number,
+	count: number,
+	epsilon: number,
+	strict: boolean,
+	routerAdapter?: AdapterPair,
+	routerScale = 1,
+): readonly number[] {
+	const normed = new Float32Array(count * dimension)
+	for (let token = 0; token < count; token += 1) {
+		const src = sourceOffset + token * dimension
+		const dst = token * dimension
+		const scale = computeRowScale(view, src, dimension, epsilon)
+		for (let lane = 0; lane < dimension; lane += 1) {
+			normed[dst + lane] = Math.fround(
+				(normGain[normOffset + lane] ?? 0) * (view[src + lane] ?? 0) * scale,
+			)
+		}
+	}
+	const logits = new Float32Array(count * experts)
+	for (let token = 0; token < count; token += 1) {
+		const xBase = token * dimension
+		const yBase = token * experts
+		for (let expert = 0; expert < experts; expert += 1) {
+			const wBase = routerOffset + expert * dimension
+			let sum = 0
+			for (let lane = 0; lane < dimension; lane += 1) {
+				sum += (normed[xBase + lane] ?? 0) * (routerWeights[wBase + lane] ?? 0)
+			}
+			logits[yBase + expert] = Math.fround(sum)
+		}
+	}
+	if (routerAdapter !== undefined && routerScale !== 0) {
+		const scratch = new Float32Array(count * (dimension + experts))
+		scratch.set(normed, 0)
+		scratch.set(logits, count * dimension)
+		applyAdapterPair(
+			scratch,
+			routerAdapter,
+			0,
+			count * dimension,
+			experts,
+			count,
+			routerScale,
+			strict,
+		)
+		logits.set(scratch.subarray(count * dimension, count * (dimension + experts)))
+	}
+	const route = computeExpertRoute(logits, experts, active, count, strict)
+	const unique = new Set<number>()
+	for (let position = 0; position < route.indices.length; position += 1) {
+		unique.add(route.indices[position] ?? 0)
+	}
+	return Object.freeze([...unique].toSorted((left, right) => left - right))
+}
+
+/**
+ * Compares speculative lookahead expert indices against the exact routed expert indices and
+ * returns the resulting hit, miss, and total counts.
+ *
+ * @param predicted - Distinct expert indices staged speculatively
+ * @param actual - Distinct exact expert indices selected for execution
+ * @returns The lookahead hit, miss, and total tallies
+ *
+ * @example
+ * ```ts
+ * computeLookaheadResult([0, 1, 2], [1, 2, 3]) // { hits: 2, misses: 1, total: 3 }
+ * ```
+ */
+export function computeLookaheadResult(
+	predicted: readonly number[],
+	actual: readonly number[],
+): ExpertLookaheadResult {
+	const staged = new Set<number>(predicted)
+	let hits = 0
+	for (let position = 0; position < actual.length; position += 1) {
+		if (staged.has(actual[position] ?? -1)) hits += 1
+	}
+	const total = actual.length
+	return Object.freeze({ hits, misses: total - hits, total })
+}
+
+/**
+ * Propagates gradients through top-k expert weight renormalization and full-expert softmax
+ * (`dw -> dp -> dr`) into `dLogits` (`[count, experts]`).
+ *
+ * @param dWeights - Upstream gradients `[count, active]` with respect to renormalized expert weights `w`
+ * @param probabilities - Full softmax probabilities `[count, experts]` over all experts `p`
+ * @param indices - Selected top-k expert indices `[count, active]`
+ * @param active - Number of active experts per token `k`
+ * @param experts - Total number of routed experts `E`
+ * @param count - Number of tokens
+ * @param dLogits - Output buffer `[count, experts]` receiving exact router logit gradients `dr`
+ *
+ * @example
+ * ```ts
+ * backwardExpertRouter(Float64Array.of(1, 0), Float64Array.of(0.6, 0.3, 0.1), Int32Array.of(0, 1), 2, 3, 1, new Float32Array(3))
+ * ```
+ */
+export function backwardExpertRouter(
+	dWeights: Float64Array,
+	probabilities: Float64Array,
+	indices: Int32Array,
+	active: number,
+	experts: number,
+	count: number,
+	dLogits: Float32Array,
+): void {
+	const dp = new Float64Array(experts)
+	for (let token = 0; token < count; token += 1) {
+		const pBase = token * experts
+		const iBase = token * active
+		let sumP = 0
+		for (let slot = 0; slot < active; slot += 1) {
+			sumP += probabilities[pBase + (indices[iBase + slot] ?? 0)] ?? 0
+		}
+		let dotWDw = 0
+		for (let slot = 0; slot < active; slot += 1) {
+			const p = probabilities[pBase + (indices[iBase + slot] ?? 0)] ?? 0
+			dotWDw += (p / sumP) * (dWeights[iBase + slot] ?? 0)
+		}
+		dp.fill(0)
+		for (let slot = 0; slot < active; slot += 1) {
+			const expert = indices[iBase + slot] ?? 0
+			dp[expert] = ((dWeights[iBase + slot] ?? 0) - dotWDw) / sumP
+		}
+		let dotPDp = 0
+		for (let expert = 0; expert < experts; expert += 1) {
+			dotPDp += (probabilities[pBase + expert] ?? 0) * (dp[expert] ?? 0)
+		}
+		for (let expert = 0; expert < experts; expert += 1) {
+			const p = probabilities[pBase + expert] ?? 0
+			dLogits[pBase + expert] = Math.fround(p * ((dp[expert] ?? 0) - dotPDp))
+		}
 	}
 }

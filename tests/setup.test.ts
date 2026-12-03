@@ -309,6 +309,13 @@ import {
 	findArgmax,
 	runPlantedSharedDeltaControl,
 	runPlantedSkippedCowControl,
+	TINY_MOE_ARCHITECTURE,
+	QUANT_MOE_ARCHITECTURE,
+	buildMoEMetadata,
+	drawMoEWeight,
+	buildMoEBase,
+	computeMoEReference,
+	createRecordingExpertPager,
 } from './setup.js'
 import {
 	compileKernel,
@@ -2896,5 +2903,29 @@ describe('computeDeltaSequentialReference', () => {
 		expect(Array.from(result.dQ)).toStrictEqual([1.5, 0])
 		expect(Array.from(result.dK)).toStrictEqual([1.5, 0])
 		expect(Array.from(result.dLog)).toStrictEqual([0])
+	})
+})
+
+describe('setup MoE fixtures', () => {
+	it('builds synthetic granitemoe GGUF files, computes FP64 reference logits, and records pager calls', () => {
+		expect(TINY_MOE_ARCHITECTURE.moe).toStrictEqual({ experts: 4, active: 2 })
+		expect(QUANT_MOE_ARCHITECTURE.dimension).toBe(256)
+		const metadata = buildMoEMetadata(TINY_MOE_ARCHITECTURE)
+		expect(readArchitecture(metadata)).toStrictEqual(TINY_MOE_ARCHITECTURE)
+		expect(drawMoEWeight(3, 5, 0.25)).toBe(drawMoEWeight(3, 5, 0.25))
+		const f32Bytes = buildMoEBase({ format: 'F32', seed: 11 })
+		const header = readGGUFHeader(f32Bytes)
+		expect(header.tensors.some((tensor) => tensor.name === 'blk.0.ffn_gate_exps.weight')).toBe(true)
+		const logits = computeMoEReference(f32Bytes, [1, 2, 3])
+		expect(logits).toHaveLength(3)
+		expect(logits[2]?.length).toBe(TINY_MOE_ARCHITECTURE.vocabulary)
+		const recording = createRecordingExpertPager()
+		recording.pager.stage(1, [0, 2])
+		const verified = recording.pager.verify?.(1, [0, 3])
+		expect(recording.stages).toStrictEqual([{ layer: 1, experts: [0, 2] }])
+		expect(verified).toStrictEqual({ hits: 1, misses: 1, total: 2 })
+		expect(recording.verifications).toStrictEqual([
+			{ layer: 1, experts: [0, 3], result: { hits: 1, misses: 1, total: 2 } },
+		])
 	})
 })

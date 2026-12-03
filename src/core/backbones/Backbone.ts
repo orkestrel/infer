@@ -186,7 +186,7 @@ export class Backbone implements BackboneInterface {
 	 */
 	constructor(options: BackboneOptions) {
 		checkBackboneOptions(options)
-		const { context, weights, executor, digest, tokenizer, adapter, patch } = options
+		const { context, weights, executor, digest, tokenizer, adapter, patch, pager } = options
 		const slots = options.slots ?? 1
 		checkCount(slots, 'A backbone', 'slots')
 		const bytes = context.memory.buffer.byteLength
@@ -216,6 +216,7 @@ export class Backbone implements BackboneInterface {
 				executor,
 				...(adapter === undefined ? {} : { adapter }),
 				...(patch === undefined ? {} : { patch }),
+				...(pager === undefined ? {} : { pager }),
 			})
 		if (slots > 1 && (forward.save === undefined || forward.load === undefined)) {
 			throw new InferError(

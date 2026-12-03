@@ -191,6 +191,12 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @param options - Context, base weight layout, optional base digest, and shader features
 	 */
 	constructor(device: GPUDevice, options: GraphicsBackwardOptions) {
+		if (options.context.architecture.moe !== undefined) {
+			throw new InferError(
+				'A graphics backward engine does not support mixture-of-experts architectures; use KernelBackward.',
+				{ code: 'UNSUPPORTED', context: { family: options.context.architecture.family } },
+			)
+		}
 		this.#device = device
 		this.#context = options.context
 		this.#weights = options.weights

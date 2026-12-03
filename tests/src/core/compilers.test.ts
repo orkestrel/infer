@@ -86,6 +86,7 @@ describe('compileKernel', () => {
 					'attendTile',
 					'convolve',
 					'decay',
+					'experts',
 					'exponentiate',
 					'gate',
 					'multiply',

@@ -16,6 +16,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildCompressedBase,
 	buildFormatPlan,
+	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyUntiedBase,
@@ -28,6 +29,7 @@ import {
 	requireSectionOptions,
 	runBackwardSteps,
 	TINY_HYBRID_LIMIT,
+	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 
 const LLAMA_SPAN = { tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8), prompt: 2 } as const
@@ -550,4 +552,123 @@ describe('KernelBackward', () => {
 		expect(isInferError(destroyed)).toBe(true)
 		expect(destroyed).toMatchObject({ code: 'DESTROYED' })
 	})
+
+	it(
+		'matches central finite differences on granitemoe 3D LoRA adapters across attn_q, router, and all stacked expert projections',
+		{ timeout: 60_000 },
+		async () => {
+			const base = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 31 })
+			const moeSpan = { tokens: Uint32Array.of(1, 5, 9, 3, 12, 7), prompt: 2 } as const
+			const { backward, options } = await createConfiguredBackward(base, 16, {
+				mode: 'adapter',
+				segment: 64,
+				adapter: {
+					rank: 2,
+					alpha: 4,
+					seed: 19,
+					targets: ['attn_q', 'ffn_gate_inp', 'ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps'],
+				},
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+			// Step twice so lora_b is well-conditioned across both 2D and 3D targets despite 0.22 residual scaling.
+			await runBackwardSteps(backward, moeSpan, 1, 2, 2e-1)
+			const report = await checkKernelFiniteDiff(backward, moeSpan, 2e-3, 3)
+			expect(report.checked).toBeGreaterThanOrEqual(20)
+			expect(report.maxError).toBeLessThan(1e-3)
+			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+
+			// Exported 3D adapter matches KernelForward.score loss and round-trips through snapshot/restore.
+			const snap = await backward.snapshot()
+			const exported = await backward.export()
+			expect(isAdapterOptions(exported)).toBe(true)
+			const adapterOpts = requireAdapterOptions(exported)
+			expect(
+				adapterOpts.pairs.some(
+					(pair) =>
+						pair.target === 'ffn_gate_exps' && pair.experts === TINY_MOE_ARCHITECTURE.moe?.experts,
+				),
+			).toBe(true)
+			const forward = createKernelForward({
+				context: options.context,
+				weights: options.weights,
+				executor: options.executor,
+				adapter: new Adapter(adapterOpts),
+			})
+			onTestFinished(() => forward.destroy())
+			const scored = await requireValue(forward.score, 'forward score').call(forward, {
+				sequence: Array.from(moeSpan.tokens),
+				prompt: moeSpan.prompt,
+				check: () => undefined,
+			})
+			await backward.zero()
+			const reading = await backward.accumulate(moeSpan)
+			expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-5)
+			await runBackwardSteps(backward, moeSpan, 1, 1, 5e-2)
+			await backward.restore(snap)
+			expect(matchesParameterSnapshots(await backward.snapshot(), snap)).toBe(true)
+		},
+	)
+
+	it(
+		'matches central finite differences on granitemoe 3D full-rank sections across router, stacked experts, norms, and token embeddings',
+		{ timeout: 60_000 },
+		async () => {
+			const base = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 37 })
+			const moeSpan = { tokens: Uint32Array.of(2, 6, 10, 4, 14, 8), prompt: 2 } as const
+			const { backward, options } = await createConfiguredBackward(base, 16, {
+				mode: 'section',
+				segment: 64,
+				section: {
+					targets: [
+						'ffn_gate_inp',
+						'ffn_gate_exps',
+						'ffn_up_exps',
+						'ffn_down_exps',
+						'ffn_norm',
+						'output_norm',
+						'token_embd',
+					],
+				},
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+			const report = await checkKernelFiniteDiff(backward, moeSpan, 1e-3, 3)
+			expect(report.checked).toBeGreaterThanOrEqual(20)
+			expect(report.maxError).toBeLessThan(1e-3)
+			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+
+			// Exported 3D section matches KernelForward.score loss.
+			await runBackwardSteps(backward, moeSpan, 1, 2, 1e-2)
+			const exported = await backward.export()
+			expect(isSectionOptions(exported)).toBe(true)
+			const sectionOpts = requireSectionOptions(exported)
+			expect(
+				sectionOpts.entries.some(
+					(entry) =>
+						entry.target === 'ffn_down_exps' &&
+						entry.experts === TINY_MOE_ARCHITECTURE.moe?.experts,
+				),
+			).toBe(true)
+			const forward = createKernelForward({
+				context: options.context,
+				weights: options.weights,
+				executor: options.executor,
+				patch: new Section(sectionOpts),
+			})
+			onTestFinished(() => forward.destroy())
+			const scored = await requireValue(forward.score, 'forward score').call(forward, {
+				sequence: Array.from(moeSpan.tokens),
+				prompt: moeSpan.prompt,
+				check: () => undefined,
+			})
+			await backward.zero()
+			const reading = await backward.accumulate(moeSpan)
+			expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-5)
+		},
+	)
 })

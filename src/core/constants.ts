@@ -4839,6 +4839,7 @@ export const GGUF_KEYS = Object.freeze({
 export const ARCHITECTURE_FAMILIES = Object.freeze({
 	llama: Object.freeze({ interleaved: true, normed: false, gated: false } as const),
 	qwen35: Object.freeze({ interleaved: false, normed: true, gated: true } as const),
+	granitemoe: Object.freeze({ interleaved: true, normed: false, gated: false } as const),
 } as const)
 
 /**
@@ -4847,9 +4848,12 @@ export const ARCHITECTURE_FAMILIES = Object.freeze({
  * @remarks
  * A file's key is its `general.architecture` value, a period, and this text, as
  * `renderArchitectureKey` joins them. `inner` mirrors `ssm.inner_size`, `value` mirrors
- * `attention.value_length`, `recurrent` mirrors `attention.recurrent_layers`, and `predictors`
- * mirrors `nextn_predict_layers`. The other members name the `Architecture` and `DeltaBlock` members
- * they give, `state` giving a delta block's `head`.
+ * `attention.value_length`, `recurrent` mirrors `attention.recurrent_layers`, `predictors` mirrors
+ * `nextn_predict_layers`, `experts` mirrors `expert_count`, `active` mirrors `expert_used_count`,
+ * `shared` mirrors `expert_shared_feed_forward_length`, `embedding` mirrors `embedding_scale`,
+ * `attention` mirrors `attention.scale`, `residual` mirrors `residual_scale`, and `logit` mirrors
+ * `logit_scale`. The other members name the `Architecture` and `DeltaBlock` members they give,
+ * `state` giving a delta block's `head`.
  *
  * @example
  * ```ts
@@ -4877,6 +4881,13 @@ export const ARCHITECTURE_KEYS = Object.freeze({
 	state: 'ssm.state_size',
 	inner: 'ssm.inner_size',
 	taps: 'ssm.conv_kernel',
+	experts: 'expert_count',
+	active: 'expert_used_count',
+	shared: 'expert_shared_feed_forward_length',
+	embedding: 'embedding_scale',
+	attention: 'attention.scale',
+	residual: 'residual_scale',
+	logit: 'logit_scale',
 } as const)
 
 /**
@@ -5040,6 +5051,7 @@ export const QWEN35_PATTERN =
  */
 export const TOKENIZER_PATTERNS = Object.freeze({
 	smollm: Object.freeze([DIGIT_PATTERN, BYTE_LEVEL_PATTERN]),
+	refact: Object.freeze([DIGIT_PATTERN, BYTE_LEVEL_PATTERN]),
 	'gpt-2': Object.freeze([BYTE_LEVEL_PATTERN]),
 	qwen35: Object.freeze([QWEN35_PATTERN]),
 } as const)
@@ -5234,11 +5246,28 @@ export const BLOCK_TENSORS = Object.freeze({
 			'ffn_down.weight': 'down',
 		} as const),
 	}),
+	granitemoe: Object.freeze({
+		attention: Object.freeze({
+			'attn_norm.weight': 'attention',
+			'attn_q.weight': 'projection',
+			'attn_k.weight': 'projection',
+			'attn_v.weight': 'projection',
+			'attn_output.weight': 'output',
+			'ffn_norm.weight': 'feedforward',
+			'ffn_gate_inp.weight': 'router',
+			'ffn_gate_exps.weight': 'gate',
+			'ffn_up_exps.weight': 'up',
+			'ffn_down_exps.weight': 'down',
+		} as const),
+		delta: Object.freeze({} as const),
+	}),
 } as const satisfies Readonly<
 	Record<
 		ArchitectureFamily,
 		{
-			readonly attention: Readonly<Record<string, Exclude<keyof AttentionLayout, 'mixer'>>>
+			readonly attention: Readonly<
+				Record<string, Exclude<keyof AttentionLayout, 'mixer'> | 'router' | 'up'>
+			>
 			readonly delta: Readonly<Record<string, Exclude<keyof DeltaLayout, 'mixer'>>>
 		}
 	>
@@ -5703,29 +5732,30 @@ export const ATTEND_LOCALS = Object.freeze({
 	projection: 8,
 	span: 9,
 	dimension: 10,
-	start: 11,
-	end: 12,
-	item: 13,
-	token: 14,
-	index: 15,
-	group: 16,
-	query: 17,
-	last: 18,
-	position: 19,
-	lane: 20,
-	width: 21,
-	key: 22,
-	value: 23,
-	target: 24,
-	stride: 25,
-	address: 26,
-	score: 27,
-	peak: 28,
-	scale: 29,
-	mass: 30,
-	weight: 31,
-	sum: 32,
-	splat: 33,
+	bits: 11,
+	start: 12,
+	end: 13,
+	item: 14,
+	token: 15,
+	index: 16,
+	group: 17,
+	query: 18,
+	last: 19,
+	position: 20,
+	lane: 21,
+	width: 22,
+	key: 23,
+	value: 24,
+	target: 25,
+	stride: 26,
+	address: 27,
+	score: 28,
+	peak: 29,
+	scale: 30,
+	mass: 31,
+	weight: 32,
+	sum: 33,
+	splat: 34,
 } as const)
 
 /**
@@ -5762,16 +5792,16 @@ export const ATTEND_TILE = 16
  *
  * @example
  * ```ts
- * TILE_LOCALS.masses + 3 // 55, the mass of the tile's fourth patch
+ * TILE_LOCALS.masses + 3 // 56, the mass of the tile's fourth patch
  * ```
  */
 export const TILE_LOCALS = Object.freeze({
 	count: 6,
-	first: 34,
-	row: 35,
-	peaks: 36,
-	masses: 52,
-	size: 68,
+	first: 35,
+	row: 36,
+	peaks: 37,
+	masses: 53,
+	size: 69,
 } as const)
 
 /**
@@ -6140,6 +6170,80 @@ export const THREAD_OPCODES = Object.freeze({
 	unit: 23,
 	decay: 24,
 	add: 25,
+	experts: 26,
+} as const)
+
+/**
+ * Maps each weight storage format to its integer code in the WebAssembly `experts` descriptor.
+ *
+ * @example
+ * ```ts
+ * EXPERT_FORMAT_CODES.Q4_K // 4
+ * ```
+ */
+export const EXPERT_FORMAT_CODES = Object.freeze({
+	F32: 0,
+	BF16: 1,
+	Q5_0: 2,
+	Q8_0: 3,
+	Q4_K: 4,
+	Q6_K: 5,
+} as const)
+
+/**
+ * Maps each logical group of the WebAssembly `experts` descriptor to its starting 32-bit word slot.
+ *
+ * @remarks
+ * `gate`, `up`, and `down` each occupy three consecutive 32-bit words (`offset`, `stride`,
+ * `format`). `input` occupies four consecutive 32-bit words (gate input byte address, gate input
+ * byte stride, up input byte address, up input byte stride). `routes`, `scratch`, `output`,
+ * `dimension`, `width`, and `active` occupy one 32-bit word each, and `length` is the total slot
+ * count.
+ *
+ * @example
+ * ```ts
+ * EXPERT_DESCRIPTOR_SLOTS.length // 19
+ * ```
+ */
+export const EXPERT_DESCRIPTOR_SLOTS = Object.freeze({
+	gate: 0,
+	up: 3,
+	down: 6,
+	input: 9,
+	routes: 13,
+	scratch: 14,
+	output: 15,
+	dimension: 16,
+	width: 17,
+	active: 18,
+	length: 19,
+} as const)
+
+/**
+ * Maps each parameter and local of the WebAssembly `experts` function to its local index.
+ *
+ * @example
+ * ```ts
+ * EXPERT_LOCALS.work // 3
+ * ```
+ */
+export const EXPERT_LOCALS = Object.freeze({
+	descriptor: 0,
+	start: 1,
+	end: 2,
+	work: 3,
+	token: 4,
+	expert: 5,
+	active: 6,
+	dimension: 7,
+	width: 8,
+	scratch: 9,
+	output: 10,
+	input: 11,
+	weight: 12,
+	format: 13,
+	stride: 14,
+	quantized: 15,
 } as const)
 
 /**
@@ -6794,7 +6898,7 @@ export const LOAD_PIECES = 16
  * ADAPTER_GROUPS.includes('delta') // true
  * ```
  */
-export const ADAPTER_GROUPS = Object.freeze(['attention', 'delta', 'feedforward'] as const)
+export const ADAPTER_GROUPS = Object.freeze(['attention', 'delta', 'feedforward', 'moe'] as const)
 
 /**
  * Lists the projection slots a LoRA adapter pair can modify within its group.
@@ -6815,10 +6919,12 @@ export const ADAPTER_SLOTS = Object.freeze([
 	'alpha',
 	'up',
 	'down',
+	'router',
 ] as const)
 
 /**
- * Lists the GGUF projection target stems a LoRA adapter can modify on Llama and Qwen3.5 blocks.
+ * Lists the GGUF projection target stems a LoRA adapter can modify across Llama, Qwen3.5, and
+ * Granite MoE blocks.
  *
  * @example
  * ```ts
@@ -6838,6 +6944,10 @@ export const ADAPTER_TARGETS = Object.freeze([
 	'ffn_gate',
 	'ffn_up',
 	'ffn_down',
+	'ffn_gate_inp',
+	'ffn_gate_exps',
+	'ffn_up_exps',
+	'ffn_down_exps',
 ] as const)
 
 /**
@@ -6861,6 +6971,10 @@ export const ADAPTER_TARGET_SPECS = Object.freeze({
 	ffn_gate: Object.freeze({ group: 'feedforward', slot: 'gate' } as const),
 	ffn_up: Object.freeze({ group: 'feedforward', slot: 'up' } as const),
 	ffn_down: Object.freeze({ group: 'feedforward', slot: 'down' } as const),
+	ffn_gate_inp: Object.freeze({ group: 'moe', slot: 'router' } as const),
+	ffn_gate_exps: Object.freeze({ group: 'moe', slot: 'gate' } as const),
+	ffn_up_exps: Object.freeze({ group: 'moe', slot: 'up' } as const),
+	ffn_down_exps: Object.freeze({ group: 'moe', slot: 'down' } as const),
 } as const satisfies Readonly<
 	Record<AdapterTarget, { readonly group: AdapterGroup; readonly slot: AdapterSlot }>
 >)
@@ -6977,6 +7091,10 @@ export const SECTION_TARGETS = Object.freeze([
 	'ffn_gate',
 	'ffn_up',
 	'ffn_down',
+	'ffn_gate_inp',
+	'ffn_gate_exps',
+	'ffn_up_exps',
+	'ffn_down_exps',
 	'token_embd',
 	'output_norm',
 	'output',
@@ -7012,6 +7130,10 @@ export const SECTION_TARGET_SUFFIXES = Object.freeze({
 	ffn_gate: 'ffn_gate.weight',
 	ffn_up: 'ffn_up.weight',
 	ffn_down: 'ffn_down.weight',
+	ffn_gate_inp: 'ffn_gate_inp.weight',
+	ffn_gate_exps: 'ffn_gate_exps.weight',
+	ffn_up_exps: 'ffn_up_exps.weight',
+	ffn_down_exps: 'ffn_down_exps.weight',
 	token_embd: 'token_embd.weight',
 	output_norm: 'output_norm.weight',
 	output: 'output.weight',

@@ -25,6 +25,8 @@ import type {
 	Digest,
 	DrafterInterface,
 	EmbedCommand,
+	ExpertLookaheadResult,
+	ExpertPagerInterface,
 	ForwardInterface,
 	GGUFValue,
 	HeadRecord,
@@ -12905,6 +12907,7 @@ export function buildAttendCase(gated: boolean, limits: DeviceLimits): PassCase 
 		span,
 		heads * width,
 		0,
+		0,
 		count * heads,
 	)
 	const view = new Float32Array(memory.buffer)
@@ -18347,5 +18350,626 @@ export function computeDeltaSequentialReference(
 		dV,
 		dBeta,
 		dLog,
+	}
+}
+
+/**
+ * Holds a compact `granitemoe` architecture with distinct non-default `scales` (`attention: 0.0625`,
+ * `embedding: 12`, `residual: 0.22`, `logit: 6`) for fast offline forward, lookahead, and backward
+ * tests.
+ */
+export const TINY_MOE_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'granitemoe',
+	dimension: 32,
+	layers: 2,
+	queries: 4,
+	groups: 2,
+	head: 8,
+	rotary: 8,
+	width: 16,
+	vocabulary: 32,
+	theta: 10_000,
+	epsilon: Math.fround(1e-6),
+	moe: Object.freeze({ experts: 4, active: 2 }),
+	scales: Object.freeze({
+		embedding: 12,
+		attention: 0.0625,
+		residual: Math.fround(0.22),
+		logit: 6,
+	}),
+})
+
+/**
+ * Holds a 256-wide `granitemoe` architecture whose hidden and expert widths are exact multiples of
+ * the 256-element `Q4_K`/`Q6_K` super-block so offline tests exercise quantized stacked expert
+ * layouts matching Granite 3.1 MoE (`Q4_K` gate/up, `Q6_K` down, `F32` router).
+ */
+export const QUANT_MOE_ARCHITECTURE: Architecture = Object.freeze({
+	family: 'granitemoe',
+	dimension: 256,
+	layers: 2,
+	queries: 4,
+	groups: 2,
+	head: 64,
+	rotary: 64,
+	width: 256,
+	vocabulary: 32,
+	theta: 1_500_000,
+	epsilon: Math.fround(1e-6),
+	moe: Object.freeze({ experts: 4, active: 2 }),
+	scales: Object.freeze({
+		embedding: 12,
+		attention: 0.015625,
+		residual: Math.fround(0.22),
+		logit: 6,
+	}),
+})
+
+/**
+ * Builds GGUF metadata for a synthetic `granitemoe` base using the `refact` pre-tokenizer.
+ *
+ * @param architecture - The `granitemoe` shape; defaults to `TINY_MOE_ARCHITECTURE`
+ * @param overrides - Optional metadata entries overriding or extending the defaults
+ * @returns The GGUF metadata map
+ */
+export function buildMoEMetadata(
+	architecture: Architecture = TINY_MOE_ARCHITECTURE,
+	overrides: ReadonlyArray<readonly [string, GGUFValue]> = [],
+): ReadonlyMap<string, GGUFValue> {
+	const moe = requireValue(architecture.moe, 'granitemoe moe block')
+	const scales = requireValue(architecture.scales, 'granitemoe scales')
+	const tokens = Array.from({ length: architecture.vocabulary }, (_, index) =>
+		index === 0
+			? '<|endoftext|>'
+			: String.fromCharCode(65 + ((index - 1) % 26)).repeat(1 + Math.floor((index - 1) / 26)),
+	)
+	const entries = new Map<string, GGUFValue>([
+		['general.architecture', { encoding: 'string', value: 'granitemoe' }],
+		['granitemoe.block_count', { encoding: 'uint32', value: architecture.layers }],
+		['granitemoe.embedding_length', { encoding: 'uint32', value: architecture.dimension }],
+		['granitemoe.feed_forward_length', { encoding: 'uint32', value: architecture.width }],
+		['granitemoe.attention.head_count', { encoding: 'uint32', value: architecture.queries }],
+		['granitemoe.attention.head_count_kv', { encoding: 'uint32', value: architecture.groups }],
+		['granitemoe.rope.dimension_count', { encoding: 'uint32', value: architecture.rotary }],
+		['granitemoe.rope.freq_base', { encoding: 'float32', value: architecture.theta }],
+		[
+			'granitemoe.attention.layer_norm_rms_epsilon',
+			{ encoding: 'float32', value: architecture.epsilon },
+		],
+		['granitemoe.vocab_size', { encoding: 'uint32', value: architecture.vocabulary }],
+		['granitemoe.expert_count', { encoding: 'uint32', value: moe.experts }],
+		['granitemoe.expert_used_count', { encoding: 'uint32', value: moe.active }],
+		['granitemoe.embedding_scale', { encoding: 'float32', value: scales.embedding }],
+		['granitemoe.attention.scale', { encoding: 'float32', value: scales.attention }],
+		['granitemoe.residual_scale', { encoding: 'float32', value: scales.residual }],
+		['granitemoe.logit_scale', { encoding: 'float32', value: scales.logit }],
+		['tokenizer.ggml.model', { encoding: 'string', value: 'gpt2' }],
+		['tokenizer.ggml.pre', { encoding: 'string', value: 'refact' }],
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
+		['tokenizer.ggml.merges', { encoding: 'array', element: 'string', value: [] }],
+		['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 0 }],
+		['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 0 }],
+		['tokenizer.ggml.add_bos_token', { encoding: 'bool', value: false }],
+	])
+	for (const [key, value] of overrides) entries.set(key, value)
+	return entries
+}
+
+/**
+ * Computes one deterministic pseudo-random weight in `[-scale, scale]` from integer seeds.
+ *
+ * @param seed - Base tensor seed
+ * @param index - Element ordinal within the tensor
+ * @param scale - Half-width of the uniform value range
+ * @returns A single-precision float weight
+ */
+export function drawMoEWeight(seed: number, index: number, scale: number): number {
+	const mixed = computeReferenceHash((seed * 2_654_435_761 + index * 374_761_393) >>> 0)
+	return Math.fround(((mixed / 0xffff_ffff) * 2 - 1) * scale)
+}
+
+/**
+ * Builds a complete synthetic `granitemoe` GGUF file in `F32` or mixed `Q4_K`/`Q6_K` format with
+ * deterministic weights, an `F32` router (`ffn_gate_inp.weight`), and optional extra shared-expert
+ * tensor for refusal tests.
+ *
+ * @param options - Architecture, weight format (`'F32'` or `'Q4_K'`), seed, and optional shared flag
+ * @returns The GGUF bytes
+ */
+export function buildMoEBase(
+	options: {
+		readonly architecture?: Architecture
+		readonly format?: 'F32' | 'Q4_K'
+		readonly seed?: number
+		readonly shared?: boolean
+	} = {},
+): Uint8Array<ArrayBuffer> {
+	const architecture = options.architecture ?? TINY_MOE_ARCHITECTURE
+	const format = options.format ?? 'F32'
+	const seed = options.seed ?? 17
+	const moe = requireValue(architecture.moe, 'granitemoe moe block')
+	const { dimension, layers, queries, groups, head, width, vocabulary } = architecture
+	const specs: Array<{
+		readonly name: string
+		readonly dimensions: readonly number[]
+		readonly format: GGUFFormat
+		readonly norm: boolean
+		readonly scale: number
+	}> = [
+		{
+			name: 'token_embd.weight',
+			dimensions: [dimension, vocabulary],
+			format: format === 'Q4_K' ? 'Q4_K' : 'F32',
+			norm: false,
+			scale: 0.12,
+		},
+		{
+			name: 'output_norm.weight',
+			dimensions: [dimension],
+			format: 'F32',
+			norm: true,
+			scale: 0.15,
+		},
+	]
+	for (let layer = 0; layer < layers; layer += 1) {
+		const prefix = `blk.${layer}.`
+		const matFormat: GGUFFormat = format === 'Q4_K' ? 'Q4_K' : 'F32'
+		const downFormat: GGUFFormat = format === 'Q4_K' ? 'Q6_K' : 'F32'
+		specs.push(
+			{
+				name: `${prefix}attn_norm.weight`,
+				dimensions: [dimension],
+				format: 'F32',
+				norm: true,
+				scale: 0.15,
+			},
+			{
+				name: `${prefix}attn_q.weight`,
+				dimensions: [dimension, queries * head],
+				format: matFormat,
+				norm: false,
+				scale: 0.18,
+			},
+			{
+				name: `${prefix}attn_k.weight`,
+				dimensions: [dimension, groups * head],
+				format: matFormat,
+				norm: false,
+				scale: 0.18,
+			},
+			{
+				name: `${prefix}attn_v.weight`,
+				dimensions: [dimension, groups * head],
+				format: downFormat,
+				norm: false,
+				scale: 0.18,
+			},
+			{
+				name: `${prefix}attn_output.weight`,
+				dimensions: [queries * head, dimension],
+				format: matFormat,
+				norm: false,
+				scale: 0.18,
+			},
+			{
+				name: `${prefix}ffn_norm.weight`,
+				dimensions: [dimension],
+				format: 'F32',
+				norm: true,
+				scale: 0.15,
+			},
+			{
+				name: `${prefix}ffn_gate_inp.weight`,
+				dimensions: [dimension, moe.experts],
+				format: 'F32',
+				norm: false,
+				scale: 0.35,
+			},
+			{
+				name: `${prefix}ffn_gate_exps.weight`,
+				dimensions: [dimension, width, moe.experts],
+				format: matFormat,
+				norm: false,
+				scale: 0.18,
+			},
+			{
+				name: `${prefix}ffn_up_exps.weight`,
+				dimensions: [dimension, width, moe.experts],
+				format: matFormat,
+				norm: false,
+				scale: 0.18,
+			},
+			{
+				name: `${prefix}ffn_down_exps.weight`,
+				dimensions: [width, dimension, moe.experts],
+				format: downFormat,
+				norm: false,
+				scale: 0.18,
+			},
+		)
+	}
+	if (options.shared === true) {
+		specs.push({
+			name: 'blk.0.ffn_gate_shexp.weight',
+			dimensions: [dimension, width],
+			format: 'F32',
+			norm: false,
+			scale: 0.1,
+		})
+	}
+	const records: GGUFTensor[] = []
+	let offset = 0
+	for (let index = 0; index < specs.length; index += 1) {
+		const spec = requireValue(specs[index], 'a moe tensor spec')
+		offset = alignOffset(offset, GGUF_ALIGNMENT)
+		const record: GGUFTensor = {
+			name: spec.name,
+			dimensions: spec.dimensions,
+			format: spec.format,
+			offset,
+		}
+		records.push(record)
+		offset += computeTensorBytes(record)
+	}
+	const payload = new Uint8Array(offset)
+	const floats = new Float32Array(payload.buffer)
+	for (const [tensorIndex, spec] of specs.entries()) {
+		const record = requireValue(records[tensorIndex], 'a moe tensor record')
+		const tensorSeed = seed * 97 + tensorIndex * 13 + 1
+		if (spec.format === 'F32') {
+			const count = computeElements(spec.dimensions)
+			const base = record.offset / 4
+			for (let index = 0; index < count; index += 1) {
+				floats[base + index] = spec.norm
+					? Math.fround(1 + drawMoEWeight(tensorSeed, index, spec.scale))
+					: drawMoEWeight(tensorSeed, index, spec.scale)
+			}
+		} else if (spec.format === 'Q4_K' || spec.format === 'Q6_K') {
+			const blockBytes = GGUF_BLOCKS[spec.format].bytes
+			const blocks = computeTensorBytes(record) / blockBytes
+			writeRandomBlocks(spec.format, payload, record.offset, blocks, tensorSeed)
+			// Clamp half-precision super-block scales into a small realistic weight range (~[-0.25, 0.25])
+			// so quantized MoE forward tests mirror trained weights rather than 1e4 random extremes.
+			const scaleOffsets = spec.format === 'Q4_K' ? [0, 2] : [208]
+			for (let block = 0; block < blocks; block += 1) {
+				for (const at of scaleOffsets) {
+					const position = record.offset + block * blockBytes + at
+					const low = payload[position] ?? 0
+					const high = payload[position + 1] ?? 0
+					const sign = high & 0x80
+					const mantissaHigh = high & 0x03
+					const exp = spec.format === 'Q4_K' ? 5 : 7
+					payload[position] = low
+					payload[position + 1] = sign | (exp << 2) | mantissaHigh
+				}
+			}
+		}
+	}
+	return buildGGUF(buildMoEMetadata(architecture), records, payload)
+}
+
+/**
+ * Computes an independent double-precision reference forward pass for a `granitemoe` GGUF file,
+ * returning one FP64 logit row per token position.
+ *
+ * @remarks
+ * Reads every tensor directly from the GGUF bytes through `widenTensor` and applies the exact
+ * Granite MoE equations (`embedding_scale`, interleaved RoPE, `attention.scale`, `residual_scale`, softmax
+ * top-k router with ascending tie-break and renormalization, stacked SwiGLU experts, and
+ * `1 / logit_scale`). When `skipVerify` is `true`, layers `>= 1` intentionally route using the
+ * speculative lookahead state from the end of layer `layer - 1` attention without re-evaluating the
+ * exact router, serving as the unverified negative control.
+ *
+ * @param bytes - The `granitemoe` GGUF bytes
+ * @param tokens - Token sequence
+ * @param options - Optional negative-control flag (`skipVerify`)
+ * @returns One `Float64Array` of `vocabulary` logits per token position
+ */
+export function computeMoEReference(
+	bytes: Uint8Array,
+	tokens: readonly number[],
+	options: { readonly skipVerify?: boolean } = {},
+): readonly Float64Array[] {
+	const header = readGGUFHeader(bytes)
+	const architecture = readArchitecture(header.metadata)
+	const moe = requireValue(architecture.moe, 'granitemoe moe block')
+	const scales = requireValue(architecture.scales, 'granitemoe scales')
+	const { dimension, layers, queries, groups, head, rotary, width, vocabulary, theta, epsilon } =
+		architecture
+	const byName = new Map(header.tensors.map((tensor) => [tensor.name, tensor] as const))
+	const widened = new Map<string, Float32Array>()
+	for (const [name, tensor] of byName) {
+		const start = header.offset + tensor.offset
+		widened.set(
+			name,
+			widenTensor(bytes.subarray(start, start + computeTensorBytes(tensor)), tensor.format),
+		)
+	}
+	const count = tokens.length
+	const ratio = queries / groups
+	const embedding = requireValue(widened.get('token_embd.weight'), 'token_embd.weight')
+	const outputNorm = requireValue(widened.get('output_norm.weight'), 'output_norm.weight')
+	const hidden = Array.from({ length: count }, (_, row) => {
+		const token = tokens[row] ?? 0
+		const out = new Float64Array(dimension)
+		for (let column = 0; column < dimension; column += 1) {
+			out[column] = (embedding[token * dimension + column] ?? 0) * scales.embedding
+		}
+		return out
+	})
+	const lookaheadByLayer = new Map<number, ReadonlyArray<readonly number[]>>()
+	for (let layer = 0; layer < layers; layer += 1) {
+		const prefix = `blk.${layer}.`
+		const attnNorm = requireValue(widened.get(`${prefix}attn_norm.weight`), 'attn_norm')
+		const wq = requireValue(widened.get(`${prefix}attn_q.weight`), 'attn_q')
+		const wk = requireValue(widened.get(`${prefix}attn_k.weight`), 'attn_k')
+		const wv = requireValue(widened.get(`${prefix}attn_v.weight`), 'attn_v')
+		const wo = requireValue(widened.get(`${prefix}attn_output.weight`), 'attn_output')
+		const ffnNorm = requireValue(widened.get(`${prefix}ffn_norm.weight`), 'ffn_norm')
+		const router = requireValue(widened.get(`${prefix}ffn_gate_inp.weight`), 'ffn_gate_inp')
+		const wGate = requireValue(widened.get(`${prefix}ffn_gate_exps.weight`), 'ffn_gate_exps')
+		const wUp = requireValue(widened.get(`${prefix}ffn_up_exps.weight`), 'ffn_up_exps')
+		const wDown = requireValue(widened.get(`${prefix}ffn_down_exps.weight`), 'ffn_down_exps')
+		const qRows: Float64Array[] = []
+		const kRows: Float64Array[] = []
+		const vRows: Float64Array[] = []
+		for (let row = 0; row < count; row += 1) {
+			const h = requireValue(hidden[row], 'hidden row')
+			let sq = 0
+			for (let c = 0; c < dimension; c += 1) sq += (h[c] ?? 0) * (h[c] ?? 0)
+			const inv = 1 / Math.sqrt(sq / dimension + epsilon)
+			const normed = new Float64Array(dimension)
+			for (let c = 0; c < dimension; c += 1) normed[c] = (h[c] ?? 0) * inv * (attnNorm[c] ?? 0)
+			const q = new Float64Array(queries * head)
+			for (let r = 0; r < queries * head; r += 1) {
+				let sum = 0
+				for (let c = 0; c < dimension; c += 1)
+					sum += (wq[r * dimension + c] ?? 0) * (normed[c] ?? 0)
+				q[r] = sum
+			}
+			const k = new Float64Array(groups * head)
+			for (let r = 0; r < groups * head; r += 1) {
+				let sum = 0
+				for (let c = 0; c < dimension; c += 1)
+					sum += (wk[r * dimension + c] ?? 0) * (normed[c] ?? 0)
+				k[r] = sum
+			}
+			const v = new Float64Array(groups * head)
+			for (let r = 0; r < groups * head; r += 1) {
+				let sum = 0
+				for (let c = 0; c < dimension; c += 1)
+					sum += (wv[r * dimension + c] ?? 0) * (normed[c] ?? 0)
+				v[r] = sum
+			}
+			for (let hIndex = 0; hIndex < queries; hIndex += 1) {
+				for (let pair = 0; pair < rotary / 2; pair += 1) {
+					const angle = row / theta ** ((2 * pair) / rotary)
+					const cos = Math.cos(angle)
+					const sin = Math.sin(angle)
+					const base = hIndex * head + 2 * pair
+					const a = q[base] ?? 0
+					const b = q[base + 1] ?? 0
+					q[base] = a * cos - b * sin
+					q[base + 1] = a * sin + b * cos
+				}
+			}
+			for (let gIndex = 0; gIndex < groups; gIndex += 1) {
+				for (let pair = 0; pair < rotary / 2; pair += 1) {
+					const angle = row / theta ** ((2 * pair) / rotary)
+					const cos = Math.cos(angle)
+					const sin = Math.sin(angle)
+					const base = gIndex * head + 2 * pair
+					const a = k[base] ?? 0
+					const b = k[base + 1] ?? 0
+					k[base] = a * cos - b * sin
+					k[base + 1] = a * sin + b * cos
+				}
+			}
+			qRows.push(q)
+			kRows.push(k)
+			vRows.push(v)
+		}
+		for (let row = 0; row < count; row += 1) {
+			const q = requireValue(qRows[row], 'q row')
+			const attended = new Float64Array(queries * head)
+			for (let hIndex = 0; hIndex < queries; hIndex += 1) {
+				const group = Math.floor(hIndex / ratio)
+				const scores = new Float64Array(row + 1)
+				let peak = Number.NEGATIVE_INFINITY
+				for (let pos = 0; pos <= row; pos += 1) {
+					const k = requireValue(kRows[pos], 'k row')
+					let dot = 0
+					for (let lane = 0; lane < head; lane += 1) {
+						dot += (q[hIndex * head + lane] ?? 0) * (k[group * head + lane] ?? 0)
+					}
+					const scaled = dot * scales.attention
+					scores[pos] = scaled
+					if (scaled > peak) peak = scaled
+				}
+				let mass = 0
+				for (let pos = 0; pos <= row; pos += 1) {
+					const weight = Math.exp((scores[pos] ?? 0) - peak)
+					scores[pos] = weight
+					mass += weight
+				}
+				for (let lane = 0; lane < head; lane += 1) {
+					let out = 0
+					for (let pos = 0; pos <= row; pos += 1) {
+						const v = requireValue(vRows[pos], 'v row')
+						out += ((scores[pos] ?? 0) / mass) * (v[group * head + lane] ?? 0)
+					}
+					attended[hIndex * head + lane] = out
+				}
+			}
+			const h = requireValue(hidden[row], 'hidden row')
+			for (let c = 0; c < dimension; c += 1) {
+				let sum = 0
+				for (let col = 0; col < queries * head; col += 1) {
+					sum += (wo[c * queries * head + col] ?? 0) * (attended[col] ?? 0)
+				}
+				h[c] = (h[c] ?? 0) + scales.residual * sum
+			}
+		}
+		// Compute next layer's speculative lookahead sets from current post-attention state.
+		const nextLookahead: number[][] = []
+		if (layer + 1 < layers) {
+			const nextPrefix = `blk.${layer + 1}.`
+			const nextNorm = requireValue(widened.get(`${nextPrefix}ffn_norm.weight`), 'next ffn_norm')
+			const nextRouter = requireValue(
+				widened.get(`${nextPrefix}ffn_gate_inp.weight`),
+				'next router',
+			)
+			for (let row = 0; row < count; row += 1) {
+				const h = requireValue(hidden[row], 'hidden row')
+				let sq = 0
+				for (let c = 0; c < dimension; c += 1) sq += (h[c] ?? 0) * (h[c] ?? 0)
+				const inv = 1 / Math.sqrt(sq / dimension + epsilon)
+				const logits = new Float64Array(moe.experts)
+				for (let e = 0; e < moe.experts; e += 1) {
+					let sum = 0
+					for (let c = 0; c < dimension; c += 1) {
+						sum += (nextRouter[e * dimension + c] ?? 0) * ((h[c] ?? 0) * inv * (nextNorm[c] ?? 0))
+					}
+					logits[e] = sum
+				}
+				const order = Array.from({ length: moe.experts }, (_, e) => e).sort((a, b) => {
+					const diff = (logits[b] ?? 0) - (logits[a] ?? 0)
+					return diff !== 0 ? diff : a - b
+				})
+				nextLookahead.push(order.slice(0, moe.active))
+			}
+		}
+		const lookaheadSets = lookaheadByLayer.get(layer)
+		const gateExpertStride = width * dimension
+		const downExpertStride = dimension * width
+		for (let row = 0; row < count; row += 1) {
+			const h = requireValue(hidden[row], 'hidden row')
+			let sq = 0
+			for (let c = 0; c < dimension; c += 1) sq += (h[c] ?? 0) * (h[c] ?? 0)
+			const inv = 1 / Math.sqrt(sq / dimension + epsilon)
+			const normed = new Float64Array(dimension)
+			for (let c = 0; c < dimension; c += 1) normed[c] = (h[c] ?? 0) * inv * (ffnNorm[c] ?? 0)
+			const rLogits = new Float64Array(moe.experts)
+			let peak = Number.NEGATIVE_INFINITY
+			for (let e = 0; e < moe.experts; e += 1) {
+				let sum = 0
+				for (let c = 0; c < dimension; c += 1)
+					sum += (router[e * dimension + c] ?? 0) * (normed[c] ?? 0)
+				rLogits[e] = sum
+				if (sum > peak) peak = sum
+			}
+			const probs = new Float64Array(moe.experts)
+			let mass = 0
+			for (let e = 0; e < moe.experts; e += 1) {
+				const value = Math.exp((rLogits[e] ?? 0) - peak)
+				probs[e] = value
+				mass += value
+			}
+			for (let e = 0; e < moe.experts; e += 1) probs[e] = (probs[e] ?? 0) / mass
+			const chosen =
+				options.skipVerify === true && lookaheadSets !== undefined
+					? requireValue(lookaheadSets[row], 'lookahead set')
+					: Array.from({ length: moe.experts }, (_, e) => e)
+							.sort((a, b) => {
+								const diff = (probs[b] ?? 0) - (probs[a] ?? 0)
+								return diff !== 0 ? diff : a - b
+							})
+							.slice(0, moe.active)
+			const chosenMass = chosen.reduce((sum, e) => sum + (probs[e] ?? 0), 0)
+			const moeOut = new Float64Array(dimension)
+			for (const e of chosen) {
+				const weight = chosenMass > 0 ? (probs[e] ?? 0) / chosenMass : 1 / chosen.length
+				const activated = new Float64Array(width)
+				const gateBase = e * gateExpertStride
+				for (let f = 0; f < width; f += 1) {
+					let g = 0
+					let u = 0
+					for (let c = 0; c < dimension; c += 1) {
+						g += (wGate[gateBase + f * dimension + c] ?? 0) * (normed[c] ?? 0)
+						u += (wUp[gateBase + f * dimension + c] ?? 0) * (normed[c] ?? 0)
+					}
+					activated[f] = (g / (1 + Math.exp(-g))) * u
+				}
+				const downBase = e * downExpertStride
+				for (let d = 0; d < dimension; d += 1) {
+					let sum = 0
+					for (let f = 0; f < width; f += 1) {
+						sum += (wDown[downBase + d * width + f] ?? 0) * (activated[f] ?? 0)
+					}
+					moeOut[d] = (moeOut[d] ?? 0) + weight * sum
+				}
+			}
+			for (let c = 0; c < dimension; c += 1) {
+				h[c] = (h[c] ?? 0) + scales.residual * (moeOut[c] ?? 0)
+			}
+		}
+		if (nextLookahead.length > 0) lookaheadByLayer.set(layer + 1, nextLookahead)
+	}
+	return hidden.map((h) => {
+		let sq = 0
+		for (let c = 0; c < dimension; c += 1) sq += (h[c] ?? 0) * (h[c] ?? 0)
+		const inv = 1 / Math.sqrt(sq / dimension + epsilon)
+		const normed = new Float64Array(dimension)
+		for (let c = 0; c < dimension; c += 1) normed[c] = (h[c] ?? 0) * inv * (outputNorm[c] ?? 0)
+		const logits = new Float64Array(vocabulary)
+		for (let v = 0; v < vocabulary; v += 1) {
+			let sum = 0
+			for (let c = 0; c < dimension; c += 1) {
+				sum += (embedding[v * dimension + c] ?? 0) * (normed[c] ?? 0)
+			}
+			logits[v] = sum / scales.logit
+		}
+		return logits
+	})
+}
+
+/**
+ * Creates a recording `ExpertPagerInterface` test double that tracks speculatively staged expert
+ * indices per layer and verifies exact routed expert sets, returning hit/miss tallies and
+ * recording every `stage` and `verify` call.
+ *
+ * @returns The pager and its recorded staging and verification logs
+ */
+export function createRecordingExpertPager(): {
+	readonly pager: ExpertPagerInterface
+	readonly stages: Array<{ readonly layer: number; readonly experts: readonly number[] }>
+	readonly verifications: Array<{
+		readonly layer: number
+		readonly experts: readonly number[]
+		readonly result: ExpertLookaheadResult
+	}>
+} {
+	const stages: Array<{ readonly layer: number; readonly experts: readonly number[] }> = []
+	const verifications: Array<{
+		readonly layer: number
+		readonly experts: readonly number[]
+		readonly result: ExpertLookaheadResult
+	}> = []
+	const stagedByLayer = new Map<number, Set<number>>()
+	return {
+		pager: {
+			stage(layer, experts) {
+				stages.push({ layer, experts: Array.from(experts) })
+				const existing = stagedByLayer.get(layer) ?? new Set<number>()
+				for (const expert of experts) existing.add(expert)
+				stagedByLayer.set(layer, existing)
+			},
+			verify(layer, experts) {
+				const staged = stagedByLayer.get(layer) ?? new Set<number>()
+				let hits = 0
+				for (let index = 0; index < experts.length; index += 1) {
+					const expert = experts[index] ?? -1
+					if (staged.has(expert)) hits += 1
+					else staged.add(expert)
+				}
+				stagedByLayer.set(layer, staged)
+				const total = experts.length
+				const result: ExpertLookaheadResult = Object.freeze({ hits, misses: total - hits, total })
+				verifications.push({ layer, experts: Array.from(experts), result })
+				return result
+			},
+		},
+		stages,
+		verifications,
 	}
 }

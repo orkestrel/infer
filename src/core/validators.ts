@@ -5,6 +5,7 @@ import type {
 	AdapterPair,
 	AdapterSlot,
 	AdapterTarget,
+	ArchitectureScales,
 	BatchPage,
 	BatchStats,
 	CacheFormat,
@@ -14,8 +15,10 @@ import type {
 	DeltaState,
 	DrafterInterface,
 	EncoderInterface,
+	ExpertLookaheadResult,
 	ForwardInterface,
 	ForwardResult,
+	MoEBlock,
 	OptimizerStep,
 	ParameterState,
 	PDFEncodePagesOptions,
@@ -672,29 +675,39 @@ export function isAdapterTarget(value: unknown): value is AdapterTarget {
 export function isAdapterPair(value: unknown): value is AdapterPair {
 	return holds(() => {
 		if (
-			!recordOf({
-				name: isNonEmptyString,
-				layer: andOf(isNonNegativeInteger, isSafeInteger),
-				group: isAdapterGroup,
-				slot: isAdapterSlot,
-				target: isAdapterTarget,
-				columns: isPositiveInteger,
-				rows: isPositiveInteger,
-				rank: isPositiveInteger,
-				alpha: isPositiveNumber,
-				down: isFloat32Array,
-				up: isFloat32Array,
-			})(value)
+			!recordOf(
+				{
+					name: isNonEmptyString,
+					layer: andOf(isNonNegativeInteger, isSafeInteger),
+					group: isAdapterGroup,
+					slot: isAdapterSlot,
+					target: isAdapterTarget,
+					columns: isPositiveInteger,
+					rows: isPositiveInteger,
+					rank: isPositiveInteger,
+					alpha: isPositiveNumber,
+					down: isFloat32Array,
+					up: isFloat32Array,
+					experts: isPositiveInteger,
+				},
+				['experts'],
+			)(value)
 		) {
 			return false
 		}
 		const spec = ADAPTER_TARGET_SPECS[value.target]
+		const stacked =
+			value.target === 'ffn_gate_exps' ||
+			value.target === 'ffn_up_exps' ||
+			value.target === 'ffn_down_exps'
+		if (stacked !== (value.experts !== undefined)) return false
+		const experts = value.experts ?? 1
 		return (
 			value.name === `blk.${value.layer}.${value.target}.weight` &&
 			value.group === spec.group &&
 			value.slot === spec.slot &&
-			value.down.length === value.rank * value.columns &&
-			value.up.length === value.rows * value.rank &&
+			value.down.length === experts * value.rank * value.columns &&
+			value.up.length === experts * value.rows * value.rank &&
 			value.down.every(Number.isFinite) &&
 			value.up.every(Number.isFinite)
 		)
@@ -822,8 +835,9 @@ export function isSectionEntry(value: unknown): value is SectionEntry {
 					rows: isPositiveInteger,
 					columns: isPositiveInteger,
 					values: isFloat32Array,
+					experts: isPositiveInteger,
 				},
-				['layer'],
+				['layer', 'experts'],
 			)(value)
 		) {
 			return false
@@ -831,13 +845,99 @@ export function isSectionEntry(value: unknown): value is SectionEntry {
 		const suffix = SECTION_TARGET_SUFFIXES[value.target]
 		const top =
 			value.target === 'token_embd' || value.target === 'output_norm' || value.target === 'output'
+		const stacked =
+			value.target === 'ffn_gate_exps' ||
+			value.target === 'ffn_up_exps' ||
+			value.target === 'ffn_down_exps'
+		if (stacked !== (value.experts !== undefined)) return false
+		const experts = value.experts ?? 1
 		const expected = top
 			? value.layer === undefined && value.name === suffix
 			: value.layer !== undefined && value.name === `blk.${value.layer}.${suffix}`
 		return (
 			expected &&
-			value.values.length === value.rows * value.columns &&
+			value.values.length === experts * value.rows * value.columns &&
 			value.values.every(Number.isFinite)
+		)
+	})
+}
+
+/**
+ * Checks whether a value is a valid `MoEBlock` with positive integer `experts` and `active` counts
+ * where `active <= experts`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `MoEBlock`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isMoEBlock({ experts: 32, active: 8 }) // true
+ * ```
+ */
+export function isMoEBlock(value: unknown): value is MoEBlock {
+	return holds(() => {
+		if (!isRecord(value) || !Object.hasOwn(value, 'experts') || !Object.hasOwn(value, 'active')) {
+			return false
+		}
+		const { experts, active } = value
+		return isPositiveInteger(experts) && isPositiveInteger(active) && active <= experts
+	})
+}
+
+/**
+ * Checks whether a value is a valid `ArchitectureScales` record with positive finite `embedding`,
+ * `attention`, `residual`, and `logit` multipliers.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ArchitectureScales`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isArchitectureScales({ embedding: 12, attention: 0.015625, residual: 0.22, logit: 6 }) // true
+ * ```
+ */
+export function isArchitectureScales(value: unknown): value is ArchitectureScales {
+	return holds(() =>
+		recordOf({
+			embedding: isPositiveNumber,
+			attention: isPositiveNumber,
+			residual: isPositiveNumber,
+			logit: isPositiveNumber,
+		})(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `ExpertLookaheadResult` with non-negative integer `hits`,
+ * `misses`, and `total` where `hits + misses === total`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ExpertLookaheadResult`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isExpertLookaheadResult({ hits: 7, misses: 1, total: 8 }) // true
+ * ```
+ */
+export function isExpertLookaheadResult(value: unknown): value is ExpertLookaheadResult {
+	return holds(() => {
+		if (
+			!isRecord(value) ||
+			!Object.hasOwn(value, 'hits') ||
+			!Object.hasOwn(value, 'misses') ||
+			!Object.hasOwn(value, 'total')
+		) {
+			return false
+		}
+		const { hits, misses, total } = value
+		return (
+			isNonNegativeInteger(hits) &&
+			isSafeInteger(hits) &&
+			isNonNegativeInteger(misses) &&
+			isSafeInteger(misses) &&
+			isNonNegativeInteger(total) &&
+			isSafeInteger(total) &&
+			hits + misses === total
 		)
 	})
 }

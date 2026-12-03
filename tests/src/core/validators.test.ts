@@ -11,11 +11,15 @@ import {
 	isAdapterPair,
 	isAdapterSlot,
 	isAdapterTarget,
+	isArchitectureScales,
 	isCacheState,
 	isCompactDither,
 	isDeltaState,
 	isDrafter,
 	isEncoder,
+	isExpertLookaheadResult,
+	isMoEBlock,
+	isSectionEntry,
 	isPDFEncodePagesOptions,
 	isPDFRenderImagesOptions,
 	isUnsharedFloat32Array,
@@ -590,6 +594,91 @@ describe('isPDFEncodePagesOptions', () => {
 					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
 				),
 			].some((value) => isPDFEncodePagesOptions(value)),
+		).toBe(false)
+	})
+})
+
+describe('MoE validators', () => {
+	it('admits valid MoEBlock, ArchitectureScales, and ExpertLookaheadResult records and refuses malformed ones', () => {
+		expect(isMoEBlock({ experts: 32, active: 8 })).toBe(true)
+		expect(
+			[
+				{ experts: 4, active: 5 },
+				{ experts: 0, active: 0 },
+				{ experts: 4, active: 0 },
+				{ experts: 4.5, active: 2 },
+				...createHostileValues(),
+			].some((value) => isMoEBlock(value)),
+		).toBe(false)
+
+		expect(
+			isArchitectureScales({ embedding: 12, attention: 0.015625, residual: 0.22, logit: 6 }),
+		).toBe(true)
+		expect(
+			[
+				{ embedding: 0, attention: 0.1, residual: 0.2, logit: 1 },
+				{ embedding: 1, attention: -0.1, residual: 0.2, logit: 1 },
+				{ embedding: 1, attention: 0.1, residual: Number.NaN, logit: 1 },
+				{ embedding: 1, attention: 0.1, residual: 0.2, logit: Number.POSITIVE_INFINITY },
+				...createHostileValues(),
+			].some((value) => isArchitectureScales(value)),
+		).toBe(false)
+
+		expect(isExpertLookaheadResult({ hits: 6, misses: 2, total: 8 })).toBe(true)
+		expect(
+			[
+				{ hits: 5, misses: 2, total: 8 },
+				{ hits: -1, misses: 1, total: 0 },
+				...createHostileValues(),
+			].some((value) => isExpertLookaheadResult(value)),
+		).toBe(false)
+	})
+
+	it('requires experts on 3D expert AdapterPair and SectionEntry records and refuses experts on 2D targets', () => {
+		const valid3DPair = {
+			name: 'blk.0.ffn_gate_exps.weight',
+			layer: 0,
+			group: 'moe',
+			target: 'ffn_gate_exps',
+			slot: 'gate',
+			rank: 2,
+			alpha: 4,
+			columns: 32,
+			rows: 16,
+			experts: 4,
+			down: new Float32Array(4 * 2 * 32),
+			up: new Float32Array(4 * 16 * 2),
+		}
+		expect(isAdapterPair(valid3DPair)).toBe(true)
+		expect(isAdapterPair({ ...valid3DPair, experts: undefined })).toBe(false)
+		expect(isAdapterPair({ ...valid3DPair, down: new Float32Array(2 * 32) })).toBe(false)
+		const bad2DWithExperts = {
+			...buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q'),
+			experts: 4,
+		}
+		expect(isAdapterPair(bad2DWithExperts)).toBe(false)
+
+		const valid3DSection = {
+			name: 'blk.0.ffn_down_exps.weight',
+			layer: 0,
+			target: 'ffn_down_exps',
+			rows: 32,
+			columns: 16,
+			experts: 4,
+			values: new Float32Array(4 * 32 * 16),
+		}
+		expect(isSectionEntry(valid3DSection)).toBe(true)
+		expect(isSectionEntry({ ...valid3DSection, experts: undefined })).toBe(false)
+		expect(
+			isSectionEntry({
+				name: 'blk.0.ffn_gate_inp.weight',
+				layer: 0,
+				target: 'ffn_gate_inp',
+				rows: 4,
+				columns: 32,
+				experts: 4,
+				values: new Float32Array(4 * 32),
+			}),
 		).toBe(false)
 	})
 })

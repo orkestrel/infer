@@ -15,6 +15,7 @@ import { createNodeThreadHost } from '@src/server'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildHeadFixture,
+	buildMoEBase,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTinyHybridBase,
@@ -23,6 +24,7 @@ import {
 	computeGenerationParity,
 	computeHybridMemory,
 	computeHybridParity,
+	computeMoEReference,
 	HYBRID_DIGEST,
 	HYBRID_MEMORY_DIGEST,
 	computeParity,
@@ -36,7 +38,9 @@ import {
 	matchesBits,
 	PARITY_DIGEST,
 	PREDICT_STEPS,
+	QUANT_MOE_ARCHITECTURE,
 	TINY_ARCHITECTURE,
+	TINY_MOE_ARCHITECTURE,
 	BLOCK_ARCHITECTURE,
 	BLOCK_LIMIT,
 	BLOCK_MATRICES,
@@ -247,5 +251,39 @@ describe('a backbone and a judge over Node worker threads', () => {
 			digest: GENERATION_DIGEST,
 			generations: GENERATION_DIGEST_OUTPUTS,
 		})
+	})
+})
+
+describe('granitemoe MoE over Node worker threads', () => {
+	it('matches serial strict bits and FP64 reference logits across F32 and Q4_K/Q6_K bases over four Node workers', async () => {
+		const sequence = [1, 5, 9, 3, 12]
+		for (const [architecture, format, seed, tolerance] of [
+			[TINY_MOE_ARCHITECTURE, 'F32', 17, 1e-4],
+			[QUANT_MOE_ARCHITECTURE, 'Q4_K', 29, 2e-2],
+		] as const) {
+			const bytes = buildMoEBase({ architecture, format, seed })
+			const reference = Float32Array.from(
+				requireValue(computeMoEReference(bytes, sequence).at(-1), 'moe reference logits'),
+			)
+			const serial = await createBackbone(new MemorySource(bytes), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: 16,
+			})
+			const threaded = await createBackbone(new MemorySource(bytes), {
+				executor: createThreadExecutor(createNodeThreadHost({ size: 4 })),
+				strict: true,
+				limit: 16,
+			})
+			try {
+				const serialLogits = await serial.predict(sequence)
+				const threadedLogits = await threaded.predict(sequence)
+				expect(matchesBits(threadedLogits, serialLogits)).toBe(true)
+				expect(computeRelativeError(reference, threadedLogits)).toBeLessThan(tolerance)
+			} finally {
+				await serial.destroy()
+				await threaded.destroy()
+			}
+		}
 	})
 })
