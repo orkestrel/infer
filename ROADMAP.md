@@ -7,7 +7,7 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/infer/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), and Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`) are closed. Closed items leave this file without reusing their numbers. Steps **6b–10** cover `0.0.2+`.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), and Step 6b Phase 1 (`f1a5f19`, `a1a2710`, `4c9fc1d`, `f4ef89f`, `dd1fd9e`, `583e782`, `1065a00`, `VERDICT: PASS`; closing items 23, 31, and 32) are closed. Closed items leave this file without reusing their numbers. Steps **6b Phase 2–10** cover `0.0.2+`.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
@@ -66,12 +66,7 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (`.orkestrel/infer/research/clustering-moe.md`; 6 to 8 h for `infer` + 2 h browser GPU + 3 to 5 h
   `@orkestrel/train` item 13 = 11 to 15 h plus audit; OPFS/SSD cold-expert paging past memory bounds
   is item 27).
-- **23.** **WGSL WebGPU vision `Encoder` passes** (remainder of item 23 after `GraphicsForward` and
-  `WorkerForward` `ImageEmbedding` `predict`, multi-slot GPU KV/DeltaNet `save`/`load`,
-  `prefill`/`verify`, WebGPU MTP `Drafter`, and `chooseDevice` diagnostics shipped in Step 4):
-  offloading vision `Encoder` passes from CPU/WASM (`~6.0 s` encode / `~9.3 s` TTFT on `0.8B`) to
-  WGSL WebGPU (2 to 3 h plus audit), verified through item `#30`, on the user's word.
-- **24.** **Offline-first static PWA and local COOP/COEP launcher** (after step 5 publication; the
+- **24.** **Offline-first static PWA and local COOP/COEP launcher** (Step 6b Phase 2, after Step 6b Phase 1 closes `#23`, `#31`, and `#32`; the
   user ruled at Step 6a opening that the offline browser PWA lives in its own dedicated app
   repository, never inside `@orkestrel/train` and never in `tests/`): package the offline browser app as a
   static-served-offline PWA (Service Worker asset caching, `@orkestrel/indexeddb` `CachedSource` for
@@ -111,16 +106,6 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   pacing behind measured inter-token stalls, one `k >= 4` / post-`#32` Varentropy `T = 0` horizon
   re-read (shelved permanently on a second miss), and wider quantization/host coverage read through
   item `#30` after functional milestones ship, on the user's word.
-- **31.** **Doeblin–Thorisson Maximal Coupling in `Drafter` / `Backbone.#walk` at `T > 0`** (Step 6b,
-  `2 to 3 h`, after `#30`; `.orkestrel/infer/research/math-physics-frontiers.md` `P4`): track the
-  rehearsal generator in Step 6b opening, keep greedy `T = 0` bit-identical while coupling
-  stochastic `T > 0` proposals (`min(1, p/q)` accept, residual drawn from `max(p - q, 0) / D_TV`);
-  must hold `TV <= 0.01` over `50k` draws against undrafted runs and beat or match undrafted
-  `Qwen3.5-0.8B` `T = 0.8` latency or stay disabled above `T = 0`.
-- **32.** **Resting-only `F16` `DeltaState` prefix snapshots** (Step 6b, `1.5 to 2 h`, after `#30`;
-  `math-physics-frontiers.md` `P6`): keep live `#deltaPool` strictly `F32` while narrowing cached
-  resting prefix snapshots once to binary16 (`19.3 -> 9.65 MiB` per `0.8B` slot, `<= 0.52x` bytes)
-  with `F32` fallback on out-of-range values, `100%` sealed token match, and read error `<= 5e-4`.
 - **33.** **Counter-seeded unbiased stochastic rounding primitive & opt-in `BF16` LISA overlay compaction**
   (Step 7a opening, `1 to 1.5 h`, paired with `@orkestrel/train` `#18`; `math-physics-frontiers.md` `P3`):
   add stateless `u32` hash dithering `(seed, step, tensor, index)` to `encodeCompactTensor` (`BF16`
