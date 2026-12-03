@@ -7,7 +7,7 @@ import type {
 } from '@orkestrel/agent'
 import type { JSONSchema } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
-import type { PDFGridPreset, PDFLimitsInput } from '@orkestrel/pdf'
+import type { PDFGridPreset, PDFLimitInput } from '@orkestrel/pdf'
 import type {
 	ACTIVATION_FORMATS,
 	ADAPTER_GROUPS,
@@ -2842,7 +2842,7 @@ export interface PDFRenderImagesOptions {
 	/** Holds the side in pixels of one token, which each rendered side is a multiple of. */
 	readonly align?: number
 	/** Holds overrides of the PDF reader's safety caps. */
-	readonly limits?: PDFLimitsInput
+	readonly limits?: PDFLimitInput
 }
 
 /**
@@ -2868,7 +2868,7 @@ export interface PDFEncodePagesOptions {
 	/** Holds the most tokens each page renders at, taking precedence over `preset`. */
 	readonly tokens?: number
 	/** Holds overrides of the PDF reader's safety caps. */
-	readonly limits?: PDFLimitsInput
+	readonly limits?: PDFLimitInput
 }
 
 /**
