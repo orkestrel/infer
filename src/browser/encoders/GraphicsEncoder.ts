@@ -6,7 +6,6 @@ import type {
 	Projector,
 	ProjectorLayout,
 	ShaderFeatures,
-	VisionContext,
 	VisionLayout,
 	VisionPassDispatch,
 } from '@src/core'
@@ -52,7 +51,9 @@ import {
  */
 export class GraphicsEncoder implements EncoderInterface {
 	readonly #device: GPUDevice
-	readonly #context: VisionContext
+	readonly #projector: Projector
+	readonly #strict: boolean
+	readonly #limit: number
 	readonly #weights: ProjectorLayout
 	readonly #digest: Digest
 	readonly #layout: VisionLayout
@@ -99,7 +100,9 @@ export class GraphicsEncoder implements EncoderInterface {
 			)
 		}
 		this.#device = device
-		this.#context = context
+		this.#projector = context.projector
+		this.#strict = context.strict
+		this.#limit = context.limit
 		this.#weights = weights
 		this.#digest = digest
 		this.#layout = computeVisionLayout(context.projector, context.limit)
@@ -164,7 +167,7 @@ export class GraphicsEncoder implements EncoderInterface {
 	}
 
 	get projector(): Projector {
-		return this.#context.projector
+		return this.#projector
 	}
 
 	get digest(): Digest {
@@ -172,11 +175,11 @@ export class GraphicsEncoder implements EncoderInterface {
 	}
 
 	get strict(): boolean {
-		return this.#context.strict
+		return this.#strict
 	}
 
 	get limit(): number {
-		return this.#context.limit
+		return this.#limit
 	}
 
 	/**
@@ -184,7 +187,8 @@ export class GraphicsEncoder implements EncoderInterface {
 	 * calls execute with minimal pipeline setup.
 	 */
 	async warmup(): Promise<void> {
-		const { projector, limit } = this.#context
+		const projector = this.#projector
+		const limit = this.#limit
 		const small = planVisionPasses({
 			projector,
 			weights: this.#weights,
@@ -236,7 +240,7 @@ export class GraphicsEncoder implements EncoderInterface {
 	 */
 	async encode(image: ImageTensor, signal?: AbortSignal): Promise<ImageEmbedding> {
 		this.#check(signal)
-		checkEncoderImage(image, this.#context.projector, this.#context.limit)
+		checkEncoderImage(image, this.#projector, this.#limit)
 		const forward = this.#encode(Array.from(this.#encodes), image, signal)
 		this.#encodes.add(forward)
 		try {
@@ -357,7 +361,8 @@ export class GraphicsEncoder implements EncoderInterface {
 	): Promise<ImageEmbedding> {
 		await Promise.allSettled(prior)
 		this.#check(signal)
-		const { projector, limit } = this.#context
+		const projector = this.#projector
+		const limit = this.#limit
 		const { dimension, heads, patch, merge, projection } = projector
 		const columns = image.grid.width / patch
 		const rows = image.grid.height / patch
@@ -393,40 +398,41 @@ export class GraphicsEncoder implements EncoderInterface {
 
 		const device = this.#device
 		device.pushErrorScope('validation')
-		device.queue.writeBuffer(this.#stateBuffer, 0, this.#patchScratch.subarray(0, patchFloats))
-		device.queue.writeBuffer(this.#stateBuffer, 4 * this.#layout.attended, positions)
-		device.queue.writeBuffer(this.#anglesBuffer, 0, angles)
-
-		const uniformSpecs = allPasses.map((pass) => ({
-			program: 'add' as const,
-			bindings: pass.bindings,
-			groups: pass.groups,
-			parameters: pass.parameters,
-		}))
-		const [uniformValues, stride] = buildPassUniforms(
-			uniformSpecs,
-			device.limits.minUniformBufferOffsetAlignment,
-		)
-		const uniform =
-			uniformValues.byteLength > 0
-				? this.#ensureUniformCapacity(uniformValues.byteLength)
-				: this.#uniformBuffer
-		if (uniformValues.byteLength > 0) {
-			device.queue.writeBuffer(uniform, 0, uniformValues)
-		}
-
-		const buffers = [this.#stateBuffer, this.#weightsBuffer, this.#anglesBuffer] as const
-		const stemCount = plan.stem.length
-		const blockSizes = plan.blocks.map((block) => block.length)
-		const blockChunks = Math.max(1, Math.ceil(blockSizes.length / 6))
-		const batchLimits: number[] = []
-		for (let chunk = 0; chunk < blockChunks; chunk += 1) {
-			const endBlock = Math.min(blockSizes.length, (chunk + 1) * 6)
-			batchLimits.push(stemCount + blockSizes.slice(0, endBlock).reduce((sum, len) => sum + len, 0))
-		}
-		if (batchLimits.length === 0) batchLimits.push(stemCount)
-
 		try {
+			device.queue.writeBuffer(this.#stateBuffer, 0, this.#patchScratch.subarray(0, patchFloats))
+			device.queue.writeBuffer(this.#stateBuffer, 4 * this.#layout.attended, positions)
+			device.queue.writeBuffer(this.#anglesBuffer, 0, angles)
+
+			const uniformSpecs = allPasses.map((pass) => ({
+				program: 'add' as const,
+				bindings: pass.bindings,
+				groups: pass.groups,
+				parameters: pass.parameters,
+			}))
+			const [uniformValues, stride] = buildPassUniforms(
+				uniformSpecs,
+				device.limits.minUniformBufferOffsetAlignment,
+			)
+			const uniform =
+				uniformValues.byteLength > 0
+					? this.#ensureUniformCapacity(uniformValues.byteLength)
+					: this.#uniformBuffer
+			if (uniformValues.byteLength > 0) {
+				device.queue.writeBuffer(uniform, 0, uniformValues)
+			}
+
+			const buffers = [this.#stateBuffer, this.#weightsBuffer, this.#anglesBuffer] as const
+			const stemCount = plan.stem.length
+			const blockSizes = plan.blocks.map((block) => block.length)
+			const blockChunks = Math.max(1, Math.ceil(blockSizes.length / 6))
+			const batchLimits: number[] = []
+			for (let chunk = 0; chunk < blockChunks; chunk += 1) {
+				const endBlock = Math.min(blockSizes.length, (chunk + 1) * 6)
+				batchLimits.push(
+					stemCount + blockSizes.slice(0, endBlock).reduce((sum, len) => sum + len, 0),
+				)
+			}
+			if (batchLimits.length === 0) batchLimits.push(stemCount)
 			for (let chunk = 0; chunk < batchLimits.length; chunk += 1) {
 				if (chunk > 0) {
 					await yieldTurn()

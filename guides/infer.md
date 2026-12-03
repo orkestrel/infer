@@ -256,10 +256,11 @@ never take back. A generation's behavior, by concern:
   never changes a result's bits, so two generations that interleave on one backbone each write what
   they write alone.
 - **Drafter.** With a `drafter` option from `createDrafter`, `generate` runs the prompt through the
-  forward's `prefill` in one forward that keeps each row's state, then checks each step's drawn
-  token and the drafter's proposals through `verify`, and yields the tokens a generation without one
-  yields. It runs without the drafter while the prompt holds an image
-  embedding. See [Drafter](#drafter).
+  forward's `prefill` in one forward that keeps each row's state, then checks each step's
+  proposals through `verify` (producing the exact same token sequence as generation without a drafter
+  at `temperature` `0` or when `draft()` is absent, and matching the target marginal distribution
+  through Doeblin–Thorisson maximal coupling at positive `temperature`). It runs without the drafter
+  while the prompt holds an image embedding. See [Drafter](#drafter).
 - **Hosts.** In the strict mode, Node and Chromium write the same tokens and reasons under one
   seed, each on one thread and across workers; see [Tests](#tests) for the generation digest that
   proves it.
@@ -1439,11 +1440,11 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   `InferProvider` forwards an optional `drafter` into `backbone.generate` (mutually exclusive with
   `shift`). Both CPU forwards and the graphics half (`GraphicsForward` and
   `WorkerForward`) implement `prefill`, `verify`, and `restore` for speculative `Drafter`
-  generation and admit sequences carrying `ImageEmbedding` entries in `predict`; vision `Encoder`
-  execution remains on the CPU/WASM host until a dedicated WGSL vision encoder lands.
-  Drafted generation reads no slower than plain generation on the three sealed draft prompts (see
-  [Costs and limits](#costs-and-limits)); at positive sampling `temperature`, greedy `Drafter`
-  proposals still check against independent `Backbone` draws until coupled verification lands in Step 6.
+  generation and admit sequences carrying `ImageEmbedding` entries in `predict`; alongside CPU/WASM
+  `Encoder`, `GraphicsEncoder` and `createGraphicsEncoder` (`@orkestrel/infer/browser`) execute the
+  `qwen3vl` vision graph directly in WebGPU. Drafted generation preserves `temperature = 0` token
+  identity and couples `temperature > 0` proposals through Doeblin–Thorisson maximal coupling
+  (`Drafter.draft`, `Sampler.couple`, `coupleProposal`) to match exact target marginals.
 - **Untied output projections.** Bases that store their own `output.weight` projection beside
   `token_embd.weight` load into `WeightLayout.output`, and `predict`, `verify`, `prefill`, `score`,
   and `generate` project through `weights.output ?? weights.embedding` on both tied and untied
@@ -2623,8 +2624,9 @@ counts, from [`helpers.ts`](../src/core/helpers.ts) and [`constants.ts`](../src/
 beside the [`Drafter`](../src/core/drafters/Drafter.ts) class. A drafter holds a memory and an
 executor of its own, laid out as a decoder of one attention block, so a draft file's bytes never add
 to a backbone's memory. With a drafter, `generate` runs the prompt through the forward's `prefill`
-and checks each step's proposals through `verify`, and yields the tokens a generation without one
-yields; while a prompt holds an image
+and checks each step's proposals through `verify`, yielding identical tokens to generation without
+one at `temperature = 0` or when `draft()` is absent and matching exact target marginals through
+Doeblin–Thorisson maximal coupling at positive `temperature`; while a prompt holds an image
 embedding, the drafter is off:
 
 | Name                      | Kind     | Signature                                                                                                                                                                                             | Summary                                                                                                                                                                                  |
@@ -3284,7 +3286,8 @@ const resting = encodeDeltaSnapshot({
 	matrices: [Float32Array.of(0.25)],
 })
 isDeltaSnapshot(resting) // true
-computeDeltaSnapshotBytes(resting) <= DELTA_SNAPSHOT_MAX // true
+DELTA_SNAPSHOT_MAX // 65504
+computeDeltaSnapshotBytes(resting) // 6
 decodeDeltaSnapshot(resting, {
 	past: 0,
 	windows: [new Float32Array(2)],

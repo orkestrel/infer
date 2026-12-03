@@ -27345,10 +27345,14 @@ export function computeResidual(
 		const id = proposal.ids[index] ?? 0
 		proposalMap.set(id, (proposalMap.get(id) ?? 0) + (proposal.probabilities[index] ?? 0))
 	}
-	const kept: Array<readonly [id: number, weight: number]> = []
+	const targetMap = new Map<number, number>()
 	for (let index = 0; index < target.ids.length; index += 1) {
 		const id = target.ids[index] ?? 0
-		const excess = (target.probabilities[index] ?? 0) - (proposalMap.get(id) ?? 0)
+		targetMap.set(id, (targetMap.get(id) ?? 0) + (target.probabilities[index] ?? 0))
+	}
+	const kept: Array<readonly [id: number, weight: number]> = []
+	for (const [id, mass] of targetMap) {
+		const excess = mass - (proposalMap.get(id) ?? 0)
 		if (excess > 0) kept.push([id, excess])
 	}
 	const total = kept.reduce((sum, [, weight]) => sum + weight, 0)

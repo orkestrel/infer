@@ -332,6 +332,15 @@ describe('Sampler', () => {
 		}).couple(disjointTarget, disjointProposal)
 		expect(disjointAccepted).toBe(false)
 		expect([5, 6]).toContain(drawnDisjoint)
+		// Duplicate target token IDs aggregate before subtracting proposal mass.
+		const duplicateResidual = computeResidual(
+			{ ids: Uint32Array.of(7, 7, 9), probabilities: Float64Array.of(0.3, 0.3, 0.4) },
+			{ ids: Uint32Array.of(7, 8), probabilities: Float64Array.of(0.5, 0.5) },
+		)
+		expect(Array.from(duplicateResidual.ids)).toStrictEqual([7, 9])
+		expect(duplicateResidual.probabilities[0]).toBeCloseTo(0.2, 12)
+		expect(duplicateResidual.probabilities[1]).toBeCloseTo(0.8, 12)
+
 		const badPair = captureError(() =>
 			computeResidual(
 				{ ids: Uint32Array.of(1, 2), probabilities: Float64Array.of(1) },
