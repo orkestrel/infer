@@ -18223,10 +18223,10 @@ export function computeDeltaSequentialReference(
 	v: Float32Array,
 	beta: Float32Array,
 	logDecay: Float32Array,
-	initState: Float32Array,
+	initialState: Float32Array,
 	dOut: Float32Array,
 	dStateEnd: Float64Array,
-	chunkLen: number,
+	chunkLength: number,
 	keys: number,
 	values: number,
 	head: number,
@@ -18242,36 +18242,36 @@ export function computeDeltaSequentialReference(
 	readonly dLog: Float64Array
 } {
 	const stateSize = values * head * head
-	const traj = new Float64Array((chunkLen + 1) * stateSize)
-	traj.set(initState, 0)
-	const out = new Float64Array(chunkLen * values * head)
-	for (let t = 0; t < chunkLen; t += 1) {
-		const prevBase = t * stateSize
-		const nextBase = (t + 1) * stateSize
-		traj.set(traj.subarray(prevBase, prevBase + stateSize), nextBase)
-		for (let h = 0; h < values; h += 1) {
-			const g = h % keys
-			const qOff = (t * keys + g) * head
-			const vOff = (t * values + h) * head
-			const bVal = beta[t * values + h] ?? 0
-			const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
-			const cells = nextBase + h * head * head
+	const trajectory = new Float64Array((chunkLength + 1) * stateSize)
+	trajectory.set(initialState, 0)
+	const out = new Float64Array(chunkLength * values * head)
+	for (let step = 0; step < chunkLength; step += 1) {
+		const previousBase = step * stateSize
+		const nextBase = (step + 1) * stateSize
+		trajectory.set(trajectory.subarray(previousBase, previousBase + stateSize), nextBase)
+		for (let headIndex = 0; headIndex < values; headIndex += 1) {
+			const groupIndex = headIndex % keys
+			const queryOffset = (step * keys + groupIndex) * head
+			const valueOffset = (step * values + headIndex) * head
+			const betaValue = beta[step * values + headIndex] ?? 0
+			const decayValue = Math.exp(logDecay[step * values + headIndex] ?? 0)
+			const cells = nextBase + headIndex * head * head
 			for (let line = 0; line < head; line += 1) {
 				const cell = cells + line * head
-				let pred = 0
-				for (let col = 0; col < head; col += 1) {
-					const decayed = (traj[cell + col] ?? 0) * gammaVal
-					traj[cell + col] = decayed
-					pred += decayed * (k[qOff + col] ?? 0)
+				let predicted = 0
+				for (let column = 0; column < head; column += 1) {
+					const decayed = (trajectory[cell + column] ?? 0) * decayValue
+					trajectory[cell + column] = decayed
+					predicted += decayed * (k[queryOffset + column] ?? 0)
 				}
-				const change = ((v[vOff + line] ?? 0) - pred) * bVal
-				let outAcc = 0
-				for (let col = 0; col < head; col += 1) {
-					const updated = (traj[cell + col] ?? 0) + change * (k[qOff + col] ?? 0)
-					traj[cell + col] = updated
-					outAcc += updated * (q[qOff + col] ?? 0)
+				const change = ((v[valueOffset + line] ?? 0) - predicted) * betaValue
+				let outputSum = 0
+				for (let column = 0; column < head; column += 1) {
+					const updated = (trajectory[cell + column] ?? 0) + change * (k[queryOffset + column] ?? 0)
+					trajectory[cell + column] = updated
+					outputSum += updated * (q[queryOffset + column] ?? 0)
 				}
-				out[vOff + line] = outAcc * scale
+				out[valueOffset + line] = outputSum * scale
 			}
 		}
 	}
@@ -18282,59 +18282,63 @@ export function computeDeltaSequentialReference(
 	const dV = new Float64Array(v.length)
 	const dBeta = new Float64Array(beta.length)
 	const dLog = new Float64Array(logDecay.length)
-	for (let t = chunkLen - 1; t >= 0; t -= 1) {
-		const prevBase = t * stateSize
-		for (let h = 0; h < values; h += 1) {
-			const g = h % keys
-			const qOff = (t * keys + g) * head
-			const vOff = (t * values + h) * head
-			const bVal = beta[t * values + h] ?? 0
-			const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
-			const sPrevOff = prevBase + h * head * head
-			const dSHOff = h * head * head
-			let dBetaAcc = 0
-			let dLogAcc = 0
+	for (let step = chunkLength - 1; step >= 0; step -= 1) {
+		const previousBase = step * stateSize
+		for (let headIndex = 0; headIndex < values; headIndex += 1) {
+			const groupIndex = headIndex % keys
+			const queryOffset = (step * keys + groupIndex) * head
+			const valueOffset = (step * values + headIndex) * head
+			const betaValue = beta[step * values + headIndex] ?? 0
+			const decayValue = Math.exp(logDecay[step * values + headIndex] ?? 0)
+			const previousStateOffset = previousBase + headIndex * head * head
+			const headGradOffset = headIndex * head * head
+			let gradBetaSum = 0
+			let gradLogSum = 0
 			for (let line = 0; line < head; line += 1) {
-				const rowOff = line * head
-				const sOff = sPrevOff + rowOff
-				const dSOff = dSHOff + rowOff
-				const dOutScaled = (dOut[vOff + line] ?? 0) * scale
-				let pred = 0
-				for (let col = 0; col < head; col += 1) {
-					pred += (traj[sOff + col] ?? 0) * gammaVal * (k[qOff + col] ?? 0)
+				const rowOffset = line * head
+				const stateOffset = previousStateOffset + rowOffset
+				const gradStateOffset = headGradOffset + rowOffset
+				const scaledGradOut = (dOut[valueOffset + line] ?? 0) * scale
+				let predicted = 0
+				for (let column = 0; column < head; column += 1) {
+					predicted +=
+						(trajectory[stateOffset + column] ?? 0) * decayValue * (k[queryOffset + column] ?? 0)
 				}
-				const uLine = (v[vOff + line] ?? 0) - pred
-				const change = uLine * bVal
-				let dqDotK = 0
-				for (let col = 0; col < head; col += 1) {
-					const sPrime = (traj[sOff + col] ?? 0) * gammaVal
-					const sNew = sPrime + change * (k[qOff + col] ?? 0)
-					dQ[qOff + col] = (dQ[qOff + col] ?? 0) + dOutScaled * sNew
-					const dS = (dStateIn[dSOff + col] ?? 0) + dOutScaled * (q[qOff + col] ?? 0)
-					dStateIn[dSOff + col] = dS
-					dqDotK += dS * (k[qOff + col] ?? 0)
-					dK[qOff + col] = (dK[qOff + col] ?? 0) + dS * change
+				const residualLine = (v[valueOffset + line] ?? 0) - predicted
+				const change = residualLine * betaValue
+				let gradDotKey = 0
+				for (let column = 0; column < head; column += 1) {
+					const decayedState = (trajectory[stateOffset + column] ?? 0) * decayValue
+					const updatedState = decayedState + change * (k[queryOffset + column] ?? 0)
+					dQ[queryOffset + column] = (dQ[queryOffset + column] ?? 0) + scaledGradOut * updatedState
+					const gradState =
+						(dStateIn[gradStateOffset + column] ?? 0) +
+						scaledGradOut * (q[queryOffset + column] ?? 0)
+					dStateIn[gradStateOffset + column] = gradState
+					gradDotKey += gradState * (k[queryOffset + column] ?? 0)
+					dK[queryOffset + column] = (dK[queryOffset + column] ?? 0) + gradState * change
 				}
-				dBetaAcc += dqDotK * uLine
-				const dvLine = dqDotK * bVal
-				dV[vOff + line] = dvLine
-				const dp = -dvLine
-				for (let col = 0; col < head; col += 1) {
-					const sPrev = traj[sOff + col] ?? 0
-					const dS = dStateIn[dSOff + col] ?? 0
-					dK[qOff + col] = (dK[qOff + col] ?? 0) + sPrev * gammaVal * dp
-					const dSPrime = dS + dp * (k[qOff + col] ?? 0)
-					dLogAcc += gammaVal * dSPrime * sPrev
-					dStateIn[dSOff + col] = gammaVal * dSPrime
+				gradBetaSum += gradDotKey * residualLine
+				const gradValueLine = gradDotKey * betaValue
+				dV[valueOffset + line] = gradValueLine
+				const gradPredicted = -gradValueLine
+				for (let column = 0; column < head; column += 1) {
+					const previousState = trajectory[stateOffset + column] ?? 0
+					const gradState = dStateIn[gradStateOffset + column] ?? 0
+					dK[queryOffset + column] =
+						(dK[queryOffset + column] ?? 0) + previousState * decayValue * gradPredicted
+					const gradDecayedState = gradState + gradPredicted * (k[queryOffset + column] ?? 0)
+					gradLogSum += decayValue * gradDecayedState * previousState
+					dStateIn[gradStateOffset + column] = decayValue * gradDecayedState
 				}
 			}
-			dBeta[t * values + h] = dBetaAcc
-			dLog[t * values + h] = dLogAcc
+			dBeta[step * values + headIndex] = gradBetaSum
+			dLog[step * values + headIndex] = gradLogSum
 		}
 	}
 	return {
 		out,
-		stateEnd: traj.slice(chunkLen * stateSize, (chunkLen + 1) * stateSize),
+		stateEnd: trajectory.slice(chunkLength * stateSize, (chunkLength + 1) * stateSize),
 		dStateIn,
 		dQ,
 		dK,

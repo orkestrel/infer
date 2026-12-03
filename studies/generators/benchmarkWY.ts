@@ -65,6 +65,16 @@ interface BaselineStep {
 	readonly losses: readonly number[]
 }
 
+interface StepInput {
+	readonly url: string
+	readonly limit: number
+	readonly tokens: readonly number[]
+	readonly prompt: number
+	readonly segment: number
+	readonly rank: number
+	readonly timed: number
+}
+
 interface StepSample {
 	readonly wallMs: number
 	readonly passCount: number
@@ -87,8 +97,21 @@ interface StepReport {
 	readonly steps: readonly StepSample[]
 }
 
-// Installed before any page script: asks every device for 'timestamp-query', records each compute
-// pipeline entry point, and brackets every compute pass with timestampWrites while enabled.
+interface ProfileQuerySet {
+	readonly count: number
+	readonly entries: readonly string[]
+	readonly querySet: GPUQuerySet
+	readonly resolve: GPUBuffer
+	readonly read: GPUBuffer
+}
+
+interface PassRecord {
+	readonly entry: string
+	readonly durationMs: number
+	readonly valid: boolean
+}
+
+// Raw script text is required by Playwright addInitScript to wrap WebGPU prototypes before page load.
 const PROFILE_INIT = `(() => {
 	const CAP = 4096
 	const state = { enabled: false, feature: false, errors: [], sets: [], entries: new WeakMap(), encoders: new WeakMap(), passes: new WeakMap() }
@@ -165,82 +188,139 @@ const PROFILE_INIT = `(() => {
 	}
 })()`
 
-const STEP_SOURCE = `(async (args) => {
+async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 	try {
-		const state = globalThis.__profile
-		const core = await import('/dist/src/core/index.js')
-		const browser = await import('/dist/src/browser/index.js')
-		if (!navigator.gpu) return { error: 'navigator.gpu is undefined' }
-		const probe = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+		const profile: unknown = Reflect.get(globalThis, '__profile')
+		if (typeof profile !== 'object' || profile === null) {
+			return { error: 'profile instrumentation state is absent' }
+		}
+		const core = await import('@orkestrel/infer')
+		const browser = await import('@orkestrel/infer/browser')
+		const gpu = navigator.gpu
+		if (gpu === undefined) return { error: 'navigator.gpu is undefined' }
+		const probe = await gpu.requestAdapter({ powerPreference: 'high-performance' })
 		if (probe === null) return { error: 'requestAdapter returned null' }
-		if (!probe.features.has('timestamp-query')) return { error: "adapter lacks 'timestamp-query'; features: " + [...probe.features].join(',') }
-		const info = probe.info
-		const source = await core.createHTTPSource(args.url)
+		if (!probe.features.has('timestamp-query')) {
+			return {
+				error: `adapter lacks 'timestamp-query'; features: ${Array.from(probe.features).join(',')}`,
+			}
+		}
+		const adapterDetails = probe.info
+		const source = await core.createHTTPSource(input.url)
 		const size = source.size
-		const piece = Math.min(core.PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / core.LOAD_PIECES))))
+		const piece = Math.min(
+			core.PIECE_LIMIT,
+			2 ** Math.max(0, Math.ceil(Math.log2(size / core.LOAD_PIECES))),
+		)
 		const bytes = new Uint8Array(size)
-		for (const [offset, length] of core.computePieces(0, size, piece)) bytes.set(await source.read(offset, length), offset)
+		for (const [offset, length] of core.computePieces(0, size, piece)) {
+			bytes.set(await source.read(offset, length), offset)
+		}
 		const header = core.readGGUFHeader(bytes)
 		const architecture = core.readArchitecture(header.metadata)
-		const weights = core.computeWeightLayout(architecture, args.limit, header.tensors)
+		const weights = core.computeWeightLayout(architecture, input.limit, header.tensors)
 		const pages = Math.ceil(weights.length / core.MEMORY_PAGE)
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
 		core.writeWeights(memory, bytes, header, weights)
-		const context = { memory, strict: false, architecture, limit: args.limit }
+		const context = { memory, strict: false, architecture, limit: input.limit }
 		const backward = await browser.createGraphicsBackward({ context, weights })
-		if (!state.feature) return { error: "device was created without 'timestamp-query'" }
+		const hasTimestampFeature: unknown = Reflect.get(profile, 'feature')
+		if (hasTimestampFeature !== true) {
+			await backward.destroy()
+			return { error: "device was created without 'timestamp-query'" }
+		}
 		try {
-			await backward.configure({ mode: 'adapter', segment: args.segment, adapter: { rank: args.rank, alpha: 16, seed: 7 } })
-			const span = { tokens: Uint32Array.from(args.tokens), prompt: args.prompt }
-			const steps = []
-			for (let step = 1; step <= args.timed + 1; step += 1) {
+			await backward.configure({
+				mode: 'adapter',
+				segment: input.segment,
+				adapter: { rank: input.rank, alpha: 16, seed: 7 },
+			})
+			const span = { tokens: Uint32Array.from(input.tokens), prompt: input.prompt }
+			const steps: StepSample[] = []
+			const stepNumbers = Array.from({ length: input.timed + 1 }, (_, index) => index + 1)
+			for (const step of stepNumbers) {
 				const timed = step > 1
-				state.enabled = timed
-				state.sets.length = 0
+				const rawSets: unknown = Reflect.get(profile, 'sets')
+				const sets: ProfileQuerySet[] = Array.isArray(rawSets) ? rawSets : []
+				sets.length = 0
+				Reflect.set(profile, 'enabled', timed)
 				const started = performance.now()
 				await backward.zero()
 				const reading = await backward.accumulate(span)
-				await backward.step({ step, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 })
+				await backward.step({
+					step,
+					rate: 1e-4,
+					decay: 0.01,
+					first: 0.9,
+					second: 0.999,
+					epsilon: 1e-8,
+					clip: 1,
+				})
 				const wallMs = performance.now() - started
-				state.enabled = false
+				Reflect.set(profile, 'enabled', false)
 				if (!timed) continue
-				const byEntryMs = {}
-				let passCount = 0
-				let invalidPasses = 0
-				let totalNs = 0
-				for (const set of state.sets) {
-					await set.read.mapAsync(GPUMapMode.READ)
-					const stamps = new BigUint64Array(set.read.getMappedRange().slice(0))
-					set.read.unmap()
-					for (let index = 0; index < set.count; index += 1) {
-						const begin = stamps[index * 2]
-						const end = stamps[index * 2 + 1]
-						passCount += 1
-						if (end <= begin) { invalidPasses += 1; continue }
-						const ns = Number(end - begin)
-						totalNs += ns
-						const entry = set.entries[index]
-						byEntryMs[entry] = (byEntryMs[entry] || 0) + ns / 1e6
+				const passLog: PassRecord[] = []
+				for (const querySet of sets) {
+					await querySet.read.mapAsync(browser.PASS_USAGE.map)
+					const stamps = new BigUint64Array(querySet.read.getMappedRange().slice(0))
+					querySet.read.unmap()
+					for (let index = 0; index < querySet.count; index += 1) {
+						const begin = stamps[index * 2] ?? 0n
+						const end = stamps[index * 2 + 1] ?? 0n
+						const valid = end > begin
+						passLog.push({
+							entry: querySet.entries[index] ?? 'unknown',
+							durationMs: valid ? Number(end - begin) / 1e6 : 0,
+							valid,
+						})
 					}
-					set.querySet.destroy()
-					set.resolve.destroy()
-					set.read.destroy()
+					querySet.querySet.destroy()
+					querySet.resolve.destroy()
+					querySet.read.destroy()
 				}
-				steps.push({ wallMs, passCount, invalidPasses, gpuTotalMs: totalNs / 1e6, byEntryMs, loss: reading.loss })
+				const validPasses = passLog.filter((record) => record.valid)
+				const entryNames = Array.from(new Set(validPasses.map((record) => record.entry)))
+				const byEntryMs = Object.fromEntries(
+					entryNames.map((entry) => [
+						entry,
+						validPasses.reduce(
+							(total, record) => (record.entry === entry ? total + record.durationMs : total),
+							0,
+						),
+					]),
+				)
+				steps.push({
+					wallMs,
+					passCount: passLog.length,
+					invalidPasses: passLog.length - validPasses.length,
+					gpuTotalMs: validPasses.reduce((total, record) => total + record.durationMs, 0),
+					byEntryMs,
+					loss: reading.loss,
+				})
 			}
+			const rawErrors: unknown = Reflect.get(profile, 'errors')
 			return {
-				adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description },
-				delta: { values: architecture.delta ? architecture.delta.values : 0, head: architecture.delta ? architecture.delta.head : 0, chunk: core.DELTA_WY_CHUNK },
-				deviceErrors: state.errors,
+				adapter: {
+					vendor: adapterDetails.vendor,
+					architecture: adapterDetails.architecture,
+					device: adapterDetails.device,
+					description: adapterDetails.description,
+				},
+				delta: {
+					values: architecture.delta === undefined ? 0 : architecture.delta.values,
+					head: architecture.delta === undefined ? 0 : architecture.delta.head,
+					chunk: core.DELTA_WY_CHUNK,
+				},
+				deviceErrors: Array.isArray(rawErrors) ? rawErrors.map(String) : [],
 				steps,
 			}
 		} finally {
 			await backward.destroy()
 		}
 	} catch (error) {
-		return { error: String(error && error.stack ? error.stack : error) }
+		return { error: error instanceof Error ? (error.stack ?? error.message) : String(error) }
 	}
-})`
+}
 
 function isNumbers(value: unknown): value is number[] {
 	return Array.isArray(value) && value.every((entry) => typeof entry === 'number')
@@ -358,14 +438,18 @@ function buildImportMap(): Readonly<Record<string, string>> {
 			return []
 		}
 	})
-	return Object.fromEntries(entries)
+	return Object.fromEntries([
+		...entries,
+		['@orkestrel/infer', '/dist/src/core/index.js'],
+		['@orkestrel/infer/browser', '/dist/src/browser/index.js'],
+	])
 }
 
 function serveRange(request: IncomingMessage, response: ServerResponse, modelPath: string): void {
 	const size = statSync(modelPath).size
 	const header = request.headers.range
-	const match = header === undefined ? null : /^bytes=(\d+)-(\d*)$/.exec(header)
-	if (match === null) {
+	const match = header === undefined ? undefined : (/^bytes=(\d+)-(\d*)$/.exec(header) ?? undefined)
+	if (match === undefined) {
 		response.writeHead(200, { 'content-length': size, 'accept-ranges': 'bytes' })
 		if (request.method === 'HEAD') response.end()
 		else createReadStream(modelPath).pipe(response)
@@ -436,24 +520,15 @@ async function executeStepBenchmark(modelPath: string): Promise<StepReport> {
 		await tab.addInitScript({ content: PROFILE_INIT })
 		await tab.goto(`${base}/`)
 		const tokens = Array.from({ length: STEP_SPAN }, (_, index) => 1000 + ((index * 37) % 5000))
-		await tab.addScriptTag({ content: `globalThis.profileStep = ${STEP_SOURCE}` })
-		const result: unknown = await tab.evaluate(
-			(input) => {
-				const execute: unknown = Reflect.get(globalThis, 'profileStep')
-				return typeof execute === 'function'
-					? Reflect.apply(execute, undefined, [input])
-					: undefined
-			},
-			{
-				url: `${base}/model.gguf`,
-				limit: STEP_SPAN,
-				tokens,
-				prompt: STEP_SEGMENT,
-				segment: STEP_SEGMENT,
-				rank: STEP_RANK,
-				timed: STEP_TIMED,
-			},
-		)
+		const result: unknown = await tab.evaluate(executeBrowserStepBenchmark, {
+			url: `${base}/model.gguf`,
+			limit: STEP_SPAN,
+			tokens,
+			prompt: STEP_SEGMENT,
+			segment: STEP_SEGMENT,
+			rank: STEP_RANK,
+			timed: STEP_TIMED,
+		})
 		return readStepReport(result)
 	} finally {
 		await browser.close()
@@ -481,22 +556,22 @@ function computeTopEntriesMean(steps: readonly StepSample[]): Readonly<Record<st
 
 function computeVRAMSummary(delta: DeltaShape): Readonly<Record<string, number>> {
 	const deltaInner = delta.values * delta.head
-	const deltaMatLen = delta.values * delta.head * delta.head
+	const deltaMatrixLength = delta.values * delta.head * delta.head
 	const wyChunks = Math.max(1, Math.ceil(STEP_SEGMENT / delta.chunk))
 	const wyWidth = Math.min(delta.chunk, STEP_SEGMENT)
 	const wyScratchFloats =
 		3 * delta.values * wyWidth + 6 * delta.values * wyWidth * wyWidth + 7 * wyWidth * deltaInner
-	const compactWYFloats = (wyChunks + 1) * deltaMatLen + wyScratchFloats
-	const sequentialFloats = (STEP_SEGMENT + 1) * deltaMatLen
+	const compactWYFloats = (wyChunks + 1) * deltaMatrixLength + wyScratchFloats
+	const sequentialFloats = (STEP_SEGMENT + 1) * deltaMatrixLength
 	const bytesPerMiB = 1024 * 1024
-	const sequentialAllocs43MiB = (sequentialFloats * 4) / bytesPerMiB
-	const compactWYAllocs43MiB = (compactWYFloats * 4) / bytesPerMiB
+	const sequentialTrajectoryMiB = (sequentialFloats * 4) / bytesPerMiB
+	const compactWYTrajectoryMiB = (compactWYFloats * 4) / bytesPerMiB
 	return {
-		sequentialAllocs43Floats: sequentialFloats,
-		compactWYAllocs43Floats: compactWYFloats,
-		sequentialAllocs43MiB: round(sequentialAllocs43MiB),
-		compactWYAllocs43MiB: round(compactWYAllocs43MiB),
-		savedMiB: round(sequentialAllocs43MiB - compactWYAllocs43MiB),
+		sequentialTrajectoryFloats: sequentialFloats,
+		compactWYTrajectoryFloats: compactWYFloats,
+		sequentialTrajectoryMiB: round(sequentialTrajectoryMiB),
+		compactWYTrajectoryMiB: round(compactWYTrajectoryMiB),
+		savedMiB: round(sequentialTrajectoryMiB - compactWYTrajectoryMiB),
 	}
 }
 

@@ -73,8 +73,8 @@ export class DeltaMixer implements MixerInterface {
 	readonly #round: RoundLayout
 	readonly #ranks: ReadonlyMap<number, number>
 	readonly #view: Float32Array
+	readonly #wyScratch: DeltaWYScratch
 	#patch: SectionInterface | undefined
-	#wyScratch: DeltaWYScratch | undefined
 
 	/**
 	 * Creates the delta mixer of a hybrid backbone.
@@ -102,6 +102,7 @@ export class DeltaMixer implements MixerInterface {
 				.map((layer, rank) => [layer, rank]),
 		)
 		this.#view = new Float32Array(context.memory.buffer)
+		this.#wyScratch = createDeltaWYScratch(delta.head, DELTA_WY_CHUNK, delta.keys)
 	}
 
 	/**
@@ -433,17 +434,12 @@ export class DeltaMixer implements MixerInterface {
 					)
 				}
 			}
-			const scratch =
-				this.#wyScratch !== undefined &&
-				this.#wyScratch.head >= head &&
-				this.#wyScratch.keys >= keys
-					? this.#wyScratch
-					: (this.#wyScratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys))
+			const scratch = this.#wyScratch
 			const scale = Math.fround(1 / Math.sqrt(head))
 			const outBase = this.#layout.activations + this.#layout.gated + inner
-			for (let cStart = 0; cStart < count; cStart += DELTA_WY_CHUNK) {
-				const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
-				const qOff = start + cStart * stride
+			for (let chunkStart = 0; chunkStart < count; chunkStart += DELTA_WY_CHUNK) {
+				const chunkLength = Math.min(DELTA_WY_CHUNK, count - chunkStart)
+				const queryOffset = start + chunkStart * stride
 				forwardDeltaWY(
 					view,
 					view,
@@ -452,24 +448,24 @@ export class DeltaMixer implements MixerInterface {
 					logDecay,
 					view,
 					view,
-					cLen,
+					chunkLength,
 					keys,
 					values,
 					head,
 					scale,
 					scratch,
-					qOff,
+					queryOffset,
 					stride,
-					qOff + keys * head,
+					queryOffset + keys * head,
 					stride,
-					qOff + 2 * keys * head,
+					queryOffset + 2 * keys * head,
 					stride,
-					qOff + channels + inner,
+					queryOffset + channels + inner,
 					stride,
-					cStart * values,
+					chunkStart * values,
 					values,
 					cache.matrix,
-					outBase + 2 * cStart * inner,
+					outBase + 2 * chunkStart * inner,
 					2 * inner,
 				)
 			}

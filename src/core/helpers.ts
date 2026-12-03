@@ -26810,8 +26810,8 @@ export function createDeltaWYScratch(
 			{ code: 'ARGUMENT', context: { head, chunk, keys } },
 		)
 	}
-	const chunkSq = chunk * chunk
-	const chunkHead = chunk * head
+	const chunkSquare = chunk * chunk
+	const chunkWidth = chunk * head
 	return {
 		chunk,
 		keys,
@@ -26823,28 +26823,28 @@ export function createDeltaWYScratch(
 			beta: new Float64Array(chunk),
 		},
 		matrices: {
-			gram: new Float64Array(chunkSq),
-			lower: new Float64Array(chunkSq),
-			inverse: new Float64Array(chunkSq),
-			attention: new Float64Array(chunkSq),
+			gram: new Float64Array(chunkSquare),
+			lower: new Float64Array(chunkSquare),
+			inverse: new Float64Array(chunkSquare),
+			attention: new Float64Array(chunkSquare),
 		},
 		panels: {
-			queries: new Float64Array(chunkHead),
-			keys: new Float64Array(chunkHead),
-			values: new Float64Array(chunkHead),
-			projected: new Float64Array(chunkHead),
-			carried: new Float64Array(chunkHead),
-			targets: new Float64Array(chunkHead),
-			writes: new Float64Array(chunkHead),
+			queries: new Float64Array(chunkWidth),
+			keys: new Float64Array(chunkWidth),
+			values: new Float64Array(chunkWidth),
+			projected: new Float64Array(chunkWidth),
+			carried: new Float64Array(chunkWidth),
+			targets: new Float64Array(chunkWidth),
+			writes: new Float64Array(chunkWidth),
 		},
 		gradients: {
 			cumulative: new Float64Array(chunk),
 			boundary: new Float64Array(chunk),
 			beta: new Float64Array(chunk),
-			writes: new Float64Array(chunkHead),
-			targets: new Float64Array(chunkHead),
-			state: new Float64Array(chunkHead),
-			output: new Float64Array(chunkHead),
+			writes: new Float64Array(chunkWidth),
+			targets: new Float64Array(chunkWidth),
+			state: new Float64Array(chunkWidth),
+			output: new Float64Array(chunkWidth),
 			queries: new Float64Array(chunk * keys * head),
 			keys: new Float64Array(chunk * keys * head),
 		},
@@ -26956,139 +26956,145 @@ export function forwardDeltaWY(
 		)
 	}
 	const {
-		scalars: { cumulative: lam, boundary: expLam, final: eVec, beta: betaLocal },
-		matrices: { lower, inverse: invT, attention: attn },
+		scalars: { cumulative, boundary, final: finalDecay, beta: headBeta },
+		matrices: { lower, inverse, attention },
 		panels: {
-			queries: qLocal,
-			keys: kLocal,
-			values: vLocal,
-			projected: uMat,
-			carried: cMat,
-			targets: bMat,
-			writes: rMat,
+			queries: headQueries,
+			keys: headKeys,
+			values: headValues,
+			projected,
+			carried,
+			targets,
+			writes,
 		},
 	} = scratch
-	const decayExp = strict ? exponentiate : Math.exp
+	const decayExponential = strict ? exponentiate : Math.exp
 	const roundState = state instanceof Float32Array
-	const headSq = head * head
-	for (let h = 0; h < values; h += 1) {
-		const g = h % keys
-		const gHead = g * head
-		const hHead = h * head
-		const hStateBase = stateOffset + h * headSq
-		let cumLog = 0
-		for (let t = 0; t < count; t += 1) {
-			cumLog += logDecay[logOffset + t * logStride + h] ?? 0
-			lam[t] = cumLog
-			expLam[t] = decayExp(cumLog)
-			betaLocal[t] = beta[betaOffset + t * betaStride + h] ?? 0
-			const qRow = qOffset + t * qStride + gHead
-			const kRow = kOffset + t * kStride + gHead
-			const vRow = vOffset + t * vStride + hHead
-			const dst = t * head
-			for (let d = 0; d < head; d += 1) {
-				qLocal[dst + d] = q[qRow + d] ?? 0
-				kLocal[dst + d] = k[kRow + d] ?? 0
-				vLocal[dst + d] = v[vRow + d] ?? 0
+	const headSquare = head * head
+	for (let headIndex = 0; headIndex < values; headIndex += 1) {
+		const groupIndex = headIndex % keys
+		const groupHeadOffset = groupIndex * head
+		const valueHeadOffset = headIndex * head
+		const headStateBase = stateOffset + headIndex * headSquare
+		let cumulativeLog = 0
+		for (let step = 0; step < count; step += 1) {
+			cumulativeLog += logDecay[logOffset + step * logStride + headIndex] ?? 0
+			cumulative[step] = cumulativeLog
+			boundary[step] = decayExponential(cumulativeLog)
+			headBeta[step] = beta[betaOffset + step * betaStride + headIndex] ?? 0
+			const queryRow = qOffset + step * qStride + groupHeadOffset
+			const keyRow = kOffset + step * kStride + groupHeadOffset
+			const valueRow = vOffset + step * vStride + valueHeadOffset
+			const panelOffset = step * head
+			for (let lane = 0; lane < head; lane += 1) {
+				headQueries[panelOffset + lane] = q[queryRow + lane] ?? 0
+				headKeys[panelOffset + lane] = k[keyRow + lane] ?? 0
+				headValues[panelOffset + lane] = v[valueRow + lane] ?? 0
 			}
 		}
-		const lamEnd = lam[count - 1] ?? 0
-		for (let s = 0; s < count; s += 1) {
-			eVec[s] = decayExp(lamEnd - (lam[s] ?? 0))
+		const cumulativeEnd = cumulative[count - 1] ?? 0
+		for (let source = 0; source < count; source += 1) {
+			finalDecay[source] = decayExponential(cumulativeEnd - (cumulative[source] ?? 0))
 		}
-		for (let t = 0; t < count; t += 1) {
-			const lamT = lam[t] ?? 0
-			const betaT = betaLocal[t] ?? 0
-			const qOff = t * head
-			const kOffT = t * head
-			for (let s = 0; s <= t; s += 1) {
-				const kOffS = s * head
-				let dotQK = 0
-				let dotKK = 0
-				for (let d = 0; d < head; d += 1) {
-					const kVal = kLocal[kOffS + d] ?? 0
-					dotQK += (qLocal[qOff + d] ?? 0) * kVal
-					if (s < t) dotKK += (kLocal[kOffT + d] ?? 0) * kVal
+		for (let step = 0; step < count; step += 1) {
+			const cumulativeAt = cumulative[step] ?? 0
+			const betaAt = headBeta[step] ?? 0
+			const stepOffset = step * head
+			for (let source = 0; source <= step; source += 1) {
+				const sourceOffset = source * head
+				let dotQueryKey = 0
+				let dotKeyKey = 0
+				for (let lane = 0; lane < head; lane += 1) {
+					const keyValue = headKeys[sourceOffset + lane] ?? 0
+					dotQueryKey += (headQueries[stepOffset + lane] ?? 0) * keyValue
+					if (source < step) dotKeyKey += (headKeys[stepOffset + lane] ?? 0) * keyValue
 				}
-				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
-				const idx = t * count + s
-				attn[idx] = diffDecay * dotQK
-				lower[idx] = s < t ? betaT * diffDecay * dotKK : 0
+				const differenceDecay = decayExponential(cumulativeAt - (cumulative[source] ?? 0))
+				const cell = step * count + source
+				attention[cell] = differenceDecay * dotQueryKey
+				lower[cell] = source < step ? betaAt * differenceDecay * dotKeyKey : 0
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			invT[t * count + t] = 1
-			for (let s = 0; s < t; s += 1) {
-				let acc = 0
-				for (let m = s; m < t; m += 1) {
-					acc -= (lower[t * count + m] ?? 0) * (invT[m * count + s] ?? 0)
+		for (let step = 0; step < count; step += 1) {
+			inverse[step * count + step] = 1
+			for (let source = 0; source < step; source += 1) {
+				let total = 0
+				for (let middle = source; middle < step; middle += 1) {
+					total -= (lower[step * count + middle] ?? 0) * (inverse[middle * count + source] ?? 0)
 				}
-				invT[t * count + s] = acc
+				inverse[step * count + source] = total
 			}
 		}
 		for (let line = 0; line < head; line += 1) {
-			const sRow = hStateBase + line * head
-			for (let t = 0; t < count; t += 1) {
-				const dst = t * head
-				let sumU = 0
-				let sumC = 0
-				for (let col = 0; col < head; col += 1) {
-					const sVal = state[sRow + col] ?? 0
-					sumU += sVal * (kLocal[dst + col] ?? 0)
-					sumC += sVal * (qLocal[dst + col] ?? 0)
+			const stateRow = headStateBase + line * head
+			for (let step = 0; step < count; step += 1) {
+				const panelOffset = step * head
+				let projectedSum = 0
+				let carriedSum = 0
+				for (let column = 0; column < head; column += 1) {
+					const stateValue = state[stateRow + column] ?? 0
+					projectedSum += stateValue * (headKeys[panelOffset + column] ?? 0)
+					carriedSum += stateValue * (headQueries[panelOffset + column] ?? 0)
 				}
-				uMat[dst + line] = sumU
-				cMat[dst + line] = sumC
+				projected[panelOffset + line] = projectedSum
+				carried[panelOffset + line] = carriedSum
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			const dst = t * head
-			const betaT = betaLocal[t] ?? 0
-			const aT = expLam[t] ?? 0
-			for (let d = 0; d < head; d += 1) {
-				bMat[dst + d] = betaT * ((vLocal[dst + d] ?? 0) - aT * (uMat[dst + d] ?? 0))
+		for (let step = 0; step < count; step += 1) {
+			const panelOffset = step * head
+			const betaAt = headBeta[step] ?? 0
+			const boundaryAt = boundary[step] ?? 0
+			for (let lane = 0; lane < head; lane += 1) {
+				targets[panelOffset + lane] =
+					betaAt *
+					((headValues[panelOffset + lane] ?? 0) -
+						boundaryAt * (projected[panelOffset + lane] ?? 0))
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			const rOff = t * head
-			for (let d = 0; d < head; d += 1) {
-				rMat[rOff + d] = bMat[rOff + d] ?? 0
+		for (let step = 0; step < count; step += 1) {
+			const writeOffset = step * head
+			for (let lane = 0; lane < head; lane += 1) {
+				writes[writeOffset + lane] = targets[writeOffset + lane] ?? 0
 			}
-			for (let s = 0; s < t; s += 1) {
-				const tVal = invT[t * count + s] ?? 0
-				const bOff = s * head
-				for (let d = 0; d < head; d += 1) {
-					rMat[rOff + d] = (rMat[rOff + d] ?? 0) + tVal * (bMat[bOff + d] ?? 0)
+			for (let source = 0; source < step; source += 1) {
+				const inverseValue = inverse[step * count + source] ?? 0
+				const targetOffset = source * head
+				for (let lane = 0; lane < head; lane += 1) {
+					writes[writeOffset + lane] =
+						(writes[writeOffset + lane] ?? 0) + inverseValue * (targets[targetOffset + lane] ?? 0)
 				}
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			const aT = expLam[t] ?? 0
-			const cOff = t * head
-			const outRow = outOffset + t * outStride + hHead
-			for (let d = 0; d < head; d += 1) {
-				let acc = aT * (cMat[cOff + d] ?? 0)
-				for (let s = 0; s <= t; s += 1) {
-					acc += (attn[t * count + s] ?? 0) * (rMat[s * head + d] ?? 0)
+		for (let step = 0; step < count; step += 1) {
+			const boundaryAt = boundary[step] ?? 0
+			const carriedOffset = step * head
+			const outputRow = outOffset + step * outStride + valueHeadOffset
+			for (let lane = 0; lane < head; lane += 1) {
+				let total = boundaryAt * (carried[carriedOffset + lane] ?? 0)
+				for (let source = 0; source <= step; source += 1) {
+					total += (attention[step * count + source] ?? 0) * (writes[source * head + lane] ?? 0)
 				}
-				out[outRow + d] = Math.fround(acc * scale)
+				out[outputRow + lane] = Math.fround(total * scale)
 			}
 		}
-		const aEnd = expLam[count - 1] ?? 1
+		const boundaryEnd = boundary[count - 1] ?? 1
 		for (let line = 0; line < head; line += 1) {
-			const sRow = hStateBase + line * head
-			for (let col = 0; col < head; col += 1) {
-				uMat[col] = aEnd * (state[sRow + col] ?? 0)
+			const stateRow = headStateBase + line * head
+			for (let column = 0; column < head; column += 1) {
+				projected[column] = boundaryEnd * (state[stateRow + column] ?? 0)
 			}
-			for (let s = 0; s < count; s += 1) {
-				const weight = (eVec[s] ?? 0) * (rMat[s * head + line] ?? 0)
-				const kOff = s * head
-				for (let col = 0; col < head; col += 1) {
-					uMat[col] = (uMat[col] ?? 0) + weight * (kLocal[kOff + col] ?? 0)
+			for (let source = 0; source < count; source += 1) {
+				const weight = (finalDecay[source] ?? 0) * (writes[source * head + line] ?? 0)
+				const keyOffset = source * head
+				for (let column = 0; column < head; column += 1) {
+					projected[column] =
+						(projected[column] ?? 0) + weight * (headKeys[keyOffset + column] ?? 0)
 				}
 			}
-			for (let col = 0; col < head; col += 1) {
-				state[sRow + col] = roundState ? Math.fround(uMat[col] ?? 0) : (uMat[col] ?? 0)
+			for (let column = 0; column < head; column += 1) {
+				state[stateRow + column] = roundState
+					? Math.fround(projected[column] ?? 0)
+					: (projected[column] ?? 0)
 			}
 		}
 	}
@@ -27190,308 +27196,331 @@ export function backwardDeltaWY(
 		)
 	}
 	const {
-		scalars: { cumulative: lam, boundary: expLam, final: eVec, beta: betaLocal },
-		matrices: { gram: kk, lower, inverse: invT, attention: attn },
+		scalars: { cumulative, boundary, final: finalDecay, beta: headBeta },
+		matrices: { gram, lower, inverse, attention },
 		panels: {
-			queries: qLocal,
-			keys: kLocal,
-			values: vLocal,
-			projected: uMat,
-			carried: cMat,
-			targets: bMat,
-			writes: rMat,
+			queries: headQueries,
+			keys: headKeys,
+			values: headValues,
+			projected,
+			carried,
+			targets,
+			writes,
 		},
 		gradients: {
-			cumulative: dlam,
-			boundary: da,
-			beta: dBetaAcc,
-			writes: drMat,
-			targets: dbMat,
-			state: dStateK,
-			output: dOutScaled,
-			queries: dqAcc,
-			keys: dkAcc,
+			cumulative: gradCumulative,
+			boundary: gradBoundary,
+			beta: gradBeta,
+			writes: gradWrites,
+			targets: gradTargets,
+			state: gradStateKeys,
+			output: scaledGradOutput,
+			queries: gradQueries,
+			keys: gradKeys,
 		},
 	} = scratch
-	const decayExp = strict ? exponentiate : Math.exp
-	const qkLen = count * keys * head
-	dqAcc.fill(0, 0, qkLen)
-	dkAcc.fill(0, 0, qkLen)
-	const headSq = head * head
-	for (let h = 0; h < values; h += 1) {
-		const g = h % keys
-		const gHead = g * head
-		const hHead = h * head
-		const hStateBase = h * headSq
-		dlam.fill(0, 0, count)
-		da.fill(0, 0, count)
-		drMat.fill(0, 0, count * head)
-		dbMat.fill(0, 0, count * head)
-		let cumLog = 0
-		for (let t = 0; t < count; t += 1) {
-			cumLog += logDecay[t * values + h] ?? 0
-			lam[t] = cumLog
-			expLam[t] = decayExp(cumLog)
-			betaLocal[t] = beta[t * values + h] ?? 0
-			const qRow = t * keys * head + gHead
-			const vRow = t * values * head + hHead
-			const dst = t * head
-			for (let d = 0; d < head; d += 1) {
-				qLocal[dst + d] = q[qRow + d] ?? 0
-				kLocal[dst + d] = k[qRow + d] ?? 0
-				vLocal[dst + d] = v[vRow + d] ?? 0
-				dOutScaled[dst + d] = (dOut[vRow + d] ?? 0) * scale
+	const decayExponential = strict ? exponentiate : Math.exp
+	const queryKeyLength = count * keys * head
+	gradQueries.fill(0, 0, queryKeyLength)
+	gradKeys.fill(0, 0, queryKeyLength)
+	const headSquare = head * head
+	for (let headIndex = 0; headIndex < values; headIndex += 1) {
+		const groupIndex = headIndex % keys
+		const groupHeadOffset = groupIndex * head
+		const valueHeadOffset = headIndex * head
+		const headStateBase = headIndex * headSquare
+		gradCumulative.fill(0, 0, count)
+		gradBoundary.fill(0, 0, count)
+		gradWrites.fill(0, 0, count * head)
+		gradTargets.fill(0, 0, count * head)
+		let cumulativeLog = 0
+		for (let step = 0; step < count; step += 1) {
+			cumulativeLog += logDecay[step * values + headIndex] ?? 0
+			cumulative[step] = cumulativeLog
+			boundary[step] = decayExponential(cumulativeLog)
+			headBeta[step] = beta[step * values + headIndex] ?? 0
+			const queryRow = step * keys * head + groupHeadOffset
+			const valueRow = step * values * head + valueHeadOffset
+			const panelOffset = step * head
+			for (let lane = 0; lane < head; lane += 1) {
+				headQueries[panelOffset + lane] = q[queryRow + lane] ?? 0
+				headKeys[panelOffset + lane] = k[queryRow + lane] ?? 0
+				headValues[panelOffset + lane] = v[valueRow + lane] ?? 0
+				scaledGradOutput[panelOffset + lane] = (dOut[valueRow + lane] ?? 0) * scale
 			}
 		}
-		const lamEnd = lam[count - 1] ?? 0
-		for (let s = 0; s < count; s += 1) {
-			eVec[s] = decayExp(lamEnd - (lam[s] ?? 0))
+		const cumulativeEnd = cumulative[count - 1] ?? 0
+		for (let source = 0; source < count; source += 1) {
+			finalDecay[source] = decayExponential(cumulativeEnd - (cumulative[source] ?? 0))
 		}
-		for (let t = 0; t < count; t += 1) {
-			const lamT = lam[t] ?? 0
-			const betaT = betaLocal[t] ?? 0
-			const qOff = t * head
-			const kOffT = t * head
-			for (let s = 0; s <= t; s += 1) {
-				const kOffS = s * head
-				let dotQK = 0
-				let dotKK = 0
-				for (let d = 0; d < head; d += 1) {
-					const kVal = kLocal[kOffS + d] ?? 0
-					dotQK += (qLocal[qOff + d] ?? 0) * kVal
-					if (s < t) dotKK += (kLocal[kOffT + d] ?? 0) * kVal
+		for (let step = 0; step < count; step += 1) {
+			const cumulativeAt = cumulative[step] ?? 0
+			const betaAt = headBeta[step] ?? 0
+			const stepOffset = step * head
+			for (let source = 0; source <= step; source += 1) {
+				const sourceOffset = source * head
+				let dotQueryKey = 0
+				let dotKeyKey = 0
+				for (let lane = 0; lane < head; lane += 1) {
+					const keyValue = headKeys[sourceOffset + lane] ?? 0
+					dotQueryKey += (headQueries[stepOffset + lane] ?? 0) * keyValue
+					if (source < step) dotKeyKey += (headKeys[stepOffset + lane] ?? 0) * keyValue
 				}
-				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
-				const idx = t * count + s
-				attn[idx] = diffDecay * dotQK
-				if (s < t) {
-					kk[idx] = dotKK
-					lower[idx] = betaT * diffDecay * dotKK
+				const differenceDecay = decayExponential(cumulativeAt - (cumulative[source] ?? 0))
+				const cell = step * count + source
+				attention[cell] = differenceDecay * dotQueryKey
+				if (source < step) {
+					gram[cell] = dotKeyKey
+					lower[cell] = betaAt * differenceDecay * dotKeyKey
 				} else {
-					kk[idx] = 0
-					lower[idx] = 0
+					gram[cell] = 0
+					lower[cell] = 0
 				}
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			invT[t * count + t] = 1
-			for (let s = 0; s < t; s += 1) {
-				let acc = 0
-				for (let m = s; m < t; m += 1) {
-					acc -= (lower[t * count + m] ?? 0) * (invT[m * count + s] ?? 0)
+		for (let step = 0; step < count; step += 1) {
+			inverse[step * count + step] = 1
+			for (let source = 0; source < step; source += 1) {
+				let total = 0
+				for (let middle = source; middle < step; middle += 1) {
+					total -= (lower[step * count + middle] ?? 0) * (inverse[middle * count + source] ?? 0)
 				}
-				invT[t * count + s] = acc
+				inverse[step * count + source] = total
 			}
 		}
 		for (let line = 0; line < head; line += 1) {
-			const sRow = hStateBase + line * head
-			for (let t = 0; t < count; t += 1) {
-				const dst = t * head
-				let sumU = 0
-				let sumC = 0
-				for (let col = 0; col < head; col += 1) {
-					const sVal = state[sRow + col] ?? 0
-					sumU += sVal * (kLocal[dst + col] ?? 0)
-					sumC += sVal * (qLocal[dst + col] ?? 0)
+			const stateRow = headStateBase + line * head
+			for (let step = 0; step < count; step += 1) {
+				const panelOffset = step * head
+				let projectedSum = 0
+				let carriedSum = 0
+				for (let column = 0; column < head; column += 1) {
+					const stateValue = state[stateRow + column] ?? 0
+					projectedSum += stateValue * (headKeys[panelOffset + column] ?? 0)
+					carriedSum += stateValue * (headQueries[panelOffset + column] ?? 0)
 				}
-				uMat[dst + line] = sumU
-				cMat[dst + line] = sumC
+				projected[panelOffset + line] = projectedSum
+				carried[panelOffset + line] = carriedSum
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			const dst = t * head
-			const betaT = betaLocal[t] ?? 0
-			const aT = expLam[t] ?? 0
-			for (let d = 0; d < head; d += 1) {
-				bMat[dst + d] = betaT * ((vLocal[dst + d] ?? 0) - aT * (uMat[dst + d] ?? 0))
+		for (let step = 0; step < count; step += 1) {
+			const panelOffset = step * head
+			const betaAt = headBeta[step] ?? 0
+			const boundaryAt = boundary[step] ?? 0
+			for (let lane = 0; lane < head; lane += 1) {
+				targets[panelOffset + lane] =
+					betaAt *
+					((headValues[panelOffset + lane] ?? 0) -
+						boundaryAt * (projected[panelOffset + lane] ?? 0))
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			const rOff = t * head
-			for (let d = 0; d < head; d += 1) {
-				rMat[rOff + d] = bMat[rOff + d] ?? 0
+		for (let step = 0; step < count; step += 1) {
+			const writeOffset = step * head
+			for (let lane = 0; lane < head; lane += 1) {
+				writes[writeOffset + lane] = targets[writeOffset + lane] ?? 0
 			}
-			for (let s = 0; s < t; s += 1) {
-				const tVal = invT[t * count + s] ?? 0
-				const bOff = s * head
-				for (let d = 0; d < head; d += 1) {
-					rMat[rOff + d] = (rMat[rOff + d] ?? 0) + tVal * (bMat[bOff + d] ?? 0)
+			for (let source = 0; source < step; source += 1) {
+				const inverseValue = inverse[step * count + source] ?? 0
+				const targetOffset = source * head
+				for (let lane = 0; lane < head; lane += 1) {
+					writes[writeOffset + lane] =
+						(writes[writeOffset + lane] ?? 0) + inverseValue * (targets[targetOffset + lane] ?? 0)
 				}
 			}
 		}
-		let daEndState = 0
+		let gradBoundaryEndState = 0
 		for (let line = 0; line < head; line += 1) {
-			const rowOff = hStateBase + line * head
-			for (let col = 0; col < head; col += 1) {
-				daEndState += (dState[rowOff + col] ?? 0) * (state[rowOff + col] ?? 0)
+			const rowOffset = headStateBase + line * head
+			for (let column = 0; column < head; column += 1) {
+				gradBoundaryEndState += (dState[rowOffset + column] ?? 0) * (state[rowOffset + column] ?? 0)
 			}
-			for (let s = 0; s < count; s += 1) {
-				const sOff = s * head
-				const dkBase = s * keys * head + gHead
-				const erWeight = (eVec[s] ?? 0) * (rMat[sOff + line] ?? 0)
-				let dotSK = 0
-				for (let col = 0; col < head; col += 1) {
-					const dSVal = dState[rowOff + col] ?? 0
-					dotSK += dSVal * (kLocal[sOff + col] ?? 0)
-					dkAcc[dkBase + col] = (dkAcc[dkBase + col] ?? 0) + erWeight * dSVal
+			for (let source = 0; source < count; source += 1) {
+				const sourceOffset = source * head
+				const keyGradBase = source * keys * head + groupHeadOffset
+				const decayWriteWeight = (finalDecay[source] ?? 0) * (writes[sourceOffset + line] ?? 0)
+				let dotStateKey = 0
+				for (let column = 0; column < head; column += 1) {
+					const gradStateValue = dState[rowOffset + column] ?? 0
+					dotStateKey += gradStateValue * (headKeys[sourceOffset + column] ?? 0)
+					gradKeys[keyGradBase + column] =
+						(gradKeys[keyGradBase + column] ?? 0) + decayWriteWeight * gradStateValue
 				}
-				dStateK[sOff + line] = dotSK
+				gradStateKeys[sourceOffset + line] = dotStateKey
 			}
 		}
-		da[count - 1] = (da[count - 1] ?? 0) + daEndState
-		for (let s = 0; s < count; s += 1) {
-			const eS = eVec[s] ?? 0
-			const sOff = s * head
-			let rDotDSK = 0
-			for (let d = 0; d < head; d += 1) {
-				const dsK = dStateK[sOff + d] ?? 0
-				drMat[sOff + d] = (drMat[sOff + d] ?? 0) + eS * dsK
-				rDotDSK += (rMat[sOff + d] ?? 0) * dsK
+		gradBoundary[count - 1] = (gradBoundary[count - 1] ?? 0) + gradBoundaryEndState
+		for (let source = 0; source < count; source += 1) {
+			const decayAt = finalDecay[source] ?? 0
+			const sourceOffset = source * head
+			let writeDotStateKey = 0
+			for (let lane = 0; lane < head; lane += 1) {
+				const stateKeyGrad = gradStateKeys[sourceOffset + lane] ?? 0
+				gradWrites[sourceOffset + lane] =
+					(gradWrites[sourceOffset + lane] ?? 0) + decayAt * stateKeyGrad
+				writeDotStateKey += (writes[sourceOffset + lane] ?? 0) * stateKeyGrad
 			}
-			dlam[count - 1] = (dlam[count - 1] ?? 0) + eS * rDotDSK
-			dlam[s] = (dlam[s] ?? 0) - eS * rDotDSK
+			gradCumulative[count - 1] = (gradCumulative[count - 1] ?? 0) + decayAt * writeDotStateKey
+			gradCumulative[source] = (gradCumulative[source] ?? 0) - decayAt * writeDotStateKey
 		}
-		for (let t = 0; t < count; t += 1) {
-			const tOff = t * head
-			let dotOC = 0
-			for (let d = 0; d < head; d += 1) {
-				dotOC += (dOutScaled[tOff + d] ?? 0) * (cMat[tOff + d] ?? 0)
+		for (let step = 0; step < count; step += 1) {
+			const stepOffset = step * head
+			let dotOutputCarried = 0
+			for (let lane = 0; lane < head; lane += 1) {
+				dotOutputCarried +=
+					(scaledGradOutput[stepOffset + lane] ?? 0) * (carried[stepOffset + lane] ?? 0)
 			}
-			da[t] = (da[t] ?? 0) + dotOC
+			gradBoundary[step] = (gradBoundary[step] ?? 0) + dotOutputCarried
 		}
-		for (let t = 0; t < count; t += 1) {
-			const lamT = lam[t] ?? 0
-			const tOff = t * head
-			const dqBase = t * keys * head + gHead
-			for (let s = 0; s <= t; s += 1) {
-				const sOff = s * head
-				const dkBase = s * keys * head + gHead
-				const attTS = attn[t * count + s] ?? 0
-				let dotOR = 0
-				for (let d = 0; d < head; d += 1) {
-					const oVal = dOutScaled[tOff + d] ?? 0
-					drMat[sOff + d] = (drMat[sOff + d] ?? 0) + attTS * oVal
-					dotOR += oVal * (rMat[sOff + d] ?? 0)
+		for (let step = 0; step < count; step += 1) {
+			const cumulativeAt = cumulative[step] ?? 0
+			const stepOffset = step * head
+			const queryGradBase = step * keys * head + groupHeadOffset
+			for (let source = 0; source <= step; source += 1) {
+				const sourceOffset = source * head
+				const keyGradBase = source * keys * head + groupHeadOffset
+				const attentionAt = attention[step * count + source] ?? 0
+				let dotOutputWrite = 0
+				for (let lane = 0; lane < head; lane += 1) {
+					const outputGrad = scaledGradOutput[stepOffset + lane] ?? 0
+					gradWrites[sourceOffset + lane] =
+						(gradWrites[sourceOffset + lane] ?? 0) + attentionAt * outputGrad
+					dotOutputWrite += outputGrad * (writes[sourceOffset + lane] ?? 0)
 				}
-				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
-				const dGQK = diffDecay * dotOR
-				if (s < t) {
-					const mTS = attTS * dotOR
-					dlam[t] = (dlam[t] ?? 0) + mTS
-					dlam[s] = (dlam[s] ?? 0) - mTS
+				const differenceDecay = decayExponential(cumulativeAt - (cumulative[source] ?? 0))
+				const gradPair = differenceDecay * dotOutputWrite
+				if (source < step) {
+					const decayContribution = attentionAt * dotOutputWrite
+					gradCumulative[step] = (gradCumulative[step] ?? 0) + decayContribution
+					gradCumulative[source] = (gradCumulative[source] ?? 0) - decayContribution
 				}
-				for (let d = 0; d < head; d += 1) {
-					dqAcc[dqBase + d] = (dqAcc[dqBase + d] ?? 0) + dGQK * (kLocal[sOff + d] ?? 0)
-					dkAcc[dkBase + d] = (dkAcc[dkBase + d] ?? 0) + dGQK * (qLocal[tOff + d] ?? 0)
-				}
-			}
-		}
-		for (let s = 0; s < count; s += 1) {
-			const dbOff = s * head
-			for (let t = s; t < count; t += 1) {
-				const tVal = invT[t * count + s] ?? 0
-				const drOff = t * head
-				for (let d = 0; d < head; d += 1) {
-					dbMat[dbOff + d] = (dbMat[dbOff + d] ?? 0) + tVal * (drMat[drOff + d] ?? 0)
+				for (let lane = 0; lane < head; lane += 1) {
+					gradQueries[queryGradBase + lane] =
+						(gradQueries[queryGradBase + lane] ?? 0) +
+						gradPair * (headKeys[sourceOffset + lane] ?? 0)
+					gradKeys[keyGradBase + lane] =
+						(gradKeys[keyGradBase + lane] ?? 0) + gradPair * (headQueries[stepOffset + lane] ?? 0)
 				}
 			}
 		}
-		dBetaAcc[0] = 0
-		for (let t = 1; t < count; t += 1) {
-			const lamT = lam[t] ?? 0
-			const betaT = betaLocal[t] ?? 0
-			const tOff = t * head
-			const dkBaseT = t * keys * head + gHead
-			let dBetaL = 0
-			for (let s = 0; s < t; s += 1) {
-				const sOff = s * head
-				const dkBaseS = s * keys * head + gHead
-				let dotDBR = 0
-				for (let d = 0; d < head; d += 1) {
-					dotDBR += (dbMat[tOff + d] ?? 0) * (rMat[sOff + d] ?? 0)
-				}
-				const dLTS = -dotDBR
-				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
-				const dotKK = kk[t * count + s] ?? 0
-				dBetaL += diffDecay * dotKK * dLTS
-				const lGrad = (lower[t * count + s] ?? 0) * dLTS
-				dlam[t] = (dlam[t] ?? 0) + lGrad
-				dlam[s] = (dlam[s] ?? 0) - lGrad
-				const dGKK = betaT * diffDecay * dLTS
-				for (let d = 0; d < head; d += 1) {
-					dkAcc[dkBaseT + d] = (dkAcc[dkBaseT + d] ?? 0) + dGKK * (kLocal[sOff + d] ?? 0)
-					dkAcc[dkBaseS + d] = (dkAcc[dkBaseS + d] ?? 0) + dGKK * (kLocal[tOff + d] ?? 0)
+		for (let source = 0; source < count; source += 1) {
+			const targetGradOffset = source * head
+			for (let step = source; step < count; step += 1) {
+				const inverseValue = inverse[step * count + source] ?? 0
+				const writeGradOffset = step * head
+				for (let lane = 0; lane < head; lane += 1) {
+					gradTargets[targetGradOffset + lane] =
+						(gradTargets[targetGradOffset + lane] ?? 0) +
+						inverseValue * (gradWrites[writeGradOffset + lane] ?? 0)
 				}
 			}
-			dBetaAcc[t] = dBetaL
 		}
-		for (let t = 0; t < count; t += 1) {
-			const betaT = betaLocal[t] ?? 0
-			const aT = expLam[t] ?? 0
-			const tOff = t * head
-			const dvBase = t * values * head + hHead
-			let dBetaStep5 = 0
-			let dotVU = 0
-			for (let d = 0; d < head; d += 1) {
-				const dbVal = dbMat[tOff + d] ?? 0
-				const uVal = uMat[tOff + d] ?? 0
-				dBetaStep5 += dbVal * ((vLocal[tOff + d] ?? 0) - aT * uVal)
-				const dvVal = betaT * dbVal
-				dV[dvBase + d] = Math.fround(dvVal)
-				dotVU += dvVal * uVal
+		gradBeta[0] = 0
+		for (let step = 1; step < count; step += 1) {
+			const cumulativeAt = cumulative[step] ?? 0
+			const betaAt = headBeta[step] ?? 0
+			const stepOffset = step * head
+			const stepKeyGradBase = step * keys * head + groupHeadOffset
+			let lowerBetaGrad = 0
+			for (let source = 0; source < step; source += 1) {
+				const sourceOffset = source * head
+				const sourceKeyGradBase = source * keys * head + groupHeadOffset
+				let dotTargetWrite = 0
+				for (let lane = 0; lane < head; lane += 1) {
+					dotTargetWrite +=
+						(gradTargets[stepOffset + lane] ?? 0) * (writes[sourceOffset + lane] ?? 0)
+				}
+				const gradLowerEntry = -dotTargetWrite
+				const differenceDecay = decayExponential(cumulativeAt - (cumulative[source] ?? 0))
+				const dotKeyKey = gram[step * count + source] ?? 0
+				lowerBetaGrad += differenceDecay * dotKeyKey * gradLowerEntry
+				const lowerDecayGrad = (lower[step * count + source] ?? 0) * gradLowerEntry
+				gradCumulative[step] = (gradCumulative[step] ?? 0) + lowerDecayGrad
+				gradCumulative[source] = (gradCumulative[source] ?? 0) - lowerDecayGrad
+				const gradKeyPair = betaAt * differenceDecay * gradLowerEntry
+				for (let lane = 0; lane < head; lane += 1) {
+					gradKeys[stepKeyGradBase + lane] =
+						(gradKeys[stepKeyGradBase + lane] ?? 0) +
+						gradKeyPair * (headKeys[sourceOffset + lane] ?? 0)
+					gradKeys[sourceKeyGradBase + lane] =
+						(gradKeys[sourceKeyGradBase + lane] ?? 0) +
+						gradKeyPair * (headKeys[stepOffset + lane] ?? 0)
+				}
 			}
-			da[t] = (da[t] ?? 0) - dotVU
-			dBeta[t * values + h] = Math.fround((dBetaAcc[t] ?? 0) + dBetaStep5)
+			gradBeta[step] = lowerBetaGrad
+		}
+		for (let step = 0; step < count; step += 1) {
+			const betaAt = headBeta[step] ?? 0
+			const boundaryAt = boundary[step] ?? 0
+			const stepOffset = step * head
+			const valueGradBase = step * values * head + valueHeadOffset
+			let targetBetaGrad = 0
+			let dotValueProjected = 0
+			for (let lane = 0; lane < head; lane += 1) {
+				const targetGrad = gradTargets[stepOffset + lane] ?? 0
+				const projectedValue = projected[stepOffset + lane] ?? 0
+				targetBetaGrad +=
+					targetGrad * ((headValues[stepOffset + lane] ?? 0) - boundaryAt * projectedValue)
+				const valueGrad = betaAt * targetGrad
+				dV[valueGradBase + lane] = Math.fround(valueGrad)
+				dotValueProjected += valueGrad * projectedValue
+			}
+			gradBoundary[step] = (gradBoundary[step] ?? 0) - dotValueProjected
+			dBeta[step * values + headIndex] = Math.fround((gradBeta[step] ?? 0) + targetBetaGrad)
 		}
 		for (let line = 0; line < head; line += 1) {
-			const rowOff = hStateBase + line * head
-			for (let t = 0; t < count; t += 1) {
-				const aT = expLam[t] ?? 0
-				const betaT = betaLocal[t] ?? 0
-				const tOff = t * head
-				const qWeight = aT * (dOutScaled[tOff + line] ?? 0)
-				const kWeight = -aT * betaT * (dbMat[tOff + line] ?? 0)
-				const qkBase = t * keys * head + gHead
-				for (let col = 0; col < head; col += 1) {
-					const sVal = state[rowOff + col] ?? 0
-					dqAcc[qkBase + col] = (dqAcc[qkBase + col] ?? 0) + qWeight * sVal
-					dkAcc[qkBase + col] = (dkAcc[qkBase + col] ?? 0) + kWeight * sVal
+			const rowOffset = headStateBase + line * head
+			for (let step = 0; step < count; step += 1) {
+				const boundaryAt = boundary[step] ?? 0
+				const betaAt = headBeta[step] ?? 0
+				const stepOffset = step * head
+				const queryWeight = boundaryAt * (scaledGradOutput[stepOffset + line] ?? 0)
+				const keyWeight = -boundaryAt * betaAt * (gradTargets[stepOffset + line] ?? 0)
+				const queryKeyBase = step * keys * head + groupHeadOffset
+				for (let column = 0; column < head; column += 1) {
+					const stateValue = state[rowOffset + column] ?? 0
+					gradQueries[queryKeyBase + column] =
+						(gradQueries[queryKeyBase + column] ?? 0) + queryWeight * stateValue
+					gradKeys[queryKeyBase + column] =
+						(gradKeys[queryKeyBase + column] ?? 0) + keyWeight * stateValue
 				}
 			}
 		}
-		const aEnd = expLam[count - 1] ?? 1
+		const boundaryEnd = boundary[count - 1] ?? 1
 		for (let line = 0; line < head; line += 1) {
-			const rowOff = hStateBase + line * head
-			for (let col = 0; col < head; col += 1) {
-				cMat[col] = aEnd * (dState[rowOff + col] ?? 0)
+			const rowOffset = headStateBase + line * head
+			for (let column = 0; column < head; column += 1) {
+				carried[column] = boundaryEnd * (dState[rowOffset + column] ?? 0)
 			}
-			for (let t = 0; t < count; t += 1) {
-				const aT = expLam[t] ?? 0
-				const betaT = betaLocal[t] ?? 0
-				const tOff = t * head
-				const oW = aT * (dOutScaled[tOff + line] ?? 0)
-				const vW = -aT * betaT * (dbMat[tOff + line] ?? 0)
-				for (let col = 0; col < head; col += 1) {
-					cMat[col] =
-						(cMat[col] ?? 0) + oW * (qLocal[tOff + col] ?? 0) + vW * (kLocal[tOff + col] ?? 0)
+			for (let step = 0; step < count; step += 1) {
+				const boundaryAt = boundary[step] ?? 0
+				const betaAt = headBeta[step] ?? 0
+				const stepOffset = step * head
+				const outputWeight = boundaryAt * (scaledGradOutput[stepOffset + line] ?? 0)
+				const valueWeight = -boundaryAt * betaAt * (gradTargets[stepOffset + line] ?? 0)
+				for (let column = 0; column < head; column += 1) {
+					carried[column] =
+						(carried[column] ?? 0) +
+						outputWeight * (headQueries[stepOffset + column] ?? 0) +
+						valueWeight * (headKeys[stepOffset + column] ?? 0)
 				}
 			}
-			for (let col = 0; col < head; col += 1) {
-				dState[rowOff + col] = cMat[col] ?? 0
+			for (let column = 0; column < head; column += 1) {
+				dState[rowOffset + column] = carried[column] ?? 0
 			}
 		}
-		for (let t = 0; t < count; t += 1) {
-			dlam[t] = (dlam[t] ?? 0) + (expLam[t] ?? 0) * (da[t] ?? 0)
+		for (let step = 0; step < count; step += 1) {
+			gradCumulative[step] =
+				(gradCumulative[step] ?? 0) + (boundary[step] ?? 0) * (gradBoundary[step] ?? 0)
 		}
 		let suffix = 0
-		for (let t = count - 1; t >= 0; t -= 1) {
-			suffix += dlam[t] ?? 0
-			dLogDecay[t * values + h] = Math.fround(suffix)
+		for (let step = count - 1; step >= 0; step -= 1) {
+			suffix += gradCumulative[step] ?? 0
+			dLogDecay[step * values + headIndex] = Math.fround(suffix)
 		}
 	}
-	for (let index = 0; index < qkLen; index += 1) {
-		dQ[index] = Math.fround(dqAcc[index] ?? 0)
-		dK[index] = Math.fround(dkAcc[index] ?? 0)
+	for (let index = 0; index < queryKeyLength; index += 1) {
+		dQ[index] = Math.fround(gradQueries[index] ?? 0)
+		dK[index] = Math.fround(gradKeys[index] ?? 0)
 	}
 }
 
@@ -27535,34 +27564,38 @@ export function backwardDeltaLogDecay(
 	values: number,
 	strict: boolean,
 ): void {
-	const biasAcc = dBias === undefined ? undefined : new Float64Array(values)
-	const factorAcc = dFactor === undefined ? undefined : new Float64Array(values)
-	for (let t = 0; t < count; t += 1) {
-		for (let h = 0; h < values; h += 1) {
-			const idx = t * values + h
-			const b = betaSig[idx] ?? 0
-			dBetaRaw[idx] = Math.fround((dBeta[idx] ?? 0) * b * (1 - b))
-			const bVal = bias[h] ?? 0
-			const aVal = factor[h] ?? 0
-			const z = (alphaRaw[idx] ?? 0) + bVal
-			const sp = computeSoftplus(z, strict)
-			const dLog = dLogDecay[idx] ?? 0
-			const ds = dLog * aVal
-			const spPrime = z > 20 ? 1 : computeSigmoid(z, strict)
-			const dAlpha = ds * spPrime
-			dAlphaRaw[idx] = Math.fround(dAlpha)
-			if (biasAcc !== undefined) biasAcc[h] = (biasAcc[h] ?? 0) + dAlpha
-			if (factorAcc !== undefined) factorAcc[h] = (factorAcc[h] ?? 0) + dLog * sp
+	const biasTotals = dBias === undefined ? undefined : new Float64Array(values)
+	const factorTotals = dFactor === undefined ? undefined : new Float64Array(values)
+	for (let step = 0; step < count; step += 1) {
+		for (let headIndex = 0; headIndex < values; headIndex += 1) {
+			const index = step * values + headIndex
+			const betaValue = betaSig[index] ?? 0
+			dBetaRaw[index] = Math.fround((dBeta[index] ?? 0) * betaValue * (1 - betaValue))
+			const biasValue = bias[headIndex] ?? 0
+			const factorValue = factor[headIndex] ?? 0
+			const shifted = (alphaRaw[index] ?? 0) + biasValue
+			const softplusValue = computeSoftplus(shifted, strict)
+			const gradLogValue = dLogDecay[index] ?? 0
+			const gradSoftplus = gradLogValue * factorValue
+			const softplusDerivative = shifted > 20 ? 1 : computeSigmoid(shifted, strict)
+			const gradAlpha = gradSoftplus * softplusDerivative
+			dAlphaRaw[index] = Math.fround(gradAlpha)
+			if (biasTotals !== undefined) {
+				biasTotals[headIndex] = (biasTotals[headIndex] ?? 0) + gradAlpha
+			}
+			if (factorTotals !== undefined) {
+				factorTotals[headIndex] = (factorTotals[headIndex] ?? 0) + gradLogValue * softplusValue
+			}
 		}
 	}
-	if (dBias !== undefined && biasAcc !== undefined) {
-		for (let h = 0; h < values; h += 1) {
-			dBias[h] = Math.fround((dBias[h] ?? 0) + (biasAcc[h] ?? 0))
+	if (dBias !== undefined && biasTotals !== undefined) {
+		for (let headIndex = 0; headIndex < values; headIndex += 1) {
+			dBias[headIndex] = Math.fround((dBias[headIndex] ?? 0) + (biasTotals[headIndex] ?? 0))
 		}
 	}
-	if (dFactor !== undefined && factorAcc !== undefined) {
-		for (let h = 0; h < values; h += 1) {
-			dFactor[h] = Math.fround((dFactor[h] ?? 0) + (factorAcc[h] ?? 0))
+	if (dFactor !== undefined && factorTotals !== undefined) {
+		for (let headIndex = 0; headIndex < values; headIndex += 1) {
+			dFactor[headIndex] = Math.fround((dFactor[headIndex] ?? 0) + (factorTotals[headIndex] ?? 0))
 		}
 	}
 }

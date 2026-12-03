@@ -70,7 +70,7 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'embeddings[0].grid.columns * embeddings[0].grid.rows <= encoder.limit // true',
 	'nearest.every((value) => value === 1) // true: rounding to nearest drops the 2 ** -9',
 	'Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 2 ** -9)) < 5e-4 // true',
-	'Math.fround(Math.exp(totalLog)) === 0 // true: cumulative chunk decay underflows f32',
+	'Math.fround(Math.exp(totalLog)) === 0 // true: cumulative chunk decay underflows single precision',
 	'Number.isFinite(out[0]) && Math.abs(dAlphaRaw[DELTA_WY_CHUNK - 1] ?? 0) > 1e-3 // true',
 ])
 
@@ -860,8 +860,8 @@ await new GuideCommand({
 			}
 			const beta = new Float32Array(DELTA_WY_CHUNK).fill(0.5)
 			const alpha = new Float32Array(DELTA_WY_CHUNK).fill(1.5)
-			const dt = Float32Array.of(0)
-			const A = Float32Array.of(-1)
+			const bias = Float32Array.of(0)
+			const factor = Float32Array.of(-1)
 			const logDecay = Float32Array.from(alpha, (value) =>
 				computeDeltaLogDecay(value, 0, -1, false),
 			)
@@ -897,8 +897,8 @@ await new GuideCommand({
 			backwardDeltaLogDecay(
 				alpha,
 				beta,
-				dt,
-				A,
+				bias,
+				factor,
 				new Float32Array(DELTA_WY_CHUNK),
 				dLogDecay,
 				new Float32Array(DELTA_WY_CHUNK),

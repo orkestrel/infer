@@ -2383,8 +2383,8 @@ for (let step = 0; step < DELTA_WY_CHUNK; step += 1) {
 }
 const beta = new Float32Array(DELTA_WY_CHUNK).fill(0.5)
 const alpha = new Float32Array(DELTA_WY_CHUNK).fill(1.5)
-const dt = Float32Array.of(0)
-const A = Float32Array.of(-1)
+const bias = Float32Array.of(0)
+const factor = Float32Array.of(-1)
 const logDecay = Float32Array.from(alpha, (value) => computeDeltaLogDecay(value, 0, -1, false))
 const state = new Float32Array(16)
 const out = new Float32Array(DELTA_WY_CHUNK * 4)
@@ -2418,8 +2418,8 @@ backwardDeltaWY(
 backwardDeltaLogDecay(
 	alpha,
 	beta,
-	dt,
-	A,
+	bias,
+	factor,
 	new Float32Array(DELTA_WY_CHUNK),
 	dLogDecay,
 	new Float32Array(DELTA_WY_CHUNK),
@@ -2431,7 +2431,7 @@ backwardDeltaLogDecay(
 	false,
 )
 const totalLog = logDecay.reduce((sum, value) => sum + value, 0)
-Math.fround(Math.exp(totalLog)) === 0 // true: cumulative chunk decay underflows f32
+Math.fround(Math.exp(totalLog)) === 0 // true: cumulative chunk decay underflows single precision
 Number.isFinite(out[0]) && Math.abs(dAlphaRaw[DELTA_WY_CHUNK - 1] ?? 0) > 1e-3 // true
 ```
 

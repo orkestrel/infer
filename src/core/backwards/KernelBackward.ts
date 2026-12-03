@@ -134,6 +134,7 @@ export class KernelBackward implements BackwardInterface {
 	readonly #rotary: Float64Array
 	readonly #axes: readonly number[]
 	readonly #view: Float32Array
+	readonly #wyScratch: DeltaWYScratch | undefined
 	#plan: TrainPlan | undefined
 	#segment = BACKWARD_SEGMENT
 	#adapters: readonly TrainAdapterSlot[] = []
@@ -158,7 +159,6 @@ export class KernelBackward implements BackwardInterface {
 	#lisaFormat: SectionFormat = 'BF16'
 	#lisaStochastic = false
 	#lisaSeed = 0
-	#wyScratch: DeltaWYScratch | undefined
 	#destroyed = false
 
 	/**
@@ -176,6 +176,9 @@ export class KernelBackward implements BackwardInterface {
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#view = new Float32Array(context.memory.buffer)
+		const { delta } = context.architecture
+		this.#wyScratch =
+			delta === undefined ? undefined : createDeltaWYScratch(delta.head, DELTA_WY_CHUNK, delta.keys)
 	}
 
 	/**
@@ -1647,15 +1650,17 @@ export class KernelBackward implements BackwardInterface {
 				)
 			}
 		}
-		const scratch =
-			this.#wyScratch !== undefined && this.#wyScratch.head >= head && this.#wyScratch.keys >= keys
-				? this.#wyScratch
-				: (this.#wyScratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys))
+		const scratch = this.#wyScratch
+		if (scratch === undefined) {
+			throw new InferError('The architecture has no delta blocks for Compact WY scratch.', {
+				code: 'ARGUMENT',
+			})
+		}
 		const scale = Math.fround(1 / Math.sqrt(head))
 		const outBase = activations + gated + inner
-		for (let cStart = 0; cStart < count; cStart += DELTA_WY_CHUNK) {
-			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
-			const qOff = projBase + cStart * stride
+		for (let chunkStart = 0; chunkStart < count; chunkStart += DELTA_WY_CHUNK) {
+			const chunkLength = Math.min(DELTA_WY_CHUNK, count - chunkStart)
+			const queryOffset = projBase + chunkStart * stride
 			forwardDeltaWY(
 				view,
 				view,
@@ -1664,24 +1669,24 @@ export class KernelBackward implements BackwardInterface {
 				logDecay,
 				carryMatrix,
 				view,
-				cLen,
+				chunkLength,
 				keys,
 				values,
 				head,
 				scale,
 				scratch,
-				qOff,
+				queryOffset,
 				stride,
-				qOff + keys * head,
+				queryOffset + keys * head,
 				stride,
-				qOff + 2 * keys * head,
+				queryOffset + 2 * keys * head,
 				stride,
-				qOff + channels + inner,
+				queryOffset + channels + inner,
 				stride,
-				cStart * values,
+				chunkStart * values,
 				values,
 				0,
-				outBase + 2 * cStart * inner,
+				outBase + 2 * chunkStart * inner,
 				2 * inner,
 				strict,
 			)
@@ -2394,7 +2399,7 @@ export class KernelBackward implements BackwardInterface {
 				strict,
 			)
 
-			// Reverse segment sweep guarantees dKTotal[t0..t1) and dVTotal[t0..t1) are now 100% complete!
+			// Reverse segment sweep completes dKTotal[t0..t1) and dVTotal[t0..t1).
 			const dKSeg = Float32Array.from(dKTotal.subarray(t0 * span, t1 * span))
 			const dVSeg = Float32Array.from(dVTotal.subarray(t0 * span, t1 * span))
 			backwardRotaryRows(
@@ -2594,28 +2599,25 @@ export class KernelBackward implements BackwardInterface {
 
 		const dState = new Float64Array(values * head * head)
 		const dsFuture = new Float64Array((CONVOLUTION_TAPS - 1) * channels)
-		const maxSeg = segments.reduce((best, [start, end]) => Math.max(best, end - start), 0)
-		const chunkNeed = Math.min(DELTA_WY_CHUNK, Math.max(1, maxSeg))
-		const wyScratch =
-			this.#wyScratch !== undefined &&
-			this.#wyScratch.head >= head &&
-			this.#wyScratch.chunk >= chunkNeed &&
-			this.#wyScratch.keys >= keys
-				? this.#wyScratch
-				: (this.#wyScratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys))
-		const useF64 = segments.length > 1
-		const layerSlots = useF64 ? this.#layerSlots(layer) : []
+		const wyScratch = this.#wyScratch
+		if (wyScratch === undefined) {
+			throw new InferError('The architecture has no delta blocks for Compact WY scratch.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const accumulateFloat64 = segments.length > 1
+		const layerSlots = accumulateFloat64 ? this.#layerSlots(layer) : []
 		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.gradients))
 
 		for (let s = segments.length - 1; s >= 0; s -= 1) {
 			const seg = segments[s]
 			const boundary = bounds[s]
 			if (seg === undefined || boundary === undefined) continue
-			if (useF64) {
+			if (accumulateFloat64) {
 				for (const slot of layerSlots) slot.gradients.fill(0)
 			}
 			const [t0, t1] = seg
-			const segLen = t1 - t0
+			const segmentLength = t1 - t0
 			const xSeg = xIn.subarray(t0 * dimension, t1 * dimension)
 
 			// Recompute segment forward from boundary (window, S).
@@ -2625,10 +2627,13 @@ export class KernelBackward implements BackwardInterface {
 				attnNormOverride,
 				activations + residual,
 				activations + normed,
-				segLen,
+				segmentLength,
 				dimension,
 			)
-			const xNormed = view.slice(activations + normed, activations + normed + segLen * dimension)
+			const xNormed = view.slice(
+				activations + normed,
+				activations + normed + segmentLength * dimension,
+			)
 			this.#linearForward(
 				block.projection,
 				0,
@@ -2637,7 +2642,7 @@ export class KernelBackward implements BackwardInterface {
 				normed,
 				projected,
 				stride,
-				segLen,
+				segmentLength,
 				layer,
 				'attn_qkv',
 			)
@@ -2649,7 +2654,7 @@ export class KernelBackward implements BackwardInterface {
 				normed,
 				projected + channels,
 				stride,
-				segLen,
+				segmentLength,
 				layer,
 				'attn_gate',
 			)
@@ -2661,7 +2666,7 @@ export class KernelBackward implements BackwardInterface {
 				normed,
 				projected + channels + inner,
 				stride,
-				segLen,
+				segmentLength,
 				layer,
 				'ssm_beta',
 			)
@@ -2673,16 +2678,16 @@ export class KernelBackward implements BackwardInterface {
 				normed,
 				projected + channels + inner + values,
 				stride,
-				segLen,
+				segmentLength,
 				layer,
 				'ssm_alpha',
 			)
 
-			const preConv = new Float32Array(segLen * channels)
-			const gateRaw = new Float32Array(segLen * inner)
-			const betaRaw = new Float32Array(segLen * values)
-			const alphaRaw = new Float32Array(segLen * values)
-			for (let t = 0; t < segLen; t += 1) {
+			const preConv = new Float32Array(segmentLength * channels)
+			const gateRaw = new Float32Array(segmentLength * inner)
+			const betaRaw = new Float32Array(segmentLength * values)
+			const alphaRaw = new Float32Array(segmentLength * values)
+			for (let t = 0; t < segmentLength; t += 1) {
 				const row = activations + projected + t * stride
 				preConv.set(view.subarray(row, row + channels), t * channels)
 				gateRaw.set(view.subarray(row + channels, row + channels + inner), t * inner)
@@ -2697,8 +2702,8 @@ export class KernelBackward implements BackwardInterface {
 			}
 
 			// Recompute causal conv1d + inline SiLU, recording pre-SiLU convSum and post-SiLU postConv.
-			const convSum = new Float32Array(segLen * channels)
-			const postConv = new Float32Array(segLen * channels)
+			const convSum = new Float32Array(segmentLength * channels)
+			const postConv = new Float32Array(segmentLength * channels)
 			for (let c = 0; c < channels; c += 1) {
 				const wBase = c * CONVOLUTION_TAPS
 				const w0 = convTaps[wBase] ?? 0
@@ -2708,7 +2713,7 @@ export class KernelBackward implements BackwardInterface {
 				let first = boundary.window[c] ?? 0
 				let second = boundary.window[channels + c] ?? 0
 				let third = boundary.window[2 * channels + c] ?? 0
-				for (let t = 0; t < segLen; t += 1) {
+				for (let t = 0; t < segmentLength; t += 1) {
 					const input = preConv[t * channels + c] ?? 0
 					const sum = w0 * first + w1 * second + w2 * third + w3 * input
 					convSum[t * channels + c] = Math.fround(sum)
@@ -2722,10 +2727,10 @@ export class KernelBackward implements BackwardInterface {
 			}
 
 			// Split Q, K, V and apply L2 unit norm to Q and K heads only.
-			const qUnit = new Float32Array(segLen * qkWidth)
-			const kUnit = new Float32Array(segLen * qkWidth)
-			const vVal = new Float32Array(segLen * inner)
-			for (let t = 0; t < segLen; t += 1) {
+			const qUnit = new Float32Array(segmentLength * qkWidth)
+			const kUnit = new Float32Array(segmentLength * qkWidth)
+			const vVal = new Float32Array(segmentLength * inner)
+			for (let t = 0; t < segmentLength; t += 1) {
 				const base = t * channels
 				qUnit.set(postConv.subarray(base, base + qkWidth), t * qkWidth)
 				kUnit.set(postConv.subarray(base + qkWidth, base + 2 * qkWidth), t * qkWidth)
@@ -2735,39 +2740,39 @@ export class KernelBackward implements BackwardInterface {
 			}
 
 			// Recompute beta sigmoid and log-decay g_t <= 0.
-			const betaSig = new Float32Array(segLen * values)
-			const logDecayVal = new Float32Array(segLen * values)
-			for (let t = 0; t < segLen; t += 1) {
+			const betaSig = new Float32Array(segmentLength * values)
+			const logDecayVal = new Float32Array(segmentLength * values)
+			for (let t = 0; t < segmentLength; t += 1) {
 				for (let h = 0; h < values; h += 1) {
-					const idx = t * values + h
-					betaSig[idx] = Math.fround(computeSigmoid(betaRaw[idx] ?? 0, strict))
-					logDecayVal[idx] = Math.fround(
-						computeDeltaLogDecay(alphaRaw[idx] ?? 0, biasVec[h] ?? 0, factorVec[h] ?? 0, strict),
+					const index = t * values + h
+					betaSig[index] = Math.fround(computeSigmoid(betaRaw[index] ?? 0, strict))
+					logDecayVal[index] = Math.fround(
+						computeDeltaLogDecay(alphaRaw[index] ?? 0, biasVec[h] ?? 0, factorVec[h] ?? 0, strict),
 					)
 				}
 			}
 
-			// Recompute DeltaNet readout with C = 64 Difference-Form Compact WY without 65 MiB trajS.
-			const headSq = head * head
-			const stateStep = values * headSq
-			const recurOut = new Float32Array(segLen * inner)
+			// Recompute DeltaNet readout with C = 64 Difference-Form Compact WY.
+			const headSquare = head * head
+			const stateStep = values * headSquare
+			const recurOut = new Float32Array(segmentLength * inner)
 			const recurScale = Math.fround(1 / Math.sqrt(head))
-			const chunkCount = Math.ceil(segLen / DELTA_WY_CHUNK)
+			const chunkCount = Math.ceil(segmentLength / DELTA_WY_CHUNK)
 			const chunkStates = chunkCount > 1 ? new Float64Array(chunkCount * stateStep) : undefined
 			const wyWorkState = boundary.matrix.slice()
-			for (let c = 0; c < chunkCount; c += 1) {
-				if (chunkStates !== undefined) chunkStates.set(wyWorkState, c * stateStep)
-				const cStart = c * DELTA_WY_CHUNK
-				const cLen = Math.min(DELTA_WY_CHUNK, segLen - cStart)
+			for (let chunk = 0; chunk < chunkCount; chunk += 1) {
+				if (chunkStates !== undefined) chunkStates.set(wyWorkState, chunk * stateStep)
+				const chunkStart = chunk * DELTA_WY_CHUNK
+				const chunkLength = Math.min(DELTA_WY_CHUNK, segmentLength - chunkStart)
 				forwardDeltaWY(
-					qUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
-					kUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
-					vVal.subarray(cStart * inner, (cStart + cLen) * inner),
-					betaSig.subarray(cStart * values, (cStart + cLen) * values),
-					logDecayVal.subarray(cStart * values, (cStart + cLen) * values),
+					qUnit.subarray(chunkStart * qkWidth, (chunkStart + chunkLength) * qkWidth),
+					kUnit.subarray(chunkStart * qkWidth, (chunkStart + chunkLength) * qkWidth),
+					vVal.subarray(chunkStart * inner, (chunkStart + chunkLength) * inner),
+					betaSig.subarray(chunkStart * values, (chunkStart + chunkLength) * values),
+					logDecayVal.subarray(chunkStart * values, (chunkStart + chunkLength) * values),
 					wyWorkState,
-					recurOut.subarray(cStart * inner, (cStart + cLen) * inner),
-					cLen,
+					recurOut.subarray(chunkStart * inner, (chunkStart + chunkLength) * inner),
+					chunkLength,
 					keys,
 					values,
 					head,
@@ -2791,9 +2796,9 @@ export class KernelBackward implements BackwardInterface {
 			}
 
 			// Recompute ssm_norm + SwiGLU gated readout + ssm_out + residual xMid.
-			const normedOut = new Float32Array(segLen * inner)
+			const normedOut = new Float32Array(segmentLength * inner)
 			const ssmGain = ssmNormOverride ?? view.slice(block.norm / 4, block.norm / 4 + head)
-			for (let row = 0; row < segLen * values; row += 1) {
+			for (let row = 0; row < segmentLength * values; row += 1) {
 				const base = row * head
 				const scale = computeRowScale(recurOut, base, head, epsilon)
 				for (let lane = 0; lane < head; lane += 1) {
@@ -2802,8 +2807,8 @@ export class KernelBackward implements BackwardInterface {
 					)
 				}
 			}
-			const gatedProd = new Float32Array(segLen * inner)
-			for (let index = 0; index < segLen * inner; index += 1) {
+			const gatedProd = new Float32Array(segmentLength * inner)
+			for (let index = 0; index < segmentLength * inner; index += 1) {
 				const g = gateRaw[index] ?? 0
 				const u = normedOut[index] ?? 0
 				gatedProd[index] = Math.fround((g / (1 + (strict ? exponentiate(-g) : Math.exp(-g)))) * u)
@@ -2817,24 +2822,24 @@ export class KernelBackward implements BackwardInterface {
 				product,
 				normed,
 				dimension,
-				segLen,
+				segmentLength,
 				layer,
 				'ssm_out',
 			)
-			const xMid = new Float32Array(segLen * dimension)
-			for (let index = 0; index < segLen * dimension; index += 1) {
+			const xMid = new Float32Array(segmentLength * dimension)
+			for (let index = 0; index < segmentLength * dimension; index += 1) {
 				xMid[index] = Math.fround((xSeg[index] ?? 0) + (view[activations + normed + index] ?? 0))
 			}
 
 			// Feed-forward backward on segment `[t0, t1)`.
 			const dOutSeg = dResidual.slice(t0 * dimension, t1 * dimension)
-			const dXMid = new Float32Array(segLen * dimension)
-			this.#feedBackward(layer, block, xMid, dOutSeg, dXMid, segLen)
+			const dXMid = new Float32Array(segmentLength * dimension)
+			this.#feedBackward(layer, block, xMid, dOutSeg, dXMid, segmentLength)
 
 			// ssm_out backward: x = gatedProd in product, dy = dXMid in normed, dx -> gated.
 			view.set(gatedProd, activations + product)
 			view.set(dXMid, activations + normed)
-			view.fill(0, activations + gated, activations + gated + segLen * inner)
+			view.fill(0, activations + gated, activations + gated + segmentLength * inner)
 			this.#linearBackward(
 				[block.output],
 				0,
@@ -2845,19 +2850,30 @@ export class KernelBackward implements BackwardInterface {
 				normed,
 				dimension,
 				gated,
-				segLen,
+				segmentLength,
 				layer,
 				'ssm_out',
 			)
-			const dGatedProd = view.slice(activations + gated, activations + gated + segLen * inner)
+			const dGatedProd = view.slice(
+				activations + gated,
+				activations + gated + segmentLength * inner,
+			)
 
 			// SwiGLU gated readout backward.
-			const dGateRaw = new Float32Array(segLen * inner)
-			const dNormedOut = new Float32Array(segLen * inner)
-			backwardSwiGLU(gateRaw, normedOut, dGatedProd, dGateRaw, dNormedOut, segLen * inner, strict)
+			const dGateRaw = new Float32Array(segmentLength * inner)
+			const dNormedOut = new Float32Array(segmentLength * inner)
+			backwardSwiGLU(
+				gateRaw,
+				normedOut,
+				dGatedProd,
+				dGateRaw,
+				dNormedOut,
+				segmentLength * inner,
+				strict,
+			)
 
 			// ssm_norm per-head RMSNorm backward.
-			const dRecurOut = new Float32Array(segLen * inner)
+			const dRecurOut = new Float32Array(segmentLength * inner)
 			backwardNormRows(
 				recurOut,
 				0,
@@ -2868,39 +2884,39 @@ export class KernelBackward implements BackwardInterface {
 				dRecurOut,
 				0,
 				ssmNormSlot?.slot.gradients,
-				segLen * values,
+				segmentLength * values,
 				head,
 				epsilon,
 			)
 
 			// Exact reverse-chunk Difference-Form Compact WY DeltaNet recurrence backward.
-			const dQUnit = new Float32Array(segLen * qkWidth)
-			const dKUnit = new Float32Array(segLen * qkWidth)
-			const dVVal = new Float32Array(segLen * inner)
-			const dBetaSig = new Float32Array(segLen * values)
-			const dLogDecayVal = new Float32Array(segLen * values)
-			for (let c = chunkCount - 1; c >= 0; c -= 1) {
-				const cStart = c * DELTA_WY_CHUNK
-				const cLen = Math.min(DELTA_WY_CHUNK, segLen - cStart)
+			const dQUnit = new Float32Array(segmentLength * qkWidth)
+			const dKUnit = new Float32Array(segmentLength * qkWidth)
+			const dVVal = new Float32Array(segmentLength * inner)
+			const dBetaSig = new Float32Array(segmentLength * values)
+			const dLogDecayVal = new Float32Array(segmentLength * values)
+			for (let chunk = chunkCount - 1; chunk >= 0; chunk -= 1) {
+				const chunkStart = chunk * DELTA_WY_CHUNK
+				const chunkLength = Math.min(DELTA_WY_CHUNK, segmentLength - chunkStart)
 				const entryState =
 					chunkStates === undefined
 						? boundary.matrix
-						: chunkStates.subarray(c * stateStep, (c + 1) * stateStep)
+						: chunkStates.subarray(chunk * stateStep, (chunk + 1) * stateStep)
 				backwardDeltaWY(
-					qUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
-					kUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
-					vVal.subarray(cStart * inner, (cStart + cLen) * inner),
-					betaSig.subarray(cStart * values, (cStart + cLen) * values),
-					logDecayVal.subarray(cStart * values, (cStart + cLen) * values),
+					qUnit.subarray(chunkStart * qkWidth, (chunkStart + chunkLength) * qkWidth),
+					kUnit.subarray(chunkStart * qkWidth, (chunkStart + chunkLength) * qkWidth),
+					vVal.subarray(chunkStart * inner, (chunkStart + chunkLength) * inner),
+					betaSig.subarray(chunkStart * values, (chunkStart + chunkLength) * values),
+					logDecayVal.subarray(chunkStart * values, (chunkStart + chunkLength) * values),
 					entryState,
-					dRecurOut.subarray(cStart * inner, (cStart + cLen) * inner),
+					dRecurOut.subarray(chunkStart * inner, (chunkStart + chunkLength) * inner),
 					dState,
-					dQUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
-					dKUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
-					dVVal.subarray(cStart * inner, (cStart + cLen) * inner),
-					dBetaSig.subarray(cStart * values, (cStart + cLen) * values),
-					dLogDecayVal.subarray(cStart * values, (cStart + cLen) * values),
-					cLen,
+					dQUnit.subarray(chunkStart * qkWidth, (chunkStart + chunkLength) * qkWidth),
+					dKUnit.subarray(chunkStart * qkWidth, (chunkStart + chunkLength) * qkWidth),
+					dVVal.subarray(chunkStart * inner, (chunkStart + chunkLength) * inner),
+					dBetaSig.subarray(chunkStart * values, (chunkStart + chunkLength) * values),
+					dLogDecayVal.subarray(chunkStart * values, (chunkStart + chunkLength) * values),
+					chunkLength,
 					keys,
 					values,
 					head,
@@ -2911,8 +2927,8 @@ export class KernelBackward implements BackwardInterface {
 			}
 
 			// Decay and beta gate backward.
-			const dBetaRaw = new Float32Array(segLen * values)
-			const dAlphaRaw = new Float32Array(segLen * values)
+			const dBetaRaw = new Float32Array(segmentLength * values)
+			const dAlphaRaw = new Float32Array(segmentLength * values)
 			backwardDeltaLogDecay(
 				alphaRaw,
 				betaSig,
@@ -2924,13 +2940,13 @@ export class KernelBackward implements BackwardInterface {
 				dAlphaRaw,
 				biasSlot?.slot.gradients,
 				factorSlot?.slot.gradients,
-				segLen,
+				segmentLength,
 				values,
 				strict,
 			)
 
 			// Per-head L2 unit norm backward for Q and K; V passes through unchanged.
-			const dPostConv = new Float32Array(segLen * channels)
+			const dPostConv = new Float32Array(segmentLength * channels)
 			backwardUnitRows(
 				postConv,
 				0,
@@ -2947,7 +2963,7 @@ export class KernelBackward implements BackwardInterface {
 				keys,
 				head,
 				epsilon,
-				segLen,
+				segmentLength,
 			)
 			backwardUnitRows(
 				postConv,
@@ -2965,14 +2981,14 @@ export class KernelBackward implements BackwardInterface {
 				keys,
 				head,
 				epsilon,
-				segLen,
+				segmentLength,
 			)
-			for (let t = 0; t < segLen; t += 1) {
+			for (let t = 0; t < segmentLength; t += 1) {
 				dPostConv.set(dVVal.subarray(t * inner, (t + 1) * inner), t * channels + 2 * qkWidth)
 			}
 
 			// Causal 4-tap depthwise conv1d + inline SiLU backward with 3-row dsFuture carry.
-			const dPreConv = new Float32Array(segLen * channels)
+			const dPreConv = new Float32Array(segmentLength * channels)
 			backwardConvolveRows(
 				preConv,
 				convSum,
@@ -2982,21 +2998,21 @@ export class KernelBackward implements BackwardInterface {
 				dsFuture,
 				dPreConv,
 				convSlot?.slot.gradients,
-				segLen,
+				segmentLength,
 				channels,
 				strict,
 			)
 
 			// Fused delta projection backward into dNormed.
 			view.set(xNormed, activations + normed)
-			for (let t = 0; t < segLen; t += 1) {
+			for (let t = 0; t < segmentLength; t += 1) {
 				const dst = activations + projected + t * stride
 				view.set(dPreConv.subarray(t * channels, (t + 1) * channels), dst)
 				view.set(dGateRaw.subarray(t * inner, (t + 1) * inner), dst + channels)
 				view.set(dBetaRaw.subarray(t * values, (t + 1) * values), dst + channels + inner)
 				view.set(dAlphaRaw.subarray(t * values, (t + 1) * values), dst + channels + inner + values)
 			}
-			view.fill(0, activations + residual, activations + residual + segLen * dimension)
+			view.fill(0, activations + residual, activations + residual + segmentLength * dimension)
 			this.#linearBackward(
 				block.projection,
 				0,
@@ -3007,7 +3023,7 @@ export class KernelBackward implements BackwardInterface {
 				projected,
 				stride,
 				residual,
-				segLen,
+				segmentLength,
 				layer,
 				'attn_qkv',
 			)
@@ -3021,7 +3037,7 @@ export class KernelBackward implements BackwardInterface {
 				projected + channels,
 				stride,
 				residual,
-				segLen,
+				segmentLength,
 				layer,
 				'attn_gate',
 			)
@@ -3035,7 +3051,7 @@ export class KernelBackward implements BackwardInterface {
 				projected + channels + inner,
 				stride,
 				residual,
-				segLen,
+				segmentLength,
 				layer,
 				'ssm_beta',
 			)
@@ -3049,15 +3065,15 @@ export class KernelBackward implements BackwardInterface {
 				projected + channels + inner + values,
 				stride,
 				residual,
-				segLen,
+				segmentLength,
 				layer,
 				'ssm_alpha',
 			)
 			const dNormed = view.slice(
 				activations + residual,
-				activations + residual + segLen * dimension,
+				activations + residual + segmentLength * dimension,
 			)
-			const dXFromDelta = new Float32Array(segLen * dimension)
+			const dXFromDelta = new Float32Array(segmentLength * dimension)
 			backwardNormRows(
 				xSeg,
 				0,
@@ -3068,20 +3084,20 @@ export class KernelBackward implements BackwardInterface {
 				dXFromDelta,
 				0,
 				attnNormSlot?.slot.gradients,
-				segLen,
+				segmentLength,
 				dimension,
 				epsilon,
 			)
-			for (let index = 0; index < segLen * dimension; index += 1) {
+			for (let index = 0; index < segmentLength * dimension; index += 1) {
 				dResidual[t0 * dimension + index] = Math.fround(
 					(dXMid[index] ?? 0) + (dXFromDelta[index] ?? 0),
 				)
 			}
-			if (useF64) {
+			if (accumulateFloat64) {
 				this.#mergeLayerTotals(layerSlots, slotTotals)
 			}
 		}
-		if (useF64) {
+		if (accumulateFloat64) {
 			this.#flushLayerTotals(layerSlots, slotTotals)
 		}
 	}
