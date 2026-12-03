@@ -273,7 +273,7 @@ describe('KernelBackward', () => {
 		expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-2)
 	})
 
-	it('produces bit-exact 10-step weights across 5-step snapshot, restore, and 5-step resume in adapter and LISA section modes', async () => {
+	it('produces bit-exact 10-step weights and exports across 5-step snapshot, restore, and 5-step resume in adapter, LISA, and stochastic LISA section modes', async () => {
 		const base = buildTinyBase()
 		const plans = [
 			{ mode: 'adapter' as const, segment: 4, adapter: { rank: 4, alpha: 8, seed: 37 } },
@@ -281,6 +281,18 @@ describe('KernelBackward', () => {
 				mode: 'section' as const,
 				segment: 4,
 				section: { blocks: 1, interval: 3, norms: true, format: 'BF16' as const },
+			},
+			{
+				mode: 'section' as const,
+				segment: 4,
+				section: {
+					blocks: 1,
+					interval: 3,
+					norms: true,
+					format: 'BF16' as const,
+					stochastic: true,
+					seed: 41,
+				},
 			},
 		] as const
 		for (const plan of plans) {
@@ -305,7 +317,132 @@ describe('KernelBackward', () => {
 			const expected = await continuous.backward.snapshot()
 			const actual = await fresh.backward.snapshot()
 			expect(matchesParameterSnapshots(actual, expected)).toBe(true)
+			const exported = await fresh.backward.export()
+			expect(exported.digest).toBe((await continuous.backward.export()).digest)
 		}
+	})
+
+	it('keeps LISA overlays bit-identical to the default when stochastic is false and draws them deterministically by seed when true', async () => {
+		const base = buildTinyBase()
+		const section = { blocks: 1, interval: 1, norms: true, format: 'BF16' } as const
+		const nearest = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section,
+		})
+		const explicit = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { ...section, stochastic: false, seed: 9 },
+		})
+		const first = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { ...section, stochastic: true, seed: 9 },
+		})
+		const again = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { ...section, stochastic: true, seed: 9 },
+		})
+		const other = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { ...section, stochastic: true, seed: 10 },
+		})
+		const runs = [nearest, explicit, first, again, other]
+		onTestFinished(async () => {
+			for (const run of runs) {
+				await run.backward.destroy()
+				await run.options.executor.destroy()
+			}
+		})
+		await runBackwardSteps(nearest.backward, LLAMA_SPAN, 1, 6, 1e-2)
+		await runBackwardSteps(explicit.backward, LLAMA_SPAN, 1, 6, 1e-2)
+		await runBackwardSteps(first.backward, LLAMA_SPAN, 1, 6, 1e-2)
+		await runBackwardSteps(again.backward, LLAMA_SPAN, 1, 6, 1e-2)
+		await runBackwardSteps(other.backward, LLAMA_SPAN, 1, 6, 1e-2)
+		const nearestSnap = await nearest.backward.snapshot()
+		const explicitSnap = await explicit.backward.snapshot()
+		const firstSnap = await first.backward.snapshot()
+		const againSnap = await again.backward.snapshot()
+		const otherSnap = await other.backward.snapshot()
+		expect(nearestSnap.some((state) => state.first.length === 0)).toBe(true)
+		expect(matchesParameterSnapshots(explicitSnap, nearestSnap)).toBe(true)
+		expect(matchesParameterSnapshots(againSnap, firstSnap)).toBe(true)
+		expect(matchesParameterSnapshots(firstSnap, nearestSnap)).toBe(false)
+		expect(matchesParameterSnapshots(otherSnap, firstSnap)).toBe(false)
+		expect((await explicit.backward.export()).digest).toBe((await nearest.backward.export()).digest)
+		expect((await again.backward.export()).digest).toBe((await first.backward.export()).digest)
+		expect((await other.backward.export()).digest).not.toBe((await first.backward.export()).digest)
+	})
+
+	it('produces bit-exact 10-step weights and exports across 5-step snapshot, restore, and 5-step resume in Q8_0 stochastic LISA mode and snapshots section getters once', async () => {
+		const hybridBase = buildTinyHybridBase(13, undefined, [], 'Q8_0')
+		const q80Plan = {
+			mode: 'section' as const,
+			segment: 4,
+			section: {
+				blocks: 1,
+				interval: 2,
+				norms: true,
+				format: 'Q8_0' as const,
+				targets: ['ssm_out', 'attn_output', 'ffn_down'] as const,
+				stochastic: true,
+				seed: 41,
+			},
+		}
+		const continuous = await createConfiguredBackward(hybridBase, TINY_HYBRID_LIMIT, q80Plan)
+		const resumed = await createConfiguredBackward(hybridBase, TINY_HYBRID_LIMIT, q80Plan)
+		const fresh = await createConfiguredBackward(hybridBase, TINY_HYBRID_LIMIT, q80Plan)
+		onTestFinished(async () => {
+			await continuous.backward.destroy()
+			await continuous.options.executor.destroy()
+			await resumed.backward.destroy()
+			await resumed.options.executor.destroy()
+			await fresh.backward.destroy()
+			await fresh.options.executor.destroy()
+		})
+		await runBackwardSteps(continuous.backward, HYBRID_SECTION_SPAN, 1, 10, 1e-2)
+		await runBackwardSteps(resumed.backward, HYBRID_SECTION_SPAN, 1, 5, 1e-2)
+		await fresh.backward.restore(await resumed.backward.snapshot())
+		await runBackwardSteps(fresh.backward, HYBRID_SECTION_SPAN, 6, 5, 1e-2)
+		expect(
+			matchesParameterSnapshots(
+				await fresh.backward.snapshot(),
+				await continuous.backward.snapshot(),
+			),
+		).toBe(true)
+		expect((await fresh.backward.export()).digest).toBe((await continuous.backward.export()).digest)
+
+		const reads: string[] = []
+		const onceSection = Object.defineProperties(
+			{ blocks: 1, interval: 2, norms: true, format: 'BF16' as const },
+			{
+				stochastic: {
+					enumerable: true,
+					get(): boolean {
+						reads.push('stochastic')
+						return true
+					},
+				},
+				seed: {
+					enumerable: true,
+					get(): number {
+						reads.push('seed')
+						return reads.filter((key) => key === 'seed').length === 1 ? 11 : 99
+					},
+				},
+			},
+		)
+		const getterOpts = await createBackboneOptions(buildTinyBase(), 16)
+		const getterBackward = createKernelBackward(getterOpts)
+		onTestFinished(async () => {
+			await getterBackward.destroy()
+			await getterOpts.executor.destroy()
+		})
+		await getterBackward.configure({ mode: 'section', segment: 4, section: onceSection })
+		expect(reads).toStrictEqual(['stochastic', 'seed'])
 	})
 
 	it('exports a valid Adapter whose KernelForward score matches the backward training loss', async () => {

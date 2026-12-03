@@ -1,4 +1,4 @@
-import type { OptimizerStep, TrainPlan } from '@src/core'
+import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { buildAdamWPasses, createKernelBackward, PASS_SOURCES, stepAdamW } from '@src/core'
 import {
@@ -16,6 +16,7 @@ import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	createBackboneOptions,
+	runBackwardSteps,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
 import {
@@ -235,9 +236,37 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		expect(hybridParity.maxLossDiff).toBeLessThanOrEqual(1e-4)
 		expect(hybridParity.minCosine).toBeGreaterThanOrEqual(0.9999)
 		expect(hybridParity.gpuLosses[19] ?? 99).toBeLessThan(hybridParity.gpuLosses[0] ?? 0)
+
+		// 3. Qwen35 hybrid stochastic LISA parity (BF16 and Q8_0 across CPU vs WebGPU)
+		for (const format of ['BF16', 'Q8_0'] as const) {
+			const stochasticPlan: TrainPlan = {
+				mode: 'section',
+				segment: 3,
+				section: {
+					layers: [0, 1, 2, 3],
+					blocks: 1,
+					interval: 2,
+					norms: true,
+					format,
+					targets: ['ssm_out', 'attn_output', 'ffn_down'],
+					stochastic: true,
+					seed: 41,
+				},
+			}
+			const stochasticParity = await runBackwardParity(
+				buildTinyHybridBase(13, 264, [], 'F32'),
+				TINY_HYBRID_LIMIT,
+				stochasticPlan,
+				example,
+				6,
+				2e-4,
+			)
+			expect(stochasticParity.maxLossDiff).toBeLessThanOrEqual(1e-4)
+			expect(stochasticParity.minCosine).toBeGreaterThanOrEqual(0.9999)
+		}
 	})
 
-	it('resumes bit-exact across 5 + snapshot + restore + 5 steps in both adapter and LISA section modes and exports valid digests', async () => {
+	it('resumes bit-exact across 5 + snapshot + restore + 5 steps in adapter, LISA, and stochastic LISA section modes and exports valid digests', async () => {
 		const example = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1), prompt: 2 }
 		const plans: readonly TrainPlan[] = [
 			{
@@ -255,6 +284,20 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					norms: true,
 					format: 'BF16',
 					targets: ['attn_output', 'ffn_down'],
+				},
+			},
+			{
+				mode: 'section',
+				segment: 4,
+				section: {
+					layers: [0, 1, 2],
+					blocks: 1,
+					interval: 3,
+					norms: true,
+					format: 'BF16',
+					targets: ['attn_output', 'ffn_down'],
+					stochastic: true,
+					seed: 41,
 				},
 			},
 		]
@@ -317,6 +360,100 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			const expB = await resumed.export()
 			expect(expA.digest).toBe(expB.digest)
 		}
+
+		// Q8_0 stochastic LISA 5+5 resume on hybrid base (ffn_down columns = 32 -> Q8_0 blocks)
+		const q80Plan: TrainPlan = {
+			mode: 'section',
+			segment: 3,
+			section: {
+				layers: [0, 1, 2, 3],
+				blocks: 1,
+				interval: 2,
+				norms: true,
+				format: 'Q8_0',
+				targets: ['ssm_out', 'attn_output', 'ffn_down'],
+				stochastic: true,
+				seed: 41,
+			},
+		}
+		const optsQ8A = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		await optsQ8A.executor.destroy()
+		const optsQ8B = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		await optsQ8B.executor.destroy()
+		const contQ8 = await createGraphicsBackward({
+			context: optsQ8A.context,
+			weights: optsQ8A.weights,
+		})
+		const resQ8 = await createGraphicsBackward({
+			context: optsQ8B.context,
+			weights: optsQ8B.weights,
+		})
+		onTestFinished(async () => {
+			await contQ8.destroy()
+			await resQ8.destroy()
+		})
+		await contQ8.configure(q80Plan)
+		await resQ8.configure(q80Plan)
+		await runBackwardSteps(contQ8, example, 1, 5, 1e-2)
+		await resQ8.restore(await contQ8.snapshot())
+		await runBackwardSteps(contQ8, example, 6, 5, 1e-2)
+		await runBackwardSteps(resQ8, example, 6, 5, 1e-2)
+		expect(snapshotsMatchBits(await contQ8.snapshot(), await resQ8.snapshot())).toBe(true)
+		expect((await contQ8.export()).digest).toBe((await resQ8.export()).digest)
+	})
+
+	it('keeps LISA overlays bit-identical to the default when stochastic is false and draws them deterministically by seed when true', async () => {
+		const example = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1), prompt: 2 }
+		const section = {
+			layers: [0, 1, 2],
+			blocks: 1,
+			interval: 1,
+			norms: true,
+			format: 'BF16',
+			targets: ['attn_output', 'ffn_down'],
+		} as const
+		const plans: readonly TrainPlan[] = [
+			{ mode: 'section', segment: 4, section },
+			{ mode: 'section', segment: 4, section: { ...section, stochastic: false, seed: 9 } },
+			{ mode: 'section', segment: 4, section: { ...section, stochastic: true, seed: 9 } },
+			{ mode: 'section', segment: 4, section: { ...section, stochastic: true, seed: 9 } },
+			{ mode: 'section', segment: 4, section: { ...section, stochastic: true, seed: 10 } },
+		]
+		const runs: Array<{ readonly snapshot: readonly ParameterState[]; readonly digest: string }> =
+			[]
+		for (const plan of plans) {
+			const options = await createBackboneOptions(buildTinyBase(), 16)
+			await options.executor.destroy()
+			const backward = await createGraphicsBackward({
+				context: options.context,
+				weights: options.weights,
+			})
+			onTestFinished(() => backward.destroy())
+			await backward.configure(plan)
+			await runBackwardSteps(backward, example, 1, 6, 1e-2)
+			const snapshot = await backward.snapshot()
+			const exported = await backward.export()
+			runs.push({ snapshot, digest: exported.digest })
+		}
+		const nearest = requireValue(runs[0], 'the round-to-nearest run')
+		const explicit = requireValue(runs[1], 'the explicit stochastic: false run')
+		const first = requireValue(runs[2], 'the first seed 9 run')
+		const again = requireValue(runs[3], 'the second seed 9 run')
+		const other = requireValue(runs[4], 'the seed 10 run')
+		expect(nearest.snapshot.some((state) => state.first.length === 0)).toBe(true)
+		expect(snapshotsMatchBits(explicit.snapshot, nearest.snapshot)).toBe(true)
+		expect(explicit.digest).toBe(nearest.digest)
+		expect(snapshotsMatchBits(again.snapshot, first.snapshot)).toBe(true)
+		expect(again.digest).toBe(first.digest)
+		expect(snapshotsMatchBits(first.snapshot, nearest.snapshot)).toBe(false)
+		expect(snapshotsMatchBits(other.snapshot, first.snapshot)).toBe(false)
+		expect(other.digest).not.toBe(first.digest)
 	})
 
 	it('reads back strictly 12 scalar bytes during step() and rejects ABORT, unconfigured ARGUMENT, and post-destroy DESTROYED', async () => {

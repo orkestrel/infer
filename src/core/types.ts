@@ -5377,6 +5377,33 @@ export interface TrainSectionPlan {
 	readonly norms?: boolean
 	/** Holds the compact storage format used for inactive rotated block overlays. */
 	readonly format?: SectionFormat
+	/**
+	 * If `true`, rounds rotated block overlays stochastically with a counter-seeded dither; if
+	 * `false`, rounds them to nearest. Default: `false`.
+	 */
+	readonly stochastic?: boolean
+	/** Holds the base seed of the stochastic overlay dither, an integer from 0 to `SEED_LIMIT`. Default: `0`. */
+	readonly seed?: number
+}
+
+/**
+ * Configures one counter-seeded stochastic rounding pass of `encodeCompactTensor`: the base seed,
+ * the optimizer step, the tensor ordinal, and the element offset the first value takes.
+ *
+ * @example
+ * ```ts
+ * const dither: CompactDither = { seed: 7, step: 10, tensor: 3 }
+ * ```
+ */
+export interface CompactDither {
+	/** Holds the base seed mixed into every element's dither. */
+	readonly seed: number
+	/** Holds the optimizer step the encode runs at. */
+	readonly step: number
+	/** Holds the ordinal that tells one tensor's dither stream from another's. */
+	readonly tensor: number
+	/** Holds the element index the first value takes in the dither stream. Default: `0`. */
+	readonly offset?: number
 }
 
 /**

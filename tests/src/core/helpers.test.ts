@@ -480,6 +480,15 @@ import {
 	planPasses,
 	readAdapter,
 	resolvePassShader,
+	checkTrainPlan,
+	computeDither,
+	computeSectionOrdinal,
+	decodeCompactTensor,
+	DITHER_SNAP,
+	encodeCompactTensor,
+	mixHash,
+	SECTION_TARGETS,
+	SEED_LIMIT,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -639,6 +648,8 @@ import {
 	buildStoredZlib,
 	countSequence,
 	PASS_LIMITS,
+	computeReferenceDither,
+	computeReferenceHash,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -11988,5 +11999,393 @@ describe('planPasses with adapter', () => {
 				adapter: largeAdapter,
 			}),
 		).toThrow(expect.objectContaining({ code: 'DEVICE' }))
+	})
+})
+
+describe('mixHash', () => {
+	it('matches the BigInt fmix32 reference over edge and spread inputs', () => {
+		const inputs = [0, 1, -1, 2 ** 31 - 1, -(2 ** 31), 0xffff_ffff, 0x9e37_79b9, 123_456_789]
+		expect(inputs.map((value) => mixHash(value))).toStrictEqual(
+			inputs.map((value) => computeReferenceHash(value)),
+		)
+		expect(mixHash(0)).toBe(0)
+	})
+
+	it('reads only the low 32 bits of its input', () => {
+		expect(mixHash(1 + 2 ** 32)).toBe(mixHash(1))
+		expect(mixHash(-1)).toBe(mixHash(0xffff_ffff))
+	})
+})
+
+describe('computeDither', () => {
+	it('matches the BigInt reference and stays within unsigned 32 bits', () => {
+		const cases = [
+			[0, 0, 0, 0],
+			[7, 10, 3, 0],
+			[7, 10, 3, 65_535],
+			[SEED_LIMIT, 1, 255, 1_000_000],
+			[1, -1, -2, 3],
+		] as const
+		for (const [seed, step, tensor, index] of cases) {
+			const word = computeDither(seed, step, tensor, index)
+			expect(word).toBe(computeReferenceDither(seed, step, tensor, index))
+			expect(Number.isInteger(word) && word >= 0 && word <= 0xffff_ffff).toBe(true)
+		}
+	})
+
+	it('changes the word when any one of seed, step, tensor, or index changes', () => {
+		const word = computeDither(7, 10, 3, 5)
+		expect(
+			[
+				computeDither(8, 10, 3, 5),
+				computeDither(7, 11, 3, 5),
+				computeDither(7, 10, 4, 5),
+				computeDither(7, 10, 3, 6),
+			].every((other) => other !== word),
+		).toBe(true)
+	})
+
+	it('spreads the low 16 bits evenly over consecutive indices', () => {
+		const count = 65_536
+		const mean =
+			Array.from(
+				{ length: count },
+				(_, index) => (computeDither(3, 4, 5, index) & 0xffff) / 65_536,
+			).reduce((sum, value) => sum + value, 0) / count
+		expect(Math.abs(mean - 0.5)).toBeLessThanOrEqual(0.005)
+	})
+})
+
+describe('computeSectionOrdinal', () => {
+	it('assigns every layer and target pair a distinct ordinal covering 0 to layers × targets − 1', () => {
+		const ordinals = [0, 1, 2, 3].flatMap((layer) =>
+			SECTION_TARGETS.map((target) => computeSectionOrdinal(layer, target)),
+		)
+		expect(new Set(ordinals).size).toBe(4 * SECTION_TARGETS.length)
+		expect(Math.min(...ordinals)).toBe(0)
+		expect(Math.max(...ordinals)).toBe(4 * SECTION_TARGETS.length - 1)
+	})
+
+	it('places the first target of a layer right after the last target of the layer before', () => {
+		const first = requireValue(SECTION_TARGETS[0], 'the first section target')
+		const last = requireValue(SECTION_TARGETS.at(-1), 'the last section target')
+		expect(computeSectionOrdinal(3, first)).toBe(computeSectionOrdinal(2, last) + 1)
+	})
+})
+
+describe('encodeCompactTensor', () => {
+	it('keeps the round-to-nearest-even BF16 encoding when no dither is given', () => {
+		const values = Float32Array.of(1, 1 + 2 ** -8, 1 + 3 * 2 ** -8, -2.5, 0, -0)
+		expect(encodeCompactTensor(values, 1, values.length, 'BF16').halves).toStrictEqual(
+			Uint16Array.of(0x3f80, 0x3f80, 0x3f82, 0xc020, 0x0000, 0x8000),
+		)
+	})
+
+	it('rounds BF16 stochastically without bias and within a quarter ulp squared of variance where round to nearest stalls', () => {
+		const count = 4096
+		const ulp = 2 ** -7
+		const value = Math.fround(1 + 2 ** -9)
+		const values = new Float32Array(count).fill(value)
+		const dithered = decodeCompactTensor(
+			encodeCompactTensor(values, 1, count, 'BF16', { seed: 7, step: 1, tensor: 0 }),
+		)
+		const nearest = decodeCompactTensor(encodeCompactTensor(values, 1, count, 'BF16'))
+		const mean = dithered.reduce((sum, item) => sum + item, 0) / count
+		const variance = dithered.reduce((sum, item) => sum + (item - mean) ** 2, 0) / count
+		const bound = (4 * ulp * Math.sqrt(0.25 * 0.75)) / Math.sqrt(count)
+		expect(dithered.every((item) => item === 1 || item === 1 + ulp)).toBe(true)
+		expect(Math.abs(mean - value)).toBeLessThanOrEqual(bound)
+		expect(variance).toBeLessThanOrEqual(ulp ** 2 / 4)
+		expect(nearest.every((item) => item === 1)).toBe(true)
+		expect(Math.abs((nearest[0] ?? 0) - value)).toBeGreaterThan(bound)
+	})
+
+	it('accumulates sub-ulp BF16 increments under dither where round to nearest stalls at 1', () => {
+		const count = 1024
+		const steps = Array.from({ length: 100 }, (_, index) => index + 1)
+		const start: Float32Array = new Float32Array(count).fill(1)
+		const dithered = steps.reduce(
+			(state, step) =>
+				decodeCompactTensor(
+					encodeCompactTensor(
+						Float32Array.from(state, (item) => item + 5e-5),
+						1,
+						count,
+						'BF16',
+						{ seed: 3, step, tensor: 0 },
+					),
+				),
+			start,
+		)
+		const nearest = steps.reduce(
+			(state) =>
+				decodeCompactTensor(
+					encodeCompactTensor(
+						Float32Array.from(state, (item) => item + 5e-5),
+						1,
+						count,
+						'BF16',
+					),
+				),
+			start,
+		)
+		const mean = dithered.reduce((sum, item) => sum + item, 0) / count
+		expect(Math.abs(mean - 1.005)).toBeLessThanOrEqual(0.002)
+		expect(nearest.every((item) => item === 1)).toBe(true)
+	})
+
+	it('keeps every exactly representable BF16 value, ±0, Infinity, and NaN across seeds and steps', () => {
+		const halves = Uint16Array.of(
+			0x0000,
+			0x8000,
+			0x3f80,
+			0xbf81,
+			0x7f7f,
+			0xff7f,
+			0x0001,
+			0x7f80,
+			0xff80,
+			0x7fc0,
+			0x4049,
+		)
+		const values = decodeCompactTensor({ format: 'BF16', rows: 1, columns: halves.length, halves })
+		for (const [seed, step] of [
+			[0, 1],
+			[7, 10],
+			[SEED_LIMIT, 99],
+		] as const) {
+			expect(
+				encodeCompactTensor(values, 1, values.length, 'BF16', { seed, step, tensor: 5 }).halves,
+			).toStrictEqual(halves)
+		}
+	})
+
+	it('clamps finite values past the largest finite BF16 instead of carrying into Infinity', () => {
+		const values = new Float32Array(
+			Uint32Array.of(0x7f7f_ffff, 0xff7f_ffff, 0x7f7f_8000, 0x7f7f_0001).buffer,
+		)
+		const largest = requireValue(
+			decodeCompactTensor({
+				format: 'BF16',
+				rows: 1,
+				columns: 1,
+				halves: Uint16Array.of(0x7f7f),
+			})[0],
+			'the largest finite BF16',
+		)
+		for (const [seed, step] of [
+			[0, 1],
+			[7, 10],
+			[SEED_LIMIT, 99],
+		] as const) {
+			expect(
+				decodeCompactTensor(
+					encodeCompactTensor(values, 1, values.length, 'BF16', { seed, step, tensor: 1 }),
+				),
+			).toStrictEqual(Float32Array.of(largest, -largest, largest, largest))
+		}
+		expect(decodeCompactTensor(encodeCompactTensor(values, 1, values.length, 'BF16'))[0]).toBe(
+			Number.POSITIVE_INFINITY,
+		)
+	})
+
+	it('rounds Q8_0 lanes stochastically without bias and keeps each block peak where round to nearest puts it', () => {
+		const rows = 128
+		const columns = 32
+		const values = Float32Array.from({ length: rows * columns }, (_, index) =>
+			index % columns === 0 ? 1 : 0.3,
+		)
+		const value = Math.fround(0.3)
+		const dithered = decodeCompactTensor(
+			encodeCompactTensor(values, rows, columns, 'Q8_0', { seed: 5, step: 2, tensor: 1 }),
+		)
+		const nearest = decodeCompactTensor(encodeCompactTensor(values, rows, columns, 'Q8_0'))
+		const scale = (dithered[0] ?? 0) / 127
+		const lanes = dithered.filter((_, index) => index % columns !== 0)
+		const nearestLanes = nearest.filter((_, index) => index % columns !== 0)
+		const bound = (4 * scale * 0.5) / Math.sqrt(lanes.length)
+		const mean = lanes.reduce((sum, item) => sum + item, 0) / lanes.length
+		const nearestMean = nearestLanes.reduce((sum, item) => sum + item, 0) / nearestLanes.length
+		expect(Math.abs(mean - value)).toBeLessThanOrEqual(bound)
+		expect(Math.abs(nearestMean - value)).toBeGreaterThan(bound)
+		expect(
+			dithered.filter((_, index) => index % columns === 0).every((item) => item === nearest[0]),
+		).toBe(true)
+	})
+
+	it('reproduces Q8_0 bytes when re-encoding a decoded tensor under any dither', () => {
+		const values = Float32Array.from({ length: 256 }, (_, index) =>
+			index < 32 ? 0 : Math.sin(index * 0.37),
+		)
+		const compact = encodeCompactTensor(values, 8, 32, 'Q8_0')
+		const decoded = decodeCompactTensor(compact)
+		expect(DITHER_SNAP).toBe(2 ** -12)
+		for (const [seed, step] of [
+			[0, 1],
+			[7, 10],
+			[SEED_LIMIT, 99],
+		] as const) {
+			expect(
+				encodeCompactTensor(decoded, 8, 32, 'Q8_0', { seed, step, tensor: 2 }).bytes,
+			).toStrictEqual(compact.bytes)
+		}
+	})
+
+	it('reads the dither stream from the offset so a slice encodes like the matching span of the whole', () => {
+		const values = Float32Array.from({ length: 64 }, (_, index) => 1 + index * 1e-3 + 1e-5)
+		const dither = { seed: 4, step: 3, tensor: 7 }
+		const whole = encodeCompactTensor(values, 1, 64, 'BF16', dither)
+		const part = encodeCompactTensor(values.subarray(16), 1, 48, 'BF16', { ...dither, offset: 16 })
+		expect(part.halves).toStrictEqual(whole.halves?.slice(16))
+		const block = encodeCompactTensor(values, 1, 64, 'Q8_0', dither)
+		const tail = encodeCompactTensor(values.subarray(32), 1, 32, 'Q8_0', { ...dither, offset: 32 })
+		expect(tail.bytes).toStrictEqual(block.bytes?.slice(34))
+	})
+
+	it('ignores the dither for F32', () => {
+		const values = Float32Array.of(1 + 2 ** -20, -3)
+		expect(
+			encodeCompactTensor(values, 1, 2, 'F32', { seed: 1, step: 1, tensor: 0 }).floats,
+		).toStrictEqual(values)
+	})
+
+	it('refuses a malformed dither with the ARGUMENT code', () => {
+		const throwing = Object.defineProperty({ step: 1, tensor: 0 }, 'seed', {
+			enumerable: true,
+			get(): number {
+				throw new Error('boom')
+			},
+		})
+		const malformed = [
+			{ seed: 1.5, step: 1, tensor: 0 },
+			{ seed: 1, step: 1, tensor: 0, offset: -1 },
+			{ seed: 1, step: 1 },
+			{ seed: 1, step: 1, tensor: 0, extra: 1 },
+			throwing,
+			null,
+			...createHostileValues(),
+		]
+		for (const dither of malformed) {
+			expect(
+				captureError(() =>
+					invokeUnchecked(undefined, encodeCompactTensor, [
+						Float32Array.of(1),
+						1,
+						1,
+						'BF16',
+						dither,
+					]),
+				),
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+
+	it('snapshots a dither descriptor once before encoding elements', () => {
+		const reads: string[] = []
+		const singleRead = Object.defineProperty({ step: 1, tensor: 0 }, 'seed', {
+			enumerable: true,
+			get(): number {
+				reads.push('seed')
+				return reads.length === 1 ? 1 : 1.5
+			},
+		})
+		const values = Float32Array.from({ length: 32 }, (_, i) => (i + 1) * 0.1 + 2 ** -20)
+		const expected = encodeCompactTensor(values, 1, 32, 'Q8_0', { seed: 1, step: 1, tensor: 0 })
+		const actual = invokeUnchecked(undefined, encodeCompactTensor, [
+			values,
+			1,
+			32,
+			'Q8_0',
+			singleRead,
+		])
+		expect(reads).toStrictEqual(['seed'])
+		expect(actual).toStrictEqual(expected)
+	})
+})
+
+describe('checkTrainPlan', () => {
+	it('accepts a stochastic section plan with a seed up to SEED_LIMIT', () => {
+		expect(() =>
+			checkTrainPlan(
+				{
+					mode: 'section',
+					section: { blocks: 1, interval: 2, stochastic: true, seed: SEED_LIMIT },
+				},
+				TINY_ARCHITECTURE,
+			),
+		).not.toThrow()
+	})
+
+	it('refuses a non-boolean stochastic switch, null-prototype objects, throwing getters, and invalid seeds with the ARGUMENT code', () => {
+		const nullProto = Object.create(null)
+		const throwingStochastic = Object.defineProperty({}, 'stochastic', {
+			enumerable: true,
+			get(): boolean {
+				throw new Error('boom')
+			},
+		})
+		const throwingSeed = Object.defineProperty({ stochastic: true }, 'seed', {
+			enumerable: true,
+			get(): number {
+				throw new Error('boom')
+			},
+		})
+		const sections = [
+			{ stochastic: 'yes' },
+			{ stochastic: 1 },
+			{ stochastic: nullProto },
+			{ format: nullProto },
+			throwingStochastic,
+			throwingSeed,
+			{ seed: -1 },
+			{ seed: 2 ** 32 },
+			{ seed: 1.5 },
+			{ seed: Number.NaN },
+		]
+		for (const section of sections) {
+			const refusal = captureError(() =>
+				invokeUnchecked(undefined, checkTrainPlan, [
+					{ mode: 'section', section },
+					TINY_ARCHITECTURE,
+				]),
+			)
+			expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+		}
+	})
+
+	it('reads section format, stochastic, and seed at most once per checkTrainPlan call', () => {
+		const reads: string[] = []
+		const section = Object.defineProperties(
+			{},
+			{
+				blocks: { enumerable: true, value: 1 },
+				interval: { enumerable: true, value: 2 },
+				format: {
+					enumerable: true,
+					get(): string {
+						reads.push('format')
+						return 'BF16'
+					},
+				},
+				stochastic: {
+					enumerable: true,
+					get(): boolean {
+						reads.push('stochastic')
+						return reads.filter((key) => key === 'stochastic').length === 1
+					},
+				},
+				seed: {
+					enumerable: true,
+					get(): number {
+						reads.push('seed')
+						return reads.filter((key) => key === 'seed').length === 1 ? 7 : -1
+					},
+				},
+			},
+		)
+		expect(() =>
+			invokeUnchecked(undefined, checkTrainPlan, [{ mode: 'section', section }, TINY_ARCHITECTURE]),
+		).not.toThrow()
+		expect(reads).toStrictEqual(['format', 'stochastic', 'seed'])
 	})
 })

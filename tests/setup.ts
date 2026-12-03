@@ -16489,6 +16489,48 @@ export function matchesParameterSnapshots(
 }
 
 /**
+ * Computes the Murmur3 `fmix32` finalizer of an integer's low 32 bits through `BigInt` arithmetic,
+ * a second mechanism beside the `Math.imul` arithmetic of `mixHash`.
+ *
+ * @param value - The integer whose low 32 bits are mixed
+ * @returns The mixed unsigned 32-bit integer
+ */
+export function computeReferenceHash(value: number): number {
+	const start = BigInt.asUintN(32, BigInt(value))
+	const first = BigInt.asUintN(32, (start ^ (start >> 16n)) * 0x85eb_ca6bn)
+	const second = BigInt.asUintN(32, (first ^ (first >> 13n)) * 0xc2b2_ae35n)
+	return Number(second ^ (second >> 16n))
+}
+
+/**
+ * Computes the counter-seeded dither word of one element through `BigInt` arithmetic, a second
+ * mechanism beside the `Math.imul` arithmetic of `computeDither`.
+ *
+ * @param seed - The base seed
+ * @param step - The optimizer step
+ * @param tensor - The tensor ordinal
+ * @param index - The element index
+ * @returns The unsigned 32-bit dither word
+ */
+export function computeReferenceDither(
+	seed: number,
+	step: number,
+	tensor: number,
+	index: number,
+): number {
+	const mixed = BigInt.asUintN(32, BigInt(seed)) ^ 0x9e37_79b9n
+	const stepped = BigInt(
+		computeReferenceHash(Number(BigInt.asUintN(32, mixed + BigInt(step) * 0x85eb_ca6bn))),
+	)
+	const placed = BigInt(
+		computeReferenceHash(
+			Number(BigInt.asUintN(32, stepped ^ BigInt.asUintN(32, BigInt(tensor) * 0xc2b2_ae35n))),
+		),
+	)
+	return computeReferenceHash(Number(BigInt.asUintN(32, placed + BigInt(index) * 0x27d4_eb2fn)))
+}
+
+/**
  * Runs a deterministic sequence of AdamW training steps on a configured `BackwardInterface` and
  * returns the per-step losses and pre-clip gradient norms.
  *

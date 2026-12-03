@@ -12,6 +12,7 @@ import {
 	isAdapterSlot,
 	isAdapterTarget,
 	isCacheState,
+	isCompactDither,
 	isDeltaState,
 	isDrafter,
 	isEncoder,
@@ -35,6 +36,7 @@ import {
 	isThinkingReplay,
 	isThreadProgram,
 	isTopP,
+	isTrainSectionPlan,
 	KERNEL_PROGRAM,
 	SEED_LIMIT,
 	UTF8_ENCODER,
@@ -94,6 +96,55 @@ describe('validators', () => {
 		const guards = [isAbsent, isPositiveInteger, isPositiveNumber, isIntegerList, isThreadProgram]
 		for (const value of createHostileValues()) {
 			expect(() => guards.map((guard) => guard(value))).not.toThrow()
+		}
+	})
+})
+
+describe('validators stochastic rounding guards', () => {
+	it('recognizes a compact dither with safe integer seed, step, and tensor and an optional non-negative offset', () => {
+		expect(
+			[
+				{ seed: 7, step: 10, tensor: 3 },
+				{ seed: 0, step: 0, tensor: 0, offset: 0 },
+				{ seed: -1, step: Number.MAX_SAFE_INTEGER, tensor: 2, offset: 64 },
+			].every((value) => isCompactDither(value)),
+		).toBe(true)
+		expect(
+			[
+				{ seed: 7, step: 10, tensor: 3, offset: -1 },
+				{ seed: 7, step: 10, tensor: 3, offset: 1.5 },
+				{ seed: 1.5, step: 10, tensor: 3 },
+				{ seed: 7, step: 2 ** 53, tensor: 3 },
+				{ seed: 7, step: 10 },
+				{ seed: '7', step: 10, tensor: 3 },
+				null,
+				7,
+			].some((value) => isCompactDither(value)),
+		).toBe(false)
+	})
+
+	it('recognizes a section plan whose stochastic switch is a boolean and whose seed lies from 0 to 2³² − 1', () => {
+		expect(
+			[
+				{ blocks: 1, interval: 5, stochastic: true, seed: 0 },
+				{ blocks: 1, interval: 5, stochastic: false, seed: SEED_LIMIT },
+				{ blocks: 1, interval: 5, stochastic: true },
+			].every((value) => isTrainSectionPlan(value)),
+		).toBe(true)
+		expect(
+			[
+				{ blocks: 1, interval: 5, stochastic: 'yes' },
+				{ blocks: 1, interval: 5, stochastic: 1 },
+				{ blocks: 1, interval: 5, seed: -1 },
+				{ blocks: 1, interval: 5, seed: 2 ** 32 },
+				{ blocks: 1, interval: 5, seed: 1.5 },
+			].some((value) => isTrainSectionPlan(value)),
+		).toBe(false)
+	})
+
+	it('stays total over hostile values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => [isCompactDither(value), isTrainSectionPlan(value)]).not.toThrow()
 		}
 	})
 })

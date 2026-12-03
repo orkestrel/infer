@@ -9,6 +9,7 @@ import type {
 	BatchStats,
 	CacheFormat,
 	CacheState,
+	CompactDither,
 	DeltaSnapshot,
 	DeltaState,
 	DrafterInterface,
@@ -906,7 +907,8 @@ export function isTrainAdapterPlan(value: unknown): value is TrainAdapterPlan {
 
 /**
  * Checks whether a value is a valid `TrainSectionPlan` record with optional layers, targets,
- * rotation block count, rotation interval, norm anchor flag, and compact format.
+ * rotation block count, rotation interval, norm anchor flag, compact format, stochastic rounding
+ * flag, and dither seed.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `TrainSectionPlan`; false otherwise
@@ -926,8 +928,37 @@ export function isTrainSectionPlan(value: unknown): value is TrainSectionPlan {
 				interval: isPositiveInteger,
 				norms: isBoolean,
 				format: isSectionFormat,
+				stochastic: isBoolean,
+				seed: isSeed,
 			},
-			['layers', 'targets', 'blocks', 'interval', 'norms', 'format'],
+			['layers', 'targets', 'blocks', 'interval', 'norms', 'format', 'stochastic', 'seed'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `CompactDither` record with safe integer seed, step, and
+ * tensor ordinal and an optional non-negative safe integer offset.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `CompactDither`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isCompactDither({ seed: 7, step: 10, tensor: 3 }) // true
+ * isCompactDither({ seed: 7, step: 10, tensor: 3, offset: -1 }) // false
+ * ```
+ */
+export function isCompactDither(value: unknown): value is CompactDither {
+	return holds(() =>
+		recordOf(
+			{
+				seed: isSafeInteger,
+				step: isSafeInteger,
+				tensor: isSafeInteger,
+				offset: andOf(isNonNegativeInteger, isSafeInteger),
+			},
+			['offset'],
 		)(value),
 	)
 }

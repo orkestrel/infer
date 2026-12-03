@@ -44,6 +44,7 @@ import type {
 	CacheFormat,
 	CheckFault,
 	CheckpointTensor,
+	CompactDither,
 	CompactTensor,
 	CompletionResult,
 	ConvolveCommand,
@@ -197,6 +198,7 @@ import {
 	CONVOLUTION_TAPS,
 	DELTA_SNAPSHOT_MAX,
 	DEVICE_REFUSALS,
+	DITHER_SNAP,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
 	GGML_TYPES,
@@ -332,6 +334,7 @@ import {
 	isAbsent,
 	isAdapterPair,
 	isAdapterTarget,
+	isCompactDither,
 	isDrafter,
 	isEncoder,
 	isIntegerList,
@@ -25387,10 +25390,42 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 			)
 		}
 	}
-	if (section.format !== undefined && !isSectionFormat(section.format)) {
+	const sectionFields = attempt(() => {
+		const { format, stochastic, seed } = section
+		return { format, stochastic, seed }
+	})
+	if (!sectionFields.success) {
+		throw new InferError('A section training plan property threw while being read.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const { format, stochastic, seed } = sectionFields.value
+	if (format !== undefined && !isSectionFormat(format)) {
+		const rendered = isString(format)
+			? quoteFaultText(format)
+			: isNumber(format) || isBoolean(format)
+				? String(format)
+				: `of type ${typeof format}`
 		throw new InferError(
-			`A section overlay format must be F32, BF16, or Q8_0; it received ${quoteFaultText(String(section.format))}.`,
-			{ code: 'ARGUMENT', context: { format: section.format } },
+			`A section overlay format must be F32, BF16, or Q8_0; it received ${rendered}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	if (stochastic !== undefined && !isBoolean(stochastic)) {
+		const rendered = isString(stochastic)
+			? quoteFaultText(stochastic)
+			: isNumber(stochastic)
+				? String(stochastic)
+				: `of type ${typeof stochastic}`
+		throw new InferError(
+			`A section stochastic rounding switch must be a boolean; it received ${rendered}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	if (seed !== undefined && !isSeed(seed)) {
+		throw new InferError(
+			`A section dither seed must be an integer from 0 to ${SEED_LIMIT}; it received ${renderNumber(seed)}.`,
+			{ code: 'ARGUMENT', ...(isNumber(seed) ? { context: { seed } } : {}) },
 		)
 	}
 	if (section.layers !== undefined) {
@@ -25728,18 +25763,88 @@ export function sliceMatrixRuns(
 }
 
 /**
+ * Mixes a 32-bit integer through the Murmur3 `fmix32` finalizer into an unsigned 32-bit integer.
+ *
+ * @param value - The integer to mix; only its low 32 bits count
+ * @returns The mixed unsigned 32-bit integer
+ *
+ * @example
+ * ```ts
+ * mixHash(0) // 0
+ * mixHash(1) === mixHash(1 + 2 ** 32) // true
+ * ```
+ */
+export function mixHash(value: number): number {
+	const first = Math.imul(value ^ (value >>> 16), 0x85eb_ca6b)
+	const second = Math.imul(first ^ (first >>> 13), 0xc2b2_ae35)
+	return (second ^ (second >>> 16)) >>> 0
+}
+
+/**
+ * Computes the stateless counter-seeded dither word of one tensor element at one optimizer step, so
+ * every host that encodes the same element at the same step draws the same word.
+ *
+ * @param seed - The base seed
+ * @param step - The optimizer step
+ * @param tensor - The tensor ordinal, such as the one `computeSectionOrdinal` returns
+ * @param index - The element index within the tensor
+ * @returns An unsigned 32-bit integer from 0 to 4294967295
+ *
+ * @example
+ * ```ts
+ * computeDither(7, 10, 3, 0) === computeDither(7, 10, 3, 0) // true
+ * computeDither(7, 10, 3, 0) === computeDither(8, 10, 3, 0) // false
+ * ```
+ */
+export function computeDither(seed: number, step: number, tensor: number, index: number): number {
+	const stepped = mixHash(((seed ^ 0x9e37_79b9) + Math.imul(step, 0x85eb_ca6b)) | 0)
+	const placed = mixHash(stepped ^ Math.imul(tensor, 0xc2b2_ae35))
+	return mixHash((placed + Math.imul(index, 0x27d4_eb2f)) | 0)
+}
+
+/**
+ * Computes the ordinal of one decoder block's section target, `layer * SECTION_TARGETS.length` plus
+ * the target's position in `SECTION_TARGETS`, so every backward host keys the same tensor alike.
+ *
+ * @param layer - The zero-based decoder block index
+ * @param target - The section target stem
+ * @returns The non-negative tensor ordinal
+ *
+ * @example
+ * ```ts
+ * computeSectionOrdinal(0, 'token_embd') // 0
+ * computeSectionOrdinal(1, 'token_embd') === SECTION_TARGETS.length // true
+ * ```
+ */
+export function computeSectionOrdinal(layer: number, target: SectionTarget): number {
+	return layer * SECTION_TARGETS.length + SECTION_TARGETS.indexOf(target)
+}
+
+/**
  * Encodes a full-rank `Float32Array` tensor into a compact inactive overlay (`F32`, `BF16`, or
  * `Q8_0`), falling back to `BF16` when `Q8_0` is requested on a width that is not a multiple of 32.
+ *
+ * @remarks
+ * Without `dither`, `BF16` rounds to nearest even and `Q8_0` rounds each scaled lane to nearest.
+ * With `dither`, both round stochastically on the `computeDither` word of each element, so the
+ * encoded value is unbiased in expectation. A value `BF16` already represents, `±0`, `Infinity`, and
+ * `NaN` keep their exact code; a finite value past the largest finite `BF16` clamps to it rather
+ * than carrying into `Infinity`. A `Q8_0` lane within `DITHER_SNAP` of a whole quantum, a lane whose
+ * magnitude is its block's peak, and every lane of an all-zero block round to nearest, so a tensor
+ * decoded from `Q8_0` re-encodes to the same bytes. `F32` ignores `dither`. Thrown with the
+ * `ARGUMENT` code when `dither` is present but not a valid `CompactDither`.
  *
  * @param values - The `F32` tensor values of length `rows * columns`
  * @param rows - The row count
  * @param columns - The column count
  * @param format - The requested compact storage format
+ * @param dither - The optional counter-seeded stochastic rounding stream
  * @returns The encoded compact tensor
  *
  * @example
  * ```ts
  * encodeCompactTensor(new Float32Array(4), 1, 4, 'BF16').format // 'BF16'
+ * encodeCompactTensor(Float32Array.of(1), 1, 1, 'BF16', { seed: 7, step: 1, tensor: 0 }).halves?.[0] // 16256
  * ```
  */
 export function encodeCompactTensor(
@@ -25747,7 +25852,44 @@ export function encodeCompactTensor(
 	rows: number,
 	columns: number,
 	format: SectionFormat,
+	dither?: CompactDither,
 ): CompactTensor {
+	const resolvedDither =
+		dither === undefined
+			? undefined
+			: attempt(() => {
+					if (!isRecord(dither)) return undefined
+					const keys = Object.keys(dither)
+					if (
+						!keys.every(
+							(key) => key === 'seed' || key === 'step' || key === 'tensor' || key === 'offset',
+						)
+					) {
+						return undefined
+					}
+					const { seed, step, tensor, offset } = dither
+					const snapshot: CompactDither = {
+						seed,
+						step,
+						tensor,
+						...(offset === undefined ? {} : { offset }),
+					}
+					return isCompactDither(snapshot) ? snapshot : undefined
+				})
+	if (
+		resolvedDither !== undefined &&
+		(!resolvedDither.success || resolvedDither.value === undefined)
+	) {
+		throw new InferError(
+			'A compact tensor dither needs safe integer seed, step, and tensor and an optional non-negative safe integer offset.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const hasDither = resolvedDither?.value !== undefined
+	const ditherSeed = resolvedDither?.value?.seed ?? 0
+	const ditherStep = resolvedDither?.value?.step ?? 0
+	const ditherTensor = resolvedDither?.value?.tensor ?? 0
+	const ditherOffset = resolvedDither?.value?.offset ?? 0
 	if (format === 'F32') {
 		return { format: 'F32', rows, columns, floats: values.slice() }
 	}
@@ -25774,8 +25916,17 @@ export function encodeCompactTensor(
 			const inv = scale === 0 ? 0 : 1 / scale
 			view.setUint16(dstBase, scaleBits, true)
 			for (let lane = 0; lane < blockElems; lane += 1) {
-				const q = Math.max(-127, Math.min(127, Math.round((values[srcBase + lane] ?? 0) * inv)))
-				view.setInt8(dstBase + 2 + lane, q)
+				const value = values[srcBase + lane] ?? 0
+				const scaled = value * inv
+				const nearest = Math.round(scaled)
+				const exact =
+					inv === 0 || Math.abs(value) === peak || Math.abs(scaled - nearest) <= DITHER_SNAP
+				const word =
+					!hasDither || exact
+						? 0
+						: computeDither(ditherSeed, ditherStep, ditherTensor, ditherOffset + srcBase + lane)
+				const q = !hasDither || exact ? nearest : Math.floor(scaled + (word >>> 8) / 16_777_216)
+				view.setInt8(dstBase + 2 + lane, Math.max(-127, Math.min(127, q)))
 			}
 		}
 		return { format: 'Q8_0', rows, columns, bytes }
@@ -25788,12 +25939,21 @@ export function encodeCompactTensor(
 		f32[0] = values[index] ?? 0
 		const bits = u32[0] ?? 0
 		const exponent = (bits >>> 23) & 0xff
+		const magnitude = bits & 0x7fff_ffff
 		if (exponent === 0xff) {
 			const mantissa = bits & 0x7fffff
 			halves[index] = ((bits >>> 16) & 0xffff) | (mantissa !== 0 ? 0x0040 : 0)
-		} else {
+		} else if (!hasDither) {
 			const rounded = bits + 0x7fff + ((bits >>> 16) & 1)
 			halves[index] = (rounded >>> 16) & 0xffff
+		} else if (magnitude === 0 || (bits & 0xffff) === 0) {
+			halves[index] = (bits >>> 16) & 0xffff
+		} else if (magnitude >= 0x7f7f_0000) {
+			halves[index] = (bits & 0x8000_0000) !== 0 ? 0xff7f : 0x7f7f
+		} else {
+			const draw =
+				computeDither(ditherSeed, ditherStep, ditherTensor, ditherOffset + index) & 0xffff
+			halves[index] = (((bits + draw) >>> 0) >>> 16) & 0xffff
 		}
 	}
 	return { format: 'BF16', rows, columns, halves }

@@ -6585,6 +6585,18 @@ export const SECTION_NORM_TARGETS = Object.freeze([
 ] as const)
 
 /**
+ * Holds the distance from a whole `Q8_0` quantum within which a dithered `encodeCompactTensor`
+ * rounds a scaled lane to nearest instead of stochastically, so a tensor decoded from `Q8_0`
+ * re-encodes to the same bytes.
+ *
+ * @example
+ * ```ts
+ * DITHER_SNAP // 0.000244140625
+ * ```
+ */
+export const DITHER_SNAP = 2 ** -12
+
+/**
  * Holds the default maximum concurrent request slots admitted by `BatchScheduler`.
  *
  * @example

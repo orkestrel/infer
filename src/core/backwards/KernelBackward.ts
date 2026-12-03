@@ -24,10 +24,12 @@ import type {
 	TokenSpan,
 	TrainAdapterSlot,
 	TrainPlan,
+	TrainSectionPlan,
 	TrainSectionSlot,
 	TrainSlot,
 	WeightLayout,
 } from '../types.js'
+import { attempt } from '@orkestrel/contract'
 import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
@@ -72,6 +74,7 @@ import {
 	computeRotaryTable,
 	computeRowPasses,
 	computeRowScale,
+	computeSectionOrdinal,
 	computeSigmoid,
 	computeTensorDimensions,
 	correctLine,
@@ -151,6 +154,8 @@ export class KernelBackward implements BackwardInterface {
 	#lisaBlocks = 1
 	#lisaInterval: number | undefined
 	#lisaFormat: SectionFormat = 'BF16'
+	#lisaStochastic = false
+	#lisaSeed = 0
 	#destroyed = false
 
 	/**
@@ -179,9 +184,39 @@ export class KernelBackward implements BackwardInterface {
 	async configure(plan: TrainPlan): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const { architecture } = this.#context
-		checkTrainPlan(plan, architecture)
-		this.#plan = plan
-		this.#segment = plan.segment ?? BACKWARD_SEGMENT
+		const planOutcome = attempt(() => {
+			if (
+				typeof plan === 'object' &&
+				plan !== null &&
+				plan.mode === 'section' &&
+				typeof plan.section === 'object' &&
+				plan.section !== null &&
+				!Array.isArray(plan.section)
+			) {
+				const { layers, targets, blocks, interval, norms, format, stochastic, seed } = plan.section
+				const section: TrainSectionPlan = {
+					...(layers === undefined ? {} : { layers }),
+					...(targets === undefined ? {} : { targets }),
+					...(blocks === undefined ? {} : { blocks }),
+					...(interval === undefined ? {} : { interval }),
+					...(norms === undefined ? {} : { norms }),
+					...(format === undefined ? {} : { format }),
+					...(stochastic === undefined ? {} : { stochastic }),
+					...(seed === undefined ? {} : { seed }),
+				}
+				return { ...plan, section }
+			}
+			return plan
+		})
+		if (!planOutcome.success) {
+			throw new InferError('A section training plan property threw while being read.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const snapshot = planOutcome.value
+		checkTrainPlan(snapshot, architecture)
+		this.#plan = snapshot
+		this.#segment = snapshot.segment ?? BACKWARD_SEGMENT
 		this.#adapters = []
 		this.#adapterIndex.clear()
 		this.#sections.clear()
@@ -193,11 +228,13 @@ export class KernelBackward implements BackwardInterface {
 		this.#lisaBlocks = 1
 		this.#lisaInterval = undefined
 		this.#lisaFormat = 'BF16'
-		if (plan.mode === 'adapter') {
-			this.#configureAdapter(plan)
+		this.#lisaStochastic = false
+		this.#lisaSeed = 0
+		if (snapshot.mode === 'adapter') {
+			this.#configureAdapter(snapshot)
 			return
 		}
-		this.#configureSection(plan)
+		this.#configureSection(snapshot)
 	}
 
 	/** Clears all active accumulated gradient buffers to zero ahead of a new optimizer batch. */
@@ -386,7 +423,7 @@ export class KernelBackward implements BackwardInterface {
 			this.#lisaInterval !== undefined &&
 			update.step % this.#lisaInterval === 0
 		) {
-			this.#rotateLisa(Math.floor(update.step / this.#lisaInterval))
+			this.#rotateLisa(Math.floor(update.step / this.#lisaInterval), update.step)
 		}
 		return norm
 	}
@@ -757,6 +794,8 @@ export class KernelBackward implements BackwardInterface {
 		this.#lisaBlocks = section.blocks ?? 1
 		this.#lisaInterval = section.interval
 		this.#lisaFormat = section.format ?? 'BF16'
+		this.#lisaStochastic = section.stochastic ?? false
+		this.#lisaSeed = section.seed ?? 0
 		this.#lisaTargets =
 			requestedTargets === undefined
 				? SECTION_TARGETS.filter(
@@ -837,8 +876,9 @@ export class KernelBackward implements BackwardInterface {
 		})
 	}
 
-	// Rotates active LISA blocks: compacts leaving blocks and activates entering blocks.
-	#rotateLisa(round: number): void {
+	// Rotates active LISA blocks at optimizer `step`: compacts leaving blocks, dithered by `step`
+	// when the plan rounds stochastically, and activates entering blocks.
+	#rotateLisa(round: number, step: number): void {
 		const { architecture } = this.#context
 		const nextLayers = new Set<number>(selectLisaLayers(this.#lisaPool, this.#lisaBlocks, round))
 		for (const layer of [...this.#lisaActive]) {
@@ -847,7 +887,19 @@ export class KernelBackward implements BackwardInterface {
 				if (entry.layer === layer && !entry.anchor) {
 					this.#overlays.set(
 						key,
-						encodeCompactTensor(entry.slot.values, entry.rows, entry.columns, this.#lisaFormat),
+						encodeCompactTensor(
+							entry.slot.values,
+							entry.rows,
+							entry.columns,
+							this.#lisaFormat,
+							this.#lisaStochastic
+								? {
+										seed: this.#lisaSeed,
+										step,
+										tensor: computeSectionOrdinal(layer, entry.target),
+									}
+								: undefined,
+						),
 					)
 					this.#overlayMeta.set(key, {
 						name: entry.name,

@@ -22,8 +22,10 @@ import type {
 	StepReading,
 	TokenSpan,
 	TrainPlan,
+	TrainSectionPlan,
 	WeightLayout,
 } from '@src/core'
+import { attempt } from '@orkestrel/contract'
 import type {
 	GraphicsAdapterSlot,
 	GraphicsBackwardOptions,
@@ -82,6 +84,7 @@ import {
 	computePassTable,
 	computeProjection,
 	computeRowPasses,
+	computeSectionOrdinal,
 	computeTensorDimensions,
 	decodeCompactTensor,
 	digestParameterPayload,
@@ -175,6 +178,8 @@ export class GraphicsBackward implements BackwardInterface {
 	#lisaBlocks = 1
 	#lisaInterval: number | undefined
 	#lisaFormat: SectionFormat = 'BF16'
+	#lisaStochastic = false
+	#lisaSeed = 0
 	#encoder: GPUCommandEncoder | undefined
 	#uniformSlot = 0
 	#destroyed = false
@@ -242,9 +247,39 @@ export class GraphicsBackward implements BackwardInterface {
 	 */
 	async configure(plan: TrainPlan): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
-		checkTrainPlan(plan, this.#context.architecture)
-		this.#plan = plan
-		this.#segment = plan.segment ?? BACKWARD_SEGMENT
+		const planOutcome = attempt(() => {
+			if (
+				typeof plan === 'object' &&
+				plan !== null &&
+				plan.mode === 'section' &&
+				typeof plan.section === 'object' &&
+				plan.section !== null &&
+				!Array.isArray(plan.section)
+			) {
+				const { layers, targets, blocks, interval, norms, format, stochastic, seed } = plan.section
+				const section: TrainSectionPlan = {
+					...(layers === undefined ? {} : { layers }),
+					...(targets === undefined ? {} : { targets }),
+					...(blocks === undefined ? {} : { blocks }),
+					...(interval === undefined ? {} : { interval }),
+					...(norms === undefined ? {} : { norms }),
+					...(format === undefined ? {} : { format }),
+					...(stochastic === undefined ? {} : { stochastic }),
+					...(seed === undefined ? {} : { seed }),
+				}
+				return { ...plan, section }
+			}
+			return plan
+		})
+		if (!planOutcome.success) {
+			throw new InferError('A section training plan property threw while being read.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const snapshot = planOutcome.value
+		checkTrainPlan(snapshot, this.#context.architecture)
+		this.#plan = snapshot
+		this.#segment = snapshot.segment ?? BACKWARD_SEGMENT
 		this.#adapters = []
 		this.#adapterIndex.clear()
 		this.#sections.clear()
@@ -256,10 +291,12 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#lisaBlocks = 1
 		this.#lisaInterval = undefined
 		this.#lisaFormat = 'BF16'
-		if (plan.mode === 'adapter') {
-			this.#configureAdapter(plan)
+		this.#lisaStochastic = false
+		this.#lisaSeed = 0
+		if (snapshot.mode === 'adapter') {
+			this.#configureAdapter(snapshot)
 		} else {
-			this.#configureSection(plan)
+			this.#configureSection(snapshot)
 		}
 		this.#uploadOverlays()
 		await this.#device.queue.onSubmittedWorkDone()
@@ -450,7 +487,7 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#lisaInterval !== undefined &&
 			update.step % this.#lisaInterval === 0
 		) {
-			await this.#rotateLisa(Math.floor(update.step / this.#lisaInterval))
+			await this.#rotateLisa(Math.floor(update.step / this.#lisaInterval), update.step)
 		}
 		return norm
 	}
@@ -939,6 +976,8 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#lisaBlocks = section.blocks ?? 1
 			this.#lisaInterval = section.interval
 			this.#lisaFormat = section.format ?? 'BF16'
+			this.#lisaStochastic = section.stochastic ?? false
+			this.#lisaSeed = section.seed ?? 0
 			this.#lisaTargets =
 				requestedTargets === undefined
 					? SECTION_TARGETS.filter(
@@ -1113,8 +1152,9 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 	}
 
-	// Rotates active LISA blocks: compacts leaving blocks and activates entering blocks on GPU.
-	async #rotateLisa(round: number): Promise<void> {
+	// Rotates active LISA blocks at optimizer `step` on GPU: compacts leaving blocks, dithered by
+	// `step` when the plan rounds stochastically, and activates entering blocks.
+	async #rotateLisa(round: number, step: number): Promise<void> {
 		const { architecture } = this.#context
 		const nextLayers = new Set<number>(selectLisaLayers(this.#lisaPool, this.#lisaBlocks, round))
 		const [paramsHost, firstHost, secondHost] = await Promise.all([
@@ -1138,7 +1178,19 @@ export class GraphicsBackward implements BackwardInterface {
 				if (target !== undefined) {
 					this.#overlays.set(
 						key,
-						encodeCompactTensor(values, slot.rows, slot.columns, this.#lisaFormat),
+						encodeCompactTensor(
+							values,
+							slot.rows,
+							slot.columns,
+							this.#lisaFormat,
+							this.#lisaStochastic
+								? {
+										seed: this.#lisaSeed,
+										step,
+										tensor: computeSectionOrdinal(slot.layer, target),
+									}
+								: undefined,
+						),
 					)
 					this.#overlayMeta.set(key, {
 						name: slot.name,

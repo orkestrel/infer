@@ -68,6 +68,8 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'images.length // 3, one per page of a three-page document',
 	'const embeddings = await encodePDFPages(bytes, encoder, { pages: [0] })',
 	'embeddings[0].grid.columns * embeddings[0].grid.rows <= encoder.limit // true',
+	'nearest.every((value) => value === 1) // true: rounding to nearest drops the 2 ** -9',
+	'Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 2 ** -9)) < 5e-4 // true',
 ])
 
 await new GuideCommand({
@@ -93,6 +95,7 @@ await new GuideCommand({
 		computeActivationOffset,
 		computeMemoryLayout,
 		computeProjection,
+		computeSectionOrdinal,
 		computeSignature,
 		CONTROL_SLOTS,
 		createBackbone,
@@ -107,7 +110,9 @@ await new GuideCommand({
 		createSerialExecutor,
 		createThreadDeadline,
 		createThreadExecutor,
+		decodeCompactTensor,
 		digestBytes,
+		encodeCompactTensor,
 		encodePDFPages,
 		encodeProviderPrompt,
 		GGUF_ALIGNMENT,
@@ -816,6 +821,20 @@ await new GuideCommand({
 			} finally {
 				await host.destroy()
 			}
+		})
+
+		it('keeps a sub-ulp update in expectation under a stochastic overlay dither', () => {
+			const values = new Float32Array(4096).fill(1 + 2 ** -9)
+			const dither = { seed: 7, step: 12, tensor: computeSectionOrdinal(0, 'ffn_down') }
+			const nearest = decodeCompactTensor(encodeCompactTensor(values, 1, values.length, 'BF16'))
+			const dithered = decodeCompactTensor(
+				encodeCompactTensor(values, 1, values.length, 'BF16', dither),
+			)
+			expect(nearest.every((value) => value === 1)).toBe(true)
+			expect(
+				Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 2 ** -9)) <
+					5e-4,
+			).toBe(true)
 		})
 	})
 })
