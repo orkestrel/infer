@@ -276,15 +276,15 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 				}
 				const passLog: PassRecord[] = []
 				for (let setIndex = 0; setIndex < rawSets.length; setIndex += 1) {
-					const rawItem: unknown = rawSets[setIndex]
-					if (typeof rawItem !== 'object' || rawItem === null) {
+					const rawRecord: unknown = rawSets[setIndex]
+					if (typeof rawRecord !== 'object' || rawRecord === null) {
 						return { error: 'profile bridge returned a non-object query set record' }
 					}
-					const count: unknown = Reflect.get(rawItem, 'count')
-					const entries: unknown = Reflect.get(rawItem, 'entries')
-					const querySet: unknown = Reflect.get(rawItem, 'querySet')
-					const resolveBuffer: unknown = Reflect.get(rawItem, 'resolve')
-					const readBuffer: unknown = Reflect.get(rawItem, 'read')
+					const count: unknown = Reflect.get(rawRecord, 'count')
+					const entries: unknown = Reflect.get(rawRecord, 'entries')
+					const querySet: unknown = Reflect.get(rawRecord, 'querySet')
+					const resolveBuffer: unknown = Reflect.get(rawRecord, 'resolve')
+					const readBuffer: unknown = Reflect.get(rawRecord, 'read')
 					if (
 						typeof count !== 'number' ||
 						!Array.isArray(entries) ||
