@@ -14,6 +14,7 @@ import type {
 	ShaderFeatures,
 	TokenSpan,
 	TrainPlan,
+	VisionContext,
 	WeightFormat,
 } from '@src/core'
 import type { Message, ProviderResult } from '@orkestrel/agent'
@@ -26,6 +27,7 @@ import {
 	chooseDevice,
 	computeMemoryLayout,
 	computePieces,
+	computeProjectorLayout,
 	computeTopK,
 	computeWeightLayout,
 	createBackbone,
@@ -49,7 +51,9 @@ import {
 	PIECE_LIMIT,
 	readArchitecture,
 	readGGUFHeader,
+	readProjector,
 	resolvePassShader,
+	writeProjectorWeights,
 	writeWeights,
 } from '@src/core'
 import {
@@ -63,6 +67,7 @@ import {
 	createWebThreadHost,
 	encodePass,
 	GraphicsBackward,
+	GraphicsEncoder,
 	GraphicsForward,
 	PASS_USAGE,
 	readDevice,
@@ -81,6 +86,7 @@ import {
 	buildSeededProbeHeads,
 	buildTinyBase,
 	buildTinyHybridBase,
+	buildTinyImage,
 	collectGeneration,
 	computeMultiplyDepth,
 	computeNormRelative,
@@ -2185,5 +2191,111 @@ export async function readPageWebGpuBatch(
 		await isolated.destroy()
 		await executor.destroy()
 		device.destroy()
+	}
+}
+
+/** Carries one Chromium WebGPU vision `GraphicsEncoder` benchmark input. */
+export interface PageVisionPerformanceInput {
+	readonly url: string
+	readonly limit: number
+	readonly columns: number
+	readonly rows: number
+	readonly seed: number
+	readonly rounds: number
+}
+
+/** Holds one Chromium WebGPU vision `GraphicsEncoder` benchmark and sample parity reading. */
+export interface PageVisionPerformanceReading {
+	readonly adapter?: PageAdapter
+	readonly features: ShaderFeatures
+	readonly encodeMs: readonly number[]
+	readonly encodeAgainMs: readonly number[]
+	readonly steadyCreateBufferCalls: number
+	readonly maxBufferBytes: number
+	readonly limitsBuffer: number
+	readonly totalValues: number
+	readonly sampleStride: number
+	readonly sampleValues: readonly number[]
+}
+
+/**
+ * Loads a GGUF projector file onto `GraphicsEncoder` in Chromium WebGPU, warms pipelines, runs
+ * paired timed encodes over a deterministic `columns x rows` token image, and records latency,
+ * zero steady-state buffer creation, peak GPU buffer size, and evenly spaced sample outputs.
+ *
+ * @param input - Served projector URL, token limit, image token grid dimensions, seed, and rounds
+ * @returns WebGPU adapter diagnostics, encode latencies, steady allocation count, and samples
+ */
+export async function readPageVisionPerformance(
+	input: PageVisionPerformanceInput,
+): Promise<PageVisionPerformanceReading> {
+	const adapterInfo = await readPageAdapter()
+	const source = await createHTTPSource(input.url)
+	const { size } = source
+	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
+	const bytes = new Uint8Array(size)
+	for (const [offset, length] of computePieces(0, size, piece)) {
+		bytes.set(await source.read(offset, length), offset)
+	}
+	const header = readGGUFHeader(bytes)
+	const projector = readProjector(header.metadata)
+	const digest = await digestBytes(bytes)
+	const weights = computeProjectorLayout(projector, input.limit, header.tensors)
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	writeProjectorWeights(memory, bytes, header, weights)
+	const context: VisionContext = { memory, strict: false, projector, limit: input.limit }
+	const adapter = requireValue(
+		await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+		'a WebGPU adapter',
+	)
+	const requiredFeatures = resolveRequiredFeatures(adapter, undefined)
+	const device = await adapter.requestDevice({
+		requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), undefined),
+		...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
+	})
+	const features = readShaderFeatures(device, false)
+	const limitsBuffer = device.limits.maxBufferSize
+	const record = recordDevice(device)
+	const encoder = new GraphicsEncoder(device, { context, weights, digest, features })
+	try {
+		await encoder.warmup()
+		const image = buildTinyImage(projector, input.columns, input.rows, input.seed)
+		const warm = await encoder.encode(image)
+		const steadyStart = record.buffers.calls.length
+		const encodeMs: number[] = []
+		const encodeAgainMs: number[] = []
+		for (let round = 0; round < input.rounds; round += 1) {
+			const startFirst = performance.now()
+			await encoder.encode(image)
+			encodeMs.push(performance.now() - startFirst)
+			const startAgain = performance.now()
+			await encoder.encode(image)
+			encodeAgainMs.push(performance.now() - startAgain)
+		}
+		const steadyCreateBufferCalls = record.buffers.calls.length - steadyStart
+		const maxBufferBytes = record.buffers.calls.reduce(
+			(largest, [buffer]) => Math.max(largest, buffer.size),
+			0,
+		)
+		const sampleStride = Math.max(1, Math.floor(warm.values.length / 512))
+		const sampleValues: number[] = []
+		for (let index = 0; index < warm.values.length; index += sampleStride) {
+			sampleValues.push(warm.values[index] ?? 0)
+		}
+		return {
+			...(adapterInfo === undefined ? {} : { adapter: adapterInfo }),
+			features,
+			encodeMs,
+			encodeAgainMs,
+			steadyCreateBufferCalls,
+			maxBufferBytes,
+			limitsBuffer,
+			totalValues: warm.values.length,
+			sampleStride,
+			sampleValues,
+		}
+	} finally {
+		await encoder.destroy()
 	}
 }

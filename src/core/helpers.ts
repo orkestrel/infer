@@ -125,6 +125,10 @@ import type {
 	TokenizerInterface,
 	TrainPlan,
 	MatrixLayout,
+	NormLayout,
+	VisionPassDispatch,
+	VisionPassPlan,
+	VisionPassPlanInput,
 	WeightFormat,
 	WeightLayout,
 	GoObject,
@@ -275,6 +279,7 @@ import {
 	PASS_SOURCES,
 	PASS_WORKGROUP,
 	TRANSPOSE_SOURCES,
+	VISION_PASS_SOURCES,
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
 	SECTION_KEYS,
@@ -27458,4 +27463,300 @@ export function computeTotalVariation(left: TokenDistribution, right: TokenDistr
 			0,
 		)
 	)
+}
+
+/**
+ * Resolves the WGSL shader source and entry point for one `VisionPassDispatch`, applying
+ * optional `subgroups` and `f16` shader feature flags.
+ *
+ * @param dispatch - The vision pass dispatch descriptor
+ * @param features - Optional active WebGPU shader features
+ * @returns The compiled WGSL source and entry-point name
+ *
+ * @example
+ * ```ts
+ * resolveVisionShader({ program: 'gelu', bindings: [], groups: [1, 1, 1], parameters: [0, 64] })[1] // 'main'
+ * ```
+ */
+export function resolveVisionShader(
+	dispatch: VisionPassDispatch,
+	features?: Partial<ShaderFeatures>,
+): readonly [source: string, entry: string] {
+	const { program, format, bindings, groups, parameters } = dispatch
+	if (program === 'multiply' || program === 'add' || program === 'rotate') {
+		return resolvePassShader(
+			{
+				program,
+				...(format === undefined ? {} : { format }),
+				bindings,
+				groups,
+				parameters,
+			},
+			features,
+		)
+	}
+	return [compilePassShader(VISION_PASS_SOURCES[program], 'main', features), 'main']
+}
+
+/**
+ * Plans every WebGPU compute pass and device buffer byte size for encoding one image through a
+ * `qwen3vl` vision projector, mirroring `Encoder.encode` with GPU-native kernels.
+ *
+ * @param input - Projector shape, weight layout, configured token limit, patch grid, and device limits
+ * @returns Buffer byte sizes and ordered pass sequences (`stem`, `blocks`, `head`)
+ *
+ * @example
+ * ```ts
+ * const plan = planVisionPasses({ projector, weights, limit: 16, columns: 4, rows: 4, limits })
+ * ```
+ */
+export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
+	const { projector, weights, limit, columns, rows, limits } = input
+	const { dimension, heads, width, patch, merge, projection, epsilon } = projector
+	const count = columns * rows
+	const perToken = merge * merge
+	if (
+		!matchesCount(limit, 1) ||
+		!matchesCount(columns, 1) ||
+		!matchesCount(rows, 1) ||
+		columns % merge !== 0 ||
+		rows % merge !== 0 ||
+		count > perToken * limit
+	) {
+		throw new InferError(
+			`A vision pass plan needs a positive merge-aligned grid fitting within limit ${limit}; received ${columns}x${rows}.`,
+			{ code: 'ARGUMENT', context: { limit, columns, rows, merge } },
+		)
+	}
+	const head = dimension / heads
+	if (!Number.isInteger(head) || head <= 0 || head > 256 || head % 4 !== 0) {
+		throw new InferError(
+			`A vision pass plan supports positive head width <= 256 divisible by 4; received ${head}.`,
+			{ code: 'ARGUMENT', context: { dimension, heads, head } },
+		)
+	}
+	const vision = computeVisionLayout(projector, limit)
+	const stateBytes = vision.weights
+	const weightBytes = weights.length - vision.weights
+	const anglesBytes = Math.max(16, count * head * 4)
+	if (stateBytes > limits.buffer || weightBytes > limits.buffer || anglesBytes > limits.buffer) {
+		throw new InferError(
+			`Vision encoder device buffers (${stateBytes}, ${weightBytes}, ${anglesBytes}) pass maxBufferSize ${limits.buffer}.`,
+			{
+				code: 'DEVICE',
+				context: { stateBytes, weightBytes, anglesBytes, buffer: limits.buffer },
+			},
+		)
+	}
+	const [stateBinding] = buildPassBinding(0, 0, stateBytes, limits)
+	const [anglesBinding] = buildPassBinding(2, 0, anglesBytes, limits)
+	const { patches, residual, normed, projected, attended, up, merged, output } = vision
+	const patchSpan = 3 * patch * patch
+	const tokens = count / perToken
+	const hidden = perToken * dimension
+
+	const [patchFirst, patchSecond] = weights.patch
+	if (patchFirst === undefined || patchSecond === undefined) {
+		throw new InferError('A vision pass plan requires two patch convolution kernels.', {
+			code: 'ARGUMENT',
+			context: { kernels: weights.patch.length },
+		})
+	}
+	const multiplySpecs: ReadonlyArray<
+		readonly [MatrixLayout, number, number, number, number, number]
+	> = [
+		[patchFirst, patchSpan, patches, residual, dimension, count],
+		[patchSecond, patchSpan, patches, normed, dimension, count],
+		...weights.blocks.flatMap(
+			(block): ReadonlyArray<readonly [MatrixLayout, number, number, number, number, number]> => [
+				[block.projection.matrix, dimension, normed, projected, 3 * dimension, count],
+				[block.output.matrix, dimension, attended, normed, dimension, count],
+				[block.up.matrix, dimension, normed, up, width, count],
+				[block.down.matrix, width, up, normed, dimension, count],
+			],
+		),
+		[weights.hidden.matrix, hidden, normed, merged, hidden, tokens],
+		[weights.output.matrix, hidden, merged, output, projection, tokens],
+	]
+	const multiplies = multiplySpecs.map(
+		([
+			run,
+			columnsWidth,
+			sourceOffset,
+			destOffset,
+			stride,
+			rowCount,
+		]): readonly VisionPassDispatch[] =>
+			buildMultiplyPasses(
+				limits,
+				stateBinding,
+				{ ...run, offset: run.offset - vision.weights },
+				{
+					columns: columnsWidth,
+					count: rowCount,
+					source: sourceOffset,
+					destination: { offset: destOffset, stride },
+					buffer: 1,
+				},
+			).map((pass) => ({
+				program: 'multiply',
+				...(pass.format === undefined ? {} : { format: pass.format }),
+				bindings: pass.bindings,
+				groups: pass.groups,
+				parameters: pass.parameters,
+			})),
+	)
+
+	const biasSpecs: ReadonlyArray<readonly [number, number, number, number]> = [
+		[weights.bias, residual, dimension, count],
+		...weights.blocks.flatMap((block): ReadonlyArray<readonly [number, number, number, number]> => [
+			[block.projection.bias, projected, 3 * dimension, count],
+			[block.output.bias, normed, dimension, count],
+			[block.up.bias, up, width, count],
+			[block.down.bias, normed, dimension, count],
+		]),
+		[weights.hidden.bias, merged, hidden, tokens],
+		[weights.output.bias, output, projection, tokens],
+	]
+	const biases = biasSpecs.map(
+		([biasOffset, targetOffset, rowWidth, rowCount]): VisionPassDispatch => {
+			const [biasBinding, byteDelta] = buildPassBinding(
+				1,
+				biasOffset - vision.weights,
+				biasOffset - vision.weights + 4 * rowWidth,
+				limits,
+			)
+			return {
+				program: 'bias',
+				bindings: [stateBinding, biasBinding],
+				groups: computePassGroups(Math.ceil((rowCount * rowWidth) / PASS_WORKGROUP), limits),
+				parameters: [targetOffset, byteDelta / 4, rowWidth, rowCount],
+			}
+		},
+	)
+
+	const normSpecs: readonly NormLayout[] = [
+		...weights.blocks.flatMap((block) => [block.attention, block.feedforward]),
+		weights.norm,
+	]
+	const norms = normSpecs.map((norm): VisionPassDispatch => {
+		const [gainBinding, gainDelta] = buildPassBinding(
+			1,
+			norm.gain - vision.weights,
+			norm.gain - vision.weights + 4 * dimension,
+			limits,
+		)
+		const [biasBinding, biasDelta] = buildPassBinding(
+			1,
+			norm.bias - vision.weights,
+			norm.bias - vision.weights + 4 * dimension,
+			limits,
+		)
+		return {
+			program: 'layernorm',
+			bindings: [stateBinding, gainBinding, biasBinding],
+			groups: computePassGroups(count, limits),
+			parameters: [
+				residual,
+				normed,
+				gainDelta / 4,
+				biasDelta / 4,
+				count,
+				dimension,
+				readFloatBits(epsilon),
+			],
+		}
+	})
+
+	const addGroups = computePassGroups(Math.ceil((count * dimension) / PASS_WORKGROUP), limits)
+	const addNormed: VisionPassDispatch = {
+		program: 'add',
+		bindings: [stateBinding],
+		groups: addGroups,
+		parameters: [residual, normed, count * dimension],
+	}
+	const addPositions: VisionPassDispatch = {
+		program: 'add',
+		bindings: [stateBinding],
+		groups: addGroups,
+		parameters: [residual, attended, count * dimension],
+	}
+	const blockCount = weights.blocks.length
+	const stem: readonly VisionPassDispatch[] = [
+		...(multiplies[0] ?? []),
+		...(multiplies[1] ?? []),
+		addNormed,
+		...(biases[0] === undefined ? [] : [biases[0]]),
+		addPositions,
+	]
+	const blocks = weights.blocks.map((_, layer): readonly VisionPassDispatch[] => {
+		const mIdx = 2 + 4 * layer
+		const bIdx = 1 + 4 * layer
+		const nIdx = 2 * layer
+		const attnNorm = norms[nIdx]
+		const ffnNorm = norms[nIdx + 1]
+		const qkvBias = biases[bIdx]
+		const outBias = biases[bIdx + 1]
+		const upBias = biases[bIdx + 2]
+		const downBias = biases[bIdx + 3]
+		return [
+			...(attnNorm === undefined ? [] : [attnNorm]),
+			...(multiplies[mIdx] ?? []),
+			...(qkvBias === undefined ? [] : [qkvBias]),
+			{
+				program: 'rotate',
+				bindings: [stateBinding, anglesBinding],
+				groups: computePassGroups(
+					Math.ceil((count * 2 * heads * (head / 2)) / PASS_WORKGROUP),
+					limits,
+				),
+				parameters: [projected, 3 * dimension, 2 * heads, head, head / 2, 0, 0, count, 0],
+			},
+			{
+				program: 'attend',
+				bindings: [stateBinding],
+				groups: computePassGroups(count * heads, limits),
+				parameters: [projected, attended, count, heads, head, dimension],
+			},
+			...(multiplies[mIdx + 1] ?? []),
+			...(outBias === undefined ? [] : [outBias]),
+			addNormed,
+			...(ffnNorm === undefined ? [] : [ffnNorm]),
+			...(multiplies[mIdx + 2] ?? []),
+			...(upBias === undefined ? [] : [upBias]),
+			{
+				program: 'gelu',
+				bindings: [stateBinding],
+				groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+				parameters: [up, count * width],
+			},
+			...(multiplies[mIdx + 3] ?? []),
+			...(downBias === undefined ? [] : [downBias]),
+			addNormed,
+		]
+	})
+	const tailNorm = norms[2 * blockCount]
+	const hiddenMul = multiplies[2 + 4 * blockCount]
+	const hiddenBias = biases[1 + 4 * blockCount]
+	const outMul = multiplies[3 + 4 * blockCount]
+	const outBias = biases[2 + 4 * blockCount]
+	const headPasses: readonly VisionPassDispatch[] = [
+		...(tailNorm === undefined ? [] : [tailNorm]),
+		...(hiddenMul ?? []),
+		...(hiddenBias === undefined ? [] : [hiddenBias]),
+		{
+			program: 'gelu',
+			bindings: [stateBinding],
+			groups: computePassGroups(Math.ceil((tokens * hidden) / PASS_WORKGROUP), limits),
+			parameters: [merged, tokens * hidden],
+		},
+		...(outMul ?? []),
+		...(outBias === undefined ? [] : [outBias]),
+	]
+	return {
+		buffers: [stateBytes, weightBytes, anglesBytes],
+		stem,
+		blocks,
+		head: headPasses,
+	}
 }

@@ -6278,3 +6278,85 @@ export interface SharedBackboneInput {
 	/** Holds the maximum parked cache slots kept by this backbone. Default: `1`. */
 	readonly slots?: number
 }
+
+/**
+ * Names every WGSL compute program dispatched by a WebGPU vision `GraphicsEncoder`.
+ *
+ * @example
+ * ```ts
+ * const program: VisionPassProgram = 'layernorm'
+ * ```
+ */
+export type VisionPassProgram =
+	| 'multiply'
+	| 'add'
+	| 'rotate'
+	| 'layernorm'
+	| 'bias'
+	| 'gelu'
+	| 'attend'
+
+/**
+ * Describes one planned compute dispatch of a WebGPU vision `GraphicsEncoder` pass: its program
+ * name, optional weight format (`multiply`), storage buffer bindings, workgroup grid, and `u32`
+ * uniform parameters.
+ *
+ * @example
+ * ```ts
+ * const pass: VisionPassDispatch = { program: 'gelu', bindings: [], groups: [1, 1, 1], parameters: [0, 64] }
+ * ```
+ */
+export interface VisionPassDispatch {
+	/** Holds which vision pass shader program runs. */
+	readonly program: VisionPassProgram
+	/** Holds the matrix storage format when `program === 'multiply'`. */
+	readonly format?: WeightFormat
+	/** Holds the storage bindings bound at `@group(0)` in slot order. */
+	readonly bindings: readonly PassBinding[]
+	/** Holds the `[x, y, z]` workgroup dispatch counts. */
+	readonly groups: readonly [number, number, number]
+	/** Holds the packed `u32` uniform parameters bound at `@group(1) @binding(0)`. */
+	readonly parameters: readonly number[]
+}
+
+/**
+ * Carries what `planVisionPasses` plans one WebGPU vision encoder invocation from.
+ *
+ * @example
+ * ```ts
+ * const input: VisionPassPlanInput = { projector, weights, limit: 16, columns: 4, rows: 4, limits }
+ * ```
+ */
+export interface VisionPassPlanInput {
+	/** Holds the vision projector shape. */
+	readonly projector: Projector
+	/** Holds the laid-out projector weights in kernel memory. */
+	readonly weights: ProjectorLayout
+	/** Holds the maximum image token limit configured for this encoder. */
+	readonly limit: number
+	/** Holds the image's patch grid width (`image.grid.width / projector.patch`). */
+	readonly columns: number
+	/** Holds the image's patch grid height (`image.grid.height / projector.patch`). */
+	readonly rows: number
+	/** Holds the WebGPU device limits constraining bindings and workgroup dispatches. */
+	readonly limits: DeviceLimits
+}
+
+/**
+ * Holds the complete pass plan and device buffer byte sizes for one `GraphicsEncoder` encode call.
+ *
+ * @example
+ * ```ts
+ * const [stateBytes, weightBytes, anglesBytes] = plan.buffers
+ * ```
+ */
+export interface VisionPassPlan {
+	/** Holds the byte sizes of buffer 0 (`state`), buffer 1 (`weights`), and buffer 2 (`angles`). */
+	readonly buffers: readonly [state: number, weights: number, angles: number]
+	/** Holds the patch-stem passes before transformer block `0`. */
+	readonly stem: readonly VisionPassDispatch[]
+	/** Holds the ordered pass sequence for each vision transformer block. */
+	readonly blocks: ReadonlyArray<readonly VisionPassDispatch[]>
+	/** Holds the final layer normalization and merger projection passes after the blocks. */
+	readonly head: readonly VisionPassDispatch[]
+}

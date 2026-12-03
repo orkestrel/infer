@@ -27,6 +27,7 @@ import type {
 	PageGraphicsPerformanceReading,
 	PageGreedy,
 	PageSpeedRow,
+	PageVisionPerformanceReading,
 	PageWebGpuBatchReading,
 } from './setupBrowser.js'
 import type { RegistryFile } from './setupServer.js'
@@ -141,6 +142,7 @@ export const HARNESS_PAGE_ARMS: readonly string[] = Object.freeze([
 	'readPageGraphicsPerformance',
 	'readPageBackwardPerformance',
 	'readPageWebGpuBatch',
+	'readPageVisionPerformance',
 ])
 
 /** Holds the directory, under the workspace's `tmp/`, where the harness writes its readings and Vite its cache. */
@@ -2916,6 +2918,56 @@ export interface SchemaProofReading {
 	readonly unmaskedControlParsesAsJson: boolean
 	readonly unmaskedControlContent: string
 	readonly utf8TokenCount: number
+}
+
+/**
+ * Parses the Chromium WebGPU vision `GraphicsEncoder` reply returned by
+ * `readPageVisionPerformance`.
+ *
+ * @param value - The page reply
+ * @returns The parsed vision performance reading, or undefined when malformed
+ */
+export function parseVisionPerformanceReply(
+	value: unknown,
+): PageVisionPerformanceReading | undefined {
+	if (!isRecord(value)) return undefined
+	const features = parseShaderFeatures(value.features)
+	const encodeMs =
+		isArray(value.encodeMs) && value.encodeMs.every(isNumber) ? value.encodeMs : undefined
+	const encodeAgainMs =
+		isArray(value.encodeAgainMs) && value.encodeAgainMs.every(isNumber)
+			? value.encodeAgainMs
+			: undefined
+	const sampleValues =
+		isArray(value.sampleValues) && value.sampleValues.every(isNumber)
+			? value.sampleValues
+			: undefined
+	if (
+		features === undefined ||
+		encodeMs === undefined ||
+		encodeAgainMs === undefined ||
+		sampleValues === undefined ||
+		!isNumber(value.steadyCreateBufferCalls) ||
+		!isNumber(value.maxBufferBytes) ||
+		!isNumber(value.limitsBuffer) ||
+		!isNumber(value.totalValues) ||
+		!isNumber(value.sampleStride)
+	) {
+		return undefined
+	}
+	const adapter = parsePageAdapter(value.adapter)
+	return {
+		...(adapter === undefined ? {} : { adapter }),
+		features,
+		encodeMs,
+		encodeAgainMs,
+		steadyCreateBufferCalls: value.steadyCreateBufferCalls,
+		maxBufferBytes: value.maxBufferBytes,
+		limitsBuffer: value.limitsBuffer,
+		totalValues: value.totalValues,
+		sampleStride: value.sampleStride,
+		sampleValues,
+	}
 }
 
 /**

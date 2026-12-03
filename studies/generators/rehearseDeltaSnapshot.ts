@@ -291,12 +291,13 @@ async function runLiveCheck(): Promise<{
 			shared: executor.shared,
 		})
 		infer.writeWeights(memory, bytes, header, weights)
+		const module = infer.compileKernel(false, executor.shared)
 		const context = {
 			memory,
 			strict: false,
 			architecture,
 			limit,
-			module: infer.compileKernel(false, executor.shared),
+			...(module === undefined ? {} : { module }),
 		}
 		await executor.start(context)
 		const forward = infer.createKernelForward({ context, weights, executor })

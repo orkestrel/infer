@@ -6636,3 +6636,214 @@ export const BATCH_PREFIXES = 4
  * ```
  */
 export const DELTA_SNAPSHOT_MAX = 65_504
+
+/**
+ * Holds the WGSL compute shaders for the WebGPU vision `GraphicsEncoder` passes not already shared
+ * with `PASS_SOURCES`: fused mean/variance `layernorm`, per-channel `bias`, `tanh` `gelu`, and
+ * unmasked bidirectional online-softmax `attend`.
+ *
+ * @example
+ * ```ts
+ * VISION_PASS_SOURCES.gelu.includes('fn main(') // true
+ * ```
+ */
+export const VISION_PASS_SOURCES: Readonly<
+	Record<'layernorm' | 'bias' | 'gelu' | 'attend', string>
+> = Object.freeze({
+	layernorm: /* wgsl */ `
+struct Shape {
+	source: u32,
+	destination: u32,
+	gain: u32,
+	bias: u32,
+	count: u32,
+	width: u32,
+	epsilon: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> gain: array<u32>;
+@group(0) @binding(2) var<storage, read> bias: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let row = readPlace(place, places);
+	let live = row < shape.count;
+	let src = shape.source + row * shape.width;
+	let dst = shape.destination + row * shape.width;
+	var sum = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			sum = sum + state[src + lane];
+		}
+	}
+	let mean = sumPartials(local, sum) / f32(shape.width);
+	var squares = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let centered = state[src + lane] - mean;
+			squares = squares + centered * centered;
+		}
+	}
+	let scale = inverseSqrt(sumPartials(local, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			state[dst + lane] =
+				(state[src + lane] - mean) * scale * bitcast<f32>(gain[shape.gain + lane]) +
+				bitcast<f32>(bias[shape.bias + lane]);
+		}
+	}
+}
+`,
+	bias: /* wgsl */ `
+struct Shape {
+	destination: u32,
+	bias: u32,
+	width: u32,
+	count: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> bias: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	if (index >= shape.count * shape.width) {
+		return;
+	}
+	state[shape.destination + index] =
+		state[shape.destination + index] + bitcast<f32>(bias[shape.bias + (index % shape.width)]);
+}
+`,
+	gelu: /* wgsl */ `
+struct Shape {
+	offset: u32,
+	length: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	if (index >= shape.length) {
+		return;
+	}
+	let x = state[shape.offset + index];
+	if (x <= -10.0) {
+		state[shape.offset + index] = 0.0;
+		return;
+	}
+	if (x >= 10.0) {
+		return;
+	}
+	let inner = 0.7978845608028654 * x * (1.0 + 0.044715 * x * x);
+	state[shape.offset + index] = 0.5 * x * (1.0 + tanh(inner));
+}
+`,
+	attend: /* wgsl */ `
+struct Shape {
+	projected: u32,
+	attended: u32,
+	patches: u32,
+	heads: u32,
+	head: u32,
+	dimension: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+var<workgroup> qShared: array<f32, 256>;
+var<workgroup> sShared: array<f32, 64>;
+${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let wg = readPlace(place, places);
+	let live = wg < shape.patches * shape.heads;
+	let qPatch = wg / shape.heads;
+	let headIdx = wg % shape.heads;
+	if (live) {
+		let qBase = shape.projected + qPatch * 3u * shape.dimension + headIdx * shape.head;
+		for (var d = local; d < shape.head; d += 64u) {
+			qShared[d] = state[qBase + d];
+		}
+	}
+	workgroupBarrier();
+	let invSqrtHead = inverseSqrt(f32(shape.head));
+	var acc = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+	var runningMax = -3.4028234663852886e38;
+	var runningSum = 0.0;
+	for (var tile = 0u; tile < shape.patches; tile += 64u) {
+		let kIdx = tile + local;
+		var score = -3.4028234663852886e38;
+		if (live && kIdx < shape.patches) {
+			let kBase = shape.projected + kIdx * 3u * shape.dimension + shape.dimension + headIdx * shape.head;
+			var dot = 0.0;
+			for (var d = 0u; d < shape.head; d += 1u) {
+				dot = dot + qShared[d] * state[kBase + d];
+			}
+			score = dot * invSqrtHead;
+		}
+		sShared[local] = score;
+		workgroupBarrier();
+		for (var span = 32u; span > 0u; span >>= 1u) {
+			if (local < span) {
+				sShared[local] = max(sShared[local], sShared[local + span]);
+			}
+			workgroupBarrier();
+		}
+		let tileMax = sShared[0];
+		workgroupBarrier();
+		let newMax = max(runningMax, tileMax);
+		let rescale = select(0.0, exp(runningMax - newMax), tile > 0u);
+		let w = select(0.0, exp(score - newMax), live && kIdx < shape.patches);
+		sShared[local] = w;
+		let tileSum = sumPartials(local, w);
+		let tileEnd = min(shape.patches - tile, 64u);
+		for (var iter = 0u; iter < 4u; iter += 1u) {
+			let d = local + iter * 64u;
+			var a = acc[iter] * rescale;
+			if (live && d < shape.head) {
+				for (var j = 0u; j < tileEnd; j += 1u) {
+					let vBase = shape.projected + (tile + j) * 3u * shape.dimension + 2u * shape.dimension + headIdx * shape.head;
+					a = a + sShared[j] * state[vBase + d];
+				}
+			}
+			acc[iter] = a;
+		}
+		runningMax = newMax;
+		runningSum = runningSum * rescale + tileSum;
+		workgroupBarrier();
+	}
+	if (live) {
+		let outBase = shape.attended + qPatch * shape.dimension + headIdx * shape.head;
+		for (var iter = 0u; iter < 4u; iter += 1u) {
+			let d = local + iter * 64u;
+			if (d < shape.head) {
+				state[outBase + d] = acc[iter] / runningSum;
+			}
+		}
+	}
+}
+`,
+})

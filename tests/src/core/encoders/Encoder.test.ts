@@ -1,11 +1,16 @@
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	computeProjectorLayout,
 	createEncoder,
 	createSerialExecutor,
 	digestBytes,
 	Encoder,
 	isInferError,
 	MemorySource,
+	planVisionPasses,
+	readGGUFHeader,
+	readProjector,
+	resolveVisionShader,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -155,5 +160,94 @@ describe('Encoder', () => {
 		await expect(pending).rejects.toMatchObject({ code: 'DESTROYED' })
 		await expect(encoder.encode(image)).rejects.toMatchObject({ code: 'DESTROYED' })
 		await encoder.destroy()
+	})
+
+	it('plans WebGPU vision passes, shader rewrites, and limit or shape refusals via planVisionPasses and resolveVisionShader', () => {
+		const { projector, limit } = requireValue(NARROW, 'the narrow projector')
+		const bytes = buildTinyProjector(projector)
+		const header = readGGUFHeader(bytes)
+		const shape = readProjector(header.metadata)
+		const weights = computeProjectorLayout(shape, limit, header.tensors)
+		const limits = {
+			buffer: 1 << 30,
+			binding: 1 << 29,
+			bindings: 8,
+			alignment: 256,
+			groups: 65_535,
+			invocations: 256,
+			storage: 16_384,
+		}
+		const plan = planVisionPasses({
+			projector: shape,
+			weights,
+			limit,
+			columns: shape.merge,
+			rows: shape.merge,
+			limits,
+		})
+		expect(plan.buffers[0]).toBeGreaterThan(0)
+		expect(plan.buffers[1]).toBeGreaterThan(0)
+		expect(plan.buffers[2]).toBeGreaterThanOrEqual(16)
+		expect(plan.stem.map((pass) => pass.program)).toStrictEqual([
+			'multiply',
+			'multiply',
+			'add',
+			'bias',
+			'add',
+		])
+		expect(plan.blocks).toHaveLength(shape.layers)
+		expect(plan.blocks[0]?.map((pass) => pass.program)).toStrictEqual([
+			'layernorm',
+			'multiply',
+			'bias',
+			'rotate',
+			'attend',
+			'multiply',
+			'bias',
+			'add',
+			'layernorm',
+			'multiply',
+			'bias',
+			'gelu',
+			'multiply',
+			'bias',
+			'add',
+		])
+		expect(plan.head.map((pass) => pass.program)).toStrictEqual([
+			'layernorm',
+			'multiply',
+			'bias',
+			'gelu',
+			'multiply',
+			'bias',
+		])
+		const firstNorm = requireValue(plan.blocks[0]?.[0], 'the block attention layernorm pass')
+		const [plainSource, plainEntry] = resolveVisionShader(firstNorm)
+		const [subSource, subEntry] = resolveVisionShader(firstNorm, { subgroups: true, f16: true })
+		expect([plainEntry, subEntry]).toStrictEqual(['main', 'main'])
+		expect(plainSource).not.toContain('enable subgroups;')
+		expect(subSource).toContain('enable subgroups;')
+
+		const attendPass = requireValue(plan.blocks[0]?.[4], 'the vision attend pass')
+		const [attendSub] = resolveVisionShader(attendPass, { subgroups: true })
+		expect(attendSub).toContain('enable subgroups;')
+
+		const badGrid = captureError(() =>
+			planVisionPasses({ projector: shape, weights, limit, columns: 1, rows: 1, limits }),
+		)
+		const badLimit = captureError(() =>
+			planVisionPasses({
+				projector: shape,
+				weights,
+				limit,
+				columns: shape.merge,
+				rows: shape.merge,
+				limits: { ...limits, binding: 128 },
+			}),
+		)
+		expect([
+			isInferError(badGrid) ? badGrid.code : badGrid,
+			isInferError(badLimit) ? badLimit.code : badLimit,
+		]).toStrictEqual(['ARGUMENT', 'DEVICE'])
 	})
 })

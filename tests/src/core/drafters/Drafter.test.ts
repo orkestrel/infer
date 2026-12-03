@@ -254,12 +254,13 @@ describe('Drafter', () => {
 		})
 		const { dimension } = TINY_HYBRID_ARCHITECTURE
 		const states = buildDrafterStates(TOKENS.length - 1, dimension, 5)
-		const runOne = await drafter.draft(
+		const draft = requireValue(drafter.draft?.bind(drafter), 'the drafter.draft method')
+		const runOne = await draft(
 			TOKENS,
 			states,
 			createSampler({ temperature: 0.8, topK: 8, seed: 19 }),
 		)
-		const runTwo = await drafter.draft(
+		const runTwo = await draft(
 			TOKENS,
 			states,
 			createSampler({ temperature: 0.8, topK: 8, seed: 19 }),
@@ -272,13 +273,11 @@ describe('Drafter', () => {
 		}
 		expect(runOne.map((item) => item.token)).toStrictEqual(runTwo.map((item) => item.token))
 
-		await expect(drafter.draft(TOKENS, states, { seed: 1, sample: () => 0 })).rejects.toMatchObject(
-			{
-				code: 'UNSUPPORTED',
-			},
-		)
+		await expect(draft(TOKENS, states, { seed: 1, sample: () => 0 })).rejects.toMatchObject({
+			code: 'UNSUPPORTED',
+		})
 		await expect(
-			drafter.draft(
+			draft(
 				[1],
 				[],
 				createSampler({ temperature: 0.8, seed: 7 }),
@@ -287,7 +286,7 @@ describe('Drafter', () => {
 		).rejects.toMatchObject({ code: 'ABORT' })
 		await drafter.destroy()
 		await expect(
-			drafter.draft([1], [], createSampler({ temperature: 0.8, seed: 7 })),
+			draft([1], [], createSampler({ temperature: 0.8, seed: 7 })),
 		).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 })

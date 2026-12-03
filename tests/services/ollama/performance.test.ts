@@ -1,17 +1,26 @@
 import { requireValue } from '@orkestrel/test'
-import { createTokenizer, readGGUF } from '@src/core'
-import { createFileSource } from '@src/server'
+import {
+	createEncoder,
+	createThreadExecutor,
+	createTokenizer,
+	readGGUF,
+	readGGUFHeader,
+	readProjector,
+} from '@src/core'
+import { createFileSource, createNodeThreadHost } from '@src/server'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
-import { computeMedian, cutState, SPEED_RUNS, SPEED_TOKENS } from '../../setup.js'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { buildTinyImage, computeMedian, cutState, SPEED_RUNS, SPEED_TOKENS } from '../../setup.js'
 import {
 	callHarnessPage,
 	HARNESS_DECODE,
 	HARNESS_PROMPTS,
 	HARNESS_ROUNDS,
+	HARNESS_WORKERS,
 	openHarnessPage,
 	parseBackwardPerformanceReply,
 	parseGraphicsPerformanceReply,
+	parseVisionPerformanceReply,
 	parseWebGpuBatchReply,
 	readBatchThroughput,
 	readCpuBackward,
@@ -283,6 +292,87 @@ describe('live runtime performance proofs', () => {
 				expect(reading.prefixHits).toBeGreaterThan(0)
 				expect(reading.tokensMatch).toBe(true)
 				expect(batchMedian).toBeGreaterThan(isolatedMedian)
+			} finally {
+				await host.destroy()
+				await served.destroy()
+			}
+		},
+	)
+
+	it(
+		'measures GraphicsEncoder 640x480 WebGPU encode latency and parity against CPU Encoder on Qwen3.5-0.8B',
+		{ timeout: 300_000 },
+		async () => {
+			const source = await createFileSource(join(QWEN35_ROOT, 'projector.gguf'))
+			const header = readGGUFHeader(
+				await source.read(0, Math.min(source.size, 8 * 1024 * 1024)),
+				source.size,
+			)
+			const projector = readProjector(header.metadata)
+			const image = buildTinyImage(projector, 20, 15, 7)
+
+			const cpuEncoder = await createEncoder(source, {
+				executor: createThreadExecutor(createNodeThreadHost({ size: HARNESS_WORKERS })),
+				strict: false,
+				limit: 512,
+			})
+			onTestFinished(() => cpuEncoder.destroy())
+			await cpuEncoder.encode(image)
+			const cpuStarted = performance.now()
+			const cpuEmbedding = await cpuEncoder.encode(image)
+			const cpuMs = performance.now() - cpuStarted
+			await cpuEncoder.destroy()
+
+			const served = await serveModelFile(source)
+			const host = await openHarnessPage({ switched: true, timeout: 120_000 })
+			try {
+				const gpu = requireValue(
+					parseVisionPerformanceReply(
+						await callHarnessPage(
+							host,
+							'readPageVisionPerformance',
+							{
+								url: served.url,
+								limit: 512,
+								columns: 20,
+								rows: 15,
+								seed: 7,
+								rounds: 3,
+							},
+							240_000,
+						),
+					),
+					'the WebGPU vision encoder reading',
+				)
+				const gpuMedianMs = computeMedian(gpu.encodeMs)
+				const calibration = summarizeRatio(gpu.encodeAgainMs, gpu.encodeMs)
+				const sampleExpected = gpu.sampleValues.map(
+					(_, idx) => cpuEmbedding.values[idx * gpu.sampleStride] ?? 0,
+				)
+				const maxAbsDiff = gpu.sampleValues.reduce(
+					(best, val, idx) => Math.max(best, Math.abs(val - (sampleExpected[idx] ?? 0))),
+					0,
+				)
+				const dot = gpu.sampleValues.reduce(
+					(sum, val, idx) => sum + val * (sampleExpected[idx] ?? 0),
+					0,
+				)
+				const gpuSq = gpu.sampleValues.reduce((sum, val) => sum + val * val, 0)
+				const cpuSq = sampleExpected.reduce((sum, val) => sum + val * val, 0)
+				const cosine = dot / Math.max(1e-12, Math.sqrt(gpuSq * cpuSq))
+				const speedup = cpuMs / gpuMedianMs
+				console.info(
+					`performance GraphicsEncoder Qwen3.5-0.8B 640x480 (1200 patches, 300 tokens, Chromium WebGPU ${JSON.stringify(gpu.adapter)}, features ${JSON.stringify(gpu.features)}): gpu median ${gpuMedianMs.toFixed(1)} ms (runs ${gpu.encodeMs.map((m) => m.toFixed(1)).join(', ')}, cal ${calibration.median.toFixed(3)}) vs CPU (${HARNESS_WORKERS} workers) ${cpuMs.toFixed(1)} ms, speedup ${speedup.toFixed(2)}x, maxAbsDiff ${maxAbsDiff.toExponential(2)}, cos ${cosine.toFixed(6)}, steady createBuffer ${gpu.steadyCreateBufferCalls}, maxBuffer ${(gpu.maxBufferBytes / 2 ** 20).toFixed(1)} MiB`,
+				)
+				expect(gpu.adapter?.fallback).toBe(false)
+				expect(gpu.totalValues).toBe(cpuEmbedding.values.length)
+				expect(gpu.steadyCreateBufferCalls).toBe(0)
+				expect(gpu.maxBufferBytes).toBeLessThanOrEqual(TWO_GIB)
+				expect(calibration.median).toBeGreaterThanOrEqual(FIRST_BAND.low)
+				expect(calibration.median).toBeLessThanOrEqual(FIRST_BAND.high)
+				expect(maxAbsDiff).toBeLessThanOrEqual(1e-2)
+				expect(cosine).toBeGreaterThanOrEqual(0.999_99)
+				expect(gpuMedianMs).toBeLessThan(cpuMs)
 			} finally {
 				await host.destroy()
 				await served.destroy()

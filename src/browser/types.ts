@@ -11,6 +11,7 @@ import type {
 	InferErrorCode,
 	InferErrorContext,
 	PrefillResult,
+	ProjectorLayout,
 	RotaryPosition,
 	RoundResult,
 	ScoreResult,
@@ -19,6 +20,7 @@ import type {
 	SelectResult,
 	SequenceEntry,
 	ShaderFeatures,
+	VisionContext,
 	WeightLayout,
 } from '@src/core'
 
@@ -694,4 +696,48 @@ export interface GraphicsWorkLayout {
 		/** Holds the temporary LoRA projection offset. */
 		readonly scratch: number
 	}
+}
+
+/**
+ * Configures a WebGPU vision `GraphicsEncoder` constructed directly over an existing `GPUDevice`
+ * and `VisionContext`.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsEncoderOptions = { context, weights, digest }
+ * ```
+ */
+export interface GraphicsEncoderOptions {
+	/** Holds the vision context whose memory holds the projector's weights. */
+	readonly context: VisionContext
+	/** Holds where the projector's weights sit in the context's memory. */
+	readonly weights: ProjectorLayout
+	/** Holds the 64-character lowercase SHA-256 digest of the bound projector file. */
+	readonly digest: Digest
+	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
+	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Configures what `createGraphicsEncoder` loads a projector file and acquires a WebGPU device
+ * with.
+ *
+ * @example
+ * ```ts
+ * const input: GraphicsEncoderInput = { limit: 512, request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface GraphicsEncoderInput {
+	/** If `true`, disables optional `f16` staging unless explicitly requested. Default: `false`. */
+	readonly strict?: boolean
+	/** Holds the most image tokens one `encode` reads. Default: `ENCODER_LIMIT`. */
+	readonly limit?: number
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds the device limits requested from the WebGPU adapter. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
+	readonly features?: Partial<ShaderFeatures>
+	/** Cancels loading and device setup; rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
 }

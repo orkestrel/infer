@@ -236,7 +236,7 @@ async function runLiveCheck(): Promise<{
 			for (let round = 0; round <= LIVE_ROUNDS; round += 1) {
 				const order = round % 2 === 0 ? arms : arms.toReversed()
 				for (const entry of LIVE_PROMPTS) {
-					const rendered = format.render([{ role: 'user', content: entry.question }], {})
+					const rendered = format.render([{ id: 'u1', role: 'user', content: entry.question }], {})
 					const prompt = Array.from(backbone.tokenizer.encode(rendered))
 					const seed = 700 + round
 					for (const { arm, draft } of order) {
@@ -273,7 +273,7 @@ async function runLiveCheck(): Promise<{
 			// Verify greedy T=0 drafted matches greedy plain bit-for-bit on prompt 0.
 			const checkPrompt = Array.from(
 				backbone.tokenizer.encode(
-					format.render([{ role: 'user', content: LIVE_PROMPTS[0]?.question ?? '' }], {}),
+					format.render([{ id: 'u0', role: 'user', content: LIVE_PROMPTS[0]?.question ?? '' }], {}),
 				),
 			)
 			const plainZero: number[] = []
