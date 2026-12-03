@@ -7,7 +7,7 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/infer/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, `VERDICT: PASS`; closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), and Step 6b Phase 2 (`../worker` `ad43d4f` + `../infer-pwa` `7a8b15e`, closed locally; closing item 24) are closed. Closed items leave this file without reusing their numbers. Steps **6c–10** cover `0.0.4+`.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, `VERDICT: PASS`; closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), and Step 6b Phase 2 (`../worker` `v0.0.29` `6cddd8a` live on npm + `../infer-pwa` `a87e173` refactored onto `@orkestrel/middleware@^0.0.39` and `@orkestrel/worker@^0.0.29`; closing item 24) are closed. Closed items leave this file without reusing their numbers. Steps **6c–10** cover `0.0.4+`.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
@@ -76,13 +76,13 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   support Hugging Face after publication): extend `importBase` and `importShards` beyond
   Llama checkpoints to import raw Qwen3.5 Safetensors base checkpoints into GGUF, on the user's word
   after `0.0.1` publishes.
-- **27.** **SSD/OPFS capacity-multiplier streaming and hot-swap** (`.orkestrel/infer/research/ssd-paging.md`,
-  2 to 2.5 h shared pager plus adapter work): build one positioned-slice pager (`ByteSourceInterface` /
-  Chromium OPFS `SyncAccessHandle` in Worker + Node `FileSource`) with Hawkes-`GDSF` frequency-cost
-  eviction (replacing plain LRU) supporting (a) optional 2-layer ping-pong dense streaming for models
-  exceeding `2 GiB` GPU / `4 GiB` WASM32 limits, (b) MoE cold-expert paging alongside LRU/Hawkes
-  hot-expert caching under item 21, and (c) multi-model OPFS hot-swapping under item 24; triggered on
-  the first oversized file or Step 6/8 integration.
+- **27.** **SSD/OPFS capacity-multiplier streaming** (`.orkestrel/infer/research/ssd-paging.md`,
+  2 to 2.5 h shared pager plus adapter work; Track B, deferred while `granitemoe` fits resident at
+  834 MB): build one positioned-slice pager (`ByteSourceInterface` / Chromium OPFS `SyncAccessHandle` in
+  Worker + Node `FileSource`) with Hawkes-`GDSF` frequency-cost eviction (replacing plain LRU)
+  supporting (a) optional 2-layer ping-pong dense streaming for models exceeding `2 GiB` GPU /
+  `4 GiB` WASM32 limits and (b) MoE cold-expert paging alongside LRU/Hawkes hot-expert caching under
+  item 21 (`infer-pwa` OPFS hot-swap closed under item 24 without requiring this pager).
 - **28.** **`@orkestrel/template` `Infinity` expression alignment** (triggered on next `@orkestrel/template`
   release past `0.0.20`): re-enable `{{ 1e400 }}` non-finite literal parity in `ChatTemplate` /
   `tests/setup.ts` once `isTemplateExpression` aligns with `decodeTemplateNumber` /
@@ -97,46 +97,38 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (Step 7a opening, `1 to 1.5 h`, paired with `@orkestrel/train` `#18`; `math-physics-frontiers.md` `P3`):
   add stateless `u32` hash dithering `(seed, step, tensor, index)` to `encodeCompactTensor` (`BF16`
   overlays, zero extra bytes, exact zero-delta preservation, bit-exact `5 + 5` checkpoint resume).
-- **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step 6a
-  `0.5 h` CPU+WebGPU rehearsal, then Step 8 `3 to 4 h` if rehearsal shows `>= 15%` step-time
-  or `>= 10%` peak-memory gain on the whole-step denominator; `math-physics-frontiers.md` `P6`): replace
-  64 sequential rank-1 steps with `(I + L) T = I` triangular solves and chunk `GEMM`s (`2.75 MiB`
-  WebGPU buffer scratch vs `65.50 MiB`; `3.27 MiB` vs `65.56 MiB` CPU+host arrays), using pairwise
-  difference decays `exp(Lambda_t - Lambda_s)` exclusively.
-  **Step 6a whole-step rehearsal ruled `GO` (`studies/generators/rehearseWY.ts`, `tmp/units/u4-wy-rehearsal.json`, 2026-12-02):**
-  Hardware `'timestamp-query'` profiling of real `GraphicsBackward` on `Qwen3.5-0.8B` (`L = 256`, `K = 64`,
-  `r = 8`, 3 timed steps, `17,139` compute passes per step, `0` invalid passes) measured `9,436.0 ms` full
-  wall step (`9,018.4 ms` total GPU compute passes), with `deltaRecurBwd` consuming `2,252.3 ms` (`23.87%`
-  of wall step / `24.97%` of GPU passes: `fwdTraj` `1,098.2 ms`, `bwdHead` `1,153.4 ms`, `reduceGrouped`
-  `0.78 ms`). In 15 standalone 1-block (`H = 16`, `D = 128`, `C = 64`) forward + backward runs, WebGPU
-  dropped `14.8 ms -> 3.0 ms` median (`79.7%` kernel speedup) and CPU dropped `392.81 ms -> 120.48 ms`
-  (`69.3%`), yielding **`19.03%` projected whole-step wall gain (`19.91%` GPU compute pass gain)**,
-  clearing the `>= 15%` step-time gate on the whole-step denominator. That projection assumes the
-  standalone `0.2027x` (`3.0 / 14.8 ms`, `1:1` forward:backward) kernel ratio carries over to
-  `GraphicsBackward`'s `2:1` `fwdTraj`/`bwdHead` mix (the `>= 15%` gate holds while real Compact
-  `WY <= 0.372x` real sequential recurrence, to be re-measured on the Step 8 port). Scratch savings of `62.75 MiB`
-  WebGPU (`65.50 MiB -> 2.75 MiB`, `5.97%` of the `1,051.8 MiB` step peak) and `62.30 MiB` CPU
-  (`65.56 MiB -> 3.27 MiB`, `5.92%`) miss the `>= 10%` memory gate alone, so `GO` rests on whole-step
-  time. Parity max scaled error `1.5e-7` normal and `1.0e-7` stiff on CPU, `9.8e-7` and `4.9e-7` on
-  WebGPU; the naive `exp(Lambda_t) / exp(Lambda_s)` quotient returns `79,872` non-finite outputs at
-  `Lambda = -256`. Step 8 keeps this item.
+- **34.** **Difference-form Compact `WY` (`C = 64`) Chunkwise Gated DeltaNet backward & prefill** (Step
+  **8a**, `3 to 4 h`, promoted runnable beside Step 7a; `math-physics-frontiers.md` `P6`): replace 64
+  sequential rank-1 steps with `(I + L) T = I` triangular solves and chunk `GEMM`s (`2.75 MiB` WebGPU /
+  `3.27 MiB` CPU scratch vs `~65.5 MiB`), using pairwise difference decays `exp(Lambda_t - Lambda_s)`
+  exclusively. Step 6a whole-step hardware rehearsal (`rehearseWY.ts`, `u4-wy-rehearsal.json`) ruled
+  **`GO`** on `19.03%` projected whole-step wall gain (`19.91%` GPU compute gain from `23.87%` real
+  `deltaRecurBwd` share); Step 8a port keeps the gate `Compact WY <= 0.372x` sequential recurrence.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
   `U_256` rotation is permanently closed by `P1` isotropic crest inflation.
-- **36.** **First-class PDF support (`@orkestrel/pdf` + `@orkestrel/infer` `encodePDF` / `renderPDFImages`)**
-  (Step 6c, `14 to 19 h` + audit; blind design round + user rulings 2026-12-02 + viability probes
-  `P1`–`P5` in `tmp/probes/pdf-probe-results.json`, `GO`):
+- **36.** **First-class PDF support (`@orkestrel/pdf` + `@orkestrel/infer` `encodePDFPages` / `renderPDFImages`)**
+  (Step 6c; M1 + M2 + R1–R4 landed locally in `../pdf` @ `96720f6`; remaining `8.5 to 13.0 h` +
+  audit across M3a text/profile -> M4 `infer` dogfooding -> `pdf@0.0.1` + `infer@0.0.4` + `train`
+  publish wave -> M3b `./browser` + `./server` workers `@orkestrel/pdf@0.0.2`):
   - **User rulings (2026-12-02):** (1) build a standalone environment-agnostic pure-TS (plus runtime
     WASM/WebGPU only where measured worthwhile) `@orkestrel/pdf` package, using PDFium WASM
     (`@hyzyla/pdfium`, Apache-2.0) strictly as an external dev/test comparison oracle (like Ollama /
     `llama.cpp`) — never as a runtime dependency or pluggable backend seam; (2) defer
-    `@orkestrel/image` extraction until `@orkestrel/pdf` proves itself and image duplication is
-    concrete; (3) support `Uint8Array | PDFSourceInterface` (`PDFMemorySource`, `PDFHTTPSource`,
-    `PDFFileSource`, `PDFBlobSource`, structurally compatible with `ByteSourceInterface`) and
-    strip-streaming rasterization for large PDFs and large pages from day 1; (4) ship zero-copy
-    `encodePDF` + `renderPDFImages` in `@orkestrel/infer` first, deferring `Message.images`
-    overloading until coordinated with `@orkestrel/agent`.
+    `@orkestrel/image` extraction until `@orkestrel/pdf` proves itself and duplication is concrete
+    (recorded in `#37`); (3) support `Uint8Array | PDFSourceInterface` (`PDFMemorySource`,
+    `PDFHTTPSource`, `PDFFileSource`, `PDFBlobSource`) and strip-streaming rasterization for large PDFs
+    and large pages from day 1; (4) ship zero-copy `encodePDFPages` + `renderPDFImages` in
+    `@orkestrel/infer` first (`swap.js --pin` dogfooding before `pdf@0.0.1` publish), deferring
+    `Message.images` overloading until coordinated with `@orkestrel/agent`. M3b adding
+    `@orkestrel/worker` as a runtime dependency of `pdf` (`./browser` & `./server` only; core free of
+    it) awaits explicit confirmation alongside Step 6c release.
+  - **Measured progress (`M1`–`M2` + `R1`–`R4`, `../pdf` @ `96720f6`):** `177` src tests, `88` guide
+    tests (`0` drift), `0/87` scaffold drift, `0` surface collisions; external PDFium WASM oracle
+    `invoice.pdf` MAE `1.7987` (`18x` strip RAM), `twocolumn.pdf` MAE `1.7262` (`18x`), `scanned.pdf`
+    `0.0842`/`0`/`0`/`0`, `large.pdf` p50 `0.031` (`2.45%` selective reads, `40x` strip RAM `368,640 B`).
+    M4 closes the open live `6/6` `Qwen3.5-0.8B` parity check on pure-TS antialiased renders.
   - **Measured viability (`P1`–`P5`):**
     - `P1` (codec & hygiene): pure-TS bounded inflate matched `DecompressionStream` (`59.2 ms` vs
       `56.72 ms` on `16 MiB`, `bitEqual: true`) and aborted `bomb-flate.pdf` (`LIMIT`); `896x1152` RGB
@@ -162,3 +154,8 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
       (`368,640 B`, `40x` reduction); 1-sample binary scanlines scored `5/6` on `Qwen3.5-0.8B`
       (misread `438.86` as `$438.88`), establishing 4×4/analytic antialiasing (`MAE < 2.0`, `6/6` VLM
       parity) as a Milestone M2 acceptance bar.
+- **37.** **Shared image, codec, and byte-source extraction evaluation (decided at Step 6c close):**
+  concrete duplication between `@orkestrel/infer` and `@orkestrel/pdf` is now established (two JPEG
+  decoders, two bounded inflaters, identical `PDFSourceInterface` / `ByteSourceInterface` contracts).
+  After Step 6c ships cleanly, evaluate centralizing shared image/byte-source/codec primitives into
+  `@orkestrel/codec` and `@orkestrel/image`.
