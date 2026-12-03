@@ -97,14 +97,6 @@ interface StepReport {
 	readonly steps: readonly StepSample[]
 }
 
-interface ProfileQuerySet {
-	readonly count: number
-	readonly entries: readonly string[]
-	readonly querySet: GPUQuerySet
-	readonly resolve: GPUBuffer
-	readonly read: GPUBuffer
-}
-
 interface PassRecord {
 	readonly entry: string
 	readonly durationMs: number
@@ -114,7 +106,23 @@ interface PassRecord {
 // Raw script text is required by Playwright addInitScript to wrap WebGPU prototypes before page load.
 const PROFILE_INIT = `(() => {
 	const CAP = 4096
-	const state = { enabled: false, feature: false, errors: [], sets: [], entries: new WeakMap(), encoders: new WeakMap(), passes: new WeakMap() }
+	const state = {
+		enabled: false,
+		feature: false,
+		errors: [],
+		sets: [],
+		entries: new WeakMap(),
+		encoders: new WeakMap(),
+		passes: new WeakMap(),
+		clear() {
+			state.sets = []
+		},
+		drain() {
+			const drained = state.sets
+			state.sets = []
+			return drained
+		},
+	}
 	globalThis.__profile = state
 	const request = GPUAdapter.prototype.requestDevice
 	GPUAdapter.prototype.requestDevice = async function (descriptor) {
@@ -238,11 +246,14 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 			const span = { tokens: Uint32Array.from(input.tokens), prompt: input.prompt }
 			const steps: StepSample[] = []
 			const stepNumbers = Array.from({ length: input.timed + 1 }, (_, index) => index + 1)
+			const clearSets: unknown = Reflect.get(profile, 'clear')
+			const drainSets: unknown = Reflect.get(profile, 'drain')
+			if (typeof clearSets !== 'function' || typeof drainSets !== 'function') {
+				return { error: 'profile bridge lacks clear() or drain()' }
+			}
 			for (const step of stepNumbers) {
 				const timed = step > 1
-				const rawSets: unknown = Reflect.get(profile, 'sets')
-				const sets: ProfileQuerySet[] = Array.isArray(rawSets) ? rawSets : []
-				sets.length = 0
+				Reflect.apply(clearSets, profile, [])
 				Reflect.set(profile, 'enabled', timed)
 				const started = performance.now()
 				await backward.zero()
@@ -259,24 +270,47 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 				const wallMs = performance.now() - started
 				Reflect.set(profile, 'enabled', false)
 				if (!timed) continue
+				const rawSets: unknown = Reflect.apply(drainSets, profile, [])
+				if (!Array.isArray(rawSets)) {
+					return { error: 'profile bridge drain() did not return an array' }
+				}
 				const passLog: PassRecord[] = []
-				for (const querySet of sets) {
-					await querySet.read.mapAsync(browser.PASS_USAGE.map)
-					const stamps = new BigUint64Array(querySet.read.getMappedRange().slice(0))
-					querySet.read.unmap()
-					for (let index = 0; index < querySet.count; index += 1) {
+				for (let setIndex = 0; setIndex < rawSets.length; setIndex += 1) {
+					const rawItem: unknown = rawSets[setIndex]
+					if (typeof rawItem !== 'object' || rawItem === null) {
+						return { error: 'profile bridge returned a non-object query set record' }
+					}
+					const count: unknown = Reflect.get(rawItem, 'count')
+					const entries: unknown = Reflect.get(rawItem, 'entries')
+					const querySet: unknown = Reflect.get(rawItem, 'querySet')
+					const resolveBuffer: unknown = Reflect.get(rawItem, 'resolve')
+					const readBuffer: unknown = Reflect.get(rawItem, 'read')
+					if (
+						typeof count !== 'number' ||
+						!Array.isArray(entries) ||
+						!entries.every((entry: unknown): entry is string => typeof entry === 'string') ||
+						!(querySet instanceof GPUQuerySet) ||
+						!(resolveBuffer instanceof GPUBuffer) ||
+						!(readBuffer instanceof GPUBuffer)
+					) {
+						return { error: 'profile bridge returned a malformed query set record' }
+					}
+					await readBuffer.mapAsync(browser.PASS_USAGE.map)
+					const stamps = new BigUint64Array(readBuffer.getMappedRange().slice(0))
+					readBuffer.unmap()
+					for (let index = 0; index < count; index += 1) {
 						const begin = stamps[index * 2] ?? 0n
 						const end = stamps[index * 2 + 1] ?? 0n
 						const valid = end > begin
 						passLog.push({
-							entry: querySet.entries[index] ?? 'unknown',
+							entry: entries[index] ?? 'unknown',
 							durationMs: valid ? Number(end - begin) / 1e6 : 0,
 							valid,
 						})
 					}
-					querySet.querySet.destroy()
-					querySet.resolve.destroy()
-					querySet.read.destroy()
+					querySet.destroy()
+					resolveBuffer.destroy()
+					readBuffer.destroy()
 				}
 				const validPasses = passLog.filter((record) => record.valid)
 				const entryNames = Array.from(new Set(validPasses.map((record) => record.entry)))
@@ -311,7 +345,9 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 					head: architecture.delta === undefined ? 0 : architecture.delta.head,
 					chunk: core.DELTA_WY_CHUNK,
 				},
-				deviceErrors: Array.isArray(rawErrors) ? rawErrors.map(String) : [],
+				deviceErrors: Array.isArray(rawErrors)
+					? rawErrors.map((entry: unknown) => String(entry))
+					: [],
 				steps,
 			}
 		} finally {

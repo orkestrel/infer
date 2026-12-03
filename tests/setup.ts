@@ -18291,14 +18291,14 @@ export function computeDeltaSequentialReference(
 			const betaValue = beta[step * values + headIndex] ?? 0
 			const decayValue = Math.exp(logDecay[step * values + headIndex] ?? 0)
 			const previousStateOffset = previousBase + headIndex * head * head
-			const headGradOffset = headIndex * head * head
-			let gradBetaSum = 0
-			let gradLogSum = 0
+			const headGradientOffset = headIndex * head * head
+			let gradientBetaSum = 0
+			let gradientLogSum = 0
 			for (let line = 0; line < head; line += 1) {
 				const rowOffset = line * head
 				const stateOffset = previousStateOffset + rowOffset
-				const gradStateOffset = headGradOffset + rowOffset
-				const scaledGradOut = (dOut[valueOffset + line] ?? 0) * scale
+				const gradientStateOffset = headGradientOffset + rowOffset
+				const scaledGradientOutput = (dOut[valueOffset + line] ?? 0) * scale
 				let predicted = 0
 				for (let column = 0; column < head; column += 1) {
 					predicted +=
@@ -18306,34 +18306,36 @@ export function computeDeltaSequentialReference(
 				}
 				const residualLine = (v[valueOffset + line] ?? 0) - predicted
 				const change = residualLine * betaValue
-				let gradDotKey = 0
+				let gradientDotKey = 0
 				for (let column = 0; column < head; column += 1) {
 					const decayedState = (trajectory[stateOffset + column] ?? 0) * decayValue
 					const updatedState = decayedState + change * (k[queryOffset + column] ?? 0)
-					dQ[queryOffset + column] = (dQ[queryOffset + column] ?? 0) + scaledGradOut * updatedState
-					const gradState =
-						(dStateIn[gradStateOffset + column] ?? 0) +
-						scaledGradOut * (q[queryOffset + column] ?? 0)
-					dStateIn[gradStateOffset + column] = gradState
-					gradDotKey += gradState * (k[queryOffset + column] ?? 0)
-					dK[queryOffset + column] = (dK[queryOffset + column] ?? 0) + gradState * change
+					dQ[queryOffset + column] =
+						(dQ[queryOffset + column] ?? 0) + scaledGradientOutput * updatedState
+					const gradientState =
+						(dStateIn[gradientStateOffset + column] ?? 0) +
+						scaledGradientOutput * (q[queryOffset + column] ?? 0)
+					dStateIn[gradientStateOffset + column] = gradientState
+					gradientDotKey += gradientState * (k[queryOffset + column] ?? 0)
+					dK[queryOffset + column] = (dK[queryOffset + column] ?? 0) + gradientState * change
 				}
-				gradBetaSum += gradDotKey * residualLine
-				const gradValueLine = gradDotKey * betaValue
-				dV[valueOffset + line] = gradValueLine
-				const gradPredicted = -gradValueLine
+				gradientBetaSum += gradientDotKey * residualLine
+				const gradientValueLine = gradientDotKey * betaValue
+				dV[valueOffset + line] = gradientValueLine
+				const gradientPredicted = -gradientValueLine
 				for (let column = 0; column < head; column += 1) {
 					const previousState = trajectory[stateOffset + column] ?? 0
-					const gradState = dStateIn[gradStateOffset + column] ?? 0
+					const gradientState = dStateIn[gradientStateOffset + column] ?? 0
 					dK[queryOffset + column] =
-						(dK[queryOffset + column] ?? 0) + previousState * decayValue * gradPredicted
-					const gradDecayedState = gradState + gradPredicted * (k[queryOffset + column] ?? 0)
-					gradLogSum += decayValue * gradDecayedState * previousState
-					dStateIn[gradStateOffset + column] = decayValue * gradDecayedState
+						(dK[queryOffset + column] ?? 0) + previousState * decayValue * gradientPredicted
+					const gradientDecayedState =
+						gradientState + gradientPredicted * (k[queryOffset + column] ?? 0)
+					gradientLogSum += decayValue * gradientDecayedState * previousState
+					dStateIn[gradientStateOffset + column] = decayValue * gradientDecayedState
 				}
 			}
-			dBeta[step * values + headIndex] = gradBetaSum
-			dLog[step * values + headIndex] = gradLogSum
+			dBeta[step * values + headIndex] = gradientBetaSum
+			dLog[step * values + headIndex] = gradientLogSum
 		}
 	}
 	return {

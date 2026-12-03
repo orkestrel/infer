@@ -27208,31 +27208,31 @@ export function backwardDeltaWY(
 			writes,
 		},
 		gradients: {
-			cumulative: gradCumulative,
-			boundary: gradBoundary,
-			beta: gradBeta,
-			writes: gradWrites,
-			targets: gradTargets,
-			state: gradStateKeys,
-			output: scaledGradOutput,
-			queries: gradQueries,
-			keys: gradKeys,
+			cumulative: gradientCumulative,
+			boundary: gradientBoundary,
+			beta: gradientBeta,
+			writes: gradientWrites,
+			targets: gradientTargets,
+			state: gradientStateKeys,
+			output: scaledGradientOutput,
+			queries: gradientQueries,
+			keys: gradientKeys,
 		},
 	} = scratch
 	const decayExponential = strict ? exponentiate : Math.exp
 	const queryKeyLength = count * keys * head
-	gradQueries.fill(0, 0, queryKeyLength)
-	gradKeys.fill(0, 0, queryKeyLength)
+	gradientQueries.fill(0, 0, queryKeyLength)
+	gradientKeys.fill(0, 0, queryKeyLength)
 	const headSquare = head * head
 	for (let headIndex = 0; headIndex < values; headIndex += 1) {
 		const groupIndex = headIndex % keys
 		const groupHeadOffset = groupIndex * head
 		const valueHeadOffset = headIndex * head
 		const headStateBase = headIndex * headSquare
-		gradCumulative.fill(0, 0, count)
-		gradBoundary.fill(0, 0, count)
-		gradWrites.fill(0, 0, count * head)
-		gradTargets.fill(0, 0, count * head)
+		gradientCumulative.fill(0, 0, count)
+		gradientBoundary.fill(0, 0, count)
+		gradientWrites.fill(0, 0, count * head)
+		gradientTargets.fill(0, 0, count * head)
 		let cumulativeLog = 0
 		for (let step = 0; step < count; step += 1) {
 			cumulativeLog += logDecay[step * values + headIndex] ?? 0
@@ -27246,7 +27246,7 @@ export function backwardDeltaWY(
 				headQueries[panelOffset + lane] = q[queryRow + lane] ?? 0
 				headKeys[panelOffset + lane] = k[queryRow + lane] ?? 0
 				headValues[panelOffset + lane] = v[valueRow + lane] ?? 0
-				scaledGradOutput[panelOffset + lane] = (dOut[valueRow + lane] ?? 0) * scale
+				scaledGradientOutput[panelOffset + lane] = (dOut[valueRow + lane] ?? 0) * scale
 			}
 		}
 		const cumulativeEnd = cumulative[count - 1] ?? 0
@@ -27328,144 +27328,147 @@ export function backwardDeltaWY(
 				}
 			}
 		}
-		let gradBoundaryEndState = 0
+		let gradientBoundaryEndState = 0
 		for (let line = 0; line < head; line += 1) {
 			const rowOffset = headStateBase + line * head
 			for (let column = 0; column < head; column += 1) {
-				gradBoundaryEndState += (dState[rowOffset + column] ?? 0) * (state[rowOffset + column] ?? 0)
+				gradientBoundaryEndState +=
+					(dState[rowOffset + column] ?? 0) * (state[rowOffset + column] ?? 0)
 			}
 			for (let source = 0; source < count; source += 1) {
 				const sourceOffset = source * head
-				const keyGradBase = source * keys * head + groupHeadOffset
+				const keyGradientBase = source * keys * head + groupHeadOffset
 				const decayWriteWeight = (finalDecay[source] ?? 0) * (writes[sourceOffset + line] ?? 0)
 				let dotStateKey = 0
 				for (let column = 0; column < head; column += 1) {
-					const gradStateValue = dState[rowOffset + column] ?? 0
-					dotStateKey += gradStateValue * (headKeys[sourceOffset + column] ?? 0)
-					gradKeys[keyGradBase + column] =
-						(gradKeys[keyGradBase + column] ?? 0) + decayWriteWeight * gradStateValue
+					const gradientStateValue = dState[rowOffset + column] ?? 0
+					dotStateKey += gradientStateValue * (headKeys[sourceOffset + column] ?? 0)
+					gradientKeys[keyGradientBase + column] =
+						(gradientKeys[keyGradientBase + column] ?? 0) + decayWriteWeight * gradientStateValue
 				}
-				gradStateKeys[sourceOffset + line] = dotStateKey
+				gradientStateKeys[sourceOffset + line] = dotStateKey
 			}
 		}
-		gradBoundary[count - 1] = (gradBoundary[count - 1] ?? 0) + gradBoundaryEndState
+		gradientBoundary[count - 1] = (gradientBoundary[count - 1] ?? 0) + gradientBoundaryEndState
 		for (let source = 0; source < count; source += 1) {
 			const decayAt = finalDecay[source] ?? 0
 			const sourceOffset = source * head
 			let writeDotStateKey = 0
 			for (let lane = 0; lane < head; lane += 1) {
-				const stateKeyGrad = gradStateKeys[sourceOffset + lane] ?? 0
-				gradWrites[sourceOffset + lane] =
-					(gradWrites[sourceOffset + lane] ?? 0) + decayAt * stateKeyGrad
-				writeDotStateKey += (writes[sourceOffset + lane] ?? 0) * stateKeyGrad
+				const stateKeyGradient = gradientStateKeys[sourceOffset + lane] ?? 0
+				gradientWrites[sourceOffset + lane] =
+					(gradientWrites[sourceOffset + lane] ?? 0) + decayAt * stateKeyGradient
+				writeDotStateKey += (writes[sourceOffset + lane] ?? 0) * stateKeyGradient
 			}
-			gradCumulative[count - 1] = (gradCumulative[count - 1] ?? 0) + decayAt * writeDotStateKey
-			gradCumulative[source] = (gradCumulative[source] ?? 0) - decayAt * writeDotStateKey
+			gradientCumulative[count - 1] =
+				(gradientCumulative[count - 1] ?? 0) + decayAt * writeDotStateKey
+			gradientCumulative[source] = (gradientCumulative[source] ?? 0) - decayAt * writeDotStateKey
 		}
 		for (let step = 0; step < count; step += 1) {
 			const stepOffset = step * head
 			let dotOutputCarried = 0
 			for (let lane = 0; lane < head; lane += 1) {
 				dotOutputCarried +=
-					(scaledGradOutput[stepOffset + lane] ?? 0) * (carried[stepOffset + lane] ?? 0)
+					(scaledGradientOutput[stepOffset + lane] ?? 0) * (carried[stepOffset + lane] ?? 0)
 			}
-			gradBoundary[step] = (gradBoundary[step] ?? 0) + dotOutputCarried
+			gradientBoundary[step] = (gradientBoundary[step] ?? 0) + dotOutputCarried
 		}
 		for (let step = 0; step < count; step += 1) {
 			const cumulativeAt = cumulative[step] ?? 0
 			const stepOffset = step * head
-			const queryGradBase = step * keys * head + groupHeadOffset
+			const queryGradientBase = step * keys * head + groupHeadOffset
 			for (let source = 0; source <= step; source += 1) {
 				const sourceOffset = source * head
-				const keyGradBase = source * keys * head + groupHeadOffset
+				const keyGradientBase = source * keys * head + groupHeadOffset
 				const attentionAt = attention[step * count + source] ?? 0
 				let dotOutputWrite = 0
 				for (let lane = 0; lane < head; lane += 1) {
-					const outputGrad = scaledGradOutput[stepOffset + lane] ?? 0
-					gradWrites[sourceOffset + lane] =
-						(gradWrites[sourceOffset + lane] ?? 0) + attentionAt * outputGrad
-					dotOutputWrite += outputGrad * (writes[sourceOffset + lane] ?? 0)
+					const outputGradient = scaledGradientOutput[stepOffset + lane] ?? 0
+					gradientWrites[sourceOffset + lane] =
+						(gradientWrites[sourceOffset + lane] ?? 0) + attentionAt * outputGradient
+					dotOutputWrite += outputGradient * (writes[sourceOffset + lane] ?? 0)
 				}
 				const differenceDecay = decayExponential(cumulativeAt - (cumulative[source] ?? 0))
-				const gradPair = differenceDecay * dotOutputWrite
+				const gradientPair = differenceDecay * dotOutputWrite
 				if (source < step) {
 					const decayContribution = attentionAt * dotOutputWrite
-					gradCumulative[step] = (gradCumulative[step] ?? 0) + decayContribution
-					gradCumulative[source] = (gradCumulative[source] ?? 0) - decayContribution
+					gradientCumulative[step] = (gradientCumulative[step] ?? 0) + decayContribution
+					gradientCumulative[source] = (gradientCumulative[source] ?? 0) - decayContribution
 				}
 				for (let lane = 0; lane < head; lane += 1) {
-					gradQueries[queryGradBase + lane] =
-						(gradQueries[queryGradBase + lane] ?? 0) +
-						gradPair * (headKeys[sourceOffset + lane] ?? 0)
-					gradKeys[keyGradBase + lane] =
-						(gradKeys[keyGradBase + lane] ?? 0) + gradPair * (headQueries[stepOffset + lane] ?? 0)
+					gradientQueries[queryGradientBase + lane] =
+						(gradientQueries[queryGradientBase + lane] ?? 0) +
+						gradientPair * (headKeys[sourceOffset + lane] ?? 0)
+					gradientKeys[keyGradientBase + lane] =
+						(gradientKeys[keyGradientBase + lane] ?? 0) +
+						gradientPair * (headQueries[stepOffset + lane] ?? 0)
 				}
 			}
 		}
 		for (let source = 0; source < count; source += 1) {
-			const targetGradOffset = source * head
+			const targetGradientOffset = source * head
 			for (let step = source; step < count; step += 1) {
 				const inverseValue = inverse[step * count + source] ?? 0
-				const writeGradOffset = step * head
+				const writeGradientOffset = step * head
 				for (let lane = 0; lane < head; lane += 1) {
-					gradTargets[targetGradOffset + lane] =
-						(gradTargets[targetGradOffset + lane] ?? 0) +
-						inverseValue * (gradWrites[writeGradOffset + lane] ?? 0)
+					gradientTargets[targetGradientOffset + lane] =
+						(gradientTargets[targetGradientOffset + lane] ?? 0) +
+						inverseValue * (gradientWrites[writeGradientOffset + lane] ?? 0)
 				}
 			}
 		}
-		gradBeta[0] = 0
+		gradientBeta[0] = 0
 		for (let step = 1; step < count; step += 1) {
 			const cumulativeAt = cumulative[step] ?? 0
 			const betaAt = headBeta[step] ?? 0
 			const stepOffset = step * head
-			const stepKeyGradBase = step * keys * head + groupHeadOffset
-			let lowerBetaGrad = 0
+			const stepKeyGradientBase = step * keys * head + groupHeadOffset
+			let lowerBetaGradient = 0
 			for (let source = 0; source < step; source += 1) {
 				const sourceOffset = source * head
-				const sourceKeyGradBase = source * keys * head + groupHeadOffset
+				const sourceKeyGradientBase = source * keys * head + groupHeadOffset
 				let dotTargetWrite = 0
 				for (let lane = 0; lane < head; lane += 1) {
 					dotTargetWrite +=
-						(gradTargets[stepOffset + lane] ?? 0) * (writes[sourceOffset + lane] ?? 0)
+						(gradientTargets[stepOffset + lane] ?? 0) * (writes[sourceOffset + lane] ?? 0)
 				}
-				const gradLowerEntry = -dotTargetWrite
+				const gradientLowerEntry = -dotTargetWrite
 				const differenceDecay = decayExponential(cumulativeAt - (cumulative[source] ?? 0))
 				const dotKeyKey = gram[step * count + source] ?? 0
-				lowerBetaGrad += differenceDecay * dotKeyKey * gradLowerEntry
-				const lowerDecayGrad = (lower[step * count + source] ?? 0) * gradLowerEntry
-				gradCumulative[step] = (gradCumulative[step] ?? 0) + lowerDecayGrad
-				gradCumulative[source] = (gradCumulative[source] ?? 0) - lowerDecayGrad
-				const gradKeyPair = betaAt * differenceDecay * gradLowerEntry
+				lowerBetaGradient += differenceDecay * dotKeyKey * gradientLowerEntry
+				const lowerDecayGradient = (lower[step * count + source] ?? 0) * gradientLowerEntry
+				gradientCumulative[step] = (gradientCumulative[step] ?? 0) + lowerDecayGradient
+				gradientCumulative[source] = (gradientCumulative[source] ?? 0) - lowerDecayGradient
+				const gradientKeyPair = betaAt * differenceDecay * gradientLowerEntry
 				for (let lane = 0; lane < head; lane += 1) {
-					gradKeys[stepKeyGradBase + lane] =
-						(gradKeys[stepKeyGradBase + lane] ?? 0) +
-						gradKeyPair * (headKeys[sourceOffset + lane] ?? 0)
-					gradKeys[sourceKeyGradBase + lane] =
-						(gradKeys[sourceKeyGradBase + lane] ?? 0) +
-						gradKeyPair * (headKeys[stepOffset + lane] ?? 0)
+					gradientKeys[stepKeyGradientBase + lane] =
+						(gradientKeys[stepKeyGradientBase + lane] ?? 0) +
+						gradientKeyPair * (headKeys[sourceOffset + lane] ?? 0)
+					gradientKeys[sourceKeyGradientBase + lane] =
+						(gradientKeys[sourceKeyGradientBase + lane] ?? 0) +
+						gradientKeyPair * (headKeys[stepOffset + lane] ?? 0)
 				}
 			}
-			gradBeta[step] = lowerBetaGrad
+			gradientBeta[step] = lowerBetaGradient
 		}
 		for (let step = 0; step < count; step += 1) {
 			const betaAt = headBeta[step] ?? 0
 			const boundaryAt = boundary[step] ?? 0
 			const stepOffset = step * head
-			const valueGradBase = step * values * head + valueHeadOffset
-			let targetBetaGrad = 0
+			const valueGradientBase = step * values * head + valueHeadOffset
+			let targetBetaGradient = 0
 			let dotValueProjected = 0
 			for (let lane = 0; lane < head; lane += 1) {
-				const targetGrad = gradTargets[stepOffset + lane] ?? 0
+				const targetGradient = gradientTargets[stepOffset + lane] ?? 0
 				const projectedValue = projected[stepOffset + lane] ?? 0
-				targetBetaGrad +=
-					targetGrad * ((headValues[stepOffset + lane] ?? 0) - boundaryAt * projectedValue)
-				const valueGrad = betaAt * targetGrad
-				dV[valueGradBase + lane] = Math.fround(valueGrad)
-				dotValueProjected += valueGrad * projectedValue
+				targetBetaGradient +=
+					targetGradient * ((headValues[stepOffset + lane] ?? 0) - boundaryAt * projectedValue)
+				const valueGradient = betaAt * targetGradient
+				dV[valueGradientBase + lane] = Math.fround(valueGradient)
+				dotValueProjected += valueGradient * projectedValue
 			}
-			gradBoundary[step] = (gradBoundary[step] ?? 0) - dotValueProjected
-			dBeta[step * values + headIndex] = Math.fround((gradBeta[step] ?? 0) + targetBetaGrad)
+			gradientBoundary[step] = (gradientBoundary[step] ?? 0) - dotValueProjected
+			dBeta[step * values + headIndex] = Math.fround((gradientBeta[step] ?? 0) + targetBetaGradient)
 		}
 		for (let line = 0; line < head; line += 1) {
 			const rowOffset = headStateBase + line * head
@@ -27473,15 +27476,15 @@ export function backwardDeltaWY(
 				const boundaryAt = boundary[step] ?? 0
 				const betaAt = headBeta[step] ?? 0
 				const stepOffset = step * head
-				const queryWeight = boundaryAt * (scaledGradOutput[stepOffset + line] ?? 0)
-				const keyWeight = -boundaryAt * betaAt * (gradTargets[stepOffset + line] ?? 0)
+				const queryWeight = boundaryAt * (scaledGradientOutput[stepOffset + line] ?? 0)
+				const keyWeight = -boundaryAt * betaAt * (gradientTargets[stepOffset + line] ?? 0)
 				const queryKeyBase = step * keys * head + groupHeadOffset
 				for (let column = 0; column < head; column += 1) {
 					const stateValue = state[rowOffset + column] ?? 0
-					gradQueries[queryKeyBase + column] =
-						(gradQueries[queryKeyBase + column] ?? 0) + queryWeight * stateValue
-					gradKeys[queryKeyBase + column] =
-						(gradKeys[queryKeyBase + column] ?? 0) + keyWeight * stateValue
+					gradientQueries[queryKeyBase + column] =
+						(gradientQueries[queryKeyBase + column] ?? 0) + queryWeight * stateValue
+					gradientKeys[queryKeyBase + column] =
+						(gradientKeys[queryKeyBase + column] ?? 0) + keyWeight * stateValue
 				}
 			}
 		}
@@ -27495,8 +27498,8 @@ export function backwardDeltaWY(
 				const boundaryAt = boundary[step] ?? 0
 				const betaAt = headBeta[step] ?? 0
 				const stepOffset = step * head
-				const outputWeight = boundaryAt * (scaledGradOutput[stepOffset + line] ?? 0)
-				const valueWeight = -boundaryAt * betaAt * (gradTargets[stepOffset + line] ?? 0)
+				const outputWeight = boundaryAt * (scaledGradientOutput[stepOffset + line] ?? 0)
+				const valueWeight = -boundaryAt * betaAt * (gradientTargets[stepOffset + line] ?? 0)
 				for (let column = 0; column < head; column += 1) {
 					carried[column] =
 						(carried[column] ?? 0) +
@@ -27509,18 +27512,18 @@ export function backwardDeltaWY(
 			}
 		}
 		for (let step = 0; step < count; step += 1) {
-			gradCumulative[step] =
-				(gradCumulative[step] ?? 0) + (boundary[step] ?? 0) * (gradBoundary[step] ?? 0)
+			gradientCumulative[step] =
+				(gradientCumulative[step] ?? 0) + (boundary[step] ?? 0) * (gradientBoundary[step] ?? 0)
 		}
 		let suffix = 0
 		for (let step = count - 1; step >= 0; step -= 1) {
-			suffix += gradCumulative[step] ?? 0
+			suffix += gradientCumulative[step] ?? 0
 			dLogDecay[step * values + headIndex] = Math.fround(suffix)
 		}
 	}
 	for (let index = 0; index < queryKeyLength; index += 1) {
-		dQ[index] = Math.fround(gradQueries[index] ?? 0)
-		dK[index] = Math.fround(gradKeys[index] ?? 0)
+		dQ[index] = Math.fround(gradientQueries[index] ?? 0)
+		dK[index] = Math.fround(gradientKeys[index] ?? 0)
 	}
 }
 
@@ -27575,16 +27578,16 @@ export function backwardDeltaLogDecay(
 			const factorValue = factor[headIndex] ?? 0
 			const shifted = (alphaRaw[index] ?? 0) + biasValue
 			const softplusValue = computeSoftplus(shifted, strict)
-			const gradLogValue = dLogDecay[index] ?? 0
-			const gradSoftplus = gradLogValue * factorValue
+			const gradientLogValue = dLogDecay[index] ?? 0
+			const gradientSoftplus = gradientLogValue * factorValue
 			const softplusDerivative = shifted > 20 ? 1 : computeSigmoid(shifted, strict)
-			const gradAlpha = gradSoftplus * softplusDerivative
-			dAlphaRaw[index] = Math.fround(gradAlpha)
+			const gradientAlpha = gradientSoftplus * softplusDerivative
+			dAlphaRaw[index] = Math.fround(gradientAlpha)
 			if (biasTotals !== undefined) {
-				biasTotals[headIndex] = (biasTotals[headIndex] ?? 0) + gradAlpha
+				biasTotals[headIndex] = (biasTotals[headIndex] ?? 0) + gradientAlpha
 			}
 			if (factorTotals !== undefined) {
-				factorTotals[headIndex] = (factorTotals[headIndex] ?? 0) + gradLogValue * softplusValue
+				factorTotals[headIndex] = (factorTotals[headIndex] ?? 0) + gradientLogValue * softplusValue
 			}
 		}
 	}
@@ -28285,9 +28288,9 @@ export function stepDeltaSpan(
 			}
 		}
 		const wyScratch = createDeltaWYScratch(head, Math.min(DELTA_WY_CHUNK, count), keys)
-		for (let cStart = 0; cStart < count; cStart += DELTA_WY_CHUNK) {
-			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
-			const qOff = spanStart + cStart * stride
+		for (let chunkStart = 0; chunkStart < count; chunkStart += DELTA_WY_CHUNK) {
+			const chunkLength = Math.min(DELTA_WY_CHUNK, count - chunkStart)
+			const queryOffset = spanStart + chunkStart * stride
 			forwardDeltaWY(
 				view,
 				view,
@@ -28296,24 +28299,24 @@ export function stepDeltaSpan(
 				logDecay,
 				matrix,
 				view,
-				cLen,
+				chunkLength,
 				keys,
 				values,
 				head,
 				scale,
 				wyScratch,
-				qOff,
+				queryOffset,
 				stride,
-				qOff + keys * head,
+				queryOffset + keys * head,
 				stride,
-				qOff + 2 * keys * head,
+				queryOffset + 2 * keys * head,
 				stride,
-				qOff + channels + inner,
+				queryOffset + channels + inner,
 				stride,
-				cStart * values,
+				chunkStart * values,
 				values,
 				0,
-				gatedBase + 2 * (rowOffset + cStart) * inner + inner,
+				gatedBase + 2 * (rowOffset + chunkStart) * inner + inner,
 				2 * inner,
 			)
 		}
