@@ -658,6 +658,7 @@ import {
 	PASS_LIMITS,
 	computeReferenceDither,
 	computeReferenceHash,
+	runDeltaSequentialReference,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -12500,106 +12501,31 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 				scratch,
 			)
 
-			const refTraj = new Float64Array((chunkLen + 1) * stateSize)
-			refTraj.set(initState, 0)
-			const refOut = new Float64Array(chunkLen * values * head)
-			for (let t = 0; t < chunkLen; t += 1) {
-				const prevBase = t * stateSize
-				const nextBase = (t + 1) * stateSize
-				refTraj.set(refTraj.subarray(prevBase, prevBase + stateSize), nextBase)
-				for (let h = 0; h < values; h += 1) {
-					const g = h % keys
-					const qOff = (t * keys + g) * head
-					const vOff = (t * values + h) * head
-					const bVal = beta[t * values + h] ?? 0
-					const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
-					const cells = nextBase + h * head * head
-					for (let line = 0; line < head; line += 1) {
-						const cell = cells + line * head
-						let pred = 0
-						for (let col = 0; col < head; col += 1) {
-							const decayed = (refTraj[cell + col] ?? 0) * gammaVal
-							refTraj[cell + col] = decayed
-							pred += decayed * (k[qOff + col] ?? 0)
-						}
-						const change = ((v[vOff + line] ?? 0) - pred) * bVal
-						let outAcc = 0
-						for (let col = 0; col < head; col += 1) {
-							const updated = (refTraj[cell + col] ?? 0) + change * (k[qOff + col] ?? 0)
-							refTraj[cell + col] = updated
-							outAcc += updated * (q[qOff + col] ?? 0)
-						}
-						refOut[vOff + line] = outAcc * scale
-					}
-				}
-			}
-
-			const refDState = dStateEnd.slice()
-			const refDQ = new Float64Array(q.length)
-			const refDK = new Float64Array(k.length)
-			const refDV = new Float64Array(v.length)
-			const refDBeta = new Float64Array(beta.length)
-			const refDLog = new Float64Array(logDecay.length)
-			for (let t = chunkLen - 1; t >= 0; t -= 1) {
-				const prevBase = t * stateSize
-				for (let h = 0; h < values; h += 1) {
-					const g = h % keys
-					const qOff = (t * keys + g) * head
-					const vOff = (t * values + h) * head
-					const bVal = beta[t * values + h] ?? 0
-					const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
-					const sPrevOff = prevBase + h * head * head
-					const dSHOff = h * head * head
-					let dBetaAcc = 0
-					let dLogAcc = 0
-					for (let line = 0; line < head; line += 1) {
-						const rowOff = line * head
-						const sOff = sPrevOff + rowOff
-						const dSOff = dSHOff + rowOff
-						const dOutScaled = (dOut[vOff + line] ?? 0) * scale
-						let pred = 0
-						for (let col = 0; col < head; col += 1) {
-							pred += (refTraj[sOff + col] ?? 0) * gammaVal * (k[qOff + col] ?? 0)
-						}
-						const uLine = (v[vOff + line] ?? 0) - pred
-						const change = uLine * bVal
-						let dqDotK = 0
-						for (let col = 0; col < head; col += 1) {
-							const sPrime = (refTraj[sOff + col] ?? 0) * gammaVal
-							const sNew = sPrime + change * (k[qOff + col] ?? 0)
-							refDQ[qOff + col] = (refDQ[qOff + col] ?? 0) + dOutScaled * sNew
-							const dS = (refDState[dSOff + col] ?? 0) + dOutScaled * (q[qOff + col] ?? 0)
-							refDState[dSOff + col] = dS
-							dqDotK += dS * (k[qOff + col] ?? 0)
-							refDK[qOff + col] = (refDK[qOff + col] ?? 0) + dS * change
-						}
-						dBetaAcc += dqDotK * uLine
-						const dvLine = dqDotK * bVal
-						refDV[vOff + line] = dvLine
-						const dp = -dvLine
-						for (let col = 0; col < head; col += 1) {
-							const sPrev = refTraj[sOff + col] ?? 0
-							const dS = refDState[dSOff + col] ?? 0
-							refDK[qOff + col] = (refDK[qOff + col] ?? 0) + sPrev * gammaVal * dp
-							const dSPrime = dS + dp * (k[qOff + col] ?? 0)
-							dLogAcc += gammaVal * dSPrime * sPrev
-							refDState[dSOff + col] = gammaVal * dSPrime
-						}
-					}
-					refDBeta[t * values + h] = dBetaAcc
-					refDLog[t * values + h] = dLogAcc
-				}
-			}
+			const ref = runDeltaSequentialReference(
+				q,
+				k,
+				v,
+				beta,
+				logDecay,
+				initState,
+				dOut,
+				dStateEnd,
+				chunkLen,
+				keys,
+				values,
+				head,
+				scale,
+			)
 
 			const pairs: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>, string]> = [
-				[wyOut, refOut, 'out'],
-				[wyState, refTraj.subarray(chunkLen * stateSize, (chunkLen + 1) * stateSize), 'stateEnd'],
-				[wyDState, refDState, 'dStateIn'],
-				[wyDQ, refDQ, 'dQ'],
-				[wyDK, refDK, 'dK'],
-				[wyDV, refDV, 'dV'],
-				[wyDBeta, refDBeta, 'dBeta'],
-				[wyDLog, refDLog, 'dLogDecay'],
+				[wyOut, ref.out, 'out'],
+				[wyState, ref.stateEnd, 'stateEnd'],
+				[wyDState, ref.dStateIn, 'dStateIn'],
+				[wyDQ, ref.dQ, 'dQ'],
+				[wyDK, ref.dK, 'dK'],
+				[wyDV, ref.dV, 'dV'],
+				[wyDBeta, ref.dBeta, 'dBeta'],
+				[wyDLog, ref.dLog, 'dLogDecay'],
 			]
 			for (const [actual, expected, label] of pairs) {
 				let maxErr = 0
@@ -12670,7 +12596,8 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 			scratch,
 		)
 		const dOut = new Float32Array(chunkLen * head).fill(0.25)
-		const wyDState = new Float64Array(head * head).fill(0.1)
+		const dStateEnd = new Float64Array(head * head).fill(0.1)
+		const wyDState = dStateEnd.slice()
 		const wyDQ = new Float32Array(q.length)
 		const wyDK = new Float32Array(k.length)
 		const wyDV = new Float32Array(v.length)
@@ -12697,11 +12624,468 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 			scale,
 			scratch,
 		)
-		for (const arr of [wyOut, wyState, wyDState, wyDQ, wyDK, wyDV, wyDBeta, wyDLog]) {
-			for (let i = 0; i < arr.length; i += 1) {
-				expect(Number.isFinite(arr[i] ?? 0)).toBe(true)
+		const ref = runDeltaSequentialReference(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			initState,
+			dOut,
+			dStateEnd,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+		)
+		const pairs: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>, string]> = [
+			[wyOut, ref.out, 'out'],
+			[wyState, ref.stateEnd, 'stateEnd'],
+			[wyDState, ref.dStateIn, 'dStateIn'],
+			[wyDQ, ref.dQ, 'dQ'],
+			[wyDK, ref.dK, 'dK'],
+			[wyDV, ref.dV, 'dV'],
+			[wyDBeta, ref.dBeta, 'dBeta'],
+			[wyDLog, ref.dLog, 'dLogDecay'],
+		]
+		for (const [actual, expected] of pairs) {
+			let maxErr = 0
+			let maxRef = 0
+			for (let i = 0; i < actual.length; i += 1) {
+				const aVal = actual[i] ?? 0
+				const eVal = expected[i] ?? 0
+				expect(Number.isFinite(aVal)).toBe(true)
+				maxErr = Math.max(maxErr, Math.abs(aVal - eVal))
+				maxRef = Math.max(maxRef, Math.abs(eVal))
+			}
+			const scaledErr = maxErr / Math.max(1, maxRef)
+			expect(scaledErr).toBeLessThan(1e-4)
+		}
+	})
+
+	it('refuses invalid dimensions, mismatched divisibility, and undersized scratch with ARGUMENT and returns early for non-positive counts', () => {
+		const invalidScratchArgs: ReadonlyArray<readonly [number, number, number]> = [
+			[0, 4, 1],
+			[-2, 4, 1],
+			[1.5, 4, 1],
+			[4, 0, 1],
+			[4, -4, 1],
+			[4, 2.5, 1],
+			[4, 4, 0],
+			[4, 4, -1],
+			[4, 4, Number.NaN],
+		]
+		for (const [badHead, badChunk, badKeys] of invalidScratchArgs) {
+			expect(captureError(() => createDeltaWYScratch(badHead, badChunk, badKeys))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+
+		const scratch = createDeltaWYScratch(4, 4, 1)
+		const q = new Float32Array(64)
+		const k = new Float32Array(64)
+		const v = new Float32Array(64)
+		const beta = new Float32Array(16)
+		const logDecay = new Float32Array(16)
+		const state = new Float32Array(64).fill(3.25)
+		const out = new Float32Array(64).fill(-1.5)
+		const dOut = new Float32Array(64)
+		const dState = new Float64Array(64).fill(2.75)
+		const dQ = new Float32Array(64).fill(4.5)
+		const dK = new Float32Array(64).fill(-2.5)
+		const dV = new Float32Array(64).fill(1.25)
+		const dBeta = new Float32Array(16).fill(0.75)
+		const dLog = new Float32Array(16).fill(-0.75)
+
+		const invalidCalls: ReadonlyArray<readonly [number, number, number, number]> = [
+			[2, 0, 2, 4],
+			[2, 2, 0, 4],
+			[2, 2, 2, 0],
+			[2, 1.5, 3, 4],
+			[2, 2, 3, 4],
+			[2, 3, 4, 4],
+			[5, 1, 2, 4],
+			[1.5, 1, 2, 4],
+			[2, 1, 2, 8],
+		]
+		for (const [badCount, badKeys, badValues, badHead] of invalidCalls) {
+			expect(
+				captureError(() =>
+					forwardDeltaWY(
+						q,
+						k,
+						v,
+						beta,
+						logDecay,
+						state,
+						out,
+						badCount,
+						badKeys,
+						badValues,
+						badHead,
+						0.5,
+						scratch,
+					),
+				),
+			).toMatchObject({ code: 'ARGUMENT' })
+			expect(
+				captureError(() =>
+					backwardDeltaWY(
+						q,
+						k,
+						v,
+						beta,
+						logDecay,
+						state,
+						dOut,
+						dState,
+						dQ,
+						dK,
+						dV,
+						dBeta,
+						dLog,
+						badCount,
+						badKeys,
+						badValues,
+						badHead,
+						0.5,
+						scratch,
+					),
+				),
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
+		// Backward also requires keys <= scratch.keys (scratch.keys is 1 here).
+		expect(
+			captureError(() =>
+				backwardDeltaWY(
+					q,
+					k,
+					v,
+					beta,
+					logDecay,
+					state,
+					dOut,
+					dState,
+					dQ,
+					dK,
+					dV,
+					dBeta,
+					dLog,
+					2,
+					2,
+					2,
+					4,
+					0.5,
+					scratch,
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		const stateBefore = state.slice()
+		const outBefore = out.slice()
+		const dStateBefore = dState.slice()
+		const dQBefore = dQ.slice()
+		const dKBefore = dK.slice()
+		const dVBefore = dV.slice()
+		const dBetaBefore = dBeta.slice()
+		const dLogBefore = dLog.slice()
+		for (const nonPositive of [0, -3]) {
+			forwardDeltaWY(q, k, v, beta, logDecay, state, out, nonPositive, 1, 2, 4, 0.5, scratch)
+			backwardDeltaWY(
+				q,
+				k,
+				v,
+				beta,
+				logDecay,
+				state,
+				dOut,
+				dState,
+				dQ,
+				dK,
+				dV,
+				dBeta,
+				dLog,
+				nonPositive,
+				1,
+				2,
+				4,
+				0.5,
+				scratch,
+			)
+		}
+		expect(state).toStrictEqual(stateBefore)
+		expect(out).toStrictEqual(outBefore)
+		expect(dState).toStrictEqual(dStateBefore)
+		expect(dQ).toStrictEqual(dQBefore)
+		expect(dK).toStrictEqual(dKBefore)
+		expect(dV).toStrictEqual(dVBefore)
+		expect(dBeta).toStrictEqual(dBetaBefore)
+		expect(dLog).toStrictEqual(dLogBefore)
+	})
+
+	it('supports Float64Array state with non-zero stateOffset, matches strict and non-strict exponentials, and exposes nested scratch groups', () => {
+		const chunkLen = 6
+		const scratchChunk = 8
+		const keys = 2
+		const values = 4
+		const head = 8
+		const scale = Math.fround(1 / Math.sqrt(head))
+		const scratch = createDeltaWYScratch(head, scratchChunk, keys)
+
+		expect(scratch.chunk).toBe(scratchChunk)
+		expect(scratch.keys).toBe(keys)
+		expect(scratch.head).toBe(head)
+		expect(scratch.scalars.cumulative.length).toBe(scratchChunk)
+		expect(scratch.scalars.boundary.length).toBe(scratchChunk)
+		expect(scratch.scalars.ending.length).toBe(scratchChunk)
+		expect(scratch.scalars.beta.length).toBe(scratchChunk)
+		expect(scratch.matrices.gram.length).toBe(scratchChunk * scratchChunk)
+		expect(scratch.matrices.lower.length).toBe(scratchChunk * scratchChunk)
+		expect(scratch.matrices.inverse.length).toBe(scratchChunk * scratchChunk)
+		expect(scratch.matrices.attention.length).toBe(scratchChunk * scratchChunk)
+		expect(scratch.panels.queries.length).toBe(scratchChunk * head)
+		expect(scratch.panels.keys.length).toBe(scratchChunk * head)
+		expect(scratch.panels.values.length).toBe(scratchChunk * head)
+		expect(scratch.panels.projected.length).toBe(scratchChunk * head)
+		expect(scratch.panels.carried.length).toBe(scratchChunk * head)
+		expect(scratch.panels.targets.length).toBe(scratchChunk * head)
+		expect(scratch.panels.writes.length).toBe(scratchChunk * head)
+		expect(scratch.gradients.cumulative.length).toBe(scratchChunk)
+		expect(scratch.gradients.boundary.length).toBe(scratchChunk)
+		expect(scratch.gradients.beta.length).toBe(scratchChunk)
+		expect(scratch.gradients.writes.length).toBe(scratchChunk * head)
+		expect(scratch.gradients.targets.length).toBe(scratchChunk * head)
+		expect(scratch.gradients.state.length).toBe(scratchChunk * head)
+		expect(scratch.gradients.output.length).toBe(scratchChunk * head)
+		expect(scratch.gradients.queries.length).toBe(scratchChunk * keys * head)
+		expect(scratch.gradients.keys.length).toBe(scratchChunk * keys * head)
+
+		const q = new Float32Array(chunkLen * keys * head)
+		const k = new Float32Array(chunkLen * keys * head)
+		const v = new Float32Array(chunkLen * values * head)
+		const beta = new Float32Array(chunkLen * values)
+		const logDecay = new Float32Array(chunkLen * values)
+		for (let t = 0; t < chunkLen; t += 1) {
+			for (let g = 0; g < keys; g += 1) {
+				const base = (t * keys + g) * head
+				for (let d = 0; d < head; d += 1) {
+					q[base + d] = Math.sin(t * 0.43 + g * 0.9 + d * 0.21)
+					k[base + d] = Math.cos(t * 0.31 - g * 0.6 + d * 0.17)
+				}
+				writeUnitRows(q, base, 1, head, 1e-6)
+				writeUnitRows(k, base, 1, head, 1e-6)
+			}
+			for (let h = 0; h < values; h += 1) {
+				const vBase = (t * values + h) * head
+				for (let d = 0; d < head; d += 1) {
+					v[vBase + d] = 0.45 * Math.sin(t * 0.51 + h * 0.7 - d * 0.13)
+				}
+				beta[t * values + h] = computeSigmoid(0.25 * Math.cos(t * 0.37 + h * 0.6), false)
+				logDecay[t * values + h] = computeDeltaLogDecay(
+					0.15 * Math.sin(t * 0.23 + h),
+					-0.3,
+					-0.4,
+					false,
+				)
 			}
 		}
+		const stateSize = values * head * head
+		const initStateF32 = Float32Array.from(
+			{ length: stateSize },
+			(_, idx) => 0.12 * Math.sin(idx * 0.11 + 0.3),
+		)
+		const dOut = Float32Array.from(
+			{ length: chunkLen * values * head },
+			(_, idx) => 0.35 * Math.cos(idx * 0.19 - 0.2),
+		)
+		const dStateEnd = Float64Array.from(
+			{ length: stateSize },
+			(_, idx) => 0.18 * Math.sin(idx * 0.15 - 0.1),
+		)
+		const ref = runDeltaSequentialReference(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			initStateF32,
+			dOut,
+			dStateEnd,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+		)
+
+		const stateOffset = 5
+		const paddedF64 = new Float64Array(stateOffset + stateSize + 5)
+		paddedF64.fill(-77.25, 0, stateOffset)
+		paddedF64.set(initStateF32, stateOffset)
+		paddedF64.fill(91.5, stateOffset + stateSize)
+		const f64Out = new Float32Array(chunkLen * values * head)
+		forwardDeltaWY(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			paddedF64,
+			f64Out,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+			scratch,
+			0,
+			keys * head,
+			0,
+			keys * head,
+			0,
+			values * head,
+			0,
+			values,
+			0,
+			values,
+			stateOffset,
+			0,
+			values * head,
+			false,
+		)
+		for (let i = 0; i < stateOffset; i += 1) {
+			expect(paddedF64[i]).toBe(-77.25)
+			expect(paddedF64[stateOffset + stateSize + i]).toBe(91.5)
+		}
+		let maxStateF64Err = 0
+		for (let i = 0; i < stateSize; i += 1) {
+			maxStateF64Err = Math.max(
+				maxStateF64Err,
+				Math.abs((paddedF64[stateOffset + i] ?? 0) - (ref.stateEnd[i] ?? 0)),
+			)
+		}
+		expect(maxStateF64Err).toBeLessThan(1e-10)
+
+		const strictState = initStateF32.slice()
+		const strictOut = new Float32Array(chunkLen * values * head)
+		forwardDeltaWY(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			strictState,
+			strictOut,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+			scratch,
+			0,
+			keys * head,
+			0,
+			keys * head,
+			0,
+			values * head,
+			0,
+			values,
+			0,
+			values,
+			0,
+			0,
+			values * head,
+			true,
+		)
+		const fastDState = dStateEnd.slice()
+		const fastDQ = new Float32Array(q.length)
+		const fastDK = new Float32Array(k.length)
+		const fastDV = new Float32Array(v.length)
+		const fastDBeta = new Float32Array(beta.length)
+		const fastDLog = new Float32Array(logDecay.length)
+		backwardDeltaWY(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			Float64Array.from(initStateF32),
+			dOut,
+			fastDState,
+			fastDQ,
+			fastDK,
+			fastDV,
+			fastDBeta,
+			fastDLog,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+			scratch,
+			false,
+		)
+		const strictDState = dStateEnd.slice()
+		const strictDQ = new Float32Array(q.length)
+		const strictDK = new Float32Array(k.length)
+		const strictDV = new Float32Array(v.length)
+		const strictDBeta = new Float32Array(beta.length)
+		const strictDLog = new Float32Array(logDecay.length)
+		backwardDeltaWY(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			initStateF32,
+			dOut,
+			strictDState,
+			strictDQ,
+			strictDK,
+			strictDV,
+			strictDBeta,
+			strictDLog,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+			scratch,
+			true,
+		)
+
+		const strictVsFast: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>, string]> = [
+			[strictOut, f64Out, 'out'],
+			[strictState, paddedF64.subarray(stateOffset, stateOffset + stateSize), 'stateEnd'],
+			[strictDState, fastDState, 'dStateIn'],
+			[strictDQ, fastDQ, 'dQ'],
+			[strictDK, fastDK, 'dK'],
+			[strictDV, fastDV, 'dV'],
+			[strictDBeta, fastDBeta, 'dBeta'],
+			[strictDLog, fastDLog, 'dLogDecay'],
+		]
+		for (const [strictArr, fastArr] of strictVsFast) {
+			let maxDiff = 0
+			let maxRef = 0
+			for (let i = 0; i < strictArr.length; i += 1) {
+				const sVal = strictArr[i] ?? 0
+				const fVal = fastArr[i] ?? 0
+				expect(Number.isFinite(sVal)).toBe(true)
+				expect(Number.isFinite(fVal)).toBe(true)
+				maxDiff = Math.max(maxDiff, Math.abs(sVal - fVal))
+				maxRef = Math.max(maxRef, Math.abs(fVal))
+			}
+			expect(maxDiff / Math.max(1, maxRef)).toBeLessThan(1e-5)
+		}
+		expect(scratch.scalars.cumulative.subarray(0, chunkLen).every(Number.isFinite)).toBe(true)
+		expect(scratch.matrices.inverse.subarray(0, chunkLen * chunkLen).every(Number.isFinite)).toBe(
+			true,
+		)
+		expect(scratch.panels.writes.subarray(0, chunkLen * head).some((val) => val !== 0)).toBe(true)
+		expect(
+			scratch.gradients.queries.subarray(0, chunkLen * keys * head).some((val) => val !== 0),
+		).toBe(true)
 	})
 })
 

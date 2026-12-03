@@ -3336,12 +3336,10 @@ fn wyGram(
 	let s = r % M;
 	let lamOff = shape.wyScratch;
 	let kkOff = lamOff + H * M;
-	let qkOff = kkOff + HCC;
-	let aaOff = qkOff + HCC;
+	let aaOff = kkOff + HCC;
 	let ppOff = aaOff + HCC;
 	if (s > t) {
 		state[kkOff + idx] = 0.0;
-		state[qkOff + idx] = 0.0;
 		state[aaOff + idx] = 0.0;
 		state[ppOff + idx] = 0.0;
 		return;
@@ -3361,7 +3359,6 @@ fn wyGram(
 	}
 	let a = exp(state[lamOff + h * M + t] - state[lamOff + h * M + s]);
 	state[kkOff + idx] = select(0.0, dotKK, s < t);
-	state[qkOff + idx] = dotQK;
 	state[aaOff + idx] = a;
 	state[ppOff + idx] = a * dotQK;
 }
@@ -3385,7 +3382,7 @@ fn wySolve(
 	let HCC = H * CC;
 	let lamOff = shape.wyScratch;
 	let kkOff = lamOff + HC;
-	let aaOff = kkOff + 2u * HCC;
+	let aaOff = kkOff + HCC;
 	let ttOff = aaOff + 2u * HCC;
 	for (var t = 0u; t < M; t += 1u) {
 		let outIdx = ttOff + (h * M + t) * M + c;
@@ -3424,7 +3421,7 @@ fn wyProjB(
 	let line = rem % D;
 	let g = h % shape.keys;
 	let lamOff = shape.wyScratch;
-	let uuOff = lamOff + HC + 7u * H * M * M;
+	let uuOff = lamOff + HC + 6u * H * M * M;
 	let ccOff = uuOff + HCD;
 	let bbOff = ccOff + HCD;
 	let sRow = shape.sInOffset + (h * D + line) * D;
@@ -3465,8 +3462,8 @@ fn wySolveR(
 	let t = rem / D;
 	let d = rem % D;
 	let lamOff = shape.wyScratch;
-	let ttOff = lamOff + HC + 4u * H * M * M;
-	let bbOff = lamOff + HC + 7u * H * M * M + 2u * HCD;
+	let ttOff = lamOff + HC + 3u * H * M * M;
+	let bbOff = lamOff + HC + 6u * H * M * M + 2u * HCD;
 	let rrOff = bbOff + HCD;
 	var acc = 0.0;
 	for (var s = 0u; s <= t; s += 1u) {
@@ -3495,8 +3492,8 @@ fn wyFwdOut(
 	let t = rem / D;
 	let d = rem % D;
 	let lamOff = shape.wyScratch;
-	let ppOff = lamOff + HC + 3u * H * M * M;
-	let ccOff = lamOff + HC + 7u * H * M * M + HCD;
+	let ppOff = lamOff + HC + 2u * H * M * M;
+	let ccOff = lamOff + HC + 6u * H * M * M + HCD;
 	let rrOff = ccOff + 2u * HCD;
 	let aT = exp(state[lamOff + h * M + t]);
 	var acc = aT * state[ccOff + idx];
@@ -3528,8 +3525,8 @@ fn wyFwdState(
 	let g = h % shape.keys;
 	let HC = H * M;
 	let lamOff = shape.wyScratch;
-	let aaOff = lamOff + HC + 2u * H * M * M;
-	let rrOff = lamOff + HC + 7u * H * M * M + 3u * HC * D;
+	let aaOff = lamOff + HC + H * M * M;
+	let rrOff = lamOff + HC + 6u * H * M * M + 3u * HC * D;
 	let last = M - 1u;
 	let aEnd = exp(state[lamOff + h * M + last]);
 	var acc = aEnd * state[shape.sInOffset + idx];
@@ -3563,9 +3560,9 @@ fn wyBwdDSK(
 	let line = rem % D;
 	let g = h % shape.keys;
 	let lamOff = shape.wyScratch;
-	let aaOff = lamOff + HC + 2u * H * M * M;
+	let aaOff = lamOff + HC + H * M * M;
 	let ppOff = aaOff + H * M * M;
-	let dskOff = lamOff + HC + 7u * H * M * M + 4u * HCD;
+	let dskOff = lamOff + HC + 6u * H * M * M + 4u * HCD;
 	let drOff = dskOff + HCD;
 	let dsRow = shape.dStateOffset + (h * D + line) * D;
 	let kBase = shape.kOffset + (s * shape.keys + g) * D;
@@ -3605,8 +3602,8 @@ fn wyBwdDB(
 	let s = rem / D;
 	let d = rem % D;
 	let lamOff = shape.wyScratch;
-	let ttOff = lamOff + HC + 4u * H * M * M;
-	let drOff = lamOff + HC + 7u * H * M * M + 5u * HCD;
+	let ttOff = lamOff + HC + 3u * H * M * M;
+	let drOff = lamOff + HC + 6u * H * M * M + 5u * HCD;
 	let dbOff = drOff + HCD;
 	var acc = 0.0;
 	for (var t = s; t < M; t += 1u) {
@@ -3638,14 +3635,14 @@ fn wyBwdPairs(
 	let t = r / M;
 	let s = r % M;
 	let lamOff = shape.wyScratch;
-	let dpOff = lamOff + HC + 5u * HCC;
+	let dpOff = lamOff + HC + 4u * HCC;
 	let dlOff = dpOff + HCC;
 	if (s > t) {
 		state[dpOff + idx] = 0.0;
 		state[dlOff + idx] = 0.0;
 		return;
 	}
-	let rrOff = lamOff + HC + 7u * HCC + 3u * HCD;
+	let rrOff = lamOff + HC + 6u * HCC + 3u * HCD;
 	let dbOff = rrOff + 3u * HCD;
 	let scale = bitcast<f32>(shape.scale);
 	let oBase = shape.dOutOffset + (t * H + h) * D;
@@ -3687,10 +3684,10 @@ fn wyBwdQK(
 	let col = rem % D;
 	let g = h % shape.keys;
 	let lamOff = shape.wyScratch;
-	let aaOff = lamOff + HC + 2u * HCC;
-	let dpOff = lamOff + HC + 5u * HCC;
+	let aaOff = lamOff + HC + HCC;
+	let dpOff = lamOff + HC + 4u * HCC;
 	let dlOff = dpOff + HCC;
-	let rrOff = lamOff + HC + 7u * HCC + 3u * HCD;
+	let rrOff = lamOff + HC + 6u * HCC + 3u * HCD;
 	let dbOff = rrOff + 3u * HCD;
 	let aU = exp(state[lamOff + h * M + u]);
 	let eU = exp(state[lamOff + h * M + (M - 1u)] - state[lamOff + h * M + u]);
@@ -3758,11 +3755,11 @@ fn wyBwdBetaLam(
 	let u = idx % M;
 	let lamOff = shape.wyScratch;
 	let kkOff = lamOff + HC;
-	let aaOff = kkOff + 2u * HCC;
+	let aaOff = kkOff + HCC;
 	let ppOff = aaOff + HCC;
 	let dpOff = ppOff + 2u * HCC;
 	let dlOff = dpOff + HCC;
-	let uuOff = lamOff + HC + 7u * HCC;
+	let uuOff = lamOff + HC + 6u * HCC;
 	let ccOff = uuOff + HCD;
 	let rrOff = ccOff + 2u * HCD;
 	let dskOff = rrOff + HCD;
@@ -3824,7 +3821,7 @@ fn wyBwdLogSuffix(
 	let HCC = H * CC;
 	let HCD = HC * D;
 	let lamOff = shape.wyScratch;
-	let dlamOff = lamOff + HC + 7u * HCC + 7u * HCD;
+	let dlamOff = lamOff + HC + 6u * HCC + 7u * HCD;
 	let rdskOff = dlamOff + HC;
 	var part = 0.0;
 	if (live) {
@@ -3993,7 +3990,15 @@ fn main(
 		}
 		let dLog = state[shape.dDecay + idx];
 		let ds = dLog * aVal;
-		let spPrime = select(1.0 / (1.0 + exp(-z)), 1.0, z > 20.0);
+		var spPrime = 1.0;
+		if (z <= 20.0) {
+			if (z >= 0.0) {
+				spPrime = 1.0 / (1.0 + exp(-z));
+			} else {
+				let ez = exp(z);
+				spPrime = ez / (1.0 + ez);
+			}
+		}
 		let dAlpha = ds * spPrime;
 		state[shape.dAlphaRaw + idx] = dAlpha;
 		biasAcc = biasAcc + dAlpha;

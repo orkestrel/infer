@@ -1,6 +1,12 @@
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
-import { buildAdamWPasses, createKernelBackward, PASS_SOURCES, stepAdamW } from '@src/core'
+import {
+	buildAdamWPasses,
+	createKernelBackward,
+	DELTA_WY_CHUNK,
+	PASS_SOURCES,
+	stepAdamW,
+} from '@src/core'
 import {
 	buildPassUniforms,
 	createGraphicsBackward,
@@ -194,6 +200,55 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		await secCpuOracle.configure(sectionPlan)
 		const sectionFd = await verifyGpuFiniteDiff(secBackward, example, 4, 1e-3, secCpuOracle)
 		expect(sectionFd.samples).toBeGreaterThan(20)
+		expect(sectionFd.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(sectionFd.maxDiff).toBeLessThanOrEqual(2e-3)
+	})
+
+	it('matches KernelBackward and Tier 2 finite differences across a multi-chunk Compact WY hybrid segment spanning two chunks', async () => {
+		const f32Base = buildTinyHybridBase(13, undefined, [], 'F32')
+		const limit = 160
+		const tokens = Uint32Array.from({ length: 75 }, (_, idx) => (idx * 11 + 3) % 264)
+		const example = { tokens, prompt: 4 }
+		const chunkCount = Math.ceil(tokens.length / DELTA_WY_CHUNK)
+		expect(chunkCount).toBe(2)
+		const sectionPlan: TrainPlan = {
+			mode: 'section',
+			segment: 75,
+			section: {
+				layers: [2, 3],
+				targets: [
+					'ssm_conv1d',
+					'ssm_dt',
+					'ssm_a',
+					'ssm_norm',
+					'ssm_out',
+					'attn_q_norm',
+					'attn_k_norm',
+					'post_attention_norm',
+				],
+			},
+		}
+		const gradParity = await compareBackwardGradients(f32Base, limit, sectionPlan, example, 0)
+		expect(gradParity.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(gradParity.maxDiff).toBeLessThanOrEqual(5e-4)
+
+		const gpuOpts = await createBackboneOptions(f32Base, limit)
+		await gpuOpts.executor.destroy()
+		const gpuBackward = await createGraphicsBackward({
+			context: gpuOpts.context,
+			weights: gpuOpts.weights,
+		})
+		const cpuOpts = await createBackboneOptions(f32Base, limit)
+		const cpuOracle = createKernelBackward(cpuOpts)
+		onTestFinished(async () => {
+			await gpuBackward.destroy()
+			await cpuOracle.destroy()
+			await cpuOpts.executor.destroy()
+		})
+		await gpuBackward.configure(sectionPlan)
+		await cpuOracle.configure(sectionPlan)
+		const sectionFd = await verifyGpuFiniteDiff(gpuBackward, example, 2, 1e-3, cpuOracle)
+		expect(sectionFd.samples).toBeGreaterThan(15)
 		expect(sectionFd.cosine).toBeGreaterThanOrEqual(0.99995)
 		expect(sectionFd.maxDiff).toBeLessThanOrEqual(2e-3)
 	})

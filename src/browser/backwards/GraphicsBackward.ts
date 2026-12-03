@@ -1616,7 +1616,7 @@ export class GraphicsBackward implements BackwardInterface {
 			sizes.deltaValues === 0
 				? 0
 				: 3 * sizes.deltaValues * wyWidth +
-					7 * sizes.deltaValues * wyWidth * wyWidth +
+					6 * sizes.deltaValues * wyWidth * wyWidth +
 					7 * wyWidth * sizes.deltaInner
 		const allocs: readonly number[] = [
 			sizes.totalLen * sizes.kvSpan, // 0: layerK
@@ -2883,7 +2883,7 @@ export class GraphicsBackward implements BackwardInterface {
 				epsilon,
 			}),
 		)
-		// Pack q, k, v compactly for deltaRecurBwd.fwdTraj (use wl.delta.convolution.gradient for V since channels >= inner)
+		// Pack q, k, v compactly for Compact WY recurrence (use wl.delta.convolution.gradient for V since channels >= inner)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,
@@ -4644,7 +4644,7 @@ export class GraphicsBackward implements BackwardInterface {
 				],
 				computePassGroups(Math.ceil(channels / PASS_WORKGROUP), this.#limits),
 			)
-			// Backward through beta sigmoid + alpha/dt/A softplus-exp decay
+			// Backward through beta sigmoid and alpha/dt/A softplus log-decay
 			this.#dispatchBwdPass(
 				'deltaDecayBwd',
 				'main',

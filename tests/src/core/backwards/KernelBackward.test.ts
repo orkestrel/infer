@@ -4,6 +4,7 @@ import {
 	computeMemoryLayout,
 	createKernelBackward,
 	createKernelForward,
+	DELTA_WY_CHUNK,
 	digestBytes,
 	isAdapterOptions,
 	isInferError,
@@ -160,6 +161,45 @@ describe('KernelBackward', () => {
 			})
 			const report = await checkKernelFiniteDiff(backward, HYBRID_SECTION_SPAN, 1e-3, 3)
 			expect(report.checked).toBeGreaterThan(80)
+			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(report.maxError).toBeLessThanOrEqual(2e-3)
+		},
+	)
+
+	it(
+		'matches Tier 2 central finite differences across a multi-chunk Compact WY hybrid segment spanning two chunks',
+		{ timeout: 60_000 },
+		async () => {
+			const base = buildTinyHybridBase(13, undefined, [], 'F32')
+			const tokens = Uint32Array.from({ length: 75 }, (_, idx) => (idx * 11 + 3) % 264)
+			const span = { tokens, prompt: 4 }
+			const chunkCount = Math.ceil(tokens.length / DELTA_WY_CHUNK)
+			expect(chunkCount).toBe(2)
+			const { backward, options } = await createConfiguredBackward(base, 160, {
+				mode: 'section',
+				segment: 75,
+				section: {
+					layers: [2, 3],
+					targets: [
+						'attn_qkv',
+						'ssm_beta',
+						'ssm_alpha',
+						'ssm_conv1d',
+						'ssm_dt',
+						'ssm_a',
+						'ssm_norm',
+						'ssm_out',
+						'attn_q_norm',
+						'attn_k_norm',
+					],
+				},
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+			const report = await checkKernelFiniteDiff(backward, span, 1e-3, 3)
+			expect(report.checked).toBeGreaterThan(20)
 			expect(report.cosine).toBeGreaterThanOrEqual(0.99995)
 			expect(report.maxError).toBeLessThanOrEqual(2e-3)
 		},

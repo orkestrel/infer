@@ -106,12 +106,14 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   `deltaRecurBwd` share); Step 8a port keeps the gate `Compact WY <= 0.372x` sequential recurrence.
   **Completed (Step 8a, 2026-12-03):** landed CPU (`forwardDeltaWY` / `backwardDeltaWY` /
   `backwardDeltaLogDecay` in `helpers.ts`, `DeltaMixer`, `KernelBackward`, eliminating `65 MiB` `trajS`)
-  and 15-entrypoint WebGPU `C = 64` Compact `WY` (`GraphicsBackward`, saving `57.74 MiB` VRAM in
-  `allocs[43]`: `7.26 MiB` vs `65.0 MiB`). `--solo` RTX 2060 Turing whole-step benchmark (`qwen35/model.gguf`,
-  `L = 256, K = 64, r = 8`): `wyTotalMedianMs = 354.2904 ms` vs `2252.3272 ms` sequential `deltaRecurBwd`
-  (**`0.1573x` <= `0.372x`**, `6.36x` speedup), `fullStepMedianMs = 7821.2 ms` vs `9436 ms` (`17.11%` wall
-  gain), `gpuTotalPassMs = 7124.2261 ms` vs `9018.3668 ms` (`21.00%` GPU pass gain), `deviceErrors: []`,
-  and bit-matched losses `[11.5018, 11.1350, 10.8532]`.
+  and 15-entrypoint WebGPU `C = 64` Compact `WY` (`GraphicsBackward`, saving `57.99 MiB` VRAM in
+  `allocs[43]`: `7.01 MiB` vs `65.0 MiB`). Solo RTX 2060 Turing whole-step benchmark
+  (`studies/generators/benchmarkWY.ts`, `qwen35/model.gguf`, `L = 256, K = 64, r = 8`, `timed = 3`,
+  `tmp/units/s8a-wy-benchmark.json`): `wyTotalMedianMs = 357.7716 ms` vs `2252.3272 ms` sequential
+  `deltaRecurBwd` (**`0.1588x` <= `0.372x`**, `6.30x` speedup), `fullStepMedianMs = 8073.9 ms` vs
+  `9436 ms` (`14.44%` wall gain), `gpuTotalPassMs = 7158.3118 ms` vs `9018.3668 ms` (`20.63%` GPU pass
+  gain), `deviceErrors: []`, `invalidPasses: [0, 0, 0]`, and loss parity (`maxLossDiff = 1.27e-6`,
+  `[11.501817, 11.134951, 10.853218]`).
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide

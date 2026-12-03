@@ -70,6 +70,8 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'embeddings[0].grid.columns * embeddings[0].grid.rows <= encoder.limit // true',
 	'nearest.every((value) => value === 1) // true: rounding to nearest drops the 2 ** -9',
 	'Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 2 ** -9)) < 5e-4 // true',
+	'Math.fround(Math.exp(totalLog)) === 0 // true: cumulative chunk decay underflows f32',
+	'Number.isFinite(out[0]) && Math.abs(dAlphaRaw[DELTA_WY_CHUNK - 1] ?? 0) > 1e-3 // true',
 ])
 
 await new GuideCommand({
@@ -89,10 +91,13 @@ await new GuideCommand({
 	const { MAX_TIMEOUT_MS } = await import('@orkestrel/timeout')
 	const {
 		alignOffset,
+		backwardDeltaLogDecay,
+		backwardDeltaWY,
 		buildCompletion,
 		buildGGUF,
 		buildHeadGGUF,
 		computeActivationOffset,
+		computeDeltaLogDecay,
 		computeMemoryLayout,
 		computeProjection,
 		computeSectionOrdinal,
@@ -100,6 +105,7 @@ await new GuideCommand({
 		CONTROL_SLOTS,
 		createBackbone,
 		createChatTemplate,
+		createDeltaWYScratch,
 		createEncoder,
 		createHead,
 		createHTTPSource,
@@ -111,10 +117,12 @@ await new GuideCommand({
 		createThreadDeadline,
 		createThreadExecutor,
 		decodeCompactTensor,
+		DELTA_WY_CHUNK,
 		digestBytes,
 		encodeCompactTensor,
 		encodePDFPages,
 		encodeProviderPrompt,
+		forwardDeltaWY,
 		GGUF_ALIGNMENT,
 		GGUF_MAGIC,
 		importBase,
@@ -835,6 +843,77 @@ await new GuideCommand({
 				Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 2 ** -9)) <
 					5e-4,
 			).toBe(true)
+		})
+
+		it('preserves finite non-vanishing decay gradients under stiff decay with compact WY chunks', () => {
+			const scratch = createDeltaWYScratch(4, DELTA_WY_CHUNK, 1)
+			const q = new Float32Array(DELTA_WY_CHUNK * 4)
+			const k = new Float32Array(DELTA_WY_CHUNK * 4)
+			const v = new Float32Array(DELTA_WY_CHUNK * 4)
+			for (let step = 0; step < DELTA_WY_CHUNK; step += 1) {
+				q[step * 4] = 1
+				k[step * 4] = 1
+				v[step * 4] = 1
+				v[step * 4 + 1] = 2
+				v[step * 4 + 2] = 3
+				v[step * 4 + 3] = 4
+			}
+			const beta = new Float32Array(DELTA_WY_CHUNK).fill(0.5)
+			const alpha = new Float32Array(DELTA_WY_CHUNK).fill(1.5)
+			const dt = Float32Array.of(0)
+			const A = Float32Array.of(-1)
+			const logDecay = Float32Array.from(alpha, (value) =>
+				computeDeltaLogDecay(value, 0, -1, false),
+			)
+			const state = new Float32Array(16)
+			const out = new Float32Array(DELTA_WY_CHUNK * 4)
+			forwardDeltaWY(q, k, v, beta, logDecay, state, out, DELTA_WY_CHUNK, 1, 1, 4, 0.5, scratch)
+			const dOut = new Float32Array(DELTA_WY_CHUNK * 4)
+			dOut[(DELTA_WY_CHUNK - 1) * 4] = 1
+			const dState = Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+			const dLogDecay = new Float32Array(DELTA_WY_CHUNK)
+			const dAlphaRaw = new Float32Array(DELTA_WY_CHUNK)
+			backwardDeltaWY(
+				q,
+				k,
+				v,
+				beta,
+				logDecay,
+				new Float32Array(16),
+				dOut,
+				dState,
+				new Float32Array(DELTA_WY_CHUNK * 4),
+				new Float32Array(DELTA_WY_CHUNK * 4),
+				new Float32Array(DELTA_WY_CHUNK * 4),
+				new Float32Array(DELTA_WY_CHUNK),
+				dLogDecay,
+				DELTA_WY_CHUNK,
+				1,
+				1,
+				4,
+				0.5,
+				scratch,
+			)
+			backwardDeltaLogDecay(
+				alpha,
+				beta,
+				dt,
+				A,
+				new Float32Array(DELTA_WY_CHUNK),
+				dLogDecay,
+				new Float32Array(DELTA_WY_CHUNK),
+				dAlphaRaw,
+				undefined,
+				undefined,
+				DELTA_WY_CHUNK,
+				1,
+				false,
+			)
+			const totalLog = logDecay.reduce((sum, value) => sum + value, 0)
+			expect(Math.fround(Math.exp(totalLog))).toBe(0)
+			expect(Number.isFinite(out[0]) && Math.abs(dAlphaRaw[DELTA_WY_CHUNK - 1] ?? 0) > 1e-3).toBe(
+				true,
+			)
 		})
 	})
 })

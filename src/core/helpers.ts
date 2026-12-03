@@ -26794,36 +26794,57 @@ export function createDeltaWYScratch(
 	chunk = DELTA_WY_CHUNK,
 	keys = 1,
 ): DeltaWYScratch {
+	if (
+		!Number.isSafeInteger(head) ||
+		head <= 0 ||
+		!Number.isSafeInteger(chunk) ||
+		chunk <= 0 ||
+		!Number.isSafeInteger(keys) ||
+		keys <= 0
+	) {
+		throw new InferError(
+			`Compact WY scratch dimensions (${String(head)}, ${String(chunk)}, ${String(keys)}) must be positive safe integers.`,
+			{ code: 'ARGUMENT', context: { head, chunk, keys } },
+		)
+	}
 	const chunkSq = chunk * chunk
 	const chunkHead = chunk * head
 	return {
 		chunk,
 		keys,
 		head,
-		lam: new Float64Array(chunk),
-		expLam: new Float64Array(chunk),
-		eVec: new Float64Array(chunk),
-		beta: new Float64Array(chunk),
-		dlam: new Float64Array(chunk),
-		da: new Float64Array(chunk),
-		kk: new Float64Array(chunkSq),
-		lower: new Float64Array(chunkSq),
-		invT: new Float64Array(chunkSq),
-		attn: new Float64Array(chunkSq),
-		dBetaAcc: new Float64Array(chunk),
-		qLocal: new Float64Array(chunkHead),
-		kLocal: new Float64Array(chunkHead),
-		vLocal: new Float64Array(chunkHead),
-		uMat: new Float64Array(chunkHead),
-		cMat: new Float64Array(chunkHead),
-		bMat: new Float64Array(chunkHead),
-		rMat: new Float64Array(chunkHead),
-		drMat: new Float64Array(chunkHead),
-		dbMat: new Float64Array(chunkHead),
-		dStateK: new Float64Array(chunkHead),
-		dOutScaled: new Float64Array(chunkHead),
-		dqAcc: new Float64Array(chunk * keys * head),
-		dkAcc: new Float64Array(chunk * keys * head),
+		scalars: {
+			cumulative: new Float64Array(chunk),
+			boundary: new Float64Array(chunk),
+			ending: new Float64Array(chunk),
+			beta: new Float64Array(chunk),
+		},
+		matrices: {
+			gram: new Float64Array(chunkSq),
+			lower: new Float64Array(chunkSq),
+			inverse: new Float64Array(chunkSq),
+			attention: new Float64Array(chunkSq),
+		},
+		panels: {
+			queries: new Float64Array(chunkHead),
+			keys: new Float64Array(chunkHead),
+			values: new Float64Array(chunkHead),
+			projected: new Float64Array(chunkHead),
+			carried: new Float64Array(chunkHead),
+			targets: new Float64Array(chunkHead),
+			writes: new Float64Array(chunkHead),
+		},
+		gradients: {
+			cumulative: new Float64Array(chunk),
+			boundary: new Float64Array(chunk),
+			beta: new Float64Array(chunk),
+			writes: new Float64Array(chunkHead),
+			targets: new Float64Array(chunkHead),
+			state: new Float64Array(chunkHead),
+			output: new Float64Array(chunkHead),
+			queries: new Float64Array(chunk * keys * head),
+			keys: new Float64Array(chunk * keys * head),
+		},
 	}
 }
 
@@ -26834,7 +26855,8 @@ export function createDeltaWYScratch(
  *
  * @remarks
  * Uses log-domain cumulative sums `Lambda_t = sum_{j<=t} g_j <= 0` in `Float64Array` and computes
- * strictly causal pairwise decay by using `Math.exp(Lambda_t - Lambda_s)` (`0 < A_{t,s} <= 1`) — never
+ * strictly causal pairwise decay by using `Math.exp(Lambda_t - Lambda_s)` (or
+ * `exponentiate(Lambda_t - Lambda_s)` when `strict` is `true`, keeping `0 < A_{t,s} <= 1`) — never
  * quotient decay `exp(Lambda_t) / exp(Lambda_s)` — together with exact forward substitution for
  * `T = (I + L)^{-1}`. Optional offset and stride parameters allow zero-copy calls directly over
  * interleaved activation slabs in `DeltaMixer` and `stepDeltaSpan`.
@@ -26865,6 +26887,7 @@ export function createDeltaWYScratch(
  * @param stateOffset - Element offset of head `0` in `state`
  * @param outOffset - Element offset of token `0` in `out`
  * @param outStride - Element stride between tokens in `out`
+ * @param strict - When `true`, evaluates exponentials through `exponentiate`; when `false`, uses `Math.exp` (defaults to `false`)
  *
  * @example
  * ```ts
@@ -26901,9 +26924,24 @@ export function forwardDeltaWY(
 	stateOffset = 0,
 	outOffset = 0,
 	outStride = values * head,
+	strict = false,
 ): void {
+	if (
+		!Number.isSafeInteger(keys) ||
+		keys <= 0 ||
+		!Number.isSafeInteger(values) ||
+		values <= 0 ||
+		values % keys !== 0 ||
+		!Number.isSafeInteger(head) ||
+		head <= 0
+	) {
+		throw new InferError(
+			`Compact WY head geometry (${String(keys)}, ${String(values)}, ${String(head)}) requires positive safe integers with values divisible by keys.`,
+			{ code: 'ARGUMENT', context: { keys, values, head } },
+		)
+	}
 	if (count <= 0) return
-	if (count > scratch.chunk || head > scratch.head) {
+	if (!Number.isSafeInteger(count) || count > scratch.chunk || head > scratch.head) {
 		throw new InferError(
 			`A Compact WY chunk of length ${count} and head ${head} exceeds scratch capacity (${scratch.chunk}, ${scratch.head}).`,
 			{
@@ -26913,21 +26951,19 @@ export function forwardDeltaWY(
 		)
 	}
 	const {
-		lam,
-		expLam,
-		eVec,
-		beta: betaLocal,
-		lower,
-		invT,
-		attn,
-		qLocal,
-		kLocal,
-		vLocal,
-		uMat,
-		cMat,
-		bMat,
-		rMat,
+		scalars: { cumulative: lam, boundary: expLam, ending: eVec, beta: betaLocal },
+		matrices: { lower, inverse: invT, attention: attn },
+		panels: {
+			queries: qLocal,
+			keys: kLocal,
+			values: vLocal,
+			projected: uMat,
+			carried: cMat,
+			targets: bMat,
+			writes: rMat,
+		},
 	} = scratch
+	const decayExp = strict ? exponentiate : Math.exp
 	const roundState = state instanceof Float32Array
 	const headSq = head * head
 	for (let h = 0; h < values; h += 1) {
@@ -26939,7 +26975,7 @@ export function forwardDeltaWY(
 		for (let t = 0; t < count; t += 1) {
 			cumLog += logDecay[logOffset + t * logStride + h] ?? 0
 			lam[t] = cumLog
-			expLam[t] = Math.exp(cumLog)
+			expLam[t] = decayExp(cumLog)
 			betaLocal[t] = beta[betaOffset + t * betaStride + h] ?? 0
 			const qRow = qOffset + t * qStride + gHead
 			const kRow = kOffset + t * kStride + gHead
@@ -26953,7 +26989,7 @@ export function forwardDeltaWY(
 		}
 		const lamEnd = lam[count - 1] ?? 0
 		for (let s = 0; s < count; s += 1) {
-			eVec[s] = Math.exp(lamEnd - (lam[s] ?? 0))
+			eVec[s] = decayExp(lamEnd - (lam[s] ?? 0))
 		}
 		for (let t = 0; t < count; t += 1) {
 			const lamT = lam[t] ?? 0
@@ -26969,7 +27005,7 @@ export function forwardDeltaWY(
 					dotQK += (qLocal[qOff + d] ?? 0) * kVal
 					if (s < t) dotKK += (kLocal[kOffT + d] ?? 0) * kVal
 				}
-				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
 				const idx = t * count + s
 				attn[idx] = diffDecay * dotQK
 				lower[idx] = s < t ? betaT * diffDecay * dotKK : 0
@@ -27077,6 +27113,7 @@ export function forwardDeltaWY(
  * @param head - Dimension `D` of each head
  * @param scale - Query readout multiplier `1 / Math.sqrt(head)`
  * @param scratch - Reusable `DeltaWYScratch` buffer set sized for at least `(chunk, keys, head)`
+ * @param strict - When `true`, evaluates exponentials through `exponentiate`; when `false`, uses `Math.exp` (defaults to `false`)
  *
  * @example
  * ```ts
@@ -27105,9 +27142,29 @@ export function backwardDeltaWY(
 	head: number,
 	scale: number,
 	scratch: DeltaWYScratch,
+	strict = false,
 ): void {
+	if (
+		!Number.isSafeInteger(keys) ||
+		keys <= 0 ||
+		!Number.isSafeInteger(values) ||
+		values <= 0 ||
+		values % keys !== 0 ||
+		!Number.isSafeInteger(head) ||
+		head <= 0
+	) {
+		throw new InferError(
+			`Compact WY backward head geometry (${String(keys)}, ${String(values)}, ${String(head)}) requires positive safe integers with values divisible by keys.`,
+			{ code: 'ARGUMENT', context: { keys, values, head } },
+		)
+	}
 	if (count <= 0) return
-	if (count > scratch.chunk || keys > scratch.keys || head > scratch.head) {
+	if (
+		!Number.isSafeInteger(count) ||
+		count > scratch.chunk ||
+		keys > scratch.keys ||
+		head > scratch.head
+	) {
 		throw new InferError(
 			`A Compact WY backward chunk (${count}, ${keys}, ${head}) exceeds scratch capacity (${scratch.chunk}, ${scratch.keys}, ${scratch.head}).`,
 			{
@@ -27124,31 +27181,30 @@ export function backwardDeltaWY(
 		)
 	}
 	const {
-		lam,
-		expLam,
-		eVec,
-		beta: betaLocal,
-		dlam,
-		da,
-		kk,
-		lower,
-		invT,
-		attn,
-		dBetaAcc,
-		qLocal,
-		kLocal,
-		vLocal,
-		uMat,
-		cMat,
-		bMat,
-		rMat,
-		drMat,
-		dbMat,
-		dStateK,
-		dOutScaled,
-		dqAcc,
-		dkAcc,
+		scalars: { cumulative: lam, boundary: expLam, ending: eVec, beta: betaLocal },
+		matrices: { gram: kk, lower, inverse: invT, attention: attn },
+		panels: {
+			queries: qLocal,
+			keys: kLocal,
+			values: vLocal,
+			projected: uMat,
+			carried: cMat,
+			targets: bMat,
+			writes: rMat,
+		},
+		gradients: {
+			cumulative: dlam,
+			boundary: da,
+			beta: dBetaAcc,
+			writes: drMat,
+			targets: dbMat,
+			state: dStateK,
+			output: dOutScaled,
+			queries: dqAcc,
+			keys: dkAcc,
+		},
 	} = scratch
+	const decayExp = strict ? exponentiate : Math.exp
 	const qkLen = count * keys * head
 	dqAcc.fill(0, 0, qkLen)
 	dkAcc.fill(0, 0, qkLen)
@@ -27166,7 +27222,7 @@ export function backwardDeltaWY(
 		for (let t = 0; t < count; t += 1) {
 			cumLog += logDecay[t * values + h] ?? 0
 			lam[t] = cumLog
-			expLam[t] = Math.exp(cumLog)
+			expLam[t] = decayExp(cumLog)
 			betaLocal[t] = beta[t * values + h] ?? 0
 			const qRow = t * keys * head + gHead
 			const vRow = t * values * head + hHead
@@ -27180,7 +27236,7 @@ export function backwardDeltaWY(
 		}
 		const lamEnd = lam[count - 1] ?? 0
 		for (let s = 0; s < count; s += 1) {
-			eVec[s] = Math.exp(lamEnd - (lam[s] ?? 0))
+			eVec[s] = decayExp(lamEnd - (lam[s] ?? 0))
 		}
 		for (let t = 0; t < count; t += 1) {
 			const lamT = lam[t] ?? 0
@@ -27196,7 +27252,7 @@ export function backwardDeltaWY(
 					dotQK += (qLocal[qOff + d] ?? 0) * kVal
 					if (s < t) dotKK += (kLocal[kOffT + d] ?? 0) * kVal
 				}
-				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
 				const idx = t * count + s
 				attn[idx] = diffDecay * dotQK
 				if (s < t) {
@@ -27308,7 +27364,7 @@ export function backwardDeltaWY(
 					drMat[sOff + d] = (drMat[sOff + d] ?? 0) + attTS * oVal
 					dotOR += oVal * (rMat[sOff + d] ?? 0)
 				}
-				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
 				const dGQK = diffDecay * dotOR
 				if (s < t) {
 					const mTS = attTS * dotOR
@@ -27346,7 +27402,7 @@ export function backwardDeltaWY(
 					dotDBR += (dbMat[tOff + d] ?? 0) * (rMat[sOff + d] ?? 0)
 				}
 				const dLTS = -dotDBR
-				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const diffDecay = decayExp(lamT - (lam[s] ?? 0))
 				const dotKK = kk[t * count + s] ?? 0
 				dBetaL += diffDecay * dotKK * dLTS
 				const lGrad = (lower[t * count + s] ?? 0) * dLTS

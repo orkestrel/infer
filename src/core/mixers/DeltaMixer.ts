@@ -43,9 +43,11 @@ import {
  * @remarks
  * `mix` runs the delta normalization and the fused projection of each token's channels, gate, betas,
  * and alphas; the executor's convolution of the channels over the block's window; on the calling
- * thread, each query and key head scaled to unit length, each beta replaced by its sigmoid, and each
- * alpha by its value head's decay factor, `computeDecay`; the executor's delta rule over the value
- * heads; on the calling thread, each output head's RMS normalization with the block's one gated gain,
+ * thread, each query and key head scaled to unit length, each beta replaced by its sigmoid, and when
+ * `!context.strict` and `count > 1`, chunks of up to `DELTA_WY_CHUNK` tokens evaluated through
+ * `forwardDeltaWY` in log-difference decay coordinates instead of per-token `computeDecay` and
+ * `executor.recur`; otherwise each alpha is replaced by its value head's decay factor,
+ * `computeDecay`, followed by the executor's delta rule over the value heads; on the calling thread, each output head's RMS normalization with the block's one gated gain,
  * beside the token's gate; the executor's SwiGLU gate, which multiplies each normalized output by the
  * SiLU of its gate; and the output projection into the normed rows. The calling thread's steps run in
  * double precision, storing each element in single precision, and exponentiate as the context's mode

@@ -6464,56 +6464,68 @@ export interface VisionPassPlan {
 export interface DeltaWYScratch {
 	/** Holds the maximum chunk width in tokens supported by this scratch allocation. */
 	readonly chunk: number
-	/** Holds the maximum key/query head count supported by `dqAcc` and `dkAcc`. */
+	/** Holds the maximum key and query head count supported by grouped gradient accumulators. */
 	readonly keys: number
-	/** Holds the value head dim (`D`) supported by this scratch allocation. */
+	/** Holds the value head dimension supported by this scratch allocation. */
 	readonly head: number
-	/** Holds cumulative log-decay `Lambda_t = sum_{j<=t} g_j <= 0` (`[chunk]`). */
-	readonly lam: Float64Array
-	/** Holds boundary decay `a_t = exp(Lambda_t)` (`[chunk]`). */
-	readonly expLam: Float64Array
-	/** Holds chunk-end decay `e_s = exp(Lambda_{M-1} - Lambda_s)` (`[chunk]`). */
-	readonly eVec: Float64Array
-	/** Holds packed write strength `beta_t` for the active head (`[chunk]`). */
-	readonly beta: Float64Array
-	/** Holds cumulative log-decay gradients `dLambda_t` (`[chunk]`). */
-	readonly dlam: Float64Array
-	/** Holds boundary decay gradients `da_t` (`[chunk]`). */
-	readonly da: Float64Array
-	/** Holds lower key-key Gram matrix `K * K^T` (`[chunk, chunk]`). */
-	readonly kk: Float64Array
-	/** Holds strictly lower-triangular WY factor `L` (`[chunk, chunk]`). */
-	readonly lower: Float64Array
-	/** Holds exact triangular solve inverse `T = (I + L)^{-1}` (`[chunk, chunk]`). */
-	readonly invT: Float64Array
-	/** Holds causal intra-chunk attention matrix `A * QK^T` (`[chunk, chunk]`). */
-	readonly attn: Float64Array
-	/** Holds double-precision `beta` gradient accumulator (`[chunk]`). */
-	readonly dBetaAcc: Float64Array
-	/** Holds contiguous head-local queries `q_t` (`[chunk, head]`). */
-	readonly qLocal: Float64Array
-	/** Holds contiguous head-local keys `k_t` (`[chunk, head]`). */
-	readonly kLocal: Float64Array
-	/** Holds contiguous head-local values `v_t` (`[chunk, head]`). */
-	readonly vLocal: Float64Array
-	/** Holds initial state projections `u_t = S_{-1} k_t` (`[chunk, head]`). */
-	readonly uMat: Float64Array
-	/** Holds initial state query projections `c_t = S_{-1} q_t` (`[chunk, head]`). */
-	readonly cMat: Float64Array
-	/** Holds right-hand vectors `b_t = beta_t (v_t - a_t u_t)` (`[chunk, head]`). */
-	readonly bMat: Float64Array
-	/** Holds corrected write vectors `r_t = sum T_{t,s} b_s` (`[chunk, head]`). */
-	readonly rMat: Float64Array
-	/** Holds write vector gradients `dr_s` (`[chunk, head]`). */
-	readonly drMat: Float64Array
-	/** Holds RHS gradients `db_s = sum T_{t,s} dr_t` (`[chunk, head]`). */
-	readonly dbMat: Float64Array
-	/** Holds end-state key projections `dS_end k_s` (`[chunk, head]`). */
-	readonly dStateK: Float64Array
-	/** Holds scale-adjusted output gradients `scale * dOut_t` (`[chunk, head]`). */
-	readonly dOutScaled: Float64Array
-	/** Holds double-precision grouped query gradient accumulator (`[chunk, keys, head]`). */
-	readonly dqAcc: Float64Array
-	/** Holds double-precision grouped key gradient accumulator (`[chunk, keys, head]`). */
-	readonly dkAcc: Float64Array
+	/** Holds per-token scalar scratch vectors (`[chunk]`). */
+	readonly scalars: {
+		/** Holds cumulative log-decay `Lambda_t = sum_{j<=t} g_j <= 0`. */
+		readonly cumulative: Float64Array
+		/** Holds boundary decay `a_t = exp(Lambda_t)`. */
+		readonly boundary: Float64Array
+		/** Holds chunk-end decay `e_s = exp(Lambda_{M-1} - Lambda_s)`. */
+		readonly ending: Float64Array
+		/** Holds packed write strength `beta_t` for the active head. */
+		readonly beta: Float64Array
+	}
+	/** Holds per-chunk square scratch matrices (`[chunk, chunk]`). */
+	readonly matrices: {
+		/** Holds lower key-key Gram matrix `K * K^T`. */
+		readonly gram: Float64Array
+		/** Holds strictly lower-triangular WY factor `L`. */
+		readonly lower: Float64Array
+		/** Holds exact triangular solve inverse `T = (I + L)^{-1}`. */
+		readonly inverse: Float64Array
+		/** Holds causal intra-chunk attention matrix `A * QK^T`. */
+		readonly attention: Float64Array
+	}
+	/** Holds contiguous head-local token panels (`[chunk, head]`). */
+	readonly panels: {
+		/** Holds contiguous head-local queries `q_t`. */
+		readonly queries: Float64Array
+		/** Holds contiguous head-local keys `k_t`. */
+		readonly keys: Float64Array
+		/** Holds contiguous head-local values `v_t`. */
+		readonly values: Float64Array
+		/** Holds initial state key projections `u_t = S_{-1} k_t`. */
+		readonly projected: Float64Array
+		/** Holds initial state query projections `c_t = S_{-1} q_t`. */
+		readonly carried: Float64Array
+		/** Holds right-hand vectors `b_t = beta_t (v_t - a_t u_t)`. */
+		readonly targets: Float64Array
+		/** Holds corrected write vectors `r_t = sum T_{t,s} b_s`. */
+		readonly writes: Float64Array
+	}
+	/** Holds backward-pass gradient scratch buffers. */
+	readonly gradients: {
+		/** Holds cumulative log-decay gradients `dLambda_t` (`[chunk]`). */
+		readonly cumulative: Float64Array
+		/** Holds boundary decay gradients `da_t` (`[chunk]`). */
+		readonly boundary: Float64Array
+		/** Holds double-precision write-strength gradient accumulator (`[chunk]`). */
+		readonly beta: Float64Array
+		/** Holds write-vector gradients `dr_s` (`[chunk, head]`). */
+		readonly writes: Float64Array
+		/** Holds right-hand-side gradients `db_s = sum T_{t,s} dr_t` (`[chunk, head]`). */
+		readonly targets: Float64Array
+		/** Holds end-state key projections `dS_end k_s` (`[chunk, head]`). */
+		readonly state: Float64Array
+		/** Holds scale-adjusted output gradients `scale * dOut_t` (`[chunk, head]`). */
+		readonly output: Float64Array
+		/** Holds double-precision grouped query gradient accumulator (`[chunk, keys, head]`). */
+		readonly queries: Float64Array
+		/** Holds double-precision grouped key gradient accumulator (`[chunk, keys, head]`). */
+		readonly keys: Float64Array
+	}
 }

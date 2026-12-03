@@ -18215,3 +18215,131 @@ export function createReorderedNormalizeExecutor(): ExecutorInterface {
 		},
 	}
 }
+
+/** Runs the double-precision sequential gated delta rule forward and backward reference over one chunk. */
+export function runDeltaSequentialReference(
+	q: Float32Array,
+	k: Float32Array,
+	v: Float32Array,
+	beta: Float32Array,
+	logDecay: Float32Array,
+	initState: Float32Array,
+	dOut: Float32Array,
+	dStateEnd: Float64Array,
+	chunkLen: number,
+	keys: number,
+	values: number,
+	head: number,
+	scale: number,
+): {
+	readonly out: Float64Array
+	readonly stateEnd: Float64Array
+	readonly dStateIn: Float64Array
+	readonly dQ: Float64Array
+	readonly dK: Float64Array
+	readonly dV: Float64Array
+	readonly dBeta: Float64Array
+	readonly dLog: Float64Array
+} {
+	const stateSize = values * head * head
+	const traj = new Float64Array((chunkLen + 1) * stateSize)
+	traj.set(initState, 0)
+	const out = new Float64Array(chunkLen * values * head)
+	for (let t = 0; t < chunkLen; t += 1) {
+		const prevBase = t * stateSize
+		const nextBase = (t + 1) * stateSize
+		traj.set(traj.subarray(prevBase, prevBase + stateSize), nextBase)
+		for (let h = 0; h < values; h += 1) {
+			const g = h % keys
+			const qOff = (t * keys + g) * head
+			const vOff = (t * values + h) * head
+			const bVal = beta[t * values + h] ?? 0
+			const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
+			const cells = nextBase + h * head * head
+			for (let line = 0; line < head; line += 1) {
+				const cell = cells + line * head
+				let pred = 0
+				for (let col = 0; col < head; col += 1) {
+					const decayed = (traj[cell + col] ?? 0) * gammaVal
+					traj[cell + col] = decayed
+					pred += decayed * (k[qOff + col] ?? 0)
+				}
+				const change = ((v[vOff + line] ?? 0) - pred) * bVal
+				let outAcc = 0
+				for (let col = 0; col < head; col += 1) {
+					const updated = (traj[cell + col] ?? 0) + change * (k[qOff + col] ?? 0)
+					traj[cell + col] = updated
+					outAcc += updated * (q[qOff + col] ?? 0)
+				}
+				out[vOff + line] = outAcc * scale
+			}
+		}
+	}
+
+	const dStateIn = dStateEnd.slice()
+	const dQ = new Float64Array(q.length)
+	const dK = new Float64Array(k.length)
+	const dV = new Float64Array(v.length)
+	const dBeta = new Float64Array(beta.length)
+	const dLog = new Float64Array(logDecay.length)
+	for (let t = chunkLen - 1; t >= 0; t -= 1) {
+		const prevBase = t * stateSize
+		for (let h = 0; h < values; h += 1) {
+			const g = h % keys
+			const qOff = (t * keys + g) * head
+			const vOff = (t * values + h) * head
+			const bVal = beta[t * values + h] ?? 0
+			const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
+			const sPrevOff = prevBase + h * head * head
+			const dSHOff = h * head * head
+			let dBetaAcc = 0
+			let dLogAcc = 0
+			for (let line = 0; line < head; line += 1) {
+				const rowOff = line * head
+				const sOff = sPrevOff + rowOff
+				const dSOff = dSHOff + rowOff
+				const dOutScaled = (dOut[vOff + line] ?? 0) * scale
+				let pred = 0
+				for (let col = 0; col < head; col += 1) {
+					pred += (traj[sOff + col] ?? 0) * gammaVal * (k[qOff + col] ?? 0)
+				}
+				const uLine = (v[vOff + line] ?? 0) - pred
+				const change = uLine * bVal
+				let dqDotK = 0
+				for (let col = 0; col < head; col += 1) {
+					const sPrime = (traj[sOff + col] ?? 0) * gammaVal
+					const sNew = sPrime + change * (k[qOff + col] ?? 0)
+					dQ[qOff + col] = (dQ[qOff + col] ?? 0) + dOutScaled * sNew
+					const dS = (dStateIn[dSOff + col] ?? 0) + dOutScaled * (q[qOff + col] ?? 0)
+					dStateIn[dSOff + col] = dS
+					dqDotK += dS * (k[qOff + col] ?? 0)
+					dK[qOff + col] = (dK[qOff + col] ?? 0) + dS * change
+				}
+				dBetaAcc += dqDotK * uLine
+				const dvLine = dqDotK * bVal
+				dV[vOff + line] = dvLine
+				const dp = -dvLine
+				for (let col = 0; col < head; col += 1) {
+					const sPrev = traj[sOff + col] ?? 0
+					const dS = dStateIn[dSOff + col] ?? 0
+					dK[qOff + col] = (dK[qOff + col] ?? 0) + sPrev * gammaVal * dp
+					const dSPrime = dS + dp * (k[qOff + col] ?? 0)
+					dLogAcc += gammaVal * dSPrime * sPrev
+					dStateIn[dSOff + col] = gammaVal * dSPrime
+				}
+			}
+			dBeta[t * values + h] = dBetaAcc
+			dLog[t * values + h] = dLogAcc
+		}
+	}
+	return {
+		out,
+		stateEnd: traj.slice(chunkLen * stateSize, (chunkLen + 1) * stateSize),
+		dStateIn,
+		dQ,
+		dK,
+		dV,
+		dBeta,
+		dLog,
+	}
+}

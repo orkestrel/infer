@@ -1683,6 +1683,7 @@ export class KernelBackward implements BackwardInterface {
 				0,
 				outBase + 2 * cStart * inner,
 				2 * inner,
+				strict,
 			)
 		}
 		const ssmNormOverride = this.#readSectionValues(layer, 'ssm_norm')
@@ -2772,6 +2773,20 @@ export class KernelBackward implements BackwardInterface {
 					head,
 					recurScale,
 					wyScratch,
+					0,
+					qkWidth,
+					0,
+					qkWidth,
+					0,
+					inner,
+					0,
+					values,
+					0,
+					values,
+					0,
+					0,
+					inner,
+					strict,
 				)
 			}
 
@@ -2891,6 +2906,7 @@ export class KernelBackward implements BackwardInterface {
 					head,
 					recurScale,
 					wyScratch,
+					strict,
 				)
 			}
 
