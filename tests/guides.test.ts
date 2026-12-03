@@ -64,6 +64,10 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	"deltas.join('') === result.content // true",
 	"result.usage?.completion // 16, the cap the provider's limit sets",
 	'provider.model === `infer:${backbone.digest}` // true',
+	"const images = await renderPDFImages(bytes, { preset: 'balanced' })",
+	'images.length // 3, one per page of a three-page document',
+	'const embeddings = await encodePDFPages(bytes, encoder, { pages: [0] })',
+	'embeddings[0].grid.columns * embeddings[0].grid.rows <= encoder.limit // true',
 ])
 
 await new GuideCommand({
@@ -93,6 +97,7 @@ await new GuideCommand({
 		CONTROL_SLOTS,
 		createBackbone,
 		createChatTemplate,
+		createEncoder,
 		createHead,
 		createHTTPSource,
 		createInferJudge,
@@ -103,6 +108,7 @@ await new GuideCommand({
 		createThreadDeadline,
 		createThreadExecutor,
 		digestBytes,
+		encodePDFPages,
 		encodeProviderPrompt,
 		GGUF_ALIGNMENT,
 		GGUF_MAGIC,
@@ -114,6 +120,7 @@ await new GuideCommand({
 		MemorySource,
 		readArchitecture,
 		readGGUFHeader,
+		renderPDFImages,
 		renderQuestion,
 		THREAD_OPCODES,
 	} = await import('@src/core')
@@ -128,6 +135,7 @@ await new GuideCommand({
 		buildShards,
 		buildTinyBase,
 		buildTinyChatBase,
+		buildTinyProjector,
 		buildTinyWeights,
 		buildTokenizerJSON,
 		createContext,
@@ -137,6 +145,8 @@ await new GuideCommand({
 		encodeHandString,
 		encodeHandUnsigned,
 		FIXTURE_INV_FREQ,
+		IMAGE_CHAT_ENCODER_LIMIT,
+		IMAGE_CHAT_PROJECTOR,
 		JUDGE_QUESTIONS,
 		readRegion,
 		readTinyTensor,
@@ -461,6 +471,28 @@ await new GuideCommand({
 				expect(result.partial).toBe(false)
 			} finally {
 				await backbone.destroy()
+			}
+		})
+
+		it('renders a PDF into images and encodes its first page within the encoder limit', async () => {
+			const bytes = new Uint8Array(
+				await readFile(new URL('fixtures/pdf/pages.pdf', import.meta.url)),
+			)
+			const encoder = await createEncoder(
+				new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)),
+				{ executor: createSerialExecutor(), strict: true, limit: IMAGE_CHAT_ENCODER_LIMIT },
+			)
+			try {
+				const images = await renderPDFImages(bytes, { preset: 'balanced' })
+				expect(images.length).toBe(3)
+				const embeddings = await encodePDFPages(bytes, encoder, { pages: [0] })
+				expect(embeddings.length).toBe(1)
+				const [first] = embeddings
+				expect(first !== undefined && first.grid.columns * first.grid.rows <= encoder.limit).toBe(
+					true,
+				)
+			} finally {
+				await encoder.destroy()
 			}
 		})
 

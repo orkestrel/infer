@@ -14,6 +14,9 @@ import {
 	isCacheState,
 	isDeltaState,
 	isDrafter,
+	isEncoder,
+	isPDFEncodePagesOptions,
+	isPDFRenderImagesOptions,
 	isUnsharedFloat32Array,
 	isForwardResult,
 	isIntegerList,
@@ -445,6 +448,97 @@ describe('isDrafter', () => {
 				null,
 				...createHostileValues(),
 			].some((value) => isDrafter(value)),
+		).toBe(false)
+	})
+})
+
+describe('isEncoder', () => {
+	it('admits structural EncoderInterface values and refuses incomplete or hostile values', () => {
+		const valid = {
+			projector: { patch: 16, merge: 2 },
+			digest: 'c'.repeat(64),
+			strict: false,
+			limit: 1024,
+			encode: Promise.resolve.bind(Promise, undefined),
+			destroy: Promise.resolve.bind(Promise, undefined),
+		}
+		expect(isEncoder(valid)).toBe(true)
+		expect(
+			[
+				{ ...valid, projector: null },
+				{ ...valid, projector: { patch: 0, merge: 2 } },
+				{ ...valid, projector: { patch: 16, merge: 1.5 } },
+				{ ...valid, digest: 1 },
+				{ ...valid, strict: 'no' },
+				{ ...valid, limit: 0 },
+				{ ...valid, encode: 'bad' },
+				{ ...valid, destroy: null },
+				null,
+				...createHostileValues(),
+			].some((value) => isEncoder(value)),
+		).toBe(false)
+	})
+})
+
+describe('isPDFRenderImagesOptions', () => {
+	it('admits valid render option records and refuses invalid members or extra keys', () => {
+		expect(
+			[
+				{},
+				{ pages: [] },
+				{ pages: [0, 2, 0] },
+				{ preset: 'sparse' },
+				{ preset: 'balanced', tokens: 300, align: 28 },
+				{ preset: 'dense', limits: { extent: 10_000 } },
+			].every((value) => isPDFRenderImagesOptions(value)),
+		).toBe(true)
+		expect(
+			[
+				{ pages: [-1] },
+				{ pages: [1.5] },
+				{ pages: [2 ** 53] },
+				{ pages: 0 },
+				{ preset: 'huge' },
+				{ preset: 'toString' },
+				{ tokens: 0 },
+				{ tokens: Number.NaN },
+				{ align: -32 },
+				{ limits: 1 },
+				{ limits: null },
+				{ pages: undefined },
+				{ preset: 'dense', extra: true },
+				null,
+				...createHostileValues().filter(
+					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
+				),
+			].some((value) => isPDFRenderImagesOptions(value)),
+		).toBe(false)
+	})
+})
+
+describe('isPDFEncodePagesOptions', () => {
+	it('admits valid encode option records and refuses invalid members, an align, or extra keys', () => {
+		expect(
+			[
+				{},
+				{ pages: [1] },
+				{ preset: 'dense', tokens: 64 },
+				{ limits: { stream: { bytes: 1024 } } },
+			].every((value) => isPDFEncodePagesOptions(value)),
+		).toBe(true)
+		expect(
+			[
+				{ pages: [-0.5] },
+				{ preset: 'Balanced' },
+				{ tokens: 2.5 },
+				{ align: 32 },
+				{ limits: 'none' },
+				{ tokens: 8, extra: true },
+				null,
+				...createHostileValues().filter(
+					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
+				),
+			].some((value) => isPDFEncodePagesOptions(value)),
 		).toBe(false)
 	})
 })

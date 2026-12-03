@@ -92,6 +92,7 @@
 		"@orkestrel/contract": "^0.0.28",
 		"@orkestrel/emitter": "^0.0.20",
 		"@orkestrel/indexeddb": "^0.0.22",
+		"@orkestrel/pdf": "^0.0.1",
 		"@orkestrel/pool": "^0.0.25",
 		"@orkestrel/server": "^0.0.32",
 		"@orkestrel/template": "^0.0.20",

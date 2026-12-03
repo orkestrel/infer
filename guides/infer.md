@@ -18,8 +18,9 @@ run time, beside TypeScript reference kernels that serve as the exactness oracle
 where a host refuses SIMD. The package publishes `src/core` through `@orkestrel/infer`, the Node
 face `src/server` through `@orkestrel/infer/server`, and the browser face `src/browser` through
 `@orkestrel/infer/browser`. Its runtime dependencies are `@orkestrel/agent`, `@orkestrel/codec`,
-`@orkestrel/contract`, `@orkestrel/emitter`, `@orkestrel/indexeddb`, `@orkestrel/pool`,
-`@orkestrel/server`, `@orkestrel/template`, and `@orkestrel/timeout`. `@orkestrel/infer` also owns
+`@orkestrel/contract`, `@orkestrel/emitter`, `@orkestrel/indexeddb`, `@orkestrel/pdf`,
+`@orkestrel/pool`, `@orkestrel/server`, `@orkestrel/template`, and `@orkestrel/timeout`.
+`@orkestrel/infer` also owns
 the `BackwardInterface` gradient seam consumed by `@orkestrel/train`. Source: [`src/core`](../src/core),
 [`src/server`](../src/server), and [`src/browser`](../src/browser).
 
@@ -361,6 +362,44 @@ The provider's behavior, by concern:
 - **Control tokens in messages.** The tokenizer encodes control-token text inside a message, such
   as `<|im_end|>`, as that control token, so a message can close its own turn. The provider escapes
   none, so send it no untrusted text.
+
+### Ask about a PDF's pages
+
+`renderPDFImages` renders a PDF's pages through `@orkestrel/pdf` into PNG images, as the Base64
+text a message's `images` carry, so a provider with an `encoder` reads each page as an image.
+`encodePDFPages` renders the pages at the encoder's own grid and encodes them with an encoder the
+caller owns, so the rendered samples reach the encoder with no resize:
+
+```ts
+import { encodePDFPages, renderPDFImages } from '@orkestrel/infer'
+
+const images = await renderPDFImages(bytes, { preset: 'balanced' })
+images.length // 3, one per page of a three-page document
+
+const embeddings = await encodePDFPages(bytes, encoder, { pages: [0] })
+embeddings.length // 1
+embeddings[0].grid.columns * embeddings[0].grid.rows <= encoder.limit // true
+```
+
+- **Budget.** Each page renders at the grid `computePDFGrid` computes from `@orkestrel/pdf`'s
+  presets: `'sparse'` at most 300 tokens, `'balanced'` 512, and `'dense'` 1008. `tokens` takes
+  precedence over `preset`. `renderPDFImages` aligns each side to `align`, 32 pixels by default, a
+  Qwen3.5 projector's `patch * merge`. `encodePDFPages` caps the budget at the encoder's `limit` and
+  aligns each side to the projector's `patch * merge`.
+- **No resize.** A page rendered at its grid already sits at the size `computeImageGrid` prepares,
+  so `prepareImage` normalizes the rendered samples with no resize and no copy of them. A page that
+  renders under `IMAGE_TOKEN_FLOOR` tokens is enlarged as any image is, and refuses with the
+  `ARGUMENT` code when the enlarged grid passes the encoder's `limit`.
+- **Pages.** `pages` lists the zero-based indices to read, in the order given; without it every page
+  reads in order. An index past the last page refuses with the `ARGUMENT` code before any page
+  renders.
+- **Owner.** `encodePDFPages` neither creates nor destroys the encoder, so a CPU `Encoder` and a
+  WebGPU `GraphicsEncoder` serve it alike.
+- **Refusals and cancel.** A source, encoder, or options of the wrong shape refuse with the
+  `ARGUMENT` code, and a signal aborted before the call or while `encodePDFPages` runs the encoder
+  rejects with `InferError` (`code: 'ABORT'`). The PDF reader's own refusals, a malformed `limits`
+  cap included, and an abort while it reads or renders reject with its `PDFError`, whose `code`
+  names the condition.
 
 ## The judge
 
@@ -2976,6 +3015,24 @@ The decoder's and the preparation's constants, from [`constants.ts`](../src/core
 | `RESAMPLE_PRECISION`  | const | `22`                                                                                                                                                                         | Holds the fractional bits of a resampling weight, as llama.cpp's `PRECISION_BITS` does: 32 minus 8 for the sample minus 2 for headroom.                                          |
 | `RESAMPLE_LIMIT`      | const | `65536`                                                                                                                                                                      | Caps each side a resize writes, as llama.cpp's resize does: 65,536 pixels.                                                                                                       |
 
+### PDF pages
+
+The options, guards, and helpers that render a PDF's pages through `@orkestrel/pdf` for a provider
+or an encoder, from [`types.ts`](../src/core/types.ts),
+[`validators.ts`](../src/core/validators.ts), and [`helpers.ts`](../src/core/helpers.ts):
+
+| Name                       | Kind      | Signature                                                                                                                                          | Summary                                                                                                                                                                                                                                                                          |
+| -------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PDFRenderImagesOptions`   | interface | `{ pages?, preset?, tokens?, align?, limits? }`                                                                                                    | Configures how `renderPDFImages` renders a PDF's pages into PNG images for a provider.                                                                                                                                                                                           |
+| `PDFEncodePagesOptions`    | interface | `{ pages?, preset?, tokens?, limits? }`                                                                                                            | Configures how `encodePDFPages` renders a PDF's pages for an encoder.                                                                                                                                                                                                            |
+| `isEncoder`                | function  | `(value: unknown) => value is EncoderInterface`                                                                                                    | Checks whether a value satisfies the structural `EncoderInterface` contract: an object carrying a projector with positive integer `patch` and `merge`, a `digest` string, a `strict` boolean, a positive integer `limit`, and `encode` and `destroy` functions.                  |
+| `isPDFRenderImagesOptions` | function  | `(value: unknown) => value is PDFRenderImagesOptions`                                                                                              | Checks whether a value is a valid `PDFRenderImagesOptions` record: optional `pages` of non-negative safe integers, an optional `preset` that `PDF_GRID_PRESET_TOKENS` names, optional positive integer `tokens` and `align`, and an optional `limits` record, with no other key. |
+| `isPDFEncodePagesOptions`  | function  | `(value: unknown) => value is PDFEncodePagesOptions`                                                                                               | Checks whether a value is a valid `PDFEncodePagesOptions` record: optional `pages` of non-negative safe integers, an optional `preset` that `PDF_GRID_PRESET_TOKENS` names, optional positive integer `tokens`, and an optional `limits` record, with no other key.              |
+| `buildPDFSourceFault`      | function  | `(source: unknown) => CheckFault`                                                                                                                  | Builds the fault-table row of a PDF source, which passes for a `Uint8Array` or a value that `@orkestrel/pdf`'s `isPDFSource` accepts.                                                                                                                                            |
+| `resolvePDFPages`          | function  | `(pages: readonly number[] \| undefined, count: number) => readonly number[]`                                                                      | Resolves the zero-based page indices a PDF request reads: the indices given, in their order, or every page of the document in order when none are given.                                                                                                                         |
+| `renderPDFImages`          | function  | `(source: PDFSourceInput, options?: PDFRenderImagesOptions, signal?: AbortSignal) => Promise<readonly string[]>`                                   | Renders a PDF's pages into PNG images, as canonical padded Base64 text a message's `images` carry to an infer provider.                                                                                                                                                          |
+| `encodePDFPages`           | function  | `(source: PDFSourceInput, encoder: EncoderInterface, options?: PDFEncodePagesOptions, signal?: AbortSignal) => Promise<readonly ImageEmbedding[]>` | Encodes a PDF's pages into embedding rows with a caller-owned encoder, rendering each page at the encoder's own grid so its samples reach the encoder with no resize.                                                                                                            |
+
 ### JPEG decoding
 
 The JPEG decoder, a transcription of `stb_image` 2.32's baseline and progressive Huffman path with its
@@ -4365,6 +4422,15 @@ The proofs behind this guide, by subject:
 
 - [`tests/guides.test.ts`](../tests/guides.test.ts): the parity of this guide with the source, and
   the executed flagship fences.
+- [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) and
+  [`tests/src/core/validators.test.ts`](../tests/src/core/validators.test.ts): `renderPDFImages` and
+  `encodePDFPages` over a three-page fixture PDF, at each preset, with chosen pages and refused
+  ones, the encoder's `limit` capping the budget, each page's rendered size equal to the grid
+  `computeImageGrid` prepares, an encode of the unresized raster matching, the refusal of a page
+  enlarged past a `limit` at the image floor, and an abort before the call and during an encode.
+- [`tests/src/browser/encoders/GraphicsEncoder.test.ts`](../tests/src/browser/encoders/GraphicsEncoder.test.ts):
+  `encodePDFPages` through a WebGPU `GraphicsEncoder` in Chromium, at each page's exact grid and
+  within a relative error of 0.001 of the CPU `Encoder`.
 - [`tests/src/core/integration.test.ts`](../tests/src/core/integration.test.ts) and
   [`tests/src/browser/integration.test.ts`](../tests/src/browser/integration.test.ts): the strict
   mode's committed parity digest in Node, and in Chromium on the serial executor and through

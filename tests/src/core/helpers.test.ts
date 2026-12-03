@@ -451,6 +451,10 @@ import {
 	createQwen35Format,
 	decodeImage,
 	encodeImages,
+	buildPDFSourceFault,
+	resolvePDFPages,
+	renderPDFImages,
+	encodePDFPages,
 	findImageChatTokens,
 	ATTEND_TILE,
 	buildVisionTileArguments,
@@ -481,6 +485,13 @@ import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { decodeBase64, encodeHex } from '@orkestrel/codec'
+import {
+	computePDFGrid,
+	createPDFDocument,
+	createPDFPageRenderer,
+	PDF_GRID_PRESET_TOKENS,
+	PDFMemorySource,
+} from '@orkestrel/pdf'
 import manifest from '../../fixtures/png/manifest.json' with { type: 'json' }
 import jpegManifest from '../../fixtures/jpeg/manifest.json' with { type: 'json' }
 import { Readable } from 'node:stream'
@@ -622,6 +633,7 @@ import {
 	buildTinyHybridChatBase,
 	createImageChat,
 	createRecordingExecutor,
+	IMAGE_CHAT_ENCODER_LIMIT,
 	IMAGE_CHAT_PROJECTOR,
 	buildPNGFile,
 	buildStoredZlib,
@@ -1324,7 +1336,7 @@ describe('prepareImage', () => {
 		expect(image.values.every((value) => value === 65794 / 2 ** 24)).toBe(true)
 	})
 
-	it('copies an image already at its grid size before it normalizes', () => {
+	it('normalizes an image already at its grid size from its own samples, with no resize', () => {
 		const raster = {
 			width: 128,
 			height: 64,
@@ -7569,6 +7581,323 @@ describe('encodeImages', () => {
 			),
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
 		expect(recording.multiplies.count).toBe(0)
+	})
+})
+
+describe('buildPDFSourceFault', () => {
+	it('passes a byte array and a PDF source, and fails any other value', () => {
+		expect(buildPDFSourceFault(new Uint8Array(0))).toStrictEqual([
+			{ source: 'object' },
+			true,
+			'its source is not a Uint8Array or a PDFSourceInterface',
+		])
+		expect(buildPDFSourceFault(new PDFMemorySource(new Uint8Array(4)))[1]).toBe(true)
+		expect(
+			['file.pdf', null, undefined, new ArrayBuffer(4), [37, 80, 68, 70], { size: 4 }].map(
+				(source) => buildPDFSourceFault(source)[1],
+			),
+		).toStrictEqual([false, false, false, false, false, false])
+		expect(buildPDFSourceFault('file.pdf')[0]).toStrictEqual({ source: 'string' })
+	})
+})
+
+describe('resolvePDFPages', () => {
+	it('returns every page in order when no pages are given', () => {
+		expect(resolvePDFPages(undefined, 3)).toStrictEqual([0, 1, 2])
+		expect(resolvePDFPages(undefined, 0)).toStrictEqual([])
+	})
+
+	it('returns the pages given in their order, repeats included', () => {
+		expect(resolvePDFPages([2, 0, 2], 3)).toStrictEqual([2, 0, 2])
+		expect(resolvePDFPages([], 3)).toStrictEqual([])
+	})
+
+	it('refuses every page past the last with ARGUMENT, naming each one and the count', () => {
+		const refusal = captureError(() => resolvePDFPages([0, 3, 1, 7], 3))
+		expect(isInferError(refusal) && [refusal.code, refusal.context]).toStrictEqual([
+			'ARGUMENT',
+			{ pages: [3, 7], count: 3 },
+		])
+		expect(isInferError(refusal) && refusal.message).toBe(
+			"A PDF request refuses its pages: the pages 3, 7 are past the document's last page, of the 3 indexed from 0.",
+		)
+	})
+})
+
+describe('renderPDFImages', () => {
+	const files = import.meta.glob<string>('../../fixtures/pdf/pages.pdf', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const url = requireValue(files['../../fixtures/pdf/pages.pdf'])
+	const bytes = requireValue(decodeBase64(url.slice(url.indexOf(',') + 1)))
+
+	it('renders every page in order to Base64 PNG images at the balanced grid of 32-pixel tokens', async () => {
+		const document = await createPDFDocument(bytes)
+		const pages = await Promise.all([0, 1, 2].map(async (index) => document.page(index)))
+		const images = await renderPDFImages(bytes)
+		expect(images).toHaveLength(3)
+		const rasters = images.map((text) => decodePNG(requireValue(decodeBase64(text))))
+		expect(rasters.map(({ width, height }) => [width, height])).toStrictEqual(
+			pages.map((page) => {
+				const grid = computePDFGrid(page.width, page.height, { preset: 'balanced', align: 32 })
+				return [grid.width, grid.height]
+			}),
+		)
+		expect(rasters.map(({ width, height }) => [width, height])).toStrictEqual([
+			[640, 800],
+			[800, 640],
+			[704, 736],
+		])
+		const direct = await Promise.all(
+			pages.map(async (page) => createPDFPageRenderer(page).render()),
+		)
+		expect(rasters.map(({ samples }) => samples)).toStrictEqual(direct.map(({ pixels }) => pixels))
+	})
+
+	it('renders each preset within its token budget, so a denser preset renders more tokens', async () => {
+		const tokens = await Promise.all(
+			(['sparse', 'balanced', 'dense'] as const).map(async (preset) => {
+				const [text] = await renderPDFImages(bytes, { pages: [0], preset })
+				const { width, height } = decodePNG(requireValue(decodeBase64(requireValue(text))))
+				expect(width % 32 === 0 && height % 32 === 0).toBe(true)
+				expect((width / 32) * (height / 32)).toBeLessThanOrEqual(PDF_GRID_PRESET_TOKENS[preset])
+				return (width / 32) * (height / 32)
+			}),
+		)
+		expect(tokens[0]).toBeLessThan(tokens[1] ?? 0)
+		expect(tokens[1]).toBeLessThan(tokens[2] ?? 0)
+	})
+
+	it('renders the pages given in their order, with tokens over the preset and the align given', async () => {
+		const document = await createPDFDocument(new PDFMemorySource(bytes))
+		const images = await renderPDFImages(new PDFMemorySource(bytes), {
+			pages: [2, 0],
+			preset: 'dense',
+			tokens: 60,
+			align: 28,
+		})
+		const sizes = images.map((text) => {
+			const { width, height } = decodePNG(requireValue(decodeBase64(text)))
+			return [width, height]
+		})
+		const expected = await Promise.all(
+			[2, 0].map(async (index) => {
+				const page = await document.page(index)
+				const grid = computePDFGrid(page.width, page.height, { tokens: 60, align: 28 })
+				return [grid.width, grid.height]
+			}),
+		)
+		expect(sizes).toStrictEqual(expected)
+		expect(sizes.every(([width = 0, height = 0]) => (width / 28) * (height / 28) <= 60)).toBe(true)
+	})
+
+	it('refuses a bad source, bad options, and a page past the last with ARGUMENT', async () => {
+		await expect(invokeUnchecked(undefined, renderPDFImages, ['file.pdf'])).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { source: 'string' },
+		})
+		await expect(
+			invokeUnchecked(undefined, renderPDFImages, [bytes, { pages: [-1], preset: 'huge' }]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { options: 'object' } })
+		await expect(renderPDFImages(bytes, { pages: [1, 3] })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { pages: [3], count: 3 },
+		})
+	})
+
+	it('refuses a signal aborted before the call with ABORT, and an abort while it renders', async () => {
+		const refusal = await renderPDFImages(bytes, undefined, AbortSignal.abort('stop')).catch(
+			(error: unknown) => error,
+		)
+		expect(isInferError(refusal) && [refusal.code, refusal.cause]).toStrictEqual(['ABORT', 'stop'])
+		const controller = new AbortController()
+		const pending = renderPDFImages(bytes, undefined, controller.signal)
+		controller.abort('later')
+		await expect(pending).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('encodePDFPages', () => {
+	const files = import.meta.glob<string>('../../fixtures/pdf/pages.pdf', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const url = requireValue(files['../../fixtures/pdf/pages.pdf'])
+	const bytes = requireValue(decodeBase64(url.slice(url.indexOf(',') + 1)))
+
+	it('encodes every page at its exact rendered grid, matching an encode of the unresized raster', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const embeddings = await encodePDFPages(bytes, encoder)
+		const document = await createPDFDocument(bytes)
+		const direct = await Promise.all(
+			[0, 1, 2].map(async (index) => {
+				const page = await document.page(index)
+				const grid = computePDFGrid(page.width, page.height, {
+					tokens: IMAGE_CHAT_ENCODER_LIMIT,
+					align: 4,
+				})
+				const result = await createPDFPageRenderer(page, {
+					tokens: IMAGE_CHAT_ENCODER_LIMIT,
+					align: 4,
+				}).render()
+				const raster = { width: result.width, height: result.height, samples: result.pixels }
+				expect([result.width, result.height]).toStrictEqual([grid.width, grid.height])
+				expect(computeImageGrid(result.width, result.height, IMAGE_CHAT_PROJECTOR)).toStrictEqual({
+					width: grid.width,
+					height: grid.height,
+					columns: grid.columns,
+					rows: grid.rows,
+				})
+				return {
+					grid: { width: grid.width, height: grid.height, columns: grid.columns, rows: grid.rows },
+					values: normalizeRaster(raster, IMAGE_CHAT_PROJECTOR),
+				}
+			}),
+		)
+		// The encoder runs its calls one at a time, in the order they arrive.
+		const expected = await Promise.all(direct.map(async (tensor) => encoder.encode(tensor)))
+		expect(embeddings).toStrictEqual(expected)
+		expect(
+			embeddings.every(({ grid }) => grid.columns * grid.rows <= IMAGE_CHAT_ENCODER_LIMIT),
+		).toBe(true)
+	})
+
+	it('encodes each preset at its own budget under a limit above every preset', async () => {
+		const encoder = await createEncoder(
+			new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)),
+			{ executor: createSerialExecutor(), strict: true, limit: PDF_GRID_PRESET_TOKENS.dense },
+		)
+		onTestFinished(() => encoder.destroy())
+		const document = await createPDFDocument(bytes)
+		const page = await document.page(2)
+		const tokens = await Promise.all(
+			(['sparse', 'balanced', 'dense'] as const).map(async (preset) => {
+				const [embedding] = await encodePDFPages(bytes, encoder, { pages: [2], preset })
+				const grid = computePDFGrid(page.width, page.height, {
+					tokens: PDF_GRID_PRESET_TOKENS[preset],
+					align: 4,
+				})
+				expect(embedding?.grid).toStrictEqual({
+					width: grid.width,
+					height: grid.height,
+					columns: grid.columns,
+					rows: grid.rows,
+				})
+				expect(grid.tokens).toBeLessThanOrEqual(PDF_GRID_PRESET_TOKENS[preset])
+				return grid.tokens
+			}),
+		)
+		expect(tokens[0]).toBeLessThan(tokens[1] ?? 0)
+		expect(tokens[1]).toBeLessThan(tokens[2] ?? 0)
+	})
+
+	it('encodes the pages given in their order, with tokens over the preset and capped at the limit', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const all = await encodePDFPages(bytes, encoder, { preset: 'sparse', tokens: 9 })
+		const chosen = await encodePDFPages(new PDFMemorySource(bytes), encoder, {
+			pages: [2, 0],
+			tokens: 9,
+		})
+		expect(chosen).toStrictEqual([all[2], all[0]])
+		expect(all.every(({ grid }) => grid.columns * grid.rows <= 9)).toBe(true)
+		const [capped] = await encodePDFPages(bytes, encoder, { pages: [0], tokens: 5000 })
+		const [limited] = await encodePDFPages(bytes, encoder, { pages: [0] })
+		expect(capped).toStrictEqual(limited)
+		const count = (capped?.grid.columns ?? 0) * (capped?.grid.rows ?? 0)
+		expect(count).toBeGreaterThan(9)
+		expect(count).toBeLessThanOrEqual(IMAGE_CHAT_ENCODER_LIMIT)
+	})
+
+	it('resizes a page whose budget falls under the image floor, as any image prepares', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const [embedding] = await encodePDFPages(bytes, encoder, { pages: [0], tokens: 2 })
+		const document = await createPDFDocument(bytes)
+		const result = await createPDFPageRenderer(await document.page(0), {
+			tokens: 2,
+			align: 4,
+		}).render()
+		const raster = { width: result.width, height: result.height, samples: result.pixels }
+		const tensor = prepareImage(raster, IMAGE_CHAT_PROJECTOR)
+		expect(tensor.grid.width * tensor.grid.height).toBeGreaterThan(result.width * result.height)
+		expect(embedding).toStrictEqual(await encoder.encode(tensor))
+	})
+
+	it('refuses with ARGUMENT before its encode a page enlarged past a limit at the image floor', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const encoder = await createEncoder(
+			new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)),
+			{ executor: recording.executor, strict: true, limit: 8 },
+		)
+		onTestFinished(() => encoder.destroy())
+		const document = await createPDFDocument(bytes)
+		const page = await document.page(2)
+		const grid = computePDFGrid(page.width, page.height, { tokens: 8, align: 4 })
+		const enlarged = computeImageGrid(grid.width, grid.height, IMAGE_CHAT_PROJECTOR)
+		expect(grid.tokens).toBeLessThan(8)
+		expect(enlarged.columns * enlarged.rows).toBeGreaterThan(8)
+		await expect(encodePDFPages(bytes, encoder, { pages: [2] })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { tokens: enlarged.columns * enlarged.rows, limit: 8 },
+		})
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('refuses a bad source, encoder, options, or page with ARGUMENT before any encode', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		await expect(
+			invokeUnchecked(undefined, encodePDFPages, [new ArrayBuffer(4), { limit: 16 }, { align: 4 }]),
+		).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { source: 'object', encoder: 'object', options: 'object' },
+		})
+		await expect(encodePDFPages(bytes, encoder, { pages: [0, 5] })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { pages: [5], count: 3 },
+		})
+		await expect(encodePDFPages(bytes, encoder, { limits: { extent: -1 } })).rejects.toMatchObject({
+			code: 'LIMIT',
+		})
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('refuses a signal aborted before the call with ABORT, and rejects with ABORT when it aborts mid-encode', async () => {
+		const controller = new AbortController()
+		const recording = createRecordingExecutor(createSerialExecutor(), () => {
+			controller.abort('mid')
+		})
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const refusal = await encodePDFPages(
+			bytes,
+			encoder,
+			undefined,
+			AbortSignal.abort('stop'),
+		).catch((error: unknown) => error)
+		expect(isInferError(refusal) && [refusal.code, refusal.cause]).toStrictEqual(['ABORT', 'stop'])
+		expect(recording.multiplies.count).toBe(0)
+		const aborted = await encodePDFPages(bytes, encoder, undefined, controller.signal).catch(
+			(error: unknown) => error,
+		)
+		expect(isInferError(aborted) && aborted.code).toBe('ABORT')
+		expect(recording.multiplies.count).toBeGreaterThan(0)
 	})
 })
 

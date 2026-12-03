@@ -12,10 +12,13 @@ import type {
 	DeltaSnapshot,
 	DeltaState,
 	DrafterInterface,
+	EncoderInterface,
 	ForwardInterface,
 	ForwardResult,
 	OptimizerStep,
 	ParameterState,
+	PDFEncodePagesOptions,
+	PDFRenderImagesOptions,
 	MaskState,
 	PrefillResult,
 	RoundResult,
@@ -59,6 +62,7 @@ import {
 	literalOf,
 	recordOf,
 } from '@orkestrel/contract'
+import { PDF_GRID_PRESET_TOKENS } from '@orkestrel/pdf'
 import {
 	ADAPTER_GROUPS,
 	ADAPTER_SLOTS,
@@ -279,6 +283,107 @@ export function isDrafter(value: unknown): value is DrafterInterface {
 			isFunction(destroy)
 		)
 	})
+}
+
+/**
+ * Checks whether a value satisfies the structural `EncoderInterface` contract: an object carrying a
+ * projector with positive integer `patch` and `merge`, a `digest` string, a `strict` boolean, a
+ * positive integer `limit`, and `encode` and `destroy` functions.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `EncoderInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isEncoder(await createEncoder(source, { executor })) // true
+ * isEncoder({ limit: 1024 }) // false
+ * ```
+ */
+export function isEncoder(value: unknown): value is EncoderInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const projector: unknown = Reflect.get(value, 'projector')
+		const digest: unknown = Reflect.get(value, 'digest')
+		const strict: unknown = Reflect.get(value, 'strict')
+		const limit: unknown = Reflect.get(value, 'limit')
+		const encode: unknown = Reflect.get(value, 'encode')
+		const destroy: unknown = Reflect.get(value, 'destroy')
+		return (
+			isObject(projector) &&
+			isPositiveInteger(Reflect.get(projector, 'patch')) &&
+			isPositiveInteger(Reflect.get(projector, 'merge')) &&
+			isString(digest) &&
+			isBoolean(strict) &&
+			isPositiveInteger(limit) &&
+			isFunction(encode) &&
+			isFunction(destroy)
+		)
+	})
+}
+
+/**
+ * Checks whether a value is a valid `PDFRenderImagesOptions` record: optional `pages` of
+ * non-negative safe integers, an optional `preset` that `PDF_GRID_PRESET_TOKENS` names, optional
+ * positive integer `tokens` and `align`, and an optional `limits` record, with no other key.
+ *
+ * @remarks
+ * `limits` is checked as a record only; the PDF reader refuses a malformed cap inside it with its
+ * own `LIMIT` error when the document opens.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `PDFRenderImagesOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFRenderImagesOptions({ pages: [0, 2], preset: 'dense' }) // true
+ * isPDFRenderImagesOptions({ pages: [-1] }) // false
+ * ```
+ */
+export function isPDFRenderImagesOptions(value: unknown): value is PDFRenderImagesOptions {
+	return holds(() =>
+		recordOf(
+			{
+				pages: arrayOf(andOf(isNonNegativeInteger, isSafeInteger)),
+				preset: keyOf(PDF_GRID_PRESET_TOKENS),
+				tokens: isPositiveInteger,
+				align: isPositiveInteger,
+				limits: isRecord,
+			},
+			['pages', 'preset', 'tokens', 'align', 'limits'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `PDFEncodePagesOptions` record: optional `pages` of
+ * non-negative safe integers, an optional `preset` that `PDF_GRID_PRESET_TOKENS` names, optional
+ * positive integer `tokens`, and an optional `limits` record, with no other key.
+ *
+ * @remarks
+ * `limits` is checked as a record only; the PDF reader refuses a malformed cap inside it with its
+ * own `LIMIT` error when the document opens.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `PDFEncodePagesOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFEncodePagesOptions({ pages: [0], tokens: 300 }) // true
+ * isPDFEncodePagesOptions({ align: 32 }) // false
+ * ```
+ */
+export function isPDFEncodePagesOptions(value: unknown): value is PDFEncodePagesOptions {
+	return holds(() =>
+		recordOf(
+			{
+				pages: arrayOf(andOf(isNonNegativeInteger, isSafeInteger)),
+				preset: keyOf(PDF_GRID_PRESET_TOKENS),
+				tokens: isPositiveInteger,
+				limits: isRecord,
+			},
+			['pages', 'preset', 'tokens', 'limits'],
+		)(value),
+	)
 }
 
 /**

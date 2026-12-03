@@ -1,9 +1,12 @@
 import { captureError, requireValue } from '@orkestrel/test'
+import { decodeBase64 } from '@orkestrel/codec'
+import { computePDFGrid, createPDFDocument } from '@orkestrel/pdf'
 import {
 	computeProjectorLayout,
 	createEncoder,
 	createSerialExecutor,
 	digestBytes,
+	encodePDFPages,
 	isInferError,
 	MemorySource,
 	readGGUFHeader,
@@ -16,6 +19,7 @@ import {
 	buildTinyImage,
 	buildTinyProjector,
 	computeRelativeError,
+	IMAGE_CHAT_ENCODER_LIMIT,
 	TINY_PROJECTORS,
 } from '../../../setup.js'
 import { openPassDevice, recordDevice } from '../../../setupBrowser.js'
@@ -72,6 +76,51 @@ describe('GraphicsEncoder', () => {
 				const controlError = computeRelativeError(perturbed.values, actual.values)
 				expect(controlError).toBeGreaterThan(1e-2)
 				expect(controlDiff).toBeGreaterThan(1e-1)
+			}
+		},
+	)
+
+	it.for(TINY_PROJECTORS)(
+		'encodes every PDF page through encodePDFPages at the $name projector exact grid to CPU Encoder parity',
+		async ({ projector }) => {
+			// Each page's grid at this limit holds at least IMAGE_TOKEN_FLOOR tokens, so none is enlarged.
+			const limit = IMAGE_CHAT_ENCODER_LIMIT
+			const files = import.meta.glob<string>('../../../fixtures/pdf/pages.pdf', {
+				query: '?inline',
+				import: 'default',
+				eager: true,
+			})
+			const url = requireValue(files['../../../fixtures/pdf/pages.pdf'])
+			const pdf = requireValue(decodeBase64(url.slice(url.indexOf(',') + 1)))
+			const bytes = buildTinyProjector(projector)
+			const cpu = await createEncoder(new MemorySource(bytes), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit,
+			})
+			onTestFinished(() => cpu.destroy())
+			const gpu = await createGraphicsEncoder(new MemorySource(bytes), { strict: true, limit })
+			onTestFinished(() => gpu.destroy())
+
+			const expected = await encodePDFPages(pdf, cpu)
+			const actual = await encodePDFPages(pdf, gpu)
+			const document = await createPDFDocument(pdf)
+			const align = projector.patch * projector.merge
+			const grids = await Promise.all(
+				[0, 1, 2].map(async (index) => {
+					const page = await document.page(index)
+					const { width, height, columns, rows } = computePDFGrid(page.width, page.height, {
+						tokens: limit,
+						align,
+					})
+					return { width, height, columns, rows }
+				}),
+			)
+			expect(actual.map(({ grid }) => grid)).toStrictEqual(grids)
+			expect(expected.map(({ grid }) => grid)).toStrictEqual(grids)
+			for (const [index, embedding] of actual.entries()) {
+				const reference = requireValue(expected[index], `the CPU embedding of page ${index}`)
+				expect(computeRelativeError(reference.values, embedding.values)).toBeLessThanOrEqual(1e-3)
 			}
 		},
 	)

@@ -7,6 +7,7 @@ import type {
 } from '@orkestrel/agent'
 import type { JSONSchema } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
+import type { PDFGridPreset, PDFLimitsInput } from '@orkestrel/pdf'
 import type {
 	ACTIVATION_FORMATS,
 	ADAPTER_GROUPS,
@@ -2813,6 +2814,61 @@ export interface EncoderInterface {
 	encode(image: ImageTensor, signal?: AbortSignal): Promise<ImageEmbedding>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
+}
+
+/**
+ * Configures how `renderPDFImages` renders a PDF's pages into PNG images for a provider.
+ *
+ * @remarks
+ * `pages` lists the zero-based page indices to render, in the order given; default: every page in
+ * order. `preset` names the vision token budget each page is rendered at, as `@orkestrel/pdf`'s
+ * `computePDFGrid` reads it. Default: `'balanced'`. `tokens` caps each page's tokens and takes
+ * precedence over `preset`. `align` is the side in pixels of one token, which each rendered side is a
+ * multiple of. Default: 32, a Qwen3.5 projector's `patch * merge`. `limits` overrides the PDF
+ * reader's safety caps.
+ *
+ * @example
+ * ```ts
+ * const options: PDFRenderImagesOptions = { pages: [0, 2], preset: 'dense' }
+ * ```
+ */
+export interface PDFRenderImagesOptions {
+	/** Holds the zero-based indices of the pages to render, in order. */
+	readonly pages?: readonly number[]
+	/** Holds the vision token budget preset each page renders at. */
+	readonly preset?: PDFGridPreset
+	/** Holds the most tokens each page renders at, taking precedence over `preset`. */
+	readonly tokens?: number
+	/** Holds the side in pixels of one token, which each rendered side is a multiple of. */
+	readonly align?: number
+	/** Holds overrides of the PDF reader's safety caps. */
+	readonly limits?: PDFLimitsInput
+}
+
+/**
+ * Configures how `encodePDFPages` renders a PDF's pages for an encoder.
+ *
+ * @remarks
+ * `pages` lists the zero-based page indices to encode, in the order given; default: every page in
+ * order. `preset` names the vision token budget each page is rendered at, as `@orkestrel/pdf`'s
+ * `PDF_GRID_PRESET_TOKENS` maps it. Default: `'balanced'`. `tokens` caps each page's tokens and takes
+ * precedence over `preset`. Either budget is capped at the encoder's `limit`, and each page renders
+ * at a multiple of the encoder's `patch * merge`. `limits` overrides the PDF reader's safety caps.
+ *
+ * @example
+ * ```ts
+ * const options: PDFEncodePagesOptions = { pages: [0], tokens: 300 }
+ * ```
+ */
+export interface PDFEncodePagesOptions {
+	/** Holds the zero-based indices of the pages to encode, in order. */
+	readonly pages?: readonly number[]
+	/** Holds the vision token budget preset each page renders at. */
+	readonly preset?: PDFGridPreset
+	/** Holds the most tokens each page renders at, taking precedence over `preset`. */
+	readonly tokens?: number
+	/** Holds overrides of the PDF reader's safety caps. */
+	readonly limits?: PDFLimitsInput
 }
 
 /**

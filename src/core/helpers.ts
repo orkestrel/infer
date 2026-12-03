@@ -19,7 +19,14 @@ import {
 	THINK_CLOSE,
 	THINK_OPEN,
 } from '@orkestrel/agent'
-import { decodeBase64, decodeUTF8, encodeHex } from '@orkestrel/codec'
+import { decodeBase64, decodeUTF8, encodeBase64, encodeHex } from '@orkestrel/codec'
+import type { PDFSourceInput } from '@orkestrel/pdf'
+import {
+	createPDFDocument,
+	createPDFPageRenderer,
+	isPDFSource,
+	PDF_GRID_PRESET_TOKENS,
+} from '@orkestrel/pdf'
 import type {
 	AdapterInterface,
 	AdapterOptions,
@@ -54,6 +61,8 @@ import type {
 	ImageGrid,
 	ImageTensor,
 	NormalizeCommand,
+	PDFEncodePagesOptions,
+	PDFRenderImagesOptions,
 	PNGFile,
 	PNGHeader,
 	Projector,
@@ -324,9 +333,12 @@ import {
 	isAdapterPair,
 	isAdapterTarget,
 	isDrafter,
+	isEncoder,
 	isIntegerList,
 	isLogitBias,
 	isMinP,
+	isPDFEncodePagesOptions,
+	isPDFRenderImagesOptions,
 	isPositiveInteger,
 	isPositiveNumber,
 	isSectionEntry,
@@ -11593,7 +11605,9 @@ export function normalizeRaster(raster: Raster, projector: Projector): Float32Ar
  * `normalizeRaster`.
  *
  * @remarks
- * Thrown with the `ARGUMENT` code, as those three state.
+ * An image already at its grid's size skips the resize and normalizes its own samples, with no copy
+ * of them, which is what `resizeRaster` returns for that size. Thrown with the `ARGUMENT` code, as
+ * those three state.
  *
  * @param raster - The decoded image
  * @param projector - The projector the image is prepared for
@@ -11607,7 +11621,9 @@ export function normalizeRaster(raster: Raster, projector: Projector): Float32Ar
 export function prepareImage(raster: Raster, projector: Projector): ImageTensor {
 	checkRaster(raster)
 	const grid = computeImageGrid(raster.width, raster.height, projector)
-	return { grid, values: normalizeRaster(resizeRaster(raster, grid.width, grid.height), projector) }
+	const exact = grid.width === raster.width && grid.height === raster.height
+	const prepared = exact ? raster : resizeRaster(raster, grid.width, grid.height)
+	return { grid, values: normalizeRaster(prepared, projector) }
 }
 
 /**
@@ -18038,6 +18054,199 @@ export async function encodeImages(
 	for (const tensor of tensors) checkEncoderImage(tensor, encoder.projector, encoder.limit)
 	const embeddings: ImageEmbedding[] = []
 	for (const tensor of tensors) embeddings.push(await encoder.encode(tensor, signal))
+	return embeddings
+}
+
+/**
+ * Builds the fault-table row of a PDF source, which passes for a `Uint8Array` or a value that
+ * `@orkestrel/pdf`'s `isPDFSource` accepts.
+ *
+ * @param source - The source's value
+ * @returns The row, whose `detail` holds the source's `typeof`
+ *
+ * @example
+ * ```ts
+ * buildPDFSourceFault('file.pdf') // [{ source: 'string' }, false, 'its source is not a Uint8Array or a PDFSourceInterface']
+ * ```
+ */
+export function buildPDFSourceFault(source: unknown): CheckFault {
+	return [
+		{ source: typeof source },
+		source instanceof Uint8Array || isPDFSource(source),
+		'its source is not a Uint8Array or a PDFSourceInterface',
+	]
+}
+
+/**
+ * Resolves the zero-based page indices a PDF request reads: the indices given, in their order, or
+ * every page of the document in order when none are given.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code, naming every index past the document's last page, and carrying
+ * them in `pages` and the document's page count in `count`.
+ *
+ * @param pages - The requested indices, or undefined for every page
+ * @param count - The document's page count
+ * @returns The indices to read, in order
+ *
+ * @example
+ * ```ts
+ * resolvePDFPages(undefined, 3) // [0, 1, 2]
+ * resolvePDFPages([2, 0], 3) // [2, 0]
+ * ```
+ */
+export function resolvePDFPages(
+	pages: readonly number[] | undefined,
+	count: number,
+): readonly number[] {
+	if (pages === undefined) return Array.from({ length: count }, (_, index) => index)
+	const past = pages.filter((index) => index >= count)
+	checkFaults(
+		[
+			[
+				{ pages: past, count },
+				past.length === 0,
+				`the pages ${past.join(', ')} are past the document's last page, of the ${count} indexed from 0`,
+			],
+		],
+		(named) => `A PDF request refuses its pages: ${named}.`,
+	)
+	return pages
+}
+
+/**
+ * Renders a PDF's pages into PNG images, as canonical padded Base64 text a message's `images` carry
+ * to an infer provider.
+ *
+ * @remarks
+ * Each page renders at the grid `@orkestrel/pdf`'s `computePDFGrid` computes for the options'
+ * `preset`, `tokens`, and `align`, so each side is a multiple of `align` and a provider whose
+ * projector's `patch * merge` equals it prepares the image with no resize. Every page renders through
+ * the grid, a scanned page included, so the token budget always holds. Pages render one at a time in
+ * the order `pages` gives. A source that is not a `Uint8Array` or a PDF source, options that
+ * `isPDFRenderImagesOptions` refuses, and a page index past the document's last page refuse with the
+ * `ARGUMENT` code before any page renders; a signal aborted before the call refuses with the `ABORT`
+ * code. The PDF reader's own refusals, and an abort while it reads or renders, reject with its
+ * `PDFError`, whose `code` names the condition.
+ *
+ * @param source - The PDF's bytes or a random-access PDF source
+ * @param options - The pages, the token budget, the alignment, and the reader's safety caps
+ * @param signal - Cancels the reads and renders
+ * @returns One PNG image per page, as Base64 text, in page order
+ *
+ * @example
+ * ```ts
+ * const images = await renderPDFImages(bytes, { preset: 'balanced' })
+ * await provider.generate([{ id: 'm1', role: 'user', content: 'What is the total?', images }], signal)
+ * ```
+ */
+export async function renderPDFImages(
+	source: PDFSourceInput,
+	options?: PDFRenderImagesOptions,
+	signal?: AbortSignal,
+): Promise<readonly string[]> {
+	checkFaults(
+		[
+			buildPDFSourceFault(source),
+			[
+				{ options: typeof options },
+				options === undefined || isPDFRenderImagesOptions(options),
+				'its options are not a record of optional pages of non-negative integers, a preset of "sparse", "balanced", or "dense", positive integer tokens and align, and a limits record',
+			],
+		],
+		(named) => `A PDF render refuses its request: ${named}.`,
+	)
+	checkSignal(signal, 'The PDF render')
+	const { pages, limits, ...grid } = options ?? {}
+	const document = await createPDFDocument(source, {
+		...(limits === undefined ? {} : { limits }),
+		...(signal === undefined ? {} : { signal }),
+	})
+	const images: string[] = []
+	for (const index of resolvePDFPages(pages, document.count)) {
+		const page = await document.page(index, signal)
+		const raster = await createPDFPageRenderer(page, grid).render(signal)
+		images.push(encodeBase64(await raster.png()))
+	}
+	return images
+}
+
+/**
+ * Encodes a PDF's pages into embedding rows with a caller-owned encoder, rendering each page at the
+ * encoder's own grid so its samples reach the encoder with no resize.
+ *
+ * @remarks
+ * Each page renders at the grid `@orkestrel/pdf`'s `computePDFGrid` computes for a budget of `tokens`,
+ * else `preset`'s tokens in `PDF_GRID_PRESET_TOKENS`, capped at the encoder's `limit`, aligned to the
+ * projector's `patch * merge`. `prepareImage` then finds the raster already at its grid and normalizes
+ * the rendered samples in place of a resized copy. A page that renders under `IMAGE_TOKEN_FLOOR`
+ * tokens, which a budget near the floor can give, is enlarged by `computeImageGrid` and resized as
+ * any image is, and that enlarged grid can pass a `limit` near the floor. Each page is checked by
+ * `checkEncoderImage`, which refuses such a page with the `ARGUMENT` code before its encode, and
+ * encoded before the next renders, in the order `pages` gives. The encoder is neither created nor
+ * destroyed here. A source that is not a `Uint8Array` or a PDF source, an encoder that `isEncoder`
+ * refuses, options that `isPDFEncodePagesOptions` refuses, and a page index past the document's last
+ * page refuse with the `ARGUMENT` code before any page renders; a signal aborted before the call
+ * refuses with the `ABORT` code. The PDF reader's own refusals, and an abort while it reads or renders,
+ * reject with its `PDFError`; an abort while the encoder runs rejects with the `ABORT` code, as
+ * `encode` states.
+ *
+ * @param source - The PDF's bytes or a random-access PDF source
+ * @param encoder - The vision encoder, which the caller owns
+ * @param options - The pages, the token budget, and the reader's safety caps
+ * @param signal - Cancels the reads, renders, and encodes
+ * @returns One embedding per page, in page order
+ *
+ * @example
+ * ```ts
+ * const embeddings = await encodePDFPages(bytes, encoder, { pages: [0] })
+ * embeddings[0].grid.columns * embeddings[0].grid.rows <= encoder.limit // true
+ * ```
+ */
+export async function encodePDFPages(
+	source: PDFSourceInput,
+	encoder: EncoderInterface,
+	options?: PDFEncodePagesOptions,
+	signal?: AbortSignal,
+): Promise<readonly ImageEmbedding[]> {
+	checkFaults(
+		[
+			buildPDFSourceFault(source),
+			[
+				{ encoder: typeof encoder },
+				isEncoder(encoder),
+				'its encoder does not satisfy EncoderInterface',
+			],
+			[
+				{ options: typeof options },
+				options === undefined || isPDFEncodePagesOptions(options),
+				'its options are not a record of optional pages of non-negative integers, a preset of "sparse", "balanced", or "dense", positive integer tokens, and a limits record',
+			],
+		],
+		(named) => `A PDF encode refuses its request: ${named}.`,
+	)
+	checkSignal(signal, 'The PDF encode')
+	const { projector, limit } = encoder
+	const tokens = Math.min(
+		options?.tokens ?? PDF_GRID_PRESET_TOKENS[options?.preset ?? 'balanced'],
+		limit,
+	)
+	const align = projector.patch * projector.merge
+	const document = await createPDFDocument(source, {
+		...(options?.limits === undefined ? {} : { limits: options.limits }),
+		...(signal === undefined ? {} : { signal }),
+	})
+	const embeddings: ImageEmbedding[] = []
+	for (const index of resolvePDFPages(options?.pages, document.count)) {
+		const page = await document.page(index, signal)
+		const result = await createPDFPageRenderer(page, { tokens, align }).render(signal)
+		const tensor = prepareImage(
+			{ width: result.width, height: result.height, samples: result.pixels },
+			projector,
+		)
+		checkEncoderImage(tensor, projector, limit)
+		embeddings.push(await encoder.encode(tensor, signal))
+	}
 	return embeddings
 }
 
