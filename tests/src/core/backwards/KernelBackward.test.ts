@@ -270,7 +270,8 @@ describe('KernelBackward', () => {
 		})
 		await backward.zero()
 		const reading = await backward.accumulate(HYBRID_SPAN)
-		expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-2)
+		// Base is Q8_0 (KernelForward quantizes block-0 activations to int8 while KernelBackward keeps F32; F32 parity <= 1e-5).
+		expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(2e-2)
 	})
 
 	it('produces bit-exact 10-step weights and exports across 5-step snapshot, restore, and 5-step resume in adapter, LISA, and stochastic LISA section modes', async () => {

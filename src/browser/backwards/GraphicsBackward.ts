@@ -42,6 +42,7 @@ import {
 	BACKWARD_SEGMENT,
 	BLOCK_TENSORS,
 	CONVOLUTION_TAPS,
+	DELTA_WY_CHUNK,
 	FRAME_SLICE_MS,
 	GGUF_BLOCKS,
 	PASS_DECODE,
@@ -58,7 +59,6 @@ import {
 	buildAdamWPasses,
 	buildAddPass,
 	buildCopyPass,
-	buildDecayPass,
 	buildEmbedPasses,
 	buildGatePass,
 	buildMultiplyPasses,
@@ -1610,6 +1610,14 @@ export class GraphicsBackward implements BackwardInterface {
 		readonly readoutBatch: number
 		readonly maxRank: number
 	}): GraphicsWorkLayout {
+		const wyChunks = Math.max(1, Math.ceil(sizes.segLen / DELTA_WY_CHUNK))
+		const wyWidth = Math.min(DELTA_WY_CHUNK, Math.max(1, sizes.segLen))
+		const wyScratchFloats =
+			sizes.deltaValues === 0
+				? 0
+				: 3 * sizes.deltaValues * wyWidth +
+					7 * sizes.deltaValues * wyWidth * wyWidth +
+					7 * wyWidth * sizes.deltaInner
 		const allocs: readonly number[] = [
 			sizes.totalLen * sizes.kvSpan, // 0: layerK
 			sizes.totalLen * sizes.kvSpan, // 1: layerV
@@ -1654,7 +1662,7 @@ export class GraphicsBackward implements BackwardInterface {
 			sizes.segLen * sizes.deltaValues, // 40: betaSig
 			sizes.segLen * sizes.deltaValues, // 41: decayVal
 			sizes.segLen * sizes.deltaValues, // 42: alphaRaw
-			(sizes.segLen + 1) * sizes.deltaMatLen, // 43: trajS
+			(wyChunks + 1) * sizes.deltaMatLen + wyScratchFloats, // 43: delta chunk states + WY scratch
 			sizes.deltaMatLen, // 44: dState
 			sizes.segLen * sizes.deltaInner, // 45: recurOut
 			sizes.segLen * sizes.deltaInner, // 46: dRecurOut
@@ -2892,7 +2900,7 @@ export class GraphicsBackward implements BackwardInterface {
 				destination: { offset: wl.delta.convolution.gradient, stride: inner },
 			}),
 		)
-		// Sigmoid on betaSig, decay on decayVal
+		// Sigmoid on betaSig, log-decay into wl.delta.gates.decay
 		this.#dispatchCorePass(
 			buildSigmoidPass(this.#limits, state, {
 				width: values,
@@ -2901,26 +2909,14 @@ export class GraphicsBackward implements BackwardInterface {
 				destination: { offset: wl.delta.gates.beta, stride: values },
 			}),
 		)
-		const biasSec = this.#resolveSectionSource(layer, 'ssm_dt')
-		const factorSec = this.#resolveSectionSource(layer, 'ssm_a')
-		this.#dispatchCorePass(
-			buildDecayPass(
-				this.#limits,
-				state,
-				{
-					bias: biasSec === undefined ? block.bias - this.#baseByteOffset : biasSec.offset * 4,
-					factor:
-						factorSec === undefined ? block.decay - this.#baseByteOffset : factorSec.offset * 4,
-					...(biasSec === undefined ? {} : { biasBuffer: biasSec.buffer }),
-					...(factorSec === undefined ? {} : { factorBuffer: factorSec.buffer }),
-				},
-				{
-					base: wl.delta.gates.decay,
-					stride: values,
-					width: values,
-					count,
-				},
-			),
+		this.#dispatchDeltaLogDecay(
+			state,
+			layer,
+			block,
+			wl.delta.gates.decay,
+			wl.delta.gates.decay,
+			count,
+			values,
 		)
 		// Split qkUnit [count, 2*qkWidth] into compact q (wl.delta.unit.gradient) and k (wl.delta.unit.gradient + count*qkWidth)
 		const qOff = wl.delta.unit.gradient
@@ -2941,41 +2937,35 @@ export class GraphicsBackward implements BackwardInterface {
 				destination: { offset: kOff, stride: qkWidth },
 			}),
 		)
-		// Run deltaRecurBwd.fwdTraj -> trajS[1..count], recurOut
-		this.#dispatchBwdPass(
-			'deltaRecurBwd',
-			'fwdTraj',
-			[state],
-			[
-				qOff,
-				kOff,
-				wl.delta.convolution.gradient,
-				wl.delta.gates.beta,
-				wl.delta.gates.decay,
-				wl.delta.recurrence.trajectory,
-				wl.delta.recurrence.output,
-				wl.delta.recurrence.gradients.output,
-				wl.delta.recurrence.state,
-				wl.delta.recurrence.gradients.queries,
-				wl.delta.recurrence.gradients.keys,
-				wl.delta.recurrence.gradients.values,
-				wl.delta.gates.gradients.beta,
-				wl.delta.gates.gradients.decay,
-				count,
-				keys,
-				values,
-				head,
-				readFloatBits(1 / Math.sqrt(head)),
-			],
-			computePassGroups(Math.ceil((values * head) / PASS_WORKGROUP), this.#limits),
-		)
-		// Advance trajS[0] = trajS[count] for the next segment
+		// Run Difference-Form Compact WY forward across chunks -> chunkStates + recurOut
 		const matLen = values * head * head
+		const wyScratchOff =
+			wl.delta.recurrence.trajectory +
+			(Math.max(1, Math.ceil(wl.segment / DELTA_WY_CHUNK)) + 1) * matLen
+		const wyChunks = Math.ceil(count / DELTA_WY_CHUNK)
+		this.#dispatchDeltaWYForward({
+			state,
+			qOffset: qOff,
+			kOffset: kOff,
+			vOffset: wl.delta.convolution.gradient,
+			betaOffset: wl.delta.gates.beta,
+			logOffset: wl.delta.gates.decay,
+			stateBase: wl.delta.recurrence.trajectory,
+			scratchOffset: wyScratchOff,
+			outOffset: wl.delta.recurrence.output,
+			count,
+			keys,
+			values,
+			head,
+			scaleBits: readFloatBits(1 / Math.sqrt(head)),
+			writeEndState: true,
+		})
+		// Advance S[0] = S[end] for the next segment
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count: 1,
 				width: matLen,
-				source: { offset: wl.delta.recurrence.trajectory + count * matLen, stride: matLen },
+				source: { offset: wl.delta.recurrence.trajectory + wyChunks * matLen, stride: matLen },
 				destination: { offset: wl.delta.recurrence.trajectory, stride: matLen },
 			}),
 		)
@@ -4306,14 +4296,6 @@ export class GraphicsBackward implements BackwardInterface {
 					destination: { offset: wl.delta.gates.alpha, stride: values },
 				}),
 			)
-			this.#dispatchCorePass(
-				buildCopyPass(this.#limits, state, {
-					count: segLen,
-					width: values,
-					source: { offset: wl.delta.gates.alpha, stride: values },
-					destination: { offset: wl.delta.gates.decay, stride: values },
-				}),
-			)
 			// Convolve forward -> convSum (pre-SiLU) and postConv (post-SiLU, pre-unit)
 			this.#dispatchBwdPass(
 				'convolveBwd',
@@ -4393,53 +4375,36 @@ export class GraphicsBackward implements BackwardInterface {
 					destination: { offset: wl.delta.gates.beta, stride: values },
 				}),
 			)
-			this.#dispatchCorePass(
-				buildDecayPass(
-					this.#limits,
-					state,
-					{
-						bias: biasSec === undefined ? block.bias - this.#baseByteOffset : biasSec.offset * 4,
-						factor:
-							factorSec === undefined ? block.decay - this.#baseByteOffset : factorSec.offset * 4,
-						...(biasSec === undefined ? {} : { biasBuffer: biasSec.buffer }),
-						...(factorSec === undefined ? {} : { factorBuffer: factorSec.buffer }),
-					},
-					{
-						base: wl.delta.gates.decay,
-						stride: values,
-						width: values,
-						count: segLen,
-					},
-				),
-			)
-			const recurParams = [
-				qOff,
-				kOff,
-				vOff,
-				wl.delta.gates.beta,
+			this.#dispatchDeltaLogDecay(
+				state,
+				layer,
+				block,
+				wl.delta.gates.alpha,
 				wl.delta.gates.decay,
-				wl.delta.recurrence.trajectory,
-				wl.delta.recurrence.output,
-				wl.delta.recurrence.gradients.output,
-				wl.delta.recurrence.state,
-				wl.delta.recurrence.gradients.queries,
-				wl.delta.recurrence.gradients.keys,
-				wl.delta.recurrence.gradients.values,
-				wl.delta.gates.gradients.beta,
-				wl.delta.gates.gradients.decay,
 				segLen,
+				values,
+			)
+			const wyScratchOff =
+				wl.delta.recurrence.trajectory +
+				(Math.max(1, Math.ceil(wl.segment / DELTA_WY_CHUNK)) + 1) * matLen
+			const scaleBits = readFloatBits(1 / Math.sqrt(head))
+			this.#dispatchDeltaWYForward({
+				state,
+				qOffset: qOff,
+				kOffset: kOff,
+				vOffset: vOff,
+				betaOffset: wl.delta.gates.beta,
+				logOffset: wl.delta.gates.decay,
+				stateBase: wl.delta.recurrence.trajectory,
+				scratchOffset: wyScratchOff,
+				outOffset: wl.delta.recurrence.output,
+				count: segLen,
 				keys,
 				values,
 				head,
-				readFloatBits(1 / Math.sqrt(head)),
-			]
-			this.#dispatchBwdPass(
-				'deltaRecurBwd',
-				'fwdTraj',
-				[state],
-				recurParams,
-				computePassGroups(Math.ceil((values * head) / PASS_WORKGROUP), this.#limits),
-			)
+				scaleBits,
+				writeEndState: false,
+			})
 			this.#normalizeForward({
 				layer,
 				target: 'ssm_norm',
@@ -4582,22 +4547,29 @@ export class GraphicsBackward implements BackwardInterface {
 				width: head,
 				accumulateDx: false,
 			})
-			// Backward through DeltaNet recurrence (updates wl.delta.recurrence.state in place!)
-			this.#dispatchBwdPass(
-				'deltaRecurBwd',
-				'bwdHead',
-				[state],
-				recurParams,
-				computePassGroups(values, this.#limits),
-			)
-			// Reduce grouped dqHead/dkHead into qOff/kOff (overwriting dQkUnit with [dQ, dK])
-			this.#dispatchBwdPass(
-				'deltaRecurBwd',
-				'reduceGrouped',
-				[state],
-				recurParams,
-				computePassGroups(Math.ceil((segLen * qkWidth) / PASS_WORKGROUP), this.#limits),
-			)
+			// Backward through Difference-Form Compact WY DeltaNet recurrence (updates wl.delta.recurrence.state in place!)
+			this.#dispatchDeltaWYBackward({
+				state,
+				qOffset: qOff,
+				kOffset: kOff,
+				vOffset: vOff,
+				betaOffset: wl.delta.gates.beta,
+				logOffset: wl.delta.gates.decay,
+				stateBase: wl.delta.recurrence.trajectory,
+				scratchOffset: wyScratchOff,
+				dOutOffset: wl.delta.recurrence.gradients.output,
+				dStateOffset: wl.delta.recurrence.state,
+				dqHeadOffset: wl.delta.recurrence.gradients.queries,
+				dkHeadOffset: wl.delta.recurrence.gradients.keys,
+				dvOffset: wl.delta.recurrence.gradients.values,
+				dBetaOffset: wl.delta.gates.gradients.beta,
+				dLogOffset: wl.delta.gates.gradients.decay,
+				count: segLen,
+				keys,
+				values,
+				head,
+				scaleBits,
+			})
 			// Backward through unit-normalization of Q and K (pre-unit is in wl.delta.convolution.output, post-unit in wl.delta.unit.values, dY in qOff/kOff)
 			// Write dPreUnit Q into wl.delta.convolution.gradient[0..qkWidth], dPreUnit K into wl.delta.convolution.gradient[qkWidth..2*qkWidth], dV into wl.delta.convolution.gradient[2*qkWidth..channels]
 			this.#dispatchBwdPass(
@@ -4851,5 +4823,348 @@ export class GraphicsBackward implements BackwardInterface {
 		} finally {
 			staging.destroy()
 		}
+	}
+
+	// Dispatches deltaDecayBwd.logDecayFwd to compute non-positive g_t = softplus(alpha + bias) * factor <= 0.
+	#dispatchDeltaLogDecay(
+		state: PassBinding,
+		layer: number,
+		block: DeltaLayout,
+		alphaOffset: number,
+		outOffset: number,
+		count: number,
+		values: number,
+	): void {
+		const biasSec = this.#resolveSectionSource(layer, 'ssm_dt')
+		const factorSec = this.#resolveSectionSource(layer, 'ssm_a')
+		const biasBufIdx = biasSec === undefined ? 1 : biasSec.buffer
+		const factorBufIdx = factorSec === undefined ? 1 : factorSec.buffer
+		const biasWordOff =
+			biasSec === undefined ? (block.bias - this.#baseByteOffset) / 4 : biasSec.offset
+		const factorWordOff =
+			factorSec === undefined ? (block.decay - this.#baseByteOffset) / 4 : factorSec.offset
+		this.#dispatchBwdPass(
+			'deltaDecayBwd',
+			'logDecayFwd',
+			[
+				state,
+				{ buffer: biasBufIdx, offset: 0, size: this.#resolveBuffer(biasBufIdx).size },
+				{ buffer: factorBufIdx, offset: 0, size: this.#resolveBuffer(factorBufIdx).size },
+			],
+			[alphaOffset, 0, 0, outOffset, 0, 0, biasWordOff, factorWordOff, 0, 0, count, values, 0, 0],
+			computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
+		)
+	}
+
+	// Dispatches Difference-Form Compact WY C = 64 forward recurrence across chunks.
+	#dispatchDeltaWYForward(options: {
+		readonly state: PassBinding
+		readonly qOffset: number
+		readonly kOffset: number
+		readonly vOffset: number
+		readonly betaOffset: number
+		readonly logOffset: number
+		readonly stateBase: number
+		readonly scratchOffset: number
+		readonly outOffset: number
+		readonly count: number
+		readonly keys: number
+		readonly values: number
+		readonly head: number
+		readonly scaleBits: number
+		readonly writeEndState: boolean
+	}): void {
+		const {
+			state,
+			qOffset,
+			kOffset,
+			vOffset,
+			betaOffset,
+			logOffset,
+			stateBase,
+			scratchOffset,
+			outOffset,
+			count,
+			keys,
+			values,
+			head,
+			scaleBits,
+			writeEndState,
+		} = options
+		const qkWidth = keys * head
+		const inner = values * head
+		const matLen = values * head * head
+		const chunkCount = Math.ceil(count / DELTA_WY_CHUNK)
+		for (let c = 0; c < chunkCount; c += 1) {
+			const cStart = c * DELTA_WY_CHUNK
+			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
+			const params = [
+				qOffset + cStart * qkWidth,
+				kOffset + cStart * qkWidth,
+				vOffset + cStart * inner,
+				betaOffset + cStart * values,
+				logOffset + cStart * values,
+				stateBase + c * matLen,
+				stateBase + (c + 1) * matLen,
+				outOffset + cStart * inner,
+				0,
+				0,
+				0,
+				0,
+				0,
+				0,
+				0,
+				scratchOffset,
+				cLen,
+				keys,
+				values,
+				head,
+				scaleBits,
+			]
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyLam',
+				[state],
+				params,
+				computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyGram',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * cLen) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wySolve',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyProjB',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wySolveR',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyFwdOut',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+			)
+			if (writeEndState || c + 1 < chunkCount) {
+				this.#dispatchBwdPass(
+					'deltaRecurBwd',
+					'wyFwdState',
+					[state],
+					params,
+					computePassGroups(Math.ceil(matLen / PASS_WORKGROUP), this.#limits),
+				)
+			}
+		}
+	}
+
+	// Dispatches Difference-Form Compact WY C = 64 backward recurrence across chunks and grouped Q/K reduction.
+	#dispatchDeltaWYBackward(options: {
+		readonly state: PassBinding
+		readonly qOffset: number
+		readonly kOffset: number
+		readonly vOffset: number
+		readonly betaOffset: number
+		readonly logOffset: number
+		readonly stateBase: number
+		readonly scratchOffset: number
+		readonly dOutOffset: number
+		readonly dStateOffset: number
+		readonly dqHeadOffset: number
+		readonly dkHeadOffset: number
+		readonly dvOffset: number
+		readonly dBetaOffset: number
+		readonly dLogOffset: number
+		readonly count: number
+		readonly keys: number
+		readonly values: number
+		readonly head: number
+		readonly scaleBits: number
+	}): void {
+		const {
+			state,
+			qOffset,
+			kOffset,
+			vOffset,
+			betaOffset,
+			logOffset,
+			stateBase,
+			scratchOffset,
+			dOutOffset,
+			dStateOffset,
+			dqHeadOffset,
+			dkHeadOffset,
+			dvOffset,
+			dBetaOffset,
+			dLogOffset,
+			count,
+			keys,
+			values,
+			head,
+			scaleBits,
+		} = options
+		const qkWidth = keys * head
+		const inner = values * head
+		const matLen = values * head * head
+		const chunkCount = Math.ceil(count / DELTA_WY_CHUNK)
+		for (let c = chunkCount - 1; c >= 0; c -= 1) {
+			const cStart = c * DELTA_WY_CHUNK
+			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
+			const params = [
+				qOffset + cStart * qkWidth,
+				kOffset + cStart * qkWidth,
+				vOffset + cStart * inner,
+				betaOffset + cStart * values,
+				logOffset + cStart * values,
+				stateBase + c * matLen,
+				stateBase + (c + 1) * matLen,
+				0,
+				dOutOffset + cStart * inner,
+				dStateOffset,
+				dqHeadOffset + cStart * inner,
+				dkHeadOffset + cStart * inner,
+				dvOffset + cStart * inner,
+				dBetaOffset + cStart * values,
+				dLogOffset + cStart * values,
+				scratchOffset,
+				cLen,
+				keys,
+				values,
+				head,
+				scaleBits,
+			]
+			if (c < chunkCount - 1) {
+				this.#dispatchBwdPass(
+					'deltaRecurBwd',
+					'wyLam',
+					[state],
+					params,
+					computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
+				)
+				this.#dispatchBwdPass(
+					'deltaRecurBwd',
+					'wyGram',
+					[state],
+					params,
+					computePassGroups(Math.ceil((values * cLen * cLen) / PASS_WORKGROUP), this.#limits),
+				)
+				this.#dispatchBwdPass(
+					'deltaRecurBwd',
+					'wySolve',
+					[state],
+					params,
+					computePassGroups(Math.ceil((values * cLen) / PASS_WORKGROUP), this.#limits),
+				)
+				this.#dispatchBwdPass(
+					'deltaRecurBwd',
+					'wyProjB',
+					[state],
+					params,
+					computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				)
+				this.#dispatchBwdPass(
+					'deltaRecurBwd',
+					'wySolveR',
+					[state],
+					params,
+					computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				)
+			}
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdDSK',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdDB',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdPairs',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * cLen) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdQK',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdBetaLam',
+				[state],
+				params,
+				computePassGroups(Math.ceil((values * cLen) / PASS_WORKGROUP), this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdLogSuffix',
+				[state],
+				params,
+				computePassGroups(values, this.#limits),
+			)
+			this.#dispatchBwdPass(
+				'deltaRecurBwd',
+				'wyBwdStateUpdate',
+				[state],
+				params,
+				computePassGroups(Math.ceil(matLen / PASS_WORKGROUP), this.#limits),
+			)
+		}
+		this.#dispatchBwdPass(
+			'deltaRecurBwd',
+			'reduceGrouped',
+			[state],
+			[
+				qOffset,
+				kOffset,
+				vOffset,
+				betaOffset,
+				logOffset,
+				stateBase,
+				stateBase,
+				0,
+				dOutOffset,
+				dStateOffset,
+				dqHeadOffset,
+				dkHeadOffset,
+				dvOffset,
+				dBetaOffset,
+				dLogOffset,
+				scratchOffset,
+				count,
+				keys,
+				values,
+				head,
+				scaleBits,
+			],
+			computePassGroups(Math.ceil((count * qkWidth) / PASS_WORKGROUP), this.#limits),
+		)
 	}
 }

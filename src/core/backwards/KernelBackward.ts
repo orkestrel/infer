@@ -8,6 +8,7 @@ import type {
 	CompactTensor,
 	DeltaCache,
 	DeltaLayout,
+	DeltaWYScratch,
 	Digest,
 	ExecutorContext,
 	ExecutorInterface,
@@ -38,6 +39,7 @@ import {
 	BACKWARD_SEGMENT,
 	BLOCK_TENSORS,
 	CONVOLUTION_TAPS,
+	DELTA_WY_CHUNK,
 	GGUF_BLOCKS,
 	SECTION_NORM_TARGETS,
 	SECTION_TARGETS,
@@ -53,8 +55,8 @@ import {
 	backwardAdapterPair,
 	backwardAttentionTile,
 	backwardConvolveRows,
-	backwardDeltaDecay,
-	backwardDeltaRecur,
+	backwardDeltaLogDecay,
+	backwardDeltaWY,
 	backwardNormRows,
 	backwardRotaryRows,
 	backwardSwiGLU,
@@ -65,7 +67,7 @@ import {
 	checkTokenSpan,
 	checkTrainPlan,
 	computeChannels,
-	computeDecay,
+	computeDeltaLogDecay,
 	computeDeltaProjection,
 	computeMemoryLayout,
 	computeMixers,
@@ -77,13 +79,13 @@ import {
 	computeSectionOrdinal,
 	computeSigmoid,
 	computeTensorDimensions,
-	correctLine,
-	decayLine,
+	createDeltaWYScratch,
 	decodeCompactTensor,
 	digestParameterPayload,
 	encodeCompactTensor,
 	exponentiate,
 	fillAdapterDown,
+	forwardDeltaWY,
 	multiplyDequantRows,
 	multiplyTransposeRows,
 	multiplyTransposeSection,
@@ -156,6 +158,7 @@ export class KernelBackward implements BackwardInterface {
 	#lisaFormat: SectionFormat = 'BF16'
 	#lisaStochastic = false
 	#lisaSeed = 0
+	#wyScratch: DeltaWYScratch | undefined
 	#destroyed = false
 
 	/**
@@ -280,7 +283,7 @@ export class KernelBackward implements BackwardInterface {
 		)
 		const deltaBounds = new Map<
 			number,
-			Array<{ readonly window: Float32Array; readonly matrix: Float32Array }>
+			Array<{ readonly window: Float32Array; readonly matrix: Float64Array }>
 		>()
 		const entryZero = blockEntry[0]
 		if (entryZero !== undefined) {
@@ -303,16 +306,17 @@ export class KernelBackward implements BackwardInterface {
 			} else if (delta !== undefined) {
 				const cache = this.#readDeltaCache(layer)
 				this.#view.fill(0, cache.window, cache.matrix + delta.values * delta.head * delta.head)
-				const list: Array<{ readonly window: Float32Array; readonly matrix: Float32Array }> = []
+				const list: Array<{ readonly window: Float32Array; readonly matrix: Float64Array }> = []
 				deltaBounds.set(layer, list)
 				const winLen = (CONVOLUTION_TAPS - 1) * computeChannels(delta)
 				const matLen = delta.values * delta.head * delta.head
+				const carryMatrix = new Float64Array(matLen)
 				for (const [t0, t1] of segments) {
 					list.push({
 						window: this.#view.slice(cache.window, cache.window + winLen),
-						matrix: this.#view.slice(cache.matrix, cache.matrix + matLen),
+						matrix: carryMatrix.slice(),
 					})
-					this.#deltaBlockForward(layer, block, cache, xIn, xOut, t0, t1 - t0)
+					this.#deltaBlockForward(layer, block, cache, xIn, xOut, t0, t1 - t0, carryMatrix)
 				}
 			}
 		}
@@ -1538,6 +1542,7 @@ export class KernelBackward implements BackwardInterface {
 		xOut: Float32Array,
 		startPos: number,
 		count: number,
+		carryMatrix: Float64Array,
 	): void {
 		const { architecture, strict } = this.#context
 		const { dimension, epsilon, delta } = architecture
@@ -1624,6 +1629,7 @@ export class KernelBackward implements BackwardInterface {
 		const factorOverride = this.#readSectionValues(layer, 'ssm_a')
 		const biasBase = block.bias / 4
 		const factorBase = block.decay / 4
+		const logDecay = new Float32Array(count * values)
 		for (let token = 0; token < count; token += 1) {
 			const row = projBase + token * stride
 			const betas = row + channels + inner
@@ -1633,10 +1639,52 @@ export class KernelBackward implements BackwardInterface {
 				const bVal = biasOverride === undefined ? (view[biasBase + h] ?? 0) : (biasOverride[h] ?? 0)
 				const aVal =
 					factorOverride === undefined ? (view[factorBase + h] ?? 0) : (factorOverride[h] ?? 0)
-				view[alphas + h] = computeDecay(view[alphas + h] ?? 0, bVal, aVal, strict)
+				logDecay[token * values + h] = computeDeltaLogDecay(
+					view[alphas + h] ?? 0,
+					bVal,
+					aVal,
+					strict,
+				)
 			}
 		}
-		this.#executor.recur({ layer, count })
+		const scratch =
+			this.#wyScratch !== undefined && this.#wyScratch.head >= head && this.#wyScratch.keys >= keys
+				? this.#wyScratch
+				: (this.#wyScratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys))
+		const scale = Math.fround(1 / Math.sqrt(head))
+		const outBase = activations + gated + inner
+		for (let cStart = 0; cStart < count; cStart += DELTA_WY_CHUNK) {
+			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
+			const qOff = projBase + cStart * stride
+			forwardDeltaWY(
+				view,
+				view,
+				view,
+				view,
+				logDecay,
+				carryMatrix,
+				view,
+				cLen,
+				keys,
+				values,
+				head,
+				scale,
+				scratch,
+				qOff,
+				stride,
+				qOff + keys * head,
+				stride,
+				qOff + 2 * keys * head,
+				stride,
+				qOff + channels + inner,
+				stride,
+				cStart * values,
+				values,
+				0,
+				outBase + 2 * cStart * inner,
+				2 * inner,
+			)
+		}
 		const ssmNormOverride = this.#readSectionValues(layer, 'ssm_norm')
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + gated + 2 * token * inner
@@ -2509,7 +2557,7 @@ export class KernelBackward implements BackwardInterface {
 		xIn: Float32Array,
 		dResidual: Float32Array,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
-		bounds: ReadonlyArray<{ readonly window: Float32Array; readonly matrix: Float32Array }>,
+		bounds: ReadonlyArray<{ readonly window: Float32Array; readonly matrix: Float64Array }>,
 	): void {
 		const { architecture, strict } = this.#context
 		const { dimension, epsilon, delta } = architecture
@@ -2545,6 +2593,15 @@ export class KernelBackward implements BackwardInterface {
 
 		const dState = new Float64Array(values * head * head)
 		const dsFuture = new Float64Array((CONVOLUTION_TAPS - 1) * channels)
+		const maxSeg = segments.reduce((best, [start, end]) => Math.max(best, end - start), 0)
+		const chunkNeed = Math.min(DELTA_WY_CHUNK, Math.max(1, maxSeg))
+		const wyScratch =
+			this.#wyScratch !== undefined &&
+			this.#wyScratch.head >= head &&
+			this.#wyScratch.chunk >= chunkNeed &&
+			this.#wyScratch.keys >= keys
+				? this.#wyScratch
+				: (this.#wyScratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys))
 		const useF64 = segments.length > 1
 		const layerSlots = useF64 ? this.#layerSlots(layer) : []
 		const slotTotals = layerSlots.map((slot) => Float64Array.from(slot.gradients))
@@ -2676,40 +2733,47 @@ export class KernelBackward implements BackwardInterface {
 				writeUnitRows(kUnit, t * qkWidth, keys, head, epsilon)
 			}
 
-			// Recompute beta sigmoid and decay factor.
+			// Recompute beta sigmoid and log-decay g_t <= 0.
 			const betaSig = new Float32Array(segLen * values)
-			const decayVal = new Float32Array(segLen * values)
+			const logDecayVal = new Float32Array(segLen * values)
 			for (let t = 0; t < segLen; t += 1) {
 				for (let h = 0; h < values; h += 1) {
 					const idx = t * values + h
 					betaSig[idx] = Math.fround(computeSigmoid(betaRaw[idx] ?? 0, strict))
-					decayVal[idx] = Math.fround(
-						computeDecay(alphaRaw[idx] ?? 0, biasVec[h] ?? 0, factorVec[h] ?? 0, strict),
+					logDecayVal[idx] = Math.fround(
+						computeDeltaLogDecay(alphaRaw[idx] ?? 0, biasVec[h] ?? 0, factorVec[h] ?? 0, strict),
 					)
 				}
 			}
 
-			// Recompute DeltaNet recurrence trajectory trajS[0..segLen] and recurOut.
+			// Recompute DeltaNet readout with C = 64 Difference-Form Compact WY without 65 MiB trajS.
 			const headSq = head * head
 			const stateStep = values * headSq
-			const trajS = new Float32Array((segLen + 1) * stateStep)
 			const recurOut = new Float32Array(segLen * inner)
 			const recurScale = Math.fround(1 / Math.sqrt(head))
-			this.#recurTrajectoryForward(
-				boundary.matrix,
-				qUnit,
-				kUnit,
-				vVal,
-				betaSig,
-				decayVal,
-				trajS,
-				recurOut,
-				segLen,
-				keys,
-				values,
-				head,
-				recurScale,
-			)
+			const chunkCount = Math.ceil(segLen / DELTA_WY_CHUNK)
+			const chunkStates = chunkCount > 1 ? new Float64Array(chunkCount * stateStep) : undefined
+			const wyWorkState = boundary.matrix.slice()
+			for (let c = 0; c < chunkCount; c += 1) {
+				if (chunkStates !== undefined) chunkStates.set(wyWorkState, c * stateStep)
+				const cStart = c * DELTA_WY_CHUNK
+				const cLen = Math.min(DELTA_WY_CHUNK, segLen - cStart)
+				forwardDeltaWY(
+					qUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
+					kUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
+					vVal.subarray(cStart * inner, (cStart + cLen) * inner),
+					betaSig.subarray(cStart * values, (cStart + cLen) * values),
+					logDecayVal.subarray(cStart * values, (cStart + cLen) * values),
+					wyWorkState,
+					recurOut.subarray(cStart * inner, (cStart + cLen) * inner),
+					cLen,
+					keys,
+					values,
+					head,
+					recurScale,
+					wyScratch,
+				)
+			}
 
 			// Recompute ssm_norm + SwiGLU gated readout + ssm_out + residual xMid.
 			const normedOut = new Float32Array(segLen * inner)
@@ -2794,42 +2858,52 @@ export class KernelBackward implements BackwardInterface {
 				epsilon,
 			)
 
-			// Exact reverse-time DeltaNet recurrence backward.
+			// Exact reverse-chunk Difference-Form Compact WY DeltaNet recurrence backward.
 			const dQUnit = new Float32Array(segLen * qkWidth)
 			const dKUnit = new Float32Array(segLen * qkWidth)
 			const dVVal = new Float32Array(segLen * inner)
 			const dBetaSig = new Float32Array(segLen * values)
-			const dDecayVal = new Float32Array(segLen * values)
-			backwardDeltaRecur(
-				qUnit,
-				kUnit,
-				vVal,
-				betaSig,
-				decayVal,
-				trajS,
-				dRecurOut,
-				dState,
-				dQUnit,
-				dKUnit,
-				dVVal,
-				dBetaSig,
-				dDecayVal,
-				segLen,
-				keys,
-				values,
-				head,
-			)
+			const dLogDecayVal = new Float32Array(segLen * values)
+			for (let c = chunkCount - 1; c >= 0; c -= 1) {
+				const cStart = c * DELTA_WY_CHUNK
+				const cLen = Math.min(DELTA_WY_CHUNK, segLen - cStart)
+				const entryState =
+					chunkStates === undefined
+						? boundary.matrix
+						: chunkStates.subarray(c * stateStep, (c + 1) * stateStep)
+				backwardDeltaWY(
+					qUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
+					kUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
+					vVal.subarray(cStart * inner, (cStart + cLen) * inner),
+					betaSig.subarray(cStart * values, (cStart + cLen) * values),
+					logDecayVal.subarray(cStart * values, (cStart + cLen) * values),
+					entryState,
+					dRecurOut.subarray(cStart * inner, (cStart + cLen) * inner),
+					dState,
+					dQUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
+					dKUnit.subarray(cStart * qkWidth, (cStart + cLen) * qkWidth),
+					dVVal.subarray(cStart * inner, (cStart + cLen) * inner),
+					dBetaSig.subarray(cStart * values, (cStart + cLen) * values),
+					dLogDecayVal.subarray(cStart * values, (cStart + cLen) * values),
+					cLen,
+					keys,
+					values,
+					head,
+					recurScale,
+					wyScratch,
+				)
+			}
 
 			// Decay and beta gate backward.
 			const dBetaRaw = new Float32Array(segLen * values)
 			const dAlphaRaw = new Float32Array(segLen * values)
-			backwardDeltaDecay(
+			backwardDeltaLogDecay(
 				alphaRaw,
 				betaSig,
 				biasVec,
 				factorVec,
 				dBetaSig,
-				dDecayVal,
+				dLogDecayVal,
 				dBetaRaw,
 				dAlphaRaw,
 				biasSlot?.slot.gradients,
@@ -3032,54 +3106,6 @@ export class KernelBackward implements BackwardInterface {
 			const grad = slot.gradients
 			for (let index = 0; index < grad.length; index += 1) {
 				grad[index] = Math.fround(acc[index] ?? 0)
-			}
-		}
-	}
-
-	// Runs exact single-precision DeltaNet forward recurrence recording `trajS[0..count]` and `out`.
-	#recurTrajectoryForward(
-		initS: Float32Array,
-		qUnit: Float32Array,
-		kUnit: Float32Array,
-		vVal: Float32Array,
-		betaSig: Float32Array,
-		decayVal: Float32Array,
-		trajS: Float32Array,
-		out: Float32Array,
-		count: number,
-		keys: number,
-		values: number,
-		head: number,
-		scale: number,
-	): void {
-		const headSq = head * head
-		const stateStep = values * headSq
-		trajS.set(initS, 0)
-		const scratch = new Float32Array(3 * head)
-		for (let t = 0; t < count; t += 1) {
-			const prevBase = t * stateStep
-			const nextBase = (t + 1) * stateStep
-			trajS.set(trajS.subarray(prevBase, prevBase + stateStep), nextBase)
-			for (let h = 0; h < values; h += 1) {
-				const g = h % keys
-				const qOff = (t * keys + g) * head
-				const kOff = (t * keys + g) * head
-				const vOff = (t * values + h) * head
-				const bVal = betaSig[t * values + h] ?? 0
-				const gVal = decayVal[t * values + h] ?? 0
-				const cells = nextBase + h * headSq
-				scratch.set(kUnit.subarray(kOff, kOff + head), head)
-				scratch.set(qUnit.subarray(qOff, qOff + head), 2 * head)
-				for (let line = 0; line < head; line += 1) {
-					const cell = cells + line * head
-					scratch.set(trajS.subarray(cell, cell + head), 0)
-					const predicted = decayLine(scratch, 0, head, head, gVal)
-					const change = Math.fround(Math.fround((vVal[vOff + line] ?? 0) - predicted) * bVal)
-					out[vOff + line] = Math.fround(
-						correctLine(scratch, 0, head, 2 * head, head, change) * scale,
-					)
-					trajS.set(scratch.subarray(0, head), cell)
-				}
 			}
 		}
 	}

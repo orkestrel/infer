@@ -3,6 +3,7 @@ import type {
 	DeltaBlock,
 	DeltaCache,
 	DeltaLayout,
+	DeltaWYScratch,
 	ExecutorContext,
 	ExecutorInterface,
 	MemoryLayout,
@@ -13,7 +14,7 @@ import type {
 	SectionInterface,
 	WeightLayout,
 } from '../types.js'
-import { CONVOLUTION_TAPS } from '../constants.js'
+import { CONVOLUTION_TAPS, DELTA_WY_CHUNK } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
 	applyLayerAdapters,
@@ -22,12 +23,15 @@ import {
 	computeChannels,
 	computeContextRound,
 	computeDecay,
+	computeDeltaLogDecay,
 	computeDeltaProjection,
 	computeMemoryLayout,
 	computeMixers,
 	computeRowScale,
 	computeSigmoid,
+	createDeltaWYScratch,
 	exponentiate,
+	forwardDeltaWY,
 	writeNormedRows,
 	writeUnitRows,
 } from '../helpers.js'
@@ -68,6 +72,7 @@ export class DeltaMixer implements MixerInterface {
 	readonly #ranks: ReadonlyMap<number, number>
 	readonly #view: Float32Array
 	#patch: SectionInterface | undefined
+	#wyScratch: DeltaWYScratch | undefined
 
 	/**
 	 * Creates the delta mixer of a hybrid backbone.
@@ -402,6 +407,72 @@ export class DeltaMixer implements MixerInterface {
 		}
 		const biasPatch = patch?.entry('ssm_dt', layer)
 		const factorPatch = patch?.entry('ssm_a', layer)
+		if (!strict && count > 1) {
+			const biases = block.bias / 4
+			const factors = block.decay / 4
+			const logDecay = new Float32Array(count * values)
+			for (let token = 0; token < count; token += 1) {
+				const row = start + token * stride
+				const betas = row + channels + inner
+				const alphas = betas + values
+				for (let index = 0; index < values; index += 1) {
+					view[betas + index] = computeSigmoid(view[betas + index] ?? 0, false)
+					const bias =
+						biasPatch === undefined ? (view[biases + index] ?? 0) : (biasPatch.values[index] ?? 0)
+					const factor =
+						factorPatch === undefined
+							? (view[factors + index] ?? 0)
+							: (factorPatch.values[index] ?? 0)
+					logDecay[token * values + index] = computeDeltaLogDecay(
+						view[alphas + index] ?? 0,
+						bias,
+						factor,
+						false,
+					)
+				}
+			}
+			const scratch =
+				this.#wyScratch !== undefined &&
+				this.#wyScratch.head >= head &&
+				this.#wyScratch.keys >= keys
+					? this.#wyScratch
+					: (this.#wyScratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys))
+			const scale = Math.fround(1 / Math.sqrt(head))
+			const outBase = this.#layout.activations + this.#layout.gated + inner
+			for (let cStart = 0; cStart < count; cStart += DELTA_WY_CHUNK) {
+				const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
+				const qOff = start + cStart * stride
+				forwardDeltaWY(
+					view,
+					view,
+					view,
+					view,
+					logDecay,
+					view,
+					view,
+					cLen,
+					keys,
+					values,
+					head,
+					scale,
+					scratch,
+					qOff,
+					stride,
+					qOff + keys * head,
+					stride,
+					qOff + 2 * keys * head,
+					stride,
+					qOff + channels + inner,
+					stride,
+					cStart * values,
+					values,
+					cache.matrix,
+					outBase + 2 * cStart * inner,
+					2 * inner,
+				)
+			}
+			return
+		}
 		if (
 			biasPatch === undefined &&
 			factorPatch === undefined &&

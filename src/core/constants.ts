@@ -3273,8 +3273,9 @@ struct Shape {
 	kOffset: u32,
 	vOffset: u32,
 	betaOffset: u32,
-	decayOffset: u32,
-	trajSOffset: u32,
+	logOffset: u32,
+	sInOffset: u32,
+	sOutOffset: u32,
 	outOffset: u32,
 	dOutOffset: u32,
 	dStateOffset: u32,
@@ -3282,7 +3283,8 @@ struct Shape {
 	dkHeadOffset: u32,
 	dvOffset: u32,
 	dBetaOffset: u32,
-	dDecayOffset: u32,
+	dLogOffset: u32,
+	wyScratch: u32,
 	count: u32,
 	keys: u32,
 	values: u32,
@@ -3292,137 +3294,596 @@ struct Shape {
 
 @group(0) @binding(0) var<storage, read_write> state: array<f32>;
 @group(1) @binding(0) var<uniform> shape: Shape;
-
-var<workgroup> diffBuf: array<f32, 256>;
-var<workgroup> corrBuf: array<f32, 256>;
-var<workgroup> dcBuf: array<f32, 256>;
 ${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
 @compute @workgroup_size(64)
-fn fwdTraj(
+fn wyLam(
 	@builtin(local_invocation_index) local: u32,
 	@builtin(workgroup_id) place: vec3<u32>,
 	@builtin(num_workgroups) places: vec3<u32>,
 ) {
-	let idx = readPlace(place, places) * 64u + local;
-	let h = idx / shape.width;
-	if (h >= shape.values) {
+	let h = readPlace(place, places) * 64u + local;
+	let H = shape.values;
+	if (h >= H) {
 		return;
 	}
-	let line = idx % shape.width;
-	let g = h % shape.keys;
-	let headSq = shape.width * shape.width;
-	let stateStep = shape.values * headSq;
-	let scale = bitcast<f32>(shape.scale);
-	for (var t = 0u; t < shape.count; t += 1u) {
-		let qBase = shape.qOffset + (t * shape.keys + g) * shape.width;
-		let kBase = shape.kOffset + (t * shape.keys + g) * shape.width;
-		let vBase = shape.vOffset + (t * shape.values + h) * shape.width;
-		let beta = state[shape.betaOffset + t * shape.values + h];
-		let decay = state[shape.decayOffset + t * shape.values + h];
-		let prevRow = shape.trajSOffset + t * stateStep + h * headSq + line * shape.width;
-		let nextRow = shape.trajSOffset + (t + 1u) * stateStep + h * headSq + line * shape.width;
-		var pred = 0.0;
-		for (var col = 0u; col < shape.width; col += 1u) {
-			let sPrime = state[prevRow + col] * decay;
-			state[nextRow + col] = sPrime;
-			pred = pred + sPrime * state[kBase + col];
-		}
-		let change = (state[vBase + line] - pred) * beta;
-		var outVal = 0.0;
-		for (var col = 0u; col < shape.width; col += 1u) {
-			let sNew = state[nextRow + col] + change * state[kBase + col];
-			state[nextRow + col] = sNew;
-			outVal = outVal + sNew * state[qBase + col];
-		}
-		state[shape.outOffset + (t * shape.values + h) * shape.width + line] = outVal * scale;
+	let M = shape.count;
+	let lamOff = shape.wyScratch;
+	var acc = 0.0;
+	for (var t = 0u; t < M; t += 1u) {
+		acc = acc + state[shape.logOffset + t * H + h];
+		state[lamOff + h * M + t] = acc;
 	}
 }
 
 @compute @workgroup_size(64)
-fn bwdHead(
+fn wyGram(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let CC = M * M;
+	let HCC = H * CC;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCC) {
+		return;
+	}
+	let h = idx / CC;
+	let r = idx % CC;
+	let t = r / M;
+	let s = r % M;
+	let lamOff = shape.wyScratch;
+	let kkOff = lamOff + H * M;
+	let qkOff = kkOff + HCC;
+	let aaOff = qkOff + HCC;
+	let ppOff = aaOff + HCC;
+	if (s > t) {
+		state[kkOff + idx] = 0.0;
+		state[qkOff + idx] = 0.0;
+		state[aaOff + idx] = 0.0;
+		state[ppOff + idx] = 0.0;
+		return;
+	}
+	let g = h % shape.keys;
+	let qBase = shape.qOffset + (t * shape.keys + g) * D;
+	let ktBase = shape.kOffset + (t * shape.keys + g) * D;
+	let ksBase = shape.kOffset + (s * shape.keys + g) * D;
+	var dotQK = 0.0;
+	var dotKK = 0.0;
+	for (var d = 0u; d < D; d += 1u) {
+		let ks = state[ksBase + d];
+		dotQK = dotQK + state[qBase + d] * ks;
+		if (s < t) {
+			dotKK = dotKK + state[ktBase + d] * ks;
+		}
+	}
+	let a = exp(state[lamOff + h * M + t] - state[lamOff + h * M + s]);
+	state[kkOff + idx] = select(0.0, dotKK, s < t);
+	state[qkOff + idx] = dotQK;
+	state[aaOff + idx] = a;
+	state[ppOff + idx] = a * dotQK;
+}
+
+@compute @workgroup_size(64)
+fn wySolve(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let HC = H * M;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HC) {
+		return;
+	}
+	let h = idx / M;
+	let c = idx % M;
+	let CC = M * M;
+	let HCC = H * CC;
+	let lamOff = shape.wyScratch;
+	let kkOff = lamOff + HC;
+	let aaOff = kkOff + 2u * HCC;
+	let ttOff = aaOff + 2u * HCC;
+	for (var t = 0u; t < M; t += 1u) {
+		let outIdx = ttOff + (h * M + t) * M + c;
+		if (t < c) {
+			state[outIdx] = 0.0;
+			continue;
+		}
+		var acc = select(0.0, 1.0, t == c);
+		let betaT = state[shape.betaOffset + t * H + h];
+		for (var m = c; m < t; m += 1u) {
+			let e = (h * M + t) * M + m;
+			acc = acc - (betaT * state[aaOff + e] * state[kkOff + e]) * state[ttOff + (h * M + m) * M + c];
+		}
+		state[outIdx] = acc;
+	}
+}
+
+@compute @workgroup_size(64)
+fn wyProjB(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCD) {
+		return;
+	}
+	let h = idx / (M * D);
+	let rem = idx % (M * D);
+	let t = rem / D;
+	let line = rem % D;
+	let g = h % shape.keys;
+	let lamOff = shape.wyScratch;
+	let uuOff = lamOff + HC + 7u * H * M * M;
+	let ccOff = uuOff + HCD;
+	let bbOff = ccOff + HCD;
+	let sRow = shape.sInOffset + (h * D + line) * D;
+	let qBase = shape.qOffset + (t * shape.keys + g) * D;
+	let kBase = shape.kOffset + (t * shape.keys + g) * D;
+	var uVal = 0.0;
+	var cVal = 0.0;
+	for (var col = 0u; col < D; col += 1u) {
+		let sVal = state[sRow + col];
+		uVal = uVal + sVal * state[kBase + col];
+		cVal = cVal + sVal * state[qBase + col];
+	}
+	state[uuOff + idx] = uVal;
+	state[ccOff + idx] = cVal;
+	let betaT = state[shape.betaOffset + t * H + h];
+	let aT = exp(state[lamOff + h * M + t]);
+	let vVal = state[shape.vOffset + (t * H + h) * D + line];
+	state[bbOff + idx] = betaT * (vVal - aT * uVal);
+}
+
+@compute @workgroup_size(64)
+fn wySolveR(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCD) {
+		return;
+	}
+	let h = idx / (M * D);
+	let rem = idx % (M * D);
+	let t = rem / D;
+	let d = rem % D;
+	let lamOff = shape.wyScratch;
+	let ttOff = lamOff + HC + 4u * H * M * M;
+	let bbOff = lamOff + HC + 7u * H * M * M + 2u * HCD;
+	let rrOff = bbOff + HCD;
+	var acc = 0.0;
+	for (var s = 0u; s <= t; s += 1u) {
+		acc = acc + state[ttOff + (h * M + t) * M + s] * state[bbOff + (h * M + s) * D + d];
+	}
+	state[rrOff + idx] = acc;
+}
+
+@compute @workgroup_size(64)
+fn wyFwdOut(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCD) {
+		return;
+	}
+	let h = idx / (M * D);
+	let rem = idx % (M * D);
+	let t = rem / D;
+	let d = rem % D;
+	let lamOff = shape.wyScratch;
+	let ppOff = lamOff + HC + 3u * H * M * M;
+	let ccOff = lamOff + HC + 7u * H * M * M + HCD;
+	let rrOff = ccOff + 2u * HCD;
+	let aT = exp(state[lamOff + h * M + t]);
+	var acc = aT * state[ccOff + idx];
+	for (var s = 0u; s <= t; s += 1u) {
+		acc = acc + state[ppOff + (h * M + t) * M + s] * state[rrOff + (h * M + s) * D + d];
+	}
+	let scale = bitcast<f32>(shape.scale);
+	state[shape.outOffset + (t * H + h) * D + d] = acc * scale;
+}
+
+@compute @workgroup_size(64)
+fn wyFwdState(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let DD = D * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= H * DD) {
+		return;
+	}
+	let h = idx / DD;
+	let rem = idx % DD;
+	let line = rem / D;
+	let col = rem % D;
+	let g = h % shape.keys;
+	let HC = H * M;
+	let lamOff = shape.wyScratch;
+	let aaOff = lamOff + HC + 2u * H * M * M;
+	let rrOff = lamOff + HC + 7u * H * M * M + 3u * HC * D;
+	let last = M - 1u;
+	let aEnd = exp(state[lamOff + h * M + last]);
+	var acc = aEnd * state[shape.sInOffset + idx];
+	for (var s = 0u; s < M; s += 1u) {
+		let eS = state[aaOff + (h * M + last) * M + s];
+		let rVal = state[rrOff + (h * M + s) * D + line];
+		let kVal = state[shape.kOffset + (s * shape.keys + g) * D + col];
+		acc = acc + eS * rVal * kVal;
+	}
+	state[shape.sOutOffset + idx] = acc;
+}
+
+@compute @workgroup_size(64)
+fn wyBwdDSK(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCD) {
+		return;
+	}
+	let h = idx / (M * D);
+	let rem = idx % (M * D);
+	let s = rem / D;
+	let line = rem % D;
+	let g = h % shape.keys;
+	let lamOff = shape.wyScratch;
+	let aaOff = lamOff + HC + 2u * H * M * M;
+	let ppOff = aaOff + H * M * M;
+	let dskOff = lamOff + HC + 7u * H * M * M + 4u * HCD;
+	let drOff = dskOff + HCD;
+	let dsRow = shape.dStateOffset + (h * D + line) * D;
+	let kBase = shape.kOffset + (s * shape.keys + g) * D;
+	var dsk = 0.0;
+	for (var col = 0u; col < D; col += 1u) {
+		dsk = dsk + state[dsRow + col] * state[kBase + col];
+	}
+	state[dskOff + idx] = dsk;
+	let eS = state[aaOff + (h * M + (M - 1u)) * M + s];
+	let scale = bitcast<f32>(shape.scale);
+	var drAcc = eS * dsk;
+	for (var t = s; t < M; t += 1u) {
+		let pVal = state[ppOff + (h * M + t) * M + s];
+		let oVal = scale * state[shape.dOutOffset + (t * H + h) * D + line];
+		drAcc = drAcc + pVal * oVal;
+	}
+	state[drOff + idx] = drAcc;
+}
+
+@compute @workgroup_size(64)
+fn wyBwdDB(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCD) {
+		return;
+	}
+	let h = idx / (M * D);
+	let rem = idx % (M * D);
+	let s = rem / D;
+	let d = rem % D;
+	let lamOff = shape.wyScratch;
+	let ttOff = lamOff + HC + 4u * H * M * M;
+	let drOff = lamOff + HC + 7u * H * M * M + 5u * HCD;
+	let dbOff = drOff + HCD;
+	var acc = 0.0;
+	for (var t = s; t < M; t += 1u) {
+		acc = acc + state[ttOff + (h * M + t) * M + s] * state[drOff + (h * M + t) * D + d];
+	}
+	state[dbOff + idx] = acc;
+	state[shape.dvOffset + (s * H + h) * D + d] = state[shape.betaOffset + s * H + h] * acc;
+}
+
+@compute @workgroup_size(64)
+fn wyBwdPairs(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let CC = M * M;
+	let HCC = H * CC;
+	let HC = H * M;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCC) {
+		return;
+	}
+	let h = idx / CC;
+	let r = idx % CC;
+	let t = r / M;
+	let s = r % M;
+	let lamOff = shape.wyScratch;
+	let dpOff = lamOff + HC + 5u * HCC;
+	let dlOff = dpOff + HCC;
+	if (s > t) {
+		state[dpOff + idx] = 0.0;
+		state[dlOff + idx] = 0.0;
+		return;
+	}
+	let rrOff = lamOff + HC + 7u * HCC + 3u * HCD;
+	let dbOff = rrOff + 3u * HCD;
+	let scale = bitcast<f32>(shape.scale);
+	let oBase = shape.dOutOffset + (t * H + h) * D;
+	let rBase = rrOff + (h * M + s) * D;
+	let dbBase = dbOff + (h * M + t) * D;
+	var dotOR = 0.0;
+	var dotDBR = 0.0;
+	for (var d = 0u; d < D; d += 1u) {
+		let rVal = state[rBase + d];
+		dotOR = dotOR + (scale * state[oBase + d]) * rVal;
+		if (s < t) {
+			dotDBR = dotDBR + state[dbBase + d] * rVal;
+		}
+	}
+	state[dpOff + idx] = dotOR;
+	state[dlOff + idx] = select(0.0, -dotDBR, s < t);
+}
+
+@compute @workgroup_size(64)
+fn wyBwdQK(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let CC = M * M;
+	let HCC = H * CC;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HCD) {
+		return;
+	}
+	let h = idx / (M * D);
+	let rem = idx % (M * D);
+	let u = rem / D;
+	let col = rem % D;
+	let g = h % shape.keys;
+	let lamOff = shape.wyScratch;
+	let aaOff = lamOff + HC + 2u * HCC;
+	let dpOff = lamOff + HC + 5u * HCC;
+	let dlOff = dpOff + HCC;
+	let rrOff = lamOff + HC + 7u * HCC + 3u * HCD;
+	let dbOff = rrOff + 3u * HCD;
+	let aU = exp(state[lamOff + h * M + u]);
+	let eU = exp(state[lamOff + h * M + (M - 1u)] - state[lamOff + h * M + u]);
+	let betaU = state[shape.betaOffset + u * H + h];
+	let scale = bitcast<f32>(shape.scale);
+	var dqAcc = 0.0;
+	var dkAcc = 0.0;
+	let sHeadBase = shape.sInOffset + h * D * D + col;
+	let dsHeadBase = shape.dStateOffset + h * D * D + col;
+	let oBaseU = shape.dOutOffset + (u * H + h) * D;
+	let rBaseU = rrOff + (h * M + u) * D;
+	let dbBaseU = dbOff + (h * M + u) * D;
+	for (var line = 0u; line < D; line += 1u) {
+		let sInVal = state[sHeadBase + line * D];
+		let dStateVal = state[dsHeadBase + line * D];
+		let oScaled = scale * state[oBaseU + line];
+		let dbVal = state[dbBaseU + line];
+		dqAcc = dqAcc + aU * sInVal * oScaled;
+		dkAcc = dkAcc + eU * dStateVal * state[rBaseU + line] - aU * sInVal * (betaU * dbVal);
+	}
+	for (var s = 0u; s <= u; s += 1u) {
+		let e = (h * M + u) * M + s;
+		let coeff = state[aaOff + e] * state[dpOff + e];
+		dqAcc = dqAcc + coeff * state[shape.kOffset + (s * shape.keys + g) * D + col];
+	}
+	for (var t = u; t < M; t += 1u) {
+		let e = (h * M + t) * M + u;
+		let coeff = state[aaOff + e] * state[dpOff + e];
+		dkAcc = dkAcc + coeff * state[shape.qOffset + (t * shape.keys + g) * D + col];
+	}
+	for (var s = 0u; s < u; s += 1u) {
+		let e = (h * M + u) * M + s;
+		let coeff = betaU * state[aaOff + e] * state[dlOff + e];
+		dkAcc = dkAcc + coeff * state[shape.kOffset + (s * shape.keys + g) * D + col];
+	}
+	for (var t = u + 1u; t < M; t += 1u) {
+		let e = (h * M + t) * M + u;
+		let betaT = state[shape.betaOffset + t * H + h];
+		let coeff = betaT * state[aaOff + e] * state[dlOff + e];
+		dkAcc = dkAcc + coeff * state[shape.kOffset + (t * shape.keys + g) * D + col];
+	}
+	let outIdx = (u * H + h) * D + col;
+	state[shape.dqHeadOffset + outIdx] = dqAcc;
+	state[shape.dkHeadOffset + outIdx] = dkAcc;
+}
+
+@compute @workgroup_size(64)
+fn wyBwdBetaLam(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let HC = H * M;
+	let CC = M * M;
+	let HCC = H * CC;
+	let HCD = HC * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= HC) {
+		return;
+	}
+	let h = idx / M;
+	let u = idx % M;
+	let lamOff = shape.wyScratch;
+	let kkOff = lamOff + HC;
+	let aaOff = kkOff + 2u * HCC;
+	let ppOff = aaOff + HCC;
+	let dpOff = ppOff + 2u * HCC;
+	let dlOff = dpOff + HCC;
+	let uuOff = lamOff + HC + 7u * HCC;
+	let ccOff = uuOff + HCD;
+	let rrOff = ccOff + 2u * HCD;
+	let dskOff = rrOff + HCD;
+	let dbOff = dskOff + 2u * HCD;
+	let dlamOff = dbOff + HCD;
+	let rdskOff = dlamOff + HC;
+	let aU = exp(state[lamOff + h * M + u]);
+	let eU = exp(state[lamOff + h * M + (M - 1u)] - state[lamOff + h * M + u]);
+	let betaU = state[shape.betaOffset + u * H + h];
+	let scale = bitcast<f32>(shape.scale);
+	let hdBase = (h * M + u) * D;
+	let tokenBase = (u * H + h) * D;
+	var dBetaAcc = 0.0;
+	var dlamAcc = 0.0;
+	var rdskDot = 0.0;
+	for (var d = 0u; d < D; d += 1u) {
+		let uVal = state[uuOff + hdBase + d];
+		let dbVal = state[dbOff + hdBase + d];
+		let rVal = state[rrOff + hdBase + d];
+		let oScaled = scale * state[shape.dOutOffset + tokenBase + d];
+		dBetaAcc = dBetaAcc + dbVal * (state[shape.vOffset + tokenBase + d] - aU * uVal);
+		dlamAcc = dlamAcc + aU * (oScaled * state[ccOff + hdBase + d] - (betaU * dbVal) * uVal);
+		rdskDot = rdskDot + rVal * state[dskOff + hdBase + d];
+	}
+	let rdsk = eU * rdskDot;
+	state[rdskOff + h * M + u] = rdsk;
+	dlamAcc = dlamAcc - select(0.0, rdsk, u + 1u < M);
+	for (var s = 0u; s < u; s += 1u) {
+		let e = (h * M + u) * M + s;
+		let aaE = state[aaOff + e];
+		let kkE = state[kkOff + e];
+		let dlE = state[dlOff + e];
+		dBetaAcc = dBetaAcc + aaE * kkE * dlE;
+		dlamAcc = dlamAcc + state[ppOff + e] * state[dpOff + e] + betaU * aaE * kkE * dlE;
+	}
+	for (var t = u + 1u; t < M; t += 1u) {
+		let e = (h * M + t) * M + u;
+		let betaT = state[shape.betaOffset + t * H + h];
+		dlamAcc = dlamAcc - (state[ppOff + e] * state[dpOff + e] + betaT * state[aaOff + e] * state[kkOff + e] * state[dlOff + e]);
+	}
+	state[shape.dBetaOffset + u * H + h] = dBetaAcc;
+	state[dlamOff + h * M + u] = dlamAcc;
+}
+
+@compute @workgroup_size(64)
+fn wyBwdLogSuffix(
 	@builtin(local_invocation_index) local: u32,
 	@builtin(workgroup_id) place: vec3<u32>,
 	@builtin(num_workgroups) places: vec3<u32>,
 ) {
 	let h = readPlace(place, places);
-	let live = h < shape.values;
-	let g = select(0u, h % shape.keys, live);
-	let headSq = shape.width * shape.width;
-	let stateStep = shape.values * headSq;
-	let dSBase = shape.dStateOffset + h * headSq;
-	let scale = bitcast<f32>(shape.scale);
-	for (var rev = 0u; rev < shape.count; rev += 1u) {
-		let t = shape.count - 1u - rev;
-		let qBase = shape.qOffset + (t * shape.keys + g) * shape.width;
-		let kBase = shape.kOffset + (t * shape.keys + g) * shape.width;
-		let vBase = shape.vOffset + (t * shape.values + h) * shape.width;
-		let oBase = shape.dOutOffset + (t * shape.values + h) * shape.width;
-		let sPrevBase = shape.trajSOffset + t * stateStep + h * headSq;
-		let sCurrBase = shape.trajSOffset + (t + 1u) * stateStep + h * headSq;
-		let beta = select(0.0, state[shape.betaOffset + t * shape.values + h], live);
-		let gamma = select(0.0, state[shape.decayOffset + t * shape.values + h], live);
-		if (live) {
-			for (var col = local; col < shape.width; col += 64u) {
-				let qv = state[qBase + col];
-				var dqAcc = 0.0;
-				for (var line = 0u; line < shape.width; line += 1u) {
-					let doVal = scale * state[oBase + line];
-					let rowOff = line * shape.width + col;
-					dqAcc = dqAcc + doVal * state[sCurrBase + rowOff];
-					state[dSBase + rowOff] = state[dSBase + rowOff] + doVal * qv;
-				}
-				state[shape.dqHeadOffset + (t * shape.values + h) * shape.width + col] = dqAcc;
-			}
+	let H = shape.values;
+	let live = h < H;
+	let M = shape.count;
+	let D = shape.width;
+	let DD = D * D;
+	let HC = H * M;
+	let CC = M * M;
+	let HCC = H * CC;
+	let HCD = HC * D;
+	let lamOff = shape.wyScratch;
+	let dlamOff = lamOff + HC + 7u * HCC + 7u * HCD;
+	let rdskOff = dlamOff + HC;
+	var part = 0.0;
+	if (live) {
+		let sBase = shape.sInOffset + h * DD;
+		let dsBase = shape.dStateOffset + h * DD;
+		for (var i = local; i < DD; i += 64u) {
+			part = part + state[dsBase + i] * state[sBase + i];
 		}
-		workgroupBarrier();
-		var dBetaLocal = 0.0;
-		if (live) {
-			for (var line = local; line < shape.width; line += 64u) {
-				let rowOff = line * shape.width;
-				var pred = 0.0;
-				var dc = 0.0;
-				for (var col = 0u; col < shape.width; col += 1u) {
-					let kv = state[kBase + col];
-					pred = pred + gamma * state[sPrevBase + rowOff + col] * kv;
-					dc = dc + state[dSBase + rowOff + col] * kv;
-				}
-				let dVal = state[vBase + line] - pred;
-				diffBuf[line] = dVal;
-				corrBuf[line] = beta * dVal;
-				dcBuf[line] = dc;
-				state[shape.dvOffset + (t * shape.values + h) * shape.width + line] = beta * dc;
-				dBetaLocal = dBetaLocal + dc * dVal;
-			}
-		}
-		let dBetaTotal = sumPartials(local, dBetaLocal);
-		if (live && local == 0u) {
-			state[shape.dBetaOffset + t * shape.values + h] = dBetaTotal;
-		}
-		var dGammaLocal = 0.0;
-		if (live) {
-			for (var col = local; col < shape.width; col += 64u) {
-				let kv = state[kBase + col];
-				var dkAcc = 0.0;
-				for (var line = 0u; line < shape.width; line += 1u) {
-					let rowOff = line * shape.width + col;
-					let dp = -beta * dcBuf[line];
-					let sPrev = state[sPrevBase + rowOff];
-					let sPrime = gamma * sPrev;
-					let dSVal = state[dSBase + rowOff];
-					dkAcc = dkAcc + dSVal * corrBuf[line] + sPrime * dp;
-					let dSPrime = dSVal + dp * kv;
-					dGammaLocal = dGammaLocal + dSPrime * sPrev;
-					state[dSBase + rowOff] = gamma * dSPrime;
-				}
-				state[shape.dkHeadOffset + (t * shape.values + h) * shape.width + col] = dkAcc;
-			}
-		}
-		let dGammaTotal = sumPartials(local, dGammaLocal);
-		if (live && local == 0u) {
-			state[shape.dDecayOffset + t * shape.values + h] = dGammaTotal;
-		}
-		workgroupBarrier();
 	}
+	let daEndState = sumPartials(local, part);
+	if (live && local == 0u && M > 0u) {
+		var rdskTotal = 0.0;
+		for (var s = 0u; s + 1u < M; s += 1u) {
+			rdskTotal = rdskTotal + state[rdskOff + h * M + s];
+		}
+		let last = M - 1u;
+		let aEnd = exp(state[lamOff + h * M + last]);
+		state[dlamOff + h * M + last] = state[dlamOff + h * M + last] + aEnd * daEndState + rdskTotal;
+		var suffix = 0.0;
+		for (var rev = 0u; rev < M; rev += 1u) {
+			let t = last - rev;
+			suffix = suffix + state[dlamOff + h * M + t];
+			state[shape.dLogOffset + t * H + h] = suffix;
+		}
+	}
+}
+
+@compute @workgroup_size(64)
+fn wyBwdStateUpdate(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let M = shape.count;
+	let H = shape.values;
+	let D = shape.width;
+	let DD = D * D;
+	let idx = readPlace(place, places) * 64u + local;
+	if (idx >= H * DD) {
+		return;
+	}
+	let h = idx / DD;
+	let rem = idx % DD;
+	let line = rem / D;
+	let col = rem % D;
+	let g = h % shape.keys;
+	let lamOff = shape.wyScratch;
+	let scale = bitcast<f32>(shape.scale);
+	let aEnd = exp(state[lamOff + h * M + (M - 1u)]);
+	var acc = aEnd * state[shape.dStateOffset + idx];
+	for (var t = 0u; t < M; t += 1u) {
+		let aT = exp(state[lamOff + h * M + t]);
+		let qVal = state[shape.qOffset + (t * shape.keys + g) * D + col];
+		let kVal = state[shape.kOffset + (t * shape.keys + g) * D + col];
+		let oScaled = scale * state[shape.dOutOffset + (t * H + h) * D + line];
+		let dvVal = state[shape.dvOffset + (t * H + h) * D + line];
+		acc = acc + aT * (oScaled * qVal - dvVal * kVal);
+	}
+	state[shape.dStateOffset + idx] = acc;
 }
 
 @compute @workgroup_size(64)
@@ -3485,6 +3946,29 @@ fn computeLogOnePlus(value: f32) -> f32 {
 }
 
 @compute @workgroup_size(64)
+fn logDecayFwd(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let h = readPlace(place, places) * 64u + local;
+	if (h >= shape.values) {
+		return;
+	}
+	let bVal = bitcast<f32>(biases[shape.biasOffset + h]);
+	let aVal = bitcast<f32>(factors[shape.factorOffset + h]);
+	for (var t = 0u; t < shape.count; t += 1u) {
+		let idx = t * shape.values + h;
+		let z = state[shape.alphaRaw + idx] + bVal;
+		var sp = z;
+		if (z <= 20.0) {
+			sp = computeLogOnePlus(exp(z));
+		}
+		state[shape.dDecay + idx] = sp * aVal;
+	}
+}
+
+@compute @workgroup_size(64)
 fn main(
 	@builtin(local_invocation_index) local: u32,
 	@builtin(workgroup_id) place: vec3<u32>,
@@ -3507,14 +3991,13 @@ fn main(
 		if (z <= 20.0) {
 			sp = computeLogOnePlus(exp(z));
 		}
-		let gamma = exp(sp * aVal);
-		let dGamma = state[shape.dDecay + idx];
-		let ds = dGamma * gamma * aVal;
+		let dLog = state[shape.dDecay + idx];
+		let ds = dLog * aVal;
 		let spPrime = select(1.0 / (1.0 + exp(-z)), 1.0, z > 20.0);
 		let dAlpha = ds * spPrime;
 		state[shape.dAlphaRaw + idx] = dAlpha;
 		biasAcc = biasAcc + dAlpha;
-		factorAcc = factorAcc + dGamma * gamma * sp;
+		factorAcc = factorAcc + dLog * sp;
 	}
 	if (shape.writeBias == 1u) {
 		let dst = shape.dBiasOffset + h;
@@ -6564,6 +7047,17 @@ export const SECTION_TENSOR_PATTERN =
  * ```
  */
 export const BACKWARD_SEGMENT = 64
+
+/**
+ * Holds the canonical token chunk width `C = 64` for Difference-Form Compact WY gated delta rule
+ * forward and backward passes.
+ *
+ * @example
+ * ```ts
+ * DELTA_WY_CHUNK // 64
+ * ```
+ */
+export const DELTA_WY_CHUNK = 64
 
 /**
  * Lists the full-rank section target stems that hold 1D RMS normalization gains kept active as

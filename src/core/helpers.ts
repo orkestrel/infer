@@ -51,6 +51,7 @@ import type {
 	DecayCommand,
 	DeltaBlock,
 	DeltaSnapshot,
+	DeltaWYScratch,
 	DraftProposal,
 	TokenDistribution,
 	DeltaState,
@@ -197,6 +198,7 @@ import {
 	VISION_THETA,
 	CONVOLUTION_TAPS,
 	DELTA_SNAPSHOT_MAX,
+	DELTA_WY_CHUNK,
 	DEVICE_REFUSALS,
 	DITHER_SNAP,
 	GGUF_ALIGNMENT,
@@ -12486,6 +12488,30 @@ export function computeSoftplus(value: number, strict: boolean): number {
 export function computeDecay(alpha: number, bias: number, factor: number, strict: boolean): number {
 	const exponent = computeSoftplus(alpha + bias, strict) * factor
 	return strict ? exponentiate(exponent) : Math.exp(exponent)
+}
+
+/**
+ * Computes one value head's negative log-decay `g_t = softplus(alpha + bias) * factor <= 0` for
+ * Difference-Form Compact WY recurrence without exponentiating `exp(g_t)` to single precision.
+ *
+ * @param alpha - The value head's alpha projection
+ * @param bias - The value head's bias, mirroring `ssm_dt.bias`
+ * @param factor - The value head's factor, mirroring `ssm_a`
+ * @param strict - If `true`, computes `softplus` with `exponentiate`; if `false`, with `Math.exp`
+ * @returns The negative log-decay scalar `g_t`
+ *
+ * @example
+ * ```ts
+ * computeDeltaLogDecay(0, 0, 0, true) // 0
+ * ```
+ */
+export function computeDeltaLogDecay(
+	alpha: number,
+	bias: number,
+	factor: number,
+	strict: boolean,
+): number {
+	return computeSoftplus(alpha + bias, strict) * factor
 }
 
 /**
@@ -26749,6 +26775,734 @@ export function backwardDeltaDecay(
 }
 
 /**
+ * Allocates reusable double-precision and single-head scratch buffers for Difference-Form Compact
+ * WY gated delta rule forward (`forwardDeltaWY`) and backward (`backwardDeltaWY`) passes.
+ *
+ * @param head - The value head dimension (`D`)
+ * @param chunk - Maximum chunk length in tokens (defaults to `DELTA_WY_CHUNK = 64`)
+ * @param keys - Number of grouped key/query heads `G_k` (defaults to `1`)
+ * @returns A zero-initialized `DeltaWYScratch` buffer set
+ *
+ * @example
+ * ```ts
+ * const scratch = createDeltaWYScratch(128)
+ * scratch.chunk // 64
+ * ```
+ */
+export function createDeltaWYScratch(
+	head: number,
+	chunk = DELTA_WY_CHUNK,
+	keys = 1,
+): DeltaWYScratch {
+	const chunkSq = chunk * chunk
+	const chunkHead = chunk * head
+	return {
+		chunk,
+		keys,
+		head,
+		lam: new Float64Array(chunk),
+		expLam: new Float64Array(chunk),
+		eVec: new Float64Array(chunk),
+		beta: new Float64Array(chunk),
+		dlam: new Float64Array(chunk),
+		da: new Float64Array(chunk),
+		kk: new Float64Array(chunkSq),
+		lower: new Float64Array(chunkSq),
+		invT: new Float64Array(chunkSq),
+		attn: new Float64Array(chunkSq),
+		dBetaAcc: new Float64Array(chunk),
+		qLocal: new Float64Array(chunkHead),
+		kLocal: new Float64Array(chunkHead),
+		vLocal: new Float64Array(chunkHead),
+		uMat: new Float64Array(chunkHead),
+		cMat: new Float64Array(chunkHead),
+		bMat: new Float64Array(chunkHead),
+		rMat: new Float64Array(chunkHead),
+		drMat: new Float64Array(chunkHead),
+		dbMat: new Float64Array(chunkHead),
+		dStateK: new Float64Array(chunkHead),
+		dOutScaled: new Float64Array(chunkHead),
+		dqAcc: new Float64Array(chunk * keys * head),
+		dkAcc: new Float64Array(chunk * keys * head),
+	}
+}
+
+/**
+ * Runs one chunk (`1 <= count <= scratch.chunk`) of the Difference-Form Compact WY forward gated
+ * delta rule across all `values` heads, mutating `state` from `S_{-1}` to `S_{count - 1}` in place
+ * and writing scaled outputs `o_t` into `out`.
+ *
+ * @remarks
+ * Uses log-domain cumulative sums `Lambda_t = sum_{j<=t} g_j <= 0` in `Float64Array` and computes
+ * strictly causal pairwise decay by using `Math.exp(Lambda_t - Lambda_s)` (`0 < A_{t,s} <= 1`) — never
+ * quotient decay `exp(Lambda_t) / exp(Lambda_s)` — together with exact forward substitution for
+ * `T = (I + L)^{-1}`. Optional offset and stride parameters allow zero-copy calls directly over
+ * interleaved activation slabs in `DeltaMixer` and `stepDeltaSpan`.
+ *
+ * @param q - Unit-normalized queries (`Float32Array`)
+ * @param k - Unit-normalized keys (`Float32Array`)
+ * @param v - Value vectors (`Float32Array`)
+ * @param beta - Post-sigmoid write strengths (`Float32Array`)
+ * @param logDecay - Non-positive log-decay values `g_t <= 0` (`Float32Array`)
+ * @param state - Entry recurrent state matrices `[values, head, head]`, mutated to end state in place
+ * @param out - Output readout buffer (`Float32Array`)
+ * @param count - Chunk token count (`1 <= count <= scratch.chunk`)
+ * @param keys - Number of grouped key/query heads `G_k`
+ * @param values - Number of value heads `G_v` (`values % keys === 0`)
+ * @param head - Dimension `D` of each head
+ * @param scale - Query readout multiplier `1 / Math.sqrt(head)`
+ * @param scratch - Reusable `DeltaWYScratch` buffer set
+ * @param qOffset - Element offset of token `0` in `q`
+ * @param qStride - Element stride between tokens in `q`
+ * @param kOffset - Element offset of token `0` in `k`
+ * @param kStride - Element stride between tokens in `k`
+ * @param vOffset - Element offset of token `0` in `v`
+ * @param vStride - Element stride between tokens in `v`
+ * @param betaOffset - Element offset of token `0` in `beta`
+ * @param betaStride - Element stride between tokens in `beta`
+ * @param logOffset - Element offset of token `0` in `logDecay`
+ * @param logStride - Element stride between tokens in `logDecay`
+ * @param stateOffset - Element offset of head `0` in `state`
+ * @param outOffset - Element offset of token `0` in `out`
+ * @param outStride - Element stride between tokens in `out`
+ *
+ * @example
+ * ```ts
+ * const scratch = createDeltaWYScratch(4, 2, 1)
+ * const state = new Float32Array(16)
+ * const out = new Float32Array(8)
+ * forwardDeltaWY(Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0), Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0), Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8), Float32Array.of(0.5, 0.5), Float32Array.of(-0.1, -0.1), state, out, 2, 1, 1, 4, 0.5, scratch)
+ * ```
+ */
+export function forwardDeltaWY(
+	q: Float32Array,
+	k: Float32Array,
+	v: Float32Array,
+	beta: Float32Array,
+	logDecay: Float32Array,
+	state: Float32Array | Float64Array,
+	out: Float32Array,
+	count: number,
+	keys: number,
+	values: number,
+	head: number,
+	scale: number,
+	scratch: DeltaWYScratch,
+	qOffset = 0,
+	qStride = keys * head,
+	kOffset = 0,
+	kStride = keys * head,
+	vOffset = 0,
+	vStride = values * head,
+	betaOffset = 0,
+	betaStride = values,
+	logOffset = 0,
+	logStride = values,
+	stateOffset = 0,
+	outOffset = 0,
+	outStride = values * head,
+): void {
+	if (count <= 0) return
+	if (count > scratch.chunk || head > scratch.head) {
+		throw new InferError(
+			`A Compact WY chunk of length ${count} and head ${head} exceeds scratch capacity (${scratch.chunk}, ${scratch.head}).`,
+			{
+				code: 'ARGUMENT',
+				context: { count, head, chunk: scratch.chunk, scratchHead: scratch.head },
+			},
+		)
+	}
+	const {
+		lam,
+		expLam,
+		eVec,
+		beta: betaLocal,
+		lower,
+		invT,
+		attn,
+		qLocal,
+		kLocal,
+		vLocal,
+		uMat,
+		cMat,
+		bMat,
+		rMat,
+	} = scratch
+	const roundState = state instanceof Float32Array
+	const headSq = head * head
+	for (let h = 0; h < values; h += 1) {
+		const g = h % keys
+		const gHead = g * head
+		const hHead = h * head
+		const hStateBase = stateOffset + h * headSq
+		let cumLog = 0
+		for (let t = 0; t < count; t += 1) {
+			cumLog += logDecay[logOffset + t * logStride + h] ?? 0
+			lam[t] = cumLog
+			expLam[t] = Math.exp(cumLog)
+			betaLocal[t] = beta[betaOffset + t * betaStride + h] ?? 0
+			const qRow = qOffset + t * qStride + gHead
+			const kRow = kOffset + t * kStride + gHead
+			const vRow = vOffset + t * vStride + hHead
+			const dst = t * head
+			for (let d = 0; d < head; d += 1) {
+				qLocal[dst + d] = q[qRow + d] ?? 0
+				kLocal[dst + d] = k[kRow + d] ?? 0
+				vLocal[dst + d] = v[vRow + d] ?? 0
+			}
+		}
+		const lamEnd = lam[count - 1] ?? 0
+		for (let s = 0; s < count; s += 1) {
+			eVec[s] = Math.exp(lamEnd - (lam[s] ?? 0))
+		}
+		for (let t = 0; t < count; t += 1) {
+			const lamT = lam[t] ?? 0
+			const betaT = betaLocal[t] ?? 0
+			const qOff = t * head
+			const kOffT = t * head
+			for (let s = 0; s <= t; s += 1) {
+				const kOffS = s * head
+				let dotQK = 0
+				let dotKK = 0
+				for (let d = 0; d < head; d += 1) {
+					const kVal = kLocal[kOffS + d] ?? 0
+					dotQK += (qLocal[qOff + d] ?? 0) * kVal
+					if (s < t) dotKK += (kLocal[kOffT + d] ?? 0) * kVal
+				}
+				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const idx = t * count + s
+				attn[idx] = diffDecay * dotQK
+				lower[idx] = s < t ? betaT * diffDecay * dotKK : 0
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			invT[t * count + t] = 1
+			for (let s = 0; s < t; s += 1) {
+				let acc = 0
+				for (let m = s; m < t; m += 1) {
+					acc -= (lower[t * count + m] ?? 0) * (invT[m * count + s] ?? 0)
+				}
+				invT[t * count + s] = acc
+			}
+		}
+		for (let line = 0; line < head; line += 1) {
+			const sRow = hStateBase + line * head
+			for (let t = 0; t < count; t += 1) {
+				const dst = t * head
+				let sumU = 0
+				let sumC = 0
+				for (let col = 0; col < head; col += 1) {
+					const sVal = state[sRow + col] ?? 0
+					sumU += sVal * (kLocal[dst + col] ?? 0)
+					sumC += sVal * (qLocal[dst + col] ?? 0)
+				}
+				uMat[dst + line] = sumU
+				cMat[dst + line] = sumC
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			const dst = t * head
+			const betaT = betaLocal[t] ?? 0
+			const aT = expLam[t] ?? 0
+			for (let d = 0; d < head; d += 1) {
+				bMat[dst + d] = betaT * ((vLocal[dst + d] ?? 0) - aT * (uMat[dst + d] ?? 0))
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			const rOff = t * head
+			for (let d = 0; d < head; d += 1) {
+				rMat[rOff + d] = bMat[rOff + d] ?? 0
+			}
+			for (let s = 0; s < t; s += 1) {
+				const tVal = invT[t * count + s] ?? 0
+				const bOff = s * head
+				for (let d = 0; d < head; d += 1) {
+					rMat[rOff + d] = (rMat[rOff + d] ?? 0) + tVal * (bMat[bOff + d] ?? 0)
+				}
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			const aT = expLam[t] ?? 0
+			const cOff = t * head
+			const outRow = outOffset + t * outStride + hHead
+			for (let d = 0; d < head; d += 1) {
+				let acc = aT * (cMat[cOff + d] ?? 0)
+				for (let s = 0; s <= t; s += 1) {
+					acc += (attn[t * count + s] ?? 0) * (rMat[s * head + d] ?? 0)
+				}
+				out[outRow + d] = Math.fround(acc * scale)
+			}
+		}
+		const aEnd = expLam[count - 1] ?? 1
+		for (let line = 0; line < head; line += 1) {
+			const sRow = hStateBase + line * head
+			for (let col = 0; col < head; col += 1) {
+				uMat[col] = aEnd * (state[sRow + col] ?? 0)
+			}
+			for (let s = 0; s < count; s += 1) {
+				const weight = (eVec[s] ?? 0) * (rMat[s * head + line] ?? 0)
+				const kOff = s * head
+				for (let col = 0; col < head; col += 1) {
+					uMat[col] = (uMat[col] ?? 0) + weight * (kLocal[kOff + col] ?? 0)
+				}
+			}
+			for (let col = 0; col < head; col += 1) {
+				state[sRow + col] = roundState ? Math.fround(uMat[col] ?? 0) : (uMat[col] ?? 0)
+			}
+		}
+	}
+}
+
+/**
+ * Runs one chunk (`1 <= count <= scratch.chunk`) of Difference-Form Compact WY backward for gated
+ * delta rule recurrence with non-zero initial state `state` (`S_{-1}`), non-zero end-state gradient
+ * `dState` (`dS_end`, mutated in place to `dS_{-1}`), query scale `scale`, and grouped value heads.
+ *
+ * @param q - Unit-normalized queries `[count, keys, head]`
+ * @param k - Unit-normalized keys `[count, keys, head]`
+ * @param v - Value vectors `[count, values, head]`
+ * @param beta - Post-sigmoid write strengths `[count, values]`
+ * @param logDecay - Non-positive log-decay values `g_t <= 0` `[count, values]`
+ * @param state - Initial chunk entry state `[values, head, head]` (read-only)
+ * @param dOut - Upstream readout gradients `[count, values, head]`
+ * @param dState - End-state gradients `[values, head, head]`, mutated in place to entry-state `dS_{-1}` (`Float64Array`)
+ * @param dQ - Output query gradients `[count, keys, head]`
+ * @param dK - Output key gradients `[count, keys, head]`
+ * @param dV - Output value gradients `[count, values, head]`
+ * @param dBeta - Output post-sigmoid beta gradients `[count, values]`
+ * @param dLogDecay - Output log-decay gradients `[count, values]`
+ * @param count - Chunk token count (`1 <= count <= scratch.chunk`)
+ * @param keys - Number of grouped key/query heads `G_k`
+ * @param values - Number of value heads `G_v` (`values % keys === 0`)
+ * @param head - Dimension `D` of each head
+ * @param scale - Query readout multiplier `1 / Math.sqrt(head)`
+ * @param scratch - Reusable `DeltaWYScratch` buffer set sized for at least `(chunk, keys, head)`
+ *
+ * @example
+ * ```ts
+ * const scratch = createDeltaWYScratch(4, 1, 1)
+ * const dState = Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+ * backwardDeltaWY(Float32Array.of(1, 0, 0, 0), Float32Array.of(1, 0, 0, 0), Float32Array.of(1, 1, 1, 1), Float32Array.of(0.5), Float32Array.of(-0.1), new Float32Array(16), Float32Array.of(1, 0, 0, 0), dState, new Float32Array(4), new Float32Array(4), new Float32Array(4), new Float32Array(1), new Float32Array(1), 1, 1, 1, 4, 0.5, scratch)
+ * ```
+ */
+export function backwardDeltaWY(
+	q: Float32Array,
+	k: Float32Array,
+	v: Float32Array,
+	beta: Float32Array,
+	logDecay: Float32Array,
+	state: Float32Array | Float64Array,
+	dOut: Float32Array,
+	dState: Float64Array,
+	dQ: Float32Array,
+	dK: Float32Array,
+	dV: Float32Array,
+	dBeta: Float32Array,
+	dLogDecay: Float32Array,
+	count: number,
+	keys: number,
+	values: number,
+	head: number,
+	scale: number,
+	scratch: DeltaWYScratch,
+): void {
+	if (count <= 0) return
+	if (count > scratch.chunk || keys > scratch.keys || head > scratch.head) {
+		throw new InferError(
+			`A Compact WY backward chunk (${count}, ${keys}, ${head}) exceeds scratch capacity (${scratch.chunk}, ${scratch.keys}, ${scratch.head}).`,
+			{
+				code: 'ARGUMENT',
+				context: {
+					count,
+					keys,
+					head,
+					chunk: scratch.chunk,
+					scratchKeys: scratch.keys,
+					scratchHead: scratch.head,
+				},
+			},
+		)
+	}
+	const {
+		lam,
+		expLam,
+		eVec,
+		beta: betaLocal,
+		dlam,
+		da,
+		kk,
+		lower,
+		invT,
+		attn,
+		dBetaAcc,
+		qLocal,
+		kLocal,
+		vLocal,
+		uMat,
+		cMat,
+		bMat,
+		rMat,
+		drMat,
+		dbMat,
+		dStateK,
+		dOutScaled,
+		dqAcc,
+		dkAcc,
+	} = scratch
+	const qkLen = count * keys * head
+	dqAcc.fill(0, 0, qkLen)
+	dkAcc.fill(0, 0, qkLen)
+	const headSq = head * head
+	for (let h = 0; h < values; h += 1) {
+		const g = h % keys
+		const gHead = g * head
+		const hHead = h * head
+		const hStateBase = h * headSq
+		dlam.fill(0, 0, count)
+		da.fill(0, 0, count)
+		drMat.fill(0, 0, count * head)
+		dbMat.fill(0, 0, count * head)
+		let cumLog = 0
+		for (let t = 0; t < count; t += 1) {
+			cumLog += logDecay[t * values + h] ?? 0
+			lam[t] = cumLog
+			expLam[t] = Math.exp(cumLog)
+			betaLocal[t] = beta[t * values + h] ?? 0
+			const qRow = t * keys * head + gHead
+			const vRow = t * values * head + hHead
+			const dst = t * head
+			for (let d = 0; d < head; d += 1) {
+				qLocal[dst + d] = q[qRow + d] ?? 0
+				kLocal[dst + d] = k[qRow + d] ?? 0
+				vLocal[dst + d] = v[vRow + d] ?? 0
+				dOutScaled[dst + d] = (dOut[vRow + d] ?? 0) * scale
+			}
+		}
+		const lamEnd = lam[count - 1] ?? 0
+		for (let s = 0; s < count; s += 1) {
+			eVec[s] = Math.exp(lamEnd - (lam[s] ?? 0))
+		}
+		for (let t = 0; t < count; t += 1) {
+			const lamT = lam[t] ?? 0
+			const betaT = betaLocal[t] ?? 0
+			const qOff = t * head
+			const kOffT = t * head
+			for (let s = 0; s <= t; s += 1) {
+				const kOffS = s * head
+				let dotQK = 0
+				let dotKK = 0
+				for (let d = 0; d < head; d += 1) {
+					const kVal = kLocal[kOffS + d] ?? 0
+					dotQK += (qLocal[qOff + d] ?? 0) * kVal
+					if (s < t) dotKK += (kLocal[kOffT + d] ?? 0) * kVal
+				}
+				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const idx = t * count + s
+				attn[idx] = diffDecay * dotQK
+				if (s < t) {
+					kk[idx] = dotKK
+					lower[idx] = betaT * diffDecay * dotKK
+				} else {
+					kk[idx] = 0
+					lower[idx] = 0
+				}
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			invT[t * count + t] = 1
+			for (let s = 0; s < t; s += 1) {
+				let acc = 0
+				for (let m = s; m < t; m += 1) {
+					acc -= (lower[t * count + m] ?? 0) * (invT[m * count + s] ?? 0)
+				}
+				invT[t * count + s] = acc
+			}
+		}
+		for (let line = 0; line < head; line += 1) {
+			const sRow = hStateBase + line * head
+			for (let t = 0; t < count; t += 1) {
+				const dst = t * head
+				let sumU = 0
+				let sumC = 0
+				for (let col = 0; col < head; col += 1) {
+					const sVal = state[sRow + col] ?? 0
+					sumU += sVal * (kLocal[dst + col] ?? 0)
+					sumC += sVal * (qLocal[dst + col] ?? 0)
+				}
+				uMat[dst + line] = sumU
+				cMat[dst + line] = sumC
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			const dst = t * head
+			const betaT = betaLocal[t] ?? 0
+			const aT = expLam[t] ?? 0
+			for (let d = 0; d < head; d += 1) {
+				bMat[dst + d] = betaT * ((vLocal[dst + d] ?? 0) - aT * (uMat[dst + d] ?? 0))
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			const rOff = t * head
+			for (let d = 0; d < head; d += 1) {
+				rMat[rOff + d] = bMat[rOff + d] ?? 0
+			}
+			for (let s = 0; s < t; s += 1) {
+				const tVal = invT[t * count + s] ?? 0
+				const bOff = s * head
+				for (let d = 0; d < head; d += 1) {
+					rMat[rOff + d] = (rMat[rOff + d] ?? 0) + tVal * (bMat[bOff + d] ?? 0)
+				}
+			}
+		}
+		let daEndState = 0
+		for (let line = 0; line < head; line += 1) {
+			const rowOff = hStateBase + line * head
+			for (let col = 0; col < head; col += 1) {
+				daEndState += (dState[rowOff + col] ?? 0) * (state[rowOff + col] ?? 0)
+			}
+			for (let s = 0; s < count; s += 1) {
+				const sOff = s * head
+				const dkBase = s * keys * head + gHead
+				const erWeight = (eVec[s] ?? 0) * (rMat[sOff + line] ?? 0)
+				let dotSK = 0
+				for (let col = 0; col < head; col += 1) {
+					const dSVal = dState[rowOff + col] ?? 0
+					dotSK += dSVal * (kLocal[sOff + col] ?? 0)
+					dkAcc[dkBase + col] = (dkAcc[dkBase + col] ?? 0) + erWeight * dSVal
+				}
+				dStateK[sOff + line] = dotSK
+			}
+		}
+		da[count - 1] = (da[count - 1] ?? 0) + daEndState
+		for (let s = 0; s < count; s += 1) {
+			const eS = eVec[s] ?? 0
+			const sOff = s * head
+			let rDotDSK = 0
+			for (let d = 0; d < head; d += 1) {
+				const dsK = dStateK[sOff + d] ?? 0
+				drMat[sOff + d] = (drMat[sOff + d] ?? 0) + eS * dsK
+				rDotDSK += (rMat[sOff + d] ?? 0) * dsK
+			}
+			dlam[count - 1] = (dlam[count - 1] ?? 0) + eS * rDotDSK
+			dlam[s] = (dlam[s] ?? 0) - eS * rDotDSK
+		}
+		for (let t = 0; t < count; t += 1) {
+			const tOff = t * head
+			let dotOC = 0
+			for (let d = 0; d < head; d += 1) {
+				dotOC += (dOutScaled[tOff + d] ?? 0) * (cMat[tOff + d] ?? 0)
+			}
+			da[t] = (da[t] ?? 0) + dotOC
+		}
+		for (let t = 0; t < count; t += 1) {
+			const lamT = lam[t] ?? 0
+			const tOff = t * head
+			const dqBase = t * keys * head + gHead
+			for (let s = 0; s <= t; s += 1) {
+				const sOff = s * head
+				const dkBase = s * keys * head + gHead
+				const attTS = attn[t * count + s] ?? 0
+				let dotOR = 0
+				for (let d = 0; d < head; d += 1) {
+					const oVal = dOutScaled[tOff + d] ?? 0
+					drMat[sOff + d] = (drMat[sOff + d] ?? 0) + attTS * oVal
+					dotOR += oVal * (rMat[sOff + d] ?? 0)
+				}
+				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const dGQK = diffDecay * dotOR
+				if (s < t) {
+					const mTS = attTS * dotOR
+					dlam[t] = (dlam[t] ?? 0) + mTS
+					dlam[s] = (dlam[s] ?? 0) - mTS
+				}
+				for (let d = 0; d < head; d += 1) {
+					dqAcc[dqBase + d] = (dqAcc[dqBase + d] ?? 0) + dGQK * (kLocal[sOff + d] ?? 0)
+					dkAcc[dkBase + d] = (dkAcc[dkBase + d] ?? 0) + dGQK * (qLocal[tOff + d] ?? 0)
+				}
+			}
+		}
+		for (let s = 0; s < count; s += 1) {
+			const dbOff = s * head
+			for (let t = s; t < count; t += 1) {
+				const tVal = invT[t * count + s] ?? 0
+				const drOff = t * head
+				for (let d = 0; d < head; d += 1) {
+					dbMat[dbOff + d] = (dbMat[dbOff + d] ?? 0) + tVal * (drMat[drOff + d] ?? 0)
+				}
+			}
+		}
+		dBetaAcc[0] = 0
+		for (let t = 1; t < count; t += 1) {
+			const lamT = lam[t] ?? 0
+			const betaT = betaLocal[t] ?? 0
+			const tOff = t * head
+			const dkBaseT = t * keys * head + gHead
+			let dBetaL = 0
+			for (let s = 0; s < t; s += 1) {
+				const sOff = s * head
+				const dkBaseS = s * keys * head + gHead
+				let dotDBR = 0
+				for (let d = 0; d < head; d += 1) {
+					dotDBR += (dbMat[tOff + d] ?? 0) * (rMat[sOff + d] ?? 0)
+				}
+				const dLTS = -dotDBR
+				const diffDecay = Math.exp(lamT - (lam[s] ?? 0))
+				const dotKK = kk[t * count + s] ?? 0
+				dBetaL += diffDecay * dotKK * dLTS
+				const lGrad = (lower[t * count + s] ?? 0) * dLTS
+				dlam[t] = (dlam[t] ?? 0) + lGrad
+				dlam[s] = (dlam[s] ?? 0) - lGrad
+				const dGKK = betaT * diffDecay * dLTS
+				for (let d = 0; d < head; d += 1) {
+					dkAcc[dkBaseT + d] = (dkAcc[dkBaseT + d] ?? 0) + dGKK * (kLocal[sOff + d] ?? 0)
+					dkAcc[dkBaseS + d] = (dkAcc[dkBaseS + d] ?? 0) + dGKK * (kLocal[tOff + d] ?? 0)
+				}
+			}
+			dBetaAcc[t] = dBetaL
+		}
+		for (let t = 0; t < count; t += 1) {
+			const betaT = betaLocal[t] ?? 0
+			const aT = expLam[t] ?? 0
+			const tOff = t * head
+			const dvBase = t * values * head + hHead
+			let dBetaStep5 = 0
+			let dotVU = 0
+			for (let d = 0; d < head; d += 1) {
+				const dbVal = dbMat[tOff + d] ?? 0
+				const uVal = uMat[tOff + d] ?? 0
+				dBetaStep5 += dbVal * ((vLocal[tOff + d] ?? 0) - aT * uVal)
+				const dvVal = betaT * dbVal
+				dV[dvBase + d] = Math.fround(dvVal)
+				dotVU += dvVal * uVal
+			}
+			da[t] = (da[t] ?? 0) - dotVU
+			dBeta[t * values + h] = Math.fround((dBetaAcc[t] ?? 0) + dBetaStep5)
+		}
+		for (let line = 0; line < head; line += 1) {
+			const rowOff = hStateBase + line * head
+			for (let t = 0; t < count; t += 1) {
+				const aT = expLam[t] ?? 0
+				const betaT = betaLocal[t] ?? 0
+				const tOff = t * head
+				const qWeight = aT * (dOutScaled[tOff + line] ?? 0)
+				const kWeight = -aT * betaT * (dbMat[tOff + line] ?? 0)
+				const qkBase = t * keys * head + gHead
+				for (let col = 0; col < head; col += 1) {
+					const sVal = state[rowOff + col] ?? 0
+					dqAcc[qkBase + col] = (dqAcc[qkBase + col] ?? 0) + qWeight * sVal
+					dkAcc[qkBase + col] = (dkAcc[qkBase + col] ?? 0) + kWeight * sVal
+				}
+			}
+		}
+		const aEnd = expLam[count - 1] ?? 1
+		for (let line = 0; line < head; line += 1) {
+			const rowOff = hStateBase + line * head
+			for (let col = 0; col < head; col += 1) {
+				cMat[col] = aEnd * (dState[rowOff + col] ?? 0)
+			}
+			for (let t = 0; t < count; t += 1) {
+				const aT = expLam[t] ?? 0
+				const betaT = betaLocal[t] ?? 0
+				const tOff = t * head
+				const oW = aT * (dOutScaled[tOff + line] ?? 0)
+				const vW = -aT * betaT * (dbMat[tOff + line] ?? 0)
+				for (let col = 0; col < head; col += 1) {
+					cMat[col] =
+						(cMat[col] ?? 0) + oW * (qLocal[tOff + col] ?? 0) + vW * (kLocal[tOff + col] ?? 0)
+				}
+			}
+			for (let col = 0; col < head; col += 1) {
+				dState[rowOff + col] = cMat[col] ?? 0
+			}
+		}
+		for (let t = 0; t < count; t += 1) {
+			dlam[t] = (dlam[t] ?? 0) + (expLam[t] ?? 0) * (da[t] ?? 0)
+		}
+		let suffix = 0
+		for (let t = count - 1; t >= 0; t -= 1) {
+			suffix += dlam[t] ?? 0
+			dLogDecay[t * values + h] = Math.fround(suffix)
+		}
+	}
+	for (let index = 0; index < qkLen; index += 1) {
+		dQ[index] = Math.fround(dqAcc[index] ?? 0)
+		dK[index] = Math.fround(dkAcc[index] ?? 0)
+	}
+}
+
+/**
+ * Runs exact beta sigmoid and softplus log-decay (`z > 20` piecewise derivative) backward for a
+ * delta block segment, optionally accumulating `ssm_dt` (`dBias`) and `ssm_a` (`dFactor`)
+ * gradients without underflowing when `exp(logDecay)` vanishes in single precision.
+ *
+ * @param alphaRaw - Pre-softplus raw alpha projections `[count, values]`
+ * @param betaSig - Post-sigmoid beta values `[count, values]`
+ * @param bias - Value head decay bias `ssm_dt.bias` `[values]`
+ * @param factor - Value head decay factor `ssm_a` `[values]`
+ * @param dBeta - Upstream gradients with respect to `betaSig` `[count, values]`
+ * @param dLogDecay - Upstream gradients with respect to log-decay `g` `[count, values]`
+ * @param dBetaRaw - Output gradients with respect to raw beta `[count, values]`
+ * @param dAlphaRaw - Output gradients with respect to raw alpha `[count, values]`
+ * @param dBias - Optional gradient accumulator for `ssm_dt.bias` `[values]`
+ * @param dFactor - Optional gradient accumulator for `ssm_a` `[values]`
+ * @param count - Number of token rows
+ * @param values - Number of value heads
+ * @param strict - If `true`, computes `sigmoid` with `exponentiate`; otherwise with `Math.exp`
+ *
+ * @example
+ * ```ts
+ * const dAlpha = new Float32Array(1)
+ * backwardDeltaLogDecay(Float32Array.of(0), Float32Array.of(0.5), Float32Array.of(0), Float32Array.of(-1), Float32Array.of(1), Float32Array.of(1), new Float32Array(1), dAlpha, undefined, undefined, 1, 1, true)
+ * ```
+ */
+export function backwardDeltaLogDecay(
+	alphaRaw: Float32Array,
+	betaSig: Float32Array,
+	bias: Float32Array,
+	factor: Float32Array,
+	dBeta: Float32Array,
+	dLogDecay: Float32Array,
+	dBetaRaw: Float32Array,
+	dAlphaRaw: Float32Array,
+	dBias: Float32Array | undefined,
+	dFactor: Float32Array | undefined,
+	count: number,
+	values: number,
+	strict: boolean,
+): void {
+	const biasAcc = dBias === undefined ? undefined : new Float64Array(values)
+	const factorAcc = dFactor === undefined ? undefined : new Float64Array(values)
+	for (let t = 0; t < count; t += 1) {
+		for (let h = 0; h < values; h += 1) {
+			const idx = t * values + h
+			const b = betaSig[idx] ?? 0
+			dBetaRaw[idx] = Math.fround((dBeta[idx] ?? 0) * b * (1 - b))
+			const bVal = bias[h] ?? 0
+			const aVal = factor[h] ?? 0
+			const z = (alphaRaw[idx] ?? 0) + bVal
+			const sp = computeSoftplus(z, strict)
+			const dLog = dLogDecay[idx] ?? 0
+			const ds = dLog * aVal
+			const spPrime = z > 20 ? 1 : computeSigmoid(z, strict)
+			const dAlpha = ds * spPrime
+			dAlphaRaw[idx] = Math.fround(dAlpha)
+			if (biasAcc !== undefined) biasAcc[h] = (biasAcc[h] ?? 0) + dAlpha
+			if (factorAcc !== undefined) factorAcc[h] = (factorAcc[h] ?? 0) + dLog * sp
+		}
+	}
+	if (dBias !== undefined && biasAcc !== undefined) {
+		for (let h = 0; h < values; h += 1) {
+			dBias[h] = Math.fround((dBias[h] ?? 0) + (biasAcc[h] ?? 0))
+		}
+	}
+	if (dFactor !== undefined && factorAcc !== undefined) {
+		for (let h = 0; h < values; h += 1) {
+			dFactor[h] = Math.fround((dFactor[h] ?? 0) + (factorAcc[h] ?? 0))
+		}
+	}
+}
+
+/**
  * Runs Flash-style tiled causal GQA attention backward (`ATTEND_TILE = 32`, zero `O(L^2)` storage)
  * for one query segment `[startPos, startPos + count)`, writing `dq` and accumulating into
  * `dKTotal` and `dVTotal`.
@@ -27410,6 +28164,64 @@ export function stepDeltaSpan(
 	// 2. Unit L2 normalization on Q and K heads, plus beta sigmoid and alpha decay.
 	const biases = biasByte / 4
 	const factors = decayByte / 4
+	const scale = Math.fround(1 / Math.sqrt(head))
+	if (!strict && count > 1) {
+		const logDecay = new Float32Array(count * values)
+		for (let token = 0; token < count; token += 1) {
+			const row = spanStart + token * stride
+			writeUnitRows(view, row, 2 * keys, head, epsilon)
+			const betas = row + channels + inner
+			const alphas = betas + values
+			for (let index = 0; index < values; index += 1) {
+				view[betas + index] = computeSigmoid(view[betas + index] ?? 0, false)
+				const bias =
+					biasOverride === undefined ? (view[biases + index] ?? 0) : (biasOverride[index] ?? 0)
+				const factor =
+					factorOverride === undefined ? (view[factors + index] ?? 0) : (factorOverride[index] ?? 0)
+				logDecay[token * values + index] = computeDeltaLogDecay(
+					view[alphas + index] ?? 0,
+					bias,
+					factor,
+					false,
+				)
+			}
+		}
+		const wyScratch = createDeltaWYScratch(head, Math.min(DELTA_WY_CHUNK, count), keys)
+		for (let cStart = 0; cStart < count; cStart += DELTA_WY_CHUNK) {
+			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
+			const qOff = spanStart + cStart * stride
+			forwardDeltaWY(
+				view,
+				view,
+				view,
+				view,
+				logDecay,
+				matrix,
+				view,
+				cLen,
+				keys,
+				values,
+				head,
+				scale,
+				wyScratch,
+				qOff,
+				stride,
+				qOff + keys * head,
+				stride,
+				qOff + 2 * keys * head,
+				stride,
+				qOff + channels + inner,
+				stride,
+				cStart * values,
+				values,
+				0,
+				gatedBase + 2 * (rowOffset + cStart) * inner + inner,
+				2 * inner,
+			)
+		}
+		return
+	}
+
 	for (let token = 0; token < count; token += 1) {
 		const row = spanStart + token * stride
 		writeUnitRows(view, row, 2 * keys, head, epsilon)
@@ -27426,7 +28238,6 @@ export function stepDeltaSpan(
 	}
 
 	// 3. Gated delta recurrence matching `recurRows` / `decayLine` / `correctLine` 4-lane rounding.
-	const scale = Math.fround(1 / Math.sqrt(head))
 	for (let index = 0; index < values; index += 1) {
 		const lane = (index % keys) * head
 		const cells = index * head * head

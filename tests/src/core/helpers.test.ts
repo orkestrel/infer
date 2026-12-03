@@ -489,6 +489,14 @@ import {
 	mixHash,
 	SECTION_TARGETS,
 	SEED_LIMIT,
+	DELTA_WY_CHUNK,
+	backwardDeltaDecay,
+	backwardDeltaLogDecay,
+	backwardDeltaWY,
+	computeDeltaLogDecay,
+	createDeltaWYScratch,
+	forwardDeltaWY,
+	stepDeltaSpan,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -12387,5 +12395,521 @@ describe('checkTrainPlan', () => {
 			invokeUnchecked(undefined, checkTrainPlan, [{ mode: 'section', section }, TINY_ARCHITECTURE]),
 		).not.toThrow()
 		expect(reads).toStrictEqual(['format', 'stochastic', 'seed'])
+	})
+})
+
+describe('forwardDeltaWY & backwardDeltaWY', () => {
+	it('matches the double-precision sequential reference across variable chunk lengths, non-zero entry state, non-zero dState, and grouped heads', () => {
+		const configs = [
+			{ chunkLen: 1, keys: 2, values: 4, head: 8 },
+			{ chunkLen: 7, keys: 2, values: 4, head: 8 },
+			{ chunkLen: 17, keys: 2, values: 4, head: 8 },
+			{ chunkLen: 63, keys: 2, values: 4, head: 8 },
+			{ chunkLen: 64, keys: 2, values: 4, head: 8 },
+			{ chunkLen: 64, keys: 4, values: 16, head: 16 },
+		]
+		for (const { chunkLen, keys, values, head } of configs) {
+			const scale = Math.fround(1 / Math.sqrt(head))
+			const scratch = createDeltaWYScratch(head, DELTA_WY_CHUNK, keys)
+			const q = new Float32Array(chunkLen * keys * head)
+			const k = new Float32Array(chunkLen * keys * head)
+			const v = new Float32Array(chunkLen * values * head)
+			const beta = new Float32Array(chunkLen * values)
+			const logDecay = new Float32Array(chunkLen * values)
+			for (let t = 0; t < chunkLen; t += 1) {
+				for (let g = 0; g < keys; g += 1) {
+					const base = (t * keys + g) * head
+					for (let d = 0; d < head; d += 1) {
+						q[base + d] = Math.sin(t * 0.37 + g * 1.1 + d * 0.23)
+						k[base + d] = Math.cos(t * 0.29 - g * 0.7 + d * 0.19)
+					}
+					writeUnitRows(q, base, 1, head, 1e-6)
+					writeUnitRows(k, base, 1, head, 1e-6)
+				}
+				for (let h = 0; h < values; h += 1) {
+					const vBase = (t * values + h) * head
+					for (let d = 0; d < head; d += 1) {
+						v[vBase + d] = 0.5 * Math.sin(t * 0.53 + h * 0.9 - d * 0.17)
+					}
+					beta[t * values + h] = computeSigmoid(0.3 * Math.cos(t * 0.41 + h * 0.8), false)
+					logDecay[t * values + h] = computeDeltaLogDecay(
+						0.2 * Math.sin(t * 0.19 + h),
+						-0.4,
+						-0.35,
+						false,
+					)
+				}
+			}
+			const stateSize = values * head * head
+			const initState = Float32Array.from(
+				{ length: stateSize },
+				(_, idx) => 0.15 * Math.sin(idx * 0.13 + 0.4),
+			)
+			const dOut = Float32Array.from(
+				{ length: chunkLen * values * head },
+				(_, idx) => 0.4 * Math.cos(idx * 0.21 - 0.3),
+			)
+			const dStateEnd = Float64Array.from(
+				{ length: stateSize },
+				(_, idx) => 0.2 * Math.sin(idx * 0.17 - 0.2),
+			)
+
+			const wyState = initState.slice()
+			const wyOut = new Float32Array(chunkLen * values * head)
+			forwardDeltaWY(
+				q,
+				k,
+				v,
+				beta,
+				logDecay,
+				wyState,
+				wyOut,
+				chunkLen,
+				keys,
+				values,
+				head,
+				scale,
+				scratch,
+			)
+
+			const wyDState = dStateEnd.slice()
+			const wyDQ = new Float32Array(q.length)
+			const wyDK = new Float32Array(k.length)
+			const wyDV = new Float32Array(v.length)
+			const wyDBeta = new Float32Array(beta.length)
+			const wyDLog = new Float32Array(logDecay.length)
+			backwardDeltaWY(
+				q,
+				k,
+				v,
+				beta,
+				logDecay,
+				initState,
+				dOut,
+				wyDState,
+				wyDQ,
+				wyDK,
+				wyDV,
+				wyDBeta,
+				wyDLog,
+				chunkLen,
+				keys,
+				values,
+				head,
+				scale,
+				scratch,
+			)
+
+			const refTraj = new Float64Array((chunkLen + 1) * stateSize)
+			refTraj.set(initState, 0)
+			const refOut = new Float64Array(chunkLen * values * head)
+			for (let t = 0; t < chunkLen; t += 1) {
+				const prevBase = t * stateSize
+				const nextBase = (t + 1) * stateSize
+				refTraj.set(refTraj.subarray(prevBase, prevBase + stateSize), nextBase)
+				for (let h = 0; h < values; h += 1) {
+					const g = h % keys
+					const qOff = (t * keys + g) * head
+					const vOff = (t * values + h) * head
+					const bVal = beta[t * values + h] ?? 0
+					const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
+					const cells = nextBase + h * head * head
+					for (let line = 0; line < head; line += 1) {
+						const cell = cells + line * head
+						let pred = 0
+						for (let col = 0; col < head; col += 1) {
+							const decayed = (refTraj[cell + col] ?? 0) * gammaVal
+							refTraj[cell + col] = decayed
+							pred += decayed * (k[qOff + col] ?? 0)
+						}
+						const change = ((v[vOff + line] ?? 0) - pred) * bVal
+						let outAcc = 0
+						for (let col = 0; col < head; col += 1) {
+							const updated = (refTraj[cell + col] ?? 0) + change * (k[qOff + col] ?? 0)
+							refTraj[cell + col] = updated
+							outAcc += updated * (q[qOff + col] ?? 0)
+						}
+						refOut[vOff + line] = outAcc * scale
+					}
+				}
+			}
+
+			const refDState = dStateEnd.slice()
+			const refDQ = new Float64Array(q.length)
+			const refDK = new Float64Array(k.length)
+			const refDV = new Float64Array(v.length)
+			const refDBeta = new Float64Array(beta.length)
+			const refDLog = new Float64Array(logDecay.length)
+			for (let t = chunkLen - 1; t >= 0; t -= 1) {
+				const prevBase = t * stateSize
+				for (let h = 0; h < values; h += 1) {
+					const g = h % keys
+					const qOff = (t * keys + g) * head
+					const vOff = (t * values + h) * head
+					const bVal = beta[t * values + h] ?? 0
+					const gammaVal = Math.exp(logDecay[t * values + h] ?? 0)
+					const sPrevOff = prevBase + h * head * head
+					const dSHOff = h * head * head
+					let dBetaAcc = 0
+					let dLogAcc = 0
+					for (let line = 0; line < head; line += 1) {
+						const rowOff = line * head
+						const sOff = sPrevOff + rowOff
+						const dSOff = dSHOff + rowOff
+						const dOutScaled = (dOut[vOff + line] ?? 0) * scale
+						let pred = 0
+						for (let col = 0; col < head; col += 1) {
+							pred += (refTraj[sOff + col] ?? 0) * gammaVal * (k[qOff + col] ?? 0)
+						}
+						const uLine = (v[vOff + line] ?? 0) - pred
+						const change = uLine * bVal
+						let dqDotK = 0
+						for (let col = 0; col < head; col += 1) {
+							const sPrime = (refTraj[sOff + col] ?? 0) * gammaVal
+							const sNew = sPrime + change * (k[qOff + col] ?? 0)
+							refDQ[qOff + col] = (refDQ[qOff + col] ?? 0) + dOutScaled * sNew
+							const dS = (refDState[dSOff + col] ?? 0) + dOutScaled * (q[qOff + col] ?? 0)
+							refDState[dSOff + col] = dS
+							dqDotK += dS * (k[qOff + col] ?? 0)
+							refDK[qOff + col] = (refDK[qOff + col] ?? 0) + dS * change
+						}
+						dBetaAcc += dqDotK * uLine
+						const dvLine = dqDotK * bVal
+						refDV[vOff + line] = dvLine
+						const dp = -dvLine
+						for (let col = 0; col < head; col += 1) {
+							const sPrev = refTraj[sOff + col] ?? 0
+							const dS = refDState[dSOff + col] ?? 0
+							refDK[qOff + col] = (refDK[qOff + col] ?? 0) + sPrev * gammaVal * dp
+							const dSPrime = dS + dp * (k[qOff + col] ?? 0)
+							dLogAcc += gammaVal * dSPrime * sPrev
+							refDState[dSOff + col] = gammaVal * dSPrime
+						}
+					}
+					refDBeta[t * values + h] = dBetaAcc
+					refDLog[t * values + h] = dLogAcc
+				}
+			}
+
+			const pairs: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>, string]> = [
+				[wyOut, refOut, 'out'],
+				[wyState, refTraj.subarray(chunkLen * stateSize, (chunkLen + 1) * stateSize), 'stateEnd'],
+				[wyDState, refDState, 'dStateIn'],
+				[wyDQ, refDQ, 'dQ'],
+				[wyDK, refDK, 'dK'],
+				[wyDV, refDV, 'dV'],
+				[wyDBeta, refDBeta, 'dBeta'],
+				[wyDLog, refDLog, 'dLogDecay'],
+			]
+			for (const [actual, expected, label] of pairs) {
+				let maxErr = 0
+				let maxRef = 0
+				for (let i = 0; i < actual.length; i += 1) {
+					const aVal = actual[i] ?? 0
+					const eVal = expected[i] ?? 0
+					expect(Number.isFinite(aVal), `${label}[${i}] chunk=${chunkLen}`).toBe(true)
+					maxErr = Math.max(maxErr, Math.abs(aVal - eVal))
+					maxRef = Math.max(maxRef, Math.abs(eVal))
+				}
+				const scaledErr = maxErr / Math.max(1, maxRef)
+				expect(scaledErr, `${label} chunk=${chunkLen} keys=${keys} values=${values}`).toBeLessThan(
+					1e-4,
+				)
+			}
+		}
+	})
+
+	it('stays finite and matches Float64 sequential recurrence under stiff cumulative decay where Float32 quotient overflows', () => {
+		const chunkLen = 64
+		const keys = 1
+		const values = 1
+		const head = 8
+		const scale = Math.fround(1 / Math.sqrt(head))
+		const scratch = createDeltaWYScratch(head, chunkLen, keys)
+		const q = new Float32Array(chunkLen * head)
+		const k = new Float32Array(chunkLen * head)
+		const v = new Float32Array(chunkLen * head)
+		const beta = new Float32Array(chunkLen).fill(0.5)
+		const logDecay = new Float32Array(chunkLen).fill(-4)
+		for (let t = 0; t < chunkLen; t += 1) {
+			for (let d = 0; d < head; d += 1) {
+				q[t * head + d] = Math.sin(t * 0.31 + d * 0.4)
+				k[t * head + d] = Math.cos(t * 0.27 - d * 0.3)
+				v[t * head + d] = 0.25 * Math.sin(t + d)
+			}
+			writeUnitRows(q, t * head, 1, head, 1e-6)
+			writeUnitRows(k, t * head, 1, head, 1e-6)
+		}
+		// Negative control: Float32 quotient exp(-256) / exp(-120) hits 0 / 0 = NaN.
+		let quotientNonFinite = 0
+		for (let t = 0; t < chunkLen; t += 1) {
+			const f32Num = Math.fround(Math.exp((t + 1) * -4))
+			for (let s = 0; s <= t; s += 1) {
+				const f32Den = Math.fround(Math.exp((s + 1) * -4))
+				quotientNonFinite += Number.isFinite(f32Num / f32Den) ? 0 : 1
+			}
+		}
+		expect(quotientNonFinite).toBeGreaterThan(0)
+
+		const initState = new Float32Array(head * head).fill(0.05)
+		const wyState = initState.slice()
+		const wyOut = new Float32Array(chunkLen * head)
+		forwardDeltaWY(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			wyState,
+			wyOut,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+			scratch,
+		)
+		const dOut = new Float32Array(chunkLen * head).fill(0.25)
+		const wyDState = new Float64Array(head * head).fill(0.1)
+		const wyDQ = new Float32Array(q.length)
+		const wyDK = new Float32Array(k.length)
+		const wyDV = new Float32Array(v.length)
+		const wyDBeta = new Float32Array(chunkLen)
+		const wyDLog = new Float32Array(chunkLen)
+		backwardDeltaWY(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			initState,
+			dOut,
+			wyDState,
+			wyDQ,
+			wyDK,
+			wyDV,
+			wyDBeta,
+			wyDLog,
+			chunkLen,
+			keys,
+			values,
+			head,
+			scale,
+			scratch,
+		)
+		for (const arr of [wyOut, wyState, wyDState, wyDQ, wyDK, wyDV, wyDBeta, wyDLog]) {
+			for (let i = 0; i < arr.length; i += 1) {
+				expect(Number.isFinite(arr[i] ?? 0)).toBe(true)
+			}
+		}
+	})
+})
+
+describe('backwardDeltaLogDecay', () => {
+	it('matches backwardDeltaDecay at moderate decay and stays non-vanishing when exp(g) underflows single precision', () => {
+		const count = 8
+		const values = 4
+		const alphaRaw = Float32Array.from({ length: count * values }, (_, i) => -0.5 + 0.1 * (i % 5))
+		const betaSig = Float32Array.from({ length: count * values }, (_, i) => 0.2 + 0.1 * (i % 6))
+		const bias = Float32Array.from({ length: values }, (_, h) => -0.3 + 0.05 * h)
+		const factor = Float32Array.from({ length: values }, () => -0.8)
+		const dBeta = Float32Array.from({ length: count * values }, (_, i) => Math.sin(i + 1))
+		const dDecay = Float32Array.from({ length: count * values }, (_, i) => Math.cos(i + 0.5))
+		const dLogDecay = new Float32Array(count * values)
+		for (let t = 0; t < count; t += 1) {
+			for (let h = 0; h < values; h += 1) {
+				const idx = t * values + h
+				const gamma = computeDecay(alphaRaw[idx] ?? 0, bias[h] ?? 0, factor[h] ?? 0, false)
+				dLogDecay[idx] = Math.fround((dDecay[idx] ?? 0) * gamma)
+			}
+		}
+		const refDBetaRaw = new Float32Array(count * values)
+		const refDAlphaRaw = new Float32Array(count * values)
+		const refDBias = new Float32Array(values)
+		const refDFactor = new Float32Array(values)
+		backwardDeltaDecay(
+			alphaRaw,
+			betaSig,
+			bias,
+			factor,
+			dBeta,
+			dDecay,
+			refDBetaRaw,
+			refDAlphaRaw,
+			refDBias,
+			refDFactor,
+			count,
+			values,
+			false,
+		)
+		const wyDBetaRaw = new Float32Array(count * values)
+		const wyDAlphaRaw = new Float32Array(count * values)
+		const wyDBias = new Float32Array(values)
+		const wyDFactor = new Float32Array(values)
+		backwardDeltaLogDecay(
+			alphaRaw,
+			betaSig,
+			bias,
+			factor,
+			dBeta,
+			dLogDecay,
+			wyDBetaRaw,
+			wyDAlphaRaw,
+			wyDBias,
+			wyDFactor,
+			count,
+			values,
+			false,
+		)
+		for (let i = 0; i < count * values; i += 1) {
+			expect(Math.abs((wyDBetaRaw[i] ?? 0) - (refDBetaRaw[i] ?? 0))).toBeLessThan(1e-6)
+			expect(Math.abs((wyDAlphaRaw[i] ?? 0) - (refDAlphaRaw[i] ?? 0))).toBeLessThan(1e-5)
+		}
+		for (let h = 0; h < values; h += 1) {
+			expect(Math.abs((wyDBias[h] ?? 0) - (refDBias[h] ?? 0))).toBeLessThan(1e-5)
+			expect(Math.abs((wyDFactor[h] ?? 0) - (refDFactor[h] ?? 0))).toBeLessThan(1e-5)
+		}
+
+		// Extreme g = -120 underflow test: exp(-120) === 0 in Float32 so backwardDeltaDecay gives 0 while backwardDeltaLogDecay gives non-zero gradients.
+		const extremeAlpha = Float32Array.of(120)
+		const extremeFactor = Float32Array.of(-1)
+		const underflowDAlpha = new Float32Array(1)
+		backwardDeltaDecay(
+			extremeAlpha,
+			Float32Array.of(0.5),
+			Float32Array.of(0),
+			extremeFactor,
+			Float32Array.of(0),
+			Float32Array.of(1),
+			new Float32Array(1),
+			underflowDAlpha,
+			undefined,
+			undefined,
+			1,
+			1,
+			false,
+		)
+		expect(underflowDAlpha[0] === 0).toBe(true)
+
+		const wyExtremeDAlpha = new Float32Array(1)
+		const wyExtremeDFactor = new Float32Array(1)
+		backwardDeltaLogDecay(
+			extremeAlpha,
+			Float32Array.of(0.5),
+			Float32Array.of(0),
+			extremeFactor,
+			Float32Array.of(0),
+			Float32Array.of(0.5),
+			new Float32Array(1),
+			wyExtremeDAlpha,
+			undefined,
+			wyExtremeDFactor,
+			1,
+			1,
+			false,
+		)
+		expect(wyExtremeDAlpha[0]).toBe(-0.5)
+		expect(wyExtremeDFactor[0]).toBe(60)
+	})
+})
+
+describe('stepDeltaSpan', () => {
+	it('matches the strict sequential reference across multi-chunk prefill (count = 70) when strict is false', () => {
+		const delta = { interval: 4, keys: 2, values: 4, head: 8, taps: 4 }
+		const architecture = {
+			...TINY_HYBRID_ARCHITECTURE,
+			layers: 1,
+			delta,
+		}
+		const count = 70
+		const channels = computeChannels(delta)
+		const stride = computeDeltaProjection(delta)
+		const inner = delta.values * delta.head
+		const projectedBase = 0
+		const projectedSize = count * stride
+		const gatedBase = projectedSize
+		const gatedSize = count * 2 * inner
+		const tapsByte = (gatedBase + gatedSize) * 4
+		const biasByte = tapsByte + channels * delta.taps * 4
+		const decayByte = biasByte + delta.values * 4
+		const totalFloats = decayByte / 4 + delta.values
+
+		const baseMem = new Float32Array(totalFloats)
+		for (let i = 0; i < projectedSize; i += 1) {
+			baseMem[i] = 0.25 * Math.sin(i * 0.13 + 0.2)
+		}
+		for (let c = 0; c < channels; c += 1) {
+			const tOff = tapsByte / 4 + c * delta.taps
+			baseMem[tOff] = 0.1
+			baseMem[tOff + 1] = -0.15
+			baseMem[tOff + 2] = 0.2
+			baseMem[tOff + 3] = 0.75
+		}
+		for (let h = 0; h < delta.values; h += 1) {
+			baseMem[biasByte / 4 + h] = -0.2 + 0.05 * h
+			baseMem[decayByte / 4 + h] = -0.3 - 0.05 * h
+		}
+
+		const strictView = baseMem.slice()
+		const fastView = baseMem.slice()
+		const strictWin = Float32Array.from(
+			{ length: (delta.taps - 1) * channels },
+			(_, i) => 0.1 * Math.cos(i),
+		)
+		const fastWin = strictWin.slice()
+		const strictMat = Float32Array.from(
+			{ length: delta.values * delta.head * delta.head },
+			(_, i) => 0.05 * Math.sin(i),
+		)
+		const fastMat = strictMat.slice()
+
+		stepDeltaSpan(
+			strictView,
+			architecture,
+			true,
+			projectedBase,
+			gatedBase,
+			0,
+			count,
+			tapsByte,
+			biasByte,
+			decayByte,
+			strictWin,
+			strictMat,
+		)
+		stepDeltaSpan(
+			fastView,
+			architecture,
+			false,
+			projectedBase,
+			gatedBase,
+			0,
+			count,
+			tapsByte,
+			biasByte,
+			decayByte,
+			fastWin,
+			fastMat,
+		)
+
+		const gatedStrict = strictView.subarray(gatedBase, gatedBase + gatedSize)
+		const gatedFast = fastView.subarray(gatedBase, gatedBase + gatedSize)
+		const comparePairs: ReadonlyArray<readonly [Float32Array, Float32Array]> = [
+			[gatedFast, gatedStrict],
+			[fastMat, strictMat],
+		]
+		for (const [fast, strictRef] of comparePairs) {
+			let dot = 0
+			let normFast = 0
+			let normStrict = 0
+			for (let i = 0; i < fast.length; i += 1) {
+				const f = fast[i] ?? 0
+				const s = strictRef[i] ?? 0
+				dot += f * s
+				normFast += f * f
+				normStrict += s * s
+			}
+			expect(dot / Math.sqrt(normFast * normStrict)).toBeGreaterThan(0.99999)
+		}
 	})
 })
