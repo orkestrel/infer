@@ -7,7 +7,7 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/infer/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), and Step 6b Phase 1 (`f1a5f19`, `a1a2710`, `4c9fc1d`, `f4ef89f`, `dd1fd9e`, `583e782`, `1065a00`, `VERDICT: PASS`; closing items 23, 31, and 32) are closed. Closed items leave this file without reusing their numbers. Steps **6b Phase 2–10** cover `0.0.2+`.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, `VERDICT: PASS`; closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), and Step 6b Phase 2 (`../worker` `ad43d4f` + `../infer-pwa` `7a8b15e`, closed locally; closing item 24) are closed. Closed items leave this file without reusing their numbers. Steps **6c–10** cover `0.0.4+`.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
@@ -66,19 +66,6 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (`.orkestrel/infer/research/clustering-moe.md`; 6 to 8 h for `infer` + 2 h browser GPU + 3 to 5 h
   `@orkestrel/train` item 13 = 11 to 15 h plus audit; OPFS/SSD cold-expert paging past memory bounds
   is item 27).
-- **24.** **Offline-first static PWA and local COOP/COEP launcher** (Step 6b Phase 2, after Step 6b Phase 1 closes `#23`, `#31`, and `#32`; the
-  user ruled at Step 6a opening that the offline browser PWA lives in its own dedicated app
-  repository, never inside `@orkestrel/train` and never in `tests/`): package the offline browser app as a
-  static-served-offline PWA (Service Worker asset caching, `@orkestrel/indexeddb` `CachedSource` for
-  base GGUFs, `IndexedDBCheckpointStore` for resumable adapters and checkpoints, OPFS multi-model
-  hot-swapping through item 27, plus a 1-command local `http://127.0.0.1` launcher built on
-  `@orkestrel/server` with `COOP: same-origin` and `COEP: require-corp` headers) so the app runs
-  offline after first load with full WebGPU, 15-worker `SharedArrayBuffer` WASM, and persistent
-  IndexedDB. Capitalize on `@orkestrel/worker` — extending it with a `./browser` Service Worker and
-  Web Worker surface and `transfer` support first, reusing `createWorker` (`Queue` + `Pool`) for
-  background inference, training, and merge jobs — while keeping raw `file://` as an optional
-  degraded single-threaded (`SerialExecutor` + `<input type="file">`) fallback only (9 to 12 h across
-  `worker/browser` + app).
 - **25.** **Post-publish `tev1` and decision-head evaluations** (1.5 to 2.5 h, carried from item 6;
   the user, 2026-11-25 and 2026-11-28): once `@orkestrel/infer` and `@orkestrel/train` publish and
   non-hosted rows exist (`.orkestrel/infer/tenets.md`, "Provenance"), evaluate (a) a Qwen3.5 decision
@@ -137,3 +124,41 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
   `U_256` rotation is permanently closed by `P1` isotropic crest inflation.
+- **36.** **First-class PDF support (`@orkestrel/pdf` + `@orkestrel/infer` `encodePDF` / `renderPDFImages`)**
+  (Step 6c, `14 to 19 h` + audit; blind design round + user rulings 2026-12-02 + viability probes
+  `P1`–`P5` in `tmp/probes/pdf-probe-results.json`, `GO`):
+  - **User rulings (2026-12-02):** (1) build a standalone environment-agnostic pure-TS (plus runtime
+    WASM/WebGPU only where measured worthwhile) `@orkestrel/pdf` package, using PDFium WASM
+    (`@hyzyla/pdfium`, Apache-2.0) strictly as an external dev/test comparison oracle (like Ollama /
+    `llama.cpp`) — never as a runtime dependency or pluggable backend seam; (2) defer
+    `@orkestrel/image` extraction until `@orkestrel/pdf` proves itself and image duplication is
+    concrete; (3) support `Uint8Array | PDFSourceInterface` (`PDFMemorySource`, `PDFHTTPSource`,
+    `PDFFileSource`, `PDFBlobSource`, structurally compatible with `ByteSourceInterface`) and
+    strip-streaming rasterization for large PDFs and large pages from day 1; (4) ship zero-copy
+    `encodePDF` + `renderPDFImages` in `@orkestrel/infer` first, deferring `Message.images`
+    overloading until coordinated with `@orkestrel/agent`.
+  - **Measured viability (`P1`–`P5`):**
+    - `P1` (codec & hygiene): pure-TS bounded inflate matched `DecompressionStream` (`59.2 ms` vs
+      `56.72 ms` on `16 MiB`, `bitEqual: true`) and aborted `bomb-flate.pdf` (`LIMIT`); `896x1152` RGB
+      PNG encode ran `11.78 ms` (`15,417 B`, `roundTripEqual: true`); uncomposited RGBA darkened
+      transparent pages to `meanLuminance 0` vs `189.26` white-composited.
+    - `P2` (oracle & grid): PDFium WASM initialized in `24.76 ms`, rendered `2.39–14.88 ms/page`,
+      and matched exact `32`-aligned `computeImageGrid` dimensions (`zeroResampleExactMatch: true`)
+      across `t130`/`t300`/`t500`/`t1008` (`negativeControlInvertedMae: 245.84`).
+    - `P3` (random access, fast-path, text, safety): `large.pdf` (`13,513,777 B`, 50 pages, `p50`
+      `2400x3200 pt`) read `770,596 B` (`5.7%`, `60` reads) for 2 pages; scanned fast-path gave
+      JPEG passthrough (`5,770 B`, `MAE 0.07`) and Flate+Rotate90/CropBox/PNG-Sub/SMask (`MAE 0.00`);
+      `/Type0` CMap extraction matched `6/6` invoice and `5/5` twocolumn fragments (`unmapped: 0`,
+      identifying geometric XY-cut column clustering for interleaved 2-column rows); all 6 adversarial
+      PDFs failed/succeeded safely (`LIMIT`/`CYCLE`/`ENCRYPTED`/`FORMAT`/`PARSED_INERT`).
+    - `P4` (live `Qwen3.5-0.8B` vision budget vs text): `invoice.pdf` scored `0/6` at `t130`, `5/6` at
+      `t300` (`4.46 s`), `6/6` at `t500` (`9.03 s`), `6/6` at `t1008` (`27.39 s`), `6/6` text;
+      `twocolumn.pdf` scored `2/4` (`t130`/`t300`), `3/4` (`t500` `9.44 s` / `t1008` `27.90 s` /
+      interleaved text) -> balanced default `t512` (`640x800` tier, `~3x` faster than `t1008`);
+      `InferProvider` end-to-end passed (`#ORK-2026-9184`, `1,044` prompt tokens).
+    - `P5` (pure-TS 64-row strip rasterizer + `/FontFile2` TrueType): `invoice.pdf` (`896x1152`)
+      rendered in `52.17 ms` (`172,032 B` peak strip RAM vs `3,096,576 B`, `18x` reduction; `110`
+      paths + `548` glyphs; `MAE 2.64` vs PDFium) and `large.pdf` p50 (`1920x2560`) in `58.43 ms`
+      (`368,640 B`, `40x` reduction); 1-sample binary scanlines scored `5/6` on `Qwen3.5-0.8B`
+      (misread `438.86` as `$438.88`), establishing 4×4/analytic antialiasing (`MAE < 2.0`, `6/6` VLM
+      parity) as a Milestone M2 acceptance bar.
