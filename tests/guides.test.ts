@@ -123,7 +123,7 @@ await new GuideCommand({
 		buildConfigJSON,
 		buildHandGGUF,
 		buildHeadFixture,
-		buildSafetensors,
+		buildFixtureSafetensors,
 		buildShardNames,
 		buildShards,
 		buildTinyBase,
@@ -496,7 +496,7 @@ await new GuideCommand({
 					shape,
 					bytes: new Uint8Array(readTinyTensor(weights, name).buffer),
 				}))
-				const single = buildSafetensors(entries)
+				const single = buildFixtureSafetensors(entries)
 				const tokenizer = buildTokenizerJSON()
 				const config = buildConfigJSON(TINY_CONFIG)
 				writeFileSync(join(CHECKPOINT, 'model.safetensors'), single)
@@ -513,10 +513,14 @@ await new GuideCommand({
 
 				const sharded = buildShards(single, buildShardNames(2))
 				expect(importShards(sharded.index, sharded.shards, tokenizer, config)).toStrictEqual(base)
-				const kept = importBase(buildSafetensors([...entries, FIXTURE_INV_FREQ]), tokenizer, config)
+				const kept = importBase(
+					buildFixtureSafetensors([...entries, FIXTURE_INV_FREQ]),
+					tokenizer,
+					config,
+				)
 				expect(kept).toStrictEqual(base)
 				const extra = { ...FIXTURE_INV_FREQ, name: 'model.layers.0.self_attn.extra.weight' }
-				const unmapped = buildSafetensors([...entries, extra])
+				const unmapped = buildFixtureSafetensors([...entries, extra])
 				const refusal = captureError(() => importBase(unmapped, tokenizer, config))
 				expect(isInferError(refusal) && refusal.code).toBe('FORMAT')
 				expect(String(refusal)).toContain('model.layers.0.self_attn.extra.weight')

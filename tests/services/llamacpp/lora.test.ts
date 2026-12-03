@@ -19,7 +19,7 @@ import {
 } from '@src/core'
 import { createFileSource, createNodeThreadHost } from '@src/server'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { buildAdapterGGUF, buildAdapterPair } from '../../setup.js'
+import { buildFixtureAdapterGGUF, buildAdapterPair } from '../../setup.js'
 import { OLLAMA_MODELS, QWEN35_PIN } from '../../setupServer.js'
 import { readStudyOllamaExecutable } from '../../setupStudy.js'
 
@@ -259,7 +259,7 @@ function buildLiveLoraGGUF(
 			},
 		]
 	})
-	return buildAdapterGGUF({
+	return buildFixtureAdapterGGUF({
 		family: architecture.family,
 		alpha,
 		tensors,

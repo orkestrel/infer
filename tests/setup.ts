@@ -1200,7 +1200,9 @@ export function buildFixtureValues(index: number, count: number): readonly numbe
  * @param entries - The tensors, in data order
  * @returns The file's bytes
  */
-export function buildSafetensors(entries: readonly SafetensorsEntry[]): Uint8Array<ArrayBuffer> {
+export function buildFixtureSafetensors(
+	entries: readonly SafetensorsEntry[],
+): Uint8Array<ArrayBuffer> {
 	const starts = entries.map((_, index) =>
 		entries.slice(0, index).reduce((total, entry) => total + entry.bytes.length, 0),
 	)
@@ -1236,7 +1238,7 @@ export function buildFixtureCheckpoint(tied: boolean): Uint8Array<ArrayBuffer> {
 	const tensors = tied
 		? FIXTURE_TENSORS
 		: [...FIXTURE_TENSORS, ['lm_head.weight', [264, 8]] as const]
-	return buildSafetensors(
+	return buildFixtureSafetensors(
 		tensors
 			.map(([name, shape], index) => ({
 				name,
@@ -4832,7 +4834,7 @@ export function buildTinyWeights(): ReadonlyMap<string, Float32Array<ArrayBuffer
 export function buildTinyBase(): Uint8Array<ArrayBuffer> {
 	const weights = buildTinyWeights()
 	return importBase(
-		buildSafetensors(
+		buildFixtureSafetensors(
 			TINY_TENSORS.map(([name, shape]) => ({
 				name,
 				dtype: 'F32',
@@ -5247,7 +5249,7 @@ export function buildChatBaseCheckpoint(): Uint8Array<ArrayBuffer> {
 		buildFixtureValues(0, computeElements(shape)),
 		(value) => value / 64,
 	)
-	return buildSafetensors(
+	return buildFixtureSafetensors(
 		TINY_TENSORS.map(([name, extents]) => ({
 			name,
 			dtype: 'F32',
@@ -13916,7 +13918,7 @@ export interface AdapterGGUFTensorSpec {
 	readonly bytes?: Uint8Array
 }
 
-/** Configures a synthetic LoRA GGUF file built by `buildAdapterGGUF`. */
+/** Configures a synthetic LoRA GGUF file built by `buildFixtureAdapterGGUF`. */
 export interface AdapterGGUFOptions {
 	readonly role?: string | null
 	readonly format?: string | null
@@ -13977,7 +13979,7 @@ export function buildAdapterPair(
  * @param options - Metadata fields (`null` omits a key) and tensor entries
  * @returns The encoded GGUF file bytes
  */
-export function buildAdapterGGUF(options: AdapterGGUFOptions): Uint8Array<ArrayBuffer> {
+export function buildFixtureAdapterGGUF(options: AdapterGGUFOptions): Uint8Array<ArrayBuffer> {
 	const metadata = new Map<string, GGUFValue>([
 		[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
 	])
@@ -14066,7 +14068,7 @@ export function buildTinyAdapterGGUF(
 			},
 		]
 	})
-	return buildAdapterGGUF({
+	return buildFixtureAdapterGGUF({
 		family: architecture.family,
 		alpha,
 		...(options?.base === undefined ? {} : { base: options.base }),
@@ -14160,7 +14162,7 @@ export function buildSectionEntry(
  * @param options - Patch family, optional base digest, entries, and storage format
  * @returns Encoded GGUF file bytes
  */
-export function buildSectionGGUF(options: {
+export function buildFixtureSectionGGUF(options: {
 	readonly family?: Architecture['family']
 	readonly base?: Digest
 	readonly role?: string | null

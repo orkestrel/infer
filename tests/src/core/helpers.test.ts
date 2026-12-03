@@ -488,7 +488,7 @@ import { buffer as collectBytes } from 'node:stream/consumers'
 import { createDeflate } from 'node:zlib'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
-	buildAdapterGGUF,
+	buildFixtureAdapterGGUF,
 	buildAdapterPair,
 	buildChatBaseCheckpoint,
 	buildChatBaseTokenizerJSON,
@@ -505,7 +505,7 @@ import {
 	buildFixtureTypes,
 	buildFixtureValues,
 	buildHandGGUF,
-	buildSafetensors,
+	buildFixtureSafetensors,
 	buildSafetensorsHeader,
 	buildShardIndex,
 	buildShardNames,
@@ -1813,7 +1813,9 @@ describe('helpers block format admissions', () => {
 
 	it('refuses a safetensors Q8_0 data type, and each other compressed one, with FORMAT', () => {
 		for (const dtype of ['Q8_0', 'Q4_K', 'Q6_K', 'Q5_0']) {
-			const bytes = buildSafetensors([{ name: 'a', dtype, shape: [32], bytes: new Uint8Array(34) }])
+			const bytes = buildFixtureSafetensors([
+				{ name: 'a', dtype, shape: [32], bytes: new Uint8Array(34) },
+			])
 			expect(captureError(() => readSafetensors(bytes))).toMatchObject({ code: 'FORMAT' })
 			expect(
 				captureError(() =>
@@ -2731,7 +2733,7 @@ describe('helpers head records', () => {
 
 describe('helpers safetensors', () => {
 	it('reads entries with GGUF-ordered extents and data-section offsets', () => {
-		const bytes = buildSafetensors([
+		const bytes = buildFixtureSafetensors([
 			{ name: 'a', dtype: 'BF16', shape: [2, 3], bytes: new Uint8Array(12) },
 			{ name: 'b', dtype: 'F32', shape: [2], bytes: new Uint8Array(8) },
 		])
@@ -2746,14 +2748,14 @@ describe('helpers safetensors', () => {
 	it('refuses each malformed file with FORMAT', () => {
 		const entry = { name: 'a', dtype: 'F32', shape: [2], bytes: new Uint8Array(8) }
 		const cases: readonly Uint8Array[] = [
-			buildSafetensors([entry]).slice(0, 4),
+			buildFixtureSafetensors([entry]).slice(0, 4),
 			Uint8Array.from(encodeHandUnsigned(2n ** 40n, 8)),
 			buildSafetensorsHeader('not json'),
 			buildSafetensorsHeader('[1]'),
 			Uint8Array.from([...encodeHandUnsigned(1, 8), 0xff]),
-			buildSafetensors([{ ...entry, dtype: 'I8' }]),
-			buildSafetensors([{ ...entry, shape: [3] }]),
-			buildSafetensors([{ ...entry, shape: [-2] }]),
+			buildFixtureSafetensors([{ ...entry, dtype: 'I8' }]),
+			buildFixtureSafetensors([{ ...entry, shape: [3] }]),
+			buildFixtureSafetensors([{ ...entry, shape: [-2] }]),
 			buildSafetensorsHeader('{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}'),
 			buildSafetensorsHeader('{"a":{"dtype":"F32","shape":[2]}}'),
 			Uint8Array.from([
@@ -3053,7 +3055,7 @@ describe('importBase', () => {
 		for (const format of ['F32', 'F16', 'BF16'] as const) {
 			const entries = buildFixtureEntries(format)
 			const source = new MemorySource(
-				importBase(buildSafetensors(entries), buildTokenizerJSON(), buildConfigJSON()),
+				importBase(buildFixtureSafetensors(entries), buildTokenizerJSON(), buildConfigJSON()),
 			)
 			const header = await readGGUF(source)
 			const gains = header.tensors.filter((tensor) => tensor.dimensions.length === 1)
@@ -3081,7 +3083,7 @@ describe('importBase', () => {
 
 	it('runs a forward over its F32 gains bit for bit as over the same checkpoint with BF16 gains', async () => {
 		const weights = buildTinyWeights()
-		const checkpoint = buildSafetensors(
+		const checkpoint = buildFixtureSafetensors(
 			TINY_TENSORS.map(([name, shape]) => ({
 				name,
 				dtype: 'BF16',
@@ -3263,7 +3265,7 @@ describe('importBase', () => {
 	it('refuses a checkpoint that lacks a tensor, holds an unmapped one, or disagrees with the configuration, naming the tensor', () => {
 		const tokenizer = buildTokenizerJSON()
 		const config = buildConfigJSON()
-		const extra = buildSafetensors([
+		const extra = buildFixtureSafetensors([
 			...FIXTURE_TENSORS.map(([name, shape]) => ({
 				name,
 				dtype: 'BF16',
@@ -3272,7 +3274,7 @@ describe('importBase', () => {
 			})),
 			{ name: 'model.rotary.inv_freq', dtype: 'F32', shape: [2], bytes: new Uint8Array(8) },
 		])
-		const missing = buildSafetensors(
+		const missing = buildFixtureSafetensors(
 			FIXTURE_TENSORS.slice(1).map(([name, shape]) => ({
 				name,
 				dtype: 'BF16',
@@ -3399,7 +3401,7 @@ describe('importBase', () => {
 describe('helpers checkpoint readers', () => {
 	it('reads one file into tensors that view its data', () => {
 		const entries = buildFixtureEntries('F16')
-		const weights = buildSafetensors(entries)
+		const weights = buildFixtureSafetensors(entries)
 		const tensors = readCheckpoint(weights)
 		expect(tensors.map((tensor) => [tensor.name, tensor.format, tensor.dimensions])).toStrictEqual(
 			entries.map((entry) => [entry.name, 'F16', entry.shape.toReversed()]),
@@ -3411,7 +3413,7 @@ describe('helpers checkpoint readers', () => {
 	})
 
 	it('reads every shard an index names, a single shard included, to the tensors of the one file', () => {
-		const weights = buildSafetensors(buildFixtureEntries('BF16'))
+		const weights = buildFixtureSafetensors(buildFixtureEntries('BF16'))
 		const whole = readCheckpoint(weights)
 		for (const names of [
 			buildShardNames(2),
@@ -3437,8 +3439,8 @@ describe('helpers checkpoint readers', () => {
 		const first = entries.slice(0, 6)
 		const second = entries.slice(6)
 		const shards = new Map([
-			['a.safetensors', buildSafetensors(first)],
-			['b.safetensors', buildSafetensors(second)],
+			['a.safetensors', buildFixtureSafetensors(first)],
+			['b.safetensors', buildFixtureSafetensors(second)],
 		])
 		const mapping = [
 			...first.map((entry) => [entry.name, 'a.safetensors'] as const),
@@ -3451,14 +3453,14 @@ describe('helpers checkpoint readers', () => {
 			[
 				'an index naming a shard the call lacks',
 				buildShardIndex(mapping),
-				new Map([['a.safetensors', buildSafetensors(first)]]),
+				new Map([['a.safetensors', buildFixtureSafetensors(first)]]),
 				'ARGUMENT',
 				{ shard: 'b.safetensors' },
 			],
 			[
 				'a supplied shard the index names for no tensor',
 				buildShardIndex(mapping),
-				new Map([...shards, ['c.safetensors', buildSafetensors([])]]),
+				new Map([...shards, ['c.safetensors', buildFixtureSafetensors([])]]),
 				'ARGUMENT',
 				{ shard: 'c.safetensors' },
 			],
@@ -3466,8 +3468,8 @@ describe('helpers checkpoint readers', () => {
 				'a tensor stored in two shards',
 				buildShardIndex(mapping),
 				new Map([
-					['a.safetensors', buildSafetensors(first)],
-					['b.safetensors', buildSafetensors([...second, ...entries.slice(0, 1)])],
+					['a.safetensors', buildFixtureSafetensors(first)],
+					['b.safetensors', buildFixtureSafetensors([...second, ...entries.slice(0, 1)])],
 				]),
 				'FORMAT',
 				{ name: embedding, shards: ['a.safetensors', 'b.safetensors'] },
@@ -3528,7 +3530,7 @@ describe('helpers checkpoint readers', () => {
 
 	it('drops only the names a pattern matches, whatever the pattern flags', () => {
 		const tensors = readCheckpoint(
-			buildSafetensors([
+			buildFixtureSafetensors([
 				...buildFixtureEntries('F32'),
 				FIXTURE_INV_FREQ,
 				{ ...FIXTURE_INV_FREQ, name: 'model.rotary_emb.inv_freq' },
@@ -3627,7 +3629,7 @@ describe('helpers checkpoint interop', () => {
 		for (const format of formats) {
 			for (const tied of [true, false]) {
 				const config = buildConfigJSON({ tie_word_embeddings: tied })
-				const weights = buildSafetensors([
+				const weights = buildFixtureSafetensors([
 					...buildFixtureEntries(format),
 					...(tied ? [] : [buildFixtureOutput(format)]),
 				])
@@ -3651,7 +3653,7 @@ describe('helpers checkpoint interop', () => {
 		const config = buildConfigJSON({ tie_word_embeddings: false })
 		const twin = new MemorySource(
 			importBase(
-				buildSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
+				buildFixtureSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
 				tokenizer,
 				config,
 			),
@@ -3659,7 +3661,7 @@ describe('helpers checkpoint interop', () => {
 		const reference = await readGGUF(twin)
 		for (const format of formats) {
 			const { index, shards } = buildShards(
-				buildSafetensors([...buildFixtureEntries(format), buildFixtureOutput(format)]),
+				buildFixtureSafetensors([...buildFixtureEntries(format), buildFixtureOutput(format)]),
 				buildShardNames(3),
 			)
 			const source = new MemorySource(importShards(index, shards, tokenizer, config))
@@ -3686,8 +3688,8 @@ describe('helpers checkpoint interop', () => {
 		const config = buildConfigJSON()
 		for (const format of formats) {
 			const entries = buildFixtureEntries(format)
-			const base = importBase(buildSafetensors(entries), tokenizer, config)
-			const stored = buildSafetensors([
+			const base = importBase(buildFixtureSafetensors(entries), tokenizer, config)
+			const stored = buildFixtureSafetensors([
 				FIXTURE_INV_FREQ,
 				...entries,
 				{ ...FIXTURE_INV_FREQ, name: 'model.rotary_emb.inv_freq' },
@@ -3708,7 +3710,7 @@ describe('helpers checkpoint interop', () => {
 			'rotary_emb.inv_freq',
 			'model.rotary.inv_freq',
 		]) {
-			const weights = buildSafetensors([...entries, { ...FIXTURE_INV_FREQ, name }])
+			const weights = buildFixtureSafetensors([...entries, { ...FIXTURE_INV_FREQ, name }])
 			const { index, shards } = buildShards(weights, buildShardNames(2))
 			const refusal = {
 				code: 'FORMAT',
@@ -3728,7 +3730,7 @@ describe('helpers checkpoint interop', () => {
 		const config = buildConfigJSON({ tie_word_embeddings: true })
 		const entries = buildFixtureEntries('BF16')
 		const embedding = requireValue(entries[0], 'the fixture holds the embedding')
-		const base = importBase(buildSafetensors(entries), tokenizer, config)
+		const base = importBase(buildFixtureSafetensors(entries), tokenizer, config)
 		for (const copy of [
 			{ ...embedding, name: 'lm_head.weight' },
 			{
@@ -3738,12 +3740,12 @@ describe('helpers checkpoint interop', () => {
 				bytes: encodeFixtureValues(buildFixtureValues(0, 264 * 8), 'F32'),
 			},
 		]) {
-			const weights = buildSafetensors([...entries, copy])
+			const weights = buildFixtureSafetensors([...entries, copy])
 			expect(importBase(weights, tokenizer, config)).toStrictEqual(base)
 			const { index, shards } = buildShards(weights, buildShardNames(2))
 			expect(importShards(index, shards, tokenizer, config)).toStrictEqual(base)
 		}
-		const differing = buildSafetensors([...entries, buildFixtureOutput('BF16')])
+		const differing = buildFixtureSafetensors([...entries, buildFixtureOutput('BF16')])
 		expect(captureError(() => importBase(differing, tokenizer, config))).toMatchObject({
 			code: 'FORMAT',
 			context: { name: 'lm_head.weight' },
@@ -3752,7 +3754,7 @@ describe('helpers checkpoint interop', () => {
 	})
 
 	it('refuses an untied configuration without lm_head.weight, and a tie_word_embeddings that is no boolean', () => {
-		const weights = buildSafetensors(buildFixtureEntries('BF16'))
+		const weights = buildFixtureSafetensors(buildFixtureEntries('BF16'))
 		expect(
 			captureError(() =>
 				importBase(weights, tokenizer, buildConfigJSON({ tie_word_embeddings: false })),
@@ -3770,7 +3772,7 @@ describe('helpers checkpoint interop', () => {
 	})
 
 	it('refuses tensors that share a name or whose bytes disagree with their extents', () => {
-		const tensors = readCheckpoint(buildSafetensors(buildFixtureEntries('F32')))
+		const tensors = readCheckpoint(buildFixtureSafetensors(buildFixtureEntries('F32')))
 		const config = buildConfigJSON()
 		const first = requireValue(tensors[0], 'the fixture holds the embedding')
 		const duplicated = captureError(() => importTensors([...tensors, first], tokenizer, config))
@@ -3785,7 +3787,7 @@ describe('helpers checkpoint interop', () => {
 			),
 		).toMatchObject({ code: 'FORMAT', context: { name: first.name } })
 		expect(importTensors(tensors, tokenizer, config)).toStrictEqual(
-			importBase(buildSafetensors(buildFixtureEntries('F32')), tokenizer, config),
+			importBase(buildFixtureSafetensors(buildFixtureEntries('F32')), tokenizer, config),
 		)
 	})
 })
@@ -11264,16 +11266,16 @@ describe('readAdapter', () => {
 		const nanDown = Array.from(pair.down)
 		nanDown[0] = Number.NaN
 		const badFiles = [
-			buildAdapterGGUF({ role: 'model', tensors: [validA, validB] }),
-			buildAdapterGGUF({ role: null, tensors: [validA, validB] }),
-			buildAdapterGGUF({ format: 'ia3', tensors: [validA, validB] }),
-			buildAdapterGGUF({ family: 'gemma', tensors: [validA, validB] }),
-			buildAdapterGGUF({ alpha: 0, tensors: [validA, validB] }),
-			buildAdapterGGUF({ alpha: Number.NaN, tensors: [validA, validB] }),
-			buildAdapterGGUF({ base: 'not-a-digest', tensors: [validA, validB] }),
-			buildAdapterGGUF({ tensors: [] }),
-			buildAdapterGGUF({ tensors: [validA] }),
-			buildAdapterGGUF({
+			buildFixtureAdapterGGUF({ role: 'model', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ role: null, tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ format: 'ia3', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ family: 'gemma', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ alpha: 0, tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ alpha: Number.NaN, tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ base: 'not-a-digest', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({ tensors: [] }),
+			buildFixtureAdapterGGUF({ tensors: [validA] }),
+			buildFixtureAdapterGGUF({
 				tensors: [
 					validA,
 					{
@@ -11283,7 +11285,7 @@ describe('readAdapter', () => {
 					},
 				],
 			}),
-			buildAdapterGGUF({
+			buildFixtureAdapterGGUF({
 				tensors: [
 					{
 						name: validA.name,
@@ -11293,10 +11295,10 @@ describe('readAdapter', () => {
 					validB,
 				],
 			}),
-			buildAdapterGGUF({
+			buildFixtureAdapterGGUF({
 				tensors: [{ ...validA, name: 'blk.0.token_embd.weight.lora_a' }, validB],
 			}),
-			buildAdapterGGUF({
+			buildFixtureAdapterGGUF({
 				tensors: [
 					{
 						name: validA.name,
@@ -11307,7 +11309,7 @@ describe('readAdapter', () => {
 					validB,
 				],
 			}),
-			buildAdapterGGUF({
+			buildFixtureAdapterGGUF({
 				tensors: [{ ...validA, values: nanDown }, validB],
 			}),
 		]

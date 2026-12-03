@@ -34,7 +34,7 @@ import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildSectionEntry,
-	buildSectionGGUF,
+	buildFixtureSectionGGUF,
 	buildTinyAdapterGGUF,
 	computeStepScoreReference,
 	buildTinyDrafterFile,
@@ -51,7 +51,7 @@ import {
 	buildFixtureEntries,
 	buildFixtureOutput,
 	buildGenerationOptions,
-	buildSafetensors,
+	buildFixtureSafetensors,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTinyHybridBase,
@@ -94,12 +94,12 @@ const STATES: ReadonlyArray<readonly number[]> = [
 ]
 // The importer fixture's 8-wide, 1-block decoder, with its output projection tied and untied.
 const TIED = importBase(
-	buildSafetensors(buildFixtureEntries('F32')),
+	buildFixtureSafetensors(buildFixtureEntries('F32')),
 	buildTokenizerJSON(),
 	buildConfigJSON({ tie_word_embeddings: true }),
 )
 const UNTIED = importBase(
-	buildSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
+	buildFixtureSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
 	buildTokenizerJSON(),
 	buildConfigJSON({ tie_word_embeddings: false }),
 )
@@ -2479,7 +2479,7 @@ describe('Backbone', () => {
 			onTestFinished(() => backbone.destroy())
 			const tokens = [1, 2, 3, 4]
 			const unpatched = await backbone.predict(tokens)
-			const patchBytes = buildSectionGGUF({
+			const patchBytes = buildFixtureSectionGGUF({
 				family: backbone.architecture.family,
 				base: backbone.digest,
 				entries: [

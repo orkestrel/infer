@@ -1,6 +1,6 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
-	buildAdapterGGUF,
+	buildFixtureAdapterGGUF,
 	buildAdapterPair,
 	buildTinyAdapterGGUF,
 	computeAdapterReference,
@@ -62,7 +62,7 @@ import {
 	buildFixtureValues,
 	buildHandGGUF,
 	buildLlamaSources,
-	buildSafetensors,
+	buildFixtureSafetensors,
 	buildSafetensorsHeader,
 	buildShardIndex,
 	buildShardNames,
@@ -640,7 +640,7 @@ describe('setup model fixtures', () => {
 	})
 
 	it('builds a safetensors file whose header length prefix matches its JSON', () => {
-		const bytes = buildSafetensors([
+		const bytes = buildFixtureSafetensors([
 			{ name: 'a', dtype: 'F32', shape: [1], bytes: Uint8Array.of(1, 2, 3, 4) },
 		])
 		const length = Number(new DataView(bytes.buffer).getBigUint64(0, true))
@@ -712,7 +712,7 @@ describe('setup model fixtures', () => {
 
 	it('splits a file into shards at tensor boundaries, each padded to 8 bytes, with an index of every tensor', () => {
 		const entries = buildFixtureEntries('BF16')
-		const weights = buildSafetensors(entries)
+		const weights = buildFixtureSafetensors(entries)
 		for (const count of [1, 2, 3]) {
 			const { index, shards } = buildShards(weights, buildShardNames(count))
 			expect([...shards.keys()]).toStrictEqual(buildShardNames(count))
@@ -2793,7 +2793,7 @@ describe('buildAdapterPair', () => {
 		expect(pair.columns).toBe(TINY_ARCHITECTURE.dimension)
 		expect(pair.down.length).toBe(pair.rank * pair.columns)
 		expect(pair.up.length).toBe(pair.rows * pair.rank)
-		const raw = buildAdapterGGUF({
+		const raw = buildFixtureAdapterGGUF({
 			family: 'llama',
 			alpha: 4,
 			tensors: [

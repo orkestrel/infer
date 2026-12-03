@@ -14,7 +14,7 @@ import {
 import { describe, expect, it } from 'vitest'
 import {
 	buildSectionEntry,
-	buildSectionGGUF,
+	buildFixtureSectionGGUF,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
@@ -66,7 +66,7 @@ describe('Section', () => {
 		const norm = buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'output_norm')
 		const down = buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'ffn_down', 0)
 		for (const format of ['F32', 'BF16', 'Q8_0'] as const) {
-			const bytes = buildSectionGGUF({
+			const bytes = buildFixtureSectionGGUF({
 				family: 'qwen35',
 				base: BASE,
 				format,
