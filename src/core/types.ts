@@ -2555,10 +2555,11 @@ export interface BackboneInterface {
 	 * so the drafter reads the target's state at every position. Each step after the prompt checks the
 	 * drawn token and the drafter's proposals in one `verify`, draws at each position in turn (keeping
 	 * each proposal while it equals the sampler's draw so the generation yields the exact tokens a
-	 * generation without the drafter yields at `temperature` `0` or when `drafter.draft` is absent, and
-	 * matching exact target marginal distributions through Doeblin–Thorisson maximal coupling when
-	 * `drafter.draft` runs at positive `temperature`), and the next `verify` returns the delta blocks
-	 * to the rows it keeps. A step proposes at most
+	 * generation without the drafter yields when uncoupled — `options.sampler` absent, `temperature`
+	 * undefined or `0`, coupling sampler methods absent, or `drafter.draft` absent — and matching
+	 * exact target marginal distributions through Doeblin–Thorisson maximal coupling when
+	 * `drafter.draft` runs with a coupling sampler at positive `temperature`), and the next `verify`
+	 * returns the delta blocks to the rows it keeps. A step proposes at most
 	 * `drafter.count` tokens, one fewer than the tokens the cap and `limit` still admit, and none
 	 * where the drafter's own rows would pass `limit`, as llama.cpp's server caps a draft. The
 	 * result's `drafter` counts the proposals and the kept ones. The drafter is off while the prompt
@@ -4124,7 +4125,11 @@ export type GenerationReason = 'end' | 'limit' | 'context'
  * logits, with no randomness. `limit` is the most tokens the generation draws, a positive integer.
  * Default: no cap, so the generation runs until an end-of-generation token or the backbone's `limit`.
  * `drafter` proposes the tokens after each drawn one, which the backbone checks in one forward; it
- * changes no token the generation yields. A drafter whose `base` is not the backbone's `digest`
+ * changes no token the generation yields when running uncoupled (`sampler` absent,
+ * `sampler.temperature` undefined or `0`, coupling sampler methods absent, or `drafter.draft`
+ * absent), and preserves exact target marginal distributions through Doeblin–Thorisson maximal
+ * coupling when `drafter.draft` couples with a coupling sampler at positive `temperature`. A
+ * drafter whose `base` is not the backbone's `digest`
  * refuses with the `BINDING` code on the first `next()`. Default: none, so each step forwards one
  * token. `slot` keys the conversation the generation continues: on a backbone that keeps several
  * cache slots, each step runs on that key's slot, so the conversation's next turn forwards only what
