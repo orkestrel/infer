@@ -6,6 +6,7 @@ import {
 	computeMemoryLayout,
 	copyDeltaState,
 	createSerialExecutor,
+	DELTA_WY_CHUNK,
 	DeltaMixer,
 	readGGUFHeader,
 	restoreDeltaState,
@@ -345,23 +346,23 @@ describe('DeltaMixer', () => {
 		expect(computeRelativeError(replayedState, mergedState)).toBeLessThan(1e-5)
 	})
 
-	it('matches strict sequential mixing within 1e-4 relative error when mixing multiple tokens in non-strict mode from zero and non-zero initial state', async () => {
-		const strictOptions = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+	it('matches strict sequential mixing within 1e-4 relative error when mixing single-chunk and multi-chunk spans in non-strict mode from zero and non-zero initial state', async () => {
+		const limit = 160
+		const strictOptions = await createBackboneOptions(HYBRID, limit)
 		onTestFinished(() => strictOptions.executor.destroy())
-		const fastBase = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const fastBase = await createBackboneOptions(HYBRID, limit)
 		await fastBase.executor.destroy()
 		const fastContext = { ...fastBase.context, strict: false }
 		const fastExecutor = createSerialExecutor()
 		await fastExecutor.start(fastContext)
 		onTestFinished(() => fastExecutor.destroy())
 
-		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, limit)
 		const cache = layout.blocks[1]
 		if (cache?.mixer !== 'delta') throw new Error('block 1 is a delta block')
 		const { values, head } = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
 		const stateSize = cache.matrix + values * head * head - cache.window
 		const dim = TINY_HYBRID_ARCHITECTURE.dimension
-		const count = 6
 
 		const strictMixer = new DeltaMixer(strictOptions)
 		const fastMixer = new DeltaMixer({
@@ -370,66 +371,69 @@ describe('DeltaMixer', () => {
 			executor: fastExecutor,
 		})
 
-		const residualZero = Float32Array.from(
-			{ length: count * dim },
-			(_, idx) => 0.35 * Math.sin(idx * 0.29 + 0.5),
-		)
-		strictMixer.clear(1)
-		fastMixer.clear(1)
-		new Float32Array(strictOptions.context.memory.buffer).set(
-			residualZero,
-			layout.activations + layout.residual,
-		)
-		new Float32Array(fastContext.memory.buffer).set(
-			residualZero,
-			layout.activations + layout.residual,
-		)
-		strictMixer.mix(1, count, 0)
-		fastMixer.mix(1, count, 0)
-		const strictZeroOut = readRegion(
-			strictOptions.context.memory,
-			layout.activations + layout.normed,
-			count * dim,
-		)
-		const fastZeroOut = readRegion(
-			fastContext.memory,
-			layout.activations + layout.normed,
-			count * dim,
-		)
-		const strictZeroState = readRegion(strictOptions.context.memory, cache.window, stateSize)
-		const fastZeroState = readRegion(fastContext.memory, cache.window, stateSize)
-		expect(computeRelativeError(fastZeroOut, strictZeroOut)).toBeLessThan(1e-4)
-		expect(computeRelativeError(fastZeroState, strictZeroState)).toBeLessThan(1e-4)
+		expect(Math.ceil(75 / DELTA_WY_CHUNK)).toBe(2)
+		for (const count of [6, 75]) {
+			const residualZero = Float32Array.from(
+				{ length: count * dim },
+				(_, index) => 0.35 * Math.sin(index * 0.29 + 0.5),
+			)
+			strictMixer.clear(1)
+			fastMixer.clear(1)
+			new Float32Array(strictOptions.context.memory.buffer).set(
+				residualZero,
+				layout.activations + layout.residual,
+			)
+			new Float32Array(fastContext.memory.buffer).set(
+				residualZero,
+				layout.activations + layout.residual,
+			)
+			strictMixer.mix(1, count, 0)
+			fastMixer.mix(1, count, 0)
+			const strictZeroOut = readRegion(
+				strictOptions.context.memory,
+				layout.activations + layout.normed,
+				count * dim,
+			)
+			const fastZeroOut = readRegion(
+				fastContext.memory,
+				layout.activations + layout.normed,
+				count * dim,
+			)
+			const strictZeroState = readRegion(strictOptions.context.memory, cache.window, stateSize)
+			const fastZeroState = readRegion(fastContext.memory, cache.window, stateSize)
+			expect(computeRelativeError(fastZeroOut, strictZeroOut)).toBeLessThan(1e-4)
+			expect(computeRelativeError(fastZeroState, strictZeroState)).toBeLessThan(1e-4)
 
-		// Non-zero initial state: both mixers already hold populated window and state matrices.
-		const residualCarry = Float32Array.from(
-			{ length: count * dim },
-			(_, idx) => 0.35 * Math.cos(idx * 0.23 - 0.4),
-		)
-		expect(strictZeroState.some((value) => value !== 0)).toBe(true)
-		new Float32Array(strictOptions.context.memory.buffer).set(
-			residualCarry,
-			layout.activations + layout.residual,
-		)
-		new Float32Array(fastContext.memory.buffer).set(
-			residualCarry,
-			layout.activations + layout.residual,
-		)
-		strictMixer.mix(1, count, count)
-		fastMixer.mix(1, count, count)
-		const strictCarryOut = readRegion(
-			strictOptions.context.memory,
-			layout.activations + layout.normed,
-			count * dim,
-		)
-		const fastCarryOut = readRegion(
-			fastContext.memory,
-			layout.activations + layout.normed,
-			count * dim,
-		)
-		const strictCarryState = readRegion(strictOptions.context.memory, cache.window, stateSize)
-		const fastCarryState = readRegion(fastContext.memory, cache.window, stateSize)
-		expect(computeRelativeError(fastCarryOut, strictCarryOut)).toBeLessThan(1e-4)
-		expect(computeRelativeError(fastCarryState, strictCarryState)).toBeLessThan(1e-4)
+			// Non-zero initial state: both mixers already hold populated window and state matrices.
+			const residualCarry = Float32Array.from(
+				{ length: count * dim },
+				(_, index) => 0.35 * Math.cos(index * 0.23 - 0.4),
+			)
+			expect(strictZeroState.some((value) => value !== 0)).toBe(true)
+			new Float32Array(strictOptions.context.memory.buffer).set(
+				residualCarry,
+				layout.activations + layout.residual,
+			)
+			new Float32Array(fastContext.memory.buffer).set(
+				residualCarry,
+				layout.activations + layout.residual,
+			)
+			strictMixer.mix(1, count, count)
+			fastMixer.mix(1, count, count)
+			const strictCarryOut = readRegion(
+				strictOptions.context.memory,
+				layout.activations + layout.normed,
+				count * dim,
+			)
+			const fastCarryOut = readRegion(
+				fastContext.memory,
+				layout.activations + layout.normed,
+				count * dim,
+			)
+			const strictCarryState = readRegion(strictOptions.context.memory, cache.window, stateSize)
+			const fastCarryState = readRegion(fastContext.memory, cache.window, stateSize)
+			expect(computeRelativeError(fastCarryOut, strictCarryOut)).toBeLessThan(1e-4)
+			expect(computeRelativeError(fastCarryState, strictCarryState)).toBeLessThan(1e-4)
+		}
 	})
 })

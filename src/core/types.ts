@@ -6474,8 +6474,8 @@ export interface DeltaWYScratch {
 		readonly cumulative: Float64Array
 		/** Holds boundary decay `a_t = exp(Lambda_t)`. */
 		readonly boundary: Float64Array
-		/** Holds chunk-end decay `e_s = exp(Lambda_{M-1} - Lambda_s)`. */
-		readonly ending: Float64Array
+		/** Holds chunk-final decay `e_s = exp(Lambda_{M-1} - Lambda_s)`. */
+		readonly final: Float64Array
 		/** Holds packed write strength `beta_t` for the active head. */
 		readonly beta: Float64Array
 	}

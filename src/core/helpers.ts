@@ -26778,9 +26778,12 @@ export function backwardDeltaDecay(
  * Allocates reusable double-precision and single-head scratch buffers for Difference-Form Compact
  * WY gated delta rule forward (`forwardDeltaWY`) and backward (`backwardDeltaWY`) passes.
  *
+ * @remarks
+ * Thrown when `head`, `chunk`, or `keys` is not a positive safe integer (code `ARGUMENT`).
+ *
  * @param head - The value head dimension (`D`)
- * @param chunk - Maximum chunk length in tokens (defaults to `DELTA_WY_CHUNK = 64`)
- * @param keys - Number of grouped key/query heads `G_k` (defaults to `1`)
+ * @param chunk - Maximum chunk length in tokens. Default: `DELTA_WY_CHUNK`
+ * @param keys - Number of grouped key/query heads `G_k`. Default: `1`
  * @returns A zero-initialized `DeltaWYScratch` buffer set
  *
  * @example
@@ -26816,7 +26819,7 @@ export function createDeltaWYScratch(
 		scalars: {
 			cumulative: new Float64Array(chunk),
 			boundary: new Float64Array(chunk),
-			ending: new Float64Array(chunk),
+			final: new Float64Array(chunk),
 			beta: new Float64Array(chunk),
 		},
 		matrices: {
@@ -26859,7 +26862,9 @@ export function createDeltaWYScratch(
  * `exponentiate(Lambda_t - Lambda_s)` when `strict` is `true`, keeping `0 < A_{t,s} <= 1`) — never
  * quotient decay `exp(Lambda_t) / exp(Lambda_s)` — together with exact forward substitution for
  * `T = (I + L)^{-1}`. Optional offset and stride parameters allow zero-copy calls directly over
- * interleaved activation slabs in `DeltaMixer` and `stepDeltaSpan`.
+ * interleaved activation slabs in `DeltaMixer` and `stepDeltaSpan`. Thrown when head geometry is
+ * invalid, `values` is not divisible by `keys`, or `count` or `head` exceeds `scratch` capacity
+ * (code `ARGUMENT`).
  *
  * @param q - Unit-normalized queries (`Float32Array`)
  * @param k - Unit-normalized keys (`Float32Array`)
@@ -26887,7 +26892,7 @@ export function createDeltaWYScratch(
  * @param stateOffset - Element offset of head `0` in `state`
  * @param outOffset - Element offset of token `0` in `out`
  * @param outStride - Element stride between tokens in `out`
- * @param strict - When `true`, evaluates exponentials through `exponentiate`; when `false`, uses `Math.exp` (defaults to `false`)
+ * @param strict - If `true`, evaluates exponentials through `exponentiate`; if `false`, uses `Math.exp`. Default: `false`
  *
  * @example
  * ```ts
@@ -26951,7 +26956,7 @@ export function forwardDeltaWY(
 		)
 	}
 	const {
-		scalars: { cumulative: lam, boundary: expLam, ending: eVec, beta: betaLocal },
+		scalars: { cumulative: lam, boundary: expLam, final: eVec, beta: betaLocal },
 		matrices: { lower, inverse: invT, attention: attn },
 		panels: {
 			queries: qLocal,
@@ -27094,6 +27099,10 @@ export function forwardDeltaWY(
  * delta rule recurrence with non-zero initial state `state` (`S_{-1}`), non-zero end-state gradient
  * `dState` (`dS_end`, mutated in place to `dS_{-1}`), query scale `scale`, and grouped value heads.
  *
+ * @remarks
+ * Thrown when head geometry is invalid, `values` is not divisible by `keys`, or `count`, `keys`,
+ * or `head` exceeds `scratch` capacity (code `ARGUMENT`).
+ *
  * @param q - Unit-normalized queries `[count, keys, head]`
  * @param k - Unit-normalized keys `[count, keys, head]`
  * @param v - Value vectors `[count, values, head]`
@@ -27113,7 +27122,7 @@ export function forwardDeltaWY(
  * @param head - Dimension `D` of each head
  * @param scale - Query readout multiplier `1 / Math.sqrt(head)`
  * @param scratch - Reusable `DeltaWYScratch` buffer set sized for at least `(chunk, keys, head)`
- * @param strict - When `true`, evaluates exponentials through `exponentiate`; when `false`, uses `Math.exp` (defaults to `false`)
+ * @param strict - If `true`, evaluates exponentials through `exponentiate`; if `false`, uses `Math.exp`. Default: `false`
  *
  * @example
  * ```ts
@@ -27181,7 +27190,7 @@ export function backwardDeltaWY(
 		)
 	}
 	const {
-		scalars: { cumulative: lam, boundary: expLam, ending: eVec, beta: betaLocal },
+		scalars: { cumulative: lam, boundary: expLam, final: eVec, beta: betaLocal },
 		matrices: { gram: kk, lower, inverse: invT, attention: attn },
 		panels: {
 			queries: qLocal,
@@ -27503,7 +27512,7 @@ export function backwardDeltaWY(
  * @param dFactor - Optional gradient accumulator for `ssm_a` `[values]`
  * @param count - Number of token rows
  * @param values - Number of value heads
- * @param strict - If `true`, computes `sigmoid` with `exponentiate`; otherwise with `Math.exp`
+ * @param strict - If `true`, computes `sigmoid` with `exponentiate`; if `false`, uses `Math.exp`
  *
  * @example
  * ```ts

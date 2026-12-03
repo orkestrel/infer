@@ -6,6 +6,7 @@
 // Run solo from infer's root (or worktree root):
 //   node --experimental-strip-types studies/generators/benchmarkWY.ts
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isRecord, parseJSON } from '@orkestrel/contract'
 import {
 	createReadStream,
 	existsSync,
@@ -26,18 +27,15 @@ const STEP_RANK = 8
 const STEP_TIMED = 3
 const WY_RATIO_GATE = 0.372
 const LOSS_TOLERANCE = 1e-4
-const DELTA_VALUES = 16
-const DELTA_HEAD = 128
-const DELTA_CHUNK = 64
 
 const TARGET = resolve('tmp', 'units', 's8a-wy-benchmark.json')
-const BROWSER_ARGUMENTS: readonly string[] = [
+const BROWSER_ARGUMENTS: readonly string[] = Object.freeze([
 	'--force_high_performance_gpu',
 	'--enable-unsafe-webgpu',
 	'--enable-features=WebGPU',
 	'--enable-dawn-features=allow_unsafe_apis',
-]
-const WY_ENTRIES: readonly string[] = [
+])
+const WY_ENTRIES: readonly string[] = Object.freeze([
 	'wyLam',
 	'wyGram',
 	'wySolve',
@@ -53,12 +51,12 @@ const WY_ENTRIES: readonly string[] = [
 	'wyBwdLogSuffix',
 	'wyBwdStateUpdate',
 	'reduceGrouped',
-]
-const MIME: Readonly<Record<string, string>> = {
+])
+const MIME: Readonly<Record<string, string>> = Object.freeze({
 	'.js': 'text/javascript',
 	'.json': 'application/json',
 	'.html': 'text/html',
-}
+})
 
 interface BaselineStep {
 	readonly fullStepMedianMs: number
@@ -76,8 +74,15 @@ interface StepSample {
 	readonly loss: number
 }
 
+interface DeltaShape {
+	readonly values: number
+	readonly head: number
+	readonly chunk: number
+}
+
 interface StepReport {
 	readonly adapter: Readonly<Record<string, string>>
+	readonly delta: DeltaShape
 	readonly deviceErrors: readonly string[]
 	readonly steps: readonly StepSample[]
 }
@@ -223,7 +228,12 @@ const STEP_SOURCE = `(async (args) => {
 				}
 				steps.push({ wallMs, passCount, invalidPasses, gpuTotalMs: totalNs / 1e6, byEntryMs, loss: reading.loss })
 			}
-			return { adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description }, deviceErrors: state.errors, steps }
+			return {
+				adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description },
+				delta: { values: architecture.delta ? architecture.delta.values : 0, head: architecture.delta ? architecture.delta.head : 0, chunk: core.DELTA_WY_CHUNK },
+				deviceErrors: state.errors,
+				steps,
+			}
 		} finally {
 			await backward.destroy()
 		}
@@ -232,12 +242,8 @@ const STEP_SOURCE = `(async (args) => {
 	}
 })`
 
-function isRecord(value: unknown): value is object {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isNumbers(value: unknown): value is number[] {
-	return Array.isArray(value) && value.every((item) => typeof item === 'number')
+	return Array.isArray(value) && value.every((entry) => typeof entry === 'number')
 }
 
 function round(value: number): number {
@@ -267,7 +273,7 @@ function readNumberField(record: object, key: string): number {
 }
 
 function readBaseline(path: string): BaselineStep {
-	const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+	const parsed = parseJSON(readFileSync(path, 'utf8'))
 	if (!isRecord(parsed)) throw new Error(`Baseline file ${path} is not a JSON object`)
 	const step: unknown = Reflect.get(parsed, 'graphicsBackwardStep')
 	if (!isRecord(step)) throw new Error(`Baseline file ${path} lacks graphicsBackwardStep`)
@@ -310,6 +316,16 @@ function readStepSample(value: unknown): StepSample {
 	}
 }
 
+function readDeltaShape(record: object): DeltaShape {
+	const value: unknown = Reflect.get(record, 'delta')
+	if (!isRecord(value)) throw new Error('WebGPU page returned no delta shape record')
+	return {
+		values: readNumberField(value, 'values'),
+		head: readNumberField(value, 'head'),
+		chunk: readNumberField(value, 'chunk'),
+	}
+}
+
 function readStepReport(value: unknown): StepReport {
 	if (!isRecord(value)) throw new Error('step page returned a non-record result')
 	const failure: unknown = Reflect.get(value, 'error')
@@ -319,18 +335,17 @@ function readStepReport(value: unknown): StepReport {
 	if (!Array.isArray(steps)) throw new Error('step page returned no steps')
 	return {
 		adapter: readAdapter(value),
+		delta: readDeltaShape(value),
 		deviceErrors: Array.isArray(errors) ? errors.map(String) : [],
 		steps: steps.map(readStepSample),
 	}
 }
 
-function resolveImportMap(): Readonly<Record<string, string>> {
+function buildImportMap(): Readonly<Record<string, string>> {
 	const root = resolve('node_modules', '@orkestrel')
 	const entries = readdirSync(root).flatMap((name): Array<[string, string]> => {
 		try {
-			const manifest: unknown = JSON.parse(
-				readFileSync(resolve(root, name, 'package.json'), 'utf8'),
-			)
+			const manifest = parseJSON(readFileSync(resolve(root, name, 'package.json'), 'utf8'))
 			const exported: unknown = isRecord(manifest) ? Reflect.get(manifest, 'exports') : undefined
 			const entry: unknown = isRecord(exported) ? Reflect.get(exported, '.') : undefined
 			const imported: unknown = isRecord(entry) ? Reflect.get(entry, 'import') : undefined
@@ -398,8 +413,8 @@ function serveStep(
 	createReadStream(file).pipe(response)
 }
 
-async function runStepBenchmark(modelPath: string): Promise<StepReport> {
-	const map = JSON.stringify({ imports: resolveImportMap() })
+async function executeStepBenchmark(modelPath: string): Promise<StepReport> {
+	const map = JSON.stringify({ imports: buildImportMap() })
 	const page = `<html><head><script type="importmap">${map}</script></head><body></body></html>`
 	const server = createServer((request, response) => serveStep(request, response, page, modelPath))
 	await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
@@ -423,9 +438,11 @@ async function runStepBenchmark(modelPath: string): Promise<StepReport> {
 		const tokens = Array.from({ length: STEP_SPAN }, (_, index) => 1000 + ((index * 37) % 5000))
 		await tab.addScriptTag({ content: `globalThis.profileStep = ${STEP_SOURCE}` })
 		const result: unknown = await tab.evaluate(
-			(payload) => {
-				const run: unknown = Reflect.get(globalThis, 'profileStep')
-				return typeof run === 'function' ? Reflect.apply(run, undefined, [payload]) : undefined
+			(input) => {
+				const execute: unknown = Reflect.get(globalThis, 'profileStep')
+				return typeof execute === 'function'
+					? Reflect.apply(execute, undefined, [input])
+					: undefined
 			},
 			{
 				url: `${base}/model.gguf`,
@@ -444,43 +461,42 @@ async function runStepBenchmark(modelPath: string): Promise<StepReport> {
 	}
 }
 
-function sumWyEntries(sample: StepSample): number {
+function sumWYEntries(sample: StepSample): number {
 	return WY_ENTRIES.reduce((total, entry) => total + (sample.byEntryMs[entry] ?? 0), 0)
 }
 
 function computeTopEntriesMean(steps: readonly StepSample[]): Readonly<Record<string, number>> {
-	const totals: Record<string, number> = {}
-	for (const sample of steps) {
-		for (const [entry, ms] of Object.entries(sample.byEntryMs)) {
-			totals[entry] = (totals[entry] ?? 0) + ms / steps.length
-		}
-	}
+	const names = Array.from(new Set(steps.flatMap((sample) => Object.keys(sample.byEntryMs))))
+	const means = names.map((entry): readonly [string, number] => [
+		entry,
+		steps.reduce((total, sample) => total + (sample.byEntryMs[entry] ?? 0), 0) / steps.length,
+	])
 	return Object.fromEntries(
-		Object.entries(totals)
+		means
 			.toSorted((a, b) => b[1] - a[1])
 			.slice(0, 15)
 			.map(([entry, ms]) => [entry, round(ms)]),
 	)
 }
 
-function computeVramSummary(): Readonly<Record<string, number>> {
-	const deltaInner = DELTA_VALUES * DELTA_HEAD
-	const deltaMatLen = DELTA_VALUES * DELTA_HEAD * DELTA_HEAD
-	const wyChunks = Math.max(1, Math.ceil(STEP_SEGMENT / DELTA_CHUNK))
-	const wyWidth = Math.min(DELTA_CHUNK, STEP_SEGMENT)
+function computeVRAMSummary(delta: DeltaShape): Readonly<Record<string, number>> {
+	const deltaInner = delta.values * delta.head
+	const deltaMatLen = delta.values * delta.head * delta.head
+	const wyChunks = Math.max(1, Math.ceil(STEP_SEGMENT / delta.chunk))
+	const wyWidth = Math.min(delta.chunk, STEP_SEGMENT)
 	const wyScratchFloats =
-		3 * DELTA_VALUES * wyWidth + 6 * DELTA_VALUES * wyWidth * wyWidth + 7 * wyWidth * deltaInner
-	const compactWyFloats = (wyChunks + 1) * deltaMatLen + wyScratchFloats
+		3 * delta.values * wyWidth + 6 * delta.values * wyWidth * wyWidth + 7 * wyWidth * deltaInner
+	const compactWYFloats = (wyChunks + 1) * deltaMatLen + wyScratchFloats
 	const sequentialFloats = (STEP_SEGMENT + 1) * deltaMatLen
 	const bytesPerMiB = 1024 * 1024
 	const sequentialAllocs43MiB = (sequentialFloats * 4) / bytesPerMiB
-	const compactWyAllocs43MiB = (compactWyFloats * 4) / bytesPerMiB
+	const compactWYAllocs43MiB = (compactWYFloats * 4) / bytesPerMiB
 	return {
 		sequentialAllocs43Floats: sequentialFloats,
-		compactWyAllocs43Floats: compactWyFloats,
+		compactWYAllocs43Floats: compactWYFloats,
 		sequentialAllocs43MiB: round(sequentialAllocs43MiB),
-		compactWyAllocs43MiB: round(compactWyAllocs43MiB),
-		savedMiB: round(sequentialAllocs43MiB - compactWyAllocs43MiB),
+		compactWYAllocs43MiB: round(compactWYAllocs43MiB),
+		savedMiB: round(sequentialAllocs43MiB - compactWYAllocs43MiB),
 	}
 }
 
@@ -508,11 +524,11 @@ async function main(): Promise<void> {
 		'u4-wy-rehearsal.json baseline',
 	)
 	const baseline = readBaseline(baselinePath)
-	const report = await runStepBenchmark(modelPath)
+	const report = await executeStepBenchmark(modelPath)
 
 	const fullStepMedianMs = computeMedian(report.steps.map((sample) => sample.wallMs))
 	const gpuTotalPassMs = computeMedian(report.steps.map((sample) => sample.gpuTotalMs))
-	const wyTotalMedianMs = computeMedian(report.steps.map(sumWyEntries))
+	const wyTotalMedianMs = computeMedian(report.steps.map(sumWYEntries))
 	const wyByEntryMedianMs = Object.fromEntries(
 		WY_ENTRIES.map((entry) => [
 			entry,
@@ -558,7 +574,7 @@ async function main(): Promise<void> {
 			gpuPassGain: round(gpuPassGain),
 			maxLossDiff,
 		},
-		vram: computeVramSummary(),
+		vram: computeVRAMSummary(report.delta),
 		gates: {
 			wyRatioLimit: WY_RATIO_GATE,
 			wyRatioGate,

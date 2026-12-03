@@ -207,7 +207,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 	it('matches KernelBackward and Tier 2 finite differences across a multi-chunk Compact WY hybrid segment spanning two chunks', async () => {
 		const f32Base = buildTinyHybridBase(13, undefined, [], 'F32')
 		const limit = 160
-		const tokens = Uint32Array.from({ length: 75 }, (_, idx) => (idx * 11 + 3) % 264)
+		const tokens = Uint32Array.from({ length: 75 }, (_, index) => (index * 11 + 3) % 264)
 		const example = { tokens, prompt: 4 }
 		const chunkCount = Math.ceil(tokens.length / DELTA_WY_CHUNK)
 		expect(chunkCount).toBe(2)

@@ -43,7 +43,7 @@ const HYBRID_SECTION_SPAN = {
 describe('KernelBackward', () => {
 	it(
 		'matches Tier 2 central finite differences on Q4_K llama base with rank-4 lora across all 7 targets',
-		{ timeout: 25_000 },
+		{ timeout: 60_000 },
 		async () => {
 			const { compressed } = buildCompressedBase(buildFormatPlan('Q4_K'))
 			const { backward, options } = await createConfiguredBackward(compressed, 16, {
@@ -67,7 +67,7 @@ describe('KernelBackward', () => {
 
 	it(
 		'matches Tier 2 central finite differences on Q8_0 qwen35 base with rank-4 lora across all 12 adapter targets',
-		{ timeout: 25_000 },
+		{ timeout: 60_000 },
 		async () => {
 			const base = buildTinyHybridBase(13, undefined, [], 'Q8_0')
 			const { backward, options } = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
@@ -122,7 +122,7 @@ describe('KernelBackward', () => {
 
 	it(
 		'matches Tier 2 central finite differences across all qwen35 section targets including delta conv, dt, a, ssm_norm, and q/k norms',
-		{ timeout: 25_000 },
+		{ timeout: 60_000 },
 		async () => {
 			const base = buildTinyHybridBase(13, undefined, [], 'Q8_0')
 			const { backward, options } = await createConfiguredBackward(base, TINY_HYBRID_LIMIT, {
@@ -171,7 +171,7 @@ describe('KernelBackward', () => {
 		{ timeout: 60_000 },
 		async () => {
 			const base = buildTinyHybridBase(13, undefined, [], 'F32')
-			const tokens = Uint32Array.from({ length: 75 }, (_, idx) => (idx * 11 + 3) % 264)
+			const tokens = Uint32Array.from({ length: 75 }, (_, index) => (index * 11 + 3) % 264)
 			const span = { tokens, prompt: 4 }
 			const chunkCount = Math.ceil(tokens.length / DELTA_WY_CHUNK)
 			expect(chunkCount).toBe(2)

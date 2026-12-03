@@ -2883,7 +2883,7 @@ export class GraphicsBackward implements BackwardInterface {
 				epsilon,
 			}),
 		)
-		// Pack q, k, v compactly for Compact WY recurrence (use wl.delta.convolution.gradient for V since channels >= inner)
+		// Pack q, k, v compactly for Compact WY recurrence (reuse wl.delta.convolution.gradient for V because channels >= inner)
 		this.#dispatchCorePass(
 			buildCopyPass(this.#limits, state, {
 				count,

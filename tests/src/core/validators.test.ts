@@ -92,7 +92,7 @@ describe('validators', () => {
 		)
 	})
 
-	it('stays total over hostile values', () => {
+	it('stays total over malformed values', () => {
 		const guards = [isAbsent, isPositiveInteger, isPositiveNumber, isIntegerList, isThreadProgram]
 		for (const value of createHostileValues()) {
 			expect(() => guards.map((guard) => guard(value))).not.toThrow()
@@ -142,7 +142,7 @@ describe('validators stochastic rounding guards', () => {
 		).toBe(false)
 	})
 
-	it('stays total over hostile values', () => {
+	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => [isCompactDither(value), isTrainSectionPlan(value)]).not.toThrow()
 		}
@@ -177,7 +177,7 @@ describe('validators sampler guards', () => {
 		).toBe(false)
 	})
 
-	it('stays total over hostile values', () => {
+	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => [isSeed, isTemperature, isTopP].map((guard) => guard(value))).not.toThrow()
 		}
@@ -230,7 +230,7 @@ describe('isStop', () => {
 		])
 	})
 
-	it('stays total over hostile values', () => {
+	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => isStop(value)).not.toThrow()
 		}

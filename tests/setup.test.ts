@@ -301,6 +301,9 @@ import {
 	BATCH_SCHEDULER_MATRIX_SPOKEN,
 	BATCH_SCHEDULER_MATRIX_STATES,
 	collectBatchSchedulerMatrixCases,
+	computeDeltaSequentialReference,
+	computeReferenceDither,
+	computeReferenceHash,
 	createBatchSchedulerFixture,
 	createRecordingBatchForward,
 	findArgmax,
@@ -2844,5 +2847,54 @@ describe('setup batch scheduler fixtures', () => {
 		expect(await runPlantedSkippedCowControl()).toBe(false)
 		const cases = await collectBatchSchedulerMatrixCases()
 		expect(cases.length).toBeGreaterThan(0)
+	})
+})
+
+describe('computeReferenceHash and computeReferenceDither', () => {
+	it('computes deterministic unsigned 32-bit Murmur3 fmix32 hashes and counter-seeded dither words', () => {
+		expect(computeReferenceHash(0)).toBe(0)
+		expect(computeReferenceHash(1)).toBe(computeReferenceHash(1 + 2 ** 32))
+		expect(computeReferenceHash(1)).not.toBe(computeReferenceHash(2))
+		const word = computeReferenceDither(7, 10, 3, 5)
+		expect(Number.isInteger(word) && word >= 0 && word < 2 ** 32).toBe(true)
+		expect(computeReferenceDither(7, 10, 3, 5)).toBe(word)
+		expect(computeReferenceDither(8, 10, 3, 5)).not.toBe(word)
+		expect(computeReferenceDither(7, 11, 3, 5)).not.toBe(word)
+	})
+})
+
+describe('computeDeltaSequentialReference', () => {
+	it('computes closed-form double-precision forward and backward gated delta rule values for a one-step head', () => {
+		const q = Float32Array.of(1, 0)
+		const k = Float32Array.of(1, 0)
+		const v = Float32Array.of(2, 4)
+		const beta = Float32Array.of(0.5)
+		const logDecay = Float32Array.of(0)
+		const initState = new Float32Array(4)
+		const dOut = Float32Array.of(1, 1)
+		const dStateEnd = new Float64Array(4)
+		const result = computeDeltaSequentialReference(
+			q,
+			k,
+			v,
+			beta,
+			logDecay,
+			initState,
+			dOut,
+			dStateEnd,
+			1,
+			1,
+			1,
+			2,
+			0.5,
+		)
+		// S_0 = 0.5 * v * k^T = [[1, 0], [2, 0]], out = 0.5 * S_0 * q = [0.5, 1.0].
+		expect(Array.from(result.out)).toStrictEqual([0.5, 1])
+		expect(Array.from(result.stateEnd)).toStrictEqual([1, 0, 2, 0])
+		expect(Array.from(result.dV)).toStrictEqual([0.25, 0.25])
+		expect(Array.from(result.dBeta)).toStrictEqual([3])
+		expect(Array.from(result.dQ)).toStrictEqual([1.5, 0])
+		expect(Array.from(result.dK)).toStrictEqual([1.5, 0])
+		expect(Array.from(result.dLog)).toStrictEqual([0])
 	})
 })

@@ -18216,8 +18216,8 @@ export function createReorderedNormalizeExecutor(): ExecutorInterface {
 	}
 }
 
-/** Runs the double-precision sequential gated delta rule forward and backward reference over one chunk. */
-export function runDeltaSequentialReference(
+/** Computes the double-precision sequential gated delta rule forward and backward reference over one chunk. */
+export function computeDeltaSequentialReference(
 	q: Float32Array,
 	k: Float32Array,
 	v: Float32Array,

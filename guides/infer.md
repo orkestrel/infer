@@ -2356,8 +2356,8 @@ Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 
 
 For delta blocks, `forwardDeltaWY`, `backwardDeltaWY`, and `backwardDeltaLogDecay` evaluate chunks
 of up to `DELTA_WY_CHUNK` (`64`) tokens in log-difference decay coordinates with exact forward
-substitution `T = (I + L)^{-1}` so gradients with respect to raw decay do not vanish when `exp(g)`
-underflows single precision:
+substitution `T = (I + L)^{-1}` so gradients with respect to raw decay do not vanish when cumulative
+chunk decay `exp(sum(g))` underflows single precision:
 
 ```ts
 import {
@@ -4647,7 +4647,7 @@ The proofs behind this guide, by subject:
 - [`tests/src/core/heads/Head.test.ts`](../tests/src/core/heads/Head.test.ts): the head readout
   against an independent reference.
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts): the GGUF reader and builder,
-  the importer, the head records, the assembler, `mixHash`/`computeDither`/`computeSectionOrdinal`/`encodeCompactTensor` stochastic LISA dithering, hostile `checkTrainPlan` handling, and the thread fault record that the shipped
+  the importer, the head records, the assembler, `mixHash`/`computeDither`/`computeSectionOrdinal`/`encodeCompactTensor` stochastic LISA dithering, malformed `checkTrainPlan` inputs, and the thread fault record that the shipped
   `THREAD_FAULT_RECORDER` writes and `checkThreadFault` reads.
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.

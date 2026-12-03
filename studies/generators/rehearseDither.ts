@@ -26,7 +26,7 @@ const ACCUMULATION_LIMIT = 0.002
 /** Holds the number of element indices the expectation claim draws. */
 const EXPECTATION_COUNT = 2 ** 16
 
-/** Holds the slack the variance claim adds above a quarter ulp squared. */
+/** Holds the slack the variance claim adds over a quarter ulp squared. */
 const VARIANCE_SLACK = 1e-12
 
 /** Holds the number of rotation steps the synthetic LISA claim runs. */
@@ -55,17 +55,17 @@ function roundBF16(values: Float32Array, dither?: CompactDither): Float32Array {
 }
 
 function computeMean(values: Float32Array): number {
-	return values.reduce((sum, item) => sum + item, 0) / values.length
+	return values.reduce((sum, value) => sum + value, 0) / values.length
 }
 
 function computeVariance(values: Float32Array, mean: number): number {
-	return values.reduce((sum, item) => sum + (item - mean) ** 2, 0) / values.length
+	return values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length
 }
 
 function computeCosine(left: Float32Array, right: Float32Array): number {
-	const dot = left.reduce((sum, item, index) => sum + item * (right[index] ?? 0), 0)
-	const leftNorm = Math.sqrt(left.reduce((sum, item) => sum + item * item, 0))
-	const rightNorm = Math.sqrt(right.reduce((sum, item) => sum + item * item, 0))
+	const dot = left.reduce((sum, value, index) => sum + value * (right[index] ?? 0), 0)
+	const leftNorm = Math.sqrt(left.reduce((sum, value) => sum + value * value, 0))
+	const rightNorm = Math.sqrt(right.reduce((sum, value) => sum + value * value, 0))
 	return leftNorm === 0 || rightNorm === 0 ? 0 : dot / (leftNorm * rightNorm)
 }
 

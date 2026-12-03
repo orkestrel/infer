@@ -658,7 +658,7 @@ import {
 	PASS_LIMITS,
 	computeReferenceDither,
 	computeReferenceHash,
-	runDeltaSequentialReference,
+	computeDeltaSequentialReference,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -12501,7 +12501,7 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 				scratch,
 			)
 
-			const ref = runDeltaSequentialReference(
+			const ref = computeDeltaSequentialReference(
 				q,
 				k,
 				v,
@@ -12545,7 +12545,7 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 		}
 	})
 
-	it('stays finite and matches Float64 sequential recurrence under stiff cumulative decay where Float32 quotient overflows', () => {
+	it('stays finite and matches Float64 sequential recurrence under stiff cumulative decay where Float32 quotient underflows to NaN', () => {
 		const chunkLen = 64
 		const keys = 1
 		const values = 1
@@ -12624,7 +12624,7 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 			scale,
 			scratch,
 		)
-		const ref = runDeltaSequentialReference(
+		const ref = computeDeltaSequentialReference(
 			q,
 			k,
 			v,
@@ -12639,15 +12639,15 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 			head,
 			scale,
 		)
-		const pairs: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>, string]> = [
-			[wyOut, ref.out, 'out'],
-			[wyState, ref.stateEnd, 'stateEnd'],
-			[wyDState, ref.dStateIn, 'dStateIn'],
-			[wyDQ, ref.dQ, 'dQ'],
-			[wyDK, ref.dK, 'dK'],
-			[wyDV, ref.dV, 'dV'],
-			[wyDBeta, ref.dBeta, 'dBeta'],
-			[wyDLog, ref.dLog, 'dLogDecay'],
+		const pairs: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>]> = [
+			[wyOut, ref.out],
+			[wyState, ref.stateEnd],
+			[wyDState, ref.dStateIn],
+			[wyDQ, ref.dQ],
+			[wyDK, ref.dK],
+			[wyDV, ref.dV],
+			[wyDBeta, ref.dBeta],
+			[wyDLog, ref.dLog],
 		]
 		for (const [actual, expected] of pairs) {
 			let maxErr = 0
@@ -12659,7 +12659,7 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 				maxErr = Math.max(maxErr, Math.abs(aVal - eVal))
 				maxRef = Math.max(maxRef, Math.abs(eVal))
 			}
-			const scaledErr = maxErr / Math.max(1, maxRef)
+			const scaledErr = maxErr / Math.max(1e-6, maxRef)
 			expect(scaledErr).toBeLessThan(1e-4)
 		}
 	})
@@ -12838,7 +12838,7 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 		expect(scratch.head).toBe(head)
 		expect(scratch.scalars.cumulative.length).toBe(scratchChunk)
 		expect(scratch.scalars.boundary.length).toBe(scratchChunk)
-		expect(scratch.scalars.ending.length).toBe(scratchChunk)
+		expect(scratch.scalars.final.length).toBe(scratchChunk)
 		expect(scratch.scalars.beta.length).toBe(scratchChunk)
 		expect(scratch.matrices.gram.length).toBe(scratchChunk * scratchChunk)
 		expect(scratch.matrices.lower.length).toBe(scratchChunk * scratchChunk)
@@ -12893,17 +12893,17 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 		const stateSize = values * head * head
 		const initStateF32 = Float32Array.from(
 			{ length: stateSize },
-			(_, idx) => 0.12 * Math.sin(idx * 0.11 + 0.3),
+			(_, index) => 0.12 * Math.sin(index * 0.11 + 0.3),
 		)
 		const dOut = Float32Array.from(
 			{ length: chunkLen * values * head },
-			(_, idx) => 0.35 * Math.cos(idx * 0.19 - 0.2),
+			(_, index) => 0.35 * Math.cos(index * 0.19 - 0.2),
 		)
 		const dStateEnd = Float64Array.from(
 			{ length: stateSize },
-			(_, idx) => 0.18 * Math.sin(idx * 0.15 - 0.1),
+			(_, index) => 0.18 * Math.sin(index * 0.15 - 0.1),
 		)
-		const ref = runDeltaSequentialReference(
+		const ref = computeDeltaSequentialReference(
 			q,
 			k,
 			v,
@@ -13055,15 +13055,15 @@ describe('forwardDeltaWY & backwardDeltaWY', () => {
 			true,
 		)
 
-		const strictVsFast: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>, string]> = [
-			[strictOut, f64Out, 'out'],
-			[strictState, paddedF64.subarray(stateOffset, stateOffset + stateSize), 'stateEnd'],
-			[strictDState, fastDState, 'dStateIn'],
-			[strictDQ, fastDQ, 'dQ'],
-			[strictDK, fastDK, 'dK'],
-			[strictDV, fastDV, 'dV'],
-			[strictDBeta, fastDBeta, 'dBeta'],
-			[strictDLog, fastDLog, 'dLogDecay'],
+		const strictVsFast: ReadonlyArray<readonly [ArrayLike<number>, ArrayLike<number>]> = [
+			[strictOut, f64Out],
+			[strictState, paddedF64.subarray(stateOffset, stateOffset + stateSize)],
+			[strictDState, fastDState],
+			[strictDQ, fastDQ],
+			[strictDK, fastDK],
+			[strictDV, fastDV],
+			[strictDBeta, fastDBeta],
+			[strictDLog, fastDLog],
 		]
 		for (const [strictArr, fastArr] of strictVsFast) {
 			let maxDiff = 0
