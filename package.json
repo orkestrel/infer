@@ -88,7 +88,7 @@
 	},
 	"dependencies": {
 		"@orkestrel/agent": "^0.0.52",
-		"@orkestrel/codec": "^0.0.15",
+		"@orkestrel/codec": "^0.0.16",
 		"@orkestrel/contract": "^0.0.28",
 		"@orkestrel/emitter": "^0.0.20",
 		"@orkestrel/indexeddb": "^0.0.22",
