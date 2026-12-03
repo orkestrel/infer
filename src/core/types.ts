@@ -2553,10 +2553,12 @@ export interface BackboneInterface {
 	 *
 	 * With `options.drafter`, the prompt's rows run through the forward's `prefill`, in one forward,
 	 * so the drafter reads the target's state at every position. Each step after the prompt checks the
-	 * drawn token and the drafter's proposals in one `verify`, draws at each position in turn, keeps
-	 * each proposal while it equals the token the sampler draws at its position, and yields the drawn
-	 * tokens, so the generation yields the tokens a generation without the drafter yields, and the
-	 * next `verify` returns the delta blocks to the rows it keeps. A step proposes at most
+	 * drawn token and the drafter's proposals in one `verify`, draws at each position in turn (keeping
+	 * each proposal while it equals the sampler's draw so the generation yields the exact tokens a
+	 * generation without the drafter yields at `temperature` `0` or when `drafter.draft` is absent, and
+	 * matching exact target marginal distributions through Doeblin–Thorisson maximal coupling when
+	 * `drafter.draft` runs at positive `temperature`), and the next `verify` returns the delta blocks
+	 * to the rows it keeps. A step proposes at most
 	 * `drafter.count` tokens, one fewer than the tokens the cap and `limit` still admit, and none
 	 * where the drafter's own rows would pass `limit`, as llama.cpp's server caps a draft. The
 	 * result's `drafter` counts the proposals and the kept ones. The drafter is off while the prompt
