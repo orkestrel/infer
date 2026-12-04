@@ -2,8 +2,8 @@
 
 ## Reconciliation against `@orkestrel/scaffold@0.0.155` (`2026-12-04`)
 
-- **Scaffold rows resolved:** `D1–D97` core process rules and `D98`, `D102`, `D103`, `D107`, and `D108` landed across `@orkestrel/scaffold` `0.0.146–0.0.155`; `D113` (ledger pruning) closed in `.orkestrel/infer/ledger.md`.
-- **Open carriers retained in `.orkestrel/infer/plan.md`:** `D93` (spare Ollama Qwen recordings waiting on user deletion approval) and `D106` (post-final-commit `steps.ts` chain check verified at each release wave).
+- **Scaffold rows resolved:** `D1–D97` core process rules and `D98`, `D102`, `D103`, `D107`, and `D108` landed across `@orkestrel/scaffold` `0.0.146–0.0.155`; `D113` (ledger pruning) closed in `.orkestrel/infer/ledger.md`; `D93` closed on `2026-12-04` with user approval deleting the spare scratch Qwen recordings.
+- **Open carriers retained in `.orkestrel/infer/plan.md`:** `D106` (post-final-commit `steps.ts` chain check verified at each release wave).
 - **Next debrief cadence:** run one bounded `orkestrel-debrief` round at `M4` close (the next `@orkestrel/infer` release) covering Wave 0 through `M4`.
 
 
@@ -295,7 +295,7 @@ In the Sources column, P*n* is a process-retrospective finding, S*n* a subjectiv
 | D90 | P2, O8, O9 | The campaign record leaned on the scratch folder: the ledger and plan cited ignored files, the plan named engines outside the ledger, the ledger held a row for the Orchestrator's own commit (`27c63ba`) and lacked `qwn-guide` and the user's ruling of 2026-11-26, the plan still carried item 3's stops, and one of three lane-killed mutations went unrecorded. Repeat: D65. | Fix now | Fixed in the close commit and the folder's re-aim; the third mutation is D67 |
 | D91 | P15 | Two `service` files take longer than the five-minute ticket learn promised its peers, so 27 tests went unread from 2026-11-22 until the close. | Fix now in the plan | Fixed: both ran once in long tickets on the user's ruling; the second chunk's plan schedules them in its gate, and repairs their shape (D97) |
 | D92 | P16 | The two solo depth-12 p50s read 605.6 ms and 499.5 ms a day apart, with only comments changed in `src/` between them; the host's other load went unread, and the judge file loads its SmolLM2 backbone at collection beside the Qwen3.5 one. | Roadmap | `ROADMAP.md` item 5 holds both readings; the second chunk's plan carries repeated solo runs and the load in `beforeAll` (D97) before a bar is set |
-| D93 | P18 | The Orchestrator kept a spare copy of Ollama's 310 recordings in the harness scratch folder, outside the checkout. Repeat: D40's scratch clause. | Fix now | Open: its deletion was refused at the permission prompt on 2026-11-26, so it waits for the user's word; the recordings stay under the Qwen scratch studies directory, and the replay is committed |
+| D93 | P18 | The Orchestrator kept a spare copy of Ollama's 310 recordings in the harness scratch folder, outside the checkout. Repeat: D40's scratch clause. | Fix now | Closed (`2026-12-04`): deleted on user approval; the tracked replay remains committed |
 | D94 | P20 | The Orchestrator's own closing runs were observations until a `verifier` read their journals. | Fix now | Fixed: `qwn-close-verify` read the four journals and the template mutation |
 | D95 | L4 | `STUDY_QWEN_TEMPLATE` copied the shipped template with no assertion of equality. | Fix now | Fixed: `tests/studies/qwen.test.ts` asserts it, proved by a mutation that fails only that case |
 | D96 | O13 | The POSIX branch of the daemon's stop case has never run, and only the plan said so. | Stays in the test, where a reader meets it | `tests/studies/daemon.test.ts` names the gap and what would close it; the guide documents no study daemon |

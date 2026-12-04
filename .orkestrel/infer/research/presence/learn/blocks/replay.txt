@@ -1,9 +1,0 @@
-
-/**
- * Pins the committed replay of the `presence` set's recording: one sealed result a scenario,
- * rendered on 2026-11-29 from the sealed results under the ignored `tmp/studies/presence/`.
- */
-export const STUDY_QWEN35_PRESENCE_REPLAY: StudyQwen35Pin = Object.freeze({
-	path: join(WORKSPACE_ROOT, 'tests', 'service', 'fixtures', 'presence.json'),
-	digest: '266852ce6d9b5002cdcf3a1d4a1c703f688d022bc9e81c3773ec91e823781aa4',
-})
