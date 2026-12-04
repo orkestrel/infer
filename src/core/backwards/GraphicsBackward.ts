@@ -1958,7 +1958,13 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Returns a cached compute pipeline and its cache key compiled for a core PassDispatch.
 	#getCorePipeline(dispatch: PassDispatch): readonly [GPUComputePipeline, string] {
-		const [source, entry] = resolvePassShader(dispatch, this.#features)
+		// Keep trainable F32 parameter passes (LoRA adapters, section weights) in full f32 precision
+		// while accelerating quantized base weight passes with shader-f16 when supported.
+		const features =
+			dispatch.format === 'F32'
+				? { subgroups: this.#features.subgroups, f16: false }
+				: this.#features
+		const [source, entry] = resolvePassShader(dispatch, features)
 		const key = `core:${dispatch.program}:${dispatch.format ?? ''}:${entry}`
 		const cached = this.#pipelines.get(key)
 		if (cached !== undefined) return [cached, key]

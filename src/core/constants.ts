@@ -573,8 +573,8 @@ fn tile(
 }
 `,
 	tileF16: /* wgsl */ `
-var<workgroup> tileWeights: array<vec4<f16>, 512>;
-var<workgroup> tileInputs: array<vec4<f16>, 512>;
+var<workgroup> tileWeights: array<f16, 2048>;
+var<workgroup> tileInputs: array<f32, 2048>;
 
 @compute @workgroup_size(256)
 fn tile(
@@ -607,6 +607,16 @@ fn tile(
 			if (col1 + 2u < shape.columns) { w1.z = readWeight(row, col1 + 2u); }
 			if (col1 + 3u < shape.columns) { w1.w = readWeight(row, col1 + 3u); }
 		}
+		let wh0 = vec4<f16>(clamp(w0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		let wh1 = vec4<f16>(clamp(w1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileWeights[kBase * 64u + loader] = wh0.x;
+		tileWeights[(kBase + 1u) * 64u + loader] = wh0.y;
+		tileWeights[(kBase + 2u) * 64u + loader] = wh0.z;
+		tileWeights[(kBase + 3u) * 64u + loader] = wh0.w;
+		tileWeights[(kBase + 4u) * 64u + loader] = wh1.x;
+		tileWeights[(kBase + 5u) * 64u + loader] = wh1.y;
+		tileWeights[(kBase + 6u) * 64u + loader] = wh1.z;
+		tileWeights[(kBase + 7u) * 64u + loader] = wh1.w;
 		var a0 = vec4<f32>(0.0);
 		var a1 = vec4<f32>(0.0);
 		if (activation < shape.count) {
@@ -621,36 +631,33 @@ fn tile(
 			if (col1 + 2u < shape.columns) { a1.z = state[src1 + 2u]; }
 			if (col1 + 3u < shape.columns) { a1.w = state[src1 + 3u]; }
 		}
-		let slot0 = loader * 8u + quarter * 2u;
-		tileWeights[slot0] = vec4<f16>(clamp(w0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileWeights[slot0 + 1u] = vec4<f16>(clamp(w1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileInputs[slot0] = vec4<f16>(clamp(a0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileInputs[slot0 + 1u] = vec4<f16>(clamp(a1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs[kBase * 64u + loader] = a0.x;
+		tileInputs[(kBase + 1u) * 64u + loader] = a0.y;
+		tileInputs[(kBase + 2u) * 64u + loader] = a0.z;
+		tileInputs[(kBase + 3u) * 64u + loader] = a0.w;
+		tileInputs[(kBase + 4u) * 64u + loader] = a1.x;
+		tileInputs[(kBase + 5u) * 64u + loader] = a1.y;
+		tileInputs[(kBase + 6u) * 64u + loader] = a1.z;
+		tileInputs[(kBase + 7u) * 64u + loader] = a1.w;
 		workgroupBarrier();
-		var p0 = vec4<f32>(0.0);
-		var p1 = vec4<f32>(0.0);
-		var p2 = vec4<f32>(0.0);
-		var p3 = vec4<f32>(0.0);
-		let rBase = rowGroup * 32u;
-		let aBase = activationGroup * 32u;
-		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
-			let rw0 = vec4<f32>(tileWeights[rBase + vecIdx]);
-			let rw1 = vec4<f32>(tileWeights[rBase + 8u + vecIdx]);
-			let rw2 = vec4<f32>(tileWeights[rBase + 16u + vecIdx]);
-			let rw3 = vec4<f32>(tileWeights[rBase + 24u + vecIdx]);
-			let ra0 = vec4<f32>(tileInputs[aBase + vecIdx]);
-			let ra1 = vec4<f32>(tileInputs[aBase + 8u + vecIdx]);
-			let ra2 = vec4<f32>(tileInputs[aBase + 16u + vecIdx]);
-			let ra3 = vec4<f32>(tileInputs[aBase + 24u + vecIdx]);
-			p0 = p0 + vec4<f32>(dot(rw0, ra0), dot(rw0, ra1), dot(rw0, ra2), dot(rw0, ra3));
-			p1 = p1 + vec4<f32>(dot(rw1, ra0), dot(rw1, ra1), dot(rw1, ra2), dot(rw1, ra3));
-			p2 = p2 + vec4<f32>(dot(rw2, ra0), dot(rw2, ra1), dot(rw2, ra2), dot(rw2, ra3));
-			p3 = p3 + vec4<f32>(dot(rw3, ra0), dot(rw3, ra1), dot(rw3, ra2), dot(rw3, ra3));
+		var partial: array<vec4<f32>, 4>;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let wide = lane * 64u + rowGroup * 4u;
+			let deep = lane * 64u + activationGroup * 4u;
+			let inputs = vec4<f32>(
+				tileInputs[deep],
+				tileInputs[deep + 1u],
+				tileInputs[deep + 2u],
+				tileInputs[deep + 3u],
+			);
+			partial[0] = partial[0] + f32(tileWeights[wide]) * inputs;
+			partial[1] = partial[1] + f32(tileWeights[wide + 1u]) * inputs;
+			partial[2] = partial[2] + f32(tileWeights[wide + 2u]) * inputs;
+			partial[3] = partial[3] + f32(tileWeights[wide + 3u]) * inputs;
 		}
-		sums[0] = sums[0] + p0;
-		sums[1] = sums[1] + p1;
-		sums[2] = sums[2] + p2;
-		sums[3] = sums[3] + p3;
+		for (var index = 0u; index < 4u; index += 1u) {
+			sums[index] = sums[index] + partial[index];
+		}
 		workgroupBarrier();
 	}
 	for (var index = 0u; index < 4u; index += 1u) {
@@ -745,8 +752,8 @@ fn tile32(
 }
 `,
 	tile32F16: /* wgsl */ `
-var<workgroup> tileWeights32: array<vec4<f16>, 256>;
-var<workgroup> tileInputs32: array<vec4<f16>, 256>;
+var<workgroup> tileWeights32: array<f16, 1024>;
+var<workgroup> tileInputs32: array<f32, 1024>;
 
 @compute @workgroup_size(256)
 fn tile32(
@@ -757,6 +764,7 @@ fn tile32(
 	let activationBase = place.y * 32u;
 	let loaderRow = local / 8u;
 	let loaderVec = local % 8u;
+	let kBase = loaderVec * 4u;
 	let rowGroup = local / 16u;
 	let activationGroup = local % 16u;
 	let chunks = (shape.columns + 31u) / 32u;
@@ -767,7 +775,7 @@ fn tile32(
 	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
 		let row = rowBase + loaderRow;
 		let activation = activationBase + loaderRow;
-		let colBase = chunk * 32u + loaderVec * 4u;
+		let colBase = chunk * 32u + kBase;
 		var wVec = vec4<f32>(0.0);
 		var aVec = vec4<f32>(0.0);
 		if (row < shape.rows) {
@@ -783,27 +791,32 @@ fn tile32(
 			if (colBase + 2u < shape.columns) { aVec.z = state[src + 2u]; }
 			if (colBase + 3u < shape.columns) { aVec.w = state[src + 3u]; }
 		}
-		let slot = loaderRow * 8u + loaderVec;
-		tileWeights32[slot] = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileInputs32[slot] = vec4<f16>(clamp(aVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		let wh = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileWeights32[kBase * 32u + loaderRow] = wh.x;
+		tileWeights32[(kBase + 1u) * 32u + loaderRow] = wh.y;
+		tileWeights32[(kBase + 2u) * 32u + loaderRow] = wh.z;
+		tileWeights32[(kBase + 3u) * 32u + loaderRow] = wh.w;
+		tileInputs32[kBase * 32u + loaderRow] = aVec.x;
+		tileInputs32[(kBase + 1u) * 32u + loaderRow] = aVec.y;
+		tileInputs32[(kBase + 2u) * 32u + loaderRow] = aVec.z;
+		tileInputs32[(kBase + 3u) * 32u + loaderRow] = aVec.w;
 		workgroupBarrier();
 		var p00 = 0.0;
 		var p01 = 0.0;
 		var p10 = 0.0;
 		var p11 = 0.0;
-		let r0Base = (rowGroup * 2u) * 8u;
-		let r1Base = r0Base + 8u;
-		let a0Base = (activationGroup * 2u) * 8u;
-		let a1Base = a0Base + 8u;
-		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
-			let w0 = vec4<f32>(tileWeights32[r0Base + vecIdx]);
-			let w1 = vec4<f32>(tileWeights32[r1Base + vecIdx]);
-			let a0 = vec4<f32>(tileInputs32[a0Base + vecIdx]);
-			let a1 = vec4<f32>(tileInputs32[a1Base + vecIdx]);
-			p00 = p00 + dot(w0, a0);
-			p01 = p01 + dot(w0, a1);
-			p10 = p10 + dot(w1, a0);
-			p11 = p11 + dot(w1, a1);
+		let rOff = rowGroup * 2u;
+		let aOff = activationGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = f32(tileWeights32[base + rOff]);
+			let w1 = f32(tileWeights32[base + rOff + 1u]);
+			let a0 = tileInputs32[base + aOff];
+			let a1 = tileInputs32[base + aOff + 1u];
+			p00 = p00 + w0 * a0;
+			p01 = p01 + w0 * a1;
+			p10 = p10 + w1 * a0;
+			p11 = p11 + w1 * a1;
 		}
 		s00 = s00 + p00;
 		s01 = s01 + p01;
@@ -1037,8 +1050,9 @@ fn tile(
 }
 `,
 	tile32Q8_0F16: /* wgsl */ `
-var<workgroup> tileWeights32: array<vec4<f16>, 256>;
-var<workgroup> tileInputs32: array<vec4<f16>, 256>;
+var<workgroup> tileWeights32: array<f16, 1024>;
+var<workgroup> tileInputs32: array<f32, 1024>;
+var<workgroup> tileScales32: array<f32, 32>;
 
 @compute @workgroup_size(256)
 fn tile32(
@@ -1062,42 +1076,55 @@ fn tile32(
 	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
 		let row = rowBase + loaderRow;
 		let activation = activationBase + loaderRow;
+		if (loaderWord == 0u) {
+			var scale = 0.0;
+			if (row < shape.rows) {
+				scale = readScale(row * chunks + chunk);
+			}
+			tileScales32[loaderRow] = scale;
+		}
 		var wVec = vec4<f32>(0.0);
 		if (row < shape.rows) {
-			let scale = readScale(row * chunks + chunk);
 			let word = weights[codeOrigin + row * colWords + chunk * 8u + loaderWord];
-			wVec = signBytes(word) * scale;
+			wVec = signBytes(word);
 		}
 		var aVec = vec4<f32>(0.0);
 		if (activation < shape.count) {
 			aVec = readInputs(shape.source + activation * shape.columns + chunk * 32u + kBase);
 		}
-		let slot = loaderRow * 8u + loaderWord;
-		tileWeights32[slot] = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileInputs32[slot] = vec4<f16>(clamp(aVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		let wh = vec4<f16>(wVec);
+		tileWeights32[kBase * 32u + loaderRow] = wh.x;
+		tileWeights32[(kBase + 1u) * 32u + loaderRow] = wh.y;
+		tileWeights32[(kBase + 2u) * 32u + loaderRow] = wh.z;
+		tileWeights32[(kBase + 3u) * 32u + loaderRow] = wh.w;
+		tileInputs32[kBase * 32u + loaderRow] = aVec.x;
+		tileInputs32[(kBase + 1u) * 32u + loaderRow] = aVec.y;
+		tileInputs32[(kBase + 2u) * 32u + loaderRow] = aVec.z;
+		tileInputs32[(kBase + 3u) * 32u + loaderRow] = aVec.w;
 		workgroupBarrier();
 		var p00 = 0.0;
 		var p01 = 0.0;
 		var p10 = 0.0;
 		var p11 = 0.0;
-		let r0Base = (rowGroup * 2u) * 8u;
-		let r1Base = r0Base + 8u;
-		let a0Base = (activationGroup * 2u) * 8u;
-		let a1Base = a0Base + 8u;
-		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
-			let w0 = vec4<f32>(tileWeights32[r0Base + vecIdx]);
-			let w1 = vec4<f32>(tileWeights32[r1Base + vecIdx]);
-			let a0 = vec4<f32>(tileInputs32[a0Base + vecIdx]);
-			let a1 = vec4<f32>(tileInputs32[a1Base + vecIdx]);
-			p00 = p00 + dot(w0, a0);
-			p01 = p01 + dot(w0, a1);
-			p10 = p10 + dot(w1, a0);
-			p11 = p11 + dot(w1, a1);
+		let rOff = rowGroup * 2u;
+		let aOff = activationGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = f32(tileWeights32[base + rOff]);
+			let w1 = f32(tileWeights32[base + rOff + 1u]);
+			let a0 = tileInputs32[base + aOff];
+			let a1 = tileInputs32[base + aOff + 1u];
+			p00 = p00 + w0 * a0;
+			p01 = p01 + w0 * a1;
+			p10 = p10 + w1 * a0;
+			p11 = p11 + w1 * a1;
 		}
-		s00 = s00 + p00;
-		s01 = s01 + p01;
-		s10 = s10 + p10;
-		s11 = s11 + p11;
+		let sc0 = tileScales32[rOff];
+		let sc1 = tileScales32[rOff + 1u];
+		s00 = s00 + sc0 * p00;
+		s01 = s01 + sc0 * p01;
+		s10 = s10 + sc1 * p10;
+		s11 = s11 + sc1 * p11;
 		workgroupBarrier();
 	}
 	let r0 = rowBase + rowGroup * 2u;
@@ -1119,8 +1146,9 @@ fn tile32(
 }
 `,
 	tileQ8_0F16: /* wgsl */ `
-var<workgroup> tileWeights: array<vec4<f16>, 512>;
-var<workgroup> tileInputs: array<vec4<f16>, 512>;
+var<workgroup> tileWeights: array<f16, 2048>;
+var<workgroup> tileInputs: array<f32, 2048>;
+var<workgroup> tileScales: array<f32, 64>;
 
 @compute @workgroup_size(256)
 fn tile(
@@ -1141,14 +1169,30 @@ fn tile(
 	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
 		let row = rowBase + loader;
 		let activation = activationBase + loader;
+		if (quarter == 0u) {
+			var scale = 0.0;
+			if (row < shape.rows) {
+				scale = readScale(row * chunks + chunk);
+			}
+			tileScales[loader] = scale;
+		}
 		var w0 = vec4<f32>(0.0);
 		var w1 = vec4<f32>(0.0);
 		if (row < shape.rows) {
-			let scale = readScale(row * chunks + chunk);
 			let word = codeOrigin + row * colWords + chunk * 8u + quarter * 2u;
-			w0 = signBytes(weights[word]) * scale;
-			w1 = signBytes(weights[word + 1u]) * scale;
+			w0 = signBytes(weights[word]);
+			w1 = signBytes(weights[word + 1u]);
 		}
+		let wh0 = vec4<f16>(w0);
+		let wh1 = vec4<f16>(w1);
+		tileWeights[kBase * 64u + loader] = wh0.x;
+		tileWeights[(kBase + 1u) * 64u + loader] = wh0.y;
+		tileWeights[(kBase + 2u) * 64u + loader] = wh0.z;
+		tileWeights[(kBase + 3u) * 64u + loader] = wh0.w;
+		tileWeights[(kBase + 4u) * 64u + loader] = wh1.x;
+		tileWeights[(kBase + 5u) * 64u + loader] = wh1.y;
+		tileWeights[(kBase + 6u) * 64u + loader] = wh1.z;
+		tileWeights[(kBase + 7u) * 64u + loader] = wh1.w;
 		var a0 = vec4<f32>(0.0);
 		var a1 = vec4<f32>(0.0);
 		if (activation < shape.count) {
@@ -1156,36 +1200,35 @@ fn tile(
 			a0 = readInputs(src);
 			a1 = readInputs(src + 4u);
 		}
-		let slot0 = loader * 8u + quarter * 2u;
-		tileWeights[slot0] = vec4<f16>(clamp(w0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileWeights[slot0 + 1u] = vec4<f16>(clamp(w1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileInputs[slot0] = vec4<f16>(clamp(a0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
-		tileInputs[slot0 + 1u] = vec4<f16>(clamp(a1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs[kBase * 64u + loader] = a0.x;
+		tileInputs[(kBase + 1u) * 64u + loader] = a0.y;
+		tileInputs[(kBase + 2u) * 64u + loader] = a0.z;
+		tileInputs[(kBase + 3u) * 64u + loader] = a0.w;
+		tileInputs[(kBase + 4u) * 64u + loader] = a1.x;
+		tileInputs[(kBase + 5u) * 64u + loader] = a1.y;
+		tileInputs[(kBase + 6u) * 64u + loader] = a1.z;
+		tileInputs[(kBase + 7u) * 64u + loader] = a1.w;
 		workgroupBarrier();
-		var p0 = vec4<f32>(0.0);
-		var p1 = vec4<f32>(0.0);
-		var p2 = vec4<f32>(0.0);
-		var p3 = vec4<f32>(0.0);
-		let rBase = rowGroup * 32u;
-		let aBase = activationGroup * 32u;
-		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
-			let rw0 = vec4<f32>(tileWeights[rBase + vecIdx]);
-			let rw1 = vec4<f32>(tileWeights[rBase + 8u + vecIdx]);
-			let rw2 = vec4<f32>(tileWeights[rBase + 16u + vecIdx]);
-			let rw3 = vec4<f32>(tileWeights[rBase + 24u + vecIdx]);
-			let ra0 = vec4<f32>(tileInputs[aBase + vecIdx]);
-			let ra1 = vec4<f32>(tileInputs[aBase + 8u + vecIdx]);
-			let ra2 = vec4<f32>(tileInputs[aBase + 16u + vecIdx]);
-			let ra3 = vec4<f32>(tileInputs[aBase + 24u + vecIdx]);
-			p0 = p0 + vec4<f32>(dot(rw0, ra0), dot(rw0, ra1), dot(rw0, ra2), dot(rw0, ra3));
-			p1 = p1 + vec4<f32>(dot(rw1, ra0), dot(rw1, ra1), dot(rw1, ra2), dot(rw1, ra3));
-			p2 = p2 + vec4<f32>(dot(rw2, ra0), dot(rw2, ra1), dot(rw2, ra2), dot(rw2, ra3));
-			p3 = p3 + vec4<f32>(dot(rw3, ra0), dot(rw3, ra1), dot(rw3, ra2), dot(rw3, ra3));
+		var partial: array<vec4<f32>, 4>;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let wide = lane * 64u + rowGroup * 4u;
+			let deep = lane * 64u + activationGroup * 4u;
+			let inputs = vec4<f32>(
+				tileInputs[deep],
+				tileInputs[deep + 1u],
+				tileInputs[deep + 2u],
+				tileInputs[deep + 3u],
+			);
+			partial[0] = partial[0] + f32(tileWeights[wide]) * inputs;
+			partial[1] = partial[1] + f32(tileWeights[wide + 1u]) * inputs;
+			partial[2] = partial[2] + f32(tileWeights[wide + 2u]) * inputs;
+			partial[3] = partial[3] + f32(tileWeights[wide + 3u]) * inputs;
 		}
-		sums[0] = sums[0] + p0;
-		sums[1] = sums[1] + p1;
-		sums[2] = sums[2] + p2;
-		sums[3] = sums[3] + p3;
+		let rScale = rowGroup * 4u;
+		sums[0] = sums[0] + tileScales[rScale] * partial[0];
+		sums[1] = sums[1] + tileScales[rScale + 1u] * partial[1];
+		sums[2] = sums[2] + tileScales[rScale + 2u] * partial[2];
+		sums[3] = sums[3] + tileScales[rScale + 3u] * partial[3];
 		workgroupBarrier();
 	}
 	for (var index = 0u; index < 4u; index += 1u) {
@@ -1561,6 +1604,7 @@ fn signBytesT(word: u32) -> vec4<f32> {
 
 var<workgroup> tileWeightsT: array<f16, 1024>;
 var<workgroup> tileDyT: array<f32, 1024>;
+var<workgroup> tileScalesT: array<f32, 32>;
 
 @compute @workgroup_size(256)
 fn tile32(
@@ -1585,13 +1629,19 @@ fn tile32(
 	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
 		let kRowBase = chunk * 32u;
 		let wRow = kRowBase + loaderRow;
+		if (loaderWord == 0u) {
+			var scale = 0.0;
+			if (wRow < shape.rows && colBase < shape.columns) {
+				scale = readScale(wRow * colBlocks + blockCol);
+			}
+			tileScalesT[loaderRow] = scale;
+		}
 		var wVec = vec4<f32>(0.0);
 		if (wRow < shape.rows && colBase < shape.columns) {
-			let scale = readScale(wRow * colBlocks + blockCol);
 			let word = weights[codeOrigin + wRow * colWords + blockCol * 8u + loaderWord];
-			wVec = signBytesT(word) * scale;
+			wVec = signBytesT(word);
 		}
-		let wHalf = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		let wHalf = vec4<f16>(wVec);
 		let wAt = loaderRow * 32u + loaderWord * 4u;
 		tileWeightsT[wAt] = wHalf.x;
 		tileWeightsT[wAt + 1u] = wHalf.y;
@@ -1617,8 +1667,9 @@ fn tile32(
 		let aOff = actGroup * 2u;
 		for (var lane = 0u; lane < 32u; lane += 1u) {
 			let base = lane * 32u;
-			let w0 = f32(tileWeightsT[base + cOff]);
-			let w1 = f32(tileWeightsT[base + cOff + 1u]);
+			let sc = tileScalesT[lane];
+			let w0 = f32(tileWeightsT[base + cOff]) * sc;
+			let w1 = f32(tileWeightsT[base + cOff + 1u]) * sc;
 			let d0 = tileDyT[base + aOff];
 			let d1 = tileDyT[base + aOff + 1u];
 			p00 = p00 + w0 * d0;
@@ -3205,15 +3256,15 @@ fn stats(
 		for (var pair = local; pair < pairs; pair += 64u) {
 			let col0 = pair * 2u;
 			let z0 = state[rowOff + col0];
-			sum = sum + exp(z0 - newMax);
-			var rel1 = 0.0;
+			let e0 = exp(z0 - peak);
+			sum = sum + e0;
+			var e1 = 0.0;
 			if (col0 + 1u < shape.width) {
 				let z1 = state[rowOff + col0 + 1u];
-				sum = sum + exp(z1 - newMax);
-				rel1 = max(z1 - peak, -65504.0);
+				e1 = exp(z1 - peak);
+				sum = sum + e1;
 			}
-			let rel0 = max(z0 - peak, -65504.0);
-			cache[cacheBase + pair] = pack2x16float(vec2<f32>(rel0, rel1));
+			cache[cacheBase + pair] = pack2x16float(vec2<f32>(e0, e1));
 		}
 	}
 	let stripSum = sumPartials(local, sum);
@@ -3222,8 +3273,12 @@ fn stats(
 		if (prevSum > 0.0 && newMax > prevMax) {
 			rescaled = prevSum * exp(prevMax - newMax);
 		}
+		var scaledStrip = stripSum;
+		if (newMax > peak) {
+			scaledStrip = stripSum * exp(peak - newMax);
+		}
 		accum[statOff] = newMax;
-		accum[statOff + 1u] = rescaled + stripSum;
+		accum[statOff + 1u] = rescaled + scaledStrip;
 		let targetId = tokens[shape.targets + row];
 		if (targetId >= shape.v0 && targetId < shape.v0 + shape.width) {
 			accum[statOff + 2u] = state[rowOff + (targetId - shape.v0)];
@@ -3251,16 +3306,16 @@ fn grad(
 	let statOff = shape.stats + row * 3u;
 	let logZ = accum[statOff] + log(accum[statOff + 1u]);
 	let peak = accum[shape.peaks + row * shape.numStrips + shape.stripIdx];
-	let shift = peak - logZ;
+	let factor = exp(peak - logZ);
 	let targetId = tokens[shape.targets + row];
 	let gScale = bitcast<f32>(shape.gradScale);
 	let rel = unpack2x16float(cache[row * shape.cacheStride + (shape.v0 >> 1u) + pair]);
 	let base = shape.logits + row * shape.width + col0;
 	let ind0 = select(0.0, 1.0, shape.v0 + col0 == targetId);
-	state[base] = gScale * (exp(rel.x + shift) - ind0);
+	state[base] = gScale * (rel.x * factor - ind0);
 	if (col0 + 1u < shape.width) {
 		let ind1 = select(0.0, 1.0, shape.v0 + col0 + 1u == targetId);
-		state[base + 1u] = gScale * (exp(rel.y + shift) - ind1);
+		state[base + 1u] = gScale * (rel.y * factor - ind1);
 	}
 }
 `,
