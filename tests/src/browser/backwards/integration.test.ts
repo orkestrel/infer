@@ -36,6 +36,7 @@ import {
 import {
 	compareBackwardGradients,
 	compareVectors,
+	createIncrementPipeline,
 	openPassDevice,
 	recordDevice,
 	runBackwardParity,
@@ -1186,16 +1187,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
 
-		const pipeline = await createPassPipeline(
-			device,
-			[
-				'@group(0) @binding(0) var<storage, read_write> data: array<u32>;',
-				'@group(1) @binding(0) var<uniform> params: vec4<u32>;',
-				'@compute @workgroup_size(1)',
-				'fn main() { data[0] = data[0] + params.x; }',
-			].join('\n'),
-			'main',
-		)
+		const pipeline = await createIncrementPipeline(device)
 		const storage = createPassBuffer(device, 16)
 		const uniform = device.createBuffer({
 			size: BACKWARD_LIMITS.uniformStride * 3,
@@ -1231,7 +1223,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const encoder = device.createCommandEncoder()
 		const pass = encoder.beginComputePass()
 
-		// 1. Cold encode creates both storage and uniform bind groups (+1).
+		// 1. Cold encode creates both storage and uniform bind groups (+2 bind groups; sum +1 = 1).
 		cache.encode(device, pass, {
 			pipeline,
 			key: 'add',
@@ -1241,7 +1233,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		expect(created.calls.length).toBe(2)
 
-		// 2. Identical encode reuses both cached bind groups (+1).
+		// 2. Identical encode reuses both cached bind groups (+0 bind groups; sum +1 = 2).
 		cache.encode(device, pass, {
 			pipeline,
 			key: 'add',
@@ -1251,7 +1243,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		expect(created.calls.length).toBe(2)
 
-		// 3. Storage epoch bump invalidates storage bind group only (+1).
+		// 3. Storage epoch bump invalidates storage bind group only (+1 bind group; sum +1 = 3).
 		cache.encode(device, pass, {
 			pipeline,
 			key: 'add',
@@ -1261,7 +1253,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		expect(created.calls.length).toBe(3)
 
-		// 4. Uniform epoch bump invalidates uniform bind group only; fills limit=2 (+1).
+		// 4. Uniform epoch bump invalidates uniform bind group only; fills limit=2 (+1 bind group; sum +1 = 4).
 		cache.encode(device, pass, {
 			pipeline,
 			key: 'add',
@@ -1271,7 +1263,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		expect(created.calls.length).toBe(4)
 
-		// 5. Third distinct uniform entry triggers eviction at limit=2 before inserting offset 256 (+10).
+		// 5. Third distinct uniform entry triggers eviction at limit=2 before inserting offset 256 (+1 bind group; sum +10 = 14).
 		cache.encode(device, pass, {
 			pipeline,
 			key: 'add',
@@ -1281,7 +1273,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		expect(created.calls.length).toBe(5)
 
-		// 6. Previously cached offset 0 / epoch 1 was evicted, so it must be recreated (+1).
+		// 6. Previously cached offset 0 / epoch 1 was evicted, so it must be recreated (+1 bind group; sum +1 = 15).
 		cache.encode(device, pass, {
 			pipeline,
 			key: 'add',
@@ -1291,7 +1283,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		expect(created.calls.length).toBe(6)
 
-		// 7. clear('storage') drops only group-0 storage bind groups (+1).
+		// 7. clear('storage') drops only group-0 storage bind groups (+1 bind group; sum +1 = 16).
 		cache.clear('storage')
 		cache.encode(device, pass, {
 			pipeline,
@@ -1320,16 +1312,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
 
-		const pipeline = await createPassPipeline(
-			device,
-			[
-				'@group(0) @binding(0) var<storage, read_write> data: array<u32>;',
-				'@group(1) @binding(0) var<uniform> params: vec4<u32>;',
-				'@compute @workgroup_size(1)',
-				'fn main() { data[0] = data[0] + params.x; }',
-			].join('\n'),
-			'main',
-		)
+		const pipeline = await createIncrementPipeline(device)
 		const slab = device.createBuffer({
 			size: BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformStride,
 			usage: PASS_USAGE.uniform | PASS_USAGE.destination,

@@ -25,6 +25,7 @@ import {
 	collectBrowserRoutingMatrixCases,
 	computeNormedSpread,
 	computeResidualGap,
+	createIncrementPipeline,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
@@ -386,5 +387,17 @@ describe('computeResidualGap', () => {
 	it("takes the block bound's share of the rows' root mean square, plus the flush", () => {
 		expect(computeResidualGap(Float32Array.of(3, 4))).toBe(2 ** -14 * Math.sqrt(12.5) + 2 ** -126)
 		expect(computeResidualGap(new Float32Array(4))).toBe(2 ** -126)
+	})
+})
+
+describe('createIncrementPipeline', () => {
+	it('compiles a valid two-group storage+uniform increment pipeline on a live WebGPU device', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		device.pushErrorScope('validation')
+		const pipeline = await createIncrementPipeline(device)
+		expect(pipeline.getBindGroupLayout(0)).toBeDefined()
+		expect(pipeline.getBindGroupLayout(1)).toBeDefined()
+		expect(await device.popErrorScope()).toBeNull()
 	})
 })

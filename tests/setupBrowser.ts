@@ -2299,3 +2299,23 @@ export async function readPageVisionPerformance(
 		await encoder.destroy()
 	}
 }
+
+/**
+ * Compiles a minimal compute pipeline that adds `params.x` from group 1, binding 0 into `data[0]`
+ * at group 0, binding 0 for real-device bind-group and command-batch tests.
+ *
+ * @param device - The live WebGPU device to compile the pipeline on
+ * @returns The compiled compute pipeline
+ */
+export function createIncrementPipeline(device: GPUDevice): Promise<GPUComputePipeline> {
+	return createPassPipeline(
+		device,
+		[
+			'@group(0) @binding(0) var<storage, read_write> data: array<u32>;',
+			'@group(1) @binding(0) var<uniform> params: vec4<u32>;',
+			'@compute @workgroup_size(1)',
+			'fn main() { data[0] = data[0] + params.x; }',
+		].join('\n'),
+		'main',
+	)
+}
