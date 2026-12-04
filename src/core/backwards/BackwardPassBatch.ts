@@ -89,7 +89,10 @@ export class BackwardPassBatch implements BackwardPassBatchInterface {
 	/** Uploads staged uniforms and submits the active command encoder batch. */
 	flush(): void {
 		this.end()
-		if (this.#encoder === undefined) return
+		if (this.#encoder === undefined) {
+			this.#slot = 0
+			return
+		}
 		if (this.#slot > 0) {
 			this.#device.queue.writeBuffer(
 				this.#slab,

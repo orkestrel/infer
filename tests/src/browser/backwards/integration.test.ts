@@ -1,12 +1,14 @@
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
-import { requireValue } from '@orkestrel/test'
+import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	BACKWARD_LIMITS,
 	BACKWARD_PASS_SOURCES,
 	buildAdamWPasses,
 	buildPassUniforms,
+	createBackwardPassBatch,
 	createGraphicsBackward,
 	createKernelBackward,
+	createPassBindCache,
 	createPassBuffer,
 	createPassPipeline,
 	DELTA_WY_CHUNK,
@@ -35,6 +37,7 @@ import {
 	compareBackwardGradients,
 	compareVectors,
 	openPassDevice,
+	recordDevice,
 	runBackwardParity,
 	snapshotsMatchBits,
 	verifyGpuFiniteDiff,
@@ -1175,5 +1178,226 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		await ownedBackward.destroy()
 		expect((await ownedLoss).reason).toBe('destroyed')
+	})
+
+	it('caches, invalidates by epoch, and evicts uniform bind groups at limit in PassBindCache', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+
+		const pipeline = await createPassPipeline(
+			device,
+			[
+				'@group(0) @binding(0) var<storage, read_write> data: array<u32>;',
+				'@group(1) @binding(0) var<uniform> params: vec4<u32>;',
+				'@compute @workgroup_size(1)',
+				'fn main() { data[0] = data[0] + params.x; }',
+			].join('\n'),
+			'main',
+		)
+		const storage = createPassBuffer(device, 16)
+		const uniform = device.createBuffer({
+			size: BACKWARD_LIMITS.uniformStride * 3,
+			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+		})
+		const readback = device.createBuffer({
+			size: 16,
+			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		})
+		onTestFinished(() => {
+			storage.destroy()
+			uniform.destroy()
+			readback.destroy()
+		})
+		const uniformWords = new Uint32Array(BACKWARD_LIMITS.uniformWords * 3)
+		uniformWords[0] = 1
+		uniformWords[BACKWARD_LIMITS.uniformWords] = 10
+		uniformWords[BACKWARD_LIMITS.uniformWords * 2] = 100
+		device.queue.writeBuffer(uniform, 0, uniformWords)
+
+		const created = createRecorder<readonly [descriptor: GPUBindGroupDescriptor]>()
+		const createBindGroup = device.createBindGroup.bind(device)
+		Object.defineProperty(device, 'createBindGroup', {
+			configurable: true,
+			value: (descriptor: GPUBindGroupDescriptor) => {
+				created.handler(descriptor)
+				return createBindGroup(descriptor)
+			},
+		})
+
+		const cache = createPassBindCache({ limit: 2 })
+		const bindings = [{ buffer: 0, offset: 0, size: 16 }] as const
+		const encoder = device.createCommandEncoder()
+		const pass = encoder.beginComputePass()
+
+		// 1. Cold encode creates both storage and uniform bind groups (+1).
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 0 },
+			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 0 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(2)
+
+		// 2. Identical encode reuses both cached bind groups (+1).
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 0 },
+			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 0 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(2)
+
+		// 3. Storage epoch bump invalidates storage bind group only (+1).
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 1 },
+			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 0 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(3)
+
+		// 4. Uniform epoch bump invalidates uniform bind group only; fills limit=2 (+1).
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 1 },
+			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 1 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(4)
+
+		// 5. Third distinct uniform entry triggers eviction at limit=2 before inserting offset 256 (+10).
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 1 },
+			uniform: { buffer: uniform, offset: BACKWARD_LIMITS.uniformStride, size: 16, epoch: 1 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(5)
+
+		// 6. Previously cached offset 0 / epoch 1 was evicted, so it must be recreated (+1).
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 1 },
+			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 1 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(6)
+
+		// 7. clear('storage') drops only group-0 storage bind groups (+1).
+		cache.clear('storage')
+		cache.encode(device, pass, {
+			pipeline,
+			key: 'add',
+			storage: { bindings, resolve: () => storage, epoch: 1 },
+			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 1 },
+			groups: [1, 1, 1],
+		})
+		expect(created.calls.length).toBe(7)
+
+		pass.end()
+		encoder.copyBufferToBuffer(storage, 0, readback, 0, 16)
+		device.queue.submit([encoder.finish()])
+		await device.queue.onSubmittedWorkDone()
+		await readback.mapAsync(PASS_USAGE.map)
+		const sum = new Uint32Array(readback.getMappedRange(0, 16).slice(0))[0]
+		readback.unmap()
+		expect(sum).toBe(16)
+		expect(await device.popErrorScope()).toBeNull()
+		expect(await device.popErrorScope()).toBeNull()
+	})
+
+	it('coalesces passes, submits uniforms on flush, and auto-flushes at uniformCapacity in BackwardPassBatch', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+
+		const pipeline = await createPassPipeline(
+			device,
+			[
+				'@group(0) @binding(0) var<storage, read_write> data: array<u32>;',
+				'@group(1) @binding(0) var<uniform> params: vec4<u32>;',
+				'@compute @workgroup_size(1)',
+				'fn main() { data[0] = data[0] + params.x; }',
+			].join('\n'),
+			'main',
+		)
+		const slab = device.createBuffer({
+			size: BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformStride,
+			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+		})
+		const storage = createPassBuffer(device, 16)
+		const readback = device.createBuffer({
+			size: 16,
+			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		})
+		onTestFinished(() => {
+			slab.destroy()
+			storage.destroy()
+			readback.destroy()
+		})
+
+		const recorded = recordDevice(device)
+		const host = new Uint32Array(BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformWords)
+		const batch = createBackwardPassBatch(device, { slab, host })
+		const cache = createPassBindCache()
+
+		// Open encoder + coalesced pass, stage a dispatch, copy to readback, and flush once.
+		const encoder = batch.prepare()
+		expect(recorded.submits.calls.length).toBe(0)
+		const firstPass = batch.open()
+		expect(batch.open()).toBe(firstPass)
+		const offset = batch.stage([7, 0, 0, 0])
+		expect(offset).toBe(0)
+		cache.encode(device, firstPass, {
+			pipeline,
+			key: 'batch-add',
+			storage: {
+				bindings: [{ buffer: 0, offset: 0, size: 16 }],
+				resolve: () => storage,
+				epoch: 0,
+			},
+			uniform: { buffer: slab, offset, size: BACKWARD_LIMITS.uniformStride, epoch: 0 },
+			groups: [1, 1, 1],
+		})
+		batch.end()
+		expect(batch.prepare()).toBe(encoder)
+		encoder.copyBufferToBuffer(storage, 0, readback, 0, 16)
+		batch.flush()
+		expect(recorded.writes.calls.length).toBe(1)
+		expect(recorded.submits.calls.length).toBe(1)
+
+		await device.queue.onSubmittedWorkDone()
+		await readback.mapAsync(PASS_USAGE.map)
+		const result = new Uint32Array(readback.getMappedRange(0, 16).slice(0))[0]
+		readback.unmap()
+		expect(result).toBe(7)
+
+		// Fill all uniformCapacity slots on an open pass and verify the next stage auto-flushes.
+		batch.open()
+		for (let slot = 0; slot < BACKWARD_LIMITS.uniformCapacity; slot += 1) {
+			batch.stage([slot])
+		}
+		expect(recorded.submits.calls.length).toBe(1)
+		const wrapped = batch.stage([99])
+		expect(wrapped).toBe(0)
+		expect(recorded.writes.calls.length).toBe(2)
+		expect(recorded.submits.calls.length).toBe(2)
+
+		// Flushing with no open encoder still resets the staged slot cursor to 0.
+		batch.flush()
+		expect(batch.stage([123])).toBe(0)
+		batch.flush()
+		await device.queue.onSubmittedWorkDone()
+		expect(await device.popErrorScope()).toBeNull()
+		expect(await device.popErrorScope()).toBeNull()
 	})
 })

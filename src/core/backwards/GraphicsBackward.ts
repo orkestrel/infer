@@ -394,7 +394,7 @@ export class GraphicsBackward implements BackwardInterface {
 		try {
 			// 1. Embedding forward -> blockEntry[0]
 			this.#embedForward(batch, tokens, totalLen, wl)
-			this.#flushBatch(batch)
+			batch.flush()
 
 			const deltaLayerIndices = new Map<number, number>(
 				Array.from({ length: layers }, (_, layer) => layer)
@@ -407,7 +407,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 			// 2. Checkpointed forward pass storing only block-entry residuals and DeltaNet boundaries.
 			for (let layer = 0; layer < layers; layer += 1) {
-				if (layer > 0) await this.#maybeYield(batch, signal)
+				if (layer > 0) await batch.pause(signal)
 				const block = this.#weights.blocks[layer]
 				if (block === undefined) continue
 				if (block.mixer === 'attention') {
@@ -435,18 +435,18 @@ export class GraphicsBackward implements BackwardInterface {
 						this.#deltaBlockForward(batch, layer, block, t0, t1 - t0, wl)
 					}
 				}
-				this.#flushBatch(batch)
+				batch.flush()
 			}
 
-			await this.#maybeYield(batch, signal)
+			await batch.pause(signal)
 
 			// 3. Final RMSNorm + strip-mined cross-entropy forward & backward.
 			this.#readoutBackward(batch, totalLen, prompt, segments, gradScale, wl)
-			this.#flushBatch(batch)
+			batch.flush()
 
 			// 4. Reverse layer sweep with single-block segment recomputation.
 			for (let layer = layers - 1; layer >= 0; layer -= 1) {
-				await this.#maybeYield(batch, signal)
+				await batch.pause(signal)
 				const block = this.#weights.blocks[layer]
 				if (block === undefined) continue
 				if (block.mixer === 'attention') {
@@ -455,17 +455,17 @@ export class GraphicsBackward implements BackwardInterface {
 					const dIdx = deltaLayerIndices.get(layer) ?? 0
 					this.#deltaBlockBackward(batch, layer, block, segments, dIdx, deltaBoundStride, wl)
 				}
-				this.#flushBatch(batch)
+				batch.flush()
 			}
 
 			// 5. Input embedding scatter-add when token_embd is active in section mode.
 			const embSlot = this.#sections.get('top:token_embd')
 			if (embSlot !== undefined && this.#dResidualBuf !== undefined) {
 				this.#scatterEmbeddingGrad(batch, totalLen, embSlot.offset, wl)
-				this.#flushBatch(batch)
+				batch.flush()
 			}
 		} finally {
-			this.#closeComputePass(batch)
+			batch.end()
 		}
 
 		// Read back ONLY 12 scalar bytes: [loss, tokens, normSquared].
@@ -516,9 +516,9 @@ export class GraphicsBackward implements BackwardInterface {
 			for (const pass of passes) {
 				this.#dispatchCorePass(batch, pass)
 			}
-			this.#flushBatch(batch)
+			batch.flush()
 		} finally {
-			this.#closeComputePass(batch)
+			batch.end()
 		}
 		const scalars = await this.#readScalars()
 		checkSignal(signal, 'The optimizer step')
@@ -809,11 +809,6 @@ export class GraphicsBackward implements BackwardInterface {
 			slab: this.#uniformSlab,
 			host: this.#uniformHost,
 		})
-	}
-
-	// Yields cooperatively when the current main-thread slice exceeds FRAME_SLICE_MS.
-	async #maybeYield(batch: BackwardPassBatchInterface, signal?: AbortSignal): Promise<void> {
-		await batch.pause(signal)
 	}
 
 	// Checks that a single GPUBuffer allocation respects both device limits and the 2 GiB ceiling.
@@ -1915,31 +1910,6 @@ export class GraphicsBackward implements BackwardInterface {
 		return { buffer: 0, offset: 0, size: buf.size }
 	}
 
-	// Ends the active coalesced compute pass before non-compute encoder commands or submission.
-	#closeComputePass(batch: BackwardPassBatchInterface): void {
-		batch.end()
-	}
-
-	// Opens or returns the active command encoder with no open compute pass, flushing if full.
-	#ensureEncoder(batch: BackwardPassBatchInterface): GPUCommandEncoder {
-		return batch.prepare()
-	}
-
-	// Opens or returns the active coalesced compute pass, flushing first if the uniform slab is full.
-	#ensureComputePass(batch: BackwardPassBatchInterface): GPUComputePassEncoder {
-		return batch.open()
-	}
-
-	// Uploads staged uniforms and submits the active command encoder batch.
-	#flushBatch(batch: BackwardPassBatchInterface): void {
-		batch.flush()
-	}
-
-	// Stages uniform parameters into the next 256-byte slot and returns its dynamic offset.
-	#writeUniformSlot(batch: BackwardPassBatchInterface, parameters: readonly number[]): number {
-		return batch.stage(parameters)
-	}
-
 	// Returns a cached compute pipeline and its cache key compiled for a core PassDispatch.
 	#resolveCorePipeline(dispatch: PassDispatch): readonly [GPUComputePipeline, string] {
 		// Keep trainable F32 parameter passes (LoRA adapters, section weights) in full f32 precision
@@ -1988,8 +1958,8 @@ export class GraphicsBackward implements BackwardInterface {
 		parameters: readonly number[],
 		groups: readonly [number, number, number],
 	): void {
-		const pass = this.#ensureComputePass(batch)
-		const uniformOffset = this.#writeUniformSlot(batch, parameters)
+		const pass = batch.open()
+		const uniformOffset = batch.stage(parameters)
 		this.#bindCache.encode(this.#device, pass, {
 			pipeline,
 			key: pipelineKey,
@@ -2047,7 +2017,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const srcByte = (layer * wl.sequence + t0) * dimension * 4
 		const dstByte = dstFloatOff * 4
 		const bytes = count * dimension * 4
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined) {
 			encoder.copyBufferToBuffer(this.#blockEntryBuf, srcByte, this.#workBuf, dstByte, bytes)
 		}
@@ -2066,7 +2036,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const srcByte = srcFloatOff * 4
 		const dstByte = (layer * wl.sequence + t0) * dimension * 4
 		const bytes = count * dimension * 4
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined) {
 			encoder.copyBufferToBuffer(this.#workBuf, srcByte, this.#blockEntryBuf, dstByte, bytes)
 		}
@@ -2080,7 +2050,7 @@ export class GraphicsBackward implements BackwardInterface {
 		dstFloatOff: number,
 	): void {
 		const { dimension } = this.#context.architecture
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined) {
 			encoder.copyBufferToBuffer(
 				this.#dResidualBuf,
@@ -2100,7 +2070,7 @@ export class GraphicsBackward implements BackwardInterface {
 		count: number,
 	): void {
 		const { dimension } = this.#context.architecture
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined) {
 			encoder.copyBufferToBuffer(
 				this.#workBuf,
@@ -2119,7 +2089,7 @@ export class GraphicsBackward implements BackwardInterface {
 		dstFloatOff: number,
 		floats: number,
 	): void {
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		if (this.#deltaBoundsBuf !== undefined && this.#workBuf !== undefined && floats > 0) {
 			encoder.copyBufferToBuffer(
 				this.#workBuf,
@@ -2138,7 +2108,7 @@ export class GraphicsBackward implements BackwardInterface {
 		dstFloatOff: number,
 		floats: number,
 	): void {
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		if (this.#deltaBoundsBuf !== undefined && this.#workBuf !== undefined && floats > 0) {
 			encoder.copyBufferToBuffer(
 				this.#deltaBoundsBuf,
@@ -2157,7 +2127,7 @@ export class GraphicsBackward implements BackwardInterface {
 		lengthFloats: number,
 	): void {
 		if (lengthFloats <= 0 || this.#workBuf === undefined) return
-		const encoder = this.#ensureEncoder(batch)
+		const encoder = batch.prepare()
 		encoder.clearBuffer(this.#workBuf, offsetFloats * 4, lengthFloats * 4)
 	}
 
@@ -2597,7 +2567,7 @@ export class GraphicsBackward implements BackwardInterface {
 			const slice = new Uint32Array(count)
 			slice.set(tokens.subarray(t0, t1))
 			// Copy token slice from #tokensBuf into #workBuf at wl.tokens
-			const encoder = this.#ensureEncoder(batch)
+			const encoder = batch.prepare()
 			if (this.#workBuf !== undefined) {
 				encoder.copyBufferToBuffer(this.#tokensBuf, t0 * 4, this.#workBuf, wl.tokens * 4, count * 4)
 			}

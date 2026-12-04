@@ -21,6 +21,9 @@ describe('BackwardPassBatch', () => {
 		).toStrictEqual([44, 55])
 		Reflect.apply(BackwardPassBatch.prototype.end, created, [])
 		Reflect.apply(BackwardPassBatch.prototype.flush, created, [])
+		expect(Reflect.apply(BackwardPassBatch.prototype.stage, created, [[77]])).toBe(0)
+		expect(host[0]).toBe(77)
+		Reflect.apply(BackwardPassBatch.prototype.flush, created, [])
 		await expect(
 			Reflect.apply(BackwardPassBatch.prototype.pause, created, [AbortSignal.abort()]),
 		).rejects.toMatchObject({ code: 'ABORT' })
