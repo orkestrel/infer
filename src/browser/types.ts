@@ -19,8 +19,10 @@ import type {
 	SequenceEntry,
 	ShaderFeatures,
 	VisionContext,
+	VisionProgram,
 	WeightLayout,
 } from '@src/core'
+import type { WGSLFieldMap, WGSLSlotMap, WGSLStatementInterface } from '@orkestrel/wgsl'
 
 /**
  * Configures an off-main-thread WebGPU forward proxy (`WorkerForward`) hosting `GraphicsForward`
@@ -335,6 +337,19 @@ export interface GraphicsEncoderOptions {
 	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
 	readonly features?: Partial<ShaderFeatures>
 }
+
+/**
+ * Maps each vision program to the statement a `GraphicsEncoder`'s `@orkestrel/wgsl` session
+ * prepared from `VISION_PROGRAMS`.
+ *
+ * @example
+ * ```ts
+ * const statements: VisionStatementMap = { layernorm, bias, gelu, attend, add, rotate, decode, tile32, tile }
+ * ```
+ */
+export type VisionStatementMap = Readonly<
+	Record<VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
+>
 
 /**
  * Configures what `createGraphicsEncoder` loads a projector file and acquires a WebGPU device

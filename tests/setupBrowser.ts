@@ -135,7 +135,8 @@ export async function openPassDevice(): Promise<PassDevice> {
 
 /**
  * Describes what `recordDevice` records of a device: each queue submission, each queue buffer write,
- * each error scope pushed and popped, and each buffer created, in call order.
+ * each error scope pushed and popped, each buffer and bind group created, and each compute pipeline
+ * created, synchronously or not, in call order.
  */
 export interface DeviceRecord {
 	readonly submits: RecorderInterface<readonly [buffers: Iterable<GPUCommandBuffer>]>
@@ -143,12 +144,15 @@ export interface DeviceRecord {
 	readonly pushes: RecorderInterface<readonly [filter: GPUErrorFilter]>
 	readonly pops: RecorderInterface<readonly []>
 	readonly buffers: RecorderInterface<readonly [buffer: GPUBuffer]>
+	readonly groups: RecorderInterface<readonly [group: GPUBindGroup]>
+	readonly pipelines: RecorderInterface<readonly [descriptor: GPUComputePipelineDescriptor]>
 }
 
 /**
  * Installs pass-through recorders over a device's queue submission, queue buffer writes, its error
- * scope push and pop, and its buffer creation: each call reaches the device's own method with its
- * own arguments and returns that method's result, and the record keeps the call.
+ * scope push and pop, and its buffer, bind group, and compute pipeline creation: each call reaches
+ * the device's own method with its own arguments and returns that method's result, and the record
+ * keeps the call.
  *
  * @remarks
  * The recorders sit as own properties of the device and its queue, which shadow the prototype's
@@ -165,12 +169,17 @@ export function recordDevice(device: GPUDevice): DeviceRecord {
 		pushes: createRecorder<readonly [filter: GPUErrorFilter]>(),
 		pops: createRecorder<readonly []>(),
 		buffers: createRecorder<readonly [buffer: GPUBuffer]>(),
+		groups: createRecorder<readonly [group: GPUBindGroup]>(),
+		pipelines: createRecorder<readonly [descriptor: GPUComputePipelineDescriptor]>(),
 	}
 	const submit = device.queue.submit.bind(device.queue)
 	const write = device.queue.writeBuffer.bind(device.queue)
 	const push = device.pushErrorScope.bind(device)
 	const pop = device.popErrorScope.bind(device)
 	const create = device.createBuffer.bind(device)
+	const group = device.createBindGroup.bind(device)
+	const pipeline = device.createComputePipeline.bind(device)
+	const pending = device.createComputePipelineAsync.bind(device)
 	Object.defineProperty(device.queue, 'submit', {
 		configurable: true,
 		value: (buffers: Iterable<GPUCommandBuffer>) => {
@@ -211,6 +220,28 @@ export function recordDevice(device: GPUDevice): DeviceRecord {
 			const buffer = create(descriptor)
 			record.buffers.handler(buffer)
 			return buffer
+		},
+	})
+	Object.defineProperty(device, 'createBindGroup', {
+		configurable: true,
+		value: (descriptor: GPUBindGroupDescriptor) => {
+			const created = group(descriptor)
+			record.groups.handler(created)
+			return created
+		},
+	})
+	Object.defineProperty(device, 'createComputePipeline', {
+		configurable: true,
+		value: (descriptor: GPUComputePipelineDescriptor) => {
+			record.pipelines.handler(descriptor)
+			return pipeline(descriptor)
+		},
+	})
+	Object.defineProperty(device, 'createComputePipelineAsync', {
+		configurable: true,
+		value: (descriptor: GPUComputePipelineDescriptor) => {
+			record.pipelines.handler(descriptor)
+			return pending(descriptor)
 		},
 	})
 	return record
