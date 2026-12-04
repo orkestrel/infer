@@ -16,7 +16,7 @@ import type {
 	GraphicsForwardOptions,
 	LoadCommand,
 	MemoryLayout,
-	PassBindCache,
+	PassBindCacheInterface,
 	PassBinding,
 	PassDispatch,
 	PassPlanInput,
@@ -101,7 +101,6 @@ import {
 	countSequenceRows,
 	createPassBuffer,
 	createPassPipeline,
-	encodeCachedPass,
 	matchesDeltaStamp,
 	planPasses,
 	readCacheRow,
@@ -115,6 +114,7 @@ import {
 	yieldFrame,
 	yieldTurn,
 } from '../helpers.js'
+import { PassBindCache } from '../passes/PassBindCache.js'
 
 /**
  * Runs a backbone's whole forward pass on a WebGPU device with persistent uniform slabs, cached
@@ -153,10 +153,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #rotaryAxes: readonly number[]
 	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
 	readonly #pipelines = new Map<string, Promise<GPUComputePipeline>>()
-	readonly #bindCache: PassBindCache = {
-		storage: new Map(),
-		uniform: new Map(),
-	}
+	readonly #bindCache: PassBindCacheInterface = new PassBindCache()
 	readonly #batchSlots: Array<{
 		readonly pageIds: readonly number[]
 		readonly past: number
@@ -196,15 +193,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * Creates the graphics half of the forward seam over a device, allocates persistent uniform and
 	 * ping-pong staging buffers, and writes immutable base weights (plus optional adapter/section).
 	 *
-	 * @param device - The WebGPU device the forward runs on; destroyed on `destroy` only when `owned` is `true`
-	 * @param options - Context, base weights, optional adapter/patch, chunk/taper, and feature overrides
-	 * @param owned - If `true`, `destroy()` destroys `device`; if `false`, `device` is borrowed and stays open on `destroy()`
+	 * @param device - The WebGPU device the forward runs on; destroyed on `destroy` unless also passed as `options.device`
+	 * @param options - Context, base weights, optional borrowed device, adapter/patch, chunk/taper, and feature overrides
 	 */
-	constructor(
-		device: GPUDevice,
-		options: GraphicsForwardOptions,
-		owned: boolean = options.device === undefined,
-	) {
+	constructor(device: GPUDevice, options: GraphicsForwardOptions) {
 		if (options.device !== undefined && options.device !== device) {
 			throw new InferError(
 				'A graphics forward received a different options.device than its positional device.',
@@ -280,7 +272,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 		}
 		this.#device = device
-		this.#ownsDevice = owned
+		this.#ownsDevice = options.device === undefined
 		this.#context = context
 		this.#weights = weights
 		this.#chunk = chunk
@@ -1685,8 +1677,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
-		this.#bindCache.storage.clear()
-		this.#bindCache.uniform.clear()
+		this.#bindCache.clear()
 		this.#clearBatchSlots()
 		this.#batchSlotBuffer?.destroy()
 		this.#batchSlotBuffer = undefined
@@ -2058,7 +2049,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	// Clears cached storage bind groups when dynamic buffers (`adapter`, `section`, `rotary`) change.
 	#invalidateStorageBindGroups(): void {
 		this.#bufferEpoch += 1
-		this.#bindCache.storage.clear()
+		this.#bindCache.clear('storage')
 	}
 
 	// Returns the pipeline that runs a pass, compiling once per `(entry, compiledSource)` key.
@@ -2097,7 +2088,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		})
 		this.#uniformCapacity = nextSize
 		this.#uniformEpoch += 1
-		this.#bindCache.uniform.clear()
+		this.#bindCache.clear('uniform')
 		return this.#uniformBuffer
 	}
 
@@ -2227,14 +2218,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		uniformOffset: number,
 		uniformSize: number,
 	): void {
-		encodeCachedPass(
-			this.#device,
-			compute,
-			{
-				pipeline,
-				pipelineKey,
+		this.#bindCache.encode(this.#device, compute, {
+			pipeline,
+			key: pipelineKey,
+			storage: {
 				bindings: pass.bindings,
-				resolveBuffer: (index: number) => {
+				resolve: (index: number) => {
 					const buffer = buffers[index]
 					if (buffer === undefined) {
 						throw new InferError(
@@ -2244,15 +2233,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					}
 					return buffer
 				},
-				uniform,
-				uniformOffset,
-				uniformSize,
-				bufferEpoch: this.#bufferEpoch,
-				uniformEpoch: this.#uniformEpoch,
-				groups: pass.groups,
+				epoch: this.#bufferEpoch,
 			},
-			this.#bindCache,
-		)
+			uniform: {
+				buffer: uniform,
+				offset: uniformOffset,
+				size: uniformSize,
+				epoch: this.#uniformEpoch,
+			},
+			groups: pass.groups,
+		})
 	}
 
 	// Runs steps + readout and reads back one contiguous byte range from buffer 0 using persistent

@@ -8,6 +8,8 @@ import type {
 	BackboneInterface,
 	BackbonePoolOptions,
 	BackwardInterface,
+	BackwardPassBatchInterface,
+	BackwardPassBatchOptions,
 	BatchSchedulerInterface,
 	BatchSchedulerOptions,
 	ByteSourceInterface,
@@ -32,6 +34,8 @@ import type {
 	KernelForwardOptions,
 	InferJudgeOptions,
 	InferProviderOptions,
+	PassBindCacheInterface,
+	PassBindCacheOptions,
 	SamplerInterface,
 	SamplerOptions,
 	SchemaMaskInterface,
@@ -112,6 +116,7 @@ import {
 import { parseRangeResponse } from './parsers.js'
 import { Adapter } from './adapters/Adapter.js'
 import { Backbone } from './backbones/Backbone.js'
+import { BackwardPassBatch } from './backwards/BackwardPassBatch.js'
 import { GraphicsBackward } from './backwards/GraphicsBackward.js'
 import { KernelBackward } from './backwards/KernelBackward.js'
 import { ChatTemplate } from './chats/ChatTemplate.js'
@@ -125,6 +130,7 @@ import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { InferJudge } from './judges/InferJudge.js'
 import { SchemaMask } from './masks/SchemaMask.js'
+import { PassBindCache } from './passes/PassBindCache.js'
 import { BackbonePool } from './pools/BackbonePool.js'
 import { InferProvider } from './providers/InferProvider.js'
 import { Sampler } from './samplers/Sampler.js'
@@ -1192,7 +1198,7 @@ export async function createGraphicsForward(
 		owned,
 		'The graphics forward',
 		async () => {
-			const forward = new GraphicsForward(device, options, owned)
+			const forward = new GraphicsForward(device, owned ? options : { ...options, device })
 			await forward.warmup()
 			return forward
 		},
@@ -1236,7 +1242,45 @@ export async function createGraphicsBackward(
 		device,
 		owned,
 		'The graphics backward engine',
-		() => new GraphicsBackward(device, options, owned),
+		() => new GraphicsBackward(device, owned ? options : { ...options, device }),
 		signal,
 	)
+}
+
+/**
+ * Creates a WebGPU group-0 storage and group-1 uniform bind-group cache with an optional maximum
+ * uniform-entry cap.
+ *
+ * @param options - Optional bind-group cache configuration (`limit`)
+ * @returns The bind-group cache
+ *
+ * @example
+ * ```ts
+ * const cache = createPassBindCache({ limit: 32_768 })
+ * cache.clear('storage')
+ * ```
+ */
+export function createPassBindCache(options?: PassBindCacheOptions): PassBindCacheInterface {
+	return new PassBindCache(options)
+}
+
+/**
+ * Creates a per-call WebGPU command-encoding batch for `GraphicsBackward` over a live device and
+ * preallocated uniform staging slab.
+ *
+ * @param device - The live WebGPU device receiving encoded commands
+ * @param options - The GPU uniform slab and host-side `Uint32Array` staging buffer
+ * @returns The backward pass batch
+ *
+ * @example
+ * ```ts
+ * const batch = createBackwardPassBatch(device, { slab: uniformSlab, host: uniformHost })
+ * batch.flush()
+ * ```
+ */
+export function createBackwardPassBatch(
+	device: GPUDevice,
+	options: BackwardPassBatchOptions,
+): BackwardPassBatchInterface {
+	return new BackwardPassBatch(device, options)
 }

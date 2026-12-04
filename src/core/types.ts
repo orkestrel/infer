@@ -7161,69 +7161,164 @@ export interface GraphicsDeviceOptions {
 }
 
 /**
- * Holds reusable storage and uniform bind-group caches for `encodeCachedPass`.
+ * Selects which cached `GPUBindGroup` map `PassBindCache.clear` invalidates.
  *
  * @example
  * ```ts
- * const cache: PassBindCache = { storage: new Map(), uniform: new Map() }
+ * const target: PassBindTarget = 'storage'
  * ```
  */
-export interface PassBindCache {
-	/** Holds cached group-0 storage bind groups keyed by pipeline, buffer epoch, and slices. */
-	readonly storage: Map<string, GPUBindGroup>
-	/** Holds cached group-1 uniform bind groups keyed by pipeline, uniform epoch, and slice. */
-	readonly uniform: Map<string, GPUBindGroup>
-	/** Holds an optional maximum entry count before the uniform bind-group cache clears. */
-	readonly uniformLimit?: number
+export type PassBindTarget = 'storage' | 'uniform'
+
+/**
+ * Configures `PassBindCache` with an optional maximum uniform bind-group entry cap.
+ *
+ * @example
+ * ```ts
+ * const options: PassBindCacheOptions = { limit: 32_768 }
+ * ```
+ */
+export interface PassBindCacheOptions {
+	/** Holds the optional maximum uniform bind-group entry count before clearing. */
+	readonly limit?: number
 }
 
 /**
- * Carries one compute pass dispatch for `encodeCachedPass`: its compiled pipeline, cache key,
- * storage bindings, buffer resolver, uniform slice, invalidation epochs, and workgroup counts.
+ * Describes the group-0 storage bindings, buffer resolver, and storage invalidation epoch for
+ * `PassBindCache.encode`.
  *
  * @example
  * ```ts
- * const input: CachedPassInput = { pipeline, pipelineKey, bindings, resolveBuffer, uniform, uniformOffset: 0, uniformSize: 256, bufferEpoch: 0, uniformEpoch: 0, groups: [1, 1, 1] }
+ * const storage: PassBindStorage = { bindings, resolve: () => buffer, epoch: 0 }
  * ```
  */
-export interface CachedPassInput {
-	/** Holds the compiled WebGPU compute pipeline to bind. */
-	readonly pipeline: GPUComputePipeline
-	/** Holds the unique cache key identifying `pipeline`. */
-	readonly pipelineKey: string
+export interface PassBindStorage {
 	/** Holds the ordered group-0 storage buffer bindings. */
 	readonly bindings: readonly PassBinding[]
 	/** Resolves a logical pass buffer index to its live `GPUBuffer`. */
-	readonly resolveBuffer: (index: number) => GPUBuffer
-	/** Holds the group-1 uniform buffer backing this dispatch. */
-	readonly uniform: GPUBuffer
-	/** Holds the byte offset into `uniform`. */
-	readonly uniformOffset: number
-	/** Holds the byte length of the uniform slice. */
-	readonly uniformSize: number
+	readonly resolve: (index: number) => GPUBuffer
 	/** Holds the storage-buffer generation incremented whenever dynamic storage buffers rotate. */
-	readonly bufferEpoch: number
+	readonly epoch: number
+}
+
+/**
+ * Describes the group-1 uniform buffer slice and uniform invalidation epoch for
+ * `PassBindCache.encode`.
+ *
+ * @example
+ * ```ts
+ * const uniform: PassBindUniform = { buffer, offset: 0, size: 256, epoch: 0 }
+ * ```
+ */
+export interface PassBindUniform {
+	/** Holds the group-1 uniform buffer backing this dispatch. */
+	readonly buffer: GPUBuffer
+	/** Holds the byte offset into `buffer`. */
+	readonly offset: number
+	/** Holds the byte length of the uniform slice. */
+	readonly size: number
 	/** Holds the uniform-buffer generation incremented whenever the uniform buffer rotates. */
-	readonly uniformEpoch: number
+	readonly epoch: number
+}
+
+/**
+ * Carries one compute pass dispatch for `PassBindCache.encode`: its compiled pipeline, cache key,
+ * storage bindings, uniform slice, and workgroup counts.
+ *
+ * @example
+ * ```ts
+ * const input: PassBindInput = { pipeline, key: 'example', storage, uniform, groups: [1, 1, 1] }
+ * ```
+ */
+export interface PassBindInput {
+	/** Holds the compiled WebGPU compute pipeline to bind. */
+	readonly pipeline: GPUComputePipeline
+	/** Holds the unique cache key identifying `pipeline`. */
+	readonly key: string
+	/** Holds group-0 storage bindings, buffer resolver, and storage invalidation epoch. */
+	readonly storage: PassBindStorage
+	/** Holds the group-1 uniform buffer slice and uniform invalidation epoch. */
+	readonly uniform: PassBindUniform
 	/** Holds the `[x, y, z]` compute workgroup counts. */
 	readonly groups: readonly [number, number, number]
 }
 
 /**
- * Holds per-call WebGPU command-encoding state for one `GraphicsBackward` `accumulate` or `step`
- * invocation so in-progress encoders, coalesced compute passes, and uniform slab cursors do not
- * persist across calls.
+ * Caches WebGPU group-0 storage and group-1 uniform `GPUBindGroup` instances keyed by pipeline,
+ * invalidation epoch, and byte slices for compute pass encoding.
  *
  * @example
  * ```ts
- * const batch: BackwardBatch = { encoder: [undefined], computePass: [undefined], cursors: new Float64Array(2) }
+ * const cache: PassBindCacheInterface = createPassBindCache({ limit: 32_768 })
+ * cache.clear('storage')
  * ```
  */
-export interface BackwardBatch {
-	/** Holds the single-element slot for the active command encoder, or `undefined` before the first command. */
-	readonly encoder: [GPUCommandEncoder | undefined]
-	/** Holds the single-element slot for the open coalesced compute pass encoder, or `undefined` when closed. */
-	readonly computePass: [GPUComputePassEncoder | undefined]
-	/** Holds `[uniformSlot, sliceStart]` cursors for the active invocation. */
-	readonly cursors: Float64Array<ArrayBuffer>
+export interface PassBindCacheInterface {
+	/**
+	 * Encodes one compute dispatch into an open pass using cached group-0 storage and group-1
+	 * uniform bind groups.
+	 *
+	 * @param device - The live WebGPU device used to create uncached bind groups
+	 * @param pass - The open compute pass encoder to dispatch into
+	 * @param input - Pipeline, cache key, storage bindings, uniform slice, and workgroup counts
+	 */
+	encode(device: GPUDevice, pass: GPUComputePassEncoder, input: PassBindInput): void
+	/**
+	 * Clears cached storage bind groups, uniform bind groups, or both when `target` is omitted.
+	 *
+	 * @param target - Optional bind-group table to invalidate; clears both when omitted
+	 */
+	clear(target?: PassBindTarget): void
+}
+
+/**
+ * Configures `BackwardPassBatch` with the GPU uniform slab and host staging array for one
+ * `GraphicsBackward` call.
+ *
+ * @example
+ * ```ts
+ * const options: BackwardPassBatchOptions = { slab: uniformSlab, host: new Uint32Array(64) }
+ * ```
+ */
+export interface BackwardPassBatchOptions {
+	/** Holds the GPU uniform buffer backing staged 256-byte uniform slots. */
+	readonly slab: GPUBuffer
+	/** Holds the host-side `Uint32Array` staging buffer uploaded to `slab` on flush. */
+	readonly host: Uint32Array
+}
+
+/**
+ * Holds per-call WebGPU command-encoding state for one `GraphicsBackward` `accumulate` or `step`
+ * invocation so in-progress encoders, coalesced compute passes, uniform slab cursors, and
+ * cooperative frame slice timers stay scoped to the active call.
+ *
+ * @example
+ * ```ts
+ * const batch: BackwardPassBatchInterface = createBackwardPassBatch(device, { slab, host })
+ * batch.flush()
+ * ```
+ */
+export interface BackwardPassBatchInterface {
+	/** Ends the active coalesced compute pass before non-compute encoder commands or submission. */
+	end(): void
+	/** Opens or returns the active command encoder with no open compute pass, flushing if the uniform slab is full. */
+	prepare(): GPUCommandEncoder
+	/** Opens or returns the active coalesced compute pass, flushing first if the uniform slab is full. */
+	open(): GPUComputePassEncoder
+	/**
+	 * Stages uniform parameters into the next 256-byte slot and returns its dynamic byte offset.
+	 *
+	 * @param parameters - Unsigned 32-bit uniform words for one compute dispatch
+	 * @returns The byte offset of the staged uniform slot in the uniform slab
+	 */
+	stage(parameters: readonly number[]): number
+	/** Uploads staged uniforms and submits the active command encoder batch. */
+	flush(): void
+	/**
+	 * Yields cooperatively when the current main-thread slice exceeds `FRAME_SLICE_MS` and checks
+	 * `signal` for cancellation.
+	 *
+	 * @param signal - Cancels the pass; rejects with `ABORT` when aborted
+	 */
+	pause(signal?: AbortSignal): Promise<void>
 }

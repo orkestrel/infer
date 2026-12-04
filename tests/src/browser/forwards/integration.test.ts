@@ -1485,11 +1485,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		// Prove an owned device transitions to lost with reason 'destroyed' on destroy().
 		const { device: ownedDevice } = await openPassDevice()
 		const ownedLoss = ownedDevice.lost
-		const ownedForward = new GraphicsForward(
-			ownedDevice,
-			{ context: options.context, weights: options.weights },
-			true,
-		)
+		const ownedForward = new GraphicsForward(ownedDevice, {
+			context: options.context,
+			weights: options.weights,
+		})
 		await ownedForward.destroy()
 		expect((await ownedLoss).reason).toBe('destroyed')
 	})

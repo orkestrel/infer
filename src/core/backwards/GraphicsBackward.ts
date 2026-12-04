@@ -2,8 +2,8 @@ import type {
 	AdapterOptions,
 	AdapterPair,
 	AttentionLayout,
-	BackwardBatch,
 	BackwardInterface,
+	BackwardPassBatchInterface,
 	BlockLayout,
 	CompactTensor,
 	DeltaLayout,
@@ -19,7 +19,7 @@ import type {
 	MatrixLayout,
 	OptimizerStep,
 	ParameterState,
-	PassBindCache,
+	PassBindCacheInterface,
 	PassBinding,
 	PassDispatch,
 	SectionEntry,
@@ -44,7 +44,6 @@ import {
 	BLOCK_TENSORS,
 	CONVOLUTION_TAPS,
 	DELTA_WY_CHUNK,
-	FRAME_SLICE_MS,
 	GGUF_BLOCKS,
 	PASS_DECODE,
 	PASS_GEMM_MIN,
@@ -93,7 +92,6 @@ import {
 	computeTensorDimensions,
 	decodeCompactTensor,
 	digestParameterPayload,
-	encodeCachedPass,
 	encodeCompactTensor,
 	fillAdapterDown,
 	quoteFaultText,
@@ -106,9 +104,10 @@ import {
 	resolvePassShader,
 	resolveSectionTargets,
 	selectLisaLayers,
-	yieldFrame,
 } from '../helpers.js'
+import { PassBindCache } from '../passes/PassBindCache.js'
 import { isParameterState } from '../validators.js'
+import { BackwardPassBatch } from './BackwardPassBatch.js'
 
 /**
  * Runs analytical WebGPU backward passes (full `f32` in `strict` mode, or `shader-f16` / `f16`
@@ -153,11 +152,9 @@ export class GraphicsBackward implements BackwardInterface {
 	)
 	readonly #scalarStaging: GPUBuffer
 	readonly #pipelines = new Map<string, GPUComputePipeline>()
-	readonly #bindCache: PassBindCache = {
-		storage: new Map(),
-		uniform: new Map(),
-		uniformLimit: BACKWARD_LIMITS.bindGroupCapacity,
-	}
+	readonly #bindCache: PassBindCacheInterface = new PassBindCache({
+		limit: BACKWARD_LIMITS.bindGroupCapacity,
+	})
 	readonly #view: Float32Array
 	#bufferEpoch = 0
 	#scalarBuf: GPUBuffer
@@ -200,15 +197,10 @@ export class GraphicsBackward implements BackwardInterface {
 	/**
 	 * Creates a WebGPU backward engine over a started device, executor context, and base weights.
 	 *
-	 * @param device - The WebGPU device the engine runs on; destroyed on `destroy` only when `owned` is `true`
-	 * @param options - Context, base weight layout, optional base digest, and shader features
-	 * @param owned - If `true`, `destroy()` destroys `device`; if `false`, `device` is borrowed and stays open on `destroy()`
+	 * @param device - The WebGPU device the engine runs on; destroyed on `destroy` unless also passed as `options.device`
+	 * @param options - Context, base weight layout, optional base digest, optional borrowed device, and shader features
 	 */
-	constructor(
-		device: GPUDevice,
-		options: GraphicsBackwardOptions,
-		owned: boolean = options.device === undefined,
-	) {
+	constructor(device: GPUDevice, options: GraphicsBackwardOptions) {
 		if (options.device !== undefined && options.device !== device) {
 			throw new InferError(
 				'A graphics backward engine received a different options.device than its positional device.',
@@ -239,7 +231,7 @@ export class GraphicsBackward implements BackwardInterface {
 			)
 		}
 		this.#device = device
-		this.#ownsDevice = owned
+		this.#ownsDevice = options.device === undefined
 		this.#context = options.context
 		this.#weights = options.weights
 		this.#base = options.base
@@ -790,8 +782,7 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#overlayMeta.clear()
 		this.#lisaActive.clear()
 		this.#pipelines.clear()
-		this.#bindCache.storage.clear()
-		this.#bindCache.uniform.clear()
+		this.#bindCache.clear()
 		this.#weightsBuffer.destroy()
 		this.#uniformSlab.destroy()
 		this.#scalarStaging.destroy()
@@ -813,23 +804,16 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Creates a fresh per-call batch encoder state for one accumulate or step invocation.
-	#createBatch(): BackwardBatch {
-		const cursors = new Float64Array(2)
-		cursors[1] = performance.now()
-		return {
-			encoder: [undefined],
-			computePass: [undefined],
-			cursors,
-		}
+	#createBatch(): BackwardPassBatchInterface {
+		return new BackwardPassBatch(this.#device, {
+			slab: this.#uniformSlab,
+			host: this.#uniformHost,
+		})
 	}
 
 	// Yields cooperatively when the current main-thread slice exceeds FRAME_SLICE_MS.
-	async #maybeYield(batch: BackwardBatch, signal?: AbortSignal): Promise<void> {
-		if (performance.now() - (batch.cursors[1] ?? 0) > FRAME_SLICE_MS) {
-			await yieldFrame()
-			batch.cursors[1] = performance.now()
-		}
-		checkSignal(signal, 'The backward pass')
+	async #maybeYield(batch: BackwardPassBatchInterface, signal?: AbortSignal): Promise<void> {
+		await batch.pause(signal)
 	}
 
 	// Checks that a single GPUBuffer allocation respects both device limits and the 2 GiB ceiling.
@@ -848,7 +832,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const size = Math.max(16, alignOffset(bytes, 4))
 		this.#checkBufferBound(size, label)
 		this.#bufferEpoch += 1
-		this.#bindCache.storage.clear()
+		this.#bindCache.clear('storage')
 		return this.#device.createBuffer({
 			size,
 			usage: PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination,
@@ -1932,72 +1916,28 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Ends the active coalesced compute pass before non-compute encoder commands or submission.
-	#closeComputePass(batch: BackwardBatch): void {
-		const computePass = batch.computePass[0]
-		if (computePass === undefined) return
-		computePass.end()
-		batch.computePass[0] = undefined
+	#closeComputePass(batch: BackwardPassBatchInterface): void {
+		batch.end()
 	}
 
 	// Opens or returns the active command encoder with no open compute pass, flushing if full.
-	#ensureEncoder(batch: BackwardBatch): GPUCommandEncoder {
-		this.#closeComputePass(batch)
-		if ((batch.cursors[0] ?? 0) >= BACKWARD_LIMITS.uniformCapacity) {
-			this.#flushBatch(batch)
-		}
-		const current = batch.encoder[0]
-		if (current !== undefined) return current
-		const created = this.#device.createCommandEncoder()
-		batch.encoder[0] = created
-		return created
+	#ensureEncoder(batch: BackwardPassBatchInterface): GPUCommandEncoder {
+		return batch.prepare()
 	}
 
 	// Opens or returns the active coalesced compute pass, flushing first if the uniform slab is full.
-	#ensureComputePass(batch: BackwardBatch): GPUComputePassEncoder {
-		if ((batch.cursors[0] ?? 0) >= BACKWARD_LIMITS.uniformCapacity) {
-			this.#flushBatch(batch)
-		}
-		const encoder = batch.encoder[0] ?? this.#device.createCommandEncoder()
-		batch.encoder[0] = encoder
-		const current = batch.computePass[0]
-		if (current !== undefined) return current
-		const created = encoder.beginComputePass()
-		batch.computePass[0] = created
-		return created
+	#ensureComputePass(batch: BackwardPassBatchInterface): GPUComputePassEncoder {
+		return batch.open()
 	}
 
 	// Uploads staged uniforms and submits the active command encoder batch.
-	#flushBatch(batch: BackwardBatch): void {
-		this.#closeComputePass(batch)
-		const encoder = batch.encoder[0]
-		if (encoder === undefined) return
-		const usedSlots = batch.cursors[0] ?? 0
-		if (usedSlots > 0) {
-			this.#device.queue.writeBuffer(
-				this.#uniformSlab,
-				0,
-				this.#uniformHost.buffer,
-				0,
-				usedSlots * BACKWARD_LIMITS.uniformStride,
-			)
-		}
-		this.#device.queue.submit([encoder.finish()])
-		batch.encoder[0] = undefined
-		batch.cursors[0] = 0
+	#flushBatch(batch: BackwardPassBatchInterface): void {
+		batch.flush()
 	}
 
 	// Stages uniform parameters into the next 256-byte slot and returns its dynamic offset.
-	#writeUniformSlot(batch: BackwardBatch, parameters: readonly number[]): number {
-		if ((batch.cursors[0] ?? 0) >= BACKWARD_LIMITS.uniformCapacity) {
-			this.#flushBatch(batch)
-		}
-		const slot = batch.cursors[0] ?? 0
-		batch.cursors[0] = slot + 1
-		const base = slot * BACKWARD_LIMITS.uniformWords
-		for (let i = 0; i < parameters.length; i += 1) {
-			this.#uniformHost[base + i] = parameters[i] ?? 0
-		}
-		return slot * BACKWARD_LIMITS.uniformStride
+	#writeUniformSlot(batch: BackwardPassBatchInterface, parameters: readonly number[]): number {
+		return batch.stage(parameters)
 	}
 
 	// Returns a cached compute pipeline and its cache key compiled for a core PassDispatch.
@@ -2041,7 +1981,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Encodes one compute dispatch into the coalesced pass using cached storage and uniform bind groups.
 	#encodeCachedPass(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		pipeline: GPUComputePipeline,
 		pipelineKey: string,
 		bindings: readonly PassBinding[],
@@ -2050,27 +1990,26 @@ export class GraphicsBackward implements BackwardInterface {
 	): void {
 		const pass = this.#ensureComputePass(batch)
 		const uniformOffset = this.#writeUniformSlot(batch, parameters)
-		encodeCachedPass(
-			this.#device,
-			pass,
-			{
-				pipeline,
-				pipelineKey,
+		this.#bindCache.encode(this.#device, pass, {
+			pipeline,
+			key: pipelineKey,
+			storage: {
 				bindings,
-				resolveBuffer: (index: number) => this.#resolveBuffer(index),
-				uniform: this.#uniformSlab,
-				uniformOffset,
-				uniformSize: BACKWARD_LIMITS.uniformStride,
-				bufferEpoch: this.#bufferEpoch,
-				uniformEpoch: 0,
-				groups,
+				resolve: (index: number) => this.#resolveBuffer(index),
+				epoch: this.#bufferEpoch,
 			},
-			this.#bindCache,
-		)
+			uniform: {
+				buffer: this.#uniformSlab,
+				offset: uniformOffset,
+				size: BACKWARD_LIMITS.uniformStride,
+				epoch: 0,
+			},
+			groups,
+		})
 	}
 
 	// Dispatches one core PassDispatch onto the coalesced compute pass.
-	#dispatchCorePass(batch: BackwardBatch, dispatch: PassDispatch): void {
+	#dispatchCorePass(batch: BackwardPassBatchInterface, dispatch: PassDispatch): void {
 		const [pipeline, key] = this.#resolveCorePipeline(dispatch)
 		this.#encodeCachedPass(
 			batch,
@@ -2084,7 +2023,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches one BACKWARD_PASS_SOURCES compute kernel onto the coalesced compute pass.
 	#dispatchBackwardPass(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		name: keyof typeof BACKWARD_PASS_SOURCES,
 		entry: string,
 		bindings: readonly PassBinding[],
@@ -2097,7 +2036,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Copies a float slice from #blockEntryBuf into #workBuf.
 	#copyEntryToWork(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		t0: number,
 		count: number,
@@ -2116,7 +2055,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Copies a float slice from #workBuf into #blockEntryBuf.
 	#copyWorkToEntry(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		srcFloatOff: number,
 		layer: number,
 		t0: number,
@@ -2134,7 +2073,12 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Copies a float slice from #dResidualBuf into #workBuf.
-	#copyDResToWork(batch: BackwardBatch, t0: number, count: number, dstFloatOff: number): void {
+	#copyDResToWork(
+		batch: BackwardPassBatchInterface,
+		t0: number,
+		count: number,
+		dstFloatOff: number,
+	): void {
 		const { dimension } = this.#context.architecture
 		const encoder = this.#ensureEncoder(batch)
 		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined) {
@@ -2149,7 +2093,12 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Copies a float slice from #workBuf into #dResidualBuf.
-	#copyWorkToDRes(batch: BackwardBatch, srcFloatOff: number, t0: number, count: number): void {
+	#copyWorkToDRes(
+		batch: BackwardPassBatchInterface,
+		srcFloatOff: number,
+		t0: number,
+		count: number,
+	): void {
 		const { dimension } = this.#context.architecture
 		const encoder = this.#ensureEncoder(batch)
 		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined) {
@@ -2165,7 +2114,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Copies a float range from #workBuf into #deltaBoundsBuf.
 	#copyWorkToBounds(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		srcFloatOff: number,
 		dstFloatOff: number,
 		floats: number,
@@ -2184,7 +2133,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Copies a float range from #deltaBoundsBuf into #workBuf.
 	#copyBoundsToWork(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		srcFloatOff: number,
 		dstFloatOff: number,
 		floats: number,
@@ -2202,7 +2151,11 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Zeroes a float range in #workBuf.
-	#zeroWorkRange(batch: BackwardBatch, offsetFloats: number, lengthFloats: number): void {
+	#zeroWorkRange(
+		batch: BackwardPassBatchInterface,
+		offsetFloats: number,
+		lengthFloats: number,
+	): void {
 		if (lengthFloats <= 0 || this.#workBuf === undefined) return
 		const encoder = this.#ensureEncoder(batch)
 		encoder.clearBuffer(this.#workBuf, offsetFloats * 4, lengthFloats * 4)
@@ -2210,7 +2163,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches scaleCopy (`dst (+)= scale * src`) inside #workBuf.
 	#scaleCopy(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly source: number
 			readonly sourceStride: number
@@ -2245,7 +2198,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs RMSNorm forward on GPU honoring section overrides.
 	#normalizeForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly layer: number | undefined
 			readonly target: SectionTarget
@@ -2286,7 +2239,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs RMSNorm backward (`dx`, plus `dgain` if active in section mode) on GPU.
 	#normalizeBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly layer: number | undefined
 			readonly target: SectionTarget
@@ -2344,7 +2297,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs fused or single linear forward (base + section overrides + LoRA adapters) on GPU.
 	#linearGroupForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly runs: readonly MatrixLayout[]
 			readonly columns: number
@@ -2444,7 +2397,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs fused or single linear backward (dX += dY @ W, dW += dY^T @ X, LoRA dA/dB/dX) on GPU.
 	#linearGroupBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly runs: readonly MatrixLayout[]
 			readonly columns: number
@@ -2630,7 +2583,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Embeds all tokens into blockEntry[0] in segments.
 	#embedForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		tokens: Uint32Array,
 		totalLen: number,
 		wl: GraphicsWorkLayout,
@@ -2673,7 +2626,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one attention block forward for segment `[startPos, startPos + count)` -> blockEntry[layer + 1].
 	#attentionBlockForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		block: AttentionLayout,
 		startPos: number,
@@ -2891,7 +2844,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one delta block forward for segment `[startPos, startPos + count)` -> blockEntry[layer + 1].
 	#deltaBlockForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		block: DeltaLayout,
 		startPos: number,
@@ -3193,7 +3146,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Advances the 3-row convolution history window in #workBuf after a segment of `count` rows.
 	#advanceConvWindow(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		convWin: number,
 		preConv: number,
 		count: number,
@@ -3264,7 +3217,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one block's feed-forward half forward in #workBuf (`xSeg += ffn(xSeg)`).
 	#feedForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		block: BlockLayout,
 		count: number,
@@ -3333,7 +3286,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs FFN recomputation + backward in #workBuf: input `wl.residual.middle` and `wl.residual.gradients.output`, output `wl.residual.gradients.middle = dOut + dXMidFromFfn`.
 	#feedBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		block: BlockLayout,
 		count: number,
@@ -3449,7 +3402,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs final RMSNorm + strip-mined cross-entropy forward & backward on GPU.
 	#readoutBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		totalRows: number,
 		prompt: number,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
@@ -3518,7 +3471,8 @@ export class GraphicsBackward implements BackwardInterface {
 				const targetStart = hitStart + batchStart + 1
 
 				// Pass 1: online logsumexp across vocabulary strips (and pack shifted f16 cache when active).
-				for (let v0 = 0, stripIndex = 0; v0 < vocabulary; v0 += stripWidth, stripIndex += 1) {
+				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+					const stripIndex = Math.floor(v0 / stripWidth)
 					const vRows = Math.min(stripWidth, vocabulary - v0)
 					this.#dispatchReadoutForward(
 						batch,
@@ -3599,7 +3553,8 @@ export class GraphicsBackward implements BackwardInterface {
 				)
 
 				// Pass 2: form dZ strip (from f16 readout cache or full f32 recompute) and accumulate dNormed += dZ @ W_out (+ dW_out if active).
-				for (let v0 = 0, stripIndex = 0; v0 < vocabulary; v0 += stripWidth, stripIndex += 1) {
+				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
+					const stripIndex = Math.floor(v0 / stripWidth)
 					const vRows = Math.min(stripWidth, vocabulary - v0)
 					if (useCache) {
 						const stripPairs = Math.ceil(vRows / 2)
@@ -3761,7 +3716,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches one repacked Q8_0 vocabulary strip transpose (`dNormed += dZ @ W_out`).
 	#dispatchReadoutQ8Transpose(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		readoutBase: MatrixLayout,
 		v0: number,
 		vRows: number,
@@ -3800,7 +3755,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches one vocabulary strip readout forward matmul.
 	#dispatchReadoutForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		readoutSec:
 			| {
 					readonly buffer: number
@@ -3870,7 +3825,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one attention block backward across all segments in reverse order on GPU.
 	#attentionBlockBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		block: AttentionLayout,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
@@ -4467,7 +4422,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one DeltaNet block backward in reverse segment order with exact dS and dsFuture handoffs.
 	#deltaBlockBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		layer: number,
 		block: DeltaLayout,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
@@ -5096,7 +5051,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Scatter-adds dResidual into active token_embd gradients on GPU.
 	#scatterEmbeddingGrad(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		totalLen: number,
 		embGradOffset: number,
 		_wl: GraphicsWorkLayout,
@@ -5159,7 +5114,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches deltaDecayBwd.logDecayFwd to compute non-positive g_t = softplus(alpha + bias) * factor <= 0.
 	#dispatchDeltaLogDecay(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		state: PassBinding,
 		layer: number,
 		block: DeltaLayout,
@@ -5192,7 +5147,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches Difference-Form Compact WY C = 64 forward recurrence across chunks.
 	#dispatchDeltaWYForward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly state: PassBinding
 			readonly qOffset: number
@@ -5321,7 +5276,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches Difference-Form Compact WY C = 64 backward recurrence across chunks and grouped Q/K reduction.
 	#dispatchDeltaWYBackward(
-		batch: BackwardBatch,
+		batch: BackwardPassBatchInterface,
 		options: {
 			readonly state: PassBinding
 			readonly qOffset: number

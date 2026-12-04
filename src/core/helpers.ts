@@ -43,7 +43,6 @@ import type {
 	BlockLayout,
 	BlockMixer,
 	CacheFormat,
-	CachedPassInput,
 	CheckFault,
 	CheckpointTensor,
 	CompactDither,
@@ -65,7 +64,6 @@ import type {
 	ExpertCommand,
 	ExpertFeedLayout,
 	GraphicsDeviceOptions,
-	PassBindCache,
 	ExpertLookaheadResult,
 	ExpertRoute,
 	ExpertScratchLayout,
@@ -30701,82 +30699,4 @@ export async function verifyGraphicsStartup<T extends { destroy(): Promise<void>
 		throw cause
 	}
 	return engine
-}
-
-/**
- * Encodes one compute dispatch into an open pass using cached group-0 storage and group-1 uniform
- * bind groups keyed by pipeline, buffer/uniform epochs, and byte slices.
- *
- * @param device - The live WebGPU device used to create uncached bind groups
- * @param compute - The open compute pass encoder to dispatch into
- * @param input - Pipeline, cache key, bindings, buffer resolver, uniform slice, and workgroup counts
- * @param cache - Reusable storage and uniform bind-group maps and epochs
- *
- * @example
- * ```ts
- * encodeCachedPass(device, compute, input, cache)
- * ```
- */
-export function encodeCachedPass(
-	device: GPUDevice,
-	compute: GPUComputePassEncoder,
-	input: CachedPassInput,
-	cache: PassBindCache,
-): void {
-	const {
-		pipeline,
-		pipelineKey,
-		bindings,
-		resolveBuffer,
-		uniform,
-		uniformOffset,
-		uniformSize,
-		bufferEpoch,
-		uniformEpoch,
-		groups,
-	} = input
-	const storageKey = `${pipelineKey}|${bufferEpoch}|${bindings
-		.map((binding) => `${binding.buffer}:${binding.offset}:${binding.size}`)
-		.join(',')}`
-	const cachedStorage = cache.storage.get(storageKey)
-	const storageGroup =
-		cachedStorage ??
-		device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(0),
-			entries: bindings.map((binding, index) => ({
-				binding: index,
-				resource: {
-					buffer: resolveBuffer(binding.buffer),
-					offset: binding.offset,
-					size: binding.size,
-				},
-			})),
-		})
-	if (cachedStorage === undefined) {
-		cache.storage.set(storageKey, storageGroup)
-	}
-	const uniformKey = `${pipelineKey}|${uniformEpoch}|${uniformOffset}:${uniformSize}`
-	const cachedUniform = cache.uniform.get(uniformKey)
-	const uniformGroup =
-		cachedUniform ??
-		device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(1),
-			entries: [
-				{
-					binding: 0,
-					resource: { buffer: uniform, offset: uniformOffset, size: uniformSize },
-				},
-			],
-		})
-	if (cachedUniform === undefined) {
-		if (cache.uniformLimit !== undefined && cache.uniform.size >= cache.uniformLimit) {
-			cache.uniform.clear()
-		}
-		cache.uniform.set(uniformKey, uniformGroup)
-	}
-	compute.setPipeline(pipeline)
-	compute.setBindGroup(0, storageGroup)
-	compute.setBindGroup(1, uniformGroup)
-	const [x, y, z] = groups
-	compute.dispatchWorkgroups(x, y, z)
 }
