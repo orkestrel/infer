@@ -701,5 +701,16 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		await expect(
 			createGraphicsBackward({ context: scaledContext, weights: denseOptions.weights }),
 		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+
+		const attentionScaledContext = {
+			...denseOptions.context,
+			architecture: {
+				...denseOptions.context.architecture,
+				scales: Object.freeze({ embedding: 1, attention: 0.0625, residual: 1, logit: 1 }),
+			},
+		}
+		await expect(
+			createGraphicsBackward({ context: attentionScaledContext, weights: denseOptions.weights }),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
 	})
 })

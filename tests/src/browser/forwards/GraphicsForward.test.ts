@@ -1436,5 +1436,19 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await expect(createGraphicsForward(scaledOptions)).rejects.toMatchObject({
 			code: 'UNSUPPORTED',
 		})
+
+		const attentionScaledOptions = {
+			...denseOptions,
+			context: {
+				...denseOptions.context,
+				architecture: {
+					...denseOptions.context.architecture,
+					scales: Object.freeze({ embedding: 1, attention: 0.0625, residual: 1, logit: 1 }),
+				},
+			},
+		}
+		await expect(createGraphicsForward(attentionScaledOptions)).rejects.toMatchObject({
+			code: 'UNSUPPORTED',
+		})
 	})
 })

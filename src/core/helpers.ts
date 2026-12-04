@@ -6492,9 +6492,9 @@ export function emitPosition(strict: boolean): readonly number[] {
 }
 
 /**
- * Emits the shared prologue of `emitAttend` and `emitAttendTile`: derives the element head stride,
- * query pitch, score scratch offset, reinterprets `bits` as the `f32` attention scale, and
- * initializes the work-item loop counter.
+ * Emits the shared prologue of `emitAttend` and `emitAttendTile`: derives the byte head width and
+ * key/value stride, reinterprets `bits` as the `f32` attention scale, and initializes the work-item
+ * loop counter.
  *
  * @returns The WebAssembly instructions for the shared attention prologue
  *
@@ -29920,6 +29920,7 @@ export function forwardExperts(
  * @param count - Number of tokens
  * @param strict - If `true`, exponentiates with `exponentiate`; if `false`, `Math.exp`
  * @returns Selected expert indices and renormalized routing weights
+ * @throws {@link InferError} With code `ARGUMENT` if any router logit is non-finite (`NaN` or `±Infinity`)
  *
  * @example
  * ```ts

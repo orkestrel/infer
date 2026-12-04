@@ -2,6 +2,7 @@ import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
 	Backbone,
+	computeLookaheadResult,
 	computeMemoryLayout,
 	isInferError,
 	KernelForward,
@@ -767,10 +768,18 @@ describe('KernelForward', () => {
 				expect(layer0.result.hits).toBe(0)
 				expect(layer0.result.misses).toBe(layer0.experts.length)
 				expect(layer0.result.misses).toBeGreaterThan(0)
-				// Layer 1 receives lookahead staging from layer 0 before verify runs.
+				// Layer 0 lookahead stages layer 1 before layer 0 miss-staging and before layer 1 verify.
+				const preStagedLayer1 = requireValue(recording.stages[0], 'layer 1 pre-verify stage')
+				expect(preStagedLayer1.layer).toBe(1)
+				expect(preStagedLayer1.experts.length).toBeGreaterThan(0)
+				const layer0MissStage = requireValue(recording.stages[1], 'layer 0 miss stage')
+				expect(layer0MissStage.layer).toBe(0)
 				const layer1 = requireValue(recording.verifications[1], 'layer 1 verification')
 				expect(layer1.layer).toBe(1)
-				expect(layer1.result.hits + layer1.result.misses).toBe(layer1.experts.length)
+				expect(layer1.result).toStrictEqual(
+					computeLookaheadResult(preStagedLayer1.experts, layer1.experts),
+				)
+				expect(layer1.result.hits).toBeGreaterThan(0)
 			}
 
 			// Throwing pager hooks propagate cleanly out of predict().

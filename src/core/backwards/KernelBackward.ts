@@ -2236,7 +2236,7 @@ export class KernelBackward implements BackwardInterface {
 		)
 		const route = computeExpertRoute(logitsSlice, moe.experts, moe.active, count, strict)
 		const normedRows = view.slice(activations + normed, activations + normed + count * dimension)
-		const moeOut = new Float32Array(count * dimension)
+		const expertOutput = new Float32Array(count * dimension)
 		for (let token = 0; token < count; token += 1) {
 			view.set(
 				normedRows.subarray(token * dimension, (token + 1) * dimension),
@@ -2292,10 +2292,10 @@ export class KernelBackward implements BackwardInterface {
 					const value = slotOutputs[slot]?.[lane] ?? 0
 					sum = strict ? sum + weight * value : Math.fround(sum + Math.fround(weight * value))
 				}
-				moeOut[targetOffset + lane] = Math.fround(sum)
+				expertOutput[targetOffset + lane] = Math.fround(sum)
 			}
 		}
-		view.set(moeOut, activations + normed)
+		view.set(expertOutput, activations + normed)
 		this.#addResidual(count * dimension)
 	}
 
@@ -2374,7 +2374,7 @@ export class KernelBackward implements BackwardInterface {
 		const dWeights = new Float64Array(count * moe.active)
 
 		for (let token = 0; token < count; token += 1) {
-			const hToken = xNormed.subarray(token * dimension, (token + 1) * dimension)
+			const tokenHidden = xNormed.subarray(token * dimension, (token + 1) * dimension)
 			const dMoEToken = dMoE.subarray(token * dimension, (token + 1) * dimension)
 			const branchGradients: Float32Array[] = []
 			for (let slot = 0; slot < moe.active; slot += 1) {
@@ -2383,7 +2383,7 @@ export class KernelBackward implements BackwardInterface {
 				const weight = route.weights[work] ?? 0
 
 				// Recompute gate, up, SwiGLU product, and down output for expert `expert`.
-				view.set(hToken, activations + normed)
+				view.set(tokenHidden, activations + normed)
 				this.#expertLinearForward(
 					expertsLayout.gate,
 					expert,
@@ -2451,7 +2451,7 @@ export class KernelBackward implements BackwardInterface {
 				backwardSwiGLU(gateValues, upValues, dProd, dGate, dUp, width, strict)
 
 				// Run gate and up backward separately so multiplyTranspose does not overwrite prior dx.
-				view.set(hToken, activations + normed)
+				view.set(tokenHidden, activations + normed)
 				view.set(dGate, activations + gated)
 				view.set(dUp, activations + gated + width)
 				view.fill(0, activations + residual, activations + residual + dimension)
@@ -2522,11 +2522,11 @@ export class KernelBackward implements BackwardInterface {
 		)
 		const dNormed = new Float32Array(count * dimension)
 		for (let token = 0; token < count; token += 1) {
-			const tokenAcc = dNormedByToken[token]
+			const tokenAccumulator = dNormedByToken[token]
 			const base = token * dimension
 			for (let lane = 0; lane < dimension; lane += 1) {
 				dNormed[base + lane] = Math.fround(
-					(tokenAcc?.[lane] ?? 0) + (view[activations + residual + base + lane] ?? 0),
+					(tokenAccumulator?.[lane] ?? 0) + (view[activations + residual + base + lane] ?? 0),
 				)
 			}
 		}

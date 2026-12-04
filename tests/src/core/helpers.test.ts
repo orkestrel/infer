@@ -499,6 +499,7 @@ import {
 	forwardDeltaWY,
 	stepDeltaSpan,
 	addScaledSlice,
+	ATTEND_LOCALS,
 	backwardExpertRouter,
 	buildExpertArguments,
 	compileKernel,
@@ -506,6 +507,7 @@ import {
 	computeLookaheadExperts,
 	computeLookaheadResult,
 	decodeFloatBits,
+	emitAttendPrologue,
 	forwardExperts,
 	GGUF_ALIGNMENT,
 	quantizeInputRows,
@@ -516,6 +518,7 @@ import {
 	resolveArchitectureScales,
 	scaleSlice,
 	TOKENIZER_PATTERNS,
+	WASM_OPCODES,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -13460,38 +13463,73 @@ describe('granitemoe MoE helpers', () => {
 		const active = 3
 		const route = computeExpertRoute(logits, experts, active, 1, true)
 		let peak = Number.NEGATIVE_INFINITY
-		for (let e = 0; e < experts; e += 1) peak = Math.max(peak, logits[e] ?? 0)
+		for (let expert = 0; expert < experts; expert += 1) {
+			peak = Math.max(peak, logits[expert] ?? 0)
+		}
 		const probabilities = new Float64Array(experts)
 		let mass = 0
-		for (let e = 0; e < experts; e += 1) {
-			const value = Math.exp((logits[e] ?? 0) - peak)
-			probabilities[e] = value
+		for (let expert = 0; expert < experts; expert += 1) {
+			const value = Math.exp((logits[expert] ?? 0) - peak)
+			probabilities[expert] = value
 			mass += value
 		}
-		for (let e = 0; e < experts; e += 1) probabilities[e] = (probabilities[e] ?? 0) / mass
+		for (let expert = 0; expert < experts; expert += 1) {
+			probabilities[expert] = (probabilities[expert] ?? 0) / mass
+		}
 		const dWeights = Float64Array.of(0.4, -0.6, 0.25)
 		const dLogits = new Float32Array(experts)
 		backwardExpertRouter(dWeights, probabilities, route.indices, active, experts, 1, dLogits)
-		const eps = 1e-4
-		for (let e = 0; e < experts; e += 1) {
+		const step = 1e-4
+		for (let expert = 0; expert < experts; expert += 1) {
 			const plus = logits.slice()
 			const minus = logits.slice()
-			plus[e] = (plus[e] ?? 0) + eps
-			minus[e] = (minus[e] ?? 0) - eps
-			const wPlus = computeExpertRoute(plus, experts, active, 1, true).weights
-			const wMinus = computeExpertRoute(minus, experts, active, 1, true).weights
+			plus[expert] = (plus[expert] ?? 0) + step
+			minus[expert] = (minus[expert] ?? 0) - step
+			const weightsPlus = computeExpertRoute(plus, experts, active, 1, true).weights
+			const weightsMinus = computeExpertRoute(minus, experts, active, 1, true).weights
 			let lossPlus = 0
 			let lossMinus = 0
-			for (let j = 0; j < active; j += 1) {
-				lossPlus += (dWeights[j] ?? 0) * (wPlus[j] ?? 0)
-				lossMinus += (dWeights[j] ?? 0) * (wMinus[j] ?? 0)
+			for (let slot = 0; slot < active; slot += 1) {
+				lossPlus += (dWeights[slot] ?? 0) * (weightsPlus[slot] ?? 0)
+				lossMinus += (dWeights[slot] ?? 0) * (weightsMinus[slot] ?? 0)
 			}
-			const numeric = (lossPlus - lossMinus) / (2 * eps)
-			expect(Math.abs((dLogits[e] ?? 0) - numeric)).toBeLessThan(1e-4)
+			const numeric = (lossPlus - lossMinus) / (2 * step)
+			expect(Math.abs((dLogits[expert] ?? 0) - numeric)).toBeLessThan(1e-4)
 		}
 	})
 
-	it('scales slices, adds scaled slices, and quantizes input rows', () => {
+	it('emits the shared attention prologue inside both emitAttend and emitAttendTile', () => {
+		const prologue = emitAttendPrologue()
+		expect(prologue).toStrictEqual([
+			WASM_OPCODES.localGet,
+			ATTEND_LOCALS.head,
+			WASM_OPCODES.i32Const,
+			2,
+			WASM_OPCODES.i32Shl,
+			WASM_OPCODES.localSet,
+			ATTEND_LOCALS.width,
+			WASM_OPCODES.localGet,
+			ATTEND_LOCALS.span,
+			WASM_OPCODES.i32Const,
+			2,
+			WASM_OPCODES.i32Shl,
+			WASM_OPCODES.localSet,
+			ATTEND_LOCALS.stride,
+			WASM_OPCODES.localGet,
+			ATTEND_LOCALS.bits,
+			WASM_OPCODES.f32ReinterpretI32,
+			WASM_OPCODES.localSet,
+			ATTEND_LOCALS.scale,
+			WASM_OPCODES.localGet,
+			ATTEND_LOCALS.start,
+			WASM_OPCODES.localSet,
+			ATTEND_LOCALS.item,
+		])
+		expect(countSequence(emitAttend(true), prologue)).toBe(1)
+		expect(countSequence(emitAttendTile(true), prologue)).toBe(1)
+	})
+
+	it('scales slices, adds scaled slices, and quantizes input rows to exact Q8_0 and Q8_K bytes', () => {
 		const target = Float32Array.of(2, -4, 6, 8)
 		scaleSlice(target, 1, 2, 0.5)
 		expect(Array.from(target)).toStrictEqual([2, -2, 3, 8])
@@ -13502,10 +13540,29 @@ describe('granitemoe MoE helpers', () => {
 
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const floats = new Float32Array(memory.buffer)
-		for (let i = 0; i < 64; i += 1) floats[i] = ((i % 7) - 3) * 0.125
-		quantizeInputRows(memory, 'Q8_0', 0, 1024, 2, 32)
-		const q8Bytes = new Uint8Array(memory.buffer, 1024, 68)
-		expect(q8Bytes.some((byte) => byte !== 0)).toBe(true)
+		for (let i = 0; i < 512; i += 1) floats[i] = ((i % 7) - 3) * 0.125
+		const q8RowBytes = computeActivationBytes('Q8_0', 32)
+		quantizeInputRows(memory, 'Q8_0', 0, 4096, 2, 32)
+		const expectedQ8_0 = new Uint8Array(2 * q8RowBytes)
+		expectedQ8_0.set(quantizeQ8_0Row(floats, 0, 32), 0)
+		expectedQ8_0.set(quantizeQ8_0Row(floats, 32, 32), q8RowBytes)
+		expect(Array.from(new Uint8Array(memory.buffer, 4096, 2 * q8RowBytes))).toStrictEqual(
+			Array.from(expectedQ8_0),
+		)
+
+		const q8kRowBytes = computeActivationBytes('Q4_K', 256)
+		quantizeInputRows(memory, 'Q4_K', 0, 8192, 2, 256)
+		const expectedQ8_K = new Uint8Array(2 * q8kRowBytes)
+		expectedQ8_K.set(quantizeQ8_KRow(floats, 0, 256), 0)
+		expectedQ8_K.set(quantizeQ8_KRow(floats, 256, 256), q8kRowBytes)
+		expect(Array.from(new Uint8Array(memory.buffer, 8192, 2 * q8kRowBytes))).toStrictEqual(
+			Array.from(expectedQ8_K),
+		)
+
+		quantizeInputRows(memory, 'F32', 0, 12288, 2, 32)
+		expect(new Uint8Array(memory.buffer, 12288, 2 * q8RowBytes).every((byte) => byte === 0)).toBe(
+			true,
+		)
 	})
 
 	it('matches forwardExperts and Kernel.experts across all six weight formats (0-ULP on quantized formats, < 1e-6 on F32 and BF16)', () => {

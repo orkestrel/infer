@@ -170,7 +170,8 @@ export function isWeightLayout(value: unknown): value is WeightLayout {
  * exactly its `family`, an `ARCHITECTURE_FAMILIES` key, its `dimension`, `layers`, `queries`,
  * `groups`, `head`, `rotary`, `width`, `vocabulary`, `theta`, and `epsilon`, each a number, an
  * optional `delta` of exactly its `interval`, `keys`, `values`, `head`, and `taps`, each a number,
- * and optional `sections`, a list of numbers.
+ * optional `sections`, a list of numbers, an optional `moe` block passing `isMoEBlock`, and
+ * optional `scales` passing `isArchitectureScales`.
  *
  * @param value - The value to inspect
  * @returns True if the value is a record of exactly those members; false otherwise
