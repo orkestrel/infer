@@ -5040,9 +5040,9 @@ export const QWEN35_PATTERN =
  * order.
  *
  * @remarks
- * `smollm` names the SmolLM pre-tokenizer of llama.cpp: each digit alone, then the GPT-2 pattern.
- * `gpt-2` names the GPT-2 pattern alone, and `qwen35` the Qwen3.5 pattern alone. Every other value
- * refuses with the `FORMAT` code.
+ * `smollm` and `refact` name the SmolLM and Refact pre-tokenizers of llama.cpp: each digit alone,
+ * then the GPT-2 pattern. `gpt-2` names the GPT-2 pattern alone, and `qwen35` the Qwen3.5 pattern
+ * alone. Every other value refuses with the `FORMAT` code.
  *
  * @example
  * ```ts
@@ -5191,9 +5191,9 @@ export const LLAMA_BLOCK_TENSORS = Object.freeze({
  * places them, each by the layout member that holds it.
  *
  * @remarks
- * A key is the part of a GGUF name after `blk.<n>.`, and its value a member of `AttentionLayout` or
- * `DeltaLayout`; the tensors that share a member are one fused matrix, in this order. The `llama`
- * family has no delta block.
+ * A key is the part of a GGUF name after `blk.<n>.`, and its value a member of `AttentionLayout`,
+ * `DeltaLayout`, or `ExpertFeedLayout`; the tensors that share a member are one fused matrix, in
+ * this order. The `llama` and `granitemoe` families have no delta block.
  *
  * @example
  * ```ts
@@ -5711,13 +5711,14 @@ export const MULTIPLY_LOCALS = Object.freeze({
  *
  * @remarks
  * The parameters come first, in the export's order: the query, key, value, and output byte
- * addresses, then `past`, `heads`, `ratio`, `head`, `projection`, `span`, `dimension`, and the
- * share's `start` and `end` items. Fourteen `i32` locals follow, from `item` to `address`, then
- * three `f32` locals, two `f64` locals, and two `v128` locals.
+ * addresses, then `past`, `heads`, `ratio`, `head`, `projection`, `span`, `dimension`, `bits` (the
+ * IEEE-754 single-precision attention scale bit pattern), and the share's `start` and `end` items.
+ * Fourteen `i32` locals follow, from `item` to `address`, then three `f32` locals, two `f64`
+ * locals, and two `v128` locals.
  *
  * @example
  * ```ts
- * ATTEND_LOCALS.start // 11
+ * ATTEND_LOCALS.start // 12
  * ```
  */
 export const ATTEND_LOCALS = Object.freeze({

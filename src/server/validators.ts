@@ -35,8 +35,10 @@ import {
 	ARCHITECTURE_FAMILIES,
 	GGUF_FORMATS,
 	isAdapterOptions,
+	isArchitectureScales,
 	isCacheState,
 	isDeltaState,
+	isMoEBlock,
 	isOptimizerStep,
 	isParameterState,
 	isUnsharedFloat32Array,
@@ -83,10 +85,10 @@ export function isMatrixLayout(value: unknown): value is MatrixLayout {
  *
  * @remarks
  * An attention block's layout holds exactly its `mixer`, `'attention'`, its `attention`,
- * `projection`, optional `query` and `key`, `output`, `feedforward`, `gate`, and `down`; a delta
- * block's holds exactly its `mixer`, `'delta'`, its `delta`, `projection`, `taps`, `bias`, `decay`,
- * `norm`, `output`, `feedforward`, `gate`, and `down`. Each matrix passes `isMatrixLayout`, and every
- * other member is a number.
+ * `projection`, optional `query` and `key`, `output`, `feedforward`, `gate`, `down`, and optional
+ * `experts`; a delta block's holds exactly its `mixer`, `'delta'`, its `delta`, `projection`,
+ * `taps`, `bias`, `decay`, `norm`, `output`, `feedforward`, `gate`, `down`, and optional
+ * `experts`. Each matrix passes `isMatrixLayout`, and every other member is a number.
  *
  * @param value - The value to inspect
  * @returns True if the value is a record of exactly those members; false otherwise
@@ -98,6 +100,20 @@ export function isMatrixLayout(value: unknown): value is MatrixLayout {
  * ```
  */
 export function isWeightLayout(value: unknown): value is WeightLayout {
+	const isStackedMatrixLayout = recordOf({
+		offset: isNumber,
+		format: (format: unknown): format is WeightFormat =>
+			isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
+		rows: isNumber,
+		experts: isNumber,
+		stride: isNumber,
+	})
+	const isExpertFeedLayout = recordOf({
+		router: isMatrixLayout,
+		gate: isStackedMatrixLayout,
+		up: isStackedMatrixLayout,
+		down: isStackedMatrixLayout,
+	})
 	return recordOf(
 		{
 			embedding: isMatrixLayout,
@@ -115,33 +131,7 @@ export function isWeightLayout(value: unknown): value is WeightLayout {
 							feedforward: isNumber,
 							gate: arrayOf(isMatrixLayout),
 							down: isMatrixLayout,
-							experts: recordOf({
-								router: isMatrixLayout,
-								gate: recordOf({
-									offset: isNumber,
-									format: (format: unknown): format is WeightFormat =>
-										isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
-									rows: isNumber,
-									experts: isNumber,
-									stride: isNumber,
-								}),
-								up: recordOf({
-									offset: isNumber,
-									format: (format: unknown): format is WeightFormat =>
-										isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
-									rows: isNumber,
-									experts: isNumber,
-									stride: isNumber,
-								}),
-								down: recordOf({
-									offset: isNumber,
-									format: (format: unknown): format is WeightFormat =>
-										isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
-									rows: isNumber,
-									experts: isNumber,
-									stride: isNumber,
-								}),
-							}),
+							experts: isExpertFeedLayout,
 						},
 						['query', 'key', 'experts'],
 					),
@@ -158,33 +148,7 @@ export function isWeightLayout(value: unknown): value is WeightLayout {
 							feedforward: isNumber,
 							gate: arrayOf(isMatrixLayout),
 							down: isMatrixLayout,
-							experts: recordOf({
-								router: isMatrixLayout,
-								gate: recordOf({
-									offset: isNumber,
-									format: (format: unknown): format is WeightFormat =>
-										isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
-									rows: isNumber,
-									experts: isNumber,
-									stride: isNumber,
-								}),
-								up: recordOf({
-									offset: isNumber,
-									format: (format: unknown): format is WeightFormat =>
-										isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
-									rows: isNumber,
-									experts: isNumber,
-									stride: isNumber,
-								}),
-								down: recordOf({
-									offset: isNumber,
-									format: (format: unknown): format is WeightFormat =>
-										isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
-									rows: isNumber,
-									experts: isNumber,
-									stride: isNumber,
-								}),
-							}),
+							experts: isExpertFeedLayout,
 						},
 						['experts'],
 					),
@@ -245,16 +209,8 @@ export function isExecutorContext(value: unknown): value is ExecutorContext {
 						taps: isNumber,
 					}),
 					sections: arrayOf(isNumber),
-					moe: recordOf({
-						experts: isNumber,
-						active: isNumber,
-					}),
-					scales: recordOf({
-						embedding: isNumber,
-						attention: isNumber,
-						residual: isNumber,
-						logit: isNumber,
-					}),
+					moe: isMoEBlock,
+					scales: isArchitectureScales,
 				},
 				['delta', 'sections', 'moe', 'scales'],
 			),

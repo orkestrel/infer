@@ -392,7 +392,7 @@ export class ThreadExecutor implements ExecutorInterface {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		const { context } = kernel
 		checkVisionCommand(context, 'experts')
-		kernel.quantizeExperts(command)
+		kernel.quantize(command)
 		const total = command.count * command.active
 		if (context.module === undefined) {
 			kernel.experts(command, 0, total)

@@ -8,6 +8,7 @@ import type {
 	GoValue,
 	BackboneOptions,
 	DeviceReading,
+	WeightFormat,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -497,6 +498,7 @@ import {
 	createDeltaWYScratch,
 	forwardDeltaWY,
 	stepDeltaSpan,
+	addScaledSlice,
 	backwardExpertRouter,
 	buildExpertArguments,
 	compileKernel,
@@ -504,14 +506,15 @@ import {
 	computeLookaheadExperts,
 	computeLookaheadResult,
 	decodeFloatBits,
-	emitExperts,
 	forwardExperts,
 	GGUF_ALIGNMENT,
+	quantizeInputRows,
 	readArchitectureScales,
 	readFloatBits,
 	readMoEBlock,
 	readSection,
 	resolveArchitectureScales,
+	scaleSlice,
 	TOKENIZER_PATTERNS,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
@@ -620,6 +623,7 @@ import {
 	buildLayoutTensors,
 	buildHeadFixture,
 	buildTinyBase,
+	writeMoEFormatSlice,
 	countYieldsBeforeTimer,
 	JUDGE_QUESTIONS,
 	MALFORMED_PROGRAMS,
@@ -4760,7 +4764,7 @@ describe('attendRows', () => {
 		view.set([1, 0, 0, 0, 0, 1, 0, 0], 0)
 		view.set([1, 0, 0, 0, 0, 2, 0, 0], 100)
 		view.set([10, 20, 30, 40, 50, 60, 70, 80], 200)
-		attendRows(memory, true, 0, 400, 800, 1200, 0, 1, 1, 4, 4, 4, 4, 0, 0, 2)
+		attendRows(memory, true, 0, 400, 800, 1200, 0, 1, 1, 4, 4, 4, 4, readFloatBits(0.5), 0, 2)
 		expect(readRegion(memory, 300, 4)).toStrictEqual(new Float32Array([10, 20, 30, 40]))
 		const first = Math.exp(0 / 2)
 		const second = Math.exp(2 / 2)
@@ -5297,7 +5301,7 @@ describe('buildAttendArguments', () => {
 			128,
 			32,
 			64,
-			0,
+			readFloatBits(1 / Math.sqrt(16)),
 		])
 	})
 
@@ -5332,7 +5336,7 @@ describe('buildAttendArguments', () => {
 			192,
 			32,
 			64,
-			0,
+			readFloatBits(1 / Math.sqrt(32)),
 		])
 		for (const layer of [0, 2, 4]) {
 			expect(
@@ -8621,7 +8625,7 @@ describe('buildVisionAttendArguments', () => {
 			48,
 			48,
 			16,
-			0,
+			readFloatBits(1 / Math.sqrt(8)),
 		])
 		expect(buildVisionAttendArguments(context, { patches: 32 }, 31)[4]).toBe(31)
 		expect(buildVisionAttendArguments(context, { patches: 1 }, 0)[4]).toBe(0)
@@ -8670,7 +8674,7 @@ describe('buildVisionTileArguments', () => {
 			48,
 			48,
 			16,
-			0,
+			readFloatBits(1 / Math.sqrt(8)),
 		])
 		expect(buildVisionTileArguments(context, { patches: 32 }, 0, 32)[6]).toBe(32)
 		expect(buildVisionTileArguments(context, { patches: 1 }, 0, 1)[4]).toBe(0)
@@ -13388,26 +13392,66 @@ describe('granitemoe MoE helpers', () => {
 
 	it('computes MoE scratch layout without changing dense llama or hybrid qwen35 memory layouts', () => {
 		const moeLayout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
-		expect(moeLayout.experts).toBeDefined()
-		expect(moeLayout.experts?.routes).toBeGreaterThanOrEqual(0)
-		expect(computeMemoryLayout(SMOLLM_ARCHITECTURE, 8).experts).toBeUndefined()
-		expect(computeMemoryLayout(QWEN35_ARCHITECTURE, 8).experts).toBeUndefined()
-		expect(decodeFloatBits(readFloatBits(0.015625))).toBeCloseTo(0.015625, 7)
+		const scratch = requireValue(moeLayout.experts, 'granitemoe scratch layout')
+		expect(scratch.descriptor).toBeGreaterThan(moeLayout.logits)
+		expect(scratch.routes).toBeGreaterThan(scratch.descriptor)
+		expect(scratch.scores).toBeGreaterThan(scratch.routes)
+		expect(scratch.scratch).toBeGreaterThan(scratch.scores)
+		expect(scratch.output).toBeGreaterThan(scratch.scratch)
+
+		const llamaLayout = computeMemoryLayout(SMOLLM_ARCHITECTURE, 8)
+		expect(llamaLayout.experts).toBeUndefined()
+		expect(llamaLayout.activations).toBe(computeActivationOffset(SMOLLM_ARCHITECTURE, 8))
+		expect(llamaLayout.logits).toBeGreaterThan(llamaLayout.normed)
+		expect(
+			llamaLayout.activations + llamaLayout.logits + SMOLLM_ARCHITECTURE.vocabulary,
+		).toBeLessThanOrEqual(computeMemoryLength(SMOLLM_ARCHITECTURE, 8))
+		const qwenLayout = computeMemoryLayout(QWEN35_ARCHITECTURE, 8)
+		expect(qwenLayout.experts).toBeUndefined()
+		expect(qwenLayout.activations).toBe(computeActivationOffset(QWEN35_ARCHITECTURE, 8))
+		expect(qwenLayout.logits).toBeGreaterThan(qwenLayout.normed)
+		expect(
+			qwenLayout.activations + qwenLayout.logits + QWEN35_ARCHITECTURE.vocabulary,
+		).toBeLessThanOrEqual(computeMemoryLength(QWEN35_ARCHITECTURE, 8))
+		expect(decodeFloatBits(readFloatBits(0.015625))).toBe(0.015625)
 		expect(decodeFloatBits(0)).toBe(0)
 	})
 
-	it('routes tokens via softmax, ascending tie-break top-k, and renormalization, and tracks lookahead hits and misses', () => {
+	it('routes tokens through softmax, ascending tie-break top-k, and renormalization, and handles edge cases and lookahead tallies', () => {
 		// Exact tie between experts 1 and 2, with expert 0 strictly highest.
 		const route = computeExpertRoute(Float32Array.of(2, 1, 1, -1), 4, 2, 1, true)
 		expect(Array.from(route.indices)).toStrictEqual([0, 1])
 		expect(route.weights[0]).toBeGreaterThan(route.weights[1] ?? 0)
 		expect((route.weights[0] ?? 0) + (route.weights[1] ?? 0)).toBeCloseTo(1, 6)
+
+		// active === experts keeps every expert in descending order, summing to 1.
+		const fullRoute = computeExpertRoute(Float32Array.of(-0.5, 1.5, 0.25, 0.25), 4, 4, 1, true)
+		expect(Array.from(fullRoute.indices)).toStrictEqual([1, 2, 3, 0])
+		const fullSum = Array.from(fullRoute.weights).reduce((sum, weight) => sum + weight, 0)
+		expect(fullSum).toBeCloseTo(1, 6)
+
+		// active === 1 picks the top expert with weight 1.
+		const singleRoute = computeExpertRoute(Float32Array.of(-2, 3, 1, 0), 4, 1, 1, true)
+		expect(Array.from(singleRoute.indices)).toStrictEqual([1])
+		expect(singleRoute.weights[0]).toBe(1)
+
+		// Non-finite router logits throw ARGUMENT.
+		for (const bad of [
+			Float32Array.of(1, Number.NaN, 0, 0),
+			Float32Array.of(Number.POSITIVE_INFINITY, 0, 0, 0),
+			Float32Array.of(0, 0, Number.NEGATIVE_INFINITY, 0),
+		]) {
+			expect(captureError(() => computeExpertRoute(bad, 4, 2, 1, true))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+
 		const state = Float32Array.of(1, 0, 0, 0)
 		const gain = Float32Array.of(1, 1, 1, 1)
 		const router = Float32Array.of(2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0)
 		const predicted = computeLookaheadExperts(state, 0, gain, 0, router, 0, 4, 4, 2, 1, 1e-6, true)
 		expect(predicted).toStrictEqual([0, 1])
-		expect(computeLookaheadResult([0, 1], [0, 2])).toStrictEqual({ hits: 1, misses: 1, total: 2 })
+		expect(computeLookaheadResult([0, 1], [0, 2])).toStrictEqual({ hits: 1, misses: 1 })
 	})
 
 	it('matches finite differences on backwardExpertRouter across softmax and top-k renormalization', () => {
@@ -13417,17 +13461,17 @@ describe('granitemoe MoE helpers', () => {
 		const route = computeExpertRoute(logits, experts, active, 1, true)
 		let peak = Number.NEGATIVE_INFINITY
 		for (let e = 0; e < experts; e += 1) peak = Math.max(peak, logits[e] ?? 0)
-		const probs = new Float64Array(experts)
+		const probabilities = new Float64Array(experts)
 		let mass = 0
 		for (let e = 0; e < experts; e += 1) {
-			const v = Math.exp((logits[e] ?? 0) - peak)
-			probs[e] = v
-			mass += v
+			const value = Math.exp((logits[e] ?? 0) - peak)
+			probabilities[e] = value
+			mass += value
 		}
-		for (let e = 0; e < experts; e += 1) probs[e] = (probs[e] ?? 0) / mass
+		for (let e = 0; e < experts; e += 1) probabilities[e] = (probabilities[e] ?? 0) / mass
 		const dWeights = Float64Array.of(0.4, -0.6, 0.25)
 		const dLogits = new Float32Array(experts)
-		backwardExpertRouter(dWeights, probs, route.indices, active, experts, 1, dLogits)
+		backwardExpertRouter(dWeights, probabilities, route.indices, active, experts, 1, dLogits)
 		const eps = 1e-4
 		for (let e = 0; e < experts; e += 1) {
 			const plus = logits.slice()
@@ -13447,65 +13491,113 @@ describe('granitemoe MoE helpers', () => {
 		}
 	})
 
-	it('passes granitemoe attention scale bits in buildAttendArguments and executes emitExperts matching forwardExperts', () => {
-		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 13 })
-		const header = readGGUFHeader(bytes)
-		const weights = computeWeightLayout(TINY_MOE_ARCHITECTURE, 8, header.tensors)
-		const pages = Math.ceil(weights.length / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-		writeWeights(memory, bytes, header, weights)
-		const context: ExecutorContext = {
-			memory,
+	it('scales slices, adds scaled slices, and quantizes input rows', () => {
+		const target = Float32Array.of(2, -4, 6, 8)
+		scaleSlice(target, 1, 2, 0.5)
+		expect(Array.from(target)).toStrictEqual([2, -2, 3, 8])
+
+		const buffer = Float32Array.of(10, 20, 30, 40, 1, 2, 3, 4)
+		addScaledSlice(buffer, 1, 4, 2, 0.25)
+		expect(Array.from(buffer.subarray(0, 4))).toStrictEqual([10, 20.25, 30.5, 40])
+
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const floats = new Float32Array(memory.buffer)
+		for (let i = 0; i < 64; i += 1) floats[i] = ((i % 7) - 3) * 0.125
+		quantizeInputRows(memory, 'Q8_0', 0, 1024, 2, 32)
+		const q8Bytes = new Uint8Array(memory.buffer, 1024, 68)
+		expect(q8Bytes.some((byte) => byte !== 0)).toBe(true)
+	})
+
+	it('matches forwardExperts and Kernel.experts across all six weight formats (0-ULP on quantized formats, < 1e-6 on F32 and BF16)', () => {
+		const quantizedFormats: readonly WeightFormat[] = ['Q5_0', 'Q8_0', 'Q4_K', 'Q6_K']
+		const formats: readonly WeightFormat[] = [...quantizedFormats, 'F32', 'BF16']
+		const architecture: Architecture = {
+			...QUANT_MOE_ARCHITECTURE,
+			layers: 1,
+			width: 256,
+			moe: Object.freeze({ experts: 2, active: 2 }),
+		}
+		const layout = computeMemoryLayout(architecture, 2)
+		const scratch = requireValue(layout.experts, 'moe scratch')
+		const count = 2
+		const module = requireValue(compileKernel(true, false))
+
+		// Verify granitemoe attention scale bits through buildAttendArguments.
+		const tinyMemory = new WebAssembly.Memory({ initial: 16, maximum: 16 })
+		const tinyContext: ExecutorContext = {
+			memory: tinyMemory,
 			strict: true,
 			architecture: TINY_MOE_ARCHITECTURE,
 			limit: 8,
 		}
-		const attendArgs = buildAttendArguments(context, { layer: 0, count: 2, past: 0 })
-		expect(attendArgs[11]).toBe(readFloatBits(0.0625))
+		expect(buildAttendArguments(tinyContext, { layer: 0, count: 2, past: 0 })[11]).toBe(
+			readFloatBits(0.0625),
+		)
 
-		const layout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
-		const scratch = requireValue(layout.experts, 'moe scratch')
-		const block0 = requireValue(weights.blocks[0], 'layer 0')
-		const feed = requireValue(block0.experts, 'layer 0 experts')
-		const view = new Float32Array(memory.buffer)
-		const intView = new Int32Array(memory.buffer)
-		const count = 2
-		for (let i = 0; i < count * TINY_MOE_ARCHITECTURE.dimension; i += 1) {
-			view[layout.activations + layout.normed + i] = ((i % 7) - 3) * 0.1
+		for (const [formatIndex, format] of formats.entries()) {
+			const stride = computeTensorBytes({ name: 'w', dimensions: [256, 256], format, offset: 0 })
+			const matrixBytes = stride * 2
+			const gateOffset = alignOffset(computeMemoryLength(architecture, 2) * 4, GGUF_ALIGNMENT)
+			const upOffset = alignOffset(gateOffset + matrixBytes, GGUF_ALIGNMENT)
+			const downOffset = alignOffset(upOffset + matrixBytes, GGUF_ALIGNMENT)
+			const totalBytes = downOffset + matrixBytes
+			const pages = Math.ceil(totalBytes / MEMORY_PAGE)
+			const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+			const bytes = new Uint8Array(memory.buffer)
+			const floats = new Float32Array(memory.buffer)
+			const ints = new Int32Array(memory.buffer)
+
+			for (const [matrixIndex, base] of [gateOffset, upOffset, downOffset].entries()) {
+				const seed = formatIndex * 100 + matrixIndex * 17 + 5
+				writeMoEFormatSlice(bytes, base, format, 2 * 256 * 256, seed)
+			}
+
+			for (let i = 0; i < count * 256; i += 1) {
+				floats[layout.activations + layout.normed + i] = Math.fround(((i % 9) - 4) * 0.05)
+			}
+			ints[layout.activations + scratch.routes + 0] = 0
+			ints[layout.activations + scratch.routes + 1] = 1
+			ints[layout.activations + scratch.routes + 2] = 1
+			ints[layout.activations + scratch.routes + 3] = 0
+
+			const context: ExecutorContext = { memory, strict: true, architecture, limit: 2 }
+			const command = {
+				gate: { offset: gateOffset, stride, format, rows: 256, columns: 256, experts: 2 },
+				up: { offset: upOffset, stride, format, rows: 256, columns: 256, experts: 2 },
+				down: { offset: downOffset, stride, format, rows: 256, columns: 256, experts: 2 },
+				input: layout.normed,
+				routes: scratch.routes,
+				scratch: scratch.scratch,
+				output: scratch.output,
+				dimension: 256,
+				width: 256,
+				active: 2,
+				count,
+			}
+			const kernel = new Kernel({ ...context, module })
+			kernel.quantize(command)
+			const args = buildExpertArguments(context, command)
+			forwardExperts(memory, true, args[0], 0, count * 2)
+			const tsOutput = readRegion(
+				memory,
+				layout.activations + scratch.output,
+				count * 2 * 256,
+			).slice()
+			expect(tsOutput.some((value) => value !== 0 && Number.isFinite(value))).toBe(true)
+
+			floats.fill(
+				0,
+				layout.activations + scratch.output,
+				layout.activations + scratch.output + count * 2 * 256,
+			)
+			kernel.experts(command, 0, count * 2)
+			const wasmOutput = readRegion(memory, layout.activations + scratch.output, count * 2 * 256)
+			expect(
+				quantizedFormats.includes(format)
+					? matchesBits(tsOutput, wasmOutput)
+					: computeRelativeError(tsOutput, wasmOutput) < 1e-6,
+			).toBe(true)
 		}
-		intView[layout.activations + scratch.routes + 0] = 0
-		intView[layout.activations + scratch.routes + 1] = 2
-		intView[layout.activations + scratch.routes + 2] = 1
-		intView[layout.activations + scratch.routes + 3] = 3
-		const command = {
-			gate: feed.gate,
-			up: feed.up,
-			down: feed.down,
-			input: layout.normed,
-			routes: scratch.routes,
-			scratch: scratch.scratch,
-			output: scratch.output,
-			dimension: TINY_MOE_ARCHITECTURE.dimension,
-			width: TINY_MOE_ARCHITECTURE.width,
-			active: 2,
-			count,
-		}
-		const args = buildExpertArguments(context, command)
-		forwardExperts(memory, true, args[0], 0, count * 2)
-		const tsOut = readRegion(
-			memory,
-			layout.activations + scratch.output,
-			count * 2 * TINY_MOE_ARCHITECTURE.dimension,
-		)
-		expect(emitExperts(true).length).toBeGreaterThan(0)
-		const kernel = new Kernel({ ...context, module: requireValue(compileKernel(true, false)) })
-		kernel.experts(command, 0, count * 2)
-		const wasmOut = readRegion(
-			memory,
-			layout.activations + scratch.output,
-			count * 2 * TINY_MOE_ARCHITECTURE.dimension,
-		)
-		expect(computeRelativeError(tsOut, wasmOut)).toBeLessThan(1e-5)
 	})
 
 	it('encodes 3D expert tensors in compact section entries and reads 3D adapter and section GGUF files', async () => {

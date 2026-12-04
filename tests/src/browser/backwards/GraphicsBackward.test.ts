@@ -19,11 +19,13 @@ import {
 } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
 	createBackboneOptions,
 	runBackwardSteps,
 	TINY_HYBRID_LIMIT,
+	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 import {
 	compareBackwardGradients,
@@ -305,8 +307,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					format,
 					targets: ['ssm_out', 'attn_output', 'ffn_down'],
 					stochastic: true,
-					// Seed 43 avoids a single 1-ULP CPU/WebGPU stochastic rounding boundary crossing under
-					// the expanded 28-target computeSectionOrdinal stride while keeping the strict 1e-4 bar.
 					seed: 43,
 				},
 			}
@@ -677,5 +677,29 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		stage.unmap()
 		// Unclipped step diverges detectably from clipped AdamW reference!
 		expect(compareVectors(brokenOut, ref).maxDiff).toBeGreaterThan(1e-6)
+	})
+
+	it('refuses MoE architectures and non-default architecture scales with UNSUPPORTED', async () => {
+		const moeOptions = await createBackboneOptions(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+		)
+		await moeOptions.executor.destroy()
+		await expect(
+			createGraphicsBackward({ context: moeOptions.context, weights: moeOptions.weights }),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+
+		const denseOptions = await createBackboneOptions(buildTinyBase(), 16)
+		await denseOptions.executor.destroy()
+		const scaledContext = {
+			...denseOptions.context,
+			architecture: {
+				...denseOptions.context.architecture,
+				scales: Object.freeze({ embedding: 12, attention: 0.125, residual: 0.22, logit: 6 }),
+			},
+		}
+		await expect(
+			createGraphicsBackward({ context: scaledContext, weights: denseOptions.weights }),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
 	})
 })

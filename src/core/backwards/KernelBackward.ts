@@ -52,6 +52,7 @@ import {
 import { InferError } from '../errors.js'
 import {
 	accumulateSectionGradient,
+	addScaledSlice,
 	applyAdapterPair,
 	applySectionMatrix,
 	backwardAdapterPair,
@@ -99,6 +100,7 @@ import {
 	resolveAdapterTargets,
 	resolveArchitectureScales,
 	resolveSectionTargets,
+	scaleSlice,
 	selectLisaLayers,
 	sliceMatrixRuns,
 	stepAdamW,
@@ -358,14 +360,15 @@ export class KernelBackward implements BackwardInterface {
 		// Input embedding scatter-add when token_embd is active in section mode.
 		const embSlot = this.#sections.get('top:token_embd')
 		if (embSlot !== undefined) {
-			const embScale = resolveArchitectureScales(architecture).embedding
+			const embeddingScale = resolveArchitectureScales(architecture).embedding
 			for (let t = 0; t < totalLen; t += 1) {
 				const id = tokens[t] ?? 0
 				const gBase = id * dimension
 				const dBase = t * dimension
 				for (let lane = 0; lane < dimension; lane += 1) {
 					embSlot.slot.gradients[gBase + lane] = Math.fround(
-						(embSlot.slot.gradients[gBase + lane] ?? 0) + (dResidual[dBase + lane] ?? 0) * embScale,
+						(embSlot.slot.gradients[gBase + lane] ?? 0) +
+							(dResidual[dBase + lane] ?? 0) * embeddingScale,
 					)
 				}
 			}
@@ -1244,7 +1247,7 @@ export class KernelBackward implements BackwardInterface {
 	// Embeds all tokens into `dst` (`[L, dimension]`) using token_embd section overlay or frozen base.
 	#embedForward(tokens: Uint32Array, dst: Float32Array): void {
 		const { dimension } = this.#context.architecture
-		const embScale = resolveArchitectureScales(this.#context.architecture).embedding
+		const embeddingScale = resolveArchitectureScales(this.#context.architecture).embedding
 		const embOverride = this.#readSectionValues(undefined, 'token_embd')
 		const { activations, residual } = this.#layout
 		const list = Array.from(tokens)
@@ -1259,7 +1262,7 @@ export class KernelBackward implements BackwardInterface {
 				t1,
 				activations + residual,
 				embOverride,
-				embScale,
+				embeddingScale,
 			)
 			dst.set(
 				this.#view.subarray(activations + residual, activations + residual + (t1 - t0) * dimension),
@@ -2232,14 +2235,17 @@ export class KernelBackward implements BackwardInterface {
 			activations + expertScratch.scores + count * moe.experts,
 		)
 		const route = computeExpertRoute(logitsSlice, moe.experts, moe.active, count, strict)
-		const hCopy = view.slice(activations + normed, activations + normed + count * dimension)
+		const normedRows = view.slice(activations + normed, activations + normed + count * dimension)
 		const moeOut = new Float32Array(count * dimension)
 		for (let token = 0; token < count; token += 1) {
-			view.set(hCopy.subarray(token * dimension, (token + 1) * dimension), activations + normed)
+			view.set(
+				normedRows.subarray(token * dimension, (token + 1) * dimension),
+				activations + normed,
+			)
+			const slotOutputs: Float32Array[] = []
 			for (let slot = 0; slot < moe.active; slot += 1) {
 				const work = token * moe.active + slot
 				const expert = route.indices[work] ?? 0
-				const weight = route.weights[work] ?? 0
 				this.#expertLinearForward(
 					expertsLayout.gate,
 					expert,
@@ -2274,12 +2280,19 @@ export class KernelBackward implements BackwardInterface {
 					layer,
 					'ffn_down_exps',
 				)
-				const outOff = activations + expertScratch.output
-				const dstOff = token * dimension
-				for (let lane = 0; lane < dimension; lane += 1) {
-					const val = view[outOff + lane] ?? 0
-					moeOut[dstOff + lane] = Math.fround((moeOut[dstOff + lane] ?? 0) + weight * val)
+				const outputOffset = activations + expertScratch.output
+				slotOutputs.push(view.slice(outputOffset, outputOffset + dimension))
+			}
+			const targetOffset = token * dimension
+			const slotBase = token * moe.active
+			for (let lane = 0; lane < dimension; lane += 1) {
+				let sum = 0
+				for (let slot = 0; slot < moe.active; slot += 1) {
+					const weight = route.weights[slotBase + slot] ?? 0
+					const value = slotOutputs[slot]?.[lane] ?? 0
+					sum = strict ? sum + weight * value : Math.fround(sum + Math.fround(weight * value))
 				}
+				moeOut[targetOffset + lane] = Math.fround(sum)
 			}
 		}
 		view.set(moeOut, activations + normed)
@@ -2343,31 +2356,27 @@ export class KernelBackward implements BackwardInterface {
 			activations + expertScratch.scores,
 			activations + expertScratch.scores + count * moe.experts,
 		)
-		const probs = new Float64Array(count * moe.experts)
-		const rowScores = new Float64Array(moe.experts)
+		const probabilities = new Float64Array(count * moe.experts)
 		for (let token = 0; token < count; token += 1) {
-			for (let expert = 0; expert < moe.experts; expert += 1) {
-				rowScores[expert] = logitsSlice[token * moe.experts + expert] ?? 0
-			}
+			const rowScores = Float64Array.from(
+				{ length: moe.experts },
+				(_, expert) => logitsSlice[token * moe.experts + expert] ?? 0,
+			)
 			const masses = computeMasses(rowScores, strict)
 			const totalMass = masses.reduce((sum, mass) => sum + mass, 0)
 			for (let expert = 0; expert < moe.experts; expert += 1) {
-				probs[token * moe.experts + expert] = (masses[expert] ?? 0) / totalMass
+				probabilities[token * moe.experts + expert] = (masses[expert] ?? 0) / totalMass
 			}
 		}
 		const route = computeExpertRoute(logitsSlice, moe.experts, moe.active, count, strict)
 
-		const dNormedAcc = new Float64Array(count * dimension)
+		const dNormedByToken: Float64Array[] = []
 		const dWeights = new Float64Array(count * moe.active)
-		const gateVals = new Float32Array(width)
-		const upVals = new Float32Array(width)
-		const dGate = new Float32Array(width)
-		const dUp = new Float32Array(width)
-		const dySlot = new Float32Array(dimension)
 
 		for (let token = 0; token < count; token += 1) {
 			const hToken = xNormed.subarray(token * dimension, (token + 1) * dimension)
 			const dMoEToken = dMoE.subarray(token * dimension, (token + 1) * dimension)
+			const branchGradients: Float32Array[] = []
 			for (let slot = 0; slot < moe.active; slot += 1) {
 				const work = token * moe.active + slot
 				const expert = route.indices[work] ?? 0
@@ -2397,8 +2406,8 @@ export class KernelBackward implements BackwardInterface {
 					layer,
 					'ffn_up_exps',
 				)
-				gateVals.set(view.subarray(activations + gated, activations + gated + width))
-				upVals.set(view.subarray(activations + gated + width, activations + gated + 2 * width))
+				const gateValues = view.slice(activations + gated, activations + gated + width)
+				const upValues = view.slice(activations + gated + width, activations + gated + 2 * width)
 				this.#executor.gate({ input: gated, output: product, width, count: 1 })
 				this.#expertLinearForward(
 					expertsLayout.down,
@@ -2413,16 +2422,17 @@ export class KernelBackward implements BackwardInterface {
 				)
 
 				// Router weight gradient: dw_j = dot(dMoE[token], y_j).
-				const yOff = activations + expertScratch.output
-				let dw = 0
+				const outputOffset = activations + expertScratch.output
+				const slotGradient = new Float32Array(dimension)
+				let weightGradient = 0
 				for (let lane = 0; lane < dimension; lane += 1) {
-					dw += (dMoEToken[lane] ?? 0) * (view[yOff + lane] ?? 0)
-					dySlot[lane] = Math.fround(weight * (dMoEToken[lane] ?? 0))
+					weightGradient += (dMoEToken[lane] ?? 0) * (view[outputOffset + lane] ?? 0)
+					slotGradient[lane] = Math.fround(weight * (dMoEToken[lane] ?? 0))
 				}
-				dWeights[work] = dw
+				dWeights[work] = weightGradient
 
-				// Backward through W_down_e: x = product, dy = normed (dySlot), dx -> gated (dProd).
-				view.set(dySlot, activations + normed)
+				// Backward through W_down_e: x = product, dy = normed (slotGradient), dx -> gated (dProd).
+				view.set(slotGradient, activations + normed)
 				view.fill(0, activations + gated, activations + gated + width)
 				this.#expertLinearBackward(
 					expertsLayout.down,
@@ -2436,10 +2446,11 @@ export class KernelBackward implements BackwardInterface {
 					'ffn_down_exps',
 				)
 				const dProd = view.slice(activations + gated, activations + gated + width)
-				backwardSwiGLU(gateVals, upVals, dProd, dGate, dUp, width, strict)
+				const dGate = new Float32Array(width)
+				const dUp = new Float32Array(width)
+				backwardSwiGLU(gateValues, upValues, dProd, dGate, dUp, width, strict)
 
-				// Backward through W_gate_e then W_up_e into dNormedAcc (accumulating separately because
-				// multiplyTranspose overwrites its output buffer whereas multiplyTransposeSection adds).
+				// Run gate and up backward separately so multiplyTranspose does not overwrite prior dx.
 				view.set(hToken, activations + normed)
 				view.set(dGate, activations + gated)
 				view.set(dUp, activations + gated + width)
@@ -2455,10 +2466,7 @@ export class KernelBackward implements BackwardInterface {
 					layer,
 					'ffn_gate_exps',
 				)
-				for (let lane = 0; lane < dimension; lane += 1) {
-					dNormedAcc[token * dimension + lane] =
-						(dNormedAcc[token * dimension + lane] ?? 0) + (view[activations + residual + lane] ?? 0)
-				}
+				branchGradients.push(view.slice(activations + residual, activations + residual + dimension))
 				view.fill(0, activations + residual, activations + residual + dimension)
 				this.#expertLinearBackward(
 					expertsLayout.up,
@@ -2471,18 +2479,24 @@ export class KernelBackward implements BackwardInterface {
 					layer,
 					'ffn_up_exps',
 				)
-				for (let lane = 0; lane < dimension; lane += 1) {
-					dNormedAcc[token * dimension + lane] =
-						(dNormedAcc[token * dimension + lane] ?? 0) + (view[activations + residual + lane] ?? 0)
-				}
+				branchGradients.push(view.slice(activations + residual, activations + residual + dimension))
 			}
+			dNormedByToken.push(
+				Float64Array.from({ length: dimension }, (_, lane) => {
+					let sum = 0
+					for (let branch = 0; branch < branchGradients.length; branch += 1) {
+						sum += branchGradients[branch]?.[lane] ?? 0
+					}
+					return sum
+				}),
+			)
 		}
 
 		// Router Jacobian (dw -> dp -> dr) and W_router backward into dNormed + router params.
 		const dRouterLogits = new Float32Array(count * moe.experts)
 		backwardExpertRouter(
 			dWeights,
-			probs,
+			probabilities,
 			route.indices,
 			moe.active,
 			moe.experts,
@@ -2507,10 +2521,14 @@ export class KernelBackward implements BackwardInterface {
 			'ffn_gate_inp',
 		)
 		const dNormed = new Float32Array(count * dimension)
-		for (let index = 0; index < count * dimension; index += 1) {
-			dNormed[index] = Math.fround(
-				(dNormedAcc[index] ?? 0) + (view[activations + residual + index] ?? 0),
-			)
+		for (let token = 0; token < count; token += 1) {
+			const tokenAcc = dNormedByToken[token]
+			const base = token * dimension
+			for (let lane = 0; lane < dimension; lane += 1) {
+				dNormed[base + lane] = Math.fround(
+					(tokenAcc?.[lane] ?? 0) + (view[activations + residual + base + lane] ?? 0),
+				)
+			}
 		}
 		const dXFromFfn = new Float32Array(count * dimension)
 		backwardNormRows(
@@ -2567,7 +2585,7 @@ export class KernelBackward implements BackwardInterface {
 		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
 		const singleStrip = vocabulary <= stripWidth
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
-		const invLogit = logitScale === 1 ? 1 : Math.fround(1 / logitScale)
+		const inverseLogitScale = logitScale === 1 ? 1 : Math.fround(1 / logitScale)
 		let lossSum = 0
 
 		for (let s = 0; s < segments.length; s += 1) {
@@ -2637,11 +2655,7 @@ export class KernelBackward implements BackwardInterface {
 					}
 					for (let r = 0; r < bCount; r += 1) {
 						const rowOff = activations + logits + r * vRows
-						if (invLogit !== 1) {
-							for (let c = 0; c < vRows; c += 1) {
-								view[rowOff + c] = Math.fround((view[rowOff + c] ?? 0) * invLogit)
-							}
-						}
+						scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = tokens[hitStart + batch + r + 1] ?? 0
 						if (targetId >= v0 && targetId < v0 + vRows) {
 							targetLogit[r] = view[rowOff + (targetId - v0)] ?? 0
@@ -2719,18 +2733,14 @@ export class KernelBackward implements BackwardInterface {
 					}
 					for (let r = 0; r < bCount; r += 1) {
 						const rowOff = activations + logits + r * vRows
-						if (!singleStrip && invLogit !== 1) {
-							for (let c = 0; c < vRows; c += 1) {
-								view[rowOff + c] = Math.fround((view[rowOff + c] ?? 0) * invLogit)
-							}
-						}
+						if (!singleStrip) scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = tokens[hitStart + batch + r + 1] ?? 0
 						const lz = logZ[r] ?? 0
 						for (let c = 0; c < vRows; c += 1) {
 							const diff = (view[rowOff + c] ?? 0) - lz
 							const prob = strict ? exponentiate(diff) : Math.exp(diff)
 							const indicator = v0 + c === targetId ? 1 : 0
-							view[rowOff + c] = Math.fround(gradScale * invLogit * (prob - indicator))
+							view[rowOff + c] = Math.fround(gradScale * inverseLogitScale * (prob - indicator))
 						}
 					}
 					if (readoutOverride !== undefined) {
@@ -2965,10 +2975,12 @@ export class KernelBackward implements BackwardInterface {
 			const scales = resolveArchitectureScales(architecture)
 			const xMid = new Float32Array(segLen * dimension)
 			for (let index = 0; index < segLen * dimension; index += 1) {
-				const attnOut = view[activations + normedOff + index] ?? 0
+				const attentionOutput = view[activations + normedOff + index] ?? 0
 				xMid[index] = Math.fround(
 					(xSeg[index] ?? 0) +
-						(scales.residual === 1 ? attnOut : Math.fround(scales.residual * attnOut)),
+						(scales.residual === 1
+							? attentionOutput
+							: Math.fround(scales.residual * attentionOutput)),
 				)
 			}
 
@@ -3040,7 +3052,7 @@ export class KernelBackward implements BackwardInterface {
 				groups,
 				head,
 				strict,
-				scales.attention,
+				Math.fround(scales.attention),
 			)
 
 			// Reverse segment sweep completes dKTotal[t0..t1) and dVTotal[t0..t1).
@@ -3801,7 +3813,7 @@ export class KernelBackward implements BackwardInterface {
 		const { strict } = this.#context
 		const view = this.#view
 		const ratio = queries / groups
-		const scale = resolveArchitectureScales(this.#context.architecture).attention
+		const scale = Math.fround(resolveArchitectureScales(this.#context.architecture).attention)
 		const qWidth = queries * head
 		const kvSpan = groups * head
 		const acc = new Float64Array(head)
@@ -3927,24 +3939,14 @@ export class KernelBackward implements BackwardInterface {
 	#addResidual(length: number): void {
 		const { activations, residual, normed } = this.#layout
 		const scale = resolveArchitectureScales(this.#context.architecture).residual
-		if (scale === 1 && this.#executor.add !== undefined) {
-			this.#executor.add({ base: activations + residual, source: activations + normed, length })
-			return
-		}
-		if (scale === 1) {
-			for (let index = 0; index < length; index += 1) {
-				this.#view[activations + residual + index] =
-					(this.#view[activations + residual + index] ?? 0) +
-					(this.#view[activations + normed + index] ?? 0)
-			}
-			return
-		}
-		for (let index = 0; index < length; index += 1) {
-			this.#view[activations + residual + index] = Math.fround(
-				(this.#view[activations + residual + index] ?? 0) +
-					Math.fround(scale * (this.#view[activations + normed + index] ?? 0)),
-			)
-		}
+		addScaledSlice(
+			this.#view,
+			activations + residual,
+			activations + normed,
+			length,
+			scale,
+			this.#executor,
+		)
 	}
 
 	// Reads an attention block's cache from the memory layout.

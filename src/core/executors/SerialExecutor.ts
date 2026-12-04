@@ -191,7 +191,7 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	experts(command: ExpertCommand): void {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		kernel.quantizeExperts(command)
+		kernel.quantize(command)
 		kernel.experts(command, 0, command.count * command.active)
 	}
 

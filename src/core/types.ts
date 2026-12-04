@@ -878,7 +878,7 @@ export interface ExpertRoute {
  *
  * @example
  * ```ts
- * const result: ExpertLookaheadResult = { hits: 7, misses: 1, total: 8 }
+ * const result: ExpertLookaheadResult = { hits: 7, misses: 1 }
  * ```
  */
 export interface ExpertLookaheadResult {
@@ -886,8 +886,6 @@ export interface ExpertLookaheadResult {
 	readonly hits: number
 	/** Holds the number of verified expert activations requiring synchronous staging. */
 	readonly misses: number
-	/** Holds the total number of verified expert activations (`hits + misses`). */
-	readonly total: number
 }
 
 /**
@@ -928,7 +926,7 @@ export interface ExpertPagerInterface {
  * ```
  */
 export interface ExpertScratchLayout {
-	/** Holds the element offset of the 32-word WebAssembly `experts` descriptor. */
+	/** Holds the element offset of the `EXPERT_DESCRIPTOR_SLOTS.length` (19-word) descriptor padded to `MEMORY_ALIGNMENT` (32 words). */
 	readonly descriptor: number
 	/** Holds the element offset of the `limit * active` `Int32` routed expert indices. */
 	readonly routes: number

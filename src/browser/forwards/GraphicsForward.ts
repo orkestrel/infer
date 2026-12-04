@@ -93,6 +93,7 @@ import {
 	readCacheRow,
 	readEmbeddingRow,
 	renderNumber,
+	resolveArchitectureScales,
 	resolvePassShader,
 	ROUND_ROWS,
 	VOCABULARY_STRIP,
@@ -201,9 +202,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			taper = FORWARD_TAPER,
 			features,
 		} = options
-		if (context.architecture.moe !== undefined) {
+		const scales = resolveArchitectureScales(context.architecture)
+		const defaultAttention = Math.fround(1 / Math.sqrt(context.architecture.head))
+		if (
+			context.architecture.moe !== undefined ||
+			scales.embedding !== 1 ||
+			scales.residual !== 1 ||
+			scales.logit !== 1 ||
+			Math.fround(scales.attention) !== defaultAttention
+		) {
 			throw new InferError(
-				'A graphics forward does not support mixture-of-experts architectures; use KernelForward.',
+				'A graphics forward does not support mixture-of-experts or custom architecture scales; use KernelForward.',
 				{ code: 'UNSUPPORTED', context: { family: context.architecture.family } },
 			)
 		}

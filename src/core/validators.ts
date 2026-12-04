@@ -15,7 +15,6 @@ import type {
 	DeltaState,
 	DrafterInterface,
 	EncoderInterface,
-	ExpertLookaheadResult,
 	ForwardInterface,
 	ForwardResult,
 	MoEBlock,
@@ -905,41 +904,6 @@ export function isArchitectureScales(value: unknown): value is ArchitectureScale
 			logit: isPositiveNumber,
 		})(value),
 	)
-}
-
-/**
- * Checks whether a value is a valid `ExpertLookaheadResult` with non-negative integer `hits`,
- * `misses`, and `total` where `hits + misses === total`.
- *
- * @param value - The value to inspect
- * @returns True if the value is a valid `ExpertLookaheadResult`; false otherwise
- *
- * @example
- * ```ts
- * isExpertLookaheadResult({ hits: 7, misses: 1, total: 8 }) // true
- * ```
- */
-export function isExpertLookaheadResult(value: unknown): value is ExpertLookaheadResult {
-	return holds(() => {
-		if (
-			!isRecord(value) ||
-			!Object.hasOwn(value, 'hits') ||
-			!Object.hasOwn(value, 'misses') ||
-			!Object.hasOwn(value, 'total')
-		) {
-			return false
-		}
-		const { hits, misses, total } = value
-		return (
-			isNonNegativeInteger(hits) &&
-			isSafeInteger(hits) &&
-			isNonNegativeInteger(misses) &&
-			isSafeInteger(misses) &&
-			isNonNegativeInteger(total) &&
-			isSafeInteger(total) &&
-			hits + misses === total
-		)
-	})
 }
 
 /**

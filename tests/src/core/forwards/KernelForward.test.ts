@@ -734,7 +734,7 @@ describe('KernelForward', () => {
 			},
 		)
 
-		it('produces 0-ULP bit-identical logits under 0.22-residual speculative lookahead and diverges on the unverified negative control', async () => {
+		it('produces 0-ULP bit-identical logits under 0.22-residual speculative lookahead, reports misses before staging, propagates pager errors, and diverges from unverified routing', async () => {
 			const f32Bytes = buildMoEBase({
 				architecture: TINY_MOE_ARCHITECTURE,
 				format: 'F32',
@@ -746,6 +746,7 @@ describe('KernelForward', () => {
 				seed: 53,
 			})
 			const sequence = [2, 7, 13, 4, 19, 8]
+			const pagedLogits: Float32Array[] = []
 			for (const bytes of [f32Bytes, quantBytes]) {
 				const baseOpts = await createRoundOptions(bytes, 16)
 				onTestFinished(() => baseOpts.executor.destroy())
@@ -756,26 +757,78 @@ describe('KernelForward', () => {
 				const paged = new KernelForward({ ...pagedOpts, pager: recording.pager })
 				const expected = await unpaged.predict({ sequence, past: 0, check: () => undefined })
 				const actual = await paged.predict({ sequence, past: 0, check: () => undefined })
+				pagedLogits.push(actual)
 				expect(matchesBits(actual, expected)).toBe(true)
 				expect(recording.stages.length).toBeGreaterThan(0)
-				expect(recording.verifications.length).toBeGreaterThan(0)
-				for (const item of recording.verifications) {
-					expect(item.result.hits + item.result.misses).toBe(item.result.total)
-				}
+				expect(recording.verifications).toHaveLength(2)
+				// Layer 0 runs before any prior lookahead staging, so verify must observe misses > 0.
+				const layer0 = requireValue(recording.verifications[0], 'layer 0 verification')
+				expect(layer0.layer).toBe(0)
+				expect(layer0.result.hits).toBe(0)
+				expect(layer0.result.misses).toBe(layer0.experts.length)
+				expect(layer0.result.misses).toBeGreaterThan(0)
+				// Layer 1 receives lookahead staging from layer 0 before verify runs.
+				const layer1 = requireValue(recording.verifications[1], 'layer 1 verification')
+				expect(layer1.layer).toBe(1)
+				expect(layer1.result.hits + layer1.result.misses).toBe(layer1.experts.length)
 			}
-			// Negative control: when layer 1 skips exact verify on a sequence where lookahead misses at
-			// least one expert, unverified speculative routing diverges from exact routing.
+
+			// Throwing pager hooks propagate cleanly out of predict().
+			for (const failing of ['stage', 'verify'] as const) {
+				const failOpts = await createRoundOptions(f32Bytes, 16)
+				onTestFinished(() => failOpts.executor.destroy())
+				const boom = new Error(`pager ${failing} failed`)
+				const failingForward = new KernelForward({
+					...failOpts,
+					pager: {
+						stage() {
+							if (failing === 'stage') throw boom
+						},
+						verify() {
+							if (failing === 'verify') throw boom
+							return { hits: 0, misses: 0 }
+						},
+					},
+				})
+				await expect(
+					failingForward.predict({ sequence: [2, 7], past: 0, check: () => undefined }),
+				).rejects.toThrow(`pager ${failing} failed`)
+			}
+
+			// Negative control: unverified lookahead routing diverges from both FP64 exact reference and
+			// the verified KernelForward output across the sequence by > 1e-3, while verified
+			// KernelForward matches exact within < 1e-4 at every position.
+			const verifyOpts = await createRoundOptions(f32Bytes, 16)
+			onTestFinished(() => verifyOpts.executor.destroy())
+			const verifyForward = new KernelForward(verifyOpts)
+			const verifiedRound = await verifyForward.verify({
+				sequence,
+				past: 0,
+				count: sequence.length,
+				check: () => undefined,
+			})
+			expect(
+				matchesBits(
+					requireValue(verifiedRound.logits.at(-1), 'verified last'),
+					requireValue(pagedLogits[0], 'f32 paged logits'),
+				),
+			).toBe(true)
 			const exact = computeMoEReference(f32Bytes, sequence)
-			const unverified = computeMoEReference(f32Bytes, sequence, { skipVerify: true })
-			let maxDiff = 0
+			const unverified = computeMoEReference(f32Bytes, sequence, { unverified: true })
+			let maxKernelDiff = 0
 			for (let pos = 0; pos < sequence.length; pos += 1) {
-				const a = requireValue(exact[pos], 'exact row')
-				const b = requireValue(unverified[pos], 'unverified row')
-				for (let v = 0; v < a.length; v += 1) {
-					maxDiff = Math.max(maxDiff, Math.abs((a[v] ?? 0) - (b[v] ?? 0)))
+				const verifiedRow = requireValue(verifiedRound.logits[pos], 'verified row')
+				const exactRow = Float32Array.from(requireValue(exact[pos], 'exact row'))
+				const unverifiedRow = requireValue(unverified[pos], 'unverified row')
+				expect(computeRelativeError(verifiedRow, exactRow)).toBeLessThan(1e-4)
+				for (let v = 0; v < verifiedRow.length; v += 1) {
+					maxKernelDiff = Math.max(
+						maxKernelDiff,
+						Math.abs((verifiedRow[v] ?? 0) - (unverifiedRow[v] ?? 0)),
+					)
 				}
 			}
-			expect(maxDiff).toBeGreaterThan(1e-3)
+			expect(maxKernelDiff).toBeGreaterThan(1e-3)
 		})
 
 		it('applies 3D MoE adapters and 3D MoE section patches cleanly without mutating base weights', async () => {

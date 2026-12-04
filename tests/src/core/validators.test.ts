@@ -17,7 +17,6 @@ import {
 	isDeltaState,
 	isDrafter,
 	isEncoder,
-	isExpertLookaheadResult,
 	isMoEBlock,
 	isSectionEntry,
 	isPDFEncodePagesOptions,
@@ -622,15 +621,6 @@ describe('MoE validators', () => {
 				{ embedding: 1, attention: 0.1, residual: 0.2, logit: Number.POSITIVE_INFINITY },
 				...createHostileValues(),
 			].some((value) => isArchitectureScales(value)),
-		).toBe(false)
-
-		expect(isExpertLookaheadResult({ hits: 6, misses: 2, total: 8 })).toBe(true)
-		expect(
-			[
-				{ hits: 5, misses: 2, total: 8 },
-				{ hits: -1, misses: 1, total: 0 },
-				...createHostileValues(),
-			].some((value) => isExpertLookaheadResult(value)),
 		).toBe(false)
 	})
 

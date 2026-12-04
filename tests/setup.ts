@@ -247,9 +247,11 @@ import {
 	computeVisionLayout,
 	createSchemaMask,
 	buildHeadAnswer,
+	computeLookaheadResult,
 	isInferError,
 	InferError,
 	readExport,
+	readFloatBits,
 	SchemaMask,
 	TOKEN_TYPES,
 	Tokenizer,
@@ -4483,8 +4485,7 @@ export function mixHybridAttention(
 						(query[token * width + index * head + element] ?? Number.NaN) *
 							(key[position * span + group * head + element] ?? Number.NaN),
 					0,
-				) *
-				(1 / Math.sqrt(head)),
+				) * Math.fround(1 / Math.sqrt(head)),
 		)
 		const peak = scores.reduce((most, score) => Math.max(most, score), Number.NEGATIVE_INFINITY)
 		const weights = scores.map((score) => exponentiateReference(score - peak, strict))
@@ -6303,8 +6304,7 @@ export function attendReferenceRows(
 						sum +
 						value * (projected[other * 3 * dimension + dimension + index * head + element] ?? 0),
 					0,
-				) *
-				(1 / Math.sqrt(head)),
+				) * Math.fround(1 / Math.sqrt(head)),
 		)
 		const peak = Math.max(...scores)
 		const weights = scores.map((score) =>
@@ -12906,7 +12906,7 @@ export function buildAttendCase(gated: boolean, limits: DeviceLimits): PassCase 
 		projection,
 		span,
 		heads * width,
-		0,
+		readFloatBits(1 / Math.sqrt(width)),
 		0,
 		count * heads,
 	)
@@ -18656,19 +18656,19 @@ export function buildMoEBase(
  * Reads every tensor directly from the GGUF bytes through `widenTensor` and applies the exact
  * Granite MoE equations (`embedding_scale`, interleaved RoPE, `attention.scale`, `residual_scale`, softmax
  * top-k router with ascending tie-break and renormalization, stacked SwiGLU experts, and
- * `1 / logit_scale`). When `skipVerify` is `true`, layers `>= 1` intentionally route using the
+ * `1 / logit_scale`). When `unverified` is `true`, layers `>= 1` intentionally route using the
  * speculative lookahead state from the end of layer `layer - 1` attention without re-evaluating the
  * exact router, serving as the unverified negative control.
  *
  * @param bytes - The `granitemoe` GGUF bytes
  * @param tokens - Token sequence
- * @param options - Optional negative-control flag (`skipVerify`)
+ * @param options - Optional negative-control flag (`unverified`)
  * @returns One `Float64Array` of `vocabulary` logits per token position
  */
 export function computeMoEReference(
 	bytes: Uint8Array,
 	tokens: readonly number[],
-	options: { readonly skipVerify?: boolean } = {},
+	options: { readonly unverified?: boolean } = {},
 ): readonly Float64Array[] {
 	const header = readGGUFHeader(bytes)
 	const architecture = readArchitecture(header.metadata)
@@ -18676,15 +18676,15 @@ export function computeMoEReference(
 	const scales = requireValue(architecture.scales, 'granitemoe scales')
 	const { dimension, layers, queries, groups, head, rotary, width, vocabulary, theta, epsilon } =
 		architecture
-	const byName = new Map(header.tensors.map((tensor) => [tensor.name, tensor] as const))
-	const widened = new Map<string, Float32Array>()
-	for (const [name, tensor] of byName) {
-		const start = header.offset + tensor.offset
-		widened.set(
-			name,
-			widenTensor(bytes.subarray(start, start + computeTensorBytes(tensor)), tensor.format),
-		)
-	}
+	const widened = new Map(
+		header.tensors.map((tensor) => {
+			const start = header.offset + tensor.offset
+			return [
+				tensor.name,
+				widenTensor(bytes.subarray(start, start + computeTensorBytes(tensor)), tensor.format),
+			] as const
+		}),
+	)
 	const count = tokens.length
 	const ratio = queries / groups
 	const embedding = requireValue(widened.get('token_embd.weight'), 'token_embd.weight')
@@ -18697,7 +18697,7 @@ export function computeMoEReference(
 		}
 		return out
 	})
-	const lookaheadByLayer = new Map<number, ReadonlyArray<readonly number[]>>()
+	const lookaheadLog: Array<ReadonlyArray<readonly number[]> | undefined> = []
 	for (let layer = 0; layer < layers; layer += 1) {
 		const prefix = `blk.${layer}.`
 		const attnNorm = requireValue(widened.get(`${prefix}attn_norm.weight`), 'attn_norm')
@@ -18839,7 +18839,7 @@ export function computeMoEReference(
 				nextLookahead.push(order.slice(0, moe.active))
 			}
 		}
-		const lookaheadSets = lookaheadByLayer.get(layer)
+		const lookaheadSets = layer > 0 ? lookaheadLog[layer - 1] : undefined
 		const gateExpertStride = width * dimension
 		const downExpertStride = dimension * width
 		for (let row = 0; row < count; row += 1) {
@@ -18867,7 +18867,7 @@ export function computeMoEReference(
 			}
 			for (let e = 0; e < moe.experts; e += 1) probs[e] = (probs[e] ?? 0) / mass
 			const chosen =
-				options.skipVerify === true && lookaheadSets !== undefined
+				options.unverified === true && lookaheadSets !== undefined
 					? requireValue(lookaheadSets[row], 'lookahead set')
 					: Array.from({ length: moe.experts }, (_, e) => e)
 							.sort((a, b) => {
@@ -18903,7 +18903,7 @@ export function computeMoEReference(
 				h[c] = (h[c] ?? 0) + scales.residual * (moeOut[c] ?? 0)
 			}
 		}
-		if (nextLookahead.length > 0) lookaheadByLayer.set(layer + 1, nextLookahead)
+		lookaheadLog.push(nextLookahead.length > 0 ? nextLookahead : undefined)
 	}
 	return hidden.map((h) => {
 		let sq = 0
@@ -18923,53 +18923,96 @@ export function computeMoEReference(
 	})
 }
 
+class RecordingExpertPager implements ExpertPagerInterface {
+	readonly stages: Array<{ readonly layer: number; readonly experts: readonly number[] }> = []
+	readonly verifications: Array<{
+		readonly layer: number
+		readonly experts: readonly number[]
+		readonly result: ExpertLookaheadResult
+	}> = []
+
+	stage(layer: number, experts: readonly number[]): void {
+		this.stages.push({ layer, experts: Array.from(experts) })
+	}
+
+	verify(layer: number, experts: readonly number[]): ExpertLookaheadResult {
+		const staged = [
+			...new Set(
+				this.stages.filter((entry) => entry.layer === layer).flatMap((entry) => entry.experts),
+			),
+		]
+		const result = computeLookaheadResult(staged, experts)
+		this.verifications.push({ layer, experts: Array.from(experts), result })
+		return result
+	}
+}
+
 /**
  * Creates a recording `ExpertPagerInterface` test double that tracks speculatively staged expert
- * indices per layer and verifies exact routed expert sets, returning hit/miss tallies and
+ * indices per layer and verifies exact routed expert sets through `computeLookaheadResult`,
  * recording every `stage` and `verify` call.
  *
  * @returns The pager and its recorded staging and verification logs
  */
 export function createRecordingExpertPager(): {
 	readonly pager: ExpertPagerInterface
-	readonly stages: Array<{ readonly layer: number; readonly experts: readonly number[] }>
-	readonly verifications: Array<{
+	readonly stages: ReadonlyArray<{ readonly layer: number; readonly experts: readonly number[] }>
+	readonly verifications: ReadonlyArray<{
 		readonly layer: number
 		readonly experts: readonly number[]
 		readonly result: ExpertLookaheadResult
 	}>
 } {
-	const stages: Array<{ readonly layer: number; readonly experts: readonly number[] }> = []
-	const verifications: Array<{
-		readonly layer: number
-		readonly experts: readonly number[]
-		readonly result: ExpertLookaheadResult
-	}> = []
-	const stagedByLayer = new Map<number, Set<number>>()
+	const pager = new RecordingExpertPager()
 	return {
-		pager: {
-			stage(layer, experts) {
-				stages.push({ layer, experts: Array.from(experts) })
-				const existing = stagedByLayer.get(layer) ?? new Set<number>()
-				for (const expert of experts) existing.add(expert)
-				stagedByLayer.set(layer, existing)
-			},
-			verify(layer, experts) {
-				const staged = stagedByLayer.get(layer) ?? new Set<number>()
-				let hits = 0
-				for (let index = 0; index < experts.length; index += 1) {
-					const expert = experts[index] ?? -1
-					if (staged.has(expert)) hits += 1
-					else staged.add(expert)
-				}
-				stagedByLayer.set(layer, staged)
-				const total = experts.length
-				const result: ExpertLookaheadResult = Object.freeze({ hits, misses: total - hits, total })
-				verifications.push({ layer, experts: Array.from(experts), result })
-				return result
-			},
-		},
-		stages,
-		verifications,
+		pager,
+		stages: pager.stages,
+		verifications: pager.verifications,
+	}
+}
+
+/**
+ * Populates a contiguous stacked expert weight slice in `bytes` at `base` using the requested
+ * storage `format` (`F32`, `BF16`, `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K`) for deterministic testing.
+ *
+ * @param bytes - Target memory byte view
+ * @param base - Starting byte offset inside `bytes`
+ * @param format - Weight storage format
+ * @param elements - Total number of scalar elements across all stacked experts
+ * @param seed - Deterministic generator seed
+ */
+export function writeMoEFormatSlice(
+	bytes: Uint8Array,
+	base: number,
+	format: WeightFormat,
+	elements: number,
+	seed: number,
+): void {
+	if (format === 'F32') {
+		const view = new Float32Array(bytes.buffer, bytes.byteOffset + base, elements)
+		for (let i = 0; i < elements; i += 1) {
+			view[i] = Math.fround((((i + seed) % 13) - 6) * 0.02)
+		}
+		return
+	}
+	if (format === 'BF16') {
+		const values = Array.from({ length: elements }, (_, i) =>
+			Math.fround((((i + seed) % 11) - 5) * 0.02),
+		)
+		bytes.set(encodeBF16(values), base)
+		return
+	}
+	const geometry = GGUF_BLOCKS[format]
+	const blocks = elements / geometry.elements
+	writeRandomBlocks(format, bytes, base, blocks, seed)
+	// Clamp half-precision block scales into a realistic finite range so SiLU * up never overflows.
+	const scaleOffsets = format === 'Q4_K' ? [0, 2] : format === 'Q6_K' ? [208] : [0]
+	const exponent = format === 'Q4_K' ? 5 : 7
+	for (let block = 0; block < blocks; block += 1) {
+		for (const at of scaleOffsets) {
+			const position = base + block * geometry.bytes + at
+			const high = bytes[position + 1] ?? 0
+			bytes[position + 1] = (high & 0x80) | (exponent << 2) | (high & 0x03)
+		}
 	}
 }

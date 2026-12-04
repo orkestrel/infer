@@ -28,6 +28,7 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
 	checkPassOutput,
@@ -39,6 +40,7 @@ import {
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
+	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 import {
 	buildEmbedForwardCase,
@@ -1408,4 +1410,31 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			expect(concurrent.map(([tokens]) => tokens.length)).toStrictEqual([3, 3, 3])
 		},
 	)
+
+	it('refuses MoE architectures and non-default architecture scales with UNSUPPORTED', async () => {
+		const moeOptions = await createBackboneOptions(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+		)
+		await moeOptions.executor.destroy()
+		await expect(createGraphicsForward(moeOptions)).rejects.toMatchObject({
+			code: 'UNSUPPORTED',
+		})
+
+		const denseOptions = await createBackboneOptions(buildTinyBase(), 16)
+		await denseOptions.executor.destroy()
+		const scaledOptions = {
+			...denseOptions,
+			context: {
+				...denseOptions.context,
+				architecture: {
+					...denseOptions.context.architecture,
+					scales: Object.freeze({ embedding: 12, attention: 0.125, residual: 0.22, logit: 6 }),
+				},
+			},
+		}
+		await expect(createGraphicsForward(scaledOptions)).rejects.toMatchObject({
+			code: 'UNSUPPORTED',
+		})
+	})
 })

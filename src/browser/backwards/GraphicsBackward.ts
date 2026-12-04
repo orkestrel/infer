@@ -96,6 +96,7 @@ import {
 	readBaseMatrix,
 	readFloatBits,
 	resolveAdapterTargets,
+	resolveArchitectureScales,
 	resolvePassShader,
 	resolveSectionTargets,
 	selectLisaLayers,
@@ -191,9 +192,17 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @param options - Context, base weight layout, optional base digest, and shader features
 	 */
 	constructor(device: GPUDevice, options: GraphicsBackwardOptions) {
-		if (options.context.architecture.moe !== undefined) {
+		const scales = resolveArchitectureScales(options.context.architecture)
+		const defaultAttention = Math.fround(1 / Math.sqrt(options.context.architecture.head))
+		if (
+			options.context.architecture.moe !== undefined ||
+			scales.embedding !== 1 ||
+			scales.residual !== 1 ||
+			scales.logit !== 1 ||
+			Math.fround(scales.attention) !== defaultAttention
+		) {
 			throw new InferError(
-				'A graphics backward engine does not support mixture-of-experts architectures; use KernelBackward.',
+				'A graphics backward engine does not support mixture-of-experts or custom architecture scales; use KernelBackward.',
 				{ code: 'UNSUPPORTED', context: { family: options.context.architecture.family } },
 			)
 		}

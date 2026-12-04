@@ -60,6 +60,7 @@ import type {
 	DrafterLayout,
 	DrafterResult,
 	ExecutorContext,
+	ExecutorInterface,
 	ExpertCommand,
 	ExpertFeedLayout,
 	ExpertLookaheadResult,
@@ -6491,6 +6492,38 @@ export function emitPosition(strict: boolean): readonly number[] {
 }
 
 /**
+ * Emits the shared prologue of `emitAttend` and `emitAttendTile`: derives the element head stride,
+ * query pitch, score scratch offset, reinterprets `bits` as the `f32` attention scale, and
+ * initializes the work-item loop counter.
+ *
+ * @returns The WebAssembly instructions for the shared attention prologue
+ *
+ * @example
+ * ```ts
+ * emitAttendPrologue().length > 0 // true
+ * ```
+ */
+export function emitAttendPrologue(): readonly number[] {
+	const locals = ATTEND_LOCALS
+	const opcodes = WASM_OPCODES
+	return [
+		...emitGet(locals.head),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.width),
+		...emitGet(locals.span),
+		...emitConstant(2),
+		opcodes.i32Shl,
+		...emitSet(locals.stride),
+		...emitGet(locals.bits),
+		opcodes.f32ReinterpretI32,
+		...emitSet(locals.scale),
+		...emitGet(locals.start),
+		...emitSet(locals.item),
+	]
+}
+
+/**
  * Emits the whole body of the kernel's `attend` function, length-prefixed.
  *
  * @remarks
@@ -6518,40 +6551,11 @@ export function emitAttend(strict: boolean): readonly number[] {
 		[2, WASM_TYPES.f64],
 		[2, WASM_TYPES.v128],
 	])
-	const prologue = [
-		...emitGet(locals.head),
-		...emitConstant(2),
-		opcodes.i32Shl,
-		...emitSet(locals.width),
-		...emitGet(locals.span),
-		...emitConstant(2),
-		opcodes.i32Shl,
-		...emitSet(locals.stride),
-		...emitGet(locals.bits),
-		...emitConstant(0),
-		opcodes.i32Eq,
-		opcodes.if,
-		WASM_TYPES.f32,
-		opcodes.f64Const,
-		...encodeFloat64(1),
-		...emitGet(locals.head),
-		opcodes.f64ConvertI32U,
-		opcodes.f64Sqrt,
-		opcodes.f64Div,
-		opcodes.f32DemoteF64,
-		opcodes.else,
-		...emitGet(locals.bits),
-		opcodes.f32ReinterpretI32,
-		opcodes.end,
-		...emitSet(locals.scale),
-		...emitGet(locals.start),
-		...emitSet(locals.item),
-	]
 	const items = emitLoop(
 		[...emitGet(locals.item), ...emitGet(locals.end), opcodes.i32GeS],
 		[...emitItem(strict), ...emitIncrement(locals.item, 1)],
 	)
-	const body = [...declarations, ...prologue, ...items, opcodes.end]
+	const body = [...declarations, ...emitAttendPrologue(), ...items, opcodes.end]
 	return [...encodeUnsigned(body.length), ...body]
 }
 
@@ -6761,40 +6765,11 @@ export function emitAttendTile(strict: boolean): readonly number[] {
 		[ATTEND_TILE, WASM_TYPES.f64],
 		[1, WASM_TYPES.i32],
 	])
-	const prologue = [
-		...emitGet(locals.head),
-		...emitConstant(2),
-		opcodes.i32Shl,
-		...emitSet(locals.width),
-		...emitGet(locals.span),
-		...emitConstant(2),
-		opcodes.i32Shl,
-		...emitSet(locals.stride),
-		...emitGet(locals.bits),
-		...emitConstant(0),
-		opcodes.i32Eq,
-		opcodes.if,
-		WASM_TYPES.f32,
-		opcodes.f64Const,
-		...encodeFloat64(1),
-		...emitGet(locals.head),
-		opcodes.f64ConvertI32U,
-		opcodes.f64Sqrt,
-		opcodes.f64Div,
-		opcodes.f32DemoteF64,
-		opcodes.else,
-		...emitGet(locals.bits),
-		opcodes.f32ReinterpretI32,
-		opcodes.end,
-		...emitSet(locals.scale),
-		...emitGet(locals.start),
-		...emitSet(locals.item),
-	]
 	const items = emitLoop(
 		[...emitGet(locals.item), ...emitGet(locals.end), opcodes.i32GeS],
 		[...emitTileItem(strict), ...emitIncrement(locals.item, 1)],
 	)
-	const body = [...declarations, ...prologue, ...items, opcodes.end]
+	const body = [...declarations, ...emitAttendPrologue(), ...items, opcodes.end]
 	return [...encodeUnsigned(body.length), ...body]
 }
 
@@ -12169,12 +12144,14 @@ export function multiplyBlockRows(
  * The exactness oracle of the WebAssembly `attend` export, and the kernel where the host refuses
  * SIMD. It takes the export's arguments: byte addresses of the query rows, the layer's key and value
  * rows, and the output rows, then `past`, `heads`, `ratio`, `head`, `projection`, `span`,
- * `dimension`, which is the width of one output row, and the share's `[start, end)` items, where an
- * item is `token * heads + index`. Each item's query head attends its key-value group `index / ratio`
- * at positions 0 to `past + token`, in double precision. The strict mode exponentiates through `exponentiate`, and the fast mode
- * through `Math.exp`.
+ * `dimension`, which is the width of one output row, `bits` (the IEEE-754 single-precision
+ * attention scale bit pattern), and the share's `[start, end)` items, where an item is
+ * `token * heads + index`. Each item's query head attends its key-value group `index / ratio` at
+ * positions 0 to `past + token`, in double precision. The strict mode exponentiates through
+ * `exponentiate`, and the fast mode through `Math.exp`.
  *
  * @param strict - If `true`, uses the arithmetic exponential; if `false`, `Math.exp`
+ * @param bits - IEEE-754 single-precision bit pattern of the attention score multiplier
  *
  * @example
  * ```ts
@@ -12200,7 +12177,7 @@ export function attendRows(
 	end: number,
 ): void {
 	const view = new Float32Array(memory.buffer)
-	const scale = bits === 0 ? 1 / Math.sqrt(head) : decodeFloatBits(bits)
+	const scale = decodeFloatBits(bits)
 	for (let item = start; item < end; item += 1) {
 		const token = Math.floor(item / heads)
 		const index = item - token * heads
@@ -14847,9 +14824,9 @@ export function addRows(
  * @remarks
  * It returns the byte addresses of the projection rows, the layer's key rows, its value rows, and
  * the output rows, then `past`, the query heads, the query heads per key-value head, the head
- * width, the projection width, the cache row width, and the width of one output row, `queries *
- * head`. The pass covers `count * architecture.queries` items. A layer whose block is a delta block
- * is refused.
+ * width, the projection width, the cache row width, the width of one output row (`queries * head`),
+ * and the IEEE-754 single-precision bit pattern of the attention scale. The pass covers
+ * `count * architecture.queries` items. A layer whose block is a delta block is refused.
  *
  * @example
  * ```ts
@@ -14889,7 +14866,7 @@ export function buildAttendArguments(
 			{ code: 'ARGUMENT', context: { layer, count, past, limit } },
 		)
 	}
-	const bits = architecture.scales === undefined ? 0 : readFloatBits(architecture.scales.attention)
+	const bits = readFloatBits(resolveArchitectureScales(architecture).attention)
 	return [
 		(layout.activations + layout.projected) * 4,
 		cache.keys * 4,
@@ -14915,8 +14892,9 @@ export function buildAttendArguments(
  * key-value group per head. It returns the byte addresses of the patch's fused row, of the first
  * fused row's keys and values, and of the patch's output row, then `past`, which is `patches - 1`,
  * the heads, a ratio of 1, the head width, the fused row width `3 * dimension` as both the projection
- * and the cache row width, and `dimension` as the width of one output row. The share counts the
- * patch's heads, `projector.heads` items. A command holds at most `merge * merge * limit` patches.
+ * and the cache row width, `dimension` as the width of one output row, and the IEEE-754
+ * single-precision bit pattern of `1 / Math.sqrt(head)`. The share counts the patch's heads,
+ * `projector.heads` items. A command holds at most `merge * merge * limit` patches.
  *
  * @param patch - The patch that attends, below the command's `patches`
  *
@@ -14965,6 +14943,7 @@ export function buildVisionAttendArguments(
 	}
 	const { activations, projected, attended } = computeVisionLayout(projector, limit)
 	const stride = 3 * dimension
+	const headWidth = dimension / heads
 	return [
 		4 * (activations + projected + patch * stride),
 		4 * (activations + projected + dimension),
@@ -14973,11 +14952,11 @@ export function buildVisionAttendArguments(
 		patches - 1,
 		heads,
 		1,
-		dimension / heads,
+		headWidth,
 		stride,
 		stride,
 		dimension,
-		0,
+		readFloatBits(1 / Math.sqrt(headWidth)),
 	]
 }
 
@@ -15692,7 +15671,7 @@ export function computeMemoryLayout(
 	const gates = logits + vocabulary
 	const baseEnd = gates + (ARCHITECTURE_FAMILIES[family].gated ? limit * queries * head : 0)
 	const descriptor = alignOffset(baseEnd, MEMORY_ALIGNMENT)
-	const routes = alignOffset(descriptor + 32, MEMORY_ALIGNMENT)
+	const routes = alignOffset(descriptor + EXPERT_DESCRIPTOR_SLOTS.length, MEMORY_ALIGNMENT)
 	const scores = alignOffset(routes + limit * (moe?.active ?? 0), MEMORY_ALIGNMENT)
 	const scratch = alignOffset(
 		scores + limit * Math.max(moe?.experts ?? 0, moe?.active ?? 0),
@@ -15765,7 +15744,10 @@ export function computeMemoryLength(architecture: Architecture, limit: number): 
 			: alignOffset(
 					alignOffset(
 						alignOffset(
-							alignOffset(alignOffset(baseEnd, MEMORY_ALIGNMENT) + 32, MEMORY_ALIGNMENT) +
+							alignOffset(
+								alignOffset(baseEnd, MEMORY_ALIGNMENT) + EXPERT_DESCRIPTOR_SLOTS.length,
+								MEMORY_ALIGNMENT,
+							) +
 								limit * moe.active,
 							MEMORY_ALIGNMENT,
 						) +
@@ -26173,8 +26155,8 @@ export function computeDither(seed: number, step: number, tensor: number, index:
  *
  * @example
  * ```ts
- * computeSectionOrdinal(0, 'token_embd') // 0
- * computeSectionOrdinal(1, 'token_embd') === SECTION_TARGETS.length // true
+ * computeSectionOrdinal(0, 'attn_norm') // 0
+ * computeSectionOrdinal(1, 'attn_norm') === SECTION_TARGETS.length // true
  * ```
  */
 export function computeSectionOrdinal(layer: number, target: SectionTarget): number {
@@ -28008,7 +27990,7 @@ export function backwardAttentionTile(
 	attentionScale?: number,
 ): void {
 	const ratio = queries / groups
-	const scale = attentionScale ?? 1 / Math.sqrt(head)
+	const scale = Math.fround(attentionScale ?? 1 / Math.sqrt(head))
 	const qWidth = queries * head
 	const kvSpan = groups * head
 	const dDot = new Float64Array(count * queries)
@@ -28395,7 +28377,7 @@ export function attendPagedSpan(
 	const span = groups * head
 	const width = queries * head
 	const ratio = queries / groups
-	const scale = architecture.scales?.attention ?? 1 / Math.sqrt(head)
+	const scale = Math.fround(resolveArchitectureScales(architecture).attention)
 	const totalPositions = past + count
 	const firstPage = pages[0]
 	const block = firstPage?.block ?? 1
@@ -29424,7 +29406,7 @@ export function emitExpertMultiply(
 ): readonly number[] {
 	const locals = EXPERT_LOCALS
 	const opcodes = WASM_OPCODES
-	const callArgs = [
+	const argumentsList = [
 		...emitGet(locals.weight),
 		...emitGet(locals.input),
 		...outputInstructions,
@@ -29449,7 +29431,7 @@ export function emitExpertMultiply(
 		opcodes.i32Eq,
 		opcodes.if,
 		WASM_TYPES.empty,
-		...callArgs,
+		...argumentsList,
 		opcodes.call,
 		target,
 		opcodes.end,
@@ -29693,24 +29675,24 @@ export function buildExpertArguments(
 			context: { dimension, width, active, count, length },
 		})
 	}
-	const gateAct = ACTIVATION_FORMATS[gate.format]
-	const upAct = ACTIVATION_FORMATS[up.format]
-	const inputByteAddr = 4 * (layout.activations + input)
+	const gateActivation = ACTIVATION_FORMATS[gate.format]
+	const upActivation = ACTIVATION_FORMATS[up.format]
+	const inputByte = 4 * (layout.activations + input)
 	const gateInputStride =
-		gateAct === 'F32' ? 4 * dimension : computeActivationBytes(gate.format, dimension)
-	const gateInputAddr = gateAct === 'F32' ? inputByteAddr : layout.quantized
+		gateActivation === 'F32' ? 4 * dimension : computeActivationBytes(gate.format, dimension)
+	const gateInputByte = gateActivation === 'F32' ? inputByte : layout.quantized
 	const upInputStride =
-		upAct === 'F32' ? 4 * dimension : computeActivationBytes(up.format, dimension)
-	const upInputAddr =
-		upAct === 'F32'
-			? inputByteAddr
-			: upAct === gateAct
-				? gateInputAddr
+		upActivation === 'F32' ? 4 * dimension : computeActivationBytes(up.format, dimension)
+	const upInputByte =
+		upActivation === 'F32'
+			? inputByte
+			: upActivation === gateActivation
+				? gateInputByte
 				: layout.quantized + alignOffset(count * gateInputStride, 4 * MEMORY_ALIGNMENT)
-	const descriptorByteAddr = 4 * (layout.activations + layout.experts.descriptor)
+	const descriptorByte = 4 * (layout.activations + layout.experts.descriptor)
 	const words = new Int32Array(
 		context.memory.buffer,
-		descriptorByteAddr,
+		descriptorByte,
 		EXPERT_DESCRIPTOR_SLOTS.length,
 	)
 	const slots = EXPERT_DESCRIPTOR_SLOTS
@@ -29723,9 +29705,9 @@ export function buildExpertArguments(
 	words[slots.down] = down.offset | 0
 	words[slots.down + 1] = down.stride | 0
 	words[slots.down + 2] = EXPERT_FORMAT_CODES[down.format]
-	words[slots.input] = gateInputAddr | 0
+	words[slots.input] = gateInputByte | 0
 	words[slots.input + 1] = gateInputStride | 0
-	words[slots.input + 2] = upInputAddr | 0
+	words[slots.input + 2] = upInputByte | 0
 	words[slots.input + 3] = upInputStride | 0
 	words[slots.routes] = (4 * (layout.activations + routes)) | 0
 	words[slots.scratch] = (4 * (layout.activations + scratch)) | 0
@@ -29733,7 +29715,7 @@ export function buildExpertArguments(
 	words[slots.dimension] = dimension | 0
 	words[slots.width] = width | 0
 	words[slots.active] = active | 0
-	return [descriptorByteAddr]
+	return [descriptorByte]
 }
 
 /**
@@ -29836,7 +29818,8 @@ export function multiplyExpertSlice(
 
 /**
  * Runs the TypeScript reference single-wakeup mixture-of-experts kernel over work indices
- * `[start, end)`, matching the WebAssembly `experts` export bit for bit.
+ * `[start, end)`, matching the WebAssembly `experts` export bit for bit on quantized formats and
+ * within float32 SIMD reduction tolerance on `F32` and `BF16`.
  *
  * @param memory - Kernel linear memory holding weights, descriptor, and scratch
  * @param strict - If `true`, uses the arithmetic exponential in SwiGLU; if `false`, `Math.exp`
@@ -29881,7 +29864,7 @@ export function forwardExperts(
 	const routeView = new Int32Array(memory.buffer)
 	const floatView = new Float32Array(memory.buffer)
 	const byteView = new Uint8Array(memory.buffer)
-	const downAct = ACTIVATION_FORMATS[downFormat]
+	const downActivation = ACTIVATION_FORMATS[downFormat]
 
 	for (let work = start; work < end; work += 1) {
 		const token = Math.floor(work / active)
@@ -29908,10 +29891,10 @@ export function forwardExperts(
 			dimension,
 		)
 		gateRows(memory, strict, workScratch, workScratch, width, 0, width)
-		const downInput = downAct === 'F32' ? workScratch : upScratch
-		if (downAct === 'Q8_0') {
+		const downInput = downActivation === 'F32' ? workScratch : upScratch
+		if (downActivation === 'Q8_0') {
 			byteView.set(quantizeQ8_0Row(floatView, workScratch / 4, width), upScratch)
-		} else if (downAct === 'Q8_K') {
+		} else if (downActivation === 'Q8_K') {
 			byteView.set(quantizeQ8_KRow(floatView, workScratch / 4, width), upScratch)
 		}
 		multiplyExpertSlice(
@@ -29952,29 +29935,36 @@ export function computeExpertRoute(
 ): ExpertRoute {
 	const indices = new Int32Array(count * active)
 	const weights = new Float32Array(count * active)
-	const rowScores = new Float64Array(experts)
-	const probs = new Float32Array(experts)
 	for (let token = 0; token < count; token += 1) {
 		const base = token * experts
+		const rowScores = new Float64Array(experts)
 		for (let expert = 0; expert < experts; expert += 1) {
-			rowScores[expert] = logits[base + expert] ?? 0
+			const score = logits[base + expert] ?? 0
+			if (!Number.isFinite(score)) {
+				throw new InferError(
+					`Router logit at token ${token}, expert ${expert} must be finite; received ${String(score)}.`,
+					{ code: 'ARGUMENT', context: { token, expert } },
+				)
+			}
+			rowScores[expert] = score
 		}
 		const masses = computeMasses(rowScores, strict)
 		const totalMass = masses.reduce((sum, mass) => sum + mass, 0)
-		for (let expert = 0; expert < experts; expert += 1) {
-			probs[expert] = (masses[expert] ?? 0) / totalMass
-		}
-		const chosen = computeTopK(probs, active)
-		let chosenSum = 0
+		const probabilities = Float32Array.from(masses, (mass) => mass / totalMass)
+		const chosen = computeTopK(probabilities, active)
+		let selectedMass = 0
 		for (let slot = 0; slot < active; slot += 1) {
-			const id = chosen[slot] ?? 0
-			chosenSum += (masses[id] ?? 0) / totalMass
+			const expert = chosen[slot] ?? 0
+			selectedMass += (masses[expert] ?? 0) / totalMass
 		}
-		const outBase = token * active
+		const outputBase = token * active
 		for (let slot = 0; slot < active; slot += 1) {
-			const id = chosen[slot] ?? 0
-			indices[outBase + slot] = id
-			weights[outBase + slot] = Math.fround((masses[id] ?? 0) / totalMass / chosenSum)
+			const expert = chosen[slot] ?? 0
+			indices[outputBase + slot] = expert
+			weights[outputBase + slot] =
+				selectedMass > 0
+					? Math.fround((masses[expert] ?? 0) / totalMass / selectedMass)
+					: Math.fround(1 / active)
 		}
 	}
 	return { indices, weights, active, count }
@@ -30024,26 +30014,26 @@ export function computeLookaheadExperts(
 ): readonly number[] {
 	const normed = new Float32Array(count * dimension)
 	for (let token = 0; token < count; token += 1) {
-		const src = sourceOffset + token * dimension
-		const dst = token * dimension
-		const scale = computeRowScale(view, src, dimension, epsilon)
+		const source = sourceOffset + token * dimension
+		const target = token * dimension
+		const scale = computeRowScale(view, source, dimension, epsilon)
 		for (let lane = 0; lane < dimension; lane += 1) {
-			normed[dst + lane] = Math.fround(
-				(normGain[normOffset + lane] ?? 0) * (view[src + lane] ?? 0) * scale,
+			normed[target + lane] = Math.fround(
+				(normGain[normOffset + lane] ?? 0) * (view[source + lane] ?? 0) * scale,
 			)
 		}
 	}
 	const logits = new Float32Array(count * experts)
 	for (let token = 0; token < count; token += 1) {
-		const xBase = token * dimension
-		const yBase = token * experts
+		const stateBase = token * dimension
+		const logitBase = token * experts
 		for (let expert = 0; expert < experts; expert += 1) {
-			const wBase = routerOffset + expert * dimension
+			const weightBase = routerOffset + expert * dimension
 			let sum = 0
 			for (let lane = 0; lane < dimension; lane += 1) {
-				sum += (normed[xBase + lane] ?? 0) * (routerWeights[wBase + lane] ?? 0)
+				sum += (normed[stateBase + lane] ?? 0) * (routerWeights[weightBase + lane] ?? 0)
 			}
-			logits[yBase + expert] = Math.fround(sum)
+			logits[logitBase + expert] = Math.fround(sum)
 		}
 	}
 	if (routerAdapter !== undefined && routerScale !== 0) {
@@ -30063,24 +30053,20 @@ export function computeLookaheadExperts(
 		logits.set(scratch.subarray(count * dimension, count * (dimension + experts)))
 	}
 	const route = computeExpertRoute(logits, experts, active, count, strict)
-	const unique = new Set<number>()
-	for (let position = 0; position < route.indices.length; position += 1) {
-		unique.add(route.indices[position] ?? 0)
-	}
-	return Object.freeze([...unique].toSorted((left, right) => left - right))
+	return Object.freeze([...new Set(route.indices)].toSorted((left, right) => left - right))
 }
 
 /**
  * Compares speculative lookahead expert indices against the exact routed expert indices and
- * returns the resulting hit, miss, and total counts.
+ * returns the resulting hit and miss counts.
  *
  * @param predicted - Distinct expert indices staged speculatively
  * @param actual - Distinct exact expert indices selected for execution
- * @returns The lookahead hit, miss, and total tallies
+ * @returns The lookahead hit and miss tallies
  *
  * @example
  * ```ts
- * computeLookaheadResult([0, 1, 2], [1, 2, 3]) // { hits: 2, misses: 1, total: 3 }
+ * computeLookaheadResult([0, 1, 2], [1, 2, 3]) // { hits: 2, misses: 1 }
  * ```
  */
 export function computeLookaheadResult(
@@ -30092,8 +30078,7 @@ export function computeLookaheadResult(
 	for (let position = 0; position < actual.length; position += 1) {
 		if (staged.has(actual[position] ?? -1)) hits += 1
 	}
-	const total = actual.length
-	return Object.freeze({ hits, misses: total - hits, total })
+	return Object.freeze({ hits, misses: actual.length - hits })
 }
 
 /**
@@ -30122,31 +30107,133 @@ export function backwardExpertRouter(
 	count: number,
 	dLogits: Float32Array,
 ): void {
-	const dp = new Float64Array(experts)
+	dLogits.fill(0, 0, count * experts)
 	for (let token = 0; token < count; token += 1) {
-		const pBase = token * experts
-		const iBase = token * active
-		let sumP = 0
+		const probabilityBase = token * experts
+		const indexBase = token * active
+		let selectedProbabilitySum = 0
 		for (let slot = 0; slot < active; slot += 1) {
-			sumP += probabilities[pBase + (indices[iBase + slot] ?? 0)] ?? 0
+			selectedProbabilitySum +=
+				probabilities[probabilityBase + (indices[indexBase + slot] ?? 0)] ?? 0
 		}
-		let dotWDw = 0
+		if (!(selectedProbabilitySum > 0)) continue
+		let weightDotGradient = 0
 		for (let slot = 0; slot < active; slot += 1) {
-			const p = probabilities[pBase + (indices[iBase + slot] ?? 0)] ?? 0
-			dotWDw += (p / sumP) * (dWeights[iBase + slot] ?? 0)
+			const probability = probabilities[probabilityBase + (indices[indexBase + slot] ?? 0)] ?? 0
+			weightDotGradient +=
+				(probability / selectedProbabilitySum) * (dWeights[indexBase + slot] ?? 0)
 		}
-		dp.fill(0)
 		for (let slot = 0; slot < active; slot += 1) {
-			const expert = indices[iBase + slot] ?? 0
-			dp[expert] = ((dWeights[iBase + slot] ?? 0) - dotWDw) / sumP
+			const expert = indices[indexBase + slot] ?? 0
+			const weight = (probabilities[probabilityBase + expert] ?? 0) / selectedProbabilitySum
+			dLogits[probabilityBase + expert] = Math.fround(
+				weight * ((dWeights[indexBase + slot] ?? 0) - weightDotGradient),
+			)
 		}
-		let dotPDp = 0
-		for (let expert = 0; expert < experts; expert += 1) {
-			dotPDp += (probabilities[pBase + expert] ?? 0) * (dp[expert] ?? 0)
+	}
+}
+
+/**
+ * Scales a contiguous single-precision slice in place by `factor` when `factor !== 1`.
+ *
+ * @param view - Float32 view over the target buffer
+ * @param offset - First element index to scale
+ * @param length - Number of elements to scale
+ * @param factor - Scalar multiplier
+ *
+ * @example
+ * ```ts
+ * scaleSlice(Float32Array.of(6, 12), 0, 2, 1 / 6)
+ * ```
+ */
+export function scaleSlice(
+	view: Float32Array,
+	offset: number,
+	length: number,
+	factor: number,
+): void {
+	if (factor === 1) return
+	for (let index = 0; index < length; index += 1) {
+		view[offset + index] = Math.fround((view[offset + index] ?? 0) * factor)
+	}
+}
+
+/**
+ * Adds a source float slice, optionally scaled by `factor`, into a target float slice in place,
+ * delegating unscaled additions to `executor.add` when present.
+ *
+ * @param view - Float32 view over linear memory
+ * @param target - First target element index
+ * @param source - First source element index
+ * @param length - Number of elements to accumulate
+ * @param factor - Scalar multiplier applied to each source element before adding
+ * @param executor - Optional executor exposing SIMD `add` for unscaled additions
+ *
+ * @example
+ * ```ts
+ * addScaledSlice(Float32Array.of(1, 2, 10, 20), 0, 2, 2, 0.5)
+ * ```
+ */
+export function addScaledSlice(
+	view: Float32Array,
+	target: number,
+	source: number,
+	length: number,
+	factor: number,
+	executor?: ExecutorInterface,
+): void {
+	if (factor === 1 && executor?.add !== undefined) {
+		executor.add({ base: target, source, length })
+		return
+	}
+	if (factor === 1) {
+		for (let index = 0; index < length; index += 1) {
+			view[target + index] = (view[target + index] ?? 0) + (view[source + index] ?? 0)
 		}
-		for (let expert = 0; expert < experts; expert += 1) {
-			const p = probabilities[pBase + expert] ?? 0
-			dLogits[pBase + expert] = Math.fround(p * ((dp[expert] ?? 0) - dotPDp))
-		}
+		return
+	}
+	for (let index = 0; index < length; index += 1) {
+		view[target + index] = Math.fround(
+			(view[target + index] ?? 0) + Math.fround(factor * (view[source + index] ?? 0)),
+		)
+	}
+}
+
+/**
+ * Quantizes `count` float32 activation rows of `columns` elements from `inputElement` into
+ * `quantizedByte` for `format` (`Q8_0` or `Q8_K`), returning immediately when `format` uses `F32`
+ * activations.
+ *
+ * @param memory - Kernel linear memory holding source floats and quantized destination bytes
+ * @param format - Target weight format whose paired activation encoding is written
+ * @param inputElement - First float32 element index of the source rows
+ * @param quantizedByte - First byte offset of the quantized destination region
+ * @param count - Number of activation rows to quantize
+ * @param columns - Number of elements per activation row
+ *
+ * @example
+ * ```ts
+ * quantizeInputRows(memory, 'Q4_K', 0, 1024, 1, 256)
+ * ```
+ */
+export function quantizeInputRows(
+	memory: WebAssembly.Memory,
+	format: WeightFormat,
+	inputElement: number,
+	quantizedByte: number,
+	count: number,
+	columns: number,
+): void {
+	const activation = ACTIVATION_FORMATS[format]
+	if (activation === 'F32') return
+	const view = new Float32Array(memory.buffer)
+	const bytes = new Uint8Array(memory.buffer)
+	const rowBytes = computeActivationBytes(format, columns)
+	const quantizeRow = activation === 'Q8_0' ? quantizeQ8_0Row : quantizeQ8_KRow
+	for (let row = 0; row < count; row += 1) {
+		bytes.set(
+			quantizeRow(view, inputElement + row * columns, columns),
+			quantizedByte + row * rowBytes,
+		)
 	}
 }

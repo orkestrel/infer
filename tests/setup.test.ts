@@ -316,6 +316,7 @@ import {
 	buildMoEBase,
 	computeMoEReference,
 	createRecordingExpertPager,
+	writeMoEFormatSlice,
 } from './setup.js'
 import {
 	compileKernel,
@@ -2923,9 +2924,16 @@ describe('setup MoE fixtures', () => {
 		recording.pager.stage(1, [0, 2])
 		const verified = recording.pager.verify?.(1, [0, 3])
 		expect(recording.stages).toStrictEqual([{ layer: 1, experts: [0, 2] }])
-		expect(verified).toStrictEqual({ hits: 1, misses: 1, total: 2 })
+		expect(verified).toStrictEqual({ hits: 1, misses: 1 })
 		expect(recording.verifications).toStrictEqual([
-			{ layer: 1, experts: [0, 3], result: { hits: 1, misses: 1, total: 2 } },
+			{ layer: 1, experts: [0, 3], result: { hits: 1, misses: 1 } },
 		])
+		const sliceBytes = new Uint8Array(256 * 4)
+		writeMoEFormatSlice(sliceBytes, 0, 'F32', 256, 7)
+		expect(new Float32Array(sliceBytes.buffer)[0]).toBeCloseTo(0.02, 6)
+		writeMoEFormatSlice(sliceBytes, 0, 'BF16', 256, 7)
+		expect(sliceBytes.some((byte) => byte !== 0)).toBe(true)
+		writeMoEFormatSlice(sliceBytes, 0, 'Q8_0', 256, 7)
+		expect(sliceBytes.some((byte) => byte !== 0)).toBe(true)
 	})
 })

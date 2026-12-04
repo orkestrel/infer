@@ -13,6 +13,7 @@ import type {
 	UnitCommand,
 	VisionAttendCommand,
 	VisionContext,
+	WeightFormat,
 } from '../types.js'
 import { ACTIVATION_FORMATS, ATTEND_TILE, MEMORY_ALIGNMENT } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -54,8 +55,7 @@ import {
 	multiplyBlockRows,
 	multiplyRows,
 	multiplyTransposeRows,
-	quantizeQ8_0Row,
-	quantizeQ8_KRow,
+	quantizeInputRows,
 	readExport,
 	recurRows,
 	renderMultiplyExport,
@@ -114,31 +114,51 @@ export class Kernel {
 	}
 
 	/**
-	 * Quantizes a multiply's input rows into the memory's quantized region, as
+	 * Quantizes a multiply's or an expert pass's input rows into the memory's quantized region, as
 	 * `ACTIVATION_FORMATS` pairs the command's format, and does nothing for `F32` activations.
 	 *
-	 * @param command - The multiply whose input rows to quantize
+	 * @param command - The multiply or expert command whose input rows to quantize
 	 */
-	quantize(command: MultiplyCommand): void {
-		const activation = ACTIVATION_FORMATS[command.format]
-		if (activation === 'F32') return
-		const [input, output, columns, count] = buildQuantizeArguments(this.#context, command)
-		if (this.#instance !== undefined) {
-			readExport(this.#instance, `quantize${activation}`)(input, output, columns, count)
+	quantize(command: MultiplyCommand | ExpertCommand): void {
+		if ('gate' in command) {
+			const context = this.#context
+			checkVisionCommand(context, 'experts')
+			const gateActivation = ACTIVATION_FORMATS[command.gate.format]
+			const upActivation = ACTIVATION_FORMATS[command.up.format]
+			if (gateActivation === 'F32' && upActivation === 'F32') return
+			const layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
+			const inputBytes = 4 * (layout.activations + command.input)
+			if (gateActivation !== 'F32') {
+				this.#quantizeSlice(
+					command.gate.format,
+					inputBytes,
+					layout.quantized,
+					command.dimension,
+					command.count,
+				)
+			}
+			if (upActivation !== 'F32' && upActivation !== gateActivation) {
+				const gateSpan =
+					gateActivation === 'F32'
+						? 0
+						: computeActivationBytes(command.gate.format, command.dimension)
+				const upOffset =
+					gateActivation === 'F32'
+						? layout.quantized
+						: layout.quantized + alignOffset(command.count * gateSpan, 4 * MEMORY_ALIGNMENT)
+				this.#quantizeSlice(
+					command.up.format,
+					inputBytes,
+					upOffset,
+					command.dimension,
+					command.count,
+				)
+			}
 			return
 		}
-		const values = new Float32Array(this.#context.memory.buffer)
-		const bytes = new Uint8Array(this.#context.memory.buffer)
-		const span = computeActivationBytes(command.format, columns)
-		for (let token = 0; token < count; token += 1) {
-			const offset = input / 4 + token * columns
-			bytes.set(
-				activation === 'Q8_0'
-					? quantizeQ8_0Row(values, offset, columns)
-					: quantizeQ8_KRow(values, offset, columns),
-				output + token * span,
-			)
-		}
+		if (ACTIVATION_FORMATS[command.format] === 'F32') return
+		const [input, output, columns, count] = buildQuantizeArguments(this.#context, command)
+		this.#quantizeSlice(command.format, input, output, columns, count)
 	}
 
 	/**
@@ -388,34 +408,6 @@ export class Kernel {
 	}
 
 	/**
-	 * Quantizes shared MoE input rows once into the memory's quantized region for the gate and up
-	 * expert formats when either requires quantized activations.
-	 *
-	 * @param command - The expert command whose input rows to quantize
-	 */
-	quantizeExperts(command: ExpertCommand): void {
-		const context = this.#context
-		checkVisionCommand(context, 'experts')
-		const gateAct = ACTIVATION_FORMATS[command.gate.format]
-		const upAct = ACTIVATION_FORMATS[command.up.format]
-		if (gateAct === 'F32' && upAct === 'F32') return
-		const layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
-		const inputBytes = 4 * (layout.activations + command.input)
-		if (gateAct !== 'F32') {
-			this.#quantizeSlice(gateAct, inputBytes, layout.quantized, command.dimension, command.count)
-		}
-		if (upAct !== 'F32' && upAct !== gateAct) {
-			const gateSpan =
-				gateAct === 'F32' ? 0 : computeActivationBytes(command.gate.format, command.dimension)
-			const upOffset =
-				gateAct === 'F32'
-					? layout.quantized
-					: layout.quantized + alignOffset(command.count * gateSpan, 4 * MEMORY_ALIGNMENT)
-			this.#quantizeSlice(upAct, inputBytes, upOffset, command.dimension, command.count)
-		}
-	}
-
-	/**
 	 * Runs a single-wakeup mixture-of-experts pass over `(token, slot)` work indices `[start, end)`.
 	 *
 	 * @param command - The expert pass to run
@@ -436,28 +428,19 @@ export class Kernel {
 
 	// Quantizes `count` input rows of `columns` floats from `inputBytes` to `outputBytes`.
 	#quantizeSlice(
-		activation: 'Q8_0' | 'Q8_K',
+		format: WeightFormat,
 		inputBytes: number,
 		outputBytes: number,
 		columns: number,
 		count: number,
 	): void {
+		const activation = ACTIVATION_FORMATS[format]
+		if (activation === 'F32') return
 		if (this.#instance !== undefined) {
 			readExport(this.#instance, `quantize${activation}`)(inputBytes, outputBytes, columns, count)
 			return
 		}
-		const values = new Float32Array(this.#context.memory.buffer)
-		const bytes = new Uint8Array(this.#context.memory.buffer)
-		const span = computeActivationBytes(activation === 'Q8_0' ? 'Q8_0' : 'Q4_K', columns)
-		for (let token = 0; token < count; token += 1) {
-			const offset = inputBytes / 4 + token * columns
-			bytes.set(
-				activation === 'Q8_0'
-					? quantizeQ8_0Row(values, offset, columns)
-					: quantizeQ8_KRow(values, offset, columns),
-				outputBytes + token * span,
-			)
-		}
+		quantizeInputRows(this.#context.memory, format, inputBytes / 4, outputBytes, count, columns)
 	}
 
 	// Runs one share of the `attend` kernel, the module's export or its reference, over built

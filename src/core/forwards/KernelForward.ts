@@ -45,10 +45,13 @@ import {
 	ACTIVATION_FORMATS,
 	ARCHITECTURE_FAMILIES,
 	GGUF_BLOCKS,
+	MEMORY_ALIGNMENT,
 	VOCABULARY_STRIP,
 } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
+	addScaledSlice,
+	alignOffset,
 	applyAdapterPair,
 	applyLayerAdapters,
 	applySectionMatrix,
@@ -59,6 +62,7 @@ import {
 	checkCount,
 	checkDestroyed,
 	checkSectionBinding,
+	computeActivationBytes,
 	computeChannels,
 	computeContextRound,
 	computeDeltaProjection,
@@ -78,11 +82,11 @@ import {
 	forwardExperts,
 	gateRows,
 	multiplyExpertSlice,
-	quantizeQ8_0Row,
-	quantizeQ8_KRow,
+	quantizeInputRows,
 	readCacheRow,
 	renderNumber,
 	resolveArchitectureScales,
+	scaleSlice,
 	restoreDeltaState,
 	stepDeltaSpan,
 	writeCacheRow,
@@ -505,7 +509,7 @@ export class KernelForward implements BatchForwardInterface {
 		const stripWidth = Math.min(VOCABULARY_STRIP, vocabulary)
 		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
-		const invLogit = logitScale === 1 ? 1 : Math.fround(1 / logitScale)
+		const inverseLogitScale = logitScale === 1 ? 1 : Math.fround(1 / logitScale)
 		const view = this.#view
 		const passes = computeRowPasses(0, totalRows, this.#chunk ?? 64)
 		for (const [start, end] of passes) {
@@ -558,11 +562,7 @@ export class KernelForward implements BatchForwardInterface {
 					}
 					for (let r = 0; r < bCount; r += 1) {
 						const rowOff = activations + logits + r * vRows
-						if (invLogit !== 1) {
-							for (let c = 0; c < vRows; c += 1) {
-								view[rowOff + c] = Math.fround((view[rowOff + c] ?? 0) * invLogit)
-							}
-						}
+						scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = targets[hitStart + batch + r - (prompt - 1)] ?? 0
 						if (targetId >= v0 && targetId < v0 + vRows) {
 							targetLogit[r] = view[rowOff + (targetId - v0)] ?? 0
@@ -689,7 +689,7 @@ export class KernelForward implements BatchForwardInterface {
 				scales.embedding,
 			)
 		}
-		const predicted = new Map<number, readonly number[]>()
+		const stagedLog: Array<readonly number[] | undefined> = []
 		let attnRank = 0
 		let deltaRank = 0
 		for (let layer = 0; layer < this.#weights.blocks.length; layer += 1) {
@@ -707,8 +707,8 @@ export class KernelForward implements BatchForwardInterface {
 				deltaRank += 1
 			}
 			this.#add(total)
-			this.#lookahead(layer, this.#weights.blocks.length, total, predicted)
-			this.#feed(layer, block, total, predicted.get(layer))
+			stagedLog.push(this.#lookahead(layer, this.#weights.blocks.length, total))
+			this.#feed(layer, block, total, layer > 0 ? stagedLog[layer - 1] : undefined)
 		}
 		const readoutRows = spans.flatMap((span, index) => {
 			const count = spanRows[index] ?? 0
@@ -775,15 +775,11 @@ export class KernelForward implements BatchForwardInterface {
 						count: bCount,
 					})
 				}
-				const invLogit = scales.logit === 1 ? 1 : Math.fround(1 / scales.logit)
+				const inverseLogitScale = scales.logit === 1 ? 1 : Math.fround(1 / scales.logit)
 				for (let r = 0; r < bCount; r += 1) {
-					const srcOff = activations + logits + r * vRows
-					if (invLogit !== 1) {
-						for (let c = 0; c < vRows; c += 1) {
-							view[srcOff + c] = Math.fround((view[srcOff + c] ?? 0) * invLogit)
-						}
-					}
-					outputs[batch + r]?.set(view.subarray(srcOff, srcOff + vRows), v0)
+					const sourceOffset = activations + logits + r * vRows
+					scaleSlice(view, sourceOffset, vRows, inverseLogitScale)
+					outputs[batch + r]?.set(view.subarray(sourceOffset, sourceOffset + vRows), v0)
 				}
 			}
 		}
@@ -911,7 +907,7 @@ export class KernelForward implements BatchForwardInterface {
 			scales.embedding,
 		)
 		const positions = computeRotarySlice(sequence, from, to)
-		const predicted = new Map<number, readonly number[]>()
+		const stagedLog: Array<readonly number[] | undefined> = []
 		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
 			if (layer > 0) {
 				await yieldTurn()
@@ -927,25 +923,20 @@ export class KernelForward implements BatchForwardInterface {
 			if (from === 0) mixer.clear(layer)
 			mixer.mix(layer, count, from, positions, keep, this.#adapter, this.#patch)
 			this.#add(count)
-			this.#lookahead(layer, depth, count, predicted)
-			this.#feed(layer, block, count, predicted.get(layer))
+			stagedLog.push(this.#lookahead(layer, depth, count))
+			this.#feed(layer, block, count, layer > 0 ? stagedLog[layer - 1] : undefined)
 		}
 	}
 
 	// Scores next layer's resident F32 ffn_norm and router on current post-attention residual `x_mid`
 	// to fire speculative 1-layer expert staging before current layer's MoE executes.
-	#lookahead(
-		layer: number,
-		depth: number,
-		count: number,
-		predicted: Map<number, readonly number[]>,
-	): void {
+	#lookahead(layer: number, depth: number, count: number): readonly number[] | undefined {
 		const pager = this.#pager
 		const { moe, dimension, epsilon } = this.#context.architecture
-		if (pager === undefined || moe === undefined || layer + 1 >= depth) return
+		if (pager === undefined || moe === undefined || layer + 1 >= depth) return undefined
 		const nextLayer = layer + 1
 		const nextBlock = this.#weights.blocks[nextLayer]
-		if (nextBlock?.experts === undefined) return
+		if (nextBlock?.experts === undefined) return undefined
 		const normPatch = this.#patch?.entry('ffn_norm', nextLayer)
 		const routerPatch = this.#patch?.entry('ffn_gate_inp', nextLayer)
 		const routerAdapter =
@@ -970,8 +961,8 @@ export class KernelForward implements BatchForwardInterface {
 			routerAdapter,
 			this.#adapter?.scale ?? 1,
 		)
-		predicted.set(nextLayer, nextPredicted)
 		pager.stage(nextLayer, nextPredicted)
+		return nextPredicted
 	}
 
 	// Runs one block's feed-forward half: dense SwiGLU or routed MoE, then scaled residual add.
@@ -1135,21 +1126,17 @@ export class KernelForward implements BatchForwardInterface {
 		)
 		const route = computeExpertRoute(logitsSlice, moe.experts, moe.active, count, strict)
 
-		// Exact lookahead verify: synchronously stage misses before executing exact routed experts.
+		// Exact lookahead verify: record hits/misses first, then stage any missing experts before run.
 		if (this.#pager !== undefined) {
-			const exactSet = new Set<number>()
-			for (let position = 0; position < route.indices.length; position += 1) {
-				exactSet.add(route.indices[position] ?? 0)
-			}
-			const actual = [...exactSet].toSorted((left, right) => left - right)
+			const actual = [...new Set(route.indices)].toSorted((left, right) => left - right)
+			this.#pager.verify?.(layer, actual)
 			if (staged !== undefined) {
 				const stagedSet = new Set<number>(staged)
-				const misses = actual.filter((id) => !stagedSet.has(id))
+				const misses = actual.filter((expert) => !stagedSet.has(expert))
 				if (misses.length > 0) this.#pager.stage(layer, misses)
 			} else {
 				this.#pager.stage(layer, actual)
 			}
-			this.#pager.verify?.(layer, actual)
 		}
 
 		const gatePatch = this.#patch?.entry('ffn_gate_exps', layer)
@@ -1199,94 +1186,83 @@ export class KernelForward implements BatchForwardInterface {
 				this.#executor.experts(command)
 			} else {
 				const [descriptor] = buildExpertArguments(this.#context, command)
-				const gateAct = ACTIVATION_FORMATS[expertsLayout.gate.format]
-				const upAct = ACTIVATION_FORMATS[expertsLayout.up.format]
-				const bytes = new Uint8Array(memory.buffer)
-				if (gateAct !== 'F32') {
-					const span =
-						(dimension / GGUF_BLOCKS[expertsLayout.gate.format].elements) *
-						(gateAct === 'Q8_0' ? 34 : 292)
-					for (let token = 0; token < count; token += 1) {
-						bytes.set(
-							gateAct === 'Q8_0'
-								? quantizeQ8_0Row(view, activations + normed + token * dimension, dimension)
-								: quantizeQ8_KRow(view, activations + normed + token * dimension, dimension),
-							this.#layout.quantized + token * span,
-						)
-					}
+				const gateActivation = ACTIVATION_FORMATS[expertsLayout.gate.format]
+				const upActivation = ACTIVATION_FORMATS[expertsLayout.up.format]
+				if (gateActivation !== 'F32') {
+					quantizeInputRows(
+						memory,
+						expertsLayout.gate.format,
+						activations + normed,
+						this.#layout.quantized,
+						count,
+						dimension,
+					)
 				}
-				if (upAct !== 'F32' && upAct !== gateAct) {
+				if (upActivation !== 'F32' && upActivation !== gateActivation) {
 					const gateSpan =
-						gateAct === 'F32'
+						gateActivation === 'F32'
 							? 0
-							: (dimension / GGUF_BLOCKS[expertsLayout.gate.format].elements) *
-								(gateAct === 'Q8_0' ? 34 : 292)
+							: computeActivationBytes(expertsLayout.gate.format, dimension)
 					const upStart =
-						gateAct === 'F32'
+						gateActivation === 'F32'
 							? this.#layout.quantized
-							: this.#layout.quantized + Math.ceil((count * gateSpan) / 64) * 64
-					const upSpan =
-						(dimension / GGUF_BLOCKS[expertsLayout.up.format].elements) *
-						(upAct === 'Q8_0' ? 34 : 292)
-					for (let token = 0; token < count; token += 1) {
-						bytes.set(
-							upAct === 'Q8_0'
-								? quantizeQ8_0Row(view, activations + normed + token * dimension, dimension)
-								: quantizeQ8_KRow(view, activations + normed + token * dimension, dimension),
-							upStart + token * upSpan,
-						)
-					}
+							: this.#layout.quantized + alignOffset(count * gateSpan, 4 * MEMORY_ALIGNMENT)
+					quantizeInputRows(
+						memory,
+						expertsLayout.up.format,
+						activations + normed,
+						upStart,
+						count,
+						dimension,
+					)
 				}
 				forwardExperts(memory, strict, descriptor, 0, totalWork)
 			}
 		} else {
-			const bytes = new Uint8Array(memory.buffer)
-			const gateAct = ACTIVATION_FORMATS[expertsLayout.gate.format]
-			const upAct = ACTIVATION_FORMATS[expertsLayout.up.format]
-			const downAct = ACTIVATION_FORMATS[expertsLayout.down.format]
-			const gateQuant = gatePatch === undefined && gateAct !== 'F32'
-			const upQuant = upPatch === undefined && upAct !== 'F32'
-			const gateActSpan =
-				gateAct === 'F32'
+			const gateActivation = ACTIVATION_FORMATS[expertsLayout.gate.format]
+			const upActivation = ACTIVATION_FORMATS[expertsLayout.up.format]
+			const downActivation = ACTIVATION_FORMATS[expertsLayout.down.format]
+			const gateQuant = gatePatch === undefined && gateActivation !== 'F32'
+			const upQuant = upPatch === undefined && upActivation !== 'F32'
+			const gateActivationSpan =
+				gateActivation === 'F32'
 					? 4 * dimension
-					: (dimension / GGUF_BLOCKS[expertsLayout.gate.format].elements) *
-						(gateAct === 'Q8_0' ? 34 : 292)
-			const upActSpan =
-				upAct === 'F32'
+					: computeActivationBytes(expertsLayout.gate.format, dimension)
+			const upActivationSpan =
+				upActivation === 'F32'
 					? 4 * dimension
-					: (dimension / GGUF_BLOCKS[expertsLayout.up.format].elements) *
-						(upAct === 'Q8_0' ? 34 : 292)
+					: computeActivationBytes(expertsLayout.up.format, dimension)
 			const upQuantBase =
-				gateQuant && upQuant && upAct !== gateAct
-					? this.#layout.quantized + Math.ceil((count * gateActSpan) / 64) * 64
+				gateQuant && upQuant && upActivation !== gateActivation
+					? this.#layout.quantized + alignOffset(count * gateActivationSpan, 4 * MEMORY_ALIGNMENT)
 					: this.#layout.quantized
 			if (gateQuant) {
-				for (let token = 0; token < count; token += 1) {
-					bytes.set(
-						gateAct === 'Q8_0'
-							? quantizeQ8_0Row(view, activations + normed + token * dimension, dimension)
-							: quantizeQ8_KRow(view, activations + normed + token * dimension, dimension),
-						this.#layout.quantized + token * gateActSpan,
-					)
-				}
+				quantizeInputRows(
+					memory,
+					expertsLayout.gate.format,
+					activations + normed,
+					this.#layout.quantized,
+					count,
+					dimension,
+				)
 			}
-			if (upQuant && (!gateQuant || upAct !== gateAct)) {
-				for (let token = 0; token < count; token += 1) {
-					bytes.set(
-						upAct === 'Q8_0'
-							? quantizeQ8_0Row(view, activations + normed + token * dimension, dimension)
-							: quantizeQ8_KRow(view, activations + normed + token * dimension, dimension),
-						upQuantBase + token * upActSpan,
-					)
-				}
+			if (upQuant && (!gateQuant || upActivation !== gateActivation)) {
+				quantizeInputRows(
+					memory,
+					expertsLayout.up.format,
+					activations + normed,
+					upQuantBase,
+					count,
+					dimension,
+				)
 			}
 			const adapterScale = this.#adapter?.scale ?? 1
 			for (let work = 0; work < totalWork; work += 1) {
 				const token = Math.floor(work / moe.active)
 				const expert = route.indices[work] ?? 0
-				const tokenInEl = activations + normed + token * dimension
-				const workScratchEl = activations + expertScratch.scratch + work * 2 * width
-				const workOutEl = outputBase + work * dimension
+				const tokenInputElement = activations + normed + token * dimension
+				const workScratchElement = activations + expertScratch.scratch + work * 2 * width
+				const workOutputElement = outputBase + work * dimension
 				if (gatePatch !== undefined) {
 					applySectionMatrix(
 						view,
@@ -1294,8 +1270,8 @@ export class KernelForward implements BatchForwardInterface {
 						expert * width,
 						width,
 						dimension,
-						tokenInEl,
-						workScratchEl,
+						tokenInputElement,
+						workScratchElement,
 						width,
 						1,
 						strict,
@@ -1305,8 +1281,8 @@ export class KernelForward implements BatchForwardInterface {
 						memory,
 						expertsLayout.gate.format,
 						expertsLayout.gate.offset + expert * expertsLayout.gate.stride,
-						gateQuant ? this.#layout.quantized + token * gateActSpan : 4 * tokenInEl,
-						4 * workScratchEl,
+						gateQuant ? this.#layout.quantized + token * gateActivationSpan : 4 * tokenInputElement,
+						4 * workScratchElement,
 						width,
 						dimension,
 					)
@@ -1315,8 +1291,8 @@ export class KernelForward implements BatchForwardInterface {
 					applyAdapterPair(
 						view,
 						gateAdapter,
-						tokenInEl,
-						workScratchEl,
+						tokenInputElement,
+						workScratchElement,
 						width,
 						1,
 						adapterScale,
@@ -1331,8 +1307,8 @@ export class KernelForward implements BatchForwardInterface {
 						expert * width,
 						width,
 						dimension,
-						tokenInEl,
-						workScratchEl + width,
+						tokenInputElement,
+						workScratchElement + width,
 						width,
 						1,
 						strict,
@@ -1342,8 +1318,8 @@ export class KernelForward implements BatchForwardInterface {
 						memory,
 						expertsLayout.up.format,
 						expertsLayout.up.offset + expert * expertsLayout.up.stride,
-						upQuant ? upQuantBase + token * upActSpan : 4 * tokenInEl,
-						4 * (workScratchEl + width),
+						upQuant ? upQuantBase + token * upActivationSpan : 4 * tokenInputElement,
+						4 * (workScratchElement + width),
 						width,
 						dimension,
 					)
@@ -1352,8 +1328,8 @@ export class KernelForward implements BatchForwardInterface {
 					applyAdapterPair(
 						view,
 						upAdapter,
-						tokenInEl,
-						workScratchEl + width,
+						tokenInputElement,
+						workScratchElement + width,
 						width,
 						1,
 						adapterScale,
@@ -1361,7 +1337,7 @@ export class KernelForward implements BatchForwardInterface {
 						expert,
 					)
 				}
-				gateRows(memory, strict, 4 * workScratchEl, 4 * workScratchEl, width, 0, width)
+				gateRows(memory, strict, 4 * workScratchElement, 4 * workScratchElement, width, 0, width)
 				if (downPatch !== undefined) {
 					applySectionMatrix(
 						view,
@@ -1369,25 +1345,29 @@ export class KernelForward implements BatchForwardInterface {
 						expert * dimension,
 						dimension,
 						width,
-						workScratchEl,
-						workOutEl,
+						workScratchElement,
+						workOutputElement,
 						dimension,
 						1,
 						strict,
 					)
 				} else {
-					const downInputAddr = downAct === 'F32' ? 4 * workScratchEl : 4 * (workScratchEl + width)
-					if (downAct === 'Q8_0') {
-						bytes.set(quantizeQ8_0Row(view, workScratchEl, width), 4 * (workScratchEl + width))
-					} else if (downAct === 'Q8_K') {
-						bytes.set(quantizeQ8_KRow(view, workScratchEl, width), 4 * (workScratchEl + width))
-					}
+					const downInputByte =
+						downActivation === 'F32' ? 4 * workScratchElement : 4 * (workScratchElement + width)
+					quantizeInputRows(
+						memory,
+						expertsLayout.down.format,
+						workScratchElement,
+						4 * (workScratchElement + width),
+						1,
+						width,
+					)
 					multiplyExpertSlice(
 						memory,
 						expertsLayout.down.format,
 						expertsLayout.down.offset + expert * expertsLayout.down.stride,
-						downInputAddr,
-						4 * workOutEl,
+						downInputByte,
+						4 * workOutputElement,
 						dimension,
 						width,
 					)
@@ -1396,8 +1376,8 @@ export class KernelForward implements BatchForwardInterface {
 					applyAdapterPair(
 						view,
 						downAdapter,
-						workScratchEl,
-						workOutEl,
+						workScratchElement,
+						workOutputElement,
 						dimension,
 						1,
 						adapterScale,
@@ -1410,7 +1390,7 @@ export class KernelForward implements BatchForwardInterface {
 
 		// Deterministic weighted scatter-sum in slot order `0..active-1` into `normed`.
 		for (let token = 0; token < count; token += 1) {
-			const dstBase = activations + normed + token * dimension
+			const targetBase = activations + normed + token * dimension
 			const slotBase = token * moe.active
 			for (let lane = 0; lane < dimension; lane += 1) {
 				let sum = 0
@@ -1419,7 +1399,7 @@ export class KernelForward implements BatchForwardInterface {
 					const value = view[outputBase + (slotBase + slot) * dimension + lane] ?? 0
 					sum = strict ? sum + weight * value : Math.fround(sum + Math.fround(weight * value))
 				}
-				view[dstBase + lane] = Math.fround(sum)
+				view[targetBase + lane] = Math.fround(sum)
 			}
 		}
 		this.#add(count)
@@ -1457,22 +1437,7 @@ export class KernelForward implements BatchForwardInterface {
 		const residual = this.#layout.activations + this.#layout.residual
 		const normed = this.#layout.activations + this.#layout.normed
 		const scale = resolveArchitectureScales(this.#context.architecture).residual
-		if (scale === 1 && this.#executor.add !== undefined) {
-			this.#executor.add({ base: residual, source: normed, length })
-			return
-		}
-		const view = this.#view
-		if (scale === 1) {
-			for (let index = 0; index < length; index += 1) {
-				view[residual + index] = (view[residual + index] ?? 0) + (view[normed + index] ?? 0)
-			}
-			return
-		}
-		for (let index = 0; index < length; index += 1) {
-			view[residual + index] = Math.fround(
-				(view[residual + index] ?? 0) + Math.fround(scale * (view[normed + index] ?? 0)),
-			)
-		}
+		addScaledSlice(this.#view, residual, normed, length, scale, this.#executor)
 	}
 
 	// Averages the tokens' final-normalized residual rows, each rounded to single precision first.
@@ -1528,12 +1493,7 @@ export class KernelForward implements BatchForwardInterface {
 		}
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
 		if (logitScale !== 1) {
-			const invLogit = Math.fround(1 / logitScale)
-			for (let index = 0; index < vocabulary; index += 1) {
-				this.#view[activations + logits + index] = Math.fround(
-					(this.#view[activations + logits + index] ?? 0) * invLogit,
-				)
-			}
+			scaleSlice(this.#view, activations + logits, vocabulary, Math.fround(1 / logitScale))
 		}
 		return this.#view.slice(activations + logits, activations + logits + vocabulary)
 	}
@@ -1579,10 +1539,7 @@ export class KernelForward implements BatchForwardInterface {
 		}
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
 		if (logitScale !== 1) {
-			const invLogit = Math.fround(1 / logitScale)
-			for (let index = 0; index < count * vocabulary; index += 1) {
-				view[logits + index] = Math.fround((view[logits + index] ?? 0) * invLogit)
-			}
+			scaleSlice(view, logits, count * vocabulary, Math.fround(1 / logitScale))
 		}
 		return {
 			states: Array.from({ length: count }, (_, row) =>
