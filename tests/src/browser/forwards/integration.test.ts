@@ -1450,24 +1450,15 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		})
 	})
 
-	it('leaves a borrowed GPUDevice alive on destroy while freeing internal buffers', async () => {
+	it('keeps a borrowed GPUDevice usable after destroy and destroys an owned GPUDevice', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 16)
 		await options.executor.destroy()
-		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
-		const destroyCalls = createRecorder<readonly []>()
-		const origDestroy = device.destroy.bind(device)
-		Object.defineProperty(device, 'destroy', {
-			configurable: true,
-			value: () => {
-				destroyCalls.handler()
-				origDestroy()
-			},
-		})
+		const { device: borrowed } = await openPassDevice()
+		onTestFinished(() => borrowed.destroy())
 		const forward = await createGraphicsForward({
 			context: options.context,
 			weights: options.weights,
-			device,
+			device: borrowed,
 		})
 		const logits = await forward.predict({
 			sequence: [3, 0, 5],
@@ -1478,12 +1469,28 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		expect(logits.every(Number.isFinite)).toBe(true)
 
 		await forward.destroy()
-		expect(destroyCalls.count).toBe(0)
 
-		// Prove the borrowed device still allocates and submits work cleanly after forward.destroy().
-		const probe = createPassBuffer(device, 64)
+		// Prove the borrowed device still allocates, encodes, and submits cleanly with zero GPU errors.
+		borrowed.pushErrorScope('out-of-memory')
+		borrowed.pushErrorScope('validation')
+		const probe = createPassBuffer(borrowed, 64)
 		onTestFinished(() => probe.destroy())
-		device.queue.writeBuffer(probe, 0, Float32Array.of(1, 2, 3, 4))
-		await device.queue.onSubmittedWorkDone()
+		const encoder = borrowed.createCommandEncoder()
+		encoder.clearBuffer(probe, 0, 64)
+		borrowed.queue.submit([encoder.finish()])
+		await borrowed.queue.onSubmittedWorkDone()
+		expect(await borrowed.popErrorScope()).toBeNull()
+		expect(await borrowed.popErrorScope()).toBeNull()
+
+		// Prove an owned device transitions to lost with reason 'destroyed' on destroy().
+		const { device: ownedDevice } = await openPassDevice()
+		const ownedLoss = ownedDevice.lost
+		const ownedForward = new GraphicsForward(
+			ownedDevice,
+			{ context: options.context, weights: options.weights },
+			true,
+		)
+		await ownedForward.destroy()
+		expect((await ownedLoss).reason).toBe('destroyed')
 	})
 })

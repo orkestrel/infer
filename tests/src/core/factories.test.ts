@@ -19,6 +19,8 @@ import {
 	createBackbone,
 	createDrafter,
 	createEncoder,
+	createGraphicsBackward,
+	createGraphicsForward,
 	createHead,
 	createKernelForward,
 	createInferJudge,
@@ -981,6 +983,33 @@ describe('createAdapter', () => {
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
 		await expect(
 			createAdapter(new MemorySource(bytes), { signal: AbortSignal.abort() }),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('graphics factories', () => {
+	it('rejects with HOST in Node when neither options.device nor navigator.gpu exists, and ABORT when pre-aborted', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		await expect(
+			createGraphicsForward({ context: options.context, weights: options.weights }),
+		).rejects.toMatchObject({
+			code: 'HOST',
+			context: { capability: 'navigator.gpu' },
+		})
+		await expect(
+			createGraphicsBackward({ context: options.context, weights: options.weights }),
+		).rejects.toMatchObject({
+			code: 'HOST',
+			context: { capability: 'navigator.gpu' },
+		})
+		const stop = new AbortController()
+		stop.abort()
+		await expect(
+			createGraphicsForward({ context: options.context, weights: options.weights }, stop.signal),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		await expect(
+			createGraphicsBackward({ context: options.context, weights: options.weights }, stop.signal),
 		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 })

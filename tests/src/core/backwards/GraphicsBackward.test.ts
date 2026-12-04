@@ -1,32 +1,60 @@
-import { BACKWARD_LIMITS, createGraphicsBackward } from '@src/core'
+import { captureError } from '@orkestrel/test'
+import { BACKWARD_LIMITS, GraphicsBackward } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildTinyBase, createBackboneOptions } from '../../../setup.js'
+import {
+	buildMoEBase,
+	buildTinyBase,
+	createBackboneOptions,
+	TINY_MOE_ARCHITECTURE,
+} from '../../../setup.js'
 
 describe('GraphicsBackward', () => {
-	it('rejects with HOST when neither options.device nor navigator.gpu exists in Node', async () => {
+	it('refuses a mismatched options.device before inspecting device limits with ARGUMENT', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 16)
 		await options.executor.destroy()
-		await expect(
-			createGraphicsBackward({ context: options.context, weights: options.weights }),
-		).rejects.toMatchObject({
-			code: 'HOST',
-			context: { capability: 'navigator.gpu' },
+		const mismatch = captureError(() =>
+			Reflect.construct(GraphicsBackward, [
+				{},
+				{ context: options.context, weights: options.weights, device: {} },
+			]),
+		)
+		expect(mismatch).toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
+	})
+
+	it('refuses head widths past BACKWARD_LIMITS.headLimit and MoE architectures with UNSUPPORTED', async () => {
+		const denseOptions = await createBackboneOptions(buildTinyBase(), 16)
+		await denseOptions.executor.destroy()
+		const wideHeadContext = {
+			...denseOptions.context,
+			architecture: {
+				...denseOptions.context.architecture,
+				head: BACKWARD_LIMITS.headLimit + 64,
+			},
+		}
+		expect(
+			captureError(() =>
+				Reflect.construct(GraphicsBackward, [
+					undefined,
+					{ context: wideHeadContext, weights: denseOptions.weights },
+				]),
+			),
+		).toMatchObject({
+			code: 'UNSUPPORTED',
+			context: { head: BACKWARD_LIMITS.headLimit + 64, limit: BACKWARD_LIMITS.headLimit },
 		})
-	})
 
-	it('rejects with ABORT before inspecting WebGPU availability when signal is already aborted', async () => {
-		const options = await createBackboneOptions(buildTinyBase(), 16)
-		await options.executor.destroy()
-		const stop = new AbortController()
-		stop.abort()
-		await expect(
-			createGraphicsBackward({ context: options.context, weights: options.weights }, stop.signal),
-		).rejects.toMatchObject({ code: 'ABORT' })
-	})
-
-	it('exposes BACKWARD_LIMITS with expanded uniform capacity from core', () => {
-		expect(BACKWARD_LIMITS.uniformStride).toBe(256)
-		expect(BACKWARD_LIMITS.uniformCapacity).toBe(16_384)
-		expect(BACKWARD_LIMITS.scalarBytes).toBe(12)
+		const moeOptions = await createBackboneOptions(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+		)
+		await moeOptions.executor.destroy()
+		expect(
+			captureError(() =>
+				Reflect.construct(GraphicsBackward, [
+					undefined,
+					{ context: moeOptions.context, weights: moeOptions.weights },
+				]),
+			),
+		).toMatchObject({ code: 'UNSUPPORTED' })
 	})
 })

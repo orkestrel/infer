@@ -1,6 +1,7 @@
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
-import { createRecorder, requireValue } from '@orkestrel/test'
+import { requireValue } from '@orkestrel/test'
 import {
+	BACKWARD_LIMITS,
 	BACKWARD_PASS_SOURCES,
 	buildAdamWPasses,
 	buildPassUniforms,
@@ -15,6 +16,8 @@ import {
 	PASS_USAGE,
 	readDeviceLimits,
 	readFloatBits,
+	readShaderFeatures,
+	resolveGraphicsDevice,
 	stepAdamW,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -1030,6 +1033,13 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		await optsA.executor.destroy()
 		const optsB = await createBackboneOptions(compressed, 64)
 		await optsB.executor.destroy()
+		const [f16Device] = await resolveGraphicsDevice(
+			{ features: { f16: true } },
+			'The shader-f16 parity check',
+		)
+		onTestFinished(() => f16Device.destroy())
+		expect(f16Device.features.has('shader-f16')).toBe(true)
+		expect(readShaderFeatures(f16Device, false, { f16: true }).f16).toBe(true)
 		const f32Back = await createGraphicsBackward({
 			context: { ...optsA.context, strict: false },
 			weights: optsA.weights,
@@ -1038,6 +1048,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const f16Back = await createGraphicsBackward({
 			context: { ...optsB.context, strict: false },
 			weights: optsB.weights,
+			device: f16Device,
 			features: { f16: true },
 		})
 		onTestFinished(async () => {
@@ -1106,26 +1117,28 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		await expect(
 			createGraphicsBackward({ context: attentionScaledContext, weights: denseOptions.weights }),
 		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+
+		const wideHeadContext = {
+			...denseOptions.context,
+			architecture: {
+				...denseOptions.context.architecture,
+				head: BACKWARD_LIMITS.headLimit + 64,
+			},
+		}
+		await expect(
+			createGraphicsBackward({ context: wideHeadContext, weights: denseOptions.weights }),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
 	})
 
-	it('leaves a borrowed GPUDevice alive on destroy while freeing internal buffers', async () => {
+	it('keeps a borrowed GPUDevice usable after destroy and destroys an owned GPUDevice', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 16)
 		await options.executor.destroy()
-		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
-		const destroyCalls = createRecorder<readonly []>()
-		const origDestroy = device.destroy.bind(device)
-		Object.defineProperty(device, 'destroy', {
-			configurable: true,
-			value: () => {
-				destroyCalls.handler()
-				origDestroy()
-			},
-		})
+		const { device: borrowed } = await openPassDevice()
+		onTestFinished(() => borrowed.destroy())
 		const backward = await createGraphicsBackward({
 			context: options.context,
 			weights: options.weights,
-			device,
+			device: borrowed,
 		})
 		await backward.configure({
 			mode: 'adapter',
@@ -1140,12 +1153,28 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		expect(Number.isFinite(reading.loss)).toBe(true)
 
 		await backward.destroy()
-		expect(destroyCalls.count).toBe(0)
 
-		// Prove the borrowed device still allocates and submits work cleanly after backward.destroy().
-		const probe = createPassBuffer(device, 64)
+		// Prove the borrowed device still allocates, encodes, and submits cleanly with zero GPU errors.
+		borrowed.pushErrorScope('out-of-memory')
+		borrowed.pushErrorScope('validation')
+		const probe = createPassBuffer(borrowed, 64)
 		onTestFinished(() => probe.destroy())
-		device.queue.writeBuffer(probe, 0, Float32Array.of(1, 2, 3, 4))
-		await device.queue.onSubmittedWorkDone()
+		const encoder = borrowed.createCommandEncoder()
+		encoder.clearBuffer(probe, 0, 64)
+		borrowed.queue.submit([encoder.finish()])
+		await borrowed.queue.onSubmittedWorkDone()
+		expect(await borrowed.popErrorScope()).toBeNull()
+		expect(await borrowed.popErrorScope()).toBeNull()
+
+		// Prove an owned device transitions to lost with reason 'destroyed' on destroy().
+		const { device: ownedDevice } = await openPassDevice()
+		const ownedLoss = ownedDevice.lost
+		const ownedBackward = new GraphicsBackward(
+			ownedDevice,
+			{ context: options.context, weights: options.weights },
+			true,
+		)
+		await ownedBackward.destroy()
+		expect((await ownedLoss).reason).toBe('destroyed')
 	})
 })

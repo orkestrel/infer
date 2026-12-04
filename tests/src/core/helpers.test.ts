@@ -13,6 +13,7 @@ import type {
 import type { QuantFormat } from '../../setup.js'
 import {
 	buildAdamWPasses,
+	BACKWARD_LIMITS,
 	buildConvolveArguments,
 	buildOuterPass,
 	buildPassSection,
@@ -30,8 +31,16 @@ import {
 	convolveRows,
 	correctLine,
 	decayLine,
+	FORWARD_CHUNK,
+	FORWARD_TAPER,
 	inferDeviceTier,
+	PASS_USAGE,
+	readDeviceLimits,
+	readShaderFeatures,
 	recurRows,
+	resolveGraphicsDevice,
+	resolveRequiredFeatures,
+	resolveRequiredLimits,
 	Section,
 	writeNormedRows,
 	writeUnitRows,
@@ -13738,5 +13747,54 @@ describe('granitemoe MoE helpers', () => {
 		expect(parsedSection.family).toBe('granitemoe')
 		expect(parsedSection.entries[0]?.experts).toBe(4)
 		expect(parsedSection.entries[0]?.values.length).toBe(4 * 32 * 16)
+	})
+})
+
+describe('DOM-free WebGPU helpers and constants', () => {
+	it('reads device limits, resolves required limits and features, and exposes graphics constants', async () => {
+		expect(FORWARD_CHUNK).toBe(320)
+		expect(FORWARD_TAPER).toBe(1280)
+		expect(PASS_USAGE.storage).toBe(0x0080)
+		expect(BACKWARD_LIMITS.uniformStride).toBe(256)
+		expect(BACKWARD_LIMITS.uniformCapacity).toBe(16_384)
+		expect(BACKWARD_LIMITS.bindGroupCapacity).toBe(32_768)
+		expect(BACKWARD_LIMITS.headLimit).toBe(512)
+		expect(BACKWARD_LIMITS.scalarBytes).toBe(12)
+		const limits = readDeviceLimits({
+			maxBufferSize: PASS_LIMITS.buffer,
+			maxStorageBufferBindingSize: PASS_LIMITS.binding,
+			maxStorageBuffersPerShaderStage: PASS_LIMITS.bindings,
+			minStorageBufferOffsetAlignment: PASS_LIMITS.alignment,
+			maxComputeWorkgroupsPerDimension: PASS_LIMITS.groups,
+			maxComputeInvocationsPerWorkgroup: PASS_LIMITS.invocations,
+			maxComputeWorkgroupStorageSize: PASS_LIMITS.storage,
+		})
+		expect(limits).toStrictEqual(PASS_LIMITS)
+		expect(resolveRequiredLimits(limits, { binding: 4096 }).maxStorageBufferBindingSize).toBe(4096)
+		const featureSet = new Set(['subgroups', 'shader-f16'])
+		expect(resolveRequiredFeatures({ features: featureSet })).toStrictEqual([
+			'subgroups',
+			'shader-f16',
+		])
+		expect(resolveRequiredFeatures({ features: featureSet }, { f16: false })).toStrictEqual([
+			'subgroups',
+		])
+		expect(readShaderFeatures({ features: featureSet }, true)).toStrictEqual({
+			subgroups: true,
+			f16: false,
+		})
+		expect(readShaderFeatures({ features: featureSet }, false)).toStrictEqual({
+			subgroups: true,
+			f16: true,
+		})
+		await expect(resolveGraphicsDevice({}, 'The graphics forward')).rejects.toMatchObject({
+			code: 'HOST',
+			context: { capability: 'navigator.gpu' },
+		})
+		const stop = new AbortController()
+		stop.abort()
+		await expect(
+			resolveGraphicsDevice({}, 'The graphics forward', stop.signal),
+		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 })

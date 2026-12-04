@@ -129,6 +129,12 @@ export async function createWorkerForward(
 	signal?: AbortSignal,
 ): Promise<SelectForwardInterface & BatchForwardInterface> {
 	checkSignal(signal, 'The graphics worker forward')
+	if (Reflect.get(options, 'device') !== undefined) {
+		throw new InferError(
+			'A graphics worker forward cannot borrow a main-thread GPUDevice; omit options.device so the worker acquires its own device.',
+			{ code: 'ARGUMENT', context: { field: 'device' } },
+		)
+	}
 	if (typeof Worker !== 'function') {
 		throw new InferError('The page offers no Web Workers, which the graphics worker runs on.', {
 			code: 'HOST',

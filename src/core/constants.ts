@@ -3186,7 +3186,7 @@ struct Shape {
 	cacheStride: u32,
 	peaks: u32,
 	numStrips: u32,
-	stripIdx: u32,
+	stripIndex: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> state: array<f32>;
@@ -3285,7 +3285,7 @@ fn stats(
 		} else if (shape.firstStrip == 1u) {
 			accum[statOff + 2u] = 0.0;
 		}
-		accum[shape.peaks + row * shape.numStrips + shape.stripIdx] = peak;
+		accum[shape.peaks + row * shape.numStrips + shape.stripIndex] = peak;
 	}
 }
 
@@ -3305,7 +3305,7 @@ fn grad(
 	let col0 = pair * 2u;
 	let statOff = shape.stats + row * 3u;
 	let logZ = accum[statOff] + log(accum[statOff + 1u]);
-	let peak = accum[shape.peaks + row * shape.numStrips + shape.stripIdx];
+	let peak = accum[shape.peaks + row * shape.numStrips + shape.stripIndex];
 	let factor = exp(peak - logZ);
 	let targetId = tokens[shape.targets + row];
 	let gScale = bitcast<f32>(shape.gradScale);
@@ -8314,6 +8314,8 @@ export const BACKWARD_LIMITS = Object.freeze({
 	uniformStride: 256,
 	uniformWords: 64,
 	uniformCapacity: 16_384,
+	bindGroupCapacity: 32_768,
+	headLimit: 512,
 	scalarWords: 260,
 	scalarBytes: 12,
 	bufferLimit: 2 * 1024 * 1024 * 1024,

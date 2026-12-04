@@ -31,7 +31,7 @@ import type {
  * const options: WorkerForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
  * ```
  */
-export interface WorkerForwardOptions extends GraphicsForwardOptions {
+export interface WorkerForwardOptions extends Omit<GraphicsForwardOptions, 'device'> {
 	/** Holds the module URL imported by the worker to invoke `createGraphicsWorker`. Default: `import.meta.url`. */
 	readonly address?: string | URL
 	/** Holds the worker startup and destroy timeout in milliseconds. Default: `THREAD_TIMEOUT`. */

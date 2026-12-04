@@ -119,9 +119,15 @@ describe('browser factories', () => {
 		expect(Number.isFinite(reading.loss)).toBe(true)
 	})
 
-	it('creates a WorkerForward off-main-thread WebGPU proxy', async () => {
+	it('creates a WorkerForward off-main-thread WebGPU proxy and refuses options.device with ARGUMENT', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const borrowed = await adapter.requestDevice()
+		onTestFinished(() => borrowed.destroy())
+		await expect(
+			Reflect.apply(createWorkerForward, undefined, [{ ...options, device: borrowed }]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
 		const forward = await createWorkerForward(options)
 		onTestFinished(() => forward.destroy())
 		expect(forward).toBeInstanceOf(WorkerForward)

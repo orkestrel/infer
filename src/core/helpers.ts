@@ -43,6 +43,7 @@ import type {
 	BlockLayout,
 	BlockMixer,
 	CacheFormat,
+	CachedPassInput,
 	CheckFault,
 	CheckpointTensor,
 	CompactDither,
@@ -63,6 +64,8 @@ import type {
 	ExecutorInterface,
 	ExpertCommand,
 	ExpertFeedLayout,
+	GraphicsDeviceOptions,
+	PassBindCache,
 	ExpertLookaheadResult,
 	ExpertRoute,
 	ExpertScratchLayout,
@@ -30307,17 +30310,15 @@ export function resolveRequiredFeatures(
 	adapter: Pick<GPUAdapter, 'features'>,
 	requested?: Partial<ShaderFeatures>,
 ): readonly GPUFeatureName[] {
-	const wanted: GPUFeatureName[] = []
 	const candidates: ReadonlyArray<readonly [name: GPUFeatureName, enabled: boolean]> = [
 		['subgroups', requested?.subgroups !== false],
 		['shader-f16', requested?.f16 !== false],
 	]
-	for (const [name, enabled] of candidates) {
-		if (enabled && adapter.features.has(name)) {
-			wanted.push(name)
-		}
-	}
-	return Object.freeze(wanted)
+	return Object.freeze(
+		candidates
+			.filter(([name, enabled]) => enabled && adapter.features.has(name))
+			.map(([name]) => name),
+	)
 }
 
 /**
@@ -30325,7 +30326,7 @@ export function resolveRequiredFeatures(
  * any caller overrides and strict-mode precision constraint.
  *
  * @param device - The live WebGPU device
- * @param strict - When true, disables `f16` tile staging unless explicitly requested so strict bounds hold
+ * @param strict - If `true`, disables `f16` tile staging unless explicitly requested so strict bounds hold; if `false`, enables `f16` tile staging when the device supports `shader-f16` and the caller did not disable it
  * @param requested - Optional explicit overrides
  * @returns Effective `ShaderFeatures` flags for WGSL compilation
  *
@@ -30579,4 +30580,203 @@ export function matchesDeltaStamp(state: DeltaState, stamp: Float32Array): boole
 		if (!Object.is(live[index], stamp[index])) return false
 	}
 	return true
+}
+
+/**
+ * Resolves a WebGPU device for a graphics engine: borrows `options.device` when supplied, or
+ * requests an adapter and device from `globalThis.navigator?.gpu` with optional limits and
+ * `'subgroups'`/`'shader-f16'` features.
+ *
+ * @param options - Optional borrowed device, adapter request, device limits, and feature toggles
+ * @param subject - Human-readable engine subject used in refusal messages
+ * @param signal - Cancels device acquisition
+ * @returns A `[device, owned]` tuple where `owned` is `true` for a newly requested device and `false` for a borrowed device
+ *
+ * @example
+ * ```ts
+ * const [device, owned] = await resolveGraphicsDevice({ device: borrowed }, 'The graphics forward')
+ * owned // false
+ * ```
+ */
+export async function resolveGraphicsDevice(
+	options: GraphicsDeviceOptions,
+	subject: string,
+	signal?: AbortSignal,
+): Promise<readonly [device: GPUDevice, owned: boolean]> {
+	checkSignal(signal, subject)
+	if (options.device !== undefined) {
+		return [options.device, false]
+	}
+	const host: { readonly gpu?: GPU } | undefined =
+		typeof globalThis.navigator === 'object' && globalThis.navigator !== null
+			? globalThis.navigator
+			: undefined
+	const gpu = host?.gpu
+	if (gpu === undefined) {
+		throw new InferError(`The host offers no WebGPU, which ${subject.toLowerCase()} runs on.`, {
+			code: 'HOST',
+			context: { capability: 'navigator.gpu' },
+		})
+	}
+	const adapter = await gpu.requestAdapter(options.request ?? {})
+	if (adapter === null) {
+		throw new InferError('The host offers no WebGPU adapter for the request.', {
+			code: 'DEVICE',
+			context: { request: options.request ?? {} },
+		})
+	}
+	checkSignal(signal, subject)
+	const requiredFeatures = resolveRequiredFeatures(adapter, options.features)
+	const device = await adapter
+		.requestDevice({
+			requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), options.limits),
+			...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
+		})
+		.catch((cause: unknown) => {
+			throw new InferError('The WebGPU adapter refused a device with the requested limits.', {
+				code: 'DEVICE',
+				context: { limits: options.limits ?? {} },
+				cause,
+			})
+		})
+	return [device, true]
+}
+
+/**
+ * Runs a graphics engine startup callback inside `'out-of-memory'` and `'validation'` WebGPU error
+ * scopes, waits for submitted startup work to complete, and cleans up safely on any failure
+ * (destroying an owned device while leaving a borrowed device alive).
+ *
+ * @param device - The live WebGPU device hosting the engine
+ * @param owned - If `true`, destroys `device` on startup failure; if `false`, destroys only the constructed engine and keeps `device` alive
+ * @param subject - Human-readable engine subject used in cancellation messages
+ * @param build - Constructs and optionally warms up the engine over `device`
+ * @param signal - Cancels startup after work completion
+ * @returns The started engine
+ *
+ * @example
+ * ```ts
+ * const engine = await verifyGraphicsStartup(device, false, 'The graphics forward', () => new GraphicsForward(device, options, false))
+ * ```
+ */
+export async function verifyGraphicsStartup<T extends { destroy(): Promise<void> }>(
+	device: GPUDevice,
+	owned: boolean,
+	subject: string,
+	build: () => T | Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
+	device.pushErrorScope('out-of-memory')
+	device.pushErrorScope('validation')
+	const engine = await Promise.resolve()
+		.then(() => build())
+		.catch(async (cause: unknown) => {
+			await device.popErrorScope().catch(() => null)
+			await device.popErrorScope().catch(() => null)
+			if (owned) device.destroy()
+			throw cause
+		})
+	try {
+		await device.queue.onSubmittedWorkDone()
+	} catch (cause) {
+		await device.popErrorScope().catch(() => null)
+		await device.popErrorScope().catch(() => null)
+		await engine.destroy()
+		throw cause
+	}
+	const invalid = await device.popErrorScope()
+	const exhausted = await device.popErrorScope()
+	const error = invalid ?? exhausted
+	if (error !== null) {
+		await engine.destroy()
+		throw new InferError(`The graphics device refused the base's weights: ${error.message}`, {
+			code: 'DEVICE',
+			cause: error,
+		})
+	}
+	try {
+		checkSignal(signal, subject)
+	} catch (cause) {
+		await engine.destroy()
+		throw cause
+	}
+	return engine
+}
+
+/**
+ * Encodes one compute dispatch into an open pass using cached group-0 storage and group-1 uniform
+ * bind groups keyed by pipeline, buffer/uniform epochs, and byte slices.
+ *
+ * @param device - The live WebGPU device used to create uncached bind groups
+ * @param compute - The open compute pass encoder to dispatch into
+ * @param input - Pipeline, cache key, bindings, buffer resolver, uniform slice, and workgroup counts
+ * @param cache - Reusable storage and uniform bind-group maps and epochs
+ *
+ * @example
+ * ```ts
+ * encodeCachedPass(device, compute, input, cache)
+ * ```
+ */
+export function encodeCachedPass(
+	device: GPUDevice,
+	compute: GPUComputePassEncoder,
+	input: CachedPassInput,
+	cache: PassBindCache,
+): void {
+	const {
+		pipeline,
+		pipelineKey,
+		bindings,
+		resolveBuffer,
+		uniform,
+		uniformOffset,
+		uniformSize,
+		bufferEpoch,
+		uniformEpoch,
+		groups,
+	} = input
+	const storageKey = `${pipelineKey}|${bufferEpoch}|${bindings
+		.map((binding) => `${binding.buffer}:${binding.offset}:${binding.size}`)
+		.join(',')}`
+	const cachedStorage = cache.storage.get(storageKey)
+	const storageGroup =
+		cachedStorage ??
+		device.createBindGroup({
+			layout: pipeline.getBindGroupLayout(0),
+			entries: bindings.map((binding, index) => ({
+				binding: index,
+				resource: {
+					buffer: resolveBuffer(binding.buffer),
+					offset: binding.offset,
+					size: binding.size,
+				},
+			})),
+		})
+	if (cachedStorage === undefined) {
+		cache.storage.set(storageKey, storageGroup)
+	}
+	const uniformKey = `${pipelineKey}|${uniformEpoch}|${uniformOffset}:${uniformSize}`
+	const cachedUniform = cache.uniform.get(uniformKey)
+	const uniformGroup =
+		cachedUniform ??
+		device.createBindGroup({
+			layout: pipeline.getBindGroupLayout(1),
+			entries: [
+				{
+					binding: 0,
+					resource: { buffer: uniform, offset: uniformOffset, size: uniformSize },
+				},
+			],
+		})
+	if (cachedUniform === undefined) {
+		if (cache.uniformLimit !== undefined && cache.uniform.size >= cache.uniformLimit) {
+			cache.uniform.clear()
+		}
+		cache.uniform.set(uniformKey, uniformGroup)
+	}
+	compute.setPipeline(pipeline)
+	compute.setBindGroup(0, storageGroup)
+	compute.setBindGroup(1, uniformGroup)
+	const [x, y, z] = groups
+	compute.dispatchWorkgroups(x, y, z)
 }

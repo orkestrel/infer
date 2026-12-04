@@ -7139,3 +7139,91 @@ export interface GraphicsWorkLayout {
 		readonly scratch: number
 	}
 }
+
+/**
+ * Configures device acquisition for `resolveGraphicsDevice`: an optional caller-owned `GPUDevice`,
+ * or adapter request, limit overrides, and optional shader feature toggles for `navigator.gpu`.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsDeviceOptions = { request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface GraphicsDeviceOptions {
+	/** Holds an optional caller-owned WebGPU device to borrow instead of requesting `navigator.gpu`. */
+	readonly device?: GPUDevice
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds device limit overrides requested on the WebGPU device. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds optional shader feature toggles (`subgroups`, `f16`). */
+	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Holds reusable storage and uniform bind-group caches for `encodeCachedPass`.
+ *
+ * @example
+ * ```ts
+ * const cache: PassBindCache = { storage: new Map(), uniform: new Map() }
+ * ```
+ */
+export interface PassBindCache {
+	/** Holds cached group-0 storage bind groups keyed by pipeline, buffer epoch, and slices. */
+	readonly storage: Map<string, GPUBindGroup>
+	/** Holds cached group-1 uniform bind groups keyed by pipeline, uniform epoch, and slice. */
+	readonly uniform: Map<string, GPUBindGroup>
+	/** Holds an optional maximum entry count before the uniform bind-group cache clears. */
+	readonly uniformLimit?: number
+}
+
+/**
+ * Carries one compute pass dispatch for `encodeCachedPass`: its compiled pipeline, cache key,
+ * storage bindings, buffer resolver, uniform slice, invalidation epochs, and workgroup counts.
+ *
+ * @example
+ * ```ts
+ * const input: CachedPassInput = { pipeline, pipelineKey, bindings, resolveBuffer, uniform, uniformOffset: 0, uniformSize: 256, bufferEpoch: 0, uniformEpoch: 0, groups: [1, 1, 1] }
+ * ```
+ */
+export interface CachedPassInput {
+	/** Holds the compiled WebGPU compute pipeline to bind. */
+	readonly pipeline: GPUComputePipeline
+	/** Holds the unique cache key identifying `pipeline`. */
+	readonly pipelineKey: string
+	/** Holds the ordered group-0 storage buffer bindings. */
+	readonly bindings: readonly PassBinding[]
+	/** Resolves a logical pass buffer index to its live `GPUBuffer`. */
+	readonly resolveBuffer: (index: number) => GPUBuffer
+	/** Holds the group-1 uniform buffer backing this dispatch. */
+	readonly uniform: GPUBuffer
+	/** Holds the byte offset into `uniform`. */
+	readonly uniformOffset: number
+	/** Holds the byte length of the uniform slice. */
+	readonly uniformSize: number
+	/** Holds the storage-buffer generation incremented whenever dynamic storage buffers rotate. */
+	readonly bufferEpoch: number
+	/** Holds the uniform-buffer generation incremented whenever the uniform buffer rotates. */
+	readonly uniformEpoch: number
+	/** Holds the `[x, y, z]` compute workgroup counts. */
+	readonly groups: readonly [number, number, number]
+}
+
+/**
+ * Holds per-call WebGPU command-encoding state for one `GraphicsBackward` `accumulate` or `step`
+ * invocation so in-progress encoders, coalesced compute passes, and uniform slab cursors do not
+ * persist across calls.
+ *
+ * @example
+ * ```ts
+ * const batch: BackwardBatch = { encoder: [undefined], computePass: [undefined], cursors: new Float64Array(2) }
+ * ```
+ */
+export interface BackwardBatch {
+	/** Holds the single-element slot for the active command encoder, or `undefined` before the first command. */
+	readonly encoder: [GPUCommandEncoder | undefined]
+	/** Holds the single-element slot for the open coalesced compute pass encoder, or `undefined` when closed. */
+	readonly computePass: [GPUComputePassEncoder | undefined]
+	/** Holds `[uniformSlot, sliceStart]` cursors for the active invocation. */
+	readonly cursors: Float64Array<ArrayBuffer>
+}

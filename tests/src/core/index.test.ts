@@ -918,12 +918,15 @@ describe('src core entry', () => {
 				'computeDeltaStamp',
 				'createPassBuffer',
 				'createPassPipeline',
+				'encodeCachedPass',
 				'encodePass',
 				'matchesDeltaStamp',
 				'readDeviceLimits',
 				'readShaderFeatures',
+				'resolveGraphicsDevice',
 				'resolveRequiredFeatures',
 				'resolveRequiredLimits',
+				'verifyGraphicsStartup',
 			].toSorted(),
 		)
 	})
