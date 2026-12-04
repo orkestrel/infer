@@ -146,7 +146,10 @@ export class GraphicsBackward implements BackwardInterface {
 	)
 	readonly #scalarStaging: GPUBuffer
 	readonly #pipelines = new Map<string, GPUComputePipeline>()
+	readonly #storageBindGroups = new Map<string, GPUBindGroup>()
+	readonly #uniformBindGroups = new Map<string, GPUBindGroup>()
 	readonly #view: Float32Array
+	#bufferEpoch = 0
 	#sliceStart = 0
 	#scalarBuf: GPUBuffer
 	#scalarCapacityFloats = BACKWARD_LIMITS.scalarWords + 256
@@ -165,6 +168,8 @@ export class GraphicsBackward implements BackwardInterface {
 	#dResidualFloats = 0
 	#deltaBoundsBuf: GPUBuffer | undefined
 	#deltaBoundsFloats = 0
+	#readoutCacheBuf: GPUBuffer | undefined
+	#readoutCacheBytes = 0
 	#plan: TrainPlan | undefined
 	#segment = BACKWARD_SEGMENT
 	#totalActive = 0
@@ -182,6 +187,7 @@ export class GraphicsBackward implements BackwardInterface {
 	#lisaStochastic = false
 	#lisaSeed = 0
 	#encoder: GPUCommandEncoder | undefined
+	#computePass: GPUComputePassEncoder | undefined
 	#uniformSlot = 0
 	#destroyed = false
 
@@ -412,17 +418,13 @@ export class GraphicsBackward implements BackwardInterface {
 				}
 			}
 			this.#flushBatch()
-			if ((layer + 1) % 2 === 0 || layer === layers - 1) {
-				await this.#device.queue.onSubmittedWorkDone()
-			}
 		}
 
 		await this.#maybeYield(signal)
 
 		// 3. Final RMSNorm + strip-mined cross-entropy forward & backward.
-		await this.#readoutBackward(totalLen, prompt, segments, gradScale, wl)
+		this.#readoutBackward(totalLen, prompt, segments, gradScale, wl)
 		this.#flushBatch()
-		await this.#device.queue.onSubmittedWorkDone()
 
 		// 4. Reverse layer sweep with single-block segment recomputation.
 		for (let layer = layers - 1; layer >= 0; layer -= 1) {
@@ -436,7 +438,6 @@ export class GraphicsBackward implements BackwardInterface {
 				this.#deltaBlockBackward(layer, block, segments, dIdx, deltaBoundStride, wl)
 			}
 			this.#flushBatch()
-			await this.#device.queue.onSubmittedWorkDone()
 		}
 
 		// 5. Input embedding scatter-add when token_embd is active in section mode.
@@ -747,6 +748,7 @@ export class GraphicsBackward implements BackwardInterface {
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
+		this.#closeComputePass()
 		this.#plan = undefined
 		this.#adapters = []
 		this.#adapterIndex.clear()
@@ -755,6 +757,8 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#overlayMeta.clear()
 		this.#lisaActive.clear()
 		this.#pipelines.clear()
+		this.#storageBindGroups.clear()
+		this.#uniformBindGroups.clear()
 		this.#weightsBuffer.destroy()
 		this.#uniformSlab.destroy()
 		this.#scalarStaging.destroy()
@@ -769,6 +773,7 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#blockEntryBuf?.destroy()
 		this.#dResidualBuf?.destroy()
 		this.#deltaBoundsBuf?.destroy()
+		this.#readoutCacheBuf?.destroy()
 		this.#device.destroy()
 	}
 
@@ -796,6 +801,8 @@ export class GraphicsBackward implements BackwardInterface {
 	#createStorageBuffer(bytes: number, label: string): GPUBuffer {
 		const size = Math.max(16, alignOffset(bytes, 4))
 		this.#checkBufferBound(size, label)
+		this.#bufferEpoch += 1
+		this.#storageBindGroups.clear()
 		return this.#device.createBuffer({
 			size,
 			usage: PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination,
@@ -1595,11 +1602,24 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#tokensCapacity = totalLen
 			this.#tokensBuf = this.#createStorageBuffer(this.#tokensCapacity * 4, 'tokens')
 		}
-		const needScalars = BACKWARD_LIMITS.scalarWords + layout.readout.batch * 4
+		const numStrips = Math.ceil(vocabulary / layout.readout.strip)
+		const needScalars = BACKWARD_LIMITS.scalarWords + layout.readout.batch * (4 + numStrips)
 		if (this.#scalarCapacityFloats < needScalars) {
 			this.#scalarBuf.destroy()
 			this.#scalarCapacityFloats = needScalars
 			this.#scalarBuf = this.#createStorageBuffer(this.#scalarCapacityFloats * 4, 'scalars')
+		}
+		if (vocabulary > layout.readout.strip && !this.#context.strict) {
+			const cacheBytes = layout.readout.batch * Math.ceil(vocabulary / 2) * 4
+			const maxAllowed = Math.min(this.#limits.buffer, BACKWARD_LIMITS.bufferLimit)
+			if (
+				cacheBytes <= maxAllowed &&
+				(this.#readoutCacheBuf === undefined || this.#readoutCacheBytes < cacheBytes)
+			) {
+				this.#readoutCacheBuf?.destroy()
+				this.#readoutCacheBuf = this.#createStorageBuffer(cacheBytes, 'readoutCache')
+				this.#readoutCacheBytes = this.#readoutCacheBuf.size
+			}
 		}
 		return layout
 	}
@@ -1855,6 +1875,7 @@ export class GraphicsBackward implements BackwardInterface {
 		if (index === 7) return this.#overlayBuf
 		if (index === 8) return this.#tokensBuf
 		if (index === 9 && this.#dResidualBuf !== undefined) return this.#dResidualBuf
+		if (index === 10 && this.#readoutCacheBuf !== undefined) return this.#readoutCacheBuf
 		throw new InferError(`Unknown GPU backward buffer index ${index}.`, { code: 'DEVICE' })
 	}
 
@@ -1864,8 +1885,16 @@ export class GraphicsBackward implements BackwardInterface {
 		return { buffer: 0, offset: 0, size: buf.size }
 	}
 
-	// Opens or returns the active command encoder, flushing if the uniform slab is full.
+	// Ends the active coalesced compute pass before non-compute encoder commands or submission.
+	#closeComputePass(): void {
+		if (this.#computePass === undefined) return
+		this.#computePass.end()
+		this.#computePass = undefined
+	}
+
+	// Opens or returns the active command encoder with no open compute pass, flushing if full.
 	#ensureEncoder(): GPUCommandEncoder {
+		this.#closeComputePass()
 		if (this.#uniformSlot >= BACKWARD_LIMITS.uniformCapacity) {
 			this.#flushBatch()
 		}
@@ -1875,8 +1904,23 @@ export class GraphicsBackward implements BackwardInterface {
 		return this.#encoder
 	}
 
+	// Opens or returns the active coalesced compute pass, flushing first if the uniform slab is full.
+	#ensureComputePass(): GPUComputePassEncoder {
+		if (this.#uniformSlot >= BACKWARD_LIMITS.uniformCapacity) {
+			this.#flushBatch()
+		}
+		if (this.#encoder === undefined) {
+			this.#encoder = this.#device.createCommandEncoder()
+		}
+		if (this.#computePass === undefined) {
+			this.#computePass = this.#encoder.beginComputePass()
+		}
+		return this.#computePass
+	}
+
 	// Uploads staged uniforms and submits the active command encoder batch.
 	#flushBatch(): void {
+		this.#closeComputePass()
 		if (this.#encoder === undefined) return
 		if (this.#uniformSlot > 0) {
 			this.#device.queue.writeBuffer(
@@ -1906,29 +1950,29 @@ export class GraphicsBackward implements BackwardInterface {
 		return slot * BACKWARD_LIMITS.uniformStride
 	}
 
-	// Returns a cached compute pipeline compiled for a core PassDispatch.
-	#getCorePipeline(dispatch: PassDispatch): GPUComputePipeline {
+	// Returns a cached compute pipeline and its cache key compiled for a core PassDispatch.
+	#getCorePipeline(dispatch: PassDispatch): readonly [GPUComputePipeline, string] {
 		const [source, entry] = resolvePassShader(dispatch, this.#features)
 		const key = `core:${dispatch.program}:${dispatch.format ?? ''}:${entry}`
 		const cached = this.#pipelines.get(key)
-		if (cached !== undefined) return cached
+		if (cached !== undefined) return [cached, key]
 		const module = this.#device.createShaderModule({ code: source })
 		const pipeline = this.#device.createComputePipeline({
 			layout: 'auto',
 			compute: { module, entryPoint: entry },
 		})
 		this.#pipelines.set(key, pipeline)
-		return pipeline
+		return [pipeline, key]
 	}
 
-	// Returns a cached compute pipeline compiled for a BACKWARD_PASS_SOURCES module and entry.
+	// Returns a cached compute pipeline and its cache key for a BACKWARD_PASS_SOURCES module.
 	#getBackwardPipeline(
 		name: keyof typeof BACKWARD_PASS_SOURCES,
 		entry: string,
-	): GPUComputePipeline {
+	): readonly [GPUComputePipeline, string] {
 		const key = `bwd:${name}:${entry}`
 		const cached = this.#pipelines.get(key)
-		if (cached !== undefined) return cached
+		if (cached !== undefined) return [cached, key]
 		const code = compilePassShader(BACKWARD_PASS_SOURCES[name], entry, this.#features)
 		const module = this.#device.createShaderModule({ code })
 		const pipeline = this.#device.createComputePipeline({
@@ -1936,47 +1980,75 @@ export class GraphicsBackward implements BackwardInterface {
 			compute: { module, entryPoint: entry },
 		})
 		this.#pipelines.set(key, pipeline)
-		return pipeline
+		return [pipeline, key]
 	}
 
-	// Dispatches one core PassDispatch onto the active command encoder.
-	#dispatchCorePass(dispatch: PassDispatch): void {
-		const pipeline = this.#getCorePipeline(dispatch)
-		const encoder = this.#ensureEncoder()
-		const uniformOffset = this.#writeUniformSlot(dispatch.parameters)
-		const group0 = this.#device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(0),
-			entries: dispatch.bindings.map((binding, index) => ({
-				binding: index,
-				resource: {
-					buffer: this.#resolveBuffer(binding.buffer),
-					offset: binding.offset,
-					size: binding.size,
-				},
-			})),
-		})
-		const group1 = this.#device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(1),
-			entries: [
-				{
-					binding: 0,
+	// Encodes one compute dispatch into the coalesced pass using cached storage and uniform bind groups.
+	#encodeCachedPass(
+		pipeline: GPUComputePipeline,
+		pipelineKey: string,
+		bindings: readonly PassBinding[],
+		parameters: readonly number[],
+		groups: readonly [number, number, number],
+	): void {
+		const pass = this.#ensureComputePass()
+		const uniformOffset = this.#writeUniformSlot(parameters)
+		const storageKey = `${pipelineKey}|${this.#bufferEpoch}|${bindings
+			.map((binding) => `${binding.buffer}:${binding.offset}:${binding.size}`)
+			.join(',')}`
+		const cachedStorage = this.#storageBindGroups.get(storageKey)
+		const group0 =
+			cachedStorage ??
+			this.#device.createBindGroup({
+				layout: pipeline.getBindGroupLayout(0),
+				entries: bindings.map((binding, index) => ({
+					binding: index,
 					resource: {
-						buffer: this.#uniformSlab,
-						offset: uniformOffset,
-						size: Math.max(16, dispatch.parameters.length * 4),
+						buffer: this.#resolveBuffer(binding.buffer),
+						offset: binding.offset,
+						size: binding.size,
 					},
-				},
-			],
-		})
-		const pass = encoder.beginComputePass()
+				})),
+			})
+		if (cachedStorage === undefined) {
+			this.#storageBindGroups.set(storageKey, group0)
+		}
+		const uniformKey = `${pipelineKey}|${uniformOffset}`
+		const cachedUniform = this.#uniformBindGroups.get(uniformKey)
+		const group1 =
+			cachedUniform ??
+			this.#device.createBindGroup({
+				layout: pipeline.getBindGroupLayout(1),
+				entries: [
+					{
+						binding: 0,
+						resource: {
+							buffer: this.#uniformSlab,
+							offset: uniformOffset,
+							size: BACKWARD_LIMITS.uniformStride,
+						},
+					},
+				],
+			})
+		if (cachedUniform === undefined) {
+			if (this.#uniformBindGroups.size >= 32_768) {
+				this.#uniformBindGroups.clear()
+			}
+			this.#uniformBindGroups.set(uniformKey, group1)
+		}
 		pass.setPipeline(pipeline)
 		pass.setBindGroup(0, group0)
 		pass.setBindGroup(1, group1)
-		pass.dispatchWorkgroups(dispatch.groups[0], dispatch.groups[1], dispatch.groups[2])
-		pass.end()
+		pass.dispatchWorkgroups(groups[0], groups[1], groups[2])
 	}
 
-	// Dispatches one BACKWARD_PASS_SOURCES compute kernel onto the active command encoder.
+	// Dispatches one core PassDispatch onto the coalesced compute pass.
+	#dispatchCorePass(dispatch: PassDispatch): void {
+		const [pipeline, key] = this.#getCorePipeline(dispatch)
+		this.#encodeCachedPass(pipeline, key, dispatch.bindings, dispatch.parameters, dispatch.groups)
+	}
+
+	// Dispatches one BACKWARD_PASS_SOURCES compute kernel onto the coalesced compute pass.
 	#dispatchBwdPass(
 		name: keyof typeof BACKWARD_PASS_SOURCES,
 		entry: string,
@@ -1984,39 +2056,8 @@ export class GraphicsBackward implements BackwardInterface {
 		parameters: readonly number[],
 		groups: readonly [number, number, number],
 	): void {
-		const pipeline = this.#getBackwardPipeline(name, entry)
-		const encoder = this.#ensureEncoder()
-		const uniformOffset = this.#writeUniformSlot(parameters)
-		const group0 = this.#device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(0),
-			entries: bindings.map((binding, index) => ({
-				binding: index,
-				resource: {
-					buffer: this.#resolveBuffer(binding.buffer),
-					offset: binding.offset,
-					size: binding.size,
-				},
-			})),
-		})
-		const group1 = this.#device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(1),
-			entries: [
-				{
-					binding: 0,
-					resource: {
-						buffer: this.#uniformSlab,
-						offset: uniformOffset,
-						size: Math.max(16, parameters.length * 4),
-					},
-				},
-			],
-		})
-		const pass = encoder.beginComputePass()
-		pass.setPipeline(pipeline)
-		pass.setBindGroup(0, group0)
-		pass.setBindGroup(1, group1)
-		pass.dispatchWorkgroups(groups[0], groups[1], groups[2])
-		pass.end()
+		const [pipeline, key] = this.#getBackwardPipeline(name, entry)
+		this.#encodeCachedPass(pipeline, key, bindings, parameters, groups)
 	}
 
 	// Copies a float slice from #blockEntryBuf into #workBuf.
@@ -3276,13 +3317,13 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	// Runs final RMSNorm + strip-mined cross-entropy forward & backward on GPU.
-	async #readoutBackward(
+	#readoutBackward(
 		totalRows: number,
 		prompt: number,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
 		gradScale: number,
 		wl: GraphicsWorkLayout,
-	): Promise<void> {
+	): void {
 		const { dimension, layers, vocabulary } = this.#context.architecture
 		const state = this.#stateBinding()
 		const gradBinding: PassBinding = { buffer: 3, offset: 0, size: this.#gradBuf.size }
@@ -3298,13 +3339,25 @@ export class GraphicsBackward implements BackwardInterface {
 		const stripWidth = wl.readout.strip
 		const batchSize = wl.readout.batch
 		const singleStrip = vocabulary <= stripWidth
+		const vocabPairs = Math.ceil(vocabulary / 2)
+		const numStrips = Math.ceil(vocabulary / stripWidth)
 		const statsOffset = BACKWARD_LIMITS.scalarWords
 		const logprobsOffset = BACKWARD_LIMITS.scalarWords + batchSize * 3
+		const peaksOffset = BACKWARD_LIMITS.scalarWords + batchSize * 4
+		const useCache =
+			!singleStrip &&
+			!this.#context.strict &&
+			this.#readoutCacheBuf !== undefined &&
+			this.#readoutCacheBytes >= batchSize * vocabPairs * 4
 		const lossBindings: readonly PassBinding[] = [
 			state,
 			{ buffer: 8, offset: 0, size: this.#tokensBuf.size },
 			{ buffer: 6, offset: 0, size: this.#scalarBuf.size },
 		]
+		const lossCacheBindings: readonly PassBinding[] =
+			useCache && this.#readoutCacheBuf !== undefined
+				? [...lossBindings, { buffer: 10, offset: 0, size: this.#readoutCacheBuf.size }]
+				: lossBindings
 
 		for (const [t0, t1] of segments) {
 			const hitStart = Math.max(t0, prompt - 1)
@@ -3332,7 +3385,7 @@ export class GraphicsBackward implements BackwardInterface {
 				const bCount = Math.min(batchSize, hitCount - batch)
 				const targetStart = hitStart + batch + 1
 
-				// Pass 1: online logsumexp across vocabulary strips.
+				// Pass 1: online logsumexp across vocabulary strips (and pack shifted f16 cache when active).
 				for (let v0 = 0, stripIndex = 0; v0 < vocabulary; v0 += stripWidth, stripIndex += 1) {
 					const vRows = Math.min(stripWidth, vocabulary - v0)
 					this.#dispatchReadoutForward(
@@ -3345,27 +3398,48 @@ export class GraphicsBackward implements BackwardInterface {
 						wl.readout.logits,
 						bCount,
 					)
-					this.#dispatchBwdPass(
-						'lossStrip',
-						'stats',
-						lossBindings,
-						[
-							wl.readout.logits,
-							targetStart,
-							statsOffset,
-							logprobsOffset,
-							0,
-							bCount,
-							vRows,
-							v0,
-							v0 === 0 ? 1 : 0,
-							readFloatBits(gradScale),
-						],
-						computePassGroups(bCount, this.#limits),
-					)
-					if ((stripIndex + 1) % 4 === 0 && v0 + stripWidth < vocabulary) {
-						this.#flushBatch()
-						await this.#device.queue.onSubmittedWorkDone()
+					if (useCache) {
+						this.#dispatchBwdPass(
+							'lossCache',
+							'stats',
+							lossCacheBindings,
+							[
+								wl.readout.logits,
+								targetStart,
+								statsOffset,
+								logprobsOffset,
+								0,
+								bCount,
+								vRows,
+								v0,
+								v0 === 0 ? 1 : 0,
+								readFloatBits(gradScale),
+								vocabPairs,
+								peaksOffset,
+								numStrips,
+								stripIndex,
+							],
+							computePassGroups(bCount, this.#limits),
+						)
+					} else {
+						this.#dispatchBwdPass(
+							'lossStrip',
+							'stats',
+							lossBindings,
+							[
+								wl.readout.logits,
+								targetStart,
+								statsOffset,
+								logprobsOffset,
+								0,
+								bCount,
+								vRows,
+								v0,
+								v0 === 0 ? 1 : 0,
+								readFloatBits(gradScale),
+							],
+							computePassGroups(bCount, this.#limits),
+						)
 					}
 				}
 				// Finalize batch loss into scalars[0]
@@ -3387,44 +3461,66 @@ export class GraphicsBackward implements BackwardInterface {
 					],
 					[1, 1, 1],
 				)
-				if (!singleStrip) {
-					this.#flushBatch()
-					await this.#device.queue.onSubmittedWorkDone()
-				}
 
 				// Pass 2: form exact dZ strip and accumulate dNormed += dZ @ W_out (+ dW_out if active).
 				for (let v0 = 0, stripIndex = 0; v0 < vocabulary; v0 += stripWidth, stripIndex += 1) {
 					const vRows = Math.min(stripWidth, vocabulary - v0)
-					if (!singleStrip) {
-						this.#dispatchReadoutForward(
-							readoutSec,
-							readoutBase,
-							rowBytes,
-							v0,
-							vRows,
-							wl.residual.normed + batch * dimension,
-							wl.readout.logits,
-							bCount,
+					if (useCache) {
+						const vPairs = Math.ceil(vRows / 2)
+						this.#dispatchBwdPass(
+							'lossCache',
+							'grad',
+							lossCacheBindings,
+							[
+								wl.readout.logits,
+								targetStart,
+								statsOffset,
+								logprobsOffset,
+								0,
+								bCount,
+								vRows,
+								v0,
+								0,
+								readFloatBits(gradScale),
+								vocabPairs,
+								peaksOffset,
+								numStrips,
+								stripIndex,
+							],
+							computePassGroups(Math.ceil((bCount * vPairs) / PASS_WORKGROUP), this.#limits),
+						)
+					} else {
+						if (!singleStrip) {
+							this.#dispatchReadoutForward(
+								readoutSec,
+								readoutBase,
+								rowBytes,
+								v0,
+								vRows,
+								wl.residual.normed + batch * dimension,
+								wl.readout.logits,
+								bCount,
+							)
+						}
+						this.#dispatchBwdPass(
+							'lossStrip',
+							'grad',
+							lossBindings,
+							[
+								wl.readout.logits,
+								targetStart,
+								statsOffset,
+								logprobsOffset,
+								0,
+								bCount,
+								vRows,
+								v0,
+								0,
+								readFloatBits(gradScale),
+							],
+							computePassGroups(Math.ceil((bCount * vRows) / PASS_WORKGROUP), this.#limits),
 						)
 					}
-					this.#dispatchBwdPass(
-						'lossStrip',
-						'grad',
-						lossBindings,
-						[
-							wl.readout.logits,
-							targetStart,
-							statsOffset,
-							logprobsOffset,
-							0,
-							bCount,
-							vRows,
-							v0,
-							0,
-							readFloatBits(gradScale),
-						],
-						computePassGroups(Math.ceil((bCount * vRows) / PASS_WORKGROUP), this.#limits),
-					)
 					if (readoutSec === undefined && readoutBase.format === 'Q8_0') {
 						this.#dispatchReadoutQ8Transpose(
 							readoutBase,
@@ -3473,10 +3569,6 @@ export class GraphicsBackward implements BackwardInterface {
 								accumulate: true,
 							}),
 						)
-					}
-					if ((stripIndex + 1) % 4 === 0 && v0 + stripWidth < vocabulary) {
-						this.#flushBatch()
-						await this.#device.queue.onSubmittedWorkDone()
 					}
 				}
 			}

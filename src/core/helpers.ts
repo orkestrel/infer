@@ -304,6 +304,7 @@ import {
 	PASS_SELECT_LIMIT,
 	PASS_SOURCES,
 	PASS_WORKGROUP,
+	TRANSPOSE_PARTS,
 	TRANSPOSE_SOURCES,
 	VISION_PASS_SOURCES,
 	SAMPLER_SELECTION_LIMIT,
@@ -23622,10 +23623,25 @@ export function compilePassShader(
 	const useSubgroups = features?.subgroups === true
 	const useF16 = features?.f16 === true
 	if (!useSubgroups && !useF16) return source
-	const withF16 =
-		useF16 && entry === 'tile32' && source.includes(MULTIPLY_PARTS.tile32)
-			? source.replace(MULTIPLY_PARTS.tile32, MULTIPLY_PARTS.tile32F16)
-			: source
+	const withF16 = !useF16
+		? source
+		: entry === 'tile32'
+			? source.includes(MULTIPLY_PARTS.tile32)
+				? source.replace(MULTIPLY_PARTS.tile32, MULTIPLY_PARTS.tile32F16)
+				: source.includes(MULTIPLY_PARTS.tile32Q8_0)
+					? source.replace(MULTIPLY_PARTS.tile32Q8_0, MULTIPLY_PARTS.tile32Q8_0F16)
+					: source.includes(TRANSPOSE_PARTS.tile32)
+						? source.replace(TRANSPOSE_PARTS.tile32, TRANSPOSE_PARTS.tile32F16)
+						: source.includes(TRANSPOSE_PARTS.tile32Q8_0)
+							? source.replace(TRANSPOSE_PARTS.tile32Q8_0, TRANSPOSE_PARTS.tile32Q8_0F16)
+							: source
+			: entry === 'tile'
+				? source.includes(MULTIPLY_PARTS.tile)
+					? source.replace(MULTIPLY_PARTS.tile, MULTIPLY_PARTS.tileF16)
+					: source.includes(MULTIPLY_PARTS.tileQ8_0)
+						? source.replace(MULTIPLY_PARTS.tileQ8_0, MULTIPLY_PARTS.tileQ8_0F16)
+						: source
+				: source
 	const f16Active = withF16 !== source
 	const peakOriginal = `fn peakPartials(local: u32, value: f32) -> f32 {
 	partials[local] = value;

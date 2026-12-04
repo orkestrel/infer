@@ -572,6 +572,98 @@ fn tile(
 	}
 }
 `,
+	tileF16: /* wgsl */ `
+var<workgroup> tileWeights: array<vec4<f16>, 512>;
+var<workgroup> tileInputs: array<vec4<f16>, 512>;
+
+@compute @workgroup_size(256)
+fn tile(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+) {
+	let rowBase = place.x * 64u;
+	let activationBase = place.y * 64u;
+	let loader = local / 4u;
+	let quarter = local % 4u;
+	let kBase = quarter * 8u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = (shape.columns + 31u) / 32u;
+	var sums: array<vec4<f32>, 4>;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loader;
+		let activation = activationBase + loader;
+		let col0 = chunk * 32u + kBase;
+		let col1 = col0 + 4u;
+		var w0 = vec4<f32>(0.0);
+		var w1 = vec4<f32>(0.0);
+		if (row < shape.rows) {
+			if (col0 < shape.columns) { w0.x = readWeight(row, col0); }
+			if (col0 + 1u < shape.columns) { w0.y = readWeight(row, col0 + 1u); }
+			if (col0 + 2u < shape.columns) { w0.z = readWeight(row, col0 + 2u); }
+			if (col0 + 3u < shape.columns) { w0.w = readWeight(row, col0 + 3u); }
+			if (col1 < shape.columns) { w1.x = readWeight(row, col1); }
+			if (col1 + 1u < shape.columns) { w1.y = readWeight(row, col1 + 1u); }
+			if (col1 + 2u < shape.columns) { w1.z = readWeight(row, col1 + 2u); }
+			if (col1 + 3u < shape.columns) { w1.w = readWeight(row, col1 + 3u); }
+		}
+		var a0 = vec4<f32>(0.0);
+		var a1 = vec4<f32>(0.0);
+		if (activation < shape.count) {
+			let src0 = shape.source + activation * shape.columns + col0;
+			let src1 = src0 + 4u;
+			if (col0 < shape.columns) { a0.x = state[src0]; }
+			if (col0 + 1u < shape.columns) { a0.y = state[src0 + 1u]; }
+			if (col0 + 2u < shape.columns) { a0.z = state[src0 + 2u]; }
+			if (col0 + 3u < shape.columns) { a0.w = state[src0 + 3u]; }
+			if (col1 < shape.columns) { a1.x = state[src1]; }
+			if (col1 + 1u < shape.columns) { a1.y = state[src1 + 1u]; }
+			if (col1 + 2u < shape.columns) { a1.z = state[src1 + 2u]; }
+			if (col1 + 3u < shape.columns) { a1.w = state[src1 + 3u]; }
+		}
+		let slot0 = loader * 8u + quarter * 2u;
+		tileWeights[slot0] = vec4<f16>(clamp(w0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileWeights[slot0 + 1u] = vec4<f16>(clamp(w1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs[slot0] = vec4<f16>(clamp(a0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs[slot0 + 1u] = vec4<f16>(clamp(a1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		workgroupBarrier();
+		var p0 = vec4<f32>(0.0);
+		var p1 = vec4<f32>(0.0);
+		var p2 = vec4<f32>(0.0);
+		var p3 = vec4<f32>(0.0);
+		let rBase = rowGroup * 32u;
+		let aBase = activationGroup * 32u;
+		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
+			let rw0 = vec4<f32>(tileWeights[rBase + vecIdx]);
+			let rw1 = vec4<f32>(tileWeights[rBase + 8u + vecIdx]);
+			let rw2 = vec4<f32>(tileWeights[rBase + 16u + vecIdx]);
+			let rw3 = vec4<f32>(tileWeights[rBase + 24u + vecIdx]);
+			let ra0 = vec4<f32>(tileInputs[aBase + vecIdx]);
+			let ra1 = vec4<f32>(tileInputs[aBase + 8u + vecIdx]);
+			let ra2 = vec4<f32>(tileInputs[aBase + 16u + vecIdx]);
+			let ra3 = vec4<f32>(tileInputs[aBase + 24u + vecIdx]);
+			p0 = p0 + vec4<f32>(dot(rw0, ra0), dot(rw0, ra1), dot(rw0, ra2), dot(rw0, ra3));
+			p1 = p1 + vec4<f32>(dot(rw1, ra0), dot(rw1, ra1), dot(rw1, ra2), dot(rw1, ra3));
+			p2 = p2 + vec4<f32>(dot(rw2, ra0), dot(rw2, ra1), dot(rw2, ra2), dot(rw2, ra3));
+			p3 = p3 + vec4<f32>(dot(rw3, ra0), dot(rw3, ra1), dot(rw3, ra2), dot(rw3, ra3));
+		}
+		sums[0] = sums[0] + p0;
+		sums[1] = sums[1] + p1;
+		sums[2] = sums[2] + p2;
+		sums[3] = sums[3] + p3;
+		workgroupBarrier();
+	}
+	for (var index = 0u; index < 4u; index += 1u) {
+		let row = rowBase + rowGroup * 4u + index;
+		for (var slot = 0u; slot < 4u; slot += 1u) {
+			let activation = activationBase + activationGroup * 4u + slot;
+			if (row < shape.rows && activation < shape.count) {
+				state[shape.destination + activation * shape.stride + row] = sums[index][slot];
+			}
+		}
+	}
+}
+`,
 	tile32: /* wgsl */ `
 var<workgroup> tileWeights32: array<f32, 1024>;
 var<workgroup> tileInputs32: array<f32, 1024>;
@@ -944,6 +1036,169 @@ fn tile(
 	}
 }
 `,
+	tile32Q8_0F16: /* wgsl */ `
+var<workgroup> tileWeights32: array<vec4<f16>, 256>;
+var<workgroup> tileInputs32: array<vec4<f16>, 256>;
+
+@compute @workgroup_size(256)
+fn tile32(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+) {
+	let rowBase = place.x * 32u;
+	let activationBase = place.y * 32u;
+	let loaderRow = local / 8u;
+	let loaderWord = local % 8u;
+	let kBase = loaderWord * 4u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = shape.columns / 32u;
+	let colWords = shape.columns / 4u;
+	let codeOrigin = shape.weights >> 2u;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loaderRow;
+		let activation = activationBase + loaderRow;
+		var wVec = vec4<f32>(0.0);
+		if (row < shape.rows) {
+			let scale = readScale(row * chunks + chunk);
+			let word = weights[codeOrigin + row * colWords + chunk * 8u + loaderWord];
+			wVec = signBytes(word) * scale;
+		}
+		var aVec = vec4<f32>(0.0);
+		if (activation < shape.count) {
+			aVec = readInputs(shape.source + activation * shape.columns + chunk * 32u + kBase);
+		}
+		let slot = loaderRow * 8u + loaderWord;
+		tileWeights32[slot] = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs32[slot] = vec4<f16>(clamp(aVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		workgroupBarrier();
+		var p00 = 0.0;
+		var p01 = 0.0;
+		var p10 = 0.0;
+		var p11 = 0.0;
+		let r0Base = (rowGroup * 2u) * 8u;
+		let r1Base = r0Base + 8u;
+		let a0Base = (activationGroup * 2u) * 8u;
+		let a1Base = a0Base + 8u;
+		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
+			let w0 = vec4<f32>(tileWeights32[r0Base + vecIdx]);
+			let w1 = vec4<f32>(tileWeights32[r1Base + vecIdx]);
+			let a0 = vec4<f32>(tileInputs32[a0Base + vecIdx]);
+			let a1 = vec4<f32>(tileInputs32[a1Base + vecIdx]);
+			p00 = p00 + dot(w0, a0);
+			p01 = p01 + dot(w0, a1);
+			p10 = p10 + dot(w1, a0);
+			p11 = p11 + dot(w1, a1);
+		}
+		s00 = s00 + p00;
+		s01 = s01 + p01;
+		s10 = s10 + p10;
+		s11 = s11 + p11;
+		workgroupBarrier();
+	}
+	let r0 = rowBase + rowGroup * 2u;
+	let r1 = r0 + 1u;
+	let a0 = activationBase + activationGroup * 2u;
+	let a1 = a0 + 1u;
+	if (r0 < shape.rows && a0 < shape.count) {
+		state[shape.destination + a0 * shape.stride + r0] = s00;
+	}
+	if (r0 < shape.rows && a1 < shape.count) {
+		state[shape.destination + a1 * shape.stride + r0] = s01;
+	}
+	if (r1 < shape.rows && a0 < shape.count) {
+		state[shape.destination + a0 * shape.stride + r1] = s10;
+	}
+	if (r1 < shape.rows && a1 < shape.count) {
+		state[shape.destination + a1 * shape.stride + r1] = s11;
+	}
+}
+`,
+	tileQ8_0F16: /* wgsl */ `
+var<workgroup> tileWeights: array<vec4<f16>, 512>;
+var<workgroup> tileInputs: array<vec4<f16>, 512>;
+
+@compute @workgroup_size(256)
+fn tile(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+) {
+	let rowBase = place.x * 64u;
+	let activationBase = place.y * 64u;
+	let loader = local / 4u;
+	let quarter = local % 4u;
+	let kBase = quarter * 8u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = shape.columns / 32u;
+	let colWords = shape.columns / 4u;
+	let codeOrigin = shape.weights >> 2u;
+	var sums: array<vec4<f32>, 4>;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loader;
+		let activation = activationBase + loader;
+		var w0 = vec4<f32>(0.0);
+		var w1 = vec4<f32>(0.0);
+		if (row < shape.rows) {
+			let scale = readScale(row * chunks + chunk);
+			let word = codeOrigin + row * colWords + chunk * 8u + quarter * 2u;
+			w0 = signBytes(weights[word]) * scale;
+			w1 = signBytes(weights[word + 1u]) * scale;
+		}
+		var a0 = vec4<f32>(0.0);
+		var a1 = vec4<f32>(0.0);
+		if (activation < shape.count) {
+			let src = shape.source + activation * shape.columns + chunk * 32u + kBase;
+			a0 = readInputs(src);
+			a1 = readInputs(src + 4u);
+		}
+		let slot0 = loader * 8u + quarter * 2u;
+		tileWeights[slot0] = vec4<f16>(clamp(w0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileWeights[slot0 + 1u] = vec4<f16>(clamp(w1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs[slot0] = vec4<f16>(clamp(a0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileInputs[slot0 + 1u] = vec4<f16>(clamp(a1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		workgroupBarrier();
+		var p0 = vec4<f32>(0.0);
+		var p1 = vec4<f32>(0.0);
+		var p2 = vec4<f32>(0.0);
+		var p3 = vec4<f32>(0.0);
+		let rBase = rowGroup * 32u;
+		let aBase = activationGroup * 32u;
+		for (var vecIdx = 0u; vecIdx < 8u; vecIdx += 1u) {
+			let rw0 = vec4<f32>(tileWeights[rBase + vecIdx]);
+			let rw1 = vec4<f32>(tileWeights[rBase + 8u + vecIdx]);
+			let rw2 = vec4<f32>(tileWeights[rBase + 16u + vecIdx]);
+			let rw3 = vec4<f32>(tileWeights[rBase + 24u + vecIdx]);
+			let ra0 = vec4<f32>(tileInputs[aBase + vecIdx]);
+			let ra1 = vec4<f32>(tileInputs[aBase + 8u + vecIdx]);
+			let ra2 = vec4<f32>(tileInputs[aBase + 16u + vecIdx]);
+			let ra3 = vec4<f32>(tileInputs[aBase + 24u + vecIdx]);
+			p0 = p0 + vec4<f32>(dot(rw0, ra0), dot(rw0, ra1), dot(rw0, ra2), dot(rw0, ra3));
+			p1 = p1 + vec4<f32>(dot(rw1, ra0), dot(rw1, ra1), dot(rw1, ra2), dot(rw1, ra3));
+			p2 = p2 + vec4<f32>(dot(rw2, ra0), dot(rw2, ra1), dot(rw2, ra2), dot(rw2, ra3));
+			p3 = p3 + vec4<f32>(dot(rw3, ra0), dot(rw3, ra1), dot(rw3, ra2), dot(rw3, ra3));
+		}
+		sums[0] = sums[0] + p0;
+		sums[1] = sums[1] + p1;
+		sums[2] = sums[2] + p2;
+		sums[3] = sums[3] + p3;
+		workgroupBarrier();
+	}
+	for (var index = 0u; index < 4u; index += 1u) {
+		let row = rowBase + rowGroup * 4u + index;
+		for (var slot = 0u; slot < 4u; slot += 1u) {
+			let activation = activationBase + activationGroup * 4u + slot;
+			if (row < shape.rows && activation < shape.count) {
+				state[shape.destination + activation * shape.stride + row] = sums[index][slot];
+			}
+		}
+	}
+}
+`,
 } as const)
 
 /**
@@ -1178,6 +1433,192 @@ fn tile32(
 			let base = lane * 32u;
 			let w0 = tileWeightsT[base + cOff];
 			let w1 = tileWeightsT[base + cOff + 1u];
+			let d0 = tileDyT[base + aOff];
+			let d1 = tileDyT[base + aOff + 1u];
+			p00 = p00 + w0 * d0;
+			p01 = p01 + w0 * d1;
+			p10 = p10 + w1 * d0;
+			p11 = p11 + w1 * d1;
+		}
+		s00 = s00 + p00;
+		s01 = s01 + p01;
+		s10 = s10 + p10;
+		s11 = s11 + p11;
+		workgroupBarrier();
+	}
+	let c0 = colBase + colGroup * 2u;
+	let c1 = c0 + 1u;
+	let a0 = actBase + actGroup * 2u;
+	let a1 = a0 + 1u;
+	if (c0 < shape.columns && a0 < shape.count) {
+		let dst = shape.destination + a0 * shape.destinationStride + c0;
+		state[dst] = select(s00, state[dst] + s00, shape.accumulate == 1u);
+	}
+	if (c0 < shape.columns && a1 < shape.count) {
+		let dst = shape.destination + a1 * shape.destinationStride + c0;
+		state[dst] = select(s01, state[dst] + s01, shape.accumulate == 1u);
+	}
+	if (c1 < shape.columns && a0 < shape.count) {
+		let dst = shape.destination + a0 * shape.destinationStride + c1;
+		state[dst] = select(s10, state[dst] + s10, shape.accumulate == 1u);
+	}
+	if (c1 < shape.columns && a1 < shape.count) {
+		let dst = shape.destination + a1 * shape.destinationStride + c1;
+		state[dst] = select(s11, state[dst] + s11, shape.accumulate == 1u);
+	}
+}
+`,
+	tile32F16: /* wgsl */ `
+var<workgroup> tileWeightsT: array<f16, 1024>;
+var<workgroup> tileDyT: array<f32, 1024>;
+
+@compute @workgroup_size(256)
+fn tile32(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+) {
+	let colBase = place.x * 32u;
+	let actBase = place.y * 32u;
+	let loaderRow = local / 8u;
+	let loaderCol = (local % 8u) * 4u;
+	let colGroup = local / 16u;
+	let actGroup = local % 16u;
+	let chunks = (shape.rows + 31u) / 32u;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let kRowBase = chunk * 32u;
+		let column = colBase + loaderRow;
+		let activation = actBase + loaderRow;
+		for (var part = 0u; part < 4u; part += 1u) {
+			let k = loaderCol + part;
+			let row = kRowBase + k;
+			let at = k * 32u + loaderRow;
+			var w = 0.0;
+			if (row < shape.rows && column < shape.columns) {
+				w = readWeight(row, column);
+			}
+			tileWeightsT[at] = f16(clamp(w, -65504.0, 65504.0));
+			var dy = 0.0;
+			if (activation < shape.count && row < shape.rows) {
+				dy = state[shape.source + activation * shape.sourceStride + row];
+			}
+			tileDyT[at] = dy;
+		}
+		workgroupBarrier();
+		var p00 = 0.0;
+		var p01 = 0.0;
+		var p10 = 0.0;
+		var p11 = 0.0;
+		let cOff = colGroup * 2u;
+		let aOff = actGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = f32(tileWeightsT[base + cOff]);
+			let w1 = f32(tileWeightsT[base + cOff + 1u]);
+			let d0 = tileDyT[base + aOff];
+			let d1 = tileDyT[base + aOff + 1u];
+			p00 = p00 + w0 * d0;
+			p01 = p01 + w0 * d1;
+			p10 = p10 + w1 * d0;
+			p11 = p11 + w1 * d1;
+		}
+		s00 = s00 + p00;
+		s01 = s01 + p01;
+		s10 = s10 + p10;
+		s11 = s11 + p11;
+		workgroupBarrier();
+	}
+	let c0 = colBase + colGroup * 2u;
+	let c1 = c0 + 1u;
+	let a0 = actBase + actGroup * 2u;
+	let a1 = a0 + 1u;
+	if (c0 < shape.columns && a0 < shape.count) {
+		let dst = shape.destination + a0 * shape.destinationStride + c0;
+		state[dst] = select(s00, state[dst] + s00, shape.accumulate == 1u);
+	}
+	if (c0 < shape.columns && a1 < shape.count) {
+		let dst = shape.destination + a1 * shape.destinationStride + c0;
+		state[dst] = select(s01, state[dst] + s01, shape.accumulate == 1u);
+	}
+	if (c1 < shape.columns && a0 < shape.count) {
+		let dst = shape.destination + a0 * shape.destinationStride + c1;
+		state[dst] = select(s10, state[dst] + s10, shape.accumulate == 1u);
+	}
+	if (c1 < shape.columns && a1 < shape.count) {
+		let dst = shape.destination + a1 * shape.destinationStride + c1;
+		state[dst] = select(s11, state[dst] + s11, shape.accumulate == 1u);
+	}
+}
+`,
+	tile32Q8_0F16: /* wgsl */ `
+fn signBytesT(word: u32) -> vec4<f32> {
+	let spread = vec4<u32>(word << 24u, word << 16u, word << 8u, word);
+	return vec4<f32>(bitcast<vec4<i32>>(spread) >> vec4<u32>(24u));
+}
+
+var<workgroup> tileWeightsT: array<f16, 1024>;
+var<workgroup> tileDyT: array<f32, 1024>;
+
+@compute @workgroup_size(256)
+fn tile32(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+) {
+	let colBase = place.x * 32u;
+	let actBase = place.y * 32u;
+	let loaderRow = local / 8u;
+	let loaderWord = local % 8u;
+	let colGroup = local / 16u;
+	let actGroup = local % 16u;
+	let chunks = (shape.rows + 31u) / 32u;
+	let colBlocks = shape.columns / 32u;
+	let colWords = shape.columns / 4u;
+	let codeOrigin = shape.weights >> 2u;
+	let blockCol = place.x;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let kRowBase = chunk * 32u;
+		let wRow = kRowBase + loaderRow;
+		var wVec = vec4<f32>(0.0);
+		if (wRow < shape.rows && colBase < shape.columns) {
+			let scale = readScale(wRow * colBlocks + blockCol);
+			let word = weights[codeOrigin + wRow * colWords + blockCol * 8u + loaderWord];
+			wVec = signBytesT(word) * scale;
+		}
+		let wHalf = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		let wAt = loaderRow * 32u + loaderWord * 4u;
+		tileWeightsT[wAt] = wHalf.x;
+		tileWeightsT[wAt + 1u] = wHalf.y;
+		tileWeightsT[wAt + 2u] = wHalf.z;
+		tileWeightsT[wAt + 3u] = wHalf.w;
+		let activation = actBase + loaderRow;
+		let kBase = loaderWord * 4u;
+		for (var part = 0u; part < 4u; part += 1u) {
+			let k = kBase + part;
+			let row = kRowBase + k;
+			var dy = 0.0;
+			if (activation < shape.count && row < shape.rows) {
+				dy = state[shape.source + activation * shape.sourceStride + row];
+			}
+			tileDyT[k * 32u + loaderRow] = dy;
+		}
+		workgroupBarrier();
+		var p00 = 0.0;
+		var p01 = 0.0;
+		var p10 = 0.0;
+		var p11 = 0.0;
+		let cOff = colGroup * 2u;
+		let aOff = actGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = f32(tileWeightsT[base + cOff]);
+			let w1 = f32(tileWeightsT[base + cOff + 1u]);
 			let d0 = tileDyT[base + aOff];
 			let d1 = tileDyT[base + aOff + 1u];
 			p00 = p00 + w0 * d0;
@@ -2528,6 +2969,7 @@ fn update(
 export const BACKWARD_PASS_SOURCES: Readonly<
 	Record<
 		| 'lossStrip'
+		| 'lossCache'
 		| 'normBwd'
 		| 'swigluBwd'
 		| 'gateBwd'
@@ -2675,6 +3117,150 @@ fn finalize(@builtin(local_invocation_index) local: u32) {
 	}
 	if (shape.rows == 0xffffffffu) {
 		accum[0] = state[0] + f32(tokens[0]);
+	}
+}
+`,
+	lossCache: /* wgsl */ `
+struct Shape {
+	logits: u32,
+	targets: u32,
+	stats: u32,
+	logprobs: u32,
+	scalars: u32,
+	rows: u32,
+	width: u32,
+	v0: u32,
+	firstStrip: u32,
+	gradScale: u32,
+	cacheStride: u32,
+	peaks: u32,
+	numStrips: u32,
+	stripIdx: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(0) @binding(1) var<storage, read> tokens: array<u32>;
+@group(0) @binding(2) var<storage, read_write> accum: array<f32>;
+@group(0) @binding(3) var<storage, read_write> cache: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+
+var<workgroup> partials: array<f32, 64>;
+${PASS_FRAGMENTS.place}
+fn peakPartials(local: u32, value: f32) -> f32 {
+	partials[local] = value;
+	workgroupBarrier();
+	for (var span = 32u; span > 0u; span >>= 1u) {
+		if (local < span) {
+			partials[local] = max(partials[local], partials[local + span]);
+		}
+		workgroupBarrier();
+	}
+	let peak = partials[0];
+	workgroupBarrier();
+	return peak;
+}
+
+fn sumPartials(local: u32, value: f32) -> f32 {
+	partials[local] = value;
+	workgroupBarrier();
+	for (var span = 32u; span > 0u; span >>= 1u) {
+		if (local < span) {
+			partials[local] = partials[local] + partials[local + span];
+		}
+		workgroupBarrier();
+	}
+	let total = partials[0];
+	workgroupBarrier();
+	return total;
+}
+
+@compute @workgroup_size(64)
+fn stats(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let row = readPlace(place, places);
+	let live = row < shape.rows;
+	let rowOff = shape.logits + row * shape.width;
+	var stripMax = -3.4028234663852886e38;
+	if (live) {
+		for (var c = local; c < shape.width; c += 64u) {
+			stripMax = max(stripMax, state[rowOff + c]);
+		}
+	}
+	let peak = peakPartials(local, stripMax);
+	let statOff = shape.stats + row * 3u;
+	var prevMax = -3.4028234663852886e38;
+	var prevSum = 0.0;
+	if (live && shape.firstStrip == 0u) {
+		prevMax = accum[statOff];
+		prevSum = accum[statOff + 1u];
+	}
+	let newMax = max(peak, prevMax);
+	let pairs = (shape.width + 1u) >> 1u;
+	let cacheBase = row * shape.cacheStride + (shape.v0 >> 1u);
+	var sum = 0.0;
+	if (live) {
+		for (var pair = local; pair < pairs; pair += 64u) {
+			let col0 = pair * 2u;
+			let z0 = state[rowOff + col0];
+			sum = sum + exp(z0 - newMax);
+			var rel1 = 0.0;
+			if (col0 + 1u < shape.width) {
+				let z1 = state[rowOff + col0 + 1u];
+				sum = sum + exp(z1 - newMax);
+				rel1 = max(z1 - peak, -65504.0);
+			}
+			let rel0 = max(z0 - peak, -65504.0);
+			cache[cacheBase + pair] = pack2x16float(vec2<f32>(rel0, rel1));
+		}
+	}
+	let stripSum = sumPartials(local, sum);
+	if (live && local == 0u) {
+		var rescaled = prevSum;
+		if (prevSum > 0.0 && newMax > prevMax) {
+			rescaled = prevSum * exp(prevMax - newMax);
+		}
+		accum[statOff] = newMax;
+		accum[statOff + 1u] = rescaled + stripSum;
+		let targetId = tokens[shape.targets + row];
+		if (targetId >= shape.v0 && targetId < shape.v0 + shape.width) {
+			accum[statOff + 2u] = state[rowOff + (targetId - shape.v0)];
+		} else if (shape.firstStrip == 1u) {
+			accum[statOff + 2u] = 0.0;
+		}
+		accum[shape.peaks + row * shape.numStrips + shape.stripIdx] = peak;
+	}
+}
+
+@compute @workgroup_size(64)
+fn grad(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let pairs = (shape.width + 1u) >> 1u;
+	let idx = readPlace(place, places) * 64u + local;
+	let row = idx / pairs;
+	if (row >= shape.rows) {
+		return;
+	}
+	let pair = idx % pairs;
+	let col0 = pair * 2u;
+	let statOff = shape.stats + row * 3u;
+	let logZ = accum[statOff] + log(accum[statOff + 1u]);
+	let peak = accum[shape.peaks + row * shape.numStrips + shape.stripIdx];
+	let shift = peak - logZ;
+	let targetId = tokens[shape.targets + row];
+	let gScale = bitcast<f32>(shape.gradScale);
+	let rel = unpack2x16float(cache[row * shape.cacheStride + (shape.v0 >> 1u) + pair]);
+	let base = shape.logits + row * shape.width + col0;
+	let ind0 = select(0.0, 1.0, shape.v0 + col0 == targetId);
+	state[base] = gScale * (exp(rel.x + shift) - ind0);
+	if (col0 + 1u < shape.width) {
+		let ind1 = select(0.0, 1.0, shape.v0 + col0 + 1u == targetId);
+		state[base + 1u] = gScale * (exp(rel.y + shift) - ind1);
 	}
 }
 `,

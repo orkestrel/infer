@@ -1,10 +1,12 @@
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
+	BACKWARD_PASS_SOURCES,
 	buildAdamWPasses,
 	createKernelBackward,
 	DELTA_WY_CHUNK,
 	PASS_SOURCES,
+	readFloatBits,
 	stepAdamW,
 } from '@src/core'
 import {
@@ -697,6 +699,380 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const parity = await compareBackwardGradients(twin, 64, plan, example, 1, 2e-2)
 		expect(parity.cosine).toBeGreaterThanOrEqual(0.99995)
 		expect(parity.maxDiff).toBeLessThanOrEqual(1e-4)
+	})
+
+	it('coalesces compute passes and reuses cached bind groups with zero steady-state allocations on repeated steps', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const backward = new GraphicsBackward(device, {
+			context: options.context,
+			weights: options.weights,
+		})
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'attn_v', 'ffn_down'], seed: 17 },
+		})
+		const example = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1), prompt: 2 }
+
+		const counts = { bindGroups: 0, passes: 0, dispatches: 0 }
+		const origBindGroup = device.createBindGroup.bind(device)
+		Object.defineProperty(device, 'createBindGroup', {
+			configurable: true,
+			value: (desc: GPUBindGroupDescriptor) => {
+				counts.bindGroups += 1
+				return origBindGroup(desc)
+			},
+		})
+		const origCreate = device.createCommandEncoder.bind(device)
+		Object.defineProperty(device, 'createCommandEncoder', {
+			configurable: true,
+			value: (desc?: GPUCommandEncoderDescriptor) => {
+				const enc = origCreate(desc)
+				const origBegin = enc.beginComputePass.bind(enc)
+				Object.defineProperty(enc, 'beginComputePass', {
+					configurable: true,
+					value: (passDesc?: GPUComputePassDescriptor) => {
+						counts.passes += 1
+						const pass = origBegin(passDesc)
+						const origDispatch = pass.dispatchWorkgroups.bind(pass)
+						Object.defineProperty(pass, 'dispatchWorkgroups', {
+							configurable: true,
+							value: (x: number, y?: number, z?: number) => {
+								counts.dispatches += 1
+								origDispatch(x, y, z)
+							},
+						})
+						return pass
+					},
+				})
+				return enc
+			},
+		})
+
+		await backward.zero()
+		const first = await backward.accumulate(example)
+		const step1BindGroups = counts.bindGroups
+		const step1Passes = counts.passes
+		const step1Dispatches = counts.dispatches
+
+		counts.bindGroups = 0
+		counts.passes = 0
+		counts.dispatches = 0
+		await backward.zero()
+		const second = await backward.accumulate(example)
+
+		expect(step1BindGroups).toBeGreaterThan(0)
+		expect(step1Dispatches).toBeGreaterThan(step1Passes * 3)
+		expect(counts.bindGroups).toBe(0)
+		expect(counts.passes).toBe(step1Passes)
+		expect(counts.dispatches).toBe(step1Dispatches)
+		expect(Math.abs(second.loss - first.loss)).toBeLessThanOrEqual(1e-6)
+	})
+
+	it('matches lossStrip through shifted f16 lossCache across multiple strips', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const rows = 4
+		const stripWidth = 32
+		const numStrips = 2
+		const vocab = stripWidth * numStrips
+		const vocabPairs = vocab / 2
+		const gradScale = 1 / rows
+		const targets = Uint32Array.of(5, 37, 19, 61)
+		const allLogits = Float32Array.from(
+			{ length: rows * vocab },
+			(_, idx) => (((idx * 37 + 11) % 101) / 100) * 26 - 8,
+		)
+		const stateFloats = rows * stripWidth
+		const accumFloats = 260 + rows * (4 + numStrips)
+		const stripBuf = createPassBuffer(device, stateFloats * 4)
+		const cacheStateBuf = createPassBuffer(device, stateFloats * 4)
+		const tokenBuf = createPassBuffer(device, targets.byteLength)
+		const stripAccumBuf = createPassBuffer(device, accumFloats * 4)
+		const cacheAccumBuf = createPassBuffer(device, accumFloats * 4)
+		const cacheBuf = createPassBuffer(device, rows * vocabPairs * 4)
+		const stage = device.createBuffer({
+			size: Math.max(stateFloats * 4, 16),
+			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		})
+		onTestFinished(() => {
+			stripBuf.destroy()
+			cacheStateBuf.destroy()
+			tokenBuf.destroy()
+			stripAccumBuf.destroy()
+			cacheAccumBuf.destroy()
+			cacheBuf.destroy()
+			stage.destroy()
+		})
+		device.queue.writeBuffer(tokenBuf, 0, targets)
+		const pStripStats = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossStrip, 'stats')
+		const pStripFin = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossStrip, 'finalize')
+		const pStripGrad = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossStrip, 'grad')
+		const pCacheStats = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossCache, 'stats')
+		const pCacheGrad = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossCache, 'grad')
+
+		const stripGrads: Float32Array[] = []
+		const cacheGrads: Float32Array[] = []
+		const statsOffset = 260
+		const logprobsOffset = 260 + rows * 3
+		const peaksOffset = 260 + rows * 4
+
+		// Pass 1: run both strips on lossStrip and lossCache
+		for (let s = 0; s < numStrips; s += 1) {
+			const stripData = new Float32Array(stateFloats)
+			for (let r = 0; r < rows; r += 1) {
+				stripData.set(
+					allLogits.subarray(r * vocab + s * stripWidth, r * vocab + (s + 1) * stripWidth),
+					r * stripWidth,
+				)
+			}
+			device.queue.writeBuffer(stripBuf, 0, stripData)
+			device.queue.writeBuffer(cacheStateBuf, 0, stripData)
+			const stripPass = {
+				program: 'add' as const,
+				bindings: [
+					{ buffer: 0, offset: 0, size: stripBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: stripAccumBuf.size },
+				],
+				groups: [rows, 1, 1] as const,
+				parameters: [
+					0,
+					0,
+					statsOffset,
+					logprobsOffset,
+					0,
+					rows,
+					stripWidth,
+					s * stripWidth,
+					s === 0 ? 1 : 0,
+					readFloatBits(gradScale),
+				],
+			}
+			const cachePass = {
+				program: 'add' as const,
+				bindings: [
+					{ buffer: 0, offset: 0, size: cacheStateBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
+					{ buffer: 3, offset: 0, size: cacheBuf.size },
+				],
+				groups: [rows, 1, 1] as const,
+				parameters: [...stripPass.parameters, vocabPairs, peaksOffset, numStrips, s],
+			}
+			const [uVals, uStride] = buildPassUniforms(
+				[stripPass, cachePass],
+				device.limits.minUniformBufferOffsetAlignment,
+			)
+			const uBuf = device.createBuffer({
+				size: uVals.byteLength,
+				usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+			})
+			device.queue.writeBuffer(uBuf, 0, uVals)
+			const enc = device.createCommandEncoder()
+			const cp = enc.beginComputePass()
+			encodePass(device, cp, [stripBuf, tokenBuf, stripAccumBuf], stripPass, pStripStats, {
+				buffer: uBuf,
+				offset: 0,
+				size: uStride,
+			})
+			encodePass(
+				device,
+				cp,
+				[cacheStateBuf, tokenBuf, cacheAccumBuf, cacheBuf],
+				cachePass,
+				pCacheStats,
+				{ buffer: uBuf, offset: uStride, size: uStride },
+			)
+			cp.end()
+			device.queue.submit([enc.finish()])
+			await device.queue.onSubmittedWorkDone()
+			uBuf.destroy()
+		}
+
+		// Pass 2: finalize + compute dZ on both strips (lossCache skips reloading logits!)
+		for (let s = 0; s < numStrips; s += 1) {
+			const stripData = new Float32Array(stateFloats)
+			for (let r = 0; r < rows; r += 1) {
+				stripData.set(
+					allLogits.subarray(r * vocab + s * stripWidth, r * vocab + (s + 1) * stripWidth),
+					r * stripWidth,
+				)
+			}
+			device.queue.writeBuffer(stripBuf, 0, stripData)
+			// Overwrite cacheStateBuf with NaN-safe sentinel to prove grad reads cacheBuf, not state!
+			device.queue.writeBuffer(
+				cacheStateBuf,
+				0,
+				Float32Array.from({ length: stateFloats }, () => -999),
+			)
+			const finParams = [
+				0,
+				0,
+				statsOffset,
+				logprobsOffset,
+				0,
+				rows,
+				stripWidth,
+				0,
+				0,
+				readFloatBits(gradScale),
+			]
+			const stripGradPass = {
+				program: 'add' as const,
+				bindings: [
+					{ buffer: 0, offset: 0, size: stripBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: stripAccumBuf.size },
+				],
+				groups: [Math.ceil((rows * stripWidth) / 64), 1, 1] as const,
+				parameters: [
+					0,
+					0,
+					statsOffset,
+					logprobsOffset,
+					0,
+					rows,
+					stripWidth,
+					s * stripWidth,
+					0,
+					readFloatBits(gradScale),
+				],
+			}
+			const cacheGradPass = {
+				program: 'add' as const,
+				bindings: [
+					{ buffer: 0, offset: 0, size: cacheStateBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
+					{ buffer: 3, offset: 0, size: cacheBuf.size },
+				],
+				groups: [Math.ceil((rows * (stripWidth / 2)) / 64), 1, 1] as const,
+				parameters: [...stripGradPass.parameters, vocabPairs, peaksOffset, numStrips, s],
+			}
+			const finPass = {
+				program: 'add' as const,
+				bindings: stripGradPass.bindings,
+				groups: [1, 1, 1] as const,
+				parameters: finParams,
+			}
+			const [uVals, uStride] = buildPassUniforms(
+				[finPass, stripGradPass, cacheGradPass],
+				device.limits.minUniformBufferOffsetAlignment,
+			)
+			const uBuf = device.createBuffer({
+				size: uVals.byteLength,
+				usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+			})
+			device.queue.writeBuffer(uBuf, 0, uVals)
+			const enc = device.createCommandEncoder()
+			const cp = enc.beginComputePass()
+			encodePass(device, cp, [stripBuf, tokenBuf, stripAccumBuf], finPass, pStripFin, {
+				buffer: uBuf,
+				offset: 0,
+				size: uStride,
+			})
+			encodePass(device, cp, [cacheStateBuf, tokenBuf, cacheAccumBuf], finPass, pStripFin, {
+				buffer: uBuf,
+				offset: 0,
+				size: uStride,
+			})
+			encodePass(device, cp, [stripBuf, tokenBuf, stripAccumBuf], stripGradPass, pStripGrad, {
+				buffer: uBuf,
+				offset: uStride,
+				size: uStride,
+			})
+			encodePass(
+				device,
+				cp,
+				[cacheStateBuf, tokenBuf, cacheAccumBuf, cacheBuf],
+				cacheGradPass,
+				pCacheGrad,
+				{ buffer: uBuf, offset: 2 * uStride, size: uStride },
+			)
+			cp.end()
+			enc.copyBufferToBuffer(stripBuf, 0, stage, 0, stateFloats * 4)
+			device.queue.submit([enc.finish()])
+			await stage.mapAsync(PASS_USAGE.map)
+			stripGrads.push(new Float32Array(stage.getMappedRange(0, stateFloats * 4).slice(0)))
+			stage.unmap()
+
+			const enc2 = device.createCommandEncoder()
+			enc2.copyBufferToBuffer(cacheStateBuf, 0, stage, 0, stateFloats * 4)
+			device.queue.submit([enc2.finish()])
+			await stage.mapAsync(PASS_USAGE.map)
+			cacheGrads.push(new Float32Array(stage.getMappedRange(0, stateFloats * 4).slice(0)))
+			stage.unmap()
+			uBuf.destroy()
+		}
+
+		for (let s = 0; s < numStrips; s += 1) {
+			const cmp = compareVectors(
+				requireValue(cacheGrads[s], 'cached grad strip'),
+				requireValue(stripGrads[s], 'exact grad strip'),
+			)
+			expect(cmp.cosine).toBeGreaterThanOrEqual(0.99999)
+			expect(cmp.maxDiff).toBeLessThanOrEqual(5e-4)
+		}
+	})
+
+	it('runs shader-f16 tiled backward GEMMs with tight parity against f32 fallback', async () => {
+		const { compressed } = buildCompressedBase()
+		const tokens = Uint32Array.from({ length: 64 }, (_, index) => (index * 5 + 1) % 16)
+		const example = { tokens, prompt: 8 }
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 64,
+			adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'], seed: 31 },
+		}
+		const optsA = await createBackboneOptions(compressed, 64, false)
+		await optsA.executor.destroy()
+		const optsB = await createBackboneOptions(compressed, 64, false)
+		await optsB.executor.destroy()
+		const f32Back = await createGraphicsBackward({
+			context: optsA.context,
+			weights: optsA.weights,
+			features: { f16: false },
+		})
+		const f16Back = await createGraphicsBackward({
+			context: optsB.context,
+			weights: optsB.weights,
+			features: { f16: true },
+		})
+		onTestFinished(async () => {
+			await f32Back.destroy()
+			await f16Back.destroy()
+		})
+		await f32Back.configure(plan)
+		await f16Back.configure(plan)
+		await f32Back.zero()
+		await f16Back.zero()
+		const r32 = await f32Back.accumulate(example)
+		const r16 = await f16Back.accumulate(example)
+		expect(Math.abs(r16.loss - r32.loss)).toBeLessThanOrEqual(5e-4)
+		const update: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await f32Back.step(update)
+		await f16Back.step(update)
+		const snap32 = await f32Back.snapshot()
+		const snap16 = await f16Back.snapshot()
+		for (let i = 0; i < snap32.length; i += 1) {
+			const cmp = compareVectors(
+				requireValue(snap16[i], 'f16 tensor').values,
+				requireValue(snap32[i], 'f32 tensor').values,
+			)
+			expect(cmp.cosine).toBeGreaterThanOrEqual(0.9999)
+		}
 	})
 
 	it('refuses MoE architectures and non-default architecture scales with UNSUPPORTED', async () => {

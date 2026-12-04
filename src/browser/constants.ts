@@ -150,7 +150,7 @@ export const GRAPHICS_WORKER_BOOTSTRAP: string =
 export const BACKWARD_LIMITS = Object.freeze({
 	uniformStride: 256,
 	uniformWords: 64,
-	uniformCapacity: 2048,
+	uniformCapacity: 16_384,
 	scalarWords: 260,
 	scalarBytes: 12,
 	bufferLimit: 2 * 1024 * 1024 * 1024,

@@ -118,6 +118,8 @@ import {
 	InferError,
 	listLlamaTensors,
 	LLAMA_BOOKKEEPING,
+	MULTIPLY_SOURCES,
+	TRANSPOSE_SOURCES,
 	matchesPrintable,
 	matchesTensor,
 	matchesTokenBound,
@@ -11144,6 +11146,21 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 		})
 		expect(sg.startsWith('enable subgroups;')).toBe(true)
 		expect(sg.includes('subgroupAdd(')).toBe(true)
+
+		for (const [source, entry] of [
+			[MULTIPLY_SOURCES.F32, 'tile32'],
+			[MULTIPLY_SOURCES.F32, 'tile'],
+			[MULTIPLY_SOURCES.Q8_0, 'tile32'],
+			[MULTIPLY_SOURCES.Q8_0, 'tile'],
+			[TRANSPOSE_SOURCES.F32, 'tile32'],
+			[TRANSPOSE_SOURCES.Q8_0, 'tile32'],
+		] as const) {
+			const fallback = compilePassShader(source, entry, { subgroups: false, f16: false })
+			expect(fallback.includes('enable f16;')).toBe(false)
+			const half = compilePassShader(source, entry, { subgroups: false, f16: true })
+			expect(half.startsWith('enable f16;')).toBe(true)
+			expect(half.includes('f16')).toBe(true)
+		}
 	})
 
 	it('builds select, transpose, outer, adamw, and section pass helpers cleanly', async () => {
