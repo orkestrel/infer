@@ -15,6 +15,7 @@ import type {
 	DeltaState,
 	DrafterInterface,
 	EncoderInterface,
+	ExpertPagerInterface,
 	ForwardInterface,
 	ForwardResult,
 	MoEBlock,
@@ -34,6 +35,7 @@ import type {
 	SelectForwardInterface,
 	SelectResult,
 	ShiftOptions,
+	StackedTarget,
 	StepReading,
 	ThreadProgram,
 	TokenSpan,
@@ -78,6 +80,7 @@ import {
 	SECTION_TARGET_SUFFIXES,
 	SEED_LIMIT,
 	SHA256_PATTERN,
+	STACKED_TARGETS,
 } from './constants.js'
 
 /**
@@ -321,6 +324,32 @@ export function isEncoder(value: unknown): value is EncoderInterface {
 			isFunction(encode) &&
 			isFunction(destroy)
 		)
+	})
+}
+
+/**
+ * Checks whether a value satisfies the structural `ExpertPagerInterface` contract: an object
+ * carrying a `stage` function and, where present, a `verify` function.
+ *
+ * @remarks
+ * The pager is a foreign implementation, so the guard reads each member once, admits any object
+ * that carries them, a class instance included, and checks no other member.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `ExpertPagerInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isExpertPager({ stage: (layer: number, experts: readonly number[]) => undefined }) // true
+ * isExpertPager({ verify: () => ({ hits: 0, misses: 0 }) }) // false
+ * ```
+ */
+export function isExpertPager(value: unknown): value is ExpertPagerInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const stage: unknown = Reflect.get(value, 'stage')
+		const verify: unknown = Reflect.get(value, 'verify')
+		return isFunction(stage) && (isUndefined(verify) || isFunction(verify))
 	})
 }
 
@@ -660,6 +689,23 @@ export function isAdapterTarget(value: unknown): value is AdapterTarget {
 }
 
 /**
+ * Checks whether a value is a GGUF target stem whose tensor stacks one matrix per expert, one of
+ * the `STACKED_TARGETS` members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a stacked expert target; false otherwise
+ *
+ * @example
+ * ```ts
+ * isStackedTarget('ffn_gate_exps') // true
+ * isStackedTarget('ffn_gate') // false
+ * ```
+ */
+export function isStackedTarget(value: unknown): value is StackedTarget {
+	return isString(value) && STACKED_TARGETS.some((target) => target === value)
+}
+
+/**
  * Checks whether a value is a valid LoRA adapter pair with consistent target metadata, matching
  * typed array lengths, and finite weight values.
  *
@@ -695,11 +741,7 @@ export function isAdapterPair(value: unknown): value is AdapterPair {
 			return false
 		}
 		const spec = ADAPTER_TARGET_SPECS[value.target]
-		const stacked =
-			value.target === 'ffn_gate_exps' ||
-			value.target === 'ffn_up_exps' ||
-			value.target === 'ffn_down_exps'
-		if (stacked !== (value.experts !== undefined)) return false
+		if (isStackedTarget(value.target) !== (value.experts !== undefined)) return false
 		const experts = value.experts ?? 1
 		return (
 			value.name === `blk.${value.layer}.${value.target}.weight` &&
@@ -844,11 +886,7 @@ export function isSectionEntry(value: unknown): value is SectionEntry {
 		const suffix = SECTION_TARGET_SUFFIXES[value.target]
 		const top =
 			value.target === 'token_embd' || value.target === 'output_norm' || value.target === 'output'
-		const stacked =
-			value.target === 'ffn_gate_exps' ||
-			value.target === 'ffn_up_exps' ||
-			value.target === 'ffn_down_exps'
-		if (stacked !== (value.experts !== undefined)) return false
+		if (isStackedTarget(value.target) !== (value.experts !== undefined)) return false
 		const experts = value.experts ?? 1
 		const expected = top
 			? value.layer === undefined && value.name === suffix

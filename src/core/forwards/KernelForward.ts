@@ -96,6 +96,7 @@ import {
 } from '../helpers.js'
 import { AttentionMixer } from '../mixers/AttentionMixer.js'
 import { DeltaMixer } from '../mixers/DeltaMixer.js'
+import { isExpertPager } from '../validators.js'
 
 /**
  * Runs a backbone's whole forward pass on the CPU, over the kernel memory, with the mixers and the
@@ -180,8 +181,8 @@ export class KernelForward implements BatchForwardInterface {
 	 * Creates the CPU half of the forward seam over a started executor's context and a base's weights.
 	 *
 	 * @remarks
-	 * Thrown with the `ARGUMENT` code for a `chunk` that is no positive integer or an adapter with a
-	 * non-finite scale, and with the `BINDING` code when an initial adapter or section patch does not
+	 * Thrown with the `ARGUMENT` code for a `chunk` that is no positive integer, a present `pager`
+	 * that `isExpertPager` refuses, or an adapter with a non-finite scale, and with the `BINDING` code when an initial adapter or section patch does not
 	 * fit the architecture.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
@@ -192,6 +193,12 @@ export class KernelForward implements BatchForwardInterface {
 	constructor(options: KernelForwardOptions) {
 		const { context, weights, executor, chunk, adapter, patch, pager } = options
 		if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
+		if (Object.hasOwn(options, 'pager') && !isExpertPager(pager)) {
+			throw new InferError(
+				'A forward pager needs a stage function and, where present, a verify function.',
+				{ code: 'ARGUMENT', context: { field: 'pager' } },
+			)
+		}
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
 				throw new InferError(

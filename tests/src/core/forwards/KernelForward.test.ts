@@ -32,10 +32,12 @@ import {
 	predictCold,
 	QUANT_MOE_ARCHITECTURE,
 	readForwardRun,
+	stageNothing,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 	TINY_MOE_ARCHITECTURE,
+	verifyNothing,
 } from '../../../setup.js'
 
 const BASE = buildTinyBase()
@@ -136,6 +138,29 @@ describe('KernelForward', () => {
 				'ARGUMENT',
 				'ARGUMENT',
 			])
+		})
+	})
+
+	describe('pager', () => {
+		it('refuses a present pager that isExpertPager refuses with ARGUMENT and admits a stage-only pager', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const refusals = [
+				undefined,
+				null,
+				{},
+				{ stage: 'stage' },
+				{ verify: verifyNothing },
+				{ stage: stageNothing, verify: 1 },
+			].map((pager) =>
+				captureError(() => Reflect.construct(KernelForward, [{ ...options, pager }])),
+			)
+			expect(
+				refusals.map((error) => isInferError(error) && error.code === 'ARGUMENT' && error.context),
+			).toStrictEqual(refusals.map(() => ({ field: 'pager' })))
+			expect(new KernelForward({ ...options, pager: { stage: stageNothing } })).toBeInstanceOf(
+				KernelForward,
+			)
 		})
 	})
 

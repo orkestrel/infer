@@ -1,14 +1,27 @@
 import type { PassDevice } from '../../../setupBrowser.js'
 import { requireValue } from '@orkestrel/test'
-import { MULTIPLY_SOURCES, PASS_PROGRAMS } from '@src/core'
+import {
+	buildExpertPass,
+	buildFactorPass,
+	buildMixturePass,
+	buildRoutePasses,
+	computeExpertRoute,
+	MULTIPLY_SOURCES,
+	PASS_PROGRAMS,
+	planPasses,
+	repackQ8_0Run,
+	widenTensor,
+} from '@src/core'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildEmbedCase,
+	buildMoEBase,
 	buildMultiplyCase,
 	buildPassBlockCase,
 	buildPassFaultCase,
 	buildPassKernelCase,
 	checkPassOutput,
+	createBackboneOptions,
 	matchesBits,
 	PASS_BLOCK_CASES,
 	PASS_BLOCK_TOKENS,
@@ -16,6 +29,7 @@ import {
 	PASS_KERNEL_CASES,
 	PASS_NIBBLES,
 	PASS_SPLIT_BINDING,
+	writeMoEFormatSlice,
 } from '../../../setup.js'
 import { openPassDevice, runPassCase } from '../../../setupBrowser.js'
 
@@ -29,16 +43,256 @@ describe('PASS_SOURCES', { timeout: 120_000 }, () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
 
-	it('covers every pass program with a kernel case', () => {
+	it('covers every pass program with a kernel case or a planned granitemoe block', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
-		const programs = new Set(
-			PASS_KERNEL_CASES.flatMap(([name]) =>
+		const options = await createBackboneOptions(buildMoEBase(), 8)
+		await options.executor.destroy()
+		const planned = planPasses({
+			architecture: options.context.architecture,
+			weights: options.weights,
+			limit: 8,
+			limits: opened.limits,
+			count: 3,
+			past: 0,
+			depth: options.context.architecture.layers,
+		}).passes
+		const programs = new Set([
+			...PASS_KERNEL_CASES.flatMap(([name]) =>
 				buildPassKernelCase(name, opened.limits).steps.flatMap((step) =>
 					step.passes.map((pass) => pass.program),
 				),
 			),
-		)
+			...planned.map((pass) => pass.program),
+		])
 		expect([...programs].toSorted()).toStrictEqual([...PASS_PROGRAMS].toSorted())
+	})
+
+	it('routes, weights, tallies, and lists experts as exact 32-bit words whose float reading is subnormal', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const logits = Float32Array.of(0.1, 2, -1, 1.5, 3, 3, 0, -2, -1, -1, 4, 0.5)
+		const state = new Float32Array(96)
+		state.set(logits)
+		const passes = buildRoutePasses(
+			opened.limits,
+			{ buffer: 0, offset: 0, size: 384 },
+			{
+				logits: { offset: 0, stride: 4 },
+				routes: 16,
+				weights: 32,
+				count: 3,
+				experts: 4,
+				active: 2,
+				fault: 48,
+				mask: 49,
+				lists: { counts: 64, items: 80 },
+			},
+		)
+		const output = await runPassCase(opened.device, {
+			name: 'route',
+			buffers: [new Uint8Array(state.buffer), new Uint8Array(16)],
+			steps: [{ writes: [], passes }],
+			output: [0, 96],
+			reference: new Float64Array(0),
+			bounds: new Float64Array(0),
+			width: 96,
+		})
+		const words = new Uint32Array(output.buffer)
+		const route = computeExpertRoute(logits, 4, 2, 3, true)
+		expect(Array.from(words.subarray(16, 22))).toStrictEqual(Array.from(route.indices))
+		expect(Array.from(words.subarray(16, 22))).toStrictEqual([1, 3, 0, 1, 2, 3])
+		expect(output[17]).toBeLessThan(1e-38)
+		expect(
+			Array.from(output.subarray(32, 38), (value, index) =>
+				Math.abs(value - (route.weights[index] ?? 0)),
+			).every((gap) => gap < 1e-5),
+		).toBe(true)
+		expect([words[48], words[49]]).toStrictEqual([0, 0b1111])
+		expect(Array.from(words.subarray(64, 69))).toStrictEqual([0, 1, 3, 4, 6])
+		expect(Array.from(words.subarray(80, 86))).toStrictEqual([2, 0, 3, 4, 1, 5])
+	})
+
+	it('sets the route fault word for a non-finite router logit', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const state = new Float32Array(96)
+		state.set(Float32Array.of(0.1, 2, -1, 1.5, 3, Number.NaN, 0, -2, -1, -1, 4, 0.5))
+		const output = await runPassCase(opened.device, {
+			name: 'route fault',
+			buffers: [new Uint8Array(state.buffer), new Uint8Array(16)],
+			steps: [
+				{
+					writes: [],
+					passes: buildRoutePasses(
+						opened.limits,
+						{ buffer: 0, offset: 0, size: 384 },
+						{
+							logits: { offset: 0, stride: 4 },
+							routes: 16,
+							weights: 32,
+							count: 3,
+							experts: 4,
+							active: 2,
+							fault: 48,
+							mask: 49,
+						},
+					),
+				},
+			],
+			output: [48, 1],
+			reference: new Float64Array(0),
+			bounds: new Float64Array(0),
+			width: 1,
+		})
+		expect(new Uint32Array(output.buffer)[0]).toBe(1)
+	})
+
+	it.for(['F32', 'Q8_0'] as const)(
+		'multiplies each routed item by its %s expert and its transpose, writing zero past the expert count',
+		async (format) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const [experts, rows, columns] = [3, 8, 32]
+			const stride = format === 'F32' ? 4 * rows * columns : (rows * columns * 34) / 32
+			const stored = new Uint8Array(experts * stride)
+			writeMoEFormatSlice(stored, 0, format, experts * rows * columns, 9)
+			const weights = new Uint8Array(experts * stride)
+			for (let expert = 0; expert < experts; expert += 1) {
+				const slice = stored.subarray(expert * stride, (expert + 1) * stride)
+				weights.set(format === 'F32' ? slice : repackQ8_0Run(slice), expert * stride)
+			}
+			const matrices = Array.from({ length: experts }, (_, expert) =>
+				widenTensor(stored.subarray(expert * stride, (expert + 1) * stride), format),
+			)
+			const routes = [2, 0, 1, 7]
+			const state = new Float32Array(448)
+			state.set(Float32Array.from({ length: 2 * columns }, (_, at) => ((at % 7) - 3) * 0.125))
+			state.set(
+				Float32Array.from({ length: 4 * rows }, (_, at) => ((at % 5) - 2) * 0.25),
+				256,
+			)
+			new Uint32Array(state.buffer).set(routes, 64)
+			const binding = { buffer: 0, offset: 0, size: 4 * state.length }
+			const stack = { offset: 0, format, rows, experts, stride }
+			const output = await runPassCase(opened.device, {
+				name: `expert ${format}`,
+				buffers: [new Uint8Array(state.buffer), weights],
+				steps: [
+					{
+						writes: [],
+						passes: [
+							buildExpertPass(opened.limits, binding, stack, {
+								columns,
+								count: 4,
+								routes: 64,
+								source: { offset: 0, stride: columns, spread: 2 },
+								destination: { offset: 128, stride: rows },
+								accumulate: false,
+								transpose: false,
+							}),
+							buildExpertPass(opened.limits, binding, stack, {
+								columns,
+								count: 4,
+								routes: 64,
+								source: { offset: 256, stride: rows, spread: 1 },
+								destination: { offset: 320, stride: columns },
+								accumulate: false,
+								transpose: true,
+							}),
+						],
+					},
+				],
+				output: [128, 320],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: 320,
+			})
+			const forward = routes.flatMap((expert, item) =>
+				Array.from({ length: rows }, (_, row) => {
+					const matrix = matrices[expert]
+					return matrix === undefined
+						? 0
+						: Array.from(
+								{ length: columns },
+								(__, column) =>
+									(matrix[row * columns + column] ?? 0) *
+									(state[Math.floor(item / 2) * columns + column] ?? 0),
+							).reduce((sum, value) => sum + value, 0)
+				}),
+			)
+			const gradient = routes.flatMap((expert, item) =>
+				Array.from({ length: columns }, (_, column) => {
+					const matrix = matrices[expert]
+					return matrix === undefined
+						? 0
+						: Array.from(
+								{ length: rows },
+								(__, row) =>
+									(state[256 + item * rows + row] ?? 0) * (matrix[row * columns + column] ?? 0),
+							).reduce((sum, value) => sum + value, 0)
+				}),
+			)
+			const gaps = [
+				...forward.map(
+					(value, index) => Math.abs(value - (output[index] ?? 0)) / (1 + Math.abs(value)),
+				),
+				...gradient.map(
+					(value, index) => Math.abs(value - (output[192 + index] ?? 0)) / (1 + Math.abs(value)),
+				),
+			]
+			expect(Math.max(...gaps)).toBeLessThan(1e-5)
+			expect(Array.from(output.subarray(24, 32))).toStrictEqual(Array.from({ length: 8 }, () => 0))
+			expect(forward.slice(24).every((value) => value === 0)).toBe(true)
+			expect(forward.slice(0, 24).some((value) => value !== 0)).toBe(true)
+		},
+	)
+
+	it('mixes each token routed outputs by their weights and scales rows by one factor', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const state = new Float32Array(64)
+		state.set(Float32Array.from({ length: 16 }, (_, at) => at - 6))
+		state.set(Float32Array.of(0.25, 0.75, 0.5, 0.5), 16)
+		const binding = { buffer: 0, offset: 0, size: 256 }
+		const output = await runPassCase(opened.device, {
+			name: 'mixture and factor',
+			buffers: [new Uint8Array(state.buffer), new Uint8Array(16)],
+			steps: [
+				{
+					writes: [],
+					passes: [
+						buildMixturePass(opened.limits, binding, {
+							output: { offset: 0, stride: 4 },
+							weights: 16,
+							active: 2,
+							destination: { offset: 32, stride: 4 },
+							count: 2,
+							width: 4,
+							accumulate: false,
+						}),
+						buildFactorPass(opened.limits, binding, {
+							source: { offset: 32, stride: 4 },
+							destination: { offset: 48, stride: 4 },
+							count: 2,
+							width: 4,
+							scale: 0.5,
+						}),
+					],
+				},
+			],
+			output: [32, 24],
+			reference: new Float64Array(0),
+			bounds: new Float64Array(0),
+			width: 24,
+		})
+		const mixed = [
+			0.25 * -6 + 0.75 * -2,
+			0.25 * -5 + 0.75 * -1,
+			0.25 * -4 + 0.75 * 0,
+			0.25 * -3 + 0.75 * 1,
+			0.5 * 2 + 0.5 * 6,
+			0.5 * 3 + 0.5 * 7,
+			0.5 * 4 + 0.5 * 8,
+			0.5 * 5 + 0.5 * 9,
+		]
+		expect(Array.from(output.subarray(0, 8))).toStrictEqual(mixed)
+		expect(Array.from(output.subarray(16, 24))).toStrictEqual(mixed.map((value) => value / 2))
 	})
 
 	it.for(PASS_KERNEL_CASES.map(([name]) => name))(

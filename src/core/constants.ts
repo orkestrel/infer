@@ -86,6 +86,10 @@ export const PASS_PROGRAMS = Object.freeze([
 	'transpose',
 	'outer',
 	'adamw',
+	'route',
+	'expert',
+	'mixture',
+	'factor',
 ] as const)
 
 /**
@@ -1799,6 +1803,156 @@ export const EMBED_SOURCES: Readonly<Record<WeightFormat, string>> = Object.free
 })
 
 /**
+ * Holds the WGSL text every expert source shares: its uniform block and bindings, and its `main`
+ * and `gradient` entries, which multiply each routed item by its own expert's matrix.
+ *
+ * @remarks
+ * `head` declares the uniform block, every member a 32-bit unsigned integer: the byte offset of
+ * expert 0's matrix in the weights binding, the byte offset of expert 0's `Q8_0` scales, the byte
+ * span from one expert's matrix to the next, the byte pitch from one expert's scales to the next,
+ * the expert count, the rows, the columns, the element offset of the routed expert indices, the
+ * element offset of the source rows, the source stride, the spread (how many items share one source
+ * row), the element offset of the destination rows, the destination stride, the item count, and
+ * the accumulate flag. The state binds as 32-bit words, so a routed index reads as an integer and a
+ * float reads through `bitcast<f32>`, which keeps a subnormal from flushing to zero. Each item reads
+ * its expert index from the routes and binds the private `shape` the `PASS_READERS` entry reads to
+ * that expert's matrix and scales. `main` writes item `i`'s row `r` as the product of the expert's
+ * row `r` with source row `i / spread`, 32 lanes a weight row and 8 rows a workgroup. `gradient`
+ * writes item `i`'s column `c` as the sum over rows of source row `i / spread` times the expert's
+ * column `c`, one invocation an element. An item whose routed index is at least the expert count
+ * writes zero. Where the accumulate flag is 1, each entry adds into the destination instead.
+ *
+ * @example
+ * ```ts
+ * EXPERT_PARTS.entries.includes('fn gradient(') // true
+ * ```
+ */
+export const EXPERT_PARTS = Object.freeze({
+	head: /* wgsl */ `
+struct Expert {
+	weights: u32,
+	scales: u32,
+	span: u32,
+	pitch: u32,
+	experts: u32,
+	rows: u32,
+	columns: u32,
+	routes: u32,
+	source: u32,
+	sourceStride: u32,
+	spread: u32,
+	destination: u32,
+	destinationStride: u32,
+	count: u32,
+	accumulate: u32,
+}
+
+struct Shape {
+	weights: u32,
+	scales: u32,
+	columns: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<u32>;
+@group(0) @binding(1) var<storage, read> weights: array<u32>;
+@group(1) @binding(0) var<uniform> expert: Expert;
+
+var<private> shape: Shape;
+`,
+	entries: /* wgsl */ `
+var<workgroup> lanes: array<f32, 256>;
+
+fn bindExpert(item: u32) -> bool {
+	let chosen = state[expert.routes + item];
+	shape = Shape(expert.weights + chosen * expert.span, expert.scales + chosen * expert.pitch, expert.columns);
+	return chosen < expert.experts;
+}
+
+fn writeExpert(address: u32, value: f32) {
+	state[address] = bitcast<u32>(select(value, bitcast<f32>(state[address]) + value, expert.accumulate == 1u));
+}
+
+@compute @workgroup_size(256)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let blocks = (expert.rows + 7u) / 8u;
+	let group = readPlace(place, places);
+	let item = group / blocks;
+	let row = (group % blocks) * 8u + local / 32u;
+	let lane = local % 32u;
+	let inside = item < expert.count && row < expert.rows;
+	var sum = 0.0;
+	if (inside) {
+		if (bindExpert(item)) {
+			let start = expert.source + (item / expert.spread) * expert.sourceStride;
+			for (var column = lane; column < expert.columns; column += 32u) {
+				sum = sum + readWeight(row, column) * bitcast<f32>(state[start + column]);
+			}
+		}
+	}
+	lanes[local] = sum;
+	workgroupBarrier();
+	if (inside && lane == 0u) {
+		var total = 0.0;
+		for (var at = 0u; at < 32u; at += 1u) {
+			total = total + lanes[local + at];
+		}
+		writeExpert(expert.destination + item * expert.destinationStride + row, total);
+	}
+}
+
+@compute @workgroup_size(64)
+fn gradient(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let item = index / expert.columns;
+	if (item >= expert.count) {
+		return;
+	}
+	let column = index % expert.columns;
+	var total = 0.0;
+	if (bindExpert(item)) {
+		let start = expert.source + (item / expert.spread) * expert.sourceStride;
+		for (var row = 0u; row < expert.rows; row += 1u) {
+			total = total + bitcast<f32>(state[start + row]) * readWeight(row, column);
+		}
+	}
+	writeExpert(expert.destination + item * expert.destinationStride + column, total);
+}
+`,
+} as const)
+
+/**
+ * Maps each weight format to the WGSL source of its `expert` pass, with a `main` entry for the
+ * routed forward multiply and a `gradient` entry for its input gradient.
+ *
+ * @remarks
+ * Each source joins `EXPERT_PARTS`, the format's `PASS_READERS` entry, and the shared byte and half
+ * readers. `Q8_0` reads each expert's matrix as `repackQ8_0Run` repacks one run, expert by expert,
+ * its codes from expert 0's weight offset plus the expert's span and its scales from expert 0's
+ * scale offset plus the expert's pitch.
+ *
+ * @example
+ * ```ts
+ * EXPERT_SOURCES.Q4_K.includes('fn bindExpert(') // true
+ * ```
+ */
+export const EXPERT_SOURCES: Readonly<Record<WeightFormat, string>> = Object.freeze({
+	F32: `${EXPERT_PARTS.head}${PASS_FRAGMENTS.place}${PASS_READERS.F32}${EXPERT_PARTS.entries}`,
+	BF16: `${EXPERT_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_READERS.BF16}${EXPERT_PARTS.entries}`,
+	Q8_0: `${EXPERT_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q8_0}${EXPERT_PARTS.entries}`,
+	Q5_0: `${EXPERT_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q5_0}${EXPERT_PARTS.entries}`,
+	Q4_K: `${EXPERT_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q4_K}${EXPERT_PARTS.entries}`,
+	Q6_K: `${EXPERT_PARTS.head}${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.bytes}${PASS_FRAGMENTS.half}${PASS_READERS.Q6_K}${EXPERT_PARTS.entries}`,
+})
+
+/**
  * Maps each pass program that decodes no weight format to its WGSL source: `main` for every program
  * except `lora`, which carries `project` and `accumulate`.
  *
@@ -1813,13 +1967,28 @@ export const EMBED_SOURCES: Readonly<Record<WeightFormat, string>> = Object.free
  * `inverseSqrt` are the device's, so no pass is a bit claim against the CPU: `copy` and `embed`
  * alone move bits unchanged.
  *
+ * `route` binds the state as 32-bit words, so its routed indices, prefix counts, item lists, and
+ * ledger words read and write as integers and its floats through `bitcast<f32>`, which keeps a
+ * subnormal from flushing to zero. Its uniform members: the router logits' element offset and row
+ * stride, the routed indices' and routing weights' element offsets, the token count, the expert
+ * count, the active count, the fault word's and the mask's element offsets, the prefix counts' and
+ * item lists' element offsets, and the listed flag. `main` runs one invocation a token: the softmax
+ * over its logits, the `active` most probable experts in descending probability with the lower index
+ * first on a tie, and each selected probability divided by their sum, or `1 / active` where the sum
+ * is 0. `tally` runs one workgroup: it sets the fault word where a logit is non-finite or a routed
+ * index is at least the expert count, writes the mask's bit `e % 32` of word `e / 32` for each routed
+ * expert `e`, and, where the listed flag is 1, writes the `experts + 1` exclusive prefix counts and
+ * each expert's routed items in ascending order. `mixture` writes each token's sum over its routed
+ * items of the routing weight times the item's expert output row, and `factor` writes each source row
+ * times one scale; where its accumulate flag is 1, `mixture` adds into the destination instead.
+ *
  * @example
  * ```ts
  * PASS_SOURCES.recur.includes('fn main(') // true
  * ```
  */
 export const PASS_SOURCES: Readonly<
-	Record<Exclude<PassProgram, 'multiply' | 'embed' | 'transpose'>, string>
+	Record<Exclude<PassProgram, 'multiply' | 'embed' | 'transpose' | 'expert'>, string>
 > = Object.freeze({
 	normalize: /* wgsl */ `
 struct Shape {
@@ -3005,12 +3174,241 @@ fn update(
 	params[at] = params[at] * retain - (rate * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));
 }
 `,
+	route: /* wgsl */ `
+struct Shape {
+	logits: u32,
+	stride: u32,
+	routes: u32,
+	weights: u32,
+	count: u32,
+	experts: u32,
+	used: u32,
+	fault: u32,
+	mask: u32,
+	counts: u32,
+	lists: u32,
+	listed: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<u32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+
+var<workgroup> flags: array<u32, 64>;
+${PASS_FRAGMENTS.place}
+fn readLogit(row: u32, expert: u32) -> f32 {
+	return bitcast<f32>(state[row + expert]);
+}
+
+fn follows(probability: f32, expert: u32, bound: f32, last: u32) -> bool {
+	return probability < bound || (probability == bound && expert > last);
+}
+
+fn joinFlags(local: u32, value: u32) -> u32 {
+	flags[local] = value;
+	workgroupBarrier();
+	for (var span = 32u; span > 0u; span >>= 1u) {
+		if (local < span) {
+			flags[local] = flags[local] | flags[local + span];
+		}
+		workgroupBarrier();
+	}
+	let joined = flags[0];
+	workgroupBarrier();
+	return joined;
+}
+
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let token = readPlace(place, places) * 64u + local;
+	if (token >= shape.count) {
+		return;
+	}
+	let row = shape.logits + token * shape.stride;
+	var peak = -3.4028234663852886e38;
+	for (var expert = 0u; expert < shape.experts; expert += 1u) {
+		peak = max(peak, readLogit(row, expert));
+	}
+	var mass = 0.0;
+	for (var expert = 0u; expert < shape.experts; expert += 1u) {
+		mass = mass + exp(readLogit(row, expert) - peak);
+	}
+	let base = token * shape.used;
+	var bound = 3.4028234663852886e38;
+	var last = 0u;
+	var selected = 0.0;
+	for (var slot = 0u; slot < shape.used; slot += 1u) {
+		var best = shape.experts;
+		var top = 0.0;
+		for (var expert = 0u; expert < shape.experts; expert += 1u) {
+			let probability = exp(readLogit(row, expert) - peak) / mass;
+			if (follows(probability, expert, bound, last) && (best == shape.experts || probability > top)) {
+				best = expert;
+				top = probability;
+			}
+		}
+		if (best == shape.experts) {
+			best = slot;
+			top = 0.0;
+		}
+		state[shape.routes + base + slot] = best;
+		state[shape.weights + base + slot] = bitcast<u32>(top);
+		selected = selected + top;
+		bound = top;
+		last = best;
+	}
+	for (var slot = 0u; slot < shape.used; slot += 1u) {
+		let at = shape.weights + base + slot;
+		let weight = select(1.0 / f32(shape.used), bitcast<f32>(state[at]) / selected, selected > 0.0);
+		state[at] = bitcast<u32>(weight);
+	}
+}
+
+@compute @workgroup_size(64)
+fn tally(@builtin(local_invocation_index) local: u32) {
+	let items = shape.count * shape.used;
+	var fault = 0u;
+	for (var at = local; at < shape.count * shape.experts; at += 64u) {
+		let bits = state[shape.logits + (at / shape.experts) * shape.stride + at % shape.experts];
+		fault = fault | select(0u, 1u, (bits & 0x7f800000u) == 0x7f800000u);
+	}
+	for (var item = local; item < items; item += 64u) {
+		fault = fault | select(0u, 1u, state[shape.routes + item] >= shape.experts);
+	}
+	let faults = joinFlags(local, fault);
+	if (local == 0u) {
+		state[shape.fault] = state[shape.fault] | faults;
+	}
+	let words = (shape.experts + 31u) / 32u;
+	for (var word = local; word < words; word += 64u) {
+		var bits = 0u;
+		for (var item = 0u; item < items; item += 1u) {
+			let expert = state[shape.routes + item];
+			if (expert < shape.experts && expert / 32u == word) {
+				bits = bits | (1u << (expert % 32u));
+			}
+		}
+		state[shape.mask + word] = bits;
+	}
+	if (shape.listed == 1u) {
+		for (var expert = local; expert < shape.experts; expert += 64u) {
+			var size = 0u;
+			for (var item = 0u; item < items; item += 1u) {
+				size = size + select(0u, 1u, state[shape.routes + item] == expert);
+			}
+			state[shape.counts + expert + 1u] = size;
+		}
+		storageBarrier();
+		if (local == 0u) {
+			state[shape.counts] = 0u;
+			for (var expert = 0u; expert < shape.experts; expert += 1u) {
+				let at = shape.counts + expert + 1u;
+				state[at] = state[at] + state[at - 1u];
+			}
+		}
+		storageBarrier();
+		for (var expert = local; expert < shape.experts; expert += 64u) {
+			var at = state[shape.counts + expert];
+			for (var item = 0u; item < items; item += 1u) {
+				if (state[shape.routes + item] == expert) {
+					state[shape.lists + at] = item;
+					at = at + 1u;
+				}
+			}
+		}
+	}
+}
+`,
+	mixture: /* wgsl */ `
+struct Shape {
+	output: u32,
+	outputStride: u32,
+	weights: u32,
+	used: u32,
+	destination: u32,
+	destinationStride: u32,
+	count: u32,
+	width: u32,
+	accumulate: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.width;
+	if (token >= shape.count) {
+		return;
+	}
+	let lane = index % shape.width;
+	var total = 0.0;
+	for (var slot = 0u; slot < shape.used; slot += 1u) {
+		let item = token * shape.used + slot;
+		total = total + state[shape.weights + item] * state[shape.output + item * shape.outputStride + lane];
+	}
+	let address = shape.destination + token * shape.destinationStride + lane;
+	state[address] = select(total, state[address] + total, shape.accumulate == 1u);
+}
+`,
+	factor: /* wgsl */ `
+struct Shape {
+	source: u32,
+	sourceStride: u32,
+	destination: u32,
+	destinationStride: u32,
+	count: u32,
+	width: u32,
+	scale: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.width;
+	if (token >= shape.count) {
+		return;
+	}
+	let lane = index % shape.width;
+	let value = state[shape.source + token * shape.sourceStride + lane];
+	state[shape.destination + token * shape.destinationStride + lane] = value * bitcast<f32>(shape.scale);
+}
+`,
 })
 
 /**
  * Holds the WGSL backward and loss-strip shader sources used by `GraphicsBackward` and GPU `score`
  * across `llama` and `qwen35` (including Gated DeltaNet reverse-time recurrence and `z > 20`
  * piecewise softplus derivatives).
+ *
+ * @remarks
+ * `mixtureBwd` binds the state as 32-bit words, so its routed indices, prefix counts, and item lists
+ * read as integers and its floats through `bitcast<f32>`, and binds the gradient slab second. Its
+ * entries own every element they write, so none takes an atomic. `combine` runs one workgroup an
+ * item: it writes the item's output gradient row as its routing weight times its token's upstream
+ * row, and its routing weight gradient as the dot product of that upstream row with its expert output
+ * row. `router` runs one invocation a token: it zeroes the token's logit gradient row and writes each
+ * routed expert's entry as `w * (g - sum(w * g))` over the token's routing weights `w` and their
+ * gradients `g`. `gather` writes each token's row as the sum of its routed items' rows. `outer` runs
+ * one invocation an element of the stacked `[experts, rows, columns]` gradient: it sums, over the
+ * expert's routed items in the prefix counts and item lists, the item's source row element times its
+ * spread input row element, scaled by the scale, so an expert no item routed to sums to zero and
+ * writes zero where the accumulate flag is 0.
  *
  * @example
  * ```ts
@@ -3030,7 +3428,8 @@ export const BACKWARD_PASS_SOURCES: Readonly<
 		| 'deltaRecurBwd'
 		| 'deltaDecayBwd'
 		| 'scatterEmb'
-		| 'scaleCopy',
+		| 'scaleCopy'
+		| 'mixtureBwd',
 		string
 	>
 > = Object.freeze({
@@ -4838,6 +5237,135 @@ fn main(
 	let dst = shape.destination + tok * shape.destinationStride + lane;
 	let val = state[src] * bitcast<f32>(shape.scale);
 	state[dst] = select(val, state[dst] + val, shape.accumulate == 1u);
+}
+`,
+	mixtureBwd: /* wgsl */ `
+struct Shape {
+	source: u32,
+	sourceStride: u32,
+	output: u32,
+	outputStride: u32,
+	weights: u32,
+	gradients: u32,
+	routes: u32,
+	counts: u32,
+	lists: u32,
+	destination: u32,
+	destinationStride: u32,
+	count: u32,
+	used: u32,
+	experts: u32,
+	rows: u32,
+	columns: u32,
+	spread: u32,
+	scale: u32,
+	accumulate: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> state: array<u32>;
+@group(0) @binding(1) var<storage, read_write> grads: array<f32>;
+@group(1) @binding(0) var<uniform> shape: Shape;
+${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
+fn readFloat(address: u32) -> f32 {
+	return bitcast<f32>(state[address]);
+}
+
+@compute @workgroup_size(64)
+fn combine(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let item = readPlace(place, places);
+	let live = item < shape.count * shape.used;
+	let token = item / shape.used;
+	var share = 0.0;
+	if (live) {
+		let weight = readFloat(shape.weights + item);
+		for (var lane = local; lane < shape.columns; lane += 64u) {
+			let gradient = readFloat(shape.source + token * shape.sourceStride + lane);
+			share = share + gradient * readFloat(shape.output + item * shape.outputStride + lane);
+			state[shape.destination + item * shape.destinationStride + lane] = bitcast<u32>(weight * gradient);
+		}
+	}
+	let total = sumPartials(local, share);
+	if (live && local == 0u) {
+		state[shape.gradients + item] = bitcast<u32>(total);
+	}
+}
+
+@compute @workgroup_size(64)
+fn router(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let token = readPlace(place, places) * 64u + local;
+	if (token >= shape.count) {
+		return;
+	}
+	let row = shape.destination + token * shape.destinationStride;
+	for (var expert = 0u; expert < shape.experts; expert += 1u) {
+		state[row + expert] = 0u;
+	}
+	let base = token * shape.used;
+	var share = 0.0;
+	for (var slot = 0u; slot < shape.used; slot += 1u) {
+		share = share + readFloat(shape.weights + base + slot) * readFloat(shape.gradients + base + slot);
+	}
+	for (var slot = 0u; slot < shape.used; slot += 1u) {
+		let chosen = state[shape.routes + base + slot];
+		if (chosen < shape.experts) {
+			let weight = readFloat(shape.weights + base + slot);
+			state[row + chosen] = bitcast<u32>(weight * (readFloat(shape.gradients + base + slot) - share));
+		}
+	}
+}
+
+@compute @workgroup_size(64)
+fn gather(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let token = index / shape.columns;
+	if (token >= shape.count) {
+		return;
+	}
+	let lane = index % shape.columns;
+	var total = 0.0;
+	for (var slot = 0u; slot < shape.used; slot += 1u) {
+		total = total + readFloat(shape.source + (token * shape.used + slot) * shape.sourceStride + lane);
+	}
+	let address = shape.destination + token * shape.destinationStride + lane;
+	state[address] = bitcast<u32>(select(total, readFloat(address) + total, shape.accumulate == 1u));
+}
+
+@compute @workgroup_size(64)
+fn outer(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let index = readPlace(place, places) * 64u + local;
+	let size = shape.rows * shape.columns;
+	let chosen = index / size;
+	if (chosen >= shape.experts) {
+		return;
+	}
+	let row = (index % size) / shape.columns;
+	let column = index % shape.columns;
+	var total = 0.0;
+	let last = state[shape.counts + chosen + 1u];
+	for (var at = state[shape.counts + chosen]; at < last; at += 1u) {
+		let item = state[shape.lists + at];
+		let left = readFloat(shape.source + item * shape.sourceStride + row);
+		total = total + left * readFloat(shape.output + (item / shape.spread) * shape.outputStride + column);
+	}
+	let address = shape.destination + index;
+	let value = total * bitcast<f32>(shape.scale);
+	grads[address] = select(value, grads[address] + value, shape.accumulate == 1u);
 }
 `,
 } as const)
@@ -7862,6 +8390,21 @@ export const SECTION_TARGETS = Object.freeze([
 	'token_embd',
 	'output_norm',
 	'output',
+] as const)
+
+/**
+ * Lists the GGUF target stems whose tensors stack one `[rows, columns]` matrix per expert, stored
+ * `[columns, rows, experts]` on disk and `[experts, rows, columns]` at run time.
+ *
+ * @example
+ * ```ts
+ * STACKED_TARGETS.includes('ffn_up_exps') // true
+ * ```
+ */
+export const STACKED_TARGETS = Object.freeze([
+	'ffn_gate_exps',
+	'ffn_up_exps',
+	'ffn_down_exps',
 ] as const)
 
 /**

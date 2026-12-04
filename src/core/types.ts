@@ -25,6 +25,7 @@ import type {
 	SAFETENSORS_FORMATS,
 	SECTION_FORMATS,
 	SECTION_TARGETS,
+	STACKED_TARGETS,
 } from './constants.js'
 
 /**
@@ -932,10 +933,39 @@ export interface ExpertScratchLayout {
 	readonly routes: number
 	/** Holds the element offset of the `limit * max(experts, active)` router score scratch. */
 	readonly scores: number
+	/** Holds the element offset of the `limit * active` renormalized top-k routing weights, apart from `scores`. */
+	readonly weights: number
 	/** Holds the element offset of the `limit * active * 2 * width` per-item gate/up/quantized scratch. */
 	readonly scratch: number
 	/** Holds the element offset of the `limit * active * dimension` per-item expert output scratch. */
 	readonly output: number
+	/** Holds the element offset of the `1 + 2 * layers * ceil(experts / 32)` word expert ledger. */
+	readonly ledger: number
+}
+
+/**
+ * Reports what a graphics forward's expert ledger recorded: whether a route faulted, and which
+ * experts each mixture-of-experts layer predicted and routed.
+ *
+ * @remarks
+ * The ledger is a run of 32-bit words at `ExpertScratchLayout.ledger`. Word 0 is the fault word,
+ * nonzero after a route read a non-finite router logit or an expert index of at least `experts`.
+ * Each layer `l` then holds two masks of `ceil(experts / 32)` words, the predicted mask at word
+ * `1 + 2 * l * words` and the routed mask after it, where bit `e % 32` of mask word `e / 32` marks
+ * expert `e`. `predicted` and `routed` list each layer's marked experts in ascending order.
+ *
+ * @example
+ * ```ts
+ * const ledger: ExpertLedger = { fault: false, predicted: [[0, 3]], routed: [[0, 5]] }
+ * ```
+ */
+export interface ExpertLedger {
+	/** If `true`, a route read a non-finite router logit or an out-of-range expert index; if `false`, none did. */
+	readonly fault: boolean
+	/** Holds each layer's predicted experts, ascending. */
+	readonly predicted: ReadonlyArray<readonly number[]>
+	/** Holds each layer's routed experts, ascending. */
+	readonly routed: ReadonlyArray<readonly number[]>
 }
 
 /**
@@ -3633,6 +3663,8 @@ export interface ForwardOptions {
 	readonly adapter?: AdapterInterface
 	/** Holds the initial full-rank section patch bound to the forward, if any. */
 	readonly patch?: SectionInterface
+	/** Holds the optional expert pager used for 1-layer speculative lookahead staging on MoE bases. */
+	readonly pager?: ExpertPagerInterface
 }
 
 /**
@@ -3663,8 +3695,6 @@ export interface KernelForwardOptions extends ForwardOptions {
 	readonly executor: ExecutorInterface
 	/** Holds the most rows one pass through the blocks runs, which turns chunked prefill on. */
 	readonly chunk?: number
-	/** Holds the optional expert pager used for 1-layer speculative lookahead staging on MoE bases. */
-	readonly pager?: ExpertPagerInterface
 }
 
 /**
@@ -3732,6 +3762,10 @@ export type InferMetricName = (typeof INFER_METRICS)[number]
  * SwiGLU gate, `convolve` a delta block's convolution, `unit` the unit-length query and key heads,
  * `decay` an alpha replaced by its decay, `recur` the gated delta rule, `pool` the mean of the
  * final-normalized rows, and `lora` a low-rank adapter projection and in-place accumulation.
+ * `route` the router softmax, top-k selection, and ledger tally of a mixture-of-experts block,
+ * `expert` one routed expert's multiply per routed item in its weight's format, `mixture` the
+ * weighted sum of each token's routed expert outputs, and `factor` a row scale by one
+ * `ArchitectureScales` multiplier.
  *
  * @example
  * ```ts
@@ -5053,6 +5087,17 @@ export type AdapterSlot = (typeof ADAPTER_SLOTS)[number]
  * ```
  */
 export type AdapterTarget = (typeof ADAPTER_TARGETS)[number]
+
+/**
+ * Names a GGUF target stem whose tensor stacks one `[rows, columns]` matrix per expert, one of the
+ * `STACKED_TARGETS` members.
+ *
+ * @example
+ * ```ts
+ * const target: StackedTarget = 'ffn_down_exps'
+ * ```
+ */
+export type StackedTarget = (typeof STACKED_TARGETS)[number]
 
 /**
  * Carries one low-rank LoRA matrix pair bound to one decoder block projection.
@@ -6854,6 +6899,8 @@ export interface GraphicsTrainSlot {
 	readonly length: number
 	/** Holds whether this slot stays anchored across LISA rotations. */
 	readonly anchor: boolean
+	/** Holds the stacked expert count of an `[experts, rows, columns]` slot; absent for a 1D or 2D slot. */
+	readonly experts?: number
 }
 
 /**
@@ -6883,6 +6930,8 @@ export interface GraphicsAdapterSlot {
 	readonly down: GraphicsTrainSlot
 	/** Holds the `lora_b` up-projection slot. */
 	readonly up: GraphicsTrainSlot
+	/** Holds the stacked expert count of a `StackedTarget` pair; absent for a 2D pair. */
+	readonly experts?: number
 }
 
 /**
@@ -6906,6 +6955,8 @@ export interface GraphicsOverlaySlot {
 	readonly columns: number
 	/** Holds the element offset in the GPU overlay buffer. */
 	readonly offset: number
+	/** Holds the stacked expert count of an `[experts, rows, columns]` overlay; absent for a 1D or 2D overlay. */
+	readonly experts?: number
 }
 
 /**
@@ -7137,6 +7188,38 @@ export interface GraphicsWorkLayout {
 		readonly backward: number
 		/** Holds the temporary LoRA projection offset. */
 		readonly scratch: number
+	}
+	/** Holds mixture-of-experts routing, per-item scratch, and gradient offsets; absent for a dense base. */
+	readonly experts?: {
+		/** Holds the segment's `sequence * active` routed expert indices offset. */
+		readonly routes: number
+		/** Holds the segment's `sequence * active` renormalized routing weights offset. */
+		readonly weights: number
+		/** Holds the `sequence * active` routed item indices offset, grouped by expert in `counts` order. */
+		readonly lists: number
+		/** Holds the `experts + 1` exclusive prefix offsets of each expert's run in `lists`. */
+		readonly counts: number
+		/** Holds the segment's `sequence * experts` router logits offset. */
+		readonly scores: number
+		/** Holds the per-item `2 * width` gate and up rows offset. */
+		readonly gated: number
+		/** Holds the per-item `width` SwiGLU product rows offset. */
+		readonly product: number
+		/** Holds the per-item `dimension` expert output rows offset. */
+		readonly output: number
+		/** Holds gradient offsets matching each per-item buffer. */
+		readonly gradients: {
+			/** Holds the routing weight gradients offset. */
+			readonly weights: number
+			/** Holds the per-item expert output gradients offset. */
+			readonly output: number
+			/** Holds the per-item SwiGLU product gradients offset. */
+			readonly product: number
+			/** Holds the per-item gate and up gradients offset. */
+			readonly gated: number
+			/** Holds the router logit gradients offset. */
+			readonly scores: number
+		}
 	}
 }
 

@@ -63,6 +63,7 @@ import type {
 	ExecutorInterface,
 	ExpertCommand,
 	ExpertFeedLayout,
+	ExpertLedger,
 	GraphicsDeviceOptions,
 	ExpertLookaheadResult,
 	ExpertRoute,
@@ -297,6 +298,7 @@ import {
 	MULTIPLY_PARTS,
 	MULTIPLY_SOURCES,
 	EMBED_SOURCES,
+	EXPERT_SOURCES,
 	PASS_DECODE,
 	PASS_FRAGMENTS,
 	PASS_GEMM_MIN,
@@ -312,6 +314,7 @@ import {
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
 	SECTION_KEYS,
+	STACKED_TARGETS,
 	SECTION_TARGETS,
 	SECTION_TARGET_SUFFIXES,
 	SECTION_TENSOR_PATTERN,
@@ -366,6 +369,7 @@ import {
 	isSectionTarget,
 	isSeed,
 	isShiftOptions,
+	isStackedTarget,
 	isStop,
 	isTemperature,
 	isThinkingReplay,
@@ -15673,21 +15677,8 @@ export function computeMemoryLayout(
 	const logits = product + limit * width
 	const gates = logits + vocabulary
 	const baseEnd = gates + (ARCHITECTURE_FAMILIES[family].gated ? limit * queries * head : 0)
-	const descriptor = alignOffset(baseEnd, MEMORY_ALIGNMENT)
-	const routes = alignOffset(descriptor + EXPERT_DESCRIPTOR_SLOTS.length, MEMORY_ALIGNMENT)
-	const scores = alignOffset(routes + limit * (moe?.active ?? 0), MEMORY_ALIGNMENT)
-	const scratch = alignOffset(
-		scores + limit * Math.max(moe?.experts ?? 0, moe?.active ?? 0),
-		MEMORY_ALIGNMENT,
-	)
-	const output = alignOffset(scratch + limit * (moe?.active ?? 0) * 2 * width, MEMORY_ALIGNMENT)
-	const experts: ExpertScratchLayout | undefined =
-		moe === undefined ? undefined : { descriptor, routes, scores, scratch, output }
-	const end =
-		experts === undefined || moe === undefined
-			? baseEnd
-			: experts.output + limit * moe.active * dimension
-	const quantized = alignOffset(activations + end, MEMORY_ALIGNMENT)
+	const scratch = moe === undefined ? undefined : computeExpertScratch(architecture, limit, baseEnd)
+	const quantized = alignOffset(activations + (scratch?.[1] ?? baseEnd), MEMORY_ALIGNMENT)
 	const widest = Math.max(dimension, queries * head, width)
 	return {
 		cache: offset + computeCacheOffset(architecture),
@@ -15706,7 +15697,7 @@ export function computeMemoryLayout(
 		product,
 		logits,
 		gates,
-		...(experts === undefined ? {} : { experts }),
+		...(scratch === undefined ? {} : { experts: scratch[0] }),
 		quantized: 4 * quantized,
 		weights: 4 * alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT),
 	}
@@ -15744,29 +15735,110 @@ export function computeMemoryLength(architecture: Architecture, limit: number): 
 	const moeEnd =
 		moe === undefined
 			? baseEnd
-			: alignOffset(
-					alignOffset(
-						alignOffset(
-							alignOffset(
-								alignOffset(baseEnd, MEMORY_ALIGNMENT) + EXPERT_DESCRIPTOR_SLOTS.length,
-								MEMORY_ALIGNMENT,
-							) +
-								limit * moe.active,
-							MEMORY_ALIGNMENT,
-						) +
-							limit * Math.max(moe.experts, moe.active),
-						MEMORY_ALIGNMENT,
-					) +
-						limit * moe.active * 2 * width,
-					MEMORY_ALIGNMENT,
-				) +
-				limit * moe.active * dimension
+			: (computeExpertScratch(architecture, limit, baseEnd)?.[1] ?? baseEnd)
 	const quantized = alignOffset(
 		computeActivationOffset(architecture, limit) + moeEnd,
 		MEMORY_ALIGNMENT,
 	)
 	const widest = Math.max(dimension, attended, width)
 	return alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT)
+}
+
+/**
+ * Computes where a mixture-of-experts architecture's expert scratch sits after the dense
+ * activations, and the element after it, both counted from `MemoryLayout.activations`.
+ *
+ * @remarks
+ * The regions follow `start` in this memory order, each on a `MEMORY_ALIGNMENT` boundary: the
+ * descriptor, the `limit * active` routes, the `limit * max(experts, active)` scores, the `limit *
+ * active * 2 * width` scratch, the `limit * active * dimension` outputs, the `limit * active`
+ * routing weights, and the `computeLedgerLength` ledger words. `weights` follows `output` in
+ * memory, though `ExpertScratchLayout` declares it before `scratch`. `computeMemoryLayout` and `computeMemoryLength` both place the scratch here, so the two
+ * agree on every mixture-of-experts shape. Returns undefined where the architecture declares no
+ * `moe`.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most state tokens one forward admits
+ * @param start - The element offset after the dense activations
+ * @returns The scratch layout and the element after its ledger, or undefined for a dense decoder
+ *
+ * @example
+ * ```ts
+ * computeExpertScratch(architecture, 32, 4096)?.[0].routes // 4128, for a granitemoe shape
+ * ```
+ */
+export function computeExpertScratch(
+	architecture: Architecture,
+	limit: number,
+	start: number,
+): readonly [layout: ExpertScratchLayout, end: number] | undefined {
+	const { moe, dimension, width } = architecture
+	if (moe === undefined) return undefined
+	const descriptor = alignOffset(start, MEMORY_ALIGNMENT)
+	const routes = alignOffset(descriptor + EXPERT_DESCRIPTOR_SLOTS.length, MEMORY_ALIGNMENT)
+	const scores = alignOffset(routes + limit * moe.active, MEMORY_ALIGNMENT)
+	const scratch = alignOffset(scores + limit * Math.max(moe.experts, moe.active), MEMORY_ALIGNMENT)
+	const output = alignOffset(scratch + limit * moe.active * 2 * width, MEMORY_ALIGNMENT)
+	const weights = alignOffset(output + limit * moe.active * dimension, MEMORY_ALIGNMENT)
+	const ledger = alignOffset(weights + limit * moe.active, MEMORY_ALIGNMENT)
+	return [
+		{ descriptor, routes, scores, weights, scratch, output, ledger },
+		ledger + computeLedgerLength(architecture),
+	]
+}
+
+/**
+ * Computes the number of 32-bit words a graphics forward's expert ledger holds: the fault word,
+ * then a predicted mask and a routed mask of `ceil(experts / 32)` words for each layer.
+ *
+ * @param architecture - The decoder's shape
+ * @returns The word count, or 0 where the architecture declares no `moe`
+ *
+ * @example
+ * ```ts
+ * computeLedgerLength({ ...architecture, layers: 24, moe: { experts: 40, active: 8 } }) // 97
+ * ```
+ */
+export function computeLedgerLength(architecture: Architecture): number {
+	const { moe, layers } = architecture
+	return moe === undefined ? 0 : 1 + 2 * layers * Math.ceil(moe.experts / 32)
+}
+
+/**
+ * Reads an expert ledger's words into the fault flag and each layer's predicted and routed experts.
+ *
+ * @remarks
+ * `words` holds the ledger as `ExpertLedger` lays it out, from its fault word. A mask bit at or past
+ * `experts` reads as no expert, and a ledger shorter than `computeLedgerLength` reads its missing
+ * words as zeros. A dense architecture reads as no fault and no layer.
+ *
+ * @param words - The ledger's 32-bit words
+ * @param architecture - The decoder's shape
+ * @returns The ledger
+ *
+ * @example
+ * ```ts
+ * readExpertLedger(Uint32Array.of(0, 0b1001, 0b0110), { ...architecture, layers: 1, moe: { experts: 4, active: 2 } })
+ * // { fault: false, predicted: [[0, 3]], routed: [[1, 2]] }
+ * ```
+ */
+export function readExpertLedger(words: Uint32Array, architecture: Architecture): ExpertLedger {
+	const { moe, layers } = architecture
+	if (moe === undefined) return Object.freeze({ fault: false, predicted: [], routed: [] })
+	const span = Math.ceil(moe.experts / 32)
+	const masks = Array.from({ length: 2 * layers }, (_, mask) =>
+		Object.freeze(
+			Array.from({ length: moe.experts }, (__, expert) => expert).filter(
+				(expert) =>
+					(((words[1 + mask * span + Math.floor(expert / 32)] ?? 0) >>> (expert % 32)) & 1) === 1,
+			),
+		),
+	)
+	return Object.freeze({
+		fault: (words[0] ?? 0) !== 0,
+		predicted: Object.freeze(masks.filter((_, mask) => mask % 2 === 0)),
+		routed: Object.freeze(masks.filter((_, mask) => mask % 2 === 1)),
+	})
 }
 
 /**
@@ -22601,16 +22673,17 @@ export function buildCopyPass(
  * @remarks
  * Query head `h` of token `t` sits at `query.offset + t * query.stride + h * query.pitch` and attends
  * key-value group `floor(h / ratio)` at cache rows 0 to `past + t`, the rows `span` apart from
- * `keys` and `values`. Its scores take the scale `1 / √width` rounded to single precision, its
- * weights `exp(score - peak)`, and its output, at `destination.offset + t * destination.stride + h *
- * width`, the weighted mean of the values. Offsets count the state's elements. Thrown with the
- * `ARGUMENT` code when `width` passes 512, the most lanes the program's workgroup holds.
+ * `keys` and `values`. Its scores take `scale` rounded to single precision, `1 / √width` by default
+ * and an `ArchitectureScales` attention multiplier where the base declares one, its weights
+ * `exp(score - peak)`, and its output, at `destination.offset + t * destination.stride + h * width`,
+ * the weighted mean of the values. Offsets count the state's elements. Thrown with the `ARGUMENT`
+ * code when `width` passes 512, the most lanes the program's workgroup holds.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param options - Where the queries, keys, values, and outputs sit, the cache row width as `span`,
- * the past, the token count, the query heads, the query heads per group as `ratio`, and the head
- * width
+ * the past, the token count, the query heads, the query heads per group as `ratio`, the head width,
+ * and the optional score scale
  * @returns The pass
  *
  * @example
@@ -22632,9 +22705,22 @@ export function buildAttendPass(
 		readonly heads: number
 		readonly ratio: number
 		readonly width: number
+		readonly scale?: number
 	},
 ): PassDispatch {
-	const { query, keys, values, span, destination, past, count, heads, ratio, width } = options
+	const {
+		query,
+		keys,
+		values,
+		span,
+		destination,
+		past,
+		count,
+		heads,
+		ratio,
+		width,
+		scale = 1 / Math.sqrt(width),
+	} = options
 	if (width > 8 * PASS_WORKGROUP) {
 		throw new InferError(
 			`An attention pass holds heads of at most ${8 * PASS_WORKGROUP} lanes; it was asked for ${width}.`,
@@ -22659,7 +22745,7 @@ export function buildAttendPass(
 			heads,
 			ratio,
 			width,
-			readFloatBits(1 / Math.sqrt(width)),
+			readFloatBits(scale),
 		],
 	}
 }
@@ -22756,6 +22842,301 @@ export function buildGatePass(
 		bindings: [state],
 		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
 		parameters: [source, destination, width, count],
+	}
+}
+
+/**
+ * Builds the `factor` pass that writes `count` rows of `width` elements, each multiplied by one
+ * scale, as a forward applies an `ArchitectureScales` multiplier.
+ *
+ * @remarks
+ * Row `t` reads from `source.offset + t * source.stride` and writes to `destination.offset + t *
+ * destination.stride`, which can be the row it read. Each product rounds to single precision once.
+ * Offsets count the elements of the binding at slot 0.
+ *
+ * @param limits - The device's limits
+ * @param state - The binding the rows sit in
+ * @param options - Where the rows are read and written, the row count, the row width, and the scale
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildFactorPass(limits, state, { source: { offset: residual, stride: 1024 }, destination: { offset: residual, stride: 1024 }, count: 4, width: 1024, scale: 12 }).program // 'factor'
+ * ```
+ */
+export function buildFactorPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly source: { readonly offset: number; readonly stride: number }
+		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly count: number
+		readonly width: number
+		readonly scale: number
+	},
+): PassDispatch {
+	const { source, destination, count, width, scale } = options
+	return {
+		program: 'factor',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+		parameters: [
+			source.offset,
+			source.stride,
+			destination.offset,
+			destination.stride,
+			count,
+			width,
+			readFloatBits(scale),
+		],
+	}
+}
+
+/**
+ * Builds the residual sum of a block's branch: the branch rows multiplied in place by the
+ * `ArchitectureScales` residual multiplier where it is not 1, then added into the residual rows.
+ *
+ * @remarks
+ * A scale of 1 emits the `add` pass alone, so a base that declares no scales runs the passes it
+ * ran before the multiplier existed. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param scale - The residual multiplier
+ * @param options - The residual rows' offset as `base`, the branch rows' offset as `source`, the
+ * token count, and the row width
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildResidualPasses(limits, state, 0.22, { base: residual, source: normed, count: 1, width: 1024 }).map((pass) => pass.program) // ['factor', 'add']
+ * ```
+ */
+export function buildResidualPasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	scale: number,
+	options: {
+		readonly base: number
+		readonly source: number
+		readonly count: number
+		readonly width: number
+	},
+): readonly PassDispatch[] {
+	const { base, source, count, width } = options
+	return [
+		...(scale === 1
+			? []
+			: [
+					buildFactorPass(limits, state, {
+						source: { offset: source, stride: width },
+						destination: { offset: source, stride: width },
+						count,
+						width,
+						scale,
+					}),
+				]),
+		buildAddPass(limits, state, { base, source, length: count * width }),
+	]
+}
+
+/**
+ * Builds the `mixture` pass that writes each token's sum over its routed items of the item's
+ * routing weight times the item's expert output row.
+ *
+ * @remarks
+ * Token `t` owns items `t * active` to `t * active + active - 1`; item `i` reads its weight at
+ * `weights + i` and its output row at `output.offset + i * output.stride`. The token's row is
+ * written at `destination.offset + t * destination.stride`, or added there where `accumulate` is
+ * `true`. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The item output rows, the routing weights' offset, the active experts, the token
+ * rows, the token count, the row width, and whether the pass adds into the destination
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildMixturePass(limits, state, { output: { offset: outputs, stride: 1024 }, weights, active: 8, destination: { offset: normed, stride: 1024 }, count: 1, width: 1024, accumulate: false }).program // 'mixture'
+ * ```
+ */
+export function buildMixturePass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly output: { readonly offset: number; readonly stride: number }
+		readonly weights: number
+		readonly active: number
+		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly count: number
+		readonly width: number
+		readonly accumulate: boolean
+	},
+): PassDispatch {
+	const { output, weights, active, destination, count, width, accumulate } = options
+	return {
+		program: 'mixture',
+		bindings: [state],
+		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
+		parameters: [
+			output.offset,
+			output.stride,
+			weights,
+			active,
+			destination.offset,
+			destination.stride,
+			count,
+			width,
+			accumulate ? 1 : 0,
+		],
+	}
+}
+
+/**
+ * Builds the two `route` passes of a mixture-of-experts block: `main`, which writes each token's
+ * top `active` experts and renormalized routing weights, then `tally`, which records the route in
+ * the ledger.
+ *
+ * @remarks
+ * `main` reads token `t`'s `experts` router logits from `logits.offset + t * logits.stride` and
+ * writes its routes and weights from `routes + t * active` and `weights + t * active`, in descending
+ * probability with the lower index first on a tie, as `computeExpertRoute` orders them. `tally`
+ * sets the word at `fault` where a logit is non-finite or a route is at least `experts`, writes the
+ * routed mask from `mask`, and, where `lists` is given, writes the `experts + 1` exclusive prefix
+ * counts from `lists.counts` and each expert's routed items in ascending order from `lists.items`.
+ * Both bind the state as 32-bit words. Offsets count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param options - The router logits, the routes' and weights' offsets, the token count, the expert
+ * and active counts, the fault word's and the mask's offsets, and the optional prefix counts and
+ * item lists
+ * @returns The `main` and `tally` passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildRoutePasses(limits, state, { logits: { offset: scores, stride: 32 }, routes, weights, count: 1, experts: 32, active: 8, fault: ledger, mask: ledger + 2 }).length // 2
+ * ```
+ */
+export function buildRoutePasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	options: {
+		readonly logits: { readonly offset: number; readonly stride: number }
+		readonly routes: number
+		readonly weights: number
+		readonly count: number
+		readonly experts: number
+		readonly active: number
+		readonly fault: number
+		readonly mask: number
+		readonly lists?: { readonly counts: number; readonly items: number }
+	},
+): readonly PassDispatch[] {
+	const { logits, routes, weights, count, experts, active, fault, mask, lists } = options
+	const parameters = [
+		logits.offset,
+		logits.stride,
+		routes,
+		weights,
+		count,
+		experts,
+		active,
+		fault,
+		mask,
+		lists?.counts ?? 0,
+		lists?.items ?? 0,
+		lists === undefined ? 0 : 1,
+	]
+	return [
+		{
+			program: 'route',
+			bindings: [state],
+			groups: computePassGroups(Math.ceil(count / PASS_WORKGROUP), limits),
+			parameters: [...parameters, 0],
+		},
+		{ program: 'route', bindings: [state], groups: [1, 1, 1], parameters: [...parameters, 1] },
+	]
+}
+
+/**
+ * Builds the `expert` pass that multiplies each routed item by its own expert's matrix of a stacked
+ * `[experts, rows, columns]` tensor, or by that matrix's transpose.
+ *
+ * @remarks
+ * Item `i` reads its expert index at `routes + i` and its source row at `source.offset + floor(i /
+ * source.spread) * source.stride`, so `spread` items share one source row, and writes its row at
+ * `destination.offset + i * destination.stride`, or adds into it where `accumulate` is `true`. The
+ * forward entry writes `stack.rows` elements, each a weight row's dot product with the source row;
+ * where `transpose` is `true` the gradient entry writes `columns` elements, each the source row's
+ * dot product with a weight column. An item whose route is at least `stack.experts` writes zero.
+ * `stack.offset` counts bytes in the device buffer `buffer`, and the whole stack binds as one
+ * window; a `Q8_0` stack reads each expert's slice as `repackQ8_0Run` repacks it, codes then
+ * scales, `stack.stride` bytes apart. Every other offset counts the state's elements. Thrown with
+ * the `DEVICE` code when the stack passes the device's `binding` limit.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param stack - The stacked matrices, their offset counted in their device buffer
+ * @param options - The matrix columns, the item count, the routes' offset, the source rows and
+ * their spread, the destination rows, whether the pass adds, whether it multiplies by the
+ * transpose, and the device buffer (default: 1)
+ * @returns The pass
+ *
+ * @example
+ * ```ts
+ * buildExpertPass(limits, state, stack, { columns: 1024, count: 8, routes, source: { offset: normed, stride: 1024, spread: 8 }, destination: { offset: scratch, stride: 1024 }, accumulate: false, transpose: false }).program // 'expert'
+ * ```
+ */
+export function buildExpertPass(
+	limits: DeviceLimits,
+	state: PassBinding,
+	stack: StackedMatrixLayout,
+	options: {
+		readonly columns: number
+		readonly count: number
+		readonly routes: number
+		readonly source: { readonly offset: number; readonly stride: number; readonly spread: number }
+		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly accumulate: boolean
+		readonly transpose: boolean
+		readonly buffer?: number
+	},
+): PassDispatch {
+	const { columns, count, routes, source, destination, accumulate, transpose, buffer = 1 } = options
+	const packed = stack.format === 'Q8_0'
+	const [binding, offset] = buildPassBinding(
+		buffer,
+		stack.offset,
+		stack.offset + stack.experts * stack.stride,
+		limits,
+	)
+	return {
+		program: 'expert',
+		format: stack.format,
+		bindings: packed ? [state, binding, binding] : [state, binding],
+		groups: transpose
+			? computePassGroups(Math.ceil((count * columns) / PASS_WORKGROUP), limits)
+			: computePassGroups(count * Math.ceil(stack.rows / PASS_DECODE), limits),
+		parameters: [
+			offset,
+			packed ? offset + stack.rows * columns : 0,
+			stack.stride,
+			packed ? stack.stride : 0,
+			stack.experts,
+			stack.rows,
+			columns,
+			routes,
+			source.offset,
+			source.stride,
+			source.spread,
+			destination.offset,
+			destination.stride,
+			count,
+			accumulate ? 1 : 0,
+			transpose ? 1 : 0,
+		],
 	}
 }
 
@@ -23055,6 +23436,8 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
  * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block.
  *
  * @remarks
+ * A stacked `Q8_0` expert tensor repacks expert by expert, each `stride`-byte slice on its own, so
+ * every expert's codes open its slice and its half scales follow its codes.
  * Every weight keeps its byte offset from the memory's `weights` byte, so a `WeightLayout` offset
  * less that byte counts the buffer's bytes. The table, `computeRotaryImage`'s values, starts at
  * `computePassTable`. The plan's state buffer starts as zeros, and the forward writes its token ids.
@@ -23089,12 +23472,28 @@ export function buildPassWeights(
 			[block.down, width],
 		]),
 	]
+	const slices = weights.blocks.flatMap(
+		(block): ReadonlyArray<readonly [offset: number, size: number]> =>
+			block.experts === undefined
+				? []
+				: [block.experts.gate, block.experts.up, block.experts.down]
+						.filter((stack) => stack.format === 'Q8_0')
+						.flatMap((stack) =>
+							Array.from({ length: stack.experts }, (_, expert): readonly [number, number] => [
+								stack.offset + expert * stack.stride,
+								stack.stride,
+							]),
+						),
+	)
 	const bytes = new Uint8Array(table + image.byteLength)
 	bytes.set(memory.subarray(base, weights.length))
 	for (const [run, columns] of runs) {
 		if (run.format !== 'Q8_0') continue
 		const size = (run.rows * columns * GGUF_BLOCKS.Q8_0.bytes) / GGUF_BLOCKS.Q8_0.elements
 		bytes.set(repackQ8_0Run(memory.subarray(run.offset, run.offset + size)), run.offset - base)
+	}
+	for (const [offset, size] of slices) {
+		bytes.set(repackQ8_0Run(memory.subarray(offset, offset + size)), offset - base)
 	}
 	bytes.set(new Uint8Array(image.buffer), table)
 	return bytes
@@ -23719,12 +24118,15 @@ export function compilePassShader(
  * A `multiply` pass runs its format's `MULTIPLY_SOURCES` entry, `decode` below `PASS_GEMM_MIN`
  * activation rows and `tile32` from there; a `transpose` pass runs its format's `TRANSPOSE_SOURCES`
  * entry (`decode` below `PASS_GEMM_MIN` and `tile32` from there); an `embed` pass runs its format's
- * `EMBED_SOURCES` entry; a `lora` pass runs `PASS_SOURCES.lora` with entry `project` when its first
- * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`/`argmax2`/`topk1`/`topk2`
- * by mode; an `adamw` pass runs `norm`/`reduce`/`update` by mode; a `rotate` pass runs `main`,
- * `inverse`, or `shift` by its optional tenth parameter; every other pass runs its program's
- * `PASS_SOURCES` entry with entry `main`. Thrown with the `ARGUMENT` code when a `multiply`,
- * `transpose`, or `embed` pass names no format.
+ * `EMBED_SOURCES` entry; an `expert` pass runs its format's `EXPERT_SOURCES` entry, `main` when its
+ * optional sixteenth parameter is 0 and `gradient` otherwise; a `route` pass runs
+ * `PASS_SOURCES.route`, `main` when its optional thirteenth parameter is 0 and `tally` otherwise; a
+ * `lora` pass runs `PASS_SOURCES.lora` with entry `project` when its first parameter is 0 and
+ * `accumulate` otherwise; a `select` pass runs `argmax1`/`argmax2`/`topk1`/`topk2` by mode; an
+ * `adamw` pass runs `norm`/`reduce`/`update` by mode; a `rotate` pass runs `main`, `inverse`, or
+ * `shift` by its optional tenth parameter; every other pass, `mixture` and `factor` included, runs
+ * its program's `PASS_SOURCES` entry with entry `main`. Thrown with the `ARGUMENT` code when a
+ * `multiply`, `transpose`, `embed`, or `expert` pass names no format.
  *
  * @param dispatch - The pass
  * @param features - Optional WebGPU shader feature flags (`subgroups`, `f16`)
@@ -23757,6 +24159,20 @@ export function resolvePassShader(
 			return [compilePassShader(TRANSPOSE_SOURCES[format], entry, features), entry]
 		}
 		return [EMBED_SOURCES[format], 'main']
+	}
+	if (program === 'expert') {
+		if (format === undefined) {
+			throw new InferError('An expert pass names no weight format.', {
+				code: 'ARGUMENT',
+				context: { program },
+			})
+		}
+		const entry = (parameters[15] ?? 0) === 0 ? 'main' : 'gradient'
+		return [compilePassShader(EXPERT_SOURCES[format], entry, features), entry]
+	}
+	if (program === 'route') {
+		const entry = (parameters[12] ?? 0) === 0 ? 'main' : 'tally'
+		return [PASS_SOURCES.route, entry]
 	}
 	if (program === 'lora') {
 		const entry = (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate'
@@ -24004,6 +24420,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			heads: queries,
 			ratio: queries / groups,
 			width: head,
+			...(architecture.scales === undefined ? {} : { scale: architecture.scales.attention }),
 		}),
 		...(gated
 			? [buildScalePass(limits, state, { base: attended, factors: gates, length: count * width })]
@@ -24031,7 +24448,12 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			[['attn_output', attended, normedRows, dimension]],
 			count,
 		),
-		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
+		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
+			base: residual,
+			source: normedRows,
+			count,
+			width: dimension,
+		}),
 	]
 }
 
@@ -24289,7 +24711,12 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			[['ssm_out', product, normedRows, dimension]],
 			count,
 		),
-		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
+		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
+			base: residual,
+			source: normedRows,
+			count,
+			width: dimension,
+		}),
 	]
 }
 
@@ -24297,6 +24724,13 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
  * Builds the passes of one block's feed-forward half, as a forward runs it: the feed-forward
  * normalization, the fused gate and up projection, the SwiGLU gate, the down projection, and the
  * residual sum.
+ *
+ * @remarks
+ * A block whose weights hold `experts` runs `buildExpertFeedPasses` instead. Where the next block
+ * inside `input.depth` holds `experts`, the passes open with that block's lookahead route, as a CPU
+ * forward predicts its experts from the residual rows the mixer left: the next block's feed-forward
+ * normalization and `buildRouterPasses` into its predicted mask. A base with no mixture-of-experts
+ * block runs no lookahead.
  *
  * @param input - The plan's input
  * @param layer - The block
@@ -24308,7 +24742,7 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
  * ```
  */
 export function buildFeedPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
-	const { architecture, weights, limit, limits, count } = input
+	const { architecture, weights, limit, limits, count, depth } = input
 	const { dimension, width, epsilon } = architecture
 	const layout = computeMemoryLayout(architecture, limit)
 	const block = weights.blocks[layer]
@@ -24333,6 +24767,31 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
 	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const next = weights.blocks[layer + 1]
+	const nextNormPatch = sectionLayout?.entries.get(`${layer + 1}:ffn_norm`)
+	const predicted =
+		layout.experts === undefined
+			? 0
+			: layout.activations +
+				layout.experts.ledger +
+				1 +
+				2 * (layer + 1) * Math.ceil((architecture.moe?.experts ?? 0) / 32)
+	const lookahead =
+		next?.experts === undefined || layer + 1 >= depth
+			? []
+			: [
+					buildNormalizePass(limits, state, nextNormPatch?.offset ?? next.feedforward - base, {
+						width: dimension,
+						epsilon,
+						count,
+						heads: 1,
+						source: { offset: residual, stride: dimension, pitch: dimension },
+						destination: { offset: normedRows, stride: dimension, pitch: dimension },
+						...(nextNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+					}),
+					...buildRouterPasses(input, layer + 1, predicted),
+				]
+	if (block.experts !== undefined) return [...lookahead, ...buildExpertFeedPasses(input, layer)]
 	const ffnNormPatch =
 		sectionLayout?.entries.get(`${layer}:ffn_norm`) ??
 		sectionLayout?.entries.get(`${layer}:post_attention_norm`)
@@ -24340,6 +24799,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 	const upPatch = sectionLayout?.entries.get(`${layer}:ffn_up`)
 	const downPatch = sectionLayout?.entries.get(`${layer}:ffn_down`)
 	return [
+		...lookahead,
 		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
 			width: dimension,
 			epsilon,
@@ -24433,8 +24893,406 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 			[['ffn_down', product, normedRows, dimension]],
 			count,
 		),
-		buildAddPass(limits, state, { base: residual, source: normedRows, length: count * dimension }),
+		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
+			base: residual,
+			source: normedRows,
+			count,
+			width: dimension,
+		}),
 	]
+}
+
+/**
+ * Builds the passes that route the normalized rows through one mixture-of-experts block's router:
+ * the router multiply, its `ffn_gate_inp` LoRA pair, and the `route` passes into a ledger mask.
+ *
+ * @remarks
+ * The router multiply reads the `[experts, dimension]` router, or its full-rank section patch, over
+ * the normalized rows and writes each token's logits into the expert scores. `buildRoutePasses`
+ * then writes the routes and routing weights into the expert scratch, sets the ledger's fault word
+ * on a non-finite logit, and writes the routed experts into the mask at `mask`. Thrown with the
+ * `ARGUMENT` code when `layer` holds no `experts`.
+ *
+ * @param input - The plan's input
+ * @param layer - The block whose router runs
+ * @param mask - The element offset of the ledger mask the route writes
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildRouterPasses(input, 0, mask).map((pass) => pass.program) // ['multiply', 'route', 'route']
+ * ```
+ */
+export function buildRouterPasses(
+	input: PassPlanInput,
+	layer: number,
+	mask: number,
+): readonly PassDispatch[] {
+	const { architecture, weights, limit, limits, count } = input
+	const { dimension, moe } = architecture
+	const layout = computeMemoryLayout(architecture, limit)
+	const experts = weights.blocks[layer]?.experts
+	const scratch = layout.experts
+	if (moe === undefined || scratch === undefined || experts === undefined) {
+		throw new InferError(`Block ${layer} is no mixture-of-experts block of the weights.`, {
+			code: 'ARGUMENT',
+			context: { layer },
+		})
+	}
+	const base = layout.weights
+	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const normedRows = layout.activations + layout.normed
+	const scores = layout.activations + scratch.scores
+	const activeAdapter =
+		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
+	const sectionLayout =
+		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const routerPatch = sectionLayout?.entries.get(`${layer}:ffn_gate_inp`)
+	return [
+		...buildMultiplyPasses(
+			limits,
+			state,
+			routerPatch === undefined
+				? { ...experts.router, offset: experts.router.offset - base }
+				: { offset: routerPatch.offset, format: 'F32', rows: routerPatch.rows },
+			{
+				columns: dimension,
+				count,
+				source: normedRows,
+				destination: { offset: scores, stride: moe.experts },
+				...(routerPatch === undefined ? {} : { buffer: activeAdapter === undefined ? 2 : 3 }),
+			},
+		),
+		...buildLoraPasses(
+			limits,
+			state,
+			activeAdapter,
+			activeAdapter === undefined
+				? undefined
+				: computePassAdapterLayout(activeAdapter, limit, limits.alignment),
+			layer,
+			[['ffn_gate_inp', normedRows, scores, moe.experts]],
+			count,
+		),
+		...buildRoutePasses(limits, state, {
+			logits: { offset: scores, stride: moe.experts },
+			routes: layout.activations + scratch.routes,
+			weights: layout.activations + scratch.weights,
+			count,
+			experts: moe.experts,
+			active: moe.active,
+			fault: layout.activations + scratch.ledger,
+			mask,
+		}),
+	]
+}
+
+/**
+ * Builds the passes of one mixture-of-experts block's feed-forward half, as a CPU forward runs it:
+ * the feed-forward normalization, the routed router, each routed item's gate and up multiplies, the
+ * SwiGLU gate, the down multiply, the weighted mixture, and the residual sum.
+ *
+ * @remarks
+ * Item `t * active + s` is token `t`'s routed slot `s`. The gate and up `expert` passes write each
+ * item's `2 * width` row into the expert scratch, from the base's stacked tensors or their
+ * full-rank section patches, and add each stacked LoRA pair's update `factor * B_e (A_e x)`, its
+ * hidden rows in the quantized region, `factor` being `scale * alpha / rank`. The SwiGLU gate and
+ * the down multiply run the items in runs that fit the dense gate and product rows, which an
+ * expert block leaves free, writing each item's `dimension` output row into the expert outputs. The
+ * `mixture` pass then sums each token's items, weighted by their routing weights, into the
+ * normalized rows, and `buildResidualPasses` adds them to the residual rows. The routed mask lands
+ * at the block's routed ledger mask. Thrown with the `ARGUMENT` code when `layer` holds no
+ * `experts`, and when a stacked LoRA pair's hidden rows for one token's items pass the quantized
+ * region.
+ *
+ * @param input - The plan's input
+ * @param layer - The block
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildExpertFeedPasses(input, 0).some((pass) => pass.program === 'mixture') // true
+ * ```
+ */
+export function buildExpertFeedPasses(
+	input: PassPlanInput,
+	layer: number,
+): readonly PassDispatch[] {
+	const { architecture, weights, limit, limits, count } = input
+	const { dimension, width, epsilon, moe } = architecture
+	const layout = computeMemoryLayout(architecture, limit)
+	const block = weights.blocks[layer]
+	const scratch = layout.experts
+	if (moe === undefined || scratch === undefined || block?.experts === undefined) {
+		throw new InferError(`Block ${layer} is no mixture-of-experts block of the weights.`, {
+			code: 'ARGUMENT',
+			context: { layer },
+		})
+	}
+	const { active, experts } = moe
+	const feed = block.experts
+	const base = layout.weights
+	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const residual = layout.activations + layout.residual
+	const normedRows = layout.activations + layout.normed
+	const products = layout.activations + layout.gated
+	const routes = layout.activations + scratch.routes
+	const rows = layout.activations + scratch.scratch
+	const outputs = layout.activations + scratch.output
+	const hidden = layout.quantized / 4
+	const room = (layout.weights - layout.quantized) / 4
+	const items = count * active
+	const activeAdapter =
+		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
+	const adapterLayout =
+		activeAdapter === undefined
+			? undefined
+			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
+	const sectionLayout =
+		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const ffnNormPatch = sectionLayout?.entries.get(`${layer}:ffn_norm`)
+	const stacks = STACKED_TARGETS.map((target) => {
+		const patch = sectionLayout?.entries.get(`${layer}:${target}`)
+		const stored =
+			target === 'ffn_gate_exps' ? feed.gate : target === 'ffn_up_exps' ? feed.up : feed.down
+		const stack: StackedMatrixLayout =
+			patch === undefined
+				? { ...stored, offset: stored.offset - base }
+				: {
+						offset: patch.offset,
+						format: 'F32',
+						rows: patch.rows,
+						experts,
+						stride: 4 * patch.rows * patch.columns,
+					}
+		const index =
+			activeAdapter?.pairs.findIndex((pair) => pair.layer === layer && pair.target === target) ?? -1
+		const pair = activeAdapter?.pairs[index]
+		const offsets = adapterLayout?.pairs[index]
+		const lower: StackedMatrixLayout | undefined =
+			pair === undefined || offsets === undefined
+				? undefined
+				: {
+						offset: offsets.down,
+						format: 'F32',
+						rows: pair.rank,
+						experts,
+						stride: 4 * pair.rank * pair.columns,
+					}
+		const lift: StackedMatrixLayout | undefined =
+			pair === undefined || offsets === undefined
+				? undefined
+				: {
+						offset: offsets.up,
+						format: 'F32',
+						rows: pair.rows,
+						experts,
+						stride: 4 * pair.rows * pair.rank,
+					}
+		return {
+			stack,
+			buffer: patch === undefined ? 1 : sectionBuffer,
+			lora:
+				pair === undefined || lower === undefined || lift === undefined
+					? undefined
+					: {
+							rank: pair.rank,
+							factor: (activeAdapter?.scale ?? 0) * (pair.alpha / pair.rank),
+							down: lower,
+							up: lift,
+						},
+		}
+	})
+	const [gate, up, down] = stacks
+	if (gate === undefined || up === undefined || down === undefined) return []
+	const rank = Math.max(0, ...stacks.map((entry) => entry.lora?.rank ?? 0))
+	if (active * rank > room) {
+		throw new InferError(
+			`A graphics forward holds ${room} hidden elements for block ${layer}'s stacked LoRA pairs; one token's ${active} items of rank ${rank} need ${active * rank}.`,
+			{ code: 'ARGUMENT', context: { layer, room, active, rank } },
+		)
+	}
+	const tokenRuns = computeRowPasses(
+		0,
+		count,
+		rank === 0 ? count : Math.min(count, Math.floor(room / (active * rank))),
+	)
+	const itemRuns = computeRowPasses(
+		0,
+		items,
+		Math.min(3 * limit, down.lora === undefined ? items : Math.floor(room / down.lora.rank)),
+	)
+	return [
+		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
+			width: dimension,
+			epsilon,
+			count,
+			heads: 1,
+			source: { offset: residual, stride: dimension, pitch: dimension },
+			destination: { offset: normedRows, stride: dimension, pitch: dimension },
+			...(ffnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+		}),
+		...buildRouterPasses(
+			input,
+			layer,
+			layout.activations + scratch.ledger + 1 + (2 * layer + 1) * Math.ceil(experts / 32),
+		),
+		...[gate, up].flatMap((entry, half): readonly PassDispatch[] => [
+			buildExpertPass(limits, state, entry.stack, {
+				columns: dimension,
+				count: items,
+				routes,
+				source: { offset: normedRows, stride: dimension, spread: active },
+				destination: { offset: rows + half * width, stride: 2 * width },
+				accumulate: false,
+				transpose: false,
+				buffer: entry.buffer,
+			}),
+			...(entry.lora === undefined
+				? []
+				: buildExpertLoraPasses(limits, state, entry.lora, tokenRuns, {
+						columns: dimension,
+						active,
+						routes,
+						source: { offset: normedRows, stride: dimension, spread: active },
+						hidden,
+						destination: { offset: rows + half * width, stride: 2 * width },
+					})),
+		]),
+		...itemRuns.flatMap(([first, end]): readonly PassDispatch[] => [
+			buildGatePass(limits, state, {
+				source: rows + first * 2 * width,
+				destination: products,
+				width,
+				count: end - first,
+			}),
+			buildExpertPass(limits, state, down.stack, {
+				columns: width,
+				count: end - first,
+				routes: routes + first,
+				source: { offset: products, stride: width, spread: 1 },
+				destination: { offset: outputs + first * dimension, stride: dimension },
+				accumulate: false,
+				transpose: false,
+				buffer: down.buffer,
+			}),
+			...(down.lora === undefined
+				? []
+				: buildExpertLoraPasses(limits, state, down.lora, [[0, end - first]], {
+						columns: width,
+						active: 1,
+						routes: routes + first,
+						source: { offset: products, stride: width, spread: 1 },
+						hidden,
+						destination: { offset: outputs + first * dimension, stride: dimension },
+					})),
+		]),
+		buildMixturePass(limits, state, {
+			output: { offset: outputs, stride: dimension },
+			weights: layout.activations + scratch.weights,
+			active,
+			destination: { offset: normedRows, stride: dimension },
+			count,
+			width: dimension,
+			accumulate: false,
+		}),
+		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
+			base: residual,
+			source: normedRows,
+			count,
+			width: dimension,
+		}),
+	]
+}
+
+/**
+ * Builds the passes that add one stacked LoRA pair's update to routed items' rows: per run of
+ * tokens, the down `expert` pass into the hidden rows, the `factor` pass that scales them, and the
+ * up `expert` pass that adds them into the destination rows.
+ *
+ * @remarks
+ * Item `t * active + s` multiplies its source row `floor(item / spread)` by its expert's `[rank,
+ * columns]` down slice into `rank` hidden elements at `hidden`, scaled by `lora.factor`, then adds
+ * its expert's `[rows, rank]` up slice times them into its destination row. `runs` lists the token
+ * runs, each `[start, end)`, so the hidden rows of one run's `(end - start) * active` items fit the
+ * region at `hidden`. The pair's slices sit in device buffer 2, at the byte offsets of `lora.down`
+ * and `lora.up`. Offsets other than those count the state's elements.
+ *
+ * @param limits - The device's limits
+ * @param state - The state's binding
+ * @param lora - The pair's rank, factor, and stacked down and up slices
+ * @param runs - The token runs, in order
+ * @param options - The pair's columns, the items per token, the routes' offset, the source rows,
+ * the hidden rows' offset, and the destination rows
+ * @returns The passes, in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildExpertLoraPasses(limits, state, lora, [[0, 1]], { columns: 1024, active: 8, routes, source, hidden, destination }).length // 3
+ * ```
+ */
+export function buildExpertLoraPasses(
+	limits: DeviceLimits,
+	state: PassBinding,
+	lora: {
+		readonly rank: number
+		readonly factor: number
+		readonly down: StackedMatrixLayout
+		readonly up: StackedMatrixLayout
+	},
+	runs: ReadonlyArray<readonly [start: number, end: number]>,
+	options: {
+		readonly columns: number
+		readonly active: number
+		readonly routes: number
+		readonly source: { readonly offset: number; readonly stride: number; readonly spread: number }
+		readonly hidden: number
+		readonly destination: { readonly offset: number; readonly stride: number }
+	},
+): readonly PassDispatch[] {
+	const { columns, active, routes, source, hidden, destination } = options
+	if (lora.factor === 0) return []
+	return runs.flatMap(([start, end]): readonly PassDispatch[] => {
+		const first = start * active
+		const size = (end - start) * active
+		return [
+			buildExpertPass(limits, state, lora.down, {
+				columns,
+				count: size,
+				routes: routes + first,
+				source: {
+					offset: source.offset + Math.floor(first / source.spread) * source.stride,
+					stride: source.stride,
+					spread: source.spread,
+				},
+				destination: { offset: hidden, stride: lora.rank },
+				accumulate: false,
+				transpose: false,
+				buffer: 2,
+			}),
+			buildFactorPass(limits, state, {
+				source: { offset: hidden, stride: lora.rank },
+				destination: { offset: hidden, stride: lora.rank },
+				count: size,
+				width: lora.rank,
+				scale: lora.factor,
+			}),
+			buildExpertPass(limits, state, lora.up, {
+				columns: lora.rank,
+				count: size,
+				routes: routes + first,
+				source: { offset: hidden, stride: lora.rank, spread: 1 },
+				destination: {
+					offset: destination.offset + first * destination.stride,
+					stride: destination.stride,
+				},
+				accumulate: true,
+				transpose: false,
+				buffer: 2,
+			}),
+		]
+	})
 }
 
 /**
@@ -24448,7 +25306,9 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
  * `input.adapter` is present with non-zero `scale`, buffer 2 holds the rank scratch region and
  * aligned LoRA matrices laid out by `computePassAdapterLayout`. The passes run the embedding rows,
  * then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and its `buildFeedPasses`,
- * so the block's output stands in the residual rows, as the CPU's forward leaves it. A readout's
+ * so the block's output stands in the residual rows, as the CPU's forward leaves it. Where the base
+ * declares an `ArchitectureScales` embedding multiplier other than 1, a `factor` pass ends the
+ * embedding rows' passes. A readout's
  * passes follow them. `spans` counts the embedding rows' passes, then each block's (including any
  * LoRA dispatches inside that block), so `computePassSubmissions` can group the blocks. Thrown with
  * the `ARGUMENT` code when `count` is no positive integer, `past` no non-negative one, their sum
@@ -24506,20 +25366,35 @@ export function planPasses(input: PassPlanInput): PassPlan {
 	}
 	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
 	const embPatch = sectionLayout?.entries.get('top:token_embd')
-	const embedding = buildEmbedPasses(
-		limits,
-		state,
-		embPatch === undefined
-			? { ...weights.embedding, offset: weights.embedding.offset - layout.weights }
-			: { offset: embPatch.offset, format: 'F32', rows: embPatch.rows },
-		{
-			columns: architecture.dimension,
-			ids: layout.activations + layout.normed,
-			destination: layout.activations + layout.residual,
-			count,
-			...(embPatch === undefined ? {} : { buffer: sectionBuffer }),
-		},
-	)
+	const scale = resolveArchitectureScales(architecture).embedding
+	const rows = { offset: layout.activations + layout.residual, stride: architecture.dimension }
+	const embedding = [
+		...buildEmbedPasses(
+			limits,
+			state,
+			embPatch === undefined
+				? { ...weights.embedding, offset: weights.embedding.offset - layout.weights }
+				: { offset: embPatch.offset, format: 'F32', rows: embPatch.rows },
+			{
+				columns: architecture.dimension,
+				ids: layout.activations + layout.normed,
+				destination: layout.activations + layout.residual,
+				count,
+				...(embPatch === undefined ? {} : { buffer: sectionBuffer }),
+			},
+		),
+		...(scale === 1
+			? []
+			: [
+					buildFactorPass(limits, state, {
+						source: rows,
+						destination: rows,
+						count,
+						width: architecture.dimension,
+						scale,
+					}),
+				]),
+	]
 	const blocks = weights.blocks
 		.slice(0, depth)
 		.map((block, layer) => [
@@ -25013,9 +25888,7 @@ export async function readAdapter(
 				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
 			)
 		}
-		const stacked =
-			rawTarget === 'ffn_gate_exps' || rawTarget === 'ffn_up_exps' || rawTarget === 'ffn_down_exps'
-		const expectedDims = stacked ? 3 : 2
+		const expectedDims = isStackedTarget(rawTarget) ? 3 : 2
 		if (
 			tensor.dimensions.length !== expectedDims ||
 			!tensor.dimensions.every((extent) => isPositiveInteger(extent))
@@ -25508,8 +26381,7 @@ export async function readSection(
 				{ code: 'FORMAT', context: { name: tensor.name, layer: rawLayer } },
 			)
 		}
-		const stacked =
-			target === 'ffn_gate_exps' || target === 'ffn_up_exps' || target === 'ffn_down_exps'
+		const stacked = isStackedTarget(target)
 		if (
 			(stacked
 				? tensor.dimensions.length !== 3

@@ -10,6 +10,7 @@ import type {
 	DeviceLimits,
 	Digest,
 	ExecutorContext,
+	ExpertFeedLayout,
 	GraphicsAdapterSlot,
 	GraphicsBackwardOptions,
 	GraphicsLinearSlice,
@@ -27,6 +28,8 @@ import type {
 	SectionOptions,
 	SectionTarget,
 	ShaderFeatures,
+	StackedMatrixLayout,
+	StackedTarget,
 	StepReading,
 	TokenSpan,
 	TrainPlan,
@@ -64,13 +67,16 @@ import {
 	buildAddPass,
 	buildCopyPass,
 	buildEmbedPasses,
+	buildExpertPass,
 	buildGatePass,
+	buildMixturePass,
 	buildMultiplyPasses,
 	buildNormalizePass,
 	buildOuterPass,
 	buildPassBinding,
 	buildPassWeights,
 	buildRotatePass,
+	buildRoutePasses,
 	buildSigmoidPass,
 	buildTransposePasses,
 	buildUnitPass,
@@ -104,9 +110,10 @@ import {
 	resolvePassShader,
 	resolveSectionTargets,
 	selectLisaLayers,
+	widenTensor,
 } from '../helpers.js'
 import { PassBindCache } from '../passes/PassBindCache.js'
-import { isParameterState } from '../validators.js'
+import { isParameterState, isStackedTarget } from '../validators.js'
 import { BackwardPassBatch } from './BackwardPassBatch.js'
 
 /**
@@ -122,7 +129,13 @@ import { BackwardPassBatch } from './BackwardPassBatch.js'
  * overlays and persistent anchor norms) across both `llama` and `qwen35` architectures (including
  * Gated DeltaNet reverse-time recurrence and `z > 20` piecewise softplus derivatives), tied and
  * untied readout heads. Every single allocated `GPUBuffer` is bounded to at most `min(limits.buffer,
- * 2 GiB)`.
+ * 2 GiB)`. A mixture-of-experts base routes each segment on the device, runs its experts per routed
+ * item, and trains its router, stacked `[experts, rows, columns]` sections, and stacked LoRA pairs
+ * through `mixtureBwd`, each expert's gradient summing only the items routed to it; a route that
+ * read a non-finite router logit rejects `accumulate` with the `ARGUMENT` code. After any `ARGUMENT`
+ * rejection from `accumulate`, call `zero()` before reusing the gradient buffers. A base's
+ * `ArchitectureScales` multipliers scale its embedding rows, residual branches, attention scores,
+ * and logits in both directions.
  *
  * @example
  * ```ts
@@ -214,20 +227,6 @@ export class GraphicsBackward implements BackwardInterface {
 					code: 'UNSUPPORTED',
 					context: { head: options.context.architecture.head, limit: BACKWARD_LIMITS.headLimit },
 				},
-			)
-		}
-		const scales = resolveArchitectureScales(options.context.architecture)
-		const defaultAttention = Math.fround(1 / Math.sqrt(options.context.architecture.head))
-		if (
-			options.context.architecture.moe !== undefined ||
-			scales.embedding !== 1 ||
-			scales.residual !== 1 ||
-			scales.logit !== 1 ||
-			Math.fround(scales.attention) !== defaultAttention
-		) {
-			throw new InferError(
-				'A graphics backward engine does not support mixture-of-experts or custom architecture scales; use KernelBackward.',
-				{ code: 'UNSUPPORTED', context: { family: options.context.architecture.family } },
 			)
 		}
 		this.#device = device
@@ -390,8 +389,13 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 		this.#device.queue.submit([clearEncoder.finish()])
 
+		const fault =
+			wl.experts === undefined || architecture.moe === undefined
+				? undefined
+				: wl.experts.counts + architecture.moe.experts + 1
 		const batch = this.#createBatch()
 		try {
+			if (fault !== undefined) this.#zeroWorkRange(batch, fault, 1)
 			// 1. Embedding forward -> blockEntry[0]
 			this.#embedForward(batch, tokens, totalLen, wl)
 			batch.flush()
@@ -464,13 +468,24 @@ export class GraphicsBackward implements BackwardInterface {
 				this.#scatterEmbeddingGrad(batch, totalLen, embSlot.offset, wl)
 				batch.flush()
 			}
+			if (fault !== undefined && this.#workBuf !== undefined) {
+				batch.prepare().copyBufferToBuffer(this.#workBuf, 4 * fault, this.#scalarBuf, 12, 4)
+				batch.flush()
+			}
 		} finally {
 			batch.end()
 		}
 
-		// Read back ONLY 12 scalar bytes: [loss, tokens, normSquared].
-		const scalars = await this.#readScalars()
+		// Read back ONLY 12 scalar bytes: [loss, tokens, normSquared], and the route fault word after
+		// them where the base routes experts.
+		const scalars = await this.#readScalars(fault === undefined ? 12 : 16)
 		checkSignal(signal, 'The backward pass')
+		if (fault !== undefined && new Uint32Array(scalars.buffer)[3] !== 0) {
+			throw new InferError(
+				'A graphics backward pass routed a non-finite router logit or an out-of-range expert; its route fault word is set.',
+				{ code: 'ARGUMENT', context: { family: architecture.family } },
+			)
+		}
 		const lossSum = scalars[0] ?? 0
 		return { loss: (lossSum / count) * scale, count }
 	}
@@ -594,7 +609,7 @@ export class GraphicsBackward implements BackwardInterface {
 			if (compact !== undefined && meta !== undefined) {
 				out.push({
 					name: meta.name,
-					shape: meta.rows === 1 ? [meta.columns] : [meta.rows, meta.columns],
+					shape: this.#shapeOf(meta.rows, meta.columns, meta.experts),
 					values: decodeCompactTensor(compact),
 					first: new Float32Array(0),
 					second: new Float32Array(0),
@@ -704,11 +719,12 @@ export class GraphicsBackward implements BackwardInterface {
 					alpha: pair.alpha,
 					down: paramsHost.slice(pair.down.offset, pair.down.offset + pair.down.length),
 					up: paramsHost.slice(pair.up.offset, pair.up.offset + pair.up.length),
+					...(pair.experts === undefined ? {} : { experts: pair.experts }),
 				})
 			})
 			const alpha = plan.adapter?.alpha ?? 1
 			const arrays = pairs.flatMap((pair) => [pair.down, pair.up])
-			const header = `adapter:${family}:${alpha}:${pairs.map((pair) => `${pair.name}:${pair.rank}:${pair.rows}x${pair.columns}`).join(',')}`
+			const header = `adapter:${family}:${alpha}:${pairs.map((pair) => `${pair.name}:${pair.rank}:${pair.rows}x${pair.columns}${pair.experts === undefined ? '' : `x${pair.experts}`}`).join(',')}`
 			const digest = await digestParameterPayload(header, arrays)
 			checkSignal(signal, 'The trained export')
 			return {
@@ -737,6 +753,7 @@ export class GraphicsBackward implements BackwardInterface {
 						rows: active.rows,
 						columns: active.columns,
 						values: paramsHost.slice(active.offset, active.offset + active.length),
+						...(active.experts === undefined ? {} : { experts: active.experts }),
 					}),
 				)
 				continue
@@ -752,11 +769,12 @@ export class GraphicsBackward implements BackwardInterface {
 						rows: meta.rows,
 						columns: meta.columns,
 						values: decodeCompactTensor(compact),
+						...(meta.experts === undefined ? {} : { experts: meta.experts }),
 					}),
 				)
 			}
 		}
-		const header = `section:${family}:${entries.map((entry) => `${entry.name}:${entry.rows}x${entry.columns}`).join(',')}`
+		const header = `section:${family}:${entries.map((entry) => `${entry.name}:${entry.rows}x${entry.columns}${entry.experts === undefined ? '' : `x${entry.experts}`}`).join(',')}`
 		const digest = await digestParameterPayload(
 			header,
 			entries.map((entry) => entry.values),
@@ -902,8 +920,9 @@ export class GraphicsBackward implements BackwardInterface {
 				const dims = computeTensorDimensions(`${target}.weight`, architecture)
 				const columns = dims[0] ?? 1
 				const rows = dims[1] ?? 1
-				const downLen = adapter.rank * columns
-				const upLen = rows * adapter.rank
+				const experts = dims[2]
+				const downLen = (experts ?? 1) * adapter.rank * columns
+				const upLen = (experts ?? 1) * rows * adapter.rank
 				const downValues = new Float32Array(downLen)
 				const pairSeed =
 					(baseSeed * 1_664_525 + layer * 10_007 + ADAPTER_TARGETS.indexOf(target) * 97 + 1) >>> 0
@@ -914,6 +933,7 @@ export class GraphicsBackward implements BackwardInterface {
 				const upOffset = cursor
 				cursor += upLen
 				initChunks.push({ offset: downOffset, values: downValues })
+				const stacked = experts === undefined ? {} : { experts }
 				const downSlot: GraphicsTrainSlot = {
 					key: `${layer}:${target}:down`,
 					name: `${name}.lora_a`,
@@ -921,10 +941,11 @@ export class GraphicsBackward implements BackwardInterface {
 					target,
 					rows: adapter.rank,
 					columns,
-					shape: [adapter.rank, columns],
+					shape: experts === undefined ? [adapter.rank, columns] : [experts, adapter.rank, columns],
 					offset: downOffset,
 					length: downLen,
 					anchor: false,
+					...stacked,
 				}
 				const upSlot: GraphicsTrainSlot = {
 					key: `${layer}:${target}:up`,
@@ -933,10 +954,11 @@ export class GraphicsBackward implements BackwardInterface {
 					target,
 					rows,
 					columns: adapter.rank,
-					shape: [rows, adapter.rank],
+					shape: experts === undefined ? [rows, adapter.rank] : [experts, rows, adapter.rank],
 					offset: upOffset,
 					length: upLen,
 					anchor: false,
+					...stacked,
 				}
 				const meta: GraphicsAdapterSlot = {
 					name,
@@ -948,6 +970,7 @@ export class GraphicsBackward implements BackwardInterface {
 					alpha: adapter.alpha,
 					down: downSlot,
 					up: upSlot,
+					...stacked,
 				}
 				pairs.push(meta)
 				this.#adapterIndex.set(`${layer}:${target}`, meta)
@@ -1082,8 +1105,9 @@ export class GraphicsBackward implements BackwardInterface {
 			const dims = computeTensorDimensions(suffix, architecture)
 			const columns = dims[0] ?? 1
 			const rows = dims[1] ?? 1
-			const length = rows * columns
-			const values = this.#readBaseTarget(spec.layer, spec.target, rows, columns)
+			const experts = dims[2]
+			const length = (experts ?? 1) * rows * columns
+			const values = this.#readBaseTarget(spec.layer, spec.target, rows, columns, experts)
 			const offset = cursor
 			cursor += length
 			initChunks.push({ offset, values })
@@ -1094,10 +1118,11 @@ export class GraphicsBackward implements BackwardInterface {
 				target: spec.target,
 				rows,
 				columns,
-				shape: rows === 1 ? [columns] : [rows, columns],
+				shape: this.#shapeOf(rows, columns, experts),
 				offset,
 				length,
 				anchor: spec.anchor,
+				...(experts === undefined ? {} : { experts }),
 			})
 		}
 		const initParams = new Float32Array(cursor)
@@ -1105,6 +1130,24 @@ export class GraphicsBackward implements BackwardInterface {
 			initParams.set(chunk.values, chunk.offset)
 		}
 		this.#reallocateTrainBuffers(cursor, initParams)
+	}
+
+	// Returns the stacked base matrices a stacked target names in an expert block.
+	#stackOf(experts: ExpertFeedLayout, target: StackedTarget): StackedMatrixLayout {
+		return target === 'ffn_gate_exps'
+			? experts.gate
+			: target === 'ffn_up_exps'
+				? experts.up
+				: experts.down
+	}
+
+	// Returns a section tensor's shape: `[columns]`, `[rows, columns]`, or `[experts, rows, columns]`.
+	#shapeOf(rows: number, columns: number, experts: number | undefined): readonly number[] {
+		return experts !== undefined
+			? [experts, rows, columns]
+			: rows === 1
+				? [columns]
+				: [rows, columns]
 	}
 
 	// Records a staged section target once under its canonical key.
@@ -1237,6 +1280,7 @@ export class GraphicsBackward implements BackwardInterface {
 										tensor: computeSectionOrdinal(slot.layer, target),
 									}
 								: undefined,
+							slot.experts,
 						),
 					)
 					this.#overlayMeta.set(key, {
@@ -1246,6 +1290,7 @@ export class GraphicsBackward implements BackwardInterface {
 						rows: slot.rows,
 						columns: slot.columns,
 						offset: 0,
+						...(slot.experts === undefined ? {} : { experts: slot.experts }),
 					})
 				}
 				continue
@@ -1268,11 +1313,13 @@ export class GraphicsBackward implements BackwardInterface {
 				const dims = computeTensorDimensions(suffix, architecture)
 				const columns = dims[0] ?? 1
 				const rows = dims[1] ?? 1
+				const experts = dims[2]
+				const length = (experts ?? 1) * rows * columns
 				const compact = this.#overlays.get(key)
 				const values =
 					compact !== undefined
 						? decodeCompactTensor(compact)
-						: this.#readBaseTarget(layer, target, rows, columns)
+						: this.#readBaseTarget(layer, target, rows, columns, experts)
 				if (compact !== undefined) {
 					this.#overlays.delete(key)
 					this.#overlayMeta.delete(key)
@@ -1285,14 +1332,15 @@ export class GraphicsBackward implements BackwardInterface {
 						target,
 						rows,
 						columns,
-						shape: rows === 1 ? [columns] : [rows, columns],
+						shape: this.#shapeOf(rows, columns, experts),
 						offset: 0,
-						length: rows * columns,
+						length,
 						anchor: false,
+						...(experts === undefined ? {} : { experts }),
 					},
 					values,
-					first: new Float32Array(rows * columns),
-					second: new Float32Array(rows * columns),
+					first: new Float32Array(length),
+					second: new Float32Array(length),
 				})
 			}
 		}
@@ -1340,6 +1388,7 @@ export class GraphicsBackward implements BackwardInterface {
 			readonly target: SectionTarget
 			readonly rows: number
 			readonly columns: number
+			readonly experts?: number
 			readonly state: ParameterState
 		}> = []
 		const seen = new Set<string>()
@@ -1373,9 +1422,11 @@ export class GraphicsBackward implements BackwardInterface {
 			const dims = computeTensorDimensions(SECTION_TARGET_SUFFIXES[target], architecture)
 			const columns = dims[0] ?? 1
 			const rows = dims[1] ?? 1
-			if (state.values.length !== rows * columns) {
+			const experts = dims[2]
+			const expected = (experts ?? 1) * rows * columns
+			if (state.values.length !== expected) {
 				throw new InferError(
-					`Checkpoint restore tensor ${quoteFaultText(state.name)} has length ${state.values.length}; expected ${rows * columns}.`,
+					`Checkpoint restore tensor ${quoteFaultText(state.name)} has length ${state.values.length}; expected ${expected}.`,
 					{ code: 'BINDING', context: { name: state.name } },
 				)
 			}
@@ -1387,6 +1438,7 @@ export class GraphicsBackward implements BackwardInterface {
 				target,
 				rows,
 				columns,
+				...(experts === undefined ? {} : { experts }),
 				state,
 			})
 		}
@@ -1399,7 +1451,14 @@ export class GraphicsBackward implements BackwardInterface {
 			if (item.state.first.length === 0 && item.state.second.length === 0) {
 				this.#overlays.set(
 					item.key,
-					encodeCompactTensor(item.state.values, item.rows, item.columns, this.#lisaFormat),
+					encodeCompactTensor(
+						item.state.values,
+						item.rows,
+						item.columns,
+						this.#lisaFormat,
+						undefined,
+						item.experts,
+					),
 				)
 				this.#overlayMeta.set(item.key, {
 					name: item.name,
@@ -1408,6 +1467,7 @@ export class GraphicsBackward implements BackwardInterface {
 					rows: item.rows,
 					columns: item.columns,
 					offset: 0,
+					...(item.experts === undefined ? {} : { experts: item.experts }),
 				})
 			} else {
 				activeItems.push(item)
@@ -1423,7 +1483,7 @@ export class GraphicsBackward implements BackwardInterface {
 					? normSet.has(item.target)
 					: item.layer === undefined || normSet.has(item.target)
 			if (item.layer !== undefined && !anchor) this.#lisaActive.add(item.layer)
-			const length = item.rows * item.columns
+			const length = (item.experts ?? 1) * item.rows * item.columns
 			this.#sections.set(item.key, {
 				key: item.key,
 				name: item.name,
@@ -1431,10 +1491,11 @@ export class GraphicsBackward implements BackwardInterface {
 				target: item.target,
 				rows: item.rows,
 				columns: item.columns,
-				shape: item.rows === 1 ? [item.columns] : [item.rows, item.columns],
+				shape: this.#shapeOf(item.rows, item.columns, item.experts),
 				offset: cursor,
 				length,
 				anchor,
+				...(item.experts === undefined ? {} : { experts: item.experts }),
 			})
 			cursor += length
 		}
@@ -1459,6 +1520,7 @@ export class GraphicsBackward implements BackwardInterface {
 		target: SectionTarget,
 		rows: number,
 		columns: number,
+		experts?: number,
 	): Float32Array {
 		const { memory, architecture } = this.#context
 		if (layer === undefined) {
@@ -1473,13 +1535,29 @@ export class GraphicsBackward implements BackwardInterface {
 			return readBaseMatrix(memory, [matrix], columns, 0, rows)
 		}
 		const block = this.#weights.blocks[layer]
-		if (block === undefined) return new Float32Array(rows * columns)
+		if (block === undefined) return new Float32Array((experts ?? 1) * rows * columns)
 		if (target === 'attn_norm') {
 			const offset = block.mixer === 'attention' ? block.attention : block.delta
 			return this.#view.slice(offset / 4, offset / 4 + columns)
 		}
 		if (target === 'ffn_norm' || target === 'post_attention_norm') {
 			return this.#view.slice(block.feedforward / 4, block.feedforward / 4 + columns)
+		}
+		if (block.experts !== undefined && target === 'ffn_gate_inp') {
+			return readBaseMatrix(memory, [block.experts.router], columns, 0, rows)
+		}
+		if (block.experts !== undefined && isStackedTarget(target)) {
+			const stack = this.#stackOf(block.experts, target)
+			const bytes = new Uint8Array(memory.buffer)
+			const out = new Float32Array(stack.experts * rows * columns)
+			for (let expert = 0; expert < stack.experts; expert += 1) {
+				const start = stack.offset + expert * stack.stride
+				out.set(
+					widenTensor(bytes.subarray(start, start + stack.stride), stack.format),
+					expert * rows * columns,
+				)
+			}
+			return out
 		}
 		if (target === 'ffn_gate') return readBaseMatrix(memory, block.gate, columns, 0, rows)
 		if (target === 'ffn_up') {
@@ -1589,6 +1667,9 @@ export class GraphicsBackward implements BackwardInterface {
 					readoutStrip,
 					readoutBatch,
 					maxRank,
+					width,
+					experts: architecture.moe?.experts ?? 0,
+					active: architecture.moe?.active ?? 1,
 				})
 			: prev
 
@@ -1669,6 +1750,9 @@ export class GraphicsBackward implements BackwardInterface {
 		readonly readoutStrip: number
 		readonly readoutBatch: number
 		readonly maxRank: number
+		readonly width: number
+		readonly experts: number
+		readonly active: number
 	}): GraphicsWorkLayout {
 		const wyChunks = Math.max(1, Math.ceil(sizes.segLen / DELTA_WY_CHUNK))
 		const wyWidth = Math.min(DELTA_WY_CHUNK, Math.max(1, sizes.segLen))
@@ -1738,11 +1822,28 @@ export class GraphicsBackward implements BackwardInterface {
 			sizes.segLen * sizes.deltaInner, // 56: zGate
 			sizes.segLen * sizes.deltaInner, // 57: dZGate
 			sizes.readoutBatch * sizes.readoutStrip, // 58: logits
-			sizes.segLen * sizes.maxRank, // 59: loraHidden
-			sizes.segLen * sizes.maxRank, // 60: loraHiddenBwd
+			sizes.segLen * sizes.maxRank * sizes.active, // 59: loraHidden
+			sizes.segLen * sizes.maxRank * sizes.active, // 60: loraHiddenBwd
 			sizes.segLen * Math.max(sizes.dimension, sizes.projStride, sizes.prodWidth), // 61: loraTmp
 			sizes.segLen, // 62: tokenSlot
 			sizes.segLen * sizes.queries, // 63: statsD
+			...(sizes.experts === 0
+				? []
+				: [
+						sizes.segLen * sizes.active, // 64: routes
+						sizes.segLen * sizes.active, // 65: routing weights
+						sizes.segLen * sizes.active, // 66: item lists
+						sizes.experts + 2 + Math.ceil(sizes.experts / 32), // 67: prefix counts, fault word, mask
+						sizes.segLen * sizes.experts, // 68: router logits
+						sizes.segLen * sizes.active * 2 * sizes.width, // 69: item gate and up rows
+						sizes.segLen * sizes.active * sizes.width, // 70: item products
+						sizes.segLen * sizes.active * sizes.dimension, // 71: item outputs
+						sizes.segLen * sizes.active, // 72: routing weight gradients
+						sizes.segLen * sizes.active * sizes.dimension, // 73: item output gradients
+						sizes.segLen * sizes.active * sizes.width, // 74: item product gradients
+						sizes.segLen * sizes.active * 2 * sizes.width, // 75: item gate and up gradients
+						sizes.segLen * sizes.experts, // 76: router logit gradients
+					]),
 		]
 		const offsets: number[] = []
 		let cursor = 0
@@ -1862,6 +1963,27 @@ export class GraphicsBackward implements BackwardInterface {
 				backward: offsets[60] ?? 0,
 				scratch: offsets[61] ?? 0,
 			},
+			...(sizes.experts === 0
+				? {}
+				: {
+						experts: {
+							routes: offsets[64] ?? 0,
+							weights: offsets[65] ?? 0,
+							lists: offsets[66] ?? 0,
+							counts: offsets[67] ?? 0,
+							scores: offsets[68] ?? 0,
+							gated: offsets[69] ?? 0,
+							product: offsets[70] ?? 0,
+							output: offsets[71] ?? 0,
+							gradients: {
+								weights: offsets[72] ?? 0,
+								output: offsets[73] ?? 0,
+								product: offsets[74] ?? 0,
+								gated: offsets[75] ?? 0,
+								scores: offsets[76] ?? 0,
+							},
+						},
+					}),
 		}
 	}
 
@@ -2164,6 +2286,51 @@ export class GraphicsBackward implements BackwardInterface {
 			],
 			computePassGroups(Math.ceil(total / PASS_WORKGROUP), this.#limits),
 		)
+	}
+
+	// Multiplies `count` rows of `width` in #workBuf in place by `scale`; a scale of 1 dispatches nothing.
+	#scaleRows(
+		batch: BackwardPassBatchInterface,
+		offset: number,
+		count: number,
+		width: number,
+		scale: number,
+	): void {
+		if (scale === 1) return
+		this.#scaleCopy(batch, {
+			source: offset,
+			sourceStride: width,
+			destination: offset,
+			destinationStride: width,
+			count,
+			width,
+			scale,
+			accumulate: false,
+		})
+	}
+
+	// Returns the offset of a residual branch's output gradient: `dy` itself, or `dy` times the
+	// residual multiplier written into the segment's scratch gradient rows.
+	#branchGradient(
+		batch: BackwardPassBatchInterface,
+		offset: number,
+		count: number,
+		wl: GraphicsWorkLayout,
+	): number {
+		const { dimension } = this.#context.architecture
+		const { residual } = resolveArchitectureScales(this.#context.architecture)
+		if (residual === 1) return offset
+		this.#scaleCopy(batch, {
+			source: offset,
+			sourceStride: dimension,
+			destination: wl.residual.gradients.scratch,
+			destinationStride: dimension,
+			count,
+			width: dimension,
+			scale: residual,
+			accumulate: false,
+		})
+		return wl.residual.gradients.scratch
 	}
 
 	// Runs RMSNorm forward on GPU honoring section overrides.
@@ -2590,6 +2757,13 @@ export class GraphicsBackward implements BackwardInterface {
 				...(embSec === undefined ? {} : { buffer: embSec.buffer }),
 			})
 			for (const pass of passes) this.#dispatchCorePass(batch, pass)
+			this.#scaleRows(
+				batch,
+				wl.residual.input,
+				count,
+				dimension,
+				resolveArchitectureScales(this.#context.architecture).embedding,
+			)
 			this.#copyWorkToEntry(batch, wl.residual.input, 0, t0, count, wl)
 		}
 	}
@@ -2762,7 +2936,7 @@ export class GraphicsBackward implements BackwardInterface {
 				queries,
 				groups,
 				head,
-				readFloatBits(1 / Math.sqrt(head)),
+				readFloatBits(architecture.scales?.attention ?? 1 / Math.sqrt(head)),
 				wl.attention.deltas,
 			],
 			computePassGroups(count * queries, this.#limits),
@@ -2800,6 +2974,13 @@ export class GraphicsBackward implements BackwardInterface {
 			slices: [{ target: 'attn_output', start: 0, rows: dimension, offset: 0 }],
 			wl,
 		})
+		this.#scaleRows(
+			batch,
+			wl.residual.normed,
+			count,
+			dimension,
+			resolveArchitectureScales(this.#context.architecture).residual,
+		)
 		this.#dispatchCorePass(
 			batch,
 			buildAddPass(this.#limits, state, {
@@ -3102,6 +3283,13 @@ export class GraphicsBackward implements BackwardInterface {
 			slices: [{ target: 'ssm_out', start: 0, rows: dimension, offset: 0 }],
 			wl,
 		})
+		this.#scaleRows(
+			batch,
+			wl.residual.normed,
+			count,
+			dimension,
+			resolveArchitectureScales(this.#context.architecture).residual,
+		)
 		this.#dispatchCorePass(
 			batch,
 			buildAddPass(this.#limits, state, {
@@ -3193,7 +3381,7 @@ export class GraphicsBackward implements BackwardInterface {
 		count: number,
 		wl: GraphicsWorkLayout,
 	): void {
-		const { family, dimension, width } = this.#context.architecture
+		const { family, dimension, width, moe } = this.#context.architecture
 		const ffnNormTarget: SectionTarget = family === 'qwen35' ? 'post_attention_norm' : 'ffn_norm'
 		const state = this.#stateBinding()
 		this.#normalizeForward(batch, {
@@ -3210,40 +3398,63 @@ export class GraphicsBackward implements BackwardInterface {
 			heads: 1,
 			width: dimension,
 		})
-		this.#linearGroupForward(batch, {
-			runs: block.gate,
-			columns: dimension,
-			count,
-			inputOffset: wl.residual.normed,
-			outputOffset: wl.residual.gated,
-			outputStride: 2 * width,
-			layer,
-			slices: [
-				{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
-				{ target: 'ffn_up', start: width, rows: width, offset: width },
-			],
-			wl,
-		})
-		this.#dispatchCorePass(
-			batch,
-			buildGatePass(this.#limits, state, {
-				source: wl.residual.gated,
-				destination: wl.residual.product,
-				width,
+		if (block.experts !== undefined && wl.experts !== undefined && moe !== undefined) {
+			this.#expertRows(batch, layer, block.experts, count, wl)
+			this.#dispatchCorePass(
+				batch,
+				buildMixturePass(this.#limits, state, {
+					output: { offset: wl.experts.output, stride: dimension },
+					weights: wl.experts.weights,
+					active: moe.active,
+					destination: { offset: wl.residual.normed, stride: dimension },
+					count,
+					width: dimension,
+					accumulate: false,
+				}),
+			)
+		} else {
+			this.#linearGroupForward(batch, {
+				runs: block.gate,
+				columns: dimension,
 				count,
-			}),
-		)
-		this.#linearGroupForward(batch, {
-			runs: [block.down],
-			columns: width,
+				inputOffset: wl.residual.normed,
+				outputOffset: wl.residual.gated,
+				outputStride: 2 * width,
+				layer,
+				slices: [
+					{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
+					{ target: 'ffn_up', start: width, rows: width, offset: width },
+				],
+				wl,
+			})
+			this.#dispatchCorePass(
+				batch,
+				buildGatePass(this.#limits, state, {
+					source: wl.residual.gated,
+					destination: wl.residual.product,
+					width,
+					count,
+				}),
+			)
+			this.#linearGroupForward(batch, {
+				runs: [block.down],
+				columns: width,
+				count,
+				inputOffset: wl.residual.product,
+				outputOffset: wl.residual.normed,
+				outputStride: dimension,
+				layer,
+				slices: [{ target: 'ffn_down', start: 0, rows: dimension, offset: 0 }],
+				wl,
+			})
+		}
+		this.#scaleRows(
+			batch,
+			wl.residual.normed,
 			count,
-			inputOffset: wl.residual.product,
-			outputOffset: wl.residual.normed,
-			outputStride: dimension,
-			layer,
-			slices: [{ target: 'ffn_down', start: 0, rows: dimension, offset: 0 }],
-			wl,
-		})
+			dimension,
+			resolveArchitectureScales(this.#context.architecture).residual,
+		)
 		this.#dispatchCorePass(
 			batch,
 			buildAddPass(this.#limits, state, {
@@ -3281,70 +3492,80 @@ export class GraphicsBackward implements BackwardInterface {
 			heads: 1,
 			width: dimension,
 		})
-		this.#linearGroupForward(batch, {
-			runs: block.gate,
-			columns: dimension,
-			count,
-			inputOffset: wl.residual.normed,
-			outputOffset: wl.residual.gated,
-			outputStride: 2 * width,
-			layer,
-			slices: [
-				{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
-				{ target: 'ffn_up', start: width, rows: width, offset: width },
-			],
-			wl,
-		})
-		this.#dispatchCorePass(
-			batch,
-			buildGatePass(this.#limits, state, {
-				source: wl.residual.gated,
-				destination: wl.residual.product,
-				width,
+		if (block.experts !== undefined) {
+			this.#expertBackward(batch, layer, block.experts, count, wl)
+		} else {
+			this.#linearGroupForward(batch, {
+				runs: block.gate,
+				columns: dimension,
 				count,
-			}),
-		)
+				inputOffset: wl.residual.normed,
+				outputOffset: wl.residual.gated,
+				outputStride: 2 * width,
+				layer,
+				slices: [
+					{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
+					{ target: 'ffn_up', start: width, rows: width, offset: width },
+				],
+				wl,
+			})
+			this.#dispatchCorePass(
+				batch,
+				buildGatePass(this.#limits, state, {
+					source: wl.residual.gated,
+					destination: wl.residual.product,
+					width,
+					count,
+				}),
+			)
 
-		// Backward through ffn_down -> dProduct
-		this.#linearGroupBackward(batch, {
-			runs: [block.down],
-			columns: width,
-			count,
-			xOffset: wl.residual.product,
-			dyOffset: wl.residual.gradients.output,
-			dyStride: dimension,
-			dxOffset: wl.residual.gradients.product,
-			layer,
-			slices: [{ target: 'ffn_down', start: 0, rows: dimension, offset: 0 }],
-			wl,
-		})
+			// Backward through ffn_down -> dProduct
+			this.#linearGroupBackward(batch, {
+				runs: [block.down],
+				columns: width,
+				count,
+				xOffset: wl.residual.product,
+				dyOffset: this.#branchGradient(batch, wl.residual.gradients.output, count, wl),
+				dyStride: dimension,
+				dxOffset: wl.residual.gradients.product,
+				layer,
+				slices: [{ target: 'ffn_down', start: 0, rows: dimension, offset: 0 }],
+				wl,
+			})
 
-		// SwiGLU backward: gated + dProduct -> dGated ([dGate, dUp] interleaved with stride 2 * width)
-		this.#dispatchBackwardPass(
-			batch,
-			'swigluBwd',
-			'main',
-			[state],
-			[wl.residual.gated, wl.residual.gradients.product, wl.residual.gradients.gated, width, count],
-			computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), this.#limits),
-		)
+			// SwiGLU backward: gated + dProduct -> dGated ([dGate, dUp] interleaved with stride 2 * width)
+			this.#dispatchBackwardPass(
+				batch,
+				'swigluBwd',
+				'main',
+				[state],
+				[
+					wl.residual.gated,
+					wl.residual.gradients.product,
+					wl.residual.gradients.gated,
+					width,
+					count,
+				],
+				computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), this.#limits),
+			)
 
-		// Backward through ffn_gate + ffn_up -> dNormed
-		this.#linearGroupBackward(batch, {
-			runs: block.gate,
-			columns: dimension,
-			count,
-			xOffset: wl.residual.normed,
-			dyOffset: wl.residual.gradients.gated,
-			dyStride: 2 * width,
-			dxOffset: wl.residual.gradients.normed,
-			layer,
-			slices: [
-				{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
-				{ target: 'ffn_up', start: width, rows: width, offset: width },
-			],
-			wl,
-		})
+			// Backward through ffn_gate + ffn_up -> dNormed
+			this.#linearGroupBackward(batch, {
+				runs: block.gate,
+				columns: dimension,
+				count,
+				xOffset: wl.residual.normed,
+				dyOffset: wl.residual.gradients.gated,
+				dyStride: 2 * width,
+				dxOffset: wl.residual.gradients.normed,
+				layer,
+				slices: [
+					{ target: 'ffn_gate', start: 0, rows: width, offset: 0 },
+					{ target: 'ffn_up', start: width, rows: width, offset: width },
+				],
+				wl,
+			})
+		}
 
 		// Copy dOut into dXMid, then accumulate normBwd.dx into dXMid
 		this.#dispatchCorePass(
@@ -3368,6 +3589,458 @@ export class GraphicsBackward implements BackwardInterface {
 			width: dimension,
 			accumulateDx: true,
 		})
+	}
+
+	// Routes the normalized rows through an expert block and writes each routed item's gate and up
+	// rows, SwiGLU product, and expert output into the workspace's expert rows.
+	#expertRows(
+		batch: BackwardPassBatchInterface,
+		layer: number,
+		experts: ExpertFeedLayout,
+		count: number,
+		wl: GraphicsWorkLayout,
+	): void {
+		const { dimension, width, moe } = this.#context.architecture
+		const rows = wl.experts
+		if (moe === undefined || rows === undefined) return
+		const state = this.#stateBinding()
+		const items = count * moe.active
+		this.#linearGroupForward(batch, {
+			runs: [experts.router],
+			columns: dimension,
+			count,
+			inputOffset: wl.residual.normed,
+			outputOffset: rows.scores,
+			outputStride: moe.experts,
+			layer,
+			slices: [{ target: 'ffn_gate_inp', start: 0, rows: moe.experts, offset: 0 }],
+			wl,
+		})
+		for (const pass of buildRoutePasses(this.#limits, state, {
+			logits: { offset: rows.scores, stride: moe.experts },
+			routes: rows.routes,
+			weights: rows.weights,
+			count,
+			experts: moe.experts,
+			active: moe.active,
+			fault: rows.counts + moe.experts + 1,
+			mask: rows.counts + moe.experts + 2,
+			lists: { counts: rows.counts, items: rows.lists },
+		})) {
+			this.#dispatchCorePass(batch, pass)
+		}
+		const source = { offset: wl.residual.normed, stride: dimension, spread: moe.active }
+		this.#expertProject(batch, layer, 'ffn_gate_exps', experts, wl, {
+			columns: dimension,
+			count: items,
+			source,
+			destination: { offset: rows.gated, stride: 2 * width },
+		})
+		this.#expertProject(batch, layer, 'ffn_up_exps', experts, wl, {
+			columns: dimension,
+			count: items,
+			source,
+			destination: { offset: rows.gated + width, stride: 2 * width },
+		})
+		this.#dispatchCorePass(
+			batch,
+			buildGatePass(this.#limits, state, {
+				source: rows.gated,
+				destination: rows.product,
+				width,
+				count: items,
+			}),
+		)
+		this.#expertProject(batch, layer, 'ffn_down_exps', experts, wl, {
+			columns: width,
+			count: items,
+			source: { offset: rows.product, stride: width, spread: 1 },
+			destination: { offset: rows.output, stride: dimension },
+		})
+	}
+
+	// Resolves a stacked target's weights: its active or overlaid section slab, or the frozen base.
+	#expertStack(
+		layer: number,
+		target: StackedTarget,
+		experts: ExpertFeedLayout,
+		columns: number,
+	): readonly [stack: StackedMatrixLayout, buffer: number] {
+		const base = this.#stackOf(experts, target)
+		const section = this.#resolveSectionSource(layer, target)
+		return section === undefined
+			? [{ ...base, offset: base.offset - this.#baseByteOffset }, 1]
+			: [
+					{
+						offset: section.offset * 4,
+						format: 'F32',
+						rows: base.rows,
+						experts: base.experts,
+						stride: 4 * base.rows * columns,
+					},
+					section.buffer,
+				]
+	}
+
+	// Returns a stacked LoRA pair's down and up slabs in device buffer 2.
+	#expertPair(
+		pair: GraphicsAdapterSlot,
+	): readonly [down: StackedMatrixLayout, up: StackedMatrixLayout] {
+		const experts = pair.experts ?? 1
+		return [
+			{
+				offset: pair.down.offset * 4,
+				format: 'F32',
+				rows: pair.rank,
+				experts,
+				stride: 4 * pair.rank * pair.columns,
+			},
+			{
+				offset: pair.up.offset * 4,
+				format: 'F32',
+				rows: pair.rows,
+				experts,
+				stride: 4 * pair.rows * pair.rank,
+			},
+		]
+	}
+
+	// Multiplies routed items by a stacked target's expert slices, adding its stacked LoRA update.
+	#expertProject(
+		batch: BackwardPassBatchInterface,
+		layer: number,
+		target: StackedTarget,
+		experts: ExpertFeedLayout,
+		wl: GraphicsWorkLayout,
+		options: {
+			readonly columns: number
+			readonly count: number
+			readonly source: { readonly offset: number; readonly stride: number; readonly spread: number }
+			readonly destination: { readonly offset: number; readonly stride: number }
+		},
+	): void {
+		const { columns, count, source, destination } = options
+		const rows = wl.experts
+		if (rows === undefined) return
+		const state = this.#stateBinding()
+		const [stack, buffer] = this.#expertStack(layer, target, experts, columns)
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, stack, {
+				columns,
+				count,
+				routes: rows.routes,
+				source,
+				destination,
+				accumulate: false,
+				transpose: false,
+				buffer,
+			}),
+		)
+		const pair = this.#adapterIndex.get(`${layer}:${target}`)
+		if (pair === undefined) return
+		const [down, up] = this.#expertPair(pair)
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, down, {
+				columns,
+				count,
+				routes: rows.routes,
+				source,
+				destination: { offset: wl.adapter.forward, stride: pair.rank },
+				accumulate: false,
+				transpose: false,
+				buffer: 2,
+			}),
+		)
+		this.#scaleRows(batch, wl.adapter.forward, count, pair.rank, pair.alpha / pair.rank)
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, up, {
+				columns: pair.rank,
+				count,
+				routes: rows.routes,
+				source: { offset: wl.adapter.forward, stride: pair.rank, spread: 1 },
+				destination,
+				accumulate: true,
+				transpose: false,
+				buffer: 2,
+			}),
+		)
+	}
+
+	// Writes a stacked target's input gradient per routed item and adds its stacked section and LoRA
+	// weight gradients, each expert summing only the items routed to it.
+	#expertGradient(
+		batch: BackwardPassBatchInterface,
+		layer: number,
+		target: StackedTarget,
+		experts: ExpertFeedLayout,
+		wl: GraphicsWorkLayout,
+		options: {
+			readonly rows: number
+			readonly columns: number
+			readonly count: number
+			readonly input: { readonly offset: number; readonly stride: number; readonly spread: number }
+			readonly gradient: { readonly offset: number; readonly stride: number }
+			readonly destination: { readonly offset: number; readonly stride: number }
+			readonly accumulate: boolean
+		},
+	): void {
+		const { rows, columns, count, input, gradient, destination, accumulate } = options
+		const scratch = wl.experts
+		if (scratch === undefined) return
+		const state = this.#stateBinding()
+		const upstream = { ...gradient, spread: 1 }
+		const section = this.#resolveSectionSource(layer, target)
+		if (section?.active !== undefined) {
+			this.#dispatchMixture(batch, 'outer', {
+				source: gradient,
+				output: input,
+				destination: section.active.offset,
+				rows,
+				columns,
+				count,
+				scale: 1,
+			})
+		}
+		const [stack, buffer] = this.#expertStack(layer, target, experts, columns)
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, stack, {
+				columns,
+				count,
+				routes: scratch.routes,
+				source: upstream,
+				destination,
+				accumulate,
+				transpose: true,
+				buffer,
+			}),
+		)
+		const pair = this.#adapterIndex.get(`${layer}:${target}`)
+		if (pair === undefined) return
+		const [down, up] = this.#expertPair(pair)
+		const factor = pair.alpha / pair.rank
+		const hidden = { offset: wl.adapter.forward, stride: pair.rank, spread: 1 }
+		const lowered = { offset: wl.adapter.backward, stride: pair.rank, spread: 1 }
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, down, {
+				columns,
+				count,
+				routes: scratch.routes,
+				source: input,
+				destination: hidden,
+				accumulate: false,
+				transpose: false,
+				buffer: 2,
+			}),
+		)
+		this.#scaleRows(batch, hidden.offset, count, pair.rank, factor)
+		this.#dispatchMixture(batch, 'outer', {
+			source: gradient,
+			output: hidden,
+			destination: pair.up.offset,
+			rows,
+			columns: pair.rank,
+			count,
+			scale: 1,
+		})
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, up, {
+				columns: pair.rank,
+				count,
+				routes: scratch.routes,
+				source: upstream,
+				destination: lowered,
+				accumulate: false,
+				transpose: true,
+				buffer: 2,
+			}),
+		)
+		this.#scaleRows(batch, lowered.offset, count, pair.rank, factor)
+		this.#dispatchMixture(batch, 'outer', {
+			source: lowered,
+			output: input,
+			destination: pair.down.offset,
+			rows: pair.rank,
+			columns,
+			count,
+			scale: 1,
+		})
+		this.#dispatchCorePass(
+			batch,
+			buildExpertPass(this.#limits, state, down, {
+				columns,
+				count,
+				routes: scratch.routes,
+				source: lowered,
+				destination,
+				accumulate: true,
+				transpose: true,
+				buffer: 2,
+			}),
+		)
+	}
+
+	// Runs an expert block's backward from the upstream rows into `wl.residual.gradients.normed`:
+	// the mixture, the down, SwiGLU, gate, and up backward per routed item, and the router Jacobian.
+	#expertBackward(
+		batch: BackwardPassBatchInterface,
+		layer: number,
+		experts: ExpertFeedLayout,
+		count: number,
+		wl: GraphicsWorkLayout,
+	): void {
+		const { dimension, width, moe } = this.#context.architecture
+		const scratch = wl.experts
+		if (moe === undefined || scratch === undefined) return
+		const state = this.#stateBinding()
+		const items = count * moe.active
+		const upstream = this.#branchGradient(batch, wl.residual.gradients.output, count, wl)
+		this.#expertRows(batch, layer, experts, count, wl)
+		this.#dispatchMixture(batch, 'combine', {
+			source: { offset: upstream, stride: dimension },
+			output: { offset: scratch.output, stride: dimension, spread: 1 },
+			destination: scratch.gradients.output,
+			destinationStride: dimension,
+			columns: dimension,
+			count,
+		})
+		this.#expertGradient(batch, layer, 'ffn_down_exps', experts, wl, {
+			rows: dimension,
+			columns: width,
+			count: items,
+			input: { offset: scratch.product, stride: width, spread: 1 },
+			gradient: { offset: scratch.gradients.output, stride: dimension },
+			destination: { offset: scratch.gradients.product, stride: width },
+			accumulate: false,
+		})
+		this.#dispatchBackwardPass(
+			batch,
+			'swigluBwd',
+			'main',
+			[state],
+			[scratch.gated, scratch.gradients.product, scratch.gradients.gated, width, items],
+			computePassGroups(Math.ceil((items * width) / PASS_WORKGROUP), this.#limits),
+		)
+		const input = { offset: wl.residual.normed, stride: dimension, spread: moe.active }
+		this.#expertGradient(batch, layer, 'ffn_gate_exps', experts, wl, {
+			rows: width,
+			columns: dimension,
+			count: items,
+			input,
+			gradient: { offset: scratch.gradients.gated, stride: 2 * width },
+			destination: { offset: scratch.gradients.output, stride: dimension },
+			accumulate: false,
+		})
+		this.#expertGradient(batch, layer, 'ffn_up_exps', experts, wl, {
+			rows: width,
+			columns: dimension,
+			count: items,
+			input,
+			gradient: { offset: scratch.gradients.gated + width, stride: 2 * width },
+			destination: { offset: scratch.gradients.output, stride: dimension },
+			accumulate: true,
+		})
+		this.#dispatchMixture(batch, 'router', {
+			destination: scratch.gradients.scores,
+			destinationStride: moe.experts,
+			count,
+		})
+		this.#linearGroupBackward(batch, {
+			runs: [experts.router],
+			columns: dimension,
+			count,
+			xOffset: wl.residual.normed,
+			dyOffset: scratch.gradients.scores,
+			dyStride: moe.experts,
+			dxOffset: wl.residual.gradients.normed,
+			layer,
+			slices: [{ target: 'ffn_gate_inp', start: 0, rows: moe.experts, offset: 0 }],
+			wl,
+		})
+		this.#dispatchMixture(batch, 'gather', {
+			source: { offset: scratch.gradients.output, stride: dimension },
+			destination: wl.residual.gradients.normed,
+			destinationStride: dimension,
+			columns: dimension,
+			count,
+			accumulate: true,
+		})
+	}
+
+	// Dispatches one `mixtureBwd` entry over the workspace's routes, routing weights, and item lists;
+	// `outer` binds the gradient slab beside the state and always adds into it, so gradients sum
+	// across segments and examples and an expert no item routed to keeps its value.
+	#dispatchMixture(
+		batch: BackwardPassBatchInterface,
+		entry: 'combine' | 'router' | 'gather' | 'outer',
+		options: {
+			readonly source?: { readonly offset: number; readonly stride: number }
+			readonly output?: {
+				readonly offset: number
+				readonly stride: number
+				readonly spread: number
+			}
+			readonly destination: number
+			readonly destinationStride?: number
+			readonly rows?: number
+			readonly columns?: number
+			readonly count: number
+			readonly scale?: number
+			readonly accumulate?: boolean
+		},
+	): void {
+		const { moe } = this.#context.architecture
+		const scratch = this.#workLayout?.experts
+		if (moe === undefined || scratch === undefined) return
+		const { source, output, destination, destinationStride = 0, rows = 0, columns = 0 } = options
+		const { count, scale = 1, accumulate = false } = options
+		const items = count * moe.active
+		const groups =
+			entry === 'combine'
+				? computePassGroups(items, this.#limits)
+				: entry === 'router'
+					? computePassGroups(Math.ceil(count / PASS_WORKGROUP), this.#limits)
+					: entry === 'gather'
+						? computePassGroups(Math.ceil((count * columns) / PASS_WORKGROUP), this.#limits)
+						: computePassGroups(
+								Math.ceil((moe.experts * rows * columns) / PASS_WORKGROUP),
+								this.#limits,
+							)
+		this.#dispatchBackwardPass(
+			batch,
+			'mixtureBwd',
+			entry,
+			entry === 'outer'
+				? [this.#stateBinding(), { buffer: 3, offset: 0, size: this.#gradBuf.size }]
+				: [this.#stateBinding()],
+			[
+				source?.offset ?? 0,
+				source?.stride ?? 0,
+				output?.offset ?? 0,
+				output?.stride ?? 0,
+				scratch.weights,
+				scratch.gradients.weights,
+				scratch.routes,
+				scratch.counts,
+				scratch.lists,
+				destination,
+				destinationStride,
+				count,
+				moe.active,
+				moe.experts,
+				rows,
+				columns,
+				output?.spread ?? 1,
+				readFloatBits(scale),
+				entry === 'outer' || accumulate ? 1 : 0,
+			],
+			groups,
+		)
 	}
 
 	// Runs final RMSNorm + strip-mined cross-entropy forward & backward on GPU.
@@ -3395,6 +4068,8 @@ export class GraphicsBackward implements BackwardInterface {
 		const batchSize = wl.readout.batch
 		const singleStrip = vocabulary <= stripWidth
 		const vocabPairs = Math.ceil(vocabulary / 2)
+		const { logit } = resolveArchitectureScales(this.#context.architecture)
+		const inverse = logit === 1 ? 1 : 1 / logit
 		const numStrips = Math.ceil(vocabulary / stripWidth)
 		const statsOffset = BACKWARD_LIMITS.scalarWords
 		const logprobsOffset = BACKWARD_LIMITS.scalarWords + batchSize * 3
@@ -3455,6 +4130,7 @@ export class GraphicsBackward implements BackwardInterface {
 						wl.readout.logits,
 						batchCount,
 					)
+					this.#scaleRows(batch, wl.readout.logits, batchCount, vRows, inverse)
 					if (useCache) {
 						this.#dispatchBackwardPass(
 							batch,
@@ -3567,6 +4243,7 @@ export class GraphicsBackward implements BackwardInterface {
 								wl.readout.logits,
 								batchCount,
 							)
+							this.#scaleRows(batch, wl.readout.logits, batchCount, vRows, inverse)
 						}
 						this.#dispatchBackwardPass(
 							batch,
@@ -3588,6 +4265,7 @@ export class GraphicsBackward implements BackwardInterface {
 							computePassGroups(Math.ceil((batchCount * vRows) / PASS_WORKGROUP), this.#limits),
 						)
 					}
+					this.#scaleRows(batch, wl.readout.logits, batchCount, vRows, inverse)
 					if (readoutSec === undefined && readoutBase.format === 'Q8_0') {
 						this.#dispatchReadoutQ8Transpose(
 							batch,
@@ -4027,7 +4705,7 @@ export class GraphicsBackward implements BackwardInterface {
 					queries,
 					groups,
 					head,
-					readFloatBits(1 / Math.sqrt(head)),
+					readFloatBits(architecture.scales?.attention ?? 1 / Math.sqrt(head)),
 					wl.attention.deltas,
 				],
 				computePassGroups(segLen * queries, this.#limits),
@@ -4080,6 +4758,13 @@ export class GraphicsBackward implements BackwardInterface {
 				slices: [{ target: 'attn_output', start: 0, rows: dimension, offset: 0 }],
 				wl,
 			})
+			this.#scaleRows(
+				batch,
+				wl.residual.middle,
+				segLen,
+				dimension,
+				resolveArchitectureScales(architecture).residual,
+			)
 			this.#dispatchCorePass(
 				batch,
 				buildAddPass(this.#limits, state, {
@@ -4098,7 +4783,7 @@ export class GraphicsBackward implements BackwardInterface {
 				columns: qWidth,
 				count: segLen,
 				xOffset: outInput,
-				dyOffset: wl.residual.gradients.middle,
+				dyOffset: this.#branchGradient(batch, wl.residual.gradients.middle, segLen, wl),
 				dyStride: dimension,
 				dxOffset: wl.attention.gradients.output,
 				layer,
@@ -4155,7 +4840,7 @@ export class GraphicsBackward implements BackwardInterface {
 				queries,
 				groups,
 				head,
-				readFloatBits(1 / Math.sqrt(head)),
+				readFloatBits(architecture.scales?.attention ?? 1 / Math.sqrt(head)),
 				wl.attention.deltas,
 			]
 			this.#dispatchBackwardPass(
@@ -4689,6 +5374,13 @@ export class GraphicsBackward implements BackwardInterface {
 				slices: [{ target: 'ssm_out', start: 0, rows: dimension, offset: 0 }],
 				wl,
 			})
+			this.#scaleRows(
+				batch,
+				wl.residual.middle,
+				segLen,
+				dimension,
+				resolveArchitectureScales(architecture).residual,
+			)
 			this.#dispatchCorePass(
 				batch,
 				buildAddPass(this.#limits, state, {
@@ -4736,7 +5428,7 @@ export class GraphicsBackward implements BackwardInterface {
 				columns: inner,
 				count: segLen,
 				xOffset: wl.residual.product,
-				dyOffset: wl.residual.gradients.middle,
+				dyOffset: this.#branchGradient(batch, wl.residual.gradients.middle, segLen, wl),
 				dyStride: dimension,
 				dxOffset: wl.residual.gradients.product,
 				layer,
@@ -5028,6 +5720,17 @@ export class GraphicsBackward implements BackwardInterface {
 	): void {
 		const { dimension } = this.#context.architecture
 		if (this.#dResidualBuf === undefined) return
+		const { embedding } = resolveArchitectureScales(this.#context.architecture)
+		if (embedding !== 1) {
+			this.#dispatchBackwardPass(
+				batch,
+				'scaleCopy',
+				'main',
+				[{ buffer: 9, offset: 0, size: this.#dResidualBuf.size }],
+				[0, dimension, 0, dimension, totalLen, dimension, readFloatBits(embedding), 0],
+				computePassGroups(Math.ceil((totalLen * dimension) / PASS_WORKGROUP), this.#limits),
+			)
+		}
 		this.#dispatchBackwardPass(
 			batch,
 			'scatterEmb',
@@ -5042,21 +5745,14 @@ export class GraphicsBackward implements BackwardInterface {
 		)
 	}
 
-	// Reads back ONLY the 12-byte scalar header (`[loss, tokens, normSquared]`) through #scalarStaging.
-	async #readScalars(): Promise<Float32Array> {
+	// Reads back the 12-byte scalar header (`[loss, tokens, normSquared]`) through #scalarStaging, or
+	// `bytes` of it up to the staging buffer's 16.
+	async #readScalars(bytes: number = BACKWARD_LIMITS.scalarBytes): Promise<Float32Array> {
 		const encoder = this.#device.createCommandEncoder()
-		encoder.copyBufferToBuffer(
-			this.#scalarBuf,
-			0,
-			this.#scalarStaging,
-			0,
-			BACKWARD_LIMITS.scalarBytes,
-		)
+		encoder.copyBufferToBuffer(this.#scalarBuf, 0, this.#scalarStaging, 0, bytes)
 		this.#device.queue.submit([encoder.finish()])
-		await this.#scalarStaging.mapAsync(PASS_USAGE.map, 0, BACKWARD_LIMITS.scalarBytes)
-		const copy = new Float32Array(
-			this.#scalarStaging.getMappedRange(0, BACKWARD_LIMITS.scalarBytes).slice(0),
-		)
+		await this.#scalarStaging.mapAsync(PASS_USAGE.map, 0, bytes)
+		const copy = new Float32Array(this.#scalarStaging.getMappedRange(0, bytes).slice(0))
 		this.#scalarStaging.unmap()
 		return copy
 	}

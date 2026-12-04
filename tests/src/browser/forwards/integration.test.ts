@@ -1,6 +1,7 @@
 import type { CacheFormat, ImageEmbedding } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
+	ADAPTER_TARGET_SPECS,
 	Adapter,
 	Backbone,
 	BatchScheduler,
@@ -22,6 +23,7 @@ import {
 	readDeviceLimits,
 	Sampler,
 	Section,
+	STACKED_TARGETS,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -31,10 +33,13 @@ import {
 	buildTinyHybridBase,
 	checkPassOutput,
 	collectGeneration,
+	computeMoEReference,
 	createBackboneOptions,
+	createRecordingExpertPager,
 	createScriptedDrafter,
 	matchesBits,
 	PASS_BLOCK_TOKENS,
+	QUANT_MOE_ARCHITECTURE,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
@@ -1409,45 +1414,260 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		},
 	)
 
-	it('refuses MoE architectures and non-default architecture scales with UNSUPPORTED', async () => {
-		const moeOptions = await createBackboneOptions(
+	it('predicts the logits of the F32 granitemoe base within 2e-3 of the strict CPU forward, cold and stepped', async () => {
+		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
+		const cpuOptions = await createBackboneOptions(bytes, 16)
+		const gpuOptions = await createBackboneOptions(bytes, 16)
+		await gpuOptions.executor.destroy()
+		const cpu = new KernelForward(cpuOptions)
+		const gpu = await createGraphicsForward(gpuOptions)
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOptions.executor.destroy()
+		})
+		const sequence = [1, 5, 9, 2, 7, 3]
+		const expected = await cpu.predict({ sequence, past: 0, check: () => undefined })
+		const actual = await gpu.predict({ sequence, past: 0, check: () => undefined })
+		const scale = Math.max(1, ...Array.from(expected, Math.abs))
+		expect(actual.every(Number.isFinite)).toBe(true)
+		expect(compareVectors(expected, actual).maxDiff).toBeLessThan(2e-3 * scale)
+		const step = await gpu.predict({
+			sequence: [...sequence, 4],
+			past: sequence.length,
+			check: () => undefined,
+		})
+		const stepped = await cpu.predict({
+			sequence: [...sequence, 4],
+			past: 0,
+			check: () => undefined,
+		})
+		expect(compareVectors(stepped, step).maxDiff).toBeLessThan(2e-3 * scale)
+	})
+
+	// A Q4_K or Q6_K multiply reads its activations unrounded on the device, as MULTIPLY_SOURCES
+	// states, where the CPU rounds them to Q8_K first (ACTIVATION_FORMATS), so the quantized base is
+	// held to the double-precision reference over the same decoded weights instead of the CPU forward.
+	it.for([
+		['the F32 granitemoe base', TINY_MOE_ARCHITECTURE, 'F32'],
+		['the Q4_K and Q6_K granitemoe base', QUANT_MOE_ARCHITECTURE, 'Q4_K'],
+	] as const)(
+		'predicts the logits of %s within 2e-3 of the double-precision reference and lands a shifted sequence past it',
+		async ([, architecture, format]) => {
+			const bytes = buildMoEBase({ architecture, format, seed: 11 })
+			const options = await createBackboneOptions(bytes, 16)
+			await options.executor.destroy()
+			const gpu = await createGraphicsForward(options)
+			onTestFinished(() => gpu.destroy())
+			const sequence = [1, 5, 9, 2, 7, 3]
+			const reference = Float32Array.from(
+				requireValue(computeMoEReference(bytes, sequence).at(-1), 'the reference logits'),
+			)
+			const scale = Math.max(1, ...Array.from(reference, Math.abs))
+			const logits = await gpu.predict({ sequence, past: 0, check: () => undefined })
+			expect(compareVectors(reference, logits).maxDiff).toBeLessThan(2e-3 * scale)
+			const shifted = await gpu.predict({
+				sequence: [...sequence.slice(1), 1],
+				past: 0,
+				check: () => undefined,
+			})
+			expect(compareVectors(reference, shifted).maxDiff).toBeGreaterThan(2e-3 * scale)
+		},
+	)
+
+	it('replays each layer predicted and routed experts to its pager in the order the CPU forward stages and verifies them', async () => {
+		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
+		const cpuOptions = await createBackboneOptions(bytes, 16)
+		const gpuOptions = await createBackboneOptions(bytes, 16)
+		await gpuOptions.executor.destroy()
+		const cpuPager = createRecordingExpertPager()
+		const gpuPager = createRecordingExpertPager()
+		const cpu = new KernelForward({ ...cpuOptions, pager: cpuPager.pager })
+		const gpu = await createGraphicsForward({ ...gpuOptions, pager: gpuPager.pager })
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOptions.executor.destroy()
+		})
+		await cpu.predict({ sequence: [4], past: 0, check: () => undefined })
+		await gpu.predict({ sequence: [4], past: 0, check: () => undefined })
+		await cpu.predict({ sequence: [9, 2, 7], past: 0, check: () => undefined })
+		await gpu.predict({ sequence: [9, 2, 7], past: 0, check: () => undefined })
+		expect(gpuPager.verifications.map((entry) => entry.layer)).toStrictEqual([0, 1, 0, 1])
+		expect(gpuPager.stages).toStrictEqual(cpuPager.stages)
+		expect(gpuPager.verifications).toStrictEqual(cpuPager.verifications)
+	})
+
+	it('predicts the F32 granitemoe base under a stacked gate, up, and down LoRA adapter within 2e-3 of the strict CPU forward, cold and stepped, each stacked target alone shifting the logits past that bound', async () => {
+		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
+		const cpuOptions = await createBackboneOptions(bytes, 16)
+		const gpuOptions = await createBackboneOptions(bytes, 16)
+		await gpuOptions.executor.destroy()
+		const { dimension, width } = TINY_MOE_ARCHITECTURE
+		const { experts } = requireValue(TINY_MOE_ARCHITECTURE.moe, 'the expert block')
+		const pairs = [0, 1].flatMap((layer) =>
+			STACKED_TARGETS.map((target, index) => {
+				const columns = target === 'ffn_down_exps' ? width : dimension
+				const rows = target === 'ffn_down_exps' ? dimension : width
+				const offset = 3 * layer + index
+				return {
+					name: `blk.${layer}.${target}.weight`,
+					layer,
+					group: ADAPTER_TARGET_SPECS[target].group,
+					slot: ADAPTER_TARGET_SPECS[target].slot,
+					target,
+					columns,
+					rows,
+					rank: 2,
+					alpha: 16,
+					experts,
+					down: Float32Array.from(
+						{ length: experts * 2 * columns },
+						(_, i) => (((i + offset) % 7) - 3) * 0.0625,
+					),
+					up: Float32Array.from(
+						{ length: experts * rows * 2 },
+						(_, i) => (((i + offset) % 5) - 2) * 0.125,
+					),
+				}
+			}),
+		)
+		const adapter = new Adapter({ digest: 'a'.repeat(64), family: 'granitemoe', alpha: 16, pairs })
+		const cpu = new KernelForward({ ...cpuOptions, adapter })
+		const gpu = await createGraphicsForward({ ...gpuOptions, adapter })
+		const base = await createGraphicsForward(gpuOptions)
+		onTestFinished(async () => {
+			await base.destroy()
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOptions.executor.destroy()
+		})
+		const sequence = [1, 5, 9, 2, 7, 3]
+		const expected = await cpu.predict({ sequence, past: 0, check: () => undefined })
+		const actual = await gpu.predict({ sequence, past: 0, check: () => undefined })
+		const bound = 2e-3 * Math.max(1, ...Array.from(expected, Math.abs))
+		expect(actual.every(Number.isFinite)).toBe(true)
+		expect(compareVectors(expected, actual).maxDiff).toBeLessThan(bound)
+		const step = await gpu.predict({
+			sequence: [...sequence, 4],
+			past: sequence.length,
+			check: () => undefined,
+		})
+		const stepped = await cpu.predict({
+			sequence: [...sequence, 4],
+			past: 0,
+			check: () => undefined,
+		})
+		expect(compareVectors(stepped, step).maxDiff).toBeLessThan(bound)
+
+		// The parity is no tautology: the whole adapter, and each stacked target's pairs alone, move the
+		// device logits off the unadapted base past the bound the parity holds.
+		const baseLogits = await base.predict({ sequence, past: 0, check: () => undefined })
+		expect(compareVectors(baseLogits, actual).maxDiff).toBeGreaterThan(bound)
+		const adapt = requireValue(base.adapt, 'the graphics forward adapt')
+		for (const [index, target] of STACKED_TARGETS.entries()) {
+			await adapt.call(base, {
+				adapter: new Adapter({
+					digest: `${index + 1}`.repeat(64),
+					family: 'granitemoe',
+					alpha: 16,
+					pairs: pairs.filter((pair) => pair.target === target),
+				}),
+			})
+			const shifted = await base.predict({ sequence, past: 0, check: () => undefined })
+			expect(compareVectors(baseLogits, shifted).maxDiff).toBeGreaterThan(bound)
+		}
+	})
+
+	it('predicts the F32 granitemoe base under a stacked gate, up, and down section patch within 2e-3 of the strict CPU forward, cold and stepped, each stacked target alone shifting the logits past that bound', async () => {
+		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
+		const cpuOptions = await createBackboneOptions(bytes, 16)
+		const gpuOptions = await createBackboneOptions(bytes, 16)
+		await gpuOptions.executor.destroy()
+		const { dimension, width } = TINY_MOE_ARCHITECTURE
+		const { experts } = requireValue(TINY_MOE_ARCHITECTURE.moe, 'the expert block')
+		const entries = [0, 1].flatMap((layer) =>
+			STACKED_TARGETS.map((target, index) => {
+				const rows = target === 'ffn_down_exps' ? dimension : width
+				const columns = target === 'ffn_down_exps' ? width : dimension
+				const offset = 3 * layer + index
+				return {
+					name: `blk.${layer}.${target}.weight`,
+					layer,
+					target,
+					rows,
+					columns,
+					experts,
+					values: Float32Array.from(
+						{ length: experts * rows * columns },
+						(_, i) => (((i + offset) % 9) - 4) * 0.0390625,
+					),
+				}
+			}),
+		)
+		const patch = new Section({ digest: 'b'.repeat(64), family: 'granitemoe', entries })
+		const cpu = new KernelForward({ ...cpuOptions, patch })
+		const gpu = await createGraphicsForward({ ...gpuOptions, patch })
+		const base = await createGraphicsForward(gpuOptions)
+		onTestFinished(async () => {
+			await base.destroy()
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOptions.executor.destroy()
+		})
+		const sequence = [1, 5, 9, 2, 7, 3]
+		const expected = await cpu.predict({ sequence, past: 0, check: () => undefined })
+		const actual = await gpu.predict({ sequence, past: 0, check: () => undefined })
+		const bound = 2e-3 * Math.max(1, ...Array.from(expected, Math.abs))
+		expect(actual.every(Number.isFinite)).toBe(true)
+		expect(compareVectors(expected, actual).maxDiff).toBeLessThan(bound)
+		const step = await gpu.predict({
+			sequence: [...sequence, 4],
+			past: sequence.length,
+			check: () => undefined,
+		})
+		const stepped = await cpu.predict({
+			sequence: [...sequence, 4],
+			past: 0,
+			check: () => undefined,
+		})
+		expect(compareVectors(stepped, step).maxDiff).toBeLessThan(bound)
+
+		// The parity is no tautology: the whole patch, and each stacked target's entries alone, move the
+		// device logits off the unpatched base past the bound the parity holds.
+		const baseLogits = await base.predict({ sequence, past: 0, check: () => undefined })
+		expect(compareVectors(baseLogits, actual).maxDiff).toBeGreaterThan(bound)
+		const section = requireValue(base.section, 'the graphics forward section')
+		for (const [index, target] of STACKED_TARGETS.entries()) {
+			await section.call(base, {
+				patch: new Section({
+					digest: `${index + 1}`.repeat(64),
+					family: 'granitemoe',
+					entries: entries.filter((entry) => entry.target === target),
+				}),
+			})
+			const shifted = await base.predict({ sequence, past: 0, check: () => undefined })
+			expect(compareVectors(baseLogits, shifted).maxDiff).toBeGreaterThan(bound)
+		}
+	})
+
+	it('rejects a forward whose router reads a non-finite logit with ARGUMENT and falls back to no CPU path', async () => {
+		const options = await createBackboneOptions(
 			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
 			16,
 		)
-		await moeOptions.executor.destroy()
-		await expect(createGraphicsForward(moeOptions)).rejects.toMatchObject({
-			code: 'UNSUPPORTED',
-		})
-
-		const denseOptions = await createBackboneOptions(buildTinyBase(), 16)
-		await denseOptions.executor.destroy()
-		const scaledOptions = {
-			...denseOptions,
-			context: {
-				...denseOptions.context,
-				architecture: {
-					...denseOptions.context.architecture,
-					scales: Object.freeze({ embedding: 12, attention: 0.125, residual: 0.22, logit: 6 }),
-				},
-			},
-		}
-		await expect(createGraphicsForward(scaledOptions)).rejects.toMatchObject({
-			code: 'UNSUPPORTED',
-		})
-
-		const attentionScaledOptions = {
-			...denseOptions,
-			context: {
-				...denseOptions.context,
-				architecture: {
-					...denseOptions.context.architecture,
-					scales: Object.freeze({ embedding: 1, attention: 0.0625, residual: 1, logit: 1 }),
-				},
-			},
-		}
-		await expect(createGraphicsForward(attentionScaledOptions)).rejects.toMatchObject({
-			code: 'UNSUPPORTED',
-		})
+		await options.executor.destroy()
+		const router = requireValue(options.weights.blocks[0]?.experts, 'the expert block').router
+		new Float32Array(
+			options.context.memory.buffer,
+			router.offset,
+			options.context.architecture.dimension,
+		).fill(Number.NaN)
+		const gpu = await createGraphicsForward(options)
+		onTestFinished(() => gpu.destroy())
+		await expect(
+			gpu.predict({ sequence: [1, 5], past: 0, check: () => undefined }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
 	})
 
 	it('keeps a borrowed GPUDevice usable after destroy and destroys an owned GPUDevice', async () => {

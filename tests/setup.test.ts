@@ -316,6 +316,9 @@ import {
 	buildMoEBase,
 	computeMoEReference,
 	createRecordingExpertPager,
+	SilentPager,
+	stageNothing,
+	verifyNothing,
 	writeMoEFormatSlice,
 } from './setup.js'
 import {
@@ -338,6 +341,7 @@ import {
 	createTokenizer,
 	GGUF_KEYS,
 	digestBytes,
+	isExpertPager,
 	KERNEL_PROGRAM,
 	KernelForward,
 	MEMORY_ALIGNMENT,
@@ -2935,5 +2939,20 @@ describe('setup MoE fixtures', () => {
 		expect(sliceBytes.some((byte) => byte !== 0)).toBe(true)
 		writeMoEFormatSlice(sliceBytes, 0, 'Q8_0', 256, 7)
 		expect(sliceBytes.some((byte) => byte !== 0)).toBe(true)
+	})
+
+	it('supplies inert pager members and a prototype-carried pager that stage nothing and verify zero tallies', () => {
+		const silent = new SilentPager()
+		expect(stageNothing()).toBeUndefined()
+		expect(verifyNothing()).toStrictEqual({ hits: 0, misses: 0 })
+		expect(silent.stage()).toBeUndefined()
+		expect(silent.verify()).toStrictEqual({ hits: 0, misses: 0 })
+		expect(Object.hasOwn(silent, 'stage') || Object.hasOwn(silent, 'verify')).toBe(false)
+		expect(
+			[{ stage: stageNothing }, { stage: stageNothing, verify: verifyNothing }, silent].every(
+				(value) => isExpertPager(value),
+			),
+		).toBe(true)
+		expect(isExpertPager({ verify: verifyNothing })).toBe(false)
 	})
 })

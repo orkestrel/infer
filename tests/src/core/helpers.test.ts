@@ -530,6 +530,24 @@ import {
 	scaleSlice,
 	TOKENIZER_PATTERNS,
 	WASM_OPCODES,
+	buildAttendPass,
+	buildFeedPasses,
+	buildExpertFeedPasses,
+	buildExpertLoraPasses,
+	buildExpertPass,
+	buildFactorPass,
+	buildMixturePass,
+	buildPassWeights,
+	buildResidualPasses,
+	buildRoutePasses,
+	buildRouterPasses,
+	computeExpertScratch,
+	computeLedgerLength,
+	EXPERT_SOURCES,
+	isStackedTarget,
+	readExpertLedger,
+	repackQ8_0Run,
+	STACKED_TARGETS,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -11327,6 +11345,746 @@ describe('planPasses', () => {
 		})
 		expect(spans).toStrictEqual([passes.length])
 		expect(passes.every((pass) => pass.program === 'embed')).toBe(true)
+	})
+
+	it('ends the embedding span of a granitemoe base with its embedding factor and plans its experts', async () => {
+		const options = await createBackboneOptions(buildMoEBase(), 8)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const { passes, spans } = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 8,
+			limits: PASS_LIMITS,
+			count: 3,
+			past: 0,
+			depth: architecture.layers,
+		})
+		const [embedded = 0] = spans
+		const factor = passes[embedded - 1]
+		expect(factor?.program).toBe('factor')
+		expect(factor?.parameters[6]).toBe(readFloatBits(12))
+		const programs = new Set(passes.map((pass) => pass.program))
+		expect(
+			(['route', 'expert', 'mixture', 'factor'] as const).every((name) => programs.has(name)),
+		).toBe(true)
+		expect(passes.at(-1)?.program).toBe('add')
+	})
+
+	it('plans no route, expert, mixture, or factor pass for a dense base', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const { passes } = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 3,
+			past: 0,
+			depth: architecture.layers,
+		})
+		expect(
+			passes.filter((pass) => ['route', 'expert', 'mixture', 'factor'].includes(pass.program)),
+		).toStrictEqual([])
+	})
+})
+
+describe('computeExpertScratch', () => {
+	it('returns undefined for a dense architecture', () => {
+		const { moe: _moe, ...dense } = TINY_MOE_ARCHITECTURE
+		expect(computeExpertScratch(dense, 8, 1000)).toBeUndefined()
+	})
+
+	it('places the regions in order on aligned boundaries, the routing weights and the ledger after the outputs', () => {
+		const [layout, end] = requireValue(computeExpertScratch(TINY_MOE_ARCHITECTURE, 8, 1000))
+		const order = [
+			layout.descriptor,
+			layout.routes,
+			layout.scores,
+			layout.scratch,
+			layout.output,
+			layout.weights,
+			layout.ledger,
+		]
+		expect(order.every((offset) => offset % MEMORY_ALIGNMENT === 0)).toBe(true)
+		expect(layout.descriptor).toBeGreaterThanOrEqual(1000)
+		expect(layout.routes - layout.descriptor).toBeGreaterThanOrEqual(19)
+		expect(layout.scores - layout.routes).toBeGreaterThanOrEqual(8 * 2)
+		expect(layout.scratch - layout.scores).toBeGreaterThanOrEqual(8 * 4)
+		expect(layout.output - layout.scratch).toBeGreaterThanOrEqual(8 * 2 * 2 * 16)
+		expect(layout.weights - layout.output).toBeGreaterThanOrEqual(8 * 2 * 32)
+		expect(layout.ledger - layout.weights).toBeGreaterThanOrEqual(8 * 2)
+		expect(end).toBe(layout.ledger + computeLedgerLength(TINY_MOE_ARCHITECTURE))
+	})
+
+	it('keeps computeMemoryLength a quarter of computeMemoryLayout weights for granitemoe and dense shapes', () => {
+		const { moe: _moe, scales: _scales, ...dense } = TINY_MOE_ARCHITECTURE
+		const architectures: readonly Architecture[] = [
+			TINY_MOE_ARCHITECTURE,
+			QUANT_MOE_ARCHITECTURE,
+			dense,
+		]
+		for (const architecture of architectures) {
+			for (const limit of [1, 7, 32]) {
+				const layout = computeMemoryLayout(architecture, limit)
+				expect(4 * computeMemoryLength(architecture, limit)).toBe(layout.weights)
+				expect(layout.experts === undefined).toBe(architecture.moe === undefined)
+			}
+		}
+	})
+
+	it('leaves every dense offset unchanged beside the expert scratch', () => {
+		const { moe: _moe, ...dense } = TINY_MOE_ARCHITECTURE
+		const sparse = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
+		const plain = computeMemoryLayout(dense, 8)
+		expect({ ...sparse, experts: undefined, quantized: 0, weights: 0 }).toStrictEqual({
+			...plain,
+			experts: undefined,
+			quantized: 0,
+			weights: 0,
+		})
+		expect(sparse.quantized).toBeGreaterThan(plain.quantized)
+	})
+})
+
+describe('computeLedgerLength', () => {
+	it('counts the fault word and two masks per layer of ceil(experts / 32) words', () => {
+		expect(
+			computeLedgerLength({
+				...TINY_MOE_ARCHITECTURE,
+				layers: 24,
+				moe: { experts: 40, active: 8 },
+			}),
+		).toBe(97)
+		expect(computeLedgerLength(TINY_MOE_ARCHITECTURE)).toBe(5)
+		expect(computeLedgerLength({ ...TINY_MOE_ARCHITECTURE, moe: { experts: 32, active: 8 } })).toBe(
+			5,
+		)
+		expect(computeLedgerLength({ ...TINY_MOE_ARCHITECTURE, moe: { experts: 33, active: 8 } })).toBe(
+			9,
+		)
+	})
+
+	it('returns 0 for a dense architecture', () => {
+		const { moe: _moe, ...dense } = TINY_MOE_ARCHITECTURE
+		expect(computeLedgerLength(dense)).toBe(0)
+	})
+})
+
+describe('readExpertLedger', () => {
+	it('reads each layer predicted and routed experts in ascending order and a clear fault word', () => {
+		expect(
+			readExpertLedger(Uint32Array.of(0, 0b1001, 0b0110, 0b0011, 0b1100), TINY_MOE_ARCHITECTURE),
+		).toStrictEqual({
+			fault: false,
+			predicted: [
+				[0, 3],
+				[0, 1],
+			],
+			routed: [
+				[1, 2],
+				[2, 3],
+			],
+		})
+	})
+
+	it('reads any nonzero fault word as a fault', () => {
+		expect(readExpertLedger(Uint32Array.of(1, 0, 0, 0, 0), TINY_MOE_ARCHITECTURE).fault).toBe(true)
+		expect(
+			readExpertLedger(Uint32Array.of(0x8000_0000, 0, 0, 0, 0), TINY_MOE_ARCHITECTURE).fault,
+		).toBe(true)
+	})
+
+	it('reads mask bits at or past the expert count as no expert', () => {
+		const ledger = readExpertLedger(Uint32Array.of(0, 0b11_0001, 0, 0, 0), TINY_MOE_ARCHITECTURE)
+		expect(ledger.predicted[0]).toStrictEqual([0])
+	})
+
+	it('reads masks that span more than one word', () => {
+		const architecture = { ...TINY_MOE_ARCHITECTURE, layers: 1, moe: { experts: 40, active: 8 } }
+		const ledger = readExpertLedger(Uint32Array.of(0, 0x8000_0000, 0b1000_0001, 0, 0), architecture)
+		expect(ledger.predicted).toStrictEqual([[31, 32, 39]])
+		expect(ledger.routed).toStrictEqual([[]])
+	})
+
+	it('reads the words a short ledger lacks as zeros', () => {
+		expect(readExpertLedger(Uint32Array.of(0, 0b10), TINY_MOE_ARCHITECTURE)).toStrictEqual({
+			fault: false,
+			predicted: [[1], []],
+			routed: [[], []],
+		})
+	})
+
+	it('reads no layer for a dense architecture', () => {
+		const { moe: _moe, ...dense } = TINY_MOE_ARCHITECTURE
+		expect(readExpertLedger(Uint32Array.of(1, 1, 1), dense)).toStrictEqual({
+			fault: false,
+			predicted: [],
+			routed: [],
+		})
+	})
+})
+
+describe('resolvePassShader', () => {
+	it.for(['F32', 'BF16', 'Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const)(
+		'runs the %s expert source, main for the forward and gradient for the transpose',
+		(format) => {
+			const stack = { offset: 0, format, rows: 32, experts: 2, stride: 4096 }
+			const options = {
+				columns: 256,
+				count: 2,
+				routes: 0,
+				source: { offset: 0, stride: 256, spread: 1 },
+				destination: { offset: 0, stride: 32 },
+				accumulate: false,
+			}
+			const state = { buffer: 0, offset: 0, size: 4096 }
+			const forward = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: false })
+			const gradient = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: true })
+			expect(resolvePassShader(forward)).toStrictEqual([EXPERT_SOURCES[format], 'main'])
+			expect(resolvePassShader(gradient)).toStrictEqual([EXPERT_SOURCES[format], 'gradient'])
+		},
+	)
+
+	it('runs the route source, main then tally, and the mixture and factor sources at main', () => {
+		const state = { buffer: 0, offset: 0, size: 4096 }
+		const [main, tally] = buildRoutePasses(PASS_LIMITS, state, {
+			logits: { offset: 0, stride: 4 },
+			routes: 64,
+			weights: 128,
+			count: 2,
+			experts: 4,
+			active: 2,
+			fault: 256,
+			mask: 257,
+		})
+		expect(resolvePassShader(requireValue(main))).toStrictEqual([PASS_SOURCES.route, 'main'])
+		expect(resolvePassShader(requireValue(tally))).toStrictEqual([PASS_SOURCES.route, 'tally'])
+		const rows = { offset: 0, stride: 4 }
+		expect(
+			resolvePassShader(
+				buildFactorPass(PASS_LIMITS, state, {
+					source: rows,
+					destination: rows,
+					count: 1,
+					width: 4,
+					scale: 2,
+				}),
+			),
+		).toStrictEqual([PASS_SOURCES.factor, 'main'])
+		expect(
+			resolvePassShader(
+				buildMixturePass(PASS_LIMITS, state, {
+					output: rows,
+					weights: 64,
+					active: 2,
+					destination: rows,
+					count: 1,
+					width: 4,
+					accumulate: false,
+				}),
+			),
+		).toStrictEqual([PASS_SOURCES.mixture, 'main'])
+	})
+
+	it('refuses an expert pass that names no weight format with ARGUMENT', () => {
+		expect(() =>
+			resolvePassShader({
+				program: 'expert',
+				bindings: [],
+				groups: [1, 1, 1],
+				parameters: [],
+			}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('buildExpertPass', () => {
+	const state = { buffer: 0, offset: 0, size: 65_536 }
+	const options = {
+		columns: 32,
+		count: 6,
+		routes: 40,
+		source: { offset: 100, stride: 32, spread: 2 },
+		destination: { offset: 400, stride: 16 },
+		accumulate: true,
+	}
+
+	it('binds the whole F32 stack once and writes its uniform members in order', () => {
+		const stack = { offset: 4400, format: 'F32' as const, rows: 16, experts: 4, stride: 2048 }
+		const pass = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: false })
+		expect(pass.program).toBe('expert')
+		expect(pass.format).toBe('F32')
+		expect(pass.bindings).toStrictEqual([state, { buffer: 1, offset: 4352, size: 8240 }])
+		expect(pass.parameters).toStrictEqual([
+			48, 0, 2048, 0, 4, 16, 32, 40, 100, 32, 2, 400, 16, 6, 1, 0,
+		])
+		expect(pass.groups).toStrictEqual([12, 1, 1])
+	})
+
+	it('binds a Q8_0 stack twice, its scales after each expert codes at the expert stride', () => {
+		const stack = { offset: 0, format: 'Q8_0' as const, rows: 16, experts: 2, stride: 544 }
+		const pass = buildExpertPass(PASS_LIMITS, state, stack, {
+			...options,
+			transpose: false,
+			buffer: 3,
+		})
+		expect(pass.bindings).toStrictEqual([
+			state,
+			{ buffer: 3, offset: 0, size: 1088 },
+			{ buffer: 3, offset: 0, size: 1088 },
+		])
+		expect(pass.parameters.slice(0, 4)).toStrictEqual([0, 16 * 32, 544, 544])
+	})
+
+	it('dispatches an invocation an element of the transpose and selects its gradient entry', () => {
+		const stack = { offset: 0, format: 'F32' as const, rows: 16, experts: 4, stride: 2048 }
+		const pass = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: true })
+		expect(pass.parameters[15]).toBe(1)
+		expect(pass.groups).toStrictEqual([3, 1, 1])
+	})
+
+	it('refuses a stack past the binding limit with DEVICE', () => {
+		const stack = { offset: 0, format: 'F32' as const, rows: 16, experts: 4, stride: 2048 }
+		expect(() =>
+			buildExpertPass({ ...PASS_LIMITS, binding: 4096 }, state, stack, {
+				...options,
+				transpose: false,
+			}),
+		).toThrow(expect.objectContaining({ code: 'DEVICE' }))
+	})
+})
+
+describe('buildRoutePasses', () => {
+	const state = { buffer: 0, offset: 0, size: 4096 }
+	const options = {
+		logits: { offset: 8, stride: 4 },
+		routes: 64,
+		weights: 128,
+		count: 130,
+		experts: 4,
+		active: 2,
+		fault: 256,
+		mask: 257,
+	}
+
+	it('runs main a token an invocation and tally in one workgroup, with no lists by default', () => {
+		const [main, tally] = buildRoutePasses(PASS_LIMITS, state, options)
+		expect(main?.parameters).toStrictEqual([8, 4, 64, 128, 130, 4, 2, 256, 257, 0, 0, 0, 0])
+		expect(main?.groups).toStrictEqual([3, 1, 1])
+		expect(tally?.parameters).toStrictEqual([8, 4, 64, 128, 130, 4, 2, 256, 257, 0, 0, 0, 1])
+		expect(tally?.groups).toStrictEqual([1, 1, 1])
+	})
+
+	it('writes the prefix counts and item lists where lists are given', () => {
+		const [, tally] = buildRoutePasses(PASS_LIMITS, state, {
+			...options,
+			lists: { counts: 512, items: 600 },
+		})
+		expect(tally?.parameters.slice(9)).toStrictEqual([512, 600, 1, 1])
+	})
+})
+
+describe('buildResidualPasses', () => {
+	const state = { buffer: 0, offset: 0, size: 4096 }
+
+	it('emits the add pass alone at a scale of 1', () => {
+		const passes = buildResidualPasses(PASS_LIMITS, state, 1, {
+			base: 0,
+			source: 64,
+			count: 2,
+			width: 32,
+		})
+		expect(passes.map((pass) => pass.program)).toStrictEqual(['add'])
+		expect(passes[0]?.parameters).toStrictEqual([0, 64, 64])
+	})
+
+	it('scales the branch rows in place before the add at another scale', () => {
+		const passes = buildResidualPasses(PASS_LIMITS, state, 0.22, {
+			base: 0,
+			source: 64,
+			count: 2,
+			width: 32,
+		})
+		expect(passes.map((pass) => pass.program)).toStrictEqual(['factor', 'add'])
+		expect(passes[0]?.parameters).toStrictEqual([64, 32, 64, 32, 2, 32, readFloatBits(0.22)])
+	})
+})
+
+describe('buildMixturePass', () => {
+	it('writes the output rows, weights, active count, destination, and accumulate flag in order', () => {
+		const pass = buildMixturePass(
+			PASS_LIMITS,
+			{ buffer: 0, offset: 0, size: 4096 },
+			{
+				output: { offset: 100, stride: 32 },
+				weights: 50,
+				active: 2,
+				destination: { offset: 300, stride: 32 },
+				count: 3,
+				width: 32,
+				accumulate: true,
+			},
+		)
+		expect(pass.parameters).toStrictEqual([100, 32, 50, 2, 300, 32, 3, 32, 1])
+		expect(pass.groups).toStrictEqual([2, 1, 1])
+	})
+})
+
+describe('buildFactorPass', () => {
+	it('writes the rows, the count, the width, and the scale bits', () => {
+		const pass = buildFactorPass(
+			PASS_LIMITS,
+			{ buffer: 0, offset: 0, size: 4096 },
+			{
+				source: { offset: 10, stride: 8 },
+				destination: { offset: 20, stride: 4 },
+				count: 3,
+				width: 4,
+				scale: 1 / 6,
+			},
+		)
+		expect(pass.parameters).toStrictEqual([10, 8, 20, 4, 3, 4, readFloatBits(1 / 6)])
+	})
+})
+
+describe('buildAttendPass', () => {
+	const options = {
+		query: { offset: 0, stride: 32, pitch: 8 },
+		keys: 100,
+		values: 200,
+		span: 16,
+		destination: { offset: 300, stride: 32 },
+		past: 0,
+		count: 1,
+		heads: 4,
+		ratio: 2,
+		width: 8,
+	}
+
+	it('scales the scores by 1 / sqrt(width) by default and by an explicit scale otherwise', () => {
+		const state = { buffer: 0, offset: 0, size: 4096 }
+		expect(buildAttendPass(PASS_LIMITS, state, options).parameters[13]).toBe(
+			readFloatBits(1 / Math.sqrt(8)),
+		)
+		expect(buildAttendPass(PASS_LIMITS, state, { ...options, scale: 0.0625 }).parameters[13]).toBe(
+			readFloatBits(0.0625),
+		)
+	})
+})
+
+describe('buildExpertLoraPasses', () => {
+	const state = { buffer: 0, offset: 0, size: 65_536 }
+	const lora = {
+		rank: 2,
+		factor: 3,
+		down: { offset: 256, format: 'F32' as const, rows: 2, experts: 4, stride: 256 },
+		up: { offset: 1280, format: 'F32' as const, rows: 16, experts: 4, stride: 128 },
+	}
+	const options = {
+		columns: 32,
+		active: 2,
+		routes: 40,
+		source: { offset: 100, stride: 32, spread: 2 },
+		hidden: 900,
+		destination: { offset: 400, stride: 32 },
+	}
+
+	it('projects, scales, and adds each token run from its own items', () => {
+		const passes = buildExpertLoraPasses(
+			PASS_LIMITS,
+			state,
+			lora,
+			[
+				[0, 1],
+				[1, 3],
+			],
+			options,
+		)
+		expect(passes.map((pass) => pass.program)).toStrictEqual([
+			'expert',
+			'factor',
+			'expert',
+			'expert',
+			'factor',
+			'expert',
+		])
+		const [, scale, add, project] = passes
+		expect(scale?.parameters).toStrictEqual([900, 2, 900, 2, 2, 2, readFloatBits(3)])
+		expect(add?.parameters.slice(7, 15)).toStrictEqual([40, 900, 2, 1, 400, 32, 2, 1])
+		expect(project?.parameters.slice(7, 15)).toStrictEqual([42, 132, 32, 2, 900, 2, 4, 0])
+		expect(passes[5]?.parameters.slice(11, 14)).toStrictEqual([464, 32, 4])
+		expect(
+			passes.every((pass) => pass.program !== 'expert' || pass.bindings[1]?.buffer === 2),
+		).toBe(true)
+	})
+
+	it('emits no pass for a factor of 0', () => {
+		expect(
+			buildExpertLoraPasses(PASS_LIMITS, state, { ...lora, factor: 0 }, [[0, 1]], options),
+		).toStrictEqual([])
+	})
+})
+
+describe('buildRouterPasses', () => {
+	it('multiplies the router into the scores and routes them into the given mask', async () => {
+		const options = await createBackboneOptions(buildMoEBase(), 8)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const layout = computeMemoryLayout(architecture, 8)
+		const scratch = requireValue(layout.experts)
+		const passes = buildRouterPasses(
+			{
+				architecture,
+				weights: options.weights,
+				limit: 8,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 0,
+				depth: 2,
+			},
+			1,
+			777,
+		)
+		expect(passes.map((pass) => pass.program)).toStrictEqual(['multiply', 'route', 'route'])
+		expect(passes[0]?.parameters.slice(5, 8)).toStrictEqual([
+			layout.activations + scratch.scores,
+			4,
+			3,
+		])
+		expect(passes[2]?.parameters.slice(7, 9)).toStrictEqual([
+			layout.activations + scratch.ledger,
+			777,
+		])
+	})
+
+	it('refuses a block that holds no experts with ARGUMENT', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		expect(() =>
+			buildRouterPasses(
+				{
+					architecture: options.context.architecture,
+					weights: options.weights,
+					limit: 12,
+					limits: PASS_LIMITS,
+					count: 1,
+					past: 0,
+					depth: 1,
+				},
+				0,
+				0,
+			),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('buildExpertFeedPasses', () => {
+	it('normalizes, routes into the routed mask, multiplies, gates, mixes, and adds the scaled branch', async () => {
+		const options = await createBackboneOptions(buildMoEBase(), 8)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const layout = computeMemoryLayout(architecture, 8)
+		const scratch = requireValue(layout.experts)
+		const passes = buildExpertFeedPasses(
+			{
+				architecture,
+				weights: options.weights,
+				limit: 8,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 0,
+				depth: 2,
+			},
+			1,
+		)
+		expect(passes.map((pass) => pass.program)).toStrictEqual([
+			'normalize',
+			'multiply',
+			'route',
+			'route',
+			'expert',
+			'expert',
+			'gate',
+			'expert',
+			'mixture',
+			'factor',
+			'add',
+		])
+		expect(passes[3]?.parameters[8]).toBe(layout.activations + scratch.ledger + 1 + 3)
+		expect(passes[4]?.parameters.slice(7, 14)).toStrictEqual([
+			layout.activations + scratch.routes,
+			layout.activations + layout.normed,
+			32,
+			2,
+			layout.activations + scratch.scratch,
+			32,
+			6,
+		])
+		expect(passes[9]?.parameters[6]).toBe(readFloatBits(Math.fround(0.22)))
+	})
+
+	it('runs the gate and down multiplies over runs of items that fit three rows of the limit', async () => {
+		const options = await createBackboneOptions(
+			buildMoEBase({ architecture: { ...TINY_MOE_ARCHITECTURE, moe: { experts: 4, active: 4 } } }),
+			2,
+		)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const layout = computeMemoryLayout(architecture, 2)
+		const routes = layout.activations + requireValue(layout.experts).routes
+		const passes = buildExpertFeedPasses(
+			{
+				architecture,
+				weights: options.weights,
+				limit: 2,
+				limits: PASS_LIMITS,
+				count: 2,
+				past: 0,
+				depth: 2,
+			},
+			0,
+		)
+		expect(
+			passes.filter((pass) => pass.program === 'gate').map((pass) => pass.parameters[3]),
+		).toStrictEqual([6, 2])
+		expect(
+			passes
+				.filter((pass) => pass.program === 'expert')
+				.slice(2)
+				.map((pass) => pass.parameters[7]),
+		).toStrictEqual([routes, routes + 6])
+	})
+
+	it('refuses a dense block with ARGUMENT', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		expect(() =>
+			buildExpertFeedPasses(
+				{
+					architecture: options.context.architecture,
+					weights: options.weights,
+					limit: 12,
+					limits: PASS_LIMITS,
+					count: 1,
+					past: 0,
+					depth: 1,
+				},
+				0,
+			),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('buildFeedPasses', () => {
+	it('opens with the next expert block lookahead into its predicted mask inside the depth alone', async () => {
+		const options = await createBackboneOptions(buildMoEBase(), 8)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const layout = computeMemoryLayout(architecture, 8)
+		const ledger = layout.activations + requireValue(layout.experts).ledger
+		const input = {
+			architecture,
+			weights: options.weights,
+			limit: 8,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: 2,
+		}
+		const first = buildFeedPasses(input, 0)
+		expect(first.slice(0, 4).map((pass) => pass.program)).toStrictEqual([
+			'normalize',
+			'multiply',
+			'route',
+			'route',
+		])
+		expect(first[3]?.parameters[8]).toBe(ledger + 1 + 2)
+		expect(first[7]?.parameters[8]).toBe(ledger + 1 + 1)
+		const last = buildFeedPasses(input, 1)
+		expect(
+			last.filter((pass) => pass.program === 'route').map((pass) => pass.parameters[8]),
+		).toStrictEqual([ledger + 1 + 3, ledger + 1 + 3])
+		const shallow = buildFeedPasses({ ...input, depth: 1 }, 0)
+		expect(shallow.filter((pass) => pass.program === 'route')).toHaveLength(2)
+	})
+
+	it('plans a dense block with no route and ends it with the add', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const passes = buildFeedPasses(
+			{
+				architecture: options.context.architecture,
+				weights: options.weights,
+				limit: 12,
+				limits: PASS_LIMITS,
+				count: 2,
+				past: 0,
+				depth: options.context.architecture.layers,
+			},
+			0,
+		)
+		expect(passes.some((pass) => pass.program === 'route')).toBe(false)
+		expect(passes.at(-1)?.program).toBe('add')
+	})
+})
+
+describe('buildPassWeights', () => {
+	it('repacks each Q8_0 expert slice of a stacked tensor on its own', () => {
+		const architecture = { ...TINY_MOE_ARCHITECTURE, layers: 1 }
+		const limit = 4
+		const base = computeMemoryLayout(architecture, limit).weights
+		const stride = (16 * 32 * 34) / 32
+		const stack = { format: 'Q8_0' as const, rows: 16, experts: 4, stride }
+		const gate = { ...stack, offset: base }
+		const up = { ...stack, offset: base + 4 * stride }
+		const down = { ...stack, rows: 32, offset: base + 8 * stride, stride: (32 * 16 * 34) / 32 }
+		const length = down.offset + 4 * down.stride
+		const memory = new Uint8Array(length)
+		writeMoEFormatSlice(memory, gate.offset, 'Q8_0', 4 * 16 * 32, 3)
+		writeMoEFormatSlice(memory, up.offset, 'Q8_0', 4 * 16 * 32, 5)
+		writeMoEFormatSlice(memory, down.offset, 'Q8_0', 4 * 32 * 16, 7)
+		const empty = { offset: base, format: 'F32' as const, rows: 0 }
+		const bytes = buildPassWeights(memory, {
+			architecture,
+			weights: {
+				embedding: empty,
+				blocks: [
+					{
+						mixer: 'attention',
+						attention: base,
+						projection: [],
+						output: empty,
+						feedforward: base,
+						gate: [],
+						down: empty,
+						experts: { router: empty, gate, up, down },
+					},
+				],
+				norm: base,
+				length,
+			},
+			limit,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: 1,
+		})
+		for (const matrix of [gate, up, down]) {
+			for (let expert = 0; expert < 4; expert += 1) {
+				const start = matrix.offset + expert * matrix.stride
+				expect(
+					Array.from(bytes.subarray(start - base, start - base + matrix.stride)),
+				).toStrictEqual(Array.from(repackQ8_0Run(memory.subarray(start, start + matrix.stride))))
+			}
+		}
+		expect(
+			Array.from(bytes.subarray(gate.offset - base, gate.offset - base + 4 * stride)),
+		).not.toStrictEqual(
+			Array.from(repackQ8_0Run(memory.subarray(gate.offset, gate.offset + 4 * stride))),
+		)
+		expect(STACKED_TARGETS.every((target) => isStackedTarget(target))).toBe(true)
 	})
 })
 

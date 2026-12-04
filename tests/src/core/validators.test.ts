@@ -17,6 +17,7 @@ import {
 	isDeltaState,
 	isDrafter,
 	isEncoder,
+	isExpertPager,
 	isMoEBlock,
 	isSectionEntry,
 	isPDFEncodePagesOptions,
@@ -50,8 +51,11 @@ import { describe, expect, it } from 'vitest'
 import {
 	buildAdapterPair,
 	MALFORMED_PROGRAMS,
+	SilentPager,
 	SLOT_PROGRAM,
+	stageNothing,
 	TINY_ARCHITECTURE,
+	verifyNothing,
 } from '../../setup.js'
 
 describe('validators', () => {
@@ -531,6 +535,56 @@ describe('isEncoder', () => {
 				...createHostileValues(),
 			].some((value) => isEncoder(value)),
 		).toBe(false)
+	})
+})
+
+describe('isExpertPager', () => {
+	it('admits an object carrying a stage function and an absent or function verify, a class instance and a null-prototype record included', () => {
+		expect(
+			[
+				{ stage: stageNothing },
+				{ stage: stageNothing, verify: undefined },
+				{ stage: stageNothing, verify: verifyNothing },
+				{ stage: stageNothing, extra: 'ignored' },
+				{ __proto__: null, stage: stageNothing },
+				new SilentPager(),
+			].every((value) => isExpertPager(value)),
+		).toBe(true)
+	})
+
+	it('refuses a missing or non-function stage, a non-function verify, a non-object, and hostile values', () => {
+		expect(
+			[
+				{},
+				{ verify: verifyNothing },
+				{ stage: undefined },
+				{ stage: 'stage' },
+				{ stage: 1 },
+				{ stage: null },
+				{ stage: stageNothing, verify: null },
+				{ stage: stageNothing, verify: 'verify' },
+				{ stage: stageNothing, verify: { hits: 0, misses: 0 } },
+				undefined,
+				null,
+				'stage',
+				1,
+				[],
+				...createHostileValues(),
+			].some((value) => isExpertPager(value)),
+		).toBe(false)
+	})
+
+	it('returns false without throwing for a pager whose stage accessor throws', () => {
+		const throwing = Object.defineProperty({}, 'stage', {
+			get() {
+				throw new Error('stage accessor')
+			},
+		})
+		const revocable = Proxy.revocable({ stage: stageNothing }, {})
+		revocable.revoke()
+		expect(() => isExpertPager(throwing)).not.toThrow()
+		expect(isExpertPager(throwing)).toBe(false)
+		expect(isExpertPager(revocable.proxy)).toBe(false)
 	})
 })
 

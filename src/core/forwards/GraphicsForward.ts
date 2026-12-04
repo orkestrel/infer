@@ -13,6 +13,7 @@ import type {
 	Digest,
 	EmbedCommand,
 	ExecutorContext,
+	ExpertPagerInterface,
 	GraphicsForwardOptions,
 	LoadCommand,
 	MemoryLayout,
@@ -65,6 +66,7 @@ import {
 	buildDecayPass,
 	buildDeltaPasses,
 	buildEmbedPasses,
+	buildFactorPass,
 	buildFeedPasses,
 	buildMultiplyPasses,
 	buildNormalizePass,
@@ -87,6 +89,7 @@ import {
 	computeChannels,
 	computeDeltaProjection,
 	computeDeltaStamp,
+	computeLedgerLength,
 	computeMemoryLayout,
 	computePassAdapterLayout,
 	computePassGroups,
@@ -106,6 +109,7 @@ import {
 	readCacheRow,
 	readDeviceLimits,
 	readEmbeddingRow,
+	readExpertLedger,
 	readShaderFeatures,
 	renderNumber,
 	resolveArchitectureScales,
@@ -115,6 +119,7 @@ import {
 	yieldTurn,
 } from '../helpers.js'
 import { PassBindCache } from '../passes/PassBindCache.js'
+import { isExpertPager } from '../validators.js'
 
 /**
  * Runs a backbone's whole forward pass on a WebGPU device with persistent uniform slabs, cached
@@ -129,6 +134,13 @@ import { PassBindCache } from '../passes/PassBindCache.js'
  * `Section` replacement tensors. Steady-state decode reuses persistent uniform, staging, and bind
  * group caches with zero per-token `createBuffer` calls. `select` runs two-pass GPU argmax (`8` B
  * readback) or top-k (`<= 512` B readback) preserving exact lowest-token-id tie order.
+ *
+ * A mixture-of-experts base routes, multiplies, and mixes its resident stacked experts on the
+ * device, and a base's `ArchitectureScales` multipliers run as `factor` passes. Every forward over
+ * such a base reads back its expert ledger: a route that read a non-finite router logit or an
+ * out-of-range expert rejects the command with the `ARGUMENT` code and falls back to no CPU path,
+ * and `options.pager` receives each layer's predicted and routed experts in the order a CPU forward
+ * stages and verifies them, as the last run of rows a command submits routed them.
  *
  * @example
  * ```ts
@@ -152,6 +164,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #rotaryTable: Float64Array
 	readonly #rotaryAxes: readonly number[]
 	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
+	readonly #pager: ExpertPagerInterface | undefined
 	readonly #pipelines = new Map<string, Promise<GPUComputePipeline>>()
 	readonly #bindCache: PassBindCacheInterface = new PassBindCache()
 	readonly #batchSlots: Array<{
@@ -193,6 +206,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * Creates the graphics half of the forward seam over a device, allocates persistent uniform and
 	 * ping-pong staging buffers, and writes immutable base weights (plus optional adapter/section).
 	 *
+	 * @remarks
+	 * Throws an `InferError` instance with the `ARGUMENT` code when the `options.device` property
+	 * differs from the `device` parameter, or when an own `pager` property on the `options` argument
+	 * fails the `isExpertPager` guard.
+	 *
 	 * @param device - The WebGPU device the forward runs on; destroyed on `destroy` unless also passed as `options.device`
 	 * @param options - Context, base weights, optional borrowed device, adapter/patch, chunk/taper, and feature overrides
 	 */
@@ -203,6 +221,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				{ code: 'ARGUMENT', context: { field: 'device' } },
 			)
 		}
+		if (Object.hasOwn(options, 'pager') && !isExpertPager(options.pager)) {
+			throw new InferError(
+				'A graphics forward pager needs a stage function and, where present, a verify function.',
+				{ code: 'ARGUMENT', context: { field: 'pager' } },
+			)
+		}
 		const {
 			context,
 			weights,
@@ -211,21 +235,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			chunk = FORWARD_CHUNK,
 			taper = FORWARD_TAPER,
 			features,
+			pager,
 		} = options
-		const scales = resolveArchitectureScales(context.architecture)
-		const defaultAttention = Math.fround(1 / Math.sqrt(context.architecture.head))
-		if (
-			context.architecture.moe !== undefined ||
-			scales.embedding !== 1 ||
-			scales.residual !== 1 ||
-			scales.logit !== 1 ||
-			Math.fround(scales.attention) !== defaultAttention
-		) {
-			throw new InferError(
-				'A graphics forward does not support mixture-of-experts or custom architecture scales; use KernelForward.',
-				{ code: 'UNSUPPORTED', context: { family: context.architecture.family } },
-			)
-		}
 		checkCount(chunk, 'A graphics forward', 'chunk')
 		checkCount(taper, 'A graphics forward', 'taper')
 		const limits = readDeviceLimits(device.limits)
@@ -282,15 +293,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		this.#rotaryTable = computeRotaryTable(context.architecture, context.limit)
 		this.#rotaryAxes = computeRotaryAxes(context.architecture)
+		this.#pager = pager
 		const input = this.#input(1, 0, 0)
 		const [state = 0, stored = 0] = planPasses(input).buffers
 		const bytes = buildPassWeights(new Uint8Array(context.memory.buffer), input)
 		this.#buffers = [createPassBuffer(device, state), createPassBuffer(device, stored)]
 		device.queue.writeBuffer(this.#buffers[1], 0, bytes)
 		const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
+		const planned = planPasses(this.#input(1, 0, context.architecture.layers)).passes.length
 		const initialUniformBytes = Math.max(
 			256 * uniformAlignment,
 			(context.architecture.layers * 36 + 32) * uniformAlignment,
+			(planned + 32) * uniformAlignment,
 		)
 		this.#uniformCapacity = initialUniformBytes
 		this.#uniformBuffer = device.createBuffer({
@@ -618,7 +632,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				})
 				const readbacks = await this.#runMulti(
 					[step],
-					[normPass, ...multPasses],
+					[
+						normPass,
+						...multPasses,
+						...this.#logitPasses(this.#state(), activations + logits, 1, vocabulary),
+					],
 					[
 						[4 * (activations + normed), 4 * count * dimension],
 						[4 * (activations + logits), 4 * vocabulary],
@@ -707,7 +725,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			})
 			const logitBytes = await this.#run(
 				[{ passes: [], spans: [0] }],
-				multPasses,
+				[...multPasses, ...this.#logitPasses(this.#state(), activations + logits, 1, vocabulary)],
 				4 * (activations + logits),
 				4 * vocabulary,
 				check,
@@ -1276,7 +1294,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						destination: { offset: activations + logits, stride: vRows },
 						...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
 					})
-					await this.#run([{ passes: [], spans: [0] }], multPasses, 0, 4, check)
+					await this.#run(
+						[{ passes: [], spans: [0] }],
+						[
+							...multPasses,
+							...this.#logitPasses(this.#state(), activations + logits, bCount, vRows),
+						],
+						0,
+						4,
+						check,
+					)
 					this.#dispatchCustom(
 						statsPipeline,
 						[
@@ -1496,7 +1523,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const readoutBytes = 4 * readoutCount * vocabulary
 		const kvReadbackBytes = attnCount * 2 * total * spanWidth * 4
 		const deltaReadbackBytes = deltaCount * activeCount * deltaLayerBytes
-		const totalReadBytes = Math.max(4, readoutBytes + kvReadbackBytes + deltaReadbackBytes)
+		const ledgerByte = readoutBytes + kvReadbackBytes + deltaReadbackBytes
+		const [ledgerWindow] = this.#ledgerReadback()
+		const totalReadBytes = Math.max(4, ledgerByte + (ledgerWindow?.[1] ?? 0))
 		const staging = this.#acquireStaging(totalReadBytes)
 		const rotaryOverride =
 			attnCount > 0 ? this.#ensureRotaryOverrideBuffer(4 * total * rotary) : undefined
@@ -1542,6 +1571,21 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			staging,
 			readoutBytes,
 		})
+		const ops = [
+			...plan.ops,
+			...(ledgerWindow === undefined
+				? []
+				: [
+						{
+							op: 'copy',
+							src: this.#buffers[0],
+							srcOff: ledgerWindow[0],
+							dst: staging,
+							dstOff: ledgerByte,
+							bytes: ledgerWindow[1],
+						} as const,
+					]),
+		]
 		const passes = plan.ops.flatMap((entry) => (entry.op === 'pass' ? [entry.pass] : []))
 		const resolved = await Promise.all(
 			passes.map(async (pass) => {
@@ -1555,6 +1599,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
 		try {
+			this.#clearLedger()
 			this.#uploadBatchInputs(spans, spanRows, rowOffsets, total, hasImages, rotaryOverride)
 			const alignment = device.limits.minUniformBufferOffsetAlignment
 			const [uniformValues, uniformStride] =
@@ -1569,7 +1614,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				device.queue.writeBuffer(uniform, 0, uniformValues)
 			}
 			const encoder = device.createCommandEncoder()
-			this.#encodeBatchOps(encoder, plan.ops, resolved, buffers, uniform, uniformStride)
+			this.#encodeBatchOps(encoder, ops, resolved, buffers, uniform, uniformStride)
 			device.queue.submit([encoder.finish()])
 		} catch (cause) {
 			await Promise.allSettled([device.popErrorScope(), device.popErrorScope()])
@@ -1588,45 +1633,47 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		])
 		const logits: Array<Float32Array<ArrayBuffer>> = []
 		const error = invalid ?? exhausted
-		if (readable) {
-			try {
-				if (error === null) {
-					const range = staging.getMappedRange(0, totalReadBytes)
-					for (let r = 0; r < readoutCount; r += 1) {
-						logits.push(new Float32Array(range.slice(r * 4 * vocabulary, (r + 1) * 4 * vocabulary)))
-					}
-					for (const kvRec of plan.kvReadbacks) {
-						const span = spans[kvRec.spanIndex]
-						if (span === undefined) continue
-						const kView = new Float32Array(range, kvRec.keyByte, kvRec.count * spanWidth)
-						const vView = new Float32Array(range, kvRec.valByte, kvRec.count * spanWidth)
-						const pageBlock = span.pages[0]?.block ?? 1
-						for (let t = 0; t < kvRec.count; t += 1) {
-							const pos = span.past + t
-							const pageIdx = Math.floor(pos / pageBlock)
-							const inPage = pos - pageIdx * pageBlock
-							const page = span.pages[pageIdx]
-							if (page === undefined) continue
-							writeCacheRow(page, kvRec.attnRank, false, inPage, kView, t * spanWidth, spanWidth)
-							writeCacheRow(page, kvRec.attnRank, true, inPage, vView, t * spanWidth, spanWidth)
+		const ledgerWords =
+			readable && error === null
+				? this.#readMapped(staging, totalReadBytes, (range) => {
+						for (let r = 0; r < readoutCount; r += 1) {
+							logits.push(
+								new Float32Array(range.slice(r * 4 * vocabulary, (r + 1) * 4 * vocabulary)),
+							)
 						}
-					}
-					for (const deltaRec of plan.deltaReadbacks) {
-						const spanDelta = spans[deltaRec.spanIndex]?.delta
-						const winDst = spanDelta?.windows[deltaRec.deltaRank]
-						const matDst = spanDelta?.matrices[deltaRec.deltaRank]
-						if (winDst !== undefined && winElems > 0) {
-							winDst.set(new Float32Array(range, deltaRec.byteOffset, winElems))
+						for (const kvRec of plan.kvReadbacks) {
+							const span = spans[kvRec.spanIndex]
+							if (span === undefined) continue
+							const kView = new Float32Array(range, kvRec.keyByte, kvRec.count * spanWidth)
+							const vView = new Float32Array(range, kvRec.valByte, kvRec.count * spanWidth)
+							const pageBlock = span.pages[0]?.block ?? 1
+							for (let t = 0; t < kvRec.count; t += 1) {
+								const pos = span.past + t
+								const pageIdx = Math.floor(pos / pageBlock)
+								const inPage = pos - pageIdx * pageBlock
+								const page = span.pages[pageIdx]
+								if (page === undefined) continue
+								writeCacheRow(page, kvRec.attnRank, false, inPage, kView, t * spanWidth, spanWidth)
+								writeCacheRow(page, kvRec.attnRank, true, inPage, vView, t * spanWidth, spanWidth)
+							}
 						}
-						if (matDst !== undefined && matElems > 0) {
-							matDst.set(new Float32Array(range, deltaRec.byteOffset + 4 * winElems, matElems))
+						for (const deltaRec of plan.deltaReadbacks) {
+							const spanDelta = spans[deltaRec.spanIndex]?.delta
+							const winDst = spanDelta?.windows[deltaRec.deltaRank]
+							const matDst = spanDelta?.matrices[deltaRec.deltaRank]
+							if (winDst !== undefined && winElems > 0) {
+								winDst.set(new Float32Array(range, deltaRec.byteOffset, winElems))
+							}
+							if (matDst !== undefined && matElems > 0) {
+								matDst.set(new Float32Array(range, deltaRec.byteOffset + 4 * winElems, matElems))
+							}
 						}
-					}
-				}
-			} finally {
-				staging.unmap()
-			}
-		}
+						return ledgerWindow === undefined
+							? undefined
+							: new Uint32Array(range.slice(ledgerByte, ledgerByte + ledgerWindow[1]))
+					})
+				: undefined
+		if (readable && error !== null) staging.unmap()
 		if (error !== null || !readable) {
 			this.#clearBatchSlots()
 			const lost = await this.#readLoss()
@@ -1645,6 +1692,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					cause: error ?? refusal,
 				},
 			)
+		}
+		if (ledgerWords !== undefined) {
+			try {
+				this.#settleLedger(ledgerWords)
+			} catch (fault) {
+				this.#clearBatchSlots()
+				throw fault
+			}
 		}
 		for (let index = 0; index < spans.length; index += 1) {
 			const span = spans[index]
@@ -1827,7 +1882,88 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				destination: { offset: activations + logits, stride: vocabulary },
 				...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
 			}),
+			...this.#logitPasses(state, activations + logits, 1, vocabulary),
 		]
+	}
+
+	// Builds the `factor` pass dividing `count` logit rows of `width` by the base's logit scale.
+	#logitPasses(
+		binding: PassBinding,
+		offset: number,
+		count: number,
+		width: number,
+	): readonly PassDispatch[] {
+		const { logit } = resolveArchitectureScales(this.#context.architecture)
+		if (logit === 1) return []
+		const rows = { offset, stride: width }
+		return [
+			buildFactorPass(this.#limits, binding, {
+				source: rows,
+				destination: rows,
+				count,
+				width,
+				scale: 1 / logit,
+			}),
+		]
+	}
+
+	// Clears the expert ledger before a forward's first pass, where the base routes experts.
+	#clearLedger(): void {
+		const scratch = this.#layout.experts
+		const length = computeLedgerLength(this.#context.architecture)
+		if (scratch === undefined || length === 0) return
+		this.#device.queue.writeBuffer(
+			this.#buffers[0],
+			4 * (this.#layout.activations + scratch.ledger),
+			new Uint32Array(length),
+		)
+	}
+
+	// Refuses a forward whose route faulted, then replays the ledger's experts to the pager in the
+	// order a CPU forward stages and verifies them.
+	#settleLedger(words: Uint32Array): void {
+		const { architecture } = this.#context
+		const ledger = readExpertLedger(words, architecture)
+		if (ledger.fault) {
+			throw new InferError(
+				'A graphics forward routed a non-finite router logit or an out-of-range expert; its expert ledger holds a fault.',
+				{ code: 'ARGUMENT', context: { family: architecture.family } },
+			)
+		}
+		const pager = this.#pager
+		if (pager === undefined) return
+		const routed = new Set(
+			ledger.routed.flatMap((experts, layer) => (experts.length > 0 ? [layer] : [])),
+		)
+		for (const layer of Array.from({ length: architecture.layers }, (_, index) => index)) {
+			const predicted = ledger.predicted[layer + 1]
+			if (routed.has(layer + 1) && predicted !== undefined) pager.stage(layer + 1, predicted)
+			const actual = ledger.routed[layer]
+			if (actual === undefined || !routed.has(layer)) continue
+			pager.verify?.(layer, actual)
+			const staged = layer === 0 ? undefined : new Set(ledger.predicted[layer])
+			const misses = staged === undefined ? actual : actual.filter((expert) => !staged.has(expert))
+			if (misses.length > 0) pager.stage(layer, misses)
+		}
+	}
+
+	// Runs a read over a mapped staging buffer's first `bytes` and unmaps the buffer on every path,
+	// returning what the read returns.
+	#readMapped<T>(staging: GPUBuffer, bytes: number, read: (range: ArrayBuffer) => T): T {
+		try {
+			return read(staging.getMappedRange(0, bytes))
+		} finally {
+			staging.unmap()
+		}
+	}
+
+	// Reads back the expert ledger's words beside a forward's readbacks, where the base routes experts.
+	#ledgerReadback(): ReadonlyArray<readonly [byteOffset: number, byteLength: number]> {
+		const scratch = this.#layout.experts
+		const length = computeLedgerLength(this.#context.architecture)
+		return scratch === undefined || length === 0
+			? []
+			: [[4 * (this.#layout.activations + scratch.ledger), 4 * length]]
 	}
 
 	// Plans chunked steps over `[from, to)` for token-only or multimodal image-embedding sequences.
@@ -1896,6 +2032,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		embOverride: Float32Array | undefined,
 	): Float32Array<ArrayBuffer> {
 		const { dimension } = this.#context.architecture
+		const { embedding } = resolveArchitectureScales(this.#context.architecture)
 		const count = to - from
 		const out = new Float32Array(count * dimension)
 		const embMatrix = this.#weights.embedding
@@ -1906,12 +2043,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			if (typeof entry === 'number') {
 				if (cursor >= from && cursor < to) {
 					const dst = (cursor - from) * dimension
-					if (embOverride !== undefined) {
-						out.set(embOverride.subarray(entry * dimension, (entry + 1) * dimension), dst)
-					} else {
-						const row = readEmbeddingRow(this.#context.memory, embMatrix, dimension, entry)
-						out.set(row, dst)
-					}
+					const row =
+						embOverride === undefined
+							? readEmbeddingRow(this.#context.memory, embMatrix, dimension, entry)
+							: embOverride.subarray(entry * dimension, (entry + 1) * dimension)
+					out.set(embedding === 1 ? row : row.map((value) => Math.fround(value * embedding)), dst)
 				}
 				cursor += 1
 			} else {
@@ -2323,10 +2459,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 			return { ...run, values, stride }
 		})
-		const totalReadBytes = readbacks.reduce((sum, [, len]) => sum + len, 0)
+		const ledger = this.#ledgerReadback()
+		const windows = [...readbacks, ...ledger]
+		const totalReadBytes = windows.reduce((sum, [, len]) => sum + len, 0)
 		const staging = this.#acquireStaging(totalReadBytes)
 		try {
-			await this.#submit(prepared, staging, readbacks, check)
+			await this.#submit(prepared, staging, windows, check)
 		} catch (cause) {
 			await Promise.allSettled([device.popErrorScope(), device.popErrorScope()])
 			throw cause
@@ -2347,8 +2485,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			try {
 				const range = staging.getMappedRange(0, totalReadBytes)
 				let cursor = 0
-				for (let i = 0; i < readbacks.length; i += 1) {
-					const len = readbacks[i]?.[1] ?? 0
+				for (let i = 0; i < windows.length; i += 1) {
+					const len = windows[i]?.[1] ?? 0
 					slices.push(range.slice(cursor, cursor + len))
 					cursor += len
 				}
@@ -2375,8 +2513,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				},
 			)
 		}
+		const words = ledger.length === 0 ? undefined : slices.at(-1)
+		if (words !== undefined) this.#settleLedger(new Uint32Array(words))
 		check()
-		return slices
+		return ledger.length === 0 ? slices : slices.slice(0, -1)
 	}
 
 	// Submits each pass step using the persistent uniform slab and cached bind groups.
@@ -2403,6 +2543,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const last = runs.length - 1
 		const delta = this.#context.architecture.delta
 		const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
+		this.#clearLedger()
 		for (const [index, run] of runs.entries()) {
 			const { ids, residualRows, rotarySlice, passes, counts, values, stride, keepDeltaRound } = run
 			if (index > 0) {
@@ -2954,6 +3095,20 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				},
 			)
 			for (const pass of embedPasses) ops.push({ op: 'pass', pass })
+			const { embedding } = resolveArchitectureScales(architecture)
+			if (embedding !== 1) {
+				const rows = { offset: activations + residual, stride: dimension }
+				ops.push({
+					op: 'pass',
+					pass: buildFactorPass(this.#limits, state, {
+						source: rows,
+						destination: rows,
+						count: total,
+						width: dimension,
+						scale: embedding,
+					}),
+				})
+			}
 		}
 		let attnRank = 0
 		let deltaRank = 0
@@ -3064,6 +3219,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							heads: queries,
 							ratio: queries / groups,
 							width: head,
+							...(architecture.scales === undefined
+								? {}
+								: { scale: architecture.scales.attention }),
 						}),
 					})
 					const newKvBytes = 4 * count * spanWidth
@@ -3283,7 +3441,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					destination: { offset: activations + logits, stride: vocabulary },
 					...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
 				})
-				for (const pass of multPasses) ops.push({ op: 'pass', pass })
+				for (const pass of [
+					...multPasses,
+					...this.#logitPasses(state, activations + logits, 1, vocabulary),
+				]) {
+					ops.push({ op: 'pass', pass })
+				}
 				ops.push({
 					op: 'copy',
 					src: stateBuf,
@@ -3315,7 +3478,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						destination: { offset: cLen * dimension, stride: vocabulary },
 						...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
 					})
-					for (const pass of multPasses) ops.push({ op: 'pass', pass })
+					for (const pass of [
+						...multPasses,
+						...this.#logitPasses(readoutState, cLen * dimension, cLen, vocabulary),
+					]) {
+						ops.push({ op: 'pass', pass })
+					}
 					ops.push({
 						op: 'copy',
 						src: batchReadoutBuffer,

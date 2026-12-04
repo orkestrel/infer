@@ -1,5 +1,5 @@
 import { captureError } from '@orkestrel/test'
-import { BACKWARD_LIMITS, GraphicsBackward } from '@src/core'
+import { BACKWARD_LIMITS, GraphicsBackward, isInferError } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildMoEBase,
@@ -21,7 +21,7 @@ describe('GraphicsBackward', () => {
 		expect(mismatch).toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
 	})
 
-	it('refuses head widths past BACKWARD_LIMITS.headLimit and MoE architectures with UNSUPPORTED', async () => {
+	it('refuses head widths past BACKWARD_LIMITS.headLimit with UNSUPPORTED and admits a granitemoe architecture to the device limits', async () => {
 		const denseOptions = await createBackboneOptions(buildTinyBase(), 16)
 		await denseOptions.executor.destroy()
 		const wideHeadContext = {
@@ -48,13 +48,13 @@ describe('GraphicsBackward', () => {
 			16,
 		)
 		await moeOptions.executor.destroy()
-		expect(
-			captureError(() =>
-				Reflect.construct(GraphicsBackward, [
-					undefined,
-					{ context: moeOptions.context, weights: moeOptions.weights },
-				]),
-			),
-		).toMatchObject({ code: 'UNSUPPORTED' })
+		const admitted = captureError(() =>
+			Reflect.construct(GraphicsBackward, [
+				undefined,
+				{ context: moeOptions.context, weights: moeOptions.weights },
+			]),
+		)
+		expect(admitted).toBeInstanceOf(TypeError)
+		expect(isInferError(admitted)).toBe(false)
 	})
 })

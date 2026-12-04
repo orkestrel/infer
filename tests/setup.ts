@@ -18972,6 +18972,67 @@ export function createRecordingExpertPager(): {
 }
 
 /**
+ * Stages no expert, as an inert `ExpertPagerInterface.stage` member for pager guard and option
+ * tests.
+ *
+ * @returns Undefined
+ *
+ * @example
+ * ```ts
+ * isExpertPager({ stage: stageNothing }) // true
+ * ```
+ */
+export function stageNothing(): undefined {
+	return undefined
+}
+
+/**
+ * Verifies no expert, as an inert `ExpertPagerInterface.verify` member for pager guard and option
+ * tests.
+ *
+ * @returns Zero hits and zero misses
+ *
+ * @example
+ * ```ts
+ * verifyNothing() // { hits: 0, misses: 0 }
+ * isExpertPager({ verify: verifyNothing }) // false
+ * ```
+ */
+export function verifyNothing(): ExpertLookaheadResult {
+	return { hits: 0, misses: 0 }
+}
+
+/**
+ * Implements an inert `ExpertPagerInterface` whose `stage` and `verify` members sit on its
+ * prototype, so a guard reads them through a class instance rather than own properties.
+ *
+ * @example
+ * ```ts
+ * isExpertPager(new SilentPager()) // true
+ * new SilentPager().verify() // { hits: 0, misses: 0 }
+ * ```
+ */
+export class SilentPager implements ExpertPagerInterface {
+	/**
+	 * Stages no expert.
+	 *
+	 * @returns Undefined
+	 */
+	stage(): undefined {
+		return undefined
+	}
+
+	/**
+	 * Verifies no expert.
+	 *
+	 * @returns Zero hits and zero misses
+	 */
+	verify(): ExpertLookaheadResult {
+		return { hits: 0, misses: 0 }
+	}
+}
+
+/**
  * Populates a contiguous stacked expert weight slice in `bytes` at `base` using the requested
  * storage `format` (`F32`, `BF16`, `Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K`) for deterministic testing.
  *

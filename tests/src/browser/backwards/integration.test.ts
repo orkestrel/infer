@@ -1088,40 +1088,142 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		}
 	})
 
-	it('refuses MoE architectures and non-default architecture scales with UNSUPPORTED', async () => {
-		const moeOptions = await createBackboneOptions(
+	it('matches KernelBackward gradients on a granitemoe base for stacked expert, router, and attention LoRA pairs across segments', async () => {
+		const parity = await compareBackwardGradients(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+			{
+				mode: 'adapter',
+				segment: 3,
+				adapter: {
+					rank: 2,
+					alpha: 4,
+					targets: ['attn_q', 'ffn_gate_inp', 'ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps'],
+					seed: 11,
+				},
+			},
+			{ tokens: Uint32Array.of(3, 9, 5, 2, 7, 1, 4, 8), prompt: 2 },
+			1,
+			5e-2,
+		)
+		expect(parity.cosine).toBeGreaterThanOrEqual(0.9999)
+		expect(parity.maxDiff).toBeLessThanOrEqual(1e-3)
+	})
+
+	it('matches KernelBackward gradients on a granitemoe base for stacked expert, router, norm, embedding, and readout sections', async () => {
+		const parity = await compareBackwardGradients(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+			{
+				mode: 'section',
+				segment: 3,
+				section: {
+					layers: [0, 1],
+					targets: [
+						'ffn_gate_exps',
+						'ffn_up_exps',
+						'ffn_down_exps',
+						'ffn_gate_inp',
+						'ffn_norm',
+						'attn_output',
+						'token_embd',
+						'output_norm',
+					],
+				},
+			},
+			{ tokens: Uint32Array.of(3, 9, 5, 2, 7, 1, 4, 8), prompt: 2 },
+			0,
+		)
+		expect(parity.cosine).toBeGreaterThanOrEqual(0.9999)
+		expect(parity.maxDiff).toBeLessThanOrEqual(1e-3)
+	})
+
+	it('trains a granitemoe adapter for 6 steps within 1e-3 of the KernelBackward losses and lowers its loss', async () => {
+		const parity = await runBackwardParity(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+			{
+				mode: 'adapter',
+				segment: 3,
+				adapter: {
+					rank: 2,
+					alpha: 4,
+					targets: ['ffn_gate_exps', 'ffn_down_exps', 'ffn_gate_inp'],
+					seed: 5,
+				},
+			},
+			{ tokens: Uint32Array.of(3, 9, 5, 2, 7, 1), prompt: 2 },
+			6,
+			2e-2,
+		)
+		expect(parity.maxLossDiff).toBeLessThanOrEqual(1e-3)
+		expect(parity.minCosine).toBeGreaterThanOrEqual(0.999)
+		expect(parity.gpuLosses[5] ?? 99).toBeLessThan(parity.gpuLosses[0] ?? 0)
+	})
+
+	it('snapshots and exports stacked LoRA pairs and sections in their [experts, rows, columns] shapes', async () => {
+		const options = await createBackboneOptions(
 			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
 			16,
 		)
-		await moeOptions.executor.destroy()
-		await expect(
-			createGraphicsBackward({ context: moeOptions.context, weights: moeOptions.weights }),
-		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+		await options.executor.destroy()
+		const backward = await createGraphicsBackward({
+			context: options.context,
+			weights: options.weights,
+		})
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'adapter',
+			adapter: { rank: 2, alpha: 4, layers: [0], targets: ['ffn_gate_exps'], seed: 3 },
+		})
+		const adapterStates = await backward.snapshot()
+		expect(adapterStates.map((state) => [state.name, state.shape])).toStrictEqual([
+			['blk.0.ffn_gate_exps.weight.lora_a', [4, 2, 32]],
+			['blk.0.ffn_gate_exps.weight.lora_b', [4, 16, 2]],
+		])
+		const exported = await backward.export()
+		expect('pairs' in exported ? exported.pairs.map((pair) => pair.experts) : []).toStrictEqual([4])
+		await backward.configure({
+			mode: 'section',
+			section: { layers: [1], targets: ['ffn_down_exps'] },
+		})
+		const sectionStates = await backward.snapshot()
+		expect(sectionStates.map((state) => [state.name, state.shape])).toStrictEqual([
+			['blk.1.ffn_down_exps.weight', [4, 32, 16]],
+		])
+		expect(sectionStates[0]?.values).toHaveLength(4 * 32 * 16)
+	})
 
+	it('rejects an accumulate whose router reads a non-finite logit with ARGUMENT', async () => {
+		const options = await createBackboneOptions(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+		)
+		await options.executor.destroy()
+		const router = requireValue(options.weights.blocks[1]?.experts, 'the expert block').router
+		new Float32Array(
+			options.context.memory.buffer,
+			router.offset,
+			options.context.architecture.dimension,
+		).fill(Number.NaN)
+		const backward = await createGraphicsBackward({
+			context: options.context,
+			weights: options.weights,
+		})
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'adapter',
+			adapter: { rank: 2, alpha: 4, targets: ['attn_q'], seed: 3 },
+		})
+		await backward.zero()
+		await expect(
+			backward.accumulate({ tokens: Uint32Array.of(3, 9, 5), prompt: 1 }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('refuses head widths past BACKWARD_LIMITS.headLimit with UNSUPPORTED', async () => {
 		const denseOptions = await createBackboneOptions(buildTinyBase(), 16)
 		await denseOptions.executor.destroy()
-		const scaledContext = {
-			...denseOptions.context,
-			architecture: {
-				...denseOptions.context.architecture,
-				scales: Object.freeze({ embedding: 12, attention: 0.125, residual: 0.22, logit: 6 }),
-			},
-		}
-		await expect(
-			createGraphicsBackward({ context: scaledContext, weights: denseOptions.weights }),
-		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
-
-		const attentionScaledContext = {
-			...denseOptions.context,
-			architecture: {
-				...denseOptions.context.architecture,
-				scales: Object.freeze({ embedding: 1, attention: 0.0625, residual: 1, logit: 1 }),
-			},
-		}
-		await expect(
-			createGraphicsBackward({ context: attentionScaledContext, weights: denseOptions.weights }),
-		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
-
 		const wideHeadContext = {
 			...denseOptions.context,
 			architecture: {
