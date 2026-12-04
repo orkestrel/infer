@@ -16,7 +16,7 @@ Every evaluation set named here had been read before, so nothing in this file cl
 
 ## The probe
 
-Scripts and outputs are untracked: learn's `tmp/probes/narrate/` (`generator.ts`, `voices.json`, the protocols, and the reworded files) and train's `tmp/probes/narrate/` (`heads.ts` to `heads5.ts`, `reading.ts`, and `out/`). Each round's protocol was written before its data.
+Scripts and outputs are untracked: learn's narrate scratch probe directory (`generator.ts`, `voices.json`, the protocols, and the reworded files) and train's narrate scratch probe directory (`heads.ts` to `heads5.ts`, `reading.ts`, and outputs). Each round's protocol was written before its data.
 
 - **The generator.** A `contract` shape of six flags is drawn under a seed; a `reason` definition of 18 rules maps the flags to one of 11 lines and one of 7 categories; and interpret's `Narrator.line` fills that line's template in one voice. The names, numbers, and instructions a sentence holds are drawn beside the subject and never enter `reason`, so its part is a table of flags to labels. A Sonnet lane wrote 35 templates each for seven lines and 16 each for the other four, blind to every row, label, and test.
 - **The head.** SmolLM2-135M's frozen features at depth 18, the weighted 7-way category head of item 1, trained as the third and fourth heads of 2026-11-20 were. `A0` and `A1` reproduced those heads' digests bit for bit (`baa8eec8…` and `7b73947f…`).

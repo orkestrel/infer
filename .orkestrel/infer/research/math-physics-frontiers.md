@@ -17,7 +17,7 @@ Each candidate traces back to a primary theorem or numerical identity verified a
 9. **Safe `[3/2]` Padé Rational Activation Units (Molina, Schramowski & Kersting, ICLR 2020) for `<10M` scratch micro-models:** `f(x) = (p_0 + p_1 x + p_2 x^2 + p_3 x^3) / (1 + |q_1 x + q_2 x^2|)` guarantees denominator `>= 1` (zero real poles) and captures sharp numerical decision boundaries with 6 floats per layer.
 10. **`granitemoe` `0.22`-Residual One-Layer Prefetch & Hawkes-`GDSF` Paging (Little 1961; Cao & Irani 1997; Hawkes 1971):** Resident `F32` router scoring on `residual_scale = 0.22` hidden states overlaps cold-expert `OPFS` reads with Layer `ℓ` compute while checking exact Layer `ℓ+1` inputs for 100% bit-identical logits.
 
-## 2. Empirical Fast-Fail Micro-Probe Results (`tmp/probes/p1`–`p7`)
+## 2. Empirical Fast-Fail Micro-Probe Results (probes P1–P7)
 
 Ten standalone probes ran in isolated TypeScript/ESM with planted negative/null controls; temporary probe files were deleted after recording these exact readings.
 

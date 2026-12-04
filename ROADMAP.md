@@ -7,24 +7,24 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/infer/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1` live on npm), Step 6a (`b66c262`, tag `v0.0.2`, `VERDICT: PASS WITH NOTES`; closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, `VERDICT: PASS`; closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), Step 6b Phase 2 (`../worker` `v0.0.29` `6cddd8a` live on npm + `../infer-pwa` `a87e173..e351902` with OPFS atomic staging and live response streaming; closing item 24), Step 6c (`0f04d62..094c045`, `@orkestrel/pdf@^0.0.1` live on npm + `encodePDFPages` and `renderPDFImages` in `@orkestrel/infer`; closing item 36), Step 7a (`a5bbe2f..3dc50bf`, counter-seeded MixHash stochastic rounding and `BF16` LISA dithering; closing item 33), and Step 8a (`3742264..ebca486`, difference-form Compact `WY` `C = 64` Gated DeltaNet backward and prefill; closing item 34) are closed. Wave 0 also landed Step 8b Slice 8b-1 (`f1393a2..dfb3e0b`, `granitemoe` CPU/WASM MoE core, lookahead prefetch, and 3D LoRA adapters), `@orkestrel/study` `#15` (`../study` `a6e818e..597183c`, `VERDICT: PASS`, ready for `0.0.34`), `@orkestrel/interpret` Step 7b-1 (`../interpret` `3c098e9..ecc6d4e`, deterministic `Narrator.verify` read-back), and `@orkestrel/train` Step 7a (`s7a` `ebdcd9a`) + Step 7b-2 (`s7b-core` `fec8b18`) certified on branches ahead of `@orkestrel/infer@0.0.4`. Closed items leave this file without reusing their numbers. Release R1 (`@orkestrel/infer@0.0.4`, `@orkestrel/study@0.0.34`) carries Steps 6c, 7a, 8a, and 8b-1; Steps **8c-1, 8b-2, 7b-3, 8c-2, and 10** cover `0.0.5+`.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1`), Step 6a (`b66c262`, tag `v0.0.2`, closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), Step 6b Phase 2 (`@orkestrel/worker@0.0.29` `6cddd8a` and `infer-pwa` `a87e173..e351902`, closing item 24), Step 6c (`0f04d62..094c045`, `@orkestrel/pdf@0.0.1` `9f47385`, closing item 36), Step 7a (`a5bbe2f..3dc50bf`, closing item 33), Step 8a (`3742264..ebca486`, closing item 34), Step 8b-1 (`f1393a2..dfb3e0b`), Release R1 (`bfca0db`: `@orkestrel/infer@0.0.4`, `@orkestrel/study@0.0.34` `266c33a`, `@orkestrel/interpret@0.0.31` `0ef7a09`, `@orkestrel/train@0.0.4` `12597d1`), Step 8c-1 (`edb6c49..730fa5a`, closing item 38), Step 8b-2 synthetic WebGPU (`7c762d8`), and `@orkestrel/wgsl@0.0.1` `M3` (`5c6a0bc`, `GraphicsEncoder`, shipped in `@orkestrel/infer@0.0.5` `70d57b7` beside `@orkestrel/train@0.0.5` `bac857b` and `@orkestrel/wgsl@0.0.1` `3200702`) are closed. Closed items leave this file without reusing their numbers. Remaining Track A work spans `M4` (item 12), live Ollama `granitemoe` parity (item 21) plus set-digest adoption (item 15), Step 8c-2 (`#39`), Wave 2A (`#25`), and hygiene items.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
   weight memory, worth up to 110 ms per load. Hold the temporary copy until then. Owner: the user.
-- **12.** Retire the external TypeGPU placeholder to the standalone in-house `@orkestrel/wgsl` package (real WGSL fragments and statements paired with static struct/DAG precompilation and prepared execution over `GPUDevice` from Browser or Node `webgpu`, replacing bespoke WebGPU shader/uniform/bind-group boilerplate without external AST/math transpiler dependencies).
+- **12.** Retire the external TypeGPU placeholder to the standalone in-house `@orkestrel/wgsl` package (`GraphicsEncoder` landed in `@orkestrel/infer@0.0.5` `5c6a0bc` on `@orkestrel/wgsl@^0.0.1`; remaining scope is `M4` migrating `GraphicsForward` and `GraphicsBackward` onto `@orkestrel/wgsl@^0.0.3` with `WGSLBatch.copy` and `WGSLBatch.clear`, retiring `PassBindCache`, `BackwardPassBatch`, and legacy shader/uniform/bind-cache helpers).
 - **13.** At the next `@orkestrel/codec` pass, move a byte-join primitive into codec, then replace
   infer's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
 - **14.** When a runtime package owns digests, share one SHA-256 pattern with scaffold's
   `DIGEST_PATTERN`, and replace infer's `SHA256_PATTERN` with it.
 - **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), keeping a
-  hand-built set digest. `@orkestrel/study` closed all four prerequisite defects on `2026-12-03`
-  (`../study` `a6e818e..597183c`, `VERDICT: PASS`, ready for `0.0.34`): `'worker_threads'` admission,
-  optional `@orkestrel/agent` peer with zero runtime imports, transitive `node_modules/@orkestrel/*`
-  nested-root resolution, single-writer lock with budgeted pause/resume, and Ville `e`-process
-  `advanceStudyWager` + `StudySeries` early stop. At the next sealed read in `@orkestrel/infer`, take
-  the set's digest from `@orkestrel/study@0.0.34` in place of the hand-built digest after a probe
-  proves the two equal on item 2's sealed set.
+  hand-built set digest. `@orkestrel/study@0.0.34` (`266c33a`) shipped all prerequisite capabilities on
+  `2026-12-03` (`'worker_threads'` admission, optional `@orkestrel/agent` peer with zero runtime imports,
+  transitive `node_modules/@orkestrel/*` nested-root resolution, single-writer lock with budgeted pause/resume,
+  and Ville `e`-process `advanceStudyWager` + `StudySeries` early stop) while `@orkestrel/infer` still
+  declares `^0.0.33`. At the next sealed read in `@orkestrel/infer` (item `21` live Ollama `granitemoe`),
+  bump `@orkestrel/study` to `^0.0.34` and take the set's digest from `@orkestrel/study` in place of the
+  hand-built digest after a probe proves the two equal on item 2's sealed set.
 - **18.** When a second package streams text from token bytes, or draws from logits, move infer's
   text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of infer,
   after `@orkestrel/codec`. A new package for them is the user's call.
@@ -60,12 +60,10 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33B weights, 0.43B active, 834 MB, resident in
   memory without paging), read against Ollama on a sealed set
   (`.orkestrel/infer/research/clustering-moe.md`; OPFS/SSD cold-expert paging past memory bounds is
-  item 27). **Wave 0 (`2026-12-03`)** closed **Step 8b-1** (`f1393a2..dfb3e0b`, `VERDICT: PASS`):
-  `granitemoe` architecture, router, lookahead prefetch, CPU/WASM forward and backward, and 3D LoRA
-  adapters (`0.0.4`). **Step 8b-3** (`@orkestrel/train` `#13` MoE 3D adapters) runs in Wave 1B after
-  `@orkestrel/infer@0.0.4` publishes. **Step 8b-2** (`granitemoe` WebGPU forward/backward and live
-  Ollama sealed parity) runs in Wave 1C **after Step 8c-1 (`#38`)** so WebGPU MoE training and parity
-  checks run on the repaired `attendBwd` and coalesced backward engine.
+  item 27). Wave 0 (`2026-12-03`) closed Step 8b-1 (`f1393a2..dfb3e0b`, `0.0.4`), `@orkestrel/train` `#13` shipped
+  3D MoE adapters (`train@0.0.5` `3d82c12`), and Step 8b-2 landed synthetic `granitemoe` WebGPU forward and
+  backward support (`0.0.5` `7c762d8`). Remaining scope is live Ollama `granite3.1-moe:1b-instruct-q4_K_M`
+  sealed parity under `tests/services/ollama/` (sequenced ahead of `M4` so `M4` holds a sealed live MoE digest).
 - **25.** **Post-publish `tev1` and decision-head evaluations** (Wave 2A / Step 7b-3, carried from
   item 6; the user, 2026-11-25 and 2026-11-28): after `@orkestrel/interpret@0.0.31` and
   `@orkestrel/infer@0.0.5` publish and non-hosted rows exist (`.orkestrel/infer/tenets.md`,
@@ -104,28 +102,10 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (two JPEG decoders, two bounded inflaters, identical `PDFSourceInterface` / `ByteSourceInterface`
   contracts). Evaluate centralizing shared image, byte-source, and codec primitives into
   `@orkestrel/codec` and `@orkestrel/image`.
-- **38.** **Step 8c-1: WebGPU backward throughput repair, pass coalescing, `f16` readout cache, and
-  `(3f)` DOM-free core GPU seam** (Wave 1C, sequenced ahead of Step 8b-2; approved deep-round `GO`
-  rulings of `2026-12-03`):
-  - Rewrite `BACKWARD_PASS_SOURCES.attendBwd` to remove `O(L^2 D^2)` inner-loop recomputation
-    (`5,149.42 ms` / `71.9%` of `7,158.31 ms` GPU backward time in `tmp/units/s8a-wy-benchmark.json`)
-    using collaborative workgroup tiling and a `prepDelta` pass (bar: `attendBwd <= 450 ms`, whole
-    `Qwen3.5-0.8B` `L = 256` step `<= 3,500 ms` / stretch `<= 2,600 ms` from `8,073.9 ms`);
-  - Port single-pass compute coalescing and bind-group caching from `GraphicsForward` into
-    `GraphicsBackward`, raise `BACKWARD_LIMITS.uniformCapacity` to `16_384`, and remove the `36`
-    mid-readout `onSubmittedWorkDone()` waits (`915.6 ms` host overhead);
-  - Cache `[64, 248320]` `f16` logits (`31.78 MiB`, inside the `57.99 MiB` VRAM freed by Step 8a)
-    between Pass 1 and Pass 2 of `#readoutBackward` to skip the second readout GEMM (with 2-pass
-    fallback on smaller buffer limits), plus `shader-f16` (`F32`-accumulated) backward tiles when
-    `strict` is `false`;
-  - Relocate DOM-free `GraphicsForward`, `GraphicsBackward`, and GPU helpers into `src/core` (`(3f)`),
-    re-exported from `./browser` and `./server` with borrowed `device?: GPUDevice` ownership
-    (`destroy()` leaves caller-owned devices alive) and deterministic `InferError` `code: 'HOST'`
-    refusal when neither `options.device` nor `globalThis.navigator?.gpu` exists (zero `src/server`
-    imports of `src/browser`; bundled headless Chromium RPC bridge stays excluded).
 - **39.** **Step 8c-2: Forward-only WGSL `dot4I8Packed` quantization probe (`(3a)`) and decode
-  profile gate** (Wave 2B `PROBE-FIRST`; `strict` `false` only, leaving `0.0.1` `strict: true` digests
-  bit-identical):
+  profile gate** (`PROBE-FIRST`; `strict` `false` only, leaving `0.0.1` and `0.0.5` `strict: true` digests
+  bit-identical; standalone read-only probe runs ahead of `M4`, and any passing `src/` promotion runs
+  strictly after `M4` closes on `@orkestrel/wgsl`):
   - Run a solo GPU timestamp-query decode profile reading wall time against summed pass time per
     program (gating `(3a)` and conditional Split-K `M = 1` narrow-row GEMV);
   - Probe forward-only `dot4I8Packed` activation quantization (`ShaderFeatures.packed`, gated on
