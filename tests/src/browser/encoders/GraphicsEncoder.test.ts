@@ -125,7 +125,7 @@ describe('GraphicsEncoder', () => {
 		},
 	)
 
-	it('constructs GraphicsEncoder directly on a recorded device, warms up with zero repeat buffer creations, and enforces refusals', async () => {
+	it('constructs GraphicsEncoder directly on a recorded device, repeats a warm encode with zero buffer, bind group, and pipeline creations, and enforces refusals', async () => {
 		const { projector, grids, limit } = requireValue(TINY_PROJECTORS[0], 'the narrow projector')
 		const bytes = buildTinyProjector(projector)
 		const digest = await digestBytes(bytes)
@@ -146,10 +146,14 @@ describe('GraphicsEncoder', () => {
 		await encoder.warmup()
 		const [[columns = 1, rows = 1] = []] = grids
 		const image = buildTinyImage(shape, columns, rows, 13)
-		await encoder.encode(image)
-		const steadyStart = record.buffers.calls.length
-		await encoder.encode(image)
-		expect(record.buffers.calls.length - steadyStart).toBe(0)
+		const warm = await encoder.encode(image)
+		expect(record.pipelines.count).toBeGreaterThan(0)
+		const steady = [record.buffers.count, record.groups.count, record.pipelines.count]
+		const repeat = await encoder.encode(image)
+		expect([record.buffers.count, record.groups.count, record.pipelines.count]).toStrictEqual(
+			steady,
+		)
+		expect(repeat.digest).toBe(warm.digest)
 
 		const badDigest = captureError(
 			() => new GraphicsEncoder(opened.device, { context, weights, digest: 'abc' }),
@@ -159,6 +163,12 @@ describe('GraphicsEncoder', () => {
 		await expect(encoder.encode(image, AbortSignal.abort())).rejects.toMatchObject({
 			code: 'ABORT',
 		})
+		const controller = new AbortController()
+		const aborted = encoder.encode(image, controller.signal)
+		controller.abort()
+		const abort = await aborted.catch((error: unknown) => error)
+		expect(isInferError(abort) && abort.code).toBe('ABORT')
+		expect((await encoder.encode(image)).digest).toBe(warm.digest)
 		const pending = encoder.encode(image)
 		await encoder.destroy()
 		await expect(pending).rejects.toMatchObject({ code: 'DESTROYED' })

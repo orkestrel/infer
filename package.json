@@ -96,7 +96,8 @@
 		"@orkestrel/pool": "^0.0.25",
 		"@orkestrel/server": "^0.0.32",
 		"@orkestrel/template": "^0.0.20",
-		"@orkestrel/timeout": "^0.0.21"
+		"@orkestrel/timeout": "^0.0.21",
+		"@orkestrel/wgsl": "^0.0.1"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.60.2",

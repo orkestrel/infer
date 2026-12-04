@@ -6622,6 +6622,26 @@ export type VisionPassProgram =
 	| 'attend'
 
 /**
+ * Names each `@orkestrel/wgsl` program a WebGPU vision `GraphicsEncoder` prepares: one per vision
+ * pass program, with the multiply split into its `decode`, `tile32`, and `tile` entries.
+ *
+ * @example
+ * ```ts
+ * const program: VisionProgram = 'tile32'
+ * ```
+ */
+export type VisionProgram =
+	| 'layernorm'
+	| 'bias'
+	| 'gelu'
+	| 'attend'
+	| 'add'
+	| 'rotate'
+	| 'decode'
+	| 'tile32'
+	| 'tile'
+
+/**
  * Describes one planned compute dispatch of a WebGPU vision `GraphicsEncoder` pass: its program
  * name, optional weight format (`multiply`), storage buffer bindings, workgroup grid, and `u32`
  * uniform parameters.

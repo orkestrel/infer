@@ -168,6 +168,34 @@ describe('recordDevice', () => {
 		expect(record.buffers.calls[0]?.[0]).toBe(buffer)
 	})
 
+	it('records each bind group and each compute pipeline, synchronous or not, while each call reaches the device', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const record = recordDevice(device)
+		const module = device.createShaderModule({
+			code: '@group(0) @binding(0) var<storage, read_write> cells: array<u32>;\n@compute @workgroup_size(1)\nfn main() {\n\tcells[0] = 1u;\n}\n',
+		})
+		const descriptor: GPUComputePipelineDescriptor = {
+			layout: 'auto',
+			compute: { module, entryPoint: 'main' },
+		}
+		const pipeline = device.createComputePipeline(descriptor)
+		const pending = await device.createComputePipelineAsync(descriptor)
+		const buffer = device.createBuffer({ size: 16, usage: PASS_USAGE.storage })
+		const group = device.createBindGroup({
+			layout: pipeline.getBindGroupLayout(0),
+			entries: [{ binding: 0, resource: { buffer } }],
+		})
+		expect(record.pipelines.count).toBe(2)
+		expect(record.pipelines.calls.map(([called]) => called === descriptor)).toStrictEqual([
+			true,
+			true,
+		])
+		expect(pending).toBeInstanceOf(GPUComputePipeline)
+		expect(record.groups.calls[0]?.[0]).toBe(group)
+		expect(record.groups.count).toBe(1)
+	})
+
 	it("returns a scope's error through its recorded pop", async () => {
 		const { device } = await openPassDevice()
 		onTestFinished(() => device.destroy())

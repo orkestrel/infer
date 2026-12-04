@@ -150,6 +150,7 @@ import type {
 	VisionPassDispatch,
 	VisionPassPlan,
 	VisionPassPlanInput,
+	VisionProgram,
 	WeightFormat,
 	WeightLayout,
 	GoObject,
@@ -157,6 +158,8 @@ import type {
 	ToolScan,
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
+import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
+import { isWGSLError } from '@orkestrel/wgsl'
 import {
 	admitValue,
 	attempt,
@@ -308,7 +311,6 @@ import {
 	PASS_WORKGROUP,
 	TRANSPOSE_PARTS,
 	TRANSPOSE_SOURCES,
-	VISION_PASS_SOURCES,
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
 	SECTION_KEYS,
@@ -29106,36 +29108,145 @@ export function computeTotalVariation(left: TokenDistribution, right: TokenDistr
 }
 
 /**
- * Resolves the WGSL shader source and entry point for one `VisionPassDispatch`, applying
- * optional `subgroups` and `f16` shader feature flags.
+ * Resolves the `VISION_PROGRAMS` member that runs one `VisionPassDispatch`.
  *
- * @param dispatch - The vision pass dispatch descriptor
- * @param features - Optional active WebGPU shader features
- * @returns The compiled WGSL source and entry-point name
+ * @remarks
+ * A `multiply` pass runs `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below
+ * `PASS_GEMM_TILE`, and `tile` from there, its activation row count read from its parameter at
+ * index 7; every other
+ * pass runs the program of its own name. Thrown with the `ARGUMENT` code when a `multiply` pass
+ * names a weight format other than `F32`, the one format a vision encoder's weights hold.
+ *
+ * @param dispatch - The vision pass
+ * @returns The program's name
  *
  * @example
  * ```ts
- * resolveVisionShader({ program: 'gelu', bindings: [], groups: [1, 1, 1], parameters: [0, 64] })[1] // 'main'
+ * resolveVisionProgram({ program: 'gelu', bindings: [], groups: [1, 1, 1], parameters: [0, 64] }) // 'gelu'
  * ```
  */
-export function resolveVisionShader(
-	dispatch: VisionPassDispatch,
-	features?: Partial<ShaderFeatures>,
-): readonly [source: string, entry: string] {
-	const { program, format, bindings, groups, parameters } = dispatch
-	if (program === 'multiply' || program === 'add' || program === 'rotate') {
-		return resolvePassShader(
-			{
-				program,
-				...(format === undefined ? {} : { format }),
-				bindings,
-				groups,
-				parameters,
-			},
-			features,
+export function resolveVisionProgram(dispatch: VisionPassDispatch): VisionProgram {
+	const { program, format, parameters } = dispatch
+	if (program !== 'multiply') return program
+	if (format !== 'F32') {
+		throw new InferError(
+			`A vision multiply pass reads F32 weights; it names ${format ?? 'no format'}.`,
+			{ code: 'ARGUMENT', context: { program, format } },
 		)
 	}
-	return [compilePassShader(VISION_PASS_SOURCES[program], 'main', features), 'main']
+	const count = parameters[7] ?? 0
+	return count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
+}
+
+/**
+ * Builds the slot ranges a vision pass binds to its program: each slot, in declaration order,
+ * mapped to the range of the device buffer its binding indexes.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when the pass's binding count differs from the program's slot
+ * count, and when a binding indexes no buffer of `buffers`.
+ *
+ * @param program - The program the pass runs
+ * @param dispatch - The vision pass
+ * @param buffers - The device buffers the pass's bindings index
+ * @returns The ranges, keyed by slot name
+ *
+ * @example
+ * ```ts
+ * buildVisionBuffers(VISION_PROGRAMS.gelu, pass, [state]).state // { buffer: state, offset: 0, size: 4096 }
+ * ```
+ */
+export function buildVisionBuffers(
+	program: WGSLProgram,
+	dispatch: VisionPassDispatch,
+	buffers: readonly GPUBuffer[],
+): Readonly<Record<string, GPUBufferBinding>> {
+	const names = Object.keys(program.slots)
+	if (names.length !== dispatch.bindings.length) {
+		throw new InferError(
+			`A ${dispatch.program} vision pass binds ${dispatch.bindings.length} ranges; the program ${program.name} declares ${names.length} slots.`,
+			{
+				code: 'ARGUMENT',
+				context: {
+					program: program.name,
+					bindings: dispatch.bindings.length,
+					slots: names.length,
+				},
+			},
+		)
+	}
+	return Object.fromEntries(
+		names.map((name, index): readonly [string, GPUBufferBinding] => {
+			const binding = dispatch.bindings[index]
+			const buffer = binding === undefined ? undefined : buffers[binding.buffer]
+			if (binding === undefined || buffer === undefined) {
+				throw new InferError(
+					`A ${dispatch.program} vision pass binds its slot ${name} to no device buffer of the ${buffers.length} the encoder holds.`,
+					{ code: 'ARGUMENT', context: { program: dispatch.program, slot: name } },
+				)
+			}
+			return [name, { buffer, offset: binding.offset, size: binding.size }]
+		}),
+	)
+}
+
+/**
+ * Builds the uniform values a vision pass writes for its program's struct: each member mapped to
+ * the parameter at its word offset, and 0 where the parameters end first.
+ *
+ * @param struct - The program's uniform struct
+ * @param parameters - The pass's parameters, in member order
+ * @returns The values, keyed by member name
+ *
+ * @example
+ * ```ts
+ * buildVisionValues(VISION_SHAPES.gelu, [128, 64]) // { offset: 128, length: 64 }
+ * ```
+ */
+export function buildVisionValues(
+	struct: WGSLStruct,
+	parameters: readonly number[],
+): Readonly<Record<string, number>> {
+	return Object.fromEntries(
+		struct.members.map((member): readonly [string, number] => [
+			member.name,
+			parameters[member.word] ?? 0,
+		]),
+	)
+}
+
+/**
+ * Wraps a failure of `@orkestrel/wgsl` work in an infer error: `ABORT`, `DESTROYED`, and
+ * `ARGUMENT` keep their codes, and every other condition becomes `DEVICE`.
+ *
+ * @remarks
+ * An infer error passes through unchanged. A `WGSLError` keeps its message and context and becomes
+ * the cause, so `COMPILE`, `VALIDATION`, `LIMIT`, and `HOST` read as a device that refused the work
+ * or was lost. Any other failure becomes the cause of a `DEVICE` error.
+ *
+ * @param error - The failure the work raised
+ * @returns The infer error
+ *
+ * @example
+ * ```ts
+ * wrapWGSLError(new WGSLError('The batch was aborted.', { code: 'ABORT' })).code // 'ABORT'
+ * wrapWGSLError(new WGSLError('The shader does not compile.', { code: 'COMPILE' })).code // 'DEVICE'
+ * ```
+ */
+export function wrapWGSLError(error: unknown): InferError {
+	if (isInferError(error)) return error
+	if (!isWGSLError(error)) {
+		return new InferError('The WebGPU device failed the work.', { code: 'DEVICE', cause: error })
+	}
+	const code =
+		error.code === 'ABORT' || error.code === 'DESTROYED' || error.code === 'ARGUMENT'
+			? error.code
+			: 'DEVICE'
+	return new InferError(error.message, {
+		code,
+		...(error.context === undefined ? {} : { context: error.context }),
+		cause: error,
+	})
 }
 
 /**

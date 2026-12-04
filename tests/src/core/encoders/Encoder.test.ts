@@ -1,16 +1,23 @@
 import { captureError, requireValue } from '@orkestrel/test'
+import { renderWGSLProgram, WGSLError } from '@orkestrel/wgsl'
 import {
+	buildVisionBuffers,
+	buildVisionValues,
 	computeProjectorLayout,
 	createEncoder,
 	createSerialExecutor,
 	digestBytes,
 	Encoder,
+	InferError,
 	isInferError,
 	MemorySource,
 	planVisionPasses,
 	readGGUFHeader,
 	readProjector,
-	resolveVisionShader,
+	resolveVisionProgram,
+	VISION_PROGRAMS,
+	VISION_SHAPES,
+	wrapWGSLError,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -162,7 +169,7 @@ describe('Encoder', () => {
 		await encoder.destroy()
 	})
 
-	it('plans WebGPU vision passes, shader rewrites, and limit or shape refusals via planVisionPasses and resolveVisionShader', () => {
+	it('plans WebGPU vision passes, their programs, and limit or shape refusals via planVisionPasses and resolveVisionProgram', () => {
 		const { projector, limit } = requireValue(NARROW, 'the narrow projector')
 		const bytes = buildTinyProjector(projector)
 		const header = readGGUFHeader(bytes)
@@ -222,15 +229,57 @@ describe('Encoder', () => {
 			'bias',
 		])
 		const firstNorm = requireValue(plan.blocks[0]?.[0], 'the block attention layernorm pass')
-		const [plainSource, plainEntry] = resolveVisionShader(firstNorm)
-		const [subSource, subEntry] = resolveVisionShader(firstNorm, { subgroups: true, f16: true })
-		expect([plainEntry, subEntry]).toStrictEqual(['main', 'main'])
-		expect(plainSource).not.toContain('enable subgroups;')
-		expect(subSource).toContain('enable subgroups;')
+		const norm = VISION_PROGRAMS[resolveVisionProgram(firstNorm)]
+		expect(norm.name).toBe('layernorm')
+		expect(renderWGSLProgram(norm, { f16: true, subgroups: false })).not.toContain('enable ')
+		expect(renderWGSLProgram(norm, { f16: true, subgroups: true })).toContain('enable subgroups;')
+		expect(buildVisionValues(norm.uniform.struct, firstNorm.parameters)).toStrictEqual(
+			Object.fromEntries(
+				['source', 'destination', 'gain', 'bias', 'count', 'width', 'epsilon'].map(
+					(name, index) => [name, firstNorm.parameters[index]],
+				),
+			),
+		)
+		expect(buildVisionValues(VISION_SHAPES.gelu, [128])).toStrictEqual({ offset: 128, length: 0 })
+		const unbound = captureError(() => buildVisionBuffers(norm, firstNorm, []))
+		expect(isInferError(unbound) && unbound.code).toBe('ARGUMENT')
 
 		const attendPass = requireValue(plan.blocks[0]?.[4], 'the vision attend pass')
-		const [attendSub] = resolveVisionShader(attendPass, { subgroups: true })
-		expect(attendSub).toContain('enable subgroups;')
+		const attend = VISION_PROGRAMS[resolveVisionProgram(attendPass)]
+		expect(renderWGSLProgram(attend, { f16: false, subgroups: true })).toContain(
+			'enable subgroups;',
+		)
+		const mismatched = captureError(() => buildVisionBuffers(norm, attendPass, []))
+		expect(isInferError(mismatched) && mismatched.code).toBe('ARGUMENT')
+
+		const multiply = requireValue(plan.stem[0], 'the first patch multiply pass')
+		expect(
+			[1, 4, 31, 32].map((count) =>
+				resolveVisionProgram({
+					...multiply,
+					parameters: multiply.parameters.map((value, index) => (index === 7 ? count : value)),
+				}),
+			),
+		).toStrictEqual(['decode', 'tile32', 'tile32', 'tile'])
+		const quantized = captureError(() => resolveVisionProgram({ ...multiply, format: 'Q8_0' }))
+		expect(isInferError(quantized) && quantized.code).toBe('ARGUMENT')
+		const tile32 = renderWGSLProgram(VISION_PROGRAMS.tile32, { f16: true, subgroups: true })
+		expect(tile32.startsWith('enable f16;')).toBe(true)
+		expect(tile32).toContain('array<f16, 1024>')
+		expect(tile32).not.toContain('enable subgroups;')
+		expect(renderWGSLProgram(VISION_PROGRAMS.decode, { f16: true, subgroups: true })).toContain(
+			'subgroupAdd(sum)',
+		)
+
+		expect(
+			(['ABORT', 'DESTROYED', 'ARGUMENT', 'COMPILE', 'VALIDATION', 'LIMIT', 'HOST'] as const).map(
+				(code) => wrapWGSLError(new WGSLError('The work failed.', { code })).code,
+			),
+		).toStrictEqual(['ABORT', 'DESTROYED', 'ARGUMENT', 'DEVICE', 'DEVICE', 'DEVICE', 'DEVICE'])
+		const own = new InferError('The encoder has been destroyed.', { code: 'DESTROYED' })
+		expect(wrapWGSLError(own)).toBe(own)
+		const plain = new Error('lost')
+		expect(wrapWGSLError(plain).cause).toBe(plain)
 
 		const badGrid = captureError(() =>
 			planVisionPasses({ projector: shape, weights, limit, columns: 1, rows: 1, limits }),

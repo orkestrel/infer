@@ -9,8 +9,18 @@ import type {
 	PassProgram,
 	SHA256State,
 	ThreadProgram,
+	VisionPassProgram,
+	VisionProgram,
 	WeightFormat,
 } from './types.js'
+import type { WGSLFragment, WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
+import {
+	createWGSLFragment,
+	createWGSLProgram,
+	createWGSLStruct,
+	WGSL_PLACE,
+	WGSL_SUM,
+} from '@orkestrel/wgsl'
 
 /**
  * Lists the conditions an infer failure carries.
@@ -8035,51 +8045,523 @@ export const BATCH_PREFIXES = 4
 export const DELTA_SNAPSHOT_MAX = 65_504
 
 /**
- * Holds the WGSL compute shaders for the WebGPU vision `GraphicsEncoder` passes not already shared
- * with `PASS_SOURCES`: fused mean/variance `layernorm`, per-channel `bias`, `tanh` `gelu`, and
- * unmasked bidirectional online-softmax `attend`.
+ * Maps each vision pass program to the uniform struct its `@orkestrel/wgsl` programs read, every
+ * member a 32-bit unsigned integer that `planVisionPasses` writes in member order.
+ *
+ * @remarks
+ * The `multiply` struct serves the `decode`, `tile32`, and `tile` programs. A float, such as the
+ * `layernorm` epsilon, travels as its single-precision bits, as `readFloatBits` gives them, and the
+ * program reads it back through `bitcast<f32>`.
  *
  * @example
  * ```ts
- * VISION_PASS_SOURCES.gelu.includes('fn main(') // true
+ * VISION_SHAPES.gelu.offsets // { offset: 0, length: 4 }
  * ```
  */
-export const VISION_PASS_SOURCES: Readonly<
-	Record<'layernorm' | 'bias' | 'gelu' | 'attend', string>
-> = Object.freeze({
-	layernorm: /* wgsl */ `
-struct Shape {
-	source: u32,
-	destination: u32,
-	gain: u32,
-	bias: u32,
-	count: u32,
-	width: u32,
-	epsilon: u32,
-}
+export const VISION_SHAPES: Readonly<Record<VisionPassProgram, WGSLStruct>> = Object.freeze({
+	multiply: createWGSLStruct('Shape', {
+		weights: 'u32',
+		scales: 'u32',
+		rows: 'u32',
+		columns: 'u32',
+		source: 'u32',
+		destination: 'u32',
+		stride: 'u32',
+		count: 'u32',
+	}),
+	add: createWGSLStruct('Shape', { base: 'u32', source: 'u32', length: 'u32' }),
+	rotate: createWGSLStruct('Shape', {
+		base: 'u32',
+		stride: 'u32',
+		heads: 'u32',
+		pitch: 'u32',
+		pairs: 'u32',
+		interleaved: 'u32',
+		past: 'u32',
+		count: 'u32',
+		angles: 'u32',
+	}),
+	layernorm: createWGSLStruct('Shape', {
+		source: 'u32',
+		destination: 'u32',
+		gain: 'u32',
+		bias: 'u32',
+		count: 'u32',
+		width: 'u32',
+		epsilon: 'u32',
+	}),
+	bias: createWGSLStruct('Shape', { destination: 'u32', bias: 'u32', width: 'u32', count: 'u32' }),
+	gelu: createWGSLStruct('Shape', { offset: 'u32', length: 'u32' }),
+	attend: createWGSLStruct('Shape', {
+		projected: 'u32',
+		attended: 'u32',
+		patches: 'u32',
+		heads: 'u32',
+		head: 'u32',
+		dimension: 'u32',
+	}),
+})
 
-@group(0) @binding(0) var<storage, read_write> state: array<f32>;
-@group(0) @binding(1) var<storage, read> gain: array<u32>;
-@group(0) @binding(2) var<storage, read> bias: array<u32>;
-@group(1) @binding(0) var<uniform> shape: Shape;
-${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
-@compute @workgroup_size(64)
-fn main(
-	@builtin(local_invocation_index) local: u32,
-	@builtin(workgroup_id) place: vec3<u32>,
-	@builtin(num_workgroups) places: vec3<u32>,
-) {
-	let row = readPlace(place, places);
+/**
+ * Holds the WGSL fragments the vision programs link beside `WGSL_PLACE` and `WGSL_SUM` of
+ * `@orkestrel/wgsl`: the `F32` weight reader, the multiply's row reduction, its two tile bodies, and
+ * the attention pass's workgroup storage.
+ *
+ * @remarks
+ * `weight` declares `readWeight(row, column)` over the `weights` slot at the byte offset
+ * `shape.weights`, rows `shape.columns` wide. `row` declares `writeRow`, which sums 32 lanes of one
+ * weight row: 8 lanes sum 4 each, then one lane sums those 8; its `subgroups` variant sums each
+ * subgroup of at most 32 invocations through `subgroupAdd`, then one lane sums the 32 entries.
+ * `tile32` and `tile` declare the multiply's 32x32 and 64x64 tile bodies, which stage decoded weight
+ * rows and activation rows in workgroup storage; each `f16` variant stages the weights as halves and
+ * keeps every sum in single precision. The `tile32` and `tile` programs list `weight` beside them.
+ * `attention` declares the attention pass's query and score storage.
+ *
+ * @example
+ * ```ts
+ * VISION_FRAGMENTS.row.variant?.extension // 'subgroups'
+ * ```
+ */
+export const VISION_FRAGMENTS: Readonly<
+	Record<'weight' | 'row' | 'tile32' | 'tile' | 'attention', WGSLFragment>
+> = Object.freeze({
+	weight: createWGSLFragment({
+		name: 'weight',
+		source: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	return bitcast<f32>(weights[(shape.weights >> 2u) + row * shape.columns + column]);
+}
+`,
+	}),
+	row: createWGSLFragment({
+		name: 'row',
+		source: /* wgsl */ `
+var<workgroup> lanes: array<f32, 256>;
+var<workgroup> eighths: array<f32, 64>;
+
+fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
+	let local = invocation.local_invocation_index;
+	let slot = local / 32u;
+	let lane = local % 32u;
+	lanes[local] = sum;
+	workgroupBarrier();
+	if (lane < 8u) {
+		let at = slot * 32u + lane * 4u;
+		eighths[slot * 8u + lane] = lanes[at] + lanes[at + 1u] + lanes[at + 2u] + lanes[at + 3u];
+	}
+	workgroupBarrier();
+	if (live && lane == 0u) {
+		var total = 0.0;
+		for (var part = 0u; part < 8u; part += 1u) {
+			total = total + eighths[slot * 8u + part];
+		}
+		state[address] = total;
+	}
+}
+`,
+		variant: {
+			extension: 'subgroups',
+			source: /* wgsl */ `
+var<workgroup> lanes: array<f32, 256>;
+
+fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
+	let local = invocation.local_invocation_index;
+	let slot = local / 32u;
+	let lane = local % 32u;
+	let sgSum = subgroupAdd(sum);
+	let first = select(0.0, sgSum, invocation.subgroup_invocation_id == 0u);
+	lanes[local] = select(sum, first, invocation.subgroup_size <= 32u);
+	workgroupBarrier();
+	if (live && lane == 0u) {
+		var total = 0.0;
+		let base = slot * 32u;
+		for (var i = 0u; i < 32u; i += 1u) {
+			total = total + lanes[base + i];
+		}
+		state[address] = total;
+	}
+}
+`,
+		},
+	}),
+	tile32: createWGSLFragment({
+		name: 'tile32',
+		source: /* wgsl */ `
+var<workgroup> tileWeights32: array<f32, 1024>;
+var<workgroup> tileInputs32: array<f32, 1024>;
+
+fn tile32(invocation: Invocation) {
+	let local = invocation.local_invocation_index;
+	let rowBase = invocation.workgroup_id.x * 32u;
+	let activationBase = invocation.workgroup_id.y * 32u;
+	let loaderRow = local / 8u;
+	let loaderCol = (local % 8u) * 4u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = (shape.columns + 31u) / 32u;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loaderRow;
+		let activation = activationBase + loaderRow;
+		for (var part = 0u; part < 4u; part += 1u) {
+			let k = loaderCol + part;
+			let column = chunk * 32u + k;
+			let at = k * 32u + loaderRow;
+			var weight = 0.0;
+			if (row < shape.rows && column < shape.columns) {
+				weight = readWeight(row, column);
+			}
+			tileWeights32[at] = weight;
+			var value = 0.0;
+			if (activation < shape.count && column < shape.columns) {
+				value = state[shape.source + activation * shape.columns + column];
+			}
+			tileInputs32[at] = value;
+		}
+		workgroupBarrier();
+		var p00 = 0.0;
+		var p01 = 0.0;
+		var p10 = 0.0;
+		var p11 = 0.0;
+		let rOff = rowGroup * 2u;
+		let aOff = activationGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = tileWeights32[base + rOff];
+			let w1 = tileWeights32[base + rOff + 1u];
+			let a0 = tileInputs32[base + aOff];
+			let a1 = tileInputs32[base + aOff + 1u];
+			p00 = p00 + w0 * a0;
+			p01 = p01 + w0 * a1;
+			p10 = p10 + w1 * a0;
+			p11 = p11 + w1 * a1;
+		}
+		s00 = s00 + p00;
+		s01 = s01 + p01;
+		s10 = s10 + p10;
+		s11 = s11 + p11;
+		workgroupBarrier();
+	}
+	let r0 = rowBase + rowGroup * 2u;
+	let r1 = r0 + 1u;
+	let a0 = activationBase + activationGroup * 2u;
+	let a1 = a0 + 1u;
+	if (r0 < shape.rows && a0 < shape.count) {
+		state[shape.destination + a0 * shape.stride + r0] = s00;
+	}
+	if (r0 < shape.rows && a1 < shape.count) {
+		state[shape.destination + a1 * shape.stride + r0] = s01;
+	}
+	if (r1 < shape.rows && a0 < shape.count) {
+		state[shape.destination + a0 * shape.stride + r1] = s10;
+	}
+	if (r1 < shape.rows && a1 < shape.count) {
+		state[shape.destination + a1 * shape.stride + r1] = s11;
+	}
+}
+`,
+		variant: {
+			extension: 'f16',
+			source: /* wgsl */ `
+var<workgroup> tileWeights32: array<f16, 1024>;
+var<workgroup> tileInputs32: array<f32, 1024>;
+
+fn tile32(invocation: Invocation) {
+	let local = invocation.local_invocation_index;
+	let rowBase = invocation.workgroup_id.x * 32u;
+	let activationBase = invocation.workgroup_id.y * 32u;
+	let loaderRow = local / 8u;
+	let loaderVec = local % 8u;
+	let kBase = loaderVec * 4u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = (shape.columns + 31u) / 32u;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loaderRow;
+		let activation = activationBase + loaderRow;
+		let colBase = chunk * 32u + kBase;
+		var wVec = vec4<f32>(0.0);
+		var aVec = vec4<f32>(0.0);
+		if (row < shape.rows) {
+			if (colBase < shape.columns) { wVec.x = readWeight(row, colBase); }
+			if (colBase + 1u < shape.columns) { wVec.y = readWeight(row, colBase + 1u); }
+			if (colBase + 2u < shape.columns) { wVec.z = readWeight(row, colBase + 2u); }
+			if (colBase + 3u < shape.columns) { wVec.w = readWeight(row, colBase + 3u); }
+		}
+		if (activation < shape.count) {
+			let src = shape.source + activation * shape.columns + colBase;
+			if (colBase < shape.columns) { aVec.x = state[src]; }
+			if (colBase + 1u < shape.columns) { aVec.y = state[src + 1u]; }
+			if (colBase + 2u < shape.columns) { aVec.z = state[src + 2u]; }
+			if (colBase + 3u < shape.columns) { aVec.w = state[src + 3u]; }
+		}
+		let wh = vec4<f16>(clamp(wVec, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileWeights32[kBase * 32u + loaderRow] = wh.x;
+		tileWeights32[(kBase + 1u) * 32u + loaderRow] = wh.y;
+		tileWeights32[(kBase + 2u) * 32u + loaderRow] = wh.z;
+		tileWeights32[(kBase + 3u) * 32u + loaderRow] = wh.w;
+		tileInputs32[kBase * 32u + loaderRow] = aVec.x;
+		tileInputs32[(kBase + 1u) * 32u + loaderRow] = aVec.y;
+		tileInputs32[(kBase + 2u) * 32u + loaderRow] = aVec.z;
+		tileInputs32[(kBase + 3u) * 32u + loaderRow] = aVec.w;
+		workgroupBarrier();
+		var p00 = 0.0;
+		var p01 = 0.0;
+		var p10 = 0.0;
+		var p11 = 0.0;
+		let rOff = rowGroup * 2u;
+		let aOff = activationGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = f32(tileWeights32[base + rOff]);
+			let w1 = f32(tileWeights32[base + rOff + 1u]);
+			let a0 = tileInputs32[base + aOff];
+			let a1 = tileInputs32[base + aOff + 1u];
+			p00 = p00 + w0 * a0;
+			p01 = p01 + w0 * a1;
+			p10 = p10 + w1 * a0;
+			p11 = p11 + w1 * a1;
+		}
+		s00 = s00 + p00;
+		s01 = s01 + p01;
+		s10 = s10 + p10;
+		s11 = s11 + p11;
+		workgroupBarrier();
+	}
+	let r0 = rowBase + rowGroup * 2u;
+	let r1 = r0 + 1u;
+	let a0 = activationBase + activationGroup * 2u;
+	let a1 = a0 + 1u;
+	if (r0 < shape.rows && a0 < shape.count) {
+		state[shape.destination + a0 * shape.stride + r0] = s00;
+	}
+	if (r0 < shape.rows && a1 < shape.count) {
+		state[shape.destination + a1 * shape.stride + r0] = s01;
+	}
+	if (r1 < shape.rows && a0 < shape.count) {
+		state[shape.destination + a0 * shape.stride + r1] = s10;
+	}
+	if (r1 < shape.rows && a1 < shape.count) {
+		state[shape.destination + a1 * shape.stride + r1] = s11;
+	}
+}
+`,
+		},
+	}),
+	tile: createWGSLFragment({
+		name: 'tile',
+		source: /* wgsl */ `
+var<workgroup> tileWeights: array<f32, 2048>;
+var<workgroup> tileInputs: array<f32, 2048>;
+
+fn tile(invocation: Invocation) {
+	let local = invocation.local_invocation_index;
+	let rowBase = invocation.workgroup_id.x * 64u;
+	let activationBase = invocation.workgroup_id.y * 64u;
+	let loader = local / 4u;
+	let quarter = local % 4u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = (shape.columns + 31u) / 32u;
+	var sums: array<vec4<f32>, 4>;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loader;
+		let activation = activationBase + loader;
+		for (var part = 0u; part < 8u; part += 1u) {
+			let column = chunk * 32u + 8u * quarter + part;
+			let at = (8u * quarter + part) * 64u + loader;
+			var weight = 0.0;
+			if (row < shape.rows && column < shape.columns) {
+				weight = readWeight(row, column);
+			}
+			tileWeights[at] = weight;
+			var value = 0.0;
+			if (activation < shape.count && column < shape.columns) {
+				value = state[shape.source + activation * shape.columns + column];
+			}
+			tileInputs[at] = value;
+		}
+		workgroupBarrier();
+		var partial: array<vec4<f32>, 4>;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let wide = lane * 64u + rowGroup * 4u;
+			let deep = lane * 64u + activationGroup * 4u;
+			let inputs = vec4<f32>(tileInputs[deep], tileInputs[deep + 1u], tileInputs[deep + 2u], tileInputs[deep + 3u]);
+			partial[0] = partial[0] + tileWeights[wide] * inputs;
+			partial[1] = partial[1] + tileWeights[wide + 1u] * inputs;
+			partial[2] = partial[2] + tileWeights[wide + 2u] * inputs;
+			partial[3] = partial[3] + tileWeights[wide + 3u] * inputs;
+		}
+		for (var index = 0u; index < 4u; index += 1u) {
+			sums[index] = sums[index] + partial[index];
+		}
+		workgroupBarrier();
+	}
+	for (var index = 0u; index < 4u; index += 1u) {
+		let row = rowBase + rowGroup * 4u + index;
+		for (var slot = 0u; slot < 4u; slot += 1u) {
+			let activation = activationBase + activationGroup * 4u + slot;
+			if (row < shape.rows && activation < shape.count) {
+				state[shape.destination + activation * shape.stride + row] = sums[index][slot];
+			}
+		}
+	}
+}
+`,
+		variant: {
+			extension: 'f16',
+			source: /* wgsl */ `
+var<workgroup> tileWeights: array<f16, 2048>;
+var<workgroup> tileInputs: array<f32, 2048>;
+
+fn tile(invocation: Invocation) {
+	let local = invocation.local_invocation_index;
+	let rowBase = invocation.workgroup_id.x * 64u;
+	let activationBase = invocation.workgroup_id.y * 64u;
+	let loader = local / 4u;
+	let quarter = local % 4u;
+	let kBase = quarter * 8u;
+	let rowGroup = local / 16u;
+	let activationGroup = local % 16u;
+	let chunks = (shape.columns + 31u) / 32u;
+	var sums: array<vec4<f32>, 4>;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		let row = rowBase + loader;
+		let activation = activationBase + loader;
+		let col0 = chunk * 32u + kBase;
+		let col1 = col0 + 4u;
+		var w0 = vec4<f32>(0.0);
+		var w1 = vec4<f32>(0.0);
+		if (row < shape.rows) {
+			if (col0 < shape.columns) { w0.x = readWeight(row, col0); }
+			if (col0 + 1u < shape.columns) { w0.y = readWeight(row, col0 + 1u); }
+			if (col0 + 2u < shape.columns) { w0.z = readWeight(row, col0 + 2u); }
+			if (col0 + 3u < shape.columns) { w0.w = readWeight(row, col0 + 3u); }
+			if (col1 < shape.columns) { w1.x = readWeight(row, col1); }
+			if (col1 + 1u < shape.columns) { w1.y = readWeight(row, col1 + 1u); }
+			if (col1 + 2u < shape.columns) { w1.z = readWeight(row, col1 + 2u); }
+			if (col1 + 3u < shape.columns) { w1.w = readWeight(row, col1 + 3u); }
+		}
+		let wh0 = vec4<f16>(clamp(w0, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		let wh1 = vec4<f16>(clamp(w1, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+		tileWeights[kBase * 64u + loader] = wh0.x;
+		tileWeights[(kBase + 1u) * 64u + loader] = wh0.y;
+		tileWeights[(kBase + 2u) * 64u + loader] = wh0.z;
+		tileWeights[(kBase + 3u) * 64u + loader] = wh0.w;
+		tileWeights[(kBase + 4u) * 64u + loader] = wh1.x;
+		tileWeights[(kBase + 5u) * 64u + loader] = wh1.y;
+		tileWeights[(kBase + 6u) * 64u + loader] = wh1.z;
+		tileWeights[(kBase + 7u) * 64u + loader] = wh1.w;
+		var a0 = vec4<f32>(0.0);
+		var a1 = vec4<f32>(0.0);
+		if (activation < shape.count) {
+			let src0 = shape.source + activation * shape.columns + col0;
+			let src1 = src0 + 4u;
+			if (col0 < shape.columns) { a0.x = state[src0]; }
+			if (col0 + 1u < shape.columns) { a0.y = state[src0 + 1u]; }
+			if (col0 + 2u < shape.columns) { a0.z = state[src0 + 2u]; }
+			if (col0 + 3u < shape.columns) { a0.w = state[src0 + 3u]; }
+			if (col1 < shape.columns) { a1.x = state[src1]; }
+			if (col1 + 1u < shape.columns) { a1.y = state[src1 + 1u]; }
+			if (col1 + 2u < shape.columns) { a1.z = state[src1 + 2u]; }
+			if (col1 + 3u < shape.columns) { a1.w = state[src1 + 3u]; }
+		}
+		tileInputs[kBase * 64u + loader] = a0.x;
+		tileInputs[(kBase + 1u) * 64u + loader] = a0.y;
+		tileInputs[(kBase + 2u) * 64u + loader] = a0.z;
+		tileInputs[(kBase + 3u) * 64u + loader] = a0.w;
+		tileInputs[(kBase + 4u) * 64u + loader] = a1.x;
+		tileInputs[(kBase + 5u) * 64u + loader] = a1.y;
+		tileInputs[(kBase + 6u) * 64u + loader] = a1.z;
+		tileInputs[(kBase + 7u) * 64u + loader] = a1.w;
+		workgroupBarrier();
+		var partial: array<vec4<f32>, 4>;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let wide = lane * 64u + rowGroup * 4u;
+			let deep = lane * 64u + activationGroup * 4u;
+			let inputs = vec4<f32>(
+				tileInputs[deep],
+				tileInputs[deep + 1u],
+				tileInputs[deep + 2u],
+				tileInputs[deep + 3u],
+			);
+			partial[0] = partial[0] + f32(tileWeights[wide]) * inputs;
+			partial[1] = partial[1] + f32(tileWeights[wide + 1u]) * inputs;
+			partial[2] = partial[2] + f32(tileWeights[wide + 2u]) * inputs;
+			partial[3] = partial[3] + f32(tileWeights[wide + 3u]) * inputs;
+		}
+		for (var index = 0u; index < 4u; index += 1u) {
+			sums[index] = sums[index] + partial[index];
+		}
+		workgroupBarrier();
+	}
+	for (var index = 0u; index < 4u; index += 1u) {
+		let row = rowBase + rowGroup * 4u + index;
+		for (var slot = 0u; slot < 4u; slot += 1u) {
+			let activation = activationBase + activationGroup * 4u + slot;
+			if (row < shape.rows && activation < shape.count) {
+				state[shape.destination + activation * shape.stride + row] = sums[index][slot];
+			}
+		}
+	}
+}
+`,
+		},
+	}),
+	attention: createWGSLFragment({
+		name: 'attention',
+		source: /* wgsl */ `
+var<workgroup> qShared: array<f32, 256>;
+var<workgroup> sShared: array<f32, 64>;
+`,
+	}),
+})
+
+/**
+ * Maps each vision program to its `@orkestrel/wgsl` declaration, which a `GraphicsEncoder`
+ * prepares once on its session: fused mean and variance `layernorm`, per-channel `bias`, `tanh`
+ * `gelu`, unmasked bidirectional online-softmax `attend`, the residual `add`, the rotary `rotate`,
+ * and the `F32` multiply's `decode`, `tile32`, and `tile` entries.
+ *
+ * @remarks
+ * Every program binds the state as its first slot and reads its uniform as `shape`, of the
+ * `VISION_SHAPES` struct its pass program names. `layernorm` and `bias` read their gains and biases
+ * from the weights' buffer as 32-bit words, `rotate` reads the angle table, and the multiply reads
+ * the weights. `resolveVisionProgram` picks the program a planned pass runs. Each body keeps the
+ * arithmetic of the hand-written source it replaces, in the same order, and reads its workgroup
+ * index through `WGSL_PLACE` and its workgroup sums through `WGSL_SUM`.
+ *
+ * @example
+ * ```ts
+ * VISION_PROGRAMS.tile32.entry.size // [256, 1, 1]
+ * ```
+ */
+export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Object.freeze({
+	layernorm: createWGSLProgram({
+		name: 'layernorm',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = place(invocation);
 	let live = row < shape.count;
 	let src = shape.source + row * shape.width;
 	let dst = shape.destination + row * shape.width;
-	var sum = 0.0;
+	var total = 0.0;
 	if (live) {
 		for (var lane = local; lane < shape.width; lane += 64u) {
-			sum = sum + state[src + lane];
+			total = total + state[src + lane];
 		}
 	}
-	let mean = sumPartials(local, sum) / f32(shape.width);
+	let mean = sum(invocation, total) / f32(shape.width);
 	var squares = 0.0;
 	if (live) {
 		for (var lane = local; lane < shape.width; lane += 64u) {
@@ -8087,7 +8569,7 @@ fn main(
 			squares = squares + centered * centered;
 		}
 	}
-	let scale = inverseSqrt(sumPartials(local, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
+	let scale = inverseSqrt(sum(invocation, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
 	if (live) {
 		for (var lane = local; lane < shape.width; lane += 64u) {
 			state[dst + lane] =
@@ -8095,50 +8577,44 @@ fn main(
 				bitcast<f32>(bias[shape.bias + lane]);
 		}
 	}
-}
 `,
-	bias: /* wgsl */ `
-struct Shape {
-	destination: u32,
-	bias: u32,
-	width: u32,
-	count: u32,
-}
-
-@group(0) @binding(0) var<storage, read_write> state: array<f32>;
-@group(0) @binding(1) var<storage, read> bias: array<u32>;
-@group(1) @binding(0) var<uniform> shape: Shape;
-${PASS_FRAGMENTS.place}
-@compute @workgroup_size(64)
-fn main(
-	@builtin(local_invocation_index) local: u32,
-	@builtin(workgroup_id) place: vec3<u32>,
-	@builtin(num_workgroups) places: vec3<u32>,
-) {
-	let index = readPlace(place, places) * 64u + local;
+		},
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			gain: { access: 'read', element: 'u32' },
+			bias: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.layernorm },
+		uses: [WGSL_PLACE, WGSL_SUM],
+	}),
+	bias: createWGSLProgram({
+		name: 'bias',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = place(invocation) * 64u + invocation.local_invocation_index;
 	if (index >= shape.count * shape.width) {
 		return;
 	}
 	state[shape.destination + index] =
 		state[shape.destination + index] + bitcast<f32>(bias[shape.bias + (index % shape.width)]);
-}
 `,
-	gelu: /* wgsl */ `
-struct Shape {
-	offset: u32,
-	length: u32,
-}
-
-@group(0) @binding(0) var<storage, read_write> state: array<f32>;
-@group(1) @binding(0) var<uniform> shape: Shape;
-${PASS_FRAGMENTS.place}
-@compute @workgroup_size(64)
-fn main(
-	@builtin(local_invocation_index) local: u32,
-	@builtin(workgroup_id) place: vec3<u32>,
-	@builtin(num_workgroups) places: vec3<u32>,
-) {
-	let index = readPlace(place, places) * 64u + local;
+		},
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			bias: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.bias },
+		uses: [WGSL_PLACE],
+	}),
+	gelu: createWGSLProgram({
+		name: 'gelu',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = place(invocation) * 64u + invocation.local_invocation_index;
 	if (index >= shape.length) {
 		return;
 	}
@@ -8152,30 +8628,20 @@ fn main(
 	}
 	let inner = 0.7978845608028654 * x * (1.0 + 0.044715 * x * x);
 	state[shape.offset + index] = 0.5 * x * (1.0 + tanh(inner));
-}
 `,
-	attend: /* wgsl */ `
-struct Shape {
-	projected: u32,
-	attended: u32,
-	patches: u32,
-	heads: u32,
-	head: u32,
-	dimension: u32,
-}
-
-@group(0) @binding(0) var<storage, read_write> state: array<f32>;
-@group(1) @binding(0) var<uniform> shape: Shape;
-var<workgroup> qShared: array<f32, 256>;
-var<workgroup> sShared: array<f32, 64>;
-${PASS_FRAGMENTS.place}${PASS_FRAGMENTS.sum}
-@compute @workgroup_size(64)
-fn main(
-	@builtin(local_invocation_index) local: u32,
-	@builtin(workgroup_id) place: vec3<u32>,
-	@builtin(num_workgroups) places: vec3<u32>,
-) {
-	let wg = readPlace(place, places);
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: VISION_SHAPES.gelu },
+		uses: [WGSL_PLACE],
+	}),
+	attend: createWGSLProgram({
+		name: 'attend',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let wg = place(invocation);
 	let live = wg < shape.patches * shape.heads;
 	let qPatch = wg / shape.heads;
 	let headIdx = wg % shape.heads;
@@ -8215,7 +8681,7 @@ fn main(
 		let rescale = select(0.0, exp(runningMax - newMax), tile > 0u);
 		let w = select(0.0, exp(score - newMax), live && kIdx < shape.patches);
 		sShared[local] = w;
-		let tileSum = sumPartials(local, w);
+		let tileSum = sum(invocation, w);
 		let tileEnd = min(shape.patches - tile, 64u);
 		for (var iter = 0u; iter < 4u; iter += 1u) {
 			let d = local + iter * 64u;
@@ -8241,8 +8707,112 @@ fn main(
 			}
 		}
 	}
-}
 `,
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: VISION_SHAPES.attend },
+		uses: [WGSL_PLACE, WGSL_SUM, VISION_FRAGMENTS.attention],
+	}),
+	add: createWGSLProgram({
+		name: 'add',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = place(invocation) * 64u + invocation.local_invocation_index;
+	if (index >= shape.length) {
+		return;
+	}
+	state[shape.base + index] = state[shape.base + index] + state[shape.source + index];
+`,
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: VISION_SHAPES.add },
+		uses: [WGSL_PLACE],
+	}),
+	rotate: createWGSLProgram({
+		name: 'rotate',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = place(invocation) * 64u + invocation.local_invocation_index;
+	let each = shape.heads * shape.pairs;
+	let token = index / each;
+	if (token >= shape.count) {
+		return;
+	}
+	let rest = index % each;
+	let head = rest / shape.pairs;
+	let pair = rest % shape.pairs;
+	let interleaved = shape.interleaved == 1u;
+	let start = shape.base + token * shape.stride + head * shape.pitch + select(pair, 2u * pair, interleaved);
+	let partner = select(start + shape.pairs, start + 1u, interleaved);
+	let at = shape.angles + 2u * ((shape.past + token) * shape.pairs + pair);
+	let cosine = table[at];
+	let sine = table[at + 1u];
+	let first = state[start];
+	let second = state[partner];
+	state[start] = first * cosine - second * sine;
+	state[partner] = second * cosine + first * sine;
+`,
+		},
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			table: { access: 'read', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.rotate },
+		uses: [WGSL_PLACE],
+	}),
+	decode: createWGSLProgram({
+		name: 'decode',
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = place(invocation) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	for (var activation = 0u; activation < shape.count; activation += 1u) {
+		var sum = 0.0;
+		if (live) {
+			let start = shape.source + activation * shape.columns;
+			for (var column = lane; column < shape.columns; column += 32u) {
+				sum = sum + readWeight(row, column) * state[start + column];
+			}
+		}
+		writeRow(invocation, live, sum, shape.destination + activation * shape.stride + row);
+	}
+`,
+		},
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
+		uses: [WGSL_PLACE, VISION_FRAGMENTS.weight, VISION_FRAGMENTS.row],
+	}),
+	tile32: createWGSLProgram({
+		name: 'tile32',
+		entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation);' },
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
+		uses: [VISION_FRAGMENTS.weight, VISION_FRAGMENTS.tile32],
+	}),
+	tile: createWGSLProgram({
+		name: 'tile',
+		entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation);' },
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
+		uses: [VISION_FRAGMENTS.weight, VISION_FRAGMENTS.tile],
+	}),
 })
 
 /**
