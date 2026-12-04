@@ -12,6 +12,7 @@ import type {
 import type { GraphicsEncoderOptions } from '../types.js'
 import {
 	alignOffset,
+	buildPassUniforms,
 	checkDestroyed,
 	checkEncoderImage,
 	checkSignal,
@@ -19,22 +20,19 @@ import {
 	computePatchAngles,
 	computePatchPositions,
 	computeVisionLayout,
+	createPassBuffer,
+	createPassPipeline,
 	digestBytes,
 	InferError,
+	PASS_USAGE,
 	planVisionPasses,
+	readDeviceLimits,
+	readShaderFeatures,
 	resolveVisionShader,
 	SHA256_PATTERN,
 	writePatchRows,
 	yieldTurn,
 } from '@src/core'
-import { PASS_USAGE } from '../constants.js'
-import {
-	buildPassUniforms,
-	createPassBuffer,
-	createPassPipeline,
-	readDeviceLimits,
-	readShaderFeatures,
-} from '../helpers.js'
 
 /**
  * Encodes prepared images into embedding rows on a WebGPU device using GPU-native `layernorm`,

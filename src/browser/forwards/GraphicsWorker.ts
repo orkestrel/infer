@@ -22,6 +22,7 @@ import {
 	computeDeltaStateSizes,
 	computeMixers,
 	countSequenceRows,
+	GraphicsForward,
 	isCacheFormat,
 	isInferError,
 	isPositiveInteger,
@@ -29,16 +30,12 @@ import {
 	InferError,
 	MEMORY_PAGE,
 	quoteFaultText,
-	Section,
-} from '@src/core'
-import {
-	collectGraphicsBuffers,
-	extractBatchPageRows,
 	readDeviceLimits,
 	resolveRequiredFeatures,
 	resolveRequiredLimits,
-} from '../helpers.js'
-import { GraphicsForward } from './GraphicsForward.js'
+	Section,
+} from '@src/core'
+import { collectGraphicsBuffers, extractBatchPageRows } from '../helpers.js'
 
 /**
  * Serves `WorkerForward` commands inside a dedicated Module Worker, owning the WebGPU `GPUDevice`

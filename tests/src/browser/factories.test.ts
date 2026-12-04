@@ -4,18 +4,23 @@ import {
 	CACHE_STORES,
 	CachedSource,
 	createCachedSource,
-	createGraphicsBackward,
-	createGraphicsForward,
 	createGraphicsWorker,
 	createWebThreadHost,
 	createWorkerForward,
-	GraphicsBackward,
-	GraphicsForward,
 	GraphicsWorker,
 	WebThreadHost,
 	WorkerForward,
 } from '@src/browser'
-import { createBackbone, createSerialExecutor, digestBytes, HTTPSource } from '@src/core'
+import {
+	createBackbone,
+	createGraphicsBackward,
+	createGraphicsForward,
+	createSerialExecutor,
+	digestBytes,
+	GraphicsBackward,
+	GraphicsForward,
+	HTTPSource,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { buildTinyBase, createBackboneOptions, createRangeFetch } from '../../setup.js'
 

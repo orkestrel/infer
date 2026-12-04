@@ -6764,3 +6764,378 @@ export interface DeltaWYScratch {
 		readonly keys: Float64Array
 	}
 }
+
+/**
+ * Configures the graphics half of the forward seam: the context and weights it runs over, an
+ * optional caller-owned WebGPU device, the adapter request and device limits it asks for, and how
+ * many rows each pass runs.
+ *
+ * @remarks
+ * `context`, `weights`, and optional LoRA `adapter` are as `ForwardOptions` holds them; the
+ * graphics half uploads the weights' bytes from the context's memory to the device. When `device`
+ * is provided, `createGraphicsForward` borrows it and `destroy()` releases only internal GPU
+ * buffers while leaving the caller's device open. When `device` is omitted, `createGraphicsForward`
+ * requests an adapter through `globalThis.navigator?.gpu` using `request`, `limits`, and `features`
+ * and owns the created device. Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`.
+ * Thrown with the `ARGUMENT` code at construction for a `chunk` or a `taper` that is no positive
+ * integer.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface GraphicsForwardOptions extends ForwardOptions {
+	/** Holds an optional caller-owned WebGPU device; when provided, `destroy()` leaves the device alive. */
+	readonly device?: GPUDevice
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds the device limits the graphics half requests. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds the most rows one pass of a `predict` runs and the most row-blocks one of its submissions holds. */
+	readonly chunk?: number
+	/** Holds the row at which a pass runs half of `chunk` rows. */
+	readonly taper?: number
+	/** Holds optional shader feature overrides (`subgroups`, `f16`) requested from the adapter and passed to WGSL compilation. */
+	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Configures the WebGPU backward training engine (`GraphicsBackward`).
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsBackwardOptions = { context, weights, base }
+ * ```
+ */
+export interface GraphicsBackwardOptions {
+	/** Holds the started executor's context whose memory holds immutable base weights. */
+	readonly context: ForwardOptions['context']
+	/** Holds where the base's weights sit in the context's memory. */
+	readonly weights: WeightLayout
+	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
+	readonly base?: Digest
+	/** Holds an optional caller-owned WebGPU device; when provided, `destroy()` leaves the device alive. */
+	readonly device?: GPUDevice
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds the device limits the backward engine requests. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
+	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Describes one active trainable parameter slice inside `GraphicsBackward`'s contiguous GPU slabs.
+ *
+ * @example
+ * ```ts
+ * const slot: GraphicsTrainSlot = { key: '0:attn_q', name: 'blk.0.attn_q.weight', layer: 0, target: 'attn_q', rows: 4, columns: 4, shape: [4, 4], offset: 0, length: 16, anchor: false }
+ * ```
+ */
+export interface GraphicsTrainSlot {
+	/** Holds the canonical slot key. */
+	readonly key: string
+	/** Holds the GGUF parameter tensor name. */
+	readonly name: string
+	/** Holds the optional block layer index. */
+	readonly layer?: number
+	/** Holds the target identifier. */
+	readonly target: string
+	/** Holds the row count. */
+	readonly rows: number
+	/** Holds the column count. */
+	readonly columns: number
+	/** Holds the tensor shape dimensions. */
+	readonly shape: readonly number[]
+	/** Holds the element offset in the contiguous parameter, gradient, and moment GPU buffers. */
+	readonly offset: number
+	/** Holds the element count. */
+	readonly length: number
+	/** Holds whether this slot stays anchored across LISA rotations. */
+	readonly anchor: boolean
+}
+
+/**
+ * Describes one trainable LoRA adapter pair (`down` and `up`) inside `GraphicsBackward`.
+ *
+ * @example
+ * ```ts
+ * const pair: GraphicsAdapterSlot = { name: 'blk.0.attn_q.weight', layer: 0, target: 'attn_q', rows: 8, columns: 8, rank: 2, alpha: 4, down, up }
+ * ```
+ */
+export interface GraphicsAdapterSlot {
+	/** Holds the adapted base tensor name. */
+	readonly name: string
+	/** Holds the target block layer index. */
+	readonly layer: number
+	/** Holds the adapted projection target. */
+	readonly target: AdapterTarget
+	/** Holds the projection output rows. */
+	readonly rows: number
+	/** Holds the projection input columns. */
+	readonly columns: number
+	/** Holds the LoRA rank. */
+	readonly rank: number
+	/** Holds the LoRA alpha scale. */
+	readonly alpha: number
+	/** Holds the `lora_a` down-projection slot. */
+	readonly down: GraphicsTrainSlot
+	/** Holds the `lora_b` up-projection slot. */
+	readonly up: GraphicsTrainSlot
+}
+
+/**
+ * Describes one inactive LISA overlay slice uploaded into `GraphicsBackward`'s GPU overlay buffer.
+ *
+ * @example
+ * ```ts
+ * const overlay: GraphicsOverlaySlot = { name: 'blk.0.attn_q.weight', layer: 0, target: 'attn_q', rows: 8, columns: 8, offset: 0 }
+ * ```
+ */
+export interface GraphicsOverlaySlot {
+	/** Holds the GGUF tensor name. */
+	readonly name: string
+	/** Holds the optional block layer index. */
+	readonly layer?: number
+	/** Holds the section target identifier. */
+	readonly target: SectionTarget
+	/** Holds the row count. */
+	readonly rows: number
+	/** Holds the column count. */
+	readonly columns: number
+	/** Holds the element offset in the GPU overlay buffer. */
+	readonly offset: number
+}
+
+/**
+ * Describes one sub-target slice inside a fused projection or gate matrix group.
+ *
+ * @example
+ * ```ts
+ * const slice: GraphicsLinearSlice = { target: 'ffn_gate', start: 0, rows: 16, offset: 0 }
+ * ```
+ */
+export interface GraphicsLinearSlice {
+	/** Holds the section/adapter target identifier. */
+	readonly target: SectionTarget
+	/** Holds the starting row index in the fused matrix. */
+	readonly start: number
+	/** Holds the row count of this sub-target. */
+	readonly rows: number
+	/** Holds the element offset within each output row. */
+	readonly offset: number
+}
+
+/**
+ * Holds element offsets for every segment scratch region inside `GraphicsBackward`'s unified GPU
+ * workspace buffer.
+ *
+ * @example
+ * ```ts
+ * const layout: GraphicsWorkLayout = workspaceLayout
+ * ```
+ */
+export interface GraphicsWorkLayout {
+	/** Holds the total number of single-precision floats in the workspace buffer. */
+	readonly floats: number
+	/** Holds the token sequence capacity this workspace covers. */
+	readonly sequence: number
+	/** Holds the maximum segment width this workspace covers. */
+	readonly segment: number
+	/** Holds the temporary token ids offset. */
+	readonly tokens: number
+	/** Holds readout strip sizing and logits offsets. */
+	readonly readout: {
+		/** Holds the readout strip width in vocabulary rows. */
+		readonly strip: number
+		/** Holds the readout batch size in rows. */
+		readonly batch: number
+		/** Holds the readout strip logits offset. */
+		readonly logits: number
+	}
+	/** Holds active attention layer cached key/value offsets and gradients. */
+	readonly layer: {
+		/** Holds the active attention layer's cached keys offset. */
+		readonly keys: number
+		/** Holds the active attention layer's cached values offset. */
+		readonly values: number
+		/** Holds the active attention layer's key and value gradient offsets. */
+		readonly gradients: {
+			/** Holds the active attention layer's key gradients offset. */
+			readonly keys: number
+			/** Holds the active attention layer's value gradients offset. */
+			readonly values: number
+		}
+	}
+	/** Holds segment residual, norm, projection, gate, and product offsets. */
+	readonly residual: {
+		/** Holds the segment input residual offset. */
+		readonly input: number
+		/** Holds the segment normalized input offset. */
+		readonly normed: number
+		/** Holds the segment post-mixer residual offset. */
+		readonly middle: number
+		/** Holds the RMSNorm reciprocal-RMS scales offset. */
+		readonly scales: number
+		/** Holds the segment projection output offset. */
+		readonly projected: number
+		/** Holds the segment gated buffer offset. */
+		readonly gated: number
+		/** Holds the segment SwiGLU/gate product offset. */
+		readonly product: number
+		/** Holds gradient scratch offsets matching each residual buffer. */
+		readonly gradients: {
+			/** Holds the segment upstream gradient offset. */
+			readonly output: number
+			/** Holds the segment post-mixer gradient offset. */
+			readonly middle: number
+			/** Holds the segment normalized gradient offset. */
+			readonly normed: number
+			/** Holds the segment temporary gradient offset. */
+			readonly scratch: number
+			/** Holds the segment projection gradient offset. */
+			readonly projected: number
+			/** Holds the segment gated gradient offset. */
+			readonly gated: number
+			/** Holds the segment SwiGLU/gate product gradient offset. */
+			readonly product: number
+		}
+	}
+	/** Holds attention query, key, value, gate, and online softmax offsets. */
+	readonly attention: {
+		/** Holds query pre-norm, rotated, and gradient offsets. */
+		readonly queries: {
+			/** Holds the pre-norm queries offset. */
+			readonly raw: number
+			/** Holds the post-norm/rotated queries offset. */
+			readonly rotated: number
+			/** Holds rotated and pre-norm query gradient offsets. */
+			readonly gradients: {
+				/** Holds the pre-norm query gradients offset. */
+				readonly raw: number
+				/** Holds the query gradients offset. */
+				readonly rotated: number
+			}
+		}
+		/** Holds key pre-norm and gradient offsets. */
+		readonly keys: {
+			/** Holds the pre-norm keys offset. */
+			readonly raw: number
+			/** Holds pre-norm and segment key gradient offsets. */
+			readonly gradients: {
+				/** Holds the pre-norm key gradients offset. */
+				readonly raw: number
+				/** Holds the segment key gradients offset. */
+				readonly segment: number
+			}
+		}
+		/** Holds segment value and gradient offsets. */
+		readonly values: {
+			/** Holds the segment values offset. */
+			readonly segment: number
+			/** Holds the segment value gradients offset. */
+			readonly gradient: number
+		}
+		/** Holds the attention output offset. */
+		readonly output: number
+		/** Holds attention output and post-attention gate gradient offsets. */
+		readonly gradients: {
+			/** Holds the attention output gradient offset. */
+			readonly output: number
+			/** Holds the post-attention gate gradient offset. */
+			readonly gate: number
+		}
+		/** Holds the online attention row maxima offset. */
+		readonly maxima: number
+		/** Holds the online attention row denominators offset. */
+		readonly denominators: number
+		/** Holds the attention backward output-gradient dot product offset. */
+		readonly deltas: number
+	}
+	/** Holds DeltaNet convolution, recurrence, gate, and norm offsets. */
+	readonly delta: {
+		/** Holds causal depthwise convolution forward and backward offsets. */
+		readonly convolution: {
+			/** Holds the DeltaNet convolution window offset. */
+			readonly window: number
+			/** Holds the DeltaNet pre-SiLU convolution sum offset. */
+			readonly sum: number
+			/** Holds the DeltaNet pre-convolution inputs offset. */
+			readonly input: number
+			/** Holds the DeltaNet reverse convolution carry offset. */
+			readonly carry: number
+			/** Holds the DeltaNet post-convolution outputs offset. */
+			readonly output: number
+			/** Holds the DeltaNet post-convolution gradients offset. */
+			readonly gradient: number
+		}
+		/** Holds unit-normalized query/key forward and gradient offsets. */
+		readonly unit: {
+			/** Holds the DeltaNet unit-normalized Q/K offset. */
+			readonly values: number
+			/** Holds the DeltaNet unit-normalized Q/K gradient offset. */
+			readonly gradient: number
+		}
+		/** Holds beta, decay, alpha, and output gate offsets. */
+		readonly gates: {
+			/** Holds the DeltaNet sigmoid beta offset. */
+			readonly beta: number
+			/** Holds the DeltaNet exponential decay offset. */
+			readonly decay: number
+			/** Holds the DeltaNet raw alpha offset. */
+			readonly alpha: number
+			/** Holds the DeltaNet output gate offset. */
+			readonly output: number
+			/** Holds gate gradient offsets. */
+			readonly gradients: {
+				/** Holds the DeltaNet sigmoid dBeta offset. */
+				readonly beta: number
+				/** Holds the DeltaNet exponential dDecay offset. */
+				readonly decay: number
+				/** Holds the DeltaNet pre-sigmoid dBeta offset. */
+				readonly raw: number
+				/** Holds the DeltaNet pre-softplus dAlpha offset. */
+				readonly alpha: number
+				/** Holds the DeltaNet output gate gradient offset. */
+				readonly output: number
+			}
+		}
+		/** Holds recurrence trajectory, state, output, and gradient offsets. */
+		readonly recurrence: {
+			/** Holds the DeltaNet forward recurrence trajectory offset. */
+			readonly trajectory: number
+			/** Holds the DeltaNet reverse recurrence state gradient offset. */
+			readonly state: number
+			/** Holds the DeltaNet recurrence output offset. */
+			readonly output: number
+			/** Holds recurrence output, query, key, and value gradient offsets. */
+			readonly gradients: {
+				/** Holds the DeltaNet recurrence output gradient offset. */
+				readonly output: number
+				/** Holds the DeltaNet per-value-head dQ offset. */
+				readonly queries: number
+				/** Holds the DeltaNet per-value-head dK offset. */
+				readonly keys: number
+				/** Holds the DeltaNet recurrence dV offset. */
+				readonly values: number
+			}
+		}
+		/** Holds DeltaNet normed output and gradient offsets. */
+		readonly normed: {
+			/** Holds the DeltaNet normed output offset. */
+			readonly output: number
+			/** Holds the DeltaNet normed output gradient offset. */
+			readonly gradient: number
+		}
+	}
+	/** Holds LoRA adapter forward/backward rank hidden and scratch offsets. */
+	readonly adapter: {
+		/** Holds the forward LoRA rank hidden offset. */
+		readonly forward: number
+		/** Holds the backward LoRA rank hidden offset. */
+		readonly backward: number
+		/** Holds the temporary LoRA projection offset. */
+		readonly scratch: number
+	}
+}

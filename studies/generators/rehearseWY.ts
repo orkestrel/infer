@@ -1270,7 +1270,7 @@ const STEP_SOURCE = `(async (args) => {
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
 		core.writeWeights(memory, bytes, header, weights)
 		const context = { memory, strict: false, architecture, limit: args.limit }
-		const backward = await browser.createGraphicsBackward({ context, weights })
+		const backward = await core.createGraphicsBackward({ context, weights })
 		if (!state.feature) return { error: "device was created without 'timestamp-query'" }
 		const features = []
 		try {

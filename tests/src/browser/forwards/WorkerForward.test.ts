@@ -5,11 +5,12 @@ import {
 	Backbone,
 	BatchScheduler,
 	checkSignal,
+	createGraphicsForward,
 	createSampler,
 	isInferError,
 	Section,
 } from '@src/core'
-import { createGraphicsForward, createWorkerForward, WorkerForward } from '@src/browser'
+import { createWorkerForward, WorkerForward } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,

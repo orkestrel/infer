@@ -38,6 +38,7 @@ import {
 } from '@orkestrel/contract'
 import {
 	checkDestroyed,
+	computeDeltaStamp,
 	countSequenceRows,
 	isCacheState,
 	isPrefillResult,
@@ -47,16 +48,11 @@ import {
 	isUnsharedFloat32Array,
 	INFER_ERROR_CODES,
 	InferError,
+	matchesDeltaStamp,
 	renderNumber,
 	resolveThreadTimeout,
 } from '@src/core'
-import {
-	applyBatchPageRows,
-	computeDeltaStamp,
-	matchesDeltaStamp,
-	projectAdapterOptions,
-	projectSectionOptions,
-} from '../helpers.js'
+import { applyBatchPageRows, projectAdapterOptions, projectSectionOptions } from '../helpers.js'
 
 /**
  * Proxies every `ForwardInterface`, `SelectForwardInterface`, and `BatchForwardInterface` command to a `GraphicsForward`

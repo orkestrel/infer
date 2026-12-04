@@ -1,8 +1,7 @@
 import type { PassCase } from './setup.js'
 import type { PassDevice } from './setupBrowser.js'
 import { requireValue } from '@orkestrel/test'
-import { readArchitecture, readGGUFHeader } from '@src/core'
-import { PASS_USAGE } from '@src/browser'
+import { PASS_USAGE, readArchitecture, readGGUFHeader } from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { commands } from 'vitest/browser'
 import {

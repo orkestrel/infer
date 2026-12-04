@@ -4,27 +4,25 @@ import {
 	Adapter,
 	Backbone,
 	BatchScheduler,
+	buildPassUniforms,
 	buildSelectPasses,
 	checkSignal,
-	createSampler,
-	isInferError,
-	KernelForward,
-	PASS_SOURCES,
-	planPasses,
-	Sampler,
-	Section,
-} from '@src/core'
-import {
-	buildPassUniforms,
 	createGraphicsForward,
 	createPassBuffer,
 	createPassPipeline,
+	createSampler,
 	encodePass,
 	FORWARD_CHUNK,
 	GraphicsForward,
+	isInferError,
+	KernelForward,
+	PASS_SOURCES,
 	PASS_USAGE,
+	planPasses,
 	readDeviceLimits,
-} from '@src/browser'
+	Sampler,
+	Section,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
@@ -1450,5 +1448,42 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await expect(createGraphicsForward(attentionScaledOptions)).rejects.toMatchObject({
 			code: 'UNSUPPORTED',
 		})
+	})
+
+	it('leaves a borrowed GPUDevice alive on destroy while freeing internal buffers', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const destroyCalls = createRecorder<readonly []>()
+		const origDestroy = device.destroy.bind(device)
+		Object.defineProperty(device, 'destroy', {
+			configurable: true,
+			value: () => {
+				destroyCalls.handler()
+				origDestroy()
+			},
+		})
+		const forward = await createGraphicsForward({
+			context: options.context,
+			weights: options.weights,
+			device,
+		})
+		const logits = await forward.predict({
+			sequence: [3, 0, 5],
+			past: 0,
+			check: () => undefined,
+		})
+		expect(logits.length).toBe(options.context.architecture.vocabulary)
+		expect(logits.every(Number.isFinite)).toBe(true)
+
+		await forward.destroy()
+		expect(destroyCalls.count).toBe(0)
+
+		// Prove the borrowed device still allocates and submits work cleanly after forward.destroy().
+		const probe = createPassBuffer(device, 64)
+		onTestFinished(() => probe.destroy())
+		device.queue.writeBuffer(probe, 0, Float32Array.of(1, 2, 3, 4))
+		await device.queue.onSubmittedWorkDone()
 	})
 })

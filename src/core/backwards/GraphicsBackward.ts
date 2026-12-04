@@ -9,6 +9,12 @@ import type {
 	DeviceLimits,
 	Digest,
 	ExecutorContext,
+	GraphicsAdapterSlot,
+	GraphicsBackwardOptions,
+	GraphicsLinearSlice,
+	GraphicsOverlaySlot,
+	GraphicsTrainSlot,
+	GraphicsWorkLayout,
 	MatrixLayout,
 	OptimizerStep,
 	ParameterState,
@@ -24,20 +30,13 @@ import type {
 	TrainPlan,
 	TrainSectionPlan,
 	WeightLayout,
-} from '@src/core'
-import { attempt } from '@orkestrel/contract'
-import type {
-	GraphicsAdapterSlot,
-	GraphicsBackwardOptions,
-	GraphicsLinearSlice,
-	GraphicsOverlaySlot,
-	GraphicsTrainSlot,
-	GraphicsWorkLayout,
 } from '../types.js'
+import { attempt } from '@orkestrel/contract'
 import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
+	BACKWARD_LIMITS,
 	BACKWARD_PASS_SOURCES,
 	BACKWARD_SEGMENT,
 	BLOCK_TENSORS,
@@ -49,12 +48,16 @@ import {
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
 	PASS_TILE,
+	PASS_USAGE,
 	PASS_WORKGROUP,
 	SECTION_NORM_TARGETS,
 	SECTION_TARGETS,
 	SECTION_TARGET_SUFFIXES,
 	SECTION_TENSOR_PATTERN,
 	VOCABULARY_STRIP,
+} from '../constants.js'
+import { InferError } from '../errors.js'
+import {
 	alignOffset,
 	buildAdamWPasses,
 	buildAddPass,
@@ -90,20 +93,19 @@ import {
 	digestParameterPayload,
 	encodeCompactTensor,
 	fillAdapterDown,
-	isParameterState,
-	InferError,
 	quoteFaultText,
 	readBaseMatrix,
+	readDeviceLimits,
 	readFloatBits,
+	readShaderFeatures,
 	resolveAdapterTargets,
 	resolveArchitectureScales,
 	resolvePassShader,
 	resolveSectionTargets,
 	selectLisaLayers,
 	yieldFrame,
-} from '@src/core'
-import { BACKWARD_LIMITS, PASS_USAGE } from '../constants.js'
-import { readDeviceLimits, readShaderFeatures } from '../helpers.js'
+} from '../helpers.js'
+import { isParameterState } from '../validators.js'
 
 /**
  * Runs exact analytical WebGPU backward passes, 64-token segment activation checkpointing,
@@ -131,6 +133,7 @@ import { readDeviceLimits, readShaderFeatures } from '../helpers.js'
  */
 export class GraphicsBackward implements BackwardInterface {
 	readonly #device: GPUDevice
+	readonly #ownsDevice: boolean
 	readonly #context: ExecutorContext
 	readonly #weights: WeightLayout
 	readonly #base: Digest | undefined
@@ -213,6 +216,7 @@ export class GraphicsBackward implements BackwardInterface {
 			)
 		}
 		this.#device = device
+		this.#ownsDevice = options.device === undefined
 		this.#context = options.context
 		this.#weights = options.weights
 		this.#base = options.base
@@ -774,7 +778,9 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#dResidualBuf?.destroy()
 		this.#deltaBoundsBuf?.destroy()
 		this.#readoutCacheBuf?.destroy()
-		this.#device.destroy()
+		if (this.#ownsDevice) {
+			this.#device.destroy()
+		}
 	}
 
 	// Yields cooperatively when the current main-thread slice exceeds FRAME_SLICE_MS.

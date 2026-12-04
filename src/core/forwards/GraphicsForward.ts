@@ -13,6 +13,7 @@ import type {
 	Digest,
 	EmbedCommand,
 	ExecutorContext,
+	GraphicsForwardOptions,
 	LoadCommand,
 	MemoryLayout,
 	PassBinding,
@@ -37,13 +38,25 @@ import type {
 	ShaderFeatures,
 	ShiftCommand,
 	WeightLayout,
-} from '@src/core'
-import type { GraphicsForwardOptions } from '../types.js'
+} from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
-	alignOffset,
 	ARCHITECTURE_FAMILIES,
 	BACKWARD_PASS_SOURCES,
+	CONVOLUTION_TAPS,
+	FORWARD_CHUNK,
+	FORWARD_TAPER,
+	FRAME_SLICE_MS,
+	PASS_GEMM_MIN,
+	PASS_GEMM_TILE,
+	PASS_SELECT_LIMIT,
+	PASS_USAGE,
+	ROUND_ROWS,
+	VOCABULARY_STRIP,
+} from '../constants.js'
+import { InferError } from '../errors.js'
+import {
+	alignOffset,
 	buildAttentionPasses,
 	buildAttendPass,
 	buildConvolvePass,
@@ -57,6 +70,7 @@ import {
 	buildPassAdapter,
 	buildPassBinding,
 	buildPassSection,
+	buildPassUniforms,
 	buildPassWeights,
 	buildPoolPass,
 	buildRecurPass,
@@ -71,6 +85,7 @@ import {
 	compilePassShader,
 	computeChannels,
 	computeDeltaProjection,
+	computeDeltaStamp,
 	computeMemoryLayout,
 	computePassAdapterLayout,
 	computePassGroups,
@@ -82,34 +97,21 @@ import {
 	computeRotarySlice,
 	computeRotaryTable,
 	computeRowPasses,
-	CONVOLUTION_TAPS,
 	countSequenceRows,
-	FRAME_SLICE_MS,
-	InferError,
-	PASS_GEMM_MIN,
-	PASS_GEMM_TILE,
-	PASS_SELECT_LIMIT,
-	planPasses,
-	readCacheRow,
-	readEmbeddingRow,
-	renderNumber,
-	resolveArchitectureScales,
-	resolvePassShader,
-	ROUND_ROWS,
-	VOCABULARY_STRIP,
-	writeCacheRow,
-	yieldFrame,
-	yieldTurn,
-} from '@src/core'
-import { FORWARD_CHUNK, FORWARD_TAPER, PASS_USAGE } from '../constants.js'
-import {
-	buildPassUniforms,
-	computeDeltaStamp,
 	createPassBuffer,
 	createPassPipeline,
 	matchesDeltaStamp,
+	planPasses,
+	readCacheRow,
 	readDeviceLimits,
+	readEmbeddingRow,
 	readShaderFeatures,
+	renderNumber,
+	resolveArchitectureScales,
+	resolvePassShader,
+	writeCacheRow,
+	yieldFrame,
+	yieldTurn,
 } from '../helpers.js'
 
 /**
@@ -137,6 +139,7 @@ import {
  */
 export class GraphicsForward implements SelectForwardInterface, BatchForwardInterface {
 	readonly #device: GPUDevice
+	readonly #ownsDevice: boolean
 	readonly #context: ExecutorContext
 	readonly #weights: WeightLayout
 	readonly #chunk: number
@@ -262,6 +265,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 		}
 		this.#device = device
+		this.#ownsDevice = options.device === undefined
 		this.#context = context
 		this.#weights = weights
 		this.#chunk = chunk
@@ -1694,7 +1698,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#uniformBuffer.destroy()
 		for (const buf of this.#stagingBuffers) buf.destroy()
 		for (const buffer of this.#buffers) buffer.destroy()
-		this.#device.destroy()
+		if (this.#ownsDevice) {
+			this.#device.destroy()
+		}
 	}
 
 	// Builds the planner's input for `count` rows into cache rows `past` onward through `depth` blocks.

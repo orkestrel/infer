@@ -1,5 +1,4 @@
 import type {
-	BackwardInterface,
 	BatchForwardInterface,
 	ByteSourceInterface,
 	EncoderInterface,
@@ -10,9 +9,7 @@ import type {
 } from '@src/core'
 import type {
 	CachedSourceOptions,
-	GraphicsBackwardOptions,
 	GraphicsEncoderInput,
-	GraphicsForwardOptions,
 	GraphicsWorkerPort,
 	GraphicsWorkerSetup,
 	WorkerForwardOptions,
@@ -29,25 +26,20 @@ import {
 	InferError,
 	KERNEL_PAGES,
 	MEMORY_PAGE,
+	readDeviceLimits,
 	readGGUFFile,
 	readProjector,
-	resolveThreadTimeout,
-	writeProjectorWeights,
-} from '@src/core'
-import { GraphicsBackward } from './backwards/GraphicsBackward.js'
-import { GRAPHICS_WORKER_BOOTSTRAP } from './constants.js'
-import { GraphicsEncoder } from './encoders/GraphicsEncoder.js'
-import { GraphicsForward } from './forwards/GraphicsForward.js'
-import { GraphicsWorker } from './forwards/GraphicsWorker.js'
-import { WorkerForward } from './forwards/WorkerForward.js'
-import {
-	projectAdapterOptions,
-	projectSectionOptions,
-	readDeviceLimits,
 	readShaderFeatures,
 	resolveRequiredFeatures,
 	resolveRequiredLimits,
-} from './helpers.js'
+	resolveThreadTimeout,
+	writeProjectorWeights,
+} from '@src/core'
+import { GRAPHICS_WORKER_BOOTSTRAP } from './constants.js'
+import { GraphicsEncoder } from './encoders/GraphicsEncoder.js'
+import { GraphicsWorker } from './forwards/GraphicsWorker.js'
+import { WorkerForward } from './forwards/WorkerForward.js'
+import { projectAdapterOptions, projectSectionOptions } from './helpers.js'
 import { WebThreadHost } from './hosts/WebThreadHost.js'
 import { CachedSource } from './sources/CachedSource.js'
 
@@ -92,91 +84,6 @@ export function createCachedSource(
  */
 export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInterface {
 	return new WebThreadHost(options)
-}
-
-/**
- * Creates the graphics half of the forward seam: requests the page's WebGPU adapter and a device
- * with the requested limits and optional `'subgroups'`/`'shader-f16'` features, writes the base's
- * weights to the device, and warms up core pipelines in parallel.
- *
- * @remarks
- * A fallback adapter is admitted, since it proves correctness, though not speed. Rejects with the
- * `HOST` code on a page with no WebGPU; with the `ARGUMENT` code for a `chunk` or a `taper` that is
- * no positive integer, as the forward's constructor refuses it; with the `DEVICE` code when the page
- * offers no adapter for the request, the adapter refuses the device, the device's limits cannot hold
- * the plan, or the weights' write reports a validation or an out-of-memory error; and with the
- * `ABORT` code when the signal aborts. On every rejection after the device is created, it destroys
- * that device first. Pass it to `createBackbone` through `BackboneInput.forward`, with the adapter,
- * the limits, the chunk, and the taper bound.
- *
- * @param options - The context and weights the forward runs over, the adapter request, the device
- * limits, optional shader feature overrides, the most rows one pass of a `predict` runs, and the
- * row at which such a pass runs half of them. Default chunk: `FORWARD_CHUNK`; default taper:
- * `FORWARD_TAPER`
- * @param signal - Cancels the creation
- * @returns The forward, which owns its device
- *
- * @example
- * ```ts
- * const backbone = await createBackbone(source, {
- * 	executor: createSerialExecutor(),
- * 	forward: (options, signal) => createGraphicsForward({ ...options, request: { powerPreference: 'high-performance' } }, signal),
- * })
- * ```
- */
-export async function createGraphicsForward(
-	options: GraphicsForwardOptions,
-	signal?: AbortSignal,
-): Promise<SelectForwardInterface & BatchForwardInterface> {
-	checkSignal(signal, 'The graphics forward')
-	if (!('gpu' in navigator)) {
-		throw new InferError('The page offers no WebGPU, which the graphics forward runs on.', {
-			code: 'HOST',
-			context: { capability: 'navigator.gpu' },
-		})
-	}
-	const adapter = await navigator.gpu.requestAdapter(options.request ?? {})
-	if (adapter === null) {
-		throw new InferError('The page offers no WebGPU adapter for the request.', {
-			code: 'DEVICE',
-			context: { request: options.request ?? {} },
-		})
-	}
-	checkSignal(signal, 'The graphics forward')
-	const requiredFeatures = resolveRequiredFeatures(adapter, options.features)
-	const device = await adapter
-		.requestDevice({
-			requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), options.limits),
-			...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
-		})
-		.catch((cause: unknown) => {
-			throw new InferError('The WebGPU adapter refused a device with the requested limits.', {
-				code: 'DEVICE',
-				context: { limits: options.limits ?? {} },
-				cause,
-			})
-		})
-	try {
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		const forward = new GraphicsForward(device, options)
-		await forward.warmup()
-		await device.queue.onSubmittedWorkDone()
-		const invalid = await device.popErrorScope()
-		const exhausted = await device.popErrorScope()
-		const error = invalid ?? exhausted
-		if (error !== null) {
-			throw new InferError(`The graphics device refused the base's weights: ${error.message}`, {
-				code: 'DEVICE',
-				cause: error,
-			})
-		}
-		checkSignal(signal, 'The graphics forward')
-		return forward
-	} catch (cause) {
-		device.destroy()
-		throw cause
-	}
 }
 
 /**
@@ -340,82 +247,6 @@ export async function createWorkerForward(
 		handshake.abort()
 		worker.terminate()
 		URL.revokeObjectURL(url)
-		throw cause
-	}
-}
-
-/**
- * Creates the browser WebGPU backward training engine (`GraphicsBackward`), requesting the page's
- * WebGPU adapter and device with optional `'subgroups'`/`'shader-f16'` features and uploading
- * immutable base weights.
- *
- * @remarks
- * Rejects with `HOST` when WebGPU is unavailable, `DEVICE` when no adapter or device satisfies the
- * limits or base weight upload fails, and `ABORT` when `signal` aborts. Destroys the device on any
- * error during startup.
- *
- * @param options - Executor context, base weight layout, optional base digest, adapter request,
- * device limits, and optional shader feature overrides
- * @param signal - Cancels engine creation
- * @returns The `GraphicsBackward` engine owning its WebGPU device
- *
- * @example
- * ```ts
- * const backward = await createGraphicsBackward({ context, weights })
- * await backward.configure({ mode: 'adapter', adapter: { rank: 4, alpha: 8 } })
- * await backward.destroy()
- * ```
- */
-export async function createGraphicsBackward(
-	options: GraphicsBackwardOptions,
-	signal?: AbortSignal,
-): Promise<BackwardInterface> {
-	checkSignal(signal, 'The graphics backward engine')
-	if (!('gpu' in navigator)) {
-		throw new InferError('The page offers no WebGPU, which the graphics backward engine runs on.', {
-			code: 'HOST',
-			context: { capability: 'navigator.gpu' },
-		})
-	}
-	const adapter = await navigator.gpu.requestAdapter(options.request ?? {})
-	if (adapter === null) {
-		throw new InferError('The page offers no WebGPU adapter for the request.', {
-			code: 'DEVICE',
-			context: { request: options.request ?? {} },
-		})
-	}
-	checkSignal(signal, 'The graphics backward engine')
-	const requiredFeatures = resolveRequiredFeatures(adapter, options.features)
-	const device = await adapter
-		.requestDevice({
-			requiredLimits: resolveRequiredLimits(readDeviceLimits(adapter.limits), options.limits),
-			...(requiredFeatures.length === 0 ? {} : { requiredFeatures: [...requiredFeatures] }),
-		})
-		.catch((cause: unknown) => {
-			throw new InferError('The WebGPU adapter refused a device with the requested limits.', {
-				code: 'DEVICE',
-				context: { limits: options.limits ?? {} },
-				cause,
-			})
-		})
-	try {
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		const backward = new GraphicsBackward(device, options)
-		await device.queue.onSubmittedWorkDone()
-		const invalid = await device.popErrorScope()
-		const exhausted = await device.popErrorScope()
-		const error = invalid ?? exhausted
-		if (error !== null) {
-			throw new InferError(`The graphics device refused the base's weights: ${error.message}`, {
-				code: 'DEVICE',
-				cause: error,
-			})
-		}
-		checkSignal(signal, 'The graphics backward engine')
-		return backward
-	} catch (cause) {
-		device.destroy()
 		throw cause
 	}
 }

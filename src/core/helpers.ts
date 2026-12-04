@@ -303,6 +303,7 @@ import {
 	PASS_TILE,
 	PASS_SELECT_LIMIT,
 	PASS_SOURCES,
+	PASS_USAGE,
 	PASS_WORKGROUP,
 	TRANSPOSE_PARTS,
 	TRANSPOSE_SOURCES,
@@ -30253,4 +30254,329 @@ export function quantizeInputRows(
 			quantizedByte + row * rowBytes,
 		)
 	}
+}
+
+/**
+ * Reads the limits the pass planner takes from a WebGPU adapter's or device's limits.
+ *
+ * @param limits - The adapter's or the device's limits
+ * @returns The planner's limits, each member mirroring the WebGPU limit `DeviceLimits` names
+ *
+ * @example
+ * ```ts
+ * readDeviceLimits(device.limits).binding === device.limits.maxStorageBufferBindingSize // true
+ * ```
+ */
+export function readDeviceLimits(
+	limits: Pick<
+		GPUSupportedLimits,
+		| 'maxBufferSize'
+		| 'maxStorageBufferBindingSize'
+		| 'maxStorageBuffersPerShaderStage'
+		| 'minStorageBufferOffsetAlignment'
+		| 'maxComputeWorkgroupsPerDimension'
+		| 'maxComputeInvocationsPerWorkgroup'
+		| 'maxComputeWorkgroupStorageSize'
+	>,
+): DeviceLimits {
+	return {
+		buffer: limits.maxBufferSize,
+		binding: limits.maxStorageBufferBindingSize,
+		bindings: limits.maxStorageBuffersPerShaderStage,
+		alignment: limits.minStorageBufferOffsetAlignment,
+		groups: limits.maxComputeWorkgroupsPerDimension,
+		invocations: limits.maxComputeInvocationsPerWorkgroup,
+		storage: limits.maxComputeWorkgroupStorageSize,
+	}
+}
+
+/**
+ * Resolves the optional WebGPU shader features (`'subgroups'`, `'shader-f16'`) to request from an
+ * adapter, admitting each only when advertised by `adapter.features` and not explicitly disabled.
+ *
+ * @param adapter - The WebGPU adapter
+ * @param requested - Optional feature overrides (`subgroups`, `f16`)
+ * @returns The list of optional `GPUFeatureName` entries for `adapter.requestDevice`
+ *
+ * @example
+ * ```ts
+ * resolveRequiredFeatures(adapter) // ['shader-f16', 'subgroups'] when both are advertised
+ * ```
+ */
+export function resolveRequiredFeatures(
+	adapter: Pick<GPUAdapter, 'features'>,
+	requested?: Partial<ShaderFeatures>,
+): readonly GPUFeatureName[] {
+	const wanted: GPUFeatureName[] = []
+	const candidates: ReadonlyArray<readonly [name: GPUFeatureName, enabled: boolean]> = [
+		['subgroups', requested?.subgroups !== false],
+		['shader-f16', requested?.f16 !== false],
+	]
+	for (const [name, enabled] of candidates) {
+		if (enabled && adapter.features.has(name)) {
+			wanted.push(name)
+		}
+	}
+	return Object.freeze(wanted)
+}
+
+/**
+ * Reads active optional shader features (`subgroups`, `f16`) from a live `GPUDevice` together with
+ * any caller overrides and strict-mode precision constraint.
+ *
+ * @param device - The live WebGPU device
+ * @param strict - When true, disables `f16` tile staging unless explicitly requested so strict bounds hold
+ * @param requested - Optional explicit overrides
+ * @returns Effective `ShaderFeatures` flags for WGSL compilation
+ *
+ * @example
+ * ```ts
+ * readShaderFeatures(device, true).f16 // false unless explicitly requested
+ * ```
+ */
+export function readShaderFeatures(
+	device: Pick<GPUDevice, 'features'>,
+	strict: boolean,
+	requested?: Partial<ShaderFeatures>,
+): ShaderFeatures {
+	const hasSubgroups = device.features.has('subgroups')
+	const hasF16 = device.features.has('shader-f16')
+	return Object.freeze({
+		subgroups: requested?.subgroups === false ? false : hasSubgroups,
+		f16: requested?.f16 === false ? false : requested?.f16 === true ? hasF16 : !strict && hasF16,
+	})
+}
+
+/**
+ * Resolves the limits a graphics forward requests of its device, by their WebGPU names: each
+ * requested member, and the adapter's value of every member the request leaves out.
+ *
+ * @param adapter - The adapter's limits, as `readDeviceLimits` reads them
+ * @param requested - The members the caller requests, or undefined for none
+ * @returns The `requiredLimits` of a WebGPU device request
+ *
+ * @example
+ * ```ts
+ * resolveRequiredLimits(readDeviceLimits(adapter.limits), { binding: 134_217_728 }).maxStorageBufferBindingSize // 134217728
+ * ```
+ */
+export function resolveRequiredLimits(
+	adapter: DeviceLimits,
+	requested: Partial<DeviceLimits> | undefined,
+): Readonly<Record<string, number>> {
+	return {
+		maxBufferSize: requested?.buffer ?? adapter.buffer,
+		maxStorageBufferBindingSize: requested?.binding ?? adapter.binding,
+		maxStorageBuffersPerShaderStage: requested?.bindings ?? adapter.bindings,
+		minStorageBufferOffsetAlignment: requested?.alignment ?? adapter.alignment,
+		maxComputeWorkgroupsPerDimension: requested?.groups ?? adapter.groups,
+		maxComputeInvocationsPerWorkgroup: requested?.invocations ?? adapter.invocations,
+		maxComputeWorkgroupStorageSize: requested?.storage ?? adapter.storage,
+	}
+}
+
+/**
+ * Builds the uniform values of a run of passes: each pass's parameters as 32-bit unsigned integers in
+ * a slot of its own, every slot one stride long, so one buffer serves every pass of a submission.
+ *
+ * @remarks
+ * The stride is the smallest multiple of `alignment` that holds the longest parameter list and 16
+ * bytes. Pass `i` reads its parameters from byte `i * stride`; the rest of its slot is zeros.
+ *
+ * @param passes - The passes, in dispatch order
+ * @param alignment - The device's `minUniformBufferOffsetAlignment`
+ * @returns The values, and the stride in bytes
+ *
+ * @example
+ * ```ts
+ * buildPassUniforms([{ program: 'add', bindings, groups: [1, 1, 1], parameters: [0, 64, 64] }], 256) // [Uint32Array(64) [0, 64, 64, 0, …], 256]
+ * ```
+ */
+export function buildPassUniforms(
+	passes: readonly PassDispatch[],
+	alignment: number,
+): readonly [values: Uint32Array<ArrayBuffer>, stride: number] {
+	const longest = Math.max(16, ...passes.map((pass) => 4 * pass.parameters.length))
+	const stride = alignOffset(longest, alignment)
+	const slot = stride / 4
+	const values = Uint32Array.from(
+		{ length: passes.length * slot },
+		(_, at) => passes[Math.floor(at / slot)]?.parameters[at % slot] ?? 0,
+	)
+	return [values, stride]
+}
+
+/**
+ * Creates one storage buffer a pass plan binds, which a copy can write and read: at least `size`
+ * bytes, rounded up to a multiple of 16 and at least 16, and zeros until written.
+ *
+ * @param device - The device
+ * @param size - The plan's byte length of the buffer
+ * @returns The buffer
+ *
+ * @example
+ * ```ts
+ * createPassBuffer(device, 1_000).size // 1008
+ * ```
+ */
+export function createPassBuffer(device: GPUDevice, size: number): GPUBuffer {
+	return device.createBuffer({
+		size: alignOffset(Math.max(size, 16), 16),
+		usage: PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination,
+	})
+}
+
+/**
+ * Compiles one WGSL source and creates its compute pipeline on an automatic layout.
+ *
+ * @remarks
+ * Thrown with the `DEVICE` code, carrying each compilation error's line, column, and message, when
+ * the source fails to compile, and when the device refuses the pipeline.
+ *
+ * @param device - The device
+ * @param code - The source
+ * @param entry - The entry point
+ * @returns The pipeline
+ *
+ * @example
+ * ```ts
+ * const pipeline = await createPassPipeline(device, PASS_SOURCES.add, 'main')
+ * ```
+ */
+export async function createPassPipeline(
+	device: GPUDevice,
+	code: string,
+	entry: string,
+): Promise<GPUComputePipeline> {
+	const module = device.createShaderModule({ code })
+	const info = await module.getCompilationInfo()
+	const errors = info.messages
+		.filter((message) => message.type === 'error')
+		.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`)
+	if (errors.length > 0) {
+		throw new InferError(`The WGSL entry ${entry} fails to compile: ${errors.join('; ')}`, {
+			code: 'DEVICE',
+			context: { entry, errors },
+		})
+	}
+	return device
+		.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: entry } })
+		.catch((cause: unknown) => {
+			throw new InferError(`The device refused the pipeline of the WGSL entry ${entry}.`, {
+				code: 'DEVICE',
+				context: { entry },
+				cause,
+			})
+		})
+}
+
+/**
+ * Encodes one pass into an open compute pass: its pipeline, its storage bindings at group 0 in slot
+ * order, and its uniform block at group 1, binding 0.
+ *
+ * @remarks
+ * `uniform` locates the pass's parameters, written as `buildPassUniforms` lays them out; its `size`
+ * holds at least the program's uniform block. Each binding indexes `buffers` by its `buffer`.
+ * Thrown with the `ARGUMENT` code when a binding names no buffer of `buffers`.
+ *
+ * @param device - The device
+ * @param compute - The open compute pass
+ * @param buffers - The device buffers the pass's bindings index
+ * @param pass - The pass
+ * @param pipeline - The pass's pipeline
+ * @param uniform - The window of the uniform buffer that holds the pass's parameters
+ *
+ * @example
+ * ```ts
+ * encodePass(device, compute, buffers, pass, pipeline, { buffer: uniform, offset: 0, size: 48 })
+ * ```
+ */
+export function encodePass(
+	device: GPUDevice,
+	compute: GPUComputePassEncoder,
+	buffers: readonly GPUBuffer[],
+	pass: PassDispatch,
+	pipeline: GPUComputePipeline,
+	uniform: GPUBufferBinding,
+): void {
+	compute.setPipeline(pipeline)
+	compute.setBindGroup(
+		0,
+		device.createBindGroup({
+			layout: pipeline.getBindGroupLayout(0),
+			entries: pass.bindings.map((binding, index) => {
+				const buffer = buffers[binding.buffer]
+				if (buffer === undefined) {
+					throw new InferError(
+						`A ${pass.program} pass binds device buffer ${binding.buffer}; the forward holds ${buffers.length}.`,
+						{ code: 'ARGUMENT', context: { program: pass.program, buffer: binding.buffer } },
+					)
+				}
+				return {
+					binding: index,
+					resource: { buffer, offset: binding.offset, size: binding.size },
+				}
+			}),
+		}),
+	)
+	compute.setBindGroup(
+		1,
+		device.createBindGroup({
+			layout: pipeline.getBindGroupLayout(1),
+			entries: [{ binding: 0, resource: uniform }],
+		}),
+	)
+	const [x, y, z] = pass.groups
+	compute.dispatchWorkgroups(x, y, z)
+}
+
+/**
+ * Computes a compact 8-float content fingerprint over a hybrid delta state's windows and matrices
+ * so GPU and worker slot caches detect in-place CPU mutations in constant time.
+ *
+ * @param state - The hybrid delta state to sample
+ * @returns An 8-element `Float32Array` stamp
+ *
+ * @example
+ * ```ts
+ * computeDeltaStamp({ past: 0, windows: [Float32Array.of(1, 2)], matrices: [Float32Array.of(3, 4)] }).length // 8
+ * ```
+ */
+export function computeDeltaStamp(state: DeltaState): Float32Array<ArrayBuffer> {
+	const stamp = new Float32Array(8)
+	const firstWin = state.windows[0]
+	const lastWin = state.windows[state.windows.length - 1]
+	const firstMat = state.matrices[0]
+	const lastMat = state.matrices[state.matrices.length - 1]
+	stamp[0] = firstWin?.[0] ?? 0
+	stamp[1] = firstWin?.[firstWin.length - 1] ?? 0
+	stamp[2] = lastWin?.[Math.floor((lastWin.length - 1) / 2)] ?? 0
+	stamp[3] = lastWin?.[lastWin.length - 1] ?? 0
+	stamp[4] = firstMat?.[0] ?? 0
+	stamp[5] = firstMat?.[Math.floor((firstMat.length - 1) / 2)] ?? 0
+	stamp[6] = firstMat?.[firstMat.length - 1] ?? 0
+	stamp[7] = lastMat?.[lastMat.length - 1] ?? 0
+	return stamp
+}
+
+/**
+ * Checks whether a hybrid delta state still matches a previously computed `computeDeltaStamp`
+ * fingerprint.
+ *
+ * @param state - The live delta state to inspect
+ * @param stamp - The 8-element stamp recorded on the prior writeback
+ * @returns True if every sampled element matches; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesDeltaStamp(delta, computeDeltaStamp(delta)) // true
+ * ```
+ */
+export function matchesDeltaStamp(state: DeltaState, stamp: Float32Array): boolean {
+	if (stamp.length !== 8) return false
+	const live = computeDeltaStamp(state)
+	for (let index = 0; index < 8; index += 1) {
+		if (!Object.is(live[index], stamp[index])) return false
+	}
+	return true
 }

@@ -1,24 +1,22 @@
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
-import { requireValue } from '@orkestrel/test'
+import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	BACKWARD_PASS_SOURCES,
 	buildAdamWPasses,
+	buildPassUniforms,
+	createGraphicsBackward,
 	createKernelBackward,
+	createPassBuffer,
+	createPassPipeline,
 	DELTA_WY_CHUNK,
+	encodePass,
+	GraphicsBackward,
 	PASS_SOURCES,
+	PASS_USAGE,
+	readDeviceLimits,
 	readFloatBits,
 	stepAdamW,
 } from '@src/core'
-import {
-	buildPassUniforms,
-	createGraphicsBackward,
-	createPassBuffer,
-	createPassPipeline,
-	encodePass,
-	GraphicsBackward,
-	PASS_USAGE,
-	readDeviceLimits,
-} from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildCompressedBase,
@@ -1028,17 +1026,17 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			segment: 64,
 			adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'], seed: 31 },
 		}
-		const optsA = await createBackboneOptions(compressed, 64, false)
+		const optsA = await createBackboneOptions(compressed, 64)
 		await optsA.executor.destroy()
-		const optsB = await createBackboneOptions(compressed, 64, false)
+		const optsB = await createBackboneOptions(compressed, 64)
 		await optsB.executor.destroy()
 		const f32Back = await createGraphicsBackward({
-			context: optsA.context,
+			context: { ...optsA.context, strict: false },
 			weights: optsA.weights,
 			features: { f16: false },
 		})
 		const f16Back = await createGraphicsBackward({
-			context: optsB.context,
+			context: { ...optsB.context, strict: false },
 			weights: optsB.weights,
 			features: { f16: true },
 		})
@@ -1108,5 +1106,46 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		await expect(
 			createGraphicsBackward({ context: attentionScaledContext, weights: denseOptions.weights }),
 		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+	})
+
+	it('leaves a borrowed GPUDevice alive on destroy while freeing internal buffers', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const destroyCalls = createRecorder<readonly []>()
+		const origDestroy = device.destroy.bind(device)
+		Object.defineProperty(device, 'destroy', {
+			configurable: true,
+			value: () => {
+				destroyCalls.handler()
+				origDestroy()
+			},
+		})
+		const backward = await createGraphicsBackward({
+			context: options.context,
+			weights: options.weights,
+			device,
+		})
+		await backward.configure({
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 2, alpha: 4, targets: ['attn_q'], seed: 5 },
+		})
+		await backward.zero()
+		const reading = await backward.accumulate({
+			tokens: Uint32Array.of(3, 0, 5, 2),
+			prompt: 2,
+		})
+		expect(Number.isFinite(reading.loss)).toBe(true)
+
+		await backward.destroy()
+		expect(destroyCalls.count).toBe(0)
+
+		// Prove the borrowed device still allocates and submits work cleanly after backward.destroy().
+		const probe = createPassBuffer(device, 64)
+		onTestFinished(() => probe.destroy())
+		device.queue.writeBuffer(probe, 0, Float32Array.of(1, 2, 3, 4))
+		await device.queue.onSubmittedWorkDone()
 	})
 })

@@ -203,7 +203,6 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 			return { error: 'profile instrumentation state is absent' }
 		}
 		const core = await import('@orkestrel/infer')
-		const browser = await import('@orkestrel/infer/browser')
 		const gpu = navigator.gpu
 		if (gpu === undefined) return { error: 'navigator.gpu is undefined' }
 		const probe = await gpu.requestAdapter({ powerPreference: 'high-performance' })
@@ -231,7 +230,7 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
 		core.writeWeights(memory, bytes, header, weights)
 		const context = { memory, strict: false, architecture, limit: input.limit }
-		const backward = await browser.createGraphicsBackward({ context, weights })
+		const backward = await core.createGraphicsBackward({ context, weights })
 		const hasTimestampFeature: unknown = Reflect.get(profile, 'feature')
 		if (hasTimestampFeature !== true) {
 			await backward.destroy()
@@ -295,7 +294,7 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 					) {
 						return { error: 'profile bridge returned a malformed query set record' }
 					}
-					await readBuffer.mapAsync(browser.PASS_USAGE.map)
+					await readBuffer.mapAsync(core.PASS_USAGE.map)
 					const stamps = new BigUint64Array(readBuffer.getMappedRange().slice(0))
 					readBuffer.unmap()
 					for (let index = 0; index < count; index += 1) {
