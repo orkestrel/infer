@@ -1697,6 +1697,7 @@ export class GraphicsBackward implements BackwardInterface {
 			sizes.segLen * sizes.maxRank, // 60: loraHiddenBwd
 			sizes.segLen * Math.max(sizes.dimension, sizes.projStride, sizes.prodWidth), // 61: loraTmp
 			sizes.segLen, // 62: tokenSlot
+			sizes.segLen * sizes.queries, // 63: statsD
 		]
 		const offsets: number[] = []
 		let cursor = 0
@@ -1767,6 +1768,7 @@ export class GraphicsBackward implements BackwardInterface {
 				},
 				maxima: offsets[30] ?? 0,
 				denominators: offsets[31] ?? 0,
+				deltas: offsets[63] ?? 0,
 			},
 			delta: {
 				convolution: {
@@ -2716,6 +2718,7 @@ export class GraphicsBackward implements BackwardInterface {
 				groups,
 				head,
 				readFloatBits(1 / Math.sqrt(head)),
+				wl.attention.deltas,
 			],
 			computePassGroups(count * queries, this.#limits),
 		)
@@ -3852,6 +3855,7 @@ export class GraphicsBackward implements BackwardInterface {
 					groups,
 					head,
 					readFloatBits(1 / Math.sqrt(head)),
+					wl.attention.deltas,
 				],
 				computePassGroups(segLen * queries, this.#limits),
 			)
@@ -3955,7 +3959,7 @@ export class GraphicsBackward implements BackwardInterface {
 				)
 			}
 
-			// Attention backward: bwdQ -> wl.attention.queries.gradients.rotated, bwdKV -> accumulates into layerDK[0..t1], layerDV[0..t1]
+			// Attention backward: prepDelta -> statsD, bwdQ -> wl.attention.queries.gradients.rotated, bwdKV -> accumulates into layerDK[0..t1], layerDV[0..t1]
 			const attendParams = [
 				wl.attention.queries.rotated,
 				wl.layer.keys,
@@ -3974,7 +3978,15 @@ export class GraphicsBackward implements BackwardInterface {
 				groups,
 				head,
 				readFloatBits(1 / Math.sqrt(head)),
+				wl.attention.deltas,
 			]
+			this.#dispatchBwdPass(
+				'attendBwd',
+				'prepDelta',
+				[state],
+				attendParams,
+				computePassGroups(segLen * queries, this.#limits),
+			)
 			this.#dispatchBwdPass(
 				'attendBwd',
 				'bwdQ',

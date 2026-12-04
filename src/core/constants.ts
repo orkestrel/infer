@@ -2857,27 +2857,21 @@ struct Shape {
 	groups: u32,
 	width: u32,
 	scale: u32,
+	statsD: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> state: array<f32>;
 @group(1) @binding(0) var<uniform> shape: Shape;
 
 var<workgroup> partials: array<f32, 64>;
+var<workgroup> sharedScores: array<f32, 32>;
+var<workgroup> sharedProbs: array<f32, 32>;
+var<workgroup> tileP: array<f32, 1040>;
+var<workgroup> vecA: array<f32, 512>;
+var<workgroup> vecB: array<f32, 512>;
+var<workgroup> accA: array<f32, 512>;
+var<workgroup> accB: array<f32, 512>;
 ${PASS_FRAGMENTS.place}
-fn peakPartials(local: u32, value: f32) -> f32 {
-	partials[local] = value;
-	workgroupBarrier();
-	for (var span = 32u; span > 0u; span >>= 1u) {
-		if (local < span) {
-			partials[local] = max(partials[local], partials[local + span]);
-		}
-		workgroupBarrier();
-	}
-	let peak = partials[0];
-	workgroupBarrier();
-	return peak;
-}
-
 fn sumPartials(local: u32, value: f32) -> f32 {
 	partials[local] = value;
 	workgroupBarrier();
@@ -2899,7 +2893,9 @@ fn fwdStats(
 	@builtin(num_workgroups) places: vec3<u32>,
 ) {
 	let item = readPlace(place, places);
-	let live = item < shape.count * shape.heads;
+	if (item >= shape.count * shape.heads) {
+		return;
+	}
 	let r = item / shape.heads;
 	let h = item % shape.heads;
 	let ratio = shape.heads / shape.groups;
@@ -2907,48 +2903,101 @@ fn fwdStats(
 	let qWidth = shape.heads * shape.width;
 	let kvSpan = shape.groups * shape.width;
 	let qOff = shape.queries + r * qWidth + h * shape.width;
-	let positions = select(0u, shape.startPos + r + 1u, live);
+	let outOff = shape.attended + r * qWidth + h * shape.width;
+	let positions = shape.startPos + r + 1u;
 	let scale = bitcast<f32>(shape.scale);
-	var highest = -3.4028234663852886e38;
-	for (var u = local; u < positions; u += 64u) {
-		let kOff = shape.keys + u * kvSpan + g * shape.width;
-		var s = 0.0;
-		for (var lane = 0u; lane < shape.width; lane += 1u) {
-			s = s + state[qOff + lane] * state[kOff + lane];
-		}
-		highest = max(highest, s * scale);
+	for (var lane = local; lane < shape.width; lane += 64u) {
+		vecA[lane] = state[qOff + lane];
+		accA[lane] = 0.0;
 	}
-	let peak = peakPartials(local, highest);
-	var massLocal = 0.0;
-	for (var u = local; u < positions; u += 64u) {
-		let kOff = shape.keys + u * kvSpan + g * shape.width;
-		var s = 0.0;
-		for (var lane = 0u; lane < shape.width; lane += 1u) {
-			s = s + state[qOff + lane] * state[kOff + lane];
-		}
-		massLocal = massLocal + exp(s * scale - peak);
-	}
-	let mass = sumPartials(local, massLocal);
-	if (live && local == 0u) {
-		state[shape.statsM + item] = peak;
-		state[shape.statsL + item] = mass;
-	}
-	if (live) {
-		let outOff = shape.attended + r * qWidth + h * shape.width;
-		for (var lane = local; lane < shape.width; lane += 64u) {
-			var acc = 0.0;
-			for (var u = 0u; u < positions; u += 1u) {
-				let kOff = shape.keys + u * kvSpan + g * shape.width;
-				var s = 0.0;
-				for (var j = 0u; j < shape.width; j += 1u) {
-					s = s + state[qOff + j] * state[kOff + j];
-				}
-				let w = exp(s * scale - peak) / mass;
-				let vOff = shape.values + u * kvSpan + g * shape.width;
-				acc = acc + w * state[vOff + lane];
+	workgroupBarrier();
+	var mPrev = -3.4028234663852886e38;
+	var lPrev = 0.0;
+	let row = local % 16u;
+	let qtr = local / 16u;
+	for (var uStart = 0u; uStart < positions; uStart += 16u) {
+		let reach = min(16u, positions - uStart);
+		for (var t = 0u; t < reach; t += 1u) {
+			let kOff = shape.keys + (uStart + t) * kvSpan + g * shape.width;
+			var sPart = 0.0;
+			for (var lane = local; lane < shape.width; lane += 64u) {
+				sPart = sPart + vecA[lane] * state[kOff + lane];
 			}
-			state[outOff + lane] = acc;
+			tileP[t * 65u + local] = sPart;
 		}
+		workgroupBarrier();
+		var qSum = 0.0;
+		if (row < reach) {
+			let base = row * 65u + qtr * 16u;
+			for (var j = 0u; j < 16u; j += 1u) {
+				qSum = qSum + tileP[base + j];
+			}
+		}
+		partials[local] = qSum;
+		workgroupBarrier();
+		if (local < 16u) {
+			let s = (partials[local] + partials[local + 16u] + partials[local + 32u] + partials[local + 48u]) * scale;
+			sharedScores[local] = select(-3.4028234663852886e38, s, local < reach);
+		}
+		workgroupBarrier();
+		var mTile = sharedScores[0];
+		for (var t = 1u; t < reach; t += 1u) {
+			mTile = max(mTile, sharedScores[t]);
+		}
+		let mNew = max(mPrev, mTile);
+		let alpha = select(exp(mPrev - mNew), 0.0, uStart == 0u);
+		if (local < 16u) {
+			sharedProbs[local] = select(0.0, exp(sharedScores[local] - mNew), local < reach);
+		}
+		workgroupBarrier();
+		var tileMass = 0.0;
+		for (var t = 0u; t < reach; t += 1u) {
+			tileMass = tileMass + sharedProbs[t];
+		}
+		lPrev = lPrev * alpha + tileMass;
+		mPrev = mNew;
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			var acc = accA[lane] * alpha;
+			for (var t = 0u; t < reach; t += 1u) {
+				let vOff = shape.values + (uStart + t) * kvSpan + g * shape.width;
+				acc = acc + sharedProbs[t] * state[vOff + lane];
+			}
+			accA[lane] = acc;
+		}
+		workgroupBarrier();
+	}
+	if (local == 0u) {
+		state[shape.statsM + item] = mPrev;
+		state[shape.statsL + item] = lPrev;
+	}
+	let invL = 1.0 / lPrev;
+	for (var lane = local; lane < shape.width; lane += 64u) {
+		state[outOff + lane] = accA[lane] * invL;
+	}
+}
+
+@compute @workgroup_size(64)
+fn prepDelta(
+	@builtin(local_invocation_index) local: u32,
+	@builtin(workgroup_id) place: vec3<u32>,
+	@builtin(num_workgroups) places: vec3<u32>,
+) {
+	let item = readPlace(place, places);
+	let live = item < shape.count * shape.heads;
+	let r = item / shape.heads;
+	let h = item % shape.heads;
+	let qWidth = shape.heads * shape.width;
+	let aOff = shape.attended + r * qWidth + h * shape.width;
+	let daOff = shape.dAttended + r * qWidth + h * shape.width;
+	var dLocal = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			dLocal = dLocal + state[aOff + lane] * state[daOff + lane];
+		}
+	}
+	let dVal = sumPartials(local, dLocal);
+	if (live && local == 0u) {
+		state[shape.statsD + item] = dVal;
 	}
 }
 
@@ -2959,7 +3008,9 @@ fn bwdQ(
 	@builtin(num_workgroups) places: vec3<u32>,
 ) {
 	let item = readPlace(place, places);
-	let live = item < shape.count * shape.heads;
+	if (item >= shape.count * shape.heads) {
+		return;
+	}
 	let r = item / shape.heads;
 	let h = item % shape.heads;
 	let ratio = shape.heads / shape.groups;
@@ -2967,39 +3018,65 @@ fn bwdQ(
 	let qWidth = shape.heads * shape.width;
 	let kvSpan = shape.groups * shape.width;
 	let qOff = shape.queries + r * qWidth + h * shape.width;
-	let aOff = shape.attended + r * qWidth + h * shape.width;
 	let daOff = shape.dAttended + r * qWidth + h * shape.width;
 	let dqOff = shape.dQueries + r * qWidth + h * shape.width;
-	var dLocal = 0.0;
-	if (live) {
-		for (var lane = local; lane < shape.width; lane += 64u) {
-			dLocal = dLocal + state[aOff + lane] * state[daOff + lane];
-		}
-	}
-	let dVal = sumPartials(local, dLocal);
-	if (!live) {
-		return;
-	}
 	let m = state[shape.statsM + item];
-	let l = state[shape.statsL + item];
+	let invL = 1.0 / state[shape.statsL + item];
+	let dVal = state[shape.statsD + item];
 	let scale = bitcast<f32>(shape.scale);
 	let positions = shape.startPos + r + 1u;
 	for (var lane = local; lane < shape.width; lane += 64u) {
-		var dqAcc = 0.0;
-		for (var u = 0u; u < positions; u += 1u) {
-			let kOff = shape.keys + u * kvSpan + g * shape.width;
-			let vOff = shape.values + u * kvSpan + g * shape.width;
-			var scoreDot = 0.0;
-			var dvDot = 0.0;
-			for (var j = 0u; j < shape.width; j += 1u) {
-				scoreDot = scoreDot + state[qOff + j] * state[kOff + j];
-				dvDot = dvDot + state[daOff + j] * state[vOff + j];
+		vecA[lane] = state[qOff + lane];
+		vecB[lane] = state[daOff + lane];
+		accA[lane] = 0.0;
+	}
+	workgroupBarrier();
+	let row = local % 16u;
+	let qtr = local / 16u;
+	for (var uStart = 0u; uStart < positions; uStart += 8u) {
+		let reach = min(8u, positions - uStart);
+		for (var t = 0u; t < reach; t += 1u) {
+			let kOff = shape.keys + (uStart + t) * kvSpan + g * shape.width;
+			let vOff = shape.values + (uStart + t) * kvSpan + g * shape.width;
+			var sPart = 0.0;
+			var dvPart = 0.0;
+			for (var lane = local; lane < shape.width; lane += 64u) {
+				sPart = sPart + vecA[lane] * state[kOff + lane];
+				dvPart = dvPart + vecB[lane] * state[vOff + lane];
 			}
-			let prob = exp(scoreDot * scale - m) / l;
-			let ds = prob * (dvDot - dVal) * scale;
-			dqAcc = dqAcc + ds * state[kOff + lane];
+			tileP[t * 65u + local] = sPart;
+			tileP[(8u + t) * 65u + local] = dvPart;
 		}
-		state[dqOff + lane] = dqAcc;
+		workgroupBarrier();
+		var qSum = 0.0;
+		let tIdx = row % 8u;
+		if (tIdx < reach) {
+			let base = row * 65u + qtr * 16u;
+			for (var j = 0u; j < 16u; j += 1u) {
+				qSum = qSum + tileP[base + j];
+			}
+		}
+		partials[local] = qSum;
+		workgroupBarrier();
+		if (local < reach) {
+			let scoreDot = partials[local] + partials[local + 16u] + partials[local + 32u] + partials[local + 48u];
+			let dvDot = partials[local + 8u] + partials[local + 24u] + partials[local + 40u] + partials[local + 56u];
+			let prob = exp(scoreDot * scale - m) * invL;
+			sharedScores[local] = prob * (dvDot - dVal) * scale;
+		}
+		workgroupBarrier();
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			var acc = accA[lane];
+			for (var t = 0u; t < reach; t += 1u) {
+				let kOff = shape.keys + (uStart + t) * kvSpan + g * shape.width;
+				acc = acc + sharedScores[t] * state[kOff + lane];
+			}
+			accA[lane] = acc;
+		}
+		workgroupBarrier();
+	}
+	for (var lane = local; lane < shape.width; lane += 64u) {
+		state[dqOff + lane] = accA[lane];
 	}
 }
 
@@ -3021,6 +3098,7 @@ fn bwdKV(
 	}
 	let rStart = select(0u, u - shape.startPos, u > shape.startPos);
 	let ratio = shape.heads / shape.groups;
+	let nPairs = (shape.count - rStart) * ratio;
 	let qWidth = shape.heads * shape.width;
 	let kvSpan = shape.groups * shape.width;
 	let kOff = shape.keys + u * kvSpan + g * shape.width;
@@ -3029,33 +3107,77 @@ fn bwdKV(
 	let dvOff = shape.dValues + u * kvSpan + g * shape.width;
 	let scale = bitcast<f32>(shape.scale);
 	for (var lane = local; lane < shape.width; lane += 64u) {
-		var dkAcc = 0.0;
-		var dvAcc = 0.0;
-		for (var r = rStart; r < shape.count; r += 1u) {
-			for (var sub = 0u; sub < ratio; sub += 1u) {
-				let h = g * ratio + sub;
-				let statIdx = r * shape.heads + h;
-				let m = state[shape.statsM + statIdx];
-				let l = state[shape.statsL + statIdx];
-				let qOff = shape.queries + r * qWidth + h * shape.width;
-				let aOff = shape.attended + r * qWidth + h * shape.width;
-				let daOff = shape.dAttended + r * qWidth + h * shape.width;
-				var scoreDot = 0.0;
-				var dvDot = 0.0;
-				var dVal = 0.0;
-				for (var j = 0u; j < shape.width; j += 1u) {
-					scoreDot = scoreDot + state[qOff + j] * state[kOff + j];
-					dvDot = dvDot + state[daOff + j] * state[vOff + j];
-					dVal = dVal + state[aOff + j] * state[daOff + j];
-				}
-				let prob = exp(scoreDot * scale - m) / l;
-				let ds = prob * (dvDot - dVal) * scale;
-				dvAcc = dvAcc + prob * state[daOff + lane];
-				dkAcc = dkAcc + ds * state[qOff + lane];
+		vecA[lane] = state[kOff + lane];
+		vecB[lane] = state[vOff + lane];
+		accA[lane] = 0.0;
+		accB[lane] = 0.0;
+	}
+	workgroupBarrier();
+	let row = local % 16u;
+	let qtr = local / 16u;
+	for (var pStart = 0u; pStart < nPairs; pStart += 8u) {
+		let reach = min(8u, nPairs - pStart);
+		for (var t = 0u; t < reach; t += 1u) {
+			let p = pStart + t;
+			let r = rStart + p / ratio;
+			let h = g * ratio + (p % ratio);
+			let qOff = shape.queries + r * qWidth + h * shape.width;
+			let daOff = shape.dAttended + r * qWidth + h * shape.width;
+			var sPart = 0.0;
+			var dvPart = 0.0;
+			for (var lane = local; lane < shape.width; lane += 64u) {
+				sPart = sPart + state[qOff + lane] * vecA[lane];
+				dvPart = dvPart + state[daOff + lane] * vecB[lane];
+			}
+			tileP[t * 65u + local] = sPart;
+			tileP[(8u + t) * 65u + local] = dvPart;
+		}
+		workgroupBarrier();
+		var qSum = 0.0;
+		let tIdx = row % 8u;
+		if (tIdx < reach) {
+			let base = row * 65u + qtr * 16u;
+			for (var j = 0u; j < 16u; j += 1u) {
+				qSum = qSum + tileP[base + j];
 			}
 		}
-		state[dkOff + lane] = state[dkOff + lane] + dkAcc;
-		state[dvOff + lane] = state[dvOff + lane] + dvAcc;
+		partials[local] = qSum;
+		workgroupBarrier();
+		if (local < reach) {
+			let scoreDot = partials[local] + partials[local + 16u] + partials[local + 32u] + partials[local + 48u];
+			let dvDot = partials[local + 8u] + partials[local + 24u] + partials[local + 40u] + partials[local + 56u];
+			let p = pStart + local;
+			let r = rStart + p / ratio;
+			let h = g * ratio + (p % ratio);
+			let statIdx = r * shape.heads + h;
+			let m = state[shape.statsM + statIdx];
+			let l = state[shape.statsL + statIdx];
+			let dVal = state[shape.statsD + statIdx];
+			let prob = exp(scoreDot * scale - m) / l;
+			sharedProbs[local] = prob;
+			sharedScores[local] = prob * (dvDot - dVal) * scale;
+		}
+		workgroupBarrier();
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			var dkAcc = accA[lane];
+			var dvAcc = accB[lane];
+			for (var t = 0u; t < reach; t += 1u) {
+				let p = pStart + t;
+				let r = rStart + p / ratio;
+				let h = g * ratio + (p % ratio);
+				let qOff = shape.queries + r * qWidth + h * shape.width;
+				let daOff = shape.dAttended + r * qWidth + h * shape.width;
+				dkAcc = dkAcc + sharedScores[t] * state[qOff + lane];
+				dvAcc = dvAcc + sharedProbs[t] * state[daOff + lane];
+			}
+			accA[lane] = dkAcc;
+			accB[lane] = dvAcc;
+		}
+		workgroupBarrier();
+	}
+	for (var lane = local; lane < shape.width; lane += 64u) {
+		state[dkOff + lane] = state[dkOff + lane] + accA[lane];
+		state[dvOff + lane] = state[dvOff + lane] + accB[lane];
 	}
 }
 `,

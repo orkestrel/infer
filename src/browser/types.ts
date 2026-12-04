@@ -610,6 +610,8 @@ export interface GraphicsWorkLayout {
 		readonly maxima: number
 		/** Holds the online attention row denominators offset. */
 		readonly denominators: number
+		/** Holds the attention backward output-gradient dot product offset. */
+		readonly deltas: number
 	}
 	/** Holds DeltaNet convolution, recurrence, gate, and norm offsets. */
 	readonly delta: {

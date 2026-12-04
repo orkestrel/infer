@@ -19,6 +19,7 @@ import {
 } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildCompressedBase,
 	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -677,6 +678,25 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		stage.unmap()
 		// Unclipped step diverges detectably from clipped AdamW reference!
 		expect(compareVectors(brokenOut, ref).maxDiff).toBeGreaterThan(1e-6)
+	})
+
+	it('matches KernelBackward across multi-tile collaborative attention backward at L=64 and head=64', async () => {
+		const { twin } = buildCompressedBase()
+		const tokens = Uint32Array.from({ length: 64 }, (_, index) => (index * 5 + 1) % 16)
+		const example = { tokens, prompt: 8 }
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 32,
+			adapter: {
+				rank: 2,
+				alpha: 4,
+				targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
+				seed: 23,
+			},
+		}
+		const parity = await compareBackwardGradients(twin, 64, plan, example, 1, 2e-2)
+		expect(parity.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(parity.maxDiff).toBeLessThanOrEqual(1e-4)
 	})
 
 	it('refuses MoE architectures and non-default architecture scales with UNSUPPORTED', async () => {
