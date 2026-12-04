@@ -182,7 +182,7 @@ The following permanent `KILL` entries are closed at `0 h` and must not reopen:
 | Cut item | Reason |
 | --- | --- |
 | Dynamic per-token `Ouro` early-exit inside `Backbone` | Leaves KV cache and `DeltaCache` rows unwritten for subsequent full-depth tokens, violating paged KV invariants (`Backbone.embed` `depth` handles fixed-depth truncation) |
-| `(3e)` Internal phantom-typed WGSL/WASM AST/DSL shader builder | Cannot catch algorithmic defects (`O(L^2 D^2)` `attendBwd`) or barrier uniformity; Dawn validation and finite-difference suites validate real compilation and gradients, and `#12` reserves TypeGPU for the user |
+| `(3e)` Internal phantom-typed WGSL/WASM AST/DSL shader builder | Cannot catch algorithmic defects (`O(L^2 D^2)` `attendBwd`) or barrier uniformity; Dawn validation and finite-difference suites validate real compilation and gradients. Standalone `@orkestrel/wgsl` struct declarations, postorder fragment linking, and prepared execution sit outside this cut and replace `#12` (`TypeGPU`) |
 | Backward `DP4A` (`dot4I8Packed` on gradients) | 8-bit gradient quantization cannot hold the `1.27e-6` loss parity bar |
 | Elementwise backward fusion, padding-free sequence packing, and redundant tiled cross-entropy | Elementwise ops hold `1.58%` (`~113 ms`) GPU share (pass count is solved by `(3b)` coalescing); `GraphicsBackward` processes one example per step; strip-mined online `logsumexp` cross-entropy already ships at `VOCABULARY_STRIP = 16_384` |
 | Bundled headless Chromium RPC bridge inside `@orkestrel/infer/server` | Adds `playwright` as a runtime dependency and per-step IPC overhead; `(3f)` exposes `GPUDevice` directly from `src/core` |

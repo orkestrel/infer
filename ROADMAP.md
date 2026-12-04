@@ -12,8 +12,7 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
   weight memory, worth up to 110 ms per load. Hold the temporary copy until then. Owner: the user.
-- **12.** On the user's word, adopt TypeGPU and the `webgpu` package for item 5's kernels in place of
-  WGSL written directly. Owner: the user.
+- **12.** Retire the external TypeGPU placeholder to the standalone in-house `@orkestrel/wgsl` package (real WGSL fragments and statements paired with static struct/DAG precompilation and prepared execution over `GPUDevice` from Browser or Node `webgpu`, replacing bespoke WebGPU shader/uniform/bind-group boilerplate without external AST/math transpiler dependencies).
 - **13.** At the next `@orkestrel/codec` pass, move a byte-join primitive into codec, then replace
   infer's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
 - **14.** When a runtime package owns digests, share one SHA-256 pattern with scaffold's
