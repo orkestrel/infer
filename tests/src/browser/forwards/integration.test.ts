@@ -12,6 +12,7 @@ import {
 	checkSignal,
 	computeDeltaStateSizes,
 	computeMixers,
+	computeTopK,
 	createGraphicsForward,
 	createPassBuffer,
 	createSampler,
@@ -1949,5 +1950,289 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		expect(check.refusal).toBeUndefined()
 		expect(check.ratio).toBeLessThanOrEqual(1)
 		expect(matchesBits(nonStrictLogits, baselineLogits)).toBe(true)
+	})
+
+	it('unrolls consecutive greedy tokens through advance() bit-identically on attention and hybrid DeltaNet models', async () => {
+		for (const [base, limit] of [
+			[buildTinyBase(), 24],
+			[buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT],
+		] as const) {
+			const refOpts = await createBackboneOptions(base, limit)
+			const advOpts = await createBackboneOptions(base, limit)
+			const { device } = await openPassDevice()
+			const refForward = new GraphicsForward(device, { ...refOpts, device })
+			const advForward = new GraphicsForward(device, { ...advOpts, device })
+			await refForward.warmup()
+			await advForward.warmup()
+			onTestFinished(async () => {
+				await refForward.destroy()
+				await advForward.destroy()
+			})
+
+			// Prime caches with prompt.
+			await refForward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+			await advForward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+
+			// Warm token 0 through select(1) on both, then unroll 4 tokens through advance vs 4 step-by-step selects.
+			const seqRef = [...PASS_BLOCK_TOKENS]
+			const firstRef = await refForward.select({
+				sequence: seqRef,
+				past: seqRef.length - 1,
+				limit: 1,
+				check: () => undefined,
+			})
+			const seqAdv = [...PASS_BLOCK_TOKENS]
+			const firstAdv = await advForward.select({
+				sequence: seqAdv,
+				past: seqAdv.length - 1,
+				limit: 1,
+				check: () => undefined,
+			})
+			expect(firstAdv.ids).toStrictEqual(firstRef.ids)
+			seqRef.push(firstRef.ids[0] ?? 0)
+			seqAdv.push(firstAdv.ids[0] ?? 0)
+
+			const expectedIds: number[] = []
+			const expectedLogits: number[] = []
+			for (let s = 0; s < 4; s += 1) {
+				const stepSel = await refForward.select({
+					sequence: seqRef,
+					past: seqRef.length - 1,
+					limit: 1,
+					check: () => undefined,
+				})
+				const id = stepSel.ids[0] ?? 0
+				expectedIds.push(id)
+				expectedLogits.push(stepSel.logits[0] ?? 0)
+				seqRef.push(id)
+			}
+
+			const unrolled = await advForward.advance({
+				sequence: seqAdv,
+				past: seqAdv.length - 1,
+				count: 4,
+				check: () => undefined,
+			})
+			expect(Array.from(unrolled.ids)).toStrictEqual(expectedIds)
+			expect(Array.from(unrolled.logits)).toStrictEqual(expectedLogits)
+
+			// Verify follow-up step from updated past cache after advance() stays bit-identical!
+			const tailAdv = await advForward.select({
+				sequence: [...seqAdv, ...expectedIds],
+				past: seqAdv.length + expectedIds.length - 1,
+				limit: 1,
+				check: () => undefined,
+			})
+			const tailRef = await refForward.select({
+				sequence: seqRef,
+				past: seqRef.length - 1,
+				limit: 1,
+				check: () => undefined,
+			})
+			expect(tailAdv.ids).toStrictEqual(tailRef.ids)
+			expect(tailAdv.logits).toStrictEqual(tailRef.logits)
+		}
+	})
+
+	it('executes GraphicsForward.batch with per-span selection (1, top-k, and mixed) identically to full-logit batch', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 24)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, { ...options, device })
+		await forward.warmup()
+		onTestFinished(() => forward.destroy())
+
+		const arch = options.context.architecture
+		const stride = arch.groups * arch.head * 4
+		const fullPages = Array.from({ length: 3 }, (_, idx) => [
+			{ id: idx + 1, format: 'F32' as const, block: 4, stride, buffer: new ArrayBuffer(65_536) },
+		])
+		const selPages = Array.from({ length: 3 }, (_, idx) => [
+			{ id: idx + 11, format: 'F32' as const, block: 4, stride, buffer: new ArrayBuffer(65_536) },
+		])
+		const full = await forward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: requireValue(fullPages[0]),
+					readout: true,
+				},
+				{
+					entries: [4, 5],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: requireValue(fullPages[1]),
+					readout: true,
+				},
+				{
+					entries: [6, 7],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: requireValue(fullPages[2]),
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const selected = await forward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: requireValue(selPages[0]),
+					readout: true,
+					selection: 1,
+				},
+				{
+					entries: [4, 5],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: requireValue(selPages[1]),
+					readout: true,
+				},
+				{
+					entries: [6, 7],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: requireValue(selPages[2]),
+					readout: true,
+					selection: 4,
+				},
+			],
+			check: () => undefined,
+		})
+		expect(selected.logits.length).toBe(3)
+		expect(selected.logits[0]?.length).toBe(0)
+		expect(selected.logits[1]?.length).toBe(options.context.architecture.vocabulary)
+		expect(selected.logits[2]?.length).toBe(0)
+		expect(selected.selections?.[1]).toBeUndefined()
+		const greedySampler = new Sampler({ temperature: 0 })
+		expect(selected.selections?.[0]?.ids[0]).toBe(
+			greedySampler.sample(requireValue(full.logits[0])),
+		)
+		const top4SamplerA = new Sampler({ temperature: 0.7, topK: 4, topP: 0.9, seed: 11 })
+		const top4SamplerB = new Sampler({ temperature: 0.7, topK: 4, topP: 0.9, seed: 11 })
+		expect(top4SamplerA.select(requireValue(selected.selections?.[2]))).toBe(
+			top4SamplerB.sample(requireValue(full.logits[2])),
+		)
+	})
+
+	it('snapshots delta state in VRAM on verify({ selection }) and replays 1-batch restore matching CPU KernelForward', async () => {
+		const cpuOpts = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		const gpuOpts = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		const cpuForward = new KernelForward(cpuOpts)
+		const { device } = await openPassDevice()
+		const gpuForward = new GraphicsForward(device, { ...gpuOpts, device })
+		onTestFinished(async () => {
+			await cpuForward.destroy()
+			await gpuForward.destroy()
+		})
+
+		const prefix = [1, 2, 3]
+		const roundSeq = [...prefix, 4, 5, 6]
+		await cpuForward.predict({ sequence: prefix, past: 0, check: () => undefined })
+		await gpuForward.predict({ sequence: prefix, past: 0, check: () => undefined })
+
+		const cpuRound = await cpuForward.verify({
+			sequence: roundSeq,
+			past: prefix.length,
+			count: 3,
+			check: () => undefined,
+		})
+		const gpuRound = await gpuForward.verify({
+			sequence: roundSeq,
+			past: prefix.length,
+			count: 3,
+			selection: 1,
+			check: () => undefined,
+		})
+		const greedySampler = new Sampler({ temperature: 0 })
+		for (let r = 0; r < 3; r += 1) {
+			expect(gpuRound.selections?.[r]?.ids[0]).toBe(
+				greedySampler.sample(requireValue(cpuRound.logits[r])),
+			)
+		}
+		expect(gpuRound.state?.past).toBe(prefix.length)
+		expect(gpuRound.state?.windows.length).toBe(0)
+		expect(gpuRound.state?.matrices.length).toBe(0)
+
+		// Restore keeping 1 row (mark + 1), then continue with a divergent token and compare logits vs CPU!
+		await cpuForward.restore({ state: requireValue(cpuRound.state), count: 1 })
+		await gpuForward.restore({ state: requireValue(gpuRound.state), count: 1 })
+		const divergeSeq = [...prefix, 4, 9]
+		const cpuAfter = await cpuForward.predict({
+			sequence: divergeSeq,
+			past: prefix.length + 1,
+			check: () => undefined,
+		})
+		const gpuAfter = await gpuForward.predict({
+			sequence: divergeSeq,
+			past: prefix.length + 1,
+			check: () => undefined,
+		})
+		expect(compareVectors(cpuAfter, gpuAfter).maxDiff).toBeLessThan(1e-4)
+	})
+
+	it('falls back cleanly to host computeTopK on verify({ selection }) when verify scratch room is smaller than 4 * selection', async () => {
+		const cpuOpts = await createBackboneOptions(buildTinyBase(), 3)
+		const gpuOpts = await createBackboneOptions(buildTinyBase(), 3)
+		const cpuForward = new KernelForward(cpuOpts)
+		const { device } = await openPassDevice()
+		const gpuForward = new GraphicsForward(device, { ...gpuOpts, device })
+		onTestFinished(async () => {
+			await cpuForward.destroy()
+			await gpuForward.destroy()
+		})
+
+		const roundSeq = [1, 2, 3]
+		const cpuRound = await cpuForward.verify({
+			sequence: roundSeq,
+			past: 1,
+			count: 2,
+			check: () => undefined,
+		})
+		const gpuRound = await gpuForward.verify({
+			sequence: roundSeq,
+			past: 1,
+			count: 2,
+			selection: 64,
+			check: () => undefined,
+		})
+		expect(gpuRound.selections?.length).toBe(2)
+		for (let r = 0; r < 2; r += 1) {
+			const rowLogits = requireValue(cpuRound.logits[r])
+			const expectedIds = computeTopK(rowLogits, 64)
+			const actualSel = requireValue(gpuRound.selections?.[r])
+			expect(Array.from(actualSel.ids)).toStrictEqual(Array.from(expectedIds))
+		}
 	})
 })

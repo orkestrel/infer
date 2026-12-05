@@ -1,0 +1,891 @@
+import type {
+	WGSLBatchInterface,
+	WGSLFieldMap,
+	WGSLProgram,
+	WGSLSessionInterface,
+	WGSLSlotMap,
+	WGSLStatementInterface,
+} from '@orkestrel/wgsl'
+import type {
+	DeviceLimits,
+	Digest,
+	DrafterInterface,
+	DrafterLayout,
+	DraftProposal,
+	ExecutorContext,
+	GraphicsDrafterOptions,
+	MemoryLayout,
+	PassBinding,
+	PassDispatch,
+	PassPlanInput,
+	SamplerInterface,
+	ShaderFeatures,
+} from '../types.js'
+import { createWGSLSession, isWGSLError } from '@orkestrel/wgsl'
+import { FORWARD_FAMILIES, FORWARD_PROGRAMS, GGUF_BLOCKS, PASS_WORKGROUP } from '../constants.js'
+import { InferError } from '../errors.js'
+import {
+	alignOffset,
+	buildAttentionPasses,
+	buildCopyPass,
+	buildEmbedPasses,
+	buildFeedPasses,
+	buildMultiplyPasses,
+	buildNormalizePass,
+	buildPassBuffers,
+	buildPassValues,
+	buildPassWeights,
+	buildSelectPasses,
+	checkCount,
+	checkDestroyed,
+	checkSignal,
+	computeDrafterPrefix,
+	computeMemoryLayout,
+	computePassGroups,
+	createPassBuffer,
+	fusePasses,
+	matchesOutOfVocabulary,
+	planPasses,
+	readDeviceLimits,
+	readShaderFeatures,
+	repackQ8_0Run,
+	resolvePassProgram,
+	wrapWGSLError,
+	yieldTurn,
+} from '../helpers.js'
+
+/**
+ * Proposes the next tokens of a Qwen3.5 backbone's generation on a WebGPU device with the draft
+ * block of a draft file, unrolling all `count` greedy draft steps in one `@orkestrel/wgsl` batch
+ * with an `8 * count` byte readback.
+ *
+ * @remarks
+ * Buffer 0 holds the state (activation rows and the draft attention block's KV cache); buffer 1
+ * holds immutable repacked base weights (including the `Q8_0`-repacked joining matrix when
+ * quantized) and the rotary table; buffer 2 holds the persistent `8 * count` byte unroll buffer for
+ * greedy proposals. `propose` runs Step 0 over the missing prefix rows (`tokens.slice(past)`) and
+ * Steps `1 .. count - 1` (each 1 row at `tokens.length + step - 1`) in one batch, one `submit()`,
+ * and one readback; `draft` runs each step's forward and reads back its own state and vocabulary
+ * logits for coupled sampling through `sampler.distribute` and `sampler.draw`.
+ *
+ * @example
+ * ```ts
+ * const drafter = new GraphicsDrafter(device, { context, weights, digest, base, count: 2 })
+ * const proposals = await drafter.propose(tokens, states)
+ * proposals.length // 2
+ * await drafter.destroy()
+ * ```
+ */
+export class GraphicsDrafter implements DrafterInterface {
+	readonly #device: GPUDevice
+	readonly #ownsDevice: boolean
+	readonly #context: ExecutorContext
+	readonly #weights: DrafterLayout
+	readonly #digest: Digest
+	readonly #base: Digest
+	readonly #count: number
+	readonly #limits: DeviceLimits
+	readonly #features: ShaderFeatures
+	readonly #layout: MemoryLayout
+	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
+	readonly #unrollBuffer: GPUBuffer
+	readonly #session: WGSLSessionInterface
+	readonly #statements = new Map<
+		string,
+		Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
+	>()
+	readonly #forwards = new Set<Promise<unknown>>()
+	#scratchBuffer: GPUBuffer | undefined
+	#cached: readonly number[] = []
+	#states: readonly Float32Array[] = []
+	#given: readonly Float32Array[] = []
+	#destroyed = false
+	#ending: Promise<void> | undefined
+
+	/**
+	 * Creates a WebGPU drafter over a device, uploads its repacked draft block weights and rotary
+	 * table, and opens a `@orkestrel/wgsl` session sized for unrolling `count` draft steps in one
+	 * batch.
+	 *
+	 * @remarks
+	 * Throws with the `ARGUMENT` code when `options.device` differs from `device`, when `count` is
+	 * no positive integer, or when `context.memory` holds fewer bytes than `weights.length`; throws
+	 * with the `DEVICE` code when the buffers exceed the device's limits.
+	 *
+	 * @param device - The WebGPU device the drafter runs on; destroyed on `destroy()` unless also
+	 * passed as `options.device`
+	 * @param options - Context holding draft weights, layout, file digests, candidate count, and
+	 * optional borrowed device / shader feature overrides
+	 */
+	constructor(device: GPUDevice, options: GraphicsDrafterOptions) {
+		if (options.device !== undefined && options.device !== device) {
+			throw new InferError(
+				'A graphics drafter received a different options.device than its positional device.',
+				{ code: 'ARGUMENT', context: { field: 'device' } },
+			)
+		}
+		const { context, weights, digest, base, count, features } = options
+		checkCount(count, 'A drafter', 'count')
+		const memoryBytes = context.memory.buffer.byteLength
+		if (memoryBytes < weights.length) {
+			throw new InferError(
+				`A drafter refuses its weights: the memory holds ${memoryBytes} bytes, fewer than the ${weights.length} its layout places.`,
+				{ code: 'ARGUMENT', context: { bytes: memoryBytes, needed: weights.length } },
+			)
+		}
+		this.#device = device
+		this.#ownsDevice = options.device === undefined
+		this.#context = context
+		this.#weights = weights
+		this.#digest = digest
+		this.#base = base
+		this.#count = count
+		this.#limits = readDeviceLimits(device.limits)
+		this.#features = readShaderFeatures(device, context.strict, features)
+		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		const planInput: PassPlanInput = {
+			architecture: context.architecture,
+			weights,
+			limit: context.limit,
+			limits: this.#limits,
+			count: 1,
+			past: 0,
+			depth: 1,
+		}
+		const [stateBytes = 0, storedBytes = 0] = planPasses(planInput).buffers
+		const unrollBytes = alignOffset(Math.max(16, 8 * count), 16)
+		if (unrollBytes > this.#limits.buffer || unrollBytes > this.#limits.binding) {
+			throw new InferError(
+				`A graphics drafter unroll buffer of ${unrollBytes} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: {
+						bytes: unrollBytes,
+						buffer: this.#limits.buffer,
+						binding: this.#limits.binding,
+					},
+				},
+			)
+		}
+		const rawMemory = new Uint8Array(context.memory.buffer)
+		const weightBytes = buildPassWeights(rawMemory, planInput)
+		if (weights.projection.format === 'Q8_0') {
+			const projSize =
+				(weights.projection.rows * (2 * context.architecture.dimension) * GGUF_BLOCKS.Q8_0.bytes) /
+				GGUF_BLOCKS.Q8_0.elements
+			weightBytes.set(
+				repackQ8_0Run(
+					rawMemory.subarray(weights.projection.offset, weights.projection.offset + projSize),
+				),
+				weights.projection.offset - this.#layout.weights,
+			)
+		}
+		this.#buffers = [createPassBuffer(device, stateBytes), createPassBuffer(device, storedBytes)]
+		device.queue.writeBuffer(this.#buffers[1], 0, weightBytes)
+		this.#unrollBuffer = createPassBuffer(device, unrollBytes)
+		const oneStepPasses = this.#buildStepPasses(1, 0, 0).length
+		const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
+		const initialUniformBytes = alignOffset(
+			Math.min(
+				this.#limits.buffer,
+				Math.max(256 * uniformAlignment, (count * oneStepPasses + 32) * uniformAlignment),
+			),
+			4,
+		)
+		this.#session = createWGSLSession(device, {
+			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+			uniform: { size: initialUniformBytes },
+		})
+	}
+
+	/** Holds the SHA-256 digest of the draft file. */
+	get digest(): Digest {
+		return this.#digest
+	}
+
+	/** Holds the SHA-256 digest of the base file the drafter proposes for. */
+	get base(): Digest {
+		return this.#base
+	}
+
+	/** Holds the number of tokens each `propose` or `draft` resolves. */
+	get count(): number {
+		return this.#count
+	}
+
+	/**
+	 * Feeds the target's tokens and states its cache does not hold, then proposes `count` greedy
+	 * tokens in one GPU batch.
+	 *
+	 * @param tokens - The target's sequence: its prompt, the tokens it drew, and the token it drew last
+	 * @param states - The target's final state at each position of `tokens` but the last
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns The proposed token ids, in order
+	 */
+	async propose(
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		signal?: AbortSignal,
+	): Promise<readonly number[]> {
+		this.#check(signal)
+		this.#admit(tokens, states)
+		const prior = Array.from(this.#forwards)
+		const forward = this.#propose(prior, Array.from(tokens), Array.from(states), signal)
+		this.#forwards.add(forward)
+		try {
+			return await forward
+		} finally {
+			this.#forwards.delete(forward)
+		}
+	}
+
+	/**
+	 * Feeds the target's tokens and states its cache does not hold, then samples `count`
+	 * `DraftProposal` entries through `sampler.distribute` and `sampler.draw` for maximal coupling.
+	 *
+	 * @param tokens - The target's sequence: its prompt, the tokens it drew, and the token it drew last
+	 * @param states - The target's final state at each position of `tokens` but the last
+	 * @param sampler - The sampler supplying distribution normalization and random draws
+	 * @param signal - Cancels the forward; it then rejects with the `ABORT` code
+	 * @returns The proposed token ids paired with their normalized distributions, in order
+	 */
+	async draft(
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		sampler: SamplerInterface,
+		signal?: AbortSignal,
+	): Promise<readonly DraftProposal[]> {
+		this.#check(signal)
+		this.#admit(tokens, states)
+		const distribute = sampler.distribute?.bind(sampler)
+		const draw = sampler.draw?.bind(sampler)
+		if (distribute === undefined || draw === undefined) {
+			throw new InferError(
+				'Drafting coupled proposals needs a sampler that implements distribute and draw.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		const prior = Array.from(this.#forwards)
+		const forward = this.#runDraft(
+			prior,
+			Array.from(tokens),
+			Array.from(states),
+			distribute,
+			draw,
+			signal,
+		)
+		this.#forwards.add(forward)
+		try {
+			return await forward
+		} finally {
+			this.#forwards.delete(forward)
+		}
+	}
+
+	/**
+	 * Waits for forwards in flight, destroys the session and internal GPU buffers, and destroys the
+	 * WebGPU device unless it was borrowed through `options.device`; a second call awaits the same
+	 * teardown.
+	 */
+	destroy(): Promise<void> {
+		this.#ending ??= this.#close()
+		return this.#ending
+	}
+
+	async #close(): Promise<void> {
+		this.#destroyed = true
+		await Promise.allSettled(Array.from(this.#forwards))
+		await this.#session.destroy()
+		this.#buffers[0].destroy()
+		this.#buffers[1].destroy()
+		this.#unrollBuffer.destroy()
+		this.#scratchBuffer?.destroy()
+		this.#scratchBuffer = undefined
+		if (this.#ownsDevice) this.#device.destroy()
+	}
+
+	#check(signal: AbortSignal | undefined): void {
+		checkDestroyed(this.#destroyed, 'The drafter')
+		checkSignal(signal, 'The draft')
+	}
+
+	// Refuses tokens and states the forward cannot run.
+	#admit(tokens: readonly number[], states: readonly Float32Array[]): void {
+		const { dimension, vocabulary } = this.#context.architecture
+		const { limit } = this.#context
+		const index = tokens.findIndex((token) => matchesOutOfVocabulary(token, vocabulary))
+		const narrow = states.findIndex((state) => state.length !== dimension)
+		const fits =
+			tokens.length > 0 &&
+			index < 0 &&
+			tokens.length + this.#count - 1 <= limit &&
+			states.length === tokens.length - 1 &&
+			narrow < 0
+		if (fits) return
+		throw new InferError(
+			`A draft reads 1 to ${limit - this.#count + 1} tokens of the ${vocabulary}-token vocabulary and one ${dimension}-wide state for each but the last; it was given ${tokens.length} tokens${index < 0 ? '' : `, token ${index} outside the vocabulary`}, and ${states.length} states${narrow < 0 ? '' : `, state ${narrow} ${states[narrow]?.length ?? 0} wide`}.`,
+			{
+				code: 'ARGUMENT',
+				context: { tokens: tokens.length, states: states.length, index, narrow },
+			},
+		)
+	}
+
+	// Prepares the cache prefix for a new sequence of target tokens and states.
+	#prepare(
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+	): readonly [past: number, fed: readonly Float32Array[]] {
+		const cached = this.#cached
+		const given = this.#given
+		const held = tokens.findIndex(
+			(token, row) => token !== cached[row] || (row > 0 && states[row - 1] !== given[row - 1]),
+		)
+		const from = Math.max(0, (held < 0 ? Math.min(tokens.length, cached.length) : held) - 1)
+		const shared =
+			from +
+			computeDrafterPrefix(
+				tokens.slice(from),
+				states.slice(from),
+				cached.slice(from),
+				this.#states.slice(from),
+			)
+		const past = Math.min(shared, tokens.length - 1)
+		const kept = this.#states.slice(0, Math.max(0, past - 1))
+		this.#cached = tokens.slice(0, past)
+		this.#states = kept
+		this.#given = states.slice(0, kept.length)
+		const zeros = new Float32Array(this.#context.architecture.dimension)
+		return [past, [zeros, ...states].slice(past)]
+	}
+
+	// Waits for earlier calls, feeds missing prefix rows, and unrolls all `count` greedy draft steps in one batch.
+	async #propose(
+		prior: ReadonlyArray<Promise<unknown>>,
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		signal: AbortSignal | undefined,
+	): Promise<readonly number[]> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const [past, fed] = this.#prepare(tokens, states)
+		const missingTokens = tokens.slice(past)
+		const { dimension } = this.#context.architecture
+		const { activations, normed, gated } = this.#layout
+		const fuseOptions = { limits: this.#limits, strict: this.#context.strict }
+		const passes = Array.from({ length: this.#count }, (_, stepIndex) =>
+			fusePasses(
+				this.#buildStepPasses(
+					stepIndex === 0 ? missingTokens.length : 1,
+					stepIndex === 0 ? past : tokens.length + stepIndex - 1,
+					stepIndex,
+				),
+				fuseOptions,
+			),
+		).flat()
+		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		this.#check(signal)
+		const fedData = new Float32Array(missingTokens.length * dimension)
+		for (const [row, state] of fed.entries()) {
+			fedData.set(state, row * dimension)
+		}
+		const tokenData = Uint32Array.from(missingTokens)
+		const buffers = [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
+		const bytes = await this.#finishBatches(async (executions) => {
+			const { settled, read } = await this.#scoped('draft', passes.length, () => {
+				const batch = this.#session.batch()
+				try {
+					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + gated), tokenData)
+					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + normed), fedData)
+					this.#encodePasses(batch, statements, passes, buffers)
+					const result = batch.read(this.#unrollBuffer, 0, 8 * this.#count)
+					batch.submit()
+					const done = this.#settle(batch)
+					executions.push(done)
+					return { settled: done, read: result }
+				} catch (cause) {
+					if (!batch.submitted) batch.abort()
+					throw cause
+				}
+			})
+			await settled
+			return await read
+		})
+		this.#check(signal)
+		this.#cached = tokens
+		this.#states = [
+			...this.#states,
+			...states.slice(this.#states.length).map((row) => Float32Array.from(row)),
+		]
+		this.#given = states
+		const view = new DataView(bytes)
+		return Array.from({ length: this.#count }, (_, index) => view.getUint32(index * 8, true))
+	}
+
+	// Waits for earlier calls, feeds missing rows, and samples coupled DraftProposals step by step.
+	async #runDraft(
+		prior: ReadonlyArray<Promise<unknown>>,
+		tokens: readonly number[],
+		states: readonly Float32Array[],
+		distribute: NonNullable<SamplerInterface['distribute']>,
+		draw: NonNullable<SamplerInterface['draw']>,
+		signal: AbortSignal | undefined,
+	): Promise<readonly DraftProposal[]> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const [past, fed] = this.#prepare(tokens, states)
+		const [scores, state] = await this.#forwardStepLogits(tokens.slice(past), fed, past, signal)
+		const distribution = distribute(scores, tokens)
+		const token = draw(distribution)
+		this.#cached = tokens
+		this.#states = [
+			...this.#states,
+			...states.slice(this.#states.length).map((row) => Float32Array.from(row)),
+		]
+		this.#given = states
+		return [
+			{ token, distribution },
+			...(await this.#draftCoupled(
+				token,
+				state,
+				[...tokens, token],
+				tokens.length,
+				this.#count - 1,
+				distribute,
+				draw,
+				signal,
+			)),
+		]
+	}
+
+	// Feeds each sampled proposal with the drafter's own state and collects normalized proposals.
+	async #draftCoupled(
+		token: number,
+		state: Float32Array,
+		history: readonly number[],
+		row: number,
+		left: number,
+		distribute: NonNullable<SamplerInterface['distribute']>,
+		draw: NonNullable<SamplerInterface['draw']>,
+		signal: AbortSignal | undefined,
+	): Promise<readonly DraftProposal[]> {
+		if (left === 0) return []
+		await yieldTurn()
+		this.#check(signal)
+		const [scores, own] = await this.#forwardStepLogits([token], [state], row, signal)
+		const distribution = distribute(scores, history)
+		const next = draw(distribution)
+		return [
+			{ token: next, distribution },
+			...(await this.#draftCoupled(
+				next,
+				own,
+				[...history, next],
+				row + 1,
+				left - 1,
+				distribute,
+				draw,
+				signal,
+			)),
+		]
+	}
+
+	// Runs one draft step and reads back the last row's logits and the drafter's own state.
+	async #forwardStepLogits(
+		tokens: readonly number[],
+		fed: readonly Float32Array[],
+		past: number,
+		signal: AbortSignal | undefined,
+	): Promise<readonly [scores: Float32Array, state: Float32Array]> {
+		const { dimension, vocabulary } = this.#context.architecture
+		const { activations, normed, gated, logits } = this.#layout
+		const passes = fusePasses(this.#buildStepPasses(tokens.length, past, undefined), {
+			limits: this.#limits,
+			strict: this.#context.strict,
+		})
+		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		this.#check(signal)
+		const fedData = new Float32Array(tokens.length * dimension)
+		for (const [row, state] of fed.entries()) {
+			fedData.set(state, row * dimension)
+		}
+		const tokenData = Uint32Array.from(tokens)
+		const totalBytes = 4 * (dimension + vocabulary)
+		this.#scratchBuffer ??= createPassBuffer(this.#device, totalBytes)
+		const scratch = this.#scratchBuffer
+		const buffers = [this.#buffers[0], this.#buffers[1]]
+		const bytes = await this.#finishBatches(async (executions) => {
+			const { settled, read } = await this.#scoped('draft', passes.length, () => {
+				const batch = this.#session.batch()
+				try {
+					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + gated), tokenData)
+					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + normed), fedData)
+					this.#encodePasses(batch, statements, passes, buffers)
+					batch.copy(
+						{ buffer: this.#buffers[0], offset: 4 * (activations + normed) },
+						{ buffer: scratch, offset: 0 },
+						4 * dimension,
+					)
+					batch.copy(
+						{ buffer: this.#buffers[0], offset: 4 * (activations + logits) },
+						{ buffer: scratch, offset: 4 * dimension },
+						4 * vocabulary,
+					)
+					const result = batch.read(scratch, 0, totalBytes)
+					batch.submit()
+					const done = this.#settle(batch)
+					executions.push(done)
+					return { settled: done, read: result }
+				} catch (cause) {
+					if (!batch.submitted) batch.abort()
+					throw cause
+				}
+			})
+			await settled
+			return await read
+		})
+		this.#check(signal)
+		return [
+			new Float32Array(bytes.slice(4 * dimension)),
+			new Float32Array(bytes.slice(0, 4 * dimension)),
+		]
+	}
+
+	// Builds one draft step's GPU pass sequence, optionally ending with argmax selection and unroll copies.
+	#buildStepPasses(
+		count: number,
+		past: number,
+		stepIndex: number | undefined,
+	): readonly PassDispatch[] {
+		const { architecture, limit } = this.#context
+		const { dimension, vocabulary, epsilon } = architecture
+		const { activations, residual, normed, gated, logits } = this.#layout
+		const base = this.#layout.weights
+		const stateBinding: PassBinding = { buffer: 0, offset: 0, size: base }
+		const planInput: PassPlanInput = {
+			architecture,
+			weights: this.#weights,
+			limit,
+			limits: this.#limits,
+			count,
+			past,
+			depth: 1,
+		}
+		const corePasses: readonly PassDispatch[] = [
+			...buildEmbedPasses(
+				this.#limits,
+				stateBinding,
+				{ ...this.#weights.embedding, offset: this.#weights.embedding.offset - base },
+				{
+					columns: dimension,
+					ids: activations + gated,
+					destination: activations + residual,
+					count,
+				},
+			),
+			buildNormalizePass(this.#limits, stateBinding, this.#weights.token - base, {
+				width: dimension,
+				epsilon,
+				count,
+				heads: 1,
+				source: { offset: activations + residual, stride: dimension, pitch: dimension },
+				destination: { offset: activations + gated, stride: 2 * dimension, pitch: dimension },
+			}),
+			buildNormalizePass(this.#limits, stateBinding, this.#weights.state - base, {
+				width: dimension,
+				epsilon,
+				count,
+				heads: 1,
+				source: { offset: activations + normed, stride: dimension, pitch: dimension },
+				destination: {
+					offset: activations + gated + dimension,
+					stride: 2 * dimension,
+					pitch: dimension,
+				},
+			}),
+			...buildMultiplyPasses(
+				this.#limits,
+				stateBinding,
+				{ ...this.#weights.projection, offset: this.#weights.projection.offset - base },
+				{
+					columns: 2 * dimension,
+					count,
+					source: activations + gated,
+					destination: { offset: activations + residual, stride: dimension },
+				},
+			),
+			...buildAttentionPasses(planInput, 0),
+			...buildFeedPasses(planInput, 0),
+			buildNormalizePass(this.#limits, stateBinding, this.#weights.norm - base, {
+				width: dimension,
+				epsilon,
+				count: 1,
+				heads: 1,
+				source: {
+					offset: activations + residual + (count - 1) * dimension,
+					stride: dimension,
+					pitch: dimension,
+				},
+				destination: { offset: activations + normed, stride: dimension, pitch: dimension },
+			}),
+			...buildMultiplyPasses(
+				this.#limits,
+				stateBinding,
+				{ ...this.#weights.embedding, offset: this.#weights.embedding.offset - base },
+				{
+					columns: dimension,
+					count: 1,
+					source: activations + normed,
+					destination: { offset: activations + logits, stride: vocabulary },
+				},
+			),
+		]
+		if (stepIndex === undefined) return corePasses
+		const [selectPasses, selectDest] = this.#planArgmaxPasses()
+		const unrollSize = alignOffset(Math.max(16, 8 * this.#count), 16)
+		const unrollBinding: PassBinding = { buffer: 2, offset: 0, size: unrollSize }
+		const copyToUnroll: PassDispatch = {
+			program: 'copy',
+			bindings: [stateBinding, unrollBinding],
+			groups: computePassGroups(Math.ceil(2 / PASS_WORKGROUP), this.#limits),
+			parameters: [selectDest, 2, stepIndex * 2, 2, 1, 2],
+		}
+		const copyNextToken =
+			stepIndex + 1 < this.#count
+				? [
+						buildCopyPass(this.#limits, stateBinding, {
+							count: 1,
+							width: 1,
+							source: { offset: selectDest, stride: 1 },
+							destination: { offset: activations + gated, stride: 1 },
+						}),
+					]
+				: []
+		return [...corePasses, ...selectPasses, copyToUnroll, ...copyNextToken]
+	}
+
+	// Plans two-pass GPU argmax in `[activations, activations + normed)` without touching `ownState` at `activations + normed`.
+	#planArgmaxPasses(): readonly [passes: readonly PassDispatch[], destination: number] {
+		const { vocabulary } = this.#context.architecture
+		const { activations, normed, logits } = this.#layout
+		const stateBinding: PassBinding = { buffer: 0, offset: 0, size: this.#layout.weights }
+		const maxScratch = Math.max(0, normed - 2)
+		const maxBlocksAllowed = Math.max(1, Math.floor(maxScratch / 2))
+		const rawSelect = buildSelectPasses(this.#limits, stateBinding, {
+			source: activations + logits,
+			scratch: activations,
+			destination: activations + Math.min(maxBlocksAllowed, 256) * 2,
+			length: vocabulary,
+			limit: 1,
+		})
+		const actualBlocks = Math.min(rawSelect[0]?.parameters[6] ?? 1, maxBlocksAllowed)
+		const destination = activations + actualBlocks * 2
+		const passes: readonly PassDispatch[] =
+			actualBlocks === (rawSelect[0]?.parameters[6] ?? 1)
+				? rawSelect.map((pass) => ({
+						...pass,
+						parameters: [
+							pass.parameters[0] ?? 0,
+							pass.parameters[1] ?? 0,
+							activations,
+							destination,
+							vocabulary,
+							1,
+							actualBlocks,
+						],
+					}))
+				: [
+						{
+							program: 'select',
+							bindings: [stateBinding],
+							groups: [actualBlocks, 1, 1],
+							parameters: [
+								0,
+								activations + logits,
+								activations,
+								destination,
+								vocabulary,
+								1,
+								actualBlocks,
+							],
+						},
+						{
+							program: 'select',
+							bindings: [stateBinding],
+							groups: [1, 1, 1],
+							parameters: [
+								1,
+								activations + logits,
+								activations,
+								destination,
+								vocabulary,
+								1,
+								actualBlocks,
+							],
+						},
+					]
+		return [passes, destination]
+	}
+
+	// Picks the `@orkestrel/wgsl` program a planned pass runs.
+	#selectProgram(pass: PassDispatch): WGSLProgram {
+		const selection = resolvePassProgram(pass)
+		switch (selection.program) {
+			case 'multiply':
+				return FORWARD_FAMILIES.multiply[selection.format][selection.entry]
+			case 'transpose':
+				return FORWARD_FAMILIES.transpose[selection.format][selection.entry]
+			case 'embed':
+				return FORWARD_FAMILIES.embed[selection.format][selection.entry]
+			case 'expert':
+				return FORWARD_FAMILIES.expert[selection.format][selection.entry]
+			case 'expertGate':
+				return FORWARD_FAMILIES.expertGate[selection.format][selection.entry]
+			case 'copy':
+				return FORWARD_PROGRAMS.copy[selection.entry]
+			case 'attend':
+				return FORWARD_PROGRAMS.attend[selection.entry]
+			case 'convolve':
+				return FORWARD_PROGRAMS.convolve[selection.entry]
+			case 'recur':
+				return FORWARD_PROGRAMS.recur[selection.entry]
+			case 'rotate':
+				return FORWARD_PROGRAMS.rotate[selection.entry]
+			case 'lora':
+				return FORWARD_PROGRAMS.lora[selection.entry]
+			case 'select':
+				return FORWARD_PROGRAMS.select[selection.entry]
+			case 'adamw':
+				return FORWARD_PROGRAMS.adamw[selection.entry]
+			case 'route':
+				return FORWARD_PROGRAMS.route[selection.entry]
+			default:
+				return FORWARD_PROGRAMS[selection.program].main
+		}
+	}
+
+	#preparePass(pass: PassDispatch): Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>> {
+		const program = this.#selectProgram(pass)
+		const known = this.#statements.get(program.name)
+		if (known !== undefined) return known
+		const prepared = this.#session.prepare(program).catch((cause: unknown) => {
+			this.#statements.delete(program.name)
+			throw wrapWGSLError(cause)
+		})
+		this.#statements.set(program.name, prepared)
+		return prepared
+	}
+
+	#encodePasses(
+		batch: WGSLBatchInterface,
+		statements: ReadonlyArray<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>,
+		passes: readonly PassDispatch[],
+		buffers: readonly GPUBuffer[],
+	): void {
+		for (const [index, pass] of passes.entries()) {
+			const statement = statements[index]
+			if (statement === undefined) {
+				throw new InferError(
+					`A graphics drafter ${pass.program} pass holds no prepared statement.`,
+					{ code: 'ARGUMENT', context: { program: pass.program } },
+				)
+			}
+			const { program } = statement
+			batch.encode(
+				statement.bind(buildPassBuffers(program, pass.bindings, buffers)),
+				buildPassValues(program.uniform.struct, pass.parameters),
+				pass.groups,
+			)
+		}
+	}
+
+	async #finishBatches<T>(work: (executions: Array<Promise<void>>) => Promise<T>): Promise<T> {
+		const executions: Array<Promise<void>> = []
+		try {
+			return await work(executions)
+		} catch (cause) {
+			await Promise.allSettled(executions)
+			throw await this.#refuse(cause)
+		}
+	}
+
+	#runScoped<T>(
+		record: () => T,
+	): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly cause: unknown } {
+		try {
+			return { ok: true, value: record() }
+		} catch (cause) {
+			return { ok: false, cause }
+		}
+	}
+
+	async #scoped<T>(phase: string, dispatches: number, record: () => T): Promise<T> {
+		const device = this.#device
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		const outcome = this.#runScoped(record)
+		const validation = device.popErrorScope()
+		const memory = device.popErrorScope()
+		const scopes = Promise.all([validation, memory])
+		if (!outcome.ok) {
+			await scopes.catch(() => undefined)
+			throw await this.#refuse(outcome.cause)
+		}
+		const [invalid, exhausted] = await scopes
+		const error = invalid ?? exhausted
+		if (error === null) return outcome.value
+		const lost = await this.#readLoss()
+		const named =
+			lost === undefined
+				? ''
+				: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
+		throw new InferError(
+			`The graphics device refused the ${phase} work: ${error.message}${named}.`,
+			{
+				code: 'DEVICE',
+				context: {
+					phase,
+					passes: dispatches,
+					...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
+				},
+				cause: error,
+			},
+		)
+	}
+
+	#settle(batch: WGSLBatchInterface): Promise<void> {
+		const settled = batch.execute().catch(async (cause: unknown) => {
+			throw await this.#refuse(cause)
+		})
+		settled.catch(() => undefined)
+		return settled
+	}
+
+	async #refuse(cause: unknown): Promise<unknown> {
+		if (!isWGSLError(cause)) return cause
+		const error = wrapWGSLError(cause)
+		if (error.code !== 'DEVICE') return error
+		const lost = await this.#readLoss()
+		if (lost === undefined) return error
+		return new InferError(
+			`The graphics device refused the work: ${error.message}; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}.`,
+			{
+				code: 'DEVICE',
+				context: {
+					...error.context,
+					lost: { reason: lost.reason, message: lost.message },
+				},
+				cause,
+			},
+		)
+	}
+
+	async #readLoss(): Promise<GPUDeviceLostInfo | undefined> {
+		return await Promise.race([
+			this.#device.lost,
+			new Promise<undefined>((resolve) => {
+				setTimeout(() => resolve(undefined), 0)
+			}),
+		])
+	}
+}

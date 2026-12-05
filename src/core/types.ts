@@ -3291,6 +3291,8 @@ export interface PredictCommand {
 export interface RoundCommand extends PredictCommand {
 	/** Holds the number of rows at the end of the sequence the round checks. */
 	readonly count: number
+	/** Holds the optional device top-k candidate count (`1` to `PASS_SELECT_LIMIT`) selected per checked row; when honored, `logits` entries hold empty `Float32Array(0)` placeholders and results arrive in `selections`. */
+	readonly selection?: number
 }
 
 /**
@@ -3298,11 +3300,13 @@ export interface RoundCommand extends PredictCommand {
  * those rows.
  *
  * @remarks
- * `states` and `logits` are as `ForwardResult` holds them. `state` holds every delta block's window
- * and matrices after the rows before the checked ones, which a later `restore` writes back; it is
- * absent on a base of attention blocks alone, whose caches need no copy, and after a round from row
- * 0, which a later rewind runs cold. A forward can reuse `state`'s arrays at its next round, as the
- * default `KernelForward` does, so `state` holds until that round.
+ * `states` and `logits` are as `ForwardResult` holds them; when `RoundCommand.selection` is honored,
+ * `logits` carries empty `Float32Array(0)` placeholders in checked-row order and `selections` holds
+ * each row's `SelectResult`. `state` holds every delta block's window and matrices after the rows
+ * before the checked ones, which a later `restore` writes back; it is absent on a base of attention
+ * blocks alone, whose caches need no copy, and after a round from row 0, which a later rewind runs
+ * cold. A forward can reuse `state`'s arrays at its next round, as the default `KernelForward` does,
+ * so `state` holds until that round.
  *
  * @example
  * ```ts
@@ -3312,6 +3316,8 @@ export interface RoundCommand extends PredictCommand {
 export interface RoundResult extends ForwardResult {
 	/** Holds the delta blocks' state before the checked rows, where the base has delta blocks. */
 	readonly state?: DeltaState
+	/** Holds the per-row device top-k selections when `RoundCommand.selection` was honored, in checked row order. */
+	readonly selections?: readonly SelectResult[]
 }
 
 /**
@@ -3569,6 +3575,34 @@ export interface SelectResult {
 }
 
 /**
+ * Describes one multi-step greedy autoregressive decode command submitted to a forward seam.
+ *
+ * @example
+ * ```ts
+ * const command: AdvanceCommand = { sequence: [1, 2, 3], past: 2, count: 4, check: () => undefined }
+ * ```
+ */
+export interface AdvanceCommand extends PredictCommand {
+	/** Holds the number of consecutive greedy tokens (`1` to `PASS_ADVANCE_LIMIT`) to decode in one command. */
+	readonly count: number
+}
+
+/**
+ * Carries the winning token ids and their logits from a multi-step greedy `advance` command.
+ *
+ * @example
+ * ```ts
+ * const result: AdvanceResult = { ids: Uint32Array.of(7, 8), logits: Float32Array.of(4.5, 3.2) }
+ * ```
+ */
+export interface AdvanceResult {
+	/** Holds the decoded greedy token ids, in generation order. */
+	readonly ids: Uint32Array<ArrayBuffer>
+	/** Holds the winning logit of each decoded token id, in the same order. */
+	readonly logits: Float32Array<ArrayBuffer>
+}
+
+/**
  * Extends `ForwardInterface` with device-side top-k selection for greedy and bounded top-k decoding
  * without reading back the full vocabulary.
  *
@@ -3587,6 +3621,14 @@ export interface SelectForwardInterface extends ForwardInterface {
 	 * @returns The top candidate ids and logits, ordered by descending logit and ascending id on ties
 	 */
 	select(command: SelectCommand): Promise<SelectResult>
+	/**
+	 * Decodes `command.count` consecutive greedy tokens from `past` onward on the device in one
+	 * readback.
+	 *
+	 * @param command - The sequence, cached row count, token count, and stop check
+	 * @returns The decoded greedy token ids and their winning logits, in generation order
+	 */
+	advance?(command: AdvanceCommand): Promise<AdvanceResult>
 }
 
 /**
@@ -6323,6 +6365,8 @@ export interface BatchSpan {
 	readonly readout: boolean
 	/** If `true`, writes updated KV pages and hybrid `DeltaState` back to host `pages` and `delta`; if `false`, a device-resident forward can leave them on device without host writeback. Default: `true`. */
 	readonly writeback?: boolean
+	/** Holds the optional device top-k candidate count (`1` to `PASS_SELECT_LIMIT`) honored when `readout` is true; when honored, `BatchResult.logits` holds an empty `Float32Array(0)` placeholder at that readout position and results arrive in `BatchResult.selections`. */
+	readonly selection?: number
 }
 
 /**
@@ -6341,7 +6385,8 @@ export interface BatchCommand {
 }
 
 /**
- * Carries the next-token logits produced by one coalesced batch iteration.
+ * Carries the next-token logits and optional device top-k selections produced by one coalesced
+ * batch iteration.
  *
  * @example
  * ```ts
@@ -6349,8 +6394,10 @@ export interface BatchCommand {
  * ```
  */
 export interface BatchResult {
-	/** Holds the fresh `[vocabulary]` logits for each span with `readout: true`, in span order. */
+	/** Holds `[vocabulary]` logits for each readout span without an active `selection`, or an empty `Float32Array(0)` placeholder where `selections` carries the device-selected candidates. */
 	readonly logits: ReadonlyArray<Float32Array<ArrayBuffer>>
+	/** Holds optional device top-k selections aligned 1-to-1 with readout spans when any readout span requested `selection`. */
+	readonly selections?: ReadonlyArray<SelectResult | undefined>
 }
 
 /**
@@ -7106,19 +7153,11 @@ export interface DeltaWYScratch {
  * const options: GraphicsForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
  * ```
  */
-export interface GraphicsForwardOptions extends ForwardOptions {
-	/** Holds an optional caller-owned WebGPU device; when provided, `destroy()` leaves the device alive. */
-	readonly device?: GPUDevice
-	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
-	readonly request?: GPURequestAdapterOptions
-	/** Holds the device limits the graphics half requests. */
-	readonly limits?: Partial<DeviceLimits>
+export interface GraphicsForwardOptions extends ForwardOptions, GraphicsDeviceOptions {
 	/** Holds the most rows one pass of a `predict` runs and the most row-blocks one of its submissions holds. */
 	readonly chunk?: number
 	/** Holds the row at which a pass runs half of `chunk` rows. */
 	readonly taper?: number
-	/** Holds optional shader feature overrides (`subgroups`, `f16`) requested from the adapter and passed to WGSL compilation. */
-	readonly features?: Partial<ShaderFeatures>
 }
 
 /**
@@ -7129,21 +7168,53 @@ export interface GraphicsForwardOptions extends ForwardOptions {
  * const options: GraphicsBackwardOptions = { context, weights, base }
  * ```
  */
-export interface GraphicsBackwardOptions {
+export interface GraphicsBackwardOptions extends GraphicsDeviceOptions {
 	/** Holds the started executor's context whose memory holds immutable base weights. */
 	readonly context: ForwardOptions['context']
 	/** Holds where the base's weights sit in the context's memory. */
 	readonly weights: WeightLayout
 	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
 	readonly base?: Digest
-	/** Holds an optional caller-owned WebGPU device; when provided, `destroy()` leaves the device alive. */
-	readonly device?: GPUDevice
-	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
-	readonly request?: GPURequestAdapterOptions
-	/** Holds the device limits the backward engine requests. */
-	readonly limits?: Partial<DeviceLimits>
-	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
-	readonly features?: Partial<ShaderFeatures>
+}
+
+/**
+ * Configures a WebGPU speculative `GraphicsDrafter`: the context whose memory holds the draft
+ * block's weights, layout, bound digests, candidate count, and optional WebGPU device configuration.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsDrafterOptions = { context, weights, digest, base, count: 2 }
+ * ```
+ */
+export interface GraphicsDrafterOptions extends GraphicsDeviceOptions {
+	/** Holds the executor context whose memory holds the draft block's weights. */
+	readonly context: ExecutorContext
+	/** Holds where the draft block's weights sit in `context.memory`. */
+	readonly weights: DrafterLayout
+	/** Holds the digest of the draft file. */
+	readonly digest: Digest
+	/** Holds the digest of the base file the drafter proposes for. */
+	readonly base: Digest
+	/** Holds the number of tokens each `propose` resolves. */
+	readonly count: number
+}
+
+/**
+ * Carries what `createGraphicsDrafter` binds a draft file with: the target backbone, proposal
+ * count, load abort signal, and optional WebGPU device configuration.
+ *
+ * @example
+ * ```ts
+ * const input: GraphicsDrafterInput = { backbone, count: 2 }
+ * ```
+ */
+export interface GraphicsDrafterInput extends GraphicsDeviceOptions {
+	/** Holds the backbone the drafter proposes for. */
+	readonly backbone: BackboneInterface
+	/** Holds the number of tokens each `propose` resolves; mirrors Ollama's `draft_num_predict`. */
+	readonly count?: number
+	/** Cancels the load. */
+	readonly signal?: AbortSignal
 }
 
 /**

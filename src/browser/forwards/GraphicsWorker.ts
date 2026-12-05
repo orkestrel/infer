@@ -220,11 +220,24 @@ export class GraphicsWorker {
 			const limit = typeof message['limit'] === 'number' ? message['limit'] : 1
 			return forward.select({ sequence, past, limit, check })
 		}
+		if (command === 'advance') {
+			const sequence = Array.isArray(message['sequence']) ? message['sequence'] : []
+			const past = typeof message['past'] === 'number' ? message['past'] : 0
+			const count = typeof message['count'] === 'number' ? message['count'] : 1
+			return forward.advance({ sequence, past, count, check })
+		}
 		if (command === 'verify') {
 			const sequence = Array.isArray(message['sequence']) ? message['sequence'] : []
 			const past = typeof message['past'] === 'number' ? message['past'] : 0
 			const count = typeof message['count'] === 'number' ? message['count'] : 1
-			return forward.verify({ sequence, past, count, check })
+			const selection = typeof message['selection'] === 'number' ? message['selection'] : undefined
+			return forward.verify({
+				sequence,
+				past,
+				count,
+				...(selection === undefined ? {} : { selection }),
+				check,
+			})
 		}
 		if (command === 'prefill') {
 			const sequence = Array.isArray(message['sequence']) ? message['sequence'] : []
@@ -405,6 +418,8 @@ export class GraphicsWorker {
 			}
 			const past = typeof rawSpan['past'] === 'number' ? rawSpan['past'] : 0
 			const readout = rawSpan['readout'] === true
+			const writeback = typeof rawSpan['writeback'] === 'boolean' ? rawSpan['writeback'] : undefined
+			const selection = typeof rawSpan['selection'] === 'number' ? rawSpan['selection'] : undefined
 			const entries = this.#narrowEntries(rawSpan['entries'])
 			const positions = isArray(rawSpan['positions'])
 				? this.#narrowPositions(rawSpan['positions'])
@@ -433,6 +448,7 @@ export class GraphicsWorker {
 						stride: rawPage['stride'],
 						buffer: uploaded,
 					}
+					this.#batchPages.delete(pageId)
 					this.#batchPages.set(pageId, page)
 					return page
 				}
@@ -460,6 +476,8 @@ export class GraphicsWorker {
 					positions,
 					pages,
 					readout,
+					...(writeback === undefined ? {} : { writeback }),
+					...(selection === undefined ? {} : { selection }),
 				}
 			}
 			const deltaId = deltaSpec['id']
@@ -490,18 +508,22 @@ export class GraphicsWorker {
 				pages,
 				delta,
 				readout,
+				...(writeback === undefined ? {} : { writeback }),
+				...(selection === undefined ? {} : { selection }),
 			}
 		})
 		const spanRows = spans.map((span) => countSequenceRows(span.entries))
 		const result = await forward.batch({ spans, check })
 		const pages = spans.map((span, index) =>
-			extractBatchPageRows(span.pages, attnCount, span.past, spanRows[index] ?? 0),
+			span.writeback === false
+				? new Uint8Array(0)
+				: extractBatchPageRows(span.pages, attnCount, span.past, spanRows[index] ?? 0),
 		)
-		const deltas = spans.map((span) =>
-			span.delta === undefined
+		const deltas = spans.map((span, index) =>
+			span.delta === undefined || span.writeback === false
 				? undefined
 				: {
-						past: span.past + (spanRows[spans.indexOf(span)] ?? 0),
+						past: span.past + (spanRows[index] ?? 0),
 						windows: span.delta.windows.map((win) => win.slice()),
 						matrices: span.delta.matrices.map((mat) => mat.slice()),
 					},
@@ -512,7 +534,9 @@ export class GraphicsWorker {
 				if (!activePageIds.has(pageId)) this.#batchPages.delete(pageId)
 			}
 		}
-		return { logits: result.logits, pages, deltas }
+		return result.selections === undefined
+			? { logits: result.logits, pages, deltas }
+			: { logits: result.logits, pages, deltas, selections: result.selections }
 	}
 
 	// Narrows wire-cloned sequence entries into typed `SequenceEntry` values.

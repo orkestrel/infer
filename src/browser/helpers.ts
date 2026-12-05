@@ -173,6 +173,9 @@ export function collectGraphicsBuffers(
 								...('state' in value && value.state !== undefined
 									? [...value.state.windows, ...value.state.matrices]
 									: []),
+								...('selections' in value && value.selections !== undefined
+									? value.selections.flatMap((entry) => [entry.ids, entry.logits])
+									: []),
 							]
 						: 'pages' in value
 							? [
@@ -181,6 +184,11 @@ export function collectGraphicsBuffers(
 									...value.deltas.flatMap((delta) =>
 										delta === undefined ? [] : [...delta.windows, ...delta.matrices],
 									),
+									...(value.selections === undefined
+										? []
+										: value.selections.flatMap((entry) =>
+												entry === undefined ? [] : [entry.ids, entry.logits],
+											)),
 								]
 							: []
 	const unique = new Set<ArrayBuffer>()

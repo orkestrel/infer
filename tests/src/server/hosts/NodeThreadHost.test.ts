@@ -2,6 +2,7 @@ import { availableParallelism } from 'node:os'
 import { captureError, requireValue, waitForCondition, waitForDelay } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
+	buildGateArguments,
 	compileKernel,
 	computeActivationOffset,
 	computeMemoryLayout,
@@ -737,5 +738,179 @@ describe('NodeThreadHost', () => {
 		await executor.destroy()
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
 		expect(captureError(() => executor.gate(GATE))).toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('settles active-subset dispatches with trailing workers idle, then runs full dispatches and stops cleanly', async () => {
+		const threaded = createContext({ shared: true })
+		const single = createContext({ shared: true })
+		const executor = new ThreadExecutor(new NodeThreadHost({ size: 4 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded)
+		await serial.start(single)
+
+		// M=1 decode multiply on size >= 4 caps active workers to ceil(4 / 2) = 2.
+		const decodeMultiply = { ...MULTIPLY, count: 1 }
+		// Gate with 4096 <= total < 32768 on size >= 4 also caps active workers to 2.
+		const subsetGate = { ...GATE, width: 128, count: 32 }
+		for (const executed of [executor, serial]) {
+			executed.multiply(decodeMultiply)
+			executed.gate(subsetGate)
+			// Follow immediately with full-size dispatches (active = 4) and another subset dispatch.
+			executed.multiply(MULTIPLY)
+			executed.gate(GATE)
+			executed.multiply(decodeMultiply)
+		}
+
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + 4096, 37),
+				readRegion(single.memory, ACTIVATIONS + 4096, 37),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + GATE.output, GATED),
+				readRegion(single.memory, ACTIVATIONS + GATE.output, GATED),
+			),
+		).toBe(true)
+		await serial.destroy()
+		await executor.destroy()
+	})
+
+	it('parks cleanly past the spin window and wakes cleanly on subsequent dispatches', async () => {
+		const threaded = createContext({ shared: true })
+		const single = createContext({ shared: true })
+		const executor = new ThreadExecutor(new NodeThreadHost({ size: 4 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded)
+		await serial.start(single)
+
+		executor.multiply({ ...MULTIPLY, count: 1 })
+		serial.multiply({ ...MULTIPLY, count: 1 })
+		// Wait well past THREAD_SPIN_MS (0.25 ms) so active workers park on Atomics.wait.
+		await waitForDelay(15)
+		executor.multiply(MULTIPLY)
+		serial.multiply(MULTIPLY)
+
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + 4096, PRODUCTS),
+				readRegion(single.memory, ACTIVATIONS + 4096, PRODUCTS),
+			),
+		).toBe(true)
+		await serial.destroy()
+		await executor.destroy()
+	})
+
+	it('keeps KERNEL_PROGRAM compatible with tight legacy control buffers', async () => {
+		const host = new NodeThreadHost({ size: 3, timeout: 10_000 })
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 3 + 1) * 4))
+		const context = createContext({ shared: true })
+		onTestFinished(() => host.destroy())
+		await host.start(KERNEL_PROGRAM, { ...context, control: control.buffer })
+		expect(Atomics.load(control, CONTROL_SLOTS.ready)).toBe(3)
+		sendThreadCommand(control, THREAD_OPCODES.multiply)
+		await waitForCondition(
+			'every worker counts done on a tight control buffer',
+			() => Atomics.load(control, CONTROL_SLOTS.done) === 3,
+			{ budget: FAULT_WAIT },
+		)
+		sendThreadCommand(control, THREAD_OPCODES.stop)
+		await waitForCondition(
+			'every worker leaves the command loop on a tight control buffer',
+			() => Atomics.load(control, CONTROL_SLOTS.ready) === 0,
+			{ budget: FAULT_WAIT },
+		)
+	})
+
+	it('rejects immediately with THREAD when a worker traps during busy-spin', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const control = new Int32Array(new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2 * 2 + 3) * 4))
+		const wakeBase = CONTROL_SLOTS.bounds + 2 + 3
+		const context = createContext({ shared: true })
+		onTestFinished(() => host.destroy())
+		await host.start(KERNEL_PROGRAM, { ...context, control: control.buffer })
+
+		// Run a small valid gate share on both workers so both enter busy-spin (busy = true).
+		const args = buildGateArguments(context, GATE)
+		for (const [index, value] of args.entries()) {
+			Atomics.store(control, CONTROL_SLOTS.arguments + index, value)
+		}
+		Atomics.store(control, CONTROL_SLOTS.arity, args.length)
+		Atomics.store(control, CONTROL_SLOTS.bounds, 0)
+		Atomics.store(control, CONTROL_SLOTS.bounds + 1, 16)
+		Atomics.store(control, CONTROL_SLOTS.bounds + 2, 32)
+		Atomics.store(control, CONTROL_SLOTS.bounds + 2 + 1, 2)
+		Atomics.store(control, CONTROL_SLOTS.done, 0)
+		sendThreadCommand(control, THREAD_OPCODES.gate)
+		Atomics.add(control, wakeBase, 1)
+		Atomics.notify(control, wakeBase, 1)
+		Atomics.add(control, wakeBase + 1, 1)
+		Atomics.notify(control, wakeBase + 1, 1)
+		const waitDeadline = performance.now() + FAULT_WAIT
+		while (Atomics.load(control, CONTROL_SLOTS.done) !== 2) {
+			if (performance.now() >= waitDeadline) {
+				throw new Error('Timed out waiting for initial gate share during busy-spin trap test.')
+			}
+		}
+
+		// Immediately dispatch a trapping multiply while workers are still inside their busy-spin
+		// window, and watch CONTROL_SLOTS.ready so host.wait enters Atomics.wait until the trap.
+		Atomics.store(control, CONTROL_SLOTS.bounds + 2 + 1, 2)
+		sendTrapCommand(control, 2)
+		Atomics.add(control, wakeBase, 1)
+		Atomics.notify(control, wakeBase, 1)
+		Atomics.add(control, wakeBase + 1, 1)
+		Atomics.notify(control, wakeBase + 1, 1)
+		const started = performance.now()
+		const refusal = captureError(() => host.wait(control, CONTROL_SLOTS.ready, 2, FAULT_WAIT))
+		expect(performance.now() - started).toBeLessThan(FAULT_WAIT / 2)
+		const trap = readTrap(context)
+		expect(refusal).toMatchObject({ code: 'THREAD' })
+		expect(isInferError(refusal) && refusal.context).toStrictEqual({ worker: 1, ...trap })
+	})
+
+	it('keeps alternating active-subset and full-pool dispatches bit-identical against SerialExecutor', async () => {
+		const host = new NodeThreadHost({ size: 4, timeout: 10_000 })
+		const threaded = new ThreadExecutor(host)
+		const serial = new SerialExecutor()
+		const threadContext = createContext({ shared: true })
+		const serialContext = createContext({ shared: false })
+		onTestFinished(async () => {
+			await serial.destroy()
+			await threaded.destroy()
+		})
+		await Promise.all([threaded.start(threadContext), serial.start(serialContext)])
+		const subsetMultiply = { ...MULTIPLY, count: 1 }
+		const fullMultiply = { ...MULTIPLY, count: 2 }
+		const subsetGate = { ...GATE, count: 20, width: 256 }
+		for (let iter = 0; iter < 200; iter += 1) {
+			threaded.multiply(subsetMultiply)
+			serial.multiply(subsetMultiply)
+			expect(
+				matchesBits(
+					readRegion(threadContext.memory, subsetMultiply.output, MULTIPLY.rows),
+					readRegion(serialContext.memory, subsetMultiply.output, MULTIPLY.rows),
+				),
+			).toBe(true)
+			threaded.gate(subsetGate)
+			serial.gate(subsetGate)
+			expect(
+				matchesBits(
+					readRegion(threadContext.memory, subsetGate.output, subsetGate.count * subsetGate.width),
+					readRegion(serialContext.memory, subsetGate.output, subsetGate.count * subsetGate.width),
+				),
+			).toBe(true)
+			threaded.multiply(fullMultiply)
+			serial.multiply(fullMultiply)
+			expect(
+				matchesBits(
+					readRegion(threadContext.memory, fullMultiply.output, fullMultiply.count * MULTIPLY.rows),
+					readRegion(serialContext.memory, fullMultiply.output, fullMultiply.count * MULTIPLY.rows),
+				),
+			).toBe(true)
+		}
 	})
 })

@@ -567,11 +567,11 @@ export function isForwardResult(value: unknown): value is ForwardResult {
 
 /**
  * Checks whether a value is a verification round's result record: a forward result's `states` and
- * `logits`, and an optional delta `state`, and no other member.
+ * `logits`, an optional delta `state`, and optional `selections`, and no other member.
  *
  * @param value - The value to inspect
- * @returns True if the value is a record of exactly those members, `state` absent or a delta state;
- * false otherwise
+ * @returns True if the value is a record of exactly those members, `state` and `selections` absent
+ * or valid; false otherwise
  *
  * @example
  * ```ts
@@ -585,8 +585,9 @@ export function isRoundResult(value: unknown): value is RoundResult {
 			states: arrayOf(isFloat32Array),
 			logits: arrayOf(isFloat32Array),
 			state: isDeltaState,
+			selections: arrayOf(isSelectResult),
 		},
-		['state'],
+		['state', 'selections'],
 	)(value)
 }
 

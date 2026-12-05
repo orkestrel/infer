@@ -1,6 +1,8 @@
 import type {
 	AdapterOptions,
+	AdvanceResult,
 	Architecture,
+	BatchResult,
 	CacheFormat,
 	CacheState,
 	DeltaState,
@@ -86,9 +88,7 @@ export interface GraphicsWorkerSetup {
  * const result: GraphicsWorkerBatchResult = { logits: [], pages: [], deltas: [] }
  * ```
  */
-export interface GraphicsWorkerBatchResult {
-	/** Holds fresh `[vocabulary]` logits for each readout span, in span order. */
-	readonly logits: ReadonlyArray<Float32Array<ArrayBuffer>>
+export interface GraphicsWorkerBatchResult extends BatchResult {
 	/** Holds packed appended KV row bytes per span (empty when no attention block exists). */
 	readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
 	/** Holds updated delta window and matrix slices per span (`undefined` for non-hybrid spans). */
@@ -107,6 +107,7 @@ export interface GraphicsWorkerBatchResult {
 export type GraphicsWorkerValue =
 	| Float32Array<ArrayBuffer>
 	| SelectResult
+	| AdvanceResult
 	| RoundResult
 	| PrefillResult
 	| CacheState
@@ -160,10 +161,18 @@ export type GraphicsWorkerRequest =
 	  }
 	| {
 			readonly id: number
+			readonly command: 'advance'
+			readonly sequence: readonly SequenceEntry[]
+			readonly past: number
+			readonly count: number
+	  }
+	| {
+			readonly id: number
 			readonly command: 'verify'
 			readonly sequence: readonly SequenceEntry[]
 			readonly past: number
 			readonly count: number
+			readonly selection?: number
 	  }
 	| {
 			readonly id: number
@@ -235,6 +244,8 @@ export type GraphicsWorkerRequest =
 				}>
 				readonly delta?: { readonly id: number; readonly state?: DeltaState }
 				readonly readout: boolean
+				readonly writeback?: boolean
+				readonly selection?: number
 			}>
 	  }
 	| {

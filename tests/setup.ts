@@ -4,6 +4,8 @@ import type {
 	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
+	AdvanceCommand,
+	AdvanceResult,
 	BackboneInterface,
 	BackboneOptions,
 	BackwardInterface,
@@ -67,6 +69,9 @@ import type {
 	SectionFormat,
 	SectionOptions,
 	SectionTarget,
+	SelectCommand,
+	SelectForwardInterface,
+	SelectResult,
 	EncoderInterface,
 	EncoderOptions,
 	ImageGrid,
@@ -5680,6 +5685,131 @@ export function createRoundlessForward(inner: ForwardInterface): ForwardInterfac
 		embed: async (command: EmbedCommand) => inner.embed(command),
 		predict: async (command: PredictCommand) => inner.predict(command),
 		destroy: async () => inner.destroy(),
+	}
+}
+
+/**
+ * Wraps a `KernelForward` with `select`, `advance`, selection-aware `verify`, and selection-aware
+ * `batch`, recording each call's operation, past row, count, and requested selection limit.
+ *
+ * @param inner - The real CPU forward
+ * @returns The selectable, batchable forward wrapper and its call recorder
+ */
+export function createSelectionForward(inner: KernelForward): {
+	readonly forward: BatchForwardInterface & SelectForwardInterface
+	readonly calls: RecorderInterface<
+		readonly [
+			operation: string,
+			past: number | undefined,
+			count: number | undefined,
+			selection: number | undefined,
+		]
+	>
+} {
+	const calls =
+		createRecorder<
+			readonly [
+				operation: string,
+				past: number | undefined,
+				count: number | undefined,
+				selection: number | undefined,
+			]
+		>()
+	return {
+		calls,
+		forward: {
+			embed: (command: EmbedCommand) => inner.embed(command),
+			predict: (command: PredictCommand) => inner.predict(command),
+			prefill: (command: PredictCommand) => inner.prefill(command),
+			restore: (command: RestoreCommand) => inner.restore(command),
+			adapt: (command: AdaptCommand) => inner.adapt(command),
+			section: (command) => inner.section(command),
+			select: async (command: SelectCommand): Promise<SelectResult> => {
+				calls.handler('select', command.past, command.limit, command.limit)
+				const logits = await inner.predict(command)
+				const top = computeTopK(logits, command.limit)
+				return {
+					ids: Uint32Array.from(top),
+					logits: Float32Array.from(top.map((id) => logits[id] ?? 0)),
+				}
+			},
+			advance: async (command: AdvanceCommand): Promise<AdvanceResult> => {
+				calls.handler('advance', command.past, command.count, 1)
+				const seq = Array.from(command.sequence)
+				const ids = new Uint32Array(command.count)
+				const pickedLogits = new Float32Array(command.count)
+				for (let s = 0; s < command.count; s += 1) {
+					const logits = await inner.predict({
+						sequence: seq,
+						past: s === 0 ? command.past : seq.length - 1,
+						check: command.check,
+					})
+					const id = computeTopK(logits, 1)[0] ?? 0
+					ids[s] = id
+					pickedLogits[s] = logits[id] ?? 0
+					seq.push(id)
+				}
+				return { ids, logits: pickedLogits }
+			},
+			verify: async (command: RoundCommand): Promise<RoundResult> => {
+				calls.handler('verify', command.past, command.count, command.selection)
+				const round = await inner.verify(command)
+				if (command.selection === undefined) return round
+				return {
+					states: round.states,
+					logits: round.logits.map(() => new Float32Array(0)),
+					selections: round.logits.map((row) => {
+						const k = Math.min(command.selection ?? 1, row.length)
+						const ids = computeTopK(row, k)
+						return {
+							ids: Uint32Array.from(ids),
+							logits: Float32Array.from(ids.map((id) => row[id] ?? 0)),
+						}
+					}),
+					...(round.state === undefined ? {} : { state: round.state }),
+				}
+			},
+			batch: async (command: BatchCommand): Promise<BatchResult> => {
+				const raw = await inner.batch(command)
+				const cursor = [0]
+				const selections: Array<SelectResult | undefined> = []
+				const logits = command.spans.flatMap((span) => {
+					if (!span.readout || span.entries.length === 0) return []
+					const idx = cursor[0] ?? 0
+					cursor[0] = idx + 1
+					const row = raw.logits[idx] ?? new Float32Array(0)
+					calls.handler('batch', span.past, span.entries.length, span.selection)
+					if (span.selection === undefined) {
+						selections.push(undefined)
+						return [row]
+					}
+					const k = Math.min(span.selection, row.length)
+					const ids = computeTopK(row, k)
+					selections.push({
+						ids: Uint32Array.from(ids),
+						logits: Float32Array.from(ids.map((id) => row[id] ?? 0)),
+					})
+					return [new Float32Array(0)]
+				})
+				return selections.some((entry) => entry !== undefined) ? { logits, selections } : { logits }
+			},
+			destroy: () => inner.destroy(),
+		},
+	}
+}
+
+/** Wraps a `SelectForwardInterface` with a scripted `advance` reply for edge-case generation proofs. */
+export function createMockAdvanceForward(
+	inner: BatchForwardInterface & SelectForwardInterface,
+	ids: Uint32Array<ArrayBuffer>,
+	logits: Float32Array<ArrayBuffer>,
+): BatchForwardInterface & SelectForwardInterface {
+	return {
+		...inner,
+		advance: async (command) => ({
+			ids: ids.subarray(0, command.count),
+			logits: logits.subarray(0, command.count),
+		}),
 	}
 }
 

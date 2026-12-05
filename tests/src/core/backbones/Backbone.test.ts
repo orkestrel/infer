@@ -3,6 +3,7 @@ import type {
 	GenerationResult,
 	ImageEmbedding,
 	InferMetricName,
+	SelectForwardInterface,
 	SequenceEntry,
 } from '@src/core'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
@@ -41,7 +42,9 @@ import {
 	collectDrafterGeneration,
 	collectHeardGeneration,
 	createKeepingSampler,
+	createMockAdvanceForward,
 	createScriptedDrafter,
+	createSelectionForward,
 	buildRotaryHybridBase,
 	buildSequenceImage,
 	createRoundOptions,
@@ -2514,6 +2517,187 @@ describe('Backbone', () => {
 			await expect(requireValue(backbone.section).call(backbone, badPatch)).rejects.toMatchObject({
 				code: 'BINDING',
 			})
+		})
+	})
+
+	describe('unrolled advance and verify selection', () => {
+		it('uses advance() on greedy warm generation without emitting decode prefill metrics and passes selection: 1 to verify()', async () => {
+			const options = await createRoundOptions(BASE, 24)
+			const selectable = createSelectionForward(new KernelForward(options))
+			const baselineOpts = await createRoundOptions(BASE, 24)
+			const baseline = new Backbone(baselineOpts)
+			const metricNames: InferMetricName[] = []
+			const backbone = new Backbone({
+				...options,
+				forward: selectable.forward,
+				on: { metric: (name) => metricNames.push(name) },
+			})
+			onTestFinished(async () => {
+				await baseline.destroy()
+				await backbone.destroy()
+			})
+
+			const prompt = [72, 101, 108]
+			const [expectedTokens, expectedReason] = await collectGeneration(
+				baseline.generate(prompt, { limit: 7, sampler: createSampler({ temperature: 0 }) }),
+			)
+			const [actualTokens, actualReason] = await collectGeneration(
+				backbone.generate(prompt, { limit: 7, sampler: createSampler({ temperature: 0 }) }),
+			)
+			expect(actualReason).toBe(expectedReason)
+			expect(actualTokens).toStrictEqual(expectedTokens)
+			expect(selectable.calls.calls[0]).toStrictEqual(['select', 0, 1, 1])
+			expect(selectable.calls.calls.some(([op, , count]) => op === 'advance' && count === 4)).toBe(
+				true,
+			)
+			expect(metricNames).toContain('first')
+			expect(metricNames.filter((name) => name === 'prefill')).toHaveLength(1)
+			expect(metricNames.filter((name) => name === 'decode')).toHaveLength(6)
+
+			// Verify speculative decoding passes selection: 1 into verify() and matches greedy generation.
+			const beforeVerify = selectable.calls.calls.length
+			const { drafter } = createScriptedDrafter(backbone.digest, 2, actualTokens)
+			const drafted: number[] = []
+			for await (const token of backbone.generate(prompt, { limit: 6, drafter })) {
+				drafted.push(token)
+			}
+			expect(drafted).toStrictEqual(actualTokens.slice(0, 6))
+			expect(
+				selectable.calls.calls
+					.slice(beforeVerify)
+					.some(([op, , , selection]) => op === 'verify' && selection === 1),
+			).toBe(true)
+		})
+
+		it('stops cleanly on early EOS inside an advance() batch and breaks stale tokens on mid-generation adapt()', async () => {
+			const options = await createRoundOptions(BASE, 24)
+			const inner = createSelectionForward(new KernelForward(options))
+			const eosToken = options.tokenizer.ends[0] ?? 2
+			const eosForward = createMockAdvanceForward(
+				inner.forward,
+				Uint32Array.of(10, eosToken, 11, 12),
+				Float32Array.of(1, 2, 3, 4),
+			)
+			const eosBackbone = new Backbone({ ...options, forward: eosForward })
+			onTestFinished(() => eosBackbone.destroy())
+			const [eosTokens, eosReason] = await collectGeneration(
+				eosBackbone.generate([72, 101, 108], {
+					limit: 6,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			// Token 0 comes from warm select(1); then advance() yields 10 followed by eosToken and stops immediately.
+			expect(eosReason).toBe('end')
+			expect(eosTokens.length).toBe(2)
+			expect(eosTokens[1]).toBe(10)
+
+			// Verify mid-generation adapt() mutates epoch inside an advance() batch and re-predicts with the adapter.
+			const adaptOpts = await createRoundOptions(BASE, 24)
+			const adaptSelectable = createSelectionForward(new KernelForward(adaptOpts))
+			const backbone = new Backbone({ ...adaptOpts, forward: adaptSelectable.forward })
+			const refOpts = await createRoundOptions(BASE, 24)
+			const refBackbone = new Backbone(refOpts)
+			onTestFinished(async () => {
+				await backbone.destroy()
+				await refBackbone.destroy()
+			})
+			const adapter = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(
+						backbone.architecture,
+						[
+							[0, 'attn_q'],
+							[1, 'ffn_gate'],
+						],
+						{ base: backbone.digest, seed: 37 },
+					),
+				),
+			)
+			await refBackbone.adapt(adapter)
+			const prompt = [72, 101, 108]
+			const gen = backbone.generate(prompt, {
+				limit: 6,
+				sampler: createSampler({ temperature: 0 }),
+			})
+			const step0 = await gen.next()
+			const step1 = await gen.next()
+			expect(step0.done).toBe(false)
+			expect(step1.done).toBe(false)
+			const firstTwo = [Number(step0.value), Number(step1.value)]
+			await backbone.adapt(adapter)
+			const tailActual: number[] = []
+			for await (const token of gen) {
+				tailActual.push(token)
+			}
+			const [tailExpected] = await collectGeneration(
+				refBackbone.generate([...prompt, ...firstTwo], {
+					limit: 4,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(tailActual).toStrictEqual(tailExpected)
+		})
+
+		it('advances Sampler RNG state identically to select(1) for temperature > 0 topK === 1 and refuses NaN advance logits', async () => {
+			const optsA = await createRoundOptions(BASE, 24)
+			const selA = createSelectionForward(new KernelForward(optsA))
+			const bbAdv = new Backbone({ ...optsA, forward: selA.forward })
+
+			const optsB = await createRoundOptions(BASE, 24)
+			const selB = createSelectionForward(new KernelForward(optsB))
+			const { advance: _drop, ...rest } = selB.forward
+			const stepOnly: SelectForwardInterface = rest
+			const bbStep = new Backbone({
+				...optsB,
+				forward: stepOnly,
+			})
+			onTestFinished(async () => {
+				await bbAdv.destroy()
+				await bbStep.destroy()
+			})
+
+			const samplerAdv = createSampler({ temperature: 0.8, topK: 1, seed: 42 })
+			const samplerStep = createSampler({ temperature: 0.8, topK: 1, seed: 42 })
+			const [toksAdv] = await collectGeneration(
+				bbAdv.generate([72, 101, 108], { limit: 6, sampler: samplerAdv }),
+			)
+			const [toksStep] = await collectGeneration(
+				bbStep.generate([72, 101, 108], { limit: 6, sampler: samplerStep }),
+			)
+			expect(toksAdv).toStrictEqual(toksStep)
+			// Verify downstream RNG streams stay in exact lockstep on a multi-candidate draw.
+			expect(
+				requireValue(samplerAdv.select).call(samplerAdv, {
+					ids: Uint32Array.of(1, 2),
+					logits: Float32Array.of(1.5, 1.5),
+				}),
+			).toBe(
+				requireValue(samplerStep.select).call(samplerStep, {
+					ids: Uint32Array.of(1, 2),
+					logits: Float32Array.of(1.5, 1.5),
+				}),
+			)
+
+			// Refuses NaN logit returned from advance() with ARGUMENT rather than yielding an unchecked token.
+			const nanOpts = await createRoundOptions(BASE, 24)
+			const nanInner = createSelectionForward(new KernelForward(nanOpts))
+			const nanBackbone = new Backbone({
+				...nanOpts,
+				forward: createMockAdvanceForward(
+					nanInner.forward,
+					Uint32Array.of(10, 11, 12, 13),
+					Float32Array.of(1, Number.NaN, 3, 4),
+				),
+			})
+			onTestFinished(() => nanBackbone.destroy())
+			await expect(
+				collectGeneration(
+					nanBackbone.generate([72, 101, 108], {
+						limit: 4,
+						sampler: createSampler({ temperature: 0 }),
+					}),
+				),
+			).rejects.toMatchObject({ code: 'ARGUMENT' })
 		})
 	})
 })

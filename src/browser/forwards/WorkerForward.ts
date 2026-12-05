@@ -1,5 +1,7 @@
 import type {
 	AdaptCommand,
+	AdvanceCommand,
+	AdvanceResult,
 	BatchCommand,
 	BatchForwardInterface,
 	BatchResult,
@@ -77,6 +79,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 	readonly #calls = new Map<number, GraphicsWorkerCall>()
 	readonly #revoke: (() => void) | undefined
 	#batchPages = new WeakMap<ArrayBuffer, { readonly id: number; readonly rows: number }>()
+	readonly #batchPageOrder = new Map<number, ArrayBuffer>()
 	#batchDeltas = new WeakMap<
 		DeltaState,
 		{ readonly id: number; readonly past: number; readonly stamp: Float32Array }
@@ -156,6 +159,20 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		)
 	}
 
+	/** Decodes `command.count` consecutive greedy tokens on the worker's `GraphicsForward` in one readback. */
+	async advance(command: AdvanceCommand): Promise<AdvanceResult> {
+		return this.#send(
+			{
+				command: 'advance',
+				sequence: Array.from(command.sequence),
+				past: command.past,
+				count: command.count,
+			},
+			command.check,
+			(value): value is AdvanceResult => isSelectResult(value),
+		)
+	}
+
 	/** Runs a speculative verification round on the worker's `GraphicsForward`. */
 	async verify(command: RoundCommand): Promise<RoundResult> {
 		return this.#send(
@@ -164,6 +181,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 				sequence: Array.from(command.sequence),
 				past: command.past,
 				count: command.count,
+				...(command.selection === undefined ? {} : { selection: command.selection }),
 			},
 			command.check,
 			isRoundResult,
@@ -292,10 +310,14 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		const spanRows = spans.map((span) => countSequenceRows(span.entries))
 		const transfer: Transferable[] = []
 		const deltaIds: Array<number | undefined> = []
+		const activePageIds = new Set<number>()
 		const wireSpans = spans.map((span) => {
 			const pageBlock = span.pages[0]?.block ?? 1
 			const prefixPages = span.past === 0 ? 0 : Math.ceil(span.past / pageBlock)
 			const wirePages = span.pages.map((page, pageIdx) => {
+				activePageIds.add(page.id)
+				this.#batchPageOrder.delete(page.id)
+				this.#batchPageOrder.set(page.id, page.buffer)
 				if (pageIdx < prefixPages) {
 					const neededRows = Math.min(page.block, span.past - pageIdx * page.block)
 					const synced = this.#batchPages.get(page.buffer)
@@ -328,6 +350,8 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 					positions: Array.from(span.positions),
 					pages: wirePages,
 					readout: span.readout,
+					...(span.writeback === undefined ? {} : { writeback: span.writeback }),
+					...(span.selection === undefined ? {} : { selection: span.selection }),
 				}
 			}
 			const existing = this.#batchDeltas.get(span.delta)
@@ -349,6 +373,8 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 					pages: wirePages,
 					delta: { id: deltaId },
 					readout: span.readout,
+					...(span.writeback === undefined ? {} : { writeback: span.writeback }),
+					...(span.selection === undefined ? {} : { selection: span.selection }),
 				}
 			}
 			const windows = span.delta.windows.map((win) => {
@@ -368,6 +394,8 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 				pages: wirePages,
 				delta: { id: deltaId, state: { past: span.delta.past, windows, matrices } },
 				readout: span.readout,
+				...(span.writeback === undefined ? {} : { writeback: span.writeback }),
+				...(span.selection === undefined ? {} : { selection: span.selection }),
 			}
 		})
 		const reply = await this.#send(
@@ -405,23 +433,42 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 			}
 			const deltaUpdate = reply.deltas[index]
 			const deltaId = deltaIds[index]
-			if (span.delta !== undefined && deltaUpdate !== undefined && deltaId !== undefined) {
-				for (let dIdx = 0; dIdx < deltaUpdate.windows.length; dIdx += 1) {
-					const srcW = deltaUpdate.windows[dIdx]
-					const dstW = span.delta.windows[dIdx]
-					if (srcW !== undefined && dstW !== undefined) dstW.set(srcW)
-					const srcM = deltaUpdate.matrices[dIdx]
-					const dstM = span.delta.matrices[dIdx]
-					if (srcM !== undefined && dstM !== undefined) dstM.set(srcM)
+			if (span.delta !== undefined && deltaId !== undefined) {
+				if (deltaUpdate !== undefined) {
+					for (let dIdx = 0; dIdx < deltaUpdate.windows.length; dIdx += 1) {
+						const srcW = deltaUpdate.windows[dIdx]
+						const dstW = span.delta.windows[dIdx]
+						if (srcW !== undefined && dstW !== undefined) dstW.set(srcW)
+						const srcM = deltaUpdate.matrices[dIdx]
+						const dstM = span.delta.matrices[dIdx]
+						if (srcM !== undefined && dstM !== undefined) dstM.set(srcM)
+					}
+					this.#batchDeltas.set(span.delta, {
+						id: deltaId,
+						past: endPos,
+						stamp: computeDeltaStamp(span.delta),
+					})
+				} else if (span.writeback === false) {
+					this.#batchDeltas.set(span.delta, {
+						id: deltaId,
+						past: endPos,
+						stamp: computeDeltaStamp(span.delta),
+					})
 				}
-				this.#batchDeltas.set(span.delta, {
-					id: deltaId,
-					past: endPos,
-					stamp: computeDeltaStamp(span.delta),
-				})
 			}
 		}
-		return { logits: reply.logits }
+		if (this.#batchPageOrder.size > 1024) {
+			for (const [pageId, buffer] of this.#batchPageOrder) {
+				if (this.#batchPageOrder.size <= 512) break
+				if (!activePageIds.has(pageId)) {
+					this.#batchPageOrder.delete(pageId)
+					this.#batchPages.delete(buffer)
+				}
+			}
+		}
+		return reply.selections === undefined
+			? { logits: reply.logits }
+			: { logits: reply.logits, selections: reply.selections }
 	}
 
 	/** Destroys the worker's `GraphicsForward` and terminates the dedicated Module Worker. */
@@ -525,6 +572,7 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 	// Clears batch KV/delta sync maps after adapter or section changes.
 	#resetBatchTracking(): void {
 		this.#batchPages = new WeakMap()
+		this.#batchPageOrder.clear()
 		this.#batchDeltas = new WeakMap()
 	}
 
@@ -534,6 +582,13 @@ export class WorkerForward implements SelectForwardInterface, BatchForwardInterf
 		if (!isArray(value.logits) || !isArray(value.pages) || !isArray(value.deltas)) return false
 		if (!value.logits.every(isUnsharedFloat32Array)) return false
 		if (!value.pages.every((entry) => isUint8Array(entry) && entry.buffer instanceof ArrayBuffer)) {
+			return false
+		}
+		if (
+			value.selections !== undefined &&
+			(!isArray(value.selections) ||
+				!value.selections.every((entry) => entry === undefined || isSelectResult(entry)))
+		) {
 			return false
 		}
 		return value.deltas.every(

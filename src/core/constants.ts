@@ -216,6 +216,26 @@ export const PASS_GEMM_TILE = 32
 export const PASS_SELECT_LIMIT = 64
 
 /**
+ * Holds the default greedy token count decoded per WebGPU `advance` submission.
+ *
+ * @example
+ * ```ts
+ * ADVANCE_COUNT // 4
+ * ```
+ */
+export const ADVANCE_COUNT = 4
+
+/**
+ * Holds the maximum greedy token count accepted by a single WebGPU `advance` command.
+ *
+ * @example
+ * ```ts
+ * PASS_ADVANCE_LIMIT // 8
+ * ```
+ */
+export const PASS_ADVANCE_LIMIT = 8
+
+/**
  * Holds the cooperative main-thread slice budget in milliseconds (`16 ms`, one 60 Hz frame) before
  * yielding through `yieldFrame`.
  *
@@ -2420,6 +2440,17 @@ export const EXPERT_LOCALS = Object.freeze({
 export const THREAD_TIMEOUT = 60_000
 
 /**
+ * Holds the bounded busy-spin window, in milliseconds, that `KERNEL_PROGRAM` workers and
+ * `ThreadExecutor` spin before parking on `Atomics.wait`.
+ *
+ * @example
+ * ```ts
+ * THREAD_SPIN_MS // 0.25
+ * ```
+ */
+export const THREAD_SPIN_MS = 0.25
+
+/**
  * Holds the most UTF-16 code units a thread fault keeps of each text: the reason a worker gives for
  * failing to start, and the name and the message of the error a worker raises after it started.
  *
@@ -2494,14 +2525,16 @@ export const THREAD_FAULT_RECORDER: string = `(status, control, index, failure) 
  * appends one bootstrap line that hands the first message, a `ThreadContext`, to `serveThread`. The
  * program imports nothing: it instantiates the kernel module over the shared memory, counts itself
  * into the control's `ready` slot, reports ready, and serves commands until `stop`, calling the
- * export the opcode's `THREAD_OPCODES` name names over the share bounds its slots name. It reads the
- * generation before it reports ready, so a command sent the moment every worker is ready is never
- * missed. It waits again while the generation still holds the one it last served, so a wake that
- * leaves the generation unchanged runs no share and counts nothing done: the calling thread raises
- * the generation before it notifies, so a worker that sees the raise serves the command and can
- * block again before that notify arrives and wakes it. A share that throws, such as a WebAssembly trap, ends the program with that error: the
- * worker counts itself neither done nor out of `ready`, and its host records the failure with the
- * error's name and message and refuses the waiting thread.
+ * export the opcode's `THREAD_OPCODES` name names over the share bounds its slots name. On a control
+ * buffer holding `activeSlot`, `sleepersSlot`, and per-worker wake slots (`sleepersSlot + 1 + index`),
+ * each active worker waits on its own wake slot and may spin up to `THREAD_SPIN_MS` ms before
+ * sleeping with its Dekker bit published in `sleepersSlot`, so inactive trailing workers are never
+ * woken on active-subset dispatches and active commands avoid OS futex wakes while busy. It reads its
+ * initial wait counter before reporting ready, so a command sent the moment every worker is ready is
+ * never missed. It waits again while its wait slot still holds the counter it last served, so a spurious
+ * wake runs no share and counts nothing done. A share that throws, such as a WebAssembly trap, ends the
+ * program with that error: the worker counts itself neither done nor out of `ready`, and its host records
+ * the failure with the error's name and message and refuses the waiting thread.
  *
  * @example
  * ```ts
@@ -2519,14 +2552,47 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 		post({ error: String(error) })
 		return
 	}
-	let seen = Atomics.load(control, ${CONTROL_SLOTS.generation})
+	const activeSlot = ${CONTROL_SLOTS.bounds} + setup.size + 1
+	const sleepersSlot = activeSlot + 1
+	const wakeSlot = sleepersSlot + 1 + setup.index
+	const hasFast = control.length >= sleepersSlot + 1 + setup.size
+	const waitSlot = hasFast ? wakeSlot : ${CONTROL_SLOTS.generation}
+	const hasBit = hasFast && setup.index < 31
+	const myBit = hasBit ? (1 << setup.index) : 0
+	if (hasFast) Atomics.or(control, sleepersSlot, 1 << 31)
+	let busy = false
+	let seen = Atomics.load(control, waitSlot)
 	Atomics.add(control, ${CONTROL_SLOTS.ready}, 1)
 	post({ ready: true })
 	for (;;) {
-		while (Atomics.load(control, ${CONTROL_SLOTS.generation}) === seen) Atomics.wait(control, ${CONTROL_SLOTS.generation}, seen)
-		seen = Atomics.load(control, ${CONTROL_SLOTS.generation})
+		while (Atomics.load(control, waitSlot) === seen) {
+			if (hasFast && busy) {
+				const spinStart = performance.now()
+				for (let spins = 0; ; spins += 1) {
+					if (Atomics.load(control, waitSlot) !== seen) break
+					if ((spins & 255) === 255 && performance.now() - spinStart >= ${THREAD_SPIN_MS}) {
+						busy = false
+						break
+					}
+				}
+			}
+			if (Atomics.load(control, waitSlot) !== seen) break
+			if (hasBit) {
+				Atomics.or(control, sleepersSlot, myBit)
+				if (Atomics.load(control, waitSlot) !== seen) {
+					Atomics.and(control, sleepersSlot, ~myBit)
+					break
+				}
+				Atomics.wait(control, waitSlot, seen)
+				Atomics.and(control, sleepersSlot, ~myBit)
+			} else {
+				Atomics.wait(control, waitSlot, seen)
+			}
+		}
+		seen = Atomics.load(control, waitSlot)
 		const opcode = Atomics.load(control, ${CONTROL_SLOTS.opcode})
 		if (opcode === ${THREAD_OPCODES.stop}) break
+		const active = hasFast ? (Atomics.load(control, activeSlot) || setup.size) : setup.size
 		const start = Atomics.load(control, ${CONTROL_SLOTS.bounds} + setup.index)
 		const end = Atomics.load(control, ${CONTROL_SLOTS.bounds} + setup.index + 1)
 		if (end > start) {
@@ -2535,7 +2601,8 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 			for (let slot = 0; slot < arity; slot += 1) values.push(Atomics.load(control, ${CONTROL_SLOTS.arguments} + slot))
 			kernel[exports[opcode]](...values, start, end)
 		}
-		if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === setup.size) Atomics.notify(control, ${CONTROL_SLOTS.done})
+		busy = hasFast && end > start && (active < setup.size || setup.size <= 4)
+		if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === active) Atomics.notify(control, ${CONTROL_SLOTS.done})
 	}
 	Atomics.sub(control, ${CONTROL_SLOTS.ready}, 1)
 	post({ stopped: true })

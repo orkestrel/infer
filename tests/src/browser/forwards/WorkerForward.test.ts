@@ -369,4 +369,199 @@ describe('WorkerForward', { timeout: 120_000 }, () => {
 			expect(concurrent.map(([tokens]) => tokens.length)).toStrictEqual([3, 3])
 		},
 	)
+
+	it(
+		'forwards writeback: false on hybrid WorkerForward.batch steps and matches KernelForward generation',
+		{ timeout: 120_000 },
+		async () => {
+			const base = buildTinyHybridBase(13, 264, [], 'F32')
+			const workerOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			await workerOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const workerScheduler = new BatchScheduler({
+				forward: workerForward,
+				tokenizer: workerOpts.tokenizer,
+				architecture: workerOpts.context.architecture,
+				digest: workerOpts.digest,
+				limit: TINY_HYBRID_LIMIT,
+				slots: 2,
+				block: 4,
+				chunk: 16,
+				prefixes: 2,
+			})
+			const refOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			const refBackbone = new Backbone(refOpts)
+			onTestFinished(async () => {
+				await workerScheduler.destroy()
+				await refBackbone.destroy()
+			})
+
+			const prompts = [
+				[1, 2, 3],
+				[4, 5, 6],
+			]
+			const samplerOpts = { limit: 4, sampler: createSampler({ temperature: 0 }) }
+			const batched = await Promise.all(
+				prompts.map((prompt) => collectGeneration(workerScheduler.generate(prompt, samplerOpts))),
+			)
+			const reference = await Promise.all(
+				prompts.map((prompt) => collectGeneration(refBackbone.generate(prompt, samplerOpts))),
+			)
+			expect(batched).toStrictEqual(reference)
+		},
+	)
+
+	it(
+		'promotes re-uploaded KV pages to MRU in both WorkerForward and GraphicsWorker past 1024-page LRU eviction',
+		{ timeout: 120_000 },
+		async () => {
+			const limit = 32
+			const block = 4
+			const format: CacheFormat = 'F32'
+			const base = buildTinyBase()
+			const workerOpts = await createBackboneOptions(base, limit)
+			const refOpts = await createBackboneOptions(base, limit)
+			await workerOpts.executor.destroy()
+			await refOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const refForward = await createGraphicsForward(refOpts)
+			onTestFinished(async () => {
+				await workerForward.destroy()
+				await refForward.destroy()
+			})
+
+			const arch = workerOpts.context.architecture
+			const stride = arch.groups * arch.head * 4
+			const pageBytes = 2 * arch.layers * block * stride
+			const zeroPos: never[] = []
+			const page1: {
+				readonly id: number
+				readonly format: CacheFormat
+				readonly block: number
+				readonly stride: number
+				readonly buffer: ArrayBuffer
+			} = {
+				id: 1,
+				format,
+				block,
+				stride,
+				buffer: new ArrayBuffer(pageBytes),
+			}
+			const refPage1 = {
+				id: 1,
+				format,
+				block,
+				stride,
+				buffer: new ArrayBuffer(pageBytes),
+			}
+
+			// Step 1: Register 1000 cached KV pages with page1 at position 0 (LRU head) and synced.rows === 1.
+			await workerForward.batch({
+				spans: [
+					{
+						entries: [7],
+						past: 0,
+						positions: zeroPos,
+						pages: [
+							page1,
+							...Array.from({ length: 249 }, (_, i) => ({
+								id: 2 + i,
+								format,
+								block,
+								stride,
+								buffer: new ArrayBuffer(pageBytes),
+							})),
+						],
+						readout: false,
+					},
+					...Array.from({ length: 3 }, (_, group) => ({
+						entries: [1],
+						past: 0,
+						positions: zeroPos,
+						pages: Array.from({ length: 250 }, (__, i) => ({
+							id: 251 + group * 250 + i,
+							format,
+							block,
+							stride,
+							buffer: new ArrayBuffer(pageBytes),
+						})),
+						readout: false,
+					})),
+				],
+				check: () => undefined,
+			})
+
+			// Step 2: Populate rows 0..1 on refPage1 and mirror into page1.buffer so host has 2 valid rows while synced.rows remains 1.
+			await refForward.batch({
+				spans: [
+					{ entries: [7, 8], past: 0, positions: zeroPos, pages: [refPage1], readout: false },
+				],
+				check: () => undefined,
+			})
+			new Uint8Array(page1.buffer).set(new Uint8Array(refPage1.buffer))
+
+			// Step 3: Trigger re-upload of page1 (past: 2 needs 2 > synced.rows 1) so page1 must move to MRU in BOTH caches.
+			await workerForward.batch({
+				spans: [
+					{
+						entries: [9],
+						past: 2,
+						positions: zeroPos,
+						pages: [page1, { id: 1001, format, block, stride, buffer: new ArrayBuffer(pageBytes) }],
+						readout: false,
+					},
+				],
+				check: () => undefined,
+			})
+
+			// Step 4: Add 30 new pages (total 1031 > 1024), excluding page1 so asymmetric LRU would evict page1.
+			await workerForward.batch({
+				spans: [
+					{
+						entries: [1],
+						past: 0,
+						positions: zeroPos,
+						pages: Array.from({ length: 30 }, (_, i) => ({
+							id: 1002 + i,
+							format,
+							block,
+							stride,
+							buffer: new ArrayBuffer(pageBytes),
+						})),
+						readout: false,
+					},
+				],
+				check: () => undefined,
+			})
+
+			// Step 5: Read page1 with neededRows === 2 (<= synced.rows 3 -> NO upload from WorkerForward) and verify exact parity.
+			const workerOut = await workerForward.batch({
+				spans: [
+					{
+						entries: [11],
+						past: 2,
+						positions: zeroPos,
+						pages: [page1],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			})
+			const refOut = await refForward.batch({
+				spans: [
+					{
+						entries: [11],
+						past: 2,
+						positions: zeroPos,
+						pages: [refPage1],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			})
+			expect(matchesBits(requireValue(workerOut.logits[0]), requireValue(refOut.logits[0]))).toBe(
+				true,
+			)
+		},
+	)
 })

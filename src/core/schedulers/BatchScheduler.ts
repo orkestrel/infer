@@ -22,6 +22,7 @@ import type {
 	SamplerInterface,
 	ScoreInput,
 	ScoreResult,
+	SelectResult,
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
@@ -59,7 +60,7 @@ import {
 	quoteFaultText,
 	renderNumber,
 } from '../helpers.js'
-import { isCacheFormat } from '../validators.js'
+import { isCacheFormat, isSelectForward } from '../validators.js'
 import { Sampler } from '../samplers/Sampler.js'
 
 /**
@@ -931,10 +932,19 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			this.#notifyDrained()
 			return 0
 		}
+		const selectCapable = isSelectForward(this.#forward)
 		const spans: BatchSpan[] = packed.map((item) => {
 			const pages = this.#preparePages(item.active.pages, item.past, item.rows)
 			const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
 			const writeback = !this.#hybrid || (this.#prefixCap > 0 && item.past < item.active.promptRows)
+			const selection =
+				selectCapable && item.readout && item.active.mode === 'generate'
+					? item.active.sampler === undefined
+						? 1
+						: item.active.sampler instanceof Sampler
+							? item.active.sampler.limit
+							: undefined
+					: undefined
 			return {
 				entries: item.entries,
 				past: item.past,
@@ -943,6 +953,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				...(delta === undefined ? {} : { delta }),
 				readout: item.readout,
 				...(writeback ? {} : { writeback: false }),
+				...(selection === undefined ? {} : { selection }),
 			}
 		})
 		this.#inBatch = true
@@ -968,11 +979,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			throw outcome.error
 		}
 		const logitsList = outcome.value.logits
+		const selectionsList = outcome.value.selections
 		let readoutCursor = 0
 		for (let index = 0; index < packed.length; index += 1) {
 			const item = packed[index]
 			if (item === undefined) continue
 			const logits = item.readout ? logitsList[readoutCursor] : undefined
+			const selection = item.readout ? selectionsList?.[readoutCursor] : undefined
 			if (item.readout) readoutCursor += 1
 			if (this.#aborted.has(item.active.id) || this.#destroyed) {
 				this.#releaseSlot(item.active.slot)
@@ -999,7 +1012,10 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				this.#releaseSlot(item.active.slot)
 				continue
 			}
-			const drawn = this.#drawSafe(logits, item.active.history, item.active.sampler)
+			const drawn =
+				selection !== undefined
+					? this.#selectSafe(selection, item.active.sampler)
+					: this.#drawSafe(logits, item.active.history, item.active.sampler)
 			if (!drawn.ok) {
 				item.active.cleanup()
 				this.#rejectPending(item.active, drawn.error)
@@ -1511,6 +1527,28 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			windows: source?.windows ?? [],
 			matrices: source?.matrices ?? [],
 		})
+	}
+
+	// Draws one token id safely from GPU-selected top-k candidates or validates vocabulary bounds.
+	#selectSafe(
+		selection: SelectResult,
+		sampler: SamplerInterface | undefined,
+	):
+		| { readonly ok: true; readonly token: number }
+		| { readonly ok: false; readonly error: unknown } {
+		try {
+			const { vocabulary } = this.#architecture
+			const token = sampler instanceof Sampler ? sampler.select(selection) : (selection.ids[0] ?? 0)
+			if (matchesOutOfVocabulary(token, vocabulary)) {
+				throw new InferError(
+					`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
+					{ code: 'ARGUMENT', context: { token } },
+				)
+			}
+			return { ok: true, token }
+		} catch (error) {
+			return { ok: false, error }
+		}
 	}
 
 	// Draws one token id safely from logits using the request's sampler or greedy argmax.

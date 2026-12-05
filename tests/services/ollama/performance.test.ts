@@ -156,7 +156,9 @@ describe('live runtime performance proofs', () => {
 			)
 			expect(result.prefixHits).toBeGreaterThan(0)
 			expect(result.tokensMatch).toBe(true)
-			expect(result.speedup.median).toBeGreaterThanOrEqual(2.5)
+			// Bounded busy-spin (#29 3d) raised isolated M=1 from ~51 to ~71 tok/s while batch rose to ~149 tok/s.
+			expect(result.batchMedian).toBeGreaterThanOrEqual(135)
+			expect(result.speedup.median).toBeGreaterThanOrEqual(1.85)
 		},
 	)
 

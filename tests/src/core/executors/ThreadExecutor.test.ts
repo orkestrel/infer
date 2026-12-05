@@ -9,6 +9,7 @@ import {
 	Kernel,
 	KERNEL_PROGRAM,
 	SerialExecutor,
+	THREAD_OPCODES,
 	ThreadExecutor,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
@@ -59,7 +60,7 @@ describe('ThreadExecutor', () => {
 			calls.map(([, started]) => Reflect.get(started, 'module') === context.module),
 		).toStrictEqual([true])
 		expect(calls.map(([, started]) => started.control.byteLength)).toStrictEqual([
-			(CONTROL_SLOTS.bounds + 3 + 1) * 4,
+			(CONTROL_SLOTS.bounds + 2 * 3 + 3) * 4,
 		])
 		await executor.destroy()
 		expect(fixture.destroys.count).toBe(1)
@@ -237,5 +238,44 @@ describe('ThreadExecutor', () => {
 		await expect(executor.start(createContext({ shared: true }))).rejects.toMatchObject({
 			code: 'DESTROYED',
 		})
+	})
+
+	it('publishes active worker count and settles on active completions before waking all workers on destroy', async () => {
+		const recorded: {
+			control?: Int32Array
+			activeSlots: number[]
+			waits: number[]
+			generations: number[]
+		} = {
+			activeSlots: [],
+			waits: [],
+			generations: [],
+		}
+		const executor = new ThreadExecutor({
+			size: 4,
+			start: async (_program, setup) => {
+				const control = new Int32Array(setup.control)
+				recorded.control = control
+				Atomics.store(control, CONTROL_SLOTS.ready, 4)
+			},
+			wait: (control, index) => {
+				const active = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+				recorded.activeSlots.push(active)
+				recorded.waits.push(index)
+				recorded.generations.push(Atomics.load(control, CONTROL_SLOTS.generation))
+				Atomics.store(control, CONTROL_SLOTS.done, active)
+			},
+			destroy: async () => undefined,
+		})
+		await executor.start(createContext({ shared: true }))
+		executor.multiply({ ...MULTIPLY, count: 1 })
+		executor.multiply(MULTIPLY)
+		const control = requireValue(recorded.control, 'the executor control slots')
+		expect(recorded.activeSlots).toStrictEqual([2, 4])
+		expect(recorded.waits).toStrictEqual([CONTROL_SLOTS.done, CONTROL_SLOTS.done])
+		expect(recorded.generations).toStrictEqual([1, 2])
+		await executor.destroy()
+		expect(Atomics.load(control, CONTROL_SLOTS.opcode)).toBe(THREAD_OPCODES.stop)
+		expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(3)
 	})
 })

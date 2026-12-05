@@ -24,6 +24,7 @@ import type {
 	VisionContext,
 	GGUFValue,
 	GraphicsBackwardOptions,
+	GraphicsDrafterInput,
 	GraphicsForwardOptions,
 	HeadInput,
 	HeadInterface,
@@ -116,6 +117,7 @@ import { GraphicsBackward } from './backwards/GraphicsBackward.js'
 import { KernelBackward } from './backwards/KernelBackward.js'
 import { ChatTemplate } from './chats/ChatTemplate.js'
 import { Drafter } from './drafters/Drafter.js'
+import { GraphicsDrafter } from './drafters/GraphicsDrafter.js'
 import { Encoder } from './encoders/Encoder.js'
 import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
@@ -1239,4 +1241,80 @@ export async function createGraphicsBackward(
 		() => new GraphicsBackward(device, owned ? options : { ...options, device }),
 		signal,
 	)
+}
+
+/**
+ * Creates a WebGPU speculative drafter by reading a draft file into a memory of its own, bound to
+ * the backbone it proposes for, borrowing `input.device` when supplied or acquiring a WebGPU
+ * device, and uploading its repacked weights.
+ *
+ * @remarks
+ * Rejects with `ARGUMENT` for a `count` that is no positive integer or a layout exceeding
+ * `KERNEL_PAGES` pages, `ABORT` when `signal` aborts, `HOST` when neither `input.device` nor
+ * `globalThis.navigator?.gpu` is present, `DEVICE` when no adapter/device satisfies the limits or
+ * GPU weight upload fails, `FORMAT` for an invalid draft file, and `BINDING` when the draft shape
+ * does not fit `input.backbone`. Destroys an owned device on any startup error, and leaves a
+ * caller-supplied `input.device` alive.
+ *
+ * @param source - The draft file's bytes
+ * @param input - The backbone, proposal count, optional abort signal, and optional WebGPU device
+ * configuration. Default `count`: `DRAFTER_COUNT`
+ * @returns The WebGPU drafter
+ *
+ * @example
+ * ```ts
+ * const drafter = await createGraphicsDrafter(new MemorySource(bytes), { backbone, count: 2 })
+ * const tokens = await Array.fromAsync(backbone.generate(prompt, { drafter, limit: 8 }))
+ * ```
+ */
+export async function createGraphicsDrafter(
+	source: ByteSourceInterface,
+	input: GraphicsDrafterInput,
+): Promise<DrafterInterface> {
+	const { backbone, signal } = input
+	const count = input.count ?? DRAFTER_COUNT
+	const { strict, limit } = backbone
+	checkCount(count, 'A drafter', 'count')
+	checkSignal(signal, 'The drafter load')
+	const [device, owned] = await resolveGraphicsDevice(input, 'The graphics drafter', signal)
+	try {
+		const [bytes, digest, header] = await readGGUFFile(source, 'The drafter load', signal)
+		const architecture = readDrafterArchitecture(header.metadata)
+		checkDrafterBinding(architecture, backbone.architecture)
+		const most = KERNEL_PAGES * MEMORY_PAGE
+		const regions = 4 * computeMemoryLength(architecture, limit)
+		const weights =
+			regions > most ? undefined : computeDrafterLayout(architecture, limit, header.tensors)
+		const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
+		if (weights === undefined || pages > KERNEL_PAGES) {
+			throw new InferError(
+				`The draft file at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
+				{ code: 'ARGUMENT', context: { limit, pages } },
+			)
+		}
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		writeDrafterWeights(memory, bytes, header, weights)
+		const context: ExecutorContext = { memory, strict, architecture, limit }
+		return await verifyGraphicsStartup(
+			device,
+			owned,
+			'The graphics drafter',
+			() =>
+				new GraphicsDrafter(device, {
+					context,
+					weights,
+					digest,
+					base: backbone.digest,
+					count,
+					...(owned ? {} : { device }),
+					...(input.request === undefined ? {} : { request: input.request }),
+					...(input.limits === undefined ? {} : { limits: input.limits }),
+					...(input.features === undefined ? {} : { features: input.features }),
+				}),
+			signal,
+		)
+	} catch (error) {
+		if (owned) device.destroy()
+		throw error
+	}
 }

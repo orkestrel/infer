@@ -27,6 +27,7 @@ import {
 	MEMORY_ALIGNMENT,
 	QUANTIZE_PARALLEL_THRESHOLD,
 	THREAD_OPCODES,
+	THREAD_SPIN_MS,
 	THREAD_TIMEOUT,
 } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -108,7 +109,7 @@ export class ThreadExecutor implements ExecutorInterface {
 		checkCount(host.size, 'A thread host', 'size')
 		this.#host = host
 		this.#control = new Int32Array(
-			new SharedArrayBuffer((CONTROL_SLOTS.bounds + host.size + 1) * 4),
+			new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2 * host.size + 3) * 4),
 		)
 	}
 
@@ -170,7 +171,9 @@ export class ThreadExecutor implements ExecutorInterface {
 			const workers =
 				command.count === 1 && this.#host.size >= 4
 					? Math.ceil(this.#host.size / 2)
-					: this.#host.size
+					: command.count <= 8 && this.#host.size >= 12
+						? this.#host.size - 3
+						: this.#host.size
 			this.#dispatch(
 				THREAD_OPCODES[renderMultiplyExport(command.format)],
 				buildMultiplyArguments(kernel.context, command),
@@ -406,13 +409,13 @@ export class ThreadExecutor implements ExecutorInterface {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		this.#kernel = undefined
-		this.#send(THREAD_OPCODES.stop)
+		this.#send(THREAD_OPCODES.stop, this.#host.size)
 		await this.#host.destroy()
 	}
 
-	// Writes a command's arguments and every worker's share bounds, wakes the workers, and blocks
-	// until each share is done. When `workers < size` (for example M=1 decode capped to physical
-	// cores), trailing workers receive empty shares and touch no weight cache lines.
+	// Writes a command's arguments, share bounds, and active worker count, advances per-worker wake
+	// slots for `[0, active)` so inactive trailing workers stay asleep, and blocks until each active
+	// share is done.
 	#dispatch(
 		opcode: number,
 		values: readonly number[],
@@ -438,32 +441,60 @@ export class ThreadExecutor implements ExecutorInterface {
 			const bound = index <= active ? computeShare(total, index, active, band) : total
 			Atomics.store(control, CONTROL_SLOTS.bounds + index, bound)
 		}
+		Atomics.store(control, CONTROL_SLOTS.bounds + size + 1, active)
 		Atomics.store(control, CONTROL_SLOTS.done, 0)
-		this.#send(opcode)
-		this.#settle(size)
+		this.#send(opcode, active)
+		this.#settle(active)
 	}
 
-	// Raises the generation after writing the opcode, so a worker that wakes reads the whole command.
-	#send(opcode: number): void {
-		Atomics.store(this.#control, CONTROL_SLOTS.opcode, opcode)
-		Atomics.add(this.#control, CONTROL_SLOTS.generation, 1)
-		Atomics.notify(this.#control, CONTROL_SLOTS.generation)
-	}
-
-	// Blocks through the host's wait until every worker has counted itself done. A worker whose share
-	// throws never counts itself, so the host's wait refuses the call instead.
-	#settle(size: number): void {
+	// Raises the generation after writing the opcode, increments per-worker wake slots for `[0, target)`,
+	// and notifies each targeted sleeper (falling back to global `generation` notify for legacy workers
+	// whose `sleepersSlot` fast-path marker bit is unset).
+	#send(opcode: number, active: number = this.#host.size): void {
 		const control = this.#control
+		const size = this.#host.size
+		const target = opcode === THREAD_OPCODES.stop ? size : active
+		const sleepersSlot = CONTROL_SLOTS.bounds + size + 2
+		const wakeBase = sleepersSlot + 1
+		Atomics.store(control, CONTROL_SLOTS.opcode, opcode)
+		Atomics.add(control, CONTROL_SLOTS.generation, 1)
+		for (let index = 0; index < target; index += 1) {
+			Atomics.add(control, wakeBase + index, 1)
+		}
+		const sleepers = Atomics.load(control, sleepersSlot)
+		if ((sleepers & (1 << 31)) === 0) {
+			Atomics.notify(control, CONTROL_SLOTS.generation)
+			return
+		}
+		for (let index = 0; index < target; index += 1) {
+			if (opcode === THREAD_OPCODES.stop || index >= 31 || (sleepers & (1 << index)) !== 0) {
+				Atomics.notify(control, wakeBase + index, 1)
+			}
+		}
+	}
+
+	// Blocks through the host's wait until every active worker has counted itself done. A worker
+	// whose share throws never counts itself, so the host's wait refuses the call instead.
+	#settle(active: number): void {
+		const control = this.#control
+		if (active < this.#host.size || this.#host.size <= 4) {
+			if (Atomics.load(control, CONTROL_SLOTS.done) >= active) return
+			const spinStart = performance.now()
+			for (let spins = 0; ; spins += 1) {
+				if (Atomics.load(control, CONTROL_SLOTS.done) >= active) return
+				if ((spins & 255) === 255 && performance.now() - spinStart >= THREAD_SPIN_MS) break
+			}
+		}
 		// No timer fires while this thread blocks, so the bound reads the clock between waits.
 		const deadline = performance.now() + THREAD_TIMEOUT
 		for (;;) {
 			const done = Atomics.load(control, CONTROL_SLOTS.done)
-			if (done >= size) break
+			if (done >= active) break
 			const remaining = deadline - performance.now()
 			if (remaining <= 0) {
 				throw new InferError(
-					`${done} of ${size} worker threads finished their share within ${THREAD_TIMEOUT} ms.`,
-					{ code: 'THREAD', context: { done, size } },
+					`${done} of ${active} worker threads finished their share within ${THREAD_TIMEOUT} ms.`,
+					{ code: 'THREAD', context: { done, size: active } },
 				)
 			}
 			this.#host.wait(control, CONTROL_SLOTS.done, done, remaining)

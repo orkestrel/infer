@@ -29,6 +29,8 @@ import {
 	createAdapter,
 	createBatchScheduler,
 	createKernelForward,
+	createSampler,
+	KernelForward,
 	decodeDeltaSnapshot,
 	DELTA_SNAPSHOT_MAX,
 	encodeDeltaSnapshot,
@@ -60,6 +62,7 @@ import {
 	collectGeneration,
 	createBackboneOptions,
 	createBatchSchedulerFixture,
+	createSelectionForward,
 	findArgmax,
 	matchesBits,
 	runPlantedSharedDeltaControl,
@@ -308,7 +311,7 @@ describe('BatchScheduler', () => {
 	})
 
 	it.for(BASES)(
-		'shares full prefix pages (exactPageHit), isolates partial tail appends via COW (partialPageCow), and evicts LRU entries on %s',
+		'shares full prefix pages (exactPageHit), isolates partial tail appends using COW (partialPageCow), and evicts LRU entries on %s',
 		async ([name, base, limit]) => {
 			const fx = await createBatchSchedulerFixture(base, {
 				limit,
@@ -867,5 +870,61 @@ describe('BatchScheduler matrix', () => {
 		expect(
 			scanMatrixUnlisted(matrix, 'cache', [...BATCH_SCHEDULER_MATRIX_CACHES, 'packed']).length,
 		).toBeGreaterThan(0)
+	})
+
+	it('requests device-side selection in BatchSpan when forward implements select and matches full-logit sampling bit-for-bit', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 24)
+		const refOpts = await createBackboneOptions(buildTinyBase(), 24)
+		const selectable = createSelectionForward(new KernelForward(options))
+		const refForward = createKernelForward(refOpts)
+		const refScheduler = createBatchScheduler({
+			forward: refForward,
+			tokenizer: refOpts.tokenizer,
+			architecture: refOpts.context.architecture,
+			digest: refOpts.digest,
+			slots: 4,
+			limit: 24,
+			block: 4,
+			chunk: 16,
+		})
+		const selScheduler = createBatchScheduler({
+			forward: selectable.forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 4,
+			limit: 24,
+			block: 4,
+			chunk: 16,
+		})
+		onTestFinished(async () => {
+			await refScheduler.destroy()
+			await selScheduler.destroy()
+		})
+
+		const [[refGreedy], [refTopK], [selGreedy], [selTopK]] = await Promise.all([
+			collectGeneration(refScheduler.generate([1, 2, 3], { limit: 4 })),
+			collectGeneration(
+				refScheduler.generate([4, 5, 6], {
+					limit: 4,
+					sampler: createSampler({ temperature: 0.8, topK: 4, topP: 0.9, seed: 7 }),
+				}),
+			),
+			collectGeneration(selScheduler.generate([1, 2, 3], { limit: 4 })),
+			collectGeneration(
+				selScheduler.generate([4, 5, 6], {
+					limit: 4,
+					sampler: createSampler({ temperature: 0.8, topK: 4, topP: 0.9, seed: 7 }),
+				}),
+			),
+		])
+		expect(selGreedy).toStrictEqual(refGreedy)
+		expect(selTopK).toStrictEqual(refTopK)
+		expect(
+			selectable.calls.calls.some(([op, , , selection]) => op === 'batch' && selection === 1),
+		).toBe(true)
+		expect(
+			selectable.calls.calls.some(([op, , , selection]) => op === 'batch' && selection === 4),
+		).toBe(true)
 	})
 })

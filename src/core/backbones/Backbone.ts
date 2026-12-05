@@ -2,6 +2,7 @@ import type { EmitterInterface } from '@orkestrel/emitter'
 import type {
 	AdapterInterface,
 	AdaptOptions,
+	AdvanceResult,
 	Architecture,
 	BackboneEventMap,
 	BackboneInterface,
@@ -22,6 +23,7 @@ import type {
 	PrefillResult,
 	PrefixInput,
 	RoundLayout,
+	RoundResult,
 	SamplerInterface,
 	ScoreInput,
 	ScoreResult,
@@ -33,7 +35,7 @@ import type {
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
-import { ROUND_ROWS } from '../constants.js'
+import { ADVANCE_COUNT, ROUND_ROWS } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
 	checkAdapterBinding,
@@ -162,6 +164,7 @@ export class Backbone implements BackboneInterface {
 	#parked: ReadonlyMap<string, CacheSlot> = new Map()
 	#adapter: AdapterInterface | undefined
 	#patch: SectionInterface | undefined
+	#epoch = 0
 	#destroyed = false
 
 	/**
@@ -579,6 +582,46 @@ export class Backbone implements BackboneInterface {
 					: sampler instanceof Sampler
 						? sampler.limit
 						: undefined
+			const advanceCount =
+				pickLimit === 1 &&
+				isSelectForward(this.#forward) &&
+				this.#forward.advance !== undefined &&
+				!sequence.some((entry) => typeof entry !== 'number') &&
+				this.#cached.length === sequence.length - 1 &&
+				this.#cached.length >= 1 &&
+				(slot === undefined || slot === this.#key || this.#slots === 1)
+					? Math.min(ADVANCE_COUNT, total - history.length, room - sequence.length)
+					: 1
+			if (advanceCount >= 2) {
+				const generationEpoch = this.#epoch
+				const advanced = await this.#track(
+					this.#advanceTokens(Array.from(this.#forwards), entries, advanceCount, signal, slot),
+				)
+				for (let idx = 0; idx < advanced.ids.length; idx += 1) {
+					if (idx > 0 && this.#epoch !== generationEpoch) break
+					const token =
+						sampler instanceof Sampler
+							? sampler.select({
+									ids: advanced.ids.subarray(idx, idx + 1),
+									logits: advanced.logits.subarray(idx, idx + 1),
+								})
+							: (advanced.ids[idx] ?? 0)
+					if (matchesOutOfVocabulary(token, architecture.vocabulary)) {
+						throw new InferError(
+							`The sampler drew ${token}, which is no id of the ${architecture.vocabulary}-token vocabulary.`,
+							{ code: 'ARGUMENT', context: { token } },
+						)
+					}
+					if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
+					sequence.push(token)
+					history.push(token)
+					this.#emitter.emit('token', token)
+					if (clock !== undefined) this.#mark(clock)
+					yield token
+					this.#check(signal, 'The generation')
+				}
+				continue
+			}
 			const token =
 				pickLimit !== undefined
 					? await this.#pick(Array.from(this.#forwards), entries, pickLimit, sampler, signal, slot)
@@ -738,13 +781,22 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<readonly [samples: readonly number[], states: readonly Float32Array[]]> {
 		const chunk = proposals.slice(0, ROUND_ROWS - 1)
-		const round = await this.#queueRound([...sequence, ...chunk], chunk.length + 1, signal, key)
-		const samples = this.#walk(
-			round.logits,
-			proposals.slice(0, chunk.length + 1),
-			sequence,
-			sampler,
+		const selection =
+			isSelectForward(this.#forward) &&
+			(sampler === undefined || (sampler instanceof Sampler && sampler.limit === 1))
+				? 1
+				: undefined
+		const round = await this.#queueRound(
+			[...sequence, ...chunk],
+			chunk.length + 1,
+			signal,
+			key,
+			selection,
 		)
+		const samples =
+			round.selections !== undefined
+				? this.#walkSelections(round.selections, proposals.slice(0, chunk.length + 1), sampler)
+				: this.#walk(round.logits, proposals.slice(0, chunk.length + 1), sequence, sampler)
 		const states = round.states.slice(0, samples.length)
 		const last = samples.at(-1) ?? -1
 		const holds =
@@ -763,6 +815,27 @@ export class Backbone implements BackboneInterface {
 			[...samples, ...more],
 			[...states, ...rows],
 		]
+	}
+
+	// Draws from device-selected candidates at each checked position while proposals match and are not end tokens.
+	#walkSelections(
+		selections: readonly SelectResult[],
+		proposals: readonly number[],
+		sampler: SamplerInterface | undefined,
+	): readonly number[] {
+		const [top, ...later] = selections
+		if (top === undefined) return []
+		const token = sampler instanceof Sampler ? sampler.select(top) : (top.ids[0] ?? 0)
+		const { vocabulary } = this.#context.architecture
+		if (matchesOutOfVocabulary(token, vocabulary)) {
+			throw new InferError(
+				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
+				{ code: 'ARGUMENT', context: { token } },
+			)
+		}
+		const [proposal, ...rest] = proposals
+		if (token !== proposal || this.#tokenizer.ends.includes(token)) return [token]
+		return [token, ...this.#walkSelections(later, rest, sampler)]
 	}
 
 	// Draws at each checked position in turn, from the history and the draws before it, while each
@@ -915,11 +988,14 @@ export class Backbone implements BackboneInterface {
 		count: number,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
-	): Promise<ForwardResult> {
+		selection?: number,
+	): Promise<RoundResult> {
 		const entries = this.#admit(sequence, signal)
 		if (this.#forward.verify === undefined) this.#refuse()
 		checkRound(entries, count, this.#context.memory, this.#round)
-		return this.#track(this.#verify(Array.from(this.#forwards), entries, count, signal, key))
+		return this.#track(
+			this.#verify(Array.from(this.#forwards), entries, count, signal, key, selection),
+		)
 	}
 
 	// Holds a forward among those in flight until it settles, so later forwards and `destroy` wait.
@@ -954,6 +1030,7 @@ export class Backbone implements BackboneInterface {
 			await this.#forward.adapt(next === undefined ? {} : { adapter: next, scale: next.scale })
 		}
 		if (!same) {
+			this.#epoch += 1
 			this.#cached = []
 			this.#state = undefined
 			this.#parked = new Map()
@@ -975,6 +1052,7 @@ export class Backbone implements BackboneInterface {
 			await this.#forward.section(next === undefined ? {} : { patch: next })
 		}
 		if (!same) {
+			this.#epoch += 1
 			this.#cached = []
 			this.#state = undefined
 			this.#parked = new Map()
@@ -1066,6 +1144,49 @@ export class Backbone implements BackboneInterface {
 		return token
 	}
 
+	// Runs multiple consecutive greedy decode tokens in one `advance` submission when supported.
+	async #advanceTokens(
+		prior: ReadonlyArray<Promise<unknown>>,
+		sequence: readonly SequenceEntry[],
+		count: number,
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<AdvanceResult> {
+		await this.#follow(prior, signal)
+		await this.#select(key)
+		const past = await this.#rewind(sequence, 1)
+		if (!isSelectForward(this.#forward) || this.#forward.advance === undefined) {
+			throw new InferError('The forward seam supports no device-side unrolled advance.', {
+				code: 'UNSUPPORTED',
+			})
+		}
+		if (past < 1 || past !== sequence.length - 1) {
+			const rows = sequence.length - past
+			const metered = this.#emitter.count('metric') > 0
+			const begun = metered ? performance.now() : 0
+			const single = await this.#forward.select({
+				sequence,
+				past,
+				limit: 1,
+				check: () => this.#check(signal),
+			})
+			if (metered) this.#rate(rows, begun)
+			this.#cached = sequence
+			return {
+				ids: Uint32Array.of(single.ids[0] ?? 0),
+				logits: Float32Array.of(single.logits[0] ?? 0),
+			}
+		}
+		const result = await this.#forward.advance({
+			sequence,
+			past,
+			count,
+			check: () => this.#check(signal),
+		})
+		this.#cached = [...sequence, ...Array.from(result.ids.subarray(0, result.ids.length - 1))]
+		return result
+	}
+
 	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`.
 	async #selectTop(
 		prior: ReadonlyArray<Promise<unknown>>,
@@ -1126,7 +1247,8 @@ export class Backbone implements BackboneInterface {
 		count: number,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
-	): Promise<ForwardResult> {
+		selection?: number,
+	): Promise<RoundResult> {
 		await this.#follow(prior, signal)
 		await this.#select(key)
 		const past = await this.#rewind(sequence, count)
@@ -1135,11 +1257,14 @@ export class Backbone implements BackboneInterface {
 				sequence,
 				past,
 				count,
+				...(selection === undefined ? {} : { selection }),
 				check: () => this.#check(signal),
 			})) ?? this.#refuse()
 		this.#cached = sequence
 		this.#state = round.state
-		return { states: round.states, logits: round.logits }
+		return round.selections === undefined
+			? { states: round.states, logits: round.logits }
+			: { states: round.states, logits: round.logits, selections: round.selections }
 	}
 
 	// Runs a drafted generation's prompt cold from position 0 through the forward's prefill, which
