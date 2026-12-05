@@ -9,6 +9,7 @@ import type {
 	GoValue,
 	BackboneOptions,
 	DeviceReading,
+	PassDispatch,
 	WeightFormat,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
@@ -491,6 +492,7 @@ import {
 	planPasses,
 	readAdapter,
 	resolvePassProgram,
+	fusePasses,
 	checkTrainPlan,
 	computeDither,
 	computeSectionOrdinal,
@@ -4121,6 +4123,15 @@ describe('computeTopK', () => {
 		expect(Array.from(computeTopK(logits, 4))).toStrictEqual([3, 0, 2, 1])
 		expect(Array.from(computeTopK(logits, 9))).toStrictEqual([3, 0, 2, 1])
 		expect(Array.from(computeTopK(logits, 1))).toStrictEqual([3])
+		expect(Array.from(computeTopK(new Float32Array(0), 1))).toStrictEqual([])
+		expect(Array.from(computeTopK(Float32Array.from([2, 2, 1]), 1))).toStrictEqual([0])
+		expect(Array.from(computeTopK(Float32Array.from([Number.NaN, 1]), 1))).toStrictEqual([0])
+		expect(Array.from(computeTopK(Float32Array.from([1, Number.NaN]), 1))).toStrictEqual([0])
+		expect(
+			Array.from(
+				computeTopK(Float32Array.from([Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY]), 1),
+			),
+		).toStrictEqual([0])
 	})
 
 	it('reads -0 as 0 and puts Infinity first and -Infinity last', () => {
@@ -12079,6 +12090,15 @@ describe('buildFeedPasses', () => {
 		).toStrictEqual([ledger + 1 + 3, ledger + 1 + 3])
 		const shallow = buildFeedPasses({ ...input, depth: 1 }, 0)
 		expect(shallow.filter((pass) => pass.program === 'route')).toHaveLength(2)
+		const noLookahead = buildFeedPasses({ ...input, lookahead: false }, 0)
+		expect(noLookahead.slice(0, 4).map((pass) => pass.program)).toStrictEqual([
+			'normalize',
+			'multiply',
+			'route',
+			'route',
+		])
+		expect(noLookahead[3]?.parameters[8]).toBe(ledger + 1 + 1)
+		expect(noLookahead.filter((pass) => pass.program === 'route')).toHaveLength(2)
 	})
 
 	it('plans a dense block with no route and ends it with the add', async () => {
@@ -14623,5 +14643,433 @@ describe('DOM-free WebGPU helpers and constants', () => {
 		await expect(
 			resolveGraphicsDevice({}, 'The graphics forward', stop.signal),
 		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('fusePasses', () => {
+	const state = { buffer: 0, offset: 0, size: 65_536 }
+	const gain = { buffer: 1, offset: 0, size: 1024 }
+	const weights = { buffer: 1, offset: 0, size: 8192 }
+	const scales = { buffer: 1, offset: 4096, size: 1024 }
+
+	it('fuses factor + add + normalize into addNorm when strict is true or false, and skips mismatched factor writes', () => {
+		const raw: PassDispatch[] = [
+			{
+				program: 'factor',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [128, 64, 128, 64, 1, 64, 0x3e6147ae],
+			},
+			{ program: 'add', bindings: [state], groups: [1, 1, 1], parameters: [0, 128, 64] },
+			{
+				program: 'normalize',
+				bindings: [state, gain],
+				groups: [1, 1, 1],
+				parameters: [0, 64, 64, 128, 64, 64, 1, 1, 64, 16, 0x3727c5ac],
+			},
+		]
+		const fused = fusePasses(raw, { limits: PASS_LIMITS, strict: true })
+		expect(fused).toHaveLength(1)
+		expect(fused[0]?.program).toBe('addNorm')
+		expect(fused[0]?.parameters[7]).toBe(0x3e6147ae)
+		expect(fused[0]?.parameters[8]).toBe(1)
+
+		// When factor writes elsewhere than normalize destination, factor is preserved and add + normalize fuse.
+		const unaliased: PassDispatch[] = [
+			{
+				program: 'factor',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [128, 64, 128, 64, 1, 64, 0x3e6147ae],
+			},
+			{ program: 'add', bindings: [state], groups: [1, 1, 1], parameters: [0, 128, 64] },
+			{
+				program: 'normalize',
+				bindings: [state, gain],
+				groups: [1, 1, 1],
+				parameters: [0, 64, 64, 256, 64, 64, 1, 1, 64, 16, 0x3727c5ac],
+			},
+		]
+		const partial = fusePasses(unaliased, { limits: PASS_LIMITS, strict: true })
+		expect(partial.map((pass) => pass.program)).toStrictEqual(['factor', 'addNorm'])
+	})
+
+	it('fuses rotate(Q) + rotate(K) + copy(K) + copy(V) into ropeCache and leaves inverse mode alone', () => {
+		const table = { buffer: 1, offset: 0, size: 4096 }
+		const passes: PassDispatch[] = [
+			{
+				program: 'rotate',
+				bindings: [state, table],
+				groups: [1, 1, 1],
+				parameters: [100, 256, 4, 32, 16, 0, 5, 1, 0],
+			},
+			{
+				program: 'rotate',
+				bindings: [state, table],
+				groups: [1, 1, 1],
+				parameters: [228, 256, 2, 32, 16, 0, 5, 1, 0],
+			},
+			{
+				program: 'copy',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [228, 256, 1000, 64, 1, 64],
+			},
+			{
+				program: 'copy',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [292, 256, 2000, 64, 1, 64],
+			},
+		]
+		const fused = fusePasses(passes, { limits: PASS_LIMITS, strict: true })
+		expect(fused).toHaveLength(1)
+		expect(fused[0]?.program).toBe('ropeCache')
+		expect(fused[0]?.parameters[13]).toBe(1000)
+		expect(fused[0]?.parameters[14]).toBe(2000)
+
+		const firstPass = passes[0]
+		const inverseFirst =
+			firstPass === undefined
+				? []
+				: [{ ...firstPass, parameters: [...firstPass.parameters, 1] }, ...passes.slice(1)]
+		expect(fusePasses(inverseFirst, { limits: PASS_LIMITS, strict: true })).toHaveLength(4)
+
+		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
+		const slotCopyPasses = passes.map((pass) =>
+			pass.program === 'copy' ? { ...pass, bindings: [...pass.bindings, slotCache] } : pass,
+		)
+		const slotKept = fusePasses(slotCopyPasses, { limits: PASS_LIMITS, strict: true })
+		expect(slotKept.map((pass) => pass.program)).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
+	})
+
+	it('fuses delta unit + sigmoid + decay into deltaPrep and normalize + copy + gate into deltaGateNorm', () => {
+		const biases = { buffer: 1, offset: 0, size: 256 }
+		const factors = { buffer: 1, offset: 256, size: 256 }
+		const prep: PassDispatch[] = [
+			{
+				program: 'unit',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [100, 512, 4, 64, 1, 0x3727c5ac],
+			},
+			{
+				program: 'sigmoid',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [400, 512, 8, 0, 400, 512, 1, 8],
+			},
+			{
+				program: 'decay',
+				bindings: [state, biases, factors],
+				groups: [1, 1, 1],
+				parameters: [408, 512, 8, 1, 0, 64],
+			},
+		]
+		const prepFused = fusePasses(prep, { limits: PASS_LIMITS, strict: true })
+		expect(prepFused.map((pass) => pass.program)).toStrictEqual(['deltaPrep'])
+
+		const gateNorm: PassDispatch[] = [
+			{
+				program: 'normalize',
+				bindings: [state, gain],
+				groups: [1, 1, 1],
+				parameters: [628, 256, 64, 628, 256, 64, 1, 2, 64, 0, 0x3727c5ac],
+			},
+			{
+				program: 'copy',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [300, 512, 500, 256, 1, 128],
+			},
+			{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 900, 128, 1] },
+		]
+		const gnFused = fusePasses(gateNorm, { limits: PASS_LIMITS, strict: true })
+		expect(gnFused.map((pass) => pass.program)).toStrictEqual(['deltaGateNorm'])
+
+		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
+		const slotGateNorm = gateNorm.map((pass) =>
+			pass.program === 'copy' ? { ...pass, bindings: [...pass.bindings, slotCache] } : pass,
+		)
+		expect(
+			fusePasses(slotGateNorm, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+		).toStrictEqual(['normalize', 'copy', 'gate'])
+	})
+
+	it('fuses multiply(Gate+Up) + gate, expert(Gate+Up) + gate, and routes by strictness and BF16 alignment', () => {
+		const mlpGate: PassDispatch[] = [
+			{
+				program: 'multiply',
+				format: 'Q4_K',
+				bindings: [state, weights],
+				groups: [16, 1, 1],
+				parameters: [0, 0, 128, 256, 100, 500, 128, 1],
+			},
+			{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 800, 64, 1] },
+		]
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses(mlpGate, { limits: PASS_LIMITS, strict: true })[0]),
+			),
+		).toStrictEqual({
+			program: 'multiply',
+			format: 'Q4_K',
+			entry: 'gate',
+		})
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses(mlpGate, { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({
+			program: 'multiply',
+			format: 'Q4_K',
+			entry: 'gateFast',
+		})
+
+		// Unaligned BF16 stays on safe non-fast entry even when strict is false.
+		const unalignedBF16: PassDispatch = {
+			program: 'multiply',
+			format: 'BF16',
+			bindings: [state, weights],
+			groups: [8, 1, 1],
+			parameters: [2, 0, 64, 128, 100, 500, 64, 1],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([unalignedBF16], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({
+			program: 'multiply',
+			format: 'BF16',
+			entry: 'decode',
+		})
+
+		const expertGatePasses: PassDispatch[] = [
+			{
+				program: 'expert',
+				format: 'Q8_0',
+				bindings: [state, weights, scales],
+				groups: [8, 1, 1],
+				parameters: [0, 2048, 4096, 4096, 8, 64, 128, 10, 100, 128, 2, 500, 128, 2, 0, 0],
+			},
+			{
+				program: 'expert',
+				format: 'Q8_0',
+				bindings: [state, weights, scales],
+				groups: [8, 1, 1],
+				parameters: [0, 2048, 4096, 4096, 8, 64, 128, 10, 100, 128, 2, 564, 128, 2, 0, 0],
+			},
+			{ program: 'gate', bindings: [state], groups: [2, 1, 1], parameters: [500, 900, 64, 2] },
+		]
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses(expertGatePasses, { limits: PASS_LIMITS, strict: true })[0]),
+			),
+		).toStrictEqual({ program: 'expertGate', format: 'Q8_0', entry: 'main' })
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses(expertGatePasses, { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'expertGate', format: 'Q8_0', entry: 'fast' })
+
+		const routePair: PassDispatch[] = [
+			{
+				program: 'route',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 32, 64, 128, 1, 32, 8, 256, 258, 0, 0, 0, 0],
+			},
+			{
+				program: 'route',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 32, 64, 128, 1, 32, 8, 256, 258, 0, 0, 0, 1],
+			},
+		]
+		const routerWithPair: PassDispatch[] = [
+			{
+				program: 'multiply',
+				format: 'F32',
+				bindings: [state, weights],
+				groups: [4, 1, 1],
+				parameters: [0, 0, 32, 64, 32, 0, 32, 1],
+			},
+			...routePair,
+		]
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses(routerWithPair, { limits: PASS_LIMITS, strict: true })[1]),
+			),
+		).toStrictEqual({ program: 'route', entry: 'combined' })
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses(routerWithPair, { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'routeFused', entry: 'main' })
+
+		// Q8_0 batched decode promotes multiply and multiply+gate up to count <= 16 in fast mode only.
+		for (const count of [8, 16]) {
+			const batchMult: PassDispatch = {
+				program: 'multiply',
+				format: 'Q8_0',
+				bindings: [state, weights, scales],
+				groups: [4, 1, 1],
+				parameters: [0, 0, 128, 256, 100, 500, 128, count],
+			}
+			const strictMult = requireValue(
+				fusePasses([batchMult], { limits: PASS_LIMITS, strict: true })[0],
+			)
+			expect(resolvePassProgram(strictMult)).toStrictEqual({
+				program: 'multiply',
+				format: 'Q8_0',
+				entry: 'tile32',
+			})
+			const fastMult = requireValue(
+				fusePasses([batchMult], { limits: PASS_LIMITS, strict: false })[0],
+			)
+			expect(resolvePassProgram(fastMult)).toStrictEqual({
+				program: 'multiply',
+				format: 'Q8_0',
+				entry: 'fast',
+			})
+			expect(fastMult.groups).toStrictEqual([16, 1, 1])
+
+			const batchGate: PassDispatch[] = [
+				{
+					program: 'multiply',
+					format: 'Q8_0',
+					bindings: [state, weights, scales],
+					groups: [4, 1, 1],
+					parameters: [0, 0, 128, 256, 100, 500, 128, count],
+				},
+				{
+					program: 'gate',
+					bindings: [state],
+					groups: [count, 1, 1],
+					parameters: [500, 1800, 64, count],
+				},
+			]
+			expect(
+				resolvePassProgram(
+					requireValue(fusePasses(batchGate, { limits: PASS_LIMITS, strict: true })[0]),
+				),
+			).toStrictEqual({ program: 'multiply', format: 'Q8_0', entry: 'tile32' })
+			const fastGate = requireValue(
+				fusePasses(batchGate, { limits: PASS_LIMITS, strict: false })[0],
+			)
+			expect(resolvePassProgram(fastGate)).toStrictEqual({
+				program: 'multiply',
+				format: 'Q8_0',
+				entry: 'gateFast',
+			})
+			expect(fastGate.groups).toStrictEqual([8, 1, 1])
+		}
+
+		const batchOver: PassDispatch = {
+			program: 'multiply',
+			format: 'Q8_0',
+			bindings: [state, weights, scales],
+			groups: [4, 1, 1],
+			parameters: [0, 0, 128, 256, 100, 500, 128, 17],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([batchOver], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'multiply', format: 'Q8_0', entry: 'tile32' })
+
+		// Unaligned offsets, unaligned expert spans, or invalid block column counts stay off fast entries.
+		const unalignedCases: ReadonlyArray<{
+			readonly passes: readonly PassDispatch[]
+			readonly expected: ReturnType<typeof resolvePassProgram>
+		}> = [
+			{
+				passes: [
+					{
+						program: 'multiply',
+						format: 'Q8_0',
+						bindings: [state, weights, scales],
+						groups: [8, 1, 1],
+						parameters: [2, 0, 64, 128, 100, 500, 64, 1],
+					},
+				],
+				expected: { program: 'multiply', format: 'Q8_0', entry: 'decode' },
+			},
+			{
+				passes: [
+					{
+						program: 'multiply',
+						format: 'Q8_0',
+						bindings: [state, weights, scales],
+						groups: [4, 1, 1],
+						parameters: [0, 1, 128, 256, 100, 500, 128, 8],
+					},
+				],
+				expected: { program: 'multiply', format: 'Q8_0', entry: 'tile32' },
+			},
+			{
+				passes: [
+					{
+						program: 'multiply',
+						format: 'Q4_K',
+						bindings: [state, weights],
+						groups: [8, 1, 1],
+						parameters: [2, 0, 64, 256, 100, 500, 64, 1],
+					},
+				],
+				expected: { program: 'multiply', format: 'Q4_K', entry: 'decode' },
+			},
+			{
+				passes: [
+					{
+						program: 'multiply',
+						format: 'Q6_K',
+						bindings: [state, weights],
+						groups: [8, 1, 1],
+						parameters: [1, 0, 64, 256, 100, 500, 64, 1],
+					},
+				],
+				expected: { program: 'multiply', format: 'Q6_K', entry: 'decode' },
+			},
+			{
+				passes: [
+					{
+						program: 'expert',
+						format: 'Q8_0',
+						bindings: [state, weights, scales],
+						groups: [8, 1, 1],
+						parameters: [0, 0, 34, 2, 8, 64, 128, 10, 100, 128, 2, 500, 128, 2, 0, 0],
+					},
+				],
+				expected: { program: 'expert', format: 'Q8_0', entry: 'main' },
+			},
+			{
+				passes: [
+					{
+						program: 'expert',
+						format: 'Q8_0',
+						bindings: [state, weights, scales],
+						groups: [8, 1, 1],
+						parameters: [0, 0, 4096, 4096, 8, 64, 128, 10, 100, 128, 2, 500, 128, 2, 0, 0],
+					},
+					{
+						program: 'expert',
+						format: 'Q8_0',
+						bindings: [state, weights, scales],
+						groups: [8, 1, 1],
+						parameters: [0, 0, 4098, 4096, 8, 64, 128, 10, 100, 128, 2, 564, 128, 2, 0, 0],
+					},
+					{ program: 'gate', bindings: [state], groups: [2, 1, 1], parameters: [500, 900, 64, 2] },
+				],
+				expected: { program: 'expertGate', format: 'Q8_0', entry: 'main' },
+			},
+		]
+		for (const item of unalignedCases) {
+			expect(
+				resolvePassProgram(
+					requireValue(fusePasses(item.passes, { limits: PASS_LIMITS, strict: false })[0]),
+				),
+			).toStrictEqual(item.expected)
+		}
 	})
 })

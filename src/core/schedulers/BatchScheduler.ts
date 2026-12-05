@@ -934,6 +934,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const spans: BatchSpan[] = packed.map((item) => {
 			const pages = this.#preparePages(item.active.pages, item.past, item.rows)
 			const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
+			const writeback = !this.#hybrid || (this.#prefixCap > 0 && item.past < item.active.promptRows)
 			return {
 				entries: item.entries,
 				past: item.past,
@@ -941,6 +942,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				pages,
 				...(delta === undefined ? {} : { delta }),
 				readout: item.readout,
+				...(writeback ? {} : { writeback: false }),
 			}
 		})
 		this.#inBatch = true

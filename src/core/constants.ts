@@ -106,6 +106,12 @@ export const PASS_PROGRAMS = Object.freeze([
 	'expert',
 	'mixture',
 	'factor',
+	'addNorm',
+	'ropeCache',
+	'deltaPrep',
+	'deltaGateNorm',
+	'routeFused',
+	'expertGate',
 ] as const)
 
 /**
@@ -3533,7 +3539,7 @@ fn readWeight(row: u32, column: u32) -> f32 {
 var<workgroup> lanes: array<f32, 256>;
 var<workgroup> eighths: array<f32, 64>;
 
-fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
+fn writeRow(invocation: Invocation, dispatch: Dispatch, live: bool, sum: f32, address: u32) {
 	let local = invocation.local_invocation_index;
 	let slot = local / 32u;
 	let lane = local % 32u;
@@ -3558,13 +3564,20 @@ fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
 			source: /* wgsl */ `
 var<workgroup> lanes: array<f32, 256>;
 
-fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
+fn writeRow(invocation: Invocation, dispatch: Dispatch, live: bool, sum: f32, address: u32) {
+	if (dispatch.subgroup_size == 32u) {
+		let total = subgroupAdd(sum) + 0.0;
+		if (live && (invocation.local_invocation_index % 32u) == 0u) {
+			state[address] = total;
+		}
+		return;
+	}
 	let local = invocation.local_invocation_index;
 	let slot = local / 32u;
 	let lane = local % 32u;
 	let sgSum = subgroupAdd(sum);
 	let first = select(0.0, sgSum, invocation.subgroup_invocation_id == 0u);
-	lanes[local] = select(sum, first, invocation.subgroup_size <= 32u);
+	lanes[local] = select(sum, first, dispatch.subgroup_size < 32u);
 	workgroupBarrier();
 	if (live && lane == 0u) {
 		var total = 0.0;
@@ -4176,7 +4189,7 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
 				sum = sum + readWeight(row, column) * state[start + column];
 			}
 		}
-		writeRow(invocation, live, sum, shape.destination + activation * shape.stride + row);
+		writeRow(invocation, dispatch, live, sum, shape.destination + activation * shape.stride + row);
 	}
 `,
 		},
@@ -4544,6 +4557,92 @@ export const PASS_SHAPES: Readonly<Record<PassProgram, WGSLStruct>> = Object.fre
 		width: 'u32',
 		scale: 'u32',
 	}),
+	addNorm: createWGSLStruct('Shape', {
+		residual: 'u32',
+		branch: 'u32',
+		destination: 'u32',
+		count: 'u32',
+		width: 'u32',
+		gain: 'u32',
+		epsilon: 'u32',
+		scale: 'u32',
+		scaled: 'u32',
+	}),
+	ropeCache: createWGSLStruct('Shape', {
+		qBase: 'u32',
+		kBase: 'u32',
+		vBase: 'u32',
+		stride: 'u32',
+		qHeads: 'u32',
+		qPitch: 'u32',
+		kvHeads: 'u32',
+		head: 'u32',
+		pairs: 'u32',
+		interleaved: 'u32',
+		past: 'u32',
+		count: 'u32',
+		angles: 'u32',
+		keyCache: 'u32',
+		valCache: 'u32',
+	}),
+	deltaPrep: createWGSLStruct('Shape', {
+		base: 'u32',
+		stride: 'u32',
+		rows: 'u32',
+		width: 'u32',
+		betas: 'u32',
+		values: 'u32',
+		count: 'u32',
+		epsilon: 'u32',
+		bias: 'u32',
+		factor: 'u32',
+	}),
+	deltaGateNorm: createWGSLStruct('Shape', {
+		source: 'u32',
+		sourceStride: 'u32',
+		sourcePitch: 'u32',
+		gate: 'u32',
+		gateStride: 'u32',
+		destination: 'u32',
+		destinationStride: 'u32',
+		count: 'u32',
+		heads: 'u32',
+		width: 'u32',
+		gain: 'u32',
+		epsilon: 'u32',
+	}),
+	routeFused: createWGSLStruct('Shape', {
+		weights: 'u32',
+		columns: 'u32',
+		source: 'u32',
+		logits: 'u32',
+		routes: 'u32',
+		weightsOut: 'u32',
+		experts: 'u32',
+		used: 'u32',
+		fault: 'u32',
+		mask: 'u32',
+	}),
+	expertGate: createWGSLStruct('Shape', {
+		gateWeights: 'u32',
+		gateScales: 'u32',
+		gateSpan: 'u32',
+		gatePitch: 'u32',
+		upWeights: 'u32',
+		upScales: 'u32',
+		upSpan: 'u32',
+		upPitch: 'u32',
+		experts: 'u32',
+		rows: 'u32',
+		columns: 'u32',
+		routes: 'u32',
+		source: 'u32',
+		sourceStride: 'u32',
+		spread: 'u32',
+		destination: 'u32',
+		destinationStride: 'u32',
+		count: 'u32',
+	}),
 })
 
 /**
@@ -4574,8 +4673,13 @@ export const PASS_SHAPES: Readonly<Record<PassProgram, WGSLStruct>> = Object.fre
  * decoded weight rows and activation rows in workgroup storage. Each `f16` variant stages the
  * weights as halves and keeps every sum in single precision; a quantized or `BF16` program links
  * the variant-bearing fragment, and an `F32` program builds its variant-free copy from that
- * fragment's `.source`, so an `F32` pass never enables `f16` on a device that has it. `attention`
- * declares the attention pass's score storage and `readScore`, and uses `WGSL_PEAK`;
+ * fragment's `.source`, so an `F32` pass never enables `f16` on a device that has it. `q4kWords`,
+ * `dot*`, `decodeMultiplyDot`, `decodeGateDot`, `multiplyExpertsDot`, `multiplyExpertsFast`, and
+ * `expertGate*` hold coalesced word readers, block-hoisted strict dot kernels, and subgroup-direct
+ * fast/fused Gate+Up+SwiGLU kernels; `routeFusedBody` merges router GEMV, top-k, and normalization
+ * into one workgroup pass. `attention` and `attentionSlot` declare the attention pass's score
+ * storage (`attentionSlot` indexing a caller-supplied KV cache binding); `q80BatchTile` and
+ * `recurTile` stage batched `Q8_0` activations and 128-wide delta state rows in workgroup storage;
  * `logOnePlus` declares `computeLogOnePlus`; `selection` declares the `select` pass's candidate
  * storage and `isBetter`; `outerTiles` declares the outer product's tile storage; `routing`
  * declares the route pass's flag storage, `readLogit`, `follows`, and `joinFlags`.
@@ -4593,12 +4697,21 @@ fn readByte(address: u32) -> u32 {
 	return (weights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
 }
 
+fn readHalfAligned(address: u32) -> u32 {
+	return (weights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+}
+
 fn readHalf(address: u32) -> u32 {
 	return readByte(address) | (readByte(address + 1u) << 8u);
 }
 
 fn signByte(value: u32) -> i32 {
 	return bitcast<i32>(value << 24u) >> 24u;
+}
+
+fn signBytes(word: u32) -> vec4<f32> {
+	let spread = vec4<u32>(word << 24u, word << 16u, word << 8u, word);
+	return vec4<f32>(bitcast<vec4<i32>>(spread) >> vec4<u32>(24u));
 }
 `,
 	}),
@@ -4614,7 +4727,7 @@ fn readWeight(row: u32, column: u32) -> f32 {
 		name: 'readerBF16',
 		source: /* wgsl */ `
 fn readWeight(row: u32, column: u32) -> f32 {
-	return bitcast<f32>(readHalf(shape.weights + 2u * (row * shape.columns + column)) << 16u);
+	return bitcast<f32>(readHalfAligned(shape.weights + 2u * (row * shape.columns + column)) << 16u);
 }
 `,
 	}),
@@ -4694,7 +4807,7 @@ fn readWeight(row: u32, column: u32) -> f32 {
 	let upper = within / 128u;
 	let part = (within % 128u) / 32u;
 	let lane = within % 32u;
-	let scale = widenHalf(readHalf(start + 208u));
+	let scale = widenHalf(readHalfAligned(start + 208u));
 	let packed = readByte(start + upper * 64u + (part % 2u) * 32u + lane);
 	let nibble = select(packed & 0xfu, packed >> 4u, part >= 2u);
 	let pair = (readByte(start + 128u + upper * 32u + lane) >> (2u * part)) & 3u;
@@ -4711,7 +4824,7 @@ fn readWeight(row: u32, column: u32) -> f32 {
 var<workgroup> lanes: array<f32, 256>;
 var<workgroup> eighths: array<f32, 64>;
 
-fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
+fn reduceRow(invocation: Invocation, dispatch: Dispatch, sum: f32) -> f32 {
 	let local = invocation.local_invocation_index;
 	let slot = local / 32u;
 	let lane = local % 32u;
@@ -4722,11 +4835,18 @@ fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
 		eighths[slot * 8u + lane] = lanes[at] + lanes[at + 1u] + lanes[at + 2u] + lanes[at + 3u];
 	}
 	workgroupBarrier();
-	if (live && lane == 0u) {
-		var total = 0.0;
+	var total = 0.0;
+	if (lane == 0u) {
 		for (var part = 0u; part < 8u; part += 1u) {
 			total = total + eighths[slot * 8u + part];
 		}
+	}
+	return total;
+}
+
+fn writeRow(invocation: Invocation, dispatch: Dispatch, live: bool, sum: f32, address: u32) {
+	let total = reduceRow(invocation, dispatch, sum);
+	if (live && (invocation.local_invocation_index % 32u) == 0u) {
 		state[address] = total;
 	}
 }
@@ -4736,20 +4856,31 @@ fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
 			source: /* wgsl */ `
 var<workgroup> lanes: array<f32, 256>;
 
-fn writeRow(invocation: Invocation, live: bool, sum: f32, address: u32) {
+fn reduceRow(invocation: Invocation, dispatch: Dispatch, sum: f32) -> f32 {
+	if (dispatch.subgroup_size == 32u) {
+		return subgroupAdd(sum) + 0.0;
+	}
 	let local = invocation.local_invocation_index;
 	let slot = local / 32u;
 	let lane = local % 32u;
 	let sgSum = subgroupAdd(sum);
 	let first = select(0.0, sgSum, invocation.subgroup_invocation_id == 0u);
-	lanes[local] = select(sum, first, invocation.subgroup_size <= 32u);
+	lanes[local] = select(sum, first, dispatch.subgroup_size < 32u);
 	workgroupBarrier();
-	if (live && lane == 0u) {
-		var total = 0.0;
+	var total = 0.0;
+	if (lane == 0u) {
 		let base = slot * 32u;
 		for (var i = 0u; i < 32u; i += 1u) {
 			total = total + lanes[base + i];
 		}
+	}
+	workgroupBarrier();
+	return total;
+}
+
+fn writeRow(invocation: Invocation, dispatch: Dispatch, live: bool, sum: f32, address: u32) {
+	let total = reduceRow(invocation, dispatch, sum);
+	if (live && (invocation.local_invocation_index % 32u) == 0u) {
 		state[address] = total;
 	}
 }
@@ -5087,14 +5218,21 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 `,
 		},
 	}),
+	stateFloat: createWGSLFragment({
+		name: 'stateFloat',
+		source: /* wgsl */ `
+fn readState(address: u32) -> f32 {
+	return state[address];
+}
+
+fn readStateVec4(address: u32) -> vec4<f32> {
+	return vec4<f32>(state[address], state[address + 1u], state[address + 2u], state[address + 3u]);
+}
+`,
+	}),
 	vector: createWGSLFragment({
 		name: 'vector',
 		source: /* wgsl */ `
-fn signBytes(word: u32) -> vec4<f32> {
-	let spread = vec4<u32>(word << 24u, word << 16u, word << 8u, word);
-	return vec4<f32>(bitcast<vec4<i32>>(spread) >> vec4<u32>(24u));
-}
-
 fn readInputs(address: u32) -> vec4<f32> {
 	return vec4<f32>(state[address], state[address + 1u], state[address + 2u], state[address + 3u]);
 }
@@ -5116,7 +5254,7 @@ fn decodeMultiply(invocation: Invocation, dispatch: Dispatch) {
 				sum = sum + readWeight(row, column) * state[start + column];
 			}
 		}
-		writeRow(invocation, live, sum, shape.destination + activation * shape.stride + row);
+		writeRow(invocation, dispatch, live, sum, shape.destination + activation * shape.stride + row);
 	}
 }
 `,
@@ -5147,7 +5285,7 @@ fn decodeVector(invocation: Invocation, dispatch: Dispatch) {
 				sum = sum + part * readScale(blocks + piece / 2u);
 			}
 		}
-		writeRow(invocation, live, sum, shape.destination + activation * shape.stride + row);
+		writeRow(invocation, dispatch, live, sum, shape.destination + activation * shape.stride + row);
 	}
 }
 `,
@@ -5216,6 +5354,19 @@ fn bindExpert(item: u32) -> bool {
 	return chosen < expert.experts;
 }
 
+fn readState(address: u32) -> f32 {
+	return bitcast<f32>(state[address]);
+}
+
+fn readStateVec4(address: u32) -> vec4<f32> {
+	return vec4<f32>(
+		bitcast<f32>(state[address]),
+		bitcast<f32>(state[address + 1u]),
+		bitcast<f32>(state[address + 2u]),
+		bitcast<f32>(state[address + 3u]),
+	);
+}
+
 fn writeExpert(address: u32, value: f32) {
 	state[address] = bitcast<u32>(select(value, bitcast<f32>(state[address]) + value, expert.accumulate == 1u));
 }
@@ -5226,6 +5377,1230 @@ fn writeExpert(address: u32, value: f32) {
 		source: /* wgsl */ `
 var<workgroup> lanes: array<f32, 256>;
 `,
+	}),
+	expertRowFast: createWGSLFragment({
+		name: 'expertRowFast',
+		source: /* wgsl */ `
+var<workgroup> lanes: array<f32, 256>;
+
+fn reduceExpertFast(invocation: Invocation, dispatch: Dispatch, sum: f32) -> f32 {
+	let local = invocation.local_invocation_index;
+	let lane = local % 32u;
+	lanes[local] = sum;
+	workgroupBarrier();
+	var total = 0.0;
+	if (lane == 0u) {
+		for (var at = 0u; at < 32u; at += 1u) {
+			total = total + lanes[local + at];
+		}
+	}
+	return total;
+}
+`,
+		variant: {
+			extension: 'subgroups',
+			source: /* wgsl */ `
+var<workgroup> lanes: array<f32, 256>;
+
+fn reduceExpertFast(invocation: Invocation, dispatch: Dispatch, sum: f32) -> f32 {
+	if (dispatch.subgroup_size == 32u) {
+		return subgroupAdd(sum) + 0.0;
+	}
+	let local = invocation.local_invocation_index;
+	let lane = local % 32u;
+	let slot = local / 32u;
+	let sgSum = subgroupAdd(sum);
+	let first = select(0.0, sgSum, invocation.subgroup_invocation_id == 0u);
+	lanes[local] = select(sum, first, dispatch.subgroup_size < 32u);
+	workgroupBarrier();
+	var total = 0.0;
+	if (lane == 0u) {
+		let base = slot * 32u;
+		for (var at = 0u; at < 32u; at += 1u) {
+			total = total + lanes[base + at];
+		}
+	}
+	return total;
+}
+`,
+		},
+	}),
+	q4kWords: createWGSLFragment({
+		name: 'q4kWords',
+		source: /* wgsl */ `
+fn unpackScaleMin(w1: u32, w2: u32, w3: u32, part: u32) -> vec2<u32> {
+	if (part < 4u) {
+		let shift = part * 8u;
+		return vec2<u32>((w1 >> shift) & 63u, (w2 >> shift) & 63u);
+	}
+	let p = part - 4u;
+	let shift = p * 8u;
+	let pair = (w3 >> shift) & 0xffu;
+	return vec2<u32>(
+		(pair & 0xfu) | (((w1 >> (shift + 6u)) & 3u) << 4u),
+		(pair >> 4u) | (((w2 >> (shift + 6u)) & 3u) << 4u),
+	);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	dotF32: createWGSLFragment({
+		name: 'dotF32',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	var sum = 0.0;
+	for (var column = lane; column < shape.columns; column += 32u) {
+		sum = sum + readWeight(row, column) * readState(start + column);
+	}
+	return sum;
+}
+`,
+	}),
+	dotBF16: createWGSLFragment({
+		name: 'dotBF16',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let rowByte = shape.weights + 2u * row * shape.columns;
+	var sum = 0.0;
+	for (var column = lane; column < shape.columns; column += 32u) {
+		let w = bitcast<f32>(readHalfAligned(rowByte + 2u * column) << 16u);
+		sum = sum + w * readState(start + column);
+	}
+	return sum;
+}
+`,
+	}),
+	dotBF16Fast: createWGSLFragment({
+		name: 'dotBF16Fast',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let pairs = shape.columns >> 1u;
+	let baseWord = (shape.weights >> 2u) + row * pairs;
+	var sum = 0.0;
+	for (var pair = lane; pair < pairs; pair += 32u) {
+		let word = weights[baseWord + pair];
+		let w0 = bitcast<f32>((word & 0xffffu) << 16u);
+		let w1 = bitcast<f32>(word & 0xffff0000u);
+		let col = start + pair * 2u;
+		sum = sum + w0 * readState(col) + w1 * readState(col + 1u);
+	}
+	return sum;
+}
+`,
+	}),
+	dotQ8_0: createWGSLFragment({
+		name: 'dotQ8_0',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let pieces = shape.columns / 16u;
+	let codes = (shape.weights >> 2u) + row * (shape.columns / 4u);
+	let blocks = row * (shape.columns / 32u);
+	var sum = 0.0;
+	for (var piece = lane; piece < pieces; piece += 32u) {
+		let word = codes + 4u * piece;
+		let column = start + 16u * piece;
+		let part = dot(signBytes(weights[word]), readStateVec4(column)) +
+			dot(signBytes(weights[word + 1u]), readStateVec4(column + 4u)) +
+			dot(signBytes(weights[word + 2u]), readStateVec4(column + 8u)) +
+			dot(signBytes(weights[word + 3u]), readStateVec4(column + 12u));
+		sum = sum + part * readScale(blocks + piece / 2u);
+	}
+	return sum;
+}
+`,
+	}),
+	dotQ8_0Fast: createWGSLFragment({
+		name: 'dotQ8_0Fast',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let blocks = shape.columns / 32u;
+	let codes = (shape.weights >> 2u) + row * (shape.columns >> 2u);
+	let rowBlocks = row * blocks;
+	let blockOff = lane >> 3u;
+	let colOff = (lane & 7u) * 4u;
+	var sum = 0.0;
+	for (var bBase = 0u; bBase < blocks; bBase += 4u) {
+		let b = bBase + blockOff;
+		if (b < blocks) {
+			let word = weights[codes + bBase * 8u + lane];
+			let col = start + b * 32u + colOff;
+			let scAddr = shape.scales + 2u * (rowBlocks + b);
+			let scPair = unpack2x16float(scales[scAddr >> 2u]);
+			let sc = select(scPair.x, scPair.y, (scAddr & 2u) != 0u);
+			sum = sum + dot(signBytes(word), readStateVec4(col)) * sc;
+		}
+	}
+	return sum;
+}
+`,
+	}),
+	dotQ8_0StrictExpert: createWGSLFragment({
+		name: 'dotQ8_0StrictExpert',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let blocks = shape.columns / 32u;
+	let rowBlocks = row * blocks;
+	let rowByte = shape.weights + row * shape.columns;
+	var sum = 0.0;
+	for (var b = 0u; b < blocks; b += 1u) {
+		let scale = readScale(rowBlocks + b);
+		let column = b * 32u + lane;
+		let code = signByte(readByte(rowByte + column));
+		sum = sum + (f32(code) * scale) * readState(start + column);
+	}
+	return sum;
+}
+`,
+	}),
+	dotQ5_0: createWGSLFragment({
+		name: 'dotQ5_0',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let blocks = shape.columns / 32u;
+	let rowBlocks = row * blocks;
+	let halfIdx = lane % 16u;
+	var sum = 0.0;
+	for (var b = 0u; b < blocks; b += 1u) {
+		let blockBase = shape.weights + (rowBlocks + b) * 22u;
+		let scale = widenHalf(readHalfAligned(blockBase));
+		let fifths = readHalfAligned(blockBase + 2u) | (readHalfAligned(blockBase + 4u) << 16u);
+		let packed = readByte(blockBase + 6u + halfIdx);
+		var code: u32;
+		if (lane < 16u) {
+			code = (packed & 0xfu) | (((fifths >> lane) << 4u) & 0x10u);
+		} else {
+			code = (packed >> 4u) | ((fifths >> (lane - 4u)) & 0x10u);
+		}
+		sum = sum + (f32(i32(code) - 16) * scale) * readState(start + b * 32u + lane);
+	}
+	return sum;
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	dotQ4_K: createWGSLFragment({
+		name: 'dotQ4_K',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let sbs = shape.columns / 256u;
+	let rowWord = (shape.weights >> 2u) + row * sbs * 36u;
+	let shiftBits = (lane & 3u) * 8u;
+	let laneWord = lane >> 2u;
+	var sum = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let sw = rowWord + sb * 36u;
+		let w0 = weights[sw];
+		let scale = widenHalf(w0 & 0xffffu);
+		let least = widenHalf(w0 >> 16u);
+		let w1 = weights[sw + 1u];
+		let w2 = weights[sw + 2u];
+		let w3 = weights[sw + 3u];
+		let xb = start + sb * 256u + lane;
+		for (var run = 0u; run < 4u; run += 1u) {
+			let pm0 = unpackScaleMin(w1, w2, w3, 2u * run);
+			let pm1 = unpackScaleMin(w1, w2, w3, 2u * run + 1u);
+			let packed = (weights[sw + 4u + run * 8u + laneWord] >> shiftBits) & 0xffu;
+			let spacing0 = scale * f32(pm0.x);
+			let shift0 = least * f32(pm0.y);
+			let spacing1 = scale * f32(pm1.x);
+			let shift1 = least * f32(pm1.y);
+			let col = xb + run * 64u;
+			sum = sum + (spacing0 * f32(packed & 0xfu) - shift0) * readState(col);
+			sum = sum + (spacing1 * f32(packed >> 4u) - shift1) * readState(col + 32u);
+		}
+	}
+	return sum;
+}
+`,
+	}),
+	dotQ4_KFast: createWGSLFragment({
+		name: 'dotQ4_KFast',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let sbs = shape.columns / 256u;
+	let rowWord = (shape.weights >> 2u) + row * sbs * 36u;
+	let run = lane / 8u;
+	let k = lane & 7u;
+	let colLow = run * 64u + k * 4u;
+	let colHigh = colLow + 32u;
+	var sum = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let sw = rowWord + sb * 36u;
+		let w0 = weights[sw];
+		let d = widenHalf(w0 & 0xffffu);
+		let dmin = widenHalf(w0 >> 16u);
+		let w1 = weights[sw + 1u];
+		let w2 = weights[sw + 2u];
+		let w3 = weights[sw + 3u];
+		let pmLow = unpackScaleMin(w1, w2, w3, 2u * run);
+		let pmHigh = unpackScaleMin(w1, w2, w3, 2u * run + 1u);
+		let spLow = d * f32(pmLow.x);
+		let shLow = dmin * f32(pmLow.y);
+		let spHigh = d * f32(pmHigh.x);
+		let shHigh = dmin * f32(pmHigh.y);
+		let qword = weights[sw + 4u + lane];
+		let xb = start + sb * 256u;
+		let xl = readStateVec4(xb + colLow);
+		let xh = readStateVec4(xb + colHigh);
+		let q4l = vec4<f32>(f32(qword & 0xfu), f32((qword >> 8u) & 0xfu), f32((qword >> 16u) & 0xfu), f32((qword >> 24u) & 0xfu));
+		let q4h = vec4<f32>(f32((qword >> 4u) & 0xfu), f32((qword >> 12u) & 0xfu), f32((qword >> 20u) & 0xfu), f32((qword >> 28u) & 0xfu));
+		sum = sum + dot(spLow * q4l - vec4<f32>(shLow), xl) + dot(spHigh * q4h - vec4<f32>(shHigh), xh);
+	}
+	return sum;
+}
+`,
+	}),
+	dotQ6_K: createWGSLFragment({
+		name: 'dotQ6_K',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let sbs = shape.columns / 256u;
+	let rowByte = shape.weights + row * sbs * 210u;
+	let hiShift = lane >> 4u;
+	var sum = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let blockBase = rowByte + sb * 210u;
+		let scale = widenHalf(readHalfAligned(blockBase + 208u));
+		for (var upper = 0u; upper < 2u; upper += 1u) {
+			let xb = start + sb * 256u + upper * 128u + lane;
+			let ql0 = readByte(blockBase + upper * 64u + lane);
+			let ql1 = readByte(blockBase + upper * 64u + 32u + lane);
+			let qh = readByte(blockBase + 128u + upper * 32u + lane);
+			let scOff = blockBase + 192u + upper * 8u + hiShift;
+			let f0 = signByte(readByte(scOff));
+			let f1 = signByte(readByte(scOff + 2u));
+			let f2 = signByte(readByte(scOff + 4u));
+			let f3 = signByte(readByte(scOff + 6u));
+			let c0 = i32((ql0 & 0xfu) | ((qh & 3u) << 4u)) - 32;
+			let c1 = i32((ql1 & 0xfu) | (((qh >> 2u) & 3u) << 4u)) - 32;
+			let c2 = i32((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32;
+			let c3 = i32((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32;
+			sum = sum + ((scale * f32(f0)) * f32(c0)) * readState(xb);
+			sum = sum + ((scale * f32(f1)) * f32(c1)) * readState(xb + 32u);
+			sum = sum + ((scale * f32(f2)) * f32(c2)) * readState(xb + 64u);
+			sum = sum + ((scale * f32(f3)) * f32(c3)) * readState(xb + 96u);
+		}
+	}
+	return sum;
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	dotQ6_KFast: createWGSLFragment({
+		name: 'dotQ6_KFast',
+		source: /* wgsl */ `
+fn dotRow(row: u32, lane: u32, start: u32) -> f32 {
+	let sbs = shape.columns / 256u;
+	let rowByte = shape.weights + row * sbs * 210u;
+	let scShift = (lane >> 4u) * 8u;
+	var sum = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let st = rowByte + sb * 210u;
+		let d = widenHalf(readHalfAligned(st + 208u));
+		let wA0 = readByte(st + lane);
+		let wA1 = readByte(st + 32u + lane);
+		let wB0 = readByte(st + 64u + lane);
+		let wB1 = readByte(st + 96u + lane);
+		let qh0 = readByte(st + 128u + lane);
+		let qh1 = readByte(st + 160u + lane);
+		let s0 = f32(signByte((readHalfAligned(st + 192u) >> scShift) & 0xffu));
+		let s1 = f32(signByte((readHalfAligned(st + 194u) >> scShift) & 0xffu));
+		let s2 = f32(signByte((readHalfAligned(st + 196u) >> scShift) & 0xffu));
+		let s3 = f32(signByte((readHalfAligned(st + 198u) >> scShift) & 0xffu));
+		let s4 = f32(signByte((readHalfAligned(st + 200u) >> scShift) & 0xffu));
+		let s5 = f32(signByte((readHalfAligned(st + 202u) >> scShift) & 0xffu));
+		let s6 = f32(signByte((readHalfAligned(st + 204u) >> scShift) & 0xffu));
+		let s7 = f32(signByte((readHalfAligned(st + 206u) >> scShift) & 0xffu));
+		let q0 = f32(i32((wA0 & 0xfu) | ((qh0 & 3u) << 4u)) - 32);
+		let q1 = f32(i32((wA1 & 0xfu) | (((qh0 >> 2u) & 3u) << 4u)) - 32);
+		let q2 = f32(i32((wA0 >> 4u) | (((qh0 >> 4u) & 3u) << 4u)) - 32);
+		let q3 = f32(i32((wA1 >> 4u) | (((qh0 >> 6u) & 3u) << 4u)) - 32);
+		let q4 = f32(i32((wB0 & 0xfu) | ((qh1 & 3u) << 4u)) - 32);
+		let q5 = f32(i32((wB1 & 0xfu) | (((qh1 >> 2u) & 3u) << 4u)) - 32);
+		let q6 = f32(i32((wB0 >> 4u) | (((qh1 >> 4u) & 3u) << 4u)) - 32);
+		let q7 = f32(i32((wB1 >> 4u) | (((qh1 >> 6u) & 3u) << 4u)) - 32);
+		let xb = start + sb * 256u + lane;
+		sum = sum + d * (
+			s0 * q0 * readState(xb) +
+			s1 * q1 * readState(xb + 32u) +
+			s2 * q2 * readState(xb + 64u) +
+			s3 * q3 * readState(xb + 96u) +
+			s4 * q4 * readState(xb + 128u) +
+			s5 * q5 * readState(xb + 160u) +
+			s6 * q6 * readState(xb + 192u) +
+			s7 * q7 * readState(xb + 224u)
+		);
+	}
+	return sum;
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	decodeMultiplyDot: createWGSLFragment({
+		name: 'decodeMultiplyDot',
+		source: /* wgsl */ `
+fn decodeMultiplyDot(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	for (var activation = 0u; activation < shape.count; activation += 1u) {
+		var sum = 0.0;
+		if (live) {
+			sum = dotRow(row, lane, shape.source + activation * shape.columns);
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + activation * shape.stride + row);
+	}
+}
+`,
+		uses: [WGSL_PLACE],
+	}),
+	decodeGateDot: createWGSLFragment({
+		name: 'decodeGateDot',
+		source: /* wgsl */ `
+fn decodeGateDot(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	for (var activation = 0u; activation < shape.count; activation += 1u) {
+		let start = shape.source + activation * shape.columns;
+		var sumGate = 0.0;
+		var sumUp = 0.0;
+		if (live) {
+			sumGate = dotRow(row, lane, start);
+			sumUp = dotRow(row + shape.rows, lane, start);
+		}
+		let g = reduceRow(invocation, dispatch, sumGate);
+		let u = reduceRow(invocation, dispatch, sumUp);
+		if (live && lane == 0u) {
+			state[shape.destination + activation * shape.stride + row] = (g / (1.0 + exp(-g))) * u;
+		}
+	}
+}
+`,
+		uses: [WGSL_PLACE],
+	}),
+	multiplyExpertsDot: createWGSLFragment({
+		name: 'multiplyExpertsDot',
+		source: /* wgsl */ `
+fn multiplyExpertsDot(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let blocks = (expert.rows + 7u) / 8u;
+	let group = readPlace(dispatch);
+	let item = group / blocks;
+	let row = (group % blocks) * 8u + local / 32u;
+	let lane = local % 32u;
+	let inside = item < expert.count && row < expert.rows;
+	var sum = 0.0;
+	if (inside && bindExpert(item)) {
+		sum = dotRow(row, lane, expert.source + (item / expert.spread) * expert.sourceStride);
+	}
+	lanes[local] = sum;
+	workgroupBarrier();
+	if (inside && lane == 0u) {
+		var total = 0.0;
+		for (var at = 0u; at < 32u; at += 1u) {
+			total = total + lanes[local + at];
+		}
+		writeExpert(expert.destination + item * expert.destinationStride + row, total);
+	}
+}
+`,
+		uses: [WGSL_PLACE],
+	}),
+	multiplyExpertsFast: createWGSLFragment({
+		name: 'multiplyExpertsFast',
+		source: /* wgsl */ `
+fn multiplyExpertsFast(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let blocks = (expert.rows + 7u) / 8u;
+	let group = readPlace(dispatch);
+	let item = group / blocks;
+	let row = (group % blocks) * 8u + local / 32u;
+	let lane = local % 32u;
+	let inside = item < expert.count && row < expert.rows;
+	var sum = 0.0;
+	if (inside && bindExpert(item)) {
+		sum = dotRow(row, lane, expert.source + (item / expert.spread) * expert.sourceStride);
+	}
+	let total = reduceExpertFast(invocation, dispatch, sum);
+	if (inside && lane == 0u) {
+		writeExpert(expert.destination + item * expert.destinationStride + row, total);
+	}
+}
+`,
+		uses: [WGSL_PLACE],
+	}),
+	expertGateHelpers: createWGSLFragment({
+		name: 'expertGateHelpers',
+		source: /* wgsl */ `
+fn readStateF32(address: u32) -> f32 {
+	return bitcast<f32>(state[address]);
+}
+
+fn readStateF32Vec4(address: u32) -> vec4<f32> {
+	return vec4<f32>(
+		bitcast<f32>(state[address]),
+		bitcast<f32>(state[address + 1u]),
+		bitcast<f32>(state[address + 2u]),
+		bitcast<f32>(state[address + 3u]),
+	);
+}
+
+fn readGateByte(address: u32) -> u32 {
+	return (gateWeights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
+}
+
+fn readGateHalfAligned(address: u32) -> u32 {
+	return (gateWeights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+}
+
+fn readUpByte(address: u32) -> u32 {
+	return (upWeights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
+}
+
+fn readUpHalfAligned(address: u32) -> u32 {
+	return (upWeights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+}
+
+fn signGateByte(value: u32) -> i32 {
+	return bitcast<i32>(value << 24u) >> 24u;
+}
+
+fn signGateBytes(word: u32) -> vec4<f32> {
+	let spread = vec4<u32>(word << 24u, word << 16u, word << 8u, word);
+	return vec4<f32>(bitcast<vec4<i32>>(spread) >> vec4<u32>(24u));
+}
+`,
+	}),
+	expertGateDriver: createWGSLFragment({
+		name: 'expertGateDriver',
+		source: /* wgsl */ `
+var<workgroup> lanesGate: array<f32, 256>;
+var<workgroup> lanesUp: array<f32, 256>;
+
+fn expertGateMain(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let blocks = (shape.rows + 7u) / 8u;
+	let group = readPlace(dispatch);
+	let item = group / blocks;
+	let row = (group % blocks) * 8u + local / 32u;
+	let lane = local % 32u;
+	let inside = item < shape.count && row < shape.rows;
+	var sums = vec2<f32>(0.0, 0.0);
+	if (inside) {
+		let chosen = state[shape.routes + item];
+		if (chosen < shape.experts) {
+			sums = dotGateUp(chosen, row, lane, shape.source + (item / shape.spread) * shape.sourceStride);
+		}
+	}
+	lanesGate[local] = sums.x;
+	lanesUp[local] = sums.y;
+	workgroupBarrier();
+	if (inside && lane == 0u) {
+		var g = 0.0;
+		var u = 0.0;
+		for (var at = 0u; at < 32u; at += 1u) {
+			g = g + lanesGate[local + at];
+			u = u + lanesUp[local + at];
+		}
+		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>((g / (1.0 + exp(-g))) * u);
+	}
+}
+`,
+		uses: [WGSL_PLACE],
+	}),
+	expertGateFastDriver: createWGSLFragment({
+		name: 'expertGateFastDriver',
+		source: /* wgsl */ `
+var<workgroup> lanesGate: array<f32, 256>;
+var<workgroup> lanesUp: array<f32, 256>;
+
+fn reduceGateFast(invocation: Invocation, dispatch: Dispatch, sumG: f32, sumU: f32) -> vec2<f32> {
+	let local = invocation.local_invocation_index;
+	let lane = local % 32u;
+	lanesGate[local] = sumG;
+	lanesUp[local] = sumU;
+	workgroupBarrier();
+	var g = 0.0;
+	var u = 0.0;
+	if (lane == 0u) {
+		for (var at = 0u; at < 32u; at += 1u) {
+			g = g + lanesGate[local + at];
+			u = u + lanesUp[local + at];
+		}
+	}
+	return vec2<f32>(g, u);
+}
+
+fn expertGateFast(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let blocks = (shape.rows + 7u) / 8u;
+	let group = readPlace(dispatch);
+	let item = group / blocks;
+	let row = (group % blocks) * 8u + local / 32u;
+	let lane = local % 32u;
+	let inside = item < shape.count && row < shape.rows;
+	var sums = vec2<f32>(0.0, 0.0);
+	if (inside) {
+		let chosen = state[shape.routes + item];
+		if (chosen < shape.experts) {
+			sums = dotGateUp(chosen, row, lane, shape.source + (item / shape.spread) * shape.sourceStride);
+		}
+	}
+	let total = reduceGateFast(invocation, dispatch, sums.x, sums.y);
+	if (inside && lane == 0u) {
+		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>((total.x / (1.0 + exp(-total.x))) * total.y);
+	}
+}
+`,
+		variant: {
+			extension: 'subgroups',
+			source: /* wgsl */ `
+var<workgroup> lanesGate: array<f32, 256>;
+var<workgroup> lanesUp: array<f32, 256>;
+
+fn reduceGateFast(invocation: Invocation, dispatch: Dispatch, sumG: f32, sumU: f32) -> vec2<f32> {
+	if (dispatch.subgroup_size == 32u) {
+		return vec2<f32>(subgroupAdd(sumG) + 0.0, subgroupAdd(sumU) + 0.0);
+	}
+	let local = invocation.local_invocation_index;
+	let lane = local % 32u;
+	let slot = local / 32u;
+	let sgG = subgroupAdd(sumG);
+	let sgU = subgroupAdd(sumU);
+	let first = invocation.subgroup_invocation_id == 0u;
+	lanesGate[local] = select(sumG, select(0.0, sgG, first), dispatch.subgroup_size < 32u);
+	lanesUp[local] = select(sumU, select(0.0, sgU, first), dispatch.subgroup_size < 32u);
+	workgroupBarrier();
+	var g = 0.0;
+	var u = 0.0;
+	if (lane == 0u) {
+		let base = slot * 32u;
+		for (var at = 0u; at < 32u; at += 1u) {
+			g = g + lanesGate[base + at];
+			u = u + lanesUp[base + at];
+		}
+	}
+	return vec2<f32>(g, u);
+}
+
+fn expertGateFast(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let blocks = (shape.rows + 7u) / 8u;
+	let group = readPlace(dispatch);
+	let item = group / blocks;
+	let row = (group % blocks) * 8u + local / 32u;
+	let lane = local % 32u;
+	let inside = item < shape.count && row < shape.rows;
+	var sums = vec2<f32>(0.0, 0.0);
+	if (inside) {
+		let chosen = state[shape.routes + item];
+		if (chosen < shape.experts) {
+			sums = dotGateUp(chosen, row, lane, shape.source + (item / shape.spread) * shape.sourceStride);
+		}
+	}
+	let total = reduceGateFast(invocation, dispatch, sums.x, sums.y);
+	if (inside && lane == 0u) {
+		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>((total.x / (1.0 + exp(-total.x))) * total.y);
+	}
+}
+`,
+		},
+		uses: [WGSL_PLACE],
+	}),
+	expertGateF32: createWGSLFragment({
+		name: 'expertGateF32',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let gBase = ((shape.gateWeights + chosen * shape.gateSpan) >> 2u) + row * shape.columns;
+	let uBase = ((shape.upWeights + chosen * shape.upSpan) >> 2u) + row * shape.columns;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var col = lane; col < shape.columns; col += 32u) {
+		let x = readStateF32(start + col);
+		sumG = sumG + bitcast<f32>(gateWeights[gBase + col]) * x;
+		sumU = sumU + bitcast<f32>(upWeights[uBase + col]) * x;
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+	}),
+	expertGateBF16: createWGSLFragment({
+		name: 'expertGateBF16',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let gBase = shape.gateWeights + chosen * shape.gateSpan + 2u * row * shape.columns;
+	let uBase = shape.upWeights + chosen * shape.upSpan + 2u * row * shape.columns;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var col = lane; col < shape.columns; col += 32u) {
+		let x = readStateF32(start + col);
+		sumG = sumG + bitcast<f32>(readGateHalfAligned(gBase + 2u * col) << 16u) * x;
+		sumU = sumU + bitcast<f32>(readUpHalfAligned(uBase + 2u * col) << 16u) * x;
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+	}),
+	expertGateBF16Fast: createWGSLFragment({
+		name: 'expertGateBF16Fast',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let pairs = shape.columns >> 1u;
+	let gWord = ((shape.gateWeights + chosen * shape.gateSpan) >> 2u) + row * pairs;
+	let uWord = ((shape.upWeights + chosen * shape.upSpan) >> 2u) + row * pairs;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var p = lane; p < pairs; p += 32u) {
+		let x0 = readStateF32(start + p * 2u);
+		let x1 = readStateF32(start + p * 2u + 1u);
+		let gw = gateWeights[gWord + p];
+		let uw = upWeights[uWord + p];
+		sumG = sumG + bitcast<f32>((gw & 0xffffu) << 16u) * x0 + bitcast<f32>(gw & 0xffff0000u) * x1;
+		sumU = sumU + bitcast<f32>((uw & 0xffffu) << 16u) * x0 + bitcast<f32>(uw & 0xffff0000u) * x1;
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+	}),
+	expertGateQ8_0: createWGSLFragment({
+		name: 'expertGateQ8_0',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let blocks = shape.columns / 32u;
+	let rowBlocks = row * blocks;
+	let gByte = shape.gateWeights + chosen * shape.gateSpan + row * shape.columns;
+	let gScale = shape.gateScales + chosen * shape.gatePitch;
+	let uByte = shape.upWeights + chosen * shape.upSpan + row * shape.columns;
+	let uScale = shape.upScales + chosen * shape.upPitch;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var b = 0u; b < blocks; b += 1u) {
+		let ga = gScale + 2u * (rowBlocks + b);
+		let ua = uScale + 2u * (rowBlocks + b);
+		let gs = widenHalf((gateScales[ga >> 2u] >> ((ga & 2u) * 8u)) & 0xffffu);
+		let us = widenHalf((upScales[ua >> 2u] >> ((ua & 2u) * 8u)) & 0xffffu);
+		let column = b * 32u + lane;
+		let x = readStateF32(start + column);
+		sumG = sumG + (f32(signGateByte(readGateByte(gByte + column))) * gs) * x;
+		sumU = sumU + (f32(signGateByte(readUpByte(uByte + column))) * us) * x;
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	expertGateQ8_0Fast: createWGSLFragment({
+		name: 'expertGateQ8_0Fast',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let blocks = shape.columns / 32u;
+	let rowBlocks = row * blocks;
+	let gCodes = ((shape.gateWeights + chosen * shape.gateSpan) >> 2u) + row * (shape.columns >> 2u);
+	let gScale = shape.gateScales + chosen * shape.gatePitch;
+	let uCodes = ((shape.upWeights + chosen * shape.upSpan) >> 2u) + row * (shape.columns >> 2u);
+	let uScale = shape.upScales + chosen * shape.upPitch;
+	let blockOff = lane >> 3u;
+	let colOff = (lane & 7u) * 4u;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var bBase = 0u; bBase < blocks; bBase += 4u) {
+		let b = bBase + blockOff;
+		if (b < blocks) {
+			let wIdx = bBase * 8u + lane;
+			let xv = readStateF32Vec4(start + b * 32u + colOff);
+			let ga = gScale + 2u * (rowBlocks + b);
+			let ua = uScale + 2u * (rowBlocks + b);
+			let gp = unpack2x16float(gateScales[ga >> 2u]);
+			let up = unpack2x16float(upScales[ua >> 2u]);
+			let gs = select(gp.x, gp.y, (ga & 2u) != 0u);
+			let us = select(up.x, up.y, (ua & 2u) != 0u);
+			sumG = sumG + dot(signGateBytes(gateWeights[gCodes + wIdx]), xv) * gs;
+			sumU = sumU + dot(signGateBytes(upWeights[uCodes + wIdx]), xv) * us;
+		}
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+	}),
+	expertGateQ5_0: createWGSLFragment({
+		name: 'expertGateQ5_0',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let blocks = shape.columns / 32u;
+	let rowBlocks = row * blocks;
+	let halfIdx = lane % 16u;
+	let gBase = shape.gateWeights + chosen * shape.gateSpan;
+	let uBase = shape.upWeights + chosen * shape.upSpan;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var b = 0u; b < blocks; b += 1u) {
+		let off = (rowBlocks + b) * 22u;
+		let gb = gBase + off;
+		let ub = uBase + off;
+		let gs = widenHalf(readGateHalfAligned(gb));
+		let us = widenHalf(readUpHalfAligned(ub));
+		let gf = readGateHalfAligned(gb + 2u) | (readGateHalfAligned(gb + 4u) << 16u);
+		let uf = readUpHalfAligned(ub + 2u) | (readUpHalfAligned(ub + 4u) << 16u);
+		let gp = readGateByte(gb + 6u + halfIdx);
+		let up = readUpByte(ub + 6u + halfIdx);
+		var gc: u32;
+		var uc: u32;
+		if (lane < 16u) {
+			gc = (gp & 0xfu) | (((gf >> lane) << 4u) & 0x10u);
+			uc = (up & 0xfu) | (((uf >> lane) << 4u) & 0x10u);
+		} else {
+			gc = (gp >> 4u) | ((gf >> (lane - 4u)) & 0x10u);
+			uc = (up >> 4u) | ((uf >> (lane - 4u)) & 0x10u);
+		}
+		let x = readStateF32(start + b * 32u + lane);
+		sumG = sumG + (f32(i32(gc) - 16) * gs) * x;
+		sumU = sumU + (f32(i32(uc) - 16) * us) * x;
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	expertGateQ4_K: createWGSLFragment({
+		name: 'expertGateQ4_K',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let sbs = shape.columns / 256u;
+	let rowWords = row * sbs * 36u;
+	let gWord = ((shape.gateWeights + chosen * shape.gateSpan) >> 2u) + rowWords;
+	let uWord = ((shape.upWeights + chosen * shape.upSpan) >> 2u) + rowWords;
+	let shiftBits = (lane & 3u) * 8u;
+	let laneWord = lane >> 2u;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let gw = gWord + sb * 36u;
+		let uw = uWord + sb * 36u;
+		let gw0 = gateWeights[gw];
+		let gd = widenHalf(gw0 & 0xffffu);
+		let gmin = widenHalf(gw0 >> 16u);
+		let gw1 = gateWeights[gw + 1u];
+		let gw2 = gateWeights[gw + 2u];
+		let gw3 = gateWeights[gw + 3u];
+		let uw0 = upWeights[uw];
+		let ud = widenHalf(uw0 & 0xffffu);
+		let umin = widenHalf(uw0 >> 16u);
+		let uw1 = upWeights[uw + 1u];
+		let uw2 = upWeights[uw + 2u];
+		let uw3 = upWeights[uw + 3u];
+		let xb = start + sb * 256u + lane;
+		for (var run = 0u; run < 4u; run += 1u) {
+			let col = xb + run * 64u;
+			let x0 = readStateF32(col);
+			let x1 = readStateF32(col + 32u);
+			let gpm0 = unpackScaleMin(gw1, gw2, gw3, 2u * run);
+			let gpm1 = unpackScaleMin(gw1, gw2, gw3, 2u * run + 1u);
+			let gp = (gateWeights[gw + 4u + run * 8u + laneWord] >> shiftBits) & 0xffu;
+			sumG = sumG + ((gd * f32(gpm0.x)) * f32(gp & 0xfu) - (gmin * f32(gpm0.y))) * x0;
+			sumG = sumG + ((gd * f32(gpm1.x)) * f32(gp >> 4u) - (gmin * f32(gpm1.y))) * x1;
+			let upm0 = unpackScaleMin(uw1, uw2, uw3, 2u * run);
+			let upm1 = unpackScaleMin(uw1, uw2, uw3, 2u * run + 1u);
+			let up = (upWeights[uw + 4u + run * 8u + laneWord] >> shiftBits) & 0xffu;
+			sumU = sumU + ((ud * f32(upm0.x)) * f32(up & 0xfu) - (umin * f32(upm0.y))) * x0;
+			sumU = sumU + ((ud * f32(upm1.x)) * f32(up >> 4u) - (umin * f32(upm1.y))) * x1;
+		}
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+	}),
+	expertGateQ4_KFast: createWGSLFragment({
+		name: 'expertGateQ4_KFast',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let sbs = shape.columns / 256u;
+	let rowWords = row * sbs * 36u;
+	let gWord = ((shape.gateWeights + chosen * shape.gateSpan) >> 2u) + rowWords;
+	let uWord = ((shape.upWeights + chosen * shape.upSpan) >> 2u) + rowWords;
+	let run = lane / 8u;
+	let k = lane & 7u;
+	let colLow = run * 64u + k * 4u;
+	let colHigh = colLow + 32u;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let xb = start + sb * 256u;
+		let xl = readStateF32Vec4(xb + colLow);
+		let xh = readStateF32Vec4(xb + colHigh);
+		let gw = gWord + sb * 36u;
+		let gw0 = gateWeights[gw];
+		let gd = widenHalf(gw0 & 0xffffu);
+		let gmin = widenHalf(gw0 >> 16u);
+		let gw1 = gateWeights[gw + 1u];
+		let gw2 = gateWeights[gw + 2u];
+		let gw3 = gateWeights[gw + 3u];
+		let gpmL = unpackScaleMin(gw1, gw2, gw3, 2u * run);
+		let gpmH = unpackScaleMin(gw1, gw2, gw3, 2u * run + 1u);
+		let gq = gateWeights[gw + 4u + lane];
+		let g4l = vec4<f32>(f32(gq & 0xfu), f32((gq >> 8u) & 0xfu), f32((gq >> 16u) & 0xfu), f32((gq >> 24u) & 0xfu));
+		let g4h = vec4<f32>(f32((gq >> 4u) & 0xfu), f32((gq >> 12u) & 0xfu), f32((gq >> 20u) & 0xfu), f32((gq >> 28u) & 0xfu));
+		sumG = sumG + dot((gd * f32(gpmL.x)) * g4l - vec4<f32>(gmin * f32(gpmL.y)), xl) +
+			dot((gd * f32(gpmH.x)) * g4h - vec4<f32>(gmin * f32(gpmH.y)), xh);
+		let uw = uWord + sb * 36u;
+		let uw0 = upWeights[uw];
+		let ud = widenHalf(uw0 & 0xffffu);
+		let umin = widenHalf(uw0 >> 16u);
+		let uw1 = upWeights[uw + 1u];
+		let uw2 = upWeights[uw + 2u];
+		let uw3 = upWeights[uw + 3u];
+		let upmL = unpackScaleMin(uw1, uw2, uw3, 2u * run);
+		let upmH = unpackScaleMin(uw1, uw2, uw3, 2u * run + 1u);
+		let uq = upWeights[uw + 4u + lane];
+		let u4l = vec4<f32>(f32(uq & 0xfu), f32((uq >> 8u) & 0xfu), f32((uq >> 16u) & 0xfu), f32((uq >> 24u) & 0xfu));
+		let u4h = vec4<f32>(f32((uq >> 4u) & 0xfu), f32((uq >> 12u) & 0xfu), f32((uq >> 20u) & 0xfu), f32((uq >> 28u) & 0xfu));
+		sumU = sumU + dot((ud * f32(upmL.x)) * u4l - vec4<f32>(umin * f32(upmL.y)), xl) +
+			dot((ud * f32(upmH.x)) * u4h - vec4<f32>(umin * f32(upmH.y)), xh);
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+	}),
+	expertGateQ6_K: createWGSLFragment({
+		name: 'expertGateQ6_K',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let sbs = shape.columns / 256u;
+	let rowBytes = row * sbs * 210u;
+	let gBase = shape.gateWeights + chosen * shape.gateSpan + rowBytes;
+	let uBase = shape.upWeights + chosen * shape.upSpan + rowBytes;
+	let hiShift = lane >> 4u;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let gb = gBase + sb * 210u;
+		let ub = uBase + sb * 210u;
+		let gd = widenHalf(readGateHalfAligned(gb + 208u));
+		let ud = widenHalf(readUpHalfAligned(ub + 208u));
+		for (var upper = 0u; upper < 2u; upper += 1u) {
+			let xb = start + sb * 256u + upper * 128u + lane;
+			let x0 = readStateF32(xb);
+			let x1 = readStateF32(xb + 32u);
+			let x2 = readStateF32(xb + 64u);
+			let x3 = readStateF32(xb + 96u);
+			let gql0 = readGateByte(gb + upper * 64u + lane);
+			let gql1 = readGateByte(gb + upper * 64u + 32u + lane);
+			let gqh = readGateByte(gb + 128u + upper * 32u + lane);
+			let gsOff = gb + 192u + upper * 8u + hiShift;
+			sumG = sumG + ((gd * f32(signGateByte(readGateByte(gsOff)))) * f32(i32((gql0 & 0xfu) | ((gqh & 3u) << 4u)) - 32)) * x0;
+			sumG = sumG + ((gd * f32(signGateByte(readGateByte(gsOff + 2u)))) * f32(i32((gql1 & 0xfu) | (((gqh >> 2u) & 3u) << 4u)) - 32)) * x1;
+			sumG = sumG + ((gd * f32(signGateByte(readGateByte(gsOff + 4u)))) * f32(i32((gql0 >> 4u) | (((gqh >> 4u) & 3u) << 4u)) - 32)) * x2;
+			sumG = sumG + ((gd * f32(signGateByte(readGateByte(gsOff + 6u)))) * f32(i32((gql1 >> 4u) | (((gqh >> 6u) & 3u) << 4u)) - 32)) * x3;
+			let uql0 = readUpByte(ub + upper * 64u + lane);
+			let uql1 = readUpByte(ub + upper * 64u + 32u + lane);
+			let uqh = readUpByte(ub + 128u + upper * 32u + lane);
+			let usOff = ub + 192u + upper * 8u + hiShift;
+			sumU = sumU + ((ud * f32(signGateByte(readUpByte(usOff)))) * f32(i32((uql0 & 0xfu) | ((uqh & 3u) << 4u)) - 32)) * x0;
+			sumU = sumU + ((ud * f32(signGateByte(readUpByte(usOff + 2u)))) * f32(i32((uql1 & 0xfu) | (((uqh >> 2u) & 3u) << 4u)) - 32)) * x1;
+			sumU = sumU + ((ud * f32(signGateByte(readUpByte(usOff + 4u)))) * f32(i32((uql0 >> 4u) | (((uqh >> 4u) & 3u) << 4u)) - 32)) * x2;
+			sumU = sumU + ((ud * f32(signGateByte(readUpByte(usOff + 6u)))) * f32(i32((uql1 >> 4u) | (((uqh >> 6u) & 3u) << 4u)) - 32)) * x3;
+		}
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	expertGateQ6_KFast: createWGSLFragment({
+		name: 'expertGateQ6_KFast',
+		source: /* wgsl */ `
+fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
+	let sbs = shape.columns / 256u;
+	let rowBytes = row * sbs * 210u;
+	let gBase = shape.gateWeights + chosen * shape.gateSpan + rowBytes;
+	let uBase = shape.upWeights + chosen * shape.upSpan + rowBytes;
+	let scShift = (lane >> 4u) * 8u;
+	var sumG = 0.0;
+	var sumU = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let xb = start + sb * 256u + lane;
+		let x0 = readStateF32(xb);
+		let x1 = readStateF32(xb + 32u);
+		let x2 = readStateF32(xb + 64u);
+		let x3 = readStateF32(xb + 96u);
+		let x4 = readStateF32(xb + 128u);
+		let x5 = readStateF32(xb + 160u);
+		let x6 = readStateF32(xb + 192u);
+		let x7 = readStateF32(xb + 224u);
+		let gb = gBase + sb * 210u;
+		let gd = widenHalf(readGateHalfAligned(gb + 208u));
+		let ga0 = readGateByte(gb + lane);
+		let ga1 = readGateByte(gb + 32u + lane);
+		let gb0 = readGateByte(gb + 64u + lane);
+		let gb1 = readGateByte(gb + 96u + lane);
+		let gqh0 = readGateByte(gb + 128u + lane);
+		let gqh1 = readGateByte(gb + 160u + lane);
+		sumG = sumG + gd * (
+			f32(signGateByte((readGateHalfAligned(gb + 192u) >> scShift) & 0xffu)) * f32(i32((ga0 & 0xfu) | ((gqh0 & 3u) << 4u)) - 32) * x0 +
+			f32(signGateByte((readGateHalfAligned(gb + 194u) >> scShift) & 0xffu)) * f32(i32((ga1 & 0xfu) | (((gqh0 >> 2u) & 3u) << 4u)) - 32) * x1 +
+			f32(signGateByte((readGateHalfAligned(gb + 196u) >> scShift) & 0xffu)) * f32(i32((ga0 >> 4u) | (((gqh0 >> 4u) & 3u) << 4u)) - 32) * x2 +
+			f32(signGateByte((readGateHalfAligned(gb + 198u) >> scShift) & 0xffu)) * f32(i32((ga1 >> 4u) | (((gqh0 >> 6u) & 3u) << 4u)) - 32) * x3 +
+			f32(signGateByte((readGateHalfAligned(gb + 200u) >> scShift) & 0xffu)) * f32(i32((gb0 & 0xfu) | ((gqh1 & 3u) << 4u)) - 32) * x4 +
+			f32(signGateByte((readGateHalfAligned(gb + 202u) >> scShift) & 0xffu)) * f32(i32((gb1 & 0xfu) | (((gqh1 >> 2u) & 3u) << 4u)) - 32) * x5 +
+			f32(signGateByte((readGateHalfAligned(gb + 204u) >> scShift) & 0xffu)) * f32(i32((gb0 >> 4u) | (((gqh1 >> 4u) & 3u) << 4u)) - 32) * x6 +
+			f32(signGateByte((readGateHalfAligned(gb + 206u) >> scShift) & 0xffu)) * f32(i32((gb1 >> 4u) | (((gqh1 >> 6u) & 3u) << 4u)) - 32) * x7
+		);
+		let ub = uBase + sb * 210u;
+		let ud = widenHalf(readUpHalfAligned(ub + 208u));
+		let ua0 = readUpByte(ub + lane);
+		let ua1 = readUpByte(ub + 32u + lane);
+		let ub0 = readUpByte(ub + 64u + lane);
+		let ub1 = readUpByte(ub + 96u + lane);
+		let uqh0 = readUpByte(ub + 128u + lane);
+		let uqh1 = readUpByte(ub + 160u + lane);
+		sumU = sumU + ud * (
+			f32(signGateByte((readUpHalfAligned(ub + 192u) >> scShift) & 0xffu)) * f32(i32((ua0 & 0xfu) | ((uqh0 & 3u) << 4u)) - 32) * x0 +
+			f32(signGateByte((readUpHalfAligned(ub + 194u) >> scShift) & 0xffu)) * f32(i32((ua1 & 0xfu) | (((uqh0 >> 2u) & 3u) << 4u)) - 32) * x1 +
+			f32(signGateByte((readUpHalfAligned(ub + 196u) >> scShift) & 0xffu)) * f32(i32((ua0 >> 4u) | (((uqh0 >> 4u) & 3u) << 4u)) - 32) * x2 +
+			f32(signGateByte((readUpHalfAligned(ub + 198u) >> scShift) & 0xffu)) * f32(i32((ua1 >> 4u) | (((uqh0 >> 6u) & 3u) << 4u)) - 32) * x3 +
+			f32(signGateByte((readUpHalfAligned(ub + 200u) >> scShift) & 0xffu)) * f32(i32((ub0 & 0xfu) | ((uqh1 & 3u) << 4u)) - 32) * x4 +
+			f32(signGateByte((readUpHalfAligned(ub + 202u) >> scShift) & 0xffu)) * f32(i32((ub1 & 0xfu) | (((uqh1 >> 2u) & 3u) << 4u)) - 32) * x5 +
+			f32(signGateByte((readUpHalfAligned(ub + 204u) >> scShift) & 0xffu)) * f32(i32((ub0 >> 4u) | (((uqh1 >> 4u) & 3u) << 4u)) - 32) * x6 +
+			f32(signGateByte((readUpHalfAligned(ub + 206u) >> scShift) & 0xffu)) * f32(i32((ub1 >> 4u) | (((uqh1 >> 6u) & 3u) << 4u)) - 32) * x7
+		);
+	}
+	return vec2<f32>(sumG, sumU);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	routeFusedBody: createWGSLFragment({
+		name: 'routeFusedBody',
+		source: /* wgsl */ `
+var<workgroup> wgLogits: array<f32, 64>;
+var<workgroup> lanes: array<f32, 256>;
+var<workgroup> eighths: array<f32, 64>;
+
+fn reduceRouterRow(invocation: Invocation, dispatch: Dispatch, sum: f32) -> f32 {
+	let local = invocation.local_invocation_index;
+	let slot = local / 32u;
+	let lane = local % 32u;
+	lanes[local] = sum;
+	workgroupBarrier();
+	if (lane < 8u) {
+		let at = slot * 32u + lane * 4u;
+		eighths[slot * 8u + lane] = lanes[at] + lanes[at + 1u] + lanes[at + 2u] + lanes[at + 3u];
+	}
+	workgroupBarrier();
+	var total = 0.0;
+	if (lane == 0u) {
+		for (var part = 0u; part < 8u; part += 1u) {
+			total = total + eighths[slot * 8u + part];
+		}
+	}
+	return total;
+}
+
+fn routeFused(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let slot = local / 32u;
+	let lane = local % 32u;
+	let passes = (shape.experts + 7u) / 8u;
+	let baseWord = shape.weights >> 2u;
+	for (var p = 0u; p < passes; p += 1u) {
+		let expert = p * 8u + slot;
+		let live = expert < shape.experts;
+		var sum = 0.0;
+		if (live) {
+			let rowWord = baseWord + expert * shape.columns;
+			for (var col = lane; col < shape.columns; col += 32u) {
+				sum = sum + bitcast<f32>(weights[rowWord + col]) * bitcast<f32>(state[shape.source + col]);
+			}
+		}
+		let total = reduceRouterRow(invocation, dispatch, sum);
+		if (live && lane == 0u) {
+			wgLogits[expert] = total;
+			state[shape.logits + expert] = bitcast<u32>(total);
+		}
+	}
+	workgroupBarrier();
+	if (local == 0u) {
+		var fault = 0u;
+		var peak = -3.4028234663852886e38;
+		for (var e = 0u; e < shape.experts; e += 1u) {
+			let val = wgLogits[e];
+			let bits = bitcast<u32>(val);
+			fault = fault | select(0u, 1u, (bits & 0x7f800000u) == 0x7f800000u);
+			peak = max(peak, val);
+		}
+		var mass = 0.0;
+		var probs: array<f32, 64>;
+		for (var e = 0u; e < shape.experts; e += 1u) {
+			let ex = exp(wgLogits[e] - peak);
+			probs[e] = ex;
+			mass = mass + ex;
+		}
+		for (var e = 0u; e < shape.experts; e += 1u) {
+			probs[e] = probs[e] / mass;
+		}
+		var bound = 3.4028234663852886e38;
+		var last = 0u;
+		var selected = 0.0;
+		var words0 = 0u;
+		var words1 = 0u;
+		for (var slotIdx = 0u; slotIdx < shape.used; slotIdx += 1u) {
+			var best = shape.experts;
+			var top = 0.0;
+			for (var e = 0u; e < shape.experts; e += 1u) {
+				let prob = probs[e];
+				let followsBound = prob < bound || (prob == bound && e > last);
+				if (followsBound && (best == shape.experts || prob > top)) {
+					best = e;
+					top = prob;
+				}
+			}
+			if (best == shape.experts) {
+				best = slotIdx;
+				top = 0.0;
+			}
+			fault = fault | select(0u, 1u, best >= shape.experts);
+			if (best < 32u) {
+				words0 = words0 | (1u << best);
+			} else if (best < shape.experts) {
+				words1 = words1 | (1u << (best - 32u));
+			}
+			state[shape.routes + slotIdx] = best;
+			state[shape.weightsOut + slotIdx] = bitcast<u32>(top);
+			selected = selected + top;
+			bound = top;
+			last = best;
+		}
+		for (var slotIdx = 0u; slotIdx < shape.used; slotIdx += 1u) {
+			let at = shape.weightsOut + slotIdx;
+			let w = select(1.0 / f32(shape.used), bitcast<f32>(state[at]) / selected, selected > 0.0);
+			state[at] = bitcast<u32>(w);
+		}
+		state[shape.fault] = state[shape.fault] | fault;
+		state[shape.mask] = words0;
+		if (shape.experts > 32u) {
+			state[shape.mask + 1u] = words1;
+		}
+	}
+}
+`,
+		variant: {
+			extension: 'subgroups',
+			source: /* wgsl */ `
+var<workgroup> wgLogits: array<f32, 64>;
+var<workgroup> lanes: array<f32, 256>;
+
+fn reduceRouterRow(invocation: Invocation, dispatch: Dispatch, sum: f32) -> f32 {
+	if (dispatch.subgroup_size == 32u) {
+		return subgroupAdd(sum) + 0.0;
+	}
+	let local = invocation.local_invocation_index;
+	let slot = local / 32u;
+	let lane = local % 32u;
+	let sgSum = subgroupAdd(sum);
+	let first = select(0.0, sgSum, invocation.subgroup_invocation_id == 0u);
+	lanes[local] = select(sum, first, dispatch.subgroup_size < 32u);
+	workgroupBarrier();
+	var total = 0.0;
+	if (lane == 0u) {
+		let base = slot * 32u;
+		for (var i = 0u; i < 32u; i += 1u) {
+			total = total + lanes[base + i];
+		}
+	}
+	workgroupBarrier();
+	return total;
+}
+
+fn routeFused(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let slot = local / 32u;
+	let lane = local % 32u;
+	let passes = (shape.experts + 7u) / 8u;
+	let baseWord = shape.weights >> 2u;
+	for (var p = 0u; p < passes; p += 1u) {
+		let expert = p * 8u + slot;
+		let live = expert < shape.experts;
+		var sum = 0.0;
+		if (live) {
+			let rowWord = baseWord + expert * shape.columns;
+			for (var col = lane; col < shape.columns; col += 32u) {
+				sum = sum + bitcast<f32>(weights[rowWord + col]) * bitcast<f32>(state[shape.source + col]);
+			}
+		}
+		let total = reduceRouterRow(invocation, dispatch, sum);
+		if (live && lane == 0u) {
+			wgLogits[expert] = total;
+			state[shape.logits + expert] = bitcast<u32>(total);
+		}
+	}
+	workgroupBarrier();
+	if (local == 0u) {
+		var fault = 0u;
+		var peak = -3.4028234663852886e38;
+		for (var e = 0u; e < shape.experts; e += 1u) {
+			let val = wgLogits[e];
+			let bits = bitcast<u32>(val);
+			fault = fault | select(0u, 1u, (bits & 0x7f800000u) == 0x7f800000u);
+			peak = max(peak, val);
+		}
+		var mass = 0.0;
+		var probs: array<f32, 64>;
+		for (var e = 0u; e < shape.experts; e += 1u) {
+			let ex = exp(wgLogits[e] - peak);
+			probs[e] = ex;
+			mass = mass + ex;
+		}
+		for (var e = 0u; e < shape.experts; e += 1u) {
+			probs[e] = probs[e] / mass;
+		}
+		var bound = 3.4028234663852886e38;
+		var last = 0u;
+		var selected = 0.0;
+		var words0 = 0u;
+		var words1 = 0u;
+		for (var slotIdx = 0u; slotIdx < shape.used; slotIdx += 1u) {
+			var best = shape.experts;
+			var top = 0.0;
+			for (var e = 0u; e < shape.experts; e += 1u) {
+				let prob = probs[e];
+				let followsBound = prob < bound || (prob == bound && e > last);
+				if (followsBound && (best == shape.experts || prob > top)) {
+					best = e;
+					top = prob;
+				}
+			}
+			if (best == shape.experts) {
+				best = slotIdx;
+				top = 0.0;
+			}
+			fault = fault | select(0u, 1u, best >= shape.experts);
+			if (best < 32u) {
+				words0 = words0 | (1u << best);
+			} else if (best < shape.experts) {
+				words1 = words1 | (1u << (best - 32u));
+			}
+			state[shape.routes + slotIdx] = best;
+			state[shape.weightsOut + slotIdx] = bitcast<u32>(top);
+			selected = selected + top;
+			bound = top;
+			last = best;
+		}
+		for (var slotIdx = 0u; slotIdx < shape.used; slotIdx += 1u) {
+			let at = shape.weightsOut + slotIdx;
+			let w = select(1.0 / f32(shape.used), bitcast<f32>(state[at]) / selected, selected > 0.0);
+			state[at] = bitcast<u32>(w);
+		}
+		state[shape.fault] = state[shape.fault] | fault;
+		state[shape.mask] = words0;
+		if (shape.experts > 32u) {
+			state[shape.mask + 1u] = words1;
+		}
+	}
+}
+`,
+		},
 	}),
 	multiplyExperts: createWGSLFragment({
 		name: 'multiplyExperts',
@@ -6037,6 +7412,56 @@ fn readScore(query: u32, key: u32) -> f32 {
 `,
 		uses: [WGSL_PEAK],
 	}),
+	attentionSlot: createWGSLFragment({
+		name: 'attentionSlot',
+		source: /* wgsl */ `
+var<workgroup> masses: array<f32, 64>;
+
+fn readScoreSlot(query: u32, key: u32) -> f32 {
+	var sum = 0.0;
+	for (var lane = 0u; lane < shape.width; lane += 1u) {
+		sum = sum + state[query + lane] * cache[key + lane];
+	}
+	return sum * bitcast<f32>(shape.scale);
+}
+`,
+		uses: [WGSL_PEAK],
+	}),
+	q80BatchTile: createWGSLFragment({
+		name: 'q80BatchTile',
+		source: /* wgsl */ `
+var<workgroup> actTile: array<f32, 1024>;
+
+fn loadActTile(local: u32, srcBase: u32, batch: u32, bBase: u32) {
+	let colOrigin = bBase * 32u;
+	for (var step = 0u; step < 4u; step += 1u) {
+		let idx = local + step * 256u;
+		let act = idx >> 7u;
+		let c = idx & 127u;
+		let col = colOrigin + c;
+		var v = 0.0;
+		if (act < batch && col < shape.columns) {
+			v = state[srcBase + act * shape.columns + col];
+		}
+		actTile[act * 128u + (c & 3u) * 32u + (c >> 2u)] = v;
+	}
+}
+
+fn readActTileVec4(act: u32, lane: u32) -> vec4<f32> {
+	let base = act * 128u + lane;
+	return vec4<f32>(actTile[base], actTile[base + 32u], actTile[base + 64u], actTile[base + 96u]);
+}
+`,
+	}),
+	recurTile: createWGSLFragment({
+		name: 'recurTile',
+		source: /* wgsl */ `
+var<workgroup> sTile: array<f32, 2048>;
+var<workgroup> kTile: array<f32, 128>;
+var<workgroup> qTile: array<f32, 128>;
+var<workgroup> p4: array<f32, 64>;
+`,
+	}),
 	logOnePlus: createWGSLFragment({
 		name: 'logOnePlus',
 		source: /* wgsl */ `
@@ -6112,16 +7537,17 @@ fn joinFlags(invocation: Invocation, value: u32) -> u32 {
 
 /**
  * Maps each graphics forward pass family, then each weight format, then each entry to the
- * `@orkestrel/wgsl` program that runs it: 18 `multiply` programs, 12 `transpose`, 6 `embed`, and
- * 12 `expert`.
+ * `@orkestrel/wgsl` program that runs it: 36 `multiply` programs, 12 `transpose`, 6 `embed`,
+ * 18 `expert`, and 12 `expertGate` (84 programs in all).
  *
  * @remarks
  * Every program names its entry `main`, the function its fragment's entry body calls, and takes its
- * program name from its family, format, and entry. `multiply` and `transpose` read the uniform
- * `shape` over `PASS_SHAPES`, and `expert` reads `expert` over `PASS_SHAPES.expert`, whose readers
- * read the private `shape` `bindExpert` points at the routed expert's matrix. `multiply` runs
- * `decode` and `tile32` and `tile` at 256 invocations; `transpose` runs `decode` at 64 and `tile32`
- * at 256; `embed` runs `main` at 64; `expert` runs `main` at 256 and `gradient` at 64. The `embed`
+ * program name from its family, format, and entry. `multiply`, `transpose`, and `expertGate` read
+ * the uniform `shape` over `PASS_SHAPES`, and `expert` reads `expert` over `PASS_SHAPES.expert`,
+ * whose readers read the private `shape` `bindExpert` points at the routed expert's matrix.
+ * `multiply` runs `decode`, `fast`, `gate`, `gateFast`, `tile32`, and `tile` at 256 invocations;
+ * `transpose` runs `decode` at 64 and `tile32` at 256; `embed` runs `main` at 64; `expert` runs
+ * `main` and `fast` at 256 and `gradient` at 64; and `expertGate` runs `main` and `fast` at 256. The `embed`
  * and `expert` state binds as words, so a token id or a routed index reads as an integer and a
  * float reads through `bitcast<f32>`. `Q8_0` adds the `scales` slot its reader reads, and its
  * `multiply` decode and tiles use the four-lane `vector` helpers over `repackQ8_0Run`'s layout.
@@ -6193,6 +7619,66 @@ export const FORWARD_FAMILIES: {
 					}),
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'multiply.F32.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.readerF32,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotF32,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
+				],
+			}),
+			gate: createWGSLProgram({
+				name: 'multiply.F32.gate',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.readerF32,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotF32,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+			gateFast: createWGSLProgram({
+				name: 'multiply.F32.gateFast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.readerF32,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotF32,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
 		}),
 		BF16: Object.freeze({
 			decode: createWGSLProgram({
@@ -6200,7 +7686,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiply(invocation, dispatch);',
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -6209,9 +7695,10 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerBF16,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotBF16,
 					FORWARD_FRAGMENTS.row,
-					FORWARD_FRAGMENTS.decodeMultiply,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
 				],
 			}),
 			tile32: createWGSLProgram({
@@ -6240,6 +7727,64 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.bytes,
 					FORWARD_FRAGMENTS.readerBF16,
 					FORWARD_FRAGMENTS.multiplyTile,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'multiply.BF16.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotBF16Fast,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
+				],
+			}),
+			gate: createWGSLProgram({
+				name: 'multiply.BF16.gate',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotBF16,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+			gateFast: createWGSLProgram({
+				name: 'multiply.BF16.gateFast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotBF16Fast,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
 				],
 			}),
 		}),
@@ -6293,6 +7838,282 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.q80MultiplyTile,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'multiply.Q8_0.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	let blocks = shape.columns / 32u;
+	let codes = (shape.weights >> 2u) + row * (shape.columns >> 2u);
+	let rowBlocks = row * blocks;
+	let blockOff = lane >> 3u;
+	let colOff = (lane & 7u) * 4u;
+	if (shape.count == 1u) {
+		var sum = 0.0;
+		if (live) {
+			for (var bBase = 0u; bBase < blocks; bBase += 4u) {
+				let b = bBase + blockOff;
+				if (b < blocks) {
+					let word = weights[codes + bBase * 8u + lane];
+					let col = shape.source + b * 32u + colOff;
+					let scAddr = shape.scales + 2u * (rowBlocks + b);
+					let scPair = unpack2x16float(scales[scAddr >> 2u]);
+					let sc = select(scPair.x, scPair.y, (scAddr & 2u) != 0u);
+					sum = sum + dot(signBytes(word), readStateVec4(col)) * sc;
+				}
+			}
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + row);
+		return;
+	}
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var s0 = 0.0;
+		var s1 = 0.0;
+		var s2 = 0.0;
+		var s3 = 0.0;
+		var s4 = 0.0;
+		var s5 = 0.0;
+		var s6 = 0.0;
+		var s7 = 0.0;
+		for (var bBase = 0u; bBase < blocks; bBase += 4u) {
+			loadActTile(local, srcBase, batch, bBase);
+			workgroupBarrier();
+			if (live) {
+				let b = bBase + blockOff;
+				if (b < blocks) {
+					let word = weights[codes + bBase * 8u + lane];
+					let scAddr = shape.scales + 2u * (rowBlocks + b);
+					let scPair = unpack2x16float(scales[scAddr >> 2u]);
+					let sc = select(scPair.x, scPair.y, (scAddr & 2u) != 0u);
+					let wv = signBytes(word) * sc;
+					s0 = s0 + dot(wv, readActTileVec4(0u, lane));
+					s1 = s1 + dot(wv, readActTileVec4(1u, lane));
+					s2 = s2 + dot(wv, readActTileVec4(2u, lane));
+					s3 = s3 + dot(wv, readActTileVec4(3u, lane));
+					s4 = s4 + dot(wv, readActTileVec4(4u, lane));
+					s5 = s5 + dot(wv, readActTileVec4(5u, lane));
+					s6 = s6 + dot(wv, readActTileVec4(6u, lane));
+					s7 = s7 + dot(wv, readActTileVec4(7u, lane));
+				}
+			}
+			workgroupBarrier();
+		}
+		writeRow(invocation, dispatch, live, s0, shape.destination + actBase * shape.stride + row);
+		if (batch > 1u) { writeRow(invocation, dispatch, live, s1, shape.destination + (actBase + 1u) * shape.stride + row); }
+		if (batch > 2u) { writeRow(invocation, dispatch, live, s2, shape.destination + (actBase + 2u) * shape.stride + row); }
+		if (batch > 3u) { writeRow(invocation, dispatch, live, s3, shape.destination + (actBase + 3u) * shape.stride + row); }
+		if (batch > 4u) { writeRow(invocation, dispatch, live, s4, shape.destination + (actBase + 4u) * shape.stride + row); }
+		if (batch > 5u) { writeRow(invocation, dispatch, live, s5, shape.destination + (actBase + 5u) * shape.stride + row); }
+		if (batch > 6u) { writeRow(invocation, dispatch, live, s6, shape.destination + (actBase + 6u) * shape.stride + row); }
+		if (batch > 7u) { writeRow(invocation, dispatch, live, s7, shape.destination + (actBase + 7u) * shape.stride + row); }
+	}
+`,
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+					scales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.q80BatchTile,
+					WGSL_PLACE,
+				],
+			}),
+			gate: createWGSLProgram({
+				name: 'multiply.Q8_0.gate',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+					scales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.readerQ8_0,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ8_0,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+			gateFast: createWGSLProgram({
+				name: 'multiply.Q8_0.gateFast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	let blocks = shape.columns / 32u;
+	let rowWords = shape.columns >> 2u;
+	let gCodes = (shape.weights >> 2u) + row * rowWords;
+	let uCodes = (shape.weights >> 2u) + (row + shape.rows) * rowWords;
+	let gBlocks = row * blocks;
+	let uBlocks = (row + shape.rows) * blocks;
+	let blockOff = lane >> 3u;
+	let colOff = (lane & 7u) * 4u;
+	if (shape.count == 1u) {
+		var sumGate = 0.0;
+		var sumUp = 0.0;
+		if (live) {
+			for (var bBase = 0u; bBase < blocks; bBase += 4u) {
+				let b = bBase + blockOff;
+				if (b < blocks) {
+					let wIdx = bBase * 8u + lane;
+					let xv = readStateVec4(shape.source + b * 32u + colOff);
+					let ga = shape.scales + 2u * (gBlocks + b);
+					let ua = shape.scales + 2u * (uBlocks + b);
+					let gp = unpack2x16float(scales[ga >> 2u]);
+					let up = unpack2x16float(scales[ua >> 2u]);
+					let gs = select(gp.x, gp.y, (ga & 2u) != 0u);
+					let us = select(up.x, up.y, (ua & 2u) != 0u);
+					sumGate = sumGate + dot(signBytes(weights[gCodes + wIdx]), xv) * gs;
+					sumUp = sumUp + dot(signBytes(weights[uCodes + wIdx]), xv) * us;
+				}
+			}
+		}
+		let g = reduceRow(invocation, dispatch, sumGate);
+		let u = reduceRow(invocation, dispatch, sumUp);
+		if (live && lane == 0u) {
+			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		}
+		return;
+	}
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var g0 = 0.0;
+		var u0 = 0.0;
+		var g1 = 0.0;
+		var u1 = 0.0;
+		var g2 = 0.0;
+		var u2 = 0.0;
+		var g3 = 0.0;
+		var u3 = 0.0;
+		var g4 = 0.0;
+		var u4 = 0.0;
+		var g5 = 0.0;
+		var u5 = 0.0;
+		var g6 = 0.0;
+		var u6 = 0.0;
+		var g7 = 0.0;
+		var u7 = 0.0;
+		for (var bBase = 0u; bBase < blocks; bBase += 4u) {
+			loadActTile(local, srcBase, batch, bBase);
+			workgroupBarrier();
+			if (live) {
+				let b = bBase + blockOff;
+				if (b < blocks) {
+					let wIdx = bBase * 8u + lane;
+					let ga = shape.scales + 2u * (gBlocks + b);
+					let ua = shape.scales + 2u * (uBlocks + b);
+					let gp = unpack2x16float(scales[ga >> 2u]);
+					let up = unpack2x16float(scales[ua >> 2u]);
+					let gs = select(gp.x, gp.y, (ga & 2u) != 0u);
+					let us = select(up.x, up.y, (ua & 2u) != 0u);
+					let wvG = signBytes(weights[gCodes + wIdx]) * gs;
+					let wvU = signBytes(weights[uCodes + wIdx]) * us;
+					let x0 = readActTileVec4(0u, lane);
+					g0 = g0 + dot(wvG, x0);
+					u0 = u0 + dot(wvU, x0);
+					let x1 = readActTileVec4(1u, lane);
+					g1 = g1 + dot(wvG, x1);
+					u1 = u1 + dot(wvU, x1);
+					let x2 = readActTileVec4(2u, lane);
+					g2 = g2 + dot(wvG, x2);
+					u2 = u2 + dot(wvU, x2);
+					let x3 = readActTileVec4(3u, lane);
+					g3 = g3 + dot(wvG, x3);
+					u3 = u3 + dot(wvU, x3);
+					let x4 = readActTileVec4(4u, lane);
+					g4 = g4 + dot(wvG, x4);
+					u4 = u4 + dot(wvU, x4);
+					let x5 = readActTileVec4(5u, lane);
+					g5 = g5 + dot(wvG, x5);
+					u5 = u5 + dot(wvU, x5);
+					let x6 = readActTileVec4(6u, lane);
+					g6 = g6 + dot(wvG, x6);
+					u6 = u6 + dot(wvU, x6);
+					let x7 = readActTileVec4(7u, lane);
+					g7 = g7 + dot(wvG, x7);
+					u7 = u7 + dot(wvU, x7);
+				}
+			}
+			workgroupBarrier();
+		}
+		let rg0 = reduceRow(invocation, dispatch, g0);
+		let ru0 = reduceRow(invocation, dispatch, u0);
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (batch > 1u) {
+			let rg1 = reduceRow(invocation, dispatch, g1);
+			let ru1 = reduceRow(invocation, dispatch, u1);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+		}
+		if (batch > 2u) {
+			let rg2 = reduceRow(invocation, dispatch, g2);
+			let ru2 = reduceRow(invocation, dispatch, u2);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+		}
+		if (batch > 3u) {
+			let rg3 = reduceRow(invocation, dispatch, g3);
+			let ru3 = reduceRow(invocation, dispatch, u3);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+		}
+		if (batch > 4u) {
+			let rg4 = reduceRow(invocation, dispatch, g4);
+			let ru4 = reduceRow(invocation, dispatch, u4);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+		}
+		if (batch > 5u) {
+			let rg5 = reduceRow(invocation, dispatch, g5);
+			let ru5 = reduceRow(invocation, dispatch, u5);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+		}
+		if (batch > 6u) {
+			let rg6 = reduceRow(invocation, dispatch, g6);
+			let ru6 = reduceRow(invocation, dispatch, u6);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+		}
+		if (batch > 7u) {
+			let rg7 = reduceRow(invocation, dispatch, g7);
+			let ru7 = reduceRow(invocation, dispatch, u7);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+		}
+	}
+`,
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+					scales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.q80BatchTile,
+					WGSL_PLACE,
+				],
+			}),
 		}),
 		Q5_0: Object.freeze({
 			decode: createWGSLProgram({
@@ -6300,7 +8121,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiply(invocation, dispatch);',
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -6309,9 +8130,10 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerQ5_0,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ5_0,
 					FORWARD_FRAGMENTS.row,
-					FORWARD_FRAGMENTS.decodeMultiply,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
 				],
 			}),
 			tile32: createWGSLProgram({
@@ -6342,14 +8164,12 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.multiplyTile,
 				],
 			}),
-		}),
-		Q4_K: Object.freeze({
-			decode: createWGSLProgram({
-				name: 'multiply.Q4_K.decode',
+			fast: createWGSLProgram({
+				name: 'multiply.Q5_0.fast',
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiply(invocation, dispatch);',
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -6358,9 +8178,72 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerQ4_K,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ5_0,
 					FORWARD_FRAGMENTS.row,
-					FORWARD_FRAGMENTS.decodeMultiply,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
+				],
+			}),
+			gate: createWGSLProgram({
+				name: 'multiply.Q5_0.gate',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ5_0,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+			gateFast: createWGSLProgram({
+				name: 'multiply.Q5_0.gateFast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ5_0,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+		}),
+		Q4_K: Object.freeze({
+			decode: createWGSLProgram({
+				name: 'multiply.Q4_K.decode',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.dotQ4_K,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
 				],
 			}),
 			tile32: createWGSLProgram({
@@ -6391,6 +8274,66 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.multiplyTile,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'multiply.Q4_K.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.dotQ4_KFast,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
+				],
+			}),
+			gate: createWGSLProgram({
+				name: 'multiply.Q4_K.gate',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.dotQ4_K,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+			gateFast: createWGSLProgram({
+				name: 'multiply.Q4_K.gateFast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.dotQ4_KFast,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
 		}),
 		Q6_K: Object.freeze({
 			decode: createWGSLProgram({
@@ -6398,7 +8341,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiply(invocation, dispatch);',
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -6407,9 +8350,10 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerQ6_K,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ6_K,
 					FORWARD_FRAGMENTS.row,
-					FORWARD_FRAGMENTS.decodeMultiply,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
 				],
 			}),
 			tile32: createWGSLProgram({
@@ -6438,6 +8382,66 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.bytes,
 					FORWARD_FRAGMENTS.readerQ6_K,
 					FORWARD_FRAGMENTS.multiplyTile,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'multiply.Q6_K.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ6_KFast,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeMultiplyDot,
+				],
+			}),
+			gate: createWGSLProgram({
+				name: 'multiply.Q6_K.gate',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ6_K,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
+				],
+			}),
+			gateFast: createWGSLProgram({
+				name: 'multiply.Q6_K.gateFast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeGateDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'f32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.multiply },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.stateFloat,
+					FORWARD_FRAGMENTS.dotQ6_KFast,
+					FORWARD_FRAGMENTS.row,
+					FORWARD_FRAGMENTS.decodeGateDot,
 				],
 			}),
 		}),
@@ -6730,7 +8734,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tmultiplyExperts(invocation, dispatch);',
+					source: '\tmultiplyExpertsDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
@@ -6740,8 +8744,9 @@ export const FORWARD_FAMILIES: {
 				uses: [
 					FORWARD_FRAGMENTS.readerF32,
 					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotF32,
 					FORWARD_FRAGMENTS.lanes,
-					FORWARD_FRAGMENTS.multiplyExperts,
+					FORWARD_FRAGMENTS.multiplyExpertsDot,
 				],
 			}),
 			gradient: createWGSLProgram({
@@ -6762,6 +8767,26 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.gradientExperts,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'expert.F32.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.readerF32,
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotF32,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
 		}),
 		BF16: Object.freeze({
 			main: createWGSLProgram({
@@ -6769,7 +8794,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tmultiplyExperts(invocation, dispatch);',
+					source: '\tmultiplyExpertsDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
@@ -6778,10 +8803,10 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerBF16,
 					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotBF16,
 					FORWARD_FRAGMENTS.lanes,
-					FORWARD_FRAGMENTS.multiplyExperts,
+					FORWARD_FRAGMENTS.multiplyExpertsDot,
 				],
 			}),
 			gradient: createWGSLProgram({
@@ -6803,6 +8828,25 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.gradientExperts,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'expert.BF16.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotBF16Fast,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
 		}),
 		Q8_0: Object.freeze({
 			main: createWGSLProgram({
@@ -6810,7 +8854,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tmultiplyExperts(invocation, dispatch);',
+					source: '\tmultiplyExpertsDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
@@ -6822,8 +8866,9 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.bytes,
 					FORWARD_FRAGMENTS.readerQ8_0,
 					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ8_0StrictExpert,
 					FORWARD_FRAGMENTS.lanes,
-					FORWARD_FRAGMENTS.multiplyExperts,
+					FORWARD_FRAGMENTS.multiplyExpertsDot,
 				],
 			}),
 			gradient: createWGSLProgram({
@@ -6846,6 +8891,28 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.gradientExperts,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'expert.Q8_0.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+					scales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.readerQ8_0,
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ8_0Fast,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
 		}),
 		Q5_0: Object.freeze({
 			main: createWGSLProgram({
@@ -6853,7 +8920,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tmultiplyExperts(invocation, dispatch);',
+					source: '\tmultiplyExpertsDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
@@ -6862,10 +8929,10 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerQ5_0,
 					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ5_0,
 					FORWARD_FRAGMENTS.lanes,
-					FORWARD_FRAGMENTS.multiplyExperts,
+					FORWARD_FRAGMENTS.multiplyExpertsDot,
 				],
 			}),
 			gradient: createWGSLProgram({
@@ -6887,14 +8954,12 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.gradientExperts,
 				],
 			}),
-		}),
-		Q4_K: Object.freeze({
-			main: createWGSLProgram({
-				name: 'expert.Q4_K.main',
+			fast: createWGSLProgram({
+				name: 'expert.Q5_0.fast',
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tmultiplyExperts(invocation, dispatch);',
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
@@ -6903,10 +8968,32 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerQ4_K,
 					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ5_0,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
+		}),
+		Q4_K: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expert.Q4_K.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsDot(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.dotQ4_K,
 					FORWARD_FRAGMENTS.lanes,
-					FORWARD_FRAGMENTS.multiplyExperts,
+					FORWARD_FRAGMENTS.multiplyExpertsDot,
 				],
 			}),
 			gradient: createWGSLProgram({
@@ -6928,6 +9015,26 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.gradientExperts,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'expert.Q4_K.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.dotQ4_KFast,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
 		}),
 		Q6_K: Object.freeze({
 			main: createWGSLProgram({
@@ -6935,7 +9042,7 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tmultiplyExperts(invocation, dispatch);',
+					source: '\tmultiplyExpertsDot(invocation, dispatch);',
 				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
@@ -6944,10 +9051,10 @@ export const FORWARD_FAMILIES: {
 				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
 				uses: [
 					FORWARD_FRAGMENTS.bytes,
-					FORWARD_FRAGMENTS.readerQ6_K,
 					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ6_K,
 					FORWARD_FRAGMENTS.lanes,
-					FORWARD_FRAGMENTS.multiplyExperts,
+					FORWARD_FRAGMENTS.multiplyExpertsDot,
 				],
 			}),
 			gradient: createWGSLProgram({
@@ -6969,13 +9076,281 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.gradientExperts,
 				],
 			}),
+			fast: createWGSLProgram({
+				name: 'expert.Q6_K.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ6_KFast,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
+		}),
+	}),
+	expertGate: Object.freeze({
+		F32: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expertGate.F32.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateMain(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateF32,
+					FORWARD_FRAGMENTS.expertGateDriver,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'expertGate.F32.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateF32,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+		}),
+		BF16: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expertGate.BF16.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateMain(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateBF16,
+					FORWARD_FRAGMENTS.expertGateDriver,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'expertGate.BF16.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateBF16Fast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+		}),
+		Q8_0: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expertGate.Q8_0.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateMain(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					gateScales: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+					upScales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ8_0,
+					FORWARD_FRAGMENTS.expertGateDriver,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'expertGate.Q8_0.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					gateScales: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+					upScales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ8_0Fast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+		}),
+		Q5_0: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expertGate.Q5_0.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateMain(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ5_0,
+					FORWARD_FRAGMENTS.expertGateDriver,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'expertGate.Q5_0.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ5_0,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+		}),
+		Q4_K: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expertGate.Q4_K.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateMain(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.expertGateQ4_K,
+					FORWARD_FRAGMENTS.expertGateDriver,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'expertGate.Q4_K.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.expertGateQ4_KFast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+		}),
+		Q6_K: Object.freeze({
+			main: createWGSLProgram({
+				name: 'expertGate.Q6_K.main',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateMain(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ6_K,
+					FORWARD_FRAGMENTS.expertGateDriver,
+				],
+			}),
+			fast: createWGSLProgram({
+				name: 'expertGate.Q6_K.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ6_KFast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
 		}),
 	}),
 })
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 29 programs across the 20 pass programs `PassFamily` leaves out.
+ * program that runs it: 39 programs across the 25 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -6985,10 +9360,11 @@ export const FORWARD_FAMILIES: {
  * workgroup index through `WGSL_PLACE`, its workgroup sums through `WGSL_SUM`, and its workgroup
  * maximum through `WGSL_PEAK`. `copy`, `select`, and `route` bind the state as words; `outer` binds
  * it read-only beside its `outGrad` slot; `lora` and `adamw` bind their adapter and optimizer
- * slots read-write. Every program runs 64 invocations but `outer`, which runs 256. `rotate` splits
- * into `main`, `inverse`, and `shift`, `lora` into `project` and `accumulate`, `select` into
- * `argmax1`, `argmax2`, `topk1`, and `topk2`, `adamw` into `norm`, `reduce`, and `update`, and
- * `route` into `main` and `tally`.
+ * slots read-write. Every program runs 64 invocations except `outer` and `routeFused`, which run
+ * 256. `rotate` splits into `main`, `inverse`, and `shift`, `copy`, `attend`, `convolve`, and
+ * `recur` into `main` and `slot`, `lora` into `project` and `accumulate`, `select` into `argmax1`,
+ * `argmax2`, `topk1`, and `topk2`, `adamw` into `norm`, `reduce`, and `update`, and `route` into
+ * `main`, `tally`, and `combined`.
  *
  * @example
  * ```ts
@@ -7181,6 +9557,28 @@ export const FORWARD_PROGRAMS: {
 			uniform: { name: 'shape', struct: PASS_SHAPES.copy },
 			uses: [WGSL_PLACE],
 		}),
+		slot: createWGSLProgram({
+			name: 'copy.slot',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let token = index / shape.width;
+	if (token >= shape.count) {
+		return;
+	}
+	let lane = index % shape.width;
+	cache[shape.destination + token * shape.destinationStride + lane] = state[shape.source + token * shape.sourceStride + lane];
+`,
+			},
+			slots: {
+				state: { access: 'read', element: 'u32' },
+				cache: { access: 'read_write', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.copy },
+			uses: [WGSL_PLACE],
+		}),
 	}),
 	attend: Object.freeze({
 		main: createWGSLProgram({
@@ -7241,6 +9639,68 @@ export const FORWARD_PROGRAMS: {
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.attention],
+		}),
+		slot: createWGSLProgram({
+			name: 'attend.slot',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let item = readPlace(dispatch);
+	let live = item < shape.count * shape.heads;
+	let token = item / shape.heads;
+	let index = item % shape.heads;
+	let bundle = index / shape.ratio;
+	let query = shape.queries + token * shape.queryStride + index * shape.queryPitch;
+	let key = shape.keys + bundle * shape.width;
+	let value = shape.values + bundle * shape.width;
+	let positions = select(0u, shape.past + token + 1u, live);
+	var highest = -3.4028234663852886e38;
+	for (var at = local; at < positions; at += 64u) {
+		highest = max(highest, readScoreSlot(query, key + at * shape.span));
+	}
+	let peak = peakPartials(invocation, highest);
+	var sums: array<f32, 8>;
+	var mass = 0.0;
+	for (var start = 0u; start < positions; start += 64u) {
+		var weight = 0.0;
+		if (start + local < positions) {
+			weight = exp(readScoreSlot(query, key + (start + local) * shape.span) - peak);
+		}
+		masses[local] = weight;
+		workgroupBarrier();
+		let reach = min(64u, positions - start);
+		for (var at = 0u; at < reach; at += 1u) {
+			let share = masses[at];
+			mass = mass + share;
+			let row = value + (start + at) * shape.span;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				let lane = local + 64u * slot;
+				if (lane < shape.width) {
+					sums[slot] = sums[slot] + share * cache[row + lane];
+				}
+			}
+		}
+		workgroupBarrier();
+	}
+	if (live) {
+		let destination = shape.destination + token * shape.destinationStride + index * shape.width;
+		for (var slot = 0u; slot < 8u; slot += 1u) {
+			let lane = local + 64u * slot;
+			if (lane < shape.width) {
+				state[destination + lane] = sums[slot] / mass;
+			}
+		}
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				cache: { access: 'read', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.attentionSlot],
 		}),
 	}),
 	scale: Object.freeze({
@@ -7349,6 +9809,52 @@ export const FORWARD_PROGRAMS: {
 			uniform: { name: 'shape', struct: PASS_SHAPES.convolve },
 			uses: [WGSL_PLACE],
 		}),
+		slot: createWGSLProgram({
+			name: 'convolve.slot',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let channel = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (channel >= shape.channels) {
+		return;
+	}
+	let tap = shape.taps + 4u * channel;
+	let oldest = bitcast<f32>(weights[tap]);
+	let older = bitcast<f32>(weights[tap + 1u]);
+	let old = bitcast<f32>(weights[tap + 2u]);
+	let own = bitcast<f32>(weights[tap + 3u]);
+	let window = shape.window + channel;
+	var first = 0.0;
+	var second = 0.0;
+	var third = 0.0;
+	if (shape.cold == 0u) {
+		first = cache[window];
+		second = cache[window + shape.channels];
+		third = cache[window + 2u * shape.channels];
+	}
+	for (var token = 0u; token < shape.count; token += 1u) {
+		let at = shape.rows + token * shape.stride + channel;
+		let fresh = state[at];
+		let sum = oldest * first + older * second + old * third + own * fresh;
+		state[at] = sum / (1.0 + exp(-sum));
+		first = second;
+		second = third;
+		third = fresh;
+	}
+	cache[window] = first;
+	cache[window + shape.channels] = second;
+	cache[window + 2u * shape.channels] = third;
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+				cache: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.convolve },
+			uses: [WGSL_PLACE],
+		}),
 	}),
 	unit: Object.freeze({
 		main: createWGSLProgram({
@@ -7419,6 +9925,83 @@ export const FORWARD_PROGRAMS: {
 				name: 'main',
 				size: [64, 1, 1],
 				source: /* wgsl */ `
+	if (shape.count == 1u && shape.width == 128u) {
+		let wg = readPlace(dispatch);
+		let head = wg >> 1u;
+		if (head >= shape.values) {
+			return;
+		}
+		let local = invocation.local_invocation_index;
+		let baseLine = (wg & 1u) * 64u;
+		let row = shape.rows;
+		let lane = (head % shape.keys) * 128u;
+		let query = row + lane;
+		let key = row + shape.keys * 128u + lane;
+		let value = row + 2u * shape.keys * 128u + head * 128u;
+		let channels = (2u * shape.keys + shape.values) * 128u;
+		let inner = shape.values * 128u;
+		let beta = state[row + channels + inner + head];
+		let decay = state[row + channels + inner + shape.values + head];
+		let outScale = bitcast<f32>(shape.scale);
+		let cellBase = shape.cells + (head * 128u + baseLine) * 128u;
+		kTile[local] = state[key + local];
+		kTile[local + 64u] = state[key + local + 64u];
+		qTile[local] = state[query + local];
+		qTile[local + 64u] = state[query + local + 64u];
+		workgroupBarrier();
+		let tr = local >> 2u;
+		let tl = local & 3u;
+		let sRow = tr * 128u;
+		let pBase = tr * 4u;
+		for (var rBase = 0u; rBase < 64u; rBase += 16u) {
+			if (shape.cold == 1u) {
+				for (var r = 0u; r < 16u; r += 1u) {
+					let sOff = r * 128u;
+					sTile[sOff + local] = 0.0;
+					sTile[sOff + local + 64u] = 0.0;
+				}
+			} else {
+				for (var r = 0u; r < 16u; r += 1u) {
+					let cOff = cellBase + (rBase + r) * 128u;
+					let sOff = r * 128u;
+					sTile[sOff + local] = state[cOff + local];
+					sTile[sOff + local + 64u] = state[cOff + local + 64u];
+				}
+			}
+			workgroupBarrier();
+			var acc = 0.0;
+			for (var col = tl; col < 128u; col += 4u) {
+				let v = sTile[sRow + col] * decay;
+				sTile[sRow + col] = v;
+				acc = acc + v * kTile[col];
+			}
+			p4[local] = acc;
+			workgroupBarrier();
+			let predicted = (p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u]);
+			workgroupBarrier();
+			let line = baseLine + rBase + tr;
+			let change = (state[value + line] - predicted) * beta;
+			var outAcc = 0.0;
+			for (var col = tl; col < 128u; col += 4u) {
+				let v = sTile[sRow + col] + change * kTile[col];
+				sTile[sRow + col] = v;
+				outAcc = outAcc + v * qTile[col];
+			}
+			p4[local] = outAcc;
+			workgroupBarrier();
+			if (tl == 0u) {
+				state[shape.destination + head * 128u + line] = ((p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u])) * outScale;
+			}
+			for (var r = 0u; r < 16u; r += 1u) {
+				let cOff = cellBase + (rBase + r) * 128u;
+				let sOff = r * 128u;
+				state[cOff + local] = sTile[sOff + local];
+				state[cOff + local + 64u] = sTile[sOff + local + 64u];
+			}
+			workgroupBarrier();
+		}
+		return;
+	}
 	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
 	let head = index / shape.width;
 	if (head >= shape.values) {
@@ -7551,7 +10134,227 @@ export const FORWARD_PROGRAMS: {
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: PASS_SHAPES.recur },
-			uses: [WGSL_PLACE],
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.recurTile],
+		}),
+		slot: createWGSLProgram({
+			name: 'recur.slot',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	if (shape.count == 1u && shape.width == 128u) {
+		let wg = readPlace(dispatch);
+		let head = wg >> 1u;
+		if (head >= shape.values) {
+			return;
+		}
+		let local = invocation.local_invocation_index;
+		let baseLine = (wg & 1u) * 64u;
+		let row = shape.rows;
+		let lane = (head % shape.keys) * 128u;
+		let query = row + lane;
+		let key = row + shape.keys * 128u + lane;
+		let value = row + 2u * shape.keys * 128u + head * 128u;
+		let channels = (2u * shape.keys + shape.values) * 128u;
+		let inner = shape.values * 128u;
+		let beta = state[row + channels + inner + head];
+		let decay = state[row + channels + inner + shape.values + head];
+		let outScale = bitcast<f32>(shape.scale);
+		let cellBase = shape.cells + (head * 128u + baseLine) * 128u;
+		kTile[local] = state[key + local];
+		kTile[local + 64u] = state[key + local + 64u];
+		qTile[local] = state[query + local];
+		qTile[local + 64u] = state[query + local + 64u];
+		workgroupBarrier();
+		let tr = local >> 2u;
+		let tl = local & 3u;
+		let sRow = tr * 128u;
+		let pBase = tr * 4u;
+		for (var rBase = 0u; rBase < 64u; rBase += 16u) {
+			if (shape.cold == 1u) {
+				for (var r = 0u; r < 16u; r += 1u) {
+					let sOff = r * 128u;
+					sTile[sOff + local] = 0.0;
+					sTile[sOff + local + 64u] = 0.0;
+				}
+			} else {
+				for (var r = 0u; r < 16u; r += 1u) {
+					let cOff = cellBase + (rBase + r) * 128u;
+					let sOff = r * 128u;
+					sTile[sOff + local] = cache[cOff + local];
+					sTile[sOff + local + 64u] = cache[cOff + local + 64u];
+				}
+			}
+			workgroupBarrier();
+			var acc = 0.0;
+			for (var col = tl; col < 128u; col += 4u) {
+				let v = sTile[sRow + col] * decay;
+				sTile[sRow + col] = v;
+				acc = acc + v * kTile[col];
+			}
+			p4[local] = acc;
+			workgroupBarrier();
+			let predicted = (p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u]);
+			workgroupBarrier();
+			let line = baseLine + rBase + tr;
+			let change = (state[value + line] - predicted) * beta;
+			var outAcc = 0.0;
+			for (var col = tl; col < 128u; col += 4u) {
+				let v = sTile[sRow + col] + change * kTile[col];
+				sTile[sRow + col] = v;
+				outAcc = outAcc + v * qTile[col];
+			}
+			p4[local] = outAcc;
+			workgroupBarrier();
+			if (tl == 0u) {
+				state[shape.destination + head * 128u + line] = ((p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u])) * outScale;
+			}
+			for (var r = 0u; r < 16u; r += 1u) {
+				let cOff = cellBase + (rBase + r) * 128u;
+				let sOff = r * 128u;
+				cache[cOff + local] = sTile[sOff + local];
+				cache[cOff + local + 64u] = sTile[sOff + local + 64u];
+			}
+			workgroupBarrier();
+		}
+		return;
+	}
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let head = index / shape.width;
+	if (head >= shape.values) {
+		return;
+	}
+	let line = index % shape.width;
+	let lane = (head % shape.keys) * shape.width;
+	let cell = shape.cells + (head * shape.width + line) * shape.width;
+	let channels = (2u * shape.keys + shape.values) * shape.width;
+	let inner = shape.values * shape.width;
+	let outScale = bitcast<f32>(shape.scale);
+	if (shape.count > 1u && shape.width <= 128u) {
+		var rowS: array<f32, 128>;
+		if (shape.cold == 1u) {
+			for (var column = 0u; column < shape.width; column += 1u) {
+				rowS[column] = 0.0;
+			}
+		} else {
+			for (var column = 0u; column < shape.width; column += 1u) {
+				rowS[column] = cache[cell + column];
+			}
+		}
+		for (var token = 0u; token < shape.count; token += 1u) {
+			let row = shape.rows + token * shape.stride;
+			let query = row + lane;
+			let key = row + shape.keys * shape.width + lane;
+			let value = row + 2u * shape.keys * shape.width + head * shape.width;
+			let beta = state[row + channels + inner + head];
+			let decay = state[row + channels + inner + shape.values + head];
+			var one = 0.0;
+			var two = 0.0;
+			var three = 0.0;
+			var four = 0.0;
+			for (var column = 0u; column < shape.width; column += 4u) {
+				let first = rowS[column] * decay;
+				let second = rowS[column + 1u] * decay;
+				let third = rowS[column + 2u] * decay;
+				let fourth = rowS[column + 3u] * decay;
+				rowS[column] = first;
+				rowS[column + 1u] = second;
+				rowS[column + 2u] = third;
+				rowS[column + 3u] = fourth;
+				one = one + first * state[key + column];
+				two = two + second * state[key + column + 1u];
+				three = three + third * state[key + column + 2u];
+				four = four + fourth * state[key + column + 3u];
+			}
+			let predicted = (one + two) + (three + four);
+			let change = (state[value + line] - predicted) * beta;
+			one = 0.0;
+			two = 0.0;
+			three = 0.0;
+			four = 0.0;
+			for (var column = 0u; column < shape.width; column += 4u) {
+				let first = rowS[column] + change * state[key + column];
+				let second = rowS[column + 1u] + change * state[key + column + 1u];
+				let third = rowS[column + 2u] + change * state[key + column + 2u];
+				let fourth = rowS[column + 3u] + change * state[key + column + 3u];
+				rowS[column] = first;
+				rowS[column + 1u] = second;
+				rowS[column + 2u] = third;
+				rowS[column + 3u] = fourth;
+				one = one + first * state[query + column];
+				two = two + second * state[query + column + 1u];
+				three = three + third * state[query + column + 2u];
+				four = four + fourth * state[query + column + 3u];
+			}
+			state[shape.destination + token * shape.spacing + head * shape.width + line] = ((one + two) + (three + four)) * outScale;
+		}
+		for (var column = 0u; column < shape.width; column += 1u) {
+			cache[cell + column] = rowS[column];
+		}
+		return;
+	}
+	if (shape.cold == 1u) {
+		for (var column = 0u; column < shape.width; column += 1u) {
+			cache[cell + column] = 0.0;
+		}
+	}
+	for (var token = 0u; token < shape.count; token += 1u) {
+		let row = shape.rows + token * shape.stride;
+		let query = row + lane;
+		let key = row + shape.keys * shape.width + lane;
+		let value = row + 2u * shape.keys * shape.width + head * shape.width;
+		let beta = state[row + channels + inner + head];
+		let decay = state[row + channels + inner + shape.values + head];
+		var one = 0.0;
+		var two = 0.0;
+		var three = 0.0;
+		var four = 0.0;
+		for (var column = 0u; column < shape.width; column += 4u) {
+			let at = cell + column;
+			let first = cache[at] * decay;
+			let second = cache[at + 1u] * decay;
+			let third = cache[at + 2u] * decay;
+			let fourth = cache[at + 3u] * decay;
+			cache[at] = first;
+			cache[at + 1u] = second;
+			cache[at + 2u] = third;
+			cache[at + 3u] = fourth;
+			one = one + first * state[key + column];
+			two = two + second * state[key + column + 1u];
+			three = three + third * state[key + column + 2u];
+			four = four + fourth * state[key + column + 3u];
+		}
+		let predicted = (one + two) + (three + four);
+		let change = (state[value + line] - predicted) * beta;
+		one = 0.0;
+		two = 0.0;
+		three = 0.0;
+		four = 0.0;
+		for (var column = 0u; column < shape.width; column += 4u) {
+			let at = cell + column;
+			let first = cache[at] + change * state[key + column];
+			let second = cache[at + 1u] + change * state[key + column + 1u];
+			let third = cache[at + 2u] + change * state[key + column + 2u];
+			let fourth = cache[at + 3u] + change * state[key + column + 3u];
+			cache[at] = first;
+			cache[at + 1u] = second;
+			cache[at + 2u] = third;
+			cache[at + 3u] = fourth;
+			one = one + first * state[query + column];
+			two = two + second * state[query + column + 1u];
+			three = three + third * state[query + column + 2u];
+			four = four + fourth * state[query + column + 3u];
+		}
+		state[shape.destination + token * shape.spacing + head * shape.width + line] = ((one + two) + (three + four)) * outScale;
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				cache: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.recur },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.recurTile],
 		}),
 	}),
 	pool: Object.freeze({
@@ -8097,6 +10900,12 @@ export const FORWARD_PROGRAMS: {
 		mass = mass + exp(readLogit(row, expert) - peak);
 	}
 	let base = token * shape.used;
+	var probs: array<f32, 64>;
+	if (shape.experts <= 64u) {
+		for (var expert = 0u; expert < shape.experts; expert += 1u) {
+			probs[expert] = exp(readLogit(row, expert) - peak) / mass;
+		}
+	}
 	var bound = 3.4028234663852886e38;
 	var last = 0u;
 	var selected = 0.0;
@@ -8104,7 +10913,12 @@ export const FORWARD_PROGRAMS: {
 		var best = shape.experts;
 		var top = 0.0;
 		for (var expert = 0u; expert < shape.experts; expert += 1u) {
-			let probability = exp(readLogit(row, expert) - peak) / mass;
+			var probability: f32;
+			if (shape.experts <= 64u) {
+				probability = probs[expert];
+			} else {
+				probability = exp(readLogit(row, expert) - peak) / mass;
+			}
 			if (follows(probability, expert, bound, last) && (best == shape.experts || probability > top)) {
 				best = expert;
 				top = probability;
@@ -8138,6 +10952,123 @@ export const FORWARD_PROGRAMS: {
 				size: [64, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
+	let items = shape.count * shape.used;
+	var fault = 0u;
+	for (var at = local; at < shape.count * shape.experts; at += 64u) {
+		let bits = state[shape.logits + (at / shape.experts) * shape.stride + at % shape.experts];
+		fault = fault | select(0u, 1u, (bits & 0x7f800000u) == 0x7f800000u);
+	}
+	for (var item = local; item < items; item += 64u) {
+		fault = fault | select(0u, 1u, state[shape.routes + item] >= shape.experts);
+	}
+	let faults = joinFlags(invocation, fault);
+	if (local == 0u) {
+		state[shape.fault] = state[shape.fault] | faults;
+	}
+	let words = (shape.experts + 31u) / 32u;
+	for (var word = local; word < words; word += 64u) {
+		var bits = 0u;
+		for (var item = 0u; item < items; item += 1u) {
+			let expert = state[shape.routes + item];
+			if (expert < shape.experts && expert / 32u == word) {
+				bits = bits | (1u << (expert % 32u));
+			}
+		}
+		state[shape.mask + word] = bits;
+	}
+	if (shape.listed == 1u) {
+		for (var expert = local; expert < shape.experts; expert += 64u) {
+			var size = 0u;
+			for (var item = 0u; item < items; item += 1u) {
+				size = size + select(0u, 1u, state[shape.routes + item] == expert);
+			}
+			state[shape.counts + expert + 1u] = size;
+		}
+		storageBarrier();
+		if (local == 0u) {
+			state[shape.counts] = 0u;
+			for (var expert = 0u; expert < shape.experts; expert += 1u) {
+				let at = shape.counts + expert + 1u;
+				state[at] = state[at] + state[at - 1u];
+			}
+		}
+		storageBarrier();
+		for (var expert = local; expert < shape.experts; expert += 64u) {
+			var at = state[shape.counts + expert];
+			for (var item = 0u; item < items; item += 1u) {
+				if (state[shape.routes + item] == expert) {
+					state[shape.lists + at] = item;
+					at = at + 1u;
+				}
+			}
+		}
+	}
+`,
+			},
+			slots: { state: { access: 'read_write', element: 'u32' } },
+			uniform: { name: 'shape', struct: PASS_SHAPES.route },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.routing],
+		}),
+		combined: createWGSLProgram({
+			name: 'route.combined',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let token = local;
+	if (token < shape.count) {
+		let row = shape.logits + token * shape.stride;
+		var peak = -3.4028234663852886e38;
+		for (var expert = 0u; expert < shape.experts; expert += 1u) {
+			peak = max(peak, readLogit(row, expert));
+		}
+		var mass = 0.0;
+		for (var expert = 0u; expert < shape.experts; expert += 1u) {
+			mass = mass + exp(readLogit(row, expert) - peak);
+		}
+		let base = token * shape.used;
+		var probs: array<f32, 64>;
+		if (shape.experts <= 64u) {
+			for (var expert = 0u; expert < shape.experts; expert += 1u) {
+				probs[expert] = exp(readLogit(row, expert) - peak) / mass;
+			}
+		}
+		var bound = 3.4028234663852886e38;
+		var last = 0u;
+		var selected = 0.0;
+		for (var slot = 0u; slot < shape.used; slot += 1u) {
+			var best = shape.experts;
+			var top = 0.0;
+			for (var expert = 0u; expert < shape.experts; expert += 1u) {
+				var probability: f32;
+				if (shape.experts <= 64u) {
+					probability = probs[expert];
+				} else {
+					probability = exp(readLogit(row, expert) - peak) / mass;
+				}
+				if (follows(probability, expert, bound, last) && (best == shape.experts || probability > top)) {
+					best = expert;
+					top = probability;
+				}
+			}
+			if (best == shape.experts) {
+				best = slot;
+				top = 0.0;
+			}
+			state[shape.routes + base + slot] = best;
+			state[shape.weights + base + slot] = bitcast<u32>(top);
+			selected = selected + top;
+			bound = top;
+			last = best;
+		}
+		for (var slot = 0u; slot < shape.used; slot += 1u) {
+			let at = shape.weights + base + slot;
+			let weight = select(1.0 / f32(shape.used), bitcast<f32>(state[at]) / selected, selected > 0.0);
+			state[at] = bitcast<u32>(weight);
+		}
+	}
+	storageBarrier();
 	let items = shape.count * shape.used;
 	var fault = 0u;
 	for (var at = local; at < shape.count * shape.experts; at += 64u) {
@@ -8243,6 +11174,227 @@ export const FORWARD_PROGRAMS: {
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: PASS_SHAPES.factor },
 			uses: [WGSL_PLACE],
+		}),
+	}),
+	addNorm: Object.freeze({
+		main: createWGSLProgram({
+			name: 'addNorm.main',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let token = readPlace(dispatch);
+	let live = token < shape.count;
+	let res = shape.residual + token * shape.width;
+	let branch = shape.branch + token * shape.width;
+	let dst = shape.destination + token * shape.width;
+	let factor = bitcast<f32>(shape.scale);
+	let doScale = shape.scaled == 1u;
+	var squares = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			var delta = state[branch + lane];
+			if (doScale) {
+				delta = delta * factor;
+			}
+			let updated = state[res + lane] + delta;
+			state[res + lane] = updated;
+			squares = squares + updated * updated;
+		}
+	}
+	let scale = inverseSqrt(sumPartials(invocation, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			state[dst + lane] = bitcast<f32>(weights[shape.gain + lane]) * state[res + lane] * scale;
+		}
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.addNorm },
+			uses: [WGSL_PLACE, WGSL_SUM],
+		}),
+	}),
+	ropeCache: Object.freeze({
+		main: createWGSLProgram({
+			name: 'ropeCache.main',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let qItems = shape.qHeads * shape.pairs;
+	let kRem = shape.head - shape.pairs;
+	let kItems = shape.kvHeads * kRem;
+	let vItems = shape.kvHeads * shape.head;
+	let each = qItems + kItems + vItems;
+	let token = index / each;
+	if (token >= shape.count) {
+		return;
+	}
+	let rel = index % each;
+	let interleaved = shape.interleaved == 1u;
+	if (rel < qItems) {
+		let headIdx = rel / shape.pairs;
+		let pair = rel % shape.pairs;
+		let start = shape.qBase + token * shape.stride + headIdx * shape.qPitch + select(pair, 2u * pair, interleaved);
+		let partner = select(start + shape.pairs, start + 1u, interleaved);
+		let at = shape.angles + 2u * ((shape.past + token) * shape.pairs + pair);
+		let cosine = table[at];
+		let sine = table[at + 1u];
+		let first = state[start];
+		let second = state[partner];
+		state[start] = first * cosine - second * sine;
+		state[partner] = second * cosine + first * sine;
+		return;
+	}
+	let kvSpan = shape.kvHeads * shape.head;
+	if (rel < qItems + kItems) {
+		let kRel = rel - qItems;
+		let headIdx = kRel / kRem;
+		let elem = kRel % kRem;
+		let kSrc = shape.kBase + token * shape.stride + headIdx * shape.head;
+		let kDst = shape.keyCache + token * kvSpan + headIdx * shape.head;
+		if (elem < shape.pairs) {
+			let off0 = select(elem, 2u * elem, interleaved);
+			let off1 = select(elem + shape.pairs, 2u * elem + 1u, interleaved);
+			let at = shape.angles + 2u * ((shape.past + token) * shape.pairs + elem);
+			let cosine = table[at];
+			let sine = table[at + 1u];
+			let first = state[kSrc + off0];
+			let second = state[kSrc + off1];
+			state[kDst + off0] = first * cosine - second * sine;
+			state[kDst + off1] = second * cosine + first * sine;
+		} else {
+			let tail = elem + shape.pairs;
+			state[kDst + tail] = state[kSrc + tail];
+		}
+		return;
+	}
+	let vRel = rel - qItems - kItems;
+	state[shape.valCache + token * kvSpan + vRel] = state[shape.vBase + token * shape.stride + vRel];
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				table: { access: 'read', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.ropeCache },
+			uses: [WGSL_PLACE],
+		}),
+	}),
+	deltaPrep: Object.freeze({
+		main: createWGSLProgram({
+			name: 'deltaPrep.main',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let wg = readPlace(dispatch);
+	let group = shape.rows + 1u;
+	let token = wg / group;
+	let sub = wg % group;
+	let activeToken = token < shape.count;
+	let unitGroup = sub < shape.rows;
+	let start = shape.base + token * shape.stride + sub * shape.width;
+	var squares = 0.0;
+	if (activeToken && unitGroup) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let value = state[start + lane];
+			squares = squares + value * value;
+		}
+	}
+	let scale = inverseSqrt(sumPartials(invocation, squares) + bitcast<f32>(shape.epsilon));
+	if (!activeToken) {
+		return;
+	}
+	if (unitGroup) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			state[start + lane] = state[start + lane] * scale;
+		}
+		return;
+	}
+	for (var head = local; head < shape.values; head += 64u) {
+		let betaAt = shape.betas + token * shape.stride + head;
+		state[betaAt] = 1.0 / (1.0 + exp(-state[betaAt]));
+		let decayAt = betaAt + shape.values;
+		let raised = state[decayAt] + bitcast<f32>(biases[shape.bias + head]);
+		var softplus = raised;
+		if (raised <= 20.0) {
+			softplus = computeLogOnePlus(exp(raised));
+		}
+		state[decayAt] = exp(softplus * bitcast<f32>(factors[shape.factor + head]));
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				biases: { access: 'read', element: 'u32' },
+				factors: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.deltaPrep },
+			uses: [WGSL_PLACE, WGSL_SUM, FORWARD_FRAGMENTS.logOnePlus],
+		}),
+	}),
+	deltaGateNorm: Object.freeze({
+		main: createWGSLProgram({
+			name: 'deltaGateNorm.main',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch);
+	let live = row < shape.count * shape.heads;
+	let token = row / shape.heads;
+	let head = row % shape.heads;
+	let src = shape.source + token * shape.sourceStride + head * shape.sourcePitch;
+	let gateSrc = shape.gate + token * shape.gateStride + head * shape.width;
+	let dst = shape.destination + token * shape.destinationStride + head * shape.width;
+	var squares = 0.0;
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let value = state[src + lane];
+			squares = squares + value * value;
+		}
+	}
+	let scale = inverseSqrt(sumPartials(invocation, squares) / f32(shape.width) + bitcast<f32>(shape.epsilon));
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let g = state[gateSrc + lane];
+			let normed = bitcast<f32>(weights[shape.gain + lane]) * state[src + lane] * scale;
+			state[dst + lane] = (g / (1.0 + exp(-g))) * normed;
+		}
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.deltaGateNorm },
+			uses: [WGSL_PLACE, WGSL_SUM],
+		}),
+	}),
+	routeFused: Object.freeze({
+		main: createWGSLProgram({
+			name: 'routeFused.main',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trouteFused(invocation, dispatch);',
+			},
+			slots: {
+				state: { access: 'read_write', element: 'u32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.routeFused },
+			uses: [FORWARD_FRAGMENTS.routeFusedBody],
 		}),
 	}),
 })

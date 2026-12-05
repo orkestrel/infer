@@ -435,7 +435,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 		const scalars = await this.#finishBatches(async (executions) => {
 			// 1. Embedding forward -> blockEntry[0]
-			await this.#record('accumulate', executions, (batch) => {
+			this.#record('accumulate', executions, (batch) => {
 				if (this.#dResidualBuf !== undefined && residualBytes >= 4) {
 					batch.clear(this.#dResidualBuf, 0, residualBytes)
 				}
@@ -448,7 +448,7 @@ export class GraphicsBackward implements BackwardInterface {
 				if (layer > 0) await this.#pause(signal)
 				const block = this.#weights.blocks[layer]
 				if (block === undefined) continue
-				await this.#record('accumulate', executions, (batch) => {
+				this.#record('accumulate', executions, (batch) => {
 					if (block.mixer === 'attention') {
 						for (const [t0, t1] of segments) {
 							this.#attentionBlockForward(batch, layer, block, t0, t1 - t0, wl)
@@ -477,7 +477,7 @@ export class GraphicsBackward implements BackwardInterface {
 			await this.#pause(signal)
 
 			// 3. Final RMSNorm + strip-mined cross-entropy forward & backward.
-			await this.#record('accumulate', executions, (batch) => {
+			this.#record('accumulate', executions, (batch) => {
 				this.#readoutBackward(batch, totalLen, prompt, segments, gradScale, wl)
 			})
 
@@ -486,7 +486,7 @@ export class GraphicsBackward implements BackwardInterface {
 				await this.#pause(signal)
 				const block = this.#weights.blocks[layer]
 				if (block === undefined) continue
-				await this.#record('accumulate', executions, (batch) => {
+				this.#record('accumulate', executions, (batch) => {
 					if (block.mixer === 'attention') {
 						this.#attentionBlockBackward(batch, layer, block, segments, totalLen, wl)
 					} else if (delta !== undefined) {
@@ -499,7 +499,7 @@ export class GraphicsBackward implements BackwardInterface {
 			// 5. Input embedding scatter-add when token_embd is active in section mode, then read back
 			// ONLY 12 scalar bytes: [loss, tokens, normSquared], and the route fault word after them
 			// where the base routes experts.
-			const { read } = await this.#record('accumulate', executions, (batch) => {
+			const { read } = this.#record('accumulate', executions, (batch) => {
 				const embSlot = this.#sections.get('top:token_embd')
 				if (embSlot !== undefined && this.#dResidualBuf !== undefined) {
 					this.#scatterEmbeddingGrad(batch, totalLen, embSlot.offset, wl)
@@ -578,7 +578,7 @@ export class GraphicsBackward implements BackwardInterface {
 		await this.#preparePrograms()
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const scalars = await this.#finishBatches(async (executions) => {
-			const { read } = await this.#record('step', executions, (batch) => {
+			const { read } = this.#record('step', executions, (batch) => {
 				for (const pass of passes) {
 					this.#dispatchCorePass(batch, pass)
 				}
@@ -1001,25 +1001,24 @@ export class GraphicsBackward implements BackwardInterface {
 		return prepared
 	}
 
-	// Opens one batch inside synchronous error scopes, records it, submits it, and queues its
-	// settlement on `executions`; a recording that throws aborts the batch.
-	async #record<T>(
-		phase: string,
+	// Opens one batch, records it, submits it, and queues its settlement on `executions`; a recording
+	// that throws aborts the batch. `@orkestrel/wgsl` owns the synchronous error scopes around upload
+	// and submit.
+	#record<T>(
+		_phase: string,
 		executions: Array<Promise<void>>,
 		record: (batch: WGSLBatchInterface) => T,
-	): Promise<T> {
-		return this.#scoped(phase, () => {
-			const batch = this.#session.batch()
-			try {
-				const value = record(batch)
-				batch.submit()
-				executions.push(this.#settle(batch))
-				return value
-			} catch (cause) {
-				if (!batch.submitted) batch.abort()
-				throw cause
-			}
-		})
+	): T {
+		const batch = this.#session.batch()
+		try {
+			const value = record(batch)
+			batch.submit()
+			executions.push(this.#settle(batch))
+			return value
+		} catch (cause) {
+			if (!batch.submitted) batch.abort()
+			throw cause
+		}
 	}
 
 	// Awaits submitted batch settlements on failure and maps any refusal cleanly.
@@ -1031,52 +1030,6 @@ export class GraphicsBackward implements BackwardInterface {
 			await Promise.allSettled(executions)
 			throw await this.#refuse(cause)
 		}
-	}
-
-	// Captures a synchronous callback result or thrown error without spanning an await.
-	#runScoped<T>(
-		record: () => T,
-	): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly cause: unknown } {
-		try {
-			return { ok: true, value: record() }
-		} catch (cause) {
-			return { ok: false, cause }
-		}
-	}
-
-	// Runs a synchronous recording between a pushed `out-of-memory` and `validation` error scope pair,
-	// popping both before any await, and refuses with DEVICE when either scope caught an error.
-	async #scoped<T>(phase: string, record: () => T): Promise<T> {
-		const device = this.#device
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		const outcome = this.#runScoped(record)
-		const validation = device.popErrorScope()
-		const memory = device.popErrorScope()
-		const scopes = Promise.all([validation, memory])
-		if (!outcome.ok) {
-			await scopes.catch(() => undefined)
-			throw await this.#refuse(outcome.cause)
-		}
-		const [invalid, exhausted] = await scopes
-		const error = invalid ?? exhausted
-		if (error === null) return outcome.value
-		const lost = await this.#readLoss()
-		const named =
-			lost === undefined
-				? ''
-				: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
-		throw new InferError(
-			`The graphics device refused the ${phase} work: ${error.message}${named}.`,
-			{
-				code: 'DEVICE',
-				context: {
-					phase,
-					...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
-				},
-				cause: error,
-			},
-		)
 	}
 
 	// Resolves when the device finishes a submitted batch, and refuses as `#refuse` maps the batch's
@@ -1129,7 +1082,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// Zeroes the whole gradient slab in one batch and waits for the device to finish it.
 	async #clearGradients(): Promise<void> {
 		await this.#finishBatches(async (executions) => {
-			await this.#record('zero', executions, (batch) => {
+			this.#record('zero', executions, (batch) => {
 				batch.clear(this.#gradBuf)
 			})
 			await Promise.all(executions)
@@ -1144,7 +1097,7 @@ export class GraphicsBackward implements BackwardInterface {
 	): Promise<ReadonlyArray<Float32Array<ArrayBuffer>>> {
 		if (count <= 0) return buffers.map(() => new Float32Array(0))
 		const bytes = await this.#finishBatches(async (executions) => {
-			const { reads } = await this.#record('read', executions, (batch) => ({
+			const { reads } = this.#record('read', executions, (batch) => ({
 				reads: buffers.map((buffer) => batch.read(buffer, 0, count * 4)),
 			}))
 			await Promise.all(executions)
@@ -2372,6 +2325,16 @@ export class GraphicsBackward implements BackwardInterface {
 				return FORWARD_FAMILIES.embed[selection.format][selection.entry]
 			case 'expert':
 				return FORWARD_FAMILIES.expert[selection.format][selection.entry]
+			case 'expertGate':
+				return FORWARD_FAMILIES.expertGate[selection.format][selection.entry]
+			case 'copy':
+				return FORWARD_PROGRAMS.copy[selection.entry]
+			case 'attend':
+				return FORWARD_PROGRAMS.attend[selection.entry]
+			case 'convolve':
+				return FORWARD_PROGRAMS.convolve[selection.entry]
+			case 'recur':
+				return FORWARD_PROGRAMS.recur[selection.entry]
 			case 'rotate':
 				return FORWARD_PROGRAMS.rotate[selection.entry]
 			case 'lora':

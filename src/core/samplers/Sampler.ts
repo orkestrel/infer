@@ -153,6 +153,12 @@ export class Sampler implements SamplerInterface {
 	 * @returns The normalized candidate `TokenDistribution`
 	 */
 	distribute(logits: Float32Array, tokens: readonly number[] = []): TokenDistribution {
+		if (this.#canGreedyFast(tokens)) {
+			return {
+				ids: Uint32Array.of(this.#greedyArgmax(logits)),
+				probabilities: Float64Array.of(1),
+			}
+		}
 		const scores = this.#scores(logits, tokens)
 		if (this.#temperature === 0) {
 			return {
@@ -230,11 +236,63 @@ export class Sampler implements SamplerInterface {
 	 * @returns The drawn token id
 	 */
 	sample(logits: Float32Array, tokens: readonly number[] = []): number {
+		if (this.#canGreedyFast(tokens)) {
+			const token = this.#greedyArgmax(logits)
+			if (this.#mask !== undefined && this.#state !== undefined) {
+				this.#state = this.#mask.advance(this.#state, token)
+			}
+			return token
+		}
 		const token = this.draw(this.distribute(logits, tokens))
 		if (this.#mask !== undefined && this.#state !== undefined) {
 			this.#state = this.#mask.advance(this.#state, token)
 		}
 		return token
+	}
+
+	#canGreedyFast(tokens: readonly number[]): boolean {
+		if (this.#temperature !== 0 || this.#bias !== undefined) return false
+		if (this.#mask !== undefined && this.#state !== undefined) return false
+		return (
+			this.#window === 0 ||
+			tokens.length === 0 ||
+			(this.#presence === 0 && this.#frequency === 0 && this.#repeat === 1)
+		)
+	}
+
+	#greedyArgmax(logits: Float32Array): number {
+		if (logits.length === 0) {
+			throw new InferError('A sampler draws from at least one logit; it received none.', {
+				code: 'ARGUMENT',
+				context: { length: 0 },
+			})
+		}
+		const first = logits[0] ?? Number.NaN
+		if (Number.isNaN(first)) {
+			throw new InferError('A sampler reads logits without NaN; the logit of id 0 is NaN.', {
+				code: 'ARGUMENT',
+				context: { id: 0 },
+			})
+		}
+		let bestId = 0
+		let bestVal = first
+		for (let index = 1; index < logits.length; index += 1) {
+			const value = logits[index] ?? 0
+			if (!(value <= bestVal)) {
+				if (Number.isNaN(value)) {
+					throw new InferError(
+						`A sampler reads logits without NaN; the logit of id ${index} is NaN.`,
+						{
+							code: 'ARGUMENT',
+							context: { id: index },
+						},
+					)
+				}
+				bestVal = value
+				bestId = index
+			}
+		}
+		return bestId
 	}
 
 	#scores(logits: Float32Array, tokens: readonly number[]): Float32Array {
@@ -244,12 +302,16 @@ export class Sampler implements SamplerInterface {
 				context: { length: 0 },
 			})
 		}
-		const fault = logits.findIndex(Number.isNaN)
-		if (fault !== -1) {
-			throw new InferError(`A sampler reads logits without NaN; the logit of id ${fault} is NaN.`, {
-				code: 'ARGUMENT',
-				context: { id: fault },
-			})
+		for (let index = 0; index < logits.length; index += 1) {
+			if (Number.isNaN(logits[index])) {
+				throw new InferError(
+					`A sampler reads logits without NaN; the logit of id ${index} is NaN.`,
+					{
+						code: 'ARGUMENT',
+						context: { id: index },
+					},
+				)
+			}
 		}
 		const penalized = penalizeLogits(logits, tokens, {
 			presence: this.#presence,

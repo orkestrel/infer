@@ -35,13 +35,13 @@ const QUANTIZED: ReadonlyArray<Exclude<WeightFormat, 'F32'>> = [
 	'Q6_K',
 ]
 
-const FAMILIES: readonly PassFamily[] = ['multiply', 'transpose', 'embed', 'expert']
+const FAMILIES: readonly PassFamily[] = ['multiply', 'transpose', 'embed', 'expert', 'expertGate']
 
 const FAMILY_NAMES: readonly string[] = FAMILIES
 
 const COUNTS: readonly number[] = [0, 3, 4, 31, 32, 100]
 
-const WORDS: readonly number[] = Array.from({ length: 16 }, () => 0)
+const WORDS: readonly number[] = Array.from({ length: 19 }, () => 0)
 
 const EXTENSIONS = [
 	{ label: 'neither extension', extensions: { f16: false, subgroups: false } },
@@ -57,12 +57,13 @@ const SELECTORS: ReadonlyArray<{
 }> = [
 	{ program: 'multiply', word: 7, modes: COUNTS },
 	{ program: 'transpose', word: 8, modes: COUNTS },
-	{ program: 'expert', word: 15, modes: [0, 1] },
+	{ program: 'expert', word: 15, modes: [0, 1, 2] },
+	{ program: 'expertGate', word: 18, modes: [0, 1] },
 	{ program: 'rotate', word: 9, modes: [0, 1, 2] },
 	{ program: 'lora', word: 0, modes: [0, 1] },
 	{ program: 'select', word: 0, modes: [0, 1, 2, 3] },
 	{ program: 'adamw', word: 0, modes: [0, 1, 2] },
-	{ program: 'route', word: 12, modes: [0, 1] },
+	{ program: 'route', word: 12, modes: [0, 1, 2] },
 ]
 
 const DISPATCHES: readonly PassDispatch[] = FORMATS.flatMap((format) => [
@@ -105,11 +106,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 29 format-free programs and 48 family programs, 77 forward programs in all', () => {
-		expect(FREE).toHaveLength(29)
-		expect(FAMILY_PROGRAMS).toHaveLength(48)
-		expect(PROGRAMS).toHaveLength(77)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(77)
+	it('counts 39 format-free programs and 84 family programs, 123 forward programs in all', () => {
+		expect(FREE).toHaveLength(39)
+		expect(FAMILY_PROGRAMS).toHaveLength(84)
+		expect(PROGRAMS).toHaveLength(123)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(123)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -121,27 +122,32 @@ describe('FORWARD_PROGRAMS', () => {
 			['normalize', ['main']],
 			['sigmoid', ['main']],
 			['rotate', ['main', 'inverse', 'shift']],
-			['copy', ['main']],
-			['attend', ['main']],
+			['copy', ['main', 'slot']],
+			['attend', ['main', 'slot']],
 			['scale', ['main']],
 			['add', ['main']],
 			['gate', ['main']],
-			['convolve', ['main']],
+			['convolve', ['main', 'slot']],
 			['unit', ['main']],
 			['decay', ['main']],
-			['recur', ['main']],
+			['recur', ['main', 'slot']],
 			['pool', ['main']],
 			['lora', ['project', 'accumulate']],
 			['select', ['argmax1', 'argmax2', 'topk1', 'topk2']],
 			['outer', ['main']],
 			['adamw', ['norm', 'reduce', 'update']],
-			['route', ['main', 'tally']],
+			['route', ['main', 'tally', 'combined']],
 			['mixture', ['main']],
 			['factor', ['main']],
+			['addNorm', ['main']],
+			['ropeCache', ['main']],
+			['deltaPrep', ['main']],
+			['deltaGateNorm', ['main']],
+			['routeFused', ['main']],
 		])
 	})
 
-	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer at 256', () => {
+	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer and routeFused at 256', () => {
 		const readings = Object.entries<Readonly<Record<string, WGSLProgram>>>(
 			FORWARD_PROGRAMS,
 		).flatMap(([program, entries]) =>
@@ -153,7 +159,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(29)
+		expect(readings).toHaveLength(39)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -161,7 +167,7 @@ describe('FORWARD_PROGRAMS', () => {
 				([program, entries]) =>
 					Object.keys(entries).map(() => [
 						'main',
-						program === 'outer' ? [256, 1, 1] : [64, 1, 1],
+						program === 'outer' || program === 'routeFused' ? [256, 1, 1] : [64, 1, 1],
 						'shape',
 						true,
 					]),
@@ -182,6 +188,7 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(Object.values(FORWARD_PROGRAMS.route).map((program) => program.slots)).toStrictEqual([
 			words,
 			words,
+			words,
 		])
 		expect(FORWARD_PROGRAMS.outer.main.slots).toStrictEqual({
 			state: { access: 'read', element: 'f32' },
@@ -190,6 +197,28 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(FORWARD_PROGRAMS.lora.project.slots).toStrictEqual({
 			state: { access: 'read_write', element: 'f32' },
 			adapter: { access: 'read_write', element: 'f32' },
+		})
+		expect(FORWARD_PROGRAMS.copy.slot.slots).toStrictEqual({
+			state: { access: 'read', element: 'u32' },
+			cache: { access: 'read_write', element: 'u32' },
+		})
+		expect(FORWARD_PROGRAMS.attend.slot.slots).toStrictEqual({
+			state: { access: 'read_write', element: 'f32' },
+			cache: { access: 'read', element: 'f32' },
+		})
+		expect(FORWARD_PROGRAMS.convolve.slot.slots).toStrictEqual({
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+			cache: { access: 'read_write', element: 'f32' },
+		})
+		expect(Object.keys(FORWARD_PROGRAMS.convolve.slot.slots)).toStrictEqual([
+			'state',
+			'weights',
+			'cache',
+		])
+		expect(FORWARD_PROGRAMS.recur.slot.slots).toStrictEqual({
+			state: { access: 'read_write', element: 'f32' },
+			cache: { access: 'read_write', element: 'f32' },
 		})
 	})
 
@@ -201,7 +230,7 @@ describe('FORWARD_PROGRAMS', () => {
 	})
 
 	it.for(EXTENSIONS)(
-		'renders all 77 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
+		'renders all 123 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = PROGRAMS.filter((program) =>
 				/place\(invocation\)|invocation\.workgroup_id|\bpartials\[/u.test(
@@ -225,7 +254,7 @@ describe('FORWARD_PROGRAMS', () => {
 			...Object.values(FORWARD_FAMILIES.multiply.F32),
 			...Object.values(FORWARD_FAMILIES.transpose.F32),
 		]
-		expect(f32).toHaveLength(5)
+		expect(f32).toHaveLength(8)
 		expect(
 			f32
 				.filter((program) => renderWGSLProgram(program, both).includes('enable f16;'))
@@ -255,12 +284,13 @@ describe('FORWARD_PROGRAMS', () => {
 		).toStrictEqual([])
 	})
 
-	it('emits no subgroupAdd from any expert program, main or gradient, in any format', () => {
+	it('emits no subgroupAdd from any strict expert or expertGate program in any format', () => {
 		const experts = FORMATS.flatMap((format) => [
 			FORWARD_FAMILIES.expert[format].main,
 			FORWARD_FAMILIES.expert[format].gradient,
+			FORWARD_FAMILIES.expertGate[format].main,
 		])
-		expect(experts).toHaveLength(12)
+		expect(experts).toHaveLength(18)
 		expect(
 			experts
 				.filter((program) =>
@@ -269,10 +299,25 @@ describe('FORWARD_PROGRAMS', () => {
 				.map((program) => program.name),
 		).toStrictEqual([])
 	})
+
+	it('uses uniform dispatch.subgroup_size == 32u fast-path reduction and omits readInputs from u32-state shaders', () => {
+		const sg = { f16: false, subgroups: true }
+		for (const program of [
+			FORWARD_FAMILIES.multiply.F32.decode,
+			FORWARD_FAMILIES.expert.F32.fast,
+			FORWARD_FAMILIES.expertGate.F32.fast,
+			FORWARD_PROGRAMS.routeFused.main,
+		]) {
+			const rendered = renderWGSLProgram(program, sg)
+			expect(rendered).toContain('dispatch.subgroup_size == 32u')
+			expect(rendered).toContain('subgroupAdd(')
+		}
+		expect(renderWGSLProgram(FORWARD_FAMILIES.expert.Q8_0.fast, sg)).not.toContain('readInputs')
+	})
 })
 
 describe('resolvePassProgram', () => {
-	it('covers every dispatch of the 24 pass programs', () => {
+	it('covers every dispatch of the 30 pass programs', () => {
 		const readings = DISPATCHES.map((dispatch) => {
 			const selection = resolvePassProgram(dispatch)
 			return [selection.program, selection.entry]
@@ -337,7 +382,7 @@ describe('resolvePassProgram', () => {
 		expect(selection).toStrictEqual({ program: 'transpose', entry, format: 'BF16' })
 	})
 
-	it('selects the entry a selector word names for rotate, lora, select, adamw, route, and expert', () => {
+	it('selects the entry a selector word names for expert, expertGate, rotate, lora, select, adamw, and route', () => {
 		const entries = SELECTORS.filter(
 			({ program }) => !['multiply', 'transpose'].includes(program),
 		).map(({ program, word, modes }) =>
@@ -353,13 +398,26 @@ describe('resolvePassProgram', () => {
 			),
 		)
 		expect(entries).toStrictEqual([
-			['main', 'gradient'],
+			['main', 'gradient', 'fast'],
+			['main', 'fast'],
 			['main', 'inverse', 'shift'],
 			['project', 'accumulate'],
 			['argmax1', 'argmax2', 'topk1', 'topk2'],
 			['norm', 'reduce', 'update'],
-			['main', 'tally'],
+			['main', 'tally', 'combined'],
 		])
+		expect(
+			[1, 2, 3].map(
+				(mode) =>
+					resolvePassProgram({
+						program: 'multiply',
+						format: 'Q4_K',
+						bindings: [],
+						groups: GROUPS,
+						parameters: WORDS.map((value, at) => (at === 8 ? mode : value)),
+					}).entry,
+			),
+		).toStrictEqual(['fast', 'gate', 'gateFast'])
 	})
 
 	it('drops the weight format from every program outside the four families', () => {
@@ -371,6 +429,90 @@ describe('resolvePassProgram', () => {
 			parameters: [0, 64, 64],
 		})
 		expect(selection).toStrictEqual({ program: 'add', entry: 'main' })
+	})
+
+	it('places a trailing workgroupBarrier in subgroups reduceRow and reduceRouterRow before returning', () => {
+		const gateSource = renderWGSLProgram(FORWARD_FAMILIES.multiply.Q8_0.gate, {
+			f16: true,
+			subgroups: true,
+		})
+		const routeSource = renderWGSLProgram(FORWARD_PROGRAMS.routeFused.main, {
+			f16: true,
+			subgroups: true,
+		})
+		for (const [fnName, wgsl] of [
+			['reduceRow', gateSource],
+			['reduceRouterRow', routeSource],
+		] as const) {
+			const start = wgsl.indexOf(`fn ${fnName}(`)
+			expect(start).toBeGreaterThanOrEqual(0)
+			const end = wgsl.indexOf('return total;', start)
+			expect(end).toBeGreaterThan(start)
+			expect(wgsl.slice(start, end)).toMatch(/workgroupBarrier\(\);\s*$/)
+		}
+	})
+
+	it('selects slot entries for copy, attend, convolve, and recur only when cache binding is appended', () => {
+		const b: PassBinding = { buffer: 0, offset: 0, size: 64 }
+		expect([
+			resolvePassProgram({
+				program: 'copy',
+				bindings: [b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'copy',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'convolve',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'convolve',
+				bindings: [b, b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'recur',
+				bindings: [b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'recur',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+		]).toStrictEqual([
+			{ program: 'copy', entry: 'main' },
+			{ program: 'copy', entry: 'slot' },
+			{ program: 'attend', entry: 'main' },
+			{ program: 'attend', entry: 'slot' },
+			{ program: 'convolve', entry: 'main' },
+			{ program: 'convolve', entry: 'slot' },
+			{ program: 'recur', entry: 'main' },
+			{ program: 'recur', entry: 'slot' },
+		])
 	})
 
 	it.for(FAMILIES.map((program) => ({ program })))(

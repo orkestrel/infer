@@ -3893,6 +3893,27 @@ export interface PassPlanInput {
 	readonly adapter?: AdapterInterface
 	/** Holds an optional active full-rank section patch whose replacement tensors run in a dedicated device buffer. */
 	readonly patch?: SectionInterface
+	/** Enables the lookahead route pass for the next MoE layer when true or omitted. */
+	readonly lookahead?: boolean
+}
+
+/**
+ * Carries the options the pass fuser reads when merging adjacent compute passes and picking fast kernels.
+ *
+ * @remarks
+ * `limits` supplies the hardware alignment and workgroup bounds, and `strict` keeps strict-mode
+ * floating-point order when `true` while permitting reordered fast kernels when `false`.
+ *
+ * @example
+ * ```ts
+ * const options: PassFuseOptions = { limits, strict: false }
+ * ```
+ */
+export interface PassFuseOptions {
+	/** Holds the limits the device was created with. */
+	readonly limits: DeviceLimits
+	/** Preserves strict-mode addition order when true and enables reordered fast kernels when false. */
+	readonly strict: boolean
 }
 
 /**
@@ -6300,6 +6321,8 @@ export interface BatchSpan {
 	readonly delta?: DeltaState
 	/** True if the forward computes and returns next-token logits for this span's last row; false otherwise. */
 	readonly readout: boolean
+	/** If `true`, writes updated KV pages and hybrid `DeltaState` back to host `pages` and `delta`; if `false`, a device-resident forward can leave them on device without host writeback. Default: `true`. */
+	readonly writeback?: boolean
 }
 
 /**
@@ -6752,8 +6775,8 @@ export interface VisionPassPlan {
 }
 
 /**
- * Names the four graphics forward program families whose `@orkestrel/wgsl` programs differ by
- * weight format: the `multiply`, the `transpose`, the `embed`, and the `expert` pass programs.
+ * Names the five graphics forward program families whose `@orkestrel/wgsl` programs differ by
+ * weight format: `multiply`, `transpose`, `embed`, `expert`, and `expertGate`.
  *
  * @remarks
  * Every other `PassProgram` member runs one program per entry whatever the format. A family's
@@ -6764,7 +6787,10 @@ export interface VisionPassPlan {
  * const family: PassFamily = 'multiply'
  * ```
  */
-export type PassFamily = Extract<PassProgram, 'multiply' | 'transpose' | 'embed' | 'expert'>
+export type PassFamily = Extract<
+	PassProgram,
+	'multiply' | 'transpose' | 'embed' | 'expert' | 'expertGate'
+>
 
 /**
  * Maps each graphics forward pass program to the entry names its legacy WGSL module declared, one
@@ -6774,10 +6800,14 @@ export type PassFamily = Extract<PassProgram, 'multiply' | 'transpose' | 'embed'
  * A `@orkestrel/wgsl` program holds exactly one entry point, so a module that declared several
  * `@compute` entries becomes one program per entry, each entry named by the function it replaces.
  * `multiply` and `transpose` split into `decode` below `PASS_GEMM_MIN` activation rows and `tile32`
- * from there, and `multiply` adds the 64-wide `tile` from `PASS_GEMM_TILE` rows. `rotate` adds the
- * `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
+ * from there; `multiply` adds the 64-wide `tile` from `PASS_GEMM_TILE` rows, `fast` for coalesced
+ * fast-mode decode, and `gate` / `gateFast` for fused Gate+Up+SwiGLU projections. `rotate` adds
+ * the `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
  * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
- * stages, `route` its `tally`, and `expert` its `gradient`. Every other member keeps the one entry
+ * stages, `route` its `tally` and `combined` modes, `expert` its `gradient` and `fast` modes,
+ * `expertGate` its `main` and `fast` entries, and `copy`, `attend`, `convolve`, and `recur` their
+ * GPU-resident batched `slot` entries alongside `main`. Every other member (including fused
+ * `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`) keeps the one entry
  * `main`.
  *
  * @example
@@ -6791,29 +6821,29 @@ export interface PassEntryMap {
 	/** Names the entry of the `normalize` pass program. */
 	readonly normalize: 'main'
 	/** Names the entries of the `multiply` pass program. */
-	readonly multiply: 'decode' | 'tile32' | 'tile'
+	readonly multiply: 'decode' | 'tile32' | 'tile' | 'fast' | 'gate' | 'gateFast'
 	/** Names the entry of the `sigmoid` pass program. */
 	readonly sigmoid: 'main'
 	/** Names the entries of the `rotate` pass program. */
 	readonly rotate: 'main' | 'inverse' | 'shift'
-	/** Names the entry of the `copy` pass program. */
-	readonly copy: 'main'
-	/** Names the entry of the `attend` pass program. */
-	readonly attend: 'main'
+	/** Names the entries of the `copy` pass program. */
+	readonly copy: 'main' | 'slot'
+	/** Names the entries of the `attend` pass program. */
+	readonly attend: 'main' | 'slot'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
 	readonly add: 'main'
 	/** Names the entry of the `gate` pass program. */
 	readonly gate: 'main'
-	/** Names the entry of the `convolve` pass program. */
-	readonly convolve: 'main'
+	/** Names the entries of the `convolve` pass program. */
+	readonly convolve: 'main' | 'slot'
 	/** Names the entry of the `unit` pass program. */
 	readonly unit: 'main'
 	/** Names the entry of the `decay` pass program. */
 	readonly decay: 'main'
-	/** Names the entry of the `recur` pass program. */
-	readonly recur: 'main'
+	/** Names the entries of the `recur` pass program. */
+	readonly recur: 'main' | 'slot'
 	/** Names the entry of the `pool` pass program. */
 	readonly pool: 'main'
 	/** Names the entries of the `lora` pass program. */
@@ -6827,13 +6857,25 @@ export interface PassEntryMap {
 	/** Names the entries of the `adamw` pass program. */
 	readonly adamw: 'norm' | 'reduce' | 'update'
 	/** Names the entries of the `route` pass program. */
-	readonly route: 'main' | 'tally'
+	readonly route: 'main' | 'tally' | 'combined'
 	/** Names the entries of the `expert` pass program. */
-	readonly expert: 'main' | 'gradient'
+	readonly expert: 'main' | 'gradient' | 'fast'
 	/** Names the entry of the `mixture` pass program. */
 	readonly mixture: 'main'
 	/** Names the entry of the `factor` pass program. */
 	readonly factor: 'main'
+	/** Names the entry of the `addNorm` pass program. */
+	readonly addNorm: 'main'
+	/** Names the entry of the `ropeCache` pass program. */
+	readonly ropeCache: 'main'
+	/** Names the entry of the `deltaPrep` pass program. */
+	readonly deltaPrep: 'main'
+	/** Names the entry of the `deltaGateNorm` pass program. */
+	readonly deltaGateNorm: 'main'
+	/** Names the entry of the `routeFused` pass program. */
+	readonly routeFused: 'main'
+	/** Names the entries of the `expertGate` pass program. */
+	readonly expertGate: 'main' | 'fast'
 }
 
 /**

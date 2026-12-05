@@ -1,5 +1,5 @@
 import { createWGSLFragment, createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
-import type { CacheFormat, ImageEmbedding } from '@src/core'
+import type { BatchPage, CacheFormat, DeltaState, ImageEmbedding } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	ADAPTER_TARGET_SPECS,
@@ -10,6 +10,8 @@ import {
 	buildPassValues,
 	buildSelectPasses,
 	checkSignal,
+	computeDeltaStateSizes,
+	computeMixers,
 	createGraphicsForward,
 	createPassBuffer,
 	createSampler,
@@ -1415,6 +1417,197 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			expect(concurrent.map(([tokens]) => tokens.length)).toStrictEqual([3, 3, 3])
 		},
 	)
+
+	it('preserves GPU-resident batch slots across writeback: false and slot buffer growth without host writes', async () => {
+		const base = buildTinyHybridBase(13, 264, [], 'F32')
+		const refOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		const dutOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		await refOpts.executor.destroy()
+		await dutOpts.executor.destroy()
+		const refForward = await createGraphicsForward(refOpts)
+		const dutForward = await createGraphicsForward(dutOpts)
+		onTestFinished(async () => {
+			await refForward.destroy()
+			await dutForward.destroy()
+		})
+		const arch = dutOpts.context.architecture
+		const attnCount = computeMixers(arch).filter((mixer) => mixer === 'attention').length
+		const deltaCount = computeMixers(arch).filter((mixer) => mixer === 'delta').length
+		const [winSize, matSize] = computeDeltaStateSizes(arch)
+		const spanWidth = arch.groups * arch.head
+		const pageStride = spanWidth * 4
+		const [refPage0, dutPage0, refPage1, dutPage1, dutPage2] = [10, 10, 11, 11, 12].map(
+			(id): BatchPage => ({
+				id,
+				format: 'F32',
+				block: TINY_HYBRID_LIMIT,
+				stride: pageStride,
+				buffer: new ArrayBuffer(Math.max(1, attnCount) * 2 * TINY_HYBRID_LIMIT * pageStride),
+			}),
+		)
+		const [refDelta0, dutDelta0, refDelta1, dutDelta1, dutDelta2] = Array.from(
+			{ length: 5 },
+			(): DeltaState => ({
+				past: 0,
+				windows: Array.from({ length: deltaCount }, () => new Float32Array(winSize)),
+				matrices: Array.from({ length: deltaCount }, () => new Float32Array(matSize)),
+			}),
+		)
+		if (
+			refPage0 === undefined ||
+			dutPage0 === undefined ||
+			refPage1 === undefined ||
+			dutPage1 === undefined ||
+			dutPage2 === undefined ||
+			refDelta0 === undefined ||
+			dutDelta0 === undefined ||
+			refDelta1 === undefined ||
+			dutDelta1 === undefined ||
+			dutDelta2 === undefined
+		) {
+			throw new Error('Failed to initialize batch fixtures')
+		}
+
+		const refStep1 = await refForward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: [refPage0],
+					delta: refDelta0,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const dutStep1 = await dutForward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: [dutPage0],
+					delta: dutDelta0,
+					readout: true,
+					writeback: false,
+				},
+			],
+			check: () => undefined,
+		})
+		expect(dutStep1.logits[0]).toStrictEqual(refStep1.logits[0])
+		expect(new Float32Array(dutPage0.buffer).every((value) => value === 0)).toBe(true)
+		expect(dutDelta0.windows.every((arr) => arr.every((value) => value === 0))).toBe(true)
+		expect(dutDelta0.matrices.every((arr) => arr.every((value) => value === 0))).toBe(true)
+
+		// Grow batchSlotBuffer from 1 -> 2 while stream 0 hits slot 0 with writeback: false.
+		const refStep2 = await refForward.batch({
+			spans: [
+				{
+					entries: [4],
+					past: 3,
+					positions: [[3, 3, 3]],
+					pages: [refPage0],
+					delta: refDelta0,
+					readout: true,
+				},
+				{
+					entries: [5, 6],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [refPage1],
+					delta: refDelta1,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const dutStep2 = await dutForward.batch({
+			spans: [
+				{
+					entries: [4],
+					past: 3,
+					positions: [[3, 3, 3]],
+					pages: [dutPage0],
+					delta: dutDelta0,
+					readout: true,
+					writeback: false,
+				},
+				{
+					entries: [5, 6],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [dutPage1],
+					delta: dutDelta1,
+					readout: true,
+					writeback: false,
+				},
+			],
+			check: () => undefined,
+		})
+		expect(dutStep2.logits[0]).toStrictEqual(refStep2.logits[0])
+		expect(dutStep2.logits[1]).toStrictEqual(refStep2.logits[1])
+
+		// Admit a third cold stream while slots 0 and 1 are both dirty so neither dirty slot is evicted.
+		await dutForward.batch({
+			spans: [
+				{
+					entries: [7],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [dutPage2],
+					delta: dutDelta2,
+					readout: false,
+					writeback: false,
+				},
+			],
+			check: () => undefined,
+		})
+
+		const refStep4 = await refForward.batch({
+			spans: [
+				{
+					entries: [8],
+					past: 4,
+					positions: [[4, 4, 4]],
+					pages: [refPage0],
+					delta: refDelta0,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const dutStep4 = await dutForward.batch({
+			spans: [
+				{
+					entries: [8],
+					past: 4,
+					positions: [[4, 4, 4]],
+					pages: [dutPage0],
+					delta: dutDelta0,
+					readout: true,
+					writeback: false,
+				},
+			],
+			check: () => undefined,
+		})
+		expect(dutStep4.logits[0]).toStrictEqual(refStep4.logits[0])
+		expect(dutDelta0.matrices.every((arr) => arr.every((value) => value === 0))).toBe(true)
+	})
 
 	it('predicts the logits of the F32 granitemoe base within 2e-3 of the strict CPU forward, cold and stepped', async () => {
 		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })

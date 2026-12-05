@@ -4,13 +4,16 @@ import { createWGSLFragment, createWGSLProgram } from '@orkestrel/wgsl'
 import {
 	buildExpertPass,
 	buildFactorPass,
+	buildGatePass,
 	buildMixturePass,
 	buildRoutePasses,
 	computeExpertRoute,
 	FORWARD_FRAGMENTS,
+	fusePasses,
 	PASS_PROGRAMS,
 	planPasses,
 	repackQ8_0Run,
+	resolvePassProgram,
 	widenTensor,
 } from '@src/core'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -21,6 +24,7 @@ import {
 	buildPassBlockCase,
 	buildPassFaultCase,
 	buildPassKernelCase,
+	buildTinyHybridBase,
 	checkPassOutput,
 	createBackboneOptions,
 	matchesBits,
@@ -30,6 +34,7 @@ import {
 	PASS_KERNEL_CASES,
 	PASS_NIBBLES,
 	PASS_SPLIT_BINDING,
+	TINY_HYBRID_LIMIT,
 	writeMoEFormatSlice,
 } from '../../../setup.js'
 import { openPassDevice, runPassCase } from '../../../setupBrowser.js'
@@ -44,7 +49,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
 
-	it('covers every pass program with a kernel case or a planned granitemoe block', async () => {
+	it('covers every pass program with a kernel case or a planned and fused granitemoe or hybrid block', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
 		const options = await createBackboneOptions(buildMoEBase(), 8)
 		await options.executor.destroy()
@@ -57,6 +62,26 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			past: 0,
 			depth: options.context.architecture.layers,
 		}).passes
+		const plannedSingle = planPasses({
+			architecture: options.context.architecture,
+			weights: options.weights,
+			limit: 8,
+			limits: opened.limits,
+			count: 1,
+			past: 1,
+			depth: options.context.architecture.layers,
+		}).passes
+		const hybrid = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		await hybrid.executor.destroy()
+		const plannedHybrid = planPasses({
+			architecture: hybrid.context.architecture,
+			weights: hybrid.weights,
+			limit: TINY_HYBRID_LIMIT,
+			limits: opened.limits,
+			count: 1,
+			past: 0,
+			depth: hybrid.context.architecture.layers,
+		}).passes
 		const programs = new Set([
 			...PASS_KERNEL_CASES.flatMap(([name]) =>
 				buildPassKernelCase(name, opened.limits).steps.flatMap((step) =>
@@ -64,6 +89,13 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				),
 			),
 			...planned.map((pass) => pass.program),
+			...fusePasses(planned, { limits: opened.limits, strict: true }).map((pass) => pass.program),
+			...fusePasses(plannedSingle, { limits: opened.limits, strict: false }).map(
+				(pass) => pass.program,
+			),
+			...fusePasses(plannedHybrid, { limits: opened.limits, strict: true }).map(
+				(pass) => pass.program,
+			),
 		])
 		expect([...programs].toSorted()).toStrictEqual([...PASS_PROGRAMS].toSorted())
 	})
@@ -333,7 +365,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			source: reader.source.replace(order, swapped),
 			uses: [...reader.uses],
 		})
-		const kase = buildMultiplyCase('Q4_K', 3, opened.limits)
+		const kase = buildMultiplyCase('Q4_K', 9, opened.limits)
 		const check = checkPassOutput(
 			kase,
 			await runPassCase(opened.device, kase, (program) =>
@@ -391,6 +423,81 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			).toBe(true)
 		},
 	)
+
+	it('matches the CPU reference within 1e-4 on multiply.Q8_0.fast and multiply.Q8_0.gateFast across 11 batched rows', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const count = 11
+		const kase = buildMultiplyCase('Q8_0', count, opened.limits)
+		const baseStep = requireValue(kase.steps[0], 'Q8_0 step')
+		const fastPasses = fusePasses(baseStep.passes, { limits: opened.limits, strict: false })
+		expect(resolvePassProgram(requireValue(fastPasses[0], 'fast pass'))).toStrictEqual({
+			program: 'multiply',
+			format: 'Q8_0',
+			entry: 'fast',
+		})
+		const fastOut = await runPassCase(opened.device, {
+			...kase,
+			steps: [{ ...baseStep, passes: fastPasses }],
+		})
+		const multMaxDiff = fastOut.reduce(
+			(best, val, index) => Math.max(best, Math.abs(val - (kase.reference[index] ?? 0))),
+			0,
+		)
+		expect(multMaxDiff).toBeLessThanOrEqual(1e-4)
+		const fastCheck = checkPassOutput(kase, fastOut)
+		expect(fastCheck.refusal).toBeUndefined()
+		expect(fastCheck.ratio).toBeLessThanOrEqual(1)
+
+		// Now fuse multiply + gate at count = 11 into multiply.Q8_0.gateFast and verify SwiGLU output.
+		const width = kase.width
+		const half = width / 2
+		const baseState = requireValue(kase.buffers[0], 'state buffer')
+		const gateDestWords = baseState.byteLength / 4
+		const extendedState = new Uint8Array(baseState.byteLength + count * half * 4)
+		extendedState.set(baseState)
+		const stateBind = { buffer: 0, offset: 0, size: extendedState.byteLength }
+		const baseMult = requireValue(baseStep.passes[0], 'base multiply')
+		const gateInput = [
+			{
+				...baseMult,
+				bindings: [stateBind, ...baseMult.bindings.slice(1)],
+			},
+			buildGatePass(opened.limits, stateBind, {
+				source: kase.output[0],
+				destination: gateDestWords,
+				width: half,
+				count,
+			}),
+		]
+		const gateFused = fusePasses(gateInput, { limits: opened.limits, strict: false })
+		expect(gateFused).toHaveLength(1)
+		expect(resolvePassProgram(requireValue(gateFused[0], 'gateFast pass'))).toStrictEqual({
+			program: 'multiply',
+			format: 'Q8_0',
+			entry: 'gateFast',
+		})
+		const gateRef = Float64Array.from({ length: count * half }, (_, index) => {
+			const token = Math.floor(index / half)
+			const col = index % half
+			const g = kase.reference[token * width + col] ?? 0
+			const u = kase.reference[token * width + half + col] ?? 0
+			return (g / (1 + Math.exp(-g))) * u
+		})
+		const gateOut = await runPassCase(opened.device, {
+			name: 'multiply Q8_0 gateFast 11',
+			buffers: [extendedState, ...kase.buffers.slice(1)],
+			steps: [{ writes: [], passes: gateFused }],
+			output: [gateDestWords, count * half],
+			reference: gateRef,
+			bounds: kase.bounds.slice(0, count * half),
+			width: half,
+		})
+		const gateMaxDiff = gateOut.reduce(
+			(best, val, index) => Math.max(best, Math.abs(val - (gateRef[index] ?? 0))),
+			0,
+		)
+		expect(gateMaxDiff).toBeLessThanOrEqual(1e-4)
+	})
 })
 
 describe('planPasses', { timeout: 120_000 }, () => {

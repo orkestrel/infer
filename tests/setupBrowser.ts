@@ -272,6 +272,16 @@ export function selectCaseProgram(dispatch: PassDispatch): WGSLProgram {
 			return FORWARD_FAMILIES.embed[selection.format][selection.entry]
 		case 'expert':
 			return FORWARD_FAMILIES.expert[selection.format][selection.entry]
+		case 'expertGate':
+			return FORWARD_FAMILIES.expertGate[selection.format][selection.entry]
+		case 'copy':
+			return FORWARD_PROGRAMS.copy[selection.entry]
+		case 'attend':
+			return FORWARD_PROGRAMS.attend[selection.entry]
+		case 'convolve':
+			return FORWARD_PROGRAMS.convolve[selection.entry]
+		case 'recur':
+			return FORWARD_PROGRAMS.recur[selection.entry]
 		case 'rotate':
 			return FORWARD_PROGRAMS.rotate[selection.entry]
 		case 'lora':

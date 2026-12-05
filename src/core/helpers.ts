@@ -126,6 +126,7 @@ import type {
 	PassAdapterPair,
 	PassBinding,
 	PassDispatch,
+	PassFuseOptions,
 	PassPlan,
 	PassPlanInput,
 	PassSectionEntry,
@@ -9994,6 +9995,19 @@ export function computeTopK(logits: Float32Array, count: number): Uint32Array {
 				context: { count },
 			},
 		)
+	}
+	if (count === 1) {
+		if (logits.length === 0) return new Uint32Array(0)
+		let bestId = 0
+		let bestVal = logits[0] ?? Number.NaN
+		for (let index = 1; index < logits.length; index += 1) {
+			const value = logits[index] ?? Number.NaN
+			if (value > bestVal) {
+				bestVal = value
+				bestId = index
+			}
+		}
+		return Uint32Array.of(bestId)
 	}
 	if (count >= logits.length || count > SAMPLER_SELECTION_LIMIT) {
 		return Uint32Array.from({ length: logits.length }, (_, index) => index)
@@ -24598,7 +24612,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				1 +
 				2 * (layer + 1) * Math.ceil((architecture.moe?.experts ?? 0) / 32)
 	const lookahead =
-		next?.experts === undefined || layer + 1 >= depth
+		input.lookahead === false || next?.experts === undefined || layer + 1 >= depth
 			? []
 			: [
 					buildNormalizePass(limits, state, nextNormPatch?.offset ?? next.feedforward - base, {
@@ -29906,18 +29920,21 @@ export function buildVisionValues(
  * entry, and the weight format its family decodes.
  *
  * @remarks
- * A `multiply` pass runs `decode` below `PASS_GEMM_MIN` activation rows and `tile32` below
- * `PASS_GEMM_TILE`, and `tile` from there, its row count read from the parameter at index 7; a
- * `transpose` pass runs `decode` below `PASS_GEMM_MIN` and `tile32` from there, its count read from
- * index 8; an `embed` pass runs `main`; an `expert` pass runs `main` when its optional sixteenth
- * parameter is 0 and `gradient` otherwise; a `route` pass runs `main` when its optional thirteenth
- * parameter is 0 and `tally` otherwise; a `lora` pass runs `project` when its first parameter is 0
- * and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`, or `topk2` by its
- * first parameter; an `adamw` pass runs `norm`, `reduce`, or `update` by its first parameter; a
- * `rotate` pass runs `main`, `inverse`, or `shift` by its optional tenth parameter; every other pass
- * runs `main`. The selection holds `format` exactly when the program is a `PassFamily` member.
- * Thrown with the `ARGUMENT` code when a `multiply`,
- * `transpose`, `embed`, or `expert` pass names no weight format.
+ * A `multiply` pass runs `fast`, `gate`, or `gateFast` by its optional ninth parameter (`1`, `2`,
+ * or `3`) or else `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below `PASS_GEMM_TILE`,
+ * and `tile` from there, its row count read from parameter 7; a `transpose` pass runs `decode`
+ * below `PASS_GEMM_MIN` and `tile32` from there, its count read from index 8; an `embed` pass runs
+ * `main`; an `expert` pass runs `main`, `gradient`, or `fast` by its sixteenth parameter; an
+ * `expertGate` pass runs `main` or `fast` by its nineteenth parameter; a `route` pass runs `main`,
+ * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `project` when its first
+ * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`, or
+ * `topk2` by its first parameter; an `adamw` pass runs `norm`, `reduce`, or `update` by its first
+ * parameter; a `rotate` pass runs `main`, `inverse`, or `shift` by its optional tenth parameter;
+ * `copy`, `attend`, and `recur` run `slot` when given extra cache/slot bindings
+ * (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot` when `bindings.length > 2`
+ * and `main` otherwise; every other pass runs `main`. The selection holds `format` exactly when
+ * the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a `multiply`,
+ * `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
  * @param dispatch - The pass
  * @returns The selection the pass runs
@@ -29933,7 +29950,8 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		program === 'multiply' ||
 		program === 'transpose' ||
 		program === 'embed' ||
-		program === 'expert'
+		program === 'expert' ||
+		program === 'expertGate'
 	) {
 		if (format === undefined) {
 			throw new InferError(`A ${program} pass names no weight format.`, {
@@ -29942,8 +29960,20 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 			})
 		}
 		if (program === 'multiply') {
+			const mode = parameters[8] ?? 0
 			const count = parameters[7] ?? 0
-			const entry = count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
+			const entry =
+				mode === 1
+					? 'fast'
+					: mode === 2
+						? 'gate'
+						: mode === 3
+							? 'gateFast'
+							: count < PASS_GEMM_MIN
+								? 'decode'
+								: count < PASS_GEMM_TILE
+									? 'tile32'
+									: 'tile'
 			return { program, entry, format }
 		}
 		if (program === 'transpose') {
@@ -29951,11 +29981,16 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 			return { program, entry, format }
 		}
 		if (program === 'embed') return { program, entry: 'main', format }
-		const entry = (parameters[15] ?? 0) === 0 ? 'main' : 'gradient'
+		if (program === 'expertGate') {
+			return { program, entry: (parameters[18] ?? 0) === 1 ? 'fast' : 'main', format }
+		}
+		const mode = parameters[15] ?? 0
+		const entry = mode === 1 ? 'gradient' : mode === 2 ? 'fast' : 'main'
 		return { program, entry, format }
 	}
 	if (program === 'route') {
-		return { program, entry: (parameters[12] ?? 0) === 0 ? 'main' : 'tally' }
+		const mode = parameters[12] ?? 0
+		return { program, entry: mode === 1 ? 'tally' : mode === 2 ? 'combined' : 'main' }
 	}
 	if (program === 'lora') {
 		return { program, entry: (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate' }
@@ -29973,7 +30008,731 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		const mode = parameters[9] ?? 0
 		return { program, entry: mode === 1 ? 'inverse' : mode === 2 ? 'shift' : 'main' }
 	}
+	if (program === 'copy') {
+		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
+	}
+	if (program === 'attend') {
+		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
+	}
+	if (program === 'convolve') {
+		return { program, entry: dispatch.bindings.length > 2 ? 'slot' : 'main' }
+	}
+	if (program === 'recur') {
+		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
+	}
 	return { program, entry: 'main' }
+}
+
+/**
+ * Combines adjacent forward passes in a single submission window into fused kernels and selects
+ * fast-mode decode variants when `options.strict` is `false`.
+ *
+ * @remarks
+ * Strictly preserves floating-point evaluation order when `options.strict` is `true` by fusing
+ * `[factor] + add + normalize` into `addNorm`, `rotate(Q) + rotate(K) + copy(K) + copy(V)` into
+ * `ropeCache`, `unit + sigmoid + decay` into `deltaPrep`, `normalize + copy + gate` into
+ * `deltaGateNorm`, `multiply(Gate+Up) + gate` into `multiply.gate`, `expert(Gate) + expert(Up) +
+ * gate` into `expertGate.main`, and `route(main) + route(tally)` into `route.combined` (matching
+ * `copy.main` `bindings.length === 1` so `copy.slot` batched passes never fuse). When
+ * `options.strict` is `false`, also promotes eligible passes to `multiply.fast` (and up to `16`
+ * activation rows on `Q8_0`), `multiply.gateFast`, `expert.fast`, `expertGate.fast`, and
+ * `routeFused` (requiring format-specific weight, scale, and span alignment and block or column
+ * divisibility). Never fuses past LoRA dispatches or across submission boundaries.
+ *
+ * @param passes - Ordered passes within one submission window
+ * @param options - Device limits and strictness toggle
+ * @returns The fused pass list, in dispatch order
+ *
+ * @example
+ * ```ts
+ * fusePasses(passes, { limits, strict: true }).length <= passes.length // true
+ * ```
+ */
+export function fusePasses(
+	passes: readonly PassDispatch[],
+	options: PassFuseOptions,
+): readonly PassDispatch[] {
+	const { limits, strict } = options
+	const fastMasks: Readonly<
+		Record<WeightFormat, readonly [weightMask: number, scaleMask: number, colMask: number]>
+	> = {
+		F32: [3, 0, 0],
+		BF16: [3, 0, 1],
+		Q8_0: [3, 1, 31],
+		Q5_0: [1, 0, 31],
+		Q4_K: [3, 0, 255],
+		Q6_K: [1, 0, 255],
+	}
+	const output: PassDispatch[] = []
+	const cursor = [0]
+	for (const _ of passes) {
+		const i = cursor[0] ?? passes.length
+		if (i >= passes.length) break
+		const p0 = passes[i]
+		if (p0 === undefined) break
+		const p1 = passes[i + 1]
+		const p2 = passes[i + 2]
+		const p3 = passes[i + 3]
+
+		// 1a. factor + add + normalize -> addNorm (scaled)
+		if (
+			p0.program === 'factor' &&
+			p1?.program === 'add' &&
+			p2?.program === 'normalize' &&
+			p2.bindings.length === 2
+		) {
+			const fSrc = p0.parameters[0] ?? 0
+			const fSrcStride = p0.parameters[1] ?? 0
+			const fDst = p0.parameters[2] ?? 0
+			const fDstStride = p0.parameters[3] ?? 0
+			const fCount = p0.parameters[4] ?? 0
+			const fWidth = p0.parameters[5] ?? 0
+			const fScale = p0.parameters[6] ?? 0
+			const aBase = p1.parameters[0] ?? 0
+			const aSrc = p1.parameters[1] ?? 0
+			const aLen = p1.parameters[2] ?? 0
+			const nSrc = p2.parameters[0] ?? 0
+			const nSrcStride = p2.parameters[1] ?? 0
+			const nSrcPitch = p2.parameters[2] ?? 0
+			const nDst = p2.parameters[3] ?? 0
+			const nDstStride = p2.parameters[4] ?? 0
+			const nDstPitch = p2.parameters[5] ?? 0
+			const nCount = p2.parameters[6] ?? 0
+			const nHeads = p2.parameters[7] ?? 0
+			const nWidth = p2.parameters[8] ?? 0
+			const nGain = p2.parameters[9] ?? 0
+			const nEps = p2.parameters[10] ?? 0
+			if (
+				nHeads === 1 &&
+				nCount >= 1 &&
+				nWidth >= 1 &&
+				nSrcStride === nWidth &&
+				nSrcPitch === nWidth &&
+				nDstStride === nWidth &&
+				nDstPitch === nWidth &&
+				aBase === nSrc &&
+				aLen === nCount * nWidth &&
+				aSrc !== aBase &&
+				nSrc !== nDst &&
+				fSrc === fDst &&
+				fSrc === aSrc &&
+				fDst === nDst &&
+				fSrcStride === nWidth &&
+				fDstStride === nWidth &&
+				fCount === nCount &&
+				fWidth === nWidth
+			) {
+				output.push({
+					program: 'addNorm',
+					bindings: p2.bindings,
+					groups: computePassGroups(nCount, limits),
+					parameters: [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, fScale, 1],
+				})
+				cursor[0] = i + 3
+				continue
+			}
+		}
+
+		// 1b. add + normalize -> addNorm (unscaled)
+		if (p0.program === 'add' && p1?.program === 'normalize' && p1.bindings.length === 2) {
+			const aBase = p0.parameters[0] ?? 0
+			const aSrc = p0.parameters[1] ?? 0
+			const aLen = p0.parameters[2] ?? 0
+			const nSrc = p1.parameters[0] ?? 0
+			const nSrcStride = p1.parameters[1] ?? 0
+			const nSrcPitch = p1.parameters[2] ?? 0
+			const nDst = p1.parameters[3] ?? 0
+			const nDstStride = p1.parameters[4] ?? 0
+			const nDstPitch = p1.parameters[5] ?? 0
+			const nCount = p1.parameters[6] ?? 0
+			const nHeads = p1.parameters[7] ?? 0
+			const nWidth = p1.parameters[8] ?? 0
+			const nGain = p1.parameters[9] ?? 0
+			const nEps = p1.parameters[10] ?? 0
+			if (
+				nHeads === 1 &&
+				nCount >= 1 &&
+				nWidth >= 1 &&
+				nSrcStride === nWidth &&
+				nSrcPitch === nWidth &&
+				nDstStride === nWidth &&
+				nDstPitch === nWidth &&
+				aBase === nSrc &&
+				aLen === nCount * nWidth &&
+				aSrc !== aBase &&
+				nSrc !== nDst
+			) {
+				output.push({
+					program: 'addNorm',
+					bindings: p1.bindings,
+					groups: computePassGroups(nCount, limits),
+					parameters: [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, 0, 0],
+				})
+				cursor[0] = i + 2
+				continue
+			}
+		}
+
+		// 2. rotate(Q) + rotate(K) + copy(K) + copy(V) -> ropeCache
+		if (
+			p0.program === 'rotate' &&
+			p1?.program === 'rotate' &&
+			p2?.program === 'copy' &&
+			p3?.program === 'copy' &&
+			p2.bindings.length === 1 &&
+			p3.bindings.length === 1 &&
+			(p0.parameters[9] ?? 0) === 0 &&
+			(p1.parameters[9] ?? 0) === 0 &&
+			p0.bindings.length === 2 &&
+			p1.bindings.length === 2
+		) {
+			const qBase = p0.parameters[0] ?? 0
+			const qStride = p0.parameters[1] ?? 0
+			const qHeads = p0.parameters[2] ?? 0
+			const qPitch = p0.parameters[3] ?? 0
+			const pairs = p0.parameters[4] ?? 0
+			const interleaved = p0.parameters[5] ?? 0
+			const past = p0.parameters[6] ?? 0
+			const count = p0.parameters[7] ?? 0
+			const angles = p0.parameters[8] ?? 0
+			const kBase = p1.parameters[0] ?? 0
+			const kvHeads = p1.parameters[2] ?? 0
+			const head = p1.parameters[3] ?? 0
+			const kvSpan = kvHeads * head
+			const t0 = p0.bindings[1]
+			const t1 = p1.bindings[1]
+			const cKSrc = p2.parameters[0] ?? 0
+			const cKSrcStride = p2.parameters[1] ?? 0
+			const cKDst = p2.parameters[2] ?? 0
+			const cKDstStride = p2.parameters[3] ?? 0
+			const cKCount = p2.parameters[4] ?? 0
+			const cKWidth = p2.parameters[5] ?? 0
+			const cVSrc = p3.parameters[0] ?? 0
+			const cVSrcStride = p3.parameters[1] ?? 0
+			const cVDst = p3.parameters[2] ?? 0
+			const cVDstStride = p3.parameters[3] ?? 0
+			const cVCount = p3.parameters[4] ?? 0
+			const cVWidth = p3.parameters[5] ?? 0
+			if (
+				t0 !== undefined &&
+				t1 !== undefined &&
+				t0.buffer === t1.buffer &&
+				t0.offset === t1.offset &&
+				t0.size === t1.size &&
+				p1.parameters[1] === qStride &&
+				p1.parameters[4] === pairs &&
+				p1.parameters[5] === interleaved &&
+				p1.parameters[6] === past &&
+				p1.parameters[7] === count &&
+				p1.parameters[8] === angles &&
+				kvHeads >= 1 &&
+				head >= 2 * pairs &&
+				count >= 1 &&
+				cKSrc === kBase &&
+				cKSrcStride === qStride &&
+				cKDstStride === kvSpan &&
+				cKCount === count &&
+				cKWidth === kvSpan &&
+				cKDst !== kBase &&
+				cVSrcStride === qStride &&
+				cVDstStride === kvSpan &&
+				cVCount === count &&
+				cVWidth === kvSpan &&
+				cVDst !== cVSrc
+			) {
+				const each = qHeads * pairs + kvHeads * (head - pairs) + kvSpan
+				output.push({
+					program: 'ropeCache',
+					bindings: p0.bindings,
+					groups: computePassGroups(Math.ceil((count * each) / PASS_WORKGROUP), limits),
+					parameters: [
+						qBase,
+						kBase,
+						cVSrc,
+						qStride,
+						qHeads,
+						qPitch,
+						kvHeads,
+						head,
+						pairs,
+						interleaved,
+						past,
+						count,
+						angles,
+						cKDst,
+						cVDst,
+					],
+				})
+				cursor[0] = i + 4
+				continue
+			}
+		}
+
+		// 3. unit + sigmoid + decay -> deltaPrep
+		if (
+			p0.program === 'unit' &&
+			p1?.program === 'sigmoid' &&
+			p2?.program === 'decay' &&
+			p2.bindings.length === 3
+		) {
+			const uBase = p0.parameters[0] ?? 0
+			const uStride = p0.parameters[1] ?? 0
+			const uRows = p0.parameters[2] ?? 0
+			const uWidth = p0.parameters[3] ?? 0
+			const uCount = p0.parameters[4] ?? 0
+			const uEps = p0.parameters[5] ?? 0
+			const sSrc = p1.parameters[0] ?? 0
+			const sSrcStride = p1.parameters[1] ?? 0
+			const sSpan = p1.parameters[2] ?? 0
+			const sPitch = p1.parameters[3] ?? 0
+			const sDst = p1.parameters[4] ?? 0
+			const sDstStride = p1.parameters[5] ?? 0
+			const sCount = p1.parameters[6] ?? 0
+			const sWidth = p1.parameters[7] ?? 0
+			const dBase = p2.parameters[0] ?? 0
+			const dStride = p2.parameters[1] ?? 0
+			const dWidth = p2.parameters[2] ?? 0
+			const dCount = p2.parameters[3] ?? 0
+			const dBias = p2.parameters[4] ?? 0
+			const dFactor = p2.parameters[5] ?? 0
+			if (
+				sCount === uCount &&
+				dCount === uCount &&
+				uCount >= 1 &&
+				sSrcStride === uStride &&
+				sDstStride === uStride &&
+				dStride === uStride &&
+				sSrc === sDst &&
+				sSpan === sWidth &&
+				sPitch === 0 &&
+				dWidth === sWidth &&
+				dBase === sSrc + sWidth &&
+				sSrc >= uBase + uRows * uWidth
+			) {
+				output.push({
+					program: 'deltaPrep',
+					bindings: p2.bindings,
+					groups: computePassGroups(uCount * (uRows + 1), limits),
+					parameters: [uBase, uStride, uRows, uWidth, sSrc, sWidth, uCount, uEps, dBias, dFactor],
+				})
+				cursor[0] = i + 3
+				continue
+			}
+		}
+
+		// 4. normalize + copy + gate -> deltaGateNorm
+		if (
+			p0.program === 'normalize' &&
+			p1?.program === 'copy' &&
+			p1.bindings.length === 1 &&
+			p2?.program === 'gate' &&
+			p0.bindings.length === 2
+		) {
+			const nSrc = p0.parameters[0] ?? 0
+			const nSrcStride = p0.parameters[1] ?? 0
+			const nSrcPitch = p0.parameters[2] ?? 0
+			const nDst = p0.parameters[3] ?? 0
+			const nDstStride = p0.parameters[4] ?? 0
+			const nDstPitch = p0.parameters[5] ?? 0
+			const nCount = p0.parameters[6] ?? 0
+			const nHeads = p0.parameters[7] ?? 0
+			const nWidth = p0.parameters[8] ?? 0
+			const nGain = p0.parameters[9] ?? 0
+			const nEps = p0.parameters[10] ?? 0
+			const cSrc = p1.parameters[0] ?? 0
+			const cDst = p1.parameters[2] ?? 0
+			const cDstStride = p1.parameters[3] ?? 0
+			const cCount = p1.parameters[4] ?? 0
+			const cWidth = p1.parameters[5] ?? 0
+			const gSrc = p2.parameters[0] ?? 0
+			const gDst = p2.parameters[1] ?? 0
+			const gWidth = p2.parameters[2] ?? 0
+			const gCount = p2.parameters[3] ?? 0
+			if (
+				nCount >= 1 &&
+				nHeads >= 1 &&
+				nSrc === nDst &&
+				nSrcStride === nDstStride &&
+				nSrcPitch === nDstPitch &&
+				cCount === nCount &&
+				gCount === nCount &&
+				cWidth === nHeads * nWidth &&
+				gWidth === cWidth &&
+				cDstStride === nSrcStride &&
+				cDstStride === 2 * cWidth &&
+				nSrc === cDst + cWidth &&
+				gSrc === cDst &&
+				gDst !== cSrc &&
+				gDst !== nSrc
+			) {
+				output.push({
+					program: 'deltaGateNorm',
+					bindings: p0.bindings,
+					groups: computePassGroups(nCount * nHeads, limits),
+					parameters: [
+						nSrc,
+						nSrcStride,
+						nSrcPitch,
+						cSrc,
+						p1.parameters[1] ?? 0,
+						gDst,
+						gWidth,
+						nCount,
+						nHeads,
+						nWidth,
+						nGain,
+						nEps,
+					],
+				})
+				cursor[0] = i + 3
+				continue
+			}
+		}
+
+		// 5. multiply(Gate+Up) + gate -> multiply.{gate, gateFast}
+		if (
+			p0.program === 'multiply' &&
+			p0.format !== undefined &&
+			(p0.parameters[8] ?? 0) === 0 &&
+			p1?.program === 'gate'
+		) {
+			const wOff = p0.parameters[0] ?? 0
+			const sOff = p0.parameters[1] ?? 0
+			const rows = p0.parameters[2] ?? 0
+			const cols = p0.parameters[3] ?? 0
+			const src = p0.parameters[4] ?? 0
+			const dst = p0.parameters[5] ?? 0
+			const stride = p0.parameters[6] ?? 0
+			const count = p0.parameters[7] ?? 0
+			const gSrc = p1.parameters[0] ?? 0
+			const gDst = p1.parameters[1] ?? 0
+			const gWidth = p1.parameters[2] ?? 0
+			const gCount = p1.parameters[3] ?? 0
+			const [wMask, sMask, cMask] = fastMasks[p0.format]
+			const aligned =
+				cols > 0 && (wOff & wMask) === 0 && (sOff & sMask) === 0 && (cols & cMask) === 0
+			const q8Batch = !strict && p0.format === 'Q8_0' && count >= 1 && count <= 16 && aligned
+			if (
+				(count < PASS_GEMM_MIN || q8Batch) &&
+				rows === 2 * gWidth &&
+				dst === gSrc &&
+				stride === 2 * gWidth &&
+				count === gCount
+			) {
+				const fast = q8Batch || (!strict && aligned)
+				output.push({
+					program: 'multiply',
+					format: p0.format,
+					bindings: p0.bindings,
+					groups: computePassGroups(Math.ceil(gWidth / PASS_DECODE), limits),
+					parameters: [wOff, sOff, gWidth, cols, src, gDst, gWidth, count, fast ? 3 : 2],
+				})
+				cursor[0] = i + 2
+				continue
+			}
+		}
+
+		// 6. expert(Gate) + expert(Up) + gate -> expertGate.{main, fast}
+		if (
+			p0.program === 'expert' &&
+			p1?.program === 'expert' &&
+			p2?.program === 'gate' &&
+			p0.format !== undefined &&
+			p0.format === p1.format &&
+			(p0.parameters[14] ?? 0) === 0 &&
+			(p1.parameters[14] ?? 0) === 0 &&
+			(p0.parameters[15] ?? 0) === 0 &&
+			(p1.parameters[15] ?? 0) === 0
+		) {
+			const gWOff = p0.parameters[0] ?? 0
+			const gSOff = p0.parameters[1] ?? 0
+			const gSpan = p0.parameters[2] ?? 0
+			const gPitch = p0.parameters[3] ?? 0
+			const experts = p0.parameters[4] ?? 0
+			const rows = p0.parameters[5] ?? 0
+			const cols = p0.parameters[6] ?? 0
+			const routes = p0.parameters[7] ?? 0
+			const src = p0.parameters[8] ?? 0
+			const srcStride = p0.parameters[9] ?? 0
+			const spread = p0.parameters[10] ?? 0
+			const gDst = p0.parameters[11] ?? 0
+			const gDstStride = p0.parameters[12] ?? 0
+			const count = p0.parameters[13] ?? 0
+			const uWOff = p1.parameters[0] ?? 0
+			const uSOff = p1.parameters[1] ?? 0
+			const uSpan = p1.parameters[2] ?? 0
+			const uPitch = p1.parameters[3] ?? 0
+			const gateSrc = p2.parameters[0] ?? 0
+			const gateDst = p2.parameters[1] ?? 0
+			const gateWidth = p2.parameters[2] ?? 0
+			const gateCount = p2.parameters[3] ?? 0
+			const stateBind = p0.bindings[0]
+			const gWeightBind = p0.bindings[1]
+			const uWeightBind = p1.bindings[1]
+			const gScaleBind = p0.bindings[2]
+			const uScaleBind = p1.bindings[2]
+			const bindingsValid =
+				stateBind !== undefined &&
+				gWeightBind !== undefined &&
+				uWeightBind !== undefined &&
+				(p0.format === 'Q8_0'
+					? p0.bindings.length === 3 &&
+						p1.bindings.length === 3 &&
+						gScaleBind !== undefined &&
+						uScaleBind !== undefined
+					: p0.bindings.length === 2 && p1.bindings.length === 2)
+			if (
+				bindingsValid &&
+				rows === gateWidth &&
+				count === gateCount &&
+				p1.parameters[4] === experts &&
+				p1.parameters[5] === gateWidth &&
+				p1.parameters[6] === cols &&
+				p1.parameters[7] === routes &&
+				p1.parameters[8] === src &&
+				p1.parameters[9] === srcStride &&
+				p1.parameters[10] === spread &&
+				p1.parameters[13] === count &&
+				gDst === gateSrc &&
+				p1.parameters[11] === gateSrc + gateWidth &&
+				gDstStride === 2 * gateWidth &&
+				p1.parameters[12] === 2 * gateWidth
+			) {
+				const [wMask, sMask, cMask] = fastMasks[p0.format]
+				const fast =
+					!strict &&
+					cols > 0 &&
+					((gWOff | uWOff | gSpan | uSpan) & wMask) === 0 &&
+					((gSOff | uSOff | gPitch | uPitch) & sMask) === 0 &&
+					(cols & cMask) === 0
+				const fusedBindings =
+					p0.format === 'Q8_0' && gScaleBind !== undefined && uScaleBind !== undefined
+						? [stateBind, gWeightBind, gScaleBind, uWeightBind, uScaleBind]
+						: [stateBind, gWeightBind, uWeightBind]
+				output.push({
+					program: 'expertGate',
+					format: p0.format,
+					bindings: fusedBindings,
+					groups: computePassGroups(gateCount * Math.ceil(gateWidth / PASS_DECODE), limits),
+					parameters: [
+						gWOff,
+						gSOff,
+						gSpan,
+						gPitch,
+						uWOff,
+						uSOff,
+						uSpan,
+						uPitch,
+						experts,
+						gateWidth,
+						cols,
+						routes,
+						src,
+						srcStride,
+						spread,
+						gateDst,
+						gateWidth,
+						gateCount,
+						fast ? 1 : 0,
+					],
+				})
+				cursor[0] = i + 3
+				continue
+			}
+		}
+
+		// 7a. multiply(F32 router) + route(main) + route(tally) -> routeFused (!strict)
+		if (
+			!strict &&
+			p0.program === 'multiply' &&
+			p0.format === 'F32' &&
+			(p0.parameters[8] ?? 0) === 0 &&
+			p0.bindings.length === 2 &&
+			p1?.program === 'route' &&
+			(p1.parameters[12] ?? 0) === 0 &&
+			p2?.program === 'route' &&
+			(p2.parameters[12] ?? 0) === 1
+		) {
+			const wOff = p0.parameters[0] ?? 0
+			const rows = p0.parameters[2] ?? 0
+			const cols = p0.parameters[3] ?? 0
+			const src = p0.parameters[4] ?? 0
+			const dst = p0.parameters[5] ?? 0
+			const stride = p0.parameters[6] ?? 0
+			const count = p0.parameters[7] ?? 0
+			const rLogits = p1.parameters[0] ?? 0
+			const rStride = p1.parameters[1] ?? 0
+			const rRoutes = p1.parameters[2] ?? 0
+			const rWeights = p1.parameters[3] ?? 0
+			const rCount = p1.parameters[4] ?? 0
+			const rExperts = p1.parameters[5] ?? 0
+			const rUsed = p1.parameters[6] ?? 0
+			const rFault = p1.parameters[7] ?? 0
+			const rMask = p1.parameters[8] ?? 0
+			const rListed = p1.parameters[11] ?? 0
+			const sameRouteParams =
+				p2.parameters[0] === rLogits &&
+				p2.parameters[1] === rStride &&
+				p2.parameters[2] === rRoutes &&
+				p2.parameters[3] === rWeights &&
+				p2.parameters[4] === rCount &&
+				p2.parameters[5] === rExperts &&
+				p2.parameters[6] === rUsed &&
+				p2.parameters[7] === rFault &&
+				p2.parameters[8] === rMask &&
+				p2.parameters[9] === (p1.parameters[9] ?? 0) &&
+				p2.parameters[10] === (p1.parameters[10] ?? 0) &&
+				p2.parameters[11] === rListed
+			if (
+				(wOff & 3) === 0 &&
+				count === 1 &&
+				rCount === 1 &&
+				rExperts >= 1 &&
+				rExperts <= 64 &&
+				rListed === 0 &&
+				rows === rExperts &&
+				dst === rLogits &&
+				stride === rStride &&
+				sameRouteParams
+			) {
+				output.push({
+					program: 'routeFused',
+					bindings: p0.bindings,
+					groups: [1, 1, 1],
+					parameters: [wOff, cols, src, rLogits, rRoutes, rWeights, rExperts, rUsed, rFault, rMask],
+				})
+				cursor[0] = i + 3
+				continue
+			}
+		}
+
+		// 7b. route(main) + route(tally) -> route.combined
+		if (
+			p0.program === 'route' &&
+			(p0.parameters[12] ?? 0) === 0 &&
+			p1?.program === 'route' &&
+			(p1.parameters[12] ?? 0) === 1
+		) {
+			const rCount = p0.parameters[4] ?? 0
+			const sameRouteParams =
+				p1.parameters[0] === p0.parameters[0] &&
+				p1.parameters[1] === p0.parameters[1] &&
+				p1.parameters[2] === p0.parameters[2] &&
+				p1.parameters[3] === p0.parameters[3] &&
+				p1.parameters[4] === rCount &&
+				p1.parameters[5] === p0.parameters[5] &&
+				p1.parameters[6] === p0.parameters[6] &&
+				p1.parameters[7] === p0.parameters[7] &&
+				p1.parameters[8] === p0.parameters[8] &&
+				p1.parameters[9] === p0.parameters[9] &&
+				p1.parameters[10] === p0.parameters[10] &&
+				p1.parameters[11] === p0.parameters[11]
+			if (rCount >= 1 && rCount <= 64 && sameRouteParams) {
+				output.push({
+					program: 'route',
+					bindings: p0.bindings,
+					groups: [1, 1, 1],
+					parameters: [...p0.parameters.slice(0, 12), 2],
+				})
+				cursor[0] = i + 2
+				continue
+			}
+		}
+
+		// 8. Standalone fast-mode upgrades (!strict only)
+		const multCount = p0.parameters[7] ?? 0
+		if (
+			!strict &&
+			p0.program === 'multiply' &&
+			p0.format !== undefined &&
+			(p0.parameters[8] ?? 0) === 0 &&
+			(multCount < PASS_GEMM_MIN || (p0.format === 'Q8_0' && multCount >= 1 && multCount <= 16))
+		) {
+			const wOff = p0.parameters[0] ?? 0
+			const sOff = p0.parameters[1] ?? 0
+			const rows = p0.parameters[2] ?? 0
+			const cols = p0.parameters[3] ?? 0
+			const [wMask, sMask, cMask] = fastMasks[p0.format]
+			const fastOk =
+				(p0.format === 'Q4_K' ||
+					p0.format === 'Q6_K' ||
+					p0.format === 'Q8_0' ||
+					p0.format === 'BF16') &&
+				cols > 0 &&
+				(wOff & wMask) === 0 &&
+				(sOff & sMask) === 0 &&
+				(cols & cMask) === 0
+			if (fastOk) {
+				output.push({
+					...p0,
+					groups:
+						multCount >= PASS_GEMM_MIN
+							? computePassGroups(Math.ceil(rows / PASS_DECODE), limits)
+							: p0.groups,
+					parameters: [
+						wOff,
+						p0.parameters[1] ?? 0,
+						rows,
+						cols,
+						p0.parameters[4] ?? 0,
+						p0.parameters[5] ?? 0,
+						p0.parameters[6] ?? 0,
+						multCount,
+						1,
+					],
+				})
+				cursor[0] = i + 1
+				continue
+			}
+		}
+		if (
+			!strict &&
+			p0.program === 'expert' &&
+			p0.format !== undefined &&
+			(p0.parameters[15] ?? 0) === 0
+		) {
+			const wOff = p0.parameters[0] ?? 0
+			const sOff = p0.parameters[1] ?? 0
+			const span = p0.parameters[2] ?? 0
+			const pitch = p0.parameters[3] ?? 0
+			const cols = p0.parameters[6] ?? 0
+			const [wMask, sMask, cMask] = fastMasks[p0.format]
+			const fastOk =
+				cols > 0 &&
+				((wOff | span) & wMask) === 0 &&
+				((sOff | pitch) & sMask) === 0 &&
+				(cols & cMask) === 0
+			if (fastOk) {
+				output.push({
+					...p0,
+					parameters: [
+						wOff,
+						p0.parameters[1] ?? 0,
+						span,
+						p0.parameters[3] ?? 0,
+						p0.parameters[4] ?? 0,
+						p0.parameters[5] ?? 0,
+						cols,
+						p0.parameters[7] ?? 0,
+						p0.parameters[8] ?? 0,
+						p0.parameters[9] ?? 0,
+						p0.parameters[10] ?? 0,
+						p0.parameters[11] ?? 0,
+						p0.parameters[12] ?? 0,
+						p0.parameters[13] ?? 0,
+						p0.parameters[14] ?? 0,
+						2,
+					],
+				})
+				cursor[0] = i + 1
+				continue
+			}
+		}
+
+		output.push(p0)
+		cursor[0] = i + 1
+	}
+	return Object.freeze(output)
 }
 
 /**

@@ -892,6 +892,7 @@ describe('src core entry', () => {
 				'BACKWARD_FRAGMENTS',
 				'BACKWARD_PROGRAMS',
 				'resolvePassProgram',
+				'fusePasses',
 				'buildPassValues',
 				'buildPassBuffers',
 				'isLogitBias',
