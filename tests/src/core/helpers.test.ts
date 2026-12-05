@@ -1,3 +1,4 @@
+import { renderWGSLProgram } from '@orkestrel/wgsl'
 import type {
 	Architecture,
 	CheckpointTensor,
@@ -21,7 +22,6 @@ import {
 	buildRunCommands,
 	buildSelectPasses,
 	buildTransposePasses,
-	compilePassShader,
 	computeDecay,
 	computePassSectionLayout,
 	computeRowScale,
@@ -32,6 +32,8 @@ import {
 	correctLine,
 	decayLine,
 	FORWARD_CHUNK,
+	FORWARD_FAMILIES,
+	FORWARD_PROGRAMS,
 	FORWARD_TAPER,
 	inferDeviceTier,
 	PASS_USAGE,
@@ -127,8 +129,6 @@ import {
 	InferError,
 	listLlamaTensors,
 	LLAMA_BOOKKEEPING,
-	MULTIPLY_SOURCES,
-	TRANSPOSE_SOURCES,
 	matchesPrintable,
 	matchesTensor,
 	matchesTokenBound,
@@ -488,10 +488,9 @@ import {
 	computePassSubmissions,
 	computeRowPasses,
 	PASS_PROGRAMS,
-	PASS_SOURCES,
 	planPasses,
 	readAdapter,
-	resolvePassShader,
+	resolvePassProgram,
 	checkTrainPlan,
 	computeDither,
 	computeSectionOrdinal,
@@ -539,11 +538,11 @@ import {
 	buildMixturePass,
 	buildPassWeights,
 	buildResidualPasses,
+	buildRotatePass,
 	buildRoutePasses,
 	buildRouterPasses,
 	computeExpertScratch,
 	computeLedgerLength,
-	EXPERT_SOURCES,
 	isStackedTarget,
 	readExpertLedger,
 	repackQ8_0Run,
@@ -11159,32 +11158,39 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 		expect(inferDeviceTier('custom', 'mystery', false)).toBe('unknown')
 	})
 
-	it('feature-gates subgroups and f16 cleanly in compilePassShader while keeping f32 accumulators', () => {
-		const plain = compilePassShader(PASS_SOURCES.normalize, 'main', {
+	it('feature-gates subgroups and f16 cleanly in renderWGSLProgram while keeping f32 accumulators', () => {
+		const plain = renderWGSLProgram(FORWARD_PROGRAMS.normalize.main, {
 			subgroups: false,
 			f16: false,
 		})
 		expect(plain.includes('enable subgroups;')).toBe(false)
 		expect(plain.includes('subgroupAdd(')).toBe(false)
 
-		const sg = compilePassShader(PASS_SOURCES.normalize, 'main', {
+		const sg = renderWGSLProgram(FORWARD_PROGRAMS.normalize.main, {
 			subgroups: true,
 			f16: false,
 		})
 		expect(sg.startsWith('enable subgroups;')).toBe(true)
 		expect(sg.includes('subgroupAdd(')).toBe(true)
 
-		for (const [source, entry] of [
-			[MULTIPLY_SOURCES.F32, 'tile32'],
-			[MULTIPLY_SOURCES.F32, 'tile'],
-			[MULTIPLY_SOURCES.Q8_0, 'tile32'],
-			[MULTIPLY_SOURCES.Q8_0, 'tile'],
-			[TRANSPOSE_SOURCES.F32, 'tile32'],
-			[TRANSPOSE_SOURCES.Q8_0, 'tile32'],
-		] as const) {
-			const fallback = compilePassShader(source, entry, { subgroups: false, f16: false })
+		for (const program of [
+			FORWARD_FAMILIES.multiply.F32.tile32,
+			FORWARD_FAMILIES.multiply.F32.tile,
+			FORWARD_FAMILIES.transpose.F32.tile32,
+		]) {
+			expect(
+				renderWGSLProgram(program, { subgroups: false, f16: true }).includes('enable f16;'),
+			).toBe(false)
+		}
+
+		for (const program of [
+			FORWARD_FAMILIES.multiply.Q8_0.tile32,
+			FORWARD_FAMILIES.multiply.Q8_0.tile,
+			FORWARD_FAMILIES.transpose.Q8_0.tile32,
+		]) {
+			const fallback = renderWGSLProgram(program, { subgroups: false, f16: false })
 			expect(fallback.includes('enable f16;')).toBe(false)
-			const half = compilePassShader(source, entry, { subgroups: false, f16: true })
+			const half = renderWGSLProgram(program, { subgroups: false, f16: true })
 			expect(half.startsWith('enable f16;')).toBe(true)
 			expect(half.includes('f16')).toBe(true)
 		}
@@ -11526,9 +11532,9 @@ describe('readExpertLedger', () => {
 	})
 })
 
-describe('resolvePassShader', () => {
+describe('resolvePassProgram', () => {
 	it.for(['F32', 'BF16', 'Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const)(
-		'runs the %s expert source, main for the forward and gradient for the transpose',
+		'resolves the %s expert selection, main for the forward and gradient for the transpose',
 		(format) => {
 			const stack = { offset: 0, format, rows: 32, experts: 2, stride: 4096 }
 			const options = {
@@ -11542,12 +11548,20 @@ describe('resolvePassShader', () => {
 			const state = { buffer: 0, offset: 0, size: 4096 }
 			const forward = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: false })
 			const gradient = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: true })
-			expect(resolvePassShader(forward)).toStrictEqual([EXPERT_SOURCES[format], 'main'])
-			expect(resolvePassShader(gradient)).toStrictEqual([EXPERT_SOURCES[format], 'gradient'])
+			expect(resolvePassProgram(forward)).toStrictEqual({
+				program: 'expert',
+				format,
+				entry: 'main',
+			})
+			expect(resolvePassProgram(gradient)).toStrictEqual({
+				program: 'expert',
+				format,
+				entry: 'gradient',
+			})
 		},
 	)
 
-	it('runs the route source, main then tally, and the mixture and factor sources at main', () => {
+	it('resolves the route program, main then tally, and the mixture and factor programs at main', () => {
 		const state = { buffer: 0, offset: 0, size: 4096 }
 		const [main, tally] = buildRoutePasses(PASS_LIMITS, state, {
 			logits: { offset: 0, stride: 4 },
@@ -11559,11 +11573,17 @@ describe('resolvePassShader', () => {
 			fault: 256,
 			mask: 257,
 		})
-		expect(resolvePassShader(requireValue(main))).toStrictEqual([PASS_SOURCES.route, 'main'])
-		expect(resolvePassShader(requireValue(tally))).toStrictEqual([PASS_SOURCES.route, 'tally'])
+		expect(resolvePassProgram(requireValue(main))).toStrictEqual({
+			program: 'route',
+			entry: 'main',
+		})
+		expect(resolvePassProgram(requireValue(tally))).toStrictEqual({
+			program: 'route',
+			entry: 'tally',
+		})
 		const rows = { offset: 0, stride: 4 }
 		expect(
-			resolvePassShader(
+			resolvePassProgram(
 				buildFactorPass(PASS_LIMITS, state, {
 					source: rows,
 					destination: rows,
@@ -11572,9 +11592,9 @@ describe('resolvePassShader', () => {
 					scale: 2,
 				}),
 			),
-		).toStrictEqual([PASS_SOURCES.factor, 'main'])
+		).toStrictEqual({ program: 'factor', entry: 'main' })
 		expect(
-			resolvePassShader(
+			resolvePassProgram(
 				buildMixturePass(PASS_LIMITS, state, {
 					output: rows,
 					weights: 64,
@@ -11585,18 +11605,69 @@ describe('resolvePassShader', () => {
 					accumulate: false,
 				}),
 			),
-		).toStrictEqual([PASS_SOURCES.mixture, 'main'])
+		).toStrictEqual({ program: 'mixture', entry: 'main' })
 	})
 
 	it('refuses an expert pass that names no weight format with ARGUMENT', () => {
 		expect(() =>
-			resolvePassShader({
+			resolvePassProgram({
 				program: 'expert',
 				bindings: [],
 				groups: [1, 1, 1],
 				parameters: [],
 			}),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+})
+
+describe('buildRotatePass', () => {
+	const state = { buffer: 0, offset: 0, size: 65_536 }
+	const options = {
+		base: 0,
+		stride: 64,
+		heads: 4,
+		pitch: 16,
+		pairs: 4,
+		interleaved: false,
+		past: 5,
+		count: 2,
+	}
+
+	it('binds the table rows up to past plus count, or past plus one in the shift mode, without a limit', () => {
+		expect(buildRotatePass(PASS_LIMITS, state, 512, options).bindings).toStrictEqual([
+			state,
+			{ buffer: 1, offset: 512, size: 224 },
+		])
+		expect(
+			buildRotatePass(PASS_LIMITS, state, 512, { ...options, mode: 'shift' }).bindings,
+		).toStrictEqual([state, { buffer: 1, offset: 512, size: 192 }])
+	})
+
+	it('binds the whole table of limit rows for every past, count, and mode, keeping its table offset', () => {
+		const passes = [
+			buildRotatePass(PASS_LIMITS, state, 512, { ...options, limit: 16 }),
+			buildRotatePass(PASS_LIMITS, state, 512, { ...options, past: 0, count: 9, limit: 16 }),
+			buildRotatePass(PASS_LIMITS, state, 512, { ...options, mode: 'shift', limit: 16 }),
+		]
+		expect(passes.map((pass) => pass.bindings[1])).toStrictEqual([
+			{ buffer: 1, offset: 512, size: 512 },
+			{ buffer: 1, offset: 512, size: 512 },
+			{ buffer: 1, offset: 512, size: 512 },
+		])
+		expect(passes.map((pass) => pass.parameters[8])).toStrictEqual([0, 0, 0])
+	})
+
+	it('falls back to the rows it reads when the whole table passes the binding limit', () => {
+		const pass = buildRotatePass({ ...PASS_LIMITS, binding: 256 }, state, 512, {
+			...options,
+			limit: 16,
+		})
+		expect(pass.bindings[1]).toStrictEqual({ buffer: 1, offset: 512, size: 224 })
+	})
+
+	it('keeps the rows it reads for a table outside the weights buffer', () => {
+		const pass = buildRotatePass(PASS_LIMITS, state, 0, { ...options, buffer: 3, limit: 16 })
+		expect(pass.bindings[1]).toStrictEqual({ buffer: 3, offset: 0, size: 224 })
 	})
 })
 
@@ -12621,8 +12692,8 @@ describe('buildPassAdapter', () => {
 	})
 })
 
-describe('buildLoraPasses and resolvePassShader', () => {
-	it('emits project and accumulate dispatches per matching target and resolves their WGSL entries', () => {
+describe('buildLoraPasses and resolvePassProgram', () => {
+	it('emits project and accumulate dispatches per matching target and resolves their entries', () => {
 		expect(PASS_PROGRAMS).toContain('lora')
 		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 23)
 		const adapter = new Adapter({
@@ -12646,8 +12717,8 @@ describe('buildLoraPasses and resolvePassShader', () => {
 		expect(passes).toHaveLength(2)
 		const project = requireValue(passes[0])
 		const accumulate = requireValue(passes[1])
-		expect(resolvePassShader(project)).toStrictEqual([PASS_SOURCES.lora, 'project'])
-		expect(resolvePassShader(accumulate)).toStrictEqual([PASS_SOURCES.lora, 'accumulate'])
+		expect(resolvePassProgram(project)).toStrictEqual({ program: 'lora', entry: 'project' })
+		expect(resolvePassProgram(accumulate)).toStrictEqual({ program: 'lora', entry: 'accumulate' })
 		expect(project.bindings.map((binding) => binding.buffer)).toStrictEqual([0, 2])
 		expect(accumulate.bindings.map((binding) => binding.buffer)).toStrictEqual([0, 2])
 		expect(
@@ -14513,9 +14584,7 @@ describe('DOM-free WebGPU helpers and constants', () => {
 		expect(FORWARD_CHUNK).toBe(320)
 		expect(FORWARD_TAPER).toBe(1280)
 		expect(PASS_USAGE.storage).toBe(0x0080)
-		expect(BACKWARD_LIMITS.uniformStride).toBe(256)
 		expect(BACKWARD_LIMITS.uniformCapacity).toBe(16_384)
-		expect(BACKWARD_LIMITS.bindGroupCapacity).toBe(32_768)
 		expect(BACKWARD_LIMITS.headLimit).toBe(512)
 		expect(BACKWARD_LIMITS.scalarBytes).toBe(12)
 		const limits = readDeviceLimits({

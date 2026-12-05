@@ -2,8 +2,8 @@ import type { TokenizerInterface } from '@src/core'
 import type { StudyAgreementReplay } from '../../../studies/generation/index.js'
 import type { StudyQwenArm, StudyQwenRows } from '../../setupStudy.js'
 import { parseJSON } from '@orkestrel/contract'
+import { hashStudyBytes } from '@orkestrel/study/server'
 import { requireValue } from '@orkestrel/test'
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { createTokenizer, readGGUFHeader, readMetadataIntegers, TOKEN_TYPES } from '@src/core'
@@ -51,7 +51,7 @@ describe.each(OLLAMA_MODELS)(
 
 		beforeAll(async () => {
 			const text = await readFile(replayed.path, 'utf8')
-			read.digest = createHash('sha256').update(text).digest('hex')
+			read.digest = hashStudyBytes(text)
 			read.replay = requireValue(parseStudyAgreementReplay(text), `${replayed.path} as a replay`)
 			read.quantized = requireValue(
 				parseStudyQwenRows(await readFile(pinned.quantized.path, 'utf8')),

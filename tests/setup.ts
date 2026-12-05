@@ -12244,7 +12244,7 @@ export function computeNormRelative(width: number): number {
 
 /**
  * Computes the longest rounding path of a multiply's product on the entry it takes, the exact
- * additions onto a zero start left out, as `MULTIPLY_SOURCES` states it.
+ * additions onto a zero start left out, as `FORWARD_FAMILIES.multiply` states it.
  *
  * @param format - The weight format
  * @param columns - The columns
@@ -16614,7 +16614,14 @@ export async function createBackwardOptions(
 	}
 }
 
-function waitAbortableDelay(delay: number, signal?: AbortSignal): Promise<void> {
+/**
+ * Waits `delay` milliseconds and rejects with an `ABORT` `InferError` if `signal` is aborted.
+ *
+ * @param delay - Milliseconds to wait before resolving
+ * @param signal - Optional abort signal interrupting the timer
+ * @returns Promise resolving after `delay` milliseconds unless aborted
+ */
+export function waitAbortableDelay(delay: number, signal?: AbortSignal): Promise<void> {
 	return new Promise<void>((resolve, reject) => {
 		if (signal?.aborted) {
 			reject(new InferError('The generation aborted.', { code: 'ABORT' }))
@@ -16924,7 +16931,7 @@ export function observeSchemaMaskMatrixCase(
 			: step === 'interior'
 				? Math.min(spec.interiorAt, Math.max(0, spec.tokens.length - 1))
 				: spec.tokens.length
-	let state = mask.reset()
+	let state = mask.clear()
 	for (let index = 0; index < count; index += 1) {
 		const tokenId = spec.tokens[index]
 		if (tokenId !== undefined) {
@@ -18923,7 +18930,8 @@ export function computeMoEReference(
 	})
 }
 
-class RecordingExpertPager implements ExpertPagerInterface {
+/** Records speculative `stage` and `verify` expert-paging calls against `computeLookaheadResult`. */
+export class RecordingExpertPager implements ExpertPagerInterface {
 	readonly stages: Array<{ readonly layer: number; readonly experts: readonly number[] }> = []
 	readonly verifications: Array<{
 		readonly layer: number

@@ -118,10 +118,6 @@ import {
 	STUDY_QWEN_REPLAY,
 } from './setupStudy.js'
 
-export type { HostLoad } from '@orkestrel/test/server'
-export { computeHostBusy, readHostLoad }
-
-/** Holds the Chromium switch that gives the page the host's high-performance graphics card. */
 export const HARNESS_SWITCH = '--force_high_performance_gpu'
 
 /** Holds the path, from the workspace root, of the empty document the page host serves. */
@@ -2400,7 +2396,15 @@ export interface BatchPerformanceReading {
 	readonly busy: number
 }
 
-async function runIsolatedBatchRound(
+/**
+ * Measures sequential `Backbone.generate()` throughput across `prompts`, clearing caches before each prompt.
+ *
+ * @param isolated - Dedicated backbone instance
+ * @param prompts - Tokenized prompt arrays
+ * @param tokensPerSlot - Tokens generated per prompt
+ * @returns Measured aggregate token rate and token sequences
+ */
+export async function runIsolatedBatchRound(
 	isolated: BackboneInterface,
 	prompts: ReadonlyArray<readonly number[]>,
 	tokensPerSlot: number,
@@ -2417,7 +2421,15 @@ async function runIsolatedBatchRound(
 	return { rate: (1000 * totalTokens) / elapsed, outputs }
 }
 
-async function runScheduledBatchRound(
+/**
+ * Measures concurrent `BatchScheduler.generate()` throughput across `prompts`.
+ *
+ * @param scheduler - Batch scheduler instance
+ * @param prompts - Tokenized prompt arrays
+ * @param tokensPerSlot - Tokens generated per prompt
+ * @returns Measured aggregate token rate and token sequences
+ */
+export async function runScheduledBatchRound(
 	scheduler: ReturnType<typeof createBatchScheduler>,
 	prompts: ReadonlyArray<readonly number[]>,
 	tokensPerSlot: number,
@@ -2557,7 +2569,15 @@ export interface PrefixesPerformanceReading {
 	readonly busy: number
 }
 
-async function runPrefixesRound(
+/**
+ * Measures one timed `Backbone.prefixes()` call at `depth`.
+ *
+ * @param backbone - Backbone instance implementing `prefixes`
+ * @param tokens - Input prompt token sequence
+ * @param depth - Requested layer depth
+ * @returns Elapsed milliseconds and packed hidden-state buffer
+ */
+export async function runPrefixesRound(
 	backbone: BackboneInterface,
 	tokens: Uint32Array<ArrayBuffer>,
 	depth: number,
@@ -2568,7 +2588,15 @@ async function runPrefixesRound(
 	return { elapsed: performance.now() - begun, packed }
 }
 
-async function runSeparateEmbedsRound(
+/**
+ * Measures sequential `Backbone.embed()` calls across every prefix length of `tokens` at `depth`.
+ *
+ * @param backbone - Backbone instance
+ * @param tokens - Token sequence whose prefixes are embedded individually
+ * @param depth - Requested layer depth
+ * @returns Elapsed milliseconds and per-prefix embeddings
+ */
+export async function runSeparateEmbedsRound(
 	backbone: BackboneInterface,
 	tokens: readonly number[],
 	depth: number,
@@ -3032,7 +3060,7 @@ export async function readSchemaProof(target: 'smollm2' | 'qwen35'): Promise<Sch
 		const compileMs = performance.now() - compileStarted
 		// Count multi-byte UTF-8 tokens in the live vocabulary accepted inside string literals.
 		const sampleLogits = new Float32Array(backbone.architecture.vocabulary)
-		compiledMask.mask(compiledMask.reset(), sampleLogits)
+		compiledMask.mask(compiledMask.clear(), sampleLogits)
 		let utf8TokenCount = 0
 		for (let id = 0; id < backbone.architecture.vocabulary; id += 1) {
 			const text = backbone.tokenizer.decode([id])

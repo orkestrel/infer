@@ -6,15 +6,29 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import {
+	Adapter,
+	Backbone,
 	createKernelForward,
 	createSerialExecutor,
+	digestBytes,
 	KernelForward,
+	Qwen35Parser,
+	readArchitecture,
+	readGGUFHeader,
 	SerialExecutor,
 	ThreadExecutor,
 } from '@src/core'
 import { ThreadForward } from '@src/server'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
-import { matchesBits, TINY_HYBRID_LIMIT } from './setup.js'
+import {
+	buildAdapterPair,
+	buildTinyBase,
+	buildTinyChatBase,
+	createBackboneOptions,
+	createRecordingForward,
+	matchesBits,
+	TINY_HYBRID_LIMIT,
+} from './setup.js'
 import {
 	BACKBONE_MATRIX_EVENTS,
 	BACKBONE_MATRIX_SPOKEN,
@@ -27,13 +41,17 @@ import {
 	collectQwen35ParserMatrixCases,
 	computeFirstFloor,
 	createRecordedThreadForward,
+	createSlotRecordingBackbone,
 	FIRST_BAND,
 	FIRST_FLOOR,
 	FORWARD_DRIVERS,
 	loadRecordedBackbone,
 	loadThreadBackbone,
+	MATRIX_TOOLS,
+	observeAdaptCache,
 	openForwardChannel,
 	passCheck,
+	probeQwen35ParserState,
 	PROVIDER_MATRIX_MODES,
 	PROVIDER_MATRIX_REQUESTS,
 	PROVIDER_MATRIX_SPOKEN,
@@ -45,6 +63,10 @@ import {
 	readProviderMatrix,
 	readQwen35ParserMatrix,
 	readWrittenWhileBlocked,
+	runBackboneMatrixCell,
+	runProviderMatrixCell,
+	runQwen35ParserMatrixCell,
+	summarizeParserChannels,
 	decodeLabelledRow,
 	digestFile,
 	E1_ROOT,
@@ -531,4 +553,76 @@ describe('bottleneck snapshots', () => {
 			).toStrictEqual(snapshot.seams.map(() => 5))
 		},
 	)
+})
+
+describe('MATRIX_TOOLS and parser channel helpers', () => {
+	it('exposes the lookup schema and probes and summarizes parser channels', () => {
+		expect(MATRIX_TOOLS.map((tool) => tool.name)).toStrictEqual(['lookup'])
+		expect(summarizeParserChannels([])).toBe('silent')
+		expect(summarizeParserChannels([{ channel: 'thinking', text: 'a' }])).toBe('thinking')
+		expect(summarizeParserChannels([{ channel: 'content', text: 'b' }])).toBe('content')
+		expect(
+			summarizeParserChannels([
+				{ channel: 'thinking', text: 'a' },
+				{ channel: 'content', text: 'b' },
+			]),
+		).toBe('both')
+		expect(probeQwen35ParserState(new Qwen35Parser({ think: false }))).toBe('content')
+		expect(probeQwen35ParserState(new Qwen35Parser({ think: true }))).toBe('thinking')
+		const cell = runQwen35ParserMatrixCell('thinking', 'think')
+		expect(cell.subject).toStrictEqual({ from: 'thinking', event: 'think' })
+	})
+})
+
+describe('createSlotRecordingBackbone, observeAdaptCache, runBackboneMatrixCell, and runProviderMatrixCell', () => {
+	it('records slot requests, observes cold adapt cache behavior, and executes single matrix cells', async () => {
+		const base = buildTinyBase()
+		const architecture = readArchitecture(readGGUFHeader(base).metadata)
+		const digest = await digestBytes(base)
+		const pair = buildAdapterPair(architecture, 0, 'attn_q', 2, 4, 41)
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			base: digest,
+			pairs: [pair],
+		})
+		const options = await createBackboneOptions(base, 12)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		const slots: Array<string | undefined> = []
+		const wrapped = createSlotRecordingBackbone(backbone, slots)
+		expect(wrapped.architecture).toStrictEqual(backbone.architecture)
+		expect(wrapped.digest).toBe(backbone.digest)
+		expect(wrapped.strict).toBe(backbone.strict)
+		expect(wrapped.limit).toBe(backbone.limit)
+		const collected: number[] = []
+		for await (const token of wrapped.generate([1, 2], { limit: 1, slot: 's0' }))
+			collected.push(token)
+		expect(slots).toStrictEqual(['s0'])
+		expect(await observeAdaptCache(backbone, recording.commands, 'cold', 'adapt', 0)).toBe(
+			'cleared',
+		)
+		const backboneCell = await runBackboneMatrixCell(
+			'cold',
+			'destroy',
+			base,
+			adapter,
+			adapter,
+			adapter,
+		)
+		expect(backboneCell.subject).toStrictEqual({ from: 'cold', event: 'destroy' })
+		const chatBase = buildTinyChatBase()
+		const providerCell = await runProviderMatrixCell(
+			'template',
+			'plain',
+			chatBase,
+			chatBase,
+			chatBase,
+			new Uint8Array(0),
+			'',
+		)
+		expect(providerCell.subject).toStrictEqual({ mode: 'template', request: 'plain' })
+	})
 })

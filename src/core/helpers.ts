@@ -130,6 +130,7 @@ import type {
 	PassPlanInput,
 	PassSectionEntry,
 	PassSectionLayout,
+	PassSelection,
 	RecurCommand,
 	SafetensorsTensor,
 	SamplerOptions,
@@ -298,21 +299,13 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
-	MULTIPLY_PARTS,
-	MULTIPLY_SOURCES,
-	EMBED_SOURCES,
-	EXPERT_SOURCES,
 	PASS_DECODE,
-	PASS_FRAGMENTS,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
 	PASS_TILE,
 	PASS_SELECT_LIMIT,
-	PASS_SOURCES,
 	PASS_USAGE,
 	PASS_WORKGROUP,
-	TRANSPOSE_PARTS,
-	TRANSPOSE_SOURCES,
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
 	SECTION_KEYS,
@@ -22561,16 +22554,25 @@ export function buildSigmoidPass(
  * apart otherwise, and reads its cosine and sine from the table `computeRotaryImage` writes, at byte
  * `table` of the weights' buffer. Every other offset counts the state's elements.
  *
+ * The table binding covers the rows the pass reads: rows `0` to `past + count`, or to `past + 1` in
+ * the `shift` mode. Where `limit` is given and the table sits in the weights' buffer 1, the binding
+ * covers all `limit` rows of the table instead, so its range stays the same for every `past` and
+ * `count` and a statement's bind cache reuses one bind group across decode steps. A full table whose
+ * binding would pass the device's `binding` limit falls back to the rows the pass reads. A table in
+ * any other buffer, such as a multimodal rotary override, keeps the rows the pass reads.
+ *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param table - The byte offset of the rotary table
  * @param options - The first head's offset as `base`, the token stride, the head count, the head
- * pitch, the pairs per head, whether pairs are adjacent, the past, and the token count
+ * pitch, the pairs per head, whether pairs are adjacent, the past, the token count, the mode, the
+ * table's buffer index, and `limit`, the table's row count, which binds the whole table
  * @returns The pass
  *
  * @example
  * ```ts
  * buildRotatePass(limits, state, table, { base, stride, heads: 8, pitch: 256, pairs: 32, interleaved: false, past: 12, count: 1 }).program // 'rotate'
+ * buildRotatePass(limits, state, 0, { base, stride, heads: 8, pitch: 256, pairs: 32, interleaved: false, past: 12, count: 1, limit: 64 }).bindings[1]?.size // 16384
  * ```
  */
 export function buildRotatePass(
@@ -22588,6 +22590,7 @@ export function buildRotatePass(
 		readonly count: number
 		readonly mode?: 'forward' | 'inverse' | 'shift'
 		readonly buffer?: number
+		readonly limit?: number
 	},
 ): PassDispatch {
 	const {
@@ -22601,9 +22604,18 @@ export function buildRotatePass(
 		count,
 		mode = 'forward',
 		buffer = 1,
+		limit,
 	} = options
-	const tableEnd =
-		mode === 'shift' ? table + 8 * pairs * (past + 1) : table + 8 * pairs * (past + count)
+	const start = table - (table % limits.alignment)
+	const full =
+		limit !== undefined &&
+		buffer === 1 &&
+		alignOffset(table + 8 * pairs * limit - start, 4) <= limits.binding
+	const tableEnd = full
+		? table + 8 * pairs * limit
+		: mode === 'shift'
+			? table + 8 * pairs * (past + 1)
+			: table + 8 * pairs * (past + count)
 	const [binding, offset] = buildPassBinding(buffer, table, tableEnd, limits)
 	const modeCode = mode === 'inverse' ? 1 : mode === 'shift' ? 2 : 0
 	return {
@@ -24004,201 +24016,6 @@ export function buildAdamWPasses(
 }
 
 /**
- * Rewrites a WGSL pass source with optional `'subgroups'` (`subgroupAdd` / `subgroupMax`) and
- * `'shader-f16'` (`vec4<f16>` tile staging with strictly `f32` accumulators) accelerations while
- * preserving the fallback workgroup-tree source verbatim when features are disabled.
- *
- * @param source - The base WGSL source
- * @param entry - The entry point name
- * @param features - Optional enabled shader features
- * @returns The compiled WGSL source ready for `createShaderModule`
- *
- * @example
- * ```ts
- * compilePassShader(PASS_SOURCES.normalize, 'main', { subgroups: true, f16: false }).includes('enable subgroups;') // true
- * ```
- */
-export function compilePassShader(
-	source: string,
-	entry: string,
-	features?: Partial<ShaderFeatures>,
-): string {
-	const useSubgroups = features?.subgroups === true
-	const useF16 = features?.f16 === true
-	if (!useSubgroups && !useF16) return source
-	const withF16 = !useF16
-		? source
-		: entry === 'tile32'
-			? source.includes(MULTIPLY_PARTS.tile32)
-				? source.replace(MULTIPLY_PARTS.tile32, MULTIPLY_PARTS.tile32F16)
-				: source.includes(MULTIPLY_PARTS.tile32Q8_0)
-					? source.replace(MULTIPLY_PARTS.tile32Q8_0, MULTIPLY_PARTS.tile32Q8_0F16)
-					: source.includes(TRANSPOSE_PARTS.tile32)
-						? source.replace(TRANSPOSE_PARTS.tile32, TRANSPOSE_PARTS.tile32F16)
-						: source.includes(TRANSPOSE_PARTS.tile32Q8_0)
-							? source.replace(TRANSPOSE_PARTS.tile32Q8_0, TRANSPOSE_PARTS.tile32Q8_0F16)
-							: source
-			: entry === 'tile'
-				? source.includes(MULTIPLY_PARTS.tile)
-					? source.replace(MULTIPLY_PARTS.tile, MULTIPLY_PARTS.tileF16)
-					: source.includes(MULTIPLY_PARTS.tileQ8_0)
-						? source.replace(MULTIPLY_PARTS.tileQ8_0, MULTIPLY_PARTS.tileQ8_0F16)
-						: source
-				: source
-	const f16Active = withF16 !== source
-	const peakOriginal = `fn peakPartials(local: u32, value: f32) -> f32 {
-	partials[local] = value;
-	workgroupBarrier();
-	for (var span = 32u; span > 0u; span >>= 1u) {
-		if (local < span) {
-			partials[local] = max(partials[local], partials[local + span]);
-		}
-		workgroupBarrier();
-	}
-	let peak = partials[0];
-	workgroupBarrier();
-	return peak;
-}`
-	const peakSubgroup = `fn peakPartials(local: u32, sgLane: u32, value: f32) -> f32 {
-	let sgMax = subgroupMax(value);
-	partials[local] = select(-3.4028234663852886e38, sgMax, sgLane == 0u);
-	workgroupBarrier();
-	if (local == 0u) {
-		var peak = -3.4028234663852886e38;
-		for (var i = 0u; i < 64u; i += 1u) {
-			peak = max(peak, partials[i]);
-		}
-		partials[0] = peak;
-	}
-	workgroupBarrier();
-	let peak = partials[0];
-	workgroupBarrier();
-	return peak;
-}`
-	const compiled = !useSubgroups
-		? withF16
-		: withF16.includes(PASS_FRAGMENTS.sum)
-			? withF16
-					.replace(PASS_FRAGMENTS.sum, PASS_FRAGMENTS.sumSubgroup)
-					.replaceAll(
-						'@builtin(local_invocation_index) local: u32',
-						'@builtin(local_invocation_index) local: u32, @builtin(subgroup_invocation_id) sgLane: u32',
-					)
-					.replaceAll('sumPartials(local, ', 'sumPartials(local, sgLane, ')
-			: entry === 'decode' && withF16.includes(MULTIPLY_PARTS.reduce)
-				? withF16
-						.replace(MULTIPLY_PARTS.reduce, MULTIPLY_PARTS.reduceSubgroup)
-						.replace(
-							'fn decode(\n\t@builtin(local_invocation_index) local: u32,',
-							'fn decode(\n\t@builtin(local_invocation_index) local: u32,\n\t@builtin(subgroup_invocation_id) sgLane: u32,\n\t@builtin(subgroup_size) sgSize: u32,',
-						)
-						.replaceAll(
-							'writeRow(local, live, sum, ',
-							'writeRow(local, sgLane, sgSize, live, sum, ',
-						)
-				: withF16.includes(peakOriginal)
-					? withF16
-							.replace(peakOriginal, peakSubgroup)
-							.replaceAll(
-								'@builtin(local_invocation_index) local: u32',
-								'@builtin(local_invocation_index) local: u32, @builtin(subgroup_invocation_id) sgLane: u32',
-							)
-							.replaceAll('peakPartials(local, ', 'peakPartials(local, sgLane, ')
-					: withF16
-	const subgroupsActive = compiled !== withF16
-	const prefix = [
-		...(f16Active ? ['enable f16;'] : []),
-		...(subgroupsActive ? ['enable subgroups;'] : []),
-	]
-	return prefix.length === 0 ? compiled : `${prefix.join('\n')}\n${compiled}`
-}
-
-/**
- * Picks the WGSL source and the entry point that run a pass, applying optional shader feature flags.
- *
- * @remarks
- * A `multiply` pass runs its format's `MULTIPLY_SOURCES` entry, `decode` below `PASS_GEMM_MIN`
- * activation rows and `tile32` from there; a `transpose` pass runs its format's `TRANSPOSE_SOURCES`
- * entry (`decode` below `PASS_GEMM_MIN` and `tile32` from there); an `embed` pass runs its format's
- * `EMBED_SOURCES` entry; an `expert` pass runs its format's `EXPERT_SOURCES` entry, `main` when its
- * optional sixteenth parameter is 0 and `gradient` otherwise; a `route` pass runs
- * `PASS_SOURCES.route`, `main` when its optional thirteenth parameter is 0 and `tally` otherwise; a
- * `lora` pass runs `PASS_SOURCES.lora` with entry `project` when its first parameter is 0 and
- * `accumulate` otherwise; a `select` pass runs `argmax1`/`argmax2`/`topk1`/`topk2` by mode; an
- * `adamw` pass runs `norm`/`reduce`/`update` by mode; a `rotate` pass runs `main`, `inverse`, or
- * `shift` by its optional tenth parameter; every other pass, `mixture` and `factor` included, runs
- * its program's `PASS_SOURCES` entry with entry `main`. Thrown with the `ARGUMENT` code when a
- * `multiply`, `transpose`, `embed`, or `expert` pass names no format.
- *
- * @param dispatch - The pass
- * @param features - Optional WebGPU shader feature flags (`subgroups`, `f16`)
- * @returns The source and the entry point's name
- *
- * @example
- * ```ts
- * resolvePassShader({ program: 'add', bindings, groups: [1, 1, 1], parameters: [0, 64, 64] })[1] // 'main'
- * ```
- */
-export function resolvePassShader(
-	dispatch: PassDispatch,
-	features?: Partial<ShaderFeatures>,
-): readonly [source: string, entry: string] {
-	const { program, format, parameters } = dispatch
-	if (program === 'multiply' || program === 'embed' || program === 'transpose') {
-		if (format === undefined) {
-			throw new InferError(`A ${program} pass names no weight format.`, {
-				code: 'ARGUMENT',
-				context: { program },
-			})
-		}
-		if (program === 'multiply') {
-			const count = parameters[7] ?? 0
-			const entry = count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
-			return [compilePassShader(MULTIPLY_SOURCES[format], entry, features), entry]
-		}
-		if (program === 'transpose') {
-			const entry = (parameters[8] ?? 0) < PASS_GEMM_MIN ? 'decode' : 'tile32'
-			return [compilePassShader(TRANSPOSE_SOURCES[format], entry, features), entry]
-		}
-		return [EMBED_SOURCES[format], 'main']
-	}
-	if (program === 'expert') {
-		if (format === undefined) {
-			throw new InferError('An expert pass names no weight format.', {
-				code: 'ARGUMENT',
-				context: { program },
-			})
-		}
-		const entry = (parameters[15] ?? 0) === 0 ? 'main' : 'gradient'
-		return [compilePassShader(EXPERT_SOURCES[format], entry, features), entry]
-	}
-	if (program === 'route') {
-		const entry = (parameters[12] ?? 0) === 0 ? 'main' : 'tally'
-		return [PASS_SOURCES.route, entry]
-	}
-	if (program === 'lora') {
-		const entry = (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate'
-		return [compilePassShader(PASS_SOURCES.lora, entry, features), entry]
-	}
-	if (program === 'select') {
-		const mode = parameters[0] ?? 0
-		const entry = mode === 0 ? 'argmax1' : mode === 1 ? 'argmax2' : mode === 2 ? 'topk1' : 'topk2'
-		return [PASS_SOURCES.select, entry]
-	}
-	if (program === 'adamw') {
-		const mode = parameters[0] ?? 0
-		const entry = mode === 0 ? 'norm' : mode === 1 ? 'reduce' : 'update'
-		return [compilePassShader(PASS_SOURCES.adamw, entry, features), entry]
-	}
-	if (program === 'rotate') {
-		const mode = parameters[9] ?? 0
-		const entry = mode === 1 ? 'inverse' : mode === 2 ? 'shift' : 'main'
-		return [PASS_SOURCES.rotate, entry]
-	}
-	return [compilePassShader(PASS_SOURCES[program], 'main', features), 'main']
-}
-
-/**
  * Builds the passes of one attention block's mixer, as an `AttentionMixer` mixes: the attention
  * normalization, the fused projection, each query head's gate, the query and key normalizations, the
  * rotations, the key and value rows cached, the attention pass, the gated output, the output
@@ -24388,6 +24205,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			interleaved,
 			past,
 			count,
+			limit,
 		}),
 		buildRotatePass(limits, state, table, {
 			base: projected + keyed,
@@ -24398,6 +24216,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			interleaved,
 			past,
 			count,
+			limit,
 		}),
 		buildCopyPass(limits, state, {
 			count,
@@ -30079,11 +29898,158 @@ export function buildVisionValues(
 	struct: WGSLStruct,
 	parameters: readonly number[],
 ): Readonly<Record<string, number>> {
+	return buildPassValues(struct, parameters)
+}
+
+/**
+ * Picks the `@orkestrel/wgsl` program a planned graphics forward pass runs: its pass program, its
+ * entry, and the weight format its family decodes.
+ *
+ * @remarks
+ * A `multiply` pass runs `decode` below `PASS_GEMM_MIN` activation rows and `tile32` below
+ * `PASS_GEMM_TILE`, and `tile` from there, its row count read from the parameter at index 7; a
+ * `transpose` pass runs `decode` below `PASS_GEMM_MIN` and `tile32` from there, its count read from
+ * index 8; an `embed` pass runs `main`; an `expert` pass runs `main` when its optional sixteenth
+ * parameter is 0 and `gradient` otherwise; a `route` pass runs `main` when its optional thirteenth
+ * parameter is 0 and `tally` otherwise; a `lora` pass runs `project` when its first parameter is 0
+ * and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`, or `topk2` by its
+ * first parameter; an `adamw` pass runs `norm`, `reduce`, or `update` by its first parameter; a
+ * `rotate` pass runs `main`, `inverse`, or `shift` by its optional tenth parameter; every other pass
+ * runs `main`. The selection holds `format` exactly when the program is a `PassFamily` member.
+ * Thrown with the `ARGUMENT` code when a `multiply`,
+ * `transpose`, `embed`, or `expert` pass names no weight format.
+ *
+ * @param dispatch - The pass
+ * @returns The selection the pass runs
+ *
+ * @example
+ * ```ts
+ * resolvePassProgram({ program: 'add', bindings, groups: [1, 1, 1], parameters: [0, 64, 64] }) // { program: 'add', entry: 'main' }
+ * ```
+ */
+export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
+	const { program, format, parameters } = dispatch
+	if (
+		program === 'multiply' ||
+		program === 'transpose' ||
+		program === 'embed' ||
+		program === 'expert'
+	) {
+		if (format === undefined) {
+			throw new InferError(`A ${program} pass names no weight format.`, {
+				code: 'ARGUMENT',
+				context: { program },
+			})
+		}
+		if (program === 'multiply') {
+			const count = parameters[7] ?? 0
+			const entry = count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
+			return { program, entry, format }
+		}
+		if (program === 'transpose') {
+			const entry = (parameters[8] ?? 0) < PASS_GEMM_MIN ? 'decode' : 'tile32'
+			return { program, entry, format }
+		}
+		if (program === 'embed') return { program, entry: 'main', format }
+		const entry = (parameters[15] ?? 0) === 0 ? 'main' : 'gradient'
+		return { program, entry, format }
+	}
+	if (program === 'route') {
+		return { program, entry: (parameters[12] ?? 0) === 0 ? 'main' : 'tally' }
+	}
+	if (program === 'lora') {
+		return { program, entry: (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate' }
+	}
+	if (program === 'select') {
+		const mode = parameters[0] ?? 0
+		const entry = mode === 0 ? 'argmax1' : mode === 1 ? 'argmax2' : mode === 2 ? 'topk1' : 'topk2'
+		return { program, entry }
+	}
+	if (program === 'adamw') {
+		const mode = parameters[0] ?? 0
+		return { program, entry: mode === 0 ? 'norm' : mode === 1 ? 'reduce' : 'update' }
+	}
+	if (program === 'rotate') {
+		const mode = parameters[9] ?? 0
+		return { program, entry: mode === 1 ? 'inverse' : mode === 2 ? 'shift' : 'main' }
+	}
+	return { program, entry: 'main' }
+}
+
+/**
+ * Builds the uniform values a graphics forward pass writes for its program's struct: each member
+ * mapped to the parameter at its word offset, and 0 where the parameters end first.
+ *
+ * @remarks
+ * A parameter past the struct's last member is dropped, so the selector word a `rotate`, `route`, or
+ * `expert` pass carries at index 9, 12, or 15 never reaches its uniform block.
+ *
+ * @param struct - The program's uniform struct
+ * @param parameters - The pass's parameters, in member order
+ * @returns The values, keyed by member name
+ *
+ * @example
+ * ```ts
+ * buildPassValues(PASS_SHAPES.add, [128, 256, 64]) // { base: 128, source: 256, length: 64 }
+ * ```
+ */
+export function buildPassValues(
+	struct: WGSLStruct,
+	parameters: readonly number[],
+): Readonly<Record<string, number>> {
 	return Object.fromEntries(
 		struct.members.map((member): readonly [string, number] => [
 			member.name,
 			parameters[member.word] ?? 0,
 		]),
+	)
+}
+
+/**
+ * Builds the slot ranges a graphics forward pass binds to its program: each slot, in declaration
+ * order, mapped to the range of the device buffer its binding indexes.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when the pass's binding count differs from the program's slot
+ * count, and when a binding indexes no buffer of `buffers`.
+ *
+ * @param program - The program the pass runs
+ * @param bindings - The pass's storage bindings, in slot order
+ * @param buffers - The device buffers the pass's bindings index
+ * @returns The ranges, keyed by slot name
+ *
+ * @example
+ * ```ts
+ * buildPassBuffers(FORWARD_PROGRAMS.add.main, [{ buffer: 0, offset: 0, size: 4096 }], [state]).state // { buffer: state, offset: 0, size: 4096 }
+ * ```
+ */
+export function buildPassBuffers(
+	program: WGSLProgram,
+	bindings: readonly PassBinding[],
+	buffers: readonly GPUBuffer[],
+): Readonly<Record<string, GPUBufferBinding>> {
+	const names = Object.keys(program.slots)
+	if (names.length !== bindings.length) {
+		throw new InferError(
+			`A pass binds ${bindings.length} ranges; the program ${program.name} declares ${names.length} slots.`,
+			{
+				code: 'ARGUMENT',
+				context: { program: program.name, bindings: bindings.length, slots: names.length },
+			},
+		)
+	}
+	return Object.fromEntries(
+		names.map((name, index): readonly [string, GPUBufferBinding] => {
+			const binding = bindings[index]
+			const buffer = binding === undefined ? undefined : buffers[binding.buffer]
+			if (binding === undefined || buffer === undefined) {
+				throw new InferError(
+					`The program ${program.name} binds its slot ${name} to no device buffer of the ${buffers.length} the encoder holds.`,
+					{ code: 'ARGUMENT', context: { program: program.name, slot: name } },
+				)
+			}
+			return [name, { buffer, offset: binding.offset, size: binding.size }]
+		}),
 	)
 }
 
@@ -31358,37 +31324,6 @@ export function resolveRequiredLimits(
 }
 
 /**
- * Builds the uniform values of a run of passes: each pass's parameters as 32-bit unsigned integers in
- * a slot of its own, every slot one stride long, so one buffer serves every pass of a submission.
- *
- * @remarks
- * The stride is the smallest multiple of `alignment` that holds the longest parameter list and 16
- * bytes. Pass `i` reads its parameters from byte `i * stride`; the rest of its slot is zeros.
- *
- * @param passes - The passes, in dispatch order
- * @param alignment - The device's `minUniformBufferOffsetAlignment`
- * @returns The values, and the stride in bytes
- *
- * @example
- * ```ts
- * buildPassUniforms([{ program: 'add', bindings, groups: [1, 1, 1], parameters: [0, 64, 64] }], 256) // [Uint32Array(64) [0, 64, 64, 0, …], 256]
- * ```
- */
-export function buildPassUniforms(
-	passes: readonly PassDispatch[],
-	alignment: number,
-): readonly [values: Uint32Array<ArrayBuffer>, stride: number] {
-	const longest = Math.max(16, ...passes.map((pass) => 4 * pass.parameters.length))
-	const stride = alignOffset(longest, alignment)
-	const slot = stride / 4
-	const values = Uint32Array.from(
-		{ length: passes.length * slot },
-		(_, at) => passes[Math.floor(at / slot)]?.parameters[at % slot] ?? 0,
-	)
-	return [values, stride]
-}
-
-/**
  * Creates one storage buffer a pass plan binds, which a copy can write and read: at least `size`
  * bytes, rounded up to a multiple of 16 and at least 16, and zeros until written.
  *
@@ -31406,110 +31341,6 @@ export function createPassBuffer(device: GPUDevice, size: number): GPUBuffer {
 		size: alignOffset(Math.max(size, 16), 16),
 		usage: PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination,
 	})
-}
-
-/**
- * Compiles one WGSL source and creates its compute pipeline on an automatic layout.
- *
- * @remarks
- * Thrown with the `DEVICE` code, carrying each compilation error's line, column, and message, when
- * the source fails to compile, and when the device refuses the pipeline.
- *
- * @param device - The device
- * @param code - The source
- * @param entry - The entry point
- * @returns The pipeline
- *
- * @example
- * ```ts
- * const pipeline = await createPassPipeline(device, PASS_SOURCES.add, 'main')
- * ```
- */
-export async function createPassPipeline(
-	device: GPUDevice,
-	code: string,
-	entry: string,
-): Promise<GPUComputePipeline> {
-	const module = device.createShaderModule({ code })
-	const info = await module.getCompilationInfo()
-	const errors = info.messages
-		.filter((message) => message.type === 'error')
-		.map((message) => `${message.lineNum}:${message.linePos} ${message.message}`)
-	if (errors.length > 0) {
-		throw new InferError(`The WGSL entry ${entry} fails to compile: ${errors.join('; ')}`, {
-			code: 'DEVICE',
-			context: { entry, errors },
-		})
-	}
-	return device
-		.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: entry } })
-		.catch((cause: unknown) => {
-			throw new InferError(`The device refused the pipeline of the WGSL entry ${entry}.`, {
-				code: 'DEVICE',
-				context: { entry },
-				cause,
-			})
-		})
-}
-
-/**
- * Encodes one pass into an open compute pass: its pipeline, its storage bindings at group 0 in slot
- * order, and its uniform block at group 1, binding 0.
- *
- * @remarks
- * `uniform` locates the pass's parameters, written as `buildPassUniforms` lays them out; its `size`
- * holds at least the program's uniform block. Each binding indexes `buffers` by its `buffer`.
- * Thrown with the `ARGUMENT` code when a binding names no buffer of `buffers`.
- *
- * @param device - The device
- * @param compute - The open compute pass
- * @param buffers - The device buffers the pass's bindings index
- * @param pass - The pass
- * @param pipeline - The pass's pipeline
- * @param uniform - The window of the uniform buffer that holds the pass's parameters
- *
- * @example
- * ```ts
- * encodePass(device, compute, buffers, pass, pipeline, { buffer: uniform, offset: 0, size: 48 })
- * ```
- */
-export function encodePass(
-	device: GPUDevice,
-	compute: GPUComputePassEncoder,
-	buffers: readonly GPUBuffer[],
-	pass: PassDispatch,
-	pipeline: GPUComputePipeline,
-	uniform: GPUBufferBinding,
-): void {
-	compute.setPipeline(pipeline)
-	compute.setBindGroup(
-		0,
-		device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(0),
-			entries: pass.bindings.map((binding, index) => {
-				const buffer = buffers[binding.buffer]
-				if (buffer === undefined) {
-					throw new InferError(
-						`A ${pass.program} pass binds device buffer ${binding.buffer}; the forward holds ${buffers.length}.`,
-						{ code: 'ARGUMENT', context: { program: pass.program, buffer: binding.buffer } },
-					)
-				}
-				return {
-					binding: index,
-					resource: { buffer, offset: binding.offset, size: binding.size },
-				}
-			}),
-		}),
-	)
-	compute.setBindGroup(
-		1,
-		device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(1),
-			entries: [{ binding: 0, resource: uniform }],
-		}),
-	)
-	const [x, y, z] = pass.groups
-	compute.dispatchWorkgroups(x, y, z)
 }
 
 /**

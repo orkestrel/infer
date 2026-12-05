@@ -7,24 +7,23 @@ decisions and text generation for the Llama family and for Qwen3.5, from compres
 GGUF files, at full strength on a server and in a browser, each on its own and the two together.
 `@orkestrel/train`'s `ROADMAP.md` carries the training half. Every item holds `.orkestrel/infer/tenets.md`.
 
-Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1`), Step 6a (`b66c262`, tag `v0.0.2`, closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), Step 6b Phase 2 (`@orkestrel/worker@0.0.29` `6cddd8a` and `infer-pwa` `a87e173..e351902`, closing item 24), Step 6c (`0f04d62..094c045`, `@orkestrel/pdf@0.0.1` `9f47385`, closing item 36), Step 7a (`a5bbe2f..3dc50bf`, closing item 33), Step 8a (`3742264..ebca486`, closing item 34), Step 8b-1 (`f1393a2..dfb3e0b`), Release R1 (`bfca0db`: `@orkestrel/infer@0.0.4`, `@orkestrel/study@0.0.34` `266c33a`, `@orkestrel/interpret@0.0.31` `0ef7a09`, `@orkestrel/train@0.0.4` `12597d1`), Step 8c-1 (`edb6c49..730fa5a`, closing item 38), Step 8b-2 synthetic WebGPU (`7c762d8`), and `@orkestrel/wgsl@0.0.1` `M3` (`5c6a0bc`, `GraphicsEncoder`, shipped in `@orkestrel/infer@0.0.5` `70d57b7` beside `@orkestrel/train@0.0.5` `bac857b` and `@orkestrel/wgsl@0.0.1` `3200702`) are closed. Closed items leave this file without reusing their numbers. Remaining Track A work spans `M4` (item 12), live Ollama `granitemoe` parity (item 21) plus set-digest adoption (item 15), Step 8c-2 (`#39`), Wave 2A (`#25`), and hygiene items.
+Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-closed`), Step 3 (`f85c7438`, `VERDICT: PASS`), Step 4 (`485abdae`, `VERDICT: PASS`; closing items 6, 9, 11, 20a, 22, and the forward/diagnostic portions of item 23 alongside `@orkestrel/train` items 2, 3, 4, 5, 8, 11a, 12, and 14), Step 5 (`60bd63db`, `@orkestrel/infer@0.0.1` and `@orkestrel/train@0.0.1`), Step 6a (`b66c262`, tag `v0.0.2`, closing items 17 and 30 alongside `@orkestrel/train` item 21 part 1 and `@orkestrel/test@0.0.53` `b575a36`), Step 6b Phase 1 (`c2e77cc`, tag `v0.0.3`, closing items 23, 31, and 32 alongside `@orkestrel/train@0.0.3` `7ff4db7` and `@orkestrel/test@0.0.54`), Step 6b Phase 2 (`@orkestrel/worker@0.0.29` `6cddd8a` and `infer-pwa` `a87e173..e351902`, closing item 24), Step 6c (`0f04d62..094c045`, `@orkestrel/pdf@0.0.1` `9f47385`, closing item 36), Step 7a (`a5bbe2f..3dc50bf`, closing item 33), Step 8a (`3742264..ebca486`, closing item 34), Step 8b-1 (`f1393a2..dfb3e0b`), Release R1 (`bfca0db`: `@orkestrel/infer@0.0.4`, `@orkestrel/study@0.0.34` `266c33a`, `@orkestrel/interpret@0.0.31` `0ef7a09`, `@orkestrel/train@0.0.4` `12597d1`), Step 8c-1 (`edb6c49..730fa5a`, closing item 38), Step 8b-2 synthetic WebGPU (`7c762d8`), `@orkestrel/wgsl@0.0.1` `M3` (`5c6a0bc`, `GraphicsEncoder`, shipped in `@orkestrel/infer@0.0.5` `70d57b7` beside `@orkestrel/train@0.0.5` `bac857b` and `@orkestrel/wgsl@0.0.1` `3200702`), and Phase `0b` (`M4` migrating `GraphicsForward` and `GraphicsBackward` onto `@orkestrel/wgsl@0.0.4` `b886c46`, retiring `PassBindCache`, `BackwardPassBatch`, and legacy shader/uniform/bind-cache helpers and closing item 12; live Ollama `granite3.1-moe:1b-instruct-q4_K_M` `10/10` parity closing item 21; `@orkestrel/scaffold@^0.0.156` + `SchemaMask.clear()`; `@orkestrel/study@^0.0.35` `hashStudyBytes` adoption under item 15) are closed. Closed items leave this file without reusing their numbers. Remaining Track A work spans item `15` final `STUDY_*_SEALS.files` `computeStudySetDigest` retirement, `Wave 2A` (`#25`), Perf Wave 1 (`@orkestrel/wgsl@0.0.5` + `infer` Part A + `#41`), Perf Wave 2 (`#42`: GPU `GraphicsDrafter`, GPU `BatchScheduler`, greedy K-unroll), `Wave 3A`/`3B`, and Track B `#29 (3d)`.
 
 - **10.** When a unit shows a kernel needs to write a typed array its caller passed in, put the
   output-parameter exemption to the user. U10 showed one need: widening the base straight into the
   weight memory, worth up to 110 ms per load. Hold the temporary copy until then. Owner: the user.
-- **12.** Retire the external TypeGPU placeholder to the standalone in-house `@orkestrel/wgsl` package (`GraphicsEncoder` landed in `@orkestrel/infer@0.0.5` `5c6a0bc` on `@orkestrel/wgsl@^0.0.1`; remaining scope is `M4` migrating `GraphicsForward` and `GraphicsBackward` onto `@orkestrel/wgsl@^0.0.3` with `WGSLBatch.copy` and `WGSLBatch.clear`, retiring `PassBindCache`, `BackwardPassBatch`, and legacy shader/uniform/bind-cache helpers).
 - **13.** At the next `@orkestrel/codec` pass, move a byte-join primitive into codec, then replace
   infer's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
 - **14.** When a runtime package owns digests, share one SHA-256 pattern with scaffold's
   `DIGEST_PATTERN`, and replace infer's `SHA256_PATTERN` with it.
 - **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), keeping a
-  hand-built set digest. `@orkestrel/study@0.0.34` (`266c33a`) shipped all prerequisite capabilities on
-  `2026-12-03` (`'worker_threads'` admission, optional `@orkestrel/agent` peer with zero runtime imports,
-  transitive `node_modules/@orkestrel/*` nested-root resolution, single-writer lock with budgeted pause/resume,
-  and Ville `e`-process `advanceStudyWager` + `StudySeries` early stop) while `@orkestrel/infer` still
-  declares `^0.0.33`. At the next sealed read in `@orkestrel/infer` (item `21` live Ollama `granitemoe`),
-  bump `@orkestrel/study` to `^0.0.34` and take the set's digest from `@orkestrel/study` in place of the
-  hand-built digest after a probe proves the two equal on item 2's sealed set.
+  hand-built set digest. Phase `0b` adopted `@orkestrel/study@^0.0.35` and replaced single-input
+  `createHash('sha256')` byte digests across `tests/setupStudy.ts` and `tests/services/ollama/*` with
+  `hashStudyBytes`. `@orkestrel/study/server` exports `hashStudyBytes` and
+  `computeStudyFixtureDigest`, not a generic multi-file `path\nsha256\n` set-file helper, so
+  `computeStudySetDigest` remains for `STUDY_*_SEALS.files` (`STUDY_AGREEMENT_SEALS`,
+  `STUDY_SEALED_SEALS`, `STUDY_QWEN_SEALS`, `STUDY_QWEN4B_SEALS`, and `STUDY_QWEN35_SEALS`) until a
+  generic set-file helper ships or those set fixtures migrate to `computeStudyFixtureDigest`.
 - **18.** When a second package streams text from token bytes, or draws from logits, move infer's
   text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of infer,
   after `@orkestrel/codec`. A new package for them is the user's call.
@@ -51,19 +50,6 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (3 to 4.5 h total with audit) when a sealed read isolates an error class that an adapter fit leaves
   unresolved (Step 4 recorded a `SmolLM2-135M` numerical-inequality floor at `0.50` that LoRA and
   LISA `section` fits left open).
-- **21.** After `@orkestrel/infer` and `@orkestrel/train` publish, as the first added model family
-  (the user, 2026-11-29: "Agreed, make sure it is part of the plans"), run mixture-of-experts models:
-  a router that sends each token to a few expert blocks, top-k selection, shared experts, resident
-  `F32` router lookahead (`residual_scale = 0.22` one-layer speculative expert prefetch into staging
-  with synchronous exact verification), the expert matrices in the GGUF names llama.cpp reads, and
-  kernels on both hosts (`src/core` WASM + Chromium WebGPU). The first file is IBM's
-  `granite3.1-moe:1b-instruct-q4_K_M` from Ollama (1.33B weights, 0.43B active, 834 MB, resident in
-  memory without paging), read against Ollama on a sealed set
-  (`.orkestrel/infer/research/clustering-moe.md`; OPFS/SSD cold-expert paging past memory bounds is
-  item 27). Wave 0 (`2026-12-03`) closed Step 8b-1 (`f1393a2..dfb3e0b`, `0.0.4`), `@orkestrel/train` `#13` shipped
-  3D MoE adapters (`train@0.0.5` `3d82c12`), and Step 8b-2 landed synthetic `granitemoe` WebGPU forward and
-  backward support (`0.0.5` `7c762d8`). Remaining scope is live Ollama `granite3.1-moe:1b-instruct-q4_K_M`
-  sealed parity under `tests/services/ollama/` (sequenced ahead of `M4` so `M4` holds a sealed live MoE digest).
 - **25.** **Post-publish `tev1` and decision-head evaluations** (Wave 2A / Step 7b-3, carried from
   item 6; the user, 2026-11-25 and 2026-11-28): after `@orkestrel/interpret@0.0.31` and
   `@orkestrel/infer@0.0.5` publish and non-hosted rows exist (`.orkestrel/infer/tenets.md`,
@@ -102,22 +88,10 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   (two JPEG decoders, two bounded inflaters, identical `PDFSourceInterface` / `ByteSourceInterface`
   contracts). Evaluate centralizing shared image, byte-source, and codec primitives into
   `@orkestrel/codec` and `@orkestrel/image`.
-- **39.** **Step 8c-2: Forward-only WGSL `dot4I8Packed` quantization probe (`(3a)`) and decode
-  profile gate** (`PROBE-FIRST`; `strict` `false` only, leaving `0.0.1` and `0.0.5` `strict: true` digests
-  bit-identical; standalone read-only probe runs ahead of `M4`, and any passing `src/` promotion runs
-  strictly after `M4` closes on `@orkestrel/wgsl`):
-  - Run a solo GPU timestamp-query decode profile reading wall time against summed pass time per
-    program (gating `(3a)` and conditional Split-K `M = 1` narrow-row GEMV);
-  - Probe forward-only `dot4I8Packed` activation quantization (`ShaderFeatures.packed`, gated on
-    `wgslLanguageFeatures` `'packed_4x8_integer_dot_product'`, reusing `ACTIVATION_FORMATS` and
-    avoiding the taken GGUF `Q8_1` format name) on `Q8_0` and `Q4_K`/`Q5_0`/`Q6_K`, promoting only on
-    net speedup `>= 1.20x` (`Q8_0`) or `>= 1.35x` (`Q4_K`), `maxLogitDiff <= 5e-3`, and `0` accuracy
-    drop on `tev1:0.8b`.
 - **40.** **Track B architecture and GPU hardware deferrals and permanent `KILL` entries (`2026-12-03`
   deep-round rulings, `0 h` committed):**
-  - _Physical-vs-logical block schedule (`blocks`, `schedule`, `step` on `Architecture`, `AdapterPair`,
-    and `SectionEntry`):_ deferred until a `100M–1.5B` layer-shared base enters an active consumer or
-    Step 9 opens with a tied design;
+  - _Physical-vs-logical block schedule (`blocks`, `schedule`,
+    and `step` on `Architecture`, `AdapterPair`, and `SectionEntry`):_ deferred until a `100M–1.5B` layer-shared base enters an active consumer or Step 9 opens with a tied design;
   - _Dense-to-MoE (`Sparse Upcycling`) and Dense-to-Looped (`Relaxed Recursive`) conversion:_ deferred
     to `studies/` and `@orkestrel/train` until backward throughput reaches `5,000` tokens/s on the
     reference host or a consumer triggers a sealed `studies/` probe beating dense LoRA and a
@@ -126,9 +100,30 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
     reference architecture inside the `100M–1.5B` envelope and the user gives the word;
   - _`(3g)` `chromium-experimental-subgroup-matrix`:_ deferred with zero guard code until W3C WebGPU
     ships unflagged on Windows Dawn D3D12 and macOS Metal and post-`8c` GEMM share exceeds `45%`;
-  - _Permanent `KILL` entries (do not reopen):_ dynamic per-token `Ouro` early-exit in `Backbone`,
-    `(3e)` phantom-typed WGSL/WASM AST/DSL shader builder, backward `DP4A` (`dot4I8Packed` on
-    gradients), elementwise backward fusion (`1.58%` GPU share), padding-free sequence packing,
-    redundant tiled cross-entropy reimplementation (already shipped at `VOCABULARY_STRIP = 16_384`),
-    and the `2026-12-02` `math-physics-frontiers.md` cuts (head-wide `U_256` Hadamard KV, Riemannian
-    `ScaledGD` LoRA, Kahan 2-`BF16`, and `Muon` on `<10M` micro-models).
+  - _Permanent `KILL` entries (do not reopen):_ `#39` synthetic `5e-3` single-layer `dot4I8Packed`
+    bar (`step8c2-probe` hit `maxLogitDiff = 0.006476` on `Q4_K`, superseded on `fast` accuracy gates
+    by `#41`), dynamic per-token `Ouro` early-exit in `Backbone`, `(3e)` phantom-typed WGSL/WASM
+    AST/DSL shader builder, backward `DP4A` (`dot4I8Packed` on gradients), elementwise backward
+    fusion (`1.58%` GPU share), padding-free sequence packing, redundant tiled cross-entropy
+    reimplementation (already shipped at `VOCABULARY_STRIP = 16_384`), and the `2026-12-02`
+    `math-physics-frontiers.md` cuts (head-wide `U_256` Hadamard KV, Riemannian `ScaledGD` LoRA,
+    Kahan 2-`BF16`, and `Muon` on `<10M` micro-models).
+- **41.** **Forward-only `dot4I8Packed` + coalesced `fast`-only WebGPU kernels (`strict: false`):**
+  redefined `fast` (`strict: false`) contract approved on `2026-12-04`: `fast` agrees with Ollama on
+  sealed sets with zero `tev1:0.8b` accuracy drop (no third mode added; `strict: true` remains
+  `0`-ULP bit-identical). Following `@orkestrel/wgsl@0.0.5` (`WGSLBatch` parallel `mapAsync` /
+  overlap and `Dispatch.subgroup_size`) and `strict`-compatible block-hoisted quantized GEMV +
+  direct `subgroupAdd` (`A1`), promote forward-only `dot4I8Packed` (`ShaderFeatures.packed`,
+  `packed_4x8_integer_dot_product`) + coalesced `fast`-only kernels (`A2`) gated on `>= 99.5%`
+  decisive Ollama agreement across sealed sets, `0` `tev1:0.8b` accuracy drop, and `>= 1.5x`
+  whole-token GPU speedup over the block-hoisted kernels (`Q8_0` and `Q4_K` / `granitemoe`),
+  alongside operator fusion (`A3`), `BatchScheduler` WebGPU persistence (`3b`), greedy `K`-unroll
+  (`3a`), and Perf Wave 2 (`#42`).
+- **42.** **Perf Wave 2 (greedy `K`-unroll, GPU `BatchScheduler`, and VRAM `GraphicsDrafter`):**
+  - _Greedy `K`-unroll (`3a`):_ run `K` (`4`) greedy tokens in one `@orkestrel/wgsl` batch before a
+    single readback;
+  - _Persistent GPU `BatchScheduler` (`3b`):_ fix GPU continuous batching over one persistent
+    `GraphicsForward` session without re-recording host state across steps;
+  - _VRAM `#verify()` and `GraphicsDrafter` (`3c`):_ speculative target verification and drafting
+    inside device VRAM (`#restore()` without host round-trips, distinct from closed `#31`
+    Doeblin–Thorisson coupling).

@@ -53,17 +53,15 @@ import {
 	resolveStudyInstrument,
 	valueToWire,
 } from '@orkestrel/study/server'
-import { createLoopback } from '@orkestrel/test/server'
-import { createHash } from 'node:crypto'
-import { appendFileSync } from 'node:fs'
+import { createLoopback, createScratch, destroyScratch } from '@orkestrel/test/server'
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer as createWebServer } from 'node:http'
 import { StudyControl, StudyMeter, StudyScope } from '@orkestrel/study'
 import { createRecorder } from '@orkestrel/test'
-import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { StudyQwen35Session } from '../studies/qwen35/sessions/StudyQwen35Session.js'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { createServer } from 'node:net'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import * as learn from '@src/core'
 import {
@@ -741,14 +739,12 @@ export const STUDY_COMPRESSED_REPLAYS: Readonly<Record<string, StudyCompressedRe
 export function computeStudyRowsDigest(
 	rows: Pick<StudyAgreementRows, 'readings' | 'harness'>,
 ): string {
-	return createHash('sha256')
-		.update(
-			JSON.stringify({
-				readings: [...rows.readings].toSorted(([left], [right]) => left.localeCompare(right)),
-				harness: [...rows.harness].toSorted(),
-			}),
-		)
-		.digest('hex')
+	return hashStudyBytes(
+		JSON.stringify({
+			readings: [...rows.readings].toSorted(([left], [right]) => left.localeCompare(right)),
+			harness: [...rows.harness].toSorted(),
+		}),
+	)
 }
 
 /**
@@ -1394,7 +1390,7 @@ export async function readStudyGuideFixture(
 	path: string = STUDY_GUIDES_FIXTURE,
 ): Promise<readonly StudyGuide[]> {
 	const bytes = await readFile(path)
-	if (createHash('sha256').update(bytes).digest('hex') !== STUDY_GUIDES_DIGEST)
+	if (hashStudyBytes(bytes) !== STUDY_GUIDES_DIGEST)
 		throw new Error(`${path} differs from the committed guides' pinned digest`)
 	const rows = parseJSON(gunzipSync(bytes).toString('utf8'))
 	if (!arrayOf(recordOf({ name: isString, text: isString }))(rows))
@@ -1411,7 +1407,7 @@ export async function readStudyGuideFixture(
 export async function importStudyInstruct(): Promise<Uint8Array<ArrayBuffer>> {
 	const files = await readCheckpointFiles(INSTRUCT_ROOT)
 	const bytes = learn.importBase(files.weights, files.tokenizer, files.config, files.settings)
-	if (createHash('sha256').update(bytes).digest('hex') !== INSTRUCT_BASE_DIGEST)
+	if (hashStudyBytes(bytes) !== INSTRUCT_BASE_DIGEST)
 		throw new Error('The SmolLM2-135M-Instruct import differs from its pinned digest')
 	return bytes
 }
@@ -1675,7 +1671,7 @@ export function writeStudyGenerationStore(directory: string): {
 	readonly digest: string
 } {
 	const bytes = buildTinyChatBase()
-	const digest = createHash('sha256').update(bytes).digest('hex')
+	const digest = hashStudyBytes(bytes)
 	const store = join(directory, 'store')
 	mkdirSync(join(store, 'blobs'), { recursive: true })
 	writeFileSync(join(store, 'blobs', `sha256-${digest}`), bytes)
@@ -3723,7 +3719,7 @@ export async function readStudyQwen35Fixture(
 	pin: StudyQwen35Pin,
 ): Promise<{ readonly text: string; readonly digest: string }> {
 	const text = await readFile(pin.path, 'utf8')
-	return { text, digest: createHash('sha256').update(text).digest('hex') }
+	return { text, digest: hashStudyBytes(text) }
 }
 
 /**
@@ -5128,4 +5124,199 @@ export function collectStudyQwen35PenaltyReadings(
 			lead: left === undefined ? undefined : leads[left],
 		}
 	})
+}
+
+/**
+ * Holds the pins of Ollama's `granite3.1-moe:1b-instruct-q4_K_M` file, the first granitemoe model the
+ * live proofs read: its name, its blob's SHA-256 and size, where Ollama keeps the blob, the daemon's
+ * origin, the three prompts, the tokens each generation draws, and the expert tensor whose scale
+ * bytes the planted fault corrupts.
+ */
+export const STUDY_GRANITE = Object.freeze({
+	model: 'granite3.1-moe:1b-instruct-q4_K_M',
+	blob: 'e04bf7092336f190d6bb6d0b71f298e2b3a2281241779ab13e40af7a306a42b8',
+	size: 834_037_792,
+	path: join(
+		process.env['OLLAMA_MODELS'] ?? join(homedir(), '.ollama', 'models'),
+		'blobs',
+		'sha256-e04bf7092336f190d6bb6d0b71f298e2b3a2281241779ab13e40af7a306a42b8',
+	),
+	origin: 'http://127.0.0.1:11434',
+	prompts: Object.freeze([
+		'The capital of France is',
+		'1 + 1 = 2\n2 + 2 = 4\n3 + 3 =',
+		'function add(a, b) {\n  return',
+	]),
+	tokens: 16,
+	tensor: 'blk.0.ffn_down_exps.weight',
+})
+
+/**
+ * Holds the token ids the Step 8b-2 probe read on 2026-12-04 under the strict mode, per prompt: the
+ * CPU half's and the graphics half's. The halves agree on every id of the first two prompts and part
+ * at the thirteenth token of the third.
+ */
+export const STUDY_GRANITE_IDS: Readonly<{
+	readonly cpu: ReadonlyArray<readonly number[]>
+	readonly gpu: ReadonlyArray<readonly number[]>
+}> = Object.freeze({
+	cpu: Object.freeze([
+		[2716, 297, 32, 203, 203, 926, 297, 438, 322, 18_926, 432, 45_600, 32, 203, 203, 1318],
+		[225, 40, 203, 38, 474, 225, 38, 280, 225, 42, 203, 39, 474, 225, 39, 280],
+		[312, 474, 323, 45, 203, 111, 203, 914, 203, 203, 2272, 438, 322, 1340, 436, 322],
+	]),
+	gpu: Object.freeze([
+		[2716, 297, 32, 203, 203, 926, 297, 438, 322, 18_926, 432, 45_600, 32, 203, 203, 1318],
+		[225, 40, 203, 38, 474, 225, 38, 280, 225, 42, 203, 39, 474, 225, 39, 280],
+		[312, 474, 323, 45, 203, 111, 203, 914, 203, 203, 2272, 438, 312, 4281, 667, 688],
+	]),
+})
+
+/**
+ * Holds the SHA-256 of each half's sealed token ids as JSON, one digest a half, the bytes a later
+ * kernel migration must reproduce with no ULP of drift.
+ */
+export const STUDY_GRANITE_DIGESTS: Readonly<{ readonly cpu: string; readonly gpu: string }> =
+	Object.freeze({
+		cpu: '214894102a5bcfa1fe0927682b5f1d64cc2064afafb13c098c3b1c0fcf4f668e',
+		gpu: '20297eafd0438d4d30eb4c3706b64ebf47ba1e335c02d3d51d807ae790bb14dd',
+	})
+
+/**
+ * Holds what Ollama read on the same three prompts (raw, temperature 0, seed 0, 16 tokens) on
+ * 2026-12-04, and the common prefix, in characters, each half's text shares with it.
+ */
+export const STUDY_GRANITE_OLLAMA: Readonly<{
+	readonly texts: readonly string[]
+	readonly prefixes: readonly number[]
+}> = Object.freeze({
+	texts: Object.freeze([
+		' Paris.\n\nParis is the capital of France.\n\nPar',
+		' 6\n4 + 4 = 8\n5 + 5 =',
+		' a + b;\n}\n\nfunction subtract(a, b) {',
+	]),
+	prefixes: Object.freeze([42, 20, 10]),
+})
+
+/** Names a byte source that corrupts the scale bytes of one tensor on read, and counts what it corrupted. */
+export interface StudyCorruptSource {
+	/** Holds the source that serves the file with every scale byte of the tensor flipped. */
+	readonly source: learn.ByteSourceInterface
+	/** Returns how many distinct bytes of the file the source has corrupted so far. */
+	readonly mutated: () => number
+}
+
+/**
+ * Reports whether the Granite file and a daemon that holds its model are both present, so a host
+ * without either skips the live proof.
+ * @returns True when the blob sits where Ollama keeps it and `/api/tags` lists the model; false otherwise.
+ * @example await readStudyGraniteReady() // false on a host with no Ollama
+ */
+export async function readStudyGraniteReady(): Promise<boolean> {
+	if (!existsSync(STUDY_GRANITE.path)) return false
+	try {
+		const response = await fetch(`${STUDY_GRANITE.origin}/api/tags`, {
+			signal: AbortSignal.timeout(5000),
+		})
+		const body: unknown = await response.json()
+		const models = isRecord(body) ? body['models'] : undefined
+		return (
+			isArray(models) &&
+			models.some((entry) => isRecord(entry) && entry['name'] === STUDY_GRANITE.model)
+		)
+	} catch {
+		return false
+	}
+}
+
+/**
+ * Reads one raw greedy generation of the Granite model from the live daemon, 16 tokens at
+ * temperature 0 under seed 0, and releases the model after it.
+ * @param prompt - The raw prompt, sent with no template.
+ * @returns The generated text.
+ * @throws Thrown when the daemon answers with a failure or a reply with no text.
+ * @example await readStudyGraniteOllama('The capital of France is') // ' Paris.\n\nParis…'
+ */
+export async function readStudyGraniteOllama(prompt: string): Promise<string> {
+	const response = await fetch(`${STUDY_GRANITE.origin}/api/generate`, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({
+			model: STUDY_GRANITE.model,
+			prompt,
+			raw: true,
+			stream: false,
+			keep_alive: 0,
+			options: { temperature: 0, seed: 0, num_predict: STUDY_GRANITE.tokens },
+		}),
+		signal: AbortSignal.timeout(600_000),
+	})
+	if (!response.ok) throw new Error(`Ollama answered HTTP ${response.status} for ${prompt}`)
+	const body: unknown = await response.json()
+	if (!isRecord(body) || !isString(body['response']))
+		throw new Error(`Ollama's reply to ${prompt} holds no text`)
+	return body['response']
+}
+
+/**
+ * Counts the leading characters two texts share.
+ * @param left - The first text.
+ * @param right - The second text.
+ * @returns The length of their common prefix.
+ * @example computeStudyPrefix('abc', 'abd') // 2
+ */
+export function computeStudyPrefix(left: string, right: string): number {
+	const limit = Math.min(left.length, right.length)
+	for (let index = 0; index < limit; index += 1) {
+		if (left[index] !== right[index]) return index
+	}
+	return limit
+}
+
+/**
+ * Wraps a byte source so every read that covers a block of one quantized tensor returns the block's
+ * scale byte flipped in its exponent, with no copy of the file. The source holds the file's other
+ * bytes as they are, so its digest and its tensors' weights differ from the blob's only there.
+ * @param source - The byte source of the clean file.
+ * @param header - The file's header.
+ * @param name - The tensor whose blocks are corrupted, a `Q4_K` or `Q6_K` tensor.
+ * @returns The corrupting source and the count of bytes it has corrupted.
+ * @throws Thrown when the file holds no such tensor or the tensor is no `Q4_K` or `Q6_K` one.
+ * @example createStudyCorruptSource(source, header, 'blk.0.ffn_down_exps.weight').mutated() // 0
+ */
+export function createStudyCorruptSource(
+	source: learn.ByteSourceInterface,
+	header: learn.GGUFHeader,
+	name: string,
+): StudyCorruptSource {
+	const tensor = header.tensors.find((entry) => entry.name === name)
+	if (tensor === undefined || (tensor.format !== 'Q4_K' && tensor.format !== 'Q6_K'))
+		throw new Error(`${name} is absent or neither Q4_K nor Q6_K`)
+	const geometry = learn.GGUF_BLOCKS[tensor.format]
+	const blocks =
+		tensor.dimensions.reduce((product, extent) => product * extent, 1) / geometry.elements
+	const start = header.offset + tensor.offset
+	// The half-precision scale's high byte: the second byte of a Q4_K block, the last of a Q6_K block.
+	const scale = tensor.format === 'Q4_K' ? 1 : geometry.bytes - 1
+	const touched = new Set<number>()
+	return {
+		source: {
+			size: source.size,
+			read: async (offset, length, signal) => {
+				const bytes = await source.read(offset, length, signal)
+				const first = Math.max(0, Math.ceil((offset - start - scale) / geometry.bytes))
+				const last = Math.min(
+					blocks - 1,
+					Math.floor((offset + length - 1 - start - scale) / geometry.bytes),
+				)
+				for (let block = first; block <= last; block++) {
+					const at = start + block * geometry.bytes + scale
+					bytes[at - offset] = (bytes[at - offset] ?? 0) ^ 0x40
+					touched.add(at)
+				}
+				return bytes
+			},
+		},
+		mutated: () => touched.size,
+	}
 }

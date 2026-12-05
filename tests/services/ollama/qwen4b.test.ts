@@ -5,6 +5,7 @@ import type {
 	StudyAgreementRows,
 } from '../../../studies/generation/index.js'
 import type { StudyQwenRows } from '../../setupStudy.js'
+import { hashStudyBytes } from '@orkestrel/study/server'
 import { requireValue } from '@orkestrel/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -96,7 +97,7 @@ describe('createBackbone on the qwen3.5:4b-q4_K_M file', () => {
 		const settings = readStudyGenerationSettings(await readStudyProfile(STUDY_QWEN4B_FILE.profile))
 		read.limit = settings.limit
 		const text = await readFile(STUDY_QWEN4B_REPLAY.path, 'utf8')
-		read.digest = createHash('sha256').update(text).digest('hex')
+		read.digest = hashStudyBytes(text)
 		const replay = parseStudyAgreementReplay(text)
 		if (replay === undefined) throw new Error(`${STUDY_QWEN4B_REPLAY.path} holds no replay`)
 		read.replay = replay

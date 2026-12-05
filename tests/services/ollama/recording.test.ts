@@ -6,7 +6,7 @@ import type {
 	StudySetFile,
 } from '../../../studies/generation/index.js'
 import { isRecord, isString } from '@orkestrel/contract'
-import { createHash } from 'node:crypto'
+import { hashStudyBytes } from '@orkestrel/study/server'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -157,13 +157,13 @@ describe('item 2’s SmolLM2-135M-Instruct recording, read by the promoted reade
 	beforeAll(async () => {
 		const settings = readStudyGenerationSettings(await readStudyProfile('smollm2-135m'))
 		const text = await readFile(STUDY_AGREEMENT_REPLAY, 'utf8')
-		read.digest = createHash('sha256').update(text).digest('hex')
+		read.digest = hashStudyBytes(text)
 		const replay = parseStudyAgreementReplay(text)
 		if (replay === undefined) throw new Error(`${STUDY_AGREEMENT_REPLAY} holds no replay`)
 		read.sources = replay.sources
 		const recording = replay.recording
 		const bytes = await importStudyInstruct()
-		if (createHash('sha256').update(bytes).digest('hex') !== settings.digest)
+		if (hashStudyBytes(bytes) !== settings.digest)
 			throw new Error('Learn’s import differs from the blob the 135M profile pins')
 		const flipped = flipStudyAgreementBit(bytes, readGGUFHeader(bytes), settings.flip)
 		const arms: Array<readonly [string, StudyAgreementRows]> = []

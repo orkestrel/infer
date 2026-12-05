@@ -29,7 +29,7 @@ import { isMaskState, isPositiveInteger, isSchemaGrammar } from '../validators.j
  * ```ts
  * const grammar = compileSchemaGrammar({ type: 'boolean' })
  * const mask = new SchemaMask({ grammar, tokenizer })
- * const state = mask.reset()
+ * const state = mask.clear()
  * mask.mask(state, logits)
  * ```
  */
@@ -93,7 +93,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	 *
 	 * @returns The initial immutable mask state
 	 */
-	reset(): MaskState {
+	clear(): MaskState {
 		return this.#initial
 	}
 

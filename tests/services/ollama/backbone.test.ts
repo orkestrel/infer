@@ -1,6 +1,6 @@
 import type { BackboneInterface } from '@src/core'
+import { hashStudyBytes } from '@orkestrel/study/server'
 import { requireValue } from '@orkestrel/test'
-import { createHash } from 'node:crypto'
 import {
 	createBackbone,
 	createThreadExecutor,
@@ -47,7 +47,7 @@ describe('the forward on SmolLM2-135M over 15 Node workers', () => {
 	it('loads the base it was given', () => {
 		const base = requireValue(held.base, 'the base')
 		const backbone = requireValue(held.backbone, 'the backbone')
-		expect(backbone.digest).toBe(createHash('sha256').update(base).digest('hex'))
+		expect(backbone.digest).toBe(hashStudyBytes(base))
 		expect(backbone.architecture).toStrictEqual({
 			...SMOLLM_ARCHITECTURE,
 			epsilon: Math.fround(SMOLLM_ARCHITECTURE.epsilon),

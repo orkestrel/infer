@@ -1234,8 +1234,17 @@ export async function collectBackboneMatrixCases(
 /**
  * Executes one live `(state, event)` transition against a freshly prepared `Backbone` (and
  * `BackbonePool` for pool events) and returns its observed `MatrixCase`.
+ *
+ * @param state - Starting lifecycle state label
+ * @param event - Event applied to the instance
+ * @param base - Base GGUF bytes
+ * @param adapterA - Primary test LoRA adapter
+ * @param adapterB - Alternate test LoRA adapter
+ * @param badShapeAdapter - Incompatible adapter triggering refusal
+ * @param options - Optional planted-fault overrides
+ * @returns Observed matrix case
  */
-async function runBackboneMatrixCell(
+export async function runBackboneMatrixCell(
 	state: string,
 	event: string,
 	base: Uint8Array<ArrayBuffer>,
@@ -1466,7 +1475,17 @@ async function runBackboneMatrixCell(
 	}
 }
 
-async function observeAdaptCache(
+/**
+ * Observes whether a `Backbone` KV prefix cache stayed preserved or cleared after `adapt` or `rescale`.
+ *
+ * @param backbone - Instance under observation
+ * @param commands - Recorded forward command log
+ * @param state - Lifecycle state before the event
+ * @param event - Event applied to the instance
+ * @param afterAdapt - Command log index after the adapt call
+ * @returns Observed cache disposition string
+ */
+export async function observeAdaptCache(
 	backbone: Backbone,
 	commands: RecorderInterface<readonly [operation: string, past: number | undefined]>,
 	state: string,
@@ -1539,7 +1558,8 @@ export interface ProviderMatrixOptions {
 	readonly dropSlot?: boolean
 }
 
-const MATRIX_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
+/** Holds the tool schemas shared across provider and parser matrix harness cases. */
+export const MATRIX_TOOLS: NonNullable<ProviderRequest['tools']> = Object.freeze([
 	{
 		name: 'lookup',
 		description: 'Looks up an item by integer id.',
@@ -1602,7 +1622,14 @@ export async function collectProviderMatrixCases(
 	return Object.freeze([...immediate, ...timed])
 }
 
-function createSlotRecordingBackbone(
+/**
+ * Wraps a `BackboneInterface` to record every `generationOptions?.slot` passed to `generate()`.
+ *
+ * @param inner - Underlying backbone implementation
+ * @param recordedSlots - Array receiving each observed slot argument
+ * @returns Instrumented backbone wrapper
+ */
+export function createSlotRecordingBackbone(
 	inner: BackboneInterface,
 	recordedSlots: Array<string | undefined>,
 ): BackboneInterface {
@@ -1632,7 +1659,20 @@ function createSlotRecordingBackbone(
 	}
 }
 
-async function runProviderMatrixCell(
+/**
+ * Runs one `(mode, request)` cell of `tests/fixtures/matrices/provider.md` against live `InferProvider`.
+ *
+ * @param mode - Provider mode label
+ * @param request - Request scenario label
+ * @param templateBase - Template-mode model bytes
+ * @param formatBase - Format-mode model bytes
+ * @param imageBase - Vision-mode model bytes
+ * @param imageProjector - Vision projector bytes
+ * @param imageBase64 - Encoded PNG fixture
+ * @param options - Optional planted-fault overrides
+ * @returns Observed matrix case
+ */
+export async function runProviderMatrixCell(
 	mode: string,
 	request: string,
 	templateBase: Uint8Array<ArrayBuffer>,
@@ -1824,7 +1864,13 @@ export function collectQwen35ParserMatrixCases(
 	)
 }
 
-function probeQwen35ParserState(parser: Qwen35Parser): string {
+/**
+ * Probes the current internal parsing channel of a `Qwen35Parser` by feeding a whitespace + token sample.
+ *
+ * @param parser - Parser instance to probe
+ * @returns Resulting parser state label
+ */
+export function probeQwen35ParserState(parser: Qwen35Parser): string {
 	try {
 		const first = parser.read(' ')
 		const second = parser.read('probe')
@@ -1848,7 +1894,13 @@ function probeQwen35ParserState(parser: Qwen35Parser): string {
 	}
 }
 
-function summarizeParserChannels(deltas: readonly ProviderDelta[]): string {
+/**
+ * Summarizes emitted channels across a slice of `ProviderDelta` chunks.
+ *
+ * @param deltas - Emitted delta objects
+ * @returns `'both'`, `'thinking'`, `'content'`, or `'silent'`
+ */
+export function summarizeParserChannels(deltas: readonly ProviderDelta[]): string {
 	const hasThinking = deltas.some((delta) => delta.channel === 'thinking')
 	const hasContent = deltas.some((delta) => delta.channel === 'content')
 	return hasThinking && hasContent
@@ -1860,7 +1912,15 @@ function summarizeParserChannels(deltas: readonly ProviderDelta[]): string {
 				: 'silent'
 }
 
-function runQwen35ParserMatrixCell(
+/**
+ * Runs one `(state, event)` cell of `tests/fixtures/matrices/qwen35Parser.md` against `Qwen35Parser`.
+ *
+ * @param state - Starting parser state label
+ * @param event - Event to drive
+ * @param options - Optional planted-fault overrides
+ * @returns Observed matrix case
+ */
+export function runQwen35ParserMatrixCell(
 	state: string,
 	event: string,
 	options?: Qwen35ParserMatrixOptions,

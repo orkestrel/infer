@@ -1,19 +1,19 @@
 import { captureError } from '@orkestrel/test'
-import type { HostLoad } from '@orkestrel/test/server'
 import {
-	computeHostBusy as sharedComputeHostBusy,
-	readHostLoad as sharedReadHostLoad,
-} from '@orkestrel/test/server'
-import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
+	createBackbone,
+	createBatchScheduler,
+	createKernelForward,
+	createSerialExecutor,
+	MemorySource,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildTinyChatBase } from './setup.js'
+import { buildTinyBase, buildTinyChatBase, createBackboneOptions } from './setup.js'
 import { createStudyGenerationFixture } from './setupStudy.js'
 import {
 	buildOllamaRequest,
 	buildPageCall,
 	callHarnessPage,
 	checkDedicatedOrigin,
-	computeHostBusy,
 	computeTokenRate,
 	findUndecided,
 	HARNESS_CONTEXT,
@@ -23,10 +23,13 @@ import {
 	readAgreementReplay,
 	readArrivedLines,
 	readHarnessSmoke,
-	readHostLoad,
 	readOllamaGeneration,
 	readPageReply,
 	renderHarnessLabel,
+	runIsolatedBatchRound,
+	runPrefixesRound,
+	runScheduledBatchRound,
+	runSeparateEmbedsRound,
 	selectAgreementPart,
 	summarizeRatio,
 	summarizeSpread,
@@ -155,44 +158,6 @@ describe('summarizeRatio', () => {
 	})
 })
 
-describe('computeHostBusy', () => {
-	it('reads the busy share of the time between two readings through the shared server helper', () => {
-		const before: HostLoad = {
-			processors: [
-				[10, 100],
-				[0, 100],
-			],
-			free: 1,
-			total: 2,
-			resident: 1,
-			own: 0,
-		}
-		const after: HostLoad = {
-			processors: [
-				[40, 200],
-				[50, 200],
-			],
-			free: 1,
-			total: 2,
-			resident: 1,
-			own: 0,
-		}
-		expect(computeHostBusy(before, after)).toBe(0.4)
-		expect(computeHostBusy(before, before)).toBeNaN()
-		expect(computeHostBusy).toBe(sharedComputeHostBusy)
-	})
-})
-
-describe('readHostLoad', () => {
-	it('reads one busy and total pair per logical processor through the shared server helper', () => {
-		const load = readHostLoad()
-		expect(readHostLoad).toBe(sharedReadHostLoad)
-		expect(load.processors.length).toBeGreaterThan(0)
-		expect(load.free).toBeGreaterThan(0)
-		expect(load.resident).toBeGreaterThan(0)
-	})
-})
-
 describe('computeTokenRate', () => {
 	it('reads the tokens a second after the first, and NaN for fewer than two', () => {
 		expect(computeTokenRate([0, 50, 100])).toBe(20)
@@ -273,5 +238,49 @@ describe('selectAgreementPart', () => {
 		expect(first.length - second.length).toBeLessThanOrEqual(1)
 		expect([...first, ...second]).toHaveLength(197)
 		expect(subset).toHaveLength(25)
+	})
+})
+
+describe('batch and prefix benchmark round helpers', () => {
+	it('runs isolated batch, scheduled batch, prefixes, and separate embed rounds on an in-memory backbone', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		const forward = createKernelForward(options)
+		const scheduler = createBatchScheduler({
+			forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			limit: 32,
+			slots: 2,
+			block: 4,
+			chunk: 8,
+			cache: 'F32',
+			prefixes: 2,
+		})
+		const backbone = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		try {
+			const prompts = [
+				[1, 2],
+				[1, 3],
+			]
+			const isolated = await runIsolatedBatchRound(backbone, prompts, 2)
+			const scheduled = await runScheduledBatchRound(scheduler, prompts, 2)
+			expect(isolated.outputs).toStrictEqual(scheduled.outputs)
+			expect(isolated.rate).toBeGreaterThan(0)
+			expect(scheduled.rate).toBeGreaterThan(0)
+			const prefixes = await runPrefixesRound(backbone, Uint32Array.of(1, 2, 3), 1)
+			const separate = await runSeparateEmbedsRound(backbone, [1, 2, 3], 1)
+			expect(prefixes.elapsed).toBeGreaterThanOrEqual(0)
+			expect(separate.elapsed).toBeGreaterThanOrEqual(0)
+			expect(separate.rows).toHaveLength(3)
+			expect(prefixes.packed.length).toBe(3 * options.context.architecture.dimension)
+		} finally {
+			await scheduler.destroy()
+			await backbone.destroy()
+		}
 	})
 })

@@ -1,9 +1,18 @@
 import type {
+	WGSLBatchInterface,
+	WGSLFieldMap,
+	WGSLProgram,
+	WGSLSessionInterface,
+	WGSLSlotMap,
+	WGSLStatementInterface,
+} from '@orkestrel/wgsl'
+import type {
 	AdapterOptions,
 	AdapterPair,
 	AttentionLayout,
+	BackwardEntryMap,
 	BackwardInterface,
-	BackwardPassBatchInterface,
+	BackwardPassProgram,
 	BlockLayout,
 	CompactTensor,
 	DeltaLayout,
@@ -20,9 +29,10 @@ import type {
 	MatrixLayout,
 	OptimizerStep,
 	ParameterState,
-	PassBindCacheInterface,
 	PassBinding,
 	PassDispatch,
+	PassFamily,
+	PassProgram,
 	SectionEntry,
 	SectionFormat,
 	SectionOptions,
@@ -34,19 +44,24 @@ import type {
 	TokenSpan,
 	TrainPlan,
 	TrainSectionPlan,
+	WeightFormat,
 	WeightLayout,
 } from '../types.js'
 import { attempt } from '@orkestrel/contract'
+import { createWGSLSession, isWGSLError } from '@orkestrel/wgsl'
 import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
 	BACKWARD_LIMITS,
-	BACKWARD_PASS_SOURCES,
+	BACKWARD_PROGRAMS,
 	BACKWARD_SEGMENT,
 	BLOCK_TENSORS,
 	CONVOLUTION_TAPS,
 	DELTA_WY_CHUNK,
+	FORWARD_FAMILIES,
+	FORWARD_PROGRAMS,
+	FRAME_SLICE_MS,
 	GGUF_BLOCKS,
 	PASS_DECODE,
 	PASS_GEMM_MIN,
@@ -74,6 +89,7 @@ import {
 	buildNormalizePass,
 	buildOuterPass,
 	buildPassBinding,
+	buildPassValues,
 	buildPassWeights,
 	buildRotatePass,
 	buildRoutePasses,
@@ -85,7 +101,6 @@ import {
 	checkSignal,
 	checkTokenSpan,
 	checkTrainPlan,
-	compilePassShader,
 	computeChannels,
 	computeDeltaProjection,
 	computeMemoryLayout,
@@ -107,14 +122,15 @@ import {
 	readShaderFeatures,
 	resolveAdapterTargets,
 	resolveArchitectureScales,
-	resolvePassShader,
+	resolvePassProgram,
 	resolveSectionTargets,
 	selectLisaLayers,
 	widenTensor,
+	wrapWGSLError,
+	yieldFrame,
+	yieldTurn,
 } from '../helpers.js'
-import { PassBindCache } from '../passes/PassBindCache.js'
 import { isParameterState, isStackedTarget } from '../validators.js'
-import { BackwardPassBatch } from './BackwardPassBatch.js'
 
 /**
  * Runs analytical WebGPU backward passes (full `f32` in `strict` mode, or `shader-f16` / `f16`
@@ -159,17 +175,15 @@ export class GraphicsBackward implements BackwardInterface {
 	readonly #rotaryByteOffset: number
 	readonly #weightsBytes: number
 	readonly #weightsBuffer: GPUBuffer
-	readonly #uniformSlab: GPUBuffer
-	readonly #uniformHost = new Uint32Array(
-		BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformWords,
-	)
-	readonly #scalarStaging: GPUBuffer
-	readonly #pipelines = new Map<string, GPUComputePipeline>()
-	readonly #bindCache: PassBindCacheInterface = new PassBindCache({
-		limit: BACKWARD_LIMITS.bindGroupCapacity,
-	})
+	readonly #session: WGSLSessionInterface
+	readonly #statements = new Map<
+		string,
+		Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
+	>()
+	readonly #ready = new Map<string, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>()
 	readonly #view: Float32Array
-	#bufferEpoch = 0
+	#tail: Promise<void> = Promise.resolve()
+	#slice = performance.now()
 	#scalarBuf: GPUBuffer
 	#scalarCapacityFloats = BACKWARD_LIMITS.scalarWords + 256
 	#tokensBuf: GPUBuffer
@@ -206,6 +220,7 @@ export class GraphicsBackward implements BackwardInterface {
 	#lisaStochastic = false
 	#lisaSeed = 0
 	#destroyed = false
+	#ending: Promise<void> | undefined
 
 	/**
 	 * Creates a WebGPU backward engine over a started device, executor context, and base weights.
@@ -261,13 +276,14 @@ export class GraphicsBackward implements BackwardInterface {
 		})
 		device.queue.writeBuffer(this.#weightsBuffer, 0, weightBytes)
 
-		this.#uniformSlab = device.createBuffer({
-			size: BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformStride,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		this.#scalarStaging = device.createBuffer({
-			size: 16,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		const uniformStride = Math.max(256, device.limits.minUniformBufferOffsetAlignment)
+		const uniformSize = alignOffset(
+			Math.min(this.#limits.buffer, BACKWARD_LIMITS.uniformCapacity * uniformStride),
+			4,
+		)
+		this.#session = createWGSLSession(device, {
+			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+			uniform: { size: uniformSize },
 		})
 		this.#scalarBuf = this.#createStorageBuffer(this.#scalarCapacityFloats * 4, 'scalars')
 		this.#tokensBuf = this.#createStorageBuffer(this.#tokensCapacity * 4, 'tokens')
@@ -285,6 +301,11 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @param plan - The training mode, checkpoint segment width, and target selection
 	 */
 	async configure(plan: TrainPlan): Promise<void> {
+		return this.#serialize(() => this.#configure(plan))
+	}
+
+	// Runs `configure` once the commands before it settle.
+	async #configure(plan: TrainPlan): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const planOutcome = attempt(() => {
 			if (
@@ -343,12 +364,14 @@ export class GraphicsBackward implements BackwardInterface {
 
 	/** Clears all active accumulated GPU gradient buffers to zero ahead of a new optimizer batch. */
 	async zero(): Promise<void> {
+		return this.#serialize(() => this.#zero())
+	}
+
+	// Runs `zero` once the commands before it settle.
+	async #zero(): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		this.#requirePlan()
-		const encoder = this.#device.createCommandEncoder()
-		encoder.clearBuffer(this.#gradBuf)
-		this.#device.queue.submit([encoder.finish()])
-		await this.#device.queue.onSubmittedWorkDone()
+		await this.#clearGradients()
 	}
 
 	/**
@@ -362,6 +385,14 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @returns The example's cross-entropy loss and scored token count
 	 */
 	async accumulate(example: TokenSpan, signal?: AbortSignal): Promise<StepReading> {
+		return this.#serialize(() => this.#accumulate(example, signal))
+	}
+
+	// Runs `accumulate` once the commands before it settle: one batch embeds the tokens, one batch
+	// runs each block forward, one runs the readout, one runs each block backward, and the last
+	// scatters the embedding gradient and reads the scalar summary, with a cooperative pause between
+	// batches.
+	async #accumulate(example: TokenSpan, signal?: AbortSignal): Promise<StepReading> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		this.#requirePlan()
 		checkSignal(signal, 'The backward pass')
@@ -377,108 +408,120 @@ export class GraphicsBackward implements BackwardInterface {
 		const segments = computeRowPasses(0, totalLen, this.#segment)
 		const maxSegLen = Math.max(1, ...segments.map(([start, end]) => end - start))
 		const wl = this.#ensureWorkspace(totalLen, maxSegLen, segments.length)
+		await this.#preparePrograms()
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		checkSignal(signal, 'The backward pass')
+		this.#slice = performance.now()
 
-		// Write tokens & zero scalar[0] (loss accumulator) and dResidualBuf.
+		// Write tokens & zero scalar[0] (loss accumulator); the first batch zeroes dResidualBuf.
 		const tokenBytes = new Uint32Array(totalLen)
 		tokenBytes.set(tokens)
 		this.#device.queue.writeBuffer(this.#tokensBuf, 0, tokenBytes)
 		this.#device.queue.writeBuffer(this.#scalarBuf, 0, Float32Array.of(0, count))
-		const clearEncoder = this.#device.createCommandEncoder()
-		if (this.#dResidualBuf !== undefined) {
-			clearEncoder.clearBuffer(this.#dResidualBuf, 0, totalLen * dimension * 4)
-		}
-		this.#device.queue.submit([clearEncoder.finish()])
 
 		const fault =
 			wl.experts === undefined || architecture.moe === undefined
 				? undefined
 				: wl.experts.counts + architecture.moe.experts + 1
-		const batch = this.#createBatch()
-		try {
-			if (fault !== undefined) this.#zeroWorkRange(batch, fault, 1)
-			// 1. Embedding forward -> blockEntry[0]
-			this.#embedForward(batch, tokens, totalLen, wl)
-			batch.flush()
+		const deltaLayerIndices = new Map<number, number>(
+			Array.from({ length: layers }, (_, layer) => layer)
+				.filter((layer) => this.#weights.blocks[layer]?.mixer === 'delta')
+				.map((layer, ordinal) => [layer, ordinal]),
+		)
+		const deltaWinLen = delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(delta)
+		const deltaMatLen = delta === undefined ? 0 : delta.values * delta.head * delta.head
+		const deltaBoundStride = deltaWinLen + deltaMatLen
+		const residualBytes = totalLen * dimension * 4
 
-			const deltaLayerIndices = new Map<number, number>(
-				Array.from({ length: layers }, (_, layer) => layer)
-					.filter((layer) => this.#weights.blocks[layer]?.mixer === 'delta')
-					.map((layer, ordinal) => [layer, ordinal]),
-			)
-			const deltaWinLen = delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(delta)
-			const deltaMatLen = delta === undefined ? 0 : delta.values * delta.head * delta.head
-			const deltaBoundStride = deltaWinLen + deltaMatLen
+		const scalars = await this.#finishBatches(async (executions) => {
+			// 1. Embedding forward -> blockEntry[0]
+			await this.#record('accumulate', executions, (batch) => {
+				if (this.#dResidualBuf !== undefined && residualBytes >= 4) {
+					batch.clear(this.#dResidualBuf, 0, residualBytes)
+				}
+				if (fault !== undefined) this.#zeroWorkRange(batch, fault, 1)
+				this.#embedForward(batch, tokens, totalLen, wl)
+			})
 
 			// 2. Checkpointed forward pass storing only block-entry residuals and DeltaNet boundaries.
 			for (let layer = 0; layer < layers; layer += 1) {
-				if (layer > 0) await batch.pause(signal)
+				if (layer > 0) await this.#pause(signal)
 				const block = this.#weights.blocks[layer]
 				if (block === undefined) continue
-				if (block.mixer === 'attention') {
-					for (const [t0, t1] of segments) {
-						this.#attentionBlockForward(batch, layer, block, t0, t1 - t0, wl)
+				await this.#record('accumulate', executions, (batch) => {
+					if (block.mixer === 'attention') {
+						for (const [t0, t1] of segments) {
+							this.#attentionBlockForward(batch, layer, block, t0, t1 - t0, wl)
+						}
+					} else if (delta !== undefined) {
+						const dIdx = deltaLayerIndices.get(layer) ?? 0
+						// Zero segment-0 initial convWin and trajS[0]
+						this.#zeroWorkRange(batch, wl.delta.convolution.window, deltaWinLen)
+						this.#zeroWorkRange(batch, wl.delta.recurrence.trajectory, deltaMatLen)
+						for (const [s, [t0, t1]] of segments.entries()) {
+							// Snapshot boundary (convWin, trajS[0]) into #deltaBoundsBuf
+							const boundFloatOff = (dIdx * segments.length + s) * deltaBoundStride
+							this.#copyWorkToBounds(batch, wl.delta.convolution.window, boundFloatOff, deltaWinLen)
+							this.#copyWorkToBounds(
+								batch,
+								wl.delta.recurrence.trajectory,
+								boundFloatOff + deltaWinLen,
+								deltaMatLen,
+							)
+							this.#deltaBlockForward(batch, layer, block, t0, t1 - t0, wl)
+						}
 					}
-				} else if (delta !== undefined) {
-					const dIdx = deltaLayerIndices.get(layer) ?? 0
-					// Zero segment-0 initial convWin and trajS[0]
-					this.#zeroWorkRange(batch, wl.delta.convolution.window, deltaWinLen)
-					this.#zeroWorkRange(batch, wl.delta.recurrence.trajectory, deltaMatLen)
-					for (let s = 0; s < segments.length; s += 1) {
-						const seg = segments[s]
-						if (seg === undefined) continue
-						const [t0, t1] = seg
-						// Snapshot boundary (convWin, trajS[0]) into #deltaBoundsBuf
-						const boundFloatOff = (dIdx * segments.length + s) * deltaBoundStride
-						this.#copyWorkToBounds(batch, wl.delta.convolution.window, boundFloatOff, deltaWinLen)
-						this.#copyWorkToBounds(
-							batch,
-							wl.delta.recurrence.trajectory,
-							boundFloatOff + deltaWinLen,
-							deltaMatLen,
-						)
-						this.#deltaBlockForward(batch, layer, block, t0, t1 - t0, wl)
-					}
-				}
-				batch.flush()
+				})
 			}
 
-			await batch.pause(signal)
+			await this.#pause(signal)
 
 			// 3. Final RMSNorm + strip-mined cross-entropy forward & backward.
-			this.#readoutBackward(batch, totalLen, prompt, segments, gradScale, wl)
-			batch.flush()
+			await this.#record('accumulate', executions, (batch) => {
+				this.#readoutBackward(batch, totalLen, prompt, segments, gradScale, wl)
+			})
 
 			// 4. Reverse layer sweep with single-block segment recomputation.
 			for (let layer = layers - 1; layer >= 0; layer -= 1) {
-				await batch.pause(signal)
+				await this.#pause(signal)
 				const block = this.#weights.blocks[layer]
 				if (block === undefined) continue
-				if (block.mixer === 'attention') {
-					this.#attentionBlockBackward(batch, layer, block, segments, totalLen, wl)
-				} else if (delta !== undefined) {
-					const dIdx = deltaLayerIndices.get(layer) ?? 0
-					this.#deltaBlockBackward(batch, layer, block, segments, dIdx, deltaBoundStride, wl)
+				await this.#record('accumulate', executions, (batch) => {
+					if (block.mixer === 'attention') {
+						this.#attentionBlockBackward(batch, layer, block, segments, totalLen, wl)
+					} else if (delta !== undefined) {
+						const dIdx = deltaLayerIndices.get(layer) ?? 0
+						this.#deltaBlockBackward(batch, layer, block, segments, dIdx, deltaBoundStride, wl)
+					}
+				})
+			}
+
+			// 5. Input embedding scatter-add when token_embd is active in section mode, then read back
+			// ONLY 12 scalar bytes: [loss, tokens, normSquared], and the route fault word after them
+			// where the base routes experts.
+			const { read } = await this.#record('accumulate', executions, (batch) => {
+				const embSlot = this.#sections.get('top:token_embd')
+				if (embSlot !== undefined && this.#dResidualBuf !== undefined) {
+					this.#scatterEmbeddingGrad(batch, totalLen, embSlot.offset, wl)
 				}
-				batch.flush()
-			}
-
-			// 5. Input embedding scatter-add when token_embd is active in section mode.
-			const embSlot = this.#sections.get('top:token_embd')
-			if (embSlot !== undefined && this.#dResidualBuf !== undefined) {
-				this.#scatterEmbeddingGrad(batch, totalLen, embSlot.offset, wl)
-				batch.flush()
-			}
-			if (fault !== undefined && this.#workBuf !== undefined) {
-				batch.prepare().copyBufferToBuffer(this.#workBuf, 4 * fault, this.#scalarBuf, 12, 4)
-				batch.flush()
-			}
-		} finally {
-			batch.end()
-		}
-
-		// Read back ONLY 12 scalar bytes: [loss, tokens, normSquared], and the route fault word after
-		// them where the base routes experts.
-		const scalars = await this.#readScalars(fault === undefined ? 12 : 16)
+				if (fault !== undefined && this.#workBuf !== undefined) {
+					batch.copy(
+						{ buffer: this.#workBuf, offset: 4 * fault },
+						{ buffer: this.#scalarBuf, offset: 12 },
+						4,
+					)
+				}
+				return {
+					read: batch.read(
+						this.#scalarBuf,
+						0,
+						fault === undefined ? BACKWARD_LIMITS.scalarBytes : BACKWARD_LIMITS.scalarBytes + 4,
+					),
+				}
+			})
+			await Promise.all(executions)
+			return new Float32Array(await read)
+		})
 		checkSignal(signal, 'The backward pass')
 		if (fault !== undefined && new Uint32Array(scalars.buffer)[3] !== 0) {
 			throw new InferError(
@@ -500,6 +543,12 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @returns The pre-clip global L2 gradient norm
 	 */
 	async step(update: OptimizerStep, signal?: AbortSignal): Promise<number> {
+		return this.#serialize(() => this.#step(update, signal))
+	}
+
+	// Runs `step` once the commands before it settle: one batch runs every AdamW pass and reads the
+	// scalar summary.
+	async #step(update: OptimizerStep, signal?: AbortSignal): Promise<number> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The optimizer step')
@@ -526,16 +575,18 @@ export class GraphicsBackward implements BackwardInterface {
 			gradScale,
 			slices,
 		})
-		const batch = this.#createBatch()
-		try {
-			for (const pass of passes) {
-				this.#dispatchCorePass(batch, pass)
-			}
-			batch.flush()
-		} finally {
-			batch.end()
-		}
-		const scalars = await this.#readScalars()
+		await this.#preparePrograms()
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const scalars = await this.#finishBatches(async (executions) => {
+			const { read } = await this.#record('step', executions, (batch) => {
+				for (const pass of passes) {
+					this.#dispatchCorePass(batch, pass)
+				}
+				return { read: batch.read(this.#scalarBuf, 0, BACKWARD_LIMITS.scalarBytes) }
+			})
+			await Promise.all(executions)
+			return new Float32Array(await read)
+		})
 		checkSignal(signal, 'The optimizer step')
 		const norm = Math.sqrt(scalars[2] ?? 0)
 
@@ -557,14 +608,22 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @returns Ordered `F32` parameter and moment triples
 	 */
 	async snapshot(signal?: AbortSignal): Promise<readonly ParameterState[]> {
+		return this.#serialize(() => this.#snapshot(signal))
+	}
+
+	// Runs `snapshot` once the commands before it settle, reading the three slabs in one batch.
+	async #snapshot(signal?: AbortSignal): Promise<readonly ParameterState[]> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The checkpoint snapshot')
-		const [paramsHost, firstHost, secondHost] = await Promise.all([
-			this.#readFloatBuffer(this.#paramBuf, this.#totalActive),
-			this.#readFloatBuffer(this.#firstBuf, this.#totalActive),
-			this.#readFloatBuffer(this.#secondBuf, this.#totalActive),
-		])
+		const [
+			paramsHost = new Float32Array(0),
+			firstHost = new Float32Array(0),
+			secondHost = new Float32Array(0),
+		] = await this.#readFloatBuffers(
+			[this.#paramBuf, this.#firstBuf, this.#secondBuf],
+			this.#totalActive,
+		)
 		checkSignal(signal, 'The checkpoint snapshot')
 		if (plan.mode === 'adapter') {
 			const out: ParameterState[] = []
@@ -627,6 +686,11 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @param signal - Cancels the restore; it then rejects with the `ABORT` code
 	 */
 	async restore(states: readonly ParameterState[], signal?: AbortSignal): Promise<void> {
+		return this.#serialize(() => this.#restore(states, signal))
+	}
+
+	// Runs `restore` once the commands before it settle.
+	async #restore(states: readonly ParameterState[], signal?: AbortSignal): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The checkpoint restore')
@@ -681,10 +745,7 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#device.queue.writeBuffer(this.#paramBuf, 0, paramsHost)
 			this.#device.queue.writeBuffer(this.#firstBuf, 0, firstHost)
 			this.#device.queue.writeBuffer(this.#secondBuf, 0, secondHost)
-			const encoder = this.#device.createCommandEncoder()
-			encoder.clearBuffer(this.#gradBuf)
-			this.#device.queue.submit([encoder.finish()])
-			await this.#device.queue.onSubmittedWorkDone()
+			await this.#clearGradients()
 			return
 		}
 		await this.#restoreSection(states)
@@ -698,11 +759,19 @@ export class GraphicsBackward implements BackwardInterface {
 	 * @returns Immutable adapter or section patch options
 	 */
 	async export(signal?: AbortSignal): Promise<AdapterOptions | SectionOptions> {
+		return this.#serialize(() => this.#export(signal))
+	}
+
+	// Runs `export` once the commands before it settle.
+	async #export(signal?: AbortSignal): Promise<AdapterOptions | SectionOptions> {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The trained export')
 		const { family } = this.#context.architecture
-		const paramsHost = await this.#readFloatBuffer(this.#paramBuf, this.#totalActive)
+		const [paramsHost = new Float32Array(0)] = await this.#readFloatBuffers(
+			[this.#paramBuf],
+			this.#totalActive,
+		)
 		checkSignal(signal, 'The trained export')
 		if (plan.mode === 'adapter') {
 			const pairs: AdapterPair[] = this.#adapters.map((pair) => {
@@ -789,9 +858,18 @@ export class GraphicsBackward implements BackwardInterface {
 	}
 
 	/** Releases all internal GPU buffers, destroys an owned WebGPU device (leaving a borrowed device open), and marks the engine destroyed. */
-	async destroy(): Promise<void> {
-		if (this.#destroyed) return
+	destroy(): Promise<void> {
+		if (this.#ending !== undefined) return this.#ending
 		this.#destroyed = true
+		this.#ending = this.#close()
+		return this.#ending
+	}
+
+	async #close(): Promise<void> {
+		await this.#tail
+		await this.#session.destroy()
+		this.#statements.clear()
+		this.#ready.clear()
 		this.#plan = undefined
 		this.#adapters = []
 		this.#adapterIndex.clear()
@@ -799,11 +877,7 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#overlays.clear()
 		this.#overlayMeta.clear()
 		this.#lisaActive.clear()
-		this.#pipelines.clear()
-		this.#bindCache.clear()
 		this.#weightsBuffer.destroy()
-		this.#uniformSlab.destroy()
-		this.#scalarStaging.destroy()
 		this.#scalarBuf.destroy()
 		this.#tokensBuf.destroy()
 		this.#paramBuf.destroy()
@@ -821,12 +895,262 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 	}
 
-	// Creates a fresh per-call batch encoder state for one accumulate or step invocation.
-	#createBatch(): BackwardPassBatchInterface {
-		return new BackwardPassBatch(this.#device, {
-			slab: this.#uniformSlab,
-			host: this.#uniformHost,
+	// Runs one command after every command before it settles, keeping the queue alive past a rejection.
+	#serialize<T>(work: () => Promise<T>): Promise<T> {
+		const run = this.#tail.then(work)
+		this.#tail = run.then(
+			() => undefined,
+			() => undefined,
+		)
+		return run
+	}
+
+	// Prepares, in parallel, the statement of every program a backward pass or an optimizer step over
+	// this base can dispatch, so the synchronous dispatch helpers find each one ready; each program
+	// prepares once per engine.
+	async #preparePrograms(): Promise<void> {
+		const { delta, moe } = this.#context.architecture
+		const { embedding, output, blocks } = this.#weights
+		const matrices: readonly MatrixLayout[] = [
+			embedding,
+			...(output === undefined ? [] : [output]),
+			...blocks.flatMap((block) => [
+				...block.projection,
+				block.output,
+				...block.gate,
+				block.down,
+				...(block.experts === undefined
+					? []
+					: [block.experts.router, block.experts.gate, block.experts.up, block.experts.down]),
+			]),
+		]
+		const formats = new Set<WeightFormat>([
+			'F32',
+			'BF16',
+			this.#lisaFormat,
+			...matrices.map((matrix) => matrix.format),
+			...Array.from(this.#overlays.values(), (compact) => compact.format),
+		])
+		const backward: readonly BackwardPassProgram[] = [
+			'lossStrip',
+			'lossCache',
+			'normBwd',
+			'swigluBwd',
+			'gateBwd',
+			'attendBwd',
+			'scatterEmb',
+			'scaleCopy',
+			'unitBwd',
+			'convolveBwd',
+			'deltaRecurBwd',
+			'deltaDecayBwd',
+			'mixtureBwd',
+		]
+		const deltaPrograms = ['unitBwd', 'convolveBwd', 'deltaRecurBwd', 'deltaDecayBwd']
+		const core: ReadonlyArray<Exclude<PassProgram, PassFamily>> = [
+			'normalize',
+			'copy',
+			'rotate',
+			'sigmoid',
+			'scale',
+			'add',
+			'gate',
+			'unit',
+			'outer',
+			'adamw',
+			'route',
+			'mixture',
+		]
+		const programs: readonly WGSLProgram[] = [
+			...backward
+				.filter(
+					(name) =>
+						(delta !== undefined || !deltaPrograms.includes(name)) &&
+						(moe !== undefined || name !== 'mixtureBwd'),
+				)
+				.flatMap((name) => Object.values<WGSLProgram>(BACKWARD_PROGRAMS[name])),
+			...core
+				.filter((name) => moe !== undefined || (name !== 'route' && name !== 'mixture'))
+				.flatMap((name) => Object.values<WGSLProgram>(FORWARD_PROGRAMS[name])),
+			...Array.from(formats).flatMap((format) => [
+				...Object.values<WGSLProgram>(FORWARD_FAMILIES.multiply[format]),
+				...Object.values<WGSLProgram>(FORWARD_FAMILIES.transpose[format]),
+				...Object.values<WGSLProgram>(FORWARD_FAMILIES.embed[format]),
+				...(moe === undefined ? [] : Object.values<WGSLProgram>(FORWARD_FAMILIES.expert[format])),
+			]),
+		]
+		await Promise.all(programs.map((program) => this.#prepareNamed(program)))
+	}
+
+	// Prepares a program's statement once per program name on the session, recording it as ready for
+	// the synchronous dispatch helpers, and drops a failed preparation so a later call retries it.
+	#prepareNamed(program: WGSLProgram): Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>> {
+		const known = this.#statements.get(program.name)
+		if (known !== undefined) return known
+		const prepared = this.#session.prepare(program).then(
+			(statement) => {
+				this.#ready.set(program.name, statement)
+				return statement
+			},
+			(cause: unknown) => {
+				this.#statements.delete(program.name)
+				throw wrapWGSLError(cause)
+			},
+		)
+		this.#statements.set(program.name, prepared)
+		return prepared
+	}
+
+	// Opens one batch inside synchronous error scopes, records it, submits it, and queues its
+	// settlement on `executions`; a recording that throws aborts the batch.
+	async #record<T>(
+		phase: string,
+		executions: Array<Promise<void>>,
+		record: (batch: WGSLBatchInterface) => T,
+	): Promise<T> {
+		return this.#scoped(phase, () => {
+			const batch = this.#session.batch()
+			try {
+				const value = record(batch)
+				batch.submit()
+				executions.push(this.#settle(batch))
+				return value
+			} catch (cause) {
+				if (!batch.submitted) batch.abort()
+				throw cause
+			}
 		})
+	}
+
+	// Awaits submitted batch settlements on failure and maps any refusal cleanly.
+	async #finishBatches<T>(work: (executions: Array<Promise<void>>) => Promise<T>): Promise<T> {
+		const executions: Array<Promise<void>> = []
+		try {
+			return await work(executions)
+		} catch (cause) {
+			await Promise.allSettled(executions)
+			throw await this.#refuse(cause)
+		}
+	}
+
+	// Captures a synchronous callback result or thrown error without spanning an await.
+	#runScoped<T>(
+		record: () => T,
+	): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly cause: unknown } {
+		try {
+			return { ok: true, value: record() }
+		} catch (cause) {
+			return { ok: false, cause }
+		}
+	}
+
+	// Runs a synchronous recording between a pushed `out-of-memory` and `validation` error scope pair,
+	// popping both before any await, and refuses with DEVICE when either scope caught an error.
+	async #scoped<T>(phase: string, record: () => T): Promise<T> {
+		const device = this.#device
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		const outcome = this.#runScoped(record)
+		const validation = device.popErrorScope()
+		const memory = device.popErrorScope()
+		const scopes = Promise.all([validation, memory])
+		if (!outcome.ok) {
+			await scopes.catch(() => undefined)
+			throw await this.#refuse(outcome.cause)
+		}
+		const [invalid, exhausted] = await scopes
+		const error = invalid ?? exhausted
+		if (error === null) return outcome.value
+		const lost = await this.#readLoss()
+		const named =
+			lost === undefined
+				? ''
+				: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
+		throw new InferError(
+			`The graphics device refused the ${phase} work: ${error.message}${named}.`,
+			{
+				code: 'DEVICE',
+				context: {
+					phase,
+					...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
+				},
+				cause: error,
+			},
+		)
+	}
+
+	// Resolves when the device finishes a submitted batch, and refuses as `#refuse` maps the batch's
+	// failure; the returned promise counts as handled, so a caller may await it after a later failure.
+	#settle(batch: WGSLBatchInterface): Promise<void> {
+		const settled = batch.execute().catch(async (cause: unknown) => {
+			throw await this.#refuse(cause)
+		})
+		settled.catch(() => undefined)
+		return settled
+	}
+
+	// Maps a failure of `@orkestrel/wgsl` work to an infer error as `wrapWGSLError` does, naming the
+	// device's loss in a DEVICE refusal; any other failure passes through unchanged.
+	async #refuse(cause: unknown): Promise<unknown> {
+		if (!isWGSLError(cause)) return cause
+		const error = wrapWGSLError(cause)
+		if (error.code !== 'DEVICE') return error
+		const lost = await this.#readLoss()
+		if (lost === undefined) return error
+		return new InferError(
+			`The graphics device refused the work: ${error.message}; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}.`,
+			{
+				code: 'DEVICE',
+				context: {
+					...error.context,
+					lost: { reason: lost.reason, message: lost.message },
+				},
+				cause,
+			},
+		)
+	}
+
+	// Returns how the device was lost, when it is lost by the time the host's queued tasks have run.
+	async #readLoss(): Promise<GPUDeviceLostInfo | undefined> {
+		await yieldTurn()
+		return Promise.race([this.#device.lost, undefined])
+	}
+
+	// Yields cooperatively when the current main-thread slice passes `FRAME_SLICE_MS`, then checks
+	// `signal` for cancellation.
+	async #pause(signal?: AbortSignal): Promise<void> {
+		if (performance.now() - this.#slice > FRAME_SLICE_MS) {
+			await yieldFrame()
+			this.#slice = performance.now()
+		}
+		checkSignal(signal, 'The backward pass')
+	}
+
+	// Zeroes the whole gradient slab in one batch and waits for the device to finish it.
+	async #clearGradients(): Promise<void> {
+		await this.#finishBatches(async (executions) => {
+			await this.#record('zero', executions, (batch) => {
+				batch.clear(this.#gradBuf)
+			})
+			await Promise.all(executions)
+		})
+	}
+
+	// Reads back the first `count` f32 elements of each storage buffer in one batch, in order, for
+	// snapshot, export, and LISA rotation.
+	async #readFloatBuffers(
+		buffers: readonly GPUBuffer[],
+		count: number,
+	): Promise<ReadonlyArray<Float32Array<ArrayBuffer>>> {
+		if (count <= 0) return buffers.map(() => new Float32Array(0))
+		const bytes = await this.#finishBatches(async (executions) => {
+			const { reads } = await this.#record('read', executions, (batch) => ({
+				reads: buffers.map((buffer) => batch.read(buffer, 0, count * 4)),
+			}))
+			await Promise.all(executions)
+			return Promise.all(reads)
+		})
+		return bytes.map((raw) => new Float32Array(raw))
 	}
 
 	// Checks that a single GPUBuffer allocation respects both device limits and the 2 GiB ceiling.
@@ -844,8 +1168,6 @@ export class GraphicsBackward implements BackwardInterface {
 	#createStorageBuffer(bytes: number, label: string): GPUBuffer {
 		const size = Math.max(16, alignOffset(bytes, 4))
 		this.#checkBufferBound(size, label)
-		this.#bufferEpoch += 1
-		this.#bindCache.clear('storage')
 		return this.#device.createBuffer({
 			size,
 			usage: PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination,
@@ -1247,11 +1569,14 @@ export class GraphicsBackward implements BackwardInterface {
 	async #rotateLisa(round: number, step: number): Promise<void> {
 		const { architecture } = this.#context
 		const nextLayers = new Set<number>(selectLisaLayers(this.#lisaPool, this.#lisaBlocks, round))
-		const [paramsHost, firstHost, secondHost] = await Promise.all([
-			this.#readFloatBuffer(this.#paramBuf, this.#totalActive),
-			this.#readFloatBuffer(this.#firstBuf, this.#totalActive),
-			this.#readFloatBuffer(this.#secondBuf, this.#totalActive),
-		])
+		const [
+			paramsHost = new Float32Array(0),
+			firstHost = new Float32Array(0),
+			secondHost = new Float32Array(0),
+		] = await this.#readFloatBuffers(
+			[this.#paramBuf, this.#firstBuf, this.#secondBuf],
+			this.#totalActive,
+		)
 		const preserved = new Map<
 			string,
 			{
@@ -2032,103 +2357,121 @@ export class GraphicsBackward implements BackwardInterface {
 		return { buffer: 0, offset: 0, size: buf.size }
 	}
 
-	// Returns a cached compute pipeline and its cache key compiled for a core PassDispatch.
-	#resolveCorePipeline(dispatch: PassDispatch): readonly [GPUComputePipeline, string] {
-		// Keep trainable F32 parameter passes (LoRA adapters, section weights) in full f32 precision
-		// while accelerating quantized base weight passes with shader-f16 when supported.
-		const features =
-			dispatch.format === 'F32'
-				? { subgroups: this.#features.subgroups, f16: false }
-				: this.#features
-		const [source, entry] = resolvePassShader(dispatch, features)
-		const key = `core:${dispatch.program}:${dispatch.format ?? ''}:${entry}`
-		const cached = this.#pipelines.get(key)
-		if (cached !== undefined) return [cached, key]
-		const module = this.#device.createShaderModule({ code: source })
-		const pipeline = this.#device.createComputePipeline({
-			layout: 'auto',
-			compute: { module, entryPoint: entry },
-		})
-		this.#pipelines.set(key, pipeline)
-		return [pipeline, key]
+	// Picks the `@orkestrel/wgsl` program a core pass runs from `FORWARD_FAMILIES` or
+	// `FORWARD_PROGRAMS`, narrowing each selection on its program. An `F32` family program never
+	// enables `f16`, so trainable `F32` slabs keep full precision while quantized base weights take the
+	// session's `f16` variant.
+	#selectCoreProgram(dispatch: PassDispatch): WGSLProgram {
+		const selection = resolvePassProgram(dispatch)
+		switch (selection.program) {
+			case 'multiply':
+				return FORWARD_FAMILIES.multiply[selection.format][selection.entry]
+			case 'transpose':
+				return FORWARD_FAMILIES.transpose[selection.format][selection.entry]
+			case 'embed':
+				return FORWARD_FAMILIES.embed[selection.format][selection.entry]
+			case 'expert':
+				return FORWARD_FAMILIES.expert[selection.format][selection.entry]
+			case 'rotate':
+				return FORWARD_PROGRAMS.rotate[selection.entry]
+			case 'lora':
+				return FORWARD_PROGRAMS.lora[selection.entry]
+			case 'select':
+				return FORWARD_PROGRAMS.select[selection.entry]
+			case 'adamw':
+				return FORWARD_PROGRAMS.adamw[selection.entry]
+			case 'route':
+				return FORWARD_PROGRAMS.route[selection.entry]
+			default:
+				return FORWARD_PROGRAMS[selection.program].main
+		}
 	}
 
-	// Returns a cached compute pipeline and its cache key for a BACKWARD_PASS_SOURCES module.
-	#resolveBackwardPipeline(
-		name: keyof typeof BACKWARD_PASS_SOURCES,
-		entry: string,
-	): readonly [GPUComputePipeline, string] {
-		const key = `bwd:${name}:${entry}`
-		const cached = this.#pipelines.get(key)
-		if (cached !== undefined) return [cached, key]
-		const code = compilePassShader(BACKWARD_PASS_SOURCES[name], entry, this.#features)
-		const module = this.#device.createShaderModule({ code })
-		const pipeline = this.#device.createComputePipeline({
-			layout: 'auto',
-			compute: { module, entryPoint: entry },
-		})
-		this.#pipelines.set(key, pipeline)
-		return [pipeline, key]
+	// Maps each slot of a program, in declaration order, to the range of the device buffer its
+	// binding indexes.
+	#bindSlots(
+		program: WGSLProgram,
+		bindings: readonly PassBinding[],
+	): Readonly<Record<string, GPUBufferBinding>> {
+		const names = Object.keys(program.slots)
+		if (names.length !== bindings.length) {
+			throw new InferError(
+				`A backward pass binds ${bindings.length} ranges; the program ${program.name} declares ${names.length} slots.`,
+				{
+					code: 'ARGUMENT',
+					context: { program: program.name, bindings: bindings.length, slots: names.length },
+				},
+			)
+		}
+		return Object.fromEntries(
+			names.map((name, index): readonly [string, GPUBufferBinding] => {
+				const binding = bindings[index]
+				if (binding === undefined) {
+					throw new InferError(
+						`The program ${program.name} binds its slot ${name} to no backward buffer.`,
+						{ code: 'ARGUMENT', context: { program: program.name, slot: name } },
+					)
+				}
+				return [
+					name,
+					{
+						buffer: this.#resolveBuffer(binding.buffer),
+						offset: binding.offset,
+						size: binding.size,
+					},
+				]
+			}),
+		)
 	}
 
-	// Encodes one compute dispatch into the coalesced pass using cached storage and uniform bind groups.
-	#encodeCachedPass(
-		batch: BackwardPassBatchInterface,
-		pipeline: GPUComputePipeline,
-		pipelineKey: string,
+	// Records one dispatch of a program's prepared statement on a batch.
+	#encodeProgram(
+		batch: WGSLBatchInterface,
+		program: WGSLProgram,
 		bindings: readonly PassBinding[],
 		parameters: readonly number[],
 		groups: readonly [number, number, number],
 	): void {
-		const pass = batch.open()
-		const uniformOffset = batch.stage(parameters)
-		this.#bindCache.encode(this.#device, pass, {
-			pipeline,
-			key: pipelineKey,
-			storage: {
-				bindings,
-				resolve: (index: number) => this.#resolveBuffer(index),
-				epoch: this.#bufferEpoch,
-			},
-			uniform: {
-				buffer: this.#uniformSlab,
-				offset: uniformOffset,
-				size: BACKWARD_LIMITS.uniformStride,
-				epoch: 0,
-			},
+		const statement = this.#ready.get(program.name)
+		if (statement === undefined) {
+			throw new InferError(
+				`The graphics backward program ${program.name} holds no prepared statement.`,
+				{ code: 'ARGUMENT', context: { program: program.name } },
+			)
+		}
+		batch.encode(
+			statement.bind(this.#bindSlots(statement.program, bindings)),
+			buildPassValues(statement.program.uniform.struct, parameters),
 			groups,
-		})
+		)
 	}
 
-	// Dispatches one core PassDispatch onto the coalesced compute pass.
-	#dispatchCorePass(batch: BackwardPassBatchInterface, dispatch: PassDispatch): void {
-		const [pipeline, key] = this.#resolveCorePipeline(dispatch)
-		this.#encodeCachedPass(
+	// Dispatches one core PassDispatch onto the batch.
+	#dispatchCorePass(batch: WGSLBatchInterface, dispatch: PassDispatch): void {
+		this.#encodeProgram(
 			batch,
-			pipeline,
-			key,
+			this.#selectCoreProgram(dispatch),
 			dispatch.bindings,
 			dispatch.parameters,
 			dispatch.groups,
 		)
 	}
 
-	// Dispatches one BACKWARD_PASS_SOURCES compute kernel onto the coalesced compute pass.
-	#dispatchBackwardPass(
-		batch: BackwardPassBatchInterface,
-		name: keyof typeof BACKWARD_PASS_SOURCES,
-		entry: string,
+	// Dispatches one `BACKWARD_PROGRAMS` entry onto the batch.
+	#dispatchBackwardPass<P extends BackwardPassProgram>(
+		batch: WGSLBatchInterface,
+		name: P,
+		entry: BackwardEntryMap[P],
 		bindings: readonly PassBinding[],
 		parameters: readonly number[],
 		groups: readonly [number, number, number],
 	): void {
-		const [pipeline, key] = this.#resolveBackwardPipeline(name, entry)
-		this.#encodeCachedPass(batch, pipeline, key, bindings, parameters, groups)
+		this.#encodeProgram(batch, BACKWARD_PROGRAMS[name][entry], bindings, parameters, groups)
 	}
 
 	// Copies a float slice from #blockEntryBuf into #workBuf.
 	#copyEntryToWork(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		t0: number,
 		count: number,
@@ -2139,15 +2482,18 @@ export class GraphicsBackward implements BackwardInterface {
 		const srcByte = (layer * wl.sequence + t0) * dimension * 4
 		const dstByte = dstFloatOff * 4
 		const bytes = count * dimension * 4
-		const encoder = batch.prepare()
-		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined) {
-			encoder.copyBufferToBuffer(this.#blockEntryBuf, srcByte, this.#workBuf, dstByte, bytes)
+		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined && bytes >= 4) {
+			batch.copy(
+				{ buffer: this.#blockEntryBuf, offset: srcByte },
+				{ buffer: this.#workBuf, offset: dstByte },
+				bytes,
+			)
 		}
 	}
 
 	// Copies a float slice from #workBuf into #blockEntryBuf.
 	#copyWorkToEntry(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		srcFloatOff: number,
 		layer: number,
 		t0: number,
@@ -2158,66 +2504,52 @@ export class GraphicsBackward implements BackwardInterface {
 		const srcByte = srcFloatOff * 4
 		const dstByte = (layer * wl.sequence + t0) * dimension * 4
 		const bytes = count * dimension * 4
-		const encoder = batch.prepare()
-		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined) {
-			encoder.copyBufferToBuffer(this.#workBuf, srcByte, this.#blockEntryBuf, dstByte, bytes)
+		if (this.#blockEntryBuf !== undefined && this.#workBuf !== undefined && bytes >= 4) {
+			batch.copy(
+				{ buffer: this.#workBuf, offset: srcByte },
+				{ buffer: this.#blockEntryBuf, offset: dstByte },
+				bytes,
+			)
 		}
 	}
 
 	// Copies a float slice from #dResidualBuf into #workBuf.
-	#copyDResToWork(
-		batch: BackwardPassBatchInterface,
-		t0: number,
-		count: number,
-		dstFloatOff: number,
-	): void {
+	#copyDResToWork(batch: WGSLBatchInterface, t0: number, count: number, dstFloatOff: number): void {
 		const { dimension } = this.#context.architecture
-		const encoder = batch.prepare()
-		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined) {
-			encoder.copyBufferToBuffer(
-				this.#dResidualBuf,
-				t0 * dimension * 4,
-				this.#workBuf,
-				dstFloatOff * 4,
-				count * dimension * 4,
+		const bytes = count * dimension * 4
+		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined && bytes >= 4) {
+			batch.copy(
+				{ buffer: this.#dResidualBuf, offset: t0 * dimension * 4 },
+				{ buffer: this.#workBuf, offset: dstFloatOff * 4 },
+				bytes,
 			)
 		}
 	}
 
 	// Copies a float slice from #workBuf into #dResidualBuf.
-	#copyWorkToDRes(
-		batch: BackwardPassBatchInterface,
-		srcFloatOff: number,
-		t0: number,
-		count: number,
-	): void {
+	#copyWorkToDRes(batch: WGSLBatchInterface, srcFloatOff: number, t0: number, count: number): void {
 		const { dimension } = this.#context.architecture
-		const encoder = batch.prepare()
-		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined) {
-			encoder.copyBufferToBuffer(
-				this.#workBuf,
-				srcFloatOff * 4,
-				this.#dResidualBuf,
-				t0 * dimension * 4,
-				count * dimension * 4,
+		const bytes = count * dimension * 4
+		if (this.#dResidualBuf !== undefined && this.#workBuf !== undefined && bytes >= 4) {
+			batch.copy(
+				{ buffer: this.#workBuf, offset: srcFloatOff * 4 },
+				{ buffer: this.#dResidualBuf, offset: t0 * dimension * 4 },
+				bytes,
 			)
 		}
 	}
 
 	// Copies a float range from #workBuf into #deltaBoundsBuf.
 	#copyWorkToBounds(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		srcFloatOff: number,
 		dstFloatOff: number,
 		floats: number,
 	): void {
-		const encoder = batch.prepare()
 		if (this.#deltaBoundsBuf !== undefined && this.#workBuf !== undefined && floats > 0) {
-			encoder.copyBufferToBuffer(
-				this.#workBuf,
-				srcFloatOff * 4,
-				this.#deltaBoundsBuf,
-				dstFloatOff * 4,
+			batch.copy(
+				{ buffer: this.#workBuf, offset: srcFloatOff * 4 },
+				{ buffer: this.#deltaBoundsBuf, offset: dstFloatOff * 4 },
 				floats * 4,
 			)
 		}
@@ -2225,37 +2557,29 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Copies a float range from #deltaBoundsBuf into #workBuf.
 	#copyBoundsToWork(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		srcFloatOff: number,
 		dstFloatOff: number,
 		floats: number,
 	): void {
-		const encoder = batch.prepare()
 		if (this.#deltaBoundsBuf !== undefined && this.#workBuf !== undefined && floats > 0) {
-			encoder.copyBufferToBuffer(
-				this.#deltaBoundsBuf,
-				srcFloatOff * 4,
-				this.#workBuf,
-				dstFloatOff * 4,
+			batch.copy(
+				{ buffer: this.#deltaBoundsBuf, offset: srcFloatOff * 4 },
+				{ buffer: this.#workBuf, offset: dstFloatOff * 4 },
 				floats * 4,
 			)
 		}
 	}
 
 	// Zeroes a float range in #workBuf.
-	#zeroWorkRange(
-		batch: BackwardPassBatchInterface,
-		offsetFloats: number,
-		lengthFloats: number,
-	): void {
+	#zeroWorkRange(batch: WGSLBatchInterface, offsetFloats: number, lengthFloats: number): void {
 		if (lengthFloats <= 0 || this.#workBuf === undefined) return
-		const encoder = batch.prepare()
-		encoder.clearBuffer(this.#workBuf, offsetFloats * 4, lengthFloats * 4)
+		batch.clear(this.#workBuf, offsetFloats * 4, lengthFloats * 4)
 	}
 
 	// Dispatches scaleCopy (`dst (+)= scale * src`) inside #workBuf.
 	#scaleCopy(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly source: number
 			readonly sourceStride: number
@@ -2290,7 +2614,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Multiplies `count` rows of `width` in #workBuf in place by `scale`; a scale of 1 dispatches nothing.
 	#scaleRows(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		offset: number,
 		count: number,
 		width: number,
@@ -2312,7 +2636,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// Returns the offset of a residual branch's output gradient: `dy` itself, or `dy` times the
 	// residual multiplier written into the segment's scratch gradient rows.
 	#branchGradient(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		offset: number,
 		count: number,
 		wl: GraphicsWorkLayout,
@@ -2335,7 +2659,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs RMSNorm forward on GPU honoring section overrides.
 	#normalizeForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly layer: number | undefined
 			readonly target: SectionTarget
@@ -2376,7 +2700,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs RMSNorm backward (`dx`, plus `dgain` if active in section mode) on GPU.
 	#normalizeBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly layer: number | undefined
 			readonly target: SectionTarget
@@ -2434,7 +2758,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs fused or single linear forward (base + section overrides + LoRA adapters) on GPU.
 	#linearGroupForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly runs: readonly MatrixLayout[]
 			readonly columns: number
@@ -2534,7 +2858,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs fused or single linear backward (dX += dY @ W, dW += dY^T @ X, LoRA dA/dB/dX) on GPU.
 	#linearGroupBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly runs: readonly MatrixLayout[]
 			readonly columns: number
@@ -2720,7 +3044,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Embeds all tokens into blockEntry[0] in segments.
 	#embedForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		tokens: Uint32Array,
 		totalLen: number,
 		wl: GraphicsWorkLayout,
@@ -2734,9 +3058,12 @@ export class GraphicsBackward implements BackwardInterface {
 			const slice = new Uint32Array(count)
 			slice.set(tokens.subarray(t0, t1))
 			// Copy token slice from #tokensBuf into #workBuf at wl.tokens
-			const encoder = batch.prepare()
-			if (this.#workBuf !== undefined) {
-				encoder.copyBufferToBuffer(this.#tokensBuf, t0 * 4, this.#workBuf, wl.tokens * 4, count * 4)
+			if (this.#workBuf !== undefined && count > 0) {
+				batch.copy(
+					{ buffer: this.#tokensBuf, offset: t0 * 4 },
+					{ buffer: this.#workBuf, offset: wl.tokens * 4 },
+					count * 4,
+				)
 			}
 			const run =
 				embSec === undefined
@@ -2770,7 +3097,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one attention block forward for segment `[startPos, startPos + count)` -> blockEntry[layer + 1].
 	#attentionBlockForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		block: AttentionLayout,
 		startPos: number,
@@ -2899,6 +3226,7 @@ export class GraphicsBackward implements BackwardInterface {
 				interleaved,
 				past: startPos,
 				count,
+				limit: this.#context.limit,
 			}),
 		)
 		this.#dispatchCorePass(
@@ -2912,6 +3240,7 @@ export class GraphicsBackward implements BackwardInterface {
 				interleaved,
 				past: startPos,
 				count,
+				limit: this.#context.limit,
 			}),
 		)
 		this.#dispatchBackwardPass(
@@ -2995,7 +3324,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one delta block forward for segment `[startPos, startPos + count)` -> blockEntry[layer + 1].
 	#deltaBlockForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		block: DeltaLayout,
 		startPos: number,
@@ -3304,7 +3633,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Advances the 3-row convolution history window in #workBuf after a segment of `count` rows.
 	#advanceConvWindow(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		convWin: number,
 		preConv: number,
 		count: number,
@@ -3375,7 +3704,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one block's feed-forward half forward in #workBuf (`xSeg += ffn(xSeg)`).
 	#feedForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		block: BlockLayout,
 		count: number,
@@ -3467,7 +3796,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs FFN recomputation + backward in #workBuf: input `wl.residual.middle` and `wl.residual.gradients.output`, output `wl.residual.gradients.middle = dOut + dXMidFromFfn`.
 	#feedBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		block: BlockLayout,
 		count: number,
@@ -3594,7 +3923,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// Routes the normalized rows through an expert block and writes each routed item's gate and up
 	// rows, SwiGLU product, and expert output into the workspace's expert rows.
 	#expertRows(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		experts: ExpertFeedLayout,
 		count: number,
@@ -3707,7 +4036,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Multiplies routed items by a stacked target's expert slices, adding its stacked LoRA update.
 	#expertProject(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		target: StackedTarget,
 		experts: ExpertFeedLayout,
@@ -3772,7 +4101,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// Writes a stacked target's input gradient per routed item and adds its stacked section and LoRA
 	// weight gradients, each expert summing only the items routed to it.
 	#expertGradient(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		target: StackedTarget,
 		experts: ExpertFeedLayout,
@@ -3888,7 +4217,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// Runs an expert block's backward from the upstream rows into `wl.residual.gradients.normed`:
 	// the mixture, the down, SwiGLU, gate, and up backward per routed item, and the router Jacobian.
 	#expertBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		experts: ExpertFeedLayout,
 		count: number,
@@ -3976,7 +4305,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// `outer` binds the gradient slab beside the state and always adds into it, so gradients sum
 	// across segments and examples and an expert no item routed to keeps its value.
 	#dispatchMixture(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		entry: 'combine' | 'router' | 'gather' | 'outer',
 		options: {
 			readonly source?: { readonly offset: number; readonly stride: number }
@@ -4015,9 +4344,7 @@ export class GraphicsBackward implements BackwardInterface {
 			batch,
 			'mixtureBwd',
 			entry,
-			entry === 'outer'
-				? [this.#stateBinding(), { buffer: 3, offset: 0, size: this.#gradBuf.size }]
-				: [this.#stateBinding()],
+			[this.#stateBinding(), { buffer: 3, offset: 0, size: this.#gradBuf.size }],
 			[
 				source?.offset ?? 0,
 				source?.stride ?? 0,
@@ -4045,7 +4372,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs final RMSNorm + strip-mined cross-entropy forward & backward on GPU.
 	#readoutBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		totalRows: number,
 		prompt: number,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
@@ -4364,7 +4691,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches one repacked Q8_0 vocabulary strip transpose (`dNormed += dZ @ W_out`).
 	#dispatchReadoutQ8Transpose(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		readoutBase: MatrixLayout,
 		v0: number,
 		vRows: number,
@@ -4403,7 +4730,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches one vocabulary strip readout forward matmul.
 	#dispatchReadoutForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		readoutSec:
 			| {
 					readonly buffer: number
@@ -4473,7 +4800,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one attention block backward across all segments in reverse order on GPU.
 	#attentionBlockBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		block: AttentionLayout,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
@@ -4567,6 +4894,7 @@ export class GraphicsBackward implements BackwardInterface {
 					interleaved,
 					past: t0,
 					count: segLen,
+					limit: this.#context.limit,
 				}),
 			)
 		}
@@ -4681,6 +5009,7 @@ export class GraphicsBackward implements BackwardInterface {
 					interleaved,
 					past: t0,
 					count: segLen,
+					limit: this.#context.limit,
 				}),
 			)
 			this.#dispatchBackwardPass(
@@ -4901,6 +5230,7 @@ export class GraphicsBackward implements BackwardInterface {
 					past: t0,
 					count: segLen,
 					mode: 'inverse',
+					limit: this.#context.limit,
 				}),
 			)
 			this.#dispatchCorePass(
@@ -4915,6 +5245,7 @@ export class GraphicsBackward implements BackwardInterface {
 					past: t0,
 					count: segLen,
 					mode: 'inverse',
+					limit: this.#context.limit,
 				}),
 			)
 
@@ -5077,7 +5408,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Runs one DeltaNet block backward in reverse segment order with exact dS and dsFuture handoffs.
 	#deltaBlockBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		layer: number,
 		block: DeltaLayout,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
@@ -5713,7 +6044,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Scatter-adds dResidual into active token_embd gradients on GPU.
 	#scatterEmbeddingGrad(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		totalLen: number,
 		embGradOffset: number,
 		_wl: GraphicsWorkLayout,
@@ -5745,42 +6076,9 @@ export class GraphicsBackward implements BackwardInterface {
 		)
 	}
 
-	// Reads back the 12-byte scalar header (`[loss, tokens, normSquared]`) through #scalarStaging, or
-	// `bytes` of it up to the staging buffer's 16.
-	async #readScalars(bytes: number = BACKWARD_LIMITS.scalarBytes): Promise<Float32Array> {
-		const encoder = this.#device.createCommandEncoder()
-		encoder.copyBufferToBuffer(this.#scalarBuf, 0, this.#scalarStaging, 0, bytes)
-		this.#device.queue.submit([encoder.finish()])
-		await this.#scalarStaging.mapAsync(PASS_USAGE.map, 0, bytes)
-		const copy = new Float32Array(this.#scalarStaging.getMappedRange(0, bytes).slice(0))
-		this.#scalarStaging.unmap()
-		return copy
-	}
-
-	// Reads back `count` f32 elements from a storage GPUBuffer for snapshot/export/LISA rotation.
-	async #readFloatBuffer(buffer: GPUBuffer, count: number): Promise<Float32Array<ArrayBuffer>> {
-		if (count <= 0) return new Float32Array(0)
-		const bytes = count * 4
-		const staging = this.#device.createBuffer({
-			size: bytes,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		try {
-			const encoder = this.#device.createCommandEncoder()
-			encoder.copyBufferToBuffer(buffer, 0, staging, 0, bytes)
-			this.#device.queue.submit([encoder.finish()])
-			await staging.mapAsync(PASS_USAGE.map, 0, bytes)
-			const result = new Float32Array(staging.getMappedRange(0, bytes).slice(0))
-			staging.unmap()
-			return result
-		} finally {
-			staging.destroy()
-		}
-	}
-
 	// Dispatches deltaDecayBwd.logDecayFwd to compute non-positive g_t = softplus(alpha + bias) * factor <= 0.
 	#dispatchDeltaLogDecay(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		state: PassBinding,
 		layer: number,
 		block: DeltaLayout,
@@ -5805,6 +6103,7 @@ export class GraphicsBackward implements BackwardInterface {
 				state,
 				{ buffer: biasBufIdx, offset: 0, size: this.#resolveBuffer(biasBufIdx).size },
 				{ buffer: factorBufIdx, offset: 0, size: this.#resolveBuffer(factorBufIdx).size },
+				{ buffer: 3, offset: 0, size: this.#gradBuf.size },
 			],
 			[alphaOffset, 0, 0, outOffset, 0, 0, biasWordOff, factorWordOff, 0, 0, count, values, 0, 0],
 			computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
@@ -5813,7 +6112,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches Difference-Form Compact WY C = 64 forward recurrence across chunks.
 	#dispatchDeltaWYForward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly state: PassBinding
 			readonly qOffset: number
@@ -5942,7 +6241,7 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches Difference-Form Compact WY C = 64 backward recurrence across chunks and grouped Q/K reduction.
 	#dispatchDeltaWYBackward(
-		batch: BackwardPassBatchInterface,
+		batch: WGSLBatchInterface,
 		options: {
 			readonly state: PassBinding
 			readonly qOffset: number

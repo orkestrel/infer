@@ -47,7 +47,7 @@ describe('SchemaMask', () => {
 			additionalProperties: false,
 		}
 		const mask = createSchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer, vocabulary })
-		const opening = mask.reset()
+		const opening = mask.clear()
 		expect(mask.accepts(opening)).toBe(false)
 		const openingLogits = new Float32Array(vocabulary)
 		mask.mask(opening, openingLogits)
@@ -82,7 +82,7 @@ describe('SchemaMask', () => {
 			vocabulary,
 		})
 		// 2-byte 'é' (0xC3 0xA9) split across caf_lead ([", c, a, f, 0xC3]) and e_cont_quote ([0xA9, "]).
-		const afterLead = mask.advance(mask.reset(), ids['caf_lead'] ?? 0)
+		const afterLead = mask.advance(mask.clear(), ids['caf_lead'] ?? 0)
 		expect(mask.accepts(afterLead)).toBe(false)
 		const logits = new Float32Array(vocabulary)
 		mask.mask(afterLead, logits)
@@ -96,7 +96,7 @@ describe('SchemaMask', () => {
 		expect(mask.accepts(finished)).toBe(true)
 
 		// 3-byte '€' (0xE2 0x82 0xAC) and 4-byte astral '🚀' (0xF0 0x9F 0x9A 0x80) split across tokens.
-		const afterOpen = mask.advance(mask.reset(), 0x22)
+		const afterOpen = mask.advance(mask.clear(), 0x22)
 		const afterEuroLead = mask.advance(afterOpen, 0xe2)
 		const euroLogits = new Float32Array(vocabulary)
 		mask.mask(afterEuroLead, euroLogits)
@@ -144,11 +144,11 @@ describe('SchemaMask', () => {
 			vocabulary,
 		})
 		const startLogits = new Float32Array(vocabulary)
-		openUnit.mask(openUnit.reset(), startLogits)
+		openUnit.mask(openUnit.clear(), startLogits)
 		expect(startLogits[0x30]).toBe(0)
 		expect(startLogits[0x31]).toBe(Number.NEGATIVE_INFINITY)
 		expect(startLogits[0x2d]).toBe(Number.NEGATIVE_INFINITY)
-		const afterZero = openUnit.advance(openUnit.reset(), 0x30)
+		const afterZero = openUnit.advance(openUnit.clear(), 0x30)
 		expect(openUnit.accepts(afterZero)).toBe(false)
 		const afterDot = openUnit.advance(afterZero, 0x2e)
 		expect(openUnit.accepts(afterDot)).toBe(false)
@@ -161,7 +161,7 @@ describe('SchemaMask', () => {
 			tokenizer,
 			vocabulary,
 		})
-		const afterOne = overlapMask.advance(overlapMask.reset(), 0x31)
+		const afterOne = overlapMask.advance(overlapMask.clear(), 0x31)
 		expect(overlapMask.accepts(afterOne)).toBe(true)
 		const oneLogits = new Float32Array(vocabulary)
 		overlapMask.mask(afterOne, oneLogits)
@@ -176,7 +176,7 @@ describe('SchemaMask', () => {
 			tokenizer,
 			vocabulary,
 		})
-		const inString = stringMask.advance(stringMask.reset(), 0x22)
+		const inString = stringMask.advance(stringMask.clear(), 0x22)
 		const strLogits = new Float32Array(vocabulary)
 		stringMask.mask(inString, strLogits)
 		expect(strLogits[0x0a]).toBe(Number.NEGATIVE_INFINITY)
@@ -210,7 +210,7 @@ describe('SchemaMask', () => {
 			vocabulary,
 		})
 		const bytes = Array.from(UTF8_ENCODER.encode('{"kind":"b","y":true}'))
-		let unionState = unionMask.reset()
+		let unionState = unionMask.clear()
 		for (let index = 0; index < bytes.length; index += 1) {
 			unionState = unionMask.advance(unionState, bytes[index] ?? 0)
 		}
@@ -265,7 +265,7 @@ describe('SchemaMask', () => {
 			vocabulary,
 		})
 		// Negative control 1: admitting EOS right after '{' yields unparseable JSON; SchemaMask refuses it.
-		const unclosed = mask.advance(mask.reset(), 0x7b)
+		const unclosed = mask.advance(mask.clear(), 0x7b)
 		expect(mask.accepts(unclosed)).toBe(false)
 		expect(captureError(() => mask.advance(unclosed, endId))).toMatchObject({ code: 'ARGUMENT' })
 		const unclosedText = tokenizer.decode([0x7b])
@@ -277,7 +277,7 @@ describe('SchemaMask', () => {
 			tokenizer,
 			vocabulary,
 		})
-		const midUtf8 = strMask.advance(strMask.reset(), ids['caf_lead'] ?? 0)
+		const midUtf8 = strMask.advance(strMask.clear(), ids['caf_lead'] ?? 0)
 		expect(captureError(() => strMask.advance(midUtf8, 0x22))).toMatchObject({ code: 'ARGUMENT' })
 		const brokenUtf8 = tokenizer.decode([ids['caf_lead'] ?? 0, 0x22])
 		expect(brokenUtf8).toContain('\ufffd')
@@ -290,7 +290,7 @@ describe('SchemaMask', () => {
 			captureError(() => createSchemaMask({ grammar, tokenizer, vocabulary: 0 })),
 		).toMatchObject({ code: 'ARGUMENT' })
 		const mask = createSchemaMask({ grammar, tokenizer, vocabulary })
-		expect(captureError(() => mask.advance(mask.reset(), 0x74))).toMatchObject({
+		expect(captureError(() => mask.advance(mask.clear(), 0x74))).toMatchObject({
 			code: 'ARGUMENT',
 		})
 	})

@@ -1,7 +1,7 @@
 import type { ByteSourceInterface, GGUFHeader } from '@src/core'
 import type { DecodeEntry, DecodeRecord } from '../../setup.js'
+import { hashStudyBytes } from '@orkestrel/study/server'
 import { requireValue } from '@orkestrel/test'
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -336,7 +336,7 @@ describe('readDecodeTensor', () => {
 				join(WORKSPACE_ROOT, 'tests', 'services', 'ollama', 'fixtures', 'decodeRows.json'),
 				'utf8',
 			)
-			read.digest = createHash('sha256').update(text).digest('hex')
+			read.digest = hashStudyBytes(text)
 			read.records = requireValue(parseDecodeRecords(text), 'the committed rows')
 			const source = await createFileSource(
 				join(WORKSPACE_ROOT, 'tmp', 'ref', 'qwen35-4b', 'model.gguf'),

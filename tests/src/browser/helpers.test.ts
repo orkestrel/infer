@@ -1,13 +1,9 @@
-import type { BatchPage, DeltaState, PassDispatch } from '@src/core'
+import type { BatchPage, DeltaState } from '@src/core'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
 import {
-	buildPassUniforms,
 	computeDeltaStamp,
 	createPassBuffer,
-	createPassPipeline,
-	encodePass,
 	matchesDeltaStamp,
-	PASS_SOURCES,
 	PASS_USAGE,
 	readDeviceLimits,
 	readShaderFeatures,
@@ -215,33 +211,6 @@ describe('resolveRequiredLimits', () => {
 	})
 })
 
-describe('buildPassUniforms', () => {
-	it('places each pass parameters in a slot of one aligned stride, zeros after them', () => {
-		const bindings = [{ buffer: 0, offset: 0, size: 64 }]
-		const [values, stride] = buildPassUniforms(
-			[
-				{ program: 'add', bindings, groups: [1, 1, 1], parameters: [1, 2, 3] },
-				{ program: 'add', bindings, groups: [1, 1, 1], parameters: [4, 5, 6, 7, 8] },
-			],
-			256,
-		)
-		expect(stride).toBe(256)
-		expect(values.length).toBe(128)
-		expect(Array.from(values.subarray(0, 4))).toStrictEqual([1, 2, 3, 0])
-		expect(Array.from(values.subarray(64, 70))).toStrictEqual([4, 5, 6, 7, 8, 0])
-		expect(values.filter((value) => value !== 0).length).toBe(8)
-	})
-
-	it('widens the stride to the next multiple of the alignment that holds the longest list', () => {
-		const parameters = Array.from({ length: 70 }, (_, index) => index + 1)
-		const [values, stride] = buildPassUniforms(
-			[{ program: 'add', bindings: [], groups: [1, 1, 1], parameters }],
-			256,
-		)
-		expect([stride, values.length, values[69], values[70]]).toStrictEqual([512, 128, 70, 0])
-	})
-})
-
 describe('createPassBuffer', () => {
 	it('rounds the size up to a multiple of 16, at least 16, for storage and both copies', async () => {
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
@@ -250,90 +219,6 @@ describe('createPassBuffer', () => {
 		const buffers = [createPassBuffer(device, 1_000), createPassBuffer(device, 0)]
 		expect(buffers.map((buffer) => buffer.size)).toStrictEqual([1_008, 16])
 		expect(buffers[0]?.usage).toBe(PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination)
-	})
-})
-
-describe('createPassPipeline', () => {
-	it('refuses a source that fails to compile with DEVICE, naming each error', async () => {
-		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
-		const device = await adapter.requestDevice()
-		onTestFinished(() => device.destroy())
-		const refusal = await createPassPipeline(device, 'fn main( {', 'main').catch(
-			(caught: unknown) => caught,
-		)
-		expect(refusal).toMatchObject({
-			code: 'DEVICE',
-			context: { entry: 'main', errors: expect.arrayContaining([expect.any(String)]) },
-		})
-	})
-})
-
-describe('encodePass', () => {
-	it('runs an add pass over its storage binding and its uniform slot, read back by hand', async () => {
-		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
-		const device = await adapter.requestDevice()
-		onTestFinished(() => device.destroy())
-		const state = createPassBuffer(device, 32)
-		device.queue.writeBuffer(state, 0, Float32Array.of(1, 2, 3, 4, 10, 20, 30, 40))
-		const pass: PassDispatch = {
-			program: 'add',
-			bindings: [{ buffer: 0, offset: 0, size: 32 }],
-			groups: [1, 1, 1],
-			parameters: [0, 4, 4],
-		}
-		const [values, stride] = buildPassUniforms(
-			[pass],
-			device.limits.minUniformBufferOffsetAlignment,
-		)
-		const uniform = device.createBuffer({
-			size: values.byteLength,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		device.queue.writeBuffer(uniform, 0, values)
-		const pipeline = await createPassPipeline(device, PASS_SOURCES.add, 'main')
-		const staging = device.createBuffer({
-			size: 16,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		const encoder = device.createCommandEncoder()
-		const compute = encoder.beginComputePass()
-		encodePass(device, compute, [state], pass, pipeline, {
-			buffer: uniform,
-			offset: 0,
-			size: stride,
-		})
-		compute.end()
-		encoder.copyBufferToBuffer(state, 0, staging, 0, 16)
-		device.queue.submit([encoder.finish()])
-		await staging.mapAsync(PASS_USAGE.map)
-		expect(Array.from(new Float32Array(staging.getMappedRange().slice(0)))).toStrictEqual([
-			11, 22, 33, 44,
-		])
-	})
-
-	it('refuses a binding that names no buffer it holds with ARGUMENT', async () => {
-		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
-		const device = await adapter.requestDevice()
-		onTestFinished(() => device.destroy())
-		const pipeline = await createPassPipeline(device, PASS_SOURCES.add, 'main')
-		const uniform = device.createBuffer({
-			size: 256,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		const compute = device.createCommandEncoder().beginComputePass()
-		const pass: PassDispatch = {
-			program: 'add',
-			bindings: [{ buffer: 1, offset: 0, size: 32 }],
-			groups: [1, 1, 1],
-			parameters: [0, 4, 4],
-		}
-		expect(() =>
-			encodePass(device, compute, [createPassBuffer(device, 32)], pass, pipeline, {
-				buffer: uniform,
-				offset: 0,
-				size: 256,
-			}),
-		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 	})
 })
 

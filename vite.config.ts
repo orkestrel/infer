@@ -29,10 +29,13 @@ const optimizeDeps = {
 		'@orkestrel/contract',
 		'@orkestrel/emitter',
 		'@orkestrel/indexeddb',
+		'@orkestrel/pdf',
 		'@orkestrel/pool',
 		'@orkestrel/server',
 		'@orkestrel/template',
 		'@orkestrel/timeout',
+		'@orkestrel/wgsl',
+		'@orkestrel/pdf/browser',
 	],
 }
 

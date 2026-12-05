@@ -1,3 +1,4 @@
+import { createWGSLFragment, createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
 import type { CacheFormat, ImageEmbedding } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
@@ -5,19 +6,19 @@ import {
 	Adapter,
 	Backbone,
 	BatchScheduler,
-	buildPassUniforms,
+	buildPassBuffers,
+	buildPassValues,
 	buildSelectPasses,
 	checkSignal,
 	createGraphicsForward,
 	createPassBuffer,
-	createPassPipeline,
 	createSampler,
-	encodePass,
 	FORWARD_CHUNK,
+	FORWARD_FRAGMENTS,
+	FORWARD_PROGRAMS,
 	GraphicsForward,
 	isInferError,
 	KernelForward,
-	PASS_SOURCES,
 	PASS_USAGE,
 	planPasses,
 	readDeviceLimits,
@@ -351,8 +352,9 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				}),
 			).rejects.toMatchObject({ code: 'ABORT' })
 			expect(submits.count).toBe(options.context.architecture.layers)
-			// The command opened two error scopes and closed both, with zero per-pass buffer allocations.
-			expect([pushes.count, pops.count]).toStrictEqual([2, 2])
+			// Every error scope the command and session opened was closed, with zero per-pass buffer allocations.
+			expect(pushes.count).toBeGreaterThanOrEqual(2)
+			expect(pops.count).toBe(pushes.count)
 			expect(buffers.count).toBe(0)
 			const check = checkPassOutput(
 				kase,
@@ -614,69 +616,69 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				limit: 1,
 			},
 		)
-		const [uVals, uStride] = buildPassUniforms(
-			passes,
-			device.limits.minUniformBufferOffsetAlignment,
-		)
-		const uBuf = device.createBuffer({
-			size: uVals.byteLength,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		device.queue.writeBuffer(uBuf, 0, uVals)
-		const stage = device.createBuffer({
-			size: 16,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		onTestFinished(() => {
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		onTestFinished(async () => {
+			await session.destroy()
 			stateBuf.destroy()
-			uBuf.destroy()
-			stage.destroy()
 		})
+		const [p0, p1] = [requireValue(passes[0], 'p0'), requireValue(passes[1], 'p1')]
 		// Genuine shader picks lowest id = 12
-		const p1 = await createPassPipeline(device, PASS_SOURCES.select, 'argmax1')
-		const p2 = await createPassPipeline(device, PASS_SOURCES.select, 'argmax2')
-		const enc = device.createCommandEncoder()
-		const cp = enc.beginComputePass()
-		encodePass(device, cp, [stateBuf], requireValue(passes[0], 'p0'), p1, {
-			buffer: uBuf,
-			offset: 0,
-			size: uStride,
-		})
-		encodePass(device, cp, [stateBuf], requireValue(passes[1], 'p1'), p2, {
-			buffer: uBuf,
-			offset: uStride,
-			size: uStride,
-		})
-		cp.end()
-		enc.copyBufferToBuffer(stateBuf, 800 * 4, stage, 0, 8)
-		device.queue.submit([enc.finish()])
-		await stage.mapAsync(PASS_USAGE.map)
-		const genuineId = new Uint32Array(stage.getMappedRange(0, 8).slice(0))[0]
-		stage.unmap()
+		const [s1, s2] = await Promise.all([
+			session.prepare(FORWARD_PROGRAMS.select.argmax1),
+			session.prepare(FORWARD_PROGRAMS.select.argmax2),
+		])
+		const b1 = session.batch()
+		b1.encode(
+			s1.bind(buildPassBuffers(s1.program, p0.bindings, [stateBuf])),
+			buildPassValues(s1.program.uniform.struct, p0.parameters),
+			p0.groups,
+		)
+		b1.encode(
+			s2.bind(buildPassBuffers(s2.program, p1.bindings, [stateBuf])),
+			buildPassValues(s2.program.uniform.struct, p1.parameters),
+			p1.groups,
+		)
+		const genuineBytes = b1.read(stateBuf, 800 * 4, 8)
+		await b1.execute()
+		const genuineId = new Uint32Array(await genuineBytes)[0]
 		expect(genuineId).toBe(12)
 
 		// Planted broken tie-order shader (`idA > idB`) picks 47 instead of 12!
-		const brokenSource = PASS_SOURCES.select.replace('return idA < idB;', 'return idA > idB;')
-		const b1 = await createPassPipeline(device, brokenSource, 'argmax1')
-		const b2 = await createPassPipeline(device, brokenSource, 'argmax2')
-		const enc2 = device.createCommandEncoder()
-		const cp2 = enc2.beginComputePass()
-		encodePass(device, cp2, [stateBuf], requireValue(passes[0], 'p0'), b1, {
-			buffer: uBuf,
-			offset: 0,
-			size: uStride,
+		const brokenSelection = createWGSLFragment({
+			name: FORWARD_FRAGMENTS.selection.name,
+			source: FORWARD_FRAGMENTS.selection.source.replace('return idA < idB;', 'return idA > idB;'),
+			uses: [...FORWARD_FRAGMENTS.selection.uses],
 		})
-		encodePass(device, cp2, [stateBuf], requireValue(passes[1], 'p1'), b2, {
-			buffer: uBuf,
-			offset: uStride,
-			size: uStride,
-		})
-		cp2.end()
-		enc2.copyBufferToBuffer(stateBuf, 800 * 4, stage, 0, 8)
-		device.queue.submit([enc2.finish()])
-		await stage.mapAsync(PASS_USAGE.map)
-		const brokenId = new Uint32Array(stage.getMappedRange(0, 8).slice(0))[0]
-		stage.unmap()
+		const [bs1, bs2] = await Promise.all([
+			session.prepare(
+				createWGSLProgram({
+					...FORWARD_PROGRAMS.select.argmax1,
+					name: 'select.argmax1.broken',
+					uses: [brokenSelection],
+				}),
+			),
+			session.prepare(
+				createWGSLProgram({
+					...FORWARD_PROGRAMS.select.argmax2,
+					name: 'select.argmax2.broken',
+					uses: [brokenSelection],
+				}),
+			),
+		])
+		const b2 = session.batch()
+		b2.encode(
+			bs1.bind(buildPassBuffers(bs1.program, p0.bindings, [stateBuf])),
+			buildPassValues(bs1.program.uniform.struct, p0.parameters),
+			p0.groups,
+		)
+		b2.encode(
+			bs2.bind(buildPassBuffers(bs2.program, p1.bindings, [stateBuf])),
+			buildPassValues(bs2.program.uniform.struct, p1.parameters),
+			p1.groups,
+		)
+		const brokenBytes = b2.read(stateBuf, 800 * 4, 8)
+		await b2.execute()
+		const brokenId = new Uint32Array(await brokenBytes)[0]
 		expect(brokenId).toBe(47)
 	})
 
@@ -1445,7 +1447,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		expect(compareVectors(stepped, step).maxDiff).toBeLessThan(2e-3 * scale)
 	})
 
-	// A Q4_K or Q6_K multiply reads its activations unrounded on the device, as MULTIPLY_SOURCES
+	// A Q4_K or Q6_K multiply reads its activations unrounded on the device, as FORWARD_FAMILIES.multiply
 	// states, where the CPU rounds them to Q8_K first (ACTIVATION_FORMATS), so the quantized base is
 	// held to the double-precision reference over the same decoded weights instead of the CPU forward.
 	it.for([
@@ -1711,5 +1713,48 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		})
 		await ownedForward.destroy()
 		expect((await ownedLoss).reason).toBe('destroyed')
+	})
+
+	it('matches strict F32 GPU bits and CPU parity on F32 weights with strict disabled', async () => {
+		const { options, kase } = await buildPredictForwardCase(
+			'tiny',
+			buildTinyBase(),
+			12,
+			ROWS,
+			ROWS.length,
+			0,
+		)
+		const { device } = await openPassDevice()
+		const baseline = new GraphicsForward(device, {
+			context: options.context,
+			weights: options.weights,
+			device,
+			features: { f16: false, subgroups: false },
+		})
+		const nonStrict = new GraphicsForward(device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+			device,
+			features: { subgroups: false },
+		})
+		onTestFinished(async () => {
+			await nonStrict.destroy()
+			await baseline.destroy()
+		})
+		expect(nonStrict.features.f16).toBe(device.features.has('shader-f16'))
+		const baselineLogits = await baseline.predict({
+			sequence: ROWS,
+			past: 0,
+			check: () => undefined,
+		})
+		const nonStrictLogits = await nonStrict.predict({
+			sequence: ROWS,
+			past: 0,
+			check: () => undefined,
+		})
+		const check = checkPassOutput(kase, nonStrictLogits)
+		expect(check.refusal).toBeUndefined()
+		expect(check.ratio).toBeLessThanOrEqual(1)
+		expect(matchesBits(nonStrictLogits, baselineLogits)).toBe(true)
 	})
 })

@@ -85,7 +85,7 @@ export class Sampler implements SamplerInterface {
 			options.seed ?? new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)
 		this.#random = seededRandom(this.#seed)
 		this.#mask = options.mask
-		this.#state = options.mask?.reset()
+		this.#state = options.mask?.clear()
 	}
 
 	get seed(): number {

@@ -14,7 +14,7 @@ import {
 	planPasses,
 	readFloatBits,
 	repackQ8_0Run,
-	resolvePassShader,
+	resolvePassProgram,
 } from '@src/core'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -250,26 +250,30 @@ describe('computeRotaryImage', () => {
 	})
 })
 
-describe('resolvePassShader', () => {
+describe('resolvePassProgram', () => {
 	it('picks the decode entry below 4 activation rows and the tile32 entry from 4', () => {
 		const pass = { program: 'multiply', format: 'Q8_0', bindings: [], groups: [1, 1, 1] } as const
-		expect(resolvePassShader({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 3] })[1]).toBe('decode')
-		expect(resolvePassShader({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 4] })[1]).toBe('tile32')
+		expect(resolvePassProgram({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 3] }).entry).toBe(
+			'decode',
+		)
+		expect(resolvePassProgram({ ...pass, parameters: [0, 0, 1, 32, 0, 0, 1, 4] }).entry).toBe(
+			'tile32',
+		)
 	})
 
-	it('resolves every program to a source declaring its entry, and refuses a format-less multiply with ARGUMENT', () => {
+	it('resolves every program and refuses a format-less embed with ARGUMENT', () => {
 		for (const program of PASS_PROGRAMS) {
-			const [source, entry] = resolvePassShader({
+			const selection = resolvePassProgram({
 				program,
 				format: 'Q4_K',
 				bindings: [],
 				groups: [1, 1, 1],
 				parameters: [0, 0, 0, 0, 0, 0, 0, 1],
 			})
-			expect(source).toContain(`fn ${entry}(`)
+			expect(selection.program).toBe(program)
 		}
 		const error = captureError(() =>
-			resolvePassShader({ program: 'embed', bindings: [], groups: [1, 1, 1], parameters: [] }),
+			resolvePassProgram({ program: 'embed', bindings: [], groups: [1, 1, 1], parameters: [] }),
 		)
 		expect(isInferError(error) && error.code).toBe('ARGUMENT')
 	})

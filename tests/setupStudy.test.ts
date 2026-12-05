@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { createBackbone, createSerialExecutor, MemorySource } from '@src/core'
+import { createBackbone, createSerialExecutor, MemorySource, readGGUFHeader } from '@src/core'
 import {
 	isStudyAgreementContinuation,
 	isStudyAgreementReading,
@@ -35,6 +35,8 @@ import {
 	buildStudyGenerationProfile,
 	buildStudyGenerationRubric,
 	buildStudySealedDraw,
+	computeStudyPrefix,
+	createStudyCorruptSource,
 	createStudyGenerationFixture,
 	readStudyGenerationRow,
 	readStudyFreePort,
@@ -230,5 +232,44 @@ describe('setupStudy harness', () => {
 		expect(await readStudyPort(loopback.port)).toBe(false)
 		await loopback.destroy()
 		expect(await readStudyPort(loopback.port)).toBe(true)
+	})
+
+	it('measures the leading common prefix of two texts', () => {
+		expect(computeStudyPrefix('abc', 'abc')).toBe(3)
+		expect(computeStudyPrefix('abc', 'abd')).toBe(2)
+		expect(computeStudyPrefix('abc', 'xyz')).toBe(0)
+		expect(computeStudyPrefix('', 'abc')).toBe(0)
+	})
+
+	it('flips only the target Q4_K tensor scale high bytes with 0x40 in createStudyCorruptSource', async () => {
+		const raw = new Uint8Array(640)
+		for (let i = 0; i < raw.length; i++) raw[i] = i & 0xff
+		const baseHeader = readGGUFHeader(buildTinyChatBase())
+		const offset = 256
+		const blockBytes = 144
+		const fakeHeader = {
+			...baseHeader,
+			offset,
+			tensors: [
+				{
+					name: 'blk.0.ffn_down_exps.weight',
+					dimensions: [256, 2] as const,
+					format: 'Q4_K' as const,
+					offset: 0,
+				},
+			],
+		}
+		const corrupt = createStudyCorruptSource(
+			new MemorySource(raw),
+			fakeHeader,
+			'blk.0.ffn_down_exps.weight',
+		)
+		expect(corrupt.mutated()).toBe(0)
+		const slice = await corrupt.source.read(0, raw.length)
+		expect(corrupt.mutated()).toBe(2)
+		for (let i = 0; i < raw.length; i++) {
+			const isScaleByte = i === offset + 1 || i === offset + blockBytes + 1
+			expect(slice[i]).toBe(isScaleByte ? (raw[i] ?? 0) ^ 0x40 : raw[i])
+		}
 	})
 })

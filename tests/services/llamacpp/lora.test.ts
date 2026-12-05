@@ -1,14 +1,8 @@
-import type { AdapterTarget, Architecture } from '@src/core'
-import type { ChildProcess } from 'node:child_process'
-import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import type { LlamaServerHandle } from '../../setupLlamacpp.js'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:net'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { isArray, isNumber, isRecord, seededRandom } from '@orkestrel/contract'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { requireValue } from '@orkestrel/test'
-import { terminateChild } from '@orkestrel/test/server'
 import {
 	computeTopK,
 	createAdapter,
@@ -19,252 +13,16 @@ import {
 } from '@src/core'
 import { createFileSource, createNodeThreadHost } from '@src/server'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { buildFixtureAdapterGGUF, buildAdapterPair } from '../../setup.js'
+import {
+	buildLiveLoraGGUF,
+	computeLogprobGap,
+	computeLogSoftmax,
+	readServerCompletion,
+	resolveLlamaServerPath,
+	setLoraScale,
+	startLlamaServer,
+} from '../../setupLlamacpp.js'
 import { OLLAMA_MODELS, QWEN35_PIN } from '../../setupServer.js'
-import { readStudyOllamaExecutable } from '../../setupStudy.js'
-
-interface LlamaServerHandle {
-	readonly url: string
-	readonly stop: () => Promise<void>
-}
-
-interface ServerCompletionReading {
-	readonly token: number
-	readonly logprobs: ReadonlyMap<number, number>
-}
-
-function resolveLlamaServerPath(): string {
-	const candidates = [
-		join(dirname(readStudyOllamaExecutable()), 'lib', 'ollama', 'llama-server.exe'),
-		join(homedir(), 'AppData', 'Local', 'Programs', 'Ollama', 'lib', 'ollama', 'llama-server.exe'),
-	]
-	for (const candidate of candidates) {
-		if (existsSync(candidate)) return candidate
-	}
-	throw new Error(`Missing llama-server.exe at ${candidates.join(' or ')}`)
-}
-
-async function reserveLoopbackPort(): Promise<number> {
-	const server = createServer()
-	await new Promise<void>((resolve, reject) => {
-		server.once('error', reject)
-		server.listen(0, '127.0.0.1', () => resolve())
-	})
-	const address = server.address()
-	await new Promise<void>((resolve, reject) => {
-		server.close((error) => (error === undefined ? resolve() : reject(error)))
-	})
-	if (!isRecord(address) || !isNumber(address.port)) {
-		throw new Error('Failed to reserve an ephemeral loopback port')
-	}
-	return address.port
-}
-
-async function startLlamaServerWithLora(
-	executable: string,
-	modelPath: string,
-	adapterPath: string,
-): Promise<LlamaServerHandle> {
-	const port = await reserveLoopbackPort()
-	const url = `http://127.0.0.1:${port}`
-	const logs: string[] = []
-	const state: { exited?: number } = {}
-	const child: ChildProcess = spawn(
-		executable,
-		[
-			'-m',
-			modelPath,
-			'--lora',
-			adapterPath,
-			'--lora-init-without-apply',
-			'--host',
-			'127.0.0.1',
-			'--port',
-			String(port),
-			'-c',
-			'512',
-			'-ngl',
-			'0',
-			'-ctk',
-			'f32',
-			'-ctv',
-			'f32',
-		],
-		{ stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-	)
-	child.stdout?.on('data', (chunk: Buffer) => logs.push(chunk.toString('utf8')))
-	child.stderr?.on('data', (chunk: Buffer) => logs.push(chunk.toString('utf8')))
-	child.once('exit', (code) => {
-		state.exited = code ?? 0
-	})
-	const deadline = Date.now() + 45_000
-	while (Date.now() < deadline) {
-		if (state.exited !== undefined) {
-			throw new Error(`llama-server exited early with code ${state.exited}:\n${logs.join('')}`)
-		}
-		try {
-			const response = await fetch(`${url}/health`)
-			if (response.ok) {
-				return {
-					url,
-					stop: () => terminateChild(child),
-				}
-			}
-		} catch {
-			// Server socket is not listening yet.
-		}
-		await new Promise<void>((resolve) => setTimeout(resolve, 100))
-	}
-	await terminateChild(child)
-	throw new Error(`Timed out waiting for llama-server /health:\n${logs.join('')}`)
-}
-
-async function setLoraScale(url: string, scale: number): Promise<void> {
-	const response = await fetch(`${url}/lora-adapters`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify([{ id: 0, scale }]),
-	})
-	if (!response.ok) {
-		throw new Error(
-			`llama-server POST /lora-adapters failed (${response.status}): ${await response.text()}`,
-		)
-	}
-}
-
-async function readServerCompletion(
-	url: string,
-	prompt: readonly number[],
-): Promise<ServerCompletionReading> {
-	const response = await fetch(`${url}/completion`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({
-			prompt,
-			n_predict: 1,
-			temperature: 0,
-			top_k: 0,
-			top_p: 1,
-			min_p: 0,
-			typical_p: 1,
-			repeat_penalty: 1,
-			n_probs: 10,
-			post_sampling_probs: false,
-			cache_prompt: false,
-		}),
-	})
-	if (!response.ok) {
-		throw new Error(
-			`llama-server POST /completion failed (${response.status}): ${await response.text()}`,
-		)
-	}
-	const body: unknown = await response.json()
-	if (!isRecord(body)) {
-		throw new Error(`Unexpected /completion response: ${JSON.stringify(body)}`)
-	}
-	const entries = isArray(body.completion_probabilities) ? body.completion_probabilities : []
-	const first = entries[0]
-	if (!isRecord(first)) {
-		throw new Error(`Missing completion_probabilities[0] in /completion: ${JSON.stringify(body)}`)
-	}
-	const logprobs = new Map<number, number>()
-	if (isArray(first.top_logprobs)) {
-		for (const item of first.top_logprobs) {
-			if (isRecord(item) && isNumber(item.id) && isNumber(item.logprob)) {
-				logprobs.set(item.id, item.logprob)
-			}
-		}
-	} else if (isArray(first.probs)) {
-		for (const item of first.probs) {
-			if (isRecord(item) && isNumber(item.id) && isNumber(item.prob) && item.prob > 0) {
-				logprobs.set(item.id, Math.log(item.prob))
-			}
-		}
-	}
-	const token = isNumber(first.id)
-		? first.id
-		: isArray(body.tokens) && isNumber(body.tokens[0])
-			? body.tokens[0]
-			: undefined
-	if (token === undefined || logprobs.size === 0) {
-		throw new Error(`Incomplete /completion probabilities: ${JSON.stringify(first)}`)
-	}
-	return { token, logprobs }
-}
-
-function computeLogSoftmax(logits: Float32Array): ReadonlyMap<number, number> {
-	const max = logits.reduce(
-		(best, value) => (value > best ? value : best),
-		Number.NEGATIVE_INFINITY,
-	)
-	const total = logits.reduce((sum, value) => sum + Math.exp(value - max), 0)
-	const offset = max + Math.log(total)
-	const map = new Map<number, number>()
-	for (const token of computeTopK(logits, 64)) {
-		map.set(token, (logits[token] ?? Number.NEGATIVE_INFINITY) - offset)
-	}
-	return map
-}
-
-function computeLogprobGap(
-	server: ReadonlyMap<number, number>,
-	logits: Float32Array,
-): { readonly maxGap: number; readonly compared: number } {
-	const max = logits.reduce(
-		(best, value) => (value > best ? value : best),
-		Number.NEGATIVE_INFINITY,
-	)
-	const total = logits.reduce((sum, value) => sum + Math.exp(value - max), 0)
-	const offset = max + Math.log(total)
-	const gaps = Array.from(server.entries(), ([id, expected]) =>
-		Math.abs((logits[id] ?? Number.NEGATIVE_INFINITY) - offset - expected),
-	)
-	return {
-		maxGap: gaps.reduce((best, gap) => (gap > best ? gap : best), 0),
-		compared: gaps.length,
-	}
-}
-
-function buildLiveLoraGGUF(
-	architecture: Architecture,
-	specs: ReadonlyArray<readonly [layer: number, target: AdapterTarget]>,
-	seed: number,
-	magnitude: number,
-): Uint8Array<ArrayBuffer> {
-	const rank = 4
-	const alpha = 4
-	const tensors = specs.flatMap(([layer, target], index) => {
-		const pair = buildAdapterPair(architecture, layer, target, rank, alpha, seed + index * 31)
-		const random = seededRandom(seed + index * 97 + 13)
-		const down = Array.from(
-			{ length: pair.rank * pair.columns },
-			() => (Math.floor(random() * 9) - 4) * magnitude,
-		)
-		const up = Array.from(
-			{ length: pair.rows * pair.rank },
-			() => (Math.floor(random() * 9) - 4) * magnitude,
-		)
-		return [
-			{
-				name: `${pair.name}.lora_a`,
-				dimensions: [pair.columns, pair.rank],
-				format: 'F32' as const,
-				values: down,
-			},
-			{
-				name: `${pair.name}.lora_b`,
-				dimensions: [pair.rank, pair.rows],
-				format: 'F32' as const,
-				values: up,
-			},
-		]
-	})
-	return buildFixtureAdapterGGUF({
-		family: architecture.family,
-		alpha,
-		tensors,
-	})
-}
 
 describe('llama-server --lora parity (C6)', { timeout: 180_000 }, () => {
 	const executable = resolveLlamaServerPath()
@@ -297,7 +55,7 @@ describe('llama-server --lora parity (C6)', { timeout: 180_000 }, () => {
 			const adapterPath = join(dir, 'smollm2-rank4.gguf')
 			await writeFile(adapterPath, bytes)
 			held.adapterPath = adapterPath
-			held.server = await startLlamaServerWithLora(executable, smollmModel, adapterPath)
+			held.server = await startLlamaServer({ executable, modelPath: smollmModel, adapterPath })
 		}, 90_000)
 
 		afterAll(async () => {
@@ -403,7 +161,7 @@ describe('llama-server --lora parity (C6)', { timeout: 180_000 }, () => {
 			const adapterPath = join(dir, 'qwen35-rank4.gguf')
 			await writeFile(adapterPath, bytes)
 			held.adapterPath = adapterPath
-			held.server = await startLlamaServerWithLora(executable, qwenModel, adapterPath)
+			held.server = await startLlamaServer({ executable, modelPath: qwenModel, adapterPath })
 		}, 90_000)
 
 		afterAll(async () => {

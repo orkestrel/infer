@@ -1,4 +1,11 @@
 import type {
+	WGSLFieldMap,
+	WGSLProgram,
+	WGSLSlotMap,
+	WGSLStatementInterface,
+} from '@orkestrel/wgsl'
+import { createWGSLSession } from '@orkestrel/wgsl'
+import type {
 	AdapterInterface,
 	BackboneInterface,
 	BackwardInterface,
@@ -24,7 +31,8 @@ import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
 import {
 	Backbone,
 	buildHeadGGUF,
-	buildPassUniforms,
+	buildPassBuffers,
+	buildPassValues,
 	chooseDevice,
 	computeMemoryLayout,
 	computePieces,
@@ -41,13 +49,13 @@ import {
 	createInferJudge,
 	createInferProvider,
 	createPassBuffer,
-	createPassPipeline,
 	createSampler,
 	createSerialExecutor,
 	createThreadExecutor,
 	createTokenizer,
 	digestBytes,
-	encodePass,
+	FORWARD_FAMILIES,
+	FORWARD_PROGRAMS,
 	GraphicsBackward,
 	GraphicsForward,
 	isInferError,
@@ -56,16 +64,16 @@ import {
 	LOAD_PIECES,
 	MEMORY_PAGE,
 	MemorySource,
-	PASS_USAGE,
 	PIECE_LIMIT,
 	readArchitecture,
 	readDeviceLimits,
 	readGGUFHeader,
 	readProjector,
 	readShaderFeatures,
-	resolvePassShader,
+	resolvePassProgram,
 	resolveRequiredFeatures,
 	resolveRequiredLimits,
+	wrapWGSLError,
 	writeProjectorWeights,
 	writeWeights,
 } from '@src/core'
@@ -248,76 +256,92 @@ export function recordDevice(device: GPUDevice): DeviceRecord {
 }
 
 /**
- * Returns the pipeline that runs a pass, creating it once per source and entry within one case.
+ * Resolves the `@orkestrel/wgsl` program selected by one pass dispatch.
  *
- * @param device - The device
- * @param memo - The case's pipelines, by entry and source
- * @param pass - The pass
- * @param mutate - The rewrite every source takes before it compiles, or undefined for none
- * @returns The pipeline
+ * @param dispatch - Forward or backward pass dispatch descriptor
+ * @returns The selected `WGSLProgram`
  */
-export async function readPassPipeline(
-	device: GPUDevice,
-	memo: Map<string, Promise<GPUComputePipeline>>,
-	pass: PassDispatch,
-	mutate: ((source: string) => string) | undefined,
-): Promise<GPUComputePipeline> {
-	const [source, entry] = resolvePassShader(pass)
-	const code = mutate === undefined ? source : mutate(source)
-	const key = `${entry}\n${code}`
-	const known = memo.get(key)
-	if (known !== undefined) return known
-	const created = createPassPipeline(device, code, entry)
-	memo.set(key, created)
-	return created
+export function selectCaseProgram(dispatch: PassDispatch): WGSLProgram {
+	const selection = resolvePassProgram(dispatch)
+	switch (selection.program) {
+		case 'multiply':
+			return FORWARD_FAMILIES.multiply[selection.format][selection.entry]
+		case 'transpose':
+			return FORWARD_FAMILIES.transpose[selection.format][selection.entry]
+		case 'embed':
+			return FORWARD_FAMILIES.embed[selection.format][selection.entry]
+		case 'expert':
+			return FORWARD_FAMILIES.expert[selection.format][selection.entry]
+		case 'rotate':
+			return FORWARD_PROGRAMS.rotate[selection.entry]
+		case 'lora':
+			return FORWARD_PROGRAMS.lora[selection.entry]
+		case 'select':
+			return FORWARD_PROGRAMS.select[selection.entry]
+		case 'adamw':
+			return FORWARD_PROGRAMS.adamw[selection.entry]
+		case 'route':
+			return FORWARD_PROGRAMS.route[selection.entry]
+		default:
+			return FORWARD_PROGRAMS[selection.program].main
+	}
 }
 
 /**
- * Runs a pass case on a device: its buffers created and written, each step's writes and then its
- * passes in one compute pass and one submission, their parameters in one uniform buffer, and one
- * readback of the case's output elements of buffer 0, all inside a validation error scope.
+ * Prepares and memoizes one pass dispatch's `WGSLStatementInterface` on a session.
  *
- * @param device - The device
- * @param kase - The case
- * @param mutate - The rewrite every source takes before it compiles; default: none
- * @returns The output elements
- * @throws Thrown when a source fails to compile or the device reports a validation error
+ * @param session - Active WGSL session
+ * @param memo - Promise cache keyed by program name
+ * @param dispatch - Pass dispatch selecting the base program
+ * @param mutate - Optional program rewriter for negative controls
+ * @returns Prepared WGSL statement
  */
-export async function runPassCase(
-	device: GPUDevice,
-	kase: PassCase,
-	mutate?: (source: string) => string,
-): Promise<Float32Array<ArrayBuffer>> {
-	device.pushErrorScope('validation')
-	const buffers = kase.buffers.map((bytes) => {
-		const buffer = createPassBuffer(device, bytes.length)
-		device.queue.writeBuffer(buffer, 0, bytes)
-		return buffer
+export function readCaseStatement(
+	session: ReturnType<typeof createWGSLSession>,
+	memo: Map<string, Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>>,
+	dispatch: PassDispatch,
+	mutate: ((program: WGSLProgram) => WGSLProgram) | undefined,
+): Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>> {
+	const base = selectCaseProgram(dispatch)
+	const program = mutate === undefined ? base : mutate(base)
+	const known = memo.get(program.name)
+	if (known !== undefined) return known
+	const pending = session.prepare(program).catch((caught: unknown) => {
+		throw wrapWGSLError(caught)
 	})
-	const memo = new Map<string, Promise<GPUComputePipeline>>()
+	memo.set(program.name, pending)
+	return pending
+}
+
+/**
+ * Prepares and executes all steps of a `PassCase` on a session and reads back its output slice.
+ *
+ * @param device - WebGPU device owning the pass buffers
+ * @param session - Session preparing and executing the batch
+ * @param buffers - Ordered device buffers referenced by step bindings
+ * @param kase - Pass case describing writes, dispatches, and readback slice
+ * @param mutate - Optional program rewriter for negative controls
+ * @returns ArrayBuffer read back from the case's output region
+ */
+export async function executePassCaseSteps(
+	device: GPUDevice,
+	session: ReturnType<typeof createWGSLSession>,
+	buffers: readonly GPUBuffer[],
+	kase: PassCase,
+	mutate: ((program: WGSLProgram) => WGSLProgram) | undefined,
+): Promise<ArrayBuffer> {
+	const memo = new Map<string, Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>>()
 	const steps = await Promise.all(
 		kase.steps.map(async (step) => ({
 			writes: step.writes,
 			passes: await Promise.all(
 				step.passes.map(
-					async (pass) => [pass, await readPassPipeline(device, memo, pass, mutate)] as const,
+					async (pass) => [pass, await readCaseStatement(session, memo, pass, mutate)] as const,
 				),
 			),
 		})),
 	)
-	const uniforms = steps.map((step) => {
-		const [values, stride] = buildPassUniforms(
-			step.passes.map(([pass]) => pass),
-			device.limits.minUniformBufferOffsetAlignment,
-		)
-		const buffer = device.createBuffer({
-			size: Math.max(values.byteLength, 16),
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		device.queue.writeBuffer(buffer, 0, values)
-		return [buffer, stride] as const
-	})
-	for (const [index, step] of steps.entries()) {
+	for (const step of steps) {
 		for (const [buffer, offset, bytes] of step.writes) {
 			device.queue.writeBuffer(
 				requireValue(buffers[buffer], `device buffer ${buffer}`),
@@ -325,42 +349,70 @@ export async function runPassCase(
 				bytes,
 			)
 		}
-		const [uniform, stride] = requireValue(uniforms[index], `the uniforms of step ${index}`)
-		const encoder = device.createCommandEncoder()
-		const compute = encoder.beginComputePass()
-		for (const [slot, [pass, pipeline]] of step.passes.entries()) {
-			encodePass(device, compute, buffers, pass, pipeline, {
-				buffer: uniform,
-				offset: slot * stride,
-				size: stride,
+		if (step.passes.length > 0) {
+			const batch = session.batch()
+			for (const [pass, statement] of step.passes) {
+				const values = buildPassValues(statement.program.uniform.struct, pass.parameters)
+				const bound = buildPassBuffers(statement.program, pass.bindings, buffers)
+				batch.encode(statement.bind(bound), values, pass.groups)
+			}
+			await batch.execute().catch((caught: unknown) => {
+				throw wrapWGSLError(caught)
 			})
 		}
-		compute.end()
-		device.queue.submit([encoder.finish()])
 	}
 	const [offset, length] = kase.output
-	const staging = device.createBuffer({
-		size: 4 * length,
-		usage: PASS_USAGE.read | PASS_USAGE.destination,
+	const readBatch = session.batch()
+	const bytes = readBatch.read(requireValue(buffers[0], 'the state buffer'), 4 * offset, 4 * length)
+	await readBatch.execute().catch((caught: unknown) => {
+		throw wrapWGSLError(caught)
 	})
-	const encoder = device.createCommandEncoder()
-	encoder.copyBufferToBuffer(
-		requireValue(buffers[0], 'the state buffer'),
-		4 * offset,
-		staging,
-		0,
-		4 * length,
-	)
-	device.queue.submit([encoder.finish()])
-	await staging.mapAsync(PASS_USAGE.map)
-	const values = new Float32Array(staging.getMappedRange().slice(0))
-	staging.unmap()
-	const error = await device.popErrorScope()
-	for (const buffer of [...buffers, ...uniforms.map(([uniform]) => uniform), staging]) {
-		buffer.destroy()
+	return bytes
+}
+
+/**
+ * Runs a pass case on a device: its buffers created and written, each step's writes and then its
+ * passes through `@orkestrel/wgsl`, and one readback of the case's output elements of buffer 0, all inside
+ * a validation error scope.
+ *
+ * @param device - The device
+ * @param kase - The case
+ * @param mutate - The rewrite every resolved program takes before it prepares; default: none
+ * @returns The output elements
+ * @throws Thrown when a program fails to compile or the device reports a validation error
+ */
+export async function runPassCase(
+	device: GPUDevice,
+	kase: PassCase,
+	mutate?: (program: WGSLProgram) => WGSLProgram,
+): Promise<Float32Array<ArrayBuffer>> {
+	device.pushErrorScope('validation')
+	const buffers = kase.buffers.map((bytes) => {
+		const buffer = createPassBuffer(device, bytes.length)
+		device.queue.writeBuffer(buffer, 0, bytes)
+		return buffer
+	})
+	const maxPasses = Math.max(1, ...kase.steps.map((step) => step.passes.length))
+	const stride = Math.max(256, device.limits.minUniformBufferOffsetAlignment)
+	const size = Math.max(65_536, maxPasses * stride)
+	const session = createWGSLSession(device, {
+		extensions: { f16: false, subgroups: false },
+		uniform: { size },
+	})
+	try {
+		const [bytes, error] = await executePassCaseSteps(device, session, buffers, kase, mutate).then(
+			async (resolved) => [resolved, await device.popErrorScope()] as const,
+			async (caught: unknown) => {
+				await device.popErrorScope().catch(() => undefined)
+				throw caught
+			},
+		)
+		if (error !== null) throw new Error(`${kase.name}: ${error.message}`)
+		return new Float32Array(bytes)
+	} finally {
+		await session.destroy().catch(() => undefined)
+		for (const buffer of buffers) buffer.destroy()
 	}
-	if (error !== null) throw new Error(`${kase.name}: ${error.message}`)
-	return values
 }
 
 /**
@@ -1312,7 +1364,15 @@ export async function collectBrowserRoutingMatrixCases(
 	return Object.freeze(cases)
 }
 
-function createAbortingSource(
+/**
+ * Wraps `MemorySource` bytes so reads at or past `piece` trigger `stop.abort()`.
+ *
+ * @param sample - Source payload bytes
+ * @param piece - Byte offset threshold that aborts the signal
+ * @param stop - AbortController aborted when reaching `piece`
+ * @returns Bounded aborting byte source
+ */
+export function createAbortingSource(
 	sample: Uint8Array<ArrayBuffer>,
 	piece: number,
 	stop: AbortController,
@@ -1327,7 +1387,16 @@ function createAbortingSource(
 	}
 }
 
-async function runBrowserRoutingMatrixCell(
+/**
+ * Runs one `(device, cache)` cell of `tests/fixtures/matrices/browserRouting.md` and returns its case record.
+ *
+ * @param device - Simulated device condition label
+ * @param cache - Simulated cache condition label
+ * @param sample - Sample payload bytes for storage reads
+ * @param options - Optional planted-fault overrides
+ * @returns Recorded matrix case
+ */
+export async function runBrowserRoutingMatrixCell(
 	device: string,
 	cache: string,
 	sample: Uint8Array<ArrayBuffer>,
@@ -2329,24 +2398,4 @@ export async function readPageVisionPerformance(
 	} finally {
 		await encoder.destroy()
 	}
-}
-
-/**
- * Compiles a minimal compute pipeline that adds `params.x` from group 1, binding 0 into `data[0]`
- * at group 0, binding 0 for real-device bind-group and command-batch tests.
- *
- * @param device - The live WebGPU device to compile the pipeline on
- * @returns The compiled compute pipeline
- */
-export function createIncrementPipeline(device: GPUDevice): Promise<GPUComputePipeline> {
-	return createPassPipeline(
-		device,
-		[
-			'@group(0) @binding(0) var<storage, read_write> data: array<u32>;',
-			'@group(1) @binding(0) var<uniform> params: vec4<u32>;',
-			'@compute @workgroup_size(1)',
-			'fn main() { data[0] = data[0] + params.x; }',
-		].join('\n'),
-		'main',
-	)
 }

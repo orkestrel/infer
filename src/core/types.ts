@@ -6158,12 +6158,12 @@ export interface MaskThread {
 }
 
 /**
- * Carries an immutable grammar decoding state produced by `SchemaMask.reset` and
+ * Carries an immutable grammar decoding state produced by `SchemaMask.clear` and
  * `SchemaMask.advance`.
  *
  * @example
  * ```ts
- * const state = mask.reset()
+ * const state = mask.clear()
  * mask.accepts(state) // false
  * ```
  */
@@ -6200,7 +6200,7 @@ export interface SchemaMaskOptions {
  * @example
  * ```ts
  * const mask = createSchemaMask({ grammar: compileSchemaGrammar({ type: 'boolean' }), tokenizer })
- * const state = mask.reset()
+ * const state = mask.clear()
  * mask.mask(state, logits)
  * ```
  */
@@ -6214,10 +6214,10 @@ export interface SchemaMaskInterface {
 	 *
 	 * @example
 	 * ```ts
-	 * const state = mask.reset()
+	 * const state = mask.clear()
 	 * ```
 	 */
-	reset(): MaskState
+	clear(): MaskState
 	/**
 	 * Masks every disallowed token logit to `-Infinity` in place for the given grammar state.
 	 *
@@ -6752,6 +6752,220 @@ export interface VisionPassPlan {
 }
 
 /**
+ * Names the four graphics forward program families whose `@orkestrel/wgsl` programs differ by
+ * weight format: the `multiply`, the `transpose`, the `embed`, and the `expert` pass programs.
+ *
+ * @remarks
+ * Every other `PassProgram` member runs one program per entry whatever the format. A family's
+ * programs are keyed by `WeightFormat` first and by `PassEntryMap` entry second.
+ *
+ * @example
+ * ```ts
+ * const family: PassFamily = 'multiply'
+ * ```
+ */
+export type PassFamily = Extract<PassProgram, 'multiply' | 'transpose' | 'embed' | 'expert'>
+
+/**
+ * Maps each graphics forward pass program to the entry names its legacy WGSL module declared, one
+ * `@orkestrel/wgsl` program per entry.
+ *
+ * @remarks
+ * A `@orkestrel/wgsl` program holds exactly one entry point, so a module that declared several
+ * `@compute` entries becomes one program per entry, each entry named by the function it replaces.
+ * `multiply` and `transpose` split into `decode` below `PASS_GEMM_MIN` activation rows and `tile32`
+ * from there, and `multiply` adds the 64-wide `tile` from `PASS_GEMM_TILE` rows. `rotate` adds the
+ * `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
+ * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
+ * stages, `route` its `tally`, and `expert` its `gradient`. Every other member keeps the one entry
+ * `main`.
+ *
+ * @example
+ * ```ts
+ * const entry: PassEntryMap['select'] = 'topk2'
+ * ```
+ */
+export interface PassEntryMap {
+	/** Names the entry of the `embed` pass program. */
+	readonly embed: 'main'
+	/** Names the entry of the `normalize` pass program. */
+	readonly normalize: 'main'
+	/** Names the entries of the `multiply` pass program. */
+	readonly multiply: 'decode' | 'tile32' | 'tile'
+	/** Names the entry of the `sigmoid` pass program. */
+	readonly sigmoid: 'main'
+	/** Names the entries of the `rotate` pass program. */
+	readonly rotate: 'main' | 'inverse' | 'shift'
+	/** Names the entry of the `copy` pass program. */
+	readonly copy: 'main'
+	/** Names the entry of the `attend` pass program. */
+	readonly attend: 'main'
+	/** Names the entry of the `scale` pass program. */
+	readonly scale: 'main'
+	/** Names the entry of the `add` pass program. */
+	readonly add: 'main'
+	/** Names the entry of the `gate` pass program. */
+	readonly gate: 'main'
+	/** Names the entry of the `convolve` pass program. */
+	readonly convolve: 'main'
+	/** Names the entry of the `unit` pass program. */
+	readonly unit: 'main'
+	/** Names the entry of the `decay` pass program. */
+	readonly decay: 'main'
+	/** Names the entry of the `recur` pass program. */
+	readonly recur: 'main'
+	/** Names the entry of the `pool` pass program. */
+	readonly pool: 'main'
+	/** Names the entries of the `lora` pass program. */
+	readonly lora: 'project' | 'accumulate'
+	/** Names the entries of the `select` pass program. */
+	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2'
+	/** Names the entries of the `transpose` pass program. */
+	readonly transpose: 'decode' | 'tile32'
+	/** Names the entry of the `outer` pass program. */
+	readonly outer: 'main'
+	/** Names the entries of the `adamw` pass program. */
+	readonly adamw: 'norm' | 'reduce' | 'update'
+	/** Names the entries of the `route` pass program. */
+	readonly route: 'main' | 'tally'
+	/** Names the entries of the `expert` pass program. */
+	readonly expert: 'main' | 'gradient'
+	/** Names the entry of the `mixture` pass program. */
+	readonly mixture: 'main'
+	/** Names the entry of the `factor` pass program. */
+	readonly factor: 'main'
+}
+
+/**
+ * Names one entry of any graphics forward pass program, a value of `PassEntryMap`.
+ *
+ * @example
+ * ```ts
+ * const entry: PassEntry = 'tile32'
+ * ```
+ */
+export type PassEntry = PassEntryMap[PassProgram]
+
+/**
+ * Names which `@orkestrel/wgsl` program a planned graphics forward pass runs: its pass program, its
+ * entry, and the weight format it decodes where its family decodes one.
+ *
+ * @remarks
+ * `resolvePassProgram` returns it from a `PassDispatch` at plan time for dispatch lookup.
+ * `format` is present exactly when `program` is a `PassFamily` member, and `entry` is a member of
+ * `PassEntryMap[program]`. The selection holds no extension flag: a session's `extensions` and
+ * each fragment's `variant` pick the `subgroups` and `f16` bodies, and an `F32` family program
+ * links its own variant-free tile fragment.
+ *
+ * @example
+ * ```ts
+ * const selection: PassSelection<'multiply'> = { program: 'multiply', entry: 'tile32', format: 'Q8_0' }
+ * ```
+ */
+export type PassSelection<P extends PassProgram = PassProgram> = {
+	[K in P]: K extends PassFamily
+		? {
+				/** Names the pass program the selection runs. */
+				readonly program: K
+				/** Names the entry of `program` the selection runs. */
+				readonly entry: PassEntryMap[K]
+				/** Names the weight format the program decodes. */
+				readonly format: WeightFormat
+			}
+		: {
+				/** Names the pass program the selection runs. */
+				readonly program: K
+				/** Names the entry of `program` the selection runs. */
+				readonly entry: PassEntryMap[K]
+			}
+}[P]
+
+/**
+ * Maps each backward and loss WGSL module `GraphicsBackward` and the graphics forward's `score`
+ * dispatch to the entry names it declares, one `@orkestrel/wgsl` program per entry.
+ *
+ * @remarks
+ * `lossStrip` serves both `GraphicsBackward` and the forward's `score`, which runs its `stats` and
+ * `finalize` entries. `lossCache` adds the readout cache to `stats`. `deltaRecurBwd` holds the
+ * `wy*` gated delta rule entries and `reduceGrouped`. Every entry is a 64-invocation workgroup.
+ *
+ * @example
+ * ```ts
+ * const entry: BackwardEntryMap['normBwd'] = 'dgain'
+ * ```
+ */
+export interface BackwardEntryMap {
+	/** Names the entries of the strip-mined cross-entropy loss program. */
+	readonly lossStrip: 'stats' | 'grad' | 'finalize'
+	/** Names the entries of the loss program that also writes the readout cache. */
+	readonly lossCache: 'stats' | 'grad'
+	/** Names the entries of the normalization backward program. */
+	readonly normBwd: 'dx' | 'dgain'
+	/** Names the entry of the gated feed-forward activation backward program. */
+	readonly swigluBwd: 'main'
+	/** Names the entry of the attention output gate backward program. */
+	readonly gateBwd: 'main'
+	/** Names the entries of the attention backward program. */
+	readonly attendBwd: 'fwdStats' | 'prepDelta' | 'bwdQ' | 'bwdKV'
+	/** Names the entry of the unit normalization backward program. */
+	readonly unitBwd: 'main'
+	/** Names the entries of the causal convolution backward program. */
+	readonly convolveBwd: 'fwd' | 'bwd'
+	/** Names the entries of the gated delta rule backward program. */
+	readonly deltaRecurBwd:
+		| 'wyLam'
+		| 'wyGram'
+		| 'wySolve'
+		| 'wyProjB'
+		| 'wySolveR'
+		| 'wyFwdOut'
+		| 'wyFwdState'
+		| 'wyBwdDSK'
+		| 'wyBwdDB'
+		| 'wyBwdPairs'
+		| 'wyBwdQK'
+		| 'wyBwdBetaLam'
+		| 'wyBwdLogSuffix'
+		| 'wyBwdStateUpdate'
+		| 'reduceGrouped'
+	/** Names the entries of the gated delta rule decay backward program. */
+	readonly deltaDecayBwd: 'logDecayFwd' | 'main'
+	/** Names the entry of the embedding scatter-add program. */
+	readonly scatterEmb: 'main'
+	/** Names the entry of the scaled row copy program. */
+	readonly scaleCopy: 'main'
+	/** Names the entries of the mixture-of-experts backward program. */
+	readonly mixtureBwd: 'combine' | 'router' | 'gather' | 'outer'
+}
+
+/**
+ * Names one backward or loss WGSL module, a key of `BackwardEntryMap`.
+ *
+ * @example
+ * ```ts
+ * const program: BackwardPassProgram = 'lossStrip'
+ * ```
+ */
+export type BackwardPassProgram = keyof BackwardEntryMap
+
+/**
+ * Names which `@orkestrel/wgsl` program a backward or loss dispatch runs: its module and its entry.
+ *
+ * @example
+ * ```ts
+ * const selection: BackwardSelection<'lossStrip'> = { program: 'lossStrip', entry: 'finalize' }
+ * ```
+ */
+export type BackwardSelection<P extends BackwardPassProgram = BackwardPassProgram> = {
+	[K in P]: {
+		/** Names the backward or loss module the selection runs. */
+		readonly program: K
+		/** Names the entry of `program` the selection runs. */
+		readonly entry: BackwardEntryMap[K]
+	}
+}[P]
+
+/**
  * Holds reusable double-precision and single-head scratch buffers for Difference-Form Compact WY
  * gated delta rule forward (`forwardDeltaWY`) and backward (`backwardDeltaWY`) passes.
  *
@@ -7261,167 +7475,4 @@ export interface GraphicsDeviceOptions {
 	readonly limits?: Partial<DeviceLimits>
 	/** Holds optional shader feature toggles (`subgroups`, `f16`). */
 	readonly features?: Partial<ShaderFeatures>
-}
-
-/**
- * Selects which cached `GPUBindGroup` map `PassBindCache.clear` invalidates.
- *
- * @example
- * ```ts
- * const target: PassBindTarget = 'storage'
- * ```
- */
-export type PassBindTarget = 'storage' | 'uniform'
-
-/**
- * Configures `PassBindCache` with an optional maximum uniform bind-group entry cap.
- *
- * @example
- * ```ts
- * const options: PassBindCacheOptions = { limit: 32_768 }
- * ```
- */
-export interface PassBindCacheOptions {
-	/** Holds the optional maximum uniform bind-group entry count before clearing. */
-	readonly limit?: number
-}
-
-/**
- * Describes the group-0 storage bindings, buffer resolver, and storage invalidation epoch for
- * `PassBindCache.encode`.
- *
- * @example
- * ```ts
- * const storage: PassBindStorage = { bindings, resolve: () => buffer, epoch: 0 }
- * ```
- */
-export interface PassBindStorage {
-	/** Holds the ordered group-0 storage buffer bindings. */
-	readonly bindings: readonly PassBinding[]
-	/** Resolves a logical pass buffer index to its live `GPUBuffer`. */
-	readonly resolve: (index: number) => GPUBuffer
-	/** Holds the storage-buffer generation incremented whenever dynamic storage buffers rotate. */
-	readonly epoch: number
-}
-
-/**
- * Describes the group-1 uniform buffer slice and uniform invalidation epoch for
- * `PassBindCache.encode`.
- *
- * @example
- * ```ts
- * const uniform: PassBindUniform = { buffer, offset: 0, size: 256, epoch: 0 }
- * ```
- */
-export interface PassBindUniform {
-	/** Holds the group-1 uniform buffer backing this dispatch. */
-	readonly buffer: GPUBuffer
-	/** Holds the byte offset into `buffer`. */
-	readonly offset: number
-	/** Holds the byte length of the uniform slice. */
-	readonly size: number
-	/** Holds the uniform-buffer generation incremented whenever the uniform buffer rotates. */
-	readonly epoch: number
-}
-
-/**
- * Carries one compute pass dispatch for `PassBindCache.encode`: its compiled pipeline, cache key,
- * storage bindings, uniform slice, and workgroup counts.
- *
- * @example
- * ```ts
- * const input: PassBindInput = { pipeline, key: 'example', storage, uniform, groups: [1, 1, 1] }
- * ```
- */
-export interface PassBindInput {
-	/** Holds the compiled WebGPU compute pipeline to bind. */
-	readonly pipeline: GPUComputePipeline
-	/** Holds the unique cache key identifying `pipeline`. */
-	readonly key: string
-	/** Holds group-0 storage bindings, buffer resolver, and storage invalidation epoch. */
-	readonly storage: PassBindStorage
-	/** Holds the group-1 uniform buffer slice and uniform invalidation epoch. */
-	readonly uniform: PassBindUniform
-	/** Holds the `[x, y, z]` compute workgroup counts. */
-	readonly groups: readonly [number, number, number]
-}
-
-/**
- * Caches WebGPU group-0 storage and group-1 uniform `GPUBindGroup` instances keyed by pipeline,
- * invalidation epoch, and byte slices for compute pass encoding.
- *
- * @example
- * ```ts
- * const cache: PassBindCacheInterface = createPassBindCache({ limit: 32_768 })
- * cache.clear('storage')
- * ```
- */
-export interface PassBindCacheInterface {
-	/**
-	 * Encodes one compute dispatch into an open pass using cached group-0 storage and group-1
-	 * uniform bind groups.
-	 *
-	 * @param device - The live WebGPU device used to create uncached bind groups
-	 * @param pass - The open compute pass encoder to dispatch into
-	 * @param input - Pipeline, cache key, storage bindings, uniform slice, and workgroup counts
-	 */
-	encode(device: GPUDevice, pass: GPUComputePassEncoder, input: PassBindInput): void
-	/**
-	 * Clears cached storage bind groups, uniform bind groups, or both when `target` is omitted.
-	 *
-	 * @param target - Optional bind-group table to invalidate; clears both when omitted
-	 */
-	clear(target?: PassBindTarget): void
-}
-
-/**
- * Configures `BackwardPassBatch` with the GPU uniform slab and host staging array for one
- * `GraphicsBackward` call.
- *
- * @example
- * ```ts
- * const options: BackwardPassBatchOptions = { slab: uniformSlab, host: new Uint32Array(64) }
- * ```
- */
-export interface BackwardPassBatchOptions {
-	/** Holds the GPU uniform buffer backing staged 256-byte uniform slots. */
-	readonly slab: GPUBuffer
-	/** Holds the host-side `Uint32Array` staging buffer uploaded to `slab` on flush. */
-	readonly host: Uint32Array
-}
-
-/**
- * Holds per-call WebGPU command-encoding state for one `GraphicsBackward` `accumulate` or `step`
- * invocation so in-progress encoders, coalesced compute passes, uniform slab cursors, and
- * cooperative frame slice timers stay scoped to the active call.
- *
- * @example
- * ```ts
- * const batch: BackwardPassBatchInterface = createBackwardPassBatch(device, { slab, host })
- * batch.flush()
- * ```
- */
-export interface BackwardPassBatchInterface {
-	/** Ends the active coalesced compute pass before non-compute encoder commands or submission. */
-	end(): void
-	/** Opens or returns the active command encoder with no open compute pass, flushing if the uniform slab is full. */
-	prepare(): GPUCommandEncoder
-	/** Opens or returns the active coalesced compute pass, flushing first if the uniform slab is full. */
-	open(): GPUComputePassEncoder
-	/**
-	 * Stages uniform parameters into the next 256-byte slot and returns its dynamic byte offset.
-	 *
-	 * @param parameters - Unsigned 32-bit uniform words for one compute dispatch
-	 * @returns The byte offset of the staged uniform slot in the uniform slab
-	 */
-	stage(parameters: readonly number[]): number
-	/** Uploads staged uniforms and submits the active command encoder batch. */
-	flush(): void
-	/**
-	 * Yields cooperatively when the current main-thread slice exceeds `FRAME_SLICE_MS` and checks
-	 * `signal` for cancellation.
-	 *
-	 * @param signal - Cancels the pass; rejects with `ABORT` when aborted
-	 */
-	pause(signal?: AbortSignal): Promise<void>
 }

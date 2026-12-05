@@ -1,21 +1,18 @@
+import { createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
-import { createRecorder, requireValue } from '@orkestrel/test'
+import { requireValue } from '@orkestrel/test'
 import {
 	BACKWARD_LIMITS,
-	BACKWARD_PASS_SOURCES,
+	BACKWARD_PROGRAMS,
 	buildAdamWPasses,
-	buildPassUniforms,
-	createBackwardPassBatch,
+	buildPassBuffers,
+	buildPassValues,
 	createGraphicsBackward,
 	createKernelBackward,
-	createPassBindCache,
 	createPassBuffer,
-	createPassPipeline,
 	DELTA_WY_CHUNK,
-	encodePass,
+	FORWARD_PROGRAMS,
 	GraphicsBackward,
-	PASS_SOURCES,
-	PASS_USAGE,
 	readDeviceLimits,
 	readFloatBits,
 	readShaderFeatures,
@@ -36,9 +33,7 @@ import {
 import {
 	compareBackwardGradients,
 	compareVectors,
-	createIncrementPipeline,
 	openPassDevice,
-	recordDevice,
 	runBackwardParity,
 	snapshotsMatchBits,
 	verifyGpuFiniteDiff,
@@ -590,11 +585,11 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const total = 16
 		const params = Float32Array.from({ length: total }, (_, i) => (i - 8) * 0.1)
 		const grads = Float32Array.from({ length: total }, () => 2.5)
-		const firsts = new Float32Array(total)
-		const seconds = new Float32Array(total)
+		const firsts = Float32Array.from({ length: total }, () => -0.25)
+		const seconds = Float32Array.from({ length: total }, () => 0.1)
 		const scalars = new Float32Array(260)
 		const update: OptimizerStep = {
-			step: 1,
+			step: 2,
 			rate: 1e-2,
 			decay: 1e-2,
 			first: 0.9,
@@ -606,23 +601,37 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const refM = firsts.slice()
 		const refV = seconds.slice()
 		const norm = Math.sqrt(total * 2.5 * 2.5)
-		stepAdamW(ref, grads, refM, refV, update, 1, update.clip / (norm + 1e-12), 1)
+		stepAdamW(ref, grads, refM, refV, update, 1, update.clip / (norm + 1e-12), 2)
 
-		// Corrupt AdamW WGSL by dropping clip scaling (`scalars[3u]` -> `1.0`)
-		const brokenSource = PASS_SOURCES.adamw.replace(
+		// Corrupt AdamW WGSL by dropping clip scaling and first-moment bias correction
+		const goodSource = FORWARD_PROGRAMS.adamw.update.entry.source
+		const brokenClipSource = goodSource.replace(
 			'bitcast<f32>(shape.gradScale) * scalars[3u]',
 			'bitcast<f32>(shape.gradScale)',
 		)
+		const brokenBiasSource = goodSource.replace('m / bitcast<f32>(shape.corr1)', 'm')
+		expect(brokenClipSource).not.toBe(goodSource)
+		expect(brokenBiasSource).not.toBe(goodSource)
+
+		const brokenClip = createWGSLProgram({
+			name: 'adamw.update.noclip',
+			entry: { ...FORWARD_PROGRAMS.adamw.update.entry, source: brokenClipSource },
+			slots: FORWARD_PROGRAMS.adamw.update.slots,
+			uniform: FORWARD_PROGRAMS.adamw.update.uniform,
+			uses: FORWARD_PROGRAMS.adamw.update.fragments,
+		})
+		const brokenBias = createWGSLProgram({
+			name: 'adamw.update.nobias',
+			entry: { ...FORWARD_PROGRAMS.adamw.update.entry, source: brokenBiasSource },
+			slots: FORWARD_PROGRAMS.adamw.update.slots,
+			uniform: FORWARD_PROGRAMS.adamw.update.uniform,
+			uses: FORWARD_PROGRAMS.adamw.update.fragments,
+		})
 		const bParams = createPassBuffer(device, params.byteLength)
 		const bGrads = createPassBuffer(device, grads.byteLength)
 		const bFirst = createPassBuffer(device, firsts.byteLength)
 		const bSecond = createPassBuffer(device, seconds.byteLength)
 		const bScalars = createPassBuffer(device, scalars.byteLength)
-		device.queue.writeBuffer(bParams, 0, params)
-		device.queue.writeBuffer(bGrads, 0, grads)
-		device.queue.writeBuffer(bFirst, 0, firsts)
-		device.queue.writeBuffer(bSecond, 0, seconds)
-		device.queue.writeBuffer(bScalars, 0, scalars)
 		const passes = buildAdamWPasses(
 			readDeviceLimits(device.limits),
 			[
@@ -632,59 +641,54 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				{ buffer: 3, offset: 0, size: bSecond.size },
 				{ buffer: 4, offset: 0, size: bScalars.size },
 			],
-			{ total, update, gradScale: 1, slices: [{ offset: 0, length: total, localStep: 1 }] },
+			{ total, update, gradScale: 1, slices: [{ offset: 0, length: total, localStep: 2 }] },
 		)
-		const [uVals, uStride] = buildPassUniforms(
-			passes,
-			device.limits.minUniformBufferOffsetAlignment,
-		)
-		const uBuf = device.createBuffer({
-			size: uVals.byteLength,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		device.queue.writeBuffer(uBuf, 0, uVals)
-		const stage = device.createBuffer({
-			size: params.byteLength,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		onTestFinished(() => {
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		onTestFinished(async () => {
+			await session.destroy()
 			bParams.destroy()
 			bGrads.destroy()
 			bFirst.destroy()
 			bSecond.destroy()
 			bScalars.destroy()
-			uBuf.destroy()
-			stage.destroy()
 		})
-		const pNorm = await createPassPipeline(device, brokenSource, 'norm')
-		const pRed = await createPassPipeline(device, brokenSource, 'reduce')
-		const pUpd = await createPassPipeline(device, brokenSource, 'update')
+		const [sNorm, sRed, sGood, sNoClip, sNoBias] = await Promise.all([
+			session.prepare(FORWARD_PROGRAMS.adamw.norm),
+			session.prepare(FORWARD_PROGRAMS.adamw.reduce),
+			session.prepare(FORWARD_PROGRAMS.adamw.update),
+			session.prepare(brokenClip),
+			session.prepare(brokenBias),
+		])
 		const bufs = [bParams, bGrads, bFirst, bSecond, bScalars]
-		const enc = device.createCommandEncoder()
-		const cp = enc.beginComputePass()
-		encodePass(device, cp, bufs, requireValue(passes[0], 'p0'), pNorm, {
-			buffer: uBuf,
-			offset: 0,
-			size: uStride,
-		})
-		encodePass(device, cp, bufs, requireValue(passes[1], 'p1'), pRed, {
-			buffer: uBuf,
-			offset: uStride,
-			size: uStride,
-		})
-		encodePass(device, cp, bufs, requireValue(passes[2], 'p2'), pUpd, {
-			buffer: uBuf,
-			offset: 2 * uStride,
-			size: uStride,
-		})
-		cp.end()
-		enc.copyBufferToBuffer(bParams, 0, stage, 0, params.byteLength)
-		device.queue.submit([enc.finish()])
-		await stage.mapAsync(PASS_USAGE.map)
-		const brokenOut = new Float32Array(stage.getMappedRange(0, params.byteLength).slice(0))
-		stage.unmap()
-		// Unclipped step diverges detectably from clipped AdamW reference!
-		expect(compareVectors(brokenOut, ref).maxDiff).toBeGreaterThan(1e-6)
+		const outputs: Float32Array[] = []
+		for (const statement of [sGood, sNoClip, sNoBias]) {
+			device.queue.writeBuffer(bParams, 0, params)
+			device.queue.writeBuffer(bGrads, 0, grads)
+			device.queue.writeBuffer(bFirst, 0, firsts)
+			device.queue.writeBuffer(bSecond, 0, seconds)
+			device.queue.writeBuffer(bScalars, 0, scalars)
+			const batch = session.batch()
+			for (const [programStatement, pass] of [
+				[sNorm, requireValue(passes[0], 'p0')],
+				[sRed, requireValue(passes[1], 'p1')],
+				[statement, requireValue(passes[2], 'p2')],
+			] as const) {
+				batch.encode(
+					programStatement.bind(buildPassBuffers(programStatement.program, pass.bindings, bufs)),
+					buildPassValues(programStatement.program.uniform.struct, pass.parameters),
+					pass.groups,
+				)
+			}
+			const outBytes = batch.read(bParams, 0, params.byteLength)
+			await batch.execute()
+			outputs.push(new Float32Array(await outBytes))
+		}
+		const goodOut = requireValue(outputs[0], 'goodOut')
+		const noClipOut = requireValue(outputs[1], 'noClipOut')
+		const noBiasOut = requireValue(outputs[2], 'noBiasOut')
+		expect(compareVectors(goodOut, ref).maxDiff).toBeLessThan(1e-6)
+		expect(compareVectors(noClipOut, ref).maxDiff).toBeGreaterThan(1e-4)
+		expect(compareVectors(noBiasOut, ref).maxDiff).toBeGreaterThan(1e-4)
 	})
 
 	it('matches KernelBackward across multi-tile collaborative attention backward at L=64 and head=64', async () => {
@@ -799,25 +803,24 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const stripAccumBuf = createPassBuffer(device, accumFloats * 4)
 		const cacheAccumBuf = createPassBuffer(device, accumFloats * 4)
 		const cacheBuf = createPassBuffer(device, rows * vocabPairs * 4)
-		const stage = device.createBuffer({
-			size: Math.max(stateFloats * 4, 16),
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		onTestFinished(() => {
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		onTestFinished(async () => {
+			await session.destroy()
 			stripBuf.destroy()
 			cacheStateBuf.destroy()
 			tokenBuf.destroy()
 			stripAccumBuf.destroy()
 			cacheAccumBuf.destroy()
 			cacheBuf.destroy()
-			stage.destroy()
 		})
 		device.queue.writeBuffer(tokenBuf, 0, targets)
-		const pStripStats = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossStrip, 'stats')
-		const pStripFin = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossStrip, 'finalize')
-		const pStripGrad = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossStrip, 'grad')
-		const pCacheStats = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossCache, 'stats')
-		const pCacheGrad = await createPassPipeline(device, BACKWARD_PASS_SOURCES.lossCache, 'grad')
+		const [sStripStats, sStripFin, sStripGrad, sCacheStats, sCacheGrad] = await Promise.all([
+			session.prepare(BACKWARD_PROGRAMS.lossStrip.stats),
+			session.prepare(BACKWARD_PROGRAMS.lossStrip.finalize),
+			session.prepare(BACKWARD_PROGRAMS.lossStrip.grad),
+			session.prepare(BACKWARD_PROGRAMS.lossCache.stats),
+			session.prepare(BACKWARD_PROGRAMS.lossCache.grad),
+		])
 
 		const stripGrads: Float32Array[] = []
 		const cacheGrads: Float32Array[] = []
@@ -836,66 +839,51 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			}
 			device.queue.writeBuffer(stripBuf, 0, stripData)
 			device.queue.writeBuffer(cacheStateBuf, 0, stripData)
-			const stripPass = {
-				program: 'add' as const,
-				bindings: [
-					{ buffer: 0, offset: 0, size: stripBuf.size },
-					{ buffer: 1, offset: 0, size: tokenBuf.size },
-					{ buffer: 2, offset: 0, size: stripAccumBuf.size },
-				],
-				groups: [rows, 1, 1] as const,
-				parameters: [
-					0,
-					0,
-					statsOffset,
-					logprobsOffset,
-					0,
-					rows,
-					stripWidth,
-					s * stripWidth,
-					s === 0 ? 1 : 0,
-					readFloatBits(gradScale),
-				],
-			}
-			const cachePass = {
-				program: 'add' as const,
-				bindings: [
-					{ buffer: 0, offset: 0, size: cacheStateBuf.size },
-					{ buffer: 1, offset: 0, size: tokenBuf.size },
-					{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
-					{ buffer: 3, offset: 0, size: cacheBuf.size },
-				],
-				groups: [rows, 1, 1] as const,
-				parameters: [...stripPass.parameters, vocabPairs, peaksOffset, numStrips, s],
-			}
-			const [uVals, uStride] = buildPassUniforms(
-				[stripPass, cachePass],
-				device.limits.minUniformBufferOffsetAlignment,
+			const stripBindings = [
+				{ buffer: 0, offset: 0, size: stripBuf.size },
+				{ buffer: 1, offset: 0, size: tokenBuf.size },
+				{ buffer: 2, offset: 0, size: stripAccumBuf.size },
+			] as const
+			const stripParams = [
+				0,
+				0,
+				statsOffset,
+				logprobsOffset,
+				0,
+				rows,
+				stripWidth,
+				s * stripWidth,
+				s === 0 ? 1 : 0,
+				readFloatBits(gradScale),
+			]
+			const cacheBindings = [
+				{ buffer: 0, offset: 0, size: cacheStateBuf.size },
+				{ buffer: 1, offset: 0, size: tokenBuf.size },
+				{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
+				{ buffer: 3, offset: 0, size: cacheBuf.size },
+			] as const
+			const cacheParams = [...stripParams, vocabPairs, peaksOffset, numStrips, s]
+			const batch = session.batch()
+			batch.encode(
+				sStripStats.bind(
+					buildPassBuffers(sStripStats.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
+				),
+				buildPassValues(sStripStats.program.uniform.struct, stripParams),
+				[rows, 1, 1],
 			)
-			const uBuf = device.createBuffer({
-				size: uVals.byteLength,
-				usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-			})
-			device.queue.writeBuffer(uBuf, 0, uVals)
-			const enc = device.createCommandEncoder()
-			const cp = enc.beginComputePass()
-			encodePass(device, cp, [stripBuf, tokenBuf, stripAccumBuf], stripPass, pStripStats, {
-				buffer: uBuf,
-				offset: 0,
-				size: uStride,
-			})
-			encodePass(
-				device,
-				cp,
-				[cacheStateBuf, tokenBuf, cacheAccumBuf, cacheBuf],
-				cachePass,
-				pCacheStats,
-				{ buffer: uBuf, offset: uStride, size: uStride },
+			batch.encode(
+				sCacheStats.bind(
+					buildPassBuffers(sCacheStats.program, cacheBindings, [
+						cacheStateBuf,
+						tokenBuf,
+						cacheAccumBuf,
+						cacheBuf,
+					]),
+				),
+				buildPassValues(sCacheStats.program.uniform.struct, cacheParams),
+				[rows, 1, 1],
 			)
-			cp.end()
-			device.queue.submit([enc.finish()])
-			await device.queue.onSubmittedWorkDone()
-			uBuf.destroy()
+			await batch.execute()
 		}
 
 		// Pass 2: finalize + compute dZ on both strips (lossCache skips reloading logits!)
@@ -914,6 +902,17 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				0,
 				Float32Array.from({ length: stateFloats }, () => -999),
 			)
+			const stripBindings = [
+				{ buffer: 0, offset: 0, size: stripBuf.size },
+				{ buffer: 1, offset: 0, size: tokenBuf.size },
+				{ buffer: 2, offset: 0, size: stripAccumBuf.size },
+			] as const
+			const cacheBindings = [
+				{ buffer: 0, offset: 0, size: cacheStateBuf.size },
+				{ buffer: 1, offset: 0, size: tokenBuf.size },
+				{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
+				{ buffer: 3, offset: 0, size: cacheBuf.size },
+			] as const
 			const finParams = [
 				0,
 				0,
@@ -926,92 +925,62 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				0,
 				readFloatBits(gradScale),
 			]
-			const stripGradPass = {
-				program: 'add' as const,
-				bindings: [
-					{ buffer: 0, offset: 0, size: stripBuf.size },
-					{ buffer: 1, offset: 0, size: tokenBuf.size },
-					{ buffer: 2, offset: 0, size: stripAccumBuf.size },
-				],
-				groups: [Math.ceil((rows * stripWidth) / 64), 1, 1] as const,
-				parameters: [
-					0,
-					0,
-					statsOffset,
-					logprobsOffset,
-					0,
-					rows,
-					stripWidth,
-					s * stripWidth,
-					0,
-					readFloatBits(gradScale),
-				],
-			}
-			const cacheGradPass = {
-				program: 'add' as const,
-				bindings: [
-					{ buffer: 0, offset: 0, size: cacheStateBuf.size },
-					{ buffer: 1, offset: 0, size: tokenBuf.size },
-					{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
-					{ buffer: 3, offset: 0, size: cacheBuf.size },
-				],
-				groups: [Math.ceil((rows * (stripWidth / 2)) / 64), 1, 1] as const,
-				parameters: [...stripGradPass.parameters, vocabPairs, peaksOffset, numStrips, s],
-			}
-			const finPass = {
-				program: 'add' as const,
-				bindings: stripGradPass.bindings,
-				groups: [1, 1, 1] as const,
-				parameters: finParams,
-			}
-			const [uVals, uStride] = buildPassUniforms(
-				[finPass, stripGradPass, cacheGradPass],
-				device.limits.minUniformBufferOffsetAlignment,
+			const stripGradParams = [
+				0,
+				0,
+				statsOffset,
+				logprobsOffset,
+				0,
+				rows,
+				stripWidth,
+				s * stripWidth,
+				0,
+				readFloatBits(gradScale),
+			]
+			const cacheGradParams = [...stripGradParams, vocabPairs, peaksOffset, numStrips, s]
+			const batch = session.batch()
+			batch.encode(
+				sStripFin.bind(
+					buildPassBuffers(sStripFin.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
+				),
+				buildPassValues(sStripFin.program.uniform.struct, finParams),
+				[1, 1, 1],
 			)
-			const uBuf = device.createBuffer({
-				size: uVals.byteLength,
-				usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-			})
-			device.queue.writeBuffer(uBuf, 0, uVals)
-			const enc = device.createCommandEncoder()
-			const cp = enc.beginComputePass()
-			encodePass(device, cp, [stripBuf, tokenBuf, stripAccumBuf], finPass, pStripFin, {
-				buffer: uBuf,
-				offset: 0,
-				size: uStride,
-			})
-			encodePass(device, cp, [cacheStateBuf, tokenBuf, cacheAccumBuf], finPass, pStripFin, {
-				buffer: uBuf,
-				offset: 0,
-				size: uStride,
-			})
-			encodePass(device, cp, [stripBuf, tokenBuf, stripAccumBuf], stripGradPass, pStripGrad, {
-				buffer: uBuf,
-				offset: uStride,
-				size: uStride,
-			})
-			encodePass(
-				device,
-				cp,
-				[cacheStateBuf, tokenBuf, cacheAccumBuf, cacheBuf],
-				cacheGradPass,
-				pCacheGrad,
-				{ buffer: uBuf, offset: 2 * uStride, size: uStride },
+			batch.encode(
+				sStripFin.bind(
+					buildPassBuffers(sStripFin.program, stripBindings, [
+						cacheStateBuf,
+						tokenBuf,
+						cacheAccumBuf,
+					]),
+				),
+				buildPassValues(sStripFin.program.uniform.struct, finParams),
+				[1, 1, 1],
 			)
-			cp.end()
-			enc.copyBufferToBuffer(stripBuf, 0, stage, 0, stateFloats * 4)
-			device.queue.submit([enc.finish()])
-			await stage.mapAsync(PASS_USAGE.map)
-			stripGrads.push(new Float32Array(stage.getMappedRange(0, stateFloats * 4).slice(0)))
-			stage.unmap()
-
-			const enc2 = device.createCommandEncoder()
-			enc2.copyBufferToBuffer(cacheStateBuf, 0, stage, 0, stateFloats * 4)
-			device.queue.submit([enc2.finish()])
-			await stage.mapAsync(PASS_USAGE.map)
-			cacheGrads.push(new Float32Array(stage.getMappedRange(0, stateFloats * 4).slice(0)))
-			stage.unmap()
-			uBuf.destroy()
+			batch.encode(
+				sStripGrad.bind(
+					buildPassBuffers(sStripGrad.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
+				),
+				buildPassValues(sStripGrad.program.uniform.struct, stripGradParams),
+				[Math.ceil((rows * stripWidth) / 64), 1, 1],
+			)
+			batch.encode(
+				sCacheGrad.bind(
+					buildPassBuffers(sCacheGrad.program, cacheBindings, [
+						cacheStateBuf,
+						tokenBuf,
+						cacheAccumBuf,
+						cacheBuf,
+					]),
+				),
+				buildPassValues(sCacheGrad.program.uniform.struct, cacheGradParams),
+				[Math.ceil((rows * (stripWidth / 2)) / 64), 1, 1],
+			)
+			const stripBytes = batch.read(stripBuf, 0, stateFloats * 4)
+			const cacheBytes = batch.read(cacheStateBuf, 0, stateFloats * 4)
+			await batch.execute()
+			stripGrads.push(new Float32Array(await stripBytes))
+			cacheGrads.push(new Float32Array(await cacheBytes))
 		}
 
 		for (let s = 0; s < numStrips; s += 1) {
@@ -1281,208 +1250,5 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		await ownedBackward.destroy()
 		expect((await ownedLoss).reason).toBe('destroyed')
-	})
-
-	it('caches, invalidates by epoch, and evicts uniform bind groups at limit in PassBindCache', async () => {
-		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-
-		const pipeline = await createIncrementPipeline(device)
-		const storage = createPassBuffer(device, 16)
-		const uniform = device.createBuffer({
-			size: BACKWARD_LIMITS.uniformStride * 3,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		const readback = device.createBuffer({
-			size: 16,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		onTestFinished(() => {
-			storage.destroy()
-			uniform.destroy()
-			readback.destroy()
-		})
-		const uniformWords = new Uint32Array(BACKWARD_LIMITS.uniformWords * 3)
-		uniformWords[0] = 1
-		uniformWords[BACKWARD_LIMITS.uniformWords] = 10
-		uniformWords[BACKWARD_LIMITS.uniformWords * 2] = 100
-		device.queue.writeBuffer(uniform, 0, uniformWords)
-
-		const created = createRecorder<readonly [descriptor: GPUBindGroupDescriptor]>()
-		const createBindGroup = device.createBindGroup.bind(device)
-		Object.defineProperty(device, 'createBindGroup', {
-			configurable: true,
-			value: (descriptor: GPUBindGroupDescriptor) => {
-				created.handler(descriptor)
-				return createBindGroup(descriptor)
-			},
-		})
-
-		const cache = createPassBindCache({ limit: 2 })
-		const bindings = [{ buffer: 0, offset: 0, size: 16 }] as const
-		const encoder = device.createCommandEncoder()
-		const pass = encoder.beginComputePass()
-
-		// 1. Cold encode creates both storage and uniform bind groups (+2 bind groups; sum +1 = 1).
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 0 },
-			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 0 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(2)
-
-		// 2. Identical encode reuses both cached bind groups (+0 bind groups; sum +1 = 2).
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 0 },
-			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 0 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(2)
-
-		// 3. Storage epoch bump invalidates storage bind group only (+1 bind group; sum +1 = 3).
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 1 },
-			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 0 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(3)
-
-		// 4. Uniform epoch bump invalidates uniform bind group only; fills limit=2 (+1 bind group; sum +1 = 4).
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 1 },
-			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 1 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(4)
-
-		// 5. Third distinct uniform entry triggers eviction at limit=2 before inserting offset 256 (+1 bind group; sum +10 = 14).
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 1 },
-			uniform: { buffer: uniform, offset: BACKWARD_LIMITS.uniformStride, size: 16, epoch: 1 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(5)
-
-		// 6. Previously cached offset 0 / epoch 1 was evicted, so it must be recreated (+1 bind group; sum +1 = 15).
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 1 },
-			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 1 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(6)
-
-		// 7. clear('storage') drops only group-0 storage bind groups (+1 bind group; sum +1 = 16).
-		cache.clear('storage')
-		cache.encode(device, pass, {
-			pipeline,
-			key: 'add',
-			storage: { bindings, resolve: () => storage, epoch: 1 },
-			uniform: { buffer: uniform, offset: 0, size: 16, epoch: 1 },
-			groups: [1, 1, 1],
-		})
-		expect(created.calls.length).toBe(7)
-
-		pass.end()
-		encoder.copyBufferToBuffer(storage, 0, readback, 0, 16)
-		device.queue.submit([encoder.finish()])
-		await device.queue.onSubmittedWorkDone()
-		await readback.mapAsync(PASS_USAGE.map)
-		const sum = new Uint32Array(readback.getMappedRange(0, 16).slice(0))[0]
-		readback.unmap()
-		expect(sum).toBe(16)
-		expect(await device.popErrorScope()).toBeNull()
-		expect(await device.popErrorScope()).toBeNull()
-	})
-
-	it('coalesces passes, submits uniforms on flush, and auto-flushes at uniformCapacity in BackwardPassBatch', async () => {
-		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-
-		const pipeline = await createIncrementPipeline(device)
-		const slab = device.createBuffer({
-			size: BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformStride,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		const storage = createPassBuffer(device, 16)
-		const readback = device.createBuffer({
-			size: 16,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
-		})
-		onTestFinished(() => {
-			slab.destroy()
-			storage.destroy()
-			readback.destroy()
-		})
-
-		const recorded = recordDevice(device)
-		const host = new Uint32Array(BACKWARD_LIMITS.uniformCapacity * BACKWARD_LIMITS.uniformWords)
-		const batch = createBackwardPassBatch(device, { slab, host })
-		const cache = createPassBindCache()
-
-		// Open encoder + coalesced pass, stage a dispatch, copy to readback, and flush once.
-		const encoder = batch.prepare()
-		expect(recorded.submits.calls.length).toBe(0)
-		const firstPass = batch.open()
-		expect(batch.open()).toBe(firstPass)
-		const offset = batch.stage([7, 0, 0, 0])
-		expect(offset).toBe(0)
-		cache.encode(device, firstPass, {
-			pipeline,
-			key: 'batch-add',
-			storage: {
-				bindings: [{ buffer: 0, offset: 0, size: 16 }],
-				resolve: () => storage,
-				epoch: 0,
-			},
-			uniform: { buffer: slab, offset, size: BACKWARD_LIMITS.uniformStride, epoch: 0 },
-			groups: [1, 1, 1],
-		})
-		batch.end()
-		expect(batch.prepare()).toBe(encoder)
-		encoder.copyBufferToBuffer(storage, 0, readback, 0, 16)
-		batch.flush()
-		expect(recorded.writes.calls.length).toBe(1)
-		expect(recorded.submits.calls.length).toBe(1)
-
-		await device.queue.onSubmittedWorkDone()
-		await readback.mapAsync(PASS_USAGE.map)
-		const result = new Uint32Array(readback.getMappedRange(0, 16).slice(0))[0]
-		readback.unmap()
-		expect(result).toBe(7)
-
-		// Fill all uniformCapacity slots on an open pass and verify the next stage auto-flushes.
-		batch.open()
-		for (let slot = 0; slot < BACKWARD_LIMITS.uniformCapacity; slot += 1) {
-			batch.stage([slot])
-		}
-		expect(recorded.submits.calls.length).toBe(1)
-		const wrapped = batch.stage([99])
-		expect(wrapped).toBe(0)
-		expect(recorded.writes.calls.length).toBe(2)
-		expect(recorded.submits.calls.length).toBe(2)
-
-		// Flushing with no open encoder still resets the staged slot cursor to 0.
-		batch.flush()
-		expect(batch.stage([123])).toBe(0)
-		batch.flush()
-		await device.queue.onSubmittedWorkDone()
-		expect(await device.popErrorScope()).toBeNull()
-		expect(await device.popErrorScope()).toBeNull()
 	})
 })

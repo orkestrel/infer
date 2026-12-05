@@ -2,8 +2,8 @@ import type { AgentChunk } from '@orkestrel/agent'
 import type { BackboneInterface, TokenizerInterface } from '@src/core'
 import type { StudyAgreementReplay, StudyAgreementRows } from '../../../studies/generation/index.js'
 import { createAgent } from '@orkestrel/agent'
+import { hashStudyBytes } from '@orkestrel/study/server'
 import { requireValue } from '@orkestrel/test'
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -78,7 +78,7 @@ describe.each(OLLAMA_MODELS)(
 		beforeAll(async () => {
 			const settings = readStudyGenerationSettings(await readStudyProfile(sealed.profile))
 			const text = await readFile(replayed.path, 'utf8')
-			read.digest = createHash('sha256').update(text).digest('hex')
+			read.digest = hashStudyBytes(text)
 			const replay = parseStudyAgreementReplay(text)
 			if (replay === undefined) throw new Error(`${replayed.path} holds no replay`)
 			read.replay = replay

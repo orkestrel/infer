@@ -1,4 +1,12 @@
 import type {
+	WGSLBatchInterface,
+	WGSLFieldMap,
+	WGSLProgram,
+	WGSLSessionInterface,
+	WGSLSlotMap,
+	WGSLStatementInterface,
+} from '@orkestrel/wgsl'
+import type {
 	AdaptCommand,
 	AdapterInterface,
 	AttentionCache,
@@ -17,7 +25,6 @@ import type {
 	GraphicsForwardOptions,
 	LoadCommand,
 	MemoryLayout,
-	PassBindCacheInterface,
 	PassBinding,
 	PassDispatch,
 	PassPlanInput,
@@ -42,11 +49,14 @@ import type {
 	WeightLayout,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
+import { createWGSLSession, isWGSLError } from '@orkestrel/wgsl'
 import {
 	ARCHITECTURE_FAMILIES,
-	BACKWARD_PASS_SOURCES,
+	BACKWARD_PROGRAMS,
 	CONVOLUTION_TAPS,
 	FORWARD_CHUNK,
+	FORWARD_FAMILIES,
+	FORWARD_PROGRAMS,
 	FORWARD_TAPER,
 	FRAME_SLICE_MS,
 	PASS_GEMM_MIN,
@@ -72,8 +82,9 @@ import {
 	buildNormalizePass,
 	buildPassAdapter,
 	buildPassBinding,
+	buildPassBuffers,
 	buildPassSection,
-	buildPassUniforms,
+	buildPassValues,
 	buildPassWeights,
 	buildPoolPass,
 	buildRecurPass,
@@ -85,7 +96,6 @@ import {
 	checkCount,
 	checkDestroyed,
 	checkSectionBinding,
-	compilePassShader,
 	computeChannels,
 	computeDeltaProjection,
 	computeDeltaStamp,
@@ -103,7 +113,6 @@ import {
 	computeRowPasses,
 	countSequenceRows,
 	createPassBuffer,
-	createPassPipeline,
 	matchesDeltaStamp,
 	planPasses,
 	readCacheRow,
@@ -113,27 +122,30 @@ import {
 	readShaderFeatures,
 	renderNumber,
 	resolveArchitectureScales,
-	resolvePassShader,
+	resolvePassProgram,
+	wrapWGSLError,
 	writeCacheRow,
 	yieldFrame,
 	yieldTurn,
 } from '../helpers.js'
-import { PassBindCache } from '../passes/PassBindCache.js'
 import { isExpertPager } from '../validators.js'
 
 /**
- * Runs a backbone's whole forward pass on a WebGPU device with persistent uniform slabs, cached
- * bind groups, ping-pong staging buffers, GPU top-k selection, feature-gated `subgroups` and
- * `shader-f16` acceleration, and full feature parity (`save`/`load`/`shift`, `prefill`/`verify`/
- * `restore`, `score`, `prefixes`, `section`, `batch`, and image-embedding `predict`).
+ * Runs a backbone's whole forward pass on a WebGPU device as `@orkestrel/wgsl` statements on one
+ * session, with GPU top-k selection, feature-gated `subgroups` and `shader-f16` acceleration, and
+ * full feature parity (`save`/`load`/`shift`, `prefill`/`verify`/`restore`, `score`, `prefixes`,
+ * `section`, `batch`, and image-embedding `predict`).
  *
  * @remarks
  * Buffer 0 holds the state (activation rows, attention KV caches, and delta caches); buffer 1 holds
  * immutable repacked base weights and the rotary table; buffer 2 holds optional LoRA adapter
  * weights and rank scratch; buffer 3 (or 2 when no adapter is bound) holds optional full-rank
- * `Section` replacement tensors. Steady-state decode reuses persistent uniform, staging, and bind
- * group caches with zero per-token `createBuffer` calls. `select` runs two-pass GPU argmax (`8` B
- * readback) or top-k (`<= 512` B readback) preserving exact lowest-token-id tie order.
+ * `Section` replacement tensors. The session keeps the pipelines, bind groups, uniform slab, and
+ * staging buffers across commands, so steady-state decode makes zero per-token `createBuffer`
+ * calls. Commands run one at a time in call order, each after the one before it settles. A device
+ * that refuses a submitted batch leaves the session failed, and every later command rejects with
+ * the `DEVICE` code. `select` runs two-pass GPU argmax (`8` B readback) or top-k (`<= 512` B
+ * readback) preserving exact lowest-token-id tie order.
  *
  * A mixture-of-experts base routes, multiplies, and mixes its resident stacked experts on the
  * device, and a base's `ArchitectureScales` multipliers run as `factor` passes. Every forward over
@@ -165,8 +177,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #rotaryAxes: readonly number[]
 	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
 	readonly #pager: ExpertPagerInterface | undefined
-	readonly #pipelines = new Map<string, Promise<GPUComputePipeline>>()
-	readonly #bindCache: PassBindCacheInterface = new PassBindCache()
+	readonly #session: WGSLSessionInterface
+	readonly #statements = new Map<
+		string,
+		Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
+	>()
 	readonly #batchSlots: Array<{
 		readonly pageIds: readonly number[]
 		readonly past: number
@@ -176,12 +191,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		DeltaState,
 		{ readonly slot: number; readonly past: number; readonly stamp: Float32Array }
 	>()
-	#uniformBuffer: GPUBuffer
-	#uniformCapacity: number
-	#uniformEpoch = 0
-	#stagingBuffers: [GPUBuffer, GPUBuffer]
-	#stagingSlot = 0
-	#bufferEpoch = 0
+	#tail: Promise<void> = Promise.resolve()
+	#scratchBuffer: GPUBuffer | undefined
+	#scratchCapacity = 0
 	#adapter: AdapterInterface | undefined
 	#adapterBuffer: GPUBuffer | undefined
 	#adapterDigest: Digest | undefined
@@ -201,10 +213,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#batchReadoutCapacity = 0
 	#batchClock = 0
 	#destroyed = false
+	#ending: Promise<void> | undefined
 
 	/**
-	 * Creates the graphics half of the forward seam over a device, allocates persistent uniform and
-	 * ping-pong staging buffers, and writes immutable base weights (plus optional adapter/section).
+	 * Creates the graphics half of the forward seam over a device, opens its `@orkestrel/wgsl`
+	 * session with a uniform slab sized for one decode step, and writes immutable base weights (plus
+	 * optional adapter/section).
 	 *
 	 * @remarks
 	 * Throws an `InferError` instance with the `ARGUMENT` code when the `options.device` property
@@ -301,30 +315,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		device.queue.writeBuffer(this.#buffers[1], 0, bytes)
 		const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
 		const planned = planPasses(this.#input(1, 0, context.architecture.layers)).passes.length
-		const initialUniformBytes = Math.max(
-			256 * uniformAlignment,
-			(context.architecture.layers * 36 + 32) * uniformAlignment,
-			(planned + 32) * uniformAlignment,
+		const initialUniformBytes = alignOffset(
+			Math.max(
+				256 * uniformAlignment,
+				(context.architecture.layers * 36 + 32) * uniformAlignment,
+				(planned + 32) * uniformAlignment,
+			),
+			4,
 		)
-		this.#uniformCapacity = initialUniformBytes
-		this.#uniformBuffer = device.createBuffer({
-			size: initialUniformBytes,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
+		this.#session = createWGSLSession(device, {
+			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+			uniform: { size: initialUniformBytes },
 		})
-		const initialStagingBytes = alignOffset(
-			Math.max(4 * context.architecture.vocabulary, 4 * context.architecture.dimension, 4096),
-			16,
-		)
-		this.#stagingBuffers = [
-			device.createBuffer({
-				size: initialStagingBytes,
-				usage: PASS_USAGE.read | PASS_USAGE.destination,
-			}),
-			device.createBuffer({
-				size: initialStagingBytes,
-				usage: PASS_USAGE.read | PASS_USAGE.destination,
-			}),
-		]
 		if (adapter !== undefined && adapterLength !== undefined) {
 			const adapterBuffer = createPassBuffer(device, adapterLength)
 			device.queue.writeBuffer(adapterBuffer, 0, buildPassAdapter(adapter, context.limit, limits))
@@ -347,10 +349,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	/**
-	 * Compiles every compute pipeline needed for this architecture in parallel through
-	 * `createComputePipelineAsync`, eliminating cold first-token shader compilation stalls.
+	 * Prepares, in parallel, the `@orkestrel/wgsl` statement of every program a decode step, a tiled
+	 * prompt pass, the readout, and the selection run for this architecture, so steady-state decode
+	 * creates no pipeline and the first token waits on no shader compilation.
 	 */
 	async warmup(): Promise<void> {
+		return this.#serialize(() => this.#warmup())
+	}
+
+	// Prepares every planned program's statement once the commands before it settle.
+	async #warmup(): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { architecture, limit } = this.#context
 		const decodePlan = planPasses(this.#input(1, 0, architecture.layers))
@@ -413,13 +421,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...selectOne,
 			...selectMany,
 		]
-		const unique = new Map<string, PassDispatch>()
+		const unique = new Map<string, WGSLProgram>()
 		for (const pass of allPasses) {
-			const [source, entry] = resolvePassShader(pass, this.#features)
-			const key = `${entry}\n${source}`
-			if (!unique.has(key)) unique.set(key, pass)
+			const program = this.#selectProgram(pass)
+			if (!unique.has(program.name)) unique.set(program.name, program)
 		}
-		await Promise.all(Array.from(unique.values(), (pass) => this.#pipeline(pass)))
+		await Promise.all(Array.from(unique.values(), (program) => this.#prepareNamed(program)))
 	}
 
 	/**
@@ -429,6 +436,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns A fresh feature of `architecture.dimension` elements
 	 */
 	async embed(command: EmbedCommand): Promise<Float32Array<ArrayBuffer>> {
+		return this.#serialize(() => this.#embed(command))
+	}
+
+	// Runs `embed` once the commands before it settle.
+	async #embed(command: EmbedCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { tokens, depth, check } = command
 		const { dimension, epsilon } = this.#context.architecture
@@ -464,6 +476,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns A fresh array of `architecture.vocabulary` logits
 	 */
 	async predict(command: PredictCommand): Promise<Float32Array<ArrayBuffer>> {
+		return this.#serialize(() => this.#predict(command))
+	}
+
+	// Runs `predict` once the commands before it settle.
+	async #predict(command: PredictCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, check } = command
 		const { vocabulary } = this.#context.architecture
@@ -490,6 +507,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns Top candidate ids and logits in descending-logit, ascending-id order
 	 */
 	async select(command: SelectCommand): Promise<SelectResult> {
+		return this.#serialize(() => this.#select(command))
+	}
+
+	// Runs `select` once the commands before it settle.
+	async #select(command: SelectCommand): Promise<SelectResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, limit, check } = command
 		if (!Number.isInteger(limit) || limit < 1 || limit > PASS_SELECT_LIMIT) {
@@ -591,6 +613,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns Each row's final state and the last row's logits
 	 */
 	async prefill(command: PredictCommand): Promise<PrefillResult> {
+		return this.#serialize(() => this.#prefill(command))
+	}
+
+	// Runs `prefill` once the commands before it settle.
+	async #prefill(command: PredictCommand): Promise<PrefillResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, check } = command
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
@@ -673,6 +700,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns Each checked row's final state and logits, plus the delta state before them on hybrid models
 	 */
 	async verify(command: RoundCommand): Promise<RoundResult> {
+		return this.#serialize(() => this.#verify(command))
+	}
+
+	// Runs `verify` once the commands before it settle.
+	async #verify(command: RoundCommand): Promise<RoundResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, count, check } = command
 		const { dimension, vocabulary, epsilon, delta } = this.#context.architecture
@@ -746,6 +778,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @param command - The saved delta state and kept row count
 	 */
 	async restore(command: RestoreCommand): Promise<void> {
+		return this.#serialize(() => this.#restore(command))
+	}
+
+	// Runs `restore` once the commands before it settle: one batch per delta block copies the kept
+	// round rows back and replays them.
+	async #restore(command: RestoreCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { state, count } = command
 		const { delta, epsilon } = this.#context.architecture
@@ -774,15 +812,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const block = this.#weights.blocks[layer]
 			const cache = this.#layout.blocks[layer]
 			if (block?.mixer !== 'delta' || cache?.mixer !== 'delta') continue
-			const encoder = this.#device.createCommandEncoder()
-			encoder.copyBufferToBuffer(
-				roundBuf,
-				4 * dIdx * ROUND_ROWS * stride,
-				this.#buffers[0],
-				4 * projected,
-				4 * count * stride,
-			)
-			this.#device.queue.submit([encoder.finish()])
 			const tapsPatch = this.#sectionLayout?.entries.get(`${layer}:ssm_conv1d`)
 			const biasPatch = this.#sectionLayout?.entries.get(`${layer}:ssm_dt`)
 			const decayPatch = this.#sectionLayout?.entries.get(`${layer}:ssm_a`)
@@ -833,7 +862,26 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					cold: false,
 				}),
 			]
-			await this.#run([{ passes: [], spans: [0] }], replayPasses, 0, 4, () => undefined)
+			const statements = await Promise.all(replayPasses.map((pass) => this.#preparePass(pass)))
+			checkDestroyed(this.#destroyed, 'The forward')
+			const buffers = this.#activeBuffers()
+			const batch = await this.#scoped('restore', replayPasses.length, () => {
+				const opened = this.#session.batch()
+				try {
+					opened.copy(
+						{ buffer: roundBuf, offset: 4 * dIdx * ROUND_ROWS * stride },
+						{ buffer: this.#buffers[0], offset: 4 * projected },
+						4 * count * stride,
+					)
+					this.#encodePasses(opened, statements, replayPasses, buffers)
+					opened.submit()
+				} catch (cause) {
+					if (!opened.submitted) opened.abort()
+					throw cause
+				}
+				return opened
+			})
+			await this.#settle(batch)
 		}
 	}
 
@@ -845,6 +893,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns Fresh `CacheState` copy
 	 */
 	async save(command: SaveCommand): Promise<CacheState> {
+		return this.#serialize(() => this.#save(command))
+	}
+
+	// Runs `save` once the commands before it settle, reading every cache window in one map.
+	async #save(command: SaveCommand): Promise<CacheState> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { rows } = command
 		const { groups, head, delta } = this.#context.architecture
@@ -873,32 +926,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					: {}),
 			}
 		}
-		const staging = this.#acquireStaging(totalBytes)
-		const encoder = this.#device.createCommandEncoder()
-		const attnBaseBytes = attnBlocks.length * 2 * kvBytes
-		const deltaPairBytes = winBytes + matBytes
-		for (let i = 0; i < attnBlocks.length; i += 1) {
-			const block = attnBlocks[i]
-			if (block === undefined) continue
-			const at = i * 2 * kvBytes
-			encoder.copyBufferToBuffer(this.#buffers[0], 4 * block.keys, staging, at, kvBytes)
-			encoder.copyBufferToBuffer(this.#buffers[0], 4 * block.values, staging, at + kvBytes, kvBytes)
-		}
-		for (let i = 0; i < deltaBlocks.length; i += 1) {
-			const block = deltaBlocks[i]
-			if (block === undefined) continue
-			const at = attnBaseBytes + i * deltaPairBytes
-			encoder.copyBufferToBuffer(this.#buffers[0], 4 * block.window, staging, at, winBytes)
-			encoder.copyBufferToBuffer(
-				this.#buffers[0],
-				4 * block.matrix,
-				staging,
-				at + winBytes,
-				matBytes,
-			)
-		}
-		this.#device.queue.submit([encoder.finish()])
-		const raw = await this.#mapStaging(staging, totalBytes)
+		const ranges: ReadonlyArray<readonly [byteOffset: number, byteLength: number]> = [
+			...attnBlocks.flatMap((block): ReadonlyArray<readonly [number, number]> => [
+				[4 * block.keys, kvBytes],
+				[4 * block.values, kvBytes],
+			]),
+			...deltaBlocks.flatMap((block): ReadonlyArray<readonly [number, number]> => [
+				[4 * block.window, winBytes],
+				[4 * block.matrix, matBytes],
+			]),
+		]
+		const raw = await this.#readState(ranges)
 		const flat = new Float32Array(raw)
 		const attnBaseElems = attnBlocks.length * 2 * kvElems
 		const deltaPairElems = winElems + matElems
@@ -930,6 +968,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @param command - Saved cache state to restore
 	 */
 	async load(command: LoadCommand): Promise<void> {
+		return this.#serialize(() => this.#load(command))
+	}
+
+	// Runs `load` once the commands before it settle.
+	async #load(command: LoadCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { state } = command
 		const attnBlocks = this.#attentionCaches()
@@ -968,6 +1011,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @param command - Kept rows, discarded rows, and total cached rows
 	 */
 	async shift(command: ShiftCommand): Promise<void> {
+		return this.#serialize(() => this.#shift(command))
+	}
+
+	// Runs `shift` once the commands before it settle: one batch moves every attention block's kept
+	// rows through the scratch buffer and rotates the moved keys back.
+	async #shift(command: ShiftCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		if (this.#deltaCaches().length > 0) {
 			throw new InferError(
@@ -984,61 +1033,53 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const moveBytes = 4 * moved * span
 		const table = computePassTable(this.#input(1, 0, 0))
 		const stateBind = this.#state()
-		const scratch = this.#device.createBuffer({
-			size: alignOffset(Math.max(16, moveBytes), 16),
-			usage: PASS_USAGE.source | PASS_USAGE.destination,
-		})
-		try {
-			const rotatePasses: PassDispatch[] = []
-			const encoder = this.#device.createCommandEncoder()
-			for (const block of this.#attentionCaches()) {
-				encoder.copyBufferToBuffer(
-					this.#buffers[0],
-					4 * (block.keys + (keep + discard) * span),
-					scratch,
-					0,
-					moveBytes,
-				)
-				encoder.copyBufferToBuffer(
-					scratch,
-					0,
-					this.#buffers[0],
-					4 * (block.keys + keep * span),
-					moveBytes,
-				)
-				encoder.copyBufferToBuffer(
-					this.#buffers[0],
-					4 * (block.values + (keep + discard) * span),
-					scratch,
-					0,
-					moveBytes,
-				)
-				encoder.copyBufferToBuffer(
-					scratch,
-					0,
-					this.#buffers[0],
-					4 * (block.values + keep * span),
-					moveBytes,
-				)
-				rotatePasses.push(
-					buildRotatePass(this.#limits, stateBind, table, {
-						base: block.keys + keep * span,
-						stride: span,
-						heads: groups,
-						pitch: head,
-						pairs: rotary / 2,
-						interleaved,
-						past: discard,
-						count: moved,
-						mode: 'shift',
-					}),
-				)
+		const blocks = this.#attentionCaches()
+		const rotatePasses = blocks.map((block) =>
+			buildRotatePass(this.#limits, stateBind, table, {
+				base: block.keys + keep * span,
+				stride: span,
+				heads: groups,
+				pitch: head,
+				pairs: rotary / 2,
+				interleaved,
+				past: discard,
+				count: moved,
+				mode: 'shift',
+				limit: this.#context.limit,
+			}),
+		)
+		const statements = await Promise.all(rotatePasses.map((pass) => this.#preparePass(pass)))
+		checkDestroyed(this.#destroyed, 'The forward')
+		const [state] = this.#buffers
+		const buffers = this.#activeBuffers()
+		const batch = await this.#scoped('shift', rotatePasses.length, () => {
+			const scratch = this.#ensureScratchBuffer(moveBytes)
+			const opened = this.#session.batch()
+			try {
+				for (const block of blocks) {
+					const kept = { buffer: scratch, offset: 0 }
+					opened.copy(
+						{ buffer: state, offset: 4 * (block.keys + (keep + discard) * span) },
+						kept,
+						moveBytes,
+					)
+					opened.copy(kept, { buffer: state, offset: 4 * (block.keys + keep * span) }, moveBytes)
+					opened.copy(
+						{ buffer: state, offset: 4 * (block.values + (keep + discard) * span) },
+						kept,
+						moveBytes,
+					)
+					opened.copy(kept, { buffer: state, offset: 4 * (block.values + keep * span) }, moveBytes)
+				}
+				this.#encodePasses(opened, statements, rotatePasses, buffers)
+				opened.submit()
+			} catch (cause) {
+				if (!opened.submitted) opened.abort()
+				throw cause
 			}
-			this.#device.queue.submit([encoder.finish()])
-			await this.#run([{ passes: [], spans: [0] }], rotatePasses, 0, 4, () => undefined)
-		} finally {
-			scratch.destroy()
-		}
+			return opened
+		})
+		await this.#settle(batch)
 	}
 
 	/**
@@ -1048,6 +1089,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @param command - The adapter command
 	 */
 	async adapt(command: AdaptCommand): Promise<void> {
+		return this.#serialize(() => this.#adapt(command))
+	}
+
+	// Runs `adapt` once the commands before it settle.
+	async #adapt(command: AdaptCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The graphics forward')
 		if (command.scale !== undefined && !isFiniteNumber(command.scale)) {
 			throw new InferError(
@@ -1056,11 +1102,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 		}
 		if (command.adapter === undefined) {
-			if (this.#adapterBuffer !== undefined) {
-				this.#adapterBuffer.destroy()
-				this.#adapterBuffer = undefined
-				this.#invalidateStorageBindGroups()
-			}
+			this.#adapterBuffer?.destroy()
+			this.#adapterBuffer = undefined
 			this.#clearBatchSlots()
 			this.#adapterDigest = undefined
 			this.#adapter = undefined
@@ -1123,7 +1166,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#adapterDigest = nextAdapter.digest
 		this.#adapter = nextAdapter
 		this.#clearBatchSlots()
-		this.#invalidateStorageBindGroups()
 	}
 
 	/**
@@ -1133,13 +1175,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @param command - Section patch command
 	 */
 	async section(command: SectionCommand): Promise<void> {
+		return this.#serialize(() => this.#section(command))
+	}
+
+	// Runs `section` once the commands before it settle.
+	async #section(command: SectionCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The graphics forward')
 		if (command.patch === undefined) {
-			if (this.#sectionBuffer !== undefined) {
-				this.#sectionBuffer.destroy()
-				this.#sectionBuffer = undefined
-				this.#invalidateStorageBindGroups()
-			}
+			this.#sectionBuffer?.destroy()
+			this.#sectionBuffer = undefined
 			this.#clearBatchSlots()
 			this.#sectionLayout = undefined
 			this.#patch = undefined
@@ -1185,7 +1229,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#sectionLayout = layout
 		this.#patch = command.patch
 		this.#clearBatchSlots()
-		this.#invalidateStorageBindGroups()
 	}
 
 	/**
@@ -1196,6 +1239,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns Mean cross-entropy loss, scored token count, and per-position log-probabilities
 	 */
 	async score(command: ScoreCommand): Promise<ScoreResult> {
+		return this.#serialize(() => this.#score(command))
+	}
+
+	// Runs `score` once the commands before it settle: each strip of a row group submits its readout
+	// and its `lossStrip.stats` dispatch together, and the group's last batch finalizes and reads.
+	async #score(command: ScoreCommand): Promise<ScoreResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, prompt, check } = command
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
@@ -1221,16 +1270,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			readoutMatrix.format === 'Q8_0' ? vocabulary : Math.min(VOCABULARY_STRIP, vocabulary)
 		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
 		const logprobs = new Float32Array(count)
-		const statsPipeline = await this.#customPipeline(
-			'lossStrip:stats',
-			BACKWARD_PASS_SOURCES.lossStrip,
-			'stats',
-		)
-		const finalizePipeline = await this.#customPipeline(
-			'lossStrip:finalize',
-			BACKWARD_PASS_SOURCES.lossStrip,
-			'finalize',
-		)
+		const [stats, finalize] = await Promise.all([
+			this.#prepareNamed(BACKWARD_PROGRAMS.lossStrip.stats),
+			this.#prepareNamed(BACKWARD_PROGRAMS.lossStrip.finalize),
+		])
+		checkDestroyed(this.#destroyed, 'The forward')
 		const accumFloats = batchSize * 3 + batchSize + 4
 		this.#ensureScoreBuffers(accumFloats * 4, Math.max(4, count) * 4)
 		const accumBuf = this.#scoreAccumBuffer
@@ -1241,6 +1285,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			})
 		}
 		this.#device.queue.writeBuffer(tokenBuf, 0, targets)
+		const lossBuffers = [this.#buffers[0], tokenBuf, accumBuf]
+		const lossBindings: readonly PassBinding[] = [
+			{ buffer: 0, offset: 0, size: this.#layout.weights },
+			{ buffer: 1, offset: 0, size: Math.max(16, count * 4) },
+			{ buffer: 2, offset: 0, size: accumFloats * 4 },
+		]
 		let lossSum = 0
 		let rowStart = 0
 		const sliceStarted = performance.now()
@@ -1278,87 +1328,114 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			await this.#run([step], normPass, 0, 4, check)
 			if (hitEnd <= hitStart) continue
 			const hitCount = hitEnd - hitStart
-			for (let batch = 0; batch < hitCount; batch += batchSize) {
-				const bCount = Math.min(batchSize, hitCount - batch)
-				const posStart = hitStart + batch - (prompt - 1)
-				const clearEnc = this.#device.createCommandEncoder()
-				clearEnc.clearBuffer(accumBuf, 0, accumFloats * 4)
-				this.#device.queue.submit([clearEnc.finish()])
+			for (let first = 0; first < hitCount; first += batchSize) {
+				const bCount = Math.min(batchSize, hitCount - first)
+				const posStart = hitStart + first - (prompt - 1)
+				const strips: Array<{
+					readonly v0: number
+					readonly vRows: number
+					readonly passes: readonly PassDispatch[]
+				}> = []
 				for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
 					const vRows = Math.min(stripWidth, vocabulary - v0)
 					const stripRun = this.#sliceMatrixRun(readoutMatrix, v0, vRows, dimension)
 					const multPasses = buildMultiplyPasses(this.#limits, this.#state(), stripRun, {
 						columns: dimension,
 						count: bCount,
-						source: activations + normed + batch * dimension,
+						source: activations + normed + first * dimension,
 						destination: { offset: activations + logits, stride: vRows },
 						...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
 					})
-					await this.#run(
-						[{ passes: [], spans: [0] }],
-						[
+					strips.push({
+						v0,
+						vRows,
+						passes: [
 							...multPasses,
 							...this.#logitPasses(this.#state(), activations + logits, bCount, vRows),
 						],
-						0,
-						4,
-						check,
-					)
-					this.#dispatchCustom(
-						statsPipeline,
-						[
-							{ buffer: this.#buffers[0], offset: 0, size: this.#layout.weights },
-							{ buffer: tokenBuf, offset: 0, size: Math.max(16, count * 4) },
-							{ buffer: accumBuf, offset: 0, size: accumFloats * 4 },
-						],
-						[
-							activations + logits,
-							posStart,
-							0,
-							batchSize * 3,
-							batchSize * 4,
-							bCount,
-							vRows,
-							v0,
-							v0 === 0 ? 1 : 0,
-							0,
-						],
-						computePassGroups(bCount, this.#limits),
-					)
+					})
 				}
-				this.#dispatchCustom(
-					finalizePipeline,
-					[
-						{ buffer: this.#buffers[0], offset: 0, size: this.#layout.weights },
-						{ buffer: tokenBuf, offset: 0, size: Math.max(16, count * 4) },
-						{ buffer: accumBuf, offset: 0, size: accumFloats * 4 },
-					],
-					[
-						activations + logits,
-						posStart,
-						0,
-						batchSize * 3,
-						batchSize * 4,
-						bCount,
-						stripWidth,
-						0,
-						0,
-						0,
-					],
-					[1, 1, 1],
+				const statements = await Promise.all(
+					strips.map((strip) => Promise.all(strip.passes.map((pass) => this.#preparePass(pass)))),
 				)
-				const readBytes = (bCount + 1) * 4
-				const staging = this.#acquireStaging(readBytes)
-				const enc = this.#device.createCommandEncoder()
-				enc.copyBufferToBuffer(accumBuf, batchSize * 3 * 4, staging, 0, bCount * 4)
-				enc.copyBufferToBuffer(accumBuf, batchSize * 4 * 4, staging, bCount * 4, 4)
-				this.#device.queue.submit([enc.finish()])
-				const raw = await this.#mapStaging(staging, readBytes)
+				check()
+				checkDestroyed(this.#destroyed, 'The forward')
+				const buffers = this.#activeBuffers()
+				const dispatches = strips.reduce((sum, strip) => sum + strip.passes.length + 1, 1)
+				const raw = await this.#finishBatches(async (executions) => {
+					const { read } = await this.#scoped('score', dispatches, () => {
+						const statsBinding = stats.bind(
+							buildPassBuffers(stats.program, lossBindings, lossBuffers),
+						)
+						const finalizeBinding = finalize.bind(
+							buildPassBuffers(finalize.program, lossBindings, lossBuffers),
+						)
+						for (const [index, strip] of strips.entries()) {
+							if (index > 0) check()
+							const batch = this.#session.batch()
+							try {
+								if (index === 0) batch.clear(accumBuf, 0, accumFloats * 4)
+								this.#encodePasses(batch, statements[index] ?? [], strip.passes, buffers)
+								batch.encode(
+									statsBinding,
+									buildPassValues(stats.program.uniform.struct, [
+										activations + logits,
+										posStart,
+										0,
+										batchSize * 3,
+										batchSize * 4,
+										bCount,
+										strip.vRows,
+										strip.v0,
+										strip.v0 === 0 ? 1 : 0,
+										0,
+									]),
+									computePassGroups(bCount, this.#limits),
+								)
+								batch.submit()
+							} catch (cause) {
+								if (!batch.submitted) batch.abort()
+								throw cause
+							}
+							executions.push(this.#settle(batch))
+						}
+						const batch = this.#session.batch()
+						try {
+							batch.encode(
+								finalizeBinding,
+								buildPassValues(finalize.program.uniform.struct, [
+									activations + logits,
+									posStart,
+									0,
+									batchSize * 3,
+									batchSize * 4,
+									bCount,
+									stripWidth,
+									0,
+									0,
+									0,
+								]),
+								[1, 1, 1],
+							)
+							// One covering read holds the logprobs at `batchSize * 3` and the loss at `batchSize * 4`.
+							const bytes = batch.read(accumBuf, batchSize * 3 * 4, (batchSize + 1) * 4)
+							batch.submit()
+							executions.push(this.#settle(batch))
+							return { read: bytes }
+						} catch (cause) {
+							if (!batch.submitted) batch.abort()
+							throw cause
+						}
+					})
+					await Promise.all(executions)
+					return await read
+				})
+				check()
 				const vals = new Float32Array(raw)
 				for (let r = 0; r < bCount; r += 1) {
 					logprobs[posStart + r] = vals[r] ?? 0
 				}
-				lossSum += vals[bCount] ?? 0
+				lossSum += vals[batchSize] ?? 0
 			}
 		}
 		return { loss: lossSum / count, count, logprobs }
@@ -1372,6 +1449,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * @returns Packed prefix embeddings
 	 */
 	async prefixes(command: PrefixesCommand): Promise<Float32Array<ArrayBuffer>> {
+		return this.#serialize(() => this.#prefixes(command))
+	}
+
+	// Runs `prefixes` once the commands before it settle.
+	async #prefixes(command: PrefixesCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { tokens, depth, check } = command
 		const { dimension, epsilon } = this.#context.architecture
@@ -1426,14 +1508,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	/**
-	 * Runs one coalesced ragged batch iteration over packed request spans in a single WebGPU
-	 * command encoder submission and single staging readback, updating paged KV blocks and hybrid
-	 * delta states and returning fresh logits for every span with `readout: true`.
+	 * Runs one coalesced ragged batch iteration over packed request spans in a single
+	 * `@orkestrel/wgsl` batch and a single readback, updating paged KV blocks and hybrid delta states
+	 * and returning fresh logits for every span with `readout: true`.
 	 *
 	 * @param command - The packed ragged spans and stop check
 	 * @returns Next-token logits per requesting span, in span order
 	 */
 	async batch(command: BatchCommand): Promise<BatchResult> {
+		return this.#serialize(() => this.#batch(command))
+	}
+
+	// Runs `batch` once the commands before it settle.
+	async #batch(command: BatchCommand): Promise<BatchResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { spans, check } = command
 		if (spans.length === 0) return { logits: [] }
@@ -1526,7 +1613,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const ledgerByte = readoutBytes + kvReadbackBytes + deltaReadbackBytes
 		const [ledgerWindow] = this.#ledgerReadback()
 		const totalReadBytes = Math.max(4, ledgerByte + (ledgerWindow?.[1] ?? 0))
-		const staging = this.#acquireStaging(totalReadBytes)
+		const staging = this.#ensureScratchBuffer(totalReadBytes)
 		const rotaryOverride =
 			attnCount > 0 ? this.#ensureRotaryOverrideBuffer(4 * total * rotary) : undefined
 		const maxReadoutChunk =
@@ -1587,112 +1674,90 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					]),
 		]
 		const passes = plan.ops.flatMap((entry) => (entry.op === 'pass' ? [entry.pass] : []))
-		const resolved = await Promise.all(
-			passes.map(async (pass) => {
-				const [source, entry] = resolvePassShader(pass, this.#features)
-				return [pass, await this.#pipeline(pass), `${entry}\n${source}`] as const
-			}),
-		)
+		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
-		const device = this.#device
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		try {
-			this.#clearLedger()
-			this.#uploadBatchInputs(spans, spanRows, rowOffsets, total, hasImages, rotaryOverride)
-			const alignment = device.limits.minUniformBufferOffsetAlignment
-			const [uniformValues, uniformStride] =
-				passes.length === 0
-					? ([new Uint32Array(0), alignment] as const)
-					: buildPassUniforms(passes, alignment)
-			const uniform =
-				uniformValues.byteLength > 0
-					? this.#ensureUniformCapacity(uniformValues.byteLength)
-					: this.#uniformBuffer
-			if (uniformValues.byteLength > 0) {
-				device.queue.writeBuffer(uniform, 0, uniformValues)
-			}
-			const encoder = device.createCommandEncoder()
-			this.#encodeBatchOps(encoder, ops, resolved, buffers, uniform, uniformStride)
-			device.queue.submit([encoder.finish()])
-		} catch (cause) {
-			await Promise.allSettled([device.popErrorScope(), device.popErrorScope()])
-			throw cause
-		}
-		const validation = device.popErrorScope()
-		const memory = device.popErrorScope()
-		const mapped = staging.mapAsync(PASS_USAGE.map).then(
-			() => [true, undefined] as const,
-			(cause: unknown) => [false, cause] as const,
-		)
-		const [invalid, exhausted, [readable, refusal]] = await Promise.all([
-			validation,
-			memory,
-			mapped,
-		])
-		const logits: Array<Float32Array<ArrayBuffer>> = []
-		const error = invalid ?? exhausted
-		const ledgerWords =
-			readable && error === null
-				? this.#readMapped(staging, totalReadBytes, (range) => {
-						for (let r = 0; r < readoutCount; r += 1) {
-							logits.push(
-								new Float32Array(range.slice(r * 4 * vocabulary, (r + 1) * 4 * vocabulary)),
+		const range = await this.#finishBatches(
+			async (executions) => {
+				const { read } = await this.#scoped('batch', passes.length, () => {
+					this.#clearLedger()
+					this.#uploadBatchInputs(spans, spanRows, rowOffsets, total, hasImages, rotaryOverride)
+					const batch = this.#session.batch()
+					try {
+						const nextStatement = statements.values()
+						for (const item of ops) {
+							if (item.op === 'copy') {
+								if (item.bytes >= 4 && item.src !== item.dst) {
+									batch.copy(
+										{ buffer: item.src, offset: item.srcOff },
+										{ buffer: item.dst, offset: item.dstOff },
+										item.bytes,
+									)
+								}
+								continue
+							}
+							const statement = nextStatement.next().value
+							if (statement === undefined) {
+								throw new InferError(
+									`A batch forward's ${item.pass.program} pass holds no prepared statement.`,
+									{ code: 'ARGUMENT', context: { program: item.pass.program } },
+								)
+							}
+							batch.encode(
+								statement.bind(buildPassBuffers(statement.program, item.pass.bindings, buffers)),
+								buildPassValues(statement.program.uniform.struct, item.pass.parameters),
+								item.pass.groups,
 							)
 						}
-						for (const kvRec of plan.kvReadbacks) {
-							const span = spans[kvRec.spanIndex]
-							if (span === undefined) continue
-							const kView = new Float32Array(range, kvRec.keyByte, kvRec.count * spanWidth)
-							const vView = new Float32Array(range, kvRec.valByte, kvRec.count * spanWidth)
-							const pageBlock = span.pages[0]?.block ?? 1
-							for (let t = 0; t < kvRec.count; t += 1) {
-								const pos = span.past + t
-								const pageIdx = Math.floor(pos / pageBlock)
-								const inPage = pos - pageIdx * pageBlock
-								const page = span.pages[pageIdx]
-								if (page === undefined) continue
-								writeCacheRow(page, kvRec.attnRank, false, inPage, kView, t * spanWidth, spanWidth)
-								writeCacheRow(page, kvRec.attnRank, true, inPage, vView, t * spanWidth, spanWidth)
-							}
-						}
-						for (const deltaRec of plan.deltaReadbacks) {
-							const spanDelta = spans[deltaRec.spanIndex]?.delta
-							const winDst = spanDelta?.windows[deltaRec.deltaRank]
-							const matDst = spanDelta?.matrices[deltaRec.deltaRank]
-							if (winDst !== undefined && winElems > 0) {
-								winDst.set(new Float32Array(range, deltaRec.byteOffset, winElems))
-							}
-							if (matDst !== undefined && matElems > 0) {
-								matDst.set(new Float32Array(range, deltaRec.byteOffset + 4 * winElems, matElems))
-							}
-						}
-						return ledgerWindow === undefined
-							? undefined
-							: new Uint32Array(range.slice(ledgerByte, ledgerByte + ledgerWindow[1]))
-					})
-				: undefined
-		if (readable && error !== null) staging.unmap()
-		if (error !== null || !readable) {
-			this.#clearBatchSlots()
-			const lost = await this.#readLoss()
-			const named =
-				lost === undefined
-					? ''
-					: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
-			throw new InferError(
-				`The graphics device refused the batch forward: ${error?.message ?? 'its readback could not be mapped'}${named}.`,
-				{
-					code: 'DEVICE',
-					context: {
-						passes: passes.length,
-						...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
-					},
-					cause: error ?? refusal,
-				},
-			)
+						const bytes = batch.read(staging, 0, totalReadBytes)
+						batch.submit()
+						executions.push(this.#settle(batch))
+						return { read: bytes }
+					} catch (cause) {
+						if (!batch.submitted) batch.abort()
+						throw cause
+					}
+				})
+				await Promise.all(executions)
+				return await read
+			},
+			() => this.#clearBatchSlots(),
+		)
+		const logits: Array<Float32Array<ArrayBuffer>> = []
+		for (let r = 0; r < readoutCount; r += 1) {
+			logits.push(new Float32Array(range.slice(r * 4 * vocabulary, (r + 1) * 4 * vocabulary)))
 		}
+		for (const kvRec of plan.kvReadbacks) {
+			const span = spans[kvRec.spanIndex]
+			if (span === undefined) continue
+			const kView = new Float32Array(range, kvRec.keyByte, kvRec.count * spanWidth)
+			const vView = new Float32Array(range, kvRec.valByte, kvRec.count * spanWidth)
+			const pageBlock = span.pages[0]?.block ?? 1
+			for (let t = 0; t < kvRec.count; t += 1) {
+				const pos = span.past + t
+				const pageIdx = Math.floor(pos / pageBlock)
+				const inPage = pos - pageIdx * pageBlock
+				const page = span.pages[pageIdx]
+				if (page === undefined) continue
+				writeCacheRow(page, kvRec.attnRank, false, inPage, kView, t * spanWidth, spanWidth)
+				writeCacheRow(page, kvRec.attnRank, true, inPage, vView, t * spanWidth, spanWidth)
+			}
+		}
+		for (const deltaRec of plan.deltaReadbacks) {
+			const spanDelta = spans[deltaRec.spanIndex]?.delta
+			const winDst = spanDelta?.windows[deltaRec.deltaRank]
+			const matDst = spanDelta?.matrices[deltaRec.deltaRank]
+			if (winDst !== undefined && winElems > 0) {
+				winDst.set(new Float32Array(range, deltaRec.byteOffset, winElems))
+			}
+			if (matDst !== undefined && matElems > 0) {
+				matDst.set(new Float32Array(range, deltaRec.byteOffset + 4 * winElems, matElems))
+			}
+		}
+		const ledgerWords =
+			ledgerWindow === undefined
+				? undefined
+				: new Uint32Array(range.slice(ledgerByte, ledgerByte + ledgerWindow[1]))
 		if (ledgerWords !== undefined) {
 			try {
 				this.#settleLedger(ledgerWords)
@@ -1729,11 +1794,21 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	/** Releases all internal device buffers and destroys an owned WebGPU device (leaving a borrowed device open); every later command rejects and a second call does nothing. */
-	async destroy(): Promise<void> {
-		if (this.#destroyed) return
+	destroy(): Promise<void> {
+		if (this.#ending !== undefined) return this.#ending
 		this.#destroyed = true
-		this.#bindCache.clear()
+		this.#ending = this.#close()
+		return this.#ending
+	}
+
+	async #close(): Promise<void> {
+		await this.#tail
+		await this.#session.destroy()
+		this.#statements.clear()
 		this.#clearBatchSlots()
+		this.#scratchBuffer?.destroy()
+		this.#scratchBuffer = undefined
+		this.#scratchCapacity = 0
 		this.#batchSlotBuffer?.destroy()
 		this.#batchSlotBuffer = undefined
 		this.#batchSlotCapacity = 0
@@ -1756,8 +1831,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#scoreAccumBuffer = undefined
 		this.#scoreTokenBuffer?.destroy()
 		this.#scoreTokenBuffer = undefined
-		this.#uniformBuffer.destroy()
-		for (const buf of this.#stagingBuffers) buf.destroy()
 		for (const buffer of this.#buffers) buffer.destroy()
 		if (this.#ownsDevice) {
 			this.#device.destroy()
@@ -1947,16 +2020,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
-	// Runs a read over a mapped staging buffer's first `bytes` and unmaps the buffer on every path,
-	// returning what the read returns.
-	#readMapped<T>(staging: GPUBuffer, bytes: number, read: (range: ArrayBuffer) => T): T {
-		try {
-			return read(staging.getMappedRange(0, bytes))
-		} finally {
-			staging.unmap()
-		}
-	}
-
 	// Reads back the expert ledger's words beside a forward's readbacks, where the base routes experts.
 	#ledgerReadback(): ReadonlyArray<readonly [byteOffset: number, byteLength: number]> {
 		const scratch = this.#layout.experts
@@ -2123,20 +2186,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const matElems = delta.values * delta.head * delta.head
 		const winBytes = 4 * winElems
 		const matBytes = 4 * matElems
-		const totalBytes = blocks.length * (winBytes + matBytes)
-		const staging = this.#acquireStaging(totalBytes)
-		const encoder = this.#device.createCommandEncoder()
-		let cursor = 0
-		for (let i = 0; i < blocks.length; i += 1) {
-			const block = blocks[i]
-			if (block === undefined) continue
-			encoder.copyBufferToBuffer(this.#buffers[0], 4 * block.window, staging, cursor, winBytes)
-			cursor += winBytes
-			encoder.copyBufferToBuffer(this.#buffers[0], 4 * block.matrix, staging, cursor, matBytes)
-			cursor += matBytes
-		}
-		this.#device.queue.submit([encoder.finish()])
-		const raw = await this.#mapStaging(staging, totalBytes)
+		const raw = await this.#readState(
+			blocks.flatMap((block): ReadonlyArray<readonly [number, number]> => [
+				[4 * block.window, winBytes],
+				[4 * block.matrix, matBytes],
+			]),
+		)
 		const flat = new Float32Array(raw)
 		const windows: Float32Array[] = []
 		const matrices: Float32Array[] = []
@@ -2182,89 +2237,26 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return { buffer: 0, offset: 0, size: this.#layout.weights }
 	}
 
-	// Clears cached storage bind groups when dynamic buffers (`adapter`, `section`, `rotary`) change.
-	#invalidateStorageBindGroups(): void {
-		this.#bufferEpoch += 1
-		this.#bindCache.clear('storage')
-	}
-
-	// Returns the pipeline that runs a pass, compiling once per `(entry, compiledSource)` key.
-	#pipeline(pass: PassDispatch): Promise<GPUComputePipeline> {
-		const features =
-			pass.format === 'F32' ? { subgroups: this.#features.subgroups, f16: false } : this.#features
-		const [source, entry] = resolvePassShader(pass, features)
-		const key = `${entry}\n${source}`
-		const known = this.#pipelines.get(key)
-		if (known !== undefined) return known
-		const created = createPassPipeline(this.#device, source, entry)
-		this.#pipelines.set(key, created)
-		return created
-	}
-
-	// Compiles and caches an internal custom shader pipeline (for example, GPU `lossStrip`).
-	#customPipeline(tag: string, source: string, entry: string): Promise<GPUComputePipeline> {
-		const compiled = compilePassShader(source, entry, this.#features)
-		const key = `${tag}:${entry}\n${compiled}`
-		const known = this.#pipelines.get(key)
-		if (known !== undefined) return known
-		const created = createPassPipeline(this.#device, compiled, entry)
-		this.#pipelines.set(key, created)
-		return created
-	}
-
-	// Ensures the persistent uniform buffer holds at least `byteLength` bytes, growing lazily once.
-	#ensureUniformCapacity(byteLength: number): GPUBuffer {
-		const needed = Math.max(byteLength, 16)
-		if (needed <= this.#uniformCapacity) return this.#uniformBuffer
-		const nextSize = alignOffset(Math.max(needed, this.#uniformCapacity * 2), 256)
-		this.#uniformBuffer.destroy()
-		this.#uniformBuffer = this.#device.createBuffer({
-			size: nextSize,
-			usage: PASS_USAGE.uniform | PASS_USAGE.destination,
-		})
-		this.#uniformCapacity = nextSize
-		this.#uniformEpoch += 1
-		this.#bindCache.clear('uniform')
-		return this.#uniformBuffer
-	}
-
-	// Acquires the next ping-pong persistent staging buffer, growing only that slot if exceeded.
-	#acquireStaging(byteLength: number): GPUBuffer {
+	// Ensures the persistent copy scratch buffer holds at least `byteLength` bytes, growing lazily, and
+	// refuses with DEVICE a size past the device's buffer limit.
+	#ensureScratchBuffer(byteLength: number): GPUBuffer {
 		const needed = alignOffset(Math.max(byteLength, 16), 16)
+		if (this.#scratchBuffer !== undefined && needed <= this.#scratchCapacity) {
+			return this.#scratchBuffer
+		}
 		if (needed > this.#limits.buffer) {
 			throw new InferError(
-				`A graphics forward staging readback of ${needed} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
+				`A graphics forward scratch buffer of ${needed} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
 				{ code: 'DEVICE', context: { bytes: needed, buffer: this.#limits.buffer } },
 			)
 		}
-		const slot = this.#stagingSlot & 1
-		this.#stagingSlot += 1
-		const current = this.#stagingBuffers[slot]
-		if (current !== undefined && needed <= current.size) return current
-		const nextSize =
-			needed > 16 * 1024 * 1024
-				? needed
-				: Math.min(
-						this.#limits.buffer,
-						alignOffset(Math.max(needed, (current?.size ?? 4096) * 2), 16),
-					)
-		current?.destroy()
-		const fresh = this.#device.createBuffer({
-			size: nextSize,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
+		this.#scratchBuffer?.destroy()
+		this.#scratchBuffer = this.#device.createBuffer({
+			size: needed,
+			usage: PASS_USAGE.source | PASS_USAGE.destination,
 		})
-		this.#stagingBuffers[slot] = fresh
-		return fresh
-	}
-
-	// Maps a persistent staging buffer, copies `byteLength` bytes out, and always unmaps it.
-	async #mapStaging(staging: GPUBuffer, byteLength: number): Promise<ArrayBuffer> {
-		await staging.mapAsync(PASS_USAGE.map)
-		try {
-			return staging.getMappedRange(0, byteLength).slice(0)
-		} finally {
-			staging.unmap()
-		}
+		this.#scratchCapacity = needed
+		return this.#scratchBuffer
 	}
 
 	// Ensures optional lazy buffers for GPU `score` strip-mined loss accumulation.
@@ -2292,7 +2284,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#rotaryOverrideBuffer?.destroy()
 		this.#rotaryOverrideBuffer = createPassBuffer(this.#device, needed)
 		this.#rotaryOverrideCapacity = needed
-		this.#invalidateStorageBindGroups()
 		return this.#rotaryOverrideBuffer
 	}
 
@@ -2307,82 +2298,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return this.#roundBuffer
 	}
 
-	// Dispatches one custom compute shader pass with a transient uniform write into the persistent slab.
-	#dispatchCustom(
-		pipeline: GPUComputePipeline,
-		bindings: readonly GPUBufferBinding[],
-		parameters: readonly number[],
-		groups: readonly [number, number, number],
-	): void {
-		const uniform = this.#ensureUniformCapacity(Math.max(16, 4 * parameters.length))
-		this.#device.queue.writeBuffer(uniform, 0, Uint32Array.from(parameters))
-		const bg0 = this.#device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(0),
-			entries: bindings.map((resource, binding) => ({ binding, resource })),
-		})
-		const bg1 = this.#device.createBindGroup({
-			layout: pipeline.getBindGroupLayout(1),
-			entries: [
-				{
-					binding: 0,
-					resource: {
-						buffer: uniform,
-						offset: 0,
-						size: alignOffset(Math.max(16, 4 * parameters.length), 16),
-					},
-				},
-			],
-		})
-		const encoder = this.#device.createCommandEncoder()
-		const compute = encoder.beginComputePass()
-		compute.setPipeline(pipeline)
-		compute.setBindGroup(0, bg0)
-		compute.setBindGroup(1, bg1)
-		compute.dispatchWorkgroups(groups[0], groups[1], groups[2])
-		compute.end()
-		this.#device.queue.submit([encoder.finish()])
-	}
-
-	// Encodes one pass using cached storage and uniform bind groups.
-	#encodeCachedPass(
-		compute: GPUComputePassEncoder,
-		buffers: readonly GPUBuffer[],
-		pass: PassDispatch,
-		pipeline: GPUComputePipeline,
-		pipelineKey: string,
-		uniform: GPUBuffer,
-		uniformOffset: number,
-		uniformSize: number,
-	): void {
-		this.#bindCache.encode(this.#device, compute, {
-			pipeline,
-			key: pipelineKey,
-			storage: {
-				bindings: pass.bindings,
-				resolve: (index: number) => {
-					const buffer = buffers[index]
-					if (buffer === undefined) {
-						throw new InferError(
-							`A ${pass.program} pass binds device buffer ${index}; the forward holds ${buffers.length}.`,
-							{ code: 'ARGUMENT', context: { program: pass.program, buffer: index } },
-						)
-					}
-					return buffer
-				},
-				epoch: this.#bufferEpoch,
-			},
-			uniform: {
-				buffer: uniform,
-				offset: uniformOffset,
-				size: uniformSize,
-				epoch: this.#uniformEpoch,
-			},
-			groups: pass.groups,
-		})
-	}
-
-	// Runs steps + readout and reads back one contiguous byte range from buffer 0 using persistent
-	// uniform slabs, cached bind groups, and ping-pong staging buffers.
+	// Runs steps + readout and reads back one contiguous byte range from buffer 0.
 	async #run(
 		steps: ReadonlyArray<{
 			readonly ids?: readonly number[]
@@ -2401,7 +2317,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return results[0] ?? new ArrayBuffer(0)
 	}
 
-	// Runs steps + readout and reads back one or more byte windows from buffer 0 in one mapAsync.
+	// Runs steps + readout and reads back one or more byte windows from buffer 0 in one read, settling
+	// the expert ledger where the base routes experts.
 	async #runMulti(
 		steps: ReadonlyArray<{
 			readonly ids?: readonly number[]
@@ -2415,7 +2332,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
 	): Promise<readonly ArrayBuffer[]> {
-		const device = this.#device
 		const last = steps.length - 1
 		const runs = await Promise.all(
 			steps.map(async (step, index) => {
@@ -2428,15 +2344,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							: 1
 				const counts =
 					passes.length === 0 ? [] : computePassSubmissions(step.spans, rowCount, this.#chunk)
-				const resolved = await Promise.all(
-					passes.map(async (pass) => {
-						const [source, entry] = resolvePassShader(pass, this.#features)
-						return [pass, await this.#pipeline(pass), `${entry}\n${source}`] as const
-					}),
-				)
+				const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
 				return {
 					...step,
-					passes: resolved,
+					passes,
+					statements,
 					counts:
 						index === last && counts.length > 0
 							? counts.with(-1, (counts.at(-1) ?? 0) + readout.length)
@@ -2446,225 +2358,379 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		const alignment = device.limits.minUniformBufferOffsetAlignment
-		const prepared = runs.map((run) => {
-			if (run.passes.length === 0) {
-				return { ...run, values: new Uint32Array(0), stride: alignment }
-			}
-			const [values, stride] = buildPassUniforms(
-				run.passes.map(([pass]) => pass),
-				alignment,
-			)
-			return { ...run, values, stride }
-		})
 		const ledger = this.#ledgerReadback()
 		const windows = [...readbacks, ...ledger]
-		const totalReadBytes = windows.reduce((sum, [, len]) => sum + len, 0)
-		const staging = this.#acquireStaging(totalReadBytes)
-		try {
-			await this.#submit(prepared, staging, windows, check)
-		} catch (cause) {
-			await Promise.allSettled([device.popErrorScope(), device.popErrorScope()])
-			throw cause
-		}
-		const validation = device.popErrorScope()
-		const memory = device.popErrorScope()
-		const mapped = staging.mapAsync(PASS_USAGE.map).then(
-			() => [true, undefined] as const,
-			(cause: unknown) => [false, cause] as const,
+		const bytes = await this.#submit(runs, windows, check)
+		const [slices] = windows.reduce<[ArrayBuffer[], number]>(
+			([acc, cursor], [, length]) => {
+				const size = length >= 4 ? length : 0
+				acc.push(bytes.slice(cursor, cursor + size))
+				return [acc, cursor + size]
+			},
+			[[], 0],
 		)
-		const [invalid, exhausted, [readable, refusal]] = await Promise.all([
-			validation,
-			memory,
-			mapped,
-		])
-		const slices: ArrayBuffer[] = []
-		if (readable) {
-			try {
-				const range = staging.getMappedRange(0, totalReadBytes)
-				let cursor = 0
-				for (let i = 0; i < windows.length; i += 1) {
-					const len = windows[i]?.[1] ?? 0
-					slices.push(range.slice(cursor, cursor + len))
-					cursor += len
-				}
-			} finally {
-				staging.unmap()
-			}
-		}
-		const error = invalid ?? exhausted
-		if (error !== null || !readable) {
-			const lost = await this.#readLoss()
-			const named =
-				lost === undefined
-					? ''
-					: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
-			throw new InferError(
-				`The graphics device refused the forward: ${error?.message ?? 'its readback could not be mapped'}${named}.`,
-				{
-					code: 'DEVICE',
-					context: {
-						passes: prepared.reduce((sum, run) => sum + run.passes.length, 0),
-						...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
-					},
-					cause: error ?? refusal,
-				},
-			)
-		}
 		const words = ledger.length === 0 ? undefined : slices.at(-1)
 		if (words !== undefined) this.#settleLedger(new Uint32Array(words))
 		check()
 		return ledger.length === 0 ? slices : slices.slice(0, -1)
 	}
 
-	// Submits each pass step using the persistent uniform slab and cached bind groups.
+	// Submits each run's pass groups as one `@orkestrel/wgsl` batch each, recording each run inside
+	// its own synchronous pair of error scopes, with the windows read in the last run's last batch,
+	// and resolves to the windows' bytes, packed in order.
 	async #submit(
 		runs: ReadonlyArray<{
 			readonly ids?: readonly number[]
 			readonly residualRows?: Float32Array<ArrayBuffer>
 			readonly rotarySlice?: Float32Array<ArrayBuffer>
-			readonly passes: ReadonlyArray<
-				readonly [pass: PassDispatch, pipeline: GPUComputePipeline, key: string]
-			>
+			readonly passes: readonly PassDispatch[]
+			readonly statements: ReadonlyArray<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
 			readonly counts: readonly number[]
-			readonly values: Uint32Array<ArrayBuffer>
-			readonly stride: number
 			readonly keepDeltaRound?: boolean
 		}>,
-		staging: GPUBuffer,
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
-	): Promise<void> {
+	): Promise<ArrayBuffer> {
 		const device = this.#device
 		const [state] = this.#buffers
 		const { activations, residual, normed, projected } = this.#layout
 		const last = runs.length - 1
 		const delta = this.#context.architecture.delta
 		const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
-		this.#clearLedger()
-		for (const [index, run] of runs.entries()) {
-			const { ids, residualRows, rotarySlice, passes, counts, values, stride, keepDeltaRound } = run
-			if (index > 0) {
-				await device.queue.onSubmittedWorkDone()
-				check()
-				checkDestroyed(this.#destroyed, 'The forward')
-			}
-			const rotaryOverride =
-				rotarySlice === undefined
-					? undefined
-					: this.#ensureRotaryOverrideBuffer(rotarySlice.byteLength)
-			if (rotaryOverride !== undefined && rotarySlice !== undefined) {
-				device.queue.writeBuffer(rotaryOverride, 0, rotarySlice)
-			}
-			const buffers = this.#activeBuffers(rotaryOverride)
-			if (ids !== undefined && ids.length > 0) {
-				device.queue.writeBuffer(state, 4 * (activations + normed), Uint32Array.from(ids))
-			} else if (residualRows !== undefined && residualRows.byteLength > 0) {
-				device.queue.writeBuffer(state, 4 * (activations + residual), residualRows)
-			}
-			const uniform =
-				values.byteLength > 0 ? this.#ensureUniformCapacity(values.byteLength) : this.#uniformBuffer
-			if (values.byteLength > 0) {
-				device.queue.writeBuffer(uniform, 0, values)
-			}
-			const roundBuf = keepDeltaRound === true ? this.#ensureRoundBuffer() : undefined
-			const groups = counts.map(
-				(size, group) =>
-					[counts.slice(0, group).reduce((sum, count) => sum + count, 0), size] as const,
-			)
-			let deltaRoundIndex = 0
-			const roundRowCount =
-				ids !== undefined
-					? ids.length
-					: residualRows !== undefined
-						? residualRows.length / this.#context.architecture.dimension
-						: 0
-			for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
-				const range = groups[gIdx]
-				if (range === undefined) continue
-				const [start, size] = range
-				const encoder = device.createCommandEncoder()
-				const slice = passes.slice(start, start + size)
-				if (roundBuf !== undefined && slice.some(([pass]) => pass.program === 'convolve')) {
-					let openPass: GPUComputePassEncoder | undefined = encoder.beginComputePass()
-					for (let slot = 0; slot < slice.length; slot += 1) {
-						const item = slice[slot]
-						if (item === undefined) continue
-						const [pass, pipeline, key] = item
-						if (pass.program === 'convolve' && roundRowCount > 0) {
-							openPass.end()
-							encoder.copyBufferToBuffer(
-								state,
-								4 * (activations + projected),
-								roundBuf,
-								4 * deltaRoundIndex * ROUND_ROWS * deltaStride,
-								4 * roundRowCount * deltaStride,
-							)
-							deltaRoundIndex += 1
-							openPass = encoder.beginComputePass()
+		return this.#finishBatches(async (executions) => {
+			const reads: Array<Promise<ArrayBuffer>> = []
+			for (const [index, run] of runs.entries()) {
+				const { ids, residualRows, rotarySlice, passes, statements, counts, keepDeltaRound } = run
+				if (index > 0) await device.queue.onSubmittedWorkDone()
+				const { read } = await this.#scoped('forward', passes.length, () => {
+					if (index === 0) {
+						this.#clearLedger()
+					} else {
+						check()
+						checkDestroyed(this.#destroyed, 'The forward')
+					}
+					const rotaryOverride =
+						rotarySlice === undefined
+							? undefined
+							: this.#ensureRotaryOverrideBuffer(rotarySlice.byteLength)
+					if (rotaryOverride !== undefined && rotarySlice !== undefined) {
+						device.queue.writeBuffer(rotaryOverride, 0, rotarySlice)
+					}
+					const buffers = this.#activeBuffers(rotaryOverride)
+					if (ids !== undefined && ids.length > 0) {
+						device.queue.writeBuffer(state, 4 * (activations + normed), Uint32Array.from(ids))
+					} else if (residualRows !== undefined && residualRows.byteLength > 0) {
+						device.queue.writeBuffer(state, 4 * (activations + residual), residualRows)
+					}
+					const roundBuf = keepDeltaRound === true ? this.#ensureRoundBuffer() : undefined
+					const roundRowCount =
+						ids !== undefined
+							? ids.length
+							: residualRows !== undefined
+								? residualRows.length / this.#context.architecture.dimension
+								: 0
+					// A run with no pass submits nothing, unless it is the last, whose batch reads the windows.
+					const groups = counts.length > 0 ? counts : index === last ? [0] : []
+					const groupPlans = groups.reduce<{
+						readonly start: number
+						readonly deltaRound: number
+						readonly items: ReadonlyArray<{
+							readonly group: number
+							readonly start: number
+							readonly end: number
+							readonly deltaRoundBase: number
+						}>
+					}>(
+						(acc, size, group) => {
+							const end = acc.start + size
+							const convolves =
+								roundBuf !== undefined && roundRowCount > 0
+									? passes.slice(acc.start, end).filter((pass) => pass.program === 'convolve')
+											.length
+									: 0
+							return {
+								start: end,
+								deltaRound: acc.deltaRound + convolves,
+								items: [
+									...acc.items,
+									{ group, start: acc.start, end, deltaRoundBase: acc.deltaRound },
+								],
+							}
+						},
+						{ start: 0, deltaRound: 0, items: [] },
+					).items
+					const finalRead: Array<Promise<ArrayBuffer>> = []
+					for (const item of groupPlans) {
+						const batch = this.#session.batch()
+						try {
+							const convolveSlots =
+								roundBuf !== undefined && roundRowCount > 0
+									? passes
+											.slice(item.start, item.end)
+											.flatMap((pass, offset) =>
+												pass.program === 'convolve' ? [item.start + offset] : [],
+											)
+									: []
+							const segmentStarts = [item.start, ...convolveSlots]
+							const segmentEnds = [...convolveSlots, item.end]
+							for (const [seg, segStart] of segmentStarts.entries()) {
+								const segEnd = segmentEnds[seg] ?? item.end
+								this.#encodePasses(
+									batch,
+									statements.slice(segStart, segEnd),
+									passes.slice(segStart, segEnd),
+									buffers,
+								)
+								if (seg < convolveSlots.length && roundBuf !== undefined) {
+									batch.copy(
+										{ buffer: state, offset: 4 * (activations + projected) },
+										{
+											buffer: roundBuf,
+											offset: 4 * (item.deltaRoundBase + seg) * ROUND_ROWS * deltaStride,
+										},
+										4 * roundRowCount * deltaStride,
+									)
+								}
+							}
+							if (index === last && item.group === groupPlans.length - 1) {
+								const captured = this.#recordState(batch, readbacks)
+								if (captured !== undefined) finalRead.push(captured)
+							}
+							batch.submit()
+						} catch (cause) {
+							if (!batch.submitted) batch.abort()
+							throw cause
 						}
-						this.#encodeCachedPass(
-							openPass,
-							buffers,
-							pass,
-							pipeline,
-							key,
-							uniform,
-							(start + slot) * stride,
-							stride,
-						)
+						executions.push(this.#settle(batch))
 					}
-					openPass.end()
-				} else {
-					const compute = encoder.beginComputePass()
-					for (let slot = 0; slot < slice.length; slot += 1) {
-						const item = slice[slot]
-						if (item === undefined) continue
-						const [pass, pipeline, key] = item
-						this.#encodeCachedPass(
-							compute,
-							buffers,
-							pass,
-							pipeline,
-							key,
-							uniform,
-							(start + slot) * stride,
-							stride,
-						)
-					}
-					compute.end()
-				}
-				if (index === last && gIdx === groups.length - 1) {
-					let dstOff = 0
-					for (let rIdx = 0; rIdx < readbacks.length; rIdx += 1) {
-						const entry = readbacks[rIdx]
-						if (entry === undefined) continue
-						const [srcOff, len] = entry
-						if (len > 0) {
-							encoder.copyBufferToBuffer(state, srcOff, staging, dstOff, len)
-							dstOff += len
-						}
-					}
-				}
-				device.queue.submit([encoder.finish()])
+					return { read: finalRead.at(-1) }
+				})
+				if (read !== undefined) reads.push(read)
 			}
-			if (index === last && groups.length === 0) {
-				const encoder = device.createCommandEncoder()
-				let dstOff = 0
-				for (let rIdx = 0; rIdx < readbacks.length; rIdx += 1) {
-					const entry = readbacks[rIdx]
-					if (entry === undefined) continue
-					const [srcOff, len] = entry
-					if (len > 0) {
-						encoder.copyBufferToBuffer(state, srcOff, staging, dstOff, len)
-						dstOff += len
-					}
-				}
-				device.queue.submit([encoder.finish()])
-			}
+			await Promise.all(executions)
+			const pending = reads.at(-1)
+			return pending === undefined ? new ArrayBuffer(0) : await pending
+		})
+	}
+
+	// Runs one command after every command before it settles, keeping the queue alive past a rejection.
+	#serialize<T>(work: () => Promise<T>): Promise<T> {
+		const run = this.#tail.then(work)
+		this.#tail = run.then(
+			() => undefined,
+			() => undefined,
+		)
+		return run
+	}
+
+	// Picks the `@orkestrel/wgsl` program a planned pass runs from `FORWARD_FAMILIES` or
+	// `FORWARD_PROGRAMS`, narrowing each selection on its program.
+	#selectProgram(pass: PassDispatch): WGSLProgram {
+		const selection = resolvePassProgram(pass)
+		switch (selection.program) {
+			case 'multiply':
+				return FORWARD_FAMILIES.multiply[selection.format][selection.entry]
+			case 'transpose':
+				return FORWARD_FAMILIES.transpose[selection.format][selection.entry]
+			case 'embed':
+				return FORWARD_FAMILIES.embed[selection.format][selection.entry]
+			case 'expert':
+				return FORWARD_FAMILIES.expert[selection.format][selection.entry]
+			case 'rotate':
+				return FORWARD_PROGRAMS.rotate[selection.entry]
+			case 'lora':
+				return FORWARD_PROGRAMS.lora[selection.entry]
+			case 'select':
+				return FORWARD_PROGRAMS.select[selection.entry]
+			case 'adamw':
+				return FORWARD_PROGRAMS.adamw[selection.entry]
+			case 'route':
+				return FORWARD_PROGRAMS.route[selection.entry]
+			default:
+				return FORWARD_PROGRAMS[selection.program].main
 		}
+	}
+
+	// Prepares a program's statement once per program name on the session, dropping a failed
+	// preparation so a later call retries it.
+	#prepareNamed(program: WGSLProgram): Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>> {
+		const known = this.#statements.get(program.name)
+		if (known !== undefined) return known
+		const prepared = this.#session.prepare(program).catch((cause: unknown) => {
+			this.#statements.delete(program.name)
+			throw wrapWGSLError(cause)
+		})
+		this.#statements.set(program.name, prepared)
+		return prepared
+	}
+
+	// Prepares the statement of the program a planned pass runs.
+	#preparePass(pass: PassDispatch): Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>> {
+		return this.#prepareNamed(this.#selectProgram(pass))
+	}
+
+	// Records each pass as one dispatch of its prepared statement, bound to the device buffers its
+	// bindings index.
+	#encodePasses(
+		batch: WGSLBatchInterface,
+		statements: ReadonlyArray<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>,
+		passes: readonly PassDispatch[],
+		buffers: readonly GPUBuffer[],
+	): void {
+		for (const [index, pass] of passes.entries()) {
+			const statement = statements[index]
+			if (statement === undefined) {
+				throw new InferError(
+					`A graphics forward ${pass.program} pass holds no prepared statement.`,
+					{
+						code: 'ARGUMENT',
+						context: { program: pass.program },
+					},
+				)
+			}
+			const { program } = statement
+			batch.encode(
+				statement.bind(buildPassBuffers(program, pass.bindings, buffers)),
+				buildPassValues(program.uniform.struct, pass.parameters),
+				pass.groups,
+			)
+		}
+	}
+
+	// Records reads of byte ranges of buffer 0 on a batch: one range reads directly, and several
+	// gather through the scratch buffer into one read; a range under 4 bytes reads nothing.
+	#recordState(
+		batch: WGSLBatchInterface,
+		ranges: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
+	): Promise<ArrayBuffer> | undefined {
+		const [state] = this.#buffers
+		const windows = ranges.filter(([, length]) => length >= 4)
+		const [first] = windows
+		if (first === undefined) return undefined
+		if (windows.length === 1) return batch.read(state, first[0], first[1])
+		const total = windows.reduce((sum, [, length]) => sum + length, 0)
+		const scratch = this.#ensureScratchBuffer(total)
+		windows.reduce((cursor, [offset, length]) => {
+			batch.copy({ buffer: state, offset }, { buffer: scratch, offset: cursor }, length)
+			return cursor + length
+		}, 0)
+		return batch.read(scratch, 0, total)
+	}
+
+	// Reads byte ranges of buffer 0 in one batch, packed in order; a range under 4 bytes reads nothing.
+	async #readState(
+		ranges: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
+	): Promise<ArrayBuffer> {
+		if (ranges.every(([, length]) => length < 4)) return new ArrayBuffer(0)
+		return this.#finishBatches(async (executions) => {
+			const { read } = await this.#scoped('read', 0, () => {
+				const batch = this.#session.batch()
+				try {
+					const bytes = this.#recordState(batch, ranges)
+					batch.submit()
+					executions.push(this.#settle(batch))
+					return { read: bytes }
+				} catch (cause) {
+					if (!batch.submitted) batch.abort()
+					throw cause
+				}
+			})
+			await Promise.all(executions)
+			return read === undefined ? new ArrayBuffer(0) : await read
+		})
+	}
+
+	// Awaits submitted batch settlements on failure and maps any refusal cleanly.
+	async #finishBatches<T>(
+		work: (executions: Array<Promise<void>>) => Promise<T>,
+		onRefuse?: () => void,
+	): Promise<T> {
+		const executions: Array<Promise<void>> = []
+		try {
+			return await work(executions)
+		} catch (cause) {
+			await Promise.allSettled(executions)
+			onRefuse?.()
+			throw await this.#refuse(cause)
+		}
+	}
+
+	// Captures a synchronous callback result or thrown error without spanning an await.
+	#runScoped<T>(
+		record: () => T,
+	): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly cause: unknown } {
+		try {
+			return { ok: true, value: record() }
+		} catch (cause) {
+			return { ok: false, cause }
+		}
+	}
+
+	// Runs a synchronous recording between a pushed `out-of-memory` and `validation` error scope pair,
+	// popping both before any await, and refuses with DEVICE when either scope caught an error.
+	async #scoped<T>(phase: string, dispatches: number, record: () => T): Promise<T> {
+		const device = this.#device
+		device.pushErrorScope('out-of-memory')
+		device.pushErrorScope('validation')
+		const outcome = this.#runScoped(record)
+		const validation = device.popErrorScope()
+		const memory = device.popErrorScope()
+		const scopes = Promise.all([validation, memory])
+		if (!outcome.ok) {
+			await scopes.catch(() => undefined)
+			throw await this.#refuse(outcome.cause)
+		}
+		const [invalid, exhausted] = await scopes
+		const error = invalid ?? exhausted
+		if (error === null) return outcome.value
+		const lost = await this.#readLoss()
+		const named =
+			lost === undefined
+				? ''
+				: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
+		throw new InferError(
+			`The graphics device refused the ${phase} work: ${error.message}${named}.`,
+			{
+				code: 'DEVICE',
+				context: {
+					phase,
+					passes: dispatches,
+					...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
+				},
+				cause: error,
+			},
+		)
+	}
+
+	// Resolves when the device finishes a submitted batch, and refuses as `#refuse` maps the batch's
+	// failure; the returned promise counts as handled, so a caller may await it after a later failure.
+	#settle(batch: WGSLBatchInterface): Promise<void> {
+		const settled = batch.execute().catch(async (cause: unknown) => {
+			throw await this.#refuse(cause)
+		})
+		settled.catch(() => undefined)
+		return settled
+	}
+
+	// Maps a failure of `@orkestrel/wgsl` work to an infer error as `wrapWGSLError` does, naming the
+	// device's loss in a DEVICE refusal; any other failure passes through unchanged.
+	async #refuse(cause: unknown): Promise<unknown> {
+		if (!isWGSLError(cause)) return cause
+		const error = wrapWGSLError(cause)
+		if (error.code !== 'DEVICE') return error
+		const lost = await this.#readLoss()
+		if (lost === undefined) return error
+		return new InferError(
+			`The graphics device refused the work: ${error.message}; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}.`,
+			{
+				code: 'DEVICE',
+				context: {
+					...error.context,
+					lost: { reason: lost.reason, message: lost.message },
+				},
+				cause,
+			},
+		)
 	}
 
 	// Clears GPU batch slot tracking metadata after adapter/section swaps, resizing, or errors.
@@ -2726,7 +2792,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchReadoutBuffer?.destroy()
 		this.#batchReadoutBuffer = createPassBuffer(this.#device, needed)
 		this.#batchReadoutCapacity = needed
-		this.#invalidateStorageBindGroups()
 		return this.#batchReadoutBuffer
 	}
 
@@ -3496,53 +3561,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			}
 		}
 		return { ops, kvReadbacks, deltaReadbacks }
-	}
-
-	// Encodes interleaved compute passes and GPU-to-GPU copies into one single `GPUCommandEncoder`.
-	#encodeBatchOps(
-		encoder: GPUCommandEncoder,
-		ops: ReadonlyArray<
-			| { readonly op: 'pass'; readonly pass: PassDispatch }
-			| {
-					readonly op: 'copy'
-					readonly src: GPUBuffer
-					readonly srcOff: number
-					readonly dst: GPUBuffer
-					readonly dstOff: number
-					readonly bytes: number
-			  }
-		>,
-		resolved: ReadonlyArray<
-			readonly [pass: PassDispatch, pipeline: GPUComputePipeline, key: string]
-		>,
-		buffers: readonly GPUBuffer[],
-		uniform: GPUBuffer,
-		uniformStride: number,
-	): void {
-		let openPass: GPUComputePassEncoder | undefined = undefined
-		let passCursor = 0
-		for (let index = 0; index < ops.length; index += 1) {
-			const item = ops[index]
-			if (item === undefined) continue
-			if (item.op === 'copy') {
-				if (openPass !== undefined) {
-					openPass.end()
-					openPass = undefined
-				}
-				if (item.bytes > 0) {
-					encoder.copyBufferToBuffer(item.src, item.srcOff, item.dst, item.dstOff, item.bytes)
-				}
-				continue
-			}
-			const resolvedPass = resolved[passCursor]
-			const offset = passCursor * uniformStride
-			passCursor += 1
-			if (resolvedPass === undefined) continue
-			const [pass, pipeline, key] = resolvedPass
-			if (openPass === undefined) openPass = encoder.beginComputePass()
-			this.#encodeCachedPass(openPass, buffers, pass, pipeline, key, uniform, offset, uniformStride)
-		}
-		openPass?.end()
 	}
 
 	// Returns how the device was lost, when it is lost by the time the host's queued tasks have run.

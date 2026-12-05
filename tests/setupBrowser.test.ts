@@ -1,7 +1,8 @@
 import type { PassCase } from './setup.js'
 import type { PassDevice } from './setupBrowser.js'
 import { requireValue } from '@orkestrel/test'
-import { PASS_USAGE, readArchitecture, readGGUFHeader } from '@src/core'
+import { createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
+import { createPassBuffer, PASS_USAGE, readArchitecture, readGGUFHeader } from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { commands } from 'vitest/browser'
 import {
@@ -25,20 +26,23 @@ import {
 	collectBrowserRoutingMatrixCases,
 	computeNormedSpread,
 	computeResidualGap,
-	createIncrementPipeline,
+	createAbortingSource,
+	executePassCaseSteps,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
 	openPassDevice,
 	readBrowserRoutingMatrix,
+	readCaseStatement,
 	readPageAdapter,
 	readPageAgreement,
 	readPageGeneration,
 	readPageKernels,
-	readPassPipeline,
 	readServedBytes,
 	readServedCount,
 	recordDevice,
+	runBrowserRoutingMatrixCell,
 	runPassCase,
+	selectCaseProgram,
 } from './setupBrowser.js'
 
 // The harness's page arms on tiny inputs in this unisolated page, so none starts Web Workers; the
@@ -208,26 +212,6 @@ describe('recordDevice', () => {
 	})
 })
 
-describe('readPassPipeline', () => {
-	const held: { opened?: PassDevice } = {}
-	beforeAll(async () => {
-		held.opened = await openPassDevice()
-	})
-
-	it('returns one pipeline per source and entry, and another for a rewritten source', async () => {
-		const { device, limits } = requireValue(held.opened, 'the pass device')
-		const kase = buildPassKernelCase('normalize rows', limits)
-		const pass = requireValue(kase.steps[0]?.passes[0], 'the normalize pass')
-		const memo = new Map<string, Promise<GPUComputePipeline>>()
-		const first = await readPassPipeline(device, memo, pass, undefined)
-		expect(await readPassPipeline(device, memo, pass, undefined)).toBe(first)
-		expect(memo.size).toBe(1)
-		const rewritten = await readPassPipeline(device, memo, pass, (source) => `${source}\n`)
-		expect(rewritten).not.toBe(first)
-		expect(memo.size).toBe(2)
-	})
-})
-
 describe('runPassCase', () => {
 	const held: { opened?: PassDevice } = {}
 	beforeAll(async () => {
@@ -264,11 +248,19 @@ describe('runPassCase', () => {
 		await expect(runPassCase(device, overrun)).rejects.toThrow('overrun state: ')
 	})
 
-	it('compiles each source as the rewrite leaves it', async () => {
+	it('compiles each program as the rewrite leaves it', async () => {
 		const { device, limits } = requireValue(held.opened, 'the pass device')
 		const kase = buildPassKernelCase('normalize rows', limits)
 		await expect(
-			runPassCase(device, kase, (source) => `${source}\nnot a declaration`),
+			runPassCase(device, kase, (program) =>
+				createWGSLProgram({
+					name: program.name,
+					entry: { ...program.entry, source: `${program.entry.source}\nnot a declaration` },
+					slots: program.slots,
+					uniform: program.uniform,
+					uses: program.fragments,
+				}),
+			),
 		).rejects.toMatchObject({ code: 'DEVICE' })
 	})
 })
@@ -418,14 +410,50 @@ describe('computeResidualGap', () => {
 	})
 })
 
-describe('createIncrementPipeline', () => {
-	it('compiles a valid two-group storage+uniform increment pipeline on a live WebGPU device', async () => {
-		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
-		device.pushErrorScope('validation')
-		const pipeline = await createIncrementPipeline(device)
-		expect(pipeline.getBindGroupLayout(0)).toBeDefined()
-		expect(pipeline.getBindGroupLayout(1)).toBeDefined()
-		expect(await device.popErrorScope()).toBeNull()
+describe('selectCaseProgram, readCaseStatement, and executePassCaseSteps', () => {
+	it('selects, prepares, memoizes, and executes pass case steps on a live WebGPU session', async () => {
+		const { device, limits } = await openPassDevice()
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		const buffer = createPassBuffer(device, 16)
+		onTestFinished(async () => {
+			await session.destroy()
+			buffer.destroy()
+			device.destroy()
+		})
+		const kase = buildPassKernelCase('normalize rows', limits)
+		const dispatch = requireValue(kase.steps[0]?.passes[0], 'normalize dispatch')
+		const selected = selectCaseProgram(dispatch)
+		expect(selected.name).toBe('normalize.main')
+		const memo = new Map<string, ReturnType<typeof session.prepare>>()
+		const first = readCaseStatement(session, memo, dispatch, undefined)
+		const second = readCaseStatement(session, memo, dispatch, undefined)
+		expect(first).toBe(second)
+		await first
+		const writtenCase: PassCase = {
+			name: 'step helper write',
+			buffers: [new Uint8Array(Float32Array.of(1, 2, 3, 4).buffer)],
+			steps: [{ writes: [[0, 4, new Uint8Array(Float32Array.of(9).buffer)]], passes: [] }],
+			output: [1, 3],
+			reference: Float64Array.of(9, 3, 4),
+			bounds: Float64Array.of(0, 0, 0),
+			width: 3,
+		}
+		device.queue.writeBuffer(buffer, 0, requireValue(writtenCase.buffers[0]))
+		const out = await executePassCaseSteps(device, session, [buffer], writtenCase, undefined)
+		expect(Array.from(new Float32Array(out))).toStrictEqual([9, 3, 4])
+	})
+})
+
+describe('createAbortingSource and runBrowserRoutingMatrixCell', () => {
+	it('aborts past the byte cutoff and records one browser routing matrix cell', async () => {
+		const stop = new AbortController()
+		const source = createAbortingSource(new Uint8Array([1, 2, 3, 4, 5, 6]), 4, stop)
+		expect(Array.from(await source.read(0, 2, stop.signal))).toStrictEqual([1, 2])
+		expect(stop.signal.aborted).toBe(false)
+		await expect(source.read(4, 2, stop.signal)).rejects.toMatchObject({ code: 'ABORT' })
+		expect(stop.signal.aborted).toBe(true)
+		const cell = await runBrowserRoutingMatrixCell('clear', 'cold', new Uint8Array(128))
+		expect(cell.subject).toStrictEqual({ device: 'clear', cache: 'cold' })
+		expect(cell.observed['refusal']).toBe('clear')
 	})
 })

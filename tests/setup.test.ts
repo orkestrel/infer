@@ -316,6 +316,8 @@ import {
 	buildMoEBase,
 	computeMoEReference,
 	createRecordingExpertPager,
+	RecordingExpertPager,
+	waitAbortableDelay,
 	SilentPager,
 	stageNothing,
 	verifyNothing,
@@ -2954,5 +2956,37 @@ describe('setup MoE fixtures', () => {
 			),
 		).toBe(true)
 		expect(isExpertPager({ verify: verifyNothing })).toBe(false)
+	})
+})
+
+describe('waitAbortableDelay', () => {
+	it('resolves after the delay and rejects with ABORT when cancelled before or during the wait', async () => {
+		await expect(waitAbortableDelay(1)).resolves.toBeUndefined()
+		const already = new AbortController()
+		already.abort()
+		await expect(waitAbortableDelay(50, already.signal)).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ABORT',
+		})
+		const live = new AbortController()
+		const pending = waitAbortableDelay(500, live.signal)
+		live.abort()
+		await expect(pending).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ABORT',
+		})
+	})
+})
+
+describe('RecordingExpertPager', () => {
+	it('records staged experts and verification counts directly on an instance', () => {
+		const pager = new RecordingExpertPager()
+		pager.stage(0, [1, 3, 1])
+		const first = pager.verify(0, [1, 2])
+		expect(first).toStrictEqual({ hits: 1, misses: 1 })
+		expect(pager.stages).toStrictEqual([{ layer: 0, experts: [1, 3, 1] }])
+		expect(pager.verifications).toStrictEqual([
+			{ layer: 0, experts: [1, 2], result: { hits: 1, misses: 1 } },
+		])
 	})
 })

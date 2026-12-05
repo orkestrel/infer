@@ -1,12 +1,13 @@
 import type { PassDevice } from '../../../setupBrowser.js'
 import { requireValue } from '@orkestrel/test'
+import { createWGSLFragment, createWGSLProgram } from '@orkestrel/wgsl'
 import {
 	buildExpertPass,
 	buildFactorPass,
 	buildMixturePass,
 	buildRoutePasses,
 	computeExpertRoute,
-	MULTIPLY_SOURCES,
+	FORWARD_FRAGMENTS,
 	PASS_PROGRAMS,
 	planPasses,
 	repackQ8_0Run,
@@ -38,7 +39,7 @@ import { openPassDevice, runPassCase } from '../../../setupBrowser.js'
 // Both suites run on the one device the first of them opens.
 const held: { opened?: PassDevice } = {}
 
-describe('PASS_SOURCES', { timeout: 120_000 }, () => {
+describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 	beforeAll(async () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
@@ -325,11 +326,27 @@ describe('PASS_SOURCES', { timeout: 120_000 }, () => {
 	it('lands a nibble swap in the Q4_K unpack past its bound', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
 		const [order, swapped] = PASS_NIBBLES
-		expect(MULTIPLY_SOURCES.Q4_K.replace(order, swapped)).not.toBe(MULTIPLY_SOURCES.Q4_K)
+		const reader = FORWARD_FRAGMENTS.readerQ4_K
+		expect(reader.source.replace(order, swapped)).not.toBe(reader.source)
+		const mutatedReader = createWGSLFragment({
+			name: reader.name,
+			source: reader.source.replace(order, swapped),
+			uses: [...reader.uses],
+		})
 		const kase = buildMultiplyCase('Q4_K', 3, opened.limits)
 		const check = checkPassOutput(
 			kase,
-			await runPassCase(opened.device, kase, (source) => source.replace(order, swapped)),
+			await runPassCase(opened.device, kase, (program) =>
+				createWGSLProgram({
+					name: program.name,
+					entry: program.entry,
+					slots: program.slots,
+					uniform: program.uniform,
+					uses: program.fragments.map((fragment) =>
+						fragment === reader ? mutatedReader : fragment,
+					),
+				}),
+			),
 		)
 		expect(check.ratio).toBeGreaterThan(1)
 	})
