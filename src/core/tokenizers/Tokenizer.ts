@@ -49,6 +49,7 @@ export class Tokenizer implements TokenizerInterface {
 	readonly #end: number | undefined
 	readonly #ends: readonly number[]
 	readonly #template: string | undefined
+	readonly #byteCache: Array<Uint8Array<ArrayBuffer> | undefined>
 	readonly #span: number
 
 	/**
@@ -94,7 +95,8 @@ export class Tokenizer implements TokenizerInterface {
 		this.#end = end
 		this.#ends = Object.freeze(collectEndTokens(tokens, declared))
 		this.#template = template
-		this.#span = tokens.reduce((longest, _, id) => Math.max(longest, this.bytes(id).length), 0)
+		this.#byteCache = Array.from({ length: this.#tokens.length })
+		this.#span = tokens.reduce((longest, _, id) => Math.max(longest, this.#readBytes(id).length), 0)
 	}
 
 	/** Holds the most UTF-8 bytes of text one token stands for. */
@@ -131,10 +133,15 @@ export class Tokenizer implements TokenizerInterface {
 	}
 
 	decode(tokens: readonly number[]): string {
-		return new TextDecoder().decode(joinBytes(tokens.map((id) => this.bytes(id))))
+		return new TextDecoder().decode(joinBytes(tokens.map((id) => this.#readBytes(id))))
 	}
 
 	bytes(token: number): Uint8Array<ArrayBuffer> {
+		return this.#readBytes(token).slice()
+	}
+
+	// Returns the cached byte slice for `token`, decoding and caching it on first access.
+	#readBytes(token: number): Uint8Array<ArrayBuffer> {
 		const text = Number.isInteger(token) ? this.#tokens[token] : undefined
 		if (text === undefined) {
 			throw new InferError(
@@ -142,13 +149,18 @@ export class Tokenizer implements TokenizerInterface {
 				{ code: 'ARGUMENT', context: { id: token, size: this.#tokens.length } },
 			)
 		}
-		if (this.#specials.has(token)) return UTF8_ENCODER.encode(text)
-		return joinBytes(
-			Array.from(text, (character) => {
-				const byte = this.#values.get(character)
-				return byte === undefined ? UTF8_ENCODER.encode(character) : Uint8Array.of(byte)
-			}),
-		)
+		const cached = this.#byteCache[token]
+		if (cached !== undefined) return cached
+		const resolved = this.#specials.has(token)
+			? UTF8_ENCODER.encode(text)
+			: joinBytes(
+					Array.from(text, (character) => {
+						const byte = this.#values.get(character)
+						return byte === undefined ? UTF8_ENCODER.encode(character) : Uint8Array.of(byte)
+					}),
+				)
+		this.#byteCache[token] = resolved
+		return resolved
 	}
 
 	// Splits text by each pattern in turn, then encodes each piece.

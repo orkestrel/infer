@@ -1,4 +1,5 @@
 import { availableParallelism } from 'node:os'
+import type { ExpertCommand } from '@src/core'
 import { captureError, requireValue, waitForCondition, waitForDelay } from '@orkestrel/test'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import {
@@ -45,6 +46,7 @@ import {
 	THROWING_PROGRAM,
 	TICK_WAIT,
 	TICKING_PROGRAM,
+	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 
 const ACTIVATIONS = computeActivationOffset(TEST_ARCHITECTURE, 48)
@@ -912,5 +914,153 @@ describe('NodeThreadHost', () => {
 				),
 			).toBe(true)
 		}
+	})
+
+	it('keeps tail-share attend, gate, rotate, add, scaled add, scatter experts, and clamped single-token dispatches bit-identical to SerialExecutor on 15 workers', async () => {
+		const size = 15
+		const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+		const base = layout.activations
+		// The weights region holds over 86,000 floats, room for the two 16,384-element slices of a
+		// dispatched add.
+		const wide = layout.weights / 4
+		const threaded = createContext({ shared: true })
+		const serialCtx = createContext({ shared: false })
+		const executor = new ThreadExecutor(new NodeThreadHost({ size, timeout: 10_000 }))
+		const serial = new SerialExecutor()
+		onTestFinished(async () => {
+			await serial.destroy()
+			await executor.destroy()
+		})
+		await Promise.all([executor.start(threaded), serial.start(serialCtx)])
+		for (const activeExec of [executor, serial]) {
+			activeExec.multiply({ ...MULTIPLY, count: 1 })
+			activeExec.gate(GATE)
+			activeExec.attend(ATTEND)
+			activeExec.rotate({
+				base: base + 1024,
+				stride: 64,
+				heads: 4,
+				head: 16,
+				pairs: 4,
+				interleaved: true,
+				table: layout.quantized,
+				count: 10,
+			})
+			activeExec.add({ base: base + 5120, source: base + 9000, length: 2048 })
+			activeExec.add({ base: base + 12_000, source: base + 15_000, length: 2048, scale: 0.5 })
+			activeExec.add({ base: wide, source: wide + 16_384, length: 16_384, scale: 0.5 })
+		}
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + 4096, MULTIPLY.rows),
+				readRegion(serialCtx.memory, ACTIVATIONS + 4096, MULTIPLY.rows),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + GATE.output, GATED),
+				readRegion(serialCtx.memory, ACTIVATIONS + GATE.output, GATED),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ATTENTION, OUTPUTS),
+				readRegion(serialCtx.memory, ATTENTION, OUTPUTS),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 1024, 10 * 64),
+				readRegion(serialCtx.memory, base + 1024, 10 * 64),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 5120, 2048),
+				readRegion(serialCtx.memory, base + 5120, 2048),
+			),
+		).toBe(true)
+		// A length of 2,048 runs inline on the calling thread; 16,384 dispatches across the workers.
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 12_000, 2048),
+				readRegion(serialCtx.memory, base + 12_000, 2048),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, wide, 16_384),
+				readRegion(serialCtx.memory, wide, 16_384),
+			),
+		).toBe(true)
+		const moeLayout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
+		const scratch = requireValue(moeLayout.experts, 'the expert scratch')
+		const moeThreaded = createContext({
+			architecture: TINY_MOE_ARCHITECTURE,
+			limit: 8,
+			shared: true,
+		})
+		const moeSerial = createContext({
+			architecture: TINY_MOE_ARCHITECTURE,
+			limit: 8,
+			shared: false,
+		})
+		for (const context of [moeThreaded, moeSerial]) {
+			const ints = new Int32Array(context.memory.buffer)
+			const floats = new Float32Array(context.memory.buffer)
+			for (let index = 0; index < 8; index += 1) {
+				ints[moeLayout.activations + scratch.routes + index] = index % 4
+				floats[moeLayout.activations + scratch.weights + index] = ((index % 3) + 1) * 0.25
+			}
+		}
+		// Each expert holds 16 rows of 32 F32 columns in the gate and up stacks, and 32 rows of 16 in
+		// the down stack.
+		const command: ExpertCommand = {
+			gate: { offset: moeLayout.weights, format: 'F32', rows: 16, experts: 4, stride: 2048 },
+			up: { offset: moeLayout.weights + 8192, format: 'F32', rows: 16, experts: 4, stride: 2048 },
+			down: {
+				offset: moeLayout.weights + 16_384,
+				format: 'F32',
+				rows: 32,
+				experts: 4,
+				stride: 2048,
+			},
+			input: moeLayout.normed,
+			routes: scratch.routes,
+			scratch: scratch.scratch,
+			output: scratch.output,
+			weights: scratch.weights,
+			target: moeLayout.residual,
+			dimension: 32,
+			width: 16,
+			active: 2,
+			count: 4,
+		}
+		const targets = moeLayout.activations + moeLayout.residual
+		const outputs = moeLayout.activations + scratch.output
+		const targetsBefore = readRegion(moeThreaded.memory, targets, 4 * 32)
+		const moeExecutor = new ThreadExecutor(new NodeThreadHost({ size, timeout: 10_000 }))
+		const moeReference = new SerialExecutor()
+		onTestFinished(async () => {
+			await moeReference.destroy()
+			await moeExecutor.destroy()
+		})
+		await Promise.all([moeExecutor.start(moeThreaded), moeReference.start(moeSerial)])
+		moeExecutor.experts(command)
+		moeReference.experts(command)
+		expect(
+			matchesBits(
+				readRegion(moeThreaded.memory, outputs, 4 * 2 * 32),
+				readRegion(moeSerial.memory, outputs, 4 * 2 * 32),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(moeThreaded.memory, targets, 4 * 32),
+				readRegion(moeSerial.memory, targets, 4 * 32),
+			),
+		).toBe(true)
+		// The scatter wrote the target rows, so the match is not two untouched copies.
+		expect(matchesBits(readRegion(moeThreaded.memory, targets, 4 * 32), targetsBefore)).toBe(false)
 	})
 })

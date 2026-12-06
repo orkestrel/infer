@@ -107,10 +107,18 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	readonly #deltaWindowSize: number
 	readonly #deltaMatrixSize: number
 	readonly #deltaBytes: number
+	readonly #deltaSlotElems: number
 	readonly #rowBytes: number
 	readonly #pageBytes: number
 	readonly #emitter: Emitter<BatchEventMap>
+	readonly #deltaPoolBacking: readonly Float32Array[]
 	readonly #deltaPool: readonly DeltaState[]
+	readonly #deltaZeroed: Uint8Array
+	readonly #deltaSnapshotPool: Array<{
+		readonly backing: Float32Array
+		readonly windows: readonly Float32Array[]
+		readonly matrices: readonly Float32Array[]
+	}> = []
 	readonly #pages = new Map<number, { readonly page: BatchPage; readonly refs: number }>()
 	readonly #prefixNodes = new Map<
 		string,
@@ -122,6 +130,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly full: boolean
 			readonly pageId: number
 			readonly delta?: DeltaSnapshot
+			readonly deltaBacking?: Float32Array
 			readonly order: number
 		}
 	>()
@@ -176,6 +185,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				>
 			>
 			readonly pages: number[]
+			readonly prefixHashes: string[]
 			readonly progress: Int32Array
 			readonly state: { readonly phase: 'prefilling' | 'decoding' | 'aborted' }
 		}
@@ -268,13 +278,23 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const span = architecture.groups * architecture.head
 		this.#rowBytes = computeCacheRowBytes(span, cache)
 		this.#pageBytes = computeCachePageBytes(architecture, block, cache)
-		this.#deltaPool = this.#hybrid
-			? Array.from({ length: slots }, () => ({
-					past: 0,
-					windows: Array.from({ length: deltaCount }, () => new Float32Array(windowSize)),
-					matrices: Array.from({ length: deltaCount }, () => new Float32Array(matrixSize)),
-				}))
+		this.#deltaSlotElems = deltaCount * (windowSize + matrixSize)
+		this.#deltaPoolBacking = this.#hybrid
+			? Array.from({ length: slots }, () => new Float32Array(this.#deltaSlotElems))
 			: []
+		this.#deltaPool = this.#deltaPoolBacking.map((backing) => ({
+			past: 0,
+			windows: Array.from({ length: deltaCount }, (_, index) =>
+				backing.subarray(index * windowSize, (index + 1) * windowSize),
+			),
+			matrices: Array.from({ length: deltaCount }, (_, index) =>
+				backing.subarray(
+					deltaCount * windowSize + index * matrixSize,
+					deltaCount * windowSize + (index + 1) * matrixSize,
+				),
+			),
+		}))
+		this.#deltaZeroed = new Uint8Array(this.#hybrid ? slots : 0).fill(1)
 		this.#emitter = new Emitter<BatchEventMap>(options)
 	}
 
@@ -573,6 +593,9 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				)
 			: 0
 		const poolBytes = this.#destroyed ? 0 : this.#slots * this.#deltaBytes
+		const pooledSnapshotBytes = this.#destroyed
+			? 0
+			: this.#deltaSnapshotPool.length * this.#deltaBytes
 		return {
 			queued: this.#waiting.length,
 			active: this.#active.size,
@@ -583,7 +606,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			misses: this.#misses,
 			prefixes: this.#prefixNodes.size,
 			epoch: this.#epoch,
-			bytes: pageBytes + poolBytes + snapshotBytes,
+			bytes: pageBytes + poolBytes + snapshotBytes + pooledSnapshotBytes,
 		}
 	}
 
@@ -936,6 +959,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const spans: BatchSpan[] = packed.map((item) => {
 			const pages = this.#preparePages(item.active.pages, item.past, item.rows)
 			const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
+			// Both forwards may mutate `span.delta` (the CPU forward ignores `writeback`), so mark dirty first.
+			if (this.#hybrid) this.#deltaZeroed[item.active.slot] = 0
 			const writeback = !this.#hybrid || (this.#prefixCap > 0 && item.past < item.active.promptRows)
 			const selection =
 				selectCapable && item.readout && item.active.mode === 'generate'
@@ -1035,7 +1060,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			item.active.progress[1] = generated
 			this.#emitter.emit('token', item.active.slot, token)
 			this.#deliver(item.active, { done: false, token })
-			const totalRows = countSequenceRows(item.active.sequence)
+			const totalRows = item.active.promptRows + generated
 			const reachedLimit = generated >= item.active.maxTokens
 			const reachedContext = totalRows >= this.#limit
 			if (reachedLimit || reachedContext) {
@@ -1045,10 +1070,12 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				this.#releaseSlot(item.active.slot)
 				continue
 			}
-			this.#active.set(item.active.slot, {
-				...item.active,
-				state: { phase: 'decoding' },
-			})
+			if (item.active.state.phase !== 'decoding') {
+				this.#active.set(item.active.slot, {
+					...item.active,
+					state: { phase: 'decoding' },
+				})
+			}
 		}
 		this.#purgeAborted()
 		if (metered && decodeRows > 0) {
@@ -1080,9 +1107,10 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				continue
 			}
 			const matched = this.#matchPrefix(next.prompt, next.promptRows, slot)
-			const progress = new Int32Array(2)
+			const progress = new Int32Array(3)
 			progress[0] = matched.rows
 			progress[1] = 0
+			progress[2] = Math.floor(matched.rows / this.#block)
 			const history = next.prompt.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
 			this.#active.set(slot, {
 				id: next.id,
@@ -1101,6 +1129,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				queue: next.queue,
 				waiters: next.waiters,
 				pages: matched.pages,
+				prefixHashes: matched.prefixHashes,
 				progress,
 				state: { phase: 'prefilling' },
 			})
@@ -1139,12 +1168,12 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		prompt: readonly SequenceEntry[],
 		promptRows: number,
 		slot: number,
-	): { readonly rows: number; readonly pages: number[] } {
+	): { readonly rows: number; readonly pages: number[]; readonly prefixHashes: string[] } {
 		const maxMatch = promptRows - 1
 		if (maxMatch <= 0 || this.#prefixNodes.size === 0 || prompt.length !== promptRows) {
 			this.#misses += 1
 			this.#zeroDeltaSlot(slot)
-			return { rows: 0, pages: [] }
+			return { rows: 0, pages: [], prefixHashes: [] }
 		}
 		const adapterKey = this.#adapterKey()
 		const matched: Array<{
@@ -1152,13 +1181,16 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly pageId: number
 			readonly depth: number
 			readonly delta?: DeltaSnapshot
+			readonly deltaBacking?: Float32Array
 		}> = []
+		const fullHashes: string[] = []
 		const fullBlocks = Math.floor(maxMatch / this.#block)
 		let priorHash = ''
 		let cursor = 0
 		for (let blockIndex = 0; blockIndex < fullBlocks; blockIndex += 1) {
 			const slice = prompt.slice(cursor, cursor + this.#block)
 			const hash = computePrefixHash(adapterKey, priorHash, slice)
+			fullHashes.push(hash)
 			const node = this.#prefixNodes.get(hash)
 			if (node === undefined || !this.#matchesEntries(node.entries, slice)) break
 			this.#touchPrefix(hash)
@@ -1169,6 +1201,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				pageId: node.pageId,
 				depth: cursor,
 				...(node.delta === undefined ? {} : { delta: node.delta }),
+				...(node.deltaBacking === undefined ? {} : { deltaBacking: node.deltaBacking }),
 			})
 		}
 		// Probe cached partial tail blocks extending `priorHash` (enabling `partialPageCow`).
@@ -1185,6 +1218,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				pageId: node.pageId,
 				depth: cursor + len,
 				...(node.delta === undefined ? {} : { delta: node.delta }),
+				...(node.deltaBacking === undefined ? {} : { deltaBacking: node.deltaBacking }),
 			})
 			break
 		}
@@ -1195,7 +1229,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		if (effectiveLength <= 0) {
 			this.#misses += 1
 			this.#zeroDeltaSlot(slot)
-			return { rows: 0, pages: [] }
+			return { rows: 0, pages: [], prefixHashes: fullHashes }
 		}
 		const kept = matched.slice(0, effectiveLength)
 		const pages = kept.map((entry) => {
@@ -1204,10 +1238,10 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		})
 		const deepest = kept[kept.length - 1]
 		if (this.#hybrid && deepest?.delta !== undefined) {
-			this.#copyDeltaIntoSlot(deepest.delta, slot)
+			this.#copyDeltaIntoSlot(deepest.delta, deepest.deltaBacking, slot)
 		}
 		this.#hits += 1
-		return { rows: deepest?.depth ?? 0, pages }
+		return { rows: deepest?.depth ?? 0, pages, prefixHashes: fullHashes }
 	}
 
 	// Inserts newly completed full `block`-token prefix pages and prompt-end partial tail pages into
@@ -1218,6 +1252,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly prompt: readonly SequenceEntry[]
 			readonly promptRows: number
 			readonly pages: readonly number[]
+			readonly prefixHashes: string[]
+			readonly progress: Int32Array
 		},
 		prevProcessed: number,
 		nextProcessed: number,
@@ -1228,11 +1264,17 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		if (end <= prevProcessed) return
 		const adapterKey = this.#adapterKey()
 		const fullCount = Math.floor(end / this.#block)
-		let priorHash = ''
-		for (let blockIndex = 0; blockIndex < fullCount; blockIndex += 1) {
+		const cachedBlocks = Math.min(active.progress[2] ?? 0, active.prefixHashes.length)
+		// Blocks below the watermark ended at or before `prevProcessed`, so only a hybrid prompt-end
+		// pass revisits them (to reinsert pruned ancestors and keep the radix chain intact).
+		const startBlock = this.#hybrid && end === active.promptRows ? 0 : cachedBlocks
+		let priorHash = startBlock === 0 ? '' : (active.prefixHashes[startBlock - 1] ?? '')
+		for (let blockIndex = startBlock; blockIndex < fullCount; blockIndex += 1) {
 			const start = blockIndex * this.#block
-			const slice = active.prompt.slice(start, start + this.#block)
-			const hash = computePrefixHash(adapterKey, priorHash, slice)
+			const hash =
+				active.prefixHashes[blockIndex] ??
+				computePrefixHash(adapterKey, priorHash, active.prompt.slice(start, start + this.#block))
+			active.prefixHashes[blockIndex] = hash
 			const blockEnd = start + this.#block
 			const pageId = active.pages[blockIndex]
 			if (
@@ -1240,14 +1282,25 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				(blockEnd > prevProcessed || (this.#hybrid && end === active.promptRows)) &&
 				!this.#prefixNodes.has(hash)
 			) {
-				const delta =
+				const slice = active.prompt.slice(start, blockEnd)
+				const snapshot =
 					this.#hybrid && blockEnd === nextProcessed
 						? this.#snapshotDeltaSlot(active.slot, blockEnd)
 						: undefined
-				this.#insertPrefixNode(hash, priorHash, slice, this.#block, true, pageId, delta)
+				this.#insertPrefixNode(
+					hash,
+					priorHash,
+					slice,
+					this.#block,
+					true,
+					pageId,
+					snapshot?.delta,
+					snapshot?.backing,
+				)
 			}
 			priorHash = hash
 		}
+		if (fullCount > cachedBlocks) active.progress[2] = fullCount
 		// Cache partial prompt-end tail page so sibling requests sharing the prompt prefix trigger COW.
 		if (end === active.promptRows && end % this.#block !== 0) {
 			const start = fullCount * this.#block
@@ -1255,6 +1308,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const hash = computePrefixHash(adapterKey, priorHash, slice)
 			const pageId = active.pages[fullCount]
 			if (pageId !== undefined && !this.#prefixNodes.has(hash)) {
+				const snapshot = this.#hybrid ? this.#snapshotDeltaSlot(active.slot, end) : undefined
 				this.#insertPrefixNode(
 					hash,
 					priorHash,
@@ -1262,7 +1316,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					slice.length,
 					false,
 					pageId,
-					this.#hybrid ? this.#snapshotDeltaSlot(active.slot, end) : undefined,
+					snapshot?.delta,
+					snapshot?.backing,
 				)
 			}
 		}
@@ -1277,6 +1332,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		full: boolean,
 		pageId: number,
 		delta: DeltaSnapshot | undefined,
+		deltaBacking: Float32Array | undefined,
 	): void {
 		this.#retainPage(pageId)
 		this.#prefixOrder += 1
@@ -1288,6 +1344,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			full,
 			pageId,
 			...(delta === undefined ? {} : { delta }),
+			...(deltaBacking === undefined ? {} : { deltaBacking }),
 			order: this.#prefixOrder,
 		})
 		this.#evictPrefixes(hash)
@@ -1332,6 +1389,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				this.#releasePage(victim.pageId)
 				evicted += 1
 			}
+			this.#recycleDeltaSnapshot(victim.delta, victim.deltaBacking)
 		}
 		return evicted
 	}
@@ -1399,6 +1457,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			this.#releasePage(node.pageId)
 		}
 		this.#prefixNodes.clear()
+		this.#deltaSnapshotPool.length = 0
 	}
 
 	// Prepares physical KV pages covering positions `[0, past + rows)`, allocating new pages on
@@ -1474,59 +1533,97 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		return fresh
 	}
 
-	// Releases an active slot, decrementing its KV page reference counts and clearing its delta slot.
+	// Releases an active slot and decrements its KV page reference counts; the delta slot stays
+	// dirty (`#deltaZeroed` is `0`) until the next admission zeroes it lazily or a prefix hit overwrites it.
 	#releaseSlot(slot: number): void {
 		const active = this.#active.get(slot)
 		if (active === undefined) return
 		this.#active.delete(slot)
 		this.#aborted.delete(active.id)
 		for (const pageId of active.pages) this.#releasePage(pageId)
-		this.#zeroDeltaSlot(slot)
 	}
 
-	// Zeroes an exclusive hybrid `DeltaState` slot so freed slots leave no residual state.
+	// Zeroes an exclusive hybrid `DeltaState` slot once per dirty period; fresh and zeroed slots return early.
 	#zeroDeltaSlot(slot: number): void {
-		if (!this.#hybrid) return
-		const state = this.#deltaPool[slot]
-		if (state === undefined) return
-		for (const window of state.windows) window.fill(0)
-		for (const matrix of state.matrices) matrix.fill(0)
+		if (!this.#hybrid || this.#deltaZeroed[slot] === 1) return
+		const backing = this.#deltaPoolBacking[slot]
+		if (backing === undefined) return
+		backing.fill(0)
+		this.#deltaZeroed[slot] = 1
 	}
 
-	// Restores a cached resting `DeltaSnapshot` into an exclusive active slot's live `F32` buffers.
-	#copyDeltaIntoSlot(snapshot: DeltaSnapshot, slot: number): void {
+	// Restores a cached resting `DeltaSnapshot` into an exclusive active slot's live `F32` buffers,
+	// copying the contiguous backing in one call when the snapshot carries one.
+	#copyDeltaIntoSlot(
+		snapshot: DeltaSnapshot,
+		backing: Float32Array | undefined,
+		slot: number,
+	): void {
 		const target = this.#deltaPool[slot]
 		if (target === undefined) return
+		this.#deltaZeroed[slot] = 0
+		const targetBacking = this.#deltaPoolBacking[slot]
+		if (snapshot.format === 'F32' && backing !== undefined && targetBacking !== undefined) {
+			targetBacking.set(backing)
+			return
+		}
 		decodeDeltaSnapshot(snapshot, target)
 	}
 
+	// Allocates one contiguous `F32` delta buffer with disjoint per-block window and matrix views.
+	#allocateDeltaBuffers(): {
+		readonly backing: Float32Array
+		readonly windows: readonly Float32Array[]
+		readonly matrices: readonly Float32Array[]
+	} {
+		const backing = new Float32Array(this.#deltaSlotElems)
+		const windowSize = this.#deltaWindowSize
+		const matrixSize = this.#deltaMatrixSize
+		const windowSpan = this.#deltaCount * windowSize
+		return {
+			backing,
+			windows: Array.from({ length: this.#deltaCount }, (_, index) =>
+				backing.subarray(index * windowSize, (index + 1) * windowSize),
+			),
+			matrices: Array.from({ length: this.#deltaCount }, (_, index) =>
+				backing.subarray(windowSpan + index * matrixSize, windowSpan + (index + 1) * matrixSize),
+			),
+		}
+	}
+
+	// Returns an evicted contiguous `F32` snapshot's buffers to the bounded recycle pool; the evicted
+	// node no longer references them, so each backing sits in one node or in the pool, never both.
+	#recycleDeltaSnapshot(delta: DeltaSnapshot | undefined, backing: Float32Array | undefined): void {
+		if (delta === undefined || backing === undefined || delta.format !== 'F32') return
+		if (this.#deltaSnapshotPool.length >= this.#prefixCap) return
+		this.#deltaSnapshotPool.push({ backing, windows: delta.windows, matrices: delta.matrices })
+	}
+
 	// Snapshots an active slot's `DeltaState`, narrowing once to `'F16'` (with `'F32'` overflow
-	// fallback) under quantized KV modes while preserving exact `'F32'` under `cache: 'F32'`.
-	#snapshotDeltaSlot(slot: number, past: number): DeltaSnapshot {
-		const source = this.#deltaPool[slot]
+	// fallback) under quantized KV modes while preserving exact `'F32'` under `cache: 'F32'`, where the
+	// copy lands in one recycled or fresh contiguous backing.
+	#snapshotDeltaSlot(
+		slot: number,
+		past: number,
+	): { readonly delta: DeltaSnapshot; readonly backing?: Float32Array } {
 		if (this.#cache === 'F32') {
+			const entry = this.#deltaSnapshotPool.pop() ?? this.#allocateDeltaBuffers()
+			const slab = this.#deltaPoolBacking[slot]
+			if (slab === undefined) entry.backing.fill(0)
+			else entry.backing.set(slab)
 			return {
-				past,
-				format: 'F32',
-				windows: Array.from({ length: this.#deltaCount }, (_, index) => {
-					const copy = new Float32Array(this.#deltaWindowSize)
-					const src = source?.windows[index]
-					if (src !== undefined) copy.set(src)
-					return copy
-				}),
-				matrices: Array.from({ length: this.#deltaCount }, (_, index) => {
-					const copy = new Float32Array(this.#deltaMatrixSize)
-					const src = source?.matrices[index]
-					if (src !== undefined) copy.set(src)
-					return copy
-				}),
+				delta: { past, format: 'F32', windows: entry.windows, matrices: entry.matrices },
+				backing: entry.backing,
 			}
 		}
-		return encodeDeltaSnapshot({
-			past,
-			windows: source?.windows ?? [],
-			matrices: source?.matrices ?? [],
-		})
+		const source = this.#deltaPool[slot]
+		return {
+			delta: encodeDeltaSnapshot({
+				past,
+				windows: source?.windows ?? [],
+				matrices: source?.matrices ?? [],
+			}),
+		}
 	}
 
 	// Draws one token id safely from GPU-selected top-k candidates or validates vocabulary bounds.

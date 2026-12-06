@@ -193,6 +193,9 @@ export class SerialExecutor implements ExecutorInterface {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		kernel.quantize(command)
 		kernel.experts(command, 0, command.count * command.active)
+		if (command.weights !== undefined && command.target !== undefined) {
+			kernel.scatterExperts(command, 0, command.count)
+		}
 	}
 
 	/** Releases the kernel; a second call does nothing. */

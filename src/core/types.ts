@@ -1710,6 +1710,10 @@ export interface ExpertCommand {
 	readonly active: number
 	/** Holds the number of token rows `count`. */
 	readonly count: number
+	/** Holds the element offset from activations of `[count * active]` routing weights. */
+	readonly weights?: number
+	/** Holds the element offset from activations of `[count, dimension]` scatter-sum outputs. */
+	readonly target?: number
 }
 
 /**
@@ -1852,6 +1856,12 @@ export interface ExecutorInterface {
 	/**
 	 * Runs a single-wakeup mixture-of-experts pass over `command.count * command.active` routed
 	 * `(token, slot)` expert evaluations, quantizing shared token inputs once before dispatching.
+	 *
+	 * @remarks
+	 * When `command.weights` and `command.target` are provided, the executor also performs the
+	 * weighted mixture-of-experts scatter-sum into `command.target`, accumulating each token's slots
+	 * in slot order `0` through `command.active - 1`. The forward relies on this when `experts` is
+	 * defined, and runs its own scatter-sum only when expert overrides apply.
 	 *
 	 * @param command - The mixture-of-experts pass to run
 	 *
@@ -5447,6 +5457,8 @@ export interface AddCommand {
 	readonly source: number
 	/** Holds the number of 32-bit float elements to add. */
 	readonly length: number
+	/** Holds the scalar factor applied to each source element before addition; defaults to `1`. */
+	readonly scale?: number
 }
 
 /**
@@ -6852,10 +6864,11 @@ export type PassFamily = Extract<
  * the `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
  * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
  * stages, `route` its `tally` and `combined` modes, `expert` its `gradient` and `fast` modes,
- * `expertGate` its `main` and `fast` entries, `attend` its `main`, `slot`, `fast`, and `slotFast`
- * entries, and `copy`, `convolve`, and `recur` their GPU-resident batched `slot` entries alongside
- * `main`. Every other member (including fused `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`,
- * and `routeFused`) keeps the one entry `main`.
+ * `expertGate` its `main` and `fast` entries, `attend` its `main`, `slot`, `fast`, `slotFast`,
+ * `slots`, and `slotsFast` entries, and `copy`, `convolve`, and `recur` their GPU-resident batched
+ * `slot` entries and multi-slot batched `slots` entries alongside `main`. Every other member
+ * (including fused `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`) keeps
+ * the one entry `main`.
  *
  * @example
  * ```ts
@@ -6874,9 +6887,9 @@ export interface PassEntryMap {
 	/** Names the entries of the `rotate` pass program. */
 	readonly rotate: 'main' | 'inverse' | 'shift'
 	/** Names the entries of the `copy` pass program. */
-	readonly copy: 'main' | 'slot'
+	readonly copy: 'main' | 'slot' | 'slots'
 	/** Names the entries of the `attend` pass program. */
-	readonly attend: 'main' | 'slot' | 'fast' | 'slotFast'
+	readonly attend: 'main' | 'slot' | 'fast' | 'slotFast' | 'slots' | 'slotsFast'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
@@ -6884,13 +6897,13 @@ export interface PassEntryMap {
 	/** Names the entry of the `gate` pass program. */
 	readonly gate: 'main'
 	/** Names the entries of the `convolve` pass program. */
-	readonly convolve: 'main' | 'slot'
+	readonly convolve: 'main' | 'slot' | 'slots'
 	/** Names the entry of the `unit` pass program. */
 	readonly unit: 'main'
 	/** Names the entry of the `decay` pass program. */
 	readonly decay: 'main'
 	/** Names the entries of the `recur` pass program. */
-	readonly recur: 'main' | 'slot'
+	readonly recur: 'main' | 'slot' | 'slots'
 	/** Names the entry of the `pool` pass program. */
 	readonly pool: 'main'
 	/** Names the entries of the `lora` pass program. */

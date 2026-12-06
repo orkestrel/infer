@@ -30,7 +30,7 @@ import {
 	THREAD_SPIN_MS,
 	THREAD_TIMEOUT,
 } from '../constants.js'
-import { InferError } from '../errors.js'
+import { InferError, isInferError } from '../errors.js'
 import {
 	buildAddArguments,
 	buildAttendArguments,
@@ -97,6 +97,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	readonly #host: ThreadHostInterface
 	readonly #control: Int32Array<SharedArrayBuffer>
 	#kernel: Kernel | undefined
+	#fault: InferError | undefined
 	#destroyed = false
 
 	/**
@@ -148,7 +149,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	 * @param command - The multiply to run
 	 */
 	multiply(command: MultiplyCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const activation = ACTIVATION_FORMATS[command.format]
 		if (
 			kernel.context.module !== undefined &&
@@ -168,31 +169,33 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		if (kernel.context.module === undefined) kernel.multiply(command, 0, command.rows)
 		else {
-			const workers =
-				command.count === 1 && this.#host.size >= 4
-					? Math.ceil(this.#host.size / 2)
-					: command.count <= 8 && this.#host.size >= 12
-						? this.#host.size - 3
-						: this.#host.size
+			const size = this.#host.size
+			const requested =
+				command.count === 1 && size >= 4
+					? Math.ceil(size / 2)
+					: command.count <= 8 && size >= 12
+						? size - 3
+						: size + 1
 			this.#dispatch(
 				THREAD_OPCODES[renderMultiplyExport(command.format)],
 				buildMultiplyArguments(kernel.context, command),
 				command.rows,
 				KERNEL_BAND,
-				workers,
+				requested,
+				(start, end) => kernel.multiply(command, start, end),
 			)
 		}
 	}
 
 	/**
-	 * Runs a decoder's attention pass, one share of query heads and tokens per worker, or a vision
+	 * Runs a decoder's attention pass, one share of query heads and tokens per thread, or a vision
 	 * encoder's, one share of every tile's heads per worker, a tile holding up to `ATTEND_TILE`
 	 * patches, and returns when every share is done.
 	 *
 	 * @param command - The attention pass to run
 	 */
 	attend(command: AttendCommand | VisionAttendCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		if ('patches' in command) {
 			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
@@ -209,74 +212,101 @@ export class ThreadExecutor implements ExecutorInterface {
 		if (context.module === undefined || (command.count === 1 && command.past < 256)) {
 			kernel.attend(command, 0, total)
 		} else {
-			this.#dispatch(THREAD_OPCODES.attend, buildAttendArguments(context, command), total, 1)
-		}
-	}
-
-	/**
-	 * Runs a SwiGLU gate, one share of elements per worker, and returns when every share is done.
-	 *
-	 * @param command - The gate to run
-	 */
-	gate(command: GateCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
-		const { context } = kernel
-		checkVisionCommand(context, 'gate')
-		const total = command.count * command.width
-		if (context.module === undefined || total < 4096) kernel.gate(command, 0, total)
-		else {
-			const workers =
-				total < 32_768 && this.#host.size >= 4 ? Math.ceil(this.#host.size / 2) : this.#host.size
 			this.#dispatch(
-				THREAD_OPCODES.gate,
-				buildGateArguments(context, command),
+				THREAD_OPCODES.attend,
+				buildAttendArguments(context, command),
 				total,
-				MEMORY_ALIGNMENT,
-				workers,
+				1,
+				this.#host.size + 1,
+				(start, end) => kernel.attend(command, start, end),
 			)
 		}
 	}
 
 	/**
-	 * Runs a delta block's causal convolution, one share of whole runs of channels per worker, and
+	 * Runs a SwiGLU gate, one share of elements per thread, and returns when every share is done.
+	 *
+	 * @param command - The gate to run
+	 */
+	gate(command: GateCommand): void {
+		const kernel = this.#requireKernel()
+		const { context } = kernel
+		checkVisionCommand(context, 'gate')
+		const total = command.count * command.width
+		if (context.module === undefined || total < 4096) kernel.gate(command, 0, total)
+		else {
+			const requested =
+				total < 32_768 && this.#host.size >= 4
+					? Math.ceil(this.#host.size / 2)
+					: this.#host.size + 1
+			this.#dispatch(
+				THREAD_OPCODES.gate,
+				buildGateArguments(context, command),
+				total,
+				MEMORY_ALIGNMENT,
+				requested,
+				(start, end) => kernel.gate(command, start, end),
+			)
+		}
+	}
+
+	/**
+	 * Runs a delta block's causal convolution, one share of whole runs of channels per thread, and
 	 * returns when every share is done.
 	 *
 	 * @param command - The convolution to run
 	 */
 	convolve(command: ConvolveCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		checkVisionCommand(context, 'convolve')
 		const values = buildConvolveArguments(context, command)
 		const [, , , , channels] = values
 		if (context.module === undefined || command.count === 1) kernel.convolve(command, 0, channels)
-		else this.#dispatch(THREAD_OPCODES.convolve, values, channels, MEMORY_ALIGNMENT)
+		else {
+			this.#dispatch(
+				THREAD_OPCODES.convolve,
+				values,
+				channels,
+				MEMORY_ALIGNMENT,
+				this.#host.size + 1,
+				(start, end) => kernel.convolve(command, start, end),
+			)
+		}
 	}
 
 	/**
-	 * Runs the gated delta rule, one share of whole value heads per worker, and returns when every
+	 * Runs the gated delta rule, one share of whole value heads per thread, and returns when every
 	 * share is done.
 	 *
 	 * @param command - The pass to run
 	 */
 	recur(command: RecurCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		checkVisionCommand(context, 'recur')
 		const values = buildRecurArguments(context, command)
 		const [, , , , , heads] = values
 		if (context.module === undefined) kernel.recur(command, 0, heads)
-		else this.#dispatch(THREAD_OPCODES.recur, values, heads, 1)
+		else {
+			const requested =
+				command.count === 1 && this.#host.size >= 4
+					? Math.ceil(this.#host.size / 2)
+					: this.#host.size + 1
+			this.#dispatch(THREAD_OPCODES.recur, values, heads, 1, requested, (start, end) =>
+				kernel.recur(command, start, end),
+			)
+		}
 	}
 
 	/**
-	 * Runs a transposed matrix multiply `dX += dY * W`, splitting columns across workers in whole
+	 * Runs a transposed matrix multiply `dX += dY * W`, splitting columns across threads in whole
 	 * block units, and returns when every share is done.
 	 *
 	 * @param command - The transposed multiply to run
 	 */
 	multiplyTranspose(command: MultiplyCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const band =
 			command.format === 'F32' || command.format === 'BF16'
@@ -289,18 +319,20 @@ export class ThreadExecutor implements ExecutorInterface {
 				buildMultiplyTransposeArguments(context, command),
 				command.columns,
 				band,
+				this.#host.size + 1,
+				(start, end) => kernel.multiplyTranspose(command, start, end),
 			)
 		}
 	}
 
 	/**
-	 * Runs RMS normalization over rows, dispatching across workers when `rows * width >= 16384` and
+	 * Runs RMS normalization over rows, dispatching across threads when `rows * width >= 16384` and
 	 * running the WASM kernel inline on the calling thread for smaller slabs.
 	 *
 	 * @param command - The normalization command
 	 */
 	normalize(command: NormalizeCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		if (context.module === undefined || command.rows * command.width < 16_384) {
 			kernel.normalize(command, 0, command.rows)
@@ -311,67 +343,90 @@ export class ThreadExecutor implements ExecutorInterface {
 			buildNormalizeArguments(context, command),
 			command.rows,
 			1,
+			this.#host.size + 1,
+			(start, end) => kernel.normalize(command, start, end),
 		)
 	}
 
 	/**
-	 * Runs rotary pair turns over heads, dispatching across workers when `count * heads >= 32`.
+	 * Runs rotary pair turns over heads, dispatching across threads when `count * heads > 32`.
 	 *
 	 * @param command - The rotation command
 	 */
 	rotate(command: RotateCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const total = command.count * command.heads
-		if (context.module === undefined || total < 32) {
+		if (context.module === undefined || total <= 32) {
 			kernel.rotate(command, 0, total)
 			return
 		}
-		this.#dispatch(THREAD_OPCODES.rotate, buildRotateArguments(context, command), total, 1)
+		this.#dispatch(
+			THREAD_OPCODES.rotate,
+			buildRotateArguments(context, command),
+			total,
+			1,
+			this.#host.size + 1,
+			(start, end) => kernel.rotate(command, start, end),
+		)
 	}
 
 	/**
-	 * Scales contiguous heads to unit L2 norm in place, dispatching across workers when
-	 * `count * rows >= 32`.
+	 * Scales contiguous heads to unit L2 norm in place, dispatching across threads when
+	 * `count * rows > 32`.
 	 *
 	 * @param command - The unit normalization command
 	 */
 	unit(command: UnitCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const total = command.count * command.rows
-		if (context.module === undefined || total < 32) {
+		if (context.module === undefined || total <= 32) {
 			kernel.unit(command, 0, total)
 			return
 		}
-		this.#dispatch(THREAD_OPCODES.unit, buildUnitArguments(context, command), total, 1)
+		this.#dispatch(
+			THREAD_OPCODES.unit,
+			buildUnitArguments(context, command),
+			total,
+			1,
+			this.#host.size + 1,
+			(start, end) => kernel.unit(command, start, end),
+		)
 	}
 
 	/**
-	 * Applies sigmoid and decay over delta-block value heads, dispatching across workers when
-	 * `count * values >= 32`.
+	 * Applies sigmoid and decay over delta-block value heads, dispatching across threads when
+	 * `count * values > 32`.
 	 *
 	 * @param command - The decay command
 	 */
 	decay(command: DecayCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const total = command.count * command.values
-		if (context.module === undefined || total < 32) {
+		if (context.module === undefined || total <= 32) {
 			kernel.decay(command, 0, total)
 			return
 		}
-		this.#dispatch(THREAD_OPCODES.decay, buildDecayArguments(context, command), total, 1)
+		this.#dispatch(
+			THREAD_OPCODES.decay,
+			buildDecayArguments(context, command),
+			total,
+			1,
+			this.#host.size + 1,
+			(start, end) => kernel.decay(command, start, end),
+		)
 	}
 
 	/**
-	 * Adds a source float slice into a target float slice in place, dispatching across workers when
+	 * Adds a source float slice into a target float slice in place, dispatching across threads when
 	 * `length >= 16384`.
 	 *
 	 * @param command - The addition command
 	 */
 	add(command: AddCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		if (context.module === undefined || command.length < 16_384) {
 			kernel.add(command, 0, command.length)
@@ -382,26 +437,41 @@ export class ThreadExecutor implements ExecutorInterface {
 			buildAddArguments(context, command),
 			command.length,
 			MEMORY_ALIGNMENT,
+			this.#host.size + 1,
+			(start, end) => kernel.add(command, start, end),
 		)
 	}
 
 	/**
 	 * Quantizes shared MoE input rows once, then fans all `count * active` routed `(token, slot)`
-	 * expert evaluations across worker threads in a single wakeup.
+	 * expert evaluations across threads in a single wakeup.
 	 *
 	 * @param command - The mixture-of-experts pass to run
 	 */
 	experts(command: ExpertCommand): void {
-		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		const kernel = this.#requireKernel()
 		const { context } = kernel
 		checkVisionCommand(context, 'experts')
 		kernel.quantize(command)
 		const total = command.count * command.active
 		if (context.module === undefined) {
 			kernel.experts(command, 0, total)
+			if (command.weights !== undefined && command.target !== undefined) {
+				kernel.scatterExperts(command, 0, command.count)
+			}
 			return
 		}
-		this.#dispatch(THREAD_OPCODES.experts, buildExpertArguments(context, command), total, 1)
+		this.#dispatch(
+			THREAD_OPCODES.experts,
+			buildExpertArguments(context, command),
+			total,
+			1,
+			this.#host.size + 1,
+			(start, end) => kernel.experts(command, start, end),
+		)
+		if (command.weights !== undefined && command.target !== undefined) {
+			kernel.scatterExperts(command, 0, command.count)
+		}
 	}
 
 	/** Stops every worker and destroys the host; a second call does nothing. */
@@ -409,23 +479,37 @@ export class ThreadExecutor implements ExecutorInterface {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		this.#kernel = undefined
+		this.#fault = undefined
 		this.#send(THREAD_OPCODES.stop, this.#host.size)
 		await this.#host.destroy()
 	}
 
+	// Returns the started kernel unless destroyed or latched fail-closed by a prior fault.
+	#requireKernel(): Kernel {
+		const kernel = requireKernel(this.#kernel, this.#destroyed)
+		if (this.#fault !== undefined) throw this.#fault
+		return kernel
+	}
+
 	// Writes a command's arguments, share bounds, and active worker count, advances per-worker wake
-	// slots for `[0, active)` so inactive trailing workers stay asleep, and blocks until each active
-	// share is done.
+	// slots for `[0, workerCount)`, runs the calling thread's tail share when supplied, and waits
+	// until every active worker has completed before returning or latching any caller/worker fault.
 	#dispatch(
 		opcode: number,
 		values: readonly number[],
 		total: number,
 		band: number,
-		workers: number = this.#host.size,
+		requested: number = this.#host.size + 1,
+		runCaller?: (start: number, end: number) => void,
 	): void {
+		if (this.#fault !== undefined) throw this.#fault
 		const control = this.#control
 		const size = this.#host.size
-		const active = Math.max(1, Math.min(size, workers))
+		const maxShares = Math.max(
+			1,
+			Math.min(Math.ceil(total / band), runCaller === undefined ? size : size + 1),
+		)
+		const shares = Math.max(1, Math.min(maxShares, requested))
 		const ready = Atomics.load(control, CONTROL_SLOTS.ready)
 		if (ready !== size) {
 			throw new InferError(
@@ -433,18 +517,93 @@ export class ThreadExecutor implements ExecutorInterface {
 				{ code: 'THREAD', context: { ready, size } },
 			)
 		}
+		if (runCaller !== undefined && shares === 1) {
+			try {
+				runCaller(0, total)
+			} catch (error) {
+				const fault = this.#toCallerFault(error)
+				this.#fault = fault
+				throw fault
+			}
+			return
+		}
+		const workerCount = runCaller === undefined ? shares : shares - 1
 		for (const [index, value] of values.entries()) {
 			Atomics.store(control, CONTROL_SLOTS.arguments + index, value)
 		}
 		Atomics.store(control, CONTROL_SLOTS.arity, values.length)
 		for (let index = 0; index <= size; index += 1) {
-			const bound = index <= active ? computeShare(total, index, active, band) : total
+			const bound = index <= workerCount ? computeShare(total, index, shares, band) : total
 			Atomics.store(control, CONTROL_SLOTS.bounds + index, bound)
 		}
-		Atomics.store(control, CONTROL_SLOTS.bounds + size + 1, active)
+		Atomics.store(control, CONTROL_SLOTS.bounds + size + 1, workerCount)
 		Atomics.store(control, CONTROL_SLOTS.done, 0)
-		this.#send(opcode, active)
-		this.#settle(active)
+		this.#send(opcode, workerCount)
+		if (runCaller === undefined) {
+			try {
+				this.#settle(workerCount)
+			} catch (error) {
+				const fault = this.#toCallerFault(error)
+				this.#fault = fault
+				throw fault
+			}
+			return
+		}
+		const callerStart = computeShare(total, workerCount, shares, band)
+		this.#runTail(workerCount, callerStart, total, runCaller)
+	}
+
+	// Executes the calling thread's tail share `[start, end)` while workers run `[0, workerCount)`,
+	// draining all active workers in every unwind path and latching the executor fail-closed on fault.
+	#runTail(
+		workerCount: number,
+		start: number,
+		end: number,
+		runCaller: (start: number, end: number) => void,
+	): void {
+		try {
+			if (end > start) runCaller(start, end)
+		} catch (error) {
+			const fault = this.#toCallerFault(error)
+			this.#fault = fault
+			this.#drainQuietly(workerCount)
+			throw fault
+		}
+		try {
+			this.#settle(workerCount)
+		} catch (error) {
+			const fault = this.#toCallerFault(error)
+			this.#fault = fault
+			throw fault
+		}
+	}
+
+	// Waits for active workers to finish before unwinding after a calling-thread trap.
+	#drainQuietly(active: number): void {
+		try {
+			this.#settle(active)
+		} catch {
+			// Caller fault already latched in `#fault`; worker completion drain finished.
+		}
+	}
+
+	// Normalizes a calling-thread or worker settle failure into a `THREAD`-coded `InferError`.
+	#toCallerFault(error: unknown): InferError {
+		if (isInferError(error) && error.code === 'THREAD') return error
+		const name = error instanceof Error ? error.name : undefined
+		const message = error instanceof Error ? error.message : String(error)
+		return new InferError(
+			`The calling thread failed during its share${name === undefined ? '' : ` with ${name}`}: ${message}`,
+			{
+				code: 'THREAD',
+				cause: error,
+				context: {
+					worker: -1,
+					...(name === undefined ? {} : { name }),
+					message,
+				},
+			},
+		)
 	}
 
 	// Raises the generation after writing the opcode, increments per-worker wake slots for `[0, target)`,

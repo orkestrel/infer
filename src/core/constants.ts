@@ -1641,16 +1641,22 @@ export const WASM_OPCODES = Object.freeze({
 	i32GtU: 0x4b,
 	i32GeS: 0x4e,
 	i32GeU: 0x4f,
+	i32Eqz: 0x45,
 	i32Eq: 0x46,
+	i32Ne: 0x47,
+	f32Eq: 0x5b,
 	f32Ne: 0x5c,
 	f32Lt: 0x5d,
 	f32Gt: 0x5e,
+	f32Le: 0x5f,
+	f32Ge: 0x60,
 	f64Eq: 0x61,
 	f64Ne: 0x62,
 	f64Lt: 0x63,
 	f64Gt: 0x64,
 	f64Le: 0x65,
 	f64Ge: 0x66,
+	i32Ctz: 0x68,
 	i32Add: 0x6a,
 	i32Sub: 0x6b,
 	i32Mul: 0x6c,
@@ -1659,6 +1665,7 @@ export const WASM_OPCODES = Object.freeze({
 	i32And: 0x71,
 	i32Or: 0x72,
 	i32Shl: 0x74,
+	i32ShrS: 0x75,
 	i32ShrU: 0x76,
 	i64Add: 0x7c,
 	i64Sub: 0x7d,
@@ -1667,6 +1674,7 @@ export const WASM_OPCODES = Object.freeze({
 	i64Shl: 0x86,
 	i64ShrU: 0x88,
 	f32Abs: 0x8b,
+	f32Neg: 0x8c,
 	f32Sqrt: 0x91,
 	f32Add: 0x92,
 	f32Sub: 0x93,
@@ -1723,6 +1731,7 @@ export const WASM_SIMD = Object.freeze({
 	load: 0x00,
 	store: 0x0b,
 	const: 0x0c,
+	shuffle: 0x0d,
 	swizzle: 0x0e,
 	i8Splat: 0x0f,
 	i16Splat: 0x10,
@@ -1731,10 +1740,13 @@ export const WASM_SIMD = Object.freeze({
 	i32Extract: 0x1b,
 	i32Replace: 0x1c,
 	extract: 0x1f,
+	f32Replace: 0x20,
 	i8Eq: 0x23,
+	eq: 0x41,
 	ge: 0x46,
 	and: 0x4e,
 	or: 0x50,
+	load32Zero: 0x5c,
 	load64Zero: 0x5d,
 	i8Narrow: 0x65,
 	trunc: 0x69,
@@ -1748,22 +1760,27 @@ export const WASM_SIMD = Object.freeze({
 	i16LowU: 0x89,
 	i16HighU: 0x8a,
 	i16Mul: 0x95,
+	i32Bitmask: 0xa4,
 	i32LowS: 0xa7,
 	i32HighS: 0xa8,
 	i32LowU: 0xa9,
 	i32Shl: 0xab,
+	i32ShrS: 0xac,
 	i32Add: 0xae,
 	i32Sub: 0xb1,
 	i32Mul: 0xb5,
 	i32MinS: 0xb6,
 	i32Dot: 0xba,
 	abs: 0xe0,
+	neg: 0xe1,
 	sqrt: 0xe3,
 	add: 0xe4,
 	sub: 0xe5,
 	mul: 0xe6,
 	div: 0xe7,
 	max: 0xe9,
+	pmin: 0xea,
+	pmax: 0xeb,
 	truncate: 0xf8,
 	convert: 0xfa,
 	madd: 0x105,
@@ -2195,6 +2212,32 @@ export const EXPONENTIAL_OVERFLOW = 7.09782712893383973096e2
  * ```
  */
 export const EXPONENTIAL_UNDERFLOW = -7.4513321910194110842e2
+
+/**
+ * Holds the single-precision range-reduction and degree-7 Taylor constants for fast WebAssembly exponentials.
+ *
+ * @example
+ * ```ts
+ * EXPONENTIAL_FAST.terms.length // 8
+ * ```
+ */
+export const EXPONENTIAL_FAST = Object.freeze({
+	log2e: Math.fround(1.4426950408889634),
+	ln2High: Math.fround(-0.693145751953125),
+	ln2Low: Math.fround(-1.428606765330187e-6),
+	max: Math.fround(88.3762626647949),
+	min: Math.fround(-87.3365447505531),
+	terms: Object.freeze([
+		Math.fround(1),
+		Math.fround(1),
+		Math.fround(0.5),
+		Math.fround(1 / 6),
+		Math.fround(1 / 24),
+		Math.fround(1 / 120),
+		Math.fround(1 / 720),
+		Math.fround(1 / 5040),
+	]),
+})
 
 /**
  * Lists the Taylor coefficients 1/n! of the exponential, for n from 0 to 13.
@@ -7318,26 +7361,22 @@ fn readScoreSlot(query: u32, key: u32) -> f32 {
 	q80BatchTile: createWGSLFragment({
 		name: 'q80BatchTile',
 		source: /* wgsl */ `
-var<workgroup> actTile: array<f32, 1024>;
+var<workgroup> actTile: array<vec4<f32>, 256>;
 
 fn loadActTile(local: u32, srcBase: u32, batch: u32, bBase: u32) {
-	let colOrigin = bBase * 32u;
-	for (var step = 0u; step < 4u; step += 1u) {
-		let idx = local + step * 256u;
-		let act = idx >> 7u;
-		let c = idx & 127u;
-		let col = colOrigin + c;
-		var v = 0.0;
-		if (act < batch && col < shape.columns) {
-			v = state[srcBase + act * shape.columns + col];
-		}
-		actTile[act * 128u + (c & 3u) * 32u + (c >> 2u)] = v;
+	let act = local >> 5u;
+	let lane = local & 31u;
+	let col = bBase * 32u + lane * 4u;
+	var v = vec4<f32>(0.0);
+	if (act < batch && col < shape.columns) {
+		let off = srcBase + act * shape.columns + col;
+		v = vec4<f32>(state[off], state[off + 1u], state[off + 2u], state[off + 3u]);
 	}
+	actTile[act * 32u + lane] = v;
 }
 
 fn readActTileVec4(act: u32, lane: u32) -> vec4<f32> {
-	let base = act * 128u + lane;
-	return vec4<f32>(actTile[base], actTile[base + 32u], actTile[base + 64u], actTile[base + 96u]);
+	return actTile[act * 32u + lane];
 }
 `,
 	}),
@@ -9236,7 +9275,7 @@ export const FORWARD_FAMILIES: {
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 41 programs across the 25 pass programs `PassFamily` leaves out.
+ * program that runs it: 46 programs across the 25 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -9249,10 +9288,23 @@ export const FORWARD_FAMILIES: {
  * `select`, and `route` bind the state as words; `outer` binds it read-only beside its `outGrad`
  * slot; `lora` and `adamw` bind their adapter and optimizer slots read-write. Every program runs 64
  * invocations except `outer` and `routeFused`, which run 256. `rotate` splits into `main`,
- * `inverse`, and `shift`, `copy`, `convolve`, and `recur` into `main` and `slot`, `attend` into
- * strict 2-pass `main` and `slot` plus fast 1-pass tiled `fast` and `slotFast`, `lora` into
- * `project` and `accumulate`, `select` into `argmax1`, `argmax2`, `topk1`, and `topk2`, `adamw`
- * into `norm`, `reduce`, and `update`, and `route` into `main`, `tally`, and `combined`.
+ * `inverse`, and `shift`, `copy`, `convolve`, and `recur` into `main`, `slot`, and `slots`,
+ * `attend` into strict 2-pass `main`, `slot`, and `slots` plus fast 1-pass tiled `fast`,
+ * `slotFast`, and `slotsFast`, `lora` into `project` and `accumulate`, `select` into `argmax1`,
+ * `argmax2`, `topk1`, and `topk2`, `adamw` into `norm`, `reduce`, and `update`, and `route` into
+ * `main`, `tally`, and `combined`.
+ *
+ * A `slots` or `slotsFast` program runs every slot of a batch in one dispatch, with the slot maps
+ * of its `slot` or `slotFast` counterpart and the same arithmetic per row. It reads a descriptor
+ * table from the tail of `cache`, every word an unsigned integer that an `f32` cache reads back
+ * through `bitcast<u32>`: a header of `[slotStride, rowTable, spanTable, 0]` in its last 4
+ * elements, one `[slot, position]` pair per packed row at `rowTable`, and one
+ * `[slot, row, cold, 0]` quad per single-row span at `spanTable`. Its `destination`, `keys`,
+ * `values`, `window`, and `cells` are offsets inside one slot, which each row moves by
+ * `slot * slotStride`. `count` is the packed row count on `copy` and `attend` and the span count on
+ * `convolve` and `recur`. `attend.slots` and `attend.slotsFast` take `past` as the uniform
+ * position bound, at least 1 more than the highest position in the row table, so every barrier and
+ * collective sits in uniform control flow while each row reads only its own positions.
  *
  * @example
  * ```ts
@@ -9458,6 +9510,31 @@ export const FORWARD_PROGRAMS: {
 	}
 	let lane = index % shape.width;
 	cache[shape.destination + token * shape.destinationStride + lane] = state[shape.source + token * shape.sourceStride + lane];
+`,
+			},
+			slots: {
+				state: { access: 'read', element: 'u32' },
+				cache: { access: 'read_write', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.copy },
+			uses: [WGSL_PLACE],
+		}),
+		slots: createWGSLProgram({
+			name: 'copy.slots',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let flat = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let row = flat / shape.width;
+	if (row >= shape.count) {
+		return;
+	}
+	let lane = flat % shape.width;
+	let header = arrayLength(&cache) - 4u;
+	let entry = cache[header + 1u] + row * 2u;
+	let base = cache[entry] * cache[header] + shape.destination + cache[entry + 1u] * shape.destinationStride;
+	cache[base + lane] = state[shape.source + row * shape.sourceStride + lane];
 `,
 			},
 			slots: {
@@ -9725,6 +9802,146 @@ export const FORWARD_PROGRAMS: {
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.peakRow, FORWARD_FRAGMENTS.attentionSlot],
 		}),
+		slots: createWGSLProgram({
+			name: 'attend.slots',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let item = readPlace(dispatch);
+	let live = item < shape.count * shape.heads;
+	let token = item / shape.heads;
+	let index = item % shape.heads;
+	let bundle = index / shape.ratio;
+	let header = arrayLength(&cache) - 4u;
+	let entry = bitcast<u32>(cache[header + 1u]) + select(0u, token, live) * 2u;
+	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
+	let rowPositions = select(0u, bitcast<u32>(cache[entry + 1u]) + 1u, live);
+	let bound = select(0u, shape.past, live);
+	let query = shape.queries + token * shape.queryStride + index * shape.queryPitch;
+	let key = shape.keys + slotBase + bundle * shape.width;
+	let value = shape.values + slotBase + bundle * shape.width;
+	var highest = -3.4028234663852886e38;
+	for (var at = local; at < rowPositions; at += 64u) {
+		highest = max(highest, readScoreSlot(query, key + at * shape.span));
+	}
+	let peak = peakRow(invocation, dispatch, highest);
+	var sums: array<f32, 8>;
+	var mass = 0.0;
+	for (var start = 0u; start < bound; start += 64u) {
+		var weight = 0.0;
+		if (start + local < rowPositions) {
+			weight = exp(readScoreSlot(query, key + (start + local) * shape.span) - peak);
+		}
+		masses[local] = weight;
+		workgroupBarrier();
+		let reach = select(0u, min(64u, rowPositions - start), start < rowPositions);
+		for (var at = 0u; at < reach; at += 1u) {
+			let share = masses[at];
+			mass = mass + share;
+			let row = value + (start + at) * shape.span;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				let lane = local + 64u * slot;
+				if (lane < shape.width) {
+					sums[slot] = sums[slot] + share * cache[row + lane];
+				}
+			}
+		}
+		workgroupBarrier();
+	}
+	if (live) {
+		let destination = shape.destination + token * shape.destinationStride + index * shape.width;
+		for (var slot = 0u; slot < 8u; slot += 1u) {
+			let lane = local + 64u * slot;
+			if (lane < shape.width) {
+				state[destination + lane] = sums[slot] / mass;
+			}
+		}
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				cache: { access: 'read', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.peakRow, FORWARD_FRAGMENTS.attentionSlot],
+		}),
+		slotsFast: createWGSLProgram({
+			name: 'attend.slotsFast',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let item = readPlace(dispatch);
+	let live = item < shape.count * shape.heads;
+	let token = item / shape.heads;
+	let index = item % shape.heads;
+	let bundle = index / shape.ratio;
+	let header = arrayLength(&cache) - 4u;
+	let entry = bitcast<u32>(cache[header + 1u]) + select(0u, token, live) * 2u;
+	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
+	let rowPositions = select(0u, bitcast<u32>(cache[entry + 1u]) + 1u, live);
+	let bound = select(0u, shape.past, live);
+	let query = shape.queries + token * shape.queryStride + index * shape.queryPitch;
+	let key = shape.keys + slotBase + bundle * shape.width;
+	let value = shape.values + slotBase + bundle * shape.width;
+	var runningPeak = -3.4028234663852886e38;
+	var sums: array<f32, 8>;
+	var mass = 0.0;
+	for (var start = 0u; start < bound; start += 64u) {
+		let inside = start < rowPositions;
+		let hasPos = start + local < rowPositions;
+		var score = -3.4028234663852886e38;
+		if (hasPos) {
+			score = readScoreSlot(query, key + (start + local) * shape.span);
+		}
+		let tilePeak = peakRow(invocation, dispatch, score);
+		let nextPeak = max(runningPeak, tilePeak);
+		if (start > 0u && inside) {
+			let rescale = exp(runningPeak - nextPeak);
+			mass = mass * rescale;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				sums[slot] = sums[slot] * rescale;
+			}
+		}
+		runningPeak = select(runningPeak, nextPeak, inside);
+		masses[local] = select(0.0, exp(score - nextPeak), hasPos);
+		workgroupBarrier();
+		let reach = select(0u, min(64u, rowPositions - start), inside);
+		for (var at = 0u; at < reach; at += 1u) {
+			let share = masses[at];
+			mass = mass + share;
+			let row = value + (start + at) * shape.span;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				let lane = local + 64u * slot;
+				if (lane < shape.width) {
+					sums[slot] = sums[slot] + share * cache[row + lane];
+				}
+			}
+		}
+		workgroupBarrier();
+	}
+	if (live) {
+		let destination = shape.destination + token * shape.destinationStride + index * shape.width;
+		for (var slot = 0u; slot < 8u; slot += 1u) {
+			let lane = local + 64u * slot;
+			if (lane < shape.width) {
+				state[destination + lane] = sums[slot] / mass;
+			}
+		}
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				cache: { access: 'read', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.peakRow, FORWARD_FRAGMENTS.attentionSlot],
+		}),
 	}),
 	scale: Object.freeze({
 		main: createWGSLProgram({
@@ -9868,6 +10085,58 @@ export const FORWARD_PROGRAMS: {
 	cache[window] = first;
 	cache[window + shape.channels] = second;
 	cache[window + 2u * shape.channels] = third;
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+				cache: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.convolve },
+			uses: [WGSL_PLACE],
+		}),
+		slots: createWGSLProgram({
+			name: 'convolve.slots',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let wg = readPlace(dispatch);
+	let per = (shape.channels + 63u) / 64u;
+	let span = wg / per;
+	if (span >= shape.count) {
+		return;
+	}
+	let channel = (wg % per) * 64u + invocation.local_invocation_index;
+	if (channel >= shape.channels) {
+		return;
+	}
+	let header = arrayLength(&cache) - 4u;
+	let entry = bitcast<u32>(cache[header + 2u]) + span * 4u;
+	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
+	let row = bitcast<u32>(cache[entry + 1u]);
+	let cold = bitcast<u32>(cache[entry + 2u]);
+	let tap = shape.taps + 4u * channel;
+	let oldest = bitcast<f32>(weights[tap]);
+	let older = bitcast<f32>(weights[tap + 1u]);
+	let old = bitcast<f32>(weights[tap + 2u]);
+	let own = bitcast<f32>(weights[tap + 3u]);
+	let window = shape.window + slotBase + channel;
+	var first = 0.0;
+	var second = 0.0;
+	var third = 0.0;
+	if (cold == 0u) {
+		first = cache[window];
+		second = cache[window + shape.channels];
+		third = cache[window + 2u * shape.channels];
+	}
+	let at = shape.rows + row * shape.stride + channel;
+	let fresh = state[at];
+	let sum = oldest * first + older * second + old * third + own * fresh;
+	state[at] = sum / (1.0 + exp(-sum));
+	cache[window] = second;
+	cache[window + shape.channels] = third;
+	cache[window + 2u * shape.channels] = fresh;
 `,
 			},
 			slots: {
@@ -10366,6 +10635,103 @@ export const FORWARD_PROGRAMS: {
 			four = four + fourth * state[query + column + 3u];
 		}
 		state[shape.destination + token * shape.spacing + head * shape.width + line] = ((one + two) + (three + four)) * outScale;
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				cache: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.recur },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.recurTile],
+		}),
+		slots: createWGSLProgram({
+			name: 'recur.slots',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let wg = readPlace(dispatch);
+	let per = shape.values * 2u;
+	let span = wg / per;
+	if (span >= shape.count) {
+		return;
+	}
+	let sub = wg % per;
+	let head = sub >> 1u;
+	let local = invocation.local_invocation_index;
+	let baseLine = (sub & 1u) * 64u;
+	let header = arrayLength(&cache) - 4u;
+	let entry = bitcast<u32>(cache[header + 2u]) + span * 4u;
+	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
+	let packed = bitcast<u32>(cache[entry + 1u]);
+	let cold = bitcast<u32>(cache[entry + 2u]);
+	let row = shape.rows + packed * shape.stride;
+	let lane = (head % shape.keys) * 128u;
+	let query = row + lane;
+	let key = row + shape.keys * 128u + lane;
+	let value = row + 2u * shape.keys * 128u + head * 128u;
+	let channels = (2u * shape.keys + shape.values) * 128u;
+	let inner = shape.values * 128u;
+	let beta = state[row + channels + inner + head];
+	let decay = state[row + channels + inner + shape.values + head];
+	let outScale = bitcast<f32>(shape.scale);
+	let cellBase = shape.cells + slotBase + (head * 128u + baseLine) * 128u;
+	kTile[local] = state[key + local];
+	kTile[local + 64u] = state[key + local + 64u];
+	qTile[local] = state[query + local];
+	qTile[local + 64u] = state[query + local + 64u];
+	workgroupBarrier();
+	let tr = local >> 2u;
+	let tl = local & 3u;
+	let sRow = tr * 128u;
+	let pBase = tr * 4u;
+	for (var rBase = 0u; rBase < 64u; rBase += 16u) {
+		if (cold == 1u) {
+			for (var r = 0u; r < 16u; r += 1u) {
+				let sOff = r * 128u;
+				sTile[sOff + local] = 0.0;
+				sTile[sOff + local + 64u] = 0.0;
+			}
+		} else {
+			for (var r = 0u; r < 16u; r += 1u) {
+				let cOff = cellBase + (rBase + r) * 128u;
+				let sOff = r * 128u;
+				sTile[sOff + local] = cache[cOff + local];
+				sTile[sOff + local + 64u] = cache[cOff + local + 64u];
+			}
+		}
+		workgroupBarrier();
+		var acc = 0.0;
+		for (var col = tl; col < 128u; col += 4u) {
+			let v = sTile[sRow + col] * decay;
+			sTile[sRow + col] = v;
+			acc = acc + v * kTile[col];
+		}
+		p4[local] = acc;
+		workgroupBarrier();
+		let predicted = (p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u]);
+		workgroupBarrier();
+		let line = baseLine + rBase + tr;
+		let change = (state[value + line] - predicted) * beta;
+		var outAcc = 0.0;
+		for (var col = tl; col < 128u; col += 4u) {
+			let v = sTile[sRow + col] + change * kTile[col];
+			sTile[sRow + col] = v;
+			outAcc = outAcc + v * qTile[col];
+		}
+		p4[local] = outAcc;
+		workgroupBarrier();
+		if (tl == 0u) {
+			state[shape.destination + packed * shape.spacing + head * 128u + line] = ((p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u])) * outScale;
+		}
+		for (var r = 0u; r < 16u; r += 1u) {
+			let cOff = cellBase + (rBase + r) * 128u;
+			let sOff = r * 128u;
+			cache[cOff + local] = sTile[sOff + local];
+			cache[cOff + local + 64u] = sTile[sOff + local + 64u];
+		}
+		workgroupBarrier();
 	}
 `,
 			},

@@ -59,6 +59,7 @@ import {
 	PROVIDER_STREAMS,
 	QWEN35_REFUND_REPLY,
 	QWEN35_ROUND_LIMIT,
+	replayTokens,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
@@ -1201,5 +1202,46 @@ describe('InferProvider', () => {
 			limit: 4,
 		}).generate(PROVIDER_MESSAGES, SIGNAL)
 		expect(drafted).toStrictEqual(undrafted)
+	})
+
+	it('streams split UTF-8 byte tokens, overlapping stops, and malformed trailing UTF-8 EOF identically to buildCompletion', async () => {
+		const inner = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => inner.destroy())
+		const rawIds = [
+			...inner.tokenizer.encode('hi '),
+			241,
+			160,
+			153,
+			129,
+			...inner.tokenizer.encode(' end!'),
+			241,
+		]
+		const [eofDeltas, eofResult] = await collectProviderStream(
+			new InferProvider({
+				backbone: {
+					...createScriptedBackbone(inner, ''),
+					generate: () => replayTokens(rawIds),
+				},
+				sampler: { temperature: 0 },
+			}).stream(PROVIDER_MESSAGES, SIGNAL),
+		)
+		expect(eofResult.content).toBe(`hi 😀 end!${String.fromCodePoint(0xfffd)}`)
+		expect(eofDeltas.map((delta) => delta.text).join('')).toBe(eofResult.content)
+
+		const stopBackbone = createScriptedBackbone(inner, 'abcdef')
+		const stopProvider = new InferProvider({
+			backbone: stopBackbone,
+			sampler: { temperature: 0 },
+			stop: ['cd', 'bcde'],
+		})
+		const [stopDeltas, stopResult] = await collectProviderStream(
+			stopProvider.stream(PROVIDER_MESSAGES, SIGNAL),
+		)
+		expect(stopResult.content).toBe('ab')
+		expect(stopDeltas.map((delta) => delta.text).join('')).toBe('ab')
 	})
 })

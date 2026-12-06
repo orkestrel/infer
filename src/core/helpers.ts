@@ -278,6 +278,7 @@ import {
 	ATTEND_TILE,
 	TILE_LOCALS,
 	CONVOLVE_LOCALS,
+	EXPONENTIAL_FAST,
 	EXPONENTIAL_LARGEST,
 	EXPONENTIAL_LN2_HIGH,
 	EXPONENTIAL_LN2_LOW,
@@ -6057,11 +6058,9 @@ export function emitQ8_KQuantize(): readonly number[] {
 	const locals = MULTIPLY_LOCALS.quantize
 	const opcodes = WASM_OPCODES
 	const simd = WASM_SIMD
+	const pass1Accs = [locals.vector, locals.whole, locals.lanes, locals.lanes + 1]
 	return [
-		...emitFloat(0),
-		...emitSet(locals.peak),
-		...emitFloat(0),
-		...emitSet(locals.top),
+		...pass1Accs.flatMap((acc) => [...emitZero(), ...emitSet(acc)]),
 		...emitGet(locals.source),
 		...emitSet(locals.cursor),
 		...emitGet(locals.source),
@@ -6071,29 +6070,110 @@ export function emitQ8_KQuantize(): readonly number[] {
 		...emitLoop(
 			[...emitGet(locals.cursor), ...emitGet(locals.bound), opcodes.i32Eq],
 			[
-				...emitGet(locals.cursor),
-				...emitAccess([opcodes.f32Load], 2, 0),
-				...emitSet(locals.value),
-				...emitGet(locals.value),
-				opcodes.f32Abs,
-				...emitGet(locals.peak),
-				...emitGet(locals.value),
-				opcodes.f32Abs,
-				...emitGet(locals.peak),
-				opcodes.f32Gt,
-				opcodes.select,
-				...emitGet(locals.value),
-				...emitGet(locals.top),
-				...emitGet(locals.value),
-				opcodes.f32Abs,
-				...emitGet(locals.peak),
-				opcodes.f32Gt,
-				opcodes.select,
-				...emitSet(locals.top),
-				...emitSet(locals.peak),
-				...emitIncrement(locals.cursor, 4),
+				...pass1Accs.flatMap((acc, index) => [
+					...emitGet(acc),
+					...emitVector(emitGet(locals.cursor), 16 * index),
+					...emitSimd(simd.abs),
+					...emitSimd(simd.pmax),
+					...emitSet(acc),
+				]),
+				...emitIncrement(locals.cursor, 64),
 			],
 		),
+		...emitGet(locals.vector),
+		...emitGet(locals.whole),
+		...emitSimd(simd.pmax),
+		...emitGet(locals.lanes),
+		...emitGet(locals.lanes + 1),
+		...emitSimd(simd.pmax),
+		...emitSimd(simd.pmax),
+		...emitSet(locals.vector),
+		...emitGet(locals.vector),
+		...emitGet(locals.vector),
+		...emitGet(locals.vector),
+		...emitSimd(simd.shuffle),
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		14,
+		15,
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		...emitSimd(simd.pmax),
+		...emitSet(locals.vector),
+		...emitGet(locals.vector),
+		...emitGet(locals.vector),
+		...emitGet(locals.vector),
+		...emitSimd(simd.shuffle),
+		4,
+		5,
+		6,
+		7,
+		0,
+		1,
+		2,
+		3,
+		12,
+		13,
+		14,
+		15,
+		8,
+		9,
+		10,
+		11,
+		...emitSimd(simd.pmax),
+		...emitSet(locals.vector),
+		...emitGet(locals.vector),
+		...emitSimd(simd.extract),
+		0,
+		...emitSet(locals.peak),
+		...emitFloat(0),
+		...emitSet(locals.top),
+		...emitGet(locals.peak),
+		...emitFloat(1e-30),
+		opcodes.f32Ge,
+		opcodes.if,
+		WASM_TYPES.empty,
+		...emitGet(locals.source),
+		...emitSet(locals.cursor),
+		...emitLoop(
+			[...emitGet(locals.cursor), ...emitGet(locals.bound), opcodes.i32Eq],
+			[
+				...emitGet(locals.cursor),
+				...emitLoad(),
+				...emitSimd(simd.abs),
+				...emitGet(locals.vector),
+				...emitSimd(simd.eq),
+				...emitSimd(simd.i32Bitmask),
+				...emitSet(locals.word),
+				...emitGet(locals.word),
+				opcodes.if,
+				WASM_TYPES.empty,
+				...emitGet(locals.cursor),
+				...emitGet(locals.word),
+				opcodes.i32Ctz,
+				...emitConstant(2),
+				opcodes.i32Shl,
+				opcodes.i32Add,
+				...emitAccess([opcodes.f32Load], 2, 0),
+				...emitSet(locals.top),
+				...emitGet(locals.bound),
+				...emitSet(locals.cursor),
+				opcodes.else,
+				...emitIncrement(locals.cursor, 16),
+				opcodes.end,
+			],
+		),
+		opcodes.end,
 		...emitFloat(0),
 		...emitFloat(-127),
 		...emitGet(locals.top),
@@ -6545,6 +6625,7 @@ export function emitAttendPrologue(): readonly number[] {
  * ```
  */
 export function emitAttend(strict: boolean): readonly number[] {
+	if (!strict) return emitFastAttend()
 	const locals = ATTEND_LOCALS
 	const opcodes = WASM_OPCODES
 	const declarations = encodeVector([
@@ -6921,6 +7002,1203 @@ export function emitFloat64(value: number): readonly number[] {
 }
 
 /**
+ * Evaluates a fast single-precision approximation of e raised to `value`, bit-identical to
+ * `emitFastExponential`.
+ *
+ * @remarks
+ * Clamps inputs to `[EXPONENTIAL_FAST.min, EXPONENTIAL_FAST.max]` preserving `NaN`, reduces by
+ * round-half-to-even `log2e` and two-part Cody-Waite `ln2`, evaluates the degree-7 Horner Taylor
+ * polynomial in plain single-precision arithmetic, and scales by two exact IEEE-754 power-of-two
+ * factors. Max error across finite `f32` inputs in range is 1 ULP.
+ *
+ * @param value - Input value
+ * @returns Approximate single-precision exponential
+ *
+ * @example
+ * ```ts
+ * Math.abs(computeFastExponential(1) - Math.E) < 1e-6 // true
+ * ```
+ */
+export function computeFastExponential(value: number): number {
+	const input = Math.fround(value)
+	if (Number.isNaN(input)) return Number.NaN
+	const x =
+		input > EXPONENTIAL_FAST.max
+			? EXPONENTIAL_FAST.max
+			: input < EXPONENTIAL_FAST.min
+				? EXPONENTIAL_FAST.min
+				: input
+	const scaled = Math.fround(x * EXPONENTIAL_FAST.log2e)
+	const floor = Math.floor(scaled)
+	const frac = scaled - floor
+	const k = frac > 0.5 ? floor + 1 : frac < 0.5 ? floor : floor % 2 === 0 ? floor : floor + 1
+	const r = Math.fround(
+		Math.fround(Math.fround(k * EXPONENTIAL_FAST.ln2High) + x) +
+			Math.fround(k * EXPONENTIAL_FAST.ln2Low),
+	)
+	const poly = EXPONENTIAL_FAST.terms
+		.slice(0, 7)
+		.reduceRight(
+			(acc, term) => Math.fround(Math.fround(acc * r) + term),
+			EXPONENTIAL_FAST.terms[7] ?? 1,
+		)
+	const ki = Math.trunc(k) | 0
+	const k1 = ki >> 1
+	const k2 = (ki - k1) | 0
+	const s1 = decodeFloatBits(((k1 + 127) << 23) >>> 0)
+	const s2 = decodeFloatBits(((k2 + 127) << 23) >>> 0)
+	return Math.fround(Math.fround(poly * s1) * s2)
+}
+
+/**
+ * Emits 4-lane single-precision exponential instructions reading from `xLocal` and writing the
+ * result into `pLocal` using plain multiply-add instructions, bit-exact to `computeFastExponential`.
+ *
+ * @param xLocal - `v128` local holding 4 `f32` inputs (overwritten)
+ * @param kLocal - `v128` scratch local
+ * @param rLocal - `v128` scratch local
+ * @param pLocal - `v128` output local
+ * @param sLocal - `v128` scratch local
+ * @returns WebAssembly instructions
+ *
+ * @example
+ * ```ts
+ * emitFastExponential(0, 1, 2, 3, 4).length > 0 // true
+ * ```
+ */
+export function emitFastExponential(
+	xLocal: number,
+	kLocal: number,
+	rLocal: number,
+	pLocal: number,
+	sLocal: number,
+): readonly number[] {
+	const simd = WASM_SIMD
+	const { terms } = EXPONENTIAL_FAST
+	const horner = terms
+		.slice(0, 7)
+		.reduceRight<readonly number[]>(
+			(steps, term) => [
+				...steps,
+				...emitGet(rLocal),
+				...emitSimd(simd.mul),
+				...emitFloat(term),
+				...emitSimd(simd.splat),
+				...emitSimd(simd.add),
+			],
+			[...emitFloat(terms[7] ?? 1), ...emitSimd(simd.splat)],
+		)
+	return [
+		// Clamp [min, max] with constants on RHS so NaN propagates cleanly.
+		...emitGet(xLocal),
+		...emitFloat(EXPONENTIAL_FAST.max),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.pmin),
+		...emitFloat(EXPONENTIAL_FAST.min),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.pmax),
+		...emitSet(xLocal),
+		// k = nearest(x * log2e), r = (k * ln2High + x) + k * ln2Low.
+		...emitGet(xLocal),
+		...emitFloat(EXPONENTIAL_FAST.log2e),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.nearest),
+		...emitSet(kLocal),
+		...emitGet(kLocal),
+		...emitFloat(EXPONENTIAL_FAST.ln2High),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.mul),
+		...emitGet(xLocal),
+		...emitSimd(simd.add),
+		...emitGet(kLocal),
+		...emitFloat(EXPONENTIAL_FAST.ln2Low),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitSet(rLocal),
+		// Horner degree-7 polynomial -> pLocal.
+		...horner,
+		...emitSet(pLocal),
+		// Reconstruct 2^k = 2^k1 * 2^k2 without subnormal bit shifts.
+		...emitGet(kLocal),
+		...emitSimd(simd.truncate),
+		...emitSet(kLocal),
+		...emitGet(kLocal),
+		...emitConstant(1),
+		...emitSimd(simd.i32ShrS),
+		...emitSet(rLocal),
+		...emitGet(kLocal),
+		...emitGet(rLocal),
+		...emitSimd(simd.i32Sub),
+		...emitSet(sLocal),
+		...emitGet(pLocal),
+		...emitGet(rLocal),
+		...emitWords(127),
+		...emitSimd(simd.i32Add),
+		...emitConstant(23),
+		...emitSimd(simd.i32Shl),
+		...emitSimd(simd.mul),
+		...emitGet(sLocal),
+		...emitWords(127),
+		...emitSimd(simd.i32Add),
+		...emitConstant(23),
+		...emitSimd(simd.i32Shl),
+		...emitSimd(simd.mul),
+		...emitSet(pLocal),
+	]
+}
+
+/**
+ * Emits the fast-mode 4-wide single-precision `f32x4` SwiGLU gate kernel, hoisting division out
+ * of inner loops and using pure-WASM `emitFastExponential`.
+ *
+ * @returns Length-prefixed WebAssembly function body for fast `gate`
+ *
+ * @example
+ * ```ts
+ * emitFastGate().length > 0 // true
+ * ```
+ */
+export function emitFastGate(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const input = 0
+	const output = 1
+	const width = 2
+	const start = 3
+	const end = 4
+	const item = 5
+	const token = 6
+	const col = 7
+	const rowEnd = 8
+	const gatePtr = 9
+	const upPtr = 10
+	const outPtr = 11
+	const vX = 12
+	const vK = 13
+	const vR = 14
+	const vP = 15
+	const vS = 16
+	const vG = 17
+	const vU = 18
+	const declarations = encodeVector([
+		[7, WASM_TYPES.i32],
+		[7, WASM_TYPES.v128],
+	])
+	const widthBytes = [...emitGet(width), ...emitConstant(2), op.i32Shl]
+	const expBlock = emitFastExponential(vX, vK, vR, vP, vS)
+	const body = [
+		...declarations,
+		...emitGet(start),
+		...emitSet(item),
+		...emitGet(item),
+		...emitGet(end),
+		op.i32LtS,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(item),
+		...emitGet(width),
+		op.i32DivU,
+		...emitSet(token),
+		...emitGet(item),
+		...emitGet(token),
+		...emitGet(width),
+		op.i32Mul,
+		op.i32Sub,
+		...emitSet(col),
+		...emitGet(input),
+		...emitGet(item),
+		...emitGet(token),
+		...emitGet(width),
+		op.i32Mul,
+		op.i32Add,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(gatePtr),
+		...emitGet(gatePtr),
+		...widthBytes,
+		op.i32Add,
+		...emitSet(upPtr),
+		...emitGet(output),
+		...emitGet(item),
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(outPtr),
+		...emitLoop(
+			[...emitGet(item), ...emitGet(end), op.i32GeS],
+			[
+				// rowEnd = min(end, item + (width - col))
+				...emitGet(item),
+				...emitGet(width),
+				...emitGet(col),
+				op.i32Sub,
+				op.i32Add,
+				...emitSet(rowEnd),
+				...emitGet(end),
+				...emitGet(rowEnd),
+				...emitGet(end),
+				...emitGet(rowEnd),
+				op.i32LtS,
+				op.select,
+				...emitSet(rowEnd),
+				// Vector 4-float loop inside one contiguous token row slice.
+				...emitLoop(
+					[...emitOffset(item, 4), ...emitGet(rowEnd), op.i32GtS],
+					[
+						...emitGet(gatePtr),
+						...emitLoad(),
+						...emitSet(vG),
+						...emitGet(upPtr),
+						...emitLoad(),
+						...emitSet(vU),
+						...emitGet(vG),
+						...emitSimd(simd.neg),
+						...emitSet(vX),
+						...expBlock,
+						...emitGet(outPtr),
+						...emitGet(vG),
+						...emitFloat(1),
+						...emitSimd(simd.splat),
+						...emitGet(vP),
+						...emitSimd(simd.add),
+						...emitSimd(simd.div),
+						...emitGet(vU),
+						...emitSimd(simd.mul),
+						...emitStore(),
+						...emitIncrement(gatePtr, 16),
+						...emitIncrement(upPtr, 16),
+						...emitIncrement(outPtr, 16),
+						...emitIncrement(item, 4),
+					],
+				),
+				// Scalar tail loop preserving bit identity with exp4 lane 0.
+				...emitLoop(
+					[...emitGet(item), ...emitGet(rowEnd), op.i32GeS],
+					[
+						...emitGet(gatePtr),
+						...emitSimd(simd.load32Zero),
+						2,
+						0,
+						...emitSet(vG),
+						...emitGet(vG),
+						...emitSimd(simd.neg),
+						...emitSet(vX),
+						...expBlock,
+						...emitGet(outPtr),
+						...emitLane(vG, 0),
+						...emitFloat(1),
+						...emitLane(vP, 0),
+						op.f32Add,
+						op.f32Div,
+						...emitGet(upPtr),
+						...emitAccess([op.f32Load], 2, 0),
+						op.f32Mul,
+						op.f32Store,
+						2,
+						0,
+						...emitIncrement(gatePtr, 4),
+						...emitIncrement(upPtr, 4),
+						...emitIncrement(outPtr, 4),
+						...emitIncrement(item, 1),
+					],
+				),
+				...emitGet(gatePtr),
+				...widthBytes,
+				op.i32Add,
+				...emitSet(gatePtr),
+				...emitGet(upPtr),
+				...widthBytes,
+				op.i32Add,
+				...emitSet(upPtr),
+				...emitConstant(0),
+				...emitSet(col),
+			],
+		),
+		op.end,
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the fast-mode 4-channel `f32x4` vectorized causal convolution kernel with transposed taps
+ * and pure-WASM `emitFastExponential`.
+ *
+ * @returns Length-prefixed WebAssembly function body for fast `convolve`
+ *
+ * @example
+ * ```ts
+ * emitFastConvolve().length > 0 // true
+ * ```
+ */
+export function emitFastConvolve(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const rows = 0
+	const window = 1
+	const taps = 2
+	const count = 3
+	const channels = 4
+	const stride = 5
+	const start = 6
+	const end = 7
+	const channel = 8
+	const token = 9
+	const address = 10
+	const weights = 11
+	const cache = 12
+	const pitch = 13
+	const span = 14
+	const span2 = 15
+	const vOldest = 16
+	const vOlder = 17
+	const vOld = 18
+	const vOwn = 19
+	const vFirst = 20
+	const vSecond = 21
+	const vThird = 22
+	const vInp = 23
+	const vSum = 24
+	const vX = 25
+	const vK = 26
+	const vR = 27
+	const vP = 28
+	const vS = 29
+	const vOne = 30
+	const declarations = encodeVector([
+		[8, WASM_TYPES.i32],
+		[15, WASM_TYPES.v128],
+	])
+	const unpackLo32 = [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
+	const unpackHi32 = [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31]
+	const concatLo64 = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+	const concatHi64 = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
+	const expBlock = emitFastExponential(vX, vK, vR, vP, vS)
+	const vecStep = [
+		...emitGet(address),
+		...emitLoad(),
+		...emitSet(vInp),
+		...emitGet(vOldest),
+		...emitGet(vFirst),
+		...emitSimd(simd.mul),
+		...emitGet(vOlder),
+		...emitGet(vSecond),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitGet(vOld),
+		...emitGet(vThird),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitGet(vOwn),
+		...emitGet(vInp),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitSet(vSum),
+		...emitGet(vSum),
+		...emitSimd(simd.neg),
+		...emitSet(vX),
+		...expBlock,
+		...emitGet(address),
+		...emitGet(vSum),
+		...emitGet(vOne),
+		...emitGet(vP),
+		...emitSimd(simd.add),
+		...emitSimd(simd.div),
+		...emitStore(),
+		...emitGet(vSecond),
+		...emitSet(vFirst),
+		...emitGet(vThird),
+		...emitSet(vSecond),
+		...emitGet(vInp),
+		...emitSet(vThird),
+		...emitAddress(address, pitch),
+		...emitSet(address),
+		...emitIncrement(token, 1),
+	]
+	const scalarStep = [
+		...emitGet(address),
+		...emitSimd(simd.load32Zero),
+		2,
+		0,
+		...emitSet(vInp),
+		...emitGet(vOldest),
+		...emitGet(vFirst),
+		...emitSimd(simd.mul),
+		...emitGet(vOlder),
+		...emitGet(vSecond),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitGet(vOld),
+		...emitGet(vThird),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitGet(vOwn),
+		...emitGet(vInp),
+		...emitSimd(simd.mul),
+		...emitSimd(simd.add),
+		...emitSet(vSum),
+		...emitGet(vSum),
+		...emitSimd(simd.neg),
+		...emitSet(vX),
+		...expBlock,
+		...emitGet(address),
+		...emitLane(vSum, 0),
+		...emitFloat(1),
+		...emitLane(vP, 0),
+		op.f32Add,
+		op.f32Div,
+		op.f32Store,
+		2,
+		0,
+		...emitGet(vSecond),
+		...emitSet(vFirst),
+		...emitGet(vThird),
+		...emitSet(vSecond),
+		...emitGet(vInp),
+		...emitSet(vThird),
+		...emitAddress(address, pitch),
+		...emitSet(address),
+		...emitIncrement(token, 1),
+	]
+	const body = [
+		...declarations,
+		...emitGet(stride),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(pitch),
+		...emitGet(channels),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(span),
+		...emitGet(span),
+		...emitConstant(1),
+		op.i32Shl,
+		...emitSet(span2),
+		...emitFloat(1),
+		...emitSimd(simd.splat),
+		...emitSet(vOne),
+		...emitGet(start),
+		...emitSet(channel),
+		// 4-channel SIMD loop.
+		...emitLoop(
+			[...emitOffset(channel, 4), ...emitGet(end), op.i32GtS],
+			[
+				...emitGet(taps),
+				...emitGet(channel),
+				...emitConstant(4),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(weights),
+				...emitGet(weights),
+				...emitLoad(),
+				...emitSet(vOldest),
+				...emitOffset(weights, 16),
+				...emitLoad(),
+				...emitSet(vOlder),
+				...emitOffset(weights, 32),
+				...emitLoad(),
+				...emitSet(vOld),
+				...emitOffset(weights, 48),
+				...emitLoad(),
+				...emitSet(vOwn),
+				// Transpose [4 channels x 4 taps] -> vOldest..vOwn across 4 channels.
+				...emitGet(vOldest),
+				...emitGet(vOlder),
+				...emitSimd(simd.shuffle),
+				...unpackLo32,
+				...emitSet(vFirst),
+				...emitGet(vOld),
+				...emitGet(vOwn),
+				...emitSimd(simd.shuffle),
+				...unpackLo32,
+				...emitSet(vSecond),
+				...emitGet(vOldest),
+				...emitGet(vOlder),
+				...emitSimd(simd.shuffle),
+				...unpackHi32,
+				...emitSet(vThird),
+				...emitGet(vOld),
+				...emitGet(vOwn),
+				...emitSimd(simd.shuffle),
+				...unpackHi32,
+				...emitSet(vInp),
+				...emitGet(vFirst),
+				...emitGet(vSecond),
+				...emitSimd(simd.shuffle),
+				...concatLo64,
+				...emitSet(vOldest),
+				...emitGet(vFirst),
+				...emitGet(vSecond),
+				...emitSimd(simd.shuffle),
+				...concatHi64,
+				...emitSet(vOlder),
+				...emitGet(vThird),
+				...emitGet(vInp),
+				...emitSimd(simd.shuffle),
+				...concatLo64,
+				...emitSet(vOld),
+				...emitGet(vThird),
+				...emitGet(vInp),
+				...emitSimd(simd.shuffle),
+				...concatHi64,
+				...emitSet(vOwn),
+				// Load window[0..2] for channels..channels+3.
+				...emitGet(window),
+				...emitGet(channel),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(cache),
+				...emitGet(cache),
+				...emitLoad(),
+				...emitSet(vFirst),
+				...emitAddress(cache, span),
+				...emitLoad(),
+				...emitSet(vSecond),
+				...emitAddress(cache, span2),
+				...emitLoad(),
+				...emitSet(vThird),
+				...emitGet(rows),
+				...emitGet(channel),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(address),
+				...emitConstant(0),
+				...emitSet(token),
+				...emitLoop([...emitGet(token), ...emitGet(count), op.i32GeS], vecStep),
+				...emitGet(cache),
+				...emitGet(vFirst),
+				...emitStore(),
+				...emitAddress(cache, span),
+				...emitGet(vSecond),
+				...emitStore(),
+				...emitAddress(cache, span2),
+				...emitGet(vThird),
+				...emitStore(),
+				...emitIncrement(channel, 4),
+			],
+		),
+		// Scalar remainder channels (`channels % 4`) preserving bit identity with lane 0.
+		...emitLoop(
+			[...emitGet(channel), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(taps),
+				...emitGet(channel),
+				...emitConstant(4),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(weights),
+				...emitGet(weights),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vOldest),
+				...emitOffset(weights, 4),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vOlder),
+				...emitOffset(weights, 8),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vOld),
+				...emitOffset(weights, 12),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vOwn),
+				...emitGet(window),
+				...emitGet(channel),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(cache),
+				...emitGet(cache),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vFirst),
+				...emitAddress(cache, span),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vSecond),
+				...emitAddress(cache, span2),
+				...emitSimd(simd.load32Zero),
+				2,
+				0,
+				...emitSet(vThird),
+				...emitGet(rows),
+				...emitGet(channel),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(address),
+				...emitConstant(0),
+				...emitSet(token),
+				...emitLoop([...emitGet(token), ...emitGet(count), op.i32GeS], scalarStep),
+				...emitGet(cache),
+				...emitLane(vFirst, 0),
+				op.f32Store,
+				2,
+				0,
+				...emitAddress(cache, span),
+				...emitLane(vSecond, 0),
+				op.f32Store,
+				2,
+				0,
+				...emitAddress(cache, span2),
+				...emitLane(vThird, 0),
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(channel, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the single-pass 4-key online softmax `attend` function for fast mode, eliminating all
+ * JavaScript `env.exp` trampoline calls and reading query rows 4x fewer times.
+ *
+ * @returns Length-prefixed WebAssembly function body for fast `attend`
+ *
+ * @example
+ * ```ts
+ * emitFastAttend().length > 0 // true
+ * ```
+ */
+export function emitFastAttend(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const queries = 0
+	const keys = 1
+	const values = 2
+	const output = 3
+	const past = 4
+	const heads = 5
+	const ratio = 6
+	const head = 7
+	const projection = 8
+	const span = 9
+	const dimension = 10
+	const bits = 11
+	const start = 12
+	const end = 13
+	const item = 14
+	const token = 15
+	const index = 16
+	const group = 17
+	const query = 18
+	const last = 19
+	const position = 20
+	const lane = 21
+	const width = 22
+	const key = 23
+	const value = 24
+	const target = 25
+	const stride = 26
+	const p0 = 27
+	const p1 = 28
+	const p2 = 29
+	const p3 = 30
+	const stride4 = 31
+	const scale = 32
+	const peak = 33
+	const mass = 34
+	const alpha = 35
+	const vQ = 36
+	const vD0 = 37
+	const vD1 = 38
+	const vD2 = 39
+	const vD3 = 40
+	const vX = 41
+	const vK = 42
+	const vR = 43
+	const vP = 44
+	const vS = 45
+	const vScores = 46
+	const vT = 47
+	const declarations = encodeVector([
+		[18, WASM_TYPES.i32],
+		[4, WASM_TYPES.f32],
+		[12, WASM_TYPES.v128],
+	])
+	const lo64 = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+	const hi64 = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
+	const even32 = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+	const odd32 = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+	const swap64 = [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]
+	const swap32Pairs = [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]
+	const lanePatterns = [0, 1, 2, 3].map((l) =>
+		Array.from({ length: 16 }, (_, b) => 4 * l + (b & 3)),
+	)
+	const expBlock = emitFastExponential(vX, vK, vR, vP, vS)
+	const rescaleTarget = [
+		...emitGet(alpha),
+		...emitFloat(1),
+		op.f32Ne,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(alpha),
+		...emitSimd(simd.splat),
+		...emitSet(vT),
+		...emitSweep([
+			...emitAddress(target, lane),
+			...emitAddress(target, lane),
+			...emitLoad(),
+			...emitGet(vT),
+			...emitSimd(simd.mul),
+			...emitStore(),
+		]),
+		op.end,
+	]
+	const fourKeyStep = [
+		...emitGet(key),
+		...emitGet(position),
+		...emitGet(stride),
+		op.i32Mul,
+		op.i32Add,
+		...emitSet(p0),
+		...emitAddress(p0, stride),
+		...emitSet(p1),
+		...emitAddress(p1, stride),
+		...emitSet(p2),
+		...emitAddress(p2, stride),
+		...emitSet(p3),
+		...emitZero(),
+		...emitSet(vD0),
+		...emitZero(),
+		...emitSet(vD1),
+		...emitZero(),
+		...emitSet(vD2),
+		...emitZero(),
+		...emitSet(vD3),
+		...emitConstant(0),
+		...emitSet(lane),
+		...emitLoop(
+			[...emitGet(lane), ...emitGet(width), op.i32GeS],
+			[
+				...emitAddress(query, lane),
+				...emitLoad(),
+				...emitSet(vQ),
+				...emitGet(vQ),
+				...emitAddress(p0, lane),
+				...emitLoad(),
+				...emitGet(vD0),
+				...emitSimd(simd.madd),
+				...emitSet(vD0),
+				...emitGet(vQ),
+				...emitAddress(p1, lane),
+				...emitLoad(),
+				...emitGet(vD1),
+				...emitSimd(simd.madd),
+				...emitSet(vD1),
+				...emitGet(vQ),
+				...emitAddress(p2, lane),
+				...emitLoad(),
+				...emitGet(vD2),
+				...emitSimd(simd.madd),
+				...emitSet(vD2),
+				...emitGet(vQ),
+				...emitAddress(p3, lane),
+				...emitLoad(),
+				...emitGet(vD3),
+				...emitSimd(simd.madd),
+				...emitSet(vD3),
+				...emitIncrement(lane, 16),
+			],
+		),
+		// hsum4(vD0, vD1, vD2, vD3) * scale -> vScores
+		...emitGet(vD0),
+		...emitGet(vD1),
+		...emitSimd(simd.shuffle),
+		...lo64,
+		...emitGet(vD0),
+		...emitGet(vD1),
+		...emitSimd(simd.shuffle),
+		...hi64,
+		...emitSimd(simd.add),
+		...emitSet(vX),
+		...emitGet(vD2),
+		...emitGet(vD3),
+		...emitSimd(simd.shuffle),
+		...lo64,
+		...emitGet(vD2),
+		...emitGet(vD3),
+		...emitSimd(simd.shuffle),
+		...hi64,
+		...emitSimd(simd.add),
+		...emitSet(vK),
+		...emitGet(vX),
+		...emitGet(vK),
+		...emitSimd(simd.shuffle),
+		...even32,
+		...emitGet(vX),
+		...emitGet(vK),
+		...emitSimd(simd.shuffle),
+		...odd32,
+		...emitSimd(simd.add),
+		...emitGet(scale),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.mul),
+		...emitSet(vScores),
+		// bMax across 4 lanes -> alpha (borrowed temporarily as f32 local).
+		...emitGet(vScores),
+		...emitGet(vScores),
+		...emitGet(vScores),
+		...emitSimd(simd.shuffle),
+		...swap64,
+		...emitSimd(simd.max),
+		...emitSet(vX),
+		...emitGet(vX),
+		...emitGet(vX),
+		...emitGet(vX),
+		...emitSimd(simd.shuffle),
+		...swap32Pairs,
+		...emitSimd(simd.max),
+		...emitSimd(simd.extract),
+		0,
+		...emitSet(alpha),
+		// First block sets peak directly; later blocks rescale if bMax > peak.
+		...emitGet(position),
+		op.i32Eqz,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(alpha),
+		...emitSet(peak),
+		op.else,
+		...emitGet(alpha),
+		...emitGet(peak),
+		op.f32Gt,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(peak),
+		...emitGet(alpha),
+		op.f32Sub,
+		...emitSimd(simd.splat),
+		...emitSet(vX),
+		...emitGet(alpha),
+		...emitSet(peak),
+		...expBlock,
+		...emitLane(vP, 0),
+		...emitSet(alpha),
+		...emitGet(mass),
+		...emitGet(alpha),
+		op.f32Mul,
+		...emitSet(mass),
+		...rescaleTarget,
+		op.end,
+		op.end,
+		// Compute exp4(vScores - splat(peak)) -> vP.
+		...emitGet(vScores),
+		...emitGet(peak),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.sub),
+		...emitSet(vX),
+		...expBlock,
+		...emitGet(mass),
+		...emitLane(vP, 0),
+		...emitLane(vP, 1),
+		op.f32Add,
+		...emitLane(vP, 2),
+		...emitLane(vP, 3),
+		op.f32Add,
+		op.f32Add,
+		op.f32Add,
+		...emitSet(mass),
+		// Broadcast w0..w3 into vD0..vD3 and accumulate value vectors.
+		...emitGet(vP),
+		...emitGet(vP),
+		...emitSimd(simd.shuffle),
+		...(lanePatterns[0] ?? []),
+		...emitSet(vD0),
+		...emitGet(vP),
+		...emitGet(vP),
+		...emitSimd(simd.shuffle),
+		...(lanePatterns[1] ?? []),
+		...emitSet(vD1),
+		...emitGet(vP),
+		...emitGet(vP),
+		...emitSimd(simd.shuffle),
+		...(lanePatterns[2] ?? []),
+		...emitSet(vD2),
+		...emitGet(vP),
+		...emitGet(vP),
+		...emitSimd(simd.shuffle),
+		...(lanePatterns[3] ?? []),
+		...emitSet(vD3),
+		...emitGet(value),
+		...emitGet(position),
+		...emitGet(stride),
+		op.i32Mul,
+		op.i32Add,
+		...emitSet(p0),
+		...emitAddress(p0, stride),
+		...emitSet(p1),
+		...emitAddress(p1, stride),
+		...emitSet(p2),
+		...emitAddress(p2, stride),
+		...emitSet(p3),
+		...emitSweep([
+			...emitAddress(target, lane),
+			...emitLoad(),
+			...emitSet(vT),
+			...emitGet(vD0),
+			...emitAddress(p0, lane),
+			...emitLoad(),
+			...emitGet(vT),
+			...emitSimd(simd.madd),
+			...emitSet(vT),
+			...emitGet(vD1),
+			...emitAddress(p1, lane),
+			...emitLoad(),
+			...emitGet(vT),
+			...emitSimd(simd.madd),
+			...emitSet(vT),
+			...emitGet(vD2),
+			...emitAddress(p2, lane),
+			...emitLoad(),
+			...emitGet(vT),
+			...emitSimd(simd.madd),
+			...emitSet(vT),
+			...emitAddress(target, lane),
+			...emitGet(vD3),
+			...emitAddress(p3, lane),
+			...emitLoad(),
+			...emitGet(vT),
+			...emitSimd(simd.madd),
+			...emitStore(),
+		]),
+		...emitIncrement(position, 4),
+	]
+	const tailKeyStep = [
+		...emitGet(key),
+		...emitGet(position),
+		...emitGet(stride),
+		op.i32Mul,
+		op.i32Add,
+		...emitSet(p0),
+		...emitZero(),
+		...emitSet(vD0),
+		...emitSweep([
+			...emitAddress(query, lane),
+			...emitLoad(),
+			...emitAddress(p0, lane),
+			...emitLoad(),
+			...emitGet(vD0),
+			...emitSimd(simd.madd),
+			...emitSet(vD0),
+		]),
+		// Reuses vD0 lane reduction into alpha (score).
+		...emitLane(vD0, 0),
+		...emitLane(vD0, 1),
+		op.f32Add,
+		...emitLane(vD0, 2),
+		...emitLane(vD0, 3),
+		op.f32Add,
+		op.f32Add,
+		...emitGet(scale),
+		op.f32Mul,
+		...emitSet(alpha),
+		...emitGet(position),
+		op.i32Eqz,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(alpha),
+		...emitSet(peak),
+		...emitFloat(1),
+		...emitSet(alpha),
+		op.else,
+		...emitGet(alpha),
+		...emitGet(peak),
+		op.f32Gt,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(peak),
+		...emitGet(alpha),
+		op.f32Sub,
+		...emitSimd(simd.splat),
+		...emitSet(vX),
+		...emitGet(alpha),
+		...emitSet(peak),
+		...expBlock,
+		...emitLane(vP, 0),
+		...emitSet(alpha),
+		...emitGet(mass),
+		...emitGet(alpha),
+		op.f32Mul,
+		...emitSet(mass),
+		...rescaleTarget,
+		...emitFloat(1),
+		...emitSet(alpha),
+		op.else,
+		...emitGet(alpha),
+		...emitGet(peak),
+		op.f32Sub,
+		...emitSimd(simd.splat),
+		...emitSet(vX),
+		...expBlock,
+		...emitLane(vP, 0),
+		...emitSet(alpha),
+		op.end,
+		op.end,
+		...emitGet(mass),
+		...emitGet(alpha),
+		op.f32Add,
+		...emitSet(mass),
+		...emitGet(value),
+		...emitGet(position),
+		...emitGet(stride),
+		op.i32Mul,
+		op.i32Add,
+		...emitSet(p0),
+		...emitGet(alpha),
+		...emitSimd(simd.splat),
+		...emitSet(vD0),
+		...emitSweep([
+			...emitAddress(target, lane),
+			...emitGet(vD0),
+			...emitAddress(p0, lane),
+			...emitLoad(),
+			...emitAddress(target, lane),
+			...emitLoad(),
+			...emitSimd(simd.madd),
+			...emitStore(),
+		]),
+		...emitIncrement(position, 1),
+	]
+	const itemBody = [
+		...emitGet(item),
+		...emitGet(heads),
+		op.i32DivU,
+		...emitSet(token),
+		...emitGet(item),
+		...emitGet(token),
+		...emitGet(heads),
+		op.i32Mul,
+		op.i32Sub,
+		...emitSet(index),
+		...emitGet(index),
+		...emitGet(ratio),
+		op.i32DivU,
+		...emitSet(group),
+		// query = queries + ((token * projection + index * head) << 2)
+		...emitGet(queries),
+		...emitGet(token),
+		...emitGet(projection),
+		op.i32Mul,
+		...emitGet(index),
+		...emitGet(head),
+		op.i32Mul,
+		op.i32Add,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(query),
+		// target = output + ((token * dimension + index * head) << 2)
+		...emitGet(output),
+		...emitGet(token),
+		...emitGet(dimension),
+		op.i32Mul,
+		...emitGet(index),
+		...emitGet(head),
+		op.i32Mul,
+		op.i32Add,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(target),
+		// key = keys + ((group * head) << 2), value = values + ((group * head) << 2)
+		...emitGet(keys),
+		...emitGet(group),
+		...emitGet(head),
+		op.i32Mul,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(key),
+		...emitGet(values),
+		...emitGet(group),
+		...emitGet(head),
+		op.i32Mul,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(value),
+		...emitGet(past),
+		...emitGet(token),
+		op.i32Add,
+		...emitSet(last),
+		// past + token === 0 copies value row 0 directly for bit-identical first-token attend.
+		...emitGet(last),
+		op.i32Eqz,
+		op.if,
+		WASM_TYPES.empty,
+		...emitSweep([
+			...emitAddress(target, lane),
+			...emitAddress(value, lane),
+			...emitLoad(),
+			...emitStore(),
+		]),
+		op.else,
+		...emitSweep([...emitAddress(target, lane), ...emitZero(), ...emitStore()]),
+		...emitFloat(0),
+		...emitSet(mass),
+		...emitConstant(0),
+		...emitSet(position),
+		...emitGet(last),
+		...emitConstant(2),
+		op.i32Sub,
+		...emitSet(stride4),
+		...emitLoop([...emitGet(position), ...emitGet(stride4), op.i32GeS], fourKeyStep),
+		...emitLoop([...emitGet(position), ...emitGet(last), op.i32GtS], tailKeyStep),
+		...emitFloat(1),
+		...emitGet(mass),
+		op.f32Div,
+		...emitSimd(simd.splat),
+		...emitSet(vT),
+		...emitSweep([
+			...emitAddress(target, lane),
+			...emitAddress(target, lane),
+			...emitLoad(),
+			...emitGet(vT),
+			...emitSimd(simd.mul),
+			...emitStore(),
+		]),
+		op.end,
+		...emitIncrement(item, 1),
+	]
+	const body = [
+		...declarations,
+		...emitGet(head),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(width),
+		...emitGet(span),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(stride),
+		...emitGet(bits),
+		op.f32ReinterpretI32,
+		...emitSet(scale),
+		...emitGet(start),
+		...emitSet(item),
+		...emitLoop([...emitGet(item), ...emitGet(end), op.i32GeS], itemBody),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
  * Emits the whole body of the kernel's `gate` function, length-prefixed.
  *
  * @remarks
@@ -6939,6 +8217,7 @@ export function emitFloat64(value: number): readonly number[] {
  * ```
  */
 export function emitGate(strict: boolean): readonly number[] {
+	if (!strict) return emitFastGate()
 	const locals = GATE_LOCALS
 	const opcodes = WASM_OPCODES
 	const declarations = encodeVector([
@@ -7023,6 +8302,7 @@ export function emitGate(strict: boolean): readonly number[] {
  * ```
  */
 export function emitConvolve(strict: boolean): readonly number[] {
+	if (!strict) return emitFastConvolve()
 	const locals = CONVOLVE_LOCALS
 	const opcodes = WASM_OPCODES
 	const declarations = encodeVector([
@@ -7651,9 +8931,755 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
  * emitFastBlockMultiply('Q4_K', true).length > 0 // true
  * ```
  */
+/**
+ * Emits a lean single-token (`count = 1`) quantized block matrix-vector kernel for fast mode,
+ * keeping `<= 15 v128` locals to avoid register spilling and looping compactly over sub-blocks.
+ *
+ * @param format - Quantized weight format (`Q5_0`, `Q8_0`, `Q4_K`, or `Q6_K`)
+ * @param relaxedDot - True when `i32x4.relaxed_dot_i8x16_i7x16_add_s` is permitted for unsigned codes
+ * @returns Length-prefixed WebAssembly function body taking the 9-i32 `multiply` signature
+ *
+ * @example
+ * ```ts
+ * emitFastBlockGemv('Q8_0', false).length > 0 // true
+ * ```
+ */
+export function emitFastBlockGemv(
+	format: 'Q8_0' | 'Q5_0' | 'Q4_K' | 'Q6_K',
+	relaxedDot: boolean,
+): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const geometry = GGUF_BLOCKS[format]
+	const weights = 0
+	const output = 2
+	const quantized = 1
+	const columns = 4
+	const start = 7
+	const end = 8
+	const blocks = 9
+	const pitch = 10
+	const row = 11
+	const blk = 12
+	const p0 = 13
+	const p1 = 14
+	const p2 = 15
+	const p3 = 16
+	const quants = 17
+	const scales = 18
+	const sums = 19
+	const scratch = 20
+	const scale32 = 21
+	const sl = 22
+	const sh = 23
+	const actScale = 24
+	const sum4 = 25
+	const c0 = 26
+	const c1 = 27
+	const c2 = 28
+	const c3 = 29
+	const v0 = 30
+	const v1 = 31
+	const v2 = 32
+	const v3 = 33
+	const vRaw = 34
+	const vSc = 35
+	const vC0 = 36
+	const vC1 = 37
+	const vC2 = 38
+	const vC3 = 39
+	const declaration = encodeVector([
+		[15, WASM_TYPES.i32],
+		[1, WASM_TYPES.f32],
+		[15, WASM_TYPES.v128],
+	])
+	const lo64 = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+	const hi64 = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
+	const even32 = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+	const odd32 = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+	const hsum4 = [
+		...emitGet(c0),
+		...emitGet(c1),
+		...emitSimd(simd.shuffle),
+		...lo64,
+		...emitGet(c0),
+		...emitGet(c1),
+		...emitSimd(simd.shuffle),
+		...hi64,
+		...emitSimd(simd.i32Add),
+		...emitSet(vRaw),
+		...emitGet(c2),
+		...emitGet(c3),
+		...emitSimd(simd.shuffle),
+		...lo64,
+		...emitGet(c2),
+		...emitGet(c3),
+		...emitSimd(simd.shuffle),
+		...hi64,
+		...emitSimd(simd.i32Add),
+		...emitSet(vSc),
+		...emitGet(vRaw),
+		...emitGet(vSc),
+		...emitSimd(simd.shuffle),
+		...even32,
+		...emitGet(vRaw),
+		...emitGet(vSc),
+		...emitSimd(simd.shuffle),
+		...odd32,
+		...emitSimd(simd.i32Add),
+		...emitSet(c0),
+	]
+	const ptrs = [p0, p1, p2, p3]
+	const accumulators = [c0, c1, c2, c3]
+	const hoistedConstants =
+		format === 'Q5_0'
+			? [
+					...emitSimd(simd.const),
+					...Array.from({ length: 16 }, (_, lane) => Math.floor(lane / 8)),
+					...emitSet(vC0),
+					...emitSimd(simd.const),
+					...Array.from({ length: 16 }, (_, lane) => 2 + Math.floor(lane / 8)),
+					...emitSet(vC1),
+					...emitSimd(simd.const),
+					1,
+					2,
+					4,
+					8,
+					16,
+					32,
+					64,
+					128,
+					1,
+					2,
+					4,
+					8,
+					16,
+					32,
+					64,
+					128,
+					...emitSet(vC2),
+					...emitWords(0x10101010),
+					...emitSet(vC3),
+				]
+			: format === 'Q6_K'
+				? [
+						...emitWords(0x20202020),
+						...emitSet(vC0),
+						...emitWords(0x0f0f0f0f),
+						...emitSet(vC1),
+						...emitWords(0x03030303),
+						...emitSet(vC2),
+					]
+				: format === 'Q4_K'
+					? [...emitWords(0x0f0f0f0f), ...emitSet(vC0)]
+					: []
+	const rowLoops = [4, 1].map((height) => {
+		const bands = Array.from({ length: height }, (_, index) => index)
+		const [scales0 = [], scales2 = [], scales208 = []] = [0, 2, 208].map((hOff) => [
+			...emitHalf(p0, hOff, scratch),
+			...emitSimd(simd.splat),
+			...emitSet(vSc),
+			...bands
+				.slice(1)
+				.flatMap((band) => [
+					...emitGet(vSc),
+					...emitHalf(ptrs[band] ?? p0, hOff, scratch),
+					...emitSimd(simd.f32Replace),
+					band,
+					...emitSet(vSc),
+				]),
+		])
+		const stepBody =
+			format === 'Q8_0'
+				? [
+						...emitGet(scales),
+						...emitAccess([op.f32Load], 2, 0),
+						...emitSet(actScale),
+						...emitGet(quants),
+						...emitLoad(),
+						...emitSet(vRaw),
+						...emitGet(vRaw),
+						...emitSimd(simd.i16LowS),
+						...emitSet(v0),
+						...emitGet(vRaw),
+						...emitSimd(simd.i16HighS),
+						...emitSet(v1),
+						...emitVector(emitGet(quants), 16),
+						...emitSet(vRaw),
+						...emitGet(vRaw),
+						...emitSimd(simd.i16LowS),
+						...emitSet(v2),
+						...emitGet(vRaw),
+						...emitSimd(simd.i16HighS),
+						...emitSet(v3),
+						...bands.flatMap((band) => {
+							const p = ptrs[band] ?? p0
+							const acc = accumulators[band] ?? c0
+							return [
+								...emitVector(emitGet(p), 2),
+								...emitSet(vRaw),
+								...emitGet(vRaw),
+								...emitSimd(simd.i16LowS),
+								...emitGet(v0),
+								...emitSimd(simd.i32Dot),
+								...emitGet(vRaw),
+								...emitSimd(simd.i16HighS),
+								...emitGet(v1),
+								...emitSimd(simd.i32Dot),
+								...emitSimd(simd.i32Add),
+								...emitVector(emitGet(p), 18),
+								...emitSet(vRaw),
+								...emitGet(vRaw),
+								...emitSimd(simd.i16LowS),
+								...emitGet(v2),
+								...emitSimd(simd.i32Dot),
+								...emitSimd(simd.i32Add),
+								...emitGet(vRaw),
+								...emitSimd(simd.i16HighS),
+								...emitGet(v3),
+								...emitSimd(simd.i32Dot),
+								...emitSimd(simd.i32Add),
+								...emitSet(acc),
+							]
+						}),
+						...hsum4,
+						...emitGet(c0),
+						...emitSimd(simd.convert),
+						...scales0,
+						...emitGet(vSc),
+						...emitGet(actScale),
+						...emitSimd(simd.splat),
+						...emitSimd(simd.mul),
+						...emitGet(sum4),
+						...emitSimd(simd.madd),
+						...emitSet(sum4),
+						...bands.flatMap((band) => emitIncrement(ptrs[band] ?? p0, geometry.bytes)),
+					]
+				: format === 'Q5_0'
+					? [
+							...emitGet(scales),
+							...emitAccess([op.f32Load], 2, 0),
+							...emitSet(actScale),
+							...emitGet(quants),
+							...emitLoad(),
+							...emitSet(v0),
+							...emitVector(emitGet(quants), 16),
+							...emitSet(v1),
+							...(relaxedDot
+								? [
+										...emitGet(v0),
+										...emitGet(vC3),
+										...emitGet(v1),
+										...emitGet(vC3),
+										...emitZero(),
+										...emitSimd(simd.i32RelaxedDotAdd),
+										...emitSimd(simd.i32RelaxedDotAdd),
+										...emitSet(v2),
+										...emitGet(v2),
+										...emitSimd(simd.i32Extract),
+										0,
+										...emitGet(v2),
+										...emitSimd(simd.i32Extract),
+										1,
+										op.i32Add,
+										...emitGet(v2),
+										...emitSimd(simd.i32Extract),
+										2,
+										...emitGet(v2),
+										...emitSimd(simd.i32Extract),
+										3,
+										op.i32Add,
+										op.i32Add,
+										...emitSimd(simd.i32Splat),
+										...emitSet(v2),
+									]
+								: []),
+							...bands.flatMap((band) => {
+								const p = ptrs[band] ?? p0
+								const acc = accumulators[band] ?? c0
+								const qhLo = [
+									...emitGet(v3),
+									...emitGet(vC0),
+									...emitSimd(simd.swizzle),
+									...emitGet(vC2),
+									...emitSimd(simd.and),
+									...emitGet(vC2),
+									...emitSimd(simd.i8Eq),
+									...emitGet(vC3),
+									...emitSimd(simd.and),
+									...emitGet(vRaw),
+									...emitWords(0x0f0f0f0f),
+									...emitSimd(simd.and),
+									...emitSimd(simd.or),
+								]
+								const qhHi = [
+									...emitGet(v3),
+									...emitGet(vC1),
+									...emitSimd(simd.swizzle),
+									...emitGet(vC2),
+									...emitSimd(simd.and),
+									...emitGet(vC2),
+									...emitSimd(simd.i8Eq),
+									...emitGet(vC3),
+									...emitSimd(simd.and),
+									...emitGet(vRaw),
+									...emitConstant(4),
+									...emitSimd(simd.i8ShrU),
+									...emitSimd(simd.or),
+								]
+								return [
+									...emitGet(p),
+									...emitSimd(simd.load64Zero),
+									0,
+									2,
+									...emitSet(v3),
+									...emitVector(emitGet(p), 6),
+									...emitSet(vRaw),
+									...(relaxedDot
+										? [
+												...emitGet(v0),
+												...qhLo,
+												...emitGet(v1),
+												...qhHi,
+												...emitZero(),
+												...emitSimd(simd.i32RelaxedDotAdd),
+												...emitSimd(simd.i32RelaxedDotAdd),
+												...emitSet(acc),
+											]
+										: [
+												...qhLo,
+												...emitGet(vC3),
+												...emitSimd(simd.i8Sub),
+												...emitSet(vSc),
+												...emitGet(vSc),
+												...emitSimd(simd.i16LowS),
+												...emitGet(v0),
+												...emitSimd(simd.i16LowS),
+												...emitSimd(simd.i32Dot),
+												...emitGet(vSc),
+												...emitSimd(simd.i16HighS),
+												...emitGet(v0),
+												...emitSimd(simd.i16HighS),
+												...emitSimd(simd.i32Dot),
+												...emitSimd(simd.i32Add),
+												...qhHi,
+												...emitGet(vC3),
+												...emitSimd(simd.i8Sub),
+												...emitSet(vSc),
+												...emitGet(vSc),
+												...emitSimd(simd.i16LowS),
+												...emitGet(v1),
+												...emitSimd(simd.i16LowS),
+												...emitSimd(simd.i32Dot),
+												...emitSimd(simd.i32Add),
+												...emitGet(vSc),
+												...emitSimd(simd.i16HighS),
+												...emitGet(v1),
+												...emitSimd(simd.i16HighS),
+												...emitSimd(simd.i32Dot),
+												...emitSimd(simd.i32Add),
+												...emitSet(acc),
+											]),
+								]
+							}),
+							...hsum4,
+							...(relaxedDot
+								? [...emitGet(c0), ...emitGet(v2), ...emitSimd(simd.i32Sub)]
+								: [...emitGet(c0)]),
+							...emitSimd(simd.convert),
+							...scales0,
+							...emitGet(vSc),
+							...emitGet(actScale),
+							...emitSimd(simd.splat),
+							...emitSimd(simd.mul),
+							...emitGet(sum4),
+							...emitSimd(simd.madd),
+							...emitSet(sum4),
+							...bands.flatMap((band) => emitIncrement(ptrs[band] ?? p0, geometry.bytes)),
+						]
+					: format === 'Q4_K'
+						? [
+								...emitGet(scales),
+								...emitAccess([op.f32Load], 2, 0),
+								...emitSet(actScale),
+								...bands.flatMap((band) => {
+									const p = ptrs[band] ?? p0
+									const acc = accumulators[band] ?? c0
+									return [
+										...emitZero(),
+										...emitSet(acc),
+										...emitGet(p),
+										...emitAccess([op.i32Load], 0, 4),
+										...emitConstant(0x3f3f3f3f),
+										op.i32And,
+										...emitSet(sl),
+										...emitGet(p),
+										...emitAccess([op.i32Load], 0, 12),
+										...emitConstant(0x0f0f0f0f),
+										op.i32And,
+										...emitGet(p),
+										...emitAccess([op.i32Load], 0, 4),
+										...emitConstant(6),
+										op.i32ShrU,
+										...emitConstant(0x03030303),
+										op.i32And,
+										...emitConstant(4),
+										op.i32Shl,
+										op.i32Or,
+										...emitSet(sh),
+										...[0, 1, 2, 3].flatMap((chunk) => {
+											const qlByteOff = 16 + 32 * chunk
+											return [
+												...emitVector(emitGet(p), qlByteOff),
+												...emitSet(v0),
+												...emitVector(emitGet(p), qlByteOff + 16),
+												...emitSet(v1),
+												...[0, 1].flatMap((nibble) => {
+													const index = 2 * chunk + nibble
+													const qOff = 32 * index
+													const byteIdx = index % 4
+													const srcScale = index < 4 ? sl : sh
+													const unpack =
+														nibble === 0
+															? [...emitGet(vC0), ...emitSimd(simd.and)]
+															: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]
+													return [
+														...emitGet(srcScale),
+														...(byteIdx === 0 ? [] : [...emitConstant(8 * byteIdx), op.i32ShrU]),
+														...emitConstant(0xff),
+														op.i32And,
+														...emitSet(scale32),
+														...emitGet(v0),
+														...unpack,
+														...emitSet(v2),
+														...emitGet(v1),
+														...unpack,
+														...emitSet(v3),
+														...(relaxedDot
+															? [
+																	...emitGet(acc),
+																	...emitVector(emitGet(quants), qOff),
+																	...emitGet(v2),
+																	...emitVector(emitGet(quants), qOff + 16),
+																	...emitGet(v3),
+																	...emitZero(),
+																	...emitSimd(simd.i32RelaxedDotAdd),
+																	...emitSimd(simd.i32RelaxedDotAdd),
+																	...emitGet(scale32),
+																	...emitSimd(simd.i32Splat),
+																	...emitSimd(simd.i32Mul),
+																	...emitSimd(simd.i32Add),
+																	...emitSet(acc),
+																]
+															: [
+																	...emitGet(scale32),
+																	...emitSimd(simd.i16Splat),
+																	...emitSet(vSc),
+																	...emitVector(emitGet(quants), qOff),
+																	...emitSet(vRaw),
+																	...emitGet(acc),
+																	...emitGet(v2),
+																	...emitSimd(simd.i16LowU),
+																	...emitGet(vSc),
+																	...emitSimd(simd.i16Mul),
+																	...emitGet(vRaw),
+																	...emitSimd(simd.i16LowS),
+																	...emitSimd(simd.i32Dot),
+																	...emitSimd(simd.i32Add),
+																	...emitGet(v2),
+																	...emitSimd(simd.i16HighU),
+																	...emitGet(vSc),
+																	...emitSimd(simd.i16Mul),
+																	...emitGet(vRaw),
+																	...emitSimd(simd.i16HighS),
+																	...emitSimd(simd.i32Dot),
+																	...emitSimd(simd.i32Add),
+																	...emitSet(acc),
+																	...emitVector(emitGet(quants), qOff + 16),
+																	...emitSet(vRaw),
+																	...emitGet(acc),
+																	...emitGet(v3),
+																	...emitSimd(simd.i16LowU),
+																	...emitGet(vSc),
+																	...emitSimd(simd.i16Mul),
+																	...emitGet(vRaw),
+																	...emitSimd(simd.i16LowS),
+																	...emitSimd(simd.i32Dot),
+																	...emitSimd(simd.i32Add),
+																	...emitGet(v3),
+																	...emitSimd(simd.i16HighU),
+																	...emitGet(vSc),
+																	...emitSimd(simd.i16Mul),
+																	...emitGet(vRaw),
+																	...emitSimd(simd.i16HighS),
+																	...emitSimd(simd.i32Dot),
+																	...emitSimd(simd.i32Add),
+																	...emitSet(acc),
+																]),
+													]
+												}),
+											]
+										}),
+									]
+								}),
+								...hsum4,
+								...emitGet(c0),
+								...emitSet(v2),
+								...emitGet(sums),
+								...emitLoad(),
+								...emitSet(v3),
+								...bands.flatMap((band) => {
+									const p = ptrs[band] ?? p0
+									const acc = accumulators[band] ?? c0
+									return [
+										...emitGet(p),
+										...emitAccess([op.i32Load], 0, 8),
+										...emitConstant(0x3f3f3f3f),
+										op.i32And,
+										...emitSimd(simd.i32Splat),
+										...emitGet(p),
+										...emitAccess([op.i32Load], 0, 12),
+										...emitConstant(4),
+										op.i32ShrU,
+										...emitConstant(0x0f0f0f0f),
+										op.i32And,
+										...emitGet(p),
+										...emitAccess([op.i32Load], 0, 8),
+										...emitConstant(6),
+										op.i32ShrU,
+										...emitConstant(0x03030303),
+										op.i32And,
+										...emitConstant(4),
+										op.i32Shl,
+										op.i32Or,
+										...emitSimd(simd.i32Replace),
+										1,
+										...emitSimd(simd.i16LowU),
+										...emitGet(v3),
+										...emitSimd(simd.i32Dot),
+										...emitSet(acc),
+									]
+								}),
+								...hsum4,
+								...emitGet(v2),
+								...emitSimd(simd.convert),
+								...scales0,
+								...emitGet(vSc),
+								...emitGet(actScale),
+								...emitSimd(simd.splat),
+								...emitSimd(simd.mul),
+								...emitSimd(simd.mul),
+								...emitSet(vRaw),
+								...emitGet(c0),
+								...emitSimd(simd.convert),
+								...scales2,
+								...emitGet(vSc),
+								...emitGet(actScale),
+								...emitSimd(simd.splat),
+								...emitSimd(simd.mul),
+								...emitSimd(simd.mul),
+								...emitSet(vSc),
+								...emitGet(sum4),
+								...emitGet(vRaw),
+								...emitGet(vSc),
+								...emitSimd(simd.sub),
+								...emitSimd(simd.add),
+								...emitSet(sum4),
+								...bands.flatMap((band) => emitIncrement(ptrs[band] ?? p0, geometry.bytes)),
+							]
+						: [
+								...emitGet(scales),
+								...emitAccess([op.f32Load], 2, 0),
+								...emitSet(actScale),
+								...bands.flatMap((band) => {
+									const p = ptrs[band] ?? p0
+									const acc = accumulators[band] ?? c0
+									return [
+										...emitZero(),
+										...emitSet(acc),
+										...[0, 1].flatMap((half) =>
+											[0, 1].flatMap((quarter) => [
+												...emitVector(emitGet(p), 64 * half + 16 * quarter),
+												...emitSet(v0),
+												...emitVector(emitGet(p), 64 * half + 32 + 16 * quarter),
+												...emitSet(v1),
+												...emitVector(emitGet(p), 128 + 32 * half + 16 * quarter),
+												...emitSet(v2),
+												...[0, 1, 2, 3].flatMap((part) => {
+													const qOff = 128 * half + 32 * part + 16 * quarter
+													const scByteOff = 192 + 8 * half + 2 * part + quarter
+													const qlReg = part % 2 === 0 ? v0 : v1
+													const u6Expr = [
+														...emitGet(qlReg),
+														...(part < 2
+															? [...emitGet(vC1), ...emitSimd(simd.and)]
+															: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+														...emitGet(v2),
+														...(part === 0
+															? []
+															: [...emitConstant(2 * part), ...emitSimd(simd.i8ShrU)]),
+														...emitGet(vC2),
+														...emitSimd(simd.and),
+														...emitConstant(4),
+														...emitSimd(simd.i8Shl),
+														...emitSimd(simd.or),
+													]
+													return [
+														...emitVector(emitGet(quants), qOff),
+														...emitSet(v3),
+														...emitGet(p),
+														...emitAccess([op.i32Load8S], 0, scByteOff),
+														...emitSet(scale32),
+														...(relaxedDot
+															? [
+																	...emitGet(acc),
+																	...emitGet(v3),
+																	...u6Expr,
+																	...emitZero(),
+																	...emitSimd(simd.i32RelaxedDotAdd),
+																	...emitGet(v3),
+																	...emitGet(vC0),
+																	...emitZero(),
+																	...emitSimd(simd.i32RelaxedDotAdd),
+																	...emitSimd(simd.i32Sub),
+																	...emitGet(scale32),
+																	...emitSimd(simd.i32Splat),
+																	...emitSimd(simd.i32Mul),
+																	...emitSimd(simd.i32Add),
+																	...emitSet(acc),
+																]
+															: [
+																	...u6Expr,
+																	...emitGet(vC0),
+																	...emitSimd(simd.i8Sub),
+																	...emitSet(vRaw),
+																	...emitGet(scale32),
+																	...emitSimd(simd.i16Splat),
+																	...emitSet(vSc),
+																	...emitGet(acc),
+																	...emitGet(vRaw),
+																	...emitSimd(simd.i16LowS),
+																	...emitGet(vSc),
+																	...emitSimd(simd.i16Mul),
+																	...emitGet(v3),
+																	...emitSimd(simd.i16LowS),
+																	...emitSimd(simd.i32Dot),
+																	...emitSimd(simd.i32Add),
+																	...emitGet(vRaw),
+																	...emitSimd(simd.i16HighS),
+																	...emitGet(vSc),
+																	...emitSimd(simd.i16Mul),
+																	...emitGet(v3),
+																	...emitSimd(simd.i16HighS),
+																	...emitSimd(simd.i32Dot),
+																	...emitSimd(simd.i32Add),
+																	...emitSet(acc),
+																]),
+													]
+												}),
+											]),
+										),
+									]
+								}),
+								...hsum4,
+								...emitGet(c0),
+								...emitSimd(simd.convert),
+								...scales208,
+								...emitGet(vSc),
+								...emitGet(actScale),
+								...emitSimd(simd.splat),
+								...emitSimd(simd.mul),
+								...emitGet(sum4),
+								...emitSimd(simd.madd),
+								...emitSet(sum4),
+								...bands.flatMap((band) => emitIncrement(ptrs[band] ?? p0, geometry.bytes)),
+							]
+		const exitCondition =
+			height === 4
+				? [...emitOffset(row, 4), ...emitGet(end), op.i32GtS]
+				: [...emitGet(row), ...emitGet(end), op.i32GeS]
+		return emitLoop(exitCondition, [
+			...bands.flatMap((band) => [
+				...emitGet(weights),
+				...emitOffset(row, band),
+				...emitGet(pitch),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(ptrs[band] ?? p0),
+			]),
+			...emitZero(),
+			...emitSet(sum4),
+			...emitGet(quantized),
+			...emitSet(quants),
+			...emitGet(quantized),
+			...emitGet(columns),
+			op.i32Add,
+			...emitSet(scales),
+			...emitGet(scales),
+			...emitGet(blocks),
+			...emitConstant(2),
+			op.i32Shl,
+			op.i32Add,
+			...emitSet(sums),
+			...emitConstant(0),
+			...emitSet(blk),
+			...emitLoop(
+				[...emitGet(blk), ...emitGet(blocks), op.i32GeS],
+				[
+					...stepBody,
+					...emitIncrement(quants, geometry.elements),
+					...emitIncrement(scales, 4),
+					...emitIncrement(sums, 16),
+					...emitIncrement(blk, 1),
+				],
+			),
+			...emitGet(output),
+			...emitGet(row),
+			...emitConstant(2),
+			op.i32Shl,
+			op.i32Add,
+			...(height === 4
+				? [...emitGet(sum4), ...emitStore()]
+				: [...emitLane(sum4, 0), op.f32Store, 2, 0]),
+			...emitIncrement(row, height),
+		])
+	})
+	const prologue = [
+		...emitGet(columns),
+		...emitConstant(Math.log2(geometry.elements)),
+		op.i32ShrU,
+		...emitSet(blocks),
+		...emitGet(blocks),
+		...emitConstant(geometry.bytes),
+		op.i32Mul,
+		...emitSet(pitch),
+		...hoistedConstants,
+		...emitGet(start),
+		...emitSet(row),
+	]
+	const body = [...declaration, ...prologue, ...rowLoops.flat(), op.end]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the fast-mode quantized block multiply kernel (`multiplyQ5_0`, `multiplyQ8_0`,
+ * `multiplyQ4_K`, `multiplyQ6_K`), optionally routing `count === 1` through an internal lean GEMV
+ * helper function.
+ *
+ * @param format - Quantized weight format
+ * @param relaxedDot - True when unsigned-code `relaxedDot` may be emitted
+ * @param gemvIndex - Optional internal function index for the single-token GEMV helper
+ * @returns Length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitFastBlockMultiply('Q8_0', false).length > 0 // true
+ * ```
+ */
 export function emitFastBlockMultiply(
 	format: 'Q8_0' | 'Q5_0' | 'Q4_K' | 'Q6_K',
 	relaxedDot: boolean,
+	gemvIndex?: number,
 ): readonly number[] {
 	const op = WASM_OPCODES
 	const simd = WASM_SIMD
@@ -7687,21 +9713,57 @@ export function emitFastBlockMultiply(
 	const minsHigh = 32
 	const scale = 33
 	const shift = 34
-	const actScaleBase = 35
-	const sumBase = 39
-	const dotBase = 55
-	const act0Base = 59
-	const act1Base = 63
-	const actSumBase = 67
-	const wBase = 71
-	const raw = 75
-	const bits = 76
-	const mult = 77
+	const sumBase = 35
+	const dotBase = 39
+	const act0Base = 43
+	const act1Base = 47
+	const actSumBase = 51
+	const wBase = 55
+	const raw = 59
+	const bits = 60
+	const mult = 61
+	const actScale4 = 62
 	const declaration = encodeVector([
 		[24, WASM_TYPES.i32],
-		[6, WASM_TYPES.f32],
-		[39, WASM_TYPES.v128],
+		[2, WASM_TYPES.f32],
+		[28, WASM_TYPES.v128],
 	])
+	const lo64 = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+	const hi64 = [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
+	const even32 = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+	const odd32 = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+	const hsum4Dots = [
+		...emitGet(dotBase),
+		...emitGet(dotBase + 1),
+		...emitSimd(simd.shuffle),
+		...lo64,
+		...emitGet(dotBase),
+		...emitGet(dotBase + 1),
+		...emitSimd(simd.shuffle),
+		...hi64,
+		...emitSimd(simd.i32Add),
+		...emitSet(raw),
+		...emitGet(dotBase + 2),
+		...emitGet(dotBase + 3),
+		...emitSimd(simd.shuffle),
+		...lo64,
+		...emitGet(dotBase + 2),
+		...emitGet(dotBase + 3),
+		...emitSimd(simd.shuffle),
+		...hi64,
+		...emitSimd(simd.i32Add),
+		...emitSet(bits),
+		...emitGet(raw),
+		...emitGet(bits),
+		...emitSimd(simd.shuffle),
+		...even32,
+		...emitGet(raw),
+		...emitGet(bits),
+		...emitSimd(simd.shuffle),
+		...odd32,
+		...emitSimd(simd.i32Add),
+		...emitSet(dotBase),
+	]
 	const q5Mask = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
 	const q6Runs = [0, 1].flatMap((half) =>
 		[0, 1, 2, 3].flatMap((part) => [0, 1].map((quarter) => [half, part, quarter] as const)),
@@ -7710,11 +9772,22 @@ export function emitFastBlockMultiply(
 		const bands = Array.from({ length: height }, (_, index) => index)
 		const groupLoops = [KERNEL_GROUP, 1].flatMap((width) => {
 			const groups = Array.from({ length: width }, (_, index) => index)
-			const loadActScales = groups.flatMap((group) => [
-				...emitAddress(grpBase + group, scales),
+			const loadActScales = [
+				...emitAddress(grpBase, scales),
 				...emitAccess([op.f32Load], 2, 0),
-				...emitSet(actScaleBase + group),
-			])
+				...emitSimd(simd.splat),
+				...emitSet(actScale4),
+				...groups
+					.slice(1)
+					.flatMap((group) => [
+						...emitGet(actScale4),
+						...emitAddress(grpBase + group, scales),
+						...emitAccess([op.f32Load], 2, 0),
+						...emitSimd(simd.f32Replace),
+						group,
+						...emitSet(actScale4),
+					]),
+			]
 			const stepBody =
 				format === 'Q8_0'
 					? [
@@ -7764,15 +9837,18 @@ export function emitFastBlockMultiply(
 									...emitSimd(simd.i16HighS),
 									...emitSimd(simd.i32Dot),
 									...emitSimd(simd.i32Add),
-									...emitSimd(simd.convert),
-									...emitGet(scale),
-									...emitGet(actScaleBase + group),
-									op.f32Mul,
-									...emitSimd(simd.splat),
-									...emitGet(sumBase + band * 4 + group),
-									...emitSimd(simd.madd),
-									...emitSet(sumBase + band * 4 + group),
+									...emitSet(dotBase + group),
 								]),
+								...hsum4Dots,
+								...emitGet(dotBase),
+								...emitSimd(simd.convert),
+								...emitGet(scale),
+								...emitSimd(simd.splat),
+								...emitGet(actScale4),
+								...emitSimd(simd.mul),
+								...emitGet(sumBase + band),
+								...emitSimd(simd.madd),
+								...emitSet(sumBase + band),
 								...emitIncrement(ptrBase + band, geometry.bytes),
 							]),
 						]
@@ -7869,15 +9945,18 @@ export function emitFastBlockMultiply(
 													...emitSimd(simd.i32Dot),
 													...emitSimd(simd.i32Add),
 												]),
-										...emitSimd(simd.convert),
-										...emitGet(scale),
-										...emitGet(actScaleBase + group),
-										op.f32Mul,
-										...emitSimd(simd.splat),
-										...emitGet(sumBase + band * 4 + group),
-										...emitSimd(simd.madd),
-										...emitSet(sumBase + band * 4 + group),
+										...emitSet(dotBase + group),
 									]),
+									...hsum4Dots,
+									...emitGet(dotBase),
+									...emitSimd(simd.convert),
+									...emitGet(scale),
+									...emitSimd(simd.splat),
+									...emitGet(actScale4),
+									...emitSimd(simd.mul),
+									...emitGet(sumBase + band),
+									...emitSimd(simd.madd),
+									...emitSet(sumBase + band),
 									...emitIncrement(ptrBase + band, geometry.bytes),
 								]),
 							]
@@ -8017,6 +10096,9 @@ export function emitFastBlockMultiply(
 															]
 												}),
 											),
+											...hsum4Dots,
+											...emitGet(dotBase),
+											...emitSet(wBase),
 											...emitGet(minsLow),
 											...emitSimd(simd.i32Splat),
 											...emitGet(minsHigh),
@@ -8025,27 +10107,34 @@ export function emitFastBlockMultiply(
 											...emitSimd(simd.i16LowU),
 											...emitSet(wBase + 2),
 											...groups.flatMap((group) => [
-												...emitGet(sumBase + band * 4 + group),
-												...emitGet(dotBase + group),
-												...emitSimd(simd.convert),
-												...emitGet(scale),
-												...emitGet(actScaleBase + group),
-												op.f32Mul,
-												...emitSimd(simd.splat),
-												...emitSimd(simd.mul),
 												...emitGet(wBase + 2),
 												...emitVector(emitAddress(grpBase + group, sums), 0),
 												...emitSimd(simd.i32Dot),
-												...emitSimd(simd.convert),
-												...emitGet(shift),
-												...emitGet(actScaleBase + group),
-												op.f32Mul,
-												...emitSimd(simd.splat),
-												...emitSimd(simd.mul),
-												...emitSimd(simd.sub),
-												...emitSimd(simd.add),
-												...emitSet(sumBase + band * 4 + group),
+												...emitSet(dotBase + group),
 											]),
+											...hsum4Dots,
+											...emitGet(wBase),
+											...emitSimd(simd.convert),
+											...emitGet(scale),
+											...emitSimd(simd.splat),
+											...emitGet(actScale4),
+											...emitSimd(simd.mul),
+											...emitSimd(simd.mul),
+											...emitSet(raw),
+											...emitGet(dotBase),
+											...emitSimd(simd.convert),
+											...emitGet(shift),
+											...emitSimd(simd.splat),
+											...emitGet(actScale4),
+											...emitSimd(simd.mul),
+											...emitSimd(simd.mul),
+											...emitSet(bits),
+											...emitGet(sumBase + band),
+											...emitGet(raw),
+											...emitGet(bits),
+											...emitSimd(simd.sub),
+											...emitSimd(simd.add),
+											...emitSet(sumBase + band),
 											...emitIncrement(ptr, geometry.bytes),
 										]
 									}),
@@ -8139,17 +10228,16 @@ export function emitFastBlockMultiply(
 															]),
 														]
 											}),
-											...groups.flatMap((group) => [
-												...emitGet(dotBase + group),
-												...emitSimd(simd.convert),
-												...emitGet(scale),
-												...emitGet(actScaleBase + group),
-												op.f32Mul,
-												...emitSimd(simd.splat),
-												...emitGet(sumBase + band * 4 + group),
-												...emitSimd(simd.madd),
-												...emitSet(sumBase + band * 4 + group),
-											]),
+											...hsum4Dots,
+											...emitGet(dotBase),
+											...emitSimd(simd.convert),
+											...emitGet(scale),
+											...emitSimd(simd.splat),
+											...emitGet(actScale4),
+											...emitSimd(simd.mul),
+											...emitGet(sumBase + band),
+											...emitSimd(simd.madd),
+											...emitSet(sumBase + band),
 											...emitIncrement(ptr, geometry.bytes),
 										]
 									}),
@@ -8172,7 +10260,8 @@ export function emitFastBlockMultiply(
 						op.i32Mul,
 						op.i32Add,
 						...emitSet(ptrBase + band),
-						...groups.flatMap((group) => [...emitZero(), ...emitSet(sumBase + band * 4 + group)]),
+						...emitZero(),
+						...emitSet(sumBase + band),
 					]),
 					...emitConstant(0),
 					...emitSet(quants),
@@ -8207,7 +10296,7 @@ export function emitFastBlockMultiply(
 							...emitConstant(2),
 							op.i32Shl,
 							op.i32Add,
-							...emitReduce(sumBase + band * 4 + group),
+							...emitLane(sumBase + band, group),
 							op.f32Store,
 							2,
 							0,
@@ -8254,7 +10343,30 @@ export function emitFastBlockMultiply(
 			...emitIncrement(tile, KERNEL_TILE),
 		],
 	)
-	const body = [...declaration, ...prologue, ...tiles, op.end]
+	const dispatchGemv =
+		gemvIndex === undefined
+			? []
+			: [
+					...emitGet(count),
+					...emitConstant(1),
+					op.i32Eq,
+					op.if,
+					WASM_TYPES.empty,
+					...emitGet(0),
+					...emitGet(1),
+					...emitGet(2),
+					...emitGet(3),
+					...emitGet(4),
+					...emitGet(5),
+					...emitGet(6),
+					...emitGet(7),
+					...emitGet(8),
+					op.call,
+					...encodeUnsigned(gemvIndex),
+					op.return,
+					op.end,
+				]
+	const body = [...declaration, ...dispatchGemv, ...prologue, ...tiles, op.end]
 	return [...encodeUnsigned(body.length), ...body]
 }
 
@@ -9708,12 +11820,24 @@ export function emitAdd(): readonly number[] {
 	const simd = WASM_SIMD
 	const base = 0
 	const source = 1
-	const start = 2
-	const end = 3
-	const index = 4
-	const declaration = encodeVector([[1, WASM_TYPES.i32]])
+	const scaleBits = 2
+	const start = 3
+	const end = 4
+	const index = 5
+	const scale = 6
+	const scaleVec = 7
+	const declaration = encodeVector([
+		[1, WASM_TYPES.i32],
+		[1, WASM_TYPES.f32],
+		[1, WASM_TYPES.v128],
+	])
 	const body = [
 		...declaration,
+		...emitGet(scaleBits),
+		...emitConstant(0x3f800000),
+		op.i32Eq,
+		op.if,
+		WASM_TYPES.empty,
 		...emitGet(start),
 		...emitSet(index),
 		...emitLoop(
@@ -9768,6 +11892,72 @@ export function emitAdd(): readonly number[] {
 				...emitIncrement(index, 1),
 			],
 		),
+		op.else,
+		...emitGet(scaleBits),
+		op.f32ReinterpretI32,
+		...emitSet(scale),
+		...emitGet(scale),
+		...emitSimd(simd.splat),
+		...emitSet(scaleVec),
+		...emitGet(start),
+		...emitSet(index),
+		...emitLoop(
+			[...emitOffset(index, 4), ...emitGet(end), op.i32GtS],
+			[
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitGet(scaleVec),
+				...emitGet(source),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitLoad(),
+				...emitSimd(simd.mul),
+				...emitSimd(simd.add),
+				...emitStore(),
+				...emitIncrement(index, 4),
+			],
+		),
+		...emitLoop(
+			[...emitGet(index), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitGet(base),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				...emitGet(scale),
+				...emitGet(source),
+				...emitGet(index),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				op.f32Mul,
+				op.f32Add,
+				op.f32Store,
+				2,
+				0,
+				...emitIncrement(index, 1),
+			],
+		),
+		op.end,
 		op.end,
 	]
 	return [...encodeUnsigned(body.length), ...body]
@@ -9816,42 +12006,6 @@ export function buildKernel(
 	// Fast:   [0:env.exp, 1:multiply, 2:attend, 3:gate, 4:mulBF16, 5:Q5_0, 6:Q8_0, 7:Q4_K, 8:Q6_K, 9:quantQ8_0, 10:quantQ8_K]
 	const q8Index = 9
 	const qkIndex = 10
-	const blocks: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
-		['multiplyBF16', 0, strict ? emitMultiply(true, true) : emitFastMultiply(true)],
-		[
-			'multiplyQ5_0',
-			0,
-			strict
-				? emitBlockMultiply(GGUF_BLOCKS.Q5_0, computeActivationBytes('Q5_0', 32), emitQ5_0Block)
-				: emitFastBlockMultiply('Q5_0', relaxedDot),
-		],
-		// WebAssembly Relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` multiplies signed `i8`
-		// activations by unsigned 7-bit (`0..127`) weights, so unsigned-code `Q5_0`/`Q4_K`/`Q6_K`
-		// use `relaxedDot` while signed `i8` (`-128..127`) `Q8_0` weights keep `i32x4.dot_i16x8_s`.
-		[
-			'multiplyQ8_0',
-			0,
-			strict
-				? emitBlockMultiply(GGUF_BLOCKS.Q8_0, computeActivationBytes('Q8_0', 32), emitQ8_0Block)
-				: emitFastBlockMultiply('Q8_0', false),
-		],
-		[
-			'multiplyQ4_K',
-			0,
-			strict
-				? emitBlockMultiply(GGUF_BLOCKS.Q4_K, computeActivationBytes('Q4_K', 256), emitQ4_KBlock)
-				: emitFastBlockMultiply('Q4_K', relaxedDot),
-		],
-		[
-			'multiplyQ6_K',
-			0,
-			strict
-				? emitBlockMultiply(GGUF_BLOCKS.Q6_K, computeActivationBytes('Q6_K', 256), emitQ6_KBlock)
-				: emitFastBlockMultiply('Q6_K', relaxedDot),
-		],
-		['quantizeQ8_0', 4, emitQuantize(32, computeActivationBytes('Q8_0', 32), emitQ8_0Quantize())],
-		['quantizeQ8_K', 4, emitQuantize(256, computeActivationBytes('Q4_K', 256), emitQ8_KQuantize())],
-	]
 	const extras: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
 		['quantizeQ8_0Share', 3, emitQuantizeShare(32, computeActivationBytes('Q8_0', 32), q8Index)],
 		['quantizeQ8_KShare', 3, emitQuantizeShare(256, computeActivationBytes('Q4_K', 256), qkIndex)],
@@ -9865,9 +12019,55 @@ export function buildKernel(
 		['rotate', 0, emitRotate()],
 		['unit', 5, emitUnit(strict)],
 		['decay', 8, emitDecay(strict)],
-		['add', 4, emitAdd()],
+		['add', 3, emitAdd()],
 		['experts', 9, emitExperts(strict)],
+		['scatterExperts', 8, emitExpertScatter(strict)],
 	]
+	const gemvBase = first + (strict ? 4 : 3) + 7 + 3 + extras.length
+	const blocks: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
+		['multiplyBF16', 0, strict ? emitMultiply(true, true) : emitFastMultiply(true)],
+		[
+			'multiplyQ5_0',
+			0,
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q5_0, computeActivationBytes('Q5_0', 32), emitQ5_0Block)
+				: emitFastBlockMultiply('Q5_0', relaxedDot, gemvBase),
+		],
+		// WebAssembly Relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` multiplies signed `i8`
+		// activations by unsigned 7-bit (`0..127`) weights, so unsigned-code `Q5_0`/`Q4_K`/`Q6_K`
+		// use `relaxedDot` while signed `i8` (`-128..127`) `Q8_0` weights keep `i32x4.dot_i16x8_s`.
+		[
+			'multiplyQ8_0',
+			0,
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q8_0, computeActivationBytes('Q8_0', 32), emitQ8_0Block)
+				: emitFastBlockMultiply('Q8_0', false, gemvBase + 1),
+		],
+		[
+			'multiplyQ4_K',
+			0,
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q4_K, computeActivationBytes('Q4_K', 256), emitQ4_KBlock)
+				: emitFastBlockMultiply('Q4_K', relaxedDot, gemvBase + 2),
+		],
+		[
+			'multiplyQ6_K',
+			0,
+			strict
+				? emitBlockMultiply(GGUF_BLOCKS.Q6_K, computeActivationBytes('Q6_K', 256), emitQ6_KBlock)
+				: emitFastBlockMultiply('Q6_K', relaxedDot, gemvBase + 3),
+		],
+		['quantizeQ8_0', 4, emitQuantize(32, computeActivationBytes('Q8_0', 32), emitQ8_0Quantize())],
+		['quantizeQ8_K', 4, emitQuantize(256, computeActivationBytes('Q4_K', 256), emitQ8_KQuantize())],
+	]
+	const internal: ReadonlyArray<readonly [type: number, body: readonly number[]]> = strict
+		? []
+		: [
+				[0, emitFastBlockGemv('Q5_0', relaxedDot)],
+				[0, emitFastBlockGemv('Q8_0', false)],
+				[0, emitFastBlockGemv('Q4_K', relaxedDot)],
+				[0, emitFastBlockGemv('Q6_K', relaxedDot)],
+			]
 	const defined: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> =
 		strict
 			? [
@@ -9899,8 +12099,8 @@ export function buildKernel(
 		]),
 		...(strict ? [] : [[...encodeName('exponentiate'), 0x00, ...encodeUnsigned(0)]]),
 	])
-	const bodies = defined.map(([, , body]) => body)
-	const functions = defined.map(([, type]) => [type])
+	const bodies = [...defined.map(([, , body]) => body), ...internal.map(([, body]) => body)]
+	const functions = [...defined.map(([, type]) => [type]), ...internal.map(([type]) => [type])]
 	return new Uint8Array([
 		0x00,
 		0x61,
@@ -12252,8 +14452,12 @@ export function gateRows(
 	for (let item = start; item < end; item += 1) {
 		const row = source + item + Math.floor(item / width) * width
 		const gate = view[row] ?? 0
-		const exponential = strict ? exponentiate(-gate) : Math.exp(-gate)
-		view[target + item] = (gate / (1 + exponential)) * (view[row + width] ?? 0)
+		const up = view[row + width] ?? 0
+		view[target + item] = strict
+			? (gate / (1 + exponentiate(-gate))) * up
+			: Math.fround(
+					Math.fround(gate / Math.fround(1 + computeFastExponential(Math.fround(-gate)))) * up,
+				)
 	}
 }
 
@@ -12305,8 +14509,18 @@ export function convolveRows(
 		for (let token = 0; token < count; token += 1) {
 			const at = source + token * stride + channel
 			const input = view[at] ?? 0
-			const sum = oldest * first + older * second + old * third + own * input
-			view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+			if (strict) {
+				const sum = oldest * first + older * second + old * third + own * input
+				view[at] = sum / (1 + exponentiate(-sum))
+			} else {
+				const sum = Math.fround(
+					Math.fround(
+						Math.fround(Math.fround(oldest * first) + Math.fround(older * second)) +
+							Math.fround(old * third),
+					) + Math.fround(own * input),
+				)
+				view[at] = Math.fround(sum / Math.fround(1 + computeFastExponential(Math.fround(-sum))))
+			}
 			first = second
 			second = third
 			third = input
@@ -14773,20 +16987,21 @@ export function decayRows(
  *
  * @param context - The executor context
  * @param command - The addition command
- * @returns `[baseBytes, sourceBytes]`
+ * @returns `[baseBytes, sourceBytes, scaleBits]`
  *
  * @example
  * ```ts
- * buildAddArguments(context, { base: 0, source: 16, length: 16 }) // [0, 64]
+ * buildAddArguments(context, { base: 0, source: 16, length: 16 }) // [0, 64, 0x3f800000]
  * ```
  */
 export function buildAddArguments(
 	context: ExecutorContext | VisionContext,
 	command: AddCommand,
-): readonly [number, number] {
-	const { base, source, length: count } = command
+): readonly [number, number, number] {
+	const { base, source, length: count, scale = 1 } = command
 	const limit = context.memory.buffer.byteLength
 	if (
+		!Number.isFinite(scale) ||
 		!matchesCount(count, 1) ||
 		![base, source].every((offset) => matchesCount(offset, 0)) ||
 		4 * (base + count) > limit ||
@@ -14794,41 +17009,45 @@ export function buildAddArguments(
 	) {
 		throw new InferError('An add command reaches outside memory or carries invalid bounds.', {
 			code: 'ARGUMENT',
-			context: { base, source, length: count, limit },
+			context: { base, source, length: count, scale, limit },
 		})
 	}
-	return [4 * base, 4 * source]
+	return [4 * base, 4 * source, readFloatBits(scale)]
 }
 
 /**
- * Runs the TypeScript reference in-place elementwise addition `base[i] += source[i]` over
+ * Runs the TypeScript reference in-place elementwise addition `base[i] += scale * source[i]` over
  * `[start, end)`.
  *
  * @param memory - The kernel memory
  * @param base - Byte offset of the destination float slice
  * @param source - Byte offset of the source float slice
+ * @param scaleBits - Single-precision bit pattern of the multiplier applied to `source`
  * @param start - First element index
  * @param end - One past the last element index
  *
  * @example
  * ```ts
- * addRows(memory, 0, 16, 0, 4)
+ * addRows(memory, 0, 16, 0x3f800000, 0, 4)
  * ```
  */
 export function addRows(
 	memory: WebAssembly.Memory,
 	base: number,
 	source: number,
+	scaleBits: number,
 	start: number,
 	end: number,
 ): void {
 	const floats = new Float32Array(memory.buffer)
 	const baseEl = base / 4
 	const sourceEl = source / 4
+	const scale = decodeFloatBits(scaleBits)
 	for (let index = start; index < end; index += 1) {
-		floats[baseEl + index] = Math.fround(
-			(floats[baseEl + index] ?? 0) + (floats[sourceEl + index] ?? 0),
-		)
+		const dst = floats[baseEl + index] ?? 0
+		const src = floats[sourceEl + index] ?? 0
+		floats[baseEl + index] =
+			scale === 1 ? Math.fround(dst + src) : Math.fround(dst + Math.fround(scale * src))
 	}
 }
 
@@ -29315,8 +31534,18 @@ export function stepDeltaSpan(
 		for (let token = 0; token < count; token += 1) {
 			const at = spanStart + token * stride + channel
 			const input = view[at] ?? 0
-			const sum = oldest * first + older * second + old * third + own * input
-			view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+			if (strict) {
+				const sum = oldest * first + older * second + old * third + own * input
+				view[at] = sum / (1 + exponentiate(-sum))
+			} else {
+				const sum = Math.fround(
+					Math.fround(
+						Math.fround(Math.fround(oldest * first) + Math.fround(older * second)) +
+							Math.fround(old * third),
+					) + Math.fround(own * input),
+				)
+				view[at] = Math.fround(sum / Math.fround(1 + computeFastExponential(Math.fround(-sum))))
+			}
 			first = second
 			second = third
 			third = input
@@ -29934,7 +32163,10 @@ export function buildVisionValues(
  * parameter; a `rotate` pass runs `main`, `inverse`, or `shift` by its optional tenth parameter;
  * `copy`, `attend`, and `recur` run `slot` when given extra cache/slot bindings
  * (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot` when `bindings.length > 2`
- * and `main` otherwise; every other pass runs `main`. The selection holds `format` exactly when
+ * and `main` otherwise; a trailing `slots` selector word of 1 (index 6 on `copy`, 15 on `attend`,
+ * 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry before the binding count
+ * is read, and an `attend` pass whose `fast` word at index 14 is also 1 runs `slotsFast`; every
+ * other pass runs `main`. The selection holds `format` exactly when
  * the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a `multiply`,
  * `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
@@ -30011,17 +32243,21 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		return { program, entry: mode === 1 ? 'inverse' : mode === 2 ? 'shift' : 'main' }
 	}
 	if (program === 'copy') {
+		if ((parameters[6] ?? 0) === 1) return { program, entry: 'slots' }
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
 	if (program === 'attend') {
 		const fast = (parameters[14] ?? 0) === 1
+		if ((parameters[15] ?? 0) === 1) return { program, entry: fast ? 'slotsFast' : 'slots' }
 		const slot = dispatch.bindings.length > 1
 		return { program, entry: fast ? (slot ? 'slotFast' : 'fast') : slot ? 'slot' : 'main' }
 	}
 	if (program === 'convolve') {
+		if ((parameters[7] ?? 0) === 1) return { program, entry: 'slots' }
 		return { program, entry: dispatch.bindings.length > 2 ? 'slot' : 'main' }
 	}
 	if (program === 'recur') {
+		if ((parameters[11] ?? 0) === 1) return { program, entry: 'slots' }
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
 	return { program, entry: 'main' }
@@ -30037,12 +32273,13 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * `ropeCache`, `unit + sigmoid + decay` into `deltaPrep`, `normalize + copy + gate` into
  * `deltaGateNorm`, `multiply(Gate+Up) + gate` into `multiply.gate`, `expert(Gate) + expert(Up) +
  * gate` into `expertGate.main`, and `route(main) + route(tally)` into `route.combined` (matching
- * `copy.main` `bindings.length === 1` so `copy.slot` batched passes never fuse). When
- * `options.strict` is `false`, also promotes eligible passes to `multiply.fast` (and up to `16`
- * activation rows on `Q8_0`), `multiply.gateFast`, `expert.fast`, `expertGate.fast`,
- * `attend.fast`/`attend.slotFast`, and `routeFused` (requiring format-specific weight, scale, and
- * span alignment and block or column divisibility). Never fuses past LoRA dispatches or across
- * submission boundaries.
+ * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slot`
+ * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
+ * eligible passes to `multiply.fast` (and up to `16` activation rows on `Q8_0`),
+ * `multiply.gateFast`, `expert.fast`, `expertGate.fast`, `attend.fast`/`attend.slotFast`,
+ * `attend.slotsFast` (the trailing `slots` word at index 15 is kept), and `routeFused` (requiring
+ * format-specific weight, scale, and span alignment and block or column divisibility). Never
+ * fuses past LoRA dispatches or across submission boundaries.
  *
  * @param passes - Ordered passes within one submission window
  * @param options - Device limits and strictness toggle
@@ -30186,6 +32423,8 @@ export function fusePasses(
 			p3?.program === 'copy' &&
 			p2.bindings.length === 1 &&
 			p3.bindings.length === 1 &&
+			(p2.parameters[6] ?? 0) === 0 &&
+			(p3.parameters[6] ?? 0) === 0 &&
 			(p0.parameters[9] ?? 0) === 0 &&
 			(p1.parameters[9] ?? 0) === 0 &&
 			p0.bindings.length === 2 &&
@@ -30330,6 +32569,7 @@ export function fusePasses(
 			p0.program === 'normalize' &&
 			p1?.program === 'copy' &&
 			p1.bindings.length === 1 &&
+			(p1.parameters[6] ?? 0) === 0 &&
 			p2?.program === 'gate' &&
 			p0.bindings.length === 2
 		) {
@@ -30736,7 +32976,7 @@ export function fusePasses(
 		if (!strict && p0.program === 'attend' && (p0.parameters[14] ?? 0) === 0) {
 			output.push({
 				...p0,
-				parameters: [...p0.parameters.slice(0, 14), 1],
+				parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
 			})
 			cursor[0] = i + 1
 			continue
@@ -30754,7 +32994,9 @@ export function fusePasses(
  *
  * @remarks
  * A parameter past the struct's last member is dropped, so the selector word a `rotate`, `route`,
- * `attend`, or `expert` pass carries at index 9, 12, 14, or 15 never reaches its uniform block.
+ * `attend`, or `expert` pass carries at index 9, 12, 14, or 15 never reaches its uniform block,
+ * and neither does the trailing `slots` word of a `copy` (index 6), `attend` (index 15),
+ * `convolve` (index 7), or `recur` (index 11) pass.
  *
  * @param struct - The program's uniform struct
  * @param parameters - The pass's parameters, in member order
@@ -31199,6 +33441,198 @@ export function emitExpertSlotLoad(slot: number): readonly number[] {
 }
 
 /**
+ * Emits the whole body of the kernel's `scatterExperts` function, length-prefixed:
+ * `scatterExperts(output, weights, target, dimension, active, start, end)`.
+ *
+ * @remarks
+ * Accumulates routed expert outputs in slot order `0..active-1` for tokens `[start, end)`. In strict
+ * mode each lane uses double precision before rounding to `f32`; in fast mode lanes vectorize in
+ * 4-wide `f32x4` plain `mul + add` with a scalar `f32` tail.
+ *
+ * @param strict - If `true`, accumulates in double precision; if `false`, single precision
+ * @returns The length-prefixed WebAssembly function body bytes
+ *
+ * @example
+ * ```ts
+ * emitExpertScatter(true).length > 0 // true
+ * ```
+ */
+export function emitExpertScatter(strict: boolean): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const output = 0
+	const weights = 1
+	const target = 2
+	const dimension = 3
+	const active = 4
+	const start = 5
+	const end = 6
+	const token = 7
+	const slot = 8
+	const lane = 9
+	const rowBytes = 10
+	const dstBase = 11
+	const srcBase = 12
+	const wBase = 13
+	const srcPtr = 14
+	const dstPtr = 15
+	const acc = 16
+	const accVec = 17
+	const declaration = strict
+		? encodeVector([
+				[9, WASM_TYPES.i32],
+				[1, WASM_TYPES.f64],
+			])
+		: encodeVector([
+				[9, WASM_TYPES.i32],
+				[1, WASM_TYPES.f32],
+				[1, WASM_TYPES.v128],
+			])
+	const scalarInner = [
+		...emitGet(dstBase),
+		...emitGet(lane),
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(dstPtr),
+		...emitGet(srcBase),
+		...emitGet(lane),
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(srcPtr),
+		...(strict ? [op.f64Const, ...encodeFloat64(0)] : emitFloat(0)),
+		...emitSet(acc),
+		...emitConstant(0),
+		...emitSet(slot),
+		...emitLoop(
+			[...emitGet(slot), ...emitGet(active), op.i32GeS],
+			[
+				...emitGet(acc),
+				...emitGet(wBase),
+				...emitGet(slot),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitAccess([op.f32Load], 2, 0),
+				...(strict ? [op.f64PromoteF32] : []),
+				...emitGet(srcPtr),
+				...emitAccess([op.f32Load], 2, 0),
+				...(strict ? [op.f64PromoteF32, op.f64Mul, op.f64Add] : [op.f32Mul, op.f32Add]),
+				...emitSet(acc),
+				...emitGet(srcPtr),
+				...emitGet(rowBytes),
+				op.i32Add,
+				...emitSet(srcPtr),
+				...emitIncrement(slot, 1),
+			],
+		),
+		...emitGet(dstPtr),
+		...emitGet(acc),
+		...(strict ? [op.f32DemoteF64] : []),
+		op.f32Store,
+		2,
+		0,
+		...emitIncrement(lane, 1),
+	]
+	const laneLoops = strict
+		? emitLoop([...emitGet(lane), ...emitGet(dimension), op.i32GeS], scalarInner)
+		: [
+				...emitLoop(
+					[...emitOffset(lane, 4), ...emitGet(dimension), op.i32GtS],
+					[
+						...emitGet(dstBase),
+						...emitGet(lane),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitSet(dstPtr),
+						...emitGet(srcBase),
+						...emitGet(lane),
+						...emitConstant(2),
+						op.i32Shl,
+						op.i32Add,
+						...emitSet(srcPtr),
+						...emitZero(),
+						...emitSet(accVec),
+						...emitConstant(0),
+						...emitSet(slot),
+						...emitLoop(
+							[...emitGet(slot), ...emitGet(active), op.i32GeS],
+							[
+								...emitGet(accVec),
+								...emitGet(wBase),
+								...emitGet(slot),
+								...emitConstant(2),
+								op.i32Shl,
+								op.i32Add,
+								...emitAccess([op.f32Load], 2, 0),
+								...emitSimd(simd.splat),
+								...emitGet(srcPtr),
+								...emitLoad(),
+								...emitSimd(simd.mul),
+								...emitSimd(simd.add),
+								...emitSet(accVec),
+								...emitGet(srcPtr),
+								...emitGet(rowBytes),
+								op.i32Add,
+								...emitSet(srcPtr),
+								...emitIncrement(slot, 1),
+							],
+						),
+						...emitGet(dstPtr),
+						...emitGet(accVec),
+						...emitStore(),
+						...emitIncrement(lane, 4),
+					],
+				),
+				...emitLoop([...emitGet(lane), ...emitGet(dimension), op.i32GeS], scalarInner),
+			]
+	const body = [
+		...declaration,
+		...emitGet(dimension),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(rowBytes),
+		...emitGet(start),
+		...emitSet(token),
+		...emitLoop(
+			[...emitGet(token), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(token),
+				...emitGet(active),
+				op.i32Mul,
+				...emitSet(slot),
+				...emitGet(target),
+				...emitGet(token),
+				...emitGet(rowBytes),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(dstBase),
+				...emitGet(output),
+				...emitGet(slot),
+				...emitGet(rowBytes),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(srcBase),
+				...emitGet(weights),
+				...emitGet(slot),
+				...emitConstant(2),
+				op.i32Shl,
+				op.i32Add,
+				...emitSet(wBase),
+				...emitConstant(0),
+				...emitSet(lane),
+				...laneLoops,
+				...emitIncrement(token, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
  * Emits the whole body of the kernel's single-wakeup `experts` function, length-prefixed.
  *
  * @remarks
@@ -31383,13 +33817,32 @@ export function buildExpertArguments(
 	context: ExecutorContext,
 	command: ExpertCommand,
 ): readonly [number] {
-	const { gate, up, down, input, routes, scratch, output, dimension, width, active, count } =
-		command
+	const {
+		gate,
+		up,
+		down,
+		input,
+		routes,
+		scratch,
+		output,
+		dimension,
+		width,
+		active,
+		count,
+		weights,
+		target,
+	} = command
 	const layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
+	const hasScatter = weights !== undefined || target !== undefined
 	if (
 		layout.experts === undefined ||
 		![dimension, width, active, count].every((size) => matchesCount(size, 1)) ||
 		![input, routes, scratch, output].every((offset) => matchesCount(offset, 0)) ||
+		(hasScatter &&
+			(weights === undefined ||
+				target === undefined ||
+				!matchesCount(weights, 0) ||
+				!matchesCount(target, 0))) ||
 		gate.experts !== up.experts ||
 		gate.experts !== down.experts
 	) {
@@ -31407,7 +33860,9 @@ export function buildExpertArguments(
 		4 * (layout.activations + input + count * dimension) > length ||
 		4 * (layout.activations + routes + totalWork) > length ||
 		4 * (layout.activations + scratch + totalWork * 2 * width) > length ||
-		4 * (layout.activations + output + totalWork * dimension) > length
+		4 * (layout.activations + output + totalWork * dimension) > length ||
+		(weights !== undefined && 4 * (layout.activations + weights + totalWork) > length) ||
+		(target !== undefined && 4 * (layout.activations + target + count * dimension) > length)
 	) {
 		throw new InferError('An expert command reaches past the bounds of kernel memory.', {
 			code: 'ARGUMENT',
@@ -31645,6 +34100,56 @@ export function forwardExperts(
 			dimension,
 			width,
 		)
+	}
+}
+
+/**
+ * Runs the TypeScript reference MoE expert scatter-sum `target[t, d] = sum_s weights[t, s] * output[t, s, d]`
+ * over tokens `[start, end)`.
+ *
+ * @param memory - Kernel linear memory
+ * @param strict - If `true`, accumulates in double precision; if `false`, single precision
+ * @param output - Byte offset of the per-work expert outputs
+ * @param weights - Byte offset of the routing weights
+ * @param target - Byte offset of the destination token rows
+ * @param dimension - Embedding width of each token row
+ * @param active - Number of active experts per token
+ * @param start - First token index
+ * @param end - One past the last token index
+ *
+ * @example
+ * ```ts
+ * scatterExpertRows(memory, true, 0, 64, 128, 4, 2, 0, 1)
+ * ```
+ */
+export function scatterExpertRows(
+	memory: WebAssembly.Memory,
+	strict: boolean,
+	output: number,
+	weights: number,
+	target: number,
+	dimension: number,
+	active: number,
+	start: number,
+	end: number,
+): void {
+	const floatView = new Float32Array(memory.buffer)
+	const outputEl = output / 4
+	const weightsEl = weights / 4
+	const targetEl = target / 4
+	for (let token = start; token < end; token += 1) {
+		const slotBase = token * active
+		const targetBase = targetEl + token * dimension
+		const sourceBase = outputEl + slotBase * dimension
+		for (let lane = 0; lane < dimension; lane += 1) {
+			let sum = 0
+			for (let slot = 0; slot < active; slot += 1) {
+				const weight = floatView[weightsEl + slotBase + slot] ?? 0
+				const value = floatView[sourceBase + slot * dimension + lane] ?? 0
+				sum = strict ? sum + weight * value : Math.fround(sum + Math.fround(weight * value))
+			}
+			floatView[targetBase + lane] = Math.fround(sum)
+		}
 	}
 }
 
@@ -31922,8 +34427,12 @@ export function addScaledSlice(
 	factor: number,
 	executor?: ExecutorInterface,
 ): void {
-	if (factor === 1 && executor?.add !== undefined) {
-		executor.add({ base: target, source, length })
+	if (executor?.add !== undefined) {
+		executor.add(
+			factor === 1
+				? { base: target, source, length }
+				: { base: target, source, length, scale: factor },
+		)
 		return
 	}
 	if (factor === 1) {
@@ -31932,9 +34441,10 @@ export function addScaledSlice(
 		}
 		return
 	}
+	const scale = Math.fround(factor)
 	for (let index = 0; index < length; index += 1) {
 		view[target + index] = Math.fround(
-			(view[target + index] ?? 0) + Math.fround(factor * (view[source + index] ?? 0)),
+			(view[target + index] ?? 0) + Math.fround(scale * (view[source + index] ?? 0)),
 		)
 	}
 }

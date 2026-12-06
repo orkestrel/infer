@@ -1,6 +1,10 @@
 import type { MultiplyCommand } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	addRows,
+	addScaledSlice,
+	buildKernel,
+	buildVisionAttendArguments,
 	compileKernel,
 	computeActivationOffset,
 	computeChannels,
@@ -11,6 +15,8 @@ import {
 	isInferError,
 	Kernel,
 	multiplyRows,
+	readExport,
+	readFloatBits,
 	widenTensor,
 	writeNormedRows,
 } from '@src/core'
@@ -276,8 +282,8 @@ describe('Kernel', () => {
 		expect(computeRelativeError(expected, actual)).toBeLessThan(1e-5)
 	})
 
-	it.for(TILE_CASES)(
-		"runs a vision pass in tiles through the compiled kernel to the bits of the module's per-patch attend export: $name",
+	it.for(TILE_CASES.filter((entry) => entry.strict))(
+		"runs a strict vision pass in tiles through the compiled kernel to the bits of the module's per-patch attend export: $name",
 		async ({ strict, patches, shares }) => {
 			const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 			const options = await createEncoderOptions(buildTinyProjector(projector), 8)
@@ -288,6 +294,41 @@ describe('Kernel', () => {
 				differing: 0,
 				finite: true,
 			})
+		},
+	)
+
+	it.for(TILE_CASES.filter((entry) => !entry.strict))(
+		'runs a fast vision pass in tiles through the compiled kernel within 1e-5 of fast attend: $name',
+		async ({ strict, patches, shares }) => {
+			const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+			const options = await createEncoderOptions(buildTinyProjector(projector), 8)
+			onTestFinished(() => options.executor.destroy())
+			const module = requireValue(compileKernel(strict, false), 'the module')
+			const context = { ...options.context, strict }
+			const { projected, attended } = computeVisionLayout(projector, context.limit)
+			const length = patches * projector.dimension
+			const view = new Float32Array(context.memory.buffer)
+			view.set(
+				Float32Array.from(
+					{ length: patches * 3 * projector.dimension },
+					(_, at) => Math.sin(at * 0.7) / 2,
+				),
+				projected,
+			)
+			const instance = new WebAssembly.Instance(module, {
+				env: { memory: context.memory, exp: Math.exp },
+			})
+			const attend = readExport(instance, 'attend')
+			for (const patch of Array.from({ length: patches }, (_, at) => at)) {
+				attend(...buildVisionAttendArguments(context, { patches }, patch), 0, projector.heads)
+			}
+			const expected = readRegion(context.memory, attended, length)
+			new Uint32Array(context.memory.buffer, attended * 4, length).fill(0x7fc0_0001)
+			const kernel = new Kernel({ ...context, module })
+			for (const [start, end] of shares) kernel.attend({ patches }, start, end)
+			const actual = readRegion(context.memory, attended, length)
+			expect(actual.every(Number.isFinite)).toBe(true)
+			expect(computeRelativeError(expected, actual)).toBeLessThan(1e-5)
 		},
 	)
 
@@ -377,4 +418,155 @@ describe('Kernel', () => {
 		expect(strictParity.digest).toBe(PARITY_DIGEST)
 		expect(reorderedParity.digest).not.toBe(PARITY_DIGEST)
 	})
+
+	it.each([
+		{ format: 'Q8_0' as const, relaxedDot: false },
+		{ format: 'Q5_0' as const, relaxedDot: false },
+		{ format: 'Q5_0' as const, relaxedDot: true },
+		{ format: 'Q4_K' as const, relaxedDot: false },
+		{ format: 'Q4_K' as const, relaxedDot: true },
+		{ format: 'Q6_K' as const, relaxedDot: false },
+		{ format: 'Q6_K' as const, relaxedDot: true },
+	])(
+		'runs count=1 fast GEMV for $format (relaxedDot=$relaxedDot) across tail row shapes and extreme i8 values within 1e-5 of strict',
+		({ format, relaxedDot }) => {
+			const fastModule = new WebAssembly.Module(buildKernel(false, false, relaxedDot))
+			for (const [rows, start, end] of [
+				[1, 0, 1],
+				[2, 0, 2],
+				[3, 0, 3],
+				[4, 0, 4],
+				[5, 0, 5],
+				[5, 1, 5],
+				[37, 0, 37],
+				[37, 4, 37],
+			] as const) {
+				const strictSetup = createBlockContext(format, 1, { strict: true, compiled: true })
+				const fastSetup = createBlockContext(format, 1, { strict: false, compiled: false })
+				const fastContext = { ...fastSetup.context, module: fastModule }
+				new Uint8Array(fastContext.memory.buffer).fill(
+					0x80,
+					fastSetup.command.weight + 16,
+					fastSetup.command.weight + 22,
+				)
+				new Uint8Array(strictSetup.context.memory.buffer).fill(
+					0x80,
+					strictSetup.command.weight + 16,
+					strictSetup.command.weight + 22,
+				)
+				const command = { ...strictSetup.command, rows, stride: rows }
+				const strictKernel = new Kernel(strictSetup.context)
+				const fastKernel = new Kernel(fastContext)
+				strictKernel.quantize(command)
+				fastKernel.quantize(command)
+				strictKernel.multiply(command, start, end)
+				fastKernel.multiply(command, start, end)
+				const layout = computeMemoryLayout(
+					strictSetup.context.architecture,
+					strictSetup.context.limit,
+				)
+				const sliceCount = end - start
+				const expected = readRegion(
+					strictSetup.context.memory,
+					layout.activations + command.output + start,
+					sliceCount,
+				)
+				const actual = readRegion(
+					fastContext.memory,
+					layout.activations + command.output + start,
+					sliceCount,
+				)
+				expect(Array.from(actual).every(Number.isFinite)).toBe(true)
+				expect(computeRelativeError(actual, expected)).toBeLessThan(1e-5)
+			}
+		},
+	)
+
+	it.each([
+		{ strict: true, scale: 0.22 },
+		{ strict: false, scale: 0.22 },
+		{ strict: true, scale: 1 },
+		{ strict: false, scale: 1 },
+	])(
+		'runs scaled AddCommand (strict=$strict, scale=$scale) with non-4 tail to exact bits of addRows and addScaledSlice',
+		({ strict, scale }) => {
+			const compiledCtx = createContext({ strict, compiled: true })
+			const tsCtx = createContext({ strict, compiled: false })
+			const sliceCtx = createContext({ strict, compiled: false })
+			const baseOff = computeActivationOffset(TEST_ARCHITECTURE, 48)
+			const sourceOff = baseOff + 32
+			const length = 19
+			for (const ctx of [compiledCtx, tsCtx, sliceCtx]) {
+				const view = new Float32Array(ctx.memory.buffer)
+				for (let i = 0; i < length; i += 1) {
+					view[baseOff + i] = Math.fround((i - 9) * 0.35)
+					view[sourceOff + i] = Math.fround((i % 7) - 3.25)
+				}
+			}
+			const command = { base: baseOff, source: sourceOff, length, scale }
+			new Kernel(compiledCtx).add(command, 0, length)
+			addRows(tsCtx.memory, 4 * baseOff, 4 * sourceOff, readFloatBits(scale), 0, length)
+			addScaledSlice(new Float32Array(sliceCtx.memory.buffer), baseOff, sourceOff, length, scale)
+			expect(
+				matchesBits(
+					readRegion(compiledCtx.memory, baseOff, length),
+					readRegion(tsCtx.memory, baseOff, length),
+				),
+			).toBe(true)
+			expect(
+				matchesBits(
+					readRegion(compiledCtx.memory, baseOff, length),
+					readRegion(sliceCtx.memory, baseOff, length),
+				),
+			).toBe(true)
+			expect(
+				captureError(() =>
+					new Kernel(compiledCtx).add({ ...command, scale: Number.NaN }, 0, length),
+				),
+			).toMatchObject({ code: 'ARGUMENT' })
+		},
+	)
+
+	it.each(['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const)(
+		'matches count=1 fast GEMV and count=5 fast block multiply bit-for-bit on %s in fast mode',
+		(format) => {
+			const fastModule = new WebAssembly.Module(buildKernel(false, false))
+			const singleSetup = createBlockContext(format, 1, { strict: false, compiled: false })
+			const batchSetup = createBlockContext(format, 5, { strict: false, compiled: false })
+			const singleCtx = { ...singleSetup.context, module: fastModule }
+			const batchCtx = { ...batchSetup.context, module: fastModule }
+			const singleKernel = new Kernel(singleCtx)
+			const batchKernel = new Kernel(batchCtx)
+			const singleCmd = singleSetup.command
+			const batchCmd = batchSetup.command
+			batchKernel.quantize(batchCmd)
+			batchKernel.multiply(batchCmd, 0, batchCmd.rows)
+			const batchLayout = computeMemoryLayout(batchCtx.architecture, batchCtx.limit)
+			const singleLayout = computeMemoryLayout(singleCtx.architecture, singleCtx.limit)
+			const batchFloats = new Float32Array(batchCtx.memory.buffer)
+			const singleFloats = new Float32Array(singleCtx.memory.buffer)
+			for (const token of [0, 3, 4]) {
+				singleFloats.set(
+					batchFloats.subarray(
+						batchLayout.activations + token * singleCmd.columns,
+						batchLayout.activations + (token + 1) * singleCmd.columns,
+					),
+					singleLayout.activations,
+				)
+				singleKernel.quantize(singleCmd)
+				singleKernel.multiply(singleCmd, 0, singleCmd.rows)
+				const singleOut = readRegion(
+					singleCtx.memory,
+					singleLayout.activations + singleCmd.output,
+					singleCmd.rows,
+				)
+				const batchOut = readRegion(
+					batchCtx.memory,
+					batchLayout.activations + batchCmd.output + token * batchCmd.stride,
+					batchCmd.rows,
+				)
+				expect(matchesBits(singleOut, batchOut)).toBe(true)
+			}
+		},
+	)
 })

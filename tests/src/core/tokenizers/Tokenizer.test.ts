@@ -233,4 +233,13 @@ describe('Tokenizer', () => {
 			])
 		}
 	})
+
+	it('caches token byte slices without exposing mutable shared backing buffers', () => {
+		const first = tokenizer.bytes(259)
+		const expected = Uint8Array.from(first)
+		first.fill(0)
+		const second = tokenizer.bytes(259)
+		expect(second).toStrictEqual(expected)
+		expect(tokenizer.decode([259, 112, 262, 109, 101])).toBe('hello world')
+	})
 })

@@ -108,6 +108,7 @@ describe('compileKernel', () => {
 					'quantizeQ8_KShare',
 					'recur',
 					'rotate',
+					'scatterExperts',
 					'unit',
 				])
 				expect(imports).toStrictEqual(

@@ -56,6 +56,7 @@ import {
 	checkStart,
 	checkThreadReply,
 	computeDot,
+	computeFastExponential,
 	createThreadDeadline,
 	findTensorOverlap,
 	matchesElements,
@@ -237,6 +238,7 @@ import {
 	renderArchitectureKey,
 	computeShare,
 	computeWeightLength,
+	emitAdd,
 	emitAddress,
 	emitConstant,
 	emitFloat64,
@@ -259,9 +261,14 @@ import {
 	encodeSigned,
 	encodeUnsigned,
 	encodeVector,
+	EXPONENTIAL_FAST,
 	EXPONENTIAL_OVERFLOW,
 	EXPONENTIAL_UNDERFLOW,
 	exponentiate,
+	emitFastAttend,
+	emitFastConvolve,
+	emitFastExponential,
+	emitFastGate,
 	checkSamplerOptions,
 	computeDraw,
 	computeMasses,
@@ -278,6 +285,7 @@ import {
 	multiplyRows,
 	readExport,
 	renderThreadFault,
+	scatterExpertRows,
 	resolveThreadSize,
 	resolveThreadTimeout,
 	describeThreadProgram,
@@ -509,6 +517,7 @@ import {
 	createDeltaWYScratch,
 	forwardDeltaWY,
 	stepDeltaSpan,
+	addRows,
 	addScaledSlice,
 	ATTEND_LOCALS,
 	backwardExpertRouter,
@@ -548,6 +557,8 @@ import {
 	readExpertLedger,
 	repackQ8_0Run,
 	STACKED_TARGETS,
+	buildPassValues,
+	PASS_SHAPES,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -4816,6 +4827,96 @@ describe('attendRows', () => {
 		const actual = readRegion(memory, 304, 4)
 		for (const [lane, value] of mixed.entries()) expect(actual[lane]).toBeCloseTo(value, 4)
 	})
+
+	it('matches compiled fast attend within 1e-5 of strict reference across past=0 and multi-key runs', () => {
+		const fastCtx = createContext({ compiled: true, strict: false, limit: 16 })
+		const strictCtx = createContext({ compiled: false, strict: true, limit: 16 })
+		const fastModule = new WebAssembly.Instance(
+			fastCtx.module ?? new WebAssembly.Module(buildKernel(false, false)),
+			{
+				env: { memory: fastCtx.memory, exp: Math.exp },
+			},
+		)
+		const view = new Float32Array(fastCtx.memory.buffer)
+		const strictView = new Float32Array(strictCtx.memory.buffer)
+		view.set([1, 0, 0, 0, 0, 1, 0, 0], 0)
+		view.set(
+			[
+				0.3, -0.7, 0.2, 0.5, 1, 0, 0, 0, 0, 2, 0, 0, -0.4, 0.8, 0.1, -0.2, 0.5, -0.5, 0.5, 0.5, 0.1,
+				0.2, 0.3, 0.4,
+			],
+			100,
+		)
+		view.set(
+			[10, 20, 30, 40, 50, 60, 70, 80, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+			200,
+		)
+		strictView.set(view)
+		const fastAttend = fastModule.exports['attend']
+		if (typeof fastAttend !== 'function') throw new Error('attend export missing')
+		// past = 0 -> exact copy of value[0]
+		Reflect.apply(fastAttend, undefined, [
+			0,
+			400,
+			800,
+			1200,
+			0,
+			1,
+			1,
+			4,
+			4,
+			4,
+			4,
+			readFloatBits(0.5),
+			0,
+			1,
+		])
+		expect(readRegion(fastCtx.memory, 300, 4)).toStrictEqual(
+			new Float32Array([0.3, -0.7, 0.2, 0.5].map((_, i) => [10, 20, 30, 40][i] ?? 0)),
+		)
+		// 6 keys (4-key vector loop + 2 scalar tail keys)
+		Reflect.apply(fastAttend, undefined, [
+			0,
+			400,
+			800,
+			1600,
+			5,
+			1,
+			1,
+			4,
+			4,
+			4,
+			4,
+			readFloatBits(0.5),
+			0,
+			1,
+		])
+		attendRows(
+			strictCtx.memory,
+			true,
+			0,
+			400,
+			800,
+			1600,
+			5,
+			1,
+			1,
+			4,
+			4,
+			4,
+			4,
+			readFloatBits(0.5),
+			0,
+			1,
+		)
+		expect(
+			computeRelativeError(
+				readRegion(strictCtx.memory, 400, 4),
+				readRegion(fastCtx.memory, 400, 4),
+			),
+		).toBeLessThan(1e-5)
+		expect(emitFastAttend().length).toBeGreaterThan(0)
+	})
 })
 
 describe('gateRows', () => {
@@ -4845,10 +4946,49 @@ describe('gateRows', () => {
 				const token = Math.floor(index / 10)
 				const row = 100 + token * 2 * 10 + index - token * 10
 				const gate = view[row] ?? 0
-				const exponential = strict ? exponentiate(-gate) : Math.exp(-gate)
-				return (gate / (1 + exponential)) * (view[row + 10] ?? 0)
+				const up = view[row + 10] ?? 0
+				if (strict) return (gate / (1 + exponentiate(-gate))) * up
+				return Math.fround(
+					Math.fround(gate / Math.fround(1 + computeFastExponential(Math.fround(-gate)))) * up,
+				)
 			})
 			expect(readRegion(memory, 400, 30)).toStrictEqual(products)
+		}
+	})
+
+	it('matches compiled fast gate and fast exponential bit for bit with computeFastExponential', () => {
+		const context = createContext({ compiled: true, strict: false, limit: 16 })
+		const { activations } = computeMemoryLayout(context.architecture, context.limit)
+		const view = new Float32Array(context.memory.buffer)
+		const samples = Float32Array.from({ length: 74 }, (_, index) => (index - 37) * 0.6)
+		view.set(samples, activations + 200)
+		const kernel = new Kernel(context)
+		const twin = createContext({ compiled: false, strict: false, limit: 16 })
+		new Float32Array(twin.memory.buffer).set(view)
+		const command = { input: 200, output: 1000, width: 37, count: 1 }
+		kernel.gate(command, 0, 37)
+		gateRows(twin.memory, false, 4 * (activations + 200), 4 * (activations + 1000), 37, 0, 37)
+		expect(
+			matchesBits(
+				readRegion(context.memory, activations + 1000, 37),
+				readRegion(twin.memory, activations + 1000, 37),
+			),
+		).toBe(true)
+		expect(emitFastGate().length).toBeGreaterThan(0)
+		expect(emitFastConvolve().length).toBeGreaterThan(0)
+		expect(emitFastExponential(0, 1, 2, 3, 4).length).toBeGreaterThan(0)
+		expect(Number.isNaN(computeFastExponential(Number.NaN))).toBe(true)
+		for (const sample of [-87, -2.5, -0.5, -0, 0, 0.5, 1, 10, 88.376, 95]) {
+			const expected = Math.exp(
+				Math.max(EXPONENTIAL_FAST.min, Math.min(EXPONENTIAL_FAST.max, sample)),
+			)
+			const actual = computeFastExponential(sample)
+			expect(Math.abs(actual - expected) / Math.max(1e-30, expected)).toBeLessThan(1e-5)
+		}
+		for (const sample of [-95, -87.3365]) {
+			const expected = Math.exp(Math.max(EXPONENTIAL_FAST.min, sample))
+			const actual = computeFastExponential(sample)
+			expect(Math.abs(actual - expected) / Math.max(1e-45, expected)).toBeLessThan(1e-3)
 		}
 	})
 })
@@ -8264,6 +8404,36 @@ describe('helpers delta block references', () => {
 		).toBe(false)
 	})
 
+	it('matches compiled fast convolve bit for bit with fast convolveRows across vector and tail channels', () => {
+		const fastContext = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			compiled: true,
+			strict: false,
+			limit: 12,
+		})
+		const fastTwin = createContext({
+			architecture: TINY_HYBRID_ARCHITECTURE,
+			compiled: false,
+			strict: false,
+			limit: 12,
+		})
+		const fastView = new Float32Array(fastContext.memory.buffer)
+		fastView.set(rows, projected)
+		fastView.set(taps, weight / 4)
+		if (cache?.mixer !== 'delta') throw new Error('block 0 is a delta block')
+		fastView.fill(0, cache.window, cache.matrix)
+		new Float32Array(fastTwin.memory.buffer).set(fastView)
+		const cmd = buildConvolveArguments(fastContext, { layer: 0, weight, count: 4 })
+		new Kernel(fastContext).convolve({ layer: 0, weight, count: 4 }, 0, channels)
+		convolveRows(fastTwin.memory, false, ...cmd, 0, channels)
+		expect(
+			matchesBits(
+				readRegion(fastContext.memory, projected, 4 * stride),
+				readRegion(fastTwin.memory, projected, 4 * stride),
+			),
+		).toBe(true)
+	})
+
 	it('updates each value head in two passes to the bits of four passes, value head j reading key head j % keys, and splits by value head', () => {
 		if (cache?.mixer !== 'delta') throw new Error('block 0 is a delta block')
 		const { keys, values, head } = delta
@@ -8878,6 +9048,7 @@ describe('emitAttendTile', () => {
 				'decay',
 				'add',
 				'experts',
+				'scatterExperts',
 			],
 			[
 				'multiply',
@@ -8907,6 +9078,7 @@ describe('emitAttendTile', () => {
 				'decay',
 				'add',
 				'experts',
+				'scatterExperts',
 				'exponentiate',
 			],
 		])
@@ -11638,6 +11810,160 @@ describe('resolvePassProgram', () => {
 				parameters: [],
 			}),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+
+	it('resolves the slots entry from the trailing selector word of copy, convolve, and recur', () => {
+		const range = { buffer: 0, offset: 0, size: 4096 }
+		const groups: [number, number, number] = [1, 1, 1]
+		expect(
+			resolvePassProgram({
+				program: 'copy',
+				bindings: [range],
+				groups,
+				parameters: [0, 64, 128, 64, 1, 64, 1],
+			}),
+		).toStrictEqual({ program: 'copy', entry: 'slots' })
+		expect(
+			resolvePassProgram({
+				program: 'convolve',
+				bindings: [range],
+				groups,
+				parameters: [0, 8224, 4, 1, 6144, 100, 0, 1],
+			}),
+		).toStrictEqual({ program: 'convolve', entry: 'slots' })
+		expect(
+			resolvePassProgram({
+				program: 'recur',
+				bindings: [range],
+				groups,
+				parameters: [0, 8, 16, 4096, 1, 16, 16, 128, 8224, 0, 0, 1],
+			}),
+		).toStrictEqual({ program: 'recur', entry: 'slots' })
+	})
+
+	it('resolves attend to slots or slotsFast from the words at indices 14 and 15', () => {
+		const range = { buffer: 0, offset: 0, size: 4096 }
+		const groups: [number, number, number] = [1, 1, 1]
+		const base = [0, 64, 64, 128, 192, 256, 512, 64, 1, 1, 2, 2, 64, 1]
+		expect(
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [range],
+				groups,
+				parameters: [...base, 0, 1],
+			}),
+		).toStrictEqual({ program: 'attend', entry: 'slots' })
+		expect(
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [range],
+				groups,
+				parameters: [...base, 1, 1],
+			}),
+		).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+	})
+
+	it('keeps the main and slot entries of copy, convolve, and recur when the trailing word is omitted or 0', () => {
+		const range = { buffer: 0, offset: 0, size: 4096 }
+		const other = { buffer: 1, offset: 0, size: 4096 }
+		const third = { buffer: 2, offset: 0, size: 4096 }
+		const groups: [number, number, number] = [1, 1, 1]
+		const omitted: readonly number[] = []
+		const zero: readonly number[] = [0]
+		for (const tail of [omitted, zero]) {
+			const copy = [0, 64, 128, 64, 1, 64, ...tail]
+			expect(
+				resolvePassProgram({ program: 'copy', bindings: [range], groups, parameters: copy }),
+			).toStrictEqual({ program: 'copy', entry: 'main' })
+			expect(
+				resolvePassProgram({ program: 'copy', bindings: [range, other], groups, parameters: copy }),
+			).toStrictEqual({ program: 'copy', entry: 'slot' })
+			const convolve = [0, 8224, 4, 1, 6144, 100, 0, ...tail]
+			expect(
+				resolvePassProgram({
+					program: 'convolve',
+					bindings: [range, other],
+					groups,
+					parameters: convolve,
+				}),
+			).toStrictEqual({ program: 'convolve', entry: 'main' })
+			expect(
+				resolvePassProgram({
+					program: 'convolve',
+					bindings: [range, other, third],
+					groups,
+					parameters: convolve,
+				}),
+			).toStrictEqual({ program: 'convolve', entry: 'slot' })
+			const recur = [0, 8, 16, 4096, 1, 16, 16, 128, 8224, 0, 0, ...tail]
+			expect(
+				resolvePassProgram({ program: 'recur', bindings: [range], groups, parameters: recur }),
+			).toStrictEqual({ program: 'recur', entry: 'main' })
+			expect(
+				resolvePassProgram({
+					program: 'recur',
+					bindings: [range, other],
+					groups,
+					parameters: recur,
+				}),
+			).toStrictEqual({ program: 'recur', entry: 'slot' })
+		}
+	})
+
+	it('keeps the main, slot, fast, and slotFast entries of attend when the trailing word is omitted or 0', () => {
+		const range = { buffer: 0, offset: 0, size: 4096 }
+		const other = { buffer: 1, offset: 0, size: 4096 }
+		const groups: [number, number, number] = [1, 1, 1]
+		const base = [0, 64, 64, 128, 192, 256, 512, 64, 1, 1, 2, 2, 64, 1]
+		const omitted: readonly number[] = []
+		const zero: readonly number[] = [0]
+		for (const tail of [omitted, zero]) {
+			const main = [...base, 0, ...tail]
+			const fast = [...base, 1, ...tail]
+			expect(
+				resolvePassProgram({ program: 'attend', bindings: [range], groups, parameters: main }),
+			).toStrictEqual({ program: 'attend', entry: 'main' })
+			expect(
+				resolvePassProgram({
+					program: 'attend',
+					bindings: [range, other],
+					groups,
+					parameters: main,
+				}),
+			).toStrictEqual({ program: 'attend', entry: 'slot' })
+			expect(
+				resolvePassProgram({ program: 'attend', bindings: [range], groups, parameters: fast }),
+			).toStrictEqual({ program: 'attend', entry: 'fast' })
+			expect(
+				resolvePassProgram({
+					program: 'attend',
+					bindings: [range, other],
+					groups,
+					parameters: fast,
+				}),
+			).toStrictEqual({ program: 'attend', entry: 'slotFast' })
+		}
+	})
+})
+
+describe('buildPassValues', () => {
+	it('drops the trailing slots word and keeps every struct field of copy, attend, convolve, and recur', () => {
+		const copy = [10, 20, 30, 40, 50, 60]
+		expect(PASS_SHAPES.copy.members).toHaveLength(6)
+		expect(Object.values(buildPassValues(PASS_SHAPES.copy, [...copy, 1]))).toStrictEqual(copy)
+		const attend = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+		expect(PASS_SHAPES.attend.members).toHaveLength(14)
+		expect(Object.values(buildPassValues(PASS_SHAPES.attend, [...attend, 1, 1]))).toStrictEqual(
+			attend,
+		)
+		const convolve = [11, 22, 33, 44, 55, 66, 77]
+		expect(PASS_SHAPES.convolve.members).toHaveLength(7)
+		expect(Object.values(buildPassValues(PASS_SHAPES.convolve, [...convolve, 1]))).toStrictEqual(
+			convolve,
+		)
+		const recur = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21]
+		expect(PASS_SHAPES.recur.members).toHaveLength(11)
+		expect(Object.values(buildPassValues(PASS_SHAPES.recur, [...recur, 1]))).toStrictEqual(recur)
 	})
 })
 
@@ -14450,6 +14776,54 @@ describe('granitemoe MoE helpers', () => {
 		)
 	})
 
+	it('adds scaled slices with a single-precision factor to the exact bits of addRows', () => {
+		const factor = 0.22
+		const targets = [1.5, -0.3, 0, 2.2, -4.1, 0.7, 100.25, -0.01]
+		const sources = [3, -3, 0, 0.1, 1.7, 7.3, -2.5, 9]
+		const length = targets.length
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const floats = new Float32Array(memory.buffer)
+		floats.set(targets, 0)
+		floats.set(sources, length)
+		addRows(memory, 0, 4 * length, readFloatBits(factor), 0, length)
+		const view = new Float32Array(2 * length)
+		view.set(targets, 0)
+		view.set(sources, length)
+		addScaledSlice(view, 0, length, length, factor)
+		expect(Array.from(new Int32Array(view.buffer, 0, length))).toStrictEqual(
+			Array.from(new Int32Array(memory.buffer, 0, length)),
+		)
+	})
+
+	it('compiles SIMD quantizeQ8_K to match quantizeQ8_KRow byte-for-byte on ties, zeros, subnormals, NaN, and mixed values', () => {
+		const module = requireValue(compileKernel(false, false))
+		const pages = 2
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const floats = new Float32Array(memory.buffer)
+		const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+		const quantize = readExport(instance, 'quantizeQ8_K')
+		const rowBytes = computeActivationBytes('Q4_K', 256)
+		const cases = [
+			Float32Array.from({ length: 256 }, (_, i) => (i === 0 ? -5 : i === 1 ? 5 : (i % 5) - 2)),
+			Float32Array.from({ length: 256 }, (_, i) =>
+				i === 5 ? 5 : i === 6 ? -5 : i === 255 ? 5 : 0,
+			),
+			Float32Array.from({ length: 256 }, (_, i) => (i === 255 ? -7 : 0)),
+			new Float32Array(256),
+			new Float32Array(256).fill(1e-35),
+			Float32Array.from({ length: 256 }, (_, i) => (i === 3 ? Number.NaN : Math.sin(i + 1) * 3.5)),
+		]
+		for (const [caseIndex, row] of cases.entries()) {
+			floats.set(row, 0)
+			const outOffset = 4096 + caseIndex * rowBytes
+			quantize(0, outOffset, 256, 1)
+			const actual = new Uint8Array(memory.buffer, outOffset, rowBytes)
+			const expected = quantizeQ8_KRow(row, 0, 256)
+			expect(Array.from(actual)).toStrictEqual(Array.from(expected))
+		}
+		expect(emitAdd().length).toBeGreaterThan(0)
+	})
+
 	it('matches forwardExperts and Kernel.experts across all six weight formats (0-ULP on quantized formats, < 1e-6 on F32 and BF16)', () => {
 		const quantizedFormats: readonly WeightFormat[] = ['Q5_0', 'Q8_0', 'Q4_K', 'Q6_K']
 		const formats: readonly WeightFormat[] = [...quantizedFormats, 'F32', 'BF16']
@@ -14541,6 +14915,88 @@ describe('granitemoe MoE helpers', () => {
 			).toBe(true)
 		}
 	})
+
+	it.each([true, false])(
+		'matches Kernel.scatterExperts and scatterExpertRows bit-for-bit for strict=%s and refuses missing or out-of-bounds scatter fields',
+		(strict) => {
+			const module = requireValue(compileKernel(strict, false))
+			for (const [count, active, dimension] of [
+				[1, 8, 19],
+				[3, 8, 32],
+			] as const) {
+				const architecture: Architecture = {
+					...QUANT_MOE_ARCHITECTURE,
+					layers: 1,
+					dimension,
+					width: 64,
+					moe: Object.freeze({ experts: 8, active }),
+				}
+				const layout = computeMemoryLayout(architecture, count)
+				const scratch = requireValue(layout.experts, 'moe scratch')
+				const pages = Math.ceil((computeMemoryLength(architecture, count) * 4) / MEMORY_PAGE)
+				const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+				const twin = new WebAssembly.Memory({ initial: pages, maximum: pages })
+				const floats = new Float32Array(memory.buffer)
+				for (let i = 0; i < count * active * dimension; i += 1) {
+					floats[layout.activations + scratch.output + i] = Math.fround(Math.sin(i + 1) * 0.75)
+				}
+				for (let i = 0; i < count * active; i += 1) {
+					floats[layout.activations + scratch.weights + i] = Math.fround(((i % 7) + 1) * 0.1)
+				}
+				new Uint8Array(twin.buffer).set(new Uint8Array(memory.buffer))
+				const context: ExecutorContext = { memory, strict, architecture, limit: count, module }
+				const kernel = new Kernel(context)
+				const gate = {
+					offset: layout.weights,
+					stride: 0,
+					format: 'F32' as const,
+					rows: 64,
+					columns: dimension,
+					experts: 8,
+				}
+				const command = {
+					gate,
+					up: gate,
+					down: gate,
+					input: layout.normed,
+					routes: scratch.routes,
+					scratch: scratch.scratch,
+					output: scratch.output,
+					weights: scratch.weights,
+					target: layout.normed,
+					dimension,
+					width: 64,
+					active,
+					count,
+				}
+				kernel.scatterExperts(command, 0, count)
+				scatterExpertRows(
+					twin,
+					strict,
+					4 * (layout.activations + scratch.output),
+					4 * (layout.activations + scratch.weights),
+					4 * (layout.activations + layout.normed),
+					dimension,
+					active,
+					0,
+					count,
+				)
+				expect(
+					matchesBits(
+						readRegion(memory, layout.activations + layout.normed, count * dimension),
+						readRegion(twin, layout.activations + layout.normed, count * dimension),
+					),
+				).toBe(true)
+				const { weights: _w, ...missingWeights } = command
+				expect(captureError(() => kernel.scatterExperts(missingWeights, 0, count))).toMatchObject({
+					code: 'ARGUMENT',
+				})
+				expect(
+					captureError(() => buildExpertArguments(context, { ...command, target: 100_000_000 })),
+				).toMatchObject({ code: 'ARGUMENT' })
+			}
+		},
+	)
 
 	it('encodes 3D expert tensors in compact section entries and reads 3D adapter and section GGUF files', async () => {
 		const values = Float32Array.from({ length: 4 * 8 * 4 }, (_, i) => ((i % 11) - 5) * 0.05)
@@ -15092,6 +15548,186 @@ describe('fusePasses', () => {
 					requireValue(fusePasses(item.passes, { limits: PASS_LIMITS, strict: false })[0]),
 				),
 			).toStrictEqual(item.expected)
+		}
+	})
+
+	it('never fuses copy.slots passes into ropeCache or deltaGateNorm, with two bindings or one', () => {
+		const table = { buffer: 1, offset: 0, size: 4096 }
+		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
+		const bindingSets = [[state], [state, slotCache]]
+		for (const bindings of bindingSets) {
+			const rope: PassDispatch[] = [
+				{
+					program: 'rotate',
+					bindings: [state, table],
+					groups: [1, 1, 1],
+					parameters: [100, 256, 4, 32, 16, 0, 5, 1, 0],
+				},
+				{
+					program: 'rotate',
+					bindings: [state, table],
+					groups: [1, 1, 1],
+					parameters: [228, 256, 2, 32, 16, 0, 5, 1, 0],
+				},
+				{
+					program: 'copy',
+					bindings,
+					groups: [1, 1, 1],
+					parameters: [228, 256, 1000, 64, 1, 64, 1],
+				},
+				{
+					program: 'copy',
+					bindings,
+					groups: [1, 1, 1],
+					parameters: [292, 256, 2000, 64, 1, 64, 1],
+				},
+			]
+			const gateNorm: PassDispatch[] = [
+				{
+					program: 'normalize',
+					bindings: [state, gain],
+					groups: [1, 1, 1],
+					parameters: [628, 256, 64, 628, 256, 64, 1, 2, 64, 0, 0x3727c5ac],
+				},
+				{
+					program: 'copy',
+					bindings,
+					groups: [1, 1, 1],
+					parameters: [300, 512, 500, 256, 1, 128, 1],
+				},
+				{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 900, 128, 1] },
+			]
+			for (const strict of [true, false]) {
+				expect(
+					fusePasses(rope, { limits: PASS_LIMITS, strict }).map((pass) => pass.program),
+				).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
+				expect(
+					fusePasses(gateNorm, { limits: PASS_LIMITS, strict }).map((pass) => pass.program),
+				).toStrictEqual(['normalize', 'copy', 'gate'])
+			}
+		}
+	})
+
+	it('still fuses single-binding copy passes whose trailing slots word is 0 into ropeCache and deltaGateNorm', () => {
+		const table = { buffer: 1, offset: 0, size: 4096 }
+		const rope: PassDispatch[] = [
+			{
+				program: 'rotate',
+				bindings: [state, table],
+				groups: [1, 1, 1],
+				parameters: [100, 256, 4, 32, 16, 0, 5, 1, 0],
+			},
+			{
+				program: 'rotate',
+				bindings: [state, table],
+				groups: [1, 1, 1],
+				parameters: [228, 256, 2, 32, 16, 0, 5, 1, 0],
+			},
+			{
+				program: 'copy',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [228, 256, 1000, 64, 1, 64, 0],
+			},
+			{
+				program: 'copy',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [292, 256, 2000, 64, 1, 64, 0],
+			},
+		]
+		expect(
+			fusePasses(rope, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+		).toStrictEqual(['ropeCache'])
+		const gateNorm: PassDispatch[] = [
+			{
+				program: 'normalize',
+				bindings: [state, gain],
+				groups: [1, 1, 1],
+				parameters: [628, 256, 64, 628, 256, 64, 1, 2, 64, 0, 0x3727c5ac],
+			},
+			{
+				program: 'copy',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [300, 512, 500, 256, 1, 128, 0],
+			},
+			{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 900, 128, 1] },
+		]
+		expect(
+			fusePasses(gateNorm, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+		).toStrictEqual(['deltaGateNorm'])
+	})
+
+	it('keeps attend.slots under strict true, promotes it to attend.slotsFast under strict false, and keeps attend.slotsFast', () => {
+		const base = [0, 64, 64, 128, 192, 256, 512, 64, 1, 1, 2, 2, 64, 1]
+		const slots: PassDispatch = {
+			program: 'attend',
+			bindings: [state],
+			groups: [1, 1, 1],
+			parameters: [...base, 0, 1],
+		}
+		const strictSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: true })[0])
+		expect(resolvePassProgram(strictSlots)).toStrictEqual({ program: 'attend', entry: 'slots' })
+		expect(strictSlots.parameters).toStrictEqual([...base, 0, 1])
+		const looseSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: false })[0])
+		expect(resolvePassProgram(looseSlots)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+		expect(looseSlots.parameters).toStrictEqual([...base, 1, 1])
+		const slotsFast: PassDispatch = { ...slots, parameters: [...base, 1, 1] }
+		for (const strict of [true, false]) {
+			const kept = requireValue(fusePasses([slotsFast], { limits: PASS_LIMITS, strict })[0])
+			expect(resolvePassProgram(kept)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+			expect(kept.parameters).toStrictEqual([...base, 1, 1])
+		}
+	})
+
+	it('promotes 14-word and 15-word attend.main and attend.slot passes to fast and slotFast under strict false', () => {
+		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
+		const base = [0, 64, 64, 128, 192, 256, 512, 64, 1, 1, 2, 2, 64, 1]
+		const cases = [
+			{ bindings: [state], parameters: base, entry: 'fast' },
+			{ bindings: [state], parameters: [...base, 0], entry: 'fast' },
+			{ bindings: [state, slotCache], parameters: base, entry: 'slotFast' },
+			{ bindings: [state, slotCache], parameters: [...base, 0], entry: 'slotFast' },
+		]
+		for (const item of cases) {
+			const pass: PassDispatch = {
+				program: 'attend',
+				bindings: item.bindings,
+				groups: [1, 1, 1],
+				parameters: item.parameters,
+			}
+			const strictPass = requireValue(fusePasses([pass], { limits: PASS_LIMITS, strict: true })[0])
+			expect(strictPass.parameters).toStrictEqual(item.parameters)
+			const promoted = requireValue(fusePasses([pass], { limits: PASS_LIMITS, strict: false })[0])
+			expect(promoted.parameters).toStrictEqual([...base, 1])
+			expect(resolvePassProgram(promoted)).toStrictEqual({ program: 'attend', entry: item.entry })
+		}
+	})
+
+	it('passes convolve.slots and recur.slots through unchanged under strict true and strict false', () => {
+		const passes: PassDispatch[] = [
+			{
+				program: 'convolve',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 8224, 4, 1, 6144, 100, 0, 1],
+			},
+			{
+				program: 'recur',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 8, 16, 4096, 1, 16, 16, 128, 8224, 0, 0, 1],
+			},
+		]
+		for (const strict of [true, false]) {
+			for (const pass of passes) {
+				const fused = fusePasses([pass], { limits: PASS_LIMITS, strict })
+				expect(fused).toHaveLength(1)
+				const kept = requireValue(fused[0])
+				expect(kept.parameters).toStrictEqual(pass.parameters)
+				expect(resolvePassProgram(kept)).toStrictEqual({ program: pass.program, entry: 'slots' })
+			}
 		}
 	})
 })

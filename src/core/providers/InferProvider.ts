@@ -29,7 +29,6 @@ import { compileSchemaGrammar } from '../compilers.js'
 import { INFER_MODEL_PREFIX, INFER_PROVIDER_NAME } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
-	buildCompletion,
 	buildImageSequence,
 	checkGeneration,
 	checkImageChatOptions,
@@ -38,10 +37,10 @@ import {
 	checkSamplerOptions,
 	computeCompletionUsage,
 	computeImageGrid,
+	computeStopHoldback,
 	countSequenceRows,
 	decodeImage,
 	encodeImages,
-	joinBytes,
 	resolveProviderSampler,
 	truncateSequence,
 } from '../helpers.js'
@@ -303,25 +302,39 @@ export class InferProvider implements ProviderInterface {
 				},
 				active,
 			)
-			const parts: Uint8Array[] = []
+			const decoder = new TextDecoder()
 			const settled: string[] = []
+			const pending = { count: 0, tail: '' }
 			try {
 				for (;;) {
 					const step = await generation.next()
-					if (step.done !== true) parts.push(tokenizer.bytes(step.value))
+					if (step.done !== true) pending.count += 1
 					const reason = step.done === true ? step.value.reason : undefined
-					const result = buildCompletion(joinBytes(parts), this.#stop, reason)
-					const piece = result.text.slice(settled.join('').length)
-					settled.push(piece)
-					const found = InferProvider.#read(parser, splitter, piece, result.reason !== undefined)
+					const decoded =
+						step.done !== true
+							? decoder.decode(tokenizer.bytes(step.value), { stream: true })
+							: decoder.decode()
+					const combined = `${pending.tail}${decoded}`
+					const match = InferProvider.#matchStop(combined, this.#stop)
+					const settledReason = match !== undefined ? 'stop' : reason
+					const settleCount =
+						match !== undefined
+							? match[0]
+							: settledReason !== undefined
+								? combined.length
+								: combined.length - computeStopHoldback(combined, this.#stop)
+					const piece = combined.slice(0, settleCount)
+					pending.tail = settledReason !== undefined ? '' : combined.slice(settleCount)
+					if (piece.length > 0) settled.push(piece)
+					const found = InferProvider.#read(parser, splitter, piece, settledReason !== undefined)
 					yield* found
-					if (result.reason !== undefined) {
+					if (settledReason !== undefined) {
 						return InferProvider.#assemble(
 							parser,
 							splitter,
 							settled.join(''),
-							computeCompletionUsage(rows, parts.length, reason),
-							result.reason === 'limit' || result.reason === 'context' ? true : undefined,
+							computeCompletionUsage(rows, pending.count, reason),
+							settledReason === 'limit' || settledReason === 'context' ? true : undefined,
 						)
 					}
 				}
@@ -332,7 +345,7 @@ export class InferProvider implements ProviderInterface {
 						parser,
 						splitter,
 						settled.join(''),
-						computeCompletionUsage(rows, parts.length),
+						computeCompletionUsage(rows, pending.count),
 						undefined,
 					),
 					isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
@@ -406,6 +419,18 @@ export class InferProvider implements ProviderInterface {
 			...(begin === undefined ? {} : { bosToken: backbone.tokenizer.decode([begin]) }),
 			...(end === undefined ? {} : { eosToken: backbone.tokenizer.decode([end]) }),
 		})
+	}
+
+	// Returns the `[start, length]` pair of the earliest-completing stop string in `text`.
+	static #matchStop(text: string, stops: readonly string[]): readonly [number, number] | undefined {
+		const candidates: Array<readonly [number, number]> = stops.map((stop) => [
+			text.indexOf(stop),
+			stop.length,
+		])
+		return candidates
+			.filter(([start]) => start >= 0)
+			.toSorted(([one, size], [two, length]) => one + size - (two + length) || one - two)
+			.at(0)
 	}
 
 	// Passes one settled piece through the format parser or think splitter, ending it on the last piece.

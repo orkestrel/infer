@@ -61,6 +61,7 @@ import {
 	renderMultiplyExport,
 	renderMultiplyTransposeExport,
 	rotateRows,
+	scatterExpertRows,
 	writeUnitRows,
 } from '../helpers.js'
 
@@ -424,6 +425,54 @@ export class Kernel {
 			return
 		}
 		forwardExperts(context.memory, context.strict, descriptor, start, end)
+	}
+
+	/**
+	 * Scatters and accumulates routed mixture-of-experts outputs into the destination tensor over
+	 * tokens `[start, end)`.
+	 *
+	 * @param command - The expert pass carrying `weights` and `target` offsets
+	 * @param start - First token index
+	 * @param end - One past the last token index
+	 */
+	scatterExperts(command: ExpertCommand, start: number, end: number): void {
+		const context = this.#context
+		checkVisionCommand(context, 'experts')
+		if (command.weights === undefined || command.target === undefined) {
+			throw new InferError('An expert scatter command requires weights and target offsets.', {
+				code: 'ARGUMENT',
+				context: { weights: command.weights, target: command.target },
+			})
+		}
+		buildExpertArguments(context, command)
+		checkShare(start, end, command.count)
+		const layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
+		const outputBytes = 4 * (layout.activations + command.output)
+		const weightsBytes = 4 * (layout.activations + command.weights)
+		const targetBytes = 4 * (layout.activations + command.target)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'scatterExperts')(
+				outputBytes,
+				weightsBytes,
+				targetBytes,
+				command.dimension,
+				command.active,
+				start,
+				end,
+			)
+			return
+		}
+		scatterExpertRows(
+			context.memory,
+			context.strict,
+			outputBytes,
+			weightsBytes,
+			targetBytes,
+			command.dimension,
+			command.active,
+			start,
+			end,
+		)
 	}
 
 	// Quantizes `count` input rows of `columns` floats from `inputBytes` to `outputBytes`.

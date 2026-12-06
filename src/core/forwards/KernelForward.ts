@@ -43,6 +43,7 @@ import type {
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	ACTIVATION_FORMATS,
+	FRAME_SLICE_MS,
 	ARCHITECTURE_FAMILIES,
 	GGUF_BLOCKS,
 	MEMORY_ALIGNMENT,
@@ -175,6 +176,7 @@ export class KernelForward implements BatchForwardInterface {
 	readonly #copies: DeltaState | undefined
 	#adapter: AdapterInterface | undefined
 	#patch: SectionInterface | undefined
+	#slice = 0
 	#destroyed = false
 
 	/**
@@ -915,9 +917,13 @@ export class KernelForward implements BatchForwardInterface {
 		)
 		const positions = computeRotarySlice(sequence, from, to)
 		const stagedLog: Array<readonly number[] | undefined> = []
+		this.#slice = performance.now()
 		for (const [layer, block] of this.#weights.blocks.slice(0, depth).entries()) {
 			if (layer > 0) {
-				await yieldTurn()
+				if (layer === 1 || performance.now() - this.#slice >= FRAME_SLICE_MS) {
+					await yieldTurn()
+					this.#slice = performance.now()
+				}
 				check()
 			}
 			const mixer = this.#mixers.get(block.mixer)
@@ -1176,6 +1182,12 @@ export class KernelForward implements BatchForwardInterface {
 				totalWork,
 			)
 			routeView.set(route.indices)
+			const useExecutorScatter = this.#executor.experts !== undefined
+			if (useExecutorScatter) {
+				new Float32Array(memory.buffer, 4 * (activations + expertScratch.weights), totalWork).set(
+					route.weights,
+				)
+			}
 			const command = {
 				gate: expertsLayout.gate,
 				up: expertsLayout.up,
@@ -1184,6 +1196,7 @@ export class KernelForward implements BatchForwardInterface {
 				routes: expertScratch.routes,
 				scratch: expertScratch.scratch,
 				output: expertScratch.output,
+				...(useExecutorScatter ? { weights: expertScratch.weights, target: normed } : {}),
 				dimension,
 				width,
 				active: moe.active,
@@ -1395,18 +1408,20 @@ export class KernelForward implements BatchForwardInterface {
 			}
 		}
 
-		// Deterministic weighted scatter-sum in slot order `0..active-1` into `normed`.
-		for (let token = 0; token < count; token += 1) {
-			const targetBase = activations + normed + token * dimension
-			const slotBase = token * moe.active
-			for (let lane = 0; lane < dimension; lane += 1) {
-				let sum = 0
-				for (let slot = 0; slot < moe.active; slot += 1) {
-					const weight = route.weights[slotBase + slot] ?? 0
-					const value = view[outputBase + (slotBase + slot) * dimension + lane] ?? 0
-					sum = strict ? sum + weight * value : Math.fround(sum + Math.fround(weight * value))
+		if (hasExpertOverrides || this.#executor.experts === undefined) {
+			// Deterministic weighted scatter-sum in slot order `0..active-1` into `normed`.
+			for (let token = 0; token < count; token += 1) {
+				const targetBase = activations + normed + token * dimension
+				const slotBase = token * moe.active
+				for (let lane = 0; lane < dimension; lane += 1) {
+					let sum = 0
+					for (let slot = 0; slot < moe.active; slot += 1) {
+						const weight = route.weights[slotBase + slot] ?? 0
+						const value = view[outputBase + (slotBase + slot) * dimension + lane] ?? 0
+						sum = strict ? sum + weight * value : Math.fround(sum + Math.fround(weight * value))
+					}
+					view[targetBase + lane] = Math.fround(sum)
 				}
-				view[targetBase + lane] = Math.fround(sum)
 			}
 		}
 		this.#add(count)

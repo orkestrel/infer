@@ -4,18 +4,27 @@ import {
 	createWGSLSession,
 	WGSL_USAGE,
 } from '@orkestrel/wgsl'
-import type { BatchPage, CacheFormat, DeltaState, ImageEmbedding } from '@src/core'
+import type {
+	BatchPage,
+	BatchSpan,
+	CacheFormat,
+	DeltaState,
+	ImageEmbedding,
+	RotaryPosition,
+} from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	ADAPTER_TARGET_SPECS,
 	Adapter,
 	Backbone,
 	BatchScheduler,
+	buildGGUF,
 	buildPassBuffers,
 	buildPassValues,
 	buildSelectPasses,
 	checkSignal,
 	computeDeltaStateSizes,
+	computeElements,
 	computeMixers,
 	computeTopK,
 	createGraphicsForward,
@@ -26,6 +35,7 @@ import {
 	FORWARD_PROGRAMS,
 	GraphicsForward,
 	isInferError,
+	joinBytes,
 	KernelForward,
 	planPasses,
 	readDeviceLimits,
@@ -36,6 +46,8 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildHybridMetadata,
+	buildHybridTensors,
 	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -45,11 +57,13 @@ import {
 	createBackboneOptions,
 	createRecordingExpertPager,
 	createScriptedDrafter,
+	drawHybridValues,
 	matchesBits,
 	PASS_BLOCK_TOKENS,
 	QUANT_MOE_ARCHITECTURE,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_DRAWS,
 	TINY_HYBRID_LIMIT,
 	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
@@ -70,6 +84,83 @@ const SHIFTED = [...PASS_BLOCK_TOKENS.slice(1), ...PASS_BLOCK_TOKENS.slice(0, 1)
 // Twelve rows, the tiny Llama base's limit: one pass of them takes the multiply's `tile` entry, and
 // passes of 4 or of 5, 5, and 2 rows take its `decode` entry.
 const ROWS = [...PASS_BLOCK_TOKENS, ...PASS_BLOCK_TOKENS.slice(0, 5)]
+
+// The seed of the wide hybrid base's draws, advanced by a linear congruential step per draw.
+const WIDE_SEED = Uint32Array.of(13)
+
+// The tensor records of a `qwen35` base whose delta blocks hold 1 key head and 2 value heads of 128
+// lanes: the head width `recur.slots` and the hybrid batch plan need, over a width of 256 that
+// holds the 256 inner lanes.
+const WIDE_RECORDS = buildHybridTensors(
+	4,
+	{ 'output_norm.weight': [32], 'token_embd.weight': [32, 264] },
+	{
+		'attn_norm.weight': [32],
+		'attn_qkv.weight': [32, 512],
+		'attn_gate.weight': [32, 256],
+		'ssm_beta.weight': [32, 2],
+		'ssm_alpha.weight': [32, 2],
+		'ssm_dt.bias': [2],
+		ssm_a: [2],
+		'ssm_conv1d.weight': [4, 512],
+		'ssm_norm.weight': [128],
+		'ssm_out.weight': [256, 32],
+		'post_attention_norm.weight': [32],
+		'ffn_gate.weight': [32, 256],
+		'ffn_up.weight': [32, 256],
+		'ffn_down.weight': [256, 32],
+	},
+	{
+		'attn_norm.weight': [32],
+		'attn_q.weight': [32, 128],
+		'attn_k.weight': [32, 32],
+		'attn_v.weight': [32, 32],
+		'attn_q_norm.weight': [16],
+		'attn_k_norm.weight': [16],
+		'attn_output.weight': [64, 32],
+		'post_attention_norm.weight': [32],
+		'ffn_gate.weight': [32, 256],
+		'ffn_up.weight': [32, 256],
+		'ffn_down.weight': [256, 32],
+	},
+	'F32',
+)
+
+// The F32 base of three delta blocks and one attention block over those records.
+const WIDE_HYBRID_BASE = buildGGUF(
+	buildHybridMetadata([
+		['qwen35.feed_forward_length', { encoding: 'uint32', value: 256 }],
+		['qwen35.attention.head_count', { encoding: 'uint32', value: 4 }],
+		['qwen35.attention.head_count_kv', { encoding: 'uint32', value: 2 }],
+		['qwen35.attention.key_length', { encoding: 'uint32', value: 16 }],
+		['qwen35.attention.value_length', { encoding: 'uint32', value: 16 }],
+		['qwen35.ssm.group_count', { encoding: 'uint32', value: 1 }],
+		['qwen35.ssm.time_step_rank', { encoding: 'uint32', value: 2 }],
+		['qwen35.ssm.state_size', { encoding: 'uint32', value: 128 }],
+		['qwen35.ssm.inner_size', { encoding: 'uint32', value: 256 }],
+		['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+	]),
+	WIDE_RECORDS,
+	joinBytes(
+		WIDE_RECORDS.map((record, index) => {
+			const suffix = record.name.replace(/^blk\.\d+\./u, '')
+			const draw = requireValue(TINY_HYBRID_DRAWS[suffix], `a draw for ${suffix}`)
+			const drawn = drawHybridValues(
+				() => {
+					const next = (Math.imul(WIDE_SEED[0] ?? 13, 1_664_525) + 1_013_904_223) >>> 0
+					WIDE_SEED[0] = next
+					return (next + 0.5) / 4_294_967_296
+				},
+				computeElements(record.dimensions),
+				draw,
+			)
+			const bytes = new Uint8Array(drawn.buffer)
+			const following = WIDE_RECORDS[index + 1]
+			const end = following === undefined ? bytes.length : following.offset - record.offset
+			return joinBytes([bytes, new Uint8Array(end - bytes.length)])
+		}),
+	),
+)
 
 describe('GraphicsForward', { timeout: 120_000 }, () => {
 	it.for(FORWARD_CASES)(
@@ -2245,6 +2336,441 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			const expectedIds = computeTopK(rowLogits, 64)
 			const actualSel = requireValue(gpuRound.selections?.[r])
 			expect(Array.from(actualSel.ids)).toStrictEqual(Array.from(expectedIds))
+		}
+	})
+
+	// Eight streams of different prompt lengths decode four steps, so each step reads a longer cache
+	// and the cached batch plan patches a larger attention past. Batches of 1 and 3 rows share the
+	// `decode` multiply entry, and batches of 4 and 8 rows share the `tile32` entry, so each pair holds
+	// the same bits; across the two entries only the winner and a bound of 1e-4 hold.
+	it.for([
+		['an attention base reading full logits', buildTinyBase(), {}, 264, undefined, undefined],
+		[
+			'an attention base reading device top-1 selections',
+			buildTinyBase(),
+			{ selection: 1 },
+			0,
+			1,
+			undefined,
+		],
+		['a 128-lane delta hybrid base reading full logits', WIDE_HYBRID_BASE, {}, 264, undefined, 128],
+		[
+			'a 128-lane delta hybrid base reading device top-1 selections',
+			WIDE_HYBRID_BASE,
+			{ selection: 1 },
+			0,
+			1,
+			128,
+		],
+	] as const)(
+		'matches the bits of batches of 3 and 8 slots against 1 and 4 slots, and the winners of 8 slots against 1 slot, over four decode steps of %s',
+		async ([, base, pick, length, count, head]) => {
+			const prompts = [
+				[1],
+				[2, 3],
+				[4, 5, 6],
+				[7, 8],
+				[9, 10, 11, 12],
+				[13],
+				[14, 15, 16],
+				[17, 18],
+			]
+			const plans = [
+				[[0], [1], [2], [3], [4], [5], [6], [7]],
+				[[0, 1, 2]],
+				[
+					[0, 1, 2, 3],
+					[4, 5, 6, 7],
+				],
+				[[0, 1, 2, 3, 4, 5, 6, 7]],
+			]
+			const rigs = await Promise.all(
+				plans.map(async (groups) => {
+					const options = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+					await options.executor.destroy()
+					const forward = await createGraphicsForward(options)
+					onTestFinished(() => forward.destroy())
+					const { architecture } = options.context
+					const mixers = computeMixers(architecture)
+					const attnCount = mixers.filter((mixer) => mixer === 'attention').length
+					const deltaCount = mixers.filter((mixer) => mixer === 'delta').length
+					const [winSize, matSize] = computeDeltaStateSizes(architecture)
+					const stride = architecture.groups * architecture.head * 4
+					const lanes = prompts
+						.map((prompt, id) => {
+							const page: BatchPage = {
+								id,
+								format: 'F32',
+								block: TINY_HYBRID_LIMIT,
+								stride,
+								buffer: new ArrayBuffer(Math.max(1, attnCount) * 2 * TINY_HYBRID_LIMIT * stride),
+							}
+							const delta: DeltaState = {
+								past: 0,
+								windows: Array.from({ length: deltaCount }, () => new Float32Array(winSize)),
+								matrices: Array.from({ length: deltaCount }, () => new Float32Array(matSize)),
+							}
+							return { id, prompt, page, delta }
+						})
+						.filter((lane) => groups.flat().includes(lane.id))
+					return { forward, groups, lanes, head: architecture.delta?.head }
+				}),
+			)
+			expect(rigs.map((rig) => rig.head)).toStrictEqual([head, head, head, head])
+			await Promise.all(
+				rigs.flatMap(({ forward, lanes }) =>
+					lanes.map((lane) =>
+						forward.batch({
+							spans: [
+								{
+									entries: lane.prompt,
+									past: 0,
+									positions: lane.prompt.map((_, at): RotaryPosition => [at, at, at]),
+									pages: [lane.page],
+									delta: lane.delta,
+									readout: false,
+									writeback: false,
+								},
+							],
+							check: () => undefined,
+						}),
+					),
+				),
+			)
+			for (const step of [0, 1, 2, 3]) {
+				const rows = await Promise.all(
+					rigs.map(async ({ forward, groups, lanes }) => {
+						const batches = await Promise.all(
+							groups.map((group) =>
+								forward.batch({
+									spans: lanes
+										.filter((lane) => group.includes(lane.id))
+										.map((lane): BatchSpan => {
+											const past = lane.prompt.length + step
+											return {
+												entries: [30 + 8 * step + lane.id],
+												past,
+												positions: [[past, past, past]],
+												pages: [lane.page],
+												delta: lane.delta,
+												readout: true,
+												writeback: false,
+												...pick,
+											}
+										}),
+									check: () => undefined,
+								}),
+							),
+						)
+						return batches.flatMap((batch) =>
+							batch.logits.map((logits, at) => ({ logits, selection: batch.selections?.[at] })),
+						)
+					}),
+				)
+				const one = requireValue(rows[0], 'the rows of 1 slot')
+				const three = requireValue(rows[1], 'the rows of 3 slots')
+				const four = requireValue(rows[2], 'the rows of 4 slots')
+				const eight = requireValue(rows[3], 'the rows of 8 slots')
+				for (const read of [one, eight]) {
+					expect(read.map((row) => row.logits.length)).toStrictEqual(
+						Array.from({ length: 8 }, () => length),
+					)
+					expect(read.map((row) => row.selection?.ids.length)).toStrictEqual(
+						Array.from({ length: 8 }, () => count),
+					)
+					expect(read.every((row) => row.logits.every(Number.isFinite))).toBe(true)
+				}
+				expect(
+					three.map((row) => row.selection),
+					`step ${step}`,
+				).toStrictEqual(one.slice(0, 3).map((row) => row.selection))
+				expect(
+					three.map((row, at) => matchesBits(row.logits, requireValue(one[at]).logits)),
+					`step ${step}`,
+				).toStrictEqual([true, true, true])
+				expect(
+					eight.map((row) => row.selection),
+					`step ${step}`,
+				).toStrictEqual(four.map((row) => row.selection))
+				expect(
+					eight.map((row, at) => matchesBits(row.logits, requireValue(four[at]).logits)),
+					`step ${step}`,
+				).toStrictEqual(Array.from({ length: 8 }, () => true))
+				expect(
+					eight.map((row) => [row.selection?.ids[0], row.logits.indexOf(Math.max(...row.logits))]),
+					`step ${step}`,
+				).toStrictEqual(
+					one.map((row) => [row.selection?.ids[0], row.logits.indexOf(Math.max(...row.logits))]),
+				)
+				expect(
+					Math.max(
+						...eight.map(
+							(row, at) => compareVectors(requireValue(one[at]).logits, row.logits).maxDiff,
+						),
+					),
+					`step ${step}`,
+				).toBeLessThan(1e-4)
+				expect(
+					Math.max(
+						...eight.map((row, at) =>
+							Math.abs((row.selection?.logits[0] ?? 0) - (one[at]?.selection?.logits[0] ?? 0)),
+						),
+					),
+					`step ${step}`,
+				).toBeLessThan(1e-4)
+			}
+		},
+	)
+
+	// Stream 0 prefills 3 rows and stream 2 prefills 2 rows, so the mixed batch reads a 2-row prefill
+	// span and a 1-row decode span in 3 rows, and the next reads a cold row, a warm row, and a 2-row
+	// continuation in 4 rows. Three rows share the sequential `decode` multiply entry, so strict
+	// bits match; four rows take the `tile32` entry, so only the winner and a bound of 1e-4 hold.
+	it.for([true, false])(
+		'matches sequential single-span batches for mixed prefill and decode rows of a 128-lane delta hybrid base when strict is %s',
+		async (strict) => {
+			const steps = [
+				{ same: true, spans: [{ stream: 0, tokens: [11, 12, 13], past: 0 }] },
+				{
+					same: true,
+					spans: [
+						{ stream: 2, tokens: [14, 15], past: 0 },
+						{ stream: 0, tokens: [16], past: 3 },
+					],
+				},
+				{
+					same: false,
+					spans: [
+						{ stream: 3, tokens: [17], past: 0 },
+						{ stream: 0, tokens: [18], past: 4 },
+						{ stream: 2, tokens: [19, 20], past: 2 },
+					],
+				},
+			]
+			const rigs = await Promise.all(
+				[0, 1].map(async () => {
+					const options = await createBackboneOptions(WIDE_HYBRID_BASE, TINY_HYBRID_LIMIT)
+					await options.executor.destroy()
+					const forward = await createGraphicsForward({
+						...options,
+						context: { ...options.context, strict },
+					})
+					onTestFinished(() => forward.destroy())
+					const { architecture } = options.context
+					const mixers = computeMixers(architecture)
+					const attnCount = mixers.filter((mixer) => mixer === 'attention').length
+					const deltaCount = mixers.filter((mixer) => mixer === 'delta').length
+					const [winSize, matSize] = computeDeltaStateSizes(architecture)
+					const stride = architecture.groups * architecture.head * 4
+					const lanes = Array.from({ length: 4 }, (_, id) => {
+						const page: BatchPage = {
+							id,
+							format: 'F32',
+							block: TINY_HYBRID_LIMIT,
+							stride,
+							buffer: new ArrayBuffer(Math.max(1, attnCount) * 2 * TINY_HYBRID_LIMIT * stride),
+						}
+						const delta: DeltaState = {
+							past: 0,
+							windows: Array.from({ length: deltaCount }, () => new Float32Array(winSize)),
+							matrices: Array.from({ length: deltaCount }, () => new Float32Array(matSize)),
+						}
+						return { page, delta }
+					})
+					const plan = steps.map((step) =>
+						step.spans.map((entry): BatchSpan => {
+							const lane = requireValue(lanes[entry.stream], 'a lane')
+							return {
+								entries: entry.tokens,
+								past: entry.past,
+								positions: entry.tokens.map((_, at): RotaryPosition => [
+									entry.past + at,
+									entry.past + at,
+									entry.past + at,
+								]),
+								pages: [lane.page],
+								delta: lane.delta,
+								readout: true,
+								writeback: false,
+							}
+						}),
+					)
+					return { forward, plan, head: architecture.delta?.head }
+				}),
+			)
+			const mixed = requireValue(rigs[0], 'the mixed rig')
+			const sequential = requireValue(rigs[1], 'the sequential rig')
+			expect([mixed.head, sequential.head]).toStrictEqual([128, 128])
+			const sampler = new Sampler({ temperature: 0 })
+			for (const [at, step] of steps.entries()) {
+				const joined = await mixed.forward.batch({
+					spans: requireValue(mixed.plan[at], 'the mixed spans'),
+					check: () => undefined,
+				})
+				const singles = await Promise.all(
+					requireValue(sequential.plan[at], 'the sequential spans').map((span) =>
+						sequential.forward.batch({ spans: [span], check: () => undefined }),
+					),
+				)
+				expect(joined.logits.length, `step ${at}`).toBe(step.spans.length)
+				for (const [row, logits] of joined.logits.entries()) {
+					const expected = requireValue(singles[row]?.logits[0], 'the sequential logits')
+					expect(logits.length).toBe(264)
+					expect(matchesBits(logits, expected) || !(strict && step.same)).toBe(true)
+					expect(sampler.sample(logits)).toBe(sampler.sample(expected))
+					expect(compareVectors(expected, logits).maxDiff).toBeLessThan(1e-4)
+				}
+			}
+		},
+	)
+
+	// The grown forward starts with room for 2 slots, grows to 6 in one batch, and shrinks back to 2
+	// streams. The reference forward starts with room for 6 slots, so any difference between them is
+	// the growth copy, the descriptor table's move, or a stale batch plan. A forward that runs each
+	// stream alone shares the bits of the 2-stream steps and the winners of the rest.
+	it('matches a forward with room for 6 slots and a forward of single streams when the batch grows from 2 to 6 streams and shrinks to 2', async () => {
+		const steps = [
+			{ exact: true, spans: [{ stream: 0, tokens: [1, 2, 3], past: 0 }] },
+			{ exact: true, spans: [{ stream: 1, tokens: [4, 5], past: 0 }] },
+			{
+				exact: true,
+				spans: [
+					{ stream: 0, tokens: [6], past: 3 },
+					{ stream: 1, tokens: [7], past: 2 },
+				],
+			},
+			{
+				exact: true,
+				spans: [
+					{ stream: 0, tokens: [8], past: 4 },
+					{ stream: 1, tokens: [9], past: 3 },
+				],
+			},
+			{
+				exact: false,
+				spans: [
+					{ stream: 0, tokens: [10], past: 5 },
+					{ stream: 1, tokens: [11], past: 4 },
+					{ stream: 2, tokens: [12], past: 0 },
+					{ stream: 3, tokens: [13], past: 0 },
+					{ stream: 4, tokens: [14], past: 0 },
+					{ stream: 5, tokens: [15], past: 0 },
+				],
+			},
+			{
+				exact: false,
+				spans: [
+					{ stream: 0, tokens: [16], past: 6 },
+					{ stream: 1, tokens: [17], past: 5 },
+					{ stream: 2, tokens: [18], past: 1 },
+					{ stream: 3, tokens: [19], past: 1 },
+					{ stream: 4, tokens: [20], past: 1 },
+					{ stream: 5, tokens: [21], past: 1 },
+				],
+			},
+			{
+				exact: false,
+				spans: [
+					{ stream: 0, tokens: [22], past: 7 },
+					{ stream: 1, tokens: [23], past: 6 },
+				],
+			},
+			{
+				exact: false,
+				spans: [
+					{ stream: 0, tokens: [24], past: 8 },
+					{ stream: 1, tokens: [25], past: 7 },
+				],
+			},
+		]
+		const rigs = await Promise.all(
+			[0, 1, 2].map(async () => {
+				const options = await createBackboneOptions(WIDE_HYBRID_BASE, TINY_HYBRID_LIMIT)
+				await options.executor.destroy()
+				const forward = await createGraphicsForward(options)
+				onTestFinished(() => forward.destroy())
+				const { architecture } = options.context
+				const mixers = computeMixers(architecture)
+				const attnCount = mixers.filter((mixer) => mixer === 'attention').length
+				const deltaCount = mixers.filter((mixer) => mixer === 'delta').length
+				const [winSize, matSize] = computeDeltaStateSizes(architecture)
+				const stride = architecture.groups * architecture.head * 4
+				const lanes = Array.from({ length: 12 }, (_, id) => {
+					const page: BatchPage = {
+						id,
+						format: 'F32',
+						block: TINY_HYBRID_LIMIT,
+						stride,
+						buffer: new ArrayBuffer(Math.max(1, attnCount) * 2 * TINY_HYBRID_LIMIT * stride),
+					}
+					const delta: DeltaState = {
+						past: 0,
+						windows: Array.from({ length: deltaCount }, () => new Float32Array(winSize)),
+						matrices: Array.from({ length: deltaCount }, () => new Float32Array(matSize)),
+					}
+					return { page, delta }
+				})
+				const plan = steps.map((step) =>
+					step.spans.map((entry): BatchSpan => {
+						const lane = requireValue(lanes[entry.stream], 'a lane')
+						return {
+							entries: entry.tokens,
+							past: entry.past,
+							positions: entry.tokens.map((_, at): RotaryPosition => [
+								entry.past + at,
+								entry.past + at,
+								entry.past + at,
+							]),
+							pages: [lane.page],
+							delta: lane.delta,
+							readout: true,
+							writeback: false,
+						}
+					}),
+				)
+				const warm = lanes.slice(6).map((lane): BatchSpan => ({
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [lane.page],
+					delta: lane.delta,
+					readout: false,
+				}))
+				return { forward, plan, warm, head: architecture.delta?.head }
+			}),
+		)
+		const grown = requireValue(rigs[0], 'the grown rig')
+		const reference = requireValue(rigs[1], 'the reference rig')
+		const sequential = requireValue(rigs[2], 'the sequential rig')
+		expect([grown.head, reference.head, sequential.head]).toStrictEqual([128, 128, 128])
+		// Six cold rows with writeback leave six clean slots, so streams 0 and 1 reuse two of them and
+		// streams 2 to 5 reuse the other four with no growth.
+		await reference.forward.batch({ spans: reference.warm, check: () => undefined })
+		const sampler = new Sampler({ temperature: 0 })
+		for (const [at, step] of steps.entries()) {
+			const joined = await grown.forward.batch({
+				spans: requireValue(grown.plan[at], 'the grown spans'),
+				check: () => undefined,
+			})
+			const prepared = await reference.forward.batch({
+				spans: requireValue(reference.plan[at], 'the reference spans'),
+				check: () => undefined,
+			})
+			const singles = await Promise.all(
+				requireValue(sequential.plan[at], 'the sequential spans').map((span) =>
+					sequential.forward.batch({ spans: [span], check: () => undefined }),
+				),
+			)
+			expect(joined.logits.length, `step ${at}`).toBe(step.spans.length)
+			for (const [row, logits] of joined.logits.entries()) {
+				const roomy = requireValue(prepared.logits[row], 'the reference logits')
+				const alone = requireValue(singles[row]?.logits[0], 'the sequential logits')
+				expect(logits.length).toBe(264)
+				expect(matchesBits(logits, roomy)).toBe(true)
+				expect(matchesBits(logits, alone) || !step.exact).toBe(true)
+				expect(sampler.sample(logits)).toBe(sampler.sample(alone))
+				expect(compareVectors(alone, logits).maxDiff).toBeLessThan(1e-4)
+			}
 		}
 	})
 })

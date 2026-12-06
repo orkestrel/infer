@@ -1,4 +1,11 @@
-import type { AdapterTarget, BatchPage, CacheFormat, DeltaState, InferMetricName } from '@src/core'
+import type {
+	AdapterTarget,
+	BatchPage,
+	CacheFormat,
+	DeltaState,
+	GenerationOptions,
+	InferMetricName,
+} from '@src/core'
 import {
 	captureError,
 	createHostileValues,
@@ -783,6 +790,216 @@ describe('BatchScheduler', () => {
 			...Array.from(onceWindow, (v, idx) => Math.abs(v - (repeatedWindow[idx] ?? 0))),
 		)
 		expect(repeatErr).toBeGreaterThan(onceErr)
+	})
+
+	it.for(BASES)(
+		'terminates at exact promptRows plus generated context and limit boundaries across chunked prefill and steady decode on %s',
+		{ timeout: 30_000 },
+		async ([, base, limit]) => {
+			const fx = await createBatchSchedulerFixture(base, {
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache: 'F32',
+				prefixes: 4,
+			})
+			onTestFinished(() => fx.destroy())
+			const cases: ReadonlyArray<{
+				readonly prompt: readonly number[]
+				readonly options: GenerationOptions
+			}> = [
+				{ prompt: Array.from({ length: limit - 1 }, (_, index) => 1 + (index % 40)), options: {} },
+				{ prompt: Array.from({ length: limit - 6 }, (_, index) => 2 + (index % 40)), options: {} },
+				{ prompt: [1, 2, 3], options: {} },
+				{ prompt: [4, 5, 6, 7, 8], options: { limit: 3 } },
+				{ prompt: [9, 10], options: { limit: 1 } },
+			]
+			const batched = await Promise.all(
+				cases.map((entry) => collectGeneration(fx.scheduler.generate(entry.prompt, entry.options))),
+			)
+			for (let index = 0; index < cases.length; index += 1) {
+				const entry = requireValue(cases[index], 'case')
+				const expected = await collectGeneration(fx.reference.generate(entry.prompt, entry.options))
+				const [tokens] = requireValue(batched[index], 'batched generation')
+				expect(batched[index], `case ${index}`).toStrictEqual(expected)
+				expect(entry.prompt.length + tokens.length, `rows ${index}`).toBeLessThanOrEqual(limit)
+			}
+			expect(fx.scheduler.stats().active).toBe(0)
+		},
+	)
+
+	it('deduplicates concurrent identical hybrid prompts and recycles evicted snapshot buffers without aliasing corruption', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 2,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 2,
+		})
+		const solo = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 1,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 2,
+		})
+		onTestFinished(async () => {
+			await fx.destroy()
+			await solo.destroy()
+		})
+		const shared = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+		const pair = await Promise.all([fx.scheduler.predict(shared), fx.scheduler.predict(shared)])
+		await solo.scheduler.predict(shared)
+		const sharedExpected = await fx.reference.predict(shared)
+		expect(matchesBits(requireValue(pair[0], 'first logits'), sharedExpected)).toBe(true)
+		expect(matchesBits(requireValue(pair[1], 'second logits'), sharedExpected)).toBe(true)
+		expect(fx.scheduler.stats().prefixes).toBe(solo.scheduler.stats().prefixes)
+
+		const evictions = createRecorder<[count: number]>()
+		fx.scheduler.emitter.on('evict', evictions.handler)
+		const wave = Array.from({ length: 6 }, (_round, round) =>
+			Array.from({ length: 9 }, (_token, index) => 1 + ((round * 7 + index * 3) % 40)),
+		)
+		const hitsBefore = fx.scheduler.stats().hits
+		for (const prompt of wave) {
+			const got = await fx.scheduler.predict(prompt)
+			expect(matchesBits(got, await fx.reference.predict(prompt))).toBe(true)
+		}
+		expect(evictions.count).toBeGreaterThan(0)
+		expect(fx.scheduler.stats().hits).toBe(hitsBefore)
+		for (const prompt of wave.toReversed()) {
+			const got = await fx.scheduler.predict(prompt)
+			expect(matchesBits(got, await fx.reference.predict(prompt))).toBe(true)
+		}
+		expect(fx.scheduler.stats().hits).toBeGreaterThan(hitsBefore)
+		expect(fx.scheduler.stats().active).toBe(0)
+	})
+
+	it('reuses a dirty hybrid delta slot across cold-miss rounds with prefix caching disabled', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 1,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 0,
+		})
+		onTestFinished(() => fx.destroy())
+		const prompts = [
+			[1, 2, 3, 4, 5, 6],
+			[7, 8, 9, 10, 11],
+			[12, 13, 14, 15, 16, 17, 18],
+			[1, 2, 3, 4, 5, 6],
+		]
+		const opening = requireValue(prompts[0], 'opening prompt')
+		const first = await collectGeneration(fx.scheduler.generate(opening, { limit: 3 }))
+		for (const prompt of prompts) {
+			const got = await collectGeneration(fx.scheduler.generate(prompt, { limit: 3 }))
+			const expected = await collectGeneration(fx.reference.generate(prompt, { limit: 3 }))
+			expect(got).toStrictEqual(expected)
+		}
+		const last = await collectGeneration(fx.scheduler.generate(opening, { limit: 3 }))
+		expect(last).toStrictEqual(first)
+		const stats = fx.scheduler.stats()
+		expect(stats.hits).toBe(0)
+		expect(stats.prefixes).toBe(0)
+		expect(stats.active).toBe(0)
+	})
+
+	it('counts pooled F32 snapshot slabs in stats bytes until adapt and destroy clear them', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 2,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 2,
+		})
+		onTestFinished(() => fx.destroy())
+		const baseStats = fx.scheduler.stats()
+		const baseBytes = baseStats.bytes
+		const slotBytes = baseBytes / 2
+		const pageBytes = computeCachePageBytes(fx.options.context.architecture, 4, 'F32')
+		expect(baseStats.pages).toBe(0)
+		expect(baseStats.prefixes).toBe(0)
+
+		await fx.scheduler.predict([1, 2, 3, 4])
+		await fx.scheduler.predict([5, 6, 7, 8])
+		expect(fx.scheduler.stats().bytes).toBe(baseBytes + 2 * pageBytes + 2 * slotBytes)
+
+		await fx.scheduler.predict([9, 10, 11, 12])
+		expect(fx.scheduler.stats().bytes).toBe(baseBytes + 2 * pageBytes + 3 * slotBytes)
+
+		await fx.scheduler.predict([13, 14, 15, 16])
+		expect(fx.scheduler.stats().bytes).toBe(baseBytes + 2 * pageBytes + 3 * slotBytes)
+
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(fx.options.context.architecture, [[0, 'attn_qkv']], {
+					base: fx.options.digest,
+					seed: 29,
+				}),
+			),
+		)
+		await fx.scheduler.adapt(adapter)
+		const adapted = fx.scheduler.stats()
+		expect(adapted.prefixes).toBe(0)
+		expect(adapted.pages).toBe(0)
+		expect(adapted.bytes).toBe(baseBytes)
+
+		await fx.scheduler.predict([1, 2, 3, 4])
+		await fx.scheduler.predict([5, 6, 7, 8])
+		await fx.scheduler.predict([9, 10, 11, 12])
+		const refilled = fx.scheduler.stats()
+		expect(refilled.bytes).toBeGreaterThan(baseBytes + refilled.pages * pageBytes + 2 * slotBytes)
+
+		await fx.scheduler.destroy()
+		const destroyed = fx.scheduler.stats()
+		expect(destroyed.bytes).toBe(0)
+		expect(destroyed.pages).toBe(0)
+		expect(destroyed.prefixes).toBe(0)
+	})
+
+	it('preserves the prefix hash watermark across multi-chunk hybrid prefill with interleaved eviction', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, {
+			limit: TINY_HYBRID_LIMIT,
+			slots: 2,
+			block: 4,
+			chunk: 4,
+			cache: 'F32',
+			prefixes: 3,
+		})
+		onTestFinished(() => fx.destroy())
+		const lead = Array.from({ length: 14 }, (_, index) => 1 + index)
+		const others = [
+			Array.from({ length: 14 }, (_, index) => 20 + index),
+			Array.from({ length: 14 }, (_, index) => 30 + (index % 10)),
+		]
+		const expected = await fx.reference.predict(lead)
+		const cold = await fx.scheduler.predict(lead)
+		expect(matchesBits(cold, expected)).toBe(true)
+		const before = fx.calls.calls.length
+		const hitsBefore = fx.scheduler.stats().hits
+		const warm = await fx.scheduler.predict(lead)
+		const resumed = requireValue(fx.calls.calls[before], 'resumed call')[0]
+		expect(resumed.pasts[0]).toBe(12)
+		expect(resumed.rows).toBe(2)
+		expect(fx.scheduler.stats().hits).toBe(hitsBefore + 1)
+		expect(matchesBits(warm, expected)).toBe(true)
+		for (const prompt of others) {
+			const got = await fx.scheduler.predict(prompt)
+			expect(matchesBits(got, await fx.reference.predict(prompt))).toBe(true)
+		}
+		const rival = requireValue(others[0], 'rival prompt')
+		const after = await Promise.all([fx.scheduler.predict(lead), fx.scheduler.predict(rival)])
+		expect(matchesBits(requireValue(after[0], 'lead logits'), expected)).toBe(true)
+		expect(
+			matchesBits(requireValue(after[1], 'rival logits'), await fx.reference.predict(rival)),
+		).toBe(true)
+		expect(fx.scheduler.stats().active).toBe(0)
 	})
 })
 
