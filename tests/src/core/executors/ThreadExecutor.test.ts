@@ -1,27 +1,40 @@
-import type { ExpertCommand } from '@src/core'
+import type { ExpertCommand, VisionContext } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	ATTEND_TILE,
+	buildVisionTileArguments,
+	compileKernel,
 	computeActivationOffset,
 	computeChannels,
 	computeMemoryLayout,
 	computeProjection,
+	computeShare,
 	computeVisionLayout,
 	CONTROL_SLOTS,
 	InferError,
 	Kernel,
 	KERNEL_PROGRAM,
+	MEMORY_ALIGNMENT,
+	MEMORY_PAGE,
+	readExport,
+	RING_FIELDS,
+	RING_LIMIT,
+	RING_SLOTS,
+	RING_STRIDE,
 	SerialExecutor,
 	THREAD_OPCODES,
 	ThreadExecutor,
 } from '@src/core'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	attendReferenceRows,
 	buildTinyProjector,
+	computeRelativeError,
 	createBlockContext,
 	createContext,
 	createEncoderOptions,
 	createInertHost,
+	createVisionContext,
 	matchesBits,
 	readRegion,
 	TEST_ARCHITECTURE,
@@ -36,6 +49,8 @@ const ATTENTION = ACTIVATIONS + 48 * computeProjection(TEST_ARCHITECTURE)
 const MULTIPLY = TEST_MULTIPLY
 const ATTEND = { layer: 1, count: 5, past: 7 }
 const GATE = { input: 0, output: 12_000, width: 160, count: 37 }
+const PROGRESS = CONTROL_SLOTS.arguments + RING_SLOTS.progress
+const ARRIVED = CONTROL_SLOTS.arguments + RING_SLOTS.arrived
 
 // The proofs that run real workers live beside each host face: tests/src/server/hosts and
 // tests/src/browser/hosts. Here, an inert host drives the paths that never dispatch to a worker.
@@ -215,6 +230,123 @@ describe('ThreadExecutor', () => {
 		await options.executor.destroy()
 	})
 
+	it("runs the calling thread's tail tile-heads through its own attendTile before the host waits, and each worker's share after, to the bits of one whole attendTile call and within 1e-5 of the reference attention", async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const layout = computeVisionLayout(projector, 8)
+		const length = 20 * projector.dimension
+		const rows = Float32Array.from(
+			{ length: 20 * 3 * projector.dimension },
+			(_, at) => Math.sin(at) / 2,
+		)
+		const pages = Math.ceil(layout.weights / MEMORY_PAGE)
+		const module = requireValue(compileKernel(true, true))
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+		const twin = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+		for (const target of [memory, twin]) {
+			const view = new Float32Array(target.buffer)
+			view.set(rows, layout.projected)
+			view.fill(7, layout.attended, layout.attended + length)
+		}
+		const context: VisionContext = { memory, module, strict: true, projector, limit: 8 }
+		const values = buildVisionTileArguments(context, { patches: 20 }, 0, 20)
+		const reference = new WebAssembly.Instance(module, { env: { memory: twin } })
+		readExport(reference, 'attendTile')(...values, 3, 4)
+		const tail = readRegion(twin, layout.attended, length)
+		readExport(reference, 'attendTile')(...values, 0, 4)
+		const whole = readRegion(twin, layout.attended, length)
+		const worker = new WebAssembly.Instance(module, { env: { memory } })
+		const dispatched: number[][] = []
+		const snapshots: Float32Array[] = []
+		const executor = new ThreadExecutor({
+			size: 3,
+			start: async (_program, setup) => {
+				Atomics.store(new Int32Array(setup.control), CONTROL_SLOTS.ready, 3)
+			},
+			wait: (control) => {
+				const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 3 + 1)
+				const bounds = Array.from({ length: workers + 1 }, (_, index) =>
+					Atomics.load(control, CONTROL_SLOTS.bounds + index),
+				)
+				const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+				const loaded = Array.from({ length: arity }, (_, index) =>
+					Atomics.load(control, CONTROL_SLOTS.arguments + index),
+				)
+				dispatched.push([Atomics.load(control, CONTROL_SLOTS.opcode), workers, ...bounds])
+				snapshots.push(readRegion(memory, layout.attended, length))
+				for (const index of bounds.slice(0, -1).keys()) {
+					readExport(worker, 'attendTile')(...loaded, bounds[index], bounds[index + 1])
+				}
+				Atomics.store(control, CONTROL_SLOTS.done, workers)
+			},
+			destroy: async () => undefined,
+		})
+		onTestFinished(() => executor.destroy())
+		await executor.start(context)
+		executor.attend({ patches: 20 })
+		expect(Math.ceil(20 / ATTEND_TILE) * projector.heads).toBe(4)
+		expect(dispatched).toStrictEqual([[THREAD_OPCODES.attendTile, 3, 0, 1, 2, 3]])
+		expect(tail.includes(7)).toBe(true)
+		expect(tail.some((value) => value !== 7)).toBe(true)
+		expect(matchesBits(requireValue(snapshots[0], 'the snapshot at the wait'), tail)).toBe(true)
+		const attended = readRegion(memory, layout.attended, length)
+		expect(matchesBits(attended, whole)).toBe(true)
+		expect(
+			computeRelativeError(
+				attendReferenceRows(rows, projector.dimension, projector.dimension / projector.heads, true),
+				attended,
+			),
+		).toBeLessThan(1e-5)
+	})
+
+	it("drains every active worker through the host wait when the calling thread's tail share traps, throws a THREAD fault, and latches it so a later call rethrows it without a dispatch", async () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const layout = computeVisionLayout(projector, 8)
+		const pages = Math.ceil(layout.weights / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+		const name = new TextEncoder().encode('attendTile')
+		// One function of 14 i32 parameters, the 12 values and the share, which holds `unreachable`.
+		const bytes = Uint8Array.of(
+			...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+			...[0x01, 0x12, 0x01, 0x60, 0x0e, ...Array.from({ length: 14 }, () => 0x7f), 0x00],
+			...[0x03, 0x02, 0x01, 0x00],
+			...[0x07, 0x0e, 0x01, 0x0a, ...name, 0x00, 0x00],
+			...[0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b],
+		)
+		const context: VisionContext = {
+			memory,
+			module: new WebAssembly.Module(bytes),
+			strict: true,
+			projector,
+			limit: 8,
+		}
+		const controls: Int32Array[] = []
+		const waits: number[] = []
+		const executor = new ThreadExecutor({
+			size: 3,
+			start: async (_program, setup) => {
+				const control = new Int32Array(setup.control)
+				controls.push(control)
+				Atomics.store(control, CONTROL_SLOTS.ready, 3)
+			},
+			wait: (control) => {
+				const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 3 + 1)
+				waits.push(workers)
+				Atomics.store(control, CONTROL_SLOTS.done, workers)
+			},
+			destroy: async () => undefined,
+		})
+		onTestFinished(() => executor.destroy())
+		await executor.start(context)
+		const control = requireValue(controls[0], 'the control buffer')
+		const fault = captureError(() => executor.attend({ patches: 20 }))
+		expect(fault).toMatchObject({ code: 'THREAD', context: { worker: -1 } })
+		expect(waits).toStrictEqual([3])
+		const generation = Atomics.load(control, CONTROL_SLOTS.generation)
+		expect(captureError(() => executor.attend({ patches: 20 }))).toBe(fault)
+		expect(waits).toStrictEqual([3])
+		expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(generation)
+	})
+
 	it('refuses a call before start, a second start, and an aborted start', async () => {
 		const executor = new ThreadExecutor(createInertHost(2).host)
 		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'ARGUMENT' })
@@ -321,6 +453,72 @@ describe('ThreadExecutor', () => {
 		executor.multiply({ ...MULTIPLY, count: 1, output: 12_000 })
 		expect(recorded.activeSlots).toStrictEqual([3, 7])
 		await executor.destroy()
+	})
+
+	it('settles a full-pool multiply on a 6-worker host through wait to the bits of a serial executor', async () => {
+		const context = createContext({ shared: true })
+		const twin = createContext()
+		const recorded: {
+			instance?: WebAssembly.Instance
+			actives: number[]
+			spun: number[]
+		} = {
+			actives: [],
+			spun: [],
+		}
+		const executor = new ThreadExecutor({
+			size: 6,
+			start: async (_program, setup) => {
+				recorded.instance = new WebAssembly.Instance(
+					requireValue(context.module, 'the compiled kernel'),
+					{ env: { memory: context.memory, exp: Math.exp } },
+				)
+				Atomics.store(new Int32Array(setup.control), CONTROL_SLOTS.ready, 6)
+			},
+			// Runs every active worker's share on the calling thread, as each worker would, then counts
+			// them all done.
+			wait: (control) => {
+				const active = Atomics.load(control, CONTROL_SLOTS.bounds + 6 + 1)
+				const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+				const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+				const values = Array.from({ length: arity }, (_, slot) =>
+					Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+				)
+				const [name] = requireValue(
+					Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+					'the opcode name',
+				)
+				const share = readExport(requireValue(recorded.instance, 'the worker instance'), name)
+				for (let index = 0; index < active; index += 1) {
+					share(
+						...values,
+						Atomics.load(control, CONTROL_SLOTS.bounds + index),
+						Atomics.load(control, CONTROL_SLOTS.bounds + index + 1),
+					)
+				}
+				recorded.actives.push(active)
+				recorded.spun.push(Atomics.load(control, CONTROL_SLOTS.done))
+				Atomics.store(control, CONTROL_SLOTS.done, active)
+			},
+			destroy: async () => undefined,
+		})
+		await executor.start(context)
+		executor.multiply(MULTIPLY)
+		const serial = new SerialExecutor()
+		await serial.start(twin)
+		serial.multiply(MULTIPLY)
+		expect(recorded.actives).toStrictEqual([6])
+		expect(recorded.spun).toStrictEqual([0])
+		const products = MULTIPLY.count * MULTIPLY.stride
+		expect(
+			matchesBits(
+				readRegion(context.memory, ACTIVATIONS + MULTIPLY.output, products),
+				readRegion(twin.memory, ACTIVATIONS + MULTIPLY.output, products),
+			),
+		).toBe(true)
+		await executor.destroy()
+		await serial.destroy()
+		expect(captureError(() => executor.multiply(MULTIPLY))).toMatchObject({ code: 'DESTROYED' })
 	})
 
 	it('drains active workers and latches fail-closed when the caller tail share throws', async () => {
@@ -615,5 +813,1497 @@ describe('ThreadExecutor', () => {
 		expect(captureError(() => executor.add(addition))).toBe(timeout)
 		expect(observed.waitCount).toBe(1)
 		await executor.destroy()
+	})
+
+	describe('fixed-arity dispatch, row commands, and the command ring', () => {
+		const PROJECTOR = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const VISION = computeVisionLayout(PROJECTOR, 8)
+		// The element offset of the page past the vision layout's weights, which holds 16384 floats.
+		const FREE = VISION.weights / 4
+		const COPY = {
+			source: VISION.table,
+			target: FREE,
+			width: 64,
+			count: 256,
+			stride: 64,
+			pitch: 64,
+		}
+		const BIAS = { bias: 4 * VISION.table, target: FREE, width: 64, count: 256 }
+		const ACTIVATE = { target: FREE, length: 16_384 }
+		const CENTER = {
+			gain: 4 * VISION.table,
+			bias: 4 * (VISION.table + 64),
+			source: VISION.table + 1024,
+			target: FREE,
+			rows: 256,
+			width: 64,
+			epsilon: 1e-6,
+		}
+
+		it('maps every THREAD_OPCODES export but stop and ring to an arity the fixed-arity call covers, in the strict and the fast build', () => {
+			const covered = new Set([1, 2, 3, 5, 6, 7, 8, 9, 12])
+			const arities = [true, false].flatMap((strict) => {
+				const context = createContext({ shared: true, strict })
+				const instance = new WebAssembly.Instance(
+					requireValue(context.module, 'the compiled kernel'),
+					{ env: { memory: context.memory, exp: Math.exp } },
+				)
+				return Object.entries(THREAD_OPCODES)
+					.filter(([, code]) => code !== THREAD_OPCODES.stop && code !== THREAD_OPCODES.ring)
+					.map(([name]) => ({ strict, name, arity: readExport(instance, name).length - 2 }))
+			})
+			expect(arities).toHaveLength(2 * (Object.keys(THREAD_OPCODES).length - 2))
+			expect(arities.filter(({ arity }) => !covered.has(arity))).toStrictEqual([])
+		})
+
+		it('evaluates the computeShare text KERNEL_PROGRAM inlines to the value of computeShare over a grid', () => {
+			const body = requireValue(
+				/function computeShare\(total, index, shares, band\) \{\s*return ([^\n]+)\n/u.exec(
+					KERNEL_PROGRAM.source,
+				)?.[1],
+				'the inlined computeShare',
+			)
+			const inlined = new Function('total', 'index', 'shares', 'band', `return ${body}`)
+			const grid = [1, 2, 7, 16, 37, 100, 1024, 16_385].flatMap((total) =>
+				[1, 2, 3, 5, 16].flatMap((shares) =>
+					[1, 2, 4, 16].flatMap((band) =>
+						Array.from({ length: shares + 1 }, (_, index) => ({ total, index, shares, band })),
+					),
+				),
+			)
+			const mismatches = grid.filter(({ total, index, shares, band }) => {
+				const value: unknown = Reflect.apply(inlined, undefined, [total, index, shares, band])
+				return value !== computeShare(total, index, shares, band)
+			})
+			expect(grid.length).toBeGreaterThan(500)
+			expect(mismatches).toStrictEqual([])
+		})
+
+		it('runs copy, bias, activate, and center on the calling thread when the context carries no module, to the bits of a serial executor', async () => {
+			const fixture = createInertHost(2)
+			const executor = new ThreadExecutor(fixture.host)
+			const context = createVisionContext({ compiled: false })
+			const twin = createVisionContext({ compiled: false })
+			await executor.start(context)
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			executor.copy(COPY)
+			serial.copy(COPY)
+			const copied = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.bias(BIAS)
+			serial.bias(BIAS)
+			const biased = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.activate(ACTIVATE)
+			serial.activate(ACTIVATE)
+			const activated = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.center(CENTER)
+			serial.center(CENTER)
+			const centered = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			expect([copied, biased, activated, centered]).toStrictEqual([true, true, true, true])
+			expect(fixture.starts.count).toBe(0)
+			await executor.destroy()
+			await serial.destroy()
+		})
+
+		it('runs copy, bias, activate, and center below 16384 elements, and an overlapping copy of any size, on the calling thread with no dispatch, to the bits of a serial executor', async () => {
+			const context = createVisionContext({ shared: true })
+			const twin = createVisionContext()
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			const overlapping = { ...COPY, source: FREE, target: FREE - 16 }
+			const small = {
+				copy: { ...COPY, count: 255 },
+				bias: { ...BIAS, count: 16 },
+				activate: { ...ACTIVATE, length: 1024 },
+				center: { ...CENTER, rows: 16 },
+			}
+			executor.copy(small.copy)
+			serial.copy(small.copy)
+			const copied = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.bias(small.bias)
+			serial.bias(small.bias)
+			const biased = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.activate(small.activate)
+			serial.activate(small.activate)
+			const activated = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.center(small.center)
+			serial.center(small.center)
+			const centered = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.copy(overlapping)
+			serial.copy(overlapping)
+			const overlapped = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			const matches = [copied, biased, activated, centered, overlapped]
+			expect(matches).toStrictEqual([true, true, true, true, true])
+			expect(overlapping.count * overlapping.width).toBe(16_384)
+			expect(record.waits).toStrictEqual([])
+			const control = requireValue(record.control, 'the control buffer')
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(0)
+			await serial.destroy()
+		})
+
+		it('dispatches copy, bias, activate, and center from 16384 elements through the single-command protocol, to the bits of a serial executor', async () => {
+			const context = createVisionContext({ shared: true })
+			const twin = createVisionContext()
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			executor.copy(COPY)
+			serial.copy(COPY)
+			const copied = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.bias(BIAS)
+			serial.bias(BIAS)
+			const biased = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.activate(ACTIVATE)
+			serial.activate(ACTIVATE)
+			const activatedBits = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			executor.center(CENTER)
+			serial.center(CENTER)
+			const centered = matchesBits(
+				readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+				readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+			)
+			expect([copied, biased, activatedBits, centered]).toStrictEqual([true, true, true, true])
+			expect(record.opcodes).toStrictEqual([
+				THREAD_OPCODES.copy,
+				THREAD_OPCODES.bias,
+				THREAD_OPCODES.activate,
+				THREAD_OPCODES.center,
+			])
+			expect(record.actives).toStrictEqual([4, 4, 4, 4])
+			expect(record.waits).toStrictEqual(Array.from({ length: 4 }, () => CONTROL_SLOTS.done))
+			const activated = requireValue(record.bounds[2], 'the activate bounds')
+			expect(activated.filter((bound) => bound % MEMORY_ALIGNMENT !== 0)).toStrictEqual([])
+			expect(activated).toStrictEqual([0, 3264, 6544, 9824, 13104])
+			expect(requireValue(record.bounds[1], 'the bias bounds')).toStrictEqual([
+				0, 51, 102, 153, 204,
+			])
+			await serial.destroy()
+		})
+
+		it('refuses a decoder activate, an unsafe or out-of-memory copy, a partial center overlap, and every row command after destroy', async () => {
+			const decoder = new ThreadExecutor(createInertHost(2).host)
+			await decoder.start(createContext({ shared: true }))
+			expect(captureError(() => decoder.activate({ target: 0, length: 16 }))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+			await decoder.destroy()
+			const executor = new ThreadExecutor(createInertHost(2).host)
+			const vision = createVisionContext({ shared: true })
+			const end = vision.memory.buffer.byteLength / 4
+			await executor.start(vision)
+			expect(
+				captureError(() => executor.copy({ ...COPY, source: FREE - 16, target: FREE })),
+			).toMatchObject({ code: 'ARGUMENT' })
+			expect(captureError(() => executor.copy({ ...COPY, target: end - 64 }))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+			expect(captureError(() => executor.bias({ ...BIAS, target: end - 64 }))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+			expect(
+				captureError(() => executor.center({ ...CENTER, source: FREE, target: FREE + 8, rows: 4 })),
+			).toMatchObject({ code: 'ARGUMENT' })
+			await executor.destroy()
+			const refusals = [
+				captureError(() => executor.copy(COPY)),
+				captureError(() => executor.bias(BIAS)),
+				captureError(() => executor.activate(ACTIVATE)),
+				captureError(() => executor.center(CENTER)),
+				captureError(() => executor.defer()),
+				captureError(() => executor.execute()),
+			]
+			expect(refusals).toMatchObject(Array.from({ length: 6 }, () => ({ code: 'DESTROYED' })))
+		})
+
+		it('opens no recording when the context carries no module, and executes an empty ring with no wake', async () => {
+			const fixture = createInertHost(2)
+			const plain = new ThreadExecutor(fixture.host)
+			const context = createContext({ compiled: false })
+			const twin = createContext({ compiled: false })
+			await plain.start(context)
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			plain.defer()
+			plain.multiply(MULTIPLY)
+			serial.multiply(MULTIPLY)
+			expect(
+				matchesBits(
+					readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+					readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+				),
+			).toBe(true)
+			plain.execute()
+			expect(fixture.starts.count).toBe(0)
+			await plain.destroy()
+			await serial.destroy()
+			const compiled = createContext({ shared: true })
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(compiled.module, 'the compiled kernel'),
+				{ env: { memory: compiled.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(compiled)
+			executor.defer()
+			executor.defer()
+			executor.execute()
+			executor.execute()
+			expect(record.waits).toStrictEqual([])
+			const control = requireValue(record.control, 'the control buffer')
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(0)
+		})
+
+		it('records caller-only commands without running them, then runs them inline on execute with no wake, to the bits of a serial executor', async () => {
+			const context = createContext({ shared: true })
+			const twin = createContext()
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+			const base = layout.activations
+			const addition = { base: base + 5120, source: base + 9000, length: 2048 }
+			const normalization = {
+				gain: layout.weights,
+				source: base + 1024,
+				target: base + 9000,
+				rows: 4,
+				width: 64,
+				epsilon: 1e-5,
+			}
+			const scaling = { base: base + 1024, stride: 64, rows: 4, width: 16, epsilon: 1e-5, count: 2 }
+			const before = readRegion(context.memory, 0, context.memory.buffer.byteLength / 4)
+			executor.defer()
+			executor.add(addition)
+			executor.normalize(normalization)
+			executor.unit(scaling)
+			expect(
+				matchesBits(readRegion(context.memory, 0, context.memory.buffer.byteLength / 4), before),
+			).toBe(true)
+			executor.execute()
+			serial.add(addition)
+			serial.normalize(normalization)
+			serial.unit(scaling)
+			expect(
+				matchesBits(
+					readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+					readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+				),
+			).toBe(true)
+			expect(record.waits).toStrictEqual([])
+			const control = requireValue(record.control, 'the control buffer')
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(0)
+			await serial.destroy()
+		})
+
+		it('runs one recorded command through the single-command protocol, to the bits of a serial executor', async () => {
+			const context = createContext({ shared: true })
+			const twin = createContext()
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			executor.defer()
+			executor.multiply(MULTIPLY)
+			expect(record.waits).toStrictEqual([])
+			executor.execute()
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			serial.multiply(MULTIPLY)
+			expect(record.opcodes).toStrictEqual([THREAD_OPCODES.multiply])
+			expect(record.waits).toStrictEqual([CONTROL_SLOTS.done])
+			expect(record.actives).toStrictEqual([4])
+			expect(
+				matchesBits(
+					readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+					readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+				),
+			).toBe(true)
+			await serial.destroy()
+		})
+
+		it('publishes worker-only, caller-tail, and caller-only descriptors as one ring and runs them in order, to the bits of a serial executor', async () => {
+			const { context, command } = createBlockContext('Q8_0', 64, { shared: true })
+			const twin = createBlockContext('Q8_0', 64).context
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const small = { ...command, count: 5 }
+			executor.defer()
+			executor.multiply(command)
+			// A second defer leaves the open ring as it is.
+			executor.defer()
+			executor.multiply(small)
+			expect(record.waits).toStrictEqual([])
+			executor.execute()
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			serial.multiply(command)
+			serial.multiply(small)
+			const ring = requireValue(record.ring, 'the ring')
+			const control = requireValue(record.control, 'the control buffer')
+			const { rows } = command
+			const opcodes = Array.from(
+				{ length: 4 },
+				(_, k) => ring[k * RING_STRIDE + RING_FIELDS.opcode] ?? 0,
+			)
+			const shares = Array.from(
+				{ length: 4 },
+				(_, k) => ring[k * RING_STRIDE + RING_FIELDS.shares] ?? 0,
+			)
+			const totals = Array.from(
+				{ length: 4 },
+				(_, k) => ring[k * RING_STRIDE + RING_FIELDS.total] ?? 0,
+			)
+			const bands = Array.from(
+				{ length: 4 },
+				(_, k) => ring[k * RING_STRIDE + RING_FIELDS.band] ?? 0,
+			)
+			expect(opcodes).toStrictEqual([
+				THREAD_OPCODES.quantizeQ8_0Share,
+				THREAD_OPCODES.multiplyQ8_0,
+				THREAD_OPCODES.quantizeQ8_0Share,
+				THREAD_OPCODES.multiplyQ8_0,
+			])
+			expect(shares).toStrictEqual([-4, 5, 1, 5])
+			expect(totals).toStrictEqual([64, rows, 5, rows])
+			expect(bands).toStrictEqual([1, 2, 1, 2])
+			expect(new Set(record.opcodes)).toStrictEqual(new Set([THREAD_OPCODES.ring]))
+			expect(new Set(record.lengths)).toStrictEqual(new Set([4]))
+			expect(Atomics.load(control, CONTROL_SLOTS.opcode)).toBe(THREAD_OPCODES.ring)
+			expect(
+				[
+					RING_SLOTS.length,
+					RING_SLOTS.participants,
+					RING_SLOTS.spin,
+					RING_SLOTS.abort,
+					RING_SLOTS.sleepers,
+					RING_SLOTS.progress,
+					RING_SLOTS.arrived,
+				].map((slot) => Atomics.load(control, CONTROL_SLOTS.arguments + slot)),
+			).toStrictEqual([4, 5, 1, 0, 0, 4, 0])
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(1)
+			expect(
+				matchesBits(
+					readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+					readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+				),
+			).toBe(true)
+			await serial.destroy()
+		})
+
+		it('executes a full ring of RING_LIMIT commands and keeps recording, to the bits of a serial executor', async () => {
+			const context = createContext({ shared: true })
+			const twin = createContext()
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const serial = new SerialExecutor()
+			await serial.start(twin)
+			const { activations } = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+			const addition = { base: activations + 5120, source: activations + 9000, length: 2048 }
+			executor.defer()
+			for (let pair = 0; pair < 35; pair += 1) {
+				executor.gate(GATE)
+				executor.add(addition)
+				serial.gate(GATE)
+				serial.add(addition)
+			}
+			expect(new Set(record.lengths)).toStrictEqual(new Set([RING_LIMIT]))
+			executor.execute()
+			expect(new Set(record.lengths)).toStrictEqual(new Set([RING_LIMIT, 70 - RING_LIMIT]))
+			const control = requireValue(record.control, 'the control buffer')
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(2)
+			expect(
+				matchesBits(
+					readRegion(context.memory, 0, context.memory.buffer.byteLength / 4),
+					readRegion(twin.memory, 0, twin.memory.buffer.byteLength / 4),
+				),
+			).toBe(true)
+			await serial.destroy()
+		})
+
+		it('discards the open ring on a record-time refusal, so no recorded command runs and later commands run at once', async () => {
+			const context = createContext({ shared: true })
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const before = readRegion(context.memory, 0, context.memory.buffer.byteLength / 4)
+			executor.defer()
+			executor.gate(GATE)
+			executor.multiply(MULTIPLY)
+			expect(captureError(() => executor.multiply({ ...MULTIPLY, rows: 0 }))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+			executor.execute()
+			expect(record.waits).toStrictEqual([])
+			expect(
+				matchesBits(readRegion(context.memory, 0, context.memory.buffer.byteLength / 4), before),
+			).toBe(true)
+			executor.gate(GATE)
+			expect(record.opcodes).toStrictEqual([THREAD_OPCODES.gate])
+		})
+
+		it('latches a THREAD fault when an inline-sized command traps on the calling thread, so a later call rethrows it without a dispatch', async () => {
+			const name = new TextEncoder().encode('normalize')
+			// One function of 10 i32 parameters, the 8 values and the share, which holds `unreachable`.
+			const bytes = Uint8Array.of(
+				...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+				...[0x01, 0x0e, 0x01, 0x60, 0x0a, ...Array.from({ length: 10 }, () => 0x7f), 0x00],
+				...[0x03, 0x02, 0x01, 0x00],
+				...[0x07, 0x0d, 0x01, 0x09, ...name, 0x00, 0x00],
+				...[0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b],
+			)
+			const waits: number[] = []
+			const controls: Int32Array[] = []
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					controls.push(control)
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				wait: (control) => {
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					waits.push(workers)
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			const context = { ...createContext({ shared: true }), module: new WebAssembly.Module(bytes) }
+			await executor.start(context)
+			const control = requireValue(controls[0], 'the control buffer')
+			const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+			const command = {
+				gain: layout.weights,
+				source: layout.activations + 1024,
+				target: layout.activations + 9000,
+				rows: 4,
+				width: 64,
+				epsilon: 1e-5,
+			}
+			expect(command.rows * command.width).toBeLessThan(16_384)
+			const fault = captureError(() => executor.normalize(command))
+			expect(fault).toBeInstanceOf(InferError)
+			expect(fault).toMatchObject({
+				code: 'THREAD',
+				context: { worker: -1, name: 'RuntimeError' },
+			})
+			expect(captureError(() => executor.normalize(command))).toBe(fault)
+			expect(captureError(() => executor.defer())).toBe(fault)
+			expect(waits).toStrictEqual([])
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(0)
+			await expect(executor.destroy()).resolves.toBeUndefined()
+		})
+
+		it('refuses a transposed multiply of an unknown runtime format with ARGUMENT before reading its block size, discarding the open ring so execute runs no command', async () => {
+			const context = createContext({ shared: true })
+			const waits: number[] = []
+			const controls: Int32Array[] = []
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					controls.push(control)
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				wait: (control, index) => {
+					waits.push(index)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			const control = requireValue(controls[0], 'the control buffer')
+			const before = readRegion(context.memory, 0, context.memory.buffer.byteLength / 4)
+			// The intersection keeps the command's declared type while the runtime value names no format.
+			const unknown = Object.assign({}, MULTIPLY, { format: 'Q9_9' })
+			executor.defer()
+			executor.gate(GATE)
+			executor.multiply(MULTIPLY)
+			const fault = captureError(() => executor.multiplyTranspose(unknown))
+			expect(fault).toBeInstanceOf(InferError)
+			expect(fault).toMatchObject({ code: 'ARGUMENT', context: { format: 'Q9_9' } })
+			executor.execute()
+			expect(waits).toStrictEqual([])
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(0)
+			expect(
+				matchesBits(readRegion(context.memory, 0, context.memory.buffer.byteLength / 4), before),
+			).toBe(true)
+		})
+
+		it('executes the open ring before an expert pass, which then runs at once with recording closed', async () => {
+			const context = createContext({ architecture: TINY_MOE_ARCHITECTURE, limit: 8, shared: true })
+			const layout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
+			const scratch = requireValue(layout.experts, 'the expert scratch')
+			const ints = new Int32Array(context.memory.buffer)
+			const floats = new Float32Array(context.memory.buffer)
+			for (let index = 0; index < 8; index += 1) {
+				ints[layout.activations + scratch.routes + index] = index % 4
+				floats[layout.activations + scratch.weights + index] = ((index % 3) + 1) * 0.25
+			}
+			const command: ExpertCommand = {
+				gate: { offset: layout.weights, format: 'Q8_0', rows: 16, experts: 4, stride: 544 },
+				up: { offset: layout.weights + 4096, format: 'Q8_0', rows: 16, experts: 4, stride: 544 },
+				down: { offset: layout.weights + 8192, format: 'F32', rows: 32, experts: 4, stride: 2048 },
+				input: layout.normed,
+				routes: scratch.routes,
+				scratch: scratch.scratch,
+				output: scratch.output,
+				weights: scratch.weights,
+				target: layout.residual,
+				dimension: 32,
+				width: 16,
+				active: 2,
+				count: 4,
+			}
+			const scaling = {
+				base: layout.activations,
+				stride: 64,
+				rows: 4,
+				width: 16,
+				epsilon: 1e-5,
+				count: 9,
+			}
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(context)
+			executor.defer()
+			executor.unit(scaling)
+			expect(record.opcodes).toStrictEqual([])
+			executor.experts(command)
+			expect(record.opcodes).toStrictEqual([THREAD_OPCODES.unit, THREAD_OPCODES.experts])
+			executor.unit(scaling)
+			expect(record.opcodes).toStrictEqual([
+				THREAD_OPCODES.unit,
+				THREAD_OPCODES.experts,
+				THREAD_OPCODES.unit,
+			])
+		})
+
+		it('discards the open ring on destroy without running it', async () => {
+			const context = createContext({ shared: true })
+			const record: {
+				control?: Int32Array
+				ring?: Int32Array | undefined
+				waits: number[]
+				opcodes: number[]
+				actives: number[]
+				bounds: number[][]
+				lengths: number[]
+			} = { waits: [], opcodes: [], actives: [], bounds: [], lengths: [] }
+			const instance = new WebAssembly.Instance(
+				requireValue(context.module, 'the compiled kernel'),
+				{ env: { memory: context.memory, exp: Math.exp } },
+			)
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					const ring: unknown = Reflect.get(setup, 'ring')
+					record.control = control
+					record.ring = ring instanceof SharedArrayBuffer ? new Int32Array(ring) : undefined
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				// Runs every worker share on the calling thread: a single command's shares from the
+				// control slots, and a ring's worker shares of the command `progress` names.
+				wait: (control, index) => {
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const workers = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					record.waits.push(index)
+					record.opcodes.push(opcode)
+					record.actives.push(workers)
+					if (opcode === THREAD_OPCODES.ring) {
+						const ring = requireValue(record.ring, 'the ring')
+						const length = Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.length)
+						const progress = Atomics.load(control, PROGRESS)
+						record.lengths.push(length)
+						if (index === PROGRESS && progress >= 0 && progress < length) {
+							const base = progress * RING_STRIDE
+							const raw = ring[base + RING_FIELDS.shares] ?? 0
+							const shares = Math.abs(raw)
+							const held = raw < 0 ? shares : shares - 1
+							const named = ring[base + RING_FIELDS.opcode] ?? 0
+							const [ringName] = requireValue(
+								Object.entries(THREAD_OPCODES).find(([, code]) => code === named),
+								'the opcode name',
+							)
+							const ringShare = readExport(instance, ringName)
+							const first = base + RING_FIELDS.arguments
+							const ringValues = Array.from(ring.subarray(first, first + ringShare.length - 2))
+							const total = ring[base + RING_FIELDS.total] ?? 0
+							const band = ring[base + RING_FIELDS.band] ?? 1
+							for (let worker = 0; worker < held; worker += 1) {
+								ringShare(
+									...ringValues,
+									computeShare(total, worker, shares, band),
+									computeShare(total, worker + 1, shares, band),
+								)
+							}
+							if (Atomics.add(control, ARRIVED, held) + held === shares) {
+								Atomics.store(control, ARRIVED, 0)
+								Atomics.store(control, PROGRESS, progress + 1)
+							}
+						}
+						Atomics.store(control, CONTROL_SLOTS.done, workers)
+						return
+					}
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const bounds = Array.from({ length: workers + 1 }, (_, worker) =>
+						Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+					)
+					record.bounds.push(bounds)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(instance, name)
+					for (let worker = 0; worker < workers; worker += 1) {
+						share(...values, bounds[worker] ?? 0, bounds[worker + 1] ?? 0)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, workers)
+				},
+				destroy: async () => undefined,
+			})
+			await executor.start(context)
+			const before = readRegion(context.memory, 0, context.memory.buffer.byteLength / 4)
+			executor.defer()
+			executor.gate(GATE)
+			executor.multiply(MULTIPLY)
+			await executor.destroy()
+			expect(record.waits).toStrictEqual([])
+			expect(
+				matchesBits(readRegion(context.memory, 0, context.memory.buffer.byteLength / 4), before),
+			).toBe(true)
+			const control = requireValue(record.control, 'the control buffer')
+			expect(Atomics.load(control, CONTROL_SLOTS.opcode)).toBe(THREAD_OPCODES.stop)
+			expect(captureError(() => executor.execute())).toMatchObject({ code: 'DESTROYED' })
+		})
+
+		it('rethrows the latched fault from defer and execute without a dispatch', async () => {
+			const fault = new InferError('worker failed', { code: 'THREAD', context: { worker: 1 } })
+			const observed: { waitCount: number; control?: Int32Array } = { waitCount: 0 }
+			const executor = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					const control = new Int32Array(setup.control)
+					observed.control = control
+					Atomics.store(control, CONTROL_SLOTS.ready, 4)
+				},
+				wait: () => {
+					observed.waitCount += 1
+					throw fault
+				},
+				destroy: async () => undefined,
+			})
+			onTestFinished(() => executor.destroy())
+			await executor.start(createContext({ shared: true }))
+			expect(captureError(() => executor.multiply(MULTIPLY))).toBe(fault)
+			const control = requireValue(observed.control, 'the control buffer')
+			const generation = Atomics.load(control, CONTROL_SLOTS.generation)
+			expect(captureError(() => executor.defer())).toBe(fault)
+			expect(captureError(() => executor.execute())).toBe(fault)
+			expect(captureError(() => executor.gate(GATE))).toBe(fault)
+			expect(observed.waitCount).toBe(1)
+			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(generation)
+		})
 	})
 })

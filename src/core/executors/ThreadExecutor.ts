@@ -1,7 +1,13 @@
+import type { AnyFunction } from '@orkestrel/contract'
+import { isFunction } from '@orkestrel/contract'
 import type {
+	ActivateCommand,
 	AddCommand,
 	AttendCommand,
+	BiasCommand,
+	CenterCommand,
 	ConvolveCommand,
+	CopyCommand,
 	DecayCommand,
 	ExecutorContext,
 	ExecutorInterface,
@@ -26,15 +32,23 @@ import {
 	KERNEL_PROGRAM,
 	MEMORY_ALIGNMENT,
 	QUANTIZE_PARALLEL_THRESHOLD,
+	RING_FIELDS,
+	RING_LIMIT,
+	RING_SLOTS,
+	RING_STRIDE,
 	THREAD_OPCODES,
 	THREAD_SPIN_MS,
 	THREAD_TIMEOUT,
 } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
+	buildActivateArguments,
 	buildAddArguments,
 	buildAttendArguments,
+	buildBiasArguments,
+	buildCenterArguments,
 	buildConvolveArguments,
+	buildCopyArguments,
 	buildDecayArguments,
 	buildExpertArguments,
 	buildGateArguments,
@@ -66,8 +80,9 @@ import { Kernel } from '../kernels/Kernel.js'
  * The executor owns its host: `start` starts the host's workers on `KERNEL_PROGRAM` with the context
  * and a control buffer the executor holds, and `destroy` stops them and destroys the host. Each `multiply` hands every
  * worker a share of whole two-row bands of weight rows, each decoder `attend` a share of the items,
- * each vision `attend` a share of every tile's heads through the `attendTile` export in one
- * dispatch, a tile holding up to `ATTEND_TILE` patches, each
+ * each vision `attend` a share of every tile's heads per thread through the `attendTile` export in
+ * one dispatch, the calling thread running the tail share, a tile holding up to `ATTEND_TILE`
+ * patches, each
  * `gate` a share of whole runs of `MEMORY_ALIGNMENT` elements, each `convolve` a share of whole runs
  * of `MEMORY_ALIGNMENT` channels, and each `recur` a share of whole value heads, so each value head
  * runs whole on one worker, then blocks the calling thread
@@ -85,6 +100,19 @@ import { Kernel } from '../kernels/Kernel.js'
  * the `ARGUMENT` code. Each executor owns its host and its memory, so a backbone's executor and an
  * encoder's run side by side in one process, each over its own workers.
  *
+ * `start` maps each opcode to its export and the export's arity, and every share on the calling
+ * thread runs through that table by a direct call, with no argument array. `activate`, `bias`,
+ * `center`, and `copy` run on the calling thread below 16384 elements, and a `copy` whose source and
+ * target rows overlap always runs there; larger ones split across `size + 1` shares. `defer` opens
+ * recording: each later command validates, then writes one descriptor into the command ring, and
+ * `execute` runs the recorded commands in order and closes recording. A ring of commands the calling
+ * thread runs alone wakes no worker, a ring of one command runs as a single dispatch, and any other
+ * ring wakes the workers once, each command waiting for the one before it. A full ring of
+ * `RING_LIMIT` commands executes and recording continues. A command that fails validation while
+ * recording discards the ring, closes recording, and throws, so no recorded command runs. A fault
+ * inside a ring latches the executor as a dispatch fault does, and a ring that misses
+ * `THREAD_TIMEOUT` throws with the `THREAD` code and `context.progress` and `context.length`.
+ *
  * @example
  * ```ts
  * const executor = new ThreadExecutor(host)
@@ -96,9 +124,17 @@ import { Kernel } from '../kernels/Kernel.js'
 export class ThreadExecutor implements ExecutorInterface {
 	readonly #host: ThreadHostInterface
 	readonly #control: Int32Array<SharedArrayBuffer>
+	readonly #ring: SharedArrayBuffer
+	readonly #ringView: Int32Array<SharedArrayBuffer>
+	readonly #plan: Int32Array
 	#kernel: Kernel | undefined
+	#instance: WebAssembly.Instance | undefined
+	#fns: ReadonlyArray<AnyFunction | undefined> | undefined
+	#arity: Int32Array | undefined
 	#fault: InferError | undefined
 	#destroyed = false
+	#recording = false
+	#count = 0
 
 	/**
 	 * Creates an executor over a thread host it then owns.
@@ -112,6 +148,10 @@ export class ThreadExecutor implements ExecutorInterface {
 		this.#control = new Int32Array(
 			new SharedArrayBuffer((CONTROL_SLOTS.bounds + 2 * host.size + 3) * 4),
 		)
+		this.#ring = new SharedArrayBuffer(RING_LIMIT * RING_STRIDE * 4)
+		this.#ringView = new Int32Array(this.#ring)
+		// A plan entry holds the command index, opcode, shares, start, end, and twelve arguments.
+		this.#plan = new Int32Array(RING_LIMIT * (RING_STRIDE + 1))
 	}
 
 	/** True: the workers read the memory the calling thread writes. */
@@ -136,7 +176,23 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		this.#kernel = new Kernel(context)
 		if (context.module !== undefined) {
-			const setup: ThreadContext = { ...context, control: this.#control.buffer }
+			const instance = new WebAssembly.Instance(context.module, {
+				env: { memory: context.memory, exp: Math.exp },
+			})
+			this.#instance = instance
+			const length = Math.max(...Object.values(THREAD_OPCODES)) + 1
+			const fns: Array<AnyFunction | undefined> = Array.from({ length }, () => undefined)
+			const arity = new Int32Array(length).fill(-1)
+			for (const [name, code] of Object.entries(THREAD_OPCODES)) {
+				if (code === THREAD_OPCODES.stop || code === THREAD_OPCODES.ring) continue
+				const value: unknown = instance.exports[name]
+				if (!isFunction(value)) continue
+				fns[code] = value
+				arity[code] = value.length - 2
+			}
+			this.#fns = fns
+			this.#arity = arity
+			const setup: ThreadContext = { ...context, control: this.#control.buffer, ring: this.#ring }
 			await this.#host.start(KERNEL_PROGRAM, setup, signal)
 		}
 	}
@@ -150,47 +206,59 @@ export class ThreadExecutor implements ExecutorInterface {
 	 */
 	multiply(command: MultiplyCommand): void {
 		const kernel = this.#requireKernel()
+		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.quantize(command)
+			kernel.multiply(command, 0, command.rows)
+			return
+		}
 		const activation = ACTIVATION_FORMATS[command.format]
-		if (
-			kernel.context.module !== undefined &&
+		const parallel =
 			activation !== 'F32' &&
 			command.count >= QUANTIZE_PARALLEL_THRESHOLD &&
 			command.count * command.columns >= 32_768
-		) {
-			const [input, output, columns, count] = buildQuantizeArguments(kernel.context, command)
-			this.#dispatch(
-				activation === 'Q8_0' ? THREAD_OPCODES.quantizeQ8_0Share : THREAD_OPCODES.quantizeQ8_KShare,
-				[input, output, columns],
-				count,
-				1,
-			)
-		} else {
-			kernel.quantize(command)
+		const quantizer =
+			activation === 'Q8_0' ? THREAD_OPCODES.quantizeQ8_0Share : THREAD_OPCODES.quantizeQ8_KShare
+		const size = this.#host.size
+		const requested =
+			command.count === 1 && size >= 4
+				? Math.ceil(size / 2)
+				: command.count <= 8 && size >= 12
+					? size - 3
+					: size + 1
+		if (!this.#recording) {
+			if (parallel) {
+				const [input, output, columns, count] = buildQuantizeArguments(context, command)
+				this.#dispatch(quantizer, [input, output, columns], count, 1, size, false)
+			} else {
+				kernel.quantize(command)
+			}
+			const opcode = THREAD_OPCODES[renderMultiplyExport(command.format)]
+			const values = buildMultiplyArguments(context, command)
+			this.#dispatch(opcode, values, command.rows, KERNEL_BAND, requested, true)
+			return
 		}
-		if (kernel.context.module === undefined) kernel.multiply(command, 0, command.rows)
-		else {
-			const size = this.#host.size
-			const requested =
-				command.count === 1 && size >= 4
-					? Math.ceil(size / 2)
-					: command.count <= 8 && size >= 12
-						? size - 3
-						: size + 1
-			this.#dispatch(
-				THREAD_OPCODES[renderMultiplyExport(command.format)],
-				buildMultiplyArguments(kernel.context, command),
-				command.rows,
-				KERNEL_BAND,
-				requested,
-				(start, end) => kernel.multiply(command, start, end),
-			)
+		const quantized =
+			activation === 'F32' ? undefined : this.#guard(() => buildQuantizeArguments(context, command))
+		const values = this.#guard(() => buildMultiplyArguments(context, command))
+		const opcode = THREAD_OPCODES[renderMultiplyExport(command.format)]
+		this.#reserve(quantized === undefined ? 1 : 2)
+		if (quantized !== undefined) {
+			const [input, output, columns, count] = quantized
+			this.#record(quantizer, [input, output, columns], count, 1, parallel ? size : 1, !parallel)
 		}
+		this.#record(opcode, values, command.rows, KERNEL_BAND, requested, true)
 	}
 
 	/**
 	 * Runs a decoder's attention pass, one share of query heads and tokens per thread, or a vision
-	 * encoder's, one share of every tile's heads per worker, a tile holding up to `ATTEND_TILE`
+	 * encoder's, one share of every tile's heads per thread, a tile holding up to `ATTEND_TILE`
 	 * patches, and returns when every share is done.
+	 *
+	 * @remarks
+	 * A vision pass numbers its items in tile-heads, `0` to `Math.ceil(patches / ATTEND_TILE) *
+	 * heads`, so the calling thread runs its tail share through its own instance's `attendTile`
+	 * export, not through `Kernel.attend`, which numbers its items in patch-heads.
 	 *
 	 * @param command - The attention pass to run
 	 */
@@ -198,29 +266,27 @@ export class ThreadExecutor implements ExecutorInterface {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
 		if ('patches' in command) {
-			const [, , , , , heads] = buildVisionAttendArguments(context, command, 0)
-			if (context.module === undefined) kernel.attend(command, 0, command.patches * heads)
-			else {
-				const values = buildVisionTileArguments(context, command, 0, command.patches)
-				const total = Math.ceil(command.patches / ATTEND_TILE) * heads
-				this.#dispatch(THREAD_OPCODES.attendTile, values, total, 1)
+			const [, , , , , heads] = this.#guard(() => buildVisionAttendArguments(context, command, 0))
+			if (context.module === undefined || this.#instance === undefined) {
+				kernel.attend(command, 0, command.patches * heads)
+				return
 			}
+			const values = this.#guard(() =>
+				buildVisionTileArguments(context, command, 0, command.patches),
+			)
+			const total = Math.ceil(command.patches / ATTEND_TILE) * heads
+			this.#submit(THREAD_OPCODES.attendTile, values, total, 1, this.#host.size + 1, false, true)
 			return
 		}
-		checkVisionCommand(context, 'attend')
-		const total = command.count * context.architecture.queries
-		if (context.module === undefined || (command.count === 1 && command.past < 256)) {
+		const decoder = this.#requireDecoder(context, 'attend')
+		const total = command.count * decoder.architecture.queries
+		if (decoder.module === undefined) {
 			kernel.attend(command, 0, total)
-		} else {
-			this.#dispatch(
-				THREAD_OPCODES.attend,
-				buildAttendArguments(context, command),
-				total,
-				1,
-				this.#host.size + 1,
-				(start, end) => kernel.attend(command, start, end),
-			)
+			return
 		}
+		const values = this.#guard(() => buildAttendArguments(decoder, command))
+		const inline = command.count === 1 && command.past < 256
+		this.#submit(THREAD_OPCODES.attend, values, total, 1, this.#host.size + 1, inline, true)
 	}
 
 	/**
@@ -231,23 +297,17 @@ export class ThreadExecutor implements ExecutorInterface {
 	gate(command: GateCommand): void {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
-		checkVisionCommand(context, 'gate')
+		const decoder = this.#requireDecoder(context, 'gate')
 		const total = command.count * command.width
-		if (context.module === undefined || total < 4096) kernel.gate(command, 0, total)
-		else {
-			const requested =
-				total < 32_768 && this.#host.size >= 4
-					? Math.ceil(this.#host.size / 2)
-					: this.#host.size + 1
-			this.#dispatch(
-				THREAD_OPCODES.gate,
-				buildGateArguments(context, command),
-				total,
-				MEMORY_ALIGNMENT,
-				requested,
-				(start, end) => kernel.gate(command, start, end),
-			)
+		if (decoder.module === undefined) {
+			kernel.gate(command, 0, total)
+			return
 		}
+		const values = this.#guard(() => buildGateArguments(decoder, command))
+		const requested =
+			total < 32_768 && this.#host.size >= 4 ? Math.ceil(this.#host.size / 2) : this.#host.size + 1
+		const inline = total < 4096
+		this.#submit(THREAD_OPCODES.gate, values, total, MEMORY_ALIGNMENT, requested, inline, true)
 	}
 
 	/**
@@ -259,20 +319,22 @@ export class ThreadExecutor implements ExecutorInterface {
 	convolve(command: ConvolveCommand): void {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
-		checkVisionCommand(context, 'convolve')
-		const values = buildConvolveArguments(context, command)
+		const decoder = this.#requireDecoder(context, 'convolve')
+		const values = this.#guard(() => buildConvolveArguments(decoder, command))
 		const [, , , , channels] = values
-		if (context.module === undefined || command.count === 1) kernel.convolve(command, 0, channels)
-		else {
-			this.#dispatch(
-				THREAD_OPCODES.convolve,
-				values,
-				channels,
-				MEMORY_ALIGNMENT,
-				this.#host.size + 1,
-				(start, end) => kernel.convolve(command, start, end),
-			)
+		if (decoder.module === undefined) {
+			kernel.convolve(command, 0, channels)
+			return
 		}
+		this.#submit(
+			THREAD_OPCODES.convolve,
+			values,
+			channels,
+			MEMORY_ALIGNMENT,
+			this.#host.size + 1,
+			command.count === 1,
+			true,
+		)
 	}
 
 	/**
@@ -284,19 +346,18 @@ export class ThreadExecutor implements ExecutorInterface {
 	recur(command: RecurCommand): void {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
-		checkVisionCommand(context, 'recur')
-		const values = buildRecurArguments(context, command)
+		const decoder = this.#requireDecoder(context, 'recur')
+		const values = this.#guard(() => buildRecurArguments(decoder, command))
 		const [, , , , , heads] = values
-		if (context.module === undefined) kernel.recur(command, 0, heads)
-		else {
-			const requested =
-				command.count === 1 && this.#host.size >= 4
-					? Math.ceil(this.#host.size / 2)
-					: this.#host.size + 1
-			this.#dispatch(THREAD_OPCODES.recur, values, heads, 1, requested, (start, end) =>
-				kernel.recur(command, start, end),
-			)
+		if (decoder.module === undefined) {
+			kernel.recur(command, 0, heads)
+			return
 		}
+		const requested =
+			command.count === 1 && this.#host.size >= 4
+				? Math.ceil(this.#host.size / 2)
+				: this.#host.size + 1
+		this.#submit(THREAD_OPCODES.recur, values, heads, 1, requested, false, true)
 	}
 
 	/**
@@ -308,21 +369,24 @@ export class ThreadExecutor implements ExecutorInterface {
 	multiplyTranspose(command: MultiplyCommand): void {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.multiplyTranspose(command, 0, command.columns)
+			return
+		}
+		const values = this.#guard(() => buildMultiplyTransposeArguments(context, command))
 		const band =
 			command.format === 'F32' || command.format === 'BF16'
 				? 4
 				: GGUF_BLOCKS[command.format].elements
-		if (context.module === undefined) kernel.multiplyTranspose(command, 0, command.columns)
-		else {
-			this.#dispatch(
-				THREAD_OPCODES[renderMultiplyTransposeExport(command.format)],
-				buildMultiplyTransposeArguments(context, command),
-				command.columns,
-				band,
-				this.#host.size + 1,
-				(start, end) => kernel.multiplyTranspose(command, start, end),
-			)
-		}
+		this.#submit(
+			THREAD_OPCODES[renderMultiplyTransposeExport(command.format)],
+			values,
+			command.columns,
+			band,
+			this.#host.size + 1,
+			false,
+			true,
+		)
 	}
 
 	/**
@@ -334,18 +398,14 @@ export class ThreadExecutor implements ExecutorInterface {
 	normalize(command: NormalizeCommand): void {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
-		if (context.module === undefined || command.rows * command.width < 16_384) {
+		if (context.module === undefined) {
 			kernel.normalize(command, 0, command.rows)
 			return
 		}
-		this.#dispatch(
-			THREAD_OPCODES.normalize,
-			buildNormalizeArguments(context, command),
-			command.rows,
-			1,
-			this.#host.size + 1,
-			(start, end) => kernel.normalize(command, start, end),
-		)
+		const values = this.#guard(() => buildNormalizeArguments(context, command))
+		const inline = command.rows * command.width < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(THREAD_OPCODES.normalize, values, command.rows, 1, requested, inline, true)
 	}
 
 	/**
@@ -357,18 +417,12 @@ export class ThreadExecutor implements ExecutorInterface {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const total = command.count * command.heads
-		if (context.module === undefined || total <= 32) {
+		if (context.module === undefined) {
 			kernel.rotate(command, 0, total)
 			return
 		}
-		this.#dispatch(
-			THREAD_OPCODES.rotate,
-			buildRotateArguments(context, command),
-			total,
-			1,
-			this.#host.size + 1,
-			(start, end) => kernel.rotate(command, start, end),
-		)
+		const values = this.#guard(() => buildRotateArguments(context, command))
+		this.#submit(THREAD_OPCODES.rotate, values, total, 1, this.#host.size + 1, total <= 32, true)
 	}
 
 	/**
@@ -381,18 +435,12 @@ export class ThreadExecutor implements ExecutorInterface {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const total = command.count * command.rows
-		if (context.module === undefined || total <= 32) {
+		if (context.module === undefined) {
 			kernel.unit(command, 0, total)
 			return
 		}
-		this.#dispatch(
-			THREAD_OPCODES.unit,
-			buildUnitArguments(context, command),
-			total,
-			1,
-			this.#host.size + 1,
-			(start, end) => kernel.unit(command, start, end),
-		)
+		const values = this.#guard(() => buildUnitArguments(context, command))
+		this.#submit(THREAD_OPCODES.unit, values, total, 1, this.#host.size + 1, total <= 32, true)
 	}
 
 	/**
@@ -405,18 +453,12 @@ export class ThreadExecutor implements ExecutorInterface {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
 		const total = command.count * command.values
-		if (context.module === undefined || total <= 32) {
+		if (context.module === undefined) {
 			kernel.decay(command, 0, total)
 			return
 		}
-		this.#dispatch(
-			THREAD_OPCODES.decay,
-			buildDecayArguments(context, command),
-			total,
-			1,
-			this.#host.size + 1,
-			(start, end) => kernel.decay(command, start, end),
-		)
+		const values = this.#guard(() => buildDecayArguments(context, command))
+		this.#submit(THREAD_OPCODES.decay, values, total, 1, this.#host.size + 1, total <= 32, true)
 	}
 
 	/**
@@ -428,57 +470,171 @@ export class ThreadExecutor implements ExecutorInterface {
 	add(command: AddCommand): void {
 		const kernel = this.#requireKernel()
 		const { context } = kernel
-		if (context.module === undefined || command.length < 16_384) {
+		if (context.module === undefined) {
 			kernel.add(command, 0, command.length)
 			return
 		}
-		this.#dispatch(
-			THREAD_OPCODES.add,
-			buildAddArguments(context, command),
+		const values = this.#guard(() => buildAddArguments(context, command))
+		const { length } = command
+		const inline = length < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(THREAD_OPCODES.add, values, length, MEMORY_ALIGNMENT, requested, inline, true)
+	}
+
+	/**
+	 * Applies the table GELU in place over a vision encoder's slice, dispatching across threads when
+	 * `length >= 16384` in whole runs of `MEMORY_ALIGNMENT` elements.
+	 *
+	 * @param command - The activation command
+	 */
+	activate(command: ActivateCommand): void {
+		const kernel = this.#requireKernel()
+		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.activate(command, 0, command.length)
+			return
+		}
+		const values = this.#guard(() => buildActivateArguments(context, command))
+		const inline = command.length < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(
+			THREAD_OPCODES.activate,
+			values,
 			command.length,
 			MEMORY_ALIGNMENT,
-			this.#host.size + 1,
-			(start, end) => kernel.add(command, start, end),
+			requested,
+			inline,
+			true,
 		)
+	}
+
+	/**
+	 * Adds a bias vector in place to each row, dispatching rows across threads when
+	 * `count * width >= 16384`.
+	 *
+	 * @param command - The bias command
+	 */
+	bias(command: BiasCommand): void {
+		const kernel = this.#requireKernel()
+		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.bias(command, 0, command.count)
+			return
+		}
+		const values = this.#guard(() => buildBiasArguments(context, command))
+		const inline = command.count * command.width < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(THREAD_OPCODES.bias, values, command.count, 1, requested, inline, true)
+	}
+
+	/**
+	 * Runs layer normalization with gain and bias over rows, dispatching rows across threads when
+	 * `rows * width >= 16384`.
+	 *
+	 * @param command - The layer normalization command
+	 */
+	center(command: CenterCommand): void {
+		const kernel = this.#requireKernel()
+		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.center(command, 0, command.rows)
+			return
+		}
+		const values = this.#guard(() => buildCenterArguments(context, command))
+		const inline = command.rows * command.width < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(THREAD_OPCODES.center, values, command.rows, 1, requested, inline, true)
+	}
+
+	/**
+	 * Copies strided rows of kernel memory, keeping every bit pattern, dispatching rows across
+	 * threads when `count * width >= 16384` and the source and target rows do not overlap.
+	 *
+	 * @remarks
+	 * Overlapping rows copy in ascending order on the calling thread alone, so every source word is
+	 * read before it is written over.
+	 *
+	 * @param command - The row copy command
+	 */
+	copy(command: CopyCommand): void {
+		const kernel = this.#requireKernel()
+		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.copy(command, 0, command.count)
+			return
+		}
+		const values = this.#guard(() => buildCopyArguments(context, command))
+		const extent = (command.count - 1) * command.stride + command.width
+		const reach = (command.count - 1) * command.pitch + command.width
+		const overlaps =
+			command.target < command.source + extent && command.source < command.target + reach
+		const inline = overlaps || command.count * command.width < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(THREAD_OPCODES.copy, values, command.count, 1, requested, inline, true)
+	}
+
+	/**
+	 * Opens command recording, so each later command validates and queues in the command ring until
+	 * `execute`; a no-op while recording is open or when the context carries no module.
+	 */
+	defer(): void {
+		const kernel = this.#requireKernel()
+		if (kernel.context.module === undefined || this.#recording) return
+		this.#recording = true
+		this.#count = 0
+	}
+
+	/**
+	 * Runs every recorded command to completion, in order, and closes recording; a no-op when no
+	 * command is recorded.
+	 */
+	execute(): void {
+		this.#requireKernel()
+		this.#flush(false)
 	}
 
 	/**
 	 * Quantizes shared MoE input rows once, then fans all `count * active` routed `(token, slot)`
 	 * expert evaluations across threads in a single wakeup.
 	 *
+	 * @remarks
+	 * While recording is open, it executes the recorded commands first, which closes recording.
+	 *
 	 * @param command - The mixture-of-experts pass to run
 	 */
 	experts(command: ExpertCommand): void {
 		const kernel = this.#requireKernel()
-		const { context } = kernel
-		checkVisionCommand(context, 'experts')
+		const decoder = this.#requireDecoder(kernel.context, 'experts')
+		if (this.#recording) this.execute()
 		kernel.quantize(command)
 		const total = command.count * command.active
-		if (context.module === undefined) {
+		if (decoder.module === undefined) {
 			kernel.experts(command, 0, total)
 			if (command.weights !== undefined && command.target !== undefined) {
 				kernel.scatterExperts(command, 0, command.count)
 			}
 			return
 		}
-		this.#dispatch(
-			THREAD_OPCODES.experts,
-			buildExpertArguments(context, command),
-			total,
-			1,
-			this.#host.size + 1,
-			(start, end) => kernel.experts(command, start, end),
-		)
+		const values = buildExpertArguments(decoder, command)
+		this.#dispatch(THREAD_OPCODES.experts, values, total, 1, this.#host.size + 1, true)
 		if (command.weights !== undefined && command.target !== undefined) {
 			kernel.scatterExperts(command, 0, command.count)
 		}
 	}
 
-	/** Stops every worker and destroys the host; a second call does nothing. */
+	/**
+	 * Discards any open recording, stops every worker, and destroys the host; a second call does
+	 * nothing.
+	 */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
 		this.#destroyed = true
+		this.#recording = false
+		this.#count = 0
+		this.#fns = undefined
+		this.#arity = undefined
 		this.#kernel = undefined
+		this.#instance = undefined
 		this.#fault = undefined
 		this.#send(THREAD_OPCODES.stop, this.#host.size)
 		await this.#host.destroy()
@@ -491,24 +647,423 @@ export class ThreadExecutor implements ExecutorInterface {
 		return kernel
 	}
 
+	// Checks that a command runs on a decoder context, discarding an open recording when it does not.
+	#requireDecoder(context: ExecutorContext | VisionContext, name: string): ExecutorContext {
+		try {
+			checkVisionCommand(context, name)
+		} catch (error) {
+			this.#discard()
+			throw error
+		}
+		return context
+	}
+
+	// Builds a command's arguments; while recording, a refusal discards the open ring first.
+	#guard<T>(build: () => T): T {
+		if (!this.#recording) return build()
+		try {
+			return build()
+		} catch (error) {
+			this.#discard()
+			throw error
+		}
+	}
+
+	// Closes recording and drops every recorded command without running it.
+	#discard(): void {
+		this.#recording = false
+		this.#count = 0
+	}
+
+	// Executes the recorded commands and reopens recording when `needed` more overflow the ring.
+	#reserve(needed: number): void {
+		if (this.#count + needed > RING_LIMIT) this.#flush(true)
+	}
+
+	// Writes one command descriptor into the ring, with the share count `#dispatch` would pick:
+	// positive when the calling thread runs the tail share, negative when workers run every share.
+	#record(
+		opcode: number,
+		values: readonly number[],
+		total: number,
+		band: number,
+		requested: number,
+		caller: boolean,
+	): void {
+		const size = this.#host.size
+		const maxShares = Math.max(1, Math.min(Math.ceil(total / band), caller ? size + 1 : size))
+		const shares = Math.max(1, Math.min(maxShares, requested))
+		const view = this.#ringView
+		const base = this.#count * RING_STRIDE
+		view[base + RING_FIELDS.opcode] = opcode
+		view[base + RING_FIELDS.shares] = caller ? shares : -shares
+		view[base + RING_FIELDS.total] = total
+		view[base + RING_FIELDS.band] = band
+		for (const [index, value] of values.entries()) {
+			view[base + RING_FIELDS.arguments + index] = value
+		}
+		this.#count += 1
+	}
+
+	// Records a validated command while recording, else runs it: on the calling thread alone when
+	// `inline`, otherwise through the single-command protocol.
+	#submit(
+		opcode: number,
+		values: readonly number[],
+		total: number,
+		band: number,
+		requested: number,
+		inline: boolean,
+		caller: boolean,
+	): void {
+		if (this.#recording) {
+			this.#reserve(1)
+			this.#record(opcode, values, total, band, inline ? 1 : requested, inline || caller)
+			return
+		}
+		if (inline) {
+			try {
+				this.#call(opcode, values, 0, 0, total)
+			} catch (error) {
+				const fault = this.#toCallerFault(error)
+				this.#fault = fault
+				throw fault
+			}
+		} else this.#dispatch(opcode, values, total, band, requested, caller)
+	}
+
+	// Runs one share on the calling thread through the export table by a direct call of the export's
+	// fixed arity, reading the arguments from `source` at `base`.
+	#call(
+		opcode: number,
+		source: Int32Array | readonly number[],
+		at: number,
+		start: number,
+		end: number,
+	): void {
+		const fn = this.#fns?.[opcode]
+		const count = this.#arity?.[opcode]
+		if (fn === undefined || count === undefined || count < 0) {
+			throw new InferError(`The kernel module exports no function for opcode ${opcode}.`, {
+				code: 'ARGUMENT',
+				context: { opcode },
+			})
+		}
+		switch (count) {
+			case 1:
+				fn(source[at] ?? 0, start, end)
+				return
+			case 2:
+				fn(source[at] ?? 0, source[at + 1] ?? 0, start, end)
+				return
+			case 3:
+				fn(source[at] ?? 0, source[at + 1] ?? 0, source[at + 2] ?? 0, start, end)
+				return
+			case 5:
+				fn(
+					source[at] ?? 0,
+					source[at + 1] ?? 0,
+					source[at + 2] ?? 0,
+					source[at + 3] ?? 0,
+					source[at + 4] ?? 0,
+					start,
+					end,
+				)
+				return
+			case 6:
+				fn(
+					source[at] ?? 0,
+					source[at + 1] ?? 0,
+					source[at + 2] ?? 0,
+					source[at + 3] ?? 0,
+					source[at + 4] ?? 0,
+					source[at + 5] ?? 0,
+					start,
+					end,
+				)
+				return
+			case 7:
+				fn(
+					source[at] ?? 0,
+					source[at + 1] ?? 0,
+					source[at + 2] ?? 0,
+					source[at + 3] ?? 0,
+					source[at + 4] ?? 0,
+					source[at + 5] ?? 0,
+					source[at + 6] ?? 0,
+					start,
+					end,
+				)
+				return
+			case 8:
+				fn(
+					source[at] ?? 0,
+					source[at + 1] ?? 0,
+					source[at + 2] ?? 0,
+					source[at + 3] ?? 0,
+					source[at + 4] ?? 0,
+					source[at + 5] ?? 0,
+					source[at + 6] ?? 0,
+					source[at + 7] ?? 0,
+					start,
+					end,
+				)
+				return
+			case 9:
+				fn(
+					source[at] ?? 0,
+					source[at + 1] ?? 0,
+					source[at + 2] ?? 0,
+					source[at + 3] ?? 0,
+					source[at + 4] ?? 0,
+					source[at + 5] ?? 0,
+					source[at + 6] ?? 0,
+					source[at + 7] ?? 0,
+					source[at + 8] ?? 0,
+					start,
+					end,
+				)
+				return
+			case 12:
+				fn(
+					source[at] ?? 0,
+					source[at + 1] ?? 0,
+					source[at + 2] ?? 0,
+					source[at + 3] ?? 0,
+					source[at + 4] ?? 0,
+					source[at + 5] ?? 0,
+					source[at + 6] ?? 0,
+					source[at + 7] ?? 0,
+					source[at + 8] ?? 0,
+					source[at + 9] ?? 0,
+					source[at + 10] ?? 0,
+					source[at + 11] ?? 0,
+					start,
+					end,
+				)
+				return
+			default:
+				throw new InferError(
+					`The kernel export for opcode ${opcode} takes ${count} arguments, which no fixed-arity call covers.`,
+					{ code: 'ARGUMENT', context: { opcode, arity: count } },
+				)
+		}
+	}
+
+	// Closes recording, runs the recorded commands, and reopens recording when `reopen` is true. A
+	// fault leaves recording closed.
+	#flush(reopen: boolean): void {
+		this.#recording = false
+		const length = this.#count
+		this.#count = 0
+		if (length > 0) this.#replay(length)
+		this.#recording = reopen
+	}
+
+	// Runs `length` recorded commands: inline when the calling thread holds every share, as one
+	// single-command dispatch when there is one command, and as a command ring otherwise.
+	#replay(length: number): void {
+		const view = this.#ringView
+		let workerCount = 0
+		for (let k = 0; k < length; k += 1) {
+			const shares = view[k * RING_STRIDE + RING_FIELDS.shares] ?? 0
+			workerCount = Math.max(workerCount, shares < 0 ? -shares : shares - 1)
+		}
+		if (workerCount === 0) {
+			try {
+				for (let k = 0; k < length; k += 1) {
+					const base = k * RING_STRIDE
+					const opcode = view[base + RING_FIELDS.opcode] ?? 0
+					const total = view[base + RING_FIELDS.total] ?? 0
+					this.#call(opcode, view, base + RING_FIELDS.arguments, 0, total)
+				}
+			} catch (error) {
+				const fault = this.#toCallerFault(error)
+				this.#fault = fault
+				throw fault
+			}
+			return
+		}
+		if (length === 1) {
+			const opcode = view[RING_FIELDS.opcode] ?? 0
+			const shares = view[RING_FIELDS.shares] ?? 0
+			const count = Math.max(0, this.#arity?.[opcode] ?? 0)
+			const values = Array.from(view.subarray(RING_FIELDS.arguments, RING_FIELDS.arguments + count))
+			const total = view[RING_FIELDS.total] ?? 0
+			const band = view[RING_FIELDS.band] ?? 1
+			this.#dispatch(opcode, values, total, band, Math.abs(shares), shares > 0)
+			return
+		}
+		this.#executeRing(length, workerCount)
+	}
+
+	// Publishes the recorded commands as one ring: pre-scans the calling thread's shares, wakes
+	// workers `[0, workerCount)` once, runs each caller share after `progress` reaches its command,
+	// and returns when `progress` reaches `length`.
+	#executeRing(length: number, workerCount: number): void {
+		if (this.#fault !== undefined) throw this.#fault
+		const control = this.#control
+		const size = this.#host.size
+		const ready = Atomics.load(control, CONTROL_SLOTS.ready)
+		if (ready !== size) {
+			throw new InferError(
+				`${ready} of ${size} worker threads are running; start the executor again after destroying it.`,
+				{ code: 'THREAD', context: { ready, size } },
+			)
+		}
+		const view = this.#ringView
+		const plan = this.#plan
+		const stride = RING_STRIDE + 1
+		let planned = 0
+		for (let k = 0; k < length; k += 1) {
+			const base = k * RING_STRIDE
+			const shares = view[base + RING_FIELDS.shares] ?? 0
+			if (shares <= 0) continue
+			const total = view[base + RING_FIELDS.total] ?? 0
+			const band = view[base + RING_FIELDS.band] ?? 1
+			const at = planned * stride
+			plan[at] = k
+			plan[at + 1] = view[base + RING_FIELDS.opcode] ?? 0
+			plan[at + 2] = shares
+			plan[at + 3] = shares === 1 ? 0 : computeShare(total, shares - 1, shares, band)
+			plan[at + 4] = total
+			plan.set(view.subarray(base + RING_FIELDS.arguments, base + RING_STRIDE), at + 5)
+			planned += 1
+		}
+		const spin = workerCount < size || size <= 4 ? 1 : 0
+		const progressSlot = CONTROL_SLOTS.arguments + RING_SLOTS.progress
+		const sleepersSlot = CONTROL_SLOTS.arguments + RING_SLOTS.sleepers
+		const arrivedSlot = CONTROL_SLOTS.arguments + RING_SLOTS.arrived
+		Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.length, length)
+		Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.participants, workerCount + 1)
+		Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.spin, spin)
+		Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.abort, 0)
+		Atomics.store(control, sleepersSlot, 0)
+		Atomics.store(control, progressSlot, 0)
+		Atomics.store(control, arrivedSlot, 0)
+		Atomics.store(control, CONTROL_SLOTS.bounds + size + 1, workerCount)
+		Atomics.store(control, CONTROL_SLOTS.done, 0)
+		const deadline = performance.now() + THREAD_TIMEOUT
+		this.#send(THREAD_OPCODES.ring, workerCount)
+		for (let p = 0; p < planned; p += 1) {
+			const at = p * stride
+			const k = plan[at] ?? 0
+			const opcode = plan[at + 1] ?? 0
+			const shares = plan[at + 2] ?? 0
+			const start = plan[at + 3] ?? 0
+			const end = plan[at + 4] ?? 0
+			this.#settleRing(k, length, spin, deadline, workerCount)
+			try {
+				if (end > start) this.#call(opcode, plan, at + 5, start, end)
+			} catch (error) {
+				this.#abortRing(error, workerCount)
+			}
+			if (shares === 1 || Atomics.add(control, arrivedSlot, 1) + 1 === shares) {
+				Atomics.store(control, arrivedSlot, 0)
+				Atomics.store(control, progressSlot, k + 1)
+				if (Atomics.load(control, sleepersSlot) > 0) Atomics.notify(control, progressSlot)
+			}
+		}
+		this.#settleRing(length, length, spin, deadline, workerCount)
+	}
+
+	// Waits for `progress` to reach `target`, turning a worker fault into an aborted, drained, and
+	// latched ring fault; a timeout, already latched and not drained, passes through.
+	#settleRing(
+		target: number,
+		length: number,
+		spin: number,
+		deadline: number,
+		workerCount: number,
+	): void {
+		try {
+			this.#waitProgress(target, length, spin, deadline)
+		} catch (error) {
+			if (error === this.#fault) throw error
+			this.#abortRing(error, workerCount)
+		}
+	}
+
+	// Aborts the open ring after a caller or worker fault: raises `abort`, wakes every parked
+	// participant, latches the fault, and drains the woken workers before throwing it.
+	#abortRing(error: unknown, workerCount: number): never {
+		const control = this.#control
+		const progressSlot = CONTROL_SLOTS.arguments + RING_SLOTS.progress
+		Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.abort, 1)
+		Atomics.store(control, progressSlot, -1)
+		Atomics.notify(control, progressSlot)
+		const fault = this.#toCallerFault(error)
+		this.#fault = fault
+		this.#drainQuietly(workerCount)
+		throw fault
+	}
+
+	// Blocks until `progress` equals `target`: spins first, then parks through the host's wait on the
+	// control array. A negative `progress` surfaces the host's worker fault; the deadline aborts the
+	// ring and latches a timeout fault with no drain.
+	#waitProgress(target: number, length: number, spin: number, deadline: number): void {
+		const control = this.#control
+		const progressSlot = CONTROL_SLOTS.arguments + RING_SLOTS.progress
+		const sleepersSlot = CONTROL_SLOTS.arguments + RING_SLOTS.sleepers
+		if (Atomics.load(control, progressSlot) === target) return
+		const spinStart = performance.now()
+		for (let spins = 0; ; spins += 1) {
+			const seen = Atomics.load(control, progressSlot)
+			if (seen === target || seen < 0) break
+			if (spin === 0 && spins >= 63) break
+			if (spin === 1 && (spins & 255) === 255 && performance.now() - spinStart >= THREAD_SPIN_MS) {
+				break
+			}
+		}
+		for (;;) {
+			const seen = Atomics.load(control, progressSlot)
+			if (seen === target) return
+			if (seen < 0) {
+				this.#host.wait(control, progressSlot, seen, 0)
+				throw new InferError('A worker thread failed during the command ring.', {
+					code: 'THREAD',
+					context: { progress: seen, length },
+				})
+			}
+			const remaining = deadline - performance.now()
+			if (remaining <= 0) {
+				Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.abort, 1)
+				Atomics.store(control, progressSlot, -1)
+				Atomics.notify(control, progressSlot)
+				const fault = new InferError(
+					`The command ring timed out at command ${seen} of ${length} within ${THREAD_TIMEOUT} ms.`,
+					{ code: 'THREAD', context: { progress: seen, length } },
+				)
+				this.#fault = fault
+				throw fault
+			}
+			Atomics.add(control, sleepersSlot, 1)
+			try {
+				const current = Atomics.load(control, progressSlot)
+				if (current !== target && current >= 0) {
+					this.#host.wait(control, progressSlot, current, remaining)
+				}
+			} finally {
+				Atomics.sub(control, sleepersSlot, 1)
+			}
+		}
+	}
+
 	// Writes a command's arguments, share bounds, and active worker count, advances per-worker wake
-	// slots for `[0, workerCount)`, runs the calling thread's tail share when supplied, and waits
-	// until every active worker has completed before returning or latching any caller/worker fault.
+	// slots for `[0, workerCount)`, runs the calling thread's tail share when `caller` is true, and
+	// waits until every active worker has completed before returning or latching any fault.
 	#dispatch(
 		opcode: number,
 		values: readonly number[],
 		total: number,
 		band: number,
-		requested: number = this.#host.size + 1,
-		runCaller?: (start: number, end: number) => void,
+		requested: number,
+		caller: boolean,
 	): void {
 		if (this.#fault !== undefined) throw this.#fault
 		const control = this.#control
 		const size = this.#host.size
-		const maxShares = Math.max(
-			1,
-			Math.min(Math.ceil(total / band), runCaller === undefined ? size : size + 1),
-		)
+		const maxShares = Math.max(1, Math.min(Math.ceil(total / band), caller ? size + 1 : size))
 		const shares = Math.max(1, Math.min(maxShares, requested))
 		const ready = Atomics.load(control, CONTROL_SLOTS.ready)
 		if (ready !== size) {
@@ -517,9 +1072,9 @@ export class ThreadExecutor implements ExecutorInterface {
 				{ code: 'THREAD', context: { ready, size } },
 			)
 		}
-		if (runCaller !== undefined && shares === 1) {
+		if (caller && shares === 1) {
 			try {
-				runCaller(0, total)
+				this.#call(opcode, values, 0, 0, total)
 			} catch (error) {
 				const fault = this.#toCallerFault(error)
 				this.#fault = fault
@@ -527,7 +1082,7 @@ export class ThreadExecutor implements ExecutorInterface {
 			}
 			return
 		}
-		const workerCount = runCaller === undefined ? shares : shares - 1
+		const workerCount = caller ? shares - 1 : shares
 		for (const [index, value] of values.entries()) {
 			Atomics.store(control, CONTROL_SLOTS.arguments + index, value)
 		}
@@ -539,7 +1094,7 @@ export class ThreadExecutor implements ExecutorInterface {
 		Atomics.store(control, CONTROL_SLOTS.bounds + size + 1, workerCount)
 		Atomics.store(control, CONTROL_SLOTS.done, 0)
 		this.#send(opcode, workerCount)
-		if (runCaller === undefined) {
+		if (!caller) {
 			try {
 				this.#settle(workerCount)
 			} catch (error) {
@@ -550,19 +1105,20 @@ export class ThreadExecutor implements ExecutorInterface {
 			return
 		}
 		const callerStart = computeShare(total, workerCount, shares, band)
-		this.#runTail(workerCount, callerStart, total, runCaller)
+		this.#runTail(opcode, values, workerCount, callerStart, total)
 	}
 
 	// Executes the calling thread's tail share `[start, end)` while workers run `[0, workerCount)`,
 	// draining all active workers in every unwind path and latching the executor fail-closed on fault.
 	#runTail(
+		opcode: number,
+		values: readonly number[],
 		workerCount: number,
 		start: number,
 		end: number,
-		runCaller: (start: number, end: number) => void,
 	): void {
 		try {
-			if (end > start) runCaller(start, end)
+			if (end > start) this.#call(opcode, values, 0, start, end)
 		} catch (error) {
 			const fault = this.#toCallerFault(error)
 			this.#fault = fault

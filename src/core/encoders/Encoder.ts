@@ -24,7 +24,6 @@ import {
 	computeVisionLayout,
 	digestBytes,
 	rotatePatchRows,
-	writeLayerNormRows,
 	writePatchRows,
 	yieldTurn,
 } from '../helpers.js'
@@ -50,9 +49,17 @@ import {
  * Then the final layer normalization, and the merger: each token's `merge * merge` patch rows read as
  * one row, the hidden projection with its bias, the GELU, and the output projection with its bias,
  * which writes one row of `projection` values per token in raster order of the token grid. The
- * executor runs the projections and the attention, the attention in the arithmetic `attendRows`
- * states where the context carries no module, and through the module's `attendTile` export where it
- * carries one; the calling thread runs the rest, in the arithmetic each helper states.
+ * executor runs the projections, the attention, the residual sums where it has an `add`, the
+ * biases where it has a `bias`, the layer normalizations where it has a `center`, and the GELU
+ * where it has an `activate`; it runs the attention in the arithmetic `attendRows` states where the
+ * context carries no module, and through the module's `attendTile` export where it carries one.
+ * The calling thread runs the rest, and each of those passes the executor lacks, in the same
+ * arithmetic, so both paths give the same bits. Without a `center`, its layer normalization keeps
+ * one centered row, which the constructor allocates and `destroy` releases, so no row allocates.
+ *
+ * The constructor writes the 65,536-entry half-precision GELU table `buildGELUTable` builds into the
+ * memory at the `table` offset `computeVisionLayout` places, a single copy that the executor's
+ * `activate` and the calling thread's GELU both read.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation
  * rows. Each encode checks its signal and `destroy` when its turn comes, and yields to the host
@@ -76,8 +83,8 @@ export class Encoder implements EncoderInterface {
 	readonly #layout: VisionLayout
 	readonly #view: Float32Array
 	readonly #words: Uint32Array
-	readonly #table: Float32Array
 	readonly #encodes = new Set<Promise<ImageEmbedding>>()
+	#centered: Float32Array | undefined
 	#destroyed = false
 
 	/**
@@ -85,7 +92,9 @@ export class Encoder implements EncoderInterface {
 	 * projector's weights.
 	 *
 	 * @remarks
-	 * Thrown with the `ARGUMENT` code as `checkEncoderOptions` states.
+	 * Thrown with the `ARGUMENT` code as `checkEncoderOptions` states. It writes the GELU table into
+	 * the memory at the layout's `table` offset, and allocates the centered row only for an executor
+	 * without a `center`.
 	 *
 	 * @param options - The vision context the executor started on, where the projector's weights sit
 	 * in its memory, the started executor, which the encoder then owns, and the projector file's
@@ -101,7 +110,11 @@ export class Encoder implements EncoderInterface {
 		this.#layout = computeVisionLayout(context.projector, context.limit)
 		this.#view = new Float32Array(context.memory.buffer)
 		this.#words = new Uint32Array(context.memory.buffer)
-		this.#table = buildGELUTable()
+		if (this.#view.length >= this.#layout.table + 0x1_0000) {
+			this.#view.set(buildGELUTable(), this.#layout.table)
+		}
+		this.#centered =
+			executor.center === undefined ? new Float32Array(context.projector.dimension) : undefined
 	}
 
 	get projector(): Projector {
@@ -147,6 +160,7 @@ export class Encoder implements EncoderInterface {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		await Promise.allSettled(Array.from(this.#encodes))
+		this.#centered = undefined
 		await this.#executor.destroy()
 	}
 
@@ -234,37 +248,76 @@ export class Encoder implements EncoderInterface {
 	}
 
 	// Writes the residual rows layer-normalized with a normalization's gain and bias into the normed
-	// rows.
+	// rows: through the executor's `center` where it has one, and otherwise on the calling thread in
+	// the arithmetic `writeLayerNormRows` states, over one centered row the encoder keeps.
 	#normalize(norm: NormLayout, count: number): void {
 		const { dimension, epsilon } = this.#context.projector
 		const { residual, normed } = this.#layout
-		writeLayerNormRows(
-			this.#view,
-			norm.gain / 4,
-			norm.bias / 4,
-			residual,
-			normed,
-			count,
-			dimension,
-			epsilon,
-		)
+		if (this.#executor.center !== undefined) {
+			this.#executor.center({
+				gain: norm.gain,
+				bias: norm.bias,
+				source: residual,
+				target: normed,
+				rows: count,
+				width: dimension,
+				epsilon,
+			})
+			return
+		}
+		const view = this.#view
+		const gain = norm.gain / 4
+		const bias = norm.bias / 4
+		const centered = this.#centered ?? new Float32Array(dimension)
+		for (let row = 0; row < count; row += 1) {
+			const start = residual + row * dimension
+			let sum = 0
+			for (let lane = 0; lane < dimension; lane += 1) sum += view[start + lane] ?? 0
+			const mean = Math.fround(Math.fround(sum) / dimension)
+			let squares = 0
+			for (let lane = 0; lane < dimension; lane += 1) {
+				centered[lane] = (view[start + lane] ?? 0) - mean
+				squares += Math.fround((centered[lane] ?? 0) * (centered[lane] ?? 0))
+			}
+			const scale = Math.fround(
+				1 / Math.fround(Math.sqrt(Math.fround(Math.fround(squares / dimension) + epsilon))),
+			)
+			for (let lane = 0; lane < dimension; lane += 1) {
+				view[normed + row * dimension + lane] =
+					Math.fround(Math.fround((centered[lane] ?? 0) * scale) * (view[gain + lane] ?? 0)) +
+					(view[bias + lane] ?? 0)
+			}
+		}
 	}
 
-	// Adds `length` elements from `source` into the residual rows, in single precision.
+	// Adds `length` elements from `source` into the residual rows: through the executor's `add` where
+	// it has one, and in single precision on the calling thread otherwise.
 	#add(source: number, length: number): void {
-		const view = this.#view
 		const { residual } = this.#layout
+		if (this.#executor.add !== undefined) {
+			this.#executor.add({ base: residual, source, length })
+			return
+		}
+		const view = this.#view
 		for (let index = 0; index < length; index += 1) {
 			view[residual + index] = (view[residual + index] ?? 0) + (view[source + index] ?? 0)
 		}
 	}
 
-	// Adds a bias at a byte offset to each of `count` rows of `width` elements, in single precision.
+	// Adds a bias at a byte offset to each of `count` rows of `width` elements: through the
+	// executor's `bias` where it has one, and in single precision on the calling thread otherwise.
 	#shift(bias: number, target: number, width: number, count: number): void {
+		if (this.#executor.bias !== undefined) {
+			this.#executor.bias({ bias, target, width, count })
+			return
+		}
 		const view = this.#view
 		const gain = bias / 4
-		for (let index = 0; index < count * width; index += 1) {
-			view[target + index] = (view[target + index] ?? 0) + (view[gain + (index % width)] ?? 0)
+		for (let row = 0; row < count; row += 1) {
+			const start = target + row * width
+			for (let lane = 0; lane < width; lane += 1) {
+				view[start + lane] = (view[start + lane] ?? 0) + (view[gain + lane] ?? 0)
+			}
 		}
 	}
 
@@ -277,11 +330,17 @@ export class Encoder implements EncoderInterface {
 		}
 	}
 
-	// Replaces `length` elements in place with their GELU, read from the encoder's half-precision table.
+	// Replaces `length` elements in place with their GELU, read from the half-precision table in the
+	// memory: through the executor's `activate` where it has one, and on the calling thread
+	// otherwise.
 	#activate(offset: number, length: number): void {
+		if (this.#executor.activate !== undefined) {
+			this.#executor.activate({ target: offset, length })
+			return
+		}
 		const view = this.#view
 		const words = this.#words
-		const table = this.#table
+		const table = view.subarray(this.#layout.table, this.#layout.table + 0x1_0000)
 		for (let index = 0; index < length; index += 1) {
 			view[offset + index] = computeTableGELU(
 				table,

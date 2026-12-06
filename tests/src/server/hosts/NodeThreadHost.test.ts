@@ -27,6 +27,7 @@ import {
 	createBlockContext,
 	createContext,
 	createProgramHost,
+	createVisionContext,
 	EXITING_PROGRAM,
 	FAULTING_PROGRAMS,
 	MALFORMED_PROGRAMS,
@@ -62,6 +63,67 @@ const GATED = GATE.count * GATE.width
 // The bound a wait blocked on a failed worker would otherwise sit out, in milliseconds: short
 // enough that a wait the failure does not wake still ends inside the test's own timeout.
 const FAULT_WAIT = 3_000
+// A shared-memory module whose `bias` returns and whose `copy` traps on the share starting at row 0,
+// which worker 0 holds, so a ring of the two faults on a worker after its first command.
+const WORKER_TRAP_RING_BYTES = Uint8Array.from([
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+	// Type section: type 0 (5 x i32) -> () for bias, type 1 (7 x i32) -> () for copy
+	0x01, 0x13, 0x02, 0x60, 0x05, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x07, 0x7f, 0x7f, 0x7f,
+	0x7f, 0x7f, 0x7f, 0x7f, 0x00,
+	// Import section: env.memory (shared, min=0, max=65536)
+	0x02, 0x12, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x03,
+	0x00, 0x80, 0x80, 0x04,
+	// Function section: func 0 -> type 0, func 1 -> type 1
+	0x03, 0x03, 0x02, 0x00, 0x01,
+	// Export section: "bias" -> func 0, "copy" -> func 1
+	0x07, 0x0f, 0x02, 0x04, 0x62, 0x69, 0x61, 0x73, 0x00, 0x00, 0x04, 0x63, 0x6f, 0x70, 0x79, 0x00,
+	0x01,
+	// Code section: bias returns; copy runs unreachable when its start (local 5) is 0
+	0x0a, 0x0e, 0x02, 0x02, 0x00, 0x0b, 0x09, 0x00, 0x20, 0x05, 0x45, 0x04, 0x40, 0x00, 0x0b, 0x0b,
+])
+// The same module, but `copy` traps on the share ending at row 2, the calling thread's tail share of
+// a two-share copy.
+const CALLER_TRAP_RING_BYTES = Uint8Array.from([
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+	// Type section: type 0 (5 x i32) -> () for bias, type 1 (7 x i32) -> () for copy
+	0x01, 0x13, 0x02, 0x60, 0x05, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x07, 0x7f, 0x7f, 0x7f,
+	0x7f, 0x7f, 0x7f, 0x7f, 0x00,
+	// Import section: env.memory (shared, min=0, max=65536)
+	0x02, 0x12, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x03,
+	0x00, 0x80, 0x80, 0x04,
+	// Function section: func 0 -> type 0, func 1 -> type 1
+	0x03, 0x03, 0x02, 0x00, 0x01,
+	// Export section: "bias" -> func 0, "copy" -> func 1
+	0x07, 0x0f, 0x02, 0x04, 0x62, 0x69, 0x61, 0x73, 0x00, 0x00, 0x04, 0x63, 0x6f, 0x70, 0x79, 0x00,
+	0x01,
+	// Code section: bias returns; copy runs unreachable when its end (local 6) is 2
+	0x0a, 0x10, 0x02, 0x02, 0x00, 0x0b, 0x0b, 0x00, 0x20, 0x06, 0x41, 0x02, 0x46, 0x04, 0x40, 0x00,
+	0x0b, 0x0b,
+])
+// The same module, but `bias` parks worker 0's share, the one starting at row 0, in
+// `memory.atomic.wait32` on byte 0 for up to 2 s while that word holds 0, and `copy` returns.
+const STALL_RING_BYTES = Uint8Array.from([
+	0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+	// Type section: type 0 (5 x i32) -> () for bias, type 1 (7 x i32) -> () for copy
+	0x01, 0x13, 0x02, 0x60, 0x05, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x07, 0x7f, 0x7f, 0x7f,
+	0x7f, 0x7f, 0x7f, 0x7f, 0x00,
+	// Import section: env.memory (shared, min=0, max=65536)
+	0x02, 0x12, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x03,
+	0x00, 0x80, 0x80, 0x04,
+	// Function section: func 0 -> type 0, func 1 -> type 1
+	0x03, 0x03, 0x02, 0x00, 0x01,
+	// Export section: "bias" -> func 0, "copy" -> func 1
+	0x07, 0x0f, 0x02, 0x04, 0x62, 0x69, 0x61, 0x73, 0x00, 0x00, 0x04, 0x63, 0x6f, 0x70, 0x79, 0x00,
+	0x01,
+	// Code section: bias waits on word 0 for 2_000_000_000 ns when its start (local 3) is 0; copy
+	// returns
+	0x0a, 0x1c, 0x02, 0x17, 0x00, 0x20, 0x03, 0x45, 0x04, 0x40, 0x41, 0x00, 0x41, 0x00, 0x42, 0x80,
+	0xa8, 0xd6, 0xb9, 0x07, 0xfe, 0x01, 0x02, 0x00, 0x1a, 0x0b, 0x0b, 0x02, 0x00, 0x0b,
+])
+// The ring commands the fault cases record: a 4-row bias every thread shares, and a disjoint 4-row
+// copy, each 16,384 elements, so neither runs on the calling thread alone.
+const RING_BIAS = { bias: 0, target: 4096, width: 4096, count: 4 }
+const RING_COPY = { source: 4096, target: 20_480, width: 4096, count: 4, stride: 4096, pitch: 4096 }
 
 describe('NodeThreadHost', () => {
 	it('sizes itself to one fewer than logical processors by default, or as told', () => {
@@ -1062,5 +1124,363 @@ describe('NodeThreadHost', () => {
 		).toBe(true)
 		// The scatter wrote the target rows, so the match is not two untouched copies.
 		expect(matchesBits(readRegion(moeThreaded.memory, targets, 4 * 32), targetsBefore)).toBe(false)
+	})
+
+	it('runs a ring of a parallel and a caller-only Q8_0 quantize and multiply on three workers to serial bits', async () => {
+		// 64 rows of 576 columns reach 36,864 elements, so the wide multiply's quantize splits across
+		// the workers, while the 4-row multiply's quantize runs on the calling thread alone.
+		const threaded = createBlockContext('Q8_0', 64, { strict: true, shared: true })
+		const single = createBlockContext('Q8_0', 64, { strict: true, shared: true })
+		const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+		const executor = new ThreadExecutor(new NodeThreadHost({ size: 3, timeout: 10_000 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded.context)
+		await serial.start(single.context)
+		const wide = threaded.command
+		const small = { ...wide, count: 4, output: wide.output + BLOCK_LIMIT * wide.rows }
+		executor.defer()
+		executor.multiply(wide)
+		executor.multiply(small)
+		executor.execute()
+		serial.multiply(wide)
+		serial.multiply(small)
+		expect(
+			matchesBits(
+				readRegion(
+					threaded.context.memory,
+					layout.activations + wide.output,
+					wide.count * wide.rows,
+				),
+				readRegion(single.context.memory, layout.activations + wide.output, wide.count * wide.rows),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(
+					threaded.context.memory,
+					layout.activations + small.output,
+					small.count * small.rows,
+				),
+				readRegion(
+					single.context.memory,
+					layout.activations + small.output,
+					small.count * small.rows,
+				),
+			),
+		).toBe(true)
+		await serial.destroy()
+	})
+
+	it('runs a mixed decoder ring with overlapping and disjoint copies past RING_LIMIT on three workers to serial bits', async () => {
+		const threaded = createContext({ shared: true })
+		const single = createContext({ shared: true })
+		const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+		const base = layout.activations
+		// The weights region holds over 86,000 floats, room for the wide copy's two 16,384-element slabs
+		// and the repeated add's two more.
+		const wide = layout.weights / 4
+		const executor = new ThreadExecutor(new NodeThreadHost({ size: 3, timeout: 10_000 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded)
+		await serial.start(single)
+		for (const ctx of [threaded, single]) {
+			const table = new Float64Array(ctx.memory.buffer, layout.quantized, 12 * 8)
+			for (let index = 0; index < 48; index += 1) {
+				table[2 * index] = Math.cos((index + 1) * 0.1)
+				table[2 * index + 1] = Math.sin((index + 1) * 0.1)
+			}
+		}
+		executor.defer()
+		// Nine commands, then 66 adds: the ring fills at RING_LIMIT, executes, and reopens mid-loop.
+		for (const target of [executor, serial]) {
+			target.normalize({
+				gain: layout.weights,
+				source: base,
+				target: base + 512,
+				rows: 8,
+				width: 32,
+				epsilon: 1e-5,
+			})
+			target.rotate({
+				base: base + 1024,
+				stride: 64,
+				heads: 4,
+				head: 16,
+				pairs: 4,
+				interleaved: true,
+				table: layout.quantized,
+				count: 10,
+			})
+			target.unit({
+				base: base + 2048,
+				stride: 64,
+				rows: 4,
+				width: 16,
+				epsilon: 1e-6,
+				count: 10,
+			})
+			target.decay({
+				base: base + 3072,
+				stride: 16,
+				bias: layout.weights,
+				factor: layout.weights + 64,
+				values: 4,
+				count: 10,
+			})
+			target.add({ base: base + 4096, source: base + 9000, length: 4200 })
+			target.gate(GATE)
+			target.attend(ATTEND)
+			// Overlapping rows copy on the calling thread alone; the disjoint wide copy splits.
+			target.copy({
+				source: base + 24_032,
+				target: base + 24_000,
+				width: 64,
+				count: 8,
+				stride: 64,
+				pitch: 64,
+			})
+			target.copy({
+				source: wide,
+				target: wide + 16_384,
+				width: 4096,
+				count: 4,
+				stride: 4096,
+				pitch: 4096,
+			})
+			for (let index = 0; index < 66; index += 1) {
+				target.add({ base: wide + 32_768, source: wide + 49_152, length: 16_384, scale: 0.5 })
+			}
+		}
+		executor.execute()
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 512, 8 * 32),
+				readRegion(single.memory, base + 512, 8 * 32),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 1024, 10 * 64),
+				readRegion(single.memory, base + 1024, 10 * 64),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 2048, 10 * 64),
+				readRegion(single.memory, base + 2048, 10 * 64),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 3072, 10 * 16),
+				readRegion(single.memory, base + 3072, 10 * 16),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 4096, 4200),
+				readRegion(single.memory, base + 4096, 4200),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ACTIVATIONS + GATE.output, GATED),
+				readRegion(single.memory, ACTIVATIONS + GATE.output, GATED),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, ATTENTION, OUTPUTS),
+				readRegion(single.memory, ATTENTION, OUTPUTS),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, base + 24_000, 8 * 64),
+				readRegion(single.memory, base + 24_000, 8 * 64),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, wide + 16_384, 16_384),
+				readRegion(single.memory, wide + 16_384, 16_384),
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				readRegion(threaded.memory, wide + 32_768, 16_384),
+				readRegion(single.memory, wide + 32_768, 16_384),
+			),
+		).toBe(true)
+		await serial.destroy()
+	})
+
+	it('runs a vision ring of activate, bias, center, and copy on three workers to serial bits', async () => {
+		const threaded = createVisionContext({ strict: true, shared: true, limit: 8 })
+		const single = createVisionContext({ strict: true, shared: true, limit: 8 })
+		// The memory ends one page past the GELU table, so its last 16,384 elements hold the slab, and
+		// the copy writes the result over the first 16,384, after every command that reads them.
+		const slab = threaded.memory.buffer.byteLength / 4 - 16_384
+		const untouched = readRegion(threaded.memory, slab, 16_384)
+		const executor = new ThreadExecutor(new NodeThreadHost({ size: 3, timeout: 10_000 }))
+		const serial = new SerialExecutor()
+		onTestFinished(() => executor.destroy())
+		await executor.start(threaded)
+		await serial.start(single)
+		executor.defer()
+		for (const target of [executor, serial]) {
+			target.activate({ target: slab, length: 16_384 })
+			target.bias({ bias: 0, target: slab, width: 1024, count: 16 })
+			target.center({
+				gain: 4096,
+				bias: 0,
+				source: slab,
+				target: slab,
+				rows: 16,
+				width: 1024,
+				epsilon: 1e-5,
+			})
+			target.copy({ source: slab, target: 0, width: 4096, count: 4, stride: 4096, pitch: 4096 })
+		}
+		executor.execute()
+		const result = readRegion(threaded.memory, slab, 16_384)
+		expect(matchesBits(result, readRegion(single.memory, slab, 16_384))).toBe(true)
+		expect(
+			matchesBits(readRegion(threaded.memory, 0, 16_384), readRegion(single.memory, 0, 16_384)),
+		).toBe(true)
+		expect(matchesBits(readRegion(threaded.memory, 0, 16_384), result)).toBe(true)
+		// The ring changed the slab, so the match is not two untouched copies.
+		expect(matchesBits(result, untouched)).toBe(false)
+		await serial.destroy()
+	})
+
+	it('latches a worker trap mid-ring with THREAD naming the worker, and destroys cleanly', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const executor = new ThreadExecutor(host)
+		onTestFinished(() => executor.destroy())
+		await executor.start({
+			...createContext({ shared: true }),
+			module: new WebAssembly.Module(WORKER_TRAP_RING_BYTES),
+		})
+		executor.defer()
+		executor.bias(RING_BIAS)
+		executor.copy(RING_COPY)
+		const started = performance.now()
+		const fault = captureError(() => executor.execute())
+		const elapsed = performance.now() - started
+		expect(elapsed).toBeLessThan(100)
+		expect(fault).toMatchObject({
+			code: 'THREAD',
+			context: { worker: 0, name: 'RuntimeError' },
+		})
+		expect(captureError(() => executor.execute())).toBe(fault)
+		expect(captureError(() => executor.bias(RING_BIAS))).toBe(fault)
+		await expect(executor.destroy()).resolves.toBeUndefined()
+	})
+
+	it('latches a calling-thread trap mid-ring after a worker left the ring early, and destroys cleanly', async () => {
+		const host = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const executor = new ThreadExecutor(host)
+		onTestFinished(() => executor.destroy())
+		await executor.start({
+			...createContext({ shared: true }),
+			module: new WebAssembly.Module(CALLER_TRAP_RING_BYTES),
+		})
+		executor.defer()
+		executor.bias(RING_BIAS)
+		// Two shares: worker 0 copies row 0 and the calling thread row 1, so worker 1 holds no share
+		// past the bias and leaves the ring after it.
+		executor.copy({
+			source: 4096,
+			target: 20_480,
+			width: 8192,
+			count: 2,
+			stride: 8192,
+			pitch: 8192,
+		})
+		const started = performance.now()
+		const fault = captureError(() => executor.execute())
+		const elapsed = performance.now() - started
+		expect(elapsed).toBeLessThan(100)
+		expect(fault).toMatchObject({
+			code: 'THREAD',
+			context: { worker: -1, name: 'RuntimeError' },
+		})
+		expect(captureError(() => executor.execute())).toBe(fault)
+		expect(captureError(() => executor.bias(RING_BIAS))).toBe(fault)
+		await expect(executor.destroy()).resolves.toBeUndefined()
+	})
+
+	it('times a stalled ring out with THREAD at its progress, leaving no worker spinning in it', async () => {
+		const realHost = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const context = {
+			...createContext({ shared: true }),
+			module: new WebAssembly.Module(STALL_RING_BYTES),
+		}
+		const words = new Int32Array(context.memory.buffer)
+		Atomics.store(words, 0, 0)
+		const shift = { ms: 0 }
+		const captured: { control?: Int32Array } = {}
+		const originalNow = performance.now.bind(performance)
+		// Each wait the ring parks in passes at most 40 ms, then moves the clock a whole THREAD_TIMEOUT
+		// on, so the ring's deadline passes at its next check.
+		const executor = new ThreadExecutor({
+			size: 2,
+			start: async (program, setup, signal) => {
+				captured.control = new Int32Array(setup.control)
+				await realHost.start(program, setup, signal)
+			},
+			wait: (control, index, value, timeout) => {
+				realHost.wait(control, index, value, Math.min(timeout, 40))
+				shift.ms += THREAD_TIMEOUT
+			},
+			destroy: async () => realHost.destroy(),
+		})
+		onTestFinished(async () => {
+			Object.defineProperty(performance, 'now', {
+				configurable: true,
+				writable: true,
+				value: originalNow,
+			})
+			Atomics.store(words, 0, 1)
+			Atomics.notify(words, 0)
+			await executor.destroy()
+		})
+		await executor.start(context)
+		const control = requireValue(captured.control, 'the executor control slots')
+		Object.defineProperty(performance, 'now', {
+			configurable: true,
+			writable: true,
+			value: () => originalNow() + shift.ms,
+		})
+		executor.defer()
+		// Worker 0 parks in its bias share, so `progress` stays at 0; the bias never writes word 0.
+		executor.bias({ bias: 0, target: 4096, width: 4096, count: 4 })
+		executor.copy({
+			source: 4096,
+			target: 20_480,
+			width: 4096,
+			count: 4,
+			stride: 4096,
+			pitch: 4096,
+		})
+		const started = originalNow()
+		const fault = captureError(() => executor.execute())
+		const elapsed = originalNow() - started
+		expect(elapsed).toBeLessThan(250)
+		expect(fault).toMatchObject({ code: 'THREAD', context: { progress: 0, length: 2 } })
+		// Worker 1 counts itself done only when the abort ends its wait for the copy, so a raised `done`
+		// proves it left the ring rather than spinning on.
+		await waitForCondition(
+			'the surviving worker leaves the aborted ring',
+			() => Atomics.load(control, CONTROL_SLOTS.done) >= 1,
+			{ budget: 200 },
+		)
+		expect(captureError(() => executor.execute())).toBe(fault)
+		Atomics.store(words, 0, 1)
+		Atomics.notify(words, 0)
+		await expect(executor.destroy()).resolves.toBeUndefined()
 	})
 })

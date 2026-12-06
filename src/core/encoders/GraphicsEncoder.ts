@@ -1,16 +1,20 @@
 import type { WGSLBatchInterface, WGSLSessionInterface } from '@orkestrel/wgsl'
 import type {
+	DeviceLimits,
 	Digest,
 	EncoderInterface,
+	GraphicsEncoderOptions,
 	ImageEmbedding,
 	ImageTensor,
 	Projector,
 	ProjectorLayout,
 	VisionLayout,
 	VisionPassDispatch,
-} from '@src/core'
-import type { GraphicsEncoderOptions, VisionStatementMap } from '../types.js'
+	VisionStatementMap,
+} from '../types.js'
 import { createWGSLSession } from '@orkestrel/wgsl'
+import { SHA256_PATTERN, VISION_PROGRAMS } from '../constants.js'
+import { InferError } from '../errors.js'
 import {
 	buildVisionBuffers,
 	buildVisionValues,
@@ -23,23 +27,25 @@ import {
 	computeVisionLayout,
 	createPassBuffer,
 	digestBytes,
-	InferError,
 	planVisionPasses,
 	readDeviceLimits,
 	readShaderFeatures,
 	resolveVisionProgram,
-	SHA256_PATTERN,
-	VISION_PROGRAMS,
 	wrapWGSLError,
 	writePatchRows,
 	yieldTurn,
-} from '@src/core'
+} from '../helpers.js'
 
 /**
  * Encodes prepared images into embedding rows on a WebGPU device using GPU-native `layernorm`,
  * `bias`, `gelu`, `attend`, `rotate`, `add`, and tiled `multiply` passes, run as `@orkestrel/wgsl`
  * statements on one session that keeps its pipelines, bind groups, uniform slab, and staging
  * buffers across steady-state `encode` calls.
+ *
+ * @remarks
+ * Where `options.device` names the positional device, the encoder borrows it: `destroy` releases
+ * the encoder's session and buffers and leaves the device open. Otherwise the encoder owns the
+ * device and destroys it too. A different `options.device` is refused with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -51,6 +57,7 @@ import {
  */
 export class GraphicsEncoder implements EncoderInterface {
 	readonly #device: GPUDevice
+	readonly #owned: boolean
 	readonly #session: WGSLSessionInterface
 	readonly #projector: Projector
 	readonly #strict: boolean
@@ -58,7 +65,7 @@ export class GraphicsEncoder implements EncoderInterface {
 	readonly #weights: ProjectorLayout
 	readonly #digest: Digest
 	readonly #layout: VisionLayout
-	readonly #limits: ReturnType<typeof readDeviceLimits>
+	readonly #limits: DeviceLimits
 	readonly #stateBuffer: GPUBuffer
 	readonly #weightsBuffer: GPUBuffer
 	readonly #anglesBuffer: GPUBuffer
@@ -70,12 +77,19 @@ export class GraphicsEncoder implements EncoderInterface {
 
 	/**
 	 * Creates a WebGPU vision encoder over an active `GPUDevice`, opens its `@orkestrel/wgsl` session,
-	 * and uploads immutable base weights from `options.context.memory` once.
+	 * and uploads immutable projector weights from `options.context.memory` once.
 	 *
-	 * @param device - The WebGPU device, which this encoder owns and destroys on `destroy()`
-	 * @param options - Vision context, projector weight layout, SHA-256 digest, and optional shader flags
+	 * @param device - The WebGPU device; destroyed on `destroy` unless also passed as `options.device`
+	 * @param options - Vision context, projector weight layout, SHA-256 digest, optional borrowed
+	 * device, and optional shader flags
 	 */
 	constructor(device: GPUDevice, options: GraphicsEncoderOptions) {
+		if (options.device !== undefined && options.device !== device) {
+			throw new InferError(
+				'A graphics encoder received a different options.device than its positional device.',
+				{ code: 'ARGUMENT', context: { field: 'device' } },
+			)
+		}
 		const { context, weights, digest, features } = options
 		const languages =
 			options.languages ??
@@ -101,6 +115,7 @@ export class GraphicsEncoder implements EncoderInterface {
 			)
 		}
 		this.#device = device
+		this.#owned = options.device === undefined
 		this.#projector = context.projector
 		this.#strict = context.strict
 		this.#limit = context.limit
@@ -201,7 +216,7 @@ export class GraphicsEncoder implements EncoderInterface {
 
 	/**
 	 * Waits for active encodes, destroys the session and every GPU buffer, and destroys the WebGPU
-	 * device.
+	 * device when the encoder owns it.
 	 */
 	async destroy(): Promise<void> {
 		if (this.#destroyed) return
@@ -211,7 +226,7 @@ export class GraphicsEncoder implements EncoderInterface {
 		this.#stateBuffer.destroy()
 		this.#weightsBuffer.destroy()
 		this.#anglesBuffer.destroy()
-		this.#device.destroy()
+		if (this.#owned) this.#device.destroy()
 	}
 
 	#check(signal: AbortSignal | undefined): void {

@@ -57,6 +57,7 @@ import {
 	FORWARD_FAMILIES,
 	FORWARD_PROGRAMS,
 	GraphicsBackward,
+	GraphicsEncoder,
 	GraphicsForward,
 	isInferError,
 	KernelForward,
@@ -77,13 +78,7 @@ import {
 	writeProjectorWeights,
 	writeWeights,
 } from '@src/core'
-import {
-	CACHE_STORES,
-	createCachedSource,
-	createWebThreadHost,
-	GraphicsEncoder,
-	readDevice,
-} from '@src/browser'
+import { CACHE_STORES, createCachedSource, createWebThreadHost, readDevice } from '@src/browser'
 import { createRelayProvider } from '@orkestrel/agent'
 import { createRecorder, parseMatrix, requireValue } from '@orkestrel/test'
 import browserRoutingMatrixSource from './fixtures/matrices/browserRouting.md?raw'

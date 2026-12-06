@@ -2,8 +2,14 @@ import type { BatchPage, DeltaState } from '@src/core'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
 import { WGSL_USAGE } from '@orkestrel/wgsl'
 import {
+	applyBatchPageRows,
+	collectBuffers,
+	computeCachedSpans,
 	computeDeltaStamp,
 	createPassBuffer,
+	extractBatchPageRows,
+	extractCachedDigests,
+	extractPieceBytes,
 	matchesDeltaStamp,
 	readDeviceLimits,
 	readShaderFeatures,
@@ -12,17 +18,7 @@ import {
 	THREAD_STATUS_SLOTS,
 	writeCacheRow,
 } from '@src/core'
-import {
-	applyBatchPageRows,
-	buildPieceRange,
-	collectGraphicsBuffers,
-	computeCachedSpans,
-	extractBatchPageRows,
-	extractCachedDigests,
-	extractPieceBytes,
-	readDevice,
-	watchThreadWorker,
-} from '@src/browser'
+import { buildPieceRange, readDevice, readWebHost, watchThreadWorker } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { CACHE_DIGESTS, PASS_LIMITS } from '../../setup.js'
 
@@ -178,12 +174,39 @@ describe('readDevice', () => {
 		const first = new Float32Array(sharedBuf, 0, 2)
 		const second = new Float32Array(sharedBuf, 8, 2)
 		expect(
-			collectGraphicsBuffers({
+			collectBuffers({
 				rows: 1,
 				keys: [first],
 				values: [second],
 			}),
 		).toStrictEqual([sharedBuf])
+	})
+})
+
+describe('readWebHost', () => {
+	it('reads the page threads, isolation, and SIMD, each in its declared range', async () => {
+		const reading = await readWebHost()
+		expect(Number.isInteger(reading.threads)).toBe(true)
+		expect(reading.threads).toBeGreaterThanOrEqual(1)
+		expect(reading.isolated).toBe(globalThis.crossOriginIsolated === true)
+		expect(['relaxed', 'fixed', 'none']).toContain(reading.simd)
+	})
+
+	it('reads the optional memory as positive bytes and the optional device as the page adapter', async () => {
+		const reading = await readWebHost()
+		const adapter = await navigator.gpu.requestAdapter()
+		expect(reading.memory ?? 1).toBeGreaterThan(0)
+		expect(reading.device?.vendor).toBe(adapter?.info.vendor)
+	})
+
+	it('reads the same reading again, holding the threads and SIMD steady', async () => {
+		const first = await readWebHost({ request: { powerPreference: 'high-performance' } })
+		const second = await readWebHost()
+		expect([first.threads, first.simd, first.isolated]).toStrictEqual([
+			second.threads,
+			second.simd,
+			second.isolated,
+		])
 	})
 })
 
@@ -401,10 +424,11 @@ describe('extractBatchPageRows', () => {
 		)
 		expect(extractBatchPageRows([], 2, 0, 1).byteLength).toBe(0)
 		expect(
-			collectGraphicsBuffers({
+			collectBuffers({
 				logits: [Float32Array.of(1)],
 				pages: [packed],
 				deltas: [undefined],
+				evictedDeltas: [],
 			}).length,
 		).toBe(2)
 	})

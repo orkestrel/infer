@@ -19,7 +19,7 @@ import {
 	THINK_CLOSE,
 	THINK_OPEN,
 } from '@orkestrel/agent'
-import { decodeBase64, decodeUTF8, encodeBase64, encodeHex } from '@orkestrel/codec'
+import { decodeBase64, decodeHex, decodeUTF8, encodeBase64, encodeHex } from '@orkestrel/codec'
 import type { PDFSourceInput } from '@orkestrel/pdf'
 import {
 	createPDFDocument,
@@ -28,17 +28,37 @@ import {
 	PDF_GRID_PRESET_TOKENS,
 } from '@orkestrel/pdf'
 import type {
+	ActivateCommand,
 	AdapterInterface,
 	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
 	AddCommand,
+	BiasCommand,
+	CenterCommand,
+	CopyCommand,
 	Architecture,
 	ArchitectureFamily,
 	ArchitectureScales,
 	AttendCommand,
+	BackboneInterface,
 	BackboneOptions,
 	BatchPage,
+	BindingKey,
+	CacheSnapshot,
+	DeviceReading,
+	DraftCountInput,
+	DraftRound,
+	DraftVerdict,
+	HostChoiceInput,
+	HostChoiceResult,
+	HostMode,
+	HostReading,
+	HostRefusal,
+	HostSide,
+	HostSimd,
+	SelectResult,
+	TokenConfidence,
 	BlockCache,
 	BlockLayout,
 	BlockMixer,
@@ -52,6 +72,7 @@ import type {
 	DecayCommand,
 	DeltaBlock,
 	DeltaSnapshot,
+	DeltaSnapshotFormat,
 	DeltaWYScratch,
 	DraftProposal,
 	TokenDistribution,
@@ -142,6 +163,7 @@ import type {
 	SectionTarget,
 	ShaderFeatures,
 	SHA256State,
+	SkinnyPass,
 	ThreadMessage,
 	ThreadSetup,
 	TokenSpan,
@@ -183,6 +205,7 @@ import {
 	isSharedArrayBuffer,
 	isString,
 	isUint32Array,
+	isUint8Array,
 	isUndefined,
 	keyOf,
 	literalOf,
@@ -204,6 +227,7 @@ import {
 	ARCHITECTURE_FAMILIES,
 	ARCHITECTURE_KEYS,
 	BLOCK_TENSORS,
+	CACHE_FORMATS,
 	CLIP_ARCHITECTURE,
 	CLIP_KEYS,
 	CLIP_PROJECTOR,
@@ -218,8 +242,10 @@ import {
 	VISION_THETA,
 	CONVOLUTION_TAPS,
 	DELTA_SNAPSHOT_MAX,
+	DELTA_FORMATS,
 	DELTA_WY_CHUNK,
 	DEVICE_REFUSALS,
+	DEVICE_TIERS,
 	DITHER_SNAP,
 	GGUF_ALIGNMENT,
 	GGUF_BIGINT_BOUNDS,
@@ -238,6 +264,8 @@ import {
 	GGUF_VERSIONS,
 	HEAD_RECORD_PREFIX,
 	HEAD_TENSORS,
+	HOST_REFUSALS,
+	HOST_SIMDS,
 	LLAMA_BLOCK_TENSORS,
 	LLAMA_BOOKKEEPING,
 	LLAMA_CONTEXT,
@@ -304,9 +332,13 @@ import {
 	PASS_DECODE,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
+	PASS_SKINNY_RANK,
+	PASS_SKINNY_SPAN,
 	PASS_TILE,
 	PASS_SELECT_LIMIT,
 	PASS_WORKGROUP,
+	PEER_MAGIC,
+	PEER_VERSION,
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
 	SECTION_KEYS,
@@ -316,7 +348,7 @@ import {
 	SECTION_TENSOR_PATTERN,
 	SEED_LIMIT,
 	SHA256_PATTERN,
-	SHA256_ROUNDS,
+	SHA256_WORDS,
 	SHA256_START,
 	SHA256_BLOCKS,
 	SHA256_LIMIT,
@@ -342,6 +374,7 @@ import {
 	TOOL_ID_ALPHABET,
 	TOOL_ID_LENGTH,
 	TOOL_ID_PREFIX,
+	VERDICT_STATUSES,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
@@ -8918,20 +8951,6 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 }
 
 /**
- * Emits a 4x4 multi-row register-blocked quantized block multiply for fast mode (`strict === false`),
- * optionally using WebAssembly Relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` for unsigned-code
- * formats (`Q5_0`, `Q4_K`, `Q6_K`).
- *
- * @param format - Quantized block weight format
- * @param relaxedDot - If `true`, emits `i32x4.relaxed_dot_i8x16_i7x16_add_s` where operands fit `[0, 127]`
- * @returns The length-prefixed WebAssembly function body
- *
- * @example
- * ```ts
- * emitFastBlockMultiply('Q4_K', true).length > 0 // true
- * ```
- */
-/**
  * Emits a lean single-token (`count = 1`) quantized block matrix-vector kernel for fast mode,
  * keeping `<= 15 v128` locals to avoid register spilling and looping compactly over sub-blocks.
  *
@@ -11964,13 +11983,704 @@ export function emitAdd(): readonly number[] {
 }
 
 /**
+ * Emits the WASM `activate(target, table, start, end)` export, replacing each 32-bit float of
+ * `[start, end)` at the byte address `target` with its GELU read from the 65,536-entry table at the
+ * byte address `table`, as `computeTableGELU` computes it bit for bit.
+ *
+ * @remarks
+ * Each group of four lanes whose magnitudes all reach the smallest normal half-precision exponent
+ * rounds to half precision in `i32x4` arithmetic, ties to even, gathers its four table entries, keeps
+ * the number itself at or above `GELU_LIMIT`, and writes 0 at or below `-GELU_LIMIT`. A NaN lane reads
+ * the entry of the quiet NaN with its sign. A group with any smaller magnitude, and the elements after
+ * the last whole group, run a scalar transcription of `narrowHalf`. Fixed-width SIMD alone: no relaxed
+ * instruction.
+ *
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitGELU().length > 0 // true
+ * ```
+ */
+export function emitGELU(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const { empty } = WASM_TYPES
+	const i32x4LtU = 0x3a
+	const f32x4Ne = 0x42
+	const f32x4Le = 0x45
+	const andNot = 0x4f
+	const bitSelect = 0x52
+	const anyTrue = 0x53
+	const i32x4ShrU = 0xad
+	const target = 0
+	const table = 1
+	const start = 2
+	const end = 3
+	const index = 4
+	const cursor = 5
+	const limit = 6
+	const bits = 7
+	const exponent = 8
+	const shift = 9
+	const significand = 10
+	const address = 11
+	const half = 12
+	const value = 13
+	const vector = 14
+	const magnitude = 15
+	const halves = 16
+	const values = 17
+	const declaration = encodeVector([
+		[9, WASM_TYPES.i32],
+		[1, WASM_TYPES.f32],
+		[4, WASM_TYPES.v128],
+	])
+	const sign = [
+		...emitGet(bits),
+		...emitConstant(16),
+		op.i32ShrU,
+		...emitConstant(0x8000),
+		op.i32And,
+	]
+	const narrow = [
+		...emitGet(bits),
+		...emitConstant(23),
+		op.i32ShrU,
+		...emitConstant(0xff),
+		op.i32And,
+		...emitSet(exponent),
+		...emitConstant(13),
+		...emitConstant(126),
+		...emitGet(exponent),
+		op.i32Sub,
+		...emitConstant(31),
+		...emitConstant(126),
+		...emitGet(exponent),
+		op.i32Sub,
+		...emitConstant(31),
+		op.i32LtS,
+		op.select,
+		...emitGet(exponent),
+		...emitConstant(112),
+		op.i32GtU,
+		op.select,
+		...emitSet(shift),
+		...emitGet(bits),
+		...emitConstant(0x7fff_ffff),
+		op.i32And,
+		...emitConstant(112 << 23),
+		op.i32Sub,
+		...emitGet(bits),
+		...emitConstant(0x7f_ffff),
+		op.i32And,
+		...emitConstant(0x80_0000),
+		op.i32Or,
+		...emitGet(exponent),
+		...emitConstant(112),
+		op.i32GtU,
+		op.select,
+		...emitSet(significand),
+		...emitGet(significand),
+		...emitConstant(1),
+		...emitGet(shift),
+		op.i32Shl,
+		...emitConstant(1),
+		op.i32ShrU,
+		op.i32Add,
+		...emitConstant(1),
+		op.i32Sub,
+		...emitGet(significand),
+		...emitGet(shift),
+		op.i32ShrU,
+		...emitConstant(1),
+		op.i32And,
+		op.i32Add,
+		...emitGet(shift),
+		op.i32ShrU,
+		...sign,
+		op.i32Or,
+		...emitSet(half),
+		...sign,
+		...emitConstant(0x7c00),
+		op.i32Or,
+		...emitGet(half),
+		...emitGet(exponent),
+		...emitConstant(142),
+		op.i32GtU,
+		op.select,
+		...emitSet(half),
+		...sign,
+		...emitConstant(0x7e00),
+		op.i32Or,
+		...emitGet(half),
+		...emitGet(bits),
+		...emitConstant(0x7fff_ffff),
+		op.i32And,
+		...emitConstant(0x7f80_0000),
+		op.i32GtU,
+		op.select,
+		...emitSet(half),
+	]
+	const element = [
+		...emitGet(target),
+		...emitGet(cursor),
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(address),
+		...emitGet(address),
+		...emitAccess([op.i32Load], 2, 0),
+		...emitSet(bits),
+		...emitGet(bits),
+		op.f32ReinterpretI32,
+		...emitSet(value),
+		...emitGet(value),
+		...emitFloat(-GELU_LIMIT),
+		op.f32Le,
+		op.if,
+		empty,
+		...emitGet(address),
+		...emitFloat(0),
+		op.f32Store,
+		2,
+		0,
+		op.else,
+		...emitGet(value),
+		...emitFloat(GELU_LIMIT),
+		op.f32Ge,
+		op.i32Eqz,
+		op.if,
+		empty,
+		...narrow,
+		...emitGet(address),
+		...emitGet(table),
+		...emitGet(half),
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitAccess([op.f32Load], 2, 0),
+		op.f32Store,
+		2,
+		0,
+		op.end,
+		op.end,
+	]
+	const scalar = emitLoop(
+		[...emitGet(cursor), ...emitGet(limit), op.i32GeS],
+		[...element, ...emitIncrement(cursor, 1)],
+	)
+	const gather = [0, 1, 2, 3].flatMap((lane) => [
+		...emitGet(table),
+		...emitGet(halves),
+		...emitSimd(simd.i32Extract),
+		lane,
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitAccess([op.f32Load], 2, 0),
+		...emitSimd(simd.f32Replace),
+		lane,
+	])
+	const vectorPath = [
+		...emitGet(vector),
+		...emitConstant(16),
+		...emitSimd(i32x4ShrU),
+		...emitWords(0x8000),
+		...emitSimd(simd.and),
+		...emitSet(values),
+		...emitGet(magnitude),
+		...emitWords(112 << 23),
+		...emitSimd(simd.i32Sub),
+		...emitWords(0xfff),
+		...emitSimd(simd.i32Add),
+		...emitGet(vector),
+		...emitConstant(13),
+		...emitSimd(i32x4ShrU),
+		...emitWords(1),
+		...emitSimd(simd.and),
+		...emitSimd(simd.i32Add),
+		...emitConstant(13),
+		...emitSimd(i32x4ShrU),
+		...emitGet(values),
+		...emitSimd(simd.or),
+		...emitWords(0xffff),
+		...emitSimd(simd.and),
+		...emitSet(halves),
+		...emitGet(values),
+		...emitWords(0x7e00),
+		...emitSimd(simd.or),
+		...emitGet(halves),
+		...emitGet(vector),
+		...emitGet(vector),
+		...emitSimd(f32x4Ne),
+		...emitSimd(bitSelect),
+		...emitSet(halves),
+		...emitGet(vector),
+		...gather,
+		...emitSet(values),
+		...emitGet(vector),
+		...emitGet(values),
+		...emitGet(vector),
+		...emitFloat(GELU_LIMIT),
+		...emitSimd(simd.splat),
+		...emitSimd(simd.ge),
+		...emitSimd(bitSelect),
+		...emitSet(values),
+		...emitGet(values),
+		...emitGet(vector),
+		...emitFloat(-GELU_LIMIT),
+		...emitSimd(simd.splat),
+		...emitSimd(f32x4Le),
+		...emitSimd(andNot),
+		...emitSet(values),
+		...emitGet(address),
+		...emitGet(values),
+		...emitStore(),
+	]
+	const group = [
+		...emitGet(target),
+		...emitGet(index),
+		...emitConstant(2),
+		op.i32Shl,
+		op.i32Add,
+		...emitSet(address),
+		...emitGet(address),
+		...emitLoad(),
+		...emitSet(vector),
+		...emitGet(vector),
+		...emitWords(0x7fff_ffff),
+		...emitSimd(simd.and),
+		...emitSet(magnitude),
+		...emitGet(magnitude),
+		...emitWords(113 << 23),
+		...emitSimd(i32x4LtU),
+		...emitSimd(anyTrue),
+		op.if,
+		empty,
+		...emitGet(index),
+		...emitSet(cursor),
+		...emitOffset(index, 4),
+		...emitSet(limit),
+		...scalar,
+		op.else,
+		...vectorPath,
+		op.end,
+		...emitIncrement(index, 4),
+	]
+	const body = [
+		...declaration,
+		...emitGet(start),
+		...emitSet(index),
+		...emitLoop([...emitOffset(index, 4), ...emitGet(end), op.i32GtS], group),
+		...emitGet(index),
+		...emitSet(cursor),
+		...emitGet(end),
+		...emitSet(limit),
+		...scalar,
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `bias(target, bias, width, start, end)` export, adding the `width` 32-bit floats at
+ * the byte address `bias` to each row of `[start, end)`, rows contiguous at `width` elements from the
+ * byte address `target`, as `biasRows` adds them bit for bit.
+ *
+ * @remarks
+ * Four lanes at a time through `f32x4.add`, then a scalar `f32.add` for the row's last lanes. Fixed
+ * width SIMD alone: no relaxed instruction.
+ *
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitBias().length > 0 // true
+ * ```
+ */
+export function emitBias(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const target = 0
+	const bias = 1
+	const width = 2
+	const start = 3
+	const end = 4
+	const row = 5
+	const col = 6
+	const base = 7
+	const bytes = 8
+	const declaration = encodeVector([[4, WASM_TYPES.i32]])
+	const body = [
+		...declaration,
+		...emitGet(width),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(bytes),
+		...emitGet(start),
+		...emitSet(row),
+		...emitLoop(
+			[...emitGet(row), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(target),
+				...emitGet(row),
+				...emitGet(bytes),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(base),
+				...emitConstant(0),
+				...emitSet(col),
+				...emitLoop(
+					[...emitOffset(col, 16), ...emitGet(bytes), op.i32GtS],
+					[
+						...emitAddress(base, col),
+						...emitAddress(base, col),
+						...emitLoad(),
+						...emitAddress(bias, col),
+						...emitLoad(),
+						...emitSimd(simd.add),
+						...emitStore(),
+						...emitIncrement(col, 16),
+					],
+				),
+				...emitLoop(
+					[...emitGet(col), ...emitGet(bytes), op.i32GeS],
+					[
+						...emitAddress(base, col),
+						...emitAddress(base, col),
+						...emitAccess([op.f32Load], 2, 0),
+						...emitAddress(bias, col),
+						...emitAccess([op.f32Load], 2, 0),
+						op.f32Add,
+						op.f32Store,
+						2,
+						0,
+						...emitIncrement(col, 4),
+					],
+				),
+				...emitIncrement(row, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `center(gain, bias, source, target, width, epsLo, epsHi, start, end)` export,
+ * layer-normalizing rows `[start, end)` of `width` 32-bit floats from the byte address `source` into
+ * the byte address `target`, as `writeLayerNormRows` writes them bit for bit.
+ *
+ * @remarks
+ * `gain` and `bias` are byte addresses of `width` floats each, and `epsLo` and `epsHi` the low and
+ * high words of the `f64` epsilon. Per row: the sum promotes lanes 0, 1, 2, and 3 of each `f32x4`
+ * into one `f64` accumulator in that order; the mean is `fround(fround(sum) / width)`; the squares of
+ * the rounded centered values sum the same way; the scale is `fround(1 / fround(√(fround(fround(squares
+ * / width) + epsilon))))`; and each output is `fround(fround(centered * scale) * gain) + bias` in
+ * `f32x4` arithmetic, with the centered value recomputed. Every pass reads a lane before it writes the
+ * same lane, so `source` may equal `target`. Fixed-width SIMD alone: no relaxed instruction.
+ *
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitLayerNorm().length > 0 // true
+ * ```
+ */
+export function emitLayerNorm(): readonly number[] {
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const gain = 0
+	const bias = 1
+	const source = 2
+	const target = 3
+	const width = 4
+	const epsLo = 5
+	const epsHi = 6
+	const start = 7
+	const end = 8
+	const row = 9
+	const col = 10
+	const src = 11
+	const dst = 12
+	const bytes = 13
+	const eps = 14
+	const sum = 15
+	const mean = 16
+	const scale = 17
+	const value = 18
+	const vector = 19
+	const means = 20
+	const scales = 21
+	const declaration = encodeVector([
+		[5, WASM_TYPES.i32],
+		[2, WASM_TYPES.f64],
+		[3, WASM_TYPES.f32],
+		[3, WASM_TYPES.v128],
+	])
+	const accumulate = [
+		...emitGet(sum),
+		...[0, 1, 2, 3].flatMap((index) => [...emitLane(vector, index), op.f64PromoteF32, op.f64Add]),
+		...emitSet(sum),
+	]
+	const reset = [...emitConstant(0), ...emitSet(col)]
+	const wide = [...emitOffset(col, 16), ...emitGet(bytes), op.i32GtS]
+	const narrow = [...emitGet(col), ...emitGet(bytes), op.i32GeS]
+	const centered = [
+		...emitAddress(src, col),
+		...emitLoad(),
+		...emitGet(means),
+		...emitSimd(simd.sub),
+	]
+	const body = [
+		...declaration,
+		...emitGet(epsHi),
+		op.i64ExtendI32U,
+		op.i64Const,
+		...encodeUnsigned(32),
+		op.i64Shl,
+		...emitGet(epsLo),
+		op.i64ExtendI32U,
+		op.i64Or,
+		op.f64ReinterpretI64,
+		...emitSet(eps),
+		...emitGet(width),
+		...emitConstant(2),
+		op.i32Shl,
+		...emitSet(bytes),
+		...emitGet(start),
+		...emitSet(row),
+		...emitLoop(
+			[...emitGet(row), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(source),
+				...emitGet(row),
+				...emitGet(bytes),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(src),
+				...emitGet(target),
+				...emitGet(row),
+				...emitGet(bytes),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(dst),
+				...emitFloat64(0),
+				...emitSet(sum),
+				...reset,
+				...emitLoop(wide, [
+					...emitAddress(src, col),
+					...emitLoad(),
+					...emitSet(vector),
+					...accumulate,
+					...emitIncrement(col, 16),
+				]),
+				...emitLoop(narrow, [
+					...emitGet(sum),
+					...emitAddress(src, col),
+					...emitAccess([op.f32Load], 2, 0),
+					op.f64PromoteF32,
+					op.f64Add,
+					...emitSet(sum),
+					...emitIncrement(col, 4),
+				]),
+				...emitGet(sum),
+				op.f32DemoteF64,
+				op.f64PromoteF32,
+				...emitGet(width),
+				op.f64ConvertI32S,
+				op.f64Div,
+				op.f32DemoteF64,
+				...emitSet(mean),
+				...emitGet(mean),
+				...emitSimd(simd.splat),
+				...emitSet(means),
+				...emitFloat64(0),
+				...emitSet(sum),
+				...reset,
+				...emitLoop(wide, [
+					...centered,
+					...emitSet(vector),
+					...emitGet(vector),
+					...emitGet(vector),
+					...emitSimd(simd.mul),
+					...emitSet(vector),
+					...accumulate,
+					...emitIncrement(col, 16),
+				]),
+				...emitLoop(narrow, [
+					...emitAddress(src, col),
+					...emitAccess([op.f32Load], 2, 0),
+					...emitGet(mean),
+					op.f32Sub,
+					...emitSet(value),
+					...emitGet(sum),
+					...emitGet(value),
+					...emitGet(value),
+					op.f32Mul,
+					op.f64PromoteF32,
+					op.f64Add,
+					...emitSet(sum),
+					...emitIncrement(col, 4),
+				]),
+				...emitFloat64(1),
+				...emitGet(sum),
+				...emitGet(width),
+				op.f64ConvertI32S,
+				op.f64Div,
+				op.f32DemoteF64,
+				op.f64PromoteF32,
+				...emitGet(eps),
+				op.f64Add,
+				op.f32DemoteF64,
+				op.f64PromoteF32,
+				op.f64Sqrt,
+				op.f32DemoteF64,
+				op.f64PromoteF32,
+				op.f64Div,
+				op.f32DemoteF64,
+				...emitSet(scale),
+				...emitGet(scale),
+				...emitSimd(simd.splat),
+				...emitSet(scales),
+				...reset,
+				...emitLoop(wide, [
+					...emitAddress(dst, col),
+					...centered,
+					...emitGet(scales),
+					...emitSimd(simd.mul),
+					...emitAddress(gain, col),
+					...emitLoad(),
+					...emitSimd(simd.mul),
+					...emitAddress(bias, col),
+					...emitLoad(),
+					...emitSimd(simd.add),
+					...emitStore(),
+					...emitIncrement(col, 16),
+				]),
+				...emitLoop(narrow, [
+					...emitAddress(dst, col),
+					...emitAddress(src, col),
+					...emitAccess([op.f32Load], 2, 0),
+					...emitGet(mean),
+					op.f32Sub,
+					...emitGet(scale),
+					op.f32Mul,
+					...emitAddress(gain, col),
+					...emitAccess([op.f32Load], 2, 0),
+					op.f32Mul,
+					...emitAddress(bias, col),
+					...emitAccess([op.f32Load], 2, 0),
+					op.f32Add,
+					op.f32Store,
+					2,
+					0,
+					...emitIncrement(col, 4),
+				]),
+				...emitIncrement(row, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
+ * Emits the WASM `copy(target, source, width, pitch, stride, start, end)` export, copying rows
+ * `[start, end)` of `width` bytes from `source + row * stride` to `target + row * pitch`, every
+ * argument a byte count, every bit pattern kept.
+ *
+ * @remarks
+ * Each row copies in ascending order, sixteen bytes at a time through `v128.load` and `v128.store`,
+ * then four bytes at a time through `i32.load` and `i32.store`, so NaN payloads and `-0` survive.
+ * Fixed-width SIMD alone: no relaxed instruction.
+ *
+ * @returns The length-prefixed WebAssembly function body
+ *
+ * @example
+ * ```ts
+ * emitCopy().length > 0 // true
+ * ```
+ */
+export function emitCopy(): readonly number[] {
+	const op = WASM_OPCODES
+	const i32Store = 0x36
+	const target = 0
+	const source = 1
+	const width = 2
+	const pitch = 3
+	const stride = 4
+	const start = 5
+	const end = 6
+	const row = 7
+	const col = 8
+	const src = 9
+	const dst = 10
+	const declaration = encodeVector([[4, WASM_TYPES.i32]])
+	const body = [
+		...declaration,
+		...emitGet(start),
+		...emitSet(row),
+		...emitLoop(
+			[...emitGet(row), ...emitGet(end), op.i32GeS],
+			[
+				...emitGet(source),
+				...emitGet(row),
+				...emitGet(stride),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(src),
+				...emitGet(target),
+				...emitGet(row),
+				...emitGet(pitch),
+				op.i32Mul,
+				op.i32Add,
+				...emitSet(dst),
+				...emitConstant(0),
+				...emitSet(col),
+				...emitLoop(
+					[...emitOffset(col, 16), ...emitGet(width), op.i32GtS],
+					[
+						...emitAddress(dst, col),
+						...emitAddress(src, col),
+						...emitLoad(),
+						...emitStore(),
+						...emitIncrement(col, 16),
+					],
+				),
+				...emitLoop(
+					[...emitGet(col), ...emitGet(width), op.i32GeS],
+					[
+						...emitAddress(dst, col),
+						...emitAddress(src, col),
+						...emitAccess([op.i32Load], 2, 0),
+						i32Store,
+						2,
+						0,
+						...emitIncrement(col, 4),
+					],
+				),
+				...emitIncrement(row, 1),
+			],
+		),
+		op.end,
+	]
+	return [...encodeUnsigned(body.length), ...body]
+}
+
+/**
  * Builds the bytes of the kernel module, whose `multiply`, `attend`, `gate`, `convolve`, `recur`,
- * `exponentiate`, `multiplyTranspose`, `normalize`, `rotate`, `unit`, `decay`, and `add` exports
- * run over the memory the module imports.
+ * `exponentiate`, `multiplyTranspose`, `normalize`, `rotate`, `unit`, `decay`, `add`, `activate`,
+ * `bias`, `center`, and `copy` exports run over the memory the module imports.
+ *
+ * @remarks
+ * Fast mode emits `i32x4.relaxed_dot_i8x16_i7x16_add_s` for its unsigned-code block kernels, and
+ * strict mode emits no relaxed SIMD instruction, so a host without relaxed SIMD compiles the strict
+ * module.
  *
  * @param strict - If `true`, emits strict-mode kernels; if `false`, emits fast-mode kernels
  * @param shared - If `true`, imports shared memory; if `false`, imports unshared memory
- * @param relaxedDot - If `true` in fast mode, emits `i32x4.relaxed_dot_i8x16_i7x16_add_s`
  * @returns The compiled WebAssembly module bytes
  *
  * @example
@@ -11978,11 +12688,8 @@ export function emitAdd(): readonly number[] {
  * WebAssembly.validate(buildKernel(true, false)) // true
  * ```
  */
-export function buildKernel(
-	strict: boolean,
-	shared: boolean,
-	relaxedDot = !strict,
-): Uint8Array<ArrayBuffer> {
+export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayBuffer> {
+	const relaxedDot = !strict
 	const { i32, f64, function: form } = WASM_TYPES
 	const types = encodeVector([
 		[form, ...encodeVector(Array.from({ length: 9 }, () => [i32])), ...encodeVector([])],
@@ -12022,6 +12729,10 @@ export function buildKernel(
 		['add', 3, emitAdd()],
 		['experts', 9, emitExperts(strict)],
 		['scatterExperts', 8, emitExpertScatter(strict)],
+		['activate', 4, emitGELU()],
+		['bias', 3, emitBias()],
+		['center', 0, emitLayerNorm()],
+		['copy', 8, emitCopy()],
 	]
 	const gemvBase = first + (strict ? 4 : 3) + 7 + 3 + extras.length
 	const blocks: ReadonlyArray<readonly [name: string, type: number, body: readonly number[]]> = [
@@ -15701,13 +16412,15 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
 
 /**
  * Computes where every region of a vision encoder's memory that a projector's shape and a token
- * limit fix sits: the activations, the quantized activations, and where the weights begin.
+ * limit fix sits: the activations, the GELU lookup table, the quantized activations, and where the
+ * weights begin.
  *
  * @remarks
  * The activations sit from element 0, their rows in the order `VisionLayout` names: `merge * merge *
  * limit` patch rows each for `patches`, `residual`, `normed`, `projected`, `attended`, and `up`, and
- * `limit` token rows each for `merged` and `output`. The quantized region follows on a
- * `MEMORY_ALIGNMENT` boundary and holds no byte, so the weights begin there.
+ * `limit` token rows each for `merged` and `output`. The 65,536-entry GELU lookup table follows on a
+ * `MEMORY_ALIGNMENT` boundary, and the quantized region follows the table on another. The quantized
+ * region holds no byte, so the weights begin there.
  *
  * @param projector - The encoder's shape
  * @param limit - The most image tokens one encode admits
@@ -15728,7 +16441,8 @@ export function computeVisionLayout(projector: Projector, limit: number): Vision
 	const up = attended + patches * dimension
 	const merged = up + patches * width
 	const output = merged + patches * dimension
-	const quantized = 4 * alignOffset(output + limit * projection, MEMORY_ALIGNMENT)
+	const table = alignOffset(output + limit * projection, MEMORY_ALIGNMENT)
+	const quantized = 4 * alignOffset(table + 0x1_0000, MEMORY_ALIGNMENT)
 	return {
 		activations: 0,
 		patches: 0,
@@ -15739,6 +16453,7 @@ export function computeVisionLayout(projector: Projector, limit: number): Vision
 		up,
 		merged,
 		output,
+		table,
 		quantized,
 		weights: quantized,
 	}
@@ -16339,6 +17054,8 @@ export function rotatePatchRows(
  * @param rows - The number of rows
  * @param width - The width of one row
  * @param epsilon - The normalization's epsilon
+ * @param scratch - Optional buffer of at least `width` floats, apart from `view`, that holds each
+ * row's centered values; a missing or shorter buffer gives way to one allocation per call
  *
  * @example
  * ```ts
@@ -16354,16 +17071,16 @@ export function writeLayerNormRows(
 	rows: number,
 	width: number,
 	epsilon: number,
+	scratch?: Float32Array,
 ): void {
+	const centered =
+		scratch !== undefined && scratch.length >= width ? scratch : new Float32Array(width)
 	for (let row = 0; row < rows; row += 1) {
 		const start = source + row * width
 		let sum = 0
 		for (let lane = 0; lane < width; lane += 1) sum += view[start + lane] ?? 0
 		const mean = Math.fround(Math.fround(sum) / width)
-		const centered = Float32Array.from(
-			{ length: width },
-			(_, lane) => (view[start + lane] ?? 0) - mean,
-		)
+		for (let lane = 0; lane < width; lane += 1) centered[lane] = (view[start + lane] ?? 0) - mean
 		let squares = 0
 		for (let lane = 0; lane < width; lane += 1) {
 			squares += Math.fround((centered[lane] ?? 0) * (centered[lane] ?? 0))
@@ -17049,6 +17766,257 @@ export function addRows(
 		floats[baseEl + index] =
 			scale === 1 ? Math.fround(dst + src) : Math.fround(dst + Math.fround(scale * src))
 	}
+}
+
+/**
+ * Runs the TypeScript reference in-place bias addition over rows `[start, end)`, each row's lane
+ * `lane` becoming `fround(row[lane] + bias[lane])`.
+ *
+ * @param memory - The kernel memory
+ * @param target - Byte offset of row 0
+ * @param bias - Byte offset of the `width`-element bias vector
+ * @param width - Elements per row; rows follow one another at `width` elements
+ * @param start - First row
+ * @param end - One past the last row
+ *
+ * @example
+ * ```ts
+ * biasRows(memory, 0, 256, 16, 0, 4)
+ * ```
+ */
+export function biasRows(
+	memory: WebAssembly.Memory,
+	target: number,
+	bias: number,
+	width: number,
+	start: number,
+	end: number,
+): void {
+	const floats = new Float32Array(memory.buffer)
+	const targetEl = target / 4
+	const biasEl = bias / 4
+	for (let row = start; row < end; row += 1) {
+		const base = targetEl + row * width
+		for (let lane = 0; lane < width; lane += 1) {
+			floats[base + lane] = Math.fround((floats[base + lane] ?? 0) + (floats[biasEl + lane] ?? 0))
+		}
+	}
+}
+
+/**
+ * Runs the TypeScript reference row copy over rows `[start, end)`, moving each row's 32-bit words
+ * unchanged, so NaN payloads and `-0` survive.
+ *
+ * @param memory - The kernel memory
+ * @param target - Byte offset of the first target row
+ * @param source - Byte offset of the first source row
+ * @param width - Bytes per row, a multiple of 4
+ * @param pitch - Bytes between target rows
+ * @param stride - Bytes between source rows
+ * @param start - First row
+ * @param end - One past the last row
+ *
+ * @example
+ * ```ts
+ * copyRows(memory, 4096, 0, 64, 128, 64, 0, 4)
+ * ```
+ */
+export function copyRows(
+	memory: WebAssembly.Memory,
+	target: number,
+	source: number,
+	width: number,
+	pitch: number,
+	stride: number,
+	start: number,
+	end: number,
+): void {
+	const words = new Uint32Array(memory.buffer)
+	for (let row = start; row < end; row += 1) {
+		const from = (source + row * stride) / 4
+		words.copyWithin((target + row * pitch) / 4, from, from + width / 4)
+	}
+}
+
+/**
+ * Builds the WASM `activate` export arguments for an `ActivateCommand`, refusing a decoder context,
+ * a slice or table outside memory, and a slice that overlaps the GELU table, with the `ARGUMENT`
+ * code.
+ *
+ * @remarks
+ * The table sits at `VisionLayout.table`, the element offset `computeVisionLayout` places for the
+ * context's projector and limit.
+ *
+ * @param context - The executor context, a vision encoder's
+ * @param command - The activation command
+ * @returns `[targetBytes, tableBytes]`
+ *
+ * @example
+ * ```ts
+ * buildActivateArguments(context, { target: 0, length: 16 })[0] // 0
+ * ```
+ */
+export function buildActivateArguments(
+	context: ExecutorContext | VisionContext,
+	command: ActivateCommand,
+): readonly [number, number] {
+	const { target, length: count } = command
+	if (!('projector' in context)) {
+		throw new InferError('An activate command reads the GELU table of a vision context.', {
+			code: 'ARGUMENT',
+			context: { target, length: count },
+		})
+	}
+	const { table } = computeVisionLayout(context.projector, context.limit)
+	const limit = context.memory.buffer.byteLength
+	if (
+		!matchesCount(target, 0) ||
+		!matchesCount(count, 1) ||
+		4 * (target + count) > limit ||
+		4 * (table + 0x1_0000) > limit ||
+		(target < table + 0x1_0000 && table < target + count)
+	) {
+		throw new InferError('An activate command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { target, length: count, table, limit },
+		})
+	}
+	return [4 * target, 4 * table]
+}
+
+/**
+ * Builds the WASM `bias` export arguments for a `BiasCommand`, refusing a command outside memory
+ * and a bias row that overlaps the target rows, with the `ARGUMENT` code.
+ *
+ * @param context - The executor context
+ * @param command - The bias command
+ * @returns `[targetBytes, biasBytes, width]`
+ *
+ * @example
+ * ```ts
+ * buildBiasArguments(context, { bias: 256, target: 0, width: 16, count: 4 }) // [0, 256, 16]
+ * ```
+ */
+export function buildBiasArguments(
+	context: ExecutorContext | VisionContext,
+	command: BiasCommand,
+): readonly [number, number, number] {
+	const { bias, target, width, count } = command
+	const limit = context.memory.buffer.byteLength
+	if (
+		!matchesCount(bias, 0) ||
+		bias % 4 !== 0 ||
+		!matchesCount(target, 0) ||
+		!matchesCount(width, 1) ||
+		!matchesCount(count, 1) ||
+		bias + 4 * width > limit ||
+		4 * (target + count * width) > limit ||
+		(bias < 4 * (target + count * width) && 4 * target < bias + 4 * width)
+	) {
+		throw new InferError('A bias command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { bias, target, width, count, limit },
+		})
+	}
+	return [4 * target, bias, width]
+}
+
+/**
+ * Builds the WASM `center` export arguments for a `CenterCommand`, refusing a command outside memory,
+ * source and target rows that overlap without coinciding, and a gain or bias row that overlaps the
+ * target rows, with the `ARGUMENT` code.
+ *
+ * @param context - The executor context
+ * @param command - The layer normalization command
+ * @returns `[gainBytes, biasBytes, sourceBytes, targetBytes, width, epsLo, epsHi]`
+ *
+ * @example
+ * ```ts
+ * buildCenterArguments(context, command)[4] === command.width // true
+ * ```
+ */
+export function buildCenterArguments(
+	context: ExecutorContext | VisionContext,
+	command: CenterCommand,
+): readonly [number, number, number, number, number, number, number] {
+	const { gain, bias, source, target, rows, width, epsilon } = command
+	const limit = context.memory.buffer.byteLength
+	const span = rows * width
+	if (
+		!matchesCount(gain, 0) ||
+		gain % 4 !== 0 ||
+		!matchesCount(bias, 0) ||
+		bias % 4 !== 0 ||
+		!matchesCount(source, 0) ||
+		!matchesCount(target, 0) ||
+		!matchesCount(rows, 1) ||
+		!matchesCount(width, 1) ||
+		!isFiniteNumber(epsilon) ||
+		epsilon < 0 ||
+		gain + 4 * width > limit ||
+		bias + 4 * width > limit ||
+		4 * (source + span) > limit ||
+		4 * (target + span) > limit ||
+		(source !== target && source < target + span && target < source + span) ||
+		(gain < 4 * (target + span) && 4 * target < gain + 4 * width) ||
+		(bias < 4 * (target + span) && 4 * target < bias + 4 * width)
+	) {
+		throw new InferError('A center command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { gain, bias, source, target, rows, width, epsilon, limit },
+		})
+	}
+	const [epsLo, epsHi] = splitFloat64(epsilon)
+	return [gain, bias, 4 * source, 4 * target, width, epsLo, epsHi]
+}
+
+/**
+ * Builds the WASM `copy` export arguments for a `CopyCommand`, refusing a command outside memory,
+ * rows that overlap their neighbors, and target rows that overlap the source rows unless the target
+ * starts at or before the source and steps no wider than it, with the `ARGUMENT` code.
+ *
+ * @remarks
+ * The export copies rows in ascending order, each row in ascending order, so a target at or before
+ * its source whose `pitch` is at most its `stride` reads every source word before it writes over it.
+ * Any other overlap, a target above an overlapping source among them, is refused.
+ *
+ * @param context - The executor context
+ * @param command - The row copy command
+ * @returns `[targetBytes, sourceBytes, widthBytes, pitchBytes, strideBytes]`
+ *
+ * @example
+ * ```ts
+ * buildCopyArguments(context, { source: 0, target: 64, width: 16, count: 2, stride: 16, pitch: 32 }) // [256, 0, 64, 128, 64]
+ * ```
+ */
+export function buildCopyArguments(
+	context: ExecutorContext | VisionContext,
+	command: CopyCommand,
+): readonly [number, number, number, number, number] {
+	const { source, target, width, count, stride, pitch } = command
+	const limit = context.memory.buffer.byteLength
+	const extent = (count - 1) * stride + width
+	const reach = (count - 1) * pitch + width
+	const overlap = target < source + extent && source < target + reach
+	const descending = target <= source && (count === 1 || pitch <= stride)
+	if (
+		!matchesCount(source, 0) ||
+		!matchesCount(target, 0) ||
+		!matchesCount(width, 1) ||
+		!matchesCount(count, 1) ||
+		!matchesCount(stride, 0) ||
+		!matchesCount(pitch, 0) ||
+		(count !== 1 && (stride < width || pitch < width)) ||
+		4 * (source + extent) > limit ||
+		4 * (target + reach) > limit ||
+		(overlap && !descending)
+	) {
+		throw new InferError('A copy command reaches outside memory or carries invalid bounds.', {
+			code: 'ARGUMENT',
+			context: { source, target, width, count, stride, pitch, limit },
+		})
+	}
+	return [4 * target, 4 * source, 4 * width, 4 * pitch, 4 * stride]
 }
 
 /**
@@ -18489,6 +19457,294 @@ export function writeWeights(
 }
 
 /**
+ * Projects a live adapter into plain adapter options a structured clone carries across a worker
+ * boundary, each pair's weights copied into arrays of its own.
+ *
+ * @remarks
+ * The copies are the caller's to transfer, so a transfer never detaches the live adapter's arrays.
+ *
+ * @param adapter - The adapter to project
+ * @returns The plain options, its `down` and `up` arrays fresh copies
+ *
+ * @example
+ * ```ts
+ * adapterToOptions(adapter).digest === adapter.digest // true
+ * ```
+ */
+export function adapterToOptions(adapter: AdapterInterface): AdapterOptions {
+	return {
+		digest: adapter.digest,
+		family: adapter.family,
+		alpha: adapter.alpha,
+		scale: adapter.scale,
+		...(adapter.base === undefined ? {} : { base: adapter.base }),
+		pairs: adapter.pairs.map((pair) => ({
+			name: pair.name,
+			layer: pair.layer,
+			group: pair.group,
+			slot: pair.slot,
+			target: pair.target,
+			columns: pair.columns,
+			rows: pair.rows,
+			rank: pair.rank,
+			alpha: pair.alpha,
+			down: pair.down.slice(),
+			up: pair.up.slice(),
+			...(pair.experts === undefined ? {} : { experts: pair.experts }),
+		})),
+	}
+}
+
+/**
+ * Projects a live section patch into plain section options a structured clone carries across a
+ * worker boundary, each entry's values copied into an array of its own.
+ *
+ * @remarks
+ * The copies are the caller's to transfer, so a transfer never detaches the live patch's arrays.
+ *
+ * @param patch - The section patch to project
+ * @returns The plain options, its `values` arrays fresh copies
+ *
+ * @example
+ * ```ts
+ * sectionToOptions(patch).digest === patch.digest // true
+ * ```
+ */
+export function sectionToOptions(patch: SectionInterface): SectionOptions {
+	return {
+		digest: patch.digest,
+		family: patch.family,
+		...(patch.base === undefined ? {} : { base: patch.base }),
+		entries: patch.entries.map((entry) => ({
+			name: entry.name,
+			...(entry.layer === undefined ? {} : { layer: entry.layer }),
+			target: entry.target,
+			rows: entry.rows,
+			columns: entry.columns,
+			values: entry.values.slice(),
+			...(entry.experts === undefined ? {} : { experts: entry.experts }),
+		})),
+	}
+}
+
+/**
+ * Collects the buffers a message transfers: every `ArrayBuffer` a value holds, directly or under a
+ * typed array, through its arrays and records, each once.
+ *
+ * @remarks
+ * A buffer two arrays share is listed once, because a transfer list refuses a repeat, and a
+ * `SharedArrayBuffer`, which a transfer cannot move, is left out. A record or array reached twice
+ * is read once. An absent value, such as the reply to `restore`, gives none.
+ *
+ * @param value - The value the message carries
+ * @returns The buffers, in the order they first appear
+ *
+ * @example
+ * ```ts
+ * const logits = new Float32Array(9)
+ * collectBuffers({ logits, states: [logits] }) // [logits.buffer]
+ * collectBuffers(undefined) // []
+ * ```
+ */
+export function collectBuffers(value: unknown): Transferable[] {
+	const found = new Set<ArrayBuffer>()
+	const seen = new Set<object>()
+	const pending: unknown[] = [value]
+	for (let index = 0; index < pending.length; index += 1) {
+		const item = pending[index]
+		if (item instanceof ArrayBuffer) {
+			found.add(item)
+			continue
+		}
+		if (ArrayBuffer.isView(item)) {
+			if (item.buffer instanceof ArrayBuffer) found.add(item.buffer)
+			continue
+		}
+		if (typeof item !== 'object' || item === null || seen.has(item)) continue
+		seen.add(item)
+		pending.push(...(isArray(item) ? item : Object.values(item)))
+	}
+	return Array.from(found)
+}
+
+/**
+ * Extracts the key and value row bytes for positions `[past, past + count)` across every attention
+ * layer of `pages` into one contiguous buffer a worker transfers.
+ *
+ * @param pages - The cache pages covering `[0, past + count)`
+ * @param layers - The number of attention layers each page stores
+ * @param past - The first row
+ * @param count - The number of rows to pack
+ * @returns The packed rows, `layers * 2 * count * stride` bytes, or an empty buffer when `layers` or
+ * `count` is zero
+ *
+ * @example
+ * ```ts
+ * extractBatchPageRows([], 0, 0, 1).byteLength // 0
+ * ```
+ */
+export function extractBatchPageRows(
+	pages: readonly BatchPage[],
+	layers: number,
+	past: number,
+	count: number,
+): Uint8Array<ArrayBuffer> {
+	const first = pages[0]
+	if (first === undefined || layers <= 0 || count <= 0) return new Uint8Array(0)
+	const { block, stride } = first
+	const out = new Uint8Array(layers * 2 * count * stride)
+	for (let layer = 0; layer < layers; layer += 1) {
+		for (let side = 0; side < 2; side += 1) {
+			for (let step = 0; step < count; step += 1) {
+				const slot = past + step
+				const index = Math.floor(slot / block)
+				const page = pages[index]
+				const cursor = ((layer * 2 + side) * count + step) * stride
+				if (page === undefined) continue
+				const base = ((layer * 2 + side) * page.block + slot - index * block) * page.stride
+				out.set(new Uint8Array(page.buffer, base, stride), cursor)
+			}
+		}
+	}
+	return out
+}
+
+/**
+ * Writes packed key and value row bytes `extractBatchPageRows` produced back into the cache pages at
+ * positions `[past, past + count)`.
+ *
+ * @param pages - The cache pages covering `[0, past + count)`
+ * @param layers - The number of attention layers each page stores
+ * @param past - The first row
+ * @param count - The number of rows to write
+ * @param bytes - The packed rows
+ *
+ * @example
+ * ```ts
+ * applyBatchPageRows(pages, 2, 4, 1, extractBatchPageRows(source, 2, 4, 1))
+ * ```
+ */
+export function applyBatchPageRows(
+	pages: readonly BatchPage[],
+	layers: number,
+	past: number,
+	count: number,
+	bytes: Uint8Array,
+): void {
+	const first = pages[0]
+	if (first === undefined || layers <= 0 || count <= 0 || bytes.byteLength === 0) return
+	const { block, stride } = first
+	for (let layer = 0; layer < layers; layer += 1) {
+		for (let side = 0; side < 2; side += 1) {
+			for (let step = 0; step < count; step += 1) {
+				const slot = past + step
+				const index = Math.floor(slot / block)
+				const page = pages[index]
+				const cursor = ((layer * 2 + side) * count + step) * stride
+				if (page === undefined) continue
+				const base = ((layer * 2 + side) * page.block + slot - index * block) * page.stride
+				new Uint8Array(page.buffer, base, stride).set(bytes.subarray(cursor, cursor + stride))
+			}
+		}
+	}
+}
+
+/**
+ * Splits a byte range of a file stored in pieces into the part of each piece the range covers, in
+ * order.
+ *
+ * @param offset - The range's first byte, a non-negative integer
+ * @param length - The range's length in bytes, a non-negative integer
+ * @param piece - The length of every piece but the last, a positive integer
+ * @returns Each covered piece's index, then the first byte and the end of the covered part, counted
+ * from the piece's first byte; none for an empty range
+ *
+ * @example
+ * ```ts
+ * computeCachedSpans(6, 6, 4) // [[1, 2, 4], [2, 0, 4]]
+ * ```
+ */
+export function computeCachedSpans(
+	offset: number,
+	length: number,
+	piece: number,
+): ReadonlyArray<readonly [index: number, start: number, end: number]> {
+	if (length === 0) return []
+	const first = Math.floor(offset / piece)
+	const last = Math.floor((offset + length - 1) / piece)
+	return Array.from({ length: last - first + 1 }, (_, step) => {
+		const base = (first + step) * piece
+		return [
+			first + step,
+			Math.max(offset, base) - base,
+			Math.min(offset + length, base + piece) - base,
+		] as const
+	})
+}
+
+/**
+ * Extracts the piece digests from a cached source's entry record, when the record describes a whole
+ * file of `size` bytes stored in `piece`-byte pieces.
+ *
+ * @remarks
+ * The record is read as untrusted data. It describes the file when its `size` and `piece` equal the
+ * arguments and its `digests` holds one SHA-256 digest, 64 lowercase hexadecimal characters, per
+ * piece: `Math.ceil(size / piece)` of them.
+ *
+ * @param record - The stored record, or `undefined` for a missing entry
+ * @param size - The file's length in bytes
+ * @param piece - The piece length the cached source stores the file in
+ * @returns The digests, in piece order; `undefined` when the record describes no such file
+ *
+ * @example
+ * ```ts
+ * extractCachedDigests({ key: 'a.gguf', size: 4, piece: 4, digests: [digest] }, 4, 4) // [digest]
+ * extractCachedDigests({ key: 'a.gguf', size: 4, piece: 2, digests: [digest] }, 4, 4) // undefined
+ * ```
+ */
+export function extractCachedDigests(
+	record: unknown,
+	size: number,
+	piece: number,
+): readonly Digest[] | undefined {
+	if (!isRecord(record) || record['size'] !== size || record['piece'] !== piece) return undefined
+	const digests = record['digests']
+	if (!isArray(digests) || digests.length !== Math.ceil(size / piece)) return undefined
+	const valid = digests.filter(
+		(digest): digest is Digest => isString(digest) && SHA256_PATTERN.test(digest),
+	)
+	return valid.length === digests.length ? valid : undefined
+}
+
+/**
+ * Extracts the bytes from a cached source's piece record, when they are an array of `length` bytes.
+ *
+ * @remarks
+ * The record is read as untrusted data. The returned array views the record's own buffer.
+ *
+ * @param record - The stored record, or `undefined` for a missing piece
+ * @param length - The piece's length in bytes
+ * @returns The piece's bytes; `undefined` when the record holds no array of that length
+ *
+ * @example
+ * ```ts
+ * extractPieceBytes({ key: 'a.gguf', index: 0, bytes: Uint8Array.of(1, 2) }, 2) // Uint8Array [1, 2]
+ * extractPieceBytes({ key: 'a.gguf', index: 0, bytes: Uint8Array.of(1, 2) }, 3) // undefined
+ * ```
+ */
+export function extractPieceBytes(
+	record: unknown,
+	length: number,
+): Uint8Array<ArrayBuffer> | undefined {
+	const bytes = isRecord(record) ? record['bytes'] : undefined
+	if (!isUint8Array(bytes) || bytes.length !== length) return undefined
+	const { buffer } = bytes
+	return buffer instanceof ArrayBuffer
+		? new Uint8Array(buffer, bytes.byteOffset, bytes.length)
+		: undefined
+}
+
+/**
  * Reads one token's row of the embedding matrix from the kernel memory, decoded to 32-bit floats.
  *
  * @remarks
@@ -18950,7 +20206,7 @@ export function computeRoundLayout(architecture: Architecture, weights: number):
  *
  * @example
  * ```ts
- * checkRound([7, 9], 4, memory, round) // throws a InferError with the ARGUMENT code
+ * checkRound([7, 9], ROUND_ROWS + 1, memory, round) // throws a InferError with the ARGUMENT code
  * ```
  */
 export function checkRound(
@@ -19524,9 +20780,9 @@ export function buildCompletion(
  * @returns The eight chaining words after the blocks, a fresh frozen array
  *
  * @remarks
- * It computes in signed 32-bit integers over one message schedule of `64 * blocks` words, so a call
- * holds four bytes of schedule per byte it reads; `updateSHA256` calls it on `SHA256_BLOCKS` blocks
- * at most.
+ * It computes in signed 32-bit integers, reads the round constants from `SHA256_WORDS`, and reuses
+ * one 64-word message schedule for every block, so a call holds 256 bytes of schedule whatever
+ * `blocks` is; `updateSHA256` calls it on `SHA256_BLOCKS` blocks at most.
  *
  * @example
  * ```ts
@@ -19540,8 +20796,7 @@ export function compressSHA256(
 	blocks: number,
 ): readonly number[] {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-	const rounds = Int32Array.from(SHA256_ROUNDS)
-	const schedule = new Int32Array(64 * blocks)
+	const schedule = new Int32Array(64)
 	let h0 = (words[0] ?? 0) | 0
 	let h1 = (words[1] ?? 0) | 0
 	let h2 = (words[2] ?? 0) | 0
@@ -19552,18 +20807,17 @@ export function compressSHA256(
 	let h7 = (words[7] ?? 0) | 0
 	for (let block = 0; block < blocks; block += 1) {
 		const at = start + block * 64
-		const base = block * 64
 		for (let index = 0; index < 16; index += 1) {
-			schedule[base + index] = view.getInt32(at + index * 4)
+			schedule[index] = view.getInt32(at + index * 4)
 		}
 		for (let index = 16; index < 64; index += 1) {
-			const early = schedule[base + index - 15] ?? 0
-			const late = schedule[base + index - 2] ?? 0
-			schedule[base + index] =
+			const early = schedule[index - 15] ?? 0
+			const late = schedule[index - 2] ?? 0
+			schedule[index] =
 				((((late >>> 17) | (late << 15)) ^ ((late >>> 19) | (late << 13)) ^ (late >>> 10)) +
-					(schedule[base + index - 7] ?? 0) +
+					(schedule[index - 7] ?? 0) +
 					(((early >>> 7) | (early << 25)) ^ ((early >>> 18) | (early << 14)) ^ (early >>> 3)) +
-					(schedule[base + index - 16] ?? 0)) |
+					(schedule[index - 16] ?? 0)) |
 				0
 		}
 		let a = h0
@@ -19579,8 +20833,8 @@ export function compressSHA256(
 				(h +
 					(((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) +
 					((e & f) ^ (~e & g)) +
-					(rounds[round] ?? 0) +
-					(schedule[base + round] ?? 0)) |
+					(SHA256_WORDS[round] ?? 0) +
+					(schedule[round] ?? 0)) |
 				0
 			const second =
 				((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) +
@@ -19754,8 +21008,13 @@ export async function yieldTurn(): Promise<void> {
 }
 
 /**
- * Yields cooperatively to the host event loop using Prioritized Task Scheduling (`scheduler.yield`)
- * when available, falling back to `setTimeout(..., 0)` so main-thread slices stay under one frame.
+ * Yields cooperatively to the host event loop through Prioritized Task Scheduling
+ * (`scheduler.yield`) when the host exposes it, and through `yieldTurn` otherwise, so main-thread
+ * slices stay under one frame.
+ *
+ * @remarks
+ * The `yieldTurn` fallback posts one `MessageChannel` message, a task with no timer behind it, so a
+ * host without `scheduler` never waits on its timer resolution.
  *
  * @example
  * ```ts
@@ -19768,9 +21027,7 @@ export async function yieldFrame(): Promise<void> {
 		await host['scheduler']['yield']()
 		return
 	}
-	await new Promise<void>((resolve) => {
-		setTimeout(resolve, 0)
-	})
+	await yieldTurn()
 }
 
 /**
@@ -31171,6 +32428,12 @@ export function computeCachePageBytes(
  * Encodes and writes one key or value row of `span` floats into a physical `BatchPage` at
  * `(layerRank, isValue, inPage)` in `page.format` (`F32`, `F16`, or `Q8_0`).
  *
+ * @remarks
+ * On a little-endian host, an `F16` row at an even byte narrows the source's single-precision bits
+ * through a `Uint32Array` view straight into a `Uint16Array` view over the page; an odd byte base,
+ * a negative `offset`, or a big-endian host takes the `DataView` loop, with the same bits. A source
+ * shorter than `offset + span` writes 0 past its end.
+ *
  * @param page - The physical KV page written to
  * @param layerRank - The zero-based attention-block index
  * @param isValue - If `true`, writes into the layer's value slice; if `false`, into its key slice
@@ -31196,6 +32459,20 @@ export function writeCacheRow(
 	const baseByte = ((layerRank * 2 + (isValue ? 1 : 0)) * page.block + inPage) * page.stride
 	if (page.format === 'F32') {
 		new Float32Array(page.buffer, baseByte, span).set(source.subarray(offset, offset + span))
+		return
+	}
+	if (page.format === 'F16' && LITTLE_ENDIAN && baseByte % 2 === 0 && offset >= 0) {
+		const halves = new Uint16Array(page.buffer, baseByte, span)
+		const available = Math.max(0, Math.min(span, source.length - offset))
+		const bits = new Uint32Array(
+			source.buffer,
+			source.byteOffset + Math.min(offset, source.length) * 4,
+			available,
+		)
+		for (let index = 0; index < available; index += 1) {
+			halves[index] = narrowHalf(bits[index] ?? 0)
+		}
+		halves.fill(0, available)
 		return
 	}
 	const view = new DataView(page.buffer, baseByte, page.stride)
@@ -31233,6 +32510,10 @@ export function writeCacheRow(
  * Reads and decodes one key or value row of `span` floats from a physical `BatchPage` at
  * `(layerRank, isValue, inPage)` into `target` starting at `offset`.
  *
+ * @remarks
+ * On a little-endian host, an `F16` row at an even byte widens through a `Uint16Array` view over
+ * the page; an odd byte base or a big-endian host takes the `DataView` loop, with the same values.
+ *
  * @param page - The physical KV page read from
  * @param layerRank - The zero-based attention-block index
  * @param isValue - If `true`, reads the layer's value slice; if `false`, its key slice
@@ -31258,6 +32539,13 @@ export function readCacheRow(
 	const baseByte = ((layerRank * 2 + (isValue ? 1 : 0)) * page.block + inPage) * page.stride
 	if (page.format === 'F32') {
 		target.set(new Float32Array(page.buffer, baseByte, span), offset)
+		return
+	}
+	if (page.format === 'F16' && LITTLE_ENDIAN && baseByte % 2 === 0) {
+		const halves = new Uint16Array(page.buffer, baseByte, span)
+		for (let index = 0; index < span; index += 1) {
+			target[offset + index] = widenHalf(halves[index] ?? 0)
+		}
 		return
 	}
 	const view = new DataView(page.buffer, baseByte, page.stride)
@@ -31743,19 +33031,58 @@ export function computePrefixHash(
 }
 
 /**
- * Encodes a live single-precision `DeltaState` into a compact resting `DeltaSnapshot`, narrowing to
- * IEEE-754 binary16 (`'F16'`) unless any value exceeds `DELTA_SNAPSHOT_MAX` or is non-finite, in
- * which case exact single-precision arrays (`'F32'`) are preserved.
+ * Encodes a live single-precision `DeltaState` into a compact resting `DeltaSnapshot` in one
+ * `DeltaSnapshotFormat`.
+ *
+ * @remarks
+ * Without `format`, and with `'F16'`, it narrows to IEEE-754 binary16 unless any value exceeds
+ * `DELTA_SNAPSHOT_MAX` or is non-finite, in which case it keeps exact single-precision copies
+ * (`'F32'`). With `'F32'` it keeps exact single-precision copies. With the opt-in `'Q8_0'` it
+ * quantizes each window and matrix into `Math.ceil(length / 32)` blocks, each a 2-byte
+ * little-endian binary16 scale followed by up to 32 signed 8-bit values, as `writeCacheRow` lays
+ * out a `'Q8_0'` cache row.
  *
  * @param state - The live delta state to snapshot
+ * @param format - The snapshot format; absent, `'F16'` with the `'F32'` overflow fallback
  * @returns The encoded resting snapshot
  *
  * @example
  * ```ts
  * encodeDeltaSnapshot({ past: 1, windows: [Float32Array.of(1, -2)], matrices: [Float32Array.of(0.5)] }).format // 'F16'
+ * encodeDeltaSnapshot({ past: 1, windows: [new Float32Array(33)], matrices: [] }, 'Q8_0').windows[0]?.length // 37
  * ```
  */
-export function encodeDeltaSnapshot(state: DeltaState): DeltaSnapshot {
+export function encodeDeltaSnapshot(
+	state: DeltaState,
+	format?: DeltaSnapshotFormat,
+): DeltaSnapshot {
+	if (format === 'F32') {
+		return {
+			past: state.past,
+			format: 'F32',
+			windows: state.windows.map((entry) => Float32Array.from(entry)),
+			matrices: state.matrices.map((entry) => Float32Array.from(entry)),
+		}
+	}
+	if (format === 'Q8_0') {
+		const [windows, matrices] = [state.windows, state.matrices].map((list) =>
+			list.map((entry) => {
+				const stride = computeCacheRowBytes(entry.length, 'Q8_0')
+				const buffer = new ArrayBuffer(stride)
+				writeCacheRow(
+					{ id: 0, format: 'Q8_0', block: 1, buffer, stride },
+					0,
+					false,
+					0,
+					entry,
+					0,
+					entry.length,
+				)
+				return new Uint8Array(buffer)
+			}),
+		)
+		return { past: state.past, format: 'Q8_0', windows: windows ?? [], matrices: matrices ?? [] }
+	}
 	const maxBits = readFloatBits(DELTA_SNAPSHOT_MAX)
 	const combined = [...state.windows, ...state.matrices]
 	const views = combined.map(
@@ -31792,8 +33119,15 @@ export function encodeDeltaSnapshot(state: DeltaState): DeltaSnapshot {
 }
 
 /**
- * Restores a resting `DeltaSnapshot` (`'F16'` or `'F32'`) into a live single-precision
+ * Restores a resting `DeltaSnapshot` (`'F16'`, `'F32'`, or `'Q8_0'`) into a live single-precision
  * `DeltaState`, refusing mismatched block or buffer lengths with the `ARGUMENT` code.
+ *
+ * @remarks
+ * An `'F32'` snapshot copies bit for bit, an `'F16'` snapshot widens each binary16 value exactly,
+ * and a `'Q8_0'` snapshot multiplies each block's binary16 scale by each signed 8-bit value, as
+ * `readCacheRow` reads a `'Q8_0'` cache row. A `'Q8_0'` buffer holds exactly
+ * `computeCacheRowBytes(length, 'Q8_0')` bytes for a target buffer of `length` values. Every length
+ * is checked before any target value is written.
  *
  * @param snapshot - The resting snapshot to restore
  * @param target - The destination live `DeltaState` whose buffers are updated in place
@@ -31805,6 +33139,59 @@ export function encodeDeltaSnapshot(state: DeltaState): DeltaSnapshot {
  * ```
  */
 export function decodeDeltaSnapshot(snapshot: DeltaSnapshot, target: DeltaState): void {
+	if (snapshot.format === 'Q8_0') {
+		const blocks: ReadonlyArray<
+			readonly [
+				source: ReadonlyArray<Uint8Array<ArrayBuffer>>,
+				destination: readonly Float32Array[],
+			]
+		> = [
+			[snapshot.windows, target.windows],
+			[snapshot.matrices, target.matrices],
+		]
+		for (const [sourceList, destList] of blocks) {
+			if (sourceList.length !== destList.length) {
+				throw new InferError(
+					`A delta snapshot holds ${snapshot.windows.length} windows and ${snapshot.matrices.length} matrices; the target holds ${target.windows.length} and ${target.matrices.length}.`,
+					{ code: 'ARGUMENT' },
+				)
+			}
+			for (let index = 0; index < sourceList.length; index += 1) {
+				const src = sourceList[index]
+				const dst = destList[index]
+				const expected = computeCacheRowBytes(dst?.length ?? 0, 'Q8_0')
+				if (src === undefined || dst === undefined || src.byteLength !== expected) {
+					throw new InferError(
+						`Q8_0 delta snapshot buffer ${index} holds ${src?.byteLength ?? 0} bytes; the target buffer of ${dst?.length ?? 0} values takes ${expected}.`,
+						{ code: 'ARGUMENT' },
+					)
+				}
+			}
+		}
+		for (const [sourceList, destList] of blocks) {
+			for (let index = 0; index < sourceList.length; index += 1) {
+				const src = sourceList[index]
+				const dst = destList[index]
+				if (src === undefined || dst === undefined) continue
+				readCacheRow(
+					{
+						id: 0,
+						format: 'Q8_0',
+						block: 1,
+						buffer: src.byteOffset === 0 ? src.buffer : src.slice().buffer,
+						stride: src.byteLength,
+					},
+					0,
+					false,
+					0,
+					dst,
+					0,
+					dst.length,
+				)
+			}
+		}
+		return
+	}
 	const pairs: ReadonlyArray<
 		readonly [
 			source: ReadonlyArray<Uint16Array | Float32Array>,
@@ -31914,6 +33301,19 @@ export function computeResidual(
 			},
 		})
 	}
+	if (
+		![...target.probabilities, ...proposal.probabilities].every(
+			(probability) => Number.isFinite(probability) && probability >= 0,
+		)
+	) {
+		throw new InferError('A token distribution needs finite non-negative probabilities.', {
+			code: 'ARGUMENT',
+			context: {
+				targetProbabilities: target.probabilities.length,
+				proposalProbabilities: proposal.probabilities.length,
+			},
+		})
+	}
 	const proposalMap = new Map<number, number>()
 	for (let index = 0; index < proposal.ids.length; index += 1) {
 		const id = proposal.ids[index] ?? 0
@@ -31975,6 +33375,19 @@ export function coupleProposal(
 				},
 			},
 		)
+	}
+	if (
+		![...target.probabilities, ...proposal.distribution.probabilities].every(
+			(probability) => Number.isFinite(probability) && probability >= 0,
+		)
+	) {
+		throw new InferError('Maximal coupling needs finite non-negative probabilities.', {
+			code: 'ARGUMENT',
+			context: {
+				targetProbabilities: target.probabilities.length,
+				proposalProbabilities: proposal.distribution.probabilities.length,
+			},
+		})
 	}
 	const targetMass = target.probabilities.reduce(
 		(sum, weight, index) => (target.ids[index] === proposal.token ? sum + weight : sum),
@@ -32147,6 +33560,68 @@ export function buildVisionValues(
 }
 
 /**
+ * Picks the skinny backward program an `F32` low-rank `multiply` or `transpose` pass routes to,
+ * with one workgroup per token row.
+ *
+ * @remarks
+ * Returns `undefined` in strict mode, because the skinny sum associates differently from the tiled
+ * entries. A `multiply` routes to `skinnyMultiply` when its mode (parameter 8) is 0, its rows
+ * (parameter 2) number from 1 to `PASS_SKINNY_RANK`, its columns (parameter 3) at least
+ * `PASS_SKINNY_SPAN`, and its count (parameter 7) from `PASS_GEMM_MIN` to `limit`. A `transpose`
+ * routes to `skinnyTranspose` when its columns (parameter 3) number from 1 to `PASS_SKINNY_RANK`,
+ * its rows (parameter 2) at least `PASS_SKINNY_SPAN`, and its count (parameter 8) from
+ * `PASS_GEMM_MIN` to `limit`. Every other pass returns `undefined`.
+ *
+ * @param dispatch - The pass
+ * @param limit - The device's workgroup count limit per dimension
+ * @param strict - True when the backward runs in strict mode
+ * @returns The skinny program and its workgroups, or `undefined` when the pass keeps its own program
+ *
+ * @example
+ * ```ts
+ * resolveSkinnyPass(dispatch, 65_535, false) // { program: 'skinnyMultiply', groups: [64, 1, 1] }
+ * ```
+ */
+export function resolveSkinnyPass(
+	dispatch: PassDispatch,
+	limit: number,
+	strict: boolean,
+): SkinnyPass | undefined {
+	if (strict) return undefined
+	const { program, format, parameters } = dispatch
+	if (format !== 'F32') return undefined
+	const rows = parameters[2] ?? 0
+	const columns = parameters[3] ?? 0
+	if (program === 'multiply') {
+		const count = parameters[7] ?? 0
+		if (
+			(parameters[8] ?? 0) === 0 &&
+			rows >= 1 &&
+			rows <= PASS_SKINNY_RANK &&
+			columns >= PASS_SKINNY_SPAN &&
+			count >= PASS_GEMM_MIN &&
+			count <= limit
+		) {
+			return { program: 'skinnyMultiply', groups: [count, 1, 1] }
+		}
+		return undefined
+	}
+	if (program === 'transpose') {
+		const count = parameters[8] ?? 0
+		if (
+			columns >= 1 &&
+			columns <= PASS_SKINNY_RANK &&
+			rows >= PASS_SKINNY_SPAN &&
+			count >= PASS_GEMM_MIN &&
+			count <= limit
+		) {
+			return { program: 'skinnyTranspose', groups: [count, 1, 1] }
+		}
+	}
+	return undefined
+}
+
+/**
  * Picks the `@orkestrel/wgsl` program a planned graphics forward pass runs: its pass program, its
  * entry, and the weight format its family decodes.
  *
@@ -32155,8 +33630,9 @@ export function buildVisionValues(
  * or `3`) or else `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below `PASS_GEMM_TILE`,
  * and `tile` from there, its row count read from parameter 7; a `transpose` pass runs `decode`
  * below `PASS_GEMM_MIN` and `tile32` from there, its count read from index 8; an `embed` pass runs
- * `main`; an `expert` pass runs `main`, `gradient`, or `fast` by its sixteenth parameter; an
- * `expertGate` pass runs `main` or `fast` by its nineteenth parameter; a `route` pass runs `main`,
+ * `main`; an `expert` pass runs `main`, `gradient`, `fast`, or `tile32` by its sixteenth parameter
+ * (0, 1, 2, or 3); an `expertGate` pass runs `main`, `fast`, or `tile32` by its nineteenth
+ * parameter (0, 1, or 2); an `expertBucket` pass runs `main`; a `route` pass runs `main`,
  * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `project` when its first
  * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`, or
  * `topk2` by its first parameter; an `adamw` pass runs `norm`, `reduce`, or `update` by its first
@@ -32216,10 +33692,11 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		}
 		if (program === 'embed') return { program, entry: 'main', format }
 		if (program === 'expertGate') {
-			return { program, entry: (parameters[18] ?? 0) === 1 ? 'fast' : 'main', format }
+			const gate = parameters[18] ?? 0
+			return { program, entry: gate === 2 ? 'tile32' : gate === 1 ? 'fast' : 'main', format }
 		}
 		const mode = parameters[15] ?? 0
-		const entry = mode === 1 ? 'gradient' : mode === 2 ? 'fast' : 'main'
+		const entry = mode === 1 ? 'gradient' : mode === 2 ? 'fast' : mode === 3 ? 'tile32' : 'main'
 		return { program, entry, format }
 	}
 	if (program === 'route') {
@@ -32279,7 +33756,10 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * `multiply.gateFast`, `expert.fast`, `expertGate.fast`, `attend.fast`/`attend.slotFast`,
  * `attend.slotsFast` (the trailing `slots` word at index 15 is kept), and `routeFused` (requiring
  * format-specific weight, scale, and span alignment and block or column divisibility). Never
- * fuses past LoRA dispatches or across submission boundaries.
+ * fuses past LoRA dispatches or across submission boundaries. An `expertBucket` pass, an `expert`
+ * pass whose selector word at index 15 is 3 (`tile32`), and an `expertGate` pass whose selector
+ * word at index 18 is 2 (`tile32`) pass through unchanged in both modes: none fuses, and none
+ * moves to another entry.
  *
  * @param passes - Ordered passes within one submission window
  * @param options - Device limits and strictness toggle
@@ -32315,6 +33795,17 @@ export function fusePasses(
 		const p1 = passes[i + 1]
 		const p2 = passes[i + 2]
 		const p3 = passes[i + 3]
+
+		// 0. expertBucket, expert.tile32, and expertGate.tile32 pass through unchanged in both modes
+		if (
+			p0.program === 'expertBucket' ||
+			(p0.program === 'expert' && (p0.parameters[15] ?? 0) === 3) ||
+			(p0.program === 'expertGate' && (p0.parameters[18] ?? 0) === 2)
+		) {
+			output.push(p0)
+			cursor[0] = i + 1
+			continue
+		}
 
 		// 1a. factor + add + normalize -> addNorm (scaled)
 		if (
@@ -34802,4 +36293,1627 @@ export async function verifyGraphicsStartup<T extends { destroy(): Promise<void>
 		throw cause
 	}
 	return engine
+}
+
+/**
+ * Computes the 8-byte binding key of a backbone: the leading 8 bytes of the SHA-256 digest of its
+ * base, adapter, patch, strict mode, and vocabulary.
+ *
+ * @remarks
+ * The hashed record holds the base digest, an adapter presence byte with the adapter digest and its
+ * scale as a little-endian `f64` (`-0` written as `0`), a patch presence byte with the patch digest,
+ * the strict byte, and the vocabulary as a little-endian `u32`. Each digest is written as its UTF-8
+ * byte length, a little-endian `u32`, and its UTF-8 bytes. Two backbones that hold the same key
+ * compute the same logits for the same sequence.
+ *
+ * @param backbone - The backbone whose binding the key names
+ * @returns A fresh 8-byte binding key
+ *
+ * @example
+ * ```ts
+ * const binding = await computeBindingKey(backbone) // Uint8Array(8)
+ * ```
+ */
+export async function computeBindingKey(backbone: BackboneInterface): Promise<BindingKey> {
+	const base = UTF8_ENCODER.encode(backbone.digest)
+	const adapter = backbone.adapter
+	const adapterDigest = adapter === undefined ? undefined : UTF8_ENCODER.encode(adapter.digest)
+	const patchDigest =
+		backbone.patch === undefined ? undefined : UTF8_ENCODER.encode(backbone.patch.digest)
+	const size =
+		4 +
+		base.length +
+		1 +
+		(adapterDigest === undefined ? 0 : 4 + adapterDigest.length + 8) +
+		1 +
+		(patchDigest === undefined ? 0 : 4 + patchDigest.length) +
+		1 +
+		4
+	const bytes = new Uint8Array(size)
+	const view = new DataView(bytes.buffer)
+	const at = { offset: 0 }
+	view.setUint32(at.offset, base.length, true)
+	bytes.set(base, at.offset + 4)
+	at.offset += 4 + base.length
+	view.setUint8(at.offset, adapterDigest === undefined ? 0 : 1)
+	at.offset += 1
+	if (adapter !== undefined && adapterDigest !== undefined) {
+		view.setUint32(at.offset, adapterDigest.length, true)
+		bytes.set(adapterDigest, at.offset + 4)
+		at.offset += 4 + adapterDigest.length
+		view.setFloat64(at.offset, adapter.scale === 0 ? 0 : adapter.scale, true)
+		at.offset += 8
+	}
+	view.setUint8(at.offset, patchDigest === undefined ? 0 : 1)
+	at.offset += 1
+	if (patchDigest !== undefined) {
+		view.setUint32(at.offset, patchDigest.length, true)
+		bytes.set(patchDigest, at.offset + 4)
+		at.offset += 4 + patchDigest.length
+	}
+	view.setUint8(at.offset, backbone.strict ? 1 : 0)
+	at.offset += 1
+	view.setUint32(at.offset, backbone.architecture.vocabulary, true)
+	const digest = await digestBytes(bytes)
+	const key = decodeHex(digest.slice(0, 16))
+	if (key === undefined || key.length !== 8) {
+		throw new InferError(`A binding key refuses: digest ${quoteFaultText(digest)} is not hex.`, {
+			code: 'FORMAT',
+			context: { digest },
+		})
+	}
+	return key
+}
+
+/**
+ * Computes the sampler seed of one drafted round from the generation seed, the round's prefix
+ * length, and the stream index.
+ *
+ * @remarks
+ * Feeds the low 32 bits of `seed`, `past`, and `stream`, in that order, through three SplitMix32
+ * steps, so a drafter and a verifier that share a generation seed draw each round from the same
+ * stream. Refuses with the `ARGUMENT` code for a value that is not a non-negative integer.
+ *
+ * @param seed - The generation seed
+ * @param past - The round's prefix length, in cache rows
+ * @param stream - The stream index the draw belongs to
+ * @returns The round seed, an unsigned 32-bit integer
+ *
+ * @example
+ * ```ts
+ * const roundSeed = computeRoundSeed(42, 17, 0)
+ * ```
+ */
+export function computeRoundSeed(seed: number, past: number, stream: number): number {
+	checkFaults(
+		[
+			[{ seed }, isNonNegativeInteger(seed), `its seed is ${renderNumber(seed)}`],
+			[{ past }, isNonNegativeInteger(past), `its past is ${renderNumber(past)}`],
+			[{ stream }, isNonNegativeInteger(stream), `its stream is ${renderNumber(stream)}`],
+		],
+		(named) => `A round seed refuses: ${named}.`,
+	)
+	return [seed, past, stream].reduce((state, value) => {
+		const added = (state + (value >>> 0) + 0x9e_37_79_b9) >>> 0
+		const first = Math.imul(added ^ (added >>> 16), 0x85_eb_ca_6b)
+		const second = Math.imul(first ^ (first >>> 13), 0xc2_b2_ae_35)
+		return (second ^ (second >>> 16)) >>> 0
+	}, 0)
+}
+
+/**
+ * Computes the proposal count per drafted round that maximizes accepted tokens per millisecond.
+ *
+ * @remarks
+ * For each count `k` from 1 to `ROUND_ROWS - 1`, at most 8, the expected settled tokens are
+ * `(1 - acceptance ** (k + 1)) / (1 - acceptance)`, or `k + 1` at an acceptance of 1, and one round
+ * costs `k * draft + verify * (1 + k * slope) + link.latency + (bytes / link.up) * 1000`
+ * milliseconds. The count with the highest rate wins where that rate beats `1 / verify`, the rate of
+ * decoding on the verifier alone; otherwise it returns 0. Refuses with the `ARGUMENT` code for an
+ * acceptance outside `[0, 1]`, a negative or non-finite cost, or a non-positive verify cost or link
+ * bandwidth.
+ *
+ * @param input - The acceptance rate, the costs, the link, and the round's wire size
+ * @returns The proposal count per round, or `0` where speculation loses
+ *
+ * @example
+ * ```ts
+ * const count = computeDraftCount({ acceptance: 0.7, draft: 4, verify: 25, slope: 0.1, link, bytes: 2048 })
+ * ```
+ */
+export function computeDraftCount(input: DraftCountInput): number {
+	const { acceptance, draft, verify, slope, link, bytes } = input
+	checkFaults(
+		[
+			[
+				{ acceptance },
+				isFiniteNumber(acceptance) && acceptance >= 0 && acceptance <= 1,
+				`its acceptance is ${renderNumber(acceptance)}`,
+			],
+			[{ draft }, isFiniteNumber(draft) && draft >= 0, `its draft is ${renderNumber(draft)}`],
+			[{ verify }, isFiniteNumber(verify) && verify > 0, `its verify is ${renderNumber(verify)}`],
+			[{ slope }, isFiniteNumber(slope) && slope >= 0, `its slope is ${renderNumber(slope)}`],
+			[
+				{ latency: link.latency },
+				isFiniteNumber(link.latency) && link.latency >= 0,
+				`its link latency is ${renderNumber(link.latency)}`,
+			],
+			[
+				{ up: link.up },
+				isFiniteNumber(link.up) && link.up > 0,
+				`its link up is ${renderNumber(link.up)}`,
+			],
+			[
+				{ down: link.down },
+				isFiniteNumber(link.down) && link.down > 0,
+				`its link down is ${renderNumber(link.down)}`,
+			],
+			[{ bytes }, isFiniteNumber(bytes) && bytes >= 0, `its bytes is ${renderNumber(bytes)}`],
+		],
+		(named) => `A draft count refuses: ${named}.`,
+	)
+	const limit = Math.min(ROUND_ROWS - 1, 8)
+	const counts = Array.from({ length: limit }, (_value, index) => index + 1)
+	const best = counts.reduce(
+		(found, count) => {
+			const expected =
+				acceptance === 1 ? count + 1 : (1 - acceptance ** (count + 1)) / (1 - acceptance)
+			const round =
+				count * draft + verify * (1 + count * slope) + link.latency + (bytes / link.up) * 1000
+			const rate = expected / round
+			return rate > found.rate ? { count, rate } : found
+		},
+		{ count: 0, rate: 1 / verify },
+	)
+	return best.count
+}
+
+/**
+ * Computes how sure one next-token draw is from its candidates: the top probability, the top-two
+ * logit margin, and the entropy.
+ *
+ * @remarks
+ * The margin is the gap between the two highest logits, or `Infinity` for one candidate. At a
+ * `temperature` of 0 the draw is greedy, so the probability is 1 and the entropy 0. Otherwise each
+ * logit is divided by `temperature`, default 1, and a stable softmax over the candidates gives the
+ * probability and the Shannon entropy in nats. Refuses with the `ARGUMENT` code for empty or
+ * mismatched candidates, a non-finite top logit, or a negative or non-finite temperature.
+ *
+ * @param candidates - The selected token ids and their logits
+ * @param temperature - The temperature the draw divides each logit by
+ * @returns The top probability, the top-two margin, and the entropy
+ *
+ * @example
+ * ```ts
+ * const confidence = computeTokenConfidence({ ids: Uint32Array.of(4, 9), logits: Float32Array.of(3, 1) })
+ * ```
+ */
+export function computeTokenConfidence(
+	candidates: SelectResult,
+	temperature?: number,
+): TokenConfidence {
+	const sorted = Float64Array.from(candidates.logits).sort()
+	const first = sorted[sorted.length - 1] ?? Number.NaN
+	const second = sorted[sorted.length - 2] ?? Number.NEGATIVE_INFINITY
+	checkFaults(
+		[
+			[
+				{ ids: candidates.ids.length, logits: candidates.logits.length },
+				candidates.ids.length > 0 && candidates.ids.length === candidates.logits.length,
+				`it holds ${candidates.ids.length} ids and ${candidates.logits.length} logits`,
+			],
+			[{ top: first }, Number.isFinite(first), `its top logit is ${renderNumber(first)}`],
+			[
+				{ temperature },
+				temperature === undefined || (isFiniteNumber(temperature) && temperature >= 0),
+				`its temperature is ${renderNumber(temperature)}`,
+			],
+		],
+		(named) => `A token confidence refuses: ${named}.`,
+	)
+	const margin = candidates.logits.length >= 2 ? first - second : Number.POSITIVE_INFINITY
+	if (temperature === 0) return { probability: 1, margin, entropy: 0 }
+	const divisor = temperature ?? 1
+	const weights = Array.from(candidates.logits, (logit) => Math.exp((logit - first) / divisor))
+	const total = weights.reduce((sum, weight) => sum + weight, 0)
+	const entropy = weights.reduce((sum, weight) => {
+		const probability = weight / total
+		return probability > 0 ? sum - probability * Math.log(probability) : sum
+	}, 0)
+	return { probability: 1 / total, margin, entropy: Math.max(0, entropy) }
+}
+
+/**
+ * Reads the WebAssembly SIMD support of the running host, probed one time and cached.
+ *
+ * @remarks
+ * It validates the relaxed kernel for `'relaxed'`, else the strict kernel for `'fixed'`, else
+ * returns `'none'`. The first reading rests on the function under the
+ * `Symbol.for('@orkestrel/infer:simd')` key, and every later call returns it unprobed.
+ *
+ * @returns The host's SIMD support, one of the `HOST_SIMDS` members
+ *
+ * @example
+ * ```ts
+ * const simd = readHostSimd() // 'relaxed'
+ * ```
+ */
+export function readHostSimd(): HostSimd {
+	const slot = Symbol.for('@orkestrel/infer:simd')
+	const cached: unknown = Reflect.get(readHostSimd, slot)
+	const known = HOST_SIMDS.find((simd) => simd === cached)
+	if (known !== undefined) return known
+	const found: HostSimd = WebAssembly.validate(buildKernel(false, false))
+		? 'relaxed'
+		: WebAssembly.validate(buildKernel(true, false))
+			? 'fixed'
+			: 'none'
+	Reflect.set(readHostSimd, slot, found)
+	return found
+}
+
+/**
+ * Computes the 8-byte stamp of a prefix, so a prefix-less draft round names which prefix it follows
+ * beyond its length.
+ *
+ * @remarks
+ * Two 32-bit accumulators fold the token count and then each token as a `u32`, one FNV-1a over
+ * words and one SplitMix32-style mixer; each ends with the SplitMix32 avalanche and lands as a
+ * little-endian `u32`, the FNV-1a word first. The stamp is deterministic and order-sensitive, so
+ * prefixes of equal length but different tokens, or the same tokens in another order, stamp apart.
+ *
+ * @param tokens - The prefix token ids
+ * @returns A fresh 8-byte stamp
+ *
+ * @example
+ * ```ts
+ * computePrefixStamp([1, 2]).length // 8
+ * ```
+ */
+export function computePrefixStamp(
+	tokens: readonly number[] | Uint32Array,
+): Uint8Array<ArrayBuffer> {
+	const state = {
+		left: Math.imul(0x811c9dc5 ^ tokens.length, 0x01000193) >>> 0,
+		right: (Math.imul(tokens.length, 0x9e3779b9) + 0x6a09e667) >>> 0,
+	}
+	for (const token of tokens) {
+		state.left = Math.imul(state.left ^ (token >>> 0), 0x01000193) >>> 0
+		const mixed = Math.imul((state.right + 0x9e3779b9) ^ (token >>> 0), 0x85ebca6b)
+		state.right = (mixed ^ (mixed >>> 15)) >>> 0
+	}
+	const bytes = new Uint8Array(8)
+	const view = new DataView(bytes.buffer)
+	for (const [index, seed] of [state.left, state.right].entries()) {
+		const first = Math.imul(seed ^ (seed >>> 16), 0x85ebca6b)
+		const second = Math.imul(first ^ (first >>> 13), 0xc2b2ae35)
+		view.setUint32(index * 4, (second ^ (second >>> 16)) >>> 0, true)
+	}
+	return bytes
+}
+
+/**
+ * Chooses where a generation decodes and prefills from the local and remote readings and the link.
+ *
+ * @remarks
+ * Without `remote` or `link`, everything runs on the local host. The remote host is refused for
+ * `'binding'` where both readings hold a different base, for `'memory'` where it offers no memory,
+ * for `'slope'` where its verify slope is 1 or more, and for `'latency'` where speculation loses
+ * and the link outweighs the gain. With both hosts' rates, decoding picks the highest throughput of
+ * local alone, remote alone, and local drafts verified on the remote host, with
+ * `computeDraftCount` sizing the round at 256 wire bytes; prefill picks the faster side once the
+ * link latency is added. Without rates, the remote host wins both where it holds a non-fallback
+ * device and the local host holds none. Refuses with the `ARGUMENT` code for a prompt that is not a
+ * non-negative safe integer or an acceptance outside `[0, 1]`.
+ *
+ * @param input - The local and remote readings, the link, the prompt length, and the acceptance
+ * @returns A frozen choice: the decode mode, the prefill side, the proposal count, and the refusals
+ *
+ * @example
+ * ```ts
+ * const choice = chooseHost({ local, remote, link, prompt: 512, acceptance: 0.7 })
+ * ```
+ */
+export function chooseHost(input: HostChoiceInput): HostChoiceResult {
+	const { local, remote, link, prompt } = input
+	checkFaults(
+		[
+			[{ prompt }, isSafeInteger(prompt) && prompt >= 0, `its prompt is ${renderNumber(prompt)}`],
+			[
+				{ acceptance: input.acceptance },
+				input.acceptance === undefined ||
+					(isFiniteNumber(input.acceptance) && input.acceptance >= 0 && input.acceptance <= 1),
+				`its acceptance is ${renderNumber(input.acceptance)}`,
+			],
+			[
+				{ local: local.memory },
+				local.memory === undefined || isFiniteNumber(local.memory),
+				`its local memory is ${renderNumber(local.memory)}`,
+			],
+			[
+				{ remote: remote?.memory },
+				remote?.memory === undefined || isFiniteNumber(remote.memory),
+				`its remote memory is ${renderNumber(remote?.memory)}`,
+			],
+			[
+				{
+					decode: local.rates?.decode,
+					prefill: local.rates?.prefill,
+					slope: local.rates?.slope,
+				},
+				local.rates === undefined ||
+					(isPositiveNumber(local.rates.decode) &&
+						isPositiveNumber(local.rates.prefill) &&
+						isFiniteNumber(local.rates.slope) &&
+						local.rates.slope >= 0),
+				'its local rates hold a decode or prefill that is not positive or a negative slope',
+			],
+			[
+				{
+					decode: remote?.rates?.decode,
+					prefill: remote?.rates?.prefill,
+					slope: remote?.rates?.slope,
+				},
+				remote?.rates === undefined ||
+					(isPositiveNumber(remote.rates.decode) &&
+						isPositiveNumber(remote.rates.prefill) &&
+						isFiniteNumber(remote.rates.slope) &&
+						remote.rates.slope >= 0),
+				'its remote rates hold a decode or prefill that is not positive or a negative slope',
+			],
+			[
+				{ latency: link?.latency, up: link?.up, down: link?.down },
+				link === undefined ||
+					(isFiniteNumber(link.latency) &&
+						link.latency >= 0 &&
+						isPositiveNumber(link.up) &&
+						isPositiveNumber(link.down)),
+				'its link holds a negative latency or a bandwidth that is not positive',
+			],
+		],
+		(named) => `A host choice refuses: ${named}.`,
+	)
+	if (remote === undefined || link === undefined) {
+		const solo: HostChoiceResult = {
+			decode: 'local',
+			prefill: 'local',
+			count: 0,
+			refusals: Object.freeze([]),
+		}
+		return Object.freeze(solo)
+	}
+	const acceptance = input.acceptance ?? 0.7
+	const localRates = local.rates
+	const remoteRates = remote.rates
+	const binding =
+		local.base !== undefined && remote.base !== undefined && local.base !== remote.base
+	const memory = remote.memory !== undefined && remote.memory <= 0
+	const slope = remoteRates !== undefined && remoteRates.slope >= 1
+	const blocked = binding || memory
+	const device =
+		remote.device !== undefined && !remote.device.fallback && local.device === undefined
+	const plan = { count: 0, latency: false, remote: false, prefill: false }
+	if (!blocked && localRates !== undefined && remoteRates !== undefined) {
+		const sizing: DraftCountInput = {
+			acceptance,
+			draft: localRates.decode,
+			verify: remoteRates.decode,
+			slope: remoteRates.slope,
+			link,
+			bytes: 256,
+		}
+		const count = slope ? 0 : computeDraftCount(sizing)
+		const localRate = 1 / localRates.decode
+		const remoteRate = 1 / (remoteRates.decode + link.latency)
+		const expected =
+			acceptance === 1 ? count + 1 : (1 - acceptance ** (count + 1)) / (1 - acceptance)
+		const round =
+			count * localRates.decode +
+			remoteRates.decode * (1 + count * remoteRates.slope) +
+			link.latency +
+			(256 / link.up) * 1000
+		const draftRate = count > 0 ? expected / round : 0
+		const lagging = link.latency > 0 && remoteRates.slope < 1
+		const slower = remoteRates.decode + link.latency >= localRates.decode
+		plan.latency = count === 0 && (lagging || slower)
+		const drafting = draftRate > localRate && draftRate >= remoteRate
+		plan.count = drafting ? count : 0
+		plan.remote = !drafting && remoteRate > localRate
+		const localPrefill = (prompt / localRates.prefill) * 1000
+		const remotePrefill = (prompt / remoteRates.prefill) * 1000 + link.latency
+		plan.prefill = prompt > 0 && remotePrefill < localPrefill
+	} else if (!blocked && device) {
+		plan.remote = true
+		plan.prefill = true
+	}
+	const refused: Readonly<Record<HostRefusal, boolean>> = {
+		binding,
+		memory,
+		latency: plan.latency,
+		slope,
+	}
+	const refusals = Object.freeze(HOST_REFUSALS.filter((reason) => refused[reason]))
+	const decode: HostMode = plan.remote ? 'remote' : 'local'
+	const prefill: HostSide = plan.prefill ? 'remote' : 'local'
+	const result: HostChoiceResult =
+		plan.count > 0
+			? { decode: 'draft', prefill, count: plan.count, refusals }
+			: { decode, prefill, count: 0, refusals }
+	return Object.freeze(result)
+}
+
+/**
+ * Encodes a drafted round as a peer frame, with or without its prefix tokens.
+ *
+ * @remarks
+ * The frame opens with the 16-byte peer header: `PEER_MAGIC`, `PEER_VERSION`, command `0x03`, the
+ * flags (`1` greedy, `2` prefix, `4` stamp), and the round's binding key. The body holds `past`, the
+ * sampler as a `u16` presence mask and its present fields, then the prefix tokens where `prefix` is
+ * true, or else the 8-byte prefix stamp where one resolves, and each proposal's token with its
+ * distribution where the round is not greedy. Without `prefix`, the stamp is `round.stamp`, or
+ * `computePrefixStamp(round.tokens)` where the round holds tokens, or absent for an empty prefix;
+ * with `prefix`, `round.stamp` is ignored, so the `2` and `4` flags never meet. Every integer is a
+ * little-endian `u32` and every float a little-endian `f64`. Refuses with the `ARGUMENT` code for a
+ * binding key or stamp that is not 8 bytes, a `past`, token, or sampler integer outside `u32`, a
+ * bias key that is not a token id, or a distribution whose ids and probabilities differ in length.
+ *
+ * @param round - The drafted round
+ * @param prefix - If `true`, writes the prefix tokens; if `false`, writes the prefix stamp in their place
+ * @returns A fresh frame
+ *
+ * @example
+ * ```ts
+ * const frame = encodeDraftRound(round, false)
+ * ```
+ */
+export function encodeDraftRound(round: DraftRound, prefix: boolean): Uint8Array<ArrayBuffer> {
+	const { binding, tokens, past, proposals, greedy, sampler } = round
+	const bias = Object.entries(sampler.bias ?? {})
+	const integers = [sampler.topK, sampler.window, sampler.seed]
+	const stamp = prefix
+		? undefined
+		: (round.stamp ?? (tokens.length > 0 ? computePrefixStamp(tokens) : undefined))
+	checkFaults(
+		[
+			[
+				{ binding: binding.length },
+				binding.length === 8,
+				`its binding holds ${binding.length} bytes`,
+			],
+			[
+				{ stamp: stamp?.byteLength },
+				stamp === undefined || stamp.byteLength === 8,
+				`its stamp holds ${renderNumber(stamp?.byteLength)} bytes`,
+			],
+			[
+				{ past },
+				isNonNegativeInteger(past) && past <= 0xffff_ffff,
+				`its past is ${renderNumber(past)}`,
+			],
+			[
+				{ topK: sampler.topK, window: sampler.window, seed: sampler.seed },
+				integers.every(
+					(value) => value === undefined || (isNonNegativeInteger(value) && value <= 0xffff_ffff),
+				),
+				'its sampler topK, window, or seed is not a u32 integer',
+			],
+			[
+				{ bias: bias.length },
+				bias.every(([key]) => isNonNegativeInteger(Number(key)) && Number(key) <= 0xffff_ffff),
+				'its sampler bias holds a key that is not a token id',
+			],
+			[
+				{ proposals: proposals.length },
+				proposals.every(
+					(proposal) =>
+						isNonNegativeInteger(proposal.token) &&
+						proposal.token <= 0xffff_ffff &&
+						proposal.distribution.ids.length === proposal.distribution.probabilities.length,
+				),
+				'a proposal holds a token outside u32 or a mismatched distribution',
+			],
+		],
+		(named) => `A draft round refuses: ${named}.`,
+	)
+	const mask =
+		(sampler.temperature === undefined ? 0 : 0x1) |
+		(sampler.topK === undefined ? 0 : 0x2) |
+		(sampler.topP === undefined ? 0 : 0x4) |
+		(sampler.minP === undefined ? 0 : 0x8) |
+		(sampler.presence === undefined ? 0 : 0x10) |
+		(sampler.frequency === undefined ? 0 : 0x20) |
+		(sampler.repeat === undefined ? 0 : 0x40) |
+		(sampler.window === undefined ? 0 : 0x80) |
+		(sampler.seed === undefined ? 0 : 0x100) |
+		(sampler.bias === undefined ? 0 : 0x200)
+	const floats = [
+		sampler.temperature,
+		sampler.topP,
+		sampler.minP,
+		sampler.presence,
+		sampler.frequency,
+		sampler.repeat,
+	].filter((value) => value !== undefined).length
+	const words = integers.filter((value) => value !== undefined).length
+	const samplerBytes =
+		2 + floats * 8 + words * 4 + (sampler.bias === undefined ? 0 : 4 + bias.length * 12)
+	const tokenBytes = prefix ? 4 + tokens.length * 4 : stamp === undefined ? 0 : 8
+	const proposalBytes = proposals.reduce(
+		(sum, proposal) => sum + 4 + (greedy ? 0 : 4 + proposal.distribution.ids.length * 12),
+		4,
+	)
+	const bytes = new Uint8Array(16 + 4 + samplerBytes + tokenBytes + proposalBytes)
+	const view = new DataView(bytes.buffer)
+	view.setUint32(0, PEER_MAGIC, true)
+	view.setUint8(4, PEER_VERSION)
+	view.setUint8(5, 0x03)
+	view.setUint16(6, (greedy ? 1 : 0) | (prefix ? 2 : 0) | (stamp === undefined ? 0 : 4), true)
+	bytes.set(binding, 8)
+	const at = { offset: 16 }
+	view.setUint32(at.offset, past, true)
+	view.setUint16(at.offset + 4, mask, true)
+	at.offset += 6
+	if (sampler.temperature !== undefined) {
+		view.setFloat64(at.offset, sampler.temperature, true)
+		at.offset += 8
+	}
+	if (sampler.topK !== undefined) {
+		view.setUint32(at.offset, sampler.topK, true)
+		at.offset += 4
+	}
+	if (sampler.topP !== undefined) {
+		view.setFloat64(at.offset, sampler.topP, true)
+		at.offset += 8
+	}
+	if (sampler.minP !== undefined) {
+		view.setFloat64(at.offset, sampler.minP, true)
+		at.offset += 8
+	}
+	if (sampler.presence !== undefined) {
+		view.setFloat64(at.offset, sampler.presence, true)
+		at.offset += 8
+	}
+	if (sampler.frequency !== undefined) {
+		view.setFloat64(at.offset, sampler.frequency, true)
+		at.offset += 8
+	}
+	if (sampler.repeat !== undefined) {
+		view.setFloat64(at.offset, sampler.repeat, true)
+		at.offset += 8
+	}
+	if (sampler.window !== undefined) {
+		view.setUint32(at.offset, sampler.window, true)
+		at.offset += 4
+	}
+	if (sampler.seed !== undefined) {
+		view.setUint32(at.offset, sampler.seed, true)
+		at.offset += 4
+	}
+	if (sampler.bias !== undefined) {
+		view.setUint32(at.offset, bias.length, true)
+		at.offset += 4
+		for (const [key, value] of bias) {
+			view.setUint32(at.offset, Number(key), true)
+			view.setFloat64(at.offset + 4, value, true)
+			at.offset += 12
+		}
+	}
+	if (prefix) {
+		view.setUint32(at.offset, tokens.length, true)
+		at.offset += 4
+		for (const token of tokens) {
+			view.setUint32(at.offset, token, true)
+			at.offset += 4
+		}
+	} else if (stamp !== undefined) {
+		bytes.set(stamp, at.offset)
+		at.offset += 8
+	}
+	view.setUint32(at.offset, proposals.length, true)
+	at.offset += 4
+	for (const proposal of proposals) {
+		view.setUint32(at.offset, proposal.token, true)
+		at.offset += 4
+		if (!greedy) {
+			const { ids, probabilities } = proposal.distribution
+			view.setUint32(at.offset, ids.length, true)
+			at.offset += 4
+			for (let index = 0; index < ids.length; index += 1) {
+				view.setUint32(at.offset, ids[index] ?? 0, true)
+				view.setFloat64(at.offset + 4, probabilities[index] ?? 0, true)
+				at.offset += 12
+			}
+		}
+	}
+	return bytes
+}
+
+/**
+ * Decodes a peer frame into the drafted round `encodeDraftRound` wrote.
+ *
+ * @remarks
+ * A frame written without its prefix decodes with empty `tokens` and, where its `4` flag is set,
+ * the 8-byte `stamp`; a greedy round's proposals decode with empty distributions. Refuses with the
+ * `FORMAT` code for a frame shorter than the header, a wrong magic, version, or command, an unknown
+ * flag or sampler bit, both the prefix and stamp flags, a sampled proposal with no distribution
+ * entries, a probability that is not finite or outside `[0, 1]`, a probability sum that is not
+ * positive and finite, a body that ends early, or trailing bytes.
+ *
+ * @param frame - The peer frame
+ * @returns The drafted round, every array fresh
+ *
+ * @example
+ * ```ts
+ * const round = decodeDraftRound(encodeDraftRound(drafted, true))
+ * ```
+ */
+export function decodeDraftRound(frame: Uint8Array): DraftRound {
+	const bytes = Uint8Array.from(frame)
+	const view = new DataView(bytes.buffer)
+	if (
+		bytes.length < 16 ||
+		view.getUint32(0, true) !== PEER_MAGIC ||
+		view.getUint8(4) !== PEER_VERSION ||
+		view.getUint8(5) !== 0x03 ||
+		(view.getUint16(6, true) & ~0x7) !== 0
+	) {
+		throw new InferError('A draft round frame refuses: its header is not a draft round header.', {
+			code: 'FORMAT',
+			context: { length: bytes.length },
+		})
+	}
+	const flags = view.getUint16(6, true)
+	if ((flags & 0x2) !== 0 && (flags & 0x4) !== 0) {
+		throw new InferError(
+			'A draft round frame refuses: its flags carry both a prefix and a stamp.',
+			{
+				code: 'FORMAT',
+				context: { flags },
+			},
+		)
+	}
+	const greedy = (flags & 0x1) !== 0
+	const prefix = (flags & 0x2) !== 0
+	const stamped = (flags & 0x4) !== 0
+	const binding = bytes.slice(8, 16)
+	const at = { offset: 16 }
+	try {
+		const past = view.getUint32(at.offset, true)
+		const mask = view.getUint16(at.offset + 4, true)
+		at.offset += 6
+		if (mask > 0x3ff) {
+			throw new InferError(`A draft round frame refuses: its sampler mask ${mask} is unknown.`, {
+				code: 'FORMAT',
+				context: { mask },
+			})
+		}
+		const temperature = (mask & 0x1) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += temperature === undefined ? 0 : 8
+		const topK = (mask & 0x2) === 0 ? undefined : view.getUint32(at.offset, true)
+		at.offset += topK === undefined ? 0 : 4
+		const topP = (mask & 0x4) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += topP === undefined ? 0 : 8
+		const minP = (mask & 0x8) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += minP === undefined ? 0 : 8
+		const presence = (mask & 0x10) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += presence === undefined ? 0 : 8
+		const frequency = (mask & 0x20) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += frequency === undefined ? 0 : 8
+		const repeat = (mask & 0x40) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += repeat === undefined ? 0 : 8
+		const recent = (mask & 0x80) === 0 ? undefined : view.getUint32(at.offset, true)
+		at.offset += recent === undefined ? 0 : 4
+		const seed = (mask & 0x100) === 0 ? undefined : view.getUint32(at.offset, true)
+		at.offset += seed === undefined ? 0 : 4
+		const biasCount = (mask & 0x200) === 0 ? undefined : view.getUint32(at.offset, true)
+		at.offset += biasCount === undefined ? 0 : 4
+		const biasView = new DataView(bytes.buffer, at.offset, (biasCount ?? 0) * 12)
+		at.offset += (biasCount ?? 0) * 12
+		const offsets: Record<number, number> = {}
+		for (let index = 0; index < (biasCount ?? 0); index += 1) {
+			offsets[biasView.getUint32(index * 12, true)] = biasView.getFloat64(index * 12 + 4, true)
+		}
+		const sampler: SamplerOptions = {
+			...(temperature === undefined ? {} : { temperature }),
+			...(topK === undefined ? {} : { topK }),
+			...(topP === undefined ? {} : { topP }),
+			...(minP === undefined ? {} : { minP }),
+			...(presence === undefined ? {} : { presence }),
+			...(frequency === undefined ? {} : { frequency }),
+			...(repeat === undefined ? {} : { repeat }),
+			...(recent === undefined ? {} : { window: recent }),
+			...(seed === undefined ? {} : { seed }),
+			...(biasCount === undefined ? {} : { bias: offsets }),
+		}
+		const tokenCount = prefix ? view.getUint32(at.offset, true) : 0
+		at.offset += prefix ? 4 : 0
+		const tokenView = new DataView(bytes.buffer, at.offset, tokenCount * 4)
+		at.offset += tokenCount * 4
+		const tokens = Uint32Array.from({ length: tokenCount }, (_value, index) =>
+			tokenView.getUint32(index * 4, true),
+		)
+		const stamp = stamped ? new Uint8Array(bytes.buffer, at.offset, 8).slice() : undefined
+		at.offset += stamped ? 8 : 0
+		const proposalCount = view.getUint32(at.offset, true)
+		at.offset += 4
+		const proposals: DraftProposal[] = []
+		for (let index = 0; index < proposalCount; index += 1) {
+			const token = view.getUint32(at.offset, true)
+			at.offset += 4
+			const count = greedy ? 0 : view.getUint32(at.offset, true)
+			at.offset += greedy ? 0 : 4
+			const span = new DataView(bytes.buffer, at.offset, count * 12)
+			at.offset += count * 12
+			const ids = Uint32Array.from({ length: count }, (_value, entry) =>
+				span.getUint32(entry * 12, true),
+			)
+			const probabilities = Float64Array.from({ length: count }, (_value, entry) =>
+				span.getFloat64(entry * 12 + 4, true),
+			)
+			const total = probabilities.reduce((sum, probability) => sum + probability, 0)
+			if (
+				!greedy &&
+				(count === 0 ||
+					!probabilities.every(
+						(probability) => Number.isFinite(probability) && probability >= 0 && probability <= 1,
+					) ||
+					!(Number.isFinite(total) && total > 0))
+			) {
+				throw new InferError(
+					`A draft round frame refuses: proposal ${index} holds an empty or invalid distribution.`,
+					{ code: 'FORMAT', context: { proposal: index, count, total } },
+				)
+			}
+			proposals.push({ token, distribution: { ids, probabilities } })
+		}
+		if (at.offset !== bytes.length) {
+			throw new InferError(
+				`A draft round frame refuses: it holds ${bytes.length - at.offset} trailing bytes.`,
+				{ code: 'FORMAT', context: { length: bytes.length, read: at.offset } },
+			)
+		}
+		return {
+			binding,
+			tokens,
+			past,
+			proposals,
+			greedy,
+			sampler,
+			...(stamp === undefined ? {} : { stamp }),
+		}
+	} catch (cause) {
+		if (cause instanceof RangeError) {
+			throw new InferError('A draft round frame refuses: it ends before its body does.', {
+				code: 'FORMAT',
+				cause,
+				context: { length: bytes.length, read: at.offset },
+			})
+		}
+		throw cause
+	}
+}
+
+/**
+ * Encodes a verifier's verdict as a peer frame addressed by a binding key.
+ *
+ * @remarks
+ * The frame opens with the 16-byte peer header with command `0x83` and flags `0`, then holds
+ * `past`, `accepted`, and `token` as little-endian `u32`s, the status as a `u8` index into
+ * `VERDICT_STATUSES`, and `elapsed` as a little-endian `f64`. Refuses with the `ARGUMENT` code for
+ * a binding key that is not 8 bytes or a `past`, `accepted`, or `token` outside `u32`.
+ *
+ * @param verdict - The verdict
+ * @param binding - The binding key the frame carries
+ * @returns A fresh 37-byte frame
+ *
+ * @example
+ * ```ts
+ * const frame = encodeDraftVerdict({ past: 3, accepted: 2, token: 7, status: 'settled', elapsed: 12 }, binding)
+ * ```
+ */
+export function encodeDraftVerdict(
+	verdict: DraftVerdict,
+	binding: BindingKey,
+): Uint8Array<ArrayBuffer> {
+	const { past, accepted, token, status, elapsed } = verdict
+	checkFaults(
+		[
+			[
+				{ binding: binding.length },
+				binding.length === 8,
+				`its binding holds ${binding.length} bytes`,
+			],
+			[
+				{ past, accepted, token },
+				[past, accepted, token].every(
+					(value) => isNonNegativeInteger(value) && value <= 0xffff_ffff,
+				),
+				'its past, accepted, or token is not a u32 integer',
+			],
+		],
+		(named) => `A draft verdict refuses: ${named}.`,
+	)
+	const bytes = new Uint8Array(37)
+	const view = new DataView(bytes.buffer)
+	view.setUint32(0, PEER_MAGIC, true)
+	view.setUint8(4, PEER_VERSION)
+	view.setUint8(5, 0x83)
+	bytes.set(binding, 8)
+	view.setUint32(16, past, true)
+	view.setUint32(20, accepted, true)
+	view.setUint32(24, token, true)
+	view.setUint8(28, VERDICT_STATUSES.indexOf(status))
+	view.setFloat64(29, elapsed, true)
+	return bytes
+}
+
+/**
+ * Decodes a peer frame into the verdict `encodeDraftVerdict` wrote.
+ *
+ * @remarks
+ * Refuses with the `FORMAT` code for a frame that is not 37 bytes, a wrong magic, version, command,
+ * or flags, an unknown status code, an `elapsed` that is not a non-negative finite number, or a
+ * `'missing'` status with a non-zero `accepted`.
+ *
+ * @param frame - The peer frame
+ * @returns The verdict
+ *
+ * @example
+ * ```ts
+ * const verdict = decodeDraftVerdict(frame) // { past: 3, accepted: 2, token: 7, status: 'settled', elapsed: 12 }
+ * ```
+ */
+export function decodeDraftVerdict(frame: Uint8Array): DraftVerdict {
+	const bytes = Uint8Array.from(frame)
+	const view = new DataView(bytes.buffer)
+	if (
+		bytes.length !== 37 ||
+		view.getUint32(0, true) !== PEER_MAGIC ||
+		view.getUint8(4) !== PEER_VERSION ||
+		view.getUint8(5) !== 0x83 ||
+		view.getUint16(6, true) !== 0
+	) {
+		throw new InferError('A draft verdict frame refuses: it is not a 37-byte verdict frame.', {
+			code: 'FORMAT',
+			context: { length: bytes.length },
+		})
+	}
+	const status = VERDICT_STATUSES[view.getUint8(28)]
+	if (status === undefined) {
+		throw new InferError(
+			`A draft verdict frame refuses: its status code ${view.getUint8(28)} is unknown.`,
+			{ code: 'FORMAT', context: { status: view.getUint8(28) } },
+		)
+	}
+	const past = view.getUint32(16, true)
+	const accepted = view.getUint32(20, true)
+	const token = view.getUint32(24, true)
+	const elapsed = view.getFloat64(29, true)
+	if (!(Number.isFinite(elapsed) && elapsed >= 0) || (status === 'missing' && accepted !== 0)) {
+		throw new InferError(
+			'A draft verdict frame refuses: its elapsed or its missing status is invalid.',
+			{ code: 'FORMAT', context: { status, accepted, elapsed } },
+		)
+	}
+	return { past, accepted, token, status, elapsed }
+}
+
+/**
+ * Encodes a cache snapshot as a peer frame, so a local and a remote backbone hand a cached prefix to
+ * each other.
+ *
+ * @remarks
+ * The frame opens with the 16-byte peer header: `PEER_MAGIC`, `PEER_VERSION`, command `0x82`, the
+ * flags (the `CACHE_FORMATS` index of `format` shifted left by 2, and `0x10` where a delta is
+ * present), and the snapshot's binding key. The body holds the tokens as a `u32` count and `u32`s,
+ * the pages as a `u32` count and each page's `u32` byte length and bytes, and the delta where
+ * present: `past` as a `u32`, its `DELTA_FORMATS` index as a `u8`, the block count as a `u32`, then
+ * each window and each matrix as a `u32` byte length and its little-endian bytes. Every integer is
+ * little-endian, and every array keeps its exact bits. Refuses with the `ARGUMENT` code for a
+ * binding key that is not 8 bytes, an unknown format, a delta `past` outside `u32`, or a delta whose
+ * window and matrix counts differ.
+ *
+ * @param snapshot - The cache snapshot
+ * @returns A fresh frame
+ *
+ * @example
+ * ```ts
+ * const frame = encodeCacheSnapshot({ binding, tokens: Uint32Array.of(1, 2), format: 'F32', pages: [] })
+ * ```
+ */
+export function encodeCacheSnapshot(snapshot: CacheSnapshot): Uint8Array<ArrayBuffer> {
+	const { binding, tokens, format, pages, delta } = snapshot
+	checkFaults(
+		[
+			[
+				{ binding: binding.length },
+				binding.length === 8,
+				`its binding holds ${binding.length} bytes`,
+			],
+			[
+				{ format },
+				CACHE_FORMATS.includes(format),
+				`its format is ${quoteFaultText(String(format))}`,
+			],
+			[
+				{ past: delta?.past },
+				delta === undefined || (isNonNegativeInteger(delta.past) && delta.past <= 0xffff_ffff),
+				`its delta past is ${renderNumber(delta?.past)}`,
+			],
+			[
+				{ windows: delta?.windows.length, matrices: delta?.matrices.length },
+				delta === undefined || delta.windows.length === delta.matrices.length,
+				'its delta holds a window count unlike its matrix count',
+			],
+		],
+		(named) => `A cache snapshot refuses: ${named}.`,
+	)
+	const entries: ReadonlyArray<Float32Array | Uint16Array | Uint8Array> =
+		delta === undefined ? [] : [...delta.windows, ...delta.matrices]
+	const pageBytes = pages.reduce((sum, page) => sum + 4 + page.byteLength, 4)
+	const deltaBytes =
+		delta === undefined ? 0 : entries.reduce((sum, entry) => sum + 4 + entry.byteLength, 9)
+	const bytes = new Uint8Array(16 + 4 + tokens.length * 4 + pageBytes + deltaBytes)
+	const view = new DataView(bytes.buffer)
+	view.setUint32(0, PEER_MAGIC, true)
+	view.setUint8(4, PEER_VERSION)
+	view.setUint8(5, 0x82)
+	view.setUint16(6, (CACHE_FORMATS.indexOf(format) << 2) | (delta === undefined ? 0 : 0x10), true)
+	bytes.set(binding, 8)
+	const at = { offset: 16 }
+	view.setUint32(at.offset, tokens.length, true)
+	at.offset += 4
+	for (const token of tokens) {
+		view.setUint32(at.offset, token, true)
+		at.offset += 4
+	}
+	view.setUint32(at.offset, pages.length, true)
+	at.offset += 4
+	for (const page of pages) {
+		view.setUint32(at.offset, page.byteLength, true)
+		bytes.set(page, at.offset + 4)
+		at.offset += 4 + page.byteLength
+	}
+	if (delta !== undefined) {
+		view.setUint32(at.offset, delta.past, true)
+		view.setUint8(at.offset + 4, DELTA_FORMATS.indexOf(delta.format))
+		view.setUint32(at.offset + 5, delta.windows.length, true)
+		at.offset += 9
+		for (const entry of entries) {
+			view.setUint32(at.offset, entry.byteLength, true)
+			at.offset += 4
+			if (LITTLE_ENDIAN || entry instanceof Uint8Array) {
+				bytes.set(new Uint8Array(entry.buffer, entry.byteOffset, entry.byteLength), at.offset)
+			} else if (entry instanceof Float32Array) {
+				const words = new Uint32Array(entry.buffer, entry.byteOffset, entry.length)
+				for (let index = 0; index < words.length; index += 1) {
+					view.setUint32(at.offset + index * 4, words[index] ?? 0, true)
+				}
+			} else {
+				for (let index = 0; index < entry.length; index += 1) {
+					view.setUint16(at.offset + index * 2, entry[index] ?? 0, true)
+				}
+			}
+			at.offset += entry.byteLength
+		}
+	}
+	return bytes
+}
+
+/**
+ * Decodes a peer frame into the cache snapshot `encodeCacheSnapshot` wrote.
+ *
+ * @remarks
+ * Refuses with the `FORMAT` code for a frame shorter than the header, a wrong magic, version, or
+ * command, an unknown flag, page format, or delta format, a delta array whose byte length is not a
+ * whole number of its elements, a body that ends early, or trailing bytes.
+ *
+ * @param frame - The peer frame
+ * @returns The cache snapshot, every array fresh
+ *
+ * @example
+ * ```ts
+ * const snapshot = decodeCacheSnapshot(encodeCacheSnapshot(saved))
+ * ```
+ */
+export function decodeCacheSnapshot(frame: Uint8Array): CacheSnapshot {
+	const bytes = Uint8Array.from(frame)
+	const view = new DataView(bytes.buffer)
+	const flags = bytes.length < 16 ? 0 : view.getUint16(6, true)
+	const format = CACHE_FORMATS[(flags >> 2) & 0x3]
+	if (
+		bytes.length < 16 ||
+		view.getUint32(0, true) !== PEER_MAGIC ||
+		view.getUint8(4) !== PEER_VERSION ||
+		view.getUint8(5) !== 0x82 ||
+		(flags & ~0x1c) !== 0 ||
+		format === undefined
+	) {
+		throw new InferError('A cache snapshot frame refuses: its header is not a snapshot header.', {
+			code: 'FORMAT',
+			context: { length: bytes.length },
+		})
+	}
+	const binding = bytes.slice(8, 16)
+	const at = { offset: 16 }
+	try {
+		const tokenCount = view.getUint32(at.offset, true)
+		at.offset += 4
+		const tokenView = new DataView(bytes.buffer, at.offset, tokenCount * 4)
+		at.offset += tokenCount * 4
+		const tokens = Uint32Array.from({ length: tokenCount }, (_value, index) =>
+			tokenView.getUint32(index * 4, true),
+		)
+		const pageCount = view.getUint32(at.offset, true)
+		at.offset += 4
+		const pages: Array<Uint8Array<ArrayBuffer>> = []
+		for (let index = 0; index < pageCount; index += 1) {
+			const length = view.getUint32(at.offset, true)
+			pages.push(new Uint8Array(bytes.buffer, at.offset + 4, length).slice())
+			at.offset += 4 + length
+		}
+		const present = (flags & 0x10) !== 0
+		const past = present ? view.getUint32(at.offset, true) : 0
+		const code = present ? view.getUint8(at.offset + 4) : 0
+		const blocks = present ? view.getUint32(at.offset + 5, true) : 0
+		at.offset += present ? 9 : 0
+		const deltaFormat = DELTA_FORMATS[code]
+		if (deltaFormat === undefined) {
+			throw new InferError(`A cache snapshot frame refuses: its delta format ${code} is unknown.`, {
+				code: 'FORMAT',
+				context: { format: code },
+			})
+		}
+		const size = { F32: 4, F16: 2, Q8_0: 1 }[deltaFormat]
+		const floats: Float32Array[] = []
+		const halves: Uint16Array[] = []
+		const quants: Array<Uint8Array<ArrayBuffer>> = []
+		for (let index = 0; index < blocks * 2; index += 1) {
+			const length = view.getUint32(at.offset, true)
+			if (length % size !== 0) {
+				throw new InferError(
+					`A cache snapshot frame refuses: a ${deltaFormat} delta array holds ${length} bytes.`,
+					{ code: 'FORMAT', context: { length, format: deltaFormat } },
+				)
+			}
+			const slice = new Uint8Array(bytes.buffer, at.offset + 4, length).slice()
+			const span = new DataView(slice.buffer)
+			at.offset += 4 + length
+			if (deltaFormat === 'Q8_0') {
+				quants.push(slice)
+			} else if (deltaFormat === 'F16') {
+				const values = new Uint16Array(slice.buffer)
+				if (!LITTLE_ENDIAN) {
+					for (let entry = 0; entry < values.length; entry += 1) {
+						values[entry] = span.getUint16(entry * 2, true)
+					}
+				}
+				halves.push(values)
+			} else {
+				const words = new Uint32Array(slice.buffer)
+				if (!LITTLE_ENDIAN) {
+					for (let entry = 0; entry < words.length; entry += 1) {
+						words[entry] = span.getUint32(entry * 4, true)
+					}
+				}
+				floats.push(new Float32Array(slice.buffer))
+			}
+		}
+		if (at.offset !== bytes.length) {
+			throw new InferError(
+				`A cache snapshot frame refuses: it holds ${bytes.length - at.offset} trailing bytes.`,
+				{ code: 'FORMAT', context: { length: bytes.length, read: at.offset } },
+			)
+		}
+		const base = { binding, tokens, format, pages }
+		if (!present) return base
+		if (deltaFormat === 'Q8_0') {
+			return {
+				...base,
+				delta: {
+					past,
+					format: deltaFormat,
+					windows: quants.slice(0, blocks),
+					matrices: quants.slice(blocks),
+				},
+			}
+		}
+		if (deltaFormat === 'F16') {
+			return {
+				...base,
+				delta: {
+					past,
+					format: deltaFormat,
+					windows: halves.slice(0, blocks),
+					matrices: halves.slice(blocks),
+				},
+			}
+		}
+		return {
+			...base,
+			delta: {
+				past,
+				format: deltaFormat,
+				windows: floats.slice(0, blocks),
+				matrices: floats.slice(blocks),
+			},
+		}
+	} catch (cause) {
+		if (cause instanceof RangeError) {
+			throw new InferError('A cache snapshot frame refuses: it ends before its body does.', {
+				code: 'FORMAT',
+				cause,
+				context: { length: bytes.length, read: at.offset },
+			})
+		}
+		throw cause
+	}
+}
+
+/**
+ * Encodes an image embedding as a peer frame in a cache format, so a local and a remote backbone
+ * share an encoded image.
+ *
+ * @remarks
+ * The frame opens with the 16-byte peer header: `PEER_MAGIC`, `PEER_VERSION`, command `0x04`, the
+ * flags (the `CACHE_FORMATS` index of `format` shifted left by 2), and 8 zero bytes. The body holds
+ * the grid's `columns`, `rows`, `width`, and `height` as little-endian `u32`s, the digest as 32 raw
+ * bytes, the value count as a little-endian `u32`, and the values: `'F32'` as little-endian floats
+ * with their exact bits, `'F16'` as little-endian binary16, or `'Q8_0'` as 32-value blocks of a
+ * binary16 scale and signed 8-bit values in the `writeCacheRow` layout. The digest crosses
+ * unchanged, so a quantized frame still names the full-precision rows. Refuses with the `ARGUMENT`
+ * code for a digest that is not 64 hex characters, an unknown format, or a grid size outside `u32`.
+ *
+ * @param embedding - The image embedding
+ * @param format - The value format. Default: `'F32'`
+ * @returns A fresh frame
+ *
+ * @example
+ * ```ts
+ * const frame = encodeImageEmbedding(embedding, 'F16')
+ * ```
+ */
+export function encodeImageEmbedding(
+	embedding: ImageEmbedding,
+	format?: CacheFormat,
+): Uint8Array<ArrayBuffer> {
+	const { grid, values, digest } = embedding
+	const chosen = format ?? 'F32'
+	const raw = decodeHex(digest)
+	checkFaults(
+		[
+			[
+				{ digest },
+				digest.length === 64 && raw?.length === 32,
+				`its digest ${quoteFaultText(digest)} is not 64 hex characters`,
+			],
+			[
+				{ format: chosen },
+				CACHE_FORMATS.includes(chosen),
+				`its format is ${quoteFaultText(String(chosen))}`,
+			],
+			[
+				{ columns: grid.columns, rows: grid.rows, width: grid.width, height: grid.height },
+				[grid.columns, grid.rows, grid.width, grid.height].every(
+					(value) => isNonNegativeInteger(value) && value <= 0xffff_ffff,
+				),
+				'its grid holds a size that is not a u32 integer',
+			],
+		],
+		(named) => `An image embedding refuses: ${named}.`,
+	)
+	const count = values.length
+	const blocks = Math.ceil(count / 32)
+	const valueBytes = { F32: count * 4, F16: count * 2, Q8_0: blocks * 2 + count }[chosen]
+	const bytes = new Uint8Array(68 + valueBytes)
+	const view = new DataView(bytes.buffer)
+	view.setUint32(0, PEER_MAGIC, true)
+	view.setUint8(4, PEER_VERSION)
+	view.setUint8(5, 0x04)
+	view.setUint16(6, CACHE_FORMATS.indexOf(chosen) << 2, true)
+	view.setUint32(16, grid.columns, true)
+	view.setUint32(20, grid.rows, true)
+	view.setUint32(24, grid.width, true)
+	view.setUint32(28, grid.height, true)
+	bytes.set(raw ?? new Uint8Array(32), 32)
+	view.setUint32(64, count, true)
+	if (chosen === 'F32') {
+		const words = new Uint32Array(values.buffer, values.byteOffset, count)
+		for (let index = 0; index < count; index += 1) {
+			view.setUint32(68 + index * 4, words[index] ?? 0, true)
+		}
+	} else if (chosen === 'F16') {
+		for (let index = 0; index < count; index += 1) {
+			view.setUint16(68 + index * 2, narrowHalf(readFloatBits(values[index] ?? 0)), true)
+		}
+	} else {
+		for (let block = 0; block < blocks; block += 1) {
+			const start = block * 32
+			const size = Math.min(32, count - start)
+			const slice = values.subarray(start, start + size)
+			const peak = slice.reduce((top, item) => (Math.abs(item) > top ? Math.abs(item) : top), 0)
+			const step = peak / 127
+			const inverse = step === 0 ? 0 : 1 / step
+			const head = 68 + block * 34
+			view.setUint16(head, narrowHalf(readFloatBits(roundHalf(step))), true)
+			for (let index = 0; index < size; index += 1) {
+				const scaled = Math.fround((slice[index] ?? 0) * inverse)
+				view.setInt8(head + 2 + index, Math.max(-128, Math.min(127, roundAway(scaled))))
+			}
+		}
+	}
+	return bytes
+}
+
+/**
+ * Decodes a peer frame into the image embedding `encodeImageEmbedding` wrote.
+ *
+ * @remarks
+ * `'F16'` and `'Q8_0'` values widen to single precision, and the digest returns as 64 lowercase
+ * hex characters. Refuses with the `FORMAT` code for a wrong magic, version, command, or flag, an
+ * unknown format, or a frame whose length differs from the one its value count and format fix.
+ *
+ * @param frame - The peer frame
+ * @returns The image embedding, its values fresh
+ *
+ * @example
+ * ```ts
+ * const embedding = decodeImageEmbedding(encodeImageEmbedding(encoded))
+ * ```
+ */
+export function decodeImageEmbedding(frame: Uint8Array): ImageEmbedding {
+	const bytes = Uint8Array.from(frame)
+	const view = new DataView(bytes.buffer)
+	const flags = bytes.length < 68 ? 0 : view.getUint16(6, true)
+	const format = CACHE_FORMATS[(flags >> 2) & 0x3]
+	if (
+		bytes.length < 68 ||
+		view.getUint32(0, true) !== PEER_MAGIC ||
+		view.getUint8(4) !== PEER_VERSION ||
+		view.getUint8(5) !== 0x04 ||
+		(flags & ~0xc) !== 0 ||
+		format === undefined
+	) {
+		throw new InferError('An image embedding frame refuses: its header is wrong.', {
+			code: 'FORMAT',
+			context: { length: bytes.length },
+		})
+	}
+	const count = view.getUint32(64, true)
+	const blocks = Math.ceil(count / 32)
+	const expected = 68 + { F32: count * 4, F16: count * 2, Q8_0: blocks * 2 + count }[format]
+	if (bytes.length !== expected) {
+		throw new InferError(
+			`An image embedding frame refuses: it holds ${bytes.length} bytes, not ${expected}.`,
+			{ code: 'FORMAT', context: { length: bytes.length, expected } },
+		)
+	}
+	const values = new Float32Array(count)
+	if (format === 'F32') {
+		const words = new Uint32Array(values.buffer)
+		for (let index = 0; index < count; index += 1) {
+			words[index] = view.getUint32(68 + index * 4, true)
+		}
+	} else if (format === 'F16') {
+		for (let index = 0; index < count; index += 1) {
+			values[index] = widenHalf(view.getUint16(68 + index * 2, true))
+		}
+	} else {
+		for (let block = 0; block < blocks; block += 1) {
+			const head = 68 + block * 34
+			const scale = widenHalf(view.getUint16(head, true))
+			const size = Math.min(32, count - block * 32)
+			for (let index = 0; index < size; index += 1) {
+				values[block * 32 + index] = view.getInt8(head + 2 + index) * scale
+			}
+		}
+	}
+	return {
+		grid: {
+			columns: view.getUint32(16, true),
+			rows: view.getUint32(20, true),
+			width: view.getUint32(24, true),
+			height: view.getUint32(28, true),
+		},
+		values,
+		digest: encodeHex(bytes.subarray(32, 64)),
+	}
+}
+
+/**
+ * Encodes a host reading as a peer frame, so a remote host answers a probe with what it offers.
+ *
+ * @remarks
+ * The frame opens with the 16-byte peer header: `PEER_MAGIC`, `PEER_VERSION`, command `0x81`, the
+ * flags (`1` device, `2` memory, `4` base, `8` rates, `16` isolated), and 8 zero bytes. The body
+ * holds `threads` as a `u32` and the `HOST_SIMDS` index of `simd` as a `u8`, then where present
+ * `memory` as an `f64`, the base digest as 32 raw bytes, the rates' `decode`, `slope`, and
+ * `prefill` as `f64`s, and the device: its vendor and architecture as `u32`-length-prefixed UTF-8,
+ * its `DEVICE_TIERS` index as a `u8`, a `u8` of `fallback`, `subgroups << 1`, and `f16 << 2`, its
+ * 7 limits as `f64`s, and its features and language as `u32`-counted lists of length-prefixed
+ * UTF-8. Every number is little-endian. Refuses with the `ARGUMENT` code for `threads` outside
+ * `u32`, an unknown SIMD level or device tier, or a base that is not 64 hex characters.
+ *
+ * @param reading - The host reading
+ * @returns A fresh frame
+ *
+ * @example
+ * ```ts
+ * const frame = encodeHostReading({ threads: 8, isolated: true, simd: 'relaxed' })
+ * ```
+ */
+export function encodeHostReading(reading: HostReading): Uint8Array<ArrayBuffer> {
+	const { device, threads, isolated, simd, memory, base, rates } = reading
+	const digest = base === undefined ? undefined : decodeHex(base)
+	const vendor = UTF8_ENCODER.encode(device?.vendor ?? '')
+	const architecture = UTF8_ENCODER.encode(device?.architecture ?? '')
+	const features = (device?.features ?? []).map((name) => UTF8_ENCODER.encode(name))
+	const language = (device?.language ?? []).map((name) => UTF8_ENCODER.encode(name))
+	checkFaults(
+		[
+			[
+				{ threads },
+				isNonNegativeInteger(threads) && threads <= 0xffff_ffff,
+				`its threads is ${renderNumber(threads)}`,
+			],
+			[{ simd }, HOST_SIMDS.includes(simd), `its simd is ${quoteFaultText(String(simd))}`],
+			[
+				{ base },
+				base === undefined || (base.length === 64 && digest?.length === 32),
+				`its base ${quoteFaultText(String(base))} is not 64 hex characters`,
+			],
+			[
+				{ tier: device?.tier },
+				device === undefined || DEVICE_TIERS.includes(device.tier),
+				`its device tier is ${quoteFaultText(String(device?.tier))}`,
+			],
+		],
+		(named) => `A host reading refuses: ${named}.`,
+	)
+	const text = [vendor, architecture, ...features, ...language].reduce(
+		(sum, item) => sum + 4 + item.length,
+		0,
+	)
+	const size =
+		21 +
+		(memory === undefined ? 0 : 8) +
+		(digest === undefined ? 0 : 32) +
+		(rates === undefined ? 0 : 24) +
+		(device === undefined ? 0 : text + 8 + 2 + 56)
+	const flags =
+		(device === undefined ? 0 : 0x1) |
+		(memory === undefined ? 0 : 0x2) |
+		(digest === undefined ? 0 : 0x4) |
+		(rates === undefined ? 0 : 0x8) |
+		(isolated ? 0x10 : 0)
+	const bytes = new Uint8Array(size)
+	const view = new DataView(bytes.buffer)
+	view.setUint32(0, PEER_MAGIC, true)
+	view.setUint8(4, PEER_VERSION)
+	view.setUint8(5, 0x81)
+	view.setUint16(6, flags, true)
+	view.setUint32(16, threads, true)
+	view.setUint8(20, HOST_SIMDS.indexOf(simd))
+	const at = { offset: 21 }
+	if (memory !== undefined) {
+		view.setFloat64(at.offset, memory, true)
+		at.offset += 8
+	}
+	if (digest !== undefined) {
+		bytes.set(digest, at.offset)
+		at.offset += 32
+	}
+	if (rates !== undefined) {
+		view.setFloat64(at.offset, rates.decode, true)
+		view.setFloat64(at.offset + 8, rates.slope, true)
+		view.setFloat64(at.offset + 16, rates.prefill, true)
+		at.offset += 24
+	}
+	if (device !== undefined) {
+		for (const item of [vendor, architecture]) {
+			view.setUint32(at.offset, item.length, true)
+			bytes.set(item, at.offset + 4)
+			at.offset += 4 + item.length
+		}
+		view.setUint8(at.offset, DEVICE_TIERS.indexOf(device.tier))
+		view.setUint8(
+			at.offset + 1,
+			(device.fallback ? 0x1 : 0) | (device.subgroups ? 0x2 : 0) | (device.f16 ? 0x4 : 0),
+		)
+		at.offset += 2
+		const { limits } = device
+		const bounds = [
+			limits.buffer,
+			limits.binding,
+			limits.bindings,
+			limits.alignment,
+			limits.groups,
+			limits.invocations,
+			limits.storage,
+		]
+		for (const bound of bounds) {
+			view.setFloat64(at.offset, bound, true)
+			at.offset += 8
+		}
+		for (const list of [features, language]) {
+			view.setUint32(at.offset, list.length, true)
+			at.offset += 4
+			for (const item of list) {
+				view.setUint32(at.offset, item.length, true)
+				bytes.set(item, at.offset + 4)
+				at.offset += 4 + item.length
+			}
+		}
+	}
+	return bytes
+}
+
+/**
+ * Decodes a peer frame into the host reading `encodeHostReading` wrote.
+ *
+ * @remarks
+ * The base digest returns as 64 lowercase hex characters. Refuses with the `FORMAT` code for a
+ * frame shorter than the header, a wrong magic, version, command, or flag, an unknown SIMD level,
+ * device tier, or device flag, a device name that is not UTF-8, a memory that is not a non-negative
+ * finite number, a rated decode or prefill that is not a positive finite number, a rated slope that
+ * is not a non-negative finite number, a device limit that is not a non-negative finite number, a
+ * body that ends early, or trailing bytes.
+ *
+ * @param frame - The peer frame
+ * @returns The host reading
+ *
+ * @example
+ * ```ts
+ * const reading = decodeHostReading(await handler(frame))
+ * ```
+ */
+export function decodeHostReading(frame: Uint8Array): HostReading {
+	const bytes = Uint8Array.from(frame)
+	const view = new DataView(bytes.buffer)
+	const flags = bytes.length < 16 ? 0 : view.getUint16(6, true)
+	if (
+		bytes.length < 16 ||
+		view.getUint32(0, true) !== PEER_MAGIC ||
+		view.getUint8(4) !== PEER_VERSION ||
+		view.getUint8(5) !== 0x81 ||
+		(flags & ~0x1f) !== 0
+	) {
+		throw new InferError('A host reading frame refuses: its header is wrong.', {
+			code: 'FORMAT',
+			context: { length: bytes.length },
+		})
+	}
+	const at = { offset: 16 }
+	try {
+		const threads = view.getUint32(16, true)
+		const code = view.getUint8(20)
+		const simd = HOST_SIMDS[code]
+		at.offset = 21
+		if (simd === undefined) {
+			throw new InferError(`A host reading frame refuses: its simd code ${code} is unknown.`, {
+				code: 'FORMAT',
+				context: { simd: code },
+			})
+		}
+		const memory = (flags & 0x2) === 0 ? undefined : view.getFloat64(at.offset, true)
+		at.offset += memory === undefined ? 0 : 8
+		const digest = new Uint8Array(bytes.buffer, at.offset, (flags & 0x4) === 0 ? 0 : 32)
+		at.offset += digest.length
+		const rated = (flags & 0x8) !== 0
+		const decode = rated ? view.getFloat64(at.offset, true) : 0
+		const slope = rated ? view.getFloat64(at.offset + 8, true) : 0
+		const prefill = rated ? view.getFloat64(at.offset + 16, true) : 0
+		at.offset += rated ? 24 : 0
+		if (
+			(memory !== undefined && !(Number.isFinite(memory) && memory >= 0)) ||
+			(rated &&
+				(!(Number.isFinite(decode) && decode > 0) ||
+					!(Number.isFinite(prefill) && prefill > 0) ||
+					!(Number.isFinite(slope) && slope >= 0)))
+		) {
+			throw new InferError('A host reading frame refuses: its memory or rates are invalid.', {
+				code: 'FORMAT',
+				context: { memory, decode, slope, prefill },
+			})
+		}
+		const reading: HostReading = {
+			threads,
+			isolated: (flags & 0x10) !== 0,
+			simd,
+			...(memory === undefined ? {} : { memory }),
+			...(digest.length === 0 ? {} : { base: encodeHex(digest) }),
+			...(rated ? { rates: { decode, slope, prefill } } : {}),
+		}
+		const devices: DeviceReading[] = []
+		if ((flags & 0x1) !== 0) {
+			const labels: string[] = []
+			const features: string[] = []
+			const language: string[] = []
+			for (let index = 0; index < 2; index += 1) {
+				const length = view.getUint32(at.offset, true)
+				const label = decodeUTF8(new Uint8Array(bytes.buffer, at.offset + 4, length))
+				at.offset += 4 + length
+				if (label === undefined) {
+					throw new InferError('A host reading frame refuses: a device name is not UTF-8.', {
+						code: 'FORMAT',
+						context: { read: at.offset },
+					})
+				}
+				labels.push(label)
+			}
+			const tierCode = view.getUint8(at.offset)
+			const traits = view.getUint8(at.offset + 1)
+			const tier = DEVICE_TIERS[tierCode]
+			at.offset += 2
+			if (tier === undefined || (traits & ~0x7) !== 0) {
+				throw new InferError('A host reading frame refuses: its device code is wrong.', {
+					code: 'FORMAT',
+					context: { tier: tierCode, flags: traits },
+				})
+			}
+			const limits = new DataView(bytes.buffer, at.offset, 56)
+			at.offset += 56
+			const bounds = Array.from({ length: 7 }, (_value, index) =>
+				limits.getFloat64(index * 8, true),
+			)
+			if (!bounds.every((value) => Number.isFinite(value) && value >= 0)) {
+				throw new InferError('A host reading frame refuses: a device limit is invalid.', {
+					code: 'FORMAT',
+					context: { read: at.offset },
+				})
+			}
+			for (const list of [features, language]) {
+				const listCount = view.getUint32(at.offset, true)
+				at.offset += 4
+				for (let index = 0; index < listCount; index += 1) {
+					const length = view.getUint32(at.offset, true)
+					const name = decodeUTF8(new Uint8Array(bytes.buffer, at.offset + 4, length))
+					at.offset += 4 + length
+					if (name === undefined) {
+						throw new InferError('A host reading frame refuses: a device name is not UTF-8.', {
+							code: 'FORMAT',
+							context: { read: at.offset },
+						})
+					}
+					list.push(name)
+				}
+			}
+			devices.push({
+				vendor: labels[0] ?? '',
+				architecture: labels[1] ?? '',
+				tier,
+				fallback: (traits & 0x1) !== 0,
+				subgroups: (traits & 0x2) !== 0,
+				f16: (traits & 0x4) !== 0,
+				limits: {
+					buffer: limits.getFloat64(0, true),
+					binding: limits.getFloat64(8, true),
+					bindings: limits.getFloat64(16, true),
+					alignment: limits.getFloat64(24, true),
+					groups: limits.getFloat64(32, true),
+					invocations: limits.getFloat64(40, true),
+					storage: limits.getFloat64(48, true),
+				},
+				features,
+				language,
+			})
+		}
+		if (at.offset !== bytes.length) {
+			throw new InferError(
+				`A host reading frame refuses: it holds ${bytes.length - at.offset} trailing bytes.`,
+				{ code: 'FORMAT', context: { length: bytes.length, read: at.offset } },
+			)
+		}
+		const [device] = devices
+		return device === undefined ? reading : { ...reading, device }
+	} catch (cause) {
+		if (cause instanceof RangeError) {
+			throw new InferError('A host reading frame refuses: it ends before its body does.', {
+				code: 'FORMAT',
+				cause,
+				context: { length: bytes.length, read: at.offset },
+			})
+		}
+		throw cause
+	}
 }

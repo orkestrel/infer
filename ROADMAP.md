@@ -66,12 +66,13 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   `tests/setup.ts` after `isTemplateExpression` aligns with `decodeTemplateNumber` /
   `renderTemplateNumber`.
 - **29.** **"Works well first, limits later" speed-bars and hardening pass** (`.orkestrel/infer/tenets.md`,
-  Track B): close unbarred speed gaps (`SmolLM2-135M` decode past `3x` Ollama's, `Qwen3.5` vision
-  first-token at `4.25x` Ollama's), `4B` graphics/image checks, concurrent `BatchScheduler`
-  `M_knee = 32` prefill pacing behind measured inter-token stalls, one `k >= 4` / post-`#32`
-  Varentropy `T = 0` horizon re-read (shelved permanently on a second miss), and wider
-  quantization/host coverage read through item `#30` after functional milestones ship (`(3d)` CPU
-  bounded busy-spin shipped on `2026-12-05`).
+  Track B): the `SmolLM2-135M` decode gap (`123.59 tok/s` `M=1`, `287.38 tok/s` `B=8`) and the
+  `Qwen3.5` CPU vision encoding gap (`4,578 -> 2,307.94 ms`, matching Ollama CPU `2,264 ms`) closed
+  across Speed Waves `3a`–`3c` and Waves `A`–`G` (`(3d)` CPU bounded busy-spin shipped on
+  `2026-12-05`). Open: `4B` graphics/image checks, concurrent `BatchScheduler` `M_knee = 32` prefill
+  pacing behind measured inter-token stalls, one `k >= 4` / post-`#32` Varentropy `T = 0` horizon
+  re-read (shelved permanently on a second miss), and wider quantization/host coverage read through
+  item `#30`.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide

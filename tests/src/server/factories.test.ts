@@ -5,22 +5,19 @@ import {
 	InferError,
 	MemorySource,
 	PIECE_LIMIT,
+	PortForward,
 } from '@src/core'
 import {
 	createFileSource,
-	createForwardWorker,
 	createNodeThreadHost,
 	createRangeHandler,
 	createThreadForward,
-	ForwardWorker,
 	NodeThreadHost,
-	ThreadForward,
 } from '@src/server'
 import { requireValue } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { MessageChannel } from 'node:worker_threads'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import { matchesBits } from '../../setup.js'
 import {
@@ -113,7 +110,7 @@ describe('server factories', () => {
 })
 
 describe('createThreadForward', () => {
-	it('rejects a context over a memory that is not shared with ARGUMENT, before it starts a worker', async () => {
+	it("creates a thread forward over an unshared serial executor memory that predicts the serial CPU half's bits", async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
 		const executor = createSerialExecutor()
 		const { backbone, options } = await loadRecordedBackbone(base, {
@@ -122,9 +119,22 @@ describe('createThreadForward', () => {
 			forward: async (settled) => createKernelForward({ ...settled, executor }),
 		})
 		onTestFinished(() => backbone.destroy())
-		await expect(
-			createThreadForward({ ...options, address: FORWARD_SILENT_ENTRY, timeout: 60_000 }),
-		).rejects.toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('shared memory') })
+		expect(options.context.memory.buffer).not.toBeInstanceOf(SharedArrayBuffer)
+		const forward = await createThreadForward({
+			...options,
+			address: FORWARD_ENTRY,
+			host: { size: 1 },
+		})
+		onTestFinished(() => forward.destroy())
+		expect(forward).toBeInstanceOf(PortForward)
+		const lone = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit,
+		})
+		onTestFinished(() => lone.destroy())
+		const logits = await forward.predict({ sequence: [263, 0, 5], past: 0, check: () => undefined })
+		expect(matchesBits(logits, await lone.predict([263, 0, 5]))).toBe(true)
 	})
 
 	it('rejects a start bound that is no positive integer with ARGUMENT, and an aborted signal with ABORT', async () => {
@@ -167,7 +177,7 @@ describe('createThreadForward', () => {
 			host: { size: 2 },
 		})
 		onTestFinished(() => forward.destroy())
-		expect(forward).toBeInstanceOf(ThreadForward)
+		expect(forward).toBeInstanceOf(PortForward)
 		const lone = await createBackbone(new MemorySource(base), {
 			executor: createSerialExecutor(),
 			strict: true,
@@ -176,16 +186,5 @@ describe('createThreadForward', () => {
 		onTestFinished(() => lone.destroy())
 		const logits = await forward.predict({ sequence: [263, 0, 5], past: 0, check: () => undefined })
 		expect(matchesBits(logits, await lone.predict([263, 0, 5]))).toBe(true)
-	})
-})
-
-describe('createForwardWorker', () => {
-	it('creates the worker side of a thread forward over a port', () => {
-		const channel = new MessageChannel()
-		onTestFinished(() => {
-			channel.port1.close()
-			channel.port2.close()
-		})
-		expect(createForwardWorker(channel.port1)).toBeInstanceOf(ForwardWorker)
 	})
 })

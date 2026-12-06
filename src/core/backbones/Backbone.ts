@@ -7,12 +7,19 @@ import type {
 	BackboneEventMap,
 	BackboneInterface,
 	BackboneOptions,
+	CacheFormat,
 	CacheSlot,
+	CacheSnapshot,
+	CacheState,
+	DeltaSnapshotFormat,
 	DeltaState,
 	Digest,
 	DrafterInterface,
 	DrafterResult,
+	DraftInput,
 	DraftProposal,
+	DraftRound,
+	DraftVerdict,
 	ExecutorContext,
 	ExecutorInterface,
 	ForwardInterface,
@@ -25,17 +32,29 @@ import type {
 	RoundLayout,
 	RoundResult,
 	SamplerInterface,
+	SamplerOptions,
+	SaveInput,
 	ScoreInput,
 	ScoreResult,
 	SectionInput,
 	SectionInterface,
+	SelectForwardInterface,
 	SelectResult,
 	SequenceEntry,
+	TokenConfidence,
+	TokenDistribution,
 	TokenizerInterface,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
+import { isFiniteNumber, literalOf } from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
-import { ADVANCE_COUNT, ROUND_ROWS } from '../constants.js'
+import {
+	ADVANCE_COUNT,
+	BATCH_BLOCK,
+	DELTA_FORMATS,
+	DRAFT_COUNT,
+	DRAFT_SPARSE_LIMIT,
+	ROUND_ROWS,
+} from '../constants.js'
 import { InferError } from '../errors.js'
 import {
 	checkAdapterBinding,
@@ -45,20 +64,34 @@ import {
 	checkForward,
 	checkGeneration,
 	checkRound,
+	checkSamplerOptions,
 	checkSectionBinding,
 	checkSignal,
+	computeBindingKey,
+	computeCachePageBytes,
+	computeCacheRowBytes,
 	computeContextRound,
+	computeDeltaCount,
+	computeDeltaStateSizes,
+	computeMixers,
+	computePrefixStamp,
+	computeRoundSeed,
 	computeSharedPrefix,
+	computeTokenConfidence,
 	computeTopK,
 	countSequenceRows,
+	decodeDeltaSnapshot,
+	encodeDeltaSnapshot,
 	matchesCount,
 	matchesOutOfVocabulary,
+	readCacheRow,
 	renderNumber,
 	sumDrafterResults,
+	writeCacheRow,
 } from '../helpers.js'
 import { KernelForward } from '../forwards/KernelForward.js'
 import { Sampler } from '../samplers/Sampler.js'
-import { isSelectForward } from '../validators.js'
+import { isCacheFormat, isSelectForward } from '../validators.js'
 
 /**
  * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
@@ -159,6 +192,8 @@ export class Backbone implements BackboneInterface {
 	readonly #emitter: Emitter<BackboneEventMap>
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly SequenceEntry[] = []
+	#settled: readonly number[] = []
+	#checkpoint: { readonly cached: readonly number[]; readonly cache: CacheState } | undefined
 	#state: DeltaState | undefined
 	#key: string | undefined
 	#parked: ReadonlyMap<string, CacheSlot> = new Map()
@@ -641,6 +676,238 @@ export class Backbone implements BackboneInterface {
 	}
 
 	/**
+	 * Drafts one speculative round after a token prefix, for a local or remote verifier to couple.
+	 *
+	 * @remarks
+	 * Rejects with the `UNSUPPORTED` code for a prefix that holds an image embedding, with the
+	 * `ARGUMENT` code for an empty prefix, a token outside the vocabulary, a prefix that fills the
+	 * context, a `count` that is no positive integer, a `margin` that is negative or not finite, or a
+	 * sampler `checkSamplerOptions` refuses. A greedy round, without a sampler or at temperature 0,
+	 * carries token ids over one-hot distributions. A sampled round draws from stream 0 of
+	 * `computeRoundSeed`, cuts each proposal's support to `DRAFT_SPARSE_LIMIT` ids, renormalizes it, and
+	 * draws from that exact vector. On a base with delta blocks, a round of two or more proposals keeps
+	 * one private checkpoint after its first row, which the next forward restores once after a
+	 * rejection.
+	 *
+	 * @param input - The prefix token ids, the proposal count, the sampler, and the early-stop margin
+	 * @param signal - Cancels the round; it then rejects with the `ABORT` code
+	 * @returns The drafted round, keyed by this backbone's binding key and the prefix length
+	 */
+	async draft(input: DraftInput, signal?: AbortSignal): Promise<DraftRound> {
+		this.#check(signal, 'The draft round')
+		const { architecture, limit } = this.#context
+		const raw: readonly unknown[] = Array.from(input.tokens)
+		if (raw.some((entry) => typeof entry !== 'number')) {
+			throw new InferError(
+				'A draft round reads token ids alone; hand an image conversation off through save and load.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		const entries = Array.from(input.tokens)
+		checkForward(entries, architecture.layers, architecture, limit)
+		if (entries.length >= limit) {
+			throw new InferError(
+				`A draft round needs a prefix shorter than the ${limit}-row context; it holds ${entries.length} tokens.`,
+				{ code: 'ARGUMENT', context: { rows: entries.length, limit } },
+			)
+		}
+		if (input.count !== undefined) checkCount(input.count, 'A draft round', 'count')
+		if (input.margin !== undefined && (!isFiniteNumber(input.margin) || input.margin < 0)) {
+			throw new InferError(
+				`A draft round needs a finite margin of 0 or more; it received ${renderNumber(input.margin)}.`,
+				{ code: 'ARGUMENT', context: { margin: input.margin } },
+			)
+		}
+		if (input.sampler !== undefined) checkSamplerOptions(input.sampler)
+		const steps = Math.min(input.count ?? DRAFT_COUNT, ROUND_ROWS - 1, limit - entries.length)
+		const temperature = input.sampler?.temperature ?? 0
+		const greedy = input.sampler === undefined || temperature === 0
+		const seed =
+			input.sampler?.seed ??
+			new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)
+		const resolved: SamplerOptions = greedy ? (input.sampler ?? {}) : { ...input.sampler, seed }
+		const sampler = greedy
+			? undefined
+			: new Sampler({ ...input.sampler, seed: computeRoundSeed(seed, entries.length, 0) })
+		const modified =
+			input.sampler !== undefined &&
+			(input.sampler.bias !== undefined ||
+				input.sampler.mask !== undefined ||
+				(input.sampler.presence ?? 0) !== 0 ||
+				(input.sampler.frequency ?? 0) !== 0 ||
+				(input.sampler.repeat ?? 1) !== 1)
+		const penalizer = greedy && modified ? new Sampler(input.sampler) : undefined
+		const selector =
+			greedy && !modified && isSelectForward(this.#forward) ? this.#forward : undefined
+		return this.#track(
+			this.#draft(
+				Array.from(this.#forwards),
+				entries,
+				steps,
+				input.margin,
+				resolved,
+				sampler,
+				penalizer,
+				selector,
+				signal,
+			),
+		)
+	}
+
+	/**
+	 * Verifies a drafted round against this backbone's own distribution and settles its accepted
+	 * prefix and the token after it.
+	 *
+	 * @remarks
+	 * Rejects with the `BINDING` code for a round whose binding key differs from this backbone's, with
+	 * the `ARGUMENT` code for a malformed round, and with the `UNSUPPORTED` code over a forward that
+	 * runs no rounds. A greedy round verifies with the device selection where the forward offers it. A
+	 * sampled round couples each proposal against the target's distribution with a fresh sampler on
+	 * stream 1 of `computeRoundSeed`. A round without prefix tokens reads the prefix the backbone
+	 * settled last; where it holds none of length `past`, or where the round's `stamp` differs from
+	 * `computePrefixStamp` over that prefix, the verdict's status is `'missing'`. Every other forward,
+	 * load, and slot switch drops the settled prefix, so a later round never reads a stale one.
+	 *
+	 * @param round - The drafted round to verify
+	 * @param signal - Cancels the verification; it then rejects with the `ABORT` code
+	 * @returns The verdict: the accepted count, the following token, the status, and the forward time
+	 */
+	async couple(round: DraftRound, signal?: AbortSignal): Promise<DraftVerdict> {
+		this.#check(signal, 'The verification round')
+		if (!matchesCount(round.past, 1)) {
+			throw new InferError(
+				`A verification round needs a positive integer past; it received ${renderNumber(round.past)}.`,
+				{ code: 'ARGUMENT', context: { past: round.past } },
+			)
+		}
+		if (round.tokens.length !== 0 && round.tokens.length !== round.past) {
+			throw new InferError(
+				`A verification round carries no prefix tokens or exactly its ${round.past} past; it carries ${round.tokens.length}.`,
+				{ code: 'ARGUMENT', context: { past: round.past, tokens: round.tokens.length } },
+			)
+		}
+		if (round.proposals.length > ROUND_ROWS - 1) {
+			throw new InferError(
+				`A verification round holds at most ${ROUND_ROWS - 1} proposals; it holds ${round.proposals.length}.`,
+				{ code: 'ARGUMENT', context: { proposals: round.proposals.length } },
+			)
+		}
+		if (this.#forward.verify === undefined) this.#refuse()
+		if (!round.greedy) checkSamplerOptions(round.sampler)
+		if (!this.#matches(round.binding, await computeBindingKey(this))) {
+			throw new InferError(
+				'A verification round names a binding key other than this backbone, so its weights or vocabulary differ.',
+				{ code: 'BINDING' },
+			)
+		}
+		return this.#track(this.#couple(Array.from(this.#forwards), round, signal))
+	}
+
+	/**
+	 * Saves the cached prefix as a portable cache snapshot keyed by this backbone's binding key.
+	 *
+	 * @remarks
+	 * A strict backbone defaults to `'F32'` pages and an `'F32'` delta, and refuses any other format
+	 * with the `BINDING` code. Otherwise the pages default to `'Q8_0'` rows and the delta to `'F16'`;
+	 * a `'Q8_0'` delta is opt-in. Rejects with the `UNSUPPORTED` code over a forward that leaves
+	 * `save` out, and with the `ARGUMENT` code for a format outside the declared formats. An image
+	 * embedding in the cached prefix saves as zero token ids over its rows. After a verification
+	 * round, the snapshot holds the prefix and the kept proposals alone, never a rejected proposal.
+	 *
+	 * @param input - The optional cache page format and delta snapshot format
+	 * @param signal - Cancels the save; it then rejects with the `ABORT` code
+	 * @returns The snapshot of the cached tokens, their cache pages, and the hybrid delta state
+	 */
+	async save(input?: SaveInput, signal?: AbortSignal): Promise<CacheSnapshot> {
+		this.#check(signal, 'The cache save')
+		if (this.#forward.save === undefined) {
+			throw new InferError(
+				'The backbone runs over a forward seam that does not support save; use a forward that implements save, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		if (input?.format !== undefined && !isCacheFormat(input.format)) {
+			throw new InferError(
+				`A cache save reads an F32, F16, or Q8_0 format; it received ${String(input.format)}.`,
+				{ code: 'ARGUMENT', context: { format: String(input.format) } },
+			)
+		}
+		if (input?.delta !== undefined && !literalOf(DELTA_FORMATS)(input.delta)) {
+			throw new InferError(
+				`A cache save reads an F32, F16, or Q8_0 delta format; it received ${String(input.delta)}.`,
+				{ code: 'ARGUMENT', context: { delta: String(input.delta) } },
+			)
+		}
+		const strict = this.#context.strict
+		if (
+			strict &&
+			((input?.format !== undefined && input.format !== 'F32') ||
+				(input?.delta !== undefined && input.delta !== 'F32'))
+		) {
+			throw new InferError(
+				'A strict backbone saves F32 pages and an F32 delta alone, so a handoff keeps every bit.',
+				{
+					code: 'BINDING',
+					context: { format: input?.format ?? 'F32', delta: input?.delta ?? 'F32' },
+				},
+			)
+		}
+		const format = input?.format ?? (strict ? 'F32' : 'Q8_0')
+		const delta = input?.delta ?? (strict ? 'F32' : 'F16')
+		return this.#track(this.#saveSnapshot(Array.from(this.#forwards), format, delta, signal))
+	}
+
+	/**
+	 * Loads a cache snapshot into the cache, so the next forward resumes after its tokens.
+	 *
+	 * @remarks
+	 * Rejects with the `BINDING` code for a snapshot whose binding key differs from this backbone's,
+	 * and, on a strict backbone, for a snapshot whose pages or delta are not `'F32'`. Rejects with the
+	 * `FORMAT` code for a snapshot whose pages or delta do not fit the base, with the `ARGUMENT` code
+	 * for a snapshot longer than `limit`, and with the `UNSUPPORTED` code over a forward that leaves
+	 * `load` out.
+	 *
+	 * @param snapshot - The snapshot to load, as `save` returns it
+	 * @param signal - Cancels the load; it then rejects with the `ABORT` code
+	 * @returns A promise that settles when the cache holds the snapshot's prefix
+	 */
+	async load(snapshot: CacheSnapshot, signal?: AbortSignal): Promise<void> {
+		this.#check(signal, 'The cache load')
+		if (this.#forward.load === undefined) {
+			throw new InferError(
+				'The backbone runs over a forward seam that does not support load; use a forward that implements load, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		if (!isCacheFormat(snapshot.format)) {
+			throw new InferError(
+				`A cache load reads an F32, F16, or Q8_0 format; it received ${String(snapshot.format)}.`,
+				{ code: 'FORMAT', context: { format: String(snapshot.format) } },
+			)
+		}
+		if (
+			this.#context.strict &&
+			(snapshot.format !== 'F32' ||
+				(snapshot.delta !== undefined && snapshot.delta.format !== 'F32'))
+		) {
+			throw new InferError(
+				'A strict backbone loads F32 pages and an F32 delta alone, so a handoff keeps every bit.',
+				{
+					code: 'BINDING',
+					context: { format: snapshot.format, delta: snapshot.delta?.format ?? 'none' },
+				},
+			)
+		}
+		if (!this.#matches(snapshot.binding, await computeBindingKey(this))) {
+			throw new InferError(
+				'A cache snapshot names a binding key other than this backbone, so its weights or vocabulary differ.',
+				{ code: 'BINDING' },
+			)
+		}
+		return this.#track(this.#loadSnapshot(Array.from(this.#forwards), snapshot, signal))
+	}
+
+	/**
 	 * Waits for the forwards in flight, then drops the parked slots and destroys the forward and the
 	 * executor; a second call does nothing.
 	 */
@@ -648,6 +915,8 @@ export class Backbone implements BackboneInterface {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		await Promise.allSettled(Array.from(this.#forwards))
+		this.#settled = []
+		this.#checkpoint = undefined
 		this.#parked = new Map()
 		try {
 			await this.#forward.destroy()
@@ -998,6 +1267,464 @@ export class Backbone implements BackboneInterface {
 		)
 	}
 
+	// Refuses a token outside the vocabulary and returns the token otherwise.
+	#vet(token: number): number {
+		const { vocabulary } = this.#context.architecture
+		if (matchesOutOfVocabulary(token, vocabulary)) {
+			throw new InferError(
+				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
+				{ code: 'ARGUMENT', context: { token } },
+			)
+		}
+		return token
+	}
+
+	// Compares two binding keys byte for byte.
+	#matches(left: Uint8Array, right: Uint8Array): boolean {
+		return left.length === right.length && left.every((byte, index) => byte === right[index])
+	}
+
+	// Wraps a greedy token as a proposal over the one-hot distribution it was drawn from.
+	#point(token: number): DraftProposal {
+		return {
+			token,
+			distribution: { ids: Uint32Array.of(token), probabilities: Float64Array.of(1) },
+		}
+	}
+
+	// Cuts a proposal distribution to its leading `DRAFT_SPARSE_LIMIT` ids and renormalizes the
+	// probabilities that remain, so a round carries exactly the vector it draws from.
+	#truncate(full: TokenDistribution): TokenDistribution {
+		if (full.ids.length <= DRAFT_SPARSE_LIMIT) return full
+		const kept = full.probabilities.slice(0, DRAFT_SPARSE_LIMIT)
+		const total = kept.reduce((sum, value) => sum + value, 0)
+		return {
+			ids: full.ids.slice(0, DRAFT_SPARSE_LIMIT),
+			probabilities: kept.map((value) => value / total),
+		}
+	}
+
+	// Reads how sure a draw is from the top two logits of a row.
+	#confide(logits: Float32Array, temperature: number): TokenConfidence {
+		const ids = Uint32Array.from(computeTopK(logits, Math.min(2, logits.length)))
+		const candidates = { ids, logits: Float32Array.from(ids, (id) => logits[id] ?? 0) }
+		return temperature > 0
+			? computeTokenConfidence(candidates, temperature)
+			: computeTokenConfidence(candidates)
+	}
+
+	// Runs a draft round's proposals one forward at a time over the cache, keeps one private delta
+	// checkpoint after the first row on a base with delta blocks, and returns the round. The
+	// checkpoint is set last, so the rewinds inside the round leave it alone.
+	async #draft(
+		prior: ReadonlyArray<Promise<unknown>>,
+		entries: readonly number[],
+		steps: number,
+		margin: number | undefined,
+		resolved: SamplerOptions,
+		sampler: Sampler | undefined,
+		penalizer: Sampler | undefined,
+		selector: SelectForwardInterface | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<DraftRound> {
+		await this.#follow(prior, signal)
+		this.#settled = []
+		this.#key = undefined
+		const current = Array.from(entries)
+		const proposals: DraftProposal[] = []
+		const saved: Array<{ readonly cached: readonly number[]; readonly cache: CacheState }> = []
+		for (let step = 0; step < steps; step += 1) {
+			this.#check(signal, 'The draft round')
+			const [proposal, confidence] = await this.#propose(
+				current,
+				margin,
+				resolved.temperature ?? 0,
+				sampler,
+				penalizer,
+				selector,
+				signal,
+			)
+			if (
+				step === 0 &&
+				steps > 1 &&
+				this.#hybrid &&
+				this.#forward.save !== undefined &&
+				this.#forward.load !== undefined
+			) {
+				saved.push({
+					cached: entries.slice(),
+					cache: await this.#forward.save({ rows: entries.length }),
+				})
+			}
+			proposals.push(proposal)
+			current.push(proposal.token)
+			if (this.#tokenizer.ends.includes(proposal.token)) break
+			if (margin !== undefined && confidence !== undefined && confidence.margin < margin) break
+		}
+		this.#checkpoint = saved[0]
+		return {
+			binding: await computeBindingKey(this),
+			tokens: Uint32Array.from(entries),
+			past: entries.length,
+			proposals,
+			greedy: sampler === undefined,
+			sampler: resolved,
+		}
+	}
+
+	// Runs one forward over the prefix and the proposals so far, and draws the next proposal and,
+	// where a margin bounds the round, how sure the draw is.
+	async #propose(
+		current: readonly number[],
+		margin: number | undefined,
+		temperature: number,
+		sampler: Sampler | undefined,
+		penalizer: Sampler | undefined,
+		selector: SelectForwardInterface | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<readonly [proposal: DraftProposal, confidence: TokenConfidence | undefined]> {
+		const past = await this.#rewind(current, 1)
+		if (selector !== undefined) {
+			const top = await selector.select({
+				sequence: current,
+				past,
+				limit: margin === undefined ? 1 : 2,
+				check: () => this.#check(signal),
+			})
+			this.#cached = current.slice()
+			return [
+				this.#point(this.#vet(top.ids[0] ?? 0)),
+				margin === undefined ? undefined : computeTokenConfidence(top),
+			]
+		}
+		const logits = await this.#forward.predict({
+			sequence: current,
+			past,
+			check: () => this.#check(signal),
+		})
+		this.#cached = current.slice()
+		const confidence = margin === undefined ? undefined : this.#confide(logits, temperature)
+		if (sampler === undefined) {
+			return [this.#point(this.#draw(logits, current, penalizer)), confidence]
+		}
+		const distribution = this.#truncate(sampler.distribute(logits, current))
+		return [{ token: this.#vet(sampler.draw(distribution)), distribution }, confidence]
+	}
+
+	// Verifies a drafted round on the rows after its prefix and settles its accepted proposals and
+	// the token after them, or answers `'missing'` where the backbone holds no prefix of its length.
+	async #couple(
+		prior: ReadonlyArray<Promise<unknown>>,
+		round: DraftRound,
+		signal: AbortSignal | undefined,
+	): Promise<DraftVerdict> {
+		await this.#follow(prior, signal)
+		const numeric = this.#cached.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+		const prefix =
+			round.tokens.length > 0
+				? Array.from(round.tokens)
+				: this.#settled.length === round.past
+					? this.#settled
+					: numeric.length === this.#cached.length && numeric.length === round.past
+						? numeric
+						: undefined
+		if (prefix === undefined) {
+			return { past: round.past, accepted: 0, token: 0, status: 'missing', elapsed: 0 }
+		}
+		if (round.tokens.length === 0 && round.stamp !== undefined) {
+			const actual = computePrefixStamp(prefix)
+			if (
+				round.stamp.length !== actual.length ||
+				!actual.every((byte, index) => byte === round.stamp?.[index])
+			) {
+				return { past: round.past, accepted: 0, token: 0, status: 'missing', elapsed: 0 }
+			}
+		}
+		const proposed = round.proposals.map((item) => item.token)
+		const sequence = [...prefix, ...proposed]
+		const count = proposed.length + 1
+		const { architecture, limit } = this.#context
+		checkForward(sequence, architecture.layers, architecture, limit)
+		checkRound(sequence, count, this.#context.memory, this.#round)
+		const begun = performance.now()
+		const { sampler } = round
+		const modified =
+			sampler.bias !== undefined ||
+			sampler.mask !== undefined ||
+			(sampler.presence ?? 0) !== 0 ||
+			(sampler.frequency ?? 0) !== 0 ||
+			(sampler.repeat ?? 1) !== 1
+		const selection = round.greedy && !modified && isSelectForward(this.#forward) ? 1 : undefined
+		this.#settled = []
+		this.#key = undefined
+		const past = await this.#rewind(sequence, count)
+		const result =
+			(await this.#forward.verify?.({
+				sequence,
+				past,
+				count,
+				...(selection === undefined ? {} : { selection }),
+				check: () => this.#check(signal),
+			})) ?? this.#refuse()
+		this.#cached = sequence
+		this.#state = result.state
+		const elapsed = performance.now() - begun
+		const [accepted, token] = round.greedy
+			? this.#walkGreedy(result, proposed, prefix, modified ? new Sampler(sampler) : undefined)
+			: this.#walkSampled(
+					result,
+					round.proposals,
+					prefix,
+					new Sampler({ ...sampler, seed: computeRoundSeed(sampler.seed ?? 0, round.past, 1) }),
+				)
+		this.#settled = [...prefix, ...proposed.slice(0, accepted), token]
+		return { past: round.past, accepted, token, status: 'settled', elapsed }
+	}
+
+	// Walks a greedy round's rows: keeps each proposal the target's highest logit matches, and returns
+	// the kept count with the target's token at the first mismatch, end token, or the row after the
+	// last proposal.
+	#walkGreedy(
+		round: RoundResult,
+		proposed: readonly number[],
+		prefix: readonly number[],
+		penalizer: Sampler | undefined,
+	): readonly [accepted: number, token: number] {
+		const history = Array.from(prefix)
+		for (const [index, proposal] of proposed.entries()) {
+			const picked = this.#pickRow(round, index, history, penalizer)
+			if (picked !== proposal || this.#tokenizer.ends.includes(picked)) return [index, picked]
+			history.push(picked)
+		}
+		return [proposed.length, this.#pickRow(round, proposed.length, history, penalizer)]
+	}
+
+	// Picks the target's greedy token at one row of a round, from the device selection where the round
+	// holds one, else from the row's logits.
+	#pickRow(
+		round: RoundResult,
+		index: number,
+		history: readonly number[],
+		penalizer: Sampler | undefined,
+	): number {
+		const selected = round.selections?.[index]
+		if (selected !== undefined) return this.#vet(selected.ids[0] ?? 0)
+		const logits = round.logits[index] ?? new Float32Array(0)
+		return penalizer === undefined
+			? this.#vet(computeTopK(logits, 1)[0] ?? 0)
+			: this.#draw(logits, history, penalizer)
+	}
+
+	// Walks a sampled round's rows with maximal coupling: keeps each proposal the coupling accepts, and
+	// returns the kept count with the coupled token at the first rejection or end token, or the
+	// sampler's draw at the row after the last proposal.
+	#walkSampled(
+		round: RoundResult,
+		proposals: readonly DraftProposal[],
+		prefix: readonly number[],
+		sampler: Sampler,
+	): readonly [accepted: number, token: number] {
+		const history = Array.from(prefix)
+		for (const [index, proposal] of proposals.entries()) {
+			const row = round.logits[index] ?? new Float32Array(0)
+			const [picked, matched] = sampler.couple(sampler.distribute(row, history), proposal)
+			this.#vet(picked)
+			if (!matched || this.#tokenizer.ends.includes(picked)) return [index, picked]
+			history.push(picked)
+		}
+		const bonus = round.logits[proposals.length] ?? new Float32Array(0)
+		return [proposals.length, this.#vet(sampler.sample(bonus, history))]
+	}
+
+	// Copies the cached prefix out of the forward as packed cache pages and a resting delta snapshot.
+	// After a verification round, it first rewinds the cache to the rows its verdict settled, the
+	// prefix and the kept proposals, so no rejected proposal and no unrewound delta state leaves it;
+	// the settled list stays, so a later round without prefix tokens still reads it.
+	async #saveSnapshot(
+		prior: ReadonlyArray<Promise<unknown>>,
+		format: CacheFormat,
+		delta: DeltaSnapshotFormat,
+		signal: AbortSignal | undefined,
+	): Promise<CacheSnapshot> {
+		await this.#follow(prior, signal)
+		if (
+			this.#settled.length > 0 &&
+			(this.#state !== undefined ||
+				computeSharedPrefix(this.#cached, this.#settled) < this.#cached.length)
+		) {
+			const kept = await this.#rewind(this.#settled, 1)
+			this.#cached = this.#settled.slice(0, kept)
+		}
+		const binding = await computeBindingKey(this)
+		const cached = this.#cached
+		const rows = countSequenceRows(cached)
+		const tokens = Uint32Array.from(
+			cached.flatMap((entry) =>
+				typeof entry === 'number'
+					? [entry]
+					: Array.from({ length: countSequenceRows([entry]) }, () => 0),
+			),
+		)
+		if (rows === 0) return { binding, tokens, format, pages: [] }
+		const run = this.#forward.save
+		if (run === undefined) {
+			throw new InferError(
+				'The backbone runs over a forward seam that does not support save; use a forward that implements save, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		const state = await run.call(this.#forward, { rows })
+		const pages =
+			state.keys.length === 0
+				? []
+				: Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
+						this.#pack(state, page, rows, format),
+					)
+		const resting = state.delta === undefined ? undefined : encodeDeltaSnapshot(state.delta, delta)
+		return { binding, tokens, format, pages, ...(resting === undefined ? {} : { delta: resting }) }
+	}
+
+	// Packs one page of the saved attention rows, `BATCH_BLOCK` rows of every attention block's keys
+	// and values, in the cache format.
+	#pack(
+		state: CacheState,
+		page: number,
+		rows: number,
+		format: CacheFormat,
+	): Uint8Array<ArrayBuffer> {
+		const { architecture } = this.#context
+		const span = architecture.groups * architecture.head
+		const block = Math.min(BATCH_BLOCK, rows - page * BATCH_BLOCK)
+		const buffer = new ArrayBuffer(computeCachePageBytes(architecture, block, format))
+		const target = { id: page, format, block, buffer, stride: computeCacheRowBytes(span, format) }
+		for (let rank = 0; rank < state.keys.length; rank += 1) {
+			const keys = state.keys[rank] ?? new Float32Array(0)
+			const values = state.values[rank] ?? new Float32Array(0)
+			for (let inPage = 0; inPage < block; inPage += 1) {
+				const offset = (page * BATCH_BLOCK + inPage) * span
+				writeCacheRow(target, rank, false, inPage, keys, offset, span)
+				writeCacheRow(target, rank, true, inPage, values, offset, span)
+			}
+		}
+		return new Uint8Array(buffer)
+	}
+
+	// Unpacks a snapshot's pages into each attention block's key rows and value rows, refusing pages
+	// whose count or byte length does not fit the base.
+	#unpack(
+		snapshot: CacheSnapshot,
+	): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
+		const { architecture } = this.#context
+		const rows = snapshot.tokens.length
+		const span = architecture.groups * architecture.head
+		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
+		const keys = Array.from({ length: attention }, () => new Float32Array(rows * span))
+		const values = Array.from({ length: attention }, () => new Float32Array(rows * span))
+		if (attention === 0) return [keys, values]
+		const count = Math.ceil(rows / BATCH_BLOCK)
+		if (snapshot.pages.length !== count) {
+			throw new InferError(
+				`A cache snapshot of ${rows} rows holds ${count} pages; this one holds ${snapshot.pages.length}.`,
+				{ code: 'FORMAT', context: { rows, pages: snapshot.pages.length } },
+			)
+		}
+		for (let page = 0; page < count; page += 1) {
+			const block = Math.min(BATCH_BLOCK, rows - page * BATCH_BLOCK)
+			const bytes = snapshot.pages[page]
+			const length = computeCachePageBytes(architecture, block, snapshot.format)
+			if (bytes === undefined || bytes.byteLength !== length) {
+				throw new InferError(
+					`Page ${page} of a cache snapshot holds ${bytes?.byteLength ?? 0} bytes; its ${block} rows in ${snapshot.format} hold ${length}.`,
+					{ code: 'FORMAT', context: { page, bytes: bytes?.byteLength ?? 0, length } },
+				)
+			}
+			const buffer =
+				bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength
+					? bytes.buffer
+					: bytes.slice().buffer
+			const source = {
+				id: page,
+				format: snapshot.format,
+				block,
+				buffer,
+				stride: computeCacheRowBytes(span, snapshot.format),
+			}
+			for (let rank = 0; rank < attention; rank += 1) {
+				const key = keys[rank]
+				const value = values[rank]
+				if (key === undefined || value === undefined) continue
+				for (let inPage = 0; inPage < block; inPage += 1) {
+					const offset = (page * BATCH_BLOCK + inPage) * span
+					readCacheRow(source, rank, false, inPage, key, offset, span)
+					readCacheRow(source, rank, true, inPage, value, offset, span)
+				}
+			}
+		}
+		return [keys, values]
+	}
+
+	// Writes a snapshot's rows into the forward's cache, and claims its tokens as the cached prefix.
+	async #loadSnapshot(
+		prior: ReadonlyArray<Promise<unknown>>,
+		snapshot: CacheSnapshot,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		await this.#follow(prior, signal)
+		const rows = snapshot.tokens.length
+		const { architecture, limit } = this.#context
+		if (rows > limit) {
+			throw new InferError(
+				`A cache snapshot of ${rows} rows does not fit the ${limit}-row context.`,
+				{ code: 'ARGUMENT', context: { rows, limit } },
+			)
+		}
+		if (rows === 0) {
+			this.#cached = []
+			this.#settled = []
+			this.#state = undefined
+			this.#checkpoint = undefined
+			this.#key = undefined
+			return
+		}
+		const run = this.#forward.load
+		if (run === undefined) {
+			throw new InferError(
+				'The backbone runs over a forward seam that does not support load; use a forward that implements load, such as the default KernelForward.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		const [keys, values] = this.#unpack(snapshot)
+		if (this.#hybrid && (snapshot.delta === undefined || snapshot.delta.past !== rows)) {
+			throw new InferError(
+				`A cache snapshot for a base with delta blocks carries a delta state at its ${rows} rows.`,
+				{ code: 'FORMAT', context: { rows, past: snapshot.delta?.past ?? -1 } },
+			)
+		}
+		const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
+		const count = computeDeltaCount(architecture, architecture.layers)
+		const delta: DeltaState | undefined =
+			this.#hybrid && snapshot.delta !== undefined
+				? {
+						past: rows,
+						windows: Array.from({ length: count }, () => new Float32Array(windowSize)),
+						matrices: Array.from({ length: count }, () => new Float32Array(matrixSize)),
+					}
+				: undefined
+		if (delta !== undefined && snapshot.delta !== undefined) {
+			decodeDeltaSnapshot(snapshot.delta, delta)
+		}
+		this.#cached = []
+		this.#settled = []
+		this.#state = undefined
+		this.#checkpoint = undefined
+		this.#key = undefined
+		await run.call(this.#forward, {
+			state: { rows, keys, values, ...(delta === undefined ? {} : { delta }) },
+		})
+		this.#cached = Array.from(snapshot.tokens)
+		this.#settled = Array.from(snapshot.tokens)
+	}
+
 	// Holds a forward among those in flight until it settles, so later forwards and `destroy` wait.
 	async #track<T>(forward: Promise<T>): Promise<T> {
 		this.#forwards.add(forward)
@@ -1032,6 +1759,8 @@ export class Backbone implements BackboneInterface {
 		if (!same) {
 			this.#epoch += 1
 			this.#cached = []
+			this.#settled = []
+			this.#checkpoint = undefined
 			this.#state = undefined
 			this.#parked = new Map()
 			this.#key = undefined
@@ -1054,6 +1783,8 @@ export class Backbone implements BackboneInterface {
 		if (!same) {
 			this.#epoch += 1
 			this.#cached = []
+			this.#settled = []
+			this.#checkpoint = undefined
 			this.#state = undefined
 			this.#parked = new Map()
 			this.#key = undefined
@@ -1070,6 +1801,8 @@ export class Backbone implements BackboneInterface {
 	): Promise<ScoreResult> {
 		await this.#follow(prior, signal)
 		this.#state = undefined
+		this.#settled = []
+		this.#key = undefined
 		this.#cached = this.#hybrid
 			? []
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, sequence))
@@ -1093,6 +1826,8 @@ export class Backbone implements BackboneInterface {
 	): Promise<Float32Array> {
 		await this.#follow(prior, signal)
 		this.#state = undefined
+		this.#settled = []
+		this.#key = undefined
 		this.#cached = this.#hybrid
 			? []
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, list))
@@ -1116,6 +1851,8 @@ export class Backbone implements BackboneInterface {
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
 		this.#state = undefined
+		this.#settled = []
+		this.#key = undefined
 		this.#cached = this.#hybrid
 			? []
 			: this.#cached.slice(0, computeSharedPrefix(this.#cached, tokens))
@@ -1153,6 +1890,7 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<AdvanceResult> {
 		await this.#follow(prior, signal)
+		this.#settled = []
 		await this.#select(key)
 		const past = await this.#rewind(sequence, 1)
 		if (!isSelectForward(this.#forward) || this.#forward.advance === undefined) {
@@ -1196,6 +1934,7 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<SelectResult> {
 		await this.#follow(prior, signal)
+		this.#settled = []
 		await this.#select(key)
 		const past = await this.#rewind(sequence, 1)
 		if (!isSelectForward(this.#forward)) {
@@ -1225,6 +1964,7 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
+		this.#settled = []
 		await this.#select(key)
 		const past = await this.#rewind(sequence, 1)
 		const metered = this.#emitter.count('metric') > 0
@@ -1250,6 +1990,7 @@ export class Backbone implements BackboneInterface {
 		selection?: number,
 	): Promise<RoundResult> {
 		await this.#follow(prior, signal)
+		this.#settled = []
 		await this.#select(key)
 		const past = await this.#rewind(sequence, count)
 		const round =
@@ -1276,6 +2017,7 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<PrefillResult> {
 		await this.#follow(prior, signal)
+		this.#settled = []
 		await this.#select(key)
 		this.#state = undefined
 		this.#cached = []
@@ -1305,6 +2047,7 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<void> {
 		await this.#follow(prior, signal)
+		this.#settled = []
 		await this.#select(key)
 		const held = sequence.slice(0, -1)
 		const cached = this.#cached
@@ -1353,6 +2096,8 @@ export class Backbone implements BackboneInterface {
 		])
 		this.#key = key
 		this.#state = undefined
+		this.#settled = []
+		this.#checkpoint = undefined
 		this.#cached = []
 		if (target === undefined) return
 		await this.#forward.load?.({ state: target.cache })
@@ -1362,11 +2107,15 @@ export class Backbone implements BackboneInterface {
 	// Picks the first row a forward over a sequence runs, leaving `need` rows at its end to run, and
 	// sets the cached list to what that forward leaves claimed. On a base with delta blocks it has the
 	// forward write a round's copy back and rerun the rows it keeps when the sequence leaves the list
-	// inside them.
+	// inside them. Where no round's copy serves, it has the forward load the one checkpoint a draft
+	// round took, when the sequence keeps that checkpoint's whole prefix, so only the rows after the
+	// prefix run again.
 	async #rewind(sequence: readonly SequenceEntry[], need: number): Promise<number> {
 		const cached = this.#cached
 		const state = this.#state
+		const checkpoint = this.#checkpoint
 		this.#state = undefined
+		this.#checkpoint = undefined
 		const shared = computeSharedPrefix(cached, sequence)
 		const bound = sequence.length - need
 		if (!this.#hybrid) {
@@ -1376,7 +2125,19 @@ export class Backbone implements BackboneInterface {
 		this.#cached = []
 		if (shared === cached.length && cached.length <= bound) return countSequenceRows(cached)
 		const kept = countSequenceRows(sequence.slice(0, Math.min(shared, bound)))
-		if (state === undefined || kept < state.past || this.#forward.restore === undefined) return 0
+		if (state === undefined || kept < state.past || this.#forward.restore === undefined) {
+			if (
+				checkpoint !== undefined &&
+				this.#forward.load !== undefined &&
+				shared < cached.length &&
+				checkpoint.cached.length <= bound &&
+				computeSharedPrefix(checkpoint.cached, sequence) === checkpoint.cached.length
+			) {
+				await this.#forward.load({ state: checkpoint.cache })
+				return checkpoint.cached.length
+			}
+			return 0
+		}
 		const metered = this.#emitter.count('metric') > 0
 		const begun = metered ? performance.now() : 0
 		await this.#forward.restore({ state, count: kept - state.past })

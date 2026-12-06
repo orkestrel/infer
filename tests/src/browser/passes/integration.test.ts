@@ -1,15 +1,21 @@
 import type { PassDevice } from '../../../setupBrowser.js'
-import type { PassDispatch } from '@src/core'
+import type { OptimizerStep, PassDispatch, ShaderFeatures, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
-import { createWGSLFragment, createWGSLProgram } from '@orkestrel/wgsl'
+import { createWGSLFragment, createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
 import {
+	BACKWARD_PROGRAMS,
 	buildAttendPass,
 	buildExpertPass,
 	buildFactorPass,
 	buildGatePass,
 	buildMixturePass,
+	buildPassBuffers,
+	buildPassValues,
 	buildRoutePasses,
 	computeExpertRoute,
+	createGraphicsBackward,
+	createKernelBackward,
+	createPassBuffer,
 	FORWARD_FRAGMENTS,
 	fusePasses,
 	PASS_PROGRAMS,
@@ -18,8 +24,9 @@ import {
 	resolvePassProgram,
 	widenTensor,
 } from '@src/core'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildCompressedBase,
 	buildEmbedCase,
 	buildMoEBase,
 	buildMultiplyCase,
@@ -51,7 +58,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
 
-	it('covers every pass program with a kernel case or a planned and fused granitemoe or hybrid block', async () => {
+	it('covers every pass program with a kernel case, a planned and fused granitemoe or hybrid block, or an expertBucket dispatch', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
 		const options = await createBackboneOptions(buildMoEBase(), 8)
 		await options.executor.destroy()
@@ -84,6 +91,15 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			past: 0,
 			depth: hybrid.context.architecture.layers,
 		}).passes
+		const bucket: PassDispatch = {
+			program: 'expertBucket',
+			bindings: [
+				{ buffer: 0, offset: 0, size: 24 },
+				{ buffer: 1, offset: 0, size: 128 },
+			],
+			groups: [1, 1, 1],
+			parameters: [0, 6, 4, 7, 2, 2],
+		}
 		const programs = new Set([
 			...PASS_KERNEL_CASES.flatMap(([name]) =>
 				buildPassKernelCase(name, opened.limits).steps.flatMap((step) =>
@@ -98,6 +114,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			...fusePasses(plannedHybrid, { limits: opened.limits, strict: true }).map(
 				(pass) => pass.program,
 			),
+			...fusePasses([bucket], { limits: opened.limits, strict: false }).map((pass) => pass.program),
 		])
 		expect([...programs].toSorted()).toStrictEqual([...PASS_PROGRAMS].toSorted())
 	})
@@ -598,6 +615,40 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		expect(words[4]).toBe(0b1111)
 	})
 
+	it('buckets routed items into expert tiles of at most tileM items, splitting a large expert and zeroing the tail', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const routes = Uint32Array.of(2, 0, 2, 3, 2, 0)
+		const buckets = new Uint8Array(4 * 32)
+		const pass: PassDispatch = {
+			program: 'expertBucket',
+			bindings: [
+				{ buffer: 1, offset: 0, size: routes.byteLength },
+				{ buffer: 0, offset: 0, size: buckets.byteLength },
+			],
+			groups: [1, 1, 1],
+			parameters: [0, 6, 4, 7, 2, 2],
+		}
+		const output = await runPassCase(opened.device, {
+			name: 'expertBucket items=6 experts=4 tileM=2',
+			buffers: [buckets, new Uint8Array(routes.buffer)],
+			steps: [{ writes: [], passes: [pass] }],
+			output: [0, 32],
+			reference: new Float64Array(0),
+			bounds: new Float64Array(0),
+			width: 32,
+		})
+		const words = new Uint32Array(output.buffer)
+		const itemsBase = 4 + 7 * 3
+		expect(Array.from(words.subarray(0, 4))).toStrictEqual([4, itemsBase, 0, 0])
+		expect(Array.from(words.subarray(4, itemsBase))).toStrictEqual([
+			0, 0, 2, 2, 2, 2, 2, 4, 1, 3, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		])
+		const items = Array.from(words.subarray(itemsBase, itemsBase + 6))
+		expect(items.slice(0, 2).toSorted((left, right) => left - right)).toStrictEqual([1, 5])
+		expect(items.slice(2, 5).toSorted((left, right) => left - right)).toStrictEqual([0, 2, 4])
+		expect(items.slice(5)).toStrictEqual([3])
+	})
+
 	it('keeps strict attend.main on 2-pass global-peak softmax and promotes !strict to 1-pass attend.fast beyond 64 positions', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
 		const positions = 65
@@ -708,5 +759,351 @@ describe('planPasses', { timeout: 120_000 }, () => {
 			true,
 		)
 		expect(checkPassOutput(kase, await runPassCase(opened.device, kase)).ratio).toBeGreaterThan(1)
+	})
+})
+
+describe('BACKWARD_PROGRAMS skinny F32', { timeout: 120_000 }, () => {
+	beforeAll(async () => {
+		held.opened ??= await openPassDevice()
+	}, 120_000)
+
+	it.for([5, 63] as const)(
+		'matches the f64 reference on skinnyMultiply.main over 3 rows of 1000 columns at %s tokens',
+		async (count) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const [rows, columns] = [3, 1000]
+			const weights = Float32Array.from(
+				{ length: rows * columns },
+				(_, index) => 0.3 + 0.5 * Math.sin(0.37 * index),
+			)
+			const activations = Float32Array.from(
+				{ length: count * columns },
+				(_, index) => 0.2 + 0.5 * Math.cos(0.11 * index),
+			)
+			const state = new Float32Array(count * columns + count * rows)
+			state.set(activations)
+			const reference = Array.from({ length: count * rows }, (_, index) =>
+				Array.from(
+					{ length: columns },
+					(__, column) =>
+						(weights[(index % rows) * columns + column] ?? 0) *
+						(activations[Math.floor(index / rows) * columns + column] ?? 0),
+				).reduce((sum, value) => sum + value, 0),
+			)
+			const stateBuffer = createPassBuffer(opened.device, state.byteLength)
+			const weightBuffer = createPassBuffer(opened.device, weights.byteLength)
+			const session = createWGSLSession(opened.device, {
+				extensions: { f16: false, subgroups: false },
+			})
+			onTestFinished(async () => {
+				await session.destroy()
+				stateBuffer.destroy()
+				weightBuffer.destroy()
+			})
+			opened.device.queue.writeBuffer(stateBuffer, 0, state)
+			opened.device.queue.writeBuffer(weightBuffer, 0, weights)
+			const statement = await session.prepare(BACKWARD_PROGRAMS.skinnyMultiply.main)
+			const batch = session.batch()
+			batch.encode(
+				statement.bind(
+					buildPassBuffers(
+						statement.program,
+						[
+							{ buffer: 0, offset: 0, size: state.byteLength },
+							{ buffer: 1, offset: 0, size: weights.byteLength },
+						],
+						[stateBuffer, weightBuffer],
+					),
+				),
+				buildPassValues(statement.program.uniform.struct, [
+					0,
+					0,
+					rows,
+					columns,
+					0,
+					count * columns,
+					rows,
+					count,
+				]),
+				[count, 1, 1],
+			)
+			const bytes = batch.read(stateBuffer, 4 * count * columns, 4 * count * rows)
+			await batch.execute()
+			const output = new Float32Array(await bytes)
+			const gaps = Array.from(output, (value, index) => value - (reference[index] ?? 0))
+			const peak = Math.max(...reference.map((value) => Math.abs(value)))
+			const worst = reference
+				.map((value, index) => ({ value, gap: Math.abs(gaps[index] ?? 0) }))
+				.filter((entry) => Math.abs(entry.value) > 1e-6 * peak)
+				.reduce((best, entry) => Math.max(best, entry.gap / Math.abs(entry.value)), 0)
+			expect(output).toHaveLength(count * rows)
+			expect(Math.hypot(...gaps) / Math.hypot(...reference)).toBeLessThanOrEqual(1e-5)
+			expect(worst).toBeLessThanOrEqual(1e-4)
+		},
+	)
+
+	it.for([
+		[5, 0],
+		[5, 1],
+		[63, 0],
+		[63, 1],
+	] as const)(
+		'matches the f64 reference on skinnyTranspose.main over 1000 rows of 3 columns at %s tokens and accumulate %s',
+		async ([count, accumulate]) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const [rows, columns] = [1000, 3]
+			const weights = Float32Array.from(
+				{ length: rows * columns },
+				(_, index) => 0.3 + 0.5 * Math.sin(0.37 * index),
+			)
+			const gradients = Float32Array.from(
+				{ length: count * rows },
+				(_, index) => 0.2 + 0.5 * Math.cos(0.11 * index),
+			)
+			const seed = Float32Array.from(
+				{ length: count * columns },
+				(_, index) => 1 + (index % 7) * 0.25,
+			)
+			const state = new Float32Array(count * rows + count * columns)
+			state.set(gradients)
+			state.set(seed, count * rows)
+			const reference = Array.from(
+				{ length: count * columns },
+				(_, index) =>
+					accumulate * (seed[index] ?? 0) +
+					Array.from(
+						{ length: rows },
+						(__, row) =>
+							(weights[row * columns + (index % columns)] ?? 0) *
+							(gradients[Math.floor(index / columns) * rows + row] ?? 0),
+					).reduce((sum, value) => sum + value, 0),
+			)
+			const stateBuffer = createPassBuffer(opened.device, state.byteLength)
+			const weightBuffer = createPassBuffer(opened.device, weights.byteLength)
+			const session = createWGSLSession(opened.device, {
+				extensions: { f16: false, subgroups: false },
+			})
+			onTestFinished(async () => {
+				await session.destroy()
+				stateBuffer.destroy()
+				weightBuffer.destroy()
+			})
+			opened.device.queue.writeBuffer(stateBuffer, 0, state)
+			opened.device.queue.writeBuffer(weightBuffer, 0, weights)
+			const statement = await session.prepare(BACKWARD_PROGRAMS.skinnyTranspose.main)
+			const batch = session.batch()
+			batch.encode(
+				statement.bind(
+					buildPassBuffers(
+						statement.program,
+						[
+							{ buffer: 0, offset: 0, size: state.byteLength },
+							{ buffer: 1, offset: 0, size: weights.byteLength },
+						],
+						[stateBuffer, weightBuffer],
+					),
+				),
+				buildPassValues(statement.program.uniform.struct, [
+					0,
+					0,
+					rows,
+					columns,
+					0,
+					rows,
+					count * rows,
+					columns,
+					count,
+					accumulate,
+				]),
+				[count, 1, 1],
+			)
+			const bytes = batch.read(stateBuffer, 4 * count * rows, 4 * count * columns)
+			await batch.execute()
+			const output = new Float32Array(await bytes)
+			const gaps = Array.from(output, (value, index) => value - (reference[index] ?? 0))
+			const peak = Math.max(...reference.map((value) => Math.abs(value)))
+			const worst = reference
+				.map((value, index) => ({ value, gap: Math.abs(gaps[index] ?? 0) }))
+				.filter((entry) => Math.abs(entry.value) > 1e-6 * peak)
+				.reduce((best, entry) => Math.max(best, entry.gap / Math.abs(entry.value)), 0)
+			expect(output).toHaveLength(count * columns)
+			expect(Math.hypot(...gaps) / Math.hypot(...reference)).toBeLessThanOrEqual(1e-5)
+			expect(worst).toBeLessThanOrEqual(1e-4)
+		},
+	)
+
+	it.for([
+		['skinnyMultiply', [0, 0, 3, 1000, 0, 5000, 3, 5]],
+		['skinnyTranspose', [0, 0, 1000, 3, 0, 1000, 5000, 3, 5, 1]],
+	] as const)('keeps %s bit-identical with and without subgroups', async ([name, parameters]) => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const weights = Float32Array.from(
+			{ length: 3000 },
+			(_, index) => 0.3 + 0.5 * Math.sin(0.37 * index),
+		)
+		const state = Float32Array.from(
+			{ length: 5015 },
+			(_, index) => 0.2 + 0.5 * Math.cos(0.11 * index),
+		)
+		const outputs = await Promise.all(
+			[false, opened.device.features.has('subgroups')].map(async (subgroups) => {
+				const stateBuffer = createPassBuffer(opened.device, state.byteLength)
+				const weightBuffer = createPassBuffer(opened.device, weights.byteLength)
+				const session = createWGSLSession(opened.device, {
+					extensions: { f16: false, subgroups },
+				})
+				try {
+					opened.device.queue.writeBuffer(stateBuffer, 0, state)
+					opened.device.queue.writeBuffer(weightBuffer, 0, weights)
+					const statement = await session.prepare(BACKWARD_PROGRAMS[name].main)
+					const batch = session.batch()
+					batch.encode(
+						statement.bind(
+							buildPassBuffers(
+								statement.program,
+								[
+									{ buffer: 0, offset: 0, size: state.byteLength },
+									{ buffer: 1, offset: 0, size: weights.byteLength },
+								],
+								[stateBuffer, weightBuffer],
+							),
+						),
+						buildPassValues(statement.program.uniform.struct, parameters),
+						[5, 1, 1],
+					)
+					const bytes = batch.read(stateBuffer, 0, state.byteLength)
+					await batch.execute()
+					return new Float32Array(await bytes)
+				} finally {
+					await session.destroy()
+					stateBuffer.destroy()
+					weightBuffer.destroy()
+				}
+			}),
+		)
+		const plain = requireValue(outputs[0], 'the output without subgroups')
+		const grouped = requireValue(outputs[1], 'the output with subgroups')
+		expect(outputs).toHaveLength(2)
+		expect(plain.subarray(5000).some((value) => value !== 0)).toBe(true)
+		expect(matchesBits(plain, grouped)).toBe(true)
+	})
+
+	it('holds strict gradients and loss against the CPU path, fast gradients within 1e-5 of both, and fast gradient bits across subgroups', async () => {
+		const { twin } = buildCompressedBase()
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 8,
+			adapter: { rank: 4, alpha: 8, targets: ['attn_q', 'ffn_down'], seed: 31 },
+		}
+		const example = {
+			tokens: Uint32Array.from({ length: 8 }, (_, index) => (index * 5 + 1) % 16),
+			prompt: 2,
+		}
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		const kernelOptions = await createBackboneOptions(twin, 16)
+		const kernel = createKernelBackward(kernelOptions)
+		const variants: ReadonlyArray<{
+			readonly strict: boolean
+			readonly features: Partial<ShaderFeatures>
+		}> = [
+			{ strict: true, features: { f16: false } },
+			{ strict: false, features: { f16: false } },
+			{ strict: false, features: { f16: false, subgroups: false } },
+		]
+		const graphics = await Promise.all(
+			variants.map(async (variant) => {
+				const options = await createBackboneOptions(twin, 16)
+				await options.executor.destroy()
+				return createGraphicsBackward({
+					context: { ...options.context, strict: variant.strict },
+					weights: options.weights,
+					features: variant.features,
+				})
+			}),
+		)
+		const arms = [kernel, ...graphics]
+		onTestFinished(async () => {
+			await Promise.all(arms.map((arm) => arm.destroy()))
+			await kernelOptions.executor.destroy()
+		})
+		await Promise.all(arms.map((arm) => arm.configure(plan)))
+		const seeded = (await kernel.snapshot()).map((tensor) => ({
+			...tensor,
+			values: tensor.name.endsWith('.lora_b')
+				? Float32Array.from(tensor.values, (_, index) => ((index % 5) - 2) * 0.05)
+				: tensor.values,
+		}))
+		await Promise.all(arms.map((arm) => arm.restore(seeded)))
+		const readings = await Promise.all(
+			arms.map(async (arm) => {
+				await arm.zero()
+				return arm.accumulate(example)
+			}),
+		)
+		await Promise.all(arms.map((arm) => arm.step(probe)))
+		const slabs = (await Promise.all(arms.map((arm) => arm.snapshot()))).map((state) =>
+			state.filter((tensor) => tensor.name.includes('.lora_')),
+		)
+		const cpu = requireValue(slabs[0], 'the CPU slabs')
+		const strict = requireValue(slabs[1], 'the strict slabs')
+		const fast = requireValue(slabs[2], 'the fast slabs')
+		const plain = requireValue(slabs[3], 'the non-subgroup slabs')
+		const losses = readings.map((reading) => reading.loss)
+		const gaps = [
+			[strict, cpu],
+			[fast, cpu],
+			[fast, strict],
+		].map(([got, reference]) =>
+			requireValue(got, 'the compared slabs')
+				.map((tensor, slab) => {
+					const expected = requireValue(reference, 'the reference slabs')[slab]
+					const target = requireValue(expected, 'the reference slab').first
+					const gap = Array.from(tensor.first, (value, index) => value - (target[index] ?? 0))
+					const peak = Math.max(...Array.from(target, (value) => Math.abs(value)))
+					return {
+						l2: Math.hypot(...gap) / Math.hypot(...target),
+						peak: Math.max(...gap.map((value) => Math.abs(value))) / peak,
+						max: Array.from(target, (value, index) => ({
+							value,
+							gap: Math.abs(gap[index] ?? 0),
+						}))
+							.filter((entry) => Math.abs(entry.value) > 1e-2 * peak)
+							.reduce((best, entry) => Math.max(best, entry.gap / Math.abs(entry.value)), 0),
+					}
+				})
+				.reduce(
+					(best, entry) => ({
+						l2: Math.max(best.l2, entry.l2),
+						peak: Math.max(best.peak, entry.peak),
+						max: Math.max(best.max, entry.max),
+					}),
+					{ l2: 0, peak: 0, max: 0 },
+				),
+		)
+		const cpuLoss = requireValue(losses[0], 'the CPU loss')
+		const lossGaps = losses.map((loss) => Math.abs(loss - cpuLoss) / Math.abs(cpuLoss))
+		expect(cpu.length).toBeGreaterThan(0)
+		expect(gaps.map((gap) => gap.l2)).toStrictEqual(gaps.map((gap) => Math.min(gap.l2, 1e-5)))
+		expect(gaps.map((gap) => gap.peak)).toStrictEqual(gaps.map((gap) => Math.min(gap.peak, 1e-5)))
+		expect(gaps.map((gap) => gap.max)).toStrictEqual(gaps.map((gap) => Math.min(gap.max, 1e-4)))
+		expect(lossGaps).toStrictEqual(lossGaps.map((gap) => Math.min(gap, 1e-6)))
+		expect(
+			fast.every((tensor, slab) =>
+				matchesBits(tensor.first, requireValue(strict[slab], 'the strict slab').first),
+			),
+		).toBe(false)
+		expect(
+			plain.every((tensor, slab) =>
+				matchesBits(tensor.first, requireValue(fast[slab], 'the fast slab').first),
+			),
+		).toBe(true)
 	})
 })

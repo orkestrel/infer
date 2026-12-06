@@ -8,17 +8,15 @@ import {
 	checkRead,
 	checkSignal,
 	checkSourcePiece,
+	computeCachedSpans,
 	digestBytes,
+	extractCachedDigests,
+	extractPieceBytes,
 	InferError,
 	quoteFaultText,
 } from '@src/core'
 import { CACHE_NAME, CACHE_PIECE, CACHE_STORES } from '../constants.js'
-import {
-	buildPieceRange,
-	computeCachedSpans,
-	extractCachedDigests,
-	extractPieceBytes,
-} from '../helpers.js'
+import { buildPieceRange } from '../helpers.js'
 
 /**
  * Reads a model file through an upstream byte source once and from the page's IndexedDB after

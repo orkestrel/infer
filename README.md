@@ -14,11 +14,13 @@ blocks, and JSON Schema-constrained structured outputs (`SchemaMask` / `options.
 concurrent multi-slot sessions (`BatchScheduler` with paged `F32`/`F16`/`Q8_0` KV and radix prefix
 caching), and computes teacher-forced `score`, `prefixes`, and segmented `BackwardInterface`
 gradients for `@orkestrel/train`. `@orkestrel/infer` runs on any host (`MemorySource`,
-`HTTPSource`, `SerialExecutor`, `KernelForward`, `KernelBackward`), `@orkestrel/infer/server` adds
-`FileSource`, HTTP byte-range serving, and Node worker threads (`NodeThreadHost`, `ThreadForward`,
-`ThreadBackward`), and `@orkestrel/infer/browser` adds Chromium WebGPU compute/training
-(`GraphicsForward`, `WorkerForward`, `GraphicsBackward`), IndexedDB piece caching
-(`CachedSource`), and Web Workers (`WebThreadHost`).
+`HTTPSource`, `SerialExecutor`, `KernelForward`, `KernelBackward`, worker forwarding through
+`PortForward` and `ForwardWorker`, WebGPU compute and training through `GraphicsForward`,
+`GraphicsBackward`, and `GraphicsEncoder`, and browser-server coordination through `Peer`,
+`servePeer`, `createPeerHandler`, and `Speculator`), `@orkestrel/infer/server` adds `FileSource`,
+HTTP byte-range serving, and Node worker threads (`NodeThreadHost`, `ThreadBackward`),
+and `@orkestrel/infer/browser` adds OPFS and IndexedDB piece caching (`CachedSource`) and Web
+Workers (`WebThreadHost`).
 
 ## Install
 

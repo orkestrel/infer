@@ -21,8 +21,11 @@ import { buildKernel } from './helpers.js'
  *
  * @remarks
  * The host refuses the bytes when `WebAssembly.validate` returns false: a host without fixed-width
- * SIMD refuses both modes, and a host without relaxed SIMD refuses the fast mode. An executor whose
- * context carries no module then runs the TypeScript reference kernels.
+ * SIMD refuses every mode, and a host without relaxed SIMD refuses the fast mode's bytes. The fast
+ * mode then retries with the strict fixed-width SIMD bytes, which carry neither `relaxed_dot` nor
+ * `relaxed_madd`, and returns undefined only when the host refuses those too. The strict mode makes
+ * one attempt. An executor whose context carries no module then runs the TypeScript reference
+ * kernels.
  *
  * @param strict - If `true`, compiles the strict mode; if `false`, the fast mode
  * @param shared - If `true`, the module imports a shared memory, for a thread executor; if `false`,
@@ -39,7 +42,7 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
 	const bytes = buildKernel(strict, shared)
 	if (WebAssembly.validate(bytes)) return new WebAssembly.Module(bytes)
 	if (!strict) {
-		const fallback = buildKernel(false, shared, false)
+		const fallback = buildKernel(true, shared)
 		if (WebAssembly.validate(fallback)) return new WebAssembly.Module(fallback)
 	}
 	return undefined

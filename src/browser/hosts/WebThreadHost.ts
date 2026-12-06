@@ -35,10 +35,12 @@ import { watchThreadWorker } from '../helpers.js'
  * which the `timeout` option sets and a `@orkestrel/timeout` deadline enforces, and with the `ABORT`
  * code when the caller's signal aborts; it terminates every worker it started before it rejects. A
  * second `start` throws with the `ARGUMENT` code. A page's main thread may not call `Atomics.wait`,
- * so `wait` spins on `Atomics.load` until the slot changes or the timeout passes. A worker that
- * raises, or sends a message the page cannot read, after the start reports no uncaught error to the
- * page: the host records the first such worker, a spinning wait returns immediately, and that wait
- * and every later one throw with the `THREAD` code until `destroy`, naming the worker in
+ * so there `wait` spins on `Atomics.load` until the slot changes or the timeout passes. Inside a
+ * worker scope, over a control buffer on a `SharedArrayBuffer`, `wait` parks with `Atomics.wait` in
+ * slices of at most 50 milliseconds and reads the fault slot between slices. A worker that raises,
+ * or sends a message the page cannot read, after the start reports no uncaught error to the page:
+ * the host records the first such worker, a wait returns at its next read of the fault slot, and
+ * that wait and every later one throw with the `THREAD` code until `destroy`, naming the worker in
  * `context.worker` and, when it raised, the error's name and message in `context.name` and
  * `context.message`. After `destroy`, `start` rejects with the `DESTROYED` code.
  *
@@ -112,12 +114,14 @@ export class WebThreadHost implements ThreadHostInterface {
 	}
 
 	/**
-	 * Spins on `Atomics.load` while `control[index]` holds `value`, for at most `timeout`
-	 * milliseconds.
+	 * Blocks while `control[index]` holds `value`, for at most `timeout` milliseconds: inside a worker
+	 * scope over a shared control buffer it parks with `Atomics.wait` in slices of at most 50
+	 * milliseconds, and elsewhere it spins on `Atomics.load`.
 	 *
 	 * @remarks
 	 * Thrown with the `THREAD` code, naming the worker in `context.worker`, when a worker has failed
-	 * after the host started. The spin returns as soon as a worker records its failure.
+	 * after the host started. Each wait returns as soon as it reads a recorded failure: the spin on
+	 * every read, and the parked wait between its slices.
 	 *
 	 * @param control - The control slots
 	 * @param index - The slot to watch
@@ -127,6 +131,28 @@ export class WebThreadHost implements ThreadHostInterface {
 	wait(control: Int32Array, index: number, value: number, timeout: number): void {
 		const status = this.#started?.status
 		const deadline = performance.now() + timeout
+		// The browser tsconfig carries no WebWorker lib, so the scope's constructor is read by name.
+		const workerScope: unknown = Reflect.get(globalThis, 'WorkerGlobalScope')
+		const canWait =
+			typeof workerScope === 'function' &&
+			globalThis instanceof workerScope &&
+			typeof SharedArrayBuffer === 'function' &&
+			control.buffer instanceof SharedArrayBuffer
+		if (canWait) {
+			for (;;) {
+				if (
+					Atomics.load(control, index) !== value ||
+					(status !== undefined && Atomics.load(status, THREAD_STATUS_SLOTS.fault) !== 0)
+				) {
+					break
+				}
+				const remaining = deadline - performance.now()
+				if (remaining <= 0) break
+				Atomics.wait(control, index, value, Math.min(50, remaining))
+			}
+			if (status !== undefined) checkThreadFault(status)
+			return
+		}
 		for (;;) {
 			if (
 				Atomics.load(control, index) !== value ||

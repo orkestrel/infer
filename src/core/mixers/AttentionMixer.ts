@@ -1,5 +1,6 @@
 import type {
 	AdapterInterface,
+	AdapterTarget,
 	AttentionCache,
 	AttentionLayout,
 	ExecutorContext,
@@ -9,14 +10,17 @@ import type {
 	MixerOptions,
 	RotaryPosition,
 	SectionInterface,
+	WeightFormat,
 	WeightLayout,
 } from '../types.js'
-import { ARCHITECTURE_FAMILIES } from '../constants.js'
+import { ACTIVATION_FORMATS, ARCHITECTURE_FAMILIES } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
+	alignOffset,
 	applyLayerAdapters,
 	applySectionMatrix,
 	buildRunCommands,
+	computeActivationBytes,
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryAxes,
@@ -43,7 +47,12 @@ import {
  * output projection into the normed rows. The calling thread's steps run in double precision,
  * storing each element in single precision, and the sigmoid exponentiates as the context's mode does.
  * A forward reads only cache rows it has written, so `clear` and `replay` have nothing to reset or
- * rerun, and `mix` keeps nothing. Construction refuses an architecture with no attention block with
+ * rerun, and `mix` keeps nothing. `mix` opens no command recording: it calls the executor's `execute`
+ * before each step the calling thread runs over the kernel memory, so a recording the forward opened
+ * runs first, and it copies the keys and values through the executor's `copy` where present. Where
+ * the quantized rows the block's matrices take leave room, the rotation table sits at the end of the
+ * quantized region, so a recording runs past it; otherwise the table sits at the region's start after
+ * an `execute`. Construction refuses an architecture with no attention block with
  * the `ARGUMENT` code, and `mix` refuses positions of another count than its tokens, or an axis value
  * that is no integer from 0 to below the context's `limit`, with the `ARGUMENT` code.
  *
@@ -119,6 +128,7 @@ export class AttentionMixer implements MixerInterface {
 		const view = this.#view
 		const attnNormPatch = patch?.entry('attn_norm', layer)
 		if (attnNormPatch !== undefined) {
+			this.#executor.execute?.()
 			this.#normalizeOverride(
 				attnNormPatch.values,
 				activations + residual,
@@ -137,6 +147,7 @@ export class AttentionMixer implements MixerInterface {
 				epsilon,
 			})
 		} else {
+			this.#executor.execute?.()
 			writeNormedRows(
 				view,
 				block.attention / 4,
@@ -161,6 +172,9 @@ export class AttentionMixer implements MixerInterface {
 			)) {
 				this.#executor.multiply(command)
 			}
+		}
+		if (qPatch !== undefined || kPatch !== undefined || vPatch !== undefined) {
+			this.#executor.execute?.()
 		}
 		if (qPatch !== undefined) {
 			applySectionMatrix(
@@ -204,6 +218,7 @@ export class AttentionMixer implements MixerInterface {
 				strict,
 			)
 		}
+		if (this.#adapts(adapter, layer, ['attn_q', 'attn_k', 'attn_v'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			view,
 			adapter,
@@ -224,9 +239,24 @@ export class AttentionMixer implements MixerInterface {
 		const qNormPatch = patch?.entry('attn_q_norm', layer)
 		const kNormPatch = patch?.entry('attn_k_norm', layer)
 		const half = rotary / 2
+		const ropeBytes = 8 * count * rotary
+		const alignedRope = alignOffset(ropeBytes, 8)
 		const canRotateWasm =
 			this.#executor.rotate !== undefined &&
-			this.#layout.quantized + 8 * count * rotary <= this.#layout.weights
+			this.#layout.quantized + ropeBytes <= this.#layout.weights
+		const pinned =
+			canRotateWasm &&
+			this.#layout.quantized + this.#scratch(block, count) + alignedRope <= this.#layout.weights
+		if (
+			gated ||
+			!canRotateWasm ||
+			(normed &&
+				(qNormPatch !== undefined ||
+					kNormPatch !== undefined ||
+					this.#executor.normalize === undefined))
+		) {
+			this.#executor.execute?.()
+		}
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + projected + token * projection
 			if (gated) this.#gate(row, activations + gates + token * width, strict)
@@ -283,11 +313,9 @@ export class AttentionMixer implements MixerInterface {
 			}
 		}
 		if (canRotateWasm) {
-			const table = new Float64Array(
-				this.#context.memory.buffer,
-				this.#layout.quantized,
-				count * rotary,
-			)
+			if (!pinned) this.#executor.execute?.()
+			const tableOffset = pinned ? this.#layout.weights - alignedRope : this.#layout.quantized
+			const table = new Float64Array(this.#context.memory.buffer, tableOffset, count * rotary)
 			for (let token = 0; token < count; token += 1) {
 				const slot = past + token
 				const position = positions?.[token] ?? [slot, slot, slot]
@@ -306,7 +334,7 @@ export class AttentionMixer implements MixerInterface {
 				head,
 				pairs: half,
 				interleaved,
-				table: this.#layout.quantized,
+				table: tableOffset,
 				count,
 			})
 			this.#executor.rotate?.({
@@ -316,18 +344,39 @@ export class AttentionMixer implements MixerInterface {
 				head,
 				pairs: half,
 				interleaved,
-				table: this.#layout.quantized,
+				table: tableOffset,
 				count,
 			})
 		}
-		for (let token = 0; token < count; token += 1) {
-			const slot = past + token
-			const row = activations + projected + token * projection
-			view.copyWithin(cache.keys + slot * span, row + keyed, row + keyed + span)
-			view.copyWithin(cache.values + slot * span, row + keyed + span, row + keyed + 2 * span)
+		if (this.#executor.copy === undefined) {
+			this.#executor.execute?.()
+			for (let token = 0; token < count; token += 1) {
+				const slot = past + token
+				const row = activations + projected + token * projection
+				view.copyWithin(cache.keys + slot * span, row + keyed, row + keyed + span)
+				view.copyWithin(cache.values + slot * span, row + keyed + span, row + keyed + 2 * span)
+			}
+		} else if (count > 0) {
+			this.#executor.copy({
+				source: activations + projected + keyed,
+				target: cache.keys + past * span,
+				width: span,
+				count,
+				stride: projection,
+				pitch: span,
+			})
+			this.#executor.copy({
+				source: activations + projected + keyed + span,
+				target: cache.values + past * span,
+				width: span,
+				count,
+				stride: projection,
+				pitch: span,
+			})
 		}
 		this.#executor.attend({ layer, count, past })
 		if (gated) {
+			this.#executor.execute?.()
 			const output = activations + attended
 			const scales = activations + gates
 			for (let index = 0; index < count * width; index += 1) {
@@ -336,6 +385,7 @@ export class AttentionMixer implements MixerInterface {
 		}
 		const outPatch = patch?.entry('attn_output', layer)
 		if (outPatch !== undefined) {
+			this.#executor.execute?.()
 			applySectionMatrix(
 				view,
 				outPatch.values,
@@ -360,6 +410,7 @@ export class AttentionMixer implements MixerInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		if (this.#adapts(adapter, layer, ['attn_output'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			view,
 			adapter,
@@ -423,6 +474,42 @@ export class AttentionMixer implements MixerInterface {
 			})
 		}
 		return [block, cache]
+	}
+
+	// Reports whether an active adapter holds a pair for the block at one of the targets, so its slices
+	// run on the calling thread.
+	#adapts(
+		adapter: AdapterInterface | undefined,
+		layer: number,
+		targets: readonly AdapterTarget[],
+	): boolean {
+		return (
+			adapter !== undefined &&
+			adapter.scale !== 0 &&
+			adapter.pairs.some((pair) => pair.layer === layer && targets.includes(pair.target))
+		)
+	}
+
+	// Counts the bytes the quantized rows of `count` tokens take for the widest multiply the block's
+	// layer records: its projection, output, feed-forward, and router matrices, 0 where all are F32.
+	#scratch(block: AttentionLayout, count: number): number {
+		const { dimension, queries, head, width } = this.#context.architecture
+		const router: ReadonlyArray<readonly [WeightFormat, number]> =
+			block.experts === undefined ? [] : [[block.experts.router.format, dimension]]
+		const rows: ReadonlyArray<readonly [WeightFormat, number]> = [
+			...block.projection.map(({ format }): readonly [WeightFormat, number] => [format, dimension]),
+			[block.output.format, queries * head],
+			...block.gate.map(({ format }): readonly [WeightFormat, number] => [format, dimension]),
+			[block.down.format, width],
+			...router,
+		]
+		const widest = Math.max(
+			0,
+			...rows.map(([format, columns]) =>
+				ACTIVATION_FORMATS[format] === 'F32' ? 0 : computeActivationBytes(format, columns),
+			),
+		)
+		return count * widest
 	}
 
 	// Stores each query head's gate as its sigmoid, then moves each query head over the gate before it.

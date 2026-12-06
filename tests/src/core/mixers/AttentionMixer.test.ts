@@ -1,20 +1,27 @@
-import { captureError } from '@orkestrel/test'
+import type { AdapterInterface, CopyCommand, SectionInterface } from '@src/core'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
+	alignOffset,
 	AttentionMixer,
+	computeActivationBytes,
 	computeMemoryLayout,
+	computeProjection,
 	computeRotaryAxes,
 	DeltaMixer,
 	readGGUFHeader,
+	Section,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildRotaryHybridBase,
+	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
 	computeRelativeError,
 	createBackboneOptions,
+	createRecordingExecutor,
 	matchesBits,
 	readRegion,
 	rotateRotaryReference,
@@ -25,6 +32,46 @@ import {
 } from '../../../setup.js'
 
 const HYBRID = buildTinyHybridBase()
+const BASE = buildTinyBase()
+// Each case names a gated block's setup and the executes a mix of it calls: one before the per-token
+// gate, one before the gated output scaling, and one before each patched or adapted step.
+const GATED_CASES: ReadonlyArray<
+	readonly [
+		name: string,
+		adapter: AdapterInterface | undefined,
+		patch: SectionInterface | undefined,
+		executes: number,
+	]
+> = [
+	['a plain block', undefined, undefined, 2],
+	[
+		'a block patched at attn_norm and attn_output',
+		undefined,
+		new Section({
+			digest: 'e'.repeat(64),
+			family: 'qwen35',
+			entries: [
+				buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'attn_norm', 3),
+				buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'attn_output', 3),
+			],
+		}),
+		4,
+	],
+	[
+		'a block adapted at attn_q and attn_output',
+		new Adapter({
+			digest: 'd'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_q', 2, 4, 23),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_output', 2, 4, 37),
+			],
+		}),
+		undefined,
+		4,
+	],
+]
 
 describe('AttentionMixer', () => {
 	it("caches an attention block's keys and values at their positions, and clear leaves them, since a forward writes every row it reads", async () => {
@@ -342,4 +389,331 @@ describe('AttentionMixer', () => {
 			expect(computeRelativeError(adaptedValues, mergedValues)).toBeLessThan(1e-5)
 		},
 	)
+
+	it('routes its keys and values through two copy commands a mix, pins the rotation table past the quantized rows, calls no defer or execute on a plain block, and matches immediate execution to the bit', async () => {
+		const options = await createBackboneOptions(BASE, 8)
+		onTestFinished(() => options.executor.destroy())
+		const reference = await createBackboneOptions(BASE, 8)
+		onTestFinished(() => reference.executor.destroy())
+		const inner = options.executor
+		const copies = createRecorder<readonly [CopyCommand]>()
+		const tables = createRecorder<readonly [number]>()
+		const defers = createRecorder<readonly []>()
+		const executes = createRecorder<readonly []>()
+		// The ring starts open, as a forward's `defer` leaves it, and runs only at `execute` or a flush.
+		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
+		const mixer = new AttentionMixer({
+			...options,
+			executor: {
+				shared: inner.shared,
+				start: async (context) => inner.start(context),
+				multiply: (command) => {
+					ring.tasks.push(() => inner.multiply(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				attend: (command) => {
+					ring.tasks.push(() => inner.attend(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				gate: (command) => {
+					ring.tasks.push(() => inner.gate(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				convolve: (command) => {
+					ring.tasks.push(() => inner.convolve(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				recur: (command) => {
+					ring.tasks.push(() => inner.recur(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				normalize: (command) => {
+					ring.tasks.push(() => inner.normalize?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				rotate: (command) => {
+					tables.handler(command.table)
+					ring.tasks.push(() => inner.rotate?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				copy: (command) => {
+					copies.handler(command)
+					ring.tasks.push(() => inner.copy?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				defer: () => {
+					defers.handler()
+					ring.closed = 0
+				},
+				execute: () => {
+					executes.handler()
+					ring.closed = 1
+					ring.tasks.splice(0).forEach((task) => task())
+				},
+				destroy: async () => inner.destroy(),
+			},
+		})
+		const immediate = new AttentionMixer({
+			...reference,
+			executor: createRecordingExecutor(reference.executor).executor,
+		})
+		const { dimension, queries, groups, head, rotary } = TINY_ARCHITECTURE
+		const layout = computeMemoryLayout(TINY_ARCHITECTURE, 8)
+		const cache = requireValue(
+			layout.blocks.flatMap((block) => (block.mixer === 'attention' ? [block] : []))[0],
+			'the first attention cache',
+		)
+		const projection = computeProjection(TINY_ARCHITECTURE)
+		const span = groups * head
+		const keyed = layout.activations + layout.projected + queries * head
+		const input = Float32Array.from({ length: 3 * dimension }, (_, index) => Math.sin(index + 1))
+		new Float32Array(options.context.memory.buffer).set(input, layout.activations + layout.residual)
+		new Float32Array(reference.context.memory.buffer).set(
+			input,
+			layout.activations + layout.residual,
+		)
+		mixer.mix(0, 3, 0)
+		ring.tasks.splice(0).forEach((task) => task())
+		immediate.mix(0, 3, 0)
+		const first = matchesBits(
+			readRegion(options.context.memory, layout.activations + layout.normed, 3 * dimension),
+			readRegion(reference.context.memory, layout.activations + layout.normed, 3 * dimension),
+		)
+		mixer.mix(0, 2, 3)
+		ring.tasks.splice(0).forEach((task) => task())
+		immediate.mix(0, 2, 3)
+		const [got, expected] = [options, reference].map(({ context }) => [
+			readRegion(context.memory, layout.activations + layout.normed, 2 * dimension),
+			readRegion(context.memory, cache.keys, 5 * span),
+			readRegion(context.memory, cache.values, 5 * span),
+		])
+		expect([
+			first,
+			...requireValue(got, 'the deferred regions').map((region, index) =>
+				matchesBits(region, requireValue(expected?.[index], 'the region')),
+			),
+		]).toStrictEqual([true, true, true, true])
+		expect(copies.calls).toStrictEqual([
+			[
+				{
+					source: keyed,
+					target: cache.keys,
+					width: span,
+					count: 3,
+					stride: projection,
+					pitch: span,
+				},
+			],
+			[
+				{
+					source: keyed + span,
+					target: cache.values,
+					width: span,
+					count: 3,
+					stride: projection,
+					pitch: span,
+				},
+			],
+			[
+				{
+					source: keyed,
+					target: cache.keys + 3 * span,
+					width: span,
+					count: 2,
+					stride: projection,
+					pitch: span,
+				},
+			],
+			[
+				{
+					source: keyed + span,
+					target: cache.values + 3 * span,
+					width: span,
+					count: 2,
+					stride: projection,
+					pitch: span,
+				},
+			],
+		])
+		expect(tables.calls).toStrictEqual(
+			[3, 3, 2, 2].map((count) => [layout.weights - alignOffset(8 * count * rotary, 8)]),
+		)
+		expect([defers.count, executes.count]).toStrictEqual([0, 0])
+	})
+
+	it.for(GATED_CASES)(
+		'calls execute before each step it runs on the calling thread over %s of a gated base, pins the rotation table past its quantized rows, and matches immediate execution to the bit',
+		async ([, adapter, patch, flushes]) => {
+			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+			onTestFinished(() => options.executor.destroy())
+			const reference = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+			onTestFinished(() => reference.executor.destroy())
+			const inner = options.executor
+			const tables = createRecorder<readonly [number]>()
+			const defers = createRecorder<readonly []>()
+			const executes = createRecorder<readonly []>()
+			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
+			const mixer = new AttentionMixer({
+				...options,
+				executor: {
+					shared: inner.shared,
+					start: async (context) => inner.start(context),
+					multiply: (command) => {
+						ring.tasks.push(() => inner.multiply(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					attend: (command) => {
+						ring.tasks.push(() => inner.attend(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					gate: (command) => {
+						ring.tasks.push(() => inner.gate(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					convolve: (command) => {
+						ring.tasks.push(() => inner.convolve(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					recur: (command) => {
+						ring.tasks.push(() => inner.recur(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					normalize: (command) => {
+						ring.tasks.push(() => inner.normalize?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					rotate: (command) => {
+						tables.handler(command.table)
+						ring.tasks.push(() => inner.rotate?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					copy: (command) => {
+						ring.tasks.push(() => inner.copy?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					defer: () => {
+						defers.handler()
+						ring.closed = 0
+					},
+					execute: () => {
+						executes.handler()
+						ring.closed = 1
+						ring.tasks.splice(0).forEach((task) => task())
+					},
+					destroy: async () => inner.destroy(),
+				},
+			})
+			const immediate = new AttentionMixer(reference)
+			const { dimension, groups, head, rotary } = TINY_HYBRID_ARCHITECTURE
+			const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+			const cache = requireValue(
+				layout.blocks.flatMap((block) => (block.mixer === 'attention' ? [block] : []))[0],
+				'the attention cache',
+			)
+			const input = Float32Array.from({ length: 3 * dimension }, (_, index) => Math.cos(index + 1))
+			new Float32Array(options.context.memory.buffer).set(
+				input,
+				layout.activations + layout.residual,
+			)
+			new Float32Array(reference.context.memory.buffer).set(
+				input,
+				layout.activations + layout.residual,
+			)
+			mixer.mix(3, 3, 0, undefined, false, adapter, patch)
+			ring.tasks.splice(0).forEach((task) => task())
+			immediate.mix(3, 3, 0, undefined, false, adapter, patch)
+			const [got, expected] = [options, reference].map(({ context }) => [
+				readRegion(context.memory, layout.activations + layout.normed, 3 * dimension),
+				readRegion(context.memory, cache.keys, 3 * groups * head),
+				readRegion(context.memory, cache.values, 3 * groups * head),
+			])
+			expect(
+				requireValue(got, 'the deferred regions').map((region, index) =>
+					matchesBits(region, requireValue(expected?.[index], 'the region')),
+				),
+			).toStrictEqual([true, true, true])
+			expect(tables.calls).toStrictEqual([
+				[layout.weights - alignOffset(8 * 3 * rotary, 8)],
+				[layout.weights - alignOffset(8 * 3 * rotary, 8)],
+			])
+			expect([defers.count, executes.count]).toStrictEqual([0, flushes])
+		},
+	)
+
+	it('calls execute before it writes the rotation table at the start of the quantized region when the quantized rows leave no room past them, and passes that table to both rotations', () => {
+		// One 32-lane head rotating whole fills the 256 bytes the region holds at a limit of 2, so a
+		// token's 36 bytes of Q8_0 rows leave the table no room at the region's end.
+		const architecture = {
+			...TINY_ARCHITECTURE,
+			layers: 1,
+			dimension: 32,
+			queries: 1,
+			groups: 1,
+			head: 32,
+			width: 32,
+			rotary: 32,
+		}
+		const layout = computeMemoryLayout(architecture, 2)
+		const quantized = computeActivationBytes('Q8_0', 32)
+		const names = createRecorder<readonly [name: string]>()
+		const tables = createRecorder<readonly [table: number]>()
+		const matrix = { offset: layout.weights, format: 'Q8_0', rows: 32 } as const
+		const mixer = new AttentionMixer({
+			context: {
+				memory: new WebAssembly.Memory({ initial: 4, maximum: 4 }),
+				strict: true,
+				architecture,
+				limit: 2,
+			},
+			executor: {
+				shared: false,
+				start: async () => undefined,
+				multiply: () => names.handler('multiply'),
+				attend: () => names.handler('attend'),
+				gate: () => names.handler('gate'),
+				convolve: () => names.handler('convolve'),
+				recur: () => names.handler('recur'),
+				normalize: () => names.handler('normalize'),
+				rotate: (command) => {
+					names.handler('rotate')
+					tables.handler(command.table)
+				},
+				copy: () => names.handler('copy'),
+				defer: () => names.handler('defer'),
+				execute: () => names.handler('execute'),
+				destroy: async () => undefined,
+			},
+			weights: {
+				embedding: { ...matrix, rows: 264 },
+				blocks: [
+					{
+						mixer: 'attention',
+						attention: layout.weights,
+						projection: [{ ...matrix, rows: 96 }],
+						output: matrix,
+						feedforward: layout.weights,
+						gate: [{ ...matrix, rows: 64 }],
+						down: matrix,
+					},
+				],
+				norm: layout.weights,
+				length: 4 * 65_536,
+			},
+		})
+		mixer.mix(0, 1, 0)
+		expect([
+			layout.quantized + 8 * 32 <= layout.weights,
+			layout.quantized + quantized + 8 * 32 <= layout.weights,
+		]).toStrictEqual([true, false])
+		expect(names.calls.map(([name]) => name).filter((name) => name !== 'multiply')).toStrictEqual([
+			'normalize',
+			'execute',
+			'rotate',
+			'rotate',
+			'copy',
+			'copy',
+			'attend',
+		])
+		expect(tables.calls).toStrictEqual([[layout.quantized], [layout.quantized]])
+	})
 })

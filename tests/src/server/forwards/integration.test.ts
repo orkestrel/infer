@@ -1,9 +1,11 @@
-import type { AdapterTarget } from '@src/core'
+import type { AdapterTarget, ForwardOptions } from '@src/core'
 import { isRecord } from '@orkestrel/contract'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
 import {
 	Adapter,
+	adapterToOptions,
 	computeMemoryLayout,
+	computeTopK,
 	createAdapter,
 	createBackbone,
 	createBackbonePool,
@@ -14,26 +16,35 @@ import {
 	createThreadExecutor,
 	isInferError,
 	InferError,
+	isUnsharedFloat32Array,
 	MemorySource,
+	PortForward,
+	Section,
 } from '@src/core'
-import { createNodeThreadHost, ThreadForward } from '@src/server'
+import { createNodeThreadHost } from '@src/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildMoEBase,
 	buildTinyAdapterGGUF,
 	collectGeneration,
 	matchesBits,
 	TINY_ARCHITECTURE,
+	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 import {
 	bindThreadForward,
+	buildBatchSlot,
+	buildBatchSpan,
 	buildForwardBases,
 	createRecordedThreadForward,
 	FORWARD_ENTRY,
 	FORWARD_EXITING_ENTRY,
 	FORWARD_LOOSE_ENTRY,
+	loadForwardPair,
 	loadRecordedBackbone,
 	loadThreadBackbone,
+	openForwardChannel,
 	passCheck,
 	readWrittenWhileBlocked,
 } from '../../../setupServer.js'
@@ -50,7 +61,236 @@ const BLOCK_TIMEOUT = 15_000
 // Long enough for a rejection the worker's exit already latched, and short beside a forward.
 const LATCH_WAIT = 2_000
 
-describe('ThreadForward', () => {
+const SETUPS = BASES.flatMap(([name, base, limit]) =>
+	[true, false].map(
+		(shared) =>
+			[`${name} over ${shared ? 'a shared' : 'an unshared'} memory`, base, limit, shared] as const,
+	),
+)
+
+describe('ForwardWorker', () => {
+	it('answers ready to a setup, then a predict with a block reply before each block after the first and its logits', async () => {
+		const [, base, limit, layers] = requireValue(LLAMA, 'the Llama base')
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: async (settled: ForwardOptions) => createKernelForward({ ...settled, executor }),
+		})
+		onTestFinished(() => backbone.destroy())
+		const lone = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit,
+		})
+		onTestFinished(() => lone.destroy())
+		const channel = openForwardChannel()
+		onTestFinished(() => channel.close())
+		channel.port.postMessage({
+			...options,
+			runtime: 'kernel',
+			host: { size: 1 },
+			stop: channel.stop.buffer,
+		})
+		await waitForCondition('the worker reports ready', () => channel.replies.count === 1)
+		channel.port.postMessage({ id: 1, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition('the predict is answered', () => channel.replies.count === layers + 1)
+		const [ready, ...rest] = channel.replies.calls.map(([message]) => message)
+		expect(ready).toStrictEqual({ ready: true })
+		expect(rest.slice(0, layers - 1)).toStrictEqual(
+			Array.from({ length: layers - 1 }, () => ({ id: 1, outcome: 'block' })),
+		)
+		const answer = rest.at(-1)
+		expect(answer).toMatchObject({ id: 1, outcome: 'value' })
+		const expected = await lone.predict(TWO)
+		expect(
+			isRecord(answer) &&
+				isUnsharedFloat32Array(answer['value']) &&
+				matchesBits(answer['value'], expected),
+		).toBe(true)
+		channel.port.postMessage({ id: 2, command: 'destroy', input: {} })
+		await waitForCondition('the destroy is answered', () => channel.replies.count === layers + 2)
+		expect(channel.replies.calls.at(-1)).toStrictEqual([{ id: 2, outcome: 'value' }])
+	})
+
+	it('answers a malformed setup with ARGUMENT, and each request after it with DESTROYED', async () => {
+		const channel = openForwardChannel()
+		onTestFinished(() => channel.close())
+		channel.port.postMessage({
+			context: {},
+			weights: {},
+			runtime: 'kernel',
+			host: {},
+			stop: channel.stop.buffer,
+		})
+		await waitForCondition('the worker refuses its setup', () => channel.replies.count === 1)
+		channel.port.postMessage({ id: 1, command: 'save', input: { rows: 1 } })
+		await waitForCondition('the request is refused', () => channel.replies.count === 2)
+		const [refusal, fault] = channel.replies.calls.map(([message]) => message)
+		expect(refusal).toStrictEqual({ error: { code: 'ARGUMENT', message: expect.any(String) } })
+		expect(fault).toMatchObject({ id: 1, outcome: 'fault', error: { code: 'DESTROYED' } })
+	})
+
+	it('refuses a request outside the protocol with ARGUMENT, drops one with no id, and stops a forward whose id the stop slot holds with ABORT', async () => {
+		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: async (settled: ForwardOptions) => createKernelForward({ ...settled, executor }),
+		})
+		onTestFinished(() => backbone.destroy())
+		const channel = openForwardChannel()
+		onTestFinished(() => channel.close())
+		channel.port.postMessage({
+			...options,
+			runtime: 'kernel',
+			host: { size: 1 },
+			stop: channel.stop.buffer,
+		})
+		await waitForCondition('the worker reports ready', () => channel.replies.count === 1)
+		channel.port.postMessage({
+			id: 1,
+			command: 'predict',
+			input: { sequence: TWO, past: 0, check: 1 },
+		})
+		channel.port.postMessage({ command: 'save', input: { rows: 1 } })
+		Atomics.store(channel.stop, 0, 3)
+		channel.port.postMessage({ id: 3, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition('the requests are answered', () => channel.replies.count === 4)
+		const [, refusal, block, stopped] = channel.replies.calls.map(([message]) => message)
+		expect(refusal).toMatchObject({ id: 1, outcome: 'fault', error: { code: 'ARGUMENT' } })
+		expect(block).toStrictEqual({ id: 3, outcome: 'block' })
+		expect(stopped).toMatchObject({ id: 3, outcome: 'fault', error: { code: 'ABORT' } })
+		channel.port.postMessage({ id: 4, command: 'destroy', input: {} })
+		await waitForCondition('the destroy is answered', () => channel.replies.count === 5)
+		channel.port.postMessage({ id: 5, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition('the predict after it is answered', () => channel.replies.count === 6)
+		expect(channel.replies.calls.slice(4)).toStrictEqual([
+			[{ id: 4, outcome: 'value' }],
+			[{ id: 5, outcome: 'fault', error: { code: 'DESTROYED', message: expect.any(String) } }],
+		])
+	})
+
+	it('loads an initial adapter from setup, rescales by digest alone without weights, rejects unknown digests with BINDING, and clears to base bits', async () => {
+		const [, base, limit, layers] = requireValue(LLAMA, 'the Llama base')
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: async (settled: ForwardOptions) => createKernelForward({ ...settled, executor }),
+		})
+		onTestFinished(() => backbone.destroy())
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(
+					options.context.architecture,
+					[
+						[0, 'attn_q'],
+						[1, 'ffn_gate'],
+					],
+					{ seed: 19 },
+				),
+			),
+		)
+		const lone = await createBackbone(new MemorySource(base), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit,
+			adapter,
+		})
+		onTestFinished(() => lone.destroy())
+		const channel = openForwardChannel()
+		onTestFinished(() => channel.close())
+		channel.port.postMessage({
+			...options,
+			runtime: 'kernel',
+			host: { size: 1 },
+			stop: channel.stop.buffer,
+			adapter: adapterToOptions(adapter),
+		})
+		await waitForCondition('the worker reports ready', () => channel.replies.count === 1)
+		expect(channel.replies.calls[0]).toStrictEqual([{ ready: true }])
+		channel.port.postMessage({ id: 1, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition(
+			'initial adapted predict finishes',
+			() => channel.replies.count === layers + 1,
+		)
+		const initialAnswer = channel.replies.calls.at(-1)?.[0]
+		const expectedInitial = await lone.predict(TWO)
+		expect(
+			isRecord(initialAnswer) &&
+				isUnsharedFloat32Array(initialAnswer['value']) &&
+				matchesBits(initialAnswer['value'], expectedInitial),
+		).toBe(true)
+
+		// Rescale using digest + scale only (zero weight bytes on the wire).
+		const beforeRescale = channel.replies.count
+		channel.port.postMessage({
+			id: 2,
+			command: 'adapt',
+			input: { digest: adapter.digest, scale: 0.5 },
+		})
+		await waitForCondition(
+			'rescale adapt finishes',
+			() => channel.replies.count === beforeRescale + 1,
+		)
+		expect(channel.replies.calls.at(-1)).toStrictEqual([{ id: 2, outcome: 'value' }])
+		await requireValue(lone.adapt, 'lone adapt').call(lone, adapter, { scale: 0.5 })
+		const beforeHalf = channel.replies.count
+		channel.port.postMessage({ id: 3, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition(
+			'rescaled predict finishes',
+			() => channel.replies.count === beforeHalf + layers,
+		)
+		const halfAnswer = channel.replies.calls.at(-1)?.[0]
+		const expectedHalf = await lone.predict(TWO)
+		expect(
+			isRecord(halfAnswer) &&
+				isUnsharedFloat32Array(halfAnswer['value']) &&
+				matchesBits(halfAnswer['value'], expectedHalf),
+		).toBe(true)
+		expect(matchesBits(expectedInitial, expectedHalf)).toBe(false)
+
+		// Unknown digest fails closed with BINDING.
+		const beforeBad = channel.replies.count
+		channel.port.postMessage({
+			id: 4,
+			command: 'adapt',
+			input: { digest: 'f'.repeat(64), scale: 1 },
+		})
+		await waitForCondition('mismatched digest fails', () => channel.replies.count === beforeBad + 1)
+		expect(channel.replies.calls.at(-1)?.[0]).toMatchObject({
+			id: 4,
+			outcome: 'fault',
+			error: { code: 'BINDING' },
+		})
+
+		// Clear returns to exact base bits.
+		const beforeClear = channel.replies.count
+		channel.port.postMessage({ id: 5, command: 'adapt', input: {} })
+		await waitForCondition('clear adapt finishes', () => channel.replies.count === beforeClear + 1)
+		await requireValue(lone.adapt, 'lone adapt').call(lone, undefined)
+		const beforeBase = channel.replies.count
+		channel.port.postMessage({ id: 6, command: 'predict', input: { sequence: TWO, past: 0 } })
+		await waitForCondition(
+			'cleared predict finishes',
+			() => channel.replies.count === beforeBase + layers,
+		)
+		const clearedAnswer = channel.replies.calls.at(-1)?.[0]
+		expect(
+			isRecord(clearedAnswer) &&
+				isUnsharedFloat32Array(clearedAnswer['value']) &&
+				matchesBits(clearedAnswer['value'], await lone.predict(TWO)),
+		).toBe(true)
+
+		const beforeDestroy = channel.replies.count
+		channel.port.postMessage({ id: 7, command: 'destroy', input: {} })
+		await waitForCondition('destroy finishes', () => channel.replies.count === beforeDestroy + 1)
+	})
+})
+
+describe('createThreadForward', () => {
 	it.for(BASES)(
 		"embeds, predicts, verifies, and generates on %s to a lone serial backbone's bits and tokens",
 		async ([, base, limit]) => {
@@ -62,7 +302,7 @@ describe('ThreadForward', () => {
 				limit,
 			})
 			onTestFinished(() => lone.destroy())
-			expect(forward).toBeInstanceOf(ThreadForward)
+			expect(forward).toBeInstanceOf(PortForward)
 			expect(matchesBits(await backbone.embed(ONE, 2), await lone.embed(ONE, 2))).toBe(true)
 			expect(matchesBits(await backbone.predict(TWO), await lone.predict(TWO))).toBe(true)
 			const round = await requireValue(backbone.verify, 'the verify').call(backbone, [...ONE, 9], 2)
@@ -766,8 +1006,289 @@ describe('ThreadForward', () => {
 		expect(matchesBits(threadPrefixes, kernelPrefixes)).toBe(true)
 	})
 
+	it.for(SETUPS)(
+		'selects the top 1 and top 4 candidates on %s to the serial CPU half bits',
+		async ([, base, limit, shared]) => {
+			const pair = await loadForwardPair(base, limit, shared)
+			onTestFinished(() => pair.destroy())
+			const logits = await pair.kernel.predict({ sequence: TWO, past: 0, check: passCheck })
+			for (const count of [1, 4]) {
+				const selected = await pair.thread.select({
+					sequence: TWO,
+					past: 0,
+					limit: count,
+					check: passCheck,
+				})
+				const expectedIds = computeTopK(logits, count)
+				const expectedLogits = Float32Array.from(expectedIds, (id) => logits[id] ?? Number.NaN)
+				expect(selected.ids.length).toBe(count)
+				expect(Array.from(selected.ids)).toStrictEqual(Array.from(expectedIds))
+				expect(matchesBits(selected.logits, expectedLogits)).toBe(true)
+			}
+		},
+	)
+
+	it.for(SETUPS)(
+		'advances four greedy tokens on %s to the serial CPU half bits',
+		async ([, base, limit, shared]) => {
+			const pair = await loadForwardPair(base, limit, shared)
+			onTestFinished(() => pair.destroy())
+			const decoded = await pair.thread.advance({
+				sequence: TWO,
+				past: 0,
+				count: 4,
+				check: passCheck,
+			})
+			const running = [...TWO]
+			const expectedIds: number[] = []
+			const expectedLogits: number[] = []
+			for (const past of [0, TWO.length, TWO.length + 1, TWO.length + 2]) {
+				const row = await pair.kernel.predict({ sequence: running, past, check: passCheck })
+				const [winner = 0] = computeTopK(row, 1)
+				expectedIds.push(winner)
+				running.push(winner)
+				expectedLogits.push(row[winner] ?? Number.NaN)
+			}
+			expect(decoded.ids.length).toBe(4)
+			expect(Array.from(decoded.ids)).toStrictEqual(expectedIds)
+			expect(matchesBits(decoded.logits, Float32Array.from(expectedLogits))).toBe(true)
+		},
+	)
+
+	it.for(SETUPS)(
+		'verifies a round with selection 4 over %s to the serial CPU half bits',
+		async ([, base, limit, shared]) => {
+			const pair = await loadForwardPair(base, limit, shared)
+			onTestFinished(() => pair.destroy())
+			const check = passCheck
+			const verify = requireValue(pair.thread.verify, 'the verify').bind(pair.thread)
+			await pair.thread.predict({ sequence: TWO, past: 0, check })
+			await pair.kernel.predict({ sequence: TWO, past: 0, check })
+			const plainCommand = { sequence: [...TWO, 9, 4], past: TWO.length, count: 2, check }
+			const command = { ...plainCommand, selection: 4 }
+			const { vocabulary } = pair.options.context.architecture
+			const saved = await pair.kernel.save({ rows: TWO.length })
+			const plain = await pair.kernel.verify(plainCommand)
+			await pair.kernel.load({ state: saved })
+			const round = await verify(command)
+			const expected = await pair.kernel.verify(command)
+			const selections = requireValue(round.selections, 'the thread selections')
+			const expectedSelections = requireValue(expected.selections, 'the kernel selections')
+			const fullSelections = plain.logits.map((row) => {
+				const ids = computeTopK(row, 4)
+				return { ids, logits: Float32Array.from(ids, (id) => row[id] ?? 0) }
+			})
+			expect(plain.selections).toBeUndefined()
+			expect(plain.logits.map((row) => row.length)).toStrictEqual([vocabulary, vocabulary])
+			expect(selections.map((row) => Array.from(row.ids))).toStrictEqual(
+				expectedSelections.map((row) => Array.from(row.ids)),
+			)
+			expect(selections.map((row) => Array.from(row.ids))).toStrictEqual(
+				fullSelections.map((row) => Array.from(row.ids)),
+			)
+			expect(
+				selections.map((row, index) =>
+					matchesBits(row.logits, expectedSelections[index]?.logits ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true])
+			expect(
+				selections.map((row, index) =>
+					matchesBits(row.logits, fullSelections[index]?.logits ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true])
+			expect(round.logits.map((row) => row.length)).toStrictEqual([0, 0])
+			expect(expected.logits.map((row) => row.length)).toStrictEqual([0, 0])
+			expect(
+				round.states.map((row, index) =>
+					matchesBits(row, expected.states[index] ?? new Float32Array()),
+				),
+			).toStrictEqual([true, true])
+		},
+	)
+
+	it.for(SETUPS)(
+		'batches multi-span paged KV and delta state on %s to the serial CPU half bits',
+		async ([, base, limit, shared]) => {
+			const pair = await loadForwardPair(base, limit, shared)
+			onTestFinished(() => pair.destroy())
+			const { architecture } = pair.options.context
+			const threadA = buildBatchSlot(architecture, 1)
+			const threadB = buildBatchSlot(architecture, 2)
+			const kernelA = buildBatchSlot(architecture, 1)
+			const kernelB = buildBatchSlot(architecture, 2)
+			const steps = [
+				[
+					{ thread: threadA, kernel: kernelA, entries: [1, 2, 3, 4], past: 0 },
+					{ thread: threadB, kernel: kernelB, entries: [5, 6, 7, 8], past: 0 },
+				],
+				[{ thread: threadA, kernel: kernelA, entries: [9], past: 4 }],
+				[
+					{ thread: threadA, kernel: kernelA, entries: [7], past: 5 },
+					{ thread: threadB, kernel: kernelB, entries: [10], past: 4 },
+				],
+			]
+			for (const step of steps) {
+				const got = await pair.thread.batch({
+					spans: step.map(({ thread, entries, past }) => buildBatchSpan(thread, { entries, past })),
+					check: passCheck,
+				})
+				const want = await pair.kernel.batch({
+					spans: step.map(({ kernel, entries, past }) => buildBatchSpan(kernel, { entries, past })),
+					check: passCheck,
+				})
+				expect(
+					got.logits.map((row, index) =>
+						matchesBits(row, want.logits[index] ?? new Float32Array()),
+					),
+				).toStrictEqual(step.map(() => true))
+				expect([threadA, threadB].map((slot) => new Uint8Array(slot.page.buffer))).toStrictEqual(
+					[kernelA, kernelB].map((slot) => new Uint8Array(slot.page.buffer)),
+				)
+				expect([threadA, threadB].map((slot) => slot.delta)).toStrictEqual(
+					[kernelA, kernelB].map((slot) => slot.delta),
+				)
+			}
+			const pick = { entries: [3], past: 6, selection: 4 }
+			const gotPick = await pair.thread.batch({
+				spans: [buildBatchSpan(threadA, pick)],
+				check: passCheck,
+			})
+			const wantPick = await pair.kernel.batch({
+				spans: [buildBatchSpan(kernelA, pick)],
+				check: passCheck,
+			})
+			const gotSelection = requireValue(gotPick.selections?.[0], 'the thread selection')
+			const wantSelection = requireValue(wantPick.selections?.[0], 'the kernel selection')
+			expect(gotPick.logits.map((row) => row.length)).toStrictEqual([0])
+			expect(wantPick.logits.map((row) => row.length)).toStrictEqual([0])
+			expect(gotSelection.ids.length).toBe(4)
+			expect(Array.from(gotSelection.ids)).toStrictEqual(Array.from(wantSelection.ids))
+			expect(matchesBits(gotSelection.logits, wantSelection.logits)).toBe(true)
+		},
+	)
+
+	it('matches KernelForward bit for bit on adapt and section over a granitemoe base', async () => {
+		const base = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
+		const pair = await loadForwardPair(base, 16)
+		onTestFinished(() => pair.destroy())
+		const command = { sequence: [1, 4, 7, 11], past: 0, check: passCheck }
+		const baseline = await pair.kernel.predict(command)
+		expect(matchesBits(await pair.thread.predict(command), baseline)).toBe(true)
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'granitemoe',
+			alpha: 4,
+			pairs: [
+				{
+					name: 'blk.0.ffn_gate_inp.weight',
+					layer: 0,
+					group: 'moe',
+					target: 'ffn_gate_inp',
+					slot: 'router',
+					rank: 2,
+					alpha: 4,
+					columns: 32,
+					rows: 4,
+					down: Float32Array.from({ length: 2 * 32 }, (_, i) => ((i % 5) - 2) * 0.05),
+					up: Float32Array.from({ length: 4 * 2 }, (_, i) => ((i % 3) - 1) * 0.08),
+				},
+				{
+					name: 'blk.0.ffn_gate_exps.weight',
+					layer: 0,
+					group: 'moe',
+					target: 'ffn_gate_exps',
+					slot: 'gate',
+					rank: 2,
+					alpha: 4,
+					columns: 32,
+					rows: 16,
+					experts: 4,
+					down: Float32Array.from({ length: 4 * 2 * 32 }, (_, i) => ((i % 7) - 3) * 0.03),
+					up: Float32Array.from({ length: 4 * 16 * 2 }, (_, i) => ((i % 5) - 2) * 0.04),
+				},
+			],
+		})
+		const adapt = requireValue(pair.thread.adapt, 'the adapt').bind(pair.thread)
+		await adapt({ adapter })
+		await pair.kernel.adapt({ adapter })
+		const adapted = await pair.thread.predict(command)
+		expect(matchesBits(adapted, await pair.kernel.predict(command))).toBe(true)
+		expect(matchesBits(adapted, baseline)).toBe(false)
+		await adapt({ adapter, scale: 0.5 })
+		await pair.kernel.adapt({ adapter, scale: 0.5 })
+		expect(
+			matchesBits(await pair.thread.predict(command), await pair.kernel.predict(command)),
+		).toBe(true)
+		await adapt({})
+		await pair.kernel.adapt({})
+		expect(matchesBits(await pair.thread.predict(command), baseline)).toBe(true)
+		const patch = new Section({
+			digest: 'b'.repeat(64),
+			family: 'granitemoe',
+			entries: [
+				{
+					name: 'blk.1.ffn_down_exps.weight',
+					layer: 1,
+					target: 'ffn_down_exps',
+					rows: 32,
+					columns: 16,
+					experts: 4,
+					values: Float32Array.from({ length: 4 * 32 * 16 }, (_, i) => ((i % 9) - 4) * 0.02),
+				},
+			],
+		})
+		const section = requireValue(pair.thread.section, 'the section').bind(pair.thread)
+		await section({ patch })
+		await pair.kernel.section({ patch })
+		const patched = await pair.thread.predict(command)
+		expect(matchesBits(patched, await pair.kernel.predict(command))).toBe(true)
+		expect(matchesBits(patched, baseline)).toBe(false)
+		await section({})
+		await pair.kernel.section({})
+		expect(matchesBits(await pair.thread.predict(command), baseline)).toBe(true)
+	})
+
 	it.for(BASES)(
-		"shares one SharedArrayBuffer weight allocation across two pooled ThreadForward server slots on %s to a lone serial backbone's bits",
+		'predicts and embeds over an unshared memory on %s to the serial CPU half bits',
+		async ([, base, limit]) => {
+			const pair = await loadForwardPair(base, limit, false)
+			onTestFinished(() => pair.destroy())
+			expect(pair.options.context.memory.buffer).not.toBeInstanceOf(SharedArrayBuffer)
+			const check = passCheck
+			const predict = { sequence: TWO, past: 0, check }
+			expect(
+				matchesBits(await pair.thread.predict(predict), await pair.kernel.predict(predict)),
+			).toBe(true)
+			const embed = { tokens: ONE, depth: 2, check }
+			expect(matchesBits(await pair.thread.embed(embed), await pair.kernel.embed(embed))).toBe(true)
+		},
+	)
+
+	it.for(BASES)(
+		'rejects with the error a check throws at a block over an unshared memory on %s, and predicts cold bits after it',
+		async ([, base, limit]) => {
+			const pair = await loadForwardPair(base, limit, false)
+			onTestFinished(() => pair.destroy())
+			const checks = createRecorder<[]>()
+			const stop = new InferError('The caller stopped the forward.', { code: 'ABORT' })
+			const stopped = pair.thread.predict({
+				sequence: [...ONE, ...TWO],
+				past: 0,
+				check: () => {
+					checks.handler()
+					if (checks.count === 2) throw stop
+				},
+			})
+			await expect(stopped).rejects.toBe(stop)
+			const cold = { sequence: TWO, past: 0, check: passCheck }
+			expect(matchesBits(await pair.thread.predict(cold), await pair.kernel.predict(cold))).toBe(
+				true,
+			)
+		},
+	)
+
+	it.for(BASES)(
+		"shares one SharedArrayBuffer weight allocation across two pooled thread forward server slots on %s to a lone serial backbone's bits",
 		async ([, base, limit]) => {
 			const shared = await createSharedWeights(new MemorySource(base), { slots: 2, limit })
 			expect(shared.memory.buffer).toBeInstanceOf(SharedArrayBuffer)

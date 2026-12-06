@@ -4,16 +4,17 @@ import { computePDFGrid, createPDFDocument } from '@orkestrel/pdf'
 import {
 	computeProjectorLayout,
 	createEncoder,
+	createGraphicsEncoder,
 	createSerialExecutor,
 	digestBytes,
 	encodePDFPages,
+	GraphicsEncoder,
 	isInferError,
 	MemorySource,
 	readGGUFHeader,
 	readProjector,
 	writeProjectorWeights,
 } from '@src/core'
-import { createGraphicsEncoder, GraphicsEncoder } from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildTinyImage,

@@ -199,6 +199,7 @@ import {
 	PROJECTOR_KEYS,
 	readProjector,
 	roundHalf,
+	widenHalf,
 	writeProjectorWeights,
 	computeTopK,
 	createDrafter,
@@ -247,6 +248,7 @@ import {
 	writeNormedRows,
 	writeUnitRows,
 	buildVisionAttendArguments,
+	buildGELUTable,
 	compileSchemaGrammar,
 	computeMasses,
 	computeVisionLayout,
@@ -2271,6 +2273,53 @@ export function createContext(fixture: ContextFixture = {}): ExecutorContext {
 		'WebAssembly.validate refuses the kernel on this host',
 	)
 	return { memory, module, strict, architecture, limit }
+}
+
+/**
+ * Creates a vision context over the first `TINY_PROJECTORS` projector at a limit of 8 tokens: a
+ * memory one page past the layout's `weights`, filled from a seed, with `buildGELUTable` written at
+ * the layout's `table`, compiling the kernel unless told not to.
+ */
+export function createVisionContext(fixture: ContextFixture = {}): VisionContext {
+	const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+	const strict = fixture.strict ?? true
+	const shared = fixture.shared ?? false
+	const limit = fixture.limit ?? 8
+	const layout = computeVisionLayout(projector, limit)
+	const pages = Math.ceil(layout.weights / MEMORY_PAGE) + 1
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared })
+	fillMemory(memory, fixture.seed ?? 7)
+	new Float32Array(memory.buffer).set(buildGELUTable(), layout.table)
+	if (fixture.compiled === false) return { memory, strict, projector, limit }
+	const module = requireValue(
+		compileKernel(strict, shared),
+		'WebAssembly.validate refuses the kernel on this host',
+	)
+	return { memory, module, strict, projector, limit }
+}
+
+/**
+ * Builds the 32-bit patterns a GELU exactness sweep reads: every half-precision value widened, then
+ * each plus 1, `0xfff`, `0x1000`, `0x1001`, and `0x1fff` units in the last place to cross its rounding
+ * ties, then `±GELU_LIMIT` and their neighbors, `±0`, single-precision subnormals, quiet and
+ * signaling NaNs of both signs with payloads, `±Infinity`, and the half-precision overflow edges.
+ * The count is not a multiple of 4, so a vector pass also runs its scalar tail.
+ */
+export function buildGELUProbes(): Uint32Array<ArrayBuffer> {
+	const halves = new Uint32Array(
+		Float32Array.from({ length: 0x1_0000 }, (_, bits) => widenHalf(bits)).buffer,
+	)
+	const shifted = [0, 1, 0xfff, 0x1000, 0x1001, 0x1fff].flatMap((offset) =>
+		Array.from(halves, (bits) => (bits + offset) >>> 0),
+	)
+	const edges = [
+		0x4120_0000, 0xc120_0000, 0x411f_ffff, 0xc11f_ffff, 0x4120_0001, 0xc120_0001, 0x0000_0000,
+		0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007f_ffff, 0x807f_ffff, 0x0080_0000, 0x3880_0000,
+		0x387f_ffff, 0xb87f_ffff, 0x7fc0_0000, 0xffc0_0000, 0x7f80_0001, 0xff80_0001, 0x7fff_ffff,
+		0xffff_ffff, 0x7fc0_1234, 0x7f80_0000, 0xff80_0000, 0x477f_e000, 0xc77f_e000, 0x477f_f000,
+		0x7f7f_ffff, 0xff7f_ffff, 0x3f80_0000,
+	]
+	return Uint32Array.from([...shifted, ...edges])
 }
 
 /** Copies `length` elements of a memory from an element offset. */
@@ -5754,7 +5803,7 @@ export function createSelectionForward(inner: KernelForward): {
 			verify: async (command: RoundCommand): Promise<RoundResult> => {
 				calls.handler('verify', command.past, command.count, command.selection)
 				const round = await inner.verify(command)
-				if (command.selection === undefined) return round
+				if (command.selection === undefined || round.selections !== undefined) return round
 				return {
 					states: round.states,
 					logits: round.logits.map(() => new Float32Array(0)),
@@ -5782,6 +5831,11 @@ export function createSelectionForward(inner: KernelForward): {
 					if (span.selection === undefined) {
 						selections.push(undefined)
 						return [row]
+					}
+					const chosen = raw.selections?.[idx]
+					if (chosen !== undefined) {
+						selections.push(chosen)
+						return [new Float32Array(0)]
 					}
 					const k = Math.min(span.selection, row.length)
 					const ids = computeTopK(row, k)
@@ -6558,9 +6612,9 @@ export async function buildPairReadings(
 /**
  * Creates the options a backbone constructs over, from a base file's bytes, as a consumer that skips
  * `createBackbone` derives them: the base's weights written into an unshared memory sized for the
- * limit where `computeWeightLayout` places them, that layout, a serial executor started on that
- * context in the strict mode, the digest and the tokenizer of the base, and whether it lacks its own
- * output projection.
+ * limit where `computeRoundLayout` ends the round regions past them, the weight layout, a serial
+ * executor started on that context in the strict mode, the digest and the tokenizer of the base,
+ * and whether it lacks its own output projection.
  *
  * @param base - The base file's bytes
  * @param limit - The most tokens one forward reads
@@ -6573,7 +6627,7 @@ export async function createBackboneOptions(
 	const header = readGGUFHeader(base)
 	const architecture = readArchitecture(header.metadata)
 	const weights = computeWeightLayout(architecture, limit, header.tensors)
-	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const pages = Math.ceil(computeRoundLayout(architecture, weights.length).length / MEMORY_PAGE)
 	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
 	writeWeights(memory, base, header, weights)
 	const context: ExecutorContext = { memory, strict: true, architecture, limit }

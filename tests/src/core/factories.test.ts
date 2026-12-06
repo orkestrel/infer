@@ -8,6 +8,7 @@ import type {
 import type { HeadFixture, RecordingForward } from '../../setup.js'
 import {
 	Adapter,
+	Backbone,
 	buildGGUF,
 	buildHeadGGUF,
 	ChatTemplate,
@@ -23,6 +24,12 @@ import {
 	createGraphicsForward,
 	createHead,
 	createKernelForward,
+	computeBindingKey,
+	createPeer,
+	createPeerHandler,
+	createSpeculator,
+	Peer,
+	Speculator,
 	createInferJudge,
 	createInferProvider,
 	createSampler,
@@ -46,6 +53,8 @@ import {
 	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
+	createForwardWorker,
+	ForwardWorker,
 } from '@src/core'
 import {
 	captureError,
@@ -606,6 +615,44 @@ describe('createBackbone', () => {
 	})
 })
 
+describe('createBackbone memory sharing and streamed load', () => {
+	it('refuses an unshared memory over a threaded executor with the ARGUMENT code', async () => {
+		const executor = createThreadExecutor(createInertHost(2).host)
+		await expect(
+			createBackbone(new MemorySource(BASE), { executor, strict: true, shared: false }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('lays the weights in a shared memory where shared is true, and in the executor sharing by default', async () => {
+		const readings = await Promise.all(
+			[true, undefined].map(async (shared) => {
+				const recording = createRecordingExecutor(createSerialExecutor())
+				const backbone = await createBackbone(new MemorySource(BASE), {
+					executor: recording.executor,
+					strict: true,
+					...(shared === undefined ? {} : { shared }),
+				})
+				onTestFinished(() => backbone.destroy())
+				const context = requireValue(recording.starts.calls[0])[0]
+				return context.memory.buffer instanceof SharedArrayBuffer
+			}),
+		)
+		expect(readings).toStrictEqual([true, false])
+	})
+
+	it('creates a forward worker that offers destroy alone', async () => {
+		const { port1, port2 } = new MessageChannel()
+		onTestFinished(() => port2.close())
+		const worker = createForwardWorker({ port: port1 })
+		expect(worker).toBeInstanceOf(ForwardWorker)
+		expect(Object.getOwnPropertyNames(ForwardWorker.prototype).toSorted()).toStrictEqual([
+			'constructor',
+			'destroy',
+		])
+		await worker.destroy()
+	})
+})
+
 describe('createKernelForward', () => {
 	it('creates the CPU half over a started executor, predicting the reference forward within 1e-5, and leaves the executor to its owner', async () => {
 		const options = await createBackboneOptions(BASE, 12)
@@ -829,6 +876,120 @@ describe('createSampler', () => {
 			'ARGUMENT',
 			{ topP: 0 },
 		])
+	})
+})
+
+describe('createPeerHandler', () => {
+	it('creates a handler that answers a probe frame with a host reading frame', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const handler = createPeerHandler({ backbone })
+		const peer = createPeer({ handler, binding: await computeBindingKey(backbone) })
+		onTestFinished(() => peer.destroy())
+		const { reading } = await peer.probe()
+		expect(reading.threads).toBeGreaterThanOrEqual(1)
+		expect(reading.base).toBe(backbone.digest)
+	})
+
+	it('refuses a slots count that is no positive integer with ARGUMENT', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		for (const slots of [0, -1, 1.5, Number.NaN]) {
+			const refusal = captureError(() => createPeerHandler({ backbone, slots }))
+			expect(isInferError(refusal) && [refusal.code, refusal.context]).toStrictEqual([
+				'ARGUMENT',
+				{ slots },
+			])
+		}
+	})
+
+	it('accepts the one-slot and the default-slot handlers', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(typeof createPeerHandler({ backbone, slots: 1 })).toBe('function')
+		expect(typeof createPeerHandler({ backbone })).toBe('function')
+	})
+})
+
+describe('createPeer', () => {
+	it('creates a peer that carries a probe through its handler', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const peer = createPeer({
+			handler: createPeerHandler({ backbone }),
+			binding: await computeBindingKey(backbone),
+			timeout: 5000,
+		})
+		onTestFinished(() => peer.destroy())
+		expect(peer).toBeInstanceOf(Peer)
+		expect((await peer.probe()).link.latency).toBeGreaterThan(0)
+	})
+
+	it('refuses a binding key that is not 8 bytes with ARGUMENT', () => {
+		const refusal = captureError(() =>
+			createPeer({ handler: async () => new Uint8Array(16), binding: new Uint8Array(7) }),
+		)
+		expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+	})
+
+	it('refuses a timeout the timeout package rejects with ARGUMENT', () => {
+		for (const timeout of [-1, 1.5, Number.NaN, MAX_TIMEOUT_MS + 1]) {
+			const refusal = captureError(() =>
+				createPeer({
+					handler: async () => new Uint8Array(16),
+					binding: new Uint8Array(8),
+					timeout,
+				}),
+			)
+			expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+		}
+	})
+})
+
+describe('createSpeculator', () => {
+	it('creates a speculator over a drafter and a verifier', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		const speculator = createSpeculator({ drafter: backbone, verifier: backbone, count: 3 })
+		onTestFinished(() => speculator.destroy())
+		expect(speculator).toBeInstanceOf(Speculator)
+	})
+
+	it('refuses a count that is no positive integer with ARGUMENT', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		for (const count of [0, -2, 1.5]) {
+			const refusal = captureError(() =>
+				createSpeculator({ drafter: backbone, verifier: backbone, count }),
+			)
+			expect(isInferError(refusal) && [refusal.code, refusal.context]).toStrictEqual([
+				'ARGUMENT',
+				{ count },
+			])
+		}
+	})
+
+	it('refuses a margin that is negative or not finite with ARGUMENT', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		for (const margin of [-0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const refusal = captureError(() =>
+				createSpeculator({ drafter: backbone, verifier: backbone, margin }),
+			)
+			expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+		}
 	})
 })
 

@@ -10,7 +10,17 @@ import type {
 	BackboneOptions,
 	DeviceReading,
 	PassDispatch,
+	SkinnyPass,
 	WeightFormat,
+	BatchPage,
+	BackboneInterface,
+	CacheSnapshot,
+	DeltaState,
+	DraftRound,
+	DraftVerdict,
+	HostChoiceInput,
+	HostReading,
+	ImageEmbedding,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -389,6 +399,13 @@ import {
 	computeGELU,
 	buildGELUTable,
 	computeTableGELU,
+	biasRows,
+	buildActivateArguments,
+	buildBiasArguments,
+	buildCenterArguments,
+	buildCopyArguments,
+	copyRows,
+	splitFloat64,
 	computePatchAngles,
 	computePatchOrder,
 	computePatchPositions,
@@ -496,9 +513,13 @@ import {
 	computePassSubmissions,
 	computeRowPasses,
 	PASS_PROGRAMS,
+	PASS_GEMM_MIN,
+	PASS_SKINNY_RANK,
+	PASS_SKINNY_SPAN,
 	planPasses,
 	readAdapter,
 	resolvePassProgram,
+	resolveSkinnyPass,
 	fusePasses,
 	checkTrainPlan,
 	computeDither,
@@ -559,6 +580,43 @@ import {
 	STACKED_TARGETS,
 	buildPassValues,
 	PASS_SHAPES,
+	writeCacheRow,
+	readCacheRow,
+	WASM_SIMD,
+	WASM_TYPES,
+	emitFastBlockGemv,
+	emitFastBlockMultiply,
+	adapterToOptions,
+	applyBatchPageRows,
+	collectBuffers,
+	computeCachedSpans,
+	extractBatchPageRows,
+	extractCachedDigests,
+	extractPieceBytes,
+	sectionToOptions,
+	chooseHost,
+	computeBindingKey,
+	computeDeltaSnapshotBytes,
+	computeDraftCount,
+	computeRoundSeed,
+	computeTokenConfidence,
+	decodeCacheSnapshot,
+	decodeDeltaSnapshot,
+	decodeDraftRound,
+	decodeDraftVerdict,
+	decodeHostReading,
+	decodeImageEmbedding,
+	encodeCacheSnapshot,
+	encodeDeltaSnapshot,
+	encodeDraftRound,
+	encodeDraftVerdict,
+	encodeHostReading,
+	encodeImageEmbedding,
+	computePrefixStamp,
+	computeResidual,
+	coupleProposal,
+	readHostSimd,
+	HOST_SIMDS,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -604,6 +662,7 @@ import {
 	buildShardNames,
 	buildShards,
 	buildCompressedBase,
+	buildSectionEntry,
 	buildCompressedWeights,
 	buildQuantBlock,
 	buildQuantData,
@@ -646,6 +705,8 @@ import {
 	HEAD_RECORD_FIXTURE,
 	createContext,
 	createMemory,
+	createVisionContext,
+	buildGELUProbes,
 	readRegion,
 	SMOLLM_ARCHITECTURE,
 	TEST_ARCHITECTURE,
@@ -8667,9 +8728,19 @@ describe('computeVisionLayout', () => {
 			up: 3456,
 			merged: 4224,
 			output: 4736,
-			quantized: 19_328,
-			weights: 19_328,
+			table: 4832,
+			quantized: 281_472,
+			weights: 281_472,
 		})
+	})
+
+	it('places the 65,536-entry GELU table between the output rows and the quantized region', () => {
+		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
+		const layout = computeVisionLayout(projector, 8)
+		expect(layout.table % MEMORY_ALIGNMENT).toBe(0)
+		expect(layout.table).toBeGreaterThanOrEqual(layout.output + 8 * projector.projection)
+		expect(layout.quantized).toBeGreaterThanOrEqual(4 * (layout.table + 0x1_0000))
+		expect(layout.quantized).toBe(layout.weights)
 	})
 })
 
@@ -9049,6 +9120,10 @@ describe('emitAttendTile', () => {
 				'add',
 				'experts',
 				'scatterExperts',
+				'activate',
+				'bias',
+				'center',
+				'copy',
 			],
 			[
 				'multiply',
@@ -9079,6 +9154,10 @@ describe('emitAttendTile', () => {
 				'add',
 				'experts',
 				'scatterExperts',
+				'activate',
+				'bias',
+				'center',
+				'copy',
 				'exponentiate',
 			],
 		])
@@ -9178,6 +9257,20 @@ describe('writeLayerNormRows', () => {
 			[-1.5, -0.5, 0.5, 1.5].map((value) => Math.fround(Math.fround(value * scale) * 2)),
 		)
 	})
+
+	it('writes the same bits across rows through a caller scratch, a short scratch, and none', () => {
+		const wide = new Float32Array(8)
+		const short = new Float32Array(3)
+		const bits = [undefined, wide, short].map((scratch) => {
+			const view = Float32Array.from({ length: 64 }, (_, at) => Math.sin(at * 0.9) * 3)
+			writeLayerNormRows(view, 0, 8, 16, 40, 3, 8, 1e-5, scratch)
+			return [...new Uint32Array(view.buffer)]
+		})
+		expect(bits[1]).toStrictEqual(bits[0])
+		expect(bits[2]).toStrictEqual(bits[0])
+		expect(Array.from(wide).some((value) => value !== 0)).toBe(true)
+		expect(Array.from(short)).toStrictEqual([0, 0, 0])
+	})
 })
 
 describe('computeGELU', () => {
@@ -9266,6 +9359,339 @@ describe('computeTableGELU', () => {
 			),
 		).toStrictEqual([])
 		expect(computeTableGELU(table, 1, 0x3f80_0000)).toBe(0.84130859375)
+	})
+})
+
+describe('emitGELU', () => {
+	it.each([true, false])(
+		'runs the activate export to computeTableGELU bit for bit over every half value, its rounding ties, the limits, zeros, subnormals, NaNs, and infinities, in two shares, strict %s',
+		(strict) => {
+			const probes = buildGELUProbes()
+			const table = buildGELUTable()
+			const pages = Math.ceil((4 * (0x1_0000 + probes.length)) / 65_536)
+			const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+			new Float32Array(memory.buffer).set(table, 0)
+			new Uint32Array(memory.buffer).set(probes, 0x1_0000)
+			const instance = new WebAssembly.Instance(
+				new WebAssembly.Module(buildKernel(strict, false)),
+				{ env: { memory, exp: Math.exp } },
+			)
+			const activate = readExport(instance, 'activate')
+			activate(4 * 0x1_0000, 0, 0, 1001)
+			activate(4 * 0x1_0000, 0, 1001, probes.length)
+			const inputs = new Float32Array(probes.buffer)
+			const expected = Float32Array.from(inputs, (value, index) =>
+				computeTableGELU(table, value, probes[index] ?? 0),
+			)
+			const actual = new Float32Array(memory.buffer, 4 * 0x1_0000, probes.length)
+			expect(probes.length % 4).toBe(3)
+			expect(matchesBits(actual, expected)).toBe(true)
+			expect(matchesBits(actual, inputs)).toBe(false)
+		},
+	)
+})
+
+describe('emitBias and biasRows', () => {
+	it('adds the bias row to each row in single precision', () => {
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const view = new Float32Array(memory.buffer)
+		view.set([1, 2, 3, 4, 5, 6], 0)
+		view.set([0.5, -1, 2 ** -30], 8)
+		biasRows(memory, 0, 32, 3, 1, 2)
+		expect(Array.from(view.subarray(0, 6))).toStrictEqual([1, 2, 3, 4.5, 4, 6])
+	})
+
+	it.each([true, false])(
+		'runs the bias export to biasRows bit for bit over widths 1, 4, 7, and 19, strict %s',
+		(strict) => {
+			const module = new WebAssembly.Module(buildKernel(strict, false))
+			for (const width of [1, 4, 7, 19]) {
+				const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+				const twin = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+				const values = Float32Array.from({ length: 4096 }, (_, at) => Math.sin(at * 0.37) * 3)
+				new Float32Array(memory.buffer).set(values)
+				new Float32Array(twin.buffer).set(values)
+				const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+				readExport(instance, 'bias')(64, 8192, width, 1, 5)
+				biasRows(twin, 64, 8192, width, 1, 5)
+				const written = new Float32Array(memory.buffer)
+				expect(matchesBits(written, new Float32Array(twin.buffer))).toBe(true)
+				expect(matchesBits(written.subarray(0, 4096), values)).toBe(false)
+			}
+		},
+	)
+})
+
+describe('emitLayerNorm', () => {
+	it.each([true, false])(
+		'runs the center export to writeLayerNormRows bit for bit over widths 1, 3, 4, 16, and 37, apart and in place, strict %s',
+		(strict) => {
+			const module = new WebAssembly.Module(buildKernel(strict, false))
+			const [epsLo, epsHi] = splitFloat64(1e-6)
+			for (const width of [1, 3, 4, 16, 37]) {
+				for (const target of [1024, 256]) {
+					const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+					const twin = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+					const values = Float32Array.from(
+						{ length: 4096 },
+						(_, at) => Math.sin(at * 0.61) * 2 + Math.cos(at * 0.11),
+					)
+					new Float32Array(memory.buffer).set(values)
+					new Float32Array(twin.buffer).set(values)
+					const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+					readExport(instance, 'center')(0, 256, 1024, 4 * target, width, epsLo, epsHi, 0, 5)
+					writeLayerNormRows(new Float32Array(twin.buffer), 0, 64, 256, target, 5, width, 1e-6)
+					const written = new Float32Array(memory.buffer)
+					expect(matchesBits(written, new Float32Array(twin.buffer))).toBe(true)
+					expect(matchesBits(written.subarray(0, 4096), values)).toBe(false)
+				}
+			}
+		},
+	)
+})
+
+describe('emitCopy and copyRows', () => {
+	it('copies each row of words unchanged, NaN payloads and -0 among them', () => {
+		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const words = new Uint32Array(memory.buffer)
+		words.set([0x7f80_0001, 0x8000_0000, 7, 8], 0)
+		copyRows(memory, 64, 0, 8, 16, 8, 0, 2)
+		expect(Array.from(words.subarray(16, 22))).toStrictEqual([0x7f80_0001, 0x8000_0000, 0, 0, 7, 8])
+	})
+
+	it.each([true, false])(
+		'runs the copy export to copyRows bit for bit over rows of 1, 4, 5, and 9 words, strict %s',
+		(strict) => {
+			const module = new WebAssembly.Module(buildKernel(strict, false))
+			for (const width of [1, 4, 5, 9]) {
+				const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+				const twin = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+				const values = Uint32Array.from({ length: 4096 }, (_, at) =>
+					at % 3 === 0
+						? 0x7f80_0001 + at
+						: at % 3 === 1
+							? 0x8000_0000
+							: Math.imul(at, 0x9e37_79b1) >>> 0,
+				)
+				new Uint32Array(memory.buffer).set(values)
+				new Uint32Array(twin.buffer).set(values)
+				const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+				const args: readonly [number, number, number, number, number] = [
+					4 * 2048,
+					4 * 16,
+					4 * width,
+					4 * (width + 3),
+					4 * (width + 1),
+				]
+				readExport(instance, 'copy')(...args, 0, 6)
+				copyRows(twin, ...args, 0, 6)
+				const written = new Uint32Array(memory.buffer)
+				expect(written).toStrictEqual(new Uint32Array(twin.buffer))
+				expect(written[2048]).toBe(values[16])
+				expect(written.subarray(0, 4096)).not.toStrictEqual(values)
+			}
+		},
+	)
+})
+
+describe('buildActivateArguments', () => {
+	it('returns the slice and table byte addresses, and refuses a decoder context, a slice or a table outside memory, and invalid bounds, with ARGUMENT', () => {
+		const context = createVisionContext({ compiled: false })
+		const { table } = computeVisionLayout(context.projector, context.limit)
+		const bytes = context.memory.buffer.byteLength
+		expect(buildActivateArguments(context, { target: 16, length: 32 })).toStrictEqual([
+			64,
+			4 * table,
+		])
+		const small = { ...context, memory: new WebAssembly.Memory({ initial: 1, maximum: 1 }) }
+		const refusals = [
+			captureError(() =>
+				buildActivateArguments(createContext({ compiled: false }), { target: 0, length: 4 }),
+			),
+			captureError(() => buildActivateArguments(context, { target: bytes / 4 - 3, length: 4 })),
+			captureError(() => buildActivateArguments(context, { target: 0, length: 0 })),
+			captureError(() => buildActivateArguments(context, { target: -1, length: 4 })),
+			captureError(() => buildActivateArguments(context, { target: 0.5, length: 4 })),
+			captureError(() => buildActivateArguments(small, { target: 0, length: 4 })),
+		]
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual(
+			Array.from({ length: 6 }, () => 'ARGUMENT'),
+		)
+	})
+
+	it('refuses a slice that overlaps the GELU table with ARGUMENT, and admits slices that end at its start or begin at its end', () => {
+		const context = createVisionContext({ compiled: false })
+		const { table } = computeVisionLayout(context.projector, context.limit)
+		const before = buildActivateArguments(context, { target: table - 16, length: 16 })
+		const after = buildActivateArguments(context, { target: table + 0x1_0000, length: 16 })
+		expect([before, after]).toStrictEqual([
+			[4 * (table - 16), 4 * table],
+			[4 * (table + 0x1_0000), 4 * table],
+		])
+		const refusals = [
+			{ target: table - 16, length: 17 },
+			{ target: table, length: 16 },
+			{ target: table + 0x1_0000 - 1, length: 1 },
+			{ target: table - 16, length: 0x1_0000 + 32 },
+		].map((entry) => captureError(() => buildActivateArguments(context, entry)))
+		expect(refusals).toMatchObject(Array.from({ length: 4 }, () => ({ code: 'ARGUMENT' })))
+		expect(refusals.every((fault) => fault instanceof InferError)).toBe(true)
+	})
+})
+
+describe('buildBiasArguments', () => {
+	it('returns the target and bias byte addresses and the width, and refuses a command outside memory or with invalid bounds, with ARGUMENT', () => {
+		const context = createContext({ compiled: false })
+		const bytes = context.memory.buffer.byteLength
+		const command = { bias: 256, target: 16, width: 8, count: 3 }
+		expect(buildBiasArguments(context, command)).toStrictEqual([64, 256, 8])
+		const refusals = [
+			{ ...command, bias: 258 },
+			{ ...command, bias: -4 },
+			{ ...command, bias: bytes - 4 },
+			{ ...command, target: 1.5 },
+			{ ...command, target: bytes / 4 - 16 },
+			{ ...command, width: 0 },
+			{ ...command, count: 0 },
+		].map((entry) => captureError(() => buildBiasArguments(context, entry)))
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual(
+			Array.from({ length: 7 }, () => 'ARGUMENT'),
+		)
+	})
+
+	it('refuses a bias row that overlaps the target rows with ARGUMENT, and admits bias rows that end at their start or begin at their end', () => {
+		const context = createContext({ compiled: false })
+		// The target rows span bytes 64 to 160, and the bias row spans 32 bytes.
+		const command = { bias: 256, target: 16, width: 8, count: 3 }
+		const below = buildBiasArguments(context, { ...command, bias: 32 })
+		const above = buildBiasArguments(context, { ...command, bias: 160 })
+		expect([below, above]).toStrictEqual([
+			[64, 32, 8],
+			[64, 160, 8],
+		])
+		const refusals = [
+			{ ...command, bias: 36 },
+			{ ...command, bias: 64 },
+			{ ...command, bias: 100 },
+			{ ...command, bias: 156 },
+		].map((entry) => captureError(() => buildBiasArguments(context, entry)))
+		expect(refusals).toMatchObject(Array.from({ length: 4 }, () => ({ code: 'ARGUMENT' })))
+		expect(refusals.every((fault) => fault instanceof InferError)).toBe(true)
+	})
+})
+
+describe('buildCenterArguments', () => {
+	it('returns the byte addresses, the width, and the epsilon words, admits rows in place or apart, and refuses a partial overlap, invalid bounds, and a command outside memory, with ARGUMENT', () => {
+		const context = createContext({ compiled: false })
+		const bytes = context.memory.buffer.byteLength
+		const command = {
+			gain: 0,
+			bias: 256,
+			source: 512,
+			target: 1024,
+			rows: 3,
+			width: 16,
+			epsilon: 1e-6,
+		}
+		expect(buildCenterArguments(context, command)).toStrictEqual([
+			0,
+			256,
+			2048,
+			4096,
+			16,
+			...splitFloat64(1e-6),
+		])
+		expect(buildCenterArguments(context, { ...command, target: 512 })[3]).toBe(2048)
+		expect(buildCenterArguments(context, { ...command, target: 560 })[3]).toBe(2240)
+		expect(buildCenterArguments(context, { ...command, target: 464 })[3]).toBe(1856)
+		const refusals = [
+			{ ...command, target: 520 },
+			{ ...command, target: 500 },
+			{ ...command, gain: 2 },
+			{ ...command, bias: 6 },
+			{ ...command, epsilon: -1 },
+			{ ...command, epsilon: Number.NaN },
+			{ ...command, rows: 0 },
+			{ ...command, width: 0 },
+			{ ...command, source: bytes / 4 - 16 },
+			{ ...command, gain: bytes - 32 },
+		].map((entry) => captureError(() => buildCenterArguments(context, entry)))
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual(
+			Array.from({ length: 10 }, () => 'ARGUMENT'),
+		)
+	})
+
+	it('refuses a gain or bias row that overlaps the target rows with ARGUMENT, and admits rows that end at their start or begin at their end', () => {
+		const context = createContext({ compiled: false })
+		// The target rows span bytes 4096 to 4288, and each gain or bias row spans 64 bytes.
+		const command = {
+			gain: 0,
+			bias: 256,
+			source: 512,
+			target: 1024,
+			rows: 3,
+			width: 16,
+			epsilon: 1e-6,
+		}
+		const below = buildCenterArguments(context, { ...command, gain: 4032, bias: 4032 })
+		const above = buildCenterArguments(context, { ...command, gain: 4288, bias: 4288 })
+		expect([below.slice(0, 4), above.slice(0, 4)]).toStrictEqual([
+			[4032, 4032, 2048, 4096],
+			[4288, 4288, 2048, 4096],
+		])
+		const refusals = [
+			{ ...command, gain: 4036 },
+			{ ...command, gain: 4096 },
+			{ ...command, gain: 4284 },
+			{ ...command, bias: 4036 },
+			{ ...command, bias: 4096 },
+			{ ...command, bias: 4284 },
+		].map((entry) => captureError(() => buildCenterArguments(context, entry)))
+		expect(refusals).toMatchObject(Array.from({ length: 6 }, () => ({ code: 'ARGUMENT' })))
+		expect(refusals.every((fault) => fault instanceof InferError)).toBe(true)
+	})
+})
+
+describe('buildCopyArguments', () => {
+	it('returns byte addresses and steps, admits a target at or before an overlapping source, and refuses an upward overlap, overlapping rows, invalid bounds, and a command outside memory, with ARGUMENT', () => {
+		const context = createContext({ compiled: false })
+		const bytes = context.memory.buffer.byteLength
+		const command = { source: 0, target: 64, width: 16, count: 2, stride: 16, pitch: 32 }
+		expect(buildCopyArguments(context, command)).toStrictEqual([256, 0, 64, 128, 64])
+		expect(
+			buildCopyArguments(context, {
+				source: 64,
+				target: 48,
+				width: 16,
+				count: 2,
+				stride: 16,
+				pitch: 16,
+			}),
+		).toStrictEqual([192, 256, 64, 64, 64])
+		expect(
+			buildCopyArguments(context, {
+				source: 0,
+				target: 100,
+				width: 16,
+				count: 1,
+				stride: 0,
+				pitch: 0,
+			}),
+		).toStrictEqual([400, 0, 64, 0, 0])
+		const refusals = [
+			{ source: 0, target: 8, width: 16, count: 1, stride: 16, pitch: 16 },
+			{ source: 10, target: 0, width: 10, count: 3, stride: 10, pitch: 30 },
+			{ ...command, stride: 8 },
+			{ ...command, pitch: 8 },
+			{ ...command, width: 0 },
+			{ ...command, count: 0 },
+			{ ...command, source: -1 },
+			{ ...command, source: bytes / 4 - 16 },
+			{ ...command, target: bytes / 4 - 16 },
+		].map((entry) => captureError(() => buildCopyArguments(context, entry)))
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual(
+			Array.from({ length: 9 }, () => 'ARGUMENT'),
+		)
 	})
 })
 
@@ -9390,6 +9816,271 @@ describe('compressSHA256', () => {
 		expect(words).not.toStrictEqual(SHA256_START.words)
 		expect(compressSHA256(SHA256_START.words, padded, 3, 1)).toStrictEqual(words)
 		expect(compressSHA256(SHA256_START.words, padded.subarray(3), 0, 1)).toStrictEqual(words)
+	})
+
+	it('gives the block-by-block chained words for 0, 1, 2, and 16 blocks through one reused schedule', () => {
+		const bytes = Uint8Array.from(drawIntegers(seededRandom(19), 16 * 64 + 6, 0, 255))
+		const counts = [0, 1, 2, 16]
+		const direct = counts.map((blocks) => compressSHA256(SHA256_START.words, bytes, 0, blocks))
+		const chained = counts.map((blocks) =>
+			Array.from({ length: blocks }, (_, block) => block).reduce<readonly number[]>(
+				(words, block) => compressSHA256(words, bytes, block * 64, 1),
+				SHA256_START.words,
+			),
+		)
+		expect(direct).toStrictEqual(chained)
+		expect(updateSHA256(SHA256_START, bytes).words).toStrictEqual(direct[3])
+	})
+
+	it('gives the FIPS 180-4 digests of the one-block and two-block examples from their padded blocks', () => {
+		const abc = new Uint8Array(64)
+		abc.set([97, 98, 99, 0x80])
+		abc[63] = 24
+		const two = new Uint8Array(128)
+		two.set(UTF8_ENCODER.encode('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'))
+		two[56] = 0x80
+		two[126] = 0x01
+		two[127] = 0xc0
+		const digests = [
+			compressSHA256(SHA256_START.words, abc, 0, 1),
+			compressSHA256(SHA256_START.words, two, 0, 2),
+		].map((words) => words.map((word) => word.toString(16).padStart(8, '0')).join(''))
+		expect(digests).toStrictEqual([
+			'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+			'248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1',
+		])
+	})
+})
+
+const CACHE_NORMALS = [1, -2.5, 0.1, 3.140625, 65504, 65520, 1e6, -1e6, 6e-5, 1e-6, 1e-40]
+
+const CACHE_SPECIALS = [2 ** -24, 2 ** -25, 0, -0, Number.NaN, Infinity, -Infinity]
+
+describe('writeCacheRow', () => {
+	it('narrows every F16 row value to the bits narrowHalf gives its single-precision bits, overflow and specials included', () => {
+		const values = Float32Array.from([...CACHE_NORMALS, ...CACHE_SPECIALS])
+		const page: BatchPage = {
+			id: 0,
+			format: 'F16',
+			block: 1,
+			buffer: new ArrayBuffer(4 * values.length),
+			stride: 2 * values.length,
+		}
+		writeCacheRow(page, 0, false, 0, values, 0, values.length)
+		const halves = Array.from(new Uint16Array(page.buffer, 0, values.length))
+		expect(LITTLE_ENDIAN).toBe(true)
+		expect(halves).toStrictEqual(Array.from(values, (value) => narrowHalf(readFloatBits(value))))
+		expect(halves.slice(4, 8)).toStrictEqual([0x7bff, 0x7c00, 0x7c00, 0xfc00])
+		expect(halves.slice(11)).toStrictEqual([1, 0, 0, 0x8000, 0x7e00, 0x7c00, 0xfc00])
+	})
+
+	it('reads a source subarray at its own byte offset and writes 0 past a short source', () => {
+		const page: BatchPage = {
+			id: 0,
+			format: 'F16',
+			block: 2,
+			buffer: new ArrayBuffer(32),
+			stride: 8,
+		}
+		new Uint8Array(page.buffer).fill(0xff)
+		writeCacheRow(page, 0, true, 1, Float32Array.of(9, 9, 1.5, -3).subarray(2), 0, 4)
+		writeCacheRow(page, 0, false, 0, Float32Array.of(1, 2), 1, 4)
+		writeCacheRow(page, 0, false, 1, Float32Array.of(1, 2), 5, 4)
+		expect(Array.from(new Uint16Array(page.buffer))).toStrictEqual([
+			0x4000, 0, 0, 0, 0, 0, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0x3e00, 0xc200, 0, 0,
+		])
+	})
+
+	it('writes and reads back an odd-based F16 row through the DataView fallback with the same bits', () => {
+		const values = Float32Array.from([...CACHE_NORMALS, ...CACHE_SPECIALS])
+		const stride = 2 * values.length + 1
+		const page: BatchPage = {
+			id: 0,
+			format: 'F16',
+			block: 2,
+			buffer: new ArrayBuffer(4 * stride),
+			stride,
+		}
+		writeCacheRow(page, 0, false, 1, values, 0, values.length)
+		const view = new DataView(page.buffer)
+		const halves = Array.from(values, (value) => narrowHalf(readFloatBits(value)))
+		const widened = Float32Array.from(halves, (half) => widenHalf(half))
+		const target = new Float32Array(values.length)
+		readCacheRow(page, 0, false, 1, target, 0, values.length)
+		expect(
+			Array.from({ length: values.length }, (_, at) => view.getUint16(stride + 2 * at, true)),
+		).toStrictEqual(halves)
+		expect(new Uint32Array(target.buffer)).toStrictEqual(new Uint32Array(widened.buffer))
+	})
+
+	it('writes 512 rows of 512 F16 halves in under 30 ms', () => {
+		const span = 512
+		const page: BatchPage = {
+			id: 0,
+			format: 'F16',
+			block: 512,
+			buffer: new ArrayBuffer(4 * 512 * span),
+			stride: 2 * span,
+		}
+		const source = Float32Array.from({ length: 512 * span }, (_, at) => Math.sin(at) * 100)
+		for (let row = 0; row < 512; row += 1) {
+			writeCacheRow(page, 0, false, row, source, row * span, span)
+		}
+		const started = performance.now()
+		for (let row = 0; row < 512; row += 1) {
+			writeCacheRow(page, 0, true, row, source, row * span, span)
+		}
+		const elapsed = performance.now() - started
+		const last = new Uint16Array(page.buffer, (512 + 511) * 2 * span, span)
+		expect(elapsed).toBeLessThan(30)
+		expect(Array.from(last)).toStrictEqual(
+			Array.from(source.subarray(511 * span), (value) => narrowHalf(readFloatBits(value))),
+		)
+	})
+})
+
+describe('readCacheRow', () => {
+	it('widens all 65,536 halves of an even-based F16 row to the bits widenHalf gives', () => {
+		const page: BatchPage = {
+			id: 0,
+			format: 'F16',
+			block: 1,
+			buffer: new ArrayBuffer(4 * 65_536),
+			stride: 2 * 65_536,
+		}
+		const halves = new Uint16Array(page.buffer, 0, 65_536)
+		halves.set(Array.from(halves.keys()))
+		const target = new Float32Array(65_536)
+		readCacheRow(page, 0, false, 0, target, 0, 65_536)
+		const widened = Float32Array.from(halves, (half) => widenHalf(half))
+		expect(new Uint32Array(target.buffer)).toStrictEqual(new Uint32Array(widened.buffer))
+	})
+})
+
+describe('buildKernel', () => {
+	it('takes strict and shared alone, builds two valid modules, and emits relaxed SIMD in the fast module alone', () => {
+		const strict = buildKernel(true, false)
+		const fast = buildKernel(false, false)
+		const relaxed = [WASM_SIMD.madd, 0x112, WASM_SIMD.i32RelaxedDotAdd]
+		const counts = relaxed.map((code) => countSequence([...strict], emitSimd(code)))
+		expect(buildKernel.length).toBe(2)
+		expect([WebAssembly.validate(strict), WebAssembly.validate(fast)]).toStrictEqual([true, true])
+		expect(relaxed.map((code) => emitSimd(code))).toStrictEqual([
+			[0xfd, 0x85, 0x02],
+			[0xfd, 0x92, 0x02],
+			[0xfd, 0x93, 0x02],
+		])
+		expect(counts).toStrictEqual([0, 0, 0])
+		expect(countSequence([...fast], emitSimd(WASM_SIMD.i32RelaxedDotAdd))).toBeGreaterThan(0)
+	})
+})
+
+describe('emitFastBlockMultiply', () => {
+	it('declares 24 i32, 2 f32, and 28 v128 locals in every format, with relaxedDot and without', () => {
+		const declarations = (['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const).flatMap((format) =>
+			[false, true].map((relaxedDot) => {
+				const body = emitFastBlockMultiply(format, relaxedDot)
+				const prefix = body.findIndex((byte) => byte < 0x80) + 1
+				return body.slice(prefix, prefix + 7)
+			}),
+		)
+		expect(declarations).toStrictEqual(
+			Array.from({ length: 8 }, () => [3, 24, 0x7f, 2, 0x7d, 28, 0x7b]),
+		)
+	})
+
+	it('emits the relaxed dot in each unsigned-code format with relaxedDot alone', () => {
+		const relaxed = emitSimd(WASM_SIMD.i32RelaxedDotAdd)
+		const found = (['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const).map((format) =>
+			[false, true].map((relaxedDot) => emitFastBlockMultiply(format, relaxedDot)),
+		)
+		const flags = found.map((pair) => pair.map((body) => countSequence([...body], relaxed) > 0))
+		expect(flags).toStrictEqual([
+			[false, false],
+			[false, true],
+			[false, true],
+			[false, true],
+		])
+	})
+
+	it.each([
+		{ format: 'Q8_0', relaxedDot: false, columns: 320, halves: [0] },
+		{ format: 'Q8_0', relaxedDot: true, columns: 320, halves: [0] },
+		{ format: 'Q5_0', relaxedDot: false, columns: 320, halves: [0] },
+		{ format: 'Q5_0', relaxedDot: true, columns: 320, halves: [0] },
+		{ format: 'Q4_K', relaxedDot: false, columns: 512, halves: [0, 2] },
+		{ format: 'Q4_K', relaxedDot: true, columns: 512, halves: [0, 2] },
+		{ format: 'Q6_K', relaxedDot: false, columns: 512, halves: [208] },
+		{ format: 'Q6_K', relaxedDot: true, columns: 512, halves: [208] },
+	] as const)(
+		'matches the count=1 kernel bit for bit at counts 2, 4, 5, and 8 on $format with relaxedDot $relaxedDot, over rows 1 to 7 and a partial last panel',
+		({ format, relaxedDot, columns, halves }) => {
+			const geometry = GGUF_BLOCKS[format]
+			const blocks = columns / geometry.elements
+			const span = computeActivationBytes(format, columns)
+			const { i32, function: form } = WASM_TYPES
+			const signature = encodeVector(Array.from({ length: 9 }, () => [i32]))
+			const bytes = new Uint8Array([
+				...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+				...encodeSection(1, encodeVector([[form, ...signature, ...encodeVector([])]])),
+				...encodeSection(
+					2,
+					encodeVector([[...encodeName('env'), ...encodeName('memory'), 0x02, 0x00, 0x01]]),
+				),
+				...encodeSection(3, encodeVector([[0], [0]])),
+				...encodeSection(7, encodeVector([[...encodeName('multiply'), 0x00, 0x01]])),
+				...encodeSection(
+					10,
+					encodeVector([
+						emitFastBlockGemv(format, relaxedDot),
+						emitFastBlockMultiply(format, relaxedDot, 0),
+					]),
+				),
+			])
+			const memory = new WebAssembly.Memory({ initial: 1 })
+			const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory } })
+			const multiply = readExport(instance, 'multiply')
+			const view = new DataView(memory.buffer)
+			const floats = new Float32Array(memory.buffer)
+			new Uint8Array(memory.buffer).set(
+				Array.from({ length: 32_768 }, (_, at) => Math.imul(at + 1, 0x9e37_79b1) >>> 24),
+			)
+			// Every weight block carries finite half-precision scales, and every activation block a
+			// small positive single-precision scale.
+			for (const block of Array.from({ length: 8 * blocks }, (_, index) => index)) {
+				for (const offset of halves) {
+					view.setUint16(block * geometry.bytes + offset, 0x2000 + ((37 * block) % 0x1000), true)
+				}
+			}
+			for (const index of Array.from({ length: 8 * blocks }, (_, at) => at)) {
+				const [token, block] = [Math.floor(index / blocks), index % blocks]
+				const scale = 16_384 + token * span + columns + 4 * block
+				view.setFloat32(scale, (1 + (index % 13)) / 256, true)
+			}
+			const results = [2, 4, 5, 8].flatMap((count) => {
+				floats.fill(Number.NaN, 8192, 8192 + 72)
+				multiply(0, 16_384, 32_768, 0, columns, count, 9, 1, 8)
+				return Array.from({ length: count }, (_, token) => {
+					floats.fill(Number.NaN, 10_240, 10_248)
+					multiply(0, 16_384 + token * span, 40_960, 0, columns, 1, 9, 1, 8)
+					const single = floats.slice(10_241, 10_248)
+					const batch = floats.slice(8192 + 9 * token + 1, 8192 + 9 * token + 8)
+					return [matchesBits(single, batch), single.every(Number.isFinite)]
+				})
+			})
+			expect(results).toStrictEqual(Array.from({ length: 19 }, () => [true, true]))
+		},
+	)
+})
+
+describe('yieldFrame', () => {
+	it('yields 17 turns through yieldTurn in under 50 ms when the host exposes no scheduler', async () => {
+		expect('scheduler' in globalThis).toBe(false)
+		const started = performance.now()
+		for (let turn = 0; turn < 17; turn += 1) {
+			await yieldFrame()
+		}
+		expect(performance.now() - started).toBeLessThan(50)
 	})
 })
 
@@ -9605,12 +10296,14 @@ describe('computeRoundLayout', () => {
 		const round = computeRoundLayout(TINY_HYBRID_ARCHITECTURE, 1000)
 		expect(round).toStrictEqual({
 			states: 1024,
-			logits: 1024 + 4 * 96,
-			projections: 1024 + 4 * 96 + 4 * 800,
+			// 9 state rows of 32 elements, then 9 logits rows of 264 aligned up to 2,384 elements.
+			logits: 1024 + 4 * 288,
+			projections: 1024 + 4 * 288 + 4 * 2384,
 			rows: ROUND_ROWS,
-			// 2,952 elements end the projection rows, and the region ends at the next 16-element boundary.
-			length: 4 * 2960,
+			// 8,328 elements end the projection rows, and the region ends at the next 16-element boundary.
+			length: 4 * 8336,
 		})
+		expect(round.rows).toBe(9)
 		expect(computeRoundLayout(TINY_ARCHITECTURE, 1024).projections).toBe(
 			computeRoundLayout(TINY_ARCHITECTURE, 1024).length,
 		)
@@ -9623,6 +10316,11 @@ describe('checkRound', () => {
 		const round = computeRoundLayout(TINY_HYBRID_ARCHITECTURE, 1024)
 		const image = await buildSequenceImage(1, 1, 32, 1)
 		expect(() => checkRound([1, 2, 3], 3, memory, round)).not.toThrow()
+		expect(() => checkRound([1, 2, 3, 4, 5], 5, memory, round)).not.toThrow()
+		expect(() => checkRound([1, 2, 3, 4, 5, 6, 7, 8, 9], ROUND_ROWS, memory, round)).not.toThrow()
+		expect(
+			captureError(() => checkRound([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10, memory, round)),
+		).toMatchObject({ code: 'ARGUMENT', context: { count: ROUND_ROWS + 1 } })
 		for (const count of [0, ROUND_ROWS + 1, 1.5, Number.NaN]) {
 			expect(captureError(() => checkRound([1, 2, 3, 4], count, memory, round))).toMatchObject({
 				code: 'ARGUMENT',
@@ -11725,7 +12423,60 @@ describe('readExpertLedger', () => {
 	})
 })
 
+const TILE_STATE = { buffer: 0, offset: 0, size: 65_536 }
+
+const TILE_WEIGHTS = { buffer: 1, offset: 0, size: 65_536 }
+
+const GATE_WORDS: readonly number[] = [0, 0, 4096, 0, 2, 32, 256, 0, 0, 256, 1, 512, 64, 2, 0]
+
+const UP_WORDS: readonly number[] = [0, 0, 4096, 0, 2, 32, 256, 0, 0, 256, 1, 544, 64, 2, 0]
+
+const TILE_PASSES: readonly PassDispatch[] = [
+	{
+		program: 'expertBucket',
+		bindings: [TILE_STATE, TILE_WEIGHTS],
+		groups: [1, 1, 1],
+		parameters: [0, 4, 2, 2, 32, 2],
+	},
+	{
+		program: 'expert',
+		format: 'Q4_K',
+		bindings: [TILE_STATE, TILE_WEIGHTS],
+		groups: [1, 2, 1],
+		parameters: [...GATE_WORDS, 3],
+	},
+	{
+		program: 'expert',
+		format: 'Q4_K',
+		bindings: [TILE_STATE, TILE_WEIGHTS],
+		groups: [1, 2, 1],
+		parameters: [...UP_WORDS, 3],
+	},
+	{ program: 'gate', bindings: [TILE_STATE], groups: [1, 1, 1], parameters: [512, 0, 32, 2] },
+	{
+		program: 'expertGate',
+		format: 'Q4_K',
+		bindings: [TILE_STATE, TILE_WEIGHTS, TILE_WEIGHTS, TILE_WEIGHTS],
+		groups: [1, 2, 1],
+		parameters: [...Array.from({ length: 18 }, () => 0), 2],
+	},
+]
+
+const FUSABLE_PASSES: readonly PassDispatch[] = TILE_PASSES.map((pass) =>
+	pass.program === 'expert' ? { ...pass, parameters: [...pass.parameters.slice(0, 15), 0] } : pass,
+)
+
 describe('resolvePassProgram', () => {
+	it('resolves expertBucket to main and the tile32 selector words to tile32 for expert and expertGate', () => {
+		expect(TILE_PASSES.map((pass) => resolvePassProgram(pass))).toStrictEqual([
+			{ program: 'expertBucket', entry: 'main' },
+			{ program: 'expert', entry: 'tile32', format: 'Q4_K' },
+			{ program: 'expert', entry: 'tile32', format: 'Q4_K' },
+			{ program: 'gate', entry: 'main' },
+			{ program: 'expertGate', entry: 'tile32', format: 'Q4_K' },
+		])
+	})
+
 	it.for(['F32', 'BF16', 'Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const)(
 		'resolves the %s expert selection, main for the forward and gradient for the transpose',
 		(format) => {
@@ -11943,6 +12694,109 @@ describe('resolvePassProgram', () => {
 				}),
 			).toStrictEqual({ program: 'attend', entry: 'slotFast' })
 		}
+	})
+})
+
+const SKINNY_LIMIT = 65_535
+
+const SKINNY_SHAPES: ReadonlyArray<
+	readonly [
+		label: string,
+		program: 'multiply' | 'transpose',
+		format: WeightFormat,
+		rows: number,
+		columns: number,
+		count: number,
+		mode: number,
+		skinny: SkinnyPass['program'] | undefined,
+	]
+> = [
+	['profiled multiply 8 x 1024', 'multiply', 'F32', 8, 1024, 64, 0, 'skinnyMultiply'],
+	['profiled multiply 8 x 3584', 'multiply', 'F32', 8, 3584, 64, 0, 'skinnyMultiply'],
+	['profiled multiply 8 x 2048', 'multiply', 'F32', 8, 2048, 64, 0, 'skinnyMultiply'],
+	['profiled multiply 3584 x 8', 'multiply', 'F32', 3584, 8, 64, 0, undefined],
+	['profiled multiply 6144 x 8', 'multiply', 'F32', 6144, 8, 64, 0, undefined],
+	['profiled multiply 1024 x 8', 'multiply', 'F32', 1024, 8, 64, 0, undefined],
+	['profiled multiply 2048 x 8', 'multiply', 'F32', 2048, 8, 64, 0, undefined],
+	['profiled multiply 4096 x 8', 'multiply', 'F32', 4096, 8, 64, 0, undefined],
+	['profiled multiply 16 x 8', 'multiply', 'F32', 16, 8, 64, 0, undefined],
+	['profiled multiply 512 x 8', 'multiply', 'F32', 512, 8, 64, 0, undefined],
+	['profiled transpose 3584 x 8', 'transpose', 'F32', 3584, 8, 64, 0, 'skinnyTranspose'],
+	['profiled transpose 6144 x 8', 'transpose', 'F32', 6144, 8, 64, 0, 'skinnyTranspose'],
+	['profiled transpose 1024 x 8', 'transpose', 'F32', 1024, 8, 64, 0, 'skinnyTranspose'],
+	['profiled transpose 8 x 1024', 'transpose', 'F32', 8, 1024, 64, 0, undefined],
+	['profiled transpose 2048 x 8', 'transpose', 'F32', 2048, 8, 64, 0, 'skinnyTranspose'],
+	['profiled transpose 4096 x 8', 'transpose', 'F32', 4096, 8, 64, 0, 'skinnyTranspose'],
+	['profiled transpose 8 x 3584', 'transpose', 'F32', 8, 3584, 64, 0, undefined],
+	['profiled transpose 8 x 2048', 'transpose', 'F32', 8, 2048, 64, 0, undefined],
+	['profiled transpose 512 x 8', 'transpose', 'F32', 512, 8, 64, 0, 'skinnyTranspose'],
+	['profiled transpose 16 x 8', 'transpose', 'F32', 16, 8, 64, 0, undefined],
+	['multiply at the low bounds', 'multiply', 'F32', 1, 256, 4, 0, 'skinnyMultiply'],
+	['multiply at the high bounds', 'multiply', 'F32', 16, 1024, 65_535, 0, 'skinnyMultiply'],
+	['transpose at the low bounds', 'transpose', 'F32', 256, 1, 4, 0, 'skinnyTranspose'],
+	['transpose at the high bounds', 'transpose', 'F32', 1024, 16, 65_535, 0, 'skinnyTranspose'],
+	['multiply over Q8_0 weights', 'multiply', 'Q8_0', 8, 1024, 64, 0, undefined],
+	['transpose over BF16 weights', 'transpose', 'BF16', 1024, 8, 64, 0, undefined],
+	['multiply in a nonzero mode', 'multiply', 'F32', 8, 1024, 64, 1, undefined],
+	['multiply under the count floor', 'multiply', 'F32', 8, 1024, 3, 0, undefined],
+	['transpose under the count floor', 'transpose', 'F32', 1024, 8, 3, 0, undefined],
+	['multiply past the count limit', 'multiply', 'F32', 8, 1024, 65_536, 0, undefined],
+	['transpose past the count limit', 'transpose', 'F32', 1024, 8, 65_536, 0, undefined],
+	['multiply past the rank', 'multiply', 'F32', 17, 1024, 64, 0, undefined],
+	['transpose past the rank', 'transpose', 'F32', 1024, 17, 64, 0, undefined],
+	['multiply with no rows', 'multiply', 'F32', 0, 1024, 64, 0, undefined],
+	['transpose with no columns', 'transpose', 'F32', 1024, 0, 64, 0, undefined],
+	['multiply under the span', 'multiply', 'F32', 8, 255, 64, 0, undefined],
+	['transpose under the span', 'transpose', 'F32', 255, 8, 64, 0, undefined],
+]
+
+const SKINNY_CASES: ReadonlyArray<{
+	readonly label: string
+	readonly dispatch: PassDispatch
+	readonly expected: SkinnyPass | undefined
+}> = SKINNY_SHAPES.map(([label, program, format, rows, columns, count, mode, skinny]) => ({
+	label,
+	dispatch: {
+		program,
+		format,
+		bindings: [TILE_STATE, TILE_WEIGHTS],
+		groups: [1, 1, 1],
+		parameters:
+			program === 'multiply'
+				? [0, 0, rows, columns, 0, 65_536, rows, count, mode]
+				: [0, 0, rows, columns, 0, rows, 65_536, columns, count, 0],
+	},
+	expected: skinny === undefined ? undefined : { program: skinny, groups: [count, 1, 1] },
+}))
+
+describe('resolveSkinnyPass', () => {
+	it('routes 3 of the 10 profiled multiply shapes and 6 of the 10 profiled transpose shapes', () => {
+		const profiled = SKINNY_SHAPES.filter(([label]) => label.startsWith('profiled'))
+		expect(profiled).toHaveLength(20)
+		expect(profiled.filter((shape) => shape[7] === 'skinnyMultiply')).toHaveLength(3)
+		expect(profiled.filter((shape) => shape[7] === 'skinnyTranspose')).toHaveLength(6)
+	})
+
+	it('pins the bound rows to PASS_GEMM_MIN, PASS_SKINNY_RANK, and PASS_SKINNY_SPAN', () => {
+		expect([PASS_GEMM_MIN, PASS_SKINNY_RANK, PASS_SKINNY_SPAN]).toStrictEqual([4, 16, 256])
+	})
+
+	it.for(SKINNY_CASES)('resolves the $label outside strict mode', ({ dispatch, expected }) => {
+		expect(resolveSkinnyPass(dispatch, SKINNY_LIMIT, false)).toStrictEqual(expected)
+	})
+
+	it.for(SKINNY_CASES)('keeps the $label on its own program in strict mode', ({ dispatch }) => {
+		expect(resolveSkinnyPass(dispatch, SKINNY_LIMIT, true)).toBeUndefined()
+	})
+
+	it('keeps every other program on its own program', () => {
+		const dispatch: PassDispatch = {
+			program: 'add',
+			bindings: [TILE_STATE],
+			groups: [1, 1, 1],
+			parameters: [0, 64, 64],
+		}
+		expect(resolveSkinnyPass(dispatch, SKINNY_LIMIT, false)).toBeUndefined()
 	})
 })
 
@@ -15124,11 +15978,88 @@ describe('DOM-free WebGPU helpers and constants', () => {
 	})
 })
 
+describe('forward seam helpers', () => {
+	it('projects an adapter and a section patch onto plain options holding fresh copies', () => {
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'ffn_gate')],
+		})
+		const patch = new Section({
+			digest: 'b'.repeat(64),
+			family: 'granitemoe',
+			entries: [buildSectionEntry(TINY_ARCHITECTURE, 'output_norm')],
+		})
+		const adapterOptions = adapterToOptions(adapter)
+		const patchOptions = sectionToOptions(patch)
+		expect(new Adapter(adapterOptions).pairs).toStrictEqual(adapter.pairs)
+		expect(adapterOptions.pairs[0]?.down).not.toBe(adapter.pairs[0]?.down)
+		expect(new Section(patchOptions).entries).toStrictEqual(patch.entries)
+		expect(patchOptions.entries[0]?.values).not.toBe(patch.entries[0]?.values)
+	})
+
+	it('collects each unshared buffer of a value once', () => {
+		const shared = new Float32Array(4)
+		const values = new Float32Array(new SharedArrayBuffer(16))
+		const value = { logits: [shared, shared.subarray(1)], pages: [new Uint8Array(2)], values }
+		const buffers = collectBuffers(value)
+		expect(buffers).toHaveLength(2)
+		expect(buffers).toContain(shared.buffer)
+		expect(buffers).not.toContain(values.buffer)
+	})
+
+	it('packs the rows a batch appended and writes them back to other pages bit for bit', () => {
+		const pages = [0, 1].map((id) => ({
+			id,
+			format: 'F32' as const,
+			block: 2,
+			stride: 4,
+			buffer: Uint8Array.from({ length: 32 }, (_, index) => id * 32 + index).buffer,
+		}))
+		const targets = pages.map((page) => ({ ...page, buffer: new ArrayBuffer(32) }))
+		const rows = extractBatchPageRows(pages, 2, 1, 2)
+		applyBatchPageRows(targets, 2, 1, 2, rows)
+		expect(extractBatchPageRows(targets, 2, 1, 2)).toStrictEqual(rows)
+		expect(rows.byteLength).toBe(2 * 2 * 2 * 4)
+	})
+
+	it('reads cached spans, digests, and piece bytes from untrusted records', () => {
+		const digest = 'c'.repeat(64)
+		expect(computeCachedSpans(6, 6, 4)).toStrictEqual([
+			[1, 2, 4],
+			[2, 0, 4],
+		])
+		expect(computeCachedSpans(0, 0, 4)).toStrictEqual([])
+		expect(
+			extractCachedDigests({ key: 'a', size: 4, piece: 4, digests: [digest] }, 4, 4),
+		).toStrictEqual([digest])
+		expect(extractCachedDigests({ key: 'a', size: 4, piece: 2, digests: [digest] }, 4, 4)).toBe(
+			undefined,
+		)
+		expect(extractPieceBytes({ key: 'a', index: 0, bytes: Uint8Array.of(1, 2) }, 2)).toStrictEqual(
+			Uint8Array.of(1, 2),
+		)
+		expect(extractPieceBytes({ key: 'a', index: 0, bytes: Uint8Array.of(1, 2) }, 3)).toBe(undefined)
+		expect(extractPieceBytes(undefined, 2)).toBe(undefined)
+	})
+})
+
 describe('fusePasses', () => {
 	const state = { buffer: 0, offset: 0, size: 65_536 }
 	const gain = { buffer: 1, offset: 0, size: 1024 }
 	const weights = { buffer: 1, offset: 0, size: 8192 }
 	const scales = { buffer: 1, offset: 4096, size: 1024 }
+
+	it.for([true, false])(
+		'keeps expertBucket and the tile32 expert and expertGate passes unfused and unchanged with strict %s',
+		(strict) => {
+			expect(fusePasses(TILE_PASSES, { limits: PASS_LIMITS, strict })).toStrictEqual(TILE_PASSES)
+			expect(
+				fusePasses(FUSABLE_PASSES, { limits: PASS_LIMITS, strict }).map((pass) => pass.program),
+			).toStrictEqual(['expertBucket', 'expertGate', 'expertGate'])
+		},
+	)
 
 	it('fuses factor + add + normalize into addNorm when strict is true or false, and skips mismatched factor writes', () => {
 		const raw: PassDispatch[] = [
@@ -15729,5 +16660,846 @@ describe('fusePasses', () => {
 				expect(resolvePassProgram(kept)).toStrictEqual({ program: pass.program, entry: 'slots' })
 			}
 		}
+	})
+})
+
+describe('encodeDeltaSnapshot and decodeDeltaSnapshot', () => {
+	it('restores an F32 snapshot bit for bit', () => {
+		const state: DeltaState = {
+			past: 3,
+			windows: [Float32Array.of(1.5, -0, 1e-40, -3.25)],
+			matrices: [Float32Array.of(65_504, 1e30)],
+		}
+		const snapshot = encodeDeltaSnapshot(state, 'F32')
+		const target: DeltaState = {
+			past: 0,
+			windows: [new Float32Array(4)],
+			matrices: [new Float32Array(2)],
+		}
+		decodeDeltaSnapshot(snapshot, target)
+		const first = requireValue(target.windows[0])
+		const second = requireValue(target.matrices[0])
+		expect(snapshot.format).toBe('F32')
+		expect(matchesBits(first, requireValue(state.windows[0]))).toBe(true)
+		expect(matchesBits(second, requireValue(state.matrices[0]))).toBe(true)
+		expect(computeDeltaSnapshotBytes(snapshot)).toBe(24)
+	})
+
+	it('narrows to F16 by default and widens binary16 values exactly', () => {
+		const state: DeltaState = {
+			past: 1,
+			windows: [Float32Array.of(1, -2, 0.5)],
+			matrices: [Float32Array.of(0.25)],
+		}
+		const snapshot = encodeDeltaSnapshot(state)
+		const target: DeltaState = {
+			past: 0,
+			windows: [new Float32Array(3)],
+			matrices: [new Float32Array(1)],
+		}
+		decodeDeltaSnapshot(snapshot, target)
+		expect(snapshot.format).toBe('F16')
+		expect(computeDeltaSnapshotBytes(snapshot)).toBe(8)
+		expect(Array.from(requireValue(target.windows[0]))).toStrictEqual([1, -2, 0.5])
+		expect(Array.from(requireValue(target.matrices[0]))).toStrictEqual([0.25])
+	})
+
+	it('quantizes Q8_0 across a partial block and several blocks within one block step', () => {
+		const short = Float32Array.of(0.5, -1, 0.25, 2, -0.75)
+		const long = Float32Array.from({ length: 70 }, (_value, index) => Math.sin(index) * 3)
+		const snapshot = encodeDeltaSnapshot({ past: 2, windows: [short], matrices: [long] }, 'Q8_0')
+		expect(snapshot.format).toBe('Q8_0')
+		expect(snapshot.windows.map((entry) => entry.byteLength)).toStrictEqual([7])
+		expect(snapshot.matrices.map((entry) => entry.byteLength)).toStrictEqual([76])
+		expect(computeDeltaSnapshotBytes(snapshot)).toBe(83)
+		const target: DeltaState = {
+			past: 0,
+			windows: [new Float32Array(5)],
+			matrices: [new Float32Array(70)],
+		}
+		decodeDeltaSnapshot(snapshot, target)
+		const first = requireValue(target.windows[0])
+		const second = requireValue(target.matrices[0])
+		const shortGaps = Array.from(short, (value, index) => Math.abs((first[index] ?? 0) - value))
+		const longGaps = Array.from(long, (value, index) => Math.abs((second[index] ?? 0) - value))
+		expect(Math.max(...shortGaps)).toBeLessThanOrEqual(2 / 127)
+		expect(Math.max(...longGaps)).toBeLessThanOrEqual(3 / 127)
+		const wrong: DeltaState = {
+			past: 0,
+			windows: [new Float32Array(6)],
+			matrices: [new Float32Array(70)],
+		}
+		expect(captureError(() => decodeDeltaSnapshot(snapshot, wrong))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('computeBindingKey', () => {
+	it('derives a deterministic 8-byte key that tracks every binding input', async () => {
+		const backbone = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+		})
+		onTestFinished(() => backbone.destroy())
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')],
+		})
+		const other = new Adapter({
+			digest: 'd'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: adapter.pairs,
+		})
+		const entries = [
+			{
+				name: 'blk.0.attn_norm.weight',
+				layer: 0,
+				target: 'attn_norm' as const,
+				rows: 1,
+				columns: 4,
+				values: Float32Array.of(1, 2, 3, 4),
+			},
+		]
+		const patch = new Section({ digest: 'e'.repeat(64), family: 'llama', entries })
+		const swapped = new Section({ digest: 'f'.repeat(64), family: 'llama', entries })
+		const base: BackboneInterface = {
+			...backbone,
+			digest: backbone.digest,
+			architecture: backbone.architecture,
+			strict: true,
+			adapter: undefined,
+			patch: undefined,
+		}
+		const vocabulary = base.architecture.vocabulary + 1
+		const variants: readonly BackboneInterface[] = [
+			base,
+			{ ...base, digest: 'c'.repeat(64) },
+			{ ...base, adapter },
+			{ ...base, adapter: other },
+			{ ...base, adapter: adapter.scaled(0.5) },
+			{ ...base, patch },
+			{ ...base, patch: swapped },
+			{ ...base, strict: false },
+			{ ...base, architecture: { ...base.architecture, vocabulary } },
+		]
+		const keys = await Promise.all(variants.map((variant) => computeBindingKey(variant)))
+		const hexes = keys.map((key) => encodeHex(key))
+		expect(new Set(hexes).size).toBe(variants.length)
+		expect(keys.map((key) => key.byteLength)).toStrictEqual(variants.map(() => 8))
+		expect(keys.every((key) => key.buffer instanceof ArrayBuffer)).toBe(true)
+		expect(encodeHex(await computeBindingKey(base))).toBe(hexes[0])
+		const zero = encodeHex(await computeBindingKey({ ...base, adapter: adapter.scaled(0) }))
+		expect(encodeHex(await computeBindingKey({ ...base, adapter: adapter.scaled(-0) }))).toBe(zero)
+	})
+})
+
+describe('computeRoundSeed', () => {
+	it('mixes the seed, past, and stream into a deterministic unsigned 32-bit seed', () => {
+		const seeds = [0, 1, 2, 3, 4].map((past) => computeRoundSeed(42, past, 0))
+		const streams = [0, 1, 2, 3, 4].map((past) => computeRoundSeed(42, past, 1))
+		expect(seeds.every((value) => Number.isInteger(value))).toBe(true)
+		expect(seeds.every((value) => value >= 0 && value <= 0xffff_ffff)).toBe(true)
+		expect(seeds.every((value, index) => value !== streams[index])).toBe(true)
+		expect(new Set(seeds).size).toBe(5)
+		expect(computeRoundSeed(42, 3, 0)).toBe(seeds[3])
+		expect(computeRoundSeed(43, 3, 0)).not.toBe(seeds[3])
+	})
+
+	it('refuses negative or fractional inputs with the ARGUMENT code', () => {
+		const cases: ReadonlyArray<readonly [number, number, number]> = [
+			[-1, 0, 0],
+			[0, 1.5, 0],
+			[0, 0, Number.NaN],
+		]
+		for (const [seed, past, stream] of cases) {
+			const error = captureError(() => computeRoundSeed(seed, past, stream))
+			expect(error).toBeInstanceOf(InferError)
+			expect(error).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+})
+
+describe('computeDraftCount', () => {
+	const link = { latency: 1, up: 1e9, down: 1e9 }
+	const input = { acceptance: 0.9, draft: 1, verify: 20, slope: 0.05, link, bytes: 256 }
+
+	it('drafts a bounded positive count where acceptance is high and the link and slope are low', () => {
+		const count = computeDraftCount(input)
+		expect(count).toBeGreaterThan(0)
+		expect(count).toBeLessThanOrEqual(ROUND_ROWS - 1)
+	})
+
+	it('returns 0 for a slow link, a slope of 1, or an acceptance of 0', () => {
+		expect(computeDraftCount({ ...input, link: { ...link, latency: 1000 } })).toBe(0)
+		expect(computeDraftCount({ ...input, slope: 1 })).toBe(0)
+		expect(computeDraftCount({ ...input, acceptance: 0 })).toBe(0)
+	})
+
+	it('refuses invalid fields with the ARGUMENT code', () => {
+		for (const bad of [
+			{ ...input, acceptance: 1.5 },
+			{ ...input, verify: 0 },
+			{ ...input, slope: -1 },
+			{ ...input, link: { ...link, up: 0 } },
+			{ ...input, bytes: Number.NaN },
+		]) {
+			expect(captureError(() => computeDraftCount(bad))).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+})
+
+describe('computeTokenConfidence', () => {
+	const candidates = { ids: Uint32Array.of(4, 9, 2), logits: Float32Array.of(3, 1, 0) }
+
+	it('reads a greedy draw as certain at a temperature of 0', () => {
+		expect(computeTokenConfidence(candidates, 0)).toStrictEqual({
+			probability: 1,
+			margin: 2,
+			entropy: 0,
+		})
+	})
+
+	it('computes the softmax probability, the top-two margin, and the entropy', () => {
+		const weights = [1, Math.exp(-2), Math.exp(-3)]
+		const total = weights.reduce((sum, weight) => sum + weight, 0)
+		const expected = weights.reduce((sum, w) => sum - (w / total) * Math.log(w / total), 0)
+		const confidence = computeTokenConfidence(candidates)
+		expect(confidence.probability).toBeCloseTo(1 / total, 12)
+		expect(confidence.margin).toBe(2)
+		expect(confidence.entropy).toBeCloseTo(expected, 12)
+		expect(confidence.entropy).toBeGreaterThan(0)
+		expect(computeTokenConfidence(candidates, 2).probability).toBeLessThan(1 / total)
+	})
+
+	it('reads one candidate with an infinite margin', () => {
+		const single = { ids: Uint32Array.of(5), logits: Float32Array.of(1.5) }
+		expect(computeTokenConfidence(single, 1)).toStrictEqual({
+			probability: 1,
+			margin: Number.POSITIVE_INFINITY,
+			entropy: 0,
+		})
+	})
+
+	it('refuses empty or mismatched candidates and a negative temperature with ARGUMENT', () => {
+		const empty = { ids: new Uint32Array(0), logits: new Float32Array(0) }
+		const mismatched = { ids: Uint32Array.of(1, 2), logits: Float32Array.of(1) }
+		expect(captureError(() => computeTokenConfidence(empty))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => computeTokenConfidence(mismatched))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => computeTokenConfidence(candidates, -1))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('chooseHost', () => {
+	const local: HostReading = {
+		threads: 8,
+		isolated: true,
+		simd: 'relaxed',
+		rates: { decode: 25, slope: 0.1, prefill: 900 },
+	}
+	const remote: HostReading = {
+		threads: 16,
+		isolated: true,
+		simd: 'relaxed',
+		rates: { decode: 10, slope: 0.1, prefill: 5000 },
+	}
+	const link = { latency: 5, up: 1e9, down: 1e9 }
+
+	it('runs everything on the local host without a remote host or link, frozen', () => {
+		const choice = chooseHost({ local, prompt: 64 })
+		expect(choice).toStrictEqual({ decode: 'local', prefill: 'local', count: 0, refusals: [] })
+		expect(Object.isFrozen(choice)).toBe(true)
+		expect(Object.isFrozen(choice.refusals)).toBe(true)
+		expect(chooseHost({ local, remote, prompt: 64 }).decode).toBe('local')
+	})
+
+	it('refuses a different base with binding and a remote host without memory with memory', () => {
+		const bound = chooseHost({
+			local: { ...local, base: 'a'.repeat(64) },
+			remote: { ...remote, base: 'b'.repeat(64) },
+			link,
+			prompt: 64,
+		})
+		expect(bound).toStrictEqual({
+			decode: 'local',
+			prefill: 'local',
+			count: 0,
+			refusals: ['binding'],
+		})
+		const starved = chooseHost({ local, remote: { ...remote, memory: 0 }, link, prompt: 64 })
+		expect(starved).toStrictEqual({
+			decode: 'local',
+			prefill: 'local',
+			count: 0,
+			refusals: ['memory'],
+		})
+	})
+
+	it('refuses a verify slope of 1 or more with slope and a slow link with latency', () => {
+		const steep = chooseHost({
+			local,
+			remote: { ...remote, rates: { decode: 10, slope: 1.5, prefill: 5000 } },
+			link,
+			prompt: 64,
+		})
+		expect(steep.refusals).toStrictEqual(['slope'])
+		expect(steep.count).toBe(0)
+		const slow = chooseHost({ local, remote, link: { ...link, latency: 500 }, prompt: 64 })
+		expect(slow).toStrictEqual({
+			decode: 'local',
+			prefill: 'local',
+			count: 0,
+			refusals: ['latency'],
+		})
+	})
+
+	it('decodes and prefills on the remote host where it is faster', () => {
+		const choice = chooseHost({ local, remote, link, prompt: 64, acceptance: 0.7 })
+		expect(choice.decode).toBe('remote')
+		expect(choice.prefill).toBe('remote')
+		expect(choice.count).toBe(0)
+		expect(chooseHost({ local, remote, link, prompt: 0 }).prefill).toBe('local')
+	})
+
+	it('prefers a remote non-fallback device over a local host without one where rates are absent', () => {
+		const device = {
+			vendor: 'nvidia',
+			architecture: 'turing',
+			tier: 'discrete' as const,
+			fallback: false,
+			subgroups: true,
+			f16: true,
+			limits: {
+				buffer: 2 ** 31,
+				binding: 2 ** 27,
+				bindings: 8,
+				alignment: 256,
+				groups: 65_535,
+				invocations: 256,
+				storage: 16_384,
+			},
+			features: ['shader-f16'],
+			language: [],
+		}
+		const bare: HostReading = { threads: 4, isolated: false, simd: 'none' }
+		const equipped = chooseHost({ local: bare, remote: { ...bare, device }, link, prompt: 8 })
+		expect(equipped).toStrictEqual({
+			decode: 'remote',
+			prefill: 'remote',
+			count: 0,
+			refusals: [],
+		})
+		const emulated: HostReading = { ...bare, device: { ...device, fallback: true } }
+		const declined = chooseHost({ local: bare, remote: emulated, link, prompt: 8 })
+		expect(declined.decode).toBe('local')
+		expect(declined.prefill).toBe('local')
+	})
+
+	it('refuses a non-finite memory with ARGUMENT and a memory of 0 with memory', () => {
+		const inputs: readonly HostChoiceInput[] = [
+			{ local: { ...local, memory: Number.NaN }, remote, link, prompt: 64 },
+			{ local: { ...local, memory: Number.POSITIVE_INFINITY }, prompt: 64 },
+			{ local, remote: { ...remote, memory: Number.NaN }, link, prompt: 64 },
+			{ local, remote: { ...remote, memory: Number.POSITIVE_INFINITY }, link, prompt: 64 },
+			{ local, remote: { ...remote, memory: Number.NEGATIVE_INFINITY }, link, prompt: 64 },
+		]
+		for (const input of inputs) {
+			expect(captureError(() => chooseHost(input))).toMatchObject({ code: 'ARGUMENT' })
+		}
+		const starved = chooseHost({ local, remote: { ...remote, memory: 0 }, link, prompt: 64 })
+		expect(starved.refusals).toStrictEqual(['memory'])
+	})
+
+	it('refuses invalid local and remote rates with ARGUMENT, even where the slope refuses', () => {
+		const inputs: readonly HostChoiceInput[] = [
+			{ local: { ...local, rates: { decode: 0, slope: 0.1, prefill: 900 } }, prompt: 64 },
+			{ local: { ...local, rates: { decode: 25, slope: 0.1, prefill: Number.NaN } }, prompt: 64 },
+			{ local: { ...local, rates: { decode: 25, slope: -0.1, prefill: 900 } }, prompt: 64 },
+			{
+				local,
+				remote: { ...remote, rates: { decode: Number.NaN, slope: 0.1, prefill: 5000 } },
+				link,
+				prompt: 64,
+			},
+			{
+				local,
+				remote: { ...remote, rates: { decode: 10, slope: 1.5, prefill: Number.NaN } },
+				link,
+				prompt: 64,
+			},
+			{
+				local,
+				remote: { ...remote, rates: { decode: 10, slope: Number.NaN, prefill: 5000 } },
+				link,
+				prompt: 64,
+			},
+			{
+				local: { ...local, base: 'a'.repeat(64) },
+				remote: { ...remote, base: 'b'.repeat(64), rates: { decode: -1, slope: 0, prefill: 1 } },
+				link,
+				prompt: 64,
+			},
+		]
+		for (const input of inputs) {
+			expect(captureError(() => chooseHost(input))).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+
+	it('refuses a negative or NaN link latency and an invalid bandwidth with ARGUMENT', () => {
+		const links = [
+			{ ...link, latency: -1 },
+			{ ...link, latency: Number.NaN },
+			{ ...link, up: 0 },
+			{ ...link, down: Number.NaN },
+			{ ...link, down: Number.POSITIVE_INFINITY },
+		]
+		for (const bad of links) {
+			const error = captureError(() => chooseHost({ local, remote, link: bad, prompt: 64 }))
+			expect(error).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+})
+
+describe('readHostSimd', () => {
+	it('returns a HOST_SIMDS member and the same cached value on every call', () => {
+		const first = readHostSimd()
+		expect(HOST_SIMDS).toContain(first)
+		expect(readHostSimd()).toBe(first)
+		expect(readHostSimd()).toBe(first)
+	})
+})
+
+describe('computePrefixStamp', () => {
+	it('computes a deterministic fresh 8-byte stamp from a number array or a Uint32Array', () => {
+		const stamp = computePrefixStamp([1, 2, 3])
+		expect(stamp).toBeInstanceOf(Uint8Array)
+		expect(stamp.buffer).toBeInstanceOf(ArrayBuffer)
+		expect(stamp.byteLength).toBe(8)
+		expect(computePrefixStamp([1, 2, 3])).toStrictEqual(stamp)
+		expect(computePrefixStamp(Uint32Array.of(1, 2, 3))).toStrictEqual(stamp)
+		expect(computePrefixStamp([1, 2, 3])).not.toBe(stamp)
+	})
+
+	it('stamps empty, [0], [0, 0], [1, 2], and [2, 1] apart', () => {
+		const prefixes = [[], [0], [0, 0], [1, 2], [2, 1]]
+		const stamps = prefixes.map((prefix) => encodeHex(computePrefixStamp(prefix)))
+		expect(new Set(stamps).size).toBe(prefixes.length)
+	})
+})
+
+describe('draft round prefix stamps and wire validation', () => {
+	const binding = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8)
+	const base: DraftRound = {
+		binding,
+		tokens: Uint32Array.of(5, 6, 7),
+		past: 3,
+		proposals: [],
+		greedy: true,
+		sampler: {},
+	}
+
+	it('computes the stamp of a prefix-less round with tokens and sets the stamp flag', () => {
+		const frame = encodeDraftRound(base, false)
+		expect(frame[6]).toBe(0x5)
+		expect(decodeDraftRound(frame).stamp).toStrictEqual(computePrefixStamp(base.tokens))
+	})
+
+	it('omits the stamp of a prefix-less round without tokens or an explicit stamp', () => {
+		const frame = encodeDraftRound({ ...base, tokens: new Uint32Array(0) }, false)
+		expect(frame[6]).toBe(0x1)
+		const decoded = decodeDraftRound(frame)
+		expect(decoded).toStrictEqual({ ...base, tokens: new Uint32Array(0) })
+		expect('stamp' in decoded).toBe(false)
+	})
+
+	it('preserves an explicit stamp without a prefix and ignores it with one', () => {
+		const stamp = Uint8Array.of(9, 8, 7, 6, 5, 4, 3, 2)
+		const sent = decodeDraftRound(encodeDraftRound({ ...base, stamp }, false))
+		expect(sent.stamp).toStrictEqual(stamp)
+		const full = encodeDraftRound({ ...base, stamp }, true)
+		expect(full[6]).toBe(0x3)
+		expect(decodeDraftRound(full)).toStrictEqual(base)
+	})
+
+	it('refuses a stamp that is not 8 bytes with ARGUMENT', () => {
+		for (const stamp of [new Uint8Array(0), new Uint8Array(7), new Uint8Array(9)]) {
+			expect(captureError(() => encodeDraftRound({ ...base, stamp }, false))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+	})
+
+	it('refuses both the prefix and stamp flags and a truncated stamp with FORMAT', () => {
+		const prefixed = encodeDraftRound(base, true)
+		const both = Uint8Array.from(prefixed, (byte, index) => (index === 6 ? byte | 0x4 : byte))
+		const stamped = encodeDraftRound(base, false)
+		for (const frame of [both, stamped.subarray(0, 26)]) {
+			const error = captureError(() => decodeDraftRound(frame))
+			expect(error).toBeInstanceOf(InferError)
+			expect(error).toMatchObject({ code: 'FORMAT' })
+		}
+	})
+
+	it('refuses a sampled proposal with no entries or an invalid distribution with FORMAT', () => {
+		const lists = [
+			new Float64Array(0),
+			Float64Array.of(Number.NaN),
+			Float64Array.of(-0.5, 1),
+			Float64Array.of(1.5),
+			Float64Array.of(0, 0),
+		]
+		for (const probabilities of lists) {
+			const ids = Uint32Array.from(probabilities, (_value, index) => index)
+			const round: DraftRound = {
+				...base,
+				proposals: [{ token: 0, distribution: { ids, probabilities } }],
+				greedy: false,
+			}
+			const error = captureError(() => decodeDraftRound(encodeDraftRound(round, false)))
+			expect(error).toBeInstanceOf(InferError)
+			expect(error).toMatchObject({ code: 'FORMAT' })
+		}
+	})
+
+	it('refuses an invalid elapsed and a missing verdict that keeps proposals with FORMAT', () => {
+		const verdicts: readonly DraftVerdict[] = [
+			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: Number.NaN },
+			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: -1 },
+			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: Number.POSITIVE_INFINITY },
+			{ past: 1, accepted: 2, token: 2, status: 'missing', elapsed: 1 },
+		]
+		for (const verdict of verdicts) {
+			const error = captureError(() => decodeDraftVerdict(encodeDraftVerdict(verdict, binding)))
+			expect(error).toBeInstanceOf(InferError)
+			expect(error).toMatchObject({ code: 'FORMAT' })
+		}
+	})
+})
+
+describe('decodeHostReading validation', () => {
+	const limits = {
+		buffer: 2 ** 31,
+		binding: 2 ** 27,
+		bindings: 8,
+		alignment: 256,
+		groups: 65_535,
+		invocations: 256,
+		storage: 16_384,
+	}
+	const device: DeviceReading = {
+		vendor: 'nvidia',
+		architecture: 'turing',
+		tier: 'discrete',
+		fallback: false,
+		subgroups: true,
+		f16: true,
+		limits,
+		features: [],
+		language: [],
+	}
+	const bare: HostReading = { threads: 4, isolated: false, simd: 'none' }
+	const rates = { decode: 25, slope: 0.1, prefill: 900 }
+
+	it('refuses a NaN or negative memory and invalid rates with FORMAT', () => {
+		const readings: readonly HostReading[] = [
+			{ ...bare, memory: Number.NaN },
+			{ ...bare, memory: -1 },
+			{ ...bare, rates: { ...rates, decode: 0 } },
+			{ ...bare, rates: { ...rates, decode: -1 } },
+			{ ...bare, rates: { ...rates, decode: Number.NaN } },
+			{ ...bare, rates: { ...rates, prefill: 0 } },
+			{ ...bare, rates: { ...rates, prefill: Number.NaN } },
+			{ ...bare, rates: { ...rates, slope: -0.1 } },
+			{ ...bare, rates: { ...rates, slope: Number.NaN } },
+		]
+		for (const reading of readings) {
+			const error = captureError(() => decodeHostReading(encodeHostReading(reading)))
+			expect(error).toBeInstanceOf(InferError)
+			expect(error).toMatchObject({ code: 'FORMAT' })
+		}
+		expect(decodeHostReading(encodeHostReading({ ...bare, memory: 0, rates }))).toStrictEqual({
+			...bare,
+			memory: 0,
+			rates,
+		})
+	})
+
+	it('refuses a negative or NaN device limit with FORMAT', () => {
+		for (const key of Object.keys(limits)) {
+			for (const value of [-1, Number.NaN]) {
+				const reading: HostReading = {
+					...bare,
+					device: { ...device, limits: { ...limits, [key]: value } },
+				}
+				const error = captureError(() => decodeHostReading(encodeHostReading(reading)))
+				expect(error).toBeInstanceOf(InferError)
+				expect(error).toMatchObject({ code: 'FORMAT' })
+			}
+		}
+	})
+})
+
+describe('maximal coupling probability validation', () => {
+	const valid = { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.5, 0.5) }
+
+	it('refuses a NaN or negative probability in either distribution with ARGUMENT', () => {
+		const invalid = [
+			{ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(Number.NaN, 0.5) },
+			{ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(-0.5, 1.5) },
+		]
+		for (const bad of invalid) {
+			expect(captureError(() => computeResidual(bad, valid))).toMatchObject({ code: 'ARGUMENT' })
+			expect(captureError(() => computeResidual(valid, bad))).toMatchObject({ code: 'ARGUMENT' })
+			expect(
+				captureError(() => coupleProposal(bad, { token: 0, distribution: valid }, () => 0.1)),
+			).toMatchObject({ code: 'ARGUMENT' })
+			expect(
+				captureError(() => coupleProposal(valid, { token: 0, distribution: bad }, () => 0.1)),
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+})
+
+describe('peer frame codecs', () => {
+	const binding = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8)
+	const digest = 'ab'.repeat(32)
+
+	it('round-trips a greedy round without its prefix tokens or distributions', () => {
+		const sure = { ids: Uint32Array.of(11), probabilities: Float64Array.of(1) }
+		const empty = { ids: new Uint32Array(0), probabilities: new Float64Array(0) }
+		const round: DraftRound = {
+			binding,
+			tokens: Uint32Array.of(5, 6, 7),
+			past: 3,
+			proposals: [{ token: 11, distribution: sure }],
+			greedy: true,
+			sampler: {},
+		}
+		expect(decodeDraftRound(encodeDraftRound(round, false))).toStrictEqual({
+			...round,
+			tokens: new Uint32Array(0),
+			proposals: [{ token: 11, distribution: empty }],
+			stamp: computePrefixStamp(round.tokens),
+		})
+	})
+
+	it('round-trips a sampled round with its prefix, sampler, bias, and exact probabilities', () => {
+		const probabilities = Float64Array.of(0.1 + 0.2, 0.7 - 1e-17, 1 / 3)
+		const sure = { ids: Uint32Array.of(3), probabilities: Float64Array.of(1) }
+		const round: DraftRound = {
+			binding,
+			tokens: Uint32Array.of(1, 2, 3, 4),
+			past: 4,
+			proposals: [
+				{ token: 9, distribution: { ids: Uint32Array.of(9, 3, 12), probabilities } },
+				{ token: 3, distribution: sure },
+			],
+			greedy: false,
+			sampler: {
+				temperature: 0.8,
+				topK: 40,
+				topP: 0.95,
+				minP: 0.05,
+				presence: 0.1,
+				frequency: 0.2,
+				repeat: 1.1,
+				window: 64,
+				seed: 42,
+				bias: { 3: Number.NEGATIVE_INFINITY, 17: 1.5 },
+			},
+		}
+		const decoded = decodeDraftRound(encodeDraftRound(round, true))
+		expect(decoded).toStrictEqual(round)
+		const restored = requireValue(decoded.proposals[0]).distribution.probabilities
+		expect(Array.from(restored)).toStrictEqual(Array.from(probabilities))
+	})
+
+	it('round-trips settled and missing verdicts', () => {
+		for (const verdict of [
+			{ past: 3, accepted: 2, token: 7, status: 'settled' as const, elapsed: 12.5 },
+			{ past: 9, accepted: 0, token: 0, status: 'missing' as const, elapsed: 0.25 },
+		]) {
+			expect(decodeDraftVerdict(encodeDraftVerdict(verdict, binding))).toStrictEqual(verdict)
+		}
+	})
+
+	it('round-trips cache snapshots in every page and delta format and without a delta', () => {
+		const pages = [new Uint8Array(Float32Array.of(1.5, -2.25, 1e-40).buffer)]
+		const snapshots: readonly CacheSnapshot[] = [
+			{
+				binding,
+				tokens: Uint32Array.of(1, 2, 3),
+				format: 'F32',
+				pages,
+				delta: {
+					past: 3,
+					format: 'F32',
+					windows: [Float32Array.of(0.5, -0, 7)],
+					matrices: [Float32Array.of(1e-42, -3)],
+				},
+			},
+			{
+				binding,
+				tokens: Uint32Array.of(4),
+				format: 'F16',
+				pages: [Uint8Array.of(1, 2, 3, 4)],
+				delta: {
+					past: 1,
+					format: 'F16',
+					windows: [Uint16Array.of(0x3c00, 0x8000)],
+					matrices: [Uint16Array.of(0x7bff)],
+				},
+			},
+			{
+				binding,
+				tokens: Uint32Array.of(4, 5),
+				format: 'Q8_0',
+				pages: [Uint8Array.of(0, 0x3c, 1, 0xff)],
+				delta: {
+					past: 2,
+					format: 'Q8_0',
+					windows: [Uint8Array.of(0, 0x3c, 127, 129)],
+					matrices: [Uint8Array.of(0, 0, 5)],
+				},
+			},
+			{ binding, tokens: Uint32Array.of(8), format: 'F32', pages: [] },
+		]
+		for (const snapshot of snapshots) {
+			expect(decodeCacheSnapshot(encodeCacheSnapshot(snapshot))).toStrictEqual(snapshot)
+		}
+	})
+
+	it('round-trips image embeddings in F32 exactly and in F16 and Q8_0 within their steps', () => {
+		const values = Float32Array.from({ length: 40 }, (_value, index) => Math.sin(index) * 2)
+		const embedding: ImageEmbedding = {
+			grid: { width: 640, height: 56, columns: 20, rows: 2 },
+			values,
+			digest,
+		}
+		const exact = decodeImageEmbedding(encodeImageEmbedding(embedding))
+		expect(matchesBits(exact.values, values)).toBe(true)
+		expect(exact.grid).toStrictEqual(embedding.grid)
+		expect(exact.digest).toBe(digest)
+		const half = decodeImageEmbedding(encodeImageEmbedding(embedding, 'F16'))
+		const gaps = Array.from(values, (value, index) => Math.abs((half.values[index] ?? 0) - value))
+		expect(Math.max(...gaps)).toBeLessThanOrEqual(2 ** -10)
+		expect(half.grid).toStrictEqual(embedding.grid)
+		expect(half.digest).toBe(digest)
+		const quant = decodeImageEmbedding(encodeImageEmbedding(embedding, 'Q8_0'))
+		const miss = Array.from(values, (value, index) => Math.abs((quant.values[index] ?? 0) - value))
+		expect(Math.max(...miss)).toBeLessThanOrEqual(2 / 127)
+		expect(quant.values).toHaveLength(40)
+		expect(quant.grid).toStrictEqual(embedding.grid)
+		expect(quant.digest).toBe(digest)
+	})
+
+	it('round-trips a minimal and a full host reading', () => {
+		const minimal: HostReading = { threads: 8, isolated: true, simd: 'relaxed' }
+		const full: HostReading = {
+			threads: 4,
+			isolated: false,
+			simd: 'fixed',
+			memory: 8e9,
+			base: 'cd'.repeat(32),
+			rates: { decode: 25, slope: 0.1, prefill: 900 },
+			device: {
+				vendor: 'nvidia',
+				architecture: 'turing',
+				tier: 'discrete',
+				fallback: false,
+				subgroups: true,
+				f16: true,
+				limits: {
+					buffer: 2 ** 31,
+					binding: 2 ** 27,
+					bindings: 8,
+					alignment: 256,
+					groups: 65_535,
+					invocations: 256,
+					storage: 16_384,
+				},
+				features: ['shader-f16', 'subgroups'],
+				language: ['packed_4x8_integer_dot_product'],
+			},
+		}
+		expect(decodeHostReading(encodeHostReading(minimal))).toStrictEqual(minimal)
+		expect(decodeHostReading(encodeHostReading(full))).toStrictEqual(full)
+	})
+
+	it('refuses short, foreign, truncated, unknown, and padded frames with the FORMAT code', () => {
+		const round = encodeDraftRound(
+			{ binding, tokens: Uint32Array.of(1), past: 1, proposals: [], greedy: true, sampler: {} },
+			true,
+		)
+		const verdict = encodeDraftVerdict(
+			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: 1 },
+			binding,
+		)
+		const snapshot = encodeCacheSnapshot({
+			binding,
+			tokens: Uint32Array.of(1),
+			format: 'F32',
+			pages: [],
+		})
+		const image = encodeImageEmbedding({
+			grid: { width: 28, height: 28, columns: 1, rows: 1 },
+			values: Float32Array.of(1, 2),
+			digest,
+		})
+		const host = encodeHostReading({ threads: 2, isolated: false, simd: 'none' })
+		const cases = [
+			{ decode: decodeDraftRound, frame: round, at: 21, code: 0x80 },
+			{ decode: decodeDraftVerdict, frame: verdict, at: 28, code: 9 },
+			{ decode: decodeCacheSnapshot, frame: snapshot, at: 6, code: 0x0c },
+			{ decode: decodeImageEmbedding, frame: image, at: 6, code: 0x0c },
+			{ decode: decodeHostReading, frame: host, at: 20, code: 9 },
+		]
+		for (const { decode, frame, at, code } of cases) {
+			const corrupt = [
+				frame.subarray(0, 15),
+				Uint8Array.from(frame, (byte, index) => (index === 0 ? byte ^ 0xff : byte)),
+				Uint8Array.from(frame, (byte, index) => (index === 4 ? 2 : byte)),
+				Uint8Array.from(frame, (byte, index) => (index === 5 ? 0x7f : byte)),
+				frame.subarray(0, frame.length - 1),
+				Uint8Array.from(frame, (byte, index) => (index === at ? code : byte)),
+				Uint8Array.of(...frame, 0),
+			]
+			for (const bytes of corrupt) {
+				const error = captureError(() => decode(bytes))
+				expect(error).toBeInstanceOf(InferError)
+				expect(error).toMatchObject({ code: 'FORMAT' })
+			}
+		}
+	})
+
+	it('refuses a binding key that is not 8 bytes with the ARGUMENT code', () => {
+		const short = new Uint8Array(7)
+		const verdict = { past: 1, accepted: 0, token: 2, status: 'settled' as const, elapsed: 1 }
+		const round: DraftRound = {
+			binding: short,
+			tokens: new Uint32Array(0),
+			past: 0,
+			proposals: [],
+			greedy: true,
+			sampler: {},
+		}
+		const snapshot: CacheSnapshot = {
+			binding: short,
+			tokens: new Uint32Array(0),
+			format: 'F32',
+			pages: [],
+		}
+		expect(captureError(() => encodeDraftRound(round, false))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => encodeDraftVerdict(verdict, short))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => encodeCacheSnapshot(snapshot))).toMatchObject({ code: 'ARGUMENT' })
 	})
 })

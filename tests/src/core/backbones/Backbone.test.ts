@@ -11,6 +11,10 @@ import {
 	Adapter,
 	Backbone,
 	checkContext,
+	computeBindingKey,
+	computeCachePageBytes,
+	computePrefixStamp,
+	DRAFT_SPARSE_LIMIT,
 	computeMemoryLayout,
 	computeMemoryLength,
 	readEmbeddingRow,
@@ -27,6 +31,7 @@ import {
 	KernelForward,
 	MEMORY_PAGE,
 	MemorySource,
+	ROUND_ROWS,
 	Section,
 	SerialExecutor,
 	yieldTurn,
@@ -106,6 +111,13 @@ const UNTIED = importBase(
 	buildTokenizerJSON(),
 	buildConfigJSON({ tie_word_embeddings: false }),
 )
+// Each family names its base and its limit, for the deferred execution proof.
+const DEFERRED_FAMILIES: ReadonlyArray<
+	readonly [name: string, base: Uint8Array<ArrayBuffer>, limit: number]
+> = [
+	['the attention base', BASE, 16],
+	['the hybrid base', HYBRID, TINY_HYBRID_LIMIT],
+]
 
 describe('Backbone', () => {
 	it('loads the base it was given: its digest, its shape, its tokenizer, and its mode', async () => {
@@ -1175,6 +1187,7 @@ describe('Backbone', () => {
 	describe('verify()', () => {
 		const prompt: readonly number[] = [72, 101, 108]
 		const round: readonly number[] = [108, 111, 32]
+		const wide: readonly number[] = [...round, 72, 101, 108, 111, 33, 10]
 
 		it('gives each of the last rows the logits a one-token predict gives at that row, bit for bit, on a hybrid and an attention base', async () => {
 			for (const base of [HYBRID, BASE]) {
@@ -1319,7 +1332,7 @@ describe('Backbone', () => {
 			const backbone = new Backbone(options)
 			onTestFinished(() => backbone.destroy())
 			const image = await buildSequenceImage(1, 2, TINY_HYBRID_ARCHITECTURE.dimension, 6)
-			for (const count of [0, 4, 1.5, Number.NaN]) {
+			for (const count of [0, ROUND_ROWS + 1, 1.5, Number.NaN]) {
 				await expect(backbone.verify([...prompt, ...round], count)).rejects.toMatchObject({
 					code: 'ARGUMENT',
 					context: { count },
@@ -1337,6 +1350,70 @@ describe('Backbone', () => {
 			const untied = new Backbone({ ...options, tied: false })
 			const verified = await untied.verify([...prompt, ...round], 3)
 			expect(verified.logits).toHaveLength(3)
+		})
+
+		it.for([5, ROUND_ROWS])(
+			'gives each of the last %s rows the logits a one-token predict gives at that row, bit for bit, and refuses one row past ROUND_ROWS, on a hybrid and an attention base',
+			async (count) => {
+				for (const base of [HYBRID, BASE]) {
+					const backbone = new Backbone(await createRoundOptions(base, TINY_HYBRID_LIMIT))
+					onTestFinished(() => backbone.destroy())
+					const sequence = [...prompt, ...wide.slice(0, count)]
+					const result = await backbone.verify(sequence, count)
+					const expected = await Promise.all(
+						Array.from({ length: count }, (_, row) =>
+							predictCold(base, sequence.slice(0, prompt.length + row + 1), TINY_HYBRID_LIMIT),
+						),
+					)
+					expect(result.logits).toHaveLength(count)
+					expect(
+						result.logits.map((row, index) => matchesBits(row, expected[index] ?? row)),
+					).toStrictEqual(Array.from({ length: count }, () => true))
+					await expect(
+						backbone.verify([...prompt, ...wide, 7], ROUND_ROWS + 1),
+					).rejects.toMatchObject({ code: 'ARGUMENT', context: { count: ROUND_ROWS + 1 } })
+				}
+			},
+		)
+
+		it('returns the delta blocks to the kept rows after a 5-row round, to the bits of a backbone that never ran the rejected rows', async () => {
+			const { values, head } = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
+			const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+			const deltas = layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))
+			const rejected = wide.slice(0, 5)
+			const keeps: ReadonlyArray<readonly number[]> = [
+				[...prompt, 7],
+				[...prompt, ...rejected.slice(0, 2), 200],
+				[...prompt, ...rejected.slice(0, 4), 9],
+			]
+			for (const kept of keeps) {
+				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				const recording = createRecordingExecutor(options.executor)
+				const backbone = new Backbone({ ...options, executor: recording.executor })
+				onTestFinished(() => backbone.destroy())
+				await backbone.verify([...prompt, ...rejected], rejected.length)
+				const before = recording.multiplies.count
+				const logits = await backbone.predict(kept)
+				const never = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				const clean = new Backbone(never)
+				onTestFinished(() => clean.destroy())
+				await clean.predict(kept.slice(0, -1))
+				const expected = await clean.predict(kept)
+				const states = [options, never].map(({ context }) =>
+					deltas.map((cache) =>
+						readRegion(
+							context.memory,
+							cache.window,
+							cache.matrix + values * head * head - cache.window,
+						),
+					),
+				)
+				expect(recording.multiplies.calls[before]?.[0].count).toBe(1)
+				expect(matchesBits(logits, expected)).toBe(true)
+				expect(
+					(states[0] ?? []).map((state, index) => matchesBits(state, states[1]?.[index] ?? state)),
+				).toStrictEqual((states[0] ?? []).map(() => true))
+			}
 		})
 	})
 
@@ -1546,6 +1623,81 @@ describe('Backbone', () => {
 				),
 			).toBe(true)
 			expect(tokens.length).toBeGreaterThan(4)
+		})
+
+		it('checks up to ROUND_ROWS rows in one verify a step, and chunks the proposals past ROUND_ROWS - 1 into the next, yielding the tokens of a generation without the drafter', async () => {
+			const alone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => alone.destroy())
+			const [tokens] = await collectDrafterGeneration(alone.generate(prompt))
+			for (const [proposing, head] of [
+				[ROUND_ROWS - 1, [ROUND_ROWS]],
+				[ROUND_ROWS, [ROUND_ROWS, 1]],
+			] as const) {
+				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				const recording = createRecordingForward(new KernelForward(options))
+				const verify = requireValue(recording.forward.verify, 'the verify of the forward')
+				const rows: number[] = []
+				const backbone = new Backbone({
+					...options,
+					forward: {
+						...recording.forward,
+						verify: async (command) => {
+							rows.push(command.count)
+							return verify(command)
+						},
+					},
+				})
+				onTestFinished(() => backbone.destroy())
+				const { drafter } = createScriptedDrafter(backbone.digest, proposing, [
+					...prompt,
+					...tokens,
+				])
+				const [drafted, result] = await collectDrafterGeneration(
+					backbone.generate(prompt, { drafter }),
+				)
+				expect(drafted).toStrictEqual(tokens)
+				expect(rows.slice(0, head.length)).toStrictEqual([...head])
+				expect(Math.max(...rows)).toBeLessThanOrEqual(ROUND_ROWS)
+				expect(result.drafter?.accepted).toBe(result.drafter?.generated)
+				expect(result.drafter?.generated).toBeGreaterThan(proposing)
+			}
+		})
+
+		it('draws deterministic in-vocabulary tokens under coupled drafting at a temperature above zero with a drafter that proposes 5 tokens a step', async () => {
+			const draft = requireValue(held.draft, 'the draft file')
+			const backbone = await createBackbone(new MemorySource(HYBRID), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const drafter = await createDrafter(new MemorySource(draft), {
+				backbone,
+				executor: new SerialExecutor(),
+				count: 5,
+			})
+			onTestFinished(() => drafter.destroy())
+			const sampler = { temperature: 0.9, topK: 40, seed: 7 }
+			const [first, firstResult] = await collectDrafterGeneration(
+				backbone.generate(prompt, { sampler: createSampler(sampler), drafter }),
+			)
+			const [second] = await collectDrafterGeneration(
+				backbone.generate(prompt, { sampler: createSampler(sampler), drafter }),
+			)
+			expect(drafter.count).toBe(5)
+			expect(first).toStrictEqual(second)
+			expect(first.length).toBeGreaterThan(1)
+			expect(firstResult.drafter?.generated ?? 0).toBeGreaterThan(0)
+			expect(
+				first.every(
+					(token) =>
+						Number.isInteger(token) && token >= 0 && token < TINY_HYBRID_ARCHITECTURE.vocabulary,
+				),
+			).toBe(true)
 		})
 
 		it('emits one token event per yielded token, before the generator yields it, without and with a drafter', async () => {
@@ -2699,5 +2851,760 @@ describe('Backbone', () => {
 				),
 			).rejects.toMatchObject({ code: 'ARGUMENT' })
 		})
+	})
+
+	it.for(DEFERRED_FAMILIES)(
+		'matches immediate execution to the bit over an executor that queues its commands from defer to execute, across a predict, its continuation, and a round on %s',
+		async ([, base, limit]) => {
+			const options = await createRoundOptions(base, limit)
+			const inner = options.executor
+			const defers = createRecorder<readonly []>()
+			// The ring runs each command at once while closed, and queues it from `defer` to `execute`.
+			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
+			const backbone = new Backbone({
+				...options,
+				executor: {
+					shared: inner.shared,
+					start: async (context) => inner.start(context),
+					multiply: (command) => {
+						ring.tasks.push(() => inner.multiply(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					attend: (command) => {
+						ring.tasks.push(() => inner.attend(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					gate: (command) => {
+						ring.tasks.push(() => inner.gate(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					convolve: (command) => {
+						ring.tasks.push(() => inner.convolve(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					recur: (command) => {
+						ring.tasks.push(() => inner.recur(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					normalize: (command) => {
+						ring.tasks.push(() => inner.normalize?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					rotate: (command) => {
+						ring.tasks.push(() => inner.rotate?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					unit: (command) => {
+						ring.tasks.push(() => inner.unit?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					decay: (command) => {
+						ring.tasks.push(() => inner.decay?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					add: (command) => {
+						ring.tasks.push(() => inner.add?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					copy: (command) => {
+						ring.tasks.push(() => inner.copy?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					defer: () => {
+						defers.handler()
+						ring.closed = 0
+					},
+					execute: () => {
+						ring.closed = 1
+						ring.tasks.splice(0).forEach((task) => task())
+					},
+					destroy: async () => inner.destroy(),
+				},
+			})
+			onTestFinished(() => backbone.destroy())
+			const immediate = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => immediate.destroy())
+			const head = [72, 101, 108]
+			const extended = [72, 101, 108, 108, 111]
+			const got = [await backbone.predict(head), await backbone.predict(extended)]
+			const round = await backbone.verify([...extended, 32, 33], 2)
+			const expected = [await immediate.predict(head), await immediate.predict(extended)]
+			const expectedRound = await immediate.verify([...extended, 32, 33], 2)
+			const rows = [...expected, ...expectedRound.logits, ...expectedRound.states]
+			expect(
+				[...got, ...round.logits, ...round.states].map((row, index) =>
+					matchesBits(row, requireValue(rows[index], 'the immediate row')),
+				),
+			).toStrictEqual([true, true, true, true, true, true])
+			expect(defers.count).toBeGreaterThan(0)
+			expect([ring.closed, ring.tasks.length]).toStrictEqual([1, 0])
+		},
+	)
+})
+
+// Both tiny bases at one limit that holds two cache pages of 16 rows.
+const WAVE_CASES = [
+	{ name: 'a base of attention blocks', base: BASE, limit: TINY_HYBRID_LIMIT, delta: undefined },
+	{ name: 'a base with delta blocks', base: HYBRID, limit: TINY_HYBRID_LIMIT, delta: 'F32' },
+] as const
+const WAVE_PROMPT = [72, 101, 108, 108, 111]
+const WAVE_LONG = Array.from({ length: 20 }, (_, index) => (index * 13 + 5) % 250)
+
+describe('Backbone draft and couple', () => {
+	it.each(WAVE_CASES)(
+		'drafts a greedy round of the tokens a generation draws, and couples every proposal over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			const direct = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			onTestFinished(() => direct.destroy())
+			const [expected] = await collectGeneration(direct.generate(WAVE_PROMPT, { limit: 5 }))
+			const round = await drafter.draft({ tokens: WAVE_PROMPT, count: 4 })
+			const verdict = await verifier.couple(round)
+			expect(round.greedy).toBe(true)
+			expect(round.past).toBe(WAVE_PROMPT.length)
+			expect(Array.from(round.tokens)).toStrictEqual(WAVE_PROMPT)
+			expect(round.binding).toStrictEqual(await computeBindingKey(drafter))
+			expect(round.proposals.map((item) => item.token)).toStrictEqual(expected.slice(0, 4))
+			expect(round.proposals.every((item) => item.distribution.ids.length === 1)).toBe(true)
+			expect([verdict.status, verdict.accepted, verdict.token]).toStrictEqual([
+				'settled',
+				4,
+				expected[4],
+			])
+			expect(verdict.elapsed).toBeGreaterThanOrEqual(0)
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'couples a round whose later proposal is wrong, keeping the proposals before it, over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			const round = await drafter.draft({ tokens: WAVE_PROMPT, count: 4 })
+			const first = requireValue(round.proposals[0], 'proposal 0')
+			const second = requireValue(round.proposals[1], 'proposal 1')
+			const wrong = (second.token + 1) % drafter.architecture.vocabulary
+			const verdict = await verifier.couple({
+				...round,
+				proposals: [
+					first,
+					{
+						token: wrong,
+						distribution: { ids: Uint32Array.of(wrong), probabilities: Float64Array.of(1) },
+					},
+				],
+			})
+			expect([verdict.status, verdict.accepted, verdict.token]).toStrictEqual([
+				'settled',
+				1,
+				second.token,
+			])
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'settles consecutive rounds that omit their prefix tokens once the verifier holds it, over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			const direct = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			onTestFinished(() => direct.destroy())
+			const [expected] = await collectGeneration(direct.generate(WAVE_PROMPT, { limit: 8 }))
+			const one = await drafter.draft({ tokens: WAVE_PROMPT, count: 3 })
+			const first = await verifier.couple(one)
+			const next = [...WAVE_PROMPT, ...expected.slice(0, first.accepted + 1)]
+			const two = await drafter.draft({ tokens: next, count: 3 })
+			const second = await verifier.couple({ ...two, tokens: new Uint32Array(0) })
+			expect(first.status).toBe('settled')
+			expect(first.token).toBe(expected[first.accepted])
+			expect(second.status).toBe('settled')
+			expect(second.past).toBe(next.length)
+			expect(second.token).toBe(expected[first.accepted + 1 + second.accepted])
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'answers a round without prefix tokens with a missing verdict where it holds no prefix, over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			const round = await drafter.draft({ tokens: WAVE_PROMPT, count: 2 })
+			const verdict = await verifier.couple({ ...round, tokens: new Uint32Array(0) })
+			expect(verdict).toStrictEqual({
+				past: WAVE_PROMPT.length,
+				accepted: 0,
+				token: 0,
+				status: 'missing',
+				elapsed: 0,
+			})
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'drafts a sampled round whose proposals each carry a capped distribution it drew from, over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const again = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => again.destroy())
+			onTestFinished(() => verifier.destroy())
+			const input = { tokens: WAVE_PROMPT, count: 3, sampler: { temperature: 0.8, seed: 5 } }
+			const round = await drafter.draft(input)
+			const repeated = await again.draft(input)
+			const verdict = await verifier.couple(round)
+			const cap = Math.min(DRAFT_SPARSE_LIMIT, drafter.architecture.vocabulary)
+			expect(round.greedy).toBe(false)
+			expect(round.sampler.seed).toBe(5)
+			expect(round.proposals.map((item) => item.distribution.ids.length)).toStrictEqual([
+				cap,
+				cap,
+				cap,
+			])
+			expect(
+				round.proposals.every(
+					(item) =>
+						item.distribution.ids.includes(item.token) &&
+						Math.abs(item.distribution.probabilities.reduce((sum, value) => sum + value, 0) - 1) <
+							1e-9,
+				),
+			).toBe(true)
+			expect(repeated.proposals.map((item) => item.token)).toStrictEqual(
+				round.proposals.map((item) => item.token),
+			)
+			expect(verdict.status).toBe('settled')
+			expect(verdict.accepted).toBeLessThanOrEqual(3)
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'ends a round early where the top-two gap falls under the margin, over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			const wide = await drafter.draft({ tokens: WAVE_PROMPT, count: 4, margin: 1e9 })
+			const none = await drafter.draft({ tokens: WAVE_PROMPT, count: 4, margin: 0 })
+			expect(wide.proposals).toHaveLength(1)
+			expect(none.proposals).toHaveLength(4)
+		},
+	)
+
+	it('refuses a prefix that holds an image embedding with UNSUPPORTED', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		const image = await buildSequenceImage(2, 2, TINY_ARCHITECTURE.dimension, 5)
+		const attempt: unknown = Reflect.apply(backbone.draft, backbone, [{ tokens: [72, image] }])
+		await expect(attempt).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+	})
+
+	it('refuses a faulty draft input with ARGUMENT, and an aborted signal with ABORT', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		const faults = [
+			{ tokens: [] },
+			{ tokens: [TINY_ARCHITECTURE.vocabulary] },
+			{ tokens: Array.from({ length: 16 }, () => 1) },
+			{ tokens: WAVE_PROMPT, count: 0 },
+			{ tokens: WAVE_PROMPT, margin: -1 },
+			{ tokens: WAVE_PROMPT, margin: Number.NaN },
+			{ tokens: WAVE_PROMPT, sampler: { temperature: -1 } },
+		]
+		for (const input of faults) {
+			await expect(backbone.draft(input)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		}
+		await expect(
+			backbone.draft({ tokens: WAVE_PROMPT }, AbortSignal.abort()),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('refuses a round with another binding key with BINDING, and a faulty round with ARGUMENT', async () => {
+		const drafter = new Backbone(await createBackboneOptions(BASE, 16))
+		const verifier = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => drafter.destroy())
+		onTestFinished(() => verifier.destroy())
+		const round = await drafter.draft({ tokens: WAVE_PROMPT, count: 2 })
+		const first = requireValue(round.proposals[0], 'proposal 0')
+		await expect(verifier.couple({ ...round, binding: new Uint8Array(8) })).rejects.toMatchObject({
+			code: 'BINDING',
+		})
+		await expect(verifier.couple({ ...round, past: 0 })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await expect(verifier.couple({ ...round, tokens: Uint32Array.of(1, 2) })).rejects.toMatchObject(
+			{ code: 'ARGUMENT' },
+		)
+		await expect(
+			verifier.couple({ ...round, proposals: Array.from({ length: 9 }, () => first) }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('refuses a round over a forward that runs no rounds with UNSUPPORTED', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const backbone = new Backbone({
+			...options,
+			forward: createRoundlessForward(new KernelForward(options)),
+		})
+		onTestFinished(() => backbone.destroy())
+		const round = await backbone.draft({ tokens: WAVE_PROMPT, count: 2 })
+		await expect(backbone.couple(round)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+	})
+})
+
+describe('Backbone save and load', () => {
+	it.each(WAVE_CASES)(
+		'saves a strict cache as F32 pages and loads it into another backbone bit for bit, over $name',
+		async ({ base, limit, delta }) => {
+			const source = new Backbone(await createRoundOptions(base, limit))
+			const options = await createRoundOptions(base, limit)
+			const recording = createRecordingForward(new KernelForward(options))
+			const target = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => source.destroy())
+			onTestFinished(() => target.destroy())
+			await source.predict(WAVE_LONG)
+			const snapshot = await source.save()
+			await target.load(snapshot)
+			const next = [...WAVE_LONG, 9]
+			const logits = await target.predict(next)
+			expect(snapshot.format).toBe('F32')
+			expect(snapshot.delta?.format).toBe(delta)
+			expect(Array.from(snapshot.tokens)).toStrictEqual(WAVE_LONG)
+			expect(snapshot.pages).toHaveLength(2)
+			expect(snapshot.binding).toStrictEqual(await computeBindingKey(source))
+			expect(recording.commands.calls).toStrictEqual([
+				['load', WAVE_LONG.length],
+				['predict', WAVE_LONG.length],
+			])
+			expect(matchesBits(logits, await predictCold(base, next, limit))).toBe(true)
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'refuses a non-F32 save on a strict backbone with BINDING, and loads no non-F32 snapshot, over $name',
+		async ({ base, limit }) => {
+			const strict = new Backbone(await createRoundOptions(base, limit))
+			const loose = await createBackbone(new MemorySource(base), {
+				executor: new SerialExecutor(),
+				limit,
+			})
+			onTestFinished(() => strict.destroy())
+			onTestFinished(() => loose.destroy())
+			await strict.predict(WAVE_PROMPT)
+			await loose.predict(WAVE_PROMPT)
+			const snapshot = requireValue(await loose.save?.({ format: 'F16' }), 'a snapshot')
+			await expect(strict.save({ format: 'F16' })).rejects.toMatchObject({ code: 'BINDING' })
+			await expect(strict.save({ delta: 'F16' })).rejects.toMatchObject({ code: 'BINDING' })
+			await expect(strict.save({ format: 'Q8_0', delta: 'Q8_0' })).rejects.toMatchObject({
+				code: 'BINDING',
+			})
+			await expect(strict.load(snapshot)).rejects.toMatchObject({ code: 'BINDING' })
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'saves and loads each cache page format on a backbone that is not strict, over $name',
+		async ({ base, limit }) => {
+			const source = await createBackbone(new MemorySource(base), {
+				executor: new SerialExecutor(),
+				limit,
+			})
+			const target = await createBackbone(new MemorySource(base), {
+				executor: new SerialExecutor(),
+				limit,
+			})
+			onTestFinished(() => source.destroy())
+			onTestFinished(() => target.destroy())
+			await source.predict(WAVE_LONG)
+			const next = [...WAVE_LONG, 9]
+			const formats: string[] = []
+			for (const format of ['F32', 'F16', 'Q8_0'] as const) {
+				const snapshot = requireValue(await source.save?.({ format }), 'a snapshot')
+				await target.load?.(snapshot)
+				const logits = await target.predict(next)
+				formats.push(snapshot.format)
+				expect(snapshot.pages.map((page) => page.byteLength)).toStrictEqual([
+					computeCachePageBytes(source.architecture, 16, format),
+					computeCachePageBytes(source.architecture, 4, format),
+				])
+				expect(logits.every(Number.isFinite)).toBe(true)
+			}
+			const exact = requireValue(await source.save?.({ format: 'F32', delta: 'F32' }), 'a snapshot')
+			await target.load?.(exact)
+			expect(matchesBits(await target.predict(next), await source.predict(next))).toBe(true)
+			expect(formats).toStrictEqual(['F32', 'F16', 'Q8_0'])
+		},
+	)
+
+	it('defaults a backbone that is not strict to Q8_0 pages and an F16 delta, and takes each delta format', async () => {
+		const source = await createBackbone(new MemorySource(HYBRID), {
+			executor: new SerialExecutor(),
+			limit: TINY_HYBRID_LIMIT,
+		})
+		const target = await createBackbone(new MemorySource(HYBRID), {
+			executor: new SerialExecutor(),
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => source.destroy())
+		onTestFinished(() => target.destroy())
+		await source.predict(WAVE_PROMPT)
+		const fallback = requireValue(await source.save?.(), 'a snapshot')
+		const deltas: Array<string | undefined> = []
+		for (const delta of ['F32', 'F16', 'Q8_0'] as const) {
+			const snapshot = requireValue(await source.save?.({ delta }), 'a snapshot')
+			await target.load?.(snapshot)
+			deltas.push(snapshot.delta?.format)
+			expect((await target.predict([...WAVE_PROMPT, 9])).every(Number.isFinite)).toBe(true)
+		}
+		expect([fallback.format, fallback.delta?.format]).toStrictEqual(['Q8_0', 'F16'])
+		expect(deltas).toStrictEqual(['F32', 'F16', 'Q8_0'])
+	})
+
+	it.each(WAVE_CASES)(
+		'refuses a snapshot of another binding key with BINDING and a faulty snapshot with ARGUMENT or FORMAT, over $name',
+		async ({ base, limit }) => {
+			const source = new Backbone(await createRoundOptions(base, limit))
+			const target = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => source.destroy())
+			onTestFinished(() => target.destroy())
+			await source.predict(WAVE_PROMPT)
+			const snapshot = await source.save()
+			await expect(target.load({ ...snapshot, binding: new Uint8Array(8) })).rejects.toMatchObject({
+				code: 'BINDING',
+			})
+			await expect(
+				target.load({ ...snapshot, tokens: new Uint32Array(limit + 1) }),
+			).rejects.toMatchObject({ code: 'ARGUMENT' })
+			await expect(target.load({ ...snapshot, pages: [new Uint8Array(3)] })).rejects.toMatchObject({
+				code: 'FORMAT',
+			})
+			await expect(target.load(snapshot, AbortSignal.abort())).rejects.toMatchObject({
+				code: 'ABORT',
+			})
+		},
+	)
+
+	it('refuses a snapshot without its delta state on a base with delta blocks with FORMAT', async () => {
+		const source = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+		const target = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => source.destroy())
+		onTestFinished(() => target.destroy())
+		await source.predict(WAVE_PROMPT)
+		const { delta: _delta, ...bare } = await source.save()
+		await expect(target.load(bare)).rejects.toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('saves an empty snapshot from a backbone with no cache, and loads one as an empty cache', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		const empty = await backbone.save()
+		await backbone.predict(WAVE_PROMPT)
+		await backbone.load(empty)
+		const logits = await backbone.predict(WAVE_PROMPT)
+		expect(empty.tokens).toHaveLength(0)
+		expect(empty.pages).toHaveLength(0)
+		expect(matchesBits(logits, await predictCold(BASE, WAVE_PROMPT, 16))).toBe(true)
+	})
+
+	it('refuses a save or a load over a forward that leaves them out with UNSUPPORTED', async () => {
+		const source = new Backbone(await createBackboneOptions(BASE, 16))
+		const options = await createBackboneOptions(BASE, 16)
+		const backbone = new Backbone({
+			...options,
+			forward: createRoundlessForward(new KernelForward(options)),
+		})
+		onTestFinished(() => source.destroy())
+		onTestFinished(() => backbone.destroy())
+		await source.predict(WAVE_PROMPT)
+		const snapshot = await source.save()
+		await expect(backbone.save()).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+		await expect(backbone.load(snapshot)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+	})
+
+	it('refuses a format outside the declared formats with ARGUMENT and an aborted save with ABORT', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		const format: unknown = Reflect.apply(backbone.save, backbone, [{ format: 'F64' }])
+		const delta: unknown = Reflect.apply(backbone.save, backbone, [{ delta: 'F64' }])
+		await expect(format).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(delta).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(backbone.save(undefined, AbortSignal.abort())).rejects.toMatchObject({
+			code: 'ABORT',
+		})
+	})
+})
+
+describe('Backbone hybrid rollback', () => {
+	const prefix = [5, 6, 7, 8, 9]
+
+	it('restores its one checkpoint after a rejection and runs only the correction row, matching a cold predict', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		const round = await backbone.draft({ tokens: prefix, count: 4 })
+		const drafted = recording.commands.calls.length
+		const first = requireValue(round.proposals[0], 'proposal 0')
+		const wrong = (first.token + 1) % TINY_HYBRID_ARCHITECTURE.vocabulary
+		const logits = await backbone.predict([...prefix, wrong])
+		expect(recording.commands.calls.slice(0, drafted)).toStrictEqual([
+			['predict', 0],
+			['save', prefix.length],
+			['predict', 5],
+			['predict', 6],
+			['predict', 7],
+		])
+		expect(recording.commands.calls.slice(drafted)).toStrictEqual([
+			['load', prefix.length],
+			['predict', prefix.length],
+		])
+		expect(
+			matchesBits(logits, await predictCold(HYBRID, [...prefix, wrong], TINY_HYBRID_LIMIT)),
+		).toBe(true)
+	})
+
+	it('replays only the accepted proposals and the correction after a later rejection', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		const round = await backbone.draft({ tokens: prefix, count: 4 })
+		const drafted = recording.commands.calls.length
+		const kept = round.proposals.slice(0, 2).map((item) => item.token)
+		const third = requireValue(round.proposals[2], 'proposal 2')
+		const wrong = (third.token + 1) % TINY_HYBRID_ARCHITECTURE.vocabulary
+		const next = [...prefix, ...kept, wrong]
+		const logits = await backbone.predict(next)
+		expect(recording.commands.calls.slice(drafted)).toStrictEqual([
+			['load', prefix.length],
+			['predict', prefix.length],
+		])
+		expect(matchesBits(logits, await predictCold(HYBRID, next, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
+	it('restores its checkpoint on the next draft after a rejection and takes a new one', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		const direct = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => backbone.destroy())
+		onTestFinished(() => direct.destroy())
+		const round = await backbone.draft({ tokens: prefix, count: 4 })
+		const drafted = recording.commands.calls.length
+		const first = requireValue(round.proposals[0], 'proposal 0')
+		const wrong = (first.token + 1) % TINY_HYBRID_ARCHITECTURE.vocabulary
+		const next = [...prefix, wrong]
+		const again = await backbone.draft({ tokens: next, count: 2 })
+		const cold = await direct.draft({ tokens: next, count: 2 })
+		expect(recording.commands.calls.slice(drafted)).toStrictEqual([
+			['load', prefix.length],
+			['predict', prefix.length],
+			['save', next.length],
+			['predict', next.length],
+		])
+		expect(again.proposals.map((item) => item.token)).toStrictEqual(
+			cold.proposals.map((item) => item.token),
+		)
+	})
+
+	it('continues without a restore where every proposal is accepted', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(options))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		const round = await backbone.draft({ tokens: prefix, count: 3 })
+		const drafted = recording.commands.calls.length
+		const next = [...prefix, ...round.proposals.map((item) => item.token), 11]
+		const logits = await backbone.predict(next)
+		expect(recording.commands.calls.slice(drafted)).toStrictEqual([['predict', prefix.length + 2]])
+		expect(matchesBits(logits, await predictCold(HYBRID, next, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
+	it('takes no checkpoint on a base of attention blocks or for a round of one proposal', async () => {
+		const flat = await createRoundOptions(BASE, 16)
+		const flatRecording = createRecordingForward(new KernelForward(flat))
+		const attention = new Backbone({ ...flat, forward: flatRecording.forward })
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(options))
+		const hybrid = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => attention.destroy())
+		onTestFinished(() => hybrid.destroy())
+		await attention.draft({ tokens: prefix, count: 4 })
+		await hybrid.draft({ tokens: prefix, count: 1 })
+		expect(flatRecording.commands.calls.map(([operation]) => operation)).toStrictEqual([
+			'predict',
+			'predict',
+			'predict',
+			'predict',
+		])
+		expect(recording.commands.calls).toStrictEqual([['predict', 0]])
+	})
+})
+
+const SETTLE_CASES = WAVE_CASES.flatMap((wave) =>
+	[0, 1, 2].map((accepted) => ({ ...wave, accepted })),
+)
+
+describe('Backbone settled prefix', () => {
+	it.each(SETTLE_CASES)(
+		'saves only the prefix and the $accepted kept proposals after a round of 2, and loads them bit for bit, over $name',
+		async ({ base, limit, accepted }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			const target = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			onTestFinished(() => target.destroy())
+			const { vocabulary } = verifier.architecture
+			const drafted = await drafter.draft({ tokens: WAVE_PROMPT, count: 2 })
+			const proposals = [
+				...drafted.proposals.slice(0, accepted),
+				...drafted.proposals.slice(accepted).map((item) => ({
+					token: (item.token + 1) % vocabulary,
+					distribution: {
+						ids: Uint32Array.of((item.token + 1) % vocabulary),
+						probabilities: Float64Array.of(1),
+					},
+				})),
+			]
+			const verdict = await verifier.couple({ ...drafted, proposals })
+			const kept = proposals.slice(0, verdict.accepted).map((item) => item.token)
+			const snapshot = await verifier.save()
+			await target.load(snapshot)
+			const next = [...WAVE_PROMPT, ...kept, verdict.token]
+			const logits = await target.predict(next)
+			const follow = await drafter.draft({ tokens: next, count: 2 })
+			const resumed = await verifier.couple({ ...follow, tokens: new Uint32Array(0) })
+			expect(drafted.proposals).toHaveLength(2)
+			expect(verdict.accepted).toBe(accepted)
+			expect(Array.from(snapshot.tokens)).toStrictEqual([...WAVE_PROMPT, ...kept])
+			expect(matchesBits(logits, await predictCold(base, next, limit))).toBe(true)
+			expect(resumed.status).toBe('settled')
+			expect(resumed.past).toBe(next.length)
+		},
+	)
+
+	it.each(WAVE_CASES)(
+		'answers missing for a round without prefix tokens whose stamp differs, or after another forward replaced the settled prefix, over $name',
+		async ({ base, limit }) => {
+			const drafter = new Backbone(await createRoundOptions(base, limit))
+			const verifier = new Backbone(await createRoundOptions(base, limit))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			const { vocabulary } = verifier.architecture
+			const empty = new Uint32Array(0)
+			const one = await drafter.draft({ tokens: WAVE_PROMPT, count: 2 })
+			const first = await verifier.couple(one)
+			const settled = [
+				...WAVE_PROMPT,
+				...one.proposals.slice(0, first.accepted).map((item) => item.token),
+				first.token,
+			]
+			const two = await drafter.draft({ tokens: settled, count: 2 })
+			const forged = [...settled.slice(0, -1), ((settled.at(-1) ?? 0) + 1) % vocabulary]
+			const wrong = await verifier.couple({
+				...two,
+				tokens: empty,
+				stamp: computePrefixStamp(forged),
+			})
+			const right = await verifier.couple({
+				...two,
+				tokens: empty,
+				stamp: computePrefixStamp(settled),
+			})
+			const later = [
+				...settled,
+				...two.proposals.slice(0, right.accepted).map((item) => item.token),
+				right.token,
+			]
+			const three = await drafter.draft({ tokens: later, count: 2 })
+			const swapped = [((later[0] ?? 0) + 1) % vocabulary, ...later.slice(1)]
+			await verifier.predict(swapped)
+			const stale = await verifier.couple({
+				...three,
+				tokens: empty,
+				stamp: computePrefixStamp(later),
+			})
+			expect(first.status).toBe('settled')
+			expect(wrong).toStrictEqual({
+				past: settled.length,
+				accepted: 0,
+				token: 0,
+				status: 'missing',
+				elapsed: 0,
+			})
+			expect(right.status).toBe('settled')
+			expect(stale).toStrictEqual({
+				past: later.length,
+				accepted: 0,
+				token: 0,
+				status: 'missing',
+				elapsed: 0,
+			})
+		},
+	)
+
+	it('clears the slot key on load, draft, and couple, so a switch to another slot parks no replaced cache under it', async () => {
+		const one = [72, 101, 108]
+		const two = [263, 0, 5]
+		const three = [33, 17, 90]
+		const source = new Backbone(await createRoundOptions(BASE, TINY_HYBRID_LIMIT))
+		const drafter = new Backbone(await createRoundOptions(BASE, TINY_HYBRID_LIMIT))
+		const cold = new Backbone(await createRoundOptions(BASE, TINY_HYBRID_LIMIT))
+		onTestFinished(() => source.destroy())
+		onTestFinished(() => drafter.destroy())
+		onTestFinished(() => cold.destroy())
+		await source.predict(three)
+		const snapshot = await source.save()
+		const round = await drafter.draft({ tokens: three, count: 2 })
+		const [expected] = await collectGeneration(cold.generate(one, { limit: 1 }))
+		const switched: Array<readonly [operation: string, past: number | undefined]> = [
+			['predict', 0],
+			['save', one.length],
+			['predict', 0],
+		]
+
+		const loadOptions = await createRoundOptions(BASE, TINY_HYBRID_LIMIT)
+		const loadRecording = createRecordingForward(new KernelForward(loadOptions))
+		const loaded = new Backbone({ ...loadOptions, forward: loadRecording.forward, slots: 2 })
+		onTestFinished(() => loaded.destroy())
+		await collectGeneration(loaded.generate(one, { limit: 1, slot: 'a' }))
+		await loaded.load(snapshot)
+		const loadMark = loadRecording.commands.calls.length
+		await collectGeneration(loaded.generate(two, { limit: 1, slot: 'b' }))
+		const [afterLoad] = await collectGeneration(loaded.generate(one, { limit: 1, slot: 'a' }))
+
+		const draftOptions = await createRoundOptions(BASE, TINY_HYBRID_LIMIT)
+		const draftRecording = createRecordingForward(new KernelForward(draftOptions))
+		const drafting = new Backbone({ ...draftOptions, forward: draftRecording.forward, slots: 2 })
+		onTestFinished(() => drafting.destroy())
+		await collectGeneration(drafting.generate(one, { limit: 1, slot: 'a' }))
+		await drafting.draft({ tokens: three, count: 2 })
+		const draftMark = draftRecording.commands.calls.length
+		await collectGeneration(drafting.generate(two, { limit: 1, slot: 'b' }))
+		const [afterDraft] = await collectGeneration(drafting.generate(one, { limit: 1, slot: 'a' }))
+
+		const coupleOptions = await createRoundOptions(BASE, TINY_HYBRID_LIMIT)
+		const coupleRecording = createRecordingForward(new KernelForward(coupleOptions))
+		const coupling = new Backbone({ ...coupleOptions, forward: coupleRecording.forward, slots: 2 })
+		onTestFinished(() => coupling.destroy())
+		await collectGeneration(coupling.generate(one, { limit: 1, slot: 'a' }))
+		const verdict = await coupling.couple(round)
+		const coupleMark = coupleRecording.commands.calls.length
+		await collectGeneration(coupling.generate(two, { limit: 1, slot: 'b' }))
+		const [afterCouple] = await collectGeneration(coupling.generate(one, { limit: 1, slot: 'a' }))
+
+		expect(verdict.status).toBe('settled')
+		expect(loadRecording.commands.calls.slice(loadMark)).toStrictEqual(switched)
+		expect(draftRecording.commands.calls.slice(draftMark)).toStrictEqual(switched)
+		expect(coupleRecording.commands.calls.slice(coupleMark)).toStrictEqual(switched)
+		expect([afterLoad, afterDraft, afterCouple]).toStrictEqual([expected, expected, expected])
 	})
 })

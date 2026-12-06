@@ -4,14 +4,39 @@ import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
 import {
 	BACKWARD_PROGRAMS,
 	BACKWARD_SHAPES,
+	CONTROL_SLOTS,
 	buildPassBuffers,
 	buildPassValues,
+	DELTA_FORMATS,
+	DRAFT_COUNT,
+	DRAFT_SPARSE_LIMIT,
+	DRAFTER_COUNT,
 	FORWARD_FAMILIES,
 	FORWARD_PROGRAMS,
+	HOST_MODES,
+	HOST_REFUSALS,
+	HOST_SIDES,
+	HOST_SIMDS,
 	isInferError,
+	KERNEL_PROGRAM,
 	PASS_PROGRAMS,
 	PASS_SHAPES,
+	PASS_SKINNY_RANK,
+	PASS_SKINNY_SPAN,
+	PEER_MAGIC,
+	PEER_SLOTS,
+	PEER_VERSION,
 	resolvePassProgram,
+	RING_FIELDS,
+	RING_LIMIT,
+	RING_SLOTS,
+	RING_STRIDE,
+	ROUND_ROWS,
+	SHA256_ROUNDS,
+	SHA256_WORDS,
+	THREAD_OPCODES,
+	THREAD_SPIN_MS,
+	VERDICT_STATUSES,
 } from '@src/core'
 import type {
 	BackwardPassProgram,
@@ -57,8 +82,8 @@ const SELECTORS: ReadonlyArray<{
 }> = [
 	{ program: 'multiply', word: 7, modes: COUNTS },
 	{ program: 'transpose', word: 8, modes: COUNTS },
-	{ program: 'expert', word: 15, modes: [0, 1, 2] },
-	{ program: 'expertGate', word: 18, modes: [0, 1] },
+	{ program: 'expert', word: 15, modes: [0, 1, 2, 3] },
+	{ program: 'expertGate', word: 18, modes: [0, 1, 2] },
 	{ program: 'rotate', word: 9, modes: [0, 1, 2] },
 	{ program: 'lora', word: 0, modes: [0, 1] },
 	{ program: 'select', word: 0, modes: [0, 1, 2, 3] },
@@ -113,6 +138,31 @@ const PROGRAMS: readonly WGSLProgram[] = [...FREE, ...FAMILY_PROGRAMS]
 
 const SHAPES: Readonly<Record<string, WGSLStruct>> = PASS_SHAPES
 
+const NEITHER = { extensions: { f16: false, subgroups: false } }
+
+const NATIVE_TILES: readonly WGSLProgram[] = [
+	FORWARD_FAMILIES.expert.Q4_K.tile32,
+	FORWARD_FAMILIES.expert.Q6_K.tile32,
+	FORWARD_FAMILIES.expertGate.Q4_K.tile32,
+]
+
+const EXPERT_TWINS: readonly WeightFormat[] = ['F32', 'BF16', 'Q8_0', 'Q5_0']
+
+const GATE_TWINS: readonly WeightFormat[] = ['F32', 'BF16', 'Q8_0', 'Q5_0', 'Q6_K']
+
+const TWINS: ReadonlyArray<readonly [tile: WGSLProgram, fast: WGSLProgram, name: string]> = [
+	...EXPERT_TWINS.map((format): readonly [WGSLProgram, WGSLProgram, string] => [
+		FORWARD_FAMILIES.expert[format].tile32,
+		FORWARD_FAMILIES.expert[format].fast,
+		`expert.${format}.tile32`,
+	]),
+	...GATE_TWINS.map((format): readonly [WGSLProgram, WGSLProgram, string] => [
+		FORWARD_FAMILIES.expertGate[format].tile32,
+		FORWARD_FAMILIES.expertGate[format].fast,
+		`expertGate.${format}.tile32`,
+	]),
+]
+
 const BUFFERS: readonly GPUBuffer[] = [
 	Object.create(null),
 	Object.create(null),
@@ -120,11 +170,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 46 format-free programs and 84 family programs, 130 forward programs in all', () => {
-		expect(FREE).toHaveLength(46)
-		expect(FAMILY_PROGRAMS).toHaveLength(84)
-		expect(PROGRAMS).toHaveLength(130)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(130)
+	it('counts 47 format-free programs and 96 family programs, 143 forward programs in all', () => {
+		expect(FREE).toHaveLength(47)
+		expect(FAMILY_PROGRAMS).toHaveLength(96)
+		expect(PROGRAMS).toHaveLength(143)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(143)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -158,10 +208,11 @@ describe('FORWARD_PROGRAMS', () => {
 			['deltaPrep', ['main']],
 			['deltaGateNorm', ['main']],
 			['routeFused', ['main']],
+			['expertBucket', ['main']],
 		])
 	})
 
-	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer and routeFused at 256', () => {
+	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer, routeFused, and expertBucket at 256', () => {
 		const readings = Object.entries<Readonly<Record<string, WGSLProgram>>>(
 			FORWARD_PROGRAMS,
 		).flatMap(([program, entries]) =>
@@ -173,7 +224,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(46)
+		expect(readings).toHaveLength(47)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -181,7 +232,7 @@ describe('FORWARD_PROGRAMS', () => {
 				([program, entries]) =>
 					Object.keys(entries).map(() => [
 						'main',
-						program === 'outer' || program === 'routeFused' ? [256, 1, 1] : [64, 1, 1],
+						['outer', 'routeFused', 'expertBucket'].includes(program) ? [256, 1, 1] : [64, 1, 1],
 						'shape',
 						true,
 					]),
@@ -364,7 +415,7 @@ describe('FORWARD_PROGRAMS', () => {
 	})
 
 	it.for(EXTENSIONS)(
-		'renders all 130 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
+		'renders all 143 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = PROGRAMS.filter((program) =>
 				/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(
@@ -458,7 +509,7 @@ describe('FORWARD_PROGRAMS', () => {
 })
 
 describe('resolvePassProgram', () => {
-	it('covers every dispatch of the 30 pass programs', () => {
+	it('covers every dispatch of the 31 pass programs', () => {
 		const readings = DISPATCHES.map((dispatch) => {
 			const selection = resolvePassProgram(dispatch)
 			return [selection.program, selection.entry]
@@ -539,8 +590,8 @@ describe('resolvePassProgram', () => {
 			),
 		)
 		expect(entries).toStrictEqual([
-			['main', 'gradient', 'fast'],
-			['main', 'fast'],
+			['main', 'gradient', 'fast', 'tile32'],
+			['main', 'fast', 'tile32'],
 			['main', 'inverse', 'shift'],
 			['project', 'accumulate'],
 			['argmax1', 'argmax2', 'topk1', 'topk2'],
@@ -700,6 +751,7 @@ describe('buildPassValues', () => {
 		{ program: 'rotate', members: 9 },
 		{ program: 'route', members: 12 },
 		{ program: 'expert', members: 15 },
+		{ program: 'expertGate', members: 18 },
 		{ program: 'copy', members: 6 },
 		{ program: 'convolve', members: 7 },
 		{ program: 'recur', members: 11 },
@@ -752,6 +804,17 @@ describe('buildPassBuffers', () => {
 			program: FORWARD_PROGRAMS.adamw.norm,
 			slots: ['params', 'grads', 'firsts', 'seconds', 'scalars'],
 		},
+		{ count: 2, program: FORWARD_PROGRAMS.expertBucket.main, slots: ['state', 'buckets'] },
+		{
+			count: 3,
+			program: FORWARD_FAMILIES.expert.Q4_K.tile32,
+			slots: ['state', 'weights', 'buckets'],
+		},
+		{
+			count: 4,
+			program: FORWARD_FAMILIES.expertGate.Q4_K.tile32,
+			slots: ['state', 'gateWeights', 'upWeights', 'buckets'],
+		},
 	])(
 		'binds the $count slots of $program.name to the ranges its bindings name',
 		({ program, slots }) => {
@@ -795,6 +858,341 @@ describe('buildPassBuffers', () => {
 	})
 })
 
+describe('expertBucket and tile32 programs', () => {
+	it('declares the expertBucket shape as six words in planner order', () => {
+		expect(PASS_SHAPES.expertBucket.members.map((member) => member.name)).toStrictEqual([
+			'routes',
+			'items',
+			'experts',
+			'maxTiles',
+			'tileM',
+			'used',
+		])
+		expect(PASS_SHAPES.expertBucket.size).toBe(24)
+		expect(buildPassValues(PASS_SHAPES.expertBucket, [64, 128, 40, 44, 32, 8])).toStrictEqual({
+			routes: 64,
+			items: 128,
+			experts: 40,
+			maxTiles: 44,
+			tileM: 32,
+			used: 8,
+		})
+	})
+
+	it('binds expertBucket.main to read-only state words and read-write bucket words at 256 invocations', () => {
+		const program = FORWARD_PROGRAMS.expertBucket.main
+		expect(program.name).toBe('expertBucket.main')
+		expect(program.entry.size).toStrictEqual([256, 1, 1])
+		expect(program.uniform.name).toBe('shape')
+		expect(program.uniform.struct).toBe(PASS_SHAPES.expertBucket)
+		expect(program.slots).toStrictEqual({
+			state: { access: 'read', element: 'u32' },
+			buckets: { access: 'read_write', element: 'u32' },
+		})
+		expect(Object.keys(program.slots)).toStrictEqual(['state', 'buckets'])
+	})
+
+	it('writes the bucket header, tile triples, and sorted items at the locked word offsets', () => {
+		const source = renderWGSLProgram(FORWARD_PROGRAMS.expertBucket.main, NEITHER)
+		expect(
+			[
+				'var<workgroup> wCounts: array<atomic<u32>, 256>;',
+				'var<workgroup> wCursors: array<atomic<u32>, 256>;',
+				'if (e < shape.experts && e < 256u)',
+				'let itemsBase = 4u + shape.maxTiles * 3u;',
+				'buckets[0u] = tIdx;',
+				'buckets[1u] = itemsBase;',
+				'buckets[2u] = 0u;',
+				'buckets[3u] = 0u;',
+				'buckets[4u + tIdx * 3u] = e;',
+				'buckets[4u + tIdx * 3u + 1u] = cur;',
+				'buckets[4u + tIdx * 3u + 2u] = take;',
+				'buckets[4u + k * 3u + 2u] = 0u;',
+				'buckets[itemsBase + pos] = i;',
+			].filter((line) => !source.includes(line)),
+		).toStrictEqual([])
+		expect(source).not.toContain('512u')
+		expect(source).not.toContain('64u + ')
+		expect(source).not.toContain('active')
+	})
+
+	it('binds each native tile32 program in the locked slot order at 256 invocations', () => {
+		expect(NATIVE_TILES.map((program) => [program.name, Object.keys(program.slots)])).toStrictEqual(
+			[
+				['expert.Q4_K.tile32', ['state', 'weights', 'buckets']],
+				['expert.Q6_K.tile32', ['state', 'weights', 'buckets']],
+				['expertGate.Q4_K.tile32', ['state', 'gateWeights', 'upWeights', 'buckets']],
+			],
+		)
+		expect(NATIVE_TILES.map((program) => program.slots)).toStrictEqual([
+			{
+				state: { access: 'read_write', element: 'u32' },
+				weights: { access: 'read', element: 'u32' },
+				buckets: { access: 'read', element: 'u32' },
+			},
+			{
+				state: { access: 'read_write', element: 'u32' },
+				weights: { access: 'read', element: 'u32' },
+				buckets: { access: 'read', element: 'u32' },
+			},
+			{
+				state: { access: 'read_write', element: 'u32' },
+				gateWeights: { access: 'read', element: 'u32' },
+				upWeights: { access: 'read', element: 'u32' },
+				buckets: { access: 'read', element: 'u32' },
+			},
+		])
+		expect(
+			NATIVE_TILES.map((program) => [
+				program.entry.size,
+				program.uniform.name,
+				program.uniform.struct,
+			]),
+		).toStrictEqual([
+			[[256, 1, 1], 'expert', PASS_SHAPES.expert],
+			[[256, 1, 1], 'expert', PASS_SHAPES.expert],
+			[[256, 1, 1], 'shape', PASS_SHAPES.expertGate],
+		])
+	})
+
+	it.for(EXTENSIONS)(
+		'reads the tile metadata and sorted items of each native tile32 program at the locked offsets under $label',
+		({ extensions }) => {
+			const sources = NATIVE_TILES.map((program) => renderWGSLProgram(program, { extensions }))
+			expect(
+				sources.map((source) =>
+					[
+						'let tileIdx = dispatch.workgroup_id.y;',
+						'let rowBase = dispatch.workgroup_id.x * 32u;',
+						'let tileLen = buckets[4u + tileIdx * 3u + 2u];',
+						'if (tileLen == 0u) {',
+						'let chosen = buckets[4u + tileIdx * 3u];',
+						'let tileStart = buckets[4u + tileIdx * 3u + 1u];',
+						'let itemsBase = buckets[1u];',
+						'it = buckets[itemsBase + tileStart + local];',
+					].filter((line) => !source.includes(line)),
+				),
+			).toStrictEqual([[], [], []])
+			expect(sources.map((source) => source.includes('512u'))).toStrictEqual([false, false, false])
+		},
+	)
+
+	it('carries each non-native tile32 program on its format fast twin under its own name', () => {
+		expect(TWINS).toHaveLength(9)
+		expect(TWINS.map(([tile]) => tile.name)).toStrictEqual(TWINS.map(([, , name]) => name))
+		expect(
+			TWINS.map(([tile]) => [tile.entry, tile.slots, Object.keys(tile.slots), tile.uniform]),
+		).toStrictEqual(
+			TWINS.map(([, fast]) => [fast.entry, fast.slots, Object.keys(fast.slots), fast.uniform]),
+		)
+		expect(TWINS.map(([tile]) => tile.fragments)).toStrictEqual(
+			TWINS.map(([, fast]) => fast.fragments),
+		)
+	})
+
+	it('counts four expert entries and three expertGate entries in each weight format', () => {
+		expect(
+			FORMATS.map((format) => [
+				Object.keys(FORWARD_FAMILIES.expert[format]),
+				Object.keys(FORWARD_FAMILIES.expertGate[format]),
+			]),
+		).toStrictEqual(
+			FORMATS.map(() => [
+				['main', 'gradient', 'fast', 'tile32'],
+				['main', 'fast', 'tile32'],
+			]),
+		)
+	})
+
+	it('resolves expertBucket to main and the tile32 selector words to the tile32 programs in every format', () => {
+		expect(
+			FORMATS.map((format) => [
+				resolvePassProgram({
+					program: 'expertBucket',
+					format,
+					bindings: [],
+					groups: GROUPS,
+					parameters: WORDS,
+				}),
+				resolvePassProgram({
+					program: 'expert',
+					format,
+					bindings: [],
+					groups: GROUPS,
+					parameters: WORDS.map((value, at) => (at === 15 ? 3 : value)),
+				}),
+				resolvePassProgram({
+					program: 'expertGate',
+					format,
+					bindings: [],
+					groups: GROUPS,
+					parameters: WORDS.map((value, at) => (at === 18 ? 2 : value)),
+				}),
+			]),
+		).toStrictEqual(
+			FORMATS.map((format) => [
+				{ program: 'expertBucket', entry: 'main' },
+				{ program: 'expert', entry: 'tile32', format },
+				{ program: 'expertGate', entry: 'tile32', format },
+			]),
+		)
+	})
+})
+
+describe('round and digest constants', () => {
+	it('bounds a round at 9 rows, more than the drafter default of 2 tokens plus the sampled one', () => {
+		expect(ROUND_ROWS).toBe(9)
+		expect(DRAFT_COUNT).toBe(2)
+		expect(DRAFTER_COUNT).toBe(DRAFT_COUNT)
+		expect(DRAFT_COUNT + 1).toBeLessThanOrEqual(ROUND_ROWS)
+	})
+
+	it('holds the 64 SHA-256 round constants as signed words with the bits of SHA256_ROUNDS', () => {
+		expect(SHA256_WORDS).toBeInstanceOf(Int32Array)
+		expect(SHA256_WORDS).toHaveLength(64)
+		expect([...SHA256_WORDS].map((word) => word >>> 0)).toStrictEqual([...SHA256_ROUNDS])
+		expect(SHA256_WORDS[0]).toBe(0x428a2f98)
+		expect(SHA256_WORDS[63]).toBe(0xc67178f2 | 0)
+	})
+})
+
+describe('peer and host constants', () => {
+	it('opens a peer frame with the little-endian bytes of OKP1 at version 1, and keeps 8 peer slots and 64 sparse ids', () => {
+		const header = new DataView(new ArrayBuffer(4))
+		header.setUint32(0, PEER_MAGIC, true)
+		expect(PEER_MAGIC).toBe(0x3150_4b4f)
+		expect(new TextDecoder().decode(header.buffer)).toBe('OKP1')
+		expect([PEER_VERSION, PEER_SLOTS, DRAFT_SPARSE_LIMIT]).toStrictEqual([1, 8, 64])
+	})
+
+	it('lists the host modes, sides, SIMD levels, refusals, verdict statuses, and delta formats in order, each frozen', () => {
+		const lists = [
+			HOST_MODES,
+			HOST_SIDES,
+			HOST_SIMDS,
+			HOST_REFUSALS,
+			VERDICT_STATUSES,
+			DELTA_FORMATS,
+		]
+		expect(lists.map((list) => [...list])).toStrictEqual([
+			['local', 'remote', 'draft', 'verify'],
+			['local', 'remote'],
+			['relaxed', 'fixed', 'none'],
+			['binding', 'memory', 'latency', 'slope'],
+			['settled', 'missing'],
+			['F32', 'F16', 'Q8_0'],
+		])
+		expect(lists.every((list) => Object.isFrozen(list))).toBe(true)
+	})
+})
+
+describe('KERNEL_PROGRAM', () => {
+	it('bounds worker spinning to active subsets or pools of at most four workers within THREAD_SPIN_MS', () => {
+		expect(KERNEL_PROGRAM.source).toContain(
+			'busy = hasFast && end > start && (active < setup.size || setup.size <= 4)\n',
+		)
+		expect(KERNEL_PROGRAM.source).toContain(`>= ${THREAD_SPIN_MS}`)
+	})
+
+	it('dispatches every share through one fixed-arity call over arities 1, 2, 3, 5, 6, 7, 8, 9, and 12, with no argument array and no spread', () => {
+		const { source } = KERNEL_PROGRAM
+		expect(source).toContain('function call(fn, count, source, base, start, end) {')
+		expect(source).toContain('switch (count) {')
+		const cases = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].filter((count) =>
+			source.includes(`\t\t\tcase ${count}:\n`),
+		)
+		expect(cases).toStrictEqual([1, 2, 3, 5, 6, 7, 8, 9, 12])
+		expect(source).toContain(
+			'fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], from[at + 5], from[at + 6], from[at + 7], from[at + 8], from[at + 9], from[at + 10], from[at + 11], start, end)',
+		)
+		expect(source).toContain("throw new Error('Unsupported kernel arity: ' + count)")
+		expect(source).toContain('arity[code] = fn.length - 2')
+		expect(source).not.toContain('...values')
+		expect(source).not.toContain('const values = []')
+		expect(source).toContain(
+			`call(fns[opcode], Atomics.load(control, ${CONTROL_SLOTS.arity}), control, ${CONTROL_SLOTS.arguments}, start, end)`,
+		)
+		expect(source).toContain('call(fns[op], arity[op], plan, pBase + 5, start, end)')
+	})
+
+	it('inlines the computeShare formula and serves THREAD_OPCODES.ring over the ring slots and descriptor fields', () => {
+		const { source } = KERNEL_PROGRAM
+		expect(source).toContain(
+			'function computeShare(total, index, shares, band) {\n\t\treturn Math.min(total, band * Math.floor((index * Math.ceil(total / band)) / shares))\n\t}',
+		)
+		expect(source).toContain(`opcode === ${THREAD_OPCODES.ring}`)
+		expect(source).toContain(`code === ${THREAD_OPCODES.stop} || code === ${THREAD_OPCODES.ring}`)
+		expect(source).toContain(`new Int32Array(${RING_LIMIT * 17})`)
+		expect(source).toContain(`k * ${RING_STRIDE}`)
+		expect(
+			[
+				`const ringLengthSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.length}`,
+				`const ringParticipantsSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.participants}`,
+				`const ringSpinSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.spin}`,
+				`const ringAbortSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.abort}`,
+				`const ringSleepersSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.sleepers}`,
+				`const ringProgressSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.progress}`,
+				`const ringArrivedSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.arrived}`,
+				`rBase + ${RING_FIELDS.shares}`,
+				`rBase + ${RING_FIELDS.opcode}`,
+				`rBase + ${RING_FIELDS.total}`,
+				`rBase + ${RING_FIELDS.band}`,
+				`rBase + ${RING_FIELDS.arguments} + slot`,
+			].filter((text) => !source.includes(text)),
+		).toStrictEqual([])
+		// A worker counts itself done on its last planned command before it arrives at that barrier.
+		const counted = source.indexOf(
+			`if (p === planCount - 1) {\n\t\t\t\t\tif (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === workerCount`,
+		)
+		const arrived = source.indexOf(
+			'if (Atomics.add(control, ringArrivedSlot, 1) + 1 === totalShares)',
+		)
+		expect(counted).toBeGreaterThan(0)
+		expect(arrived).toBeGreaterThan(counted)
+		expect(source).toContain('busy = hasFast && ringSpin === 1')
+	})
+})
+
+describe('ring and skinny constants', () => {
+	it('numbers the activate, bias, center, copy, and ring opcodes from 27 after experts', () => {
+		expect(Object.isFrozen(THREAD_OPCODES)).toBe(true)
+		expect([
+			THREAD_OPCODES.experts,
+			THREAD_OPCODES.activate,
+			THREAD_OPCODES.bias,
+			THREAD_OPCODES.center,
+			THREAD_OPCODES.copy,
+			THREAD_OPCODES.ring,
+		]).toStrictEqual([26, 27, 28, 29, 30, 31])
+		expect(new Set(Object.values(THREAD_OPCODES)).size).toBe(Object.keys(THREAD_OPCODES).length)
+	})
+
+	it('lays out the ring words from the control arguments and the descriptor fields, each frozen', () => {
+		expect(RING_SLOTS).toStrictEqual({
+			length: 0,
+			participants: 1,
+			spin: 2,
+			abort: 3,
+			sleepers: 4,
+			progress: 5,
+			arrived: 6,
+		})
+		expect(RING_FIELDS).toStrictEqual({ opcode: 0, shares: 1, total: 2, band: 3, arguments: 4 })
+		expect([Object.isFrozen(RING_SLOTS), Object.isFrozen(RING_FIELDS)]).toStrictEqual([true, true])
+		expect(CONTROL_SLOTS.arguments + RING_SLOTS.arrived).toBeLessThan(CONTROL_SLOTS.bounds)
+	})
+
+	it('holds 64 ring commands of 16 words, twelve of them kernel arguments, in 4096 bytes', () => {
+		expect([RING_LIMIT, RING_STRIDE]).toStrictEqual([64, 16])
+		expect(RING_STRIDE - RING_FIELDS.arguments).toBe(12)
+		expect(RING_LIMIT * RING_STRIDE * 4).toBe(4096)
+	})
+
+	it('bounds the skinny short axis at 16 and the long axis at 256', () => {
+		expect([PASS_SKINNY_RANK, PASS_SKINNY_SPAN]).toStrictEqual([16, 256])
+	})
+})
+
 const BACKWARD_MODULES: ReadonlyMap<string, readonly WGSLProgram[]> = new Map(
 	Object.entries<Readonly<Record<string, WGSLProgram>>>(BACKWARD_PROGRAMS).map(
 		([name, entries]): [string, readonly WGSLProgram[]] => [name, Object.values(entries)],
@@ -822,15 +1220,17 @@ const BACKWARD_FIELDS: ReadonlyArray<{
 	{ module: 'scatterEmb', fields: 4 },
 	{ module: 'scaleCopy', fields: 8 },
 	{ module: 'mixtureBwd', fields: 19 },
+	{ module: 'skinnyMultiply', fields: 8 },
+	{ module: 'skinnyTranspose', fields: 10 },
 ]
 
 const BOTH = { extensions: { f16: true, subgroups: true } }
 
 describe('BACKWARD_PROGRAMS', () => {
-	it('counts 39 distinct backward programs across 13 modules, each a 64-invocation workgroup', () => {
-		expect(BACKWARD_MODULES.size).toBe(13)
-		expect(BACKWARD).toHaveLength(39)
-		expect(new Set(BACKWARD.map((program) => program.name)).size).toBe(39)
+	it('counts 41 distinct backward programs across 15 modules, each a 64-invocation workgroup', () => {
+		expect(BACKWARD_MODULES.size).toBe(15)
+		expect(BACKWARD).toHaveLength(41)
+		expect(new Set(BACKWARD.map((program) => program.name)).size).toBe(41)
 		expect(BACKWARD.map((program) => program.entry.size)).toStrictEqual(
 			BACKWARD.map(() => [64, 1, 1]),
 		)
@@ -846,7 +1246,7 @@ describe('BACKWARD_PROGRAMS', () => {
 				built.uniform.name,
 			]),
 		)
-		expect(readings).toHaveLength(39)
+		expect(readings).toHaveLength(41)
 		expect(
 			readings.every(
 				([named, entry, uniform]) => named === true && entry === 'main' && uniform === 'shape',
@@ -892,6 +1292,8 @@ describe('BACKWARD_PROGRAMS', () => {
 			['scatterEmb', ['main']],
 			['scaleCopy', ['main']],
 			['mixtureBwd', ['combine', 'router', 'gather', 'outer']],
+			['skinnyMultiply', ['main']],
+			['skinnyTranspose', ['main']],
 		])
 	})
 
@@ -952,10 +1354,18 @@ describe('BACKWARD_PROGRAMS', () => {
 			})),
 		)
 		expect(BACKWARD_PROGRAMS.swigluBwd.main.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.skinnyMultiply.main.slots).toStrictEqual({
+			state: floats,
+			weights: words,
+		})
+		expect(BACKWARD_PROGRAMS.skinnyTranspose.main.slots).toStrictEqual({
+			state: floats,
+			weights: words,
+		})
 	})
 
 	it.for(EXTENSIONS)(
-		'renders all 39 backward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
+		'renders all 41 backward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = BACKWARD.filter((program) =>
 				/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(
@@ -1027,6 +1437,20 @@ describe('BACKWARD_PROGRAMS', () => {
 				(program) => program.name,
 			),
 		).toStrictEqual([])
+	})
+
+	it('mirrors the multiply and transpose shapes in the skinny programs and renders them without subgroups', () => {
+		expect(BACKWARD_SHAPES.skinnyMultiply.members).toStrictEqual(PASS_SHAPES.multiply.members)
+		expect(BACKWARD_SHAPES.skinnyTranspose.members).toStrictEqual(PASS_SHAPES.transpose.members)
+		const { skinnyMultiply, skinnyTranspose } = BACKWARD_PROGRAMS
+		const programs = [skinnyMultiply.main, skinnyTranspose.main]
+		const sources = programs.map((program) => renderWGSLProgram(program, BOTH))
+		const features = sources.map((source) => /subgroup[A-Z]|sumPartials|\bf16\b/u.test(source))
+		const barriers = sources.map((source) => source.split('workgroupBarrier()').length - 1)
+		const parts = sources.map((source) => source.includes('parts: array<f32, 1024>'))
+		expect(features).toStrictEqual([false, false])
+		expect(barriers).toStrictEqual([1, 1])
+		expect(parts).toStrictEqual([true, true])
 	})
 
 	it('links each deltaDecayBwd program to WGSL_MATH once', () => {

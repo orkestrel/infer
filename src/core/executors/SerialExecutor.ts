@@ -1,7 +1,11 @@
 import type {
+	ActivateCommand,
 	AddCommand,
 	AttendCommand,
+	BiasCommand,
+	CenterCommand,
 	ConvolveCommand,
+	CopyCommand,
 	DecayCommand,
 	ExecutorContext,
 	ExecutorInterface,
@@ -181,6 +185,42 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	add(command: AddCommand): void {
 		requireKernel(this.#kernel, this.#destroyed).add(command, 0, command.length)
+	}
+
+	/**
+	 * Copies strided rows of kernel memory on the calling thread, keeping every bit pattern.
+	 *
+	 * @param command - The row copy command
+	 */
+	copy(command: CopyCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).copy(command, 0, command.count)
+	}
+
+	/**
+	 * Applies the table GELU in place over a vision encoder's slice on the calling thread.
+	 *
+	 * @param command - The activation command
+	 */
+	activate(command: ActivateCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).activate(command, 0, command.length)
+	}
+
+	/**
+	 * Adds a bias vector in place to every row on the calling thread.
+	 *
+	 * @param command - The bias command
+	 */
+	bias(command: BiasCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).bias(command, 0, command.count)
+	}
+
+	/**
+	 * Runs layer normalization with gain and bias over every row on the calling thread.
+	 *
+	 * @param command - The layer normalization command
+	 */
+	center(command: CenterCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).center(command, 0, command.rows)
 	}
 
 	/**

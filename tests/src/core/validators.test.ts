@@ -14,6 +14,7 @@ import {
 	isArchitectureScales,
 	isCacheState,
 	isCompactDither,
+	isDeltaSnapshot,
 	isDeltaState,
 	isDrafter,
 	isEncoder,
@@ -44,12 +45,22 @@ import {
 	KERNEL_PROGRAM,
 	SEED_LIMIT,
 	UTF8_ENCODER,
+	isExecutorContext,
+	isForwardFault,
+	isForwardReply,
+	isForwardRequest,
+	isForwardSequence,
+	isForwardSetup,
+	isMatrixLayout,
+	isWeightLayout,
 } from '@src/core'
 import { holds, isRecord } from '@orkestrel/contract'
 import { captureError, createHostileValues } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	buildAdapterPair,
+	buildTinyBase,
+	createBackboneOptions,
 	MALFORMED_PROGRAMS,
 	SilentPager,
 	SLOT_PROGRAM,
@@ -724,5 +735,161 @@ describe('MoE validators', () => {
 				values: new Float32Array(4 * 32),
 			}),
 		).toBe(false)
+	})
+})
+
+describe('forward wire guards', () => {
+	it('admits a base weight layout, its matrices, and its executor context, and refuses broken copies', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		const { weights, context } = options
+		const { memory, ...rest } = context
+		expect([
+			isWeightLayout(weights),
+			isMatrixLayout(weights.embedding),
+			isExecutorContext(context),
+			isWeightLayout({ ...weights, length: 'long' }),
+			isMatrixLayout({}),
+			isExecutorContext(rest),
+			isExecutorContext({ ...context, strict: 1 }),
+		]).toStrictEqual([true, true, true, false, false, false, false])
+		expect(memory.buffer.byteLength).toBeGreaterThan(0)
+		await options.executor.destroy()
+	})
+
+	it('admits sequences, faults, setups, requests, and replies of the wire shapes, and refuses others', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		const { weights, context } = options
+		const { memory, ...rest } = context
+		const image = {
+			grid: { width: 2, height: 2, columns: 1, rows: 1 },
+			values: new Float32Array(4),
+		}
+		const bytes = new Uint8Array(8)
+		expect([
+			isForwardSequence([1, 2, { ...image, digest: 'a'.repeat(64) }]),
+			isForwardSequence([1, '2']),
+			isForwardFault({ code: 'HOST', message: 'No WebGPU.' }),
+			isForwardFault({ code: 'LOST', message: 'gone' }),
+			isForwardSetup({ context, weights }),
+			isForwardSetup({ context: rest, weights, bytes, offset: 0, runtime: 'kernel' }),
+			isForwardSetup({ context: rest, weights }),
+			isForwardSetup({ context, weights, stop: new SharedArrayBuffer(2) }),
+			isForwardRequest({ id: 1, command: 'save', input: { rows: 1 } }),
+			isForwardRequest({ id: 2, command: 'abort', target: 1 }),
+			isForwardRequest({ id: 2, command: 'abort' }),
+			isForwardRequest({ id: 0, command: 'save' }),
+			isForwardReply({ id: 1, outcome: 'value', value: new Float32Array(2) }),
+			isForwardReply({ id: 1, outcome: 'value' }),
+			isForwardReply({ id: 1, outcome: 'fault', error: { code: 'ABORT', message: 'stopped' } }),
+			isForwardReply({ id: 1, outcome: 'pass' }),
+			isForwardReply({
+				id: 1,
+				outcome: 'value',
+				value: { logits: [], pages: [bytes], deltas: [undefined], evictedDeltas: [3] },
+			}),
+			isForwardReply({ id: 1, outcome: 'fault', fault: { code: 'ABORT', message: 'stopped' } }),
+			isForwardReply({ id: 1, outcome: 'done' }),
+		]).toStrictEqual([
+			true,
+			false,
+			true,
+			false,
+			true,
+			true,
+			false,
+			false,
+			true,
+			true,
+			false,
+			false,
+			true,
+			true,
+			true,
+			true,
+			true,
+			false,
+			false,
+		])
+		expect(memory.buffer.byteLength).toBeGreaterThan(0)
+		await options.executor.destroy()
+	})
+})
+
+describe('isDeltaSnapshot', () => {
+	it('admits F16, F32, and opt-in Q8_0 records with one matrix per window', () => {
+		expect([
+			isDeltaSnapshot({
+				past: 2,
+				format: 'F16',
+				windows: [new Uint16Array(4)],
+				matrices: [new Uint16Array(8)],
+			}),
+			isDeltaSnapshot({
+				past: 0,
+				format: 'F32',
+				windows: [new Float32Array(4)],
+				matrices: [new Float32Array(8)],
+			}),
+			isDeltaSnapshot({
+				past: 3,
+				format: 'Q8_0',
+				windows: [new Uint8Array(6), new Uint8Array(34)],
+				matrices: [new Uint8Array(10), new Uint8Array(68)],
+			}),
+			isDeltaSnapshot({ past: 0, format: 'Q8_0', windows: [], matrices: [] }),
+		]).toStrictEqual([true, true, true, true])
+	})
+
+	it('refuses Q8_0 records with unmatched counts, wrong entry types, or shared buffers', () => {
+		expect([
+			isDeltaSnapshot({
+				past: 3,
+				format: 'Q8_0',
+				windows: [new Uint8Array(6)],
+				matrices: [new Uint8Array(10), new Uint8Array(10)],
+			}),
+			isDeltaSnapshot({
+				past: 3,
+				format: 'Q8_0',
+				windows: [new Uint16Array(3)],
+				matrices: [new Uint8Array(10)],
+			}),
+			isDeltaSnapshot({
+				past: 3,
+				format: 'Q8_0',
+				windows: [new Uint8Array(6)],
+				matrices: [new Float32Array(2)],
+			}),
+			isDeltaSnapshot({
+				past: 3,
+				format: 'Q8_0',
+				windows: [new Uint8Array(new SharedArrayBuffer(6))],
+				matrices: [new Uint8Array(10)],
+			}),
+			isDeltaSnapshot({
+				past: -1,
+				format: 'Q8_0',
+				windows: [new Uint8Array(6)],
+				matrices: [new Uint8Array(10)],
+			}),
+			isDeltaSnapshot({
+				past: 3,
+				format: 'Q4_0',
+				windows: [new Uint8Array(6)],
+				matrices: [new Uint8Array(10)],
+			}),
+			isDeltaSnapshot({
+				past: 3,
+				format: 'F16',
+				windows: [new Uint8Array(6)],
+				matrices: [new Uint8Array(10)],
+			}),
+		]).toStrictEqual([false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isDeltaSnapshot(value)).not.toThrow()
+		}
 	})
 })

@@ -123,6 +123,7 @@ import {
 	resolveArchitectureScales,
 	resolvePassProgram,
 	resolveSectionTargets,
+	resolveSkinnyPass,
 	selectLisaLayers,
 	widenTensor,
 	wrapWGSLError,
@@ -950,6 +951,8 @@ export class GraphicsBackward implements BackwardInterface {
 			'deltaRecurBwd',
 			'deltaDecayBwd',
 			'mixtureBwd',
+			'skinnyMultiply',
+			'skinnyTranspose',
 		]
 		const deltaPrograms = ['unitBwd', 'convolveBwd', 'deltaRecurBwd', 'deltaDecayBwd']
 		const core: ReadonlyArray<Exclude<PassProgram, PassFamily>> = [
@@ -2427,6 +2430,18 @@ export class GraphicsBackward implements BackwardInterface {
 
 	// Dispatches one core PassDispatch onto the batch.
 	#dispatchCorePass(batch: WGSLBatchInterface, dispatch: PassDispatch): void {
+		const skinny = resolveSkinnyPass(dispatch, this.#limits.groups, this.#context.strict)
+		if (skinny !== undefined) {
+			this.#dispatchBackwardPass(
+				batch,
+				skinny.program,
+				'main',
+				dispatch.bindings,
+				dispatch.parameters,
+				skinny.groups,
+			)
+			return
+		}
 		this.#encodeProgram(
 			batch,
 			this.#selectCoreProgram(dispatch),

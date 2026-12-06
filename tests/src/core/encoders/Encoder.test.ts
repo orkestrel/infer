@@ -1,9 +1,13 @@
-import { captureError, requireValue } from '@orkestrel/test'
+import type { ActivateCommand, AddCommand, BiasCommand, CenterCommand } from '@src/core'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import { renderWGSLProgram, WGSLError } from '@orkestrel/wgsl'
 import {
+	buildGELUTable,
 	buildVisionBuffers,
 	buildVisionValues,
 	computeProjectorLayout,
+	computeTableGELU,
+	computeVisionLayout,
 	createEncoder,
 	createSerialExecutor,
 	digestBytes,
@@ -18,6 +22,7 @@ import {
 	VISION_PROGRAMS,
 	VISION_SHAPES,
 	wrapWGSLError,
+	writeLayerNormRows,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -52,6 +57,52 @@ describe('Encoder', () => {
 			expect(readings).toStrictEqual(grids.map(() => [true, true]))
 		},
 	)
+
+	it('routes each residual sum through the executor add and keeps the reference bits over sequential grids, then destroys cleanly', async () => {
+		const { projector, grids, limit } = requireValue(NARROW, 'the narrow projector')
+		const bytes = buildTinyProjector(projector)
+		const options = await createEncoderOptions(bytes, limit)
+		const { executor } = options
+		const adds = createRecorder<readonly [AddCommand]>()
+		const encoder = new Encoder({
+			...options,
+			executor: {
+				shared: executor.shared,
+				start: async (context, signal) => executor.start(context, signal),
+				multiply: (command) => executor.multiply(command),
+				attend: (command) => executor.attend(command),
+				gate: (command) => executor.gate(command),
+				convolve: (command) => executor.convolve(command),
+				recur: (command) => executor.recur(command),
+				add: (command) => {
+					adds.handler(command)
+					executor.add?.(command)
+				},
+				destroy: async () => executor.destroy(),
+			},
+		})
+		onTestFinished(() => encoder.destroy())
+		// Each block adds twice, and each patch kernel after the first adds once.
+		const perEncode = options.weights.blocks.length * 2 + options.weights.patch.length - 1
+		const readings: Array<readonly [boolean, number]> = []
+		for (const [columns, rows] of grids) {
+			const image = buildTinyImage(projector, columns, rows)
+			const before = adds.count
+			const embedding = await encoder.encode(image)
+			readings.push([
+				matchesBits(embedding.values, computeEncoderReference(bytes, image, true)),
+				adds.count - before,
+			])
+		}
+		expect(readings).toStrictEqual(grids.map(() => [true, perEncode]))
+		// Every sum lands in the one residual region.
+		expect(new Set(adds.calls.map(([command]) => command.base)).size).toBe(1)
+		await encoder.destroy()
+		const [[columns = 1, rows = 1] = []] = grids
+		const image = buildTinyImage(projector, columns, rows)
+		await expect(encoder.encode(image)).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(encoder.destroy()).resolves.toBeUndefined()
+	})
 
 	it('gives each image its own rows and a digest of their bytes, and an image of one pixel changed other rows', async () => {
 		const { projector, grids, limit } = requireValue(NARROW, 'the narrow projector')
@@ -305,4 +356,237 @@ describe('Encoder', () => {
 			isInferError(badLimit) ? badLimit.code : badLimit,
 		]).toStrictEqual(['ARGUMENT', 'DEVICE'])
 	})
+
+	it.for(TINY_PROJECTORS)(
+		'writes the GELU table bit for bit into the memory at the table offset of the $name projector layout, under the weights',
+		async ({ projector, limit }) => {
+			const options = await createEncoderOptions(buildTinyProjector(projector), limit)
+			const layout = computeVisionLayout(options.context.projector, limit)
+			const view = new Float32Array(options.context.memory.buffer)
+			const before = view.slice(layout.table, layout.table + 0x1_0000)
+			const encoder = new Encoder(options)
+			onTestFinished(() => encoder.destroy())
+			const after = view.slice(layout.table, layout.table + 0x1_0000)
+			expect(before.every((value) => value === 0)).toBe(true)
+			expect(matchesBits(after, buildGELUTable())).toBe(true)
+			expect(4 * (layout.table + 0x1_0000)).toBeLessThanOrEqual(layout.weights)
+		},
+	)
+
+	it.for(TINY_PROJECTORS)(
+		'routes every bias, layer normalization, and GELU of the $name projector through the executor members, records nothing for defer or execute, and keeps the reference and fallback bits and digest',
+		async ({ projector, grids, limit }) => {
+			const bytes = buildTinyProjector(projector)
+			const options = await createEncoderOptions(bytes, limit)
+			const plain = await createEncoderOptions(bytes, limit)
+			const { executor } = options
+			const layout = computeVisionLayout(options.context.projector, limit)
+			const view = new Float32Array(options.context.memory.buffer)
+			const words = new Uint32Array(options.context.memory.buffer)
+			const activates = createRecorder<readonly [ActivateCommand]>()
+			const biases = createRecorder<readonly [BiasCommand]>()
+			const centers = createRecorder<readonly [CenterCommand]>()
+			const defers = createRecorder<readonly []>()
+			const executes = createRecorder<readonly []>()
+			const encoder = new Encoder({
+				...options,
+				executor: {
+					shared: executor.shared,
+					start: async (context, signal) => executor.start(context, signal),
+					multiply: (command) => executor.multiply(command),
+					attend: (command) => executor.attend(command),
+					gate: (command) => executor.gate(command),
+					convolve: (command) => executor.convolve(command),
+					recur: (command) => executor.recur(command),
+					add: (command) => executor.add?.(command),
+					activate: (command) => {
+						activates.handler(command)
+						const { target, length } = command
+						const table = view.subarray(layout.table, layout.table + 0x1_0000)
+						for (let index = target; index < target + length; index += 1) {
+							view[index] = computeTableGELU(table, view[index] ?? 0, words[index] ?? 0)
+						}
+					},
+					bias: (command) => {
+						biases.handler(command)
+						const { bias, target, width, count } = command
+						for (let row = 0; row < count; row += 1) {
+							const start = target + row * width
+							for (let lane = 0; lane < width; lane += 1) {
+								view[start + lane] = (view[start + lane] ?? 0) + (view[bias / 4 + lane] ?? 0)
+							}
+						}
+					},
+					center: (command) => {
+						centers.handler(command)
+						const { gain, bias, source, target, rows, width, epsilon } = command
+						writeLayerNormRows(view, gain / 4, bias / 4, source, target, rows, width, epsilon)
+					},
+					defer: defers.handler,
+					execute: executes.handler,
+					destroy: async () => executor.destroy(),
+				},
+			})
+			onTestFinished(() => encoder.destroy())
+			// The fallback executor lacks every optional member, so the calling thread runs each pass.
+			const fallback = new Encoder({
+				...plain,
+				executor: {
+					shared: plain.executor.shared,
+					start: async (context, signal) => plain.executor.start(context, signal),
+					multiply: (command) => plain.executor.multiply(command),
+					attend: (command) => plain.executor.attend(command),
+					gate: (command) => plain.executor.gate(command),
+					convolve: (command) => plain.executor.convolve(command),
+					recur: (command) => plain.executor.recur(command),
+					destroy: async () => plain.executor.destroy(),
+				},
+			})
+			onTestFinished(() => fallback.destroy())
+			const blocks = options.weights.blocks.length
+			// Per encode: a GELU per block and the merger's; the patch bias, four biases per block, and
+			// the merger's two; two layer normalizations per block and the final one.
+			const expected = [blocks + 1, 1 + blocks * 4 + 2, blocks * 2 + 1]
+			const readings: Array<readonly boolean[]> = []
+			const counts: Array<readonly number[]> = []
+			for (const [columns, rows] of grids) {
+				const image = buildTinyImage(projector, columns, rows)
+				const reference = computeEncoderReference(bytes, image, true)
+				const digest = await digestBytes(new Uint8Array(reference.slice().buffer))
+				const activated = activates.count
+				const biased = biases.count
+				const centered = centers.count
+				const embedding = await encoder.encode(image)
+				const alone = await fallback.encode(image)
+				readings.push([
+					matchesBits(embedding.values, reference),
+					matchesBits(embedding.values, alone.values),
+					embedding.digest === digest,
+					embedding.digest === alone.digest,
+				])
+				counts.push([activates.count - activated, biases.count - biased, centers.count - centered])
+			}
+			expect(readings).toStrictEqual(grids.map(() => [true, true, true, true]))
+			expect(counts).toStrictEqual(grids.map(() => expected))
+			expect([defers.count, executes.count]).toStrictEqual([0, 0])
+			const { dimension, epsilon } = encoder.projector
+			const commands = centers.calls.map(([command]) => command)
+			expect(commands).toStrictEqual(
+				commands.map((command) => ({
+					...command,
+					source: layout.residual,
+					target: layout.normed,
+					width: dimension,
+					epsilon,
+				})),
+			)
+		},
+	)
+
+	it.for(TINY_PROJECTORS)(
+		'routes the one member each executor of the $name projector provides, runs the passes it lacks on the calling thread, and keeps the reference bits and digest',
+		async ({ projector, grids, limit }) => {
+			const bytes = buildTinyProjector(projector)
+			const activating = await createEncoderOptions(bytes, limit)
+			const biasing = await createEncoderOptions(bytes, limit)
+			const centering = await createEncoderOptions(bytes, limit)
+			const layout = computeVisionLayout(activating.context.projector, limit)
+			const view = new Float32Array(activating.context.memory.buffer)
+			const words = new Uint32Array(activating.context.memory.buffer)
+			const cells = new Float32Array(biasing.context.memory.buffer)
+			const normed = new Float32Array(centering.context.memory.buffer)
+			const activates = createRecorder<readonly [ActivateCommand]>()
+			const biases = createRecorder<readonly [BiasCommand]>()
+			const centers = createRecorder<readonly [CenterCommand]>()
+			const activator = new Encoder({
+				...activating,
+				executor: {
+					shared: activating.executor.shared,
+					start: async (context, signal) => activating.executor.start(context, signal),
+					multiply: (command) => activating.executor.multiply(command),
+					attend: (command) => activating.executor.attend(command),
+					gate: (command) => activating.executor.gate(command),
+					convolve: (command) => activating.executor.convolve(command),
+					recur: (command) => activating.executor.recur(command),
+					activate: (command) => {
+						activates.handler(command)
+						const { target, length } = command
+						const table = view.subarray(layout.table, layout.table + 0x1_0000)
+						for (let index = target; index < target + length; index += 1) {
+							view[index] = computeTableGELU(table, view[index] ?? 0, words[index] ?? 0)
+						}
+					},
+					destroy: async () => activating.executor.destroy(),
+				},
+			})
+			onTestFinished(() => activator.destroy())
+			const shifter = new Encoder({
+				...biasing,
+				executor: {
+					shared: biasing.executor.shared,
+					start: async (context, signal) => biasing.executor.start(context, signal),
+					multiply: (command) => biasing.executor.multiply(command),
+					attend: (command) => biasing.executor.attend(command),
+					gate: (command) => biasing.executor.gate(command),
+					convolve: (command) => biasing.executor.convolve(command),
+					recur: (command) => biasing.executor.recur(command),
+					bias: (command) => {
+						biases.handler(command)
+						const { bias, target, width, count } = command
+						for (let row = 0; row < count; row += 1) {
+							const start = target + row * width
+							for (let lane = 0; lane < width; lane += 1) {
+								cells[start + lane] = (cells[start + lane] ?? 0) + (cells[bias / 4 + lane] ?? 0)
+							}
+						}
+					},
+					destroy: async () => biasing.executor.destroy(),
+				},
+			})
+			onTestFinished(() => shifter.destroy())
+			const normalizer = new Encoder({
+				...centering,
+				executor: {
+					shared: centering.executor.shared,
+					start: async (context, signal) => centering.executor.start(context, signal),
+					multiply: (command) => centering.executor.multiply(command),
+					attend: (command) => centering.executor.attend(command),
+					gate: (command) => centering.executor.gate(command),
+					convolve: (command) => centering.executor.convolve(command),
+					recur: (command) => centering.executor.recur(command),
+					center: (command) => {
+						centers.handler(command)
+						const { gain, bias, source, target, rows, width, epsilon } = command
+						writeLayerNormRows(normed, gain / 4, bias / 4, source, target, rows, width, epsilon)
+					},
+					destroy: async () => centering.executor.destroy(),
+				},
+			})
+			onTestFinished(() => normalizer.destroy())
+			const readings: Array<readonly boolean[]> = []
+			for (const [columns, rows] of grids) {
+				const image = buildTinyImage(projector, columns, rows)
+				const reference = computeEncoderReference(bytes, image, true)
+				const digest = await digestBytes(new Uint8Array(reference.slice().buffer))
+				const first = await activator.encode(image)
+				const second = await shifter.encode(image)
+				const third = await normalizer.encode(image)
+				readings.push([
+					matchesBits(first.values, reference),
+					first.digest === digest,
+					matchesBits(second.values, reference),
+					second.digest === digest,
+					matchesBits(third.values, reference),
+					third.digest === digest,
+				])
+			}
+			const blocks = activating.weights.blocks.length
+			expect(readings).toStrictEqual(grids.map(() => [true, true, true, true, true, true]))
+			expect([activates.count, biases.count, centers.count]).toStrictEqual([
+				grids.length * (blocks + 1),
+				grids.length * (1 + blocks * 4 + 2),
+				grids.length * (blocks * 2 + 1),
+			])
+		},
+	)
 })

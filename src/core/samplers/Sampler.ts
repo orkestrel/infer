@@ -59,6 +59,7 @@ export class Sampler implements SamplerInterface {
 	readonly #seed: number
 	readonly #random: RandomFunction
 	readonly #mask: SchemaMaskInterface | undefined
+	readonly #options: SamplerOptions
 	#state: MaskState | undefined
 
 	/**
@@ -86,10 +87,31 @@ export class Sampler implements SamplerInterface {
 		this.#random = seededRandom(this.#seed)
 		this.#mask = options.mask
 		this.#state = options.mask?.clear()
+		this.#options = Object.freeze({
+			seed: this.#seed,
+			temperature: this.#temperature,
+			...(this.#topK === undefined ? {} : { topK: this.#topK }),
+			topP: this.#topP,
+			minP: this.#minP,
+			presence: this.#presence,
+			frequency: this.#frequency,
+			repeat: this.#repeat,
+			window: this.#window,
+			...(this.#bias === undefined ? {} : { bias: this.#bias }),
+			...(this.#mask === undefined ? {} : { mask: this.#mask }),
+		})
 	}
 
 	get seed(): number {
 		return this.#seed
+	}
+
+	/**
+	 * Holds the normalized options the sampler draws with, frozen, every default filled in and each
+	 * absent optional key left out, so a speculation forwards the whole chain to its drafter.
+	 */
+	get options(): SamplerOptions {
+		return this.#options
 	}
 
 	/** Holds the configured sampling temperature, `0` for greedy sampling. */

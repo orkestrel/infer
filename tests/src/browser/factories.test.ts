@@ -4,26 +4,36 @@ import {
 	CACHE_STORES,
 	CachedSource,
 	createCachedSource,
-	createGraphicsWorker,
 	createWebThreadHost,
 	createWorkerForward,
-	GraphicsWorker,
 	WebThreadHost,
-	WorkerForward,
+	WORKER_BOOTSTRAP,
 } from '@src/browser'
 import {
+	compileKernel,
 	createBackbone,
+	createForwardWorker,
 	createGraphicsBackward,
 	createGraphicsForward,
 	createSerialExecutor,
 	digestBytes,
+	ForwardWorker,
 	GraphicsBackward,
 	GraphicsForward,
 	HTTPSource,
+	KernelForward,
+	MEMORY_PAGE,
+	PortForward,
 	resolveGraphicsDevice,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { buildTinyBase, createBackboneOptions, createRangeFetch } from '../../setup.js'
+import {
+	buildTinyBase,
+	createBackboneOptions,
+	createRangeFetch,
+	matchesBits,
+	PASS_BLOCK_TOKENS,
+} from '../../setup.js'
 
 // The factory's refusal of a page with no `navigator.gpu` is not driven here: every page this
 // project's browser runs offers WebGPU, and replacing the platform's `gpu` member would test a fake.
@@ -32,6 +42,12 @@ describe('browser factories', () => {
 		const host = createWebThreadHost({ size: 3 })
 		expect(host).toBeInstanceOf(WebThreadHost)
 		expect(host.size).toBe(3)
+	})
+
+	it('holds a bootstrap that imports the module, names createForwardWorker, and posts a THREAD fault', () => {
+		expect(WORKER_BOOTSTRAP).toContain('import(address)')
+		expect(WORKER_BOOTSTRAP).toContain('createForwardWorker')
+		expect(WORKER_BOOTSTRAP).toContain("code: 'THREAD'")
 	})
 
 	it('creates a graphics forward over the page adapter, which predicts a full row of logits', async () => {
@@ -99,10 +115,18 @@ describe('browser factories', () => {
 		expect(first.digest).toBe(await digestBytes(base))
 	})
 
-	it('creates a GraphicsWorker host and a GraphicsBackward training engine', async () => {
+	it('creates a ForwardWorker host and a GraphicsBackward training engine', async () => {
 		const channel = new MessageChannel()
-		const host = createGraphicsWorker(channel.port1)
-		expect(host).toBeInstanceOf(GraphicsWorker)
+		const host = createForwardWorker({
+			port: {
+				postMessage: (message, list) => channel.port1.postMessage(message, list ?? []),
+				addEventListener: (type, listener) => channel.port1.addEventListener(type, listener),
+				removeEventListener: (type, listener) => channel.port1.removeEventListener(type, listener),
+				start: () => channel.port1.start(),
+				close: () => channel.port1.close(),
+			},
+		})
+		expect(host).toBeInstanceOf(ForwardWorker)
 		channel.port1.close()
 		channel.port2.close()
 
@@ -120,7 +144,269 @@ describe('browser factories', () => {
 		expect(Number.isFinite(reading.loss)).toBe(true)
 	})
 
-	it('creates a WorkerForward off-main-thread WebGPU proxy and refuses options.device with ARGUMENT', async () => {
+	it.for([
+		['the default rung', {}],
+		['the forced graphics rung', { runtime: 'graphics' }],
+	] as const)(
+		'creates a PortForward on %s that predicts the main-thread logits bit for bit with zero main-thread adapter requests',
+		async ([, extra]) => {
+			const base = buildTinyBase()
+			const mainOpts = await createBackboneOptions(base, 12)
+			await mainOpts.executor.destroy()
+			const reference = await createGraphicsForward(mainOpts)
+			onTestFinished(() => reference.destroy())
+			const workerOpts = await createBackboneOptions(base, 12)
+			await workerOpts.executor.destroy()
+			// The recorder wraps the page's adapter request only after the reference forward has made its own.
+			const request = navigator.gpu.requestAdapter.bind(navigator.gpu)
+			const mainGpuCalls = createRecorder<readonly [options?: GPURequestAdapterOptions]>()
+			Object.defineProperty(navigator.gpu, 'requestAdapter', {
+				configurable: true,
+				value: (req?: GPURequestAdapterOptions) => {
+					mainGpuCalls.handler(req)
+					return request(req)
+				},
+			})
+			onTestFinished(() => {
+				Object.defineProperty(navigator.gpu, 'requestAdapter', {
+					configurable: true,
+					value: request,
+				})
+			})
+			const forward = await createWorkerForward({ ...workerOpts, ...extra })
+			onTestFinished(() => forward.destroy())
+			expect(forward).toBeInstanceOf(PortForward)
+			const expected = await reference.predict({
+				sequence: PASS_BLOCK_TOKENS,
+				past: 0,
+				check: () => undefined,
+			})
+			const logits = await forward.predict({
+				sequence: PASS_BLOCK_TOKENS,
+				past: 0,
+				check: () => undefined,
+			})
+			expect(logits.length).toBe(workerOpts.context.architecture.vocabulary)
+			expect(logits.every(Number.isFinite)).toBe(true)
+			expect(matchesBits(expected, logits)).toBe(true)
+			expect(mainGpuCalls.count).toBe(0)
+		},
+	)
+
+	it('creates a PortForward on the threaded kernel rung over shared memory that predicts the strict CPU forward bit for bit with zero main-thread adapter requests', async () => {
+		const base = buildTinyBase()
+		const cpuOpts = await createBackboneOptions(base, 12)
+		await cpuOpts.executor.destroy()
+		const cpuContext = {
+			...cpuOpts.context,
+			module: requireValue(compileKernel(true, false), 'a strict kernel module'),
+		}
+		const cpuExecutor = createSerialExecutor()
+		await cpuExecutor.start(cpuContext)
+		const cpu = new KernelForward({
+			context: cpuContext,
+			weights: cpuOpts.weights,
+			executor: cpuExecutor,
+		})
+		onTestFinished(async () => {
+			await cpu.destroy()
+			await cpuExecutor.destroy()
+		})
+		const unshared = await createBackboneOptions(base, 12)
+		await unshared.executor.destroy()
+		const pages = unshared.context.memory.buffer.byteLength / MEMORY_PAGE
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+		new Uint8Array(memory.buffer).set(new Uint8Array(unshared.context.memory.buffer))
+		const module = requireValue(compileKernel(true, true), 'a shared strict kernel module')
+		const context = { ...unshared.context, memory, module }
+		const request = navigator.gpu.requestAdapter.bind(navigator.gpu)
+		const mainGpuCalls = createRecorder<readonly [options?: GPURequestAdapterOptions]>()
+		Object.defineProperty(navigator.gpu, 'requestAdapter', {
+			configurable: true,
+			value: (req?: GPURequestAdapterOptions) => {
+				mainGpuCalls.handler(req)
+				return request(req)
+			},
+		})
+		onTestFinished(() => {
+			Object.defineProperty(navigator.gpu, 'requestAdapter', {
+				configurable: true,
+				value: request,
+			})
+		})
+		const forward = await createWorkerForward({
+			context,
+			weights: unshared.weights,
+			runtime: 'kernel',
+			host: { size: 2 },
+		})
+		onTestFinished(() => forward.destroy())
+		expect(forward).toBeInstanceOf(PortForward)
+		const expected = await cpu.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const logits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(expected, logits)).toBe(true)
+		expect(mainGpuCalls.count).toBe(0)
+	})
+
+	it('creates a PortForward on the serial kernel rung from a module that exports no thread host, predicting the strict CPU forward bit for bit', async () => {
+		const base = buildTinyBase()
+		const cpuOpts = await createBackboneOptions(base, 12)
+		await cpuOpts.executor.destroy()
+		const cpuContext = {
+			...cpuOpts.context,
+			module: requireValue(compileKernel(true, false), 'a strict kernel module'),
+		}
+		const cpuExecutor = createSerialExecutor()
+		await cpuExecutor.start(cpuContext)
+		const cpu = new KernelForward({
+			context: cpuContext,
+			weights: cpuOpts.weights,
+			executor: cpuExecutor,
+		})
+		onTestFinished(async () => {
+			await cpu.destroy()
+			await cpuExecutor.destroy()
+		})
+		const options = await createBackboneOptions(base, 12)
+		await options.executor.destroy()
+		const core = new URL('../../../src/core/index.ts', import.meta.url).href
+		const address = URL.createObjectURL(
+			new Blob([`export { createForwardWorker } from ${JSON.stringify(core)}\n`], {
+				type: 'text/javascript',
+			}),
+		)
+		onTestFinished(() => URL.revokeObjectURL(address))
+		const forward = await createWorkerForward({ ...options, runtime: 'kernel', address })
+		onTestFinished(() => forward.destroy())
+		expect(forward).toBeInstanceOf(PortForward)
+		const expected = await cpu.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const logits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(expected, logits)).toBe(true)
+	})
+
+	it('creates a PortForward on the kernel rung at the default address over unshared memory, which transfers the weight bytes and predicts the strict CPU forward bit for bit', async () => {
+		const base = buildTinyBase()
+		const cpuOpts = await createBackboneOptions(base, 12)
+		await cpuOpts.executor.destroy()
+		const cpuContext = {
+			...cpuOpts.context,
+			module: requireValue(compileKernel(true, false), 'a strict kernel module'),
+		}
+		const cpuExecutor = createSerialExecutor()
+		await cpuExecutor.start(cpuContext)
+		const cpu = new KernelForward({
+			context: cpuContext,
+			weights: cpuOpts.weights,
+			executor: cpuExecutor,
+		})
+		onTestFinished(async () => {
+			await cpu.destroy()
+			await cpuExecutor.destroy()
+		})
+		const options = await createBackboneOptions(base, 12)
+		await options.executor.destroy()
+		expect(options.context.memory.buffer).toBeInstanceOf(ArrayBuffer)
+		const forward = await createWorkerForward({ ...options, runtime: 'kernel' })
+		onTestFinished(() => forward.destroy())
+		expect(forward).toBeInstanceOf(PortForward)
+		const expected = await cpu.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const logits = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(expected, logits)).toBe(true)
+	})
+
+	it('rejects createWorkerForward with DEVICE and the limits asked for, never THREAD, when the worker cannot acquire a device', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const limits = { buffer: 2 * adapter.limits.maxBufferSize }
+		const refusal = createWorkerForward({ ...options, runtime: 'graphics', limits })
+		await expect(refusal).rejects.toMatchObject({ code: 'DEVICE', context: { limits } })
+	})
+
+	it('preserves the HOST code, message, and context of a structured and of a string startup fault reply', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const context = { capability: 'navigator.gpu' }
+		const message = 'the worker host refuses the page'
+		for (const reply of [
+			{ error: { code: 'HOST', message, context } },
+			{ error: message, code: 'HOST', context },
+		]) {
+			const source = `export function createForwardWorker(options) {
+	options.port.addEventListener('message', () => options.port.postMessage(${JSON.stringify(reply)}), { once: true })
+}
+`
+			const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+			onTestFinished(() => URL.revokeObjectURL(address))
+			await expect(createWorkerForward({ ...options, address })).rejects.toMatchObject({
+				code: 'HOST',
+				message,
+				context,
+			})
+		}
+	})
+
+	it('rejects with THREAD when the module at the address exports no createForwardWorker function', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const source = 'export const stub = 1\n'
+		const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+		onTestFinished(() => URL.revokeObjectURL(address))
+		await expect(createWorkerForward({ ...options, address })).rejects.toMatchObject({
+			code: 'THREAD',
+			message: expect.stringContaining('it exports no createForwardWorker function'),
+		})
+	})
+
+	it('aborts the port forward signal when the worker raises after it started, rejecting a call in flight with THREAD', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		// The stub reports ready, then raises on the first request the port forward posts.
+		const source = `export function createForwardWorker(options) {
+	const { port } = options
+	port.addEventListener('message', () => {
+		port.postMessage({ ready: true })
+		port.addEventListener('message', () => setTimeout(() => { throw new Error('boom') }, 0))
+	}, { once: true })
+}
+`
+		const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+		onTestFinished(() => URL.revokeObjectURL(address))
+		const forward = await createWorkerForward({ ...options, address })
+		onTestFinished(() => forward.destroy().catch(() => undefined))
+		expect(forward).toBeInstanceOf(PortForward)
+		const call = forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+		await expect(call).rejects.toMatchObject({
+			code: 'THREAD',
+			message: expect.stringContaining('boom'),
+		})
+	})
+
+	it('refuses options.device with ARGUMENT and creates a PortForward over the worker', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
@@ -131,7 +417,7 @@ describe('browser factories', () => {
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
 		const forward = await createWorkerForward(options)
 		onTestFinished(() => forward.destroy())
-		expect(forward).toBeInstanceOf(WorkerForward)
+		expect(forward).toBeInstanceOf(PortForward)
 		const logits = await forward.predict({ sequence: [3, 0, 5], past: 0, check: () => undefined })
 		expect(logits.length).toBe(options.context.architecture.vocabulary)
 		expect(logits.every(Number.isFinite)).toBe(true)

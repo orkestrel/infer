@@ -1,4 +1,5 @@
-import type { BackwardRequest, BackwardValue, ForwardFault, WorkerBackward } from '../types.js'
+import type { ForwardFault } from '@src/core'
+import type { BackwardRequest, BackwardValue, WorkerBackward } from '../types.js'
 import type { MessagePort } from 'node:worker_threads'
 import { isRecord } from '@orkestrel/contract'
 import {
@@ -17,7 +18,7 @@ import { isBackwardRequest, isBackwardSetup } from '../validators.js'
  * memory, running a `KernelBackward` and a `ThreadExecutor` of its own.
  *
  * @remarks
- * Mirrors `ForwardWorker`: the first message on the parent port must be a `BackwardSetup`, after
+ * Mirrors the core forward worker: the first message on the parent port must be a `BackwardSetup`, after
  * which the worker posts `{ ready: true }` or `{ error }` and serves `BackwardRequest` messages,
  * transferring returned typed-array buffers without copying and propagating `AbortSignal`
  * cancellations through both the shared stop slot and `abort` control messages.

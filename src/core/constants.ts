@@ -123,6 +123,7 @@ export const PASS_PROGRAMS = Object.freeze([
 	'deltaGateNorm',
 	'routeFused',
 	'expertGate',
+	'expertBucket',
 ] as const)
 
 /**
@@ -204,6 +205,28 @@ export const PASS_DECODE = 8
  * ```
  */
 export const PASS_GEMM_MIN = 4
+
+/**
+ * Holds the most short-axis rows of a `multiply`, or columns of a `transpose`, that
+ * `resolveSkinnyPass` routes to a skinny backward program.
+ *
+ * @example
+ * ```ts
+ * PASS_SKINNY_RANK // 16
+ * ```
+ */
+export const PASS_SKINNY_RANK = 16
+
+/**
+ * Holds the fewest long-axis columns of a `multiply`, or rows of a `transpose`, that
+ * `resolveSkinnyPass` routes to a skinny backward program.
+ *
+ * @example
+ * ```ts
+ * PASS_SKINNY_SPAN // 256
+ * ```
+ */
+export const PASS_SKINNY_SPAN = 256
 
 /**
  * Holds the output row and column tile width of the 2D `var<workgroup>` tiled WGSL GEMM kernel.
@@ -1102,15 +1125,30 @@ export const LLAMA_THETA = 10_000
 export const ROTARY_SECTIONS = 'rope.dimension_sections'
 
 /**
- * Holds the most rows one verification round checks: the sampled token and the two tokens the
- * `qwen3.5:0.8b` draft block proposes, its `draft_num_predict`.
+ * Holds the most rows one verification round checks: the sampled token and up to eight drafted
+ * tokens.
+ *
+ * @remarks
+ * A round of `DRAFT_COUNT` drafted tokens checks `DRAFT_COUNT + 1` rows, well inside this bound;
+ * a caller that asks a drafter for more tokens per step stays within it up to eight.
  *
  * @example
  * ```ts
- * ROUND_ROWS // 3
+ * ROUND_ROWS // 9
  * ```
  */
-export const ROUND_ROWS = 3
+export const ROUND_ROWS = 9
+
+/**
+ * Holds the number of tokens the multi-token-prediction drafter proposes each step by default:
+ * the `qwen3.5:0.8b` tag's `draft_num_predict`.
+ *
+ * @example
+ * ```ts
+ * DRAFT_COUNT + 1 <= ROUND_ROWS // true
+ * ```
+ */
+export const DRAFT_COUNT = 2
 
 /**
  * Holds the number of tokens a drafter proposes each step by default: the `qwen3.5:0.8b` tag's
@@ -2370,7 +2408,9 @@ export const CONTROL_SLOTS = Object.freeze({
  * export, `attendTile` runs the `attendTile` export over a share of a vision run's tile heads, `gate`
  * runs the `gate` export, `convolve` runs the `convolve` export over a share of a
  * delta block's channels, `recur` runs the `recur` export over a share of its value heads, and
- * `stop` ends the worker's command loop.
+ * `stop` ends the worker's command loop. `activate`, `bias`, `center`, and `copy` run the export of
+ * the same name over the worker's share, and `ring` runs the commands a ring records, as
+ * `RING_SLOTS` and `RING_FIELDS` lay them out.
  *
  * @example
  * ```ts
@@ -2404,7 +2444,83 @@ export const THREAD_OPCODES = Object.freeze({
 	decay: 24,
 	add: 25,
 	experts: 26,
+	activate: 27,
+	bias: 28,
+	center: 29,
+	copy: 30,
+	ring: 31,
 } as const)
+
+/**
+ * Maps each coordination word of a command ring to its offset from `CONTROL_SLOTS.arguments`.
+ *
+ * @remarks
+ * The words are valid only while the control's `opcode` slot holds `THREAD_OPCODES.ring`. `length`
+ * holds the ring's command count, `participants` the woken workers plus the caller, `spin` 1 when
+ * waits may spin `THREAD_SPIN_MS` and 0 otherwise, and `abort` 1 after a fault or a timeout.
+ * `sleepers` counts the participants parked on `progress`, `progress` holds the index of the command
+ * allowed to run (`length` when done, negative after a fault), and `arrived` counts the shares
+ * finished for the current command.
+ *
+ * @example
+ * ```ts
+ * Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.progress)
+ * ```
+ */
+export const RING_SLOTS = Object.freeze({
+	length: 0,
+	participants: 1,
+	spin: 2,
+	abort: 3,
+	sleepers: 4,
+	progress: 5,
+	arrived: 6,
+} as const)
+
+/**
+ * Maps each field of a command ring descriptor to its 32-bit word offset within the descriptor.
+ *
+ * @remarks
+ * `opcode` holds a `THREAD_OPCODES` value other than `stop` and `ring`. `shares` holds the command's
+ * share count: positive when the caller runs the tail share, 1 when the caller runs the command
+ * alone, and negative when workers run every share. `total` holds the upper bound in the command's
+ * units, `band` its granularity, and `arguments` opens the twelve kernel argument words.
+ *
+ * @example
+ * ```ts
+ * ring[command * RING_STRIDE + RING_FIELDS.opcode] = THREAD_OPCODES.copy
+ * ```
+ */
+export const RING_FIELDS = Object.freeze({
+	opcode: 0,
+	shares: 1,
+	total: 2,
+	band: 3,
+	arguments: 4,
+} as const)
+
+/**
+ * Holds the most commands one command ring records before it executes.
+ *
+ * @remarks
+ * A full ring executes and recording continues, so the limit is never an error.
+ *
+ * @example
+ * ```ts
+ * RING_LIMIT // 64
+ * ```
+ */
+export const RING_LIMIT = 64
+
+/**
+ * Holds the number of 32-bit words each command ring descriptor occupies.
+ *
+ * @example
+ * ```ts
+ * RING_STRIDE // 16
+ * ```
+ */
+export const RING_STRIDE = 16
 
 /**
  * Maps each weight storage format to its integer code in the WebAssembly `experts` descriptor.
@@ -2590,6 +2706,21 @@ export const THREAD_FAULT_RECORDER: string = `(status, control, index, failure) 
  * program with that error: the worker counts itself neither done nor out of `ready`, and its host records
  * the failure with the error's name and message and refuses the waiting thread.
  *
+ * At its start the program maps each opcode other than `stop` and `ring` to its export and to the
+ * export's arity, its parameter count less the two share bounds, and allocates every scratch array it
+ * reads later. One `call` function runs a share by a direct call for arities 1, 2, 3, 5, 6, 7, 8, 9,
+ * and 12, with no argument array and no spread, and throws for any other arity. On `ring`, a worker
+ * reads the ring's length, participants, and spin flag from the `RING_SLOTS` words, and copies the
+ * commands it holds a share of from the setup's `ring` buffer into a local plan: the share bounds
+ * come from an inlined copy of `computeShare`, so each thread runs the rows a single-command dispatch
+ * gives it. It runs each planned command after `progress` reaches that command's index, spinning
+ * `THREAD_SPIN_MS` ms when the ring's spin flag is 1 and 64 polls when it is 0, then parking in 50 ms
+ * waits. After its share it counts itself into `arrived`, and the last share holder resets `arrived`
+ * and raises `progress`. On its last planned command a worker counts itself into `done` before it
+ * arrives, so `done` is settled when `progress` reaches the ring's length. A negative `progress` or
+ * a nonzero `abort` ends the worker's ring early: it counts itself into `done` and stops spinning. A
+ * setup without a `ring` buffer runs single commands alone.
+ *
  * @example
  * ```ts
  * KERNEL_PROGRAM.source.startsWith('function serveThread(setup, post) {') // true
@@ -2605,6 +2736,71 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 	} catch (error) {
 		post({ error: String(error) })
 		return
+	}
+	const fns = []
+	const arity = []
+	for (const [key, name] of Object.entries(exports)) {
+		const code = Number(key)
+		if (code === ${THREAD_OPCODES.stop} || code === ${THREAD_OPCODES.ring}) continue
+		const fn = kernel[name]
+		if (typeof fn === 'function') {
+			fns[code] = fn
+			arity[code] = fn.length - 2
+		}
+	}
+	const single = new Int32Array(12)
+	const ring = setup.ring === undefined ? undefined : new Int32Array(setup.ring)
+	const planStride = 17
+	const plan = setup.ring === undefined ? undefined : new Int32Array(${RING_LIMIT * 17})
+	const ringLengthSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.length}
+	const ringParticipantsSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.participants}
+	const ringSpinSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.spin}
+	const ringAbortSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.abort}
+	const ringSleepersSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.sleepers}
+	const ringProgressSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.progress}
+	const ringArrivedSlot = ${CONTROL_SLOTS.arguments + RING_SLOTS.arrived}
+	function computeShare(total, index, shares, band) {
+		return Math.min(total, band * Math.floor((index * Math.ceil(total / band)) / shares))
+	}
+	function call(fn, count, source, base, start, end) {
+		let from = source
+		let at = base
+		if (source === control) {
+			for (let slot = 0; slot < count; slot += 1) single[slot] = Atomics.load(control, base + slot)
+			from = single
+			at = 0
+		}
+		switch (count) {
+			case 1:
+				fn(from[at], start, end)
+				return
+			case 2:
+				fn(from[at], from[at + 1], start, end)
+				return
+			case 3:
+				fn(from[at], from[at + 1], from[at + 2], start, end)
+				return
+			case 5:
+				fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], start, end)
+				return
+			case 6:
+				fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], from[at + 5], start, end)
+				return
+			case 7:
+				fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], from[at + 5], from[at + 6], start, end)
+				return
+			case 8:
+				fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], from[at + 5], from[at + 6], from[at + 7], start, end)
+				return
+			case 9:
+				fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], from[at + 5], from[at + 6], from[at + 7], from[at + 8], start, end)
+				return
+			case 12:
+				fn(from[at], from[at + 1], from[at + 2], from[at + 3], from[at + 4], from[at + 5], from[at + 6], from[at + 7], from[at + 8], from[at + 9], from[at + 10], from[at + 11], start, end)
+				return
+			default:
+				throw new Error('Unsupported kernel arity: ' + count)
+		}
 	}
 	const activeSlot = ${CONTROL_SLOTS.bounds} + setup.size + 1
 	const sleepersSlot = activeSlot + 1
@@ -2646,15 +2842,98 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 		seen = Atomics.load(control, waitSlot)
 		const opcode = Atomics.load(control, ${CONTROL_SLOTS.opcode})
 		if (opcode === ${THREAD_OPCODES.stop}) break
+		if (opcode === ${THREAD_OPCODES.ring} && ring !== undefined && plan !== undefined) {
+			const length = Atomics.load(control, ringLengthSlot)
+			const workerCount = Atomics.load(control, ringParticipantsSlot) - 1
+			const ringSpin = Atomics.load(control, ringSpinSlot)
+			let planCount = 0
+			for (let k = 0; k < length; k += 1) {
+				const rBase = k * ${RING_STRIDE}
+				const rawShares = ring[rBase + ${RING_FIELDS.shares}]
+				const workerShares = rawShares < 0 ? -rawShares : rawShares - 1
+				if (setup.index >= workerShares) continue
+				const totalShares = rawShares < 0 ? -rawShares : rawShares
+				const op = ring[rBase + ${RING_FIELDS.opcode}]
+				const total = ring[rBase + ${RING_FIELDS.total}]
+				const band = ring[rBase + ${RING_FIELDS.band}]
+				const pBase = planCount * planStride
+				plan[pBase] = k
+				plan[pBase + 1] = op
+				plan[pBase + 2] = totalShares
+				plan[pBase + 3] = computeShare(total, setup.index, totalShares, band)
+				plan[pBase + 4] = computeShare(total, setup.index + 1, totalShares, band)
+				const argCount = arity[op] ?? 0
+				for (let slot = 0; slot < argCount; slot += 1) plan[pBase + 5 + slot] = ring[rBase + ${RING_FIELDS.arguments} + slot]
+				planCount += 1
+			}
+			if (planCount === 0) {
+				if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === workerCount && Atomics.load(control, ringAbortSlot) !== 0) Atomics.notify(control, ${CONTROL_SLOTS.done})
+				busy = hasFast && ringSpin === 1
+				continue
+			}
+			let aborted = false
+			for (let p = 0; p < planCount; p += 1) {
+				const pBase = p * planStride
+				const k = plan[pBase]
+				const op = plan[pBase + 1]
+				const totalShares = plan[pBase + 2]
+				const start = plan[pBase + 3]
+				const end = plan[pBase + 4]
+				let progress = Atomics.load(control, ringProgressSlot)
+				if (progress !== k) {
+					if (progress < 0 || Atomics.load(control, ringAbortSlot) !== 0) {
+						aborted = true
+						break
+					}
+					if (ringSpin === 1) {
+						const spinStart = performance.now()
+						for (let spins = 0; ; spins += 1) {
+							progress = Atomics.load(control, ringProgressSlot)
+							if (progress === k || progress < 0 || Atomics.load(control, ringAbortSlot) !== 0) break
+							if ((spins & 255) === 255 && performance.now() - spinStart >= ${THREAD_SPIN_MS}) break
+						}
+					} else {
+						for (let spins = 0; spins < 64; spins += 1) {
+							progress = Atomics.load(control, ringProgressSlot)
+							if (progress === k || progress < 0 || Atomics.load(control, ringAbortSlot) !== 0) break
+						}
+					}
+					while (progress !== k && progress >= 0 && Atomics.load(control, ringAbortSlot) === 0) {
+						Atomics.add(control, ringSleepersSlot, 1)
+						progress = Atomics.load(control, ringProgressSlot)
+						if (progress !== k && progress >= 0 && Atomics.load(control, ringAbortSlot) === 0) Atomics.wait(control, ringProgressSlot, progress, 50)
+						Atomics.sub(control, ringSleepersSlot, 1)
+						progress = Atomics.load(control, ringProgressSlot)
+					}
+					if (progress < 0 || Atomics.load(control, ringAbortSlot) !== 0) {
+						aborted = true
+						break
+					}
+				}
+				if (end > start) call(fns[op], arity[op], plan, pBase + 5, start, end)
+				if (p === planCount - 1) {
+					if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === workerCount && Atomics.load(control, ringAbortSlot) !== 0) {
+						Atomics.notify(control, ${CONTROL_SLOTS.done})
+					}
+				}
+				if (Atomics.add(control, ringArrivedSlot, 1) + 1 === totalShares) {
+					Atomics.store(control, ringArrivedSlot, 0)
+					Atomics.store(control, ringProgressSlot, k + 1)
+					if (Atomics.load(control, ringSleepersSlot) > 0) Atomics.notify(control, ringProgressSlot)
+				}
+			}
+			if (aborted) {
+				if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === workerCount) Atomics.notify(control, ${CONTROL_SLOTS.done})
+				busy = false
+			} else {
+				busy = hasFast && ringSpin === 1
+			}
+			continue
+		}
 		const active = hasFast ? (Atomics.load(control, activeSlot) || setup.size) : setup.size
 		const start = Atomics.load(control, ${CONTROL_SLOTS.bounds} + setup.index)
 		const end = Atomics.load(control, ${CONTROL_SLOTS.bounds} + setup.index + 1)
-		if (end > start) {
-			const values = []
-			const arity = Atomics.load(control, ${CONTROL_SLOTS.arity})
-			for (let slot = 0; slot < arity; slot += 1) values.push(Atomics.load(control, ${CONTROL_SLOTS.arguments} + slot))
-			kernel[exports[opcode]](...values, start, end)
-		}
+		if (end > start) call(fns[opcode], Atomics.load(control, ${CONTROL_SLOTS.arity}), control, ${CONTROL_SLOTS.arguments}, start, end)
 		busy = hasFast && end > start && (active < setup.size || setup.size <= 4)
 		if (Atomics.add(control, ${CONTROL_SLOTS.done}, 1) + 1 === active) Atomics.notify(control, ${CONTROL_SLOTS.done})
 	}
@@ -3092,6 +3371,21 @@ export const SHA256_ROUNDS: readonly number[] = Object.freeze([
 	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
 	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ])
+
+/**
+ * Holds SHA-256's 64 round constants as signed 32-bit words, the `SHA256_ROUNDS` values in the
+ * form `compressSHA256` adds them.
+ *
+ * @remarks
+ * Each word holds the same 32 bits as the matching `SHA256_ROUNDS` entry, so `compressSHA256` reads
+ * one typed array element per round with no conversion. Treat the array as read-only.
+ *
+ * @example
+ * ```ts
+ * SHA256_WORDS[0] >>> 0 // 0x428a2f98
+ * ```
+ */
+export const SHA256_WORDS: Int32Array<ArrayBuffer> = Int32Array.from(SHA256_ROUNDS)
 
 /**
  * Holds the state a SHA-256 computation starts from: FIPS 180-4 § 5.3.3's initial hash value, no
@@ -3564,6 +3858,116 @@ export const BATCH_PREFIXES = 4
  * ```
  */
 export const DELTA_SNAPSHOT_MAX = 65_504
+
+/**
+ * Holds the 32-bit word that opens every peer frame header, the ASCII bytes `OKP1` read
+ * little-endian.
+ *
+ * @example
+ * ```ts
+ * PEER_MAGIC.toString(16) // '31504b4f'
+ * ```
+ */
+export const PEER_MAGIC = 0x3150_4b4f
+
+/**
+ * Holds the version byte a peer frame header carries at byte 4.
+ *
+ * @example
+ * ```ts
+ * PEER_VERSION // 1
+ * ```
+ */
+export const PEER_VERSION = 1
+
+/**
+ * Holds the default count of prefixes a peer handler keeps.
+ *
+ * @example
+ * ```ts
+ * PEER_SLOTS // 8
+ * ```
+ */
+export const PEER_SLOTS = 8
+
+/**
+ * Holds the most token ids one drafted proposal's sparse distribution carries.
+ *
+ * @remarks
+ * A drafter cuts its proposal support to this many ids before it normalizes and draws, and sends
+ * exactly that vector.
+ *
+ * @example
+ * ```ts
+ * DRAFT_SPARSE_LIMIT // 64
+ * ```
+ */
+export const DRAFT_SPARSE_LIMIT = 64
+
+/**
+ * Lists every place a generation decodes: the local host alone, the remote host alone, a local
+ * drafter for a remote verifier, or a local verifier behind a remote drafter.
+ *
+ * @example
+ * ```ts
+ * HOST_MODES // ['local', 'remote', 'draft', 'verify']
+ * ```
+ */
+export const HOST_MODES = Object.freeze(['local', 'remote', 'draft', 'verify'] as const)
+
+/**
+ * Lists both sides of a coordinated generation.
+ *
+ * @example
+ * ```ts
+ * HOST_SIDES // ['local', 'remote']
+ * ```
+ */
+export const HOST_SIDES = Object.freeze(['local', 'remote'] as const)
+
+/**
+ * Lists the WebAssembly SIMD support a host offers: relaxed SIMD, fixed-width 128-bit SIMD alone,
+ * or no SIMD.
+ *
+ * @example
+ * ```ts
+ * HOST_SIMDS // ['relaxed', 'fixed', 'none']
+ * ```
+ */
+export const HOST_SIMDS = Object.freeze(['relaxed', 'fixed', 'none'] as const)
+
+/**
+ * Lists every reason the host chooser refuses a remote mode: a different base, too little memory, a
+ * round trip that outweighs the gain, or a verify slope that leaves speculation no gain.
+ *
+ * @example
+ * ```ts
+ * HOST_REFUSALS // ['binding', 'memory', 'latency', 'slope']
+ * ```
+ */
+export const HOST_REFUSALS = Object.freeze(['binding', 'memory', 'latency', 'slope'] as const)
+
+/**
+ * Lists how a verifier answers a drafted round: a verdict over the round's prefix, or a report that
+ * it no longer holds that prefix.
+ *
+ * @example
+ * ```ts
+ * VERDICT_STATUSES // ['settled', 'missing']
+ * ```
+ */
+export const VERDICT_STATUSES = Object.freeze(['settled', 'missing'] as const)
+
+/**
+ * Lists the storage formats of a resting `DeltaSnapshot`: full single precision, IEEE-754 binary16,
+ * or 32-value blocks of a binary16 scale and signed 8-bit values.
+ *
+ * @example
+ * ```ts
+ * DELTA_FORMATS // ['F32', 'F16', 'Q8_0']
+ * ```
+ */
+export const DELTA_FORMATS = Object.freeze(['F32', 'F16', 'Q8_0'] as const)
 
 /**
  * Maps each vision pass program to the uniform struct its `@orkestrel/wgsl` programs read, every
@@ -4379,6 +4783,52 @@ export const FORWARD_CHUNK: number = 320
 export const FORWARD_TAPER: number = 1280
 
 /**
+ * Holds the most image embeddings a port forward and its worker each keep by digest: 16.
+ *
+ * @remarks
+ * Both sides keep a first-in, first-out cache of this many embeddings keyed by `digest`. An
+ * embedding's values cross the port a single time; a later call that names the same digest sends
+ * only its `digest` and `grid`.
+ *
+ * @example
+ * ```ts
+ * FORWARD_IMAGE_LIMIT // 16
+ * ```
+ */
+export const FORWARD_IMAGE_LIMIT = 16
+
+/**
+ * Lists the rungs a forward worker runs its forward on: the WebGPU graphics half, or the CPU
+ * kernel half.
+ *
+ * @remarks
+ * `ForwardRuntime` names each member. A worker whose options name no rung derives it from the
+ * host: `'graphics'` where the device chooser admits an adapter, and `'kernel'` otherwise.
+ *
+ * @example
+ * ```ts
+ * FORWARD_RUNTIMES.includes('kernel') // true
+ * ```
+ */
+export const FORWARD_RUNTIMES = Object.freeze(['graphics', 'kernel'] as const)
+
+/**
+ * Lists the outcomes a forward worker's reply carries: a value, a fault, a block its forward
+ * reached, or a pass it finished.
+ *
+ * @remarks
+ * `ForwardOutcome` names each member. A `'value'` or `'fault'` reply settles its request; a
+ * `'block'` or `'pass'` reply settles nothing, and the port forward runs the request's `check` on
+ * it.
+ *
+ * @example
+ * ```ts
+ * FORWARD_OUTCOMES.includes('fault') // true
+ * ```
+ */
+export const FORWARD_OUTCOMES = Object.freeze(['value', 'fault', 'block', 'pass'] as const)
+
+/**
  * Holds buffer sizing and uniform slab limits used by `GraphicsBackward`.
  *
  * @example
@@ -4405,7 +4855,8 @@ export const BACKWARD_LIMITS = Object.freeze({
  * carry their `mode` word first; it selects their entry and is also a real member. `rotate`,
  * `route`, and `expert` carry one more `PassDispatch.parameters` word than their struct holds, at
  * index 9, 12, and 15, which selects their entry and which `buildPassValues` drops. One struct
- * serves every entry and every weight format of its program.
+ * serves every entry and every weight format of its program. `expertBucket` reads `routes`,
+ * `items`, `experts`, `maxTiles`, and `tileM`, and carries `used` for the planner unread.
  *
  * @example
  * ```ts
@@ -4742,6 +5193,14 @@ export const PASS_SHAPES: Readonly<Record<PassProgram, WGSLStruct>> = Object.fre
 		destinationStride: 'u32',
 		count: 'u32',
 	}),
+	expertBucket: createWGSLStruct('Shape', {
+		routes: 'u32',
+		items: 'u32',
+		experts: 'u32',
+		maxTiles: 'u32',
+		tileM: 'u32',
+		used: 'u32',
+	}),
 })
 
 /**
@@ -4785,6 +5244,12 @@ export const PASS_SHAPES: Readonly<Record<PassProgram, WGSLStruct>> = Object.fre
  * `follows` (while flag joins come from `WGSL_JOIN`); and `scanCounts`, `sumRow`, `peakRow`, and
  * `argMaxSelect` hold `@orkestrel/wgsl` workgroup-64 scan, deterministic exact sum/peak, and
  * argmax collective fragments.
+ *
+ * `expertBuckets` declares `bucketExperts`, the `expertBucket` pass's body, and its two 256-entry
+ * atomic workgroup arrays. `expertTile32Q4_K` and `expertTile32Q6_K` each declare `expertTile32`,
+ * the 32-row by 32-item `expert` tile over the `buckets` slot, with its workgroup storage, and
+ * `expertTile32Write` declares the tile's accumulating `writeTile32`. `expertGateTile32Q4_K`
+ * declares `expertGateTile32`, the fused Gate+Up+SwiGLU tile of `Q4_K` weights.
  *
  * @example
  * ```ts
@@ -7458,12 +7923,521 @@ fn follows(probability: f32, expert: u32, bound: f32, last: u32) -> bool {
 		operation: 'max',
 		element: 'f32',
 	}),
+	expertBuckets: createWGSLFragment({
+		name: 'expertBuckets',
+		source: /* wgsl */ `
+var<workgroup> wCounts: array<atomic<u32>, 256>;
+var<workgroup> wCursors: array<atomic<u32>, 256>;
+
+fn bucketExperts(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	atomicStore(&wCounts[local], 0u);
+	atomicStore(&wCursors[local], 0u);
+	workgroupBarrier();
+	for (var i = local; i < shape.items; i += 256u) {
+		let e = state[shape.routes + i];
+		if (e < shape.experts && e < 256u) {
+			atomicAdd(&wCounts[e], 1u);
+		}
+	}
+	workgroupBarrier();
+	let itemsBase = 4u + shape.maxTiles * 3u;
+	if (local == 0u) {
+		var off = 0u;
+		var tIdx = 0u;
+		let experts = min(shape.experts, 256u);
+		for (var e = 0u; e < experts; e += 1u) {
+			let c = atomicLoad(&wCounts[e]);
+			atomicStore(&wCursors[e], off);
+			var rem = c;
+			var cur = off;
+			while (rem > 0u && tIdx < shape.maxTiles) {
+				let take = min(shape.tileM, rem);
+				buckets[4u + tIdx * 3u] = e;
+				buckets[4u + tIdx * 3u + 1u] = cur;
+				buckets[4u + tIdx * 3u + 2u] = take;
+				cur += take;
+				rem -= take;
+				tIdx += 1u;
+			}
+			off += c;
+		}
+		buckets[0u] = tIdx;
+		buckets[1u] = itemsBase;
+		buckets[2u] = 0u;
+		buckets[3u] = 0u;
+		for (var k = tIdx; k < shape.maxTiles; k += 1u) {
+			buckets[4u + k * 3u + 2u] = 0u;
+		}
+	}
+	workgroupBarrier();
+	for (var i = local; i < shape.items; i += 256u) {
+		let e = state[shape.routes + i];
+		if (e < shape.experts && e < 256u) {
+			let pos = atomicAdd(&wCursors[e], 1u);
+			buckets[itemsBase + pos] = i;
+		}
+	}
+}
+`,
+	}),
+	expertTile32Q4_K: createWGSLFragment({
+		name: 'expertTile32Q4_K',
+		source: /* wgsl */ `
+var<workgroup> tItems: array<u32, 32>;
+var<workgroup> tSrcRows: array<u32, 32>;
+var<workgroup> sbD: array<f32, 32>;
+var<workgroup> sbDm: array<f32, 32>;
+var<workgroup> sbW1: array<u32, 32>;
+var<workgroup> sbW2: array<u32, 32>;
+var<workgroup> sbW3: array<u32, 32>;
+var<workgroup> tW: array<vec4<f32>, 288>;
+var<workgroup> tA: array<vec4<f32>, 288>;
+
+fn expertTile32(invocation: Invocation, dispatch: Dispatch) {
+	let tileIdx = dispatch.workgroup_id.y;
+	let rowBase = dispatch.workgroup_id.x * 32u;
+	let tileLen = buckets[4u + tileIdx * 3u + 2u];
+	if (tileLen == 0u) {
+		return;
+	}
+	let chosen = buckets[4u + tileIdx * 3u];
+	let tileStart = buckets[4u + tileIdx * 3u + 1u];
+	let itemsBase = buckets[1u];
+	let local = invocation.local_invocation_index;
+	if (local < 32u) {
+		var it = 0u;
+		var sr = 0u;
+		if (local < tileLen) {
+			it = buckets[itemsBase + tileStart + local];
+			sr = it / expert.spread;
+		}
+		tItems[local] = it;
+		tSrcRows[local] = sr;
+	}
+	workgroupBarrier();
+	let lRow = local >> 3u;
+	let lWord = local & 7u;
+	let rOff = (local >> 4u) * 2u;
+	let tOff = (local & 15u) * 2u;
+	let sbs = expert.columns / 256u;
+	let expBaseWord = (expert.weights + chosen * expert.span) >> 2u;
+	let wRow = rowBase + lRow;
+	let wRowValid = wRow < expert.rows;
+	let wRowBase = expBaseWord + wRow * sbs * 36u;
+	let aValid = lRow < tileLen;
+	let aSrcBase = expert.source + tSrcRows[lRow] * expert.sourceStride;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		if (lWord == 0u) {
+			var d = 0.0;
+			var dm = 0.0;
+			var w1 = 0u;
+			var w2 = 0u;
+			var w3 = 0u;
+			if (wRowValid) {
+				let sw = wRowBase + sb * 36u;
+				let w0 = weights[sw];
+				d = widenHalf(w0 & 0xffffu);
+				dm = widenHalf(w0 >> 16u);
+				w1 = weights[sw + 1u];
+				w2 = weights[sw + 2u];
+				w3 = weights[sw + 3u];
+			}
+			sbD[lRow] = d;
+			sbDm[lRow] = dm;
+			sbW1[lRow] = w1;
+			sbW2[lRow] = w2;
+			sbW3[lRow] = w3;
+		}
+		workgroupBarrier();
+		let d = sbD[lRow];
+		let dm = sbDm[lRow];
+		let w1 = sbW1[lRow];
+		let w2 = sbW2[lRow];
+		let w3 = sbW3[lRow];
+		let sw = wRowBase + sb * 36u;
+		for (var run = 0u; run < 4u; run += 1u) {
+			var wLo = vec4<f32>(0.0);
+			var wHi = vec4<f32>(0.0);
+			if (wRowValid) {
+				let pm0 = unpackScaleMin(w1, w2, w3, 2u * run);
+				let pm1 = unpackScaleMin(w1, w2, w3, 2u * run + 1u);
+				let q = weights[sw + 4u + run * 8u + lWord];
+				let ql = vec4<f32>(f32(q & 0xfu), f32((q >> 8u) & 0xfu), f32((q >> 16u) & 0xfu), f32((q >> 24u) & 0xfu));
+				let qh = vec4<f32>(f32((q >> 4u) & 0xfu), f32((q >> 12u) & 0xfu), f32((q >> 20u) & 0xfu), f32((q >> 28u) & 0xfu));
+				wLo = (d * f32(pm0.x)) * ql - vec4<f32>(dm * f32(pm0.y));
+				wHi = (d * f32(pm1.x)) * qh - vec4<f32>(dm * f32(pm1.y));
+			}
+			let kCol0 = sb * 256u + run * 64u + lWord * 4u;
+			var aLo = vec4<f32>(0.0);
+			if (aValid) {
+				let off = aSrcBase + kCol0;
+				aLo = vec4<f32>(bitcast<f32>(state[off]), bitcast<f32>(state[off + 1u]), bitcast<f32>(state[off + 2u]), bitcast<f32>(state[off + 3u]));
+			}
+			tW[lRow * 9u + lWord] = wLo;
+			tA[lRow * 9u + lWord] = aLo;
+			workgroupBarrier();
+			for (var kv = 0u; kv < 8u; kv += 1u) {
+				let vw0 = tW[rOff * 9u + kv];
+				let vw1 = tW[(rOff + 1u) * 9u + kv];
+				let va0 = tA[tOff * 9u + kv];
+				let va1 = tA[(tOff + 1u) * 9u + kv];
+				s00 += dot(vw0, va0);
+				s01 += dot(vw0, va1);
+				s10 += dot(vw1, va0);
+				s11 += dot(vw1, va1);
+			}
+			workgroupBarrier();
+			var aHi = vec4<f32>(0.0);
+			if (aValid) {
+				let off = aSrcBase + kCol0 + 32u;
+				aHi = vec4<f32>(bitcast<f32>(state[off]), bitcast<f32>(state[off + 1u]), bitcast<f32>(state[off + 2u]), bitcast<f32>(state[off + 3u]));
+			}
+			tW[lRow * 9u + lWord] = wHi;
+			tA[lRow * 9u + lWord] = aHi;
+			workgroupBarrier();
+			for (var kv = 0u; kv < 8u; kv += 1u) {
+				let vw0 = tW[rOff * 9u + kv];
+				let vw1 = tW[(rOff + 1u) * 9u + kv];
+				let va0 = tA[tOff * 9u + kv];
+				let va1 = tA[(tOff + 1u) * 9u + kv];
+				s00 += dot(vw0, va0);
+				s01 += dot(vw0, va1);
+				s10 += dot(vw1, va0);
+				s11 += dot(vw1, va1);
+			}
+			workgroupBarrier();
+		}
+	}
+	writeTile32(rowBase + rOff, tOff, tileLen, s00, s01, s10, s11);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	expertTile32Q6_K: createWGSLFragment({
+		name: 'expertTile32Q6_K',
+		source: /* wgsl */ `
+var<workgroup> tItems: array<u32, 32>;
+var<workgroup> tSrcRows: array<u32, 32>;
+var<workgroup> tW: array<vec4<f32>, 288>;
+var<workgroup> tA: array<vec4<f32>, 288>;
+
+fn readHalfWord(address: u32) -> u32 {
+	let word = address >> 2u;
+	if ((address & 2u) == 0u) {
+		return weights[word];
+	}
+	return (weights[word] >> 16u) | (weights[word + 1u] << 16u);
+}
+
+fn decodeQ6_K(ql: u32, qh: u32, low: u32, high: u32, scale: f32) -> vec4<f32> {
+	return scale * vec4<f32>(
+		f32(i32(((ql >> low) & 0xfu) | (((qh >> high) & 3u) << 4u)) - 32),
+		f32(i32(((ql >> (low + 8u)) & 0xfu) | (((qh >> (high + 8u)) & 3u) << 4u)) - 32),
+		f32(i32(((ql >> (low + 16u)) & 0xfu) | (((qh >> (high + 16u)) & 3u) << 4u)) - 32),
+		f32(i32(((ql >> (low + 24u)) & 0xfu) | (((qh >> (high + 24u)) & 3u) << 4u)) - 32),
+	);
+}
+
+fn expertTile32(invocation: Invocation, dispatch: Dispatch) {
+	let tileIdx = dispatch.workgroup_id.y;
+	let rowBase = dispatch.workgroup_id.x * 32u;
+	let tileLen = buckets[4u + tileIdx * 3u + 2u];
+	if (tileLen == 0u) {
+		return;
+	}
+	let chosen = buckets[4u + tileIdx * 3u];
+	let tileStart = buckets[4u + tileIdx * 3u + 1u];
+	let itemsBase = buckets[1u];
+	let local = invocation.local_invocation_index;
+	if (local < 32u) {
+		var it = 0u;
+		var sr = 0u;
+		if (local < tileLen) {
+			it = buckets[itemsBase + tileStart + local];
+			sr = it / expert.spread;
+		}
+		tItems[local] = it;
+		tSrcRows[local] = sr;
+	}
+	workgroupBarrier();
+	let lRow = local >> 3u;
+	let lWord = local & 7u;
+	let hiSc = lWord >> 2u;
+	let rOff = (local >> 4u) * 2u;
+	let tOff = (local & 15u) * 2u;
+	let sbs = expert.columns / 256u;
+	let expByte = expert.weights + chosen * expert.span;
+	let wRow = rowBase + lRow;
+	let wRowValid = wRow < expert.rows;
+	let rowByte = expByte + wRow * sbs * 210u;
+	let aValid = lRow < tileLen;
+	let aSrcBase = expert.source + tSrcRows[lRow] * expert.sourceStride;
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		let st = rowByte + sb * 210u;
+		var d = 0.0;
+		if (wRowValid) {
+			d = widenHalf(readHalfAligned(st + 208u));
+		}
+		for (var upper = 0u; upper < 2u; upper += 1u) {
+			var chunks = array<vec4<f32>, 4>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+			if (wRowValid) {
+				let ql0 = readHalfWord(st + upper * 64u + lWord * 4u);
+				let ql1 = readHalfWord(st + upper * 64u + 32u + lWord * 4u);
+				let qh = readHalfWord(st + 128u + upper * 32u + lWord * 4u);
+				let scBase = st + 192u + upper * 8u + hiSc;
+				chunks[0] = decodeQ6_K(ql0, qh, 0u, 0u, d * f32(signByte(readByte(scBase))));
+				chunks[1] = decodeQ6_K(ql1, qh, 0u, 2u, d * f32(signByte(readByte(scBase + 2u))));
+				chunks[2] = decodeQ6_K(ql0, qh, 4u, 4u, d * f32(signByte(readByte(scBase + 4u))));
+				chunks[3] = decodeQ6_K(ql1, qh, 4u, 6u, d * f32(signByte(readByte(scBase + 6u))));
+			}
+			let kBase = sb * 256u + upper * 128u + lWord * 4u;
+			for (var chunk = 0u; chunk < 4u; chunk += 1u) {
+				var a = vec4<f32>(0.0);
+				if (aValid) {
+					let o = aSrcBase + kBase + chunk * 32u;
+					a = vec4<f32>(bitcast<f32>(state[o]), bitcast<f32>(state[o + 1u]), bitcast<f32>(state[o + 2u]), bitcast<f32>(state[o + 3u]));
+				}
+				tW[lRow * 9u + lWord] = chunks[chunk];
+				tA[lRow * 9u + lWord] = a;
+				workgroupBarrier();
+				for (var kv = 0u; kv < 8u; kv += 1u) {
+					let vw0 = tW[rOff * 9u + kv];
+					let vw1 = tW[(rOff + 1u) * 9u + kv];
+					let va0 = tA[tOff * 9u + kv];
+					let va1 = tA[(tOff + 1u) * 9u + kv];
+					s00 += dot(vw0, va0);
+					s01 += dot(vw0, va1);
+					s10 += dot(vw1, va0);
+					s11 += dot(vw1, va1);
+				}
+				workgroupBarrier();
+			}
+		}
+	}
+	writeTile32(rowBase + rOff, tOff, tileLen, s00, s01, s10, s11);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
+	expertTile32Write: createWGSLFragment({
+		name: 'expertTile32Write',
+		source: /* wgsl */ `
+fn writeTile32Cell(row: u32, token: u32, tileLen: u32, value: f32) {
+	if (row < expert.rows && token < tileLen) {
+		let address = expert.destination + tItems[token] * expert.destinationStride + row;
+		state[address] = bitcast<u32>(select(value, bitcast<f32>(state[address]) + value, expert.accumulate == 1u));
+	}
+}
+
+fn writeTile32(row: u32, token: u32, tileLen: u32, s00: f32, s01: f32, s10: f32, s11: f32) {
+	writeTile32Cell(row, token, tileLen, s00);
+	writeTile32Cell(row, token + 1u, tileLen, s01);
+	writeTile32Cell(row + 1u, token, tileLen, s10);
+	writeTile32Cell(row + 1u, token + 1u, tileLen, s11);
+}
+`,
+	}),
+	expertGateTile32Q4_K: createWGSLFragment({
+		name: 'expertGateTile32Q4_K',
+		source: /* wgsl */ `
+var<workgroup> tItems: array<u32, 32>;
+var<workgroup> tSrcRows: array<u32, 32>;
+var<workgroup> gSbD: array<f32, 32>;
+var<workgroup> gSbDm: array<f32, 32>;
+var<workgroup> gSbW1: array<u32, 32>;
+var<workgroup> gSbW2: array<u32, 32>;
+var<workgroup> gSbW3: array<u32, 32>;
+var<workgroup> uSbD: array<f32, 32>;
+var<workgroup> uSbDm: array<f32, 32>;
+var<workgroup> uSbW1: array<u32, 32>;
+var<workgroup> uSbW2: array<u32, 32>;
+var<workgroup> uSbW3: array<u32, 32>;
+var<workgroup> tWG: array<vec4<f32>, 288>;
+var<workgroup> tWU: array<vec4<f32>, 288>;
+var<workgroup> tA: array<vec4<f32>, 288>;
+
+fn decodeQ4_KRun(q: u32, scale: f32, shift: f32, high: u32) -> vec4<f32> {
+	let base = high * 4u;
+	let nibbles = vec4<f32>(
+		f32((q >> base) & 0xfu),
+		f32((q >> (base + 8u)) & 0xfu),
+		f32((q >> (base + 16u)) & 0xfu),
+		f32((q >> (base + 24u)) & 0xfu),
+	);
+	return scale * nibbles - vec4<f32>(shift);
+}
+
+fn writeGateTile32Cell(row: u32, token: u32, tileLen: u32, gate: f32, up: f32) {
+	if (row < shape.rows && token < tileLen) {
+		state[shape.destination + tItems[token] * shape.destinationStride + row] = bitcast<u32>((gate / (1.0 + exp(-gate))) * up);
+	}
+}
+
+fn expertGateTile32(invocation: Invocation, dispatch: Dispatch) {
+	let tileIdx = dispatch.workgroup_id.y;
+	let rowBase = dispatch.workgroup_id.x * 32u;
+	let tileLen = buckets[4u + tileIdx * 3u + 2u];
+	if (tileLen == 0u) {
+		return;
+	}
+	let chosen = buckets[4u + tileIdx * 3u];
+	let tileStart = buckets[4u + tileIdx * 3u + 1u];
+	let itemsBase = buckets[1u];
+	let local = invocation.local_invocation_index;
+	if (local < 32u) {
+		var it = 0u;
+		var sr = 0u;
+		if (local < tileLen) {
+			it = buckets[itemsBase + tileStart + local];
+			sr = it / shape.spread;
+		}
+		tItems[local] = it;
+		tSrcRows[local] = sr;
+	}
+	workgroupBarrier();
+	let lRow = local >> 3u;
+	let lWord = local & 7u;
+	let rOff = (local >> 4u) * 2u;
+	let tOff = (local & 15u) * 2u;
+	let sbs = shape.columns / 256u;
+	let gExpWord = (shape.gateWeights + chosen * shape.gateSpan) >> 2u;
+	let uExpWord = (shape.upWeights + chosen * shape.upSpan) >> 2u;
+	let wRow = rowBase + lRow;
+	let wRowValid = wRow < shape.rows;
+	let gRowBase = gExpWord + wRow * sbs * 36u;
+	let uRowBase = uExpWord + wRow * sbs * 36u;
+	let aValid = lRow < tileLen;
+	let aSrcBase = shape.source + tSrcRows[lRow] * shape.sourceStride;
+	var g00 = 0.0;
+	var g01 = 0.0;
+	var g10 = 0.0;
+	var g11 = 0.0;
+	var u00 = 0.0;
+	var u01 = 0.0;
+	var u10 = 0.0;
+	var u11 = 0.0;
+	for (var sb = 0u; sb < sbs; sb += 1u) {
+		if (lWord == 0u) {
+			var gd = 0.0;
+			var gdm = 0.0;
+			var gw1 = 0u;
+			var gw2 = 0u;
+			var gw3 = 0u;
+			var ud = 0.0;
+			var udm = 0.0;
+			var uw1 = 0u;
+			var uw2 = 0u;
+			var uw3 = 0u;
+			if (wRowValid) {
+				let gsw = gRowBase + sb * 36u;
+				let gw0 = gateWeights[gsw];
+				gd = widenHalf(gw0 & 0xffffu);
+				gdm = widenHalf(gw0 >> 16u);
+				gw1 = gateWeights[gsw + 1u];
+				gw2 = gateWeights[gsw + 2u];
+				gw3 = gateWeights[gsw + 3u];
+				let usw = uRowBase + sb * 36u;
+				let uw0 = upWeights[usw];
+				ud = widenHalf(uw0 & 0xffffu);
+				udm = widenHalf(uw0 >> 16u);
+				uw1 = upWeights[usw + 1u];
+				uw2 = upWeights[usw + 2u];
+				uw3 = upWeights[usw + 3u];
+			}
+			gSbD[lRow] = gd;
+			gSbDm[lRow] = gdm;
+			gSbW1[lRow] = gw1;
+			gSbW2[lRow] = gw2;
+			gSbW3[lRow] = gw3;
+			uSbD[lRow] = ud;
+			uSbDm[lRow] = udm;
+			uSbW1[lRow] = uw1;
+			uSbW2[lRow] = uw2;
+			uSbW3[lRow] = uw3;
+		}
+		workgroupBarrier();
+		let gd = gSbD[lRow];
+		let gdm = gSbDm[lRow];
+		let gw1 = gSbW1[lRow];
+		let gw2 = gSbW2[lRow];
+		let gw3 = gSbW3[lRow];
+		let ud = uSbD[lRow];
+		let udm = uSbDm[lRow];
+		let uw1 = uSbW1[lRow];
+		let uw2 = uSbW2[lRow];
+		let uw3 = uSbW3[lRow];
+		let gsw = gRowBase + sb * 36u;
+		let usw = uRowBase + sb * 36u;
+		for (var run = 0u; run < 4u; run += 1u) {
+			var gHalves = array<vec4<f32>, 2>(vec4<f32>(0.0), vec4<f32>(0.0));
+			var uHalves = array<vec4<f32>, 2>(vec4<f32>(0.0), vec4<f32>(0.0));
+			if (wRowValid) {
+				let gpm0 = unpackScaleMin(gw1, gw2, gw3, 2u * run);
+				let gpm1 = unpackScaleMin(gw1, gw2, gw3, 2u * run + 1u);
+				let gq = gateWeights[gsw + 4u + run * 8u + lWord];
+				gHalves[0] = decodeQ4_KRun(gq, gd * f32(gpm0.x), gdm * f32(gpm0.y), 0u);
+				gHalves[1] = decodeQ4_KRun(gq, gd * f32(gpm1.x), gdm * f32(gpm1.y), 1u);
+				let upm0 = unpackScaleMin(uw1, uw2, uw3, 2u * run);
+				let upm1 = unpackScaleMin(uw1, uw2, uw3, 2u * run + 1u);
+				let uq = upWeights[usw + 4u + run * 8u + lWord];
+				uHalves[0] = decodeQ4_KRun(uq, ud * f32(upm0.x), udm * f32(upm0.y), 0u);
+				uHalves[1] = decodeQ4_KRun(uq, ud * f32(upm1.x), udm * f32(upm1.y), 1u);
+			}
+			let kCol0 = sb * 256u + run * 64u + lWord * 4u;
+			for (var part = 0u; part < 2u; part += 1u) {
+				var a = vec4<f32>(0.0);
+				if (aValid) {
+					let off = aSrcBase + kCol0 + part * 32u;
+					a = vec4<f32>(bitcast<f32>(state[off]), bitcast<f32>(state[off + 1u]), bitcast<f32>(state[off + 2u]), bitcast<f32>(state[off + 3u]));
+				}
+				tA[lRow * 9u + lWord] = a;
+				tWG[lRow * 9u + lWord] = gHalves[part];
+				tWU[lRow * 9u + lWord] = uHalves[part];
+				workgroupBarrier();
+				for (var kv = 0u; kv < 8u; kv += 1u) {
+					let va0 = tA[tOff * 9u + kv];
+					let va1 = tA[(tOff + 1u) * 9u + kv];
+					let vg0 = tWG[rOff * 9u + kv];
+					let vg1 = tWG[(rOff + 1u) * 9u + kv];
+					let vu0 = tWU[rOff * 9u + kv];
+					let vu1 = tWU[(rOff + 1u) * 9u + kv];
+					g00 += dot(vg0, va0);
+					g01 += dot(vg0, va1);
+					g10 += dot(vg1, va0);
+					g11 += dot(vg1, va1);
+					u00 += dot(vu0, va0);
+					u01 += dot(vu0, va1);
+					u10 += dot(vu1, va0);
+					u11 += dot(vu1, va1);
+				}
+				workgroupBarrier();
+			}
+		}
+	}
+	let r0 = rowBase + rOff;
+	writeGateTile32Cell(r0, tOff, tileLen, g00, u00);
+	writeGateTile32Cell(r0, tOff + 1u, tileLen, g01, u01);
+	writeGateTile32Cell(r0 + 1u, tOff, tileLen, g10, u10);
+	writeGateTile32Cell(r0 + 1u, tOff + 1u, tileLen, g11, u11);
+}
+`,
+		uses: [WGSL_HALF],
+	}),
 })
 
 /**
  * Maps each graphics forward pass family, then each weight format, then each entry to the
  * `@orkestrel/wgsl` program that runs it: 36 `multiply` programs, 12 `transpose`, 6 `embed`,
- * 18 `expert`, and 12 `expertGate` (84 programs in all).
+ * 24 `expert`, and 18 `expertGate` (96 programs in all).
  *
  * @remarks
  * Every program names its entry `main`, the function its fragment's entry body calls, and takes its
@@ -7472,8 +8446,13 @@ fn follows(probability: f32, expert: u32, bound: f32, last: u32) -> bool {
  * whose readers read the private `shape` `bindExpert` points at the routed expert's matrix.
  * `multiply` runs `decode`, `fast`, `gate`, `gateFast`, `tile32`, and `tile` at 256 invocations;
  * `transpose` runs `decode` at 64 and `tile32` at 256; `embed` runs `main` at 64; `expert` runs
- * `main` and `fast` at 256 and `gradient` at 64; and `expertGate` runs `main` and `fast` at 256. The `embed`
- * and `expert` state binds as words, so a token id or a routed index reads as an integer and a
+ * `main`, `fast`, and `tile32` at 256 and `gradient` at 64; and `expertGate` runs `main`, `fast`,
+ * and `tile32` at 256. `expert.Q4_K.tile32`, `expert.Q6_K.tile32`, and `expertGate.Q4_K.tile32`
+ * each run one 32-row by 32-item tile per workgroup over the `buckets` slot that
+ * `FORWARD_PROGRAMS.expertBucket.main` writes, the workgroup's `y` index naming the tile; every
+ * other `tile32` program carries its format's `fast` entry, slots, and fragments under its own
+ * name. The `embed` and `expert` state binds as words, so a token id or a routed index reads as an
+ * integer and a
  * float reads through `bitcast<f32>`. `Q8_0` adds the `scales` slot its reader reads, and its
  * `multiply` decode and tiles use the four-lane `vector` helpers over `repackQ8_0Run`'s layout.
  * `transpose` decode keeps its tree reduction and links no `row`, and no `expert` program links
@@ -8712,6 +9691,26 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.multiplyExpertsFast,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expert.F32.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.readerF32,
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotF32,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
 		}),
 		BF16: Object.freeze({
 			main: createWGSLProgram({
@@ -8755,6 +9754,25 @@ export const FORWARD_FAMILIES: {
 			}),
 			fast: createWGSLProgram({
 				name: 'expert.BF16.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotBF16Fast,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
+			tile32: createWGSLProgram({
+				name: 'expert.BF16.tile32',
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
@@ -8838,6 +9856,28 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.multiplyExpertsFast,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expert.Q8_0.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+					scales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.readerQ8_0,
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ8_0Fast,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
 		}),
 		Q5_0: Object.freeze({
 			main: createWGSLProgram({
@@ -8881,6 +9921,26 @@ export const FORWARD_FAMILIES: {
 			}),
 			fast: createWGSLProgram({
 				name: 'expert.Q5_0.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tmultiplyExpertsFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.expertBinding,
+					FORWARD_FRAGMENTS.dotQ5_0,
+					FORWARD_FRAGMENTS.expertRowFast,
+					FORWARD_FRAGMENTS.multiplyExpertsFast,
+				],
+			}),
+			tile32: createWGSLProgram({
+				name: 'expert.Q5_0.tile32',
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
@@ -8960,6 +10020,25 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.multiplyExpertsFast,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expert.Q4_K.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertTile32(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+					buckets: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.q4kWords,
+					FORWARD_FRAGMENTS.expertTile32Q4_K,
+					FORWARD_FRAGMENTS.expertTile32Write,
+				],
+			}),
 		}),
 		Q6_K: Object.freeze({
 			main: createWGSLProgram({
@@ -9021,6 +10100,25 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.multiplyExpertsFast,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expert.Q6_K.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertTile32(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					weights: { access: 'read', element: 'u32' },
+					buckets: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'expert', struct: PASS_SHAPES.expert },
+				uses: [
+					FORWARD_FRAGMENTS.bytes,
+					FORWARD_FRAGMENTS.expertTile32Q6_K,
+					FORWARD_FRAGMENTS.expertTile32Write,
+				],
+			}),
 		}),
 	}),
 	expertGate: Object.freeze({
@@ -9063,6 +10161,25 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.expertGateFastDriver,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expertGate.F32.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateF32,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
 		}),
 		BF16: Object.freeze({
 			main: createWGSLProgram({
@@ -9086,6 +10203,25 @@ export const FORWARD_FAMILIES: {
 			}),
 			fast: createWGSLProgram({
 				name: 'expertGate.BF16.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateBF16Fast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+			tile32: createWGSLProgram({
+				name: 'expertGate.BF16.tile32',
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
@@ -9147,6 +10283,27 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.expertGateFastDriver,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expertGate.Q8_0.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					gateScales: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+					upScales: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ8_0Fast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
 		}),
 		Q5_0: Object.freeze({
 			main: createWGSLProgram({
@@ -9170,6 +10327,25 @@ export const FORWARD_FAMILIES: {
 			}),
 			fast: createWGSLProgram({
 				name: 'expertGate.Q5_0.fast',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ5_0,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
+			tile32: createWGSLProgram({
+				name: 'expertGate.Q5_0.tile32',
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
@@ -9229,6 +10405,22 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.expertGateFastDriver,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expertGate.Q4_K.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateTile32(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+					buckets: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [FORWARD_FRAGMENTS.q4kWords, FORWARD_FRAGMENTS.expertGateTile32Q4_K],
+			}),
 		}),
 		Q6_K: Object.freeze({
 			main: createWGSLProgram({
@@ -9269,13 +10461,32 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.expertGateFastDriver,
 				],
 			}),
+			tile32: createWGSLProgram({
+				name: 'expertGate.Q6_K.tile32',
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\texpertGateFast(invocation, dispatch);',
+				},
+				slots: {
+					state: { access: 'read_write', element: 'u32' },
+					gateWeights: { access: 'read', element: 'u32' },
+					upWeights: { access: 'read', element: 'u32' },
+				},
+				uniform: { name: 'shape', struct: PASS_SHAPES.expertGate },
+				uses: [
+					FORWARD_FRAGMENTS.expertGateHelpers,
+					FORWARD_FRAGMENTS.expertGateQ6_KFast,
+					FORWARD_FRAGMENTS.expertGateFastDriver,
+				],
+			}),
 		}),
 	}),
 })
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 46 programs across the 25 pass programs `PassFamily` leaves out.
+ * program that runs it: 47 programs across the 26 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -9287,12 +10498,18 @@ export const FORWARD_FAMILIES: {
  * workgroup maxima through `FORWARD_FRAGMENTS.peakRow` (`attend`, `route.combined`). `copy`,
  * `select`, and `route` bind the state as words; `outer` binds it read-only beside its `outGrad`
  * slot; `lora` and `adamw` bind their adapter and optimizer slots read-write. Every program runs 64
- * invocations except `outer` and `routeFused`, which run 256. `rotate` splits into `main`,
- * `inverse`, and `shift`, `copy`, `convolve`, and `recur` into `main`, `slot`, and `slots`,
- * `attend` into strict 2-pass `main`, `slot`, and `slots` plus fast 1-pass tiled `fast`,
+ * invocations except `outer`, `routeFused`, and `expertBucket`, which run 256. `rotate` splits
+ * into `main`, `inverse`, and `shift`, `copy`, `convolve`, and `recur` into `main`, `slot`, and
+ * `slots`, `attend` into strict 2-pass `main`, `slot`, and `slots` plus fast 1-pass tiled `fast`,
  * `slotFast`, and `slotsFast`, `lora` into `project` and `accumulate`, `select` into `argmax1`,
  * `argmax2`, `topk1`, and `topk2`, `adamw` into `norm`, `reduce`, and `update`, and `route` into
  * `main`, `tally`, and `combined`.
+ *
+ * `expertBucket.main` sorts the routed items of `state` by expert into the `buckets` words, one
+ * workgroup of up to 256 experts: a header of `[tiles, itemsBase, 0, 0]`, one
+ * `[expert, start, length]` triple per tile of at most `tileM` items from word 4, `maxTiles`
+ * triples in all with a 0 length past the last live tile, and the sorted item indices from
+ * `itemsBase = 4 + maxTiles * 3`. The `expert` and `expertGate` `tile32` programs read that layout.
  *
  * A `slots` or `slotsFast` program runs every slot of a batch in one dispatch, with the slot maps
  * of its `slot` or `slotFast` counterpart and the same arithmetic per row. It reads a descriptor
@@ -11831,6 +13048,22 @@ var<workgroup> routeScalar: f32;
 			uses: [FORWARD_FRAGMENTS.routeFusedBody],
 		}),
 	}),
+	expertBucket: Object.freeze({
+		main: createWGSLProgram({
+			name: 'expertBucket.main',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\tbucketExperts(invocation, dispatch);',
+			},
+			slots: {
+				state: { access: 'read', element: 'u32' },
+				buckets: { access: 'read_write', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.expertBucket },
+			uses: [FORWARD_FRAGMENTS.expertBuckets],
+		}),
+	}),
 })
 
 /**
@@ -11842,7 +13075,10 @@ var<workgroup> routeScalar: f32;
  * its single-precision bits, which the program reads back through `bitcast<f32>`. One struct serves
  * every entry of its module: `lossStrip` holds 10 members, `lossCache` 14, `normBwd` 10,
  * `swigluBwd` 5, `gateBwd` 9, `attendBwd` 18, `unitBwd` 12, `convolveBwd` 11, `deltaRecurBwd` 21,
- * `deltaDecayBwd` 14, `scatterEmb` 4, `scaleCopy` 8, and `mixtureBwd` 19.
+ * `deltaDecayBwd` 14, `scatterEmb` 4, `scaleCopy` 8, `mixtureBwd` 19, `skinnyMultiply` 8, and
+ * `skinnyTranspose` 10. `skinnyMultiply` carries the members of `PASS_SHAPES.multiply` and
+ * `skinnyTranspose` those of `PASS_SHAPES.transpose`, in the same order, so a routed pass dispatch's
+ * parameters pass through unchanged.
  *
  * @example
  * ```ts
@@ -12031,6 +13267,28 @@ export const BACKWARD_SHAPES: Readonly<Record<BackwardPassProgram, WGSLStruct>> 
 		scale: 'u32',
 		accumulate: 'u32',
 	}),
+	skinnyMultiply: createWGSLStruct('Shape', {
+		weights: 'u32',
+		scales: 'u32',
+		rows: 'u32',
+		columns: 'u32',
+		source: 'u32',
+		destination: 'u32',
+		stride: 'u32',
+		count: 'u32',
+	}),
+	skinnyTranspose: createWGSLStruct('Shape', {
+		weights: 'u32',
+		scales: 'u32',
+		rows: 'u32',
+		columns: 'u32',
+		source: 'u32',
+		sourceStride: 'u32',
+		destination: 'u32',
+		destinationStride: 'u32',
+		count: 'u32',
+		accumulate: 'u32',
+	}),
 })
 
 /**
@@ -12086,7 +13344,7 @@ fn readFloat(address: u32) -> f32 {
 
 /**
  * Maps each backward and loss WGSL module, then each entry, to the `@orkestrel/wgsl` program that
- * runs it: 39 programs across 13 modules.
+ * runs it: 41 programs across 15 modules.
  *
  * @remarks
  * Every program names its entry `main`, sizes it 64 invocations, takes its program name from its
@@ -12101,6 +13359,11 @@ fn readFloat(address: u32) -> f32 {
  * sums across the workgroup. `deltaDecayBwd` links `WGSL_MATH`. `scatterEmb`
  * binds its state read-only. `mixtureBwd` binds its state as words and its gradient slab second,
  * links `BACKWARD_FRAGMENTS.mixtureBwd` for `readFloat`, and links `WGSL_SUM` on `combine` alone.
+ * `skinnyMultiply` and `skinnyTranspose` bind `F32` state and `u32` weights, read each weight
+ * through `FORWARD_FRAGMENTS.readerF32`, and run one workgroup per token row: each invocation
+ * accumulates up to 16 short-axis sums over its stride of the long axis, writes them to a
+ * 1024-entry workgroup array, and after one `workgroupBarrier` sums the 64 partials of its own
+ * short-axis index in fixed order. Neither links `WGSL_SUM` or depends on `subgroups` or `f16`.
  *
  * @example
  * ```ts
@@ -13962,6 +15225,103 @@ export const BACKWARD_PROGRAMS: {
 			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.mixtureBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.mixtureBwd],
+		}),
+	}),
+	skinnyMultiply: Object.freeze({
+		main: createWGSLProgram({
+			name: 'skinnyMultiply.main',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let token = dispatch.workgroup_id.x;
+	var sums: array<f32, 16>;
+	if (token < shape.count) {
+		let base = shape.source + token * shape.columns;
+		for (var column = local; column < shape.columns; column += 64u) {
+			let value = state[base + column];
+			for (var row = 0u; row < shape.rows; row += 1u) {
+				sums[row] = sums[row] + readWeight(row, column) * value;
+			}
+		}
+	}
+	for (var row = 0u; row < 16u; row += 1u) {
+		parts[row * 64u + local] = sums[row];
+	}
+	workgroupBarrier();
+	if (local < shape.rows && token < shape.count) {
+		var total = 0.0;
+		for (var index = 0u; index < 64u; index += 1u) {
+			total = total + parts[local * 64u + index];
+		}
+		state[shape.destination + token * shape.stride + local] = total;
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: BACKWARD_SHAPES.skinnyMultiply },
+			uses: [
+				FORWARD_FRAGMENTS.readerF32,
+				createWGSLFragment({
+					name: 'skinnyMultiplyParts',
+					source: /* wgsl */ `
+var<workgroup> parts: array<f32, 1024>;
+`,
+				}),
+			],
+		}),
+	}),
+	skinnyTranspose: Object.freeze({
+		main: createWGSLProgram({
+			name: 'skinnyTranspose.main',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let token = dispatch.workgroup_id.x;
+	var sums: array<f32, 16>;
+	if (token < shape.count) {
+		let base = shape.source + token * shape.sourceStride;
+		for (var row = local; row < shape.rows; row += 64u) {
+			let dy = state[base + row];
+			for (var column = 0u; column < shape.columns; column += 1u) {
+				sums[column] = sums[column] + readWeight(row, column) * dy;
+			}
+		}
+	}
+	for (var column = 0u; column < 16u; column += 1u) {
+		parts[column * 64u + local] = sums[column];
+	}
+	workgroupBarrier();
+	if (local < shape.columns && token < shape.count) {
+		var total = 0.0;
+		for (var index = 0u; index < 64u; index += 1u) {
+			total = total + parts[local * 64u + index];
+		}
+		let dst = shape.destination + token * shape.destinationStride + local;
+		state[dst] = select(total, state[dst] + total, shape.accumulate == 1u);
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: BACKWARD_SHAPES.skinnyTranspose },
+			uses: [
+				FORWARD_FRAGMENTS.readerF32,
+				createWGSLFragment({
+					name: 'skinnyTransposeParts',
+					source: /* wgsl */ `
+var<workgroup> parts: array<f32, 1024>;
+`,
+				}),
+			],
 		}),
 	}),
 })

@@ -9,6 +9,7 @@ import {
 	createTokenizer,
 	isInferError,
 	isSeed,
+	PRESENCE_WINDOW,
 	readGGUFHeader,
 	Sampler,
 } from '@src/core'
@@ -222,6 +223,62 @@ describe('Sampler', () => {
 		const maskedLogits = new Float32Array(vocab)
 		const masked = new Sampler({ temperature: 0, bias: { [forbidden]: 100 }, mask })
 		expect(masked.sample(maskedLogits)).not.toBe(forbidden)
+	})
+
+	it('exposes its normalized options as a frozen snapshot that keeps every set key and omits absent optional ones', () => {
+		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary: 270,
+		})
+		const full = new Sampler({
+			seed: 9,
+			temperature: 0.7,
+			topK: 80,
+			topP: 0.9,
+			minP: 0.05,
+			presence: 0.5,
+			frequency: 0.25,
+			repeat: 1.1,
+			window: 32,
+			bias: { 3: -2 },
+			mask,
+		})
+		const bare = new Sampler({ seed: 4 })
+		const emptied = new Sampler({ seed: 4, bias: {} })
+		expect(full.options).toStrictEqual({
+			seed: 9,
+			temperature: 0.7,
+			topK: 80,
+			topP: 0.9,
+			minP: 0.05,
+			presence: 0.5,
+			frequency: 0.25,
+			repeat: 1.1,
+			window: 32,
+			bias: { 3: -2 },
+			mask,
+		})
+		expect(bare.options).toStrictEqual({
+			seed: 4,
+			temperature: 0,
+			topP: 1,
+			minP: 0,
+			presence: 0,
+			frequency: 0,
+			repeat: 1,
+			window: PRESENCE_WINDOW,
+		})
+		expect(Object.keys(bare.options)).not.toContain('topK')
+		expect(Object.keys(bare.options)).not.toContain('bias')
+		expect(Object.keys(bare.options)).not.toContain('mask')
+		expect(Object.keys(emptied.options)).not.toContain('bias')
+		expect(Object.isFrozen(full.options)).toBe(true)
+		expect(full.options).toBe(full.options)
+		expect(createSampler({ seed: 4 }).options).toStrictEqual(bare.options)
+		expect(captureError(() => new Sampler(bare.options))).toBeUndefined()
+		expect(new Sampler(bare.options).options).toStrictEqual(bare.options)
 	})
 
 	it('refuses invalid minP, frequency, repeat, window, and bias options with ARGUMENT', () => {

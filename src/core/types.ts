@@ -8,6 +8,7 @@ import type {
 import type { JSONSchema } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type { PDFGridPreset, PDFLimitInput } from '@orkestrel/pdf'
+import type { WGSLFieldMap, WGSLSlotMap, WGSLStatementInterface } from '@orkestrel/wgsl'
 import type {
 	ACTIVATION_FORMATS,
 	ADAPTER_GROUPS,
@@ -15,10 +16,17 @@ import type {
 	ADAPTER_TARGETS,
 	ARCHITECTURE_FAMILIES,
 	CACHE_FORMATS,
+	DELTA_FORMATS,
 	DEVICE_REFUSALS,
 	DEVICE_TIERS,
+	FORWARD_OUTCOMES,
+	FORWARD_RUNTIMES,
 	GGUF_ENCODINGS,
 	GGUF_FORMATS,
+	HOST_MODES,
+	HOST_REFUSALS,
+	HOST_SIDES,
+	HOST_SIMDS,
 	INFER_ERROR_CODES,
 	INFER_METRICS,
 	PASS_PROGRAMS,
@@ -26,6 +34,7 @@ import type {
 	SECTION_FORMATS,
 	SECTION_TARGETS,
 	STACKED_TARGETS,
+	VERDICT_STATUSES,
 } from './constants.js'
 
 /**
@@ -1283,8 +1292,15 @@ export interface DeltaState {
 }
 
 /**
- * Carries a resting hybrid `DeltaState` prefix snapshot stored either narrowed once to IEEE-754
- * binary16 (`'F16'`) or kept at full single precision (`'F32'` or overflow fallback).
+ * Carries a resting hybrid `DeltaState` prefix snapshot in one `DeltaSnapshotFormat`: narrowed to
+ * IEEE-754 binary16 (`'F16'`), kept at full single precision (`'F32'`, also the `'F16'` overflow
+ * fallback), or block-quantized (`'Q8_0'`, opt-in and never a default).
+ *
+ * @remarks
+ * A `'Q8_0'` buffer of `elements` values holds `Math.ceil(elements / 32)` blocks in order, each a
+ * 2-byte little-endian binary16 scale followed by up to 32 signed 8-bit quantized values, the last
+ * block holding the remainder, as `writeCacheRow` lays out a `'Q8_0'` cache row. A strict backbone
+ * reads only `'F32'` snapshots.
  *
  * @example
  * ```ts
@@ -1311,6 +1327,16 @@ export type DeltaSnapshot =
 			readonly windows: readonly Float32Array[]
 			/** Holds each delta block's value matrices, in layer order. */
 			readonly matrices: readonly Float32Array[]
+	  }
+	| {
+			/** Holds the number of cache rows read when the snapshot was taken. */
+			readonly past: number
+			/** Identifies opt-in `Q8_0` block-quantized resting snapshot storage. */
+			readonly format: 'Q8_0'
+			/** Holds each delta block's `Q8_0` convolution window bytes, in layer order. */
+			readonly windows: ReadonlyArray<Uint8Array<ArrayBuffer>>
+			/** Holds each delta block's `Q8_0` value matrix bytes, in layer order. */
+			readonly matrices: ReadonlyArray<Uint8Array<ArrayBuffer>>
 	  }
 
 /**
@@ -1428,8 +1454,10 @@ export interface ProjectorLayout {
  * @remarks
  * Every member derives from the projector and the limit alone, so a worker computes it rather than
  * receiving it. The regions follow one another in this order, each aligned to `MEMORY_ALIGNMENT`
- * elements: the activations from element 0, the quantized activations, and then the weights, which
- * `ProjectorLayout` locates. The image holds `merge * merge * limit` patches at most. The activation
+ * elements: the activations from element 0, the GELU lookup table, the quantized activations, and
+ * then the weights, which `ProjectorLayout` locates. `table` counts elements from element 0 and
+ * holds one `f32` GELU value for each of the 65,536 half-precision bit patterns, as
+ * `buildGELUTable` builds them. The image holds `merge * merge * limit` patches at most. The activation
  * members count elements from `activations`, one row per patch unless named otherwise: `patches`
  * holds each patch's `patch * patch * 3` input values, `residual` the residual stream, `normed` the
  * normalized rows, `projected` the fused query, key, and value rows, `attended` the attention output
@@ -1464,6 +1492,8 @@ export interface VisionLayout {
 	readonly merged: number
 	/** Holds the offset, from the activations, of the embedding rows the encoder writes. */
 	readonly output: number
+	/** Holds the element offset of the 65,536-entry half-precision GELU lookup table. */
+	readonly table: number
 	/** Holds the byte offset of the quantized activation rows. */
 	readonly quantized: number
 	/** Holds the byte offset where the weights begin. */
@@ -1871,6 +1901,76 @@ export interface ExecutorInterface {
 	 * ```
 	 */
 	experts?(command: ExpertCommand): void
+	/**
+	 * Copies strided rows of kernel memory, preserving every bit pattern, and returns when every
+	 * share is done.
+	 *
+	 * @param command - The row copy to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.copy?.({ source: 0, target: 4096, width: 64, count: 4, stride: 64, pitch: 128 })
+	 * ```
+	 */
+	copy?(command: CopyCommand): void
+	/**
+	 * Opens command recording, so later commands queue in the command ring until `execute`.
+	 *
+	 * @remarks
+	 * Does nothing when recording is already open or the context carries no module.
+	 *
+	 * @example
+	 * ```ts
+	 * executor.defer?.()
+	 * ```
+	 */
+	defer?(): void
+	/**
+	 * Runs every recorded command to completion, in order, and closes recording.
+	 *
+	 * @remarks
+	 * Returns immediately when nothing is recorded. Throws the executor's latched fault when one
+	 * exists.
+	 *
+	 * @example
+	 * ```ts
+	 * executor.execute?.()
+	 * ```
+	 */
+	execute?(): void
+	/**
+	 * Applies GELU in place over a vision encoder's slice through the memory's lookup table.
+	 *
+	 * @param command - The activation pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.activate?.({ target: 4096, length: 1024 })
+	 * ```
+	 */
+	activate?(command: ActivateCommand): void
+	/**
+	 * Adds a bias vector to each of a run of rows in place.
+	 *
+	 * @param command - The bias pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.bias?.({ bias: 1024, target: 4096, width: 64, count: 4 })
+	 * ```
+	 */
+	bias?(command: BiasCommand): void
+	/**
+	 * Runs layer normalization over rows, writing gained and biased outputs into kernel memory.
+	 *
+	 * @param command - The layer normalization pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.center?.({ gain: 1024, bias: 1280, source: 0, target: 64, rows: 4, width: 16, epsilon: 1e-6 })
+	 * ```
+	 */
+	center?(command: CenterCommand): void
 	/** Stops every thread and releases it. */
 	destroy(): Promise<void>
 }
@@ -2032,18 +2132,26 @@ export interface ThreadMessage {
 
 /**
  * Carries what a thread executor sends each worker of `KERNEL_PROGRAM`: the executor's context, a
- * decoder's or a vision encoder's, and the control buffer of the shared-memory protocol.
+ * decoder's or a vision encoder's, the control buffer of the shared-memory protocol, and the command
+ * ring buffer.
  *
  * @remarks
  * A worker reads `memory` and `module` alone, which both contexts carry, so one program serves a
- * backbone's executor and an encoder's.
+ * backbone's executor and an encoder's. `ring` holds `RING_LIMIT` command descriptors of
+ * `RING_STRIDE` 32-bit words each, laid out as `RING_FIELDS` names them. No thread waits on a word of
+ * `ring`; every word a thread waits on lives in `control`.
  *
  * @example
  * ```ts
- * await host.start(KERNEL_PROGRAM, { ...context, control: new SharedArrayBuffer(64) })
+ * await host.start(KERNEL_PROGRAM, {
+ * 	...context,
+ * 	control: new SharedArrayBuffer(64),
+ * 	ring: new SharedArrayBuffer(RING_LIMIT * RING_STRIDE * 4),
+ * })
  * ```
  */
-export type ThreadContext = (ExecutorContext | VisionContext) & ThreadSetup
+export type ThreadContext = (ExecutorContext | VisionContext) &
+	ThreadSetup & { readonly ring: SharedArrayBuffer }
 
 /**
  * Starts, waits on, and destroys the worker threads of one host.
@@ -2628,6 +2736,11 @@ export interface BackboneOptions {
  * reach them too. `error` receives a listener's throw. `slots` is the backbone's, as
  * `BackboneOptions` states it.
  *
+ * `shared` selects whether the load allocates a shared memory and compiles the kernel for it.
+ * Default: the executor's `shared`. Thrown with the `ARGUMENT` code for `shared: false` under a
+ * shared executor, and with the `HOST` code for `shared: true` where the host has no
+ * `SharedArrayBuffer`.
+ *
  * @example
  * ```ts
  * const input: BackboneInput = { executor: createSerialExecutor(), strict: true, limit: 128 }
@@ -2636,6 +2749,8 @@ export interface BackboneOptions {
 export interface BackboneInput {
 	/** Holds the executor that runs the forward's kernels, not yet started. */
 	readonly executor: ExecutorInterface
+	/** If `true`, the load allocates a shared memory; defaults to the executor's `shared`. */
+	readonly shared?: boolean
 	/** If `true`, the kernel runs the strict mode; if `false`, the fast mode. */
 	readonly strict?: boolean
 	/** Holds the most tokens one `embed`, one `predict`, or one generation reads. */
@@ -2923,6 +3038,90 @@ export interface BackboneInterface {
 	 * ```
 	 */
 	prefixes?(tokens: Uint32Array | readonly number[], options?: PrefixInput): Promise<Float32Array>
+	/**
+	 * Drafts one speculative round after a token prefix, for a local or remote verifier to couple.
+	 *
+	 * @remarks
+	 * The round carries token ids only: a prefix that holds an image embedding is refused with the
+	 * `UNSUPPORTED` code, and an image conversation hands off through `save` and `load`. A sampled
+	 * round draws from the SplitMix32 stream `0` of `computeRoundSeed`, and truncates each proposal's
+	 * support to `DRAFT_SPARSE_LIMIT` ids before it normalizes and draws, so the round carries exactly
+	 * the distribution it drew from. A greedy round carries token ids alone. The round stops early
+	 * where the top-two logit gap falls under `input.margin`. The backbone keeps one private delta
+	 * checkpoint per round and restores it on the next `draft` or `predict` after a rejection.
+	 *
+	 * @param input - The prefix tokens, the proposal count, the sampler, and the early-stop margin
+	 * @param signal - Cancels the round; it then rejects with the `ABORT` code
+	 * @returns The drafted round, keyed by the backbone's binding key and the prefix length
+	 *
+	 * @example
+	 * ```ts
+	 * const round = await drafter.draft?.({ tokens: prompt, count: 4 })
+	 * round?.proposals.length // at most 4
+	 * ```
+	 */
+	draft?(input: DraftInput, signal?: AbortSignal): Promise<DraftRound>
+	/**
+	 * Verifies a drafted round against the backbone's own distribution and settles its accepted
+	 * prefix and the following token.
+	 *
+	 * @remarks
+	 * A greedy round verifies with `selection`; a sampled round couples each proposal against the
+	 * target's distribution with a fresh sampler on the SplitMix32 stream `1` of `computeRoundSeed`,
+	 * so the draft draw and the acceptance draw stay independent and the output keeps the target's
+	 * marginal. The round carries token ids only, and a prefix that holds an image embedding is
+	 * refused with the `UNSUPPORTED` code. A round whose binding key differs from the backbone's is
+	 * refused with the `BINDING` code. The verdict's `status` is `'missing'` where the backbone no
+	 * longer holds the round's `past` prefix, and `'settled'` otherwise.
+	 *
+	 * @param round - The drafted round to verify
+	 * @param signal - Cancels the verification; it then rejects with the `ABORT` code
+	 * @returns The verdict: the accepted count, the following token, the status, and the forward time
+	 *
+	 * @example
+	 * ```ts
+	 * const verdict = await target.couple?.(round)
+	 * verdict?.accepted // from 0 to round.proposals.length
+	 * ```
+	 */
+	couple?(round: DraftRound, signal?: AbortSignal): Promise<DraftVerdict>
+	/**
+	 * Saves the backbone's cached prefix as a portable cache snapshot keyed by its binding key.
+	 *
+	 * @remarks
+	 * A strict backbone defaults to `'F32'` pages and an `'F32'` delta, and refuses any other format
+	 * with the `BINDING` code. Otherwise the pages default to `'Q8_0'` rows and the delta to `'F16'`;
+	 * a `'Q8_0'` delta is opt-in through `input.delta`. The snapshot carries no compression.
+	 *
+	 * @param input - The optional cache page format and delta snapshot format
+	 * @param signal - Cancels the save; it then rejects with the `ABORT` code
+	 * @returns The snapshot of the cached tokens, their cache pages, and the hybrid delta state
+	 *
+	 * @example
+	 * ```ts
+	 * const snapshot = await backbone.save?.({ format: 'F16' })
+	 * snapshot?.tokens.length // the cached prefix length
+	 * ```
+	 */
+	save?(input?: SaveInput, signal?: AbortSignal): Promise<CacheSnapshot>
+	/**
+	 * Loads a cache snapshot into the backbone's cache, so the next forward resumes after its tokens.
+	 *
+	 * @remarks
+	 * A snapshot whose binding key differs from the backbone's is refused with the `BINDING` code, and
+	 * a strict backbone refuses any snapshot whose pages or delta are not `'F32'` with the `BINDING`
+	 * code.
+	 *
+	 * @param snapshot - The snapshot to load, as `save` returns it
+	 * @param signal - Cancels the load; it then rejects with the `ABORT` code
+	 * @returns A promise that settles when the cache holds the snapshot's prefix
+	 *
+	 * @example
+	 * ```ts
+	 * await backbone.load?.(snapshot)
+	 * ```
+	 */
+	load?(snapshot: CacheSnapshot, signal?: AbortSignal): Promise<void>
 	/** Releases the executor's threads and the memory. */
 	destroy(): Promise<void>
 }
@@ -3912,6 +4111,26 @@ export interface PassDispatch {
 }
 
 /**
+ * Names the skinny backward program an `F32` low-rank pass dispatch routes to, and its workgroups.
+ *
+ * @remarks
+ * `resolveSkinnyPass` returns one for a `multiply` whose rows, or a `transpose` whose columns, number
+ * at most `PASS_SKINNY_RANK` over a long axis of at least `PASS_SKINNY_SPAN`. The program keeps the
+ * dispatch's bindings and parameters, and runs one 64-invocation workgroup per token row.
+ *
+ * @example
+ * ```ts
+ * const pass: SkinnyPass = { program: 'skinnyMultiply', groups: [64, 1, 1] }
+ * ```
+ */
+export interface SkinnyPass {
+	/** Names the skinny backward program the dispatch runs. */
+	readonly program: 'skinnyMultiply' | 'skinnyTranspose'
+	/** Holds the workgroup count on each axis: one per token row. */
+	readonly groups: readonly [number, number, number]
+}
+
+/**
  * Carries what the pass planner plans one graphics forward's block passes from: the shape, the
  * weights, the state limit, the device's limits, and the rows the forward runs.
  *
@@ -4435,6 +4654,8 @@ export interface SamplerInterface {
 	readonly temperature?: number | undefined
 	/** Holds the bounded top-k candidate count when device-side selection can run, or `undefined` when full logits are required. */
 	readonly limit?: number | undefined
+	/** Holds the configured sampler options for coordination and speculator parity, where exposed. */
+	readonly options?: SamplerOptions | undefined
 	/**
 	 * Draws one token id from next-token logits.
 	 *
@@ -5462,6 +5683,106 @@ export interface AddCommand {
 }
 
 /**
+ * Describes one strided row copy in kernel memory: `count` rows of `width` elements each.
+ *
+ * @remarks
+ * Row `r` reads `width` elements from `source + r * stride` and writes them to
+ * `target + r * pitch`, in ascending order, preserving every bit pattern. A target range that
+ * overlaps its source and starts at a higher offset is refused with the `ARGUMENT` code.
+ *
+ * @example
+ * ```ts
+ * const command: CopyCommand = { source: 0, target: 4096, width: 64, count: 4, stride: 64, pitch: 128 }
+ * ```
+ */
+export interface CopyCommand {
+	/** Holds the element offset of the first source row in kernel memory. */
+	readonly source: number
+	/** Holds the element offset of the first target row in kernel memory. */
+	readonly target: number
+	/** Holds the number of elements per row. */
+	readonly width: number
+	/** Holds the number of rows to copy. */
+	readonly count: number
+	/** Holds the stride in elements between consecutive source rows. */
+	readonly stride: number
+	/** Holds the stride in elements between consecutive target rows. */
+	readonly pitch: number
+}
+
+/**
+ * Describes one in-place GELU pass over a contiguous slice of a vision encoder's kernel memory.
+ *
+ * @remarks
+ * Each element is replaced by its entry in the half-precision GELU table `VisionLayout.table`
+ * locates, as `computeTableGELU` reads it, so the pass matches the reference bit for bit.
+ *
+ * @example
+ * ```ts
+ * const command: ActivateCommand = { target: 4096, length: 1024 }
+ * ```
+ */
+export interface ActivateCommand {
+	/** Holds the element offset of the first element to activate in kernel memory. */
+	readonly target: number
+	/** Holds the number of 32-bit float elements to activate. */
+	readonly length: number
+}
+
+/**
+ * Describes one in-place bias addition over contiguous rows in kernel memory.
+ *
+ * @remarks
+ * Each of the `count` rows of `width` elements at `target` adds the `width`-element bias vector
+ * element by element. Rows follow one another at `width` elements.
+ *
+ * @example
+ * ```ts
+ * const command: BiasCommand = { bias: 1024, target: 4096, width: 64, count: 4 }
+ * ```
+ */
+export interface BiasCommand {
+	/** Holds the byte offset of the `width`-element F32 bias vector in kernel memory. */
+	readonly bias: number
+	/** Holds the element offset of the first target row in kernel memory. */
+	readonly target: number
+	/** Holds the number of elements per row. */
+	readonly width: number
+	/** Holds the number of rows to update. */
+	readonly count: number
+}
+
+/**
+ * Describes one layer normalization pass over contiguous rows in kernel memory.
+ *
+ * @remarks
+ * Each row subtracts its mean, scales by the reciprocal square root of its variance plus
+ * `epsilon`, multiplies by the gain, and adds the bias, as `writeLayerNormRows` computes it.
+ * `source` may equal `target`; a partial overlap is refused with the `ARGUMENT` code.
+ *
+ * @example
+ * ```ts
+ * const command: CenterCommand = { gain: 1024, bias: 1280, source: 0, target: 64, rows: 4, width: 16, epsilon: 1e-6 }
+ * ```
+ */
+export interface CenterCommand {
+	/** Holds the byte offset of the `width`-element F32 gain vector in kernel memory. */
+	readonly gain: number
+	/** Holds the byte offset of the `width`-element F32 bias vector in kernel memory. */
+	readonly bias: number
+	/** Holds the element offset of the input rows in kernel memory. */
+	readonly source: number
+	/** Holds the element offset of the normalized output rows in kernel memory. */
+	readonly target: number
+	/** Holds the number of rows to normalize. */
+	readonly rows: number
+	/** Holds the number of elements per row. */
+	readonly width: number
+	/** Holds the variance floor added before the square root. */
+	readonly epsilon: number
+}
+
+/**
  * Names one attention KV cache element format admitted by paged batch scheduling, one of the
  * `CACHE_FORMATS` members.
  *
@@ -6434,6 +6755,411 @@ export interface BatchForwardInterface extends ForwardInterface {
 }
 
 /**
+ * Names the rung a forward worker runs its forward on, one of the `FORWARD_RUNTIMES` members.
+ *
+ * @remarks
+ * `'graphics'` runs the WebGPU graphics half; `'kernel'` runs the CPU kernel half, over a thread
+ * host where the host is cross-origin isolated and over a serial executor otherwise. A setup that
+ * names no rung lets the worker derive it from the host.
+ *
+ * @example
+ * ```ts
+ * const runtime: ForwardRuntime = 'kernel'
+ * ```
+ */
+export type ForwardRuntime = (typeof FORWARD_RUNTIMES)[number]
+
+/**
+ * Names the outcome a forward worker's reply carries, one of the `FORWARD_OUTCOMES` members.
+ *
+ * @example
+ * ```ts
+ * const outcome: ForwardOutcome = 'value'
+ * ```
+ */
+export type ForwardOutcome = (typeof FORWARD_OUTCOMES)[number]
+
+/**
+ * Abstracts the message channel end a port forward and its forward worker talk over: a dedicated
+ * `Worker`, a worker's global scope, or a `MessagePort`.
+ *
+ * @remarks
+ * Both sides call `addEventListener('message', …)` and then `start?.()`, and call `close?.()` on
+ * teardown. `type` mirrors the DOM signature; the port carries no other event.
+ *
+ * @example
+ * ```ts
+ * const port: ForwardPort = new MessageChannel().port1
+ * ```
+ */
+export interface ForwardPort {
+	/** Posts a message, transferring the listed buffers. */
+	postMessage(message: unknown, transfer?: Transferable[]): void
+	/** Registers a listener for the port's incoming messages. */
+	addEventListener(type: 'message', listener: (event: MessageEvent) => void): void
+	/** Removes a listener the port holds, where the port supports it. */
+	removeEventListener?(type: 'message', listener: (event: MessageEvent) => void): void
+	/** Starts the delivery of queued messages, where the port queues them. */
+	start?(): void
+	/** Closes the port, where the port closes. */
+	close?(): void
+}
+
+/**
+ * Carries a failure a forward worker reports in place of a value: an infer error's code, message,
+ * and context.
+ *
+ * @remarks
+ * The calling side rebuilds it as an `InferError` with the same code, message, and context. A
+ * thrown value that is no infer error crosses with the `THREAD` code and its message. A setup
+ * failure posts the same record as a call failure, so the `HOST` and `DEVICE` codes survive the
+ * crossing.
+ *
+ * @example
+ * ```ts
+ * const fault: ForwardFault = { code: 'DESTROYED', message: 'The forward has been destroyed.' }
+ * ```
+ */
+export interface ForwardFault {
+	/** Holds the failure's code. */
+	readonly code: InferErrorCode
+	/** Holds the failure's message. */
+	readonly message: string
+	/** Holds the failure's structured context, where it carried one. */
+	readonly context?: InferErrorContext
+}
+
+/**
+ * Carries the first message a port forward posts its forward worker: the context and weights, the
+ * rung, the kernel host's options, the stop slot, the initial adapter and patch, and the graphics
+ * rung's device options.
+ *
+ * @remarks
+ * `context` carries the kernel mode, the architecture, the limit, and the compiled module. Over a
+ * shared memory it carries the memory itself, so the worker's kernels read and write the bytes the
+ * calling side holds. Over an unshared memory it leaves `memory` out, which a structured clone
+ * refuses, and `bytes` carries the base's weight bytes sliced from it, transferred, with `offset`
+ * the byte offset they start at; the worker then allocates its own memory. `weights` locates the
+ * base's weights in that memory.
+ *
+ * `runtime` forces a rung; absent, the worker derives it from the host. `host` sizes the thread
+ * host of the threaded kernel rung. `stop` is the shared stop slot the worker's `check` reads,
+ * absent where no shared memory exists. `adapter` and `patch` are plain descriptors loaded at
+ * start. `request`, `limits`, `features`, and `languages` configure the graphics rung's device, and
+ * `chunk` and `taper` bound its passes, as `GraphicsForwardOptions` holds them.
+ *
+ * @example
+ * ```ts
+ * const setup: ForwardSetup = { context, weights, host: { size: 8 }, stop: new SharedArrayBuffer(4) }
+ * ```
+ */
+export interface ForwardSetup {
+	/** Holds the context the worker's forward runs over, its memory left out where it is unshared. */
+	readonly context: Omit<ExecutorContext, 'memory'> & { readonly memory?: WebAssembly.Memory }
+	/** Holds where the base's weights sit in the memory. */
+	readonly weights: WeightLayout
+	/** Holds the base's weight bytes, transferred, where the memory is unshared. */
+	readonly bytes?: Uint8Array<ArrayBuffer>
+	/** Holds the byte offset in the memory where `bytes` start. */
+	readonly offset?: number
+	/** Holds the rung the worker runs its forward on. */
+	readonly runtime?: ForwardRuntime
+	/** Holds the options of the thread host the threaded kernel rung starts. */
+	readonly host?: ThreadHostOptions
+	/** Holds the optional initial LoRA adapter descriptor loaded when the worker starts. */
+	readonly adapter?: AdapterOptions
+	/** Holds the optional initial section patch descriptor loaded when the worker starts. */
+	readonly patch?: SectionOptions
+	/** Holds the shared stop slot the worker's `check` reads. */
+	readonly stop?: SharedArrayBuffer
+	/** Holds the WebGPU adapter request of the graphics rung. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds the device limits the graphics rung requests. */
+	readonly limits?: Partial<DeviceLimits>
+	/** Holds the most rows one pass of the graphics rung's `predict` runs. */
+	readonly chunk?: number
+	/** Holds the row at which a pass of the graphics rung runs half of `chunk` rows. */
+	readonly taper?: number
+	/** Holds optional shader feature overrides of the graphics rung. */
+	readonly features?: Partial<ShaderFeatures>
+	/** Holds optional WGSL language extensions of the graphics rung, as a list a clone carries. */
+	readonly languages?: readonly string[]
+}
+
+/**
+ * Carries one worker-hosted `batch` iteration's logits, packed attention cache page rows, updated
+ * delta states, and evicted delta slots back to a port forward.
+ *
+ * @remarks
+ * `evictedDeltas` lists the delta slots the worker evicted in its page-eviction pass, those no
+ * active span names; the port forward forgets each before its next call.
+ *
+ * @example
+ * ```ts
+ * const value: ForwardBatchValue = { logits: [], pages: [], deltas: [], evictedDeltas: [] }
+ * ```
+ */
+export interface ForwardBatchValue extends BatchResult {
+	/** Holds packed appended cache row bytes per span, empty where no attention block exists. */
+	readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds updated delta window and matrix slices per span, `undefined` for a non-hybrid span. */
+	readonly deltas: ReadonlyArray<DeltaState | undefined>
+	/** Holds the ids of the delta slots the worker evicted. */
+	readonly evictedDeltas: readonly number[]
+}
+
+/**
+ * Carries an `adapt` request's input across the worker boundary: an empty record to clear the
+ * active adapter, a `{ digest, scale }` rescale transferring zero weight bytes where the worker
+ * holds that adapter, or `{ adapter, scale? }` carrying a full `AdapterOptions` descriptor.
+ *
+ * @example
+ * ```ts
+ * const rescale: ForwardAdaptInput = { digest: 'a'.repeat(64), scale: 0.5 }
+ * ```
+ */
+export type ForwardAdaptInput =
+	| Readonly<Record<string, never>>
+	| { readonly digest: Digest; readonly scale: number }
+	| { readonly adapter: AdapterOptions; readonly scale?: number }
+
+/**
+ * Carries a `section` request's input across the worker boundary: an empty record to clear the
+ * active patch, or `{ patch }` carrying a full `SectionOptions` descriptor.
+ *
+ * @example
+ * ```ts
+ * const clear: ForwardSectionInput = {}
+ * ```
+ */
+export type ForwardSectionInput =
+	| Readonly<Record<string, never>>
+	| { readonly patch: SectionOptions }
+
+/**
+ * Names a command a port forward sends its forward worker: a seam operation, `abort`, or
+ * `destroy`.
+ *
+ * @example
+ * ```ts
+ * const command: ForwardCommand = 'verify'
+ * ```
+ */
+export type ForwardCommand =
+	| 'embed'
+	| 'predict'
+	| 'select'
+	| 'advance'
+	| 'verify'
+	| 'prefill'
+	| 'restore'
+	| 'save'
+	| 'load'
+	| 'shift'
+	| 'adapt'
+	| 'section'
+	| 'score'
+	| 'prefixes'
+	| 'batch'
+	| 'abort'
+	| 'destroy'
+
+/**
+ * Names the result of any command a forward worker answers with a value, on either rung.
+ *
+ * @example
+ * ```ts
+ * const value: ForwardValue = Float32Array.of(1, 2)
+ * ```
+ */
+export type ForwardValue =
+	| Float32Array<ArrayBuffer>
+	| SelectResult
+	| AdvanceResult
+	| RoundResult
+	| PrefillResult
+	| CacheState
+	| ScoreResult
+	| ForwardBatchValue
+
+/**
+ * Carries one request a port forward posts its forward worker: its id, its command, the request an
+ * `abort` targets, and the command's input.
+ *
+ * @remarks
+ * `id` is a positive integer, one more than the forward's last request's, and every reply to the
+ * request carries it. `target` names the id of the request an `abort` stops. `input` is the seam
+ * command with its `check` left out, which the worker narrows by `command`.
+ *
+ * @example
+ * ```ts
+ * const request: ForwardRequest = { id: 3, command: 'save', input: { rows: 12 } }
+ * ```
+ */
+export interface ForwardRequest {
+	/** Holds the request's id. */
+	readonly id: number
+	/** Names the command the worker runs. */
+	readonly command: ForwardCommand
+	/** Holds the id of the request an `abort` stops. */
+	readonly target?: number
+	/** Holds the command's input. */
+	readonly input?: unknown
+}
+
+/**
+ * Carries a forward worker's answer to a request: the command's value.
+ *
+ * @remarks
+ * `value` is absent for `restore`, `load`, `shift`, `adapt`, `section`, and `destroy`, and is the
+ * command's result for the others, its arrays transferred rather than copied; the calling side
+ * narrows it by the command the request named.
+ *
+ * @example
+ * ```ts
+ * const reply: ForwardValueReply = { id: 3, outcome: 'value', value: logits }
+ * ```
+ */
+export interface ForwardValueReply {
+	/** Holds the id of the request it answers. */
+	readonly id: number
+	/** Names the reply's outcome. */
+	readonly outcome: 'value'
+	/** Holds the command's result, where it returns one. */
+	readonly value?: ForwardValue
+}
+
+/**
+ * Carries a forward worker's answer to a request that failed: the failure.
+ *
+ * @example
+ * ```ts
+ * const reply: ForwardFaultReply = { id: 3, outcome: 'fault', error: { code: 'ARGUMENT', message } }
+ * ```
+ */
+export interface ForwardFaultReply {
+	/** Holds the id of the request it answers. */
+	readonly id: number
+	/** Names the reply's outcome. */
+	readonly outcome: 'fault'
+	/** Holds the failure. */
+	readonly error: ForwardFault
+}
+
+/**
+ * Carries a forward worker's report that a request's forward reached a block or finished a pass:
+ * the calling side runs the request's `check` on it.
+ *
+ * @remarks
+ * It settles nothing; the request's value or fault reply follows.
+ *
+ * @example
+ * ```ts
+ * const reply: ForwardProgressReply = { id: 3, outcome: 'block' }
+ * ```
+ */
+export interface ForwardProgressReply {
+	/** Holds the id of the request whose forward progressed. */
+	readonly id: number
+	/** Names the reply's outcome. */
+	readonly outcome: 'block' | 'pass'
+}
+
+/**
+ * Carries one reply a forward worker posts: a request's value, its fault, or its progress.
+ *
+ * @example
+ * ```ts
+ * const reply: ForwardReply = { id: 3, outcome: 'pass' }
+ * ```
+ */
+export type ForwardReply = ForwardValueReply | ForwardFaultReply | ForwardProgressReply
+
+/**
+ * Carries one request a port forward has in flight: its stop check, the controller that records
+ * the check's first throw, and the resolvers of its settling reply.
+ *
+ * @remarks
+ * The forward keeps one per request in a registry keyed by the request's id, from the request's
+ * post until its value or fault reply arrives, the worker fails, or the forward is destroyed.
+ * `stop` aborts with the error `check` threw on a progress reply, and the request rejects with that
+ * error when its settling reply arrives.
+ *
+ * @example
+ * ```ts
+ * const call: ForwardCall = { check, stop: new AbortController(), reply: Promise.withResolvers() }
+ * ```
+ */
+export interface ForwardCall {
+	/** Throws when the request's forward must stop: the caller's abort and destroy check. */
+	readonly check: () => void
+	/** Records the first error `check` threw on a progress reply. */
+	readonly stop: AbortController
+	/** Holds the resolvers of the request's value or fault reply. */
+	readonly reply: PromiseWithResolvers<ForwardValueReply | ForwardFaultReply>
+}
+
+/**
+ * Configures a port forward over a started forward worker: the port, the context, the digests of
+ * the initial adapter and patch, the stop slot, the worker's failure signal, its termination, and
+ * the bound of its destroy.
+ *
+ * @remarks
+ * `port` is the channel end the worker answers on. `context` is the calling side's context.
+ * `adapter` and `patch` hold the digests of the descriptors the setup carried. `stop` is the
+ * one-slot buffer the setup carried, `Int32Array.BYTES_PER_ELEMENT` bytes; the forward stores a
+ * request's id there when that request's `check` throws. `signal` aborts with the worker's
+ * failure, and every call in flight rejects with its reason. `terminate` ends the worker when the
+ * forward is destroyed. `timeout` is the longest wait, in milliseconds, for the worker's reply to a
+ * destroy before the forward ends it, a positive integer up to `MAX_TIMEOUT_MS`. Default:
+ * `THREAD_TIMEOUT`.
+ *
+ * @example
+ * ```ts
+ * const options: PortForwardOptions = { port: worker, context, terminate: () => worker.terminate() }
+ * ```
+ */
+export interface PortForwardOptions {
+	/** Holds the channel end the worker answers on. */
+	readonly port: ForwardPort
+	/** Holds the calling side's context. */
+	readonly context: ExecutorContext
+	/** Holds the digest of the initial adapter the setup carried. */
+	readonly adapter?: Digest
+	/** Holds the digest of the initial section patch the setup carried. */
+	readonly patch?: Digest
+	/** Holds the shared stop slot the worker reads. */
+	readonly stop?: SharedArrayBuffer
+	/** Aborts with the worker's failure; every call in flight rejects with its reason. */
+	readonly signal?: AbortSignal
+	/** Ends the worker when the forward is destroyed. */
+	readonly terminate?: () => void | Promise<void>
+	/** Holds the bound of the worker's destroy, in milliseconds. */
+	readonly timeout?: number
+}
+
+/**
+ * Configures a forward worker: the port it answers on and the factory of the thread host its
+ * threaded kernel rung starts.
+ *
+ * @remarks
+ * `host` creates the thread host from the setup's `host` options, so each environment plugs in its
+ * own host without the core importing it. Default: none, and the kernel rung runs over a serial
+ * executor.
+ *
+ * @example
+ * ```ts
+ * const options: ForwardWorkerOptions = { port: self, host: createWebThreadHost }
+ * ```
+ */
+export interface ForwardWorkerOptions {
+	/** Holds the channel end the worker answers on. */
+	readonly port: ForwardPort
+	/** Holds the factory of the thread host the threaded kernel rung starts. */
+	readonly host?: (options?: ThreadHostOptions) => ThreadHostInterface
+}
+
+/**
  * Carries live queue, slot, paged KV arena, prefix cache, and epoch telemetry from a continuous
  * batch scheduler.
  *
@@ -6863,12 +7589,13 @@ export type PassFamily = Extract<
  * fast-mode decode, and `gate` / `gateFast` for fused Gate+Up+SwiGLU projections. `rotate` adds
  * the `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
  * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
- * stages, `route` its `tally` and `combined` modes, `expert` its `gradient` and `fast` modes,
- * `expertGate` its `main` and `fast` entries, `attend` its `main`, `slot`, `fast`, `slotFast`,
- * `slots`, and `slotsFast` entries, and `copy`, `convolve`, and `recur` their GPU-resident batched
- * `slot` entries and multi-slot batched `slots` entries alongside `main`. Every other member
- * (including fused `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`) keeps
- * the one entry `main`.
+ * stages, `route` its `tally` and `combined` modes, `expert` its `gradient`, `fast`, and `tile32`
+ * modes, `expertGate` its `main`, `fast`, and `tile32` entries, `attend` its `main`, `slot`,
+ * `fast`, `slotFast`, `slots`, and `slotsFast` entries, and `copy`, `convolve`, and `recur` their
+ * GPU-resident batched `slot` entries and multi-slot batched `slots` entries alongside `main`.
+ * Every other member keeps the one entry `main`. The fused passes are `addNorm`, `ropeCache`,
+ * `deltaPrep`, `deltaGateNorm`, and `routeFused`; `expertBucket` is a single-entry tile-bucketing
+ * pass whose one program runs on the `state` and `buckets` buffers in every weight format.
  *
  * @example
  * ```ts
@@ -6919,7 +7646,7 @@ export interface PassEntryMap {
 	/** Names the entries of the `route` pass program. */
 	readonly route: 'main' | 'tally' | 'combined'
 	/** Names the entries of the `expert` pass program. */
-	readonly expert: 'main' | 'gradient' | 'fast'
+	readonly expert: 'main' | 'gradient' | 'fast' | 'tile32'
 	/** Names the entry of the `mixture` pass program. */
 	readonly mixture: 'main'
 	/** Names the entry of the `factor` pass program. */
@@ -6935,7 +7662,9 @@ export interface PassEntryMap {
 	/** Names the entry of the `routeFused` pass program. */
 	readonly routeFused: 'main'
 	/** Names the entries of the `expertGate` pass program. */
-	readonly expertGate: 'main' | 'fast'
+	readonly expertGate: 'main' | 'fast' | 'tile32'
+	/** Names the entry of the `expertBucket` pass program. */
+	readonly expertBucket: 'main'
 }
 
 /**
@@ -6989,7 +7718,9 @@ export type PassSelection<P extends PassProgram = PassProgram> = {
  * @remarks
  * `lossStrip` serves both `GraphicsBackward` and the forward's `score`, which runs its `stats` and
  * `finalize` entries. `lossCache` adds the readout cache to `stats`. `deltaRecurBwd` holds the
- * `wy*` gated delta rule entries and `reduceGrouped`. Every entry is a 64-invocation workgroup.
+ * `wy*` gated delta rule entries and `reduceGrouped`. `skinnyMultiply` and `skinnyTranspose` each
+ * declare one `main` entry, which `resolveSkinnyPass` routes an `F32` low-rank `multiply` or
+ * `transpose` pass to outside strict mode. Every entry is a 64-invocation workgroup.
  *
  * @example
  * ```ts
@@ -7038,6 +7769,10 @@ export interface BackwardEntryMap {
 	readonly scaleCopy: 'main'
 	/** Names the entries of the mixture-of-experts backward program. */
 	readonly mixtureBwd: 'combine' | 'router' | 'gather' | 'outer'
+	/** Names the entry of the skinny `F32` low-rank multiply program. */
+	readonly skinnyMultiply: 'main'
+	/** Names the entry of the skinny `F32` low-rank transposed multiply program. */
+	readonly skinnyTranspose: 'main'
 }
 
 /**
@@ -7603,4 +8338,670 @@ export interface GraphicsDeviceOptions {
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions (such as `navigator.gpu.wgslLanguageFeatures`). */
 	readonly languages?: ReadonlySet<string> | readonly string[]
+}
+
+/**
+ * Configures a WebGPU vision `GraphicsEncoder` over a `VisionContext`: the projector's weights,
+ * its digest, and the device options.
+ *
+ * @remarks
+ * Where `device` is provided, the encoder borrows it and `destroy()` releases only its own GPU
+ * buffers; otherwise the encoder requests a device with `request`, `limits`, and `features`, owns
+ * it, and destroys it.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsEncoderOptions = { context, weights, digest }
+ * ```
+ */
+export interface GraphicsEncoderOptions extends GraphicsDeviceOptions {
+	/** Holds the vision context whose memory holds the projector's weights. */
+	readonly context: VisionContext
+	/** Holds where the projector's weights sit in the context's memory. */
+	readonly weights: ProjectorLayout
+	/** Holds the 64-character lowercase SHA-256 digest of the bound projector file. */
+	readonly digest: Digest
+}
+
+/**
+ * Maps each vision program to the statement a `GraphicsEncoder`'s `@orkestrel/wgsl` session
+ * prepared from `VISION_PROGRAMS`.
+ *
+ * @example
+ * ```ts
+ * const statements: VisionStatementMap = { layernorm, bias, gelu, attend, add, rotate, decode, tile32, tile }
+ * ```
+ */
+export type VisionStatementMap = Readonly<
+	Record<VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
+>
+
+/**
+ * Configures what `createGraphicsEncoder` loads a projector file and acquires a WebGPU device
+ * with: the kernel mode, the image token bound, the load's signal, and the device options.
+ *
+ * @remarks
+ * `strict` turns optional `f16` staging off unless `features` requests it. Default: `false`.
+ * `limit` is the most image tokens one `encode` reads. Default: `ENCODER_LIMIT`. `signal` cancels
+ * loading and device setup; the creation then rejects with the `ABORT` code. A provided `device` is
+ * borrowed and outlives the encoder.
+ *
+ * @example
+ * ```ts
+ * const input: GraphicsEncoderInput = { limit: 512, request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface GraphicsEncoderInput extends GraphicsDeviceOptions {
+	/** If `true`, disables optional `f16` staging unless explicitly requested. Default: `false`. */
+	readonly strict?: boolean
+	/** Holds the most image tokens one `encode` reads. Default: `ENCODER_LIMIT`. */
+	readonly limit?: number
+	/** Cancels loading and device setup; rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Identifies the exact weights and vocabulary a backbone runs, so a local and a remote side agree
+ * on what a round or a snapshot means.
+ *
+ * @remarks
+ * The key is the leading 8 bytes of a SHA-256 digest over the base digest, the adapter digest and
+ * scale, the patch digest, the strict flag, and the vocabulary. A round, a verdict, or a snapshot
+ * whose key differs from the receiving backbone's is refused with the `BINDING` code.
+ *
+ * @example
+ * ```ts
+ * const binding: BindingKey = new Uint8Array(8)
+ * ```
+ */
+export type BindingKey = Uint8Array<ArrayBuffer>
+
+/**
+ * Names how a verifier answered a drafted round, one of the `VERDICT_STATUSES` members.
+ *
+ * @remarks
+ * `'settled'` names a verdict over the round's prefix. `'missing'` names a verifier that no longer
+ * holds the round's `past` prefix, so the round is resent with its prefix tokens.
+ *
+ * @example
+ * ```ts
+ * const status: VerdictStatus = 'settled'
+ * ```
+ */
+export type VerdictStatus = (typeof VERDICT_STATUSES)[number]
+
+/**
+ * Names where a generation decodes, one of the `HOST_MODES` members.
+ *
+ * @remarks
+ * `'local'` decodes on the local host alone and `'remote'` on the remote host alone. `'draft'`
+ * drafts on the local host for a remote verifier, and `'verify'` verifies on the local host behind
+ * a remote drafter.
+ *
+ * @example
+ * ```ts
+ * const mode: HostMode = 'draft'
+ * ```
+ */
+export type HostMode = (typeof HOST_MODES)[number]
+
+/**
+ * Names one side of a coordinated generation, one of the `HOST_SIDES` members.
+ *
+ * @example
+ * ```ts
+ * const side: HostSide = 'remote'
+ * ```
+ */
+export type HostSide = (typeof HOST_SIDES)[number]
+
+/**
+ * Names the WebAssembly SIMD support a host offers, one of the `HOST_SIMDS` members.
+ *
+ * @remarks
+ * `'relaxed'` names relaxed SIMD, `'fixed'` fixed-width 128-bit SIMD alone, and `'none'` no SIMD.
+ *
+ * @example
+ * ```ts
+ * const simd: HostSimd = 'relaxed'
+ * ```
+ */
+export type HostSimd = (typeof HOST_SIMDS)[number]
+
+/**
+ * Names why the host chooser refuses a remote mode, one of the `HOST_REFUSALS` members.
+ *
+ * @remarks
+ * `'binding'` names a remote host that holds a different base, `'memory'` a host without the memory
+ * the model needs, `'latency'` a link whose round trip outweighs the gain, and `'slope'` a verifier
+ * whose cost per extra verified row leaves speculation no gain.
+ *
+ * @example
+ * ```ts
+ * const refusal: HostRefusal = 'latency'
+ * ```
+ */
+export type HostRefusal = (typeof HOST_REFUSALS)[number]
+
+/**
+ * Names the storage format of a resting `DeltaSnapshot`, one of the `DELTA_FORMATS` members.
+ *
+ * @remarks
+ * `'F32'` keeps full single precision, `'F16'` narrows to IEEE-754 binary16, and `'Q8_0'` stores
+ * 32-value blocks of a binary16 scale and signed 8-bit values. `'Q8_0'` is opt-in and never a
+ * default.
+ *
+ * @example
+ * ```ts
+ * const format: DeltaSnapshotFormat = 'F16'
+ * ```
+ */
+export type DeltaSnapshotFormat = (typeof DELTA_FORMATS)[number]
+
+/**
+ * Configures one `draft` round: the prefix tokens, the proposal count, the sampler, and the early
+ * stop margin.
+ *
+ * @remarks
+ * The prefix holds token ids only. Without `sampler`, or with a `temperature` of `0`, the round is
+ * greedy. The signal is the trailing parameter of `draft`, not a member of the input.
+ *
+ * @example
+ * ```ts
+ * const input: DraftInput = { tokens: Uint32Array.of(1, 2, 3), count: 4, margin: 2 }
+ * ```
+ */
+export interface DraftInput {
+	/** Holds the prefix token ids the round drafts after. */
+	readonly tokens: Uint32Array | readonly number[]
+	/** Holds the most proposals the round drafts. */
+	readonly count?: number
+	/** Holds the sampler options the drafter draws with; absent, the round is greedy. */
+	readonly sampler?: SamplerOptions
+	/** Ends the round early when the top-two logit gap falls under it. */
+	readonly margin?: number
+}
+
+/**
+ * Carries one drafted round from a drafter to a verifier, addressed by its binding key and prefix
+ * length.
+ *
+ * @remarks
+ * The round carries token ids only, so it crosses any transport as plain data. A sampled round's
+ * proposals each carry the exact sparse distribution, at most `DRAFT_SPARSE_LIMIT` ids, the
+ * drafter drew from; a greedy round's verifier reads the proposal tokens alone.
+ *
+ * @example
+ * ```ts
+ * const round: DraftRound = { binding, tokens: Uint32Array.of(1, 2, 3), past: 3, proposals: [], greedy: true, sampler: {} }
+ * ```
+ */
+export interface DraftRound {
+	/** Holds the drafter's binding key. */
+	readonly binding: BindingKey
+	/** Holds the prefix token ids the round drafts after. */
+	readonly tokens: Uint32Array
+	/** Holds the prefix length the round drafts after, in cache rows. */
+	readonly past: number
+	/** Holds each proposal and the distribution it was drawn from, in draft order. */
+	readonly proposals: readonly DraftProposal[]
+	/** True if the round drafted by highest logit; false if it drew from `sampler`. */
+	readonly greedy: boolean
+	/** Holds the sampler options the drafter drew with, which the verifier's sampler reuses. */
+	readonly sampler: SamplerOptions
+	/** Holds an 8-byte prefix stamp carried on prefix-less wire rounds so equal-length prefixes never collide. */
+	readonly stamp?: Uint8Array | undefined
+}
+
+/**
+ * Carries a verifier's answer to one drafted round: the kept proposals and the token after them.
+ *
+ * @remarks
+ * `token` is the verifier's correction where it rejects a proposal and its bonus token where it
+ * keeps every proposal. A `'missing'` verdict holds no settled tokens: its `accepted` is `0` and
+ * the round is resent with its prefix tokens.
+ *
+ * @example
+ * ```ts
+ * const verdict: DraftVerdict = { past: 3, accepted: 2, token: 7, status: 'settled', elapsed: 12 }
+ * ```
+ */
+export interface DraftVerdict {
+	/** Holds the prefix length of the round the verdict answers. */
+	readonly past: number
+	/** Holds the number of leading proposals the verifier kept. */
+	readonly accepted: number
+	/** Holds the token the verifier draws after the kept proposals. */
+	readonly token: number
+	/** Names whether the verifier settled the round or lacked its prefix. */
+	readonly status: VerdictStatus
+	/** Holds the verifier's forward time in milliseconds. */
+	readonly elapsed: number
+}
+
+/**
+ * Verifies drafted rounds, local or remote: the one seam a speculator drives its verifier through.
+ *
+ * @example
+ * ```ts
+ * const verifier: VerifierInterface = { couple: (round) => target.couple?.(round) ?? Promise.reject(error) }
+ * ```
+ */
+export interface VerifierInterface {
+	/**
+	 * Verifies a drafted round and settles its accepted prefix and the following token.
+	 *
+	 * @param round - The drafted round to verify
+	 * @param signal - Cancels the verification; it then rejects with the `ABORT` code
+	 * @returns The verdict over the round
+	 *
+	 * @example
+	 * ```ts
+	 * const verdict = await verifier.couple(round)
+	 * ```
+	 */
+	couple(round: DraftRound, signal?: AbortSignal): Promise<DraftVerdict>
+}
+
+/**
+ * Configures one `save`: the cache page format and the delta snapshot format.
+ *
+ * @remarks
+ * On a strict backbone both default to `'F32'`, and any other format is refused with the `BINDING`
+ * code. Otherwise `format` defaults to `'Q8_0'` and `delta` to `'F16'`; a `'Q8_0'` delta is opt-in.
+ *
+ * @example
+ * ```ts
+ * const input: SaveInput = { format: 'F16', delta: 'F16' }
+ * ```
+ */
+export interface SaveInput {
+	/** Holds the attention cache page format of the snapshot. */
+	readonly format?: CacheFormat
+	/** Holds the hybrid delta snapshot format of the snapshot. */
+	readonly delta?: DeltaSnapshotFormat
+}
+
+/**
+ * Carries a backbone's cached prefix as portable data, so a local and a remote backbone hand a
+ * conversation to each other, image embeddings included.
+ *
+ * @remarks
+ * `pages` holds the packed attention cache rows in `format`, in page order, and is empty for a
+ * backbone with no attention block. `delta` holds the hybrid delta state at `tokens.length` rows
+ * and is absent for a backbone with no delta block. The snapshot carries no compression.
+ *
+ * @example
+ * ```ts
+ * const snapshot: CacheSnapshot = { binding, tokens: Uint32Array.of(1, 2), format: 'F32', pages: [] }
+ * ```
+ */
+export interface CacheSnapshot {
+	/** Holds the saving backbone's binding key. */
+	readonly binding: BindingKey
+	/** Holds the cached prefix token ids, one per cache row. */
+	readonly tokens: Uint32Array
+	/** Holds the attention cache page format of `pages`. */
+	readonly format: CacheFormat
+	/** Holds the packed attention cache page bytes, in page order. */
+	readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds the hybrid delta snapshot, absent for a backbone with no delta block. */
+	readonly delta?: DeltaSnapshot
+}
+
+/**
+ * Carries how sure one next-token draw is: the top probability, the top-two margin, and the
+ * entropy of the candidates.
+ *
+ * @example
+ * ```ts
+ * const confidence: TokenConfidence = { probability: 0.9, margin: 3.2, entropy: 0.4 }
+ * ```
+ */
+export interface TokenConfidence {
+	/** Holds the top candidate's probability. */
+	readonly probability: number
+	/** Holds the top-two logit gap, the reading `DraftInput.margin` bounds. */
+	readonly margin: number
+	/** Holds the Shannon entropy of the candidate distribution. */
+	readonly entropy: number
+}
+
+/**
+ * Carries a host's measured decode, verify, and prefill rates.
+ *
+ * @example
+ * ```ts
+ * const rates: HostRates = { decode: 25, slope: 0.1, prefill: 900 }
+ * ```
+ */
+export interface HostRates {
+	/** Milliseconds per decoded token. */
+	readonly decode: number
+	/** Marginal cost of one more verified row, as a share of one decode. */
+	readonly slope: number
+	/** Prefill tokens per second. */
+	readonly prefill: number
+}
+
+/**
+ * Carries what one host offers a generation: its device, threads, isolation, SIMD, memory, base,
+ * and measured rates.
+ *
+ * @remarks
+ * The reading is plain data, so the host chooser reads a local and a remote reading alike.
+ *
+ * @example
+ * ```ts
+ * const reading: HostReading = { threads: 8, isolated: true, simd: 'relaxed' }
+ * ```
+ */
+export interface HostReading {
+	/** Holds the graphics device reading, absent where the host has no adapter. */
+	readonly device?: DeviceReading
+	/** Holds the number of threads the host runs kernels on. */
+	readonly threads: number
+	/** True if the host is cross-origin isolated, so its threads share memory; false otherwise. */
+	readonly isolated: boolean
+	/** Holds the WebAssembly SIMD support of the host. */
+	readonly simd: HostSimd
+	/** Holds the bytes of memory the host offers the model. */
+	readonly memory?: number
+	/** Holds the digest of the base model the host holds. */
+	readonly base?: Digest
+	/** Holds the host's measured rates. */
+	readonly rates?: HostRates
+}
+
+/**
+ * Carries a measured link between the local and the remote host.
+ *
+ * @example
+ * ```ts
+ * const link: LinkReading = { latency: 20, up: 1_250_000, down: 12_500_000 }
+ * ```
+ */
+export interface LinkReading {
+	/** Round-trip milliseconds. */
+	readonly latency: number
+	/** Bytes per second toward the peer. */
+	readonly up: number
+	/** Bytes per second from the peer. */
+	readonly down: number
+}
+
+/**
+ * Carries what `computeDraftCount` weighs: the acceptance rate, the draft and verify costs, the
+ * verifier slope, the link, and the round's wire size.
+ *
+ * @example
+ * ```ts
+ * const input: DraftCountInput = { acceptance: 0.7, draft: 4, verify: 25, slope: 0.1, link, bytes: 2048 }
+ * ```
+ */
+export interface DraftCountInput {
+	/** Holds the share of proposals the verifier keeps, from 0 to 1. */
+	readonly acceptance: number
+	/** Holds the drafter's milliseconds per proposal. */
+	readonly draft: number
+	/** Holds the verifier's milliseconds per decoded token. */
+	readonly verify: number
+	/** Holds the marginal cost of one more verified row, as a share of one decode. */
+	readonly slope: number
+	/** Holds the link the round crosses. */
+	readonly link: LinkReading
+	/** Holds the bytes one round sends. */
+	readonly bytes: number
+}
+
+/**
+ * Carries what `chooseHost` judges: the local and remote readings, the link, the prompt length,
+ * and the expected acceptance rate.
+ *
+ * @remarks
+ * Without `remote` or `link`, the chooser decodes and prefills on the local host.
+ *
+ * @example
+ * ```ts
+ * const input: HostChoiceInput = { local, remote, link, prompt: 512, acceptance: 0.7 }
+ * ```
+ */
+export interface HostChoiceInput {
+	/** Holds the local host's reading. */
+	readonly local: HostReading
+	/** Holds the remote host's reading, absent where no peer answers. */
+	readonly remote?: HostReading
+	/** Holds the link to the remote host, absent where no peer answers. */
+	readonly link?: LinkReading
+	/** Holds the prompt length in tokens. */
+	readonly prompt: number
+	/** Holds the expected share of proposals the verifier keeps, from 0 to 1. */
+	readonly acceptance?: number
+}
+
+/**
+ * Carries the host chooser's verdict: the decode mode, the prefill side, the proposal count, and
+ * each refused remote mode's reason.
+ *
+ * @example
+ * ```ts
+ * const choice: HostChoiceResult = { decode: 'local', prefill: 'local', count: 0, refusals: ['latency'] }
+ * ```
+ */
+export interface HostChoiceResult {
+	/** Names where the generation decodes. */
+	readonly decode: HostMode
+	/** Names the side that prefills the prompt. */
+	readonly prefill: HostSide
+	/** Holds the proposals per round, `0` where speculation loses. */
+	readonly count: number
+	/** Holds why each refused remote mode was refused. */
+	readonly refusals: readonly HostRefusal[]
+}
+
+/**
+ * Answers one peer frame with its reply frame: the whole transport contract between a local peer
+ * and a remote backbone.
+ *
+ * @remarks
+ * Frames are resendable and addressed by binding key and prefix length, so any transport that
+ * carries bytes carries them. A fault crosses as a reply frame, not a rejection.
+ *
+ * @example
+ * ```ts
+ * const handler: PeerHandler = (frame, signal) => servePeer(frame, { backbone }, signal)
+ * ```
+ */
+export type PeerHandler = (frame: Uint8Array, signal?: AbortSignal) => Promise<Uint8Array>
+
+/**
+ * Configures the answering side of a peer: the backbone it serves and its prefix slots.
+ *
+ * @example
+ * ```ts
+ * const options: PeerHandlerOptions = { backbone, slots: 8 }
+ * ```
+ */
+export interface PeerHandlerOptions {
+	/** Holds the backbone that answers each frame. */
+	readonly backbone: BackboneInterface
+	/** Holds the most prefixes the handler keeps. Default: `PEER_SLOTS`. */
+	readonly slots?: number
+}
+
+/**
+ * Configures the calling side of a peer: its handler, its binding key, and its call bound.
+ *
+ * @example
+ * ```ts
+ * const options: PeerOptions = { handler, binding, timeout: 5_000 }
+ * ```
+ */
+export interface PeerOptions {
+	/** Holds the handler that carries each frame to the remote backbone. */
+	readonly handler: PeerHandler
+	/** Holds the binding key every frame carries. */
+	readonly binding: BindingKey
+	/** Holds the milliseconds one call may take before it rejects. */
+	readonly timeout?: number
+}
+
+/**
+ * Carries a peer probe's answer: the remote host's reading and the measured link.
+ *
+ * @example
+ * ```ts
+ * const probe: PeerProbe = { reading, link }
+ * ```
+ */
+export interface PeerProbe {
+	/** Holds the remote host's reading. */
+	readonly reading: HostReading
+	/** Holds the link measured by the probe. */
+	readonly link: LinkReading
+}
+
+/**
+ * Drives a remote backbone through a `PeerHandler`: probes it, prefills on it, and verifies rounds
+ * on it.
+ *
+ * @remarks
+ * `couple` resends a round with its prefix tokens one time where the verdict is `'missing'`; a
+ * second `'missing'` rejects with the `SOURCE` code.
+ *
+ * @example
+ * ```ts
+ * const peer: PeerInterface = createPeer({ handler, binding })
+ * const { link } = await peer.probe()
+ * ```
+ */
+export interface PeerInterface extends VerifierInterface {
+	/**
+	 * Reads the remote host and measures the link.
+	 *
+	 * @param signal - Cancels the probe; it then rejects with the `ABORT` code
+	 * @returns The remote host's reading and the measured link
+	 *
+	 * @example
+	 * ```ts
+	 * const { reading, link } = await peer.probe()
+	 * ```
+	 */
+	probe(signal?: AbortSignal): Promise<PeerProbe>
+	/**
+	 * Prefills a prompt on the remote backbone and returns its cache snapshot.
+	 *
+	 * @param tokens - The prompt token ids
+	 * @param input - The optional cache page format and delta snapshot format
+	 * @param signal - Cancels the prefill; it then rejects with the `ABORT` code
+	 * @returns The remote backbone's snapshot of the prefilled prompt
+	 *
+	 * @example
+	 * ```ts
+	 * const snapshot = await peer.prefill(prompt, { format: 'F16' })
+	 * ```
+	 */
+	prefill(
+		tokens: Uint32Array | readonly number[],
+		input?: SaveInput,
+		signal?: AbortSignal,
+	): Promise<CacheSnapshot>
+	/**
+	 * Destroys the peer; later calls reject with the `DESTROYED` code.
+	 *
+	 * @returns A promise that settles when the peer is destroyed
+	 *
+	 * @example
+	 * ```ts
+	 * await peer.destroy()
+	 * ```
+	 */
+	destroy(): Promise<void>
+}
+
+/**
+ * Names the events a speculator emits, each to its listener's arguments.
+ *
+ * @remarks
+ * `round` reports each verdict a round settles, before the generator yields its tokens.
+ *
+ * @example
+ * ```ts
+ * const on: EmitterHooks<SpeculatorEventMap> = { round: (verdict) => void verdict.accepted }
+ * ```
+ */
+export type SpeculatorEventMap = {
+	readonly round: readonly [verdict: DraftVerdict]
+}
+
+/**
+ * Configures a speculator: its drafter, its verifier, the proposal count, the early stop margin,
+ * and its listeners.
+ *
+ * @example
+ * ```ts
+ * const options: SpeculatorOptions = { drafter, verifier: peer, count: 4 }
+ * ```
+ */
+export interface SpeculatorOptions {
+	/** Holds the backbone that drafts each round. */
+	readonly drafter: BackboneInterface
+	/** Holds the local or remote verifier that couples each round. */
+	readonly verifier: VerifierInterface
+	/** Holds the most proposals per round. */
+	readonly count?: number
+	/** Ends a round early when the top-two logit gap falls under it. */
+	readonly margin?: number
+	/** Holds the listeners attached at creation. */
+	readonly on?: EmitterHooks<SpeculatorEventMap>
+	/** Handles an error a listener throws. */
+	readonly error?: EmitterErrorHandler
+}
+
+/**
+ * Generates tokens by drafting on one backbone and verifying on a local or remote verifier, with
+ * the target's exact greedy tokens and, at positive temperature, the target's marginal.
+ *
+ * @example
+ * ```ts
+ * const speculator: SpeculatorInterface = createSpeculator({ drafter, verifier: peer })
+ * const tokens = await Array.fromAsync(speculator.generate(prompt, { limit: 8 }))
+ * ```
+ */
+export interface SpeculatorInterface {
+	/** Holds the emitter that reports each settled round. */
+	readonly emitter: EmitterInterface<SpeculatorEventMap>
+	/**
+	 * Generates token ids after a prompt, drafting and verifying each round.
+	 *
+	 * @remarks
+	 * Matches `BackboneInterface.generate`, so a provider drives it unchanged. A prompt that holds an
+	 * image embedding is refused with the `UNSUPPORTED` code.
+	 *
+	 * @param sequence - The prompt's token ids
+	 * @param options - The sampler, the cap on generated tokens, and the slot key
+	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code
+	 * @returns A generator of each settled token id, returning why the generation ended
+	 *
+	 * @example
+	 * ```ts
+	 * const tokens = await Array.fromAsync(speculator.generate(prompt, { limit: 8 }))
+	 * ```
+	 */
+	generate(
+		sequence: readonly SequenceEntry[],
+		options?: GenerationOptions,
+		signal?: AbortSignal,
+	): AsyncGenerator<number, GenerationResult>
+	/**
+	 * Destroys the speculator; later calls reject with the `DESTROYED` code.
+	 *
+	 * @returns A promise that settles when the speculator is destroyed
+	 *
+	 * @example
+	 * ```ts
+	 * await speculator.destroy()
+	 * ```
+	 */
+	destroy(): Promise<void>
 }

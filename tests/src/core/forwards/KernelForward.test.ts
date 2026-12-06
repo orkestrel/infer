@@ -1,9 +1,18 @@
+import type { BatchPage, BatchSpan, DeltaState, RotaryPosition } from '@src/core'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
 	Backbone,
+	compileKernel,
+	computeCachePageBytes,
+	computeCacheRowBytes,
+	computeDeltaProjection,
+	computeDeltaStateSizes,
 	computeLookaheadResult,
 	computeMemoryLayout,
+	computeMixers,
+	computeTopK,
+	createSerialExecutor,
 	isInferError,
 	KernelForward,
 	Section,
@@ -12,6 +21,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildMoEBase,
+	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyWeights,
@@ -48,6 +58,50 @@ const CHUNKED: readonly number[] = [263, 0, 5, 200, 33, 17, 90, 1, 2, 3, 4, 5]
 const FAMILIES: ReadonlyArray<readonly [base: Uint8Array<ArrayBuffer>, limit: number]> = [
 	[BASE, 16],
 	[HYBRID, TINY_HYBRID_LIMIT],
+]
+const MODES: ReadonlyArray<readonly [name: string, module: WebAssembly.Module | undefined]> = [
+	['scalar strict', undefined],
+	['compiled strict', compileKernel(true, false)],
+]
+// Each step packs its spans into one batch: a cold prefill of 1 row beside one of 3, a warm decode
+// beside a warm prefill of 2, a step whose spans skip the writeback, and a decode after it.
+const BATCH_STEPS: ReadonlyArray<
+	ReadonlyArray<{
+		readonly slot: number
+		readonly entries: readonly number[]
+		readonly past: number
+		readonly writeback?: boolean
+	}>
+> = [
+	[
+		{ slot: 0, entries: [72], past: 0 },
+		{ slot: 1, entries: [101, 108, 32], past: 0 },
+	],
+	[
+		{ slot: 0, entries: [9], past: 1 },
+		{ slot: 1, entries: [10, 11], past: 3 },
+	],
+	[
+		{ slot: 0, entries: [33], past: 2, writeback: false },
+		{ slot: 1, entries: [12], past: 5, writeback: false },
+	],
+	[
+		{ slot: 0, entries: [34], past: 3 },
+		{ slot: 1, entries: [13], past: 6 },
+	],
+]
+// Each round packs a span that selects 3 candidates beside a span that reads its full logits, over
+// sequences of different lengths, so the scratch rows grow and then serve a smaller batch.
+const SELECT_ROUNDS: ReadonlyArray<readonly [readonly number[], readonly number[]]> = [
+	[
+		[263, 0, 5],
+		[200, 33],
+	],
+	[
+		[263, 0, 5, 200, 33, 17],
+		[90, 1],
+	],
+	[[5], [17, 90]],
 ]
 
 describe('KernelForward', () => {
@@ -664,6 +718,487 @@ describe('KernelForward', () => {
 		expect(matchesBits(resumed, expected)).toBe(true)
 	})
 
+	describe('batch()', () => {
+		it.for(MODES)(
+			'matches the single-stream forward to the bit over cold, warm, mixed, and writeback-free delta spans on %s',
+			async ([, module]) => {
+				const forwards = await Promise.all(
+					[0, 1].map(async () => {
+						const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+						onTestFinished(() => options.executor.destroy())
+						const context = { ...options.context, ...(module === undefined ? {} : { module }) }
+						const executor = createSerialExecutor()
+						await executor.start(context)
+						onTestFinished(() => executor.destroy())
+						return new KernelForward({ ...options, context, executor })
+					}),
+				)
+				const batched = requireValue(forwards[0], 'the batched forward')
+				const single = requireValue(forwards[1], 'the single-stream forward')
+				const [windowSize, matrixSize] = computeDeltaStateSizes(TINY_HYBRID_ARCHITECTURE)
+				const deltas = computeMixers(TINY_HYBRID_ARCHITECTURE).filter(
+					(mixer) => mixer === 'delta',
+				).length
+				const slots = Array.from(
+					{ length: 2 },
+					(_, id): { page: BatchPage; delta: DeltaState } => ({
+						page: {
+							id,
+							format: 'F32',
+							block: 16,
+							buffer: new ArrayBuffer(computeCachePageBytes(TINY_HYBRID_ARCHITECTURE, 16, 'F32')),
+							stride: computeCacheRowBytes(
+								TINY_HYBRID_ARCHITECTURE.groups * TINY_HYBRID_ARCHITECTURE.head,
+								'F32',
+							),
+						},
+						delta: {
+							past: 0,
+							windows: Array.from({ length: deltas }, () => new Float32Array(windowSize)),
+							matrices: Array.from({ length: deltas }, () => new Float32Array(matrixSize)),
+						},
+					}),
+				)
+				const fulls: number[][] = [[], []]
+				const matched: boolean[] = []
+				for (const step of BATCH_STEPS) {
+					const spans = step.map(({ slot, entries, past, writeback }): BatchSpan => {
+						const owned = requireValue(slots[slot], 'the slot')
+						return {
+							entries,
+							past,
+							positions: entries.map((_, index): RotaryPosition => [
+								past + index,
+								past + index,
+								past + index,
+							]),
+							pages: [owned.page],
+							delta: owned.delta,
+							readout: true,
+							...(writeback === undefined ? {} : { writeback }),
+						}
+					})
+					const got = await batched.batch({ spans, check: () => undefined })
+					for (const [index, { slot, entries }] of step.entries()) {
+						const full = requireValue(fulls[slot], 'the sequence')
+						full.push(...entries)
+						const expected = await single.predict({
+							sequence: [...full],
+							past: 0,
+							check: () => undefined,
+						})
+						matched.push(matchesBits(requireValue(got.logits[index], 'the span logits'), expected))
+					}
+				}
+				expect(matched).toStrictEqual(BATCH_STEPS.flatMap((step) => step.map(() => true)))
+			},
+		)
+
+		it('refuses a delta slot whose window or matrix has the wrong length with ARGUMENT', async () => {
+			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const [windowSize, matrixSize] = computeDeltaStateSizes(TINY_HYBRID_ARCHITECTURE)
+			const deltas = computeMixers(TINY_HYBRID_ARCHITECTURE).filter(
+				(mixer) => mixer === 'delta',
+			).length
+			const faults = await Promise.all(
+				[
+					[windowSize - 1, matrixSize],
+					[windowSize, matrixSize + 1],
+				].map(async ([window = 0, matrix = 0]) =>
+					forward
+						.batch({
+							spans: [
+								{
+									entries: [72, 101],
+									past: 0,
+									positions: [
+										[0, 0, 0],
+										[1, 1, 1],
+									],
+									pages: [
+										{
+											id: 0,
+											format: 'F32',
+											block: 16,
+											buffer: new ArrayBuffer(
+												computeCachePageBytes(TINY_HYBRID_ARCHITECTURE, 16, 'F32'),
+											),
+											stride: computeCacheRowBytes(
+												TINY_HYBRID_ARCHITECTURE.groups * TINY_HYBRID_ARCHITECTURE.head,
+												'F32',
+											),
+										},
+									],
+									delta: {
+										past: 0,
+										windows: Array.from({ length: deltas }, () => new Float32Array(window)),
+										matrices: Array.from({ length: deltas }, () => new Float32Array(matrix)),
+									},
+									readout: true,
+								},
+							],
+							check: () => undefined,
+						})
+						.then(
+							() => undefined,
+							(error: unknown) => error,
+						),
+				),
+			)
+			expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+				'ARGUMENT',
+				'ARGUMENT',
+			])
+		})
+
+		it.for(MODES)(
+			'cuts a selected readout span to its top 3 and leaves a plain span its full logits, over reused scratch rows, on %s',
+			async ([, module]) => {
+				const forwards = await Promise.all(
+					[0, 1].map(async () => {
+						const options = await createRoundOptions(BASE, 16)
+						onTestFinished(() => options.executor.destroy())
+						const context = { ...options.context, ...(module === undefined ? {} : { module }) }
+						const executor = createSerialExecutor()
+						await executor.start(context)
+						onTestFinished(() => executor.destroy())
+						return new KernelForward({ ...options, context, executor })
+					}),
+				)
+				const batched = requireValue(forwards[0], 'the batched forward')
+				const single = requireValue(forwards[1], 'the single-stream forward')
+				const readings: boolean[][] = []
+				for (const [selected, plain] of SELECT_ROUNDS) {
+					const spans = [
+						{ entries: selected, selection: 3 },
+						{ entries: plain, selection: undefined },
+					].map(({ entries, selection }, id): BatchSpan => ({
+						entries,
+						past: 0,
+						positions: entries.map((_, index): RotaryPosition => [index, index, index]),
+						pages: [
+							{
+								id,
+								format: 'F32',
+								block: 16,
+								buffer: new ArrayBuffer(computeCachePageBytes(TINY_ARCHITECTURE, 16, 'F32')),
+								stride: computeCacheRowBytes(
+									TINY_ARCHITECTURE.groups * TINY_ARCHITECTURE.head,
+									'F32',
+								),
+							},
+						],
+						readout: true,
+						...(selection === undefined ? {} : { selection }),
+					}))
+					const got = await batched.batch({ spans, check: () => undefined })
+					const first = await single.predict({
+						sequence: selected,
+						past: 0,
+						check: () => undefined,
+					})
+					const second = await single.predict({
+						sequence: plain,
+						past: 0,
+						check: () => undefined,
+					})
+					const ids = computeTopK(first, 3)
+					const pick = got.selections?.[0]
+					readings.push([
+						got.logits.length === 2,
+						got.logits[0]?.length === 0,
+						matchesBits(requireValue(got.logits[1], 'the plain logits'), second),
+						got.selections?.[1] === undefined,
+						Array.from(pick?.ids ?? []).join() === Array.from(ids).join(),
+						matchesBits(
+							pick?.logits ?? new Float32Array(),
+							Float32Array.from(ids, (id) => first[id] ?? 0),
+						),
+					])
+				}
+				expect(readings).toStrictEqual(
+					SELECT_ROUNDS.map(() => [true, true, true, true, true, true]),
+				)
+				await batched.destroy()
+				await expect(batched.batch({ spans: [], check: () => undefined })).rejects.toMatchObject({
+					code: 'DESTROYED',
+				})
+			},
+		)
+
+		it('cuts a lone selected readout span to its top candidates beside an empty logits placeholder', async () => {
+			const options = await createRoundOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const entries = [263, 0, 5, 200]
+			const expected = await predictCold(BASE, entries, 16)
+			const got = await forward.batch({
+				spans: [
+					{
+						entries,
+						past: 0,
+						positions: entries.map((_, index): RotaryPosition => [index, index, index]),
+						pages: [
+							{
+								id: 0,
+								format: 'F32',
+								block: 16,
+								buffer: new ArrayBuffer(computeCachePageBytes(TINY_ARCHITECTURE, 16, 'F32')),
+								stride: computeCacheRowBytes(
+									TINY_ARCHITECTURE.groups * TINY_ARCHITECTURE.head,
+									'F32',
+								),
+							},
+						],
+						readout: true,
+						selection: 3,
+					},
+				],
+				check: () => undefined,
+			})
+			const ids = computeTopK(expected, 3)
+			const pick = requireValue(got.selections?.[0], 'the selection')
+			expect(got.logits.map((row) => row.length)).toStrictEqual([0])
+			expect(Array.from(pick.ids)).toStrictEqual(Array.from(ids))
+			expect(
+				matchesBits(
+					pick.logits,
+					Float32Array.from(ids, (id) => expected[id] ?? 0),
+				),
+			).toBe(true)
+		})
+
+		it('refuses a readout span selection outside 1 to 64 with ARGUMENT', async () => {
+			const options = await createRoundOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const faults = await Promise.all(
+				[0, 65, 1.5].map(async (selection) =>
+					forward
+						.batch({
+							spans: [
+								{
+									entries: [263],
+									past: 0,
+									positions: [[0, 0, 0]],
+									pages: [],
+									readout: true,
+									selection,
+								},
+							],
+							check: () => undefined,
+						})
+						.then(
+							() => undefined,
+							(error: unknown) => error,
+						),
+				),
+			)
+			expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+			])
+		})
+
+		it('checks between layers and rejects at the layer whose check throws', async () => {
+			const options = await createRoundOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const span: BatchSpan = {
+				entries: [263, 0],
+				past: 0,
+				positions: [
+					[0, 0, 0],
+					[1, 1, 1],
+				],
+				pages: [
+					{
+						id: 0,
+						format: 'F32',
+						block: 16,
+						buffer: new ArrayBuffer(computeCachePageBytes(TINY_ARCHITECTURE, 16, 'F32')),
+						stride: computeCacheRowBytes(TINY_ARCHITECTURE.groups * TINY_ARCHITECTURE.head, 'F32'),
+					},
+				],
+				readout: true,
+			}
+			const checks = createRecorder<readonly []>()
+			await forward.batch({ spans: [span], check: checks.handler })
+			expect(checks.count).toBe(TINY_ARCHITECTURE.layers - 1)
+			const reason = new Error('stop')
+			const stops = createRecorder<readonly []>()
+			await expect(
+				forward.batch({
+					spans: [span],
+					check: () => {
+						stops.handler()
+						if (stops.count === 2) throw reason
+					},
+				}),
+			).rejects.toBe(reason)
+			expect(stops.count).toBe(2)
+		})
+	})
+
+	describe('select()', () => {
+		it('cuts the last row of a predict to its top 1 and top 5 candidates, to the bits, on both families', async () => {
+			const readings = await Promise.all(
+				FAMILIES.flatMap(([base, limit]) =>
+					[1, 5].map(async (count) => {
+						const options = await createBackboneOptions(base, limit)
+						onTestFinished(() => options.executor.destroy())
+						const forward = new KernelForward(options)
+						const selected = await forward.select({
+							sequence: TOKENS,
+							past: 0,
+							limit: count,
+							check: () => undefined,
+						})
+						const row = await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
+						const ids = computeTopK(row, count)
+						return {
+							got: Array.from(selected.ids),
+							want: Array.from(ids),
+							same: matchesBits(
+								selected.logits,
+								Float32Array.from(ids, (id) => row[id] ?? 0),
+							),
+						}
+					}),
+				),
+			)
+			expect(readings.map((reading) => reading.got)).toStrictEqual(
+				readings.map((reading) => reading.want),
+			)
+			expect(readings.map((reading) => reading.got.length)).toStrictEqual([1, 5, 1, 5])
+			expect(readings.map((reading) => reading.same)).toStrictEqual([true, true, true, true])
+		})
+
+		it('refuses a limit outside 1 to 64, and a sequence with no row after its cached rows, with ARGUMENT', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const faults = await Promise.all(
+				[
+					forward.select({ sequence: TOKENS, past: 0, limit: 0, check: () => undefined }),
+					forward.select({ sequence: TOKENS, past: 0, limit: 65, check: () => undefined }),
+					forward.select({ sequence: TOKENS, past: 0, limit: 1.5, check: () => undefined }),
+					forward.select({
+						sequence: TOKENS,
+						past: TOKENS.length,
+						limit: 1,
+						check: () => undefined,
+					}),
+				].map(async (pending) =>
+					pending.then(
+						() => undefined,
+						(error: unknown) => error,
+					),
+				),
+			)
+			expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+			])
+			expect(faults.map((fault) => isInferError(fault) && fault.context)).toStrictEqual([
+				{ limit: 0 },
+				{ limit: 65 },
+				{ limit: 1.5 },
+				{ past: TOKENS.length, rows: TOKENS.length },
+			])
+		})
+	})
+
+	describe('verify() selection', () => {
+		it('cuts each checked row of a round to its top 4 with empty logits rows, and keeps the plain round full, on both families', async () => {
+			const check = createRecorder<readonly []>().handler
+			const readings = await Promise.all(
+				FAMILIES.map(async ([base, limit]) => {
+					const forwards = await Promise.all(
+						[0, 1].map(async () => {
+							const options = await createRoundOptions(base, limit)
+							onTestFinished(() => options.executor.destroy())
+							return new KernelForward(options)
+						}),
+					)
+					const selecting = requireValue(forwards[0], 'the selecting forward')
+					const plain = requireValue(forwards[1], 'the plain forward')
+					const command = { sequence: [72, 101, 108, 9, 4], past: 0, count: 2, check }
+					const full = await plain.verify(command)
+					const round = await selecting.verify({ ...command, selection: 4 })
+					const picks = requireValue(round.selections, 'the selections')
+					const wanted = full.logits.map((row) => computeTopK(row, 4))
+					return {
+						placeholders: round.logits.map((row) => row.length),
+						ids: picks.map((pick) => Array.from(pick.ids)),
+						wanted: wanted.map((ids) => Array.from(ids)),
+						logits: picks.map((pick, index) =>
+							matchesBits(
+								pick.logits,
+								Float32Array.from(wanted[index] ?? [], (id) => full.logits[index]?.[id] ?? 0),
+							),
+						),
+						states: round.states.map((row, index) =>
+							matchesBits(row, requireValue(full.states[index], 'the plain state')),
+						),
+						plain: [full.selections, full.logits.map((row) => row.length)],
+						carried: [round.state === undefined, full.state === undefined],
+					}
+				}),
+			)
+			expect(readings.map((reading) => reading.placeholders)).toStrictEqual([
+				[0, 0],
+				[0, 0],
+			])
+			expect(readings.map((reading) => reading.ids)).toStrictEqual(
+				readings.map((reading) => reading.wanted),
+			)
+			expect(readings.map((reading) => reading.logits)).toStrictEqual([
+				[true, true],
+				[true, true],
+			])
+			expect(readings.map((reading) => reading.states)).toStrictEqual([
+				[true, true],
+				[true, true],
+			])
+			expect(readings.map((reading) => reading.plain)).toStrictEqual([
+				[undefined, [TINY_ARCHITECTURE.vocabulary, TINY_ARCHITECTURE.vocabulary]],
+				[undefined, [TINY_HYBRID_ARCHITECTURE.vocabulary, TINY_HYBRID_ARCHITECTURE.vocabulary]],
+			])
+			expect(readings.map((reading) => reading.carried)).toStrictEqual([
+				[true, true],
+				[false, false],
+			])
+		})
+
+		it('refuses a round selection outside 1 to 64 with ARGUMENT before it runs', async () => {
+			const options = await createRoundOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(options)
+			const faults = await Promise.all(
+				[0, 65, 1.5, Number.NaN].map(async (selection) =>
+					forward
+						.verify({ sequence: TOKENS, past: 0, count: 2, selection, check: () => undefined })
+						.then(
+							() => undefined,
+							(error: unknown) => error,
+						),
+				),
+			)
+			expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+				'ARGUMENT',
+			])
+		})
+	})
+
 	describe('granitemoe MoE forward, lookahead, and 3D overlays', () => {
 		it(
 			'matches the independent FP64 reference on F32 and Q4_K/Q6_K granitemoe bases across predict, verify, score, batch, and embed',
@@ -938,4 +1473,533 @@ describe('KernelForward', () => {
 			expect(matchesBits(unpatchedLogits, baseLogits)).toBe(true)
 		})
 	})
+})
+
+// Each family names its base, its limit, and the stride of its delta projection rows, 0 without any.
+const SCOPE_FAMILIES: ReadonlyArray<
+	readonly [name: string, base: Uint8Array<ArrayBuffer>, limit: number, stride: number]
+> = [
+	['the attention base', BASE, 16, 0],
+	[
+		'the hybrid base',
+		HYBRID,
+		TINY_HYBRID_LIMIT,
+		computeDeltaProjection(requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')),
+	],
+]
+// Each case names a base whose forward runs steps on the calling thread, the options that make it
+// do so, and whether its blocks route experts: an adapter and a section patch over the attention
+// base, and a granitemoe base, whose routing reads the router logits on the calling thread.
+const STEP_CASES: ReadonlyArray<
+	readonly [
+		name: string,
+		base: Uint8Array<ArrayBuffer>,
+		extra: { readonly adapter?: Adapter; readonly patch?: Section },
+		routed: boolean,
+	]
+> = [
+	[
+		'an adapted and patched attention base',
+		BASE,
+		{
+			adapter: new Adapter({
+				digest: 'c'.repeat(64),
+				family: 'llama',
+				alpha: 4,
+				pairs: [
+					buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11),
+					buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_gate', 2, 4, 13),
+					buildAdapterPair(TINY_ARCHITECTURE, 2, 'ffn_down', 2, 4, 17),
+				],
+			}),
+			patch: new Section({
+				digest: 'd'.repeat(64),
+				family: 'llama',
+				entries: [
+					buildSectionEntry(TINY_ARCHITECTURE, 'attn_output', 1),
+					buildSectionEntry(TINY_ARCHITECTURE, 'ffn_up', 2),
+					buildSectionEntry(TINY_ARCHITECTURE, 'output_norm'),
+				],
+			}),
+		},
+		false,
+	],
+	[
+		'a granitemoe base',
+		buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 17 }),
+		{},
+		true,
+	],
+]
+// Packs a 1-row span beside a 3-row span, so the second span's delta rows move down to row 0.
+const COPY_SPANS: ReadonlyArray<readonly number[]> = [[72], [101, 108, 32]]
+
+describe('KernelForward recording scopes', () => {
+	it.for(SCOPE_FAMILIES)(
+		'opens a recording around each block and the readout, checks with none open, and matches immediate execution to the bit on %s',
+		async ([, base, limit]) => {
+			const options = await createRoundOptions(base, limit)
+			onTestFinished(() => options.executor.destroy())
+			const reference = await createRoundOptions(base, limit)
+			onTestFinished(() => reference.executor.destroy())
+			const inner = options.executor
+			const events = createRecorder<readonly [name: string]>()
+			const checks = createRecorder<readonly [closed: number]>()
+			// The ring runs each command at once while closed, and queues it from `defer` to `execute`.
+			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
+			const forward = new KernelForward({
+				...options,
+				executor: {
+					shared: inner.shared,
+					start: async (context) => inner.start(context),
+					multiply: (command) => {
+						events.handler('multiply')
+						ring.tasks.push(() => inner.multiply(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					attend: (command) => {
+						events.handler('attend')
+						ring.tasks.push(() => inner.attend(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					gate: (command) => {
+						events.handler('gate')
+						ring.tasks.push(() => inner.gate(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					convolve: (command) => {
+						events.handler('convolve')
+						ring.tasks.push(() => inner.convolve(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					recur: (command) => {
+						events.handler('recur')
+						ring.tasks.push(() => inner.recur(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					normalize: (command) => {
+						events.handler('normalize')
+						ring.tasks.push(() => inner.normalize?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					rotate: (command) => {
+						events.handler('rotate')
+						ring.tasks.push(() => inner.rotate?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					unit: (command) => {
+						events.handler('unit')
+						ring.tasks.push(() => inner.unit?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					decay: (command) => {
+						events.handler('decay')
+						ring.tasks.push(() => inner.decay?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					add: (command) => {
+						events.handler('add')
+						ring.tasks.push(() => inner.add?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					experts: (command) => {
+						events.handler('experts')
+						ring.tasks.push(() => inner.experts?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					copy: (command) => {
+						events.handler('copy')
+						ring.tasks.push(() => inner.copy?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					defer: () => {
+						events.handler('defer')
+						ring.closed = 0
+					},
+					execute: () => {
+						events.handler('execute')
+						ring.closed = 1
+						ring.tasks.splice(0).forEach((task) => task())
+					},
+					destroy: async () => inner.destroy(),
+				},
+			})
+			const immediate = new KernelForward(reference)
+			const { layers } = options.context.architecture
+			const logits = await forward.predict({
+				sequence: TOKENS,
+				past: 0,
+				check: () => checks.handler(ring.closed),
+			})
+			const defers = events.calls.filter(([name]) => name === 'defer').length
+			const round = await forward.verify({
+				sequence: [...TOKENS, 7, 8],
+				past: TOKENS.length,
+				count: 2,
+				check: () => checks.handler(ring.closed),
+			})
+			const expected = await immediate.predict({
+				sequence: TOKENS,
+				past: 0,
+				check: () => undefined,
+			})
+			const expectedRound = await immediate.verify({
+				sequence: [...TOKENS, 7, 8],
+				past: TOKENS.length,
+				count: 2,
+				check: () => undefined,
+			})
+			const rows = [...expectedRound.logits, ...expectedRound.states]
+			expect([
+				matchesBits(logits, expected),
+				...[...round.logits, ...round.states].map((row, index) =>
+					matchesBits(row, requireValue(rows[index], 'the immediate round row')),
+				),
+			]).toStrictEqual([true, true, true, true, true])
+			// Each block of a pass opens 4 times, around its mixer, its sum, its lookahead, and its feed,
+			// and the readout once.
+			expect(defers).toBe(4 * layers + 1)
+			expect(checks.calls).toStrictEqual(Array.from({ length: 2 * (layers - 1) }, () => [1]))
+			expect([ring.closed, ring.tasks.length, events.calls.at(-1)?.[0]]).toStrictEqual([
+				1,
+				0,
+				'execute',
+			])
+		},
+	)
+
+	it.for(STEP_CASES)(
+		'calls execute before each step it runs on the calling thread over %s, routes experts only after an execute, and matches immediate execution to the bit',
+		async ([, base, extra, routed]) => {
+			const options = await createRoundOptions(base, 16)
+			onTestFinished(() => options.executor.destroy())
+			const reference = await createRoundOptions(base, 16)
+			onTestFinished(() => reference.executor.destroy())
+			const inner = options.executor
+			const events = createRecorder<readonly [name: string]>()
+			const checks = createRecorder<readonly [closed: number]>()
+			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
+			const forward = new KernelForward({
+				...options,
+				...extra,
+				executor: {
+					shared: inner.shared,
+					start: async (context) => inner.start(context),
+					multiply: (command) => {
+						events.handler('multiply')
+						ring.tasks.push(() => inner.multiply(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					attend: (command) => {
+						events.handler('attend')
+						ring.tasks.push(() => inner.attend(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					gate: (command) => {
+						events.handler('gate')
+						ring.tasks.push(() => inner.gate(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					convolve: (command) => {
+						events.handler('convolve')
+						ring.tasks.push(() => inner.convolve(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					recur: (command) => {
+						events.handler('recur')
+						ring.tasks.push(() => inner.recur(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					normalize: (command) => {
+						events.handler('normalize')
+						ring.tasks.push(() => inner.normalize?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					rotate: (command) => {
+						events.handler('rotate')
+						ring.tasks.push(() => inner.rotate?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					unit: (command) => {
+						events.handler('unit')
+						ring.tasks.push(() => inner.unit?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					decay: (command) => {
+						events.handler('decay')
+						ring.tasks.push(() => inner.decay?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					add: (command) => {
+						events.handler('add')
+						ring.tasks.push(() => inner.add?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					experts: (command) => {
+						events.handler('experts')
+						ring.tasks.push(() => inner.experts?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					copy: (command) => {
+						events.handler('copy')
+						ring.tasks.push(() => inner.copy?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					defer: () => {
+						events.handler('defer')
+						ring.closed = 0
+					},
+					execute: () => {
+						events.handler('execute')
+						ring.closed = 1
+						ring.tasks.splice(0).forEach((task) => task())
+					},
+					destroy: async () => inner.destroy(),
+				},
+			})
+			const immediate = new KernelForward({ ...reference, ...extra })
+			const sequence = [1, 5, 9, 3, 12]
+			const logits = await forward.predict({
+				sequence,
+				past: 0,
+				check: () => checks.handler(ring.closed),
+			})
+			const round = await forward.verify({
+				sequence: [...sequence, 7, 8],
+				past: sequence.length,
+				count: 2,
+				check: () => checks.handler(ring.closed),
+			})
+			const expected = await immediate.predict({ sequence, past: 0, check: () => undefined })
+			const expectedRound = await immediate.verify({
+				sequence: [...sequence, 7, 8],
+				past: sequence.length,
+				count: 2,
+				check: () => undefined,
+			})
+			const rows = [...expectedRound.logits, ...expectedRound.states]
+			expect([
+				matchesBits(logits, expected),
+				...[...round.logits, ...round.states].map((row, index) =>
+					matchesBits(row, requireValue(rows[index], 'the immediate round row')),
+				),
+			]).toStrictEqual([true, true, true, true, true])
+			const names = events.calls.map(([name]) => name)
+			const experted = names.filter((name) => name === 'experts').length
+			const pairs = names.map((name, index) => `${names[index - 1] ?? ''}>${name}`)
+			const flushed = pairs.filter((pair) => pair === 'execute>experts').length
+			expect([experted > 0, flushed, names.includes('execute')]).toStrictEqual([
+				routed,
+				experted,
+				true,
+			])
+			expect(checks.calls.every(([closed]) => closed === 1)).toBe(true)
+			expect([ring.closed, ring.tasks.length]).toStrictEqual([1, 0])
+		},
+	)
+
+	it('closes the recording in its finally when a command throws inside a block, and rejects with the thrown reason', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const inner = options.executor
+		const events = createRecorder<readonly [name: string]>()
+		const reason = new Error('gate')
+		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
+		const forward = new KernelForward({
+			...options,
+			executor: {
+				shared: inner.shared,
+				start: async (context) => inner.start(context),
+				multiply: (command) => {
+					events.handler('multiply')
+					ring.tasks.push(() => inner.multiply(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				attend: (command) => {
+					events.handler('attend')
+					ring.tasks.push(() => inner.attend(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				gate: () => {
+					events.handler('gate')
+					throw reason
+				},
+				convolve: (command) => {
+					events.handler('convolve')
+					ring.tasks.push(() => inner.convolve(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				recur: (command) => {
+					events.handler('recur')
+					ring.tasks.push(() => inner.recur(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				normalize: (command) => {
+					events.handler('normalize')
+					ring.tasks.push(() => inner.normalize?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				rotate: (command) => {
+					events.handler('rotate')
+					ring.tasks.push(() => inner.rotate?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				add: (command) => {
+					events.handler('add')
+					ring.tasks.push(() => inner.add?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				copy: (command) => {
+					events.handler('copy')
+					ring.tasks.push(() => inner.copy?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				defer: () => {
+					events.handler('defer')
+					ring.closed = 0
+				},
+				execute: () => {
+					events.handler('execute')
+					ring.closed = 1
+					ring.tasks.splice(0).forEach((task) => task())
+				},
+				destroy: async () => inner.destroy(),
+			},
+		})
+		await expect(
+			forward.predict({ sequence: TOKENS, past: 0, check: () => undefined }),
+		).rejects.toBe(reason)
+		// Block 0 opens around its mixer, its sum, its lookahead, and its feed, whose gate throws.
+		const names = events.calls.map(([name]) => name)
+		const scopes = names.filter((name) => ['defer', 'execute', 'gate'].includes(name))
+		expect([ring.closed, ring.tasks.length, scopes]).toStrictEqual([
+			1,
+			0,
+			['defer', 'defer', 'defer', 'defer', 'gate', 'execute'],
+		])
+	})
+
+	it.for(SCOPE_FAMILIES)(
+		"routes each later span's delta rows through copy, opens a recording per span and after the spans, and matches an executor without defer, execute, or copy to the bit on %s",
+		async ([, base, limit, stride]) => {
+			const options = await createRoundOptions(base, limit)
+			onTestFinished(() => options.executor.destroy())
+			const reference = await createRoundOptions(base, limit)
+			onTestFinished(() => reference.executor.destroy())
+			const inner = options.executor
+			const copies = createRecorder<readonly [command: object]>()
+			const defers = createRecorder<readonly []>()
+			const checks = createRecorder<readonly [closed: number]>()
+			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
+			const forward = new KernelForward({
+				...options,
+				executor: {
+					shared: inner.shared,
+					start: async (context) => inner.start(context),
+					multiply: (command) => {
+						ring.tasks.push(() => inner.multiply(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					attend: (command) => {
+						ring.tasks.push(() => inner.attend(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					gate: (command) => {
+						ring.tasks.push(() => inner.gate(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					convolve: (command) => {
+						ring.tasks.push(() => inner.convolve(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					recur: (command) => {
+						ring.tasks.push(() => inner.recur(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					normalize: (command) => {
+						ring.tasks.push(() => inner.normalize?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					unit: (command) => {
+						ring.tasks.push(() => inner.unit?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					decay: (command) => {
+						ring.tasks.push(() => inner.decay?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					add: (command) => {
+						ring.tasks.push(() => inner.add?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					copy: (command) => {
+						copies.handler(command)
+						ring.tasks.push(() => inner.copy?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
+					defer: () => {
+						defers.handler()
+						ring.closed = 0
+					},
+					execute: () => {
+						ring.closed = 1
+						ring.tasks.splice(0).forEach((task) => task())
+					},
+					destroy: async () => inner.destroy(),
+				},
+			})
+			const immediate = new KernelForward({
+				...reference,
+				executor: createRecordingExecutor(reference.executor).executor,
+			})
+			const { architecture } = options.context
+			const { groups, head, layers } = architecture
+			const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
+			const deltas = computeMixers(architecture).filter((mixer) => mixer === 'delta').length
+			const results: Array<Awaited<ReturnType<KernelForward['batch']>>> = []
+			for (const target of [forward, immediate]) {
+				results.push(
+					await target.batch({
+						spans: COPY_SPANS.map((entries, id): BatchSpan => ({
+							entries,
+							past: 0,
+							positions: entries.map((_, index): RotaryPosition => [index, index, index]),
+							pages: [
+								{
+									id,
+									format: 'F32',
+									block: 16,
+									buffer: new ArrayBuffer(computeCachePageBytes(architecture, 16, 'F32')),
+									stride: computeCacheRowBytes(groups * head, 'F32'),
+								},
+							],
+							delta: {
+								past: 0,
+								windows: Array.from({ length: deltas }, () => new Float32Array(windowSize)),
+								matrices: Array.from({ length: deltas }, () => new Float32Array(matrixSize)),
+							},
+							readout: true,
+						})),
+						check: () => checks.handler(ring.closed),
+					}),
+				)
+			}
+			const [got, expected] = results
+			const layout = computeMemoryLayout(architecture, limit)
+			const start = layout.activations + layout.projected
+			expect(
+				requireValue(got, 'the deferred batch').logits.map((row, index) =>
+					matchesBits(row, requireValue(expected?.logits[index], 'the immediate logits')),
+				),
+			).toStrictEqual([true, true])
+			expect(copies.calls).toStrictEqual(
+				Array.from({ length: deltas }, () => [
+					{ source: start + stride, target: start, width: stride, count: 3, stride, pitch: stride },
+				]),
+			)
+			expect(defers.count).toBeGreaterThan(0)
+			expect(checks.calls).toStrictEqual(Array.from({ length: 2 * (layers - 1) }, () => [1]))
+			expect([ring.closed, ring.tasks.length]).toStrictEqual([1, 0])
+		},
+	)
 })

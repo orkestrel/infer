@@ -1,4 +1,5 @@
-import { captureError, requireValue } from '@orkestrel/test'
+import type { CopyCommand } from '@src/core'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
 	computeChannels,
@@ -11,14 +12,17 @@ import {
 	readGGUFHeader,
 	restoreDeltaState,
 	ROUND_ROWS,
+	Section,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
 	computeRelativeError,
 	createBackboneOptions,
+	createRecordingExecutor,
 	createRoundOptions,
 	matchesBits,
 	readRegion,
@@ -27,6 +31,27 @@ import {
 } from '../../../setup.js'
 
 const HYBRID = buildTinyHybridBase()
+// Patches block 1 at each step the mixer runs on the calling thread when the patch holds it.
+const DELTA_PATCH = new Section({
+	digest: 'f'.repeat(64),
+	family: 'qwen35',
+	entries: [
+		buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'attn_norm', 1),
+		buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'ssm_conv1d', 1),
+		buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'ssm_norm', 1),
+		buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'ssm_out', 1),
+	],
+})
+// Adapts block 1 at one projection slice and at the output, so both adapter steps run.
+const DELTA_ADAPTER = new Adapter({
+	digest: 'a'.repeat(64),
+	family: 'qwen35',
+	alpha: 4,
+	pairs: [
+		buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'attn_qkv', 2, 4, 11),
+		buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 1, 'ssm_out', 2, 4, 23),
+	],
+})
 
 describe('DeltaMixer', () => {
 	it("mixes a delta block's tokens into the normed rows and its window and matrices, and clear zeroes both", async () => {
@@ -435,5 +460,231 @@ describe('DeltaMixer', () => {
 			expect(computeRelativeError(fastCarryOut, strictCarryOut)).toBeLessThan(1e-4)
 			expect(computeRelativeError(fastCarryState, strictCarryState)).toBeLessThan(1e-4)
 		}
+	})
+
+	it('copies every gate row in one copy command a mix, calls no defer or execute on a plain block, and matches an executor without copy to the bit', async () => {
+		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const reference = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => reference.executor.destroy())
+		const inner = options.executor
+		const copies = createRecorder<readonly [CopyCommand]>()
+		const defers = createRecorder<readonly []>()
+		const executes = createRecorder<readonly []>()
+		// The ring starts open, as a forward's `defer` leaves it, and runs only at `execute` or a flush.
+		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
+		const mixer = new DeltaMixer({
+			...options,
+			executor: {
+				shared: inner.shared,
+				start: async (context) => inner.start(context),
+				multiply: (command) => {
+					ring.tasks.push(() => inner.multiply(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				attend: (command) => {
+					ring.tasks.push(() => inner.attend(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				gate: (command) => {
+					ring.tasks.push(() => inner.gate(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				convolve: (command) => {
+					ring.tasks.push(() => inner.convolve(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				recur: (command) => {
+					ring.tasks.push(() => inner.recur(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				normalize: (command) => {
+					ring.tasks.push(() => inner.normalize?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				unit: (command) => {
+					ring.tasks.push(() => inner.unit?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				decay: (command) => {
+					ring.tasks.push(() => inner.decay?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				copy: (command) => {
+					copies.handler(command)
+					ring.tasks.push(() => inner.copy?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				defer: () => {
+					defers.handler()
+					ring.closed = 0
+				},
+				execute: () => {
+					executes.handler()
+					ring.closed = 1
+					ring.tasks.splice(0).forEach((task) => task())
+				},
+				destroy: async () => inner.destroy(),
+			},
+		})
+		const immediate = new DeltaMixer({
+			...reference,
+			executor: createRecordingExecutor(reference.executor).executor,
+		})
+		const { dimension } = TINY_HYBRID_ARCHITECTURE
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const cache = requireValue(
+			layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))[0],
+			'the first delta cache',
+		)
+		const width = delta.values * delta.head
+		const stride = computeDeltaProjection(delta)
+		const size = cache.matrix + delta.values * delta.head * delta.head - cache.window
+		const residual = Float32Array.from({ length: 3 * dimension }, (_, index) => Math.sin(index + 1))
+		new Float32Array(options.context.memory.buffer).set(
+			residual,
+			layout.activations + layout.residual,
+		)
+		new Float32Array(reference.context.memory.buffer).set(
+			residual,
+			layout.activations + layout.residual,
+		)
+		mixer.mix(0, 3, 0)
+		ring.tasks.splice(0).forEach((task) => task())
+		immediate.mix(0, 3, 0)
+		const [got, expected] = [options, reference].map(({ context }) => [
+			readRegion(context.memory, layout.activations + layout.normed, 3 * dimension),
+			readRegion(context.memory, cache.window, size),
+		])
+		expect(
+			requireValue(got, 'the deferred regions').map((region, index) =>
+				matchesBits(region, requireValue(expected?.[index], 'the region')),
+			),
+		).toStrictEqual([true, true])
+		expect(copies.calls).toStrictEqual([
+			[
+				{
+					source: layout.activations + layout.projected + computeChannels(delta),
+					target: layout.activations + layout.gated,
+					width,
+					count: 3,
+					stride,
+					pitch: 2 * width,
+				},
+			],
+		])
+		expect([defers.count, executes.count]).toStrictEqual([0, 0])
+	})
+
+	it('calls execute before keeping rows, before each patched or adapted step, and before clear and replay, and matches immediate execution to the bit', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const reference = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => reference.executor.destroy())
+		const inner = options.executor
+		const defers = createRecorder<readonly []>()
+		const executes = createRecorder<readonly []>()
+		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
+		const mixer = new DeltaMixer({
+			...options,
+			executor: {
+				shared: inner.shared,
+				start: async (context) => inner.start(context),
+				multiply: (command) => {
+					ring.tasks.push(() => inner.multiply(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				attend: (command) => {
+					ring.tasks.push(() => inner.attend(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				gate: (command) => {
+					ring.tasks.push(() => inner.gate(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				convolve: (command) => {
+					ring.tasks.push(() => inner.convolve(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				recur: (command) => {
+					ring.tasks.push(() => inner.recur(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				normalize: (command) => {
+					ring.tasks.push(() => inner.normalize?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				unit: (command) => {
+					ring.tasks.push(() => inner.unit?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				decay: (command) => {
+					ring.tasks.push(() => inner.decay?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				copy: (command) => {
+					ring.tasks.push(() => inner.copy?.(command))
+					ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+				},
+				defer: () => {
+					defers.handler()
+					ring.closed = 0
+				},
+				execute: () => {
+					executes.handler()
+					ring.closed = 1
+					ring.tasks.splice(0).forEach((task) => task())
+				},
+				destroy: async () => inner.destroy(),
+			},
+		})
+		const immediate = new DeltaMixer(reference)
+		const { dimension } = TINY_HYBRID_ARCHITECTURE
+		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const cache = requireValue(
+			layout.blocks.flatMap((block) => (block.mixer === 'delta' ? [block] : []))[1],
+			'the delta cache of block 1',
+		)
+		const size = cache.matrix + delta.values * delta.head * delta.head - cache.window
+		const residual = Float32Array.from({ length: 3 * dimension }, (_, index) => Math.cos(index + 1))
+		new Float32Array(options.context.memory.buffer).set(
+			residual,
+			layout.activations + layout.residual,
+		)
+		new Float32Array(reference.context.memory.buffer).set(
+			residual,
+			layout.activations + layout.residual,
+		)
+		// Clear 1; mix 7: attn_norm, the attn_qkv adapter, the kept rows, ssm_conv1d, ssm_norm, ssm_out,
+		// and the ssm_out adapter; clear 1; replay 2: the kept rows and ssm_conv1d.
+		mixer.clear(1)
+		ring.closed = 0
+		mixer.mix(1, 3, 0, undefined, true, DELTA_ADAPTER, DELTA_PATCH)
+		ring.tasks.splice(0).forEach((task) => task())
+		immediate.clear(1)
+		immediate.mix(1, 3, 0, undefined, true, DELTA_ADAPTER, DELTA_PATCH)
+		const [got, expected] = [options, reference].map(({ context }) => [
+			readRegion(context.memory, layout.activations + layout.normed, 3 * dimension),
+			readRegion(context.memory, cache.window, size),
+		])
+		const mixed = executes.count
+		mixer.clear(1)
+		ring.closed = 0
+		mixer.replay(1, 2)
+		ring.tasks.splice(0).forEach((task) => task())
+		immediate.clear(1)
+		immediate.replay(1, 2)
+		expect([
+			...requireValue(got, 'the deferred regions').map((region, index) =>
+				matchesBits(region, requireValue(expected?.[index], 'the region')),
+			),
+			matchesBits(
+				readRegion(options.context.memory, cache.window, size),
+				readRegion(reference.context.memory, cache.window, size),
+			),
+		]).toStrictEqual([true, true, true])
+		expect([defers.count, mixed, executes.count]).toStrictEqual([0, 8, 11])
 	})
 })

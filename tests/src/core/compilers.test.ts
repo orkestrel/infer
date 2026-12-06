@@ -15,8 +15,12 @@ import {
 	computeDeltaProjection,
 	computeMemoryLayout,
 	convolveRows,
+	emitBias,
 	emitBlockMultiply,
 	emitConvolve,
+	emitCopy,
+	emitGELU,
+	emitLayerNorm,
 	emitMultiply,
 	emitRecur,
 	recurRows,
@@ -43,11 +47,12 @@ import {
 	Kernel,
 	readExport,
 } from '@src/core'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	computeGateReference,
 	computeRelativeError,
 	computeTransposeReference,
+	countSequence,
 	createContext,
 	encodeFixtureValues,
 	GATE_COMMANDS,
@@ -81,10 +86,14 @@ describe('compileKernel', () => {
 					(entry) => `${entry.module}.${entry.name}:${entry.kind}`,
 				)
 				expect(exports.toSorted()).toStrictEqual([
+					'activate',
 					'add',
 					'attend',
 					'attendTile',
+					'bias',
+					'center',
 					'convolve',
+					'copy',
 					'decay',
 					'experts',
 					'exponentiate',
@@ -118,6 +127,29 @@ describe('compileKernel', () => {
 		}
 	})
 
+	it('emits no relaxed SIMD instruction from the activate, bias, center, and copy emitters, and every build validates and exports them', () => {
+		const bodies = [emitGELU(), emitBias(), emitLayerNorm(), emitCopy()]
+		const sequences = [
+			[0xfd, 0x85, 0x02],
+			[0xfd, 0x93, 0x02],
+		]
+		const counts = sequences.flatMap((entry) => bodies.map((body) => countSequence(body, entry)))
+		expect(counts).toStrictEqual([0, 0, 0, 0, 0, 0, 0, 0])
+		expect(bodies.every((body) => body.length > 0)).toBe(true)
+		for (const strict of [true, false]) {
+			for (const shared of [true, false]) {
+				expect(WebAssembly.validate(buildKernel(strict, shared))).toBe(true)
+				const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared })
+				const instance = new WebAssembly.Instance(requireValue(compileKernel(strict, shared)), {
+					env: { memory, exp: Math.exp },
+				})
+				const names = ['activate', 'bias', 'center', 'copy']
+				const kinds = names.map((name) => typeof readExport(instance, name))
+				expect(kinds).toStrictEqual(['function', 'function', 'function', 'function'])
+			}
+		}
+	})
+
 	it('builds bytes the host validates, and a truncated copy it refuses', () => {
 		const bytes = buildKernel(true, true)
 		expect(WebAssembly.validate(bytes)).toBe(true)
@@ -137,6 +169,80 @@ describe('compileKernel', () => {
 		expect(() => new WebAssembly.Instance(forUnshared, { env: { memory: shared } })).toThrow(
 			WebAssembly.LinkError,
 		)
+	})
+
+	it('returns the strict fixed-width module for the fast mode on a host that refuses relaxed SIMD', () => {
+		const descriptor = requireValue(Object.getOwnPropertyDescriptor(WebAssembly, 'validate'))
+		const validate = WebAssembly.validate
+		onTestFinished(() => {
+			Object.defineProperty(WebAssembly, 'validate', descriptor)
+		})
+		Object.defineProperty(WebAssembly, 'validate', {
+			...descriptor,
+			value: (bytes: BufferSource): boolean => {
+				const view = ArrayBuffer.isView(bytes)
+					? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+					: new Uint8Array(bytes)
+				const relaxed = Array.from(view.keys()).some(
+					(index) =>
+						view[index] === 0xfd &&
+						(view[index + 1] ?? 0) >= 0x80 &&
+						(view[index + 1] ?? 0) <= 0x93 &&
+						view[index + 2] === 0x02,
+				)
+				return !relaxed && validate.call(WebAssembly, bytes)
+			},
+		})
+		expect(WebAssembly.validate(buildKernel(false, false))).toBe(false)
+		expect(WebAssembly.validate(buildKernel(false, true))).toBe(false)
+		expect(WebAssembly.validate(buildKernel(true, false))).toBe(true)
+		expect(WebAssembly.validate(buildKernel(true, true))).toBe(true)
+		for (const shared of [false, true]) {
+			const module = requireValue(compileKernel(false, shared))
+			const imports = WebAssembly.Module.imports(module).map(
+				(entry) => `${entry.module}.${entry.name}:${entry.kind}`,
+			)
+			const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared })
+			expect(imports).toStrictEqual(['env.memory:memory'])
+			expect(() => new WebAssembly.Instance(module, { env: { memory } })).not.toThrow()
+		}
+	})
+
+	it('validates the fast bytes first and the strict bytes second before it returns undefined', () => {
+		const descriptor = requireValue(Object.getOwnPropertyDescriptor(WebAssembly, 'validate'))
+		const lengths: number[] = []
+		onTestFinished(() => {
+			Object.defineProperty(WebAssembly, 'validate', descriptor)
+		})
+		Object.defineProperty(WebAssembly, 'validate', {
+			...descriptor,
+			value: (bytes: BufferSource): boolean => {
+				lengths.push(bytes.byteLength)
+				return false
+			},
+		})
+		expect(compileKernel(false, false)).toBeUndefined()
+		expect(lengths).toStrictEqual([
+			buildKernel(false, false).length,
+			buildKernel(true, false).length,
+		])
+	})
+
+	it('validates the strict bytes once before it returns undefined', () => {
+		const descriptor = requireValue(Object.getOwnPropertyDescriptor(WebAssembly, 'validate'))
+		const lengths: number[] = []
+		onTestFinished(() => {
+			Object.defineProperty(WebAssembly, 'validate', descriptor)
+		})
+		Object.defineProperty(WebAssembly, 'validate', {
+			...descriptor,
+			value: (bytes: BufferSource): boolean => {
+				lengths.push(bytes.byteLength)
+				return false
+			},
+		})
+		expect(compileKernel(true, false)).toBeUndefined()
+		expect(lengths).toStrictEqual([buildKernel(true, false).length])
 	})
 })
 

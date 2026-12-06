@@ -1,6 +1,7 @@
 import type {
 	AdaptCommand,
 	AdapterInterface,
+	AdapterTarget,
 	AttentionCache,
 	AttentionLayout,
 	BatchCommand,
@@ -36,6 +37,9 @@ import type {
 	ScoreResult,
 	SectionCommand,
 	SectionInterface,
+	SelectCommand,
+	SelectForwardInterface,
+	SelectResult,
 	SequenceEntry,
 	ShiftCommand,
 	WeightLayout,
@@ -45,8 +49,10 @@ import {
 	ACTIVATION_FORMATS,
 	FRAME_SLICE_MS,
 	ARCHITECTURE_FAMILIES,
+	CONVOLUTION_TAPS,
 	GGUF_BLOCKS,
 	MEMORY_ALIGNMENT,
+	PASS_SELECT_LIMIT,
 	VOCABULARY_STRIP,
 } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -66,6 +72,7 @@ import {
 	computeActivationBytes,
 	computeChannels,
 	computeContextRound,
+	computeDecay,
 	computeDeltaProjection,
 	computeExpertRoute,
 	computeLookaheadExperts,
@@ -77,6 +84,7 @@ import {
 	computeRowPasses,
 	computeRowScale,
 	computeSigmoid,
+	computeTopK,
 	copyDeltaState,
 	countSequenceRows,
 	exponentiate,
@@ -89,10 +97,10 @@ import {
 	resolveArchitectureScales,
 	scaleSlice,
 	restoreDeltaState,
-	stepDeltaSpan,
 	writeCacheRow,
 	writeNormedRows,
 	writeSequenceRows,
+	writeUnitRows,
 	yieldTurn,
 } from '../helpers.js'
 import { AttentionMixer } from '../mixers/AttentionMixer.js'
@@ -116,6 +124,14 @@ import { isExpertPager } from '../validators.js'
  * modes read the rotary table `computeRotaryTable` builds with the host's `Math.cos` and `Math.sin`,
  * and a delta block's softplus reads the host's `Math.log1p`. Each matrix keeps its file's format,
  * and each multiply names it, one multiply per run of a fused matrix whose parts differ in format.
+ *
+ * The forward alone opens command recording. Each block of a pass, the final readout, and the
+ * executor-run stretches of a `batch` block run inside one recording the executor's `defer` opens
+ * and its `execute` closes, in a `finally`; an `execute` also runs before each step the calling
+ * thread takes over the kernel memory, and the forward reopens the recording after the mixer, the
+ * residual sum, and the expert lookahead. The yield and the `check` between blocks run with no
+ * recording open. A `batch` moves each later span's delta rows down through the executor's `copy`
+ * where present.
  *
  * `embed` stops after `depth` blocks, applies the final normalization to each token, and averages the
  * tokens. `predict` applies the final normalization to its last row and multiplies it by the
@@ -148,8 +164,13 @@ import { isExpertPager } from '../validators.js'
  * so a throw there rejects the command at that block; no check follows the last block's. The forward
  * trusts its options and its commands as the backbone admits them: that `executor` started on
  * `context`, that the weights sit where `weights` places them, and that the memory holds the
- * `RoundLayout` region a round writes. `destroy` holds nothing to release; the backbone destroys the
- * executor, and every later command rejects with the `DESTROYED` code.
+ * `RoundLayout` region a round writes. `select` cuts `predict`'s logits to the top candidates, and
+ * a round's `selection` cuts each checked row the same way, leaving empty `logits` rows. `batch` runs
+ * each span's delta block through the executor's `convolve`, `unit`, `decay`, and `recur` and each
+ * attention span within the limit through its `attend`, always writing the span's pages and delta
+ * state back to the host, and cuts a readout span's logits where the span names a `selection`.
+ * `destroy` releases the batch scratch rows; the backbone destroys the executor, and every later
+ * command rejects with the `DESTROYED` code.
  *
  * @example
  * ```ts
@@ -161,7 +182,7 @@ import { isExpertPager } from '../validators.js'
  * await forward.destroy()
  * ```
  */
-export class KernelForward implements BatchForwardInterface {
+export class KernelForward implements SelectForwardInterface, BatchForwardInterface {
 	readonly #context: ExecutorContext
 	readonly #executor: ExecutorInterface
 	readonly #weights: WeightLayout
@@ -176,6 +197,9 @@ export class KernelForward implements BatchForwardInterface {
 	readonly #copies: DeltaState | undefined
 	#adapter: AdapterInterface | undefined
 	#patch: SectionInterface | undefined
+	#batchAttended: Float32Array | undefined
+	#batchDeltaGate: Float32Array | undefined
+	#batchDeltaOut: Float32Array | undefined
 	#slice = 0
 	#destroyed = false
 
@@ -266,9 +290,51 @@ export class KernelForward implements BatchForwardInterface {
 	}
 
 	/**
+	 * Runs a sequence's rows from `past` on through every block and cuts the last row's logits to the
+	 * top `limit` candidates.
+	 *
+	 * @remarks
+	 * Rejects with the `ARGUMENT` code when `limit` is no integer from 1 to `PASS_SELECT_LIMIT`, or
+	 * the sequence holds no row after `past`.
+	 *
+	 * @param command - The sequence, the rows its caches hold, the candidate limit, and the stop check
+	 * @returns The top candidates' ids and logits, in descending logit and ascending id order
+	 *
+	 * @example
+	 * ```ts
+	 * const [winner] = (await forward.select({ sequence: tokens, past: 0, limit: 1, check })).ids
+	 * ```
+	 */
+	async select(command: SelectCommand): Promise<SelectResult> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		const { sequence, past, limit, check } = command
+		if (!Number.isInteger(limit) || limit < 1 || limit > PASS_SELECT_LIMIT) {
+			throw new InferError(
+				`A forward selects 1 to ${PASS_SELECT_LIMIT} candidates; it received ${renderNumber(limit)}.`,
+				{ code: 'ARGUMENT', context: { limit } },
+			)
+		}
+		const totalRows = countSequenceRows(sequence)
+		if (totalRows <= past) {
+			throw new InferError(
+				`A forward selects from a sequence with a row after its ${past} cached rows; it holds ${totalRows}.`,
+				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
+			)
+		}
+		const row = await this.predict({ sequence, past, check })
+		return this.#pick(row, limit)
+	}
+
+	/**
 	 * Runs a verification round over a sequence's last `count` rows.
 	 *
-	 * @param command - The sequence, the rows its caches hold, the rows to check, and the stop check
+	 * @remarks
+	 * Rejects with the `ARGUMENT` code when `selection` is no integer from 1 to `PASS_SELECT_LIMIT`.
+	 * With a `selection`, each checked row's logits cut to their top candidates in `selections`, and
+	 * `logits` holds one empty row for each checked row.
+	 *
+	 * @param command - The sequence, the rows its caches hold, the rows to check, the optional
+	 * selection, and the stop check
 	 * @returns Each checked row's final state and logits, and the delta state before them, in arrays
 	 * the next round reuses
 	 *
@@ -280,7 +346,16 @@ export class KernelForward implements BatchForwardInterface {
 	 */
 	async verify(command: RoundCommand): Promise<RoundResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
-		const { sequence, past, count, check } = command
+		const { sequence, past, count, selection, check } = command
+		if (
+			selection !== undefined &&
+			(!Number.isInteger(selection) || selection < 1 || selection > PASS_SELECT_LIMIT)
+		) {
+			throw new InferError(
+				`A round selects 1 to ${PASS_SELECT_LIMIT} candidates a row; it received ${renderNumber(selection)}.`,
+				{ code: 'ARGUMENT', context: { selection } },
+			)
+		}
 		const { architecture } = this.#context
 		const rows = countSequenceRows(sequence)
 		const mark = rows - count
@@ -290,7 +365,16 @@ export class KernelForward implements BatchForwardInterface {
 		// sequence's state there: it copies none, and a later rewind into it runs cold.
 		const state = hybrid && mark > 0 ? this.#save(mark) : undefined
 		await this.#pass(sequence, mark, rows, architecture.layers, check, hybrid)
-		return { ...this.#gather(count), ...(state === undefined ? {} : { state }) }
+		const gathered = this.#gather(count)
+		if (selection === undefined) {
+			return { ...gathered, ...(state === undefined ? {} : { state }) }
+		}
+		return {
+			states: gathered.states,
+			logits: Array.from({ length: count }, () => new Float32Array(0)),
+			selections: gathered.logits.map((row) => this.#pick(row, selection)),
+			...(state === undefined ? {} : { state }),
+		}
 	}
 
 	/**
@@ -655,12 +739,30 @@ export class KernelForward implements BatchForwardInterface {
 	 * paged attention KV blocks and exclusive per-slot delta states, and returns next-token logits
 	 * for each span with `readout: true`.
 	 *
+	 * @remarks
+	 * Rejects with the `ARGUMENT` code for a readout span whose `selection` is no integer from 1 to
+	 * `PASS_SELECT_LIMIT`, and for a delta slot whose window or matrix has the wrong length. A span
+	 * with a `selection` leaves an empty row in `logits` and its cut in `selections`.
+	 *
 	 * @param command - The packed ragged spans and stop check
 	 * @returns Next-token logits per requesting span, in span order
 	 */
 	async batch(command: BatchCommand): Promise<BatchResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { spans, check } = command
+		for (const span of spans) {
+			const { selection } = span
+			if (
+				span.readout &&
+				selection !== undefined &&
+				(!Number.isInteger(selection) || selection < 1 || selection > PASS_SELECT_LIMIT)
+			) {
+				throw new InferError(
+					`A batch span selects 1 to ${PASS_SELECT_LIMIT} candidates; it received ${renderNumber(selection)}.`,
+					{ code: 'ARGUMENT', context: { selection } },
+				)
+			}
+		}
 		if (spans.length === 0) return { logits: [] }
 		const { architecture, limit } = this.#context
 		const { dimension, vocabulary } = architecture
@@ -699,34 +801,56 @@ export class KernelForward implements BatchForwardInterface {
 			)
 		}
 		const stagedLog: Array<readonly number[] | undefined> = []
+		this.#slice = performance.now()
 		let attnRank = 0
 		let deltaRank = 0
 		for (let layer = 0; layer < this.#weights.blocks.length; layer += 1) {
 			const block = this.#weights.blocks[layer]
 			if (block === undefined) continue
 			if (layer > 0) {
-				if ((layer & 7) === 0) await yieldTurn()
+				if (performance.now() - this.#slice >= FRAME_SLICE_MS) {
+					await yieldTurn()
+					this.#slice = performance.now()
+				}
 				check()
 			}
+			const rank = block.mixer === 'attention' ? attnRank : deltaRank
 			if (block.mixer === 'attention') {
-				this.#batchAttention(layer, attnRank, block, spans, rowOffsets, spanRows, total)
 				attnRank += 1
 			} else {
-				this.#batchDelta(layer, deltaRank, block, spans, rowOffsets, spanRows, total)
 				deltaRank += 1
 			}
-			this.#add(total)
-			stagedLog.push(this.#lookahead(layer, this.#weights.blocks.length, total))
-			this.#feed(layer, block, total, layer > 0 ? stagedLog[layer - 1] : undefined)
+			try {
+				if (block.mixer === 'attention') {
+					this.#batchAttention(layer, rank, block, spans, rowOffsets, spanRows, total)
+				} else {
+					this.#batchDelta(layer, rank, block, spans, rowOffsets, spanRows, total)
+				}
+				this.#executor.defer?.()
+				this.#add(total)
+				this.#executor.defer?.()
+				stagedLog.push(this.#lookahead(layer, this.#weights.blocks.length, total))
+				this.#executor.defer?.()
+				this.#feed(layer, block, total, layer > 0 ? stagedLog[layer - 1] : undefined)
+			} finally {
+				this.#executor.execute?.()
+			}
 		}
-		const readoutRows = spans.flatMap((span, index) => {
+		const readouts = spans.flatMap((span, index) => {
 			const count = spanRows[index] ?? 0
-			return span.readout && count > 0 ? [(rowOffsets[index] ?? 0) + count - 1] : []
+			return span.readout && count > 0
+				? [{ row: (rowOffsets[index] ?? 0) + count - 1, selection: span.selection }]
+				: []
 		})
+		const readoutRows = readouts.map((entry) => entry.row)
 		if (readoutRows.length === 0) return { logits: [] }
-		if (readoutRows.length === 1) {
-			const targetRow = readoutRows[0] ?? 0
-			return { logits: [this.#project(targetRow + 1)] }
+		if (readouts.length === 1) {
+			const [entry] = readouts
+			const full = this.#project((entry?.row ?? 0) + 1)
+			if (entry?.selection !== undefined) {
+				return { logits: [new Float32Array(0)], selections: [this.#pick(full, entry.selection)] }
+			}
+			return { logits: [full] }
 		}
 		const view = this.#view
 		const { activations, normed, logits } = this.#layout
@@ -792,12 +916,41 @@ export class KernelForward implements BatchForwardInterface {
 				}
 			}
 		}
+		if (readouts.some((entry) => entry.selection !== undefined)) {
+			return {
+				logits: readouts.map((entry, idx) =>
+					entry.selection === undefined
+						? (outputs[idx] ?? new Float32Array(0))
+						: new Float32Array(0),
+				),
+				selections: readouts.map((entry, idx) =>
+					entry.selection === undefined
+						? undefined
+						: this.#pick(outputs[idx] ?? new Float32Array(0), entry.selection),
+				),
+			}
+		}
 		return { logits: outputs }
 	}
 
-	/** Marks the forward destroyed, so every later command rejects; a second call does nothing. */
+	/**
+	 * Marks the forward destroyed, so every later command rejects, and releases the batch scratch rows;
+	 * a second call does nothing.
+	 */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
+		this.#batchAttended = undefined
+		this.#batchDeltaGate = undefined
+		this.#batchDeltaOut = undefined
+	}
+
+	// Cuts a logits row to its top `limit` token ids and their logits, in descending logit and
+	// ascending id order.
+	#pick(row: Float32Array, limit: number): SelectResult {
+		const order = computeTopK(row, Math.min(limit, row.length))
+		const ids = new Uint32Array(order.length)
+		ids.set(order)
+		return { ids, logits: Float32Array.from(order, (id) => row[id] ?? 0) }
 	}
 
 	// Lists the attention blocks' caches, in layer order.
@@ -934,10 +1087,18 @@ export class KernelForward implements BatchForwardInterface {
 				})
 			}
 			if (from === 0) mixer.clear(layer)
-			mixer.mix(layer, count, from, positions, keep, this.#adapter, this.#patch)
-			this.#add(count)
-			stagedLog.push(this.#lookahead(layer, depth, count))
-			this.#feed(layer, block, count, layer > 0 ? stagedLog[layer - 1] : undefined)
+			try {
+				this.#executor.defer?.()
+				mixer.mix(layer, count, from, positions, keep, this.#adapter, this.#patch)
+				this.#executor.defer?.()
+				this.#add(count)
+				this.#executor.defer?.()
+				stagedLog.push(this.#lookahead(layer, depth, count))
+				this.#executor.defer?.()
+				this.#feed(layer, block, count, layer > 0 ? stagedLog[layer - 1] : undefined)
+			} finally {
+				this.#executor.execute?.()
+			}
 		}
 	}
 
@@ -950,6 +1111,7 @@ export class KernelForward implements BatchForwardInterface {
 		const nextLayer = layer + 1
 		const nextBlock = this.#weights.blocks[nextLayer]
 		if (nextBlock?.experts === undefined) return undefined
+		this.#executor.execute?.()
 		const normPatch = this.#patch?.entry('ffn_norm', nextLayer)
 		const routerPatch = this.#patch?.entry('ffn_gate_inp', nextLayer)
 		const routerAdapter =
@@ -1004,6 +1166,7 @@ export class KernelForward implements BatchForwardInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		if (gatePatch !== undefined || upPatch !== undefined) this.#executor.execute?.()
 		if (gatePatch !== undefined) {
 			applySectionMatrix(
 				this.#view,
@@ -1032,6 +1195,7 @@ export class KernelForward implements BatchForwardInterface {
 				strict,
 			)
 		}
+		if (this.#adapts(layer, ['ffn_gate', 'ffn_up'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			this.#view,
 			this.#adapter,
@@ -1046,6 +1210,7 @@ export class KernelForward implements BatchForwardInterface {
 		this.#executor.gate({ input: gated, output: product, width, count })
 		const downPatch = this.#patch?.entry('ffn_down', layer)
 		if (downPatch !== undefined) {
+			this.#executor.execute?.()
 			applySectionMatrix(
 				this.#view,
 				downPatch.values,
@@ -1070,6 +1235,7 @@ export class KernelForward implements BatchForwardInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		if (this.#adapts(layer, ['ffn_down'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			this.#view,
 			this.#adapter,
@@ -1101,6 +1267,7 @@ export class KernelForward implements BatchForwardInterface {
 		// Compute router logits [count, E] into expertScratch.scores.
 		const routerPatch = this.#patch?.entry('ffn_gate_inp', layer)
 		if (routerPatch !== undefined) {
+			this.#executor.execute?.()
 			applySectionMatrix(
 				view,
 				routerPatch.values,
@@ -1125,6 +1292,7 @@ export class KernelForward implements BatchForwardInterface {
 				count,
 			})
 		}
+		if (this.#adapts(layer, ['ffn_gate_inp'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			view,
 			this.#adapter,
@@ -1133,6 +1301,7 @@ export class KernelForward implements BatchForwardInterface {
 			count,
 			strict,
 		)
+		this.#executor.execute?.()
 		const logitsSlice = view.subarray(
 			activations + expertScratch.scores,
 			activations + expertScratch.scores + count * moe.experts,
@@ -1434,6 +1603,9 @@ export class KernelForward implements BatchForwardInterface {
 		const { activations, residual, normed } = this.#layout
 		const source = activations + residual + first * dimension
 		const target = activations + normed
+		if (override !== undefined || this.#executor.normalize === undefined) {
+			this.#executor.execute?.()
+		}
 		if (override !== undefined) {
 			const view = this.#view
 			for (let row = 0; row < count; row += 1) {
@@ -1453,12 +1625,24 @@ export class KernelForward implements BatchForwardInterface {
 		writeNormedRows(this.#view, gain / 4, source, target, count, dimension, epsilon)
 	}
 
+	// Reports whether the active adapter holds a pair for the block at one of the targets, so its slices
+	// run on the calling thread.
+	#adapts(layer: number, targets: readonly AdapterTarget[]): boolean {
+		const adapter = this.#adapter
+		return (
+			adapter !== undefined &&
+			adapter.scale !== 0 &&
+			adapter.pairs.some((pair) => pair.layer === layer && targets.includes(pair.target))
+		)
+	}
+
 	// Adds each token's normed row, scaled by `scales.residual`, into its residual row.
 	#add(count: number): void {
 		const length = count * this.#context.architecture.dimension
 		const residual = this.#layout.activations + this.#layout.residual
 		const normed = this.#layout.activations + this.#layout.normed
 		const scale = resolveArchitectureScales(this.#context.architecture).residual
+		if (this.#executor.add === undefined) this.#executor.execute?.()
 		addScaledSlice(this.#view, residual, normed, length, scale, this.#executor)
 	}
 
@@ -1490,28 +1674,41 @@ export class KernelForward implements BatchForwardInterface {
 	#project(count: number): Float32Array<ArrayBuffer> {
 		const { dimension, vocabulary } = this.#context.architecture
 		const { activations, normed, logits } = this.#layout
-		this.#normalize(this.#weights.norm, count - 1, 1, this.#patch?.entry('output_norm')?.values)
 		const readoutPatch =
 			this.#patch?.entry('output') ??
 			(this.#weights.output === undefined ? this.#patch?.entry('token_embd') : undefined)
-		if (readoutPatch !== undefined) {
-			applySectionMatrix(
-				this.#view,
-				readoutPatch.values,
-				0,
-				vocabulary,
-				dimension,
-				activations + normed,
-				activations + logits,
-				vocabulary,
-				1,
-				this.#context.strict,
-			)
-		} else {
-			const readout = this.#weights.output ?? this.#weights.embedding
-			for (const command of buildRunCommands([readout], dimension, normed, logits, vocabulary, 1)) {
-				this.#executor.multiply(command)
+		try {
+			this.#executor.defer?.()
+			this.#normalize(this.#weights.norm, count - 1, 1, this.#patch?.entry('output_norm')?.values)
+			if (readoutPatch !== undefined) {
+				this.#executor.execute?.()
+				applySectionMatrix(
+					this.#view,
+					readoutPatch.values,
+					0,
+					vocabulary,
+					dimension,
+					activations + normed,
+					activations + logits,
+					vocabulary,
+					1,
+					this.#context.strict,
+				)
+			} else {
+				const readout = this.#weights.output ?? this.#weights.embedding
+				for (const command of buildRunCommands(
+					[readout],
+					dimension,
+					normed,
+					logits,
+					vocabulary,
+					1,
+				)) {
+					this.#executor.multiply(command)
+				}
 			}
+		} finally {
+			this.#executor.execute?.()
 		}
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
 		if (logitScale !== 1) {
@@ -1529,6 +1726,7 @@ export class KernelForward implements BatchForwardInterface {
 		const logits = this.#round.logits / 4
 		const view = this.#view
 		this.#normalize(this.#weights.norm, 0, count, this.#patch?.entry('output_norm')?.values)
+		this.#executor.execute?.()
 		view.copyWithin(states, activations + normed, activations + normed + count * dimension)
 		const readoutPatch =
 			this.#patch?.entry('output') ??
@@ -1559,6 +1757,7 @@ export class KernelForward implements BatchForwardInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		this.#executor.execute?.()
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
 		if (logitScale !== 1) {
 			scaleSlice(view, logits, count * vocabulary, Math.fround(1 / logitScale))
@@ -1593,81 +1792,96 @@ export class KernelForward implements BatchForwardInterface {
 		const keyed = (gated ? 2 : 1) * width
 		const { activations, projected, attended, normed, gates } = this.#layout
 		const view = this.#view
-		this.#normalize(block.attention, 0, total, this.#patch?.entry('attn_norm', layer)?.values)
 		const qPatch = this.#patch?.entry('attn_q', layer)
 		const kPatch = this.#patch?.entry('attn_k', layer)
 		const vPatch = this.#patch?.entry('attn_v', layer)
-		if (qPatch === undefined || kPatch === undefined || vPatch === undefined) {
-			for (const command of buildRunCommands(
-				block.projection,
-				dimension,
-				normed,
-				projected,
-				projection,
-				total,
-			)) {
-				this.#executor.multiply(command)
+		try {
+			this.#executor.defer?.()
+			this.#normalize(block.attention, 0, total, this.#patch?.entry('attn_norm', layer)?.values)
+			if (qPatch === undefined || kPatch === undefined || vPatch === undefined) {
+				for (const command of buildRunCommands(
+					block.projection,
+					dimension,
+					normed,
+					projected,
+					projection,
+					total,
+				)) {
+					this.#executor.multiply(command)
+				}
 			}
-		}
-		if (qPatch !== undefined) {
-			applySectionMatrix(
+			if (qPatch !== undefined || kPatch !== undefined || vPatch !== undefined) {
+				this.#executor.execute?.()
+			}
+			if (qPatch !== undefined) {
+				applySectionMatrix(
+					view,
+					qPatch.values,
+					0,
+					qPatch.rows,
+					dimension,
+					activations + normed,
+					activations + projected,
+					projection,
+					total,
+					strict,
+				)
+			}
+			if (kPatch !== undefined) {
+				applySectionMatrix(
+					view,
+					kPatch.values,
+					0,
+					kPatch.rows,
+					dimension,
+					activations + normed,
+					activations + projected + keyed,
+					projection,
+					total,
+					strict,
+				)
+			}
+			if (vPatch !== undefined) {
+				applySectionMatrix(
+					view,
+					vPatch.values,
+					0,
+					vPatch.rows,
+					dimension,
+					activations + normed,
+					activations + projected + keyed + spanWidth,
+					projection,
+					total,
+					strict,
+				)
+			}
+			if (this.#adapts(layer, ['attn_q', 'attn_k', 'attn_v'])) this.#executor.execute?.()
+			applyLayerAdapters(
 				view,
-				qPatch.values,
-				0,
-				qPatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected,
-				projection,
+				this.#adapter,
+				layer,
+				[
+					['attn_q', activations + normed, activations + projected, projection],
+					['attn_k', activations + normed, activations + projected + keyed, projection],
+					['attn_v', activations + normed, activations + projected + keyed + spanWidth, projection],
+				],
 				total,
 				strict,
 			)
+		} finally {
+			this.#executor.execute?.()
 		}
-		if (kPatch !== undefined) {
-			applySectionMatrix(
-				view,
-				kPatch.values,
-				0,
-				kPatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected + keyed,
-				projection,
-				total,
-				strict,
-			)
-		}
-		if (vPatch !== undefined) {
-			applySectionMatrix(
-				view,
-				vPatch.values,
-				0,
-				vPatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected + keyed + spanWidth,
-				projection,
-				total,
-				strict,
-			)
-		}
-		applyLayerAdapters(
-			view,
-			this.#adapter,
-			layer,
-			[
-				['attn_q', activations + normed, activations + projected, projection],
-				['attn_k', activations + normed, activations + projected + keyed, projection],
-				['attn_v', activations + normed, activations + projected + keyed + spanWidth, projection],
-			],
-			total,
-			strict,
-		)
 		const qNormPatch = this.#patch?.entry('attn_q_norm', layer)
 		const kNormPatch = this.#patch?.entry('attn_k_norm', layer)
 		const cache = this.#layout.blocks[layer]
-		const useWasmAttend = cache?.mixer === 'attention' && this.#context.module !== undefined
-		const attendedScratch = useWasmAttend ? new Float32Array(total * width) : undefined
+		if (
+			cache?.mixer === 'attention' &&
+			(this.#batchAttended === undefined || this.#batchAttended.length < total * width)
+		) {
+			this.#batchAttended = new Float32Array(total * width)
+		}
+		const attendedScratch =
+			cache?.mixer === 'attention' ? this.#batchAttended?.subarray(0, total * width) : undefined
 		for (let spanIndex = 0; spanIndex < spans.length; spanIndex += 1) {
 			const span = spans[spanIndex]
 			const count = spanRows[spanIndex] ?? 0
@@ -1715,7 +1929,6 @@ export class KernelForward implements BatchForwardInterface {
 			}
 			const totalPositions = span.past + count
 			if (
-				useWasmAttend &&
 				cache?.mixer === 'attention' &&
 				attendedScratch !== undefined &&
 				totalPositions <= this.#context.limit
@@ -1815,7 +2028,9 @@ export class KernelForward implements BatchForwardInterface {
 			}
 		}
 		const outPatch = this.#patch?.entry('attn_output', layer)
+		this.#executor.defer?.()
 		if (outPatch !== undefined) {
+			this.#executor.execute?.()
 			applySectionMatrix(
 				view,
 				outPatch.values,
@@ -1840,6 +2055,7 @@ export class KernelForward implements BatchForwardInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		if (this.#adapts(layer, ['attn_output'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			view,
 			this.#adapter,
@@ -1863,112 +2079,144 @@ export class KernelForward implements BatchForwardInterface {
 	): void {
 		const { architecture, strict } = this.#context
 		const { dimension, epsilon, delta } = architecture
-		if (delta === undefined) return
+		const cache = this.#layout.blocks[layer]
+		if (delta === undefined || cache?.mixer !== 'delta') return
 		const channels = computeChannels(delta)
-		const { values, head } = delta
+		const { keys, values, head } = delta
 		const stride = computeDeltaProjection(delta)
 		const inner = values * head
 		const { activations, projected, normed, gated, product } = this.#layout
 		const view = this.#view
-		this.#normalize(block.delta, 0, total, this.#patch?.entry('attn_norm', layer)?.values)
 		const qkvPatch = this.#patch?.entry('attn_qkv', layer)
 		const gatePatch = this.#patch?.entry('attn_gate', layer)
 		const betaPatch = this.#patch?.entry('ssm_beta', layer)
 		const alphaPatch = this.#patch?.entry('ssm_alpha', layer)
-		if (
-			qkvPatch === undefined ||
-			gatePatch === undefined ||
-			betaPatch === undefined ||
-			alphaPatch === undefined
-		) {
-			for (const command of buildRunCommands(
-				block.projection,
-				dimension,
-				normed,
-				projected,
-				stride,
-				total,
-			)) {
-				this.#executor.multiply(command)
+		try {
+			this.#executor.defer?.()
+			this.#normalize(block.delta, 0, total, this.#patch?.entry('attn_norm', layer)?.values)
+			if (
+				qkvPatch === undefined ||
+				gatePatch === undefined ||
+				betaPatch === undefined ||
+				alphaPatch === undefined
+			) {
+				for (const command of buildRunCommands(
+					block.projection,
+					dimension,
+					normed,
+					projected,
+					stride,
+					total,
+				)) {
+					this.#executor.multiply(command)
+				}
 			}
-		}
-		if (qkvPatch !== undefined) {
-			applySectionMatrix(
-				view,
-				qkvPatch.values,
-				0,
-				qkvPatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected,
-				stride,
-				total,
-				strict,
-			)
-		}
-		if (gatePatch !== undefined) {
-			applySectionMatrix(
-				view,
-				gatePatch.values,
-				0,
-				gatePatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected + channels,
-				stride,
-				total,
-				strict,
-			)
-		}
-		if (betaPatch !== undefined) {
-			applySectionMatrix(
-				view,
-				betaPatch.values,
-				0,
-				betaPatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected + channels + inner,
-				stride,
-				total,
-				strict,
-			)
-		}
-		if (alphaPatch !== undefined) {
-			applySectionMatrix(
-				view,
-				alphaPatch.values,
-				0,
-				alphaPatch.rows,
-				dimension,
-				activations + normed,
-				activations + projected + channels + inner + values,
-				stride,
-				total,
-				strict,
-			)
-		}
-		applyLayerAdapters(
-			view,
-			this.#adapter,
-			layer,
-			[
-				['attn_qkv', activations + normed, activations + projected, stride],
-				['attn_gate', activations + normed, activations + projected + channels, stride],
-				['ssm_beta', activations + normed, activations + projected + channels + inner, stride],
-				[
-					'ssm_alpha',
+			if (
+				qkvPatch !== undefined ||
+				gatePatch !== undefined ||
+				betaPatch !== undefined ||
+				alphaPatch !== undefined
+			) {
+				this.#executor.execute?.()
+			}
+			if (qkvPatch !== undefined) {
+				applySectionMatrix(
+					view,
+					qkvPatch.values,
+					0,
+					qkvPatch.rows,
+					dimension,
+					activations + normed,
+					activations + projected,
+					stride,
+					total,
+					strict,
+				)
+			}
+			if (gatePatch !== undefined) {
+				applySectionMatrix(
+					view,
+					gatePatch.values,
+					0,
+					gatePatch.rows,
+					dimension,
+					activations + normed,
+					activations + projected + channels,
+					stride,
+					total,
+					strict,
+				)
+			}
+			if (betaPatch !== undefined) {
+				applySectionMatrix(
+					view,
+					betaPatch.values,
+					0,
+					betaPatch.rows,
+					dimension,
+					activations + normed,
+					activations + projected + channels + inner,
+					stride,
+					total,
+					strict,
+				)
+			}
+			if (alphaPatch !== undefined) {
+				applySectionMatrix(
+					view,
+					alphaPatch.values,
+					0,
+					alphaPatch.rows,
+					dimension,
 					activations + normed,
 					activations + projected + channels + inner + values,
 					stride,
+					total,
+					strict,
+				)
+			}
+			if (this.#adapts(layer, ['attn_qkv', 'attn_gate', 'ssm_beta', 'ssm_alpha'])) {
+				this.#executor.execute?.()
+			}
+			applyLayerAdapters(
+				view,
+				this.#adapter,
+				layer,
+				[
+					['attn_qkv', activations + normed, activations + projected, stride],
+					['attn_gate', activations + normed, activations + projected + channels, stride],
+					['ssm_beta', activations + normed, activations + projected + channels + inner, stride],
+					[
+						'ssm_alpha',
+						activations + normed,
+						activations + projected + channels + inner + values,
+						stride,
+					],
 				],
-			],
-			total,
-			strict,
-		)
+				total,
+				strict,
+			)
+		} finally {
+			this.#executor.execute?.()
+		}
 		const convOverride = this.#patch?.entry('ssm_conv1d', layer)?.values
 		const biasOverride = this.#patch?.entry('ssm_dt', layer)?.values
 		const factorOverride = this.#patch?.entry('ssm_a', layer)?.values
+		if (this.#batchDeltaGate === undefined || this.#batchDeltaGate.length < total * inner) {
+			this.#batchDeltaGate = new Float32Array(total * inner)
+		}
+		if (this.#batchDeltaOut === undefined || this.#batchDeltaOut.length < total * inner) {
+			this.#batchDeltaOut = new Float32Array(total * inner)
+		}
+		const deltaGate = this.#batchDeltaGate
+		const deltaOut = this.#batchDeltaOut
+		const start = activations + projected
+		// Each span's rows move to the first rows before the executor reads them, so every gate slice
+		// leaves the projection rows first.
+		for (let row = 0; row < total; row += 1) {
+			const source = start + row * stride + channels
+			deltaGate.set(view.subarray(source, source + inner), row * inner)
+		}
 		for (let spanIndex = 0; spanIndex < spans.length; spanIndex += 1) {
 			const span = spans[spanIndex]
 			const count = spanRows[spanIndex] ?? 0
@@ -1982,34 +2230,119 @@ export class KernelForward implements BatchForwardInterface {
 					{ code: 'ARGUMENT', context: { layer, deltaRank } },
 				)
 			}
-			stepDeltaSpan(
-				view,
-				architecture,
-				strict,
-				activations + projected,
-				activations + gated,
-				baseRow,
-				count,
-				block.taps,
-				block.bias,
-				block.decay,
-				window,
-				matrix,
-				convOverride,
-				biasOverride,
-				factorOverride,
-			)
+			const windowLength = (CONVOLUTION_TAPS - 1) * channels
+			const matrixLength = values * head * head
+			if (window.length !== windowLength || matrix.length !== matrixLength) {
+				throw new InferError(
+					`The batch span's DeltaState slot for delta block ${layer} holds a window of ${window.length} and a matrix of ${matrix.length} elements; the block needs ${windowLength} and ${matrixLength}.`,
+					{
+						code: 'ARGUMENT',
+						context: {
+							layer,
+							deltaRank,
+							window: window.length,
+							matrix: matrix.length,
+							windowLength,
+							matrixLength,
+						},
+					},
+				)
+			}
+			// The slot loads as the span holds it; a caller zeroes a cold slot before the batch.
+			view.set(window, cache.window)
+			view.set(matrix, cache.matrix)
+			try {
+				this.#executor.defer?.()
+				if (baseRow > 0) {
+					if (this.#executor.copy === undefined) {
+						this.#executor.execute?.()
+						view.copyWithin(start, start + baseRow * stride, start + (baseRow + count) * stride)
+					} else {
+						this.#executor.copy({
+							source: start + baseRow * stride,
+							target: start,
+							width: stride,
+							count,
+							stride,
+							pitch: stride,
+						})
+					}
+				}
+				if (convOverride === undefined) {
+					this.#executor.convolve({ layer, weight: block.taps, count })
+				} else {
+					this.#executor.execute?.()
+					this.#batchConvolve(convOverride, cache.window, start, count, channels, stride, strict)
+				}
+				if (this.#executor.unit !== undefined) {
+					this.#executor.unit({ base: start, stride, rows: 2 * keys, width: head, epsilon, count })
+				} else {
+					this.#executor.execute?.()
+					for (let token = 0; token < count; token += 1) {
+						writeUnitRows(view, start + token * stride, 2 * keys, head, epsilon)
+					}
+				}
+				if (
+					biasOverride === undefined &&
+					factorOverride === undefined &&
+					this.#executor.decay !== undefined
+				) {
+					this.#executor.decay({
+						base: start + channels + inner,
+						stride,
+						bias: block.bias,
+						factor: block.decay,
+						values,
+						count,
+					})
+				} else {
+					this.#executor.execute?.()
+					const biases = block.bias / 4
+					const factors = block.decay / 4
+					for (let token = 0; token < count; token += 1) {
+						const betas = start + token * stride + channels + inner
+						const alphas = betas + values
+						for (let index = 0; index < values; index += 1) {
+							view[betas + index] = computeSigmoid(view[betas + index] ?? 0, strict)
+							const bias =
+								biasOverride === undefined
+									? (view[biases + index] ?? 0)
+									: (biasOverride[index] ?? 0)
+							const factor =
+								factorOverride === undefined
+									? (view[factors + index] ?? 0)
+									: (factorOverride[index] ?? 0)
+							view[alphas + index] = computeDecay(view[alphas + index] ?? 0, bias, factor, strict)
+						}
+					}
+				}
+				this.#executor.recur({ layer, count })
+			} finally {
+				this.#executor.execute?.()
+			}
+			for (let token = 0; token < count; token += 1) {
+				const source = activations + gated + 2 * token * inner + inner
+				deltaOut.set(view.subarray(source, source + inner), (baseRow + token) * inner)
+			}
+			// The forward is host resident: the slot takes the state even where `writeback` is `false`.
+			window.set(view.subarray(cache.window, cache.window + windowLength))
+			matrix.set(view.subarray(cache.matrix, cache.matrix + matrixLength))
 		}
 		const ssmNormPatch = this.#patch?.entry('ssm_norm', layer)?.values
 		for (let row = 0; row < total; row += 1) {
 			const dst = activations + gated + 2 * row * inner
+			view.set(deltaGate.subarray(row * inner, (row + 1) * inner), dst)
+			view.set(deltaOut.subarray(row * inner, (row + 1) * inner), dst + inner)
+		}
+		this.#executor.defer?.()
+		for (let row = 0; row < total; row += 1) {
+			const dst = activations + gated + 2 * row * inner
 			this.#batchNormHeads(block.norm, ssmNormPatch, dst + inner, values, head, epsilon)
-			const gateSrc = activations + projected + row * stride + channels
-			view.copyWithin(dst, gateSrc, gateSrc + inner)
 		}
 		this.#executor.gate({ input: gated, output: product, width: inner, count: total })
 		const outPatch = this.#patch?.entry('ssm_out', layer)
 		if (outPatch !== undefined) {
+			this.#executor.execute?.()
 			applySectionMatrix(
 				view,
 				outPatch.values,
@@ -2034,6 +2367,7 @@ export class KernelForward implements BatchForwardInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		if (this.#adapts(layer, ['ssm_out'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			view,
 			this.#adapter,
@@ -2042,6 +2376,42 @@ export class KernelForward implements BatchForwardInterface {
 			total,
 			strict,
 		)
+	}
+
+	// Runs the causal 4-tap depthwise convolution with an out-of-band taps override over `count` fused
+	// projection rows from element `source`, reading and replacing the window at element `window`.
+	#batchConvolve(
+		taps: Float32Array,
+		window: number,
+		source: number,
+		count: number,
+		channels: number,
+		stride: number,
+		strict: boolean,
+	): void {
+		const view = this.#view
+		for (let channel = 0; channel < channels; channel += 1) {
+			const base = channel * CONVOLUTION_TAPS
+			const oldest = taps[base] ?? 0
+			const older = taps[base + 1] ?? 0
+			const old = taps[base + 2] ?? 0
+			const own = taps[base + 3] ?? 0
+			let first = view[window + channel] ?? 0
+			let second = view[window + channels + channel] ?? 0
+			let third = view[window + 2 * channels + channel] ?? 0
+			for (let token = 0; token < count; token += 1) {
+				const at = source + token * stride + channel
+				const input = view[at] ?? 0
+				const sum = oldest * first + older * second + old * third + own * input
+				view[at] = sum / (1 + (strict ? exponentiate(-sum) : Math.exp(-sum)))
+				first = second
+				second = third
+				third = input
+			}
+			view[window + channel] = first
+			view[window + channels + channel] = second
+			view[window + 2 * channels + channel] = third
+		}
 	}
 
 	// Stores each query head's post-attention gate sigmoid and compacts query heads in place.
@@ -2068,6 +2438,9 @@ export class KernelForward implements BatchForwardInterface {
 		epsilon: number,
 	): void {
 		const view = this.#view
+		if (override !== undefined || this.#executor.normalize === undefined) {
+			this.#executor.execute?.()
+		}
 		if (override !== undefined) {
 			for (let row = 0; row < rows; row += 1) {
 				const at = base + row * width

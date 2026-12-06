@@ -16,6 +16,7 @@ import {
 	computeRelativeError,
 	createContext,
 	createEncoderOptions,
+	createVisionContext,
 	TINY_PROJECTORS,
 	matchesBits,
 	readRegion,
@@ -67,6 +68,48 @@ describe('SerialExecutor', () => {
 	it('needs no shared memory', () => {
 		expect(new SerialExecutor().shared).toBe(false)
 	})
+
+	it.each([true, false])(
+		'runs activate, bias, center, and copy over the whole range, as a kernel does, and records nothing, compiled %s',
+		async (compiled) => {
+			const context = createVisionContext({ compiled })
+			const twin = createVisionContext({ compiled })
+			const activate = { target: 0, length: 1027 }
+			const bias = { bias: 4 * 1100, target: 1200, width: 19, count: 5 }
+			const center = {
+				gain: 4 * 1300,
+				bias: 4 * 1320,
+				source: 1400,
+				target: 1500,
+				rows: 5,
+				width: 19,
+				epsilon: 1e-6,
+			}
+			const copy = { source: 2000, target: 2100, width: 7, count: 4, stride: 9, pitch: 11 }
+			const executor = new SerialExecutor()
+			await executor.start(context)
+			executor.activate(activate)
+			executor.bias(bias)
+			executor.center(center)
+			executor.copy(copy)
+			const kernel = new Kernel(twin)
+			kernel.activate(activate, 0, activate.length)
+			kernel.bias(bias, 0, bias.count)
+			kernel.center(center, 0, center.rows)
+			kernel.copy(copy, 0, copy.count)
+			const { table } = computeVisionLayout(context.projector, context.limit)
+			const written = readRegion(context.memory, 0, table)
+			const untouched = readRegion(createVisionContext({ compiled }).memory, 0, table)
+			expect(matchesBits(written, readRegion(twin.memory, 0, table))).toBe(true)
+			expect(matchesBits(written, untouched)).toBe(false)
+			expect(['defer' in executor, 'execute' in executor]).toStrictEqual([false, false])
+			await executor.destroy()
+			expect(captureError(() => executor.copy(copy))).toMatchObject({ code: 'DESTROYED' })
+			expect(captureError(() => new SerialExecutor().activate(activate))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		},
+	)
 
 	it('runs every row and item of a command, as a kernel over the whole range does', async () => {
 		const context = createContext()

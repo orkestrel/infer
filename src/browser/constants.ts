@@ -69,14 +69,24 @@ export const CACHE_STORES: IndexedDBSchema = Object.freeze({
 })
 
 /**
- * Holds the module bootstrap source that `createWorkerForward` spawns inside a dedicated WebGPU
- * Module Worker: it imports the address passed in the first message and hands `self` to
- * `createGraphicsWorker`.
+ * Holds the module bootstrap source that `createWorkerForward` runs inside a dedicated Module
+ * Worker: it imports the module the first message names and hands `self` to that module's
+ * `createForwardWorker`.
+ *
+ * @remarks
+ * The first message carries `address`, the module the worker imports, `core`, the address of the
+ * core entry, and `setup`, the `ForwardSetup`. The line takes `createWebThreadHost` from the
+ * imported module where it exports one, and `createForwardWorker` from that module, or from the
+ * core entry when the module exports none and `core` is a string. It calls `createForwardWorker`
+ * with `self` as the port and the thread host factory, then dispatches `setup` on `self` as a
+ * message, so the forward worker reads it as the port's first message. A module that exports no
+ * `createForwardWorker`, and an import that fails, post a `THREAD` fault the page's startup
+ * handshake rejects with.
  *
  * @example
  * ```ts
- * new Blob([GRAPHICS_WORKER_BOOTSTRAP], { type: 'text/javascript' })
+ * new Blob([WORKER_BOOTSTRAP], { type: 'text/javascript' })
  * ```
  */
-export const GRAPHICS_WORKER_BOOTSTRAP: string =
-	"self.addEventListener('message', (event) => { const { address, setup } = event.data; import(address).then((module) => { const create = typeof module.createGraphicsWorker === 'function' ? module.createGraphicsWorker : undefined; if (create === undefined) throw new TypeError('it exports no createGraphicsWorker function'); const worker = create(self); worker.initialize(setup) }).catch((error) => self.postMessage({ error: 'The graphics worker cannot load ' + address + ': ' + (error instanceof Error ? error.message : String(error)) })) }, { once: true })"
+export const WORKER_BOOTSTRAP: string =
+	"self.addEventListener('message', async (event) => { const { address, core, setup } = event.data; try { const entry = await import(address); const host = typeof entry.createWebThreadHost === 'function' ? entry.createWebThreadHost : undefined; const base = typeof entry.createForwardWorker !== 'function' && typeof core === 'string' ? await import(core) : undefined; const create = typeof entry.createForwardWorker === 'function' ? entry.createForwardWorker : base !== undefined && typeof base.createForwardWorker === 'function' ? base.createForwardWorker : undefined; if (typeof create !== 'function') throw new TypeError('it exports no createForwardWorker function'); create({ port: self, ...(host === undefined ? {} : { host }) }); self.dispatchEvent(new MessageEvent('message', { data: setup })) } catch (error) { self.postMessage({ error: { code: 'THREAD', message: 'The forward worker cannot load ' + address + ': ' + (error instanceof Error ? error.message : String(error)) } }) } }, { once: true })"

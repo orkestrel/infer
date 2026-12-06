@@ -1,11 +1,18 @@
 import type {
 	AdapterInterface,
+	Architecture,
 	BackboneInterface,
 	BackwardInterface,
+	BatchPage,
+	BatchSpan,
+	DeltaState,
 	ExecutorInterface,
 	ForwardFunction,
 	ForwardInterface,
 	ForwardOptions,
+	ForwardPort,
+	ForwardSetup,
+	RotaryPosition,
 } from '@src/core'
 import type { Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
 import type { ThreadBackwardInput, ThreadForwardInput } from '@src/server'
@@ -22,17 +29,31 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MessageChannel, Worker } from 'node:worker_threads'
 import { isProviderAbortError } from '@orkestrel/agent'
-import { isArray, isNumber, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import {
+	isArray,
+	isArrayBuffer,
+	isNumber,
+	isRecord,
+	isString,
+	parseJSON,
+} from '@orkestrel/contract'
 import { createRecorder } from '@orkestrel/test'
 import { createLoopback, executeNodeScript, readMatrix } from '@orkestrel/test/server'
 import {
 	Adapter,
+	adapterToOptions,
 	Backbone,
 	BackbonePool,
+	computeCachePageBytes,
+	computeCacheRowBytes,
+	computeDeltaStateSizes,
+	computeMixers,
 	createAdapter,
 	createBackbone,
 	createEncoder,
+	createForwardWorker,
 	createKernelBackward,
+	createKernelForward,
 	createInferProvider,
 	createQwen35Format,
 	createSerialExecutor,
@@ -40,16 +61,14 @@ import {
 	isInferError,
 	KernelForward,
 	MemorySource,
+	PortForward,
 	Qwen35Parser,
 } from '@src/core'
 import {
-	adapterToOptions,
-	createForwardWorker,
 	createNodeThreadHost,
 	createThreadBackward,
 	createThreadForward,
 	FORWARD_BOOTSTRAP,
-	ThreadForward,
 } from '@src/server'
 import {
 	buildAdapterPair,
@@ -745,7 +764,7 @@ export function buildModuleAddress(source: string): string {
 
 /** Holds the address of a forward worker module that reports ready, then exits with code 3 at its first request. */
 export const FORWARD_EXITING_ENTRY: string = buildModuleAddress(
-	"export function createForwardWorker(port) { port.on('message', (message) => { if ('context' in message) port.postMessage({ ready: true }); else process.exit(3) }) }",
+	"export function createForwardWorker({ port }) { port.addEventListener('message', (event) => { const message = event.data; if ('context' in message) port.postMessage({ ready: true }); else process.exit(3) }); port.start() }",
 )
 
 /**
@@ -753,7 +772,7 @@ export const FORWARD_EXITING_ENTRY: string = buildModuleAddress(
  * worker's port open, so the worker neither answers nor exits.
  */
 export const FORWARD_SILENT_ENTRY: string = buildModuleAddress(
-	"export function createForwardWorker(port) { port.on('message', () => undefined) }",
+	"export function createForwardWorker({ port }) { port.addEventListener('message', () => undefined); port.start() }",
 )
 
 /** Holds the address of a module that exports no `createForwardWorker`. */
@@ -764,7 +783,7 @@ export const FORWARD_EMPTY_ENTRY: string = buildModuleAddress('export const forw
  * a reply outside the protocol.
  */
 export const FORWARD_LOOSE_ENTRY: string = buildModuleAddress(
-	"export function createForwardWorker(port) { port.on('message', (message) => port.postMessage('context' in message ? { ready: true } : { id: message.id, outcome: 'answer' })) }",
+	"export function createForwardWorker({ port }) { port.addEventListener('message', (event) => { const message = event.data; port.postMessage('context' in message ? { ready: true } : { id: message.id, outcome: 'answer' }) }); port.start() }",
 )
 
 /** Holds one base a thread forward's proofs run on: its name, its bytes, its limit, and its block count. */
@@ -886,56 +905,240 @@ export function loadThreadBackbone(
 	})
 }
 
-/** Holds a started `ThreadForward` and a recorder of every message posted to its real worker. */
+/**
+ * Adapts a Node message port to the `ForwardPort` a port forward and a forward worker talk over: it
+ * lists a transfer's `ArrayBuffer` members alone and delivers each incoming value as a
+ * `MessageEvent`.
+ *
+ * @param port - The Node message port
+ * @returns The adapted port
+ */
+export function adaptForwardPort(port: MessagePort): ForwardPort {
+	return {
+		postMessage: (message, transfer) => {
+			port.postMessage(message, transfer?.filter(isArrayBuffer) ?? [])
+		},
+		addEventListener: (_type, listener) => {
+			port.on('message', (data: unknown) => listener(new MessageEvent('message', { data })))
+		},
+		start: () => port.start(),
+		close: () => port.close(),
+	}
+}
+
+/** Holds a started `PortForward` and a recorder of every message posted to its real worker. */
 export interface RecordedThreadForward {
-	/** Holds the thread forward over the started worker. */
-	readonly forward: ThreadForward
+	/** Holds the port forward over the started worker. */
+	readonly forward: PortForward
 	/** Records each message posted to the worker, in call order. */
 	readonly posted: RecorderInterface<readonly [message: unknown]>
 }
 
 /**
- * Starts a real `ThreadForward` over a real `ForwardWorker` while recording every message posted
- * to the worker instance, so proofs can assert zero-byte rescale transfers directly.
+ * Starts a real `PortForward` over a real forward worker while recording every message the forward
+ * posts to the worker's port, so proofs can assert zero-byte rescale transfers directly.
  *
  * @param options - The forward's context, weights, and optional initial adapter
- * @returns The started thread forward and its posted-message recorder
+ * @returns The started port forward and its posted-message recorder
  */
 export async function createRecordedThreadForward(
 	options: ForwardOptions,
 ): Promise<RecordedThreadForward> {
 	const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+	const channel = new MessageChannel()
 	const worker = new Worker(FORWARD_BOOTSTRAP, {
 		eval: true,
-		workerData: { address: FORWARD_ENTRY },
+		workerData: { address: FORWARD_ENTRY, port: channel.port2 },
+		transferList: [channel.port2],
 	})
 	const posted = createRecorder<readonly [message: unknown]>()
-	const send = worker.postMessage.bind(worker)
-	Object.defineProperty(worker, 'postMessage', {
-		configurable: true,
-		value: (message: unknown) => {
-			posted.handler(message)
-			send(message)
-		},
-	})
-	worker.postMessage({
+	const setup: ForwardSetup = {
 		context: options.context,
 		weights: options.weights,
+		runtime: 'kernel',
 		host: { size: 1 },
 		stop,
 		...(options.adapter === undefined ? {} : { adapter: adapterToOptions(options.adapter) }),
-	})
-	const [reply]: readonly unknown[] = await once(worker, 'message')
+	}
+	posted.handler(setup)
+	channel.port1.postMessage(setup)
+	const [reply]: readonly unknown[] = await once(channel.port1, 'message')
 	if (!isRecord(reply) || reply['ready'] !== true) {
+		channel.port1.close()
 		await worker.terminate()
 		throw new Error(`The recorded forward worker failed to start: ${JSON.stringify(reply)}`)
 	}
+	const failure = new AbortController()
+	const closing = [false]
+	worker.once('error', (error: Error) => {
+		if (!closing[0]) failure.abort(error)
+	})
+	worker.once('exit', (code: number) => {
+		if (!closing[0])
+			failure.abort(new Error(`The recorded forward worker exited with code ${code}.`))
+	})
+	const port = adaptForwardPort(channel.port1)
 	return {
-		forward: new ThreadForward(worker, {
+		forward: new PortForward({
+			port: {
+				...port,
+				postMessage: (message, transfer) => {
+					posted.handler(message)
+					port.postMessage(message, transfer)
+				},
+			},
+			context: options.context,
 			stop,
+			signal: failure.signal,
+			terminate: async () => {
+				closing[0] = true
+				channel.port1.close()
+				await worker.terminate()
+			},
 			...(options.adapter === undefined ? {} : { adapter: options.adapter.digest }),
 		}),
 		posted,
+	}
+}
+
+/** Holds a thread forward beside a serial CPU kernel forward over the same base bytes. */
+export interface ForwardPair {
+	/** Holds the thread forward under test, over the context `options` holds. */
+	readonly thread: PortForward
+	/** Holds the serial CPU kernel forward whose answers the thread forward must match bit for bit. */
+	readonly kernel: KernelForward
+	/** Holds the context and weights the thread forward runs over. */
+	readonly options: ForwardOptions
+	/** Destroys both forwards, the backbone that holds the thread forward's memory, and the kernel's executor. */
+	readonly destroy: () => Promise<void>
+}
+
+/**
+ * Starts a thread forward over a base beside a serial CPU kernel forward over the same bytes, so a
+ * proof can send both the same command and compare their answers bit for bit.
+ *
+ * @remarks
+ * The thread forward runs over the memory of a strict backbone that is never asked to forward: a
+ * thread executor's shared memory where `shared` is true, and a serial executor's unshared memory
+ * where it is false.
+ *
+ * @param base - The base file's bytes
+ * @param limit - The state limit
+ * @param shared - Whether the thread forward's context memory is shared. Default: `true`
+ * @returns The pair and its teardown
+ */
+export async function loadForwardPair(
+	base: Uint8Array<ArrayBuffer>,
+	limit: number,
+	shared = true,
+): Promise<ForwardPair> {
+	const executor = shared
+		? createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		: createSerialExecutor()
+	const source = await loadRecordedBackbone(base, {
+		limit,
+		executor,
+		forward: async (settled) => createKernelForward({ ...settled, executor }),
+	})
+	const serial = createSerialExecutor()
+	const created = Promise.withResolvers<KernelForward>()
+	const reference = await loadRecordedBackbone(base, {
+		limit,
+		executor: serial,
+		forward: async (settled) => {
+			const forward = new KernelForward({ ...settled, executor: serial })
+			created.resolve(forward)
+			return forward
+		},
+	})
+	const kernel = await created.promise
+	const thread = await createThreadForward({
+		...source.options,
+		address: FORWARD_ENTRY,
+		host: { size: 1 },
+	})
+	return {
+		thread,
+		kernel,
+		options: source.options,
+		destroy: async () => {
+			await thread.destroy()
+			await kernel.destroy()
+			await reference.backbone.destroy()
+			await source.backbone.destroy()
+		},
+	}
+}
+
+/** Holds one sequence's place in a batch: its KV page and, on a base with delta blocks, its delta state. */
+export interface BatchSlot {
+	/** Holds the page of 16 rows the sequence's attention cache rows sit in. */
+	readonly page: BatchPage
+	/** Holds the sequence's own delta state, absent on a base of attention blocks alone. */
+	readonly delta?: DeltaState
+}
+
+/** Configures one batch span: the rows it runs, the rows its slot already holds, and its readout. */
+export interface BatchSpanInput {
+	/** Holds the token ids the span runs. */
+	readonly entries: readonly number[]
+	/** Holds the rows the slot's page already holds. */
+	readonly past: number
+	/** Holds the device top-k candidate count the span reads out, absent for full logits. */
+	readonly selection?: number
+}
+
+/**
+ * Builds a zeroed batch slot for a decoder shape: a fresh F32 page of 16 rows, and a fresh delta
+ * state where the shape has delta blocks.
+ *
+ * @param architecture - The decoder's shape
+ * @param id - The page's identifier
+ * @returns The slot
+ */
+export function buildBatchSlot(architecture: Architecture, id: number): BatchSlot {
+	const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
+	const deltas = computeMixers(architecture).filter((mixer) => mixer === 'delta').length
+	const page: BatchPage = {
+		id,
+		format: 'F32',
+		block: 16,
+		buffer: new ArrayBuffer(computeCachePageBytes(architecture, 16, 'F32')),
+		stride: computeCacheRowBytes(architecture.groups * architecture.head, 'F32'),
+	}
+	return deltas === 0
+		? { page }
+		: {
+				page,
+				delta: {
+					past: 0,
+					windows: Array.from({ length: deltas }, () => new Float32Array(windowSize)),
+					matrices: Array.from({ length: deltas }, () => new Float32Array(matrixSize)),
+				},
+			}
+}
+
+/**
+ * Builds a batch span that reads out its last row, over a slot's page and delta state.
+ *
+ * @param slot - The sequence's slot
+ * @param input - The rows the span runs, the rows the slot already holds, and the readout's top-k
+ * @returns The span
+ */
+export function buildBatchSpan(slot: BatchSlot, input: BatchSpanInput): BatchSpan {
+	const { entries, past, selection } = input
+	return {
+		entries,
+		past,
+		positions: entries.map((_, index): RotaryPosition => [
+			past + index,
+			past + index,
+			past + index,
+		]),
+		pages: [slot.page],
+		readout: true,
+		...(slot.delta === undefined ? {} : { delta: slot.delta }),
+		...(selection === undefined ? {} : { selection }),
 	}
 }
 
@@ -952,8 +1155,8 @@ export interface ForwardChannel {
 }
 
 /**
- * Opens a message channel on the calling thread and serves a `ForwardWorker` on one end of it,
- * recording every message the worker posts on the other.
+ * Opens a message channel on the calling thread and serves a forward worker on one end of it, over
+ * the Node thread host, recording every message the worker posts on the other.
  *
  * @returns The test's end, the worker's replies, a fresh stop slot, and the channel's close
  */
@@ -961,7 +1164,7 @@ export function openForwardChannel(): ForwardChannel {
 	const channel = new MessageChannel()
 	const replies = createRecorder<[message: unknown]>()
 	channel.port2.on('message', replies.handler)
-	createForwardWorker(channel.port1)
+	createForwardWorker({ port: adaptForwardPort(channel.port1), host: createNodeThreadHost })
 	return {
 		port: channel.port2,
 		replies,

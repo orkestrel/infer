@@ -1,5 +1,6 @@
 import type {
 	AdapterInterface,
+	AdapterTarget,
 	DeltaBlock,
 	DeltaCache,
 	DeltaLayout,
@@ -55,7 +56,10 @@ import {
  * fused projection rows, before the convolution reads them, into the block's rows of the
  * `RoundLayout` region, and `replay` writes the first of them back and reruns the convolution, the
  * per-token steps, and the delta rule over them alone. Construction refuses an architecture with no
- * delta blocks with the `ARGUMENT` code.
+ * delta blocks with the `ARGUMENT` code. The mixer opens no command recording: it calls the
+ * executor's `execute` before each step the calling thread runs over the kernel memory, so a
+ * recording the forward opened runs first, and it copies every token's gate row in one `copy` where
+ * the executor holds one.
  *
  * @example
  * ```ts
@@ -139,6 +143,7 @@ export class DeltaMixer implements MixerInterface {
 		if (keep) this.#check(count)
 		const normPatch = patch?.entry('attn_norm', layer)
 		if (normPatch !== undefined) {
+			this.#executor.execute?.()
 			this.#normalizeOverride(
 				normPatch.values,
 				activations + this.#layout.residual,
@@ -157,6 +162,7 @@ export class DeltaMixer implements MixerInterface {
 				epsilon,
 			})
 		} else {
+			this.#executor.execute?.()
 			writeNormedRows(
 				view,
 				block.delta / 4,
@@ -187,6 +193,14 @@ export class DeltaMixer implements MixerInterface {
 			)) {
 				this.#executor.multiply(command)
 			}
+		}
+		if (
+			qkvPatch !== undefined ||
+			gatePatch !== undefined ||
+			betaPatch !== undefined ||
+			alphaPatch !== undefined
+		) {
+			this.#executor.execute?.()
 		}
 		if (qkvPatch !== undefined) {
 			applySectionMatrix(
@@ -244,6 +258,9 @@ export class DeltaMixer implements MixerInterface {
 				strict,
 			)
 		}
+		if (this.#adapts(adapter, layer, ['attn_qkv', 'attn_gate', 'ssm_beta', 'ssm_alpha'])) {
+			this.#executor.execute?.()
+		}
 		applyLayerAdapters(
 			view,
 			adapter,
@@ -263,12 +280,16 @@ export class DeltaMixer implements MixerInterface {
 			strict,
 		)
 		if (keep) {
+			this.#executor.execute?.()
 			const rows = activations + projected
 			view.copyWithin(this.#kept(layer), rows, rows + count * stride)
 		}
 		this.#advance(layer, block, cache, count, patch)
 		const { gated } = this.#layout
 		const ssmNormPatch = patch?.entry('ssm_norm', layer)
+		if (ssmNormPatch !== undefined || this.#executor.normalize === undefined) {
+			this.#executor.execute?.()
+		}
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + gated + 2 * token * inner
 			if (ssmNormPatch !== undefined) {
@@ -292,12 +313,27 @@ export class DeltaMixer implements MixerInterface {
 			} else {
 				writeNormedRows(view, block.norm / 4, row + inner, row + inner, values, head, epsilon)
 			}
-			const gate = activations + projected + token * stride + channels
-			view.copyWithin(row, gate, gate + inner)
+		}
+		if (this.#executor.copy === undefined) {
+			this.#executor.execute?.()
+			for (let token = 0; token < count; token += 1) {
+				const gate = activations + projected + token * stride + channels
+				view.copyWithin(activations + gated + 2 * token * inner, gate, gate + inner)
+			}
+		} else if (count > 0) {
+			this.#executor.copy({
+				source: activations + projected + channels,
+				target: activations + gated,
+				width: inner,
+				count,
+				stride,
+				pitch: 2 * inner,
+			})
 		}
 		this.#executor.gate({ input: gated, output: product, width: inner, count })
 		const outPatch = patch?.entry('ssm_out', layer)
 		if (outPatch !== undefined) {
+			this.#executor.execute?.()
 			applySectionMatrix(
 				view,
 				outPatch.values,
@@ -322,6 +358,7 @@ export class DeltaMixer implements MixerInterface {
 				this.#executor.multiply(command)
 			}
 		}
+		if (this.#adapts(adapter, layer, ['ssm_out'])) this.#executor.execute?.()
 		applyLayerAdapters(
 			view,
 			adapter,
@@ -340,6 +377,7 @@ export class DeltaMixer implements MixerInterface {
 	clear(layer: number): void {
 		const [, cache] = this.#read(layer)
 		const { values, head } = this.#delta
+		this.#executor.execute?.()
 		this.#view.fill(0, cache.window, cache.matrix + values * head * head)
 	}
 
@@ -367,6 +405,7 @@ export class DeltaMixer implements MixerInterface {
 		if (count === 0) return
 		const rows = this.#layout.activations + this.#layout.projected
 		const kept = this.#kept(layer)
+		this.#executor.execute?.()
 		this.#view.copyWithin(rows, kept, kept + count * computeDeltaProjection(this.#delta))
 		this.#advance(layer, block, cache, count, this.#patch)
 	}
@@ -390,6 +429,7 @@ export class DeltaMixer implements MixerInterface {
 		const view = this.#view
 		const convPatch = patch?.entry('ssm_conv1d', layer)
 		if (convPatch !== undefined) {
+			this.#executor.execute?.()
 			this.#convolveOverride(convPatch.values, cache.window, start, count, channels, stride, strict)
 		} else {
 			this.#executor.convolve({ layer, weight: block.taps, count })
@@ -404,6 +444,7 @@ export class DeltaMixer implements MixerInterface {
 				count,
 			})
 		} else {
+			this.#executor.execute?.()
 			for (let token = 0; token < count; token += 1) {
 				writeUnitRows(view, start + token * stride, 2 * keys, head, epsilon)
 			}
@@ -411,6 +452,7 @@ export class DeltaMixer implements MixerInterface {
 		const biasPatch = patch?.entry('ssm_dt', layer)
 		const factorPatch = patch?.entry('ssm_a', layer)
 		if (!strict && count > 1 && !(this.#executor.shared && this.#context.module !== undefined)) {
+			this.#executor.execute?.()
 			const biases = block.bias / 4
 			const factors = block.decay / 4
 			const logDecay = new Float32Array(count * values)
@@ -485,6 +527,7 @@ export class DeltaMixer implements MixerInterface {
 				count,
 			})
 		} else {
+			this.#executor.execute?.()
 			const biases = block.bias / 4
 			const factors = block.decay / 4
 			for (let token = 0; token < count; token += 1) {
@@ -504,6 +547,20 @@ export class DeltaMixer implements MixerInterface {
 			}
 		}
 		this.#executor.recur({ layer, count })
+	}
+
+	// Reports whether an active adapter holds a pair for the block at one of the targets, so its slices
+	// run on the calling thread.
+	#adapts(
+		adapter: AdapterInterface | undefined,
+		layer: number,
+		targets: readonly AdapterTarget[],
+	): boolean {
+		return (
+			adapter !== undefined &&
+			adapter.scale !== 0 &&
+			adapter.pairs.some((pair) => pair.layer === layer && targets.includes(pair.target))
+		)
 	}
 
 	// RMS-normalizes `rows` contiguous slices of `width` elements using an out-of-band `Float32Array` gain override.

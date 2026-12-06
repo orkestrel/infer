@@ -9,10 +9,13 @@ import type {
 	BatchSpan,
 	CacheFormat,
 	DeltaState,
+	ForwardSetup,
 	ImageEmbedding,
 	RotaryPosition,
 } from '@src/core'
-import { createRecorder, requireValue } from '@orkestrel/test'
+import { isRecord } from '@orkestrel/contract'
+import { createRecorder, requireValue, waitForEvent } from '@orkestrel/test'
+import { createWorkerForward } from '@src/browser'
 import {
 	ADAPTER_TARGET_SPECS,
 	Adapter,
@@ -25,20 +28,26 @@ import {
 	checkSignal,
 	computeDeltaStateSizes,
 	computeElements,
+	computeMemoryLayout,
 	computeMixers,
 	computeTopK,
+	createForwardWorker,
 	createGraphicsForward,
 	createPassBuffer,
 	createSampler,
+	digestBytes,
 	FORWARD_CHUNK,
 	FORWARD_FRAGMENTS,
+	FORWARD_IMAGE_LIMIT,
 	FORWARD_PROGRAMS,
 	GraphicsForward,
 	isInferError,
 	joinBytes,
 	KernelForward,
 	planPasses,
+	PortForward,
 	readDeviceLimits,
+	ROUND_ROWS,
 	Sampler,
 	Section,
 	STACKED_TARGETS,
@@ -49,6 +58,7 @@ import {
 	buildHybridMetadata,
 	buildHybridTensors,
 	buildMoEBase,
+	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
 	checkPassOutput,
@@ -1774,6 +1784,91 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		},
 	)
 
+	// A fast forward over 32 rows and over 20 rows routes its Q4_K gate and up pair and its Q6_K down
+	// stack through `expertBucket` and the `tile32` entries, the 20 rows leaving a tile of 8 items
+	// short of 32, and a one-row step after them runs the same stacks on the `fast` entries; each is
+	// held to the strict forward on the same weights.
+	it('predicts and prefills the Q4_K and Q6_K granitemoe base on the fast tile32 expert entries within 1e-3 of the strict forward', async () => {
+		const bytes = buildMoEBase({ architecture: QUANT_MOE_ARCHITECTURE, format: 'Q4_K', seed: 11 })
+		const strictOptions = await createBackboneOptions(bytes, 64)
+		const fastOptions = await createBackboneOptions(bytes, 64)
+		const prefillStrictOptions = await createBackboneOptions(bytes, 64)
+		const prefillFastOptions = await createBackboneOptions(bytes, 64)
+		await strictOptions.executor.destroy()
+		await fastOptions.executor.destroy()
+		await prefillStrictOptions.executor.destroy()
+		await prefillFastOptions.executor.destroy()
+		const { device } = await openPassDevice()
+		const strictForward = new GraphicsForward(device, { ...strictOptions, device })
+		const fastForward = new GraphicsForward(device, {
+			...fastOptions,
+			context: { ...fastOptions.context, strict: false },
+			device,
+		})
+		const prefillStrict = new GraphicsForward(device, { ...prefillStrictOptions, device })
+		const prefillFast = new GraphicsForward(device, {
+			...prefillFastOptions,
+			context: { ...prefillFastOptions.context, strict: false },
+			device,
+		})
+		onTestFinished(async () => {
+			await prefillFast.destroy()
+			await prefillStrict.destroy()
+			await fastForward.destroy()
+			await strictForward.destroy()
+		})
+		await fastForward.warmup()
+		await prefillFast.warmup()
+		const wide = Array.from({ length: 32 }, (_, index) => (index * 5 + 1) % 32)
+		const strictWide = await strictForward.predict({
+			sequence: wide,
+			past: 0,
+			check: () => undefined,
+		})
+		const fastWide = await fastForward.predict({ sequence: wide, past: 0, check: () => undefined })
+		const wideScale = Math.max(1, ...Array.from(strictWide, Math.abs))
+		expect(fastWide.every(Number.isFinite)).toBe(true)
+		expect(compareVectors(strictWide, fastWide).maxDiff).toBeLessThan(1e-3 * wideScale)
+		expect(compareVectors(strictWide, fastWide).cosine).toBeGreaterThan(0.99999)
+		const stepped = [...wide, 4]
+		const strictStep = await strictForward.predict({
+			sequence: stepped,
+			past: wide.length,
+			check: () => undefined,
+		})
+		const fastStep = await fastForward.predict({
+			sequence: stepped,
+			past: wide.length,
+			check: () => undefined,
+		})
+		const stepScale = Math.max(1, ...Array.from(strictStep, Math.abs))
+		expect(fastStep.every(Number.isFinite)).toBe(true)
+		expect(compareVectors(strictStep, fastStep).maxDiff).toBeLessThan(1e-3 * stepScale)
+		expect(compareVectors(strictStep, fastStep).cosine).toBeGreaterThan(0.99999)
+		const partial = wide.slice(0, 20)
+		const strictRun = await prefillStrict.prefill({
+			sequence: partial,
+			past: 0,
+			check: () => undefined,
+		})
+		const fastRun = await prefillFast.prefill({
+			sequence: partial,
+			past: 0,
+			check: () => undefined,
+		})
+		const runScale = Math.max(1, ...Array.from(strictRun.logits, Math.abs))
+		const stateScale = Math.max(1, ...strictRun.states.flatMap((row) => Array.from(row, Math.abs)))
+		expect(fastRun.logits.every(Number.isFinite)).toBe(true)
+		expect(fastRun.states.length).toBe(partial.length)
+		expect(compareVectors(strictRun.logits, fastRun.logits).maxDiff).toBeLessThan(1e-3 * runScale)
+		expect(
+			strictRun.states.every(
+				(row, index) =>
+					compareVectors(row, requireValue(fastRun.states[index])).maxDiff < 1e-3 * stateScale,
+			),
+		).toBe(true)
+	})
+
 	it('replays each layer predicted and routed experts to its pager in the order the CPU forward stages and verifies them', async () => {
 		const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
 		const cpuOptions = await createBackboneOptions(bytes, 16)
@@ -2305,6 +2400,96 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		expect(compareVectors(cpuAfter, gpuAfter).maxDiff).toBeLessThan(1e-4)
 	})
 
+	// The round buffer starts at the 5 rows of the first round and grows to the 9 rows of the second on
+	// the same forward, so the stride of every delta block's rows moves with its capacity; each round
+	// matches a strict prefill of the same rows bit for bit and the strict CPU forward within 1e-4.
+	it('grows the verify round capacity from 5 to 9 rows on hybrid DeltaNet and restores each kept prefix matching the strict forwards', async () => {
+		const cpuOpts = await createBackboneOptions(WIDE_HYBRID_BASE, TINY_HYBRID_LIMIT)
+		const gpuOpts = await createBackboneOptions(WIDE_HYBRID_BASE, TINY_HYBRID_LIMIT)
+		const refOpts = await createBackboneOptions(WIDE_HYBRID_BASE, TINY_HYBRID_LIMIT)
+		const cpuForward = new KernelForward(cpuOpts)
+		const { device } = await openPassDevice()
+		const gpuForward = new GraphicsForward(device, { ...gpuOpts, device })
+		const refForward = new GraphicsForward(device, { ...refOpts, device })
+		onTestFinished(async () => {
+			await cpuForward.destroy()
+			await gpuForward.destroy()
+			await refForward.destroy()
+		})
+		const greedy = new Sampler({ temperature: 0 })
+		const prefix = [1, 2, 3]
+		await expect(
+			gpuForward.verify({
+				sequence: [...prefix, 4, 5],
+				past: prefix.length,
+				count: 0,
+				check: () => undefined,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			gpuForward.verify({
+				sequence: [...prefix, 4, 5],
+				past: prefix.length,
+				count: ROUND_ROWS + 1,
+				check: () => undefined,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		for (const [count, kept] of [
+			[5, 3],
+			[9, 6],
+		] as const) {
+			const roundSeq = [...prefix, ...Array.from({ length: count }, (_, index) => 4 + index)]
+			await cpuForward.predict({ sequence: prefix, past: 0, check: () => undefined })
+			await gpuForward.predict({ sequence: prefix, past: 0, check: () => undefined })
+			await refForward.predict({ sequence: prefix, past: 0, check: () => undefined })
+			const cpuRound = await cpuForward.verify({
+				sequence: roundSeq,
+				past: prefix.length,
+				count,
+				check: () => undefined,
+			})
+			const gpuRound = await gpuForward.verify({
+				sequence: roundSeq,
+				past: prefix.length,
+				count,
+				check: () => undefined,
+			})
+			const refRun = await refForward.prefill({
+				sequence: roundSeq,
+				past: prefix.length,
+				check: () => undefined,
+			})
+			expect(gpuRound.states.length).toBe(count)
+			expect(
+				gpuRound.states.every((row, index) => matchesBits(row, requireValue(refRun.states[index]))),
+			).toBe(true)
+			expect(matchesBits(requireValue(gpuRound.logits.at(-1)), refRun.logits)).toBe(true)
+			expect(
+				gpuRound.logits.every(
+					(row, index) => compareVectors(requireValue(cpuRound.logits[index]), row).maxDiff < 1e-4,
+				),
+			).toBe(true)
+			expect(gpuRound.logits.map((row) => greedy.sample(row))).toStrictEqual(
+				cpuRound.logits.map((row) => greedy.sample(row)),
+			)
+			await cpuForward.restore({ state: requireValue(cpuRound.state), count: kept })
+			await gpuForward.restore({ state: requireValue(gpuRound.state), count: kept })
+			const divergeSeq = [...roundSeq.slice(0, prefix.length + kept), 100]
+			const cpuAfter = await cpuForward.predict({
+				sequence: divergeSeq,
+				past: prefix.length + kept,
+				check: () => undefined,
+			})
+			const gpuAfter = await gpuForward.predict({
+				sequence: divergeSeq,
+				past: prefix.length + kept,
+				check: () => undefined,
+			})
+			expect(compareVectors(cpuAfter, gpuAfter).maxDiff).toBeLessThan(1e-4)
+			expect(greedy.sample(gpuAfter)).toBe(greedy.sample(cpuAfter))
+		}
+	})
+
 	it('falls back cleanly to host computeTopK on verify({ selection }) when verify scratch room is smaller than 4 * selection', async () => {
 		const cpuOpts = await createBackboneOptions(buildTinyBase(), 3)
 		const gpuOpts = await createBackboneOptions(buildTinyBase(), 3)
@@ -2772,5 +2957,1146 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				expect(compareVectors(alone, logits).maxDiff).toBeLessThan(1e-4)
 			}
 		}
+	})
+})
+
+// Each case drives `ForwardWorker` directly over real `MessageChannel` ports: the worker answers on
+// `port1`, and the test posts the setup and each request from `port2` and reads each reply, skipping
+// the `pass` and `block` notices a cooperative check posts.
+describe('ForwardWorker', { timeout: 180_000 }, () => {
+	it('preserves the granitemoe family on adapt and section, and refuses an unknown family with ARGUMENT', async () => {
+		const options = await createBackboneOptions(buildMoEBase(), 16)
+		await options.executor.destroy()
+		const { context, weights } = options
+		const { architecture } = context
+		const offset = computeMemoryLayout(architecture, context.limit).weights
+		const setup: ForwardSetup = {
+			context: { architecture, limit: context.limit, strict: context.strict },
+			weights,
+			offset,
+			bytes: new Uint8Array(context.memory.buffer.slice(offset, weights.length)),
+			runtime: 'graphics',
+		}
+		const channel = new MessageChannel()
+		channel.port1.start()
+		channel.port2.start()
+		onTestFinished(() => {
+			channel.port1.close()
+			channel.port2.close()
+		})
+		const ready = waitForEvent<[MessageEvent]>(
+			(listener) => {
+				const stop = new AbortController()
+				channel.port2.addEventListener(
+					'message',
+					(event: MessageEvent) => {
+						if (
+							isRecord(event.data) &&
+							event.data['outcome'] !== 'pass' &&
+							event.data['outcome'] !== 'block'
+						) {
+							listener(event)
+						}
+					},
+					{ signal: stop.signal },
+				)
+				return () => stop.abort()
+			},
+			'the worker reports its startup',
+			{ budget: 60_000 },
+		)
+		createForwardWorker({
+			port: {
+				postMessage: (message, list) => channel.port1.postMessage(message, list ?? []),
+				addEventListener: (type, listener) => channel.port1.addEventListener(type, listener),
+				removeEventListener: (type, listener) => channel.port1.removeEventListener(type, listener),
+				start: () => channel.port1.start(),
+				close: () => channel.port1.close(),
+			},
+		})
+		channel.port2.postMessage(setup)
+		const [started] = await ready
+		expect(started.data).toStrictEqual({ ready: true })
+		const digest = await digestBytes(Uint8Array.of(1, 2, 3))
+		const pair = buildAdapterPair(architecture, 0, 'attn_q')
+		const entry = buildSectionEntry(architecture, 'output_norm')
+		const requests = [
+			{
+				id: 1,
+				command: 'adapt',
+				input: { adapter: { digest, family: 'granitemoe', alpha: 4, pairs: [pair] } },
+			},
+			{
+				id: 2,
+				command: 'adapt',
+				input: { adapter: { digest, family: 'mystery', alpha: 4, pairs: [pair] } },
+			},
+			{
+				id: 3,
+				command: 'section',
+				input: { patch: { digest, family: 'granitemoe', entries: [entry] } },
+			},
+			{
+				id: 4,
+				command: 'section',
+				input: { patch: { digest, family: 'mystery', entries: [entry] } },
+			},
+			{ id: 5, command: 'destroy' },
+		]
+		const replies: unknown[] = []
+		for (const request of requests) {
+			const reply = waitForEvent<[MessageEvent]>(
+				(listener) => {
+					const stop = new AbortController()
+					channel.port2.addEventListener(
+						'message',
+						(event: MessageEvent) => {
+							if (
+								isRecord(event.data) &&
+								event.data['outcome'] !== 'pass' &&
+								event.data['outcome'] !== 'block'
+							) {
+								listener(event)
+							}
+						},
+						{ signal: stop.signal },
+					)
+					return () => stop.abort()
+				},
+				'the worker replies',
+				{ budget: 60_000 },
+			)
+			channel.port2.postMessage(request)
+			const [event] = await reply
+			replies.push(event.data)
+		}
+		expect(replies).toMatchObject([
+			{ id: 1, outcome: 'value' },
+			{ id: 2, outcome: 'fault', error: { code: 'ARGUMENT', context: { family: 'mystery' } } },
+			{ id: 3, outcome: 'value' },
+			{ id: 4, outcome: 'fault', error: { code: 'ARGUMENT', context: { family: 'mystery' } } },
+			{ id: 5, outcome: 'value' },
+		])
+	})
+
+	it.for([
+		['the page-eviction pass', [256, 256, 256, 254], 0, 0, 1],
+		['the delta cap', [], 35, 28, 0],
+	] as const)(
+		'evicts the inactive delta slot in %s and keeps the active one, to the bits of a worker that never evicts',
+		async ([, pageBatches, deltaFirst, deltaSecond, extra]) => {
+			const options = await createBackboneOptions(
+				buildTinyHybridBase(13, 264, [], 'F32'),
+				TINY_HYBRID_LIMIT,
+			)
+			await options.executor.destroy()
+			const { context, weights } = options
+			const { architecture } = context
+			const offset = computeMemoryLayout(architecture, context.limit).weights
+			const setup: ForwardSetup = {
+				context: { architecture, limit: context.limit, strict: context.strict },
+				weights,
+				offset,
+				bytes: new Uint8Array(context.memory.buffer.slice(offset, weights.length)),
+				runtime: 'graphics',
+			}
+			const evicting = new MessageChannel()
+			const control = new MessageChannel()
+			for (const channel of [evicting, control]) {
+				channel.port1.start()
+				channel.port2.start()
+				onTestFinished(() => {
+					channel.port1.close()
+					channel.port2.close()
+				})
+				const ready = waitForEvent<[MessageEvent]>(
+					(listener) => {
+						const stop = new AbortController()
+						channel.port2.addEventListener(
+							'message',
+							(event: MessageEvent) => {
+								if (
+									isRecord(event.data) &&
+									event.data['outcome'] !== 'pass' &&
+									event.data['outcome'] !== 'block'
+								) {
+									listener(event)
+								}
+							},
+							{ signal: stop.signal },
+						)
+						return () => stop.abort()
+					},
+					'the worker reports its startup',
+					{ budget: 60_000 },
+				)
+				createForwardWorker({
+					port: {
+						postMessage: (message, list) => channel.port1.postMessage(message, list ?? []),
+						addEventListener: (type, listener) => channel.port1.addEventListener(type, listener),
+						removeEventListener: (type, listener) =>
+							channel.port1.removeEventListener(type, listener),
+						start: () => channel.port1.start(),
+						close: () => channel.port1.close(),
+					},
+				})
+				channel.port2.postMessage(setup)
+				const [started] = await ready
+				expect(started.data).toStrictEqual({ ready: true })
+			}
+			const block = 4
+			const format: CacheFormat = 'F32'
+			const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
+			const stride = architecture.groups * architecture.head * 4
+			const pageBytes = 2 * attention * block * stride
+			const rows = [1, 2, 3]
+			const first = { id: 1, format, block, stride, bytes: pageBytes }
+			const second = { id: 2, format, block, stride, bytes: pageBytes }
+			const opening = {
+				id: 1,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							entries: rows,
+							past: 0,
+							positions: [],
+							pages: [first],
+							delta: { id: 1 },
+							readout: false,
+						},
+						{
+							entries: rows,
+							past: 0,
+							positions: [],
+							pages: [second],
+							delta: { id: 2 },
+							readout: false,
+						},
+					],
+				},
+			}
+			// Single-span batches that register filler pages, all four reusing the one delta slot 500.
+			const fillers = Array.from(pageBatches, (count, batch) => ({
+				id: 100 + batch,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							entries: [1],
+							past: 0,
+							positions: [],
+							pages: Array.from({ length: count }, (_, page) => ({
+								id: 10_000 + batch * 1_000 + page,
+								format,
+								block,
+								stride,
+								bytes: pageBytes,
+							})),
+							delta: { id: 500 },
+							readout: false,
+						},
+					],
+				},
+			}))
+			// Single-span batches that each register one new delta slot on its own page.
+			const registers = Array.from({ length: deltaFirst + deltaSecond }, (_, index) => ({
+				id: 200 + index,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							entries: rows,
+							past: 0,
+							positions: [],
+							pages: [{ id: 200 + index, format, block, stride, bytes: pageBytes }],
+							delta: { id: 100 + index },
+							readout: false,
+						},
+					],
+				},
+			}))
+			const keep = {
+				entries: [4],
+				past: 3,
+				positions: [],
+				pages: [second],
+				delta: { id: 2 },
+				readout: false,
+			}
+			const closing = {
+				id: 2_000,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							...keep,
+							pages: [
+								second,
+								...Array.from({ length: extra }, (_, page) => ({
+									id: 5_000 + page,
+									format,
+									block,
+									stride,
+									bytes: pageBytes,
+								})),
+							],
+						},
+					],
+				},
+			}
+			const kept = { id: 2_001, command: 'batch', input: { spans: [keep] } }
+			const queryOne = {
+				id: 3_001,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							entries: [5],
+							past: 3,
+							positions: [],
+							pages: [
+								{
+									id: 3_001,
+									format,
+									block,
+									stride,
+									bytes: pageBytes,
+									buffer: new ArrayBuffer(pageBytes),
+								},
+							],
+							delta: { id: 1 },
+							readout: true,
+						},
+					],
+				},
+			}
+			const queryFresh = {
+				id: 3_002,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							entries: [5],
+							past: 3,
+							positions: [],
+							pages: [
+								{
+									id: 3_002,
+									format,
+									block,
+									stride,
+									bytes: pageBytes,
+									buffer: new ArrayBuffer(pageBytes),
+								},
+							],
+							delta: { id: 99 },
+							readout: true,
+						},
+					],
+				},
+			}
+			// The kept delta slot has run 4 rows, so its query uploads an 8-row zero page to both.
+			const queryKept = {
+				id: 3_003,
+				command: 'batch',
+				input: {
+					spans: [
+						{
+							entries: [5],
+							past: 4,
+							positions: [],
+							pages: [
+								{
+									id: 3_003,
+									format,
+									block: 8,
+									stride,
+									bytes: 2 * attention * 8 * stride,
+									buffer: new ArrayBuffer(2 * attention * 8 * stride),
+								},
+							],
+							delta: { id: 2 },
+							readout: true,
+						},
+					],
+				},
+			}
+			const destroy = { id: 9_000, command: 'destroy' }
+			const steps: ReadonlyArray<readonly [MessageChannel, unknown]> = [
+				[evicting, opening],
+				[control, opening],
+				...fillers.map((request) => [evicting, request] as const),
+				...registers.slice(0, deltaFirst).map((request) => [evicting, request] as const),
+				[evicting, closing],
+				[control, kept],
+				...registers.slice(deltaFirst).map((request) => [evicting, request] as const),
+				[evicting, queryOne],
+				[evicting, queryFresh],
+				[evicting, queryKept],
+				[control, queryOne],
+				[control, queryKept],
+				[evicting, destroy],
+				[control, destroy],
+			]
+			const replies: unknown[] = []
+			for (const [channel, request] of steps) {
+				const reply = waitForEvent<[MessageEvent]>(
+					(listener) => {
+						const stop = new AbortController()
+						channel.port2.addEventListener(
+							'message',
+							(event: MessageEvent) => {
+								if (
+									isRecord(event.data) &&
+									event.data['outcome'] !== 'pass' &&
+									event.data['outcome'] !== 'block'
+								) {
+									listener(event)
+								}
+							},
+							{ signal: stop.signal },
+						)
+						return () => stop.abort()
+					},
+					'the worker replies',
+					{ budget: 60_000 },
+				)
+				channel.port2.postMessage(request)
+				const [event] = await reply
+				replies.push(event.data)
+			}
+			const outcomes = replies.map((reply) => (isRecord(reply) ? reply['outcome'] : undefined))
+			expect(outcomes).toStrictEqual(replies.map(() => 'value'))
+			const logits = replies.map((reply) => {
+				const value = isRecord(reply) ? reply['value'] : undefined
+				const rowsOut = isRecord(value) ? value['logits'] : undefined
+				return Array.isArray(rowsOut) && rowsOut[0] instanceof Float32Array
+					? rowsOut[0]
+					: new Float32Array(0)
+			})
+			const [evictedOne, evictedFresh, evictedKept, controlOne, controlKept] = logits.slice(-7, -2)
+			expect(requireValue(evictedOne, 'the evicted delta reading').length).toBeGreaterThan(0)
+			expect(matchesBits(requireValue(evictedOne), requireValue(evictedFresh))).toBe(true)
+			expect(matchesBits(requireValue(evictedOne), requireValue(controlOne))).toBe(false)
+			expect(matchesBits(requireValue(evictedKept), requireValue(controlKept))).toBe(true)
+			// The worker names each delta slot it evicted in its replies' `evictedDeltas`, in lockstep with
+			// the eviction the bit readings above observe: the inactive slot 1 goes and the kept slot 2 stays.
+			const evicted = replies.flatMap((reply) => {
+				const value = isRecord(reply) ? reply['value'] : undefined
+				const ids = isRecord(value) ? value['evictedDeltas'] : undefined
+				return Array.isArray(ids) ? ids : []
+			})
+			expect(evicted).toContain(1)
+			expect(evicted).not.toContain(2)
+		},
+	)
+
+	it('posts a structured DEVICE fault with its limits context when setup fails on impossible limits', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(13, 264, [], 'F32'), 12)
+		await options.executor.destroy()
+		const { context, weights } = options
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const limits = { buffer: 2 * adapter.limits.maxBufferSize }
+		const offset = computeMemoryLayout(context.architecture, context.limit).weights
+		const setup: ForwardSetup = {
+			context: {
+				architecture: context.architecture,
+				limit: context.limit,
+				strict: context.strict,
+			},
+			weights,
+			offset,
+			bytes: new Uint8Array(context.memory.buffer.slice(offset, weights.length)),
+			runtime: 'graphics',
+			limits,
+		}
+		const channel = new MessageChannel()
+		channel.port1.start()
+		channel.port2.start()
+		onTestFinished(() => {
+			channel.port1.close()
+			channel.port2.close()
+		})
+		const failed = waitForEvent<[MessageEvent]>(
+			(listener) => {
+				const stop = new AbortController()
+				channel.port2.addEventListener('message', (event: MessageEvent) => listener(event), {
+					signal: stop.signal,
+				})
+				return () => stop.abort()
+			},
+			'the worker reports its startup fault',
+			{ budget: 60_000 },
+		)
+		createForwardWorker({
+			port: {
+				postMessage: (message, list) => channel.port1.postMessage(message, list ?? []),
+				addEventListener: (type, listener) => channel.port1.addEventListener(type, listener),
+				removeEventListener: (type, listener) => channel.port1.removeEventListener(type, listener),
+				start: () => channel.port1.start(),
+				close: () => channel.port1.close(),
+			},
+		})
+		channel.port2.postMessage(setup)
+		const [reply] = await failed
+		expect(reply.data).toMatchObject({
+			error: { code: 'DEVICE', message: expect.any(String), context: { limits } },
+		})
+	})
+})
+
+describe('PortForward', { timeout: 120_000 }, () => {
+	it('runs WebGPU predict, select, embed, and Backbone generation inside a Module Worker with zero main-thread navigator.gpu calls', async () => {
+		const base = buildTinyBase()
+		const mainOpts = await createBackboneOptions(base, 20)
+		await mainOpts.executor.destroy()
+		const refForward = await createGraphicsForward(mainOpts)
+		onTestFinished(() => refForward.destroy())
+
+		const workerOpts = await createBackboneOptions(base, 20)
+		// The recorder wraps the page's adapter request only after the reference forward has made its own.
+		const origRequest = navigator.gpu.requestAdapter.bind(navigator.gpu)
+		const mainGpuCalls = createRecorder<readonly [options?: GPURequestAdapterOptions]>()
+		Object.defineProperty(navigator.gpu, 'requestAdapter', {
+			configurable: true,
+			value: (req?: GPURequestAdapterOptions) => {
+				mainGpuCalls.handler(req)
+				return origRequest(req)
+			},
+		})
+		onTestFinished(() => {
+			Object.defineProperty(navigator.gpu, 'requestAdapter', {
+				configurable: true,
+				value: origRequest,
+			})
+		})
+
+		const workerForward = await createWorkerForward(workerOpts)
+		const backbone = new Backbone({ ...workerOpts, forward: workerForward })
+		onTestFinished(() => backbone.destroy())
+		expect(workerForward).toBeInstanceOf(PortForward)
+
+		const refLogits = await refForward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		const workerLogits = await workerForward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(matchesBits(refLogits, workerLogits)).toBe(true)
+
+		const refEmbed = await refForward.embed({
+			tokens: PASS_BLOCK_TOKENS,
+			depth: 2,
+			check: () => undefined,
+		})
+		const workerEmbed = await workerForward.embed({
+			tokens: PASS_BLOCK_TOKENS,
+			depth: 2,
+			check: () => undefined,
+		})
+		expect(matchesBits(refEmbed, workerEmbed)).toBe(true)
+
+		const refSelect = await refForward.select({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			limit: 4,
+			check: () => undefined,
+		})
+		const workerSelect = await workerForward.select({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			limit: 4,
+			check: () => undefined,
+		})
+		expect(Array.from(workerSelect.ids)).toStrictEqual(Array.from(refSelect.ids))
+		expect(matchesBits(refSelect.logits, workerSelect.logits)).toBe(true)
+
+		const generated: number[] = []
+		for await (const token of backbone.generate(PASS_BLOCK_TOKENS, {
+			limit: 3,
+			sampler: createSampler({ temperature: 0 }),
+		})) {
+			generated.push(token)
+		}
+		expect(generated.length).toBe(3)
+		// Zero main-thread WebGPU adapter requests during worker creation, predict, embed, select, and generate.
+		expect(mainGpuCalls.count).toBe(0)
+	})
+
+	it('proxies save/load, shift, prefill/verify/restore, score/prefixes, adapt/section, abort, and destroy across the worker boundary', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		const forward = await createWorkerForward(options)
+		onTestFinished(() => forward.destroy())
+
+		const pre = await requireValue(forward.prefill, 'worker prefill').call(forward, {
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(pre.logits.length).toBe(options.context.architecture.vocabulary)
+
+		const saved = await requireValue(forward.save, 'worker save').call(forward, {
+			rows: PASS_BLOCK_TOKENS.length,
+		})
+		await requireValue(forward.load, 'worker load').call(forward, { state: saved })
+
+		const verified = await requireValue(forward.verify, 'worker verify').call(forward, {
+			sequence: [...PASS_BLOCK_TOKENS, 1, 2],
+			past: PASS_BLOCK_TOKENS.length,
+			count: 2,
+			check: () => undefined,
+		})
+		expect(verified.logits.length).toBe(2)
+
+		await requireValue(forward.shift, 'worker shift').call(forward, {
+			keep: 1,
+			discard: 2,
+			rows: PASS_BLOCK_TOKENS.length,
+		})
+
+		const scored = await requireValue(forward.score, 'worker score').call(forward, {
+			sequence: PASS_BLOCK_TOKENS,
+			prompt: 2,
+			check: () => undefined,
+		})
+		expect(Number.isFinite(scored.loss)).toBe(true)
+
+		const prefixes = await requireValue(forward.prefixes, 'worker prefixes').call(forward, {
+			tokens: Uint32Array.from(PASS_BLOCK_TOKENS),
+			depth: 1,
+			check: () => undefined,
+		})
+		expect(prefixes.length).toBe(PASS_BLOCK_TOKENS.length * options.context.architecture.dimension)
+
+		const adapter = new Adapter({
+			digest: '7'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 701)],
+		})
+		await requireValue(forward.adapt, 'worker adapt').call(forward, { adapter })
+		await requireValue(forward.adapt, 'worker adapt clear').call(forward, {})
+
+		const patch = new Section({
+			digest: '8'.repeat(64),
+			family: 'llama',
+			entries: [
+				{
+					name: 'blk.0.attn_norm.weight',
+					layer: 0,
+					target: 'attn_norm',
+					rows: 1,
+					columns: options.context.architecture.dimension,
+					values: new Float32Array(options.context.architecture.dimension).fill(1),
+				},
+			],
+		})
+		await requireValue(forward.section, 'worker section').call(forward, { patch })
+		await requireValue(forward.section, 'worker section clear').call(forward, {})
+
+		const stop = new AbortController()
+		stop.abort()
+		await expect(
+			forward.predict({
+				sequence: PASS_BLOCK_TOKENS,
+				past: 0,
+				check: () => checkSignal(stop.signal, 'The worker forward'),
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+
+		await forward.destroy()
+		await expect(
+			forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined }),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(forward.destroy()).resolves.toBeUndefined()
+	})
+
+	it('runs hybrid qwen35 forward inside PortForward matching main-thread GraphicsForward bit-for-bit', async () => {
+		const base = buildTinyHybridBase(13, 264, [], 'F32')
+		const mainOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		await mainOpts.executor.destroy()
+		const workerOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		await workerOpts.executor.destroy()
+		const ref = await createGraphicsForward(mainOpts)
+		const worker = await createWorkerForward(workerOpts)
+		onTestFinished(async () => {
+			await ref.destroy()
+			await worker.destroy()
+		})
+		const a = await ref.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+		const b = await worker.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
+		expect(matchesBits(a, b)).toBe(true)
+	})
+
+	it.for<readonly [name: string, build: () => Uint8Array<ArrayBuffer>, limit: number]>([
+		['llama F32', () => buildTinyBase(), 24],
+		['qwen35 F32', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT],
+	])(
+		'runs BatchScheduler over PortForward (%s) with zero main-thread navigator.gpu calls, prefix hits, abort isolation, and exact greedy match vs Backbone',
+		async ([, build, limit]) => {
+			const base = build()
+			const refOpts = await createBackboneOptions(base, limit)
+			const refBackbone = new Backbone(refOpts)
+			onTestFinished(() => refBackbone.destroy())
+
+			const origRequest = navigator.gpu.requestAdapter.bind(navigator.gpu)
+			const mainGpuCalls = createRecorder<readonly [options?: GPURequestAdapterOptions]>()
+			Object.defineProperty(navigator.gpu, 'requestAdapter', {
+				configurable: true,
+				value: (req?: GPURequestAdapterOptions) => {
+					mainGpuCalls.handler(req)
+					return origRequest(req)
+				},
+			})
+			onTestFinished(() => {
+				Object.defineProperty(navigator.gpu, 'requestAdapter', {
+					configurable: true,
+					value: origRequest,
+				})
+			})
+
+			const workerOpts = await createBackboneOptions(base, limit)
+			await workerOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const scheduler = new BatchScheduler({
+				forward: workerForward,
+				tokenizer: workerOpts.tokenizer,
+				architecture: workerOpts.context.architecture,
+				digest: workerOpts.digest,
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache: 'F32',
+			})
+			onTestFinished(() => scheduler.destroy())
+
+			const prompts: ReadonlyArray<readonly number[]> = [
+				[1, 2, 3, 4, 5, 6],
+				[1, 2, 3, 4, 7],
+				[8, 9, 10, 11],
+			]
+			const decodeSteps = 3
+			const expected = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						refBackbone.generate(prompt, {
+							limit: decodeSteps,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+
+			const firstRun = await collectGeneration(
+				scheduler.generate(requireValue(prompts[0], 'first prompt'), {
+					limit: decodeSteps,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(firstRun).toStrictEqual(expected[0])
+
+			const concurrent = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: decodeSteps,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			expect(scheduler.stats().hits).toBeGreaterThanOrEqual(1)
+			expect(concurrent).toStrictEqual(expected)
+
+			const abortCtrl = new AbortController()
+			const victimPrompt = requireValue(prompts[1], 'victim prompt')
+			const siblingPrompt = requireValue(prompts[2], 'sibling prompt')
+			const victimTask = Promise.resolve().then(async () => {
+				const gen = scheduler.generate(
+					victimPrompt,
+					{ limit: decodeSteps, sampler: createSampler({ temperature: 0 }) },
+					abortCtrl.signal,
+				)
+				await gen.next()
+				abortCtrl.abort(new Error('cancel worker slot'))
+				return gen.next().catch((caught: unknown) => caught)
+			})
+			const siblingTask = collectGeneration(
+				scheduler.generate(siblingPrompt, {
+					limit: decodeSteps,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			const [aborted, sibling] = await Promise.all([victimTask, siblingTask])
+			expect(isInferError(aborted) && aborted.code === 'ABORT').toBe(true)
+			expect(sibling).toStrictEqual(expected[2])
+			expect(mainGpuCalls.count).toBe(0)
+		},
+	)
+
+	it.for<
+		readonly [name: string, build: () => Uint8Array<ArrayBuffer>, limit: number, cache: CacheFormat]
+	>([
+		['llama Q8_0', () => buildTinyBase(), 24, 'Q8_0'],
+		['qwen35 F16', () => buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, 'F16'],
+	])(
+		'supports compressed KV pages (%s) over PortForward BatchScheduler with prefix hits',
+		async ([, build, limit, cache]) => {
+			const base = build()
+			const workerOpts = await createBackboneOptions(base, limit)
+			await workerOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const scheduler = new BatchScheduler({
+				forward: workerForward,
+				tokenizer: workerOpts.tokenizer,
+				architecture: workerOpts.context.architecture,
+				digest: workerOpts.digest,
+				limit,
+				slots: 4,
+				block: 4,
+				chunk: 4,
+				cache,
+			})
+			onTestFinished(() => scheduler.destroy())
+
+			const prompts: ReadonlyArray<readonly number[]> = [
+				[1, 2, 3, 4, 5, 6],
+				[1, 2, 3, 4, 7],
+			]
+			const seed = await collectGeneration(
+				scheduler.generate(requireValue(prompts[0], 'seed prompt'), {
+					limit: 3,
+					sampler: createSampler({ temperature: 0 }),
+				}),
+			)
+			expect(seed[0].length).toBe(3)
+			const concurrent = await Promise.all(
+				prompts.map((prompt) =>
+					collectGeneration(
+						scheduler.generate(prompt, {
+							limit: 3,
+							sampler: createSampler({ temperature: 0 }),
+						}),
+					),
+				),
+			)
+			expect(scheduler.stats().hits).toBeGreaterThanOrEqual(1)
+			expect(concurrent.map(([tokens]) => tokens.length)).toStrictEqual([3, 3])
+		},
+	)
+
+	it(
+		'forwards writeback: false on hybrid PortForward.batch steps and matches KernelForward generation',
+		{ timeout: 120_000 },
+		async () => {
+			const base = buildTinyHybridBase(13, 264, [], 'F32')
+			const workerOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			await workerOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const workerScheduler = new BatchScheduler({
+				forward: workerForward,
+				tokenizer: workerOpts.tokenizer,
+				architecture: workerOpts.context.architecture,
+				digest: workerOpts.digest,
+				limit: TINY_HYBRID_LIMIT,
+				slots: 2,
+				block: 4,
+				chunk: 16,
+				prefixes: 2,
+			})
+			const refOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			const refBackbone = new Backbone(refOpts)
+			onTestFinished(async () => {
+				await workerScheduler.destroy()
+				await refBackbone.destroy()
+			})
+
+			const prompts = [
+				[1, 2, 3],
+				[4, 5, 6],
+			]
+			const samplerOpts = { limit: 4, sampler: createSampler({ temperature: 0 }) }
+			const batched = await Promise.all(
+				prompts.map((prompt) => collectGeneration(workerScheduler.generate(prompt, samplerOpts))),
+			)
+			const reference = await Promise.all(
+				prompts.map((prompt) => collectGeneration(refBackbone.generate(prompt, samplerOpts))),
+			)
+			expect(batched).toStrictEqual(reference)
+		},
+	)
+
+	it(
+		'promotes re-uploaded KV pages to MRU in both PortForward and GraphicsForward past 1024-page LRU eviction',
+		{ timeout: 120_000 },
+		async () => {
+			const limit = 32
+			const block = 4
+			const format: CacheFormat = 'F32'
+			const base = buildTinyBase()
+			const workerOpts = await createBackboneOptions(base, limit)
+			const refOpts = await createBackboneOptions(base, limit)
+			await workerOpts.executor.destroy()
+			await refOpts.executor.destroy()
+			const workerForward = await createWorkerForward(workerOpts)
+			const refForward = await createGraphicsForward(refOpts)
+			onTestFinished(async () => {
+				await workerForward.destroy()
+				await refForward.destroy()
+			})
+
+			const arch = workerOpts.context.architecture
+			const stride = arch.groups * arch.head * 4
+			const pageBytes = 2 * arch.layers * block * stride
+			const zeroPos: never[] = []
+			const page1: {
+				readonly id: number
+				readonly format: CacheFormat
+				readonly block: number
+				readonly stride: number
+				readonly buffer: ArrayBuffer
+			} = {
+				id: 1,
+				format,
+				block,
+				stride,
+				buffer: new ArrayBuffer(pageBytes),
+			}
+			const refPage1 = {
+				id: 1,
+				format,
+				block,
+				stride,
+				buffer: new ArrayBuffer(pageBytes),
+			}
+
+			// Step 1: Register 1000 cached KV pages with page1 at position 0 (LRU head) and synced.rows === 1.
+			await workerForward.batch({
+				spans: [
+					{
+						entries: [7],
+						past: 0,
+						positions: zeroPos,
+						pages: [
+							page1,
+							...Array.from({ length: 249 }, (_, i) => ({
+								id: 2 + i,
+								format,
+								block,
+								stride,
+								buffer: new ArrayBuffer(pageBytes),
+							})),
+						],
+						readout: false,
+					},
+					...Array.from({ length: 3 }, (_, group) => ({
+						entries: [1],
+						past: 0,
+						positions: zeroPos,
+						pages: Array.from({ length: 250 }, (__, i) => ({
+							id: 251 + group * 250 + i,
+							format,
+							block,
+							stride,
+							buffer: new ArrayBuffer(pageBytes),
+						})),
+						readout: false,
+					})),
+				],
+				check: () => undefined,
+			})
+
+			// Step 2: Populate rows 0..1 on refPage1 and mirror into page1.buffer so host has 2 valid rows while synced.rows remains 1.
+			await refForward.batch({
+				spans: [
+					{ entries: [7, 8], past: 0, positions: zeroPos, pages: [refPage1], readout: false },
+				],
+				check: () => undefined,
+			})
+			new Uint8Array(page1.buffer).set(new Uint8Array(refPage1.buffer))
+
+			// Step 3: Trigger re-upload of page1 (past: 2 needs 2 > synced.rows 1) so page1 must move to MRU in BOTH caches.
+			await workerForward.batch({
+				spans: [
+					{
+						entries: [9],
+						past: 2,
+						positions: zeroPos,
+						pages: [page1, { id: 1001, format, block, stride, buffer: new ArrayBuffer(pageBytes) }],
+						readout: false,
+					},
+				],
+				check: () => undefined,
+			})
+
+			// Step 4: Add 30 new pages (total 1031 > 1024), excluding page1 so asymmetric LRU would evict page1.
+			await workerForward.batch({
+				spans: [
+					{
+						entries: [1],
+						past: 0,
+						positions: zeroPos,
+						pages: Array.from({ length: 30 }, (_, i) => ({
+							id: 1002 + i,
+							format,
+							block,
+							stride,
+							buffer: new ArrayBuffer(pageBytes),
+						})),
+						readout: false,
+					},
+				],
+				check: () => undefined,
+			})
+
+			// Step 5: Read page1 with neededRows === 2 (<= synced.rows 3 -> NO upload from PortForward) and verify exact parity.
+			const workerOut = await workerForward.batch({
+				spans: [
+					{
+						entries: [11],
+						past: 2,
+						positions: zeroPos,
+						pages: [page1],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			})
+			const refOut = await refForward.batch({
+				spans: [
+					{
+						entries: [11],
+						past: 2,
+						positions: zeroPos,
+						pages: [refPage1],
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			})
+			expect(matchesBits(requireValue(workerOut.logits[0]), requireValue(refOut.logits[0]))).toBe(
+				true,
+			)
+		},
+	)
+
+	it('crosses an image embedding once by reference, keeps the caller buffer, and sends its values again after the FIFO of sixteen evicts it', async () => {
+		const base = buildTinyHybridBase(13, 264, [], 'F32')
+		const cpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		const cpu = new KernelForward(cpuOpts)
+		const options = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+		await options.executor.destroy()
+		const channel = new MessageChannel()
+		channel.port1.start()
+		channel.port2.start()
+		const posted = createRecorder<readonly [message: unknown]>()
+		const { context, weights } = options
+		const offset = computeMemoryLayout(context.architecture, context.limit).weights
+		const setup: ForwardSetup = {
+			context: {
+				architecture: context.architecture,
+				limit: context.limit,
+				strict: context.strict,
+			},
+			weights,
+			offset,
+			bytes: new Uint8Array(context.memory.buffer.slice(offset, weights.length)),
+			runtime: 'graphics',
+		}
+		const ready = waitForEvent<[MessageEvent]>(
+			(listener) => {
+				const stop = new AbortController()
+				channel.port2.addEventListener('message', (event: MessageEvent) => listener(event), {
+					signal: stop.signal,
+				})
+				return () => stop.abort()
+			},
+			'the worker reports its startup',
+			{ budget: 60_000 },
+		)
+		createForwardWorker({
+			port: {
+				postMessage: (message, list) => channel.port1.postMessage(message, list ?? []),
+				addEventListener: (type, listener) => channel.port1.addEventListener(type, listener),
+				removeEventListener: (type, listener) => channel.port1.removeEventListener(type, listener),
+				start: () => channel.port1.start(),
+				close: () => channel.port1.close(),
+			},
+		})
+		channel.port2.postMessage(setup)
+		const [started] = await ready
+		expect(started.data).toStrictEqual({ ready: true })
+		const forward = new PortForward({
+			port: {
+				postMessage: (message, list) => {
+					posted.handler(message)
+					channel.port2.postMessage(message, list ?? [])
+				},
+				addEventListener: (type, listener) => channel.port2.addEventListener(type, listener),
+				removeEventListener: (type, listener) => channel.port2.removeEventListener(type, listener),
+				start: () => channel.port2.start(),
+				close: () => channel.port2.close(),
+			},
+			context,
+		})
+		onTestFinished(async () => {
+			await forward.destroy()
+			channel.port1.close()
+			channel.port2.close()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+
+		const { dimension } = cpuOpts.context.architecture
+		const image: ImageEmbedding = {
+			grid: { width: 28, height: 28, columns: 2, rows: 1 },
+			values: Float32Array.from({ length: 2 * dimension }, (_, index) => ((index % 7) - 3) * 0.1),
+			digest: 'a'.repeat(64),
+		}
+		const length = image.values.byteLength
+		const sequence = [3, image, 5] as const
+		const expected = await cpu.predict({ sequence, past: 0, check: () => undefined })
+		const first = await forward.predict({ sequence, past: 0, check: () => undefined })
+		const second = await forward.predict({ sequence, past: 0, check: () => undefined })
+		// The caller's embedding is never transferred, so its values keep their byte length.
+		expect(image.values.byteLength).toBe(length)
+		expect(compareVectors(expected, first).maxDiff).toBeLessThan(1e-3)
+		expect(matchesBits(first, second)).toBe(true)
+
+		// Sixteen other embeddings fill the FIFO, which evicts the first one in turn.
+		for (let index = 0; index < FORWARD_IMAGE_LIMIT; index += 1) {
+			const other: ImageEmbedding = {
+				grid: image.grid,
+				values: Float32Array.from({ length: 2 * dimension }, (_, at) => ((at + index) % 7) * 0.05),
+				digest: (index + 1).toString(16).padStart(64, '0'),
+			}
+			await forward.predict({ sequence: [3, other, 5], past: 0, check: () => undefined })
+		}
+		const third = await forward.predict({ sequence, past: 0, check: () => undefined })
+		expect(image.values.byteLength).toBe(length)
+		expect(matchesBits(first, third)).toBe(true)
+
+		const images = posted.calls.flatMap(([message]) => {
+			const input = isRecord(message) ? message['input'] : undefined
+			const carried = isRecord(input) ? input['sequence'] : undefined
+			return Array.isArray(carried) ? carried.filter(isRecord) : []
+		})
+		expect(images.length).toBe(3 + FORWARD_IMAGE_LIMIT)
+		const sent = requireValue(images[0], 'the first request image')
+		expect(sent['values']).toBeInstanceOf(Float32Array)
+		expect(sent['digest']).toBe(image.digest)
+		const referenced = requireValue(images[1], 'the second request image')
+		expect(referenced['values']).toBeUndefined()
+		expect(referenced).toMatchObject({ digest: image.digest, grid: image.grid })
+		const evicted = requireValue(images.at(-1), 'the request image after the eviction')
+		expect(evicted['values']).toBeInstanceOf(Float32Array)
+		expect(evicted['digest']).toBe(image.digest)
 	})
 })

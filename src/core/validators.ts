@@ -15,9 +15,15 @@ import type {
 	DeltaState,
 	DrafterInterface,
 	EncoderInterface,
+	ExecutorContext,
 	ExpertPagerInterface,
+	ForwardFault,
 	ForwardInterface,
+	ForwardReply,
+	ForwardRequest,
 	ForwardResult,
+	ForwardSetup,
+	MatrixLayout,
 	MoEBlock,
 	OptimizerStep,
 	ParameterState,
@@ -34,6 +40,7 @@ import type {
 	SectionTarget,
 	SelectForwardInterface,
 	SelectResult,
+	SequenceEntry,
 	ShiftOptions,
 	StackedTarget,
 	StepReading,
@@ -42,11 +49,14 @@ import type {
 	TrainAdapterPlan,
 	TrainPlan,
 	TrainSectionPlan,
+	WeightFormat,
+	WeightLayout,
 } from './types.js'
 import {
 	andOf,
 	arrayOf,
 	holds,
+	instanceOf,
 	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
@@ -60,12 +70,15 @@ import {
 	isObject,
 	isRecord,
 	isSafeInteger,
+	isSharedArrayBuffer,
 	isString,
 	isUint32Array,
+	isUint8Array,
 	isUndefined,
 	keyOf,
 	literalOf,
 	recordOf,
+	unionOf,
 } from '@orkestrel/contract'
 import { PDF_GRID_PRESET_TOKENS } from '@orkestrel/pdf'
 import {
@@ -75,6 +88,9 @@ import {
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
 	CACHE_FORMATS,
+	FORWARD_RUNTIMES,
+	GGUF_FORMATS,
+	INFER_ERROR_CODES,
 	SECTION_FORMATS,
 	SECTION_TARGETS,
 	SECTION_TARGET_SUFFIXES,
@@ -516,8 +532,13 @@ export function isDeltaState(value: unknown): value is DeltaState {
 }
 
 /**
- * Checks whether a value is a resting `DeltaSnapshot` record in `'F16'` or `'F32'` format with
- * matching window and matrix counts per block.
+ * Checks whether a value is a resting `DeltaSnapshot` record in `'F16'`, `'F32'`, or opt-in `'Q8_0'`
+ * format with matching window and matrix counts per block.
+ *
+ * @remarks
+ * An `'F16'` record holds `Uint16Array` entries, an `'F32'` record `Float32Array` entries, and a
+ * `'Q8_0'` record `Uint8Array` entries over a plain `ArrayBuffer`, so a `Uint8Array` over a
+ * `SharedArrayBuffer` is refused. The check reads no entry's length against a target state.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `DeltaSnapshot`; false otherwise
@@ -525,6 +546,7 @@ export function isDeltaState(value: unknown): value is DeltaState {
  * @example
  * ```ts
  * isDeltaSnapshot({ past: 2, format: 'F16', windows: [new Uint16Array(4)], matrices: [new Uint16Array(8)] }) // true
+ * isDeltaSnapshot({ past: 2, format: 'Q8_0', windows: [new Uint8Array(6)], matrices: [new Uint8Array(10)] }) // true
  * isDeltaSnapshot({ past: -1, format: 'F32', windows: [], matrices: [] }) // false
  * ```
  */
@@ -541,7 +563,19 @@ export function isDeltaSnapshot(value: unknown): value is DeltaSnapshot {
 		windows: arrayOf(isFloat32Array),
 		matrices: arrayOf(isFloat32Array),
 	})
-	if (!f16(value) && !f32(value)) return false
+	const q8 = recordOf({
+		past: isNonNegativeInteger,
+		format: literalOf(['Q8_0']),
+		windows: arrayOf(
+			(entry): entry is Uint8Array<ArrayBuffer> =>
+				entry instanceof Uint8Array && entry.buffer instanceof ArrayBuffer,
+		),
+		matrices: arrayOf(
+			(entry): entry is Uint8Array<ArrayBuffer> =>
+				entry instanceof Uint8Array && entry.buffer instanceof ArrayBuffer,
+		),
+	})
+	if (!f16(value) && !f32(value) && !q8(value)) return false
 	return value.windows.length === value.matrices.length
 }
 
@@ -1384,4 +1418,397 @@ export function isBatchStats(value: unknown): value is BatchStats {
 			bytes: andOf(isNonNegativeInteger, isSafeInteger),
 		})(value),
 	)
+}
+
+/**
+ * Checks whether a value is a matrix's place in a kernel memory: exactly its `offset`, its
+ * `format`, a weight format, and its `rows`.
+ *
+ * @remarks
+ * A weight format is a `GGUF_FORMATS` key other than `F16`, whose matrices widen on load.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isMatrixLayout({ offset: 4096, format: 'Q8_0', rows: 576 }) // true
+ * isMatrixLayout({ offset: 4096, format: 'F16', rows: 576 }) // false
+ * ```
+ */
+export function isMatrixLayout(value: unknown): value is MatrixLayout {
+	return recordOf({
+		offset: isNumber,
+		format: (format: unknown): format is WeightFormat =>
+			isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
+		rows: isNumber,
+	})(value)
+}
+
+/**
+ * Checks whether a value is a weight layout: exactly its `embedding` matrix, its `blocks`, each an
+ * attention or a delta block's layout, its `norm`, its `length`, and an optional `output` matrix.
+ *
+ * @remarks
+ * An attention block's layout holds exactly its `mixer`, `'attention'`, its `attention`,
+ * `projection`, optional `query` and `key`, `output`, `feedforward`, `gate`, `down`, and optional
+ * `experts`; a delta block's holds exactly its `mixer`, `'delta'`, its `delta`, `projection`,
+ * `taps`, `bias`, `decay`, `norm`, `output`, `feedforward`, `gate`, `down`, and optional
+ * `experts`. Each matrix passes `isMatrixLayout`, and every other member is a number.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isWeightLayout(computeWeightLayout(architecture, 128, tensors)) // true
+ * isWeightLayout({ embedding, blocks: [{ mixer: 'conv' }], norm: 0, length: 8 }) // false
+ * ```
+ */
+export function isWeightLayout(value: unknown): value is WeightLayout {
+	const isStackedMatrixLayout = recordOf({
+		offset: isNumber,
+		format: (format: unknown): format is WeightFormat =>
+			isString(format) && format !== 'F16' && Object.hasOwn(GGUF_FORMATS, format),
+		rows: isNumber,
+		experts: isNumber,
+		stride: isNumber,
+	})
+	const isExpertFeedLayout = recordOf({
+		router: isMatrixLayout,
+		gate: isStackedMatrixLayout,
+		up: isStackedMatrixLayout,
+		down: isStackedMatrixLayout,
+	})
+	return recordOf(
+		{
+			embedding: isMatrixLayout,
+			output: isMatrixLayout,
+			blocks: arrayOf(
+				unionOf(
+					recordOf(
+						{
+							mixer: literalOf('attention'),
+							attention: isNumber,
+							projection: arrayOf(isMatrixLayout),
+							query: isNumber,
+							key: isNumber,
+							output: isMatrixLayout,
+							feedforward: isNumber,
+							gate: arrayOf(isMatrixLayout),
+							down: isMatrixLayout,
+							experts: isExpertFeedLayout,
+						},
+						['query', 'key', 'experts'],
+					),
+					recordOf(
+						{
+							mixer: literalOf('delta'),
+							delta: isNumber,
+							projection: arrayOf(isMatrixLayout),
+							taps: isNumber,
+							bias: isNumber,
+							decay: isNumber,
+							norm: isNumber,
+							output: isMatrixLayout,
+							feedforward: isNumber,
+							gate: arrayOf(isMatrixLayout),
+							down: isMatrixLayout,
+							experts: isExpertFeedLayout,
+						},
+						['experts'],
+					),
+				),
+			),
+			norm: isNumber,
+			length: isNumber,
+		},
+		['output'],
+	)(value)
+}
+
+/**
+ * Checks whether a value is an executor context: exactly its `memory`, its optional `module`, its
+ * `strict` mode, its `architecture`, its `limit`, and its optional `offset`.
+ *
+ * @remarks
+ * `memory` is a `WebAssembly.Memory` and `module` a `WebAssembly.Module`. The architecture holds
+ * exactly its `family`, an `ARCHITECTURE_FAMILIES` key, its `dimension`, `layers`, `queries`,
+ * `groups`, `head`, `rotary`, `width`, `vocabulary`, `theta`, and `epsilon`, each a number, an
+ * optional `delta` of exactly its `interval`, `keys`, `values`, `head`, and `taps`, each a number,
+ * optional `sections`, a list of numbers, an optional `moe` block passing `isMoEBlock`, and
+ * optional `scales` passing `isArchitectureScales`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isExecutorContext({ memory, strict: true, architecture, limit: 16 }) // true
+ * isExecutorContext({ memory: memory.buffer, strict: true, architecture, limit: 16 }) // false
+ * ```
+ */
+export function isExecutorContext(value: unknown): value is ExecutorContext {
+	return recordOf(
+		{
+			memory: instanceOf(WebAssembly.Memory),
+			module: instanceOf(WebAssembly.Module),
+			strict: isBoolean,
+			architecture: recordOf(
+				{
+					family: keyOf(ARCHITECTURE_FAMILIES),
+					dimension: isNumber,
+					layers: isNumber,
+					queries: isNumber,
+					groups: isNumber,
+					head: isNumber,
+					rotary: isNumber,
+					width: isNumber,
+					vocabulary: isNumber,
+					theta: isNumber,
+					epsilon: isNumber,
+					delta: recordOf({
+						interval: isNumber,
+						keys: isNumber,
+						values: isNumber,
+						head: isNumber,
+						taps: isNumber,
+					}),
+					sections: arrayOf(isNumber),
+					moe: isMoEBlock,
+					scales: isArchitectureScales,
+				},
+				['delta', 'sections', 'moe', 'scales'],
+			),
+			limit: isNumber,
+			offset: isNumber,
+		},
+		['module', 'offset'],
+	)(value)
+}
+
+/**
+ * Checks whether a value is a forward's sequence: a list whose every entry is a token id, a
+ * number, or an image embedding of exactly its `grid`, its `values`, a `Float32Array`, and its
+ * `digest`, a string.
+ *
+ * @remarks
+ * A grid holds exactly its `width`, `height`, `columns`, and `rows`, each a number.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a list of those entries; false otherwise
+ *
+ * @example
+ * ```ts
+ * isForwardSequence([263, 0, 5]) // true
+ * isForwardSequence([263, '0']) // false
+ * ```
+ */
+export function isForwardSequence(value: unknown): value is readonly SequenceEntry[] {
+	return arrayOf(
+		unionOf(
+			isNumber,
+			recordOf({
+				grid: recordOf({ width: isNumber, height: isNumber, columns: isNumber, rows: isNumber }),
+				values: isFloat32Array,
+				digest: isString,
+			}),
+		),
+	)(value)
+}
+
+/**
+ * Checks whether a value is a failure a forward worker reports: exactly its `code`, an
+ * `INFER_ERROR_CODES` member, its `message`, a string, and an optional `context` record.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isForwardFault({ code: 'HOST', message: 'No WebGPU.' }) // true
+ * isForwardFault({ code: 'LOST', message: 'gone' }) // false
+ * ```
+ */
+export function isForwardFault(value: unknown): value is ForwardFault {
+	return recordOf({ code: literalOf(INFER_ERROR_CODES), message: isString, context: isRecord }, [
+		'context',
+	])(value)
+}
+
+/**
+ * Checks whether a value is a forward worker's setup: its `context`, its `weights`, and the
+ * optional members a rung reads.
+ *
+ * @remarks
+ * `context` is an executor context whose `memory` is optional, as `isExecutorContext` reads the
+ * rest of it, and `weights` passes `isWeightLayout`. Where `memory` is absent, `bytes` must carry
+ * the weights: a `Uint8Array` over an `ArrayBuffer`, with an optional non-negative integer
+ * `offset`. `runtime` is a `FORWARD_RUNTIMES` member, `host` holds at most its `size` and
+ * `timeout`, `adapter` passes `isAdapterOptions`, `patch` passes `isSectionOptions`, and `stop` is
+ * a `SharedArrayBuffer` of at least one 32-bit slot. `request`, `limits`, and `features` are
+ * records, `chunk` and `taper` positive integers, and `languages` a list of strings.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isForwardSetup({ context, weights, host: { size: 8 }, stop: new SharedArrayBuffer(4) }) // true
+ * isForwardSetup({ context: { ...context, memory: undefined }, weights }) // false
+ * ```
+ */
+export function isForwardSetup(value: unknown): value is ForwardSetup {
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					context: isRecord,
+					weights: isWeightLayout,
+					bytes: (bytes: unknown): bytes is Uint8Array<ArrayBuffer> =>
+						isUint8Array(bytes) && isArrayBuffer(bytes.buffer),
+					offset: isNonNegativeInteger,
+					runtime: literalOf(FORWARD_RUNTIMES),
+					host: recordOf({ size: isNumber, timeout: isNumber }, true),
+					adapter: isAdapterOptions,
+					patch: isSectionOptions,
+					stop: isSharedArrayBuffer,
+					request: isRecord,
+					limits: isRecord,
+					chunk: isPositiveInteger,
+					taper: isPositiveInteger,
+					features: isRecord,
+					languages: arrayOf(isString),
+				},
+				[
+					'bytes',
+					'offset',
+					'runtime',
+					'host',
+					'adapter',
+					'patch',
+					'stop',
+					'request',
+					'limits',
+					'chunk',
+					'taper',
+					'features',
+					'languages',
+				],
+			)(value)
+		) {
+			return false
+		}
+		const { context, bytes, stop } = value
+		const memory = context['memory']
+		if (stop !== undefined && stop.byteLength < Int32Array.BYTES_PER_ELEMENT) return false
+		if (memory !== undefined) return isExecutorContext(context)
+		const placeholder = new WebAssembly.Memory({ initial: 0, maximum: 0 })
+		return bytes !== undefined && isExecutorContext({ ...context, memory: placeholder })
+	})
+}
+
+/**
+ * Checks whether a value is a port forward's request: exactly its `id`, a positive integer, its
+ * `command`, a `ForwardCommand`, an optional `target`, and an optional `input`.
+ *
+ * @remarks
+ * An `abort` request names the id of the request it stops in `target`, a positive integer. The
+ * worker reads each command's `input` against that command's own shape when it runs it.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isForwardRequest({ id: 1, command: 'predict', input: { sequence: [263, 0, 5], past: 0 } }) // true
+ * isForwardRequest({ id: 2, command: 'abort' }) // false
+ * ```
+ */
+export function isForwardRequest(value: unknown): value is ForwardRequest {
+	return holds(
+		() =>
+			recordOf(
+				{
+					id: isPositiveInteger,
+					command: literalOf(
+						'embed',
+						'predict',
+						'select',
+						'advance',
+						'verify',
+						'prefill',
+						'restore',
+						'save',
+						'load',
+						'shift',
+						'adapt',
+						'section',
+						'score',
+						'prefixes',
+						'batch',
+						'abort',
+						'destroy',
+					),
+					target: isPositiveInteger,
+					input: (input: unknown): input is unknown => input !== undefined,
+				},
+				['target', 'input'],
+			)(value) &&
+			(value.command !== 'abort' || value.target !== undefined),
+	)
+}
+
+/**
+ * Checks whether a value is a forward worker's reply: exactly its `id`, a positive integer, its
+ * `outcome`, and what that outcome carries.
+ *
+ * @remarks
+ * A `value` reply carries an optional `value`: a `Float32Array` over an `ArrayBuffer` of its own, a
+ * selection, a round result, a prefill result, a cache copy, a score, or a batch value of its
+ * `logits`, `pages`, `deltas`, optional `selections`, and `evictedDeltas`. A `fault` reply carries
+ * its `error`, as `isForwardFault` reads it. A `block` or `pass` reply carries nothing more.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a record of exactly those members; false otherwise
+ *
+ * @example
+ * ```ts
+ * isForwardReply({ id: 1, outcome: 'value', value: new Float32Array(9) }) // true
+ * isForwardReply({ id: 1, outcome: 'fault', fault: { code: 'ABORT', message: 'stopped' } }) // false
+ * ```
+ */
+export function isForwardReply(value: unknown): value is ForwardReply {
+	return unionOf(
+		recordOf(
+			{
+				id: isPositiveInteger,
+				outcome: literalOf('value'),
+				value: unionOf(
+					isUnsharedFloat32Array,
+					isSelectResult,
+					isRoundResult,
+					isPrefillResult,
+					isCacheState,
+					isScoreResult,
+					recordOf(
+						{
+							logits: arrayOf(isUnsharedFloat32Array),
+							pages: arrayOf(
+								(page: unknown): page is Uint8Array<ArrayBuffer> =>
+									isUint8Array(page) && isArrayBuffer(page.buffer),
+							),
+							deltas: arrayOf(unionOf(isUndefined, isDeltaState)),
+							selections: arrayOf(unionOf(isUndefined, isSelectResult)),
+							evictedDeltas: arrayOf(isNonNegativeInteger),
+						},
+						['selections'],
+					),
+				),
+			},
+			['value'],
+		),
+		recordOf({ id: isPositiveInteger, outcome: literalOf('fault'), error: isForwardFault }),
+		recordOf({ id: isPositiveInteger, outcome: literalOf('block', 'pass') }),
+	)(value)
 }

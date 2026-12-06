@@ -16,19 +16,27 @@ import type {
 	ChatTemplateOptions,
 	DrafterInput,
 	DrafterInterface,
+	DraftRound,
 	EncoderInput,
 	EncoderInterface,
 	ExecutorContext,
 	ExecutorInterface,
 	BatchForwardInterface,
+	ForwardWorkerOptions,
 	VisionContext,
 	GGUFValue,
+	GraphicsEncoderInput,
 	GraphicsBackwardOptions,
 	GraphicsDrafterInput,
 	GraphicsForwardOptions,
 	HeadInput,
 	HeadInterface,
 	HTTPSourceInput,
+	CacheSnapshot,
+	PeerHandler,
+	PeerHandlerOptions,
+	PeerOptions,
+	SpeculatorOptions,
 	KernelBackwardOptions,
 	KernelForwardOptions,
 	InferJudgeOptions,
@@ -58,6 +66,7 @@ import {
 	LLAMA_TENSORS,
 	LOAD_PIECES,
 	MEMORY_PAGE,
+	PEER_SLOTS,
 	PIECE_LIMIT,
 	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
@@ -76,8 +85,12 @@ import {
 	computeDrafterLayout,
 	computeMemoryLength,
 	computePieces,
+	computePrefixStamp,
 	computeSharedPoolLayout,
+	decodeDraftRound,
+	decodeDraftVerdict,
 	digestBytes,
+	encodeDraftRound,
 	readAdapter,
 	readDrafterArchitecture,
 	readSection,
@@ -110,6 +123,7 @@ import {
 	verifyGraphicsStartup,
 	writeWeights,
 } from './helpers.js'
+import { servePeer } from './handlers.js'
 import { parseRangeResponse } from './parsers.js'
 import { Adapter } from './adapters/Adapter.js'
 import { Backbone } from './backbones/Backbone.js'
@@ -119,19 +133,23 @@ import { ChatTemplate } from './chats/ChatTemplate.js'
 import { Drafter } from './drafters/Drafter.js'
 import { GraphicsDrafter } from './drafters/GraphicsDrafter.js'
 import { Encoder } from './encoders/Encoder.js'
+import { GraphicsEncoder } from './encoders/GraphicsEncoder.js'
 import { SerialExecutor } from './executors/SerialExecutor.js'
 import { ThreadExecutor } from './executors/ThreadExecutor.js'
 import { Qwen35Format } from './formats/Qwen35Format.js'
+import { ForwardWorker } from './forwards/ForwardWorker.js'
 import { GraphicsForward } from './forwards/GraphicsForward.js'
 import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { InferJudge } from './judges/InferJudge.js'
 import { SchemaMask } from './masks/SchemaMask.js'
+import { Peer } from './peers/Peer.js'
 import { BackbonePool } from './pools/BackbonePool.js'
 import { InferProvider } from './providers/InferProvider.js'
 import { Sampler } from './samplers/Sampler.js'
 import { BatchScheduler } from './schedulers/BatchScheduler.js'
 import { Section } from './sections/Section.js'
+import { Speculator } from './speculators/Speculator.js'
 import { HTTPSource } from './sources/HTTPSource.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
@@ -297,9 +315,14 @@ export function createThreadDeadline(
  * @remarks
  * Reads the whole file through the source, digests it, reads its architecture and tokenizer, lays
  * every block's weights, each matrix in its file's format, into a memory sized by
- * `computeWeightLayout` and the `computeRoundLayout` region after it, and shared when the executor's
- * `shared` is `true`, compiles the kernel for
- * the mode, and starts the executor. The memory holds
+ * `computeWeightLayout` and the `computeRoundLayout` region after it, shared when `input.shared` is
+ * `true`, which defaults to the executor's `shared`, compiles the kernel for that sharing and the
+ * mode, and starts the executor. Refuses `input.shared` of `false` over an executor whose `shared`
+ * is `true` with the `ARGUMENT` code, and a shared memory on a host that withholds
+ * `SharedArrayBuffer` with the `HOST` code.
+ *
+ * The file loads whole at every size and digests through `digestBytes`, and the adapter and patch
+ * bindings are checked against that digest before the executor starts. The memory holds
  * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
  * the `ARGUMENT` code for a `limit` or `slots` that is not a positive integer or whose memory exceeds one
  * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
@@ -353,6 +376,7 @@ export async function createBackbone(
 	const { executor, signal, adapter, patch } = input
 	const strict = input.strict ?? false
 	const limit = input.limit ?? BACKBONE_LIMIT
+	const shared = input.shared ?? executor.shared
 	checkCount(limit, 'A backbone', 'limit')
 	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
 	if (adapter !== undefined && !isFiniteNumber(adapter.scale)) {
@@ -361,12 +385,27 @@ export async function createBackbone(
 			{ code: 'ARGUMENT', context: { scale: adapter.scale } },
 		)
 	}
+	if (!shared && executor.shared) {
+		throw new InferError('A backbone on an executor of shared threads needs a shared memory.', {
+			code: 'ARGUMENT',
+			context: { shared },
+		})
+	}
+	if (shared && typeof SharedArrayBuffer !== 'function') {
+		throw new InferError('The host withholds SharedArrayBuffer, which a shared memory needs.', {
+			code: 'HOST',
+			context: { capability: 'SharedArrayBuffer' },
+		})
+	}
 	checkSignal(signal, 'The backbone load')
 	const { size } = source
 	const emitter = createEmitter<BackboneEventMap>(input)
 	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
+	const pieces: ReadonlyArray<readonly [number, number]> =
+		size === 0 ? [[0, 0]] : computePieces(0, size, piece)
 	const bytes = new Uint8Array(size)
-	for (const [offset, length] of size === 0 ? [[0, 0] as const] : computePieces(0, size, piece)) {
+	for (let index = 0; index < pieces.length; index += 1) {
+		const [offset, length] = pieces[index] ?? [0, 0]
 		bytes.set(await source.read(offset, length, signal), offset)
 		emitter.emit('load', offset + length, size)
 	}
@@ -406,13 +445,9 @@ export async function createBackbone(
 			{ code: least > most ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
 		)
 	}
-	const memory = new WebAssembly.Memory({
-		initial: pages,
-		maximum: pages,
-		shared: executor.shared,
-	})
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared })
 	writeWeights(memory, bytes, header, weights)
-	const module = compileKernel(strict, executor.shared)
+	const module = compileKernel(strict, shared)
 	const context: ExecutorContext = {
 		memory,
 		strict,
@@ -594,6 +629,106 @@ export async function createEncoder(
 		throw error
 	}
 	return new Encoder({ context, weights, executor, digest })
+}
+
+/**
+ * Creates a WebGPU vision encoder by reading a projector file into a memory of its own and
+ * uploading its weights to a device it borrows or requests.
+ *
+ * @remarks
+ * Reads the whole file through the source, digests it, reads its projector, lays its weights out as
+ * `computeProjectorLayout` places them for `limit`, and writes them into an unshared memory. It
+ * then borrows `input.device`, or requests a device with `input.request`, `input.limits`, and
+ * `input.features` through `resolveGraphicsDevice`, builds the encoder and warms its programs inside
+ * `verifyGraphicsStartup`. Rejects with the `ARGUMENT` code for a `limit` that is no positive
+ * integer or a layout that passes `KERNEL_PAGES` pages, the `FORMAT` code for a file that is no
+ * projector the encoder reads, the `HOST` code where neither `input.device` nor
+ * `globalThis.navigator?.gpu` exists, the `DEVICE` code when no adapter or device serves the
+ * request or the upload fails, and the `ABORT` code when the signal aborts. A device it requested is
+ * destroyed on any startup failure and by the encoder's `destroy`; a borrowed device stays alive.
+ *
+ * @param source - The projector file's bytes
+ * @param input - The kernel mode, the most image tokens one encode reads, the signal, and the device
+ * options. Default `limit`: `ENCODER_LIMIT`
+ * @returns The encoder, owning its device unless `input.device` was supplied
+ *
+ * @example
+ * ```ts
+ * const encoder = await createGraphicsEncoder(new MemorySource(bytes), { limit: 1024 })
+ * const embedding = await encoder.encode(image)
+ * ```
+ */
+export async function createGraphicsEncoder(
+	source: ByteSourceInterface,
+	input: GraphicsEncoderInput = {},
+): Promise<GraphicsEncoder> {
+	const { signal } = input
+	const strict = input.strict ?? false
+	const limit = input.limit ?? ENCODER_LIMIT
+	checkCount(limit, 'A graphics encoder', 'limit')
+	checkSignal(signal, 'The graphics encoder load')
+	const [bytes, digest, header] = await readGGUFFile(source, 'The graphics encoder load', signal)
+	const projector = readProjector(header.metadata)
+	const most = KERNEL_PAGES * MEMORY_PAGE
+	const regions = computeVisionLayout(projector, limit).weights
+	const weights =
+		regions > most ? undefined : computeProjectorLayout(projector, limit, header.tensors)
+	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
+	if (weights === undefined || pages > KERNEL_PAGES) {
+		throw new InferError(
+			`The projector at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
+			{ code: 'ARGUMENT', context: { limit, pages } },
+		)
+	}
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	writeProjectorWeights(memory, bytes, header, weights)
+	const context: VisionContext = { memory, strict, projector, limit }
+	const [device, owned, languages] = await resolveGraphicsDevice(
+		input,
+		'The graphics encoder',
+		signal,
+	)
+	return verifyGraphicsStartup(
+		device,
+		owned,
+		'The graphics encoder',
+		async () => {
+			const encoder = new GraphicsEncoder(device, {
+				context,
+				weights,
+				digest,
+				...(owned ? {} : { device }),
+				...(input.request === undefined ? {} : { request: input.request }),
+				...(input.limits === undefined ? {} : { limits: input.limits }),
+				...(input.features === undefined ? {} : { features: input.features }),
+				...(languages === undefined ? {} : { languages }),
+			})
+			await encoder.warmup()
+			return encoder
+		},
+		signal,
+	)
+}
+
+/**
+ * Creates the worker side of a forward seam over a message port, which answers the port forward
+ * on the port's other end.
+ *
+ * @remarks
+ * The worker waits for its `ForwardSetup`, starts the rung it names, and answers `{ ready: true }`
+ * or `{ error }`, as `ForwardWorker` states. `options.host` creates the thread host of the threaded
+ * kernel rung, so each environment plugs in its own host.
+ *
+ * @param options - The port and the factory of the thread host
+ * @returns The forward worker
+ *
+ * @example
+ * ```ts
+ * const worker = createForwardWorker({ port: self, host: createWebThreadHost })
+ * ```
+ */
+export function createForwardWorker(options: ForwardWorkerOptions): ForwardWorker {
+	return new ForwardWorker(options)
 }
 
 /**
@@ -1335,4 +1470,215 @@ export async function createGraphicsDrafter(
 		if (owned) device.destroy()
 		throw error
 	}
+}
+
+/**
+ * Creates the answering side of a peer: a handler that answers each frame with its reply frame over
+ * a backbone, keeping up to `slots` prefixes.
+ *
+ * @remarks
+ * Throws a `InferError` with the `ARGUMENT` code when `options.slots` is no positive integer. The
+ * handler serves one frame at a time, in the order frames arrive, through `servePeer`, so a fault
+ * answers a `0xff` frame and never rejects. With one slot the backbone holds the one prefix a frame
+ * last settled. With more, the handler keys each prefix by its `computePrefixStamp` stamp, so two
+ * prefixes of equal length never collide: it parks the backbone's prefix as an `'F32'` snapshot
+ * before a prefill, or a round that carries another prefix, takes its place, drops the parked prefix
+ * used least recently when every slot is held, and loads a parked prefix back when a round without
+ * prefix tokens names its stamp, or its length where the round carries no stamp, then forwards that
+ * round with the parked prefix's tokens. A round that continues the live prefix runs with no save or
+ * load, and a round that names no prefix the handler holds reaches the backbone as it came, which
+ * answers it `'missing'`. The handler holds no transport: a caller carries the frames.
+ *
+ * @param options - The backbone that answers and the most prefixes kept, default `PEER_SLOTS`
+ * @returns The handler
+ *
+ * @example
+ * ```ts
+ * const handler = createPeerHandler({ backbone })
+ * const peer = createPeer({ handler, binding: await computeBindingKey(backbone) })
+ * ```
+ */
+export function createPeerHandler(options: PeerHandlerOptions): PeerHandler {
+	const slots = options.slots ?? PEER_SLOTS
+	checkCount(slots, 'A peer handler', 'slots')
+	const { backbone } = options
+	const settled: PeerHandlerOptions = { backbone, slots }
+	const parked = new Map<
+		string,
+		{ readonly snapshot: CacheSnapshot; readonly tokens: Uint32Array }
+	>()
+	const live: { stamp: string | undefined; tokens: Uint32Array | undefined } = {
+		stamp: undefined,
+		tokens: undefined,
+	}
+	const gate: { tail: Promise<void> } = { tail: Promise.resolve() }
+	return async (frame, signal) => {
+		const turn = Promise.withResolvers<void>()
+		const prior = gate.tail
+		gate.tail = turn.promise
+		await prior
+		try {
+			const command = frame.byteLength >= 16 ? frame[5] : undefined
+			const route: {
+				round: DraftRound | undefined
+				prefill: Uint32Array | undefined
+				prefix: Uint32Array | undefined
+				key: string | undefined
+				forward: Uint8Array
+			} = {
+				round: undefined,
+				prefill: undefined,
+				prefix: undefined,
+				key: undefined,
+				forward: frame,
+			}
+			try {
+				const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
+				const count = command === 0x02 && frame.byteLength >= 24 ? view.getUint32(20, true) : 0
+				const prefill =
+					count >= 1 && frame.byteLength === 24 + count * 4
+						? Uint32Array.from({ length: count }, (_, index) =>
+								view.getUint32(24 + index * 4, true),
+							)
+						: undefined
+				const round = command === 0x03 ? decodeDraftRound(frame) : undefined
+				const carried = round !== undefined && round.tokens.length > 0 ? round.tokens : undefined
+				const incoming = carried ?? prefill
+				const stamp = incoming === undefined ? round?.stamp : computePrefixStamp(incoming)
+				const key =
+					stamp === undefined
+						? undefined
+						: Array.from(stamp, (byte) => byte.toString(16).padStart(2, '0')).join('')
+				route.round = round
+				route.prefill = prefill
+				route.key = key
+				route.prefix = carried
+				const hit =
+					round !== undefined &&
+					carried === undefined &&
+					live.tokens !== undefined &&
+					live.tokens.length === round.past &&
+					(key === undefined || key === live.stamp)
+				const targetKey =
+					round === undefined || hit || (carried !== undefined && key === live.stamp)
+						? undefined
+						: key === undefined
+							? Array.from(parked).find(([, entry]) => entry.tokens.length === round.past)?.[0]
+							: parked.get(key)?.tokens.length === round.past
+								? key
+								: undefined
+				const target = targetKey === undefined ? undefined : parked.get(targetKey)
+				if (targetKey !== undefined) parked.delete(targetKey)
+				if (prefill !== undefined && key !== undefined) parked.delete(key)
+				const continues =
+					carried !== undefined &&
+					live.tokens !== undefined &&
+					carried.length >= live.tokens.length &&
+					live.tokens.every((token, index) => token === carried[index])
+				const parks =
+					slots > 1 &&
+					backbone.save !== undefined &&
+					backbone.load !== undefined &&
+					(prefill !== undefined
+						? key !== live.stamp
+						: carried !== undefined
+							? key !== live.stamp && !continues
+							: target !== undefined)
+				const { stamp: held, tokens: kept } = live
+				if (parks && held !== undefined && kept !== undefined) {
+					const snapshot = await backbone.save?.({ format: 'F32', delta: 'F32' }, signal)
+					if (snapshot !== undefined) {
+						parked.delete(held)
+						const oldest = parked.keys().next()
+						if (parked.size >= slots - 1 && oldest.done !== true) parked.delete(oldest.value)
+						parked.set(held, { snapshot, tokens: kept })
+					}
+				}
+				if (hit) route.prefix = live.tokens
+				if (target !== undefined && targetKey !== undefined && backbone.load !== undefined) {
+					await backbone.load(target.snapshot, signal)
+					live.tokens = target.tokens
+					live.stamp = targetKey
+					if (round !== undefined && carried === undefined) {
+						route.prefix = target.tokens
+						route.forward = encodeDraftRound({ ...round, tokens: target.tokens }, true)
+					}
+				}
+			} catch {
+				// A frame the router cannot read still reaches `servePeer`, which answers it with a fault frame.
+			}
+			const reply = await servePeer(route.forward, settled, signal)
+			const tag = reply.byteLength >= 16 ? reply[5] : undefined
+			if (tag === 0x82 && route.prefill !== undefined) {
+				live.tokens = route.prefill
+				live.stamp = route.key
+			} else if (tag === 0x83 && route.round !== undefined) {
+				const verdict = decodeDraftVerdict(reply)
+				if (verdict.status === 'settled' && route.prefix !== undefined) {
+					const next = Uint32Array.from([
+						...route.prefix,
+						...route.round.proposals.slice(0, verdict.accepted).map((item) => item.token),
+						verdict.token,
+					])
+					const stamp = computePrefixStamp(next)
+					live.tokens = next
+					live.stamp = Array.from(stamp, (byte) => byte.toString(16).padStart(2, '0')).join('')
+				} else if (verdict.status === 'settled') {
+					live.tokens = undefined
+					live.stamp = undefined
+				}
+			} else if (tag === 0xff && route.prefill !== undefined) {
+				live.tokens = undefined
+				live.stamp = undefined
+			}
+			return reply
+		} finally {
+			turn.resolve()
+		}
+	}
+}
+
+/**
+ * Creates the calling side of a peer: it probes a remote backbone, prefills on it, and verifies
+ * drafted rounds on it through a handler.
+ *
+ * @remarks
+ * Throws a `InferError` with the `ARGUMENT` code when `options.handler` is no function,
+ * `options.binding` is no 8-byte `Uint8Array`, or `options.timeout` is no duration
+ * `@orkestrel/timeout` accepts.
+ *
+ * @param options - The handler that carries each frame, the binding key every frame carries, and the
+ * milliseconds one call may take
+ * @returns The peer
+ *
+ * @example
+ * ```ts
+ * const peer = createPeer({ handler, binding, timeout: 5_000 })
+ * const { link } = await peer.probe()
+ * ```
+ */
+export function createPeer(options: PeerOptions): Peer {
+	return new Peer(options)
+}
+
+/**
+ * Creates a speculator that drafts on one backbone and verifies on a local or remote verifier.
+ *
+ * @remarks
+ * Throws a `InferError` with the `ARGUMENT` code when `options.count` is no positive integer,
+ * `options.margin` is negative or not finite, or the verifier has no `couple` function, and with
+ * the `UNSUPPORTED` code when the drafter's forward leaves `draft` out.
+ *
+ * @param options - The drafter, the verifier, the most proposals per round, the early-stop margin,
+ * the listeners, and the handler of their errors
+ * @returns The speculator
+ *
+ * @example
+ * ```ts
+ * const speculator = createSpeculator({ drafter, verifier: target, count: 4 })
+ * const tokens = await Array.fromAsync(speculator.generate(prompt, { limit: 8 }))
+ * ```
+ */
+export function createSpeculator(options: SpeculatorOptions): Speculator {
+	return new Speculator(options)
 }

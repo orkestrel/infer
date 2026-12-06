@@ -1,7 +1,7 @@
 import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
 import { requireValue } from '@orkestrel/test'
-import { CACHE_PIECE, CACHE_STORES, CachedSource, extractPieceBytes } from '@src/browser'
-import { digestBytes, HTTPSource, PIECE_LIMIT } from '@src/core'
+import { CACHE_PIECE, CACHE_STORES, CachedSource } from '@src/browser'
+import { digestBytes, extractPieceBytes, HTTPSource, PIECE_LIMIT } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { createRangeFetch } from '../../../setup.js'
 

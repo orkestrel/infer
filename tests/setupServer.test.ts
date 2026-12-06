@@ -12,13 +12,13 @@ import {
 	createSerialExecutor,
 	digestBytes,
 	KernelForward,
+	PortForward,
 	Qwen35Parser,
 	readArchitecture,
 	readGGUFHeader,
 	SerialExecutor,
 	ThreadExecutor,
 } from '@src/core'
-import { ThreadForward } from '@src/server'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
@@ -423,7 +423,7 @@ describe('setupServer thread forward helpers', () => {
 			onTestFinished(() => thread.backbone.destroy())
 			expect(recorded.forward).toBeInstanceOf(KernelForward)
 			expect(recorded.options.context.limit).toBe(limit)
-			expect(thread.forward).toBeInstanceOf(ThreadForward)
+			expect(thread.forward).toBeInstanceOf(PortForward)
 			const check = passCheck
 			expect(passCheck()).toBeUndefined()
 			expect(
@@ -434,10 +434,10 @@ describe('setupServer thread forward helpers', () => {
 			).toBe(true)
 			const bound = await bindThreadForward({ host: { size: 2 } })(thread.options)
 			onTestFinished(() => bound.destroy())
-			expect(bound).toBeInstanceOf(ThreadForward)
+			expect(bound).toBeInstanceOf(PortForward)
 			const recordedForward = await createRecordedThreadForward(thread.options)
 			onTestFinished(() => recordedForward.forward.destroy())
-			expect(recordedForward.forward).toBeInstanceOf(ThreadForward)
+			expect(recordedForward.forward).toBeInstanceOf(PortForward)
 			expect(recordedForward.posted.count).toBe(1)
 		},
 	)
@@ -448,7 +448,7 @@ describe('setupServer thread forward helpers', () => {
 		channel.port.postMessage({ context: {} })
 		await waitForCondition('the worker refuses its setup', () => channel.replies.count === 1)
 		expect(channel.replies.calls).toStrictEqual([
-			[{ error: expect.stringContaining('received no setup') }],
+			[{ error: { code: 'ARGUMENT', message: expect.stringContaining('outside its protocol') } }],
 		])
 		expect(Atomics.load(channel.stop, 0)).toBe(0)
 	})

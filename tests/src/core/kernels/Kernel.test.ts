@@ -3,13 +3,16 @@ import { captureError, requireValue } from '@orkestrel/test'
 import {
 	addRows,
 	addScaledSlice,
+	biasRows,
 	buildKernel,
 	buildVisionAttendArguments,
 	compileKernel,
 	computeActivationOffset,
 	computeChannels,
 	computeMemoryLayout,
+	computeTableGELU,
 	computeVisionLayout,
+	copyRows,
 	createSerialExecutor,
 	gateRows,
 	isInferError,
@@ -18,11 +21,13 @@ import {
 	readExport,
 	readFloatBits,
 	widenTensor,
+	writeLayerNormRows,
 	writeNormedRows,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	attendReferenceRows,
+	buildGELUProbes,
 	buildPassMatrix,
 	buildTinyBase,
 	buildTinyProjector,
@@ -34,6 +39,7 @@ import {
 	TINY_PROJECTORS,
 	createBlockContext,
 	createContext,
+	createVisionContext,
 	matchesBits,
 	PARITY_DIGEST,
 	readRegion,
@@ -45,7 +51,81 @@ import {
 	TINY_HYBRID_ARCHITECTURE,
 } from '../../../setup.js'
 
+const ACTIVATE = { target: 0, length: 1027 }
+const BIAS = { bias: 4 * 1100, target: 1200, width: 19, count: 5 }
+const CENTER = {
+	gain: 4 * 1300,
+	bias: 4 * 1320,
+	source: 1400,
+	target: 1500,
+	rows: 5,
+	width: 19,
+	epsilon: 1e-6,
+}
+const IN_PLACE = { ...CENTER, source: 1700, target: 1700 }
+const COPY = { source: 2000, target: 2100, width: 7, count: 4, stride: 9, pitch: 11 }
+
 describe('Kernel', () => {
+	it.each([true, false])(
+		'runs activate, bias, center, and copy by shares, compiled and uncompiled, to the bits of their references, strict %s',
+		(strict) => {
+			const compiled = createVisionContext({ strict })
+			const plain = createVisionContext({ strict, compiled: false })
+			const reference = createVisionContext({ strict, compiled: false })
+			const probes = buildGELUProbes()
+			const inputs = probes.subarray(probes.length - ACTIVATE.length)
+			for (const context of [compiled, plain, reference]) {
+				new Uint32Array(context.memory.buffer).set(inputs, ACTIVATE.target)
+			}
+			for (const kernel of [new Kernel(compiled), new Kernel(plain)]) {
+				kernel.activate(ACTIVATE, 0, 513)
+				kernel.activate(ACTIVATE, 513, ACTIVATE.length)
+				kernel.bias(BIAS, 0, 2)
+				kernel.bias(BIAS, 2, BIAS.count)
+				kernel.center(CENTER, 0, 3)
+				kernel.center(CENTER, 3, CENTER.rows)
+				kernel.center(IN_PLACE, 0, IN_PLACE.rows)
+				kernel.copy(COPY, 0, 1)
+				kernel.copy(COPY, 1, COPY.count)
+			}
+			const layout = computeVisionLayout(reference.projector, reference.limit)
+			const view = new Float32Array(reference.memory.buffer)
+			const words = new Uint32Array(reference.memory.buffer)
+			const table = view.slice(layout.table, layout.table + 0x1_0000)
+			const activated = Float32Array.from(view.subarray(0, ACTIVATE.length), (value, at) =>
+				computeTableGELU(table, value, words[at] ?? 0),
+			)
+			view.set(activated, ACTIVATE.target)
+			biasRows(reference.memory, 4 * BIAS.target, BIAS.bias, BIAS.width, 0, BIAS.count)
+			writeLayerNormRows(view, 1300, 1320, 1400, 1500, 5, 19, 1e-6)
+			writeLayerNormRows(view, 1300, 1320, 1700, 1700, 5, 19, 1e-6)
+			copyRows(reference.memory, 4 * 2100, 4 * 2000, 4 * 7, 4 * 11, 4 * 9, 0, 4)
+			const expected = readRegion(reference.memory, 0, layout.table)
+			const untouched = createVisionContext({ strict, compiled: false })
+			expect(matchesBits(readRegion(compiled.memory, 0, layout.table), expected)).toBe(true)
+			expect(matchesBits(readRegion(plain.memory, 0, layout.table), expected)).toBe(true)
+			expect(matchesBits(readRegion(untouched.memory, 0, layout.table), expected)).toBe(false)
+		},
+	)
+
+	it('refuses activate on a decoder context, a center partial overlap, an upward copy overlap, and shares outside the command, with ARGUMENT', () => {
+		const vision = new Kernel(createVisionContext({ compiled: false }))
+		const decoder = new Kernel(createContext({ compiled: false }))
+		const refusals = [
+			captureError(() => decoder.activate({ target: 0, length: 4 }, 0, 4)),
+			captureError(() => vision.center({ ...CENTER, target: 1410 }, 0, CENTER.rows)),
+			captureError(() => vision.copy({ ...COPY, target: 2005 }, 0, COPY.count)),
+			captureError(() => vision.activate(ACTIVATE, 0, ACTIVATE.length + 1)),
+			captureError(() => vision.bias(BIAS, 3, 2)),
+			captureError(() => vision.center(CENTER, 0, CENTER.rows + 1)),
+			captureError(() => vision.copy(COPY, 0, COPY.count + 1)),
+		]
+		expect(() => vision.copy(COPY, 0, COPY.count)).not.toThrow()
+		expect(refusals.map((fault) => (isInferError(fault) ? fault.code : fault))).toStrictEqual(
+			Array.from({ length: 7 }, () => 'ARGUMENT'),
+		)
+	})
+
 	it('runs a delta block convolution and delta rule through their references, whole or by share, with a module or without', () => {
 		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the tiny hybrid delta blocks')
 		const channels = computeChannels(delta)
@@ -420,17 +500,14 @@ describe('Kernel', () => {
 	})
 
 	it.each([
-		{ format: 'Q8_0' as const, relaxedDot: false },
-		{ format: 'Q5_0' as const, relaxedDot: false },
-		{ format: 'Q5_0' as const, relaxedDot: true },
-		{ format: 'Q4_K' as const, relaxedDot: false },
-		{ format: 'Q4_K' as const, relaxedDot: true },
-		{ format: 'Q6_K' as const, relaxedDot: false },
-		{ format: 'Q6_K' as const, relaxedDot: true },
+		{ format: 'Q8_0' as const },
+		{ format: 'Q5_0' as const },
+		{ format: 'Q4_K' as const },
+		{ format: 'Q6_K' as const },
 	])(
-		'runs count=1 fast GEMV for $format (relaxedDot=$relaxedDot) across tail row shapes and extreme i8 values within 1e-5 of strict',
-		({ format, relaxedDot }) => {
-			const fastModule = new WebAssembly.Module(buildKernel(false, false, relaxedDot))
+		'runs count=1 fast GEMV for $format across tail row shapes and extreme i8 values within 1e-5 of strict',
+		({ format }) => {
+			const fastModule = new WebAssembly.Module(buildKernel(false, false))
 			for (const [rows, start, end] of [
 				[1, 0, 1],
 				[2, 0, 2],

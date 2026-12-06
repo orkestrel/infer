@@ -1,93 +1,127 @@
-import { Adapter, isAdapterOptions } from '@src/core'
-import { adapterToOptions, collectForwardBuffers } from '@src/server'
+import { collectBackwardBuffers, readNodeHost } from '@src/server'
+import { availableParallelism, totalmem } from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { buildAdapterPair, TINY_ARCHITECTURE } from '../../setup.js'
 
-describe('adapterToOptions', () => {
-	it('projects a live Adapter into a plain structured-cloneable AdapterOptions record', () => {
-		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)
-		const base = 'b'.repeat(64)
-		const adapter = new Adapter({
-			digest: 'a'.repeat(64),
-			family: 'llama',
-			alpha: 4,
-			base,
-			scale: 0.5,
-			pairs: [pair],
-		})
-		const projected = adapterToOptions(adapter)
-		expect(isAdapterOptions(projected)).toBe(true)
-		expect(projected).toStrictEqual({
-			digest: adapter.digest,
-			family: 'llama',
-			alpha: 4,
-			base,
-			scale: 0.5,
-			pairs: [
-				{
-					name: pair.name,
-					layer: pair.layer,
-					group: pair.group,
-					slot: pair.slot,
-					target: pair.target,
-					columns: pair.columns,
-					rows: pair.rows,
-					rank: pair.rank,
-					alpha: pair.alpha,
-					down: pair.down,
-					up: pair.up,
-				},
-			],
-		})
-		expect(structuredClone(projected)).toStrictEqual(projected)
-		const unbound = new Adapter({
-			digest: 'c'.repeat(64),
-			family: 'llama',
-			alpha: 4,
-			pairs: [pair],
-		})
-		expect('base' in adapterToOptions(unbound)).toBe(false)
+describe('collectBackwardBuffers', () => {
+	it('lists no buffer for an absent value, a finite number, and a step reading', () => {
+		expect(collectBackwardBuffers(undefined)).toStrictEqual([])
+		expect(collectBackwardBuffers(0.25)).toStrictEqual([])
+		expect(collectBackwardBuffers({ loss: 1.5, count: 4 })).toStrictEqual([])
+	})
+
+	it('lists the buffers of a parameter state list in values, first, second order for each state', () => {
+		const one = {
+			name: 'a',
+			shape: [2],
+			values: new Float32Array(2),
+			first: new Float32Array(2),
+			second: new Float32Array(2),
+		}
+		const two = {
+			name: 'b',
+			shape: [3],
+			values: new Float32Array(3),
+			first: new Float32Array(3),
+			second: new Float32Array(3),
+		}
+		expect(collectBackwardBuffers([one, two])).toStrictEqual([
+			one.values.buffer,
+			one.first.buffer,
+			one.second.buffer,
+			two.values.buffer,
+			two.first.buffer,
+			two.second.buffer,
+		])
+		expect(collectBackwardBuffers([])).toStrictEqual([])
+	})
+
+	it("lists each pair's down and up buffers of an adapter options record", () => {
+		const first = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)
+		const second = buildAdapterPair(TINY_ARCHITECTURE, 1, 'ffn_gate', 2, 4, 11)
+		expect(
+			collectBackwardBuffers({
+				digest: 'a'.repeat(64),
+				family: 'llama',
+				alpha: 4,
+				pairs: [first, second],
+			}),
+		).toStrictEqual([first.down.buffer, first.up.buffer, second.down.buffer, second.up.buffer])
+	})
+
+	it("lists each entry's values buffer of a section options record", () => {
+		const head = new Float32Array(16)
+		const tail = new Float32Array(16)
+		expect(
+			collectBackwardBuffers({
+				digest: 'b'.repeat(64),
+				family: 'llama',
+				entries: [
+					{
+						name: 'blk.0.attn_q.weight',
+						layer: 0,
+						target: 'attn_q',
+						rows: 4,
+						columns: 4,
+						values: head,
+					},
+					{
+						name: 'blk.1.attn_k.weight',
+						layer: 1,
+						target: 'attn_k',
+						rows: 4,
+						columns: 4,
+						values: tail,
+					},
+				],
+			}),
+		).toStrictEqual([head.buffer, tail.buffer])
+	})
+
+	it('lists a buffer two arrays share once, in first-seen order', () => {
+		const buffer = new ArrayBuffer(32)
+		const state = {
+			name: 'shared',
+			shape: [4],
+			values: new Float32Array(buffer, 0, 4),
+			first: new Float32Array(buffer, 16, 4),
+			second: new Float32Array(4),
+		}
+		expect(collectBackwardBuffers([state])).toStrictEqual([buffer, state.second.buffer])
+	})
+
+	it('leaves a SharedArrayBuffer out, because a transfer cannot move it', () => {
+		const shared = new Float32Array(new SharedArrayBuffer(16))
+		const state = {
+			name: 'mixed',
+			shape: [4],
+			values: shared,
+			first: new Float32Array(4),
+			second: shared,
+		}
+		expect(collectBackwardBuffers([state])).toStrictEqual([state.first.buffer])
 	})
 })
 
-describe('collectForwardBuffers', () => {
-	it("lists a logits array's buffer, and none for an absent value", () => {
-		const logits = new Float32Array(9)
-		expect(collectForwardBuffers(logits)).toStrictEqual([logits.buffer])
-		expect(collectForwardBuffers(undefined)).toStrictEqual([])
+describe('readNodeHost', () => {
+	it('returns the reading itself, not a promise', () => {
+		const reading = readNodeHost()
+		expect(reading).not.toBeInstanceOf(Promise)
+		expect(Object.keys(reading).toSorted()).toStrictEqual(['isolated', 'memory', 'simd', 'threads'])
 	})
 
-	it("lists every array's buffer of a round, a prefill, and a cache copy, in order", () => {
-		const state = new Float32Array(4)
-		const logits = new Float32Array(9)
-		const window = new Float32Array(3)
-		const matrix = new Float32Array(16)
-		const key = new Float32Array(8)
-		const value = new Float32Array(8)
-		const delta = { past: 1, windows: [window], matrices: [matrix] }
-		expect(
-			collectForwardBuffers({ states: [state], logits: [logits], state: delta }),
-		).toStrictEqual([state.buffer, logits.buffer, window.buffer, matrix.buffer])
-		expect(collectForwardBuffers({ states: [state], logits })).toStrictEqual([
-			state.buffer,
-			logits.buffer,
-		])
-		expect(collectForwardBuffers({ rows: 1, keys: [key], values: [value], delta })).toStrictEqual([
-			key.buffer,
-			value.buffer,
-			window.buffer,
-			matrix.buffer,
-		])
+	it('reads the threads from the logical processors, leaving one for the caller', () => {
+		const processors = availableParallelism()
+		expect(readNodeHost().threads).toBe(processors >= 2 ? processors - 1 : 1)
 	})
 
-	it('lists a buffer two arrays share once, and leaves a shared buffer out', () => {
-		const buffer = new ArrayBuffer(32)
-		const shared = new Float32Array(new SharedArrayBuffer(16))
-		expect(
-			collectForwardBuffers({
-				states: [new Float32Array(buffer, 0, 4), new Float32Array(buffer, 16, 4), shared],
-				logits: [],
-			}),
-		).toStrictEqual([buffer])
+	it('reads the memory as the total bytes the host holds', () => {
+		expect(readNodeHost().memory).toBe(totalmem())
+	})
+
+	it('reads isolation from the shared buffer and SIMD from the kernel modules', () => {
+		const reading = readNodeHost({})
+		expect(reading.isolated).toBe(typeof SharedArrayBuffer === 'function')
+		expect(['relaxed', 'fixed', 'none']).toContain(reading.simd)
 	})
 })

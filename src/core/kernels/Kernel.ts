@@ -1,7 +1,11 @@
 import type {
+	ActivateCommand,
 	AddCommand,
 	AttendCommand,
+	BiasCommand,
+	CenterCommand,
 	ConvolveCommand,
+	CopyCommand,
 	DecayCommand,
 	ExecutorContext,
 	ExpertCommand,
@@ -21,9 +25,14 @@ import {
 	addRows,
 	alignOffset,
 	attendRows,
+	biasRows,
+	buildActivateArguments,
 	buildAddArguments,
 	buildAttendArguments,
+	buildBiasArguments,
+	buildCenterArguments,
 	buildConvolveArguments,
+	buildCopyArguments,
 	buildDecayArguments,
 	buildExpertArguments,
 	buildGateArguments,
@@ -46,8 +55,10 @@ import {
 	computeQ6_KDot,
 	computeQ8_0Dot,
 	computeRowScale,
+	computeTableGELU,
 	computeVisionRuns,
 	convolveRows,
+	copyRows,
 	decayRows,
 	forwardExperts,
 	gateRows,
@@ -62,6 +73,7 @@ import {
 	renderMultiplyTransposeExport,
 	rotateRows,
 	scatterExpertRows,
+	writeLayerNormRows,
 	writeUnitRows,
 } from '../helpers.js'
 
@@ -73,7 +85,8 @@ import {
  * otherwise runs the TypeScript reference kernels: `multiplyRows` for `F32` weights,
  * `multiplyBF16Rows` for `BF16` weights, `multiplyBlockRows` over each block format's reference for
  * the block formats, `quantizeQ8_0Row` and `quantizeQ8_KRow`, `attendRows`, `gateRows`,
- * `convolveRows`, and `recurRows`. The block
+ * `convolveRows`, `recurRows`, `computeTableGELU` over the memory's table, `biasRows`,
+ * `writeLayerNormRows`, and `copyRows`. The block
  * references, the gate's, the convolution's, and the delta rule's write the bits the module writes.
  * A multiply whose `ACTIVATION_FORMATS` format quantizes reads the rows `quantize` wrote, so
  * call `quantize` with the command before its shares. Construction refuses a context the kernels
@@ -406,6 +419,90 @@ export class Kernel {
 			return
 		}
 		addRows(this.#context.memory, ...values, start, end)
+	}
+
+	/**
+	 * Applies the table GELU in place over elements `[start, end)` of a vision encoder's slice.
+	 *
+	 * @param command - The activation command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	activate(command: ActivateCommand, start: number, end: number): void {
+		const values = buildActivateArguments(this.#context, command)
+		checkShare(start, end, command.length)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'activate')(...values, start, end)
+			return
+		}
+		const [target, table] = values
+		const { buffer } = this.#context.memory
+		const view = new Float32Array(buffer)
+		const bits = new Uint32Array(buffer)
+		const entries = new Float32Array(buffer, table, 0x1_0000)
+		for (let element = target / 4 + start; element < target / 4 + end; element += 1) {
+			view[element] = computeTableGELU(entries, view[element] ?? 0, bits[element] ?? 0)
+		}
+	}
+
+	/**
+	 * Adds a bias vector in place to rows `[start, end)`.
+	 *
+	 * @param command - The bias command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	bias(command: BiasCommand, start: number, end: number): void {
+		const values = buildBiasArguments(this.#context, command)
+		checkShare(start, end, command.count)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'bias')(...values, start, end)
+			return
+		}
+		biasRows(this.#context.memory, ...values, start, end)
+	}
+
+	/**
+	 * Runs layer normalization with gain and bias over rows `[start, end)`.
+	 *
+	 * @param command - The layer normalization command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	center(command: CenterCommand, start: number, end: number): void {
+		const values = buildCenterArguments(this.#context, command)
+		checkShare(start, end, command.rows)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'center')(...values, start, end)
+			return
+		}
+		writeLayerNormRows(
+			new Float32Array(this.#context.memory.buffer),
+			command.gain / 4,
+			command.bias / 4,
+			command.source + start * command.width,
+			command.target + start * command.width,
+			end - start,
+			command.width,
+			command.epsilon,
+		)
+	}
+
+	/**
+	 * Copies rows `[start, end)` of kernel memory, keeping every bit pattern.
+	 *
+	 * @param command - The row copy command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	copy(command: CopyCommand, start: number, end: number): void {
+		const values = buildCopyArguments(this.#context, command)
+		checkShare(start, end, command.count)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'copy')(...values, start, end)
+			return
+		}
+		copyRows(this.#context.memory, ...values, start, end)
 	}
 
 	/**
