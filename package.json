@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/infer",
-	"version": "0.0.5",
+	"version": "0.0.6",
 	"description": "The @orkestrel/infer package.",
 	"keywords": [],
 	"homepage": "https://github.com/orkestrel/infer#readme",
@@ -108,7 +108,7 @@
 		"@orkestrel/process": "^0.0.25",
 		"@orkestrel/scaffold": "^0.0.158",
 		"@orkestrel/study": "^0.0.35",
-		"@orkestrel/test": "^0.0.55",
+		"@orkestrel/test": "^0.0.56",
 		"@types/node": "^24.19.4",
 		"@vitest/browser-playwright": "^5.1.2",
 		"oxfmt": "^0.81.0",
