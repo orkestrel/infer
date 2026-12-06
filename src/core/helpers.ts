@@ -162,7 +162,7 @@ import type {
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
 import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
-import { isWGSLError } from '@orkestrel/wgsl'
+import { computeWGSLGrid, isWGSLError, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	admitValue,
 	attempt,
@@ -305,7 +305,6 @@ import {
 	PASS_GEMM_TILE,
 	PASS_TILE,
 	PASS_SELECT_LIMIT,
-	PASS_USAGE,
 	PASS_WORKGROUP,
 	SAMPLER_SELECTION_LIMIT,
 	SECTION_FORMATS,
@@ -22179,15 +22178,18 @@ export function computePassGroups(
 	total: number,
 	limits: DeviceLimits,
 ): readonly [x: number, y: number, z: number] {
-	const x = Math.max(1, Math.min(total, limits.groups))
-	const y = Math.max(1, Math.ceil(total / x))
-	if (y > limits.groups) {
-		throw new InferError(
-			`A pass of ${total} workgroups passes the device's ${limits.groups} on each of two axes.`,
-			{ code: 'DEVICE', context: { total, groups: limits.groups } },
-		)
+	if (total <= 0) return [1, 1, 1]
+	try {
+		return computeWGSLGrid(total, limits.groups)
+	} catch (cause) {
+		if (isWGSLError(cause) && cause.code === 'LIMIT') {
+			throw new InferError(
+				`A pass of ${total} workgroups passes the device's ${limits.groups} on each of two axes.`,
+				{ code: 'DEVICE', context: { total, groups: limits.groups }, cause },
+			)
+		}
+		throw cause
 	}
-	return [x, y, 1]
 }
 
 /**
@@ -30012,7 +30014,9 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
 	if (program === 'attend') {
-		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
+		const fast = (parameters[14] ?? 0) === 1
+		const slot = dispatch.bindings.length > 1
+		return { program, entry: fast ? (slot ? 'slotFast' : 'fast') : slot ? 'slot' : 'main' }
 	}
 	if (program === 'convolve') {
 		return { program, entry: dispatch.bindings.length > 2 ? 'slot' : 'main' }
@@ -30035,9 +30039,10 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * gate` into `expertGate.main`, and `route(main) + route(tally)` into `route.combined` (matching
  * `copy.main` `bindings.length === 1` so `copy.slot` batched passes never fuse). When
  * `options.strict` is `false`, also promotes eligible passes to `multiply.fast` (and up to `16`
- * activation rows on `Q8_0`), `multiply.gateFast`, `expert.fast`, `expertGate.fast`, and
- * `routeFused` (requiring format-specific weight, scale, and span alignment and block or column
- * divisibility). Never fuses past LoRA dispatches or across submission boundaries.
+ * activation rows on `Q8_0`), `multiply.gateFast`, `expert.fast`, `expertGate.fast`,
+ * `attend.fast`/`attend.slotFast`, and `routeFused` (requiring format-specific weight, scale, and
+ * span alignment and block or column divisibility). Never fuses past LoRA dispatches or across
+ * submission boundaries.
  *
  * @param passes - Ordered passes within one submission window
  * @param options - Device limits and strictness toggle
@@ -30728,6 +30733,14 @@ export function fusePasses(
 				continue
 			}
 		}
+		if (!strict && p0.program === 'attend' && (p0.parameters[14] ?? 0) === 0) {
+			output.push({
+				...p0,
+				parameters: [...p0.parameters.slice(0, 14), 1],
+			})
+			cursor[0] = i + 1
+			continue
+		}
 
 		output.push(p0)
 		cursor[0] = i + 1
@@ -30740,8 +30753,8 @@ export function fusePasses(
  * mapped to the parameter at its word offset, and 0 where the parameters end first.
  *
  * @remarks
- * A parameter past the struct's last member is dropped, so the selector word a `rotate`, `route`, or
- * `expert` pass carries at index 9, 12, or 15 never reaches its uniform block.
+ * A parameter past the struct's last member is dropped, so the selector word a `rotate`, `route`,
+ * `attend`, or `expert` pass carries at index 9, 12, 14, or 15 never reaches its uniform block.
  *
  * @param struct - The program's uniform struct
  * @param parameters - The pass's parameters, in member order
@@ -32098,7 +32111,7 @@ export function resolveRequiredLimits(
 export function createPassBuffer(device: GPUDevice, size: number): GPUBuffer {
 	return device.createBuffer({
 		size: alignOffset(Math.max(size, 16), 16),
-		usage: PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination,
+		usage: WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination,
 	})
 }
 
@@ -32161,11 +32174,11 @@ export function matchesDeltaStamp(state: DeltaState, stamp: Float32Array): boole
  * @param options - Optional borrowed device, adapter request, device limits, and feature toggles
  * @param subject - Human-readable engine subject used in refusal messages
  * @param signal - Cancels device acquisition
- * @returns A `[device, owned]` tuple where `owned` is `true` for a newly requested device and `false` for a borrowed device
+ * @returns A `[device, owned, languages]` tuple where `owned` is `true` for a newly requested device, `false` for a borrowed device, and `languages` holds the resolved WGSL language features
  *
  * @example
  * ```ts
- * const [device, owned] = await resolveGraphicsDevice({ device: borrowed }, 'The graphics forward')
+ * const [device, owned, languages] = await resolveGraphicsDevice({ device: borrowed }, 'The graphics forward')
  * owned // false
  * ```
  */
@@ -32173,16 +32186,23 @@ export async function resolveGraphicsDevice(
 	options: GraphicsDeviceOptions,
 	subject: string,
 	signal?: AbortSignal,
-): Promise<readonly [device: GPUDevice, owned: boolean]> {
+): Promise<
+	readonly [
+		device: GPUDevice,
+		owned: boolean,
+		languages: ReadonlySet<string> | readonly string[] | undefined,
+	]
+> {
 	checkSignal(signal, subject)
-	if (options.device !== undefined) {
-		return [options.device, false]
-	}
 	const host: { readonly gpu?: GPU } | undefined =
 		typeof globalThis.navigator === 'object' && globalThis.navigator !== null
 			? globalThis.navigator
 			: undefined
 	const gpu = host?.gpu
+	const languages = options.languages ?? gpu?.wgslLanguageFeatures
+	if (options.device !== undefined) {
+		return [options.device, false, languages]
+	}
 	if (gpu === undefined) {
 		throw new InferError(`The host offers no WebGPU, which ${subject.toLowerCase()} runs on.`, {
 			code: 'HOST',
@@ -32210,7 +32230,7 @@ export async function resolveGraphicsDevice(
 				cause,
 			})
 		})
-	return [device, true]
+	return [device, true, languages]
 }
 
 /**

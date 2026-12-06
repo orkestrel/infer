@@ -1,4 +1,4 @@
-import type { WGSLSessionInterface } from '@orkestrel/wgsl'
+import type { WGSLBatchInterface, WGSLSessionInterface } from '@orkestrel/wgsl'
 import type {
 	Digest,
 	EncoderInterface,
@@ -77,6 +77,13 @@ export class GraphicsEncoder implements EncoderInterface {
 	 */
 	constructor(device: GPUDevice, options: GraphicsEncoderOptions) {
 		const { context, weights, digest, features } = options
+		const languages =
+			options.languages ??
+			(typeof navigator === 'object' &&
+			navigator !== null &&
+			navigator.gpu?.wgslLanguageFeatures !== undefined
+				? navigator.gpu.wgslLanguageFeatures
+				: undefined)
 		checkVisionContext(context)
 		if (!SHA256_PATTERN.test(digest)) {
 			throw new InferError(
@@ -130,6 +137,7 @@ export class GraphicsEncoder implements EncoderInterface {
 		const shader = readShaderFeatures(device, context.strict, features)
 		this.#session = createWGSLSession(device, {
 			extensions: { f16: shader.f16, subgroups: shader.subgroups },
+			...(languages === undefined ? {} : { languages }),
 		})
 		this.#stateBuffer = createPassBuffer(device, stateBytes)
 		this.#weightsBuffer = createPassBuffer(device, weightBytes)
@@ -237,37 +245,21 @@ export class GraphicsEncoder implements EncoderInterface {
 		}
 	}
 
-	// Records one batch of passes and submits it, aborting the batch when a pass refuses.
-	#submit(statements: VisionStatementMap, passes: readonly VisionPassDispatch[]): void {
+	// Records one chunk of vision passes on the open batch.
+	#encodePasses(
+		batch: WGSLBatchInterface,
+		statements: VisionStatementMap,
+		passes: readonly VisionPassDispatch[],
+	): void {
 		const buffers = [this.#stateBuffer, this.#weightsBuffer, this.#anglesBuffer]
-		const batch = this.#session.batch()
-		try {
-			for (const pass of passes) {
-				const statement = statements[resolveVisionProgram(pass)]
-				const { program } = statement
-				batch.encode(
-					statement.bind(buildVisionBuffers(program, pass, buffers)),
-					buildVisionValues(program.uniform.struct, pass.parameters),
-					pass.groups,
-				)
-			}
-			batch.submit()
-		} catch (cause) {
-			batch.abort()
-			throw cause
-		}
-	}
-
-	// Reads the output rows in a batch of their own, resolving once the device has run every batch.
-	async #read(size: number, signal: AbortSignal | undefined): Promise<ArrayBuffer> {
-		const batch = this.#session.batch()
-		try {
-			const output = batch.read(this.#stateBuffer, 4 * this.#layout.output, size)
-			const [, bytes] = await Promise.all([batch.execute(signal), output])
-			return bytes
-		} catch (cause) {
-			batch.abort()
-			throw cause
+		for (const pass of passes) {
+			const statement = statements[resolveVisionProgram(pass)]
+			const { program } = statement
+			batch.encode(
+				statement.bind(buildVisionBuffers(program, pass, buffers)),
+				buildVisionValues(program.uniform.struct, pass.parameters),
+				pass.groups,
+			)
 		}
 	}
 
@@ -303,16 +295,8 @@ export class GraphicsEncoder implements EncoderInterface {
 		writePatchRows(this.#patchScratch, 0, image, projector)
 		const positions = computePatchPositions(this.#positionTable, 0, projector, columns, rows)
 		const angles = computePatchAngles(dimension / heads, columns, rows, merge)
-		const queue = this.#device.queue
-		queue.writeBuffer(
-			this.#stateBuffer,
-			0,
-			this.#patchScratch.subarray(0, count * 3 * patch * patch),
-		)
-		queue.writeBuffer(this.#stateBuffer, 4 * this.#layout.attended, positions)
-		queue.writeBuffer(this.#anglesBuffer, 0, angles)
 
-		// Each submission holds up to 6 blocks, the stem before the first and the head after the last.
+		// Each flush holds up to 6 blocks, the stem before the first and the head after the last.
 		const sizes = plan.blocks.map((block) => block.length)
 		const chunks = Math.max(1, Math.ceil(sizes.length / 6))
 		const ends = Array.from({ length: chunks }, (_, chunk) =>
@@ -320,21 +304,32 @@ export class GraphicsEncoder implements EncoderInterface {
 				? passes.length
 				: plan.stem.length + sizes.slice(0, (chunk + 1) * 6).reduce((sum, size) => sum + size, 0),
 		)
+		const batch = this.#session.batch()
 		try {
+			batch.write(
+				{ buffer: this.#stateBuffer },
+				this.#patchScratch.subarray(0, count * 3 * patch * patch),
+			)
+			batch.write({ buffer: this.#stateBuffer, offset: 4 * this.#layout.attended }, positions)
+			batch.write({ buffer: this.#anglesBuffer }, angles)
 			for (const [chunk, end] of ends.entries()) {
 				if (chunk > 0) {
+					batch.flush()
 					await yieldTurn()
 					this.#check(signal)
 				}
-				this.#submit(statements, passes.slice(ends[chunk - 1] ?? 0, end))
+				this.#encodePasses(batch, statements, passes.slice(ends[chunk - 1] ?? 0, end))
 			}
-			const values = new Float32Array(await this.#read(4 * tokens * projection, signal))
+			const output = batch.read(this.#stateBuffer, 4 * this.#layout.output, 4 * tokens * projection)
+			const [, bytes] = await Promise.all([batch.execute(signal), output])
+			const values = new Float32Array(bytes)
 			return {
 				grid: image.grid,
 				values,
 				digest: await digestBytes(new Uint8Array(values.buffer)),
 			}
 		} catch (cause) {
+			if (!batch.submitted) batch.abort()
 			throw wrapWGSLError(cause)
 		}
 	}

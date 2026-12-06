@@ -1188,13 +1188,21 @@ export async function createGraphicsForward(
 	options: GraphicsForwardOptions,
 	signal?: AbortSignal,
 ): Promise<SelectForwardInterface & BatchForwardInterface> {
-	const [device, owned] = await resolveGraphicsDevice(options, 'The graphics forward', signal)
+	const [device, owned, languages] = await resolveGraphicsDevice(
+		options,
+		'The graphics forward',
+		signal,
+	)
 	return verifyGraphicsStartup(
 		device,
 		owned,
 		'The graphics forward',
 		async () => {
-			const forward = new GraphicsForward(device, owned ? options : { ...options, device })
+			const forward = new GraphicsForward(device, {
+				...options,
+				...(owned ? {} : { device }),
+				...(languages === undefined ? {} : { languages }),
+			})
 			await forward.warmup()
 			return forward
 		},
@@ -1229,7 +1237,7 @@ export async function createGraphicsBackward(
 	options: GraphicsBackwardOptions,
 	signal?: AbortSignal,
 ): Promise<BackwardInterface> {
-	const [device, owned] = await resolveGraphicsDevice(
+	const [device, owned, languages] = await resolveGraphicsDevice(
 		options,
 		'The graphics backward engine',
 		signal,
@@ -1238,7 +1246,12 @@ export async function createGraphicsBackward(
 		device,
 		owned,
 		'The graphics backward engine',
-		() => new GraphicsBackward(device, owned ? options : { ...options, device }),
+		() =>
+			new GraphicsBackward(device, {
+				...options,
+				...(owned ? {} : { device }),
+				...(languages === undefined ? {} : { languages }),
+			}),
 		signal,
 	)
 }
@@ -1276,7 +1289,11 @@ export async function createGraphicsDrafter(
 	const { strict, limit } = backbone
 	checkCount(count, 'A drafter', 'count')
 	checkSignal(signal, 'The drafter load')
-	const [device, owned] = await resolveGraphicsDevice(input, 'The graphics drafter', signal)
+	const [device, owned, languages] = await resolveGraphicsDevice(
+		input,
+		'The graphics drafter',
+		signal,
+	)
 	try {
 		const [bytes, digest, header] = await readGGUFFile(source, 'The drafter load', signal)
 		const architecture = readDrafterArchitecture(header.metadata)
@@ -1310,6 +1327,7 @@ export async function createGraphicsDrafter(
 					...(input.request === undefined ? {} : { request: input.request }),
 					...(input.limits === undefined ? {} : { limits: input.limits }),
 					...(input.features === undefined ? {} : { features: input.features }),
+					...(languages === undefined ? {} : { languages }),
 				}),
 			signal,
 		)

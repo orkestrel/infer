@@ -6852,10 +6852,10 @@ export type PassFamily = Extract<
  * the `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
  * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
  * stages, `route` its `tally` and `combined` modes, `expert` its `gradient` and `fast` modes,
- * `expertGate` its `main` and `fast` entries, and `copy`, `attend`, `convolve`, and `recur` their
- * GPU-resident batched `slot` entries alongside `main`. Every other member (including fused
- * `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`) keeps the one entry
- * `main`.
+ * `expertGate` its `main` and `fast` entries, `attend` its `main`, `slot`, `fast`, and `slotFast`
+ * entries, and `copy`, `convolve`, and `recur` their GPU-resident batched `slot` entries alongside
+ * `main`. Every other member (including fused `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`,
+ * and `routeFused`) keeps the one entry `main`.
  *
  * @example
  * ```ts
@@ -6876,7 +6876,7 @@ export interface PassEntryMap {
 	/** Names the entries of the `copy` pass program. */
 	readonly copy: 'main' | 'slot'
 	/** Names the entries of the `attend` pass program. */
-	readonly attend: 'main' | 'slot'
+	readonly attend: 'main' | 'slot' | 'fast' | 'slotFast'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
@@ -7588,4 +7588,6 @@ export interface GraphicsDeviceOptions {
 	readonly limits?: Partial<DeviceLimits>
 	/** Holds optional shader feature toggles (`subgroups`, `f16`). */
 	readonly features?: Partial<ShaderFeatures>
+	/** Holds optional WGSL language extensions (such as `navigator.gpu.wgslLanguageFeatures`). */
+	readonly languages?: ReadonlySet<string> | readonly string[]
 }

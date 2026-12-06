@@ -1,10 +1,10 @@
 import type { BatchPage, DeltaState } from '@src/core'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
+import { WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	computeDeltaStamp,
 	createPassBuffer,
 	matchesDeltaStamp,
-	PASS_USAGE,
 	readDeviceLimits,
 	readShaderFeatures,
 	resolveRequiredFeatures,
@@ -218,7 +218,7 @@ describe('createPassBuffer', () => {
 		onTestFinished(() => device.destroy())
 		const buffers = [createPassBuffer(device, 1_000), createPassBuffer(device, 0)]
 		expect(buffers.map((buffer) => buffer.size)).toStrictEqual([1_008, 16])
-		expect(buffers[0]?.usage).toBe(PASS_USAGE.storage | PASS_USAGE.source | PASS_USAGE.destination)
+		expect(buffers[0]?.usage).toBe(WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination)
 	})
 })
 

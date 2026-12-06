@@ -1,8 +1,8 @@
 import type { PassCase } from './setup.js'
 import type { PassDevice } from './setupBrowser.js'
 import { requireValue } from '@orkestrel/test'
-import { createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
-import { createPassBuffer, PASS_USAGE, readArchitecture, readGGUFHeader } from '@src/core'
+import { createWGSLProgram, createWGSLSession, WGSL_MAP, WGSL_USAGE } from '@orkestrel/wgsl'
+import { createPassBuffer, readArchitecture, readGGUFHeader } from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { commands } from 'vitest/browser'
 import {
@@ -155,12 +155,12 @@ describe('recordDevice', () => {
 		device.pushErrorScope('validation')
 		const buffer = device.createBuffer({
 			size: 16,
-			usage: PASS_USAGE.read | PASS_USAGE.destination,
+			usage: WGSL_USAGE.read | WGSL_USAGE.destination,
 		})
 		device.queue.writeBuffer(buffer, 0, Uint32Array.of(7, 8, 9, 10))
 		device.queue.submit([device.createCommandEncoder().finish()])
 		expect(await device.popErrorScope()).toBeNull()
-		await buffer.mapAsync(PASS_USAGE.map)
+		await buffer.mapAsync(WGSL_MAP.read)
 		expect(Array.from(new Uint32Array(buffer.getMappedRange()))).toStrictEqual([7, 8, 9, 10])
 		expect([
 			record.submits.count,
@@ -185,7 +185,7 @@ describe('recordDevice', () => {
 		}
 		const pipeline = device.createComputePipeline(descriptor)
 		const pending = await device.createComputePipelineAsync(descriptor)
-		const buffer = device.createBuffer({ size: 16, usage: PASS_USAGE.storage })
+		const buffer = device.createBuffer({ size: 16, usage: WGSL_USAGE.storage })
 		const group = device.createBindGroup({
 			layout: pipeline.getBindGroupLayout(0),
 			entries: [{ binding: 0, resource: { buffer } }],
@@ -206,7 +206,7 @@ describe('recordDevice', () => {
 		const record = recordDevice(device)
 		device.pushErrorScope('validation')
 		// A buffer that maps and binds as a uniform is invalid.
-		device.createBuffer({ size: 16, usage: PASS_USAGE.read | PASS_USAGE.uniform })
+		device.createBuffer({ size: 16, usage: WGSL_USAGE.read | WGSL_USAGE.uniform })
 		expect(await device.popErrorScope()).toBeInstanceOf(GPUValidationError)
 		expect(record.pops.count).toBe(1)
 	})

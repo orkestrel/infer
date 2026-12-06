@@ -53,7 +53,7 @@ import type {
 	WeightLayout,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
-import { createWGSLSession, isWGSLError } from '@orkestrel/wgsl'
+import { createWGSLSession, isWGSLError, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	ADVANCE_COUNT,
 	ARCHITECTURE_FAMILIES,
@@ -68,7 +68,6 @@ import {
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
 	PASS_SELECT_LIMIT,
-	PASS_USAGE,
 	ROUND_ROWS,
 	VOCABULARY_STRIP,
 } from '../constants.js'
@@ -121,6 +120,7 @@ import {
 	countSequenceRows,
 	createPassBuffer,
 	fusePasses,
+	joinBytes,
 	matchesDeltaStamp,
 	planPasses,
 	readCacheRow,
@@ -388,6 +388,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 		this.#session = createWGSLSession(device, {
 			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+			...(options.languages === undefined ? {} : { languages: options.languages }),
 			uniform: { size: initialUniformBytes },
 		})
 		if (adapter !== undefined && adapterLength !== undefined) {
@@ -729,26 +730,23 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return { ids, logits: pickedLogits }
 	}
 
-	// Records `unrollBuffer` (+ optional expert ledger through `scratch`) readback on one `advance` batch.
+	// Records `unrollBuffer` (+ optional coalesced expert ledger) readback on one `advance` batch.
 	#readUnrollResult(
 		batch: WGSLBatchInterface,
 		unrollBuf: GPUBuffer,
 		unrollBytes: number,
-		scratch: GPUBuffer | undefined,
 		ledgerWindow: readonly [byteOffset: number, byteLength: number] | undefined,
 		ledgerBytes: number,
-		totalReadBytes: number,
-	): Promise<ArrayBuffer> {
-		if (scratch === undefined || ledgerWindow === undefined) {
-			return batch.read(unrollBuf, 0, unrollBytes)
+	): Promise<readonly [unroll: ArrayBuffer, ledger: ArrayBuffer | undefined]> {
+		if (ledgerWindow === undefined) {
+			return batch.read(unrollBuf, 0, unrollBytes).then((unroll) => [unroll, undefined] as const)
 		}
-		batch.copy({ buffer: unrollBuf, offset: 0 }, { buffer: scratch, offset: 0 }, unrollBytes)
-		batch.copy(
-			{ buffer: this.#buffers[0], offset: ledgerWindow[0] },
-			{ buffer: scratch, offset: unrollBytes },
-			ledgerBytes,
-		)
-		return batch.read(scratch, 0, totalReadBytes)
+		return batch
+			.read([
+				{ buffer: unrollBuf, offset: 0, size: unrollBytes },
+				{ buffer: this.#buffers[0], offset: ledgerWindow[0], size: ledgerBytes },
+			])
+			.then(([unroll, ledger]) => [unroll ?? new ArrayBuffer(0), ledger] as const)
 	}
 
 	// Runs `advance` once the commands before it settle.
@@ -796,14 +794,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const ledger = this.#ledgerReadback()
 			const unrollBytes = 8 * count
 			const ledgerBytes = ledger[0]?.[1] ?? 0
-			const totalReadBytes = unrollBytes + ledgerBytes
-			const scratch = ledgerBytes > 0 ? this.#ensureScratchBuffer(totalReadBytes) : undefined
-			const packed = await this.#finishBatches(async (executions) => {
+			const [unrollRaw, ledgerRaw] = await this.#finishBatches(async (executions) => {
 				this.#tokenWord[0] = lastToken
 				const batch = this.#session.batch()
 				try {
+					batch.write({ buffer: state, offset: 4 * (activations + normed) }, this.#tokenWord)
 					this.#clearLedger(batch)
-					this.#device.queue.writeBuffer(state, 4 * (activations + normed), this.#tokenWord)
 					for (let s = 0; s < count; s += 1) {
 						const pos = past + s
 						for (const entry of cache.entries) {
@@ -830,15 +826,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							batch.encode(unroll.copyMain.binding, unroll.copyMain.values, unroll.copyMain.groups)
 						}
 					}
-					const read = this.#readUnrollResult(
-						batch,
-						unrollBuf,
-						unrollBytes,
-						scratch,
-						ledger[0],
-						ledgerBytes,
-						totalReadBytes,
-					)
+					const read = this.#readUnrollResult(batch, unrollBuf, unrollBytes, ledger[0], ledgerBytes)
 					batch.submit()
 					const settled = this.#settle(batch)
 					executions.push(settled)
@@ -849,11 +837,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					throw cause
 				}
 			})
-			if (ledgerBytes > 0) {
-				this.#settleLedger(new Uint32Array(packed.slice(unrollBytes)))
+			if (ledgerRaw !== undefined) {
+				this.#settleLedger(new Uint32Array(ledgerRaw))
 			}
 			check()
-			return this.#unpackSelect(packed, count)
+			return this.#unpackSelect(unrollRaw, count)
 		}
 		const rolling = Array.from(sequence)
 		const ids = new Uint32Array(count)
@@ -955,15 +943,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
 		const maxRotary = Math.max(0, ...prepared.map((item) => item.run.rotarySlice?.byteLength ?? 0))
-		if (maxRotary > 0) this.#ensureRotaryOverrideBuffer(maxRotary)
-		const maxScratch = Math.max(
-			0,
-			...prepared.map((item) => {
-				const live = item.windows.filter(([, length]) => length >= 4)
-				return live.length <= 1 ? 0 : live.reduce((sum, [, length]) => sum + length, 0)
-			}),
-		)
-		if (maxScratch > 0) this.#ensureScratchBuffer(maxScratch)
+		const needRound = prepared.some((item) => item.run.keepDeltaRound === true)
+		if (maxRotary > 0 || needRound) {
+			await this.#scoped('prefill', 0, () => {
+				if (maxRotary > 0) this.#ensureRotaryOverrideBuffer(maxRotary)
+				if (needRound) this.#ensureRoundBuffer()
+			})
+		}
 		const states: Float32Array[] = []
 		const logitsHolder: Array<Float32Array<ArrayBuffer>> = []
 		await this.#finishBatches(async (executions) => {
@@ -1130,172 +1116,171 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		])
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
-		if (roundStep.rotarySlice !== undefined) {
-			this.#ensureRotaryOverrideBuffer(roundStep.rotarySlice.byteLength)
-		}
 		const statesBytes = 4 * count * dimension
 		const perRowBytes =
 			selectPlan === undefined || selLimit === undefined ? 4 * vocabulary : 8 * selLimit
 		const ledger = this.#ledgerReadback()
 		const ledgerBytes = ledger[0]?.[1] ?? 0
 		const totalReadBytes = Math.max(4, statesBytes + count * perRowBytes + ledgerBytes)
-		const staging = this.#ensureScratchBuffer(totalReadBytes)
-		const totalDispatches =
-			roundFused.passes.length + readoutPassLists.reduce((sum, list) => sum + list.length, 0)
-		const packed = await this.#finishBatches(async (executions) => {
-			const { settled, read } = await this.#scoped('verify', totalDispatches, () => {
-				const device = this.#device
-				const [state] = this.#buffers
-				const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
-				const rotaryOverride =
+		const { staging, rotaryOverride, roundBuf } = await this.#scoped(
+			'verify',
+			roundFused.passes.length,
+			() => ({
+				staging: this.#ensureScratchBuffer(totalReadBytes),
+				rotaryOverride:
 					roundStep.rotarySlice === undefined
 						? undefined
-						: this.#ensureRotaryOverrideBuffer(roundStep.rotarySlice.byteLength)
+						: this.#ensureRotaryOverrideBuffer(roundStep.rotarySlice.byteLength),
+				roundBuf: this.#ensureRoundBuffer(),
+			}),
+		)
+		const packed = await this.#finishBatches(async (executions) => {
+			const [state] = this.#buffers
+			const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
+			const buffers = this.#activeBuffers(rotaryOverride)
+			const batch = this.#session.batch()
+			try {
 				if (rotaryOverride !== undefined && roundStep.rotarySlice !== undefined) {
-					device.queue.writeBuffer(rotaryOverride, 0, roundStep.rotarySlice)
+					batch.write({ buffer: rotaryOverride }, roundStep.rotarySlice)
 				}
 				if (roundStep.ids !== undefined && roundStep.ids.length > 0) {
-					device.queue.writeBuffer(
-						state,
-						4 * (activations + normed),
+					batch.write(
+						{ buffer: state, offset: 4 * (activations + normed) },
 						Uint32Array.from(roundStep.ids),
 					)
 				} else if (roundStep.residualRows !== undefined && roundStep.residualRows.byteLength > 0) {
-					device.queue.writeBuffer(state, 4 * (activations + residual), roundStep.residualRows)
+					batch.write(
+						{ buffer: state, offset: 4 * (activations + residual) },
+						roundStep.residualRows,
+					)
 				}
-				const buffers = this.#activeBuffers(rotaryOverride)
-				const roundBuf = this.#ensureRoundBuffer()
-				const batch = this.#session.batch()
-				try {
-					this.#clearLedger(batch)
-					if (snapshotBuf !== undefined) {
-						let snapCursor = 0
-						for (let bIdx = 0; bIdx < deltaBlocks.length; bIdx += 1) {
-							const block = deltaBlocks[bIdx]
-							if (block === undefined) continue
-							if (winBytes > 0) {
-								batch.copy(
-									{ buffer: state, offset: 4 * block.window },
-									{ buffer: snapshotBuf, offset: snapCursor },
-									winBytes,
-								)
-								snapCursor += winBytes
-							}
-							if (matBytes > 0) {
-								batch.copy(
-									{ buffer: state, offset: 4 * block.matrix },
-									{ buffer: snapshotBuf, offset: snapCursor },
-									matBytes,
-								)
-								snapCursor += matBytes
-							}
+				this.#clearLedger(batch)
+				if (snapshotBuf !== undefined) {
+					let snapCursor = 0
+					for (let bIdx = 0; bIdx < deltaBlocks.length; bIdx += 1) {
+						const block = deltaBlocks[bIdx]
+						if (block === undefined) continue
+						if (winBytes > 0) {
+							batch.copy(
+								{ buffer: state, offset: 4 * block.window },
+								{ buffer: snapshotBuf, offset: snapCursor },
+								winBytes,
+							)
+							snapCursor += winBytes
+						}
+						if (matBytes > 0) {
+							batch.copy(
+								{ buffer: state, offset: 4 * block.matrix },
+								{ buffer: snapshotBuf, offset: snapCursor },
+								matBytes,
+							)
+							snapCursor += matBytes
 						}
 					}
-					const groups = roundFused.counts.length > 0 ? roundFused.counts : [0]
-					const groupPlans = groups.reduce<{
+				}
+				const groups = roundFused.counts.length > 0 ? roundFused.counts : [0]
+				const groupPlans = groups.reduce<{
+					readonly start: number
+					readonly deltaRound: number
+					readonly items: ReadonlyArray<{
+						readonly group: number
 						readonly start: number
-						readonly deltaRound: number
-						readonly items: ReadonlyArray<{
-							readonly group: number
-							readonly start: number
-							readonly end: number
-							readonly deltaRoundBase: number
-						}>
-					}>(
-						(acc, size, group) => {
-							const end = acc.start + size
-							const convolves =
-								roundBuf !== undefined && count > 0
-									? roundFused.passes
-											.slice(acc.start, end)
-											.filter((pass) => pass.program === 'convolve').length
-									: 0
-							return {
-								start: end,
-								deltaRound: acc.deltaRound + convolves,
-								items: [
-									...acc.items,
-									{ group, start: acc.start, end, deltaRoundBase: acc.deltaRound },
-								],
-							}
-						},
-						{ start: 0, deltaRound: 0, items: [] },
-					).items
-					for (const item of groupPlans) {
-						const convolveSlots =
+						readonly end: number
+						readonly deltaRoundBase: number
+					}>
+				}>(
+					(acc, size, group) => {
+						const end = acc.start + size
+						const convolves =
 							roundBuf !== undefined && count > 0
 								? roundFused.passes
-										.slice(item.start, item.end)
-										.flatMap((pass, offset) =>
-											pass.program === 'convolve' ? [item.start + offset] : [],
-										)
-								: []
-						const segmentStarts = [item.start, ...convolveSlots]
-						const segmentEnds = [...convolveSlots, item.end]
-						for (const [seg, segStart] of segmentStarts.entries()) {
-							const segEnd = segmentEnds[seg] ?? item.end
-							this.#encodePasses(
-								batch,
-								roundStatements.slice(segStart, segEnd),
-								roundFused.passes.slice(segStart, segEnd),
-								buffers,
-							)
-							if (seg < convolveSlots.length && roundBuf !== undefined) {
-								batch.copy(
-									{ buffer: state, offset: 4 * (activations + projected) },
-									{
-										buffer: roundBuf,
-										offset: 4 * (item.deltaRoundBase + seg) * ROUND_ROWS * deltaStride,
-									},
-									4 * count * deltaStride,
-								)
-							}
+										.slice(acc.start, end)
+										.filter((pass) => pass.program === 'convolve').length
+								: 0
+						return {
+							start: end,
+							deltaRound: acc.deltaRound + convolves,
+							items: [
+								...acc.items,
+								{ group, start: acc.start, end, deltaRoundBase: acc.deltaRound },
+							],
 						}
-						if (item.group < groupPlans.length - 1) batch.flush()
-					}
-					if (statesBytes >= 4) {
-						batch.copy(
-							{ buffer: state, offset: 4 * (activations + normed) },
-							{ buffer: staging, offset: 0 },
-							statesBytes,
-						)
-					}
-					const readSrcByteOff =
-						selectPlan === undefined ? 4 * (activations + logits) : 4 * selectPlan.destination
-					for (let r = 0; r < count; r += 1) {
+					},
+					{ start: 0, deltaRound: 0, items: [] },
+				).items
+				for (const item of groupPlans) {
+					const convolveSlots =
+						roundBuf !== undefined && count > 0
+							? roundFused.passes
+									.slice(item.start, item.end)
+									.flatMap((pass, offset) =>
+										pass.program === 'convolve' ? [item.start + offset] : [],
+									)
+							: []
+					const segmentStarts = [item.start, ...convolveSlots]
+					const segmentEnds = [...convolveSlots, item.end]
+					for (const [seg, segStart] of segmentStarts.entries()) {
+						const segEnd = segmentEnds[seg] ?? item.end
 						this.#encodePasses(
 							batch,
-							readoutStatementLists[r] ?? [],
-							readoutPassLists[r] ?? [],
+							roundStatements.slice(segStart, segEnd),
+							roundFused.passes.slice(segStart, segEnd),
 							buffers,
 						)
-						if (perRowBytes >= 4) {
+						if (seg < convolveSlots.length && roundBuf !== undefined) {
 							batch.copy(
-								{ buffer: state, offset: readSrcByteOff },
-								{ buffer: staging, offset: statesBytes + r * perRowBytes },
-								perRowBytes,
+								{ buffer: state, offset: 4 * (activations + projected) },
+								{
+									buffer: roundBuf,
+									offset: 4 * (item.deltaRoundBase + seg) * ROUND_ROWS * deltaStride,
+								},
+								4 * count * deltaStride,
 							)
 						}
 					}
-					if (ledger[0] !== undefined && ledgerBytes >= 4) {
+					if (item.group < groupPlans.length - 1) batch.flush()
+				}
+				if (statesBytes >= 4) {
+					batch.copy(
+						{ buffer: state, offset: 4 * (activations + normed) },
+						{ buffer: staging, offset: 0 },
+						statesBytes,
+					)
+				}
+				const readSrcByteOff =
+					selectPlan === undefined ? 4 * (activations + logits) : 4 * selectPlan.destination
+				for (let r = 0; r < count; r += 1) {
+					this.#encodePasses(
+						batch,
+						readoutStatementLists[r] ?? [],
+						readoutPassLists[r] ?? [],
+						buffers,
+					)
+					if (perRowBytes >= 4) {
 						batch.copy(
-							{ buffer: state, offset: ledger[0][0] },
-							{ buffer: staging, offset: statesBytes + count * perRowBytes },
-							ledgerBytes,
+							{ buffer: state, offset: readSrcByteOff },
+							{ buffer: staging, offset: statesBytes + r * perRowBytes },
+							perRowBytes,
 						)
 					}
-					const batchRead = batch.read(staging, 0, totalReadBytes)
-					batch.submit()
-					const batchSettled = this.#settle(batch)
-					executions.push(batchSettled)
-					return { settled: batchSettled, read: batchRead }
-				} catch (cause) {
-					if (!batch.submitted) batch.abort()
-					throw cause
 				}
-			})
-			await settled
-			return await read
+				if (ledger[0] !== undefined && ledgerBytes >= 4) {
+					batch.copy(
+						{ buffer: state, offset: ledger[0][0] },
+						{ buffer: staging, offset: statesBytes + count * perRowBytes },
+						ledgerBytes,
+					)
+				}
+				const batchRead = batch.read(staging, 0, totalReadBytes)
+				batch.submit()
+				const batchSettled = this.#settle(batch)
+				executions.push(batchSettled)
+				await batchSettled
+				return await batchRead
+			} catch (cause) {
+				if (!batch.submitted) batch.abort()
+				throw cause
+			}
 		})
 		if (ledgerBytes > 0) {
 			this.#settleLedger(
@@ -1687,7 +1672,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		checkDestroyed(this.#destroyed, 'The forward')
 		const [state] = this.#buffers
 		const buffers = this.#activeBuffers()
-		const scratch = this.#ensureScratchBuffer(moveBytes)
+		const scratch = await this.#scoped('shift', rotatePasses.length, () =>
+			this.#ensureScratchBuffer(moveBytes),
+		)
 		const batch = this.#session.batch()
 		try {
 			for (const block of blocks) {
@@ -2311,9 +2298,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const [ledgerWindow] = this.#ledgerReadback()
 			const rawReadBytes = ledgerByte + (ledgerWindow?.[1] ?? 0)
 			const totalReadBytes = Math.max(4, rawReadBytes)
-			const staging = this.#ensureScratchBuffer(totalReadBytes)
-			const rotaryOverride =
-				attnCount > 0 ? this.#ensureRotaryOverrideBuffer(4 * total * rotary) : undefined
 			const usableReadoutBudget = Math.max(
 				4 * (dimension + vocabulary),
 				Math.min(this.#limits.buffer, this.#limits.binding) - selectTailBytes,
@@ -2323,12 +2307,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					? 1
 					: Math.max(1, Math.floor(usableReadoutBudget / (4 * (dimension + vocabulary))))
 			const readoutChunkCap = Math.min(readoutCount, maxReadoutChunk)
-			const batchReadoutBuffer =
-				readoutCount > 1
-					? this.#ensureBatchReadoutBuffer(
-							4 * readoutChunkCap * (dimension + vocabulary) + selectTailBytes,
-						)
-					: undefined
+			const { staging, rotaryOverride, batchReadoutBuffer } = await this.#scoped('step', 0, () => ({
+				staging: this.#ensureScratchBuffer(totalReadBytes),
+				rotaryOverride:
+					attnCount > 0 ? this.#ensureRotaryOverrideBuffer(4 * total * rotary) : undefined,
+				batchReadoutBuffer:
+					readoutCount > 1
+						? this.#ensureBatchReadoutBuffer(
+								4 * readoutChunkCap * (dimension + vocabulary) + selectTailBytes,
+							)
+						: undefined,
+			}))
 			const hasImages = spans.some((span) =>
 				span.entries.some((entry) => typeof entry !== 'number'),
 			)
@@ -2955,7 +2944,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#scratchBuffer?.destroy()
 		this.#scratchBuffer = this.#device.createBuffer({
 			size: needed,
-			usage: PASS_USAGE.source | PASS_USAGE.destination,
+			usage: WGSL_USAGE.source | WGSL_USAGE.destination,
 		})
 		this.#scratchCapacity = needed
 		return this.#scratchBuffer
@@ -3015,7 +3004,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#deltaSnapshotBuffer?.destroy()
 		this.#deltaSnapshotBuffer = this.#device.createBuffer({
 			size: needed,
-			usage: PASS_USAGE.source | PASS_USAGE.destination,
+			usage: WGSL_USAGE.source | WGSL_USAGE.destination,
 		})
 		this.#deltaSnapshotBytes = needed
 		return this.#deltaSnapshotBuffer
@@ -3321,8 +3310,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#tokenWord[0] = tokenId
 			const batch = this.#session.batch()
 			try {
+				batch.write({ buffer: state, offset: 4 * (activations + normed) }, this.#tokenWord)
 				this.#clearLedger(batch)
-				this.#device.queue.writeBuffer(state, 4 * (activations + normed), this.#tokenWord)
 				for (const entry of cache.entries) {
 					if (entry.patch.kind === 'past') {
 						entry.values.past = past
@@ -3547,14 +3536,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
-		const maxRotary = Math.max(0, ...runs.map((run) => run.rotarySlice?.byteLength ?? 0))
-		if (maxRotary > 0) this.#ensureRotaryOverrideBuffer(maxRotary)
 		const ledger = this.#ledgerReadback()
 		const windows = [...readbacks, ...ledger]
-		const liveWindows = windows.filter(([, length]) => length >= 4)
-		if (liveWindows.length > 1) {
-			this.#ensureScratchBuffer(liveWindows.reduce((sum, [, length]) => sum + length, 0))
-		}
 		const bytes = await this.#submit(runs, windows, check)
 		const [slices] = windows.reduce<[ArrayBuffer[], number]>(
 			([acc, cursor], [, length]) => {
@@ -3585,7 +3568,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
 	): { readonly settled: Promise<void>; readonly read: Promise<ArrayBuffer> | undefined } {
-		const device = this.#device
 		const [state] = this.#buffers
 		const { activations, residual, normed, projected } = this.#layout
 		const last = runs.length - 1
@@ -3593,7 +3575,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
 		const batch = this.#session.batch()
 		try {
-			this.#clearLedger(batch)
 			for (const [index, run] of runs.entries()) {
 				const { ids, residualRows, rotarySlice, passes, statements, counts, keepDeltaRound } = run
 				if (index > 0) {
@@ -3606,14 +3587,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						? undefined
 						: this.#ensureRotaryOverrideBuffer(rotarySlice.byteLength)
 				if (rotaryOverride !== undefined && rotarySlice !== undefined) {
-					device.queue.writeBuffer(rotaryOverride, 0, rotarySlice)
+					batch.write({ buffer: rotaryOverride }, rotarySlice)
 				}
 				const buffers = this.#activeBuffers(rotaryOverride)
 				if (ids !== undefined && ids.length > 0) {
-					device.queue.writeBuffer(state, 4 * (activations + normed), Uint32Array.from(ids))
+					batch.write({ buffer: state, offset: 4 * (activations + normed) }, Uint32Array.from(ids))
 				} else if (residualRows !== undefined && residualRows.byteLength > 0) {
-					device.queue.writeBuffer(state, 4 * (activations + residual), residualRows)
+					batch.write({ buffer: state, offset: 4 * (activations + residual) }, residualRows)
 				}
+				if (index === 0) this.#clearLedger(batch)
 				const roundBuf = keepDeltaRound === true ? this.#ensureRoundBuffer() : undefined
 				const roundRowCount =
 					ids !== undefined
@@ -3837,7 +3819,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	// Records reads of byte ranges of buffer 0 on a batch: one range reads directly, and several
-	// gather through the scratch buffer into one read; a range under 4 bytes reads nothing.
+	// coalesce into one staged `batch.read(spans)` call; a range under 4 bytes reads nothing.
 	#recordState(
 		batch: WGSLBatchInterface,
 		ranges: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
@@ -3847,13 +3829,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const [first] = windows
 		if (first === undefined) return undefined
 		if (windows.length === 1) return batch.read(state, first[0], first[1])
-		const total = windows.reduce((sum, [, length]) => sum + length, 0)
-		const scratch = this.#ensureScratchBuffer(total)
-		windows.reduce((cursor, [offset, length]) => {
-			batch.copy({ buffer: state, offset }, { buffer: scratch, offset: cursor }, length)
-			return cursor + length
-		}, 0)
-		return batch.read(scratch, 0, total)
+		return batch
+			.read(windows.map(([offset, size]) => ({ buffer: state, offset, size })))
+			.then((parts) => joinBytes(parts.map((part) => new Uint8Array(part))).buffer)
 	}
 
 	// Reads byte ranges of buffer 0 in one batch, packed in order; a range under 4 bytes reads nothing.
@@ -4666,7 +4644,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					})
 					ops.push({
 						op: 'pass',
-						pass: { ...attendSlot, bindings: [state, slotBinding] },
+						pass: {
+							...attendSlot,
+							bindings: [state, slotBinding],
+							...(this.#context.strict ? {} : { parameters: [...attendSlot.parameters, 1] }),
+						},
 					})
 					if (span.writeback !== false) {
 						const newKvBytes = 4 * count * spanWidth

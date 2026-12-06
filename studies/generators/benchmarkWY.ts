@@ -203,6 +203,7 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 			return { error: 'profile instrumentation state is absent' }
 		}
 		const core = await import('@orkestrel/infer')
+		const { WGSL_MAP } = await import('@orkestrel/wgsl')
 		const gpu = navigator.gpu
 		if (gpu === undefined) return { error: 'navigator.gpu is undefined' }
 		const probe = await gpu.requestAdapter({ powerPreference: 'high-performance' })
@@ -294,7 +295,7 @@ async function executeBrowserStepBenchmark(input: StepInput): Promise<unknown> {
 					) {
 						return { error: 'profile bridge returned a malformed query set record' }
 					}
-					await readBuffer.mapAsync(core.PASS_USAGE.map)
+					await readBuffer.mapAsync(WGSL_MAP.read)
 					const stamps = new BigUint64Array(readBuffer.getMappedRange().slice(0))
 					readBuffer.unmap()
 					for (let index = 0; index < count; index += 1) {

@@ -231,8 +231,12 @@ describe('Encoder', () => {
 		const firstNorm = requireValue(plan.blocks[0]?.[0], 'the block attention layernorm pass')
 		const norm = VISION_PROGRAMS[resolveVisionProgram(firstNorm)]
 		expect(norm.name).toBe('layernorm')
-		expect(renderWGSLProgram(norm, { f16: true, subgroups: false })).not.toContain('enable ')
-		expect(renderWGSLProgram(norm, { f16: true, subgroups: true })).toContain('enable subgroups;')
+		expect(renderWGSLProgram(norm, { extensions: { f16: true, subgroups: false } })).not.toContain(
+			'enable ',
+		)
+		expect(renderWGSLProgram(norm, { extensions: { f16: true, subgroups: true } })).toContain(
+			'enable subgroups;',
+		)
 		expect(buildVisionValues(norm.uniform.struct, firstNorm.parameters)).toStrictEqual(
 			Object.fromEntries(
 				['source', 'destination', 'gain', 'bias', 'count', 'width', 'epsilon'].map(
@@ -246,7 +250,7 @@ describe('Encoder', () => {
 
 		const attendPass = requireValue(plan.blocks[0]?.[4], 'the vision attend pass')
 		const attend = VISION_PROGRAMS[resolveVisionProgram(attendPass)]
-		expect(renderWGSLProgram(attend, { f16: false, subgroups: true })).toContain(
+		expect(renderWGSLProgram(attend, { extensions: { f16: false, subgroups: true } })).toContain(
 			'enable subgroups;',
 		)
 		const mismatched = captureError(() => buildVisionBuffers(norm, attendPass, []))
@@ -263,13 +267,15 @@ describe('Encoder', () => {
 		).toStrictEqual(['decode', 'tile32', 'tile32', 'tile'])
 		const quantized = captureError(() => resolveVisionProgram({ ...multiply, format: 'Q8_0' }))
 		expect(isInferError(quantized) && quantized.code).toBe('ARGUMENT')
-		const tile32 = renderWGSLProgram(VISION_PROGRAMS.tile32, { f16: true, subgroups: true })
+		const tile32 = renderWGSLProgram(VISION_PROGRAMS.tile32, {
+			extensions: { f16: true, subgroups: true },
+		})
 		expect(tile32.startsWith('enable f16;')).toBe(true)
 		expect(tile32).toContain('array<f16, 1024>')
 		expect(tile32).not.toContain('enable subgroups;')
-		expect(renderWGSLProgram(VISION_PROGRAMS.decode, { f16: true, subgroups: true })).toContain(
-			'subgroupAdd(sum)',
-		)
+		expect(
+			renderWGSLProgram(VISION_PROGRAMS.decode, { extensions: { f16: true, subgroups: true } }),
+		).toContain('subgroupAdd(sum)')
 
 		expect(
 			(['ABORT', 'DESTROYED', 'ARGUMENT', 'COMPILE', 'VALIDATION', 'LIMIT', 'HOST'] as const).map(

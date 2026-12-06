@@ -20,6 +20,7 @@ import {
 	GraphicsBackward,
 	GraphicsForward,
 	HTTPSource,
+	resolveGraphicsDevice,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { buildTinyBase, createBackboneOptions, createRangeFetch } from '../../setup.js'
@@ -134,5 +135,13 @@ describe('browser factories', () => {
 		const logits = await forward.predict({ sequence: [3, 0, 5], past: 0, check: () => undefined })
 		expect(logits.length).toBe(options.context.architecture.vocabulary)
 		expect(logits.every(Number.isFinite)).toBe(true)
+
+		const [resolved, owned, languages] = await resolveGraphicsDevice(
+			{ device: borrowed },
+			'The graphics forward',
+		)
+		expect(resolved).toBe(borrowed)
+		expect(owned).toBe(false)
+		expect(languages).toBe(navigator.gpu.wgslLanguageFeatures)
 	})
 })

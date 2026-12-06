@@ -64,6 +64,7 @@ const SELECTORS: ReadonlyArray<{
 	{ program: 'select', word: 0, modes: [0, 1, 2, 3] },
 	{ program: 'adamw', word: 0, modes: [0, 1, 2] },
 	{ program: 'route', word: 12, modes: [0, 1, 2] },
+	{ program: 'attend', word: 14, modes: [0, 1] },
 ]
 
 const DISPATCHES: readonly PassDispatch[] = FORMATS.flatMap((format) => [
@@ -106,11 +107,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 39 format-free programs and 84 family programs, 123 forward programs in all', () => {
-		expect(FREE).toHaveLength(39)
+	it('counts 41 format-free programs and 84 family programs, 125 forward programs in all', () => {
+		expect(FREE).toHaveLength(41)
 		expect(FAMILY_PROGRAMS).toHaveLength(84)
-		expect(PROGRAMS).toHaveLength(123)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(123)
+		expect(PROGRAMS).toHaveLength(125)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(125)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -123,7 +124,7 @@ describe('FORWARD_PROGRAMS', () => {
 			['sigmoid', ['main']],
 			['rotate', ['main', 'inverse', 'shift']],
 			['copy', ['main', 'slot']],
-			['attend', ['main', 'slot']],
+			['attend', ['main', 'slot', 'fast', 'slotFast']],
 			['scale', ['main']],
 			['add', ['main']],
 			['gate', ['main']],
@@ -159,7 +160,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(39)
+		expect(readings).toHaveLength(41)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -223,24 +224,27 @@ describe('FORWARD_PROGRAMS', () => {
 	})
 
 	it('links the attention program to the peak reduction alone', () => {
-		const source = renderWGSLProgram(FORWARD_PROGRAMS.attend.main, { f16: false, subgroups: false })
-		expect(source).toContain('peakShared')
+		const source = renderWGSLProgram(FORWARD_PROGRAMS.attend.main, {
+			extensions: { f16: false, subgroups: false },
+		})
+		expect(source).toContain('peakRowShared')
 		expect(source).not.toContain('sumShared')
+		expect(source).not.toContain('sumRowShared')
 		expect(source).not.toContain('partials[')
 	})
 
 	it.for(EXTENSIONS)(
-		'renders all 123 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
+		'renders all 125 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = PROGRAMS.filter((program) =>
-				/place\(invocation\)|invocation\.workgroup_id|\bpartials\[/u.test(
-					renderWGSLProgram(program, extensions),
+				/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(
+					renderWGSLProgram(program, { extensions }),
 				),
 			).map((program) => program.name)
 			expect(leftovers).toStrictEqual([])
 			const duplicated = PROGRAMS.filter((program) => {
 				const names = [
-					...renderWGSLProgram(program, extensions).matchAll(/\bvar<workgroup>\s+(\w+)/gu),
+					...renderWGSLProgram(program, { extensions }).matchAll(/\bvar<workgroup>\s+(\w+)/gu),
 				].map((match) => match[1])
 				return new Set(names).size !== names.length
 			}).map((program) => program.name)
@@ -249,7 +253,7 @@ describe('FORWARD_PROGRAMS', () => {
 	)
 
 	it('omits enable f16 from every F32 multiply and transpose program under both extensions', () => {
-		const both = { f16: true, subgroups: true }
+		const both = { extensions: { f16: true, subgroups: true } }
 		const f32 = [
 			...Object.values(FORWARD_FAMILIES.multiply.F32),
 			...Object.values(FORWARD_FAMILIES.transpose.F32),
@@ -272,13 +276,15 @@ describe('FORWARD_PROGRAMS', () => {
 		const extensions = { f16: true, subgroups: false }
 		expect(
 			tiles
-				.filter((program) => !renderWGSLProgram(program, extensions).includes('enable f16;'))
+				.filter((program) => !renderWGSLProgram(program, { extensions }).includes('enable f16;'))
 				.map((program) => program.name),
 		).toStrictEqual([])
 		expect(
 			tiles
 				.filter((program) =>
-					renderWGSLProgram(program, { f16: false, subgroups: true }).includes('enable f16;'),
+					renderWGSLProgram(program, { extensions: { f16: false, subgroups: true } }).includes(
+						'enable f16;',
+					),
 				)
 				.map((program) => program.name),
 		).toStrictEqual([])
@@ -294,22 +300,27 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(
 			experts
 				.filter((program) =>
-					renderWGSLProgram(program, { f16: true, subgroups: true }).includes('subgroupAdd'),
+					renderWGSLProgram(program, { extensions: { f16: true, subgroups: true } }).includes(
+						'subgroupAdd',
+					),
 				)
 				.map((program) => program.name),
 		).toStrictEqual([])
 	})
 
-	it('uses uniform dispatch.subgroup_size == 32u fast-path reduction and omits readInputs from u32-state shaders', () => {
-		const sg = { f16: false, subgroups: true }
+	it('uses uniform 32-lane fast-path reduction and omits readInputs from u32-state shaders', () => {
+		const sg = { extensions: { f16: false, subgroups: true } }
+		const strictDecode = renderWGSLProgram(FORWARD_FAMILIES.multiply.F32.decode, sg)
+		expect(strictDecode).toContain('dispatch.subgroup_size == 32u')
+		expect(strictDecode).toContain('subgroupAdd(')
 		for (const program of [
-			FORWARD_FAMILIES.multiply.F32.decode,
+			FORWARD_FAMILIES.multiply.F32.fast,
 			FORWARD_FAMILIES.expert.F32.fast,
 			FORWARD_FAMILIES.expertGate.F32.fast,
 			FORWARD_PROGRAMS.routeFused.main,
 		]) {
 			const rendered = renderWGSLProgram(program, sg)
-			expect(rendered).toContain('dispatch.subgroup_size == 32u')
+			expect(rendered).toContain('sgSize == 32u')
 			expect(rendered).toContain('subgroupAdd(')
 		}
 		expect(renderWGSLProgram(FORWARD_FAMILIES.expert.Q8_0.fast, sg)).not.toContain('readInputs')
@@ -382,7 +393,7 @@ describe('resolvePassProgram', () => {
 		expect(selection).toStrictEqual({ program: 'transpose', entry, format: 'BF16' })
 	})
 
-	it('selects the entry a selector word names for expert, expertGate, rotate, lora, select, adamw, and route', () => {
+	it('selects the entry a selector word names for expert, expertGate, rotate, lora, select, adamw, route, and attend', () => {
 		const entries = SELECTORS.filter(
 			({ program }) => !['multiply', 'transpose'].includes(program),
 		).map(({ program, word, modes }) =>
@@ -405,6 +416,7 @@ describe('resolvePassProgram', () => {
 			['argmax1', 'argmax2', 'topk1', 'topk2'],
 			['norm', 'reduce', 'update'],
 			['main', 'tally', 'combined'],
+			['main', 'fast'],
 		])
 		expect(
 			[1, 2, 3].map(
@@ -433,12 +445,10 @@ describe('resolvePassProgram', () => {
 
 	it('places a trailing workgroupBarrier in subgroups reduceRow and reduceRouterRow before returning', () => {
 		const gateSource = renderWGSLProgram(FORWARD_FAMILIES.multiply.Q8_0.gate, {
-			f16: true,
-			subgroups: true,
+			extensions: { f16: true, subgroups: true },
 		})
 		const routeSource = renderWGSLProgram(FORWARD_PROGRAMS.routeFused.main, {
-			f16: true,
-			subgroups: true,
+			extensions: { f16: true, subgroups: true },
 		})
 		for (const [fnName, wgsl] of [
 			['reduceRow', gateSource],
@@ -480,6 +490,18 @@ describe('resolvePassProgram', () => {
 				parameters: WORDS,
 			}),
 			resolvePassProgram({
+				program: 'attend',
+				bindings: [b],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 1 : value)),
+			}),
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 1 : value)),
+			}),
+			resolvePassProgram({
 				program: 'convolve',
 				bindings: [b, b],
 				groups: GROUPS,
@@ -508,6 +530,8 @@ describe('resolvePassProgram', () => {
 			{ program: 'copy', entry: 'slot' },
 			{ program: 'attend', entry: 'main' },
 			{ program: 'attend', entry: 'slot' },
+			{ program: 'attend', entry: 'fast' },
+			{ program: 'attend', entry: 'slotFast' },
 			{ program: 'convolve', entry: 'main' },
 			{ program: 'convolve', entry: 'slot' },
 			{ program: 'recur', entry: 'main' },
@@ -651,7 +675,7 @@ const BACKWARD_FIELDS: ReadonlyArray<{
 	{ module: 'mixtureBwd', fields: 19 },
 ]
 
-const BOTH = { f16: true, subgroups: true }
+const BOTH = { extensions: { f16: true, subgroups: true } }
 
 describe('BACKWARD_PROGRAMS', () => {
 	it('counts 39 distinct backward programs across 13 modules, each a 64-invocation workgroup', () => {
@@ -785,14 +809,14 @@ describe('BACKWARD_PROGRAMS', () => {
 		'renders all 39 backward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = BACKWARD.filter((program) =>
-				/place\(invocation\)|invocation\.workgroup_id|\bpartials\[/u.test(
-					renderWGSLProgram(program, extensions),
+				/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(
+					renderWGSLProgram(program, { extensions }),
 				),
 			).map((program) => program.name)
 			expect(leftovers).toStrictEqual([])
 			const duplicated = BACKWARD.filter((program) => {
 				const names = [
-					...renderWGSLProgram(program, extensions).matchAll(/\bvar<workgroup>\s+(\w+)/gu),
+					...renderWGSLProgram(program, { extensions }).matchAll(/\bvar<workgroup>\s+(\w+)/gu),
 				].map((match) => match[1])
 				return new Set(names).size !== names.length
 			}).map((program) => program.name)
@@ -801,7 +825,7 @@ describe('BACKWARD_PROGRAMS', () => {
 	)
 
 	it.for(['lossStrip', 'lossCache', 'attendBwd'])(
-		'emits no subgroupAdd from any %s program and keeps its tree sum under both extensions',
+		'emits no subgroupAdd from any %s program and keeps its exact tree sum under both extensions',
 		(module) => {
 			const programs = BACKWARD_MODULES.get(module) ?? []
 			expect(programs.length).toBeGreaterThan(0)
@@ -810,12 +834,12 @@ describe('BACKWARD_PROGRAMS', () => {
 					.filter((program) => renderWGSLProgram(program, BOTH).includes('subgroupAdd'))
 					.map((program) => program.name),
 			).toStrictEqual([])
-			const summers = programs.filter((program) => program.entry.source.includes('sumPartials('))
+			const summers = programs.filter((program) => program.entry.source.includes('sumTree('))
 			expect(summers.length).toBeGreaterThan(0)
 			expect(
 				summers.every((program) => {
 					const source = renderWGSLProgram(program, BOTH)
-					return source.includes('treeSumShared') && !source.includes('sumShared[')
+					return source.includes('sumTreeShared') && !source.includes('sumShared[')
 				}),
 			).toBe(true)
 		},
@@ -848,7 +872,7 @@ describe('BACKWARD_PROGRAMS', () => {
 	})
 
 	it('omits subgroupAdd and subgroupMax from every program under neither extension', () => {
-		const off = { f16: false, subgroups: false }
+		const off = { extensions: { f16: false, subgroups: false } }
 		expect(
 			BACKWARD.filter((program) => /subgroup(Add|Max)/u.test(renderWGSLProgram(program, off))).map(
 				(program) => program.name,
@@ -856,11 +880,12 @@ describe('BACKWARD_PROGRAMS', () => {
 		).toStrictEqual([])
 	})
 
-	it('links each deltaDecayBwd program to the forward logOnePlus fragment once', () => {
+	it('links each deltaDecayBwd program to WGSL_MATH once', () => {
 		const sources = Object.values(BACKWARD_PROGRAMS.deltaDecayBwd).map((program) =>
 			renderWGSLProgram(program, BOTH),
 		)
 		expect(sources).toHaveLength(2)
 		expect(sources.every((source) => source.split('fn computeLogOnePlus(').length === 2)).toBe(true)
+		expect(sources.every((source) => source.split('fn computeSoftplus(').length === 2)).toBe(true)
 	})
 })

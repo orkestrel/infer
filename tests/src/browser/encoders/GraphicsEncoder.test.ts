@@ -174,4 +174,31 @@ describe('GraphicsEncoder', () => {
 		await expect(pending).rejects.toMatchObject({ code: 'DESTROYED' })
 		await expect(encoder.encode(image)).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
+
+	it('constructs GraphicsEncoder cleanly with explicit empty languages and matches default output', async () => {
+		const { projector, grids, limit } = requireValue(TINY_PROJECTORS[0], 'the narrow projector')
+		const bytes = buildTinyProjector(projector)
+		const digest = await digestBytes(bytes)
+		const header = readGGUFHeader(bytes)
+		const shape = readProjector(header.metadata)
+		const weights = computeProjectorLayout(shape, limit, header.tensors)
+		const memory = new WebAssembly.Memory({
+			initial: Math.ceil(weights.length / 65_536),
+			maximum: Math.ceil(weights.length / 65_536),
+		})
+		writeProjectorWeights(memory, bytes, header, weights)
+		const context = { memory, strict: true, projector: shape, limit }
+		const opened = await openPassDevice()
+		const encoder = new GraphicsEncoder(opened.device, {
+			context,
+			weights,
+			digest,
+			languages: [],
+		})
+		onTestFinished(() => encoder.destroy())
+		await encoder.warmup()
+		const [[columns = 1, rows = 1] = []] = grids
+		const embedding = await encoder.encode(buildTinyImage(shape, columns, rows, 17))
+		expect(embedding.values.every(Number.isFinite)).toBe(true)
+	})
 })

@@ -73,6 +73,8 @@ export interface GraphicsWorkerSetup {
 	readonly taper?: number
 	/** Holds optional shader feature overrides. */
 	readonly features?: Partial<ShaderFeatures>
+	/** Holds optional WGSL language extensions serialized for the worker session. */
+	readonly languages?: readonly string[]
 	/** Holds an optional initial serialized LoRA adapter. */
 	readonly adapter?: AdapterOptions
 	/** Holds an optional initial serialized full-rank section patch. */
@@ -347,6 +349,8 @@ export interface GraphicsEncoderOptions {
 	readonly digest: Digest
 	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
 	readonly features?: Partial<ShaderFeatures>
+	/** Holds optional WGSL language extensions (such as `navigator.gpu.wgslLanguageFeatures`). */
+	readonly languages?: ReadonlySet<string> | readonly string[]
 }
 
 /**
@@ -382,6 +386,8 @@ export interface GraphicsEncoderInput {
 	readonly limits?: Partial<DeviceLimits>
 	/** Holds optional shader feature overrides (`subgroups`, `f16`). */
 	readonly features?: Partial<ShaderFeatures>
+	/** Holds optional WGSL language extensions (such as `navigator.gpu.wgslLanguageFeatures`). */
+	readonly languages?: ReadonlySet<string> | readonly string[]
 	/** Cancels loading and device setup; rejects with the `ABORT` code. */
 	readonly signal?: AbortSignal
 }

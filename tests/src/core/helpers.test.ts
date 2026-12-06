@@ -37,7 +37,6 @@ import {
 	FORWARD_PROGRAMS,
 	FORWARD_TAPER,
 	inferDeviceTier,
-	PASS_USAGE,
 	readDeviceLimits,
 	readShaderFeatures,
 	recurRows,
@@ -11171,18 +11170,27 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 
 	it('feature-gates subgroups and f16 cleanly in renderWGSLProgram while keeping f32 accumulators', () => {
 		const plain = renderWGSLProgram(FORWARD_PROGRAMS.normalize.main, {
-			subgroups: false,
-			f16: false,
+			extensions: { subgroups: false, f16: false },
 		})
 		expect(plain.includes('enable subgroups;')).toBe(false)
+		expect(plain.includes('subgroupShuffleXor(')).toBe(false)
 		expect(plain.includes('subgroupAdd(')).toBe(false)
 
 		const sg = renderWGSLProgram(FORWARD_PROGRAMS.normalize.main, {
-			subgroups: true,
-			f16: false,
+			extensions: { subgroups: true, f16: false },
 		})
 		expect(sg.startsWith('enable subgroups;')).toBe(true)
-		expect(sg.includes('subgroupAdd(')).toBe(true)
+		expect(sg.includes('subgroupShuffleXor(')).toBe(true)
+		expect(sg.includes('subgroupAdd(')).toBe(false)
+
+		const unitSg = renderWGSLProgram(FORWARD_PROGRAMS.unit.main, {
+			extensions: { subgroups: true, f16: false },
+		})
+		const deltaPrepSg = renderWGSLProgram(FORWARD_PROGRAMS.deltaPrep.main, {
+			extensions: { subgroups: true, f16: false },
+		})
+		expect(unitSg).toContain('fn sumRow(')
+		expect(deltaPrepSg).toContain('fn sumRow(')
 
 		for (const program of [
 			FORWARD_FAMILIES.multiply.F32.tile32,
@@ -11190,7 +11198,9 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 			FORWARD_FAMILIES.transpose.F32.tile32,
 		]) {
 			expect(
-				renderWGSLProgram(program, { subgroups: false, f16: true }).includes('enable f16;'),
+				renderWGSLProgram(program, { extensions: { subgroups: false, f16: true } }).includes(
+					'enable f16;',
+				),
 			).toBe(false)
 		}
 
@@ -11199,9 +11209,9 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 			FORWARD_FAMILIES.multiply.Q8_0.tile,
 			FORWARD_FAMILIES.transpose.Q8_0.tile32,
 		]) {
-			const fallback = renderWGSLProgram(program, { subgroups: false, f16: false })
+			const fallback = renderWGSLProgram(program, { extensions: { subgroups: false, f16: false } })
 			expect(fallback.includes('enable f16;')).toBe(false)
-			const half = renderWGSLProgram(program, { subgroups: false, f16: true })
+			const half = renderWGSLProgram(program, { extensions: { subgroups: false, f16: true } })
 			expect(half.startsWith('enable f16;')).toBe(true)
 			expect(half.includes('f16')).toBe(true)
 		}
@@ -14603,7 +14613,6 @@ describe('DOM-free WebGPU helpers and constants', () => {
 	it('reads device limits, resolves required limits and features, and exposes graphics constants', async () => {
 		expect(FORWARD_CHUNK).toBe(320)
 		expect(FORWARD_TAPER).toBe(1280)
-		expect(PASS_USAGE.storage).toBe(0x0080)
 		expect(BACKWARD_LIMITS.uniformCapacity).toBe(16_384)
 		expect(BACKWARD_LIMITS.headLimit).toBe(512)
 		expect(BACKWARD_LIMITS.scalarBytes).toBe(12)
@@ -14643,6 +14652,19 @@ describe('DOM-free WebGPU helpers and constants', () => {
 		await expect(
 			resolveGraphicsDevice({}, 'The graphics forward', stop.signal),
 		).rejects.toMatchObject({ code: 'ABORT' })
+
+		// Borrowed device resolution safely handles missing navigator.gpu without throwing
+		// and forwards explicit language overrides.
+		const borrowed: GPUDevice = Object.create(null)
+		expect(await resolveGraphicsDevice({ device: borrowed }, 'The graphics forward')).toStrictEqual(
+			[borrowed, false, undefined],
+		)
+		expect(
+			await resolveGraphicsDevice(
+				{ device: borrowed, languages: ['subgroup_id'] },
+				'The graphics forward',
+			),
+		).toStrictEqual([borrowed, false, ['subgroup_id']])
 	})
 })
 

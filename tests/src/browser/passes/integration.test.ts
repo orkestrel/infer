@@ -1,7 +1,9 @@
 import type { PassDevice } from '../../../setupBrowser.js'
+import type { PassDispatch } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { createWGSLFragment, createWGSLProgram } from '@orkestrel/wgsl'
 import {
+	buildAttendPass,
 	buildExpertPass,
 	buildFactorPass,
 	buildGatePass,
@@ -497,6 +499,171 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			0,
 		)
 		expect(gateMaxDiff).toBeLessThanOrEqual(1e-4)
+	})
+
+	it('produces bit-identical routes and weights in route.combined for count == 1 and count == 2', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const cases = [
+			{
+				label: '8-expert',
+				experts: 8,
+				active: 4,
+				row0: Float32Array.of(0.1, -0.3, 0.7, -1.1, 0.5, -0.2, 0.4, -0.8),
+				row1: Float32Array.of(0.2, 0.1, -0.5, 0.3, -0.4, 0.8, -0.1, 0.0),
+			},
+			{
+				label: '40-expert asymmetric',
+				experts: 40,
+				active: 8,
+				row0: Float32Array.from({ length: 40 }, (_, expert) =>
+					expert === 0 ? 0 : -7 - 0.03 * expert,
+				),
+				row1: Float32Array.from({ length: 40 }, (_, expert) => -0.15 * expert),
+			},
+		]
+		for (const item of cases) {
+			const [single, pair] = await Promise.all(
+				[1, 2].map(async (count) => {
+					const state = new Float32Array(192)
+					state.set(item.row0, 0)
+					if (count > 1) state.set(item.row1, item.experts)
+					const raw = buildRoutePasses(
+						opened.limits,
+						{ buffer: 0, offset: 0, size: state.byteLength },
+						{
+							logits: { offset: 0, stride: item.experts },
+							routes: 96,
+							weights: 128,
+							count,
+							experts: item.experts,
+							active: item.active,
+							fault: 160,
+							mask: 164,
+						},
+					)
+					const fused = fusePasses(raw, { limits: opened.limits, strict: true })
+					expect(fused).toHaveLength(1)
+					expect(resolvePassProgram(requireValue(fused[0], 'route.combined pass'))).toStrictEqual({
+						program: 'route',
+						entry: 'combined',
+					})
+					const out = await runPassCase(opened.device, {
+						name: `route.combined ${item.label} count=${count}`,
+						buffers: [new Uint8Array(state.buffer)],
+						steps: [{ writes: [], passes: fused }],
+						output: [96, 48],
+						reference: new Float64Array(48),
+						bounds: new Float64Array(48),
+						width: 1,
+					})
+					return new Uint32Array(out.buffer, out.byteOffset, out.length)
+				}),
+			)
+			const singleWords = requireValue(single, `${item.label} count == 1 words`)
+			const pairWords = requireValue(pair, `${item.label} count == 2 words`)
+			expect(Array.from(singleWords.subarray(0, item.active))).toStrictEqual(
+				Array.from(pairWords.subarray(0, item.active)),
+			)
+			expect(Array.from(singleWords.subarray(32, 32 + item.active))).toStrictEqual(
+				Array.from(pairWords.subarray(32, 32 + item.active)),
+			)
+		}
+	})
+
+	it('masks only bits below shape.experts in routeFused when shape.used exceeds shape.experts', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const state = new Float32Array(96)
+		state.set(Float32Array.of(0.5, 1.5, -0.25, 0.75), 0)
+		const weights = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+		const pass: PassDispatch = {
+			program: 'routeFused',
+			bindings: [
+				{ buffer: 0, offset: 0, size: state.byteLength },
+				{ buffer: 1, offset: 0, size: weights.byteLength },
+			],
+			groups: [1, 1, 1],
+			parameters: [0, 4, 0, 16, 32, 48, 4, 6, 64, 68],
+		}
+		const out = await runPassCase(opened.device, {
+			name: 'routeFused experts=4 used=6 mask guard',
+			buffers: [new Uint8Array(state.buffer), new Uint8Array(weights.buffer)],
+			steps: [{ writes: [], passes: [pass] }],
+			output: [64, 5],
+			reference: new Float64Array(5),
+			bounds: new Float64Array(5),
+			width: 1,
+		})
+		const words = new Uint32Array(out.buffer, out.byteOffset, out.length)
+		expect(words[0]).toBe(1)
+		expect(words[4]).toBe(0b1111)
+	})
+
+	it('keeps strict attend.main on 2-pass global-peak softmax and promotes !strict to 1-pass attend.fast beyond 64 positions', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const positions = 65
+		const state = new Float32Array(256)
+		state[0] = 1
+		state[16] = -0.1
+		state[17] = 0
+		for (let i = 2; i < 64; i += 1) state[16 + i] = -100
+		state[16 + 64] = 0.2
+		state[128] = 1
+		const basePass = buildAttendPass(
+			opened.limits,
+			{ buffer: 0, offset: 0, size: state.byteLength },
+			{
+				query: { offset: 0, stride: 1, pitch: 1 },
+				keys: 16,
+				values: 128,
+				span: 1,
+				destination: { offset: 240, stride: 1 },
+				past: positions - 1,
+				count: 1,
+				heads: 1,
+				ratio: 1,
+				width: 1,
+				scale: 1,
+			},
+		)
+		const strictPasses = fusePasses([basePass], { limits: opened.limits, strict: true })
+		const fastPasses = fusePasses([basePass], { limits: opened.limits, strict: false })
+		expect(resolvePassProgram(requireValue(strictPasses[0], 'strict attend'))).toStrictEqual({
+			program: 'attend',
+			entry: 'main',
+		})
+		expect(resolvePassProgram(requireValue(fastPasses[0], 'fast attend'))).toStrictEqual({
+			program: 'attend',
+			entry: 'fast',
+		})
+		const strictOut = await runPassCase(opened.device, {
+			name: 'attend.main strict positions=65',
+			buffers: [new Uint8Array(state.buffer)],
+			steps: [{ writes: [], passes: strictPasses }],
+			output: [240, 1],
+			reference: Float64Array.of(0),
+			bounds: Float64Array.of(1),
+			width: 1,
+		})
+		const fastOut = await runPassCase(opened.device, {
+			name: 'attend.fast positions=65',
+			buffers: [new Uint8Array(state.buffer)],
+			steps: [{ writes: [], passes: fastPasses }],
+			output: [240, 1],
+			reference: Float64Array.of(0),
+			bounds: Float64Array.of(1),
+			width: 1,
+		})
+		const expected2Pass = Math.fround(
+			Math.fround(Math.exp(Math.fround(-0.1 - 0.2))) /
+				Math.fround(
+					Math.fround(
+						Math.fround(Math.exp(Math.fround(-0.1 - 0.2))) +
+							Math.fround(Math.exp(Math.fround(0 - 0.2))),
+					) + Math.fround(Math.exp(0)),
+				),
+		)
+		expect(strictOut[0]).toBe(expected2Pass)
+		expect(Math.abs((fastOut[0] ?? 0) - expected2Pass)).toBeLessThan(1e-6)
 	})
 })
 

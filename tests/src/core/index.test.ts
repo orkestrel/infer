@@ -931,7 +931,6 @@ describe('src core entry', () => {
 				'BACKWARD_LIMITS',
 				'FORWARD_CHUNK',
 				'FORWARD_TAPER',
-				'PASS_USAGE',
 				'GraphicsBackward',
 				'GraphicsDrafter',
 				'GraphicsForward',

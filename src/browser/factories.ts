@@ -158,6 +158,7 @@ export async function createWorkerForward(
 		...(options.chunk === undefined ? {} : { chunk: options.chunk }),
 		...(options.taper === undefined ? {} : { taper: options.taper }),
 		...(options.features === undefined ? {} : { features: options.features }),
+		...(options.languages === undefined ? {} : { languages: Array.from(options.languages) }),
 		...(options.adapter === undefined ? {} : { adapter: projectAdapterOptions(options.adapter) }),
 		...(options.patch === undefined ? {} : { patch: projectSectionOptions(options.patch) }),
 	}
@@ -282,7 +283,7 @@ export async function createGraphicsEncoder(
 	const limit = input.limit ?? ENCODER_LIMIT
 	checkCount(limit, 'A graphics encoder', 'limit')
 	checkSignal(signal, 'The graphics encoder load')
-	if (!('gpu' in navigator)) {
+	if (typeof navigator !== 'object' || navigator === null || navigator.gpu === undefined) {
 		throw new InferError('The page offers no WebGPU, which the graphics encoder runs on.', {
 			code: 'HOST',
 			context: { capability: 'navigator.gpu' },
@@ -329,7 +330,20 @@ export async function createGraphicsEncoder(
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
 		const features = readShaderFeatures(device, strict, input.features)
-		const encoder = new GraphicsEncoder(device, { context, weights, digest, features })
+		const languages =
+			input.languages ??
+			(typeof navigator === 'object' &&
+			navigator !== null &&
+			navigator.gpu?.wgslLanguageFeatures !== undefined
+				? navigator.gpu.wgslLanguageFeatures
+				: undefined)
+		const encoder = new GraphicsEncoder(device, {
+			context,
+			weights,
+			digest,
+			features,
+			...(languages === undefined ? {} : { languages }),
+		})
 		await encoder.warmup()
 		await device.queue.onSubmittedWorkDone()
 		const invalid = await device.popErrorScope()

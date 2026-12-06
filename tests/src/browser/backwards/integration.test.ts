@@ -1,4 +1,4 @@
-import { createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
+import { createWGSLProgram, createWGSLSession, WGSL_USAGE } from '@orkestrel/wgsl'
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
@@ -34,6 +34,7 @@ import {
 	compareBackwardGradients,
 	compareVectors,
 	openPassDevice,
+	recordDevice,
 	runBackwardParity,
 	snapshotsMatchBits,
 	verifyGpuFiniteDiff,
@@ -1250,5 +1251,85 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		await ownedBackward.destroy()
 		expect((await ownedLoss).reason).toBe('destroyed')
+	})
+
+	it('falls back to per-buffer reads in snapshot when three parameter buffers exceed maxBufferSize', async () => {
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 4,
+			section: {
+				layers: [0, 1, 2],
+				blocks: 3,
+				interval: 3,
+				norms: true,
+				format: 'F32',
+				targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_gate', 'ffn_up', 'ffn_down'],
+			},
+		}
+		const example = { tokens: Uint32Array.of(3, 0, 5, 2), prompt: 2 }
+		const update: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 1e-2,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		const refOpts = await createBackboneOptions(buildTinyBase(), 16)
+		await refOpts.executor.destroy()
+		const reference = await createGraphicsBackward({
+			context: refOpts.context,
+			weights: refOpts.weights,
+		})
+		onTestFinished(() => reference.destroy())
+		await reference.configure(plan)
+		await reference.zero()
+		await reference.accumulate(example)
+		await reference.step(update)
+		const refSnap = await reference.snapshot()
+		const paramBytes = refSnap.reduce((sum, item) => sum + item.values.byteLength, 0)
+		expect(paramBytes).toBeGreaterThan(0)
+
+		const cappedOpts = await createBackboneOptions(buildTinyBase(), 16)
+		await cappedOpts.executor.destroy()
+		const { device: rawDevice } = await openPassDevice()
+		onTestFinished(() => rawDevice.destroy())
+		const tightLimit = 3 * paramBytes - 1024
+		expect(tightLimit).toBeGreaterThan(Math.max(paramBytes, cappedOpts.weights.length))
+		expect(tightLimit).toBeLessThan(3 * paramBytes)
+		const record = recordDevice(rawDevice)
+		const cappedLimits = new Proxy(rawDevice.limits, {
+			get(target, property) {
+				if (property === 'maxBufferSize') return tightLimit
+				return Reflect.get(target, property, target)
+			},
+		})
+		const cappedDevice = new Proxy(rawDevice, {
+			get(target, property) {
+				if (property === 'limits') return cappedLimits
+				const value: unknown = Reflect.get(target, property, target)
+				return typeof value === 'function' ? value.bind(target) : value
+			},
+		})
+		const capped = new GraphicsBackward(cappedDevice, {
+			context: cappedOpts.context,
+			weights: cappedOpts.weights,
+			device: cappedDevice,
+		})
+		onTestFinished(() => capped.destroy())
+		await capped.configure(plan)
+		await capped.zero()
+		await capped.accumulate(example)
+		await capped.step(update)
+		const before = record.buffers.calls.length
+		const cappedSnap = await capped.snapshot()
+		const created = record.buffers.calls.slice(before).map(([buffer]) => buffer)
+		const stagingSizes = created
+			.filter((buffer) => (buffer.usage & WGSL_USAGE.read) !== 0)
+			.map((buffer) => buffer.size)
+		expect(stagingSizes).toHaveLength(3)
+		expect(stagingSizes.every((size) => size >= paramBytes && size <= tightLimit)).toBe(true)
+		expect(snapshotsMatchBits(cappedSnap, refSnap)).toBe(true)
 	})
 })

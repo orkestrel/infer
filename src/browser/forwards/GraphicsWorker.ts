@@ -119,9 +119,17 @@ export class GraphicsWorker {
 				}
 				const initialAdapter = setup.adapter === undefined ? undefined : new Adapter(setup.adapter)
 				const initialPatch = setup.patch === undefined ? undefined : new Section(setup.patch)
+				const languages =
+					setup.languages ??
+					(typeof navigator === 'object' &&
+					navigator !== null &&
+					navigator.gpu?.wgslLanguageFeatures !== undefined
+						? navigator.gpu.wgslLanguageFeatures
+						: undefined)
 				const forward = new GraphicsForward(device, {
 					context,
 					weights: setup.weights,
+					...(languages === undefined ? {} : { languages }),
 					...(setup.chunk === undefined ? {} : { chunk: setup.chunk }),
 					...(setup.taper === undefined ? {} : { taper: setup.taper }),
 					...(setup.features === undefined ? {} : { features: setup.features }),

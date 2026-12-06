@@ -95,7 +95,6 @@ export class GraphicsDrafter implements DrafterInterface {
 		Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
 	>()
 	readonly #forwards = new Set<Promise<unknown>>()
-	#scratchBuffer: GPUBuffer | undefined
 	#cached: readonly number[] = []
 	#states: readonly Float32Array[] = []
 	#given: readonly Float32Array[] = []
@@ -124,7 +123,7 @@ export class GraphicsDrafter implements DrafterInterface {
 				{ code: 'ARGUMENT', context: { field: 'device' } },
 			)
 		}
-		const { context, weights, digest, base, count, features } = options
+		const { context, weights, digest, base, count, features, languages } = options
 		checkCount(count, 'A drafter', 'count')
 		const memoryBytes = context.memory.buffer.byteLength
 		if (memoryBytes < weights.length) {
@@ -194,6 +193,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		)
 		this.#session = createWGSLSession(device, {
 			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+			...(languages === undefined ? {} : { languages }),
 			uniform: { size: initialUniformBytes },
 		})
 	}
@@ -299,8 +299,6 @@ export class GraphicsDrafter implements DrafterInterface {
 		this.#buffers[0].destroy()
 		this.#buffers[1].destroy()
 		this.#unrollBuffer.destroy()
-		this.#scratchBuffer?.destroy()
-		this.#scratchBuffer = undefined
 		if (this.#ownsDevice) this.#device.destroy()
 	}
 
@@ -392,24 +390,21 @@ export class GraphicsDrafter implements DrafterInterface {
 		const tokenData = Uint32Array.from(missingTokens)
 		const buffers = [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
 		const bytes = await this.#finishBatches(async (executions) => {
-			const { settled, read } = await this.#scoped('draft', passes.length, () => {
-				const batch = this.#session.batch()
-				try {
-					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + gated), tokenData)
-					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + normed), fedData)
-					this.#encodePasses(batch, statements, passes, buffers)
-					const result = batch.read(this.#unrollBuffer, 0, 8 * this.#count)
-					batch.submit()
-					const done = this.#settle(batch)
-					executions.push(done)
-					return { settled: done, read: result }
-				} catch (cause) {
-					if (!batch.submitted) batch.abort()
-					throw cause
-				}
-			})
-			await settled
-			return await read
+			const batch = this.#session.batch()
+			try {
+				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + gated) }, tokenData)
+				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + normed) }, fedData)
+				this.#encodePasses(batch, statements, passes, buffers)
+				const result = batch.read(this.#unrollBuffer, 0, 8 * this.#count)
+				batch.submit()
+				const done = this.#settle(batch)
+				executions.push(done)
+				await done
+				return await result
+			} catch (cause) {
+				if (!batch.submitted) batch.abort()
+				throw cause
+			}
 		})
 		this.#check(signal)
 		this.#cached = tokens
@@ -510,44 +505,31 @@ export class GraphicsDrafter implements DrafterInterface {
 			fedData.set(state, row * dimension)
 		}
 		const tokenData = Uint32Array.from(tokens)
-		const totalBytes = 4 * (dimension + vocabulary)
-		this.#scratchBuffer ??= createPassBuffer(this.#device, totalBytes)
-		const scratch = this.#scratchBuffer
 		const buffers = [this.#buffers[0], this.#buffers[1]]
-		const bytes = await this.#finishBatches(async (executions) => {
-			const { settled, read } = await this.#scoped('draft', passes.length, () => {
-				const batch = this.#session.batch()
-				try {
-					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + gated), tokenData)
-					this.#device.queue.writeBuffer(this.#buffers[0], 4 * (activations + normed), fedData)
-					this.#encodePasses(batch, statements, passes, buffers)
-					batch.copy(
-						{ buffer: this.#buffers[0], offset: 4 * (activations + normed) },
-						{ buffer: scratch, offset: 0 },
-						4 * dimension,
-					)
-					batch.copy(
-						{ buffer: this.#buffers[0], offset: 4 * (activations + logits) },
-						{ buffer: scratch, offset: 4 * dimension },
-						4 * vocabulary,
-					)
-					const result = batch.read(scratch, 0, totalBytes)
-					batch.submit()
-					const done = this.#settle(batch)
-					executions.push(done)
-					return { settled: done, read: result }
-				} catch (cause) {
-					if (!batch.submitted) batch.abort()
-					throw cause
-				}
-			})
-			await settled
-			return await read
+		const [stateBytes, logitBytes] = await this.#finishBatches(async (executions) => {
+			const batch = this.#session.batch()
+			try {
+				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + gated) }, tokenData)
+				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + normed) }, fedData)
+				this.#encodePasses(batch, statements, passes, buffers)
+				const result = batch.read([
+					{ buffer: this.#buffers[0], offset: 4 * (activations + normed), size: 4 * dimension },
+					{ buffer: this.#buffers[0], offset: 4 * (activations + logits), size: 4 * vocabulary },
+				])
+				batch.submit()
+				const done = this.#settle(batch)
+				executions.push(done)
+				await done
+				return await result
+			} catch (cause) {
+				if (!batch.submitted) batch.abort()
+				throw cause
+			}
 		})
 		this.#check(signal)
 		return [
-			new Float32Array(bytes.slice(4 * dimension)),
-			new Float32Array(bytes.slice(0, 4 * dimension)),
+			new Float32Array(logitBytes ?? new ArrayBuffer(0)),
+			new Float32Array(stateBytes ?? new ArrayBuffer(0)),
 		]
 	}
 
@@ -807,50 +789,6 @@ export class GraphicsDrafter implements DrafterInterface {
 			await Promise.allSettled(executions)
 			throw await this.#refuse(cause)
 		}
-	}
-
-	#runScoped<T>(
-		record: () => T,
-	): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly cause: unknown } {
-		try {
-			return { ok: true, value: record() }
-		} catch (cause) {
-			return { ok: false, cause }
-		}
-	}
-
-	async #scoped<T>(phase: string, dispatches: number, record: () => T): Promise<T> {
-		const device = this.#device
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		const outcome = this.#runScoped(record)
-		const validation = device.popErrorScope()
-		const memory = device.popErrorScope()
-		const scopes = Promise.all([validation, memory])
-		if (!outcome.ok) {
-			await scopes.catch(() => undefined)
-			throw await this.#refuse(outcome.cause)
-		}
-		const [invalid, exhausted] = await scopes
-		const error = invalid ?? exhausted
-		if (error === null) return outcome.value
-		const lost = await this.#readLoss()
-		const named =
-			lost === undefined
-				? ''
-				: `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`
-		throw new InferError(
-			`The graphics device refused the ${phase} work: ${error.message}${named}.`,
-			{
-				code: 'DEVICE',
-				context: {
-					phase,
-					passes: dispatches,
-					...(lost === undefined ? {} : { lost: { reason: lost.reason, message: lost.message } }),
-				},
-				cause: error,
-			},
-		)
 	}
 
 	#settle(batch: WGSLBatchInterface): Promise<void> {

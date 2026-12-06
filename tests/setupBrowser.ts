@@ -870,7 +870,11 @@ export async function loadPageBackbone(
 				executor: createSerialExecutor(),
 				strict,
 				limit,
-				forward: (options, signal) => createGraphicsForward(options, signal),
+				forward: (options, signal) =>
+					createGraphicsForward(
+						{ ...options, languages: navigator.gpu.wgslLanguageFeatures },
+						signal,
+					),
 			})
 		: createBackbone(source, {
 				executor: createThreadExecutor(createWebThreadHost({ size: workers })),
@@ -1692,7 +1696,11 @@ export async function compareBackwardGradients(
 	const gpuOpts = await createBackboneOptions(base, limit)
 	await gpuOpts.executor.destroy()
 	const cpu = createKernelBackward(cpuOpts)
-	const gpu = await createGraphicsBackward({ context: gpuOpts.context, weights: gpuOpts.weights })
+	const gpu = await createGraphicsBackward({
+		context: gpuOpts.context,
+		weights: gpuOpts.weights,
+		languages: navigator.gpu.wgslLanguageFeatures,
+	})
 	try {
 		await cpu.configure(plan)
 		await gpu.configure(plan)
@@ -1788,7 +1796,11 @@ export async function runBackwardParity(
 	const gpuOpts = await createBackboneOptions(base, limit)
 	await gpuOpts.executor.destroy()
 	const cpu = createKernelBackward(cpuOpts)
-	const gpu = await createGraphicsBackward({ context: gpuOpts.context, weights: gpuOpts.weights })
+	const gpu = await createGraphicsBackward({
+		context: gpuOpts.context,
+		weights: gpuOpts.weights,
+		languages: navigator.gpu.wgslLanguageFeatures,
+	})
 	try {
 		await cpu.configure(plan)
 		await gpu.configure(plan)
@@ -1930,7 +1942,10 @@ export async function readPageGraphicsPerformance(
 		strict: false,
 		limit: input.limit,
 		forward: async (options) => {
-			const forward = new GraphicsForward(device, options)
+			const forward = new GraphicsForward(device, {
+				...options,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
 			await forward.warmup()
 			return forward
 		},
@@ -2093,7 +2108,11 @@ export async function readPageBackwardPerformance(
 			return buffer
 		},
 	})
-	const backward = new GraphicsBackward(device, { context, weights })
+	const backward = new GraphicsBackward(device, {
+		context,
+		weights,
+		languages: navigator.gpu.wgslLanguageFeatures,
+	})
 	try {
 		await backward.configure({
 			mode: 'adapter',
@@ -2204,7 +2223,11 @@ export async function readPageWebGpuBatch(
 	const features = readShaderFeatures(device, false)
 	const limitsBuffer = device.limits.maxBufferSize
 	const record = recordDevice(device)
-	const forward = new GraphicsForward(device, { context, weights })
+	const forward = new GraphicsForward(device, {
+		context,
+		weights,
+		languages: navigator.gpu.wgslLanguageFeatures,
+	})
 	await forward.warmup()
 	const executor = createSerialExecutor()
 	await executor.start(context)

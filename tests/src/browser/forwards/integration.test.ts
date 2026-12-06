@@ -1,4 +1,9 @@
-import { createWGSLFragment, createWGSLProgram, createWGSLSession } from '@orkestrel/wgsl'
+import {
+	createWGSLFragment,
+	createWGSLProgram,
+	createWGSLSession,
+	WGSL_USAGE,
+} from '@orkestrel/wgsl'
 import type { BatchPage, CacheFormat, DeltaState, ImageEmbedding } from '@src/core'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
@@ -22,7 +27,6 @@ import {
 	GraphicsForward,
 	isInferError,
 	KernelForward,
-	PASS_USAGE,
 	planPasses,
 	readDeviceLimits,
 	Sampler,
@@ -433,7 +437,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 					check: () => {
 						checks.handler()
 						if (checks.count === 2) {
-							device.createBuffer({ size: 16, usage: PASS_USAGE.read | PASS_USAGE.uniform })
+							device.createBuffer({ size: 16, usage: WGSL_USAGE.read | WGSL_USAGE.uniform })
 						}
 					},
 				})
@@ -646,25 +650,33 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		const genuineId = new Uint32Array(await genuineBytes)[0]
 		expect(genuineId).toBe(12)
 
-		// Planted broken tie-order shader (`idA > idB`) picks 47 instead of 12!
+		// Planted broken tie-order shader (`idA > idB` / `right.index > left.index`) picks 47 instead of 12!
 		const brokenSelection = createWGSLFragment({
 			name: FORWARD_FRAGMENTS.selection.name,
 			source: FORWARD_FRAGMENTS.selection.source.replace('return idA < idB;', 'return idA > idB;'),
 			uses: [...FORWARD_FRAGMENTS.selection.uses],
+		})
+		const brokenArgMax = createWGSLFragment({
+			name: FORWARD_FRAGMENTS.argMaxSelect.name,
+			source: FORWARD_FRAGMENTS.argMaxSelect.source.replace(
+				'right.index < left.index',
+				'right.index > left.index',
+			),
+			workgroup: 64,
 		})
 		const [bs1, bs2] = await Promise.all([
 			session.prepare(
 				createWGSLProgram({
 					...FORWARD_PROGRAMS.select.argmax1,
 					name: 'select.argmax1.broken',
-					uses: [brokenSelection],
+					uses: [brokenSelection, brokenArgMax],
 				}),
 			),
 			session.prepare(
 				createWGSLProgram({
 					...FORWARD_PROGRAMS.select.argmax2,
 					name: 'select.argmax2.broken',
-					uses: [brokenSelection],
+					uses: [brokenSelection, brokenArgMax],
 				}),
 			),
 		])
