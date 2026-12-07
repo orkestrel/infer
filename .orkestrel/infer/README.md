@@ -1,6 +1,13 @@
 # Campaign Index (`.orkestrel/infer/`)
 
-Steps 1 through 5 (`60bd63db`), Track A Waves `0` through `6`, `@orkestrel/infer@0.0.7` (`793f0f6`), `@orkestrel/train@0.0.7` (`1805776`), `@orkestrel/wgsl@0.0.7` (`df7a311`), `@orkestrel/study@0.0.35`, `@orkestrel/pdf@0.0.2`, `@orkestrel/template@0.0.21`, `@orkestrel/scaffold@0.0.158`, `@orkestrel/agent@0.0.53`, and `infer-pwa@0.0.1` (`629c0f2`) define the current `2026-12-07` fleet state. Open Track B and trigger-gated items live in [ROADMAP.md](../../ROADMAP.md), `@orkestrel/train` `ROADMAP.md`, and `@orkestrel/wgsl` `.orkestrel/wgsl/plan.md`. Closed Steps 1–4 designs and Step 2 probe diaries live in git at tag `v0.0.1` (`60bd63db`).
+Track A (`60bd63db` through `0.0.7`) is closed and published across `@orkestrel/wgsl`, `@orkestrel/infer`, and `@orkestrel/train`. Open Track B and trigger-gated items live in [ROADMAP.md](../../ROADMAP.md), `@orkestrel/train` `ROADMAP.md`, and `.orkestrel/infer/plan.md` (which also carries all open `@orkestrel/wgsl` deferrals after `.orkestrel/wgsl/` retirement in `e133c6e`). Closed Steps 1–4 designs and probe diaries live in git at tag `v0.0.1` (`60bd63db`).
+
+## Identifier Law
+
+- `D<n>`: process debrief findings reserved strictly for `.orkestrel/debrief.md`.
+- `#<n>`: package roadmap items in `ROADMAP.md` (`@orkestrel/infer` or `@orkestrel/train`).
+- `TB-<n>`: Track B design and tracking entries in `.orkestrel/infer/plan.md`.
+- `W<n>`: `@orkestrel/wgsl` carried deferrals consolidated into `.orkestrel/infer/plan.md`.
 
 ## Root Campaign Files
 

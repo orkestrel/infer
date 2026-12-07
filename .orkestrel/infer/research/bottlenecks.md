@@ -1,12 +1,12 @@
 # Quality & Performance Bottleneck Ledger (`.orkestrel/infer/research/bottlenecks.md`)
 
-Living non-hardware quality, performance, and regression record for `@orkestrel/infer` and `@orkestrel/train`, seeded with verified Step 1–4 baselines and governed by the opt-in `metric` event contract (`ROADMAP.md` `#30`, `../train/ROADMAP.md` `#21`). The ledger sits at `.orkestrel/infer/research/bottlenecks.md` since Step 6a Phase 1 (2026-12-02).
+Living non-hardware quality, performance, and regression record for `@orkestrel/infer` and `@orkestrel/train`, seeded with verified Step 1–4 baselines and governed by the opt-in `metric` event contract (`ROADMAP.md` `#30`, `../train/ROADMAP.md` `#21`). The ledger sits at `.orkestrel/infer/research/bottlenecks.md` from Step 6a Phase 1 (`2026-12-02`) onward.
 
 ## 1. Zero-Overhead Telemetry Architecture (`infer` `#30`, `train` `#21`)
 
 - **Hot-path contract (`infer` owns types; `train` adds training names):** Emit an opt-in `metric` event on the existing `@orkestrel/emitter` of `Backbone` and `BatchScheduler` (`on: { metric(name, value) {} }`, typed `readonly metric: readonly [name: InferMetricName, value: number]`, with `TrainMetricName` for `@orkestrel/train`), gated by `emitter.count('metric') > 0` so the off path costs one branch `< 1 ns`. `trace` stays exclusive to causal attribution in `@orkestrel/train` `traceHead` and `traceSections`. Closed metric union with fixed unit per name — zero event objects, prompt strings, token ids, filesystem paths, kernel/WGSL-loop instrumentation, or extra GPU readbacks (`GraphicsBackward` already reads back `(loss, count, normSq)` in 12 bytes).
 - **Concurrent load pin & host key:** Releases record the median of five runs plus spread into `studies/bottlenecks/<version>.json` alongside host key, CPU busy share, free RAM (`@orkestrel/test/server` `#17`), and `FIRST_BAND` `[0.8, 1.25]` calibration, then render this ledger deterministically through committed rendering helpers with zero banned prose words.
-- **Zero-overhead proof (`@orkestrel/probe`):** Sealed parity digests stay bit-identical with a `metric` listener attached vs absent, the `interleave.js` readings put off-path decode at `+1.16%`, inside the `1.34%` noise floor of identical sides, and on-path decode at `+1.60%`, within the `<= 2%` bar, and every declared metric name fires at least once in a tiny fixture (a deleted `metric` emission fails the probe).
+- **Zero-overhead proof (`@orkestrel/probe`):** Sealed parity digests stay bit-identical with a `metric` listener attached vs absent, the `interleave.js` readings put off-path decode at `+1.16%`, inside the `1.34%` noise floor of identical sides, and on-path decode at `+1.60%`, within the `<= 2%` bar, and every declared metric name fires at least one time in a tiny fixture (a deleted `metric` emission fails the probe).
 
 The next table separates the two collection tiers (`src/` boundary events and `studies/` quality readings).
 
@@ -40,7 +40,7 @@ The next table records verified `0.0.1` throughput, memory, and evaluation wall-
 | --- | --- | --- | --- |
 | Vision `Encoder` (`640x480`, `0.8B`) | First token `9,330 ms` (`4.25x` Ollama `2.0–2.9 s`); `6,042 ms` CPU encode (`1,200` patches after GELU LUT) | CPU-only patch & attention loops | WebGPU `GraphicsEncoder` (`#23`, **Step 6b Phase 1**): Chromium Turing (`fallback: false`, `subgroups: true`, `f16: true`) `1,751.4 ms` median vs CPU (15 workers) `5,466.4 ms` (`3.12x` speedup, `cos 0.999997`, `0` steady `createBuffer` calls, `383.7 MiB` maxBuffer) |
 | `Backward` (`Qwen3.5-0.8B`, `C = 64`) | CPU `Q8_0` `56.4 s/step`; WebGPU `9.68 s/step` at `1,051.8 MiB` peak; `65.0 MiB (68.16 MB)/block` sequential `S` | `O(C)` sequential DeltaNet state storage & memory-bound rank-1 recurrences | Step 8 Compact `WY` (`#34`) **shipped** (`GraphicsBackward.ts:6077-6412`): `M4` + Phases `1c–3` measured **`2,085.2 ms/step`** (`4.64x` speedup, `1,027.6 MiB` peak GPU, bit-identical losses `1.8519 -> 1.6505 -> 1.4680`); remaining `~2.1 s/step` comes from `52` per-layer `#record`/`batch.submit()` boundaries (`1 + L + 1 + L + 1 + 1`) |
-| Prefix `DeltaState` cache (`0.8B`) | `19.3 MiB/slot` (`4` cached in `77.2 MiB`) | Uncompressed `F32` snapshots at rest | Resting `'F16'` `DeltaSnapshot` (`#32`, **Step 6b Phase 1**): `20,201,472 -> 10,100,736` snapshot B (`0.50x`, scheduler `81.99 MB -> 61.19 MB`), `maxRelReadError 0.0001918`, `100%` prefix-hit token parity, `F32` fallback above `DELTA_SNAPSHOT_MAX` / `NaN` / `Infinity` |
+| Prefix `DeltaState` cache (`0.8B`) | `19.3 MiB/slot` (`4` cached in `77.2 MiB`) | Uncompressed `F32` snapshots at rest | Resting `'F16'` `DeltaSnapshot` (`#32`, **Step 6b Phase 1**): `20,201,472 -> 10,100,736` snapshot B (`0.50x`, scheduler `81.99 MB -> 61.19 MB`), `maxRelReadError 0.0001918`, `100%` prefix-hit token parity, `F32` fallback past `DELTA_SNAPSHOT_MAX` / `NaN` / `Infinity` |
 | Plain & Drafted Decode (`0.8B`/`135M`) | `0.8B` WebGPU `31.88 tok/s`, `B=8` `130.51 tok/s`; `135M` CPU `52.85 tok/s` (`3.10x–3.38x` slower than Ollama); drafted `0.908–1.054x` plain | Prefill slab contention (`ITL` spike) & `DeltaMixer.replay` cost on rejected drafts | `max(5%, 2 * spread)` release regression alarm (`FIRST_FLOOR 0.85`); `M_knee = 32` pacing (`#29`) |
 | Memory & storage bandwidth | `2 GiB` GPU / `4 GiB` WASM32 ceiling; VRAM `336–1,800` vs RAM `40–90` vs OPFS `0.5–2.5 GB/s` | Synchronous stall on cold layer reads | `0.22`-residual 1-layer MoE lookahead + Hawkes-`GDSF` eviction (`#21`/`#27`) |
 | Fixed Study / Gate duration | `compressed` `~19 min`, `recording` `~10 min`, `train` `studies` `~32 min`, `calibrate` `160` rows | Fixed-horizon exhaustive sweep without bad-candidate early abort | `@orkestrel/study` `#15` resumable groups + `e`-process early abort (`#20`) |
@@ -53,23 +53,24 @@ The table between the following markers renders from `studies/bottlenecks/*.json
 
 Each cell is the median of five runs on the host its snapshot names.
 
-| Seam | Unit | 0.0.1 median (spread) | 0.0.2 median (spread) | Busy median | Delta |
-| --- | --- | --- | --- | --- | --- |
-| `smollm2.first` | ms | 114.9 (0.139) | 113.9 (0.135) | 0.088 | -0.008 |
-| `smollm2.decode` | tok/s | 46.0 (0.069) | 47.0 (0.053) | 0.088 | +0.021 |
-| `qwen.first` | ms | 548.5 (0.050) | 562.0 (0.024) | 0.078 | +0.025 |
-| `qwen.decode` | tok/s | 19.4 (0.034) | 19.5 (0.028) | 0.078 | +0.010 |
-| `batch.hits` | count | 3 (0.000) | 3 (0.000) | 0.083 | +0.000 |
-| `batch.bytes` | bytes | 2949120 (0.000) | 2949120 (0.000) | 0.083 | +0.000 |
-| `calibration.first` | ratio | 0.987 (0.219) | 0.963 (0.271) | – | -0.025 |
-| `qwen.prefill` | rows/s | – | 115.944 (0.067) | 0.090 | – |
-| `batch.gap.p50` | ms | – | 21.7 (0.209) | 0.077 | – |
-| `batch.gap.p95` | ms | – | 31.8 (0.042) | 0.077 | – |
-| `batch.stall.p50` | ms | – | 56.6 (0.144) | 0.077 | – |
-| `batch.stall.p95` | ms | – | 57.6 (0.090) | 0.077 | – |
+| Seam | Unit | 0.0.1 median (spread) | 0.0.2 median (spread) | 0.0.7 median (spread) | Busy median | Delta |
+| --- | --- | --- | --- | --- | --- | --- |
+| `smollm2.first` | ms | 114.9 (0.139) | 113.9 (0.135) | 167.1 (0.042) | 0.201 | +0.466 |
+| `smollm2.decode` | tok/s | 46.0 (0.069) | 47.0 (0.053) | 55.4 (0.059) | 0.201 | +0.180 |
+| `qwen.first` | ms | 548.5 (0.050) | 562.0 (0.024) | 759.8 (0.061) | 0.177 | +0.352 |
+| `qwen.decode` | tok/s | 19.4 (0.034) | 19.5 (0.028) | 19.1 (0.055) | 0.177 | -0.022 |
+| `batch.hits` | count | 3 (0.000) | 3 (0.000) | 3 (0.000) | 0.175 | +0.000 |
+| `batch.bytes` | bytes | 2949120 (0.000) | 2949120 (0.000) | 2949120 (0.000) | 0.175 | +0.000 |
+| `calibration.first` | ratio | 0.987 (0.219) | 0.963 (0.271) | 1.014 (0.066) | – | +0.053 |
+| `qwen.prefill` | rows/s | – | 115.944 (0.067) | 92.195 (0.063) | 0.103 | -0.205 |
+| `batch.gap.p50` | ms | – | 21.7 (0.209) | 17.1 (0.058) | 0.101 | -0.213 |
+| `batch.gap.p95` | ms | – | 31.8 (0.042) | 32.4 (0.223) | 0.101 | +0.021 |
+| `batch.stall.p50` | ms | – | 56.6 (0.144) | 56.4 (0.102) | 0.101 | -0.004 |
+| `batch.stall.p95` | ms | – | 57.6 (0.090) | 59.7 (0.095) | 0.101 | +0.036 |
 
 - `0.0.1` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `42f55acb` (2026-12-02); calibration inside `FIRST_BAND`.
 - `0.0.2` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `4374c2c2` (2026-12-02); calibration inside `FIRST_BAND`.
+- `0.0.7` on `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64` at commit `2f3268f6` (2026-12-07); calibration inside `FIRST_BAND`.
 
 <!-- bottlenecks:end -->
 
@@ -79,7 +80,7 @@ Each cell is the median of five runs on the host its snapshot names.
 
 ## 2b. Post-`0.0.5` Performance & Bottleneck Ledger (Phases 0b–3, 2026-12-04–2026-12-05)
 
-All Phase 0b–3 measurements below come from `tmp/runs/perf-1c-bench.json`, `tmp/runs/perf-phase2-bench.json`, `tmp/runs/perf-41-dp4a-probe.json`, and solo `tests/services/ollama/performance.test.ts` + `generation.test.ts` runs on the reference host (`i7-10700` + `GTX 1660 SUPER`, Chromium Turing WebGPU + Ollama native daemon).
+The following Phase 0b–3 measurements come from solo runs of `tests/services/ollama/performance.test.ts` and `tests/services/ollama/generation.test.ts` on the reference host (`i7-10700` + `GTX 1660 SUPER`, Chromium Turing WebGPU + Ollama native daemon), committed across `39823ba` through `793f0f6`.
 
 ### Throughput & Latency Progression (`0.0.1` -> `M4` -> `1c` -> `Phase 2 & 3`)
 
@@ -112,7 +113,7 @@ All Phase 0b–3 measurements below come from `tmp/runs/perf-1c-bench.json`, `tm
 6. **`GraphicsBackward` (`CLOSED` skinny LoRA `Wave G3`; `52` submits deferred):**
    - `Wave G3` shipped skinny-`F32` LoRA GEMM (`skinnyMultiply` `3.47x`, `skinnyTranspose` `3.30x`), cutting `Qwen3.5-0.8B` `GraphicsBackward` clean wall from `2,099.4` to `1,737.37 ms/step` (`1,770.76 ms` GPU); static coalescing across the `52` `#record` / `batch.submit()` boundaries stays permanently `KILL` due to WDDM TDR risk.
 7. **`#41` `dot4I8Packed` empirical stop (`CLOSED` `< 1.5x` whole-token GPU bar):**
-   - Coalesced `u32` block-hoisted `fast` kernels (`multiply.fast`, `multiply.gateFast`, `expert.fast`, `expertGate.fast`, `routeFused`) outperformed `dot4I8Packed` once activation quantization + multi-pass overhead were included (`dp4aWithQuant`: `1.070x` `2048x1024`, `0.855x` `3584x1024`, implied `1.26x` `qwen35`, `1.18x` `granite3.1-moe`), so `dot4I8Packed` stayed stopped and only coalesced `fast` kernels shipped in Phase `1c`.
+   - Coalesced `u32` block-hoisted `fast` kernels (`multiply.fast`, `multiply.gateFast`, `expert.fast`, `expertGate.fast`, `routeFused`) outperformed `dot4I8Packed` after activation quantization + multi-pass overhead were included (`dp4aWithQuant`: `1.070x` `2048x1024`, `0.855x` `3584x1024`, implied `1.26x` `qwen35`, `1.18x` `granite3.1-moe`), so `dot4I8Packed` stayed stopped and only coalesced `fast` kernels shipped in Phase `1c`.
 
 ## 2c. Phase 4 (`Wave 2A`: `train #6`, `infer #25`, Live `train #16`) Measurements & Findings (2026-12-05)
 
@@ -142,7 +143,11 @@ Measured across `@orkestrel/wgsl@^0.0.7` (`df7a311`/`189e07f`), `@orkestrel/infe
 - **CPU (`15` workers, `strict: false`):** `SmolLM2-135M q8_0` `123.59 tok/s` `M = 1` (`8.091 ms/tok`), `287.38 tok/s` `B = 8`; `SmolLM2-135M q4_K_M` `117.20 tok/s` (`Speed Wave 3b`); `Qwen3.5-0.8B q8_0` `29.37 tok/s` `M = 1`, `58.77 tok/s` `B = 8`; `Granite 3.1 MoE 1B q4_K_M` `58.24 tok/s` `M = 1` (`325.1 ms` prefill); vision `Encoder` (`640x480`) `4,578 -> 2,307.94 ms` (`1.98x`, Ollama CPU `2,264 ms`, `0` relaxed opcodes, identical `ImageEmbedding.digest`).
 - **WebGPU (`@orkestrel/wgsl@^0.0.7` + `Speed Wave 3c` + `Wave G3`):** `Qwen3.5-0.8B q8_0` `M = 1` `110.74 tok/s`, `B = 8` `146.11–159.22 tok/s` end-to-end (`384.58 tok/s` pure decode, `0`-ULP strict exactness); `SmolLM2-135M BF16` `243.82 tok/s`; `Granite 3.1 MoE 1B` `137.34 tok/s`; `GraphicsEncoder` `1,451.9 ms`; `GraphicsBackward` (`Qwen3.5-0.8B` `L = 256, K = 64, r = 8`) `2,099.4 -> 1,737.37 ms/step` clean wall (`1,770.76 ms` GPU, `skinnyMultiply` `3.47x`, `skinnyTranspose` `3.30x`, strict `0` mismatches, fast `lossRel = 0`, `relL2 = 1.93e-7`).
 - **Phase `6` (`Wave 3A` & `Wave 3B` / `train #7`, `train/studies/{rewrite,preference}/results.json`):** `F*` (`plain` + `prose:reasons:sentence`) `40/40` `shipmentReword`, `108/160` `permit` (`0/160` neg flips vs base), `15/16` `basePrompts`, `25/40` `shipmentVerdict` (`15/240` neg flips vs base); `judge` `40/40` (`ece 0.039484`); standalone `simpo` (`P*`) `31/40` (`0.775`) vs `12/40` `base` & `12/40` `simpo-shuffled` (`p = 0.000999`, `0/240` standalone flips); `exact-stack` (`F* + simpo@1`) `0/240` neg flips vs `F*`, `113/160` `permit`, `0/40` pair agreement (`task-30359`: `F*` and `P*` already `96.5%`–`99.8%` orthogonal in weight space, so weight-space thin-QR projection did not remove functional `pvNeg = 1` drift and `#11` orthogonalization stayed unshipped with `preference-15/16/18/20` at `owed 11`).
-- **Open Track B bottlenecks:** `B = 4` `PASS_GEMM_MIN = 4` WebGPU cliff (`44.6 tok/s`); `studies/bottlenecks/*.json` automated snapshot refresh stalled at `0.0.2` (missing `0.0.3`–`0.0.7`); `FinQA` small-model binary verify ceiling (`0.535`); `executeCheckedCorrection` negative-flip rejections (`0` promotions in R1/R2 without keep-set replay constraints / automatic recipe selector); functional interference when composing `F* + P*` despite weight-space orthogonality (`0/40` stack pair agreement).
+- **Open Track B bottlenecks (`Wave B0`, `2026-12-07`):**
+  - `studies/bottlenecks/0.0.7.json` captured (`calibration.inside: true`, `1.0138`, `smollm2.decode` `55.44 tok/s`, `qwen.decode` `19.12 tok/s`, `qwen.prefill` `92.19 rows/s`, `batch.gap.p50` `17.08 ms`, `batch.stall.p50` `56.41 ms`).
+  - Solo WebGPU `B = 1..8` sweep (`TB-11a`, `adapter.fallback: false`) confirmed a real `-36.8%` `B = 4` (`PASS_GEMM_MIN = 4`) cliff on `SmolLM2-135M BF16` (`297.39` `B = 3` -> `187.88` `B = 4` -> `331.40 tok/s` `B = 8`, `B4/B3 = 0.632`) and a `-6.8%` dip on `Granite 3.1 MoE 1B Q4_K_M` (`108.01` `B = 3` -> `100.64` `B = 4` -> `134.61 tok/s` `B = 8`, `B4/B3 = 0.932`), while `Qwen3.5-0.8B Q8_0` climbed smoothly (`123.13` `B = 3` -> `142.88` `B = 4` -> `171.96 tok/s` `B = 8`, `B4/B3 = 1.160`) -> **`TB-11a` is `GO` in Wave `B1`**.
+  - Solo `GraphicsBackward` (`Qwen3.5-0.8B`, `L = 256, K = 64, r = 8`) measured `stepMedianMs = 1,753.265 ms` (against recorded `deltaRecurBwd.wySolve` `34.189 ms` = `1.95% <= 5%` trigger) -> **`W13` `TRSV` stays deferred (`NO-GO`)**.
+  - Open training bottlenecks (`Wave B2`): `FinQA` small-model binary verify ceiling (`0.535`), `executeCheckedCorrection` negative-flip rejections (`0` promotions in R1/R2 without keep-set replay constraints / automatic recipe selector), and functional interference when composing `F* + P*` despite weight-space orthogonality (`0/40` stack pair agreement).
 
 ## 3. Settled Empirical `KILL`s & Regression Escalation Rule
 

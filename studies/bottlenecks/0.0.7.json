@@ -1,0 +1,165 @@
+{
+	"schema": 1,
+	"version": "0.0.7",
+	"commit": "2f3268f650549497ae859612c9de7c3dfad565ec",
+	"date": "2026-12-07",
+	"host": {
+		"key": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz x16 128GiB win32-x64",
+		"node": "v24.23.0"
+	},
+	"band": {
+		"low": 0.8,
+		"high": 1.25
+	},
+	"calibration": {
+		"ratios": [0.9792, 1.0212, 1.0048, 1.0138, 1.0459],
+		"median": 1.0138,
+		"inside": true
+	},
+	"seams": [
+		{
+			"seam": "smollm2.first",
+			"unit": "ms",
+			"source": "boundary",
+			"runs": [171.034, 168.7605, 167.0671, 164.469, 163.9966],
+			"median": 167.0671,
+			"low": 163.9966,
+			"high": 171.034,
+			"spread": 0.0421,
+			"busy": 0.2005,
+			"free": 113314078720,
+			"resident": 2599493632
+		},
+		{
+			"seam": "smollm2.decode",
+			"unit": "tok/s",
+			"source": "boundary",
+			"runs": [54.3289, 52.9317, 55.8689, 56.1856, 55.4414],
+			"median": 55.4414,
+			"low": 52.9317,
+			"high": 56.1856,
+			"spread": 0.0587,
+			"busy": 0.2005,
+			"free": 113314078720,
+			"resident": 2599493632
+		},
+		{
+			"seam": "qwen.first",
+			"unit": "ms",
+			"source": "boundary",
+			"runs": [758.9996, 791.7252, 745.4801, 759.8087, 764.235],
+			"median": 759.8087,
+			"low": 745.4801,
+			"high": 791.7252,
+			"spread": 0.0609,
+			"busy": 0.1766,
+			"free": 113257377792,
+			"resident": 2636308480
+		},
+		{
+			"seam": "qwen.decode",
+			"unit": "tok/s",
+			"source": "boundary",
+			"runs": [18.3905, 18.6538, 19.1228, 19.3181, 19.4504],
+			"median": 19.1228,
+			"low": 18.3905,
+			"high": 19.4504,
+			"spread": 0.0554,
+			"busy": 0.1766,
+			"free": 113257377792,
+			"resident": 2636308480
+		},
+		{
+			"seam": "qwen.prefill",
+			"unit": "rows/s",
+			"source": "metric",
+			"runs": [94.1035, 92.1945, 88.3128, 90.934, 93.0273],
+			"median": 92.1945,
+			"low": 88.3128,
+			"high": 94.1035,
+			"spread": 0.0628,
+			"busy": 0.1028,
+			"free": 113693036544,
+			"resident": 2628292608
+		},
+		{
+			"seam": "batch.hits",
+			"unit": "count",
+			"source": "boundary",
+			"runs": [3, 3, 3, 3, 3],
+			"median": 3,
+			"low": 3,
+			"high": 3,
+			"spread": 0,
+			"busy": 0.1755,
+			"free": 113646858240,
+			"resident": 2678054912
+		},
+		{
+			"seam": "batch.bytes",
+			"unit": "bytes",
+			"source": "boundary",
+			"runs": [2949120, 2949120, 2949120, 2949120, 2949120],
+			"median": 2949120,
+			"low": 2949120,
+			"high": 2949120,
+			"spread": 0,
+			"busy": 0.1755,
+			"free": 113646858240,
+			"resident": 2678054912
+		},
+		{
+			"seam": "batch.gap.p50",
+			"unit": "ms",
+			"source": "metric",
+			"runs": [17.096, 17.5185, 16.8149, 17.0751, 16.5326],
+			"median": 17.0751,
+			"low": 16.5326,
+			"high": 17.5185,
+			"spread": 0.0577,
+			"busy": 0.1005,
+			"free": 113647173632,
+			"resident": 2671398912
+		},
+		{
+			"seam": "batch.gap.p95",
+			"unit": "ms",
+			"source": "metric",
+			"runs": [31.0641, 36.7324, 38.0392, 30.794, 32.4405],
+			"median": 32.4405,
+			"low": 30.794,
+			"high": 38.0392,
+			"spread": 0.2233,
+			"busy": 0.1005,
+			"free": 113647173632,
+			"resident": 2671398912
+		},
+		{
+			"seam": "batch.stall.p50",
+			"unit": "ms",
+			"source": "metric",
+			"runs": [56.4126, 55.6535, 57.013, 60.9802, 55.2439],
+			"median": 56.4126,
+			"low": 55.2439,
+			"high": 60.9802,
+			"spread": 0.1017,
+			"busy": 0.1005,
+			"free": 113647173632,
+			"resident": 2671398912
+		},
+		{
+			"seam": "batch.stall.p95",
+			"unit": "ms",
+			"source": "metric",
+			"runs": [59.0917, 59.7345, 59.6742, 64.7918, 60.1806],
+			"median": 59.7345,
+			"low": 59.0917,
+			"high": 64.7918,
+			"spread": 0.0954,
+			"busy": 0.1005,
+			"free": 113647173632,
+			"resident": 2671398912
+		}
+	],
+	"elapsed": 39.6804
+}

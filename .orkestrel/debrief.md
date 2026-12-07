@@ -367,4 +367,52 @@ Bounded read-only debrief jointly produced after `@orkestrel/infer@0.0.1` (`60bd
 
 RETRO: D98, D99, D100, D101, D102, D103, D104, D105, D106, D107, D108, D109, D110, D111, D112, D113, D114, D115
 
-DEBRIEF: OPEN (portable scaffold canon rows D98, D102, D103, D106, D107, D108 and D1–D97 reconciliation wait for `../scaffold` on user's word)
+---
+
+## Round: `2026-12-07` — Bounded `0.0.2`–`0.0.7` (Track A Waves `0`–`6`, `TB-27b`)
+
+Independent dual debrief across `@orkestrel/wgsl` (`0.0.1`–`0.0.7`), `@orkestrel/infer` (`0.0.2`–`0.0.7`), and `@orkestrel/train` (`0.0.2`–`0.0.7`). `@orkestrel/interpret` stays excluded per user ruling (`2026-12-07`).
+
+### Reconciliation of `D1`–`D115`
+
+- **`FOLDED` in `@orkestrel/scaffold@0.0.146–0.0.158` & Track A `0.0.2`–`0.0.7`:**
+  - `D1`–`D22`, `D25`–`D28`, `D30`–`D36`, `D40`–`D58`, `D60`, `D63`, `D67`–`D88`, `D102`, `D103`, `D108`: scaffold rules, charters, skills, deny patterns, `%TEMP%` isolation, `window` `300 s` wait, `npm-cli.js` launcher, and `KILL` ledger discipline landed in `@orkestrel/scaffold@0.0.153–0.0.158`.
+  - `D23`, `D24`, `D29`, `D45`, `D59`, `D61`, `D62`, `D64`, `D65`, `D89`–`D95`, `D99`, `D101`, `D105`, `D110`–`D115`: `HTTPSource` moved to `src/core`, `killTree` adopted in `StudyGenerationDaemon`, `../learn` refs removed from `@orkestrel/train`, `0.0.1`–`0.0.7` tags pushed, `resolveOptions` completed in `@orkestrel/wgsl` (`20` hits) and `@orkestrel/train` (`Finetuner`, `Trainer`, `IndexedDBCheckpointStore`, `FileCheckpointStore`, plus `10` hits in `helpers.ts`; `SerialFitter` and positional `ThreadFitter` do not take option bags), and `D109` consumer smoke landed in `@orkestrel/train` `tests/services/ollama/finetune.test.ts` (`d5b56dc`, `resolveOllamaSmolLM2Path` and `adapter.scaled(0)`).
+- **`STILL_OPEN` Carriers Carried to Track B:**
+  - `D37`, `D97`, `D104`: `@orkestrel/study` `#15` (`O(1)` keyed replay, `worker_threads`, resumable groups, `computeStudySetDigest` replacement across test setups).
+  - `D38`: `@orkestrel/infer` `#18` shared stream and sampler extraction (trigger-gated).
+  - `D39`: `studies/generation/profiles/sealed-135m-*.json` `"store"` path cleanup.
+  - `D66`: `readStudyFreePort` retirement in `infer/tests/setupStudy.ts` and `tests/studies/daemon.test.ts` toward `createLoopback`.
+  - `D96`: POSIX `SIGTERM` branch verification in `tests/studies/daemon.test.ts`.
+  - `D100`, `D109` path cleanup (`TB-23f`): `findEphemeralLoopbackPort` and remaining hardcoded ref paths in `train/tests/setupOllama.ts`.
+  - `D106`: post-final-commit `steps` release chain enforcement on every bump.
+  - `infer` `resolveOptions` (`TB-16`): `0` contract option resolvers across `infer/src` (`~24` defaulting option bags plus `resolveThreadSize`, `resolveThreadTimeout`, `resolveProviderSampler`).
+
+### Waves `0`–`6` Findings (`D116`–`D129`)
+
+| ID | Finding & Evidence | Bucket | Disposition & Carrier |
+| --- | --- | --- | --- |
+| D116 | `@orkestrel/infer@0.0.6` omitted `npm test` after `src:server` hit `5,000 ms` contention timeouts (`factories.test.ts`, `ThreadBackward.test.ts`), and `0.0.7` left no release-chain journal or `omitted.txt` trailer while `plan.md` reported `10/10` gates | `Orchestration-contract refinements`; `fix now` | `OPEN_CARRIER` -> Track B `B1` (increase/serialize `src:server` timeouts; enforce release-chain receipts on every bump) |
+| D117 | `.orkestrel/infer/plan.md` carried stale `resolveOptions` counts (`train` listed as `0/6`; `infer` listed as `41` instead of `~24` option bags plus 3 resolvers) and differed from the reconciled Track B schedule | `fix now` | `FOLDED` in Track B `B0` closeout edits to `.orkestrel/infer/plan.md` |
+| D118 | Reverted/killed mechanisms (`P-spin`, `P-tile`, `P-barrier`) lacked bars and failing readings inside `.orkestrel/infer/plan.md` § Permanent `KILL` ledger (`quality.md` compliance) | `fix now`; `Rule additions, one law each` | `FOLDED` in Track B `B0` `.orkestrel/infer/plan.md` `KILL` ledger update |
+| D119 | Fast-path, inline, recycled-slot, and proxy branches skipped primary invariants across Waves `3c`, `E`, `G`, and Track B (`ThreadExecutor` inline `#fault`, `PortForward` slot zeroing, `Speculator` forwarded options, `Gap G1` `SamplerOptions.mask`) | `Rule additions, one law each`; `fix now` | `Waves 3c`/`E`/`G` fixes `FOLDED`; `Gap G1` carried to `B1` entry check (`OPEN_CARRIER`) |
+| D120 | Phase `1c` closed on a single audit lane after the peer review lane hit its quota limit without a recorded re-plan (`orchestration/sessions.md`) | `stays as-is` *(rule exists)*; `fix now` | `OPEN_CARRIER` -> include `#41` non-strict fast-kernel claims in `B1` blind falsification |
+| D121 | Post-design gate recalibrations in Wave `G` left frozen decision text contradicting measured truth and caused an initial blind `FAIL` until post-run rulings were added | `Orchestration-contract refinements` | `OPEN_CARRIER` -> scaffold rule edits (`quality.md`, `orchestration/rounds.md`) |
+| D122 | Embedded `.claude/agents/orkestrel.md` catalogs retained `0.0.5` versions across bumps and `infer-pwa` drifted to `0.0.5`/`0.0.155` pins | `fix now` | `infer-pwa` `0.0.7` pins `FOLDED` in `B0` (`TB-25a`); `scaffold catalog` carried to `B3` |
+| D123 | Finding ids collided (`D33` used in Phase 6 beside `debrief.md:64`; `D109` used for consultation), and `.orkestrel/infer/README.md` lacked an id law | `Rule additions, one law each`; `fix now` | `FOLDED` in `B0` (`README.md` id law; Phase 6 label renamed); scaffold rule edit proposed |
+| D124 | Campaign records cited retired `.orkestrel/wgsl/` paths, installed versions, and git-ignored scratch paths (`campaign.md`) | `fix now` | `FOLDED` in `B0` cleanup across `.orkestrel/infer/{README,plan,ledger}.md` and `research/bottlenecks.md` |
+| D125 | `plan.md` § Sequence replaced hour estimates with `"done"`, `ledger.md` role cells used non-catalog labels (`ratifier`, `coordinator`, `architects`), and Wave `3c`/`E` lacked persisted unit briefs/reports | `fix now` | `FOLDED` in `B0` (`plan.md` Track B estimates retained; `ledger.md` normalized to `.agents/orchestration.md` § Roles) |
+| D126 | Wave `G` briefs copied non-standard `as const` restrictions contradicting `.claude/rules/typescript.md` | `stays as-is` | Keep canonical `.claude/rules/typescript.md` § Types only |
+| D127 | Hypotheses opened against pre-existing APIs or already-disproven mechanisms (`CorrectionOptions.anchors` in `Wave 2A`, `TB-18a` weight-QR vs `task-30359`, stale `W8` trigger) | `fix now` | `W8` & `TB-18a` `FOLDED` in `2f3268f`/`e133c6e`; `TB-21a` & `TB-18b` scheduled in `B2` |
+| D128 | Automated `studies/bottlenecks/` snapshots stopped at `0.0.2` (`TB-15`), and `Gap G1` sat only in untracked research | `fix now` | `0.0.7.json` `FOLDED` in `B0`; `Gap G1` carried to `B1` entry check (`OPEN_CARRIER`) |
+| D129 | Practices validated: `dp4a` whole-token stop (`1.26x`/`1.18x`), `task-30359` honest kill, Wave `G` source-first contract checks, `Wave 2A` pooled memory closure in `0.0.6` | `stays as-is` | Retain across Track B `B1`–`B4` |
+
+### Scaffold-Owned Instruction Audit Proposals (Target `@orkestrel/scaffold` Later)
+
+- **`RULE_ADD` (`.claude/rules/patterns.md` § Admission and refusal):** *"Enforce the same fail-closed fault latch, state zeroing, and option-refusal invariants on every sub-threshold inline branch, recycled slot, and proxy forwarder as on the primary path; refuse an unsupported option with an explicit error."* (Evidence: `D119`.)
+- **`RULE_ADD` (`.claude/rules/campaign.md` § Content):** *"Each record's id prefix stays unique within the campaign folder; `D<n>` belongs to `.orkestrel/debrief.md`."* (Evidence: `D123`.)
+- **`RULE_EDIT` (`.claude/rules/quality.md` & `.agents/orchestration/rounds.md`):** *"Write revert triggers in decision records as relative bars against the same-run baseline, reserving absolute limits for hard hardware/protocol ceilings; update the claims brief before falsification when a post-design ruling recalibrates a tolerance."* (Evidence: `D121`.)
+- **`RULE_EDIT` (`.claude/rules/quality.md` § Instruments):** *"Copy the bar and failing reading into the tracked `KILL` ledger row; a git-ignored scratch path never counts as a reading."* (Evidence: `D118`.)
+- **`RULE_EDIT` (`.agents/orchestration/rounds.md` & `.agents/skills/orkestrel-publish/references/wave.md`):** *"Require release-chain receipts and quoted omitted lines in every release record — patch bumps included — and forbid omitting `npm test` on contended `5,000 ms` suite timeouts."* (Evidence: `D106`, `D116`.)
+
+DEBRIEF: OPEN (D37, D38, D39, D66, D96, D97, D100, D104, D106, D109 path cleanup, D116, D119 Gap G1, D120, D121, D122 catalog/B3; scaffold-owned instruction edits wait for `@orkestrel/scaffold` outside this wave)
