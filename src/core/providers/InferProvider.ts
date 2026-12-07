@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	Message,
 	ProviderDelta,
@@ -20,13 +21,32 @@ import type {
 	ImageEmbedding,
 	InferProviderOptions,
 	SamplerOptions,
+	SchemaDocument,
 	ShiftOptions,
+	TokenizerInterface,
 } from '../types.js'
 import { buildProviderResult, createThinkSplitter, ProviderAbortError } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
+import {
+	attempt,
+	canonicalStringify,
+	defaultOption,
+	isArray,
+	isBoolean,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	lazyOption,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { Timeout } from '@orkestrel/timeout'
 import { compileSchemaGrammar } from '../compilers.js'
-import { INFER_MODEL_PREFIX, INFER_PROVIDER_NAME } from '../constants.js'
+import { INFER_MODEL_PREFIX, INFER_PROVIDER_NAME, PROVIDER_MASK_CACHE } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
 	buildImageSequence,
@@ -37,7 +57,6 @@ import {
 	checkSamplerOptions,
 	computeCompletionUsage,
 	computeImageGrid,
-	computeStopHoldback,
 	countSequenceRows,
 	decodeImage,
 	encodeImages,
@@ -116,12 +135,14 @@ export class InferProvider implements ProviderInterface {
 	readonly #sampler: SamplerOptions
 	readonly #limit: number | undefined
 	readonly #stop: readonly string[]
+	readonly #stopTables: readonly Int32Array[]
 	readonly #think: boolean | undefined
 	readonly #replay: ThinkingReplay
 	readonly #shift: ShiftOptions | undefined
 	readonly #drafter: DrafterInterface | undefined
 	readonly #truncate: boolean
 	readonly #timeout: number | undefined
+	readonly #masks = new Map<string, SchemaMask>()
 
 	/**
 	 * Creates a provider over a backbone or batch scheduler, with the format option, the template
@@ -132,32 +153,82 @@ export class InferProvider implements ProviderInterface {
 	 * shift or drafter settings, truncation switch, and per-call deadline
 	 */
 	constructor(options: InferProviderOptions) {
-		checkSamplerOptions(options.sampler ?? {})
-		checkProviderOptions(options)
-		checkImageChatOptions(options)
-		const backbone = options.backbone
-		this.#format = options.format
-		this.#encoder = options.encoder
-		this.#template = options.format === undefined ? InferProvider.#compile(options) : undefined
-		this.#id = options.id ?? crypto.randomUUID()
-		this.#name = options.name ?? INFER_PROVIDER_NAME
-		this.#model = options.model ?? `${INFER_MODEL_PREFIX}${backbone.digest}`
-		this.#backbone = backbone
-		this.#sampler = resolveProviderSampler(options.sampler)
-		this.#limit = options.limit
-		this.#stop = [...(options.stop ?? [])]
-		this.#think = options.think
-		this.#replay = options.replay ?? 'none'
-		this.#shift =
-			options.shift === undefined
-				? undefined
-				: {
-						...(options.shift.keep === undefined ? {} : { keep: options.shift.keep }),
-						...(options.shift.discard === undefined ? {} : { discard: options.shift.discard }),
+		const resolved = resolveOptions(
+			options,
+			{
+				id: lazyOption(isString, () => crypto.randomUUID()),
+				name: defaultOption(isString, INFER_PROVIDER_NAME),
+				model: optionalOption(isString),
+				backbone: requiredOption(
+					(value): value is BackboneInterface | BatchSchedulerInterface =>
+						isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+				),
+				template: optionalOption(isString),
+				format: optionalOption(
+					(value): value is ChatFormatInterface =>
+						isObject(value) && 'render' in value && 'parse' in value,
+				),
+				encoder: optionalOption(
+					(value): value is EncoderInterface =>
+						isObject(value) && 'encode' in value && 'projector' in value,
+				),
+				sampler: optionalOption((value): value is SamplerOptions => isRecord(value)),
+				limit: optionalOption(isNumber),
+				stop: optionalOption((value): value is readonly string[] => isArray(value)),
+				think: optionalOption(isBoolean),
+				replay: optionalOption((value): value is ThinkingReplay => isString(value)),
+				shift: optionalOption((value): value is ShiftOptions => isRecord(value)),
+				drafter: optionalOption(
+					(value): value is DrafterInterface =>
+						isObject(value) && 'propose' in value && 'count' in value,
+				),
+				truncate: defaultOption(isBoolean, false),
+				timeout: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<InferProviderOptions>,
+			{
+				door: 'InferProvider',
+				refuse: (fault) => {
+					if (fault.reason !== 'record' && fault.reason !== 'unknown' && fault.reason !== 'read') {
+						checkSamplerOptions(
+							isRecord(options) && isRecord(options.sampler) ? options.sampler : {},
+						)
+						if (isRecord(options)) {
+							checkProviderOptions(options)
+							checkImageChatOptions(options)
+						}
 					}
-		this.#drafter = options.drafter
-		this.#truncate = options.truncate ?? false
-		this.#timeout = options.timeout
+					const cause = optionFaultToError(fault, 'InferProvider')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkSamplerOptions(candidate.sampler ?? {})
+					checkProviderOptions(candidate)
+					checkImageChatOptions(candidate)
+				},
+			},
+		)
+		const backbone = resolved.backbone
+		this.#format = resolved.format
+		this.#encoder = resolved.encoder
+		this.#template = resolved.format === undefined ? InferProvider.#compile(resolved) : undefined
+		this.#id = resolved.id
+		this.#name = resolved.name
+		this.#model = resolved.model ?? `${INFER_MODEL_PREFIX}${backbone.digest}`
+		this.#backbone = backbone
+		this.#sampler = resolveProviderSampler(resolved.sampler)
+		this.#limit = resolved.limit
+		this.#stop = [...(resolved.stop ?? [])]
+		this.#stopTables = this.#stop.map((stop) => InferProvider.#buildStopTable(stop))
+		this.#think = resolved.think
+		this.#replay = resolved.replay ?? 'none'
+		this.#shift = resolved.shift === undefined ? undefined : pickDefined(resolved.shift)
+		this.#drafter = resolved.drafter
+		this.#truncate = resolved.truncate
+		this.#timeout = resolved.timeout
 	}
 
 	get id(): string {
@@ -251,14 +322,7 @@ export class InferProvider implements ProviderInterface {
 			this.#encoder !== undefined,
 		)
 		const { tokenizer } = this.#backbone
-		const mask =
-			options?.schema === undefined
-				? undefined
-				: new SchemaMask({
-						grammar: compileSchemaGrammar(options.schema),
-						tokenizer,
-						vocabulary: this.#backbone.architecture.vocabulary,
-					})
+		const mask = this.#resolveMask(options?.schema, tokenizer)
 		const think = requestedThink ?? (mask === undefined ? undefined : false)
 		const settings: ChatFormatOptions = {
 			...(think === undefined ? {} : { think }),
@@ -291,10 +355,8 @@ export class InferProvider implements ProviderInterface {
 			const generation = this.#backbone.generate(
 				prompt,
 				{
-					sampler: new Sampler({
-						...this.#sampler,
-						...(mask === undefined ? {} : { mask }),
-					}),
+					sampler: new Sampler(this.#sampler),
+					...(mask === undefined ? {} : { mask }),
 					...(this.#limit === undefined ? {} : { limit: this.#limit }),
 					...(slot === undefined ? {} : { slot }),
 					...(this.#shift === undefined ? {} : { shift: this.#shift }),
@@ -315,14 +377,14 @@ export class InferProvider implements ProviderInterface {
 							? decoder.decode(tokenizer.bytes(step.value), { stream: true })
 							: decoder.decode()
 					const combined = `${pending.tail}${decoded}`
-					const match = InferProvider.#matchStop(combined, this.#stop)
+					const match = InferProvider.#matchStop(combined, this.#stop, this.#stopTables)
 					const settledReason = match !== undefined ? 'stop' : reason
 					const settleCount =
 						match !== undefined
 							? match[0]
 							: settledReason !== undefined
 								? combined.length
-								: combined.length - computeStopHoldback(combined, this.#stop)
+								: combined.length - InferProvider.#holdback(combined, this.#stop, this.#stopTables)
 					const piece = combined.slice(0, settleCount)
 					pending.tail = settledReason !== undefined ? '' : combined.slice(settleCount)
 					if (piece.length > 0) settled.push(piece)
@@ -401,6 +463,39 @@ export class InferProvider implements ProviderInterface {
 		}
 	}
 
+	// Resolves or caches a compiled SchemaMask instance keyed by canonical schema representation.
+	#resolveMask(
+		schema: SchemaDocument | undefined,
+		tokenizer: TokenizerInterface,
+	): SchemaMask | undefined {
+		if (schema === undefined) return undefined
+		const schemaKey = attempt(() => canonicalStringify(schema))
+		if (!schemaKey.success || schemaKey.value === undefined) {
+			return new SchemaMask({
+				grammar: compileSchemaGrammar(schema),
+				tokenizer,
+				vocabulary: this.#backbone.architecture.vocabulary,
+			})
+		}
+		const cached = this.#masks.get(schemaKey.value)
+		if (cached !== undefined) {
+			this.#masks.delete(schemaKey.value)
+			this.#masks.set(schemaKey.value, cached)
+			return cached
+		}
+		const built = new SchemaMask({
+			grammar: compileSchemaGrammar(schema),
+			tokenizer,
+			vocabulary: this.#backbone.architecture.vocabulary,
+		})
+		if (this.#masks.size >= PROVIDER_MASK_CACHE) {
+			const oldest = this.#masks.keys().next().value
+			if (oldest !== undefined) this.#masks.delete(oldest)
+		}
+		this.#masks.set(schemaKey.value, built)
+		return built
+	}
+
 	// Compiles the template option, or the base file's template when the options hold none.
 	static #compile(options: InferProviderOptions): ChatTemplateInterface {
 		const backbone = options.backbone
@@ -416,21 +511,85 @@ export class InferProvider implements ProviderInterface {
 		}
 		return new ChatTemplate({
 			source,
-			...(begin === undefined ? {} : { bosToken: backbone.tokenizer.decode([begin]) }),
-			...(end === undefined ? {} : { eosToken: backbone.tokenizer.decode([end]) }),
+			...pickDefined({
+				bosToken: begin === undefined ? undefined : backbone.tokenizer.decode([begin]),
+				eosToken: end === undefined ? undefined : backbone.tokenizer.decode([end]),
+			}),
 		})
 	}
 
+	// Precomputes the KMP prefix function over one stop string at provider construction.
+	static #buildStopTable(stop: string): Int32Array {
+		const table = new Int32Array(stop.length)
+		const state = { matched: 0 }
+		for (let i = 1; i < stop.length; i += 1) {
+			const code = stop.charCodeAt(i)
+			while (state.matched > 0 && stop.charCodeAt(state.matched) !== code) {
+				state.matched = table[state.matched - 1] ?? 0
+			}
+			if (stop.charCodeAt(state.matched) === code) state.matched += 1
+			table[i] = state.matched
+		}
+		return table
+	}
+
 	// Returns the `[start, length]` pair of the earliest-completing stop string in `text`.
-	static #matchStop(text: string, stops: readonly string[]): readonly [number, number] | undefined {
-		const candidates: Array<readonly [number, number]> = stops.map((stop) => [
-			text.indexOf(stop),
-			stop.length,
-		])
-		return candidates
-			.filter(([start]) => start >= 0)
-			.toSorted(([one, size], [two, length]) => one + size - (two + length) || one - two)
-			.at(0)
+	static #matchStop(
+		text: string,
+		stops: readonly string[],
+		tables: readonly Int32Array[],
+	): readonly [number, number] | undefined {
+		const textLength = text.length
+		const best = { start: -1, length: 0, end: Number.POSITIVE_INFINITY }
+		for (let index = 0; index < stops.length; index += 1) {
+			const stop = stops[index] ?? ''
+			const table = tables[index]
+			if (stop.length === 0 || table === undefined || textLength < stop.length) continue
+			const state = { matched: 0, start: -1 }
+			for (let i = 0; i < textLength; i += 1) {
+				const code = text.charCodeAt(i)
+				while (state.matched > 0 && stop.charCodeAt(state.matched) !== code) {
+					state.matched = table[state.matched - 1] ?? 0
+				}
+				if (stop.charCodeAt(state.matched) === code) state.matched += 1
+				if (state.matched === stop.length) {
+					state.start = i + 1 - stop.length
+					break
+				}
+			}
+			if (state.start < 0) continue
+			const end = state.start + stop.length
+			if (end < best.end || (end === best.end && state.start < best.start)) {
+				best.start = state.start
+				best.length = stop.length
+				best.end = end
+			}
+		}
+		return best.start >= 0 ? [best.start, best.length] : undefined
+	}
+
+	// Computes the longest suffix of `text` matching a proper prefix of any configured stop using cached tables.
+	static #holdback(text: string, stops: readonly string[], tables: readonly Int32Array[]): number {
+		const textLength = text.length
+		if (textLength === 0) return 0
+		const state = { best: 0, overlap: 0 }
+		for (let index = 0; index < stops.length; index += 1) {
+			const stop = stops[index] ?? ''
+			const table = tables[index]
+			const prefixLength = Math.min(stop.length - 1, textLength)
+			if (prefixLength <= state.best || table === undefined) continue
+			state.overlap = 0
+			const start = textLength - prefixLength
+			for (let i = 0; i < prefixLength; i += 1) {
+				const code = text.charCodeAt(start + i)
+				while (state.overlap > 0 && stop.charCodeAt(state.overlap) !== code) {
+					state.overlap = table[state.overlap - 1] ?? 0
+				}
+				if (stop.charCodeAt(state.overlap) === code) state.overlap += 1
+			}
+			if (state.overlap > state.best) state.best = state.overlap
+		}
+		return state.best
 	}
 
 	// Passes one settled piece through the format parser or think splitter, ending it on the last piece.

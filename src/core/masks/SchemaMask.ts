@@ -1,17 +1,27 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	MaskFrame,
-	MaskState,
 	MaskThread,
 	SchemaGrammar,
 	SchemaMaskInterface,
 	SchemaMaskOptions,
+	SchemaMaskState,
 	SchemaNode,
 	TokenizerInterface,
 } from '../types.js'
-import { attempt, parseJSON } from '@orkestrel/contract'
+import {
+	attempt,
+	isNumber,
+	isObject,
+	optionalOption,
+	optionFaultToError,
+	parseJSON,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { UTF8_ENCODER } from '../constants.js'
 import { InferError } from '../errors.js'
-import { isMaskState, isPositiveInteger, isSchemaGrammar } from '../validators.js'
+import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../validators.js'
 
 /**
  * Enforces a compiled JSON Schema grammar over next-token logits, lazily caching `Uint32Array`
@@ -41,8 +51,8 @@ export class SchemaMask implements SchemaMaskInterface {
 	readonly #nullBytes: Uint8Array
 	readonly #trueBytes: Uint8Array
 	readonly #falseBytes: Uint8Array
-	readonly #initial: MaskState
-	readonly #done: MaskState
+	readonly #initial: SchemaMaskState
+	readonly #done: SchemaMaskState
 	readonly #cache = new Map<string, Uint32Array>()
 	#vocabulary = 0
 	#pieces: ReadonlyArray<Uint8Array | undefined> = []
@@ -54,21 +64,51 @@ export class SchemaMask implements SchemaMaskInterface {
 	 * @param options - The compiled grammar, tokenizer, and optional vocabulary size
 	 */
 	constructor(options: SchemaMaskOptions) {
-		if (!isSchemaGrammar(options.grammar)) {
-			throw new InferError('A schema mask requires a compiled SchemaGrammar.', {
-				code: 'ARGUMENT',
-			})
-		}
-		if (options.vocabulary !== undefined && !isPositiveInteger(options.vocabulary)) {
-			throw new InferError(
-				`A schema mask requires a positive integer vocabulary size; it received ${String(options.vocabulary)}.`,
-				{ code: 'ARGUMENT', context: { vocabulary: options.vocabulary } },
-			)
-		}
-		this.#grammar = options.grammar
-		this.#tokenizer = options.tokenizer
-		this.#ends = [...options.tokenizer.ends]
-		this.#endsSet = new Set(options.tokenizer.ends)
+		const resolved = resolveOptions(
+			options,
+			{
+				grammar: requiredOption(isSchemaGrammar),
+				tokenizer: requiredOption(
+					(value): value is TokenizerInterface =>
+						isObject(value) && 'ends' in value && 'bytes' in value,
+				),
+				vocabulary: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<SchemaMaskOptions>,
+			{
+				door: 'SchemaMask',
+				refuse: (fault) => {
+					if (fault.key === 'grammar') {
+						return new InferError('A schema mask requires a compiled SchemaGrammar.', {
+							code: 'ARGUMENT',
+						})
+					}
+					if (fault.key === 'vocabulary') {
+						return new InferError(
+							`A schema mask requires a positive integer vocabulary size; it received ${String(fault.received)}.`,
+							{ code: 'ARGUMENT', context: { vocabulary: fault.received } },
+						)
+					}
+					const cause = optionFaultToError(fault, 'SchemaMask')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (candidate.vocabulary !== undefined && !isPositiveInteger(candidate.vocabulary)) {
+						throw new InferError(
+							`A schema mask requires a positive integer vocabulary size; it received ${String(candidate.vocabulary)}.`,
+							{ code: 'ARGUMENT', context: { vocabulary: candidate.vocabulary } },
+						)
+					}
+				},
+			},
+		)
+		this.#grammar = resolved.grammar
+		this.#tokenizer = resolved.tokenizer
+		this.#ends = [...resolved.tokenizer.ends]
+		this.#endsSet = new Set(resolved.tokenizer.ends)
 		this.#nullBytes = UTF8_ENCODER.encode('null')
 		this.#trueBytes = UTF8_ENCODER.encode('true')
 		this.#falseBytes = UTF8_ENCODER.encode('false')
@@ -77,10 +117,11 @@ export class SchemaMask implements SchemaMaskInterface {
 		this.#done = Object.freeze({
 			key: 'done',
 			accepted: true,
+			free: false,
 			threads: Object.freeze([]),
 		})
-		if (options.vocabulary !== undefined) {
-			this.#indexVocabulary(options.vocabulary)
+		if (resolved.vocabulary !== undefined) {
+			this.#indexVocabulary(resolved.vocabulary)
 		}
 	}
 
@@ -93,7 +134,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	 *
 	 * @returns The initial immutable mask state
 	 */
-	clear(): MaskState {
+	clear(): SchemaMaskState {
 		return this.#initial
 	}
 
@@ -103,9 +144,9 @@ export class SchemaMask implements SchemaMaskInterface {
 	 * @param state - The grammar state to inspect
 	 * @returns True if end-of-generation is admitted in this state; false otherwise
 	 */
-	accepts(state: MaskState): boolean {
-		if (!isMaskState(state)) {
-			throw new InferError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
+	accepts(state: SchemaMaskState): boolean {
+		if (!isSchemaMaskState(state)) {
+			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
 		}
 		return state.accepted
 	}
@@ -116,9 +157,9 @@ export class SchemaMask implements SchemaMaskInterface {
 	 * @param state - The current grammar state
 	 * @param logits - Next-token logits modified in place
 	 */
-	mask(state: MaskState, logits: Float32Array): void {
-		if (!isMaskState(state)) {
-			throw new InferError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
+	mask(state: SchemaMaskState, logits: Float32Array): void {
+		if (!isSchemaMaskState(state)) {
+			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
 		}
 		if (logits.length === 0) return
 		if (this.#vocabulary !== logits.length) {
@@ -155,9 +196,9 @@ export class SchemaMask implements SchemaMaskInterface {
 	 * @param token - The emitted token id
 	 * @returns The next immutable grammar state
 	 */
-	advance(state: MaskState, token: number): MaskState {
-		if (!isMaskState(state)) {
-			throw new InferError('A schema mask requires a valid MaskState.', { code: 'ARGUMENT' })
+	advance(state: SchemaMaskState, token: number): SchemaMaskState {
+		if (!isSchemaMaskState(state)) {
+			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
 		}
 		if (this.#endsSet.has(token)) {
 			if (!state.accepted) {
@@ -219,7 +260,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	// Computes the Uint32Array valid-token bitmask for one grammar state using first-byte buckets.
-	#computeBitmask(state: MaskState): Uint32Array {
+	#computeBitmask(state: SchemaMaskState): Uint32Array {
 		const words = new Uint32Array(Math.ceil(this.#vocabulary / 32))
 		if (state.accepted) {
 			for (const endId of this.#ends) {
@@ -978,8 +1019,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		return true
 	}
 
-	// Builds an immutable canonical MaskState from live threads.
-	#buildState(threads: readonly MaskThread[]): MaskState {
+	// Builds an immutable canonical SchemaMaskState from live threads.
+	#buildState(threads: readonly MaskThread[]): SchemaMaskState {
 		const ordered = threads.toSorted((left, right) =>
 			left.key < right.key ? -1 : left.key > right.key ? 1 : 0,
 		)
@@ -994,6 +1035,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		return Object.freeze({
 			key,
 			accepted,
+			free: false,
 			threads: Object.freeze(ordered),
 		})
 	}

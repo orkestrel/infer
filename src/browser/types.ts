@@ -1,4 +1,4 @@
-import type { ForwardRuntime, GraphicsForwardOptions, ThreadHostOptions } from '@src/core'
+import type { ForwardRuntime, GraphicsForwardInput, ThreadHostOptions } from '@src/core'
 
 /**
  * Configures a forward that runs in a dedicated Module Worker, off the main thread, behind a port
@@ -19,7 +19,7 @@ import type { ForwardRuntime, GraphicsForwardOptions, ThreadHostOptions } from '
  * const options: WorkerForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
  * ```
  */
-export interface WorkerForwardOptions extends Omit<GraphicsForwardOptions, 'device'> {
+export interface WorkerForwardOptions extends Omit<GraphicsForwardInput, 'device'> {
 	/** Holds the rung the worker runs; absent, the worker derives it from the host. */
 	readonly runtime?: ForwardRuntime
 	/** Holds the options of the thread host the threaded kernel rung starts. */

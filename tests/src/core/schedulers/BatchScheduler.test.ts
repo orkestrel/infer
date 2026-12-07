@@ -33,6 +33,7 @@ import {
 	computeCacheRowBytes,
 	computeDeltaSnapshotBytes,
 	computePrefixHash,
+	computeTopK,
 	createAdapter,
 	createBatchScheduler,
 	createKernelForward,
@@ -69,9 +70,12 @@ import {
 	collectGeneration,
 	createBackboneOptions,
 	createBatchSchedulerFixture,
+	createBrokenClearMask,
+	createForbiddingMask,
 	createSelectionForward,
 	findArgmax,
 	matchesBits,
+	pickKernelForwardOptions,
 	runPlantedSharedDeltaControl,
 	runPlantedSkippedCowControl,
 	TINY_HYBRID_LIMIT,
@@ -1092,8 +1096,8 @@ describe('BatchScheduler matrix', () => {
 	it('requests device-side selection in BatchSpan when forward implements select and matches full-logit sampling bit-for-bit', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 24)
 		const refOpts = await createBackboneOptions(buildTinyBase(), 24)
-		const selectable = createSelectionForward(new KernelForward(options))
-		const refForward = createKernelForward(refOpts)
+		const selectable = createSelectionForward(new KernelForward(pickKernelForwardOptions(options)))
+		const refForward = createKernelForward(pickKernelForwardOptions(refOpts))
 		const refScheduler = createBatchScheduler({
 			forward: refForward,
 			tokenizer: refOpts.tokenizer,
@@ -1143,5 +1147,66 @@ describe('BatchScheduler matrix', () => {
 		expect(
 			selectable.calls.calls.some(([op, , , selection]) => op === 'batch' && selection === 4),
 		).toBe(true)
+	})
+
+	it('requests device-side selection in BatchSpan when forward implements select and emits unmasked vs masked siblings cleanly', async () => {
+		const options = await createBackboneOptions(LLAMA_BASE, 24)
+		const selectable = createSelectionForward(new KernelForward(pickKernelForwardOptions(options)))
+		const scheduler = createBatchScheduler({
+			forward: selectable.forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 2,
+			limit: 24,
+			block: 4,
+			chunk: 16,
+		})
+		onTestFinished(() => scheduler.destroy())
+		const probeForward = createKernelForward(pickKernelForwardOptions(options))
+		const forbidden =
+			computeTopK(
+				await probeForward.predict({ sequence: [1, 2, 3], past: 0, check: () => undefined }),
+				1,
+			)[0] ?? 0
+		await probeForward.destroy()
+		const mask = createForbiddingMask(forbidden)
+		const [[maskedTokens], [unmaskedTokens]] = await Promise.all([
+			collectGeneration(scheduler.generate([1, 2, 3], { limit: 2, mask })),
+			collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 })),
+		])
+		expect(maskedTokens).toHaveLength(2)
+		expect(maskedTokens[0]).not.toBe(forbidden)
+		expect(unmaskedTokens[0]).toBe(forbidden)
+		expect(
+			selectable.calls.calls.some(([op, , , selection]) => op === 'batch' && selection === 1),
+		).toBe(true)
+	})
+
+	it('rejects cleanly when a queued request mask throws in clear() without starving sibling requests', async () => {
+		const options = await createBackboneOptions(LLAMA_BASE, 24)
+		const forward = createKernelForward(pickKernelForwardOptions(options))
+		const scheduler = createBatchScheduler({
+			forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 1,
+			limit: 24,
+			block: 4,
+			chunk: 16,
+		})
+		onTestFinished(() => scheduler.destroy())
+		const fault = new Error('Broken mask clear.')
+		const brokenMask = createBrokenClearMask(fault)
+		const [first, bad, sibling] = await Promise.all([
+			collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 })),
+			collectGeneration(scheduler.generate([1, 2, 3], { limit: 2, mask: brokenMask })).catch(
+				(error: unknown) => error,
+			),
+			collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 })),
+		])
+		expect(bad).toBe(fault)
+		expect(sibling).toStrictEqual(first)
 	})
 })

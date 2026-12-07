@@ -1,4 +1,6 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ThreadHostInterface, ThreadHostOptions, ThreadProgram, ThreadSetup } from '@src/core'
+import { isNumber, optionalOption, optionFaultToError, resolveOptions } from '@orkestrel/contract'
 import {
 	buildThreadMessage,
 	checkIsolation,
@@ -66,8 +68,30 @@ export class WebThreadHost implements ThreadHostInterface {
 	 * processors, and at least 1), and its start bound, default `THREAD_TIMEOUT`
 	 */
 	constructor(options?: ThreadHostOptions) {
-		this.#size = resolveThreadSize(options?.size, globalThis.navigator.hardwareConcurrency)
-		this.#timeout = resolveThreadTimeout(options?.timeout)
+		const resolved = resolveOptions(
+			options,
+			{
+				size: optionalOption(isNumber),
+				timeout: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<ThreadHostOptions>,
+			{
+				door: 'WebThreadHost',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'WebThreadHost')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				compute: (candidate) => ({
+					size: resolveThreadSize(candidate.size, globalThis.navigator.hardwareConcurrency),
+					timeout: resolveThreadTimeout(candidate.timeout),
+				}),
+			},
+		)
+		this.#size = resolved.size
+		this.#timeout = resolved.timeout
 	}
 
 	/** Holds the number of worker threads the host starts. */

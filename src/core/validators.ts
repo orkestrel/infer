@@ -29,10 +29,12 @@ import type {
 	ParameterState,
 	PDFEncodePagesOptions,
 	PDFRenderImagesOptions,
+	MaskInterface,
 	MaskState,
 	PrefillResult,
 	RoundResult,
 	SchemaGrammar,
+	SchemaMaskState,
 	ScoreResult,
 	SectionEntry,
 	SectionFormat,
@@ -1265,16 +1267,16 @@ export function isSchemaGrammar(value: unknown): value is SchemaGrammar {
 }
 
 /**
- * Checks whether a value is a `MaskState` carrying a string cache key, an acceptance boolean, and a
- * list of active grammar threads.
+ * Checks whether a value is a `MaskState` carrying a string cache key, an acceptance boolean, and
+ * an unconstrained fast-path boolean.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `MaskState`; false otherwise
  *
  * @example
  * ```ts
- * isMaskState({ key: 'done', accepted: true, threads: [] }) // true
- * isMaskState({ key: '', accepted: 'yes', threads: [] }) // false
+ * isMaskState({ key: 'done', accepted: true, free: false }) // true
+ * isMaskState({ key: '', accepted: 'yes', free: false }) // false
  * ```
  */
 export function isMaskState(value: unknown): value is MaskState {
@@ -1282,6 +1284,30 @@ export function isMaskState(value: unknown): value is MaskState {
 		recordOf({
 			key: isString,
 			accepted: isBoolean,
+			free: isBoolean,
+		})(value),
+	)
+}
+
+/**
+ * Checks whether a value is a `SchemaMaskState` carrying `MaskState` fields and canonical pushdown
+ * threads.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `SchemaMaskState`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSchemaMaskState({ key: 'done', accepted: true, free: false, threads: [] }) // true
+ * isSchemaMaskState({ key: '', accepted: 'yes', free: false, threads: [] }) // false
+ * ```
+ */
+export function isSchemaMaskState(value: unknown): value is SchemaMaskState {
+	return holds(() =>
+		recordOf({
+			key: isString,
+			accepted: isBoolean,
+			free: isBoolean,
 			threads: arrayOf(
 				recordOf({
 					key: isString,
@@ -1289,6 +1315,27 @@ export function isMaskState(value: unknown): value is MaskState {
 				}),
 			),
 		})(value),
+	)
+}
+
+/**
+ * Checks whether a value implements `MaskInterface` (`clear`, `mask`, and `advance`).
+ *
+ * @param value - The value to inspect
+ * @returns True if `value` exposes the `MaskInterface` methods; false otherwise
+ *
+ * @example
+ * ```ts
+ * isMaskInterface({ clear: () => ({ key: '0', accepted: false, free: true }), mask: () => undefined, advance: (s) => s }) // true
+ * ```
+ */
+export function isMaskInterface(value: unknown): value is MaskInterface {
+	return holds(
+		() =>
+			isObject(value) &&
+			isFunction(Reflect.get(value, 'clear')) &&
+			isFunction(Reflect.get(value, 'mask')) &&
+			isFunction(Reflect.get(value, 'advance')),
 	)
 }
 

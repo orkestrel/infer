@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	Digest,
 	EncoderInterface,
@@ -12,6 +13,14 @@ import type {
 	VisionContext,
 	VisionLayout,
 } from '../types.js'
+import {
+	isObject,
+	isString,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
+import { InferError } from '../errors.js'
 import {
 	buildGELUTable,
 	checkDestroyed,
@@ -101,8 +110,49 @@ export class Encoder implements EncoderInterface {
 	 * digest
 	 */
 	constructor(options: EncoderOptions) {
-		checkEncoderOptions(options)
-		const { context, weights, executor, digest } = options
+		const { context, weights, executor, digest } = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is VisionContext =>
+						isObject(value) && 'memory' in value && 'projector' in value && 'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is ProjectorLayout =>
+						isObject(value) &&
+						'patch' in value &&
+						'blocks' in value &&
+						'hidden' in value &&
+						'output' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				digest: requiredOption(isString),
+			} satisfies OptionFieldsFor<EncoderOptions>,
+			{
+				door: 'Encoder',
+				refuse: (fault) => {
+					if (fault.reason !== 'record' && fault.reason !== 'unknown' && fault.reason !== 'read') {
+						checkEncoderOptions(options)
+					}
+					const cause = optionFaultToError(fault, 'Encoder')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkEncoderOptions(candidate)
+				},
+			},
+		)
 		this.#context = context
 		this.#executor = executor
 		this.#digest = digest

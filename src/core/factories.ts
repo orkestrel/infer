@@ -1,9 +1,12 @@
+import type { EmitterErrorHandler, EmitterHooks } from '@orkestrel/emitter'
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { JudgeInterface, ProviderInterface } from '@orkestrel/agent'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
 	AdapterInput,
 	AdapterInterface,
 	BackboneEventMap,
+	BackboneFunction,
 	BackboneInput,
 	BackboneInterface,
 	BackbonePoolOptions,
@@ -22,13 +25,15 @@ import type {
 	ExecutorContext,
 	ExecutorInterface,
 	BatchForwardInterface,
+	ForwardFunction,
 	ForwardWorkerOptions,
 	VisionContext,
 	GGUFValue,
+	GraphicsDeviceOptions,
 	GraphicsEncoderInput,
-	GraphicsBackwardOptions,
+	GraphicsBackwardInput,
 	GraphicsDrafterInput,
-	GraphicsForwardOptions,
+	GraphicsForwardInput,
 	HeadInput,
 	HeadInterface,
 	HTTPSourceInput,
@@ -52,8 +57,26 @@ import type {
 	SharedWeights,
 	SharedWeightsInput,
 	ThreadHostInterface,
+	WeightLayout,
 } from './types.js'
-import { isFiniteNumber, keyOf } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	isFiniteNumber,
+	isFunction,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	keyOf,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptionFields,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createEmitter } from '@orkestrel/emitter'
 import { createTimeout, isTimeoutSignal } from '@orkestrel/timeout'
 import { compileKernel } from './compilers.js'
@@ -125,6 +148,7 @@ import {
 } from './helpers.js'
 import { servePeer } from './handlers.js'
 import { parseRangeResponse } from './parsers.js'
+import { isExpertPager } from './validators.js'
 import { Adapter } from './adapters/Adapter.js'
 import { Backbone } from './backbones/Backbone.js'
 import { GraphicsBackward } from './backwards/GraphicsBackward.js'
@@ -373,24 +397,77 @@ export async function createBackbone(
 	source: ByteSourceInterface,
 	input: BackboneInput,
 ): Promise<BackboneInterface> {
-	const { executor, signal, adapter, patch } = input
-	const strict = input.strict ?? false
-	const limit = input.limit ?? BACKBONE_LIMIT
-	const shared = input.shared ?? executor.shared
-	checkCount(limit, 'A backbone', 'limit')
-	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
-	if (adapter !== undefined && !isFiniteNumber(adapter.scale)) {
-		throw new InferError(
-			`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
-			{ code: 'ARGUMENT', context: { scale: adapter.scale } },
-		)
-	}
-	if (!shared && executor.shared) {
-		throw new InferError('A backbone on an executor of shared threads needs a shared memory.', {
-			code: 'ARGUMENT',
-			context: { shared },
-		})
-	}
+	const resolved = resolveOptions(
+		input,
+		{
+			executor: requiredOption(
+				(value): value is ExecutorInterface =>
+					isObject(value) &&
+					'shared' in value &&
+					'start' in value &&
+					'multiply' in value &&
+					'destroy' in value,
+			),
+			shared: optionalOption(isBoolean),
+			strict: defaultOption(isBoolean, false),
+			limit: defaultOption(isNumber, BACKBONE_LIMIT),
+			signal: optionalOption(isTimeoutSignal),
+			forward: optionalOption((value): value is ForwardFunction => isFunction(value)),
+			on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
+			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
+			slots: optionalOption(isNumber),
+			adapter: optionalOption(
+				(value): value is AdapterInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'scale' in value &&
+					'pairs' in value,
+			),
+			patch: optionalOption(
+				(value): value is SectionInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'entries' in value &&
+					'entry' in value,
+			),
+			pager: optionalOption(isExpertPager),
+		} satisfies OptionFieldsFor<BackboneInput>,
+		{
+			door: 'createBackbone',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createBackbone')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.limit, 'A backbone', 'limit')
+				if (candidate.slots !== undefined) checkCount(candidate.slots, 'A backbone', 'slots')
+				if (candidate.adapter !== undefined && !isFiniteNumber(candidate.adapter.scale)) {
+					throw new InferError(
+						`A backbone adapter needs a finite scale; it received ${renderNumber(candidate.adapter.scale)}.`,
+						{ code: 'ARGUMENT', context: { scale: candidate.adapter.scale } },
+					)
+				}
+				const shared = candidate.shared ?? candidate.executor.shared
+				if (!shared && candidate.executor.shared) {
+					throw new InferError(
+						'A backbone on an executor of shared threads needs a shared memory.',
+						{
+							code: 'ARGUMENT',
+							context: { shared },
+						},
+					)
+				}
+			},
+		},
+	)
+	const { executor, strict, limit, signal, adapter, patch } = resolved
+	const shared = resolved.shared ?? executor.shared
 	if (shared && typeof SharedArrayBuffer !== 'function') {
 		throw new InferError('The host withholds SharedArrayBuffer, which a shared memory needs.', {
 			code: 'HOST',
@@ -399,7 +476,9 @@ export async function createBackbone(
 	}
 	checkSignal(signal, 'The backbone load')
 	const { size } = source
-	const emitter = createEmitter<BackboneEventMap>(input)
+	const emitter = createEmitter<BackboneEventMap>(
+		pickDefined({ on: resolved.on, error: resolved.error }),
+	)
 	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
 	const pieces: ReadonlyArray<readonly [number, number]> =
 		size === 0 ? [[0, 0]] : computePieces(0, size, piece)
@@ -453,16 +532,15 @@ export async function createBackbone(
 		strict,
 		architecture,
 		limit,
-		...(module === undefined ? {} : { module }),
+		...pickDefined({ module }),
 	}
 	try {
 		await executor.start(context, signal)
-		const forward = await input.forward?.(
+		const forward = await resolved.forward?.(
 			{
 				context,
 				weights,
-				...(adapter === undefined ? {} : { adapter }),
-				...(patch === undefined ? {} : { patch }),
+				...pickDefined({ adapter, patch }),
 			},
 			signal,
 		)
@@ -476,13 +554,15 @@ export async function createBackbone(
 				digest,
 				tokenizer,
 				tied,
-				...(adapter === undefined ? {} : { adapter }),
-				...(patch === undefined ? {} : { patch }),
-				...(forward === undefined ? {} : { forward }),
-				...(input.on === undefined ? {} : { on: input.on }),
-				...(input.error === undefined ? {} : { error: input.error }),
-				...(input.slots === undefined ? {} : { slots: input.slots }),
-				...(input.pager === undefined ? {} : { pager: input.pager }),
+				...pickDefined({
+					adapter,
+					patch,
+					forward,
+					on: resolved.on,
+					error: resolved.error,
+					slots: resolved.slots,
+					pager: resolved.pager,
+				}),
 			})
 		} catch (error) {
 			try {
@@ -521,8 +601,28 @@ export async function createBackbone(
  * ```
  */
 export async function createBackbonePool(options: BackbonePoolOptions): Promise<BackboneInterface> {
-	checkCount(options.size, 'A backbone pool', 'size')
-	return new BackbonePool(await options.create(0), options)
+	const resolved = resolveOptions(
+		options,
+		{
+			create: requiredOption((value): value is BackboneFunction => isFunction(value)),
+			size: requiredOption(isNumber),
+		} satisfies OptionFieldsFor<BackbonePoolOptions>,
+		{
+			door: 'createBackbonePool',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createBackbonePool')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.size, 'A backbone pool', 'size')
+			},
+		},
+	)
+	return new BackbonePool(await resolved.create(0), resolved)
 }
 
 /**
@@ -594,10 +694,37 @@ export async function createEncoder(
 	source: ByteSourceInterface,
 	input: EncoderInput,
 ): Promise<EncoderInterface> {
-	const { executor, signal } = input
-	const strict = input.strict ?? false
-	const limit = input.limit ?? ENCODER_LIMIT
-	checkCount(limit, 'An encoder', 'limit')
+	const resolved = resolveOptions(
+		input,
+		{
+			executor: requiredOption(
+				(value): value is ExecutorInterface =>
+					isObject(value) &&
+					'shared' in value &&
+					'start' in value &&
+					'multiply' in value &&
+					'destroy' in value,
+			),
+			strict: defaultOption(isBoolean, false),
+			limit: defaultOption(isNumber, ENCODER_LIMIT),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<EncoderInput>,
+		{
+			door: 'createEncoder',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createEncoder')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.limit, 'An encoder', 'limit')
+			},
+		},
+	)
+	const { executor, strict, limit, signal } = resolved
 	checkSignal(signal, 'The encoder load')
 	const [bytes, digest, header] = await readGGUFFile(source, 'The encoder load', signal)
 	const projector = readProjector(header.metadata)
@@ -620,7 +747,7 @@ export async function createEncoder(
 		strict,
 		projector,
 		limit,
-		...(module === undefined ? {} : { module }),
+		...pickDefined({ module }),
 	}
 	try {
 		await executor.start(context, signal)
@@ -662,10 +789,40 @@ export async function createGraphicsEncoder(
 	source: ByteSourceInterface,
 	input: GraphicsEncoderInput = {},
 ): Promise<GraphicsEncoder> {
-	const { signal } = input
-	const strict = input.strict ?? false
-	const limit = input.limit ?? ENCODER_LIMIT
-	checkCount(limit, 'A graphics encoder', 'limit')
+	const resolved = resolveOptions(
+		input,
+		{
+			strict: defaultOption(isBoolean, false),
+			limit: defaultOption(isNumber, ENCODER_LIMIT),
+			signal: optionalOption(isTimeoutSignal),
+			device: optionalOption(
+				(value): value is GPUDevice =>
+					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
+			),
+			request: optionalOption(isRecord),
+			limits: optionalOption(isRecord),
+			features: optionalOption(isRecord),
+			languages: optionalOption(
+				(value): value is NonNullable<GraphicsDeviceOptions['languages']> =>
+					isArray(value) || isObject(value),
+			),
+		} satisfies OptionFieldsFor<GraphicsEncoderInput>,
+		{
+			door: 'createGraphicsEncoder',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createGraphicsEncoder')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.limit, 'A graphics encoder', 'limit')
+			},
+		},
+	)
+	const { strict, limit, signal } = resolved
 	checkSignal(signal, 'The graphics encoder load')
 	const [bytes, digest, header] = await readGGUFFile(source, 'The graphics encoder load', signal)
 	const projector = readProjector(header.metadata)
@@ -684,7 +841,7 @@ export async function createGraphicsEncoder(
 	writeProjectorWeights(memory, bytes, header, weights)
 	const context: VisionContext = { memory, strict, projector, limit }
 	const [device, owned, languages] = await resolveGraphicsDevice(
-		input,
+		resolved,
 		'The graphics encoder',
 		signal,
 	)
@@ -697,11 +854,11 @@ export async function createGraphicsEncoder(
 				context,
 				weights,
 				digest,
-				...(owned ? {} : { device }),
-				...(input.request === undefined ? {} : { request: input.request }),
-				...(input.limits === undefined ? {} : { limits: input.limits }),
-				...(input.features === undefined ? {} : { features: input.features }),
-				...(languages === undefined ? {} : { languages }),
+				owned,
+				...pickDefined({
+					features: resolved.features,
+					languages,
+				}),
 			})
 			await encoder.warmup()
 			return encoder
@@ -765,10 +922,41 @@ export async function createDrafter(
 	source: ByteSourceInterface,
 	input: DrafterInput,
 ): Promise<DrafterInterface> {
-	const { backbone, executor, signal } = input
-	const count = input.count ?? DRAFTER_COUNT
+	const resolved = resolveOptions(
+		input,
+		{
+			backbone: requiredOption(
+				(value): value is BackboneInterface =>
+					isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+			),
+			executor: requiredOption(
+				(value): value is ExecutorInterface =>
+					isObject(value) &&
+					'shared' in value &&
+					'start' in value &&
+					'multiply' in value &&
+					'destroy' in value,
+			),
+			count: defaultOption(isNumber, DRAFTER_COUNT),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<DrafterInput>,
+		{
+			door: 'createDrafter',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createDrafter')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.count, 'A drafter', 'count')
+			},
+		},
+	)
+	const { backbone, executor, count, signal } = resolved
 	const { strict, limit } = backbone
-	checkCount(count, 'A drafter', 'count')
 	checkSignal(signal, 'The drafter load')
 	const [bytes, digest, header] = await readGGUFFile(source, 'The drafter load', signal)
 	const architecture = readDrafterArchitecture(header.metadata)
@@ -792,7 +980,7 @@ export async function createDrafter(
 		strict,
 		architecture,
 		limit,
-		...(module === undefined ? {} : { module }),
+		...pickDefined({ module }),
 	}
 	try {
 		await executor.start(context, signal)
@@ -829,7 +1017,27 @@ export async function createHead(
 	source: ByteSourceInterface,
 	input: HeadInput,
 ): Promise<HeadInterface> {
-	const { backbone, signal } = input
+	const { backbone, signal } = resolveOptionFields(
+		input,
+		{
+			backbone: requiredOption(
+				(value): value is BackboneInterface =>
+					isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+			),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<HeadInput>,
+		{
+			door: 'createHead',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createHead')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
 	const [bytes, digest, header] = await readGGUFFile(source, 'The head load', signal)
 	const record = readHeadRecord(header.metadata)
 	const { dimension, layers } = backbone.architecture
@@ -872,19 +1080,43 @@ export async function createAdapter(
 	source: ByteSourceInterface,
 	input?: AdapterInput,
 ): Promise<AdapterInterface> {
-	if (input?.scale !== undefined && !isFiniteNumber(input.scale)) {
-		throw new InferError(
-			`An adapter needs a finite scale; it received ${renderNumber(input.scale)}.`,
-			{ code: 'ARGUMENT', context: { scale: input.scale } },
-		)
-	}
-	checkSignal(input?.signal, 'The adapter load')
-	const options = await readAdapter(source, input?.signal)
-	const adapter = new Adapter(
-		input?.scale === undefined ? options : { ...options, scale: input.scale },
+	const resolved = resolveOptions(
+		input,
+		{
+			backbone: optionalOption(
+				(value): value is BackboneInterface =>
+					isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+			),
+			scale: optionalOption(isNumber),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<AdapterInput>,
+		{
+			door: 'createAdapter',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createAdapter')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				if (candidate.scale !== undefined && !isFiniteNumber(candidate.scale)) {
+					throw new InferError(
+						`An adapter needs a finite scale; it received ${renderNumber(candidate.scale)}.`,
+						{ code: 'ARGUMENT', context: { scale: candidate.scale } },
+					)
+				}
+			},
+		},
 	)
-	if (input?.backbone !== undefined) {
-		checkAdapterBinding(adapter, input.backbone.architecture, input.backbone.digest)
+	checkSignal(resolved.signal, 'The adapter load')
+	const options = await readAdapter(source, resolved.signal)
+	const adapter = new Adapter(
+		resolved.scale === undefined ? options : { ...options, scale: resolved.scale },
+	)
+	if (resolved.backbone !== undefined) {
+		checkAdapterBinding(adapter, resolved.backbone.architecture, resolved.backbone.digest)
 	}
 	return adapter
 }
@@ -912,11 +1144,32 @@ export async function createSection(
 	source: ByteSourceInterface,
 	input?: SectionInput,
 ): Promise<SectionInterface> {
-	checkSignal(input?.signal, 'The section patch load')
-	const options = await readSection(source, input?.signal)
+	const resolved = resolveOptionFields(
+		input,
+		{
+			backbone: optionalOption(
+				(value): value is BackboneInterface =>
+					isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+			),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<SectionInput>,
+		{
+			door: 'createSection',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createSection')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
+	checkSignal(resolved.signal, 'The section patch load')
+	const options = await readSection(source, resolved.signal)
 	const patch = new Section(options)
-	if (input?.backbone !== undefined) {
-		checkSectionBinding(patch, input.backbone.architecture, input.backbone.digest)
+	if (resolved.backbone !== undefined) {
+		checkSectionBinding(patch, resolved.backbone.architecture, resolved.backbone.digest)
 	}
 	return patch
 }
@@ -1048,13 +1301,34 @@ export async function createHTTPSource(
 	url: string | URL,
 	input?: HTTPSourceInput,
 ): Promise<HTTPSource> {
-	const { signal, ...request } = input ?? {}
+	const resolved = resolveOptionFields(
+		input,
+		{
+			headers: optionalOption((value): value is Readonly<Record<string, string>> =>
+				isRecord(value),
+			),
+			fetch: optionalOption((value): value is typeof fetch => isFunction(value)),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<HTTPSourceInput>,
+		{
+			door: 'createHTTPSource',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createHTTPSource')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
+	const { signal, headers, fetch: load } = resolved
 	checkSignal(signal, 'The read')
 	const address = String(url)
 	const response = await requestRange(
-		request.fetch ?? globalThis.fetch,
+		load ?? globalThis.fetch,
 		address,
-		buildRangeHeaders(request.headers, 0, 0),
+		buildRangeHeaders(headers, 0, 0),
 		signal,
 	)
 	await response.body?.cancel()
@@ -1067,7 +1341,10 @@ export async function createHTTPSource(
 			{ code: 'SOURCE', context: { url: address, status: response.status } },
 		)
 	}
-	return new HTTPSource(url, { ...request, size: range[2] })
+	return new HTTPSource(url, {
+		size: range[2],
+		...pickDefined({ headers, fetch: load }),
+	})
 }
 
 /**
@@ -1131,13 +1408,37 @@ export async function createSharedWeights(
 	input: SharedWeightsInput,
 ): Promise<SharedWeights> {
 	checkIsolation(typeof SharedArrayBuffer === 'function')
-	const { slots, signal } = input
-	const limit = input.limit ?? BACKBONE_LIMIT
-	checkCount(slots, 'Shared weights', 'slots')
-	checkCount(limit, 'Shared weights', 'limit')
+	const resolved = resolveOptions(
+		input,
+		{
+			slots: requiredOption(isNumber),
+			limit: defaultOption(isNumber, BACKBONE_LIMIT),
+			signal: optionalOption(isTimeoutSignal),
+			on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
+			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
+		} satisfies OptionFieldsFor<SharedWeightsInput>,
+		{
+			door: 'createSharedWeights',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createSharedWeights')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.slots, 'Shared weights', 'slots')
+				checkCount(candidate.limit, 'Shared weights', 'limit')
+			},
+		},
+	)
+	const { slots, limit, signal } = resolved
 	checkSignal(signal, 'The shared weights load')
 	const { size } = source
-	const emitter = createEmitter<BackboneEventMap>(input)
+	const emitter = createEmitter<BackboneEventMap>(
+		pickDefined({ on: resolved.on, error: resolved.error }),
+	)
 	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
 	const bytes = new Uint8Array(size)
 	for (const [offset, length] of size === 0 ? [[0, 0] as const] : computePieces(0, size, piece)) {
@@ -1211,27 +1512,80 @@ export async function createSharedBackbone(
 	shared: SharedWeights,
 	input: SharedBackboneInput,
 ): Promise<BackboneInterface> {
-	const { slot, executor, signal, adapter, patch } = input
-	const strict = input.strict ?? false
-	if (!Number.isInteger(slot) || slot < 0 || slot >= shared.offsets.length) {
-		throw new InferError(
-			`A shared backbone slot must be an integer from 0 to ${shared.offsets.length - 1}; it received ${String(slot)}.`,
-			{ code: 'ARGUMENT', context: { slot, slots: shared.offsets.length } },
-		)
-	}
-	if (input.slots !== undefined) checkCount(input.slots, 'A backbone', 'slots')
-	if (adapter !== undefined) {
-		if (!isFiniteNumber(adapter.scale)) {
-			throw new InferError(
-				`A backbone adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
-				{ code: 'ARGUMENT', context: { scale: adapter.scale } },
-			)
-		}
-		checkAdapterBinding(adapter, shared.architecture, shared.digest)
-	}
-	if (patch !== undefined) {
-		checkSectionBinding(patch, shared.architecture, shared.digest)
-	}
+	const resolved = resolveOptions(
+		input,
+		{
+			slot: requiredOption(isNumber),
+			executor: requiredOption(
+				(value): value is ExecutorInterface =>
+					isObject(value) &&
+					'shared' in value &&
+					'start' in value &&
+					'multiply' in value &&
+					'destroy' in value,
+			),
+			strict: defaultOption(isBoolean, false),
+			signal: optionalOption(isTimeoutSignal),
+			forward: optionalOption((value): value is ForwardFunction => isFunction(value)),
+			adapter: optionalOption(
+				(value): value is AdapterInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'scale' in value &&
+					'pairs' in value,
+			),
+			patch: optionalOption(
+				(value): value is SectionInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'entries' in value &&
+					'entry' in value,
+			),
+			on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
+			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
+			slots: optionalOption(isNumber),
+			pager: optionalOption(isExpertPager),
+		} satisfies OptionFieldsFor<SharedBackboneInput>,
+		{
+			door: 'createSharedBackbone',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createSharedBackbone')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				if (
+					!Number.isInteger(candidate.slot) ||
+					candidate.slot < 0 ||
+					candidate.slot >= shared.offsets.length
+				) {
+					throw new InferError(
+						`A shared backbone slot must be an integer from 0 to ${shared.offsets.length - 1}; it received ${String(candidate.slot)}.`,
+						{ code: 'ARGUMENT', context: { slot: candidate.slot, slots: shared.offsets.length } },
+					)
+				}
+				if (candidate.slots !== undefined) checkCount(candidate.slots, 'A backbone', 'slots')
+				if (candidate.adapter !== undefined) {
+					if (!isFiniteNumber(candidate.adapter.scale)) {
+						throw new InferError(
+							`A backbone adapter needs a finite scale; it received ${renderNumber(candidate.adapter.scale)}.`,
+							{ code: 'ARGUMENT', context: { scale: candidate.adapter.scale } },
+						)
+					}
+					checkAdapterBinding(candidate.adapter, shared.architecture, shared.digest)
+				}
+				if (candidate.patch !== undefined) {
+					checkSectionBinding(candidate.patch, shared.architecture, shared.digest)
+				}
+			},
+		},
+	)
+	const { slot, executor, strict, signal, adapter, patch } = resolved
 	checkSignal(signal, 'The shared backbone bind')
 	const offset = shared.offsets[slot] ?? 0
 	const module = compileKernel(strict, true)
@@ -1240,17 +1594,18 @@ export async function createSharedBackbone(
 		strict,
 		architecture: shared.architecture,
 		limit: shared.limit,
-		...(offset === 0 ? {} : { offset }),
-		...(module === undefined ? {} : { module }),
+		...pickDefined({
+			offset: offset === 0 ? undefined : offset,
+			module,
+		}),
 	}
 	try {
 		await executor.start(context, signal)
-		const forward = await input.forward?.(
+		const forward = await resolved.forward?.(
 			{
 				context,
 				weights: shared.weights,
-				...(adapter === undefined ? {} : { adapter }),
-				...(patch === undefined ? {} : { patch }),
+				...pickDefined({ adapter, patch }),
 			},
 			signal,
 		)
@@ -1262,13 +1617,15 @@ export async function createSharedBackbone(
 				digest: shared.digest,
 				tokenizer: shared.tokenizer,
 				tied: shared.tied,
-				...(adapter === undefined ? {} : { adapter }),
-				...(patch === undefined ? {} : { patch }),
-				...(forward === undefined ? {} : { forward }),
-				...(input.on === undefined ? {} : { on: input.on }),
-				...(input.error === undefined ? {} : { error: input.error }),
-				...(input.slots === undefined ? {} : { slots: input.slots }),
-				...(input.pager === undefined ? {} : { pager: input.pager }),
+				...pickDefined({
+					adapter,
+					patch,
+					forward,
+					on: resolved.on,
+					error: resolved.error,
+					slots: resolved.slots,
+					pager: resolved.pager,
+				}),
 			})
 		} catch (error) {
 			try {
@@ -1320,11 +1677,79 @@ export async function createSharedBackbone(
  * ```
  */
 export async function createGraphicsForward(
-	options: GraphicsForwardOptions,
+	options: GraphicsForwardInput,
 	signal?: AbortSignal,
 ): Promise<SelectForwardInterface & BatchForwardInterface> {
-	const [device, owned, languages] = await resolveGraphicsDevice(
+	const resolved = resolveOptions(
 		options,
+		{
+			context: requiredOption(
+				(value): value is ExecutorContext =>
+					isObject(value) &&
+					'memory' in value &&
+					'strict' in value &&
+					'architecture' in value &&
+					'limit' in value,
+			),
+			weights: requiredOption(
+				(value): value is WeightLayout =>
+					isObject(value) &&
+					'embedding' in value &&
+					'blocks' in value &&
+					'norm' in value &&
+					'length' in value,
+			),
+			adapter: optionalOption(
+				(value): value is AdapterInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'scale' in value &&
+					'pairs' in value,
+			),
+			patch: optionalOption(
+				(value): value is SectionInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'entries' in value &&
+					'entry' in value,
+			),
+			pager: optionalOption(isExpertPager),
+			chunk: optionalOption(isNumber),
+			taper: optionalOption(isNumber),
+			device: optionalOption(
+				(value): value is GPUDevice =>
+					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
+			),
+			request: optionalOption(isRecord),
+			limits: optionalOption(isRecord),
+			features: optionalOption(isRecord),
+			languages: optionalOption(
+				(value): value is NonNullable<GraphicsDeviceOptions['languages']> =>
+					isArray(value) || isObject(value),
+			),
+		} satisfies OptionFieldsFor<GraphicsForwardInput>,
+		{
+			door: 'createGraphicsForward',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createGraphicsForward')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				if (candidate.chunk !== undefined)
+					checkCount(candidate.chunk, 'A graphics forward', 'chunk')
+				if (candidate.taper !== undefined)
+					checkCount(candidate.taper, 'A graphics forward', 'taper')
+			},
+		},
+	)
+	const [device, owned, languages] = await resolveGraphicsDevice(
+		resolved,
 		'The graphics forward',
 		signal,
 	)
@@ -1334,9 +1759,18 @@ export async function createGraphicsForward(
 		'The graphics forward',
 		async () => {
 			const forward = new GraphicsForward(device, {
-				...options,
-				...(owned ? {} : { device }),
-				...(languages === undefined ? {} : { languages }),
+				context: resolved.context,
+				weights: resolved.weights,
+				owned,
+				...pickDefined({
+					adapter: resolved.adapter,
+					patch: resolved.patch,
+					pager: resolved.pager,
+					chunk: resolved.chunk,
+					taper: resolved.taper,
+					features: resolved.features,
+					languages,
+				}),
 			})
 			await forward.warmup()
 			return forward
@@ -1369,11 +1803,55 @@ export async function createGraphicsForward(
  * ```
  */
 export async function createGraphicsBackward(
-	options: GraphicsBackwardOptions,
+	options: GraphicsBackwardInput,
 	signal?: AbortSignal,
 ): Promise<BackwardInterface> {
-	const [device, owned, languages] = await resolveGraphicsDevice(
+	const resolved = resolveOptions(
 		options,
+		{
+			context: requiredOption(
+				(value): value is ExecutorContext =>
+					isObject(value) &&
+					'memory' in value &&
+					'strict' in value &&
+					'architecture' in value &&
+					'limit' in value,
+			),
+			weights: requiredOption(
+				(value): value is WeightLayout =>
+					isObject(value) &&
+					'embedding' in value &&
+					'blocks' in value &&
+					'norm' in value &&
+					'length' in value,
+			),
+			base: optionalOption(isString),
+			device: optionalOption(
+				(value): value is GPUDevice =>
+					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
+			),
+			request: optionalOption(isRecord),
+			limits: optionalOption(isRecord),
+			features: optionalOption(isRecord),
+			languages: optionalOption(
+				(value): value is NonNullable<GraphicsDeviceOptions['languages']> =>
+					isArray(value) || isObject(value),
+			),
+		} satisfies OptionFieldsFor<GraphicsBackwardInput>,
+		{
+			door: 'createGraphicsBackward',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createGraphicsBackward')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
+	const [device, owned, languages] = await resolveGraphicsDevice(
+		resolved,
 		'The graphics backward engine',
 		signal,
 	)
@@ -1383,9 +1861,14 @@ export async function createGraphicsBackward(
 		'The graphics backward engine',
 		() =>
 			new GraphicsBackward(device, {
-				...options,
-				...(owned ? {} : { device }),
-				...(languages === undefined ? {} : { languages }),
+				context: resolved.context,
+				weights: resolved.weights,
+				owned,
+				...pickDefined({
+					base: resolved.base,
+					features: resolved.features,
+					languages,
+				}),
 			}),
 		signal,
 	)
@@ -1419,13 +1902,51 @@ export async function createGraphicsDrafter(
 	source: ByteSourceInterface,
 	input: GraphicsDrafterInput,
 ): Promise<DrafterInterface> {
-	const { backbone, signal } = input
-	const count = input.count ?? DRAFTER_COUNT
+	const resolved = resolveOptions(
+		input,
+		{
+			backbone: requiredOption(
+				(value): value is BackboneInterface =>
+					isObject(value) &&
+					'architecture' in value &&
+					'digest' in value &&
+					'strict' in value &&
+					'limit' in value,
+			),
+			count: defaultOption(isNumber, DRAFTER_COUNT),
+			signal: optionalOption(isTimeoutSignal),
+			device: optionalOption(
+				(value): value is GPUDevice =>
+					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
+			),
+			request: optionalOption(isRecord),
+			limits: optionalOption(isRecord),
+			features: optionalOption(isRecord),
+			languages: optionalOption(
+				(value): value is NonNullable<GraphicsDeviceOptions['languages']> =>
+					isArray(value) || isObject(value),
+			),
+		} satisfies OptionFieldsFor<GraphicsDrafterInput>,
+		{
+			door: 'createGraphicsDrafter',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createGraphicsDrafter')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.count, 'A drafter', 'count')
+			},
+		},
+	)
+	const { backbone, count, signal } = resolved
 	const { strict, limit } = backbone
-	checkCount(count, 'A drafter', 'count')
 	checkSignal(signal, 'The drafter load')
 	const [device, owned, languages] = await resolveGraphicsDevice(
-		input,
+		resolved,
 		'The graphics drafter',
 		signal,
 	)
@@ -1458,11 +1979,11 @@ export async function createGraphicsDrafter(
 					digest,
 					base: backbone.digest,
 					count,
-					...(owned ? {} : { device }),
-					...(input.request === undefined ? {} : { request: input.request }),
-					...(input.limits === undefined ? {} : { limits: input.limits }),
-					...(input.features === undefined ? {} : { features: input.features }),
-					...(languages === undefined ? {} : { languages }),
+					owned,
+					...pickDefined({
+						features: resolved.features,
+						languages,
+					}),
 				}),
 			signal,
 		)
@@ -1499,9 +2020,31 @@ export async function createGraphicsDrafter(
  * ```
  */
 export function createPeerHandler(options: PeerHandlerOptions): PeerHandler {
-	const slots = options.slots ?? PEER_SLOTS
-	checkCount(slots, 'A peer handler', 'slots')
-	const { backbone } = options
+	const resolved = resolveOptions(
+		options,
+		{
+			backbone: requiredOption(
+				(value): value is BackboneInterface =>
+					isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+			),
+			slots: defaultOption(isNumber, PEER_SLOTS),
+		} satisfies OptionFieldsFor<PeerHandlerOptions>,
+		{
+			door: 'createPeerHandler',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createPeerHandler')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.slots, 'A peer handler', 'slots')
+			},
+		},
+	)
+	const { backbone, slots } = resolved
 	const settled: PeerHandlerOptions = { backbone, slots }
 	const parked = new Map<
 		string,

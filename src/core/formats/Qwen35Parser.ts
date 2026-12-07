@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ProviderDelta } from '@orkestrel/agent'
 import type {
 	ChatParserInterface,
@@ -6,6 +7,14 @@ import type {
 	Qwen35ParserOptions,
 	Qwen35ParserState,
 } from '../types.js'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	optionalOption,
+	optionFaultToError,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { THINK_CLOSE, THINK_OPEN } from '@orkestrel/agent'
 import { QWEN35_TOOL_CLOSE, QWEN35_TOOL_OPEN } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -64,10 +73,29 @@ export class Qwen35Parser implements ChatParserInterface {
 	 * @param options - Whether the reply opens with reasoning, and the tools its calls are typed by
 	 */
 	constructor(options: Qwen35ParserOptions = {}) {
-		this.#tools = (options.tools ?? []).map((tool) => buildGoTool(tool))
-		const think = options.think ?? true
-		this.#state = think ? 'thinking' : 'content'
-		this.#leading = think
+		const resolved = resolveOptions(
+			options,
+			{
+				think: defaultOption(isBoolean, true),
+				tools: optionalOption((value): value is NonNullable<Qwen35ParserOptions['tools']> =>
+					isArray(value),
+				),
+			} satisfies OptionFieldsFor<Qwen35ParserOptions>,
+			{
+				door: 'Qwen35Parser',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'Qwen35Parser')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
+		)
+		this.#tools = (resolved.tools ?? []).map((tool) => buildGoTool(tool))
+		this.#state = resolved.think ? 'thinking' : 'content'
+		this.#leading = resolved.think
 	}
 
 	get result(): ChatParserResult {

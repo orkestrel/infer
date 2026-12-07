@@ -1,4 +1,16 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ByteSourceInterface, HTTPSourceOptions } from '../types.js'
+import {
+	defaultOption,
+	isFunction,
+	isNumber,
+	isRecord,
+	lazyOption,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { PIECE_LIMIT } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
@@ -51,14 +63,40 @@ export class HTTPSource implements ByteSourceInterface {
 	 * most bytes one request asks for
 	 */
 	constructor(url: string | URL, options: HTTPSourceOptions) {
-		const { size, piece = PIECE_LIMIT } = options
-		checkSourceSize(size, 'An HTTP source')
-		checkSourcePiece(piece, 'An HTTP source')
+		const resolved = resolveOptions(
+			options,
+			{
+				size: requiredOption(isNumber),
+				headers: optionalOption((value): value is Readonly<Record<string, string>> =>
+					isRecord(value),
+				),
+				fetch: lazyOption(
+					(value): value is typeof fetch => isFunction(value),
+					() => globalThis.fetch,
+				),
+				piece: defaultOption(isNumber, PIECE_LIMIT),
+			} satisfies OptionFieldsFor<HTTPSourceOptions>,
+			{
+				door: 'HTTPSource',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'HTTPSource')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkSourceSize(candidate.size, 'An HTTP source')
+					checkSourcePiece(candidate.piece, 'An HTTP source')
+				},
+			},
+		)
 		this.#url = String(url)
-		this.#size = size
-		this.#piece = piece
-		this.#headers = options.headers
-		this.#fetch = options.fetch ?? globalThis.fetch
+		this.#size = resolved.size
+		this.#piece = resolved.piece
+		this.#headers = resolved.headers
+		this.#fetch = resolved.fetch
 	}
 
 	get size(): number {

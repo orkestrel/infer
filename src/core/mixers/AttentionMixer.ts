@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterInterface,
 	AdapterTarget,
@@ -13,6 +14,7 @@ import type {
 	WeightFormat,
 	WeightLayout,
 } from '../types.js'
+import { isObject, optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
 import { ACTIVATION_FORMATS, ARCHITECTURE_FAMILIES } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
@@ -79,12 +81,56 @@ export class AttentionMixer implements MixerInterface {
 	 * weights sit in the context's memory
 	 */
 	constructor(options: MixerOptions) {
-		const { context, executor, weights } = options
-		if (!weights.blocks.some((block) => block.mixer === 'attention')) {
-			throw new InferError('The weights place no attention block for an attention mixer to run.', {
-				code: 'ARGUMENT',
-			})
-		}
+		const { context, executor, weights } = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+			} satisfies OptionFieldsFor<MixerOptions>,
+			{
+				door: 'AttentionMixer',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'AttentionMixer')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (!candidate.weights.blocks.some((block) => block.mixer === 'attention')) {
+						throw new InferError(
+							'The weights place no attention block for an attention mixer to run.',
+							{
+								code: 'ARGUMENT',
+							},
+						)
+					}
+				},
+			},
+		)
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights

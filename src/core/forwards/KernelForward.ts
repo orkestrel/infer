@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdaptCommand,
 	AdapterInterface,
@@ -44,7 +45,15 @@ import type {
 	ShiftCommand,
 	WeightLayout,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
+import {
+	isFiniteNumber,
+	isNumber,
+	isObject,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import {
 	ACTIVATION_FORMATS,
 	FRAME_SLICE_MS,
@@ -217,26 +226,86 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	 * forward runs its rows in one pass
 	 */
 	constructor(options: KernelForwardOptions) {
-		const { context, weights, executor, chunk, adapter, patch, pager } = options
-		if (chunk !== undefined) checkCount(chunk, 'A forward', 'chunk')
-		if (Object.hasOwn(options, 'pager') && !isExpertPager(pager)) {
+		if (isObject(options) && Object.hasOwn(options, 'pager') && !isExpertPager(options.pager)) {
 			throw new InferError(
 				'A forward pager needs a stage function and, where present, a verify function.',
 				{ code: 'ARGUMENT', context: { field: 'pager' } },
 			)
 		}
-		if (adapter !== undefined) {
-			if (!isFiniteNumber(adapter.scale)) {
-				throw new InferError(
-					`A forward adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
-					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
-				)
-			}
-			checkAdapterBinding(adapter, context.architecture)
-		}
-		if (patch !== undefined) {
-			checkSectionBinding(patch, context.architecture)
-		}
+		const resolved = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				adapter: optionalOption(
+					(value): value is AdapterInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'scale' in value &&
+						'pairs' in value,
+				),
+				patch: optionalOption(
+					(value): value is SectionInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'entries' in value &&
+						'entry' in value,
+				),
+				pager: optionalOption(isExpertPager),
+				chunk: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<KernelForwardOptions>,
+			{
+				door: 'KernelForward',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'KernelForward')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (candidate.chunk !== undefined) checkCount(candidate.chunk, 'A forward', 'chunk')
+					if (candidate.adapter !== undefined) {
+						if (!isFiniteNumber(candidate.adapter.scale)) {
+							throw new InferError(
+								`A forward adapter needs a finite scale; it received ${renderNumber(candidate.adapter.scale)}.`,
+								{ code: 'ARGUMENT', context: { scale: candidate.adapter.scale } },
+							)
+						}
+						checkAdapterBinding(candidate.adapter, candidate.context.architecture)
+					}
+					if (candidate.patch !== undefined) {
+						checkSectionBinding(candidate.patch, candidate.context.architecture)
+					}
+				},
+			},
+		)
+		const { context, weights, executor, chunk, adapter, patch, pager } = resolved
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights

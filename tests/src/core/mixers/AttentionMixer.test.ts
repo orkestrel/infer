@@ -23,6 +23,7 @@ import {
 	createBackboneOptions,
 	createRecordingExecutor,
 	matchesBits,
+	pickMixerOptions,
 	readRegion,
 	rotateRotaryReference,
 	ROTARY_HYBRID_SECTIONS,
@@ -77,7 +78,7 @@ describe('AttentionMixer', () => {
 	it("caches an attention block's keys and values at their positions, and clear leaves them, since a forward writes every row it reads", async () => {
 		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const mixer = new AttentionMixer(options)
+		const mixer = new AttentionMixer(pickMixerOptions(options))
 		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
 		const cache = layout.blocks[3]
 		if (cache?.mixer !== 'attention') throw new Error('block 3 is an attention block')
@@ -104,11 +105,13 @@ describe('AttentionMixer', () => {
 		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
 		const deltas = { ...options.weights, blocks: options.weights.blocks.slice(0, 3) }
-		expect(captureError(() => new AttentionMixer({ ...options, weights: deltas }))).toMatchObject({
+		expect(
+			captureError(() => new AttentionMixer({ ...pickMixerOptions(options), weights: deltas })),
+		).toMatchObject({
 			code: 'ARGUMENT',
 		})
-		expect(() => new DeltaMixer({ ...options, weights: deltas })).not.toThrow()
-		const mixer = new AttentionMixer(options)
+		expect(() => new DeltaMixer({ ...pickMixerOptions(options), weights: deltas })).not.toThrow()
+		const mixer = new AttentionMixer(pickMixerOptions(options))
 		expect(captureError(() => mixer.mix(0, 1, 0))).toMatchObject({
 			code: 'ARGUMENT',
 			context: { layer: 0 },
@@ -121,7 +124,7 @@ describe('AttentionMixer', () => {
 		const options = await createBackboneOptions(buildRotaryHybridBase(), TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
 		const { architecture, memory } = options.context
-		const mixer = new AttentionMixer(options)
+		const mixer = new AttentionMixer(pickMixerOptions(options))
 		const layout = computeMemoryLayout(architecture, TINY_HYBRID_LIMIT)
 		const cache = layout.blocks[3]
 		if (cache?.mixer !== 'attention') throw new Error('block 3 is an attention block')
@@ -156,7 +159,7 @@ describe('AttentionMixer', () => {
 	it('refuses positions of another count than its tokens, and an axis value outside the rotary table, with ARGUMENT', async () => {
 		const options = await createBackboneOptions(buildRotaryHybridBase(), TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const mixer = new AttentionMixer(options)
+		const mixer = new AttentionMixer(pickMixerOptions(options))
 		for (const positions of [
 			[[0, 0, 0]],
 			[
@@ -182,7 +185,7 @@ describe('AttentionMixer', () => {
 	it('applies attn_q, attn_k, attn_v, and attn_output LoRA slices on Llama and gated Qwen3.5 without mutating base weights, and is bit-equal at scale 0', async () => {
 		const llamaOptions = await createBackboneOptions(buildTinyBase(), 8)
 		onTestFinished(() => llamaOptions.executor.destroy())
-		const llamaMixer = new AttentionMixer(llamaOptions)
+		const llamaMixer = new AttentionMixer(pickMixerOptions(llamaOptions))
 		const llamaLayout = computeMemoryLayout(TINY_ARCHITECTURE, 8)
 		const llamaWeightsBefore = new Uint8Array(llamaOptions.context.memory.buffer).slice(
 			llamaLayout.weights,
@@ -239,7 +242,7 @@ describe('AttentionMixer', () => {
 
 		const hybridOptions = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => hybridOptions.executor.destroy())
-		const hybridMixer = new AttentionMixer(hybridOptions)
+		const hybridMixer = new AttentionMixer(pickMixerOptions(hybridOptions))
 		const hybridLayout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
 		const hybridAdapter = new Adapter({
 			digest: 'b'.repeat(64),
@@ -333,8 +336,8 @@ describe('AttentionMixer', () => {
 			onTestFinished(() => adaptedOptions.executor.destroy())
 			const mergedOptions = await createBackboneOptions(merged, limit)
 			onTestFinished(() => mergedOptions.executor.destroy())
-			const adaptedMixer = new AttentionMixer(adaptedOptions)
-			const mergedMixer = new AttentionMixer(mergedOptions)
+			const adaptedMixer = new AttentionMixer(pickMixerOptions(adaptedOptions))
+			const mergedMixer = new AttentionMixer(pickMixerOptions(mergedOptions))
 			const layout = computeMemoryLayout(architecture, limit)
 			const cache = layout.blocks[layer]
 			if (cache?.mixer !== 'attention') throw new Error(`block ${layer} is an attention block`)
@@ -403,7 +406,7 @@ describe('AttentionMixer', () => {
 		// The ring starts open, as a forward's `defer` leaves it, and runs only at `execute` or a flush.
 		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
 		const mixer = new AttentionMixer({
-			...options,
+			...pickMixerOptions(options),
 			executor: {
 				shared: inner.shared,
 				start: async (context) => inner.start(context),
@@ -454,7 +457,7 @@ describe('AttentionMixer', () => {
 			},
 		})
 		const immediate = new AttentionMixer({
-			...reference,
+			...pickMixerOptions(reference),
 			executor: createRecordingExecutor(reference.executor).executor,
 		})
 		const { dimension, queries, groups, head, rotary } = TINY_ARCHITECTURE
@@ -554,7 +557,7 @@ describe('AttentionMixer', () => {
 			const executes = createRecorder<readonly []>()
 			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
 			const mixer = new AttentionMixer({
-				...options,
+				...pickMixerOptions(options),
 				executor: {
 					shared: inner.shared,
 					start: async (context) => inner.start(context),
@@ -603,7 +606,7 @@ describe('AttentionMixer', () => {
 					destroy: async () => inner.destroy(),
 				},
 			})
-			const immediate = new AttentionMixer(reference)
+			const immediate = new AttentionMixer(pickMixerOptions(reference))
 			const { dimension, groups, head, rotary } = TINY_HYBRID_ARCHITECTURE
 			const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
 			const cache = requireValue(

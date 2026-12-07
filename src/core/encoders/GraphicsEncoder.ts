@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { WGSLBatchInterface, WGSLSessionInterface } from '@orkestrel/wgsl'
 import type {
 	DeviceLimits,
@@ -8,10 +9,23 @@ import type {
 	ImageTensor,
 	Projector,
 	ProjectorLayout,
+	VisionContext,
 	VisionLayout,
 	VisionPassDispatch,
 	VisionStatementMap,
 } from '../types.js'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	isObject,
+	isRecord,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createWGSLSession } from '@orkestrel/wgsl'
 import { SHA256_PATTERN, VISION_PROGRAMS } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -43,9 +57,8 @@ import {
  * buffers across steady-state `encode` calls.
  *
  * @remarks
- * Where `options.device` names the positional device, the encoder borrows it: `destroy` releases
- * the encoder's session and buffers and leaves the device open. Otherwise the encoder owns the
- * device and destroys it too. A different `options.device` is refused with the `ARGUMENT` code.
+ * Where `options.owned` is `true`, `destroy()` releases the encoder's session and buffers and
+ * destroys the device. Otherwise (`owned: false`, default) the encoder leaves the device open.
  *
  * @example
  * ```ts
@@ -79,43 +92,74 @@ export class GraphicsEncoder implements EncoderInterface {
 	 * Creates a WebGPU vision encoder over an active `GPUDevice`, opens its `@orkestrel/wgsl` session,
 	 * and uploads immutable projector weights from `options.context.memory` once.
 	 *
-	 * @param device - The WebGPU device; destroyed on `destroy` unless also passed as `options.device`
-	 * @param options - Vision context, projector weight layout, SHA-256 digest, optional borrowed
-	 * device, and optional shader flags
+	 * @param device - The WebGPU device
+	 * @param options - Vision context, projector weight layout, SHA-256 digest, ownership, and shader flags
 	 */
 	constructor(device: GPUDevice, options: GraphicsEncoderOptions) {
-		if (options.device !== undefined && options.device !== device) {
-			throw new InferError(
-				'A graphics encoder received a different options.device than its positional device.',
-				{ code: 'ARGUMENT', context: { field: 'device' } },
-			)
-		}
-		const { context, weights, digest, features } = options
-		const languages =
-			options.languages ??
-			(typeof navigator === 'object' &&
-			navigator !== null &&
-			navigator.gpu?.wgslLanguageFeatures !== undefined
-				? navigator.gpu.wgslLanguageFeatures
-				: undefined)
-		checkVisionContext(context)
-		if (!SHA256_PATTERN.test(digest)) {
-			throw new InferError(
-				`A vision encoder requires a 64-character lowercase SHA-256 digest; received ${JSON.stringify(digest)}.`,
-				{ code: 'ARGUMENT', context: { digest } },
-			)
-		}
-		if (context.memory.buffer.byteLength < weights.length) {
-			throw new InferError(
-				`A vision encoder refuses its weights: memory holds ${context.memory.buffer.byteLength} bytes, fewer than ${weights.length}.`,
-				{
-					code: 'ARGUMENT',
-					context: { bytes: context.memory.buffer.byteLength, needed: weights.length },
+		const resolved = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is VisionContext =>
+						isObject(value) && 'memory' in value && 'projector' in value && 'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is ProjectorLayout =>
+						isObject(value) &&
+						'patch' in value &&
+						'blocks' in value &&
+						'hidden' in value &&
+						'output' in value,
+				),
+				digest: requiredOption(isString),
+				features: optionalOption(isRecord),
+				languages: optionalOption(
+					(value): value is NonNullable<GraphicsEncoderOptions['languages']> =>
+						isArray(value) || isObject(value),
+				),
+				owned: defaultOption(isBoolean, false),
+			} satisfies OptionFieldsFor<GraphicsEncoderOptions>,
+			{
+				door: 'GraphicsEncoder',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'GraphicsEncoder')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
 				},
-			)
-		}
+				check: (candidate) => {
+					checkVisionContext(candidate.context)
+					if (!SHA256_PATTERN.test(candidate.digest)) {
+						throw new InferError(
+							`A vision encoder requires a 64-character lowercase SHA-256 digest; received ${JSON.stringify(candidate.digest)}.`,
+							{ code: 'ARGUMENT', context: { digest: candidate.digest } },
+						)
+					}
+					if (candidate.context.memory.buffer.byteLength < candidate.weights.length) {
+						throw new InferError(
+							`A vision encoder refuses its weights: memory holds ${candidate.context.memory.buffer.byteLength} bytes, fewer than ${candidate.weights.length}.`,
+							{
+								code: 'ARGUMENT',
+								context: {
+									bytes: candidate.context.memory.buffer.byteLength,
+									needed: candidate.weights.length,
+								},
+							},
+						)
+					}
+				},
+			},
+		)
+		const { context, weights, digest, features, owned } = resolved
+		const languages =
+			resolved.languages ??
+			(typeof navigator === 'object' && navigator !== null
+				? navigator.gpu?.wgslLanguageFeatures
+				: undefined)
 		this.#device = device
-		this.#owned = options.device === undefined
+		this.#owned = owned
 		this.#projector = context.projector
 		this.#strict = context.strict
 		this.#limit = context.limit

@@ -23,6 +23,7 @@ import {
 	createBackboneOptions,
 	createRecordingForward,
 	createRoundOptions,
+	pickKernelForwardOptions,
 	TINY_HYBRID_LIMIT,
 } from '../../setup.js'
 
@@ -275,7 +276,7 @@ describe('createPeerHandler slots', () => {
 
 	it('serves a round that continues the live prefix with no save or load', async () => {
 		const options = await createBackboneOptions(BASE, 16)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		const drafter = new Backbone(await createBackboneOptions(BASE, 16))
 		onTestFinished(() => backbone.destroy())
@@ -308,7 +309,7 @@ describe('createPeerHandler slots', () => {
 		'revives a conversation whose round kept $accepted of 2 proposals after another took its place, settling the tokens a continuous generation draws, over $name',
 		async ({ base, accepted }) => {
 			const options = await createRoundOptions(base, TINY_HYBRID_LIMIT)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			const drafter = new Backbone(await createRoundOptions(base, TINY_HYBRID_LIMIT))
 			const direct = new Backbone(await createRoundOptions(base, TINY_HYBRID_LIMIT))

@@ -39,6 +39,7 @@ import {
 	HYBRID_MEMORY_DIGEST,
 	matchesBits,
 	matchesForwardRun,
+	pickKernelForwardOptions,
 	predictCold,
 	QUANT_MOE_ARCHITECTURE,
 	readForwardRun,
@@ -118,12 +119,18 @@ describe('KernelForward', () => {
 					FAMILIES.map(async ([base, limit]) => {
 						const whole = await createRoundOptions(base, limit)
 						onTestFinished(() => whole.executor.destroy())
-						const reference = await readForwardRun(new KernelForward(whole), CHUNKED)
+						const reference = await readForwardRun(
+							new KernelForward(pickKernelForwardOptions(whole)),
+							CHUNKED,
+						)
 						return Promise.all(
 							[1, 5, 7].map(async (chunk) => {
 								const options = await createRoundOptions(base, limit)
 								onTestFinished(() => options.executor.destroy())
-								const run = await readForwardRun(new KernelForward({ ...options, chunk }), CHUNKED)
+								const run = await readForwardRun(
+									new KernelForward({ ...pickKernelForwardOptions(options), chunk }),
+									CHUNKED,
+								)
 								return matchesForwardRun(run, reference)
 							}),
 						)
@@ -160,7 +167,7 @@ describe('KernelForward', () => {
 		it('checks before each pass after the first as before each block, and rejects at the pass whose check throws', async () => {
 			const options = await createBackboneOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward({ ...options, chunk: 5 })
+			const forward = new KernelForward({ ...pickKernelForwardOptions(options), chunk: 5 })
 			const checks = createRecorder<readonly []>()
 			await forward.predict({ sequence: CHUNKED, past: 0, check: checks.handler })
 			// 3 blocks a pass over 3 passes: 2 checks inside each pass, and 1 before each later pass.
@@ -184,7 +191,7 @@ describe('KernelForward', () => {
 			const options = await createBackboneOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
 			const refusals = [0, -1, 2.5, Number.NaN].map((chunk) =>
-				captureError(() => new KernelForward({ ...options, chunk })),
+				captureError(() => new KernelForward({ ...pickKernelForwardOptions(options), chunk })),
 			)
 			expect(refusals.map((error) => isInferError(error) && error.code)).toStrictEqual([
 				'ARGUMENT',
@@ -207,14 +214,16 @@ describe('KernelForward', () => {
 				{ verify: verifyNothing },
 				{ stage: stageNothing, verify: 1 },
 			].map((pager) =>
-				captureError(() => Reflect.construct(KernelForward, [{ ...options, pager }])),
+				captureError(() =>
+					Reflect.construct(KernelForward, [{ ...pickKernelForwardOptions(options), pager }]),
+				),
 			)
 			expect(
 				refusals.map((error) => isInferError(error) && error.code === 'ARGUMENT' && error.context),
 			).toStrictEqual(refusals.map(() => ({ field: 'pager' })))
-			expect(new KernelForward({ ...options, pager: { stage: stageNothing } })).toBeInstanceOf(
-				KernelForward,
-			)
+			expect(
+				new KernelForward({ ...pickKernelForwardOptions(options), pager: { stage: stageNothing } }),
+			).toBeInstanceOf(KernelForward)
 		})
 	})
 
@@ -224,14 +233,14 @@ describe('KernelForward', () => {
 			const cut = [...sequence.slice(0, 2), ...sequence.slice(5)]
 			const options = await createBackboneOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			await forward.predict({ sequence, past: 0, check: () => undefined })
 			const before = await forward.save({ rows: sequence.length })
 			await forward.shift({ keep: 2, discard: 3, rows: sequence.length })
 			const after = await forward.save({ rows: cut.length })
 			const fresh = await createBackboneOptions(BASE, 16)
 			onTestFinished(() => fresh.executor.destroy())
-			const coldForward = new KernelForward(fresh)
+			const coldForward = new KernelForward(pickKernelForwardOptions(fresh))
 			await coldForward.predict({ sequence: cut, past: 0, check: () => undefined })
 			const cold = await coldForward.save({ rows: cut.length })
 			// The first block's keys and values read their own token alone, so the cold forward writes
@@ -258,7 +267,7 @@ describe('KernelForward', () => {
 		it('refuses a base with delta blocks with UNSUPPORTED', async () => {
 			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
 			await expect(
 				forward.shift({ keep: 1, discard: 2, rows: TOKENS.length }),
@@ -274,7 +283,7 @@ describe('KernelForward', () => {
 				[true, false].map(async (loaded) => {
 					const options = await createBackboneOptions(base, limit)
 					onTestFinished(() => options.executor.destroy())
-					const forward = new KernelForward(options)
+					const forward = new KernelForward(pickKernelForwardOptions(options))
 					await forward.predict({ sequence: saved, past: 0, check: () => undefined })
 					const cache = await forward.save({ rows: saved.length })
 					await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
@@ -296,7 +305,7 @@ describe('KernelForward', () => {
 			FAMILIES.map(async ([base, limit]) => {
 				const options = await createBackboneOptions(base, limit)
 				onTestFinished(() => options.executor.destroy())
-				const forward = new KernelForward(options)
+				const forward = new KernelForward(pickKernelForwardOptions(options))
 				await forward.predict({ sequence: TOKENS.slice(0, 5), past: 0, check: () => undefined })
 				const cache = await forward.save({ rows: 5 })
 				return [
@@ -319,7 +328,7 @@ describe('KernelForward', () => {
 	it('embeds the feature and predicts the logits of the independent reference forward within 1e-5, at every depth', async () => {
 		const options = await createBackboneOptions(BASE, 12)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		for (const depth of [1, 2, 3]) {
 			const feature = await forward.embed({ tokens: TOKENS, depth, check: () => undefined })
 			expect(feature).toHaveLength(TINY_ARCHITECTURE.dimension)
@@ -347,7 +356,10 @@ describe('KernelForward', () => {
 		const options = await createBackboneOptions(BASE, 12)
 		onTestFinished(() => options.executor.destroy())
 		const recording = createRecordingExecutor(options.executor)
-		const forward = new KernelForward({ ...options, executor: recording.executor })
+		const forward = new KernelForward({
+			...pickKernelForwardOptions(options),
+			executor: recording.executor,
+		})
 		const checks = createRecorder<readonly []>()
 		await forward.embed({ tokens: TOKENS, depth: 1, check: checks.handler })
 		expect(checks.count).toBe(0)
@@ -379,7 +391,7 @@ describe('KernelForward', () => {
 			[true, false].map(async (restored) => {
 				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 				onTestFinished(() => options.executor.destroy())
-				const forward = new KernelForward(options)
+				const forward = new KernelForward(pickKernelForwardOptions(options))
 				const round = await forward.verify({ sequence, past: 0, count: 3, check: () => undefined })
 				expect([round.states.length, round.logits.length]).toStrictEqual([3, 3])
 				const state = requireValue(round.state, 'the delta state')
@@ -397,7 +409,7 @@ describe('KernelForward', () => {
 		const kept = [...prompt, 9, 7]
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		const first = await forward.verify({
 			sequence: [72, 101, 108, 111, 32],
 			past: 0,
@@ -434,7 +446,7 @@ describe('KernelForward', () => {
 		const kept = [...prompt, 9, 7]
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		const first = await forward.verify({
 			sequence: [72, 101, 108, 111, 32],
 			past: 0,
@@ -467,7 +479,7 @@ describe('KernelForward', () => {
 	it('copies no delta state from a round from row 0, whose forward clears every block, and still copies one past row 0', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		await forward.predict({ sequence: [1, 2, 3, 4], past: 0, check: () => undefined })
 		const whole = await forward.verify({
 			sequence: [5, 6, 7],
@@ -487,7 +499,7 @@ describe('KernelForward', () => {
 
 	it('copies the delta state of a round whose checked rows start at row 1, which a backbone restores to resume from there', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		onTestFinished(() => backbone.destroy())
 		await backbone.verify([5, 6, 7], 2)
@@ -504,7 +516,7 @@ describe('KernelForward', () => {
 	it('keeps no delta state from a round on a base of attention blocks alone', async () => {
 		const options = await createRoundOptions(BASE, 16)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		const round = await forward.verify({
 			sequence: TOKENS,
 			past: 0,
@@ -527,7 +539,7 @@ describe('KernelForward', () => {
 	it('refuses every command after destroy with DESTROYED, and a second destroy does nothing', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		const round = await forward.verify({
 			sequence: [72, 101, 108],
 			past: 0,
@@ -561,7 +573,7 @@ describe('KernelForward', () => {
 		for (const { base, limit, sequence } of cases) {
 			const options = await createRoundOptions(base, limit)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const opening = await forward.prefill({ sequence, past: 0, check: () => undefined })
 			expect(opening.states.map((row) => row.length)).toStrictEqual(
 				sequence.map(() => options.context.architecture.dimension),
@@ -569,7 +581,7 @@ describe('KernelForward', () => {
 			expect(matchesBits(opening.logits, await predictCold(base, sequence, limit))).toBe(true)
 			const single = await createRoundOptions(base, limit)
 			onTestFinished(() => single.executor.destroy())
-			const rounds = new KernelForward(single)
+			const rounds = new KernelForward(pickKernelForwardOptions(single))
 			const matched: boolean[] = []
 			for (const row of sequence.keys()) {
 				const round = await rounds.verify({
@@ -595,7 +607,7 @@ describe('KernelForward', () => {
 			[0, 3].map(async (past) => {
 				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 				onTestFinished(() => options.executor.destroy())
-				const forward = new KernelForward(options)
+				const forward = new KernelForward(pickKernelForwardOptions(options))
 				if (past > 0) {
 					await forward.predict({
 						sequence: sequence.slice(0, past),
@@ -633,7 +645,7 @@ describe('KernelForward', () => {
 			llamaLayout.weights,
 			llamaOptions.weights.length,
 		)
-		const forward = new KernelForward(llamaOptions)
+		const forward = new KernelForward(pickKernelForwardOptions(llamaOptions))
 		const baseLogits = await forward.predict({ sequence: TOKENS, past: 0, check: () => undefined })
 		const adapter = new Adapter({
 			digest: 'd'.repeat(64),
@@ -695,8 +707,14 @@ describe('KernelForward', () => {
 				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_gate', 2, 4, 29),
 			],
 		})
-		const roundForward = new KernelForward({ ...hybridA, adapter: hybridAdapter })
-		const coldForward = new KernelForward({ ...hybridB, adapter: hybridAdapter })
+		const roundForward = new KernelForward({
+			...pickKernelForwardOptions(hybridA),
+			adapter: hybridAdapter,
+		})
+		const coldForward = new KernelForward({
+			...pickKernelForwardOptions(hybridB),
+			adapter: hybridAdapter,
+		})
 		const prompt = [72, 101, 108]
 		const round = await roundForward.verify({
 			sequence: [...prompt, 108, 111, 32],
@@ -730,7 +748,7 @@ describe('KernelForward', () => {
 						const executor = createSerialExecutor()
 						await executor.start(context)
 						onTestFinished(() => executor.destroy())
-						return new KernelForward({ ...options, context, executor })
+						return new KernelForward({ ...pickKernelForwardOptions(options), context, executor })
 					}),
 				)
 				const batched = requireValue(forwards[0], 'the batched forward')
@@ -797,7 +815,7 @@ describe('KernelForward', () => {
 		it('refuses a delta slot whose window or matrix has the wrong length with ARGUMENT', async () => {
 			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const [windowSize, matrixSize] = computeDeltaStateSizes(TINY_HYBRID_ARCHITECTURE)
 			const deltas = computeMixers(TINY_HYBRID_ARCHITECTURE).filter(
 				(mixer) => mixer === 'delta',
@@ -864,7 +882,7 @@ describe('KernelForward', () => {
 						const executor = createSerialExecutor()
 						await executor.start(context)
 						onTestFinished(() => executor.destroy())
-						return new KernelForward({ ...options, context, executor })
+						return new KernelForward({ ...pickKernelForwardOptions(options), context, executor })
 					}),
 				)
 				const batched = requireValue(forwards[0], 'the batched forward')
@@ -931,7 +949,7 @@ describe('KernelForward', () => {
 		it('cuts a lone selected readout span to its top candidates beside an empty logits placeholder', async () => {
 			const options = await createRoundOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const entries = [263, 0, 5, 200]
 			const expected = await predictCold(BASE, entries, 16)
 			const got = await forward.batch({
@@ -973,7 +991,7 @@ describe('KernelForward', () => {
 		it('refuses a readout span selection outside 1 to 64 with ARGUMENT', async () => {
 			const options = await createRoundOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const faults = await Promise.all(
 				[0, 65, 1.5].map(async (selection) =>
 					forward
@@ -1006,7 +1024,7 @@ describe('KernelForward', () => {
 		it('checks between layers and rejects at the layer whose check throws', async () => {
 			const options = await createRoundOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const span: BatchSpan = {
 				entries: [263, 0],
 				past: 0,
@@ -1050,7 +1068,7 @@ describe('KernelForward', () => {
 					[1, 5].map(async (count) => {
 						const options = await createBackboneOptions(base, limit)
 						onTestFinished(() => options.executor.destroy())
-						const forward = new KernelForward(options)
+						const forward = new KernelForward(pickKernelForwardOptions(options))
 						const selected = await forward.select({
 							sequence: TOKENS,
 							past: 0,
@@ -1080,7 +1098,7 @@ describe('KernelForward', () => {
 		it('refuses a limit outside 1 to 64, and a sequence with no row after its cached rows, with ARGUMENT', async () => {
 			const options = await createBackboneOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const faults = await Promise.all(
 				[
 					forward.select({ sequence: TOKENS, past: 0, limit: 0, check: () => undefined }),
@@ -1123,7 +1141,7 @@ describe('KernelForward', () => {
 						[0, 1].map(async () => {
 							const options = await createRoundOptions(base, limit)
 							onTestFinished(() => options.executor.destroy())
-							return new KernelForward(options)
+							return new KernelForward(pickKernelForwardOptions(options))
 						}),
 					)
 					const selecting = requireValue(forwards[0], 'the selecting forward')
@@ -1179,7 +1197,7 @@ describe('KernelForward', () => {
 		it('refuses a round selection outside 1 to 64 with ARGUMENT before it runs', async () => {
 			const options = await createRoundOptions(BASE, 16)
 			onTestFinished(() => options.executor.destroy())
-			const forward = new KernelForward(options)
+			const forward = new KernelForward(pickKernelForwardOptions(options))
 			const faults = await Promise.all(
 				[0, 65, 1.5, Number.NaN].map(async (selection) =>
 					forward
@@ -1225,7 +1243,7 @@ describe('KernelForward', () => {
 					)
 					const wasmOpts = await createRoundOptions(bytes, 16)
 					onTestFinished(() => wasmOpts.executor.destroy())
-					const wasmForward = new KernelForward(wasmOpts)
+					const wasmForward = new KernelForward(pickKernelForwardOptions(wasmOpts))
 					const wasmLogits = await wasmForward.predict({
 						sequence,
 						past: 0,
@@ -1236,7 +1254,7 @@ describe('KernelForward', () => {
 					// Continuation from cache matches cold predict bit for bit in strict mode.
 					const splitOpts = await createRoundOptions(bytes, 16)
 					onTestFinished(() => splitOpts.executor.destroy())
-					const splitForward = new KernelForward(splitOpts)
+					const splitForward = new KernelForward(pickKernelForwardOptions(splitOpts))
 					await splitForward.prefill({
 						sequence: sequence.slice(0, 3),
 						past: 0,
@@ -1314,8 +1332,11 @@ describe('KernelForward', () => {
 				const pagedOpts = await createRoundOptions(bytes, 16)
 				onTestFinished(() => pagedOpts.executor.destroy())
 				const recording = createRecordingExpertPager()
-				const unpaged = new KernelForward(baseOpts)
-				const paged = new KernelForward({ ...pagedOpts, pager: recording.pager })
+				const unpaged = new KernelForward(pickKernelForwardOptions(baseOpts))
+				const paged = new KernelForward({
+					...pickKernelForwardOptions(pagedOpts),
+					pager: recording.pager,
+				})
 				const expected = await unpaged.predict({ sequence, past: 0, check: () => undefined })
 				const actual = await paged.predict({ sequence, past: 0, check: () => undefined })
 				pagedLogits.push(actual)
@@ -1348,7 +1369,7 @@ describe('KernelForward', () => {
 				onTestFinished(() => failOpts.executor.destroy())
 				const boom = new Error(`pager ${failing} failed`)
 				const failingForward = new KernelForward({
-					...failOpts,
+					...pickKernelForwardOptions(failOpts),
 					pager: {
 						stage() {
 							if (failing === 'stage') throw boom
@@ -1369,7 +1390,7 @@ describe('KernelForward', () => {
 			// KernelForward matches exact within < 1e-4 at every position.
 			const verifyOpts = await createRoundOptions(f32Bytes, 16)
 			onTestFinished(() => verifyOpts.executor.destroy())
-			const verifyForward = new KernelForward(verifyOpts)
+			const verifyForward = new KernelForward(pickKernelForwardOptions(verifyOpts))
 			const verifiedRound = await verifyForward.verify({
 				sequence,
 				past: 0,
@@ -1404,7 +1425,7 @@ describe('KernelForward', () => {
 			const bytes = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 67 })
 			const opts = await createRoundOptions(bytes, 16)
 			onTestFinished(() => opts.executor.destroy())
-			const forward = new KernelForward(opts)
+			const forward = new KernelForward(pickKernelForwardOptions(opts))
 			const sequence = [1, 4, 7, 11]
 			const baseLogits = await forward.predict({ sequence, past: 0, check: () => undefined })
 			const adapter = new Adapter({
@@ -1548,7 +1569,7 @@ describe('KernelForward recording scopes', () => {
 			// The ring runs each command at once while closed, and queues it from `defer` to `execute`.
 			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
 			const forward = new KernelForward({
-				...options,
+				...pickKernelForwardOptions(options),
 				executor: {
 					shared: inner.shared,
 					start: async (context) => inner.start(context),
@@ -1624,7 +1645,7 @@ describe('KernelForward recording scopes', () => {
 					destroy: async () => inner.destroy(),
 				},
 			})
-			const immediate = new KernelForward(reference)
+			const immediate = new KernelForward(pickKernelForwardOptions(reference))
 			const { layers } = options.context.architecture
 			const logits = await forward.predict({
 				sequence: TOKENS,
@@ -1680,7 +1701,7 @@ describe('KernelForward recording scopes', () => {
 			const checks = createRecorder<readonly [closed: number]>()
 			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
 			const forward = new KernelForward({
-				...options,
+				...pickKernelForwardOptions(options),
 				...extra,
 				executor: {
 					shared: inner.shared,
@@ -1757,7 +1778,7 @@ describe('KernelForward recording scopes', () => {
 					destroy: async () => inner.destroy(),
 				},
 			})
-			const immediate = new KernelForward({ ...reference, ...extra })
+			const immediate = new KernelForward({ ...pickKernelForwardOptions(reference), ...extra })
 			const sequence = [1, 5, 9, 3, 12]
 			const logits = await forward.predict({
 				sequence,
@@ -1806,7 +1827,7 @@ describe('KernelForward recording scopes', () => {
 		const reason = new Error('gate')
 		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
 		const forward = new KernelForward({
-			...options,
+			...pickKernelForwardOptions(options),
 			executor: {
 				shared: inner.shared,
 				start: async (context) => inner.start(context),
@@ -1892,7 +1913,7 @@ describe('KernelForward recording scopes', () => {
 			const checks = createRecorder<readonly [closed: number]>()
 			const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 1, tasks: [] }
 			const forward = new KernelForward({
-				...options,
+				...pickKernelForwardOptions(options),
 				executor: {
 					shared: inner.shared,
 					start: async (context) => inner.start(context),
@@ -1949,7 +1970,7 @@ describe('KernelForward recording scopes', () => {
 				},
 			})
 			const immediate = new KernelForward({
-				...reference,
+				...pickKernelForwardOptions(reference),
 				executor: createRecordingExecutor(reference.executor).executor,
 			})
 			const { architecture } = options.context

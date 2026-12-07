@@ -1,17 +1,36 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
+	AdapterInterface,
 	ByteSourceInterface,
+	ExecutorContext,
 	ForwardSetup,
+	SectionInterface,
 	ThreadHostInterface,
 	ThreadHostOptions,
+	WeightLayout,
 } from '@src/core'
 import type { CachedSourceOptions, WorkerForwardOptions } from './types.js'
-import { isRecord, literalOf } from '@orkestrel/contract'
+import {
+	isArray,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	literalOf,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import {
 	adapterToOptions,
 	checkSignal,
 	computeMemoryLayout,
+	FORWARD_RUNTIMES,
 	INFER_ERROR_CODES,
 	InferError,
+	isExpertPager,
 	PortForward,
 	resolveThreadTimeout,
 	sectionToOptions,
@@ -97,20 +116,86 @@ export async function createWorkerForward(
 	signal?: AbortSignal,
 ): Promise<PortForward> {
 	checkSignal(signal, 'The worker forward')
-	if (Reflect.get(options, 'device') !== undefined) {
+	if (isObject(options) && Reflect.get(options, 'device') !== undefined) {
 		throw new InferError(
 			'A worker forward cannot borrow a main-thread GPUDevice; omit options.device so the worker acquires its own device.',
 			{ code: 'ARGUMENT', context: { field: 'device' } },
 		)
 	}
+	const resolved = resolveOptions(
+		options,
+		{
+			context: requiredOption(
+				(value): value is ExecutorContext =>
+					isObject(value) &&
+					'memory' in value &&
+					'strict' in value &&
+					'architecture' in value &&
+					'limit' in value,
+			),
+			weights: requiredOption(
+				(value): value is WeightLayout =>
+					isObject(value) &&
+					'embedding' in value &&
+					'blocks' in value &&
+					'norm' in value &&
+					'length' in value,
+			),
+			adapter: optionalOption(
+				(value): value is AdapterInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'scale' in value &&
+					'pairs' in value,
+			),
+			patch: optionalOption(
+				(value): value is SectionInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'entries' in value &&
+					'entry' in value,
+			),
+			pager: optionalOption(isExpertPager),
+			chunk: optionalOption(isNumber),
+			taper: optionalOption(isNumber),
+			features: optionalOption(isRecord),
+			languages: optionalOption(
+				(value): value is NonNullable<WorkerForwardOptions['languages']> =>
+					isArray(value) || isObject(value),
+			),
+			request: optionalOption(isRecord),
+			limits: optionalOption(isRecord),
+			runtime: optionalOption(literalOf(FORWARD_RUNTIMES)),
+			host: optionalOption((value): value is ThreadHostOptions => isRecord(value)),
+			address: optionalOption(
+				(value): value is string | URL => isString(value) || value instanceof URL,
+			),
+			timeout: optionalOption(isNumber),
+		} satisfies OptionFieldsFor<WorkerForwardOptions>,
+		{
+			door: 'createWorkerForward',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createWorkerForward')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			compute: (candidate) => ({
+				timeout: resolveThreadTimeout(candidate.timeout),
+			}),
+		},
+	)
 	if (typeof Worker !== 'function') {
 		throw new InferError('The page offers no Web Workers, which the worker forward runs on.', {
 			code: 'HOST',
 			context: { capability: 'Worker' },
 		})
 	}
-	const timeout = resolveThreadTimeout(options.timeout)
-	const { context, weights } = options
+	const { context, weights, timeout } = resolved
 	const shared =
 		typeof SharedArrayBuffer === 'function' && context.memory.buffer instanceof SharedArrayBuffer
 	const offset = shared
@@ -126,8 +211,7 @@ export async function createWorkerForward(
 				strict: context.strict,
 				architecture: context.architecture,
 				limit: context.limit,
-				...(context.module === undefined ? {} : { module: context.module }),
-				...(context.offset === undefined ? {} : { offset: context.offset }),
+				...pickDefined({ module: context.module, offset: context.offset }),
 			}
 	const transfer: Transferable[] = bytes === undefined ? [] : [bytes.buffer]
 	const stop =
@@ -137,25 +221,28 @@ export async function createWorkerForward(
 	const setup: ForwardSetup = {
 		context: setupContext,
 		weights,
-		...(bytes === undefined || offset === undefined ? {} : { bytes, offset }),
-		...(options.runtime === undefined ? {} : { runtime: options.runtime }),
-		...(options.host === undefined ? {} : { host: options.host }),
-		...(options.adapter === undefined ? {} : { adapter: adapterToOptions(options.adapter) }),
-		...(options.patch === undefined ? {} : { patch: sectionToOptions(options.patch) }),
-		...(stop === undefined ? {} : { stop }),
-		...(options.request === undefined ? {} : { request: options.request }),
-		...(options.limits === undefined ? {} : { limits: options.limits }),
-		...(options.chunk === undefined ? {} : { chunk: options.chunk }),
-		...(options.taper === undefined ? {} : { taper: options.taper }),
-		...(options.features === undefined ? {} : { features: options.features }),
-		...(options.languages === undefined ? {} : { languages: Array.from(options.languages) }),
+		...pickDefined({
+			bytes,
+			offset: bytes === undefined ? undefined : offset,
+			runtime: resolved.runtime,
+			host: resolved.host,
+			adapter: resolved.adapter === undefined ? undefined : adapterToOptions(resolved.adapter),
+			patch: resolved.patch === undefined ? undefined : sectionToOptions(resolved.patch),
+			stop,
+			request: resolved.request,
+			limits: resolved.limits,
+			chunk: resolved.chunk,
+			taper: resolved.taper,
+			features: resolved.features,
+			languages: resolved.languages === undefined ? undefined : Array.from(resolved.languages),
+		}),
 	}
 	// A source address maps to the core entry's source and a built address to its built twin, each
 	// one directory up and over from the module that holds this factory.
 	const isSource = new URL(import.meta.url).pathname.endsWith('.ts')
 	const entry = isSource ? '../core/index.ts' : '../core/index.js'
-	const address = options.address === undefined ? import.meta.url : String(options.address)
-	const core = options.address === undefined ? new URL(entry, address).href : undefined
+	const address = resolved.address === undefined ? import.meta.url : String(resolved.address)
+	const core = resolved.address === undefined ? new URL(entry, address).href : undefined
 	const url = URL.createObjectURL(new Blob([WORKER_BOOTSTRAP], { type: 'text/javascript' }))
 	const worker = new Worker(url, { type: 'module' })
 	const handshake = new AbortController()
@@ -293,9 +380,11 @@ export async function createWorkerForward(
 				removeEventListener: (type, listener) => worker.removeEventListener(type, listener),
 			},
 			context,
-			...(options.adapter === undefined ? {} : { adapter: options.adapter.digest }),
-			...(options.patch === undefined ? {} : { patch: options.patch.digest }),
-			...(stop === undefined ? {} : { stop }),
+			...pickDefined({
+				adapter: resolved.adapter?.digest,
+				patch: resolved.patch?.digest,
+				stop,
+			}),
 			signal: crash.signal,
 			terminate: () => {
 				watch.abort()

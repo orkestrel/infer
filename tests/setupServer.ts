@@ -86,6 +86,7 @@ import {
 	createRecordingForward,
 	IMAGE_CHAT_ENCODER_LIMIT,
 	IMAGE_CHAT_PROJECTOR,
+	pickKernelForwardOptions,
 	QWEN35_ROUND_LIMIT,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
@@ -1457,7 +1458,9 @@ export async function runBackboneMatrixCell(
 	options?: BackboneMatrixOptions,
 ): Promise<MatrixCase> {
 	const backboneOptions = await createBackboneOptions(base, 12)
-	const recording = createRecordingForward(new KernelForward(backboneOptions))
+	const recording = createRecordingForward(
+		new KernelForward(pickKernelForwardOptions(backboneOptions)),
+	)
 	const backbone = new Backbone({
 		...backboneOptions,
 		forward: recording.forward,

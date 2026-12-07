@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	ArchitectureFamily,
 	Digest,
@@ -6,6 +7,18 @@ import type {
 	SectionOptions,
 	SectionTarget,
 } from '../types.js'
+import {
+	isArray,
+	isString,
+	keyOf,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
+import { ARCHITECTURE_FAMILIES } from '../constants.js'
+import { InferError } from '../errors.js'
 import { checkSectionOptions } from '../helpers.js'
 
 /**
@@ -37,15 +50,45 @@ export class Section implements SectionInterface {
 	 * @param options - The digest, target family, optional base digest, and full-rank entries
 	 */
 	constructor(options: SectionOptions) {
-		checkSectionOptions(options)
-		const entries = Object.freeze(options.entries.map((entry) => Object.freeze({ ...entry })))
+		const resolved = resolveOptions(
+			options,
+			{
+				digest: requiredOption(isString),
+				family: requiredOption(keyOf(ARCHITECTURE_FAMILIES)),
+				base: optionalOption(isString),
+				entries: requiredOption((value): value is readonly SectionEntry[] => isArray(value)),
+			} satisfies OptionFieldsFor<SectionOptions>,
+			{
+				door: 'Section',
+				refuse: (fault) => {
+					if (fault.reason !== 'record' && fault.reason !== 'unknown' && fault.reason !== 'read') {
+						checkSectionOptions(options)
+					}
+					const cause = optionFaultToError(fault, 'Section')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkSectionOptions({
+						digest: candidate.digest,
+						family: candidate.family,
+						entries: candidate.entries,
+						...pickDefined({ base: candidate.base }),
+					})
+				},
+			},
+		)
+		const entries = Object.freeze(resolved.entries.map((entry) => Object.freeze({ ...entry })))
 		const index = new Map<string, SectionEntry>()
 		for (const entry of entries) {
 			index.set(`${entry.layer ?? 'top'}:${entry.target}`, entry)
 		}
-		this.#digest = options.digest
-		this.#family = options.family
-		this.#base = options.base
+		this.#digest = resolved.digest
+		this.#family = resolved.family
+		this.#base = resolved.base
 		this.#entries = entries
 		this.#index = index
 	}

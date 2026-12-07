@@ -1,4 +1,16 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { TokenizerInterface, TokenizerOptions } from '../types.js'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	isNumber,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { TOKEN_TYPES, UTF8_ENCODER } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
@@ -59,19 +71,45 @@ export class Tokenizer implements TokenizerInterface {
 	 * names
 	 */
 	constructor(options: TokenizerOptions) {
-		const {
-			tokens,
-			types,
-			merges,
-			patterns,
-			begin,
-			prepend = false,
-			end,
-			ends = [],
-			template,
-		} = options
+		const resolved = resolveOptions(
+			options,
+			{
+				tokens: requiredOption((value): value is readonly string[] => isArray(value)),
+				types: requiredOption((value): value is readonly number[] => isArray(value)),
+				merges: requiredOption((value): value is readonly string[] => isArray(value)),
+				patterns: requiredOption((value): value is readonly RegExp[] => isArray(value)),
+				begin: optionalOption(isNumber),
+				prepend: defaultOption(isBoolean, false),
+				end: optionalOption(isNumber),
+				ends: defaultOption((value): value is readonly number[] => isArray(value), []),
+				template: optionalOption(isString),
+			} satisfies OptionFieldsFor<TokenizerOptions>,
+			{
+				door: 'Tokenizer',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'Tokenizer')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					const declared =
+						candidate.end === undefined ? candidate.ends : [candidate.end, ...candidate.ends]
+					checkVocabulary(
+						candidate.tokens,
+						candidate.types,
+						candidate.merges,
+						candidate.begin,
+						candidate.prepend,
+						declared,
+					)
+				},
+			},
+		)
+		const { tokens, types, merges, patterns, begin, prepend, end, ends, template } = resolved
 		const declared = end === undefined ? ends : [end, ...ends]
-		checkVocabulary(tokens, types, merges, begin, prepend, declared)
 		const specials = types.flatMap((type, id) =>
 			type === TOKEN_TYPES.control || type === TOKEN_TYPES.defined ? [id] : [],
 		)

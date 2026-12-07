@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterInterface,
 	AdvanceCommand,
@@ -33,13 +34,19 @@ import {
 	isArrayBuffer,
 	isBoolean,
 	isFloat32Array,
+	isFunction,
 	isNumber,
+	isObject,
 	isRecord,
 	isSharedArrayBuffer,
 	isString,
 	isUint32Array,
 	keyOf,
+	optionalOption,
+	optionFaultToError,
 	recordOf,
+	requiredOption,
+	resolveOptionFields,
 } from '@orkestrel/contract'
 import { compileKernel } from '../compilers.js'
 import {
@@ -145,9 +152,32 @@ export class ForwardWorker {
 	 * @param options - The port and the factory of the thread host the threaded kernel rung starts
 	 */
 	constructor(options: ForwardWorkerOptions) {
-		const { port } = options
+		const resolved = resolveOptionFields(
+			options,
+			{
+				port: requiredOption(
+					(value): value is ForwardPort =>
+						isObject(value) && 'postMessage' in value && 'addEventListener' in value,
+				),
+				host: optionalOption((value): value is NonNullable<ForwardWorkerOptions['host']> =>
+					isFunction(value),
+				),
+			} satisfies OptionFieldsFor<ForwardWorkerOptions>,
+			{
+				door: 'ForwardWorker',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'ForwardWorker')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
+		)
+		const { port } = resolved
 		this.#port = port
-		this.#host = options.host
+		this.#host = resolved.host
 		this.#listener = this.#receive.bind(this)
 		port.addEventListener('message', this.#listener)
 		port.start?.()
@@ -232,6 +262,7 @@ export class ForwardWorker {
 				new GraphicsForward(device, {
 					context: this.#allocate(setup, false, false),
 					weights: setup.weights,
+					owned,
 					...(languages === undefined ? {} : { languages }),
 					...(setup.chunk === undefined ? {} : { chunk: setup.chunk }),
 					...(setup.taper === undefined ? {} : { taper: setup.taper }),

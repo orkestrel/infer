@@ -27,6 +27,7 @@ import {
 	createBackboneOptions,
 	createRecordingForward,
 	matchesBits,
+	pickKernelForwardOptions,
 	TINY_HYBRID_LIMIT,
 } from './setup.js'
 import {
@@ -588,7 +589,7 @@ describe('createSlotRecordingBackbone, observeAdaptCache, runBackboneMatrixCell,
 			pairs: [pair],
 		})
 		const options = await createBackboneOptions(base, 12)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		onTestFinished(() => backbone.destroy())
 		const slots: Array<string | undefined> = []

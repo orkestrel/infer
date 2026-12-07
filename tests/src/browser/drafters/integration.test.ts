@@ -30,6 +30,7 @@ import {
 	collectDrafterGeneration,
 	createBackboneOptions,
 	DRAFTER_PROMPT,
+	pickGraphicsForwardInput,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
@@ -143,7 +144,6 @@ describe('GraphicsDrafter', { timeout: 120_000 }, () => {
 			digest,
 			base: backbone.digest,
 			count: 3,
-			device: opened.device,
 		})
 		onTestFinished(() => gpu.destroy())
 
@@ -334,12 +334,12 @@ describe('GraphicsDrafter', { timeout: 120_000 }, () => {
 		const draftBytes = buildTinyDrafterFile()
 
 		const plainOptions = await createBackboneOptions(baseBytes, TINY_HYBRID_LIMIT)
-		const plainForward = await createGraphicsForward(plainOptions)
+		const plainForward = await createGraphicsForward(pickGraphicsForwardInput(plainOptions))
 		const plainBackbone = new Backbone({ ...plainOptions, forward: plainForward })
 		onTestFinished(() => plainBackbone.destroy())
 
 		const specOptions = await createBackboneOptions(baseBytes, TINY_HYBRID_LIMIT)
-		const specForward = await createGraphicsForward(specOptions)
+		const specForward = await createGraphicsForward(pickGraphicsForwardInput(specOptions))
 		const specBackbone = new Backbone({ ...specOptions, forward: specForward })
 		onTestFinished(() => specBackbone.destroy())
 

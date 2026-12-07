@@ -1,4 +1,7 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { WordMergeOptions } from '../types.js'
+import { isMap, optionFaultToError, requiredOption, resolveOptionFields } from '@orkestrel/contract'
+import { InferError } from '../errors.js'
 
 /**
  * Merges one word's symbols by a BPE merge list's ranks: the adjacent pair ranked first, the leftmost
@@ -30,7 +33,23 @@ export class WordMerge {
 	 * @param options - The ranks of the merge list, each merge as `"a b"`
 	 */
 	constructor(symbols: readonly string[], options: WordMergeOptions) {
-		const { ranks } = options
+		const { ranks } = resolveOptionFields(
+			options,
+			{
+				ranks: requiredOption((value): value is ReadonlyMap<string, number> => isMap(value)),
+			} satisfies OptionFieldsFor<WordMergeOptions>,
+			{
+				door: 'WordMerge',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'WordMerge')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
+		)
 		this.#ranks = ranks
 		this.#symbols = new Map(
 			symbols.map(

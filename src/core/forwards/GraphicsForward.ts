@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	WGSLBatchInterface,
 	WGSLBinding,
@@ -52,7 +53,19 @@ import type {
 	ShiftCommand,
 	WeightLayout,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	isFiniteNumber,
+	isNumber,
+	isObject,
+	isRecord,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createWGSLSession, isWGSLError, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	ADVANCE_COUNT,
@@ -327,38 +340,81 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * optional adapter/section).
 	 *
 	 * @remarks
-	 * Throws an `InferError` instance with the `ARGUMENT` code when the `options.device` property
-	 * differs from the `device` parameter, or when an own `pager` property on the `options` argument
-	 * fails the `isExpertPager` guard.
+	 * Throws an `InferError` instance with the `ARGUMENT` code when option validation fails
+	 * (`chunk`, `taper`, `adapter.scale`, or when an own `pager` property fails `isExpertPager`).
 	 *
-	 * @param device - The WebGPU device the forward runs on; destroyed on `destroy` unless also passed as `options.device`
-	 * @param options - Context, base weights, optional borrowed device, adapter/patch, chunk/taper, and feature overrides
+	 * @param device - The WebGPU device the forward runs on
+	 * @param options - Context, base weights, adapter/patch, chunk/taper, ownership, and shader overrides
 	 */
 	constructor(device: GPUDevice, options: GraphicsForwardOptions) {
-		if (options.device !== undefined && options.device !== device) {
-			throw new InferError(
-				'A graphics forward received a different options.device than its positional device.',
-				{ code: 'ARGUMENT', context: { field: 'device' } },
-			)
-		}
-		if (Object.hasOwn(options, 'pager') && !isExpertPager(options.pager)) {
+		if (isObject(options) && Object.hasOwn(options, 'pager') && !isExpertPager(options.pager)) {
 			throw new InferError(
 				'A graphics forward pager needs a stage function and, where present, a verify function.',
 				{ code: 'ARGUMENT', context: { field: 'pager' } },
 			)
 		}
-		const {
-			context,
-			weights,
-			adapter,
-			patch,
-			chunk = FORWARD_CHUNK,
-			taper = FORWARD_TAPER,
-			features,
-			pager,
-		} = options
-		checkCount(chunk, 'A graphics forward', 'chunk')
-		checkCount(taper, 'A graphics forward', 'taper')
+		const resolved = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+				adapter: optionalOption(
+					(value): value is AdapterInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'scale' in value &&
+						'pairs' in value,
+				),
+				patch: optionalOption(
+					(value): value is SectionInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'entries' in value &&
+						'entry' in value,
+				),
+				pager: optionalOption(isExpertPager),
+				chunk: defaultOption(isNumber, FORWARD_CHUNK),
+				taper: defaultOption(isNumber, FORWARD_TAPER),
+				features: optionalOption(isRecord),
+				languages: optionalOption(
+					(value): value is NonNullable<GraphicsForwardOptions['languages']> =>
+						isArray(value) || isObject(value),
+				),
+				owned: defaultOption(isBoolean, false),
+			} satisfies OptionFieldsFor<GraphicsForwardOptions>,
+			{
+				door: 'GraphicsForward',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'GraphicsForward')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkCount(candidate.chunk, 'A graphics forward', 'chunk')
+					checkCount(candidate.taper, 'A graphics forward', 'taper')
+				},
+			},
+		)
+		const { context, weights, adapter, patch, chunk, taper, features, pager, owned } = resolved
 		const limits = readDeviceLimits(device.limits)
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
@@ -403,7 +459,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 		}
 		this.#device = device
-		this.#ownsDevice = options.device === undefined
+		this.#ownsDevice = owned
 		// The forward keeps the context's shape alone: it reads the memory once below to upload the
 		// weights, and holds no reference to the memory or its kernel past construction.
 		this.#context = {

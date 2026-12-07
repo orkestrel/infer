@@ -42,6 +42,7 @@ import {
 	createRecordingExecutor,
 	createRecordingForward,
 	createScriptedBackbone,
+	createTrackedTokenizer,
 	GENERATION_CHAT_PROMPT,
 	HYBRID_CHAT_LIMIT,
 	HYBRID_CHAT_PROMPT,
@@ -52,6 +53,7 @@ import {
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
 	INFER_PROVIDER_REFUSALS,
+	pickKernelForwardOptions,
 	readPNGFixture,
 	PROVIDER_ADMISSIONS,
 	PROVIDER_CASES,
@@ -959,7 +961,7 @@ describe('InferProvider', () => {
 
 	it("keys each conversation's slot by its first message's id, so its next turn after another conversation's reuses its slot and writes a fresh provider's reply", async () => {
 		const options = await createBackboneOptions(CHAT, 96)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
 		onTestFinished(() => backbone.destroy())
 		const fresh = new Backbone(await createBackboneOptions(CHAT, 96))
@@ -1096,7 +1098,7 @@ describe('InferProvider', () => {
 
 	it('generates through a BatchScheduler backbone for single and concurrent calls', async () => {
 		const options = await createBackboneOptions(CHAT, 64)
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		const scheduler = createBatchScheduler({
 			forward,
 			tokenizer: options.tokenizer,
@@ -1243,5 +1245,60 @@ describe('InferProvider', () => {
 		)
 		expect(stopResult.content).toBe('ab')
 		expect(stopDeltas.map((delta) => delta.text).join('')).toBe('ab')
+
+		const repeatingStop = `${'a'.repeat(40)}b`
+		const repeatingProvider = new InferProvider({
+			backbone: createScriptedBackbone(inner, `${'a'.repeat(100)}bxyz`),
+			sampler: { temperature: 0 },
+			stop: [repeatingStop],
+		})
+		const [repDeltas, repResult] = await collectProviderStream(
+			repeatingProvider.stream(PROVIDER_MESSAGES, SIGNAL),
+		)
+		expect(repResult.content).toBe('a'.repeat(60))
+		expect(repDeltas.map((delta) => delta.text).join('')).toBe('a'.repeat(60))
+	})
+
+	it('caches compiled SchemaMask instances per canonical schema with bounded LRU eviction', async () => {
+		const inner = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 64,
+		})
+		onTestFinished(() => inner.destroy())
+		const indexCalls = { count: 0 }
+		const trackedTokenizer = createTrackedTokenizer(inner.tokenizer, indexCalls)
+		const trackedBackbone = {
+			...createScriptedBackbone(inner, '{}'),
+			tokenizer: trackedTokenizer,
+		}
+		const provider = new InferProvider({ backbone: trackedBackbone, limit: 8 })
+		const schemaA = {
+			type: 'object',
+			properties: { answer: { type: 'boolean' } },
+			required: ['answer'],
+			additionalProperties: false,
+		}
+		const schemaReordered = {
+			additionalProperties: false,
+			required: ['answer'],
+			properties: { answer: { type: 'boolean' } },
+			type: 'object',
+		}
+		const vocabulary = inner.architecture.vocabulary
+		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaA })
+		const afterFirst = indexCalls.count
+		expect(afterFirst).toBeGreaterThanOrEqual(vocabulary)
+		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaReordered })
+		expect(indexCalls.count - afterFirst).toBeLessThan(vocabulary)
+
+		for (let i = 0; i < 16; i += 1) {
+			await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+				schema: { type: 'string', enum: [`k${i}`] },
+			})
+		}
+		const beforeEvictedRepeat = indexCalls.count
+		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaA })
+		expect(indexCalls.count - beforeEvictedRepeat).toBeGreaterThanOrEqual(vocabulary)
 	})
 })

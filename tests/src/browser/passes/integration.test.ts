@@ -43,10 +43,17 @@ import {
 	PASS_KERNEL_CASES,
 	PASS_NIBBLES,
 	PASS_SPLIT_BINDING,
+	pickKernelBackwardOptions,
 	TINY_HYBRID_LIMIT,
 	writeMoEFormatSlice,
 } from '../../../setup.js'
-import { openPassDevice, runPassCase } from '../../../setupBrowser.js'
+import {
+	openPassDevice,
+	runBatchedMultiplyFast,
+	runMoEFastPass,
+	runPassCase,
+	runRaggedAttendSlotsPass,
+} from '../../../setupBrowser.js'
 
 // Each pass program runs alone on hand tensors on this page's WebGPU device, then the planner runs
 // whole blocks of the tiny bases, each within its bound of the CPU path fixed before the device ran.
@@ -518,6 +525,85 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		expect(gateMaxDiff).toBeLessThanOrEqual(1e-4)
 	})
 
+	it.for(['F32', 'BF16', 'Q4_K', 'Q6_K'] as const)(
+		'matches CPU reference within 1e-4 on multiply.%s.{fast,gateFast} across batched rows (count = 1, 4, 8, 11)',
+		async (format) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			for (const count of [1, 4, 8, 11]) {
+				const result = await runBatchedMultiplyFast(opened, format, count)
+				expect(result.multEntry).toStrictEqual({ program: 'multiply', format, entry: 'fast' })
+				expect(result.gateEntry).toStrictEqual({ program: 'multiply', format, entry: 'gateFast' })
+				expect(result.multMaxDiff).toBeLessThanOrEqual(1e-4)
+				expect(result.gateMaxDiff).toBeLessThanOrEqual(1e-4)
+				expect(result.multCheck.refusal).toBeUndefined()
+				expect(result.multCheck.ratio).toBeLessThanOrEqual(1)
+			}
+		},
+	)
+
+	it('matches CPU reference within 1e-4 on odd-column multiply.F32.{fast,gateFast} at count = 5 and columns = 5', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const oddCol = await runBatchedMultiplyFast(opened, 'F32', 5, 5)
+		expect(oddCol.multEntry).toStrictEqual({
+			program: 'multiply',
+			format: 'F32',
+			entry: 'fast',
+		})
+		expect(oddCol.gateEntry).toStrictEqual({
+			program: 'multiply',
+			format: 'F32',
+			entry: 'gateFast',
+		})
+		expect(oddCol.multMaxDiff).toBeLessThanOrEqual(1e-4)
+		expect(oddCol.gateMaxDiff).toBeLessThanOrEqual(1e-4)
+	})
+
+	it('matches CPU reference within 1e-4 on odd-pair multiply.BF16.{fast,gateFast} at count = 5 and columns = 6', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const oddPair = await runBatchedMultiplyFast(opened, 'BF16', 5, 6)
+		expect(oddPair.multEntry).toStrictEqual({
+			program: 'multiply',
+			format: 'BF16',
+			entry: 'fast',
+		})
+		expect(oddPair.gateEntry).toStrictEqual({
+			program: 'multiply',
+			format: 'BF16',
+			entry: 'gateFast',
+		})
+		expect(oddPair.multMaxDiff).toBeLessThanOrEqual(1e-4)
+		expect(oddPair.gateMaxDiff).toBeLessThanOrEqual(1e-4)
+	})
+
+	it.for(['F32', 'BF16', 'Q8_0', 'Q4_K', 'Q6_K'] as const)(
+		'matches CPU reference within 1e-4 on non-multiple-of-8 rows multiply.%s.{fast,gateFast} at rows = 12 and count = 5',
+		async (format) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const columns = format === 'Q8_0' ? 64 : format === 'F32' || format === 'BF16' ? 8 : 256
+			const result = await runBatchedMultiplyFast(opened, format, 5, columns, 12)
+			expect(result.multEntry).toStrictEqual({ program: 'multiply', format, entry: 'fast' })
+			expect(result.gateEntry).toStrictEqual({ program: 'multiply', format, entry: 'gateFast' })
+			expect(result.multMaxDiff).toBeLessThanOrEqual(1e-4)
+			expect(result.gateMaxDiff).toBeLessThanOrEqual(1e-4)
+			expect(result.multCheck.refusal).toBeUndefined()
+			expect(result.multCheck.ratio).toBeLessThanOrEqual(1)
+		},
+	)
+
+	it.for(['BF16', 'Q4_K', 'Q6_K'] as const)(
+		'matches CPU reference within 5e-4 on %s expert.fast and expertGate.fast including out-of-range zeroing',
+		async (format) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const result = await runMoEFastPass(opened, format)
+			expect(result.expertEntry).toStrictEqual({ program: 'expert', format, entry: 'fast' })
+			expect(result.gateEntry).toStrictEqual({ program: 'expertGate', format, entry: 'fast' })
+			expect(result.expertMaxDiff).toBeLessThanOrEqual(1e-4)
+			expect(result.gateMaxDiff).toBeLessThanOrEqual(5e-4)
+			expect(result.expertOutZero).toBe(true)
+			expect(result.gateOutZero).toBe(true)
+		},
+	)
+
 	it('produces bit-identical routes and weights in route.combined for count == 1 and count == 2', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
 		const cases = [
@@ -715,6 +801,17 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		)
 		expect(strictOut[0]).toBe(expected2Pass)
 		expect(Math.abs((fastOut[0] ?? 0) - expected2Pass)).toBeLessThan(1e-6)
+	})
+
+	it('isolates heterogeneous per-slot positions and tile peaks in attend.slots and attend.slotsFast', async () => {
+		const opened = requireValue(held.opened, 'the pass device')
+		const result = await runRaggedAttendSlotsPass(opened)
+		expect(result.strictEntry).toStrictEqual({ program: 'attend', entry: 'slots' })
+		expect(result.fastEntry).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+		expect(Math.abs((result.strictOut[0] ?? 0) - result.ref0)).toBeLessThan(1e-5)
+		expect(Math.abs((result.strictOut[1] ?? 0) - result.ref1)).toBeLessThan(1e-5)
+		expect(Math.abs((result.fastOut[0] ?? 0) - result.ref0)).toBeLessThan(1e-5)
+		expect(Math.abs((result.fastOut[1] ?? 0) - result.ref1)).toBeLessThan(1e-5)
 	})
 })
 
@@ -1009,7 +1106,7 @@ describe('BACKWARD_PROGRAMS skinny F32', { timeout: 120_000 }, () => {
 			clip: 0,
 		}
 		const kernelOptions = await createBackboneOptions(twin, 16)
-		const kernel = createKernelBackward(kernelOptions)
+		const kernel = createKernelBackward(pickKernelBackwardOptions(kernelOptions))
 		const variants: ReadonlyArray<{
 			readonly strict: boolean
 			readonly features: Partial<ShaderFeatures>

@@ -50,6 +50,8 @@ import {
 	createMockAdvanceForward,
 	createScriptedDrafter,
 	createSelectionForward,
+	createSingleForbiddenMask,
+	createAdvanceTrackingForward,
 	buildRotaryHybridBase,
 	buildSequenceImage,
 	createRoundOptions,
@@ -87,6 +89,7 @@ import {
 	GENERATION_CASES,
 	GENERATION_CHAT_PROMPT,
 	matchesBits,
+	pickKernelForwardOptions,
 	PREDICT_STEPS,
 	TINY_ARCHITECTURE,
 } from '../../../setup.js'
@@ -1638,7 +1641,9 @@ describe('Backbone', () => {
 				[ROUND_ROWS, [ROUND_ROWS, 1]],
 			] as const) {
 				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-				const recording = createRecordingForward(new KernelForward(options))
+				const recording = createRecordingForward(
+					new KernelForward(pickKernelForwardOptions(options)),
+				)
 				const verify = requireValue(recording.forward.verify, 'the verify of the forward')
 				const rows: number[] = []
 				const backbone = new Backbone({
@@ -2020,7 +2025,7 @@ describe('Backbone', () => {
 
 		it('runs every call through the forward its options hold, naming the rows the caches hold, and destroys that forward', async () => {
 			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const feature = await backbone.embed(sequence, 2)
@@ -2062,7 +2067,7 @@ describe('Backbone', () => {
 
 		it("runs a drafted generation's prompt through one prefill from position 0, then one verify a step after the rows it holds", async () => {
 			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const fresh = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
@@ -2112,7 +2117,7 @@ describe('Backbone', () => {
 
 		it('refuses verify and a generation with a drafter with UNSUPPORTED over a forward that runs no rounds, and embeds, predicts, and generates through it', async () => {
 			const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({
 				...options,
 				forward: createRoundlessForward(recording.forward),
@@ -2164,7 +2169,9 @@ describe('Backbone', () => {
 			"keeps each conversation's slot on %s, so its next turn forwards only the tokens past its slot and draws a cold backbone's tokens",
 			async (_, base, limit) => {
 				const options = await createBackboneOptions(base, limit)
-				const recording = createRecordingForward(new KernelForward(options))
+				const recording = createRecordingForward(
+					new KernelForward(pickKernelForwardOptions(options)),
+				)
 				const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
 				onTestFinished(() => backbone.destroy())
 				const cold = new Backbone(await createBackboneOptions(base, limit))
@@ -2211,7 +2218,7 @@ describe('Backbone', () => {
 
 		it('drops the parked slot used least recently when every slot is held, so that conversation starts cold and the others continue', async () => {
 			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
 			onTestFinished(() => backbone.destroy())
 			const cold = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
@@ -2246,7 +2253,7 @@ describe('Backbone', () => {
 
 		it('hands a new key the one slot with its rows when the backbone keeps one slot, so the shared prefix decides what it reuses', async () => {
 			const options = await createBackboneOptions(BASE, 16)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const [first] = await collectGeneration(backbone.generate(one, { limit: 2, slot: 'one' }))
@@ -2278,7 +2285,7 @@ describe('Backbone', () => {
 					() =>
 						new Backbone({
 							...options,
-							forward: createRoundlessForward(new KernelForward(options)),
+							forward: createRoundlessForward(new KernelForward(pickKernelForwardOptions(options))),
 							slots: 2,
 						}),
 				),
@@ -2301,7 +2308,7 @@ describe('Backbone', () => {
 		// Row 1 of s2-context's outcomes: the shift is off by default.
 		it('ends with context at the limit without a shift, and sends the forward no shift', async () => {
 			const options = await createBackboneOptions(BASE, 16)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const [tokens, reason] = await collectGeneration(backbone.generate(prompt))
@@ -2314,7 +2321,7 @@ describe('Backbone', () => {
 		// 6, and the next step forwards the drawn token alone from row 9.
 		it('drops the rows after the kept ones through the forward each time the sequence fills the limit, forwards the drawn token alone after each shift, and draws to its cap', async () => {
 			const options = await createBackboneOptions(BASE, 16)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const [tokens, reason] = await collectGeneration(
@@ -2333,7 +2340,7 @@ describe('Backbone', () => {
 
 		it('drops the given count of rows, and lets the cap win over the shift when the token that fills the limit is the last it admits', async () => {
 			const options = await createBackboneOptions(BASE, 16)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const [capped, ended] = await collectGeneration(
@@ -2352,7 +2359,7 @@ describe('Backbone', () => {
 		// it; keeping 3 leaves 20, so the cut drops 10 and keeps 14 tokens, which run cold from row 0.
 		it("cuts a hybrid generation to its kept tokens once it fills the limit, then draws a cold backbone's tokens over them, the first step's logits bit for bit", async () => {
 			const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => backbone.destroy())
 			const keeping = createKeepingSampler()
@@ -2407,7 +2414,7 @@ describe('Backbone', () => {
 	describe('adapt()', () => {
 		it('serializes behind in-flight forwards, clears active and parked caches on digest or scale change, preserves caches when unchanged, and matches unadapted base bit-for-bit at scale 0', async () => {
 			const options = await createBackboneOptions(BASE, 16)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2 })
 			onTestFinished(() => backbone.destroy())
 			const adapterA = await createAdapter(
@@ -2535,7 +2542,9 @@ describe('Backbone', () => {
 			const roundlessOptions = await createBackboneOptions(BASE, 16)
 			const roundless = new Backbone({
 				...roundlessOptions,
-				forward: createRoundlessForward(new KernelForward(roundlessOptions)),
+				forward: createRoundlessForward(
+					new KernelForward(pickKernelForwardOptions(roundlessOptions)),
+				),
 			})
 			onTestFinished(() => roundless.destroy())
 			await expect(roundless.adapt(valid)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
@@ -2675,7 +2684,9 @@ describe('Backbone', () => {
 	describe('unrolled advance and verify selection', () => {
 		it('uses advance() on greedy warm generation without emitting decode prefill metrics and passes selection: 1 to verify()', async () => {
 			const options = await createRoundOptions(BASE, 24)
-			const selectable = createSelectionForward(new KernelForward(options))
+			const selectable = createSelectionForward(
+				new KernelForward(pickKernelForwardOptions(options)),
+			)
 			const baselineOpts = await createRoundOptions(BASE, 24)
 			const baseline = new Backbone(baselineOpts)
 			const metricNames: InferMetricName[] = []
@@ -2723,7 +2734,7 @@ describe('Backbone', () => {
 
 		it('stops cleanly on early EOS inside an advance() batch and breaks stale tokens on mid-generation adapt()', async () => {
 			const options = await createRoundOptions(BASE, 24)
-			const inner = createSelectionForward(new KernelForward(options))
+			const inner = createSelectionForward(new KernelForward(pickKernelForwardOptions(options)))
 			const eosToken = options.tokenizer.ends[0] ?? 2
 			const eosForward = createMockAdvanceForward(
 				inner.forward,
@@ -2745,7 +2756,9 @@ describe('Backbone', () => {
 
 			// Verify mid-generation adapt() mutates epoch inside an advance() batch and re-predicts with the adapter.
 			const adaptOpts = await createRoundOptions(BASE, 24)
-			const adaptSelectable = createSelectionForward(new KernelForward(adaptOpts))
+			const adaptSelectable = createSelectionForward(
+				new KernelForward(pickKernelForwardOptions(adaptOpts)),
+			)
 			const backbone = new Backbone({ ...adaptOpts, forward: adaptSelectable.forward })
 			const refOpts = await createRoundOptions(BASE, 24)
 			const refBackbone = new Backbone(refOpts)
@@ -2792,11 +2805,11 @@ describe('Backbone', () => {
 
 		it('advances Sampler RNG state identically to select(1) for temperature > 0 topK === 1 and refuses NaN advance logits', async () => {
 			const optsA = await createRoundOptions(BASE, 24)
-			const selA = createSelectionForward(new KernelForward(optsA))
+			const selA = createSelectionForward(new KernelForward(pickKernelForwardOptions(optsA)))
 			const bbAdv = new Backbone({ ...optsA, forward: selA.forward })
 
 			const optsB = await createRoundOptions(BASE, 24)
-			const selB = createSelectionForward(new KernelForward(optsB))
+			const selB = createSelectionForward(new KernelForward(pickKernelForwardOptions(optsB)))
 			const { advance: _drop, ...rest } = selB.forward
 			const stepOnly: SelectForwardInterface = rest
 			const bbStep = new Backbone({
@@ -2832,7 +2845,7 @@ describe('Backbone', () => {
 
 			// Refuses NaN logit returned from advance() with ARGUMENT rather than yielding an unchecked token.
 			const nanOpts = await createRoundOptions(BASE, 24)
-			const nanInner = createSelectionForward(new KernelForward(nanOpts))
+			const nanInner = createSelectionForward(new KernelForward(pickKernelForwardOptions(nanOpts)))
 			const nanBackbone = new Backbone({
 				...nanOpts,
 				forward: createMockAdvanceForward(
@@ -3151,7 +3164,7 @@ describe('Backbone draft and couple', () => {
 		const options = await createBackboneOptions(BASE, 16)
 		const backbone = new Backbone({
 			...options,
-			forward: createRoundlessForward(new KernelForward(options)),
+			forward: createRoundlessForward(new KernelForward(pickKernelForwardOptions(options))),
 		})
 		onTestFinished(() => backbone.destroy())
 		const round = await backbone.draft({ tokens: WAVE_PROMPT, count: 2 })
@@ -3165,7 +3178,7 @@ describe('Backbone save and load', () => {
 		async ({ base, limit, delta }) => {
 			const source = new Backbone(await createRoundOptions(base, limit))
 			const options = await createRoundOptions(base, limit)
-			const recording = createRecordingForward(new KernelForward(options))
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 			const target = new Backbone({ ...options, forward: recording.forward })
 			onTestFinished(() => source.destroy())
 			onTestFinished(() => target.destroy())
@@ -3318,7 +3331,7 @@ describe('Backbone save and load', () => {
 		const options = await createBackboneOptions(BASE, 16)
 		const backbone = new Backbone({
 			...options,
-			forward: createRoundlessForward(new KernelForward(options)),
+			forward: createRoundlessForward(new KernelForward(pickKernelForwardOptions(options))),
 		})
 		onTestFinished(() => source.destroy())
 		onTestFinished(() => backbone.destroy())
@@ -3346,7 +3359,7 @@ describe('Backbone hybrid rollback', () => {
 
 	it('restores its one checkpoint after a rejection and runs only the correction row, matching a cold predict', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		onTestFinished(() => backbone.destroy())
 		const round = await backbone.draft({ tokens: prefix, count: 4 })
@@ -3372,7 +3385,7 @@ describe('Backbone hybrid rollback', () => {
 
 	it('replays only the accepted proposals and the correction after a later rejection', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		onTestFinished(() => backbone.destroy())
 		const round = await backbone.draft({ tokens: prefix, count: 4 })
@@ -3391,7 +3404,7 @@ describe('Backbone hybrid rollback', () => {
 
 	it('restores its checkpoint on the next draft after a rejection and takes a new one', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		const direct = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
 		onTestFinished(() => backbone.destroy())
@@ -3416,7 +3429,7 @@ describe('Backbone hybrid rollback', () => {
 
 	it('continues without a restore where every proposal is accepted', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		onTestFinished(() => backbone.destroy())
 		const round = await backbone.draft({ tokens: prefix, count: 3 })
@@ -3429,10 +3442,10 @@ describe('Backbone hybrid rollback', () => {
 
 	it('takes no checkpoint on a base of attention blocks or for a round of one proposal', async () => {
 		const flat = await createRoundOptions(BASE, 16)
-		const flatRecording = createRecordingForward(new KernelForward(flat))
+		const flatRecording = createRecordingForward(new KernelForward(pickKernelForwardOptions(flat)))
 		const attention = new Backbone({ ...flat, forward: flatRecording.forward })
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const hybrid = new Backbone({ ...options, forward: recording.forward })
 		onTestFinished(() => attention.destroy())
 		onTestFinished(() => hybrid.destroy())
@@ -3572,7 +3585,9 @@ describe('Backbone settled prefix', () => {
 		]
 
 		const loadOptions = await createRoundOptions(BASE, TINY_HYBRID_LIMIT)
-		const loadRecording = createRecordingForward(new KernelForward(loadOptions))
+		const loadRecording = createRecordingForward(
+			new KernelForward(pickKernelForwardOptions(loadOptions)),
+		)
 		const loaded = new Backbone({ ...loadOptions, forward: loadRecording.forward, slots: 2 })
 		onTestFinished(() => loaded.destroy())
 		await collectGeneration(loaded.generate(one, { limit: 1, slot: 'a' }))
@@ -3582,7 +3597,9 @@ describe('Backbone settled prefix', () => {
 		const [afterLoad] = await collectGeneration(loaded.generate(one, { limit: 1, slot: 'a' }))
 
 		const draftOptions = await createRoundOptions(BASE, TINY_HYBRID_LIMIT)
-		const draftRecording = createRecordingForward(new KernelForward(draftOptions))
+		const draftRecording = createRecordingForward(
+			new KernelForward(pickKernelForwardOptions(draftOptions)),
+		)
 		const drafting = new Backbone({ ...draftOptions, forward: draftRecording.forward, slots: 2 })
 		onTestFinished(() => drafting.destroy())
 		await collectGeneration(drafting.generate(one, { limit: 1, slot: 'a' }))
@@ -3592,7 +3609,9 @@ describe('Backbone settled prefix', () => {
 		const [afterDraft] = await collectGeneration(drafting.generate(one, { limit: 1, slot: 'a' }))
 
 		const coupleOptions = await createRoundOptions(BASE, TINY_HYBRID_LIMIT)
-		const coupleRecording = createRecordingForward(new KernelForward(coupleOptions))
+		const coupleRecording = createRecordingForward(
+			new KernelForward(pickKernelForwardOptions(coupleOptions)),
+		)
 		const coupling = new Backbone({ ...coupleOptions, forward: coupleRecording.forward, slots: 2 })
 		onTestFinished(() => coupling.destroy())
 		await collectGeneration(coupling.generate(one, { limit: 1, slot: 'a' }))
@@ -3606,5 +3625,44 @@ describe('Backbone settled prefix', () => {
 		expect(draftRecording.commands.calls.slice(draftMark)).toStrictEqual(switched)
 		expect(coupleRecording.commands.calls.slice(coupleMark)).toStrictEqual(switched)
 		expect([afterLoad, afterDraft, afterCouple]).toStrictEqual([expected, expected, expected])
+	})
+
+	it('applies GenerationOptions.mask independently of Sampler, preserves GPU select when free, and caps advance at 1', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const baseSelectable = createSelectionForward(inner)
+		const calls: Array<{ readonly op: string; readonly count?: number }> = []
+		const selectable = createAdvanceTrackingForward(baseSelectable.forward, calls)
+		const backbone = new Backbone({ ...options, forward: selectable })
+		onTestFinished(() => backbone.destroy())
+		const reusableSampler = createSampler({ seed: 7 })
+		const rawFirst = await inner.predict({ sequence: [1, 2, 3], past: 0, check: () => undefined })
+		const greedyToken = computeTopK(rawFirst, 1)[0] ?? 0
+		const advancedTokens: number[] = []
+		const customMask = createSingleForbiddenMask(greedyToken, advancedTokens)
+		const [firstRun] = await collectGeneration(
+			backbone.generate([1, 2, 3], { limit: 3, sampler: reusableSampler, mask: customMask }),
+		)
+		const firstCount = advancedTokens.length
+		const [secondRun] = await collectGeneration(
+			backbone.generate([1, 2, 3], { limit: 3, sampler: reusableSampler, mask: customMask }),
+		)
+		expect(firstRun[0]).not.toBe(greedyToken)
+		expect(secondRun[0]).not.toBe(greedyToken)
+		expect(firstCount).toBeGreaterThan(0)
+		expect(advancedTokens.length).toBe(firstCount * 2)
+		expect(calls.every((entry) => entry.op !== 'advance')).toBe(true)
+
+		const drafterBase = buildTinyDrafterFile()
+		const drafter = await createDrafter(new MemorySource(drafterBase), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(() => drafter.destroy())
+		const unsupported = await collectGeneration(
+			backbone.generate([1, 2, 3], { limit: 2, drafter, mask: customMask }),
+		).catch((caught: unknown) => caught)
+		expect(isInferError(unsupported) && unsupported.code).toBe('UNSUPPORTED')
 	})
 })

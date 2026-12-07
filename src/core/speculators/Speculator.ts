@@ -1,4 +1,5 @@
-import type { EmitterInterface } from '@orkestrel/emitter'
+import type { OptionFieldsFor } from '@orkestrel/contract'
+import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	BackboneInterface,
 	DrafterResult,
@@ -11,7 +12,19 @@ import type {
 	SpeculatorOptions,
 	VerifierInterface,
 } from '../types.js'
-import { isFiniteNumber, isFunction } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isFiniteNumber,
+	isFunction,
+	isNumber,
+	isObject,
+	isRecord,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import { DRAFT_COUNT, ROUND_ROWS } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -67,31 +80,71 @@ export class Speculator implements SpeculatorInterface {
 	 * the listeners, and the handler of their errors
 	 */
 	constructor(options: SpeculatorOptions) {
-		if (options.count !== undefined) checkCount(options.count, 'A speculator', 'count')
-		if (options.margin !== undefined && (!isFiniteNumber(options.margin) || options.margin < 0)) {
-			throw new InferError(
-				`A speculator needs a finite margin of 0 or more; it received ${String(options.margin)}.`,
-				{ code: 'ARGUMENT', context: { margin: String(options.margin) } },
-			)
-		}
-		if (!isFunction(options.verifier.couple)) {
-			throw new InferError('A speculator needs a verifier with a couple function.', {
-				code: 'ARGUMENT',
-			})
-		}
-		const draft = options.drafter.draft
+		const resolved = resolveOptions(
+			options,
+			{
+				drafter: requiredOption(
+					(value): value is BackboneInterface =>
+						isObject(value) && 'architecture' in value && 'digest' in value,
+				),
+				verifier: requiredOption(
+					(value): value is VerifierInterface => isObject(value) && 'couple' in value,
+				),
+				count: defaultOption(isNumber, DRAFT_COUNT),
+				margin: optionalOption(isNumber),
+				on: optionalOption((value): value is EmitterHooks<SpeculatorEventMap> => isRecord(value)),
+				error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
+			} satisfies OptionFieldsFor<SpeculatorOptions>,
+			{
+				door: 'Speculator',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'Speculator')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkCount(candidate.count, 'A speculator', 'count')
+					if (
+						candidate.margin !== undefined &&
+						(!isFiniteNumber(candidate.margin) || candidate.margin < 0)
+					) {
+						throw new InferError(
+							`A speculator needs a finite margin of 0 or more; it received ${String(candidate.margin)}.`,
+							{ code: 'ARGUMENT', context: { margin: String(candidate.margin) } },
+						)
+					}
+					if (!isFunction(candidate.verifier.couple)) {
+						throw new InferError('A speculator needs a verifier with a couple function.', {
+							code: 'ARGUMENT',
+						})
+					}
+					if (candidate.drafter.draft === undefined) {
+						throw new InferError(
+							'A speculator drafts on a backbone whose forward implements draft, such as the default KernelForward; this drafter leaves draft out.',
+							{ code: 'UNSUPPORTED' },
+						)
+					}
+				},
+			},
+		)
+		const draft = resolved.drafter.draft
 		if (draft === undefined) {
 			throw new InferError(
 				'A speculator drafts on a backbone whose forward implements draft, such as the default KernelForward; this drafter leaves draft out.',
 				{ code: 'UNSUPPORTED' },
 			)
 		}
-		this.#drafter = options.drafter
+		this.#drafter = resolved.drafter
 		this.#draft = draft
-		this.#verifier = options.verifier
-		this.#count = options.count ?? DRAFT_COUNT
-		this.#margin = options.margin
-		this.#emitter = new Emitter<SpeculatorEventMap>(options)
+		this.#verifier = resolved.verifier
+		this.#count = resolved.count
+		this.#margin = resolved.margin
+		this.#emitter = new Emitter<SpeculatorEventMap>(
+			pickDefined({ on: resolved.on, error: resolved.error }),
+		)
 	}
 
 	get emitter(): EmitterInterface<SpeculatorEventMap> {
@@ -143,8 +196,8 @@ export class Speculator implements SpeculatorInterface {
 				{ code: 'UNSUPPORTED' },
 			)
 		}
-		if (sampler?.mask !== undefined) {
-			throw new InferError('A speculation does not run with a schema mask.', {
+		if (options.mask !== undefined) {
+			throw new InferError('A speculation does not run with a mask.', {
 				code: 'UNSUPPORTED',
 			})
 		}

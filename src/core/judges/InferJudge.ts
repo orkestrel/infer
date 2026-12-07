@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	JudgeInterface,
 	JudgeQuestion,
@@ -13,6 +14,17 @@ import type {
 	InferJudgeOptions,
 	ScoreResult,
 } from '../types.js'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	isObject,
+	isString,
+	lazyOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import {
 	buildJudgeResult,
 	collectQuestionKeys,
@@ -77,10 +89,36 @@ export class InferJudge implements JudgeInterface {
 	 * @param options - The judge's id, name, backbone, heads, and readout switch
 	 */
 	constructor(options: InferJudgeOptions) {
-		const backbone = options.backbone
-		const heads = (options.heads ?? []).map(
-			(head): readonly [HeadInterface, HeadRecord, Digest] => [head, head.record, head.digest],
+		const resolved = resolveOptions(
+			options,
+			{
+				id: lazyOption(isString, () => crypto.randomUUID()),
+				name: defaultOption(isString, INFER_JUDGE_NAME),
+				backbone: requiredOption(
+					(value): value is BackboneInterface =>
+						isObject(value) && 'architecture' in value && 'digest' in value && 'tokenizer' in value,
+				),
+				heads: defaultOption((value): value is readonly HeadInterface[] => isArray(value), []),
+				readout: defaultOption(isBoolean, false),
+			} satisfies OptionFieldsFor<InferJudgeOptions>,
+			{
+				door: 'InferJudge',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'InferJudge')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
 		)
+		const { backbone } = resolved
+		const heads = resolved.heads.map((head): readonly [HeadInterface, HeadRecord, Digest] => [
+			head,
+			head.record,
+			head.digest,
+		])
 		const unbound = heads.find(
 			([, record]) =>
 				record.base !== backbone.digest || record.depth > backbone.architecture.layers,
@@ -99,15 +137,15 @@ export class InferJudge implements JudgeInterface {
 				code: 'BINDING',
 			})
 		}
-		this.#id = options.id ?? crypto.randomUUID()
-		this.#name = options.name ?? INFER_JUDGE_NAME
+		this.#id = resolved.id
+		this.#name = resolved.name
 		this.#model = `${INFER_MODEL_PREFIX}${[
 			backbone.digest,
 			...heads.map(([, , digest]) => digest).toSorted(),
 		].join('+')}`
 		this.#backbone = backbone
 		this.#heads = bindings
-		this.#readout = options.readout ?? false
+		this.#readout = resolved.readout
 	}
 
 	get id(): string {

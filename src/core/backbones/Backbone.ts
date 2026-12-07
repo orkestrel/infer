@@ -1,4 +1,4 @@
-import type { EmitterInterface } from '@orkestrel/emitter'
+import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	AdapterInterface,
 	AdaptOptions,
@@ -27,6 +27,8 @@ import type {
 	GenerationOptions,
 	GenerationReason,
 	GenerationResult,
+	MaskInterface,
+	MaskState,
 	PrefillResult,
 	PrefixInput,
 	RoundLayout,
@@ -44,8 +46,25 @@ import type {
 	TokenConfidence,
 	TokenDistribution,
 	TokenizerInterface,
+	WeightLayout,
 } from '../types.js'
-import { isFiniteNumber, literalOf } from '@orkestrel/contract'
+import type { OptionFieldsFor } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isBoolean,
+	isFiniteNumber,
+	isFunction,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	literalOf,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import {
 	ADVANCE_COUNT,
@@ -89,6 +108,7 @@ import {
 	sumDrafterResults,
 	writeCacheRow,
 } from '../helpers.js'
+import { isExpertPager } from '../validators.js'
 import { KernelForward } from '../forwards/KernelForward.js'
 import { Sampler } from '../samplers/Sampler.js'
 import { isCacheFormat, isSelectForward } from '../validators.js'
@@ -223,9 +243,83 @@ export class Backbone implements BackboneInterface {
 	 * slots: 1.
 	 */
 	constructor(options: BackboneOptions) {
-		checkBackboneOptions(options)
-		const { context, weights, executor, digest, tokenizer, adapter, patch, pager } = options
-		const slots = options.slots ?? 1
+		const resolved = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				digest: requiredOption(isString),
+				tokenizer: requiredOption(
+					(value): value is TokenizerInterface =>
+						isObject(value) && 'ends' in value && 'bytes' in value,
+				),
+				tied: requiredOption(isBoolean),
+				forward: optionalOption(
+					(value): value is ForwardInterface =>
+						isObject(value) && 'predict' in value && 'embed' in value,
+				),
+				on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
+				error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
+				slots: defaultOption(isNumber, 1),
+				adapter: optionalOption(
+					(value): value is AdapterInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'scale' in value &&
+						'pairs' in value,
+				),
+				patch: optionalOption(
+					(value): value is SectionInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'entries' in value &&
+						'entry' in value,
+				),
+				pager: optionalOption(isExpertPager),
+			} satisfies OptionFieldsFor<BackboneOptions>,
+			{
+				door: 'Backbone',
+				refuse: (fault) => {
+					if (fault.reason !== 'record' && fault.reason !== 'unknown' && fault.reason !== 'read') {
+						checkBackboneOptions(options)
+					}
+					const cause = optionFaultToError(fault, 'Backbone')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkBackboneOptions(candidate)
+				},
+			},
+		)
+		const { context, weights, executor, digest, tokenizer, slots, adapter, patch, pager } = resolved
 		checkCount(slots, 'A backbone', 'slots')
 		const bytes = context.memory.buffer.byteLength
 		if (bytes < weights.length) {
@@ -247,14 +341,12 @@ export class Backbone implements BackboneInterface {
 			checkSectionBinding(patch, context.architecture, digest)
 		}
 		const forward =
-			options.forward ??
+			resolved.forward ??
 			new KernelForward({
 				context,
 				weights,
 				executor,
-				...(adapter === undefined ? {} : { adapter }),
-				...(patch === undefined ? {} : { patch }),
-				...(pager === undefined ? {} : { pager }),
+				...pickDefined({ adapter, patch, pager }),
 			})
 		if (slots > 1 && (forward.save === undefined || forward.load === undefined)) {
 			throw new InferError(
@@ -284,7 +376,9 @@ export class Backbone implements BackboneInterface {
 		this.#round = computeContextRound(context, weights.length)
 		this.#adapter = adapter
 		this.#patch = patch
-		this.#emitter = new Emitter<BackboneEventMap>(options)
+		this.#emitter = new Emitter<BackboneEventMap>(
+			pickDefined({ on: resolved.on, error: resolved.error }),
+		)
 	}
 
 	get architecture(): Architecture {
@@ -541,9 +635,13 @@ export class Backbone implements BackboneInterface {
 	): AsyncGenerator<number, GenerationResult> {
 		this.#check(signal, 'The generation')
 		const { architecture, limit } = this.#context
-		const { sampler, drafter, slot, shift } = options
+		const { sampler, mask, drafter, slot, shift } = options
 		const sequence = Array.from(prompt)
 		checkGeneration(sequence, options, architecture, limit)
+		if (drafter !== undefined && mask !== undefined) {
+			throw new InferError('A masked generation runs without a drafter.', { code: 'UNSUPPORTED' })
+		}
+		const maskState: { current: MaskState | undefined } = { current: mask?.clear() }
 		// Holds the generation's start, its last token's time, and its token count; a local, since
 		// concurrent generations interleave.
 		const clock =
@@ -610,15 +708,19 @@ export class Backbone implements BackboneInterface {
 				sequence.splice(keep, discard)
 			}
 			const entries = this.#admit(sequence, signal)
-			const pickLimit = !isSelectForward(this.#forward)
-				? undefined
-				: sampler === undefined
-					? 1
-					: sampler instanceof Sampler
-						? sampler.limit
-						: undefined
+			const masked =
+				mask !== undefined && maskState.current !== undefined && !maskState.current.free
+			const pickLimit =
+				!isSelectForward(this.#forward) || masked
+					? undefined
+					: sampler === undefined
+						? 1
+						: sampler instanceof Sampler
+							? sampler.limit
+							: undefined
 			const advanceCount =
 				pickLimit === 1 &&
+				mask === undefined &&
 				isSelectForward(this.#forward) &&
 				this.#forward.advance !== undefined &&
 				!sequence.some((entry) => typeof entry !== 'number') &&
@@ -660,11 +762,16 @@ export class Backbone implements BackboneInterface {
 			const token =
 				pickLimit !== undefined
 					? await this.#pick(Array.from(this.#forwards), entries, pickLimit, sampler, signal, slot)
-					: this.#draw(
+					: this.#drawMasked(
 							await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot)),
 							history,
 							sampler,
+							masked ? mask : undefined,
+							masked ? maskState.current : undefined,
 						)
+			if (mask !== undefined && maskState.current !== undefined) {
+				maskState.current = mask.advance(maskState.current, token)
+			}
 			if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
 			sequence.push(token)
 			history.push(token)
@@ -732,7 +839,6 @@ export class Backbone implements BackboneInterface {
 		const modified =
 			input.sampler !== undefined &&
 			(input.sampler.bias !== undefined ||
-				input.sampler.mask !== undefined ||
 				(input.sampler.presence ?? 0) !== 0 ||
 				(input.sampler.frequency ?? 0) !== 0 ||
 				(input.sampler.repeat ?? 1) !== 1)
@@ -940,6 +1046,20 @@ export class Backbone implements BackboneInterface {
 			`The backbone's forward leaves out ${missing.join(' and ')}: verify needs the forward's verify, and a generation with a drafter needs its verify and prefill; generate without a drafter, or load the backbone on a forward that implements both, such as the default KernelForward.`,
 			{ code: 'UNSUPPORTED' },
 		)
+	}
+
+	// Draws one token from raw logits after applying any active mask to a copied score array.
+	#drawMasked(
+		raw: Float32Array,
+		history: readonly number[],
+		sampler: SamplerInterface | undefined,
+		mask: MaskInterface | undefined,
+		state: MaskState | undefined,
+	): number {
+		if (mask === undefined || state === undefined) return this.#draw(raw, history, sampler)
+		const scores = new Float32Array(raw)
+		mask.mask(state, scores)
+		return this.#draw(scores, history, sampler)
 	}
 
 	// Draws one token from next-token logits with the sampler, handed a copy of the history, since a
@@ -1450,7 +1570,6 @@ export class Backbone implements BackboneInterface {
 		const { sampler } = round
 		const modified =
 			sampler.bias !== undefined ||
-			sampler.mask !== undefined ||
 			(sampler.presence ?? 0) !== 0 ||
 			(sampler.frequency ?? 0) !== 0 ||
 			(sampler.repeat ?? 1) !== 1

@@ -138,7 +138,7 @@ describe('GraphicsForward', () => {
 		Object.assign(device, { createBuffer: () => buffer, createBindGroupLayout: () => ({}) })
 		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
 			device,
-			{ context, weights: options.weights },
+			{ context, weights: options.weights, owned: true },
 		])
 		expect(reads.count).toBe(1)
 		expect(writes.count).toBe(1)

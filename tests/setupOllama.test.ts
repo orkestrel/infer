@@ -7,7 +7,12 @@ import {
 	MemorySource,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildTinyBase, buildTinyChatBase, createBackboneOptions } from './setup.js'
+import {
+	buildTinyBase,
+	buildTinyChatBase,
+	createBackboneOptions,
+	pickKernelForwardOptions,
+} from './setup.js'
 import { createStudyGenerationFixture } from './setupStudy.js'
 import {
 	buildOllamaRequest,
@@ -244,7 +249,7 @@ describe('selectAgreementPart', () => {
 describe('batch and prefix benchmark round helpers', () => {
 	it('runs isolated batch, scheduled batch, prefixes, and separate embed rounds on an in-memory backbone', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 32)
-		const forward = createKernelForward(options)
+		const forward = createKernelForward(pickKernelForwardOptions(options))
 		const scheduler = createBatchScheduler({
 			forward,
 			tokenizer: options.tokenizer,

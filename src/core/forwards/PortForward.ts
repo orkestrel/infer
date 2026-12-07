@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdaptCommand,
 	AdvanceCommand,
@@ -34,7 +35,22 @@ import type {
 	SequenceEntry,
 	ShiftCommand,
 } from '../types.js'
-import { isArray, isFiniteNumber, isRecord, isUndefined } from '@orkestrel/contract'
+import {
+	instanceOf,
+	isArray,
+	isFiniteNumber,
+	isFunction,
+	isNumber,
+	isObject,
+	isRecord,
+	isSharedArrayBuffer,
+	isString,
+	isUndefined,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { FORWARD_IMAGE_LIMIT } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
@@ -133,13 +149,52 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	 * `THREAD_TIMEOUT`)
 	 */
 	constructor(options: PortForwardOptions) {
-		const { port, context, stop, signal } = options
+		const resolved = resolveOptions(
+			options,
+			{
+				port: requiredOption(
+					(value): value is ForwardPort =>
+						isObject(value) && 'postMessage' in value && 'addEventListener' in value,
+				),
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				adapter: optionalOption(isString),
+				patch: optionalOption(isString),
+				stop: optionalOption(isSharedArrayBuffer),
+				signal: optionalOption(instanceOf(AbortSignal)),
+				terminate: optionalOption((value): value is NonNullable<PortForwardOptions['terminate']> =>
+					isFunction(value),
+				),
+				timeout: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<PortForwardOptions>,
+			{
+				door: 'PortForward',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'PortForward')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				compute: (candidate) => ({
+					timeout: resolveThreadTimeout(candidate.timeout),
+				}),
+			},
+		)
+		const { port, context, stop, signal } = resolved
 		this.#port = port
 		this.#context = context
 		this.#stop = stop === undefined ? undefined : new Int32Array(stop)
-		this.#terminate = options.terminate
-		this.#timeout = resolveThreadTimeout(options.timeout)
-		this.#adapter = options.adapter
+		this.#terminate = resolved.terminate
+		this.#timeout = resolved.timeout
+		this.#adapter = resolved.adapter
 		this.#listener = this.#receive.bind(this)
 		port.addEventListener('message', this.#listener)
 		port.start?.()

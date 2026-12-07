@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	WGSLBatchInterface,
 	WGSLFieldMap,
@@ -47,7 +48,19 @@ import type {
 	WeightFormat,
 	WeightLayout,
 } from '../types.js'
-import { attempt } from '@orkestrel/contract'
+import {
+	attempt,
+	defaultOption,
+	isArray,
+	isBoolean,
+	isObject,
+	isRecord,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createWGSLSession, isWGSLError, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	ADAPTER_TARGETS,
@@ -225,40 +238,78 @@ export class GraphicsBackward implements BackwardInterface {
 	/**
 	 * Creates a WebGPU backward engine over a started device, executor context, and base weights.
 	 *
-	 * @param device - The WebGPU device the engine runs on; destroyed on `destroy` unless also passed as `options.device`
-	 * @param options - Context, base weight layout, optional base digest, optional borrowed device, and shader features
+	 * @param device - The WebGPU device the engine runs on
+	 * @param options - Context, base weight layout, optional base digest, ownership, and shader features
 	 */
 	constructor(device: GPUDevice, options: GraphicsBackwardOptions) {
-		if (options.device !== undefined && options.device !== device) {
-			throw new InferError(
-				'A graphics backward engine received a different options.device than its positional device.',
-				{ code: 'ARGUMENT', context: { field: 'device' } },
-			)
-		}
-		if (options.context.architecture.head > BACKWARD_LIMITS.headLimit) {
-			throw new InferError(
-				`A graphics backward engine supports attention head widths up to ${BACKWARD_LIMITS.headLimit}; received ${options.context.architecture.head}.`,
-				{
-					code: 'UNSUPPORTED',
-					context: { head: options.context.architecture.head, limit: BACKWARD_LIMITS.headLimit },
+		const resolved = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+				base: optionalOption(isString),
+				features: optionalOption(isRecord),
+				languages: optionalOption(
+					(value): value is NonNullable<GraphicsBackwardOptions['languages']> =>
+						isArray(value) || isObject(value),
+				),
+				owned: defaultOption(isBoolean, false),
+			} satisfies OptionFieldsFor<GraphicsBackwardOptions>,
+			{
+				door: 'GraphicsBackward',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'GraphicsBackward')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
 				},
-			)
-		}
+				check: (candidate) => {
+					if (candidate.context.architecture.head > BACKWARD_LIMITS.headLimit) {
+						throw new InferError(
+							`A graphics backward engine supports attention head widths up to ${BACKWARD_LIMITS.headLimit}; received ${candidate.context.architecture.head}.`,
+							{
+								code: 'UNSUPPORTED',
+								context: {
+									head: candidate.context.architecture.head,
+									limit: BACKWARD_LIMITS.headLimit,
+								},
+							},
+						)
+					}
+				},
+			},
+		)
 		this.#device = device
-		this.#ownsDevice = options.device === undefined
-		this.#context = options.context
-		this.#weights = options.weights
-		this.#base = options.base
+		this.#ownsDevice = resolved.owned
+		this.#context = resolved.context
+		this.#weights = resolved.weights
+		this.#base = resolved.base
 		this.#limits = readDeviceLimits(device.limits)
-		this.#features = readShaderFeatures(device, options.context.strict, options.features)
-		this.#view = new Float32Array(options.context.memory.buffer)
+		this.#features = readShaderFeatures(device, resolved.context.strict, resolved.features)
+		this.#view = new Float32Array(resolved.context.memory.buffer)
 
-		const { architecture, limit, memory } = options.context
+		const { architecture, limit, memory } = resolved.context
 		const memLayout = computeMemoryLayout(architecture, limit)
 		this.#baseByteOffset = memLayout.weights
 		const planInput = {
 			architecture,
-			weights: options.weights,
+			weights: resolved.weights,
 			limit,
 			limits: this.#limits,
 			count: 1,

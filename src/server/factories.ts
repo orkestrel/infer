@@ -1,8 +1,14 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
+	AdapterInterface,
 	BackwardInterface,
+	ByteSourceInterface,
+	ExecutorContext,
 	ForwardSetup,
+	SectionInterface,
 	ThreadHostInterface,
 	ThreadHostOptions,
+	WeightLayout,
 } from '@src/core'
 import type { MessagePort } from 'node:worker_threads'
 import type {
@@ -12,7 +18,23 @@ import type {
 	ThreadBackwardInput,
 	ThreadForwardInput,
 } from './types.js'
-import { isArrayBuffer, isFiniteNumber, isRecord, isString, literalOf } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isArrayBuffer,
+	isFiniteNumber,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	literalOf,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptionFields,
+	resolveOptions,
+} from '@orkestrel/contract'
+import { isTimeoutSignal } from '@orkestrel/timeout'
 import {
 	adapterToOptions,
 	buildSourceError,
@@ -25,6 +47,7 @@ import {
 	createThreadDeadline,
 	INFER_ERROR_CODES,
 	InferError,
+	isExpertPager,
 	PIECE_LIMIT,
 	PortForward,
 	quoteFaultText,
@@ -64,7 +87,23 @@ export async function createFileSource(
 	path: string | URL,
 	input?: FileSourceInput,
 ): Promise<FileSource> {
-	const signal = input?.signal
+	const { signal } = resolveOptionFields(
+		input,
+		{
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<FileSourceInput>,
+		{
+			door: 'createFileSource',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createFileSource')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
 	checkSignal(signal, 'The read')
 	const stats = await stat(path).catch((error: unknown) => {
 		throw buildSourceError(
@@ -120,8 +159,33 @@ export function createNodeThreadHost(options?: ThreadHostOptions): ThreadHostInt
 export function createRangeHandler(
 	options: RangeHandlerOptions,
 ): (request: Request) => Promise<Response> {
-	const { source, headers, piece = PIECE_LIMIT } = options
-	checkSourcePiece(piece, 'A range handler')
+	const { source, headers, piece } = resolveOptions(
+		options,
+		{
+			source: requiredOption(
+				(value): value is ByteSourceInterface =>
+					isObject(value) && 'size' in value && 'read' in value,
+			),
+			headers: optionalOption((value): value is Readonly<Record<string, string>> =>
+				isRecord(value),
+			),
+			piece: defaultOption(isNumber, PIECE_LIMIT),
+		} satisfies OptionFieldsFor<RangeHandlerOptions>,
+		{
+			door: 'createRangeHandler',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createRangeHandler')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkSourcePiece(candidate.piece, 'A range handler')
+			},
+		},
+	)
 	const settled: RangeHandlerOptions = { source, headers: { ...headers }, piece }
 	return (request) => serveRange(request, settled)
 }
@@ -173,7 +237,64 @@ export async function createThreadForward(
 	input: ThreadForwardInput,
 	signal?: AbortSignal,
 ): Promise<PortForward> {
-	const { context, weights, adapter, patch, host = {} } = input
+	const resolved = resolveOptions(
+		input,
+		{
+			context: requiredOption(
+				(value): value is ExecutorContext =>
+					isObject(value) &&
+					'memory' in value &&
+					'strict' in value &&
+					'architecture' in value &&
+					'limit' in value,
+			),
+			weights: requiredOption(
+				(value): value is WeightLayout =>
+					isObject(value) &&
+					'embedding' in value &&
+					'blocks' in value &&
+					'norm' in value &&
+					'length' in value,
+			),
+			adapter: optionalOption(
+				(value): value is AdapterInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'scale' in value &&
+					'pairs' in value,
+			),
+			patch: optionalOption(
+				(value): value is SectionInterface =>
+					isObject(value) &&
+					'digest' in value &&
+					'family' in value &&
+					'entries' in value &&
+					'entry' in value,
+			),
+			pager: optionalOption(isExpertPager),
+			host: defaultOption((value): value is ThreadHostOptions => isRecord(value), {}),
+			address: optionalOption(
+				(value): value is string | URL => isString(value) || value instanceof URL,
+			),
+			timeout: optionalOption(isNumber),
+		} satisfies OptionFieldsFor<ThreadForwardInput>,
+		{
+			door: 'createThreadForward',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createThreadForward')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			compute: (candidate) => ({
+				timeout: resolveThreadTimeout(candidate.timeout),
+			}),
+		},
+	)
+	const { context, weights, adapter, patch, host, timeout } = resolved
 	if (adapter !== undefined) {
 		if (!isFiniteNumber(adapter.scale)) {
 			throw new InferError(
@@ -186,22 +307,21 @@ export async function createThreadForward(
 	if (patch !== undefined) {
 		checkSectionBinding(patch, context.architecture)
 	}
-	const timeout = resolveThreadTimeout(input.timeout)
 	const deadline = createThreadDeadline(timeout, signal)
 	const shared = context.memory.buffer instanceof SharedArrayBuffer
 	const { memory, ...restContext } = context
 	const offset = computeMemoryLayout(context.architecture, context.limit).weights
 	const bytes = shared ? undefined : new Uint8Array(memory.buffer.slice(offset, weights.length))
 	const stop = shared ? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT) : undefined
-	const address = String(input.address ?? import.meta.url)
+	const address = String(resolved.address ?? import.meta.url)
 	const core =
-		input.address === undefined
+		resolved.address === undefined
 			? new URL(address.endsWith('.cjs') ? '../core/index.cjs' : '../core/index.js', address).href
 			: undefined
 	const channel = new MessageChannel()
 	const worker = new Worker(FORWARD_BOOTSTRAP, {
 		eval: true,
-		workerData: { address, ...(core === undefined ? {} : { core }), port: channel.port2 },
+		workerData: { address, ...pickDefined({ core }), port: channel.port2 },
 		transferList: [channel.port2],
 	})
 	const setup: ForwardSetup = {
@@ -209,10 +329,13 @@ export async function createThreadForward(
 		weights,
 		runtime: 'kernel',
 		host,
-		...(bytes === undefined ? {} : { bytes, offset }),
-		...(stop === undefined ? {} : { stop }),
-		...(adapter === undefined ? {} : { adapter: adapterToOptions(adapter) }),
-		...(patch === undefined ? {} : { patch: sectionToOptions(patch) }),
+		...pickDefined({
+			bytes,
+			offset: bytes === undefined ? undefined : offset,
+			stop,
+			adapter: adapter === undefined ? undefined : adapterToOptions(adapter),
+			patch: patch === undefined ? undefined : sectionToOptions(patch),
+		}),
 	}
 	channel.port1.postMessage(setup, bytes === undefined ? [] : [bytes.buffer])
 	await raceThreadStart(
@@ -292,9 +415,11 @@ export async function createThreadForward(
 			channel.port1.close()
 			await worker.terminate()
 		},
-		...(stop === undefined ? {} : { stop }),
-		...(adapter === undefined ? {} : { adapter: adapter.digest }),
-		...(patch === undefined ? {} : { patch: patch.digest }),
+		...pickDefined({
+			stop,
+			adapter: adapter?.digest,
+			patch: patch?.digest,
+		}),
 	})
 }
 
@@ -317,14 +442,55 @@ export async function createThreadBackward(
 	input: ThreadBackwardInput,
 	signal?: AbortSignal,
 ): Promise<BackwardInterface> {
-	const { context, weights, base, host = {}, address = import.meta.url } = input
+	const resolved = resolveOptions(
+		input,
+		{
+			context: requiredOption(
+				(value): value is ExecutorContext =>
+					isObject(value) &&
+					'memory' in value &&
+					'strict' in value &&
+					'architecture' in value &&
+					'limit' in value,
+			),
+			weights: requiredOption(
+				(value): value is WeightLayout =>
+					isObject(value) &&
+					'embedding' in value &&
+					'blocks' in value &&
+					'norm' in value &&
+					'length' in value,
+			),
+			base: optionalOption(isString),
+			host: defaultOption((value): value is ThreadHostOptions => isRecord(value), {}),
+			address: optionalOption(
+				(value): value is string | URL => isString(value) || value instanceof URL,
+			),
+			timeout: optionalOption(isNumber),
+		} satisfies OptionFieldsFor<ThreadBackwardInput>,
+		{
+			door: 'createThreadBackward',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createThreadBackward')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			compute: (candidate) => ({
+				timeout: resolveThreadTimeout(candidate.timeout),
+			}),
+		},
+	)
+	const { context, weights, base, host, timeout } = resolved
+	const address = resolved.address ?? import.meta.url
 	if (!(context.memory.buffer instanceof SharedArrayBuffer)) {
 		throw new InferError(
 			'A thread backward runs over a shared memory, and the context memory is not shared.',
 			{ code: 'ARGUMENT' },
 		)
 	}
-	const timeout = resolveThreadTimeout(input.timeout)
 	const deadline = createThreadDeadline(timeout, signal)
 	const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
 	const worker = new Worker(BACKWARD_BOOTSTRAP, {
@@ -334,9 +500,9 @@ export async function createThreadBackward(
 	const setup: BackwardSetup = {
 		context,
 		weights,
-		...(base === undefined ? {} : { base }),
 		host,
 		stop,
+		...pickDefined({ base }),
 	}
 	worker.postMessage(setup)
 	await raceThreadStart(

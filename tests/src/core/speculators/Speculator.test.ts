@@ -209,7 +209,7 @@ describe('Speculator', () => {
 		expect(plain).not.toStrictEqual(biased)
 	})
 
-	it('refuses a sampler that carries a schema mask, and a sampler that exposes no options, with UNSUPPORTED', async () => {
+	it('refuses a masked generation, and a sampler that exposes no options, with UNSUPPORTED', async () => {
 		const drafter = new Backbone(await createBackboneOptions(BASE, 16))
 		const verifier = new Backbone(await createBackboneOptions(BASE, 16))
 		onTestFinished(() => drafter.destroy())
@@ -222,7 +222,7 @@ describe('Speculator', () => {
 			vocabulary: TINY_ARCHITECTURE.vocabulary,
 		})
 		const masked = await collectGeneration(
-			speculator.generate(PROMPT, { limit: 2, sampler: new Sampler({ seed: 1, mask }) }),
+			speculator.generate(PROMPT, { limit: 2, sampler: new Sampler({ seed: 1 }), mask }),
 		).catch((caught: unknown) => caught)
 		const opaque = await collectGeneration(
 			speculator.generate(PROMPT, { limit: 2, sampler: { seed: 1, sample: () => 0 } }),

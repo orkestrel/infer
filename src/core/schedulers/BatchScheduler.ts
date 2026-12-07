@@ -1,4 +1,5 @@
-import type { EmitterInterface } from '@orkestrel/emitter'
+import type { OptionFieldsFor } from '@orkestrel/contract'
+import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type {
 	AdapterInterface,
 	AdaptOptions,
@@ -17,6 +18,8 @@ import type {
 	GenerationOptions,
 	GenerationReason,
 	GenerationResult,
+	MaskInterface,
+	MaskState,
 	PrefixInput,
 	RotaryPosition,
 	SamplerInterface,
@@ -26,7 +29,20 @@ import type {
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
-import { isFiniteNumber, isString } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isFiniteNumber,
+	isFunction,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { Emitter } from '@orkestrel/emitter'
 import {
 	BACKBONE_LIMIT,
@@ -141,6 +157,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		readonly promptRows: number
 		readonly positions: readonly RotaryPosition[]
 		readonly sampler?: SamplerInterface
+		readonly mask?: MaskInterface
 		readonly maxTokens: number
 		readonly signal?: AbortSignal
 		readonly cleanup: () => void
@@ -169,6 +186,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly sequence: SequenceEntry[]
 			readonly history: number[]
 			readonly sampler?: SamplerInterface
+			readonly mask?: MaskInterface
+			maskState?: MaskState
 			readonly maxTokens: number
 			readonly signal?: AbortSignal
 			readonly cleanup: () => void
@@ -218,44 +237,103 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	 * bounds, prefix snapshot budget, initial adapter, and emitter hooks
 	 */
 	constructor(options: BatchSchedulerOptions) {
-		const { forward, tokenizer, architecture, digest, adapter } = options
-		if (!isString(digest) || !SHA256_PATTERN.test(digest)) {
-			throw new InferError(
-				`A batch scheduler needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(digest))}.`,
-				{ code: 'ARGUMENT', context: { digest } },
-			)
-		}
-		const limit = options.limit ?? BACKBONE_LIMIT
-		const slots = options.slots ?? BATCH_SLOTS
-		const block = options.block ?? BATCH_BLOCK
-		const chunk = options.chunk ?? BATCH_CHUNK
-		const cache = options.cache ?? 'F32'
-		const prefixCap = options.prefixes ?? BATCH_PREFIXES
-		checkCount(limit, 'A batch scheduler', 'limit')
-		checkCount(slots, 'A batch scheduler', 'slots')
-		checkCount(block, 'A batch scheduler', 'block')
-		checkCount(chunk, 'A batch scheduler', 'chunk')
-		if (!isCacheFormat(cache)) {
-			throw new InferError(
-				`A batch scheduler admits F32, F16, or Q8_0 attention KV caches; it received ${quoteFaultText(String(cache))}.`,
-				{ code: 'ARGUMENT', context: { cache } },
-			)
-		}
-		if (!matchesCount(prefixCap, 0)) {
-			throw new InferError(
-				`A batch scheduler needs a non-negative integer prefix budget; it received ${String(prefixCap)}.`,
-				{ code: 'ARGUMENT', context: { prefixes: prefixCap } },
-			)
-		}
-		if (adapter !== undefined) {
-			if (!isFiniteNumber(adapter.scale)) {
-				throw new InferError(
-					`A batch scheduler adapter needs a finite scale; it received ${renderNumber(adapter.scale)}.`,
-					{ code: 'ARGUMENT', context: { scale: adapter.scale } },
-				)
-			}
-			checkAdapterBinding(adapter, architecture, digest)
-		}
+		const resolved = resolveOptions(
+			options,
+			{
+				forward: requiredOption(
+					(value): value is BatchForwardInterface =>
+						isObject(value) && 'batch' in value && 'predict' in value,
+				),
+				tokenizer: requiredOption(
+					(value): value is TokenizerInterface =>
+						isObject(value) && 'ends' in value && 'bytes' in value,
+				),
+				architecture: requiredOption(
+					(value): value is Architecture =>
+						isObject(value) && 'family' in value && 'dimension' in value && 'layers' in value,
+				),
+				digest: requiredOption(isString),
+				limit: defaultOption(isNumber, BACKBONE_LIMIT),
+				slots: defaultOption(isNumber, BATCH_SLOTS),
+				block: defaultOption(isNumber, BATCH_BLOCK),
+				chunk: defaultOption(isNumber, BATCH_CHUNK),
+				cache: defaultOption(isCacheFormat, 'F32'),
+				prefixes: defaultOption(isNumber, BATCH_PREFIXES),
+				adapter: optionalOption(
+					(value): value is AdapterInterface =>
+						isObject(value) &&
+						'digest' in value &&
+						'family' in value &&
+						'scale' in value &&
+						'pairs' in value,
+				),
+				on: optionalOption((value): value is EmitterHooks<BatchEventMap> => isRecord(value)),
+				error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
+			} satisfies OptionFieldsFor<BatchSchedulerOptions>,
+			{
+				door: 'BatchScheduler',
+				refuse: (fault) => {
+					if (fault.key === 'digest') {
+						return new InferError(
+							`A batch scheduler needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(fault.received))}.`,
+							{ code: 'ARGUMENT', context: { digest: fault.received } },
+						)
+					}
+					if (fault.key === 'cache') {
+						return new InferError(
+							`A batch scheduler admits F32, F16, or Q8_0 attention KV caches; it received ${quoteFaultText(String(fault.received))}.`,
+							{ code: 'ARGUMENT', context: { cache: fault.received } },
+						)
+					}
+					const cause = optionFaultToError(fault, 'BatchScheduler')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (!SHA256_PATTERN.test(candidate.digest)) {
+						throw new InferError(
+							`A batch scheduler needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(candidate.digest)}.`,
+							{ code: 'ARGUMENT', context: { digest: candidate.digest } },
+						)
+					}
+					checkCount(candidate.limit, 'A batch scheduler', 'limit')
+					checkCount(candidate.slots, 'A batch scheduler', 'slots')
+					checkCount(candidate.block, 'A batch scheduler', 'block')
+					checkCount(candidate.chunk, 'A batch scheduler', 'chunk')
+					if (!matchesCount(candidate.prefixes, 0)) {
+						throw new InferError(
+							`A batch scheduler needs a non-negative integer prefix budget; it received ${String(candidate.prefixes)}.`,
+							{ code: 'ARGUMENT', context: { prefixes: candidate.prefixes } },
+						)
+					}
+					if (candidate.adapter !== undefined) {
+						if (!isFiniteNumber(candidate.adapter.scale)) {
+							throw new InferError(
+								`A batch scheduler adapter needs a finite scale; it received ${renderNumber(candidate.adapter.scale)}.`,
+								{ code: 'ARGUMENT', context: { scale: candidate.adapter.scale } },
+							)
+						}
+						checkAdapterBinding(candidate.adapter, candidate.architecture, candidate.digest)
+					}
+				},
+			},
+		)
+		const {
+			forward,
+			tokenizer,
+			architecture,
+			digest,
+			limit,
+			slots,
+			block,
+			chunk,
+			cache,
+			prefixes,
+			adapter,
+		} = resolved
 		this.#forward = forward
 		this.#tokenizer = tokenizer
 		this.#architecture = architecture
@@ -265,7 +343,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		this.#block = block
 		this.#chunk = chunk
 		this.#cache = cache
-		this.#prefixCap = prefixCap
+		this.#prefixCap = prefixes
 		this.#adapter = adapter
 		const mixers = computeMixers(architecture)
 		const deltaCount = mixers.filter((mixer) => mixer === 'delta').length
@@ -295,7 +373,9 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			),
 		}))
 		this.#deltaZeroed = new Uint8Array(this.#hybrid ? slots : 0).fill(1)
-		this.#emitter = new Emitter<BatchEventMap>(options)
+		this.#emitter = new Emitter<BatchEventMap>(
+			pickDefined({ on: resolved.on, error: resolved.error }),
+		)
 	}
 
 	get architecture(): Architecture {
@@ -412,6 +492,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			promptRows,
 			positions,
 			...(options.sampler === undefined ? {} : { sampler: options.sampler }),
+			...(options.mask === undefined ? {} : { mask: options.mask }),
 			maxTokens: options.limit ?? Number.POSITIVE_INFINITY,
 			...(signal === undefined ? {} : { signal }),
 			cleanup,
@@ -962,8 +1043,12 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			// Both forwards may mutate `span.delta` (the CPU forward ignores `writeback`), so mark dirty first.
 			if (this.#hybrid) this.#deltaZeroed[item.active.slot] = 0
 			const writeback = !this.#hybrid || (this.#prefixCap > 0 && item.past < item.active.promptRows)
+			const masked =
+				item.active.mask !== undefined &&
+				item.active.maskState !== undefined &&
+				!item.active.maskState.free
 			const selection =
-				selectCapable && item.readout && item.active.mode === 'generate'
+				selectCapable && item.readout && item.active.mode === 'generate' && !masked
 					? item.active.sampler === undefined
 						? 1
 						: item.active.sampler instanceof Sampler
@@ -1040,7 +1125,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const drawn =
 				selection !== undefined
 					? this.#selectSafe(selection, item.active.sampler)
-					: this.#drawSafe(logits, item.active.history, item.active.sampler)
+					: this.#drawSafe(
+							logits,
+							item.active.history,
+							item.active.sampler,
+							item.active.mask,
+							item.active.maskState,
+						)
 			if (!drawn.ok) {
 				item.active.cleanup()
 				this.#rejectPending(item.active, drawn.error)
@@ -1048,6 +1139,16 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				continue
 			}
 			const token = drawn.token
+			if (item.active.mask !== undefined && item.active.maskState !== undefined) {
+				const advanced = this.#advanceMaskSafe(item.active.mask, item.active.maskState, token)
+				if (!advanced.ok) {
+					item.active.cleanup()
+					this.#rejectPending(item.active, advanced.error)
+					this.#releaseSlot(item.active.slot)
+					continue
+				}
+				item.active.maskState = advanced.state
+			}
 			if (this.#tokenizer.ends.includes(token)) {
 				item.active.cleanup()
 				this.#deliver(item.active, { done: true, result: { reason: 'end' } })
@@ -1100,39 +1201,52 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		if (this.#fenced || this.#destroyed) return
 		for (let slot = 0; slot < this.#slots && this.#waiting.length > 0; slot += 1) {
 			if (this.#active.has(slot)) continue
-			const next = this.#waiting.shift()
-			if (next === undefined) break
-			if (this.#aborted.has(next.id)) {
-				next.cleanup()
-				continue
+			while (this.#waiting.length > 0) {
+				const next = this.#waiting.shift()
+				if (next === undefined) break
+				if (this.#aborted.has(next.id)) {
+					next.cleanup()
+					continue
+				}
+				const cleared =
+					next.mask === undefined ? undefined : BatchScheduler.#clearMaskSafe(next.mask)
+				if (cleared !== undefined && !cleared.ok) {
+					next.cleanup()
+					this.#rejectPending(next, cleared.error)
+					continue
+				}
+				const matched = this.#matchPrefix(next.prompt, next.promptRows, slot)
+				const progress = new Int32Array(3)
+				progress[0] = matched.rows
+				progress[1] = 0
+				progress[2] = Math.floor(matched.rows / this.#block)
+				const history = next.prompt.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+				this.#active.set(slot, {
+					id: next.id,
+					slot,
+					mode: next.mode,
+					prompt: next.prompt,
+					promptRows: next.promptRows,
+					positions: next.positions,
+					sequence: Array.from(next.prompt),
+					history,
+					...(next.sampler === undefined ? {} : { sampler: next.sampler }),
+					...(next.mask === undefined || cleared === undefined
+						? {}
+						: { mask: next.mask, maskState: cleared.state }),
+					maxTokens: next.maxTokens,
+					...(next.signal === undefined ? {} : { signal: next.signal }),
+					cleanup: next.cleanup,
+					...(next.predict === undefined ? {} : { predict: next.predict }),
+					queue: next.queue,
+					waiters: next.waiters,
+					pages: matched.pages,
+					prefixHashes: matched.prefixHashes,
+					progress,
+					state: { phase: 'prefilling' },
+				})
+				break
 			}
-			const matched = this.#matchPrefix(next.prompt, next.promptRows, slot)
-			const progress = new Int32Array(3)
-			progress[0] = matched.rows
-			progress[1] = 0
-			progress[2] = Math.floor(matched.rows / this.#block)
-			const history = next.prompt.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
-			this.#active.set(slot, {
-				id: next.id,
-				slot,
-				mode: next.mode,
-				prompt: next.prompt,
-				promptRows: next.promptRows,
-				positions: next.positions,
-				sequence: Array.from(next.prompt),
-				history,
-				...(next.sampler === undefined ? {} : { sampler: next.sampler }),
-				maxTokens: next.maxTokens,
-				...(next.signal === undefined ? {} : { signal: next.signal }),
-				cleanup: next.cleanup,
-				...(next.predict === undefined ? {} : { predict: next.predict }),
-				queue: next.queue,
-				waiters: next.waiters,
-				pages: matched.pages,
-				prefixHashes: matched.prefixHashes,
-				progress,
-				state: { phase: 'prefilling' },
-			})
 		}
 	}
 
@@ -1648,20 +1762,23 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 	}
 
-	// Draws one token id safely from logits using the request's sampler or greedy argmax.
+	// Draws one token id safely from logits using optional mask, sampler, or greedy argmax.
 	#drawSafe(
 		logits: Float32Array,
 		history: readonly number[],
 		sampler: SamplerInterface | undefined,
+		mask: MaskInterface | undefined,
+		maskState: MaskState | undefined,
 	):
 		| { readonly ok: true; readonly token: number }
 		| { readonly ok: false; readonly error: unknown } {
 		try {
 			const { vocabulary } = this.#architecture
+			const scores = BatchScheduler.#applyMask(logits, mask, maskState)
 			const token =
 				sampler === undefined
-					? (computeTopK(logits, 1)[0] ?? 0)
-					: sampler.sample(logits, sampler instanceof Sampler ? history : Array.from(history))
+					? (computeTopK(scores, 1)[0] ?? 0)
+					: sampler.sample(scores, sampler instanceof Sampler ? history : Array.from(history))
 			if (matchesOutOfVocabulary(token, vocabulary)) {
 				throw new InferError(
 					`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
@@ -1669,6 +1786,46 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				)
 			}
 			return { ok: true, token }
+		} catch (error) {
+			return { ok: false, error }
+		}
+	}
+
+	// Returns logits unchanged unless an active non-free mask requires a mutable copy.
+	static #applyMask(
+		logits: Float32Array,
+		mask: MaskInterface | undefined,
+		maskState: MaskState | undefined,
+	): Float32Array {
+		if (mask === undefined || maskState === undefined || maskState.free) return logits
+		const scores = new Float32Array(logits)
+		mask.mask(maskState, scores)
+		return scores
+	}
+
+	// Initializes a sequence's token mask safely when admitting a waiting request.
+	static #clearMaskSafe(
+		mask: MaskInterface,
+	):
+		| { readonly ok: true; readonly state: MaskState }
+		| { readonly ok: false; readonly error: unknown } {
+		try {
+			return { ok: true, state: mask.clear() }
+		} catch (error) {
+			return { ok: false, error }
+		}
+	}
+
+	// Advances a sequence's token mask safely after a token is drawn.
+	#advanceMaskSafe(
+		mask: MaskInterface,
+		state: MaskState,
+		token: number,
+	):
+		| { readonly ok: true; readonly state: MaskState }
+		| { readonly ok: false; readonly error: unknown } {
+		try {
+			return { ok: true, state: mask.advance(state, token) }
 		} catch (error) {
 			return { ok: false, error }
 		}

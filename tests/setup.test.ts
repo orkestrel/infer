@@ -114,6 +114,7 @@ import {
 	createRecordingForward,
 	createRoundlessForward,
 	createRoundOptions,
+	pickKernelForwardOptions,
 	predictCold,
 	TINY_HYBRID_LIMIT,
 	readTinyTensor,
@@ -1232,7 +1233,7 @@ describe('setup judge fixtures', () => {
 		const base = buildTinyHybridBase()
 		const options = await createRoundOptions(base, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const inner = new KernelForward(options)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
 		const recording = createRecordingForward(inner)
 		await recording.forward.embed({ tokens: [72, 101], depth: 1, check: () => undefined })
 		const logits = await recording.forward.predict({
@@ -1268,7 +1269,7 @@ describe('setup judge fixtures', () => {
 	it('passes embed, predict, and destroy to its forward and leaves verify and restore out', async () => {
 		const options = await createRoundOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const roundless = createRoundlessForward(recording.forward)
 		expect(Object.keys(roundless).toSorted()).toStrictEqual(['destroy', 'embed', 'predict'])
 		expect([roundless.verify, roundless.restore]).toStrictEqual([undefined, undefined])
@@ -2673,7 +2674,7 @@ describe('setup context fixtures', () => {
 	it('records a shift with the rows it drops, and delegates it to the real forward', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		onTestFinished(() => options.executor.destroy())
-		const recording = createRecordingForward(new KernelForward(options))
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		await recording.forward.predict({
 			sequence: [72, 101, 108, 108, 111, 33],
 			past: 0,
@@ -2716,7 +2717,7 @@ describe('setup context fixtures', () => {
 	it('matches two copies of one cache bit for bit, and refuses one whose single value row lost one bit', async () => {
 		const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const forward = new KernelForward(options)
+		const forward = new KernelForward(pickKernelForwardOptions(options))
 		await forward.predict({ sequence: [72, 101, 108], past: 0, check: () => undefined })
 		const one = await forward.save({ rows: 3 })
 		const two = await forward.save({ rows: 3 })
@@ -2737,7 +2738,7 @@ describe('setup context fixtures', () => {
 			[sequence, sequence, [72, 101, 108, 108, 112]].map(async (tokens) => {
 				const options = await createRoundOptions(base, TINY_HYBRID_LIMIT)
 				onTestFinished(() => options.executor.destroy())
-				return readForwardRun(new KernelForward(options), tokens)
+				return readForwardRun(new KernelForward(pickKernelForwardOptions(options)), tokens)
 			}),
 		)
 		const one = requireValue(runs[0], 'the first reading')

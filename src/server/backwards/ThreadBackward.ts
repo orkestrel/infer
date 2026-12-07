@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterOptions,
 	BackwardInterface,
@@ -15,7 +16,18 @@ import type {
 	BackwardInputMap,
 	ThreadBackwardOptions,
 } from '../types.js'
-import { arrayOf, isFiniteNumber, isUndefined, unionOf } from '@orkestrel/contract'
+import {
+	arrayOf,
+	instanceOf,
+	isFiniteNumber,
+	isNumber,
+	isUndefined,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+	unionOf,
+} from '@orkestrel/contract'
 import {
 	checkDestroyed,
 	checkSignal,
@@ -64,9 +76,30 @@ export class ThreadBackward implements BackwardInterface {
 	 * @param options - The shared stop slot and destroy timeout bound
 	 */
 	constructor(worker: Worker, options: ThreadBackwardOptions) {
+		const resolved = resolveOptions(
+			options,
+			{
+				stop: requiredOption(instanceOf(SharedArrayBuffer)),
+				timeout: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<ThreadBackwardOptions>,
+			{
+				door: 'ThreadBackward',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'ThreadBackward')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				compute: (candidate) => ({
+					timeout: resolveThreadTimeout(candidate.timeout),
+				}),
+			},
+		)
 		this.#worker = worker
-		this.#stop = new Int32Array(options.stop)
-		this.#timeout = resolveThreadTimeout(options.timeout)
+		this.#stop = new Int32Array(resolved.stop)
+		this.#timeout = resolved.timeout
 		worker.on('message', (message: unknown) => this.#receive(message))
 		worker.on('error', (error: Error) =>
 			this.#fail(

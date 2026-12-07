@@ -21,6 +21,8 @@ import {
 	createDrafter,
 	createEncoder,
 	createGraphicsBackward,
+	createGraphicsDrafter,
+	createGraphicsEncoder,
 	createGraphicsForward,
 	createHead,
 	createKernelForward,
@@ -97,6 +99,7 @@ import {
 	TINY_ARCHITECTURE,
 	buildTinyProjector,
 	createEncoderOptions,
+	pickKernelForwardOptions,
 	TINY_PROJECTORS,
 } from '../../setup.js'
 
@@ -659,14 +662,14 @@ describe('createKernelForward', () => {
 		onTestFinished(() => options.executor.destroy())
 		const tokens = [72, 101, 108]
 		const reference = computeReferenceLogits(buildTinyWeights(), TINY_ARCHITECTURE, tokens)
-		const forward = createKernelForward(options)
+		const forward = createKernelForward(pickKernelForwardOptions(options))
 		const logits = await forward.predict({ sequence: tokens, past: 0, check: () => undefined })
 		expect(computeRelativeError(reference, logits)).toBeLessThan(1e-5)
 		await forward.destroy()
 		await expect(
 			forward.predict({ sequence: tokens, past: 0, check: () => undefined }),
 		).rejects.toMatchObject({ code: 'DESTROYED' })
-		const again = createKernelForward(options)
+		const again = createKernelForward(pickKernelForwardOptions(options))
 		const repeated = await again.predict({ sequence: tokens, past: 0, check: () => undefined })
 		expect(computeRelativeError(reference, repeated)).toBeLessThan(1e-5)
 	})
@@ -1172,5 +1175,65 @@ describe('graphics factories', () => {
 		await expect(
 			createGraphicsBackward({ context: options.context, weights: options.weights }, stop.signal),
 		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('refuses unknown keys, owned overrides, null options bags, and null devices with ARGUMENT across graphics factories', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		const backbone = new Backbone(options)
+		onTestFinished(() => backbone.destroy())
+		const encoderBytes = new Uint8Array(64)
+		const drafterBytes = buildTinyDrafterFile()
+		const encoderFaults: readonly unknown[] = [
+			{ typo: 1 },
+			{ owned: true },
+			null,
+			{ device: null },
+			{ signal: { aborted: true } },
+			{ signal: 42 },
+		]
+		const forwardFaults: readonly unknown[] = [
+			{ context: options.context, weights: options.weights, typo: 1 },
+			{ context: options.context, weights: options.weights, owned: true },
+			null,
+			{ context: options.context, weights: options.weights, device: null },
+		]
+		const backwardFaults: readonly unknown[] = [
+			{ context: options.context, weights: options.weights, typo: 1 },
+			{ context: options.context, weights: options.weights, owned: true },
+			null,
+			{ context: options.context, weights: options.weights, device: null },
+		]
+		const drafterFaults: readonly unknown[] = [
+			{ backbone, typo: 1 },
+			{ backbone, owned: true },
+			null,
+			{ backbone, device: null },
+			{ backbone, signal: { aborted: true } },
+			{ backbone, signal: 42 },
+		]
+		for (const bad of encoderFaults) {
+			await expect(
+				Reflect.apply(createGraphicsEncoder, undefined, [new MemorySource(encoderBytes), bad]),
+			).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+		for (const bad of forwardFaults) {
+			await expect(Reflect.apply(createGraphicsForward, undefined, [bad])).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+		for (const bad of backwardFaults) {
+			await expect(Reflect.apply(createGraphicsBackward, undefined, [bad])).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+		for (const bad of drafterFaults) {
+			await expect(
+				Reflect.apply(createGraphicsDrafter, undefined, [new MemorySource(drafterBytes), bad]),
+			).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
 	})
 })

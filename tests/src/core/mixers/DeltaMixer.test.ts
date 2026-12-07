@@ -25,6 +25,7 @@ import {
 	createRecordingExecutor,
 	createRoundOptions,
 	matchesBits,
+	pickMixerOptions,
 	readRegion,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
@@ -57,7 +58,7 @@ describe('DeltaMixer', () => {
 	it("mixes a delta block's tokens into the normed rows and its window and matrices, and clear zeroes both", async () => {
 		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const mixer = new DeltaMixer(options)
+		const mixer = new DeltaMixer(pickMixerOptions(options))
 		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
 		const cache = layout.blocks[1]
 		if (cache?.mixer !== 'delta') throw new Error('block 1 is a delta block')
@@ -86,10 +87,12 @@ describe('DeltaMixer', () => {
 	it('refuses an architecture with no delta blocks, and a layer whose block attends, with ARGUMENT', async () => {
 		const llama = await createBackboneOptions(buildTinyBase(), 8)
 		onTestFinished(() => llama.executor.destroy())
-		expect(captureError(() => new DeltaMixer(llama))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => new DeltaMixer(pickMixerOptions(llama)))).toMatchObject({
+			code: 'ARGUMENT',
+		})
 		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const mixer = new DeltaMixer(options)
+		const mixer = new DeltaMixer(pickMixerOptions(options))
 		expect(captureError(() => mixer.mix(3, 1, 0))).toMatchObject({
 			code: 'ARGUMENT',
 			context: { layer: 3 },
@@ -114,12 +117,12 @@ describe('DeltaMixer', () => {
 			residual,
 			layout.activations + layout.residual,
 		)
-		const keeper = new DeltaMixer(kept)
+		const keeper = new DeltaMixer(pickMixerOptions(kept))
 		keeper.clear(1)
 		keeper.mix(1, 1, 0)
 		const state = copyDeltaState(kept.context.memory, TINY_HYBRID_ARCHITECTURE, layout, 1)
 		keeper.mix(1, 3, 1, undefined, true)
-		const single = new DeltaMixer(alone)
+		const single = new DeltaMixer(pickMixerOptions(alone))
 		single.clear(1)
 		single.mix(1, 1, 0)
 		single.mix(1, 2, 1)
@@ -138,7 +141,7 @@ describe('DeltaMixer', () => {
 	it('refuses to keep or replay more rows than a round holds, or in a memory that ends before the round, with ARGUMENT', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
-		const mixer = new DeltaMixer(options)
+		const mixer = new DeltaMixer(pickMixerOptions(options))
 		expect(captureError(() => mixer.mix(1, ROUND_ROWS + 1, 0, undefined, true))).toMatchObject({
 			code: 'ARGUMENT',
 			context: { count: ROUND_ROWS + 1 },
@@ -150,7 +153,10 @@ describe('DeltaMixer', () => {
 			})
 		}
 		const bytes = options.context.memory.buffer.byteLength
-		const short = new DeltaMixer({ ...options, weights: { ...options.weights, length: bytes } })
+		const short = new DeltaMixer({
+			...pickMixerOptions(options),
+			weights: { ...options.weights, length: bytes },
+		})
 		expect(captureError(() => short.mix(1, 1, 0, undefined, true))).toMatchObject({
 			code: 'ARGUMENT',
 			context: { bytes },
@@ -190,8 +196,8 @@ describe('DeltaMixer', () => {
 			residual,
 			layout.activations + layout.residual,
 		)
-		const keeper = new DeltaMixer(kept)
-		const single = new DeltaMixer(alone)
+		const keeper = new DeltaMixer(pickMixerOptions(kept))
+		const single = new DeltaMixer(pickMixerOptions(alone))
 		keeper.clear(1)
 		keeper.mix(1, 2, 0)
 		const baseOut = readRegion(kept.context.memory, layout.activations + layout.normed, 2 * 32)
@@ -289,8 +295,8 @@ describe('DeltaMixer', () => {
 			(_, index) => Math.sin(index + 1),
 		)
 
-		const keeper = new DeltaMixer(kept)
-		const mergedMixer = new DeltaMixer(mergedOptions)
+		const keeper = new DeltaMixer(pickMixerOptions(kept))
+		const mergedMixer = new DeltaMixer(pickMixerOptions(mergedOptions))
 
 		keeper.clear(1)
 		new Float32Array(kept.context.memory.buffer).set(residual, layout.activations + layout.residual)
@@ -389,9 +395,9 @@ describe('DeltaMixer', () => {
 		const stateSize = cache.matrix + values * head * head - cache.window
 		const dim = TINY_HYBRID_ARCHITECTURE.dimension
 
-		const strictMixer = new DeltaMixer(strictOptions)
+		const strictMixer = new DeltaMixer(pickMixerOptions(strictOptions))
 		const fastMixer = new DeltaMixer({
-			...fastBase,
+			...pickMixerOptions(fastBase),
 			context: fastContext,
 			executor: fastExecutor,
 		})
@@ -474,7 +480,7 @@ describe('DeltaMixer', () => {
 		// The ring starts open, as a forward's `defer` leaves it, and runs only at `execute` or a flush.
 		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
 		const mixer = new DeltaMixer({
-			...options,
+			...pickMixerOptions(options),
 			executor: {
 				shared: inner.shared,
 				start: async (context) => inner.start(context),
@@ -528,7 +534,7 @@ describe('DeltaMixer', () => {
 			},
 		})
 		const immediate = new DeltaMixer({
-			...reference,
+			...pickMixerOptions(reference),
 			executor: createRecordingExecutor(reference.executor).executor,
 		})
 		const { dimension } = TINY_HYBRID_ARCHITECTURE
@@ -587,7 +593,7 @@ describe('DeltaMixer', () => {
 		const executes = createRecorder<readonly []>()
 		const ring: { closed: number; readonly tasks: Array<() => void> } = { closed: 0, tasks: [] }
 		const mixer = new DeltaMixer({
-			...options,
+			...pickMixerOptions(options),
 			executor: {
 				shared: inner.shared,
 				start: async (context) => inner.start(context),
@@ -639,7 +645,7 @@ describe('DeltaMixer', () => {
 				destroy: async () => inner.destroy(),
 			},
 		})
-		const immediate = new DeltaMixer(reference)
+		const immediate = new DeltaMixer(pickMixerOptions(reference))
 		const { dimension } = TINY_HYBRID_ARCHITECTURE
 		const delta = requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'the delta blocks')
 		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)

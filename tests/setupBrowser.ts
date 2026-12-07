@@ -30,7 +30,11 @@ import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkest
 import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
 import {
 	Backbone,
+	buildAttendPass,
+	buildExpertPass,
+	buildGatePass,
 	buildHeadGGUF,
+	buildMultiplyPasses,
 	buildPassBuffers,
 	buildPassValues,
 	chooseDevice,
@@ -56,6 +60,7 @@ import {
 	digestBytes,
 	FORWARD_FAMILIES,
 	FORWARD_PROGRAMS,
+	fusePasses,
 	GraphicsBackward,
 	GraphicsEncoder,
 	GraphicsForward,
@@ -71,43 +76,60 @@ import {
 	readGGUFHeader,
 	readProjector,
 	readShaderFeatures,
+	repackQ8_0Run,
 	resolvePassProgram,
 	resolveRequiredFeatures,
 	resolveRequiredLimits,
+	widenTensor,
 	wrapWGSLError,
 	writeProjectorWeights,
 	writeWeights,
 } from '@src/core'
-import { CACHE_STORES, createCachedSource, createWebThreadHost, readDevice } from '@src/browser'
+import {
+	CACHE_STORES,
+	createCachedSource,
+	createWebThreadHost,
+	readDevice,
+	type WorkerForwardOptions,
+} from '@src/browser'
+import { pickDefined } from '@orkestrel/contract'
 import { createRelayProvider } from '@orkestrel/agent'
 import { createRecorder, parseMatrix, requireValue } from '@orkestrel/test'
 import browserRoutingMatrixSource from './fixtures/matrices/browserRouting.md?raw'
 import {
+	bindPassState,
 	BLOCK_MATRICES,
 	buildMultiplyCase,
+	buildPassMatrix,
 	buildProbeHeadFixtures,
 	buildSeededProbeHeads,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyImage,
+	checkPassOutput,
 	collectGeneration,
 	computeMultiplyDepth,
 	computeNormRelative,
 	computePassGamma,
+	computePassProducts,
 	createBackboneOptions,
 	createBlockContext,
 	createFloatBlockContext,
 	createRecordingSource,
 	cutState,
+	drawPassValues,
+	padPassBytes,
 	PASS_BLOCK_BOUND,
 	PASS_FLUSH,
 	PASS_LIMITS,
 	PASS_SHAPES,
 	PASS_UNIT,
+	pickKernelBackwardOptions,
 	PROBE_CATEGORIES,
 	PROBE_QUESTIONS,
 	readRegion,
 	TINY_HYBRID_LIMIT,
+	writeMoEFormatSlice,
 } from './setup.js'
 
 /** Describes the device a pass case runs on: the device, its adapter's vendor and architecture, and its limits. */
@@ -1690,7 +1712,7 @@ export async function compareBackwardGradients(
 	const cpuOpts = await createBackboneOptions(base, limit)
 	const gpuOpts = await createBackboneOptions(base, limit)
 	await gpuOpts.executor.destroy()
-	const cpu = createKernelBackward(cpuOpts)
+	const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
 	const gpu = await createGraphicsBackward({
 		context: gpuOpts.context,
 		weights: gpuOpts.weights,
@@ -1790,7 +1812,7 @@ export async function runBackwardParity(
 	const cpuOpts = await createBackboneOptions(base, limit)
 	const gpuOpts = await createBackboneOptions(base, limit)
 	await gpuOpts.executor.destroy()
-	const cpu = createKernelBackward(cpuOpts)
+	const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
 	const gpu = await createGraphicsBackward({
 		context: gpuOpts.context,
 		weights: gpuOpts.weights,
@@ -2385,7 +2407,7 @@ export async function readPageVisionPerformance(
 	const features = readShaderFeatures(device, false)
 	const limitsBuffer = device.limits.maxBufferSize
 	const record = recordDevice(device)
-	const encoder = new GraphicsEncoder(device, { context, weights, digest, features })
+	const encoder = new GraphicsEncoder(device, { context, weights, digest, features, owned: true })
 	try {
 		await encoder.warmup()
 		const image = buildTinyImage(projector, input.columns, input.rows, input.seed)
@@ -2426,4 +2448,427 @@ export async function readPageVisionPerformance(
 	} finally {
 		await encoder.destroy()
 	}
+}
+
+/**
+ * Runs both `multiply.<format>.fast` and fused `multiply.<format>.gateFast` on GPU for a given batch row count and optional width override.
+ *
+ * @param opened - Open WebGPU pass device and limits
+ * @param format - Weight storage format (`F32`, `BF16`, `Q8_0`, `Q4_K`, or `Q6_K`)
+ * @param count - Activation row count
+ * @param columnsOverride - Optional explicit column count (for example `5` for `F32` or `6` for odd-pair `BF16`)
+ * @returns Resolved program entries and accuracy checks against the double-precision reference
+ */
+export async function runBatchedMultiplyFast(
+	opened: PassDevice,
+	format: 'F32' | 'BF16' | 'Q8_0' | 'Q4_K' | 'Q6_K',
+	count: number,
+	columnsOverride?: number,
+	rowsOverride?: number,
+): Promise<{
+	readonly multEntry: ReturnType<typeof resolvePassProgram>
+	readonly gateEntry: ReturnType<typeof resolvePassProgram>
+	readonly multMaxDiff: number
+	readonly gateMaxDiff: number
+	readonly multCheck: ReturnType<typeof checkPassOutput>
+}> {
+	const rows = rowsOverride ?? 16
+	const kase =
+		columnsOverride === undefined && rowsOverride === undefined
+			? buildMultiplyCase(format, count, opened.limits)
+			: buildCustomMultiplyCase(
+					format,
+					rows,
+					columnsOverride ??
+						(format === 'Q8_0' ? 64 : format === 'F32' || format === 'BF16' ? 8 : 256),
+					count,
+					opened.limits,
+				)
+	const baseStep = requireValue(kase.steps[0], `${format} multiply step`)
+	const fastPasses = fusePasses(baseStep.passes, { limits: opened.limits, strict: false })
+	const multEntry = resolvePassProgram(requireValue(fastPasses[0], 'fast multiply pass'))
+	const fastOut = await runPassCase(opened.device, {
+		...kase,
+		steps: [{ ...baseStep, passes: fastPasses }],
+	})
+	const multMaxDiff = fastOut.reduce(
+		(best, val, index) => Math.max(best, Math.abs(val - (kase.reference[index] ?? 0))),
+		0,
+	)
+	const multCheck = checkPassOutput(kase, fastOut)
+
+	const width = kase.width
+	const half = width / 2
+	const baseState = requireValue(kase.buffers[0], 'multiply state buffer')
+	const gateDestWords = baseState.byteLength / 4
+	const extendedState = new Uint8Array(baseState.byteLength + count * half * 4)
+	extendedState.set(baseState)
+	const stateBind = { buffer: 0, offset: 0, size: extendedState.byteLength }
+	const baseMult = requireValue(baseStep.passes[0], 'base multiply pass')
+	const gateInput = [
+		{ ...baseMult, bindings: [stateBind, ...baseMult.bindings.slice(1)] },
+		buildGatePass(opened.limits, stateBind, {
+			source: kase.output[0],
+			destination: gateDestWords,
+			width: half,
+			count,
+		}),
+	]
+	const gateFused = fusePasses(gateInput, { limits: opened.limits, strict: false })
+	const gateEntry = resolvePassProgram(requireValue(gateFused[0], 'gateFast pass'))
+	const gateRef = Float64Array.from({ length: count * half }, (_, index) => {
+		const token = Math.floor(index / half)
+		const col = index % half
+		const g = kase.reference[token * width + col] ?? 0
+		const u = kase.reference[token * width + half + col] ?? 0
+		return (g / (1 + Math.exp(-g))) * u
+	})
+	const gateOut = await runPassCase(opened.device, {
+		name: `multiply ${format} gateFast ${count}`,
+		buffers: [extendedState, ...kase.buffers.slice(1)],
+		steps: [{ writes: [], passes: gateFused }],
+		output: [gateDestWords, count * half],
+		reference: gateRef,
+		bounds: kase.bounds.slice(0, count * half),
+		width: half,
+	})
+	const gateMaxDiff = gateOut.reduce(
+		(best, val, index) => Math.max(best, Math.abs(val - (gateRef[index] ?? 0))),
+		0,
+	)
+	return { multEntry, gateEntry, multMaxDiff, gateMaxDiff, multCheck }
+}
+
+function buildCustomMultiplyCase(
+	format: WeightFormat,
+	rows: number,
+	columns: number,
+	count: number,
+	limits: DeviceLimits,
+): PassCase {
+	const matrix = buildPassMatrix(format, rows, columns, 0xbf16 + columns)
+	const activations = drawPassValues(count * columns, 0xbf17 + count, -1, 1)
+	const state = Float32Array.from({ length: count * (columns + rows) }, (_, index) =>
+		index < activations.length ? (activations[index] ?? 0) : 0,
+	)
+	const [products, magnitudes] = computePassProducts(
+		widenTensor(matrix, format),
+		activations,
+		rows,
+		columns,
+	)
+	const depth = computeMultiplyDepth(format, columns, count)
+	const gamma = computePassGamma(depth)
+	return {
+		name: `multiply ${format} ${rows}x${columns} ${count}`,
+		buffers: [
+			new Uint8Array(state.buffer),
+			padPassBytes(format === 'Q8_0' ? repackQ8_0Run(matrix) : matrix),
+		],
+		steps: [
+			{
+				writes: [],
+				passes: buildMultiplyPasses(
+					limits,
+					bindPassState(state),
+					{ offset: 0, format, rows },
+					{ columns, count, source: 0, destination: { offset: count * columns, stride: rows } },
+				),
+			},
+		],
+		output: [count * columns, count * rows],
+		reference: products,
+		bounds: magnitudes.map((magnitude) => gamma * magnitude + depth * PASS_FLUSH),
+		width: rows,
+	}
+}
+
+/**
+ * Runs both `expert.<format>.fast` and `expertGate.<format>.fast` directly on WebGPU and measures accuracy and out-of-range zeroing against the CPU `Float64` reference.
+ *
+ * @param opened - Open WebGPU pass device and limits
+ * @param format - Stacked MoE format (`BF16`, `Q4_K`, or `Q6_K`)
+ * @returns Resolved program entries, max absolute error bounds, and out-of-range zero checks
+ */
+export async function runMoEFastPass(
+	opened: PassDevice,
+	format: 'BF16' | 'Q4_K' | 'Q6_K',
+): Promise<{
+	readonly expertEntry: ReturnType<typeof resolvePassProgram>
+	readonly gateEntry: ReturnType<typeof resolvePassProgram>
+	readonly expertMaxDiff: number
+	readonly gateMaxDiff: number
+	readonly expertOutZero: boolean
+	readonly gateOutZero: boolean
+}> {
+	const [experts, rows, columns] = format === 'BF16' ? [3, 8, 32] : [3, 4, 256]
+	const stride =
+		format === 'BF16'
+			? 2 * rows * columns
+			: rows * (columns / 256) * (format === 'Q4_K' ? 144 : 210)
+	const gateWeights = new Uint8Array(experts * stride)
+	const upWeights = new Uint8Array(experts * stride)
+	writeMoEFormatSlice(gateWeights, 0, format, experts * rows * columns, 17)
+	writeMoEFormatSlice(upWeights, 0, format, experts * rows * columns, 31)
+	const gateMatrices = Array.from({ length: experts }, (_, expert) =>
+		widenTensor(gateWeights.subarray(expert * stride, (expert + 1) * stride), format),
+	)
+	const upMatrices = Array.from({ length: experts }, (_, expert) =>
+		widenTensor(upWeights.subarray(expert * stride, (expert + 1) * stride), format),
+	)
+	const routes = [2, 0, 1, 7]
+	const routeOffset = 2 * columns
+	const expertOut = routeOffset + 16
+	const gateScratch = expertOut + 4 * rows
+	const gateOut = gateScratch + 8 * rows
+	const state = new Float32Array(gateOut + 4 * rows)
+	state.set(Float32Array.from({ length: 2 * columns }, (_, at) => ((at % 7) - 3) * 0.125))
+	state.fill(7.5, expertOut, expertOut + 4 * rows)
+	state.fill(7.5, gateOut, gateOut + 4 * rows)
+	new Uint32Array(state.buffer).set(routes, routeOffset)
+	const stateBind = { buffer: 0, offset: 0, size: 4 * state.length }
+	const gateStack = { offset: 0, format, rows, experts, stride }
+	const upStack = { offset: 0, format, rows, experts, stride }
+	const rawExpertPass = buildExpertPass(opened.limits, stateBind, gateStack, {
+		columns,
+		count: 4,
+		routes: routeOffset,
+		source: { offset: 0, stride: columns, spread: 2 },
+		destination: { offset: expertOut, stride: rows },
+		accumulate: false,
+		transpose: false,
+		buffer: 1,
+	})
+	const fusedExpert = fusePasses([rawExpertPass], { limits: opened.limits, strict: false })
+	const expertEntry = resolvePassProgram(requireValue(fusedExpert[0], 'expert fast pass'))
+	const rawGatePasses = [
+		buildExpertPass(opened.limits, stateBind, gateStack, {
+			columns,
+			count: 4,
+			routes: routeOffset,
+			source: { offset: 0, stride: columns, spread: 2 },
+			destination: { offset: gateScratch, stride: 2 * rows },
+			accumulate: false,
+			transpose: false,
+			buffer: 1,
+		}),
+		buildExpertPass(opened.limits, stateBind, upStack, {
+			columns,
+			count: 4,
+			routes: routeOffset,
+			source: { offset: 0, stride: columns, spread: 2 },
+			destination: { offset: gateScratch + rows, stride: 2 * rows },
+			accumulate: false,
+			transpose: false,
+			buffer: 2,
+		}),
+		buildGatePass(opened.limits, stateBind, {
+			source: gateScratch,
+			destination: gateOut,
+			width: rows,
+			count: 4,
+		}),
+	]
+	const fusedGate = fusePasses(rawGatePasses, { limits: opened.limits, strict: false })
+	const gateEntry = resolvePassProgram(requireValue(fusedGate[0], 'expertGate fast pass'))
+	const output = await runPassCase(opened.device, {
+		name: `moe fast ${format}`,
+		buffers: [new Uint8Array(state.buffer), padPassBytes(gateWeights), padPassBytes(upWeights)],
+		steps: [{ writes: [], passes: [...fusedExpert, ...fusedGate] }],
+		output: [expertOut, gateOut + 4 * rows - expertOut],
+		reference: new Float64Array(0),
+		bounds: new Float64Array(0),
+		width: rows,
+	})
+	const expertRef = Array.from({ length: 4 * rows }, (_, idx) =>
+		dotExpertReference(
+			gateMatrices,
+			routes,
+			experts,
+			columns,
+			state,
+			Math.floor(idx / rows),
+			idx % rows,
+		),
+	)
+	const gateRef = Array.from({ length: 4 * rows }, (_, idx) => {
+		const item = Math.floor(idx / rows)
+		const row = idx % rows
+		const expert = routes[item] ?? -1
+		if (expert < 0 || expert >= experts) return 0
+		const g = dotExpertReference(gateMatrices, routes, experts, columns, state, item, row)
+		const u = dotExpertReference(upMatrices, routes, experts, columns, state, item, row)
+		return (g / (1 + Math.exp(-g))) * u
+	})
+	const expertGot = output.subarray(0, 4 * rows)
+	const gateGot = output.subarray(gateOut - expertOut, gateOut - expertOut + 4 * rows)
+	const expertMaxDiff = expertRef.reduce(
+		(best, ref, idx) => Math.max(best, Math.abs((expertGot[idx] ?? 0) - ref)),
+		0,
+	)
+	const gateMaxDiff = gateRef.reduce(
+		(best, ref, idx) => Math.max(best, Math.abs((gateGot[idx] ?? 0) - ref)),
+		0,
+	)
+	const expertOutZero = Array.from(expertGot.subarray(3 * rows)).every((value) => value === 0)
+	const gateOutZero = Array.from(gateGot.subarray(3 * rows)).every((value) => value === 0)
+	return { expertEntry, gateEntry, expertMaxDiff, gateMaxDiff, expertOutZero, gateOutZero }
+}
+
+/**
+ * Runs ragged `attend.slots` (`strict: true`) and `attend.slotsFast` (`strict: false`) over heterogeneous slot lengths (`past = 5` beside `past = 70` with poisoned tail beyond slot `0`) and verifies exact softmax parity.
+ *
+ * @param opened - Open WebGPU pass device and limits
+ * @returns Resolved entries, GPU outputs for both variants, and exact `Float64` references
+ */
+export async function runRaggedAttendSlotsPass(opened: PassDevice): Promise<{
+	readonly strictEntry: ReturnType<typeof resolvePassProgram>
+	readonly fastEntry: ReturnType<typeof resolvePassProgram>
+	readonly strictOut: Float32Array
+	readonly fastOut: Float32Array
+	readonly ref0: number
+	readonly ref1: number
+}> {
+	const slotStride = 200
+	const keysOffset = 0
+	const valuesOffset = 100
+	const rowTable = 400
+	const spanTable = 404
+	const header = 408
+	const cache = new Float32Array(412)
+	const cacheWords = new Uint32Array(cache.buffer)
+	cacheWords[rowTable] = 0
+	cacheWords[rowTable + 1] = 5
+	cacheWords[rowTable + 2] = 1
+	cacheWords[rowTable + 3] = 70
+	cacheWords[header] = slotStride
+	cacheWords[header + 1] = rowTable
+	cacheWords[header + 2] = spanTable
+	cacheWords[header + 3] = 0
+	const slot0Keys = [0.2, -0.3, 0.5, 0.1, -0.4, 0.3]
+	const slot0Values = [1.1, -2.0, 0.5, 3.0, 0.25, -1.5]
+	for (let p = 0; p < 6; p += 1) {
+		cache[keysOffset + p] = slot0Keys[p] ?? 0
+		cache[valuesOffset + p] = slot0Values[p] ?? 0
+	}
+	// Poison slot 0 beyond its rowPositions (p >= 6) so any ragged-bound overrun corrupts slot 0.
+	for (let p = 6; p <= 70; p += 1) {
+		cache[keysOffset + p] = 20
+		cache[valuesOffset + p] = 999
+	}
+	const slot1Keys = Array.from({ length: 71 }, (_, p) =>
+		p === 68 ? 4.5 : (((p * 7) % 11) - 5) * 0.08,
+	)
+	const slot1Values = Array.from({ length: 71 }, (_, p) => (((p * 5) % 9) - 4) * 0.3)
+	for (let p = 0; p <= 70; p += 1) {
+		cache[slotStride + keysOffset + p] = slot1Keys[p] ?? 0
+		cache[slotStride + valuesOffset + p] = slot1Values[p] ?? 0
+	}
+	const state = new Float32Array(32)
+	state[0] = 1
+	state[1] = 1
+	const stateBind = { buffer: 0, offset: 0, size: state.byteLength }
+	const cacheBind = { buffer: 1, offset: 0, size: cache.byteLength }
+	const raw = buildAttendPass(opened.limits, stateBind, {
+		query: { offset: 0, stride: 1, pitch: 1 },
+		keys: keysOffset,
+		values: valuesOffset,
+		span: 1,
+		destination: { offset: 16, stride: 1 },
+		past: 71,
+		count: 2,
+		heads: 1,
+		ratio: 1,
+		width: 1,
+		scale: 1,
+	})
+	const slotsPass: PassDispatch = {
+		...raw,
+		bindings: [stateBind, cacheBind],
+		parameters: [...raw.parameters, 0, 1],
+	}
+	const strictPasses = fusePasses([slotsPass], { limits: opened.limits, strict: true })
+	const fastPasses = fusePasses([slotsPass], { limits: opened.limits, strict: false })
+	const strictEntry = resolvePassProgram(requireValue(strictPasses[0], 'attend.slots pass'))
+	const fastEntry = resolvePassProgram(requireValue(fastPasses[0], 'attend.slotsFast pass'))
+	const strictOut = await runPassCase(opened.device, {
+		name: 'attend.slots ragged',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(cache.buffer)],
+		steps: [{ writes: [], passes: strictPasses }],
+		output: [16, 2],
+		reference: new Float64Array(0),
+		bounds: new Float64Array(0),
+		width: 2,
+	})
+	const fastOut = await runPassCase(opened.device, {
+		name: 'attend.slotsFast ragged',
+		buffers: [new Uint8Array(state.buffer), new Uint8Array(cache.buffer)],
+		steps: [{ writes: [], passes: fastPasses }],
+		output: [16, 2],
+		reference: new Float64Array(0),
+		bounds: new Float64Array(0),
+		width: 2,
+	})
+	return {
+		strictEntry,
+		fastEntry,
+		strictOut,
+		fastOut,
+		ref0: computeSoftmaxReference(slot0Keys, slot0Values),
+		ref1: computeSoftmaxReference(slot1Keys, slot1Values),
+	}
+}
+
+function dotExpertReference(
+	matrices: readonly Float32Array[],
+	routes: readonly number[],
+	experts: number,
+	columns: number,
+	state: Float32Array,
+	item: number,
+	row: number,
+): number {
+	const expert = routes[item] ?? -1
+	const matrix = expert >= 0 && expert < experts ? matrices[expert] : undefined
+	if (matrix === undefined) return 0
+	const srcBase = Math.floor(item / 2) * columns
+	return Array.from({ length: columns }, (_, col) => col).reduce(
+		(acc, col) => acc + (matrix[row * columns + col] ?? 0) * (state[srcBase + col] ?? 0),
+		0,
+	)
+}
+
+/**
+ * Picks only declared `WorkerForwardOptions` keys from a wider options bag such as `BackboneOptions`.
+ *
+ * @param options - Options bag carrying `context` and `weights` plus optional worker/graphics settings
+ * @returns Strictly filtered `WorkerForwardOptions` safe for `createWorkerForward`
+ */
+export function pickWorkerForwardOptions(options: WorkerForwardOptions): WorkerForwardOptions {
+	return {
+		context: options.context,
+		weights: options.weights,
+		...pickDefined({
+			adapter: options.adapter,
+			patch: options.patch,
+			pager: options.pager,
+			chunk: options.chunk,
+			taper: options.taper,
+			features: options.features,
+			languages: options.languages,
+			request: options.request,
+			limits: options.limits,
+			runtime: options.runtime,
+			host: options.host,
+			address: options.address,
+			timeout: options.timeout,
+		}),
+	}
+}
+
+function computeSoftmaxReference(keys: readonly number[], values: readonly number[]): number {
+	const peak = Math.max(...keys)
+	const exps = keys.map((k) => Math.exp(k - peak))
+	const mass = exps.reduce((sum, w) => sum + w, 0)
+	return exps.reduce((sum, w, idx) => sum + w * (values[idx] ?? 0), 0) / mass
 }

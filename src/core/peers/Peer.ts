@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	CacheSnapshot,
 	DraftRound,
@@ -8,7 +9,16 @@ import type {
 	PeerProbe,
 	SaveInput,
 } from '../types.js'
-import { isFunction, isUint8Array, literalOf } from '@orkestrel/contract'
+import {
+	isFunction,
+	isNumber,
+	isUint8Array,
+	literalOf,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { isTimeoutDuration, isTimeoutSignal, Timeout } from '@orkestrel/timeout'
 import { DELTA_FORMATS, INFER_ERROR_CODES, PEER_MAGIC, PEER_VERSION } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
@@ -69,26 +79,55 @@ export class Peer implements PeerInterface {
 	 * the milliseconds one call may take
 	 */
 	constructor(options: PeerOptions) {
-		if (!isFunction(options.handler)) {
-			throw new InferError('A peer needs a handler function that answers each frame.', {
-				code: 'ARGUMENT',
-			})
-		}
-		if (!isUint8Array(options.binding) || options.binding.length !== 8) {
-			throw new InferError('A peer needs an 8-byte binding key.', {
-				code: 'ARGUMENT',
-				context: { length: isUint8Array(options.binding) ? options.binding.length : -1 },
-			})
-		}
-		if (options.timeout !== undefined && !isTimeoutDuration(options.timeout)) {
-			throw new InferError(
-				`A peer needs a timeout of whole milliseconds the timeout package accepts; it received ${String(options.timeout)}.`,
-				{ code: 'ARGUMENT', context: { timeout: String(options.timeout) } },
-			)
-		}
-		this.#handler = options.handler
-		this.#binding = Uint8Array.from(options.binding)
-		this.#timeout = options.timeout
+		const resolved = resolveOptions(
+			options,
+			{
+				handler: requiredOption((value): value is PeerHandler => isFunction(value)),
+				binding: requiredOption(
+					(value): value is Uint8Array<ArrayBuffer> => isUint8Array(value) && value.length === 8,
+				),
+				timeout: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<PeerOptions>,
+			{
+				door: 'Peer',
+				refuse: (fault) => {
+					if (fault.key === 'handler') {
+						return new InferError('A peer needs a handler function that answers each frame.', {
+							code: 'ARGUMENT',
+						})
+					}
+					if (fault.key === 'binding') {
+						return new InferError('A peer needs an 8-byte binding key.', {
+							code: 'ARGUMENT',
+							context: { length: isUint8Array(fault.received) ? fault.received.length : -1 },
+						})
+					}
+					if (fault.key === 'timeout') {
+						return new InferError(
+							`A peer needs a timeout of whole milliseconds the timeout package accepts; it received ${String(fault.received)}.`,
+							{ code: 'ARGUMENT', context: { timeout: String(fault.received) } },
+						)
+					}
+					const cause = optionFaultToError(fault, 'Peer')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (candidate.timeout !== undefined && !isTimeoutDuration(candidate.timeout)) {
+						throw new InferError(
+							`A peer needs a timeout of whole milliseconds the timeout package accepts; it received ${String(candidate.timeout)}.`,
+							{ code: 'ARGUMENT', context: { timeout: String(candidate.timeout) } },
+						)
+					}
+				},
+			},
+		)
+		this.#handler = resolved.handler
+		this.#binding = Uint8Array.from(resolved.binding)
+		this.#timeout = resolved.timeout
 	}
 
 	/**

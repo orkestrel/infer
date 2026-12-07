@@ -1,7 +1,15 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { IndexedDBDatabaseInterface } from '@orkestrel/indexeddb'
 import type { ByteSourceInterface, Digest } from '@src/core'
 import type { CachedSourceOptions } from '../types.js'
-import { isString } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isNumber,
+	isString,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createIndexedDBDatabase, supportsIndexedDB } from '@orkestrel/indexeddb'
 import {
 	buildSourceError,
@@ -65,14 +73,41 @@ export class CachedSource implements ByteSourceInterface {
 	 * @param options - The file's key, the database's name, and the piece length
 	 */
 	constructor(source: ByteSourceInterface, options: CachedSourceOptions) {
-		const { key, name = CACHE_NAME, piece = CACHE_PIECE } = options
-		if (!isString(key) || key === '') {
-			throw new InferError(
-				`A cached source takes a non-empty string key, such as the file's URL; it received ${quoteFaultText(String(key))}.`,
-				{ code: 'ARGUMENT', context: { key: String(key) } },
-			)
-		}
-		checkSourcePiece(piece, 'A cached source')
+		const resolved = resolveOptions(
+			options,
+			{
+				key: requiredOption(isString),
+				name: defaultOption(isString, CACHE_NAME),
+				piece: defaultOption(isNumber, CACHE_PIECE),
+			} satisfies OptionFieldsFor<CachedSourceOptions>,
+			{
+				door: 'CachedSource',
+				refuse: (fault) => {
+					if (fault.key === 'key' && !isString(fault.received)) {
+						return new InferError(
+							`A cached source takes a non-empty string key, such as the file's URL; it received ${quoteFaultText(String(fault.received))}.`,
+							{ code: 'ARGUMENT', context: { key: String(fault.received) } },
+						)
+					}
+					const cause = optionFaultToError(fault, 'CachedSource')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (candidate.key === '') {
+						throw new InferError(
+							`A cached source takes a non-empty string key, such as the file's URL; it received ${quoteFaultText(candidate.key)}.`,
+							{ code: 'ARGUMENT', context: { key: candidate.key } },
+						)
+					}
+					checkSourcePiece(candidate.piece, 'A cached source')
+				},
+			},
+		)
+		const { key, name, piece } = resolved
 		if (!supportsIndexedDB()) {
 			throw new InferError(
 				'The page offers no IndexedDB, which a cached source stores its file in; read the upstream source directly.',

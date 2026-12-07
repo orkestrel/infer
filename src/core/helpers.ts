@@ -189,6 +189,7 @@ import {
 	admitValue,
 	attempt,
 	canonicalStringify,
+	defaultOption,
 	describeFaults,
 	isArray,
 	isBoolean,
@@ -209,12 +210,16 @@ import {
 	isUndefined,
 	keyOf,
 	literalOf,
+	optionalOption,
 	parseJSON,
+	pickDefined,
+	resolveOptionFields,
 	seededRandom,
 	truncateFaultText,
 } from '@orkestrel/contract'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { TemplateRuntimeValue } from '@orkestrel/template'
 import { normalizeTemplateValue } from '@orkestrel/template'
 import {
@@ -388,6 +393,7 @@ import {
 	isEncoder,
 	isIntegerList,
 	isLogitBias,
+	isMaskInterface,
 	isMinP,
 	isPDFEncodePagesOptions,
 	isPDFRenderImagesOptions,
@@ -20373,6 +20379,11 @@ export function checkGeneration(
 				index < 0,
 				`entry ${index} of its prompt is no id of the ${architecture.vocabulary}-token vocabulary`,
 			],
+			[
+				{ mask: options.mask },
+				options.mask === undefined || isMaskInterface(options.mask),
+				'its mask must implement MaskInterface (clear, mask, advance)',
+			],
 			buildLimitFault(options.limit),
 		],
 		(named) => `A generation refuses its input: ${named}.`,
@@ -20704,16 +20715,34 @@ export function sumDrafterResults(results: readonly DrafterResult[]): DrafterRes
  * ```
  */
 export function computeStopHoldback(text: string, stops: readonly string[]): number {
-	return Math.max(
-		0,
-		...stops.map(
-			(stop) =>
-				Array.from(
-					{ length: Math.min(stop.length - 1, text.length) },
-					(_, index) => index + 1,
-				).findLast((length) => text.endsWith(stop.slice(0, length))) ?? 0,
-		),
-	)
+	const textLength = text.length
+	if (textLength === 0) return 0
+	const state = { best: 0, matched: 0, overlap: 0 }
+	for (const stop of stops) {
+		const prefixLength = Math.min(stop.length - 1, textLength)
+		if (prefixLength <= state.best) continue
+		const pi = new Int32Array(prefixLength)
+		state.matched = 0
+		for (let i = 1; i < prefixLength; i += 1) {
+			const code = stop.charCodeAt(i)
+			while (state.matched > 0 && stop.charCodeAt(state.matched) !== code) {
+				state.matched = pi[state.matched - 1] ?? 0
+			}
+			if (stop.charCodeAt(state.matched) === code) state.matched += 1
+			pi[i] = state.matched
+		}
+		state.overlap = 0
+		const start = textLength - prefixLength
+		for (let i = 0; i < prefixLength; i += 1) {
+			const code = text.charCodeAt(start + i)
+			while (state.overlap > 0 && stop.charCodeAt(state.overlap) !== code) {
+				state.overlap = pi[state.overlap - 1] ?? 0
+			}
+			if (stop.charCodeAt(state.overlap) === code) state.overlap += 1
+		}
+		if (state.overlap > state.best) state.best = state.overlap
+	}
+	return state.best
 }
 
 /**
@@ -20759,12 +20788,44 @@ export function buildCompletion(
 		)
 	}
 	const text = new TextDecoder().decode(bytes, { stream: reason === undefined })
-	const match = stops
-		.map((stop) => [text.indexOf(stop), stop.length] as const)
-		.filter(([start]) => start >= 0)
-		.toSorted(([one, size], [two, length]) => one + size - (two + length) || one - two)
-		.at(0)
-	if (match !== undefined) return { text: text.slice(0, match[0]), reason: 'stop' }
+	const textLength = text.length
+	const best = { start: -1, end: Number.POSITIVE_INFINITY }
+	const scan = { matched: 0, start: -1 }
+	for (const stop of stops) {
+		const stopLength = stop.length
+		if (textLength < stopLength) continue
+		const table = new Int32Array(stopLength)
+		scan.matched = 0
+		for (let i = 1; i < stopLength; i += 1) {
+			const code = stop.charCodeAt(i)
+			while (scan.matched > 0 && stop.charCodeAt(scan.matched) !== code) {
+				scan.matched = table[scan.matched - 1] ?? 0
+			}
+			if (stop.charCodeAt(scan.matched) === code) scan.matched += 1
+			table[i] = scan.matched
+		}
+		scan.matched = 0
+		scan.start = -1
+		for (let i = 0; i < textLength; i += 1) {
+			const code = text.charCodeAt(i)
+			while (scan.matched > 0 && stop.charCodeAt(scan.matched) !== code) {
+				scan.matched = table[scan.matched - 1] ?? 0
+			}
+			if (stop.charCodeAt(scan.matched) === code) scan.matched += 1
+			if (scan.matched === stopLength) {
+				scan.start = i + 1 - stopLength
+				break
+			}
+		}
+		if (scan.start < 0) continue
+		const start = scan.start
+		const end = start + stop.length
+		if (end < best.end || (end === best.end && start < best.start)) {
+			best.start = start
+			best.end = end
+		}
+	}
+	if (best.start >= 0) return { text: text.slice(0, best.start), reason: 'stop' }
 	if (reason !== undefined) return { text, reason }
 	return { text: text.slice(0, text.length - computeStopHoldback(text, stops)) }
 }
@@ -21502,18 +21563,32 @@ export function buildChatMessages(messages: readonly Message[]): readonly Templa
  * ```
  */
 export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOptions {
-	return {
-		temperature: options.temperature ?? INFER_PROVIDER_SAMPLER.temperature,
-		topK: options.topK ?? INFER_PROVIDER_SAMPLER.topK,
-		topP: options.topP ?? INFER_PROVIDER_SAMPLER.topP,
-		...(options.minP === undefined ? {} : { minP: options.minP }),
-		...(options.presence === undefined ? {} : { presence: options.presence }),
-		...(options.frequency === undefined ? {} : { frequency: options.frequency }),
-		...(options.repeat === undefined ? {} : { repeat: options.repeat }),
-		...(options.window === undefined ? {} : { window: options.window }),
-		...(options.bias === undefined ? {} : { bias: options.bias }),
-		...(options.seed === undefined ? {} : { seed: options.seed }),
-	}
+	const resolved = resolveOptionFields(
+		options,
+		{
+			temperature: defaultOption(isTemperature, INFER_PROVIDER_SAMPLER.temperature),
+			topK: defaultOption(
+				(value): value is number => isNumber(value) && matchesCount(value, 1),
+				INFER_PROVIDER_SAMPLER.topK,
+			),
+			topP: defaultOption(isTopP, INFER_PROVIDER_SAMPLER.topP),
+			minP: optionalOption(isMinP),
+			presence: optionalOption(isFiniteNumber),
+			frequency: optionalOption(isFiniteNumber),
+			repeat: optionalOption(isPositiveNumber),
+			window: optionalOption((value): value is number => isNumber(value) && matchesCount(value, 0)),
+			bias: optionalOption(isLogitBias),
+			seed: optionalOption(isSeed),
+		} satisfies OptionFieldsFor<SamplerOptions>,
+		{
+			door: 'InferProvider',
+			refuse: () => {
+				checkSamplerOptions(options)
+				return new InferError('The sampler options failed validation.', { code: 'ARGUMENT' })
+			},
+		},
+	)
+	return pickDefined(resolved)
 }
 
 /**
@@ -33752,9 +33827,10 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * gate` into `expertGate.main`, and `route(main) + route(tally)` into `route.combined` (matching
  * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slot`
  * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
- * eligible passes to `multiply.fast` (and up to `16` activation rows on `Q8_0`),
- * `multiply.gateFast`, `expert.fast`, `expertGate.fast`, `attend.fast`/`attend.slotFast`,
- * `attend.slotsFast` (the trailing `slots` word at index 15 is kept), and `routeFused` (requiring
+ * eligible passes to `multiply.fast` and `multiply.gateFast` (including up to `16` activation rows
+ * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`,
+ * `attend.fast`/`attend.slotFast`, `attend.slotsFast` (the trailing `slots` word at index 15 is
+ * kept), and `routeFused` (requiring
  * format-specific weight, scale, and span alignment and block or column divisibility). Never
  * fuses past LoRA dispatches or across submission boundaries. An `expertBucket` pass, an `expert`
  * pass whose selector word at index 15 is 3 (`tile32`), and an `expertGate` pass whose selector
@@ -34147,15 +34223,21 @@ export function fusePasses(
 			const [wMask, sMask, cMask] = fastMasks[p0.format]
 			const aligned =
 				cols > 0 && (wOff & wMask) === 0 && (sOff & sMask) === 0 && (cols & cMask) === 0
-			const q8Batch = !strict && p0.format === 'Q8_0' && count >= 1 && count <= 16 && aligned
+			const fastBatchFormat =
+				p0.format === 'F32' ||
+				p0.format === 'Q8_0' ||
+				p0.format === 'BF16' ||
+				p0.format === 'Q4_K' ||
+				p0.format === 'Q6_K'
+			const fastBatch = !strict && fastBatchFormat && count >= 1 && count <= 16 && aligned
 			if (
-				(count < PASS_GEMM_MIN || q8Batch) &&
+				(count < PASS_GEMM_MIN || fastBatch) &&
 				rows === 2 * gWidth &&
 				dst === gSrc &&
 				stride === 2 * gWidth &&
 				count === gCount
 			) {
-				const fast = q8Batch || (!strict && aligned)
+				const fast = fastBatch || (!strict && aligned)
 				output.push({
 					program: 'multiply',
 					format: p0.format,
@@ -34382,7 +34464,14 @@ export function fusePasses(
 			p0.program === 'multiply' &&
 			p0.format !== undefined &&
 			(p0.parameters[8] ?? 0) === 0 &&
-			(multCount < PASS_GEMM_MIN || (p0.format === 'Q8_0' && multCount >= 1 && multCount <= 16))
+			(multCount < PASS_GEMM_MIN ||
+				((p0.format === 'F32' ||
+					p0.format === 'Q8_0' ||
+					p0.format === 'BF16' ||
+					p0.format === 'Q4_K' ||
+					p0.format === 'Q6_K') &&
+					multCount >= 1 &&
+					multCount <= 16))
 		) {
 			const wOff = p0.parameters[0] ?? 0
 			const sOff = p0.parameters[1] ?? 0
@@ -34390,7 +34479,8 @@ export function fusePasses(
 			const cols = p0.parameters[3] ?? 0
 			const [wMask, sMask, cMask] = fastMasks[p0.format]
 			const fastOk =
-				(p0.format === 'Q4_K' ||
+				(p0.format === 'F32' ||
+					p0.format === 'Q4_K' ||
 					p0.format === 'Q6_K' ||
 					p0.format === 'Q8_0' ||
 					p0.format === 'BF16') &&
@@ -36248,7 +36338,7 @@ export async function resolveGraphicsDevice(
  *
  * @example
  * ```ts
- * const engine = await verifyGraphicsStartup(device, false, 'The graphics forward', () => new GraphicsForward(device, options, false))
+ * const engine = await verifyGraphicsStartup(device, false, 'The graphics forward', () => new GraphicsForward(device, { ...options, owned: false }))
  * ```
  */
 export async function verifyGraphicsStartup<T extends { destroy(): Promise<void> }>(

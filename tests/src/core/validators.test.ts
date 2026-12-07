@@ -27,6 +27,7 @@ import {
 	isForwardResult,
 	isIntegerList,
 	isLogitBias,
+	isMaskInterface,
 	isMaskState,
 	isMinP,
 	isPositiveInteger,
@@ -34,6 +35,7 @@ import {
 	isPrefillResult,
 	isRoundResult,
 	isSchemaGrammar,
+	isSchemaMaskState,
 	isSeed,
 	isShiftOptions,
 	isStop,
@@ -61,11 +63,13 @@ import {
 	buildAdapterPair,
 	buildTinyBase,
 	createBackboneOptions,
+	INVALID_TEST_MASKS,
 	MALFORMED_PROGRAMS,
 	SilentPager,
 	SLOT_PROGRAM,
 	stageNothing,
 	TINY_ARCHITECTURE,
+	VALID_TEST_MASK,
 	verifyNothing,
 } from '../../setup.js'
 
@@ -405,22 +409,49 @@ describe('isSchemaGrammar', () => {
 })
 
 describe('isMaskState', () => {
-	it('admits valid mask states and refuses malformed or hostile values', () => {
-		expect(isMaskState({ key: 'done', accepted: true, threads: [] })).toBe(true)
+	it('admits valid mask states and refuses malformed values', () => {
+		expect(isMaskState({ key: 'done', accepted: true, free: false })).toBe(true)
+		expect(isMaskState({ key: 'free', accepted: false, free: true })).toBe(true)
 		expect(
-			isMaskState({
+			[
+				{ key: 'done', accepted: true },
+				{ key: 'done', accepted: 'true', free: false },
+				{ key: 1, accepted: true, free: false },
+				{ key: 'done', accepted: true, free: 'no' },
+				...createHostileValues(),
+			].some((value) => isMaskState(value)),
+		).toBe(false)
+	})
+})
+
+describe('isSchemaMaskState', () => {
+	it('admits valid schema mask states and refuses malformed values', () => {
+		expect(isSchemaMaskState({ key: 'done', accepted: true, free: false, threads: [] })).toBe(true)
+		expect(
+			isSchemaMaskState({
 				key: 'v0:1',
 				accepted: false,
+				free: false,
 				threads: [{ key: 'v0:1', frames: [{ phase: 'value', node: 0, spaced: true }] }],
 			}),
 		).toBe(true)
 		expect(
 			[
-				{ key: 'done', accepted: 'true', threads: [] },
-				{ key: 1, accepted: true, threads: [] },
-				{ key: 'done', accepted: true, threads: [{ key: 'a', frames: ['bad'] }] },
+				{ key: 'done', accepted: true, threads: [] },
+				{ key: 'done', accepted: 'true', free: false, threads: [] },
+				{ key: 1, accepted: true, free: false, threads: [] },
+				{ key: 'done', accepted: true, free: false, threads: [{ key: 'a', frames: ['bad'] }] },
 				...createHostileValues(),
-			].some((value) => isMaskState(value)),
+			].some((value) => isSchemaMaskState(value)),
+		).toBe(false)
+	})
+})
+
+describe('isMaskInterface', () => {
+	it('admits mask interfaces exposing clear, mask, and advance and refuses incomplete values', () => {
+		expect(isMaskInterface(VALID_TEST_MASK)).toBe(true)
+		expect(
+			[...INVALID_TEST_MASKS, ...createHostileValues()].some((value) => isMaskInterface(value)),
 		).toBe(false)
 	})
 })

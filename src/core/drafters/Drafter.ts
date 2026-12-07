@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	Digest,
 	DrafterInterface,
@@ -10,6 +11,14 @@ import type {
 	MemoryLayout,
 	SamplerInterface,
 } from '../types.js'
+import {
+	isNumber,
+	isObject,
+	isString,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { InferError } from '../errors.js'
 import {
 	buildRunCommands,
@@ -96,15 +105,62 @@ export class Drafter implements DrafterInterface {
 	 * file's digest, and the tokens each proposal holds
 	 */
 	constructor(options: DrafterOptions) {
-		const { context, weights, executor, digest, base, count } = options
-		checkCount(count, 'A drafter', 'count')
-		const bytes = context.memory.buffer.byteLength
-		if (bytes < weights.length) {
-			throw new InferError(
-				`A drafter refuses its weights: the memory holds ${bytes} bytes, fewer than the ${weights.length} its layout places.`,
-				{ code: 'ARGUMENT', context: { bytes, needed: weights.length } },
-			)
-		}
+		const { context, weights, executor, digest, base, count } = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is DrafterLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value &&
+						'token' in value &&
+						'state' in value &&
+						'projection' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				digest: requiredOption(isString),
+				base: requiredOption(isString),
+				count: requiredOption(isNumber),
+			} satisfies OptionFieldsFor<DrafterOptions>,
+			{
+				door: 'Drafter',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'Drafter')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkCount(candidate.count, 'A drafter', 'count')
+					const bytes = candidate.context.memory.buffer.byteLength
+					if (bytes < candidate.weights.length) {
+						throw new InferError(
+							`A drafter refuses its weights: the memory holds ${bytes} bytes, fewer than the ${candidate.weights.length} its layout places.`,
+							{ code: 'ARGUMENT', context: { bytes, needed: candidate.weights.length } },
+						)
+					}
+				},
+			},
+		)
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights

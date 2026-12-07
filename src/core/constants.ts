@@ -3193,6 +3193,17 @@ export const INFER_PROVIDER_NAME = 'infer'
 export const INFER_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
 
 /**
+ * Holds the maximum number of compiled `SchemaMask` instances retained by an `InferProvider`'s
+ * bounded LRU schema cache.
+ *
+ * @example
+ * ```ts
+ * PROVIDER_MASK_CACHE // 16
+ * ```
+ */
+export const PROVIDER_MASK_CACHE = 16
+
+/**
  * Holds how many of the last token ids the presence penalty reads: Ollama's default
  * `repeat_last_n`, which it passes to llama.cpp's penalty sampler as `penalty_last_n`.
  *
@@ -7845,6 +7856,87 @@ fn readActTileVec4(act: u32, lane: u32) -> vec4<f32> {
 }
 `,
 	}),
+	bf16BatchTile: createWGSLFragment({
+		name: 'bf16BatchTile',
+		source: /* wgsl */ `
+var<workgroup> actTileBF16: array<vec2<f32>, 512>;
+
+fn loadActTileBF16(local: u32, srcBase: u32, batch: u32, pairBase: u32, pairs: u32) {
+	let act = local >> 5u;
+	let lane = local & 31u;
+	let p0 = pairBase + lane;
+	let p1 = p0 + 32u;
+	var v0 = vec2<f32>(0.0);
+	var v1 = vec2<f32>(0.0);
+	if (act < batch) {
+		let rowSrc = srcBase + act * shape.columns;
+		if (p0 < pairs) {
+			let o0 = rowSrc + p0 * 2u;
+			v0 = vec2<f32>(state[o0], state[o0 + 1u]);
+		}
+		if (p1 < pairs) {
+			let o1 = rowSrc + p1 * 2u;
+			v1 = vec2<f32>(state[o1], state[o1 + 1u]);
+		}
+	}
+	actTileBF16[act * 64u + lane] = v0;
+	actTileBF16[act * 64u + 32u + lane] = v1;
+}
+`,
+	}),
+	q4kBatchTile: createWGSLFragment({
+		name: 'q4kBatchTile',
+		source: /* wgsl */ `
+var<workgroup> actTile256: array<vec4<f32>, 512>;
+
+fn loadActTile256(local: u32, srcBase: u32, batch: u32, sb: u32) {
+	let act = local >> 5u;
+	let lane = local & 31u;
+	var v0 = vec4<f32>(0.0);
+	var v1 = vec4<f32>(0.0);
+	if (act < batch) {
+		let base = srcBase + act * shape.columns + sb * 256u + lane * 4u;
+		v0 = vec4<f32>(state[base], state[base + 1u], state[base + 2u], state[base + 3u]);
+		let base1 = base + 128u;
+		v1 = vec4<f32>(state[base1], state[base1 + 1u], state[base1 + 2u], state[base1 + 3u]);
+	}
+	actTile256[act * 64u + lane] = v0;
+	actTile256[act * 64u + 32u + lane] = v1;
+}
+`,
+	}),
+	q6kBatchTile: createWGSLFragment({
+		name: 'q6kBatchTile',
+		source: /* wgsl */ `
+var<workgroup> actTile256F: array<f32, 2048>;
+
+fn loadActTile256F(local: u32, srcBase: u32, batch: u32, sb: u32) {
+	let act = local >> 5u;
+	let lane = local & 31u;
+	let dst = act * 256u + lane;
+	if (act < batch) {
+		let src = srcBase + act * shape.columns + sb * 256u + lane;
+		actTile256F[dst] = state[src];
+		actTile256F[dst + 32u] = state[src + 32u];
+		actTile256F[dst + 64u] = state[src + 64u];
+		actTile256F[dst + 96u] = state[src + 96u];
+		actTile256F[dst + 128u] = state[src + 128u];
+		actTile256F[dst + 160u] = state[src + 160u];
+		actTile256F[dst + 192u] = state[src + 192u];
+		actTile256F[dst + 224u] = state[src + 224u];
+	} else {
+		actTile256F[dst] = 0.0;
+		actTile256F[dst + 32u] = 0.0;
+		actTile256F[dst + 64u] = 0.0;
+		actTile256F[dst + 96u] = 0.0;
+		actTile256F[dst + 128u] = 0.0;
+		actTile256F[dst + 160u] = 0.0;
+		actTile256F[dst + 192u] = 0.0;
+		actTile256F[dst + 224u] = 0.0;
+	}
+}
+`,
+	}),
 	recurTile: createWGSLFragment({
 		name: 'recurTile',
 		source: /* wgsl */ `
@@ -8528,7 +8620,53 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sum = 0.0;
+		if (live) {
+			sum = dotRow(row, lane, shape.source);
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + row);
+		return;
+	}
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let src0 = shape.source + actBase * shape.columns;
+		var s0 = 0.0;
+		var s1 = 0.0;
+		var s2 = 0.0;
+		var s3 = 0.0;
+		var s4 = 0.0;
+		var s5 = 0.0;
+		var s6 = 0.0;
+		var s7 = 0.0;
+		if (live) {
+			for (var col = lane; col < shape.columns; col += 32u) {
+				let w = readWeight(row, col);
+				s0 = s0 + w * readState(src0 + col);
+				if (batch > 1u) { s1 = s1 + w * readState(src0 + shape.columns + col); }
+				if (batch > 2u) { s2 = s2 + w * readState(src0 + 2u * shape.columns + col); }
+				if (batch > 3u) { s3 = s3 + w * readState(src0 + 3u * shape.columns + col); }
+				if (batch > 4u) { s4 = s4 + w * readState(src0 + 4u * shape.columns + col); }
+				if (batch > 5u) { s5 = s5 + w * readState(src0 + 5u * shape.columns + col); }
+				if (batch > 6u) { s6 = s6 + w * readState(src0 + 6u * shape.columns + col); }
+				if (batch > 7u) { s7 = s7 + w * readState(src0 + 7u * shape.columns + col); }
+			}
+		}
+		writeRow(invocation, dispatch, live, s0, shape.destination + actBase * shape.stride + row);
+		if (batch > 1u) { writeRow(invocation, dispatch, live, s1, shape.destination + (actBase + 1u) * shape.stride + row); }
+		if (batch > 2u) { writeRow(invocation, dispatch, live, s2, shape.destination + (actBase + 2u) * shape.stride + row); }
+		if (batch > 3u) { writeRow(invocation, dispatch, live, s3, shape.destination + (actBase + 3u) * shape.stride + row); }
+		if (batch > 4u) { writeRow(invocation, dispatch, live, s4, shape.destination + (actBase + 4u) * shape.stride + row); }
+		if (batch > 5u) { writeRow(invocation, dispatch, live, s5, shape.destination + (actBase + 5u) * shape.stride + row); }
+		if (batch > 6u) { writeRow(invocation, dispatch, live, s6, shape.destination + (actBase + 6u) * shape.stride + row); }
+		if (batch > 7u) { writeRow(invocation, dispatch, live, s7, shape.destination + (actBase + 7u) * shape.stride + row); }
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -8540,7 +8678,7 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotF32,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeMultiplyDot,
+					WGSL_PLACE,
 				],
 			}),
 			gate: createWGSLProgram({
@@ -8568,7 +8706,128 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeGateDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sumGate = 0.0;
+		var sumUp = 0.0;
+		if (live) {
+			sumGate = dotRow(row, lane, shape.source);
+			sumUp = dotRow(row + shape.rows, lane, shape.source);
+		}
+		let g = reduceRow(invocation, dispatch, sumGate);
+		let u = reduceRow(invocation, dispatch, sumUp);
+		if (live && lane == 0u) {
+			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		}
+		return;
+	}
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let src0 = shape.source + actBase * shape.columns;
+		var g0 = 0.0;
+		var u0 = 0.0;
+		var g1 = 0.0;
+		var u1 = 0.0;
+		var g2 = 0.0;
+		var u2 = 0.0;
+		var g3 = 0.0;
+		var u3 = 0.0;
+		var g4 = 0.0;
+		var u4 = 0.0;
+		var g5 = 0.0;
+		var u5 = 0.0;
+		var g6 = 0.0;
+		var u6 = 0.0;
+		var g7 = 0.0;
+		var u7 = 0.0;
+		if (live) {
+			for (var col = lane; col < shape.columns; col += 32u) {
+				let wg = readWeight(row, col);
+				let wu = readWeight(row + shape.rows, col);
+				let x0 = readState(src0 + col);
+				g0 = g0 + wg * x0;
+				u0 = u0 + wu * x0;
+				if (batch > 1u) {
+					let x1 = readState(src0 + shape.columns + col);
+					g1 = g1 + wg * x1;
+					u1 = u1 + wu * x1;
+				}
+				if (batch > 2u) {
+					let x2 = readState(src0 + 2u * shape.columns + col);
+					g2 = g2 + wg * x2;
+					u2 = u2 + wu * x2;
+				}
+				if (batch > 3u) {
+					let x3 = readState(src0 + 3u * shape.columns + col);
+					g3 = g3 + wg * x3;
+					u3 = u3 + wu * x3;
+				}
+				if (batch > 4u) {
+					let x4 = readState(src0 + 4u * shape.columns + col);
+					g4 = g4 + wg * x4;
+					u4 = u4 + wu * x4;
+				}
+				if (batch > 5u) {
+					let x5 = readState(src0 + 5u * shape.columns + col);
+					g5 = g5 + wg * x5;
+					u5 = u5 + wu * x5;
+				}
+				if (batch > 6u) {
+					let x6 = readState(src0 + 6u * shape.columns + col);
+					g6 = g6 + wg * x6;
+					u6 = u6 + wu * x6;
+				}
+				if (batch > 7u) {
+					let x7 = readState(src0 + 7u * shape.columns + col);
+					g7 = g7 + wg * x7;
+					u7 = u7 + wu * x7;
+				}
+			}
+		}
+		let rg0 = reduceRow(invocation, dispatch, g0);
+		let ru0 = reduceRow(invocation, dispatch, u0);
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (batch > 1u) {
+			let rg1 = reduceRow(invocation, dispatch, g1);
+			let ru1 = reduceRow(invocation, dispatch, u1);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+		}
+		if (batch > 2u) {
+			let rg2 = reduceRow(invocation, dispatch, g2);
+			let ru2 = reduceRow(invocation, dispatch, u2);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+		}
+		if (batch > 3u) {
+			let rg3 = reduceRow(invocation, dispatch, g3);
+			let ru3 = reduceRow(invocation, dispatch, u3);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+		}
+		if (batch > 4u) {
+			let rg4 = reduceRow(invocation, dispatch, g4);
+			let ru4 = reduceRow(invocation, dispatch, u4);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+		}
+		if (batch > 5u) {
+			let rg5 = reduceRow(invocation, dispatch, g5);
+			let ru5 = reduceRow(invocation, dispatch, u5);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+		}
+		if (batch > 6u) {
+			let rg6 = reduceRow(invocation, dispatch, g6);
+			let ru6 = reduceRow(invocation, dispatch, u6);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+		}
+		if (batch > 7u) {
+			let rg7 = reduceRow(invocation, dispatch, g7);
+			let ru7 = reduceRow(invocation, dispatch, u7);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+		}
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -8580,7 +8839,7 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotF32,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeGateDot,
+					WGSL_PLACE,
 				],
 			}),
 		}),
@@ -8638,7 +8897,73 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sum = 0.0;
+		if (live) {
+			sum = dotRow(row, lane, shape.source);
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + row);
+		return;
+	}
+	let pairs = shape.columns >> 1u;
+	let baseWord = (shape.weights >> 2u) + row * pairs;
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var s0 = 0.0;
+		var s1 = 0.0;
+		var s2 = 0.0;
+		var s3 = 0.0;
+		var s4 = 0.0;
+		var s5 = 0.0;
+		var s6 = 0.0;
+		var s7 = 0.0;
+		for (var pairBase = 0u; pairBase < pairs; pairBase += 64u) {
+			loadActTileBF16(local, srcBase, batch, pairBase, pairs);
+			workgroupBarrier();
+			if (live) {
+				let p0 = pairBase + lane;
+				if (p0 < pairs) {
+					let w0 = widenBFloatPair(weights[baseWord + p0]);
+					s0 = s0 + dot(w0, actTileBF16[lane]);
+					s1 = s1 + dot(w0, actTileBF16[64u + lane]);
+					s2 = s2 + dot(w0, actTileBF16[128u + lane]);
+					s3 = s3 + dot(w0, actTileBF16[192u + lane]);
+					s4 = s4 + dot(w0, actTileBF16[256u + lane]);
+					s5 = s5 + dot(w0, actTileBF16[320u + lane]);
+					s6 = s6 + dot(w0, actTileBF16[384u + lane]);
+					s7 = s7 + dot(w0, actTileBF16[448u + lane]);
+				}
+				let p1 = p0 + 32u;
+				if (p1 < pairs) {
+					let w1 = widenBFloatPair(weights[baseWord + p1]);
+					s0 = s0 + dot(w1, actTileBF16[32u + lane]);
+					s1 = s1 + dot(w1, actTileBF16[96u + lane]);
+					s2 = s2 + dot(w1, actTileBF16[160u + lane]);
+					s3 = s3 + dot(w1, actTileBF16[224u + lane]);
+					s4 = s4 + dot(w1, actTileBF16[288u + lane]);
+					s5 = s5 + dot(w1, actTileBF16[352u + lane]);
+					s6 = s6 + dot(w1, actTileBF16[416u + lane]);
+					s7 = s7 + dot(w1, actTileBF16[480u + lane]);
+				}
+			}
+			workgroupBarrier();
+		}
+		writeRow(invocation, dispatch, live, s0, shape.destination + actBase * shape.stride + row);
+		if (batch > 1u) { writeRow(invocation, dispatch, live, s1, shape.destination + (actBase + 1u) * shape.stride + row); }
+		if (batch > 2u) { writeRow(invocation, dispatch, live, s2, shape.destination + (actBase + 2u) * shape.stride + row); }
+		if (batch > 3u) { writeRow(invocation, dispatch, live, s3, shape.destination + (actBase + 3u) * shape.stride + row); }
+		if (batch > 4u) { writeRow(invocation, dispatch, live, s4, shape.destination + (actBase + 4u) * shape.stride + row); }
+		if (batch > 5u) { writeRow(invocation, dispatch, live, s5, shape.destination + (actBase + 5u) * shape.stride + row); }
+		if (batch > 6u) { writeRow(invocation, dispatch, live, s6, shape.destination + (actBase + 6u) * shape.stride + row); }
+		if (batch > 7u) { writeRow(invocation, dispatch, live, s7, shape.destination + (actBase + 7u) * shape.stride + row); }
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -8649,7 +8974,8 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotBF16Fast,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeMultiplyDot,
+					FORWARD_FRAGMENTS.bf16BatchTile,
+					WGSL_PLACE,
 				],
 			}),
 			gate: createWGSLProgram({
@@ -8677,7 +9003,152 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeGateDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sumGate = 0.0;
+		var sumUp = 0.0;
+		if (live) {
+			sumGate = dotRow(row, lane, shape.source);
+			sumUp = dotRow(row + shape.rows, lane, shape.source);
+		}
+		let g = reduceRow(invocation, dispatch, sumGate);
+		let u = reduceRow(invocation, dispatch, sumUp);
+		if (live && lane == 0u) {
+			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		}
+		return;
+	}
+	let pairs = shape.columns >> 1u;
+	let gBase = (shape.weights >> 2u) + row * pairs;
+	let uBase = (shape.weights >> 2u) + (row + shape.rows) * pairs;
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var g0 = 0.0;
+		var u0 = 0.0;
+		var g1 = 0.0;
+		var u1 = 0.0;
+		var g2 = 0.0;
+		var u2 = 0.0;
+		var g3 = 0.0;
+		var u3 = 0.0;
+		var g4 = 0.0;
+		var u4 = 0.0;
+		var g5 = 0.0;
+		var u5 = 0.0;
+		var g6 = 0.0;
+		var u6 = 0.0;
+		var g7 = 0.0;
+		var u7 = 0.0;
+		for (var pairBase = 0u; pairBase < pairs; pairBase += 64u) {
+			loadActTileBF16(local, srcBase, batch, pairBase, pairs);
+			workgroupBarrier();
+			if (live) {
+				let p0 = pairBase + lane;
+				if (p0 < pairs) {
+					let wg0 = widenBFloatPair(weights[gBase + p0]);
+					let wu0 = widenBFloatPair(weights[uBase + p0]);
+					let x0 = actTileBF16[lane];
+					g0 = g0 + dot(wg0, x0);
+					u0 = u0 + dot(wu0, x0);
+					let x1 = actTileBF16[64u + lane];
+					g1 = g1 + dot(wg0, x1);
+					u1 = u1 + dot(wu0, x1);
+					let x2 = actTileBF16[128u + lane];
+					g2 = g2 + dot(wg0, x2);
+					u2 = u2 + dot(wu0, x2);
+					let x3 = actTileBF16[192u + lane];
+					g3 = g3 + dot(wg0, x3);
+					u3 = u3 + dot(wu0, x3);
+					let x4 = actTileBF16[256u + lane];
+					g4 = g4 + dot(wg0, x4);
+					u4 = u4 + dot(wu0, x4);
+					let x5 = actTileBF16[320u + lane];
+					g5 = g5 + dot(wg0, x5);
+					u5 = u5 + dot(wu0, x5);
+					let x6 = actTileBF16[384u + lane];
+					g6 = g6 + dot(wg0, x6);
+					u6 = u6 + dot(wu0, x6);
+					let x7 = actTileBF16[448u + lane];
+					g7 = g7 + dot(wg0, x7);
+					u7 = u7 + dot(wu0, x7);
+				}
+				let p1 = p0 + 32u;
+				if (p1 < pairs) {
+					let wg1 = widenBFloatPair(weights[gBase + p1]);
+					let wu1 = widenBFloatPair(weights[uBase + p1]);
+					let y0 = actTileBF16[32u + lane];
+					g0 = g0 + dot(wg1, y0);
+					u0 = u0 + dot(wu1, y0);
+					let y1 = actTileBF16[96u + lane];
+					g1 = g1 + dot(wg1, y1);
+					u1 = u1 + dot(wu1, y1);
+					let y2 = actTileBF16[160u + lane];
+					g2 = g2 + dot(wg1, y2);
+					u2 = u2 + dot(wu1, y2);
+					let y3 = actTileBF16[224u + lane];
+					g3 = g3 + dot(wg1, y3);
+					u3 = u3 + dot(wu1, y3);
+					let y4 = actTileBF16[288u + lane];
+					g4 = g4 + dot(wg1, y4);
+					u4 = u4 + dot(wu1, y4);
+					let y5 = actTileBF16[352u + lane];
+					g5 = g5 + dot(wg1, y5);
+					u5 = u5 + dot(wu1, y5);
+					let y6 = actTileBF16[416u + lane];
+					g6 = g6 + dot(wg1, y6);
+					u6 = u6 + dot(wu1, y6);
+					let y7 = actTileBF16[480u + lane];
+					g7 = g7 + dot(wg1, y7);
+					u7 = u7 + dot(wu1, y7);
+				}
+			}
+			workgroupBarrier();
+		}
+		let rg0 = reduceRow(invocation, dispatch, g0);
+		let ru0 = reduceRow(invocation, dispatch, u0);
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (batch > 1u) {
+			let rg1 = reduceRow(invocation, dispatch, g1);
+			let ru1 = reduceRow(invocation, dispatch, u1);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+		}
+		if (batch > 2u) {
+			let rg2 = reduceRow(invocation, dispatch, g2);
+			let ru2 = reduceRow(invocation, dispatch, u2);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+		}
+		if (batch > 3u) {
+			let rg3 = reduceRow(invocation, dispatch, g3);
+			let ru3 = reduceRow(invocation, dispatch, u3);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+		}
+		if (batch > 4u) {
+			let rg4 = reduceRow(invocation, dispatch, g4);
+			let ru4 = reduceRow(invocation, dispatch, u4);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+		}
+		if (batch > 5u) {
+			let rg5 = reduceRow(invocation, dispatch, g5);
+			let ru5 = reduceRow(invocation, dispatch, u5);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+		}
+		if (batch > 6u) {
+			let rg6 = reduceRow(invocation, dispatch, g6);
+			let ru6 = reduceRow(invocation, dispatch, u6);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+		}
+		if (batch > 7u) {
+			let rg7 = reduceRow(invocation, dispatch, g7);
+			let ru7 = reduceRow(invocation, dispatch, u7);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+		}
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -8688,7 +9159,8 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotBF16Fast,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeGateDot,
+					FORWARD_FRAGMENTS.bf16BatchTile,
+					WGSL_PLACE,
 				],
 			}),
 		}),
@@ -9183,7 +9655,79 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sum = 0.0;
+		if (live) {
+			sum = dotRow(row, lane, shape.source);
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + row);
+		return;
+	}
+	let sbs = shape.columns / 256u;
+	let rowWord = (shape.weights >> 2u) + row * sbs * 36u;
+	let run = lane / 8u;
+	let k = lane & 7u;
+	let idxLow = run * 16u + k;
+	let idxHigh = idxLow + 8u;
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var s0 = 0.0;
+		var s1 = 0.0;
+		var s2 = 0.0;
+		var s3 = 0.0;
+		var s4 = 0.0;
+		var s5 = 0.0;
+		var s6 = 0.0;
+		var s7 = 0.0;
+		for (var sb = 0u; sb < sbs; sb += 1u) {
+			loadActTile256(local, srcBase, batch, sb);
+			workgroupBarrier();
+			if (live) {
+				let sw = rowWord + sb * 36u;
+				let w0 = weights[sw];
+				let d = widenHalf(w0 & 0xffffu);
+				let dmin = widenHalf(w0 >> 16u);
+				let w1 = weights[sw + 1u];
+				let w2 = weights[sw + 2u];
+				let w3 = weights[sw + 3u];
+				let pmLow = unpackScaleMin(w1, w2, w3, 2u * run);
+				let pmHigh = unpackScaleMin(w1, w2, w3, 2u * run + 1u);
+				let spLow = d * f32(pmLow.x);
+				let shLow = vec4<f32>(dmin * f32(pmLow.y));
+				let spHigh = d * f32(pmHigh.x);
+				let shHigh = vec4<f32>(dmin * f32(pmHigh.y));
+				let qword = weights[sw + 4u + lane];
+				let q4l = vec4<f32>(f32(qword & 0xfu), f32((qword >> 8u) & 0xfu), f32((qword >> 16u) & 0xfu), f32((qword >> 24u) & 0xfu));
+				let q4h = vec4<f32>(f32((qword >> 4u) & 0xfu), f32((qword >> 12u) & 0xfu), f32((qword >> 20u) & 0xfu), f32((qword >> 28u) & 0xfu));
+				let wl = spLow * q4l - shLow;
+				let wh = spHigh * q4h - shHigh;
+				s0 = s0 + dot(wl, actTile256[idxLow]) + dot(wh, actTile256[idxHigh]);
+				s1 = s1 + dot(wl, actTile256[64u + idxLow]) + dot(wh, actTile256[64u + idxHigh]);
+				s2 = s2 + dot(wl, actTile256[128u + idxLow]) + dot(wh, actTile256[128u + idxHigh]);
+				s3 = s3 + dot(wl, actTile256[192u + idxLow]) + dot(wh, actTile256[192u + idxHigh]);
+				s4 = s4 + dot(wl, actTile256[256u + idxLow]) + dot(wh, actTile256[256u + idxHigh]);
+				s5 = s5 + dot(wl, actTile256[320u + idxLow]) + dot(wh, actTile256[320u + idxHigh]);
+				s6 = s6 + dot(wl, actTile256[384u + idxLow]) + dot(wh, actTile256[384u + idxHigh]);
+				s7 = s7 + dot(wl, actTile256[448u + idxLow]) + dot(wh, actTile256[448u + idxHigh]);
+			}
+			workgroupBarrier();
+		}
+		writeRow(invocation, dispatch, live, s0, shape.destination + actBase * shape.stride + row);
+		if (batch > 1u) { writeRow(invocation, dispatch, live, s1, shape.destination + (actBase + 1u) * shape.stride + row); }
+		if (batch > 2u) { writeRow(invocation, dispatch, live, s2, shape.destination + (actBase + 2u) * shape.stride + row); }
+		if (batch > 3u) { writeRow(invocation, dispatch, live, s3, shape.destination + (actBase + 3u) * shape.stride + row); }
+		if (batch > 4u) { writeRow(invocation, dispatch, live, s4, shape.destination + (actBase + 4u) * shape.stride + row); }
+		if (batch > 5u) { writeRow(invocation, dispatch, live, s5, shape.destination + (actBase + 5u) * shape.stride + row); }
+		if (batch > 6u) { writeRow(invocation, dispatch, live, s6, shape.destination + (actBase + 6u) * shape.stride + row); }
+		if (batch > 7u) { writeRow(invocation, dispatch, live, s7, shape.destination + (actBase + 7u) * shape.stride + row); }
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -9195,7 +9739,8 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.q4kWords,
 					FORWARD_FRAGMENTS.dotQ4_KFast,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeMultiplyDot,
+					FORWARD_FRAGMENTS.q4kBatchTile,
+					WGSL_PLACE,
 				],
 			}),
 			gate: createWGSLProgram({
@@ -9223,7 +9768,161 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeGateDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sumGate = 0.0;
+		var sumUp = 0.0;
+		if (live) {
+			sumGate = dotRow(row, lane, shape.source);
+			sumUp = dotRow(row + shape.rows, lane, shape.source);
+		}
+		let g = reduceRow(invocation, dispatch, sumGate);
+		let u = reduceRow(invocation, dispatch, sumUp);
+		if (live && lane == 0u) {
+			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		}
+		return;
+	}
+	let sbs = shape.columns / 256u;
+	let rowStride = sbs * 36u;
+	let gWord = (shape.weights >> 2u) + row * rowStride;
+	let uWord = (shape.weights >> 2u) + (row + shape.rows) * rowStride;
+	let run = lane / 8u;
+	let k = lane & 7u;
+	let idxLow = run * 16u + k;
+	let idxHigh = idxLow + 8u;
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var g0 = 0.0;
+		var u0 = 0.0;
+		var g1 = 0.0;
+		var u1 = 0.0;
+		var g2 = 0.0;
+		var u2 = 0.0;
+		var g3 = 0.0;
+		var u3 = 0.0;
+		var g4 = 0.0;
+		var u4 = 0.0;
+		var g5 = 0.0;
+		var u5 = 0.0;
+		var g6 = 0.0;
+		var u6 = 0.0;
+		var g7 = 0.0;
+		var u7 = 0.0;
+		for (var sb = 0u; sb < sbs; sb += 1u) {
+			loadActTile256(local, srcBase, batch, sb);
+			workgroupBarrier();
+			if (live) {
+				let swG = gWord + sb * 36u;
+				let gw0 = weights[swG];
+				let gd = widenHalf(gw0 & 0xffffu);
+				let gdmin = widenHalf(gw0 >> 16u);
+				let gw1 = weights[swG + 1u];
+				let gw2 = weights[swG + 2u];
+				let gw3 = weights[swG + 3u];
+				let gpmLow = unpackScaleMin(gw1, gw2, gw3, 2u * run);
+				let gpmHigh = unpackScaleMin(gw1, gw2, gw3, 2u * run + 1u);
+				let gq = weights[swG + 4u + lane];
+				let gq4l = vec4<f32>(f32(gq & 0xfu), f32((gq >> 8u) & 0xfu), f32((gq >> 16u) & 0xfu), f32((gq >> 24u) & 0xfu));
+				let gq4h = vec4<f32>(f32((gq >> 4u) & 0xfu), f32((gq >> 12u) & 0xfu), f32((gq >> 20u) & 0xfu), f32((gq >> 28u) & 0xfu));
+				let wlG = (gd * f32(gpmLow.x)) * gq4l - vec4<f32>(gdmin * f32(gpmLow.y));
+				let whG = (gd * f32(gpmHigh.x)) * gq4h - vec4<f32>(gdmin * f32(gpmHigh.y));
+
+				let swU = uWord + sb * 36u;
+				let uw0 = weights[swU];
+				let ud = widenHalf(uw0 & 0xffffu);
+				let udmin = widenHalf(uw0 >> 16u);
+				let uw1 = weights[swU + 1u];
+				let uw2 = weights[swU + 2u];
+				let uw3 = weights[swU + 3u];
+				let upmLow = unpackScaleMin(uw1, uw2, uw3, 2u * run);
+				let upmHigh = unpackScaleMin(uw1, uw2, uw3, 2u * run + 1u);
+				let uq = weights[swU + 4u + lane];
+				let uq4l = vec4<f32>(f32(uq & 0xfu), f32((uq >> 8u) & 0xfu), f32((uq >> 16u) & 0xfu), f32((uq >> 24u) & 0xfu));
+				let uq4h = vec4<f32>(f32((uq >> 4u) & 0xfu), f32((uq >> 12u) & 0xfu), f32((uq >> 20u) & 0xfu), f32((uq >> 28u) & 0xfu));
+				let wlU = (ud * f32(upmLow.x)) * uq4l - vec4<f32>(udmin * f32(upmLow.y));
+				let whU = (ud * f32(upmHigh.x)) * uq4h - vec4<f32>(udmin * f32(upmHigh.y));
+
+				let xl0 = actTile256[idxLow];
+				let xh0 = actTile256[idxHigh];
+				g0 = g0 + dot(wlG, xl0) + dot(whG, xh0);
+				u0 = u0 + dot(wlU, xl0) + dot(whU, xh0);
+				let xl1 = actTile256[64u + idxLow];
+				let xh1 = actTile256[64u + idxHigh];
+				g1 = g1 + dot(wlG, xl1) + dot(whG, xh1);
+				u1 = u1 + dot(wlU, xl1) + dot(whU, xh1);
+				let xl2 = actTile256[128u + idxLow];
+				let xh2 = actTile256[128u + idxHigh];
+				g2 = g2 + dot(wlG, xl2) + dot(whG, xh2);
+				u2 = u2 + dot(wlU, xl2) + dot(whU, xh2);
+				let xl3 = actTile256[192u + idxLow];
+				let xh3 = actTile256[192u + idxHigh];
+				g3 = g3 + dot(wlG, xl3) + dot(whG, xh3);
+				u3 = u3 + dot(wlU, xl3) + dot(whU, xh3);
+				let xl4 = actTile256[256u + idxLow];
+				let xh4 = actTile256[256u + idxHigh];
+				g4 = g4 + dot(wlG, xl4) + dot(whG, xh4);
+				u4 = u4 + dot(wlU, xl4) + dot(whU, xh4);
+				let xl5 = actTile256[320u + idxLow];
+				let xh5 = actTile256[320u + idxHigh];
+				g5 = g5 + dot(wlG, xl5) + dot(whG, xh5);
+				u5 = u5 + dot(wlU, xl5) + dot(whU, xh5);
+				let xl6 = actTile256[384u + idxLow];
+				let xh6 = actTile256[384u + idxHigh];
+				g6 = g6 + dot(wlG, xl6) + dot(whG, xh6);
+				u6 = u6 + dot(wlU, xl6) + dot(whU, xh6);
+				let xl7 = actTile256[448u + idxLow];
+				let xh7 = actTile256[448u + idxHigh];
+				g7 = g7 + dot(wlG, xl7) + dot(whG, xh7);
+				u7 = u7 + dot(wlU, xl7) + dot(whU, xh7);
+			}
+			workgroupBarrier();
+		}
+		let rg0 = reduceRow(invocation, dispatch, g0);
+		let ru0 = reduceRow(invocation, dispatch, u0);
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (batch > 1u) {
+			let rg1 = reduceRow(invocation, dispatch, g1);
+			let ru1 = reduceRow(invocation, dispatch, u1);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+		}
+		if (batch > 2u) {
+			let rg2 = reduceRow(invocation, dispatch, g2);
+			let ru2 = reduceRow(invocation, dispatch, u2);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+		}
+		if (batch > 3u) {
+			let rg3 = reduceRow(invocation, dispatch, g3);
+			let ru3 = reduceRow(invocation, dispatch, u3);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+		}
+		if (batch > 4u) {
+			let rg4 = reduceRow(invocation, dispatch, g4);
+			let ru4 = reduceRow(invocation, dispatch, u4);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+		}
+		if (batch > 5u) {
+			let rg5 = reduceRow(invocation, dispatch, g5);
+			let ru5 = reduceRow(invocation, dispatch, u5);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+		}
+		if (batch > 6u) {
+			let rg6 = reduceRow(invocation, dispatch, g6);
+			let ru6 = reduceRow(invocation, dispatch, u6);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+		}
+		if (batch > 7u) {
+			let rg7 = reduceRow(invocation, dispatch, g7);
+			let ru7 = reduceRow(invocation, dispatch, u7);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+		}
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -9235,7 +9934,8 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.q4kWords,
 					FORWARD_FRAGMENTS.dotQ4_KFast,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeGateDot,
+					FORWARD_FRAGMENTS.q4kBatchTile,
+					WGSL_PLACE,
 				],
 			}),
 		}),
@@ -9293,7 +9993,90 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeMultiplyDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sum = 0.0;
+		if (live) {
+			sum = dotRow(row, lane, shape.source);
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + row);
+		return;
+	}
+	let sbs = shape.columns / 256u;
+	let rowByte = shape.weights + row * sbs * 210u;
+	let scShift = (lane >> 4u) * 8u;
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var s0 = 0.0;
+		var s1 = 0.0;
+		var s2 = 0.0;
+		var s3 = 0.0;
+		var s4 = 0.0;
+		var s5 = 0.0;
+		var s6 = 0.0;
+		var s7 = 0.0;
+		for (var sb = 0u; sb < sbs; sb += 1u) {
+			loadActTile256F(local, srcBase, batch, sb);
+			workgroupBarrier();
+			if (live) {
+				let st = rowByte + sb * 210u;
+				let d = widenHalf(readHalfAligned(st + 208u));
+				let wA0 = readByte(st + lane);
+				let wA1 = readByte(st + 32u + lane);
+				let wB0 = readByte(st + 64u + lane);
+				let wB1 = readByte(st + 96u + lane);
+				let qh0 = readByte(st + 128u + lane);
+				let qh1 = readByte(st + 160u + lane);
+				let f0 = f32(signByte((readHalfAligned(st + 192u) >> scShift) & 0xffu));
+				let f1 = f32(signByte((readHalfAligned(st + 194u) >> scShift) & 0xffu));
+				let f2 = f32(signByte((readHalfAligned(st + 196u) >> scShift) & 0xffu));
+				let f3 = f32(signByte((readHalfAligned(st + 198u) >> scShift) & 0xffu));
+				let f4 = f32(signByte((readHalfAligned(st + 200u) >> scShift) & 0xffu));
+				let f5 = f32(signByte((readHalfAligned(st + 202u) >> scShift) & 0xffu));
+				let f6 = f32(signByte((readHalfAligned(st + 204u) >> scShift) & 0xffu));
+				let f7 = f32(signByte((readHalfAligned(st + 206u) >> scShift) & 0xffu));
+				let q0 = f0 * f32(i32((wA0 & 0xfu) | ((qh0 & 3u) << 4u)) - 32);
+				let q1 = f1 * f32(i32((wA1 & 0xfu) | (((qh0 >> 2u) & 3u) << 4u)) - 32);
+				let q2 = f2 * f32(i32((wA0 >> 4u) | (((qh0 >> 4u) & 3u) << 4u)) - 32);
+				let q3 = f3 * f32(i32((wA1 >> 4u) | (((qh0 >> 6u) & 3u) << 4u)) - 32);
+				let q4 = f4 * f32(i32((wB0 & 0xfu) | ((qh1 & 3u) << 4u)) - 32);
+				let q5 = f5 * f32(i32((wB1 & 0xfu) | (((qh1 >> 2u) & 3u) << 4u)) - 32);
+				let q6 = f6 * f32(i32((wB0 >> 4u) | (((qh1 >> 4u) & 3u) << 4u)) - 32);
+				let q7 = f7 * f32(i32((wB1 >> 4u) | (((qh1 >> 6u) & 3u) << 4u)) - 32);
+				let a0 = lane;
+				s0 = s0 + d * (q0 * actTile256F[a0] + q1 * actTile256F[a0 + 32u] + q2 * actTile256F[a0 + 64u] + q3 * actTile256F[a0 + 96u] + q4 * actTile256F[a0 + 128u] + q5 * actTile256F[a0 + 160u] + q6 * actTile256F[a0 + 192u] + q7 * actTile256F[a0 + 224u]);
+				let a1 = 256u + lane;
+				s1 = s1 + d * (q0 * actTile256F[a1] + q1 * actTile256F[a1 + 32u] + q2 * actTile256F[a1 + 64u] + q3 * actTile256F[a1 + 96u] + q4 * actTile256F[a1 + 128u] + q5 * actTile256F[a1 + 160u] + q6 * actTile256F[a1 + 192u] + q7 * actTile256F[a1 + 224u]);
+				let a2 = 512u + lane;
+				s2 = s2 + d * (q0 * actTile256F[a2] + q1 * actTile256F[a2 + 32u] + q2 * actTile256F[a2 + 64u] + q3 * actTile256F[a2 + 96u] + q4 * actTile256F[a2 + 128u] + q5 * actTile256F[a2 + 160u] + q6 * actTile256F[a2 + 192u] + q7 * actTile256F[a2 + 224u]);
+				let a3 = 768u + lane;
+				s3 = s3 + d * (q0 * actTile256F[a3] + q1 * actTile256F[a3 + 32u] + q2 * actTile256F[a3 + 64u] + q3 * actTile256F[a3 + 96u] + q4 * actTile256F[a3 + 128u] + q5 * actTile256F[a3 + 160u] + q6 * actTile256F[a3 + 192u] + q7 * actTile256F[a3 + 224u]);
+				let a4 = 1024u + lane;
+				s4 = s4 + d * (q0 * actTile256F[a4] + q1 * actTile256F[a4 + 32u] + q2 * actTile256F[a4 + 64u] + q3 * actTile256F[a4 + 96u] + q4 * actTile256F[a4 + 128u] + q5 * actTile256F[a4 + 160u] + q6 * actTile256F[a4 + 192u] + q7 * actTile256F[a4 + 224u]);
+				let a5 = 1280u + lane;
+				s5 = s5 + d * (q0 * actTile256F[a5] + q1 * actTile256F[a5 + 32u] + q2 * actTile256F[a5 + 64u] + q3 * actTile256F[a5 + 96u] + q4 * actTile256F[a5 + 128u] + q5 * actTile256F[a5 + 160u] + q6 * actTile256F[a5 + 192u] + q7 * actTile256F[a5 + 224u]);
+				let a6 = 1536u + lane;
+				s6 = s6 + d * (q0 * actTile256F[a6] + q1 * actTile256F[a6 + 32u] + q2 * actTile256F[a6 + 64u] + q3 * actTile256F[a6 + 96u] + q4 * actTile256F[a6 + 128u] + q5 * actTile256F[a6 + 160u] + q6 * actTile256F[a6 + 192u] + q7 * actTile256F[a6 + 224u]);
+				let a7 = 1792u + lane;
+				s7 = s7 + d * (q0 * actTile256F[a7] + q1 * actTile256F[a7 + 32u] + q2 * actTile256F[a7 + 64u] + q3 * actTile256F[a7 + 96u] + q4 * actTile256F[a7 + 128u] + q5 * actTile256F[a7 + 160u] + q6 * actTile256F[a7 + 192u] + q7 * actTile256F[a7 + 224u]);
+			}
+			workgroupBarrier();
+		}
+		writeRow(invocation, dispatch, live, s0, shape.destination + actBase * shape.stride + row);
+		if (batch > 1u) { writeRow(invocation, dispatch, live, s1, shape.destination + (actBase + 1u) * shape.stride + row); }
+		if (batch > 2u) { writeRow(invocation, dispatch, live, s2, shape.destination + (actBase + 2u) * shape.stride + row); }
+		if (batch > 3u) { writeRow(invocation, dispatch, live, s3, shape.destination + (actBase + 3u) * shape.stride + row); }
+		if (batch > 4u) { writeRow(invocation, dispatch, live, s4, shape.destination + (actBase + 4u) * shape.stride + row); }
+		if (batch > 5u) { writeRow(invocation, dispatch, live, s5, shape.destination + (actBase + 5u) * shape.stride + row); }
+		if (batch > 6u) { writeRow(invocation, dispatch, live, s6, shape.destination + (actBase + 6u) * shape.stride + row); }
+		if (batch > 7u) { writeRow(invocation, dispatch, live, s7, shape.destination + (actBase + 7u) * shape.stride + row); }
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -9305,7 +10088,8 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotQ6_KFast,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeMultiplyDot,
+					FORWARD_FRAGMENTS.q6kBatchTile,
+					WGSL_PLACE,
 				],
 			}),
 			gate: createWGSLProgram({
@@ -9333,7 +10117,153 @@ export const FORWARD_FAMILIES: {
 				entry: {
 					name: 'main',
 					size: [256, 1, 1],
-					source: '\tdecodeGateDot(invocation, dispatch);',
+					source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	if (shape.count == 1u) {
+		var sumGate = 0.0;
+		var sumUp = 0.0;
+		if (live) {
+			sumGate = dotRow(row, lane, shape.source);
+			sumUp = dotRow(row + shape.rows, lane, shape.source);
+		}
+		let g = reduceRow(invocation, dispatch, sumGate);
+		let u = reduceRow(invocation, dispatch, sumUp);
+		if (live && lane == 0u) {
+			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		}
+		return;
+	}
+	let sbs = shape.columns / 256u;
+	let rowBytes = sbs * 210u;
+	let gByte = shape.weights + row * rowBytes;
+	let uByte = shape.weights + (row + shape.rows) * rowBytes;
+	let scShift = (lane >> 4u) * 8u;
+	for (var actBase = 0u; actBase < shape.count; actBase += 8u) {
+		let batch = min(8u, shape.count - actBase);
+		let srcBase = shape.source + actBase * shape.columns;
+		var g0 = 0.0;
+		var u0 = 0.0;
+		var g1 = 0.0;
+		var u1 = 0.0;
+		var g2 = 0.0;
+		var u2 = 0.0;
+		var g3 = 0.0;
+		var u3 = 0.0;
+		var g4 = 0.0;
+		var u4 = 0.0;
+		var g5 = 0.0;
+		var u5 = 0.0;
+		var g6 = 0.0;
+		var u6 = 0.0;
+		var g7 = 0.0;
+		var u7 = 0.0;
+		for (var sb = 0u; sb < sbs; sb += 1u) {
+			loadActTile256F(local, srcBase, batch, sb);
+			workgroupBarrier();
+			if (live) {
+				let gSt = gByte + sb * 210u;
+				let gd = widenHalf(readHalfAligned(gSt + 208u));
+				let gA0 = readByte(gSt + lane);
+				let gA1 = readByte(gSt + 32u + lane);
+				let gB0 = readByte(gSt + 64u + lane);
+				let gB1 = readByte(gSt + 96u + lane);
+				let gqh0 = readByte(gSt + 128u + lane);
+				let gqh1 = readByte(gSt + 160u + lane);
+				let gq0 = f32(signByte((readHalfAligned(gSt + 192u) >> scShift) & 0xffu)) * f32(i32((gA0 & 0xfu) | ((gqh0 & 3u) << 4u)) - 32);
+				let gq1 = f32(signByte((readHalfAligned(gSt + 194u) >> scShift) & 0xffu)) * f32(i32((gA1 & 0xfu) | (((gqh0 >> 2u) & 3u) << 4u)) - 32);
+				let gq2 = f32(signByte((readHalfAligned(gSt + 196u) >> scShift) & 0xffu)) * f32(i32((gA0 >> 4u) | (((gqh0 >> 4u) & 3u) << 4u)) - 32);
+				let gq3 = f32(signByte((readHalfAligned(gSt + 198u) >> scShift) & 0xffu)) * f32(i32((gA1 >> 4u) | (((gqh0 >> 6u) & 3u) << 4u)) - 32);
+				let gq4 = f32(signByte((readHalfAligned(gSt + 200u) >> scShift) & 0xffu)) * f32(i32((gB0 & 0xfu) | ((gqh1 & 3u) << 4u)) - 32);
+				let gq5 = f32(signByte((readHalfAligned(gSt + 202u) >> scShift) & 0xffu)) * f32(i32((gB1 & 0xfu) | (((gqh1 >> 2u) & 3u) << 4u)) - 32);
+				let gq6 = f32(signByte((readHalfAligned(gSt + 204u) >> scShift) & 0xffu)) * f32(i32((gB0 >> 4u) | (((gqh1 >> 4u) & 3u) << 4u)) - 32);
+				let gq7 = f32(signByte((readHalfAligned(gSt + 206u) >> scShift) & 0xffu)) * f32(i32((gB1 >> 4u) | (((gqh1 >> 6u) & 3u) << 4u)) - 32);
+
+				let uSt = uByte + sb * 210u;
+				let ud = widenHalf(readHalfAligned(uSt + 208u));
+				let uA0 = readByte(uSt + lane);
+				let uA1 = readByte(uSt + 32u + lane);
+				let uB0 = readByte(uSt + 64u + lane);
+				let uB1 = readByte(uSt + 96u + lane);
+				let uqh0 = readByte(uSt + 128u + lane);
+				let uqh1 = readByte(uSt + 160u + lane);
+				let uq0 = f32(signByte((readHalfAligned(uSt + 192u) >> scShift) & 0xffu)) * f32(i32((uA0 & 0xfu) | ((uqh0 & 3u) << 4u)) - 32);
+				let uq1 = f32(signByte((readHalfAligned(uSt + 194u) >> scShift) & 0xffu)) * f32(i32((uA1 & 0xfu) | (((uqh0 >> 2u) & 3u) << 4u)) - 32);
+				let uq2 = f32(signByte((readHalfAligned(uSt + 196u) >> scShift) & 0xffu)) * f32(i32((uA0 >> 4u) | (((uqh0 >> 4u) & 3u) << 4u)) - 32);
+				let uq3 = f32(signByte((readHalfAligned(uSt + 198u) >> scShift) & 0xffu)) * f32(i32((uA1 >> 4u) | (((uqh0 >> 6u) & 3u) << 4u)) - 32);
+				let uq4 = f32(signByte((readHalfAligned(uSt + 200u) >> scShift) & 0xffu)) * f32(i32((uB0 & 0xfu) | ((uqh1 & 3u) << 4u)) - 32);
+				let uq5 = f32(signByte((readHalfAligned(uSt + 202u) >> scShift) & 0xffu)) * f32(i32((uB1 & 0xfu) | (((uqh1 >> 2u) & 3u) << 4u)) - 32);
+				let uq6 = f32(signByte((readHalfAligned(uSt + 204u) >> scShift) & 0xffu)) * f32(i32((uB0 >> 4u) | (((uqh1 >> 4u) & 3u) << 4u)) - 32);
+				let uq7 = f32(signByte((readHalfAligned(uSt + 206u) >> scShift) & 0xffu)) * f32(i32((uB1 >> 4u) | (((uqh1 >> 6u) & 3u) << 4u)) - 32);
+
+				for (var a = 0u; a < 8u; a += 1u) {
+					let ab = a * 256u + lane;
+					let x0 = actTile256F[ab];
+					let x1 = actTile256F[ab + 32u];
+					let x2 = actTile256F[ab + 64u];
+					let x3 = actTile256F[ab + 96u];
+					let x4 = actTile256F[ab + 128u];
+					let x5 = actTile256F[ab + 160u];
+					let x6 = actTile256F[ab + 192u];
+					let x7 = actTile256F[ab + 224u];
+					let gAcc = gd * (gq0 * x0 + gq1 * x1 + gq2 * x2 + gq3 * x3 + gq4 * x4 + gq5 * x5 + gq6 * x6 + gq7 * x7);
+					let uAcc = ud * (uq0 * x0 + uq1 * x1 + uq2 * x2 + uq3 * x3 + uq4 * x4 + uq5 * x5 + uq6 * x6 + uq7 * x7);
+					switch a {
+						case 0u: { g0 = g0 + gAcc; u0 = u0 + uAcc; }
+						case 1u: { g1 = g1 + gAcc; u1 = u1 + uAcc; }
+						case 2u: { g2 = g2 + gAcc; u2 = u2 + uAcc; }
+						case 3u: { g3 = g3 + gAcc; u3 = u3 + uAcc; }
+						case 4u: { g4 = g4 + gAcc; u4 = u4 + uAcc; }
+						case 5u: { g5 = g5 + gAcc; u5 = u5 + uAcc; }
+						case 6u: { g6 = g6 + gAcc; u6 = u6 + uAcc; }
+						default: { g7 = g7 + gAcc; u7 = u7 + uAcc; }
+					}
+				}
+			}
+			workgroupBarrier();
+		}
+		let rg0 = reduceRow(invocation, dispatch, g0);
+		let ru0 = reduceRow(invocation, dispatch, u0);
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (batch > 1u) {
+			let rg1 = reduceRow(invocation, dispatch, g1);
+			let ru1 = reduceRow(invocation, dispatch, u1);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+		}
+		if (batch > 2u) {
+			let rg2 = reduceRow(invocation, dispatch, g2);
+			let ru2 = reduceRow(invocation, dispatch, u2);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+		}
+		if (batch > 3u) {
+			let rg3 = reduceRow(invocation, dispatch, g3);
+			let ru3 = reduceRow(invocation, dispatch, u3);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+		}
+		if (batch > 4u) {
+			let rg4 = reduceRow(invocation, dispatch, g4);
+			let ru4 = reduceRow(invocation, dispatch, u4);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+		}
+		if (batch > 5u) {
+			let rg5 = reduceRow(invocation, dispatch, g5);
+			let ru5 = reduceRow(invocation, dispatch, u5);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+		}
+		if (batch > 6u) {
+			let rg6 = reduceRow(invocation, dispatch, g6);
+			let ru6 = reduceRow(invocation, dispatch, u6);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+		}
+		if (batch > 7u) {
+			let rg7 = reduceRow(invocation, dispatch, g7);
+			let ru7 = reduceRow(invocation, dispatch, u7);
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+		}
+	}
+`,
 				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
@@ -9345,7 +10275,8 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotQ6_KFast,
 					FORWARD_FRAGMENTS.rowFast,
-					FORWARD_FRAGMENTS.decodeGateDot,
+					FORWARD_FRAGMENTS.q6kBatchTile,
+					WGSL_PLACE,
 				],
 			}),
 		}),

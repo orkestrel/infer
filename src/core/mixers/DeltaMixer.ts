@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterInterface,
 	AdapterTarget,
@@ -15,6 +16,7 @@ import type {
 	SectionInterface,
 	WeightLayout,
 } from '../types.js'
+import { isObject, optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
 import { CONVOLUTION_TAPS, DELTA_WY_CHUNK } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
@@ -87,8 +89,54 @@ export class DeltaMixer implements MixerInterface {
 	 * weights sit in the context's memory
 	 */
 	constructor(options: MixerOptions) {
-		const { context, executor, weights } = options
-		const { delta } = context.architecture
+		const { context, executor, weights } = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+			} satisfies OptionFieldsFor<MixerOptions>,
+			{
+				door: 'DeltaMixer',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'DeltaMixer')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					if (candidate.context.architecture.delta === undefined) {
+						throw new InferError('The architecture has no delta blocks for a delta mixer to run.', {
+							code: 'ARGUMENT',
+						})
+					}
+				},
+			},
+		)
+		const delta = context.architecture.delta
 		if (delta === undefined) {
 			throw new InferError('The architecture has no delta blocks for a delta mixer to run.', {
 				code: 'ARGUMENT',

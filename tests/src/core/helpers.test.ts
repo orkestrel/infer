@@ -787,6 +787,7 @@ import {
 	PASS_LIMITS,
 	computeReferenceDither,
 	computeReferenceHash,
+	computeReferenceHoldback,
 	computeDeltaSequentialReference,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
@@ -6989,6 +6990,24 @@ describe('computeStopHoldback', () => {
 			expect(computeStopHoldback(text, stops)).toBe(held)
 		}
 	})
+
+	it('matches brute-force tail prefix matching across seeded overlaps, repeated chars, and UTF-16 surrogates', () => {
+		const alphabet = ['a', 'b', 'é', '\uD83D', '\uDE00', '<', '|', '>']
+		const random = seededRandom(20261207)
+		for (let trial = 0; trial < 80; trial += 1) {
+			const text = Array.from(
+				{ length: Math.floor(random() * 48) },
+				() => alphabet[Math.floor(random() * alphabet.length)] ?? 'a',
+			).join('')
+			const stops = Array.from({ length: 1 + Math.floor(random() * 4) }, () =>
+				Array.from(
+					{ length: 1 + Math.floor(random() * 12) },
+					() => alphabet[Math.floor(random() * alphabet.length)] ?? 'a',
+				).join(''),
+			)
+			expect(computeStopHoldback(text, stops)).toBe(computeReferenceHoldback(text, stops))
+		}
+	})
 })
 
 describe('buildCompletion', () => {
@@ -7074,6 +7093,17 @@ describe('buildCompletion', () => {
 				captureError(() => buildCompletion(UTF8_ENCODER.encode('Done.'), stops)),
 			).toMatchObject({ code: 'ARGUMENT', context: { index } })
 		}
+		const stop = `${'a'.repeat(40)}b`
+		expect(computeStopHoldback('a'.repeat(40), [stop])).toBe(40)
+		expect(buildCompletion(UTF8_ENCODER.encode(`${'a'.repeat(120)}b`), [stop])).toStrictEqual({
+			text: 'a'.repeat(80),
+			reason: 'stop',
+		})
+		expect(computeStopHoldback('aaabaa', ['aabaaac'])).toBe(5)
+		expect(buildCompletion(UTF8_ENCODER.encode('aaabaaac'), ['aabaaac'])).toStrictEqual({
+			text: 'a',
+			reason: 'stop',
+		})
 	})
 })
 
@@ -16316,76 +16346,120 @@ describe('fusePasses', () => {
 			),
 		).toStrictEqual({ program: 'routeFused', entry: 'main' })
 
-		// Q8_0 batched decode promotes multiply and multiply+gate up to count <= 16 in fast mode only.
-		for (const count of [8, 16]) {
-			const batchMult: PassDispatch = {
-				program: 'multiply',
-				format: 'Q8_0',
-				bindings: [state, weights, scales],
-				groups: [4, 1, 1],
-				parameters: [0, 0, 128, 256, 100, 500, 128, count],
-			}
-			const strictMult = requireValue(
-				fusePasses([batchMult], { limits: PASS_LIMITS, strict: true })[0],
-			)
-			expect(resolvePassProgram(strictMult)).toStrictEqual({
-				program: 'multiply',
-				format: 'Q8_0',
-				entry: 'tile32',
-			})
-			const fastMult = requireValue(
-				fusePasses([batchMult], { limits: PASS_LIMITS, strict: false })[0],
-			)
-			expect(resolvePassProgram(fastMult)).toStrictEqual({
-				program: 'multiply',
-				format: 'Q8_0',
-				entry: 'fast',
-			})
-			expect(fastMult.groups).toStrictEqual([16, 1, 1])
-
-			const batchGate: PassDispatch[] = [
-				{
+		// F32, BF16, Q8_0, Q4_K, and Q6_K batched decode promote multiply and multiply+gate up to count <= 16 in fast mode only.
+		for (const format of ['F32', 'BF16', 'Q8_0', 'Q4_K', 'Q6_K'] as const) {
+			for (const count of [4, 8, 16]) {
+				const batchMult: PassDispatch = {
 					program: 'multiply',
-					format: 'Q8_0',
-					bindings: [state, weights, scales],
+					format,
+					bindings: [state, weights, ...(format === 'Q8_0' ? [scales] : [])],
 					groups: [4, 1, 1],
 					parameters: [0, 0, 128, 256, 100, 500, 128, count],
-				},
-				{
-					program: 'gate',
-					bindings: [state],
-					groups: [count, 1, 1],
-					parameters: [500, 1800, 64, count],
-				},
-			]
+				}
+				const strictMult = requireValue(
+					fusePasses([batchMult], { limits: PASS_LIMITS, strict: true })[0],
+				)
+				expect(resolvePassProgram(strictMult)).toStrictEqual({
+					program: 'multiply',
+					format,
+					entry: 'tile32',
+				})
+				const fastMult = requireValue(
+					fusePasses([batchMult], { limits: PASS_LIMITS, strict: false })[0],
+				)
+				expect(resolvePassProgram(fastMult)).toStrictEqual({
+					program: 'multiply',
+					format,
+					entry: 'fast',
+				})
+				expect(fastMult.groups).toStrictEqual([16, 1, 1])
+
+				const batchGate: PassDispatch[] = [
+					{
+						program: 'multiply',
+						format,
+						bindings: [state, weights, ...(format === 'Q8_0' ? [scales] : [])],
+						groups: [4, 1, 1],
+						parameters: [0, 0, 128, 256, 100, 500, 128, count],
+					},
+					{
+						program: 'gate',
+						bindings: [state],
+						groups: [count, 1, 1],
+						parameters: [500, 1800, 64, count],
+					},
+				]
+				expect(
+					resolvePassProgram(
+						requireValue(fusePasses(batchGate, { limits: PASS_LIMITS, strict: true })[0]),
+					),
+				).toStrictEqual({ program: 'multiply', format, entry: 'tile32' })
+				const fastGate = requireValue(
+					fusePasses(batchGate, { limits: PASS_LIMITS, strict: false })[0],
+				)
+				expect(resolvePassProgram(fastGate)).toStrictEqual({
+					program: 'multiply',
+					format,
+					entry: 'gateFast',
+				})
+				expect(fastGate.groups).toStrictEqual([8, 1, 1])
+			}
+
+			const batchOver: PassDispatch = {
+				program: 'multiply',
+				format,
+				bindings: [state, weights, ...(format === 'Q8_0' ? [scales] : [])],
+				groups: [4, 1, 1],
+				parameters: [0, 0, 128, 256, 100, 500, 128, 17],
+			}
 			expect(
 				resolvePassProgram(
-					requireValue(fusePasses(batchGate, { limits: PASS_LIMITS, strict: true })[0]),
+					requireValue(fusePasses([batchOver], { limits: PASS_LIMITS, strict: false })[0]),
 				),
-			).toStrictEqual({ program: 'multiply', format: 'Q8_0', entry: 'tile32' })
-			const fastGate = requireValue(
-				fusePasses(batchGate, { limits: PASS_LIMITS, strict: false })[0],
-			)
-			expect(resolvePassProgram(fastGate)).toStrictEqual({
-				program: 'multiply',
-				format: 'Q8_0',
-				entry: 'gateFast',
-			})
-			expect(fastGate.groups).toStrictEqual([8, 1, 1])
+			).toStrictEqual({ program: 'multiply', format, entry: 'tile32' })
 		}
 
-		const batchOver: PassDispatch = {
+		// F32 accepts any column count (including odd columns = 5) at 4-byte aligned offsets.
+		const oddColF32: PassDispatch = {
 			program: 'multiply',
-			format: 'Q8_0',
-			bindings: [state, weights, scales],
-			groups: [4, 1, 1],
-			parameters: [0, 0, 128, 256, 100, 500, 128, 17],
+			format: 'F32',
+			bindings: [state, weights],
+			groups: [1, 1, 1],
+			parameters: [0, 0, 16, 5, 100, 500, 16, 5],
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([batchOver], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(fusePasses([oddColF32], { limits: PASS_LIMITS, strict: false })[0]),
 			),
-		).toStrictEqual({ program: 'multiply', format: 'Q8_0', entry: 'tile32' })
+		).toStrictEqual({ program: 'multiply', format: 'F32', entry: 'fast' })
+
+		// Unaligned F32 offsets stay off fast entries.
+		const unalignedF32: PassDispatch = {
+			program: 'multiply',
+			format: 'F32',
+			bindings: [state, weights],
+			groups: [1, 1, 1],
+			parameters: [2, 0, 16, 8, 100, 500, 16, 4],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([unalignedF32], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'multiply', format: 'F32', entry: 'tile32' })
+
+		// BF16 accepts any even column count (cols & 1 === 0), including cols % 4 === 2.
+		const oddPairBf16: PassDispatch = {
+			program: 'multiply',
+			format: 'BF16',
+			bindings: [state, weights],
+			groups: [1, 1, 1],
+			parameters: [0, 0, 16, 6, 100, 500, 16, 5],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([oddPairBf16], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'multiply', format: 'BF16', entry: 'fast' })
 
 		// Unaligned offsets, unaligned expert spans, or invalid block column counts stay off fast entries.
 		const unalignedCases: ReadonlyArray<{

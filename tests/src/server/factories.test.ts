@@ -2,6 +2,7 @@ import {
 	createBackbone,
 	createKernelForward,
 	createSerialExecutor,
+	createThreadExecutor,
 	InferError,
 	MemorySource,
 	PIECE_LIMIT,
@@ -139,31 +140,63 @@ describe('createThreadForward', () => {
 
 	it('rejects a start bound that is no positive integer with ARGUMENT, and an aborted signal with ABORT', async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
-		const { backbone, options } = await loadThreadBackbone(base, limit)
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: (forwardOptions) =>
+				Promise.resolve(createKernelForward({ ...forwardOptions, executor })),
+		})
 		onTestFinished(() => backbone.destroy())
-		await expect(createThreadForward({ ...options, timeout: 0 })).rejects.toMatchObject({
+		await expect(
+			createThreadForward({ context: options.context, weights: options.weights, timeout: 0 }),
+		).rejects.toMatchObject({
 			code: 'ARGUMENT',
 		})
 		await expect(
-			createThreadForward({ ...options, address: FORWARD_SILENT_ENTRY }, AbortSignal.abort()),
+			createThreadForward(
+				{ context: options.context, weights: options.weights, address: FORWARD_SILENT_ENTRY },
+				AbortSignal.abort(),
+			),
 		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 
 	it('rejects a worker that never answers its setup with THREAD at its start bound', async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
-		const { backbone, options } = await loadThreadBackbone(base, limit)
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: (forwardOptions) =>
+				Promise.resolve(createKernelForward({ ...forwardOptions, executor })),
+		})
 		onTestFinished(() => backbone.destroy())
 		await expect(
-			createThreadForward({ ...options, address: FORWARD_SILENT_ENTRY, timeout: 500 }),
+			createThreadForward({
+				context: options.context,
+				weights: options.weights,
+				address: FORWARD_SILENT_ENTRY,
+				timeout: 500,
+			}),
 		).rejects.toMatchObject({ code: 'THREAD', context: { timeout: 500 } })
 	})
 
 	it('rejects a module that exports no createForwardWorker with THREAD, naming the address option', async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
-		const { backbone, options } = await loadThreadBackbone(base, limit)
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: (forwardOptions) =>
+				Promise.resolve(createKernelForward({ ...forwardOptions, executor })),
+		})
 		onTestFinished(() => backbone.destroy())
 		await expect(
-			createThreadForward({ ...options, address: FORWARD_EMPTY_ENTRY }),
+			createThreadForward({
+				context: options.context,
+				weights: options.weights,
+				address: FORWARD_EMPTY_ENTRY,
+			}),
 		).rejects.toMatchObject({ code: 'THREAD', message: expect.stringContaining('address option') })
 	})
 

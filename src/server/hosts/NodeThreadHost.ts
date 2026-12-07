@@ -1,4 +1,6 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ThreadHostInterface, ThreadHostOptions, ThreadProgram, ThreadSetup } from '@src/core'
+import { isNumber, optionalOption, optionFaultToError, resolveOptions } from '@orkestrel/contract'
 import { once } from 'node:events'
 import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
@@ -67,8 +69,30 @@ export class NodeThreadHost implements ThreadHostInterface {
 	 * `THREAD_TIMEOUT`
 	 */
 	constructor(options?: ThreadHostOptions) {
-		this.#size = resolveThreadSize(options?.size, availableParallelism())
-		this.#timeout = resolveThreadTimeout(options?.timeout)
+		const resolved = resolveOptions(
+			options,
+			{
+				size: optionalOption(isNumber),
+				timeout: optionalOption(isNumber),
+			} satisfies OptionFieldsFor<ThreadHostOptions>,
+			{
+				door: 'NodeThreadHost',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'NodeThreadHost')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				compute: (candidate) => ({
+					size: resolveThreadSize(candidate.size, availableParallelism()),
+					timeout: resolveThreadTimeout(candidate.timeout),
+				}),
+			},
+		)
+		this.#size = resolved.size
+		this.#timeout = resolved.timeout
 	}
 
 	/** Holds the number of worker threads the host starts. */

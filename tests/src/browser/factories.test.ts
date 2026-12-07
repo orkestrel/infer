@@ -33,6 +33,7 @@ import {
 	createRangeFetch,
 	matchesBits,
 	PASS_BLOCK_TOKENS,
+	pickGraphicsForwardInput,
 } from '../../setup.js'
 
 // The factory's refusal of a page with no `navigator.gpu` is not driven here: every page this
@@ -53,10 +54,12 @@ describe('browser factories', () => {
 	it('creates a graphics forward over the page adapter, which predicts a full row of logits', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
-		const forward = await createGraphicsForward({
-			...options,
-			request: { powerPreference: 'high-performance' },
-		})
+		const forward = await createGraphicsForward(
+			pickGraphicsForwardInput({
+				...options,
+				request: { powerPreference: 'high-performance' },
+			}),
+		)
 		onTestFinished(() => forward.destroy())
 		expect(forward).toBeInstanceOf(GraphicsForward)
 		const logits = await forward.predict({ sequence: [3, 0, 5], past: 0, check: () => undefined })
@@ -69,10 +72,12 @@ describe('browser factories', () => {
 		await options.executor.destroy()
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
 		await expect(
-			createGraphicsForward({
-				...options,
-				limits: { buffer: 2 * adapter.limits.maxBufferSize },
-			}),
+			createGraphicsForward(
+				pickGraphicsForwardInput({
+					...options,
+					limits: { buffer: 2 * adapter.limits.maxBufferSize },
+				}),
+			),
 		).rejects.toMatchObject({ code: 'DEVICE' })
 	})
 
@@ -81,7 +86,9 @@ describe('browser factories', () => {
 		await options.executor.destroy()
 		const controller = new AbortController()
 		controller.abort()
-		await expect(createGraphicsForward(options, controller.signal)).rejects.toMatchObject({
+		await expect(
+			createGraphicsForward(pickGraphicsForwardInput(options), controller.signal),
+		).rejects.toMatchObject({
 			code: 'ABORT',
 		})
 	})
@@ -153,7 +160,7 @@ describe('browser factories', () => {
 			const base = buildTinyBase()
 			const mainOpts = await createBackboneOptions(base, 12)
 			await mainOpts.executor.destroy()
-			const reference = await createGraphicsForward(mainOpts)
+			const reference = await createGraphicsForward(pickGraphicsForwardInput(mainOpts))
 			onTestFinished(() => reference.destroy())
 			const workerOpts = await createBackboneOptions(base, 12)
 			await workerOpts.executor.destroy()
@@ -173,7 +180,11 @@ describe('browser factories', () => {
 					value: request,
 				})
 			})
-			const forward = await createWorkerForward({ ...workerOpts, ...extra })
+			const forward = await createWorkerForward({
+				context: workerOpts.context,
+				weights: workerOpts.weights,
+				...extra,
+			})
 			onTestFinished(() => forward.destroy())
 			expect(forward).toBeInstanceOf(PortForward)
 			const expected = await reference.predict({
@@ -284,7 +295,12 @@ describe('browser factories', () => {
 			}),
 		)
 		onTestFinished(() => URL.revokeObjectURL(address))
-		const forward = await createWorkerForward({ ...options, runtime: 'kernel', address })
+		const forward = await createWorkerForward({
+			context: options.context,
+			weights: options.weights,
+			runtime: 'kernel',
+			address,
+		})
 		onTestFinished(() => forward.destroy())
 		expect(forward).toBeInstanceOf(PortForward)
 		const expected = await cpu.predict({
@@ -322,7 +338,11 @@ describe('browser factories', () => {
 		const options = await createBackboneOptions(base, 12)
 		await options.executor.destroy()
 		expect(options.context.memory.buffer).toBeInstanceOf(ArrayBuffer)
-		const forward = await createWorkerForward({ ...options, runtime: 'kernel' })
+		const forward = await createWorkerForward({
+			context: options.context,
+			weights: options.weights,
+			runtime: 'kernel',
+		})
 		onTestFinished(() => forward.destroy())
 		expect(forward).toBeInstanceOf(PortForward)
 		const expected = await cpu.predict({
@@ -343,7 +363,12 @@ describe('browser factories', () => {
 		await options.executor.destroy()
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
 		const limits = { buffer: 2 * adapter.limits.maxBufferSize }
-		const refusal = createWorkerForward({ ...options, runtime: 'graphics', limits })
+		const refusal = createWorkerForward({
+			context: options.context,
+			weights: options.weights,
+			runtime: 'graphics',
+			limits,
+		})
 		await expect(refusal).rejects.toMatchObject({ code: 'DEVICE', context: { limits } })
 	})
 
@@ -362,7 +387,9 @@ describe('browser factories', () => {
 `
 			const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
 			onTestFinished(() => URL.revokeObjectURL(address))
-			await expect(createWorkerForward({ ...options, address })).rejects.toMatchObject({
+			await expect(
+				createWorkerForward({ context: options.context, weights: options.weights, address }),
+			).rejects.toMatchObject({
 				code: 'HOST',
 				message,
 				context,
@@ -376,7 +403,9 @@ describe('browser factories', () => {
 		const source = 'export const stub = 1\n'
 		const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
 		onTestFinished(() => URL.revokeObjectURL(address))
-		await expect(createWorkerForward({ ...options, address })).rejects.toMatchObject({
+		await expect(
+			createWorkerForward({ context: options.context, weights: options.weights, address }),
+		).rejects.toMatchObject({
 			code: 'THREAD',
 			message: expect.stringContaining('it exports no createForwardWorker function'),
 		})
@@ -396,7 +425,11 @@ describe('browser factories', () => {
 `
 		const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
 		onTestFinished(() => URL.revokeObjectURL(address))
-		const forward = await createWorkerForward({ ...options, address })
+		const forward = await createWorkerForward({
+			context: options.context,
+			weights: options.weights,
+			address,
+		})
 		onTestFinished(() => forward.destroy().catch(() => undefined))
 		expect(forward).toBeInstanceOf(PortForward)
 		const call = forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
@@ -413,9 +446,14 @@ describe('browser factories', () => {
 		const borrowed = await adapter.requestDevice()
 		onTestFinished(() => borrowed.destroy())
 		await expect(
-			Reflect.apply(createWorkerForward, undefined, [{ ...options, device: borrowed }]),
+			Reflect.apply(createWorkerForward, undefined, [
+				{ context: options.context, weights: options.weights, device: borrowed },
+			]),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
-		const forward = await createWorkerForward(options)
+		const forward = await createWorkerForward({
+			context: options.context,
+			weights: options.weights,
+		})
 		onTestFinished(() => forward.destroy())
 		expect(forward).toBeInstanceOf(PortForward)
 		const logits = await forward.predict({ sequence: [3, 0, 5], past: 0, check: () => undefined })

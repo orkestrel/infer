@@ -480,7 +480,11 @@ describe('KernelBackward', () => {
 			},
 		)
 		const getterOpts = await createBackboneOptions(buildTinyBase(), 16)
-		const getterBackward = createKernelBackward(getterOpts)
+		const getterBackward = createKernelBackward({
+			context: getterOpts.context,
+			weights: getterOpts.weights,
+			executor: getterOpts.executor,
+		})
 		onTestFinished(async () => {
 			await getterBackward.destroy()
 			await getterOpts.executor.destroy()

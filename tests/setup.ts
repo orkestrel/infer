@@ -31,10 +31,14 @@ import type {
 	ExpertPagerInterface,
 	ForwardInterface,
 	GGUFValue,
+	GraphicsForwardInput,
+	GraphicsForwardOptions,
 	HeadRecord,
 	HeadWeights,
 	ImageEmbedding,
 	DeviceLimits,
+	KernelBackwardOptions,
+	KernelForwardOptions,
 	PassBinding,
 	PassDispatch,
 	InferProviderOptions,
@@ -58,6 +62,9 @@ import type {
 	GGUFHeader,
 	GGUFTensor,
 	InferErrorContext,
+	MaskInterface,
+	MaskState,
+	MixerOptions,
 	MultiplyCommand,
 	ParameterState,
 	SafetensorsFormat,
@@ -275,6 +282,7 @@ import {
 	isString,
 	literalOf,
 	parseJSON,
+	pickDefined,
 	recordOf,
 	schemaToShape,
 	seededRandom,
@@ -14011,7 +14019,7 @@ export async function buildPassBlockCase(
 ): Promise<PassCase> {
 	const options = await createBackboneOptions(base, limit)
 	const { architecture, memory } = options.context
-	const forward = new KernelForward(options)
+	const forward = new KernelForward(pickKernelForwardOptions(options))
 	const warm = split < tokens.length
 	if (warm) {
 		await forward.embed({
@@ -17243,18 +17251,21 @@ export function runConstrainedSampling(
 } {
 	const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
 	const mask = new SchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer, vocabulary })
-	const sampler = createSampler({ temperature: 0.7, topK: 16, topP: 0.95, seed, mask })
+	const sampler = createSampler({ temperature: 0.7, topK: 16, topP: 0.95, seed })
 	const random = seededRandom(seed)
 	const emitted: number[] = []
+	let state = mask.clear()
 	let accepted = false
 	for (let step = 0; step < maxTokens; step += 1) {
 		const logits = Float32Array.from({ length: vocabulary }, () => random() * 4 - 2)
+		mask.mask(state, logits)
 		const token = sampler.sample(logits, emitted)
 		if (token === endId) {
 			accepted = true
 			break
 		}
 		emitted.push(token)
+		state = mask.advance(state, token)
 	}
 	return { text: tokenizer.decode(emitted), tokens: emitted, accepted, mask }
 }
@@ -19268,4 +19279,256 @@ export function writeMoEFormatSlice(
 			bytes[position + 1] = (high & 0x80) | (exponent << 2) | (high & 0x03)
 		}
 	}
+}
+
+/**
+ * Extracts only the declared `KernelForwardOptions` keys from a wider options record such as `BackboneOptions`.
+ *
+ * @param options - Options bag holding context, weights, executor, and optional forward overrides
+ * @returns Strictly filtered `KernelForwardOptions` safe for strict `resolveOptions` validation
+ */
+export function pickKernelForwardOptions(
+	options: Pick<
+		KernelForwardOptions,
+		'context' | 'weights' | 'executor' | 'adapter' | 'patch' | 'pager' | 'chunk'
+	>,
+): KernelForwardOptions {
+	return {
+		context: options.context,
+		weights: options.weights,
+		executor: options.executor,
+		...pickDefined({
+			adapter: options.adapter,
+			patch: options.patch,
+			pager: options.pager,
+			chunk: options.chunk,
+		}),
+	}
+}
+
+/**
+ * Picks only the declared `MixerOptions` fields (`context`, `executor`, `weights`) from a wider options bag.
+ *
+ * @param options - Options bag containing at least `context`, `executor`, and `weights`
+ * @returns Strictly filtered `MixerOptions` safe for strict `resolveOptions` validation
+ */
+export function pickMixerOptions(options: MixerOptions): MixerOptions {
+	return {
+		context: options.context,
+		executor: options.executor,
+		weights: options.weights,
+	}
+}
+
+/**
+ * Picks only the declared `KernelBackwardOptions` fields (`context`, `weights`, `executor`, `base`) from a wider options bag.
+ *
+ * @param options - Options bag containing backward context, weights, executor, and optional digest
+ * @returns Strictly filtered `KernelBackwardOptions` safe for strict `resolveOptions` validation
+ */
+export function pickKernelBackwardOptions(
+	options: Pick<KernelBackwardOptions, 'context' | 'weights' | 'executor' | 'base'>,
+): KernelBackwardOptions {
+	return {
+		context: options.context,
+		weights: options.weights,
+		executor: options.executor,
+		...pickDefined({ base: options.base }),
+	}
+}
+
+/**
+ * Picks only the declared `GraphicsForwardOptions` fields from a wider options bag such as `BackboneOptions`.
+ *
+ * @param options - Options bag holding at least `context` and `weights` plus optional forward settings
+ * @returns Strictly filtered `GraphicsForwardOptions` safe for strict `resolveOptions` validation
+ */
+export function pickGraphicsForwardOptions(
+	options: GraphicsForwardOptions,
+): GraphicsForwardOptions {
+	return {
+		context: options.context,
+		weights: options.weights,
+		...pickDefined({
+			adapter: options.adapter,
+			patch: options.patch,
+			pager: options.pager,
+			chunk: options.chunk,
+			taper: options.taper,
+			features: options.features,
+			languages: options.languages,
+			owned: options.owned,
+		}),
+	}
+}
+
+/**
+ * Picks only the declared `GraphicsForwardInput` fields from a wider options bag such as `BackboneOptions`.
+ *
+ * @param options - Options object containing forward and device-acquisition fields plus possible extra keys
+ * @returns Strictly filtered `GraphicsForwardInput` safe for strict `resolveOptions` validation
+ */
+export function pickGraphicsForwardInput(options: GraphicsForwardInput): GraphicsForwardInput {
+	return {
+		...pickGraphicsForwardOptions(options),
+		...pickDefined({
+			device: options.device,
+			request: options.request,
+			limits: options.limits,
+		}),
+	}
+}
+
+const noopMaskFn = (): undefined => undefined
+
+/** Provides a valid `MaskInterface` fixture for validator admission tests. */
+export const VALID_TEST_MASK: MaskInterface = {
+	clear: () => ({ key: '0', accepted: false, free: true }),
+	mask: noopMaskFn,
+	advance: (state) => state,
+}
+
+/**
+ * Builds a `MaskInterface` whose `clear()` immediately throws `error` for scheduler fault-handling tests.
+ *
+ * @param error - The error thrown when `clear()` runs
+ * @returns A `MaskInterface` that rejects admission at `clear()`
+ */
+export function createBrokenClearMask(error: unknown): MaskInterface {
+	return {
+		clear: () => {
+			throw error
+		},
+		mask: noopMaskFn,
+		advance: (state) => state,
+	}
+}
+
+/** Lists incomplete `MaskInterface` candidates for validator refusal tests. */
+export const INVALID_TEST_MASKS: readonly unknown[] = [
+	{},
+	{ clear: noopMaskFn, mask: noopMaskFn },
+	{ clear: noopMaskFn, mask: noopMaskFn, advance: 'bad' },
+]
+
+/**
+ * Builds a minimal test mask that forbids a single token id on the initial step.
+ *
+ * @param forbidden - Token id to mask to `-Infinity` on step `0`
+ * @returns A stateless-per-run `MaskInterface` for generation tests
+ */
+export function createForbiddingMask(forbidden: number): MaskInterface {
+	return {
+		clear: () => ({ key: '0', accepted: false, free: false }),
+		mask(state, logits) {
+			if (state.key === '0') logits[forbidden] = Number.NEGATIVE_INFINITY
+		},
+		advance: (state, token) => ({ key: `${state.key}:${token}`, accepted: true, free: false }),
+	}
+}
+
+/**
+ * Wraps a tokenizer to count `bytes(token)` lookups made during mask table compilation.
+ *
+ * @param tokenizer - Inner tokenizer instance
+ * @param calls - Mutable call counter updated on each `bytes` invocation
+ * @returns Wrapped tokenizer forwarding every method while recording byte lookups
+ */
+export function createTrackedTokenizer(
+	tokenizer: TokenizerInterface,
+	calls: { count: number },
+): TokenizerInterface {
+	return {
+		get span() {
+			return tokenizer.span
+		},
+		get template() {
+			return tokenizer.template
+		},
+		get begin() {
+			return tokenizer.begin
+		},
+		get end() {
+			return tokenizer.end
+		},
+		get ends() {
+			return tokenizer.ends
+		},
+		encode(text: string): readonly number[] {
+			return tokenizer.encode(text)
+		},
+		decode(tokens: readonly number[]): string {
+			return tokenizer.decode(tokens)
+		},
+		bytes(token: number): Uint8Array {
+			calls.count += 1
+			return tokenizer.bytes(token)
+		},
+	}
+}
+
+/**
+ * Wraps a `SelectForwardInterface` to record every `advance` call and count argument.
+ *
+ * @param base - Base selectable forward seam
+ * @param calls - Recorder list appended on each `advance` invocation
+ * @returns Wrapped forward seam delegating `advance` to `base`
+ */
+export function createAdvanceTrackingForward(
+	base: SelectForwardInterface,
+	calls: Array<{ readonly op: string; readonly count?: number }>,
+): SelectForwardInterface {
+	return {
+		...base,
+		async advance(input) {
+			calls.push({ op: 'advance', count: input.count })
+			return requireValue(base.advance).call(base, input)
+		},
+	}
+}
+
+/**
+ * Builds a test mask that masks `forbidden` on the initial state and becomes free on advance.
+ *
+ * @param forbidden - Token id masked on the first step
+ * @param advancedTokens - Array recording each token passed to `advance`
+ * @returns A `MaskInterface<MaskState>` for free/masked transition testing
+ */
+export function createSingleForbiddenMask(
+	forbidden: number,
+	advancedTokens: number[],
+): MaskInterface<MaskState> {
+	return {
+		clear: () => ({ key: 'open', accepted: false, free: false }),
+		mask(state, logits) {
+			if (state.key === 'open') {
+				logits[forbidden] = Number.NEGATIVE_INFINITY
+			}
+		},
+		advance(_state, token) {
+			advancedTokens.push(token)
+			return { key: `step:${advancedTokens.length}`, accepted: true, free: true }
+		},
+	}
+}
+
+/**
+ * Computes `computeStopHoldback` by brute-force prefix matching for differential tests.
+ *
+ * @param text - Text buffer to inspect at its tail
+ * @param stops - Stop strings whose strict prefixes may match the tail of `text`
+ * @returns Length of the longest strict prefix of any stop string matching a suffix of `text`
+ */
+export function computeReferenceHoldback(text: string, stops: readonly string[]): number {
+	const state = { best: 0 }
+	for (const stop of stops) {
+		const maxLen = Math.min(stop.length - 1, text.length)
+		for (let len = maxLen; len > state.best; len -= 1) {
+			if (text.endsWith(stop.slice(0, len))) {
+				state.best = len
+				break
+			}
+		}
+	}
+	return state.best
 }

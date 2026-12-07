@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	WGSLBatchInterface,
 	WGSLFieldMap,
@@ -21,6 +22,19 @@ import type {
 	SamplerInterface,
 	ShaderFeatures,
 } from '../types.js'
+import {
+	defaultOption,
+	isArray,
+	isBoolean,
+	isNumber,
+	isObject,
+	isRecord,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createWGSLSession, isWGSLError } from '@orkestrel/wgsl'
 import { FORWARD_FAMILIES, FORWARD_PROGRAMS, GGUF_BLOCKS, PASS_WORKGROUP } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -107,33 +121,75 @@ export class GraphicsDrafter implements DrafterInterface {
 	 * batch.
 	 *
 	 * @remarks
-	 * Throws with the `ARGUMENT` code when `options.device` differs from `device`, when `count` is
-	 * no positive integer, or when `context.memory` holds fewer bytes than `weights.length`; throws
-	 * with the `DEVICE` code when the buffers exceed the device's limits.
+	 * Throws with the `ARGUMENT` code when `count` is no positive integer or when
+	 * `context.memory` holds fewer bytes than `weights.length`; throws with the `DEVICE` code
+	 * when the buffers exceed the device's limits.
 	 *
-	 * @param device - The WebGPU device the drafter runs on; destroyed on `destroy()` unless also
-	 * passed as `options.device`
-	 * @param options - Context holding draft weights, layout, file digests, candidate count, and
-	 * optional borrowed device / shader feature overrides
+	 * @param device - The WebGPU device the drafter runs on
+	 * @param options - Context holding draft weights, layout, file digests, candidate count, ownership, and
+	 * optional shader overrides
 	 */
 	constructor(device: GPUDevice, options: GraphicsDrafterOptions) {
-		if (options.device !== undefined && options.device !== device) {
-			throw new InferError(
-				'A graphics drafter received a different options.device than its positional device.',
-				{ code: 'ARGUMENT', context: { field: 'device' } },
-			)
-		}
-		const { context, weights, digest, base, count, features, languages } = options
-		checkCount(count, 'A drafter', 'count')
-		const memoryBytes = context.memory.buffer.byteLength
-		if (memoryBytes < weights.length) {
-			throw new InferError(
-				`A drafter refuses its weights: the memory holds ${memoryBytes} bytes, fewer than the ${weights.length} its layout places.`,
-				{ code: 'ARGUMENT', context: { bytes: memoryBytes, needed: weights.length } },
-			)
-		}
+		const resolved = resolveOptions(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is DrafterLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value &&
+						'token' in value &&
+						'state' in value &&
+						'projection' in value,
+				),
+				digest: requiredOption(isString),
+				base: requiredOption(isString),
+				count: requiredOption(isNumber),
+				features: optionalOption(isRecord),
+				languages: optionalOption(
+					(value): value is NonNullable<GraphicsDrafterOptions['languages']> =>
+						isArray(value) || isObject(value),
+				),
+				owned: defaultOption(isBoolean, false),
+			} satisfies OptionFieldsFor<GraphicsDrafterOptions>,
+			{
+				door: 'GraphicsDrafter',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'GraphicsDrafter')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkCount(candidate.count, 'A drafter', 'count')
+					const memoryBytes = candidate.context.memory.buffer.byteLength
+					if (memoryBytes < candidate.weights.length) {
+						throw new InferError(
+							`A drafter refuses its weights: the memory holds ${memoryBytes} bytes, fewer than the ${candidate.weights.length} its layout places.`,
+							{
+								code: 'ARGUMENT',
+								context: { bytes: memoryBytes, needed: candidate.weights.length },
+							},
+						)
+					}
+				},
+			},
+		)
+		const { context, weights, digest, base, count, features, languages, owned } = resolved
 		this.#device = device
-		this.#ownsDevice = options.device === undefined
+		this.#ownsDevice = owned
 		this.#context = context
 		this.#weights = weights
 		this.#digest = digest

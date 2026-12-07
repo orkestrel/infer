@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterOptions,
 	AdapterPair,
@@ -32,7 +33,15 @@ import type {
 	TrainSlot,
 	WeightLayout,
 } from '../types.js'
-import { attempt } from '@orkestrel/contract'
+import {
+	attempt,
+	isObject,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptionFields,
+} from '@orkestrel/contract'
 import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
@@ -177,7 +186,47 @@ export class KernelBackward implements BackwardInterface {
 	 * @param options - The started executor's context, base weight layout, executor, and optional base digest
 	 */
 	constructor(options: KernelBackwardOptions) {
-		const { context, weights, executor, base } = options
+		const { context, weights, executor, base } = resolveOptionFields(
+			options,
+			{
+				context: requiredOption(
+					(value): value is ExecutorContext =>
+						isObject(value) &&
+						'memory' in value &&
+						'strict' in value &&
+						'architecture' in value &&
+						'limit' in value,
+				),
+				weights: requiredOption(
+					(value): value is WeightLayout =>
+						isObject(value) &&
+						'embedding' in value &&
+						'blocks' in value &&
+						'norm' in value &&
+						'length' in value,
+				),
+				executor: requiredOption(
+					(value): value is ExecutorInterface =>
+						isObject(value) &&
+						'shared' in value &&
+						'start' in value &&
+						'multiply' in value &&
+						'destroy' in value,
+				),
+				base: optionalOption(isString),
+			} satisfies OptionFieldsFor<KernelBackwardOptions>,
+			{
+				door: 'KernelBackward',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'KernelBackward')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
+		)
 		this.#context = context
 		this.#weights = weights
 		this.#executor = executor

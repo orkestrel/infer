@@ -1,14 +1,21 @@
-import type { RandomFunction } from '@orkestrel/contract'
+import type { OptionFieldsFor, RandomFunction } from '@orkestrel/contract'
 import type {
 	DraftProposal,
-	MaskState,
 	SamplerInterface,
 	SamplerOptions,
-	SchemaMaskInterface,
 	SelectResult,
 	TokenDistribution,
 } from '../types.js'
-import { seededRandom } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isNumber,
+	lazyOption,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	resolveOptions,
+	seededRandom,
+} from '@orkestrel/contract'
 import { PASS_SELECT_LIMIT, PRESENCE_WINDOW } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
@@ -22,15 +29,16 @@ import {
 	coupleProposal,
 	penalizeLogits,
 } from '../helpers.js'
+import { isLogitBias } from '../validators.js'
 
 /**
  * Draws the next token id from next-token logits through llama.cpp's chain of recent-token
- * penalties, token bias, optional schema mask, top-k, top-p, min-p, temperature, and draw,
+ * penalties, token bias, top-k, top-p, min-p, temperature, and draw,
  * repeatably under its seed.
  *
  * @remarks
  * Recent-token penalties (`repeat`, `frequency`, `presence` over the last `window` tokens) and
- * additive `bias` open the chain at every temperature before optional schema masking. At a
+ * additive `bias` open the chain at every temperature. At a
  * temperature of 0 the sampler returns the id `computeTopK` puts first, the highest logit and the
  * lowest id among equal logits, and takes no draw. Above 0, it orders the tokens with
  * `computeTopK`, keeps `topK` of them, cuts that run with `computeTopP` and `computeMinP` over the
@@ -58,47 +66,76 @@ export class Sampler implements SamplerInterface {
 	readonly #bias: Readonly<Record<number, number>> | undefined
 	readonly #seed: number
 	readonly #random: RandomFunction
-	readonly #mask: SchemaMaskInterface | undefined
 	readonly #options: SamplerOptions
-	#state: MaskState | undefined
 
 	/**
 	 * Creates a sampler from its options.
 	 *
 	 * @param options - The temperature, top-k, top-p, min-p, recent-token penalties, logit bias,
-	 * seed, and optional schema mask
+	 * and seed
 	 */
 	constructor(options: SamplerOptions = {}) {
-		checkSamplerOptions(options)
-		this.#temperature = options.temperature ?? 0
-		this.#topK = options.topK
-		this.#topP = options.topP ?? 1
-		this.#minP = options.minP ?? 0
-		this.#presence = options.presence ?? 0
-		this.#frequency = options.frequency ?? 0
-		this.#repeat = options.repeat ?? 1
-		this.#window = options.window ?? PRESENCE_WINDOW
+		const resolved = resolveOptions(
+			options,
+			{
+				temperature: defaultOption(isNumber, 0),
+				topK: optionalOption(isNumber),
+				topP: defaultOption(isNumber, 1),
+				minP: defaultOption(isNumber, 0),
+				presence: defaultOption(isNumber, 0),
+				frequency: defaultOption(isNumber, 0),
+				repeat: defaultOption(isNumber, 1),
+				window: defaultOption(isNumber, PRESENCE_WINDOW),
+				bias: optionalOption(isLogitBias),
+				seed: lazyOption(isNumber, () =>
+					new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0),
+				),
+			} satisfies OptionFieldsFor<SamplerOptions>,
+			{
+				door: 'Sampler',
+				refuse: (fault) => {
+					if (fault.reason !== 'record' && fault.reason !== 'unknown' && fault.reason !== 'read') {
+						checkSamplerOptions(options)
+					}
+					const cause = optionFaultToError(fault, 'Sampler')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkSamplerOptions(pickDefined(candidate))
+				},
+			},
+		)
+		this.#temperature = resolved.temperature
+		this.#topK = resolved.topK
+		this.#topP = resolved.topP
+		this.#minP = resolved.minP
+		this.#presence = resolved.presence
+		this.#frequency = resolved.frequency
+		this.#repeat = resolved.repeat
+		this.#window = resolved.window
 		this.#bias =
-			options.bias !== undefined && Object.keys(options.bias).length > 0
-				? Object.freeze({ ...options.bias })
+			resolved.bias !== undefined && Object.keys(resolved.bias).length > 0
+				? Object.freeze({ ...resolved.bias })
 				: undefined
-		this.#seed =
-			options.seed ?? new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)
+		this.#seed = resolved.seed
 		this.#random = seededRandom(this.#seed)
-		this.#mask = options.mask
-		this.#state = options.mask?.clear()
 		this.#options = Object.freeze({
 			seed: this.#seed,
 			temperature: this.#temperature,
-			...(this.#topK === undefined ? {} : { topK: this.#topK }),
 			topP: this.#topP,
 			minP: this.#minP,
 			presence: this.#presence,
 			frequency: this.#frequency,
 			repeat: this.#repeat,
 			window: this.#window,
-			...(this.#bias === undefined ? {} : { bias: this.#bias }),
-			...(this.#mask === undefined ? {} : { mask: this.#mask }),
+			...pickDefined({
+				topK: this.#topK,
+				bias: this.#bias,
+			}),
 		})
 	}
 
@@ -122,13 +159,13 @@ export class Sampler implements SamplerInterface {
 	/**
 	 * Holds the bounded top-k candidate count (`1` for greedy or `topK <= PASS_SELECT_LIMIT`) when
 	 * device-side selection can run without full-vocabulary readback, or `undefined` when recent
-	 * penalties, logit bias, min-p filtering, schema masking, or wide/unbounded top-k sampling
+	 * penalties, logit bias, min-p filtering, or wide/unbounded top-k sampling
 	 * requires full logits.
 	 */
 	get limit(): number | undefined {
 		const penalized =
 			this.#window > 0 && (this.#presence !== 0 || this.#frequency !== 0 || this.#repeat !== 1)
-		if (penalized || this.#minP > 0 || this.#bias !== undefined || this.#mask !== undefined) {
+		if (penalized || this.#minP > 0 || this.#bias !== undefined) {
 			return undefined
 		}
 		if (this.#temperature === 0) return 1
@@ -167,8 +204,8 @@ export class Sampler implements SamplerInterface {
 	}
 
 	/**
-	 * Computes the candidate token distribution induced by penalties, bias, optional schema mask,
-	 * top-k, top-p, min-p, and temperature without advancing the RNG stream or schema mask state.
+	 * Computes the candidate token distribution induced by penalties, bias, top-k, top-p, min-p,
+	 * and temperature without advancing the RNG stream.
 	 *
 	 * @param logits - The score of each token in the vocabulary, by id
 	 * @param tokens - The token ids the logits follow, whose last `window` penalties read
@@ -228,7 +265,7 @@ export class Sampler implements SamplerInterface {
 
 	/**
 	 * Executes one Doeblin–Thorisson maximal-coupling step between a target distribution and a draft
-	 * proposal, advancing schema mask state when active.
+	 * proposal.
 	 *
 	 * @param target - Normalized target `TokenDistribution` `p`
 	 * @param proposal - Drafted token paired with its normalized `TokenDistribution` `q`
@@ -238,11 +275,7 @@ export class Sampler implements SamplerInterface {
 		target: TokenDistribution,
 		proposal: DraftProposal,
 	): readonly [token: number, accepted: boolean] {
-		const [token, accepted] = coupleProposal(target, proposal, this.#random)
-		if (this.#mask !== undefined && this.#state !== undefined) {
-			this.#state = this.#mask.advance(this.#state, token)
-		}
-		return [token, accepted]
+		return coupleProposal(target, proposal, this.#random)
 	}
 
 	/**
@@ -259,22 +292,13 @@ export class Sampler implements SamplerInterface {
 	 */
 	sample(logits: Float32Array, tokens: readonly number[] = []): number {
 		if (this.#canGreedyFast(tokens)) {
-			const token = this.#greedyArgmax(logits)
-			if (this.#mask !== undefined && this.#state !== undefined) {
-				this.#state = this.#mask.advance(this.#state, token)
-			}
-			return token
+			return this.#greedyArgmax(logits)
 		}
-		const token = this.draw(this.distribute(logits, tokens))
-		if (this.#mask !== undefined && this.#state !== undefined) {
-			this.#state = this.#mask.advance(this.#state, token)
-		}
-		return token
+		return this.draw(this.distribute(logits, tokens))
 	}
 
 	#canGreedyFast(tokens: readonly number[]): boolean {
 		if (this.#temperature !== 0 || this.#bias !== undefined) return false
-		if (this.#mask !== undefined && this.#state !== undefined) return false
 		return (
 			this.#window === 0 ||
 			tokens.length === 0 ||
@@ -342,17 +366,6 @@ export class Sampler implements SamplerInterface {
 			window: this.#window,
 		})
 		const biased = this.#bias === undefined ? penalized : biasLogits(penalized, this.#bias)
-		const mask = this.#mask
-		const state = this.#state
-		const scores =
-			mask !== undefined && state !== undefined
-				? biased === logits
-					? new Float32Array(logits)
-					: biased
-				: biased
-		if (mask !== undefined && state !== undefined) {
-			mask.mask(state, scores)
-		}
-		return scores
+		return biased
 	}
 }

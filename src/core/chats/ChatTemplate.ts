@@ -1,6 +1,17 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { Message } from '@orkestrel/agent'
 import type { TemplateTreeInterface } from '@orkestrel/template'
-import { isArray, isMap, isObject, isRecord, isString } from '@orkestrel/contract'
+import {
+	isArray,
+	isMap,
+	isObject,
+	isRecord,
+	isString,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createTemplateTree, isTemplateError } from '@orkestrel/template'
 import type {
 	ChatTemplateInterface,
@@ -44,32 +55,44 @@ export class ChatTemplate implements ChatTemplateInterface {
 	 * beginning-of-sequence and end-of-sequence tokens
 	 */
 	constructor(options: ChatTemplateOptions) {
-		const given: unknown = options
-		if (!isObject(given)) {
-			throw new InferError('A chat template takes an options object holding its source.', {
-				code: 'ARGUMENT',
-			})
-		}
-		const source: unknown = Reflect.get(given, 'source')
-		const bos: unknown = Reflect.get(given, 'bosToken')
-		const eos: unknown = Reflect.get(given, 'eosToken')
-		if (
-			typeof source !== 'string' ||
-			(bos !== undefined && typeof bos !== 'string') ||
-			(eos !== undefined && typeof eos !== 'string')
-		) {
-			throw new InferError('A chat template takes its source, bosToken, and eosToken as strings.', {
-				code: 'ARGUMENT',
-			})
-		}
+		const resolved = resolveOptions(
+			options,
+			{
+				source: requiredOption(isString),
+				bosToken: optionalOption(isString),
+				eosToken: optionalOption(isString),
+			} satisfies OptionFieldsFor<ChatTemplateOptions>,
+			{
+				door: 'ChatTemplate',
+				refuse: (fault) => {
+					if (fault.reason === 'record') {
+						return new InferError('A chat template takes an options object holding its source.', {
+							code: 'ARGUMENT',
+						})
+					}
+					if (fault.reason !== 'unknown') {
+						return new InferError(
+							'A chat template takes its source, bosToken, and eosToken as strings.',
+							{ code: 'ARGUMENT' },
+						)
+					}
+					const cause = optionFaultToError(fault, 'ChatTemplate')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
+		)
 		try {
-			this.#tree = createTemplateTree({ source })
+			this.#tree = createTemplateTree({ source: resolved.source })
 		} catch (error) {
 			throw ChatTemplate.#translate(error)
 		}
-		this.#source = source
-		this.#bos = bos
-		this.#eos = eos
+		this.#source = resolved.source
+		this.#bos = resolved.bosToken
+		this.#eos = resolved.eosToken
 	}
 
 	get source(): string {

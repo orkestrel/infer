@@ -4553,7 +4553,7 @@ export interface InferJudgeOptions {
 
 /**
  * Configures a sampler: temperature, top-k/top-p/min-p cuts, presence/frequency/repetition
- * penalties and window, token-id logit bias, schema mask, and seed.
+ * penalties and window, token-id logit bias, and seed.
  *
  * @remarks
  * `temperature` is a finite number of at least 0, and 0 picks the token with the highest logit, the
@@ -4591,12 +4591,10 @@ export interface SamplerOptions {
 	readonly repeat?: number
 	/** Holds the number of trailing token ids examined by recent-token penalties; `0` disables them. Default: `PRESENCE_WINDOW`. */
 	readonly window?: number
-	/** Holds additive logit offsets keyed by token id (finite numbers or `-Infinity`), applied before schema masking. */
+	/** Holds additive logit offsets keyed by token id (finite numbers or `-Infinity`), applied before masking. */
 	readonly bias?: Readonly<Record<number, number>>
 	/** Holds the seed of the draws, an integer from 0 to 2³² − 1. */
 	readonly seed?: number
-	/** Holds an optional grammar mask that restricts each draw to schema-valid tokens. */
-	readonly mask?: SchemaMaskInterface
 }
 
 /**
@@ -4724,8 +4722,8 @@ export interface SamplerInterface {
 export type GenerationReason = 'end' | 'limit' | 'context'
 
 /**
- * Configures one generation: the sampler that draws each token, the cap on new tokens, and the
- * drafter that proposes tokens ahead.
+ * Configures one generation: the sampler that draws each token, the per-step token mask, the cap
+ * on new tokens, and the drafter that proposes tokens ahead.
  *
  * @remarks
  * `sampler` draws each token. Default: the token with the highest logit, the lowest id among equal
@@ -4756,6 +4754,8 @@ export type GenerationReason = 'end' | 'limit' | 'context'
 export interface GenerationOptions {
 	/** Holds the sampler that draws each token. */
 	readonly sampler?: SamplerInterface
+	/** Holds an optional pull-based token mask constraining each draw. */
+	readonly mask?: MaskInterface
 	/** Holds the most tokens the generation draws. */
 	readonly limit?: number
 	/** Holds the drafter that proposes tokens ahead. */
@@ -6539,7 +6539,7 @@ export type MaskFrame =
 	  }
 
 /**
- * Represents one deterministic pushdown execution thread inside a `MaskState`.
+ * Represents one deterministic pushdown execution thread inside a `SchemaMaskState`.
  *
  * @example
  * ```ts
@@ -6554,7 +6554,25 @@ export interface MaskThread {
 }
 
 /**
- * Carries an immutable grammar decoding state produced by `SchemaMask.clear` and
+ * Carries an immutable domain-free token mask decoding state produced by `MaskInterface.clear`
+ * and `MaskInterface.advance`.
+ *
+ * @example
+ * ```ts
+ * const state: MaskState = { key: 'root', accepted: false, free: true }
+ * ```
+ */
+export interface MaskState {
+	/** Holds the canonical cache key identifying this mask state across token steps. */
+	readonly key: string
+	/** True when end-of-generation is admitted in this state; false otherwise. */
+	readonly accepted: boolean
+	/** True when this state masks zero tokens, keeping fast selection active. */
+	readonly free: boolean
+}
+
+/**
+ * Carries an immutable JSON Schema grammar decoding state produced by `SchemaMask.clear` and
  * `SchemaMask.advance`.
  *
  * @example
@@ -6563,11 +6581,7 @@ export interface MaskThread {
  * mask.accepts(state) // false
  * ```
  */
-export interface MaskState {
-	/** Holds the canonical cache key identifying this grammar state across token steps. */
-	readonly key: string
-	/** True if the grammar accepts end-of-generation in this state; false otherwise. */
-	readonly accepted: boolean
+export interface SchemaMaskState extends MaskState {
 	/** Holds the deduplicated live pushdown threads in canonical key order. */
 	readonly threads: readonly MaskThread[]
 }
@@ -6590,6 +6604,55 @@ export interface SchemaMaskOptions {
 }
 
 /**
+ * Masks next-token logits in place against a constraint state machine and advances immutable
+ * mask states token by token without tying generation to a specific constraint family.
+ *
+ * @example
+ * ```ts
+ * const state = mask.clear()
+ * mask.mask(state, logits)
+ * ```
+ */
+export interface MaskInterface<TState extends MaskState = MaskState> {
+	/**
+	 * Returns a fresh initial mask state for a generation call.
+	 *
+	 * @returns The initial immutable mask state
+	 *
+	 * @example
+	 * ```ts
+	 * const state = mask.clear()
+	 * ```
+	 */
+	clear(): TState
+	/**
+	 * Masks disallowed token logits in place for the given mask state.
+	 *
+	 * @param state - The current mask state
+	 * @param logits - Next-token logits modified in place
+	 *
+	 * @example
+	 * ```ts
+	 * mask.mask(state, logits)
+	 * ```
+	 */
+	mask(state: TState, logits: Float32Array): void
+	/**
+	 * Advances a mask state by one emitted token id.
+	 *
+	 * @param state - The current mask state
+	 * @param token - The emitted token id
+	 * @returns The next immutable mask state
+	 *
+	 * @example
+	 * ```ts
+	 * const next = mask.advance(state, token)
+	 * ```
+	 */
+	advance(state: TState, token: number): TState
+}
+
+/**
  * Masks next-token logits in place against a compiled JSON Schema grammar and advances immutable
  * grammar states token by token.
  *
@@ -6600,45 +6663,9 @@ export interface SchemaMaskOptions {
  * mask.mask(state, logits)
  * ```
  */
-export interface SchemaMaskInterface {
+export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
 	/** Holds the compiled schema grammar enforced by this mask. */
 	readonly grammar: SchemaGrammar
-	/**
-	 * Returns a fresh initial mask state positioned before the root JSON value.
-	 *
-	 * @returns The initial immutable mask state
-	 *
-	 * @example
-	 * ```ts
-	 * const state = mask.clear()
-	 * ```
-	 */
-	clear(): MaskState
-	/**
-	 * Masks every disallowed token logit to `-Infinity` in place for the given grammar state.
-	 *
-	 * @param state - The current grammar state
-	 * @param logits - Next-token logits modified in place
-	 *
-	 * @example
-	 * ```ts
-	 * mask.mask(state, logits)
-	 * ```
-	 */
-	mask(state: MaskState, logits: Float32Array): void
-	/**
-	 * Advances a grammar state by one emitted token id, refusing disallowed tokens with `ARGUMENT`.
-	 *
-	 * @param state - The current grammar state
-	 * @param token - The emitted token id
-	 * @returns The next immutable grammar state
-	 *
-	 * @example
-	 * ```ts
-	 * const next = mask.advance(state, token)
-	 * ```
-	 */
-	advance(state: MaskState, token: number): MaskState
 	/**
 	 * Checks whether the grammar state represents a complete valid JSON document.
 	 *
@@ -6650,7 +6677,7 @@ export interface SchemaMaskInterface {
 	 * mask.accepts(state) // false before root closes
 	 * ```
 	 */
-	accepts(state: MaskState): boolean
+	accepts(state: SchemaMaskState): boolean
 }
 
 /**
@@ -7882,31 +7909,39 @@ export interface DeltaWYScratch {
 }
 
 /**
- * Configures the graphics half of the forward seam: the context and weights it runs over, an
- * optional caller-owned WebGPU device, the adapter request and device limits it asks for, and how
- * many rows each pass runs.
+ * Configures the WebGPU forward engine (`GraphicsForward`) over a provided `GPUDevice`, context,
+ * weight layout, and optional shader or device-ownership settings.
  *
  * @remarks
  * `context`, `weights`, and optional LoRA `adapter` are as `ForwardOptions` holds them; the
- * graphics half uploads the weights' bytes from the context's memory to the device. When `device`
- * is provided, `createGraphicsForward` borrows it and `destroy()` releases only internal GPU
- * buffers while leaving the caller's device open. When `device` is omitted, `createGraphicsForward`
- * requests an adapter through `globalThis.navigator?.gpu` using `request`, `limits`, and `features`
- * and owns the created device. Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`.
- * Thrown with the `ARGUMENT` code at construction for a `chunk` or a `taper` that is no positive
- * integer.
+ * graphics half uploads the weights' bytes from the context's memory to the provided `device`.
+ * Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`. Thrown with the `ARGUMENT` code
+ * at construction for a `chunk` or a `taper` that is no positive integer.
  *
  * @example
  * ```ts
- * const options: GraphicsForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
+ * const options: GraphicsForwardOptions = { context, weights }
  * ```
  */
-export interface GraphicsForwardOptions extends ForwardOptions, GraphicsDeviceOptions {
+export interface GraphicsForwardOptions extends ForwardOptions, GraphicsShaderOptions {
 	/** Holds the most rows one pass of a `predict` runs and the most row-blocks one of its submissions holds. */
 	readonly chunk?: number
 	/** Holds the row at which a pass runs half of `chunk` rows. */
 	readonly taper?: number
+	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
+	readonly owned?: boolean
 }
+
+/**
+ * Configures `createGraphicsForward`: forward options together with optional WebGPU device
+ * acquisition settings (`device`, `request`, `limits`, `features`, `languages`).
+ *
+ * @example
+ * ```ts
+ * const input: GraphicsForwardInput = { context, weights, request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export type GraphicsForwardInput = Omit<GraphicsForwardOptions, 'owned'> & GraphicsDeviceOptions
 
 /**
  * Configures the WebGPU backward training engine (`GraphicsBackward`).
@@ -7916,25 +7951,38 @@ export interface GraphicsForwardOptions extends ForwardOptions, GraphicsDeviceOp
  * const options: GraphicsBackwardOptions = { context, weights, base }
  * ```
  */
-export interface GraphicsBackwardOptions extends GraphicsDeviceOptions {
+export interface GraphicsBackwardOptions extends GraphicsShaderOptions {
 	/** Holds the started executor's context whose memory holds immutable base weights. */
 	readonly context: ForwardOptions['context']
 	/** Holds where the base's weights sit in the context's memory. */
 	readonly weights: WeightLayout
 	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
 	readonly base?: Digest
+	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
+	readonly owned?: boolean
 }
 
 /**
+ * Configures `createGraphicsBackward`: backward options together with optional WebGPU device
+ * acquisition settings (`device`, `request`, `limits`, `features`, `languages`).
+ *
+ * @example
+ * ```ts
+ * const input: GraphicsBackwardInput = { context, weights, base, request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export type GraphicsBackwardInput = Omit<GraphicsBackwardOptions, 'owned'> & GraphicsDeviceOptions
+
+/**
  * Configures a WebGPU speculative `GraphicsDrafter`: the context whose memory holds the draft
- * block's weights, layout, bound digests, candidate count, and optional WebGPU device configuration.
+ * block's weights, layout, bound digests, candidate count, and optional shader configuration.
  *
  * @example
  * ```ts
  * const options: GraphicsDrafterOptions = { context, weights, digest, base, count: 2 }
  * ```
  */
-export interface GraphicsDrafterOptions extends GraphicsDeviceOptions {
+export interface GraphicsDrafterOptions extends GraphicsShaderOptions {
 	/** Holds the executor context whose memory holds the draft block's weights. */
 	readonly context: ExecutorContext
 	/** Holds where the draft block's weights sit in `context.memory`. */
@@ -7945,6 +7993,8 @@ export interface GraphicsDrafterOptions extends GraphicsDeviceOptions {
 	readonly base: Digest
 	/** Holds the number of tokens each `propose` resolves. */
 	readonly count: number
+	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
+	readonly owned?: boolean
 }
 
 /**
@@ -8319,21 +8369,15 @@ export interface GraphicsWorkLayout {
 }
 
 /**
- * Configures device acquisition for `resolveGraphicsDevice`: an optional caller-owned `GPUDevice`,
- * or adapter request, limit overrides, and optional shader feature toggles for `navigator.gpu`.
+ * Configures optional WebGPU shader toggles and WGSL language extensions shared by `Graphics*`
+ * constructors and device factories.
  *
  * @example
  * ```ts
- * const options: GraphicsDeviceOptions = { request: { powerPreference: 'high-performance' } }
+ * const options: GraphicsShaderOptions = { features: { f16: false } }
  * ```
  */
-export interface GraphicsDeviceOptions {
-	/** Holds an optional caller-owned WebGPU device to borrow instead of requesting `navigator.gpu`. */
-	readonly device?: GPUDevice
-	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
-	readonly request?: GPURequestAdapterOptions
-	/** Holds device limit overrides requested on the WebGPU device. */
-	readonly limits?: Partial<DeviceLimits>
+export interface GraphicsShaderOptions {
 	/** Holds optional shader feature toggles (`subgroups`, `f16`). */
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions (such as `navigator.gpu.wgslLanguageFeatures`). */
@@ -8341,26 +8385,41 @@ export interface GraphicsDeviceOptions {
 }
 
 /**
- * Configures a WebGPU vision `GraphicsEncoder` over a `VisionContext`: the projector's weights,
- * its digest, and the device options.
+ * Configures device acquisition for `resolveGraphicsDevice`: an optional caller-owned `GPUDevice`,
+ * adapter request, limit overrides, and optional shader feature toggles for `navigator.gpu`.
  *
- * @remarks
- * Where `device` is provided, the encoder borrows it and `destroy()` releases only its own GPU
- * buffers; otherwise the encoder requests a device with `request`, `limits`, and `features`, owns
- * it, and destroys it.
+ * @example
+ * ```ts
+ * const options: GraphicsDeviceOptions = { request: { powerPreference: 'high-performance' } }
+ * ```
+ */
+export interface GraphicsDeviceOptions extends GraphicsShaderOptions {
+	/** Holds an optional caller-owned WebGPU device to borrow instead of requesting `navigator.gpu`. */
+	readonly device?: GPUDevice
+	/** Holds the WebGPU adapter request passed to `navigator.gpu.requestAdapter`. */
+	readonly request?: GPURequestAdapterOptions
+	/** Holds device limit overrides requested on the WebGPU device. */
+	readonly limits?: Partial<DeviceLimits>
+}
+
+/**
+ * Configures a WebGPU vision `GraphicsEncoder` over a `VisionContext`: the projector's weights,
+ * its digest, and optional shader configuration.
  *
  * @example
  * ```ts
  * const options: GraphicsEncoderOptions = { context, weights, digest }
  * ```
  */
-export interface GraphicsEncoderOptions extends GraphicsDeviceOptions {
+export interface GraphicsEncoderOptions extends GraphicsShaderOptions {
 	/** Holds the vision context whose memory holds the projector's weights. */
 	readonly context: VisionContext
 	/** Holds where the projector's weights sit in the context's memory. */
 	readonly weights: ProjectorLayout
 	/** Holds the 64-character lowercase SHA-256 digest of the bound projector file. */
 	readonly digest: Digest
+	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
+	readonly owned?: boolean
 }
 
 /**

@@ -1,23 +1,18 @@
 import {
-	compileSchemaGrammar,
 	computeDraw,
 	computeResidual,
 	computeTotalVariation,
 	coupleProposal,
 	createSampler,
-	createSchemaMask,
-	createTokenizer,
 	isInferError,
 	isSeed,
 	PRESENCE_WINDOW,
-	readGGUFHeader,
 	Sampler,
 } from '@src/core'
 import { seededRandom } from '@orkestrel/contract'
 import { captureError, invokeUnchecked } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
-	buildTinyChatBase,
 	SAMPLE_DISTRIBUTION,
 	SAMPLER_CHAIN_CASES,
 	SAMPLER_GREEDY_CASES,
@@ -212,26 +207,9 @@ describe('Sampler', () => {
 		expect(boosted.sample(logits)).toBe(2)
 		const empty = new Sampler({ temperature: 0, bias: {} })
 		expect(empty.limit).toBe(1)
-		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
-		const vocab = tokenizer.encode('').length >= 0 ? 270 : 270
-		const mask = createSchemaMask({
-			grammar: compileSchemaGrammar({ type: 'boolean' }),
-			tokenizer,
-			vocabulary: vocab,
-		})
-		const forbidden = tokenizer.encode('x')[0] ?? 0
-		const maskedLogits = new Float32Array(vocab)
-		const masked = new Sampler({ temperature: 0, bias: { [forbidden]: 100 }, mask })
-		expect(masked.sample(maskedLogits)).not.toBe(forbidden)
 	})
 
 	it('exposes its normalized options as a frozen snapshot that keeps every set key and omits absent optional ones', () => {
-		const tokenizer = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
-		const mask = createSchemaMask({
-			grammar: compileSchemaGrammar({ type: 'boolean' }),
-			tokenizer,
-			vocabulary: 270,
-		})
 		const full = new Sampler({
 			seed: 9,
 			temperature: 0.7,
@@ -243,7 +221,6 @@ describe('Sampler', () => {
 			repeat: 1.1,
 			window: 32,
 			bias: { 3: -2 },
-			mask,
 		})
 		const bare = new Sampler({ seed: 4 })
 		const emptied = new Sampler({ seed: 4, bias: {} })
@@ -258,7 +235,6 @@ describe('Sampler', () => {
 			repeat: 1.1,
 			window: 32,
 			bias: { 3: -2 },
-			mask,
 		})
 		expect(bare.options).toStrictEqual({
 			seed: 4,

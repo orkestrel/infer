@@ -26,6 +26,7 @@ import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	createBackboneOptions,
+	pickKernelBackwardOptions,
 	runBackwardSteps,
 	TINY_HYBRID_LIMIT,
 	TINY_MOE_ARCHITECTURE,
@@ -137,7 +138,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		expect(gradParity.cosine).toBeGreaterThanOrEqual(0.99995)
 		expect(gradParity.maxDiff).toBeLessThanOrEqual(5e-4)
 		const cpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
-		const cpuOracle = createKernelBackward(cpuOpts)
+		const cpuOracle = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
 		onTestFinished(async () => {
 			await cpuOracle.destroy()
 			await cpuOpts.executor.destroy()
@@ -170,7 +171,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			weights: secGpuOpts.weights,
 		})
 		const secCpuOpts = await createBackboneOptions(f32Base, TINY_HYBRID_LIMIT)
-		const secCpuOracle = createKernelBackward(secCpuOpts)
+		const secCpuOracle = createKernelBackward(pickKernelBackwardOptions(secCpuOpts))
 		onTestFinished(async () => {
 			await secBackward.destroy()
 			await secCpuOracle.destroy()
@@ -245,7 +246,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			weights: gpuOpts.weights,
 		})
 		const cpuOpts = await createBackboneOptions(f32Base, limit)
-		const cpuOracle = createKernelBackward(cpuOpts)
+		const cpuOracle = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
 		onTestFinished(async () => {
 			await gpuBackward.destroy()
 			await cpuOracle.destroy()
@@ -1248,6 +1249,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const ownedBackward = new GraphicsBackward(ownedDevice, {
 			context: options.context,
 			weights: options.weights,
+			owned: true,
 		})
 		await ownedBackward.destroy()
 		expect((await ownedLoss).reason).toBe('destroyed')
@@ -1315,7 +1317,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const capped = new GraphicsBackward(cappedDevice, {
 			context: cappedOpts.context,
 			weights: cappedOpts.weights,
-			device: cappedDevice,
 		})
 		onTestFinished(() => capped.destroy())
 		await capped.configure(plan)

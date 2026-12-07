@@ -1,5 +1,15 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ByteSourceInterface } from '@src/core'
 import type { FileSourceOptions } from '../types.js'
+import {
+	defaultOption,
+	isFunction,
+	isNumber,
+	lazyOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import {
 	buildSourceError,
 	checkRead,
@@ -47,13 +57,36 @@ export class FileSource implements ByteSourceInterface {
 	 * function that opens the file
 	 */
 	constructor(path: string | URL, options: FileSourceOptions) {
-		const { size, piece = PIECE_LIMIT } = options
-		checkSourceSize(size, 'A file source')
-		checkSourcePiece(piece, 'A file source')
+		const resolved = resolveOptions(
+			options,
+			{
+				size: requiredOption(isNumber),
+				piece: defaultOption(isNumber, PIECE_LIMIT),
+				open: lazyOption(
+					(value): value is typeof open => isFunction(value),
+					() => open,
+				),
+			} satisfies OptionFieldsFor<FileSourceOptions>,
+			{
+				door: 'FileSource',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'FileSource')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkSourceSize(candidate.size, 'A file source')
+					checkSourcePiece(candidate.piece, 'A file source')
+				},
+			},
+		)
 		this.#path = path
-		this.#size = size
-		this.#piece = piece
-		this.#open = options.open ?? open
+		this.#size = resolved.size
+		this.#piece = resolved.piece
+		this.#open = resolved.open
 	}
 
 	get size(): number {

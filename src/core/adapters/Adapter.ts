@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterInterface,
 	AdapterOptions,
@@ -5,7 +6,20 @@ import type {
 	ArchitectureFamily,
 	Digest,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isArray,
+	isFiniteNumber,
+	isNumber,
+	isString,
+	keyOf,
+	optionalOption,
+	optionFaultToError,
+	pickDefined,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
+import { ARCHITECTURE_FAMILIES } from '../constants.js'
 import { InferError } from '../errors.js'
 import { checkAdapterOptions, renderNumber } from '../helpers.js'
 
@@ -43,18 +57,58 @@ export class Adapter implements AdapterInterface {
 	 */
 	constructor(options: AdapterOptions) {
 		const trusted = Adapter.#trusted.delete(options)
-		if (!trusted) {
-			checkAdapterOptions(options)
+		if (trusted) {
+			const scale = options.scale ?? 1
+			this.#digest = options.digest
+			this.#family = options.family
+			this.#alpha = options.alpha
+			this.#base = options.base
+			this.#scale = scale === 0 ? 0 : scale
+			this.#pairs = options.pairs
+			return
 		}
-		const scale = options.scale ?? 1
-		this.#digest = options.digest
-		this.#family = options.family
-		this.#alpha = options.alpha
-		this.#base = options.base
+		const resolved = resolveOptions(
+			options,
+			{
+				digest: requiredOption(isString),
+				family: requiredOption(keyOf(ARCHITECTURE_FAMILIES)),
+				alpha: requiredOption(isNumber),
+				pairs: requiredOption((value): value is readonly AdapterPair[] => isArray(value)),
+				base: optionalOption(isString),
+				scale: defaultOption(isNumber, 1),
+			} satisfies OptionFieldsFor<AdapterOptions>,
+			{
+				door: 'Adapter',
+				refuse: (fault) => {
+					if (fault.reason !== 'record' && fault.reason !== 'unknown' && fault.reason !== 'read') {
+						checkAdapterOptions(options)
+					}
+					const cause = optionFaultToError(fault, 'Adapter')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkAdapterOptions({
+						digest: candidate.digest,
+						family: candidate.family,
+						alpha: candidate.alpha,
+						pairs: candidate.pairs,
+						scale: candidate.scale,
+						...pickDefined({ base: candidate.base }),
+					})
+				},
+			},
+		)
+		const scale = resolved.scale
+		this.#digest = resolved.digest
+		this.#family = resolved.family
+		this.#alpha = resolved.alpha
+		this.#base = resolved.base
 		this.#scale = scale === 0 ? 0 : scale
-		this.#pairs = trusted
-			? options.pairs
-			: Object.freeze(options.pairs.map((pair) => Object.freeze({ ...pair })))
+		this.#pairs = Object.freeze(resolved.pairs.map((pair) => Object.freeze({ ...pair })))
 	}
 
 	get digest(): Digest {
@@ -110,7 +164,7 @@ export class Adapter implements AdapterInterface {
 			alpha: this.#alpha,
 			pairs: this.#pairs,
 			scale: scale === 0 ? 0 : scale,
-			...(this.#base === undefined ? {} : { base: this.#base }),
+			...pickDefined({ base: this.#base }),
 		}
 		Adapter.#trusted.add(view)
 		return new Adapter(view)

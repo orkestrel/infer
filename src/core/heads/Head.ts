@@ -1,4 +1,12 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { Digest, HeadInterface, HeadOptions, HeadRecord, HeadWeights } from '../types.js'
+import {
+	isBoolean,
+	isString,
+	optionFaultToError,
+	requiredOption,
+	resolveOptionFields,
+} from '@orkestrel/contract'
 import { SHA256_PATTERN } from '../constants.js'
 import { InferError } from '../errors.js'
 import { admitHeadRecord, checkHeadWeights, computeMasses } from '../helpers.js'
@@ -35,7 +43,26 @@ export class Head implements HeadInterface {
 	 * @param options - The digest of the head file, its record, its weights, and its softmax mode
 	 */
 	constructor(options: HeadOptions) {
-		const { digest, record, weights, strict } = options
+		const { digest, record, weights, strict } = resolveOptionFields(
+			options,
+			{
+				digest: requiredOption(isString),
+				record: requiredOption((value): value is HeadRecord => value !== undefined),
+				weights: requiredOption((value): value is HeadWeights => value !== undefined),
+				strict: requiredOption(isBoolean),
+			} satisfies OptionFieldsFor<HeadOptions>,
+			{
+				door: 'Head',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'Head')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+			},
+		)
 		if (!SHA256_PATTERN.test(digest)) {
 			throw new InferError('A head digest is 64 lowercase hexadecimal characters.', {
 				code: 'ARGUMENT',

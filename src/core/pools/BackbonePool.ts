@@ -1,3 +1,4 @@
+import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { PoolInterface, PoolToken } from '@orkestrel/pool'
 import type {
 	AdapterInterface,
@@ -16,6 +17,13 @@ import type {
 	SequenceEntry,
 	TokenizerInterface,
 } from '../types.js'
+import {
+	isFunction,
+	isNumber,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createPool, isPoolError } from '@orkestrel/pool'
 import { isInferError, InferError } from '../errors.js'
 import { checkCount, checkDestroyed, checkSignal, quoteFaultText } from '../helpers.js'
@@ -75,8 +83,28 @@ export class BackbonePool implements BackboneInterface {
 	 * holds
 	 */
 	constructor(backbone: BackboneInterface, options: BackbonePoolOptions) {
-		checkCount(options.size, 'A backbone pool', 'size')
-		this.#create = options.create
+		const resolved = resolveOptions(
+			options,
+			{
+				create: requiredOption((value): value is BackboneFunction => isFunction(value)),
+				size: requiredOption(isNumber),
+			} satisfies OptionFieldsFor<BackbonePoolOptions>,
+			{
+				door: 'BackbonePool',
+				refuse: (fault) => {
+					const cause = optionFaultToError(fault, 'BackbonePool')
+					return new InferError(cause.message, {
+						code: 'ARGUMENT',
+						...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+						cause,
+					})
+				},
+				check: (candidate) => {
+					checkCount(candidate.size, 'A backbone pool', 'size')
+				},
+			},
+		)
+		this.#create = resolved.create
 		this.#first = backbone
 		this.#architecture = backbone.architecture
 		this.#digest = backbone.digest
@@ -85,12 +113,12 @@ export class BackbonePool implements BackboneInterface {
 		this.#limit = backbone.limit
 		this.#adapter = backbone.adapter
 		this.#patch = backbone.patch
-		this.#slots = Array.from({ length: options.size - 1 }, (_, index) => index + 1)
+		this.#slots = Array.from({ length: resolved.size - 1 }, (_, index) => index + 1)
 		this.#assigned.set(backbone, 0)
 		this.#pool = createPool<BackboneInterface>({
 			create: () => this.#make(),
 			destroy: (member) => this.#destroyMember(member),
-			max: options.size,
+			max: resolved.size,
 		})
 	}
 
