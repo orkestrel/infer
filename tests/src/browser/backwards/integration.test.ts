@@ -1332,4 +1332,52 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		expect(stagingSizes.every((size) => size >= paramBytes && size <= tightLimit)).toBe(true)
 		expect(snapshotsMatchBits(cappedSnap, refSnap)).toBe(true)
 	})
+
+	it('cancels gradients across WebGPU readout and backward passes for opposite signed TokenSpan scales', async () => {
+		const example = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1), prompt: 2 }
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		const backward = await createGraphicsBackward({
+			context: options.context,
+			weights: options.weights,
+		})
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 4, alpha: 8, targets: ['attn_q', 'attn_v', 'ffn_down'], seed: 11 },
+		})
+		await runBackwardSteps(backward, example, 1, 1, 5e-2)
+		await backward.zero()
+		await backward.accumulate({ ...example, scale: 1.5 })
+		const baselineNorm = await backward.step({
+			step: 2,
+			rate: 0,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		expect(baselineNorm).toBeGreaterThan(1e-3)
+
+		await backward.zero()
+		const positive = await backward.accumulate({ ...example, scale: 1.5 })
+		const negative = await backward.accumulate({ ...example, scale: -1.5 })
+		const norm = await backward.step({
+			step: 3,
+			rate: 1e-3,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		expect(positive.loss).toBeGreaterThan(0)
+		expect(Math.abs(negative.loss + positive.loss)).toBeLessThanOrEqual(1e-4)
+		expect(norm).toBeLessThanOrEqual(1e-5)
+		await expect(backward.accumulate({ ...example, scale: 0 })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
 })

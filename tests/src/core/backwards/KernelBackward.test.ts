@@ -9,6 +9,7 @@ import {
 	isAdapterOptions,
 	isInferError,
 	isSectionOptions,
+	isTokenSpan,
 	KernelBackward,
 	Section,
 } from '@src/core'
@@ -669,6 +670,78 @@ describe('KernelBackward', () => {
 			await backward.zero()
 			const reading = await backward.accumulate(moeSpan)
 			expect(Math.abs(scored.loss - reading.loss)).toBeLessThanOrEqual(1e-5)
+		},
+	)
+
+	it(
+		'cancels gradients identically for opposite signed TokenSpan scales in strict adapter mode',
+		{ timeout: 30_000 },
+		async () => {
+			expect(
+				isTokenSpan({ tokens: LLAMA_SPAN.tokens, prompt: LLAMA_SPAN.prompt, scale: -1.5 }),
+			).toBe(true)
+			expect(isTokenSpan({ tokens: LLAMA_SPAN.tokens, prompt: LLAMA_SPAN.prompt, scale: 0 })).toBe(
+				false,
+			)
+			expect(
+				isTokenSpan({ tokens: LLAMA_SPAN.tokens, prompt: LLAMA_SPAN.prompt, scale: Number.NaN }),
+			).toBe(false)
+			expect(
+				isTokenSpan({
+					tokens: LLAMA_SPAN.tokens,
+					prompt: LLAMA_SPAN.prompt,
+					scale: Number.POSITIVE_INFINITY,
+				}),
+			).toBe(false)
+
+			const { backward, options } = await createConfiguredBackward(buildTinyBase(), 16, {
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 4, alpha: 8, seed: 11 },
+			})
+			onTestFinished(async () => {
+				await backward.destroy()
+				await options.executor.destroy()
+			})
+
+			await runBackwardSteps(backward, LLAMA_SPAN, 1, 1, 5e-2)
+			await backward.zero()
+			await backward.accumulate({ ...LLAMA_SPAN, scale: 1.5 })
+			const baselineNorm = await backward.step({
+				step: 2,
+				rate: 0,
+				decay: 0,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			})
+			expect(baselineNorm).toBeGreaterThan(1e-3)
+
+			await backward.zero()
+			const positive = await backward.accumulate({ ...LLAMA_SPAN, scale: 1.5 })
+			const negative = await backward.accumulate({ ...LLAMA_SPAN, scale: -1.5 })
+			const norm = await backward.step({
+				step: 3,
+				rate: 1e-3,
+				decay: 0,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			})
+			expect(positive.loss).toBeGreaterThan(0)
+			expect(Math.abs(negative.loss + positive.loss)).toBeLessThanOrEqual(1e-6)
+			expect(norm).toBeLessThanOrEqual(1e-6)
+
+			await expect(backward.accumulate({ ...LLAMA_SPAN, scale: 0 })).rejects.toMatchObject({
+				code: 'ARGUMENT',
+			})
+			await expect(backward.accumulate({ ...LLAMA_SPAN, scale: Number.NaN })).rejects.toMatchObject(
+				{
+					code: 'ARGUMENT',
+				},
+			)
 		},
 	)
 })

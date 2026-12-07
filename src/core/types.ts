@@ -6108,7 +6108,7 @@ export interface TokenSpan {
 	readonly tokens: Uint32Array
 	/** Holds the number of leading prompt tokens excluded from cross-entropy loss (`1 <= prompt < tokens.length`). */
 	readonly prompt: number
-	/** Holds an optional positive weight scaling this example's loss and gradients. Default: `1`. */
+	/** Holds an optional non-zero finite weight scaling loss and gradients; negative values subtract gradients. Default: `1`. */
 	readonly scale?: number
 }
 
@@ -6122,7 +6122,7 @@ export interface TokenSpan {
  * ```
  */
 export interface StepReading {
-	/** Holds the mean cross-entropy loss across the example's `count` target tokens. */
+	/** Holds the scaled mean cross-entropy loss across the example's `count` target tokens (negative when `TokenSpan.scale` is negative). */
 	readonly loss: number
 	/** Holds the number of target tokens scored in this example. */
 	readonly count: number

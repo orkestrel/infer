@@ -1127,7 +1127,7 @@ export function isTrainPlan(value: unknown): value is TrainPlan {
 
 /**
  * Checks whether a value is a valid `TokenSpan` record carrying token ids, a positive prompt length,
- * and an optional positive finite loss scale.
+ * and an optional non-zero finite loss scale (`0`, `NaN`, and `+-Infinity` return `false`).
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `TokenSpan`; false otherwise
@@ -1143,7 +1143,7 @@ export function isTokenSpan(value: unknown): value is TokenSpan {
 			{
 				tokens: isUint32Array,
 				prompt: isPositiveInteger,
-				scale: isPositiveNumber,
+				scale: (candidate): candidate is number => isFiniteNumber(candidate) && candidate !== 0,
 			},
 			['scale'],
 		)(value),

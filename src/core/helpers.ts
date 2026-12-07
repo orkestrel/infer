@@ -30036,9 +30036,9 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 			{ code: 'ARGUMENT', context: { prompt: example.prompt, length: example.tokens.length } },
 		)
 	}
-	if (example.scale !== undefined && !isPositiveNumber(example.scale)) {
+	if (example.scale !== undefined && (!isFiniteNumber(example.scale) || example.scale === 0)) {
 		throw new InferError(
-			`A training example scale must be a positive finite number; it received ${renderNumber(example.scale)}.`,
+			`A training example scale must be a non-zero finite number; it received ${renderNumber(example.scale)}.`,
 			{ code: 'ARGUMENT', context: { scale: example.scale } },
 		)
 	}
