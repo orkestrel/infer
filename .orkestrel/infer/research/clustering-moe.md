@@ -1,5 +1,7 @@
 # e-means and mixture of experts, for learn and train
 
+> **Status note (2026-12-07):** Historical pre-release design note. `granitemoe` CPU+WebGPU (`infer #21`, `10/10` live Ollama parity, `137.34 tok/s` WebGPU fast) and 3D MoE adapters (`train #13`) closed across `0.0.5`–`0.0.7`, and `'F16'`/`'Q8_0'` KV caches plus native `F16`/`BF16` SIMD kernels also shipped. Remaining Track B deferrals here are `e-means` (`>= 100,000` vectors), `granite3.1-moe:3b`, Granite 4.0 shared expert (`ffn_*_shexp`)/Mamba-2, and router fine-tuning; codebook weight quantization and KV clustering stay excluded.
+
 This report asks you for one decision: whether mixture-of-experts support lands after publication (recommended) or before the release. The following table prices each choice in hours of running time. Every figure in it is an estimate, anchored on the measured pace of about 9 hours to take the Qwen3.5 architecture from its accepted design to sealed agreement with Ollama (`.orkestrel/infer/plan.md`, tag `v0.0.1`).
 
 | Choice | Added running time | Effect on the plan |

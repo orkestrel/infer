@@ -1,5 +1,7 @@
 # Qwen3.5's text model, read for `ROADMAP.md` item 4
 
+> **Status note (2026-12-07):** Architecture reference for `Qwen3.5`. Gaps `1`–`9` and `11`–`14`, vision (`Encoder` + `GraphicsEncoder`), native `BF16` kernels, and `Drafter`/`GraphicsDrafter` (`draft.gguf`) all closed across `0.0.1`–`0.0.7`. Track B retains **Gap #10 (`infer #26` HF Safetensors base loader)**, `4B` graphics/image checks (`#29`), and inline `blk.24.` MTP GGUF loading. (`@orkestrel/interpret` note in §13 is historical.)
+
 
 The five largest facts, each with its section:
 

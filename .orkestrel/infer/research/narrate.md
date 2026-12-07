@@ -1,5 +1,7 @@
 # `reason` and `interpret` from typed state to text, read for learn and train
 
+> **Status note (2026-12-07):** Historical `2026-11-25` SmolLM2 probe record. Faithful rewording (`train #2`/`Wave 3A`), `group` folds, `score`, `SchemaMask`, and `eval-b` head discrimination (`smollm2-head` `f1 0.9778` matching `tev1`) closed across `0.0.1`–`0.0.7`. Retains permanent `STOP` on concatenating `scanNumbers` features and zero-natural-row register trigger. (`@orkestrel/interpret` items excluded from Track B.)
+
 Read on 2026-11-25, at the user's direction: "I want to take a look at it from the flipside and using it to generate text from the reason input from the reason package, which is more of what it was supposed to be … I want to see if there is a way to use that ability with both the reason and interpret package to improve both/either learn and/or train." Claude Fable 5.2 was consulted with the full packet, as the user asked.
 
 Every evaluation set named here had been read before, so nothing in this file claims a gain. It chooses a design.

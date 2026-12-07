@@ -1,5 +1,7 @@
 # Obscure Math, Physics, and Dynamical Frontiers (`Step 5` Exploratory Research)
 
+> **Status note (2026-12-07):** Track A promoted items from this study (`#30`–`#34`, `train #18`–`#21`, `'Q8_0'` KV, and resting `'F16'`/`'Q8_0'` `DeltaSnapshot`) all closed across `0.0.2`–`0.0.7`. Track B retains `#35` `U_32` `'Q4_0'` KV, `train #15` `Safe [3/2]` Padé, `0.22`-residual MoE 1-layer lookahead prefetch, and one `k >= 4` Varentropy re-read; all 11 empirical `KILL`s stand.
+
 Blind dual-engine frontier investigation (Claude Fable 5.2 and Gemini 4 Carbon, `2026-12-02`) paired with primary literature verification and 10 fast-fail TypeScript micro-probes (`P1`–`P7`, including `P1b`, `P2b`, and `P5b`) grounded in our Steps 1–4 non-hardware bottlenecks. Zero Step 5 (`0.0.1`) code or weights changed; every accepted mechanism lands in `0.0.2+` (`ROADMAP.md` `#30–#35`, `../train/ROADMAP.md` `#18–#21`, and Track B).
 
 ## 1. Frontier Map & Verified Literature Equations

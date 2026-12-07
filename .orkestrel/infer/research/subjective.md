@@ -1,5 +1,7 @@
 # Subjective training, and outside data into our datasets
 
+> **Status note (2026-12-07):** User `2026-11-25` provenance ruling stands; `SchemaMask`, `FinQA` (`train #6`), provenance/dedup/13-gram helpers, and `Wave 3A`/`3B` (`train #7` local `judge` + `ORPO`/`SimPO`) closed by `train@0.0.7`. Track B retains `TAT-QA` fallback, `HelpSteer3`, streaming CSV/NDJSON/lineage reporting, `Confident Learning`, and public order-swap/length-bias helper evaluation. (`@orkestrel/interpret` items excluded from Track B.)
+
 Read on 2026-11-25, at the user's direction: "I would also like you to look into the subjective training as well, how would it work with what we have? … And can we also use what we have on stuff outside our ecosystem to absorb, distill, and map and create improved and cleaned datasets to train on?" Two read-only lanes and a consultation (Claude Fable 5.2, read-only). Nothing was run or built.
 
 **The user's rulings, 2026-11-25:** the recommendations on both decisions stand. **Provenance:** no row whose text or label a hosted model wrote (Anthropic, OpenAI, Google, xAI) enters a fit, and no head or adapter fit on such rows is published. **The outside dataset:** FinQA first, TAT-QA as its fallback, as a probe. "All of this stuff comes after learn and train are fully completed as planned, not now, so keep proper records about this work."

@@ -1,5 +1,7 @@
 # Compressed GGUF formats: the facts item 3's design reads
 
+> **Status note (2026-12-07):** Historical pre-item-3 reference. `Q8_0`, `Q5_0`, `Q4_K`, `Q6_K`, `F16`, and `BF16` WASM SIMD and WebGPU kernels closed across `0.0.1`–`0.0.7`. Track B retains ARM NEON `Q6_K`/`Q8_0` repacking parity risk and additional GGUF types (`Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q5_1`, `Q5_K`) until adopted.
+
 Read on 2026-11-22 for `ROADMAP.md` item 3. Every source-code fact is quoted from llama.cpp at commit `8d60873dfb8619f2b5ed31adfbab07cccb40db5c` (`https://github.com/ggml-org/llama.cpp/tree/8d60873dfb8619f2b5ed31adfbab07cccb40db5c`), whose master head was dated 2026-11-22T11:40:10Z.
 
 ## The formats Ollama's files use

@@ -1,5 +1,7 @@
 # Retraining, auditing, and revising a model's weights, and one model improving another
 
+> **Status note (2026-12-07):** Historical `2026-11-29` survey. `calibrateAdapter`, `countFlips`, `diffWeights` (`train #11a`), `combineAdapters` (`train #12`), `LISA` (`train #18`), and WebGPU `GraphicsBackward` (`Step 8c` / `Wave G3` `1,737.37 ms/step`) closed across `0.0.1`–`0.0.7`. Track B retains `train #9` (`Tree-Ising` plain search), `#11` (post-`task-30359`), `#15` (`<10M` scratch micro-models; `135M–4B` pretraining stays excluded), `#17` (`4B–9B+` LISA spill & automatic recipe-selector trigger), Wasm 3.0 multi-memory, and permanent `LEAVE` rulings (`LASER`, pruning, evolutionary merge, data-free spectrum predictor).
+
 Research for the user's request of 2026-11-29: "I want to see about retraining, as in not just training on top of the weights we have but also going over the weights we have directly and auditing and revising them and fixing them as somewhat described by LLMs improving others directly." It builds on `.orkestrel/infer/research/editing.md` (called **the earlier research** here). Pages were read on 2026-11-29. No model was built, trained, or timed. Every memory figure is arithmetic, and every training time and hour figure is an estimate.
 
 **The report asks for rulings:** the following decisions are yours. The recommendations are in § 6.

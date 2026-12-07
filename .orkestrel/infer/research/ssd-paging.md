@@ -1,5 +1,7 @@
 # SSD-Backed Weight Paging & Browser OPFS Streaming Research (Post-v1 Capacity Multiplier)
 
+> **Status note (2026-12-07):** Item `24` (`infer-pwa` OPFS hot-swap) closed in `0.0.3`, and `granitemoe` (`infer #21`) / 3D MoE adapters (`train #13`) closed resident in `0.0.5`. Plain LRU hot-expert eviction is superseded by Hawkes-`GDSF` + `0.22`-residual MoE lookahead prefetch (`math-physics-frontiers.md`). Track B retains `infer #27` and `train #17` (`4B–9B+` LISA disk/OPFS spill).
+
 - **Status:** Post-v1 research note (`@orkestrel/infer`, `@orkestrel/train`); Step 4 and Step 5 scopes remain unchanged.
 - **Anchor:** `.orkestrel/infer/tenets.md` (`100M–1.5B` resident specialization, Chromium target, `2 GiB` WebGPU `maxBufferSize`, `4 GiB` WASM32 ceiling).
 

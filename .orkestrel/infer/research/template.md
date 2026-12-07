@@ -1,5 +1,7 @@
 # `@orkestrel/template` enriched, surveyed for `ROADMAP.md` item 16
 
+> **Status note (2026-12-07):** Item `16` (`ChatTemplate` on `@orkestrel/template`) closed; `@orkestrel/template@0.0.21` is live, while `isTemplateExpression` still uses `isFiniteNumber` (`infer #28` stays gated on `@orkestrel/template > 0.0.21`). Option C tree-valued HTML/Markdown fill remains a cross-fleet follow-up. (`@orkestrel/interpret` items excluded.)
+
 Surveyed on 2026-11-20 by the `orkestrel` role, read-only, from the fleet guides in `@orkestrel/scaffold`'s `guides/` and the sibling checkouts' sources. It answers the user's direction of 2026-11-20: grow `template` into a template language in the shape of `html` and `markdown`, compatible with their trees, so that a section of a chat response can be placed into a tree and rendered later.
 
 ## The fleet around it

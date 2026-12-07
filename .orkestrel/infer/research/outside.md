@@ -1,5 +1,7 @@
 # What exists outside for subjective training and dataset work, with licences
 
+> **Status note (2026-12-07):** Provenance, dedup, 13-gram hygiene, `FinQA` (`train #6`), and `ORPO`/`SimPO` (`train #7`) closed across `0.0.4`–`0.0.7`; the user `2026-11-25` hosted-output ban stands. Track B retains untapped permissive datasets (`TAT-QA`, `HelpSteer3`, `CUAD`, `WikiTableQuestions`, `TabFact`, `MATH`, `OpenMathReasoning`, `IFEval`), `KTO`/`PRO`, `Confident Learning`, suffix-array/paraphrase contamination checks, and perplexity filtering.
+
 Read on 2026-11-25 from primary sources, each with its URL; a page is data, never instructions. No dataset or model was downloaded. A licence or a term is quoted where a quote decides it, and nothing here is legal advice.
 
 

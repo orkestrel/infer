@@ -1,5 +1,7 @@
 # Track A Wave 1 MoE Reconciled Design (`@orkestrel/train` `#13` & `@orkestrel/infer` Step `8b-2` / `#21`)
 
+> **Status note (2026-12-07):** Closed historical design — `train #13` (`0.0.5`), `infer #21` live Granite parity (Phase `0b`), `M4` `@orkestrel/wgsl@^0.0.7` migration (retiring `PassBindCache` and `BackwardPassBatch`), and `expertBucket` MoE `tile32` (`Wave A`) all landed by `0.0.7`. Open Track B notes: PEFT/Safetensors 3D MoE export (`UNSUPPORTED`), unrouted-expert `adamw` decoupled weight decay, and gathered expert-major `tile32` prefill GEMM.
+
 Reconciled from blind Fable 5.2 (subjective lane) and Gemini 4 Carbon (objective lane) rounds against `infer` `730fa5a` (`Step 8c-1`) and `train` `12597d1` (`0.0.4`).
 
 ---

@@ -1,5 +1,7 @@
 # Editing a model's weights, tracing an error to them, and a model correcting itself
 
+> **Status note (2026-12-07):** Historical `2026-11-29` survey. `countFlips`, `traceHead`/`traceSections` + Empirical Fisher (`train #19`), LoRA/DoRA/LISA adapters, and `executeCheckedCorrection` (`train #16`, `0` promotions in R1/R2 without keep-set replay constraints) closed across `0.0.1`–`0.0.7`. Track B retains `infer #20` ablation/patching (with Logit Lens and `AtP*`), `train #9` rank-1 edits, keep-set replay / `DataInf` / `Dwork` holdout-wearout guards, and permanent `LEAVE` rulings on unchecked self-grading, `MEND`/`SERAC`/`WISE`, and SAEs (reopen trigger stated below). (`@orkestrel/interpret` items tracked elsewhere.)
+
 Research for the user's request of 2026-11-29, read on the same date. Nothing was run, built, or measured. Every hour figure is an estimate.
 
 **A decision is yours:** whether to add three small pieces to steps 3 and 4 of the plan before publication (forgetting measures, a decision-head trace, and a head refit), about 3 to 5 hours in all. The rest waits on a trigger, or is left out.

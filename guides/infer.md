@@ -1011,8 +1011,15 @@ active):
   cutting Ollama CPU's decode lead from `3.1x–3.4x` to `1.89x–2.06x` and prefill from `2.40x` to
   `1.74x`; `q6_K` `65.34 tok/s`, `q4_K_M` `61.39 tok/s`). On
   Qwen3.5-0.8B's `q8_0` file, CPU decode reads 23.26 tokens per second (`1.47x–1.53x` Ollama, drafted
-  `1.22x–1.32x`, prefill `161 tok/s` or `1.38x` Ollama, down from `2.36x`) and depth-12 128-token
-  judge reads 365.4 ms fastest and 372.6 ms p50.
+  prefill `161 tok/s` or `1.38x` Ollama, down from `2.36x`;
+  `Speed Wave 3a–3b` + `Wave G1` (command ring, `EXPONENTIAL_FAST` `f32x4`, hoisted `$gemv*`,
+  tail-share dispatch) further lifted 15-worker `strict: false` CPU decode to `123.59 tok/s`
+  `M = 1` (`8.091 ms/tok`) and `287.38 tok/s` `B = 8` on SmolLM2-135M `q8_0`, `117.20 tok/s` on
+  SmolLM2-135M `q4_K_M`, `29.37 tok/s` `M = 1` / `58.77 tok/s` `B = 8` on Qwen3.5-0.8B `q8_0`,
+  and `58.24 tok/s` (`325.1 ms` 128-tok prefill) on Granite 3.1 MoE `1B`, while cutting `640x480`
+  CPU vision `Encoder` time from `4,578 ms` (`5,640.4 ms` pre-`3a`) to `2,307.94 ms` (`Wave G2`,
+  matching Ollama CPU's `2,264 ms`) with identical `ImageEmbedding.digest`; `Qwen3.5-0.8B` depth-12
+  128-token judge reads `365.4 ms` fastest and `372.6 ms` p50.
 - **Chromium WebGPU decode, prefill, unroll, and speculative drafting.** On Qwen3.5-0.8B's `q8_0` file in Chromium
   WebGPU on `2026-12-01` (Step 4 baseline: coalesced `Q8_0` 64 × 64 tiled multiplies,
   register-cached multi-token `recur`, persistent ping-pong staging, cached bind groups, and GPU
@@ -1047,7 +1054,11 @@ active):
   match). On real `Qwen3.5-0.8B` + `draft.gguf`, `GraphicsDrafter` (`count = 2, 4`) preserves
   `64/64` bit-identical greedy output and deterministic `32/32` coupled sampling (`86.4%` acceptance
   @ `count = 2`), though adding draft-block + 3-token verify dispatches yields `53.71 tok/s`
-  (`46.9%` greedy acceptance) vs `94.72–100.34 tok/s` from unrolled `advance(4)` alone on `0.8B` GPU.
+  (`46.9%` greedy acceptance) vs `94.72–100.34 tok/s` from unrolled `advance(4)` alone on `0.8B`
+  GPU. Adopting `@orkestrel/wgsl@0.0.7` (`width: 64` `sortRouterPairs`, collectives, variants) and
+  `Speed Wave 3c` (`array<vec4<f32>, 256>` `q80BatchTile`, `.slots`/`slotsFast`, `GraphicsForward`
+  pool/plan cache) pushed `Qwen3.5-0.8B` WebGPU `M = 1` to `110.74 tok/s`, `SmolLM2-135M BF16` to
+  `243.82 tok/s`, and `Granite 3.1 MoE 1B` to `137.34 tok/s`.
 - **Continuous batching (`BatchScheduler`).** On CPU at `B = 8` concurrent slots over one 149.6 MiB
   shared weight memory on SmolLM2-135M-Instruct's `q8_0` file (`cache: 'F32'`, 64 tokens per slot,
   shared system-prompt prefix), `BatchScheduler` reads 150.87 to 157.02 tokens per second against
@@ -1059,7 +1070,9 @@ active):
   `BatchScheduler` reads 24.66 tokens per second against 16.14 for isolated sequential `Backbone`
   runs in Step 4, 87.63 against 68.46 in Phase `1c`, and 99.67 to 101.84 tokens per second against
   78.89 to 79.85 isolated in Phase `2` (`BatchSpan.selection` GPU argmax/top-k readback, 1.24x to
-  1.28x aggregate speedup, 8 prefix cache hits, `tokensMatch: true`, largest `GPUBuffer` 763.8 MiB).
+  1.28x aggregate speedup), and `146.11` to `159.22` tokens per second end-to-end (`384.58` pure
+  decode) in `Speed Wave 3c` (`432 -> 54` `.slot` dispatches, `vec4` `q80BatchTile`, `schedJsMs`
+  `130.08 -> 36.14 ms`, 8 prefix cache hits, `tokensMatch: true`, largest `GPUBuffer` 763.8 MiB).
 - **Schema-constrained decoding (`InferProvider` `options.schema`).** On live SmolLM2-135M-Instruct
   (49,152 vocabulary, 904 multi-byte UTF-8 tokens) and Qwen3.5-0.8B (248,320 vocabulary, 120,253
   multi-byte UTF-8 tokens), `SchemaMask` compiles and indexes its first grammar state in 300.5 ms
@@ -1081,13 +1094,15 @@ active):
   `@orkestrel/wgsl@0.0.4` session-leased staging and dynamic-offset uniform slab, single solo run),
   `GraphicsBackward` reads a median of 2,098.5 ms per step (`4.45×` faster) and on `2026-12-05`
   (Phases `1c`–`3`) reads 2,085.2 to 2,095.5 ms per step (`perf-sanity.jsonl`: 2,085.2 ms median
-  across runs 2,085.2, 2,090.7, 2,080.6 ms) with identical losses 1.8519 → 1.6505 → 1.4680, a
-  maximum `GPUBuffer` of 763.8 MiB, and peak live GPU allocations of 1,027.6 MiB.
+  across runs 2,085.2, 2,090.7, 2,080.6 ms), and on `2026-12-06` (`@orkestrel/wgsl@0.0.7` + `Wave G3`
+  skinny-`F32` LoRA GEMM) reads `1,737.37 ms` clean wall (`1,770.76 ms` GPU, `lossRel = 0`, `relL2 =
+  1.93e-7`) with identical losses 1.8519 → 1.6505 → 1.4680, a maximum `GPUBuffer` of 763.8 MiB, and
+  peak live GPU allocations of 1,027.6 MiB.
 - **Vision page encoding (`GraphicsEncoder`, 640×480).** On `2026-12-05` in Chromium WebGPU,
   `GraphicsEncoder` encodes 640×480 pages at 1,804.1 to 1,842.8 ms (`perf-sanity.jsonl`: 1,804.1 ms
-  median across runs 1,854.5, 1,803.5, 1,804.1 ms, calibration 1.011) against 5,640.4 ms on CPU
-  (`3.13x`, `maxAbsDiff 7.47e-3`, `cos 0.999997`, 0 steady `createBuffer` calls, maximum `GPUBuffer`
-  383.7 MiB).
+  median across runs 1,854.5, 1,803.5, 1,804.1 ms, calibration 1.011; `1,451.9 ms` on `@orkestrel/wgsl@0.0.7`
+  in `Speed Wave 3c`) against 2,307.94 ms on CPU (`Wave G2` WASM SIMD; down from 5,640.4 ms pre-`3a`,
+  `maxAbsDiff 7.47e-3`, `cos 0.999997`, 0 steady `createBuffer` calls, maximum `GPUBuffer` 383.7 MiB).
 
 ### Agreement with Ollama
 
@@ -1366,13 +1381,12 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **Qwen3.5 from a Hugging Face checkpoint.** `importBase` and `importShards` read a Llama
   checkpoint alone, so a Qwen3.5 base loads from Ollama's files. A Qwen3.5 import comes in on the
   user's word after infer's completion, by the user's ruling of 2026-11-25.
-- **Three post-publish evaluations (`ROADMAP.md` item 25).** A Qwen3.5 decision head against
-  SmolLM2's on a sealed set, the memory study's formal-record corrections on a fresh sealed
-  study-register set against `tev1` (`713e0af`) (which SmolLM2's heads missed), and an item 6
-  fine-tuned adapter against `tev1` wait for rows no hosted model wrote or labelled, after
-  `@orkestrel/infer` and `@orkestrel/train` publish, by the user's ruling of 2026-11-28. Until then,
-  train's proof on this base trains, writes, loads, and judges a head and adapters over local
-  deterministic rows, and claims no quality against `tev1`.
+- **Post-publish evaluations (`ROADMAP.md` item 25, closed in `0.0.6` / `0.0.7`).** `Wave 2A` (`eval-a`,
+  `eval-b`, and `eval-c` in `@orkestrel/train@0.0.6`) and `Wave 3A`/`3B` (`train #7` in
+  `@orkestrel/train@0.0.7`) scored Qwen3.5's decision head against SmolLM2's, formal-record
+  correction heads/LoRA against `tev1` (`713e0af`), FinQA clean LoRA against `tev1`, and local
+  rewrite/preference LoRA adapters over rows carrying no hosted-model text or labels. The local-only
+  provenance rule continues in Track B.
 - **Qwen3.5's first-chunk limits.** Each of the following comes in on its own condition:
   - **Prefix snapshots.** A `qwen35` backbone copies its delta blocks' states for a `verify` round
     that starts past row 0 alone, so a `predict` of the cached sequence or of a shorter prefix runs cold unless it ends
@@ -1486,9 +1500,10 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   round. The bar was met, and a repair round would draw fresh.
 - **Speed against Ollama and llama.cpp.** The CPU readings compare infer with Ollama on the
   `q8_0` files of Qwen3.5-0.8B and SmolLM2-135M-Instruct, in the fast mode on 15 Node workers (see
-  [Costs and limits](#costs-and-limits)), and SmolLM2-135M-Instruct's decode stays past 3 times
-  Ollama's, recorded with no bar. No reading compares infer with llama.cpp's command line, which
-  comes in when a consumer runs llama.cpp in place of Ollama.
+  [Costs and limits](#costs-and-limits)): after `Speed Wave 3a–3b` and `Wave G`, SmolLM2-135M-Instruct
+  reads `123.59 tok/s` (`M = 1`) and `287.38 tok/s` (`B = 8`), and Qwen3.5-0.8B `640x480` CPU vision
+  encoding reads `2,307.94 ms` (matching Ollama CPU's `2,264 ms`). No reading compares infer with
+  llama.cpp's command line, which comes in when a consumer runs llama.cpp in place of Ollama.
 - **Sampling.** `Sampler` supports temperature, top-k, top-p, min-p, presence, frequency, and
   repetition penalties over a configurable window, per-token logit bias, and grammar masking,
   without typical-p, DRY (don't repeat yourself), XTC (exclude top choices), mirostat, or top-n-sigma
@@ -1600,10 +1615,10 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   and no reason, and replaces an `InferError` with the fixed message `relay provider failed`, so the
   page can't read infer's refusal code across the hop. `@orkestrel/agent` ships no judge relay, so a
   decision can't be handed from a page to the server; it comes in when the package ships one.
-- **Long outputs.** `buildCompletion` scans the whole text for stop strings at every step, and the
-  provider's `stream` joins its deltas again at every step, so both costs grow with the square of
-  the output's length. Neither shows at the lengths read here, and they change when a consumer's
-  speed reading at long outputs shows them.
+- **Long outputs.** `buildCompletion` scans the whole text for stop strings at every step, so its cost
+  grows with the square of the output's length, whereas the provider's `stream` decodes and emits
+  each step incrementally in linear time (`Speed Wave 3a`). `buildCompletion` changes when a
+  consumer's speed reading at long outputs shows it.
 
 ## Surface
 
