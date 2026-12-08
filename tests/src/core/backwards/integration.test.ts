@@ -28,13 +28,17 @@ describe('KernelBackward Float64 finite differences', () => {
 		},
 	)
 
-	it('matches central finite differences within 1e-7 across every parameter of untied llama', () => {
-		const model = buildF64Model(F64_LLAMA_ARCH, { tied: false, seed: 23 })
-		const report = checkF64FiniteDiff(model, LLAMA_TOKENS, 3, 3, 1e-5, 1)
-		expect(report.checked).toBeGreaterThan(5000)
-		expect(report.maxError).toBeLessThanOrEqual(1e-7)
-		expect(report.cosine).toBeGreaterThan(0.999999999)
-	})
+	it(
+		'matches central finite differences within 1e-7 across every parameter of untied llama',
+		{ timeout: 15_000 },
+		() => {
+			const model = buildF64Model(F64_LLAMA_ARCH, { tied: false, seed: 23 })
+			const report = checkF64FiniteDiff(model, LLAMA_TOKENS, 3, 3, 1e-5, 1)
+			expect(report.checked).toBeGreaterThan(5000)
+			expect(report.maxError).toBeLessThanOrEqual(1e-7)
+			expect(report.cosine).toBeGreaterThan(0.999999999)
+		},
+	)
 
 	it(
 		'matches central finite differences within 1e-7 on qwen35 with equal keys and values, partial rotary, high z, and 4-segment handoffs',

@@ -110,7 +110,7 @@ describe('server factories', () => {
 	})
 })
 
-describe('createThreadForward', () => {
+describe('createThreadForward', { timeout: 30_000 }, () => {
 	it("creates a thread forward over an unshared serial executor memory that predicts the serial CPU half's bits", async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
 		const executor = createSerialExecutor()

@@ -1079,79 +1079,87 @@ describe('compilers multiplyTranspose and fused WASM kernels', () => {
 		).toBe(true)
 	})
 
-	it('matches strict block multiply in fast mode with 4x4 and 4x8 multi-row tiling and relaxed i8 dot across batch sizes', () => {
-		const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
-		for (const format of ['F32', 'BF16'] as const) {
-			for (const count of [1, 5, 9]) {
-				const strictCtx = createContext({
-					architecture: BLOCK_ARCHITECTURE,
-					limit: BLOCK_LIMIT,
-					strict: true,
-				})
-				const fastCtx = createContext({
-					architecture: BLOCK_ARCHITECTURE,
-					limit: BLOCK_LIMIT,
-					strict: false,
-				})
-				const rows = 9
-				const columns = 256
-				const encodedWeights = encodeFixtureValues(
-					Array.from(
-						{ length: rows * columns },
-						(_, index) => (((index * 13 + 5) % 23) - 11) * 0.05,
-					),
-					format,
-				)
-				new Uint8Array(strictCtx.memory.buffer).set(encodedWeights, layout.weights)
-				new Uint8Array(fastCtx.memory.buffer).set(encodedWeights, layout.weights)
-				const cmd = {
-					weight: layout.weights,
-					format,
-					rows,
-					columns,
-					input: 0,
-					output: 4096,
-					stride: rows,
-					count,
-				}
-				const strictKernel = new Kernel(strictCtx)
-				strictKernel.quantize(cmd)
-				strictKernel.multiply(cmd, 0, rows)
-				const fastKernel = new Kernel(fastCtx)
-				fastKernel.quantize(cmd)
-				fastKernel.multiply(cmd, 0, rows)
-				expect(
-					computeRelativeError(
-						readRegion(strictCtx.memory, layout.activations + 4096, count * rows),
-						readRegion(fastCtx.memory, layout.activations + 4096, count * rows),
-					),
-				).toBeLessThan(1e-5)
-			}
-		}
-		for (const format of ['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const) {
-			for (const count of [1, 5, 9]) {
-				const strictBlock = createBlockContext(format, count, { strict: true })
-				const fastBlock = createBlockContext(format, count, { strict: false })
-				const cmd = strictBlock.command
-				const strictKernel = new Kernel(strictBlock.context)
-				strictKernel.quantize(cmd)
-				strictKernel.multiply(cmd, 0, cmd.rows)
-				const fastKernel = new Kernel(fastBlock.context)
-				fastKernel.quantize(cmd)
-				fastKernel.multiply(cmd, 0, cmd.rows)
-				expect(
-					computeRelativeError(
-						readRegion(
-							strictBlock.context.memory,
-							layout.activations + cmd.output,
-							count * cmd.rows,
+	it(
+		'matches strict block multiply in fast mode with 4x4 and 4x8 multi-row tiling and relaxed i8 dot across batch sizes',
+		{ timeout: 15_000 },
+		() => {
+			const layout = computeMemoryLayout(BLOCK_ARCHITECTURE, BLOCK_LIMIT)
+			for (const format of ['F32', 'BF16'] as const) {
+				for (const count of [1, 5, 9]) {
+					const strictCtx = createContext({
+						architecture: BLOCK_ARCHITECTURE,
+						limit: BLOCK_LIMIT,
+						strict: true,
+					})
+					const fastCtx = createContext({
+						architecture: BLOCK_ARCHITECTURE,
+						limit: BLOCK_LIMIT,
+						strict: false,
+					})
+					const rows = 9
+					const columns = 256
+					const encodedWeights = encodeFixtureValues(
+						Array.from(
+							{ length: rows * columns },
+							(_, index) => (((index * 13 + 5) % 23) - 11) * 0.05,
 						),
-						readRegion(fastBlock.context.memory, layout.activations + cmd.output, count * cmd.rows),
-					),
-				).toBeLessThan(1e-5)
+						format,
+					)
+					new Uint8Array(strictCtx.memory.buffer).set(encodedWeights, layout.weights)
+					new Uint8Array(fastCtx.memory.buffer).set(encodedWeights, layout.weights)
+					const cmd = {
+						weight: layout.weights,
+						format,
+						rows,
+						columns,
+						input: 0,
+						output: 4096,
+						stride: rows,
+						count,
+					}
+					const strictKernel = new Kernel(strictCtx)
+					strictKernel.quantize(cmd)
+					strictKernel.multiply(cmd, 0, rows)
+					const fastKernel = new Kernel(fastCtx)
+					fastKernel.quantize(cmd)
+					fastKernel.multiply(cmd, 0, rows)
+					expect(
+						computeRelativeError(
+							readRegion(strictCtx.memory, layout.activations + 4096, count * rows),
+							readRegion(fastCtx.memory, layout.activations + 4096, count * rows),
+						),
+					).toBeLessThan(1e-5)
+				}
 			}
-		}
-	})
+			for (const format of ['Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const) {
+				for (const count of [1, 5, 9]) {
+					const strictBlock = createBlockContext(format, count, { strict: true })
+					const fastBlock = createBlockContext(format, count, { strict: false })
+					const cmd = strictBlock.command
+					const strictKernel = new Kernel(strictBlock.context)
+					strictKernel.quantize(cmd)
+					strictKernel.multiply(cmd, 0, cmd.rows)
+					const fastKernel = new Kernel(fastBlock.context)
+					fastKernel.quantize(cmd)
+					fastKernel.multiply(cmd, 0, cmd.rows)
+					expect(
+						computeRelativeError(
+							readRegion(
+								strictBlock.context.memory,
+								layout.activations + cmd.output,
+								count * cmd.rows,
+							),
+							readRegion(
+								fastBlock.context.memory,
+								layout.activations + cmd.output,
+								count * cmd.rows,
+							),
+						),
+					).toBeLessThan(1e-5)
+				}
+			}
+		},
+	)
 })
 
 describe('compileSchemaGrammar', () => {

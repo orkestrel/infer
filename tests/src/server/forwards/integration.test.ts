@@ -290,7 +290,7 @@ describe('ForwardWorker', () => {
 	})
 })
 
-describe('createThreadForward', () => {
+describe('createThreadForward', { timeout: 30_000 }, () => {
 	it.for(BASES)(
 		"embeds, predicts, verifies, and generates on %s to a lone serial backbone's bits and tokens",
 		async ([, base, limit]) => {

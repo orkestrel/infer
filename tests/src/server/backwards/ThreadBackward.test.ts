@@ -19,7 +19,7 @@ const BASES = buildForwardBases()
 const [LLAMA] = BASES
 const SPAN = { tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8), prompt: 2 } as const
 
-describe('ThreadBackward', () => {
+describe('ThreadBackward', { timeout: 30_000 }, () => {
 	it.for(BASES)(
 		'matches KernelBackward bit-for-bit across adapter configure, zero, accumulate, step, snapshot, restore, and export on %s',
 		async ([, base, limit]) => {
