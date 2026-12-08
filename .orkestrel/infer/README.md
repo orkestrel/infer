@@ -2,7 +2,7 @@
 
 Track A (`60bd63db` through `0.0.7`) and Track B (`0.0.8`–`0.0.9` and `@orkestrel/train@0.0.8`) are closed and published across `@orkestrel/wgsl`, `@orkestrel/infer`, and `@orkestrel/train`. Open Track C promotion candidates and trigger-gated items live in [ROADMAP.md](../../ROADMAP.md), `@orkestrel/train` `ROADMAP.md`, and `.orkestrel/infer/plan.md` (which also carries all open `@orkestrel/wgsl` deferrals after `.orkestrel/wgsl/` retirement in `e133c6e`). Closed Steps 1–4 designs and probe diaries live in git at tag `v0.0.1` (`60bd63db`).
 
-## Identifier Law
+## Identifier law
 
 - `D<n>`: process debrief findings reserved strictly for `.orkestrel/debrief.md`.
 - `#<n>`: package roadmap items in `ROADMAP.md` (`@orkestrel/infer` or `@orkestrel/train`).
@@ -10,13 +10,13 @@ Track A (`60bd63db` through `0.0.7`) and Track B (`0.0.8`–`0.0.9` and `@orkest
 - `C<n>`: Track C promotion candidates in `.orkestrel/infer/plan.md`.
 - `W<n>`: `@orkestrel/wgsl` carried deferrals consolidated into `.orkestrel/infer/plan.md`.
 
-## Root Campaign Files
+## Root campaign files
 
 - [`tenets.md`](tenets.md) — non-negotiable engineering constraints, provenance rule, browser target, and campaign-folder rule.
 - [`plan.md`](plan.md) — post-Track-B baseline and Track C backlog record, open debrief carriers, decisions, stops, deferred triggers, permanent `KILL` ledger, practices, and state.
 - [`ledger.md`](ledger.md) — chronological campaign ledger (Steps 1–4 rows archived in git at tag `v0.0.1`).
 
-## Active Research
+## Active research
 
 - [`research/ssd-paging.md`](research/ssd-paging.md) — Steps 6 and 8 positioned-slice OPFS/NVMe pager, MoE cold-expert paging, and `4B–9B+` LISA spill physics.
 - [`research/clustering-moe.md`](research/clustering-moe.md) — MoE training and conditional `e-means` clustering (`>= 100,000` vectors).
@@ -30,6 +30,6 @@ Track A (`60bd63db` through `0.0.7`) and Track B (`0.0.8`–`0.0.9` and `@orkest
 - [`research/qwen.md`](research/qwen.md) — `Qwen3.5` model family files, headers, and architecture notes.
 - [`research/template.md`](research/template.md) — `Qwen3.5` Jinja chat-template subset analysis.
 - [`research/compressed.md`](research/compressed.md) — compressed GGUF quantizer parity notes.
-- [`research/neurosymbolic.md`](research/neurosymbolic.md) — neuro-symbolic extraction stack, Typed-Exit & Repair Study, Scratch Micro-Binder Study, Explicit-Cue Proof (`v1`), Cue-Stress & Think-Trace Study (`v2`), and the ratified 4-Step Manufacturing & Assembly Blueprint (§ 14).
-- [`research/probes/`](research/probes/) — archived scripts and sealed JSON readings for `agent-contract-repair`, `scratch-micro-binder`, `pipeline-v1-explicit`, and `pipeline-v2-stress`.
+- [`research/neurosymbolic.md`](research/neurosymbolic.md) — extraction stack, agent typed-exit study (§ 12A), micro-binder study (§ 12B), explicit-cue study (`v1`, § 13), four-step extraction blueprint (§ 14), and cue-stress study (`v2`, § 15).
+- [`research/probes/`](research/probes/) — archived scripts and JSON artifacts for `typedExit`, `microBinder`, `explicitCue`, and `cueStress`.
 - [`research/narrate.md`](research/narrate.md) — `@orkestrel/interpret` narration probe analysis.
