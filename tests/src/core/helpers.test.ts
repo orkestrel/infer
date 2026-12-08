@@ -102,6 +102,12 @@ import {
 	decodeQ50,
 	decodeQ6K,
 	decodeQ80,
+	encodeQ4K,
+	encodeQ50,
+	encodeQ6K,
+	encodeQ80,
+	QUANTIZATION_RECIPES,
+	QUANTIZATION_VERSION,
 	findGGMLType,
 	GGML_TYPES,
 	GGUF_BLOCKS,
@@ -110,6 +116,7 @@ import {
 	readSafetensorsEntry,
 	readScaleMin,
 	joinBytes,
+	buildBaseMetadata,
 	configToMetadata,
 	createBackbone,
 	createSerialExecutor,
@@ -139,6 +146,7 @@ import {
 	KERNEL_PAGES,
 	InferError,
 	listLlamaTensors,
+	listQwen35Tensors,
 	LLAMA_BOOKKEEPING,
 	matchesPrintable,
 	matchesTensor,
@@ -168,12 +176,23 @@ import {
 	readMetadataStrings,
 	readCheckpoint,
 	readSafetensors,
+	readSafetensorsSource,
 	readShards,
 	readTokenizerPre,
 	quoteFaultText,
+	quantizeBase,
+	quantizeTensor,
+	reorderDeltaValueColumns,
+	reorderDeltaValueRows,
 	requireMetadata,
+	resolveBaseTensorFormat,
+	resolveQuantizedFormat,
 	splitPieces,
+	streamBase,
+	streamQuantizedBase,
 	tokenizerToMetadata,
+	transformBaseTensor,
+	QWEN35_SPLIT_PATTERN,
 	widenHalf,
 	narrowHalf,
 	widenTensor,
@@ -757,6 +776,8 @@ import {
 	IMAGE_PROJECTOR,
 	readPNGFixture,
 	buildTinyHybridBase,
+	buildTinyHybridSafetensors,
+	wrapByteSource,
 	TINY_HYBRID_LIMIT,
 	buildTinyDrafterFile,
 	buildDrafterStates,
@@ -3010,6 +3031,126 @@ describe('configToMetadata', () => {
 		}
 		expect(() => configToMetadata('[]')).toThrow(expect.objectContaining({ code: 'FORMAT' }))
 	})
+
+	it('projects qwen3_5 (nested text_config) and qwen3_5_text (flat) into qwen35 metadata with head value_length', () => {
+		const textConfig: Readonly<Record<string, unknown>> = {
+			model_type: 'qwen3_5_text',
+			hidden_size: 32,
+			num_hidden_layers: 4,
+			num_attention_heads: 4,
+			num_key_value_heads: 2,
+			head_dim: 16,
+			intermediate_size: 64,
+			vocab_size: 264,
+			rms_norm_eps: 1e-6,
+			max_position_embeddings: 256,
+			full_attention_interval: 4,
+			linear_conv_kernel_dim: 4,
+			linear_key_head_dim: 16,
+			linear_value_head_dim: 16,
+			linear_num_key_heads: 2,
+			linear_num_value_heads: 4,
+			tie_word_embeddings: true,
+			bos_token_id: 1,
+			eos_token_id: 2,
+			rope_parameters: {
+				rope_type: 'default',
+				rope_theta: 10_000_000,
+				partial_rotary_factor: 0.5,
+				mrope_section: [2, 1, 1],
+			},
+			layer_types: ['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'],
+		}
+		const nested = configToMetadata(
+			JSON.stringify({ model_type: 'qwen3_5', tie_word_embeddings: true, text_config: textConfig }),
+		)
+		const flat = configToMetadata(JSON.stringify(textConfig))
+		expect(nested).toStrictEqual(flat)
+		expect(nested.get('general.architecture')).toStrictEqual({
+			encoding: 'string',
+			value: 'qwen35',
+		})
+		expect(nested.get('qwen35.attention.value_length')).toStrictEqual({
+			encoding: 'uint32',
+			value: 16,
+		})
+		expect(nested.get('qwen35.ssm.state_size')).toStrictEqual({
+			encoding: 'uint32',
+			value: 16,
+		})
+		expect(nested.get('qwen35.ssm.inner_size')).toStrictEqual({
+			encoding: 'uint32',
+			value: 64,
+		})
+		expect(nested.get('qwen35.rope.dimension_sections')).toStrictEqual({
+			encoding: 'array',
+			element: 'int32',
+			value: [2, 1, 1, 0],
+		})
+		expect(readArchitecture(nested)).toStrictEqual({
+			...TINY_HYBRID_ARCHITECTURE,
+			sections: [2, 1, 1, 0],
+		})
+		const fourAxis = configToMetadata(
+			JSON.stringify({
+				...textConfig,
+				rope_parameters: {
+					rope_theta: 10_000_000,
+					partial_rotary_factor: 0.5,
+					mrope_section: [2, 1, 1, 0],
+				},
+			}),
+		)
+		expect(fourAxis.get('qwen35.rope.dimension_sections')).toStrictEqual({
+			encoding: 'array',
+			element: 'int32',
+			value: [2, 1, 1, 0],
+		})
+	})
+
+	it('refuses invalid qwen35 configurations with FORMAT', () => {
+		const baseText = {
+			model_type: 'qwen3_5_text',
+			hidden_size: 32,
+			num_hidden_layers: 4,
+			num_attention_heads: 4,
+			num_key_value_heads: 2,
+			head_dim: 16,
+			intermediate_size: 64,
+			vocab_size: 264,
+			rms_norm_eps: 1e-6,
+			full_attention_interval: 4,
+			linear_conv_kernel_dim: 4,
+			linear_key_head_dim: 16,
+			linear_value_head_dim: 16,
+			linear_num_key_heads: 2,
+			linear_num_value_heads: 4,
+			tie_word_embeddings: true,
+		}
+		expect(() =>
+			configToMetadata(
+				JSON.stringify({
+					model_type: 'qwen3_5',
+					tie_word_embeddings: true,
+					text_config: { ...baseText, tie_word_embeddings: false },
+				}),
+			),
+		).toThrow(expect.objectContaining({ code: 'FORMAT' }))
+		for (const bad of [
+			{ hidden_act: 'gelu' },
+			{ linear_value_head_dim: 8 },
+			{ linear_num_key_heads: 3 },
+			{ linear_num_value_heads: 8 },
+			{ rope_parameters: { mrope_section: [0, 0, 0, 0] } },
+			{
+				layer_types: ['full_attention', 'linear_attention', 'linear_attention', 'full_attention'],
+			},
+		]) {
+			expect(() => configToMetadata(JSON.stringify({ ...baseText, ...bad }))).toThrow(
+				expect.objectContaining({ code: 'FORMAT' }),
+			)
+		}
+	})
 })
 
 describe('tokenizerToMetadata', () => {
@@ -3194,6 +3335,105 @@ describe('tokenizerToMetadata', () => {
 				expect.objectContaining({ code: 'FORMAT' }),
 			)
 		}
+	})
+
+	it('reads the qwen35 pre-tokenizer, NFC normalizer, added_tokens_decoder, template fallback, and unused padding', () => {
+		const qwenPre = {
+			type: 'Sequence',
+			pretokenizers: [
+				{
+					type: 'Split',
+					pattern: { Regex: QWEN35_SPLIT_PATTERN },
+					behavior: 'Isolated',
+					invert: false,
+				},
+				{ type: 'ByteLevel', add_prefix_space: false, use_regex: false },
+			],
+		}
+		expect(readTokenizerPre({ pre_tokenizer: qwenPre })).toBe('qwen35')
+		const metadata = tokenizerToMetadata(
+			buildTokenizerJSON({
+				normalizer: { type: 'NFC' },
+				pre_tokenizer: qwenPre,
+			}),
+			JSON.stringify({
+				bos_token: '<|im_start|>',
+				eos_token: '<|im_end|>',
+				added_tokens_decoder: {
+					264: { content: '<|im_start|>', special: true },
+					265: { content: '<|im_end|>', special: true },
+				},
+			}),
+			'{{ messages[0].content }}',
+		)
+		expect(metadata.get('tokenizer.ggml.pre')).toStrictEqual({
+			encoding: 'string',
+			value: 'qwen35',
+		})
+		expect(metadata.get('tokenizer.chat_template')).toStrictEqual({
+			encoding: 'string',
+			value: '{{ messages[0].content }}',
+		})
+		expect(metadata.get('tokenizer.ggml.bos_token_id')).toStrictEqual({
+			encoding: 'uint32',
+			value: 264,
+		})
+		expect(readMetadataStrings(metadata, 'tokenizer.ggml.tokens')?.slice(264)).toStrictEqual([
+			'<|im_start|>',
+			'<|im_end|>',
+		])
+		expect(() =>
+			tokenizerToMetadata(
+				buildTokenizerJSON({ pre_tokenizer: qwenPre }),
+				JSON.stringify({
+					added_tokens_decoder: {
+						0: { content: 'conflict', special: true },
+					},
+				}),
+			),
+		).toThrow(expect.objectContaining({ code: 'FORMAT' }))
+		const qwenConfig = JSON.stringify({
+			model_type: 'qwen3_5_text',
+			hidden_size: 32,
+			num_hidden_layers: 4,
+			num_attention_heads: 4,
+			num_key_value_heads: 2,
+			head_dim: 16,
+			intermediate_size: 64,
+			vocab_size: 266,
+			rms_norm_eps: 1e-6,
+			full_attention_interval: 4,
+			linear_conv_kernel_dim: 4,
+			linear_key_head_dim: 16,
+			linear_value_head_dim: 16,
+			linear_num_key_heads: 2,
+			linear_num_value_heads: 4,
+			tie_word_embeddings: true,
+		})
+		const { metadata: padded } = buildBaseMetadata(
+			buildTokenizerJSON({ normalizer: { type: 'NFC' }, pre_tokenizer: qwenPre }),
+			qwenConfig,
+		)
+		expect(readMetadataStrings(padded, 'tokenizer.ggml.tokens')?.slice(264)).toStrictEqual([
+			'[PAD264]',
+			'[PAD265]',
+		])
+		expect(readMetadataIntegers(padded, 'tokenizer.ggml.token_type')?.slice(264)).toStrictEqual([
+			5, 5,
+		])
+		expect(
+			readMetadataStrings(
+				buildBaseMetadata(buildTokenizerJSON(), buildConfigJSON({ vocab_size: 266 })).metadata,
+				'tokenizer.ggml.tokens',
+			),
+		).toHaveLength(264)
+		expect(() =>
+			importBase(
+				buildFixtureCheckpoint(true),
+				buildTokenizerJSON(),
+				buildConfigJSON({ vocab_size: 266 }),
+			),
+		).toThrow(expect.objectContaining({ code: 'FORMAT' }))
 	})
 })
 
@@ -3955,6 +4195,739 @@ describe('helpers checkpoint interop', () => {
 		expect(importTensors(tensors, tokenizer, config)).toStrictEqual(
 			importBase(buildFixtureSafetensors(buildFixtureEntries('F32')), tokenizer, config),
 		)
+	})
+})
+
+describe('Qwen3.5 & streamBase import helpers', () => {
+	it('lists Qwen3.5 tensors in tied/untied forms and refuses non-qwen35 architectures', () => {
+		const tiedPlan = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true)
+		const untiedPlan = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, false, 'model.')
+		expect(tiedPlan).toHaveLength(1 + 3 * 14 + 11 + 1)
+		expect(untiedPlan).toHaveLength(tiedPlan.length + 1)
+		expect(tiedPlan[0]?.[0]).toBe('model.language_model.embed_tokens.weight')
+		expect(untiedPlan.at(-1)).toStrictEqual(['lm_head.weight', 'output.weight', [32, 264]])
+		expect(captureError(() => listQwen35Tensors(TINY_ARCHITECTURE, true))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('resolves tensor formats and applies pointwise Qwen3.5 transforms directly', () => {
+		expect(
+			resolveBaseTensorFormat(
+				TINY_HYBRID_ARCHITECTURE,
+				'blk.0.ssm_conv1d.weight',
+				[4, 128],
+				'BF16',
+			),
+		).toBe('F32')
+		expect(
+			resolveBaseTensorFormat(TINY_HYBRID_ARCHITECTURE, 'blk.0.attn_qkv.weight', [32, 128], 'BF16'),
+		).toBe('BF16')
+		const one = Float32Array.of(0.25)
+		const shiftedNorm = transformBaseTensor(
+			new Uint8Array(one.buffer),
+			'output_norm.weight',
+			[1],
+			'F32',
+			TINY_HYBRID_ARCHITECTURE,
+		)
+		expect(new Float32Array(shiftedNorm.buffer)[0]).toBeCloseTo(1.25, 6)
+		const equalDeltaArch = {
+			...TINY_HYBRID_ARCHITECTURE,
+			delta: { interval: 4, keys: 2, values: 2, head: 16, taps: 4 },
+		}
+		const aLog = Float32Array.of(0, Math.log(2))
+		const transformedA = transformBaseTensor(
+			new Uint8Array(aLog.buffer),
+			'blk.0.ssm_a',
+			[2],
+			'F32',
+			equalDeltaArch,
+		)
+		const aFloats = Array.from(new Float32Array(transformedA.buffer))
+		expect(aFloats[0]).toBeCloseTo(-1, 6)
+		expect(aFloats[1]).toBeCloseTo(-2, 6)
+		const streamBad = streamBase({
+			source: { layout: 'single', weights: new MemorySource(Uint8Array.of(1)) },
+			tokenizer: '{}',
+			config: '{}',
+			chunk: 0,
+		})
+		return expect(Array.fromAsync(streamBad)).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('reorders delta value-head rows and columns between HF grouped and GGUF tiled order', () => {
+		expect(Array.from(reorderDeltaValueRows(Uint8Array.of(0, 1, 2, 3), 2, 4, 1))).toStrictEqual([
+			0, 2, 1, 3,
+		])
+		expect(
+			Array.from(reorderDeltaValueColumns(Uint8Array.of(0, 1, 2, 3, 4, 5, 6, 7), 2, 4, 2, 1)),
+		).toStrictEqual([0, 2, 1, 3, 4, 6, 5, 7])
+		expect(Array.from(reorderDeltaValueRows(Uint8Array.of(9, 8), 2, 2, 1))).toStrictEqual([9, 8])
+		expect(
+			captureError(() => reorderDeltaValueRows(Uint8Array.of(0, 1, 2), 2, 3, 1)),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('reads safetensors headers over ByteSourceInterface and honors abort', async () => {
+		const bytes = buildFixtureSafetensors(buildFixtureEntries('BF16'))
+		const [tensors, offset] = await readSafetensorsSource(new MemorySource(bytes))
+		const [syncTensors, syncOffset] = readSafetensors(bytes)
+		expect(offset).toBe(syncOffset)
+		expect(tensors).toStrictEqual(syncTensors)
+		const controller = new AbortController()
+		controller.abort()
+		await expect(
+			readSafetensorsSource(new MemorySource(bytes), controller.signal),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('streams Llama checkpoints byte-for-byte with importBase and importShards at small chunk sizes', async () => {
+		const tokenizer = buildTokenizerJSON()
+		for (const format of ['F32', 'F16', 'BF16'] as const) {
+			for (const tied of [true, false]) {
+				const config = buildConfigJSON({ tie_word_embeddings: tied })
+				const weights = buildFixtureSafetensors([
+					...buildFixtureEntries(format),
+					...(tied ? [] : [buildFixtureOutput(format)]),
+				])
+				const expected = importBase(weights, tokenizer, config)
+				const events: Array<readonly [number, number]> = []
+				const single = joinBytes(
+					await Array.fromAsync(
+						streamBase({
+							source: { layout: 'single', weights: new MemorySource(weights) },
+							tokenizer,
+							config,
+							chunk: 64,
+							progress: (bytes, size) => {
+								events.push([bytes, size])
+							},
+						}),
+					),
+				)
+				expect(single).toStrictEqual(expected)
+				expect(events[0]?.[1]).toBe(expected.length)
+				expect(events.at(-1)).toStrictEqual([expected.length, expected.length])
+				for (let index = 1; index < events.length; index += 1) {
+					expect(events[index]?.[0]).toBeGreaterThanOrEqual(events[index - 1]?.[0] ?? 0)
+				}
+				const { index: shardIndex, shards } = buildShards(weights, buildShardNames(2))
+				const shardSources = new Map(
+					Array.from(shards, ([name, data]) => [name, new MemorySource(data)] as const),
+				)
+				const sharded = joinBytes(
+					await Array.fromAsync(
+						streamBase({
+							source: { layout: 'sharded', index: shardIndex, shards: shardSources },
+							tokenizer,
+							config,
+							chunk: 64,
+						}),
+					),
+				)
+				expect(sharded).toStrictEqual(expected)
+			}
+		}
+		const controller = new AbortController()
+		const stream = streamBase({
+			source: {
+				layout: 'single',
+				weights: new MemorySource(buildFixtureSafetensors(buildFixtureEntries('F32'))),
+			},
+			tokenizer,
+			config: buildConfigJSON(),
+			chunk: 64,
+			signal: controller.signal,
+		})
+		await expect(stream.next()).resolves.toMatchObject({ done: false })
+		controller.abort()
+		await expect(stream.next()).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('imports synthetic Qwen3.5 checkpoints identically across importBase, importShards, and streamBase and matches tiny hybrid strict forward parity', async () => {
+		const { referenceBytes, weights, tokenizer, config } = await buildTinyHybridSafetensors()
+		const syncImported = importBase(weights, tokenizer, config)
+		const streamedImported = joinBytes(
+			await Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: new MemorySource(weights) },
+					tokenizer,
+					config,
+					chunk: 256,
+				}),
+			),
+		)
+		const { index: qIndex, shards: qShards } = buildShards(weights, buildShardNames(2))
+		const shardedImported = importShards(qIndex, qShards, tokenizer, config)
+		expect(streamedImported).toStrictEqual(syncImported)
+		expect(shardedImported).toStrictEqual(syncImported)
+		const refBackbone = await createBackbone(new MemorySource(referenceBytes), {
+			executor: createSerialExecutor(),
+			strict: true,
+		})
+		const impBackbone = await createBackbone(new MemorySource(streamedImported), {
+			executor: createSerialExecutor(),
+			strict: true,
+		})
+		const refLogits = await refBackbone.predict([1, 2, 3, 4])
+		const impLogits = await impBackbone.predict([1, 2, 3, 4])
+		await refBackbone.destroy()
+		await impBackbone.destroy()
+		expect(impLogits).toHaveLength(refLogits.length)
+		const maxDiff = Math.max(
+			...Array.from(refLogits, (value, index) => Math.abs(value - (impLogits[index] ?? 0))),
+		)
+		expect(maxDiff).toBeLessThan(1e-4)
+		for (const mutant of [
+			'missing-shift',
+			'ssm-norm-shift',
+			'no-v-reorder',
+			'no-a-log-exp',
+		] as const) {
+			const {
+				weights: mWeights,
+				tokenizer: mTok,
+				config: mCfg,
+			} = await buildTinyHybridSafetensors(mutant)
+			const mutantGGUF = importBase(mWeights, mTok, mCfg)
+			const mutantBackbone = await createBackbone(new MemorySource(mutantGGUF), {
+				executor: createSerialExecutor(),
+				strict: true,
+			})
+			const mutantLogits = await mutantBackbone.predict([1, 2, 3, 4])
+			await mutantBackbone.destroy()
+			const mutantDiff = Math.max(
+				...Array.from(refLogits, (value, index) => Math.abs(value - (mutantLogits[index] ?? 0))),
+			)
+			expect(mutantDiff).toBeGreaterThan(1e-2)
+		}
+	})
+
+	it('refuses short ByteSourceInterface reads in readSafetensorsSource and streamBase with FORMAT', async () => {
+		const valid = buildFixtureSafetensors(buildFixtureEntries('F32'))
+		const backing = new MemorySource(valid)
+		const shortPrefix = wrapByteSource(backing.size, async (offset, length, signal) =>
+			offset === 0 ? new Uint8Array(4) : backing.read(offset, length, signal),
+		)
+		await expect(readSafetensorsSource(shortPrefix)).rejects.toMatchObject({ code: 'FORMAT' })
+		const shortHeader = wrapByteSource(backing.size, async (offset, length, signal) =>
+			offset === 8 ? new Uint8Array(Math.max(0, length - 2)) : backing.read(offset, length, signal),
+		)
+		await expect(readSafetensorsSource(shortHeader)).rejects.toMatchObject({ code: 'FORMAT' })
+		const [, dataOffset] = await readSafetensorsSource(backing)
+		const shortTensor = wrapByteSource(backing.size, async (offset, length, signal) =>
+			offset >= dataOffset ? new Uint8Array(0) : backing.read(offset, length, signal),
+		)
+		await expect(
+			Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: shortTensor },
+					tokenizer: buildTokenizerJSON(),
+					config: buildConfigJSON(),
+					chunk: 64,
+				}),
+			),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+		const tiedSame = buildFixtureSafetensors([
+			...buildFixtureEntries('F32'),
+			buildFixtureOutput('F32'),
+		])
+		const tiedBacking = new MemorySource(tiedSame)
+		const [tiedTensors, tiedDataOffset] = await readSafetensorsSource(tiedBacking)
+		const tiedOut = tiedTensors.find((tensor) => tensor.name === 'lm_head.weight')
+		const tiedEmb = tiedTensors.find((tensor) => tensor.name === 'model.embed_tokens.weight')
+		if (tiedOut === undefined || tiedEmb === undefined) {
+			throw new Error('Missing tied tensors')
+		}
+		const tiedSameShort = wrapByteSource(tiedBacking.size, async (offset, length, signal) => {
+			if (
+				offset === tiedDataOffset + tiedOut.offset ||
+				offset === tiedDataOffset + tiedEmb.offset
+			) {
+				return new Uint8Array(0)
+			}
+			return tiedBacking.read(offset, length, signal)
+		})
+		await expect(
+			Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: tiedSameShort },
+					tokenizer: buildTokenizerJSON(),
+					config: buildConfigJSON({ tie_word_embeddings: true }),
+					chunk: 64,
+				}),
+			),
+		).rejects.toMatchObject({ code: 'FORMAT', context: { name: 'lm_head.weight', received: 0 } })
+		const tiedMixed = buildFixtureSafetensors([
+			...buildFixtureEntries('F32'),
+			buildFixtureOutput('F16'),
+		])
+		const mixedBacking = new MemorySource(tiedMixed)
+		const [mixedTensors, mixedDataOffset] = await readSafetensorsSource(mixedBacking)
+		const mixedOut = mixedTensors.find((tensor) => tensor.name === 'lm_head.weight')
+		if (mixedOut === undefined) throw new Error('Missing mixed output tensor')
+		const tiedCrossShort = wrapByteSource(mixedBacking.size, async (offset, length, signal) =>
+			offset === mixedDataOffset + mixedOut.offset
+				? new Uint8Array(1)
+				: mixedBacking.read(offset, length, signal),
+		)
+		await expect(
+			Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: tiedCrossShort },
+					tokenizer: buildTokenizerJSON(),
+					config: buildConfigJSON({ tie_word_embeddings: true }),
+					chunk: 64,
+				}),
+			),
+		).rejects.toMatchObject({ code: 'FORMAT', context: { name: 'lm_head.weight' } })
+		const seenProgress: Array<readonly [number, number]> = []
+		const firstGenerator = streamBase({
+			source: { layout: 'single', weights: backing },
+			tokenizer: buildTokenizerJSON(),
+			config: buildConfigJSON(),
+			chunk: 64,
+			progress: (bytes, size) => seenProgress.push([bytes, size]),
+		})
+		const firstYield = await firstGenerator.next()
+		expect(firstYield.done).toBe(false)
+		expect(seenProgress[0]?.[0]).toBe(0)
+		expect(seenProgress[0]?.[1]).toBeGreaterThan(0)
+		expect(firstYield.value?.byteLength).toBeGreaterThan(0)
+		expect(firstYield.value?.byteLength).toBeLessThanOrEqual(seenProgress[0]?.[1] ?? 0)
+	})
+
+	it('streams grouped delta value heads in chunk-sized reads matching importBase byte-for-byte', async () => {
+		const { weights, tokenizer, config } = await buildTinyHybridSafetensors()
+		const expected = importBase(weights, tokenizer, config)
+		const backing = new MemorySource(weights)
+		const [tensors, dataOffset] = await readSafetensorsSource(backing)
+		const targetRanges = tensors
+			.filter(
+				(tensor) =>
+					tensor.name.endsWith('.in_proj_qkv.weight') ||
+					tensor.name.endsWith('.in_proj_z.weight') ||
+					tensor.name.endsWith('.in_proj_b.weight') ||
+					tensor.name.endsWith('.in_proj_a.weight'),
+			)
+			.map((tensor) => ({
+				name: tensor.name,
+				start: dataOffset + tensor.offset,
+				end: dataOffset + tensor.offset + tensor.dimensions.reduce((a, b) => a * b, 1) * 4,
+			}))
+		const oversized: Array<{ readonly name: string; readonly length: number }> = []
+		const spy = wrapByteSource(backing.size, async (offset, length, signal) => {
+			for (const range of targetRanges) {
+				if (offset >= range.start && offset < range.end && length > 31) {
+					oversized.push({ name: range.name, length })
+				}
+			}
+			return backing.read(offset, length, signal)
+		})
+		const streamed = joinBytes(
+			await Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: spy },
+					tokenizer,
+					config,
+					chunk: 31,
+				}),
+			),
+		)
+		expect(streamed).toStrictEqual(expected)
+		expect(oversized).toStrictEqual([])
+	})
+})
+
+describe('quantization encoders, quantizeBase, and streamQuantizedBase', () => {
+	it('encodes Q8_0, Q5_0, Q4_K, and Q6_K superblocks with expected byte sizes and decode parity', () => {
+		const values = Float32Array.from(
+			{ length: 512 },
+			(_, index) => Math.sin(index * 0.13) * (index < 256 ? 1.5 : 0.35),
+		)
+		const zero = new Float32Array(256)
+
+		const q8 = encodeQ80(values)
+		expect(q8.byteLength).toBe(16 * GGUF_BLOCKS.Q8_0.bytes)
+		expect(quantizeTensor(values, 'Q8_0')).toStrictEqual(q8)
+		expect(encodeQ80(zero)).toStrictEqual(new Uint8Array(8 * GGUF_BLOCKS.Q8_0.bytes))
+		const q8Decoded = decodeQ80(q8)
+		let q8ErrSq = 0
+		let refSq = 0
+		for (let index = 0; index < values.length; index += 1) {
+			const diff = (q8Decoded[index] ?? 0) - (values[index] ?? 0)
+			const base = values[index] ?? 0
+			q8ErrSq += diff * diff
+			refSq += base * base
+		}
+		expect(Math.sqrt(q8ErrSq / refSq)).toBeLessThan(0.0045)
+
+		const q5 = encodeQ50(values)
+		expect(q5.byteLength).toBe(16 * GGUF_BLOCKS.Q5_0.bytes)
+		expect(decodeQ50(encodeQ50(zero))).toStrictEqual(zero)
+		const q5Decoded = decodeQ50(q5)
+		let q5ErrSq = 0
+		for (let index = 0; index < values.length; index += 1) {
+			const diff = (q5Decoded[index] ?? 0) - (values[index] ?? 0)
+			q5ErrSq += diff * diff
+		}
+		expect(Math.sqrt(q5ErrSq / refSq)).toBeLessThan(0.05)
+
+		const q4k = encodeQ4K(values)
+		expect(q4k.byteLength).toBe(2 * GGUF_BLOCKS.Q4_K.bytes)
+		expect(encodeQ4K(zero)).toStrictEqual(new Uint8Array(GGUF_BLOCKS.Q4_K.bytes))
+		const q4kDecoded = decodeQ4K(q4k)
+		let q4kErrSq = 0
+		for (let index = 0; index < values.length; index += 1) {
+			const diff = (q4kDecoded[index] ?? 0) - (values[index] ?? 0)
+			q4kErrSq += diff * diff
+		}
+		expect(Math.sqrt(q4kErrSq / refSq)).toBeLessThan(0.07)
+
+		const q6k = encodeQ6K(values)
+		expect(q6k.byteLength).toBe(2 * GGUF_BLOCKS.Q6_K.bytes)
+		expect(decodeQ6K(encodeQ6K(zero))).toStrictEqual(zero)
+		const q6kDecoded = decodeQ6K(q6k)
+		let q6kErrSq = 0
+		for (let index = 0; index < values.length; index += 1) {
+			const diff = (q6kDecoded[index] ?? 0) - (values[index] ?? 0)
+			q6kErrSq += diff * diff
+		}
+		expect(Math.sqrt(q6kErrSq / refSq)).toBeLessThan(0.025)
+
+		expect(() => quantizeTensor(new Float32Array(255), 'Q4_K')).toThrow(/multiple of 256/)
+		expect(() => quantizeTensor(new Float32Array(30), 'Q8_0')).toThrow(/multiple of 32/)
+		expect(() => Reflect.apply(quantizeTensor, undefined, [zero, 'F32'])).toThrow(
+			/tensor quantizer accepts/,
+		)
+		for (const fn of [encodeQ80, encodeQ50, encodeQ4K, encodeQ6K] as const) {
+			const badNaN = new Float32Array(256)
+			badNaN[17] = Number.NaN
+			expect(() => fn(badNaN)).toThrow(/must be finite/)
+			const badInf = new Float32Array(256)
+			badInf[31] = Number.POSITIVE_INFINITY
+			expect(() => fn(badInf)).toThrow(/must be finite/)
+		}
+		const tinyPos5 = decodeQ50(encodeQ50(new Float32Array(32).fill(1e-7)))
+		expect(Object.is(tinyPos5[0], 0)).toBe(true)
+		const tinyNeg6 = decodeQ6K(encodeQ6K(new Float32Array(256).fill(-1e-7)))
+		expect(Object.is(tinyNeg6[0], 0)).toBe(true)
+	})
+
+	it('resolves GGUF target tensor formats for Q8_0 and Q4_K_M across Llama, Qwen3.5, and small dimensions', () => {
+		const llama30 = { ...SMOLLM_ARCHITECTURE, family: 'llama' as const, layers: 30 }
+		const qwenHybrid = { ...TINY_HYBRID_ARCHITECTURE, layers: 24 }
+		expect([
+			resolveQuantizedFormat(llama30, 'blk.0.attn_norm.weight', [576], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'blk.0.ssm_conv1d.weight', [4, 576], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(
+				qwenHybrid,
+				'blk.0.ssm_conv1d.weight',
+				[4, 256],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(
+				qwenHybrid,
+				'blk.0.ffn_gate_inp.weight',
+				[256, 8],
+				'BF16',
+				false,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(llama30, 'blk.0.attn_q.weight', [576, 576], 'BF16', true, 'Q8_0'),
+			resolveQuantizedFormat(llama30, 'blk.0.attn_q.weight', [16, 16], 'BF16', true, 'Q8_0'),
+			resolveQuantizedFormat(llama30, 'token_embd.weight', [576, 49152], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'token_embd.weight', [576, 49152], 'BF16', false, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'blk.0.attn_v.weight', [576, 192], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'blk.3.ffn_down.weight', [800, 576], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'blk.5.ffn_down.weight', [800, 576], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'blk.0.attn_v.weight', [1024, 1024], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'blk.3.attn_v.weight', [1024, 1024], 'BF16', true, 'Q4_K_M'),
+			resolveQuantizedFormat(llama30, 'output.weight', [1024, 32000], 'BF16', false, 'Q4_K_M'),
+			resolveQuantizedFormat(
+				qwenHybrid,
+				'blk.3.attn_v.weight',
+				[1024, 1024],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(
+				qwenHybrid,
+				'blk.3.ssm_alpha.weight',
+				[1024, 32],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(
+				qwenHybrid,
+				'blk.3.ssm_beta.weight',
+				[1024, 32],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(
+				{ ...qwenHybrid, layers: 25 },
+				'blk.21.ffn_down.weight',
+				[1024, 1024],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(
+				{ ...qwenHybrid, layers: 25 },
+				'blk.20.ffn_down.weight',
+				[1024, 1024],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+			resolveQuantizedFormat(
+				{ ...qwenHybrid, layers: 25 },
+				'blk.19.ffn_down.weight',
+				[1024, 1024],
+				'BF16',
+				true,
+				'Q4_K_M',
+			),
+		]).toStrictEqual([
+			'F32',
+			'BF16',
+			'F32',
+			'F32',
+			'Q8_0',
+			'BF16',
+			'Q8_0',
+			'Q5_0',
+			'Q8_0',
+			'Q5_0',
+			'Q8_0',
+			'Q6_K',
+			'Q4_K',
+			'Q6_K',
+			'Q6_K',
+			'Q8_0',
+			'Q8_0',
+			'Q6_K',
+			'Q6_K',
+			'Q4_K',
+		])
+	})
+
+	it('quantizes Llama safetensors and GGUF identically across streamBase, quantizeBase, and streamQuantizedBase with forward parity', async () => {
+		const config = buildConfigJSON({
+			hidden_size: 256,
+			intermediate_size: 256,
+			num_hidden_layers: 3,
+			num_attention_heads: 4,
+			num_key_value_heads: 2,
+			head_dim: 64,
+		})
+		const tokenizer = buildTokenizerJSON()
+		const architecture = {
+			...SMOLLM_ARCHITECTURE,
+			family: 'llama' as const,
+			vocabulary: 264,
+			context: 64,
+			layers: 3,
+			dimension: 256,
+			width: 256,
+			queries: 4,
+			groups: 2,
+			head: 64,
+			rotary: 64,
+			theta: 10000,
+			epsilon: 1e-5,
+			tied: true,
+		}
+		const specs = listLlamaTensors(architecture, true)
+		const entries = specs.map(([source, , dimensions], tensorIndex) => {
+			const elements = computeElements(dimensions)
+			const shape = [...dimensions].toReversed()
+			const values = Array.from({ length: elements }, (_, elementIndex) =>
+				dimensions.length === 1
+					? 1 + (elementIndex % 7) * 0.01
+					: ((((((tensorIndex + 1) * 2654435761) ^ ((elementIndex + 1) * 2246822519)) >>> 0) %
+							2001) -
+							1000) *
+						0.00012,
+			)
+			return {
+				name: source,
+				dtype: 'BF16' as const,
+				shape,
+				bytes: encodeBF16(values),
+			}
+		})
+		const weights = buildFixtureSafetensors(entries)
+		const baseBytes = importBase(weights, tokenizer, config)
+		const baseBackbone = await createBackbone(new MemorySource(baseBytes), {
+			executor: createSerialExecutor(),
+			strict: true,
+		})
+		const baseLogits = await baseBackbone.predict([1, 2, 3])
+		await baseBackbone.destroy()
+
+		for (const recipe of ['Q8_0', 'Q4_K_M'] as const) {
+			const buffered = quantizeBase(baseBytes, recipe)
+			const streamedGGUF = joinBytes(
+				await Array.fromAsync(
+					streamQuantizedBase({
+						source: new MemorySource(baseBytes),
+						recipe,
+						chunk: 16384,
+					}),
+				),
+			)
+			const streamedSafetensors = joinBytes(
+				await Array.fromAsync(
+					streamBase({
+						source: { layout: 'single', weights: new MemorySource(weights) },
+						tokenizer,
+						config,
+						recipe,
+						chunk: 16384,
+					}),
+				),
+			)
+			expect(streamedGGUF).toStrictEqual(buffered)
+			expect(streamedSafetensors).toStrictEqual(buffered)
+			const header = readGGUFHeader(buffered)
+			expect(header.metadata.get(GGUF_KEYS.fileType)?.value).toBe(QUANTIZATION_RECIPES[recipe])
+			expect(header.metadata.get(GGUF_KEYS.quantizationVersion)?.value).toBe(QUANTIZATION_VERSION)
+			const byName = new Map(header.tensors.map((tensor) => [tensor.name, tensor.format]))
+			expect([
+				byName.get('token_embd.weight'),
+				byName.get('blk.0.attn_v.weight'),
+				byName.get('blk.0.ffn_down.weight'),
+				byName.get('blk.2.attn_v.weight'),
+				byName.get('blk.2.ffn_down.weight'),
+				byName.get('blk.0.attn_q.weight'),
+			]).toStrictEqual(
+				recipe === 'Q4_K_M'
+					? ['Q6_K', 'Q4_K', 'Q4_K', 'Q6_K', 'Q6_K', 'Q4_K']
+					: ['Q8_0', 'Q8_0', 'Q8_0', 'Q8_0', 'Q8_0', 'Q8_0'],
+			)
+			const qBackbone = await createBackbone(new MemorySource(buffered), {
+				executor: createSerialExecutor(),
+				strict: true,
+			})
+			const qLogits = await qBackbone.predict([1, 2, 3])
+			await qBackbone.destroy()
+			let dot = 0
+			let normA = 0
+			let normB = 0
+			for (let index = 0; index < baseLogits.length; index += 1) {
+				const a = baseLogits[index] ?? 0
+				const b = qLogits[index] ?? 0
+				dot += a * b
+				normA += a * a
+				normB += b * b
+			}
+			const cosine = dot / Math.sqrt(normA * normB)
+			expect(cosine).toBeGreaterThan(recipe === 'Q8_0' ? 0.995 : 0.975)
+		}
+	})
+
+	it('quantizes synthetic Qwen3.5 checkpoints identically across streamBase, quantizeBase, and streamQuantizedBase', async () => {
+		const { weights, tokenizer, config } = await buildTinyHybridSafetensors()
+		const baseBytes = importBase(weights, tokenizer, config)
+		for (const recipe of ['Q8_0', 'Q4_K_M'] as const) {
+			const buffered = quantizeBase(baseBytes, recipe)
+			const streamedGGUF = joinBytes(
+				await Array.fromAsync(
+					streamQuantizedBase({
+						source: new MemorySource(baseBytes),
+						recipe,
+						chunk: 256,
+					}),
+				),
+			)
+			const streamedSafetensors = joinBytes(
+				await Array.fromAsync(
+					streamBase({
+						source: { layout: 'single', weights: new MemorySource(weights) },
+						tokenizer,
+						config,
+						recipe,
+						chunk: 256,
+					}),
+				),
+			)
+			expect(streamedGGUF).toStrictEqual(buffered)
+			expect(streamedSafetensors).toStrictEqual(buffered)
+			const header = readGGUFHeader(buffered)
+			const byName = new Map(header.tensors.map((tensor) => [tensor.name, tensor.format]))
+			expect(byName.get('blk.0.ssm_conv1d.weight')).toBe('F32')
+			expect(byName.get('blk.0.ssm_a')).toBe('F32')
+		}
+	})
+
+	it('refuses already-quantized GGUF, short reads, and aborts in streamQuantizedBase', async () => {
+		const { weights, tokenizer, config } = await buildTinyHybridSafetensors()
+		const baseBytes = importBase(weights, tokenizer, config)
+		const backing = new MemorySource(baseBytes)
+		const quantized = quantizeBase(baseBytes, 'Q8_0')
+		expect(() => quantizeBase(quantized, 'Q4_K_M')).toThrow(/unquantized tensors/)
+		expect(() => quantizeBase(quantized, 'Q4_K_M')).toThrow(
+			expect.objectContaining({ code: 'FORMAT' }),
+		)
+		await expect(
+			Array.fromAsync(
+				streamQuantizedBase({
+					source: new MemorySource(quantized),
+					recipe: 'Q4_K_M',
+				}),
+			),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+
+		const header = readGGUFHeader(baseBytes)
+		const firstTensor = header.tensors[0]
+		const shortSource = wrapByteSource(backing.size, async (offset, length, signal) => {
+			const data = await backing.read(offset, length, signal)
+			if (firstTensor !== undefined && offset >= header.offset + firstTensor.offset) {
+				return data.subarray(0, Math.max(0, data.byteLength - 1))
+			}
+			return data
+		})
+		await expect(
+			Array.fromAsync(streamQuantizedBase({ source: shortSource, recipe: 'Q8_0' })),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+
+		const progressCalls: Array<readonly [number, number]> = []
+		const output = joinBytes(
+			await Array.fromAsync(
+				streamQuantizedBase({
+					source: backing,
+					recipe: 'Q8_0',
+					progress: (done, total) => {
+						progressCalls.push([done, total])
+					},
+				}),
+			),
+		)
+		expect(progressCalls[0]?.[0]).toBe(0)
+		expect(progressCalls[0]?.[1]).toBe(output.byteLength)
+		expect(progressCalls.at(-1)).toStrictEqual([output.byteLength, output.byteLength])
+
+		const controller = new AbortController()
+		controller.abort()
+		await expect(
+			Array.fromAsync(
+				streamQuantizedBase({
+					source: backing,
+					recipe: 'Q8_0',
+					signal: controller.signal,
+				}),
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
 	})
 })
 

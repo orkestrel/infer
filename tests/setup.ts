@@ -204,8 +204,14 @@ import {
 	computeProjectorLayout,
 	createEncoder,
 	listProjectorShapes,
+	listQwen35Tensors,
 	PROJECTOR_KEYS,
+	QWEN35_SPLIT_PATTERN,
+	readGGUF,
+	readGGUFTensor,
 	readProjector,
+	reorderDeltaValueColumns,
+	reorderDeltaValueRows,
 	roundHalf,
 	widenHalf,
 	writeProjectorWeights,
@@ -19776,4 +19782,243 @@ export function createThinklessTokenizer(): TokenizerInterface {
 		end: endId,
 		ends: [endId],
 	})
+}
+
+/**
+ * Converts the synthetic `TINY_HYBRID_ARCHITECTURE` GGUF base into an equivalent Hugging Face
+ * Qwen3.5 F32 safetensors checkpoint (optionally applying one planted defect for negative-control
+ * forward verification).
+ *
+ * @param mutant - Optional defect name to inject
+ * @returns Tokenizer, config, and safetensors entries/bytes matching `buildTinyHybridBase`
+ */
+export async function buildTinyHybridSafetensors(
+	mutant?: 'missing-shift' | 'ssm-norm-shift' | 'no-v-reorder' | 'no-a-log-exp',
+): Promise<{
+	readonly referenceBytes: Uint8Array<ArrayBuffer>
+	readonly weights: Uint8Array<ArrayBuffer>
+	readonly tokenizer: string
+	readonly config: string
+}> {
+	const referenceBytes = buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'F32')
+	const referenceSource = new MemorySource(referenceBytes)
+	const referenceHeader = await readGGUF(referenceSource)
+	const { delta } = TINY_HYBRID_ARCHITECTURE
+	const keys = delta?.keys ?? 2
+	const values = delta?.values ?? 4
+	const state = delta?.head ?? 16
+	const taps = delta?.taps ?? 4
+	const ratio = values / keys
+	const qwenPre = {
+		type: 'Sequence',
+		pretokenizers: [
+			{
+				type: 'Split',
+				pattern: { Regex: QWEN35_SPLIT_PATTERN },
+				behavior: 'Isolated',
+				invert: false,
+			},
+			{ type: 'ByteLevel', add_prefix_space: false, use_regex: false },
+		],
+	}
+	const tokenizer = buildTokenizerJSON({ normalizer: { type: 'NFC' }, pre_tokenizer: qwenPre })
+	const config = JSON.stringify({
+		model_type: 'qwen3_5',
+		tie_word_embeddings: true,
+		text_config: {
+			model_type: 'qwen3_5_text',
+			hidden_size: TINY_HYBRID_ARCHITECTURE.dimension,
+			num_hidden_layers: TINY_HYBRID_ARCHITECTURE.layers,
+			num_attention_heads: TINY_HYBRID_ARCHITECTURE.queries,
+			num_key_value_heads: TINY_HYBRID_ARCHITECTURE.groups,
+			head_dim: TINY_HYBRID_ARCHITECTURE.head,
+			intermediate_size: TINY_HYBRID_ARCHITECTURE.width,
+			vocab_size: TINY_HYBRID_ARCHITECTURE.vocabulary,
+			rms_norm_eps: TINY_HYBRID_ARCHITECTURE.epsilon,
+			max_position_embeddings: 256,
+			full_attention_interval: 4,
+			linear_conv_kernel_dim: taps,
+			linear_key_head_dim: state,
+			linear_value_head_dim: state,
+			linear_num_key_heads: keys,
+			linear_num_value_heads: values,
+			tie_word_embeddings: true,
+			rope_parameters: {
+				rope_theta: TINY_HYBRID_ARCHITECTURE.theta,
+				partial_rotary_factor: 0.5,
+			},
+		},
+	})
+	const plan = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true)
+	const targetToSource = new Map(plan.map(([source, target]) => [target, source]))
+	const entries: SafetensorsEntry[] = []
+	for (const tensor of referenceHeader.tensors) {
+		const hfName = targetToSource.get(tensor.name)
+		if (hfName === undefined) continue
+		const ggufBytes = new Uint8Array(
+			(await readGGUFTensor(referenceSource, referenceHeader, tensor)).buffer,
+		)
+		const rawFloats = new Float32Array(
+			ggufBytes.buffer,
+			ggufBytes.byteOffset,
+			ggufBytes.byteLength / 4,
+		)
+		const invertShifted =
+			tensor.name === 'output_norm.weight' ||
+			tensor.name.endsWith('.attn_norm.weight') ||
+			tensor.name.endsWith('.post_attention_norm.weight') ||
+			tensor.name.endsWith('.attn_q_norm.weight') ||
+			tensor.name.endsWith('.attn_k_norm.weight')
+		if (invertShifted) {
+			const offset =
+				mutant === 'missing-shift' && hfName === 'model.language_model.norm.weight' ? 2 : 1
+			const shifted = Float32Array.from(rawFloats, (value) => value - offset)
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: new Uint8Array(shifted.buffer),
+			})
+		} else if (tensor.name.endsWith('.ssm_norm.weight')) {
+			const bumped =
+				mutant === 'ssm-norm-shift' && hfName.endsWith('layers.0.linear_attn.norm.weight')
+					? Float32Array.from(rawFloats, (value) => value + 1)
+					: rawFloats
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: new Uint8Array(Uint8Array.from(new Uint8Array(bumped.buffer)).buffer),
+			})
+		} else if (tensor.name.endsWith('.ssm_a')) {
+			const unlogged = Float32Array.from(rawFloats, (value) =>
+				mutant === 'no-a-log-exp' && hfName.endsWith('layers.0.linear_attn.A_log')
+					? Math.log(-value) + 0.5
+					: Math.log(-value),
+			)
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: reorderDeltaValueRows(new Uint8Array(unlogged.buffer), ratio, values, 4),
+			})
+		} else if (tensor.name.endsWith('.ssm_dt.bias')) {
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: reorderDeltaValueRows(ggufBytes, ratio, values, 4),
+			})
+		} else if (tensor.name.endsWith('.ssm_conv1d.weight')) {
+			const qkBytes = 2 * keys * state * taps * 4
+			const restored = joinBytes([
+				ggufBytes.subarray(0, qkBytes),
+				reorderDeltaValueRows(ggufBytes.subarray(qkBytes), ratio, values, state * taps * 4),
+			])
+			const [tapsDim, channelsDim] = tensor.dimensions
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: [channelsDim ?? 0, 1, tapsDim ?? 0],
+				bytes: restored,
+			})
+		} else if (tensor.name.endsWith('.attn_qkv.weight')) {
+			const qkBytes = 2 * keys * state * TINY_HYBRID_ARCHITECTURE.dimension * 4
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: joinBytes([
+					ggufBytes.subarray(0, qkBytes),
+					reorderDeltaValueRows(
+						ggufBytes.subarray(qkBytes),
+						ratio,
+						values,
+						state * TINY_HYBRID_ARCHITECTURE.dimension * 4,
+					),
+				]),
+			})
+		} else if (tensor.name.endsWith('.attn_gate.weight')) {
+			const unpermuted = reorderDeltaValueRows(
+				ggufBytes,
+				ratio,
+				values,
+				state * TINY_HYBRID_ARCHITECTURE.dimension * 4,
+			)
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes:
+					mutant === 'no-v-reorder' && hfName.endsWith('layers.0.linear_attn.in_proj_z.weight')
+						? reorderDeltaValueRows(
+								unpermuted,
+								keys,
+								values,
+								state * TINY_HYBRID_ARCHITECTURE.dimension * 4,
+							)
+						: unpermuted,
+			})
+		} else if (
+			tensor.name.endsWith('.ssm_beta.weight') ||
+			tensor.name.endsWith('.ssm_alpha.weight')
+		) {
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: reorderDeltaValueRows(
+					ggufBytes,
+					ratio,
+					values,
+					TINY_HYBRID_ARCHITECTURE.dimension * 4,
+				),
+			})
+		} else if (tensor.name.endsWith('.ssm_out.weight')) {
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: reorderDeltaValueColumns(
+					ggufBytes,
+					ratio,
+					values,
+					TINY_HYBRID_ARCHITECTURE.dimension,
+					state * 4,
+				),
+			})
+		} else {
+			entries.push({
+				name: hfName,
+				dtype: 'F32',
+				shape: tensor.dimensions.toReversed(),
+				bytes: ggufBytes,
+			})
+		}
+	}
+	const weights = buildFixtureSafetensors([
+		...entries,
+		{
+			name: 'model.visual.patch_embed.weight',
+			dtype: 'F32',
+			shape: [4],
+			bytes: new Uint8Array(16),
+		},
+		{ name: 'mtp.fc.weight', dtype: 'F32', shape: [4], bytes: new Uint8Array(16) },
+	])
+	return { referenceBytes, weights, tokenizer, config }
+}
+
+/**
+ * Wraps a fixed byte length and reader function into a `ByteSourceInterface`.
+ *
+ * @param size - Total byte length reported by the source
+ * @param read - Range reader invoked for slice requests
+ * @returns A conforming `ByteSourceInterface`
+ */
+export function wrapByteSource(
+	size: number,
+	read: ByteSourceInterface['read'],
+): ByteSourceInterface {
+	return { size, read }
 }

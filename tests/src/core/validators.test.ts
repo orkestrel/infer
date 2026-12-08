@@ -12,6 +12,9 @@ import {
 	isAdapterSlot,
 	isAdapterTarget,
 	isArchitectureScales,
+	isBaseImportSource,
+	isBaseQuantizeInput,
+	isByteSource,
 	isCacheState,
 	isCompactDither,
 	isDeltaSnapshot,
@@ -23,6 +26,8 @@ import {
 	isSectionEntry,
 	isPDFEncodePagesOptions,
 	isPDFRenderImagesOptions,
+	isQuantizationFormat,
+	isQuantizationRecipe,
 	isUnsharedFloat32Array,
 	isForwardResult,
 	isIntegerList,
@@ -56,6 +61,7 @@ import {
 	isForwardSetup,
 	isMatrixLayout,
 	isWeightLayout,
+	MemorySource,
 } from '@src/core'
 import { holds, isRecord } from '@orkestrel/contract'
 import { captureError, createHostileValues } from '@orkestrel/test'
@@ -979,6 +985,153 @@ describe('isDeltaSnapshot', () => {
 	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => isDeltaSnapshot(value)).not.toThrow()
+		}
+	})
+})
+
+describe('isByteSource', () => {
+	it('admits ByteSourceInterface implementations and refuses incomplete objects', () => {
+		const valid = new MemorySource(Uint8Array.of(1, 2, 3, 4))
+		expect([
+			isByteSource(valid),
+			isByteSource({ size: 0, read: () => Promise.resolve(new Uint8Array(0)) }),
+			isByteSource({ size: -1, read: () => Promise.resolve(new Uint8Array(0)) }),
+			isByteSource({ size: 1.5, read: () => Promise.resolve(new Uint8Array(0)) }),
+			isByteSource({ size: 4 }),
+			isByteSource(null),
+		]).toStrictEqual([true, true, false, false, false, false])
+	})
+
+	it('stays total over untrusted values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isByteSource(value)).not.toThrow()
+		}
+	})
+})
+
+describe('isBaseImportSource', () => {
+	it('admits single and non-empty sharded BaseImportSource values and refuses malformed variants', () => {
+		const source = new MemorySource(Uint8Array.of(1, 2, 3, 4))
+		const shards = new Map([['model-00001-of-00001.safetensors', source]])
+		expect([
+			isBaseImportSource({ layout: 'single', weights: source }),
+			isBaseImportSource({ layout: 'sharded', index: '{}', shards }),
+			isBaseImportSource({ layout: 'single', weights: null }),
+			isBaseImportSource({ layout: 'sharded', index: 123, shards }),
+			isBaseImportSource({ layout: 'sharded', index: '{}', shards: new Map() }),
+			isBaseImportSource({
+				layout: 'sharded',
+				index: '{}',
+				shards: new Map([['', source]]),
+			}),
+			isBaseImportSource({
+				layout: 'sharded',
+				index: '{}',
+				shards: new Map([['a.safetensors', { size: 4 }]]),
+			}),
+			isBaseImportSource({ layout: 'other', weights: source }),
+			isBaseImportSource(null),
+		]).toStrictEqual([true, true, false, false, false, false, false, false, false])
+	})
+
+	it('stays total over untrusted values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isBaseImportSource(value)).not.toThrow()
+		}
+	})
+})
+
+describe('isQuantizationRecipe and isQuantizationFormat', () => {
+	it('accepts supported recipes and quantization formats and rejects unknown values', () => {
+		expect([
+			isQuantizationRecipe('Q8_0'),
+			isQuantizationRecipe('Q4_K_M'),
+			isQuantizationRecipe('Q5_0'),
+			isQuantizationRecipe(null),
+			isQuantizationFormat('Q8_0'),
+			isQuantizationFormat('Q5_0'),
+			isQuantizationFormat('Q4_K'),
+			isQuantizationFormat('Q6_K'),
+			isQuantizationFormat('F32'),
+			isQuantizationFormat('Q4_K_M'),
+		]).toStrictEqual([true, true, false, false, true, true, true, true, false, false])
+	})
+
+	it('stays total over untrusted values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isQuantizationRecipe(value)).not.toThrow()
+			expect(() => isQuantizationFormat(value)).not.toThrow()
+		}
+	})
+})
+
+describe('isBaseQuantizeInput', () => {
+	it('admits valid quantize inputs and refuses malformed variants and throwing getters', () => {
+		const source = new MemorySource(Uint8Array.of(1, 2, 3, 4))
+		const controller = new AbortController()
+		const throwing = new Proxy(
+			{},
+			{
+				get() {
+					throw new TypeError('throwing getter')
+				},
+			},
+		)
+		const nonEnumerable = Object.defineProperty({ source, recipe: 'Q8_0' }, 'hidden', {
+			value: 1,
+			enumerable: false,
+		})
+		const reads = { count: 0 }
+		const singleRead = Object.defineProperty({ source, recipe: 'Q8_0' }, 'chunk', {
+			enumerable: true,
+			get: () => {
+				reads.count += 1
+				return reads.count === 1 ? 64 : 0
+			},
+		})
+		expect([
+			isBaseQuantizeInput({ source, recipe: 'Q8_0' }),
+			isBaseQuantizeInput({
+				source,
+				recipe: 'Q4_K_M',
+				chunk: 64,
+				progress: () => {},
+				signal: controller.signal,
+			}),
+			isBaseQuantizeInput({ source, recipe: 'F16' }),
+			isBaseQuantizeInput({ source: null, recipe: 'Q8_0' }),
+			isBaseQuantizeInput({ source, recipe: 'Q8_0', chunk: 0 }),
+			isBaseQuantizeInput({ source, recipe: 'Q8_0', chunk: undefined }),
+			isBaseQuantizeInput({ source, recipe: 'Q8_0', progress: undefined }),
+			isBaseQuantizeInput({ source, recipe: 'Q8_0', signal: undefined }),
+			isBaseQuantizeInput({ source, recipe: 'Q8_0', progress: 123 }),
+			isBaseQuantizeInput({ source, recipe: 'Q8_0', signal: {} }),
+			isBaseQuantizeInput(nonEnumerable),
+			isBaseQuantizeInput(singleRead),
+			isBaseQuantizeInput(throwing),
+			isBaseQuantizeInput(null),
+		]).toStrictEqual([
+			true,
+			true,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			true,
+			false,
+			false,
+		])
+		expect(reads.count).toBe(1)
+	})
+
+	it('stays total over untrusted values', () => {
+		for (const value of createHostileValues()) {
+			expect(() => isBaseQuantizeInput(value)).not.toThrow()
 		}
 	})
 })

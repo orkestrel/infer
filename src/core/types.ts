@@ -30,6 +30,8 @@ import type {
 	INFER_ERROR_CODES,
 	INFER_METRICS,
 	PASS_PROGRAMS,
+	QUANTIZATION_FORMATS,
+	QUANTIZATION_RECIPES,
 	SAFETENSORS_FORMATS,
 	SECTION_FORMATS,
 	SECTION_TARGETS,
@@ -389,6 +391,125 @@ export interface CheckpointTensor {
 	readonly format: SafetensorsFormat
 	/** Holds the tensor's little-endian data. */
 	readonly bytes: Uint8Array
+}
+
+/**
+ * Names the checkpoint weight layout supplied to `streamBase`: one safetensors file, or shards
+ * mapped beside a `model.safetensors.index.json` text.
+ *
+ * @example
+ * ```ts
+ * const source: BaseImportSource = { layout: 'single', weights }
+ * ```
+ */
+export type BaseImportSource =
+	| {
+			/** Identifies a single-file safetensors checkpoint. */
+			readonly layout: 'single'
+			/** Holds the `model.safetensors` byte source. */
+			readonly weights: ByteSourceInterface
+	  }
+	| {
+			/** Identifies a sharded safetensors checkpoint backed by an index file. */
+			readonly layout: 'sharded'
+			/** Holds the `model.safetensors.index.json` text. */
+			readonly index: string
+			/** Maps each shard filename named in `index` to its byte source. */
+			readonly shards: ReadonlyMap<string, ByteSourceInterface>
+	  }
+
+/**
+ * Configures streaming conversion of a Hugging Face Llama or Qwen3.5 safetensors base checkpoint
+ * into GGUF byte chunks through `streamBase`.
+ *
+ * @remarks
+ * - `source` — the single or sharded safetensors byte source(s).
+ * - `tokenizer` — the `tokenizer.json` text.
+ * - `config` — the `config.json` text.
+ * - `settings` — optional `tokenizer_config.json` text.
+ * - `template` — optional standalone `chat_template.jinja` text used when `tokenizer_config.json`
+ *   provides no `chat_template`.
+ * - `recipe` — optional quantization recipe (`'Q8_0'` or `'Q4_K_M'`) applied while streaming the
+ *   imported base model.
+ * - `chunk` — maximum tensor slice size in bytes per yielded chunk. Default: `IMPORT_CHUNK`.
+ * - `progress` — optional callback receiving cumulative GGUF bytes emitted and total output byte
+ *   length.
+ * - `signal` — cancels the stream; rejects with the `ABORT` code.
+ *
+ * @example
+ * ```ts
+ * const input: BaseImportInput = { source: { layout: 'single', weights }, tokenizer, config }
+ * ```
+ */
+export interface BaseImportInput {
+	/** Holds the single or sharded safetensors byte source. */
+	readonly source: BaseImportSource
+	/** Holds the `tokenizer.json` text. */
+	readonly tokenizer: string
+	/** Holds the `config.json` text. */
+	readonly config: string
+	/** Holds the optional `tokenizer_config.json` text. */
+	readonly settings?: string
+	/** Holds the optional standalone `chat_template.jinja` text. */
+	readonly template?: string
+	/** Holds the optional quantization recipe applied during streaming conversion. */
+	readonly recipe?: QuantizationRecipe
+	/** Holds the maximum slice length in bytes per yielded chunk. */
+	readonly chunk?: number
+	/** Receives cumulative GGUF bytes emitted and total output byte length. */
+	readonly progress?: (bytes: number, size: number) => void
+	/** Cancels the stream; rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Names a GGUF base quantization recipe, one of the `QUANTIZATION_RECIPES` keys.
+ *
+ * @example
+ * ```ts
+ * const recipe: QuantizationRecipe = 'Q4_K_M'
+ * ```
+ */
+export type QuantizationRecipe = keyof typeof QUANTIZATION_RECIPES
+
+/**
+ * Names a quantized GGUF tensor format emitted by the quantizer, one of `QUANTIZATION_FORMATS`.
+ *
+ * @example
+ * ```ts
+ * const format: QuantizationFormat = 'Q4_K'
+ * ```
+ */
+export type QuantizationFormat = (typeof QUANTIZATION_FORMATS)[number]
+
+/**
+ * Carries the inputs `streamQuantizedBase` needs to stream-quantize an unquantized GGUF base
+ * `ByteSourceInterface` into a quantized GGUF byte stream.
+ *
+ * @remarks
+ * - `source` — unquantized GGUF base file `ByteSourceInterface`.
+ * - `recipe` — target quantization recipe (`'Q8_0'` or `'Q4_K_M'`).
+ * - `chunk` — maximum read/strip size hint in bytes. Default: `IMPORT_CHUNK`.
+ * - `progress` — optional callback receiving cumulative GGUF bytes emitted and total output byte
+ *   length.
+ * - `signal` — cancels the stream; rejects with the `ABORT` code.
+ *
+ * @example
+ * ```ts
+ * const input: BaseQuantizeInput = { source, recipe: 'Q4_K_M' }
+ * ```
+ */
+export interface BaseQuantizeInput {
+	/** Holds the unquantized GGUF byte source. */
+	readonly source: ByteSourceInterface
+	/** Holds the target quantization recipe. */
+	readonly recipe: QuantizationRecipe
+	/** Holds the maximum strip length hint in bytes. */
+	readonly chunk?: number
+	/** Receives cumulative GGUF bytes emitted and total output byte length. */
+	readonly progress?: (bytes: number, size: number) => void
+	/** Cancels the stream; rejects with the `ABORT` code. */
+	readonly signal?: AbortSignal
 }
 
 /**

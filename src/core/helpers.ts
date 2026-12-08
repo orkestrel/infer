@@ -42,6 +42,8 @@ import type {
 	AttendCommand,
 	BackboneInterface,
 	BackboneOptions,
+	BaseImportInput,
+	BaseQuantizeInput,
 	BatchPage,
 	BindingKey,
 	CacheSnapshot,
@@ -152,7 +154,10 @@ import type {
 	PassSectionEntry,
 	PassSectionLayout,
 	PassSelection,
+	QuantizationFormat,
+	QuantizationRecipe,
 	RecurCommand,
+	SafetensorsFormat,
 	SafetensorsTensor,
 	SamplerOptions,
 	SectionEntry,
@@ -210,14 +215,17 @@ import {
 	keyOf,
 	literalOf,
 	optionalOption,
+	optionFaultToError,
 	parseJSON,
 	pickDefined,
+	requiredOption,
 	resolveOptionFields,
+	resolveOptions,
 	seededRandom,
 	truncateFaultText,
 } from '@orkestrel/contract'
 import type { TimeoutInterface } from '@orkestrel/timeout'
-import { isTimeoutDuration, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
+import { isTimeoutDuration, isTimeoutSignal, MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { TemplateRuntimeValue } from '@orkestrel/template'
 import { normalizeTemplateValue } from '@orkestrel/template'
@@ -242,6 +250,8 @@ import {
 	GELU_LIMIT,
 	GELU_SCALE,
 	PROJECTOR_KEYS,
+	QUANTIZATION_RECIPES,
+	QUANTIZATION_VERSION,
 	VISION_PRE_NORM,
 	VISION_THETA,
 	CONVOLUTION_TAPS,
@@ -270,11 +280,18 @@ import {
 	HEAD_TENSORS,
 	HOST_REFUSALS,
 	HOST_SIMDS,
+	IMPORT_CHUNK,
 	LLAMA_BLOCK_TENSORS,
 	LLAMA_BOOKKEEPING,
 	LLAMA_CONTEXT,
 	LLAMA_TENSORS,
 	LLAMA_THETA,
+	QWEN35_BLOCK_TENSORS,
+	QWEN35_BOOKKEEPING,
+	QWEN35_CONTEXT,
+	QWEN35_SPLIT_PATTERN,
+	QWEN35_TENSORS,
+	QWEN35_THETA,
 	ROTARY_SECTIONS,
 	ROUND_ROWS,
 	DRAFTER_TENSORS,
@@ -387,6 +404,8 @@ import {
 	isAbsent,
 	isAdapterPair,
 	isAdapterTarget,
+	isBaseImportSource,
+	isByteSource,
 	isCompactDither,
 	isDrafter,
 	isEncoder,
@@ -398,6 +417,8 @@ import {
 	isPDFRenderImagesOptions,
 	isPositiveInteger,
 	isPositiveNumber,
+	isQuantizationFormat,
+	isQuantizationRecipe,
 	isSectionEntry,
 	isSectionFormat,
 	isSectionTarget,
@@ -1867,6 +1888,425 @@ export function widenTensor(bytes: Uint8Array, format: GGUFFormat): Float32Array
 }
 
 /**
+ * Quantizes finite single-precision values into `Q8_0` blocks (34 bytes per 32 elements: a
+ * binary16 block scale followed by 32 signed 8-bit quants), matching `decodeQ80`.
+ *
+ * @param values - The finite single-precision values (length divisible by 32)
+ * @returns The encoded `Q8_0` bytes
+ *
+ * @example
+ * ```ts
+ * encodeQ80(new Float32Array(32).fill(1)).length // 34
+ * ```
+ */
+export function encodeQ80(values: Float32Array): Uint8Array<ArrayBuffer> {
+	const { elements, bytes: blockBytes } = GGUF_BLOCKS.Q8_0
+	if (values.length % elements !== 0) {
+		throw new InferError(
+			`A Q8_0 tensor holds a multiple of ${elements} values; it received ${values.length}.`,
+			{ code: 'ARGUMENT', context: { format: 'Q8_0', values: values.length, block: elements } },
+		)
+	}
+	const blocks = values.length / elements
+	const out = new Uint8Array(blocks * blockBytes)
+	const view = new DataView(out.buffer)
+	for (let block = 0; block < blocks; block += 1) {
+		const valueOffset = block * elements
+		let amax = 0
+		for (let index = 0; index < elements; index += 1) {
+			const value = values[valueOffset + index] ?? 0
+			if (!Number.isFinite(value)) {
+				throw new InferError(
+					`The Q8_0 value at index ${valueOffset + index} must be finite; it received ${String(value)}.`,
+					{ code: 'ARGUMENT', context: { format: 'Q8_0', index: valueOffset + index } },
+				)
+			}
+			const magnitude = Math.abs(value)
+			if (magnitude > amax) amax = magnitude
+		}
+		const rawScale = Math.fround(amax / 127)
+		const dBits = narrowHalf(readFloatBits(rawScale > 65_504 ? 65_504 : rawScale))
+		const halfScale = widenHalf(dBits)
+		const inverse = halfScale === 0 ? 0 : Math.fround(1 / halfScale)
+		const outOffset = block * blockBytes
+		view.setUint16(outOffset, dBits, true)
+		for (let index = 0; index < elements; index += 1) {
+			const value = values[valueOffset + index] ?? 0
+			const quantized =
+				inverse === 0 ? 0 : Math.max(-128, Math.min(127, roundAway(Math.fround(value * inverse))))
+			view.setInt8(outOffset + 2 + index, quantized)
+		}
+	}
+	return out
+}
+
+/**
+ * Quantizes finite single-precision values into `Q5_0` blocks (22 bytes per 32 elements: a
+ * binary16 block scale, a 32-bit fifth-bits word, and 16 packed nibble bytes), matching
+ * `decodeQ50` and llama.cpp's `quantize_row_q5_0_ref`.
+ *
+ * @param values - The finite single-precision values (length divisible by 32)
+ * @returns The encoded `Q5_0` bytes
+ *
+ * @example
+ * ```ts
+ * encodeQ50(new Float32Array(32).fill(1)).length // 22
+ * ```
+ */
+export function encodeQ50(values: Float32Array): Uint8Array<ArrayBuffer> {
+	const { elements, bytes: blockBytes } = GGUF_BLOCKS.Q5_0
+	if (values.length % elements !== 0) {
+		throw new InferError(
+			`A Q5_0 tensor holds a multiple of ${elements} values; it received ${values.length}.`,
+			{ code: 'ARGUMENT', context: { format: 'Q5_0', values: values.length, block: elements } },
+		)
+	}
+	const blocks = values.length / elements
+	const out = new Uint8Array(blocks * blockBytes)
+	const view = new DataView(out.buffer)
+	for (let block = 0; block < blocks; block += 1) {
+		const valueOffset = block * elements
+		let amax = 0
+		let signedMax = 0
+		for (let index = 0; index < elements; index += 1) {
+			const value = values[valueOffset + index] ?? 0
+			if (!Number.isFinite(value)) {
+				throw new InferError(
+					`The Q5_0 value at index ${valueOffset + index} must be finite; it received ${String(value)}.`,
+					{ code: 'ARGUMENT', context: { format: 'Q5_0', index: valueOffset + index } },
+				)
+			}
+			const magnitude = Math.abs(value)
+			if (magnitude > amax) {
+				amax = magnitude
+				signedMax = value
+			}
+		}
+		const rawScale = signedMax === 0 ? 0 : Math.fround(signedMax / -16)
+		const clampedScale = Math.fround(Math.max(-65_504, Math.min(65_504, rawScale)))
+		const rawDBits = narrowHalf(readFloatBits(clampedScale))
+		const dBits = (rawDBits & 0x7fff) === 0 ? 0 : rawDBits
+		const halfScale = widenHalf(dBits)
+		const inverse = halfScale === 0 ? 0 : Math.fround(1 / halfScale)
+		const outOffset = block * blockBytes
+		let fifths = 0
+		for (let lane = 0; lane < 16; lane += 1) {
+			const first = values[valueOffset + lane] ?? 0
+			const second = values[valueOffset + lane + 16] ?? 0
+			const q0 = inverse === 0 ? 16 : Math.max(0, Math.min(31, Math.trunc(first * inverse + 16.5)))
+			const q1 = inverse === 0 ? 16 : Math.max(0, Math.min(31, Math.trunc(second * inverse + 16.5)))
+			out[outOffset + 6 + lane] = (q0 & 0xf) | ((q1 & 0xf) << 4)
+			fifths |= ((q0 >>> 4) & 1) << lane
+			fifths |= ((q1 >>> 4) & 1) << (lane + 16)
+		}
+		view.setUint16(outOffset, dBits, true)
+		view.setUint32(outOffset + 2, fifths >>> 0, true)
+	}
+	return out
+}
+
+/**
+ * Quantizes finite single-precision values into `Q4_K` superblocks (144 bytes per 256 elements:
+ * binary16 scale and minimum, 12 packed 6-bit sub-block bytes, and 128 nibble bytes), matching
+ * `decodeQ4K` and `readScaleMin`.
+ *
+ * @param values - The finite single-precision values (length divisible by 256)
+ * @returns The encoded `Q4_K` bytes
+ *
+ * @example
+ * ```ts
+ * encodeQ4K(new Float32Array(256).fill(1)).length // 144
+ * ```
+ */
+export function encodeQ4K(values: Float32Array): Uint8Array<ArrayBuffer> {
+	const { elements, bytes: blockBytes } = GGUF_BLOCKS.Q4_K
+	if (values.length % elements !== 0) {
+		throw new InferError(
+			`A Q4_K tensor holds a multiple of ${elements} values; it received ${values.length}.`,
+			{ code: 'ARGUMENT', context: { format: 'Q4_K', values: values.length, block: elements } },
+		)
+	}
+	const blocks = values.length / elements
+	const out = new Uint8Array(blocks * blockBytes)
+	const view = new DataView(out.buffer)
+	const rawScales = new Float64Array(8)
+	const rawMins = new Float64Array(8)
+	const quantizedScales = new Uint8Array(8)
+	const quantizedMins = new Uint8Array(8)
+	const quants = new Uint8Array(elements)
+	const subQuants = new Uint8Array(32)
+	const weights = new Float64Array(32)
+	for (let block = 0; block < blocks; block += 1) {
+		const valueOffset = block * elements
+		let maxScale = 0
+		let maxMin = 0
+		for (let sub = 0; sub < 8; sub += 1) {
+			const subOffset = valueOffset + sub * 32
+			let actualMin = Number.POSITIVE_INFINITY
+			let actualMax = Number.NEGATIVE_INFINITY
+			let sumX2 = 0
+			for (let lane = 0; lane < 32; lane += 1) {
+				const value = values[subOffset + lane] ?? 0
+				if (!Number.isFinite(value)) {
+					throw new InferError(
+						`The Q4_K value at index ${subOffset + lane} must be finite; it received ${String(value)}.`,
+						{ code: 'ARGUMENT', context: { format: 'Q4_K', index: subOffset + lane } },
+					)
+				}
+				if (value < actualMin) actualMin = value
+				if (value > actualMax) actualMax = value
+				sumX2 += value * value
+			}
+			const low = actualMin < 0 ? actualMin : 0
+			const span = actualMax - low
+			if (span <= 0) {
+				rawScales[sub] = 0
+				rawMins[sub] = -low
+			} else {
+				const rms = Math.sqrt(sumX2 / 32)
+				for (let lane = 0; lane < 32; lane += 1) {
+					const value = values[subOffset + lane] ?? 0
+					weights[lane] = rms + value * value
+				}
+				let bestScale = span / 15
+				let bestMin = -low
+				let bestErr = Number.POSITIVE_INFINITY
+				for (let step = 0; step < 3; step += 1) {
+					const curScale = bestScale
+					const curMin = bestMin
+					let sumW = 0
+					let sumWX = 0
+					let sumWQ = 0
+					let sumWQ2 = 0
+					let sumWXQ = 0
+					for (let lane = 0; lane < 32; lane += 1) {
+						const value = values[subOffset + lane] ?? 0
+						const w = weights[lane] ?? 1
+						const nibble =
+							curScale > 0 ? Math.max(0, Math.min(15, roundAway((value + curMin) / curScale))) : 0
+						subQuants[lane] = nibble
+						sumW += w
+						sumWX += w * value
+						sumWQ += w * nibble
+						sumWQ2 += w * nibble * nibble
+						sumWXQ += w * value * nibble
+					}
+					const denom = sumW * sumWQ2 - sumWQ * sumWQ
+					const candScale =
+						denom > 0 ? Math.max(0, (sumW * sumWXQ - sumWX * sumWQ) / denom) : curScale
+					const candMinRaw = sumW > 0 ? (candScale * sumWQ - sumWX) / sumW : curMin
+					const nextMin = candMinRaw >= 0 ? candMinRaw : 0
+					const nextScale =
+						candMinRaw >= 0 ? candScale : sumWQ2 > 0 ? Math.max(0, sumWXQ / sumWQ2) : curScale
+					let err = 0
+					for (let lane = 0; lane < 32; lane += 1) {
+						const value = values[subOffset + lane] ?? 0
+						const diff = nextScale * (subQuants[lane] ?? 0) - nextMin - value
+						err += (weights[lane] ?? 1) * diff * diff
+					}
+					if (err < bestErr) {
+						bestErr = err
+						bestScale = nextScale
+						bestMin = nextMin
+					}
+				}
+				rawScales[sub] = bestScale
+				rawMins[sub] = bestMin
+			}
+			const subScale = rawScales[sub] ?? 0
+			const subMin = rawMins[sub] ?? 0
+			if (subScale > maxScale) maxScale = subScale
+			if (subMin > maxMin) maxMin = subMin
+		}
+		const dRaw = Math.fround(maxScale / 63)
+		const dBits = narrowHalf(readFloatBits(dRaw > 65_504 ? 65_504 : dRaw))
+		const d = widenHalf(dBits)
+		const dminRaw = Math.fround(maxMin / 63)
+		const dminBits = narrowHalf(readFloatBits(dminRaw > 65_504 ? 65_504 : dminRaw))
+		const dmin = widenHalf(dminBits)
+		for (let sub = 0; sub < 8; sub += 1) {
+			const sc = d > 0 ? Math.max(0, Math.min(63, roundAway((rawScales[sub] ?? 0) / d))) : 0
+			const mn = dmin > 0 ? Math.max(0, Math.min(63, roundAway((rawMins[sub] ?? 0) / dmin))) : 0
+			quantizedScales[sub] = sc
+			quantizedMins[sub] = mn
+			const step = Math.fround(d * sc)
+			const shift = Math.fround(dmin * mn)
+			const subOffset = valueOffset + sub * 32
+			for (let lane = 0; lane < 32; lane += 1) {
+				const value = values[subOffset + lane] ?? 0
+				quants[sub * 32 + lane] =
+					step > 0 ? Math.max(0, Math.min(15, roundAway((value + shift) / step))) : 0
+			}
+		}
+		const outOffset = block * blockBytes
+		view.setUint16(outOffset, dBits, true)
+		view.setUint16(outOffset + 2, dminBits, true)
+		for (let group = 0; group < 4; group += 1) {
+			const scLo = quantizedScales[group] ?? 0
+			const scHi = quantizedScales[group + 4] ?? 0
+			const minLo = quantizedMins[group] ?? 0
+			const minHi = quantizedMins[group + 4] ?? 0
+			out[outOffset + 4 + group] = (scLo & 63) | ((scHi >>> 4) << 6)
+			out[outOffset + 8 + group] = (minLo & 63) | ((minHi >>> 4) << 6)
+			out[outOffset + 12 + group] = (scHi & 0xf) | ((minHi & 0xf) << 4)
+		}
+		for (let run = 0; run < 4; run += 1) {
+			for (let lane = 0; lane < 32; lane += 1) {
+				const low = quants[run * 64 + lane] ?? 0
+				const high = quants[run * 64 + 32 + lane] ?? 0
+				out[outOffset + 16 + run * 32 + lane] = (low & 0xf) | ((high & 0xf) << 4)
+			}
+		}
+	}
+	return out
+}
+
+/**
+ * Quantizes finite single-precision values into `Q6_K` superblocks (210 bytes per 256 elements:
+ * 128 low-nibble bytes, 64 high-bit-pair bytes, 16 signed 8-bit sub-block scales, and one
+ * binary16 superblock scale), matching `decodeQ6K`.
+ *
+ * @param values - The finite single-precision values (length divisible by 256)
+ * @returns The encoded `Q6_K` bytes
+ *
+ * @example
+ * ```ts
+ * encodeQ6K(new Float32Array(256).fill(1)).length // 210
+ * ```
+ */
+export function encodeQ6K(values: Float32Array): Uint8Array<ArrayBuffer> {
+	const { elements, bytes: blockBytes } = GGUF_BLOCKS.Q6_K
+	if (values.length % elements !== 0) {
+		throw new InferError(
+			`A Q6_K tensor holds a multiple of ${elements} values; it received ${values.length}.`,
+			{ code: 'ARGUMENT', context: { format: 'Q6_K', values: values.length, block: elements } },
+		)
+	}
+	const blocks = values.length / elements
+	const out = new Uint8Array(blocks * blockBytes)
+	const view = new DataView(out.buffer)
+	const subScales = new Float64Array(16)
+	const qTmp = new Int8Array(16)
+	const scales = new Int8Array(16)
+	const quants = new Uint8Array(elements)
+	for (let block = 0; block < blocks; block += 1) {
+		const valueOffset = block * elements
+		let amaxScale = 0
+		let maxScale = 0
+		for (let sub = 0; sub < 16; sub += 1) {
+			const subOffset = valueOffset + sub * 16
+			let amax = 0
+			let signedMax = 0
+			for (let lane = 0; lane < 16; lane += 1) {
+				const value = values[subOffset + lane] ?? 0
+				if (!Number.isFinite(value)) {
+					throw new InferError(
+						`The Q6_K value at index ${subOffset + lane} must be finite; it received ${String(value)}.`,
+						{ code: 'ARGUMENT', context: { format: 'Q6_K', index: subOffset + lane } },
+					)
+				}
+				const magnitude = Math.abs(value)
+				if (magnitude > amax) {
+					amax = magnitude
+					signedMax = value
+				}
+			}
+			if (amax === 0) {
+				subScales[sub] = 0
+			} else {
+				const iscale0 = -32 / signedMax
+				let sumQ2 = 0
+				let sumXQ = 0
+				for (let lane = 0; lane < 16; lane += 1) {
+					const value = values[subOffset + lane] ?? 0
+					const q = Math.max(-32, Math.min(31, roundAway(value * iscale0)))
+					qTmp[lane] = q
+					sumQ2 += q * q
+					sumXQ += value * q
+				}
+				const scale = sumQ2 > 0 ? sumXQ / sumQ2 : signedMax / -32
+				subScales[sub] = scale
+				const absScale = Math.abs(scale)
+				if (absScale > amaxScale) {
+					amaxScale = absScale
+					maxScale = scale
+				}
+			}
+		}
+		const rawD = maxScale === 0 ? 0 : Math.fround(maxScale / -128)
+		const clampedD = Math.fround(Math.max(-65_504, Math.min(65_504, rawD)))
+		const rawDBits = narrowHalf(readFloatBits(clampedD))
+		const dBits = (rawDBits & 0x7fff) === 0 ? 0 : rawDBits
+		const d = widenHalf(dBits)
+		for (let sub = 0; sub < 16; sub += 1) {
+			const qScale =
+				d === 0 ? 0 : Math.max(-128, Math.min(127, roundAway((subScales[sub] ?? 0) / d)))
+			scales[sub] = qScale
+			const step = Math.fround(d * qScale)
+			const subOffset = valueOffset + sub * 16
+			for (let lane = 0; lane < 16; lane += 1) {
+				const value = values[subOffset + lane] ?? 0
+				quants[sub * 16 + lane] =
+					step === 0 ? 32 : Math.max(0, Math.min(63, roundAway(value / step) + 32))
+			}
+		}
+		const outOffset = block * blockBytes
+		for (let half = 0; half < 2; half += 1) {
+			const qlBase = outOffset + half * 64
+			const qhBase = outOffset + 128 + half * 32
+			const scBase = outOffset + 192 + half * 8
+			for (let lane = 0; lane < 32; lane += 1) {
+				const q1 = quants[half * 128 + lane] ?? 32
+				const q2 = quants[half * 128 + 32 + lane] ?? 32
+				const q3 = quants[half * 128 + 64 + lane] ?? 32
+				const q4 = quants[half * 128 + 96 + lane] ?? 32
+				out[qlBase + lane] = (q1 & 0xf) | ((q3 & 0xf) << 4)
+				out[qlBase + 32 + lane] = (q2 & 0xf) | ((q4 & 0xf) << 4)
+				out[qhBase + lane] =
+					((q1 >>> 4) & 3) |
+					(((q2 >>> 4) & 3) << 2) |
+					(((q3 >>> 4) & 3) << 4) |
+					(((q4 >>> 4) & 3) << 6)
+			}
+			for (let index = 0; index < 8; index += 1) {
+				view.setInt8(scBase + index, scales[half * 8 + index] ?? 0)
+			}
+		}
+		view.setUint16(outOffset + 208, dBits, true)
+	}
+	return out
+}
+
+/**
+ * Quantizes finite single-precision tensor elements into one of the `QUANTIZATION_FORMATS`
+ * (`'Q8_0'`, `'Q5_0'`, `'Q4_K'`, or `'Q6_K'`), symmetric with `widenTensor`.
+ *
+ * @param values - The finite single-precision values to quantize
+ * @param format - The target quantization format
+ * @returns The quantized block bytes
+ *
+ * @example
+ * ```ts
+ * quantizeTensor(new Float32Array(256).fill(1), 'Q4_K').length // 144
+ * ```
+ */
+export function quantizeTensor(
+	values: Float32Array,
+	format: QuantizationFormat,
+): Uint8Array<ArrayBuffer> {
+	if (!isQuantizationFormat(format)) {
+		throw new InferError(
+			`The tensor quantizer accepts Q8_0, Q5_0, Q4_K, or Q6_K; it received ${String(format)}.`,
+			{ code: 'ARGUMENT', context: { format } },
+		)
+	}
+	if (format === 'Q8_0') return encodeQ80(values)
+	if (format === 'Q5_0') return encodeQ50(values)
+	if (format === 'Q4_K') return encodeQ4K(values)
+	return encodeQ6K(values)
+}
+
+/**
  * Reads one tensor of a GGUF file through a byte source and widens it to 32-bit floats.
  *
  * @remarks
@@ -3211,18 +3651,25 @@ export function matchesPrintable(byte: number): boolean {
 }
 
 /**
- * Projects a Hugging Face Llama `config.json` into the `general.*`, `llama.*`, and special-token
- * metadata of a GGUF base file.
+ * Projects a Hugging Face Llama or Qwen3.5 `config.json` into the `general.*`, family-prefixed,
+ * and special-token metadata of a GGUF base file.
  *
  * @remarks
- * The configuration is foreign, so only what the projection reads is checked: `model_type` is
- * `llama`; `hidden_act`, when present, is `silu`; `rope_scaling`, `attention_bias`, and `mlp_bias`
- * are absent, null, or false; `head_dim`, when present, equals the width over the heads; and each
- * count is a positive integer. `num_key_value_heads` defaults to `num_attention_heads`, `rope_theta`
- * to `LLAMA_THETA`, and `max_position_embeddings` to `LLAMA_CONTEXT`. `bos_token_id` and
- * `eos_token_id` carry over when present. `rope_theta` and `rms_norm_eps` store as `float32`, as
- * llama.cpp stores them, rounded to the value a reader reads back. Thrown with the `FORMAT` code on
- * the first member it cannot read, or when the heads do not split the width into an even head size.
+ * The configuration is foreign, so only what the projection reads is checked. For `llama`:
+ * `hidden_act`, when present, is `silu`; `rope_scaling`, `attention_bias`, and `mlp_bias` are
+ * absent, null, or false; `head_dim`, when present, equals the width over the heads; and each count
+ * is a positive integer, with defaults `LLAMA_THETA` and `LLAMA_CONTEXT`.
+ *
+ * For `qwen3_5` (unwrapping `text_config`) and standalone `qwen3_5_text`: `hidden_act` is absent or
+ * `silu`, `attention_bias` and `mlp_bias` are absent or false, `attn_output_gate` is absent or
+ * `true`, `head_dim` and Gated DeltaNet fields (`full_attention_interval`,
+ * `linear_conv_kernel_dim`, `linear_key_head_dim`, `linear_value_head_dim`,
+ * `linear_num_key_heads`, `linear_num_value_heads`) match `readArchitecture` and `readDeltaBlock`,
+ * `rope_parameters` provides `rope_theta` (default `QWEN35_THETA`), `partial_rotary_factor`
+ * (default `1`), and optional `mrope_section` (padded from 3 to 4 `int32` counts), and optional
+ * `layer_types` emits `qwen35.attention.recurrent_layers` matching the interval.
+ *
+ * Thrown with the `FORMAT` code on the first member it cannot read or when the head invariants fail.
  *
  * @param config - The `config.json` text
  * @returns The metadata, in GGUF order
@@ -3234,68 +3681,326 @@ export function matchesPrintable(byte: number): boolean {
  */
 export function configToMetadata(config: string): ReadonlyMap<string, GGUFValue> {
 	const json = readJSONRecord(config, 'config.json')
-	checkJSONMember(json, 'model_type', (value) => value === 'llama', 'config.json')
-	checkJSONMember(
-		json,
-		'hidden_act',
-		(value) => isUndefined(value) || value === 'silu',
-		'config.json',
-	)
-	checkJSONMember(json, 'rope_scaling', isAbsent, 'config.json')
-	checkJSONMember(
-		json,
-		'attention_bias',
-		(value) => isAbsent(value) || value === false,
-		'config.json',
-	)
-	checkJSONMember(json, 'mlp_bias', (value) => isAbsent(value) || value === false, 'config.json')
-	const dimension = readJSONMember(json, 'hidden_size', isPositiveInteger, 'config.json')
-	const layers = readJSONMember(json, 'num_hidden_layers', isPositiveInteger, 'config.json')
-	const queries = readJSONMember(json, 'num_attention_heads', isPositiveInteger, 'config.json')
-	const groups = Object.hasOwn(json, 'num_key_value_heads')
-		? readJSONMember(json, 'num_key_value_heads', isPositiveInteger, 'config.json')
-		: queries
-	const width = readJSONMember(json, 'intermediate_size', isPositiveInteger, 'config.json')
-	const vocabulary = readJSONMember(json, 'vocab_size', isPositiveInteger, 'config.json')
-	const theta = Object.hasOwn(json, 'rope_theta')
-		? readJSONMember(json, 'rope_theta', isPositiveNumber, 'config.json')
-		: LLAMA_THETA
-	const epsilon = readJSONMember(json, 'rms_norm_eps', isPositiveNumber, 'config.json')
-	const context = Object.hasOwn(json, 'max_position_embeddings')
-		? readJSONMember(json, 'max_position_embeddings', isPositiveInteger, 'config.json')
-		: LLAMA_CONTEXT
-	const head = dimension / queries
-	if (!Number.isInteger(head) || head % 2 !== 0 || queries % groups !== 0) {
-		throw new InferError(
-			`The config.json heads do not split the ${dimension}-wide stream: ${queries} query heads give a head size of ${head}, which is not an even integer, or ${groups} key-value heads do not divide them.`,
-			{ code: 'FORMAT', context: { subject: 'config.json', dimension, queries, groups } },
+	const modelType = json['model_type']
+	if (modelType === 'llama') {
+		checkJSONMember(
+			json,
+			'hidden_act',
+			(value) => isUndefined(value) || value === 'silu',
+			'config.json',
 		)
-	}
-	checkJSONMember(json, 'head_dim', (value) => isUndefined(value) || value === head, 'config.json')
-	const specials = (['bos_token_id', 'eos_token_id'] as const)
-		.filter((key) => Object.hasOwn(json, key))
-		.map((key): readonly [string, GGUFValue] => [
-			key === 'bos_token_id' ? GGUF_KEYS.begin : GGUF_KEYS.end,
-			{ encoding: 'uint32', value: readJSONMember(json, key, isNonNegativeInteger, 'config.json') },
+		checkJSONMember(json, 'rope_scaling', isAbsent, 'config.json')
+		checkJSONMember(
+			json,
+			'attention_bias',
+			(value) => isAbsent(value) || value === false,
+			'config.json',
+		)
+		checkJSONMember(json, 'mlp_bias', (value) => isAbsent(value) || value === false, 'config.json')
+		const dimension = readJSONMember(json, 'hidden_size', isPositiveInteger, 'config.json')
+		const layers = readJSONMember(json, 'num_hidden_layers', isPositiveInteger, 'config.json')
+		const queries = readJSONMember(json, 'num_attention_heads', isPositiveInteger, 'config.json')
+		const groups = Object.hasOwn(json, 'num_key_value_heads')
+			? readJSONMember(json, 'num_key_value_heads', isPositiveInteger, 'config.json')
+			: queries
+		const width = readJSONMember(json, 'intermediate_size', isPositiveInteger, 'config.json')
+		const vocabulary = readJSONMember(json, 'vocab_size', isPositiveInteger, 'config.json')
+		const theta = Object.hasOwn(json, 'rope_theta')
+			? readJSONMember(json, 'rope_theta', isPositiveNumber, 'config.json')
+			: LLAMA_THETA
+		const epsilon = readJSONMember(json, 'rms_norm_eps', isPositiveNumber, 'config.json')
+		const context = Object.hasOwn(json, 'max_position_embeddings')
+			? readJSONMember(json, 'max_position_embeddings', isPositiveInteger, 'config.json')
+			: LLAMA_CONTEXT
+		const head = dimension / queries
+		if (!Number.isInteger(head) || head % 2 !== 0 || queries % groups !== 0) {
+			throw new InferError(
+				`The config.json heads do not split the ${dimension}-wide stream: ${queries} query heads give a head size of ${head}, which is not an even integer, or ${groups} key-value heads do not divide them.`,
+				{ code: 'FORMAT', context: { subject: 'config.json', dimension, queries, groups } },
+			)
+		}
+		checkJSONMember(
+			json,
+			'head_dim',
+			(value) => isUndefined(value) || value === head,
+			'config.json',
+		)
+		const specials = (['bos_token_id', 'eos_token_id'] as const)
+			.filter((key) => Object.hasOwn(json, key))
+			.map((key): readonly [string, GGUFValue] => [
+				key === 'bos_token_id' ? GGUF_KEYS.begin : GGUF_KEYS.end,
+				{
+					encoding: 'uint32',
+					value: readJSONMember(json, key, isNonNegativeInteger, 'config.json'),
+				},
+			])
+		return new Map<string, GGUFValue>([
+			[GGUF_KEYS.architecture, { encoding: 'string', value: 'llama' }],
+			[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
+			[renderArchitectureKey('llama', 'context'), { encoding: 'uint32', value: context }],
+			[renderArchitectureKey('llama', 'dimension'), { encoding: 'uint32', value: dimension }],
+			[renderArchitectureKey('llama', 'layers'), { encoding: 'uint32', value: layers }],
+			[renderArchitectureKey('llama', 'width'), { encoding: 'uint32', value: width }],
+			[renderArchitectureKey('llama', 'queries'), { encoding: 'uint32', value: queries }],
+			[renderArchitectureKey('llama', 'groups'), { encoding: 'uint32', value: groups }],
+			[renderArchitectureKey('llama', 'theta'), { encoding: 'float32', value: Math.fround(theta) }],
+			[
+				renderArchitectureKey('llama', 'epsilon'),
+				{ encoding: 'float32', value: Math.fround(epsilon) },
+			],
+			[renderArchitectureKey('llama', 'rotary'), { encoding: 'uint32', value: head }],
+			[renderArchitectureKey('llama', 'vocabulary'), { encoding: 'uint32', value: vocabulary }],
+			...specials,
 		])
-	return new Map<string, GGUFValue>([
-		[GGUF_KEYS.architecture, { encoding: 'string', value: 'llama' }],
-		[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
-		[renderArchitectureKey('llama', 'context'), { encoding: 'uint32', value: context }],
-		[renderArchitectureKey('llama', 'dimension'), { encoding: 'uint32', value: dimension }],
-		[renderArchitectureKey('llama', 'layers'), { encoding: 'uint32', value: layers }],
-		[renderArchitectureKey('llama', 'width'), { encoding: 'uint32', value: width }],
-		[renderArchitectureKey('llama', 'queries'), { encoding: 'uint32', value: queries }],
-		[renderArchitectureKey('llama', 'groups'), { encoding: 'uint32', value: groups }],
-		[renderArchitectureKey('llama', 'theta'), { encoding: 'float32', value: Math.fround(theta) }],
-		[
-			renderArchitectureKey('llama', 'epsilon'),
-			{ encoding: 'float32', value: Math.fround(epsilon) },
-		],
-		[renderArchitectureKey('llama', 'rotary'), { encoding: 'uint32', value: head }],
-		[renderArchitectureKey('llama', 'vocabulary'), { encoding: 'uint32', value: vocabulary }],
-		...specials,
-	])
+	}
+	if (modelType === 'qwen3_5' || modelType === 'qwen3_5_text') {
+		const textConfig =
+			modelType === 'qwen3_5' ? readJSONMember(json, 'text_config', isRecord, 'config.json') : json
+		const subject = modelType === 'qwen3_5' ? 'config.json text_config' : 'config.json'
+		if (modelType === 'qwen3_5') {
+			checkJSONMember(
+				textConfig,
+				'model_type',
+				(value) => isUndefined(value) || value === 'qwen3_5_text',
+				subject,
+			)
+			const rootTie = Object.hasOwn(json, 'tie_word_embeddings')
+				? json['tie_word_embeddings']
+				: undefined
+			const nestedTie = Object.hasOwn(textConfig, 'tie_word_embeddings')
+				? textConfig['tie_word_embeddings']
+				: undefined
+			if (isBoolean(rootTie) && isBoolean(nestedTie) && rootTie !== nestedTie) {
+				throw new InferError(
+					'The config.json root and text_config disagree on tie_word_embeddings.',
+					{ code: 'FORMAT', context: { subject, key: 'tie_word_embeddings' } },
+				)
+			}
+		}
+		checkJSONMember(
+			textConfig,
+			'hidden_act',
+			(value) => isUndefined(value) || value === 'silu',
+			subject,
+		)
+		checkJSONMember(textConfig, 'rope_scaling', isAbsent, subject)
+		checkJSONMember(
+			textConfig,
+			'attention_bias',
+			(value) => isAbsent(value) || value === false,
+			subject,
+		)
+		checkJSONMember(textConfig, 'mlp_bias', (value) => isAbsent(value) || value === false, subject)
+		checkJSONMember(
+			textConfig,
+			'attn_output_gate',
+			(value) => isUndefined(value) || value === true,
+			subject,
+		)
+		checkJSONMember(
+			textConfig,
+			'mlp_only_layers',
+			(value) => isUndefined(value) || (isArray(value) && value.length === 0),
+			subject,
+		)
+		checkJSONMember(
+			textConfig,
+			'mamba_ssm_dtype',
+			(value) => isUndefined(value) || value === 'float32',
+			subject,
+		)
+		const dimension = readJSONMember(textConfig, 'hidden_size', isPositiveInteger, subject)
+		const layers = readJSONMember(textConfig, 'num_hidden_layers', isPositiveInteger, subject)
+		const queries = readJSONMember(textConfig, 'num_attention_heads', isPositiveInteger, subject)
+		const groups = Object.hasOwn(textConfig, 'num_key_value_heads')
+			? readJSONMember(textConfig, 'num_key_value_heads', isPositiveInteger, subject)
+			: queries
+		const head = readJSONMember(textConfig, 'head_dim', isPositiveInteger, subject)
+		const width = readJSONMember(textConfig, 'intermediate_size', isPositiveInteger, subject)
+		const vocabulary = readJSONMember(textConfig, 'vocab_size', isPositiveInteger, subject)
+		const epsilon = readJSONMember(textConfig, 'rms_norm_eps', isPositiveNumber, subject)
+		const context = Object.hasOwn(textConfig, 'max_position_embeddings')
+			? readJSONMember(textConfig, 'max_position_embeddings', isPositiveInteger, subject)
+			: QWEN35_CONTEXT
+		const interval = readJSONMember(
+			textConfig,
+			'full_attention_interval',
+			isPositiveInteger,
+			subject,
+		)
+		const taps = readJSONMember(textConfig, 'linear_conv_kernel_dim', isPositiveInteger, subject)
+		const state = readJSONMember(textConfig, 'linear_key_head_dim', isPositiveInteger, subject)
+		const valueHead = readJSONMember(
+			textConfig,
+			'linear_value_head_dim',
+			isPositiveInteger,
+			subject,
+		)
+		const keys = readJSONMember(textConfig, 'linear_num_key_heads', isPositiveInteger, subject)
+		const values = readJSONMember(textConfig, 'linear_num_value_heads', isPositiveInteger, subject)
+		if (
+			queries % groups !== 0 ||
+			valueHead !== state ||
+			values % keys !== 0 ||
+			values * state > width
+		) {
+			throw new InferError(
+				'The Qwen3.5 config.json heads fail invariants: key-value heads divide query heads, value heads equal key head width, key heads divide value heads, and inner width fits feed-forward width.',
+				{
+					code: 'FORMAT',
+					context: { subject, queries, groups, state, valueHead, keys, values, width },
+				},
+			)
+		}
+		const hasRopeParams =
+			Object.hasOwn(textConfig, 'rope_parameters') && !isAbsent(textConfig['rope_parameters'])
+		const ropeParams = hasRopeParams
+			? readJSONMember(textConfig, 'rope_parameters', isRecord, subject)
+			: textConfig
+		const ropeSubject = hasRopeParams ? `${subject} rope_parameters` : subject
+		if (hasRopeParams) {
+			checkJSONMember(
+				ropeParams,
+				'rope_type',
+				(value) => isUndefined(value) || value === 'default',
+				ropeSubject,
+			)
+		}
+		const theta = Object.hasOwn(ropeParams, 'rope_theta')
+			? readJSONMember(ropeParams, 'rope_theta', isPositiveNumber, ropeSubject)
+			: QWEN35_THETA
+		const factor =
+			Object.hasOwn(ropeParams, 'partial_rotary_factor') &&
+			!isAbsent(ropeParams['partial_rotary_factor'])
+				? readJSONMember(
+						ropeParams,
+						'partial_rotary_factor',
+						(value): value is number => isPositiveNumber(value) && value <= 1,
+						ropeSubject,
+					)
+				: 1
+		const rotary = head * factor
+		if (!Number.isSafeInteger(rotary) || rotary <= 0 || rotary % 2 !== 0 || rotary > head) {
+			throw new InferError(
+				`The Qwen3.5 rotary width ${rotary} from head_dim ${head} and partial_rotary_factor ${factor} is not a positive even integer within head_dim.`,
+				{ code: 'FORMAT', context: { subject: ropeSubject, head, factor, rotary } },
+			)
+		}
+		const rawSections =
+			Object.hasOwn(ropeParams, 'mrope_section') && !isAbsent(ropeParams['mrope_section'])
+				? readJSONMember(
+						ropeParams,
+						'mrope_section',
+						(value): value is readonly number[] =>
+							isIntegerList(value) &&
+							(value.length === 3 || value.length === 4) &&
+							value.every((count) => count >= 0),
+						ropeSubject,
+					)
+				: undefined
+		const paddedSections =
+			rawSections === undefined
+				? undefined
+				: rawSections.length === 3
+					? [...rawSections, 0]
+					: [...rawSections]
+		if (paddedSections !== undefined) {
+			const sectionSum = paddedSections.reduce((total, count) => total + count, 0)
+			if (!paddedSections.slice(0, 3).some((count) => count > 0) || sectionSum > rotary / 2) {
+				throw new InferError(
+					`The mrope_section counts summing to ${sectionSum} exceed ${rotary / 2} rotary pairs or leave all first three axes zero.`,
+					{ code: 'FORMAT', context: { subject: ropeSubject, sections: paddedSections, rotary } },
+				)
+			}
+		}
+		const layerTypes =
+			Object.hasOwn(textConfig, 'layer_types') && !isAbsent(textConfig['layer_types'])
+				? readJSONMember(
+						textConfig,
+						'layer_types',
+						(value): value is readonly string[] =>
+							isArray(value) &&
+							value.every((entry) => entry === 'linear_attention' || entry === 'full_attention'),
+						subject,
+					)
+				: undefined
+		const recurrent = layerTypes?.map((entry) => entry === 'linear_attention')
+		if (
+			recurrent !== undefined &&
+			(recurrent.length !== layers ||
+				recurrent.some((flag, layer) => flag !== ((layer + 1) % interval !== 0)))
+		) {
+			throw new InferError(
+				`The layer_types array disagrees with full_attention_interval ${interval} over ${layers} layers.`,
+				{ code: 'FORMAT', context: { subject, key: 'layer_types', layers, interval } },
+			)
+		}
+		const specials = (['bos_token_id', 'eos_token_id'] as const).flatMap(
+			(key): ReadonlyArray<readonly [string, GGUFValue]> => {
+				const container = Object.hasOwn(textConfig, key) ? textConfig : json
+				const holder = container === textConfig ? subject : 'config.json'
+				if (!Object.hasOwn(container, key) || isAbsent(container[key])) return []
+				return [
+					[
+						key === 'bos_token_id' ? GGUF_KEYS.begin : GGUF_KEYS.end,
+						{
+							encoding: 'uint32',
+							value: readJSONMember(container, key, isNonNegativeInteger, holder),
+						},
+					],
+				]
+			},
+		)
+		return new Map<string, GGUFValue>([
+			[GGUF_KEYS.architecture, { encoding: 'string', value: 'qwen35' }],
+			[GGUF_KEYS.alignment, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
+			[renderArchitectureKey('qwen35', 'context'), { encoding: 'uint32', value: context }],
+			[renderArchitectureKey('qwen35', 'dimension'), { encoding: 'uint32', value: dimension }],
+			[renderArchitectureKey('qwen35', 'layers'), { encoding: 'uint32', value: layers }],
+			[renderArchitectureKey('qwen35', 'width'), { encoding: 'uint32', value: width }],
+			[renderArchitectureKey('qwen35', 'queries'), { encoding: 'uint32', value: queries }],
+			[renderArchitectureKey('qwen35', 'groups'), { encoding: 'uint32', value: groups }],
+			[
+				renderArchitectureKey('qwen35', 'theta'),
+				{ encoding: 'float32', value: Math.fround(theta) },
+			],
+			[
+				renderArchitectureKey('qwen35', 'epsilon'),
+				{ encoding: 'float32', value: Math.fround(epsilon) },
+			],
+			[renderArchitectureKey('qwen35', 'head'), { encoding: 'uint32', value: head }],
+			[renderArchitectureKey('qwen35', 'value'), { encoding: 'uint32', value: head }],
+			[renderArchitectureKey('qwen35', 'rotary'), { encoding: 'uint32', value: rotary }],
+			...(paddedSections === undefined
+				? []
+				: [
+						[
+							`qwen35.${ROTARY_SECTIONS}`,
+							{ encoding: 'array', element: 'int32', value: paddedSections } as const,
+						] as const,
+					]),
+			[renderArchitectureKey('qwen35', 'interval'), { encoding: 'uint32', value: interval }],
+			...(recurrent === undefined
+				? []
+				: [
+						[
+							renderArchitectureKey('qwen35', 'recurrent'),
+							{ encoding: 'array', element: 'bool', value: recurrent } as const,
+						] as const,
+					]),
+			[renderArchitectureKey('qwen35', 'taps'), { encoding: 'uint32', value: taps }],
+			[renderArchitectureKey('qwen35', 'state'), { encoding: 'uint32', value: state }],
+			[renderArchitectureKey('qwen35', 'keys'), { encoding: 'uint32', value: keys }],
+			[renderArchitectureKey('qwen35', 'values'), { encoding: 'uint32', value: values }],
+			[renderArchitectureKey('qwen35', 'inner'), { encoding: 'uint32', value: values * valueHead }],
+			[renderArchitectureKey('qwen35', 'vocabulary'), { encoding: 'uint32', value: vocabulary }],
+			...specials,
+		])
+	}
+	throw new InferError(
+		`The config.json member "model_type" holds ${quoteFaultText(String(JSON.stringify(modelType)))}, which the importer does not read.`,
+		{ code: 'FORMAT', context: { subject: 'config.json', key: 'model_type' } },
+	)
 }
 
 /**
@@ -3303,9 +4008,11 @@ export function configToMetadata(config: string): ReadonlyMap<string, GGUFValue>
  * llama.cpp gives it.
  *
  * @remarks
- * Reads `smollm` for a sequence of `Digits` with `individual_digits` and then `ByteLevel`, and
- * `gpt-2` for `ByteLevel` alone, where `ByteLevel` adds no prefix space and applies its pattern.
- * Thrown with the `FORMAT` code for any other pre-tokenizer.
+ * Reads `smollm` for a sequence of `Digits` with `individual_digits` and then `ByteLevel`, `gpt-2`
+ * for `ByteLevel` alone (where `ByteLevel` adds no prefix space and applies its pattern), and
+ * `qwen35` for a `Sequence` of `Split` (`QWEN35_SPLIT_PATTERN`, `Isolated`, `invert` false or absent)
+ * and `ByteLevel` (`add_prefix_space: false`, `use_regex: false`). Thrown with the `FORMAT` code
+ * for any other pre-tokenizer.
  *
  * @param json - The parsed `tokenizer.json`
  * @returns The `tokenizer.ggml.pre` value
@@ -3338,8 +4045,21 @@ export function readTokenizerPre(json: Readonly<Record<string, unknown>>): strin
 	) {
 		return digits ? 'smollm' : 'gpt-2'
 	}
+	const qwenSplit =
+		steps.length === 2 &&
+		isRecord(first) &&
+		first['type'] === 'Split' &&
+		isRecord(first['pattern']) &&
+		first['pattern']['Regex'] === QWEN35_SPLIT_PATTERN &&
+		first['behavior'] === 'Isolated' &&
+		(first['invert'] ?? false) === false &&
+		isRecord(level) &&
+		level['type'] === 'ByteLevel' &&
+		level['add_prefix_space'] === false &&
+		(level['use_regex'] ?? false) === false
+	if (qwenSplit) return 'qwen35'
 	throw new InferError(
-		'The tokenizer.json pre-tokenizer is neither ByteLevel nor Digits then ByteLevel, with no prefix space; the importer reads those two.',
+		'The tokenizer.json pre-tokenizer is not ByteLevel, Digits then ByteLevel, or the Qwen3.5 Split then ByteLevel; the importer reads those three.',
 		{ code: 'FORMAT', context: { subject: 'tokenizer.json', key: 'pre_tokenizer' } },
 	)
 }
@@ -3378,21 +4098,23 @@ export function readMerges(value: unknown): readonly string[] {
 }
 
 /**
- * Projects a byte-level BPE `tokenizer.json`, and the `tokenizer_config.json` beside it when given,
- * into the `tokenizer.*` metadata of a GGUF base file.
+ * Projects a byte-level BPE `tokenizer.json`, the `tokenizer_config.json` beside it when given, and
+ * a standalone `chat_template.jinja` when given into the `tokenizer.*` metadata of a GGUF base file.
  *
  * @remarks
- * The definition is foreign, so only what the projection reads is checked: no normalizer; a
- * pre-tokenizer `readTokenizerPre` reads; no post-processor, or a `ByteLevel` one; a `ByteLevel`
- * decoder; and a `BPE` model with no dropout, unknown token, affixes, or byte fallback. Every token
- * id from 0 up is present once across the vocabulary and the added tokens, and an added token neither
- * strips nor matches single words. A special added token stores as `control` and any other added
- * token as `defined`.
+ * The definition is foreign, so only what the projection reads is checked: no normalizer (or
+ * `{ type: 'NFC' }` under the `qwen35` pre-tokenizer); a pre-tokenizer `readTokenizerPre` reads;
+ * no post-processor, or a `ByteLevel` one; a `ByteLevel` decoder; and a `BPE` model with no
+ * dropout, unknown token, affixes, or byte fallback. Every token id from 0 up is present once across
+ * the vocabulary, `added_tokens`, and any additional entries in `tokenizer_config.json`'s
+ * `added_tokens_decoder`, and an added token neither strips nor matches single words. A special
+ * added token stores as `control` and any other added token as `defined`.
  *
  * The configuration is read as llama.cpp's converter reads it. Each of `bos_token`, `eos_token`,
  * `eot_token`, and `eom_token`, a string or an object whose `content` is a string, names the first
  * added token with that text, and its id stores under `begin`, `end`, `turn`, or `message` of
- * `GGUF_KEYS`; a text no added token carries stores nothing. `chat_template`, a string, stores under
+ * `GGUF_KEYS`; a text no added token carries stores nothing. `chat_template`, a string (or the
+ * standalone `template` argument when `chat_template` is absent or null), stores under
  * `tokenizer.chat_template`. `tokenizer.ggml.add_bos_token` stores the `add_bos_token` member when
  * the post-processor is null, and `false` when that member is absent, when no configuration is
  * given, or when a `ByteLevel` post-processor adds no token. Each of those members may be absent or
@@ -3400,6 +4122,8 @@ export function readMerges(value: unknown): readonly string[] {
  *
  * @param tokenizer - The `tokenizer.json` text
  * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
+ * @param template - The standalone `chat_template.jinja` text, used when `settings` holds no
+ * `chat_template`
  * @returns The metadata, in GGUF order
  *
  * @example
@@ -3410,9 +4134,21 @@ export function readMerges(value: unknown): readonly string[] {
 export function tokenizerToMetadata(
 	tokenizer: string,
 	settings?: string,
+	template?: string,
 ): ReadonlyMap<string, GGUFValue> {
 	const json = readJSONRecord(tokenizer, 'tokenizer.json')
-	checkJSONMember(json, 'normalizer', isNull, 'tokenizer.json')
+	const pre = readTokenizerPre(json)
+	checkJSONMember(
+		json,
+		'normalizer',
+		(value) =>
+			isNull(value) ||
+			(pre === 'qwen35' &&
+				isRecord(value) &&
+				value['type'] === 'NFC' &&
+				Object.keys(value).length === 1),
+		'tokenizer.json',
+	)
 	checkJSONMember(
 		json,
 		'post_processor',
@@ -3425,7 +4161,6 @@ export function tokenizerToMetadata(
 		(value) => isRecord(value) && value['type'] === 'ByteLevel',
 		'tokenizer.json',
 	)
-	const pre = readTokenizerPre(json)
 	const model = readJSONMember(json, 'model', isRecord, 'tokenizer.json')
 	const subject = 'tokenizer.json model'
 	checkJSONMember(model, 'type', (value) => value === 'BPE', subject)
@@ -3451,15 +4186,36 @@ export function tokenizerToMetadata(
 		}
 		return [id, token, TOKEN_TYPES.normal]
 	})
-	const extra = added.map((entry, index): readonly [number, string, number] => {
-		const path = `tokenizer.json added_tokens[${index}]`
+	const config = settings === undefined ? {} : readJSONRecord(settings, 'tokenizer_config.json')
+	const decodedEntries =
+		!Object.hasOwn(config, 'added_tokens_decoder') || isAbsent(config['added_tokens_decoder'])
+			? []
+			: Object.entries(
+					readJSONMember(config, 'added_tokens_decoder', isRecord, 'tokenizer_config.json'),
+				).map(([key, entry]): readonly [unknown, number, string] => {
+					const path = `tokenizer_config.json added_tokens_decoder[${key}]`
+					if (!/^(?:0|[1-9][0-9]*)$/u.test(key) || !Number.isSafeInteger(Number(key))) {
+						throw new InferError(`The ${path} key is not a non-negative integer token id.`, {
+							code: 'FORMAT',
+							context: { subject: 'tokenizer_config.json', key: 'added_tokens_decoder' },
+						})
+					}
+					return [entry, Number(key), path]
+				})
+	const combinedAdded = [
+		...added.map(
+			(entry, index): readonly [unknown, number | undefined, string] =>
+				[entry, undefined, `tokenizer.json added_tokens[${index}]`] as const,
+		),
+		...decodedEntries,
+	].map(([entry, forcedId, path]): readonly [number, string, number] => {
 		if (!isRecord(entry)) {
 			throw new InferError(`The ${path} entry is not an object.`, {
 				code: 'FORMAT',
 				context: { subject: path },
 			})
 		}
-		const id = readJSONMember(entry, 'id', isNonNegativeInteger, path)
+		const id = forcedId ?? readJSONMember(entry, 'id', isNonNegativeInteger, path)
 		const content = readJSONMember(entry, 'content', isString, path)
 		const special = readJSONMember(entry, 'special', isBoolean, path)
 		checkJSONMember(entry, 'lstrip', (value) => isAbsent(value) || value === false, path)
@@ -3467,11 +4223,27 @@ export function tokenizerToMetadata(
 		checkJSONMember(entry, 'single_word', (value) => isAbsent(value) || value === false, path)
 		return [id, content, special ? TOKEN_TYPES.control : TOKEN_TYPES.defined]
 	})
+	const extra = combinedAdded.slice(0, added.length)
+	const decodedExtra = combinedAdded.slice(added.length)
+	const primaryIds = new Map([...listed, ...extra].map((entry) => [entry[0], entry[1]] as const))
+	for (const [id, content] of decodedExtra) {
+		const prior = primaryIds.get(id)
+		if (prior !== undefined && prior !== content) {
+			throw new InferError(
+				`The tokenizer_config.json added_tokens_decoder gives id ${id} to ${quoteFaultText(content)} instead of ${quoteFaultText(prior)}.`,
+				{
+					code: 'FORMAT',
+					context: { subject: 'tokenizer_config.json', key: 'added_tokens_decoder', id },
+				},
+			)
+		}
+	}
+	const combinedExtra = [...extra, ...decodedExtra.filter(([id]) => !primaryIds.has(id))]
 	const byId = new Map<number, readonly [number, string, number]>([
 		...listed.map((entry) => [entry[0], entry] as const),
-		...extra.map((entry) => [entry[0], entry] as const),
+		...combinedExtra.map((entry) => [entry[0], entry] as const),
 	])
-	const clash = [...listed, ...extra].find(([id, token]) => byId.get(id)?.[1] !== token)
+	const clash = [...listed, ...combinedExtra].find(([id, token]) => byId.get(id)?.[1] !== token)
 	if (clash !== undefined) {
 		throw new InferError(`The tokenizer.json gives id ${clash[0]} to two different tokens.`, {
 			code: 'FORMAT',
@@ -3492,7 +4264,6 @@ export function tokenizerToMetadata(
 		throw new InferError('The tokenizer.json gives one token two ids.', { code: 'FORMAT' })
 	}
 	const merges = readMerges(model['merges'])
-	const config = settings === undefined ? {} : readJSONRecord(settings, 'tokenizer_config.json')
 	const specials = (
 		[
 			['bos_token', GGUF_KEYS.begin],
@@ -3509,15 +4280,16 @@ export function tokenizerToMetadata(
 			'tokenizer_config.json',
 		)
 		const content = isRecord(entry) ? entry['content'] : entry
-		const id = extra.find(([, text]) => text === content)?.[0]
+		const id = combinedExtra.find(([, text]) => text === content)?.[0]
 		return id === undefined ? [] : [[target, { encoding: 'uint32', value: id }]]
 	})
-	const template = readJSONMember(
+	const configTemplate = readJSONMember(
 		config,
 		'chat_template',
 		(value): value is string | null | undefined => isAbsent(value) || isString(value),
 		'tokenizer_config.json',
 	)
+	const resolvedTemplate = isString(configTemplate) ? configTemplate : template
 	const prepend = readJSONMember(
 		config,
 		'add_bos_token',
@@ -3535,8 +4307,8 @@ export function tokenizerToMetadata(
 			GGUF_KEYS.prepend,
 			{ encoding: 'bool', value: prepend === true && isNull(json['post_processor']) },
 		],
-		...(isString(template)
-			? [[GGUF_KEYS.template, { encoding: 'string', value: template }] as const]
+		...(isString(resolvedTemplate)
+			? [[GGUF_KEYS.template, { encoding: 'string', value: resolvedTemplate }] as const]
 			: []),
 	])
 }
@@ -3584,8 +4356,93 @@ export function readSafetensors(
 	if (text === undefined) {
 		throw new InferError('The safetensors header is not well-formed UTF-8.', { code: 'FORMAT' })
 	}
-	const json = readJSONRecord(text, 'safetensors header')
 	const available = bytes.length - start
+	const json = readJSONRecord(text, 'safetensors header')
+	const tensors = Object.entries(json)
+		.filter(([name]) => name !== '__metadata__')
+		.map(([name, entry]) => readSafetensorsEntry(name, entry, available))
+	const overlap = findTensorOverlap(tensors)
+	if (overlap !== undefined) {
+		throw new InferError(
+			`The safetensors entry ${quoteFaultText(overlap.name)} overlaps the entry before it.`,
+			{ code: 'FORMAT', context: { name: overlap.name } },
+		)
+	}
+	return [tensors, start]
+}
+
+/**
+ * Reads only the header of one safetensors `ByteSourceInterface` into tensor records, without
+ * reading the tensor payload bytes.
+ *
+ * @remarks
+ * Validates the 8-byte little-endian header length, `SAFETENSORS_HEADER_LIMIT`, well-formed UTF-8
+ * JSON, every tensor descriptor (`SAFETENSORS_FORMATS` and extents), and non-overlapping payload
+ * ranges against `source.size`.
+ *
+ * @param source - The safetensors byte source
+ * @param signal - Cancels the read; rejects with the `ABORT` code
+ * @returns The tensor records, in header order, and the byte the data section starts at
+ *
+ * @example
+ * ```ts
+ * const [tensors, start] = await readSafetensorsSource(source)
+ * ```
+ */
+export async function readSafetensorsSource(
+	source: ByteSourceInterface,
+	signal?: AbortSignal,
+): Promise<readonly [tensors: readonly SafetensorsTensor[], offset: number]> {
+	if (!isByteSource(source)) {
+		throw new InferError('The safetensors source must implement ByteSourceInterface.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (signal !== undefined && !isTimeoutSignal(signal)) {
+		throw new InferError('The safetensors read signal must be an AbortSignal.', {
+			code: 'ARGUMENT',
+		})
+	}
+	checkSignal(signal, 'The safetensors header read')
+	if (source.size < 8) {
+		throw new InferError(
+			`The safetensors file holds ${source.size} bytes, fewer than its 8-byte header length.`,
+			{ code: 'FORMAT', context: { size: source.size } },
+		)
+	}
+	const prefix = await source.read(0, 8, signal)
+	if (prefix.byteLength !== 8) {
+		throw new InferError(
+			`The safetensors source returned ${prefix.byteLength} bytes for the 8-byte header length, fewer than the 8 bytes expected.`,
+			{ code: 'FORMAT', context: { received: prefix.byteLength, expected: 8 } },
+		)
+	}
+	const length = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength).getBigUint64(
+		0,
+		true,
+	)
+	if (length > BigInt(Math.min(SAFETENSORS_HEADER_LIMIT, source.size - 8))) {
+		throw new InferError(
+			`The safetensors header declares ${length} bytes, past the file or the ${SAFETENSORS_HEADER_LIMIT}-byte limit.`,
+			{ code: 'FORMAT', context: { length: String(length) } },
+		)
+	}
+	const headerLength = Number(length)
+	const start = 8 + headerLength
+	const headerBytes =
+		headerLength === 0 ? new Uint8Array(0) : await source.read(8, headerLength, signal)
+	if (headerBytes.byteLength !== headerLength) {
+		throw new InferError(
+			`The safetensors source returned ${headerBytes.byteLength} bytes for the header payload, fewer than the ${headerLength} bytes expected.`,
+			{ code: 'FORMAT', context: { received: headerBytes.byteLength, expected: headerLength } },
+		)
+	}
+	const text = decodeUTF8(headerBytes)
+	if (text === undefined) {
+		throw new InferError('The safetensors header is not well-formed UTF-8.', { code: 'FORMAT' })
+	}
+	const available = source.size - start
+	const json = readJSONRecord(text, 'safetensors header')
 	const tensors = Object.entries(json)
 		.filter(([name]) => name !== '__metadata__')
 		.map(([name, entry]) => readSafetensorsEntry(name, entry, available))
@@ -3992,6 +4849,162 @@ export function listLlamaTensors(
 }
 
 /**
+ * Lists the tensors of a Hugging Face Qwen3.5 checkpoint in GGUF order, each with its Hugging Face
+ * name, its GGUF name, and its GGUF extents.
+ *
+ * @remarks
+ * Uses `QWEN35_TENSORS` (`${prefix}embed_tokens.weight`, `${prefix}norm.weight`, and unprefixed
+ * `lm_head.weight` when not tied) and `QWEN35_BLOCK_TENSORS` according to each layer's
+ * `computeMixers` mixer. Thrown with the `ARGUMENT` code when `architecture.family` is not `'qwen35'`
+ * or lacks `delta`.
+ *
+ * @param architecture - The decoder's shape
+ * @param tied - If `true`, `lm_head.weight` reuses the embedding and is omitted; if `false`, it is
+ * listed last
+ * @param prefix - The Hugging Face weight prefix before `embed_tokens.weight` and `layers.`
+ * (`'model.language_model.'` for multimodal `qwen3_5`, `'model.'` for `qwen3_5_text`). Default:
+ * `'model.language_model.'`
+ * @returns The tensors, in GGUF order
+ *
+ * @example
+ * ```ts
+ * listQwen35Tensors(architecture, true).length // computeTensorCount(architecture, true)
+ * ```
+ */
+export function listQwen35Tensors(
+	architecture: Architecture,
+	tied: boolean,
+	prefix = 'model.language_model.',
+): ReadonlyArray<readonly [source: string, target: string, dimensions: readonly number[]]> {
+	if (architecture.family !== 'qwen35' || architecture.delta === undefined) {
+		throw new InferError(
+			`listQwen35Tensors requires a qwen35 architecture; it received ${quoteFaultText(architecture.family)}.`,
+			{ code: 'ARGUMENT', context: { family: architecture.family } },
+		)
+	}
+	const mixers = computeMixers(architecture)
+	const blocks = mixers.flatMap((mixer, layer) =>
+		Object.entries(QWEN35_BLOCK_TENSORS[mixer]).map(
+			([source, target]) =>
+				[
+					`${prefix}layers.${layer}.${source}`,
+					`blk.${layer}.${target}`,
+					computeTensorDimensions(target, architecture),
+				] as const,
+		),
+	)
+	const outer = Object.entries(QWEN35_TENSORS).map(
+		([source, target]) =>
+			[
+				source === 'lm_head.weight' ? source : `${prefix}${source}`,
+				target,
+				computeTensorDimensions(target, architecture),
+			] as const,
+	)
+	const [embedding, norm, output] = outer
+	return [
+		...(embedding === undefined ? [] : [embedding]),
+		...blocks,
+		...(norm === undefined ? [] : [norm]),
+		...(tied || output === undefined ? [] : [output]),
+	]
+}
+
+/**
+ * Reorders a Gated DeltaNet value-head tensor along its leading value-head dimension from
+ * Hugging Face grouped order (`[keys, ratio, ...]`) to GGUF modulo-tiled order (`[ratio, keys, ...]`).
+ *
+ * @remarks
+ * Value head `j` in GGUF reads key head `j % keys`, whereas Hugging Face groups each key head's
+ * `ratio = values / keys` value heads adjacently. Thrown with the `ARGUMENT` code when counts are
+ * not positive integers, `keys` does not divide `values`, or `bytes.length !== values * row`.
+ *
+ * @param bytes - The value-head rows, contiguous in `[values, row]` order
+ * @param keys - Number of key heads (`ssm.group_count`)
+ * @param values - Number of value heads (`ssm.time_step_rank`)
+ * @param row - Byte length of one value head's slice
+ * @returns A fresh byte array in GGUF tiled order
+ *
+ * @example
+ * ```ts
+ * Array.from(reorderDeltaValueRows(Uint8Array.of(0, 1, 2, 3), 2, 4, 1)) // [0, 2, 1, 3]
+ * ```
+ */
+export function reorderDeltaValueRows(
+	bytes: Uint8Array,
+	keys: number,
+	values: number,
+	row: number,
+): Uint8Array<ArrayBuffer> {
+	return reorderDeltaValueColumns(bytes, keys, values, 1, row)
+}
+
+/**
+ * Reorders `values` value-head column blocks inside each of `rows` rows of a matrix such as
+ * `ssm_out.weight` from Hugging Face grouped order (`[keys, ratio, block]`) to GGUF modulo-tiled
+ * order (`[ratio, keys, block]`).
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when counts are not positive integers, `keys` does not divide
+ * `values`, or `bytes.length !== rows * values * block`.
+ *
+ * @param bytes - The row-major matrix bytes (`rows` rows of `values * block` bytes)
+ * @param keys - Number of key heads (`ssm.group_count`)
+ * @param values - Number of value heads (`ssm.time_step_rank`)
+ * @param rows - Number of outer matrix rows
+ * @param block - Byte length of one value head's columns within each row (`delta.head * elemBytes`)
+ * @returns A fresh byte array in GGUF tiled order
+ *
+ * @example
+ * ```ts
+ * Array.from(reorderDeltaValueColumns(Uint8Array.of(0, 1, 2, 3, 4, 5, 6, 7), 2, 4, 2, 1)) // [0, 2, 1, 3, 4, 6, 5, 7]
+ * ```
+ */
+export function reorderDeltaValueColumns(
+	bytes: Uint8Array,
+	keys: number,
+	values: number,
+	rows: number,
+	block: number,
+): Uint8Array<ArrayBuffer> {
+	if (
+		!isPositiveInteger(rows) ||
+		!isPositiveInteger(keys) ||
+		!isPositiveInteger(values) ||
+		!isPositiveInteger(block) ||
+		values % keys !== 0
+	) {
+		throw new InferError(
+			`Value-head reorder requires positive integers rows (${String(rows)}), keys (${String(keys)}), values (${String(values)}), and block (${String(block)}) with keys dividing values.`,
+			{ code: 'ARGUMENT', context: { rows, keys, values, block } },
+		)
+	}
+	const stride = values * block
+	if (bytes.length !== rows * stride) {
+		throw new InferError(
+			`Value-head reorder expected ${rows * stride} bytes (${rows} x ${values} x ${block}); received ${bytes.length}.`,
+			{ code: 'ARGUMENT', context: { expected: rows * stride, actual: bytes.length } },
+		)
+	}
+	if (values === keys) return Uint8Array.from(bytes)
+	const ratio = values / keys
+	const out = new Uint8Array(bytes.length)
+	for (let slice = 0; slice < rows; slice += 1) {
+		const base = slice * stride
+		for (let targetHead = 0; targetHead < values; targetHead += 1) {
+			const group = Math.floor(targetHead / keys)
+			const keyHead = targetHead % keys
+			const sourceHead = keyHead * ratio + group
+			out.set(
+				bytes.subarray(base + sourceHead * block, base + (sourceHead + 1) * block),
+				base + targetHead * block,
+			)
+		}
+	}
+	return out
+}
+
+/**
  * Computes the number of tensors a decoder's base file holds at least, without listing them.
  *
  * @remarks
@@ -4067,75 +5080,140 @@ export function interleaveRotary(
 }
 
 /**
- * Imports the tensors of a Hugging Face Llama checkpoint into the bytes of a GGUF base file.
+ * Projects, pads, and validates the GGUF metadata and import routing settings for a Hugging Face
+ * Llama or Qwen3.5 checkpoint.
  *
- * @remarks
- * Takes the tensors `readCheckpoint` or `readShards` read, the tokenizer from `tokenizer.json` text
- * and, when given, `tokenizer_config.json` text, and the shape from `config.json` text, and writes
- * one GGUF file with the llama.cpp conventions: the metadata `configToMetadata` and
- * `tokenizerToMetadata` project, a special token id from `tokenizer_config.json` taking the place of
- * the one `config.json` gives; the tensors renamed as `LLAMA_TENSORS` and `LLAMA_BLOCK_TENSORS` map
- * them, each one-dimensional tensor widened to F32, as llama.cpp's converter writes the norm gains,
- * and every other tensor kept in its stored format; the query and key projections reordered by
- * `interleaveRotary`; and no output projection when `config.json` ties it to the embedding. Widening
- * F16 or BF16 to F32 keeps every value. It drops the tensors `LLAMA_BOOKKEEPING` matches.
- *
- * `tie_word_embeddings` absent reads `false`, the `LlamaConfig` default. A tied configuration whose
- * checkpoint also holds `lm_head.weight`, as some savers write it out in full, imports when that
- * tensor matches `model.embed_tokens.weight` by `matchesTensor` and drops it; one that differs
- * refuses. An untied configuration needs `lm_head.weight`.
- *
- * The runtime keeps every weight of an imported base resident as F32, since a checkpoint holds F32,
- * F16, and BF16 tensors only, in one 32-bit WebAssembly memory of at most `KERNEL_PAGES` pages of
- * `MEMORY_PAGE` bytes, 4 GiB, after the regions `computeMemoryLength` counts. So the import refuses a
- * model whose 1-token regions and 4 bytes per `computeWeightLength` weight need more: about 1.07
- * billion loaded weights, the untied output excluded.
- *
- * The first two checks read the configuration's `num_hidden_layers` without building anything per
- * layer. A checkpoint holding fewer tensors than `computeTensorCount` gives for that count
- * refuses first, naming the first tensor it lacks and the declared count, so a hostile layer count
- * costs no more than the checkpoint's own size. The memory check follows.
- *
- * Thrown with the `FORMAT` code when an input cannot be read, the checkpoint holds too few tensors
- * for the declared layers, the model exceeds that memory, the token count differs from
- * `vocab_size`, a special token id names no token, `add_bos_token` holds with no beginning-of-sequence
- * id, two tensors share a name, a tied output differs from the embedding, the checkpoint lacks a
- * tensor or holds one the importer does not map, or a tensor's shape differs from the one the
- * configuration implies; each refusal names the tensor or the key.
- *
- * @param tensors - The checkpoint's tensors
  * @param tokenizer - The `tokenizer.json` text
  * @param config - The `config.json` text
- * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
- * @returns The GGUF file's bytes
+ * @param settings - Optional `tokenizer_config.json` text
+ * @param template - Optional standalone `chat_template.jinja` text
+ * @returns The validated metadata, architecture, tied-embedding flag, weight prefix, and embedding
+ * source tensor name
  *
  * @example
  * ```ts
- * const base = importTensors(readCheckpoint(weights), tokenizerText, configText, settingsText)
- * readArchitecture(readGGUFHeader(base).metadata).layers // 30
+ * buildBaseMetadata(tokenizerText, configText).architecture.family // 'llama'
  * ```
  */
-export function importTensors(
-	tensors: readonly CheckpointTensor[],
+export function buildBaseMetadata(
 	tokenizer: string,
 	config: string,
 	settings?: string,
-): Uint8Array<ArrayBuffer> {
+	template?: string,
+): {
+	readonly metadata: ReadonlyMap<string, GGUFValue>
+	readonly architecture: Architecture
+	readonly tied: boolean
+	readonly prefix: string
+	readonly embeddingName: string
+} {
+	const configRecord = readJSONRecord(config, 'config.json')
 	const metadata = new Map([
 		...configToMetadata(config),
-		...tokenizerToMetadata(tokenizer, settings),
+		...tokenizerToMetadata(tokenizer, settings, template),
 	])
 	const architecture = readArchitecture(metadata)
-	const kept = dropTensors(tensors, LLAMA_BOOKKEEPING)
+	if (architecture.family === 'qwen35') {
+		const rawTokens = readMetadataStrings(metadata, GGUF_KEYS.tokens) ?? []
+		const rawTypes = readMetadataIntegers(metadata, GGUF_KEYS.types) ?? []
+		if (rawTokens.length < architecture.vocabulary) {
+			const existing = new Set(rawTokens)
+			const padCount = architecture.vocabulary - rawTokens.length
+			const paddedTokens = Array.from({ length: padCount }, (_, index) => {
+				const token = `[PAD${rawTokens.length + index}]`
+				if (existing.has(token)) {
+					throw new InferError(
+						`Cannot pad Qwen3.5 vocabulary: token ${quoteFaultText(token)} already exists.`,
+						{ code: 'FORMAT', context: { key: GGUF_KEYS.tokens, token } },
+					)
+				}
+				return token
+			})
+			const paddedTypes = Array.from({ length: padCount }, () => TOKEN_TYPES.unused)
+			metadata.set(GGUF_KEYS.tokens, {
+				encoding: 'array',
+				element: 'string',
+				value: [...rawTokens, ...paddedTokens],
+			})
+			metadata.set(GGUF_KEYS.types, {
+				encoding: 'array',
+				element: 'int32',
+				value: [...rawTypes, ...paddedTypes],
+			})
+		}
+	}
+	const prefix =
+		architecture.family === 'qwen35' && configRecord['model_type'] === 'qwen3_5'
+			? 'model.language_model.'
+			: 'model.'
+	const textConfig =
+		architecture.family === 'qwen35' && configRecord['model_type'] === 'qwen3_5'
+			? readJSONMember(configRecord, 'text_config', isRecord, 'config.json')
+			: undefined
+	const tieSource =
+		textConfig !== undefined && Object.hasOwn(textConfig, 'tie_word_embeddings')
+			? ([textConfig, 'config.json text_config'] as const)
+			: ([configRecord, 'config.json'] as const)
+	const tied =
+		readJSONMember(
+			tieSource[0],
+			'tie_word_embeddings',
+			(value): value is boolean | undefined => isUndefined(value) || isBoolean(value),
+			tieSource[1],
+		) === true
+	return {
+		metadata,
+		architecture,
+		tied,
+		prefix,
+		embeddingName: `${prefix}embed_tokens.weight`,
+	}
+}
+
+/**
+ * Resolves the planned Hugging Face-to-GGUF tensor list and validates bookkeeping, counts, names,
+ * and extents against `metadata` and `architecture`.
+ *
+ * @param architecture - The decoder's shape
+ * @param metadata - The GGUF metadata map
+ * @param tied - Whether `lm_head.weight` is tied to `embed_tokens.weight`
+ * @param prefix - Checkpoint weight prefix (`'model.'` or `'model.language_model.'`)
+ * @param embeddingName - Full source name of the token embedding tensor
+ * @param rawTensors - Unfiltered checkpoint tensor descriptors
+ * @returns Filtered tensor lookup and ordered `[source, target, dimensions]` plan
+ *
+ * @example
+ * ```ts
+ * planBaseTensors(architecture, metadata, true, 'model.', 'model.embed_tokens.weight', raw).plan.length
+ * ```
+ */
+export function planBaseTensors<T extends GGUFTensor & { readonly format: SafetensorsFormat }>(
+	architecture: Architecture,
+	metadata: ReadonlyMap<string, GGUFValue>,
+	tied: boolean,
+	prefix: string,
+	embeddingName: string,
+	rawTensors: readonly T[],
+): {
+	readonly kept: readonly T[]
+	readonly named: ReadonlyMap<string, T>
+	readonly plan: ReadonlyArray<
+		readonly [source: string, target: string, dimensions: readonly number[]]
+	>
+} {
+	const patterns = architecture.family === 'qwen35' ? QWEN35_BOOKKEEPING : LLAMA_BOOKKEEPING
+	const kept = rawTensors.filter(
+		(tensor) => !patterns.some((pattern) => tensor.name.search(pattern) !== -1),
+	)
 	const count = computeTensorCount(architecture, true)
 	if (kept.length < count) {
-		// A tensor of the first `kept.length` layers is missing, so the list that finds it stops there
-		// and grows with the checkpoint, never with the declared count.
 		const held = new Set(kept.map((tensor) => tensor.name))
-		const reach = listLlamaTensors(
-			{ ...architecture, layers: Math.min(architecture.layers, kept.length) },
-			true,
-		)
+		const bounded =
+			architecture.layers <= kept.length ? architecture : { ...architecture, layers: kept.length }
+		const reach =
+			architecture.family === 'qwen35'
+				? listQwen35Tensors(bounded, tied, prefix)
+				: listLlamaTensors(bounded, tied)
 		const name = reach.find(([source]) => !held.has(source))?.[0] ?? ''
 		throw new InferError(
 			`The checkpoint lacks the tensor ${quoteFaultText(name)}: the num_hidden_layers of ${architecture.layers} in config.json needs at least ${count} tensors, and the checkpoint holds ${kept.length}.`,
@@ -4174,13 +5252,6 @@ export function importTensors(
 			{ code: 'FORMAT', context: { key: GGUF_KEYS.prepend } },
 		)
 	}
-	const tie = readJSONMember(
-		readJSONRecord(config, 'config.json'),
-		'tie_word_embeddings',
-		(value): value is boolean | undefined => isUndefined(value) || isBoolean(value),
-		'config.json',
-	)
-	const tied = tie === true
 	const named = new Map(kept.map((tensor) => [tensor.name, tensor]))
 	const twice = kept.find(
 		(tensor, index) => kept.findIndex((other) => other.name === tensor.name) !== index,
@@ -4191,31 +5262,21 @@ export function importTensors(
 			context: { name: twice.name },
 		})
 	}
-	const output = named.get('lm_head.weight')
-	const embedding = named.get('model.embed_tokens.weight')
-	if (
-		tied &&
-		output !== undefined &&
-		embedding !== undefined &&
-		!matchesTensor(output, embedding)
-	) {
-		throw new InferError(
-			'The config.json ties the output to the embedding, and the checkpoint\'s "lm_head.weight" holds other values than its "model.embed_tokens.weight".',
-			{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
-		)
-	}
-	const plan = listLlamaTensors(architecture, tied)
+	const plan =
+		architecture.family === 'qwen35'
+			? listQwen35Tensors(architecture, tied, prefix)
+			: listLlamaTensors(architecture, tied)
 	const planned = new Set(plan.map(([source]) => source))
 	const unmapped = kept.find(
 		(tensor) => !planned.has(tensor.name) && !(tied && tensor.name === 'lm_head.weight'),
 	)
 	if (unmapped !== undefined) {
 		throw new InferError(
-			`The checkpoint holds the tensor ${quoteFaultText(unmapped.name)}, which no Llama GGUF tensor maps.`,
+			`The checkpoint holds the tensor ${quoteFaultText(unmapped.name)}, which no ${architecture.family} GGUF tensor maps.`,
 			{ code: 'FORMAT', context: { name: unmapped.name } },
 		)
 	}
-	const pairs = plan.map(([source, target, dimensions]) => {
+	for (const [source, target, dimensions] of plan) {
 		const tensor = named.get(source)
 		if (tensor === undefined) {
 			throw new InferError(
@@ -4225,55 +5286,337 @@ export function importTensors(
 				{ code: 'FORMAT', context: { name: source } },
 			)
 		}
-		if (
-			!matchesElements(tensor.dimensions, dimensions) ||
-			tensor.bytes.length !== computeElements(dimensions) * GGUF_BLOCKS[tensor.format].bytes
-		) {
+		const sourceDimensions = target.endsWith('.ssm_conv1d.weight')
+			? [dimensions[0] ?? 0, 1, dimensions[1] ?? 0]
+			: dimensions
+		if (!matchesElements(tensor.dimensions, sourceDimensions)) {
 			throw new InferError(
-				`The tensor ${quoteFaultText(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${dimensions.join(', ')}].`,
+				`The tensor ${quoteFaultText(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.format}; config.json implies [${sourceDimensions.join(', ')}].`,
 				{ code: 'FORMAT', context: { name: source } },
 			)
 		}
-		const widened: CheckpointTensor =
-			dimensions.length === 1 && tensor.format !== 'F32'
-				? {
-						...tensor,
-						format: 'F32',
-						bytes: encodeGGUFNumbers(
-							'float32',
-							Array.from(widenTensor(tensor.bytes, tensor.format)),
-						),
-					}
-				: tensor
-		return [widened, target] as const
+	}
+	const output = named.get('lm_head.weight')
+	const embedding = named.get(embeddingName)
+	if (tied && output !== undefined && embedding !== undefined) {
+		if (!matchesElements(output.dimensions, embedding.dimensions)) {
+			throw new InferError(
+				`The config.json ties the output to the embedding, and the checkpoint's "lm_head.weight" holds other values than ${quoteFaultText(embeddingName)}.`,
+				{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
+			)
+		}
+	}
+	return { kept, named, plan }
+}
+
+/**
+ * Resolves the target GGUF tensor format for an imported checkpoint tensor (`F32` for all 1D
+ * tensors and Qwen3.5 `ssm_conv1d.weight`, preserving `format` otherwise).
+ *
+ * @example
+ * ```ts
+ * resolveBaseTensorFormat(architecture, 'blk.0.ssm_conv1d.weight', [4, 128], 'BF16') // 'F32'
+ * ```
+ */
+export function resolveBaseTensorFormat(
+	architecture: Architecture,
+	target: string,
+	dimensions: readonly number[],
+	format: SafetensorsFormat,
+): GGUFFormat {
+	if (dimensions.length === 1) return 'F32'
+	if (architecture.family === 'qwen35' && target.endsWith('.ssm_conv1d.weight')) return 'F32'
+	return format
+}
+
+/**
+ * Resolves the target GGUF tensor format for `target` under `recipe` (`'Q8_0'` or `'Q4_K_M'`),
+ * matching llama.cpp tensor promotion and row-divisibility fallbacks.
+ *
+ * @param architecture - The decoder's parsed architecture
+ * @param target - The target GGUF tensor name
+ * @param dimensions - The tensor's GGUF dimensions (innermost extent first)
+ * @param format - The source unquantized format used if the innermost extent fits no block size
+ * @param tied - Whether output projection ties to `token_embd.weight`
+ * @param recipe - Target quantization recipe
+ * @returns The resolved GGUF storage format
+ *
+ * @example
+ * ```ts
+ * resolveQuantizedFormat(arch, 'blk.0.attn_v.weight', [576, 576], 'BF16', true, 'Q4_K_M') // 'Q8_0'
+ * ```
+ */
+export function resolveQuantizedFormat(
+	architecture: Architecture,
+	target: string,
+	dimensions: readonly number[],
+	format: SafetensorsFormat,
+	tied: boolean,
+	recipe: QuantizationRecipe,
+): GGUFFormat {
+	if (
+		dimensions.length <= 1 ||
+		(architecture.family === 'qwen35' && target.endsWith('.ssm_conv1d.weight')) ||
+		target.endsWith('.ffn_gate_inp.weight')
+	) {
+		return 'F32'
+	}
+	const inner = dimensions[0] ?? 0
+	const edge = Math.floor(architecture.layers / 8)
+	const match = /^blk\.(\d+)\./.exec(target)
+	const layer = match?.[1] === undefined ? -1 : Number(match[1])
+	const moreBits =
+		layer >= 0 &&
+		(layer < edge || layer >= Math.floor((7 * architecture.layers) / 8) || (layer - edge) % 3 === 2)
+	const preferred: QuantizationFormat =
+		recipe === 'Q8_0'
+			? 'Q8_0'
+			: target === 'output.weight'
+				? 'Q6_K'
+				: target === 'token_embd.weight'
+					? tied
+						? 'Q6_K'
+						: 'Q4_K'
+					: target.endsWith('.ssm_alpha.weight') || target.endsWith('.ssm_beta.weight')
+						? 'Q8_0'
+						: target.endsWith('.attn_v.weight')
+							? architecture.family === 'qwen35' || moreBits
+								? 'Q6_K'
+								: 'Q4_K'
+							: target.endsWith('.ffn_down.weight') || target.endsWith('.ffn_down_exps.weight')
+								? moreBits
+									? 'Q6_K'
+									: 'Q4_K'
+								: 'Q4_K'
+	if (preferred === 'Q4_K') return inner % 256 === 0 ? 'Q4_K' : inner % 32 === 0 ? 'Q5_0' : format
+	if (preferred === 'Q6_K') return inner % 256 === 0 ? 'Q6_K' : inner % 32 === 0 ? 'Q8_0' : format
+	return inner % GGUF_BLOCKS[preferred].elements === 0 ? preferred : format
+}
+
+/**
+ * Transforms one Hugging Face checkpoint tensor's payload bytes into the target GGUF representation
+ * for `architecture` and `target`.
+ *
+ * @example
+ * ```ts
+ * transformBaseTensor(Uint8Array.of(0x80, 0x3f), 'output_norm.weight', [1], 'BF16', qwenArch)
+ * ```
+ */
+export function transformBaseTensor(
+	bytes: Uint8Array,
+	target: string,
+	dimensions: readonly number[],
+	sourceFormat: SafetensorsFormat,
+	architecture: Architecture,
+): Uint8Array<ArrayBuffer> {
+	if (architecture.family === 'llama') {
+		if (dimensions.length === 1) {
+			return sourceFormat === 'F32'
+				? Uint8Array.from(bytes)
+				: encodeGGUFNumbers('float32', Array.from(widenTensor(bytes, sourceFormat)))
+		}
+		const row = (dimensions[0] ?? 0) * GGUF_BLOCKS[sourceFormat].bytes
+		if (target.endsWith('.attn_q.weight')) return interleaveRotary(bytes, architecture.queries, row)
+		if (target.endsWith('.attn_k.weight')) return interleaveRotary(bytes, architecture.groups, row)
+		return Uint8Array.from(bytes)
+	}
+	const delta = architecture.delta
+	if (target.endsWith('.ssm_a')) {
+		const widened = widenTensor(bytes, sourceFormat)
+		const transformed = encodeGGUFNumbers(
+			'float32',
+			Array.from(widened, (value) => Math.fround(-Math.exp(value))),
+		)
+		return delta !== undefined && delta.values > delta.keys
+			? reorderDeltaValueRows(transformed, delta.keys, delta.values, 4)
+			: transformed
+	}
+	if (target.endsWith('.ssm_dt.bias')) {
+		const widened =
+			sourceFormat === 'F32'
+				? Uint8Array.from(bytes)
+				: encodeGGUFNumbers('float32', Array.from(widenTensor(bytes, sourceFormat)))
+		return delta !== undefined && delta.values > delta.keys
+			? reorderDeltaValueRows(widened, delta.keys, delta.values, 4)
+			: widened
+	}
+	if (target.endsWith('.ssm_norm.weight')) {
+		return sourceFormat === 'F32'
+			? Uint8Array.from(bytes)
+			: encodeGGUFNumbers('float32', Array.from(widenTensor(bytes, sourceFormat)))
+	}
+	const shiftedNorm =
+		target === 'output_norm.weight' ||
+		target.endsWith('.attn_norm.weight') ||
+		target.endsWith('.post_attention_norm.weight') ||
+		target.endsWith('.attn_q_norm.weight') ||
+		target.endsWith('.attn_k_norm.weight')
+	if (shiftedNorm) {
+		const widened = widenTensor(bytes, sourceFormat)
+		return encodeGGUFNumbers(
+			'float32',
+			Array.from(widened, (value) => Math.fround(value + 1)),
+		)
+	}
+	if (target.endsWith('.ssm_conv1d.weight')) {
+		const widened =
+			sourceFormat === 'F32'
+				? Uint8Array.from(bytes)
+				: encodeGGUFNumbers('float32', Array.from(widenTensor(bytes, sourceFormat)))
+		if (delta === undefined || delta.values <= delta.keys) return widened
+		const qkBytes = 2 * delta.keys * delta.head * delta.taps * 4
+		const vReordered = reorderDeltaValueRows(
+			widened.subarray(qkBytes),
+			delta.keys,
+			delta.values,
+			delta.head * delta.taps * 4,
+		)
+		return joinBytes([widened.subarray(0, qkBytes), vReordered])
+	}
+	if (delta !== undefined && delta.values > delta.keys) {
+		const elemBytes = GGUF_BLOCKS[sourceFormat].bytes
+		const width = architecture.dimension
+		if (target.endsWith('.attn_qkv.weight')) {
+			const qkBytes = 2 * delta.keys * delta.head * width * elemBytes
+			const vReordered = reorderDeltaValueRows(
+				bytes.subarray(qkBytes),
+				delta.keys,
+				delta.values,
+				delta.head * width * elemBytes,
+			)
+			return joinBytes([bytes.subarray(0, qkBytes), vReordered])
+		}
+		if (target.endsWith('.attn_gate.weight')) {
+			return reorderDeltaValueRows(bytes, delta.keys, delta.values, delta.head * width * elemBytes)
+		}
+		if (target.endsWith('.ssm_beta.weight') || target.endsWith('.ssm_alpha.weight')) {
+			return reorderDeltaValueRows(bytes, delta.keys, delta.values, width * elemBytes)
+		}
+		if (target.endsWith('.ssm_out.weight')) {
+			return reorderDeltaValueColumns(
+				bytes,
+				delta.keys,
+				delta.values,
+				width,
+				delta.head * elemBytes,
+			)
+		}
+	}
+	return Uint8Array.from(bytes)
+}
+
+/**
+ * Imports the tensors of a Hugging Face Llama or Qwen3.5 checkpoint into the bytes of a GGUF base
+ * file.
+ *
+ * @remarks
+ * Takes the tensors `readCheckpoint` or `readShards` read, the tokenizer from `tokenizer.json` text
+ * and, when given, `tokenizer_config.json` and `chat_template.jinja` texts, and the shape from
+ * `config.json` text, and writes one GGUF file with llama.cpp conventions.
+ *
+ * For `llama`: each one-dimensional tensor widens to F32 and `attn_q`/`attn_k` reorder using
+ * `interleaveRotary`; `LLAMA_BOOKKEEPING` tensors are dropped. For `qwen35`: `QWEN35_BOOKKEEPING`
+ * tensors (`*.rotary_emb.inv_freq`, `model.visual.*`/`visual.*`, `mtp.*`) are dropped;
+ * `ssm_conv1d.weight` squeezes its middle unit axis and widens to F32; `output_norm`,
+ * `attn_norm`, `post_attention_norm`, `attn_q_norm`, and `attn_k_norm` widen to F32 and shift by
+ * `+1.0`; `ssm_norm.weight` and `ssm_dt.bias` widen to F32 without shifting; `ssm_a` (`A_log`)
+ * widens to F32 as `-exp(x)`; grouped delta value heads reorder when `values > keys`; and
+ * truncated vocabularies pad with `"[PAD<id>]"` (`TOKEN_TYPES.unused`) up to `vocab_size`.
+ *
+ * Thrown with the `FORMAT` code on unreadable inputs, mismatched counts or shapes, unmapped or
+ * missing tensors, or memory past `KERNEL_PAGES * MEMORY_PAGE`.
+ *
+ * @param tensors - The checkpoint's tensors
+ * @param tokenizer - The `tokenizer.json` text
+ * @param config - The `config.json` text
+ * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
+ * @param template - The standalone `chat_template.jinja` text, when `settings` holds no template
+ * @returns The GGUF file's bytes
+ *
+ * @example
+ * ```ts
+ * const base = importTensors(readCheckpoint(weights), tokenizerText, configText, settingsText)
+ * readArchitecture(readGGUFHeader(base).metadata).layers // 30
+ * ```
+ */
+export function importTensors(
+	tensors: readonly CheckpointTensor[],
+	tokenizer: string,
+	config: string,
+	settings?: string,
+	template?: string,
+): Uint8Array<ArrayBuffer> {
+	const { metadata, architecture, tied, prefix, embeddingName } = buildBaseMetadata(
+		tokenizer,
+		config,
+		settings,
+		template,
+	)
+	const indexed = tensors.map((tensor): CheckpointTensor & { readonly offset: number } => ({
+		...tensor,
+		offset: 0,
+	}))
+	const { named, plan } = planBaseTensors(
+		architecture,
+		metadata,
+		tied,
+		prefix,
+		embeddingName,
+		indexed,
+	)
+	const output = named.get('lm_head.weight')
+	const embedding = named.get(embeddingName)
+	if (
+		tied &&
+		output !== undefined &&
+		embedding !== undefined &&
+		!matchesTensor(output, embedding)
+	) {
+		throw new InferError(
+			`The config.json ties the output to the embedding, and the checkpoint's "lm_head.weight" holds other values than ${quoteFaultText(embeddingName)}.`,
+			{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
+		)
+	}
+	const prepared = plan.map(([source, target, dimensions]) => {
+		const tensor = named.get(source)
+		if (tensor === undefined) {
+			throw new InferError(`The checkpoint lacks the tensor ${quoteFaultText(source)}.`, {
+				code: 'FORMAT',
+				context: { name: source },
+			})
+		}
+		const sourceDimensions = target.endsWith('.ssm_conv1d.weight')
+			? [dimensions[0] ?? 0, 1, dimensions[1] ?? 0]
+			: dimensions
+		const expectedBytes = computeElements(sourceDimensions) * GGUF_BLOCKS[tensor.format].bytes
+		if (tensor.bytes.length !== expectedBytes) {
+			throw new InferError(
+				`The tensor ${quoteFaultText(source)} has extents [${tensor.dimensions.join(', ')}] in ${tensor.bytes.length} ${tensor.format} bytes; config.json implies [${sourceDimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name: source } },
+			)
+		}
+		const format = resolveBaseTensorFormat(architecture, target, dimensions, tensor.format)
+		const bytes = transformBaseTensor(tensor.bytes, target, dimensions, tensor.format, architecture)
+		return { name: target, dimensions, format, bytes } as const
 	})
 	const offsets: number[] = []
 	let position = 0
-	for (let index = 0; index < pairs.length; index += 1) {
+	for (let index = 0; index < prepared.length; index += 1) {
 		offsets.push(position)
-		position = alignOffset(position + (pairs[index]?.[0].bytes.length ?? 0), GGUF_ALIGNMENT)
+		position = alignOffset(position + (prepared[index]?.bytes.length ?? 0), GGUF_ALIGNMENT)
 	}
 	const data = new Uint8Array(position)
-	const records = pairs.map(([tensor, target], index): GGUFTensor => {
+	const records = prepared.map((entry, index): GGUFTensor => {
 		const offset = offsets[index] ?? 0
-		const row = (tensor.dimensions[0] ?? 0) * GGUF_BLOCKS[tensor.format].bytes
-		const heads = target.endsWith('.attn_q.weight')
-			? architecture.queries
-			: target.endsWith('.attn_k.weight')
-				? architecture.groups
-				: undefined
-		data.set(
-			heads === undefined ? tensor.bytes : interleaveRotary(tensor.bytes, heads, row),
-			offset,
-		)
-		return { name: target, dimensions: tensor.dimensions, format: tensor.format, offset }
+		data.set(entry.bytes, offset)
+		return { name: entry.name, dimensions: entry.dimensions, format: entry.format, offset }
 	})
 	return buildGGUF(metadata, records, data)
 }
 
 /**
- * Imports a Hugging Face Llama base model saved as one safetensors file into the bytes of a GGUF
- * base file.
+ * Imports a Hugging Face Llama or Qwen3.5 base model saved as one safetensors file into the bytes
+ * of a GGUF base file.
  *
  * @remarks
  * Reads the tensors with `readCheckpoint` and imports them as `importTensors` states, which owns
@@ -4283,6 +5626,7 @@ export function importTensors(
  * @param tokenizer - The `tokenizer.json` text
  * @param config - The `config.json` text
  * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
+ * @param template - The standalone `chat_template.jinja` text, when `settings` holds no template
  * @returns The GGUF file's bytes
  *
  * @example
@@ -4296,13 +5640,14 @@ export function importBase(
 	tokenizer: string,
 	config: string,
 	settings?: string,
+	template?: string,
 ): Uint8Array<ArrayBuffer> {
-	return importTensors(readCheckpoint(weights), tokenizer, config, settings)
+	return importTensors(readCheckpoint(weights), tokenizer, config, settings, template)
 }
 
 /**
- * Imports a Hugging Face Llama base model saved as shards beside a `model.safetensors.index.json`
- * into the bytes of a GGUF base file.
+ * Imports a Hugging Face Llama or Qwen3.5 base model saved as shards beside a
+ * `model.safetensors.index.json` into the bytes of a GGUF base file.
  *
  * @remarks
  * Reads the tensors with `readShards` and imports them as `importTensors` states. The result equals
@@ -4314,6 +5659,7 @@ export function importBase(
  * @param tokenizer - The `tokenizer.json` text
  * @param config - The `config.json` text
  * @param settings - The `tokenizer_config.json` text, when the checkpoint holds one
+ * @param template - The standalone `chat_template.jinja` text, when `settings` holds no template
  * @returns The GGUF file's bytes
  *
  * @example
@@ -4327,8 +5673,1081 @@ export function importShards(
 	tokenizer: string,
 	config: string,
 	settings?: string,
+	template?: string,
 ): Uint8Array<ArrayBuffer> {
-	return importTensors(readShards(index, shards), tokenizer, config, settings)
+	return importTensors(readShards(index, shards), tokenizer, config, settings, template)
+}
+
+/**
+ * Quantizes an unquantized GGUF base model buffer (`F32`, `F16`, or `BF16` tensors) into a
+ * standalone GGUF base file using the `Q8_0` or `Q4_K_M` recipe.
+ *
+ * @param bytes - The complete unquantized GGUF file bytes
+ * @param recipe - Target quantization recipe (`'Q8_0'` or `'Q4_K_M'`)
+ * @returns The quantized GGUF file bytes
+ *
+ * @example
+ * ```ts
+ * const q4 = quantizeBase(baseBytes, 'Q4_K_M')
+ * ```
+ */
+export function quantizeBase(
+	bytes: Uint8Array,
+	recipe: QuantizationRecipe,
+): Uint8Array<ArrayBuffer> {
+	if (!(bytes instanceof Uint8Array)) {
+		throw new InferError('The base bytes must be a Uint8Array.', { code: 'ARGUMENT' })
+	}
+	if (!isQuantizationRecipe(recipe)) {
+		throw new InferError(
+			`The base quantizer accepts recipe "Q8_0" or "Q4_K_M"; it received ${String(recipe)}.`,
+			{ code: 'ARGUMENT', context: { recipe } },
+		)
+	}
+	const header = readGGUFHeader(bytes)
+	const architecture = readArchitecture(header.metadata)
+	const tied = !header.tensors.some((tensor) => tensor.name === 'output.weight')
+	const metadata = new Map(header.metadata)
+	metadata.set(GGUF_KEYS.fileType, { encoding: 'uint32', value: QUANTIZATION_RECIPES[recipe] })
+	metadata.set(GGUF_KEYS.quantizationVersion, { encoding: 'uint32', value: QUANTIZATION_VERSION })
+	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
+	if (alignment === undefined) {
+		throw new InferError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
+			code: 'ARGUMENT',
+			context: { key: GGUF_KEYS.alignment },
+		})
+	}
+	const planned: Array<{
+		readonly name: string
+		readonly dimensions: readonly number[]
+		readonly targetFormat: GGUFFormat
+		readonly bytes: Uint8Array<ArrayBuffer>
+	}> = []
+	for (const tensor of header.tensors) {
+		const sourceFormat = SAFETENSORS_FORMATS.find((entry) => entry === tensor.format)
+		if (sourceFormat === undefined) {
+			throw new InferError(
+				`The base quantizer reads unquantized tensors (${SAFETENSORS_FORMATS.join(', ')}); tensor ${quoteFaultText(tensor.name)} is ${tensor.format}.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const targetFormat = resolveQuantizedFormat(
+			architecture,
+			tensor.name,
+			tensor.dimensions,
+			sourceFormat,
+			tied,
+			recipe,
+		)
+		const start = header.offset + tensor.offset
+		const length = computeTensorBytes(tensor)
+		const slice = bytes.subarray(start, start + length)
+		const widened =
+			targetFormat !== sourceFormat &&
+			(targetFormat === 'F32' || isQuantizationFormat(targetFormat))
+				? widenTensor(slice, sourceFormat)
+				: undefined
+		const encoded =
+			targetFormat === sourceFormat
+				? Uint8Array.from(slice)
+				: targetFormat === 'F32' && widened !== undefined
+					? LITTLE_ENDIAN
+						? new Uint8Array(widened.buffer)
+						: encodeGGUFNumbers('float32', Array.from(widened))
+					: isQuantizationFormat(targetFormat) && widened !== undefined
+						? quantizeTensor(widened, targetFormat)
+						: Uint8Array.from(slice)
+		planned.push({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			targetFormat,
+			bytes: encoded,
+		})
+	}
+	const records: GGUFTensor[] = []
+	let offset = 0
+	for (let index = 0; index < planned.length; index += 1) {
+		const entry = planned[index]
+		if (entry === undefined) continue
+		records.push({
+			name: entry.name,
+			dimensions: entry.dimensions,
+			format: entry.targetFormat,
+			offset,
+		})
+		offset = alignOffset(offset + entry.bytes.length, alignment)
+	}
+	const payload = new Uint8Array(offset)
+	for (let index = 0; index < planned.length; index += 1) {
+		const entry = planned[index]
+		const record = records[index]
+		if (entry !== undefined && record !== undefined) payload.set(entry.bytes, record.offset)
+	}
+	return buildGGUF(metadata, records, payload)
+}
+
+/**
+ * Streams a Hugging Face Llama or Qwen3.5 safetensors base checkpoint (`single` or `sharded`) from
+ * `ByteSourceInterface` inputs directly into GGUF byte chunks in bounded memory.
+ *
+ * @remarks
+ * Produces the exact same GGUF byte sequence as `importBase` or `importShards`, reading at most
+ * `chunk` tensor bytes per slice (`IMPORT_CHUNK` by default) so browser tabs can write checkpoints to
+ * OPFS without holding the full checkpoint or output file in memory. Validates all metadata,
+ * tensor records, and tied embeddings before yielding the aligned GGUF header chunk.
+ *
+ * Thrown with the `ARGUMENT` code when `input` fails its option contract, with the `ABORT` code
+ * when `input.signal` aborts, and with the `FORMAT` or `SOURCE` codes as `readSafetensorsSource`,
+ * `readShards`, and `importTensors` specify.
+ *
+ * @param input - The checkpoint source(s), tokenizer/config texts, chunk bound, progress hook, and
+ * abort signal
+ * @returns An async generator yielding ordered GGUF byte chunks
+ *
+ * @example
+ * ```ts
+ * const chunks = await Array.fromAsync(streamBase({ source: { layout: 'single', weights }, tokenizer, config }))
+ * ```
+ */
+export async function* streamBase(
+	input: BaseImportInput,
+): AsyncGenerator<Uint8Array<ArrayBuffer>, void, undefined> {
+	const resolved = resolveOptions(
+		input,
+		{
+			source: requiredOption(isBaseImportSource),
+			tokenizer: requiredOption(isString),
+			config: requiredOption(isString),
+			settings: optionalOption(isString),
+			template: optionalOption(isString),
+			recipe: optionalOption(isQuantizationRecipe),
+			chunk: defaultOption(isPositiveInteger, IMPORT_CHUNK),
+			progress: optionalOption((value): value is NonNullable<BaseImportInput['progress']> =>
+				isFunction(value),
+			),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<BaseImportInput>,
+		{
+			door: 'streamBase',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'streamBase')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
+	const { source, tokenizer, config, settings, template, recipe, chunk, progress, signal } =
+		resolved
+	type SourceRecord = SafetensorsTensor & {
+		readonly source: ByteSourceInterface
+		readonly dataOffset: number
+	}
+	checkSignal(signal, 'The base import')
+	const built = buildBaseMetadata(tokenizer, config, settings, template)
+	const { architecture, tied, prefix, embeddingName } = built
+	const metadata = new Map(built.metadata)
+	if (recipe !== undefined) {
+		metadata.set(GGUF_KEYS.fileType, { encoding: 'uint32', value: QUANTIZATION_RECIPES[recipe] })
+		metadata.set(GGUF_KEYS.quantizationVersion, { encoding: 'uint32', value: QUANTIZATION_VERSION })
+	}
+	const sourceTensors: SourceRecord[] = []
+	if (source.layout === 'single') {
+		const [tensors, start] = await readSafetensorsSource(source.weights, signal)
+		for (const tensor of tensors) {
+			sourceTensors.push({ ...tensor, source: source.weights, dataOffset: start })
+		}
+	} else {
+		const json = readJSONRecord(source.index, SAFETENSORS_INDEX)
+		const map = readJSONMember(json, 'weight_map', isRecord, SAFETENSORS_INDEX)
+		const mapped = new Map(
+			Object.entries(map).map(([name, shard]): readonly [string, string] => {
+				if (isString(shard)) return [name, shard]
+				throw new InferError(
+					`The ${SAFETENSORS_INDEX} weight_map maps the tensor ${quoteFaultText(name)} to ${quoteFaultText(String(JSON.stringify(shard)))}, which is not a shard file name.`,
+					{ code: 'FORMAT', context: { subject: SAFETENSORS_INDEX, name } },
+				)
+			}),
+		)
+		const namedShards = [...new Set(mapped.values())]
+		const absent = namedShards.find((shard) => !source.shards.has(shard))
+		if (absent !== undefined) {
+			throw new InferError(
+				`The ${SAFETENSORS_INDEX} names the shard ${quoteFaultText(absent)}, which the call does not supply; it supplies ${[...source.shards.keys()].map((shard) => quoteFaultText(shard)).join(', ') || 'none'}.`,
+				{ code: 'ARGUMENT', context: { shard: absent } },
+			)
+		}
+		const unnamed = [...source.shards.keys()].find((shard) => !namedShards.includes(shard))
+		if (unnamed !== undefined) {
+			throw new InferError(
+				`The call supplies the shard ${quoteFaultText(unnamed)}, which the ${SAFETENSORS_INDEX} names for no tensor.`,
+				{ code: 'ARGUMENT', context: { shard: unnamed } },
+			)
+		}
+		const stored: Array<readonly [string, SourceRecord]> = []
+		for (const shard of namedShards) {
+			const shardSource = source.shards.get(shard)
+			if (shardSource === undefined) continue
+			try {
+				const [tensors, start] = await readSafetensorsSource(shardSource, signal)
+				for (const tensor of tensors) {
+					stored.push([shard, { ...tensor, source: shardSource, dataOffset: start }] as const)
+				}
+			} catch (error) {
+				if (!isInferError(error)) throw error
+				throw new InferError(`The shard ${quoteFaultText(shard)} is unreadable: ${error.message}`, {
+					code: error.code,
+					context: { ...error.context, shard },
+					cause: error,
+				})
+			}
+		}
+		const holders = new Map(stored.map(([shard, tensor]) => [tensor.name, shard]))
+		const twice = stored.find(([shard, tensor]) => holders.get(tensor.name) !== shard)
+		if (twice !== undefined) {
+			const [shard, { name }] = twice
+			const other = holders.get(name) ?? ''
+			throw new InferError(
+				`The tensor ${quoteFaultText(name)} is stored in both the shard ${quoteFaultText(shard)} and the shard ${quoteFaultText(other)}.`,
+				{ code: 'FORMAT', context: { name, shards: [shard, other] } },
+			)
+		}
+		const unlisted = stored.find(([, tensor]) => !mapped.has(tensor.name))
+		if (unlisted !== undefined) {
+			const [shard, { name }] = unlisted
+			throw new InferError(
+				`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} does not list.`,
+				{ code: 'FORMAT', context: { name, shard } },
+			)
+		}
+		const misplaced = stored.find(([shard, tensor]) => mapped.get(tensor.name) !== shard)
+		if (misplaced !== undefined) {
+			const [shard, { name }] = misplaced
+			throw new InferError(
+				`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} maps to the shard ${quoteFaultText(mapped.get(name) ?? '')}.`,
+				{ code: 'FORMAT', context: { name, shard } },
+			)
+		}
+		const missing = [...mapped].find(([name]) => !holders.has(name))
+		if (missing !== undefined) {
+			const [name, shard] = missing
+			throw new InferError(
+				`The ${SAFETENSORS_INDEX} maps the tensor ${quoteFaultText(name)} to the shard ${quoteFaultText(shard)}, which does not hold it.`,
+				{ code: 'FORMAT', context: { name, shard } },
+			)
+		}
+		for (const [, tensor] of stored) {
+			sourceTensors.push(tensor)
+		}
+	}
+	const { named, plan } = planBaseTensors(
+		architecture,
+		metadata,
+		tied,
+		prefix,
+		embeddingName,
+		sourceTensors,
+	)
+	const output = named.get('lm_head.weight')
+	const embedding = named.get(embeddingName)
+	if (tied && output !== undefined && embedding !== undefined) {
+		const count = computeElements(embedding.dimensions)
+		if (output.format === embedding.format) {
+			const totalBytes = count * GGUF_BLOCKS[embedding.format].bytes
+			for (let pos = 0; pos < totalBytes; pos += chunk) {
+				checkSignal(signal, 'The base import')
+				const length = Math.min(chunk, totalBytes - pos)
+				const [one, two] = await Promise.all([
+					output.source.read(output.dataOffset + output.offset + pos, length, signal),
+					embedding.source.read(embedding.dataOffset + embedding.offset + pos, length, signal),
+				])
+				if (one.byteLength !== length) {
+					throw new InferError(
+						`The safetensors source returned ${one.byteLength} bytes for "lm_head.weight", fewer than the ${length} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: { name: 'lm_head.weight', received: one.byteLength, expected: length },
+						},
+					)
+				}
+				if (two.byteLength !== length) {
+					throw new InferError(
+						`The safetensors source returned ${two.byteLength} bytes for ${quoteFaultText(embeddingName)}, fewer than the ${length} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: { name: embeddingName, received: two.byteLength, expected: length },
+						},
+					)
+				}
+				if (!matchesElements(one, two)) {
+					throw new InferError(
+						`The config.json ties the output to the embedding, and the checkpoint's "lm_head.weight" holds other values than ${quoteFaultText(embeddingName)}.`,
+						{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
+					)
+				}
+			}
+		} else {
+			const outElem = GGUF_BLOCKS[output.format].bytes
+			const embElem = GGUF_BLOCKS[embedding.format].bytes
+			const step = Math.max(1, Math.floor(chunk / Math.max(outElem, embElem)))
+			for (let pos = 0; pos < count; pos += step) {
+				checkSignal(signal, 'The base import')
+				const sliceCount = Math.min(step, count - pos)
+				const expectedOne = sliceCount * outElem
+				const expectedTwo = sliceCount * embElem
+				const [one, two] = await Promise.all([
+					output.source.read(
+						output.dataOffset + output.offset + pos * outElem,
+						expectedOne,
+						signal,
+					),
+					embedding.source.read(
+						embedding.dataOffset + embedding.offset + pos * embElem,
+						expectedTwo,
+						signal,
+					),
+				])
+				if (one.byteLength !== expectedOne) {
+					throw new InferError(
+						`The safetensors source returned ${one.byteLength} bytes for "lm_head.weight", fewer than the ${expectedOne} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: {
+								name: 'lm_head.weight',
+								received: one.byteLength,
+								expected: expectedOne,
+							},
+						},
+					)
+				}
+				if (two.byteLength !== expectedTwo) {
+					throw new InferError(
+						`The safetensors source returned ${two.byteLength} bytes for ${quoteFaultText(embeddingName)}, fewer than the ${expectedTwo} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: {
+								name: embeddingName,
+								received: two.byteLength,
+								expected: expectedTwo,
+							},
+						},
+					)
+				}
+				const wOne = new Uint32Array(widenTensor(one, output.format).buffer)
+				const wTwo = new Uint32Array(widenTensor(two, embedding.format).buffer)
+				if (!matchesElements(wOne, wTwo)) {
+					throw new InferError(
+						`The config.json ties the output to the embedding, and the checkpoint's "lm_head.weight" holds other values than ${quoteFaultText(embeddingName)}.`,
+						{ code: 'FORMAT', context: { name: 'lm_head.weight' } },
+					)
+				}
+			}
+		}
+	}
+	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
+	if (alignment === undefined) {
+		throw new InferError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
+			code: 'ARGUMENT',
+			context: { key: GGUF_KEYS.alignment },
+		})
+	}
+	const plannedEntries: Array<{
+		readonly sourceTensor: SourceRecord
+		readonly target: string
+		readonly dimensions: readonly number[]
+		readonly targetFormat: GGUFFormat
+		readonly targetBytes: number
+		readonly offset: number
+	}> = []
+	let position = 0
+	for (let index = 0; index < plan.length; index += 1) {
+		const item = plan[index]
+		if (item === undefined) continue
+		const [srcName, target, dimensions] = item
+		const sourceTensor = named.get(srcName)
+		if (sourceTensor === undefined) {
+			throw new InferError(`The checkpoint lacks the tensor ${quoteFaultText(srcName)}.`, {
+				code: 'FORMAT',
+				context: { name: srcName },
+			})
+		}
+		const targetFormat =
+			recipe === undefined
+				? resolveBaseTensorFormat(architecture, target, dimensions, sourceTensor.format)
+				: resolveQuantizedFormat(
+						architecture,
+						target,
+						dimensions,
+						sourceTensor.format,
+						tied,
+						recipe,
+					)
+		const targetBytes = computeTensorBytes({
+			name: target,
+			dimensions,
+			format: targetFormat,
+			offset: position,
+		})
+		plannedEntries.push({
+			sourceTensor,
+			target,
+			dimensions,
+			targetFormat,
+			targetBytes,
+			offset: position,
+		})
+		position = alignOffset(position + targetBytes, alignment)
+	}
+	const records: readonly GGUFTensor[] = plannedEntries.map((entry) => ({
+		name: entry.target,
+		dimensions: entry.dimensions,
+		format: entry.targetFormat,
+		offset: entry.offset,
+	}))
+	checkGGUFTensors(records, position, alignment)
+	const rawHeader = joinBytes([
+		encodeGGUFNumbers('uint32', [GGUF_MAGIC, GGUF_VERSION]),
+		encodeGGUFBigInts('uint64', [BigInt(records.length), BigInt(metadata.size)]),
+		...Array.from(metadata, ([key, value]) =>
+			joinBytes([encodeGGUFString(key), encodeGGUFValue(value)]),
+		),
+		...records.map((tensor) => encodeGGUFTensor(tensor)),
+	])
+	const headerPaddedLength = alignOffset(rawHeader.length, alignment)
+	const total = headerPaddedLength + position
+	const headerChunk = new Uint8Array(headerPaddedLength)
+	headerChunk.set(rawHeader, 0)
+	checkSignal(signal, 'The base import')
+	progress?.(0, total)
+	yield headerChunk
+	progress?.(headerPaddedLength, total)
+	const delta = architecture.delta
+	const width = architecture.dimension
+	for (const entry of plannedEntries) {
+		const { sourceTensor, target, dimensions, targetFormat, targetBytes, offset } = entry
+		const baseOffset = sourceTensor.dataOffset + sourceTensor.offset
+		const sourceBytes =
+			computeElements(sourceTensor.dimensions) * GGUF_BLOCKS[sourceTensor.format].bytes
+		const needsWholeTransform =
+			dimensions.length === 1 ||
+			(architecture.family === 'qwen35' && target.endsWith('.ssm_conv1d.weight'))
+		if (needsWholeTransform) {
+			checkSignal(signal, 'The base import')
+			const raw =
+				sourceBytes === 0
+					? new Uint8Array(0)
+					: await sourceTensor.source.read(baseOffset, sourceBytes, signal)
+			if (raw.byteLength !== sourceBytes) {
+				throw new InferError(
+					`The safetensors source returned ${raw.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${sourceBytes} bytes expected.`,
+					{
+						code: 'FORMAT',
+						context: {
+							name: sourceTensor.name,
+							received: raw.byteLength,
+							expected: sourceBytes,
+						},
+					},
+				)
+			}
+			const transformed = transformBaseTensor(
+				raw,
+				target,
+				dimensions,
+				sourceTensor.format,
+				architecture,
+			)
+			for (let pos = 0; pos < transformed.length; pos += chunk) {
+				checkSignal(signal, 'The base import')
+				const end = Math.min(pos + chunk, transformed.length)
+				yield transformed.slice(pos, end)
+				progress?.(headerPaddedLength + offset + end, total)
+			}
+		} else if (
+			architecture.family === 'llama' &&
+			(target.endsWith('.attn_q.weight') || target.endsWith('.attn_k.weight'))
+		) {
+			const heads = target.endsWith('.attn_q.weight') ? architecture.queries : architecture.groups
+			const rowBytes = (dimensions[0] ?? 0) * GGUF_BLOCKS[sourceTensor.format].bytes
+			const headBytes = sourceBytes / heads
+			const targetBlock = GGUF_BLOCKS[targetFormat]
+			const headElements = computeElements(dimensions) / heads
+			const headOutBytes = (headElements / targetBlock.elements) * targetBlock.bytes
+			const stripHeads = Math.max(1, Math.floor(chunk / Math.max(headBytes, headOutBytes)))
+			for (let head = 0; head < heads; head += stripHeads) {
+				checkSignal(signal, 'The base import')
+				const count = Math.min(stripHeads, heads - head)
+				const expected = count * headBytes
+				const slice = await sourceTensor.source.read(
+					baseOffset + head * headBytes,
+					expected,
+					signal,
+				)
+				if (slice.byteLength !== expected) {
+					throw new InferError(
+						`The safetensors source returned ${slice.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: {
+								name: sourceTensor.name,
+								received: slice.byteLength,
+								expected,
+							},
+						},
+					)
+				}
+				const interleaved = interleaveRotary(slice, count, rowBytes)
+				if (targetFormat === sourceTensor.format) {
+					yield interleaved
+				} else if (targetFormat === 'F32') {
+					const widened = widenTensor(interleaved, sourceTensor.format)
+					yield LITTLE_ENDIAN
+						? new Uint8Array(widened.buffer)
+						: encodeGGUFNumbers('float32', Array.from(widened))
+				} else if (isQuantizationFormat(targetFormat)) {
+					yield quantizeTensor(widenTensor(interleaved, sourceTensor.format), targetFormat)
+				} else {
+					yield interleaved
+				}
+				progress?.(headerPaddedLength + offset + (head + count) * headOutBytes, total)
+			}
+		} else if (
+			architecture.family === 'qwen35' &&
+			delta !== undefined &&
+			delta.values > delta.keys &&
+			(target.endsWith('.attn_qkv.weight') ||
+				target.endsWith('.attn_gate.weight') ||
+				target.endsWith('.ssm_beta.weight') ||
+				target.endsWith('.ssm_alpha.weight') ||
+				target.endsWith('.ssm_out.weight'))
+		) {
+			const elemBytes = GGUF_BLOCKS[sourceTensor.format].bytes
+			const ratio = delta.values / delta.keys
+			if (target.endsWith('.attn_qkv.weight')) {
+				if (targetFormat === sourceTensor.format) {
+					const qkBytes = 2 * delta.keys * delta.head * width * elemBytes
+					for (let pos = 0; pos < qkBytes; pos += chunk) {
+						checkSignal(signal, 'The base import')
+						const end = Math.min(pos + chunk, qkBytes)
+						const expected = end - pos
+						const piece = await sourceTensor.source.read(baseOffset + pos, expected, signal)
+						if (piece.byteLength !== expected) {
+							throw new InferError(
+								`The safetensors source returned ${piece.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+								{
+									code: 'FORMAT',
+									context: {
+										name: sourceTensor.name,
+										received: piece.byteLength,
+										expected,
+									},
+								},
+							)
+						}
+						yield piece
+						progress?.(headerPaddedLength + offset + end, total)
+					}
+					const headRow = delta.head * width * elemBytes
+					for (let targetHead = 0; targetHead < delta.values; targetHead += 1) {
+						const sourceHead =
+							(targetHead % delta.keys) * ratio + Math.floor(targetHead / delta.keys)
+						const sourceHeadBase = baseOffset + qkBytes + sourceHead * headRow
+						for (let pos = 0; pos < headRow; pos += chunk) {
+							checkSignal(signal, 'The base import')
+							const end = Math.min(pos + chunk, headRow)
+							const expected = end - pos
+							const piece = await sourceTensor.source.read(sourceHeadBase + pos, expected, signal)
+							if (piece.byteLength !== expected) {
+								throw new InferError(
+									`The safetensors source returned ${piece.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+									{
+										code: 'FORMAT',
+										context: {
+											name: sourceTensor.name,
+											received: piece.byteLength,
+											expected,
+										},
+									},
+								)
+							}
+							yield piece
+							progress?.(headerPaddedLength + offset + qkBytes + targetHead * headRow + end, total)
+						}
+					}
+				} else {
+					const targetBlock = GGUF_BLOCKS[targetFormat]
+					const sourceRowBytes = width * elemBytes
+					const targetRowBytes = (width / targetBlock.elements) * targetBlock.bytes
+					const stripRows = Math.max(
+						1,
+						Math.floor(chunk / Math.max(sourceRowBytes, targetRowBytes)),
+					)
+					const qkRows = 2 * delta.keys * delta.head
+					const qkSourceBytes = qkRows * sourceRowBytes
+					for (let row = 0; row < qkRows; row += stripRows) {
+						checkSignal(signal, 'The base import')
+						const count = Math.min(stripRows, qkRows - row)
+						const expected = count * sourceRowBytes
+						const slice = await sourceTensor.source.read(
+							baseOffset + row * sourceRowBytes,
+							expected,
+							signal,
+						)
+						if (slice.byteLength !== expected) {
+							throw new InferError(
+								`The safetensors source returned ${slice.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+								{
+									code: 'FORMAT',
+									context: {
+										name: sourceTensor.name,
+										received: slice.byteLength,
+										expected,
+									},
+								},
+							)
+						}
+						const widened = widenTensor(slice, sourceTensor.format)
+						yield targetFormat === 'F32'
+							? LITTLE_ENDIAN
+								? new Uint8Array(widened.buffer)
+								: encodeGGUFNumbers('float32', Array.from(widened))
+							: isQuantizationFormat(targetFormat)
+								? quantizeTensor(widened, targetFormat)
+								: slice
+						progress?.(headerPaddedLength + offset + (row + count) * targetRowBytes, total)
+					}
+					const rowsPerHead = delta.head
+					for (let targetHead = 0; targetHead < delta.values; targetHead += 1) {
+						const sourceHead =
+							(targetHead % delta.keys) * ratio + Math.floor(targetHead / delta.keys)
+						const sourceHeadBase =
+							baseOffset + qkSourceBytes + sourceHead * rowsPerHead * sourceRowBytes
+						for (let row = 0; row < rowsPerHead; row += stripRows) {
+							checkSignal(signal, 'The base import')
+							const count = Math.min(stripRows, rowsPerHead - row)
+							const expected = count * sourceRowBytes
+							const slice = await sourceTensor.source.read(
+								sourceHeadBase + row * sourceRowBytes,
+								expected,
+								signal,
+							)
+							if (slice.byteLength !== expected) {
+								throw new InferError(
+									`The safetensors source returned ${slice.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+									{
+										code: 'FORMAT',
+										context: {
+											name: sourceTensor.name,
+											received: slice.byteLength,
+											expected,
+										},
+									},
+								)
+							}
+							const widened = widenTensor(slice, sourceTensor.format)
+							yield targetFormat === 'F32'
+								? LITTLE_ENDIAN
+									? new Uint8Array(widened.buffer)
+									: encodeGGUFNumbers('float32', Array.from(widened))
+								: isQuantizationFormat(targetFormat)
+									? quantizeTensor(widened, targetFormat)
+									: slice
+							progress?.(
+								headerPaddedLength +
+									offset +
+									(qkRows + targetHead * rowsPerHead + row + count) * targetRowBytes,
+								total,
+							)
+						}
+					}
+				}
+			} else if (
+				target.endsWith('.attn_gate.weight') ||
+				target.endsWith('.ssm_beta.weight') ||
+				target.endsWith('.ssm_alpha.weight')
+			) {
+				if (targetFormat === sourceTensor.format) {
+					const headRow = target.endsWith('.attn_gate.weight')
+						? delta.head * width * elemBytes
+						: width * elemBytes
+					for (let targetHead = 0; targetHead < delta.values; targetHead += 1) {
+						const sourceHead =
+							(targetHead % delta.keys) * ratio + Math.floor(targetHead / delta.keys)
+						const sourceHeadBase = baseOffset + sourceHead * headRow
+						for (let pos = 0; pos < headRow; pos += chunk) {
+							checkSignal(signal, 'The base import')
+							const end = Math.min(pos + chunk, headRow)
+							const expected = end - pos
+							const piece = await sourceTensor.source.read(sourceHeadBase + pos, expected, signal)
+							if (piece.byteLength !== expected) {
+								throw new InferError(
+									`The safetensors source returned ${piece.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+									{
+										code: 'FORMAT',
+										context: {
+											name: sourceTensor.name,
+											received: piece.byteLength,
+											expected,
+										},
+									},
+								)
+							}
+							yield piece
+							progress?.(headerPaddedLength + offset + targetHead * headRow + end, total)
+						}
+					}
+				} else {
+					const targetBlock = GGUF_BLOCKS[targetFormat]
+					const sourceRowBytes = width * elemBytes
+					const targetRowBytes = (width / targetBlock.elements) * targetBlock.bytes
+					const stripRows = Math.max(
+						1,
+						Math.floor(chunk / Math.max(sourceRowBytes, targetRowBytes)),
+					)
+					const rowsPerHead = target.endsWith('.attn_gate.weight') ? delta.head : 1
+					for (let targetHead = 0; targetHead < delta.values; targetHead += 1) {
+						const sourceHead =
+							(targetHead % delta.keys) * ratio + Math.floor(targetHead / delta.keys)
+						const sourceHeadBase = baseOffset + sourceHead * rowsPerHead * sourceRowBytes
+						for (let row = 0; row < rowsPerHead; row += stripRows) {
+							checkSignal(signal, 'The base import')
+							const count = Math.min(stripRows, rowsPerHead - row)
+							const expected = count * sourceRowBytes
+							const slice = await sourceTensor.source.read(
+								sourceHeadBase + row * sourceRowBytes,
+								expected,
+								signal,
+							)
+							if (slice.byteLength !== expected) {
+								throw new InferError(
+									`The safetensors source returned ${slice.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+									{
+										code: 'FORMAT',
+										context: {
+											name: sourceTensor.name,
+											received: slice.byteLength,
+											expected,
+										},
+									},
+								)
+							}
+							const widened = widenTensor(slice, sourceTensor.format)
+							yield targetFormat === 'F32'
+								? LITTLE_ENDIAN
+									? new Uint8Array(widened.buffer)
+									: encodeGGUFNumbers('float32', Array.from(widened))
+								: isQuantizationFormat(targetFormat)
+									? quantizeTensor(widened, targetFormat)
+									: slice
+							progress?.(
+								headerPaddedLength +
+									offset +
+									(targetHead * rowsPerHead + row + count) * targetRowBytes,
+								total,
+							)
+						}
+					}
+				}
+			} else {
+				const rowBytes = delta.values * delta.head * elemBytes
+				const targetBlock = GGUF_BLOCKS[targetFormat]
+				const targetRowBytes =
+					((delta.values * delta.head) / targetBlock.elements) * targetBlock.bytes
+				const stripRows = Math.max(1, Math.floor(chunk / Math.max(rowBytes, targetRowBytes)))
+				for (let row = 0; row < width; row += stripRows) {
+					checkSignal(signal, 'The base import')
+					const count = Math.min(stripRows, width - row)
+					const expected = count * rowBytes
+					const slice = await sourceTensor.source.read(
+						baseOffset + row * rowBytes,
+						expected,
+						signal,
+					)
+					if (slice.byteLength !== expected) {
+						throw new InferError(
+							`The safetensors source returned ${slice.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+							{
+								code: 'FORMAT',
+								context: {
+									name: sourceTensor.name,
+									received: slice.byteLength,
+									expected,
+								},
+							},
+						)
+					}
+					const reordered = reorderDeltaValueColumns(
+						slice,
+						delta.keys,
+						delta.values,
+						count,
+						delta.head * elemBytes,
+					)
+					if (targetFormat === sourceTensor.format) {
+						yield reordered
+					} else if (targetFormat === 'F32') {
+						const widened = widenTensor(reordered, sourceTensor.format)
+						yield LITTLE_ENDIAN
+							? new Uint8Array(widened.buffer)
+							: encodeGGUFNumbers('float32', Array.from(widened))
+					} else if (isQuantizationFormat(targetFormat)) {
+						yield quantizeTensor(widenTensor(reordered, sourceTensor.format), targetFormat)
+					} else {
+						yield reordered
+					}
+					progress?.(headerPaddedLength + offset + (row + count) * targetRowBytes, total)
+				}
+			}
+		} else if (targetFormat === sourceTensor.format) {
+			for (let pos = 0; pos < sourceBytes; pos += chunk) {
+				checkSignal(signal, 'The base import')
+				const end = Math.min(pos + chunk, sourceBytes)
+				const expected = end - pos
+				const piece = await sourceTensor.source.read(baseOffset + pos, expected, signal)
+				if (piece.byteLength !== expected) {
+					throw new InferError(
+						`The safetensors source returned ${piece.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: {
+								name: sourceTensor.name,
+								received: piece.byteLength,
+								expected,
+							},
+						},
+					)
+				}
+				yield piece
+				progress?.(headerPaddedLength + offset + end, total)
+			}
+		} else {
+			const elemBytes = GGUF_BLOCKS[sourceTensor.format].bytes
+			const rowElements = dimensions[0] ?? 1
+			const totalRows = computeElements(dimensions) / rowElements
+			const sourceRowBytes = rowElements * elemBytes
+			const targetBlock = GGUF_BLOCKS[targetFormat]
+			const targetRowBytes = (rowElements / targetBlock.elements) * targetBlock.bytes
+			const stripRows = Math.max(1, Math.floor(chunk / Math.max(sourceRowBytes, targetRowBytes)))
+			for (let row = 0; row < totalRows; row += stripRows) {
+				checkSignal(signal, 'The base import')
+				const count = Math.min(stripRows, totalRows - row)
+				const expected = count * sourceRowBytes
+				const slice = await sourceTensor.source.read(
+					baseOffset + row * sourceRowBytes,
+					expected,
+					signal,
+				)
+				if (slice.byteLength !== expected) {
+					throw new InferError(
+						`The safetensors source returned ${slice.byteLength} bytes for ${quoteFaultText(sourceTensor.name)}, fewer than the ${expected} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: {
+								name: sourceTensor.name,
+								received: slice.byteLength,
+								expected,
+							},
+						},
+					)
+				}
+				const widened = widenTensor(slice, sourceTensor.format)
+				yield targetFormat === 'F32'
+					? LITTLE_ENDIAN
+						? new Uint8Array(widened.buffer)
+						: encodeGGUFNumbers('float32', Array.from(widened))
+					: isQuantizationFormat(targetFormat)
+						? quantizeTensor(widened, targetFormat)
+						: slice
+				progress?.(headerPaddedLength + offset + (row + count) * targetRowBytes, total)
+			}
+		}
+		const alignedEnd = alignOffset(targetBytes, alignment)
+		const padding = alignedEnd - targetBytes
+		if (padding > 0) {
+			checkSignal(signal, 'The base import')
+			yield new Uint8Array(padding)
+			progress?.(headerPaddedLength + offset + alignedEnd, total)
+		}
+	}
+}
+
+/**
+ * Streams an unquantized GGUF base `ByteSourceInterface` (`F32`, `F16`, or `BF16` tensors) into a
+ * quantized GGUF byte stream in bounded memory using the `Q8_0` or `Q4_K_M` recipe.
+ *
+ * @param input - The GGUF byte source, target quantization recipe, chunk hint, progress hook, and
+ * abort signal
+ * @returns An async generator yielding ordered GGUF byte chunks identical to `quantizeBase`
+ *
+ * @example
+ * ```ts
+ * const chunks = await Array.fromAsync(streamQuantizedBase({ source, recipe: 'Q4_K_M' }))
+ * ```
+ */
+export async function* streamQuantizedBase(
+	input: BaseQuantizeInput,
+): AsyncGenerator<Uint8Array<ArrayBuffer>, void, undefined> {
+	const resolved = resolveOptions(
+		input,
+		{
+			source: requiredOption(isByteSource),
+			recipe: requiredOption(isQuantizationRecipe),
+			chunk: defaultOption(isPositiveInteger, IMPORT_CHUNK),
+			progress: optionalOption((value): value is NonNullable<BaseQuantizeInput['progress']> =>
+				isFunction(value),
+			),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<BaseQuantizeInput>,
+		{
+			door: 'streamQuantizedBase',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'streamQuantizedBase')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+		},
+	)
+	const { source, recipe, chunk, progress, signal } = resolved
+	checkSignal(signal, 'The base quantization')
+	const header = await readGGUF(source, signal)
+	const architecture = readArchitecture(header.metadata)
+	const tied = !header.tensors.some((tensor) => tensor.name === 'output.weight')
+	const metadata = new Map(header.metadata)
+	metadata.set(GGUF_KEYS.fileType, { encoding: 'uint32', value: QUANTIZATION_RECIPES[recipe] })
+	metadata.set(GGUF_KEYS.quantizationVersion, { encoding: 'uint32', value: QUANTIZATION_VERSION })
+	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
+	if (alignment === undefined) {
+		throw new InferError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
+			code: 'ARGUMENT',
+			context: { key: GGUF_KEYS.alignment },
+		})
+	}
+	const planned: Array<{
+		readonly tensor: GGUFTensor
+		readonly sourceFormat: SafetensorsFormat
+		readonly targetFormat: GGUFFormat
+		readonly targetBytes: number
+		readonly offset: number
+	}> = []
+	let position = 0
+	for (let index = 0; index < header.tensors.length; index += 1) {
+		const tensor = header.tensors[index]
+		if (tensor === undefined) continue
+		const sourceFormat = SAFETENSORS_FORMATS.find((entry) => entry === tensor.format)
+		if (sourceFormat === undefined) {
+			throw new InferError(
+				`The base quantizer reads unquantized tensors (${SAFETENSORS_FORMATS.join(', ')}); tensor ${quoteFaultText(tensor.name)} is ${tensor.format}.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const targetFormat = resolveQuantizedFormat(
+			architecture,
+			tensor.name,
+			tensor.dimensions,
+			sourceFormat,
+			tied,
+			recipe,
+		)
+		const targetBytes = computeTensorBytes({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: targetFormat,
+			offset: position,
+		})
+		planned.push({ tensor, sourceFormat, targetFormat, targetBytes, offset: position })
+		position = alignOffset(position + targetBytes, alignment)
+	}
+	const records: readonly GGUFTensor[] = planned.map((entry) => ({
+		name: entry.tensor.name,
+		dimensions: entry.tensor.dimensions,
+		format: entry.targetFormat,
+		offset: entry.offset,
+	}))
+	checkGGUFTensors(records, position, alignment)
+	const rawHeader = joinBytes([
+		encodeGGUFNumbers('uint32', [GGUF_MAGIC, GGUF_VERSION]),
+		encodeGGUFBigInts('uint64', [BigInt(records.length), BigInt(metadata.size)]),
+		...Array.from(metadata, ([key, value]) =>
+			joinBytes([encodeGGUFString(key), encodeGGUFValue(value)]),
+		),
+		...records.map((tensor) => encodeGGUFTensor(tensor)),
+	])
+	const headerPaddedLength = alignOffset(rawHeader.length, alignment)
+	const total = headerPaddedLength + position
+	const headerChunk = new Uint8Array(headerPaddedLength)
+	headerChunk.set(rawHeader, 0)
+	checkSignal(signal, 'The base quantization')
+	progress?.(0, total)
+	yield headerChunk
+	progress?.(headerPaddedLength, total)
+	for (const entry of planned) {
+		const { tensor, sourceFormat, targetFormat, targetBytes, offset } = entry
+		const baseOffset = header.offset + tensor.offset
+		const sourceBytes = computeTensorBytes(tensor)
+		if (targetFormat === sourceFormat) {
+			for (let pos = 0; pos < sourceBytes; pos += chunk) {
+				checkSignal(signal, 'The base quantization')
+				const end = Math.min(pos + chunk, sourceBytes)
+				const expected = end - pos
+				const piece = await source.read(baseOffset + pos, expected, signal)
+				if (piece.byteLength !== expected) {
+					throw new InferError(
+						`The GGUF source returned ${piece.byteLength} bytes for ${quoteFaultText(tensor.name)}, fewer than the ${expected} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: { name: tensor.name, received: piece.byteLength, expected },
+						},
+					)
+				}
+				yield piece
+				progress?.(headerPaddedLength + offset + end, total)
+			}
+		} else {
+			const elemBytes = GGUF_BLOCKS[sourceFormat].bytes
+			const rowElements = tensor.dimensions[0] ?? 1
+			const totalRows = computeElements(tensor.dimensions) / rowElements
+			const sourceRowBytes = rowElements * elemBytes
+			const targetBlock = GGUF_BLOCKS[targetFormat]
+			const targetRowBytes = (rowElements / targetBlock.elements) * targetBlock.bytes
+			const stripRows = Math.max(1, Math.floor(chunk / Math.max(sourceRowBytes, targetRowBytes)))
+			for (let row = 0; row < totalRows; row += stripRows) {
+				checkSignal(signal, 'The base quantization')
+				const count = Math.min(stripRows, totalRows - row)
+				const expected = count * sourceRowBytes
+				const slice = await source.read(baseOffset + row * sourceRowBytes, expected, signal)
+				if (slice.byteLength !== expected) {
+					throw new InferError(
+						`The GGUF source returned ${slice.byteLength} bytes for ${quoteFaultText(tensor.name)}, fewer than the ${expected} bytes expected.`,
+						{
+							code: 'FORMAT',
+							context: { name: tensor.name, received: slice.byteLength, expected },
+						},
+					)
+				}
+				const widened = widenTensor(slice, sourceFormat)
+				yield targetFormat === 'F32'
+					? LITTLE_ENDIAN
+						? new Uint8Array(widened.buffer)
+						: encodeGGUFNumbers('float32', Array.from(widened))
+					: isQuantizationFormat(targetFormat)
+						? quantizeTensor(widened, targetFormat)
+						: slice
+				progress?.(headerPaddedLength + offset + (row + count) * targetRowBytes, total)
+			}
+		}
+		const alignedEnd = alignOffset(targetBytes, alignment)
+		const padding = alignedEnd - targetBytes
+		if (padding > 0) {
+			checkSignal(signal, 'The base quantization')
+			yield new Uint8Array(padding)
+			progress?.(headerPaddedLength + offset + alignedEnd, total)
+		}
+	}
 }
 
 /**

@@ -7,7 +7,10 @@ import type {
 	AdapterTarget,
 	ArchitectureScales,
 	BatchPage,
+	BaseImportSource,
+	BaseQuantizeInput,
 	BatchStats,
+	ByteSourceInterface,
 	CacheFormat,
 	CacheState,
 	CompactDither,
@@ -32,6 +35,8 @@ import type {
 	MaskInterface,
 	MaskState,
 	PrefillResult,
+	QuantizationFormat,
+	QuantizationRecipe,
 	RoundResult,
 	SchemaGrammar,
 	SchemaMaskState,
@@ -66,6 +71,7 @@ import {
 	isFloat32Array,
 	isFunction,
 	isInteger,
+	isMap,
 	isNonEmptyString,
 	isNonNegativeInteger,
 	isNull,
@@ -85,6 +91,7 @@ import {
 	unionOf,
 } from '@orkestrel/contract'
 import { PDF_GRID_PRESET_TOKENS } from '@orkestrel/pdf'
+import { isTimeoutSignal } from '@orkestrel/timeout'
 import {
 	ADAPTER_GROUPS,
 	ADAPTER_SLOTS,
@@ -95,6 +102,8 @@ import {
 	FORWARD_RUNTIMES,
 	GGUF_FORMATS,
 	INFER_ERROR_CODES,
+	QUANTIZATION_FORMATS,
+	QUANTIZATION_RECIPES,
 	SECTION_FORMATS,
 	SECTION_TARGETS,
 	SECTION_TARGET_SUFFIXES,
@@ -1847,6 +1856,116 @@ export function isForwardRequest(value: unknown): value is ForwardRequest {
 				['target', 'input'],
 			)(value) &&
 			(value.command !== 'abort' || value.target !== undefined),
+	)
+}
+
+/**
+ * Checks whether a value satisfies the structural `ByteSourceInterface` contract (an object carrying
+ * a non-negative integer `size` and a `read` function).
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `ByteSourceInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isByteSource(null) // false
+ * ```
+ */
+export function isByteSource(value: unknown): value is ByteSourceInterface {
+	return holds(
+		() =>
+			isObject(value) &&
+			isNonNegativeInteger(Reflect.get(value, 'size')) &&
+			isFunction(Reflect.get(value, 'read')),
+	)
+}
+
+/**
+ * Checks whether a value is a `BaseImportSource` (`{ layout: 'single', weights }` or
+ * `{ layout: 'sharded', index, shards }`) whose byte sources satisfy `isByteSource`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `BaseImportSource`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isBaseImportSource(null) // false
+ * ```
+ */
+export function isBaseImportSource(value: unknown): value is BaseImportSource {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		if (value.layout === 'single') return isByteSource(value.weights)
+		if (value.layout === 'sharded') {
+			return (
+				isString(value.index) &&
+				isMap(value.shards) &&
+				value.shards.size > 0 &&
+				Array.from(value.shards.entries()).every(
+					([key, source]) => isNonEmptyString(key) && isByteSource(source),
+				)
+			)
+		}
+		return false
+	})
+}
+
+/**
+ * Checks whether a value is a named GGUF quantization recipe (`'Q8_0'` or `'Q4_K_M'`).
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a member of `QUANTIZATION_RECIPES`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isQuantizationRecipe('Q4_K_M') // true
+ * ```
+ */
+export function isQuantizationRecipe(value: unknown): value is QuantizationRecipe {
+	return isString(value) && Object.hasOwn(QUANTIZATION_RECIPES, value)
+}
+
+/**
+ * Checks whether a value is a quantized GGUF tensor format emitted by the quantizer.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is one of `QUANTIZATION_FORMATS`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isQuantizationFormat('Q6_K') // true
+ * ```
+ */
+export function isQuantizationFormat(value: unknown): value is QuantizationFormat {
+	return isString(value) && QUANTIZATION_FORMATS.some((entry) => entry === value)
+}
+
+/**
+ * Checks whether a value satisfies the `BaseQuantizeInput` structure (`{ source, recipe, chunk?,
+ * progress?, signal? }`) with total untrusted-Proxy safety.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `BaseQuantizeInput`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isBaseQuantizeInput(null) // false
+ * ```
+ */
+export function isBaseQuantizeInput(value: unknown): value is BaseQuantizeInput {
+	return holds(() =>
+		recordOf(
+			{
+				source: isByteSource,
+				recipe: isQuantizationRecipe,
+				chunk: (chunk: unknown): chunk is number =>
+					isPositiveInteger(chunk) && isSafeInteger(chunk),
+				progress: (progress: unknown): progress is NonNullable<BaseQuantizeInput['progress']> =>
+					isFunction(progress),
+				signal: isTimeoutSignal,
+			},
+			['chunk', 'progress', 'signal'],
+		)(value),
 	)
 }
 

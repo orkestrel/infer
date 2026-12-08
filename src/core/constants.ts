@@ -856,6 +856,46 @@ export const GGUF_BLOCKS = Object.freeze({
 >)
 
 /**
+ * Holds the quantization version tag written to `general.quantization_version`, mirroring
+ * llama.cpp's `GGML_QNT_VERSION`.
+ *
+ * @example
+ * ```ts
+ * QUANTIZATION_VERSION // 2
+ * ```
+ */
+export const QUANTIZATION_VERSION = 2
+
+/**
+ * Maps each named GGUF quantization recipe to the `general.file_type` code it stores (`MOSTLY_Q8_0`
+ * = 7, `MOSTLY_Q4_K_M` = 15 in llama.cpp).
+ *
+ * @example
+ * ```ts
+ * QUANTIZATION_RECIPES.Q4_K_M // 15
+ * ```
+ */
+export const QUANTIZATION_RECIPES = Object.freeze({
+	Q8_0: 7,
+	Q4_K_M: 15,
+} as const)
+
+/**
+ * Lists the quantized tensor formats written by the GGUF quantizer.
+ *
+ * @example
+ * ```ts
+ * QUANTIZATION_FORMATS.includes('Q4_K') // true
+ * ```
+ */
+export const QUANTIZATION_FORMATS = Object.freeze([
+	'Q8_0',
+	'Q5_0',
+	'Q4_K',
+	'Q6_K',
+] as const satisfies readonly GGUFFormat[])
+
+/**
  * Maps each format a weight matrix keeps in the kernel memory to the format its multiply's
  * activations take.
  *
@@ -1009,7 +1049,8 @@ export const GGUF_HEADER_LIMIT = 268_435_456
  * `tokenizer.ggml.token_type`; `begin`, `end`, `turn`, and `message` mirror the `bos_token_id`,
  * `eos_token_id`, `eot_token_id`, and `eom_token_id` keys, the beginning-of-sequence,
  * end-of-sequence, end-of-turn, and end-of-message ids; `prepend` mirrors
- * `tokenizer.ggml.add_bos_token`; and `template` mirrors `tokenizer.chat_template`.
+ * `tokenizer.ggml.add_bos_token`; `template` mirrors `tokenizer.chat_template`; `fileType` mirrors
+ * `general.file_type`; and `quantizationVersion` mirrors `general.quantization_version`.
  *
  * @example
  * ```ts
@@ -1019,6 +1060,8 @@ export const GGUF_HEADER_LIMIT = 268_435_456
 export const GGUF_KEYS = Object.freeze({
 	architecture: 'general.architecture',
 	alignment: 'general.alignment',
+	fileType: 'general.file_type',
+	quantizationVersion: 'general.quantization_version',
 	model: 'tokenizer.ggml.model',
 	pre: 'tokenizer.ggml.pre',
 	tokens: 'tokenizer.ggml.tokens',
@@ -1533,6 +1576,125 @@ export const SAFETENSORS_INDEX = 'model.safetensors.index.json'
  * ```
  */
 export const LLAMA_BOOKKEEPING: readonly RegExp[] = Object.freeze([/\.rotary_emb\.inv_freq$/])
+
+/**
+ * Holds the context length the importer records when a Hugging Face Qwen3.5 configuration declares
+ * no `max_position_embeddings`.
+ *
+ * @example
+ * ```ts
+ * QWEN35_CONTEXT // 262144
+ * ```
+ */
+export const QWEN35_CONTEXT = 262_144
+
+/**
+ * Holds the rotary frequency base a Qwen3.5 configuration implies when its `rope_theta` key is
+ * absent.
+ *
+ * @example
+ * ```ts
+ * QWEN35_THETA // 10000000
+ * ```
+ */
+export const QWEN35_THETA = 10_000_000
+
+/**
+ * Holds the Hugging Face `Split` regular expression source that identifies the Qwen3.5
+ * pre-tokenizer (`tokenizer.ggml.pre = 'qwen35'`).
+ *
+ * @example
+ * ```ts
+ * typeof QWEN35_SPLIT_PATTERN // 'string'
+ * ```
+ */
+export const QWEN35_SPLIT_PATTERN: string =
+	"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+/**
+ * Maps each Hugging Face Qwen3.5 text-decoder tensor suffix outside the blocks to its GGUF name.
+ *
+ * @remarks
+ * Prefixed with `model.language_model.` in multimodal `qwen3_5` checkpoints and `model.` in
+ * text-only `qwen3_5_text` checkpoints, except `lm_head.weight` which sits at root.
+ *
+ * @example
+ * ```ts
+ * QWEN35_TENSORS['embed_tokens.weight'] // 'token_embd.weight'
+ * ```
+ */
+export const QWEN35_TENSORS = Object.freeze({
+	'embed_tokens.weight': 'token_embd.weight',
+	'norm.weight': 'output_norm.weight',
+	'lm_head.weight': 'output.weight',
+} as const)
+
+/**
+ * Maps each Hugging Face Qwen3.5 decoder-block tensor suffix to its GGUF suffix, split by block
+ * mixer (`attention` or `delta`), in canonical GGUF order.
+ *
+ * @example
+ * ```ts
+ * Object.keys(QWEN35_BLOCK_TENSORS.delta).length // 14
+ * ```
+ */
+export const QWEN35_BLOCK_TENSORS = Object.freeze({
+	attention: Object.freeze({
+		'input_layernorm.weight': 'attn_norm.weight',
+		'self_attn.q_proj.weight': 'attn_q.weight',
+		'self_attn.k_proj.weight': 'attn_k.weight',
+		'self_attn.v_proj.weight': 'attn_v.weight',
+		'self_attn.q_norm.weight': 'attn_q_norm.weight',
+		'self_attn.k_norm.weight': 'attn_k_norm.weight',
+		'self_attn.o_proj.weight': 'attn_output.weight',
+		'post_attention_layernorm.weight': 'post_attention_norm.weight',
+		'mlp.gate_proj.weight': 'ffn_gate.weight',
+		'mlp.up_proj.weight': 'ffn_up.weight',
+		'mlp.down_proj.weight': 'ffn_down.weight',
+	} as const),
+	delta: Object.freeze({
+		'input_layernorm.weight': 'attn_norm.weight',
+		'linear_attn.in_proj_qkv.weight': 'attn_qkv.weight',
+		'linear_attn.in_proj_z.weight': 'attn_gate.weight',
+		'linear_attn.in_proj_b.weight': 'ssm_beta.weight',
+		'linear_attn.in_proj_a.weight': 'ssm_alpha.weight',
+		'linear_attn.conv1d.weight': 'ssm_conv1d.weight',
+		'linear_attn.dt_bias': 'ssm_dt.bias',
+		'linear_attn.A_log': 'ssm_a',
+		'linear_attn.norm.weight': 'ssm_norm.weight',
+		'linear_attn.out_proj.weight': 'ssm_out.weight',
+		'post_attention_layernorm.weight': 'post_attention_norm.weight',
+		'mlp.gate_proj.weight': 'ffn_gate.weight',
+		'mlp.up_proj.weight': 'ffn_up.weight',
+		'mlp.down_proj.weight': 'ffn_down.weight',
+	} as const),
+})
+
+/**
+ * Lists the patterns of non-decoder and bookkeeping tensors a Hugging Face Qwen3.5 checkpoint can
+ * store (`*.rotary_emb.inv_freq`, `model.visual.*` / `visual.*`, and `mtp.*`), which the text-decoder
+ * importer drops.
+ *
+ * @example
+ * ```ts
+ * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('mtp.fc.weight')) // true
+ * ```
+ */
+export const QWEN35_BOOKKEEPING: readonly RegExp[] = Object.freeze([
+	/\.rotary_emb\.inv_freq$/,
+	/^(?:model\.)?visual\./,
+	/^mtp\./,
+])
+
+/**
+ * Holds the default maximum slice length, in bytes, streamed per chunk by `streamBase`.
+ *
+ * @example
+ * ```ts
+ * IMPORT_CHUNK // 4194304
+ * ```
+ */
+export const IMPORT_CHUNK = 4 * 1024 * 1024
 
 /**
  * Holds the number of activation rows the WebAssembly multiply walks per token tile.
