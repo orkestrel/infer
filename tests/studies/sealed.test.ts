@@ -157,7 +157,7 @@ describe('the three profiles of the fresh set', () => {
 			expect(profile.provider?.digest.model).toBe(file.inventory)
 			const settings = readStudyGenerationSettings(profile)
 			expect(settings.digest).toBe(file.blob)
-			expect(settings.store).toBe('tmp/ref/ollama-smollm2/store')
+			expect(settings.store).toBe('tmp/studies/store')
 			const port = Number(new URL(profile.provider?.url ?? '').port)
 			expect(port).toBeGreaterThan(0)
 			expect([11434, 11436]).not.toContain(port)

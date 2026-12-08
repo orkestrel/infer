@@ -38,7 +38,7 @@
 		"think": false
 	},
 	"settings": {
-		"store": "tmp/ref/ollama-smollm2/store",
+		"store": "tmp/studies/store",
 		"digest": "40f7094960b6ede829145d102ca79451b364b27d9d8694d4406e002024cff357",
 		"limit": 2048,
 		"predict": 32,

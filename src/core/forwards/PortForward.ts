@@ -36,7 +36,6 @@ import type {
 	ShiftCommand,
 } from '../types.js'
 import {
-	instanceOf,
 	isArray,
 	isFiniteNumber,
 	isFunction,
@@ -51,6 +50,7 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
+import { isTimeoutSignal } from '@orkestrel/timeout'
 import { FORWARD_IMAGE_LIMIT } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
@@ -167,7 +167,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 				adapter: optionalOption(isString),
 				patch: optionalOption(isString),
 				stop: optionalOption(isSharedArrayBuffer),
-				signal: optionalOption(instanceOf(AbortSignal)),
+				signal: optionalOption(isTimeoutSignal),
 				terminate: optionalOption((value): value is NonNullable<PortForwardOptions['terminate']> =>
 					isFunction(value),
 				),
