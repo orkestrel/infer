@@ -58,6 +58,7 @@ import type {
 	SpanMaskState,
 	StackedTarget,
 	StepReading,
+	ThinkOptions,
 	ThreadProgram,
 	TokenSpan,
 	TrainAdapterPlan,
@@ -270,6 +271,30 @@ export function isLogitBias(value: unknown): value is Readonly<Record<number, nu
  */
 export function isThinkingReplay(value: unknown): value is ThinkingReplay {
 	return value === 'none' || value === 'turn' || value === 'all'
+}
+
+/**
+ * Checks whether a value is a valid `ThinkOptions` record with an optional non-negative safe
+ * integer `limit`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ThinkOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isThinkOptions({ limit: 128 }) // true
+ * isThinkOptions({ limit: -1 }) // false
+ * ```
+ */
+export function isThinkOptions(value: unknown): value is ThinkOptions {
+	return holds(() =>
+		recordOf(
+			{
+				limit: andOf(isNonNegativeInteger, isSafeInteger),
+			},
+			['limit'],
+		)(value),
+	)
 }
 
 /**

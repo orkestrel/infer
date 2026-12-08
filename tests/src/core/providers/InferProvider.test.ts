@@ -1415,4 +1415,127 @@ describe('InferProvider', () => {
 		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaA })
 		expect(indexCalls.count - beforeEvictedRepeat).toBeGreaterThanOrEqual(vocabulary)
 	})
+
+	it('honors ThinkOptions limit beside a schema, zero limit, empty record, per-call override, and invalid ThinkOptions refusal', async () => {
+		const options = await createBackboneOptions(HYBRID_CHAT, 128)
+		const innerForward = new KernelForward(pickKernelForwardOptions(options))
+		const vocabulary = options.context.architecture.vocabulary
+		const closeTokens = Array.from(options.tokenizer.encode('</think>'))
+		const thinkBytes = Array.from(options.tokenizer.encode('reason'))
+		const colonTokens = Array.from(options.tokenizer.encode(':'))
+		const trueTokens = Array.from(options.tokenizer.encode('true'))
+		const schema = {
+			type: 'object',
+			properties: { answer: { type: 'boolean' } },
+			required: ['answer'],
+			additionalProperties: false,
+		} as const
+		const contract = createContract(schemaToShape(schema))
+
+		// Fallback emits thinkBytes[0] ('r') repeatedly; think: { limit: 2 } forces </think> after 2 tokens.
+		const limitedForward = createScriptedMaskForward(
+			createSelectionForward(innerForward).forward,
+			vocabulary,
+			[
+				[colonTokens, trueTokens[0] ?? 0],
+				[[trueTokens[0] ?? 0], trueTokens[1] ?? 0],
+				[[trueTokens[0] ?? 0, trueTokens[1] ?? 0], trueTokens[2] ?? 0],
+				[[trueTokens[1] ?? 0, trueTokens[2] ?? 0], trueTokens[3] ?? 0],
+			],
+			thinkBytes[0] ?? 0,
+		)
+		const limitedBackbone = new Backbone({ ...options, forward: limitedForward.forward })
+		onTestFinished(() => limitedBackbone.destroy())
+
+		const limitedProvider = new InferProvider({
+			backbone: limitedBackbone,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			think: { limit: 2 },
+		})
+		const limitedResult = await limitedProvider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			schema,
+		})
+		expect(limitedResult.thinking).toBe('rr')
+		expect(admitValue(contract, parseJSON(limitedResult.content)).success).toBe(true)
+
+		// Per-call think: false overrides constructor think: { limit: 2 } and bypasses SpanMask.
+		const overriddenResult = await limitedProvider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			schema,
+			think: false,
+		})
+		expect(overriddenResult.thinking).toBeUndefined()
+		expect(admitValue(contract, parseJSON(overriddenResult.content)).success).toBe(true)
+
+		// think: { limit: 0 } immediately forces </think> with zero free-phase reasoning tokens.
+		const zeroLimitProvider = new InferProvider({
+			backbone: limitedBackbone,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			think: { limit: 0 },
+		})
+		const zeroLimitResult = await zeroLimitProvider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			schema,
+		})
+		expect(zeroLimitResult.thinking).toBeUndefined()
+		expect(admitValue(contract, parseJSON(zeroLimitResult.content)).success).toBe(true)
+
+		// think: {} enables unbounded reasoning beside a schema (same as think: true).
+		const unboundedForward = createScriptedMaskForward(
+			createSelectionForward(innerForward).forward,
+			vocabulary,
+			[
+				[[thinkBytes[0] ?? 0], thinkBytes[1] ?? 0],
+				[[thinkBytes[1] ?? 0], closeTokens[0] ?? 0],
+				[[thinkBytes[1] ?? 0, closeTokens[0] ?? 0], closeTokens[1] ?? 0],
+				[[closeTokens[0] ?? 0, closeTokens[1] ?? 0], closeTokens[2] ?? 0],
+				[[closeTokens[1] ?? 0, closeTokens[2] ?? 0], closeTokens[3] ?? 0],
+				[[closeTokens[2] ?? 0, closeTokens[3] ?? 0], closeTokens[4] ?? 0],
+				[[closeTokens[3] ?? 0, closeTokens[4] ?? 0], closeTokens[5] ?? 0],
+				[[closeTokens[4] ?? 0, closeTokens[5] ?? 0], closeTokens[6] ?? 0],
+				[[closeTokens[5] ?? 0, closeTokens[6] ?? 0], closeTokens[7] ?? 0],
+				[colonTokens, trueTokens[0] ?? 0],
+				[[trueTokens[0] ?? 0], trueTokens[1] ?? 0],
+				[[trueTokens[0] ?? 0, trueTokens[1] ?? 0], trueTokens[2] ?? 0],
+				[[trueTokens[1] ?? 0, trueTokens[2] ?? 0], trueTokens[3] ?? 0],
+			],
+			thinkBytes[0] ?? 0,
+		)
+		const unboundedBackbone = new Backbone({ ...options, forward: unboundedForward.forward })
+		onTestFinished(() => unboundedBackbone.destroy())
+		const unboundedProvider = new InferProvider({
+			backbone: unboundedBackbone,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			think: {},
+		})
+		const unboundedResult = await unboundedProvider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			schema,
+		})
+		expect(unboundedResult.thinking).toBe('re')
+		expect(admitValue(contract, parseJSON(unboundedResult.content)).success).toBe(true)
+
+		// Invalid ThinkOptions values refuse with ARGUMENT before constructing.
+		for (const badLimit of [-1, 1.5, Number.NaN]) {
+			const err = captureError(
+				() =>
+					new InferProvider({
+						backbone: limitedBackbone,
+						format: createQwen35Format(),
+						think: { limit: badLimit },
+					}),
+			)
+			expect(isInferError(err) && err.code).toBe('ARGUMENT')
+		}
+		const extraKeyError = captureError(() =>
+			Reflect.construct(InferProvider, [
+				{
+					backbone: limitedBackbone,
+					format: createQwen35Format(),
+					think: { extra: 1 },
+				},
+			]),
+		)
+		expect(isInferError(extraKeyError) && extraKeyError.code).toBe('ARGUMENT')
+	})
 })

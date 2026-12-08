@@ -48,6 +48,7 @@ import {
 	isSchemaMaskState,
 	isSeed,
 	isShiftOptions,
+	isThinkOptions,
 	isSpanMaskState,
 	isStop,
 	isTemperature,
@@ -570,6 +571,29 @@ describe('isThinkingReplay', () => {
 		expect(['none', 'turn', 'all'].every((value) => isThinkingReplay(value))).toBe(true)
 		expect(
 			['full', '', null, 1, ...createHostileValues()].some((value) => isThinkingReplay(value)),
+		).toBe(false)
+	})
+})
+
+describe('isThinkOptions', () => {
+	it('admits valid think option records and refuses invalid bounds or extra keys', () => {
+		expect([{}, { limit: 0 }, { limit: 128 }].every((value) => isThinkOptions(value))).toBe(true)
+		expect(
+			[
+				{ limit: -1 },
+				{ limit: 1.5 },
+				{ limit: Number.NaN },
+				{ limit: Number.POSITIVE_INFINITY },
+				{ limit: '2' },
+				{ limit: 2, extra: true },
+				{ extra: 1 },
+				null,
+				true,
+				false,
+				...createHostileValues().filter(
+					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
+				),
+			].some((value) => isThinkOptions(value)),
 		).toBe(false)
 	})
 })

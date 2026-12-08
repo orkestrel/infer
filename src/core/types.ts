@@ -5297,6 +5297,19 @@ export interface ChatTemplateOptions {
 }
 
 /**
+ * Configures reasoning behavior when passed as `InferProviderOptions.think`.
+ *
+ * @example
+ * ```ts
+ * const options: ThinkOptions = { limit: 128 }
+ * ```
+ */
+export interface ThinkOptions {
+	/** Holds the maximum free-phase reasoning tokens emitted before forcing `</think>` beside a schema. */
+	readonly limit?: number
+}
+
+/**
  * Configures an infer provider: identity, model override, backbone or scheduler, template or format,
  * encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter,
  * truncation, and timeout.
@@ -5349,8 +5362,8 @@ export interface InferProviderOptions {
 	readonly limit?: number
 	/** Holds the strings that end a call's text; mirrors Ollama's `stop` option. */
 	readonly stop?: readonly string[]
-	/** Holds the default reasoning switch overridden by per-call `ProviderStreamOptions.think`. */
-	readonly think?: boolean
+	/** Holds the default reasoning switch or limit configuration overridden by per-call `ProviderStreamOptions.think`. */
+	readonly think?: boolean | ThinkOptions
 	/** Holds the stored-thinking replay policy exposed on `ProviderInterface.replay`. */
 	readonly replay?: ThinkingReplay
 	/** Holds optional context-shift settings forwarded to each generation. */

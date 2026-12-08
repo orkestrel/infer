@@ -932,6 +932,7 @@ describe('src core entry', () => {
 				'isLogitBias',
 				'isMinP',
 				'isShiftOptions',
+				'isThinkOptions',
 				'isThinkingReplay',
 				'penalizeLogits',
 				'truncateSequence',

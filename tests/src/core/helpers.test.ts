@@ -9085,6 +9085,9 @@ describe('checkProviderOptions', () => {
 				truncate: true,
 				timeout: 5_000,
 			},
+			{ think: {} },
+			{ think: { limit: 0 } },
+			{ think: { limit: 16 } },
 		]) {
 			expect(() => checkProviderOptions(options)).not.toThrow()
 		}
@@ -9114,6 +9117,18 @@ describe('checkProviderOptions', () => {
 		expect(captureError(() => checkProviderOptions({ model: '' }))).toMatchObject({
 			code: 'ARGUMENT',
 			context: { model: '' },
+		})
+		for (const think of [{ limit: -1 }, { limit: 1.5 }, { limit: Number.NaN }]) {
+			expect(captureError(() => checkProviderOptions({ think }))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { think },
+			})
+		}
+		expect(
+			captureError(() => Reflect.apply(checkProviderOptions, undefined, [{ think: { extra: 1 } }])),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { think: { extra: 1 } },
 		})
 		expect(
 			captureError(() =>

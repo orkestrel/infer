@@ -482,6 +482,7 @@ import {
 	isStackedTarget,
 	isStop,
 	isTemperature,
+	isThinkOptions,
 	isThinkingReplay,
 	isThreadProgram,
 	isTopP,
@@ -25025,8 +25026,8 @@ export function checkProviderOptions(
 			],
 			[
 				{ think: options.think },
-				options.think === undefined || isBoolean(options.think),
-				`its think is ${String(options.think)}, not a boolean`,
+				options.think === undefined || isBoolean(options.think) || isThinkOptions(options.think),
+				'its think is neither a boolean nor a ThinkOptions record carrying a non-negative safe integer limit',
 			],
 			[
 				{ replay: options.replay },

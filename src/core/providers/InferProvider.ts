@@ -24,6 +24,7 @@ import type {
 	SamplerOptions,
 	SchemaDocument,
 	ShiftOptions,
+	ThinkOptions,
 	TokenizerInterface,
 } from '../types.js'
 import {
@@ -70,6 +71,7 @@ import {
 	truncateSequence,
 } from '../helpers.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
+import { isThinkOptions } from '../validators.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
 import { SpanMask } from '../masks/SpanMask.js'
 import { Sampler } from '../samplers/Sampler.js'
@@ -104,7 +106,10 @@ import { Sampler } from '../samplers/Sampler.js'
  * with the texts of the tokenizer's `begin` and `end` tokens as `bos_token` and `eos_token` (passing
  * `enableThinking` when `think` is set), and routes each settled piece of text through
  * `@orkestrel/agent`'s `createThinkSplitter()` so `<think>…</think>` spans separate cleanly into
- * `thinking` and `content` deltas and join into `result.thinking` and `result.content`. `generate`
+ * `thinking` and `content` deltas and join into `result.thinking` and `result.content`. When `think`
+ * is passed as a `ThinkOptions` record, reasoning defaults to enabled and an optional non-negative
+ * safe integer `limit` bounds the free-phase tokens before `SpanMask` forces `</think>` beside a
+ * schema when no per-call `think` override is passed. `generate`
  * returns the result alone. The result's `usage` counts the prompt's rows, one
  * per token and one per image token, and the generated tokens, an end-of-generation draw included,
  * as `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
@@ -144,6 +149,7 @@ export class InferProvider implements ProviderInterface {
 	readonly #stop: readonly string[]
 	readonly #stopTables: readonly Int32Array[]
 	readonly #think: boolean | undefined
+	readonly #thinkLimit: number | undefined
 	readonly #replay: ThinkingReplay
 	readonly #shift: ShiftOptions | undefined
 	readonly #drafter: DrafterInterface | undefined
@@ -182,7 +188,9 @@ export class InferProvider implements ProviderInterface {
 				sampler: optionalOption((value): value is SamplerOptions => isRecord(value)),
 				limit: optionalOption(isNumber),
 				stop: optionalOption((value): value is readonly string[] => isArray(value)),
-				think: optionalOption(isBoolean),
+				think: optionalOption(
+					(value): value is boolean | ThinkOptions => isBoolean(value) || isRecord(value),
+				),
 				replay: optionalOption((value): value is ThinkingReplay => isString(value)),
 				shift: optionalOption((value): value is ShiftOptions => isRecord(value)),
 				drafter: optionalOption(
@@ -230,7 +238,9 @@ export class InferProvider implements ProviderInterface {
 		this.#limit = resolved.limit
 		this.#stop = [...(resolved.stop ?? [])]
 		this.#stopTables = this.#stop.map((stop) => InferProvider.#buildStopTable(stop))
-		this.#think = resolved.think
+		this.#think =
+			resolved.think === undefined ? undefined : isBoolean(resolved.think) ? resolved.think : true
+		this.#thinkLimit = isThinkOptions(resolved.think) ? resolved.think.limit : undefined
 		this.#replay = resolved.replay ?? 'none'
 		this.#shift = resolved.shift === undefined ? undefined : pickDefined(resolved.shift)
 		this.#drafter = resolved.drafter
@@ -324,7 +334,8 @@ export class InferProvider implements ProviderInterface {
 		const prefill = last?.role === 'assistant' && last.content !== ''
 		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
 		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
-		const mask = this.#resolveGenerationMask(schemaMask, think, prefill, tokenizer)
+		const thinkLimit = options?.think === undefined ? this.#thinkLimit : undefined
+		const mask = this.#resolveGenerationMask(schemaMask, think, thinkLimit, prefill, tokenizer)
 		const settings: ChatFormatOptions = {
 			...(think === undefined ? {} : { think }),
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
@@ -501,6 +512,7 @@ export class InferProvider implements ProviderInterface {
 	#resolveGenerationMask(
 		schemaMask: SchemaMask | undefined,
 		think: boolean | undefined,
+		thinkLimit: number | undefined,
 		prefill: boolean,
 		tokenizer: TokenizerInterface,
 	): MaskInterface | undefined {
@@ -522,7 +534,7 @@ export class InferProvider implements ProviderInterface {
 				{ code: 'ARGUMENT', context: { think: true, schema: true } },
 			)
 		}
-		return new SpanMask({ inner: schemaMask, open })
+		return new SpanMask({ inner: schemaMask, open, ...pickDefined({ limit: thinkLimit }) })
 	}
 
 	// Compiles the template option, or the base file's template when the options hold none.
