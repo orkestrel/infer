@@ -1726,7 +1726,7 @@ export const PROVIDER_MATRIX_REQUESTS: readonly MatrixValue[] = Object.freeze([
 	'schema',
 	'tools',
 	'think',
-	'conflict',
+	'spanned',
 	'images',
 	'stream',
 	'truncate',
@@ -1939,7 +1939,7 @@ export async function runProviderMatrixCell(
 				? { schema: { type: 'object' } }
 				: request === 'think'
 					? { think: true }
-					: request === 'conflict'
+					: request === 'spanned'
 						? { think: true, schema: { type: 'object' } }
 						: undefined
 		const controller = new AbortController()
