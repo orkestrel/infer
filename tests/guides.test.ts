@@ -72,6 +72,8 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'Math.abs(dithered.reduce((sum, value) => sum + value, 0) / values.length - (1 + 2 ** -9)) < 5e-4 // true',
 	'Math.fround(Math.exp(totalLog)) === 0 // true: cumulative chunk decay underflows single precision',
 	'Number.isFinite(out[0]) && Math.abs(dAlphaRaw[DELTA_WY_CHUNK - 1] ?? 0) > 1e-3 // true',
+	'decoded.width === 32 && decoded.height === 32 // true',
+	'decoded.samples.length === 32 * 32 * 3 // true',
 ])
 
 await new GuideCommand({
@@ -94,6 +96,7 @@ await new GuideCommand({
 		backwardDeltaLogDecay,
 		backwardDeltaWY,
 		buildCompletion,
+		buildDeflateIndex,
 		buildGGUF,
 		buildHeadGGUF,
 		computeActivationOffset,
@@ -103,9 +106,11 @@ await new GuideCommand({
 		computeSectionOrdinal,
 		computeSignature,
 		CONTROL_SLOTS,
+		countDeflateSymbols,
 		createBackbone,
 		createChatTemplate,
 		createDeltaWYScratch,
+		createDiffuser,
 		createEncoder,
 		createHead,
 		createHTTPSource,
@@ -117,11 +122,15 @@ await new GuideCommand({
 		createThreadDeadline,
 		createThreadExecutor,
 		decodeCompactTensor,
+		decodePNG,
 		DELTA_WY_CHUNK,
 		digestBytes,
 		encodeCompactTensor,
 		encodePDFPages,
+		encodePNG,
 		encodeProviderPrompt,
+		expandDeflateLevel,
+		findDeflateMatch,
 		forwardDeltaWY,
 		GGUF_ALIGNMENT,
 		GGUF_MAGIC,
@@ -131,6 +140,8 @@ await new GuideCommand({
 		joinBytes,
 		KERNEL_PROGRAM,
 		MemorySource,
+		mergeDeflateLevel,
+		packDeflateBits,
 		readArchitecture,
 		readGGUFHeader,
 		renderPDFImages,
@@ -141,6 +152,7 @@ await new GuideCommand({
 	const { createWebThreadHost } = await import('@src/browser')
 	const {
 		buildConfigJSON,
+		buildDiffuserFixture,
 		buildHandGGUF,
 		buildHeadFixture,
 		buildFixtureSafetensors,
@@ -914,6 +926,46 @@ await new GuideCommand({
 			expect(Number.isFinite(out[0]) && Math.abs(dAlphaRaw[DELTA_WY_CHUNK - 1] ?? 0) > 1e-3).toBe(
 				true,
 			)
+		})
+
+		it('executes the deflate helper calls shown in the API example fence without error', () => {
+			const rawData = Uint8Array.of(1, 2, 3, 4)
+			const [packed, carryBits, carryCount] = packDeflateBits([
+				(0b101 << 5) | 3,
+				(0b11011 << 5) | 5,
+			])
+			expect(Array.from(packed)).toStrictEqual([0xdd])
+			expect([carryBits, carryCount]).toStrictEqual([0, 0])
+			expect(countDeflateSymbols(rawData, rawData.length, 256)[1]).toBe(1)
+			const leaves = [
+				[1, 0, -1, -1],
+				[2, 1, -1, -1],
+			] as const
+			const levels = mergeDeflateLevel(leaves, [leaves], 1)
+			expect(expandDeflateLevel(levels, 0, [0, 1])).toStrictEqual([0, 1])
+			const [byHash, byPos] = buildDeflateIndex(rawData)
+			expect(findDeflateMatch(rawData, 0, byHash, byPos)).toStrictEqual([0, 0])
+		})
+
+		it('generates a seeded raster through createDiffuser and round-trips it through encodePNG and decodePNG', async () => {
+			const bundle = buildDiffuserFixture('sdxs', 'F16', 11)
+			const diffuser = await createDiffuser(bundle.source, { limit: 64, strict: true })
+			try {
+				const result = await diffuser.generate({
+					prompt: 'a red apple',
+					width: 32,
+					height: 32,
+					steps: 1,
+					seed: 42,
+				})
+				const png = encodePNG(result.raster)
+				const decoded = decodePNG(png)
+				expect(decoded.width === 32 && decoded.height === 32).toBe(true)
+				expect(decoded.samples.length === 32 * 32 * 3).toBe(true)
+				expect(decoded.samples).toStrictEqual(result.raster.samples)
+			} finally {
+				await diffuser.destroy()
+			}
 		})
 	})
 })

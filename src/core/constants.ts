@@ -7,6 +7,7 @@ import type {
 	BackwardEntryMap,
 	BackwardPassProgram,
 	DeltaLayout,
+	DiffuserProgram,
 	GGUFFormat,
 	PassEntryMap,
 	PassFamily,
@@ -29,12 +30,15 @@ import {
 	createWGSLStruct,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
+	WGSL_COMPENSATED,
 	WGSL_FLOAT,
 	WGSL_HALF,
 	WGSL_JOIN,
 	WGSL_MATH,
 	WGSL_PEAK,
 	WGSL_PLACE,
+	WGSL_RANDOM,
+	WGSL_SPECIAL,
 	WGSL_SUM,
 	WGSL_TILE,
 } from '@orkestrel/wgsl'
@@ -1304,6 +1308,22 @@ export const DIGIT_PATTERN = /\p{N}/gu
  */
 export const QWEN35_PATTERN =
 	/(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu
+
+/**
+ * Holds the pre-tokenization pattern a CLIP word-boundary BPE tokenizer splits text with.
+ *
+ * @remarks
+ * Mirrors the `pat` regular expression of OpenAI CLIP's `simple_tokenizer.py` and the Hugging Face
+ * `CLIPTokenizer` pre-tokenizer: embedded boundary tokens, lowercase English contractions, runs of
+ * letters, individual digits, and runs of non-whitespace symbols.
+ *
+ * @example
+ * ```ts
+ * Array.from("cat's 42".matchAll(CLIP_PATTERN), (match) => match[0]) // ['cat', "'s", '4', '2']
+ * ```
+ */
+export const CLIP_PATTERN =
+	/<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|\p{L}+|\p{N}|[^\s\p{L}\p{N}]+/gu
 
 /**
  * Maps each `tokenizer.ggml.pre` value the tokenizer reads to the patterns it splits text with, in
@@ -16439,3 +16459,1230 @@ var<workgroup> parts: array<f32, 1024>;
 		}),
 	}),
 })
+
+/**
+ * Holds the RFC 1950 Adler-32 prime modulus.
+ *
+ * @example
+ * ```ts
+ * PNG_ADLER_BASE // 65521
+ * ```
+ */
+export const PNG_ADLER_BASE = 65521
+
+/**
+ * Lists the five PNG scanline filter codes defined by the PNG specification.
+ *
+ * @example
+ * ```ts
+ * PNG_FILTERS.includes(4) // true
+ * ```
+ */
+export const PNG_FILTERS = Object.freeze([0, 1, 2, 3, 4] as const)
+
+/**
+ * Bounds the LZ77 sliding window for pure-TypeScript deflate compression at 32 KiB.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_WINDOW // 32768
+ * ```
+ */
+export const DEFLATE_WINDOW = 32_768
+
+/**
+ * Bounds the byte size of one uncompressed or per-chunk deflate block at 65,535 bytes.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_BLOCK // 65535
+ * ```
+ */
+export const DEFLATE_BLOCK = 65_535
+
+/**
+ * Bounds the hash-chain probe depth per byte position during LZ77 deflate matching.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_CHAIN_LIMIT // 8
+ * ```
+ */
+export const DEFLATE_CHAIN_LIMIT = 8
+
+/**
+ * Holds the 32-bit Fibonacci hash multiplier mixing 3-byte LZ77 prefixes during deflate matching.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_HASH_MULTIPLIER // 2654435761
+ * ```
+ */
+export const DEFLATE_HASH_MULTIPLIER = 2_654_435_761
+
+/**
+ * Holds the right-shift count reducing 32-bit LZ77 hashes into the deflate block index width,
+ * derived from `DEFLATE_BLOCK`.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_HASH_SHIFT // 16
+ * ```
+ */
+export const DEFLATE_HASH_SHIFT = Math.clz32(DEFLATE_BLOCK)
+
+/**
+ * Bounds the maximum backward distance accepted for a 3-byte LZ77 match during deflate compression.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_TOO_FAR // 4096
+ * ```
+ */
+export const DEFLATE_TOO_FAR = 4096
+
+/**
+ * Holds the LZ77 match length at which hash-chain probing terminates early during deflate
+ * compression.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_NICE_LENGTH // 32
+ * ```
+ */
+export const DEFLATE_NICE_LENGTH = 32
+
+/**
+ * Bounds the longest LZ77 match length permitted by RFC 1951 deflate compression.
+ *
+ * @example
+ * ```ts
+ * DEFLATE_MATCH_LIMIT // 258
+ * ```
+ */
+export const DEFLATE_MATCH_LIMIT = 258
+
+/**
+ * Lists the feed-forward activation functions supported across CLIP text encoders.
+ *
+ * @example
+ * ```ts
+ * CLIP_ACTIVATIONS.includes('quickgelu') // true
+ * ```
+ */
+export const CLIP_ACTIVATIONS = Object.freeze(['quickgelu', 'gelu'] as const)
+
+/**
+ * Holds the standard CLIP text encoder context sequence length in tokens.
+ *
+ * @example
+ * ```ts
+ * CLIP_CONTEXT_LENGTH // 77
+ * ```
+ */
+export const CLIP_CONTEXT_LENGTH = 77
+
+/**
+ * Holds the default maximum output image side in pixels for a diffusion pipeline.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_LIMIT // 512
+ * ```
+ */
+export const DIFFUSER_LIMIT = 512
+
+/**
+ * Bounds the byte capacity of one WebGPU weight bank allocation at 256 MiB.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_BANK_LIMIT // 268435456
+ * ```
+ */
+export const DIFFUSER_BANK_LIMIT = 256 * 1024 * 1024
+
+/**
+ * Lists the noise or target prediction conventions supported by diffusion schedules.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_PREDICTIONS.includes('epsilon') // true
+ * ```
+ */
+export const DIFFUSER_PREDICTIONS = Object.freeze(['epsilon', 'v', 'sample'] as const)
+
+/**
+ * Lists the discrete timestep spacing strategies supported by diffusion schedules, mirroring
+ * `scheduler_config.json` `timestep_spacing`.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_SPACINGS.includes('trailing') // true
+ * ```
+ */
+export const DIFFUSER_SPACINGS = Object.freeze(['leading', 'linspace', 'trailing'] as const)
+
+/**
+ * Lists the WGSL compute program identifiers prepared for WebGPU image generation.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_PROGRAMS.includes('groupnorm') // true
+ * ```
+ */
+export const DIFFUSER_PROGRAMS = Object.freeze([
+	'groupnorm',
+	'silu',
+	'relu',
+	'geglu',
+	'quickgelu',
+	'gelu',
+	'layernorm',
+	'bias',
+	'add',
+	'upsample',
+	'conv',
+	'attend',
+	'step',
+	'noise',
+] as const)
+
+/**
+ * Holds the byte alignment applied to every packed weight tensor inside diffusion linear memory.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_ALIGNMENT // 32
+ * ```
+ */
+export const DIFFUSER_ALIGNMENT = 32
+
+/**
+ * Bounds the byte capacity of the CPU strip-im2col workspace for tiled 2D convolutions at 16 MiB.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_STRIP_LIMIT // 16777216
+ * ```
+ */
+export const DIFFUSER_STRIP_LIMIT = 16 * 1024 * 1024
+
+/**
+ * Holds the weight row band count widened together from packed `F16` weights into `F32` on CPU.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_BAND_ROWS // 64
+ * ```
+ */
+export const DIFFUSER_BAND_ROWS = 64
+
+/**
+ * Holds the maximum attention head width supported by `DIFFUSER_SHADERS.attend` (`AutoencoderKL`
+ * middle attention runs at `head = 512`).
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_HEAD_LIMIT // 512
+ * ```
+ */
+export const DIFFUSER_HEAD_LIMIT = 512
+
+/**
+ * Holds the high 32-bit Philox4x32-10 key word paired with the caller's seed for diffusion latent
+ * noise generation across CPU and WebGPU.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_NOISE_KEY // 2654435769
+ * ```
+ */
+export const DIFFUSER_NOISE_KEY = 0x9e37_79b9
+
+/**
+ * Holds the Philox4x32-10 counter word 2 domain separator for initial latent noise generation in
+ * `DIFFUSER_SHADERS.noise`.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_NOISE_STREAM // 0
+ * ```
+ */
+export const DIFFUSER_NOISE_STREAM = 0
+
+/**
+ * Holds the Philox4x32-10 counter word 2 domain separator for per-step ancestral noise generation
+ * in `DIFFUSER_SHADERS.step`, keeping step noise independent from initial latent noise.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_STEP_STREAM // 1
+ * ```
+ */
+export const DIFFUSER_STEP_STREAM = 1
+
+/**
+ * Maps each diffusion compute program identifier to the `@orkestrel/wgsl` uniform struct its
+ * shader reads through the `shape` uniform variable.
+ *
+ * @remarks
+ * Every struct is named `Shape` and uses native `u32` offsets, counts, and format tags beside
+ * native `f32` scalar parameters (`epsilon`, `scale`, `sourceScale`, `destinationScale`, `state`,
+ * `output`, `noise`, and `shift`). Format tags mirror `GGUF_FORMATS` (`0` for `F32`, `1` for
+ * `F16`, and `30` for `BF16`).
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_SHAPES.silu.size // 8
+ * ```
+ */
+export const DIFFUSER_SHAPES = Object.freeze({
+	groupnorm: createWGSLStruct('Shape', {
+		source: 'u32',
+		destination: 'u32',
+		gain: 'u32',
+		bias: 'u32',
+		spatial: 'u32',
+		channels: 'u32',
+		groups: 'u32',
+		paramOffset: 'u32',
+		gainFormat: 'u32',
+		biasFormat: 'u32',
+		affine: 'u32',
+		epsilon: 'f32',
+	}),
+	silu: createWGSLStruct('Shape', { offset: 'u32', length: 'u32' }),
+	relu: createWGSLStruct('Shape', { offset: 'u32', length: 'u32' }),
+	geglu: createWGSLStruct('Shape', {
+		source: 'u32',
+		destination: 'u32',
+		count: 'u32',
+		width: 'u32',
+	}),
+	quickgelu: createWGSLStruct('Shape', { offset: 'u32', length: 'u32' }),
+	gelu: createWGSLStruct('Shape', { offset: 'u32', length: 'u32' }),
+	layernorm: createWGSLStruct('Shape', {
+		source: 'u32',
+		destination: 'u32',
+		gain: 'u32',
+		bias: 'u32',
+		count: 'u32',
+		width: 'u32',
+		gainFormat: 'u32',
+		biasFormat: 'u32',
+		affine: 'u32',
+		epsilon: 'f32',
+	}),
+	bias: createWGSLStruct('Shape', {
+		destination: 'u32',
+		bias: 'u32',
+		biasOffset: 'u32',
+		width: 'u32',
+		count: 'u32',
+		format: 'u32',
+	}),
+	add: createWGSLStruct('Shape', {
+		source: 'u32',
+		destination: 'u32',
+		sourceStride: 'u32',
+		destinationStride: 'u32',
+		sourceOffset: 'u32',
+		destinationOffset: 'u32',
+		width: 'u32',
+		count: 'u32',
+		sourceScale: 'f32',
+		destinationScale: 'f32',
+	}),
+	upsample: createWGSLStruct('Shape', {
+		source: 'u32',
+		destination: 'u32',
+		inHeight: 'u32',
+		inWidth: 'u32',
+		sourceStride: 'u32',
+		sourceOffset: 'u32',
+		destinationStride: 'u32',
+		destinationOffset: 'u32',
+		channels: 'u32',
+	}),
+	conv: createWGSLStruct('Shape', {
+		weights: 'u32',
+		columns: 'u32',
+		rows: 'u32',
+		rowOffset: 'u32',
+		source: 'u32',
+		destination: 'u32',
+		inHeight: 'u32',
+		inWidth: 'u32',
+		inChannels: 'u32',
+		inChannelOffset: 'u32',
+		fullInChannels: 'u32',
+		outHeight: 'u32',
+		outWidth: 'u32',
+		outStride: 'u32',
+		kernelHeight: 'u32',
+		kernelWidth: 'u32',
+		strideY: 'u32',
+		strideX: 'u32',
+		padY: 'u32',
+		padX: 'u32',
+		accumulate: 'u32',
+	}),
+	attend: createWGSLStruct('Shape', {
+		queries: 'u32',
+		keys: 'u32',
+		values: 'u32',
+		destination: 'u32',
+		queriesStride: 'u32',
+		keysStride: 'u32',
+		valuesStride: 'u32',
+		destinationStride: 'u32',
+		queryCount: 'u32',
+		keyCount: 'u32',
+		heads: 'u32',
+		head: 'u32',
+		causal: 'u32',
+		scale: 'f32',
+	}),
+	step: createWGSLStruct('Shape', {
+		latent: 'u32',
+		prediction: 'u32',
+		length: 'u32',
+		seed: 'u32',
+		step: 'u32',
+		clamp: 'u32',
+		state: 'f32',
+		output: 'f32',
+		noise: 'f32',
+		shift: 'f32',
+	}),
+	noise: createWGSLStruct('Shape', {
+		destination: 'u32',
+		length: 'u32',
+		seed: 'u32',
+		step: 'u32',
+		scale: 'f32',
+	}),
+}) satisfies Readonly<Record<DiffuserProgram, WGSLStruct>>
+
+/**
+ * Holds the WGSL fragments linked by `DIFFUSER_SHADERS` beside `FORWARD_FRAGMENTS` and the
+ * `@orkestrel/wgsl` math, half, random, and reduction primitives.
+ *
+ * @remarks
+ * `param` widens scalar parameter elements (`F32`, `F16`, or `BF16`) from any 32-bit storage word
+ * without requiring `shader-f16`. `readerF16` widens packed IEEE 754 half-precision weights with
+ * `WGSL_HALF`, and `readerQ8_0` decodes raw 34-byte ggml `Q8_0` blocks directly from `weights`
+ * without repacked scales. `convTile` implements the 32x32 shared-memory implicit-im2col matrix
+ * multiply serving convolutions and linear layers across all seven `GGUFFormat` readers, with
+ * channel-offset slicing and accumulation for 128 MiB binding-capped VAE stages. `reduceCompensated`
+ * and `reduceSum` perform exact workgroup reductions for `groupnorm` and `layernorm`. `attention`
+ * reserves 512-element query storage so `AutoencoderKL` middle attention (`head = 512`) fits in
+ * one pass.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_FRAGMENTS.readerQ8_0.name // 'diffuserReaderQ8_0'
+ * ```
+ */
+export const DIFFUSER_FRAGMENTS = Object.freeze({
+	param: createWGSLFragment({
+		name: 'diffuserParam',
+		source: /* wgsl */ `
+fn paramAddress(base: u32, index: u32, format: u32) -> u32 {
+	let stride = select(4u, 2u, format == 1u || format == 30u);
+	return base + stride * index;
+}
+
+fn readParam(word: u32, address: u32, format: u32) -> f32 {
+	if (format == 1u) {
+		return widenHalf((word >> ((address & 2u) * 8u)) & 0xffffu);
+	}
+	if (format == 30u) {
+		return widenBFloat((word >> ((address & 2u) * 8u)) & 0xffffu);
+	}
+	return bitcast<f32>(word);
+}
+`,
+		uses: [WGSL_HALF, WGSL_BFLOAT],
+	}),
+	readerF16: createWGSLFragment({
+		name: 'diffuserReaderF16',
+		source: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	return widenHalf(readHalfAligned(shape.weights + 2u * (row * shape.columns + column)));
+}
+`,
+		uses: [FORWARD_FRAGMENTS.bytes, WGSL_HALF],
+	}),
+	readerQ8_0: createWGSLFragment({
+		name: 'diffuserReaderQ8_0',
+		source: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	let start = shape.weights + (row * (shape.columns / 32u) + column / 32u) * 34u;
+	let scale = widenHalf(readHalfAligned(start));
+	let code = signByte(readByte(start + 2u + (column % 32u)));
+	return f32(code) * scale;
+}
+`,
+		uses: [FORWARD_FRAGMENTS.bytes, WGSL_HALF],
+	}),
+	convTile: createWGSLFragment({
+		name: 'diffuserConvTile',
+		source: /* wgsl */ `
+var<workgroup> convTileW: array<f32, 1024>;
+var<workgroup> convTileA: array<f32, 1024>;
+
+fn runConvTile(invocation: Invocation, dispatch: Dispatch) {
+	let local = invocation.local_invocation_index;
+	let rowBase = dispatch.workgroup_id.x * 32u;
+	let posBase = dispatch.workgroup_id.y * 32u;
+	let loaderRow = local / 8u;
+	let loaderCol = (local % 8u) * 4u;
+	let rowGroup = local / 16u;
+	let posGroup = local % 16u;
+	let outPositions = shape.outHeight * shape.outWidth;
+	let sliceColumns = shape.kernelHeight * shape.kernelWidth * shape.inChannels;
+	let chunks = (sliceColumns + 31u) / 32u;
+	let row = rowBase + loaderRow;
+	let pos = posBase + loaderRow;
+	let oy = pos / shape.outWidth;
+	let ox = pos % shape.outWidth;
+	let baseY = i32(oy * shape.strideY) - i32(shape.padY);
+	let baseX = i32(ox * shape.strideX) - i32(shape.padX);
+	var s00 = 0.0;
+	var s01 = 0.0;
+	var s10 = 0.0;
+	var s11 = 0.0;
+	for (var chunk = 0u; chunk < chunks; chunk += 1u) {
+		for (var part = 0u; part < 4u; part += 1u) {
+			let k = loaderCol + part;
+			let sliceCol = chunk * 32u + k;
+			let at = k * 32u + loaderRow;
+			var w = 0.0;
+			var a = 0.0;
+			if (sliceCol < sliceColumns) {
+				let tap = sliceCol / shape.inChannels;
+				let c = sliceCol % shape.inChannels;
+				if (row < shape.rows) {
+					let weightCol = tap * shape.fullInChannels + shape.inChannelOffset + c;
+					w = readWeight(shape.rowOffset + row, weightCol);
+				}
+				if (pos < outPositions) {
+					let kh = tap / shape.kernelWidth;
+					let kw = tap % shape.kernelWidth;
+					let iy = baseY + i32(kh);
+					let ix = baseX + i32(kw);
+					if (iy >= 0i && iy < i32(shape.inHeight) && ix >= 0i && ix < i32(shape.inWidth)) {
+						a = source[shape.source + (u32(iy) * shape.inWidth + u32(ix)) * shape.inChannels + c];
+					}
+				}
+			}
+			convTileW[at] = w;
+			convTileA[at] = a;
+		}
+		workgroupBarrier();
+		var p00 = 0.0;
+		var p01 = 0.0;
+		var p10 = 0.0;
+		var p11 = 0.0;
+		let rOff = rowGroup * 2u;
+		let pOff = posGroup * 2u;
+		for (var lane = 0u; lane < 32u; lane += 1u) {
+			let base = lane * 32u;
+			let w0 = convTileW[base + rOff];
+			let w1 = convTileW[base + rOff + 1u];
+			let a0 = convTileA[base + pOff];
+			let a1 = convTileA[base + pOff + 1u];
+			p00 = p00 + w0 * a0;
+			p01 = p01 + w0 * a1;
+			p10 = p10 + w1 * a0;
+			p11 = p11 + w1 * a1;
+		}
+		s00 = s00 + p00;
+		s01 = s01 + p01;
+		s10 = s10 + p10;
+		s11 = s11 + p11;
+		workgroupBarrier();
+	}
+	let r0 = rowBase + rowGroup * 2u;
+	let r1 = r0 + 1u;
+	let p0 = posBase + posGroup * 2u;
+	let p1 = p0 + 1u;
+	let acc = shape.accumulate == 1u;
+	if (r0 < shape.rows && p0 < outPositions) {
+		let dst = shape.destination + p0 * shape.outStride + r0;
+		destination[dst] = select(s00, destination[dst] + s00, acc);
+	}
+	if (r0 < shape.rows && p1 < outPositions) {
+		let dst = shape.destination + p1 * shape.outStride + r0;
+		destination[dst] = select(s01, destination[dst] + s01, acc);
+	}
+	if (r1 < shape.rows && p0 < outPositions) {
+		let dst = shape.destination + p0 * shape.outStride + r1;
+		destination[dst] = select(s10, destination[dst] + s10, acc);
+	}
+	if (r1 < shape.rows && p1 < outPositions) {
+		let dst = shape.destination + p1 * shape.outStride + r1;
+		destination[dst] = select(s11, destination[dst] + s11, acc);
+	}
+}
+`,
+		workgroup: 256,
+	}),
+	reduceCompensated: createWGSLMonoidReduce({
+		name: 'reduceDiffuserCompensated',
+		workgroup: 256,
+		monoid: 'compensated',
+	}),
+	reduceSum: createWGSLReduce({
+		name: 'reduceDiffuserSum',
+		workgroup: 64,
+		operation: 'sum',
+		element: 'f32',
+	}),
+	attention: createWGSLFragment({
+		name: 'diffuserAttention',
+		source: /* wgsl */ `
+var<workgroup> qShared: array<f32, ${DIFFUSER_HEAD_LIMIT}>;
+var<workgroup> sShared: array<f32, ${PASS_WORKGROUP}>;
+`,
+	}),
+}) satisfies Readonly<Record<string, WGSLFragment>>
+
+/**
+ * Maps each diffusion compute program identifier in `DIFFUSER_PROGRAMS` to its `@orkestrel/wgsl`
+ * program declaration, with `conv` keyed by all seven `GGUFFormat` weight representations.
+ *
+ * @remarks
+ * Every program requires zero `shader-f16` support across all extension combinations and declares
+ * disjoint read and read-write storage slots so `GraphicsDiffuser` satisfies Dawn buffer
+ * no-aliasing rules. `groupnorm` runs 256-invocation compensated two-pass reductions over one
+ * channel group per workgroup. `attend` runs 64-invocation online softmax with 512-element query
+ * staging and an 8-element per-lane accumulator covering `AutoencoderKL` middle attention
+ * (`head = 512`). `noise` and `step` link `WGSL_RANDOM` Philox4x32-10 and Box-Muller sampling for
+ * bit-consistent stochastic latents, latent unscaling, and `AutoencoderTiny` entry clamping.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_SHADERS.conv.F16.entry.size // [256, 1, 1]
+ * ```
+ */
+export const DIFFUSER_SHADERS = Object.freeze({
+	groupnorm: createWGSLProgram({
+		name: 'diffuser.groupnorm',
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let group = readPlace(dispatch);
+	let live = group < shape.groups;
+	let groupSize = shape.channels / max(shape.groups, 1u);
+	let cStart = group * groupSize;
+	let total = shape.spatial * groupSize;
+	let invTotal = select(0.0, 1.0 / f32(total), total > 0u);
+	var sumState = emptyCompensatedSum();
+	if (live) {
+		for (var idx = local; idx < total; idx += 256u) {
+			let pos = idx / groupSize;
+			let c = cStart + (idx % groupSize);
+			sumState = pushCompensatedSum(sumState, source[shape.source + pos * shape.channels + c]);
+		}
+	}
+	let reducedSum = reduceDiffuserCompensated(invocation, dispatch, sumState);
+	let mean = (reducedSum.sum + reducedSum.error) * invTotal;
+	var varState = emptyCompensatedSum();
+	if (live) {
+		for (var idx = local; idx < total; idx += 256u) {
+			let pos = idx / groupSize;
+			let c = cStart + (idx % groupSize);
+			let centered = source[shape.source + pos * shape.channels + c] - mean;
+			varState = pushCompensatedSum(varState, centered * centered);
+		}
+	}
+	let reducedVar = reduceDiffuserCompensated(invocation, dispatch, varState);
+	let invStd = inverseSqrt((reducedVar.sum + reducedVar.error) * invTotal + shape.epsilon);
+	if (live) {
+		for (var idx = local; idx < total; idx += 256u) {
+			let pos = idx / groupSize;
+			let c = cStart + (idx % groupSize);
+			var outVal = (source[shape.source + pos * shape.channels + c] - mean) * invStd;
+			if (shape.affine == 1u) {
+				let pIdx = shape.paramOffset + c;
+				let gAddr = paramAddress(shape.gain, pIdx, shape.gainFormat);
+				let bAddr = paramAddress(shape.bias, pIdx, shape.biasFormat);
+				outVal = outVal * readParam(gain[gAddr >> 2u], gAddr, shape.gainFormat) +
+					readParam(bias[bAddr >> 2u], bAddr, shape.biasFormat);
+			}
+			destination[shape.destination + pos * shape.channels + c] = outVal;
+		}
+	}
+`,
+		},
+		slots: {
+			source: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+			gain: { access: 'read', element: 'u32' },
+			bias: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.groupnorm },
+		uses: [
+			WGSL_PLACE,
+			WGSL_COMPENSATED,
+			DIFFUSER_FRAGMENTS.reduceCompensated,
+			DIFFUSER_FRAGMENTS.param,
+		],
+	}),
+	silu: createWGSLProgram({
+		name: 'diffuser.silu',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (index >= shape.length) {
+		return;
+	}
+	let x = state[shape.offset + index];
+	state[shape.offset + index] = x * computeSigmoid(x);
+`,
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.silu },
+		uses: [WGSL_PLACE, WGSL_MATH],
+	}),
+	relu: createWGSLProgram({
+		name: 'diffuser.relu',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (index >= shape.length) {
+		return;
+	}
+	let x = state[shape.offset + index];
+	state[shape.offset + index] = max(x, 0.0);
+`,
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.relu },
+		uses: [WGSL_PLACE],
+	}),
+	geglu: createWGSLProgram({
+		name: 'diffuser.geglu',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let total = shape.count * shape.width;
+	if (index >= total) {
+		return;
+	}
+	let row = index / shape.width;
+	let col = index % shape.width;
+	let base = shape.source + row * (shape.width * 2u);
+	let value = source[base + col];
+	let gate = source[base + shape.width + col];
+	let activated = 0.5 * gate * (1.0 + computeErf(gate * 0.7071067811865476));
+	destination[shape.destination + index] = value * activated;
+`,
+		},
+		slots: {
+			source: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.geglu },
+		uses: [WGSL_PLACE, WGSL_SPECIAL],
+	}),
+	quickgelu: createWGSLProgram({
+		name: 'diffuser.quickgelu',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (index >= shape.length) {
+		return;
+	}
+	let x = state[shape.offset + index];
+	state[shape.offset + index] = x * computeSigmoid(1.702 * x);
+`,
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.quickgelu },
+		uses: [WGSL_PLACE, WGSL_MATH],
+	}),
+	gelu: createWGSLProgram({
+		name: 'diffuser.gelu',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (index >= shape.length) {
+		return;
+	}
+	let x = state[shape.offset + index];
+	state[shape.offset + index] = 0.5 * x * (1.0 + computeErf(x * 0.7071067811865476));
+`,
+		},
+		slots: { state: { access: 'read_write', element: 'f32' } },
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.gelu },
+		uses: [WGSL_PLACE, WGSL_SPECIAL],
+	}),
+	layernorm: createWGSLProgram({
+		name: 'diffuser.layernorm',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch);
+	let live = row < shape.count;
+	let src = shape.source + row * shape.width;
+	let dst = shape.destination + row * shape.width;
+	let invWidth = select(0.0, 1.0 / f32(shape.width), shape.width > 0u);
+	var sumState = emptyCompensatedSum();
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			sumState = pushCompensatedSum(sumState, source[src + lane]);
+		}
+	}
+	let mean = reduceDiffuserSum(invocation, dispatch, sumState.sum + sumState.error) * invWidth;
+	var varState = emptyCompensatedSum();
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			let centered = source[src + lane] - mean;
+			varState = pushCompensatedSum(varState, centered * centered);
+		}
+	}
+	let invStd = inverseSqrt(
+		reduceDiffuserSum(invocation, dispatch, varState.sum + varState.error) * invWidth + shape.epsilon,
+	);
+	if (live) {
+		for (var lane = local; lane < shape.width; lane += 64u) {
+			var outVal = (source[src + lane] - mean) * invStd;
+			if (shape.affine == 1u) {
+				let gAddr = paramAddress(shape.gain, lane, shape.gainFormat);
+				let bAddr = paramAddress(shape.bias, lane, shape.biasFormat);
+				outVal = outVal * readParam(gain[gAddr >> 2u], gAddr, shape.gainFormat) +
+					readParam(bias[bAddr >> 2u], bAddr, shape.biasFormat);
+			}
+			destination[dst + lane] = outVal;
+		}
+	}
+`,
+		},
+		slots: {
+			source: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+			gain: { access: 'read', element: 'u32' },
+			bias: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.layernorm },
+		uses: [WGSL_PLACE, WGSL_COMPENSATED, DIFFUSER_FRAGMENTS.reduceSum, DIFFUSER_FRAGMENTS.param],
+	}),
+	bias: createWGSLProgram({
+		name: 'diffuser.bias',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (index >= shape.count * shape.width) {
+		return;
+	}
+	let col = shape.biasOffset + (index % shape.width);
+	let addr = paramAddress(shape.bias, col, shape.format);
+	state[shape.destination + index] =
+		state[shape.destination + index] + readParam(bias[addr >> 2u], addr, shape.format);
+`,
+		},
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			bias: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.bias },
+		uses: [WGSL_PLACE, DIFFUSER_FRAGMENTS.param],
+	}),
+	add: createWGSLProgram({
+		name: 'diffuser.add',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let total = shape.count * shape.width;
+	if (index >= total) {
+		return;
+	}
+	let pos = index / shape.width;
+	let col = index % shape.width;
+	let srcIdx = shape.source + pos * shape.sourceStride + shape.sourceOffset + col;
+	let dstIdx = shape.destination + pos * shape.destinationStride + shape.destinationOffset + col;
+	var cur = 0.0;
+	if (shape.destinationScale != 0.0) {
+		cur = destination[dstIdx] * shape.destinationScale;
+	}
+	var incoming = 0.0;
+	if (shape.sourceScale != 0.0) {
+		incoming = source[srcIdx] * shape.sourceScale;
+	}
+	destination[dstIdx] = cur + incoming;
+`,
+		},
+		slots: {
+			source: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.add },
+		uses: [WGSL_PLACE],
+	}),
+	upsample: createWGSLProgram({
+		name: 'diffuser.upsample',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let outHeight = shape.inHeight * 2u;
+	let outWidth = shape.inWidth * 2u;
+	let total = outHeight * outWidth * shape.channels;
+	if (index >= total) {
+		return;
+	}
+	let c = index % shape.channels;
+	let outPos = index / shape.channels;
+	let oy = outPos / outWidth;
+	let ox = outPos % outWidth;
+	let inPos = (oy >> 1u) * shape.inWidth + (ox >> 1u);
+	let srcIdx = shape.source + inPos * shape.sourceStride + shape.sourceOffset + c;
+	let dstIdx = shape.destination + outPos * shape.destinationStride + shape.destinationOffset + c;
+	destination[dstIdx] = source[srcIdx];
+`,
+		},
+		slots: {
+			source: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.upsample },
+		uses: [WGSL_PLACE],
+	}),
+	conv: Object.freeze({
+		F32: createWGSLProgram({
+			name: 'diffuser.conv.F32',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.readerF32, DIFFUSER_FRAGMENTS.convTile],
+		}),
+		F16: createWGSLProgram({
+			name: 'diffuser.conv.F16',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.bytes, DIFFUSER_FRAGMENTS.readerF16, DIFFUSER_FRAGMENTS.convTile],
+		}),
+		BF16: createWGSLProgram({
+			name: 'diffuser.conv.BF16',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.bytes, FORWARD_FRAGMENTS.readerBF16, DIFFUSER_FRAGMENTS.convTile],
+		}),
+		Q8_0: createWGSLProgram({
+			name: 'diffuser.conv.Q8_0',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.bytes, DIFFUSER_FRAGMENTS.readerQ8_0, DIFFUSER_FRAGMENTS.convTile],
+		}),
+		Q5_0: createWGSLProgram({
+			name: 'diffuser.conv.Q5_0',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.bytes, FORWARD_FRAGMENTS.readerQ5_0, DIFFUSER_FRAGMENTS.convTile],
+		}),
+		Q4_K: createWGSLProgram({
+			name: 'diffuser.conv.Q4_K',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.bytes, FORWARD_FRAGMENTS.readerQ4_K, DIFFUSER_FRAGMENTS.convTile],
+		}),
+		Q6_K: createWGSLProgram({
+			name: 'diffuser.conv.Q6_K',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: '\trunConvTile(invocation, dispatch);',
+			},
+			slots: {
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: DIFFUSER_SHAPES.conv },
+			uses: [FORWARD_FRAGMENTS.bytes, FORWARD_FRAGMENTS.readerQ6_K, DIFFUSER_FRAGMENTS.convTile],
+		}),
+	}) satisfies Readonly<Record<GGUFFormat, WGSLProgram>>,
+	attend: createWGSLProgram({
+		name: 'diffuser.attend',
+		entry: {
+			name: 'main',
+			size: [PASS_WORKGROUP, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let wg = readPlace(dispatch);
+	let live = wg < shape.queryCount * shape.heads;
+	let qIdx = wg / shape.heads;
+	let headIdx = wg % shape.heads;
+	if (live) {
+		let qBase = shape.queries + qIdx * shape.queriesStride + headIdx * shape.head;
+		for (var d = local; d < shape.head; d += ${PASS_WORKGROUP}u) {
+			qShared[d] = queries[qBase + d];
+		}
+	}
+	workgroupBarrier();
+	var acc: array<f32, ${DIFFUSER_HEAD_LIMIT / PASS_WORKGROUP}>;
+	var runningMax = -3.4028234663852886e38;
+	var runningSum = 0.0;
+	for (var tile = 0u; tile < shape.keyCount; tile += ${PASS_WORKGROUP}u) {
+		let kIdx = tile + local;
+		let allowed = shape.causal == 0u || kIdx <= qIdx;
+		let valid = live && kIdx < shape.keyCount && allowed;
+		var score = -3.4028234663852886e38;
+		if (valid) {
+			let kBase = shape.keys + kIdx * shape.keysStride + headIdx * shape.head;
+			var dot = 0.0;
+			for (var d = 0u; d < shape.head; d += 1u) {
+				dot = dot + qShared[d] * keys[kBase + d];
+			}
+			score = dot * shape.scale;
+		}
+		let tileMax = peakPartials(invocation, score);
+		let nextMax = max(runningMax, tileMax);
+		let rescale = select(0.0, exp(runningMax - nextMax), tile > 0u);
+		let w = select(0.0, exp(score - nextMax), valid);
+		sShared[local] = w;
+		let tileSum = sumPartials(invocation, w);
+		let tileEnd = min(shape.keyCount - tile, ${PASS_WORKGROUP}u);
+		for (var iter = 0u; iter < ${DIFFUSER_HEAD_LIMIT / PASS_WORKGROUP}u; iter += 1u) {
+			let d = local + iter * ${PASS_WORKGROUP}u;
+			var a = acc[iter] * rescale;
+			if (live && d < shape.head) {
+				for (var j = 0u; j < tileEnd; j += 1u) {
+					let wj = sShared[j];
+					if (wj != 0.0) {
+						let vBase = shape.values + (tile + j) * shape.valuesStride + headIdx * shape.head;
+						a = a + wj * values[vBase + d];
+					}
+				}
+			}
+			acc[iter] = a;
+		}
+		runningMax = nextMax;
+		runningSum = runningSum * rescale + tileSum;
+		workgroupBarrier();
+	}
+	if (live) {
+		let outBase = shape.destination + qIdx * shape.destinationStride + headIdx * shape.head;
+		let invSum = select(0.0, 1.0 / runningSum, runningSum > 0.0);
+		for (var iter = 0u; iter < ${DIFFUSER_HEAD_LIMIT / PASS_WORKGROUP}u; iter += 1u) {
+			let d = local + iter * ${PASS_WORKGROUP}u;
+			if (d < shape.head) {
+				destination[outBase + d] = acc[iter] * invSum;
+			}
+		}
+	}
+`,
+		},
+		slots: {
+			queries: { access: 'read', element: 'f32' },
+			keys: { access: 'read', element: 'f32' },
+			values: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.attend },
+		uses: [WGSL_PLACE, WGSL_PEAK, WGSL_SUM, DIFFUSER_FRAGMENTS.attention],
+	}),
+	step: createWGSLProgram({
+		name: 'diffuser.step',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let block = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let base = block * 4u;
+	if (base >= shape.length) {
+		return;
+	}
+	var z = vec4<f32>(0.0);
+	if (shape.noise != 0.0) {
+		let words = computePhilox(
+			vec4u(block, shape.step, ${DIFFUSER_STEP_STREAM}u, 0u),
+			vec2u(shape.seed, 0x${DIFFUSER_NOISE_KEY.toString(16)}u),
+		);
+		let pair0 = sampleNormalPair(words.x, words.y);
+		let pair1 = sampleNormalPair(words.z, words.w);
+		z = vec4<f32>(pair0.x, pair0.y, pair1.x, pair1.y);
+	}
+	for (var lane = 0u; lane < 4u; lane += 1u) {
+		let idx = base + lane;
+		if (idx < shape.length) {
+			var cur = 0.0;
+			if (shape.state != 0.0) {
+				cur = shape.state * latent[shape.latent + idx];
+			}
+			var pred = 0.0;
+			if (shape.output != 0.0) {
+				pred = shape.output * prediction[shape.prediction + idx];
+			}
+			var val = cur + pred + shape.noise * z[lane] + shape.shift;
+			if (shape.clamp == 1u) {
+				val = tanh(val / 3.0) * 3.0;
+			}
+			latent[shape.latent + idx] = val;
+		}
+	}
+`,
+		},
+		slots: {
+			latent: { access: 'read_write', element: 'f32' },
+			prediction: { access: 'read', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.step },
+		uses: [WGSL_PLACE, WGSL_RANDOM],
+	}),
+	noise: createWGSLProgram({
+		name: 'diffuser.noise',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let block = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let base = block * 4u;
+	if (base >= shape.length) {
+		return;
+	}
+	let words = computePhilox(
+		vec4u(block, shape.step, ${DIFFUSER_NOISE_STREAM}u, 0u),
+		vec2u(shape.seed, 0x${DIFFUSER_NOISE_KEY.toString(16)}u),
+	);
+	let pair0 = sampleNormalPair(words.x, words.y) * shape.scale;
+	let pair1 = sampleNormalPair(words.z, words.w) * shape.scale;
+	destination[shape.destination + base] = pair0.x;
+	if (base + 1u < shape.length) {
+		destination[shape.destination + base + 1u] = pair0.y;
+	}
+	if (base + 2u < shape.length) {
+		destination[shape.destination + base + 2u] = pair1.x;
+	}
+	if (base + 3u < shape.length) {
+		destination[shape.destination + base + 3u] = pair1.y;
+	}
+`,
+		},
+		slots: {
+			destination: { access: 'read_write', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.noise },
+		uses: [WGSL_PLACE, WGSL_RANDOM],
+	}),
+}) satisfies { readonly conv: Readonly<Record<GGUFFormat, WGSLProgram>> } & Readonly<
+	Record<Exclude<DiffuserProgram, 'conv'>, WGSLProgram>
+>
+
+/**
+ * Maps every Hugging Face safetensors wire dtype name to its byte width per element.
+ *
+ * @example
+ * ```ts
+ * SAFETENSORS_BYTES.I64 // 8
+ * ```
+ */
+export const SAFETENSORS_BYTES = Object.freeze({
+	BOOL: 1,
+	U8: 1,
+	I8: 1,
+	F8_E4M3: 1,
+	F8_E5M2: 1,
+	I16: 2,
+	U16: 2,
+	F16: 2,
+	BF16: 2,
+	I32: 4,
+	U32: 4,
+	F32: 4,
+	F64: 8,
+	I64: 8,
+	U64: 8,
+} as const)
+
+/**
+ * Lists regular expressions matching non-parameter PyTorch buffers stored alongside diffusion
+ * weights in Hugging Face, OpenCLIP, and CompVis safetensors checkpoints.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_BUFFERS.some((pattern) => 'text_model.embeddings.position_ids'.search(pattern) !== -1) // true
+ * ```
+ */
+export const DIFFUSER_BUFFERS: readonly RegExp[] = Object.freeze([
+	/(?:^|\.)(?:position_ids|token_type_ids|attn_mask|num_batches_tracked|logit_scale|scale_factor)$/u,
+	/^model_ema\./u,
+	/^ddim_/u,
+	/^(?:betas|alphas_cumprod|alphas_cumprod_prev|sqrt_alphas_cumprod|sqrt_one_minus_alphas_cumprod|log_one_minus_alphas_cumprod|sqrt_recip_alphas_cumprod|sqrt_recipm1_alphas_cumprod|posterior_variance|posterior_log_variance_clipped|posterior_mean_coef1|posterior_mean_coef2|logvar)$/u,
+])

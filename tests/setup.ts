@@ -18,12 +18,17 @@ import type {
 	ByteSourceInterface,
 	CacheFormat,
 	CacheState,
+	CLIPActivation,
+	CLIPArchitecture,
 	DeltaState,
 	Calibration,
 	ChatTemplateOptions,
 	CheckpointTensor,
 	CompletionReason,
 	CompletionResult,
+	DiffuserArchitecture,
+	DiffuserScheduleOptions,
+	DiffuserSource,
 	Digest,
 	DrafterInterface,
 	EmbedCommand,
@@ -93,6 +98,9 @@ import type {
 	TokenSpan,
 	TokenizerInterface,
 	TrainPlan,
+	UNetArchitecture,
+	UNetStage,
+	VAEArchitecture,
 	WeightFormat,
 	JPEGBits,
 	JPEGFrame,
@@ -20021,4 +20029,3202 @@ export function wrapByteSource(
 	read: ByteSourceInterface['read'],
 ): ByteSourceInterface {
 	return { size, read }
+}
+
+/**
+ * Lists the synthetic CLIP word-boundary BPE merges, in rank order, shared across CLIP tokenizer
+ * and diffuser tests.
+ */
+export const CLIP_FIXTURE_MERGES: readonly string[] = Object.freeze([
+	'r e',
+	're d</w>',
+	'a p',
+	'p l',
+	'ap pl',
+	'appl e</w>',
+	'c a',
+	'ca t</w>',
+	"' s</w>",
+	'd o',
+	'do n</w>',
+	"' t</w>",
+	'a a',
+	'aa a</w>',
+	'a b',
+	'a b</w>',
+])
+
+/**
+ * Lists the synthetic CLIP vocabulary tokens, rotating GPT-2's 256-byte alphabet so `'!'` sits at
+ * id 0 and ending with `<|startoftext|>` and `<|endoftext|>`.
+ */
+export const CLIP_FIXTURE_TOKENS: readonly string[] = Object.freeze([
+	...buildByteTable().slice(33),
+	...buildByteTable().slice(0, 33),
+	...buildByteTable()
+		.slice(33)
+		.map((symbol) => `${symbol}</w>`),
+	...buildByteTable()
+		.slice(0, 33)
+		.map((symbol) => `${symbol}</w>`),
+	're',
+	'red</w>',
+	'ap',
+	'pl',
+	'appl',
+	'apple</w>',
+	'ca',
+	'cat</w>',
+	"'s</w>",
+	'do',
+	'don</w>',
+	"'t</w>",
+	'aa',
+	'aaa</w>',
+	'ab',
+	'ab</w>',
+	'<|startoftext|>',
+	'<|endoftext|>',
+])
+
+/** Names a synthetic diffusion checkpoint family built by `buildDiffuserFixture`. */
+export type DiffuserFixtureVariant = 'sd1' | 'sd2' | 'lcm' | 'sdxs'
+
+/** Names a stored weight format supported by `buildDiffuserFixture`. */
+export type DiffuserFixtureFormat = 'F32' | 'F16' | 'BF16' | 'Q8_0' | 'Q4_K'
+
+/** Names a synthetic tensor's initialization role (`norm`, `bias`, or `weight`). */
+export type DiffuserTensorRole = 'norm' | 'bias' | 'weight'
+
+/** Describes one synthetic diffusion tensor across canonical, HF Diffusers, and GGUF names. */
+export type DiffuserTensorSpec = readonly [
+	canonical: string,
+	hfName: string,
+	ggufName: string,
+	shape: readonly number[],
+	role: DiffuserTensorRole,
+]
+
+/** Holds one NCHW FP64 feature map and its spatial dimensions during reference evaluation. */
+export interface DiffuserReferenceFeature {
+	readonly values: Float64Array
+	readonly channels: number
+	readonly height: number
+	readonly width: number
+}
+
+/** Holds one generated synthetic tensor's FP64 values and encoded safetensors/GGUF byte slices. */
+export interface DiffuserTensorData {
+	readonly values: Float64Array
+	readonly safetensorsFormat: SafetensorsFormat
+	readonly safetensorsBytes: Uint8Array<ArrayBuffer>
+	readonly ggufFormat: GGUFFormat
+	readonly ggufBytes: Uint8Array<ArrayBuffer>
+}
+
+/** Holds one unpermuted FP64 reference tensor (OIHW for 4D convs, row-major for 2D/1D). */
+export interface DiffuserReferenceTensor {
+	readonly shape: readonly number[]
+	readonly values: Float64Array
+}
+
+/** Maps canonical component tensor names to their FP64 reference tensors. */
+export interface DiffuserReferenceWeights {
+	readonly clip: ReadonlyMap<string, DiffuserReferenceTensor>
+	readonly unet: ReadonlyMap<string, DiffuserReferenceTensor>
+	readonly vae: ReadonlyMap<string, DiffuserReferenceTensor>
+}
+
+/** Bundles a tiny synthetic diffusion checkpoint across HF Diffusers, sharded, and GGUF formats. */
+export interface DiffuserFixtureBundle {
+	readonly variant: DiffuserFixtureVariant
+	readonly architecture: DiffuserArchitecture
+	readonly weights: DiffuserReferenceWeights
+	readonly source: DiffuserSource
+	readonly sharded: DiffuserSource
+	readonly unetBytes: Uint8Array<ArrayBuffer>
+	readonly vaeBytes: Uint8Array<ArrayBuffer>
+	readonly gguf: Uint8Array<ArrayBuffer>
+}
+
+/**
+ * Evaluates the Gauss error function `erf(x)` in double precision through the Abramowitz and Stegun
+ * 7.1.26 approximation (`|err| <= 1.5e-7`).
+ */
+export function computeReferenceErf(x: number): number {
+	const sign = x < 0 ? -1 : 1
+	const ax = Math.abs(x)
+	const t = 1 / (1 + 0.3275911 * ax)
+	const poly =
+		((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+	return sign * (1 - poly * Math.exp(-ax * ax))
+}
+
+/** Evaluates scalar SiLU `x / (1 + exp(-x))` in double precision. */
+export function computeReferenceSiLU(x: number): number {
+	return x / (1 + Math.exp(-x))
+}
+
+/** Evaluates scalar ReLU `max(0, x)` in double precision. */
+export function computeReferenceReLU(x: number): number {
+	return x > 0 ? x : 0
+}
+
+/** Evaluates scalar OpenAI CLIP QuickGELU `x / (1 + exp(-1.702 * x))` in double precision. */
+export function computeReferenceQuickGELU(x: number): number {
+	return x / (1 + Math.exp(-1.702 * x))
+}
+
+/** Evaluates scalar Gaussian-erf GELU in double precision (`|err| <= 1.5e-7`). */
+export function computeReferenceExactGELU(x: number): number {
+	return 0.5 * x * (1 + computeReferenceErf(x * Math.SQRT1_2))
+}
+
+/** Evaluates a configured `CLIPActivation` (`quickgelu` or `gelu`) in double precision. */
+export function computeReferenceCLIPActivation(x: number, activation: CLIPActivation): number {
+	return activation === 'quickgelu' ? computeReferenceQuickGELU(x) : computeReferenceExactGELU(x)
+}
+
+/**
+ * Computes exact double-precision LayerNorm over `[rows, width]` activations.
+ */
+export function computeReferenceLayerNorm(
+	input: Float64Array,
+	rows: number,
+	width: number,
+	weight: Float64Array,
+	bias: Float64Array,
+	epsilon: number,
+): Float64Array {
+	const output = new Float64Array(rows * width)
+	for (let row = 0; row < rows; row += 1) {
+		const base = row * width
+		let sum = 0
+		for (let col = 0; col < width; col += 1) sum += input[base + col] ?? 0
+		const mean = sum / width
+		let sq = 0
+		for (let col = 0; col < width; col += 1) {
+			const diff = (input[base + col] ?? 0) - mean
+			sq += diff * diff
+		}
+		const inv = 1 / Math.sqrt(sq / width + epsilon)
+		for (let col = 0; col < width; col += 1) {
+			output[base + col] =
+				((input[base + col] ?? 0) - mean) * inv * (weight[col] ?? 1) + (bias[col] ?? 0)
+		}
+	}
+	return output
+}
+
+/**
+ * Computes exact double-precision NCHW GroupNorm over `[channels, height, width]` activations.
+ */
+export function computeReferenceGroupNorm(
+	input: Float64Array,
+	channels: number,
+	height: number,
+	width: number,
+	groups: number,
+	weight: Float64Array,
+	bias: Float64Array,
+	epsilon: number,
+): Float64Array {
+	const plane = height * width
+	const perGroup = channels / groups
+	const count = perGroup * plane
+	const output = new Float64Array(channels * plane)
+	for (let group = 0; group < groups; group += 1) {
+		const start = group * perGroup * plane
+		let sum = 0
+		for (let offset = 0; offset < count; offset += 1) sum += input[start + offset] ?? 0
+		const mean = sum / count
+		let sq = 0
+		for (let offset = 0; offset < count; offset += 1) {
+			const diff = (input[start + offset] ?? 0) - mean
+			sq += diff * diff
+		}
+		const inv = 1 / Math.sqrt(sq / count + epsilon)
+		for (let local = 0; local < perGroup; local += 1) {
+			const channel = group * perGroup + local
+			const scale = weight[channel] ?? 1
+			const shift = bias[channel] ?? 0
+			const cBase = channel * plane
+			for (let pos = 0; pos < plane; pos += 1) {
+				output[cBase + pos] = ((input[cBase + pos] ?? 0) - mean) * inv * scale + shift
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Computes exact double-precision matrix multiplication `input * weight^T + bias`.
+ */
+export function computeReferenceLinear(
+	input: Float64Array,
+	rows: number,
+	inWidth: number,
+	weight: Float64Array,
+	outWidth: number,
+	bias?: Float64Array,
+): Float64Array {
+	const output = new Float64Array(rows * outWidth)
+	for (let row = 0; row < rows; row += 1) {
+		const inBase = row * inWidth
+		const outBase = row * outWidth
+		for (let out = 0; out < outWidth; out += 1) {
+			const wBase = out * inWidth
+			let total = bias === undefined ? 0 : (bias[out] ?? 0)
+			for (let col = 0; col < inWidth; col += 1) {
+				total += (input[inBase + col] ?? 0) * (weight[wBase + col] ?? 0)
+			}
+			output[outBase + out] = total
+		}
+	}
+	return output
+}
+
+/**
+ * Computes exact double-precision NCHW 2D convolution with OIHW weights `[outChannels, inChannels,
+ * kernelHeight, kernelWidth]`.
+ */
+export function computeReferenceConv2d(
+	input: Float64Array,
+	inChannels: number,
+	height: number,
+	width: number,
+	weight: Float64Array,
+	outChannels: number,
+	kernelHeight: number,
+	kernelWidth: number,
+	stride: number,
+	pad: number,
+	bias?: Float64Array,
+): Float64Array {
+	const outHeight = Math.floor((height + 2 * pad - kernelHeight) / stride) + 1
+	const outWidth = Math.floor((width + 2 * pad - kernelWidth) / stride) + 1
+	const inPlane = height * width
+	const outPlane = outHeight * outWidth
+	const kSize = kernelHeight * kernelWidth
+	const output = new Float64Array(outChannels * outPlane)
+	for (let oc = 0; oc < outChannels; oc += 1) {
+		const bVal = bias === undefined ? 0 : (bias[oc] ?? 0)
+		for (let oy = 0; oy < outHeight; oy += 1) {
+			for (let ox = 0; ox < outWidth; ox += 1) {
+				let total = bVal
+				for (let ic = 0; ic < inChannels; ic += 1) {
+					const wBase = (oc * inChannels + ic) * kSize
+					const iBase = ic * inPlane
+					for (let ky = 0; ky < kernelHeight; ky += 1) {
+						const iy = oy * stride + ky - pad
+						if (iy < 0 || iy >= height) continue
+						for (let kx = 0; kx < kernelWidth; kx += 1) {
+							const ix = ox * stride + kx - pad
+							if (ix < 0 || ix >= width) continue
+							total +=
+								(input[iBase + iy * width + ix] ?? 0) * (weight[wBase + ky * kernelWidth + kx] ?? 0)
+						}
+					}
+				}
+				output[oc * outPlane + oy * outWidth + ox] = total
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Computes exact double-precision NCHW 2x nearest-neighbor spatial upsampling.
+ */
+export function computeReferenceUpsample2x(
+	input: Float64Array,
+	channels: number,
+	height: number,
+	width: number,
+): Float64Array {
+	const outHeight = height * 2
+	const outWidth = width * 2
+	const inPlane = height * width
+	const outPlane = outHeight * outWidth
+	const output = new Float64Array(channels * outPlane)
+	for (let c = 0; c < channels; c += 1) {
+		const iBase = c * inPlane
+		const oBase = c * outPlane
+		for (let oy = 0; oy < outHeight; oy += 1) {
+			const iy = oy >> 1
+			for (let ox = 0; ox < outWidth; ox += 1) {
+				output[oBase + oy * outWidth + ox] = input[iBase + iy * width + (ox >> 1)] ?? 0
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Computes double-precision GEGLU over `[rows, 2 * width]` returning `[rows, width]`.
+ */
+export function computeReferenceGEGLU(
+	input: Float64Array,
+	rows: number,
+	width: number,
+): Float64Array {
+	const output = new Float64Array(rows * width)
+	for (let row = 0; row < rows; row += 1) {
+		const inBase = row * width * 2
+		const outBase = row * width
+		for (let col = 0; col < width; col += 1) {
+			const value = input[inBase + col] ?? 0
+			const gate = input[inBase + width + col] ?? 0
+			output[outBase + col] = value * computeReferenceExactGELU(gate)
+		}
+	}
+	return output
+}
+
+/**
+ * Computes double-precision multi-head scaled dot-product attention (causal or full).
+ */
+export function computeReferenceAttention(
+	queries: Float64Array,
+	keys: Float64Array,
+	values: Float64Array,
+	qLength: number,
+	kvLength: number,
+	heads: number,
+	headDim: number,
+	causal: boolean,
+): Float64Array {
+	const width = heads * headDim
+	const scale = 1 / Math.sqrt(headDim)
+	const output = new Float64Array(qLength * width)
+	for (let h = 0; h < heads; h += 1) {
+		const hOff = h * headDim
+		for (let qi = 0; qi < qLength; qi += 1) {
+			const limit = causal ? Math.min(kvLength, qi + 1) : kvLength
+			const dots = new Float64Array(limit)
+			let peak = Number.NEGATIVE_INFINITY
+			for (let ki = 0; ki < limit; ki += 1) {
+				let dot = 0
+				for (let d = 0; d < headDim; d += 1) {
+					dot += (queries[qi * width + hOff + d] ?? 0) * (keys[ki * width + hOff + d] ?? 0)
+				}
+				const scaled = dot * scale
+				dots[ki] = scaled
+				if (scaled > peak) peak = scaled
+			}
+			const weights = new Float64Array(limit)
+			let total = 0
+			for (let ki = 0; ki < limit; ki += 1) {
+				const w = Math.exp((dots[ki] ?? 0) - peak)
+				weights[ki] = w
+				total += w
+			}
+			for (let d = 0; d < headDim; d += 1) {
+				let acc = 0
+				for (let ki = 0; ki < limit; ki += 1) {
+					acc += ((weights[ki] ?? 0) / total) * (values[ki * width + hOff + d] ?? 0)
+				}
+				output[qi * width + hOff + d] = acc
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Computes exact double-precision sinusoidal embeddings for timesteps (`flipSinToCos = true`,
+ * `freqShift = 0`) and LCM guidance scales (`flipSinToCos = false`, `freqShift = 1`).
+ */
+export function computeReferenceTimestep(
+	value: number,
+	dimension: number,
+	flipSinToCos: boolean,
+	freqShift: number,
+): Float64Array {
+	const half = dimension / 2
+	const denom = half - freqShift
+	const output = new Float64Array(dimension)
+	for (let i = 0; i < half; i += 1) {
+		const angle = value * Math.exp((-Math.log(10_000) * i) / denom)
+		if (flipSinToCos) {
+			output[i] = Math.cos(angle)
+			output[half + i] = Math.sin(angle)
+		} else {
+			output[i] = Math.sin(angle)
+			output[half + i] = Math.cos(angle)
+		}
+	}
+	return output
+}
+
+/**
+ * Reads a required FP64 reference tensor from a reference weight map.
+ */
+export function requireReferenceTensor(
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+	name: string,
+): Float64Array {
+	const tensor = weights.get(name)
+	if (tensor === undefined) throw new Error(`Missing reference tensor ${name}.`)
+	return tensor.values
+}
+
+/**
+ * Evaluates the FP64 reference CLIP text encoder over token ids, honoring `activation`, `skip`,
+ * and `norm`.
+ */
+export function computeReferenceCLIP(
+	tokens: readonly number[],
+	architecture: CLIPArchitecture,
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+): Float64Array {
+	const { length, dimension, heads, layers, feedforward, activation, skip, norm, epsilon } =
+		architecture
+	const tokEmb = requireReferenceTensor(weights, 'embeddings.token_embedding.weight')
+	const posEmb = requireReferenceTensor(weights, 'embeddings.position_embedding.weight')
+	const initial = new Float64Array(length * dimension)
+	for (let t = 0; t < length; t += 1) {
+		const tokenId = tokens[t] ?? architecture.pad
+		for (let d = 0; d < dimension; d += 1) {
+			initial[t * dimension + d] =
+				(tokEmb[tokenId * dimension + d] ?? 0) + (posEmb[t * dimension + d] ?? 0)
+		}
+	}
+	const activeLayers = layers - (skip - 1)
+	const finalHidden = Array.from({ length: activeLayers }).reduce<Float64Array>(
+		(current, _, layer) => {
+			const prefix = `encoder.layers.${layer}`
+			const norm1 = computeReferenceLayerNorm(
+				current,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.layer_norm1.weight`),
+				requireReferenceTensor(weights, `${prefix}.layer_norm1.bias`),
+				epsilon,
+			)
+			const q = computeReferenceLinear(
+				norm1,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.q_proj.weight`),
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.q_proj.bias`),
+			)
+			const k = computeReferenceLinear(
+				norm1,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.k_proj.weight`),
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.k_proj.bias`),
+			)
+			const v = computeReferenceLinear(
+				norm1,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.v_proj.weight`),
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.v_proj.bias`),
+			)
+			const attn = computeReferenceAttention(
+				q,
+				k,
+				v,
+				length,
+				length,
+				heads,
+				dimension / heads,
+				true,
+			)
+			const projected = computeReferenceLinear(
+				attn,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.out_proj.weight`),
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.self_attn.out_proj.bias`),
+			)
+			const afterAttn = new Float64Array(length * dimension)
+			for (let i = 0; i < afterAttn.length; i += 1) {
+				afterAttn[i] = (current[i] ?? 0) + (projected[i] ?? 0)
+			}
+			const norm2 = computeReferenceLayerNorm(
+				afterAttn,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.layer_norm2.weight`),
+				requireReferenceTensor(weights, `${prefix}.layer_norm2.bias`),
+				epsilon,
+			)
+			const fc1 = computeReferenceLinear(
+				norm2,
+				length,
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.mlp.fc1.weight`),
+				feedforward,
+				requireReferenceTensor(weights, `${prefix}.mlp.fc1.bias`),
+			)
+			const activated = new Float64Array(fc1.length)
+			for (let i = 0; i < fc1.length; i += 1) {
+				activated[i] = computeReferenceCLIPActivation(fc1[i] ?? 0, activation)
+			}
+			const fc2 = computeReferenceLinear(
+				activated,
+				length,
+				feedforward,
+				requireReferenceTensor(weights, `${prefix}.mlp.fc2.weight`),
+				dimension,
+				requireReferenceTensor(weights, `${prefix}.mlp.fc2.bias`),
+			)
+			const next = new Float64Array(length * dimension)
+			for (let i = 0; i < next.length; i += 1) {
+				next[i] = (afterAttn[i] ?? 0) + (fc2[i] ?? 0)
+			}
+			return next
+		},
+		initial,
+	)
+	return norm
+		? computeReferenceLayerNorm(
+				finalHidden,
+				length,
+				dimension,
+				requireReferenceTensor(weights, 'final_layer_norm.weight'),
+				requireReferenceTensor(weights, 'final_layer_norm.bias'),
+				epsilon,
+			)
+		: finalHidden
+}
+
+/**
+ * Evaluates one FP64 NCHW ResNet block (UNet with `timeEmb`, or `AutoencoderKL` VAE without).
+ */
+export function computeReferenceResNet(
+	input: Float64Array,
+	inChannels: number,
+	outChannels: number,
+	height: number,
+	width: number,
+	groups: number,
+	epsilon: number,
+	prefix: string,
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+	timeEmb?: Float64Array,
+): Float64Array {
+	const plane = height * width
+	const n1 = computeReferenceGroupNorm(
+		input,
+		inChannels,
+		height,
+		width,
+		groups,
+		requireReferenceTensor(weights, `${prefix}.norm1.weight`),
+		requireReferenceTensor(weights, `${prefix}.norm1.bias`),
+		epsilon,
+	)
+	const a1 = new Float64Array(n1.length)
+	for (let i = 0; i < n1.length; i += 1) a1[i] = computeReferenceSiLU(n1[i] ?? 0)
+	const c1 = computeReferenceConv2d(
+		a1,
+		inChannels,
+		height,
+		width,
+		requireReferenceTensor(weights, `${prefix}.conv1.weight`),
+		outChannels,
+		3,
+		3,
+		1,
+		1,
+		requireReferenceTensor(weights, `${prefix}.conv1.bias`),
+	)
+	const added = new Float64Array(c1.length)
+	if (timeEmb !== undefined) {
+		const tAct = new Float64Array(timeEmb.length)
+		for (let i = 0; i < timeEmb.length; i += 1) {
+			tAct[i] = computeReferenceSiLU(timeEmb[i] ?? 0)
+		}
+		const tProj = computeReferenceLinear(
+			tAct,
+			1,
+			timeEmb.length,
+			requireReferenceTensor(weights, `${prefix}.time_emb_proj.weight`),
+			outChannels,
+			requireReferenceTensor(weights, `${prefix}.time_emb_proj.bias`),
+		)
+		for (let c = 0; c < outChannels; c += 1) {
+			const biasVal = tProj[c] ?? 0
+			for (let pos = 0; pos < plane; pos += 1) {
+				added[c * plane + pos] = (c1[c * plane + pos] ?? 0) + biasVal
+			}
+		}
+	} else {
+		added.set(c1)
+	}
+	const n2 = computeReferenceGroupNorm(
+		added,
+		outChannels,
+		height,
+		width,
+		groups,
+		requireReferenceTensor(weights, `${prefix}.norm2.weight`),
+		requireReferenceTensor(weights, `${prefix}.norm2.bias`),
+		epsilon,
+	)
+	const a2 = new Float64Array(n2.length)
+	for (let i = 0; i < n2.length; i += 1) a2[i] = computeReferenceSiLU(n2[i] ?? 0)
+	const c2 = computeReferenceConv2d(
+		a2,
+		outChannels,
+		height,
+		width,
+		requireReferenceTensor(weights, `${prefix}.conv2.weight`),
+		outChannels,
+		3,
+		3,
+		1,
+		1,
+		requireReferenceTensor(weights, `${prefix}.conv2.bias`),
+	)
+	const shortcut =
+		inChannels === outChannels
+			? input
+			: computeReferenceConv2d(
+					input,
+					inChannels,
+					height,
+					width,
+					requireReferenceTensor(weights, `${prefix}.conv_shortcut.weight`),
+					outChannels,
+					1,
+					1,
+					1,
+					0,
+					requireReferenceTensor(weights, `${prefix}.conv_shortcut.bias`),
+				)
+	const output = new Float64Array(c2.length)
+	for (let i = 0; i < c2.length; i += 1) output[i] = (c2[i] ?? 0) + (shortcut[i] ?? 0)
+	return output
+}
+
+/**
+ * Evaluates one FP64 NCHW SpatialTransformer block (supporting `linear: true/false`, fixed `1e-6`
+ * GroupNorm epsilon per Diffusers `Transformer2DModel`, and `only_cross_attention` through
+ * `cross`).
+ */
+export function computeReferenceSpatialTransformer(
+	input: Float64Array,
+	channels: number,
+	height: number,
+	width: number,
+	context: Float64Array,
+	contextLength: number,
+	contextWidth: number,
+	groups: number,
+	linear: boolean,
+	transformers: number,
+	heads: number,
+	headDim: number,
+	cross: boolean,
+	prefix: string,
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+): Float64Array {
+	const plane = height * width
+	// Diffusers Transformer2DModel and stable-diffusion.cpp GroupNorm32 fix eps=1e-6.
+	const normed = computeReferenceGroupNorm(
+		input,
+		channels,
+		height,
+		width,
+		groups,
+		requireReferenceTensor(weights, `${prefix}.norm.weight`),
+		requireReferenceTensor(weights, `${prefix}.norm.bias`),
+		1e-6,
+	)
+	const projInWeight = requireReferenceTensor(weights, `${prefix}.proj_in.weight`)
+	const projInBias = requireReferenceTensor(weights, `${prefix}.proj_in.bias`)
+	const projectedIn = linear
+		? computeReferenceLinear(
+				transposeNCHWToSequence(normed, channels, plane),
+				plane,
+				channels,
+				projInWeight,
+				channels,
+				projInBias,
+			)
+		: transposeNCHWToSequence(
+				computeReferenceConv2d(
+					normed,
+					channels,
+					height,
+					width,
+					projInWeight,
+					channels,
+					1,
+					1,
+					1,
+					0,
+					projInBias,
+				),
+				channels,
+				plane,
+			)
+	const ffWidth = channels * 4
+	const seqOut = Array.from({ length: transformers }).reduce<Float64Array>((current, _, block) => {
+		const bPrefix = `${prefix}.transformer_blocks.${block}`
+		const n1 = computeReferenceLayerNorm(
+			current,
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.norm1.weight`),
+			requireReferenceTensor(weights, `${bPrefix}.norm1.bias`),
+			1e-5,
+		)
+		const kv1 = cross ? context : n1
+		const kv1Len = cross ? contextLength : plane
+		const kv1Width = cross ? contextWidth : channels
+		const q1 = computeReferenceLinear(
+			n1,
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.attn1.to_q.weight`),
+			channels,
+		)
+		const k1 = computeReferenceLinear(
+			kv1,
+			kv1Len,
+			kv1Width,
+			requireReferenceTensor(weights, `${bPrefix}.attn1.to_k.weight`),
+			channels,
+		)
+		const v1 = computeReferenceLinear(
+			kv1,
+			kv1Len,
+			kv1Width,
+			requireReferenceTensor(weights, `${bPrefix}.attn1.to_v.weight`),
+			channels,
+		)
+		const a1 = computeReferenceLinear(
+			computeReferenceAttention(q1, k1, v1, plane, kv1Len, heads, headDim, false),
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.attn1.to_out.0.weight`),
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.attn1.to_out.0.bias`),
+		)
+		const afterA1 = new Float64Array(current.length)
+		for (let i = 0; i < current.length; i += 1) afterA1[i] = (current[i] ?? 0) + (a1[i] ?? 0)
+		const n2 = computeReferenceLayerNorm(
+			afterA1,
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.norm2.weight`),
+			requireReferenceTensor(weights, `${bPrefix}.norm2.bias`),
+			1e-5,
+		)
+		const q2 = computeReferenceLinear(
+			n2,
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.attn2.to_q.weight`),
+			channels,
+		)
+		const k2 = computeReferenceLinear(
+			context,
+			contextLength,
+			contextWidth,
+			requireReferenceTensor(weights, `${bPrefix}.attn2.to_k.weight`),
+			channels,
+		)
+		const v2 = computeReferenceLinear(
+			context,
+			contextLength,
+			contextWidth,
+			requireReferenceTensor(weights, `${bPrefix}.attn2.to_v.weight`),
+			channels,
+		)
+		const a2 = computeReferenceLinear(
+			computeReferenceAttention(q2, k2, v2, plane, contextLength, heads, headDim, false),
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.attn2.to_out.0.weight`),
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.attn2.to_out.0.bias`),
+		)
+		const afterA2 = new Float64Array(afterA1.length)
+		for (let i = 0; i < afterA1.length; i += 1) afterA2[i] = (afterA1[i] ?? 0) + (a2[i] ?? 0)
+		const n3 = computeReferenceLayerNorm(
+			afterA2,
+			plane,
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.norm3.weight`),
+			requireReferenceTensor(weights, `${bPrefix}.norm3.bias`),
+			1e-5,
+		)
+		const geglu = computeReferenceGEGLU(
+			computeReferenceLinear(
+				n3,
+				plane,
+				channels,
+				requireReferenceTensor(weights, `${bPrefix}.ff.net.0.proj.weight`),
+				ffWidth * 2,
+				requireReferenceTensor(weights, `${bPrefix}.ff.net.0.proj.bias`),
+			),
+			plane,
+			ffWidth,
+		)
+		const ffOut = computeReferenceLinear(
+			geglu,
+			plane,
+			ffWidth,
+			requireReferenceTensor(weights, `${bPrefix}.ff.net.2.weight`),
+			channels,
+			requireReferenceTensor(weights, `${bPrefix}.ff.net.2.bias`),
+		)
+		const next = new Float64Array(afterA2.length)
+		for (let i = 0; i < afterA2.length; i += 1) next[i] = (afterA2[i] ?? 0) + (ffOut[i] ?? 0)
+		return next
+	}, projectedIn)
+	const projOutWeight = requireReferenceTensor(weights, `${prefix}.proj_out.weight`)
+	const projOutBias = requireReferenceTensor(weights, `${prefix}.proj_out.bias`)
+	const projectedOut = linear
+		? transposeSequenceToNCHW(
+				computeReferenceLinear(seqOut, plane, channels, projOutWeight, channels, projOutBias),
+				channels,
+				plane,
+			)
+		: computeReferenceConv2d(
+				transposeSequenceToNCHW(seqOut, channels, plane),
+				channels,
+				height,
+				width,
+				projOutWeight,
+				channels,
+				1,
+				1,
+				1,
+				0,
+				projOutBias,
+			)
+	const output = new Float64Array(input.length)
+	for (let i = 0; i < input.length; i += 1) output[i] = (input[i] ?? 0) + (projectedOut[i] ?? 0)
+	return output
+}
+
+/**
+ * Transposes NCHW `[channels, plane]` into row-major sequence `[plane, channels]`.
+ */
+export function transposeNCHWToSequence(
+	values: Float64Array,
+	channels: number,
+	plane: number,
+): Float64Array {
+	const output = new Float64Array(channels * plane)
+	for (let c = 0; c < channels; c += 1) {
+		for (let pos = 0; pos < plane; pos += 1) {
+			output[pos * channels + c] = values[c * plane + pos] ?? 0
+		}
+	}
+	return output
+}
+
+/**
+ * Transposes row-major sequence `[plane, channels]` into NCHW `[channels, plane]`.
+ */
+export function transposeSequenceToNCHW(
+	values: Float64Array,
+	channels: number,
+	plane: number,
+): Float64Array {
+	const output = new Float64Array(channels * plane)
+	for (let pos = 0; pos < plane; pos += 1) {
+		for (let c = 0; c < channels; c += 1) {
+			output[c * plane + pos] = values[pos * channels + c] ?? 0
+		}
+	}
+	return output
+}
+
+/**
+ * Evaluates the FP64 NCHW reference conditional UNet forward pass (supporting optional `middle`,
+ * optional LCM `guidance`, `linear` projections, and `cross` attention).
+ */
+export function computeReferenceUNet(
+	latent: Float64Array,
+	height: number,
+	width: number,
+	timestep: number,
+	context: Float64Array,
+	contextLength: number,
+	architecture: UNetArchitecture,
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+	guidance?: number,
+): Float64Array {
+	const tBase = computeReferenceTimestep(timestep, architecture.model, true, 0)
+	const gScale = guidance === undefined ? 1 : guidance
+	const gProj =
+		architecture.guidance === undefined
+			? undefined
+			: computeReferenceLinear(
+					computeReferenceTimestep((gScale - 1) * 1000, architecture.guidance, false, 1),
+					1,
+					architecture.guidance,
+					requireReferenceTensor(weights, 'time_embedding.cond_proj.weight'),
+					architecture.model,
+				)
+	const tInput =
+		gProj === undefined
+			? tBase
+			: Float64Array.from(tBase, (value, index) => value + (gProj[index] ?? 0))
+	const tMid = computeReferenceLinear(
+		tInput,
+		1,
+		architecture.model,
+		requireReferenceTensor(weights, 'time_embedding.linear_1.weight'),
+		architecture.time,
+		requireReferenceTensor(weights, 'time_embedding.linear_1.bias'),
+	)
+	const tMidAct = new Float64Array(tMid.length)
+	for (let i = 0; i < tMid.length; i += 1) tMidAct[i] = computeReferenceSiLU(tMid[i] ?? 0)
+	const tEmb = computeReferenceLinear(
+		tMidAct,
+		1,
+		architecture.time,
+		requireReferenceTensor(weights, 'time_embedding.linear_2.weight'),
+		architecture.time,
+		requireReferenceTensor(weights, 'time_embedding.linear_2.bias'),
+	)
+	const stem = computeReferenceConv2d(
+		latent,
+		architecture.channels,
+		height,
+		width,
+		requireReferenceTensor(weights, 'conv_in.weight'),
+		architecture.model,
+		3,
+		3,
+		1,
+		1,
+		requireReferenceTensor(weights, 'conv_in.bias'),
+	)
+	const stemEntry: DiffuserReferenceFeature = {
+		values: stem,
+		channels: architecture.model,
+		height,
+		width,
+	}
+	const downResult = architecture.stages.reduce<{
+		readonly current: DiffuserReferenceFeature
+		readonly skips: readonly DiffuserReferenceFeature[]
+	}>(
+		(acc, stage, s) => {
+			const afterBlocks = Array.from({ length: stage.layers }).reduce<typeof acc>((state, _, l) => {
+				const prev = state.current
+				const res = computeReferenceResNet(
+					prev.values,
+					prev.channels,
+					stage.channels,
+					prev.height,
+					prev.width,
+					architecture.groups,
+					architecture.epsilon,
+					`down_blocks.${s}.resnets.${l}`,
+					weights,
+					tEmb,
+				)
+				const nextValues =
+					stage.transformers > 0
+						? computeReferenceSpatialTransformer(
+								res,
+								stage.channels,
+								prev.height,
+								prev.width,
+								context,
+								contextLength,
+								architecture.context,
+								architecture.groups,
+								architecture.linear,
+								stage.transformers,
+								stage.heads,
+								stage.head,
+								stage.cross === true,
+								`down_blocks.${s}.attentions.${l}`,
+								weights,
+							)
+						: res
+				const entry: DiffuserReferenceFeature = {
+					values: nextValues,
+					channels: stage.channels,
+					height: prev.height,
+					width: prev.width,
+				}
+				return { current: entry, skips: [...state.skips, entry] }
+			}, acc)
+			if (!stage.downsample) return afterBlocks
+			const prev = afterBlocks.current
+			const ds = computeReferenceConv2d(
+				prev.values,
+				prev.channels,
+				prev.height,
+				prev.width,
+				requireReferenceTensor(weights, `down_blocks.${s}.downsamplers.0.conv.weight`),
+				prev.channels,
+				3,
+				3,
+				2,
+				1,
+				requireReferenceTensor(weights, `down_blocks.${s}.downsamplers.0.conv.bias`),
+			)
+			const dsEntry: DiffuserReferenceFeature = {
+				values: ds,
+				channels: prev.channels,
+				height: Math.floor((prev.height + 2 - 3) / 2) + 1,
+				width: Math.floor((prev.width + 2 - 3) / 2) + 1,
+			}
+			return { current: dsEntry, skips: [...afterBlocks.skips, dsEntry] }
+		},
+		{ current: stemEntry, skips: [stemEntry] },
+	)
+	const bottleneck = downResult.current
+	const skips = downResult.skips
+	const afterMidValues =
+		architecture.middle === undefined
+			? bottleneck.values
+			: computeReferenceResNet(
+					architecture.middle.transformers > 0
+						? computeReferenceSpatialTransformer(
+								computeReferenceResNet(
+									bottleneck.values,
+									bottleneck.channels,
+									bottleneck.channels,
+									bottleneck.height,
+									bottleneck.width,
+									architecture.groups,
+									architecture.epsilon,
+									'mid_block.resnets.0',
+									weights,
+									tEmb,
+								),
+								bottleneck.channels,
+								bottleneck.height,
+								bottleneck.width,
+								context,
+								contextLength,
+								architecture.context,
+								architecture.groups,
+								architecture.linear,
+								architecture.middle.transformers,
+								architecture.middle.heads,
+								architecture.middle.head,
+								false,
+								'mid_block.attentions.0',
+								weights,
+							)
+						: computeReferenceResNet(
+								bottleneck.values,
+								bottleneck.channels,
+								bottleneck.channels,
+								bottleneck.height,
+								bottleneck.width,
+								architecture.groups,
+								architecture.epsilon,
+								'mid_block.resnets.0',
+								weights,
+								tEmb,
+							),
+					bottleneck.channels,
+					bottleneck.channels,
+					bottleneck.height,
+					bottleneck.width,
+					architecture.groups,
+					architecture.epsilon,
+					'mid_block.resnets.1',
+					weights,
+					tEmb,
+				)
+	const upResult = architecture.stages.reduce<{
+		readonly current: DiffuserReferenceFeature
+		readonly consumed: number
+	}>(
+		(acc, _unused, u) => {
+			const stage = architecture.stages[architecture.stages.length - 1 - u]
+			if (stage === undefined) return acc
+			const afterBlocks = Array.from({ length: stage.layers + 1 }).reduce<typeof acc>(
+				(state, _, l) => {
+					const prev = state.current
+					const skipEntry = skips[skips.length - 1 - state.consumed]
+					if (skipEntry === undefined) return state
+					const combined = new Float64Array(prev.values.length + skipEntry.values.length)
+					combined.set(prev.values, 0)
+					combined.set(skipEntry.values, prev.values.length)
+					const res = computeReferenceResNet(
+						combined,
+						prev.channels + skipEntry.channels,
+						stage.channels,
+						prev.height,
+						prev.width,
+						architecture.groups,
+						architecture.epsilon,
+						`up_blocks.${u}.resnets.${l}`,
+						weights,
+						tEmb,
+					)
+					const nextValues =
+						stage.transformers > 0
+							? computeReferenceSpatialTransformer(
+									res,
+									stage.channels,
+									prev.height,
+									prev.width,
+									context,
+									contextLength,
+									architecture.context,
+									architecture.groups,
+									architecture.linear,
+									stage.transformers,
+									stage.heads,
+									stage.head,
+									stage.cross === true,
+									`up_blocks.${u}.attentions.${l}`,
+									weights,
+								)
+							: res
+					return {
+						current: {
+							values: nextValues,
+							channels: stage.channels,
+							height: prev.height,
+							width: prev.width,
+						},
+						consumed: state.consumed + 1,
+					}
+				},
+				acc,
+			)
+			if (u >= architecture.stages.length - 1) return afterBlocks
+			const prev = afterBlocks.current
+			const up = computeReferenceUpsample2x(prev.values, prev.channels, prev.height, prev.width)
+			const upConv = computeReferenceConv2d(
+				up,
+				prev.channels,
+				prev.height * 2,
+				prev.width * 2,
+				requireReferenceTensor(weights, `up_blocks.${u}.upsamplers.0.conv.weight`),
+				prev.channels,
+				3,
+				3,
+				1,
+				1,
+				requireReferenceTensor(weights, `up_blocks.${u}.upsamplers.0.conv.bias`),
+			)
+			return {
+				current: {
+					values: upConv,
+					channels: prev.channels,
+					height: prev.height * 2,
+					width: prev.width * 2,
+				},
+				consumed: afterBlocks.consumed,
+			}
+		},
+		{
+			current: {
+				values: afterMidValues,
+				channels: bottleneck.channels,
+				height: bottleneck.height,
+				width: bottleneck.width,
+			},
+			consumed: 0,
+		},
+	)
+	const finalUp = upResult.current
+	const outNorm = computeReferenceGroupNorm(
+		finalUp.values,
+		finalUp.channels,
+		finalUp.height,
+		finalUp.width,
+		architecture.groups,
+		requireReferenceTensor(weights, 'conv_norm_out.weight'),
+		requireReferenceTensor(weights, 'conv_norm_out.bias'),
+		architecture.epsilon,
+	)
+	const outAct = new Float64Array(outNorm.length)
+	for (let i = 0; i < outNorm.length; i += 1) {
+		outAct[i] = computeReferenceSiLU(outNorm[i] ?? 0)
+	}
+	return computeReferenceConv2d(
+		outAct,
+		finalUp.channels,
+		finalUp.height,
+		finalUp.width,
+		requireReferenceTensor(weights, 'conv_out.weight'),
+		architecture.channels,
+		3,
+		3,
+		1,
+		1,
+		requireReferenceTensor(weights, 'conv_out.bias'),
+	)
+}
+
+/**
+ * Evaluates the FP64 NCHW reference VAE decoder for both `AutoencoderKL` and `AutoencoderTiny`
+ * (`TAESD`).
+ */
+export function computeReferenceVAE(
+	latent: Float64Array,
+	height: number,
+	width: number,
+	architecture: VAEArchitecture,
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+): Float64Array {
+	const unscaled = new Float64Array(latent.length)
+	for (let i = 0; i < latent.length; i += 1) {
+		unscaled[i] = (latent[i] ?? 0) / architecture.scale + architecture.shift
+	}
+	if (architecture.tiny === true) {
+		const clamped = new Float64Array(unscaled.length)
+		for (let i = 0; i < unscaled.length; i += 1) clamped[i] = Math.tanh((unscaled[i] ?? 0) / 3) * 3
+		const stemChannels = architecture.stages[0] ?? 8
+		const stemConv = computeReferenceConv2d(
+			clamped,
+			architecture.channels,
+			height,
+			width,
+			requireReferenceTensor(weights, 'decoder.conv_in.weight'),
+			stemChannels,
+			3,
+			3,
+			1,
+			1,
+			requireReferenceTensor(weights, 'decoder.conv_in.bias'),
+		)
+		const stemRelu = new Float64Array(stemConv.length)
+		for (let i = 0; i < stemConv.length; i += 1) {
+			stemRelu[i] = computeReferenceReLU(stemConv[i] ?? 0)
+		}
+		const last = architecture.stages.reduce<DiffuserReferenceFeature>(
+			(stageState, stageChannels, u) => {
+				const blockCount = architecture.layers[u] ?? 1
+				const afterBlocks = Array.from({ length: blockCount }).reduce<typeof stageState>(
+					(prev, _, l) => {
+						const prefix = `decoder.up_blocks.${u}.resnets.${l}`
+						const c1 = computeReferenceConv2d(
+							prev.values,
+							prev.channels,
+							prev.height,
+							prev.width,
+							requireReferenceTensor(weights, `${prefix}.conv1.weight`),
+							stageChannels,
+							3,
+							3,
+							1,
+							1,
+							requireReferenceTensor(weights, `${prefix}.conv1.bias`),
+						)
+						const r1 = new Float64Array(c1.length)
+						for (let i = 0; i < c1.length; i += 1) {
+							r1[i] = computeReferenceReLU(c1[i] ?? 0)
+						}
+						const c2 = computeReferenceConv2d(
+							r1,
+							stageChannels,
+							prev.height,
+							prev.width,
+							requireReferenceTensor(weights, `${prefix}.conv2.weight`),
+							stageChannels,
+							3,
+							3,
+							1,
+							1,
+							requireReferenceTensor(weights, `${prefix}.conv2.bias`),
+						)
+						const r2 = new Float64Array(c2.length)
+						for (let i = 0; i < c2.length; i += 1) {
+							r2[i] = computeReferenceReLU(c2[i] ?? 0)
+						}
+						const c3 = computeReferenceConv2d(
+							r2,
+							stageChannels,
+							prev.height,
+							prev.width,
+							requireReferenceTensor(weights, `${prefix}.conv3.weight`),
+							stageChannels,
+							3,
+							3,
+							1,
+							1,
+							requireReferenceTensor(weights, `${prefix}.conv3.bias`),
+						)
+						const skipWeight = weights.get(`${prefix}.conv_shortcut.weight`)
+						const skip =
+							skipWeight === undefined
+								? prev.values
+								: computeReferenceConv2d(
+										prev.values,
+										prev.channels,
+										prev.height,
+										prev.width,
+										skipWeight.values,
+										stageChannels,
+										1,
+										1,
+										1,
+										0,
+									)
+						const outBlock = new Float64Array(c3.length)
+						for (let i = 0; i < c3.length; i += 1) {
+							outBlock[i] = computeReferenceReLU((c3[i] ?? 0) + (skip[i] ?? 0))
+						}
+						return {
+							values: outBlock,
+							channels: stageChannels,
+							height: prev.height,
+							width: prev.width,
+						}
+					},
+					stageState,
+				)
+				if (u >= architecture.stages.length - 1) return afterBlocks
+				const up = computeReferenceUpsample2x(
+					afterBlocks.values,
+					afterBlocks.channels,
+					afterBlocks.height,
+					afterBlocks.width,
+				)
+				const upBias = weights.get(`decoder.up_blocks.${u}.upsamplers.0.conv.bias`)?.values
+				const upConv = computeReferenceConv2d(
+					up,
+					afterBlocks.channels,
+					afterBlocks.height * 2,
+					afterBlocks.width * 2,
+					requireReferenceTensor(weights, `decoder.up_blocks.${u}.upsamplers.0.conv.weight`),
+					afterBlocks.channels,
+					3,
+					3,
+					1,
+					1,
+					upBias,
+				)
+				return {
+					values: upConv,
+					channels: afterBlocks.channels,
+					height: afterBlocks.height * 2,
+					width: afterBlocks.width * 2,
+				}
+			},
+			{ values: stemRelu, channels: stemChannels, height, width },
+		)
+		return computeReferenceConv2d(
+			last.values,
+			last.channels,
+			last.height,
+			last.width,
+			requireReferenceTensor(weights, 'decoder.conv_out.weight'),
+			architecture.out,
+			3,
+			3,
+			1,
+			1,
+			requireReferenceTensor(weights, 'decoder.conv_out.bias'),
+		)
+	}
+	const entry = architecture.post
+		? computeReferenceConv2d(
+				unscaled,
+				architecture.channels,
+				height,
+				width,
+				requireReferenceTensor(weights, 'post_quant_conv.weight'),
+				architecture.channels,
+				1,
+				1,
+				1,
+				0,
+				requireReferenceTensor(weights, 'post_quant_conv.bias'),
+			)
+		: unscaled
+	const midChannels = architecture.stages[0] ?? 16
+	const stem = computeReferenceConv2d(
+		entry,
+		architecture.channels,
+		height,
+		width,
+		requireReferenceTensor(weights, 'decoder.conv_in.weight'),
+		midChannels,
+		3,
+		3,
+		1,
+		1,
+		requireReferenceTensor(weights, 'decoder.conv_in.bias'),
+	)
+	const mid0 = computeReferenceResNet(
+		stem,
+		midChannels,
+		midChannels,
+		height,
+		width,
+		architecture.groups,
+		architecture.epsilon,
+		'decoder.mid_block.resnets.0',
+		weights,
+	)
+	const midAttn = architecture.attention
+		? computeReferenceVAEMidAttention(
+				mid0,
+				midChannels,
+				height,
+				width,
+				architecture.groups,
+				architecture.epsilon,
+				weights,
+			)
+		: mid0
+	const mid1 = computeReferenceResNet(
+		midAttn,
+		midChannels,
+		midChannels,
+		height,
+		width,
+		architecture.groups,
+		architecture.epsilon,
+		'decoder.mid_block.resnets.1',
+		weights,
+	)
+	const last = architecture.stages.reduce<DiffuserReferenceFeature>(
+		(stageState, stageChannels, u) => {
+			const blockCount = architecture.layers[u] ?? 1
+			const afterBlocks = Array.from({ length: blockCount }).reduce<typeof stageState>(
+				(prev, _, l) => {
+					const res = computeReferenceResNet(
+						prev.values,
+						prev.channels,
+						stageChannels,
+						prev.height,
+						prev.width,
+						architecture.groups,
+						architecture.epsilon,
+						`decoder.up_blocks.${u}.resnets.${l}`,
+						weights,
+					)
+					return { values: res, channels: stageChannels, height: prev.height, width: prev.width }
+				},
+				stageState,
+			)
+			if (u >= architecture.stages.length - 1) return afterBlocks
+			const up = computeReferenceUpsample2x(
+				afterBlocks.values,
+				afterBlocks.channels,
+				afterBlocks.height,
+				afterBlocks.width,
+			)
+			const upConv = computeReferenceConv2d(
+				up,
+				afterBlocks.channels,
+				afterBlocks.height * 2,
+				afterBlocks.width * 2,
+				requireReferenceTensor(weights, `decoder.up_blocks.${u}.upsamplers.0.conv.weight`),
+				afterBlocks.channels,
+				3,
+				3,
+				1,
+				1,
+				requireReferenceTensor(weights, `decoder.up_blocks.${u}.upsamplers.0.conv.bias`),
+			)
+			return {
+				values: upConv,
+				channels: afterBlocks.channels,
+				height: afterBlocks.height * 2,
+				width: afterBlocks.width * 2,
+			}
+		},
+		{ values: mid1, channels: midChannels, height, width },
+	)
+	const normOut = computeReferenceGroupNorm(
+		last.values,
+		last.channels,
+		last.height,
+		last.width,
+		architecture.groups,
+		requireReferenceTensor(weights, 'decoder.conv_norm_out.weight'),
+		requireReferenceTensor(weights, 'decoder.conv_norm_out.bias'),
+		architecture.epsilon,
+	)
+	const actOut = new Float64Array(normOut.length)
+	for (let i = 0; i < normOut.length; i += 1) {
+		actOut[i] = computeReferenceSiLU(normOut[i] ?? 0)
+	}
+	return computeReferenceConv2d(
+		actOut,
+		last.channels,
+		last.height,
+		last.width,
+		requireReferenceTensor(weights, 'decoder.conv_out.weight'),
+		architecture.out,
+		3,
+		3,
+		1,
+		1,
+		requireReferenceTensor(weights, 'decoder.conv_out.bias'),
+	)
+}
+
+/**
+ * Evaluates the single-head FP64 NCHW middle self-attention block of an `AutoencoderKL` decoder.
+ */
+export function computeReferenceVAEMidAttention(
+	input: Float64Array,
+	channels: number,
+	height: number,
+	width: number,
+	groups: number,
+	epsilon: number,
+	weights: ReadonlyMap<string, DiffuserReferenceTensor>,
+): Float64Array {
+	const plane = height * width
+	const normed = computeReferenceGroupNorm(
+		input,
+		channels,
+		height,
+		width,
+		groups,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.group_norm.weight'),
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.group_norm.bias'),
+		epsilon,
+	)
+	const seq = transposeNCHWToSequence(normed, channels, plane)
+	const q = computeReferenceLinear(
+		seq,
+		plane,
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_q.weight'),
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_q.bias'),
+	)
+	const k = computeReferenceLinear(
+		seq,
+		plane,
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_k.weight'),
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_k.bias'),
+	)
+	const v = computeReferenceLinear(
+		seq,
+		plane,
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_v.weight'),
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_v.bias'),
+	)
+	const attended = computeReferenceLinear(
+		computeReferenceAttention(q, k, v, plane, plane, 1, channels, false),
+		plane,
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_out.weight'),
+		channels,
+		requireReferenceTensor(weights, 'decoder.mid_block.attentions.0.to_out.bias'),
+	)
+	const projected = transposeSequenceToNCHW(attended, channels, plane)
+	const merged = new Float64Array(input.length)
+	for (let i = 0; i < input.length; i += 1) merged[i] = (input[i] ?? 0) + (projected[i] ?? 0)
+	return merged
+}
+
+/**
+ * Converts NCHW `[3, height, width]` FP64 VAE output into interleaved 8-bit RGB bytes (`[0, 1]`
+ * for `tiny`, `[-1, 1]` mapped through `v * 0.5 + 0.5` otherwise).
+ */
+export function convertNCHWToRGB(
+	values: Float64Array,
+	height: number,
+	width: number,
+	tiny: boolean,
+): Uint8Array<ArrayBuffer> {
+	const plane = height * width
+	const rgb = new Uint8Array(plane * 3)
+	for (let pos = 0; pos < plane; pos += 1) {
+		for (let c = 0; c < 3; c += 1) {
+			const raw = values[c * plane + pos] ?? 0
+			const unit = tiny ? raw : raw * 0.5 + 0.5
+			const clamped = Math.min(1, Math.max(0, unit))
+			rgb[pos * 3 + c] = Math.round(clamped * 255)
+		}
+	}
+	return rgb
+}
+
+/**
+ * Builds the tiny deterministic `DiffuserArchitecture` for one checkpoint family (`sd1`, `sd2`,
+ * `lcm`, or `sdxs`) suitable for fast `32x32` and `64x64` parity tests.
+ */
+export function buildDiffuserArchitecture(variant: DiffuserFixtureVariant): DiffuserArchitecture {
+	const begin = CLIP_FIXTURE_TOKENS.length - 2
+	const end = CLIP_FIXTURE_TOKENS.length - 1
+	const clip: CLIPArchitecture = {
+		vocabulary: CLIP_FIXTURE_TOKENS.length,
+		length: 8,
+		dimension: 16,
+		heads: 2,
+		layers: 2,
+		feedforward: 256,
+		activation: variant === 'sd2' ? 'gelu' : 'quickgelu',
+		skip: 1,
+		norm: true,
+		epsilon: 1e-5,
+		begin,
+		end,
+		pad: variant === 'sd2' ? 0 : end,
+	}
+	const stage0: UNetStage = {
+		channels: 8,
+		layers: 1,
+		transformers: 1,
+		heads: 2,
+		head: 4,
+		downsample: true,
+		...(variant === 'sdxs' ? { cross: true } : {}),
+	}
+	const stage1: UNetStage = {
+		channels: 16,
+		layers: 1,
+		transformers: 1,
+		heads: 2,
+		head: 8,
+		downsample: false,
+	}
+	const unet: UNetArchitecture = {
+		channels: 4,
+		model: 8,
+		time: 32,
+		context: 16,
+		groups: 4,
+		epsilon: 1e-5,
+		linear: variant === 'sd2',
+		stages: [stage0, stage1],
+		...(variant === 'sdxs' ? {} : { middle: { transformers: 1, heads: 2, head: 8 } }),
+		...(variant === 'lcm' ? { guidance: 8 } : {}),
+	}
+	const vae: VAEArchitecture =
+		variant === 'sdxs'
+			? {
+					channels: 4,
+					out: 3,
+					scale: 1,
+					shift: 0,
+					groups: 0,
+					epsilon: 1e-6,
+					stages: [16, 16, 8, 8],
+					layers: [1, 1, 1, 1],
+					attention: false,
+					post: false,
+					tiny: true,
+				}
+			: {
+					channels: 4,
+					out: 3,
+					scale: 0.18215,
+					shift: 0,
+					groups: 4,
+					epsilon: 1e-6,
+					stages: [16, 16, 8, 8],
+					layers: [2, 2, 2, 2],
+					attention: true,
+					post: true,
+				}
+	const schedule: DiffuserScheduleOptions =
+		variant === 'sd2'
+			? {
+					prediction: 'v',
+					timesteps: 1000,
+					start: 0.00085,
+					end: 0.012,
+					spacing: 'trailing',
+					rescale: false,
+					steps: 2,
+					guidance: 1,
+				}
+			: variant === 'lcm'
+				? {
+						prediction: 'epsilon',
+						timesteps: 1000,
+						start: 0.00085,
+						end: 0.012,
+						spacing: 'leading',
+						rescale: false,
+						steps: 4,
+						guidance: 8,
+					}
+				: variant === 'sdxs'
+					? {
+							prediction: 'epsilon',
+							timesteps: 1000,
+							start: 0.00085,
+							end: 0.012,
+							spacing: 'trailing',
+							rescale: false,
+							steps: 1,
+							guidance: 1,
+						}
+					: {
+							prediction: 'epsilon',
+							timesteps: 1000,
+							start: 0.00085,
+							end: 0.012,
+							spacing: 'linspace',
+							rescale: false,
+							steps: 4,
+							guidance: 7.5,
+						}
+	return { clip, unet, vae, schedule }
+}
+
+/**
+ * Generates deterministic seeded values representable identically in F32, F16, and BF16, or
+ * quantized Q8_0/Q4_K blocks with their exact dequantized values.
+ */
+export function buildDiffuserTensorData(
+	shape: readonly number[],
+	role: DiffuserTensorRole,
+	format: DiffuserFixtureFormat,
+	seed: number,
+): DiffuserTensorData {
+	const count = computeElements(shape)
+	const cols = shape[shape.length - 1] ?? 1
+	const canQ8 = format === 'Q8_0' && role === 'weight' && shape.length === 2 && cols % 32 === 0
+	const canQ4 = format === 'Q4_K' && role === 'weight' && shape.length === 2 && cols % 256 === 0
+	if (canQ8 || canQ4) {
+		const qFormat: QuantFormat = canQ4 ? 'Q4_K' : 'Q8_0'
+		const blockElements = canQ4 ? 256 : 32
+		const block = buildQuantData(qFormat, count / blockElements, seed)
+		const values = Float64Array.from(block.values)
+		return {
+			values,
+			safetensorsFormat: 'F32',
+			safetensorsBytes: encodeFixtureValues(Array.from(block.values), 'F32'),
+			ggufFormat: qFormat,
+			ggufBytes: block.bytes,
+		}
+	}
+	const random = seededRandom(seed)
+	const raw = Array.from({ length: count }, () =>
+		role === 'norm'
+			? 1 + Math.round((random() * 2 - 1) * 8) / 64
+			: role === 'bias'
+				? Math.round((random() * 2 - 1) * 8) / 128
+				: Math.round((random() * 2 - 1) * 24) / 128,
+	)
+	const sfFormat: SafetensorsFormat = format === 'Q8_0' || format === 'Q4_K' ? 'F16' : format
+	const encoded = encodeFixtureValues(raw, sfFormat)
+	return {
+		values: Float64Array.from(raw),
+		safetensorsFormat: sfFormat,
+		safetensorsBytes: encoded,
+		ggufFormat: sfFormat,
+		ggufBytes: encoded,
+	}
+}
+
+/**
+ * Lists canonical, Hugging Face, and GGUF tensor descriptors for one UNet ResNet block.
+ */
+export function listUNetResNetSpecs(
+	canonicalPrefix: string,
+	ggufPrefix: string,
+	inChannels: number,
+	outChannels: number,
+	timeWidth: number,
+): readonly DiffuserTensorSpec[] {
+	return [
+		[
+			`${canonicalPrefix}.norm1.weight`,
+			`${canonicalPrefix}.norm1.weight`,
+			`${ggufPrefix}.in_layers.0.weight`,
+			[inChannels],
+			'norm',
+		],
+		[
+			`${canonicalPrefix}.norm1.bias`,
+			`${canonicalPrefix}.norm1.bias`,
+			`${ggufPrefix}.in_layers.0.bias`,
+			[inChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.conv1.weight`,
+			`${canonicalPrefix}.conv1.weight`,
+			`${ggufPrefix}.in_layers.2.weight`,
+			[outChannels, inChannels, 3, 3],
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.conv1.bias`,
+			`${canonicalPrefix}.conv1.bias`,
+			`${ggufPrefix}.in_layers.2.bias`,
+			[outChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.time_emb_proj.weight`,
+			`${canonicalPrefix}.time_emb_proj.weight`,
+			`${ggufPrefix}.emb_layers.1.weight`,
+			[outChannels, timeWidth],
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.time_emb_proj.bias`,
+			`${canonicalPrefix}.time_emb_proj.bias`,
+			`${ggufPrefix}.emb_layers.1.bias`,
+			[outChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.norm2.weight`,
+			`${canonicalPrefix}.norm2.weight`,
+			`${ggufPrefix}.out_layers.0.weight`,
+			[outChannels],
+			'norm',
+		],
+		[
+			`${canonicalPrefix}.norm2.bias`,
+			`${canonicalPrefix}.norm2.bias`,
+			`${ggufPrefix}.out_layers.0.bias`,
+			[outChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.conv2.weight`,
+			`${canonicalPrefix}.conv2.weight`,
+			`${ggufPrefix}.out_layers.3.weight`,
+			[outChannels, outChannels, 3, 3],
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.conv2.bias`,
+			`${canonicalPrefix}.conv2.bias`,
+			`${ggufPrefix}.out_layers.3.bias`,
+			[outChannels],
+			'bias',
+		],
+		...(inChannels === outChannels
+			? []
+			: [
+					[
+						`${canonicalPrefix}.conv_shortcut.weight`,
+						`${canonicalPrefix}.conv_shortcut.weight`,
+						`${ggufPrefix}.skip_connection.weight`,
+						[outChannels, inChannels, 1, 1],
+						'weight',
+					] as const,
+					[
+						`${canonicalPrefix}.conv_shortcut.bias`,
+						`${canonicalPrefix}.conv_shortcut.bias`,
+						`${ggufPrefix}.skip_connection.bias`,
+						[outChannels],
+						'bias',
+					] as const,
+				]),
+	]
+}
+
+/**
+ * Lists canonical, Hugging Face, and GGUF tensor descriptors for one UNet SpatialTransformer block.
+ */
+export function listUNetAttentionSpecs(
+	canonicalPrefix: string,
+	ggufPrefix: string,
+	channels: number,
+	contextWidth: number,
+	linear: boolean,
+	transformers: number,
+	cross: boolean,
+): readonly DiffuserTensorSpec[] {
+	const projShape = linear ? [channels, channels] : [channels, channels, 1, 1]
+	const kv1Width = cross ? contextWidth : channels
+	const ffWidth = channels * 4
+	const blocks = Array.from({ length: transformers }, (_, b) => {
+		const cp = `${canonicalPrefix}.transformer_blocks.${b}`
+		const gp = `${ggufPrefix}.transformer_blocks.${b}`
+		return [
+			[
+				`${cp}.norm1.weight`,
+				`${cp}.norm1.weight`,
+				`${gp}.norm1.weight`,
+				[channels],
+				'norm',
+			] as const,
+			[`${cp}.norm1.bias`, `${cp}.norm1.bias`, `${gp}.norm1.bias`, [channels], 'bias'] as const,
+			[
+				`${cp}.attn1.to_q.weight`,
+				`${cp}.attn1.to_q.weight`,
+				`${gp}.attn1.to_q.weight`,
+				[channels, channels],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn1.to_k.weight`,
+				`${cp}.attn1.to_k.weight`,
+				`${gp}.attn1.to_k.weight`,
+				[channels, kv1Width],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn1.to_v.weight`,
+				`${cp}.attn1.to_v.weight`,
+				`${gp}.attn1.to_v.weight`,
+				[channels, kv1Width],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn1.to_out.0.weight`,
+				`${cp}.attn1.to_out.0.weight`,
+				`${gp}.attn1.to_out.0.weight`,
+				[channels, channels],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn1.to_out.0.bias`,
+				`${cp}.attn1.to_out.0.bias`,
+				`${gp}.attn1.to_out.0.bias`,
+				[channels],
+				'bias',
+			] as const,
+			[
+				`${cp}.norm2.weight`,
+				`${cp}.norm2.weight`,
+				`${gp}.norm2.weight`,
+				[channels],
+				'norm',
+			] as const,
+			[`${cp}.norm2.bias`, `${cp}.norm2.bias`, `${gp}.norm2.bias`, [channels], 'bias'] as const,
+			[
+				`${cp}.attn2.to_q.weight`,
+				`${cp}.attn2.to_q.weight`,
+				`${gp}.attn2.to_q.weight`,
+				[channels, channels],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn2.to_k.weight`,
+				`${cp}.attn2.to_k.weight`,
+				`${gp}.attn2.to_k.weight`,
+				[channels, contextWidth],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn2.to_v.weight`,
+				`${cp}.attn2.to_v.weight`,
+				`${gp}.attn2.to_v.weight`,
+				[channels, contextWidth],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn2.to_out.0.weight`,
+				`${cp}.attn2.to_out.0.weight`,
+				`${gp}.attn2.to_out.0.weight`,
+				[channels, channels],
+				'weight',
+			] as const,
+			[
+				`${cp}.attn2.to_out.0.bias`,
+				`${cp}.attn2.to_out.0.bias`,
+				`${gp}.attn2.to_out.0.bias`,
+				[channels],
+				'bias',
+			] as const,
+			[
+				`${cp}.norm3.weight`,
+				`${cp}.norm3.weight`,
+				`${gp}.norm3.weight`,
+				[channels],
+				'norm',
+			] as const,
+			[`${cp}.norm3.bias`, `${cp}.norm3.bias`, `${gp}.norm3.bias`, [channels], 'bias'] as const,
+			[
+				`${cp}.ff.net.0.proj.weight`,
+				`${cp}.ff.net.0.proj.weight`,
+				`${gp}.ff.net.0.proj.weight`,
+				[ffWidth * 2, channels],
+				'weight',
+			] as const,
+			[
+				`${cp}.ff.net.0.proj.bias`,
+				`${cp}.ff.net.0.proj.bias`,
+				`${gp}.ff.net.0.proj.bias`,
+				[ffWidth * 2],
+				'bias',
+			] as const,
+			[
+				`${cp}.ff.net.2.weight`,
+				`${cp}.ff.net.2.weight`,
+				`${gp}.ff.net.2.weight`,
+				[channels, ffWidth],
+				'weight',
+			] as const,
+			[
+				`${cp}.ff.net.2.bias`,
+				`${cp}.ff.net.2.bias`,
+				`${gp}.ff.net.2.bias`,
+				[channels],
+				'bias',
+			] as const,
+		]
+	}).flat()
+	return [
+		[
+			`${canonicalPrefix}.norm.weight`,
+			`${canonicalPrefix}.norm.weight`,
+			`${ggufPrefix}.norm.weight`,
+			[channels],
+			'norm',
+		],
+		[
+			`${canonicalPrefix}.norm.bias`,
+			`${canonicalPrefix}.norm.bias`,
+			`${ggufPrefix}.norm.bias`,
+			[channels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.proj_in.weight`,
+			`${canonicalPrefix}.proj_in.weight`,
+			`${ggufPrefix}.proj_in.weight`,
+			projShape,
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.proj_in.bias`,
+			`${canonicalPrefix}.proj_in.bias`,
+			`${ggufPrefix}.proj_in.bias`,
+			[channels],
+			'bias',
+		],
+		...blocks,
+		[
+			`${canonicalPrefix}.proj_out.weight`,
+			`${canonicalPrefix}.proj_out.weight`,
+			`${ggufPrefix}.proj_out.weight`,
+			projShape,
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.proj_out.bias`,
+			`${canonicalPrefix}.proj_out.bias`,
+			`${ggufPrefix}.proj_out.bias`,
+			[channels],
+			'bias',
+		],
+	]
+}
+
+/**
+ * Lists canonical, Hugging Face, and GGUF tensor descriptors for one `AutoencoderKL` ResNet block.
+ */
+export function listVAEResNetSpecs(
+	canonicalPrefix: string,
+	ggufPrefix: string,
+	inChannels: number,
+	outChannels: number,
+): readonly DiffuserTensorSpec[] {
+	return [
+		[
+			`${canonicalPrefix}.norm1.weight`,
+			`${canonicalPrefix}.norm1.weight`,
+			`${ggufPrefix}.norm1.weight`,
+			[inChannels],
+			'norm',
+		],
+		[
+			`${canonicalPrefix}.norm1.bias`,
+			`${canonicalPrefix}.norm1.bias`,
+			`${ggufPrefix}.norm1.bias`,
+			[inChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.conv1.weight`,
+			`${canonicalPrefix}.conv1.weight`,
+			`${ggufPrefix}.conv1.weight`,
+			[outChannels, inChannels, 3, 3],
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.conv1.bias`,
+			`${canonicalPrefix}.conv1.bias`,
+			`${ggufPrefix}.conv1.bias`,
+			[outChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.norm2.weight`,
+			`${canonicalPrefix}.norm2.weight`,
+			`${ggufPrefix}.norm2.weight`,
+			[outChannels],
+			'norm',
+		],
+		[
+			`${canonicalPrefix}.norm2.bias`,
+			`${canonicalPrefix}.norm2.bias`,
+			`${ggufPrefix}.norm2.bias`,
+			[outChannels],
+			'bias',
+		],
+		[
+			`${canonicalPrefix}.conv2.weight`,
+			`${canonicalPrefix}.conv2.weight`,
+			`${ggufPrefix}.conv2.weight`,
+			[outChannels, outChannels, 3, 3],
+			'weight',
+		],
+		[
+			`${canonicalPrefix}.conv2.bias`,
+			`${canonicalPrefix}.conv2.bias`,
+			`${ggufPrefix}.conv2.bias`,
+			[outChannels],
+			'bias',
+		],
+		...(inChannels === outChannels
+			? []
+			: [
+					[
+						`${canonicalPrefix}.conv_shortcut.weight`,
+						`${canonicalPrefix}.conv_shortcut.weight`,
+						`${ggufPrefix}.nin_shortcut.weight`,
+						[outChannels, inChannels, 1, 1],
+						'weight',
+					] as const,
+					[
+						`${canonicalPrefix}.conv_shortcut.bias`,
+						`${canonicalPrefix}.conv_shortcut.bias`,
+						`${ggufPrefix}.nin_shortcut.bias`,
+						[outChannels],
+						'bias',
+					] as const,
+				]),
+	]
+}
+
+/**
+ * Builds a complete seeded tiny synthetic diffusion checkpoint (`source`, `sharded`, `gguf`, and
+ * FP64 reference `weights`) for one variant (`sd1`, `sd2`, `lcm`, or `sdxs`) and format.
+ */
+export function buildDiffuserFixture(
+	variant: DiffuserFixtureVariant,
+	format: DiffuserFixtureFormat = 'F16',
+	seed = 17,
+): DiffuserFixtureBundle {
+	const architecture = buildDiffuserArchitecture(variant)
+	const { clip, unet, vae, schedule } = architecture
+	const clipSpecs: readonly DiffuserTensorSpec[] = [
+		[
+			'embeddings.token_embedding.weight',
+			'text_model.embeddings.token_embedding.weight',
+			variant === 'sd2'
+				? 'cond_stage_model.model.token_embedding.weight'
+				: 'cond_stage_model.transformer.text_model.embeddings.token_embedding.weight',
+			[clip.vocabulary, clip.dimension],
+			'weight',
+		],
+		[
+			'embeddings.position_embedding.weight',
+			'text_model.embeddings.position_embedding.weight',
+			variant === 'sd2'
+				? 'cond_stage_model.model.positional_embedding'
+				: 'cond_stage_model.transformer.text_model.embeddings.position_embedding.weight',
+			[clip.length, clip.dimension],
+			'weight',
+		],
+		...Array.from({ length: clip.layers }, (_, i): readonly DiffuserTensorSpec[] => {
+			const cp = `encoder.layers.${i}`
+			const hp = `text_model.encoder.layers.${i}`
+			const gp =
+				variant === 'sd2'
+					? `cond_stage_model.model.transformer.resblocks.${i}`
+					: `cond_stage_model.transformer.text_model.encoder.layers.${i}`
+			return [
+				[
+					`${cp}.layer_norm1.weight`,
+					`${hp}.layer_norm1.weight`,
+					variant === 'sd2' ? `${gp}.ln_1.weight` : `${gp}.layer_norm1.weight`,
+					[clip.dimension],
+					'norm',
+				],
+				[
+					`${cp}.layer_norm1.bias`,
+					`${hp}.layer_norm1.bias`,
+					variant === 'sd2' ? `${gp}.ln_1.bias` : `${gp}.layer_norm1.bias`,
+					[clip.dimension],
+					'bias',
+				],
+				[
+					`${cp}.self_attn.q_proj.weight`,
+					`${hp}.self_attn.q_proj.weight`,
+					`${gp}.self_attn.q_proj.weight`,
+					[clip.dimension, clip.dimension],
+					'weight',
+				],
+				[
+					`${cp}.self_attn.q_proj.bias`,
+					`${hp}.self_attn.q_proj.bias`,
+					`${gp}.self_attn.q_proj.bias`,
+					[clip.dimension],
+					'bias',
+				],
+				[
+					`${cp}.self_attn.k_proj.weight`,
+					`${hp}.self_attn.k_proj.weight`,
+					`${gp}.self_attn.k_proj.weight`,
+					[clip.dimension, clip.dimension],
+					'weight',
+				],
+				[
+					`${cp}.self_attn.k_proj.bias`,
+					`${hp}.self_attn.k_proj.bias`,
+					`${gp}.self_attn.k_proj.bias`,
+					[clip.dimension],
+					'bias',
+				],
+				[
+					`${cp}.self_attn.v_proj.weight`,
+					`${hp}.self_attn.v_proj.weight`,
+					`${gp}.self_attn.v_proj.weight`,
+					[clip.dimension, clip.dimension],
+					'weight',
+				],
+				[
+					`${cp}.self_attn.v_proj.bias`,
+					`${hp}.self_attn.v_proj.bias`,
+					`${gp}.self_attn.v_proj.bias`,
+					[clip.dimension],
+					'bias',
+				],
+				[
+					`${cp}.self_attn.out_proj.weight`,
+					`${hp}.self_attn.out_proj.weight`,
+					variant === 'sd2' ? `${gp}.attn.out_proj.weight` : `${gp}.self_attn.out_proj.weight`,
+					[clip.dimension, clip.dimension],
+					'weight',
+				],
+				[
+					`${cp}.self_attn.out_proj.bias`,
+					`${hp}.self_attn.out_proj.bias`,
+					variant === 'sd2' ? `${gp}.attn.out_proj.bias` : `${gp}.self_attn.out_proj.bias`,
+					[clip.dimension],
+					'bias',
+				],
+				[
+					`${cp}.layer_norm2.weight`,
+					`${hp}.layer_norm2.weight`,
+					variant === 'sd2' ? `${gp}.ln_2.weight` : `${gp}.layer_norm2.weight`,
+					[clip.dimension],
+					'norm',
+				],
+				[
+					`${cp}.layer_norm2.bias`,
+					`${hp}.layer_norm2.bias`,
+					variant === 'sd2' ? `${gp}.ln_2.bias` : `${gp}.layer_norm2.bias`,
+					[clip.dimension],
+					'bias',
+				],
+				[
+					`${cp}.mlp.fc1.weight`,
+					`${hp}.mlp.fc1.weight`,
+					variant === 'sd2' ? `${gp}.mlp.c_fc.weight` : `${gp}.mlp.fc1.weight`,
+					[clip.feedforward, clip.dimension],
+					'weight',
+				],
+				[
+					`${cp}.mlp.fc1.bias`,
+					`${hp}.mlp.fc1.bias`,
+					variant === 'sd2' ? `${gp}.mlp.c_fc.bias` : `${gp}.mlp.fc1.bias`,
+					[clip.feedforward],
+					'bias',
+				],
+				[
+					`${cp}.mlp.fc2.weight`,
+					`${hp}.mlp.fc2.weight`,
+					variant === 'sd2' ? `${gp}.mlp.c_proj.weight` : `${gp}.mlp.fc2.weight`,
+					[clip.dimension, clip.feedforward],
+					'weight',
+				],
+				[
+					`${cp}.mlp.fc2.bias`,
+					`${hp}.mlp.fc2.bias`,
+					variant === 'sd2' ? `${gp}.mlp.c_proj.bias` : `${gp}.mlp.fc2.bias`,
+					[clip.dimension],
+					'bias',
+				],
+			]
+		}).flat(),
+		[
+			'final_layer_norm.weight',
+			'text_model.final_layer_norm.weight',
+			variant === 'sd2'
+				? 'cond_stage_model.model.ln_final.weight'
+				: 'cond_stage_model.transformer.text_model.final_layer_norm.weight',
+			[clip.dimension],
+			'norm',
+		],
+		[
+			'final_layer_norm.bias',
+			'text_model.final_layer_norm.bias',
+			variant === 'sd2'
+				? 'cond_stage_model.model.ln_final.bias'
+				: 'cond_stage_model.transformer.text_model.final_layer_norm.bias',
+			[clip.dimension],
+			'bias',
+		],
+	]
+	const downBuilt = unet.stages.reduce<{
+		readonly specs: readonly DiffuserTensorSpec[]
+		readonly skips: readonly number[]
+		readonly blockCount: number
+		readonly current: number
+	}>(
+		(acc, stage, s) => {
+			const afterBlocks = Array.from({ length: stage.layers }).reduce<typeof acc>((state, _, l) => {
+				const blockIdx = state.blockCount
+				return {
+					specs: [
+						...state.specs,
+						...listUNetResNetSpecs(
+							`down_blocks.${s}.resnets.${l}`,
+							`model.diffusion_model.input_blocks.${blockIdx}.0`,
+							state.current,
+							stage.channels,
+							unet.time,
+						),
+						...(stage.transformers > 0
+							? listUNetAttentionSpecs(
+									`down_blocks.${s}.attentions.${l}`,
+									`model.diffusion_model.input_blocks.${blockIdx}.1`,
+									stage.channels,
+									unet.context,
+									unet.linear,
+									stage.transformers,
+									stage.cross === true,
+								)
+							: []),
+					],
+					skips: [...state.skips, stage.channels],
+					blockCount: blockIdx + 1,
+					current: stage.channels,
+				}
+			}, acc)
+			if (!stage.downsample) return afterBlocks
+			const dsIdx = afterBlocks.blockCount
+			return {
+				specs: [
+					...afterBlocks.specs,
+					[
+						`down_blocks.${s}.downsamplers.0.conv.weight`,
+						`down_blocks.${s}.downsamplers.0.conv.weight`,
+						`model.diffusion_model.input_blocks.${dsIdx}.0.op.weight`,
+						[afterBlocks.current, afterBlocks.current, 3, 3],
+						'weight',
+					],
+					[
+						`down_blocks.${s}.downsamplers.0.conv.bias`,
+						`down_blocks.${s}.downsamplers.0.conv.bias`,
+						`model.diffusion_model.input_blocks.${dsIdx}.0.op.bias`,
+						[afterBlocks.current],
+						'bias',
+					],
+				],
+				skips: [...afterBlocks.skips, afterBlocks.current],
+				blockCount: dsIdx + 1,
+				current: afterBlocks.current,
+			}
+		},
+		{ specs: [], skips: [unet.model], blockCount: 1, current: unet.model },
+	)
+	const midChannels = downBuilt.current
+	const midSpecs: readonly DiffuserTensorSpec[] =
+		unet.middle === undefined
+			? []
+			: [
+					...listUNetResNetSpecs(
+						'mid_block.resnets.0',
+						'model.diffusion_model.middle_block.0',
+						midChannels,
+						midChannels,
+						unet.time,
+					),
+					...listUNetAttentionSpecs(
+						'mid_block.attentions.0',
+						'model.diffusion_model.middle_block.1',
+						midChannels,
+						unet.context,
+						unet.linear,
+						unet.middle.transformers,
+						false,
+					),
+					...listUNetResNetSpecs(
+						'mid_block.resnets.1',
+						'model.diffusion_model.middle_block.2',
+						midChannels,
+						midChannels,
+						unet.time,
+					),
+				]
+	const upBuilt = unet.stages.reduce<{
+		readonly specs: readonly DiffuserTensorSpec[]
+		readonly outCount: number
+		readonly current: number
+	}>(
+		(acc, _unused, u) => {
+			const stage = unet.stages[unet.stages.length - 1 - u]
+			if (stage === undefined) return acc
+			return Array.from({ length: stage.layers + 1 }).reduce<typeof acc>((state, _, l) => {
+				const outIdx = state.outCount
+				const skipC = downBuilt.skips[downBuilt.skips.length - 1 - outIdx] ?? unet.model
+				const upSub = stage.transformers > 0 ? 2 : 1
+				const upsampler: readonly DiffuserTensorSpec[] =
+					l === stage.layers && u < unet.stages.length - 1
+						? [
+								[
+									`up_blocks.${u}.upsamplers.0.conv.weight`,
+									`up_blocks.${u}.upsamplers.0.conv.weight`,
+									`model.diffusion_model.output_blocks.${outIdx}.${upSub}.conv.weight`,
+									[stage.channels, stage.channels, 3, 3],
+									'weight',
+								],
+								[
+									`up_blocks.${u}.upsamplers.0.conv.bias`,
+									`up_blocks.${u}.upsamplers.0.conv.bias`,
+									`model.diffusion_model.output_blocks.${outIdx}.${upSub}.conv.bias`,
+									[stage.channels],
+									'bias',
+								],
+							]
+						: []
+				return {
+					specs: [
+						...state.specs,
+						...listUNetResNetSpecs(
+							`up_blocks.${u}.resnets.${l}`,
+							`model.diffusion_model.output_blocks.${outIdx}.0`,
+							state.current + skipC,
+							stage.channels,
+							unet.time,
+						),
+						...(stage.transformers > 0
+							? listUNetAttentionSpecs(
+									`up_blocks.${u}.attentions.${l}`,
+									`model.diffusion_model.output_blocks.${outIdx}.1`,
+									stage.channels,
+									unet.context,
+									unet.linear,
+									stage.transformers,
+									stage.cross === true,
+								)
+							: []),
+						...upsampler,
+					],
+					outCount: outIdx + 1,
+					current: stage.channels,
+				}
+			}, acc)
+		},
+		{ specs: [], outCount: 0, current: midChannels },
+	)
+	const finalC = upBuilt.current
+	const unetSpecs: readonly DiffuserTensorSpec[] = [
+		[
+			'time_embedding.linear_1.weight',
+			'time_embedding.linear_1.weight',
+			'model.diffusion_model.time_embed.0.weight',
+			[unet.time, unet.model],
+			'weight',
+		],
+		[
+			'time_embedding.linear_1.bias',
+			'time_embedding.linear_1.bias',
+			'model.diffusion_model.time_embed.0.bias',
+			[unet.time],
+			'bias',
+		],
+		[
+			'time_embedding.linear_2.weight',
+			'time_embedding.linear_2.weight',
+			'model.diffusion_model.time_embed.2.weight',
+			[unet.time, unet.time],
+			'weight',
+		],
+		[
+			'time_embedding.linear_2.bias',
+			'time_embedding.linear_2.bias',
+			'model.diffusion_model.time_embed.2.bias',
+			[unet.time],
+			'bias',
+		],
+		...(unet.guidance === undefined
+			? []
+			: [
+					[
+						'time_embedding.cond_proj.weight',
+						'time_embedding.cond_proj.weight',
+						'model.diffusion_model.time_embed.cond_proj.weight',
+						[unet.model, unet.guidance],
+						'weight',
+					] as const,
+				]),
+		[
+			'conv_in.weight',
+			'conv_in.weight',
+			'model.diffusion_model.input_blocks.0.0.weight',
+			[unet.model, unet.channels, 3, 3],
+			'weight',
+		],
+		[
+			'conv_in.bias',
+			'conv_in.bias',
+			'model.diffusion_model.input_blocks.0.0.bias',
+			[unet.model],
+			'bias',
+		],
+		...downBuilt.specs,
+		...midSpecs,
+		...upBuilt.specs,
+		[
+			'conv_norm_out.weight',
+			'conv_norm_out.weight',
+			'model.diffusion_model.out.0.weight',
+			[finalC],
+			'norm',
+		],
+		[
+			'conv_norm_out.bias',
+			'conv_norm_out.bias',
+			'model.diffusion_model.out.0.bias',
+			[finalC],
+			'bias',
+		],
+		[
+			'conv_out.weight',
+			'conv_out.weight',
+			'model.diffusion_model.out.2.weight',
+			[unet.channels, finalC, 3, 3],
+			'weight',
+		],
+		['conv_out.bias', 'conv_out.bias', 'model.diffusion_model.out.2.bias', [unet.channels], 'bias'],
+	]
+	const vaeC0 = vae.stages[0] ?? 16
+	// HF Diffusers AutoencoderTiny indexes conv_in at 0 (blocks start at 2); GGUF indexes Clamp at 0, conv_in at 1 (blocks start at 3).
+	const taesdBuilt =
+		vae.tiny === true
+			? vae.stages.reduce<{
+					readonly specs: readonly DiffuserTensorSpec[]
+					readonly layerIdx: number
+					readonly current: number
+				}>(
+					(acc, stageC, u) => {
+						const blockCount = vae.layers[u] ?? 1
+						const afterBlocks = Array.from({ length: blockCount }).reduce<typeof acc>(
+							(state, _, l) => {
+								const ggufIdx = state.layerIdx
+								const hfIdx = ggufIdx - 1
+								const cp = `decoder.up_blocks.${u}.resnets.${l}`
+								return {
+									specs: [
+										...state.specs,
+										[
+											`${cp}.conv1.weight`,
+											`decoder.layers.${hfIdx}.conv.0.weight`,
+											`taesd_decoder.layers.${ggufIdx}.conv.0.weight`,
+											[stageC, state.current, 3, 3],
+											'weight',
+										],
+										[
+											`${cp}.conv1.bias`,
+											`decoder.layers.${hfIdx}.conv.0.bias`,
+											`taesd_decoder.layers.${ggufIdx}.conv.0.bias`,
+											[stageC],
+											'bias',
+										],
+										[
+											`${cp}.conv2.weight`,
+											`decoder.layers.${hfIdx}.conv.2.weight`,
+											`taesd_decoder.layers.${ggufIdx}.conv.2.weight`,
+											[stageC, stageC, 3, 3],
+											'weight',
+										],
+										[
+											`${cp}.conv2.bias`,
+											`decoder.layers.${hfIdx}.conv.2.bias`,
+											`taesd_decoder.layers.${ggufIdx}.conv.2.bias`,
+											[stageC],
+											'bias',
+										],
+										[
+											`${cp}.conv3.weight`,
+											`decoder.layers.${hfIdx}.conv.4.weight`,
+											`taesd_decoder.layers.${ggufIdx}.conv.4.weight`,
+											[stageC, stageC, 3, 3],
+											'weight',
+										],
+										[
+											`${cp}.conv3.bias`,
+											`decoder.layers.${hfIdx}.conv.4.bias`,
+											`taesd_decoder.layers.${ggufIdx}.conv.4.bias`,
+											[stageC],
+											'bias',
+										],
+										...(state.current === stageC
+											? []
+											: [
+													[
+														`${cp}.conv_shortcut.weight`,
+														`decoder.layers.${hfIdx}.skip.weight`,
+														`taesd_decoder.layers.${ggufIdx}.skip.weight`,
+														[stageC, state.current, 1, 1],
+														'weight',
+													] as const,
+												]),
+									],
+									layerIdx: ggufIdx + 1,
+									current: stageC,
+								}
+							},
+							acc,
+						)
+						if (u >= vae.stages.length - 1) return afterBlocks
+						// One Upsample layer (parameterless), then one bias-free 3x3 Conv2d.
+						const convIdx = afterBlocks.layerIdx + 1
+						return {
+							specs: [
+								...afterBlocks.specs,
+								[
+									`decoder.up_blocks.${u}.upsamplers.0.conv.weight`,
+									`decoder.layers.${convIdx - 1}.weight`,
+									`taesd_decoder.layers.${convIdx}.weight`,
+									[afterBlocks.current, afterBlocks.current, 3, 3],
+									'weight',
+								],
+							],
+							layerIdx: convIdx + 1,
+							current: afterBlocks.current,
+						}
+					},
+					{ specs: [], layerIdx: 3, current: vaeC0 },
+				)
+			: undefined
+	const klBuilt =
+		vae.tiny === true
+			? undefined
+			: vae.stages.reduce<{
+					readonly specs: readonly DiffuserTensorSpec[]
+					readonly current: number
+				}>(
+					(acc, stageC, u) => {
+						const blockCount = vae.layers[u] ?? 2
+						const ldmIdx = vae.stages.length - 1 - u
+						const afterBlocks = Array.from({ length: blockCount }).reduce<typeof acc>(
+							(state, _, l) => ({
+								specs: [
+									...state.specs,
+									...listVAEResNetSpecs(
+										`decoder.up_blocks.${u}.resnets.${l}`,
+										`first_stage_model.decoder.up.${ldmIdx}.block.${l}`,
+										state.current,
+										stageC,
+									),
+								],
+								current: stageC,
+							}),
+							acc,
+						)
+						if (u >= vae.stages.length - 1) return afterBlocks
+						return {
+							specs: [
+								...afterBlocks.specs,
+								[
+									`decoder.up_blocks.${u}.upsamplers.0.conv.weight`,
+									`decoder.up_blocks.${u}.upsamplers.0.conv.weight`,
+									`first_stage_model.decoder.up.${ldmIdx}.upsample.conv.weight`,
+									[stageC, stageC, 3, 3],
+									'weight',
+								],
+								[
+									`decoder.up_blocks.${u}.upsamplers.0.conv.bias`,
+									`decoder.up_blocks.${u}.upsamplers.0.conv.bias`,
+									`first_stage_model.decoder.up.${ldmIdx}.upsample.conv.bias`,
+									[stageC],
+									'bias',
+								],
+							],
+							current: afterBlocks.current,
+						}
+					},
+					{ specs: [], current: vaeC0 },
+				)
+	const vaeSpecs: readonly DiffuserTensorSpec[] =
+		taesdBuilt !== undefined
+			? [
+					[
+						'decoder.conv_in.weight',
+						'decoder.layers.0.weight',
+						'taesd_decoder.layers.1.weight',
+						[vaeC0, vae.channels, 3, 3],
+						'weight',
+					],
+					[
+						'decoder.conv_in.bias',
+						'decoder.layers.0.bias',
+						'taesd_decoder.layers.1.bias',
+						[vaeC0],
+						'bias',
+					],
+					...taesdBuilt.specs,
+					[
+						'decoder.conv_out.weight',
+						`decoder.layers.${taesdBuilt.layerIdx - 1}.weight`,
+						`taesd_decoder.layers.${taesdBuilt.layerIdx}.weight`,
+						[vae.out, taesdBuilt.current, 3, 3],
+						'weight',
+					],
+					[
+						'decoder.conv_out.bias',
+						`decoder.layers.${taesdBuilt.layerIdx - 1}.bias`,
+						`taesd_decoder.layers.${taesdBuilt.layerIdx}.bias`,
+						[vae.out],
+						'bias',
+					],
+				]
+			: [
+					[
+						'post_quant_conv.weight',
+						'post_quant_conv.weight',
+						'first_stage_model.post_quant_conv.weight',
+						[vae.channels, vae.channels, 1, 1],
+						'weight',
+					],
+					[
+						'post_quant_conv.bias',
+						'post_quant_conv.bias',
+						'first_stage_model.post_quant_conv.bias',
+						[vae.channels],
+						'bias',
+					],
+					[
+						'decoder.conv_in.weight',
+						'decoder.conv_in.weight',
+						'first_stage_model.decoder.conv_in.weight',
+						[vaeC0, vae.channels, 3, 3],
+						'weight',
+					],
+					[
+						'decoder.conv_in.bias',
+						'decoder.conv_in.bias',
+						'first_stage_model.decoder.conv_in.bias',
+						[vaeC0],
+						'bias',
+					],
+					...listVAEResNetSpecs(
+						'decoder.mid_block.resnets.0',
+						'first_stage_model.decoder.mid.block_1',
+						vaeC0,
+						vaeC0,
+					),
+					[
+						'decoder.mid_block.attentions.0.group_norm.weight',
+						'decoder.mid_block.attentions.0.group_norm.weight',
+						'first_stage_model.decoder.mid.attn_1.norm.weight',
+						[vaeC0],
+						'norm',
+					],
+					[
+						'decoder.mid_block.attentions.0.group_norm.bias',
+						'decoder.mid_block.attentions.0.group_norm.bias',
+						'first_stage_model.decoder.mid.attn_1.norm.bias',
+						[vaeC0],
+						'bias',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_q.weight',
+						'decoder.mid_block.attentions.0.to_q.weight',
+						'first_stage_model.decoder.mid.attn_1.q.weight',
+						[vaeC0, vaeC0],
+						'weight',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_q.bias',
+						'decoder.mid_block.attentions.0.to_q.bias',
+						'first_stage_model.decoder.mid.attn_1.q.bias',
+						[vaeC0],
+						'bias',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_k.weight',
+						'decoder.mid_block.attentions.0.to_k.weight',
+						'first_stage_model.decoder.mid.attn_1.k.weight',
+						[vaeC0, vaeC0],
+						'weight',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_k.bias',
+						'decoder.mid_block.attentions.0.to_k.bias',
+						'first_stage_model.decoder.mid.attn_1.k.bias',
+						[vaeC0],
+						'bias',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_v.weight',
+						'decoder.mid_block.attentions.0.to_v.weight',
+						'first_stage_model.decoder.mid.attn_1.v.weight',
+						[vaeC0, vaeC0],
+						'weight',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_v.bias',
+						'decoder.mid_block.attentions.0.to_v.bias',
+						'first_stage_model.decoder.mid.attn_1.v.bias',
+						[vaeC0],
+						'bias',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_out.weight',
+						'decoder.mid_block.attentions.0.to_out.0.weight',
+						'first_stage_model.decoder.mid.attn_1.proj_out.weight',
+						[vaeC0, vaeC0],
+						'weight',
+					],
+					[
+						'decoder.mid_block.attentions.0.to_out.bias',
+						'decoder.mid_block.attentions.0.to_out.0.bias',
+						'first_stage_model.decoder.mid.attn_1.proj_out.bias',
+						[vaeC0],
+						'bias',
+					],
+					...listVAEResNetSpecs(
+						'decoder.mid_block.resnets.1',
+						'first_stage_model.decoder.mid.block_2',
+						vaeC0,
+						vaeC0,
+					),
+					...(klBuilt?.specs ?? []),
+					[
+						'decoder.conv_norm_out.weight',
+						'decoder.conv_norm_out.weight',
+						'first_stage_model.decoder.norm_out.weight',
+						[klBuilt?.current ?? vaeC0],
+						'norm',
+					],
+					[
+						'decoder.conv_norm_out.bias',
+						'decoder.conv_norm_out.bias',
+						'first_stage_model.decoder.norm_out.bias',
+						[klBuilt?.current ?? vaeC0],
+						'bias',
+					],
+					[
+						'decoder.conv_out.weight',
+						'decoder.conv_out.weight',
+						'first_stage_model.decoder.conv_out.weight',
+						[vae.out, klBuilt?.current ?? vaeC0, 3, 3],
+						'weight',
+					],
+					[
+						'decoder.conv_out.bias',
+						'decoder.conv_out.bias',
+						'first_stage_model.decoder.conv_out.bias',
+						[vae.out],
+						'bias',
+					],
+				]
+	const builtClip = clipSpecs.map(([canonical, hfName, ggufName, shape, role], index) => ({
+		canonical,
+		hfName,
+		ggufName,
+		shape,
+		...buildDiffuserTensorData(shape, role, format, seed * 1000 + index + 1),
+	}))
+	const builtUNet = unetSpecs.map(([canonical, hfName, ggufName, shape, role], index) => ({
+		canonical,
+		hfName,
+		ggufName,
+		shape,
+		...buildDiffuserTensorData(shape, role, format, seed * 2000 + index + 1),
+	}))
+	const builtVAE = vaeSpecs.map(([canonical, hfName, ggufName, shape, role], index) => ({
+		canonical,
+		hfName,
+		ggufName,
+		shape,
+		...buildDiffuserTensorData(shape, role, format, seed * 3000 + index + 1),
+	}))
+	const weights: DiffuserReferenceWeights = {
+		clip: new Map(
+			builtClip.map((entry) => [entry.canonical, { shape: entry.shape, values: entry.values }]),
+		),
+		unet: new Map(
+			builtUNet.map((entry) => [entry.canonical, { shape: entry.shape, values: entry.values }]),
+		),
+		vae: new Map(
+			builtVAE.map((entry) => [entry.canonical, { shape: entry.shape, values: entry.values }]),
+		),
+	}
+	const clipSafetensors = buildFixtureSafetensors(
+		builtClip.map((entry) => ({
+			name: entry.hfName,
+			dtype: entry.safetensorsFormat,
+			shape: entry.shape,
+			bytes: entry.safetensorsBytes,
+		})),
+	)
+	const unetSafetensors = buildFixtureSafetensors(
+		builtUNet.map((entry) => ({
+			name: entry.hfName,
+			dtype: entry.safetensorsFormat,
+			shape: entry.shape,
+			bytes: entry.safetensorsBytes,
+		})),
+	)
+	const vaeSafetensors = buildFixtureSafetensors(
+		builtVAE.map((entry) => ({
+			name: entry.hfName,
+			dtype: entry.safetensorsFormat,
+			shape: entry.shape,
+			bytes: entry.safetensorsBytes,
+		})),
+	)
+	const clipConfig = new MemorySource(
+		UTF8_ENCODER.encode(
+			JSON.stringify({
+				model_type: 'clip_text_model',
+				vocab_size: clip.vocabulary,
+				max_position_embeddings: clip.length,
+				hidden_size: clip.dimension,
+				num_attention_heads: clip.heads,
+				num_hidden_layers: clip.layers,
+				intermediate_size: clip.feedforward,
+				hidden_act: clip.activation === 'quickgelu' ? 'quick_gelu' : 'gelu',
+				layer_norm_eps: clip.epsilon,
+				bos_token_id: clip.begin,
+				eos_token_id: clip.end,
+				pad_token_id: clip.pad,
+			}),
+		),
+	)
+	const unetConfig = new MemorySource(
+		UTF8_ENCODER.encode(
+			JSON.stringify({
+				in_channels: unet.channels,
+				out_channels: unet.channels,
+				block_out_channels: unet.stages.map((stage) => stage.channels),
+				layers_per_block: unet.stages[0]?.layers ?? 1,
+				cross_attention_dim: unet.context,
+				norm_num_groups: unet.groups,
+				norm_eps: unet.epsilon,
+				use_linear_projection: unet.linear,
+				attention_head_dim: unet.stages.map((stage) => stage.heads),
+				transformer_layers_per_block: unet.stages.map((stage) => stage.transformers),
+				down_block_types: ['CrossAttnDownBlock2D', 'CrossAttnDownBlock2D'],
+				up_block_types: ['CrossAttnUpBlock2D', 'CrossAttnUpBlock2D'],
+				mid_block_type: unet.middle === undefined ? null : 'UNetMidBlock2DCrossAttn',
+				only_cross_attention: unet.stages.map((stage) => stage.cross === true),
+				...(unet.guidance === undefined ? {} : { time_cond_proj_dim: unet.guidance }),
+			}),
+		),
+	)
+	const vaeConfig = new MemorySource(
+		UTF8_ENCODER.encode(
+			JSON.stringify(
+				vae.tiny === true
+					? {
+							_class_name: 'AutoencoderTiny',
+							in_channels: vae.out,
+							out_channels: vae.out,
+							latent_channels: vae.channels,
+							scaling_factor: vae.scale,
+							shift_factor: vae.shift,
+							decoder_block_out_channels: vae.stages,
+							num_decoder_blocks: vae.layers,
+						}
+					: {
+							_class_name: 'AutoencoderKL',
+							in_channels: vae.out,
+							out_channels: vae.out,
+							latent_channels: vae.channels,
+							scaling_factor: vae.scale,
+							shift_factor: vae.shift,
+							norm_num_groups: vae.groups,
+							block_out_channels: vae.stages.toReversed(),
+							layers_per_block: (vae.layers[0] ?? 2) - 1,
+							mid_block_add_attention: vae.attention,
+						},
+			),
+		),
+	)
+	const tokenizerSource = {
+		vocabulary: new MemorySource(
+			UTF8_ENCODER.encode(
+				JSON.stringify(Object.fromEntries(CLIP_FIXTURE_TOKENS.map((token, id) => [token, id]))),
+			),
+		),
+		merges: new MemorySource(
+			UTF8_ENCODER.encode(`#version: 0.2\n${CLIP_FIXTURE_MERGES.join('\n')}\n`),
+		),
+		config: new MemorySource(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					model_max_length: clip.length,
+					bos_token: CLIP_FIXTURE_TOKENS[clip.begin],
+					eos_token: CLIP_FIXTURE_TOKENS[clip.end],
+					pad_token: CLIP_FIXTURE_TOKENS[clip.pad],
+				}),
+			),
+		),
+	}
+	const scheduleSource = new MemorySource(
+		UTF8_ENCODER.encode(
+			JSON.stringify({
+				prediction_type: schedule.prediction === 'v' ? 'v_prediction' : schedule.prediction,
+				num_train_timesteps: schedule.timesteps,
+				beta_start: schedule.start,
+				beta_end: schedule.end,
+				timestep_spacing: schedule.spacing,
+				rescale_betas_zero_snr: schedule.rescale,
+			}),
+		),
+	)
+	const source: DiffuserSource = {
+		clip: { config: clipConfig, weights: new MemorySource(clipSafetensors) },
+		unet: { config: unetConfig, weights: new MemorySource(unetSafetensors) },
+		vae: { config: vaeConfig, weights: new MemorySource(vaeSafetensors) },
+		tokenizer: tokenizerSource,
+		schedule: scheduleSource,
+	}
+	const shardFixture = buildShards(unetSafetensors, [
+		'diffusion_pytorch_model-00001-of-00002.safetensors',
+		'diffusion_pytorch_model-00002-of-00002.safetensors',
+	])
+	const sharded: DiffuserSource = {
+		...source,
+		unet: {
+			config: unetConfig,
+			weights: new Map(
+				Array.from(shardFixture.shards.entries(), ([name, bytes]) => [
+					name,
+					new MemorySource(Uint8Array.from(bytes)),
+				]),
+			),
+			index: new MemorySource(UTF8_ENCODER.encode(shardFixture.index)),
+		},
+	}
+	const clipByCanonical = new Map(builtClip.map((entry) => [entry.canonical, entry]))
+	const clipGGUFEntries =
+		variant === 'sd2'
+			? [
+					...builtClip
+						.filter(
+							(entry) =>
+								!entry.canonical.includes('.self_attn.q_proj.') &&
+								!entry.canonical.includes('.self_attn.k_proj.') &&
+								!entry.canonical.includes('.self_attn.v_proj.'),
+						)
+						.map((entry) => ({
+							name: entry.ggufName,
+							shape: entry.shape,
+							format: entry.ggufFormat,
+							bytes: entry.ggufBytes,
+						})),
+					...Array.from({ length: clip.layers }, (_, i) => {
+						const qW = clipByCanonical.get(`encoder.layers.${i}.self_attn.q_proj.weight`)
+						const kW = clipByCanonical.get(`encoder.layers.${i}.self_attn.k_proj.weight`)
+						const vW = clipByCanonical.get(`encoder.layers.${i}.self_attn.v_proj.weight`)
+						const qB = clipByCanonical.get(`encoder.layers.${i}.self_attn.q_proj.bias`)
+						const kB = clipByCanonical.get(`encoder.layers.${i}.self_attn.k_proj.bias`)
+						const vB = clipByCanonical.get(`encoder.layers.${i}.self_attn.v_proj.bias`)
+						if (!qW || !kW || !vW || !qB || !kB || !vB) return []
+						return [
+							{
+								name: `cond_stage_model.model.transformer.resblocks.${i}.attn.in_proj_weight`,
+								shape: [clip.dimension * 3, clip.dimension],
+								format: qW.ggufFormat,
+								bytes: joinBytes([qW.ggufBytes, kW.ggufBytes, vW.ggufBytes]),
+							},
+							{
+								name: `cond_stage_model.model.transformer.resblocks.${i}.attn.in_proj_bias`,
+								shape: [clip.dimension * 3],
+								format: qB.ggufFormat,
+								bytes: joinBytes([qB.ggufBytes, kB.ggufBytes, vB.ggufBytes]),
+							},
+						]
+					}).flat(),
+				]
+			: builtClip.map((entry) => ({
+					name: entry.ggufName,
+					shape: entry.shape,
+					format: entry.ggufFormat,
+					bytes: entry.ggufBytes,
+				}))
+	const allGGUF = [
+		...clipGGUFEntries,
+		...builtUNet.map((entry) => ({
+			name: entry.ggufName,
+			shape: entry.shape,
+			format: entry.ggufFormat,
+			bytes: entry.ggufBytes,
+		})),
+		...builtVAE.map((entry) => ({
+			name: entry.ggufName,
+			shape:
+				entry.ggufName.includes('.mid.attn_1.') &&
+				entry.ggufName.endsWith('.weight') &&
+				entry.shape.length === 2
+					? [entry.shape[0] ?? 1, entry.shape[1] ?? 1, 1, 1]
+					: entry.shape,
+			format: entry.ggufFormat,
+			bytes: entry.ggufBytes,
+		})),
+	]
+	const offsets = allGGUF.reduce<readonly number[]>(
+		(acc, _entry, index) =>
+			index === 0
+				? [0]
+				: [
+						...acc,
+						alignOffset(
+							(acc[index - 1] ?? 0) + (allGGUF[index - 1]?.bytes.length ?? 0),
+							GGUF_ALIGNMENT,
+						),
+					],
+		[],
+	)
+	const totalBytes =
+		allGGUF.length === 0
+			? 0
+			: (offsets[allGGUF.length - 1] ?? 0) + (allGGUF[allGGUF.length - 1]?.bytes.length ?? 0)
+	const tensorData = new Uint8Array(totalBytes)
+	for (let i = 0; i < allGGUF.length; i += 1) {
+		const entry = allGGUF[i]
+		const offset = offsets[i] ?? 0
+		if (entry !== undefined) tensorData.set(entry.bytes, offset)
+	}
+	const ggufTensors: readonly GGUFTensor[] = allGGUF.map((entry, index) => ({
+		name: entry.name,
+		dimensions: entry.shape.toReversed(),
+		format: entry.format,
+		offset: offsets[index] ?? 0,
+	}))
+	const ggufMetadata = new Map<string, GGUFValue>([
+		['general.architecture', { encoding: 'string', value: 'sd' }],
+		['general.alignment', { encoding: 'uint32', value: GGUF_ALIGNMENT }],
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: CLIP_FIXTURE_TOKENS }],
+		['tokenizer.ggml.merges', { encoding: 'array', element: 'string', value: CLIP_FIXTURE_MERGES }],
+		['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: clip.begin }],
+		['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: clip.end }],
+		['tokenizer.ggml.padding_token_id', { encoding: 'uint32', value: clip.pad }],
+	])
+	const gguf = buildGGUF(ggufMetadata, ggufTensors, tensorData)
+	return {
+		variant,
+		architecture,
+		weights,
+		source,
+		sharded,
+		unetBytes: unetSafetensors,
+		vaeBytes: vaeSafetensors,
+		gguf,
+	}
 }

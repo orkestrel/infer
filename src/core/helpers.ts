@@ -21,10 +21,13 @@ import {
 import { decodeBase64, decodeHex, decodeUTF8, encodeBase64, encodeHex } from '@orkestrel/codec'
 import type { PDFSourceInput } from '@orkestrel/pdf'
 import {
+	buildPDFPNGChunk,
 	createPDFDocument,
 	createPDFPageRenderer,
 	isPDFSource,
 	PDF_GRID_PRESET_TOKENS,
+	PDF_INFLATE_FIXED_DISTANCE_LENGTHS,
+	PDF_INFLATE_FIXED_LITERAL_LENGTHS,
 } from '@orkestrel/pdf'
 import type {
 	ActivateCommand,
@@ -185,10 +188,38 @@ import type {
 	GoObject,
 	GoValue,
 	ToolScan,
+	CLIPActivation,
+	CLIPArchitecture,
+	CLIPTokenizerOptions,
+	DiffuserArchitecture,
+	DiffuserComponentSource,
+	DiffuserContext,
+	DiffuserLayout,
+	DiffuserOptions,
+	DiffuserPrediction,
+	DiffuserRequest,
+	DiffuserSchedule,
+	DiffuserScheduleOptions,
+	DiffuserSource,
+	DiffuserSpacing,
+	DiffuserStep,
+	DiffuserTensor,
+	DiffuserTokenizerSource,
+	DiffuserWeights,
+	UNetArchitecture,
+	UNetMiddle,
+	UNetStage,
+	VAEArchitecture,
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
 import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
-import { computeWGSLGrid, isWGSLError, WGSL_USAGE } from '@orkestrel/wgsl'
+import {
+	computeWGSLErf,
+	computeWGSLGrid,
+	computeWGSLPhilox,
+	isWGSLError,
+	WGSL_USAGE,
+} from '@orkestrel/wgsl'
 import {
 	admitValue,
 	attempt,
@@ -255,6 +286,14 @@ import {
 	VISION_PRE_NORM,
 	VISION_THETA,
 	CONVOLUTION_TAPS,
+	DEFLATE_BLOCK,
+	DEFLATE_CHAIN_LIMIT,
+	DEFLATE_HASH_MULTIPLIER,
+	DEFLATE_HASH_SHIFT,
+	DEFLATE_MATCH_LIMIT,
+	DEFLATE_NICE_LENGTH,
+	DEFLATE_TOO_FAR,
+	DEFLATE_WINDOW,
 	DELTA_SNAPSHOT_MAX,
 	DELTA_FORMATS,
 	DELTA_WY_CHUNK,
@@ -298,11 +337,13 @@ import {
 	IMAGE_TOKEN_CEILING,
 	IMAGE_TOKEN_FLOOR,
 	PNG_ADAM7,
+	PNG_ADLER_BASE,
 	PNG_CHANNELS,
 	PNG_CODE_ORDER,
 	PNG_DEPTH_SCALES,
 	PNG_DIMENSION_LIMIT,
 	PNG_DISTANCE_CODES,
+	PNG_FILTERS,
 	PNG_LENGTH_CODES,
 	PNG_SAMPLE_LIMIT,
 	PNG_SIGNATURE,
@@ -317,9 +358,11 @@ import {
 	JPEG_YCBCR,
 	JPEG_ZIGZAG,
 	MEMORY_PAGE,
+	SAFETENSORS_BYTES,
 	SAFETENSORS_FORMATS,
 	SAFETENSORS_HEADER_LIMIT,
 	SAFETENSORS_INDEX,
+	DIFFUSER_BUFFERS,
 	TOKEN_TYPES,
 	END_TOKEN_NAMES,
 	UTF8_ENCODER,
@@ -396,6 +439,14 @@ import {
 	TOOL_ID_LENGTH,
 	TOOL_ID_PREFIX,
 	VERDICT_STATUSES,
+	CLIP_CONTEXT_LENGTH,
+	DIFFUSER_ALIGNMENT,
+	DIFFUSER_BAND_ROWS,
+	DIFFUSER_BANK_LIMIT,
+	DIFFUSER_NOISE_KEY,
+	DIFFUSER_NOISE_STREAM,
+	DIFFUSER_SPACINGS,
+	DIFFUSER_STRIP_LIMIT,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
@@ -406,7 +457,11 @@ import {
 	isAdapterTarget,
 	isBaseImportSource,
 	isByteSource,
+	isCLIPTokenizer,
 	isCompactDither,
+	isDiffuserSchedule,
+	isDiffuserSource,
+	isDiffuserTokenizerSource,
 	isDrafter,
 	isEncoder,
 	isIntegerList,
@@ -15876,38 +15931,17 @@ export function readInflateBits(bytes: Uint8Array, position: number, count: numb
  * ```
  */
 export function buildInflateTable(lengths: ArrayLike<number>): Int32Array {
-	const sizes = Array.from(lengths)
-	const counts = Array.from({ length: 16 }, (_, bits) =>
-		bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
-	)
-	const firsts = new Int32Array(16)
-	for (let bits = 2; bits < 16; bits += 1) {
-		firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
-	}
-	const crowded = counts.findIndex(
-		(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
-	)
-	if (crowded !== -1) {
-		throw new InferError(
-			`The deflate stream's code lengths give ${counts[crowded] ?? 0} codes of length ${crowded}, more than a prefix code holds.`,
-			{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
-		)
-	}
-	const order = sizes
-		.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
-		.sort((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
-	const table = new Int32Array(1 << Math.max(1, ...sizes))
-	for (let rank = 0; rank < order.length; rank += 1) {
-		const symbol = order[rank] ?? 0
-		const bits = sizes[symbol] ?? 0
-		const code =
-			(firsts[bits] ?? 0) + rank - counts.slice(0, bits).reduce((sum, count) => sum + count, 0)
-		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
-		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
-		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
-		const reversed = (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
-		for (let slot = reversed; slot < table.length; slot += 1 << bits) {
-			table[slot] = (symbol << 4) | bits
+	const codes = buildDeflateCode(lengths)
+	const maxBits = Array.from(lengths).reduce((peak, size) => Math.max(peak, size), 1)
+	const table = new Int32Array(1 << maxBits)
+	for (let symbol = 0; symbol < codes.length; symbol += 1) {
+		const entry = codes[symbol] ?? 0
+		const bits = entry >>> 16
+		if (bits > 0) {
+			const reversed = entry & 0xffff
+			for (let slot = reversed; slot < table.length; slot += 1 << bits) {
+				table[slot] = (symbol << 4) | bits
+			}
 		}
 	}
 	return table
@@ -16219,12 +16253,8 @@ export function inflateRaw(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY):
 			const [after, inflated] = inflateBlock(
 				bytes,
 				position + 3,
-				buildInflateTable(
-					Array.from({ length: 288 }, (_, symbol) =>
-						symbol < 144 ? 8 : symbol < 256 ? 9 : symbol < 280 ? 7 : 8,
-					),
-				),
-				buildInflateTable(Array.from({ length: 32 }, () => 5)),
+				buildInflateTable(PDF_INFLATE_FIXED_LITERAL_LENGTHS),
+				buildInflateTable(PDF_INFLATE_FIXED_DISTANCE_LENGTHS),
 				output,
 				limit,
 			)
@@ -16278,6 +16308,838 @@ export function inflate(bytes: Uint8Array, limit = Number.POSITIVE_INFINITY): Ui
 		)
 	}
 	return inflateRaw(bytes.subarray(2), limit)
+}
+
+/**
+ * Computes the RFC 1950 Adler-32 checksum over `bytes`.
+ *
+ * @param bytes - Input byte sequence
+ * @returns Unsigned 32-bit Adler-32 checksum
+ *
+ * @example
+ * ```ts
+ * computeAdler32(new TextEncoder().encode('Wikipedia')) // 0x11e60398
+ * ```
+ */
+export function computeAdler32(bytes: Uint8Array): number {
+	let s1 = 1
+	let s2 = 0
+	for (let index = 0; index < bytes.length; index += 1) {
+		s1 += bytes[index] ?? 0
+		s2 += s1
+		if ((index & 2047) === 2047) {
+			s1 %= PNG_ADLER_BASE
+			s2 %= PNG_ADLER_BASE
+		}
+	}
+	return (((s2 % PNG_ADLER_BASE) << 16) | (s1 % PNG_ADLER_BASE)) >>> 0
+}
+
+/**
+ * Reverses the lowest `bits` bits of a canonical RFC 1951 Huffman `code` into LSB-first order.
+ *
+ * @param code - Canonical MSB-first Huffman code
+ * @param bits - Code width from `1` to `15`
+ * @returns Bit-reversed code aligned to bit 0
+ *
+ * @example
+ * ```ts
+ * reverseDeflateCode(0b10, 2) // 0b01
+ * ```
+ */
+export function reverseDeflateCode(code: number, bits: number): number {
+	const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
+	const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
+	const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
+	return (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
+}
+
+/**
+ * Counts occurrences of each symbol in `0..alphabet - 1` from an unsorted symbol log by sorting.
+ *
+ * @param symbols - Unsorted symbol entries in `0..alphabet - 1`
+ * @param count - Number of leading entries to count from `symbols`
+ * @param alphabet - Size of the symbol alphabet
+ * @returns Frequency count per symbol written once per index
+ *
+ * @example
+ * ```ts
+ * Array.from(countDeflateSymbols([2, 0, 2, 1], 4, 4)) // [1, 1, 2, 0]
+ * ```
+ */
+export function countDeflateSymbols(
+	symbols: ArrayLike<number>,
+	count: number,
+	alphabet: number,
+): Uint32Array {
+	const raw = new Uint16Array(count)
+	for (let index = 0; index < count; index += 1) {
+		raw[index] = symbols[index] ?? 0
+	}
+	const sorted = raw.toSorted()
+	const counts = new Uint32Array(alphabet)
+	let start = 0
+	for (let symbol = 0; symbol < alphabet; symbol += 1) {
+		let run = 0
+		for (let scan = start; scan < count && (sorted[scan] ?? 0) === symbol; scan += 1) {
+			run += 1
+		}
+		counts[symbol] = run
+		start += run
+	}
+	return counts
+}
+
+/**
+ * Builds `remaining` additional Package-Merge levels recursively from sorted leaf weights.
+ *
+ * @param leaves - Sorted leaf nodes `[weight, symbol, -1, -1]`
+ * @param levels - Accumulated Package-Merge levels from depth 0 upward
+ * @param remaining - Number of levels left to build (`0..14`)
+ * @returns Complete Package-Merge level stack
+ *
+ * @example
+ * ```ts
+ * mergeDeflateLevel([[1, 0, -1, -1], [2, 1, -1, -1]], [[[1, 0, -1, -1], [2, 1, -1, -1]]], 1).length // 2
+ * ```
+ */
+export function mergeDeflateLevel(
+	leaves: ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>,
+	levels: ReadonlyArray<
+		ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>
+	>,
+	remaining: number,
+): ReadonlyArray<
+	ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>
+> {
+	if (remaining <= 0) return levels
+	const previous = levels.at(-1) ?? leaves
+	const pairCount = Math.floor(previous.length / 2)
+	const packages = Array.from({ length: pairCount }, (_, pair) => {
+		const left = previous[pair * 2]
+		const right = previous[pair * 2 + 1]
+		return [(left?.[0] ?? 0) + (right?.[0] ?? 0), -1, pair * 2, pair * 2 + 1] as const
+	})
+	const merged = [...leaves, ...packages].sort(
+		(left, right) => left[0] - right[0] || (left[1] >= 0 ? 0 : 1) - (right[1] >= 0 ? 0 : 1),
+	)
+	return mergeDeflateLevel(leaves, [...levels, merged], remaining - 1)
+}
+
+/**
+ * Expands selected Package-Merge node indices at `depth` recursively into their constituent leaf symbols.
+ *
+ * @param levels - Complete Package-Merge level stack from `mergeDeflateLevel`
+ * @param depth - Current level index from `0` to `levels.length - 1`
+ * @param indices - Selected item indices at `depth`
+ * @returns Flattened list of leaf symbol occurrences across the expanded tree
+ *
+ * @example
+ * ```ts
+ * expandDeflateLevel([[[1, 0, -1, -1], [2, 1, -1, -1]]], 0, [0, 1]) // [0, 1]
+ * ```
+ */
+export function expandDeflateLevel(
+	levels: ReadonlyArray<
+		ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>
+	>,
+	depth: number,
+	indices: readonly number[],
+): readonly number[] {
+	const row = levels[depth] ?? []
+	const leafSymbols = indices.flatMap((index) => {
+		const symbol = row[index]?.[1] ?? -1
+		return symbol >= 0 ? [symbol] : []
+	})
+	if (depth <= 0) return leafSymbols
+	const childIndices = indices.flatMap((index) => {
+		const entry = row[index]
+		return entry !== undefined && entry[1] < 0 ? [entry[2], entry[3]] : []
+	})
+	if (childIndices.length === 0) return leafSymbols
+	return [...leafSymbols, ...expandDeflateLevel(levels, depth - 1, childIndices)]
+}
+
+/**
+ * Computes length-limited canonical Huffman bit lengths for RFC 1951 deflate trees using Package-Merge.
+ *
+ * @remarks
+ * Throws `InferError` with the `ARGUMENT` code when `limit` is outside `1..15` or more active
+ * symbols carry positive counts than `2 ** limit` can assign prefix codes.
+ *
+ * @param counts - Non-negative frequency weights indexed by symbol
+ * @param limit - Maximum allowed bit length from `1` to `15`
+ * @returns Bit length per symbol, `0` for unused symbols and `1..limit` for active symbols
+ *
+ * @example
+ * ```ts
+ * Array.from(buildDeflateLengths([10, 5, 1, 1], 3)) // [1, 2, 3, 3]
+ * ```
+ */
+export function buildDeflateLengths(counts: ArrayLike<number>, limit: number): Uint8Array {
+	if (!Number.isInteger(limit) || limit < 1 || limit > 15) {
+		throw new InferError(
+			`Deflate code-length limit must be an integer from 1 to 15; received ${String(limit)}.`,
+			{ code: 'ARGUMENT', context: { limit } },
+		)
+	}
+	const leafOrder = Array.from({ length: counts.length }, (_, symbol) => symbol)
+		.filter((symbol) => (counts[symbol] ?? 0) > 0)
+		.sort((left, right) => (counts[left] ?? 0) - (counts[right] ?? 0) || left - right)
+	if (leafOrder.length > 1 << limit) {
+		throw new InferError(
+			`Deflate code-length builder received ${leafOrder.length} active symbols for limit ${limit}, past ${1 << limit}.`,
+			{ code: 'ARGUMENT', context: { symbols: leafOrder.length, limit } },
+		)
+	}
+	if (leafOrder.length === 0) return new Uint8Array(counts.length)
+	if (leafOrder.length === 1) {
+		const single = leafOrder[0] ?? 0
+		return Uint8Array.from({ length: counts.length }, (_, symbol) => (symbol === single ? 1 : 0))
+	}
+	const leaves = leafOrder.map((symbol) => [counts[symbol] ?? 0, symbol, -1, -1] as const)
+	const levels = mergeDeflateLevel(leaves, [leaves], limit - 1)
+	const selected = Array.from({ length: 2 * leafOrder.length - 2 }, (_, index) => index)
+	const expanded = expandDeflateLevel(levels, levels.length - 1, selected)
+	return Uint8Array.from(countDeflateSymbols(expanded, expanded.length, counts.length))
+}
+
+/**
+ * Assigns canonical LSB-first bit-reversed deflate codes from symbol bit lengths per RFC 1951 § 3.2.2.
+ *
+ * @remarks
+ * Each active symbol stores `(bits << 16) | reversedCode`; inactive symbols (`length === 0`) store `0`.
+ * Throws `InferError` with the `FORMAT` code when more codes of one length appear than a prefix code
+ * admits.
+ *
+ * @param lengths - Bit length of each symbol, `0..15`
+ * @returns Packed encoding table indexed by symbol
+ *
+ * @example
+ * ```ts
+ * buildDeflateCode([1, 2, 2])[1] // (2 << 16) | 0b01
+ * ```
+ */
+export function buildDeflateCode(lengths: ArrayLike<number>): Uint32Array {
+	const sizes = Array.from(lengths)
+	const counts = Array.from({ length: 16 }, (_, bits) =>
+		bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
+	)
+	const firsts = new Uint32Array(16)
+	const offsets = new Uint32Array(16)
+	for (let bits = 2; bits < 16; bits += 1) {
+		firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
+		offsets[bits] = (offsets[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)
+	}
+	const crowded = counts.findIndex(
+		(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
+	)
+	if (crowded !== -1) {
+		throw new InferError(
+			`The deflate stream's code lengths give ${counts[crowded] ?? 0} codes of length ${crowded}, more than a prefix code holds.`,
+			{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
+		)
+	}
+	const order = sizes
+		.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
+		.toSorted((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
+	const ranks = new Map(order.map((symbol, rank) => [symbol, rank] as const))
+	return Uint32Array.from(sizes, (bits, symbol) => {
+		if (bits <= 0) return 0
+		const rank = ranks.get(symbol) ?? 0
+		const code = (firsts[bits] ?? 0) + rank - (offsets[bits] ?? 0)
+		return ((bits << 16) | reverseDeflateCode(code, bits)) >>> 0
+	})
+}
+
+/**
+ * Encodes combined literal and distance code lengths with RFC 1951 § 3.2.7 run-length symbols.
+ *
+ * @remarks
+ * Each entry packs `symbol | (extra << 8)`, covering literals `0..15` and repeat symbols `16`,
+ * `17`, and `18`.
+ *
+ * @param lengths - Combined code-length sequence
+ * @returns Packed RLE sequence
+ *
+ * @example
+ * ```ts
+ * Array.from(encodeDeflateLengths([0, 0, 0, 8, 8, 8, 8])) // [17, 8, 16]
+ * ```
+ */
+export function encodeDeflateLengths(lengths: ArrayLike<number>): Uint16Array {
+	const encoded = new Uint16Array(lengths.length)
+	let count = 0
+	let next = 0
+	let previous = -1
+	for (let index = 0; index < lengths.length; index += 1) {
+		if (index >= next) {
+			const value = lengths[index] ?? 0
+			let run = 1
+			for (
+				let scan = index + 1;
+				scan < lengths.length && (lengths[scan] ?? 0) === value;
+				scan += 1
+			) {
+				run += 1
+			}
+			if (value === 0) {
+				previous = 0
+				if (run >= 11) {
+					const take = Math.min(138, run)
+					encoded[count] = 18 | ((take - 11) << 8)
+					count += 1
+					next = index + take
+				} else if (run >= 3) {
+					encoded[count] = 17 | ((run - 3) << 8)
+					count += 1
+					next = index + run
+				} else {
+					encoded[count] = 0
+					count += 1
+					next = index + 1
+				}
+			} else if (value === previous && run >= 3) {
+				const take = Math.min(6, run)
+				encoded[count] = 16 | ((take - 3) << 8)
+				count += 1
+				next = index + take
+			} else {
+				encoded[count] = value
+				count += 1
+				previous = value
+				next = index + 1
+			}
+		}
+	}
+	return encoded.slice(0, count)
+}
+
+/**
+ * Encodes an RFC 1951 match length (`3..DEFLATE_MATCH_LIMIT`) into its `PNG_LENGTH_CODES` slot.
+ *
+ * @remarks
+ * Throws `InferError` with the `ARGUMENT` code when `length` is not an integer from `3` to
+ * `DEFLATE_MATCH_LIMIT`.
+ *
+ * @param length - LZ77 match length in bytes
+ * @returns Table index (`0..28`), extra bit width, and extra bit value
+ *
+ * @example
+ * ```ts
+ * encodeDeflateLength(12) // [8, 1, 1]
+ * ```
+ */
+export function encodeDeflateLength(
+	length: number,
+): readonly [index: number, extraBits: number, extraValue: number] {
+	if (!Number.isInteger(length) || length < 3 || length > DEFLATE_MATCH_LIMIT) {
+		throw new InferError(
+			`Deflate match length must be an integer from 3 to ${DEFLATE_MATCH_LIMIT}; received ${String(length)}.`,
+			{ code: 'ARGUMENT', context: { length } },
+		)
+	}
+	const codes = PNG_LENGTH_CODES
+	let index = codes.length - 1
+	for (let entry = 1; entry < codes.length; entry += 1) {
+		if ((codes[entry]?.[0] ?? 0) > length) {
+			index = entry - 1
+			break
+		}
+	}
+	const code = codes[index]
+	return [index, code?.[1] ?? 0, length - (code?.[0] ?? 3)]
+}
+
+/**
+ * Encodes an RFC 1951 match distance (`1..DEFLATE_WINDOW`) into its `PNG_DISTANCE_CODES` slot.
+ *
+ * @remarks
+ * Throws `InferError` with the `ARGUMENT` code when `distance` is not an integer from `1` to
+ * `DEFLATE_WINDOW`.
+ *
+ * @param distance - LZ77 back-reference distance in bytes
+ * @returns Table index (`0..29`), extra bit width, and extra bit value
+ *
+ * @example
+ * ```ts
+ * encodeDeflateDistance(6) // [4, 1, 1]
+ * ```
+ */
+export function encodeDeflateDistance(
+	distance: number,
+): readonly [index: number, extraBits: number, extraValue: number] {
+	if (!Number.isInteger(distance) || distance < 1 || distance > DEFLATE_WINDOW) {
+		throw new InferError(
+			`Deflate match distance must be an integer from 1 to ${DEFLATE_WINDOW}; received ${String(distance)}.`,
+			{ code: 'ARGUMENT', context: { distance } },
+		)
+	}
+	const codes = PNG_DISTANCE_CODES
+	let index = codes.length - 1
+	for (let entry = 1; entry < codes.length; entry += 1) {
+		if ((codes[entry]?.[0] ?? 0) > distance) {
+			index = entry - 1
+			break
+		}
+	}
+	const code = codes[index]
+	return [index, code?.[1] ?? 0, distance - (code?.[0] ?? 1)]
+}
+
+/**
+ * Builds a sorted 3-byte hash index for one deflate chunk up to `DEFLATE_BLOCK` bytes.
+ *
+ * @remarks
+ * Returns `[byHash, byPos]` where `byHash` groups `(hash16 << 16) | pos` contiguously in ascending
+ * offset order and `byPos[pos] & 0xffff` maps each chunk offset to its slot in `byHash`. Throws
+ * `InferError` with the `ARGUMENT` code when `chunk.length` exceeds `DEFLATE_BLOCK`.
+ *
+ * @param chunk - Chunk byte slice up to `DEFLATE_BLOCK` bytes
+ * @returns Sorted hash-grouped table and position-to-slot lookup table
+ *
+ * @example
+ * ```ts
+ * buildDeflateIndex(Uint8Array.of(1, 2, 3, 1, 2, 3))[0].length // 4
+ * ```
+ */
+export function buildDeflateIndex(
+	chunk: Uint8Array,
+): readonly [byHash: Uint32Array, byPos: Uint32Array] {
+	if (chunk.length > DEFLATE_BLOCK) {
+		throw new InferError(
+			`Deflate index chunk holds ${chunk.length} bytes, past the ${DEFLATE_BLOCK}-byte block limit.`,
+			{ code: 'ARGUMENT', context: { length: chunk.length, limit: DEFLATE_BLOCK } },
+		)
+	}
+	const count = Math.max(0, chunk.length - 2)
+	const multiplier = DEFLATE_HASH_MULTIPLIER
+	const shift = DEFLATE_HASH_SHIFT
+	const raw = new Uint32Array(count)
+	for (let index = 0; index < count; index += 1) {
+		const triplet =
+			((chunk[index] ?? 0) << 16) | ((chunk[index + 1] ?? 0) << 8) | (chunk[index + 2] ?? 0)
+		const hash = Math.imul(triplet, multiplier) >>> shift
+		raw[index] = ((hash << 16) | index) >>> 0
+	}
+	const byHash = raw.toSorted()
+	const pairs = new Uint32Array(count)
+	for (let slot = 0; slot < count; slot += 1) {
+		pairs[slot] = ((((byHash[slot] ?? 0) & 0xffff) << 16) | slot) >>> 0
+	}
+	return [byHash, pairs.toSorted()]
+}
+
+/**
+ * Finds the best bounded LZ77 back-reference at `pos` inside `chunk` using its sorted hash index.
+ *
+ * @param chunk - Chunk byte slice
+ * @param pos - Current byte offset inside `chunk`
+ * @param byHash - Hash-sorted `(hash16 << 16) | pos` table from `buildDeflateIndex`
+ * @param byPos - Position-to-slot table from `buildDeflateIndex`
+ * @returns Best `[length, distance]` pair, or `[0, 0]` when no economical match exists
+ *
+ * @example
+ * ```ts
+ * const chunk = Uint8Array.of(1, 2, 3, 4, 1, 2, 3, 4)
+ * findDeflateMatch(chunk, 4, ...buildDeflateIndex(chunk)) // [4, 4]
+ * ```
+ */
+export function findDeflateMatch(
+	chunk: Uint8Array,
+	pos: number,
+	byHash: Uint32Array,
+	byPos: Uint32Array,
+): readonly [length: number, distance: number] {
+	if (pos + 2 >= chunk.length) return [0, 0]
+	const slot = (byPos[pos] ?? 0) & 0xffff
+	const hash = (byHash[slot] ?? 0) >>> 16
+	const limit = Math.min(DEFLATE_CHAIN_LIMIT, slot)
+	const maxLen = Math.min(DEFLATE_MATCH_LIMIT, chunk.length - pos)
+	const windowLimit = DEFLATE_WINDOW
+	const niceLength = DEFLATE_NICE_LENGTH
+	const b0 = chunk[pos] ?? 0
+	const b1 = chunk[pos + 1] ?? 0
+	const b2 = chunk[pos + 2] ?? 0
+	let bestLen = 0
+	let bestDist = 0
+	for (let step = 1; step <= limit; step += 1) {
+		const entry = byHash[slot - step] ?? 0
+		if (entry >>> 16 !== hash) break
+		const candidate = entry & 0xffff
+		const distance = pos - candidate
+		if (distance <= 0 || distance > windowLimit) break
+		if (
+			(bestLen < 3 || chunk[candidate + bestLen] === chunk[pos + bestLen]) &&
+			chunk[candidate] === b0 &&
+			chunk[candidate + 1] === b1 &&
+			chunk[candidate + 2] === b2
+		) {
+			let matchLen = 3
+			for (
+				let check = 3;
+				check < maxLen && chunk[candidate + check] === chunk[pos + check];
+				check += 1
+			) {
+				matchLen = check + 1
+			}
+			if (matchLen > bestLen) {
+				bestLen = matchLen
+				bestDist = distance
+				if (bestLen >= niceLength || bestLen >= maxLen) break
+			}
+		}
+	}
+	return bestLen >= 4 || (bestLen === 3 && bestDist <= DEFLATE_TOO_FAR)
+		? [bestLen, bestDist]
+		: [0, 0]
+}
+
+/**
+ * Computes the total Huffman-coded bit count for symbol frequencies and code lengths.
+ *
+ * @param counts - Symbol frequency counts
+ * @param lengths - Bit length per symbol
+ * @returns Total coded bits across active symbols
+ *
+ * @example
+ * ```ts
+ * computeDeflateBits([10, 5, 1], [1, 2, 2]) // 22
+ * ```
+ */
+export function computeDeflateBits(counts: ArrayLike<number>, lengths: ArrayLike<number>): number {
+	const limit = Math.min(counts.length, lengths.length)
+	let total = 0
+	for (let index = 0; index < limit; index += 1) {
+		const count = counts[index] ?? 0
+		if (count > 0) total += count * (lengths[index] ?? 0)
+	}
+	return total
+}
+
+/**
+ * Packs variable-width LSB-first bit entries into bytes while carrying trailing bits across calls.
+ *
+ * @remarks
+ * Each entry packs `(value << 5) | width` where `width` is `0..16` and `value` uses its low `width`
+ * bits. Complete bytes are emitted in order; fewer than eight trailing bits remain in the returned
+ * carry state.
+ *
+ * @param entries - Packed `(value << 5) | width` bit writes
+ * @param count - Number of entries to consume from `entries`. Default: `entries.length`
+ * @param carryBits - Unflushed LSB-aligned carry bits from an earlier call. Default: `0`
+ * @param carryCount - Number of valid bits in `carryBits` (`0..7`). Default: `0`
+ * @returns Emitted bytes, remaining carry bits, and remaining carry bit count
+ *
+ * @example
+ * ```ts
+ * packDeflateBits([(0b101 << 5) | 3, (0b11011 << 5) | 5]) // [Uint8Array [0xdd], 0, 0]
+ * ```
+ */
+export function packDeflateBits(
+	entries: ArrayLike<number>,
+	count = entries.length,
+	carryBits = 0,
+	carryCount = 0,
+): readonly [bytes: Uint8Array<ArrayBuffer>, carryBits: number, carryCount: number] {
+	const safeCarryCount = Math.max(0, Math.min(7, carryCount))
+	const output = new Uint8Array(Math.ceil((safeCarryCount + count * 16) / 8) + 1)
+	let bytePos = 0
+	let bitBuf = safeCarryCount === 0 ? 0 : carryBits & ((1 << safeCarryCount) - 1)
+	let bitCount = safeCarryCount
+	for (let index = 0; index < count; index += 1) {
+		const entry = entries[index] ?? 0
+		const width = Math.min(16, entry & 31)
+		const mask = width === 0 ? 0 : (1 << width) - 1
+		bitBuf |= ((entry >>> 5) & mask) << bitCount
+		bitCount += width
+		if (bitCount >= 8) {
+			output[bytePos] = bitBuf & 0xff
+			bytePos += 1
+			bitBuf >>>= 8
+			bitCount -= 8
+		}
+		if (bitCount >= 8) {
+			output[bytePos] = bitBuf & 0xff
+			bytePos += 1
+			bitBuf >>>= 8
+			bitCount -= 8
+		}
+	}
+	return [output.slice(0, bytePos), bitBuf, bitCount]
+}
+
+/**
+ * Emits uncompressed RFC 1951 § 3.2.4 stored deflate blocks framing `bytes`.
+ *
+ * @param bytes - Uncompressed input bytes
+ * @param final - If `true`, marks the last emitted block as final (`BFINAL = 1`). Default: `true`
+ * @returns Stored deflate stream bytes
+ *
+ * @example
+ * ```ts
+ * Array.from(deflateStored(Uint8Array.of(7, 9))) // [1, 2, 0, 253, 255, 7, 9]
+ * ```
+ */
+export function deflateStored(bytes: Uint8Array, final = true): Uint8Array<ArrayBuffer> {
+	if (bytes.length === 0) return Uint8Array.of(final ? 1 : 0, 0, 0, 0xff, 0xff)
+	const blocks = Math.ceil(bytes.length / DEFLATE_BLOCK)
+	const output = new Uint8Array(bytes.length + blocks * 5)
+	let offset = 0
+	for (let block = 0; block < blocks; block += 1) {
+		const start = block * DEFLATE_BLOCK
+		const length = Math.min(DEFLATE_BLOCK, bytes.length - start)
+		const isLast = final && block === blocks - 1
+		output[offset] = isLast ? 1 : 0
+		output[offset + 1] = length & 0xff
+		output[offset + 2] = (length >>> 8) & 0xff
+		output[offset + 3] = ~length & 0xff
+		output[offset + 4] = (~length >>> 8) & 0xff
+		output.set(bytes.subarray(start, start + length), offset + 5)
+		offset += 5 + length
+	}
+	return output
+}
+
+/**
+ * Compresses `bytes` into an RFC 1951 raw deflate byte stream in pure TypeScript.
+ *
+ * @remarks
+ * Uses a sorted 3-byte hash index per chunk up to `DEFLATE_BLOCK` bytes and chooses per chunk
+ * among stored, fixed-Huffman, and dynamic-Huffman blocks with exact bit counting so streams remain
+ * compact on structured inputs and bounded on incompressible data.
+ *
+ * @param bytes - Input byte sequence to compress
+ * @returns RFC 1951 raw deflate stream
+ *
+ * @example
+ * ```ts
+ * inflateRaw(deflateRaw(Uint8Array.of(65, 65, 65, 65))) // Uint8Array [65, 65, 65, 65]
+ * ```
+ */
+export function deflateRaw(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	if (bytes.length === 0) return deflateStored(bytes, true)
+	const fixedLitCodes = buildDeflateCode(PDF_INFLATE_FIXED_LITERAL_LENGTHS)
+	const fixedDistCodes = buildDeflateCode(PDF_INFLATE_FIXED_DISTANCE_LENGTHS)
+	const parts: Uint8Array[] = []
+	let carryBits = 0
+	let carryCount = 0
+	for (let chunkStart = 0; chunkStart < bytes.length; chunkStart += DEFLATE_BLOCK) {
+		const chunkEnd = Math.min(chunkStart + DEFLATE_BLOCK, bytes.length)
+		const chunk = bytes.subarray(chunkStart, chunkEnd)
+		const chunkLen = chunk.length
+		const isFinal = chunkEnd === bytes.length
+		const [byHash, byPos] = buildDeflateIndex(chunk)
+		const tokens = new Uint32Array(chunkLen)
+		const litLog = new Uint16Array(chunkLen + 1)
+		const distLog = new Uint16Array(chunkLen)
+		let tokenCount = 0
+		let distCount = 0
+		let opTotal = 1
+		let next = 0
+		let extraBits = 0
+		for (let pos = 0; pos < chunkLen; pos += 1) {
+			if (pos >= next) {
+				const [bestLen, bestDist] = findDeflateMatch(chunk, pos, byHash, byPos)
+				if (bestLen >= 3) {
+					const [lenIndex, lenExtra, lenExtraVal] = encodeDeflateLength(bestLen)
+					const [distIndex, distExtra, distExtraVal] = encodeDeflateDistance(bestDist)
+					tokens[tokenCount] =
+						(0x10000000 |
+							(lenIndex << 23) |
+							(lenExtraVal << 18) |
+							(distIndex << 13) |
+							distExtraVal) >>>
+						0
+					litLog[tokenCount] = 257 + lenIndex
+					distLog[distCount] = distIndex
+					tokenCount += 1
+					distCount += 1
+					opTotal += 2 + (lenExtra > 0 ? 1 : 0) + (distExtra > 0 ? 1 : 0)
+					next = pos + bestLen
+					extraBits += lenExtra + distExtra
+				} else {
+					const literal = chunk[pos] ?? 0
+					tokens[tokenCount] = literal
+					litLog[tokenCount] = literal
+					tokenCount += 1
+					opTotal += 1
+					next = pos + 1
+				}
+			}
+		}
+		litLog[tokenCount] = 256
+		const litCounts = countDeflateSymbols(litLog, tokenCount + 1, 286)
+		const distCounts = countDeflateSymbols(distLog, distCount, 30)
+		const storedPadding = (8 - ((carryCount + 3) & 7)) & 7
+		const storedBits = 3 + storedPadding + 32 + chunkLen * 8
+		const fixedBits =
+			3 +
+			extraBits +
+			computeDeflateBits(litCounts, PDF_INFLATE_FIXED_LITERAL_LENGTHS) +
+			computeDeflateBits(distCounts, PDF_INFLATE_FIXED_DISTANCE_LENGTHS)
+		const litLengths = buildDeflateLengths(litCounts, 15)
+		const distLengths =
+			distCount > 0
+				? buildDeflateLengths(distCounts, 15)
+				: Uint8Array.from({ length: 30 }, (_, index) => (index === 0 ? 1 : 0))
+		let hlit = 257
+		for (let s = 285; s >= 257; s -= 1) {
+			if ((litLengths[s] ?? 0) > 0) {
+				hlit = s + 1
+				break
+			}
+		}
+		let hdist = 1
+		for (let d = 29; d >= 1; d -= 1) {
+			if ((distLengths[d] ?? 0) > 0) {
+				hdist = d + 1
+				break
+			}
+		}
+		const combinedLengths = new Uint8Array(hlit + hdist)
+		combinedLengths.set(litLengths.subarray(0, hlit), 0)
+		combinedLengths.set(distLengths.subarray(0, hdist), hlit)
+		const rle = encodeDeflateLengths(combinedLengths)
+		const clLog = Uint16Array.from(rle, (entry) => entry & 0xff)
+		const clCounts = countDeflateSymbols(clLog, clLog.length, 19)
+		const rleExtraBits = Array.from(clLog).reduce(
+			(sum, sym) => sum + (sym === 16 ? 2 : sym === 17 ? 3 : sym === 18 ? 7 : 0),
+			0,
+		)
+		const clLengths = buildDeflateLengths(clCounts, 7)
+		let hclen = 4
+		for (let rank = PNG_CODE_ORDER.length - 1; rank >= 4; rank -= 1) {
+			if ((clLengths[PNG_CODE_ORDER[rank] ?? 0] ?? 0) > 0) {
+				hclen = rank + 1
+				break
+			}
+		}
+		const dynamicBits =
+			3 +
+			14 +
+			hclen * 3 +
+			rleExtraBits +
+			extraBits +
+			computeDeflateBits(clCounts, clLengths) +
+			computeDeflateBits(litCounts, litLengths) +
+			computeDeflateBits(distCounts, distLengths)
+		if (storedBits <= fixedBits && storedBits <= dynamicBits) {
+			const stored = deflateStored(chunk, isFinal)
+			if (carryCount === 0) {
+				parts.push(stored)
+			} else {
+				const [headBytes, paddedBits, paddedCount] = packDeflateBits(
+					[((stored[0] ?? 0) << 5) | 3],
+					1,
+					carryBits,
+					carryCount,
+				)
+				parts.push(
+					headBytes,
+					...(paddedCount > 0 ? [Uint8Array.of(paddedBits & 0xff)] : []),
+					stored.subarray(1),
+				)
+			}
+			carryBits = 0
+			carryCount = 0
+		} else {
+			const useDynamic = dynamicBits < fixedBits
+			const activeLitCodes = useDynamic ? buildDeflateCode(litLengths) : fixedLitCodes
+			const activeDistCodes = useDynamic ? buildDeflateCode(distLengths) : fixedDistCodes
+			const clCodes = useDynamic ? buildDeflateCode(clLengths) : new Uint32Array(0)
+			const headerOps = useDynamic
+				? [
+						(((isFinal ? 1 : 0) | 4) << 5) | 3,
+						((hlit - 257) << 5) | 5,
+						((hdist - 1) << 5) | 5,
+						((hclen - 4) << 5) | 4,
+						...Array.from(
+							{ length: hclen },
+							(_, rank) => ((clLengths[PNG_CODE_ORDER[rank] ?? 0] ?? 0) << 5) | 3,
+						),
+						...Array.from(rle).flatMap((packed) => {
+							const sym = packed & 0xff
+							const codeEntry = clCodes[sym] ?? 0
+							const codeOp = ((codeEntry & 0xffff) << 5) | (codeEntry >>> 16)
+							if (sym < 16) return [codeOp]
+							const rleWidth = sym === 16 ? 2 : sym === 17 ? 3 : 7
+							return [codeOp, ((packed >>> 8) << 5) | rleWidth]
+						}),
+					]
+				: [(((isFinal ? 1 : 0) | 2) << 5) | 3]
+			const tokenOps = new Uint32Array(opTotal)
+			let tokenOpCount = 0
+			for (let item = 0; item < tokenCount; item += 1) {
+				const token = tokens[item] ?? 0
+				if ((token & 0x10000000) === 0) {
+					const entry = activeLitCodes[token] ?? 0
+					tokenOps[tokenOpCount] = ((entry & 0xffff) << 5) | (entry >>> 16)
+					tokenOpCount += 1
+				} else {
+					const lenIndex = (token >>> 23) & 31
+					const lenExtraVal = (token >>> 18) & 31
+					const distIndex = (token >>> 13) & 31
+					const distExtraVal = token & 0x1fff
+					const litEntry = activeLitCodes[257 + lenIndex] ?? 0
+					tokenOps[tokenOpCount] = ((litEntry & 0xffff) << 5) | (litEntry >>> 16)
+					tokenOpCount += 1
+					const lenExtra = PNG_LENGTH_CODES[lenIndex]?.[1] ?? 0
+					if (lenExtra > 0) {
+						tokenOps[tokenOpCount] = (lenExtraVal << 5) | lenExtra
+						tokenOpCount += 1
+					}
+					const distEntry = activeDistCodes[distIndex] ?? 0
+					tokenOps[tokenOpCount] = ((distEntry & 0xffff) << 5) | (distEntry >>> 16)
+					tokenOpCount += 1
+					const distExtra = PNG_DISTANCE_CODES[distIndex]?.[1] ?? 0
+					if (distExtra > 0) {
+						tokenOps[tokenOpCount] = (distExtraVal << 5) | distExtra
+						tokenOpCount += 1
+					}
+				}
+			}
+			const eobEntry = activeLitCodes[256] ?? 0
+			tokenOps[tokenOpCount] = ((eobEntry & 0xffff) << 5) | (eobEntry >>> 16)
+			const [headBytes, midBits, midCount] = packDeflateBits(
+				headerOps,
+				headerOps.length,
+				carryBits,
+				carryCount,
+			)
+			const [bodyBytes, nextCarryBits, nextCarryCount] = packDeflateBits(
+				tokenOps,
+				tokenOpCount + 1,
+				midBits,
+				midCount,
+			)
+			parts.push(headBytes, bodyBytes)
+			carryBits = nextCarryBits
+			carryCount = nextCarryCount
+		}
+	}
+	return joinBytes(carryCount > 0 ? [...parts, Uint8Array.of(carryBits & 0xff)] : parts)
+}
+
+/**
+ * Compresses `bytes` into an RFC 1950 zlib stream with a standard header and big-endian Adler-32 trailer.
+ *
+ * @param bytes - Input byte sequence to compress
+ * @returns RFC 1950 zlib stream bytes
+ *
+ * @example
+ * ```ts
+ * inflate(deflate(Uint8Array.of(7, 9))) // Uint8Array [7, 9]
+ * ```
+ */
+export function deflate(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	const raw = deflateRaw(bytes)
+	const output = new Uint8Array(2 + raw.length + 4)
+	output[0] = 0x78
+	output[1] = 0x9c
+	output.set(raw, 2)
+	new DataView(output.buffer).setUint32(2 + raw.length, computeAdler32(bytes), false)
+	return output
 }
 
 /**
@@ -16715,6 +17577,103 @@ export function decodePNG(bytes: Uint8Array): Raster {
 		}
 	}
 	return { width, height, samples }
+}
+
+/**
+ * Encodes each scanline of an 8-bit RGB raster using minimum sum-of-absolute-differences selection
+ * across `PNG_FILTERS` (`0..4`).
+ *
+ * @param raster - Validated 8-bit RGB source raster
+ * @returns Filtered scanlines ready for zlib compression inside an `IDAT` chunk
+ *
+ * @example
+ * ```ts
+ * encodePNGScanlines({ width: 1, height: 1, samples: Uint8Array.of(10, 20, 30) }).length // 4
+ * ```
+ */
+export function encodePNGScanlines(raster: Raster): Uint8Array<ArrayBuffer> {
+	checkRaster(raster)
+	const { width, height, samples } = raster
+	const stride = width * 3
+	const filtered = new Uint8Array(height * (stride + 1))
+	for (let row = 0; row < height; row += 1) {
+		const srcOffset = row * stride
+		const dstOffset = row * (stride + 1)
+		const upOffset = srcOffset - stride
+		const hasUp = row > 0
+		const candidates = PNG_FILTERS.map((filter) => {
+			const encoded = new Uint8Array(stride)
+			let sad = 0
+			for (let column = 0; column < stride; column += 1) {
+				const left = column >= 3 ? (samples[srcOffset + column - 3] ?? 0) : 0
+				const up = hasUp ? (samples[upOffset + column] ?? 0) : 0
+				const corner = hasUp && column >= 3 ? (samples[upOffset + column - 3] ?? 0) : 0
+				const residual =
+					((samples[srcOffset + column] ?? 0) - predictPNG(filter, left, up, corner)) & 255
+				encoded[column] = residual
+				sad += residual < 128 ? residual : 256 - residual
+			}
+			return [filter, sad, encoded] as const
+		})
+		const best = candidates.reduce((winner, entry) => (entry[1] < winner[1] ? entry : winner))
+		filtered[dstOffset] = best[0]
+		filtered.set(best[2], dstOffset + 1)
+	}
+	return filtered
+}
+
+/**
+ * Encodes an 8-bit RGB raster into a complete PNG byte buffer with `IHDR`, `IDAT`, and `IEND` chunks.
+ *
+ * @remarks
+ * Validates `raster` with `checkRaster` and refuses dimensions past `PNG_DIMENSION_LIMIT` or
+ * sample counts past `PNG_SAMPLE_LIMIT` with the `ARGUMENT` code. Encodes compressed scanlines with
+ * pure-TypeScript RFC 1950 `deflate` and `@orkestrel/pdf`'s `buildPDFPNGChunk`.
+ *
+ * @param raster - Source 8-bit RGB image
+ * @returns Complete PNG file bytes
+ *
+ * @example
+ * ```ts
+ * decodePNG(encodePNG({ width: 1, height: 1, samples: Uint8Array.of(255, 0, 0) })).samples // Uint8Array [255, 0, 0]
+ * ```
+ */
+export function encodePNG(raster: Raster): Uint8Array<ArrayBuffer> {
+	checkRaster(raster)
+	const { width, height, samples } = raster
+	checkFaults(
+		[
+			[
+				{ width, limit: PNG_DIMENSION_LIMIT },
+				width <= PNG_DIMENSION_LIMIT,
+				`width (${width}) exceeds PNG limit ${PNG_DIMENSION_LIMIT}`,
+			],
+			[
+				{ height, limit: PNG_DIMENSION_LIMIT },
+				height <= PNG_DIMENSION_LIMIT,
+				`height (${height}) exceeds PNG limit ${PNG_DIMENSION_LIMIT}`,
+			],
+			[
+				{ samples: samples.length, limit: PNG_SAMPLE_LIMIT },
+				samples.length <= PNG_SAMPLE_LIMIT,
+				`sample byte count (${samples.length}) exceeds PNG limit ${PNG_SAMPLE_LIMIT}`,
+			],
+		],
+		(named) => `The PNG raster cannot encode: ${named}.`,
+	)
+	const ihdr = new Uint8Array(13)
+	const view = new DataView(ihdr.buffer)
+	view.setUint32(0, width, false)
+	view.setUint32(4, height, false)
+	ihdr[8] = 8
+	ihdr[9] = 2
+	const body = deflate(encodePNGScanlines(raster))
+	return joinBytes([
+		Uint8Array.from(PNG_SIGNATURE),
+		buildPDFPNGChunk('IHDR', ihdr),
+		buildPDFPNGChunk('IDAT', body),
+		buildPDFPNGChunk('IEND', new Uint8Array(0)),
+	])
 }
 
 /**
@@ -40469,4 +41428,5893 @@ export function decodeHostReading(frame: Uint8Array): HostReading {
 		}
 		throw cause
 	}
+}
+
+/**
+ * Reads a Hugging Face CLIP text encoder `config.json` file into a `CLIPArchitecture`.
+ *
+ * @remarks
+ * Supports both top-level `CLIPTextConfig` records and nested `text_config` objects. Maps
+ * `quick_gelu` to `'quickgelu'` and `gelu` to `'gelu'`, defaults `length` to `CLIP_CONTEXT_LENGTH`
+ * and `epsilon` to `1e-5`, sets `skip` to `1` and `norm` to `true`, and verifies that `dimension`
+ * divides evenly by `heads` and that `begin`, `end`, and `pad` lie within `0..vocabulary - 1`. Thrown
+ * with the `FORMAT` code when the bytes are not UTF-8 JSON or carry invalid dimensions or
+ * activation names.
+ *
+ * @param bytes - The raw `config.json` bytes
+ * @returns The parsed CLIP text encoder architecture
+ *
+ * @example
+ * ```ts
+ * const clip = readCLIPArchitecture(configBytes)
+ * clip.activation // 'quickgelu'
+ * ```
+ */
+export function readCLIPArchitecture(bytes: Uint8Array): CLIPArchitecture {
+	const text = decodeUTF8(bytes)
+	if (text === undefined) {
+		throw new InferError('The CLIP config.json is not well-formed UTF-8.', { code: 'FORMAT' })
+	}
+	const root = readJSONRecord(text, 'CLIP config.json')
+	const record = isRecord(root['text_config']) ? root['text_config'] : root
+	const subject = 'CLIP config.json'
+	const vocabulary = readJSONMember(record, 'vocab_size', isPositiveInteger, subject)
+	const dimension = readJSONMember(record, 'hidden_size', isPositiveInteger, subject)
+	const heads = readJSONMember(record, 'num_attention_heads', isPositiveInteger, subject)
+	const layers = readJSONMember(record, 'num_hidden_layers', isPositiveInteger, subject)
+	const feedforward = readJSONMember(record, 'intermediate_size', isPositiveInteger, subject)
+	if (dimension % heads !== 0) {
+		throw new InferError(
+			`The ${subject} hidden_size ${dimension} does not divide evenly by num_attention_heads ${heads}.`,
+			{ code: 'FORMAT', context: { dimension, heads } },
+		)
+	}
+	const length = Object.hasOwn(record, 'max_position_embeddings')
+		? readJSONMember(
+				record,
+				'max_position_embeddings',
+				(value): value is number => isPositiveInteger(value) && value >= 2,
+				subject,
+			)
+		: CLIP_CONTEXT_LENGTH
+	const rawActivation = Object.hasOwn(record, 'hidden_act')
+		? readJSONMember(record, 'hidden_act', isString, subject)
+		: 'quick_gelu'
+	if (rawActivation !== 'quick_gelu' && rawActivation !== 'quickgelu' && rawActivation !== 'gelu') {
+		throw new InferError(
+			`The ${subject} member "hidden_act" holds ${quoteFaultText(rawActivation)}, which is unsupported.`,
+			{ code: 'FORMAT', context: { subject, key: 'hidden_act' } },
+		)
+	}
+	const activation: CLIPActivation = rawActivation === 'gelu' ? 'gelu' : 'quickgelu'
+	const epsilon = Object.hasOwn(record, 'layer_norm_eps')
+		? readJSONMember(record, 'layer_norm_eps', isPositiveNumber, subject)
+		: 1e-5
+	const begin =
+		Object.hasOwn(record, 'bos_token_id') && record['bos_token_id'] !== null
+			? readJSONMember(
+					record,
+					'bos_token_id',
+					(value): value is number => isNonNegativeInteger(value) && value < vocabulary,
+					subject,
+				)
+			: 49_406 < vocabulary
+				? 49_406
+				: Math.max(0, vocabulary - 2)
+	const end =
+		Object.hasOwn(record, 'eos_token_id') && record['eos_token_id'] !== null
+			? readJSONMember(
+					record,
+					'eos_token_id',
+					(value): value is number => isNonNegativeInteger(value) && value < vocabulary,
+					subject,
+				)
+			: 49_407 < vocabulary
+				? 49_407
+				: vocabulary - 1
+	const pad =
+		Object.hasOwn(record, 'pad_token_id') && record['pad_token_id'] !== null
+			? readJSONMember(
+					record,
+					'pad_token_id',
+					(value): value is number => isNonNegativeInteger(value) && value < vocabulary,
+					subject,
+				)
+			: activation === 'gelu'
+				? 0
+				: end
+	return {
+		vocabulary,
+		length,
+		dimension,
+		heads,
+		layers,
+		feedforward,
+		activation,
+		skip: 1,
+		norm: true,
+		epsilon,
+		begin,
+		end,
+		pad,
+	}
+}
+
+/**
+ * Reads a Hugging Face Diffusers `UNet2DConditionModel` `config.json` file into a
+ * `UNetArchitecture`.
+ *
+ * @remarks
+ * Interprets `num_attention_heads ?? attention_head_dim` as the per-stage attention head count
+ * (`head = stageChannels / heads`), matching Diffusers across SD 1.5, BK-SDM-Tiny, SD 2.1,
+ * SD-Turbo, and SDXS. Maps `use_linear_projection` to `linear`, `only_cross_attention` to
+ * `stage.cross`, `time_cond_proj_dim` to `guidance`, and `mid_block_type: null | 'none'` to an
+ * omitted `middle` block. Thrown with the `FORMAT` code when the JSON is malformed or stage
+ * dimensions fail divisibility checks.
+ *
+ * @param bytes - The raw `config.json` bytes
+ * @returns The parsed conditional UNet architecture
+ *
+ * @example
+ * ```ts
+ * const unet = readUNetArchitecture(configBytes)
+ * unet.stages[0]?.head // 40
+ * ```
+ */
+export function readUNetArchitecture(bytes: Uint8Array): UNetArchitecture {
+	const text = decodeUTF8(bytes)
+	if (text === undefined) {
+		throw new InferError('The UNet config.json is not well-formed UTF-8.', { code: 'FORMAT' })
+	}
+	const record = readJSONRecord(text, 'UNet config.json')
+	const subject = 'UNet config.json'
+	const channels = readJSONMember(record, 'in_channels', isPositiveInteger, subject)
+	if (Object.hasOwn(record, 'out_channels') && record['out_channels'] !== null) {
+		const outChannels = readJSONMember(record, 'out_channels', isPositiveInteger, subject)
+		if (outChannels !== channels) {
+			throw new InferError(
+				`The ${subject} out_channels ${outChannels} does not match in_channels ${channels}.`,
+				{ code: 'FORMAT', context: { channels, outChannels } },
+			)
+		}
+	}
+	const blockOutChannels = readJSONMember(
+		record,
+		'block_out_channels',
+		(value): value is readonly number[] =>
+			isArray(value) && value.length > 0 && value.every(isPositiveInteger),
+		subject,
+	)
+	const stageCount = blockOutChannels.length
+	const model = blockOutChannels[0] ?? 0
+	const time =
+		Object.hasOwn(record, 'time_embedding_dim') && record['time_embedding_dim'] !== null
+			? readJSONMember(record, 'time_embedding_dim', isPositiveInteger, subject)
+			: model * 4
+	const context = readJSONMember(record, 'cross_attention_dim', isPositiveInteger, subject)
+	const groups =
+		Object.hasOwn(record, 'norm_num_groups') && record['norm_num_groups'] !== null
+			? readJSONMember(record, 'norm_num_groups', isPositiveInteger, subject)
+			: 32
+	const epsilon =
+		Object.hasOwn(record, 'norm_eps') && record['norm_eps'] !== null
+			? readJSONMember(record, 'norm_eps', isPositiveNumber, subject)
+			: 1e-5
+	const linear =
+		Object.hasOwn(record, 'use_linear_projection') && record['use_linear_projection'] !== null
+			? readJSONMember(record, 'use_linear_projection', isBoolean, subject)
+			: false
+	const rawLayers = Object.hasOwn(record, 'layers_per_block')
+		? readJSONMember(
+				record,
+				'layers_per_block',
+				(value): value is number | readonly number[] =>
+					isPositiveInteger(value) ||
+					(isArray(value) && value.length === stageCount && value.every(isPositiveInteger)),
+				subject,
+			)
+		: 2
+	const stageLayers = isArray(rawLayers) ? rawLayers : blockOutChannels.map(() => rawLayers)
+	const downBlockTypes =
+		Object.hasOwn(record, 'down_block_types') && record['down_block_types'] !== null
+			? readJSONMember(
+					record,
+					'down_block_types',
+					(value): value is readonly string[] =>
+						isArray(value) && value.length === stageCount && value.every(isString),
+					subject,
+				)
+			: undefined
+	const rawTransformers =
+		Object.hasOwn(record, 'transformer_layers_per_block') &&
+		record['transformer_layers_per_block'] !== null
+			? readJSONMember(
+					record,
+					'transformer_layers_per_block',
+					(value): value is number | readonly number[] =>
+						isNonNegativeInteger(value) ||
+						(isArray(value) && value.length === stageCount && value.every(isNonNegativeInteger)),
+					subject,
+				)
+			: 1
+	const hasNumHeads =
+		Object.hasOwn(record, 'num_attention_heads') &&
+		record['num_attention_heads'] !== null &&
+		record['num_attention_heads'] !== undefined
+	const hasHeadDim =
+		Object.hasOwn(record, 'attention_head_dim') &&
+		record['attention_head_dim'] !== null &&
+		record['attention_head_dim'] !== undefined
+	const rawHeads: number | readonly number[] = hasNumHeads
+		? readJSONMember(
+				record,
+				'num_attention_heads',
+				(value): value is number | readonly number[] =>
+					isPositiveInteger(value) ||
+					(isArray(value) && value.length === stageCount && value.every(isPositiveInteger)),
+				subject,
+			)
+		: hasHeadDim
+			? readJSONMember(
+					record,
+					'attention_head_dim',
+					(value): value is number | readonly number[] =>
+						isPositiveInteger(value) ||
+						(isArray(value) && value.length === stageCount && value.every(isPositiveInteger)),
+					subject,
+				)
+			: 8
+	const rawCross =
+		Object.hasOwn(record, 'only_cross_attention') && record['only_cross_attention'] !== null
+			? readJSONMember(
+					record,
+					'only_cross_attention',
+					(value): value is boolean | readonly boolean[] =>
+						isBoolean(value) ||
+						(isArray(value) && value.length === stageCount && value.every(isBoolean)),
+					subject,
+				)
+			: false
+	const stages: readonly UNetStage[] = blockOutChannels.map((stageChannels, index) => {
+		if (stageChannels % groups !== 0) {
+			throw new InferError(
+				`The ${subject} stage ${index} channel count ${stageChannels} does not divide evenly by norm_num_groups ${groups}.`,
+				{ code: 'FORMAT', context: { stage: index, channels: stageChannels, groups } },
+			)
+		}
+		const blockType = downBlockTypes?.[index]
+		const hasAttention = blockType === undefined || blockType.includes('Attn')
+		const depth = isArray(rawTransformers) ? (rawTransformers[index] ?? 0) : rawTransformers
+		const transformers = hasAttention ? depth : 0
+		const stageHeads = isArray(rawHeads) ? (rawHeads[index] ?? 0) : rawHeads
+		if (transformers > 0 && stageChannels % stageHeads !== 0) {
+			throw new InferError(
+				`The ${subject} stage ${index} channel count ${stageChannels} does not divide evenly by ${stageHeads} attention heads.`,
+				{ code: 'FORMAT', context: { stage: index, channels: stageChannels, heads: stageHeads } },
+			)
+		}
+		const cross = isArray(rawCross) ? (rawCross[index] ?? false) : rawCross
+		return {
+			channels: stageChannels,
+			layers: stageLayers[index] ?? 1,
+			transformers,
+			heads: transformers > 0 ? stageHeads : 0,
+			head: transformers > 0 ? stageChannels / stageHeads : 0,
+			downsample: index < stageCount - 1,
+			...(cross ? { cross: true } : {}),
+		}
+	})
+	const hasMidKey = Object.hasOwn(record, 'mid_block_type')
+	const rawMidType = hasMidKey ? record['mid_block_type'] : 'UNetMidBlock2DCrossAttn'
+	if (rawMidType !== null && !isString(rawMidType)) {
+		throw new InferError(`The ${subject} member "mid_block_type" must be a string or null.`, {
+			code: 'FORMAT',
+			context: { subject, key: 'mid_block_type' },
+		})
+	}
+	const lastChannels = blockOutChannels[stageCount - 1] ?? model
+	const lastHeads = isArray(rawHeads) ? (rawHeads[stageCount - 1] ?? 1) : rawHeads
+	const lastDepth = isArray(rawTransformers)
+		? (rawTransformers[stageCount - 1] ?? 1)
+		: rawTransformers
+	const hasMiddle = rawMidType !== null && rawMidType !== 'none'
+	const hasMidAttn = hasMiddle && rawMidType !== 'UNetMidBlock2D'
+	const midTransformers = hasMidAttn ? (lastDepth > 0 ? lastDepth : 1) : 0
+	if (hasMiddle && midTransformers > 0 && lastChannels % lastHeads !== 0) {
+		throw new InferError(
+			`The ${subject} middle block channel count ${lastChannels} does not divide evenly by ${lastHeads} attention heads.`,
+			{ code: 'FORMAT', context: { channels: lastChannels, heads: lastHeads } },
+		)
+	}
+	const middle: UNetMiddle | undefined = hasMiddle
+		? {
+				transformers: midTransformers,
+				heads: midTransformers > 0 ? lastHeads : 0,
+				head: midTransformers > 0 ? lastChannels / lastHeads : 0,
+			}
+		: undefined
+	const guidance =
+		Object.hasOwn(record, 'time_cond_proj_dim') && record['time_cond_proj_dim'] !== null
+			? readJSONMember(record, 'time_cond_proj_dim', isPositiveInteger, subject)
+			: undefined
+	return {
+		channels,
+		model,
+		time,
+		context,
+		groups,
+		epsilon,
+		linear,
+		stages,
+		...(middle === undefined ? {} : { middle }),
+		...(guidance === undefined ? {} : { guidance }),
+	}
+}
+
+/**
+ * Reads a Hugging Face Diffusers `AutoencoderKL` or `AutoencoderTiny` (`TAESD`) `config.json`
+ * file into a `VAEArchitecture`.
+ *
+ * @remarks
+ * For `AutoencoderKL`, reverses `block_out_channels` into decoder order (bottleneck to pixel
+ * output) and uses `layers_per_block + 1` residual blocks per stage. For `AutoencoderTiny`, reads
+ * `decoder_block_out_channels` (or `block_out_channels`) and `num_decoder_blocks`, sets `groups`
+ * to `0`, `attention` and `post` to `false`, and `tiny` to `true`. Thrown with the `FORMAT` code
+ * on invalid JSON or incompatible stage counts.
+ *
+ * @param bytes - The raw `config.json` bytes
+ * @returns The parsed VAE decoder architecture
+ *
+ * @example
+ * ```ts
+ * const vae = readVAEArchitecture(configBytes)
+ * vae.stages // [512, 512, 256, 128]
+ * ```
+ */
+export function readVAEArchitecture(bytes: Uint8Array): VAEArchitecture {
+	const text = decodeUTF8(bytes)
+	if (text === undefined) {
+		throw new InferError('The VAE config.json is not well-formed UTF-8.', { code: 'FORMAT' })
+	}
+	const record = readJSONRecord(text, 'VAE config.json')
+	const subject = 'VAE config.json'
+	const channels =
+		Object.hasOwn(record, 'latent_channels') && record['latent_channels'] !== null
+			? readJSONMember(record, 'latent_channels', isPositiveInteger, subject)
+			: 4
+	const out =
+		Object.hasOwn(record, 'out_channels') && record['out_channels'] !== null
+			? readJSONMember(record, 'out_channels', isPositiveInteger, subject)
+			: 3
+	const tiny =
+		record['_class_name'] === 'AutoencoderTiny' ||
+		Object.hasOwn(record, 'num_decoder_blocks') ||
+		Object.hasOwn(record, 'decoder_block_out_channels')
+	const scale =
+		Object.hasOwn(record, 'scaling_factor') && record['scaling_factor'] !== null
+			? readJSONMember(record, 'scaling_factor', isPositiveNumber, subject)
+			: tiny
+				? 1
+				: 0.18215
+	const shift =
+		Object.hasOwn(record, 'shift_factor') && record['shift_factor'] !== null
+			? readJSONMember(record, 'shift_factor', isFiniteNumber, subject)
+			: 0
+	if (tiny) {
+		const stagesKey = Object.hasOwn(record, 'decoder_block_out_channels')
+			? 'decoder_block_out_channels'
+			: 'block_out_channels'
+		const stages = readJSONMember(
+			record,
+			stagesKey,
+			(value): value is readonly number[] =>
+				isArray(value) && value.length > 0 && value.every(isPositiveInteger),
+			subject,
+		)
+		const layers = readJSONMember(
+			record,
+			'num_decoder_blocks',
+			(value): value is readonly number[] =>
+				isArray(value) && value.length === stages.length && value.every(isPositiveInteger),
+			subject,
+		)
+		return {
+			channels,
+			out,
+			scale,
+			shift,
+			groups: 0,
+			epsilon: 1e-6,
+			stages,
+			layers,
+			attention: false,
+			post: false,
+			tiny: true,
+		}
+	}
+	const encoderChannels = readJSONMember(
+		record,
+		'block_out_channels',
+		(value): value is readonly number[] =>
+			isArray(value) && value.length > 0 && value.every(isPositiveInteger),
+		subject,
+	)
+	const stages = encoderChannels.toReversed()
+	const layersPerBlock =
+		Object.hasOwn(record, 'layers_per_block') && record['layers_per_block'] !== null
+			? readJSONMember(record, 'layers_per_block', isPositiveInteger, subject)
+			: 2
+	const groups =
+		Object.hasOwn(record, 'norm_num_groups') && record['norm_num_groups'] !== null
+			? readJSONMember(record, 'norm_num_groups', isPositiveInteger, subject)
+			: 32
+	for (const [index, stageChannels] of stages.entries()) {
+		if (stageChannels % groups !== 0) {
+			throw new InferError(
+				`The ${subject} stage ${index} channel count ${stageChannels} does not divide evenly by norm_num_groups ${groups}.`,
+				{ code: 'FORMAT', context: { stage: index, channels: stageChannels, groups } },
+			)
+		}
+	}
+	const epsilon =
+		Object.hasOwn(record, 'norm_eps') && record['norm_eps'] !== null
+			? readJSONMember(record, 'norm_eps', isPositiveNumber, subject)
+			: 1e-6
+	const attention =
+		Object.hasOwn(record, 'mid_block_add_attention') && record['mid_block_add_attention'] !== null
+			? readJSONMember(record, 'mid_block_add_attention', isBoolean, subject)
+			: true
+	const post =
+		Object.hasOwn(record, 'use_post_quant_conv') && record['use_post_quant_conv'] !== null
+			? readJSONMember(record, 'use_post_quant_conv', isBoolean, subject)
+			: true
+	return {
+		channels,
+		out,
+		scale,
+		shift,
+		groups,
+		epsilon,
+		stages,
+		layers: stages.map(() => layersPerBlock + 1),
+		attention,
+		post,
+	}
+}
+
+/**
+ * Reads a Hugging Face Diffusers `scheduler_config.json` file into a `DiffuserScheduleOptions`.
+ *
+ * @remarks
+ * Maps `prediction_type` `'epsilon'` to `'epsilon'`, `'v_prediction'` or `'v'` to `'v'`, and
+ * `'sample'` to `'sample'`. Validates `beta_start` and `beta_end` within `(0, 1)` with
+ * `beta_start <= beta_end`, `timestep_spacing` within `DIFFUSER_SPACINGS`, and
+ * `rescale_betas_zero_snr` as a boolean. Thrown with the `FORMAT` code on malformed JSON or
+ * unsupported fields.
+ *
+ * @param bytes - The raw `scheduler_config.json` bytes
+ * @returns The parsed diffusion schedule options
+ *
+ * @example
+ * ```ts
+ * const options = readDiffuserScheduleOptions(scheduleBytes)
+ * options.prediction // 'epsilon'
+ * ```
+ */
+export function readDiffuserScheduleOptions(bytes: Uint8Array): DiffuserScheduleOptions {
+	const text = decodeUTF8(bytes)
+	if (text === undefined) {
+		throw new InferError('The scheduler_config.json is not well-formed UTF-8.', { code: 'FORMAT' })
+	}
+	const record = readJSONRecord(text, 'scheduler_config.json')
+	const subject = 'scheduler_config.json'
+	const rawPrediction =
+		Object.hasOwn(record, 'prediction_type') && record['prediction_type'] !== null
+			? readJSONMember(record, 'prediction_type', isString, subject)
+			: 'epsilon'
+	if (
+		rawPrediction !== 'epsilon' &&
+		rawPrediction !== 'v_prediction' &&
+		rawPrediction !== 'v' &&
+		rawPrediction !== 'sample'
+	) {
+		throw new InferError(
+			`The ${subject} member "prediction_type" holds ${quoteFaultText(rawPrediction)}, which is unsupported.`,
+			{ code: 'FORMAT', context: { subject, key: 'prediction_type' } },
+		)
+	}
+	const prediction: DiffuserPrediction =
+		rawPrediction === 'epsilon' ? 'epsilon' : rawPrediction === 'sample' ? 'sample' : 'v'
+	const timesteps =
+		Object.hasOwn(record, 'num_train_timesteps') && record['num_train_timesteps'] !== null
+			? readJSONMember(record, 'num_train_timesteps', isPositiveInteger, subject)
+			: 1000
+	const start =
+		Object.hasOwn(record, 'beta_start') && record['beta_start'] !== null
+			? readJSONMember(
+					record,
+					'beta_start',
+					(value): value is number => isPositiveNumber(value) && value < 1,
+					subject,
+				)
+			: 0.00085
+	const end =
+		Object.hasOwn(record, 'beta_end') && record['beta_end'] !== null
+			? readJSONMember(
+					record,
+					'beta_end',
+					(value): value is number => isPositiveNumber(value) && value < 1 && value >= start,
+					subject,
+				)
+			: 0.012
+	if (end < start) {
+		throw new InferError(`The ${subject} beta_end ${end} is smaller than beta_start ${start}.`, {
+			code: 'FORMAT',
+			context: { start, end },
+		})
+	}
+	const spacing: DiffuserSpacing =
+		Object.hasOwn(record, 'timestep_spacing') && record['timestep_spacing'] !== null
+			? readJSONMember(record, 'timestep_spacing', literalOf(DIFFUSER_SPACINGS), subject)
+			: 'leading'
+	const rescale =
+		Object.hasOwn(record, 'rescale_betas_zero_snr') && record['rescale_betas_zero_snr'] !== null
+			? readJSONMember(record, 'rescale_betas_zero_snr', isBoolean, subject)
+			: false
+	const isLCM = record['_class_name'] === 'LCMScheduler'
+	const steps =
+		Object.hasOwn(record, 'steps') && record['steps'] !== null
+			? readJSONMember(
+					record,
+					'steps',
+					(value): value is number => isPositiveInteger(value) && value <= timesteps,
+					subject,
+				)
+			: isLCM || spacing === 'trailing'
+				? 4
+				: 20
+	const guidance =
+		Object.hasOwn(record, 'guidance') && record['guidance'] !== null
+			? readJSONMember(
+					record,
+					'guidance',
+					(value): value is number => isFiniteNumber(value) && value >= 0,
+					subject,
+				)
+			: isLCM
+				? 8
+				: spacing === 'trailing'
+					? 1
+					: 7.5
+	return { prediction, timesteps, start, end, spacing, rescale, steps, guidance }
+}
+
+/**
+ * Reads a Hugging Face `DiffuserTokenizerSource` (`vocab.json`, `merges.txt`, and optional
+ * `tokenizer_config.json`) or a GGUF `ByteSourceInterface` into a plain `CLIPTokenizerOptions`.
+ *
+ * @remarks
+ * Keeps the helper layer class-free so factories construct `CLIPTokenizer` from the returned
+ * options. For GGUF sources, reads `tokenizer.ggml.{tokens,merges,bos_token_id,eos_token_id,
+ * padding_token_id}` from the header and derives `length` from `clip.context_length` or a stored
+ * position embedding tensor before falling back to `CLIP_CONTEXT_LENGTH`. Thrown with the `ABORT`
+ * code when `signal` aborts, `ARGUMENT` for invalid source objects, and `FORMAT` for malformed
+ * vocabulary, merges, or boundary ids.
+ *
+ * @param source - The GGUF byte source or split Hugging Face tokenizer sources
+ * @param signal - Cancels byte reads with the `ABORT` code
+ * @returns The resolved `CLIPTokenizerOptions`
+ *
+ * @example
+ * ```ts
+ * const options = await readCLIPTokenizerSource({ vocabulary, merges })
+ * options.tokens.length // 49408
+ * ```
+ */
+export async function readCLIPTokenizerSource(
+	source: ByteSourceInterface | DiffuserTokenizerSource,
+	signal?: AbortSignal,
+): Promise<CLIPTokenizerOptions> {
+	checkSignal(signal, 'The CLIP tokenizer load')
+	if (isDiffuserTokenizerSource(source)) {
+		const [vocabBytes, mergesBytes, configBytes] = await Promise.all([
+			source.vocabulary.read(0, source.vocabulary.size, signal),
+			source.merges.read(0, source.merges.size, signal),
+			source.config === undefined
+				? Promise.resolve(undefined)
+				: source.config.read(0, source.config.size, signal),
+		])
+		checkSignal(signal, 'The CLIP tokenizer load')
+		const vocabText = decodeUTF8(vocabBytes)
+		const mergesText = decodeUTF8(mergesBytes)
+		if (vocabText === undefined || mergesText === undefined) {
+			throw new InferError(
+				'The CLIP tokenizer vocabulary or merges file is not well-formed UTF-8.',
+				{ code: 'FORMAT' },
+			)
+		}
+		const vocabRecord = readJSONRecord(vocabText, 'CLIP vocab.json')
+		const entries = Object.entries(vocabRecord)
+		if (entries.length === 0) {
+			throw new InferError('The CLIP vocab.json holds no tokens.', { code: 'FORMAT' })
+		}
+		for (const [token, id] of entries) {
+			if (!isNonNegativeInteger(id) || id >= entries.length) {
+				throw new InferError(
+					`The CLIP vocab.json maps ${quoteFaultText(token)} to id ${String(id)}, outside 0..${entries.length - 1}.`,
+					{ code: 'FORMAT', context: { token, id } },
+				)
+			}
+		}
+		const byId = new Map<number, string>(
+			entries.map(([token, id]) => [isNonNegativeInteger(id) ? id : -1, token] as const),
+		)
+		if (byId.size !== entries.length) {
+			throw new InferError('The CLIP vocab.json assigns one id to more than one token.', {
+				code: 'FORMAT',
+			})
+		}
+		const tokens = Array.from({ length: entries.length }, (_unused, id) => {
+			const token = byId.get(id)
+			if (token === undefined) {
+				throw new InferError(`The CLIP vocab.json omits token id ${id}.`, {
+					code: 'FORMAT',
+					context: { id },
+				})
+			}
+			return token
+		})
+		const vocabMap = new Map(tokens.map((token, id) => [token, id]))
+		const merges = mergesText
+			.split('\n')
+			.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+			.filter((line, index) => !(index === 0 && line.startsWith('#version:')) && line.length > 0)
+		for (const merge of merges) {
+			const parts = merge.split(' ')
+			if (parts.length !== 2 || parts[0] === '' || parts[1] === '') {
+				throw new InferError(
+					`The CLIP merges.txt entry ${quoteFaultText(merge)} is not two space-separated symbols.`,
+					{ code: 'FORMAT', context: { merge } },
+				)
+			}
+		}
+		const configText = configBytes === undefined ? undefined : decodeUTF8(configBytes)
+		if (configBytes !== undefined && configText === undefined) {
+			throw new InferError('The CLIP tokenizer_config.json is not well-formed UTF-8.', {
+				code: 'FORMAT',
+			})
+		}
+		const configRecord =
+			configText === undefined
+				? undefined
+				: readJSONRecord(configText, 'CLIP tokenizer_config.json')
+		const rawBos = configRecord?.['bos_token']
+		const bosName = isString(rawBos)
+			? rawBos
+			: isRecord(rawBos) && isString(rawBos['content'])
+				? rawBos['content']
+				: '<|startoftext|>'
+		const rawEos = configRecord?.['eos_token']
+		const eosName = isString(rawEos)
+			? rawEos
+			: isRecord(rawEos) && isString(rawEos['content'])
+				? rawEos['content']
+				: '<|endoftext|>'
+		const rawPad = configRecord?.['pad_token']
+		const padName = isString(rawPad)
+			? rawPad
+			: isRecord(rawPad) && isString(rawPad['content'])
+				? rawPad['content']
+				: eosName
+		const begin = vocabMap.get(bosName)
+		const end = vocabMap.get(eosName)
+		const pad = vocabMap.get(padName)
+		if (begin === undefined || end === undefined || pad === undefined) {
+			throw new InferError(
+				'The CLIP vocab.json omits a required boundary token (bos, eos, or pad).',
+				{ code: 'FORMAT', context: { bosName, eosName, padName } },
+			)
+		}
+		if (begin === end) {
+			throw new InferError(`The CLIP tokenizer begin id ${begin} matches its end id ${end}.`, {
+				code: 'FORMAT',
+				context: { begin, end },
+			})
+		}
+		const rawLength = configRecord?.['model_max_length']
+		const length =
+			isPositiveInteger(rawLength) && rawLength >= 2 && rawLength <= 65_536
+				? rawLength
+				: CLIP_CONTEXT_LENGTH
+		return { tokens, merges, begin, end, pad, length }
+	}
+	if (!isByteSource(source)) {
+		throw new InferError(
+			'A CLIP tokenizer source must be a byte source or vocabulary and merges record.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const header = await readGGUF(source, signal)
+	checkSignal(signal, 'The CLIP tokenizer load')
+	const tokens = readMetadataStrings(header.metadata, 'tokenizer.ggml.tokens')
+	if (tokens === undefined || tokens.length === 0) {
+		throw new InferError('The GGUF file holds no tokenizer.ggml.tokens vocabulary.', {
+			code: 'FORMAT',
+		})
+	}
+	if (new Set(tokens).size !== tokens.length) {
+		throw new InferError('The GGUF tokenizer.ggml.tokens vocabulary holds duplicate tokens.', {
+			code: 'FORMAT',
+			context: { size: tokens.length },
+		})
+	}
+	const merges = readMetadataStrings(header.metadata, 'tokenizer.ggml.merges') ?? []
+	const hasOpenCLIP = header.tensors.some(
+		(tensor) =>
+			tensor.name.startsWith('cond_stage_model.model.') ||
+			tensor.name.includes('.transformer.resblocks.') ||
+			tensor.name.includes('.attn.in_proj_weight'),
+	)
+	const tokTensor = header.tensors.find(
+		(tensor) =>
+			tensor.name.endsWith('token_embedding.weight') || tensor.name.endsWith('token_embd.weight'),
+	)
+	const clipDimension = tokTensor?.dimensions[0] ?? 0
+	const begin =
+		readMetadataInteger(header.metadata, 'tokenizer.ggml.bos_token_id') ??
+		tokens.indexOf('<|startoftext|>')
+	const end =
+		readMetadataInteger(header.metadata, 'tokenizer.ggml.eos_token_id') ??
+		tokens.indexOf('<|endoftext|>')
+	const pad =
+		readMetadataInteger(header.metadata, 'tokenizer.ggml.padding_token_id') ??
+		(hasOpenCLIP || clipDimension === 1024 ? 0 : end)
+	if (
+		begin < 0 ||
+		begin >= tokens.length ||
+		end < 0 ||
+		end >= tokens.length ||
+		pad < 0 ||
+		pad >= tokens.length
+	) {
+		throw new InferError(
+			`The GGUF tokenizer boundary ids (begin ${begin}, end ${end}, pad ${pad}) lie outside 0..${tokens.length - 1}.`,
+			{ code: 'FORMAT', context: { begin, end, pad, vocabulary: tokens.length } },
+		)
+	}
+	if (begin === end) {
+		throw new InferError(`The GGUF tokenizer begin id ${begin} matches its end id ${end}.`, {
+			code: 'FORMAT',
+			context: { begin, end },
+		})
+	}
+	const posTensor = header.tensors.find(
+		(tensor) =>
+			tensor.name.endsWith('position_embedding.weight') ||
+			tensor.name.endsWith('positional_embedding'),
+	)
+	const inferredLength = posTensor?.dimensions[1]
+	const metadataLength = readMetadataInteger(header.metadata, 'clip.context_length')
+	const length =
+		metadataLength !== undefined && metadataLength >= 2
+			? metadataLength
+			: inferredLength !== undefined && inferredLength >= 2
+				? inferredLength
+				: CLIP_CONTEXT_LENGTH
+	return { tokens, merges, begin, end, pad, length }
+}
+
+/**
+ * Permutes 4D convolution weights from row-major OIHW (`[outChannels, inChannels, kernelHeight,
+ * kernelWidth]`) into NHWC-aligned OHWI (`[outChannels, kernelHeight, kernelWidth, inChannels]`).
+ *
+ * @remarks
+ * Performs an exact byte-preserving 16-bit or 32-bit element permutation for spatial kernels
+ * (`kernelHeight > 1` or `kernelWidth > 1`), which must use an unquantized element format (`F16`,
+ * `BF16`, or `F32`). For `1x1` convolutions (`kernelHeight === 1` and `kernelWidth === 1`), OIHW
+ * and OHWI share identical byte layouts across all seven `GGUFFormat`s and the bytes are copied
+ * verbatim. Thrown with the `ARGUMENT` code on invalid dimensions or mismatched byte lengths and
+ * `FORMAT` when a multi-tap kernel carries a block-quantized format.
+ *
+ * @param bytes - The OIHW weight bytes
+ * @param shape - The `[outChannels, inChannels, kernelHeight, kernelWidth]` extents
+ * @param format - The stored `GGUFFormat`
+ * @returns A fresh OHWI weight byte buffer
+ *
+ * @example
+ * ```ts
+ * const permuted = permuteConvWeights(oihwBytes, [16, 4, 3, 3], 'F16')
+ * permuted.length === oihwBytes.length // true
+ * ```
+ */
+export function permuteConvWeights(
+	bytes: Uint8Array,
+	shape: readonly [
+		outChannels: number,
+		inChannels: number,
+		kernelHeight: number,
+		kernelWidth: number,
+	],
+	format: GGUFFormat,
+): Uint8Array<ArrayBuffer> {
+	const [outChannels, inChannels, kernelHeight, kernelWidth] = shape
+	if (
+		!isPositiveInteger(outChannels) ||
+		!isPositiveInteger(inChannels) ||
+		!isPositiveInteger(kernelHeight) ||
+		!isPositiveInteger(kernelWidth)
+	) {
+		throw new InferError(
+			`Convolution weight shape [${shape.join(', ')}] must contain positive integers.`,
+			{ code: 'ARGUMENT', context: { shape: [...shape] } },
+		)
+	}
+	const block = GGUF_BLOCKS[format]
+	if (kernelHeight === 1 && kernelWidth === 1) {
+		if (inChannels % block.elements !== 0) {
+			throw new InferError(
+				`A 1x1 ${format} convolution requires inChannels divisible by ${block.elements}; received ${inChannels}.`,
+				{ code: 'FORMAT', context: { format, inChannels } },
+			)
+		}
+		const expected = outChannels * (inChannels / block.elements) * block.bytes
+		if (bytes.length !== expected) {
+			throw new InferError(
+				`A 1x1 ${format} convolution of shape [${shape.join(', ')}] needs ${expected} bytes; received ${bytes.length}.`,
+				{ code: 'ARGUMENT', context: { expected, actual: bytes.length } },
+			)
+		}
+		return Uint8Array.from(bytes)
+	}
+	if (block.elements !== 1) {
+		throw new InferError(
+			`A ${kernelHeight}x${kernelWidth} convolution cannot be permuted in block-quantized format ${format}.`,
+			{ code: 'FORMAT', context: { format, kernelHeight, kernelWidth } },
+		)
+	}
+	const width = block.bytes
+	const expected = outChannels * inChannels * kernelHeight * kernelWidth * width
+	if (bytes.length !== expected) {
+		throw new InferError(
+			`A ${format} convolution of shape [${shape.join(', ')}] needs ${expected} bytes; received ${bytes.length}.`,
+			{ code: 'ARGUMENT', context: { expected, actual: bytes.length } },
+		)
+	}
+	const output = new Uint8Array(expected)
+	for (let oc = 0; oc < outChannels; oc += 1) {
+		for (let kh = 0; kh < kernelHeight; kh += 1) {
+			for (let kw = 0; kw < kernelWidth; kw += 1) {
+				for (let ic = 0; ic < inChannels; ic += 1) {
+					const src = (((oc * inChannels + ic) * kernelHeight + kh) * kernelWidth + kw) * width
+					const dst = (((oc * kernelHeight + kh) * kernelWidth + kw) * inChannels + ic) * width
+					for (let byte = 0; byte < width; byte += 1) {
+						output[dst + byte] = bytes[src + byte] ?? 0
+					}
+				}
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Normalizes a CLIP text encoder tensor name from Hugging Face Diffusers, CompVis LDM
+ * (`cond_stage_model.transformer.text_model.*`), or OpenCLIP (`cond_stage_model.model.*`) into its
+ * canonical `DiffuserWeights.clip` key.
+ *
+ * @remarks
+ * Drops non-parameter or non-CLIP tensors such as `position_ids`, `logit_scale`, and vision or
+ * UNet/VAE keys by returning `undefined`. Maps fused OpenCLIP `attn.in_proj_weight` and
+ * `attn.in_proj_bias` to `encoder.layers.{i}.self_attn.in_proj.{weight,bias}` so callers can split
+ * them into `q_proj`, `k_proj`, and `v_proj`.
+ *
+ * @param name - The raw checkpoint tensor name
+ * @returns The canonical CLIP tensor key, or undefined when ignored or unrelated
+ *
+ * @example
+ * ```ts
+ * normalizeCLIPTensorName('cond_stage_model.model.ln_final.weight') // 'final_layer_norm.weight'
+ * ```
+ */
+export function normalizeCLIPTensorName(name: string): string | undefined {
+	if (
+		name.startsWith('model.diffusion_model.') ||
+		name.startsWith('diffusion_model.') ||
+		name.startsWith('first_stage_model.') ||
+		name.startsWith('taesd_decoder.') ||
+		name.startsWith('taesd_encoder.') ||
+		name.startsWith('decoder.') ||
+		name.startsWith('encoder.conv_') ||
+		name.startsWith('encoder.down_') ||
+		name.startsWith('encoder.mid_') ||
+		name.startsWith('post_quant_conv.') ||
+		name.startsWith('quant_conv.')
+	) {
+		return undefined
+	}
+	if (
+		name.startsWith('cond_stage_model.model.') ||
+		name.startsWith('transformer.resblocks.') ||
+		name === 'positional_embedding' ||
+		name.startsWith('token_embedding.') ||
+		name.startsWith('ln_final.')
+	) {
+		const open = name.startsWith('cond_stage_model.model.')
+			? name.slice('cond_stage_model.model.'.length)
+			: name
+		if (open === 'token_embedding.weight') return 'embeddings.token_embedding.weight'
+		if (open === 'positional_embedding') return 'embeddings.position_embedding.weight'
+		if (open === 'ln_final.weight' || open === 'ln_final.bias') {
+			return `final_layer_norm.${open.slice('ln_final.'.length)}`
+		}
+		const blockMatch = /^transformer\.resblocks\.(\d+)\.(.+)$/u.exec(open)
+		if (blockMatch === null) return undefined
+		const layer = blockMatch[1] ?? ''
+		const tail = blockMatch[2] ?? ''
+		const lnMatch = /^ln_(1|2)\.(weight|bias)$/u.exec(tail)
+		if (lnMatch !== null) return `encoder.layers.${layer}.layer_norm${lnMatch[1]}.${lnMatch[2]}`
+		const inProjMatch = /^attn\.in_proj_(weight|bias)$/u.exec(tail)
+		if (inProjMatch !== null) {
+			return `encoder.layers.${layer}.self_attn.in_proj.${inProjMatch[1]}`
+		}
+		const attnMatch = /^attn\.(q_proj|k_proj|v_proj|out_proj)\.(weight|bias)$/u.exec(tail)
+		if (attnMatch !== null) {
+			return `encoder.layers.${layer}.self_attn.${attnMatch[1]}.${attnMatch[2]}`
+		}
+		const fcMatch = /^mlp\.(c_fc|c_proj)\.(weight|bias)$/u.exec(tail)
+		if (fcMatch !== null) {
+			const mapped = fcMatch[1] === 'c_fc' ? 'fc1' : 'fc2'
+			return `encoder.layers.${layer}.mlp.${mapped}.${fcMatch[2]}`
+		}
+		return undefined
+	}
+	const stripped = name.startsWith('cond_stage_model.transformer.text_model.')
+		? name.slice('cond_stage_model.transformer.text_model.'.length)
+		: name.startsWith('cond_stage_model.transformer.')
+			? name.slice('cond_stage_model.transformer.'.length)
+			: name.startsWith('text_model.')
+				? name.slice('text_model.'.length)
+				: name
+	if (stripped === 'embeddings.position_ids' || stripped.endsWith('.position_ids')) {
+		return undefined
+	}
+	if (
+		stripped === 'embeddings.token_embedding.weight' ||
+		stripped === 'embeddings.position_embedding.weight' ||
+		stripped === 'final_layer_norm.weight' ||
+		stripped === 'final_layer_norm.bias'
+	) {
+		return stripped
+	}
+	if (
+		/^encoder\.layers\.\d+\.(layer_norm[12]|self_attn\.(q_proj|k_proj|v_proj|out_proj)|mlp\.(fc1|fc2))\.(weight|bias)$/u.test(
+			stripped,
+		)
+	) {
+		return stripped
+	}
+	return undefined
+}
+
+/**
+ * Normalizes a conditional UNet tensor name from Hugging Face Diffusers or LDM/GGUF
+ * (`model.diffusion_model.*` / `diffusion_model.*`) into its canonical `DiffuserWeights.unet` key.
+ *
+ * @remarks
+ * Walks `architecture.stages` to map LDM `input_blocks.*` and `output_blocks.*` indices to
+ * `down_blocks.{s}.{resnets,attentions,downsamplers}` and
+ * `up_blocks.{u}.{resnets,attentions,upsamplers}`, maps `time_embed.{0,2,cond_proj}` to
+ * `time_embedding.{linear_1,linear_2,cond_proj}`, and translates ResNet inner names (`in_layers`,
+ * `emb_layers`, `out_layers`, `skip_connection`). Returns `undefined` for non-UNet or unrecognized
+ * names.
+ *
+ * @param name - The raw checkpoint tensor name
+ * @param architecture - The UNet stage topology
+ * @returns The canonical UNet tensor key, or undefined when ignored or unrelated
+ *
+ * @example
+ * ```ts
+ * normalizeUNetTensorName('model.diffusion_model.time_embed.0.weight', unet) // 'time_embedding.linear_1.weight'
+ * ```
+ */
+export function normalizeUNetTensorName(
+	name: string,
+	architecture: UNetArchitecture,
+): string | undefined {
+	if (
+		name.startsWith('cond_stage_model.') ||
+		name.startsWith('first_stage_model.') ||
+		name.startsWith('text_model.') ||
+		name.startsWith('taesd_decoder.') ||
+		name.startsWith('taesd_encoder.') ||
+		name.startsWith('decoder.') ||
+		name.startsWith('encoder.') ||
+		name.startsWith('post_quant_conv.') ||
+		name.startsWith('quant_conv.')
+	) {
+		return undefined
+	}
+	const stripped = name.startsWith('model.diffusion_model.')
+		? name.slice('model.diffusion_model.'.length)
+		: name.startsWith('diffusion_model.')
+			? name.slice('diffusion_model.'.length)
+			: name
+	if (
+		stripped === 'conv_in.weight' ||
+		stripped === 'conv_in.bias' ||
+		stripped === 'conv_norm_out.weight' ||
+		stripped === 'conv_norm_out.bias' ||
+		stripped === 'conv_out.weight' ||
+		stripped === 'conv_out.bias' ||
+		stripped === 'time_embedding.linear_1.weight' ||
+		stripped === 'time_embedding.linear_1.bias' ||
+		stripped === 'time_embedding.linear_2.weight' ||
+		stripped === 'time_embedding.linear_2.bias' ||
+		stripped === 'time_embedding.cond_proj.weight' ||
+		stripped.startsWith('down_blocks.') ||
+		stripped.startsWith('mid_block.') ||
+		stripped.startsWith('up_blocks.')
+	) {
+		if (stripped.startsWith('mid_block.') && architecture.middle === undefined) return undefined
+		return stripped
+	}
+	if (stripped === 'time_embed.0.weight' || stripped === 'time_embed.0.bias') {
+		return `time_embedding.linear_1.${stripped.slice('time_embed.0.'.length)}`
+	}
+	if (stripped === 'time_embed.2.weight' || stripped === 'time_embed.2.bias') {
+		return `time_embedding.linear_2.${stripped.slice('time_embed.2.'.length)}`
+	}
+	if (stripped === 'time_embed.cond_proj.weight' || stripped === 'time_embed.cond_proj.bias') {
+		return `time_embedding.cond_proj.${stripped.slice('time_embed.cond_proj.'.length)}`
+	}
+	if (stripped === 'input_blocks.0.0.weight' || stripped === 'input_blocks.0.0.bias') {
+		return `conv_in.${stripped.slice('input_blocks.0.0.'.length)}`
+	}
+	if (stripped === 'out.0.weight' || stripped === 'out.0.bias') {
+		return `conv_norm_out.${stripped.slice('out.0.'.length)}`
+	}
+	if (stripped === 'out.2.weight' || stripped === 'out.2.bias') {
+		return `conv_out.${stripped.slice('out.2.'.length)}`
+	}
+	const midMatch = /^middle_block\.(\d+)\.(.+)$/u.exec(stripped)
+	if (midMatch !== null) {
+		if (architecture.middle === undefined) return undefined
+		const slot = Number(midMatch[1])
+		const tail = midMatch[2] ?? ''
+		if (slot === 0 || slot === 2) {
+			const resIdx = slot === 0 ? 0 : 1
+			const mapped = normalizeLDMResNetTail(tail)
+			return mapped === undefined ? undefined : `mid_block.resnets.${resIdx}.${mapped}`
+		}
+		if (slot === 1) return `mid_block.attentions.0.${tail}`
+		return undefined
+	}
+	const inputMatch = /^input_blocks\.(\d+)\.(\d+)\.(.+)$/u.exec(stripped)
+	if (inputMatch !== null) {
+		const targetBlock = Number(inputMatch[1])
+		const sub = Number(inputMatch[2])
+		const tail = inputMatch[3] ?? ''
+		const downMap = architecture.stages.reduce<{
+			readonly nextBlock: number
+			readonly found: string | undefined
+		}>(
+			(state, stage, s) => {
+				if (state.found !== undefined) return state
+				const afterLayers = Array.from({ length: stage.layers }).reduce<typeof state>(
+					(inner, _unused, l) => {
+						if (inner.found !== undefined) return inner
+						if (inner.nextBlock === targetBlock) {
+							if (sub === 0) {
+								const mapped = normalizeLDMResNetTail(tail)
+								return {
+									nextBlock: inner.nextBlock + 1,
+									found:
+										mapped === undefined ? undefined : `down_blocks.${s}.resnets.${l}.${mapped}`,
+								}
+							}
+							if (sub === 1 && stage.transformers > 0) {
+								return {
+									nextBlock: inner.nextBlock + 1,
+									found: `down_blocks.${s}.attentions.${l}.${tail}`,
+								}
+							}
+						}
+						return { nextBlock: inner.nextBlock + 1, found: undefined }
+					},
+					state,
+				)
+				if (afterLayers.found !== undefined || !stage.downsample) return afterLayers
+				if (
+					afterLayers.nextBlock === targetBlock &&
+					sub === 0 &&
+					(tail === 'op.weight' || tail === 'op.bias')
+				) {
+					return {
+						nextBlock: afterLayers.nextBlock + 1,
+						found: `down_blocks.${s}.downsamplers.0.conv.${tail.slice('op.'.length)}`,
+					}
+				}
+				return { nextBlock: afterLayers.nextBlock + 1, found: undefined }
+			},
+			{ nextBlock: 1, found: undefined },
+		)
+		return downMap.found
+	}
+	const outputMatch = /^output_blocks\.(\d+)\.(\d+)\.(.+)$/u.exec(stripped)
+	if (outputMatch !== null) {
+		const targetBlock = Number(outputMatch[1])
+		const sub = Number(outputMatch[2])
+		const tail = outputMatch[3] ?? ''
+		const stageCount = architecture.stages.length
+		const upMap = architecture.stages.reduce<{
+			readonly nextBlock: number
+			readonly found: string | undefined
+		}>(
+			(state, _unused, u) => {
+				if (state.found !== undefined) return state
+				const stage = architecture.stages[stageCount - 1 - u]
+				if (stage === undefined) return state
+				return Array.from({ length: stage.layers + 1 }).reduce<typeof state>(
+					(inner, _ignored, l) => {
+						if (inner.found !== undefined) return inner
+						if (inner.nextBlock === targetBlock) {
+							if (sub === 0) {
+								const mapped = normalizeLDMResNetTail(tail)
+								return {
+									nextBlock: inner.nextBlock + 1,
+									found: mapped === undefined ? undefined : `up_blocks.${u}.resnets.${l}.${mapped}`,
+								}
+							}
+							if (sub === 1 && stage.transformers > 0) {
+								return {
+									nextBlock: inner.nextBlock + 1,
+									found: `up_blocks.${u}.attentions.${l}.${tail}`,
+								}
+							}
+							const upSub = stage.transformers > 0 ? 2 : 1
+							if (
+								l === stage.layers &&
+								u < stageCount - 1 &&
+								sub === upSub &&
+								(tail === 'conv.weight' || tail === 'conv.bias')
+							) {
+								return {
+									nextBlock: inner.nextBlock + 1,
+									found: `up_blocks.${u}.upsamplers.0.conv.${tail.slice('conv.'.length)}`,
+								}
+							}
+						}
+						return { nextBlock: inner.nextBlock + 1, found: undefined }
+					},
+					state,
+				)
+			},
+			{ nextBlock: 0, found: undefined },
+		)
+		return upMap.found
+	}
+	return undefined
+}
+
+/**
+ * Normalizes an LDM UNet ResBlock inner tensor suffix into its canonical Diffusers ResNet suffix.
+ *
+ * @param tail - The suffix after the block index (such as `in_layers.0.weight`)
+ * @returns The canonical ResNet suffix, or undefined when unrecognized
+ *
+ * @example
+ * ```ts
+ * normalizeLDMResNetTail('skip_connection.weight') // 'conv_shortcut.weight'
+ * ```
+ */
+export function normalizeLDMResNetTail(tail: string): string | undefined {
+	if (tail === 'in_layers.0.weight' || tail === 'in_layers.0.bias') {
+		return `norm1.${tail.slice('in_layers.0.'.length)}`
+	}
+	if (tail === 'in_layers.2.weight' || tail === 'in_layers.2.bias') {
+		return `conv1.${tail.slice('in_layers.2.'.length)}`
+	}
+	if (tail === 'emb_layers.1.weight' || tail === 'emb_layers.1.bias') {
+		return `time_emb_proj.${tail.slice('emb_layers.1.'.length)}`
+	}
+	if (tail === 'out_layers.0.weight' || tail === 'out_layers.0.bias') {
+		return `norm2.${tail.slice('out_layers.0.'.length)}`
+	}
+	if (tail === 'out_layers.3.weight' || tail === 'out_layers.3.bias') {
+		return `conv2.${tail.slice('out_layers.3.'.length)}`
+	}
+	if (tail === 'skip_connection.weight' || tail === 'skip_connection.bias') {
+		return `conv_shortcut.${tail.slice('skip_connection.'.length)}`
+	}
+	return undefined
+}
+
+/**
+ * Normalizes a VAE decoder tensor name from Hugging Face Diffusers (`AutoencoderKL` or 0-based
+ * `AutoencoderTiny`), CompVis LDM (`first_stage_model.decoder.*` with reversed `up.{S - 1 - u}`),
+ * or `stable-diffusion.cpp` (`taesd_decoder.layers.*` 1-based) into its canonical
+ * `DiffuserWeights.vae` key.
+ *
+ * @remarks
+ * Drops unused encoder and `quant_conv` tensors by returning `undefined`. Unifies all three
+ * `AutoencoderKL` middle self-attention naming variants (`q/k/v/proj_out`, `query/key/value/proj_out`,
+ * and `to_q/to_k/to_v/to_out.0` with `norm` or `group_norm`) to
+ * `decoder.mid_block.attentions.0.{group_norm,to_q,to_k,to_v,to_out}.{weight,bias}`.
+ *
+ * @param name - The raw checkpoint tensor name
+ * @param architecture - The VAE decoder architecture
+ * @returns The canonical VAE tensor key, or undefined when ignored or unrelated
+ *
+ * @example
+ * ```ts
+ * normalizeVAETensorName('first_stage_model.decoder.norm_out.weight', vae) // 'decoder.conv_norm_out.weight'
+ * ```
+ */
+export function normalizeVAETensorName(
+	name: string,
+	architecture: VAEArchitecture,
+): string | undefined {
+	if (
+		name.startsWith('cond_stage_model.') ||
+		name.startsWith('model.diffusion_model.') ||
+		name.startsWith('diffusion_model.') ||
+		name.startsWith('text_model.') ||
+		name.startsWith('encoder.') ||
+		name.startsWith('first_stage_model.encoder.') ||
+		name.startsWith('quant_conv.') ||
+		name.startsWith('first_stage_model.quant_conv.') ||
+		name.startsWith('taesd_encoder.')
+	) {
+		return undefined
+	}
+	const stripped = name.startsWith('first_stage_model.')
+		? name.slice('first_stage_model.'.length)
+		: name
+	if (architecture.tiny === true) {
+		if (
+			stripped === 'decoder.conv_in.weight' ||
+			stripped === 'decoder.conv_in.bias' ||
+			stripped === 'decoder.conv_out.weight' ||
+			stripped === 'decoder.conv_out.bias' ||
+			stripped.startsWith('decoder.up_blocks.')
+		) {
+			return stripped
+		}
+		const tinyMatch = /^(taesd_)?decoder\.layers\.(\d+)\.(.+)$/u.exec(stripped)
+		if (tinyMatch === null) return undefined
+		const base = tinyMatch[1] === 'taesd_' ? 1 : 0
+		const targetIdx = Number(tinyMatch[2])
+		const tail = tinyMatch[3] ?? ''
+		if (targetIdx === base && (tail === 'weight' || tail === 'bias')) {
+			return `decoder.conv_in.${tail}`
+		}
+		const stageCount = architecture.stages.length
+		const walked = architecture.stages.reduce<{
+			readonly cursor: number
+			readonly found: string | undefined
+		}>(
+			(state, _unused, u) => {
+				if (state.found !== undefined) return state
+				const blockCount = architecture.layers[u] ?? 0
+				const afterBlocks = Array.from({ length: blockCount }).reduce<typeof state>(
+					(inner, _ignored, l) => {
+						if (inner.found !== undefined) return inner
+						if (inner.cursor === targetIdx) {
+							const prefix = `decoder.up_blocks.${u}.resnets.${l}`
+							if (tail === 'conv.0.weight' || tail === 'conv.0.bias') {
+								return { cursor: inner.cursor + 1, found: `${prefix}.conv1.${tail.slice(7)}` }
+							}
+							if (tail === 'conv.2.weight' || tail === 'conv.2.bias') {
+								return { cursor: inner.cursor + 1, found: `${prefix}.conv2.${tail.slice(7)}` }
+							}
+							if (tail === 'conv.4.weight' || tail === 'conv.4.bias') {
+								return { cursor: inner.cursor + 1, found: `${prefix}.conv3.${tail.slice(7)}` }
+							}
+							if (tail === 'skip.weight' || tail === 'skip.bias') {
+								return {
+									cursor: inner.cursor + 1,
+									found: `${prefix}.conv_shortcut.${tail.slice(5)}`,
+								}
+							}
+						}
+						return { cursor: inner.cursor + 1, found: undefined }
+					},
+					state,
+				)
+				if (afterBlocks.found !== undefined || u >= stageCount - 1) return afterBlocks
+				const upConvIdx = afterBlocks.cursor + 1
+				if (upConvIdx === targetIdx && (tail === 'weight' || tail === 'bias')) {
+					return {
+						cursor: upConvIdx + 1,
+						found: `decoder.up_blocks.${u}.upsamplers.0.conv.${tail}`,
+					}
+				}
+				return { cursor: upConvIdx + 1, found: undefined }
+			},
+			{ cursor: base + 2, found: undefined },
+		)
+		if (walked.found !== undefined) return walked.found
+		if (walked.cursor === targetIdx && (tail === 'weight' || tail === 'bias')) {
+			return `decoder.conv_out.${tail}`
+		}
+		return undefined
+	}
+	if (stripped === 'post_quant_conv.weight' || stripped === 'post_quant_conv.bias') return stripped
+	if (
+		stripped === 'decoder.conv_in.weight' ||
+		stripped === 'decoder.conv_in.bias' ||
+		stripped === 'decoder.conv_out.weight' ||
+		stripped === 'decoder.conv_out.bias' ||
+		stripped === 'decoder.conv_norm_out.weight' ||
+		stripped === 'decoder.conv_norm_out.bias'
+	) {
+		return stripped
+	}
+	if (stripped === 'decoder.norm_out.weight' || stripped === 'decoder.norm_out.bias') {
+		return `decoder.conv_norm_out.${stripped.slice('decoder.norm_out.'.length)}`
+	}
+	const midAttnMatch = /^decoder\.(?:mid_block\.attentions\.0|mid\.attn_1)\.(.+)$/u.exec(stripped)
+	if (midAttnMatch !== null) {
+		const tail = midAttnMatch[1] ?? ''
+		const mapped =
+			/^(group_norm|norm|to_q|query|q|to_k|key|k|to_v|value|v|to_out\.0|to_out|proj_out)\.(weight|bias)$/u.exec(
+				tail,
+			)
+		if (mapped === null) return undefined
+		const part = mapped[1] ?? ''
+		const kind = mapped[2] ?? ''
+		const canonical =
+			part === 'group_norm' || part === 'norm'
+				? 'group_norm'
+				: part === 'to_q' || part === 'query' || part === 'q'
+					? 'to_q'
+					: part === 'to_k' || part === 'key' || part === 'k'
+						? 'to_k'
+						: part === 'to_v' || part === 'value' || part === 'v'
+							? 'to_v'
+							: 'to_out'
+		return `decoder.mid_block.attentions.0.${canonical}.${kind}`
+	}
+	const midResMatch = /^decoder\.(?:mid_block\.resnets\.(0|1)|mid\.block_(1|2))\.(.+)$/u.exec(
+		stripped,
+	)
+	if (midResMatch !== null) {
+		const idx = midResMatch[1] !== undefined ? Number(midResMatch[1]) : Number(midResMatch[2]) - 1
+		const tail = (midResMatch[3] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
+		return `decoder.mid_block.resnets.${idx}.${tail}`
+	}
+	const hfUpRes = /^decoder\.up_blocks\.(\d+)\.resnets\.(\d+)\.(.+)$/u.exec(stripped)
+	if (hfUpRes !== null) {
+		const tail = (hfUpRes[3] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
+		return `decoder.up_blocks.${hfUpRes[1]}.resnets.${hfUpRes[2]}.${tail}`
+	}
+	if (/^decoder\.up_blocks\.\d+\.upsamplers\.0\.conv\.(weight|bias)$/u.test(stripped)) {
+		return stripped
+	}
+	const ldmUpBlock = /^decoder\.up\.(\d+)\.block\.(\d+)\.(.+)$/u.exec(stripped)
+	if (ldmUpBlock !== null) {
+		const reversed = architecture.stages.length - 1 - Number(ldmUpBlock[1])
+		if (reversed < 0 || reversed >= architecture.stages.length) return undefined
+		const tail = (ldmUpBlock[3] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
+		return `decoder.up_blocks.${reversed}.resnets.${ldmUpBlock[2]}.${tail}`
+	}
+	const ldmUpSample = /^decoder\.up\.(\d+)\.upsample\.conv\.(weight|bias)$/u.exec(stripped)
+	if (ldmUpSample !== null) {
+		const reversed = architecture.stages.length - 1 - Number(ldmUpSample[1])
+		if (reversed < 0 || reversed >= architecture.stages.length) return undefined
+		return `decoder.up_blocks.${reversed}.upsamplers.0.conv.${ldmUpSample[2]}`
+	}
+	return undefined
+}
+
+/**
+ * Infers a complete `DiffuserArchitecture` from single-file GGUF or safetensors tensor descriptors
+ * and optional GGUF metadata.
+ *
+ * @remarks
+ * Reads tensor shapes in GGUF-reversed `dimensions` order across CLIP (Diffusers or OpenCLIP),
+ * UNet (Diffusers or LDM `input_blocks`/`output_blocks`), and VAE (`AutoencoderKL` or
+ * `AutoencoderTiny`/`TAESD`). Applies the 24-layer OpenCLIP `skip: 2` rule, LCM guidance
+ * detection, SD 2.x linear projection head sizing, and LDM VAE stage reversal. Thrown with the
+ * `FORMAT` code when required CLIP, UNet, or VAE tensors are missing.
+ *
+ * @param tensors - The checkpoint or GGUF tensor descriptors
+ * @param metadata - Optional GGUF header metadata carrying tokenizer boundary ids
+ * @returns The inferred diffusion architecture
+ *
+ * @example
+ * ```ts
+ * const architecture = inferDiffuserArchitecture(header.tensors, header.metadata)
+ * architecture.unet.channels // 4
+ * ```
+ */
+export function inferDiffuserArchitecture(
+	tensors: readonly CheckpointTensor[] | readonly GGUFTensor[],
+	metadata?: ReadonlyMap<string, GGUFValue>,
+): DiffuserArchitecture {
+	const byName = new Map(tensors.map((tensor) => [tensor.name, tensor.dimensions.toReversed()]))
+	const tokEmbShape =
+		byName.get('embeddings.token_embedding.weight') ??
+		byName.get('text_model.embeddings.token_embedding.weight') ??
+		byName.get('cond_stage_model.transformer.text_model.embeddings.token_embedding.weight') ??
+		byName.get('cond_stage_model.model.token_embedding.weight')
+	const posEmbShape =
+		byName.get('embeddings.position_embedding.weight') ??
+		byName.get('text_model.embeddings.position_embedding.weight') ??
+		byName.get('cond_stage_model.transformer.text_model.embeddings.position_embedding.weight') ??
+		byName.get('cond_stage_model.model.positional_embedding')
+	if (
+		tokEmbShape === undefined ||
+		tokEmbShape.length !== 2 ||
+		posEmbShape === undefined ||
+		posEmbShape.length !== 2
+	) {
+		throw new InferError(
+			'Cannot infer CLIP architecture: token or position embedding tensor is missing.',
+			{ code: 'FORMAT' },
+		)
+	}
+	const vocabulary = tokEmbShape[0] ?? 0
+	const clipDimension = tokEmbShape[1] ?? 0
+	const clipLength = posEmbShape[0] ?? CLIP_CONTEXT_LENGTH
+	const hasOpenCLIP = tensors.some(
+		(tensor) =>
+			tensor.name.startsWith('cond_stage_model.model.') ||
+			tensor.name.includes('.transformer.resblocks.') ||
+			tensor.name.includes('.attn.in_proj_weight'),
+	)
+	const clipLayerIndices = tensors.flatMap((tensor) => {
+		const match = /(?:encoder\.layers|transformer\.resblocks)\.(\d+)\./u.exec(tensor.name)
+		return match === null ? [] : [Number(match[1])]
+	})
+	const clipLayers = clipLayerIndices.length === 0 ? 0 : Math.max(...clipLayerIndices) + 1
+	const fc1Tensor = tensors.find(
+		(tensor) => tensor.name.endsWith('.mlp.fc1.weight') || tensor.name.endsWith('.mlp.c_fc.weight'),
+	)
+	const fc1Shape = fc1Tensor?.dimensions.toReversed()
+	const clipFeedforward = fc1Shape?.[0] ?? 0
+	if (clipLayers === 0 || clipFeedforward === 0 || clipDimension === 0 || vocabulary === 0) {
+		throw new InferError(
+			'Cannot infer CLIP architecture: encoder layers or feed-forward weights are missing.',
+			{ code: 'FORMAT' },
+		)
+	}
+	const clipHeads =
+		clipDimension % 64 === 0
+			? clipDimension / 64
+			: clipDimension % 8 === 0
+				? clipDimension / 8
+				: clipDimension % 2 === 0
+					? 2
+					: 1
+	const clipActivation: CLIPActivation =
+		hasOpenCLIP || clipDimension === 1024 ? 'gelu' : 'quickgelu'
+	const clipNorm =
+		byName.has('final_layer_norm.weight') ||
+		byName.has('text_model.final_layer_norm.weight') ||
+		byName.has('cond_stage_model.transformer.text_model.final_layer_norm.weight') ||
+		byName.has('cond_stage_model.model.ln_final.weight')
+	const clipBegin =
+		(metadata === undefined
+			? undefined
+			: readMetadataInteger(metadata, 'tokenizer.ggml.bos_token_id')) ??
+		(49_406 < vocabulary ? 49_406 : Math.max(0, vocabulary - 2))
+	const clipEnd =
+		(metadata === undefined
+			? undefined
+			: readMetadataInteger(metadata, 'tokenizer.ggml.eos_token_id')) ??
+		(49_407 < vocabulary ? 49_407 : Math.max(0, vocabulary - 1))
+	const clipPad =
+		(metadata === undefined
+			? undefined
+			: readMetadataInteger(metadata, 'tokenizer.ggml.padding_token_id')) ??
+		(clipActivation === 'gelu' ? 0 : clipEnd)
+	const clip: CLIPArchitecture = {
+		vocabulary,
+		length: clipLength,
+		dimension: clipDimension,
+		heads: clipHeads,
+		layers: clipLayers,
+		feedforward: clipFeedforward,
+		activation: clipActivation,
+		skip: hasOpenCLIP && clipLayers === 24 ? 2 : 1,
+		norm: clipNorm,
+		epsilon: 1e-5,
+		begin: clipBegin,
+		end: clipEnd,
+		pad: clipPad,
+	}
+	const unetShapes = new Map(
+		tensors
+			.filter(
+				(tensor) =>
+					!tensor.name.startsWith('cond_stage_model.') &&
+					!tensor.name.startsWith('first_stage_model.') &&
+					!tensor.name.startsWith('text_model.') &&
+					!tensor.name.startsWith('taesd_decoder.') &&
+					!tensor.name.startsWith('decoder.') &&
+					!tensor.name.startsWith('encoder.'),
+			)
+			.map((tensor) => {
+				const key = tensor.name.startsWith('model.diffusion_model.')
+					? tensor.name.slice('model.diffusion_model.'.length)
+					: tensor.name.startsWith('diffusion_model.')
+						? tensor.name.slice('diffusion_model.'.length)
+						: tensor.name
+				return [key, tensor.dimensions.toReversed()] as const
+			}),
+	)
+	const convInShape = unetShapes.get('conv_in.weight') ?? unetShapes.get('input_blocks.0.0.weight')
+	const time1Shape =
+		unetShapes.get('time_embedding.linear_1.weight') ?? unetShapes.get('time_embed.0.weight')
+	if (
+		convInShape === undefined ||
+		convInShape.length !== 4 ||
+		time1Shape === undefined ||
+		time1Shape.length !== 2
+	) {
+		throw new InferError(
+			'Cannot infer UNet architecture: conv_in or time_embedding weights are missing.',
+			{ code: 'FORMAT' },
+		)
+	}
+	const unetModel = convInShape[0] ?? 0
+	const unetChannels = convInShape[1] ?? 0
+	const unetTime = time1Shape[0] ?? 0
+	const guidanceShape =
+		unetShapes.get('time_embedding.cond_proj.weight') ??
+		unetShapes.get('time_embed.cond_proj.weight')
+	const unetGuidance = guidanceShape?.[1]
+	const attn2Entry = [...unetShapes.entries()].find(([key]) => key.endsWith('.attn2.to_k.weight'))
+	const unetContext = attn2Entry?.[1][1] ?? clipDimension
+	const projInEntry = [...unetShapes.entries()].find(([key]) => key.endsWith('.proj_in.weight'))
+	const unetLinear = projInEntry === undefined ? false : projInEntry[1].length === 2
+	const isHFUNet = [...unetShapes.keys()].some((key) => key.startsWith('down_blocks.'))
+	const hfStageIds = isHFUNet
+		? [
+				...new Set(
+					[...unetShapes.keys()].flatMap((key) => {
+						const match = /^down_blocks\.(\d+)\./u.exec(key)
+						return match === null ? [] : [Number(match[1])]
+					}),
+				),
+			].toSorted((left, right) => left - right)
+		: []
+	const ldmBlockIds = isHFUNet
+		? []
+		: [
+				...new Set(
+					[...unetShapes.keys()].flatMap((key) => {
+						const match = /^input_blocks\.(\d+)\./u.exec(key)
+						if (match === null) return []
+						const idx = Number(match[1])
+						return idx === 0 ? [] : [idx]
+					}),
+				),
+			].toSorted((left, right) => left - right)
+	const ldmBuilt = ldmBlockIds.reduce<{
+		readonly done: ReadonlyArray<{
+			readonly channels: number
+			readonly layers: number
+			readonly transformers: number
+			readonly downsample: boolean
+			readonly cross: boolean
+		}>
+		readonly current:
+			| {
+					readonly channels: number
+					readonly layers: number
+					readonly transformers: number
+					readonly cross: boolean
+			  }
+			| undefined
+	}>(
+		(acc, idx) => {
+			if (unetShapes.has(`input_blocks.${idx}.0.op.weight`)) {
+				if (acc.current === undefined) return acc
+				return {
+					done: [...acc.done, { ...acc.current, downsample: true }],
+					current: undefined,
+				}
+			}
+			const convShape = unetShapes.get(`input_blocks.${idx}.0.in_layers.2.weight`)
+			if (convShape === undefined) return acc
+			const stageChannels = convShape[0] ?? unetModel
+			const tIds = [
+				...new Set(
+					[...unetShapes.keys()].flatMap((key) => {
+						const match = new RegExp(
+							`^input_blocks\\.${idx}\\.1\\.transformer_blocks\\.(\\d+)\\.norm1\\.weight$`,
+							'u',
+						).exec(key)
+						return match === null ? [] : [Number(match[1])]
+					}),
+				),
+			]
+			const kv1 = unetShapes.get(
+				`input_blocks.${idx}.1.transformer_blocks.0.attn1.to_k.weight`,
+			)?.[1]
+			const cross = tIds.length > 0 && kv1 === unetContext && unetContext !== stageChannels
+			return {
+				done: acc.done,
+				current: {
+					channels: stageChannels,
+					layers: (acc.current?.layers ?? 0) + 1,
+					transformers: Math.max(acc.current?.transformers ?? 0, tIds.length),
+					cross: (acc.current?.cross ?? false) || cross,
+				},
+			}
+		},
+		{ done: [], current: undefined },
+	)
+	const rawStages: ReadonlyArray<{
+		readonly channels: number
+		readonly layers: number
+		readonly transformers: number
+		readonly downsample: boolean
+		readonly cross: boolean
+	}> = isHFUNet
+		? hfStageIds.map((s) => {
+				const layerIds = [
+					...new Set(
+						[...unetShapes.keys()].flatMap((key) => {
+							const match = new RegExp(
+								`^down_blocks\\.${s}\\.resnets\\.(\\d+)\\.conv1\\.weight$`,
+								'u',
+							).exec(key)
+							return match === null ? [] : [Number(match[1])]
+						}),
+					),
+				]
+				const channels = unetShapes.get(`down_blocks.${s}.resnets.0.conv1.weight`)?.[0] ?? unetModel
+				const tIds = [
+					...new Set(
+						[...unetShapes.keys()].flatMap((key) => {
+							const match = new RegExp(
+								`^down_blocks\\.${s}\\.attentions\\.0\\.transformer_blocks\\.(\\d+)\\.norm1\\.weight$`,
+								'u',
+							).exec(key)
+							return match === null ? [] : [Number(match[1])]
+						}),
+					),
+				]
+				const kv1 = unetShapes.get(
+					`down_blocks.${s}.attentions.0.transformer_blocks.0.attn1.to_k.weight`,
+				)?.[1]
+				return {
+					channels,
+					layers: layerIds.length,
+					transformers: tIds.length,
+					downsample: unetShapes.has(`down_blocks.${s}.downsamplers.0.conv.weight`),
+					cross: tIds.length > 0 && kv1 === unetContext && unetContext !== channels,
+				}
+			})
+		: ldmBuilt.current === undefined
+			? ldmBuilt.done
+			: [...ldmBuilt.done, { ...ldmBuilt.current, downsample: false }]
+	if (rawStages.length === 0) {
+		throw new InferError('Cannot infer UNet architecture: down stages are missing.', {
+			code: 'FORMAT',
+		})
+	}
+	const unetMinChannel = Math.min(unetModel, ...rawStages.map((stage) => stage.channels))
+	const unetGroups =
+		unetMinChannel >= 32 &&
+		unetModel % 32 === 0 &&
+		rawStages.every((stage) => stage.channels % 32 === 0)
+			? 32
+			: unetMinChannel >= 4 &&
+				  unetModel % 4 === 0 &&
+				  rawStages.every((stage) => stage.channels % 4 === 0)
+				? 4
+				: 1
+	const stages: readonly UNetStage[] = rawStages.map((stage) => {
+		const heads =
+			stage.transformers === 0
+				? 0
+				: unetLinear && stage.channels % 64 === 0
+					? stage.channels / 64
+					: stage.channels >= 64 && stage.channels % 8 === 0
+						? 8
+						: stage.channels % 2 === 0
+							? 2
+							: 1
+		return {
+			channels: stage.channels,
+			layers: stage.layers,
+			transformers: stage.transformers,
+			heads,
+			head: heads > 0 ? stage.channels / heads : 0,
+			downsample: stage.downsample,
+			...(stage.cross ? { cross: true } : {}),
+		}
+	})
+	const hasMid =
+		unetShapes.has('mid_block.resnets.0.conv1.weight') ||
+		unetShapes.has('middle_block.0.in_layers.2.weight')
+	const midChannels = stages[stages.length - 1]?.channels ?? unetModel
+	const midTransformers = hasMid
+		? [
+				...new Set(
+					[...unetShapes.keys()].flatMap((key) => {
+						const match =
+							/^(?:mid_block\.attentions\.0|middle_block\.1)\.transformer_blocks\.(\d+)\.norm1\.weight$/u.exec(
+								key,
+							)
+						return match === null ? [] : [Number(match[1])]
+					}),
+				),
+			].length
+		: 0
+	const midHeads =
+		midTransformers === 0
+			? 0
+			: unetLinear && midChannels % 64 === 0
+				? midChannels / 64
+				: midChannels >= 64 && midChannels % 8 === 0
+					? 8
+					: midChannels % 2 === 0
+						? 2
+						: 1
+	const unet: UNetArchitecture = {
+		channels: unetChannels,
+		model: unetModel,
+		time: unetTime,
+		context: unetContext,
+		groups: unetGroups,
+		epsilon: 1e-5,
+		linear: unetLinear,
+		stages,
+		...(hasMid
+			? {
+					middle: {
+						transformers: midTransformers,
+						heads: midHeads,
+						head: midHeads > 0 ? midChannels / midHeads : 0,
+					},
+				}
+			: {}),
+		...(unetGuidance === undefined ? {} : { guidance: unetGuidance }),
+	}
+	const rawMetaPrediction =
+		metadata === undefined
+			? undefined
+			: (readMetadataString(metadata, 'diffusion.prediction_type') ??
+				readMetadataString(metadata, 'general.prediction_type') ??
+				readMetadataString(metadata, 'prediction_type'))
+	const metaPrediction: DiffuserPrediction | undefined =
+		rawMetaPrediction === 'epsilon'
+			? 'epsilon'
+			: rawMetaPrediction === 'sample'
+				? 'sample'
+				: rawMetaPrediction === 'v_prediction' || rawMetaPrediction === 'v'
+					? 'v'
+					: undefined
+	const hasVPredSentinel = byName.has('v_pred') || byName.has('model_sampling.v_pred')
+	const schedule: DiffuserScheduleOptions =
+		unet.guidance !== undefined
+			? {
+					prediction: metaPrediction ?? 'epsilon',
+					timesteps: 1000,
+					start: 0.00085,
+					end: 0.012,
+					spacing: 'leading',
+					rescale: false,
+					steps: 4,
+					guidance: 8,
+				}
+			: unet.middle === undefined
+				? {
+						prediction: metaPrediction ?? 'epsilon',
+						timesteps: 1000,
+						start: 0.00085,
+						end: 0.012,
+						spacing: 'trailing',
+						rescale: false,
+						steps: 1,
+						guidance: 1,
+					}
+				: unet.linear
+					? {
+							prediction: metaPrediction ?? 'v',
+							timesteps: 1000,
+							start: 0.00085,
+							end: 0.012,
+							spacing: 'trailing',
+							rescale: false,
+							steps: 4,
+							guidance: 1,
+						}
+					: {
+							prediction: metaPrediction ?? (hasVPredSentinel ? 'v' : 'epsilon'),
+							timesteps: 1000,
+							start: 0.00085,
+							end: 0.012,
+							spacing: 'linspace',
+							rescale: false,
+							steps: 20,
+							guidance: 7.5,
+						}
+	const isTinyVAE = tensors.some(
+		(tensor) =>
+			tensor.name.startsWith('taesd_decoder.layers.') || tensor.name.startsWith('decoder.layers.'),
+	)
+	if (isTinyVAE) {
+		const tinyEntries = tensors.flatMap((tensor) => {
+			const match = /^(?:taesd_)?decoder\.layers\.(\d+)\.(.+)$/u.exec(tensor.name)
+			if (match === null) return []
+			return [[Number(match[1]), match[2] ?? '', tensor.dimensions.toReversed()] as const]
+		})
+		const sortedIndices = [...new Set(tinyEntries.map(([idx]) => idx))].toSorted(
+			(left, right) => left - right,
+		)
+		const layerGroups = new Map(
+			sortedIndices.map(
+				(idx) =>
+					[
+						idx,
+						tinyEntries
+							.filter(([entryIdx]) => entryIdx === idx)
+							.map(([, tail, shape]) => [tail, shape] as const),
+					] as const,
+			),
+		)
+		const firstIdx = sortedIndices[0]
+		const lastIdx = sortedIndices[sortedIndices.length - 1]
+		if (firstIdx === undefined || lastIdx === undefined || firstIdx === lastIdx) {
+			throw new InferError('Cannot infer AutoencoderTiny architecture: layers are incomplete.', {
+				code: 'FORMAT',
+			})
+		}
+		const firstWeight = layerGroups.get(firstIdx)?.find(([tail]) => tail === 'weight')?.[1]
+		const lastWeight = layerGroups.get(lastIdx)?.find(([tail]) => tail === 'weight')?.[1]
+		if (
+			firstWeight === undefined ||
+			firstWeight.length !== 4 ||
+			lastWeight === undefined ||
+			lastWeight.length !== 4
+		) {
+			throw new InferError(
+				'Cannot infer AutoencoderTiny architecture: stem or output conv is missing.',
+				{ code: 'FORMAT' },
+			)
+		}
+		const walked = sortedIndices.slice(1, -1).reduce<{
+			readonly stages: readonly number[]
+			readonly layers: readonly number[]
+			readonly currentChannels: number | undefined
+			readonly currentCount: number
+		}>(
+			(acc, idx) => {
+				const entries = layerGroups.get(idx) ?? []
+				const blockConv = entries.find(([tail]) => tail === 'conv.0.weight')?.[1]
+				if (blockConv !== undefined) {
+					return {
+						stages: acc.stages,
+						layers: acc.layers,
+						currentChannels: blockConv[0] ?? acc.currentChannels,
+						currentCount: acc.currentCount + 1,
+					}
+				}
+				const bareConv = entries.find(([tail]) => tail === 'weight')?.[1]
+				if (bareConv !== undefined && acc.currentChannels !== undefined && acc.currentCount > 0) {
+					return {
+						stages: [...acc.stages, acc.currentChannels],
+						layers: [...acc.layers, acc.currentCount],
+						currentChannels: undefined,
+						currentCount: 0,
+					}
+				}
+				return acc
+			},
+			{ stages: [], layers: [], currentChannels: undefined, currentCount: 0 },
+		)
+		const vaeStages =
+			walked.currentChannels !== undefined && walked.currentCount > 0
+				? [...walked.stages, walked.currentChannels]
+				: walked.stages
+		const vaeLayers =
+			walked.currentChannels !== undefined && walked.currentCount > 0
+				? [...walked.layers, walked.currentCount]
+				: walked.layers
+		if (vaeStages.length === 0) {
+			throw new InferError('Cannot infer AutoencoderTiny architecture: decoder blocks missing.', {
+				code: 'FORMAT',
+			})
+		}
+		const vae: VAEArchitecture = {
+			channels: firstWeight[1] ?? 4,
+			out: lastWeight[0] ?? 3,
+			scale: 1,
+			shift: 0,
+			groups: 0,
+			epsilon: 1e-6,
+			stages: vaeStages,
+			layers: vaeLayers,
+			attention: false,
+			post: false,
+			tiny: true,
+		}
+		return { clip, unet, vae, schedule }
+	}
+	const vaeShapes = new Map(
+		tensors
+			.filter(
+				(tensor) =>
+					tensor.name.startsWith('first_stage_model.') ||
+					tensor.name.startsWith('decoder.') ||
+					tensor.name.startsWith('post_quant_conv.'),
+			)
+			.map((tensor) => {
+				const key = tensor.name.startsWith('first_stage_model.')
+					? tensor.name.slice('first_stage_model.'.length)
+					: tensor.name
+				return [key, tensor.dimensions.toReversed()] as const
+			}),
+	)
+	const vaeConvIn = vaeShapes.get('decoder.conv_in.weight')
+	const vaeConvOut = vaeShapes.get('decoder.conv_out.weight')
+	if (
+		vaeConvIn === undefined ||
+		vaeConvIn.length !== 4 ||
+		vaeConvOut === undefined ||
+		vaeConvOut.length !== 4
+	) {
+		throw new InferError(
+			'Cannot infer AutoencoderKL architecture: decoder conv_in or conv_out is missing.',
+			{ code: 'FORMAT' },
+		)
+	}
+	const isHFVAE = [...vaeShapes.keys()].some((key) => key.startsWith('decoder.up_blocks.'))
+	const stageSpecs: ReadonlyArray<readonly [channels: number, layers: number]> = isHFVAE
+		? [
+				...new Set(
+					[...vaeShapes.keys()].flatMap((key) => {
+						const match = /^decoder\.up_blocks\.(\d+)\.resnets\.(\d+)\.conv1\.weight$/u.exec(key)
+						return match === null ? [] : [Number(match[1])]
+					}),
+				),
+			]
+				.toSorted((left, right) => left - right)
+				.map((u) => {
+					const blockIds = [
+						...new Set(
+							[...vaeShapes.keys()].flatMap((key) => {
+								const match = new RegExp(
+									`^decoder\\.up_blocks\\.${u}\\.resnets\\.(\\d+)\\.conv1\\.weight$`,
+									'u',
+								).exec(key)
+								return match === null ? [] : [Number(match[1])]
+							}),
+						),
+					]
+					const c = vaeShapes.get(`decoder.up_blocks.${u}.resnets.0.conv1.weight`)?.[0] ?? 0
+					return [c, blockIds.length] as const
+				})
+		: [
+				...new Set(
+					[...vaeShapes.keys()].flatMap((key) => {
+						const match = /^decoder\.up\.(\d+)\.block\.(\d+)\.conv1\.weight$/u.exec(key)
+						return match === null ? [] : [Number(match[1])]
+					}),
+				),
+			]
+				.toSorted((left, right) => right - left)
+				.map((ldmIdx) => {
+					const blockIds = [
+						...new Set(
+							[...vaeShapes.keys()].flatMap((key) => {
+								const match = new RegExp(
+									`^decoder\\.up\\.${ldmIdx}\\.block\\.(\\d+)\\.conv1\\.weight$`,
+									'u',
+								).exec(key)
+								return match === null ? [] : [Number(match[1])]
+							}),
+						),
+					]
+					const c = vaeShapes.get(`decoder.up.${ldmIdx}.block.0.conv1.weight`)?.[0] ?? 0
+					return [c, blockIds.length] as const
+				})
+	if (stageSpecs.length === 0) {
+		throw new InferError(
+			'Cannot infer AutoencoderKL architecture: decoder up stages are missing.',
+			{ code: 'FORMAT' },
+		)
+	}
+	const vaeStages = stageSpecs.map(([c]) => c)
+	const vaeLayers = stageSpecs.map(([, l]) => l)
+	const vaeMin = Math.min(...vaeStages)
+	const vaeGroups =
+		vaeMin >= 32 && vaeStages.every((c) => c % 32 === 0)
+			? 32
+			: vaeMin >= 4 && vaeStages.every((c) => c % 4 === 0)
+				? 4
+				: 1
+	const vae: VAEArchitecture = {
+		channels: vaeConvIn[1] ?? 4,
+		out: vaeConvOut[0] ?? 3,
+		scale: 0.18215,
+		shift: 0,
+		groups: vaeGroups,
+		epsilon: 1e-6,
+		stages: vaeStages,
+		layers: vaeLayers,
+		attention:
+			vaeShapes.has('decoder.mid_block.attentions.0.group_norm.weight') ||
+			vaeShapes.has('decoder.mid.attn_1.norm.weight'),
+		post: vaeShapes.has('post_quant_conv.weight'),
+	}
+	return { clip, unet, vae, schedule }
+}
+
+/**
+ * Computes `DIFFUSER_ALIGNMENT`-aligned byte offsets for weights, activation strip workspace, and
+ * quantized or `F16`-band scratch memory inside a diffusion `WebAssembly.Memory`.
+ *
+ * @remarks
+ * Bounds the strip-tiled convolution workspace to `DIFFUSER_STRIP_LIMIT` per direction while
+ * reserving at least one full image row of `3x3` im2col columns, and sizes `quantized` to hold
+ * a `DIFFUSER_BAND_ROWS` widened `F32` weight band or quantized input rows. Thrown with the
+ * `ARGUMENT` code when `weightsLength` is not a non-negative safe integer or `limit` is not a
+ * positive safe integer.
+ *
+ * @param architecture - The diffusion model architecture
+ * @param weightsLength - The packed weight byte length
+ * @param limit - The maximum output image side length in pixels
+ * @param maxTensorSpan - Optional `[rows, columns]` maximum packed matrix dimensions
+ * @returns The aligned byte offsets and total length
+ *
+ * @example
+ * ```ts
+ * const layout = computeDiffuserLayout(architecture, 1024, 512)
+ * layout.activations % DIFFUSER_ALIGNMENT // 0
+ * ```
+ */
+export function computeDiffuserLayout(
+	architecture: DiffuserArchitecture,
+	weightsLength: number,
+	limit: number,
+	maxTensorSpan?: readonly [rows: number, columns: number],
+): DiffuserLayout {
+	if (!isNonNegativeInteger(weightsLength) || !isPositiveInteger(limit)) {
+		throw new InferError(
+			`Diffuser layout requires a non-negative weightsLength (${String(weightsLength)}) and positive limit (${String(limit)}).`,
+			{ code: 'ARGUMENT', context: { weightsLength, limit } },
+		)
+	}
+	if (
+		maxTensorSpan !== undefined &&
+		(!isPositiveInteger(maxTensorSpan[0]) || !isPositiveInteger(maxTensorSpan[1]))
+	) {
+		throw new InferError(
+			`Diffuser layout maxTensorSpan [${String(maxTensorSpan[0])}, ${String(maxTensorSpan[1])}] must hold positive integers.`,
+			{ code: 'ARGUMENT', context: { rows: maxTensorSpan[0], columns: maxTensorSpan[1] } },
+		)
+	}
+	const maxClip = Math.max(architecture.clip.dimension, architecture.clip.feedforward)
+	const maxUNetStage = Math.max(
+		architecture.unet.model,
+		architecture.unet.time,
+		...architecture.unet.stages.map((stage) => stage.channels),
+	)
+	const maxAttnInner = Math.max(
+		0,
+		...architecture.unet.stages.map((stage) => stage.heads * stage.head),
+		architecture.unet.middle === undefined
+			? 0
+			: architecture.unet.middle.heads * architecture.unet.middle.head,
+	)
+	const maxUNetIn = Math.max(architecture.unet.model, maxUNetStage * 2)
+	const maxVAE = Math.max(
+		architecture.vae.channels,
+		architecture.vae.out,
+		...architecture.vae.stages,
+	)
+	const maxColumns = Math.max(
+		maxClip,
+		architecture.unet.time,
+		architecture.unet.context,
+		architecture.unet.guidance ?? 0,
+		architecture.unet.channels * 9,
+		maxAttnInner,
+		maxUNetIn * 9,
+		maxVAE * 9,
+		maxTensorSpan?.[1] ?? 0,
+	)
+	const maxOut = Math.max(maxClip, maxUNetStage * 8, maxAttnInner, maxVAE, maxTensorSpan?.[0] ?? 0)
+	const rowInBytes = limit * maxColumns * 4
+	const rowOutBytes = limit * maxOut * 4
+	if (!Number.isSafeInteger(rowInBytes) || !Number.isSafeInteger(rowOutBytes)) {
+		throw new InferError(
+			`Diffuser layout row workspace exceeds safe integer bounds at limit ${limit}.`,
+			{ code: 'ARGUMENT', context: { limit, maxColumns, maxOut } },
+		)
+	}
+	const minInputStrip = alignOffset(rowInBytes, DIFFUSER_ALIGNMENT)
+	const cappedIn =
+		rowInBytes >= DIFFUSER_STRIP_LIMIT ||
+		limit >= Math.ceil(DIFFUSER_STRIP_LIMIT / Math.max(1, rowInBytes))
+			? DIFFUSER_STRIP_LIMIT
+			: alignOffset(limit * rowInBytes, DIFFUSER_ALIGNMENT)
+	const inputStripBytes = Math.max(minInputStrip, cappedIn)
+	const clipBytes = alignOffset(architecture.clip.length * maxClip * 4, DIFFUSER_ALIGNMENT)
+	const minOutputStrip = alignOffset(rowOutBytes, DIFFUSER_ALIGNMENT)
+	const cappedOut =
+		rowOutBytes >= DIFFUSER_STRIP_LIMIT ||
+		limit >= Math.ceil(DIFFUSER_STRIP_LIMIT / Math.max(1, rowOutBytes))
+			? DIFFUSER_STRIP_LIMIT
+			: alignOffset(limit * rowOutBytes, DIFFUSER_ALIGNMENT)
+	const outputStripBytes = Math.max(clipBytes, minOutputStrip, cappedOut)
+	const activationsBytes = alignOffset(inputStripBytes + outputStripBytes, DIFFUSER_ALIGNMENT)
+	const bandBytes = alignOffset(DIFFUSER_BAND_ROWS * maxColumns * 4, DIFFUSER_ALIGNMENT)
+	const quantizedRows = Math.max(architecture.clip.length, DIFFUSER_BAND_ROWS)
+	const qRowBytes = alignOffset(
+		Math.ceil(maxColumns / 256) * 292 * quantizedRows,
+		DIFFUSER_ALIGNMENT,
+	)
+	const quantizedBytes = alignOffset(Math.max(bandBytes, qRowBytes), DIFFUSER_ALIGNMENT)
+	const activations = alignOffset(weightsLength, DIFFUSER_ALIGNMENT)
+	const quantized = alignOffset(activations + activationsBytes, DIFFUSER_ALIGNMENT)
+	const length = alignOffset(quantized + quantizedBytes, DIFFUSER_ALIGNMENT)
+	if (
+		!Number.isSafeInteger(activationsBytes) ||
+		!Number.isSafeInteger(quantizedBytes) ||
+		!Number.isSafeInteger(activations) ||
+		!Number.isSafeInteger(quantized) ||
+		!Number.isSafeInteger(length)
+	) {
+		throw new InferError(
+			`Diffuser layout byte length exceeds safe integer bounds at limit ${limit}.`,
+			{ code: 'ARGUMENT', context: { limit, weightsLength } },
+		)
+	}
+	return {
+		weights: 0,
+		activations,
+		quantized,
+		length,
+	}
+}
+
+/**
+ * Checks every packed `DiffuserWeights` descriptor against `architecture` and `memoryBytes`,
+ * throwing `InferError` with the `FORMAT` code on cross-component mismatches, out-of-bounds or
+ * misaligned spans, wrong byte lengths, missing required tensors, or incompatible tensor shapes.
+ *
+ * @remarks
+ * Validates cross-component dimensions (`unet.context === clip.dimension` and
+ * `unet.channels === vae.channels`), exact `GGUF_BLOCKS` byte lengths across every tensor in
+ * `weights.clip`, `weights.unet`, and `weights.vae`, and exact architecture-derived shapes across
+ * CLIP, UNet (with flexible even GEGLU widths), and `AutoencoderKL` or `AutoencoderTiny` VAE
+ * topologies.
+ *
+ * @param architecture - The diffusion model architecture
+ * @param weights - The packed component tensor maps
+ * @param memoryBytes - The backing linear memory length in bytes
+ *
+ * @example
+ * ```ts
+ * checkDiffuserWeights(context.architecture, weights, context.memory.buffer.byteLength)
+ * ```
+ */
+export function checkDiffuserWeights(
+	architecture: DiffuserArchitecture,
+	weights: DiffuserWeights,
+	memoryBytes: number,
+): void {
+	const { clip, unet, vae } = architecture
+	if (!isNonNegativeInteger(memoryBytes)) {
+		throw new InferError(
+			`Diffuser weight check requires a non-negative integer memoryBytes (${String(memoryBytes)}).`,
+			{ code: 'FORMAT', context: { memoryBytes } },
+		)
+	}
+	if (unet.context !== clip.dimension) {
+		throw new InferError(
+			`UNet cross-attention context width ${unet.context} does not match CLIP dimension ${clip.dimension}.`,
+			{ code: 'FORMAT', context: { context: unet.context, dimension: clip.dimension } },
+		)
+	}
+	if (unet.channels !== vae.channels) {
+		throw new InferError(
+			`UNet latent channel count ${unet.channels} does not match VAE latent channel count ${vae.channels}.`,
+			{ code: 'FORMAT', context: { unet: unet.channels, vae: vae.channels } },
+		)
+	}
+	if (unet.stages.length === 0) {
+		throw new InferError('UNet architecture must hold at least one stage.', { code: 'FORMAT' })
+	}
+	if (vae.stages.length === 0 || vae.layers.length !== vae.stages.length) {
+		throw new InferError('VAE architecture must hold matching non-empty stage and layer lists.', {
+			code: 'FORMAT',
+			context: { stages: vae.stages.length, layers: vae.layers.length },
+		})
+	}
+	const allMaps: ReadonlyArray<ReadonlyMap<string, DiffuserTensor>> = [
+		weights.clip,
+		weights.unet,
+		weights.vae,
+	]
+	for (const map of allMaps) {
+		for (const [name, tensor] of map) {
+			if (!Object.hasOwn(GGUF_BLOCKS, tensor.format)) {
+				throw new InferError(
+					`Diffuser weight tensor ${quoteFaultText(name)} carries unsupported format ${quoteFaultText(String(tensor.format))}.`,
+					{ code: 'FORMAT', context: { name, format: tensor.format } },
+				)
+			}
+			const block = GGUF_BLOCKS[tensor.format]
+			const alignment =
+				tensor.format === 'F32' ? 4 : tensor.format === 'F16' || tensor.format === 'BF16' ? 2 : 1
+			if (
+				!isNonNegativeInteger(tensor.offset) ||
+				!isNonNegativeInteger(tensor.bytes) ||
+				!isPositiveInteger(tensor.rows) ||
+				!isPositiveInteger(tensor.columns) ||
+				tensor.offset % alignment !== 0 ||
+				tensor.offset + tensor.bytes > memoryBytes ||
+				tensor.columns % block.elements !== 0
+			) {
+				throw new InferError(
+					`Diffuser weight tensor ${quoteFaultText(name)} (${tensor.format}) has invalid span [${String(tensor.offset)}, ${String(tensor.offset + tensor.bytes)}) or dimensions [${String(tensor.rows)}, ${String(tensor.columns)}] within ${memoryBytes} bytes.`,
+					{
+						code: 'FORMAT',
+						context: {
+							name,
+							offset: tensor.offset,
+							bytes: tensor.bytes,
+							rows: tensor.rows,
+							columns: tensor.columns,
+							format: tensor.format,
+						},
+					},
+				)
+			}
+			const expectedBytes = tensor.rows * (tensor.columns / block.elements) * block.bytes
+			if (tensor.bytes !== expectedBytes) {
+				throw new InferError(
+					`Diffuser weight tensor ${quoteFaultText(name)} holds ${tensor.bytes} bytes; its ${tensor.format} shape [${tensor.rows}, ${tensor.columns}] requires ${expectedBytes} bytes.`,
+					{
+						code: 'FORMAT',
+						context: {
+							name,
+							bytes: tensor.bytes,
+							expected: expectedBytes,
+							format: tensor.format,
+						},
+					},
+				)
+			}
+			if (
+				tensor.shape.length === 0 ||
+				!tensor.shape.every(isPositiveInteger) ||
+				computeElements(tensor.shape) !== tensor.rows * tensor.columns
+			) {
+				throw new InferError(
+					`Diffuser weight tensor ${quoteFaultText(name)} shape [${tensor.shape.join(', ')}] does not match [${tensor.rows}, ${tensor.columns}].`,
+					{ code: 'FORMAT', context: { name, rows: tensor.rows, columns: tensor.columns } },
+				)
+			}
+		}
+	}
+
+	const runLayers = Math.max(0, clip.layers - (clip.skip - 1))
+	const clipSpecs: ReadonlyArray<{
+		readonly map: ReadonlyMap<string, DiffuserTensor>
+		readonly name: string
+		readonly kind: 'vector' | 'matrix' | 'linear1x1' | 'conv3x3'
+		readonly rows: number
+		readonly columns: number
+		readonly required: boolean
+	}> = [
+		{
+			map: weights.clip,
+			name: 'embeddings.token_embedding.weight',
+			kind: 'matrix',
+			rows: clip.vocabulary,
+			columns: clip.dimension,
+			required: true,
+		},
+		{
+			map: weights.clip,
+			name: 'embeddings.position_embedding.weight',
+			kind: 'matrix',
+			rows: clip.length,
+			columns: clip.dimension,
+			required: true,
+		},
+		...Array.from({ length: runLayers }, (_unused, layer) => {
+			const prefix = `encoder.layers.${layer}`
+			return [
+				{
+					map: weights.clip,
+					name: `${prefix}.layer_norm1.weight`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: clip.dimension,
+					required: true,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.layer_norm1.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: clip.dimension,
+					required: true,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.layer_norm2.weight`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: clip.dimension,
+					required: true,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.layer_norm2.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: clip.dimension,
+					required: true,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.mlp.fc1.weight`,
+					kind: 'matrix' as const,
+					rows: clip.feedforward,
+					columns: clip.dimension,
+					required: true,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.mlp.fc1.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: clip.feedforward,
+					required: false,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.mlp.fc2.weight`,
+					kind: 'matrix' as const,
+					rows: clip.dimension,
+					columns: clip.feedforward,
+					required: true,
+				},
+				{
+					map: weights.clip,
+					name: `${prefix}.mlp.fc2.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: clip.dimension,
+					required: false,
+				},
+				...(['q_proj', 'k_proj', 'v_proj', 'out_proj'] as const).flatMap((proj) => [
+					{
+						map: weights.clip,
+						name: `${prefix}.self_attn.${proj}.weight`,
+						kind: 'matrix' as const,
+						rows: clip.dimension,
+						columns: clip.dimension,
+						required: true,
+					},
+					{
+						map: weights.clip,
+						name: `${prefix}.self_attn.${proj}.bias`,
+						kind: 'vector' as const,
+						rows: 1,
+						columns: clip.dimension,
+						required: false,
+					},
+				]),
+			]
+		}).flat(),
+		...(clip.norm
+			? [
+					{
+						map: weights.clip,
+						name: 'final_layer_norm.weight',
+						kind: 'vector' as const,
+						rows: 1,
+						columns: clip.dimension,
+						required: true,
+					},
+					{
+						map: weights.clip,
+						name: 'final_layer_norm.bias',
+						kind: 'vector' as const,
+						rows: 1,
+						columns: clip.dimension,
+						required: true,
+					},
+				]
+			: []),
+	]
+
+	const unetDown = unet.stages.reduce<{
+		readonly current: number
+		readonly skips: readonly number[]
+		readonly resnets: ReadonlyArray<readonly [prefix: string, inC: number, outC: number]>
+		readonly attentions: ReadonlyArray<
+			readonly [
+				prefix: string,
+				channels: number,
+				transformers: number,
+				heads: number,
+				head: number,
+				cross: boolean,
+			]
+		>
+		readonly convs: ReadonlyArray<readonly [prefix: string, channels: number]>
+	}>(
+		(acc, stage, s) => {
+			const afterBlocks = Array.from({ length: stage.layers }).reduce<typeof acc>(
+				(prev, _unused, l) => ({
+					current: stage.channels,
+					skips: [...prev.skips, stage.channels],
+					resnets: [
+						...prev.resnets,
+						[`down_blocks.${s}.resnets.${l}`, prev.current, stage.channels],
+					],
+					attentions:
+						stage.transformers > 0
+							? [
+									...prev.attentions,
+									[
+										`down_blocks.${s}.attentions.${l}`,
+										stage.channels,
+										stage.transformers,
+										stage.heads,
+										stage.head,
+										stage.cross === true,
+									],
+								]
+							: prev.attentions,
+					convs: prev.convs,
+				}),
+				acc,
+			)
+			if (!stage.downsample) return afterBlocks
+			return {
+				current: afterBlocks.current,
+				skips: [...afterBlocks.skips, afterBlocks.current],
+				resnets: afterBlocks.resnets,
+				attentions: afterBlocks.attentions,
+				convs: [
+					...afterBlocks.convs,
+					[`down_blocks.${s}.downsamplers.0.conv`, afterBlocks.current],
+				],
+			}
+		},
+		{ current: unet.model, skips: [unet.model], resnets: [], attentions: [], convs: [] },
+	)
+
+	const midResnets: ReadonlyArray<readonly [prefix: string, inC: number, outC: number]> =
+		unet.middle === undefined
+			? []
+			: [
+					['mid_block.resnets.0', unetDown.current, unetDown.current],
+					['mid_block.resnets.1', unetDown.current, unetDown.current],
+				]
+	const midAttentions: ReadonlyArray<
+		readonly [
+			prefix: string,
+			channels: number,
+			transformers: number,
+			heads: number,
+			head: number,
+			cross: boolean,
+		]
+	> =
+		unet.middle !== undefined && unet.middle.transformers > 0
+			? [
+					[
+						'mid_block.attentions.0',
+						unetDown.current,
+						unet.middle.transformers,
+						unet.middle.heads,
+						unet.middle.head,
+						false,
+					],
+				]
+			: []
+
+	const unetUp = unet.stages.reduce<{
+		readonly current: number
+		readonly skips: readonly number[]
+		readonly resnets: ReadonlyArray<readonly [prefix: string, inC: number, outC: number]>
+		readonly attentions: ReadonlyArray<
+			readonly [
+				prefix: string,
+				channels: number,
+				transformers: number,
+				heads: number,
+				head: number,
+				cross: boolean,
+			]
+		>
+		readonly convs: ReadonlyArray<readonly [prefix: string, channels: number]>
+	}>(
+		(acc, _unused, u) => {
+			const stage = unet.stages[unet.stages.length - 1 - u]
+			if (stage === undefined) return acc
+			const afterBlocks = Array.from({ length: stage.layers + 1 }).reduce<typeof acc>(
+				(prev, _block, l) => {
+					const skipC = prev.skips[prev.skips.length - 1]
+					if (skipC === undefined) {
+						throw new InferError('UNet skip stack exhausted during weight validation.', {
+							code: 'FORMAT',
+							context: { stage: u, block: l },
+						})
+					}
+					return {
+						current: stage.channels,
+						skips: prev.skips.slice(0, -1),
+						resnets: [
+							...prev.resnets,
+							[`up_blocks.${u}.resnets.${l}`, prev.current + skipC, stage.channels],
+						],
+						attentions:
+							stage.transformers > 0
+								? [
+										...prev.attentions,
+										[
+											`up_blocks.${u}.attentions.${l}`,
+											stage.channels,
+											stage.transformers,
+											stage.heads,
+											stage.head,
+											stage.cross === true,
+										],
+									]
+								: prev.attentions,
+						convs: prev.convs,
+					}
+				},
+				acc,
+			)
+			const pairedDown = unet.stages[unet.stages.length - 2 - u]
+			if (pairedDown === undefined || !pairedDown.downsample) return afterBlocks
+			return {
+				current: afterBlocks.current,
+				skips: afterBlocks.skips,
+				resnets: afterBlocks.resnets,
+				attentions: afterBlocks.attentions,
+				convs: [...afterBlocks.convs, [`up_blocks.${u}.upsamplers.0.conv`, afterBlocks.current]],
+			}
+		},
+		{
+			current: unetDown.current,
+			skips: unetDown.skips,
+			resnets: [],
+			attentions: [],
+			convs: [],
+		},
+	)
+
+	const allUNetAttentions = [...unetDown.attentions, ...midAttentions, ...unetUp.attentions]
+	const gegluSpecs: ReadonlyArray<{ readonly prefix: string; readonly inner: number }> =
+		allUNetAttentions.flatMap(([prefix, _channels, transformers, heads, head]) =>
+			Array.from({ length: transformers }, (_unused, b) => ({
+				prefix: `${prefix}.transformer_blocks.${b}`,
+				inner: heads * head,
+			})),
+		)
+
+	const unetSpecs: ReadonlyArray<{
+		readonly map: ReadonlyMap<string, DiffuserTensor>
+		readonly name: string
+		readonly kind: 'vector' | 'matrix' | 'linear1x1' | 'conv3x3'
+		readonly rows: number
+		readonly columns: number
+		readonly required: boolean
+	}> = [
+		{
+			map: weights.unet,
+			name: 'time_embedding.linear_1.weight',
+			kind: 'matrix',
+			rows: unet.time,
+			columns: unet.model,
+			required: true,
+		},
+		{
+			map: weights.unet,
+			name: 'time_embedding.linear_1.bias',
+			kind: 'vector',
+			rows: 1,
+			columns: unet.time,
+			required: false,
+		},
+		{
+			map: weights.unet,
+			name: 'time_embedding.linear_2.weight',
+			kind: 'matrix',
+			rows: unet.time,
+			columns: unet.time,
+			required: true,
+		},
+		{
+			map: weights.unet,
+			name: 'time_embedding.linear_2.bias',
+			kind: 'vector',
+			rows: 1,
+			columns: unet.time,
+			required: false,
+		},
+		{
+			map: weights.unet,
+			name: 'conv_in.weight',
+			kind: 'conv3x3',
+			rows: unet.model,
+			columns: unet.channels,
+			required: true,
+		},
+		{
+			map: weights.unet,
+			name: 'conv_in.bias',
+			kind: 'vector',
+			rows: 1,
+			columns: unet.model,
+			required: false,
+		},
+		...(unet.guidance === undefined
+			? []
+			: [
+					{
+						map: weights.unet,
+						name: 'time_embedding.cond_proj.weight',
+						kind: 'matrix' as const,
+						rows: unet.model,
+						columns: unet.guidance,
+						required: true,
+					},
+					{
+						map: weights.unet,
+						name: 'time_embedding.cond_proj.bias',
+						kind: 'vector' as const,
+						rows: 1,
+						columns: unet.model,
+						required: false,
+					},
+				]),
+		...[...unetDown.resnets, ...midResnets, ...unetUp.resnets].flatMap(([prefix, inC, outC]) => [
+			{
+				map: weights.unet,
+				name: `${prefix}.norm1.weight`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: inC,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.norm1.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: inC,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.conv1.weight`,
+				kind: 'conv3x3' as const,
+				rows: outC,
+				columns: inC,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.conv1.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: outC,
+				required: false,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.time_emb_proj.weight`,
+				kind: 'matrix' as const,
+				rows: outC,
+				columns: unet.time,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.time_emb_proj.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: outC,
+				required: false,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.norm2.weight`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: outC,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.norm2.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: outC,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.conv2.weight`,
+				kind: 'conv3x3' as const,
+				rows: outC,
+				columns: outC,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.conv2.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: outC,
+				required: false,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.conv_shortcut.weight`,
+				kind: 'linear1x1' as const,
+				rows: outC,
+				columns: inC,
+				required: inC !== outC,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.conv_shortcut.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: outC,
+				required: false,
+			},
+		]),
+		...allUNetAttentions.flatMap(([prefix, channels, transformers, heads, head, cross]) => {
+			const inner = heads * head
+			const kv1 = cross ? unet.context : inner
+			return [
+				{
+					map: weights.unet,
+					name: `${prefix}.norm.weight`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: channels,
+					required: true,
+				},
+				{
+					map: weights.unet,
+					name: `${prefix}.norm.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: channels,
+					required: true,
+				},
+				{
+					map: weights.unet,
+					name: `${prefix}.proj_in.weight`,
+					kind: 'linear1x1' as const,
+					rows: inner,
+					columns: channels,
+					required: true,
+				},
+				{
+					map: weights.unet,
+					name: `${prefix}.proj_in.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: inner,
+					required: false,
+				},
+				{
+					map: weights.unet,
+					name: `${prefix}.proj_out.weight`,
+					kind: 'linear1x1' as const,
+					rows: channels,
+					columns: inner,
+					required: true,
+				},
+				{
+					map: weights.unet,
+					name: `${prefix}.proj_out.bias`,
+					kind: 'vector' as const,
+					rows: 1,
+					columns: channels,
+					required: false,
+				},
+				...Array.from({ length: transformers }, (_unused, b) => {
+					const bp = `${prefix}.transformer_blocks.${b}`
+					return [
+						{
+							map: weights.unet,
+							name: `${bp}.norm1.weight`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.norm1.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn1.to_q.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn1.to_k.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: kv1,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn1.to_v.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: kv1,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn1.to_out.0.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn1.to_out.0.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: false,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.norm2.weight`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.norm2.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn2.to_q.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn2.to_k.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: unet.context,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn2.to_v.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: unet.context,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn2.to_out.0.weight`,
+							kind: 'matrix' as const,
+							rows: inner,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.attn2.to_out.0.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: false,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.norm3.weight`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: true,
+						},
+						{
+							map: weights.unet,
+							name: `${bp}.norm3.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inner,
+							required: true,
+						},
+					]
+				}).flat(),
+			]
+		}),
+		...[...unetDown.convs, ...unetUp.convs].flatMap(([prefix, channels]) => [
+			{
+				map: weights.unet,
+				name: `${prefix}.weight`,
+				kind: 'conv3x3' as const,
+				rows: channels,
+				columns: channels,
+				required: true,
+			},
+			{
+				map: weights.unet,
+				name: `${prefix}.bias`,
+				kind: 'vector' as const,
+				rows: 1,
+				columns: channels,
+				required: false,
+			},
+		]),
+		{
+			map: weights.unet,
+			name: 'conv_norm_out.weight',
+			kind: 'vector',
+			rows: 1,
+			columns: unetUp.current,
+			required: true,
+		},
+		{
+			map: weights.unet,
+			name: 'conv_norm_out.bias',
+			kind: 'vector',
+			rows: 1,
+			columns: unetUp.current,
+			required: true,
+		},
+		{
+			map: weights.unet,
+			name: 'conv_out.weight',
+			kind: 'conv3x3',
+			rows: unet.channels,
+			columns: unetUp.current,
+			required: true,
+		},
+		{
+			map: weights.unet,
+			name: 'conv_out.bias',
+			kind: 'vector',
+			rows: 1,
+			columns: unet.channels,
+			required: false,
+		},
+	]
+
+	const vaeC0 = vae.stages[0] ?? 0
+	const vaeWalk = vae.stages.reduce<{
+		readonly current: number
+		readonly blocks: ReadonlyArray<readonly [prefix: string, inC: number, outC: number]>
+		readonly ups: ReadonlyArray<readonly [prefix: string, channels: number]>
+	}>(
+		(acc, stageC, u) => {
+			const blockCount = vae.layers[u] ?? 1
+			const afterBlocks = Array.from({ length: blockCount }).reduce<typeof acc>(
+				(prev, _unused, l) => ({
+					current: stageC,
+					blocks: [...prev.blocks, [`decoder.up_blocks.${u}.resnets.${l}`, prev.current, stageC]],
+					ups: prev.ups,
+				}),
+				acc,
+			)
+			if (u >= vae.stages.length - 1) return afterBlocks
+			return {
+				current: afterBlocks.current,
+				blocks: afterBlocks.blocks,
+				ups: [
+					...afterBlocks.ups,
+					[`decoder.up_blocks.${u}.upsamplers.0.conv`, afterBlocks.current],
+				],
+			}
+		},
+		{
+			current: vaeC0,
+			blocks:
+				vae.tiny === true
+					? []
+					: [
+							['decoder.mid_block.resnets.0', vaeC0, vaeC0],
+							['decoder.mid_block.resnets.1', vaeC0, vaeC0],
+						],
+			ups: [],
+		},
+	)
+	const vaeSpecs: ReadonlyArray<{
+		readonly map: ReadonlyMap<string, DiffuserTensor>
+		readonly name: string
+		readonly kind: 'vector' | 'matrix' | 'linear1x1' | 'conv3x3'
+		readonly rows: number
+		readonly columns: number
+		readonly required: boolean
+	}> =
+		vae.tiny === true
+			? [
+					{
+						map: weights.vae,
+						name: 'decoder.conv_in.weight',
+						kind: 'conv3x3',
+						rows: vaeC0,
+						columns: vae.channels,
+						required: true,
+					},
+					{
+						map: weights.vae,
+						name: 'decoder.conv_in.bias',
+						kind: 'vector',
+						rows: 1,
+						columns: vaeC0,
+						required: false,
+					},
+					...vaeWalk.blocks.flatMap(([prefix, inC, outC]) => [
+						{
+							map: weights.vae,
+							name: `${prefix}.conv1.weight`,
+							kind: 'conv3x3' as const,
+							rows: outC,
+							columns: inC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv1.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv2.weight`,
+							kind: 'conv3x3' as const,
+							rows: outC,
+							columns: outC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv2.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv3.weight`,
+							kind: 'conv3x3' as const,
+							rows: outC,
+							columns: outC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv3.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv_shortcut.weight`,
+							kind: 'linear1x1' as const,
+							rows: outC,
+							columns: inC,
+							required: inC !== outC,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv_shortcut.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+					]),
+					...vaeWalk.ups.flatMap(([prefix, channels]) => [
+						{
+							map: weights.vae,
+							name: `${prefix}.weight`,
+							kind: 'conv3x3' as const,
+							rows: channels,
+							columns: channels,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: channels,
+							required: false,
+						},
+					]),
+					{
+						map: weights.vae,
+						name: 'decoder.conv_out.weight',
+						kind: 'conv3x3',
+						rows: vae.out,
+						columns: vaeWalk.current,
+						required: true,
+					},
+					{
+						map: weights.vae,
+						name: 'decoder.conv_out.bias',
+						kind: 'vector',
+						rows: 1,
+						columns: vae.out,
+						required: false,
+					},
+				]
+			: [
+					...(vae.post
+						? [
+								{
+									map: weights.vae,
+									name: 'post_quant_conv.weight',
+									kind: 'linear1x1' as const,
+									rows: vae.channels,
+									columns: vae.channels,
+									required: true,
+								},
+								{
+									map: weights.vae,
+									name: 'post_quant_conv.bias',
+									kind: 'vector' as const,
+									rows: 1,
+									columns: vae.channels,
+									required: false,
+								},
+							]
+						: []),
+					{
+						map: weights.vae,
+						name: 'decoder.conv_in.weight',
+						kind: 'conv3x3',
+						rows: vaeC0,
+						columns: vae.channels,
+						required: true,
+					},
+					{
+						map: weights.vae,
+						name: 'decoder.conv_in.bias',
+						kind: 'vector',
+						rows: 1,
+						columns: vaeC0,
+						required: false,
+					},
+					...(vae.attention
+						? [
+								{
+									map: weights.vae,
+									name: 'decoder.mid_block.attentions.0.group_norm.weight',
+									kind: 'vector' as const,
+									rows: 1,
+									columns: vaeC0,
+									required: true,
+								},
+								{
+									map: weights.vae,
+									name: 'decoder.mid_block.attentions.0.group_norm.bias',
+									kind: 'vector' as const,
+									rows: 1,
+									columns: vaeC0,
+									required: true,
+								},
+								...(['to_q', 'to_k', 'to_v', 'to_out'] as const).flatMap((proj) => [
+									{
+										map: weights.vae,
+										name: `decoder.mid_block.attentions.0.${proj}.weight`,
+										kind: 'linear1x1' as const,
+										rows: vaeC0,
+										columns: vaeC0,
+										required: true,
+									},
+									{
+										map: weights.vae,
+										name: `decoder.mid_block.attentions.0.${proj}.bias`,
+										kind: 'vector' as const,
+										rows: 1,
+										columns: vaeC0,
+										required: false,
+									},
+								]),
+							]
+						: []),
+					...vaeWalk.blocks.flatMap(([prefix, inC, outC]) => [
+						{
+							map: weights.vae,
+							name: `${prefix}.norm1.weight`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.norm1.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: inC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv1.weight`,
+							kind: 'conv3x3' as const,
+							rows: outC,
+							columns: inC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv1.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.norm2.weight`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.norm2.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv2.weight`,
+							kind: 'conv3x3' as const,
+							rows: outC,
+							columns: outC,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv2.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv_shortcut.weight`,
+							kind: 'linear1x1' as const,
+							rows: outC,
+							columns: inC,
+							required: inC !== outC,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.conv_shortcut.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: outC,
+							required: false,
+						},
+					]),
+					...vaeWalk.ups.flatMap(([prefix, channels]) => [
+						{
+							map: weights.vae,
+							name: `${prefix}.weight`,
+							kind: 'conv3x3' as const,
+							rows: channels,
+							columns: channels,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: `${prefix}.bias`,
+							kind: 'vector' as const,
+							rows: 1,
+							columns: channels,
+							required: false,
+						},
+					]),
+					{
+						map: weights.vae,
+						name: 'decoder.conv_norm_out.weight',
+						kind: 'vector',
+						rows: 1,
+						columns: vaeWalk.current,
+						required: true,
+					},
+					{
+						map: weights.vae,
+						name: 'decoder.conv_norm_out.bias',
+						kind: 'vector',
+						rows: 1,
+						columns: vaeWalk.current,
+						required: true,
+					},
+					{
+						map: weights.vae,
+						name: 'decoder.conv_out.weight',
+						kind: 'conv3x3',
+						rows: vae.out,
+						columns: vaeWalk.current,
+						required: true,
+					},
+					{
+						map: weights.vae,
+						name: 'decoder.conv_out.bias',
+						kind: 'vector',
+						rows: 1,
+						columns: vae.out,
+						required: false,
+					},
+				]
+
+	const specs = [...clipSpecs, ...unetSpecs, ...vaeSpecs]
+
+	for (const spec of specs) {
+		const tensor = spec.map.get(spec.name)
+		if (tensor === undefined) {
+			if (spec.required) {
+				throw new InferError(
+					`Diffuser checkpoint is missing required tensor ${quoteFaultText(spec.name)}.`,
+					{ code: 'FORMAT', context: { name: spec.name } },
+				)
+			}
+			continue
+		}
+		const valid =
+			spec.kind === 'vector'
+				? tensor.rows === 1 &&
+					tensor.columns === spec.columns &&
+					tensor.shape.length === 1 &&
+					tensor.shape[0] === spec.columns
+				: spec.kind === 'matrix'
+					? tensor.rows === spec.rows &&
+						tensor.columns === spec.columns &&
+						tensor.shape.length === 2
+					: spec.kind === 'linear1x1'
+						? tensor.rows === spec.rows &&
+							tensor.columns === spec.columns &&
+							(tensor.shape.length === 2 ||
+								(tensor.shape.length === 4 &&
+									tensor.shape[0] === spec.rows &&
+									tensor.shape[1] === 1 &&
+									tensor.shape[2] === 1 &&
+									tensor.shape[3] === spec.columns))
+						: tensor.rows === spec.rows &&
+							tensor.columns === spec.columns * 9 &&
+							tensor.shape.length === 4 &&
+							tensor.shape[0] === spec.rows &&
+							tensor.shape[1] === 3 &&
+							tensor.shape[2] === 3 &&
+							tensor.shape[3] === spec.columns
+		if (!valid) {
+			const expectedColumns = spec.kind === 'conv3x3' ? spec.columns * 9 : spec.columns
+			throw new InferError(
+				`Diffuser weight tensor ${quoteFaultText(spec.name)} has shape [${tensor.shape.join(', ')}] ([${tensor.rows}, ${tensor.columns}]); expected [${spec.rows}, ${expectedColumns}].`,
+				{
+					code: 'FORMAT',
+					context: {
+						name: spec.name,
+						rows: tensor.rows,
+						columns: tensor.columns,
+						expectedRows: spec.rows,
+						expectedColumns,
+					},
+				},
+			)
+		}
+	}
+
+	for (const { prefix, inner } of gegluSpecs) {
+		const projName = `${prefix}.ff.net.0.proj.weight`
+		const projBiasName = `${prefix}.ff.net.0.proj.bias`
+		const outName = `${prefix}.ff.net.2.weight`
+		const outBiasName = `${prefix}.ff.net.2.bias`
+		const proj = weights.unet.get(projName)
+		if (proj === undefined) {
+			throw new InferError(
+				`Diffuser checkpoint is missing required tensor ${quoteFaultText(projName)}.`,
+				{ code: 'FORMAT', context: { name: projName } },
+			)
+		}
+		if (proj.shape.length !== 2 || proj.columns !== inner || proj.rows < 2 || proj.rows % 2 !== 0) {
+			throw new InferError(
+				`Diffuser weight tensor ${quoteFaultText(projName)} has shape [${proj.shape.join(', ')}]; expected even rows >= 2 and ${inner} columns.`,
+				{
+					code: 'FORMAT',
+					context: {
+						name: projName,
+						rows: proj.rows,
+						columns: proj.columns,
+						expectedColumns: inner,
+					},
+				},
+			)
+		}
+		const projBias = weights.unet.get(projBiasName)
+		if (
+			projBias !== undefined &&
+			(projBias.rows !== 1 ||
+				projBias.columns !== proj.rows ||
+				projBias.shape.length !== 1 ||
+				projBias.shape[0] !== proj.rows)
+		) {
+			throw new InferError(
+				`Diffuser weight tensor ${quoteFaultText(projBiasName)} has shape [${projBias.shape.join(', ')}]; expected [${proj.rows}].`,
+				{
+					code: 'FORMAT',
+					context: { name: projBiasName, columns: projBias.columns, expectedColumns: proj.rows },
+				},
+			)
+		}
+		const half = proj.rows / 2
+		const out = weights.unet.get(outName)
+		if (out === undefined) {
+			throw new InferError(
+				`Diffuser checkpoint is missing required tensor ${quoteFaultText(outName)}.`,
+				{ code: 'FORMAT', context: { name: outName } },
+			)
+		}
+		if (out.shape.length !== 2 || out.rows !== inner || out.columns !== half) {
+			throw new InferError(
+				`Diffuser weight tensor ${quoteFaultText(outName)} has shape [${out.shape.join(', ')}]; expected [${inner}, ${half}].`,
+				{
+					code: 'FORMAT',
+					context: {
+						name: outName,
+						rows: out.rows,
+						columns: out.columns,
+						expectedRows: inner,
+						expectedColumns: half,
+					},
+				},
+			)
+		}
+		const outBias = weights.unet.get(outBiasName)
+		if (
+			outBias !== undefined &&
+			(outBias.rows !== 1 ||
+				outBias.columns !== inner ||
+				outBias.shape.length !== 1 ||
+				outBias.shape[0] !== inner)
+		) {
+			throw new InferError(
+				`Diffuser weight tensor ${quoteFaultText(outBiasName)} has shape [${outBias.shape.join(', ')}]; expected [${inner}].`,
+				{
+					code: 'FORMAT',
+					context: { name: outBiasName, columns: outBias.columns, expectedColumns: inner },
+				},
+			)
+		}
+	}
+}
+
+/**
+ * Reads all tensors and raw bytes from one Hugging Face `DiffuserComponentSource`, supporting both
+ * single safetensors files and sharded `index.json` maps.
+ *
+ * @remarks
+ * Shards are read in sorted filename order so downstream SHA-256 hashing is deterministic. Thrown
+ * with the `ARGUMENT` code when a sharded map omits `index` or a single file carries an `index`,
+ * and with `ABORT` or `FORMAT` as the underlying byte and safetensors readers refuse.
+ *
+ * @param component - The component config, weights, and optional shard index
+ * @param signal - Cancels byte reads with the `ABORT` code
+ * @returns The parsed tensors and deterministic ordered raw byte chunks for digesting
+ *
+ * @example
+ * ```ts
+ * const [tensors, chunks] = await readDiffuserComponent(source.unet)
+ * tensors.length > 0 // true
+ * ```
+ */
+export async function readDiffuserComponent(
+	component: DiffuserComponentSource,
+	signal?: AbortSignal,
+): Promise<readonly [tensors: readonly CheckpointTensor[], chunks: readonly Uint8Array[]]> {
+	checkSignal(signal, 'The diffuser load')
+	if (isMap(component.weights)) {
+		if (component.index === undefined) {
+			throw new InferError(
+				'A sharded diffuser component source requires an index.json byte source.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+		const sortedEntries = [...component.weights.entries()].toSorted(([left], [right]) =>
+			left < right ? -1 : left > right ? 1 : 0,
+		)
+		const [indexBytes, shardPairs] = await Promise.all([
+			component.index.read(0, component.index.size, signal),
+			Promise.all(
+				sortedEntries.map(
+					async ([name, shard]) => [name, await shard.read(0, shard.size, signal)] as const,
+				),
+			),
+		])
+		checkSignal(signal, 'The diffuser load')
+		const indexText = decodeUTF8(indexBytes)
+		if (indexText === undefined) {
+			throw new InferError('The diffuser shard index.json is not well-formed UTF-8.', {
+				code: 'FORMAT',
+			})
+		}
+		const shardMap = new Map<string, Uint8Array>(shardPairs)
+		const tensors = readDiffuserShards(indexText, shardMap)
+		return [tensors, [indexBytes, ...shardPairs.map(([, bytes]) => bytes)]]
+	}
+	if (component.index !== undefined) {
+		throw new InferError(
+			'A single-file diffuser component source cannot carry a shard index.json.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const weightBytes = await component.weights.read(0, component.weights.size, signal)
+	checkSignal(signal, 'The diffuser load')
+	return [readDiffuserSafetensors(weightBytes)[0], [weightBytes]]
+}
+
+/**
+ * Packs normalized CLIP, UNet, and VAE raw tensor entries into one `DIFFUSER_ALIGNMENT`-aligned
+ * `WebAssembly.Memory`, permuting 4D spatial convolution weights to OHWI and splitting fused
+ * OpenCLIP `in_proj` projections.
+ *
+ * @param architecture - The resolved diffusion model architecture
+ * @param rawClip - The raw CLIP tensor entries
+ * @param rawUNet - The raw UNet tensor entries
+ * @param rawVAE - The raw VAE tensor entries
+ * @param limit - The maximum output image side length in pixels
+ * @param strict - If `true`, disables relaxed math paths on the resulting context; if `false`, enables default execution
+ * @returns The packed `[context, weights]` pair
+ *
+ * @example
+ * ```ts
+ * const [context, weights] = packDiffuserWeights(architecture, rawClip, rawUNet, rawVAE, 512, true)
+ * weights.length > 0 // true
+ * ```
+ */
+export function packDiffuserWeights(
+	architecture: DiffuserArchitecture,
+	rawClip: ReadonlyArray<{
+		readonly name: string
+		readonly dimensions: readonly number[]
+		readonly format: GGUFFormat
+		readonly bytes: Uint8Array
+	}>,
+	rawUNet: ReadonlyArray<{
+		readonly name: string
+		readonly dimensions: readonly number[]
+		readonly format: GGUFFormat
+		readonly bytes: Uint8Array
+	}>,
+	rawVAE: ReadonlyArray<{
+		readonly name: string
+		readonly dimensions: readonly number[]
+		readonly format: GGUFFormat
+		readonly bytes: Uint8Array
+	}>,
+	limit: number,
+	strict: boolean,
+): readonly [context: DiffuserContext, weights: DiffuserWeights] {
+	const clipEntries = rawClip.flatMap((tensor) => {
+		const canonical = normalizeCLIPTensorName(tensor.name)
+		if (canonical === undefined) return []
+		if (tensor.dimensions.length === 0 || !tensor.dimensions.every(isPositiveInteger)) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} has invalid dimensions [${tensor.dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		if (!matchesBlocks(tensor.dimensions, tensor.format)) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} innermost extent does not align to ${tensor.format} blocks.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const expectedBytes = computeTensorBytes({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			offset: 0,
+		})
+		if (tensor.bytes.length !== expectedBytes) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} holds ${tensor.bytes.length} bytes; its ${tensor.format} shape requires ${expectedBytes} bytes.`,
+				{
+					code: 'FORMAT',
+					context: { name: tensor.name, expected: expectedBytes, actual: tensor.bytes.length },
+				},
+			)
+		}
+		const shape = tensor.dimensions.toReversed()
+		const inProjMatch = /^(encoder\.layers\.\d+\.self_attn)\.in_proj\.(weight|bias)$/u.exec(
+			canonical,
+		)
+		if (inProjMatch !== null) {
+			const prefix = inProjMatch[1] ?? ''
+			const kind = inProjMatch[2] ?? ''
+			const firstDim = shape[0] ?? 0
+			if (firstDim % 3 !== 0 || tensor.bytes.length % 3 !== 0) {
+				throw new InferError(
+					`Fused OpenCLIP tensor ${quoteFaultText(tensor.name)} does not split evenly into three projections.`,
+					{ code: 'FORMAT', context: { name: tensor.name } },
+				)
+			}
+			const partRows = firstDim / 3
+			const partBytes = tensor.bytes.length / 3
+			const partShape = [partRows, ...shape.slice(1)]
+			return (['q_proj', 'k_proj', 'v_proj'] as const).map((proj, index) => ({
+				component: 'clip' as const,
+				name: `${prefix}.${proj}.${kind}`,
+				format: tensor.format,
+				shape: partShape,
+				rows: partShape.length === 1 ? 1 : partRows,
+				columns: partShape.length === 1 ? partRows : (partShape[1] ?? 1),
+				bytes: tensor.bytes.subarray(index * partBytes, (index + 1) * partBytes),
+			}))
+		}
+		return [
+			{
+				component: 'clip' as const,
+				name: canonical,
+				format: tensor.format,
+				shape,
+				rows: shape.length === 1 ? 1 : (shape[0] ?? 1),
+				columns: shape.length === 1 ? (shape[0] ?? 1) : (shape[1] ?? 1),
+				bytes: tensor.bytes,
+			},
+		]
+	})
+	const unetEntries = rawUNet.flatMap((tensor) => {
+		const canonical = normalizeUNetTensorName(tensor.name, architecture.unet)
+		if (canonical === undefined) return []
+		if (tensor.dimensions.length === 0 || !tensor.dimensions.every(isPositiveInteger)) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} has invalid dimensions [${tensor.dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		const shape = tensor.dimensions.toReversed()
+		if (shape.length === 4) {
+			const [oc = 1, ic = 1, kh = 1, kw = 1] = shape
+			const packed = permuteConvWeights(tensor.bytes, [oc, ic, kh, kw], tensor.format)
+			return [
+				{
+					component: 'unet' as const,
+					name: canonical,
+					format: tensor.format,
+					shape: [oc, kh, kw, ic],
+					rows: oc,
+					columns: kh * kw * ic,
+					bytes: packed,
+				},
+			]
+		}
+		if (!matchesBlocks(tensor.dimensions, tensor.format)) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} innermost extent does not align to ${tensor.format} blocks.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const expectedBytes = computeTensorBytes({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			offset: 0,
+		})
+		if (tensor.bytes.length !== expectedBytes) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} holds ${tensor.bytes.length} bytes; its ${tensor.format} shape requires ${expectedBytes} bytes.`,
+				{
+					code: 'FORMAT',
+					context: { name: tensor.name, expected: expectedBytes, actual: tensor.bytes.length },
+				},
+			)
+		}
+		return [
+			{
+				component: 'unet' as const,
+				name: canonical,
+				format: tensor.format,
+				shape,
+				rows: shape.length === 1 ? 1 : (shape[0] ?? 1),
+				columns: shape.length === 1 ? (shape[0] ?? 1) : (shape[1] ?? 1),
+				bytes: tensor.bytes,
+			},
+		]
+	})
+	const tinyIndices =
+		architecture.vae.tiny === true
+			? rawVAE.flatMap((tensor) => {
+					const match = /^(?:taesd_)?decoder\.layers\.(\d+)\./u.exec(tensor.name)
+					return match === null ? [] : [Number(match[1])]
+				})
+			: []
+	const minTinyIndex = tinyIndices.length === 0 ? undefined : Math.min(...tinyIndices)
+	const vaeEntries = rawVAE.flatMap((tensor) => {
+		const adjustedName =
+			architecture.vae.tiny === true &&
+			minTinyIndex === 1 &&
+			tensor.name.startsWith('decoder.layers.')
+				? `taesd_${tensor.name}`
+				: architecture.vae.tiny === true &&
+					  minTinyIndex === 0 &&
+					  tensor.name.startsWith('taesd_decoder.layers.')
+					? tensor.name.slice('taesd_'.length)
+					: tensor.name
+		const canonical = normalizeVAETensorName(adjustedName, architecture.vae)
+		if (canonical === undefined) return []
+		if (tensor.dimensions.length === 0 || !tensor.dimensions.every(isPositiveInteger)) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} has invalid dimensions [${tensor.dimensions.join(', ')}].`,
+				{ code: 'FORMAT', context: { name: tensor.name } },
+			)
+		}
+		const shape = tensor.dimensions.toReversed()
+		if (shape.length === 4) {
+			const [oc = 1, ic = 1, kh = 1, kw = 1] = shape
+			const packed = permuteConvWeights(tensor.bytes, [oc, ic, kh, kw], tensor.format)
+			return [
+				{
+					component: 'vae' as const,
+					name: canonical,
+					format: tensor.format,
+					shape: [oc, kh, kw, ic],
+					rows: oc,
+					columns: kh * kw * ic,
+					bytes: packed,
+				},
+			]
+		}
+		if (!matchesBlocks(tensor.dimensions, tensor.format)) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} innermost extent does not align to ${tensor.format} blocks.`,
+				{ code: 'FORMAT', context: { name: tensor.name, format: tensor.format } },
+			)
+		}
+		const expectedBytes = computeTensorBytes({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			offset: 0,
+		})
+		if (tensor.bytes.length !== expectedBytes) {
+			throw new InferError(
+				`Tensor ${quoteFaultText(tensor.name)} holds ${tensor.bytes.length} bytes; its ${tensor.format} shape requires ${expectedBytes} bytes.`,
+				{
+					code: 'FORMAT',
+					context: { name: tensor.name, expected: expectedBytes, actual: tensor.bytes.length },
+				},
+			)
+		}
+		return [
+			{
+				component: 'vae' as const,
+				name: canonical,
+				format: tensor.format,
+				shape,
+				rows: shape.length === 1 ? 1 : (shape[0] ?? 1),
+				columns: shape.length === 1 ? (shape[0] ?? 1) : (shape[1] ?? 1),
+				bytes: tensor.bytes,
+			},
+		]
+	})
+	if (clipEntries.length === 0 || unetEntries.length === 0 || vaeEntries.length === 0) {
+		throw new InferError(
+			'Diffuser checkpoint is incomplete: CLIP, UNet, and VAE weights must all be present.',
+			{
+				code: 'FORMAT',
+				context: {
+					clip: clipEntries.length,
+					unet: unetEntries.length,
+					vae: vaeEntries.length,
+				},
+			},
+		)
+	}
+	const allEntries = [...clipEntries, ...unetEntries, ...vaeEntries]
+	const packed = allEntries.reduce<{
+		readonly offset: number
+		readonly records: ReadonlyArray<{
+			readonly component: 'clip' | 'unet' | 'vae'
+			readonly name: string
+			readonly tensor: DiffuserTensor
+			readonly bytes: Uint8Array
+		}>
+	}>(
+		(acc, entry) => {
+			const aligned = alignOffset(acc.offset, DIFFUSER_ALIGNMENT)
+			const descriptor: DiffuserTensor = {
+				offset: aligned,
+				bytes: entry.bytes.length,
+				rows: entry.rows,
+				columns: entry.columns,
+				format: entry.format,
+				shape: entry.shape,
+			}
+			return {
+				offset: aligned + entry.bytes.length,
+				records: [
+					...acc.records,
+					{
+						component: entry.component,
+						name: entry.name,
+						tensor: descriptor,
+						bytes: entry.bytes,
+					},
+				],
+			}
+		},
+		{ offset: 0, records: [] },
+	)
+	const clipRecords = packed.records.filter((record) => record.component === 'clip')
+	const unetRecords = packed.records.filter((record) => record.component === 'unet')
+	const vaeRecords = packed.records.filter((record) => record.component === 'vae')
+	const clipMap = new Map(clipRecords.map((record) => [record.name, record.tensor] as const))
+	const unetMap = new Map(unetRecords.map((record) => [record.name, record.tensor] as const))
+	const vaeMap = new Map(vaeRecords.map((record) => [record.name, record.tensor] as const))
+	if (
+		clipMap.size !== clipRecords.length ||
+		unetMap.size !== unetRecords.length ||
+		vaeMap.size !== vaeRecords.length
+	) {
+		throw new InferError('Duplicate canonical tensor name in diffuser checkpoint.', {
+			code: 'FORMAT',
+		})
+	}
+	const weightsLength = alignOffset(packed.offset, DIFFUSER_ALIGNMENT)
+	const weights: DiffuserWeights = {
+		clip: clipMap,
+		unet: unetMap,
+		vae: vaeMap,
+		length: weightsLength,
+	}
+	checkDiffuserWeights(architecture, weights, weightsLength)
+	const nonEmbeddingRecords = packed.records.filter(
+		(record) =>
+			record.component !== 'clip' ||
+			(record.name !== 'embeddings.token_embedding.weight' &&
+				record.name !== 'embeddings.position_embedding.weight'),
+	)
+	const maxTensorSpan: readonly [number, number] | undefined =
+		nonEmbeddingRecords.length === 0
+			? undefined
+			: nonEmbeddingRecords.reduce<readonly [number, number]>(
+					([bestRows, bestCols], record) => [
+						Math.max(bestRows, record.tensor.rows),
+						Math.max(bestCols, record.tensor.columns),
+					],
+					[1, 1],
+				)
+	const layout = computeDiffuserLayout(architecture, weightsLength, limit, maxTensorSpan)
+	const pages = Math.max(1, Math.ceil(layout.length / MEMORY_PAGE))
+	if (!Number.isSafeInteger(layout.length) || pages > KERNEL_PAGES) {
+		const minLayout = computeDiffuserLayout(architecture, weightsLength, 1, maxTensorSpan)
+		const minPages = Math.max(1, Math.ceil(minLayout.length / MEMORY_PAGE))
+		throw new InferError(
+			`Diffuser memory budget requires ${pages} WebAssembly pages (${layout.length} bytes), past the ${KERNEL_PAGES}-page limit at limit ${limit}.`,
+			{ code: minPages > KERNEL_PAGES ? 'FORMAT' : 'ARGUMENT', context: { limit, pages } },
+		)
+	}
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	const buffer = new Uint8Array(memory.buffer)
+	for (let index = 0; index < packed.records.length; index += 1) {
+		const record = packed.records[index]
+		if (record !== undefined) buffer.set(record.bytes, record.tensor.offset)
+	}
+	const context: DiffuserContext = { memory, strict, architecture, limit }
+	return [context, weights]
+}
+
+/**
+ * Loads a single-file GGUF/safetensors checkpoint or multi-file Hugging Face `DiffuserSource` into
+ * one `DIFFUSER_ALIGNMENT`-packed `WebAssembly.Memory` with OHWI-permuted spatial convolutions.
+ *
+ * @remarks
+ * Splits fused OpenCLIP `attn.in_proj_{weight,bias}` tensors into separate `q_proj`, `k_proj`, and
+ * `v_proj` entries, drops unused VAE encoder and `quant_conv` weights, computes a deterministic
+ * SHA-256 `Digest`, and extracts embedded `CLIPTokenizerOptions` when present (returning
+ * `undefined` for raw single-file checkpoints that omit tokenizer metadata). Thrown with `ARGUMENT`
+ * for invalid inputs, `ABORT` when cancelled, and `FORMAT` for malformed or incomplete checkpoints.
+ *
+ * @param source - A single-file `ByteSourceInterface` or multi-file `DiffuserSource`
+ * @param limit - The maximum output image side length in pixels
+ * @param strict - If `true`, disables relaxed math paths on the resulting context; if `false`, enables default execution
+ * @param signal - Cancels loading with the `ABORT` code
+ * @returns The loaded `[context, weights, digest, tokenizer]` tuple
+ *
+ * @example
+ * ```ts
+ * const [context, weights, digest, tokenizer] = await loadDiffuserSource(source, 512, true)
+ * weights.unet.has('conv_in.weight') // true
+ * ```
+ */
+export async function loadDiffuserSource(
+	source: ByteSourceInterface | DiffuserSource,
+	limit: number,
+	strict: boolean,
+	signal?: AbortSignal,
+): Promise<
+	readonly [
+		context: DiffuserContext,
+		weights: DiffuserWeights,
+		digest: Digest,
+		tokenizer: CLIPTokenizerOptions | undefined,
+	]
+> {
+	checkSignal(signal, 'The diffuser load')
+	if (!isPositiveInteger(limit) || !isBoolean(strict)) {
+		throw new InferError(
+			`Diffuser loading requires a positive integer limit (${String(limit)}) and boolean strict flag.`,
+			{ code: 'ARGUMENT', context: { limit, strict } },
+		)
+	}
+	if (isDiffuserSource(source)) {
+		const [clipConfigBytes, unetConfigBytes, vaeConfigBytes, scheduleBytes] = await Promise.all([
+			source.clip.config.read(0, source.clip.config.size, signal),
+			source.unet.config.read(0, source.unet.config.size, signal),
+			source.vae.config.read(0, source.vae.config.size, signal),
+			source.schedule === undefined
+				? Promise.resolve(undefined)
+				: source.schedule.read(0, source.schedule.size, signal),
+		])
+		checkSignal(signal, 'The diffuser load')
+		const clip = readCLIPArchitecture(clipConfigBytes)
+		const unet = readUNetArchitecture(unetConfigBytes)
+		const vae = readVAEArchitecture(vaeConfigBytes)
+		const parsedSchedule =
+			scheduleBytes === undefined ? undefined : readDiffuserScheduleOptions(scheduleBytes)
+		const scheduleRecord =
+			scheduleBytes === undefined || unet.guidance === undefined
+				? undefined
+				: readJSONRecord(decodeUTF8(scheduleBytes) ?? '', 'scheduler_config.json')
+		const schedule: DiffuserScheduleOptions =
+			parsedSchedule !== undefined
+				? scheduleRecord === undefined
+					? parsedSchedule
+					: {
+							...parsedSchedule,
+							steps:
+								Object.hasOwn(scheduleRecord, 'steps') && scheduleRecord['steps'] !== null
+									? parsedSchedule.steps
+									: 4,
+							guidance:
+								Object.hasOwn(scheduleRecord, 'guidance') && scheduleRecord['guidance'] !== null
+									? parsedSchedule.guidance
+									: 8,
+						}
+				: unet.guidance !== undefined
+					? {
+							prediction: 'epsilon',
+							timesteps: 1000,
+							start: 0.00085,
+							end: 0.012,
+							spacing: 'leading',
+							rescale: false,
+							steps: 4,
+							guidance: 8,
+						}
+					: unet.middle === undefined
+						? {
+								prediction: 'epsilon',
+								timesteps: 1000,
+								start: 0.00085,
+								end: 0.012,
+								spacing: 'trailing',
+								rescale: false,
+								steps: 1,
+								guidance: 1,
+							}
+						: unet.linear
+							? {
+									prediction: 'v',
+									timesteps: 1000,
+									start: 0.00085,
+									end: 0.012,
+									spacing: 'trailing',
+									rescale: false,
+									steps: 4,
+									guidance: 1,
+								}
+							: {
+									prediction: 'epsilon',
+									timesteps: 1000,
+									start: 0.00085,
+									end: 0.012,
+									spacing: 'linspace',
+									rescale: false,
+									steps: 20,
+									guidance: 7.5,
+								}
+		const tokenizer = await readCLIPTokenizerSource(source.tokenizer, signal)
+		const [rawClip, clipChunks] = await readDiffuserComponent(source.clip, signal)
+		const [rawUNet, unetChunks] = await readDiffuserComponent(source.unet, signal)
+		const [rawVAE, vaeChunks] = await readDiffuserComponent(source.vae, signal)
+		const digestChunks: readonly Uint8Array[] = [
+			clipConfigBytes,
+			...clipChunks,
+			unetConfigBytes,
+			...unetChunks,
+			vaeConfigBytes,
+			...vaeChunks,
+			...(scheduleBytes === undefined ? [] : [scheduleBytes]),
+			UTF8_ENCODER.encode(canonicalStringify(tokenizer)),
+		]
+		const hashed = digestChunks.reduce<SHA256State>((state, chunk) => {
+			const header = new Uint8Array(8)
+			new DataView(header.buffer).setBigUint64(0, BigInt(chunk.length), true)
+			return updateSHA256(updateSHA256(state, header), chunk)
+		}, SHA256_START)
+		const architecture: DiffuserArchitecture = { clip, unet, vae, schedule }
+		const [context, weights] = packDiffuserWeights(
+			architecture,
+			rawClip,
+			rawUNet,
+			rawVAE,
+			limit,
+			strict,
+		)
+		return [context, weights, finishSHA256(hashed), tokenizer]
+	}
+	if (!isByteSource(source)) {
+		throw new InferError(
+			'A diffuser source must be a ByteSourceInterface or DiffuserSource record.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const bytes = await source.read(0, source.size, signal)
+	const digest = await digestBytes(bytes)
+	checkSignal(signal, 'The diffuser load')
+	const isGGUF =
+		bytes.length >= 4 &&
+		new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === GGUF_MAGIC
+	if (isGGUF) {
+		const header = readGGUFHeader(bytes)
+		const architecture = inferDiffuserArchitecture(header.tensors, header.metadata)
+		const tokens = readMetadataStrings(header.metadata, 'tokenizer.ggml.tokens')
+		if (tokens !== undefined && tokens.length > 0 && new Set(tokens).size !== tokens.length) {
+			throw new InferError('The GGUF tokenizer.ggml.tokens vocabulary holds duplicate tokens.', {
+				code: 'FORMAT',
+				context: { size: tokens.length },
+			})
+		}
+		const embeddedBegin =
+			readMetadataInteger(header.metadata, 'tokenizer.ggml.bos_token_id') ?? architecture.clip.begin
+		const embeddedEnd =
+			readMetadataInteger(header.metadata, 'tokenizer.ggml.eos_token_id') ?? architecture.clip.end
+		const embeddedPad =
+			readMetadataInteger(header.metadata, 'tokenizer.ggml.padding_token_id') ??
+			architecture.clip.pad
+		if (tokens !== undefined && tokens.length > 0) {
+			if (
+				embeddedBegin < 0 ||
+				embeddedBegin >= tokens.length ||
+				embeddedEnd < 0 ||
+				embeddedEnd >= tokens.length ||
+				embeddedPad < 0 ||
+				embeddedPad >= tokens.length
+			) {
+				throw new InferError(
+					`The GGUF tokenizer boundary ids (begin ${embeddedBegin}, end ${embeddedEnd}, pad ${embeddedPad}) lie outside 0..${tokens.length - 1}.`,
+					{
+						code: 'FORMAT',
+						context: {
+							begin: embeddedBegin,
+							end: embeddedEnd,
+							pad: embeddedPad,
+							vocabulary: tokens.length,
+						},
+					},
+				)
+			}
+			if (embeddedBegin === embeddedEnd) {
+				throw new InferError(
+					`The GGUF tokenizer begin id ${embeddedBegin} matches its end id ${embeddedEnd}.`,
+					{
+						code: 'FORMAT',
+						context: { begin: embeddedBegin, end: embeddedEnd },
+					},
+				)
+			}
+		}
+		const tokenizer: CLIPTokenizerOptions | undefined =
+			tokens !== undefined && tokens.length > 0
+				? {
+						tokens,
+						merges: readMetadataStrings(header.metadata, 'tokenizer.ggml.merges') ?? [],
+						begin: embeddedBegin,
+						end: embeddedEnd,
+						pad: embeddedPad,
+						length: architecture.clip.length,
+					}
+				: undefined
+		const allTensors = header.tensors.map((tensor) => ({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			bytes: bytes.subarray(
+				header.offset + tensor.offset,
+				header.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		}))
+		const [context, weights] = packDiffuserWeights(
+			architecture,
+			allTensors,
+			allTensors,
+			allTensors,
+			limit,
+			strict,
+		)
+		return [context, weights, digest, tokenizer]
+	}
+	const [allTensors] = readDiffuserSafetensors(bytes)
+	const architecture = inferDiffuserArchitecture(allTensors)
+	const [context, weights] = packDiffuserWeights(
+		architecture,
+		allTensors,
+		allTensors,
+		allTensors,
+		limit,
+		strict,
+	)
+	return [context, weights, digest, undefined]
+}
+
+/**
+ * Computes the cumulative product of `(1 - beta_t)` (`alphas_cumprod`) in double precision over a
+ * scaled-linear diffusion beta schedule, with optional zero-terminal-SNR rescaling.
+ *
+ * @remarks
+ * Interpolates `sqrt(beta_t)` linearly from `sqrt(start)` to `sqrt(end)` over `0..timesteps - 1`,
+ * squares each term to obtain `beta_t`, and accumulates `prod(1 - beta_t)`. When `rescale` is
+ * `true`, rescales `sqrt(alpha_cumprod_t)` affinely so index `0` keeps its initial value and index
+ * `timesteps - 1` reaches `0`. Thrown with the `ARGUMENT` code when schedule bounds are invalid.
+ *
+ * @param options - The diffusion schedule options
+ * @returns The double-precision `alphas_cumprod` array of length `options.timesteps`
+ *
+ * @example
+ * ```ts
+ * const alphas = computeDiffuserAlphas({
+ * 	prediction: 'epsilon',
+ * 	timesteps: 1000,
+ * 	start: 0.00085,
+ * 	end: 0.012,
+ * 	spacing: 'linspace',
+ * 	rescale: false,
+ * 	steps: 20,
+ * 	guidance: 7.5,
+ * })
+ * alphas.length // 1000
+ * ```
+ */
+export function computeDiffuserAlphas(options: DiffuserScheduleOptions): Float64Array<ArrayBuffer> {
+	const { timesteps, start, end, rescale } = options
+	if (
+		!isPositiveInteger(timesteps) ||
+		!isPositiveNumber(start) ||
+		start >= 1 ||
+		!isPositiveNumber(end) ||
+		end >= 1 ||
+		end < start
+	) {
+		throw new InferError(
+			`Diffuser schedule requires positive timesteps (${String(timesteps)}) and 0 < start (${String(start)}) <= end (${String(end)}) < 1.`,
+			{ code: 'ARGUMENT', context: { timesteps, start, end } },
+		)
+	}
+	const sqrtStart = Math.sqrt(start)
+	const sqrtEnd = Math.sqrt(end)
+	const span = timesteps > 1 ? timesteps - 1 : 1
+	const base = new Float64Array(timesteps)
+	let product = 1
+	for (let t = 0; t < timesteps; t += 1) {
+		const frac = timesteps === 1 ? 0 : t / span
+		const sqrtBeta = sqrtStart + frac * (sqrtEnd - sqrtStart)
+		product *= 1 - sqrtBeta * sqrtBeta
+		base[t] = product
+	}
+	if (!rescale) return base
+	const firstSqrt = Math.sqrt(base[0] ?? 1)
+	const lastSqrt = Math.sqrt(base[timesteps - 1] ?? 0)
+	const denom = firstSqrt - lastSqrt
+	const rescaled = new Float64Array(timesteps)
+	for (let t = 0; t < timesteps; t += 1) {
+		const shifted = Math.sqrt(base[t] ?? 0) - lastSqrt
+		const scaled = denom === 0 ? 0 : (shifted * firstSqrt) / denom
+		rescaled[t] = scaled * scaled
+	}
+	return rescaled
+}
+
+/**
+ * Computes the descending discrete training timesteps selected by a diffusion schedule spacing rule
+ * (`leading`, `linspace`, or `trailing`).
+ *
+ * @remarks
+ * Mirrors Diffusers `timestep_spacing` conventions: `leading` steps by `floor(T / steps)` from
+ * `(steps - 1) * ratio` down to `0`; `linspace` rounds evenly from `T - 1` down to `0` (`[T - 1]`
+ * for a single step); `trailing` rounds `T - i * (T / steps) - 1` from `T - 1` downward. Thrown
+ * with the `ARGUMENT` code when `steps` is not an integer in `1..options.timesteps`.
+ *
+ * @param options - The diffusion schedule options
+ * @param steps - The denoising step count
+ * @returns The ordered descending timestep indices
+ *
+ * @example
+ * ```ts
+ * computeScheduleTimesteps({ ...schedule, timesteps: 1000, spacing: 'trailing' }, 4) // [999, 749, 499, 249]
+ * ```
+ */
+export function computeScheduleTimesteps(
+	options: DiffuserScheduleOptions,
+	steps: number,
+): readonly number[] {
+	const { timesteps, spacing } = options
+	if (!isPositiveInteger(timesteps) || !isPositiveInteger(steps) || steps > timesteps) {
+		throw new InferError(
+			`Schedule step count ${String(steps)} must be an integer from 1 to ${String(timesteps)}.`,
+			{ code: 'ARGUMENT', context: { steps, timesteps } },
+		)
+	}
+	if (spacing === 'leading') {
+		const ratio = Math.floor(timesteps / steps)
+		return Array.from({ length: steps }, (_unused, index) => (steps - 1 - index) * ratio)
+	}
+	if (spacing === 'linspace') {
+		if (steps === 1) return [timesteps - 1]
+		return Array.from({ length: steps }, (_unused, index) =>
+			Math.round(((steps - 1 - index) * (timesteps - 1)) / (steps - 1)),
+		)
+	}
+	const ratio = timesteps / steps
+	return Array.from({ length: steps }, (_unused, index) =>
+		Math.max(0, Math.min(timesteps - 1, Math.round(timesteps - index * ratio) - 1)),
+	)
+}
+
+/**
+ * Builds exact precomputed `EulerDiscreteScheduler` coefficients (`scale` and `steps`) for
+ * `'epsilon'`, `'v'`, or `'sample'` predictions.
+ *
+ * @remarks
+ * Sets `scale` to `sqrt(sigma_0^2 + 1)` under `'leading'` spacing and `sigma_0` otherwise, and
+ * sets `noise` to `0` on every step. Thrown with the `ARGUMENT` code when `steps` or schedule
+ * bounds are invalid.
+ *
+ * @param options - The diffusion schedule options
+ * @param steps - Optional override for the step count. Default: `options.steps`
+ * @returns The Euler denoising schedule
+ *
+ * @example
+ * ```ts
+ * const schedule = buildEulerSteps(options, 4)
+ * schedule.steps.length // 4
+ * ```
+ */
+export function buildEulerSteps(
+	options: DiffuserScheduleOptions,
+	steps: number = options.steps,
+): DiffuserSchedule {
+	const alphas = computeDiffuserAlphas(options)
+	const timesteps = computeScheduleTimesteps(options, steps)
+	const sigmas = timesteps.map((t) => {
+		const alpha = Math.max(alphas[t] ?? 0, 1e-12)
+		return Math.sqrt((1 - alpha) / alpha)
+	})
+	const sigma0 = sigmas[0] ?? 1
+	const scale = options.spacing === 'leading' ? Math.hypot(sigma0, 1) : sigma0
+	const built: readonly DiffuserStep[] = timesteps.map((timestep, index) => {
+		const sigma = sigmas[index] ?? 1
+		const sigmaNext = index + 1 < timesteps.length ? (sigmas[index + 1] ?? 0) : 0
+		const dt = sigmaNext - sigma
+		const sigmaSq = sigma * sigma
+		const denom = Math.sqrt(sigmaSq + 1)
+		const input = 1 / denom
+		if (options.prediction === 'v') {
+			return {
+				timestep,
+				input,
+				state: 1 + (dt * sigma) / (sigmaSq + 1),
+				output: dt / denom,
+				noise: 0,
+			}
+		}
+		if (options.prediction === 'sample') {
+			return {
+				timestep,
+				input,
+				state: 1 + dt / sigma,
+				output: -dt / sigma,
+				noise: 0,
+			}
+		}
+		return {
+			timestep,
+			input,
+			state: 1,
+			output: dt,
+			noise: 0,
+		}
+	})
+	return { scale, steps: built }
+}
+
+/**
+ * Builds exact precomputed deterministic DDIM (`eta = 0`) coefficients (`scale` and `steps`) for
+ * `'epsilon'`, `'v'`, or `'sample'` predictions.
+ *
+ * @remarks
+ * Uses unit initial noise scale (`scale = 1`), unit model input scaling (`input = 1`), and zero
+ * injected noise (`noise = 0`). Thrown with the `ARGUMENT` code when `steps` or schedule bounds are
+ * invalid.
+ *
+ * @param options - The diffusion schedule options
+ * @param steps - Optional override for the step count. Default: `options.steps`
+ * @returns The DDIM denoising schedule
+ *
+ * @example
+ * ```ts
+ * const schedule = buildDDIMSteps(options, 20)
+ * schedule.scale // 1
+ * ```
+ */
+export function buildDDIMSteps(
+	options: DiffuserScheduleOptions,
+	steps: number = options.steps,
+): DiffuserSchedule {
+	const alphas = computeDiffuserAlphas(options)
+	const timesteps = computeScheduleTimesteps(options, steps)
+	const built: readonly DiffuserStep[] = timesteps.map((timestep, index) => {
+		const alpha = alphas[timestep] ?? 0
+		const nextTimestep = timesteps[index + 1]
+		const alphaPrev = nextTimestep === undefined ? 1 : (alphas[nextTimestep] ?? 1)
+		const a = Math.sqrt(alpha)
+		const b = Math.sqrt(1 - alpha)
+		const aPrev = Math.sqrt(alphaPrev)
+		const bPrev = Math.sqrt(1 - alphaPrev)
+		if (options.prediction === 'v') {
+			return {
+				timestep,
+				input: 1,
+				state: aPrev * a + bPrev * b,
+				output: bPrev * a - aPrev * b,
+				noise: 0,
+			}
+		}
+		if (options.prediction === 'sample') {
+			const safeB = Math.max(b, 1e-12)
+			return {
+				timestep,
+				input: 1,
+				state: bPrev / safeB,
+				output: aPrev - (bPrev * a) / safeB,
+				noise: 0,
+			}
+		}
+		const safeA = Math.max(a, 1e-12)
+		return {
+			timestep,
+			input: 1,
+			state: aPrev / safeA,
+			output: bPrev - (aPrev * b) / safeA,
+			noise: 0,
+		}
+	})
+	return { scale: 1, steps: built }
+}
+
+/**
+ * Builds exact precomputed Latent Consistency Model (`LCMScheduler`) coefficients (`scale` and
+ * `steps`) with boundary skip/output scaling and intermediate ancestral noise.
+ *
+ * @remarks
+ * Composes `denoised = c_out * x_0 + c_skip * x` with `c_skip = 0.25 / ((10*t)^2 + 0.25)` and
+ * `c_out = 10*t / sqrt((10*t)^2 + 0.25)`. Non-final steps scale `denoised` by `sqrt(alpha_prev)`
+ * and add `noise = sqrt(1 - alpha_prev)`, while the final step outputs `denoised` with `noise = 0`.
+ * Thrown with the `ARGUMENT` code when `steps` or schedule bounds are invalid.
+ *
+ * @param options - The diffusion schedule options
+ * @param steps - Optional override for the step count. Default: `options.steps`
+ * @returns The LCM denoising schedule
+ *
+ * @example
+ * ```ts
+ * const schedule = buildLCMSteps(options, 4)
+ * schedule.steps.at(-1)?.noise // 0
+ * ```
+ */
+export function buildLCMSteps(
+	options: DiffuserScheduleOptions,
+	steps: number = options.steps,
+): DiffuserSchedule {
+	const alphas = computeDiffuserAlphas(options)
+	if (!isPositiveInteger(steps) || steps > options.timesteps) {
+		throw new InferError(
+			`Schedule step count ${String(steps)} must be an integer from 1 to ${String(options.timesteps)}.`,
+			{ code: 'ARGUMENT', context: { steps, timesteps: options.timesteps } },
+		)
+	}
+	const originalSteps = Math.min(options.timesteps, Math.max(50, steps))
+	const k = Math.max(1, Math.floor(options.timesteps / originalSteps))
+	const origin = Array.from({ length: originalSteps }, (_unused, idx) =>
+		Math.min(options.timesteps - 1, (originalSteps - idx) * k - 1),
+	)
+	const timesteps = Array.from(
+		{ length: steps },
+		(_unused, index) => origin[Math.floor((index * originalSteps) / steps)] ?? 0,
+	)
+	const built: readonly DiffuserStep[] = timesteps.map((timestep, index) => {
+		const alpha = alphas[timestep] ?? 0
+		const a = Math.sqrt(alpha)
+		const b = Math.sqrt(1 - alpha)
+		const scaledT = 10 * timestep
+		const denom = scaledT * scaledT + 0.25
+		const cSkip = 0.25 / denom
+		const cOut = scaledT / Math.sqrt(denom)
+		const safeA = Math.max(a, 1e-12)
+		const x0State = options.prediction === 'v' ? a : options.prediction === 'sample' ? 0 : 1 / safeA
+		const x0Output =
+			options.prediction === 'v' ? -b : options.prediction === 'sample' ? 1 : -b / safeA
+		const denoisedState = cOut * x0State + cSkip
+		const denoisedOutput = cOut * x0Output
+		const nextTimestep = timesteps[index + 1]
+		if (nextTimestep === undefined) {
+			return {
+				timestep,
+				input: 1,
+				state: denoisedState,
+				output: denoisedOutput,
+				noise: 0,
+			}
+		}
+		const alphaPrev = alphas[nextTimestep] ?? 1
+		const aPrev = Math.sqrt(alphaPrev)
+		const bPrev = Math.sqrt(1 - alphaPrev)
+		return {
+			timestep,
+			input: 1,
+			state: aPrev * denoisedState,
+			output: aPrev * denoisedOutput,
+			noise: bPrev,
+		}
+	})
+	return { scale: 1, steps: built }
+}
+
+/**
+ * Resolves the effective `DiffuserSchedule` for a generation request from explicit schedule
+ * overrides or the model architecture defaults.
+ *
+ * @remarks
+ * Uses `request.schedule` directly when supplied (refusing empty or invalid schedules with the
+ * `ARGUMENT` code). Otherwise picks `buildLCMSteps` when `architecture.unet.guidance` is defined,
+ * `buildEulerSteps` when `architecture.schedule.spacing === 'trailing'`, and `buildDDIMSteps` for
+ * all remaining checkpoints.
+ *
+ * @param architecture - The diffusion model architecture
+ * @param request - The generation request
+ * @returns The resolved denoising schedule
+ *
+ * @example
+ * ```ts
+ * const schedule = resolveDiffuserSchedule(architecture, { prompt: 'sunrise', steps: 4 })
+ * schedule.steps.length // 4
+ * ```
+ */
+export function resolveDiffuserSchedule(
+	architecture: DiffuserArchitecture,
+	request: DiffuserRequest,
+): DiffuserSchedule {
+	if (request.schedule !== undefined) {
+		if (!isDiffuserSchedule(request.schedule) || request.schedule.steps.length === 0) {
+			throw new InferError('Request schedule must be a non-empty valid DiffuserSchedule.', {
+				code: 'ARGUMENT',
+			})
+		}
+		return request.schedule
+	}
+	const steps = request.steps ?? architecture.schedule.steps
+	if (architecture.unet.guidance !== undefined) {
+		return buildLCMSteps(architecture.schedule, steps)
+	}
+	if (architecture.schedule.spacing === 'trailing') {
+		return buildEulerSteps(architecture.schedule, steps)
+	}
+	return buildDDIMSteps(architecture.schedule, steps)
+}
+
+/**
+ * Samples deterministic standard-normal single-precision noise matching `DIFFUSER_SHADERS.noise`
+ * and `DIFFUSER_SHADERS.step` bit-for-bit across CPU and WebGPU.
+ *
+ * @remarks
+ * Evaluates 10-round Philox4x32 through `computeWGSLPhilox([block, step, stream, 0], [seed,
+ * DIFFUSER_NOISE_KEY])` and converts each word pair using the exact `WGSL_RANDOM` `sampleNormalPair`
+ * Box-Muller constants (`computeOpenFloat` and `computeUnitFloat`). Pass `DIFFUSER_NOISE_STREAM`
+ * (`0`, default) for initial latents and `DIFFUSER_STEP_STREAM` (`1`) for per-step ancestral noise.
+ * Thrown with the `ARGUMENT` code when any parameter is outside its unsigned 32-bit or non-negative
+ * integer range.
+ *
+ * @param count - The number of standard-normal floats to sample
+ * @param seed - The unsigned 32-bit random seed
+ * @param step - The unsigned 32-bit step index. Default: `0`
+ * @param stream - The unsigned 32-bit stream domain separator. Default: `DIFFUSER_NOISE_STREAM`
+ * @returns The sampled `Float32Array` of length `count`
+ *
+ * @example
+ * ```ts
+ * sampleDiffuserNoise(16, 42).length // 16
+ * ```
+ */
+export function sampleDiffuserNoise(
+	count: number,
+	seed: number,
+	step = 0,
+	stream: number = DIFFUSER_NOISE_STREAM,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(count) ||
+		!isSeed(seed) ||
+		!isNonNegativeInteger(step) ||
+		step > SEED_LIMIT ||
+		!isNonNegativeInteger(stream) ||
+		stream > SEED_LIMIT
+	) {
+		throw new InferError(
+			`Noise sampling requires non-negative count (${String(count)}) and unsigned 32-bit seed (${String(seed)}), step (${String(step)}), and stream (${String(stream)}).`,
+			{ code: 'ARGUMENT', context: { count, seed, step, stream } },
+		)
+	}
+	const output = new Float32Array(count)
+	const blocks = Math.ceil(count / 4)
+	const key = [seed >>> 0, DIFFUSER_NOISE_KEY] as const
+	for (let block = 0; block < blocks; block += 1) {
+		const [w0, w1, w2, w3] = computeWGSLPhilox([block >>> 0, step >>> 0, stream >>> 0, 0], key)
+		const base = block * 4
+		const open0 = Math.fround((Math.fround(w0 >>> 9) + 0.5) * 1.1920928955078125e-7)
+		const unit0 = Math.fround(Math.fround(w1 >>> 8) * 5.960464477539063e-8)
+		const radius0 = Math.fround(Math.sqrt(Math.fround(-2.0 * Math.fround(Math.log(open0)))))
+		const angle0 = Math.fround(6.283185307179586 * unit0)
+		output[base] = Math.fround(radius0 * Math.fround(Math.cos(angle0)))
+		if (base + 1 < count) {
+			output[base + 1] = Math.fround(radius0 * Math.fround(Math.sin(angle0)))
+		}
+		if (base + 2 < count) {
+			const open1 = Math.fround((Math.fround(w2 >>> 9) + 0.5) * 1.1920928955078125e-7)
+			const unit1 = Math.fround(Math.fround(w3 >>> 8) * 5.960464477539063e-8)
+			const radius1 = Math.fround(Math.sqrt(Math.fround(-2.0 * Math.fround(Math.log(open1)))))
+			const angle1 = Math.fround(6.283185307179586 * unit1)
+			output[base + 2] = Math.fround(radius1 * Math.fround(Math.cos(angle1)))
+			if (base + 3 < count) {
+				output[base + 3] = Math.fround(radius1 * Math.fround(Math.sin(angle1)))
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Computes a sinusoidal timestep or LCM guidance embedding vector in single precision.
+ *
+ * @remarks
+ * Evaluates `angle_i = value * exp(-ln(10000) * i / (dimension / 2 - downscaleFreqShift))` for
+ * `0 <= i < dimension / 2`. Standard UNet timestep embeddings use `flipSinToCos = true` (`[cos,
+ * sin]`) and `downscaleFreqShift = 0`; LCM guidance embeddings (`(guidance - 1) * 1000`) use
+ * `flipSinToCos = false` (`[sin, cos]`) and `downscaleFreqShift = 1`. Thrown with the `ARGUMENT`
+ * code when `dimension` is not a positive even integer or `dimension / 2 - downscaleFreqShift <= 0`.
+ *
+ * @param value - The scalar timestep or scaled guidance value
+ * @param dimension - The even output vector width
+ * @param flipSinToCos - If `true`, outputs `[cos, sin]`; if `false`, outputs `[sin, cos]`. Default: `true`
+ * @param downscaleFreqShift - Subtracted from `dimension / 2` in the frequency denominator. Default: `0`
+ * @returns The sinusoidal embedding vector of length `dimension`
+ *
+ * @example
+ * ```ts
+ * computeTimestepEmbedding(500, 320, true, 0).length // 320
+ * ```
+ */
+export function computeTimestepEmbedding(
+	value: number,
+	dimension: number,
+	flipSinToCos = true,
+	downscaleFreqShift = 0,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isFiniteNumber(value) ||
+		!isPositiveInteger(dimension) ||
+		dimension % 2 !== 0 ||
+		!isBoolean(flipSinToCos) ||
+		!isFiniteNumber(downscaleFreqShift) ||
+		dimension / 2 - downscaleFreqShift <= 0
+	) {
+		throw new InferError(
+			`Sinusoidal embedding requires a finite value, positive even dimension (${String(dimension)}), and valid frequency shift (${String(downscaleFreqShift)}).`,
+			{ code: 'ARGUMENT', context: { value, dimension, downscaleFreqShift } },
+		)
+	}
+	const half = dimension / 2
+	const denom = half - downscaleFreqShift
+	const scale = -Math.log(10_000) / denom
+	const output = new Float32Array(dimension)
+	for (let i = 0; i < half; i += 1) {
+		const angle = value * Math.exp(scale * i)
+		output[i] = Math.fround(flipSinToCos ? Math.cos(angle) : Math.sin(angle))
+	}
+	for (let i = 0; i < half; i += 1) {
+		const angle = value * Math.exp(scale * i)
+		output[half + i] = Math.fround(flipSinToCos ? Math.sin(angle) : Math.cos(angle))
+	}
+	return output
+}
+
+/**
+ * Builds the complete 65,536-entry IEEE 754 `F16` to `F32` lookup table for zero-ULP CPU weight
+ * band widening.
+ *
+ * @returns A 65,536-element `Float32Array` where entry `bits` equals `widenHalf(bits)`
+ *
+ * @example
+ * ```ts
+ * buildHalfTable()[0x3c00] // 1
+ * ```
+ */
+export function buildHalfTable(): Float32Array<ArrayBuffer> {
+	const table = new Float32Array(65_536)
+	for (let bits = 0; bits < 65_536; bits += 1) {
+		table[bits] = widenHalf(bits)
+	}
+	return table
+}
+
+/**
+ * Checks a `DiffuserOptions` bag before constructing a `Diffuser` or `GraphicsDiffuser`, throwing
+ * an `InferError` with the `ARGUMENT` code when any field, tokenizer match, digest, or memory size
+ * is invalid.
+ *
+ * @param options - The diffuser construction options
+ *
+ * @example
+ * ```ts
+ * checkDiffuserOptions({ context, weights, tokenizer, digest })
+ * ```
+ */
+export function checkDiffuserOptions(options: DiffuserOptions): void {
+	if (!isRecord(options)) {
+		throw new InferError(
+			`A diffuser refuses its options: options is of type ${typeof options}, not a record.`,
+			{ code: 'ARGUMENT', context: { options: typeof options } },
+		)
+	}
+	const { context, weights, tokenizer, digest } = options
+	const validContext =
+		isRecord(context) &&
+		context.memory instanceof WebAssembly.Memory &&
+		(context.module === undefined || context.module instanceof WebAssembly.Module) &&
+		isBoolean(context.strict) &&
+		isPositiveInteger(context.limit) &&
+		isRecord(context.architecture) &&
+		isRecord(context.architecture.clip) &&
+		isRecord(context.architecture.unet) &&
+		isRecord(context.architecture.vae) &&
+		isRecord(context.architecture.schedule)
+	const validWeights =
+		isRecord(weights) &&
+		isMap(weights.clip) &&
+		isMap(weights.unet) &&
+		isMap(weights.vae) &&
+		isNonNegativeInteger(weights.length)
+	const validTokenizer = isCLIPTokenizer(tokenizer)
+	const maxTensorSpan: readonly [number, number] | undefined = validWeights
+		? [
+				...[...weights.clip.entries()]
+					.filter(
+						([name]) =>
+							name !== 'embeddings.token_embedding.weight' &&
+							name !== 'embeddings.position_embedding.weight',
+					)
+					.map(([, tensor]) => tensor),
+				...weights.unet.values(),
+				...weights.vae.values(),
+			].reduce<readonly [number, number] | undefined>((best, tensor) => {
+				if (
+					!isRecord(tensor) ||
+					!isPositiveInteger(tensor.rows) ||
+					!isPositiveInteger(tensor.columns)
+				) {
+					return best
+				}
+				return best === undefined
+					? [tensor.rows, tensor.columns]
+					: [Math.max(best[0], tensor.rows), Math.max(best[1], tensor.columns)]
+			}, undefined)
+		: undefined
+	const needed =
+		validContext && validWeights
+			? computeDiffuserLayout(context.architecture, weights.length, context.limit, maxTensorSpan)
+					.length
+			: 0
+	const actualBytes = validContext ? context.memory.buffer.byteLength : 0
+	checkFaults(
+		[
+			[
+				{ context: validContext },
+				validContext,
+				'context must hold memory, strict, architecture, and limit',
+			],
+			[
+				{ weights: validWeights },
+				validWeights,
+				'weights must hold clip, unet, and vae maps with length',
+			],
+			[
+				{ tokenizer: validTokenizer },
+				validTokenizer,
+				'tokenizer must satisfy CLIPTokenizerInterface',
+			],
+			[
+				{
+					vocabulary: validTokenizer ? tokenizer.vocabulary : undefined,
+					expected: validContext ? context.architecture.clip.vocabulary : undefined,
+				},
+				!validContext ||
+					!validTokenizer ||
+					tokenizer.vocabulary === context.architecture.clip.vocabulary,
+				'tokenizer vocabulary size does not match clip architecture vocabulary',
+			],
+			[
+				{
+					length: validTokenizer ? tokenizer.length : undefined,
+					expected: validContext ? context.architecture.clip.length : undefined,
+				},
+				!validContext || !validTokenizer || tokenizer.length === context.architecture.clip.length,
+				'tokenizer sequence length does not match clip architecture length',
+			],
+			[
+				{
+					context: validContext ? context.architecture.unet.context : undefined,
+					dimension: validContext ? context.architecture.clip.dimension : undefined,
+				},
+				!validContext || context.architecture.unet.context === context.architecture.clip.dimension,
+				'UNet cross-attention context width does not match CLIP dimension',
+			],
+			[
+				{
+					unet: validContext ? context.architecture.unet.channels : undefined,
+					vae: validContext ? context.architecture.vae.channels : undefined,
+				},
+				!validContext || context.architecture.unet.channels === context.architecture.vae.channels,
+				'UNet latent channel count does not match VAE latent channel count',
+			],
+			[
+				{ digest },
+				isString(digest) && SHA256_PATTERN.test(digest),
+				`digest is ${isString(digest) ? quoteFaultText(digest) : `of type ${typeof digest}`}, not 64 lowercase hexadecimal characters`,
+			],
+			[
+				{ bytes: actualBytes, needed },
+				!validContext || !validWeights || actualBytes >= needed,
+				`memory holds ${actualBytes} bytes, fewer than the ${needed} required for weights and workspace at limit ${validContext ? context.limit : 0}`,
+			],
+		],
+		(named) => `A diffuser refuses its options: ${named}.`,
+	)
+}
+
+/**
+ * Checks a `DiffuserRequest` against a model's spatial stride, schedule bounds, and `limit`,
+ * throwing an `InferError` with the `ARGUMENT` code when any field is invalid.
+ *
+ * @remarks
+ * Requires `width` and `height` (defaulting to `limit`) to be positive multiples of
+ * `2^(vae.stages.length - 1) * 2^downsamples` within `limit`, `steps` within `1..schedule.timesteps`,
+ * `guidance` non-negative and finite, `seed` an unsigned 32-bit integer, and any explicit
+ * `schedule` to satisfy `isDiffuserSchedule` with at least one step.
+ *
+ * @param request - The generation request
+ * @param architecture - The diffusion model architecture
+ * @param limit - The maximum output side length in pixels
+ *
+ * @example
+ * ```ts
+ * checkDiffuserRequest({ prompt: 'a red apple', width: 512, height: 512 }, architecture, 512)
+ * ```
+ */
+export function checkDiffuserRequest(
+	request: DiffuserRequest,
+	architecture: DiffuserArchitecture,
+	limit: number,
+): void {
+	if (!isRecord(request)) {
+		throw new InferError(
+			`A diffuser refuses this request: request is of type ${typeof request}, not a record.`,
+			{ code: 'ARGUMENT', context: { request: typeof request } },
+		)
+	}
+	if (!isPositiveInteger(limit)) {
+		throw new InferError(
+			`A diffuser refuses this request: limit ${String(limit)} must be a positive integer.`,
+			{ code: 'ARGUMENT', context: { limit } },
+		)
+	}
+	const vaeFactor = 2 ** Math.max(0, architecture.vae.stages.length - 1)
+	const downsamples = architecture.unet.stages.filter((stage) => stage.downsample).length
+	const stride = vaeFactor * 2 ** downsamples
+	const width = request.width ?? limit
+	const height = request.height ?? limit
+	checkFaults(
+		[
+			[{ prompt: typeof request.prompt }, isString(request.prompt), 'prompt must be a string'],
+			[
+				{ negative: typeof request.negative },
+				request.negative === undefined || isString(request.negative),
+				'negative prompt must be a string when supplied',
+			],
+			[
+				{ width, limit, stride },
+				isPositiveInteger(width) && width <= limit && width % stride === 0,
+				`width ${String(width)} must be a positive multiple of ${stride} within limit ${limit}`,
+			],
+			[
+				{ height, limit, stride },
+				isPositiveInteger(height) && height <= limit && height % stride === 0,
+				`height ${String(height)} must be a positive multiple of ${stride} within limit ${limit}`,
+			],
+			[
+				{ steps: request.steps, timesteps: architecture.schedule.timesteps },
+				request.steps === undefined ||
+					(isPositiveInteger(request.steps) && request.steps <= architecture.schedule.timesteps),
+				`steps ${String(request.steps)} must be an integer from 1 to ${architecture.schedule.timesteps}`,
+			],
+			[
+				{ guidance: request.guidance },
+				request.guidance === undefined ||
+					(isFiniteNumber(request.guidance) && request.guidance >= 0),
+				`guidance ${String(request.guidance)} must be a non-negative finite number`,
+			],
+			[
+				{ seed: request.seed },
+				request.seed === undefined || isSeed(request.seed),
+				`seed ${String(request.seed)} must be an unsigned 32-bit integer`,
+			],
+			[
+				{ schedule: request.schedule !== undefined },
+				request.schedule === undefined ||
+					(isDiffuserSchedule(request.schedule) && request.schedule.steps.length > 0),
+				'schedule must be a valid DiffuserSchedule with at least one step',
+			],
+			[
+				{ progress: typeof request.progress },
+				request.progress === undefined || isFunction(request.progress),
+				'progress must be a function when supplied',
+			],
+			[
+				{ signal: typeof request.signal },
+				request.signal === undefined || isTimeoutSignal(request.signal),
+				'signal must be an AbortSignal when supplied',
+			],
+		],
+		(named) => `A diffuser refuses this request: ${named}.`,
+	)
+}
+
+/**
+ * Computes two-pass double-precision GroupNorm over NHWC `[pixels, channels]` activations with
+ * per-channel affine `weight` and `bias`.
+ *
+ * @remarks
+ * Uses exact two-pass centered variance in FP64 accumulation to prevent catastrophic cancellation
+ * and match `DIFFUSER_SHADERS.groupnorm`. Note that UNet `SpatialTransformer` outer GroupNorm uses
+ * `epsilon = 1e-6`, while ResNet GroupNorm uses `unet.epsilon`. Callers compose `computeSiLU`
+ * separately when an activation follows normalization. Thrown with the `ARGUMENT` code when shapes
+ * or group divisibility are invalid.
+ *
+ * @param input - The NHWC input activations of length at least `pixels * channels`
+ * @param weight - The per-channel gain vector of length at least `channels`
+ * @param bias - The per-channel bias vector of length at least `channels`
+ * @param pixels - The spatial pixel count (`height * width`)
+ * @param channels - The channel count, divisible by `groups`
+ * @param groups - The positive group count
+ * @param epsilon - The non-negative variance stabilization constant
+ * @returns The normalized NHWC `Float32Array` of length `pixels * channels`
+ *
+ * @example
+ * ```ts
+ * computeGroupNorm(input, weight, bias, 16, 8, 4, 1e-5).length // 128
+ * ```
+ */
+export function computeGroupNorm(
+	input: Float32Array,
+	weight: Float32Array,
+	bias: Float32Array,
+	pixels: number,
+	channels: number,
+	groups: number,
+	epsilon: number,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(pixels) ||
+		!isPositiveInteger(channels) ||
+		!isPositiveInteger(groups) ||
+		channels % groups !== 0 ||
+		!isFiniteNumber(epsilon) ||
+		epsilon < 0 ||
+		input.length < pixels * channels ||
+		weight.length < channels ||
+		bias.length < channels
+	) {
+		throw new InferError(
+			`GroupNorm requires pixels (${String(pixels)}) >= 0, channels (${String(channels)}) divisible by groups (${String(groups)}), and matching buffer lengths.`,
+			{ code: 'ARGUMENT', context: { pixels, channels, groups, epsilon } },
+		)
+	}
+	const output = new Float32Array(pixels * channels)
+	if (pixels === 0) return output
+	const groupSize = channels / groups
+	const count = pixels * groupSize
+	const means = new Float64Array(groups)
+	const invStds = new Float64Array(groups)
+	for (let g = 0; g < groups; g += 1) {
+		const cStart = g * groupSize
+		let sum = 0
+		for (let p = 0; p < pixels; p += 1) {
+			const row = p * channels + cStart
+			for (let c = 0; c < groupSize; c += 1) {
+				sum += input[row + c] ?? 0
+			}
+		}
+		const mean = sum / count
+		let sq = 0
+		for (let p = 0; p < pixels; p += 1) {
+			const row = p * channels + cStart
+			for (let c = 0; c < groupSize; c += 1) {
+				const diff = (input[row + c] ?? 0) - mean
+				sq += diff * diff
+			}
+		}
+		means[g] = mean
+		invStds[g] = 1 / Math.sqrt(sq / count + epsilon)
+	}
+	for (let p = 0; p < pixels; p += 1) {
+		const row = p * channels
+		for (let c = 0; c < channels; c += 1) {
+			const g = Math.floor(c / groupSize)
+			const normalized = ((input[row + c] ?? 0) - (means[g] ?? 0)) * (invStds[g] ?? 0)
+			output[row + c] = Math.fround(normalized * (weight[c] ?? 1) + (bias[c] ?? 0))
+		}
+	}
+	return output
+}
+
+/**
+ * Computes two-pass double-precision LayerNorm over `[rows, width]` activations with affine `weight`
+ * and `bias`.
+ *
+ * @remarks
+ * Matches `DIFFUSER_SHADERS.layernorm` and FP64 reference LayerNorm. Thrown with the `ARGUMENT` code
+ * when shapes or `epsilon` are invalid.
+ *
+ * @param input - The input rows of length at least `rows * width`
+ * @param weight - The gain vector of length at least `width`
+ * @param bias - The bias vector of length at least `width`
+ * @param rows - The row count
+ * @param width - The positive feature width
+ * @param epsilon - The non-negative variance stabilization constant
+ * @returns The normalized `Float32Array` of length `rows * width`
+ *
+ * @example
+ * ```ts
+ * computeLayerNorm(input, weight, bias, 4, 16, 1e-5).length // 64
+ * ```
+ */
+export function computeLayerNorm(
+	input: Float32Array,
+	weight: Float32Array,
+	bias: Float32Array,
+	rows: number,
+	width: number,
+	epsilon: number,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(rows) ||
+		!isPositiveInteger(width) ||
+		!isFiniteNumber(epsilon) ||
+		epsilon < 0 ||
+		input.length < rows * width ||
+		weight.length < width ||
+		bias.length < width
+	) {
+		throw new InferError(
+			`LayerNorm requires rows (${String(rows)}) >= 0, positive width (${String(width)}), and matching buffer lengths.`,
+			{ code: 'ARGUMENT', context: { rows, width, epsilon } },
+		)
+	}
+	const output = new Float32Array(rows * width)
+	for (let r = 0; r < rows; r += 1) {
+		const base = r * width
+		let sum = 0
+		for (let c = 0; c < width; c += 1) {
+			sum += input[base + c] ?? 0
+		}
+		const mean = sum / width
+		let sq = 0
+		for (let c = 0; c < width; c += 1) {
+			const diff = (input[base + c] ?? 0) - mean
+			sq += diff * diff
+		}
+		const invStd = 1 / Math.sqrt(sq / width + epsilon)
+		for (let c = 0; c < width; c += 1) {
+			const normalized = ((input[base + c] ?? 0) - mean) * invStd
+			output[base + c] = Math.fround(normalized * (weight[c] ?? 1) + (bias[c] ?? 0))
+		}
+	}
+	return output
+}
+
+/**
+ * Computes elementwise SiLU (`x / (1 + exp(-x))`) over a `Float32Array`.
+ *
+ * @param input - The input activations
+ * @returns A fresh `Float32Array` holding the SiLU-activated values
+ *
+ * @example
+ * ```ts
+ * computeSiLU(Float32Array.of(0))[0] // 0
+ * ```
+ */
+export function computeSiLU(input: Float32Array): Float32Array<ArrayBuffer> {
+	const output = new Float32Array(input.length)
+	for (let i = 0; i < input.length; i += 1) {
+		const x = input[i] ?? 0
+		output[i] = Math.fround(x * computeSigmoid(x, false))
+	}
+	return output
+}
+
+/**
+ * Computes elementwise ReLU (`max(x, 0)`) over a `Float32Array`.
+ *
+ * @param input - The input activations
+ * @returns A fresh `Float32Array` holding the ReLU-activated values
+ *
+ * @example
+ * ```ts
+ * computeReLU(Float32Array.of(-2, 3))[0] // 0
+ * ```
+ */
+export function computeReLU(input: Float32Array): Float32Array<ArrayBuffer> {
+	const output = new Float32Array(input.length)
+	for (let i = 0; i < input.length; i += 1) {
+		const x = input[i] ?? 0
+		output[i] = x > 0 ? x : 0
+	}
+	return output
+}
+
+/**
+ * Computes elementwise QuickGELU (`x / (1 + exp(-1.702 * x))`) over a `Float32Array`.
+ *
+ * @param input - The input activations
+ * @returns A fresh `Float32Array` holding the QuickGELU-activated values
+ *
+ * @example
+ * ```ts
+ * computeQuickGELU(Float32Array.of(0))[0] // 0
+ * ```
+ */
+export function computeQuickGELU(input: Float32Array): Float32Array<ArrayBuffer> {
+	const output = new Float32Array(input.length)
+	for (let i = 0; i < input.length; i += 1) {
+		const x = input[i] ?? 0
+		output[i] = Math.fround(x * computeSigmoid(1.702 * x, false))
+	}
+	return output
+}
+
+/**
+ * Computes elementwise exact Gaussian GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`) over a
+ * `Float32Array` using `computeWGSLErf`.
+ *
+ * @param input - The input activations
+ * @returns A fresh `Float32Array` holding the exact-GELU-activated values
+ *
+ * @example
+ * ```ts
+ * computeExactGELU(Float32Array.of(0))[0] // 0
+ * ```
+ */
+export function computeExactGELU(input: Float32Array): Float32Array<ArrayBuffer> {
+	const output = new Float32Array(input.length)
+	for (let i = 0; i < input.length; i += 1) {
+		const x = input[i] ?? 0
+		output[i] = Math.fround(0.5 * x * (1 + computeWGSLErf(x * Math.SQRT1_2)))
+	}
+	return output
+}
+
+/**
+ * Computes exact-`erf` GEGLU (`value * gelu(gate)`) over `[rows, 2 * inner]` activations, producing
+ * `[rows, inner]`.
+ *
+ * @remarks
+ * Pairs with `DIFFUSER_SHADERS.geglu` by evaluating `computeWGSLErf(gate * Math.SQRT1_2)` for every
+ * gate entry. Thrown with the `ARGUMENT` code when `rows`, `inner`, or `input.length` are invalid.
+ *
+ * @param input - The interleaved `[value, gate]` rows of length at least `rows * 2 * inner`
+ * @param rows - The row count
+ * @param inner - The output inner width per row
+ * @returns A fresh `Float32Array` of length `rows * inner`
+ *
+ * @example
+ * ```ts
+ * computeGEGLU(Float32Array.of(2, 0), 1, 1)[0] // 0
+ * ```
+ */
+export function computeGEGLU(
+	input: Float32Array,
+	rows: number,
+	inner: number,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(rows) ||
+		!isNonNegativeInteger(inner) ||
+		input.length < rows * inner * 2
+	) {
+		throw new InferError(
+			`GEGLU requires non-negative rows (${String(rows)}), inner (${String(inner)}), and input length >= ${rows * inner * 2}.`,
+			{ code: 'ARGUMENT', context: { rows, inner, length: input.length } },
+		)
+	}
+	const output = new Float32Array(rows * inner)
+	for (let r = 0; r < rows; r += 1) {
+		const inBase = r * inner * 2
+		const outBase = r * inner
+		for (let c = 0; c < inner; c += 1) {
+			const value = input[inBase + c] ?? 0
+			const gate = input[inBase + inner + c] ?? 0
+			const activated = 0.5 * gate * (1 + computeWGSLErf(gate * Math.SQRT1_2))
+			output[outBase + c] = Math.fround(value * activated)
+		}
+	}
+	return output
+}
+
+/**
+ * Upsamples an NHWC `[height, width, channels]` tensor by `2x` along both spatial axes using
+ * nearest-neighbor replication.
+ *
+ * @remarks
+ * Matches `DIFFUSER_SHADERS.upsample` (`(oy >> 1, ox >> 1)`). Thrown with the `ARGUMENT` code when
+ * dimensions or input length are invalid.
+ *
+ * @param input - The NHWC input tensor of length at least `height * width * channels`
+ * @param height - The input height
+ * @param width - The input width
+ * @param channels - The channel count
+ * @returns The upsampled NHWC `Float32Array` of length `height * 2 * width * 2 * channels`
+ *
+ * @example
+ * ```ts
+ * upsampleNearest2x(Float32Array.of(1, 2), 1, 1, 2).length // 8
+ * ```
+ */
+export function upsampleNearest2x(
+	input: Float32Array,
+	height: number,
+	width: number,
+	channels: number,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(height) ||
+		!isNonNegativeInteger(width) ||
+		!isNonNegativeInteger(channels) ||
+		input.length < height * width * channels
+	) {
+		throw new InferError(
+			`Nearest 2x upsample requires non-negative height (${String(height)}), width (${String(width)}), channels (${String(channels)}), and matching input length.`,
+			{ code: 'ARGUMENT', context: { height, width, channels, length: input.length } },
+		)
+	}
+	const outHeight = height * 2
+	const outWidth = width * 2
+	const output = new Float32Array(outHeight * outWidth * channels)
+	for (let oy = 0; oy < outHeight; oy += 1) {
+		const iy = oy >> 1
+		for (let ox = 0; ox < outWidth; ox += 1) {
+			const srcBase = (iy * width + (ox >> 1)) * channels
+			const dstBase = (oy * outWidth + ox) * channels
+			for (let c = 0; c < channels; c += 1) {
+				output[dstBase + c] = input[srcBase + c] ?? 0
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Concatenates two NHWC tensors (`[pixels, leftChannels]` and `[pixels, rightChannels]`) along the
+ * channel axis.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when counts are negative or either input array is shorter than
+ * its required slice.
+ *
+ * @param left - The leading channel tensor
+ * @param right - The trailing channel tensor
+ * @param pixels - The spatial pixel count
+ * @param leftChannels - The channel count of `left`
+ * @param rightChannels - The channel count of `right`
+ * @returns A fresh NHWC `Float32Array` of shape `[pixels, leftChannels + rightChannels]`
+ *
+ * @example
+ * ```ts
+ * concatChannels(Float32Array.of(1), Float32Array.of(2, 3), 1, 1, 2) // Float32Array [1, 2, 3]
+ * ```
+ */
+export function concatChannels(
+	left: Float32Array,
+	right: Float32Array,
+	pixels: number,
+	leftChannels: number,
+	rightChannels: number,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(pixels) ||
+		!isNonNegativeInteger(leftChannels) ||
+		!isNonNegativeInteger(rightChannels) ||
+		left.length < pixels * leftChannels ||
+		right.length < pixels * rightChannels
+	) {
+		throw new InferError(
+			`Channel concatenation requires non-negative dimensions and matching input buffer lengths.`,
+			{ code: 'ARGUMENT', context: { pixels, leftChannels, rightChannels } },
+		)
+	}
+	const stride = leftChannels + rightChannels
+	const output = new Float32Array(pixels * stride)
+	for (let p = 0; p < pixels; p += 1) {
+		const dst = p * stride
+		output.set(left.subarray(p * leftChannels, (p + 1) * leftChannels), dst)
+		output.set(right.subarray(p * rightChannels, (p + 1) * rightChannels), dst + leftChannels)
+	}
+	return output
+}
+
+/**
+ * Computes multi-head scaled dot-product attention (causal or full) over `[queryCount, heads *
+ * head]` queries and `[keyCount, heads * head]` keys and values.
+ *
+ * @remarks
+ * Uses max-subtracted double-precision softmax accumulation matching `DIFFUSER_SHADERS.attend` and
+ * the FP64 attention oracle. Thrown with the `ARGUMENT` code when dimensions or buffer lengths are
+ * invalid.
+ *
+ * @param queries - The query tensor `[queryCount, heads * head]`
+ * @param keys - The key tensor `[keyCount, heads * head]`
+ * @param values - The value tensor `[keyCount, heads * head]`
+ * @param queryCount - The query sequence length
+ * @param keyCount - The key/value sequence length
+ * @param heads - The positive attention head count
+ * @param head - The positive width per attention head
+ * @param causal - If `true`, masks keys with `keyIndex > queryIndex`; if `false`, attends all keys
+ * @returns The attended output tensor `[queryCount, heads * head]`
+ *
+ * @example
+ * ```ts
+ * attendDiffuser(q, k, v, 4, 4, 2, 8, false).length // 64
+ * ```
+ */
+export function attendDiffuser(
+	queries: Float32Array,
+	keys: Float32Array,
+	values: Float32Array,
+	queryCount: number,
+	keyCount: number,
+	heads: number,
+	head: number,
+	causal: boolean,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isNonNegativeInteger(queryCount) ||
+		!isNonNegativeInteger(keyCount) ||
+		!isPositiveInteger(heads) ||
+		!isPositiveInteger(head) ||
+		!isBoolean(causal)
+	) {
+		throw new InferError(
+			`Attention requires valid queryCount (${String(queryCount)}), keyCount (${String(keyCount)}), heads (${String(heads)}), and head (${String(head)}).`,
+			{ code: 'ARGUMENT', context: { queryCount, keyCount, heads, head } },
+		)
+	}
+	const width = heads * head
+	if (
+		queries.length < queryCount * width ||
+		keys.length < keyCount * width ||
+		values.length < keyCount * width
+	) {
+		throw new InferError('Attention input buffers are shorter than their declared dimensions.', {
+			code: 'ARGUMENT',
+			context: { queryCount, keyCount, width },
+		})
+	}
+	const output = new Float32Array(queryCount * width)
+	const scale = 1 / Math.sqrt(head)
+	for (let qi = 0; qi < queryCount; qi += 1) {
+		const limit = causal ? Math.min(keyCount, qi + 1) : keyCount
+		for (let h = 0; h < heads; h += 1) {
+			const hOff = h * head
+			const qBase = qi * width + hOff
+			const scores = new Float64Array(limit)
+			let peak = Number.NEGATIVE_INFINITY
+			for (let ki = 0; ki < limit; ki += 1) {
+				const kBase = ki * width + hOff
+				let dot = 0
+				for (let d = 0; d < head; d += 1) {
+					dot += (queries[qBase + d] ?? 0) * (keys[kBase + d] ?? 0)
+				}
+				const scaled = dot * scale
+				scores[ki] = scaled
+				if (scaled > peak) peak = scaled
+			}
+			const weights = new Float64Array(limit)
+			let sum = 0
+			for (let ki = 0; ki < limit; ki += 1) {
+				const w = Math.exp((scores[ki] ?? 0) - peak)
+				weights[ki] = w
+				sum += w
+			}
+			for (let d = 0; d < head; d += 1) {
+				let acc = 0
+				for (let ki = 0; ki < limit; ki += 1) {
+					acc += (weights[ki] ?? 0) * (values[ki * width + hOff + d] ?? 0)
+				}
+				output[qBase + d] = sum > 0 ? Math.fround(acc / sum) : 0
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Packs one horizontal strip (`outRowStart .. outRowStart + outRowCount - 1`) of NHWC `[height,
+ * width, channels]` patches into a contiguous OHWI-compatible im2col matrix of shape
+ * `[outRowCount * outWidth, kernelHeight * kernelWidth * channels]`.
+ *
+ * @remarks
+ * Copies contiguous `kx * channels` row segments directly with `Float32Array.set` and leaves
+ * out-of-bounds spatial positions zero-padded. Thrown with the `ARGUMENT` code when dimensions or
+ * input length are invalid.
+ *
+ * @param input - The NHWC input tensor `[height, width, channels]`
+ * @param height - The input height
+ * @param width - The input width
+ * @param channels - The input channel count
+ * @param kernelHeight - The kernel height
+ * @param kernelWidth - The kernel width
+ * @param stride - The positive spatial stride
+ * @param pad - The non-negative zero-padding count
+ * @param outRowStart - The first output row index in the strip
+ * @param outRowCount - The number of output rows to pack
+ * @param outWidth - The output row width
+ * @returns The packed im2col `Float32Array`
+ *
+ * @example
+ * ```ts
+ * packIm2ColStrip(input, 4, 4, 2, 3, 3, 1, 1, 0, 2, 4).length // 144
+ * ```
+ */
+export function packIm2ColStrip(
+	input: Float32Array,
+	height: number,
+	width: number,
+	channels: number,
+	kernelHeight: number,
+	kernelWidth: number,
+	stride: number,
+	pad: number,
+	outRowStart: number,
+	outRowCount: number,
+	outWidth: number,
+): Float32Array<ArrayBuffer> {
+	if (
+		!isPositiveInteger(height) ||
+		!isPositiveInteger(width) ||
+		!isPositiveInteger(channels) ||
+		!isPositiveInteger(kernelHeight) ||
+		!isPositiveInteger(kernelWidth) ||
+		!isPositiveInteger(stride) ||
+		!isNonNegativeInteger(pad) ||
+		!isNonNegativeInteger(outRowStart) ||
+		!isNonNegativeInteger(outRowCount) ||
+		!isPositiveInteger(outWidth) ||
+		input.length < height * width * channels
+	) {
+		throw new InferError('Invalid im2col strip dimensions or insufficient input buffer length.', {
+			code: 'ARGUMENT',
+			context: {
+				height,
+				width,
+				channels,
+				kernelHeight,
+				kernelWidth,
+				stride,
+				pad,
+				outRowStart,
+				outRowCount,
+				outWidth,
+			},
+		})
+	}
+	const colWidth = kernelHeight * kernelWidth * channels
+	const output = new Float32Array(outRowCount * outWidth * colWidth)
+	for (let r = 0; r < outRowCount; r += 1) {
+		const oy = outRowStart + r
+		for (let ox = 0; ox < outWidth; ox += 1) {
+			const rowBase = (r * outWidth + ox) * colWidth
+			const ixBase = ox * stride - pad
+			const kxStart = Math.max(0, -ixBase)
+			const kxEnd = Math.min(kernelWidth, width - ixBase)
+			if (kxStart >= kxEnd) continue
+			for (let kh = 0; kh < kernelHeight; kh += 1) {
+				const iy = oy * stride + kh - pad
+				if (iy < 0 || iy >= height) continue
+				const srcStart = (iy * width + ixBase + kxStart) * channels
+				const srcEnd = (iy * width + ixBase + kxEnd) * channels
+				const dstStart = rowBase + (kh * kernelWidth + kxStart) * channels
+				output.set(input.subarray(srcStart, srcEnd), dstStart)
+			}
+		}
+	}
+	return output
+}
+
+/**
+ * Converts NHWC `[height, width, 3]` decoded VAE floats into a clamped 8-bit RGB `Raster`.
+ *
+ * @remarks
+ * Maps `[0, 1]` directly for `AutoencoderTiny` (`tiny = true`) and maps `[-1, 1]` through
+ * `value * 0.5 + 0.5` for `AutoencoderKL` (`tiny = false`), clamping NaN and out-of-range values
+ * into `[0, 255]`. Thrown with the `ARGUMENT` code when dimensions or input length are invalid.
+ *
+ * @param decoded - The decoded NHWC RGB floats of length at least `width * height * 3`
+ * @param width - The positive output width in pixels
+ * @param height - The positive output height in pixels
+ * @param tiny - If `true`, treats `decoded` as `[0, 1]`; if `false`, maps `[-1, 1]` to `[0, 1]`
+ * @returns The clamped 8-bit RGB `Raster`
+ *
+ * @example
+ * ```ts
+ * rasterizeVAEOutput(Float32Array.of(-1, 0, 1), 1, 1, false).samples // Uint8Array [0, 128, 255]
+ * ```
+ */
+export function rasterizeVAEOutput(
+	decoded: Float32Array,
+	width: number,
+	height: number,
+	tiny: boolean,
+): Raster {
+	if (
+		!isPositiveInteger(width) ||
+		!isPositiveInteger(height) ||
+		!isBoolean(tiny) ||
+		decoded.length < width * height * 3
+	) {
+		throw new InferError(
+			`VAE rasterization requires positive width (${String(width)}), height (${String(height)}), and at least ${width * height * 3} samples.`,
+			{ code: 'ARGUMENT', context: { width, height, length: decoded.length } },
+		)
+	}
+	const total = width * height * 3
+	const samples = new Uint8Array(total)
+	for (let i = 0; i < total; i += 1) {
+		const raw = decoded[i] ?? 0
+		const unit = tiny ? raw : raw * 0.5 + 0.5
+		const clamped = Number.isNaN(unit) ? 0 : Math.min(1, Math.max(0, unit))
+		samples[i] = Math.round(clamped * 255)
+	}
+	return { width, height, samples }
+}
+
+/**
+ * Packs all tensors in `DiffuserWeights` into contiguous WebGPU weight banks of at most
+ * `min(DIFFUSER_BANK_LIMIT, limits.buffer)` bytes without splitting any tensor across banks, and
+ * computes `buildPassBinding`-aligned slices keyed by each tensor's `WebAssembly.Memory` offset.
+ *
+ * @remarks
+ * Every bank `[start, length]` starts at a 4-byte-aligned tensor offset in `context.memory` and
+ * rounds `length` up to a multiple of 4 bytes so `writeBuffer` and storage bindings stay within
+ * bounds. Every entry in `slices` carries `[binding, delta]` where `binding.buffer` is the bank
+ * index, `binding.offset` aligns to `limits.alignment`, `binding.size <= limits.binding`, and
+ * `delta` is the byte offset of the tensor inside `binding`. Thrown with the `DEVICE` code when a
+ * single tensor exceeds the bank cap or `limits.binding`, and `ARGUMENT` for invalid `limits`.
+ *
+ * @param weights - The packed diffusion weights
+ * @param limits - The target WebGPU device limits
+ * @returns The `[banks, slices]` tuple for WebGPU buffer creation and pass binding
+ *
+ * @example
+ * ```ts
+ * const [banks, slices] = planDiffuserBanks(weights, limits)
+ * banks.length >= 1 // true
+ * ```
+ */
+export function planDiffuserBanks(
+	weights: DiffuserWeights,
+	limits: DeviceLimits,
+): readonly [
+	banks: ReadonlyArray<readonly [start: number, length: number]>,
+	slices: ReadonlyMap<number, readonly [binding: PassBinding, delta: number]>,
+] {
+	if (
+		!isPositiveInteger(limits.buffer) ||
+		!isPositiveInteger(limits.binding) ||
+		!isPositiveInteger(limits.alignment)
+	) {
+		throw new InferError(
+			`Bank planning requires positive buffer (${String(limits.buffer)}), binding (${String(limits.binding)}), and alignment (${String(limits.alignment)}) limits.`,
+			{ code: 'ARGUMENT', context: { limits } },
+		)
+	}
+	const cap = Math.min(DIFFUSER_BANK_LIMIT, limits.buffer)
+	const allTensors = [...weights.clip.values(), ...weights.unet.values(), ...weights.vae.values()]
+	for (const tensor of allTensors) {
+		if (
+			!isNonNegativeInteger(tensor.offset) ||
+			tensor.offset % 4 !== 0 ||
+			!isPositiveInteger(tensor.bytes)
+		) {
+			throw new InferError(
+				`Bank planning requires every tensor to carry a 4-byte-aligned non-negative offset (${String(tensor.offset)}) and positive byte length (${String(tensor.bytes)}).`,
+				{ code: 'ARGUMENT', context: { offset: tensor.offset, bytes: tensor.bytes } },
+			)
+		}
+	}
+	const sorted = allTensors
+		.toSorted((left, right) => left.offset - right.offset || right.bytes - left.bytes)
+		.filter((tensor, index, list) => index === 0 || tensor.offset !== list[index - 1]?.offset)
+	if (sorted.length === 0) return [[], new Map()]
+	const grouped = sorted.reduce<{
+		readonly finalized: ReadonlyArray<{
+			readonly start: number
+			readonly end: number
+			readonly members: readonly DiffuserTensor[]
+		}>
+		readonly current:
+			| {
+					readonly start: number
+					readonly end: number
+					readonly members: readonly DiffuserTensor[]
+			  }
+			| undefined
+	}>(
+		(acc, tensor) => {
+			const tensorAligned = alignOffset(tensor.bytes, 4)
+			if (tensorAligned > cap) {
+				throw new InferError(
+					`A diffuser tensor of ${tensor.bytes} bytes passes the weight bank capacity of ${cap} bytes.`,
+					{ code: 'DEVICE', context: { offset: tensor.offset, bytes: tensor.bytes, cap } },
+				)
+			}
+			if (tensorAligned > limits.binding) {
+				throw new InferError(
+					`A diffuser tensor of ${tensorAligned} bytes passes the device binding limit of ${limits.binding} bytes.`,
+					{
+						code: 'DEVICE',
+						context: { offset: tensor.offset, bytes: tensor.bytes, binding: limits.binding },
+					},
+				)
+			}
+			const tensorEnd = alignOffset(tensor.offset + tensor.bytes, 4)
+			if (acc.current === undefined) {
+				return {
+					finalized: acc.finalized,
+					current: { start: tensor.offset, end: tensorEnd, members: [tensor] },
+				}
+			}
+			const candidateEnd = Math.max(acc.current.end, tensorEnd)
+			const candidateLen = candidateEnd - acc.current.start
+			const localStart = tensor.offset - acc.current.start
+			const alignedBindingSize = alignOffset((localStart % limits.alignment) + tensor.bytes, 4)
+			if (candidateLen <= cap && alignedBindingSize <= limits.binding) {
+				return {
+					finalized: acc.finalized,
+					current: {
+						start: acc.current.start,
+						end: candidateEnd,
+						members: [...acc.current.members, tensor],
+					},
+				}
+			}
+			return {
+				finalized: [...acc.finalized, acc.current],
+				current: { start: tensor.offset, end: tensorEnd, members: [tensor] },
+			}
+		},
+		{ finalized: [], current: undefined },
+	)
+	const completed =
+		grouped.current === undefined ? grouped.finalized : [...grouped.finalized, grouped.current]
+	const banks: ReadonlyArray<readonly [start: number, length: number]> = completed.map(
+		(bank) => [bank.start, alignOffset(bank.end - bank.start, 4)] as const,
+	)
+	const slices = new Map<number, readonly [binding: PassBinding, delta: number]>(
+		completed.flatMap((bank, bankIndex) =>
+			bank.members.map((tensor) => {
+				const localStart = tensor.offset - bank.start
+				const slice = buildPassBinding(bankIndex, localStart, localStart + tensor.bytes, limits)
+				return [tensor.offset, slice] as const
+			}),
+		),
+	)
+	return [banks, slices]
+}
+
+/**
+ * Reads every float parameter tensor of one diffusion safetensors file while validating and
+ * omitting non-parameter PyTorch buffers matched by `DIFFUSER_BUFFERS`.
+ *
+ * @remarks
+ * Validates the 8-byte little-endian header length, UTF-8 JSON object header, and data-section
+ * bounds. Entries whose name matches `DIFFUSER_BUFFERS` (such as `I64` `position_ids` or `F64`
+ * `ddim_alphas`) have their `dtype`, `shape`, and byte span validated against `SAFETENSORS_BYTES`
+ * and are returned in `dropped`; all other entries delegate to `readSafetensorsEntry` so real
+ * model weights with unsupported dtypes fail with the `FORMAT` code. All spans (kept and dropped
+ * together) are sorted and checked for byte-range overlap.
+ *
+ * @param weights - The safetensors file bytes
+ * @returns The float parameter tensors (viewing `weights` without copy) and dropped buffer names
+ *
+ * @example
+ * ```ts
+ * const [tensors, dropped] = readDiffuserSafetensors(bytes)
+ * tensors.length >= 0 && dropped.length >= 0 // true
+ * ```
+ */
+export function readDiffuserSafetensors(
+	weights: Uint8Array,
+): readonly [tensors: readonly CheckpointTensor[], dropped: readonly string[]] {
+	if (weights.length < 8) {
+		throw new InferError(
+			`The safetensors file holds ${weights.length} bytes, fewer than its 8-byte header length.`,
+			{ code: 'FORMAT', context: { size: weights.length } },
+		)
+	}
+	const length = new DataView(weights.buffer, weights.byteOffset, weights.byteLength).getBigUint64(
+		0,
+		true,
+	)
+	if (length > BigInt(Math.min(SAFETENSORS_HEADER_LIMIT, weights.length - 8))) {
+		throw new InferError(
+			`The safetensors header declares ${length} bytes, past the file or the ${SAFETENSORS_HEADER_LIMIT}-byte limit.`,
+			{ code: 'FORMAT', context: { length: String(length) } },
+		)
+	}
+	const start = 8 + Number(length)
+	const text = decodeUTF8(weights.subarray(8, start))
+	if (text === undefined) {
+		throw new InferError('The safetensors header is not well-formed UTF-8.', { code: 'FORMAT' })
+	}
+	const json = readJSONRecord(text, 'safetensors header')
+	const available = weights.length - start
+	const parsedEntries = Object.entries(json)
+		.filter(([name]) => name !== '__metadata__')
+		.map(([name, entry]) => {
+			if (DIFFUSER_BUFFERS.some((pattern) => name.search(pattern) !== -1)) {
+				const subject = `safetensors entry ${quoteFaultText(name)}`
+				if (!isRecord(entry)) {
+					throw new InferError(`The ${subject} is not an object.`, {
+						code: 'FORMAT',
+						context: { name },
+					})
+				}
+				const dtype = readJSONMember(
+					entry,
+					'dtype',
+					(value): value is keyof typeof SAFETENSORS_BYTES =>
+						isString(value) && Object.hasOwn(SAFETENSORS_BYTES, value),
+					subject,
+				)
+				const shape = readJSONMember(entry, 'shape', isIntegerList, subject)
+				const [first, last] = readJSONMember(
+					entry,
+					'data_offsets',
+					(value): value is readonly number[] => isIntegerList(value) && value.length === 2,
+					subject,
+				)
+				const begin = first ?? 0
+				const end = last ?? 0
+				const expected = computeElements(shape) * SAFETENSORS_BYTES[dtype]
+				if (begin < 0 || begin > end || end > available || end - begin !== expected) {
+					throw new InferError(
+						`The ${subject} spans data bytes ${begin} to ${end}; its ${dtype} shape [${shape.join(', ')}] needs ${expected} bytes within the ${available}-byte data section.`,
+						{ code: 'FORMAT', context: { name, begin, end, available } },
+					)
+				}
+				return { kind: 'dropped' as const, name, begin, end }
+			}
+			const parsed = readSafetensorsEntry(name, entry, available)
+			if (parsed.dimensions.length === 0 || !parsed.dimensions.every(isPositiveInteger)) {
+				throw new InferError(
+					`The safetensors entry ${quoteFaultText(name)} holds invalid dimensions [${parsed.dimensions.join(', ')}].`,
+					{ code: 'FORMAT', context: { name } },
+				)
+			}
+			const byteLength = computeTensorBytes(parsed)
+			const tensor: CheckpointTensor = {
+				name: parsed.name,
+				dimensions: parsed.dimensions,
+				format: parsed.format,
+				bytes: weights.subarray(start + parsed.offset, start + parsed.offset + byteLength),
+			}
+			return {
+				kind: 'kept' as const,
+				name: parsed.name,
+				begin: parsed.offset,
+				end: parsed.offset + byteLength,
+				tensor,
+			}
+		})
+	const sortedSpans = parsedEntries.toSorted(
+		(left, right) => left.begin - right.begin || left.end - right.end,
+	)
+	const overlap = sortedSpans.find(
+		(current, index) => index > 0 && (sortedSpans[index - 1]?.end ?? 0) > current.begin,
+	)
+	if (overlap !== undefined) {
+		throw new InferError(
+			`The safetensors entry ${quoteFaultText(overlap.name)} overlaps the entry before it.`,
+			{ code: 'FORMAT', context: { name: overlap.name } },
+		)
+	}
+	const tensors = parsedEntries.flatMap((entry) => (entry.kind === 'kept' ? [entry.tensor] : []))
+	const dropped = parsedEntries.flatMap((entry) => (entry.kind === 'dropped' ? [entry.name] : []))
+	return [tensors, dropped]
+}
+
+/**
+ * Reads every float parameter tensor of a sharded diffusion safetensors checkpoint through its
+ * `model.safetensors.index.json`, validating both kept parameters and dropped `DIFFUSER_BUFFERS`
+ * entries against `weight_map`.
+ *
+ * @remarks
+ * Mirrors `readShards` using `readDiffuserSafetensors` per shard. Checks duplicate, unlisted,
+ * misplaced, and missing names across the union of kept tensors and dropped buffer names so
+ * indices listing non-parameter buffers such as `text_model.embeddings.position_ids` validate
+ * cleanly while still failing closed with the `FORMAT` code on any shard mismatch.
+ *
+ * @param index - The `model.safetensors.index.json` text
+ * @param shards - Each shard's bytes keyed by the file name in `weight_map`
+ * @returns The float parameter tensors in shard and header order
+ *
+ * @example
+ * ```ts
+ * const tensors = readDiffuserShards(indexText, shardMap)
+ * tensors.length > 0 // true
+ * ```
+ */
+export function readDiffuserShards(
+	index: string,
+	shards: ReadonlyMap<string, Uint8Array>,
+): readonly CheckpointTensor[] {
+	const json = readJSONRecord(index, SAFETENSORS_INDEX)
+	const map = readJSONMember(json, 'weight_map', isRecord, SAFETENSORS_INDEX)
+	const mapped = new Map(
+		Object.entries(map).map(([name, shard]): readonly [string, string] => {
+			if (isString(shard)) return [name, shard]
+			throw new InferError(
+				`The ${SAFETENSORS_INDEX} weight_map maps the tensor ${quoteFaultText(name)} to ${quoteFaultText(String(JSON.stringify(shard)))}, which is not a shard file name.`,
+				{ code: 'FORMAT', context: { subject: SAFETENSORS_INDEX, name } },
+			)
+		}),
+	)
+	const named = [...new Set(mapped.values())]
+	const absent = named.find((shard) => !shards.has(shard))
+	if (absent !== undefined) {
+		throw new InferError(
+			`The ${SAFETENSORS_INDEX} names the shard ${quoteFaultText(absent)}, which the call does not supply; it supplies ${[...shards.keys()].map((shard) => quoteFaultText(shard)).join(', ') || 'none'}.`,
+			{ code: 'ARGUMENT', context: { shard: absent } },
+		)
+	}
+	const unnamed = [...shards.keys()].find((shard) => !named.includes(shard))
+	if (unnamed !== undefined) {
+		throw new InferError(
+			`The call supplies the shard ${quoteFaultText(unnamed)}, which the ${SAFETENSORS_INDEX} names for no tensor.`,
+			{ code: 'ARGUMENT', context: { shard: unnamed } },
+		)
+	}
+	const perShard = named.map((shard) => {
+		try {
+			const [tensors, dropped] = readDiffuserSafetensors(shards.get(shard) ?? new Uint8Array(0))
+			return { shard, tensors, dropped }
+		} catch (error) {
+			if (!isInferError(error)) throw error
+			throw new InferError(`The shard ${quoteFaultText(shard)} is unreadable: ${error.message}`, {
+				code: error.code,
+				context: { ...error.context, shard },
+				cause: error,
+			})
+		}
+	})
+	const storedNames: ReadonlyArray<readonly [shard: string, name: string]> = perShard.flatMap(
+		({ shard, tensors, dropped }) => [
+			...tensors.map((tensor) => [shard, tensor.name] as const),
+			...dropped.map((name) => [shard, name] as const),
+		],
+	)
+	const holders = new Map(storedNames.map(([shard, name]) => [name, shard]))
+	const twice = storedNames.find(([shard, name]) => holders.get(name) !== shard)
+	if (twice !== undefined) {
+		const [shard, name] = twice
+		const other = holders.get(name) ?? ''
+		throw new InferError(
+			`The tensor ${quoteFaultText(name)} is stored in both the shard ${quoteFaultText(shard)} and the shard ${quoteFaultText(other)}.`,
+			{ code: 'FORMAT', context: { name, shards: [shard, other] } },
+		)
+	}
+	const unlisted = storedNames.find(([, name]) => !mapped.has(name))
+	if (unlisted !== undefined) {
+		const [shard, name] = unlisted
+		throw new InferError(
+			`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} does not list.`,
+			{ code: 'FORMAT', context: { name, shard } },
+		)
+	}
+	const misplaced = storedNames.find(([shard, name]) => mapped.get(name) !== shard)
+	if (misplaced !== undefined) {
+		const [shard, name] = misplaced
+		throw new InferError(
+			`The shard ${quoteFaultText(shard)} holds the tensor ${quoteFaultText(name)}, which the ${SAFETENSORS_INDEX} maps to the shard ${quoteFaultText(mapped.get(name) ?? '')}.`,
+			{ code: 'FORMAT', context: { name, shard } },
+		)
+	}
+	const missing = [...mapped].find(([name]) => !holders.has(name))
+	if (missing !== undefined) {
+		const [name, shard] = missing
+		throw new InferError(
+			`The ${SAFETENSORS_INDEX} maps the tensor ${quoteFaultText(name)} to the shard ${quoteFaultText(shard)}, which does not hold it.`,
+			{ code: 'FORMAT', context: { name, shard } },
+		)
+	}
+	return perShard.flatMap((entry) => entry.tensors)
 }

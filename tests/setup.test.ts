@@ -1,5 +1,8 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildDiffuserArchitecture,
+	buildDiffuserFixture,
+	buildDiffuserTensorData,
 	buildFixtureAdapterGGUF,
 	buildAdapterPair,
 	buildTinyAdapterGGUF,
@@ -59,6 +62,35 @@ import {
 	buildFixtureTensor,
 	buildFixtureTokens,
 	buildFixtureTypes,
+	CLIP_FIXTURE_MERGES,
+	CLIP_FIXTURE_TOKENS,
+	computeReferenceAttention,
+	computeReferenceCLIP,
+	computeReferenceCLIPActivation,
+	computeReferenceConv2d,
+	computeReferenceErf,
+	computeReferenceExactGELU,
+	computeReferenceGEGLU,
+	computeReferenceGroupNorm,
+	computeReferenceLayerNorm,
+	computeReferenceLinear,
+	computeReferenceQuickGELU,
+	computeReferenceReLU,
+	computeReferenceResNet,
+	computeReferenceSiLU,
+	computeReferenceSpatialTransformer,
+	computeReferenceTimestep,
+	computeReferenceUNet,
+	computeReferenceUpsample2x,
+	computeReferenceVAE,
+	computeReferenceVAEMidAttention,
+	convertNCHWToRGB,
+	listUNetAttentionSpecs,
+	listUNetResNetSpecs,
+	listVAEResNetSpecs,
+	requireReferenceTensor,
+	transposeNCHWToSequence,
+	transposeSequenceToNCHW,
 	buildFixtureValues,
 	buildHandGGUF,
 	buildLlamaSources,
@@ -344,6 +376,7 @@ import {
 	createTokenizer,
 	GGUF_KEYS,
 	digestBytes,
+	isDiffuserSource,
 	isExpertPager,
 	KERNEL_PROGRAM,
 	KernelForward,
@@ -354,6 +387,7 @@ import {
 	readGGUFHeader,
 	readPNGChunks,
 	readPNGHeader,
+	readSafetensors,
 	SerialExecutor,
 	THREAD_OPCODES,
 	UTF8_ENCODER,
@@ -2987,5 +3021,584 @@ describe('RecordingExpertPager', () => {
 		expect(pager.verifications).toStrictEqual([
 			{ layer: 0, experts: [1, 2], result: { hits: 1, misses: 1 } },
 		])
+	})
+})
+
+describe('CLIP_FIXTURE_TOKENS', () => {
+	it('places exclamation at id 0, ends with special boundary tokens, and backs every merge', () => {
+		expect(CLIP_FIXTURE_TOKENS[0]).toBe('!')
+		expect(CLIP_FIXTURE_TOKENS[320]).toBe('a</w>')
+		expect(CLIP_FIXTURE_TOKENS.at(-2)).toBe('<|startoftext|>')
+		expect(CLIP_FIXTURE_TOKENS.at(-1)).toBe('<|endoftext|>')
+		const known = new Set(CLIP_FIXTURE_TOKENS)
+		expect(known.size).toBe(CLIP_FIXTURE_TOKENS.length)
+		for (const merge of CLIP_FIXTURE_MERGES) {
+			const [left, right] = merge.split(' ')
+			expect(known.has(left ?? '')).toBe(true)
+			expect(known.has(right ?? '')).toBe(true)
+			expect(known.has(`${left ?? ''}${right ?? ''}`)).toBe(true)
+		}
+	})
+})
+
+describe('computeReferenceErf', () => {
+	it('computes exact erf, activations, LayerNorm, GroupNorm, Linear, Conv2d, Upsample2x, GEGLU, attention, timesteps, and RGB conversion', () => {
+		expect(computeReferenceErf(0)).toBeCloseTo(0, 6)
+		expect(computeReferenceErf(1)).toBeCloseTo(0.84270079, 6)
+		expect(computeReferenceErf(-1)).toBeCloseTo(-0.84270079, 6)
+		expect(computeReferenceReLU(-2)).toBe(0)
+		expect(computeReferenceReLU(3)).toBe(3)
+		expect(computeReferenceSiLU(0)).toBe(0)
+		expect(computeReferenceQuickGELU(1)).toBeCloseTo(1 / (1 + Math.exp(-1.702)), 10)
+		expect(computeReferenceExactGELU(1)).toBeCloseTo(0.8413447, 6)
+		expect(computeReferenceCLIPActivation(1, 'quickgelu')).toBe(computeReferenceQuickGELU(1))
+		expect(computeReferenceCLIPActivation(1, 'gelu')).toBe(computeReferenceExactGELU(1))
+
+		const ln = computeReferenceLayerNorm(
+			Float64Array.of(1, 3),
+			1,
+			2,
+			Float64Array.of(2, 2),
+			Float64Array.of(0.5, -0.5),
+			0,
+		)
+		expect(Array.from(ln)).toStrictEqual([-1.5, 1.5])
+
+		const gn = computeReferenceGroupNorm(
+			Float64Array.of(1, 3, 2, 4),
+			2,
+			1,
+			2,
+			2,
+			Float64Array.of(1, 1),
+			Float64Array.of(0, 0),
+			0,
+		)
+		expect(Array.from(gn)).toStrictEqual([-1, 1, -1, 1])
+
+		const lin = computeReferenceLinear(
+			Float64Array.of(1, 2),
+			1,
+			2,
+			Float64Array.of(3, 4, 5, 6),
+			2,
+			Float64Array.of(1, -1),
+		)
+		expect(Array.from(lin)).toStrictEqual([12, 16])
+
+		const conv = computeReferenceConv2d(
+			Float64Array.of(1, 2, 3, 4),
+			1,
+			2,
+			2,
+			Float64Array.of(1, 1, 1, 1, 1, 1, 1, 1, 1),
+			1,
+			3,
+			3,
+			1,
+			1,
+			Float64Array.of(0.5),
+		)
+		expect(Array.from(conv)).toStrictEqual([10.5, 10.5, 10.5, 10.5])
+
+		const up = computeReferenceUpsample2x(Float64Array.of(1, 2, 3, 4), 1, 2, 2)
+		expect(Array.from(up)).toStrictEqual([1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4])
+
+		const geglu = computeReferenceGEGLU(Float64Array.of(2, 0), 1, 1)
+		expect(geglu[0]).toBe(0)
+
+		// Causal attention masks position 1 from position 0; identical keys yield exact value mean.
+		const q = Float64Array.of(1, 0, 1, 0)
+		const k = Float64Array.of(1, 0, 10, 0)
+		const v = Float64Array.of(1, 2, 9, 8)
+		const causal = computeReferenceAttention(q, k, v, 2, 2, 1, 2, true)
+		const full = computeReferenceAttention(q, k, v, 2, 2, 1, 2, false)
+		expect(Array.from(causal.slice(0, 2))).toStrictEqual([1, 2])
+		expect(full[0]).toBeGreaterThan(8)
+		const equalKeys = computeReferenceAttention(
+			Float64Array.of(1, 0, 0, 1),
+			Float64Array.of(1, 0, 1, 0),
+			Float64Array.of(2, 6, 8, 10),
+			2,
+			2,
+			1,
+			2,
+			false,
+		)
+		expect(Array.from(equalKeys)).toStrictEqual([5, 8, 5, 8])
+
+		// Sinusoidal timestep flips [cos, sin] while LCM guidance keeps [sin, cos] with shift 1.
+		const tEmb = computeReferenceTimestep(1, 4, true, 0)
+		expect(tEmb[0]).toBeCloseTo(Math.cos(1), 10)
+		expect(tEmb[2]).toBeCloseTo(Math.sin(1), 10)
+		const gEmb = computeReferenceTimestep(1, 4, false, 1)
+		expect(gEmb[0]).toBeCloseTo(Math.sin(1), 10)
+		expect(gEmb[2]).toBeCloseTo(Math.cos(1), 10)
+
+		const nchw = Float64Array.of(1, 2, 3, 4, 5, 6)
+		expect(
+			Array.from(transposeSequenceToNCHW(transposeNCHWToSequence(nchw, 2, 3), 2, 3)),
+		).toStrictEqual(Array.from(nchw))
+		expect(
+			Array.from(convertNCHWToRGB(Float64Array.of(-2, 0, -1, 1, 2, -0.5), 1, 2, false)),
+		).toStrictEqual([0, 0, 255, 128, 255, 64])
+		expect(
+			Array.from(convertNCHWToRGB(Float64Array.of(-0.5, 0.5, 0, 1, 1.5, 0.25), 1, 2, true)),
+		).toStrictEqual([0, 0, 255, 128, 255, 64])
+		expect(() => requireReferenceTensor(new Map(), 'missing')).toThrow('Missing reference tensor')
+	})
+})
+
+describe('computeReferenceUNet', () => {
+	it('satisfies exact residual, bias, epsilon, and clamping invariants across every composite oracle', () => {
+		const sd1 = buildDiffuserFixture('sd1', 'F32', 23)
+		const sd1Tokens = [
+			sd1.architecture.clip.begin,
+			320,
+			513,
+			sd1.architecture.clip.end,
+			sd1.architecture.clip.end,
+			sd1.architecture.clip.end,
+			sd1.architecture.clip.end,
+			sd1.architecture.clip.end,
+		]
+
+		// Zeroing CLIP residual outputs with norm=false yields exact token + position embeddings.
+		const clipZero = new Map(sd1.weights.clip)
+		for (let layer = 0; layer < sd1.architecture.clip.layers; layer += 1) {
+			for (const suffix of [
+				'self_attn.out_proj.weight',
+				'self_attn.out_proj.bias',
+				'mlp.fc2.weight',
+				'mlp.fc2.bias',
+			]) {
+				const key = `encoder.layers.${layer}.${suffix}`
+				const orig = requireValue(clipZero.get(key), key)
+				clipZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+			}
+		}
+		const clipId = computeReferenceCLIP(
+			sd1Tokens,
+			{ ...sd1.architecture.clip, norm: false },
+			clipZero,
+		)
+		const tokEmb = requireReferenceTensor(sd1.weights.clip, 'embeddings.token_embedding.weight')
+		const posEmb = requireReferenceTensor(sd1.weights.clip, 'embeddings.position_embedding.weight')
+		const clipExpected = Float64Array.from(
+			{ length: sd1.architecture.clip.length * sd1.architecture.clip.dimension },
+			(_, index) => {
+				const pos = Math.floor(index / sd1.architecture.clip.dimension)
+				const col = index % sd1.architecture.clip.dimension
+				const tok = sd1Tokens[pos] ?? 0
+				return (
+					(tokEmb[tok * sd1.architecture.clip.dimension + col] ?? 0) +
+					(posEmb[pos * sd1.architecture.clip.dimension + col] ?? 0)
+				)
+			},
+		)
+		expect(clipId).toStrictEqual(clipExpected)
+
+		// Zeroing conv2 on an equal-channel ResNet returns the input unchanged through the skip path.
+		const resInput = Float64Array.from({ length: 16 * 2 * 2 }, (_, i) => (i - 30) * 0.25)
+		const vaeResZero = new Map(sd1.weights.vae)
+		for (const suffix of ['conv2.weight', 'conv2.bias']) {
+			const key = `decoder.mid_block.resnets.0.${suffix}`
+			const orig = requireValue(vaeResZero.get(key), key)
+			vaeResZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+		}
+		expect(
+			computeReferenceResNet(
+				resInput,
+				16,
+				16,
+				2,
+				2,
+				4,
+				1e-6,
+				'decoder.mid_block.resnets.0',
+				vaeResZero,
+			),
+		).toStrictEqual(resInput)
+
+		// Zeroing to_out on VAE mid-attention returns the input unchanged through the residual path.
+		const vaeMidZero = new Map(sd1.weights.vae)
+		for (const suffix of ['to_out.weight', 'to_out.bias']) {
+			const key = `decoder.mid_block.attentions.0.${suffix}`
+			const orig = requireValue(vaeMidZero.get(key), key)
+			vaeMidZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+		}
+		expect(computeReferenceVAEMidAttention(resInput, 16, 2, 2, 4, 1e-6, vaeMidZero)).toStrictEqual(
+			resInput,
+		)
+
+		// SpatialTransformer: zero proj_out returns input; identity projections isolate outer GroupNorm eps=1e-6.
+		const stPrefix = 'down_blocks.0.attentions.0'
+		const stInput = Float64Array.from({ length: 8 * 2 * 2 }, (_, i) => (i % 2) * 2e-3)
+		const stZero = new Map(sd1.weights.unet)
+		for (const suffix of ['proj_out.weight', 'proj_out.bias']) {
+			const key = `${stPrefix}.${suffix}`
+			const orig = requireValue(stZero.get(key), key)
+			stZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+		}
+		expect(
+			computeReferenceSpatialTransformer(
+				stInput,
+				8,
+				2,
+				2,
+				clipId,
+				sd1.architecture.clip.length,
+				sd1.architecture.unet.context,
+				4,
+				false,
+				1,
+				2,
+				4,
+				false,
+				stPrefix,
+				stZero,
+			),
+		).toStrictEqual(stInput)
+
+		const eye8 = new Float64Array(64)
+		for (let i = 0; i < 8; i += 1) eye8[i * 9] = 1
+		const stEps = new Map(sd1.weights.unet)
+		stEps.set(`${stPrefix}.norm.weight`, { shape: [8], values: new Float64Array(8).fill(1) })
+		stEps.set(`${stPrefix}.norm.bias`, { shape: [8], values: new Float64Array(8) })
+		stEps.set(`${stPrefix}.proj_in.weight`, { shape: [8, 8, 1, 1], values: eye8 })
+		stEps.set(`${stPrefix}.proj_in.bias`, { shape: [8], values: new Float64Array(8) })
+		stEps.set(`${stPrefix}.proj_out.weight`, { shape: [8, 8, 1, 1], values: eye8 })
+		stEps.set(`${stPrefix}.proj_out.bias`, { shape: [8], values: new Float64Array(8) })
+		for (const suffix of [
+			'transformer_blocks.0.attn1.to_out.0.weight',
+			'transformer_blocks.0.attn1.to_out.0.bias',
+			'transformer_blocks.0.attn2.to_out.0.weight',
+			'transformer_blocks.0.attn2.to_out.0.bias',
+			'transformer_blocks.0.ff.net.2.weight',
+			'transformer_blocks.0.ff.net.2.bias',
+		]) {
+			const key = `${stPrefix}.${suffix}`
+			const orig = requireValue(stEps.get(key), key)
+			stEps.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+		}
+		const stEpsOut = computeReferenceSpatialTransformer(
+			stInput,
+			8,
+			2,
+			2,
+			clipId,
+			sd1.architecture.clip.length,
+			sd1.architecture.unet.context,
+			4,
+			false,
+			1,
+			2,
+			4,
+			false,
+			stPrefix,
+			stEps,
+		)
+		// Group variance is 1e-6, so (0 - 1e-3) / sqrt(1e-6 + 1e-6) = -1/sqrt(2) (versus -0.3015 at 1e-5).
+		expect((stEpsOut[0] ?? 0) - (stInput[0] ?? 0)).toBeCloseTo(-Math.SQRT1_2, 10)
+
+		// UNet: zero conv_out weight with known bias emits exact constant channel values across all pixels.
+		const unetBias = Float64Array.of(0.25, -0.5, 0.75, -1)
+		const unetConst = new Map(sd1.weights.unet)
+		const unetConvOut = requireValue(unetConst.get('conv_out.weight'), 'conv_out.weight')
+		unetConst.set('conv_out.weight', {
+			shape: unetConvOut.shape,
+			values: new Float64Array(unetConvOut.values.length),
+		})
+		unetConst.set('conv_out.bias', { shape: [4], values: unetBias })
+		const unetOut = computeReferenceUNet(
+			new Float64Array(4 * 4 * 4),
+			4,
+			4,
+			500,
+			clipId,
+			sd1.architecture.clip.length,
+			sd1.architecture.unet,
+			unetConst,
+		)
+		expect(
+			Array.from(unetOut).every((value, idx) => value === unetBias[Math.floor(idx / 16)]),
+		).toBe(true)
+
+		// AutoencoderKL: zero decoder.conv_out weight emits exact channel bias constants.
+		const klBias = Float64Array.of(0.1, -0.2, 0.3)
+		const klConst = new Map(sd1.weights.vae)
+		const klConvOut = requireValue(
+			klConst.get('decoder.conv_out.weight'),
+			'decoder.conv_out.weight',
+		)
+		klConst.set('decoder.conv_out.weight', {
+			shape: klConvOut.shape,
+			values: new Float64Array(klConvOut.values.length),
+		})
+		klConst.set('decoder.conv_out.bias', { shape: [3], values: klBias })
+		const klOut = computeReferenceVAE(
+			new Float64Array(4 * 4 * 4),
+			4,
+			4,
+			sd1.architecture.vae,
+			klConst,
+		)
+		expect(Array.from(klOut).every((value, idx) => value === klBias[Math.floor(idx / 1024)])).toBe(
+			true,
+		)
+
+		// TAESD: zero conv_out weight emits exact bias, and tanh(z / 3) * 3 saturates large latents identically.
+		const sdxs = buildDiffuserFixture('sdxs', 'F32', 19)
+		const taesdBias = Float64Array.of(0.2, 0.5, 0.8)
+		const taesdConst = new Map(sdxs.weights.vae)
+		const taesdConvOut = requireValue(
+			taesdConst.get('decoder.conv_out.weight'),
+			'decoder.conv_out.weight',
+		)
+		taesdConst.set('decoder.conv_out.weight', {
+			shape: taesdConvOut.shape,
+			values: new Float64Array(taesdConvOut.values.length),
+		})
+		taesdConst.set('decoder.conv_out.bias', { shape: [3], values: taesdBias })
+		const taesdBiasOut = computeReferenceVAE(
+			new Float64Array(4 * 4 * 4),
+			4,
+			4,
+			sdxs.architecture.vae,
+			taesdConst,
+		)
+		expect(
+			Array.from(taesdBiasOut).every((value, idx) => value === taesdBias[Math.floor(idx / 1024)]),
+		).toBe(true)
+		const sat100 = computeReferenceVAE(
+			new Float64Array(4 * 4 * 4).fill(100),
+			4,
+			4,
+			sdxs.architecture.vae,
+			sdxs.weights.vae,
+		)
+		const sat1000 = computeReferenceVAE(
+			new Float64Array(4 * 4 * 4).fill(1000),
+			4,
+			4,
+			sdxs.architecture.vae,
+			sdxs.weights.vae,
+		)
+		const zeroLatent = computeReferenceVAE(
+			new Float64Array(4 * 4 * 4),
+			4,
+			4,
+			sdxs.architecture.vae,
+			sdxs.weights.vae,
+		)
+		expect(sat1000).toStrictEqual(sat100)
+		expect(sat100).not.toStrictEqual(zeroLatent)
+	})
+})
+
+describe('buildDiffuserFixture', () => {
+	it('builds valid HF, sharded, and GGUF tiny checkpoints across all four variants and five formats', () => {
+		const variants = ['sd1', 'sd2', 'lcm', 'sdxs'] as const
+		for (const variant of variants) {
+			const arch = buildDiffuserArchitecture(variant)
+			const bundle = buildDiffuserFixture(variant, 'F16', 11)
+			expect(bundle.architecture).toStrictEqual(arch)
+			expect(isDiffuserSource(bundle.source)).toBe(true)
+			expect(isDiffuserSource(bundle.sharded)).toBe(true)
+
+			const header = readGGUFHeader(bundle.gguf)
+			expect(header.tensors.length).toBeGreaterThan(20)
+			expect(header.metadata.get('tokenizer.ggml.tokens')).toBeDefined()
+
+			const [sfTensors] = readSafetensors(bundle.unetBytes)
+			expect(sfTensors.length).toBe(bundle.weights.unet.size)
+
+			const tokens = [
+				arch.clip.begin,
+				320,
+				513,
+				arch.clip.end,
+				arch.clip.pad,
+				arch.clip.pad,
+				arch.clip.pad,
+				arch.clip.pad,
+			]
+			const clipOut = computeReferenceCLIP(tokens, arch.clip, bundle.weights.clip)
+			expect(clipOut).toHaveLength(arch.clip.length * arch.clip.dimension)
+
+			const latent = new Float64Array(arch.unet.channels * 4 * 4)
+			for (let i = 0; i < latent.length; i += 1) latent[i] = ((i % 7) - 3) * 0.1
+			const unetOut = computeReferenceUNet(
+				latent,
+				4,
+				4,
+				500,
+				clipOut,
+				arch.clip.length,
+				arch.unet,
+				bundle.weights.unet,
+				arch.schedule.guidance,
+			)
+			expect(unetOut).toHaveLength(latent.length)
+			expect(unetOut.every((v) => Number.isFinite(v))).toBe(true)
+
+			const vaeOut = computeReferenceVAE(unetOut, 4, 4, arch.vae, bundle.weights.vae)
+			expect(vaeOut).toHaveLength(3 * 32 * 32)
+			const rgb = convertNCHWToRGB(vaeOut, 32, 32, arch.vae.tiny === true)
+			expect(rgb).toHaveLength(32 * 32 * 3)
+		}
+
+		// Verifies 64x64 (8x8 latent) oracle execution and 0-based HF vs 1-based GGUF TAESD indices.
+		const sdxs = buildDiffuserFixture('sdxs', 'F16', 19)
+		expect(sdxs.architecture.vae.scale).toBe(1)
+		const [taesdHFTensors] = readSafetensors(sdxs.vaeBytes)
+		const taesdHFNames = new Set(taesdHFTensors.map((tensor) => tensor.name))
+		expect(taesdHFNames.has('decoder.layers.0.weight')).toBe(true)
+		expect(taesdHFNames.has('decoder.layers.1.weight')).toBe(false)
+		expect(taesdHFNames.has('decoder.layers.2.conv.0.weight')).toBe(true)
+		expect(taesdHFNames.has('decoder.layers.12.weight')).toBe(true)
+		const taesdGGUFNames = new Set(readGGUFHeader(sdxs.gguf).tensors.map((tensor) => tensor.name))
+		expect(taesdGGUFNames.has('taesd_decoder.layers.0.weight')).toBe(false)
+		expect(taesdGGUFNames.has('taesd_decoder.layers.1.weight')).toBe(true)
+		expect(taesdGGUFNames.has('taesd_decoder.layers.3.conv.0.weight')).toBe(true)
+		expect(taesdGGUFNames.has('taesd_decoder.layers.13.weight')).toBe(true)
+		const sdxsTokens = [
+			sdxs.architecture.clip.begin,
+			320,
+			sdxs.architecture.clip.end,
+			sdxs.architecture.clip.end,
+			sdxs.architecture.clip.end,
+			sdxs.architecture.clip.end,
+			sdxs.architecture.clip.end,
+			sdxs.architecture.clip.end,
+		]
+		const sdxsCtx = computeReferenceCLIP(sdxsTokens, sdxs.architecture.clip, sdxs.weights.clip)
+		const latent64 = Float64Array.from({ length: 4 * 8 * 8 }, (_, i) => ((i % 9) - 4) * 0.05)
+		const unet64 = computeReferenceUNet(
+			latent64,
+			8,
+			8,
+			999,
+			sdxsCtx,
+			sdxs.architecture.clip.length,
+			sdxs.architecture.unet,
+			sdxs.weights.unet,
+			1,
+		)
+		const vae64 = computeReferenceVAE(unet64, 8, 8, sdxs.architecture.vae, sdxs.weights.vae)
+		expect(convertNCHWToRGB(vae64, 64, 64, true)).toHaveLength(64 * 64 * 3)
+
+		// Verifies CLIP skip=2 differs from skip=1, LCM guidance changes UNet output, and F32/F16/BF16 match exactly.
+		const sd1F32 = buildDiffuserFixture('sd1', 'F32', 23)
+		const sd1F16 = buildDiffuserFixture('sd1', 'F16', 23)
+		const sd1BF16 = buildDiffuserFixture('sd1', 'BF16', 23)
+		const sd1Tokens = [
+			sd1F32.architecture.clip.begin,
+			320,
+			sd1F32.architecture.clip.end,
+			sd1F32.architecture.clip.end,
+			sd1F32.architecture.clip.end,
+			sd1F32.architecture.clip.end,
+			sd1F32.architecture.clip.end,
+			sd1F32.architecture.clip.end,
+		]
+		const cF32 = computeReferenceCLIP(sd1Tokens, sd1F32.architecture.clip, sd1F32.weights.clip)
+		const cF16 = computeReferenceCLIP(sd1Tokens, sd1F16.architecture.clip, sd1F16.weights.clip)
+		const cBF16 = computeReferenceCLIP(sd1Tokens, sd1BF16.architecture.clip, sd1BF16.weights.clip)
+		expect(cF16).toStrictEqual(cF32)
+		expect(cBF16).toStrictEqual(cF32)
+		const cSkip2 = computeReferenceCLIP(
+			sd1Tokens,
+			{ ...sd1F32.architecture.clip, skip: 2 },
+			sd1F32.weights.clip,
+		)
+		expect(cSkip2).not.toStrictEqual(cF32)
+
+		const lcm = buildDiffuserFixture('lcm', 'F16', 29)
+		const lcmLatent = Float64Array.from({ length: 4 * 4 * 4 }, (_, i) => (i % 5) * 0.05)
+		const lcmCtx = computeReferenceCLIP(sd1Tokens, lcm.architecture.clip, lcm.weights.clip)
+		const lcmG1 = computeReferenceUNet(
+			lcmLatent,
+			4,
+			4,
+			250,
+			lcmCtx,
+			lcm.architecture.clip.length,
+			lcm.architecture.unet,
+			lcm.weights.unet,
+			1,
+		)
+		const lcmG8 = computeReferenceUNet(
+			lcmLatent,
+			4,
+			4,
+			250,
+			lcmCtx,
+			lcm.architecture.clip.length,
+			lcm.architecture.unet,
+			lcm.weights.unet,
+			8,
+		)
+		expect(lcmG8).not.toStrictEqual(lcmG1)
+
+		// Verifies quantized GGUF formats emit real Q8_0 and Q4_K blocks on aligned 2D linears.
+		const q8 = buildDiffuserFixture('sd1', 'Q8_0', 31)
+		const q8Header = readGGUFHeader(q8.gguf)
+		expect(q8Header.tensors.some((tensor) => tensor.format === 'Q8_0')).toBe(true)
+
+		const q4 = buildDiffuserFixture('sd1', 'Q4_K', 37)
+		const q4Header = readGGUFHeader(q4.gguf)
+		expect(q4Header.tensors.some((tensor) => tensor.format === 'Q4_K')).toBe(true)
+
+		// Verifies OpenCLIP fused in_proj_weight on sd2 GGUF and direct helper coverage.
+		const sd2 = buildDiffuserFixture('sd2', 'F16', 41)
+		const sd2Header = readGGUFHeader(sd2.gguf)
+		expect(sd2Header.tensors.some((tensor) => tensor.name.endsWith('.attn.in_proj_weight'))).toBe(
+			true,
+		)
+		expect(buildDiffuserTensorData([2, 32], 'weight', 'Q8_0', 5).ggufFormat).toBe('Q8_0')
+		expect(listUNetResNetSpecs('p', 'g', 8, 16, 32).length).toBe(12)
+		expect(listUNetAttentionSpecs('p', 'g', 8, 16, false, 1, false).length).toBe(26)
+		expect(listVAEResNetSpecs('p', 'g', 8, 8).length).toBe(8)
+		const klMid = computeReferenceVAEMidAttention(
+			new Float64Array(16 * 2 * 2),
+			16,
+			2,
+			2,
+			4,
+			1e-6,
+			sd1F32.weights.vae,
+		)
+		expect(klMid).toHaveLength(16 * 2 * 2)
+		const resBlock = computeReferenceResNet(
+			new Float64Array(16 * 2 * 2),
+			16,
+			16,
+			2,
+			2,
+			4,
+			1e-6,
+			'decoder.mid_block.resnets.0',
+			sd1F32.weights.vae,
+		)
+		expect(resBlock).toHaveLength(16 * 2 * 2)
+		const stBlock = computeReferenceSpatialTransformer(
+			new Float64Array(8 * 2 * 2),
+			8,
+			2,
+			2,
+			cF32,
+			sd1F32.architecture.clip.length,
+			sd1F32.architecture.unet.context,
+			4,
+			false,
+			1,
+			2,
+			4,
+			false,
+			'down_blocks.0.attentions.0',
+			sd1F32.weights.unet,
+		)
+		expect(stBlock).toHaveLength(8 * 2 * 2)
 	})
 })

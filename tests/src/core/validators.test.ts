@@ -16,9 +16,14 @@ import {
 	isBaseQuantizeInput,
 	isByteSource,
 	isCacheState,
+	isCLIPTokenizer,
 	isCompactDither,
 	isDeltaSnapshot,
 	isDeltaState,
+	isDiffuser,
+	isDiffuserSchedule,
+	isDiffuserSource,
+	isDiffuserTokenizerSource,
 	isDrafter,
 	isEncoder,
 	isExpertPager,
@@ -51,6 +56,7 @@ import {
 	isTopP,
 	isTrainSectionPlan,
 	KERNEL_PROGRAM,
+	MemorySource,
 	SEED_LIMIT,
 	UTF8_ENCODER,
 	isExecutorContext,
@@ -61,7 +67,6 @@ import {
 	isForwardSetup,
 	isMatrixLayout,
 	isWeightLayout,
-	MemorySource,
 } from '@src/core'
 import { holds, isRecord } from '@orkestrel/contract'
 import { captureError, createHostileValues } from '@orkestrel/test'
@@ -990,21 +995,22 @@ describe('isDeltaSnapshot', () => {
 })
 
 describe('isByteSource', () => {
-	it('admits ByteSourceInterface implementations and refuses incomplete objects', () => {
-		const valid = new MemorySource(Uint8Array.of(1, 2, 3, 4))
+	it('recognizes byte source contracts and refuses negative, fractional, or missing members', () => {
+		expect(isByteSource(new MemorySource(new Uint8Array([1, 2])))).toBe(true)
+		expect(isByteSource({ size: 0, read: stageNothing, extra: true })).toBe(true)
 		expect([
-			isByteSource(valid),
-			isByteSource({ size: 0, read: () => Promise.resolve(new Uint8Array(0)) }),
-			isByteSource({ size: -1, read: () => Promise.resolve(new Uint8Array(0)) }),
-			isByteSource({ size: 1.5, read: () => Promise.resolve(new Uint8Array(0)) }),
+			isByteSource({ size: -1, read: stageNothing }),
+			isByteSource({ size: 1.5, read: stageNothing }),
+			isByteSource({ size: 2 ** 53, read: stageNothing }),
+			isByteSource({ size: 4, read: 'not-fn' }),
 			isByteSource({ size: 4 }),
 			isByteSource(null),
-		]).toStrictEqual([true, true, false, false, false, false])
+		]).toStrictEqual([false, false, false, false, false, false])
 	})
 
-	it('stays total over untrusted values', () => {
+	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
-			expect(() => isByteSource(value)).not.toThrow()
+			expect(isByteSource(value)).toBe(false)
 		}
 	})
 })
@@ -1041,6 +1047,30 @@ describe('isBaseImportSource', () => {
 	})
 })
 
+describe('isDiffuserTokenizerSource', () => {
+	const byteSource = new MemorySource(new Uint8Array([1, 2]))
+
+	it('recognizes vocabulary and merges sources with optional config and refuses missing or extra keys', () => {
+		expect(isDiffuserTokenizerSource({ vocabulary: byteSource, merges: byteSource })).toBe(true)
+		expect(
+			isDiffuserTokenizerSource({ vocabulary: byteSource, merges: byteSource, config: byteSource }),
+		).toBe(true)
+		expect([
+			isDiffuserTokenizerSource({ vocabulary: byteSource }),
+			isDiffuserTokenizerSource({ merges: byteSource }),
+			isDiffuserTokenizerSource({ vocabulary: byteSource, merges: byteSource, config: null }),
+			isDiffuserTokenizerSource({ vocabulary: byteSource, merges: byteSource, extra: byteSource }),
+			isDiffuserTokenizerSource(byteSource),
+		]).toStrictEqual([false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuserTokenizerSource(value)).toBe(false)
+		}
+	})
+})
+
 describe('isQuantizationRecipe and isQuantizationFormat', () => {
 	it('accepts supported recipes and quantization formats and rejects unknown values', () => {
 		expect([
@@ -1061,6 +1091,106 @@ describe('isQuantizationRecipe and isQuantizationFormat', () => {
 		for (const value of createHostileValues()) {
 			expect(() => isQuantizationRecipe(value)).not.toThrow()
 			expect(() => isQuantizationFormat(value)).not.toThrow()
+		}
+	})
+})
+
+describe('isCLIPTokenizer', () => {
+	it('recognizes CLIP tokenizer contracts and refuses invalid lengths, out-of-range ids, or missing methods', () => {
+		expect(
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 0,
+				end: 1,
+				pad: 1,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+		).toBe(true)
+		expect(
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 0,
+				end: 1,
+				pad: 0,
+				extra: true,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+		).toBe(true)
+		expect([
+			isCLIPTokenizer({
+				vocabulary: 0,
+				length: 4,
+				begin: 0,
+				end: 1,
+				pad: 1,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 1,
+				begin: 0,
+				end: 1,
+				pad: 1,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 4,
+				end: 1,
+				pad: 1,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 0,
+				end: -1,
+				pad: 1,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 0,
+				end: 1,
+				pad: 1.5,
+				encode: stageNothing,
+				decode: verifyNothing,
+			}),
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 0,
+				end: 1,
+				pad: 1,
+				encode: 'not-fn',
+				decode: verifyNothing,
+			}),
+			isCLIPTokenizer({
+				vocabulary: 4,
+				length: 4,
+				begin: 0,
+				end: 1,
+				pad: 1,
+				encode: stageNothing,
+				decode: undefined,
+			}),
+			isCLIPTokenizer(null),
+		]).toStrictEqual([false, false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isCLIPTokenizer(value)).toBe(false)
 		}
 	})
 })
@@ -1132,6 +1262,110 @@ describe('isBaseQuantizeInput', () => {
 	it('stays total over untrusted values', () => {
 		for (const value of createHostileValues()) {
 			expect(() => isBaseQuantizeInput(value)).not.toThrow()
+		}
+	})
+})
+
+describe('isDiffuser', () => {
+	it('recognizes diffuser contracts and refuses off-shape members', () => {
+		const base = {
+			architecture: { clip: {}, unet: {}, vae: {}, schedule: {} },
+			digest: 'a'.repeat(64),
+			strict: false,
+			limit: 512,
+			generate: stageNothing,
+			destroy: verifyNothing,
+		}
+		expect(isDiffuser(base)).toBe(true)
+		expect(isDiffuser({ ...base, warmup: stageNothing })).toBe(true)
+		expect([
+			isDiffuser({ ...base, architecture: { clip: {}, unet: {}, vae: {} } }),
+			isDiffuser({ ...base, digest: 42 }),
+			isDiffuser({ ...base, strict: 1 }),
+			isDiffuser({ ...base, limit: 0 }),
+			isDiffuser({ ...base, generate: null }),
+			isDiffuser({ ...base, destroy: undefined }),
+			isDiffuser('diffuser'),
+		]).toStrictEqual([false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuser(value)).toBe(false)
+		}
+	})
+})
+
+describe('isDiffuserSource', () => {
+	const byteSource = new MemorySource(new Uint8Array([1, 2, 3, 4]))
+	const componentSource = { config: byteSource, weights: byteSource }
+	const validSource = {
+		clip: componentSource,
+		unet: componentSource,
+		vae: componentSource,
+		tokenizer: { vocabulary: byteSource, merges: byteSource },
+	}
+
+	it('recognizes single-file and sharded diffuser sources and refuses incomplete or extra-key records', () => {
+		const sharded = {
+			...validSource,
+			unet: {
+				config: byteSource,
+				weights: new Map([['diffusion_pytorch_model-00001-of-00002.safetensors', byteSource]]),
+				index: byteSource,
+			},
+			tokenizer: { vocabulary: byteSource, merges: byteSource, config: byteSource },
+			schedule: byteSource,
+		}
+		expect(isDiffuserSource(validSource)).toBe(true)
+		expect(isDiffuserSource(sharded)).toBe(true)
+		expect(isDiffuserSource({ ...validSource, tokenizer: byteSource })).toBe(true)
+		expect([
+			isDiffuserSource({ ...validSource, clip: { config: byteSource } }),
+			isDiffuserSource({
+				...validSource,
+				unet: { config: byteSource, weights: new Map() },
+			}),
+			isDiffuserSource({
+				...validSource,
+				unet: { config: byteSource, weights: new Map([['', byteSource]]) },
+			}),
+			isDiffuserSource({ ...validSource, tokenizer: { vocabulary: byteSource } }),
+			isDiffuserSource({ ...validSource, schedule: { size: -1, read: stageNothing } }),
+			isDiffuserSource({ ...validSource, extra: byteSource }),
+			isDiffuserSource(null),
+		]).toStrictEqual([false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuserSource(value)).toBe(false)
+		}
+	})
+})
+
+describe('isDiffuserSchedule', () => {
+	it('recognizes valid diffuser schedules and refuses non-positive scales, negative noise, or bad timesteps', () => {
+		const step = { timestep: 999, input: 0.068, state: 1, output: -0.5, noise: 0 }
+		expect(isDiffuserSchedule({ scale: 14.6146, steps: [step] })).toBe(true)
+		expect(isDiffuserSchedule({ scale: 1, steps: [] })).toBe(true)
+		expect([
+			isDiffuserSchedule({ scale: 0, steps: [step] }),
+			isDiffuserSchedule({ scale: Number.POSITIVE_INFINITY, steps: [step] }),
+			isDiffuserSchedule({ scale: 1, steps: [{ ...step, timestep: -1 }] }),
+			isDiffuserSchedule({ scale: 1, steps: [{ ...step, timestep: 1.5 }] }),
+			isDiffuserSchedule({ scale: 1, steps: [{ ...step, input: Number.NaN }] }),
+			isDiffuserSchedule({ scale: 1, steps: [{ ...step, state: Number.POSITIVE_INFINITY }] }),
+			isDiffuserSchedule({ scale: 1, steps: [{ ...step, output: Number.NEGATIVE_INFINITY }] }),
+			isDiffuserSchedule({ scale: 1, steps: [{ ...step, noise: -0.01 }] }),
+			isDiffuserSchedule({ scale: 1, steps: [step], extra: true }),
+			isDiffuserSchedule(undefined),
+		]).toStrictEqual([false, false, false, false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuserSchedule(value)).toBe(false)
 		}
 	})
 })

@@ -12,10 +12,16 @@ import {
 	buildGGUF,
 	buildHeadGGUF,
 	ChatTemplate,
+	CLIPTokenizer,
+	computeTensorBytes,
 	computeTensorCount,
 	createAdapter,
 	createChatTemplate,
+	createCLIPTokenizer,
+	createDiffuser,
+	createGraphicsDiffuser,
 	createHTTPSource,
+	Diffuser,
 	digestBytes,
 	createBackbone,
 	createDrafter,
@@ -68,6 +74,8 @@ import {
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildDiffuserFixture,
+	buildFixtureSafetensors,
 	buildHeadFixture,
 	buildTinyAdapterGGUF,
 	buildTinyDrafterFile,
@@ -1235,5 +1243,257 @@ describe('graphics factories', () => {
 				code: 'ARGUMENT',
 			})
 		}
+	})
+})
+
+describe('createCLIPTokenizer', () => {
+	it('loads a CLIPTokenizer from Hugging Face tokenizer files and from embedded GGUF metadata', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 11)
+		const fromHF = await createCLIPTokenizer(fixture.source.tokenizer)
+		const fromGGUF = await createCLIPTokenizer(new MemorySource(fixture.gguf))
+		expect(fromHF).toBeInstanceOf(CLIPTokenizer)
+		expect(fromGGUF).toBeInstanceOf(CLIPTokenizer)
+		expect(fromHF.encode('a red apple')).toStrictEqual(fromGGUF.encode('a red apple'))
+		expect(fromHF.decode(fromHF.encode('a red apple'))).toBe('a red apple')
+	})
+
+	it('refuses invalid sources, non-AbortSignal signals, and aborted signals with ARGUMENT or ABORT', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 11)
+		await expect(Reflect.apply(createCLIPTokenizer, undefined, [null])).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ARGUMENT',
+		})
+		await expect(
+			Reflect.apply(createCLIPTokenizer, undefined, [fixture.source.tokenizer, { aborted: true }]),
+		).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ARGUMENT',
+			context: { field: 'signal' },
+		})
+		await expect(
+			createCLIPTokenizer(fixture.source.tokenizer, AbortSignal.abort()),
+		).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ABORT',
+		})
+	})
+})
+
+describe('createDiffuser', () => {
+	it('loads HF single, HF sharded, GGUF, and tokenizer-less single-file safetensors with explicit tokenizer sources', async () => {
+		const sd1 = buildDiffuserFixture('sd1', 'F16', 19)
+		const sdxs = buildDiffuserFixture('sdxs', 'F16', 23)
+
+		const hfDiffuser = await createDiffuser(sd1.source, { limit: 32, strict: true })
+		const shardedDiffuser = await createDiffuser(sd1.sharded, { limit: 32, strict: true })
+		const ggufDiffuser = await createDiffuser(new MemorySource(sdxs.gguf), {
+			limit: 32,
+			strict: true,
+		})
+		onTestFinished(async () => {
+			await Promise.all([hfDiffuser.destroy(), shardedDiffuser.destroy(), ggufDiffuser.destroy()])
+		})
+		expect(hfDiffuser).toBeInstanceOf(Diffuser)
+		expect(shardedDiffuser).toBeInstanceOf(Diffuser)
+		expect(ggufDiffuser).toBeInstanceOf(Diffuser)
+
+		const [hfRes, shardedRes, ggufRes] = await Promise.all([
+			hfDiffuser.generate({ prompt: 'a red apple', steps: 1, guidance: 1, seed: 5 }),
+			shardedDiffuser.generate({ prompt: 'a red apple', steps: 1, guidance: 1, seed: 5 }),
+			ggufDiffuser.generate({ prompt: 'a red apple', steps: 1, seed: 5 }),
+		])
+		expect(Array.from(shardedRes.raster.samples)).toStrictEqual(Array.from(hfRes.raster.samples))
+		expect(ggufRes.raster.samples).toHaveLength(32 * 32 * 3)
+
+		// Combined single-file safetensors carries no tokenizer; accepts CLIPTokenizer, DiffuserTokenizerSource, or GGUF source.
+		const header = readGGUFHeader(sdxs.gguf)
+		const combinedSafetensors = buildFixtureSafetensors(
+			header.tensors.map((tensor) => ({
+				name: tensor.name,
+				dtype: 'F16',
+				shape: tensor.dimensions.toReversed(),
+				bytes: sdxs.gguf.subarray(
+					header.offset + tensor.offset,
+					header.offset + tensor.offset + computeTensorBytes(tensor),
+				),
+			})),
+		)
+		const singleSource = new MemorySource(combinedSafetensors)
+		await expect(createDiffuser(singleSource, { limit: 32 })).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ARGUMENT',
+			context: { field: 'tokenizer' },
+		})
+
+		const explicitTokenizer = await createCLIPTokenizer(sdxs.source.tokenizer)
+		const fromInstance = await createDiffuser(singleSource, {
+			limit: 32,
+			strict: true,
+			tokenizer: explicitTokenizer,
+		})
+		const fromTokSource = await createDiffuser(singleSource, {
+			limit: 32,
+			strict: true,
+			tokenizer: sdxs.source.tokenizer,
+		})
+		const fromGGUFTok = await createDiffuser(singleSource, {
+			limit: 32,
+			strict: true,
+			tokenizer: new MemorySource(sdxs.gguf),
+		})
+		onTestFinished(async () => {
+			await Promise.all([fromInstance.destroy(), fromTokSource.destroy(), fromGGUFTok.destroy()])
+		})
+		const [instRes, srcRes, ggufTokRes] = await Promise.all([
+			fromInstance.generate({ prompt: 'a red apple', steps: 1, seed: 5 }),
+			fromTokSource.generate({ prompt: 'a red apple', steps: 1, seed: 5 }),
+			fromGGUFTok.generate({ prompt: 'a red apple', steps: 1, seed: 5 }),
+		])
+		expect(Array.from(instRes.raster.samples)).toStrictEqual(Array.from(ggufRes.raster.samples))
+		expect(Array.from(srcRes.raster.samples)).toStrictEqual(Array.from(ggufRes.raster.samples))
+		expect(Array.from(ggufTokRes.raster.samples)).toStrictEqual(Array.from(ggufRes.raster.samples))
+	})
+
+	it('refuses invalid input options with ARGUMENT and pre-aborted signals with ABORT', async () => {
+		const fixture = buildDiffuserFixture('sdxs', 'F16', 29)
+		for (const bad of [null, { limit: 0 }] as const) {
+			await expect(
+				Reflect.apply(createDiffuser, undefined, [fixture.source, bad]),
+			).rejects.toMatchObject({ name: 'InferError', code: 'ARGUMENT' })
+		}
+		for (const [bad, field] of [
+			[{ typo: 1 }, 'typo'],
+			[{ strict: 'yes' }, 'strict'],
+			[{ tokenizer: 42 }, 'tokenizer'],
+			[{ signal: { aborted: true } }, 'signal'],
+		] as const) {
+			await expect(
+				Reflect.apply(createDiffuser, undefined, [fixture.source, bad]),
+			).rejects.toMatchObject({ name: 'InferError', code: 'ARGUMENT', context: { field } })
+		}
+		await expect(
+			createDiffuser(fixture.source, { limit: 32, signal: AbortSignal.abort() }),
+		).rejects.toMatchObject({ name: 'InferError', code: 'ABORT' })
+	})
+})
+
+describe('createGraphicsDiffuser', () => {
+	it('rejects with HOST in Node when neither device nor navigator.gpu exists, ARGUMENT on missing tokenizer or bad options, and ABORT when pre-aborted', async () => {
+		const fixture = buildDiffuserFixture('sdxs', 'F16', 31)
+		await expect(createGraphicsDiffuser(fixture.source, { limit: 32 })).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'HOST',
+			context: { capability: 'navigator.gpu' },
+		})
+		await expect(
+			createGraphicsDiffuser(fixture.source, { limit: 32, signal: AbortSignal.abort() }),
+		).rejects.toMatchObject({ name: 'InferError', code: 'ABORT' })
+
+		const header = readGGUFHeader(fixture.gguf)
+		const combinedSafetensors = buildFixtureSafetensors(
+			header.tensors.map((tensor) => ({
+				name: tensor.name,
+				dtype: 'F16',
+				shape: tensor.dimensions.toReversed(),
+				bytes: fixture.gguf.subarray(
+					header.offset + tensor.offset,
+					header.offset + tensor.offset + computeTensorBytes(tensor),
+				),
+			})),
+		)
+		await expect(
+			createGraphicsDiffuser(new MemorySource(combinedSafetensors), { limit: 32 }),
+		).rejects.toMatchObject({
+			name: 'InferError',
+			code: 'ARGUMENT',
+			context: { field: 'tokenizer' },
+		})
+
+		const faults: readonly unknown[] = [
+			null,
+			{ typo: 1 },
+			{ owned: true },
+			{ device: null },
+			{ limit: 0 },
+			{ tokenizer: 42 },
+			{ signal: { aborted: true } },
+			{ signal: 42 },
+		]
+		for (const bad of faults) {
+			await expect(
+				Reflect.apply(createGraphicsDiffuser, undefined, [fixture.source, bad]),
+			).rejects.toMatchObject({ name: 'InferError', code: 'ARGUMENT' })
+		}
+	})
+
+	it('destroys an internally requested device on startup failure and leaves a borrowed device open', async () => {
+		const fixture = buildDiffuserFixture('sdxs', 'F16', 37)
+		const ownedDeviceEnds = createRecorder()
+		const scopes = createRecorder()
+		const writes = createRecorder()
+		const bufferEnds = createRecorder()
+		const ownedDevice = {
+			limits: {
+				maxBufferSize: 2 ** 32,
+				maxStorageBufferBindingSize: 2 ** 32,
+				maxStorageBuffersPerShaderStage: 10,
+				minStorageBufferOffsetAlignment: 256,
+				minUniformBufferOffsetAlignment: 256,
+				maxComputeWorkgroupsPerDimension: 65_535,
+				maxComputeInvocationsPerWorkgroup: 256,
+				maxComputeWorkgroupStorageSize: 16_384,
+			},
+			features: new Set<string>(),
+			lost: new Promise<never>(() => undefined),
+			pushErrorScope: scopes.handler,
+			queue: { writeBuffer: writes.handler },
+			destroy: ownedDeviceEnds.handler,
+		}
+		Object.assign(ownedDevice.queue, { onSubmittedWorkDone: async () => undefined })
+		Object.assign(ownedDevice, {
+			popErrorScope: async () => null,
+			createBuffer: () => ({ destroy: bufferEnds.handler }),
+			createBindGroupLayout: () => ({}),
+		})
+		const originalGpu = Object.getOwnPropertyDescriptor(globalThis.navigator, 'gpu')
+		Object.defineProperty(globalThis.navigator, 'gpu', {
+			configurable: true,
+			value: {
+				requestAdapter: async () => ({
+					features: new Set<string>(),
+					limits: ownedDevice.limits,
+					requestDevice: async () => ownedDevice,
+				}),
+			},
+		})
+		onTestFinished(() => {
+			if (originalGpu === undefined) {
+				Reflect.deleteProperty(globalThis.navigator, 'gpu')
+			} else {
+				Object.defineProperty(globalThis.navigator, 'gpu', originalGpu)
+			}
+		})
+		const mismatchedTokenizer = new CLIPTokenizer({
+			tokens: ['<|startoftext|>', '<|endoftext|>', 'x</w>'],
+			merges: [],
+			begin: 0,
+			end: 1,
+			pad: 1,
+			length: fixture.architecture.clip.length,
+		})
+		await expect(
+			createGraphicsDiffuser(fixture.source, { limit: 32, tokenizer: mismatchedTokenizer }),
+		).rejects.toMatchObject({ name: 'InferError', code: 'ARGUMENT' })
+		expect(ownedDeviceEnds.count).toBe(1)
+
+		const borrowedDeviceEnds = createRecorder()
+		const borrowedDevice = { ...ownedDevice, destroy: borrowedDeviceEnds.handler }
+		await expect(
+			Reflect.apply(createGraphicsDiffuser, undefined, [
+				fixture.source,
+				{ limit: 32, tokenizer: mismatchedTokenizer, device: borrowedDevice },
+			]),
+		).rejects.toMatchObject({ name: 'InferError', code: 'ARGUMENT' })
+		expect(borrowedDeviceEnds.count).toBe(0)
 	})
 })

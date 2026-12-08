@@ -87,7 +87,7 @@
 		"test:setup:browser": "vitest run --config vite.config.ts --no-cache --project setup:browser"
 	},
 	"dependencies": {
-		"@orkestrel/agent": "^0.0.54",
+		"@orkestrel/agent": "^0.0.55",
 		"@orkestrel/codec": "^0.0.17",
 		"@orkestrel/contract": "^0.0.29",
 		"@orkestrel/emitter": "^0.0.21",

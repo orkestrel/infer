@@ -17,6 +17,11 @@ import type {
 	ChatFormatInterface,
 	ChatTemplateInterface,
 	ChatTemplateOptions,
+	CLIPTokenizerInterface,
+	DiffuserContext,
+	DiffuserInput,
+	DiffuserSource,
+	DiffuserTokenizerSource,
 	DrafterInput,
 	DrafterInterface,
 	DraftRound,
@@ -30,6 +35,7 @@ import type {
 	VisionContext,
 	GGUFValue,
 	GraphicsDeviceOptions,
+	GraphicsDiffuserInput,
 	GraphicsEncoderInput,
 	GraphicsBackwardInput,
 	GraphicsDrafterInput,
@@ -85,6 +91,7 @@ import { createTimeout, isTimeoutSignal } from '@orkestrel/timeout'
 import { compileKernel } from './compilers.js'
 import {
 	BACKBONE_LIMIT,
+	DIFFUSER_LIMIT,
 	DRAFTER_COUNT,
 	ENCODER_LIMIT,
 	GGUF_KEYS,
@@ -117,7 +124,9 @@ import {
 	decodeDraftVerdict,
 	digestBytes,
 	encodeDraftRound,
+	loadDiffuserSource,
 	readAdapter,
+	readCLIPTokenizerSource,
 	readDrafterArchitecture,
 	readSection,
 	writeDrafterWeights,
@@ -151,12 +160,19 @@ import {
 } from './helpers.js'
 import { servePeer } from './handlers.js'
 import { parseRangeResponse } from './parsers.js'
-import { isExpertPager } from './validators.js'
+import {
+	isByteSource,
+	isCLIPTokenizer,
+	isDiffuserTokenizerSource,
+	isExpertPager,
+} from './validators.js'
 import { Adapter } from './adapters/Adapter.js'
 import { Backbone } from './backbones/Backbone.js'
 import { GraphicsBackward } from './backwards/GraphicsBackward.js'
 import { KernelBackward } from './backwards/KernelBackward.js'
 import { ChatTemplate } from './chats/ChatTemplate.js'
+import { Diffuser } from './diffusers/Diffuser.js'
+import { GraphicsDiffuser } from './diffusers/GraphicsDiffuser.js'
 import { Drafter } from './drafters/Drafter.js'
 import { GraphicsDrafter } from './drafters/GraphicsDrafter.js'
 import { Encoder } from './encoders/Encoder.js'
@@ -179,6 +195,7 @@ import { BatchScheduler } from './schedulers/BatchScheduler.js'
 import { Section } from './sections/Section.js'
 import { Speculator } from './speculators/Speculator.js'
 import { HTTPSource } from './sources/HTTPSource.js'
+import { CLIPTokenizer } from './tokenizers/CLIPTokenizer.js'
 import { Tokenizer } from './tokenizers/Tokenizer.js'
 
 /**
@@ -2254,4 +2271,248 @@ export function createPeer(options: PeerOptions): Peer {
  */
 export function createSpeculator(options: SpeculatorOptions): Speculator {
 	return new Speculator(options)
+}
+
+/**
+ * Creates a CLIP word-boundary BPE tokenizer from Hugging Face tokenizer files or a GGUF file's
+ * embedded tokenizer metadata.
+ *
+ * @remarks
+ * Reads `vocab.json`, `merges.txt`, and optional `tokenizer_config.json` from a
+ * `DiffuserTokenizerSource`, or `tokenizer.ggml.*` metadata from a GGUF `ByteSourceInterface`,
+ * through `readCLIPTokenizerSource`, then constructs a `CLIPTokenizer`. Rejects with the
+ * `ARGUMENT` code when `source` or `signal` is invalid, the `FORMAT` code when metadata or JSON is
+ * malformed, and the `ABORT` code when `signal` aborts.
+ *
+ * @param source - A GGUF byte source or split `vocabulary` and `merges` tokenizer source
+ * @param signal - Cancels tokenizer loading with the `ABORT` code
+ * @returns The constructed CLIP tokenizer
+ *
+ * @example
+ * ```ts
+ * const tokenizer = await createCLIPTokenizer({ vocabulary, merges })
+ * tokenizer.encode('a red apple').length // 77
+ * ```
+ */
+export async function createCLIPTokenizer(
+	source: ByteSourceInterface | DiffuserTokenizerSource,
+	signal?: AbortSignal,
+): Promise<CLIPTokenizer> {
+	if (signal !== undefined && !isTimeoutSignal(signal)) {
+		throw new InferError(
+			`createCLIPTokenizer expected signal to be an AbortSignal; it received ${typeof signal}.`,
+			{ code: 'ARGUMENT', context: { field: 'signal' } },
+		)
+	}
+	checkSignal(signal, 'The CLIP tokenizer load')
+	const options = await readCLIPTokenizerSource(source, signal)
+	return new CLIPTokenizer(options)
+}
+
+/**
+ * Creates a CPU and WebAssembly latent diffusion pipeline by loading a Hugging Face `DiffuserSource`
+ * or single-file GGUF/safetensors checkpoint into linear memory.
+ *
+ * @remarks
+ * Validates `input` through `resolveOptions`, loads component architectures and packed weights
+ * through `loadDiffuserSource`, resolves the CLIP tokenizer from `input.tokenizer` (accepting a
+ * prebuilt `CLIPTokenizerInterface`, a GGUF `ByteSourceInterface`, or a `DiffuserTokenizerSource`)
+ * or the checkpoint's embedded tokenizer metadata, compiles the SIMD kernel module for `strict`
+ * when the host supports SIMD, and constructs a `Diffuser`. Rejects with the `ARGUMENT` code for
+ * invalid options or a tokenizer-less checkpoint without `input.tokenizer`, the `FORMAT` code for
+ * malformed weights or configs, and the `ABORT` code when `signal` aborts.
+ *
+ * @param source - A Hugging Face `DiffuserSource` or single-file GGUF/safetensors byte source
+ * @param input - Mode, output side limit, optional tokenizer override, and abort signal. Default
+ * `strict`: `false`; default `limit`: `DIFFUSER_LIMIT`
+ * @returns The loaded CPU/WASM diffuser
+ *
+ * @example
+ * ```ts
+ * const diffuser = await createDiffuser(source, { limit: 512 })
+ * const result = await diffuser.generate({ prompt: 'a red apple', seed: 42 })
+ * await diffuser.destroy()
+ * ```
+ */
+export async function createDiffuser(
+	source: ByteSourceInterface | DiffuserSource,
+	input: DiffuserInput = {},
+): Promise<Diffuser> {
+	const resolved = resolveOptions(
+		input,
+		{
+			strict: defaultOption(isBoolean, false),
+			limit: defaultOption(isNumber, DIFFUSER_LIMIT),
+			tokenizer: optionalOption(
+				(value): value is CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource =>
+					isCLIPTokenizer(value) || isByteSource(value) || isDiffuserTokenizerSource(value),
+			),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<DiffuserInput>,
+		{
+			door: 'createDiffuser',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createDiffuser')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.limit, 'A diffuser', 'limit')
+			},
+		},
+	)
+	const { strict, limit, signal } = resolved
+	checkSignal(signal, 'The diffuser load')
+	const [loadedContext, weights, digest, embeddedTokenizer] = await loadDiffuserSource(
+		source,
+		limit,
+		strict,
+		signal,
+	)
+	const tokenizer: CLIPTokenizerInterface | undefined =
+		resolved.tokenizer !== undefined
+			? isCLIPTokenizer(resolved.tokenizer)
+				? resolved.tokenizer
+				: await createCLIPTokenizer(resolved.tokenizer, signal)
+			: embeddedTokenizer !== undefined
+				? new CLIPTokenizer(embeddedTokenizer)
+				: undefined
+	if (tokenizer === undefined) {
+		throw new InferError(
+			'This diffusion checkpoint carries no embedded tokenizer; pass options.tokenizer as a CLIPTokenizerInterface, ByteSourceInterface, or DiffuserTokenizerSource.',
+			{ code: 'ARGUMENT', context: { field: 'tokenizer' } },
+		)
+	}
+	const module = compileKernel(strict, false)
+	const context: DiffuserContext = {
+		...loadedContext,
+		...pickDefined({ module }),
+	}
+	return new Diffuser({ context, weights, tokenizer, digest })
+}
+
+/**
+ * Creates a WebGPU latent diffusion pipeline by loading a Hugging Face `DiffuserSource` or
+ * single-file GGUF/safetensors checkpoint, resolving a `GPUDevice`, uploading weight banks, and
+ * warming compute pipelines.
+ *
+ * @remarks
+ * Validates `input` through `resolveOptions`, loads packed weights and resolves the CLIP tokenizer
+ * identically to `createDiffuser`, borrows `input.device` or requests one through
+ * `resolveGraphicsDevice`, constructs `GraphicsDiffuser`, and runs `warmup()` inside
+ * `verifyGraphicsStartup`. Rejects with the `ARGUMENT` code for invalid options or missing
+ * tokenizer, the `FORMAT` code for malformed weights, the `HOST` code when neither `input.device`
+ * nor `globalThis.navigator?.gpu` exists, the `DEVICE` code when adapter/device resolution or
+ * upload fails, and the `ABORT` code when `signal` aborts. Any device requested internally is
+ * destroyed on startup failure and on `destroy()`; a borrowed device stays alive.
+ *
+ * @param source - A Hugging Face `DiffuserSource` or single-file GGUF/safetensors byte source
+ * @param input - Mode, output side limit, tokenizer override, abort signal, and WebGPU device
+ * options. Default `strict`: `false`; default `limit`: `DIFFUSER_LIMIT`
+ * @returns The warmed WebGPU diffuser
+ *
+ * @example
+ * ```ts
+ * const diffuser = await createGraphicsDiffuser(source, { limit: 512 })
+ * const result = await diffuser.generate({ prompt: 'a red apple', seed: 42 })
+ * await diffuser.destroy()
+ * ```
+ */
+export async function createGraphicsDiffuser(
+	source: ByteSourceInterface | DiffuserSource,
+	input: GraphicsDiffuserInput = {},
+): Promise<GraphicsDiffuser> {
+	const resolved = resolveOptions(
+		input,
+		{
+			strict: defaultOption(isBoolean, false),
+			limit: defaultOption(isNumber, DIFFUSER_LIMIT),
+			tokenizer: optionalOption(
+				(value): value is CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource =>
+					isCLIPTokenizer(value) || isByteSource(value) || isDiffuserTokenizerSource(value),
+			),
+			signal: optionalOption(isTimeoutSignal),
+			device: optionalOption(
+				(value): value is GPUDevice =>
+					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
+			),
+			request: optionalOption(isRecord),
+			limits: optionalOption(isRecord),
+			features: optionalOption(isRecord),
+			languages: optionalOption(
+				(value): value is NonNullable<GraphicsDeviceOptions['languages']> =>
+					isArray(value) || isObject(value),
+			),
+		} satisfies OptionFieldsFor<GraphicsDiffuserInput>,
+		{
+			door: 'createGraphicsDiffuser',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createGraphicsDiffuser')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				checkCount(candidate.limit, 'A graphics diffuser', 'limit')
+			},
+		},
+	)
+	const { strict, limit, signal } = resolved
+	checkSignal(signal, 'The graphics diffuser load')
+	const [context, weights, digest, embeddedTokenizer] = await loadDiffuserSource(
+		source,
+		limit,
+		strict,
+		signal,
+	)
+	const tokenizer: CLIPTokenizerInterface | undefined =
+		resolved.tokenizer !== undefined
+			? isCLIPTokenizer(resolved.tokenizer)
+				? resolved.tokenizer
+				: await createCLIPTokenizer(resolved.tokenizer, signal)
+			: embeddedTokenizer !== undefined
+				? new CLIPTokenizer(embeddedTokenizer)
+				: undefined
+	if (tokenizer === undefined) {
+		throw new InferError(
+			'This diffusion checkpoint carries no embedded tokenizer; pass options.tokenizer as a CLIPTokenizerInterface, ByteSourceInterface, or DiffuserTokenizerSource.',
+			{ code: 'ARGUMENT', context: { field: 'tokenizer' } },
+		)
+	}
+	const [device, owned, languages] = await resolveGraphicsDevice(
+		resolved,
+		'The graphics diffuser',
+		signal,
+	)
+	return verifyGraphicsStartup(
+		device,
+		owned,
+		'The graphics diffuser',
+		async () => {
+			const diffuser = new GraphicsDiffuser(device, {
+				context,
+				weights,
+				tokenizer,
+				digest,
+				owned,
+				...pickDefined({
+					features: resolved.features,
+					languages,
+				}),
+			})
+			try {
+				await diffuser.warmup()
+			} catch (error) {
+				await diffuser.destroy()
+				throw error
+			}
+			return diffuser
+		},
+		signal,
+	)
 }

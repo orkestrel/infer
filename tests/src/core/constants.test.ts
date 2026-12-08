@@ -8,11 +8,24 @@ import {
 	buildPassBuffers,
 	buildPassValues,
 	DELTA_FORMATS,
+	DIFFUSER_ALIGNMENT,
+	DIFFUSER_BAND_ROWS,
+	DIFFUSER_BUFFERS,
+	DIFFUSER_FRAGMENTS,
+	DIFFUSER_HEAD_LIMIT,
+	DIFFUSER_NOISE_KEY,
+	DIFFUSER_NOISE_STREAM,
+	DIFFUSER_PROGRAMS,
+	DIFFUSER_SHADERS,
+	DIFFUSER_SHAPES,
+	DIFFUSER_STEP_STREAM,
+	DIFFUSER_STRIP_LIMIT,
 	DRAFT_COUNT,
 	DRAFT_SPARSE_LIMIT,
 	DRAFTER_COUNT,
 	FORWARD_FAMILIES,
 	FORWARD_PROGRAMS,
+	GGUF_FORMATS,
 	HOST_MODES,
 	HOST_REFUSALS,
 	HOST_SIDES,
@@ -23,6 +36,7 @@ import {
 	PASS_SHAPES,
 	PASS_SKINNY_RANK,
 	PASS_SKINNY_SPAN,
+	PASS_WORKGROUP,
 	PEER_MAGIC,
 	PEER_SLOTS,
 	PEER_VERSION,
@@ -32,6 +46,7 @@ import {
 	RING_SLOTS,
 	RING_STRIDE,
 	ROUND_ROWS,
+	SAFETENSORS_BYTES,
 	SHA256_ROUNDS,
 	SHA256_WORDS,
 	THREAD_OPCODES,
@@ -40,6 +55,8 @@ import {
 } from '@src/core'
 import type {
 	BackwardPassProgram,
+	DiffuserProgram,
+	GGUFFormat,
 	PassBinding,
 	PassDispatch,
 	PassFamily,
@@ -1460,5 +1477,444 @@ describe('BACKWARD_PROGRAMS', () => {
 		expect(sources).toHaveLength(2)
 		expect(sources.every((source) => source.split('fn computeLogOnePlus(').length === 2)).toBe(true)
 		expect(sources.every((source) => source.split('fn computeSoftplus(').length === 2)).toBe(true)
+	})
+})
+
+const DIFFUSER_FORMATS: readonly GGUFFormat[] = [
+	'F32',
+	'F16',
+	'Q5_0',
+	'Q8_0',
+	'Q4_K',
+	'Q6_K',
+	'BF16',
+]
+
+const DIFFUSER_NON_CONV: ReadonlyArray<Exclude<DiffuserProgram, 'conv'>> = DIFFUSER_PROGRAMS.filter(
+	(program): program is Exclude<DiffuserProgram, 'conv'> => program !== 'conv',
+)
+
+const DIFFUSER_ALL_SHADERS: readonly WGSLProgram[] = [
+	...DIFFUSER_NON_CONV.map((name) => DIFFUSER_SHADERS[name]),
+	...DIFFUSER_FORMATS.map((format) => DIFFUSER_SHADERS.conv[format]),
+]
+
+const DIFFUSER_SHAPE_FIELDS: ReadonlyArray<{
+	readonly program: DiffuserProgram
+	readonly fields: ReadonlyArray<readonly [string, 'u32' | 'f32']>
+}> = [
+	{
+		program: 'groupnorm',
+		fields: [
+			['source', 'u32'],
+			['destination', 'u32'],
+			['gain', 'u32'],
+			['bias', 'u32'],
+			['spatial', 'u32'],
+			['channels', 'u32'],
+			['groups', 'u32'],
+			['paramOffset', 'u32'],
+			['gainFormat', 'u32'],
+			['biasFormat', 'u32'],
+			['affine', 'u32'],
+			['epsilon', 'f32'],
+		],
+	},
+	{
+		program: 'silu',
+		fields: [
+			['offset', 'u32'],
+			['length', 'u32'],
+		],
+	},
+	{
+		program: 'relu',
+		fields: [
+			['offset', 'u32'],
+			['length', 'u32'],
+		],
+	},
+	{
+		program: 'geglu',
+		fields: [
+			['source', 'u32'],
+			['destination', 'u32'],
+			['count', 'u32'],
+			['width', 'u32'],
+		],
+	},
+	{
+		program: 'quickgelu',
+		fields: [
+			['offset', 'u32'],
+			['length', 'u32'],
+		],
+	},
+	{
+		program: 'gelu',
+		fields: [
+			['offset', 'u32'],
+			['length', 'u32'],
+		],
+	},
+	{
+		program: 'layernorm',
+		fields: [
+			['source', 'u32'],
+			['destination', 'u32'],
+			['gain', 'u32'],
+			['bias', 'u32'],
+			['count', 'u32'],
+			['width', 'u32'],
+			['gainFormat', 'u32'],
+			['biasFormat', 'u32'],
+			['affine', 'u32'],
+			['epsilon', 'f32'],
+		],
+	},
+	{
+		program: 'bias',
+		fields: [
+			['destination', 'u32'],
+			['bias', 'u32'],
+			['biasOffset', 'u32'],
+			['width', 'u32'],
+			['count', 'u32'],
+			['format', 'u32'],
+		],
+	},
+	{
+		program: 'add',
+		fields: [
+			['source', 'u32'],
+			['destination', 'u32'],
+			['sourceStride', 'u32'],
+			['destinationStride', 'u32'],
+			['sourceOffset', 'u32'],
+			['destinationOffset', 'u32'],
+			['width', 'u32'],
+			['count', 'u32'],
+			['sourceScale', 'f32'],
+			['destinationScale', 'f32'],
+		],
+	},
+	{
+		program: 'upsample',
+		fields: [
+			['source', 'u32'],
+			['destination', 'u32'],
+			['inHeight', 'u32'],
+			['inWidth', 'u32'],
+			['sourceStride', 'u32'],
+			['sourceOffset', 'u32'],
+			['destinationStride', 'u32'],
+			['destinationOffset', 'u32'],
+			['channels', 'u32'],
+		],
+	},
+	{
+		program: 'conv',
+		fields: [
+			['weights', 'u32'],
+			['columns', 'u32'],
+			['rows', 'u32'],
+			['rowOffset', 'u32'],
+			['source', 'u32'],
+			['destination', 'u32'],
+			['inHeight', 'u32'],
+			['inWidth', 'u32'],
+			['inChannels', 'u32'],
+			['inChannelOffset', 'u32'],
+			['fullInChannels', 'u32'],
+			['outHeight', 'u32'],
+			['outWidth', 'u32'],
+			['outStride', 'u32'],
+			['kernelHeight', 'u32'],
+			['kernelWidth', 'u32'],
+			['strideY', 'u32'],
+			['strideX', 'u32'],
+			['padY', 'u32'],
+			['padX', 'u32'],
+			['accumulate', 'u32'],
+		],
+	},
+	{
+		program: 'attend',
+		fields: [
+			['queries', 'u32'],
+			['keys', 'u32'],
+			['values', 'u32'],
+			['destination', 'u32'],
+			['queriesStride', 'u32'],
+			['keysStride', 'u32'],
+			['valuesStride', 'u32'],
+			['destinationStride', 'u32'],
+			['queryCount', 'u32'],
+			['keyCount', 'u32'],
+			['heads', 'u32'],
+			['head', 'u32'],
+			['causal', 'u32'],
+			['scale', 'f32'],
+		],
+	},
+	{
+		program: 'step',
+		fields: [
+			['latent', 'u32'],
+			['prediction', 'u32'],
+			['length', 'u32'],
+			['seed', 'u32'],
+			['step', 'u32'],
+			['clamp', 'u32'],
+			['state', 'f32'],
+			['output', 'f32'],
+			['noise', 'f32'],
+			['shift', 'f32'],
+		],
+	},
+	{
+		program: 'noise',
+		fields: [
+			['destination', 'u32'],
+			['length', 'u32'],
+			['seed', 'u32'],
+			['step', 'u32'],
+			['scale', 'f32'],
+		],
+	},
+]
+
+describe('DIFFUSER_SHADERS', () => {
+	it('fixes diffusion scalar bounds, attention head limit, and independent Philox noise stream constants', () => {
+		expect(DIFFUSER_ALIGNMENT).toBe(32)
+		expect(DIFFUSER_STRIP_LIMIT).toBe(16 * 1024 * 1024)
+		expect(DIFFUSER_BAND_ROWS).toBe(64)
+		expect(DIFFUSER_HEAD_LIMIT).toBe(512)
+		expect(DIFFUSER_HEAD_LIMIT % PASS_WORKGROUP).toBe(0)
+		expect(DIFFUSER_NOISE_KEY).toBe(0x9e37_79b9)
+		expect(DIFFUSER_NOISE_STREAM).toBe(0)
+		expect(DIFFUSER_STEP_STREAM).toBe(1)
+		expect(DIFFUSER_NOISE_STREAM).not.toBe(DIFFUSER_STEP_STREAM)
+	})
+
+	it('freezes DIFFUSER_SHAPES, DIFFUSER_FRAGMENTS, DIFFUSER_SHADERS, and conv format map across all 14 DIFFUSER_PROGRAMS and 7 GGUF formats', () => {
+		expect(Object.isFrozen(DIFFUSER_SHAPES)).toBe(true)
+		expect(Object.isFrozen(DIFFUSER_FRAGMENTS)).toBe(true)
+		expect(Object.isFrozen(DIFFUSER_SHADERS)).toBe(true)
+		expect(Object.isFrozen(DIFFUSER_SHADERS.conv)).toBe(true)
+		expect(Object.keys(GGUF_FORMATS).toSorted()).toStrictEqual([...DIFFUSER_FORMATS].toSorted())
+		expect(Object.keys(DIFFUSER_SHAPES).toSorted()).toStrictEqual([...DIFFUSER_PROGRAMS].toSorted())
+		expect(Object.keys(DIFFUSER_SHADERS).toSorted()).toStrictEqual(
+			[...DIFFUSER_PROGRAMS].toSorted(),
+		)
+		expect(Object.keys(DIFFUSER_SHADERS.conv).toSorted()).toStrictEqual(
+			[...DIFFUSER_FORMATS].toSorted(),
+		)
+		expect(DIFFUSER_ALL_SHADERS).toHaveLength(20)
+		expect(new Set(DIFFUSER_ALL_SHADERS.map((program) => program.name)).size).toBe(20)
+	})
+
+	it.for(DIFFUSER_SHAPE_FIELDS)(
+		'lays out $program uniform struct fields in 4-byte aligned order and binds them to matching shader programs',
+		({ program, fields }) => {
+			const struct = DIFFUSER_SHAPES[program]
+			expect(struct.name).toBe('Shape')
+			expect(struct.size).toBe(fields.length * 4)
+			expect(struct.members).toStrictEqual(
+				fields.map(([name, element], word) => ({ name, element, word })),
+			)
+			expect(Object.values(struct.offsets)).toStrictEqual(fields.map((_, word) => word * 4))
+			const bound: readonly WGSLProgram[] =
+				program === 'conv'
+					? DIFFUSER_FORMATS.map((format) => DIFFUSER_SHADERS.conv[format])
+					: [DIFFUSER_SHADERS[program]]
+			expect(
+				bound.every((entry) => entry.uniform.name === 'shape' && entry.uniform.struct === struct),
+			).toBe(true)
+		},
+	)
+
+	it.for(EXTENSIONS)(
+		'renders all 20 diffusion shaders under $label with zero enable f16 directives, zero duplicate workgroup variables, and zero legacy syntax',
+		({ extensions }) => {
+			const sources: ReadonlyArray<readonly [name: string, source: string]> =
+				DIFFUSER_ALL_SHADERS.map(
+					(program) => [program.name, renderWGSLProgram(program, { extensions })] as const,
+				)
+			expect(
+				sources.filter(([, source]) => source.includes('enable f16;')).map(([name]) => name),
+			).toStrictEqual([])
+			expect(
+				sources
+					.filter(([, source]) =>
+						/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(source),
+					)
+					.map(([name]) => name),
+			).toStrictEqual([])
+			expect(
+				sources
+					.filter(([, source]) => {
+						const names = [...source.matchAll(/\bvar<workgroup>\s+(\w+)/gu)].map(
+							(match) => match[1],
+						)
+						return new Set(names).size !== names.length
+					})
+					.map(([name]) => name),
+			).toStrictEqual([])
+		},
+	)
+
+	it('keeps exactly one read_write slot per shader so GraphicsDiffuser obeys Dawn no-aliasing rules', () => {
+		const violations = DIFFUSER_ALL_SHADERS.filter((program) => {
+			const writable = Object.values(program.slots).filter((slot) => slot.access === 'read_write')
+			return writable.length !== 1
+		}).map((program) => program.name)
+		expect(violations).toStrictEqual([])
+	})
+
+	it('declares attend at PASS_WORKGROUP with DIFFUSER_HEAD_LIMIT staging and four disjoint storage slots', () => {
+		const program = DIFFUSER_SHADERS.attend
+		expect(program.entry.size).toStrictEqual([PASS_WORKGROUP, 1, 1])
+		expect(program.slots).toStrictEqual({
+			queries: { access: 'read', element: 'f32' },
+			keys: { access: 'read', element: 'f32' },
+			values: { access: 'read', element: 'f32' },
+			destination: { access: 'read_write', element: 'f32' },
+		})
+		expect(program.fragments.map((fragment) => fragment.name)).toStrictEqual([
+			'readPlace',
+			'peakPartials',
+			'sumPartials',
+			'diffuserAttention',
+		])
+		const source = renderWGSLProgram(program, NEITHER)
+		expect(source).toContain(`qShared: array<f32, ${DIFFUSER_HEAD_LIMIT}>`)
+		expect(source).toContain(`acc: array<f32, ${DIFFUSER_HEAD_LIMIT / PASS_WORKGROUP}>`)
+	})
+
+	it.for([
+		{ format: 'F32' as const, fragment: 'readerF32' },
+		{ format: 'F16' as const, fragment: 'diffuserReaderF16' },
+		{ format: 'BF16' as const, fragment: 'readerBF16' },
+		{ format: 'Q8_0' as const, fragment: 'diffuserReaderQ8_0' },
+		{ format: 'Q5_0' as const, fragment: 'readerQ5_0' },
+		{ format: 'Q4_K' as const, fragment: 'readerQ4_K' },
+		{ format: 'Q6_K' as const, fragment: 'readerQ6_K' },
+	])(
+		'binds conv.$format to source, destination, and weights with no scales slot and links $fragment',
+		({ format, fragment }) => {
+			const program = DIFFUSER_SHADERS.conv[format]
+			expect(program.entry.size).toStrictEqual([256, 1, 1])
+			expect(program.slots).toStrictEqual({
+				source: { access: 'read', element: 'f32' },
+				destination: { access: 'read_write', element: 'f32' },
+				weights: { access: 'read', element: 'u32' },
+			})
+			expect(program.fragments.map((item) => item.name)).toContain(fragment)
+			expect(program.fragments.map((item) => item.name)).toContain('diffuserConvTile')
+		},
+	)
+
+	it('links groupnorm and layernorm to compensated exact butterfly reductions with zero subgroupAdd', () => {
+		expect(DIFFUSER_SHADERS.groupnorm.entry.size).toStrictEqual([256, 1, 1])
+		expect(DIFFUSER_SHADERS.layernorm.entry.size).toStrictEqual([64, 1, 1])
+		expect(DIFFUSER_SHADERS.groupnorm.fragments.map((item) => item.name)).toContain(
+			'reduceDiffuserCompensated',
+		)
+		expect(DIFFUSER_SHADERS.layernorm.fragments.map((item) => item.name)).toContain(
+			'reduceDiffuserSum',
+		)
+		const gnSubgroups = renderWGSLProgram(DIFFUSER_SHADERS.groupnorm, BOTH)
+		const lnSubgroups = renderWGSLProgram(DIFFUSER_SHADERS.layernorm, BOTH)
+		expect(gnSubgroups).toContain('subgroupShuffleXor(')
+		expect(gnSubgroups).not.toContain('subgroupAdd(')
+		expect(lnSubgroups).toContain('subgroupShuffleXor(')
+		expect(lnSubgroups).not.toContain('subgroupAdd(')
+		expect(renderWGSLProgram(DIFFUSER_SHADERS.groupnorm, NEITHER)).not.toContain('subgroup')
+		expect(renderWGSLProgram(DIFFUSER_SHADERS.layernorm, NEITHER)).not.toContain('subgroup')
+	})
+
+	it('links activation, parameter, and distinct Philox random stream fragments to their expected shaders', () => {
+		expect(DIFFUSER_SHADERS.silu.fragments.map((item) => item.name)).toContain('math')
+		expect(DIFFUSER_SHADERS.quickgelu.fragments.map((item) => item.name)).toContain('math')
+		expect(DIFFUSER_SHADERS.gelu.fragments.map((item) => item.name)).toContain('special')
+		expect(DIFFUSER_SHADERS.geglu.fragments.map((item) => item.name)).toContain('special')
+		expect(DIFFUSER_SHADERS.bias.fragments.map((item) => item.name)).toContain('diffuserParam')
+		expect(DIFFUSER_SHADERS.noise.fragments.map((item) => item.name)).toContain('random')
+		expect(DIFFUSER_SHADERS.step.fragments.map((item) => item.name)).toContain('random')
+		const noiseSource = renderWGSLProgram(DIFFUSER_SHADERS.noise, NEITHER)
+		const stepSource = renderWGSLProgram(DIFFUSER_SHADERS.step, NEITHER)
+		expect(noiseSource).toContain(`vec4u(block, shape.step, ${DIFFUSER_NOISE_STREAM}u, 0u)`)
+		expect(stepSource).toContain(`vec4u(block, shape.step, ${DIFFUSER_STEP_STREAM}u, 0u)`)
+		expect(noiseSource).toContain(`0x${DIFFUSER_NOISE_KEY.toString(16)}u`)
+		expect(stepSource).toContain(`0x${DIFFUSER_NOISE_KEY.toString(16)}u`)
+	})
+})
+
+describe('SAFETENSORS_BYTES', () => {
+	it('maps every Hugging Face safetensors wire dtype to its byte width and stays frozen', () => {
+		expect(Object.isFrozen(SAFETENSORS_BYTES)).toBe(true)
+		expect(SAFETENSORS_BYTES).toStrictEqual({
+			BOOL: 1,
+			U8: 1,
+			I8: 1,
+			F8_E4M3: 1,
+			F8_E5M2: 1,
+			I16: 2,
+			U16: 2,
+			F16: 2,
+			BF16: 2,
+			I32: 4,
+			U32: 4,
+			F32: 4,
+			F64: 8,
+			I64: 8,
+			U64: 8,
+		})
+	})
+})
+
+describe('DIFFUSER_BUFFERS', () => {
+	it('matches non-parameter PyTorch diffusion buffers and leaves real model parameters unmatched', () => {
+		expect(Object.isFrozen(DIFFUSER_BUFFERS)).toBe(true)
+		const matched = [
+			'position_ids',
+			'text_model.embeddings.position_ids',
+			'cond_stage_model.transformer.text_model.embeddings.position_ids',
+			'text_model.embeddings.token_type_ids',
+			'encoder.attn_mask',
+			'bn.num_batches_tracked',
+			'model.logit_scale',
+			'scale_factor',
+			'model_ema.decay',
+			'ddim_alphas',
+			'ddim_sigmas',
+			'betas',
+			'alphas_cumprod',
+			'alphas_cumprod_prev',
+			'sqrt_alphas_cumprod',
+			'sqrt_one_minus_alphas_cumprod',
+			'log_one_minus_alphas_cumprod',
+			'sqrt_recip_alphas_cumprod',
+			'sqrt_recipm1_alphas_cumprod',
+			'posterior_variance',
+			'posterior_log_variance_clipped',
+			'posterior_mean_coef1',
+			'posterior_mean_coef2',
+			'logvar',
+		]
+		const kept = [
+			'text_model.embeddings.token_embedding.weight',
+			'text_model.embeddings.position_embedding.weight',
+			'conv_in.weight',
+			'model.diffusion_model.input_blocks.0.0.weight',
+			'decoder.layers.0.weight',
+		]
+		expect(
+			matched.every((name) => DIFFUSER_BUFFERS.some((pattern) => name.search(pattern) !== -1)),
+		).toBe(true)
+		expect(
+			kept.every((name) => DIFFUSER_BUFFERS.every((pattern) => name.search(pattern) === -1)),
+		).toBe(true)
 	})
 })

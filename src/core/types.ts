@@ -16,9 +16,13 @@ import type {
 	ADAPTER_TARGETS,
 	ARCHITECTURE_FAMILIES,
 	CACHE_FORMATS,
+	CLIP_ACTIVATIONS,
 	DELTA_FORMATS,
 	DEVICE_REFUSALS,
 	DEVICE_TIERS,
+	DIFFUSER_PREDICTIONS,
+	DIFFUSER_PROGRAMS,
+	DIFFUSER_SPACINGS,
 	FORWARD_OUTCOMES,
 	FORWARD_RUNTIMES,
 	GGUF_ENCODINGS,
@@ -9285,4 +9289,732 @@ export interface SpeculatorInterface {
 	 * ```
 	 */
 	destroy(): Promise<void>
+}
+
+/**
+ * Names a CLIP transformer feed-forward activation function, one of `CLIP_ACTIVATIONS`.
+ *
+ * @example
+ * ```ts
+ * const activation: CLIPActivation = 'quickgelu'
+ * ```
+ */
+export type CLIPActivation = (typeof CLIP_ACTIVATIONS)[number]
+
+/**
+ * Names a diffusion schedule's prediction target convention, one of `DIFFUSER_PREDICTIONS`.
+ *
+ * @example
+ * ```ts
+ * const prediction: DiffuserPrediction = 'epsilon'
+ * ```
+ */
+export type DiffuserPrediction = (typeof DIFFUSER_PREDICTIONS)[number]
+
+/**
+ * Names a diffusion schedule's discrete timestep spacing rule, one of `DIFFUSER_SPACINGS`; mirrors
+ * `scheduler_config.json` `timestep_spacing`.
+ *
+ * @example
+ * ```ts
+ * const spacing: DiffuserSpacing = 'trailing'
+ * ```
+ */
+export type DiffuserSpacing = (typeof DIFFUSER_SPACINGS)[number]
+
+/**
+ * Names a WebGPU compute kernel key prepared by a `GraphicsDiffuser`, one of `DIFFUSER_PROGRAMS`.
+ *
+ * @example
+ * ```ts
+ * const program: DiffuserProgram = 'groupnorm'
+ * ```
+ */
+export type DiffuserProgram = (typeof DIFFUSER_PROGRAMS)[number]
+
+/**
+ * Describes a CLIP text encoder's transformer dimensions, activation, and token boundaries.
+ *
+ * @example
+ * ```ts
+ * const clip: CLIPArchitecture = {
+ * 	vocabulary: 49_408,
+ * 	length: 77,
+ * 	dimension: 768,
+ * 	heads: 12,
+ * 	layers: 12,
+ * 	feedforward: 3072,
+ * 	activation: 'quickgelu',
+ * 	skip: 1,
+ * 	norm: true,
+ * 	epsilon: 1e-5,
+ * 	begin: 49_406,
+ * 	end: 49_407,
+ * 	pad: 49_407,
+ * }
+ * ```
+ */
+export interface CLIPArchitecture {
+	/** Holds the token vocabulary count. */
+	readonly vocabulary: number
+	/** Holds the fixed sequence context length in tokens. */
+	readonly length: number
+	/** Holds the embedding and hidden state width. */
+	readonly dimension: number
+	/** Holds the attention head count per block. */
+	readonly heads: number
+	/** Holds the transformer layer count in the checkpoint. */
+	readonly layers: number
+	/** Holds the feed-forward intermediate width. */
+	readonly feedforward: number
+	/** Names the feed-forward activation function. */
+	readonly activation: CLIPActivation
+	/** Holds the trailing layers skipped from the top, 1 for final layer or 2 for penultimate. */
+	readonly skip: number
+	/** If `true`, applies the final layer normalization after skipping. */
+	readonly norm: boolean
+	/** Holds the layer normalization variance constant. */
+	readonly epsilon: number
+	/** Holds the beginning-of-text token id. */
+	readonly begin: number
+	/** Holds the end-of-text token id. */
+	readonly end: number
+	/** Holds the padding token id. */
+	readonly pad: number
+}
+
+/**
+ * Describes one resolution stage of a conditional UNet encoder/decoder tower.
+ *
+ * @example
+ * ```ts
+ * const stage: UNetStage = {
+ * 	channels: 320,
+ * 	layers: 2,
+ * 	transformers: 1,
+ * 	heads: 8,
+ * 	head: 40,
+ * 	downsample: true,
+ * }
+ * ```
+ */
+export interface UNetStage {
+	/** Holds the channel count across this resolution stage. */
+	readonly channels: number
+	/** Holds the residual block count per down pass at this stage. */
+	readonly layers: number
+	/** Holds the spatial transformer depth per attention block, or 0 when absent. */
+	readonly transformers: number
+	/** Holds the attention head count when transformers are present. */
+	readonly heads: number
+	/** Holds the width per attention head when transformers are present. */
+	readonly head: number
+	/** If `true`, appends a spatial downsampler after the stage in the down tower. */
+	readonly downsample: boolean
+	/** If `true`, the block's first attention layer reads text conditioning (`only_cross_attention`). */
+	readonly cross?: boolean
+}
+
+/**
+ * Describes the optional bottleneck middle block of a conditional UNet.
+ *
+ * @example
+ * ```ts
+ * const middle: UNetMiddle = { transformers: 1, heads: 8, head: 160 }
+ * ```
+ */
+export interface UNetMiddle {
+	/** Holds the spatial transformer depth between the two middle residual blocks. */
+	readonly transformers: number
+	/** Holds the attention head count. */
+	readonly heads: number
+	/** Holds the width per attention head. */
+	readonly head: number
+}
+
+/**
+ * Describes a conditional 2D diffusion UNet backbone's dimensions, normalization, and stage topology.
+ *
+ * @example
+ * ```ts
+ * const unet: UNetArchitecture = {
+ * 	channels: 4,
+ * 	model: 320,
+ * 	time: 1280,
+ * 	context: 768,
+ * 	groups: 32,
+ * 	epsilon: 1e-5,
+ * 	linear: false,
+ * 	stages: [{ channels: 320, layers: 2, transformers: 1, heads: 8, head: 40, downsample: true }],
+ * }
+ * ```
+ */
+export interface UNetArchitecture {
+	/** Holds the input and output latent channel count. */
+	readonly channels: number
+	/** Holds the base channel width after the input stem convolution. */
+	readonly model: number
+	/** Holds the timestep embedding projection width. */
+	readonly time: number
+	/** Holds the cross-attention text conditioning width. */
+	readonly context: number
+	/** Holds the group count for GroupNorm layers. */
+	readonly groups: number
+	/** Holds the GroupNorm variance constant. */
+	readonly epsilon: number
+	/** If `true`, projects transformer inputs and outputs through linear layers rather than 1x1 convolutions. */
+	readonly linear: boolean
+	/** Lists the resolution stages from highest resolution to bottleneck. */
+	readonly stages: readonly UNetStage[]
+	/** Describes the bottleneck middle block, or undefined when omitted by distilled models. */
+	readonly middle?: UNetMiddle
+	/** Holds the sinusoidal guidance projection width (`time_cond_proj_dim`) for guidance-distilled checkpoints, or undefined when absent. */
+	readonly guidance?: number
+}
+
+/**
+ * Describes a variational autoencoder latent-to-pixel decoder topology and scaling constants.
+ *
+ * @example
+ * ```ts
+ * const vae: VAEArchitecture = {
+ * 	channels: 4,
+ * 	out: 3,
+ * 	scale: 0.18215,
+ * 	shift: 0,
+ * 	groups: 32,
+ * 	epsilon: 1e-6,
+ * 	stages: [512, 512, 256, 128],
+ * 	layers: [3, 3, 3, 3],
+ * 	attention: true,
+ * 	post: true,
+ * }
+ * ```
+ */
+export interface VAEArchitecture {
+	/** Holds the input latent channel count. */
+	readonly channels: number
+	/** Holds the decoded color channel count. */
+	readonly out: number
+	/** Holds the latent divisor (`scaling_factor`) applied as `latents / scale + shift` prior to decoding. */
+	readonly scale: number
+	/** Holds the latent offset (`shift_factor`) added after dividing by `scale`. */
+	readonly shift: number
+	/** Holds the group count for GroupNorm layers, or `0` when normalization is omitted. */
+	readonly groups: number
+	/** Holds the GroupNorm variance constant. */
+	readonly epsilon: number
+	/** Lists the channel widths per decoder stage from latent bottleneck to pixel output. */
+	readonly stages: readonly number[]
+	/** Lists residual block counts per decoder stage (`[3, 3, 3, 3]` for `AutoencoderKL`, `[3, 3, 3, 1]` for `AutoencoderTiny`). */
+	readonly layers: readonly number[]
+	/** If `true`, includes a middle self-attention block prior to up stages. */
+	readonly attention: boolean
+	/** If `true`, applies the post-quantization 1x1 convolution at decoder entry. */
+	readonly post: boolean
+	/** If `true`, selects the three-convolution `relu` residual decoder used by `AutoencoderTiny` (`TAESD`); default `false`. */
+	readonly tiny?: boolean
+}
+
+/**
+ * Configures a diffusion noise schedule's forward beta bounds and default inference settings.
+ *
+ * @example
+ * ```ts
+ * const schedule: DiffuserScheduleOptions = {
+ * 	prediction: 'epsilon',
+ * 	timesteps: 1000,
+ * 	start: 0.00085,
+ * 	end: 0.012,
+ * 	spacing: 'trailing',
+ * 	rescale: false,
+ * 	steps: 4,
+ * 	guidance: 1,
+ * }
+ * ```
+ */
+export interface DiffuserScheduleOptions {
+	/** Names whether the model predicts noise, velocity, or the clean sample. */
+	readonly prediction: DiffuserPrediction
+	/** Holds the training noise schedule length (`num_train_timesteps`). */
+	readonly timesteps: number
+	/** Holds the scaled-linear schedule start variance (`beta_start`). */
+	readonly start: number
+	/** Holds the scaled-linear schedule end variance (`beta_end`). */
+	readonly end: number
+	/** Names the discrete timestep selection spacing strategy; mirrors `scheduler_config.json` `timestep_spacing`. */
+	readonly spacing: DiffuserSpacing
+	/** If `true`, enforces zero terminal SNR at the final training timestep. */
+	readonly rescale: boolean
+	/** Holds the default denoising step count. */
+	readonly steps: number
+	/** Holds the default guidance scale; models with `UNetArchitecture.guidance` embed `guidance - 1` in one pass, while others run a second unconditional pass when it exceeds `1`. */
+	readonly guidance: number
+}
+
+/**
+ * Bundles every component architecture of a latent text-to-image diffusion model.
+ *
+ * @example
+ * ```ts
+ * const architecture: DiffuserArchitecture = { clip, unet, vae, schedule }
+ * ```
+ */
+export interface DiffuserArchitecture {
+	/** Describes the text encoder component. */
+	readonly clip: CLIPArchitecture
+	/** Describes the denoising UNet component. */
+	readonly unet: UNetArchitecture
+	/** Describes the latent decoder component. */
+	readonly vae: VAEArchitecture
+	/** Configures the noise schedule defaults. */
+	readonly schedule: DiffuserScheduleOptions
+}
+
+/**
+ * Carries exact precomputed linear coefficients for one denoising update step.
+ *
+ * @example
+ * ```ts
+ * const step: DiffuserStep = { timestep: 999, input: 0.068, state: 0, output: 1.002, noise: 0 }
+ * ```
+ */
+export interface DiffuserStep {
+	/** Holds the integer conditioning timestep supplied to the UNet. */
+	readonly timestep: number
+	/** Holds the multiplier scaling the noisy latent before UNet evaluation. */
+	readonly input: number
+	/** Holds the multiplier applied to the current latent sample during the update. */
+	readonly state: number
+	/** Holds the multiplier applied to the UNet prediction during the update. */
+	readonly output: number
+	/** Holds the stochastic noise standard deviation added after the update. */
+	readonly noise: number
+}
+
+/**
+ * Holds the initial noise multiplier and ordered per-step coefficients of a denoising trajectory.
+ *
+ * @example
+ * ```ts
+ * const schedule: DiffuserSchedule = { scale: 14.6146, steps: [] }
+ * ```
+ */
+export interface DiffuserSchedule {
+	/** Holds the initial standard-normal latent scale (`init_noise_sigma`). */
+	readonly scale: number
+	/** Lists the denoising steps in execution order. */
+	readonly steps: readonly DiffuserStep[]
+}
+
+/**
+ * Reports progress after completing one denoising step during image generation.
+ *
+ * @example
+ * ```ts
+ * const progress: DiffuserProgress = { step: 1, steps: 4, timestep: 999 }
+ * ```
+ */
+export interface DiffuserProgress {
+	/** Holds the 1-based index of the completed step. */
+	readonly step: number
+	/** Holds the total scheduled step count. */
+	readonly steps: number
+	/** Holds the timestep value evaluated in the completed step. */
+	readonly timestep: number
+}
+
+/**
+ * Handles step-level progress updates emitted during diffusion generation.
+ *
+ * @example
+ * ```ts
+ * const handler: DiffuserProgressHandler = (progress) => void progress.step
+ * ```
+ */
+export type DiffuserProgressHandler = (progress: DiffuserProgress) => void
+
+/**
+ * Locates one stored tensor in a diffusion model's linear weight memory.
+ *
+ * @example
+ * ```ts
+ * const tensor: DiffuserTensor = {
+ * 	offset: 0,
+ * 	bytes: 2048,
+ * 	rows: 32,
+ * 	columns: 32,
+ * 	format: 'F16',
+ * 	shape: [32, 32],
+ * }
+ * ```
+ */
+export interface DiffuserTensor {
+	/** Holds the byte offset into the diffusion `WebAssembly.Memory`. */
+	readonly offset: number
+	/** Holds the stored byte span of the tensor. */
+	readonly bytes: number
+	/** Holds the matrix row count (outer dimension). */
+	readonly rows: number
+	/** Holds the matrix column count (innermost reduction dimension). */
+	readonly columns: number
+	/** Names the stored numerical representation of the tensor bytes. */
+	readonly format: GGUFFormat
+	/** Holds the logical tensor extents in row-major order. */
+	readonly shape: readonly number[]
+}
+
+/**
+ * Maps component tensor names to their offsets and shapes inside a diffusion model's memory.
+ *
+ * @example
+ * ```ts
+ * const weights: DiffuserWeights = { clip: new Map(), unet: new Map(), vae: new Map(), length: 0 }
+ * ```
+ */
+export interface DiffuserWeights {
+	/** Maps CLIP text encoder tensor names to their stored descriptors. */
+	readonly clip: ReadonlyMap<string, DiffuserTensor>
+	/** Maps conditional UNet tensor names to their stored descriptors. */
+	readonly unet: ReadonlyMap<string, DiffuserTensor>
+	/** Maps VAE decoder tensor names to their stored descriptors. */
+	readonly vae: ReadonlyMap<string, DiffuserTensor>
+	/** Holds the total byte span occupied by all packed weights. */
+	readonly length: number
+}
+
+/**
+ * Carries contiguous byte offsets separating weight and workspace regions inside diffusion memory.
+ *
+ * @example
+ * ```ts
+ * const layout: DiffuserLayout = {
+ * 	weights: 0,
+ * 	activations: 8192,
+ * 	quantized: 16_384,
+ * 	length: 20_480,
+ * }
+ * ```
+ */
+export interface DiffuserLayout {
+	/** Holds the base byte offset where packed weights start. */
+	readonly weights: number
+	/** Holds the byte offset of the single-precision activation and strip-im2col workspace region. */
+	readonly activations: number
+	/** Holds the byte offset of the quantized input-row scratch region for block matrix multiplies. */
+	readonly quantized: number
+	/** Holds the total byte length spanning weights and workspace reservations. */
+	readonly length: number
+}
+
+/**
+ * Holds the runtime memory, optional compiled module, mode flags, and architecture for a diffuser.
+ *
+ * @example
+ * ```ts
+ * const context: DiffuserContext = { memory, strict: false, architecture, limit: 512 }
+ * ```
+ */
+export interface DiffuserContext {
+	/** Holds the WebAssembly linear memory containing packed model weights. */
+	readonly memory: WebAssembly.Memory
+	/** Holds an optional compiled WebAssembly kernel module linked against `memory`. */
+	readonly module?: WebAssembly.Module
+	/** If `true`, disables fast relaxed math optimizations for deterministic parity. */
+	readonly strict: boolean
+	/** Describes the diffusion model architecture backed by `memory`. */
+	readonly architecture: DiffuserArchitecture
+	/** Holds the maximum output side length in pixels admitted by `generate`. */
+	readonly limit: number
+}
+
+/**
+ * Locates one Hugging Face Diffusers component's JSON configuration and safetensors byte sources.
+ *
+ * @example
+ * ```ts
+ * const source: DiffuserComponentSource = { config, weights }
+ * ```
+ */
+export interface DiffuserComponentSource {
+	/** Supplies the component's `config.json` bytes. */
+	readonly config: ByteSourceInterface
+	/** Supplies one safetensors file or a filename map for sharded checkpoints. */
+	readonly weights: ByteSourceInterface | ReadonlyMap<string, ByteSourceInterface>
+	/** Supplies optional `model.safetensors.index.json` shard index bytes. */
+	readonly index?: ByteSourceInterface
+}
+
+/**
+ * Locates the vocabulary, BPE merges, and optional config sources of a CLIP tokenizer.
+ *
+ * @example
+ * ```ts
+ * const source: DiffuserTokenizerSource = { vocabulary, merges }
+ * ```
+ */
+export interface DiffuserTokenizerSource {
+	/** Supplies `vocab.json` bytes mapping token strings to integer ids. */
+	readonly vocabulary: ByteSourceInterface
+	/** Supplies `merges.txt` bytes listing ranked BPE merge pairs. */
+	readonly merges: ByteSourceInterface
+	/** Supplies optional `tokenizer_config.json` bytes defining `pad_token` and limits. */
+	readonly config?: ByteSourceInterface
+}
+
+/**
+ * Bundles all Hugging Face Diffusers component byte sources needed to construct a diffuser.
+ *
+ * @example
+ * ```ts
+ * const source: DiffuserSource = { clip, unet, vae, tokenizer }
+ * ```
+ */
+export interface DiffuserSource {
+	/** Locates the CLIP text encoder component. */
+	readonly clip: DiffuserComponentSource
+	/** Locates the denoising UNet component. */
+	readonly unet: DiffuserComponentSource
+	/** Locates the VAE decoder component. */
+	readonly vae: DiffuserComponentSource
+	/** Locates the CLIP tokenizer metadata or split vocabulary and merges sources. */
+	readonly tokenizer: ByteSourceInterface | DiffuserTokenizerSource
+	/** Supplies optional `scheduler_config.json` bytes overriding default schedule settings. */
+	readonly schedule?: ByteSourceInterface
+}
+
+/**
+ * Configures a CLIP word-boundary BPE tokenizer.
+ *
+ * @example
+ * ```ts
+ * const options: CLIPTokenizerOptions = {
+ * 	tokens: ['<|startoftext|>', '<|endoftext|>', 'a</w>'],
+ * 	merges: [],
+ * 	begin: 0,
+ * 	end: 1,
+ * 	pad: 1,
+ * }
+ * ```
+ */
+export interface CLIPTokenizerOptions {
+	/** Lists vocabulary tokens indexed by token id. */
+	readonly tokens: readonly string[]
+	/** Lists ranked BPE merge pairs `"a b"` in merge priority order. */
+	readonly merges: readonly string[]
+	/** Holds the beginning-of-text token id. */
+	readonly begin: number
+	/** Holds the end-of-text token id. */
+	readonly end: number
+	/** Holds the padding token id. */
+	readonly pad: number
+	/** Holds the fixed output sequence length in tokens; defaults to `CLIP_CONTEXT_LENGTH`. */
+	readonly length?: number
+}
+
+/**
+ * Tokenizes prompts into fixed-length CLIP token sequences and decodes token sequences back to text.
+ *
+ * @example
+ * ```ts
+ * const ids = tokenizer.encode('a red apple')
+ * ids.length // 77
+ * ```
+ */
+export interface CLIPTokenizerInterface {
+	/** Holds the vocabulary token count. */
+	readonly vocabulary: number
+	/** Holds the fixed sequence length emitted by `encode`. */
+	readonly length: number
+	/** Holds the beginning-of-text token id. */
+	readonly begin: number
+	/** Holds the end-of-text token id. */
+	readonly end: number
+	/** Holds the padding token id. */
+	readonly pad: number
+	/**
+	 * Encodes text into a fixed-length array of token ids padded or truncated to `length`.
+	 *
+	 * @param text - The prompt text to tokenize
+	 * @returns The fixed-length token id sequence
+	 *
+	 * @example
+	 * ```ts
+	 * tokenizer.encode('a red apple').length // 77
+	 * ```
+	 */
+	encode(text: string): readonly number[]
+	/**
+	 * Decodes CLIP token ids back into readable UTF-8 text.
+	 *
+	 * @param tokens - The token ids to decode
+	 * @returns The decoded text
+	 *
+	 * @example
+	 * ```ts
+	 * tokenizer.decode(tokenizer.encode('a red apple')) // 'a red apple'
+	 * ```
+	 */
+	decode(tokens: readonly number[]): string
+}
+
+/**
+ * Configures one image generation pass on a diffuser.
+ *
+ * @example
+ * ```ts
+ * const request: DiffuserRequest = { prompt: 'a red apple', width: 512, height: 512, seed: 42 }
+ * ```
+ */
+export interface DiffuserRequest {
+	/** Holds the conditioning prompt text. */
+	readonly prompt: string
+	/** Holds optional negative prompt text evaluated when standard CFG is active (`guidance > 1` without `UNetArchitecture.guidance`). */
+	readonly negative?: string
+	/** Holds the requested output width in pixels, a positive multiple of `8 * 2^downsamples` within `limit`. */
+	readonly width?: number
+	/** Holds the requested output height in pixels, a positive multiple of `8 * 2^downsamples` within `limit`. */
+	readonly height?: number
+	/** Holds the denoising step count, overriding the model schedule default. */
+	readonly steps?: number
+	/** Holds the guidance scale; checkpoints with `UNetArchitecture.guidance` embed `guidance - 1` in one pass, while others run an unconditional pass when it exceeds `1`. */
+	readonly guidance?: number
+	/** Holds an unsigned 32-bit deterministic noise seed; generated randomly when omitted. */
+	readonly seed?: number
+	/** Supplies explicit denoising step coefficients, overriding `steps`. */
+	readonly schedule?: DiffuserSchedule
+	/** Receives progress reports after each completed denoising step. */
+	readonly progress?: DiffuserProgressHandler
+	/** Aborts the active generation, rejecting with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Carries a generated 8-bit RGB raster alongside the resolved seed and step count.
+ *
+ * @example
+ * ```ts
+ * const bytes = encodePNG(result.raster)
+ * ```
+ */
+export interface DiffuserResult {
+	/** Holds the decoded 8-bit RGB output image. */
+	readonly raster: Raster
+	/** Holds the unsigned 32-bit seed used to initialize latent noise. */
+	readonly seed: number
+	/** Holds the number of denoising steps executed. */
+	readonly steps: number
+}
+
+/**
+ * Generates 8-bit RGB rasters from text prompts over a latent diffusion pipeline.
+ *
+ * @example
+ * ```ts
+ * const result = await diffuser.generate({ prompt: 'a mountain lake', seed: 1 })
+ * result.raster.samples.length // 512 * 512 * 3
+ * ```
+ */
+export interface DiffuserInterface {
+	/** Describes the diffusion model architecture run by this instance. */
+	readonly architecture: DiffuserArchitecture
+	/** Holds the canonical SHA-256 digest of the loaded model sources. */
+	readonly digest: Digest
+	/** True if relaxed math optimizations are disabled; false otherwise. */
+	readonly strict: boolean
+	/** Holds the maximum output side length in pixels admitted by `generate`. */
+	readonly limit: number
+	/**
+	 * Generates one 8-bit RGB raster matching the conditioning prompt and request bounds.
+	 *
+	 * @param request - The prompt, size, seed, schedule overrides, and abort signal
+	 * @returns The generated raster, resolved seed, and executed step count
+	 *
+	 * @example
+	 * ```ts
+	 * const result = await diffuser.generate({ prompt: 'sunrise', width: 512, height: 512 })
+	 * ```
+	 */
+	generate(request: DiffuserRequest): Promise<DiffuserResult>
+	/**
+	 * Waits for active generations, releases owned buffers or devices, and rejects further calls.
+	 *
+	 * @returns A promise that settles when teardown completes
+	 *
+	 * @example
+	 * ```ts
+	 * await diffuser.destroy()
+	 * ```
+	 */
+	destroy(): Promise<void>
+}
+
+/**
+ * Configures a CPU and WebAssembly `Diffuser` over preloaded context memory and weight maps.
+ *
+ * @example
+ * ```ts
+ * const options: DiffuserOptions = { context, weights, tokenizer, digest }
+ * ```
+ */
+export interface DiffuserOptions {
+	/** Holds the linear memory, optional module, mode flag, architecture, and size limit. */
+	readonly context: DiffuserContext
+	/** Maps component tensor names to offsets and shapes in `context.memory`. */
+	readonly weights: DiffuserWeights
+	/** Supplies the CLIP tokenizer matching `context.architecture.clip`. */
+	readonly tokenizer: CLIPTokenizerInterface
+	/** Holds the 64-character lowercase SHA-256 digest of the loaded model. */
+	readonly digest: Digest
+}
+
+/**
+ * Configures `createDiffuser` when loading a diffusion checkpoint on CPU and WebAssembly.
+ *
+ * @example
+ * ```ts
+ * const input: DiffuserInput = { strict: false, limit: 512 }
+ * ```
+ */
+export interface DiffuserInput {
+	/** If `true`, disables relaxed SIMD or fast paths in favor of strict reproducibility. */
+	readonly strict?: boolean
+	/** Holds the maximum output side length in pixels; defaults to `DIFFUSER_LIMIT`. */
+	readonly limit?: number
+	/** Supplies an explicit CLIP tokenizer or tokenizer byte source when loading a single-file checkpoint. */
+	readonly tokenizer?: CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource
+	/** Cancels checkpoint loading with the `ABORT` error code. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Configures a WebGPU `GraphicsDiffuser` over preloaded context memory, weights, and a device.
+ *
+ * @example
+ * ```ts
+ * const options: GraphicsDiffuserOptions = { context, weights, tokenizer, digest, owned: true }
+ * ```
+ */
+export interface GraphicsDiffuserOptions extends DiffuserOptions, GraphicsShaderOptions {
+	/** If `true`, `destroy()` destroys the supplied `GPUDevice`. Default: `false`. */
+	readonly owned?: boolean
+}
+
+/**
+ * Configures `createGraphicsDiffuser` when loading a diffusion checkpoint onto WebGPU.
+ *
+ * @example
+ * ```ts
+ * const input: GraphicsDiffuserInput = { limit: 512 }
+ * ```
+ */
+export interface GraphicsDiffuserInput extends GraphicsDeviceOptions {
+	/** If `true`, disables optional `f16` shader extensions in favor of strict reproducibility. */
+	readonly strict?: boolean
+	/** Holds the maximum output side length in pixels; defaults to `DIFFUSER_LIMIT`. */
+	readonly limit?: number
+	/** Supplies an explicit CLIP tokenizer or tokenizer byte source when loading a single-file checkpoint. */
+	readonly tokenizer?: CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource
+	/** Cancels device resolution or checkpoint loading with the `ABORT` error code. */
+	readonly signal?: AbortSignal
 }

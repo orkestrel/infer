@@ -13,9 +13,15 @@ import type {
 	ByteSourceInterface,
 	CacheFormat,
 	CacheState,
+	CLIPTokenizerInterface,
 	CompactDither,
 	DeltaSnapshot,
 	DeltaState,
+	DiffuserInterface,
+	DiffuserSchedule,
+	DiffuserSource,
+	DiffuserStep,
+	DiffuserTokenizerSource,
 	DrafterInterface,
 	EncoderInterface,
 	ExecutorContext,
@@ -86,6 +92,7 @@ import {
 	isUndefined,
 	keyOf,
 	literalOf,
+	mapOf,
 	objectOf,
 	recordOf,
 	unionOf,
@@ -1860,27 +1867,6 @@ export function isForwardRequest(value: unknown): value is ForwardRequest {
 }
 
 /**
- * Checks whether a value satisfies the structural `ByteSourceInterface` contract (an object carrying
- * a non-negative integer `size` and a `read` function).
- *
- * @param value - The value to inspect
- * @returns True if the value satisfies `ByteSourceInterface`; false otherwise
- *
- * @example
- * ```ts
- * isByteSource(null) // false
- * ```
- */
-export function isByteSource(value: unknown): value is ByteSourceInterface {
-	return holds(
-		() =>
-			isObject(value) &&
-			isNonNegativeInteger(Reflect.get(value, 'size')) &&
-			isFunction(Reflect.get(value, 'read')),
-	)
-}
-
-/**
  * Checks whether a value is a `BaseImportSource` (`{ layout: 'single', weights }` or
  * `{ layout: 'sharded', index, shards }`) whose byte sources satisfy `isByteSource`.
  *
@@ -2021,4 +2007,207 @@ export function isForwardReply(value: unknown): value is ForwardReply {
 		recordOf({ id: isPositiveInteger, outcome: literalOf('fault'), error: isForwardFault }),
 		recordOf({ id: isPositiveInteger, outcome: literalOf('block', 'pass') }),
 	)(value)
+}
+
+/**
+ * Checks whether a value satisfies the structural `CLIPTokenizerInterface` contract: an object
+ * carrying a positive integer `vocabulary`, an integer `length` of at least 2, boundary ids `begin`,
+ * `end`, and `pad` inside `0..vocabulary - 1`, and `encode` and `decode` functions.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `CLIPTokenizerInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isCLIPTokenizer({
+ * 	vocabulary: 3,
+ * 	length: 4,
+ * 	begin: 0,
+ * 	end: 1,
+ * 	pad: 1,
+ * 	encode: () => [0, 1, 1, 1],
+ * 	decode: () => '',
+ * }) // true
+ * ```
+ */
+export function isCLIPTokenizer(value: unknown): value is CLIPTokenizerInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const vocabulary: unknown = Reflect.get(value, 'vocabulary')
+		const length: unknown = Reflect.get(value, 'length')
+		const begin: unknown = Reflect.get(value, 'begin')
+		const end: unknown = Reflect.get(value, 'end')
+		const pad: unknown = Reflect.get(value, 'pad')
+		const encode: unknown = Reflect.get(value, 'encode')
+		const decode: unknown = Reflect.get(value, 'decode')
+		return (
+			isPositiveInteger(vocabulary) &&
+			isSafeInteger(length) &&
+			length >= 2 &&
+			isNonNegativeInteger(begin) &&
+			begin < vocabulary &&
+			isNonNegativeInteger(end) &&
+			end < vocabulary &&
+			isNonNegativeInteger(pad) &&
+			pad < vocabulary &&
+			isFunction(encode) &&
+			isFunction(decode)
+		)
+	})
+}
+
+/**
+ * Checks whether a value satisfies the structural `DiffuserInterface` contract: an object carrying
+ * an `architecture` with `clip`, `unet`, `vae`, and `schedule` objects, a `digest` string, a
+ * `strict` boolean, a positive integer `limit`, and `generate` and `destroy` functions.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `DiffuserInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuser(null) // false
+ * ```
+ */
+export function isDiffuser(value: unknown): value is DiffuserInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const architecture: unknown = Reflect.get(value, 'architecture')
+		const digest: unknown = Reflect.get(value, 'digest')
+		const strict: unknown = Reflect.get(value, 'strict')
+		const limit: unknown = Reflect.get(value, 'limit')
+		const generate: unknown = Reflect.get(value, 'generate')
+		const destroy: unknown = Reflect.get(value, 'destroy')
+		return (
+			isObject(architecture) &&
+			isObject(Reflect.get(architecture, 'clip')) &&
+			isObject(Reflect.get(architecture, 'unet')) &&
+			isObject(Reflect.get(architecture, 'vae')) &&
+			isObject(Reflect.get(architecture, 'schedule')) &&
+			isString(digest) &&
+			isBoolean(strict) &&
+			isPositiveInteger(limit) &&
+			isFunction(generate) &&
+			isFunction(destroy)
+		)
+	})
+}
+
+/**
+ * Checks whether a value satisfies the structural `ByteSourceInterface` contract: an object
+ * carrying a non-negative safe integer `size` and a `read` function.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `ByteSourceInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isByteSource({ size: 4, read: async () => new Uint8Array(4) }) // true
+ * isByteSource({ size: -1, read: async () => new Uint8Array(0) }) // false
+ * ```
+ */
+export function isByteSource(value: unknown): value is ByteSourceInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const size: unknown = Reflect.get(value, 'size')
+		const read: unknown = Reflect.get(value, 'read')
+		return isNonNegativeInteger(size) && isSafeInteger(size) && isFunction(read)
+	})
+}
+
+/**
+ * Checks whether a value is a `DiffuserTokenizerSource` record carrying `vocabulary` and `merges`
+ * byte sources and an optional `config` byte source.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `DiffuserTokenizerSource` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserTokenizerSource({}) // false
+ * ```
+ */
+export function isDiffuserTokenizerSource(value: unknown): value is DiffuserTokenizerSource {
+	return holds(() =>
+		recordOf({ vocabulary: isByteSource, merges: isByteSource, config: isByteSource }, ['config'])(
+			value,
+		),
+	)
+}
+
+/**
+ * Checks whether a value is a `DiffuserSource` record carrying `clip`, `unet`, and `vae` component
+ * sources, a `tokenizer` byte source or split `vocabulary` and `merges` source, and an optional
+ * `schedule` byte source.
+ *
+ * @remarks
+ * Each byte source is checked through `isByteSource` and a split tokenizer through
+ * `isDiffuserTokenizerSource`. A sharded component's `weights` must be a non-empty `Map` from
+ * non-empty shard filenames to byte sources.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `DiffuserSource` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserSource({}) // false
+ * ```
+ */
+export function isDiffuserSource(value: unknown): value is DiffuserSource {
+	const isShardMap = andOf<ReadonlyMap<string, ByteSourceInterface>>(
+		mapOf(isNonEmptyString, isByteSource),
+		(shards) => shards.size > 0,
+	)
+	const isComponent = recordOf(
+		{
+			config: isByteSource,
+			weights: unionOf(isByteSource, isShardMap),
+			index: isByteSource,
+		},
+		['index'],
+	)
+	return holds(() =>
+		recordOf(
+			{
+				clip: isComponent,
+				unet: isComponent,
+				vae: isComponent,
+				tokenizer: unionOf(isByteSource, isDiffuserTokenizerSource),
+				schedule: isByteSource,
+			},
+			['schedule'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a `DiffuserSchedule` record with a positive finite `scale` and an array
+ * of `DiffuserStep` records whose `timestep` is a non-negative safe integer, `input`, `state`, and
+ * `output` are finite numbers, and `noise` is a non-negative finite number.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `DiffuserSchedule` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserSchedule({
+ * 	scale: 1,
+ * 	steps: [{ timestep: 999, input: 1, state: 0, output: 1, noise: 0 }],
+ * }) // true
+ * ```
+ */
+export function isDiffuserSchedule(value: unknown): value is DiffuserSchedule {
+	const isStep = recordOf({
+		timestep: andOf(isNonNegativeInteger, isSafeInteger),
+		input: isFiniteNumber,
+		state: isFiniteNumber,
+		output: isFiniteNumber,
+		noise: andOf<number>(isFiniteNumber, (noise) => noise >= 0),
+	})
+	return holds(() =>
+		recordOf({
+			scale: isPositiveNumber,
+			steps: arrayOf((entry): entry is DiffuserStep => isStep(entry)),
+		})(value),
+	)
 }

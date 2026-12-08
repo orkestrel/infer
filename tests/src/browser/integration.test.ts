@@ -8,6 +8,7 @@ import {
 	createQwen35Format,
 	createSerialExecutor,
 	createThreadExecutor,
+	encodePNG,
 	finishSHA256,
 	HTTPSource,
 	SHA256_START,
@@ -27,7 +28,7 @@ import {
 } from '@src/core'
 import { readDevice, WebThreadHost } from '@src/browser'
 import { createAgent, createRelayProvider, isProviderError } from '@orkestrel/agent'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import { commands } from 'vitest/browser'
 import {
 	answerOnPage,
@@ -844,5 +845,49 @@ describe('browserRouting decision matrix, in Chromium', () => {
 			],
 		}
 		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
+	})
+})
+
+describe('pure-TypeScript PNG encoding in Chromium', () => {
+	it('decodes encodePNG output to exact RGB pixels through createImageBitmap and OffscreenCanvas', async () => {
+		const sizes: ReadonlyArray<readonly [width: number, height: number]> = [
+			[1, 1],
+			[13, 11],
+			[256, 192],
+		]
+		for (const [width, height] of sizes) {
+			const random = seededRandom(0x517cc1b7 ^ (width * 31 + height))
+			const samples = Uint8Array.from({ length: width * height * 3 }, (_, index) => {
+				const pixel = Math.floor(index / 3)
+				const channel = index % 3
+				const x = pixel % width
+				const y = Math.floor(pixel / width)
+				const jitter = Math.floor(random() * 32)
+				return (
+					(channel === 0 ? x + jitter : channel === 1 ? y + jitter : (x * 3 + y * 5) ^ jitter) &
+					0xff
+				)
+			})
+			const png = encodePNG({ width, height, samples })
+			const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }), {
+				colorSpaceConversion: 'none',
+			})
+			onTestFinished(() => bitmap.close())
+			expect([bitmap.width, bitmap.height]).toStrictEqual([width, height])
+			const canvas = new OffscreenCanvas(width, height)
+			const context = requireValue(canvas.getContext('2d'), '2d context')
+			context.drawImage(bitmap, 0, 0)
+			const rgba = context.getImageData(0, 0, width, height).data
+			const recovered = new Uint8Array(width * height * 3)
+			let alphaMin = 255
+			for (let pixel = 0; pixel < width * height; pixel += 1) {
+				recovered[pixel * 3] = rgba[pixel * 4] ?? 0
+				recovered[pixel * 3 + 1] = rgba[pixel * 4 + 1] ?? 0
+				recovered[pixel * 3 + 2] = rgba[pixel * 4 + 2] ?? 0
+				alphaMin = Math.min(alphaMin, rgba[pixel * 4 + 3] ?? 0)
+			}
+			expect(alphaMin).toBe(255)
+			expect(recovered).toStrictEqual(samples)
+		}
 	})
 })

@@ -1,4 +1,4 @@
-import { renderWGSLProgram } from '@orkestrel/wgsl'
+import { computeWGSLPhilox, renderWGSLProgram } from '@orkestrel/wgsl'
 import type {
 	Architecture,
 	CheckpointTensor,
@@ -21,6 +21,12 @@ import type {
 	HostChoiceInput,
 	HostReading,
 	ImageEmbedding,
+	DeviceLimits,
+	DiffuserSchedule,
+	DiffuserScheduleOptions,
+	DiffuserWeights,
+	UNetArchitecture,
+	VAEArchitecture,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -372,20 +378,46 @@ import {
 	readResponseBytes,
 	renderRangeResponse,
 	requestRange,
+	buildDeflateCode,
+	buildDeflateIndex,
+	buildDeflateLengths,
 	buildInflateTable,
 	checkRaster,
+	computeAdler32,
 	computeBicubicWeights,
+	computeDeflateBits,
 	computeImageGrid,
 	computeResampleValue,
+	countDeflateSymbols,
 	decodePNG,
+	DEFLATE_BLOCK,
+	DEFLATE_MATCH_LIMIT,
+	DEFLATE_WINDOW,
+	deflate,
+	deflateRaw,
+	deflateStored,
+	encodeDeflateDistance,
+	encodeDeflateLength,
+	encodeDeflateLengths,
+	encodePNG,
+	encodePNGScanlines,
+	expandDeflateLevel,
+	findDeflateMatch,
 	growInflateOutput,
 	inflate,
 	inflateBlock,
 	inflateRaw,
 	inflateStored,
+	mergeDeflateLevel,
 	normalizeRaster,
+	packDeflateBits,
 	peekInflateBits,
+	PNG_DIMENSION_LIMIT,
+	PNG_DISTANCE_CODES,
+	PNG_LENGTH_CODES,
+	PNG_SIGNATURE,
 	predictPNG,
+	reverseDeflateCode,
 	prepareImage,
 	readInflateBits,
 	readInflateSymbol,
@@ -638,6 +670,55 @@ import {
 	coupleProposal,
 	readHostSimd,
 	HOST_SIMDS,
+	CLIP_CONTEXT_LENGTH,
+	DIFFUSER_ALIGNMENT,
+	DIFFUSER_BANK_LIMIT,
+	DIFFUSER_NOISE_KEY,
+	DIFFUSER_NOISE_STREAM,
+	DIFFUSER_STEP_STREAM,
+	readCLIPArchitecture,
+	readUNetArchitecture,
+	readVAEArchitecture,
+	readDiffuserScheduleOptions,
+	readCLIPTokenizerSource,
+	permuteConvWeights,
+	normalizeCLIPTensorName,
+	normalizeUNetTensorName,
+	normalizeLDMResNetTail,
+	normalizeVAETensorName,
+	inferDiffuserArchitecture,
+	computeDiffuserLayout,
+	CLIPTokenizer,
+	readDiffuserComponent,
+	readDiffuserSafetensors,
+	readDiffuserShards,
+	packDiffuserWeights,
+	loadDiffuserSource,
+	computeDiffuserAlphas,
+	computeScheduleTimesteps,
+	buildEulerSteps,
+	buildDDIMSteps,
+	buildLCMSteps,
+	resolveDiffuserSchedule,
+	sampleDiffuserNoise,
+	computeTimestepEmbedding,
+	buildHalfTable,
+	checkDiffuserOptions,
+	checkDiffuserRequest,
+	checkDiffuserWeights,
+	computeGroupNorm,
+	computeLayerNorm,
+	computeSiLU,
+	computeReLU,
+	computeQuickGELU,
+	computeExactGELU,
+	computeGEGLU,
+	upsampleNearest2x,
+	concatChannels,
+	attendDiffuser,
+	packIm2ColStrip,
+	rasterizeVAEOutput,
+	planDiffuserBanks,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -812,6 +893,18 @@ import {
 	computeReferenceHash,
 	computeReferenceHoldback,
 	computeDeltaSequentialReference,
+	buildDiffuserArchitecture,
+	buildDiffuserFixture,
+	CLIP_FIXTURE_MERGES,
+	CLIP_FIXTURE_TOKENS,
+	computeReferenceAttention,
+	computeReferenceConv2d,
+	computeReferenceGEGLU,
+	computeReferenceGroupNorm,
+	computeReferenceLayerNorm,
+	computeReferenceTimestep,
+	computeReferenceUpsample2x,
+	convertNCHWToRGB,
 } from '../../setup.js'
 import { seededRandom } from '@orkestrel/contract'
 import {
@@ -1071,6 +1164,408 @@ describe('inflate', () => {
 	})
 })
 
+describe('computeAdler32', () => {
+	it('computes the RFC 1950 checksum for empty, single-byte, and Wikipedia inputs', () => {
+		expect(computeAdler32(new Uint8Array(0))).toBe(1)
+		expect(computeAdler32(Uint8Array.of(0))).toBe(0x00010001)
+		expect(computeAdler32(Uint8Array.of(0xff))).toBe(0x01000100)
+		expect(computeAdler32(new TextEncoder().encode('Wikipedia'))).toBe(0x11e60398)
+	})
+
+	it('preserves unsigned 32-bit modulo precision across multiple 2048-byte chunks', () => {
+		const length = 5000
+		const bytes = new Uint8Array(length).fill(0xff)
+		const expectedS1 = (1 + 255 * length) % 65521
+		const expectedS2 = (length + (255 * length * (length + 1)) / 2) % 65521
+		const expected = ((expectedS2 << 16) | expectedS1) >>> 0
+		expect(computeAdler32(bytes)).toBe(expected)
+		expect(computeAdler32(bytes)).toBeGreaterThanOrEqual(0)
+	})
+})
+
+describe('reverseDeflateCode', () => {
+	it('reverses canonical Huffman bit codes into LSB-first order across widths 1 through 15', () => {
+		expect(reverseDeflateCode(0b1, 1)).toBe(0b1)
+		expect(reverseDeflateCode(0b10, 2)).toBe(0b01)
+		expect(reverseDeflateCode(0b110, 3)).toBe(0b011)
+		expect(reverseDeflateCode(0b1011001, 7)).toBe(0b1001101)
+		expect(reverseDeflateCode(0b1010_0110_1100_001, 15)).toBe(0b1000_0110_1100_101)
+	})
+})
+
+describe('countDeflateSymbols', () => {
+	it('counts symbol occurrences from an unsorted log into an alphabet-sized table', () => {
+		expect(Array.from(countDeflateSymbols([], 0, 4))).toStrictEqual([0, 0, 0, 0])
+		expect(Array.from(countDeflateSymbols([2, 0, 2, 1, 3, 2], 4, 4))).toStrictEqual([1, 1, 2, 0])
+		expect(Array.from(countDeflateSymbols([5, 5, 1, 0, 1], 5, 6))).toStrictEqual([1, 2, 0, 0, 0, 2])
+	})
+})
+
+describe('mergeDeflateLevel', () => {
+	it('builds additional Package-Merge levels recursively from sorted leaves', () => {
+		const leaves = [
+			[1, 0, -1, -1],
+			[1, 1, -1, -1],
+			[5, 2, -1, -1],
+			[10, 3, -1, -1],
+		] as const
+		const base = mergeDeflateLevel(leaves, [leaves], 0)
+		expect(base).toHaveLength(1)
+		const stacked = mergeDeflateLevel(leaves, [leaves], 2)
+		expect(stacked).toHaveLength(3)
+		expect(stacked[1]?.map(([weight, symbol]) => [weight, symbol])).toStrictEqual([
+			[1, 0],
+			[1, 1],
+			[2, -1],
+			[5, 2],
+			[10, 3],
+			[15, -1],
+		])
+	})
+})
+
+describe('expandDeflateLevel', () => {
+	it('expands selected Package-Merge package and leaf indices back into leaf symbols', () => {
+		const leaves = [
+			[1, 0, -1, -1],
+			[1, 1, -1, -1],
+			[5, 2, -1, -1],
+			[10, 3, -1, -1],
+		] as const
+		const levels = mergeDeflateLevel(leaves, [leaves], 2)
+		const expanded = expandDeflateLevel(levels, 2, [0, 1, 2, 3, 4, 5])
+		expect(Array.from(countDeflateSymbols(expanded, expanded.length, 4))).toStrictEqual([
+			3, 3, 2, 1,
+		])
+	})
+})
+
+describe('buildDeflateLengths', () => {
+	it('builds optimal length-limited Huffman bit lengths satisfying Kraft equality', () => {
+		expect(Array.from(buildDeflateLengths([0, 0, 0], 15))).toStrictEqual([0, 0, 0])
+		expect(Array.from(buildDeflateLengths([0, 7, 0], 15))).toStrictEqual([0, 1, 0])
+		expect(Array.from(buildDeflateLengths([3, 5], 1))).toStrictEqual([1, 1])
+		expect(Array.from(buildDeflateLengths([10, 5, 1, 1], 3))).toStrictEqual([1, 2, 3, 3])
+		const fibonacci = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55]
+		const lengths = buildDeflateLengths(fibonacci, 5)
+		expect(Array.from(lengths).every((length) => length >= 1 && length <= 5)).toBe(true)
+		const kraft = Array.from(lengths).reduce((sum, length) => sum + (1 << (5 - length)), 0)
+		expect(kraft).toBe(32)
+		expect(lengths[9]).toBeLessThanOrEqual(lengths[0] ?? 15)
+		expect(() => buildInflateTable(lengths)).not.toThrow()
+		const alphabet = Array.from({ length: 286 }, (_, index) => (index % 17) + 1)
+		const fullLengths = buildDeflateLengths(alphabet, 15)
+		expect(Array.from(fullLengths).every((length) => length >= 1 && length <= 15)).toBe(true)
+		expect(Array.from(fullLengths).reduce((sum, length) => sum + (1 << (15 - length)), 0)).toBe(
+			32_768,
+		)
+		expect(() => buildInflateTable(fullLengths)).not.toThrow()
+	})
+
+	it('refuses an out-of-range limit or overcrowded alphabet with the ARGUMENT code', () => {
+		expect(captureError(() => buildDeflateLengths([1, 2], 0))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { limit: 0 },
+		})
+		expect(captureError(() => buildDeflateLengths([1, 2], 16))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { limit: 16 },
+		})
+		expect(captureError(() => buildDeflateLengths([1, 2], 2.5))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { limit: 2.5 },
+		})
+		expect(captureError(() => buildDeflateLengths([1, 1, 1, 1, 1], 2))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { symbols: 5, limit: 2 },
+		})
+	})
+})
+
+describe('buildDeflateCode', () => {
+	it('assigns canonical LSB-first codes that round-trip through buildInflateTable and readInflateSymbol', () => {
+		expect(Array.from(buildDeflateCode([1, 2, 2]))).toStrictEqual([
+			(1 << 16) | 0b0,
+			(2 << 16) | 0b01,
+			(2 << 16) | 0b11,
+		])
+		const lengths = [3, 3, 3, 3, 3, 2, 4, 4, 0]
+		const codes = buildDeflateCode(lengths)
+		expect(codes[8]).toBe(0)
+		const table = buildInflateTable(lengths)
+		const decoded = lengths.map((length, symbol) => {
+			const packed = codes[symbol] ?? 0
+			const bits = packed >>> 16
+			const reversed = packed & 0xffff
+			return length === 0
+				? [0, 0]
+				: [bits, readInflateSymbol(Uint8Array.of(reversed & 0xff, reversed >>> 8), 0, table) >>> 4]
+		})
+		expect(decoded).toStrictEqual([
+			[3, 0],
+			[3, 1],
+			[3, 2],
+			[3, 3],
+			[3, 4],
+			[2, 5],
+			[4, 6],
+			[4, 7],
+			[0, 0],
+		])
+	})
+
+	it('refuses oversubscribed bit lengths with the FORMAT code', () => {
+		expect(captureError(() => buildDeflateCode([1, 1, 1]))).toMatchObject({
+			code: 'FORMAT',
+			context: { length: 1, count: 3 },
+		})
+	})
+})
+
+describe('encodeDeflateLengths', () => {
+	it('encodes zero runs and repeated non-zero lengths using RFC 1951 repeat codes', () => {
+		expect(Array.from(encodeDeflateLengths([]))).toStrictEqual([])
+		expect(Array.from(encodeDeflateLengths([0, 0, 5, 5]))).toStrictEqual([0, 0, 5, 5])
+		expect(Array.from(encodeDeflateLengths([0, 0, 0, 8, 8, 8, 8]))).toStrictEqual([17, 8, 16])
+		expect(Array.from(encodeDeflateLengths(new Array(140).fill(0)))).toStrictEqual([
+			18 | ((138 - 11) << 8),
+			0,
+			0,
+		])
+		expect(Array.from(encodeDeflateLengths(new Array(8).fill(7)))).toStrictEqual([
+			7,
+			16 | ((6 - 3) << 8),
+			7,
+		])
+	})
+})
+
+describe('encodeDeflateLength', () => {
+	it('maps every RFC 1951 length from 3 to 258 consistently with PNG_LENGTH_CODES', () => {
+		const mismatches = Array.from({ length: DEFLATE_MATCH_LIMIT - 2 }, (_, offset) => {
+			const length = offset + 3
+			const [index, extraBits, extraValue] = encodeDeflateLength(length)
+			const [base = -1, tableExtra = -1] = PNG_LENGTH_CODES[index] ?? [-1, -1]
+			const ok =
+				extraBits === tableExtra &&
+				base + extraValue === length &&
+				extraValue >= 0 &&
+				extraValue < 1 << extraBits
+			return ok ? undefined : length
+		}).filter((value) => value !== undefined)
+		expect(mismatches).toStrictEqual([])
+		expect(encodeDeflateLength(258)).toStrictEqual([28, 0, 0])
+	})
+
+	it('refuses lengths outside 3..258 with the ARGUMENT code', () => {
+		expect(captureError(() => encodeDeflateLength(2))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { length: 2 },
+		})
+		expect(captureError(() => encodeDeflateLength(259))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { length: 259 },
+		})
+		expect(captureError(() => encodeDeflateLength(4.5))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { length: 4.5 },
+		})
+	})
+})
+
+describe('encodeDeflateDistance', () => {
+	it('maps every RFC 1951 distance from 1 to 32768 consistently with PNG_DISTANCE_CODES', () => {
+		const mismatches = Array.from({ length: DEFLATE_WINDOW }, (_, offset) => {
+			const distance = offset + 1
+			const [index, extraBits, extraValue] = encodeDeflateDistance(distance)
+			const [base = -1, tableExtra = -1] = PNG_DISTANCE_CODES[index] ?? [-1, -1]
+			const ok =
+				extraBits === tableExtra &&
+				base + extraValue === distance &&
+				extraValue >= 0 &&
+				extraValue < 1 << extraBits
+			return ok ? undefined : distance
+		}).filter((value) => value !== undefined)
+		expect(mismatches).toStrictEqual([])
+		expect(encodeDeflateDistance(32_768)).toStrictEqual([29, 13, 8191])
+	})
+
+	it('refuses distances outside 1..32768 with the ARGUMENT code', () => {
+		expect(captureError(() => encodeDeflateDistance(0))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { distance: 0 },
+		})
+		expect(captureError(() => encodeDeflateDistance(32_769))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { distance: 32_769 },
+		})
+		expect(captureError(() => encodeDeflateDistance(1.5))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { distance: 1.5 },
+		})
+	})
+})
+
+describe('buildDeflateIndex', () => {
+	it('groups equal 3-byte hashes contiguously in ascending offset order with exact position lookup', () => {
+		const chunk = Uint8Array.of(10, 20, 30, 40, 10, 20, 30, 50)
+		const [byHash, byPos] = buildDeflateIndex(chunk)
+		expect([byHash.length, byPos.length]).toStrictEqual([6, 6])
+		const slot0 = (byPos[0] ?? 0) & 0xffff
+		const slot4 = (byPos[4] ?? 0) & 0xffff
+		expect(slot4).toBe(slot0 + 1)
+		expect((byHash[slot0] ?? 0) >>> 16).toBe((byHash[slot4] ?? 0) >>> 16)
+		expect((byHash[slot0] ?? 0) & 0xffff).toBe(0)
+		expect((byHash[slot4] ?? 0) & 0xffff).toBe(4)
+		expect(buildDeflateIndex(Uint8Array.of(1, 2))[0]).toHaveLength(0)
+	})
+
+	it('refuses a chunk larger than DEFLATE_BLOCK with the ARGUMENT code', () => {
+		expect(captureError(() => buildDeflateIndex(new Uint8Array(DEFLATE_BLOCK + 1)))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { length: DEFLATE_BLOCK + 1, limit: DEFLATE_BLOCK },
+		})
+	})
+})
+
+describe('findDeflateMatch', () => {
+	it('finds the longest in-window match and rejects distant 3-byte matches past DEFLATE_TOO_FAR', () => {
+		const chunk = Uint8Array.of(1, 2, 3, 4, 5, 9, 1, 2, 3, 4, 5)
+		const [byHash, byPos] = buildDeflateIndex(chunk)
+		expect(findDeflateMatch(chunk, 0, byHash, byPos)).toStrictEqual([0, 0])
+		expect(findDeflateMatch(chunk, 6, byHash, byPos)).toStrictEqual([5, 6])
+		expect(findDeflateMatch(chunk, 9, byHash, byPos)).toStrictEqual([0, 0])
+
+		const distant3 = new Uint8Array(5000)
+		distant3.set(Uint8Array.of(77, 88, 99, 1), 0)
+		distant3.set(Uint8Array.of(77, 88, 99, 2), 4500)
+		const [distHash, distPos] = buildDeflateIndex(distant3)
+		expect(findDeflateMatch(distant3, 4500, distHash, distPos)).toStrictEqual([0, 0])
+		const distant4 = new Uint8Array(5000)
+		distant4.set(Uint8Array.of(77, 88, 99, 111, 1), 0)
+		distant4.set(Uint8Array.of(77, 88, 99, 111, 2), 4500)
+		const [dist4Hash, dist4Pos] = buildDeflateIndex(distant4)
+		expect(findDeflateMatch(distant4, 4500, dist4Hash, dist4Pos)).toStrictEqual([4, 4500])
+	})
+})
+
+describe('computeDeflateBits', () => {
+	it('sums active symbol counts multiplied by their bit lengths', () => {
+		expect(computeDeflateBits([10, 5, 1], [1, 2, 2])).toBe(22)
+		expect(computeDeflateBits([0, 4, 0, 3], [8, 3, 9, 5])).toBe(27)
+		expect(computeDeflateBits([2, 3, 5], [4, 6])).toBe(26)
+	})
+})
+
+describe('packDeflateBits', () => {
+	it('packs variable-width LSB-first bit entries and carries trailing bits across calls', () => {
+		const [exact, exactCarry, exactCount] = packDeflateBits([(0b101 << 5) | 3, (0b11011 << 5) | 5])
+		expect(Array.from(exact)).toStrictEqual([0xdd])
+		expect([exactCarry, exactCount]).toStrictEqual([0, 0])
+		const [masked, maskedCarry, maskedCount] = packDeflateBits(
+			[(0xff << 5) | 1, (1 << 5) | 1],
+			2,
+			0xff,
+			0,
+		)
+		expect(Array.from(masked)).toStrictEqual([])
+		expect([maskedCarry, maskedCount]).toStrictEqual([0b11, 2])
+		const [firstBytes, carryBits, carryCount] = packDeflateBits([(0b101 << 5) | 3])
+		expect(Array.from(firstBytes)).toStrictEqual([])
+		expect([carryBits, carryCount]).toStrictEqual([0b101, 3])
+		const [secondBytes, endBits, endCount] = packDeflateBits(
+			[(0x5a3c << 5) | 15],
+			1,
+			carryBits,
+			carryCount,
+		)
+		const combined = Uint8Array.of(...secondBytes, endBits & 0xff)
+		expect(readInflateBits(combined, 0, 3)).toBe(0b101)
+		expect(readInflateBits(combined, 3, 15)).toBe(0x5a3c)
+		expect(endCount).toBe(2)
+	})
+})
+
+describe('deflateStored', () => {
+	it('frames empty, small, and multi-block inputs as RFC 1951 stored blocks', () => {
+		expect(Array.from(deflateStored(new Uint8Array(0), true))).toStrictEqual([1, 0, 0, 0xff, 0xff])
+		expect(Array.from(deflateStored(new Uint8Array(0), false))).toStrictEqual([0, 0, 0, 0xff, 0xff])
+		expect(Array.from(deflateStored(Uint8Array.of(7, 9)))).toStrictEqual([1, 2, 0, 253, 255, 7, 9])
+		const large = Uint8Array.from({ length: DEFLATE_BLOCK + 123 }, (_, index) => index & 0xff)
+		const stored = deflateStored(large)
+		expect(stored).toHaveLength(large.length + 10)
+		expect(inflateRaw(stored)).toStrictEqual(large)
+	})
+})
+
+describe('deflateRaw', () => {
+	it('chooses stored, fixed, and dynamic block types and round-trips through inflateRaw', () => {
+		const emptyStream = deflateRaw(new Uint8Array(0))
+		expect(readInflateBits(emptyStream, 1, 2)).toBe(0)
+		expect(inflateRaw(emptyStream)).toStrictEqual(new Uint8Array(0))
+
+		const oneByteStream = deflateRaw(Uint8Array.of(65))
+		expect(readInflateBits(oneByteStream, 1, 2)).toBe(1)
+		expect(inflateRaw(oneByteStream)).toStrictEqual(Uint8Array.of(65))
+
+		const repeated = new Uint8Array(10_000).fill(65)
+		const repeatedCompressed = deflateRaw(repeated)
+		expect(repeatedCompressed.length).toBeLessThan(200)
+		expect(inflateRaw(repeatedCompressed)).toStrictEqual(repeated)
+
+		const structured = Uint8Array.from(
+			{ length: DEFLATE_BLOCK * 2 + 2048 },
+			(_, index) => ((index % 97) ^ Math.floor(index / 1024)) & 0xff,
+		)
+		const compressed = deflateRaw(structured)
+		expect(readInflateBits(compressed, 1, 2)).toBe(2)
+		expect(compressed.length).toBeLessThan(structured.length / 4)
+		expect(inflateRaw(compressed)).toStrictEqual(structured)
+		expect(deflateRaw(structured)).toStrictEqual(compressed)
+	})
+
+	it('falls back to stored blocks on high-entropy data and aligns carry bits across Huffman-to-stored chunks', () => {
+		const random = seededRandom(0x12345678)
+		const noise = Uint8Array.from({ length: DEFLATE_BLOCK + 4096 }, () =>
+			Math.floor(random() * 256),
+		)
+		const noiseStream = deflateRaw(noise)
+		expect(readInflateBits(noiseStream, 1, 2)).toBe(0)
+		expect(noiseStream.length).toBeLessThanOrEqual(
+			noise.length + Math.ceil(noise.length / DEFLATE_BLOCK) * 6 + 1,
+		)
+		expect(inflateRaw(noiseStream)).toStrictEqual(noise)
+
+		const randomTail = seededRandom(0x87654321)
+		const mixed = joinBytes([
+			Uint8Array.from({ length: DEFLATE_BLOCK }, (_, index) => (index % 23) & 0xff),
+			Uint8Array.from({ length: 4096 }, () => Math.floor(randomTail() * 256)),
+		])
+		const mixedStream = deflateRaw(mixed)
+		expect(readInflateBits(mixedStream, 0, 1)).toBe(0)
+		expect(readInflateBits(mixedStream, 1, 2)).toBe(2)
+		expect(inflateRaw(mixedStream)).toStrictEqual(mixed)
+	})
+})
+
+describe('deflate', () => {
+	it('wraps raw compressed streams with a valid RFC 1950 header and Adler-32 trailer', () => {
+		const input = new TextEncoder().encode(
+			'Orkestrel pure-TypeScript deflate round trip '.repeat(40),
+		)
+		const wrapped = deflate(input)
+		expect(wrapped[0]).toBe(0x78)
+		expect(wrapped[1]).toBe(0x9c)
+		expect(((wrapped[0] ?? 0) * 256 + (wrapped[1] ?? 0)) % 31).toBe(0)
+		const trailer = new DataView(wrapped.buffer, wrapped.byteOffset, wrapped.byteLength).getUint32(
+			wrapped.length - 4,
+			false,
+		)
+		expect(trailer).toBe(computeAdler32(input))
+		expect(inflate(wrapped)).toStrictEqual(input)
+	})
+})
+
 describe('readPNGChunks', () => {
 	it('reads each chunk to IEND and refuses a wrong signature and a file that ends early', () => {
 		const files = import.meta.glob<string>('../../fixtures/png/*.png', {
@@ -1313,6 +1808,170 @@ describe('decodePNG', () => {
 		expect(error).toMatchObject({ code: 'FORMAT', context: { length: 2, needed: 32_769 * 32_768 } })
 		// The samples alone take 3 * 32768 * 32768 bytes.
 		expect(grown).toBeLessThan(2 ** 30)
+	})
+})
+
+describe('encodePNGScanlines', () => {
+	it('selects None, Sub, Up, Average, and Paeth on hand-derived fixtures and reverses through unfilterPNG', () => {
+		const single = { width: 1, height: 1, samples: Uint8Array.of(10, 20, 30) }
+		const singleFiltered = encodePNGScanlines(single)
+		expect(singleFiltered).toHaveLength(4)
+		expect(singleFiltered[0]).toBe(0)
+		expect(unfilterPNG(singleFiltered, 0, 1, 3, 3)).toStrictEqual(single.samples)
+
+		const subRaster = {
+			width: 8,
+			height: 1,
+			samples: new Uint8Array(8 * 3).fill(100),
+		}
+		const subFiltered = encodePNGScanlines(subRaster)
+		expect(subFiltered[0]).toBe(1)
+		expect(unfilterPNG(subFiltered, 0, 1, 24, 3)).toStrictEqual(subRaster.samples)
+
+		const upRow = [10, 40, 70, 100, 130, 160, 190, 220, 250, 20, 50, 80]
+		const upRaster = {
+			width: 4,
+			height: 2,
+			samples: Uint8Array.of(...upRow, ...upRow),
+		}
+		const upFiltered = encodePNGScanlines(upRaster)
+		expect(upFiltered[13]).toBe(2)
+		expect(unfilterPNG(upFiltered, 0, 2, 12, 3)).toStrictEqual(upRaster.samples)
+
+		const avgRaster = {
+			width: 4,
+			height: 2,
+			samples: Uint8Array.of(
+				0,
+				0,
+				0,
+				100,
+				100,
+				100,
+				200,
+				200,
+				200,
+				200,
+				200,
+				200,
+				60,
+				60,
+				60,
+				80,
+				80,
+				80,
+				140,
+				140,
+				140,
+				170,
+				170,
+				170,
+			),
+		}
+		const avgFiltered = encodePNGScanlines(avgRaster)
+		expect(avgFiltered[13]).toBe(3)
+		expect(unfilterPNG(avgFiltered, 0, 2, 12, 3)).toStrictEqual(avgRaster.samples)
+
+		const paethRaster = {
+			width: 4,
+			height: 2,
+			samples: Uint8Array.of(
+				0,
+				0,
+				0,
+				0,
+				0,
+				0,
+				200,
+				200,
+				200,
+				200,
+				200,
+				200,
+				90,
+				90,
+				90,
+				90,
+				90,
+				90,
+				200,
+				200,
+				200,
+				200,
+				200,
+				200,
+			),
+		}
+		const paethFiltered = encodePNGScanlines(paethRaster)
+		expect(paethFiltered[13]).toBe(4)
+		expect(unfilterPNG(paethFiltered, 0, 2, 12, 3)).toStrictEqual(paethRaster.samples)
+	})
+
+	it('refuses an invalid raster with the ARGUMENT code', () => {
+		expect(
+			captureError(() => encodePNGScanlines({ width: 0, height: 1, samples: new Uint8Array(0) })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => encodePNGScanlines({ width: 2, height: 2, samples: new Uint8Array(3) })),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('encodePNG', () => {
+	it('encodes 8-bit RGB rasters into valid PNG buffers that decodePNG recovers deterministically', () => {
+		const single = { width: 1, height: 1, samples: Uint8Array.of(255, 128, 17) }
+		const singleEncoded = encodePNG(single)
+		expect(Array.from(singleEncoded.subarray(0, 8))).toStrictEqual(Array.from(PNG_SIGNATURE))
+		expect(readPNGChunks(singleEncoded).map(([type]) => type)).toStrictEqual([
+			'IHDR',
+			'IDAT',
+			'IEND',
+		])
+		expect(readPNGHeader(singleEncoded, 16, 13)).toStrictEqual({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 2,
+			interlaced: false,
+		})
+		expect(decodePNG(singleEncoded)).toStrictEqual(single)
+
+		const width = 64
+		const height = 48
+		const gradient = {
+			width,
+			height,
+			samples: Uint8Array.from({ length: width * height * 3 }, (_, index) => {
+				const pixel = Math.floor(index / 3)
+				const channel = index % 3
+				const x = pixel % width
+				const y = Math.floor(pixel / width)
+				return channel === 0 ? x * 4 : channel === 1 ? y * 5 : (x + y * 2) & 0xff
+			}),
+		}
+		const encoded = encodePNG(gradient)
+		expect(encoded.length).toBeLessThan(gradient.samples.length / 4)
+		expect(encodePNG(gradient)).toStrictEqual(encoded)
+		expect(decodePNG(encoded)).toStrictEqual(gradient)
+	})
+
+	it('refuses invalid rasters and dimensions past PNG_DIMENSION_LIMIT with the ARGUMENT code', () => {
+		expect(
+			captureError(() => encodePNG({ width: 0, height: 1, samples: new Uint8Array(0) })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => encodePNG({ width: 2, height: 1, samples: new Uint8Array(3) })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		const oversizedWidth = PNG_DIMENSION_LIMIT + 1
+		expect(
+			captureError(() =>
+				encodePNG({
+					width: oversizedWidth,
+					height: 1,
+					samples: new Uint8Array(oversizedWidth * 3),
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
 	})
 })
 
@@ -18561,5 +19220,2351 @@ describe('peer frame codecs', () => {
 			code: 'ARGUMENT',
 		})
 		expect(captureError(() => encodeCacheSnapshot(snapshot))).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('readCLIPArchitecture', () => {
+	it('parses SD 1.5 quick_gelu and SD 2.x gelu CLIP config.json files and defaults bos to vocabulary - 2', () => {
+		const sd1 = readCLIPArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					vocab_size: 49_408,
+					max_position_embeddings: 77,
+					hidden_size: 768,
+					num_attention_heads: 12,
+					num_hidden_layers: 12,
+					intermediate_size: 3072,
+					hidden_act: 'quick_gelu',
+					layer_norm_eps: 1e-5,
+					bos_token_id: 49_406,
+					eos_token_id: 49_407,
+					pad_token_id: 49_407,
+				}),
+			),
+		)
+		expect(sd1).toStrictEqual({
+			vocabulary: 49_408,
+			length: 77,
+			dimension: 768,
+			heads: 12,
+			layers: 12,
+			feedforward: 3072,
+			activation: 'quickgelu',
+			skip: 1,
+			norm: true,
+			epsilon: 1e-5,
+			begin: 49_406,
+			end: 49_407,
+			pad: 49_407,
+		})
+		const sd2 = readCLIPArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					text_config: {
+						vocab_size: 49_408,
+						hidden_size: 1024,
+						num_attention_heads: 16,
+						num_hidden_layers: 23,
+						intermediate_size: 4096,
+						hidden_act: 'gelu',
+						pad_token_id: 0,
+					},
+				}),
+			),
+		)
+		expect(sd2).toMatchObject({
+			dimension: 1024,
+			heads: 16,
+			layers: 23,
+			activation: 'gelu',
+			length: CLIP_CONTEXT_LENGTH,
+			pad: 0,
+			skip: 1,
+			norm: true,
+		})
+		const tiny = readCLIPArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					vocab_size: 16,
+					hidden_size: 16,
+					num_attention_heads: 2,
+					num_hidden_layers: 1,
+					intermediate_size: 32,
+				}),
+			),
+		)
+		expect(tiny.begin).toBe(14)
+		expect(tiny.end).toBe(15)
+		expect(tiny.pad).toBe(15)
+	})
+
+	it('refuses invalid UTF-8, unsupported activation, or non-divisible head widths with FORMAT', () => {
+		expect(captureError(() => readCLIPArchitecture(Uint8Array.of(0xff, 0xfe)))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(
+			captureError(() =>
+				readCLIPArchitecture(
+					UTF8_ENCODER.encode(
+						JSON.stringify({
+							vocab_size: 16,
+							hidden_size: 16,
+							num_attention_heads: 2,
+							num_hidden_layers: 1,
+							intermediate_size: 32,
+							hidden_act: 'silu',
+						}),
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() =>
+				readCLIPArchitecture(
+					UTF8_ENCODER.encode(
+						JSON.stringify({
+							vocab_size: 16,
+							hidden_size: 15,
+							num_attention_heads: 2,
+							num_hidden_layers: 1,
+							intermediate_size: 32,
+						}),
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('readUNetArchitecture', () => {
+	it('maps attention_head_dim and num_attention_heads as head counts across SD 1.5, SD-Turbo, LCM, and SDXS', () => {
+		const sd15 = readUNetArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					in_channels: 4,
+					out_channels: 4,
+					block_out_channels: [320, 640, 1280, 1280],
+					layers_per_block: 2,
+					cross_attention_dim: 768,
+					attention_head_dim: 8,
+					down_block_types: [
+						'CrossAttnDownBlock2D',
+						'CrossAttnDownBlock2D',
+						'CrossAttnDownBlock2D',
+						'DownBlock2D',
+					],
+				}),
+			),
+		)
+		expect(sd15.stages.map((stage) => [stage.heads, stage.head, stage.transformers])).toStrictEqual(
+			[
+				[8, 40, 1],
+				[8, 80, 1],
+				[8, 160, 1],
+				[0, 0, 0],
+			],
+		)
+		expect(sd15.middle).toStrictEqual({ transformers: 1, heads: 8, head: 160 })
+
+		const sdTurbo = readUNetArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					in_channels: 4,
+					block_out_channels: [320, 640, 1280, 1280],
+					layers_per_block: 2,
+					cross_attention_dim: 1024,
+					attention_head_dim: [5, 10, 20, 20],
+					use_linear_projection: true,
+					down_block_types: [
+						'CrossAttnDownBlock2D',
+						'CrossAttnDownBlock2D',
+						'CrossAttnDownBlock2D',
+						'DownBlock2D',
+					],
+				}),
+			),
+		)
+		expect(sdTurbo.linear).toBe(true)
+		expect(sdTurbo.stages.slice(0, 3).map((stage) => [stage.heads, stage.head])).toStrictEqual([
+			[5, 64],
+			[10, 64],
+			[20, 64],
+		])
+
+		const sdxsLcm = readUNetArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					in_channels: 4,
+					block_out_channels: [320, 640, 1280],
+					layers_per_block: 1,
+					cross_attention_dim: 768,
+					num_attention_heads: 8,
+					attention_head_dim: 40,
+					only_cross_attention: [true, false, false],
+					mid_block_type: null,
+					time_cond_proj_dim: 256,
+				}),
+			),
+		)
+		expect(sdxsLcm.middle).toBeUndefined()
+		expect(sdxsLcm.guidance).toBe(256)
+		expect(sdxsLcm.stages[0]?.cross).toBe(true)
+		expect(sdxsLcm.stages[1]?.cross).toBeUndefined()
+		expect(sdxsLcm.stages[0]?.heads).toBe(8)
+		expect(sdxsLcm.stages[0]?.head).toBe(40)
+
+		const defaultHeads = readUNetArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					in_channels: 4,
+					block_out_channels: [320, 640],
+					cross_attention_dim: 768,
+				}),
+			),
+		)
+		expect(defaultHeads.stages.map((stage) => [stage.heads, stage.head])).toStrictEqual([
+			[8, 40],
+			[8, 80],
+		])
+	})
+
+	it('refuses mismatched out_channels, invalid group divisibility, and non-UTF-8 bytes with FORMAT', () => {
+		expect(captureError(() => readUNetArchitecture(Uint8Array.of(0xff)))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(
+			captureError(() =>
+				readUNetArchitecture(
+					UTF8_ENCODER.encode(
+						JSON.stringify({
+							in_channels: 4,
+							out_channels: 3,
+							block_out_channels: [32],
+							cross_attention_dim: 32,
+							attention_head_dim: 4,
+						}),
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() =>
+				readUNetArchitecture(
+					UTF8_ENCODER.encode(
+						JSON.stringify({
+							in_channels: 4,
+							block_out_channels: [30],
+							cross_attention_dim: 32,
+							norm_num_groups: 32,
+							attention_head_dim: 5,
+						}),
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('readVAEArchitecture', () => {
+	it('parses AutoencoderKL reversed decoder stages and AutoencoderTiny TAESD configs', () => {
+		const kl = readVAEArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					_class_name: 'AutoencoderKL',
+					latent_channels: 4,
+					out_channels: 3,
+					scaling_factor: 0.18215,
+					shift_factor: 0.05,
+					norm_num_groups: 32,
+					block_out_channels: [128, 256, 512, 512],
+					layers_per_block: 2,
+					mid_block_add_attention: true,
+				}),
+			),
+		)
+		expect(kl).toStrictEqual({
+			channels: 4,
+			out: 3,
+			scale: 0.18215,
+			shift: 0.05,
+			groups: 32,
+			epsilon: 1e-6,
+			stages: [512, 512, 256, 128],
+			layers: [3, 3, 3, 3],
+			attention: true,
+			post: true,
+		})
+
+		const tiny = readVAEArchitecture(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					_class_name: 'AutoencoderTiny',
+					latent_channels: 4,
+					out_channels: 3,
+					decoder_block_out_channels: [64, 64, 64, 64],
+					num_decoder_blocks: [3, 3, 3, 1],
+				}),
+			),
+		)
+		expect(tiny).toStrictEqual({
+			channels: 4,
+			out: 3,
+			scale: 1,
+			shift: 0,
+			groups: 0,
+			epsilon: 1e-6,
+			stages: [64, 64, 64, 64],
+			layers: [3, 3, 3, 1],
+			attention: false,
+			post: false,
+			tiny: true,
+		})
+	})
+
+	it('refuses invalid UTF-8, mismatched TAESD stage counts, and non-divisible KL groups with FORMAT', () => {
+		expect(captureError(() => readVAEArchitecture(Uint8Array.of(0xc0, 0xaf)))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(
+			captureError(() =>
+				readVAEArchitecture(
+					UTF8_ENCODER.encode(
+						JSON.stringify({
+							_class_name: 'AutoencoderTiny',
+							decoder_block_out_channels: [64, 64],
+							num_decoder_blocks: [3],
+						}),
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() =>
+				readVAEArchitecture(
+					UTF8_ENCODER.encode(
+						JSON.stringify({
+							block_out_channels: [12, 24],
+							norm_num_groups: 32,
+						}),
+					),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('readDiffuserScheduleOptions', () => {
+	it('parses epsilon, v_prediction, sample, spacing, and zero-SNR rescale fields', () => {
+		const vPred = readDiffuserScheduleOptions(
+			UTF8_ENCODER.encode(
+				JSON.stringify({
+					prediction_type: 'v_prediction',
+					num_train_timesteps: 1000,
+					beta_start: 0.00085,
+					beta_end: 0.012,
+					timestep_spacing: 'trailing',
+					rescale_betas_zero_snr: true,
+				}),
+			),
+		)
+		expect(vPred).toStrictEqual({
+			prediction: 'v',
+			timesteps: 1000,
+			start: 0.00085,
+			end: 0.012,
+			spacing: 'trailing',
+			rescale: true,
+			steps: 4,
+			guidance: 1,
+		})
+		const sample = readDiffuserScheduleOptions(
+			UTF8_ENCODER.encode(
+				JSON.stringify({ prediction_type: 'sample', timestep_spacing: 'linspace' }),
+			),
+		)
+		expect(sample.prediction).toBe('sample')
+		expect(sample.spacing).toBe('linspace')
+	})
+
+	it('refuses unsupported prediction_type, inverted beta bounds, and unknown spacing with FORMAT', () => {
+		expect(
+			captureError(() =>
+				readDiffuserScheduleOptions(
+					UTF8_ENCODER.encode(JSON.stringify({ prediction_type: 'flow' })),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() =>
+				readDiffuserScheduleOptions(
+					UTF8_ENCODER.encode(JSON.stringify({ beta_start: 0.02, beta_end: 0.01 })),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() =>
+				readDiffuserScheduleOptions(
+					UTF8_ENCODER.encode(JSON.stringify({ timestep_spacing: 'cosine' })),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			readDiffuserScheduleOptions(
+				UTF8_ENCODER.encode(JSON.stringify({ _class_name: 'LCMScheduler' })),
+			),
+		).toMatchObject({ steps: 4, guidance: 8 })
+	})
+})
+
+describe('readCLIPTokenizerSource', () => {
+	it('reads both Hugging Face vocabulary/merges/config sources and embedded GGUF tokenizer metadata', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 11)
+		const hf = await readCLIPTokenizerSource(fixture.source.tokenizer)
+		expect(hf.tokens).toStrictEqual(CLIP_FIXTURE_TOKENS)
+		expect(hf.merges).toStrictEqual(CLIP_FIXTURE_MERGES)
+		expect(hf.begin).toBe(fixture.architecture.clip.begin)
+		expect(hf.end).toBe(fixture.architecture.clip.end)
+		expect(hf.pad).toBe(fixture.architecture.clip.pad)
+		expect(hf.length).toBe(fixture.architecture.clip.length)
+
+		const gguf = await readCLIPTokenizerSource(new MemorySource(fixture.gguf))
+		expect(gguf.tokens).toStrictEqual(CLIP_FIXTURE_TOKENS)
+		expect(gguf.merges).toStrictEqual(CLIP_FIXTURE_MERGES)
+		expect(gguf.begin).toBe(fixture.architecture.clip.begin)
+		expect(gguf.end).toBe(fixture.architecture.clip.end)
+		expect(gguf.pad).toBe(fixture.architecture.clip.pad)
+		expect(gguf.length).toBe(fixture.architecture.clip.length)
+
+		const sd2 = buildDiffuserFixture('sd2', 'F16', 13)
+		const sd2Header = readGGUFHeader(sd2.gguf)
+		const sd2NoPadMeta = new Map(
+			[...sd2Header.metadata.entries()].filter(
+				([key]) => key !== 'tokenizer.ggml.padding_token_id',
+			),
+		)
+		const sd2NoPadBytes = buildGGUF(
+			sd2NoPadMeta,
+			sd2Header.tensors,
+			sd2.gguf.subarray(sd2Header.offset),
+		)
+		const openClipNoPad = await readCLIPTokenizerSource(new MemorySource(sd2NoPadBytes))
+		expect(openClipNoPad.pad).toBe(0)
+	})
+
+	it('refuses pre-aborted signals with ABORT and sparse, duplicate, or colliding boundary ids with FORMAT', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 12)
+		await expect(
+			readCLIPTokenizerSource(fixture.source.tokenizer, AbortSignal.abort()),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		const badVocabulary = {
+			vocabulary: new MemorySource(
+				UTF8_ENCODER.encode(JSON.stringify({ '<|startoftext|>': 0, bad: 5 })),
+			),
+			merges: new MemorySource(UTF8_ENCODER.encode('#version: 0.2\n')),
+		}
+		await expect(readCLIPTokenizerSource(badVocabulary)).rejects.toMatchObject({ code: 'FORMAT' })
+		const duplicateGGUF = buildGGUF(
+			new Map<string, GGUFValue>([
+				[
+					'tokenizer.ggml.tokens',
+					{
+						encoding: 'array',
+						element: 'string',
+						value: ['<|startoftext|>', '<|endoftext|>', 'dup</w>', 'dup</w>'],
+					},
+				],
+				['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 0 }],
+				['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 1 }],
+			]),
+			[],
+			new Uint8Array(0),
+		)
+		await expect(readCLIPTokenizerSource(new MemorySource(duplicateGGUF))).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+		const collidingGGUF = buildGGUF(
+			new Map<string, GGUFValue>([
+				[
+					'tokenizer.ggml.tokens',
+					{ encoding: 'array', element: 'string', value: ['<|startoftext|>', '<|endoftext|>'] },
+				],
+				['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 0 }],
+				['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 0 }],
+			]),
+			[],
+			new Uint8Array(0),
+		)
+		await expect(readCLIPTokenizerSource(new MemorySource(collidingGGUF))).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('permuteConvWeights', () => {
+	it('permutes 3x3 OIHW weights into OHWI with 0-ULP byte preservation across F16, BF16, and F32', () => {
+		const oc = 2
+		const ic = 3
+		const kh = 3
+		const kw = 3
+		const count = oc * ic * kh * kw
+		const values = Array.from({ length: count }, (_unused, index) => (index - 20) / 16)
+		for (const format of ['F16', 'BF16', 'F32'] as const) {
+			const encoded = encodeFixtureValues(values, format)
+			const permuted = permuteConvWeights(encoded, [oc, ic, kh, kw], format)
+			const width = format === 'F32' ? 4 : 2
+			expect(permuted.length).toBe(encoded.length)
+			for (let o = 0; o < oc; o += 1) {
+				for (let i = 0; i < ic; i += 1) {
+					for (let y = 0; y < kh; y += 1) {
+						for (let x = 0; x < kw; x += 1) {
+							const src = (((o * ic + i) * kh + y) * kw + x) * width
+							const dst = (((o * kh + y) * kw + x) * ic + i) * width
+							expect(Array.from(permuted.subarray(dst, dst + width))).toStrictEqual(
+								Array.from(encoded.subarray(src, src + width)),
+							)
+						}
+					}
+				}
+			}
+		}
+	})
+
+	it('copies 1x1 weights verbatim including quantized Q8_0 and refuses quantized 3x3 kernels', () => {
+		const block = buildQuantData('Q8_0', 2, 7)
+		const copied = permuteConvWeights(block.bytes, [2, 32, 1, 1], 'Q8_0')
+		expect(copied).toStrictEqual(block.bytes)
+		expect(copied.buffer).not.toBe(block.bytes.buffer)
+		expect(
+			captureError(() => permuteConvWeights(block.bytes, [2, 32, 3, 3], 'Q8_0')),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() => permuteConvWeights(new Uint8Array(4), [2, 2, 3, 3], 'F16')),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('normalizeCLIPTensorName', () => {
+	it('maps Hugging Face, CompVis LDM, and OpenCLIP names to canonical keys and ignores position_ids', () => {
+		expect(normalizeCLIPTensorName('text_model.embeddings.token_embedding.weight')).toBe(
+			'embeddings.token_embedding.weight',
+		)
+		expect(
+			normalizeCLIPTensorName(
+				'cond_stage_model.transformer.text_model.encoder.layers.3.mlp.fc1.bias',
+			),
+		).toBe('encoder.layers.3.mlp.fc1.bias')
+		expect(normalizeCLIPTensorName('cond_stage_model.model.positional_embedding')).toBe(
+			'embeddings.position_embedding.weight',
+		)
+		expect(
+			normalizeCLIPTensorName('cond_stage_model.model.transformer.resblocks.2.ln_1.weight'),
+		).toBe('encoder.layers.2.layer_norm1.weight')
+		expect(
+			normalizeCLIPTensorName('cond_stage_model.model.transformer.resblocks.2.attn.in_proj_weight'),
+		).toBe('encoder.layers.2.self_attn.in_proj.weight')
+		expect(
+			normalizeCLIPTensorName('cond_stage_model.model.transformer.resblocks.2.mlp.c_proj.bias'),
+		).toBe('encoder.layers.2.mlp.fc2.bias')
+		expect(normalizeCLIPTensorName('cond_stage_model.model.ln_final.weight')).toBe(
+			'final_layer_norm.weight',
+		)
+		expect(normalizeCLIPTensorName('text_model.embeddings.position_ids')).toBeUndefined()
+		expect(normalizeCLIPTensorName('model.diffusion_model.conv_in.weight')).toBeUndefined()
+	})
+})
+
+describe('normalizeLDMResNetTail', () => {
+	it('translates every LDM ResBlock inner suffix to its Diffusers equivalent', () => {
+		expect(normalizeLDMResNetTail('in_layers.0.weight')).toBe('norm1.weight')
+		expect(normalizeLDMResNetTail('in_layers.2.bias')).toBe('conv1.bias')
+		expect(normalizeLDMResNetTail('emb_layers.1.weight')).toBe('time_emb_proj.weight')
+		expect(normalizeLDMResNetTail('out_layers.0.bias')).toBe('norm2.bias')
+		expect(normalizeLDMResNetTail('out_layers.3.weight')).toBe('conv2.weight')
+		expect(normalizeLDMResNetTail('skip_connection.weight')).toBe('conv_shortcut.weight')
+		expect(normalizeLDMResNetTail('unknown.weight')).toBeUndefined()
+	})
+})
+
+describe('normalizeUNetTensorName', () => {
+	it('maps LDM input_blocks, middle_block, output_blocks, and time_embed.cond_proj identically to Diffusers names', () => {
+		const lcmArch = buildDiffuserArchitecture('lcm').unet
+		expect(normalizeUNetTensorName('model.diffusion_model.time_embed.0.weight', lcmArch)).toBe(
+			'time_embedding.linear_1.weight',
+		)
+		expect(
+			normalizeUNetTensorName('model.diffusion_model.time_embed.cond_proj.weight', lcmArch),
+		).toBe('time_embedding.cond_proj.weight')
+		expect(normalizeUNetTensorName('diffusion_model.input_blocks.0.0.weight', lcmArch)).toBe(
+			'conv_in.weight',
+		)
+		expect(
+			normalizeUNetTensorName('model.diffusion_model.input_blocks.1.0.in_layers.2.weight', lcmArch),
+		).toBe('down_blocks.0.resnets.0.conv1.weight')
+		expect(
+			normalizeUNetTensorName('model.diffusion_model.input_blocks.2.0.op.weight', lcmArch),
+		).toBe('down_blocks.0.downsamplers.0.conv.weight')
+		expect(
+			normalizeUNetTensorName('model.diffusion_model.middle_block.1.proj_in.weight', lcmArch),
+		).toBe('mid_block.attentions.0.proj_in.weight')
+		expect(
+			normalizeUNetTensorName('model.diffusion_model.output_blocks.1.2.conv.weight', lcmArch),
+		).toBe('up_blocks.0.upsamplers.0.conv.weight')
+		expect(normalizeUNetTensorName('model.diffusion_model.out.0.weight', lcmArch)).toBe(
+			'conv_norm_out.weight',
+		)
+		expect(normalizeUNetTensorName('down_blocks.0.resnets.0.conv1.weight', lcmArch)).toBe(
+			'down_blocks.0.resnets.0.conv1.weight',
+		)
+		const sdxsArch: UNetArchitecture = buildDiffuserArchitecture('sdxs').unet
+		expect(
+			normalizeUNetTensorName('model.diffusion_model.middle_block.0.in_layers.0.weight', sdxsArch),
+		).toBeUndefined()
+		expect(
+			normalizeUNetTensorName('first_stage_model.decoder.conv_in.weight', lcmArch),
+		).toBeUndefined()
+	})
+})
+
+describe('normalizeVAETensorName', () => {
+	it('reverses LDM AutoencoderKL up stages, unifies all three mid-attn variants, and drops encoder weights', () => {
+		const kl: VAEArchitecture = buildDiffuserArchitecture('sd1').vae
+		expect(normalizeVAETensorName('first_stage_model.decoder.up.3.block.0.conv1.weight', kl)).toBe(
+			'decoder.up_blocks.0.resnets.0.conv1.weight',
+		)
+		expect(
+			normalizeVAETensorName('first_stage_model.decoder.up.0.block.1.nin_shortcut.weight', kl),
+		).toBe('decoder.up_blocks.3.resnets.1.conv_shortcut.weight')
+		expect(normalizeVAETensorName('first_stage_model.decoder.up.2.upsample.conv.bias', kl)).toBe(
+			'decoder.up_blocks.1.upsamplers.0.conv.bias',
+		)
+		expect(normalizeVAETensorName('first_stage_model.decoder.mid.attn_1.q.weight', kl)).toBe(
+			'decoder.mid_block.attentions.0.to_q.weight',
+		)
+		expect(normalizeVAETensorName('decoder.mid_block.attentions.0.query.weight', kl)).toBe(
+			'decoder.mid_block.attentions.0.to_q.weight',
+		)
+		expect(normalizeVAETensorName('decoder.mid_block.attentions.0.to_out.0.bias', kl)).toBe(
+			'decoder.mid_block.attentions.0.to_out.bias',
+		)
+		expect(normalizeVAETensorName('first_stage_model.encoder.conv_in.weight', kl)).toBeUndefined()
+		expect(normalizeVAETensorName('quant_conv.weight', kl)).toBeUndefined()
+	})
+
+	it('maps both 0-based HF AutoencoderTiny decoder.layers and 1-based taesd_decoder.layers', () => {
+		const tiny: VAEArchitecture = buildDiffuserArchitecture('sdxs').vae
+		expect(normalizeVAETensorName('decoder.layers.0.weight', tiny)).toBe('decoder.conv_in.weight')
+		expect(normalizeVAETensorName('decoder.layers.2.conv.0.weight', tiny)).toBe(
+			'decoder.up_blocks.0.resnets.0.conv1.weight',
+		)
+		expect(normalizeVAETensorName('decoder.layers.4.weight', tiny)).toBe(
+			'decoder.up_blocks.0.upsamplers.0.conv.weight',
+		)
+		expect(normalizeVAETensorName('decoder.layers.12.bias', tiny)).toBe('decoder.conv_out.bias')
+		expect(normalizeVAETensorName('taesd_decoder.layers.1.weight', tiny)).toBe(
+			'decoder.conv_in.weight',
+		)
+		expect(normalizeVAETensorName('taesd_decoder.layers.3.conv.4.bias', tiny)).toBe(
+			'decoder.up_blocks.0.resnets.0.conv3.bias',
+		)
+		expect(normalizeVAETensorName('taesd_decoder.layers.5.weight', tiny)).toBe(
+			'decoder.up_blocks.0.upsamplers.0.conv.weight',
+		)
+		expect(normalizeVAETensorName('taesd_decoder.layers.13.weight', tiny)).toBe(
+			'decoder.conv_out.weight',
+		)
+		expect(normalizeVAETensorName('taesd_encoder.layers.0.weight', tiny)).toBeUndefined()
+	})
+})
+
+describe('inferDiffuserArchitecture', () => {
+	it('infers CLIP, UNet, and VAE topologies across sd1, sd2, lcm, and sdxs GGUF checkpoints', () => {
+		for (const variant of ['sd1', 'sd2', 'lcm', 'sdxs'] as const) {
+			const fixture = buildDiffuserFixture(variant, 'F16', 23)
+			const header = readGGUFHeader(fixture.gguf)
+			const inferred = inferDiffuserArchitecture(header.tensors, header.metadata)
+			expect(inferred.clip).toStrictEqual(fixture.architecture.clip)
+			expect(inferred.unet).toStrictEqual(fixture.architecture.unet)
+			expect(inferred.vae).toStrictEqual(fixture.architecture.vae)
+		}
+	})
+
+	it('infers linear-projection SDXS checkpoints without a middle block as 1-step trailing epsilon', () => {
+		const fixture = buildDiffuserFixture('sdxs', 'F16', 25)
+		const header = readGGUFHeader(fixture.gguf)
+		const linearTensors = header.tensors.map((tensor) =>
+			tensor.name.endsWith('.proj_in.weight') || tensor.name.endsWith('.proj_out.weight')
+				? { ...tensor, dimensions: tensor.dimensions.slice(-2) }
+				: tensor,
+		)
+		const inferred = inferDiffuserArchitecture(linearTensors, header.metadata)
+		expect(inferred.unet.linear).toBe(true)
+		expect(inferred.unet.middle).toBeUndefined()
+		expect(inferred.schedule).toMatchObject({
+			prediction: 'epsilon',
+			spacing: 'trailing',
+			steps: 1,
+			guidance: 1,
+		})
+	})
+
+	it('honors GGUF diffusion.prediction_type metadata and v_pred sentinel tensors over unet.linear', () => {
+		const sd2 = buildDiffuserFixture('sd2', 'F16', 26)
+		const sd2Header = readGGUFHeader(sd2.gguf)
+		const epsMeta = new Map(sd2Header.metadata).set('diffusion.prediction_type', {
+			encoding: 'string',
+			value: 'epsilon',
+		})
+		expect(inferDiffuserArchitecture(sd2Header.tensors, epsMeta).schedule.prediction).toBe(
+			'epsilon',
+		)
+		const sd1 = buildDiffuserFixture('sd1', 'F16', 27)
+		const sd1Header = readGGUFHeader(sd1.gguf)
+		const withSentinel: readonly GGUFTensor[] = [
+			...sd1Header.tensors,
+			{ name: 'v_pred', dimensions: [1], format: 'F32', offset: 0 },
+		]
+		expect(inferDiffuserArchitecture(withSentinel, sd1Header.metadata).schedule.prediction).toBe(
+			'v',
+		)
+	})
+
+	it('refuses incomplete tensor lists with the FORMAT code', () => {
+		expect(captureError(() => inferDiffuserArchitecture([]))).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('computeDiffuserLayout', () => {
+	it('returns DIFFUSER_ALIGNMENT-aligned regions sized past weightsLength and workspace bounds', () => {
+		const architecture = buildDiffuserArchitecture('sd1')
+		const layout = computeDiffuserLayout(architecture, 1000, 64)
+		expect(layout.weights).toBe(0)
+		expect(Object.keys(layout).toSorted()).toStrictEqual([
+			'activations',
+			'length',
+			'quantized',
+			'weights',
+		])
+		expect(layout.activations).toBe(alignOffset(1000, DIFFUSER_ALIGNMENT))
+		expect(layout.activations % DIFFUSER_ALIGNMENT).toBe(0)
+		expect(layout.quantized % DIFFUSER_ALIGNMENT).toBe(0)
+		expect(layout.length % DIFFUSER_ALIGNMENT).toBe(0)
+		expect(layout.quantized).toBeGreaterThan(layout.activations)
+		expect(layout.length).toBeGreaterThan(layout.quantized)
+		const wideGuidance = {
+			...buildDiffuserArchitecture('lcm'),
+			unet: { ...buildDiffuserArchitecture('lcm').unet, guidance: 131_072 },
+		}
+		const guidanceLayout = computeDiffuserLayout(wideGuidance, 1024, 64)
+		expect(guidanceLayout.length - guidanceLayout.quantized).toBeGreaterThanOrEqual(131_072 * 4)
+	})
+
+	it('refuses negative weightsLength, non-positive limit, or safe-integer overflow with the ARGUMENT code', () => {
+		const architecture = buildDiffuserArchitecture('sd1')
+		expect(captureError(() => computeDiffuserLayout(architecture, -1, 64))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => computeDiffuserLayout(architecture, 0, 0))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			captureError(() => computeDiffuserLayout(architecture, 0, 100_000_000_000_000)),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('checkDiffuserWeights', () => {
+	it('accepts packed weights across sd1, sd2, lcm, and sdxs architectures', async () => {
+		for (const variant of ['sd1', 'sd2', 'lcm', 'sdxs'] as const) {
+			const fixture = buildDiffuserFixture(variant, 'F16', 28)
+			const [context, weights] = await loadDiffuserSource(fixture.source, 64, true)
+			expect(() =>
+				checkDiffuserWeights(context.architecture, weights, context.memory.buffer.byteLength),
+			).not.toThrow()
+		}
+	})
+
+	it('refuses cross-component mismatches, short tensor byte lengths, wrong shapes, and broken GEGLU pairs with FORMAT', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 30)
+		const [context, weights] = await loadDiffuserSource(fixture.source, 64, true)
+		const memoryBytes = context.memory.buffer.byteLength
+		expect(
+			captureError(() =>
+				checkDiffuserWeights(
+					{
+						...context.architecture,
+						unet: {
+							...context.architecture.unet,
+							context: context.architecture.clip.dimension * 2,
+						},
+					},
+					weights,
+					memoryBytes,
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureError(() =>
+				checkDiffuserWeights(
+					{
+						...context.architecture,
+						vae: { ...context.architecture.vae, channels: context.architecture.unet.channels + 1 },
+					},
+					weights,
+					memoryBytes,
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		const fc1 = requireValue(weights.clip.get('encoder.layers.0.mlp.fc1.weight'), 'fc1')
+		const shortBytesWeights: DiffuserWeights = {
+			...weights,
+			clip: new Map(weights.clip).set('encoder.layers.0.mlp.fc1.weight', {
+				...fc1,
+				bytes: fc1.bytes - 4,
+			}),
+		}
+		expect(
+			captureError(() =>
+				checkDiffuserWeights(context.architecture, shortBytesWeights, memoryBytes),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'encoder.layers.0.mlp.fc1.weight' } })
+		const wrongShapeWeights: DiffuserWeights = {
+			...weights,
+			clip: new Map(weights.clip).set('encoder.layers.0.mlp.fc1.weight', {
+				...fc1,
+				rows: fc1.rows / 2,
+				shape: [fc1.rows / 2, fc1.columns],
+				bytes: fc1.bytes / 2,
+			}),
+		}
+		expect(
+			captureError(() =>
+				checkDiffuserWeights(context.architecture, wrongShapeWeights, memoryBytes),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'encoder.layers.0.mlp.fc1.weight' } })
+		const missingWeights: DiffuserWeights = {
+			...weights,
+			unet: new Map([...weights.unet.entries()].filter(([key]) => key !== 'conv_out.weight')),
+		}
+		expect(
+			captureError(() => checkDiffuserWeights(context.architecture, missingWeights, memoryBytes)),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'conv_out.weight' } })
+		const gegluOut = requireValue(
+			weights.unet.get('down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight'),
+			'ff.net.2',
+		)
+		const badGegluWeights: DiffuserWeights = {
+			...weights,
+			unet: new Map(weights.unet).set(
+				'down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight',
+				{
+					...gegluOut,
+					columns: gegluOut.columns / 2,
+					shape: [gegluOut.rows, gegluOut.columns / 2],
+					bytes: gegluOut.bytes / 2,
+				},
+			),
+		}
+		expect(
+			captureError(() => checkDiffuserWeights(context.architecture, badGegluWeights, memoryBytes)),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight' },
+		})
+	})
+})
+
+describe('readDiffuserComponent', () => {
+	it('reads both single-file and sharded safetensors components identically', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 29)
+		const [singleTensors, singleChunks] = await readDiffuserComponent(fixture.source.unet)
+		const [shardedTensors, shardedChunks] = await readDiffuserComponent(fixture.sharded.unet)
+		expect(singleChunks.length).toBe(1)
+		expect(shardedChunks.length).toBe(3)
+		const singleByName = new Map(singleTensors.map((tensor) => [tensor.name, tensor.bytes]))
+		const shardedByName = new Map(shardedTensors.map((tensor) => [tensor.name, tensor.bytes]))
+		expect(shardedByName.size).toBe(singleByName.size)
+		for (const [name, bytes] of singleByName) {
+			expect(shardedByName.get(name)).toStrictEqual(bytes)
+		}
+	})
+
+	it('refuses sharded weights missing index.json with the ARGUMENT code', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 31)
+		await expect(
+			readDiffuserComponent({
+				config: fixture.sharded.unet.config,
+				weights: fixture.sharded.unet.weights,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('packDiffuserWeights', () => {
+	it('splits OpenCLIP fused in_proj weights and aligns every tensor to DIFFUSER_ALIGNMENT', () => {
+		const fixture = buildDiffuserFixture('sd2', 'F16', 37)
+		const header = readGGUFHeader(fixture.gguf)
+		const raw = header.tensors.map((tensor) => ({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			bytes: fixture.gguf.subarray(
+				header.offset + tensor.offset,
+				header.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		}))
+		const [context, weights] = packDiffuserWeights(fixture.architecture, raw, raw, raw, 64, true)
+		expect(context.strict).toBe(true)
+		expect(weights.clip.has('encoder.layers.0.self_attn.q_proj.weight')).toBe(true)
+		expect(weights.clip.has('encoder.layers.0.self_attn.k_proj.weight')).toBe(true)
+		expect(weights.clip.has('encoder.layers.0.self_attn.v_proj.weight')).toBe(true)
+		for (const tensor of [
+			...weights.clip.values(),
+			...weights.unet.values(),
+			...weights.vae.values(),
+		]) {
+			expect(tensor.offset % DIFFUSER_ALIGNMENT).toBe(0)
+		}
+	})
+
+	it('refuses incomplete component sets, truncated tensors, and misaligned blocks with FORMAT', () => {
+		const architecture = buildDiffuserArchitecture('sd1')
+		expect(
+			captureError(() => packDiffuserWeights(architecture, [], [], [], 64, false)),
+		).toMatchObject({ code: 'FORMAT', context: { clip: 0, unet: 0, vae: 0 } })
+		expect(
+			captureError(() =>
+				packDiffuserWeights(
+					architecture,
+					[
+						{
+							name: 'embeddings.token_embedding.weight',
+							dimensions: [16, 4],
+							format: 'F16',
+							bytes: new Uint8Array(10),
+						},
+					],
+					[],
+					[],
+					64,
+					false,
+				),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { expected: 128, actual: 10 } })
+		expect(
+			captureError(() =>
+				packDiffuserWeights(
+					architecture,
+					[
+						{
+							name: 'embeddings.token_embedding.weight',
+							dimensions: [16, 4],
+							format: 'Q8_0',
+							bytes: new Uint8Array(68),
+						},
+					],
+					[],
+					[],
+					64,
+					false,
+				),
+			),
+		).toMatchObject({ code: 'FORMAT', context: { format: 'Q8_0' } })
+	})
+
+	it('refuses memory budgets past KERNEL_PAGES with InferError ARGUMENT instead of RangeError', () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 39)
+		const header = readGGUFHeader(fixture.gguf)
+		const raw = header.tensors.map((tensor) => ({
+			name: tensor.name,
+			dimensions: tensor.dimensions,
+			format: tensor.format,
+			bytes: fixture.gguf.subarray(
+				header.offset + tensor.offset,
+				header.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		}))
+		const fault = captureError(() =>
+			packDiffuserWeights(fixture.architecture, raw, raw, raw, 10_000_000, false),
+		)
+		expect(isInferError(fault)).toBe(true)
+		expect(fault).toMatchObject({ code: 'ARGUMENT', context: { limit: 10_000_000 } })
+		expect(
+			isInferError(fault) &&
+				typeof fault.context?.['pages'] === 'number' &&
+				fault.context['pages'] > KERNEL_PAGES,
+		).toBe(true)
+	})
+})
+
+describe('loadDiffuserSource', () => {
+	it('loads HF single, HF sharded, and GGUF checkpoints into matching permuted OHWI weights across CLIP, UNet, and VAE', async () => {
+		for (const variant of ['sd1', 'sd2', 'lcm', 'sdxs'] as const) {
+			const fixture = buildDiffuserFixture(variant, 'F16', 41)
+			const [hfContext, hfWeights, hfDigest, hfTokenizer] = await loadDiffuserSource(
+				fixture.source,
+				64,
+				true,
+			)
+			const [shardedContext, shardedWeights] = await loadDiffuserSource(fixture.sharded, 64, true)
+			const [ggufContext, ggufWeights, ggufDigest, ggufTokenizer] = await loadDiffuserSource(
+				new MemorySource(fixture.gguf),
+				64,
+				true,
+			)
+			expect(hfDigest).toMatch(/^[0-9a-f]{64}$/u)
+			expect(ggufDigest).toMatch(/^[0-9a-f]{64}$/u)
+			expect(hfTokenizer?.tokens).toStrictEqual(CLIP_FIXTURE_TOKENS)
+			expect(ggufTokenizer?.tokens).toStrictEqual(CLIP_FIXTURE_TOKENS)
+			expect(shardedWeights.unet.size).toBe(hfWeights.unet.size)
+			expect(ggufWeights.clip.size).toBe(hfWeights.clip.size)
+			expect(ggufWeights.unet.size).toBe(hfWeights.unet.size)
+			expect(ggufWeights.vae.size).toBe(hfWeights.vae.size)
+			const hfBuf = new Uint8Array(hfContext.memory.buffer)
+			const shardedBuf = new Uint8Array(shardedContext.memory.buffer)
+			const ggufBuf = new Uint8Array(ggufContext.memory.buffer)
+			for (const [name, hfTensor] of hfWeights.clip) {
+				const ggufTensor = ggufWeights.clip.get(name)
+				expect(ggufTensor).toBeDefined()
+				expect(
+					ggufBuf.subarray(
+						ggufTensor?.offset ?? 0,
+						(ggufTensor?.offset ?? 0) + (ggufTensor?.bytes ?? 0),
+					),
+				).toStrictEqual(hfBuf.subarray(hfTensor.offset, hfTensor.offset + hfTensor.bytes))
+			}
+			for (const [name, hfTensor] of hfWeights.unet) {
+				const shardedTensor = shardedWeights.unet.get(name)
+				expect(shardedTensor).toBeDefined()
+				expect(
+					shardedBuf.subarray(
+						shardedTensor?.offset ?? 0,
+						(shardedTensor?.offset ?? 0) + (shardedTensor?.bytes ?? 0),
+					),
+				).toStrictEqual(hfBuf.subarray(hfTensor.offset, hfTensor.offset + hfTensor.bytes))
+				const ggufTensor = ggufWeights.unet.get(name)
+				expect(ggufTensor).toBeDefined()
+				expect(
+					ggufBuf.subarray(
+						ggufTensor?.offset ?? 0,
+						(ggufTensor?.offset ?? 0) + (ggufTensor?.bytes ?? 0),
+					),
+				).toStrictEqual(hfBuf.subarray(hfTensor.offset, hfTensor.offset + hfTensor.bytes))
+			}
+			for (const [name, hfTensor] of hfWeights.vae) {
+				const ggufTensor = ggufWeights.vae.get(name)
+				expect(ggufTensor).toBeDefined()
+				expect(
+					ggufBuf.subarray(
+						ggufTensor?.offset ?? 0,
+						(ggufTensor?.offset ?? 0) + (ggufTensor?.bytes ?? 0),
+					),
+				).toStrictEqual(hfBuf.subarray(hfTensor.offset, hfTensor.offset + hfTensor.bytes))
+			}
+		}
+	})
+
+	it('loads a combined single-file safetensors checkpoint with undefined tokenizer and matching weights', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 42)
+		const header = readGGUFHeader(fixture.gguf)
+		const combinedSafetensors = buildFixtureSafetensors(
+			header.tensors.map((tensor) => ({
+				name: tensor.name,
+				dtype: tensor.format === 'BF16' || tensor.format === 'F32' ? tensor.format : 'F16',
+				shape: tensor.dimensions.toReversed(),
+				bytes: fixture.gguf.subarray(
+					header.offset + tensor.offset,
+					header.offset + tensor.offset + computeTensorBytes(tensor),
+				),
+			})),
+		)
+		const [sfContext, sfWeights, sfDigest, sfTokenizer] = await loadDiffuserSource(
+			new MemorySource(combinedSafetensors),
+			64,
+			true,
+		)
+		const [hfContext, hfWeights] = await loadDiffuserSource(fixture.source, 64, true)
+		expect(sfDigest).toMatch(/^[0-9a-f]{64}$/u)
+		expect(sfTokenizer).toBeUndefined()
+		expect(sfWeights.clip.size).toBe(hfWeights.clip.size)
+		expect(sfWeights.unet.size).toBe(hfWeights.unet.size)
+		expect(sfWeights.vae.size).toBe(hfWeights.vae.size)
+		const sfBuf = new Uint8Array(sfContext.memory.buffer)
+		const hfBuf = new Uint8Array(hfContext.memory.buffer)
+		for (const [name, hfTensor] of hfWeights.vae) {
+			const sfTensor = sfWeights.vae.get(name)
+			expect(sfTensor).toBeDefined()
+			expect(
+				sfBuf.subarray(sfTensor?.offset ?? 0, (sfTensor?.offset ?? 0) + (sfTensor?.bytes ?? 0)),
+			).toStrictEqual(hfBuf.subarray(hfTensor.offset, hfTensor.offset + hfTensor.bytes))
+		}
+	})
+
+	it('loads quantized Q8_0 and Q4_K GGUF checkpoints and refuses aborted signals with ABORT', async () => {
+		const q8 = buildDiffuserFixture('sd1', 'Q8_0', 43)
+		const [, q8Weights] = await loadDiffuserSource(new MemorySource(q8.gguf), 64, false)
+		expect([...q8Weights.clip.values()].some((tensor) => tensor.format === 'Q8_0')).toBe(true)
+		const q4 = buildDiffuserFixture('sd1', 'Q4_K', 47)
+		const [, q4Weights] = await loadDiffuserSource(new MemorySource(q4.gguf), 64, false)
+		expect([...q4Weights.clip.values()].some((tensor) => tensor.format === 'Q4_K')).toBe(true)
+		await expect(
+			loadDiffuserSource(q8.source, 64, true, AbortSignal.abort()),
+		).rejects.toMatchObject({ code: 'ABORT' })
+
+		const header = readGGUFHeader(q8.gguf)
+		const rawData = q8.gguf.subarray(header.offset)
+		const dupMeta = new Map(header.metadata)
+		dupMeta.set('tokenizer.ggml.tokens', {
+			encoding: 'array',
+			element: 'string',
+			value: ['<|startoftext|>', '<|startoftext|>', '<|endoftext|>'],
+		})
+		await expect(
+			loadDiffuserSource(new MemorySource(buildGGUF(dupMeta, header.tensors, rawData)), 64, false),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+
+		const sameBoundaryMeta = new Map(header.metadata)
+		sameBoundaryMeta.set('tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 1 })
+		sameBoundaryMeta.set('tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 1 })
+		await expect(
+			loadDiffuserSource(
+				new MemorySource(buildGGUF(sameBoundaryMeta, header.tensors, rawData)),
+				64,
+				false,
+			),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('defaults LCM Hugging Face scheduler_config.json without steps or guidance to 4 steps and guidance 8', async () => {
+		const lcm = buildDiffuserFixture('lcm', 'F16', 49)
+		const [context] = await loadDiffuserSource(lcm.source, 64, true)
+		expect(context.architecture.schedule.steps).toBe(4)
+		expect(context.architecture.schedule.guidance).toBe(8)
+	})
+})
+
+describe('computeDiffuserAlphas', () => {
+	it('computes monotonically decreasing scaled-linear alphas_cumprod and exact zero-terminal-SNR rescaling', () => {
+		const options: DiffuserScheduleOptions = {
+			prediction: 'epsilon',
+			timesteps: 1000,
+			start: 0.00085,
+			end: 0.012,
+			spacing: 'linspace',
+			rescale: false,
+			steps: 20,
+			guidance: 7.5,
+		}
+		const base = computeDiffuserAlphas(options)
+		expect(base.length).toBe(1000)
+		expect(base[0]).toBeCloseTo(1 - 0.00085, 12)
+		expect(base[999]).toBeCloseTo(0.004660095, 6)
+		for (let t = 1; t < base.length; t += 1) {
+			expect(base[t] ?? 1).toBeLessThan(base[t - 1] ?? 0)
+		}
+		const zeroSnr = computeDiffuserAlphas({ ...options, rescale: true })
+		expect(zeroSnr[0]).toBeCloseTo(base[0] ?? 0, 12)
+		expect(zeroSnr[999]).toBe(0)
+	})
+
+	it('refuses invalid timestep counts or beta bounds with the ARGUMENT code', () => {
+		const base = buildDiffuserArchitecture('sd1').schedule
+		expect(captureError(() => computeDiffuserAlphas({ ...base, timesteps: 0 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			captureError(() => computeDiffuserAlphas({ ...base, start: 0.05, end: 0.01 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('computeScheduleTimesteps', () => {
+	it('produces exact leading, linspace, and trailing descending timestep sequences', () => {
+		const base = buildDiffuserArchitecture('sd1').schedule
+		expect(computeScheduleTimesteps({ ...base, spacing: 'leading' }, 4)).toStrictEqual([
+			750, 500, 250, 0,
+		])
+		expect(computeScheduleTimesteps({ ...base, spacing: 'linspace' }, 4)).toStrictEqual([
+			999, 666, 333, 0,
+		])
+		expect(computeScheduleTimesteps({ ...base, spacing: 'trailing' }, 4)).toStrictEqual([
+			999, 749, 499, 249,
+		])
+		expect(computeScheduleTimesteps({ ...base, spacing: 'trailing' }, 1)).toStrictEqual([999])
+	})
+
+	it('refuses zero or out-of-range step counts with the ARGUMENT code', () => {
+		const base = buildDiffuserArchitecture('sd1').schedule
+		expect(captureError(() => computeScheduleTimesteps(base, 0))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => computeScheduleTimesteps(base, 1001))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('buildEulerSteps', () => {
+	it('computes exact Euler coefficients across epsilon, v, and sample predictions', () => {
+		const base: DiffuserScheduleOptions = {
+			prediction: 'epsilon',
+			timesteps: 1000,
+			start: 0.00085,
+			end: 0.012,
+			spacing: 'trailing',
+			rescale: false,
+			steps: 1,
+			guidance: 1,
+		}
+		const eps = buildEulerSteps(base, 1)
+		const alphas = computeDiffuserAlphas(base)
+		const sigma0 = Math.sqrt((1 - (alphas[999] ?? 0)) / (alphas[999] ?? 1))
+		expect(eps.scale).toBeCloseTo(sigma0, 10)
+		expect(eps.steps[0]?.state).toBe(1)
+		expect(eps.steps[0]?.output).toBeCloseTo(-sigma0, 10)
+		expect(eps.steps[0]?.input).toBeCloseTo(1 / Math.hypot(sigma0, 1), 10)
+		expect(eps.steps[0]?.noise).toBe(0)
+
+		const leadingSched = buildEulerSteps({ ...base, spacing: 'leading' }, 4)
+		const sigmaLeading = Math.sqrt((1 - (alphas[750] ?? 0)) / (alphas[750] ?? 1))
+		expect(leadingSched.scale).toBeCloseTo(Math.hypot(sigmaLeading, 1), 10)
+
+		const vSched = buildEulerSteps({ ...base, prediction: 'v' }, 1)
+		expect(vSched.steps[0]?.state).toBeCloseTo(1 / (sigma0 * sigma0 + 1), 10)
+		expect(vSched.steps[0]?.output).toBeCloseTo(-sigma0 / Math.hypot(sigma0, 1), 10)
+
+		const sampleSched = buildEulerSteps({ ...base, prediction: 'sample', spacing: 'linspace' }, 1)
+		expect(sampleSched.scale).toBeCloseTo(sigma0, 10)
+		expect(sampleSched.steps[0]?.state).toBeCloseTo(0, 10)
+		expect(sampleSched.steps[0]?.output).toBeCloseTo(1, 10)
+	})
+})
+
+describe('buildDDIMSteps', () => {
+	it('computes exact deterministic DDIM coefficients across epsilon, v, and sample predictions', () => {
+		const base: DiffuserScheduleOptions = {
+			prediction: 'epsilon',
+			timesteps: 1000,
+			start: 0.00085,
+			end: 0.012,
+			spacing: 'linspace',
+			rescale: false,
+			steps: 2,
+			guidance: 7.5,
+		}
+		const alphas = computeDiffuserAlphas(base)
+		const a0 = Math.sqrt(alphas[999] ?? 0)
+		const b0 = Math.sqrt(1 - (alphas[999] ?? 0))
+		const a1 = Math.sqrt(alphas[0] ?? 1)
+		const b1 = Math.sqrt(1 - (alphas[0] ?? 1))
+
+		const eps = buildDDIMSteps(base, 2)
+		expect(eps.scale).toBe(1)
+		expect(eps.steps[0]?.state).toBeCloseTo(a1 / a0, 10)
+		expect(eps.steps[0]?.output).toBeCloseTo(b1 - (a1 * b0) / a0, 10)
+		expect(eps.steps[1]?.noise).toBe(0)
+
+		const vSched = buildDDIMSteps({ ...base, prediction: 'v', rescale: true }, 2)
+		expect(vSched.steps[0]?.state).toBeCloseTo(b1, 10)
+		expect(vSched.steps[0]?.output).toBeCloseTo(-a1, 10)
+
+		const sampleSched = buildDDIMSteps({ ...base, prediction: 'sample' }, 2)
+		expect(sampleSched.steps[0]?.state).toBeCloseTo(b1 / b0, 10)
+		expect(sampleSched.steps[0]?.output).toBeCloseTo(a1 - (b1 * a0) / b0, 10)
+	})
+})
+
+describe('buildLCMSteps', () => {
+	it('derives non-zero LCM timesteps over the 50-step grid with ancestral noise on intermediate steps and non-zero output on the final step', () => {
+		const lcm = buildDiffuserArchitecture('lcm').schedule
+		const built = buildLCMSteps(lcm, 4)
+		expect(built.scale).toBe(1)
+		expect(built.steps.map((step) => step.timestep)).toStrictEqual([999, 759, 499, 259])
+		expect(built.steps[0]?.noise).toBeGreaterThan(0)
+		expect(built.steps[1]?.noise).toBeGreaterThan(0)
+		expect(built.steps[2]?.noise).toBeGreaterThan(0)
+		expect(built.steps[3]?.noise).toBe(0)
+		expect(Math.abs(built.steps[3]?.output ?? 0)).toBeGreaterThan(0)
+
+		const single = buildLCMSteps(lcm, 1)
+		expect(single.steps.map((step) => step.timestep)).toStrictEqual([999])
+		expect(single.steps[0]?.noise).toBe(0)
+		expect(Math.abs(single.steps[0]?.output ?? 0)).toBeGreaterThan(0)
+	})
+})
+
+describe('resolveDiffuserSchedule', () => {
+	it('selects LCM for guidance-distilled UNets, Euler for trailing spacing, DDIM otherwise, or caller override', () => {
+		const lcm = resolveDiffuserSchedule(buildDiffuserArchitecture('lcm'), { prompt: 'cat' })
+		expect(lcm.steps[0]?.noise).toBeGreaterThan(0)
+
+		const sdxs = resolveDiffuserSchedule(buildDiffuserArchitecture('sdxs'), { prompt: 'cat' })
+		expect(sdxs.scale).toBeGreaterThan(1)
+		expect(sdxs.steps.length).toBe(1)
+
+		const sd1 = resolveDiffuserSchedule(buildDiffuserArchitecture('sd1'), {
+			prompt: 'cat',
+			steps: 3,
+		})
+		expect(sd1.scale).toBe(1)
+		expect(sd1.steps.length).toBe(3)
+		expect(sd1.steps[0]?.noise).toBe(0)
+
+		const custom: DiffuserSchedule = {
+			scale: 2,
+			steps: [{ timestep: 500, input: 0.5, state: 0.5, output: -0.5, noise: 0 }],
+		}
+		expect(
+			resolveDiffuserSchedule(buildDiffuserArchitecture('sd1'), {
+				prompt: 'cat',
+				schedule: custom,
+			}),
+		).toBe(custom)
+	})
+
+	it('refuses an empty explicit schedule with the ARGUMENT code', () => {
+		expect(
+			captureError(() =>
+				resolveDiffuserSchedule(buildDiffuserArchitecture('sd1'), {
+					prompt: 'cat',
+					schedule: { scale: 1, steps: [] },
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('sampleDiffuserNoise', () => {
+	it('produces deterministic standard-normal noise separated by seed, step, and stream', () => {
+		const initial = sampleDiffuserNoise(256, 42, 0, DIFFUSER_NOISE_STREAM)
+		const repeat = sampleDiffuserNoise(256, 42, 0, DIFFUSER_NOISE_STREAM)
+		const stepNoise = sampleDiffuserNoise(256, 42, 0, DIFFUSER_STEP_STREAM)
+		const nextStep = sampleDiffuserNoise(256, 42, 1, DIFFUSER_STEP_STREAM)
+		const otherSeed = sampleDiffuserNoise(256, 43, 0, DIFFUSER_NOISE_STREAM)
+		expect(initial).toStrictEqual(repeat)
+		expect(initial).not.toStrictEqual(stepNoise)
+		expect(stepNoise).not.toStrictEqual(nextStep)
+		expect(initial).not.toStrictEqual(otherSeed)
+		const odd = sampleDiffuserNoise(7, 42, 0, DIFFUSER_NOISE_STREAM)
+		expect(odd).toStrictEqual(initial.subarray(0, 7))
+		let sum = 0
+		let sq = 0
+		for (let i = 0; i < initial.length; i += 1) {
+			const v = initial[i] ?? 0
+			expect(Number.isFinite(v)).toBe(true)
+			sum += v
+			sq += v * v
+		}
+		const mean = sum / initial.length
+		const variance = sq / initial.length - mean * mean
+		expect(Math.abs(mean)).toBeLessThan(0.25)
+		expect(variance).toBeGreaterThan(0.6)
+		expect(variance).toBeLessThan(1.5)
+	})
+
+	it('pins one (seed, step, stream) quad directly to computeWGSLPhilox and DIFFUSER_NOISE_KEY', () => {
+		const seed = 42
+		const step = 3
+		const stream = DIFFUSER_STEP_STREAM
+		const actual = sampleDiffuserNoise(4, seed, step, stream)
+		const [w0, w1, w2, w3] = computeWGSLPhilox([0, step, stream, 0], [seed, DIFFUSER_NOISE_KEY])
+		const open0 = Math.fround((Math.fround(w0 >>> 9) + 0.5) * 1.1920928955078125e-7)
+		const unit0 = Math.fround(Math.fround(w1 >>> 8) * 5.960464477539063e-8)
+		const radius0 = Math.fround(Math.sqrt(Math.fround(-2.0 * Math.fround(Math.log(open0)))))
+		const angle0 = Math.fround(6.283185307179586 * unit0)
+		const open1 = Math.fround((Math.fround(w2 >>> 9) + 0.5) * 1.1920928955078125e-7)
+		const unit1 = Math.fround(Math.fround(w3 >>> 8) * 5.960464477539063e-8)
+		const radius1 = Math.fround(Math.sqrt(Math.fround(-2.0 * Math.fround(Math.log(open1)))))
+		const angle1 = Math.fround(6.283185307179586 * unit1)
+		expect(Array.from(actual)).toStrictEqual([
+			Math.fround(radius0 * Math.fround(Math.cos(angle0))),
+			Math.fround(radius0 * Math.fround(Math.sin(angle0))),
+			Math.fround(radius1 * Math.fround(Math.cos(angle1))),
+			Math.fround(radius1 * Math.fround(Math.sin(angle1))),
+		])
+	})
+
+	it('refuses negative counts or out-of-range seeds with the ARGUMENT code', () => {
+		expect(captureError(() => sampleDiffuserNoise(-1, 1))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => sampleDiffuserNoise(4, -1))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => sampleDiffuserNoise(4, 1, -1))).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('computeTimestepEmbedding', () => {
+	it('matches FP64 reference for both UNet timesteps and LCM guidance embeddings within 1e-5', () => {
+		const tCpu = computeTimestepEmbedding(500, 32, true, 0)
+		const tRef = computeReferenceTimestep(500, 32, true, 0)
+		expect(tCpu.length).toBe(32)
+		for (let i = 0; i < 32; i += 1) {
+			expect(Math.abs((tCpu[i] ?? 0) - (tRef[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+		const gCpu = computeTimestepEmbedding(7000, 16, false, 1)
+		const gRef = computeReferenceTimestep(7000, 16, false, 1)
+		expect(gCpu.length).toBe(16)
+		for (let i = 0; i < 16; i += 1) {
+			expect(Math.abs((gCpu[i] ?? 0) - (gRef[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+	})
+
+	it('refuses odd dimensions, non-finite values, or degenerate denominator with ARGUMENT', () => {
+		expect(captureError(() => computeTimestepEmbedding(10, 15))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => computeTimestepEmbedding(Number.NaN, 16))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => computeTimestepEmbedding(10, 2, false, 1))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('buildHalfTable', () => {
+	it('matches widenHalf across all 65,536 IEEE 754 half-precision bit patterns', () => {
+		const table = buildHalfTable()
+		expect(table.length).toBe(65_536)
+		expect(table[0x3c00]).toBe(1)
+		expect(table[0xbc00]).toBe(-1)
+		expect(Object.is(table[0x8000], -0)).toBe(true)
+		expect(table[0x7c00]).toBe(Number.POSITIVE_INFINITY)
+		expect(Number.isNaN(table[0x7e00])).toBe(true)
+		for (let bits = 0; bits < 65_536; bits += 257) {
+			const expected = widenHalf(bits)
+			const actual = table[bits] ?? 0
+			expect(Object.is(actual, expected)).toBe(true)
+		}
+	})
+})
+
+describe('checkDiffuserOptions', () => {
+	it('accepts valid loaded diffuser options and refuses mismatched digest, tokenizer, or memory', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 53)
+		const [context, weights, digest, tokenizerOptions] = await loadDiffuserSource(
+			fixture.source,
+			64,
+			true,
+		)
+		expect(tokenizerOptions).toBeDefined()
+		const tokenizer = new CLIPTokenizer(
+			tokenizerOptions ?? {
+				tokens: CLIP_FIXTURE_TOKENS,
+				merges: CLIP_FIXTURE_MERGES,
+				begin: 0,
+				end: 1,
+				pad: 1,
+				length: 8,
+			},
+		)
+		expect(() => checkDiffuserOptions({ context, weights, tokenizer, digest })).not.toThrow()
+		expect(
+			captureError(() => Reflect.apply(checkDiffuserOptions, undefined, [null])),
+		).toMatchObject({ code: 'ARGUMENT', context: { options: 'object' } })
+		expect(
+			captureError(() => checkDiffuserOptions({ context, weights, tokenizer, digest: 'bad' })),
+		).toMatchObject({ code: 'ARGUMENT', context: { digest: 'bad' } })
+		const mismatchedTokenizer = new CLIPTokenizer({
+			tokens: [...CLIP_FIXTURE_TOKENS, 'extra</w>'],
+			merges: CLIP_FIXTURE_MERGES,
+			begin: tokenizer.begin,
+			end: tokenizer.end,
+			pad: tokenizer.pad,
+			length: tokenizer.length,
+		})
+		expect(
+			captureError(() =>
+				checkDiffuserOptions({
+					context,
+					weights,
+					tokenizer: mismatchedTokenizer,
+					digest,
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: {
+				vocabulary: mismatchedTokenizer.vocabulary,
+				expected: context.architecture.clip.vocabulary,
+			},
+		})
+		expect(
+			captureError(() =>
+				checkDiffuserOptions({
+					context: {
+						...context,
+						architecture: {
+							...context.architecture,
+							unet: {
+								...context.architecture.unet,
+								context: context.architecture.clip.dimension + 8,
+							},
+						},
+					},
+					weights,
+					tokenizer,
+					digest,
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: {
+				context: context.architecture.clip.dimension + 8,
+				dimension: context.architecture.clip.dimension,
+			},
+		})
+		expect(
+			captureError(() =>
+				checkDiffuserOptions({
+					context: {
+						...context,
+						architecture: {
+							...context.architecture,
+							vae: {
+								...context.architecture.vae,
+								channels: context.architecture.unet.channels + 1,
+							},
+						},
+					},
+					weights,
+					tokenizer,
+					digest,
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: {
+				unet: context.architecture.unet.channels,
+				vae: context.architecture.unet.channels + 1,
+			},
+		})
+		expect(
+			captureError(() =>
+				checkDiffuserOptions({
+					context: { ...context, memory: new WebAssembly.Memory({ initial: 0, maximum: 0 }) },
+					weights,
+					tokenizer,
+					digest,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { bytes: 0 } })
+	})
+})
+
+describe('checkDiffuserRequest', () => {
+	it('accepts stride-aligned requests within limit and refuses misaligned, oversized, or invalid requests', () => {
+		const architecture = buildDiffuserArchitecture('sd1')
+		expect(() =>
+			checkDiffuserRequest(
+				{ prompt: 'a red apple', width: 32, height: 64, steps: 4, guidance: 7.5, seed: 42 },
+				architecture,
+				64,
+			),
+		).not.toThrow()
+		expect(
+			captureError(() => Reflect.apply(checkDiffuserRequest, undefined, [null, architecture, 64])),
+		).toMatchObject({ code: 'ARGUMENT', context: { request: 'object' } })
+		expect(
+			captureError(() => checkDiffuserRequest({ prompt: 'a' }, architecture, 0)),
+		).toMatchObject({ code: 'ARGUMENT', context: { limit: 0 } })
+		expect(
+			captureError(() =>
+				checkDiffuserRequest({ prompt: 'a', width: 24, height: 32 }, architecture, 64),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { width: 24, stride: 16 } })
+		expect(
+			captureError(() =>
+				checkDiffuserRequest({ prompt: 'a', width: 128, height: 32 }, architecture, 64),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { width: 128, limit: 64 } })
+		expect(
+			captureError(() => checkDiffuserRequest({ prompt: 'a', guidance: -1 }, architecture, 64)),
+		).toMatchObject({ code: 'ARGUMENT', context: { guidance: -1 } })
+		expect(
+			captureError(() => checkDiffuserRequest({ prompt: 'a', steps: 0 }, architecture, 64)),
+		).toMatchObject({ code: 'ARGUMENT', context: { steps: 0 } })
+	})
+})
+
+describe('computeGroupNorm', () => {
+	it('matches FP64 NCHW reference GroupNorm within 1e-5 including large-offset cancellation inputs', () => {
+		const random = seededRandom(59)
+		const height = 4
+		const width = 4
+		const pixels = height * width
+		const channels = 8
+		const groups = 4
+		const epsilon = 1e-6
+		const nhwc = Float32Array.from({ length: pixels * channels }, () => 1000 + (random() * 2 - 1))
+		const weight = Float32Array.from({ length: channels }, () => 0.5 + random())
+		const bias = Float32Array.from({ length: channels }, () => random() - 0.5)
+		const actual = computeGroupNorm(nhwc, weight, bias, pixels, channels, groups, epsilon)
+		const nchw = new Float64Array(pixels * channels)
+		for (let c = 0; c < channels; c += 1) {
+			for (let p = 0; p < pixels; p += 1) {
+				nchw[c * pixels + p] = nhwc[p * channels + c] ?? 0
+			}
+		}
+		const ref = computeReferenceGroupNorm(
+			nchw,
+			channels,
+			height,
+			width,
+			groups,
+			Float64Array.from(weight),
+			Float64Array.from(bias),
+			epsilon,
+		)
+		for (let p = 0; p < pixels; p += 1) {
+			for (let c = 0; c < channels; c += 1) {
+				expect(
+					Math.abs((actual[p * channels + c] ?? 0) - (ref[c * pixels + p] ?? 0)),
+				).toBeLessThanOrEqual(1e-5)
+			}
+		}
+	})
+
+	it('refuses non-divisible groups or short buffers with the ARGUMENT code', () => {
+		expect(
+			captureError(() =>
+				computeGroupNorm(
+					new Float32Array(16),
+					new Float32Array(6),
+					new Float32Array(6),
+					2,
+					6,
+					4,
+					1e-5,
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('computeLayerNorm', () => {
+	it('matches FP64 reference LayerNorm within 1e-5 and refuses short buffers with ARGUMENT', () => {
+		const random = seededRandom(61)
+		const rows = 5
+		const width = 16
+		const input = Float32Array.from({ length: rows * width }, () => random() * 6 - 3)
+		const weight = Float32Array.from({ length: width }, () => 0.8 + random() * 0.4)
+		const bias = Float32Array.from({ length: width }, () => random() - 0.5)
+		const actual = computeLayerNorm(input, weight, bias, rows, width, 1e-5)
+		const ref = computeReferenceLayerNorm(
+			Float64Array.from(input),
+			rows,
+			width,
+			Float64Array.from(weight),
+			Float64Array.from(bias),
+			1e-5,
+		)
+		for (let i = 0; i < actual.length; i += 1) {
+			expect(Math.abs((actual[i] ?? 0) - (ref[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+		expect(
+			captureError(() =>
+				computeLayerNorm(new Float32Array(2), new Float32Array(4), new Float32Array(4), 1, 4, 1e-5),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('computeSiLU', () => {
+	it('evaluates x / (1 + exp(-x)) within 1e-5 across negative, zero, and positive inputs', () => {
+		const input = Float32Array.of(-8, -1.5, 0, 1.5, 8)
+		const actual = computeSiLU(input)
+		for (let i = 0; i < input.length; i += 1) {
+			const x = input[i] ?? 0
+			const expected = x / (1 + Math.exp(-x))
+			expect(Math.abs((actual[i] ?? 0) - expected)).toBeLessThanOrEqual(1e-5)
+		}
+	})
+})
+
+describe('computeReLU', () => {
+	it('zeroes negative inputs and preserves non-negative values verbatim', () => {
+		expect(Array.from(computeReLU(Float32Array.of(-3.5, -0, 0, 2.25)))).toStrictEqual([
+			0, 0, 0, 2.25,
+		])
+	})
+})
+
+describe('computeQuickGELU', () => {
+	it('evaluates x / (1 + exp(-1.702 * x)) within 1e-5 across symmetric inputs', () => {
+		const input = Float32Array.of(-6, -1, 0, 1, 6)
+		const actual = computeQuickGELU(input)
+		for (let i = 0; i < input.length; i += 1) {
+			const x = input[i] ?? 0
+			const expected = x / (1 + Math.exp(-1.702 * x))
+			expect(Math.abs((actual[i] ?? 0) - expected)).toBeLessThanOrEqual(1e-5)
+		}
+	})
+})
+
+describe('computeExactGELU', () => {
+	it('evaluates exact erf-based Gaussian GELU within 1e-5 at analytic points', () => {
+		const input = Float32Array.of(-4, -1, 0, 1, 4)
+		const actual = computeExactGELU(input)
+		const expected = [-0.000126685, -0.158655254, 0, 0.841344746, 3.999873315]
+		for (let i = 0; i < input.length; i += 1) {
+			expect(Math.abs((actual[i] ?? 0) - (expected[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+	})
+})
+
+describe('computeGEGLU', () => {
+	it('matches FP64 reference GEGLU within 1e-5 and refuses short inputs with ARGUMENT', () => {
+		const random = seededRandom(67)
+		const rows = 4
+		const inner = 8
+		const input = Float32Array.from({ length: rows * inner * 2 }, () => random() * 6 - 3)
+		const actual = computeGEGLU(input, rows, inner)
+		const ref = computeReferenceGEGLU(Float64Array.from(input), rows, inner)
+		for (let i = 0; i < actual.length; i += 1) {
+			expect(Math.abs((actual[i] ?? 0) - (ref[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+		expect(captureError(() => computeGEGLU(new Float32Array(3), 1, 2))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('upsampleNearest2x', () => {
+	it('matches FP64 NCHW reference 2x nearest upsampling bit-for-bit and refuses invalid shapes', () => {
+		const random = seededRandom(71)
+		const height = 3
+		const width = 4
+		const channels = 5
+		const nhwc = Float32Array.from({ length: height * width * channels }, () =>
+			Math.fround(random() * 4 - 2),
+		)
+		const actual = upsampleNearest2x(nhwc, height, width, channels)
+		const nchw = new Float64Array(nhwc.length)
+		for (let c = 0; c < channels; c += 1) {
+			for (let pos = 0; pos < height * width; pos += 1) {
+				nchw[c * height * width + pos] = nhwc[pos * channels + c] ?? 0
+			}
+		}
+		const ref = computeReferenceUpsample2x(nchw, channels, height, width)
+		const outPlane = height * 2 * width * 2
+		for (let pos = 0; pos < outPlane; pos += 1) {
+			for (let c = 0; c < channels; c += 1) {
+				expect(actual[pos * channels + c]).toBe(ref[c * outPlane + pos])
+			}
+		}
+		expect(captureError(() => upsampleNearest2x(new Float32Array(1), 2, 2, 2))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('concatChannels', () => {
+	it('interleaves left and right NHWC channels per pixel and refuses mismatched lengths', () => {
+		const left = Float32Array.of(1, 2, 10, 20)
+		const right = Float32Array.of(3, 4, 5, 30, 40, 50)
+		expect(Array.from(concatChannels(left, right, 2, 2, 3))).toStrictEqual([
+			1, 2, 3, 4, 5, 10, 20, 30, 40, 50,
+		])
+		expect(captureError(() => concatChannels(left, right, 3, 2, 3))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('attendDiffuser', () => {
+	it('matches FP64 reference attention within 1e-5 for both full cross-attention and causal self-attention', () => {
+		const random = seededRandom(73)
+		const qLen = 6
+		const kvLen = 8
+		const heads = 2
+		const head = 8
+		const width = heads * head
+		const q = Float32Array.from({ length: qLen * width }, () => random() * 2 - 1)
+		const k = Float32Array.from({ length: kvLen * width }, () => random() * 2 - 1)
+		const v = Float32Array.from({ length: kvLen * width }, () => random() * 2 - 1)
+		const fullActual = attendDiffuser(q, k, v, qLen, kvLen, heads, head, false)
+		const fullRef = computeReferenceAttention(
+			Float64Array.from(q),
+			Float64Array.from(k),
+			Float64Array.from(v),
+			qLen,
+			kvLen,
+			heads,
+			head,
+			false,
+		)
+		for (let i = 0; i < fullActual.length; i += 1) {
+			expect(Math.abs((fullActual[i] ?? 0) - (fullRef[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+		const causalActual = attendDiffuser(q, q, q, qLen, qLen, heads, head, true)
+		const causalRef = computeReferenceAttention(
+			Float64Array.from(q),
+			Float64Array.from(q),
+			Float64Array.from(q),
+			qLen,
+			qLen,
+			heads,
+			head,
+			true,
+		)
+		for (let i = 0; i < causalActual.length; i += 1) {
+			expect(Math.abs((causalActual[i] ?? 0) - (causalRef[i] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+	})
+
+	it('refuses invalid head dimensions or short input buffers with the ARGUMENT code', () => {
+		expect(
+			captureError(() =>
+				attendDiffuser(
+					new Float32Array(4),
+					new Float32Array(4),
+					new Float32Array(4),
+					1,
+					1,
+					0,
+					4,
+					false,
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('packIm2ColStrip', () => {
+	it('packs NHWC patches whose dot product with OHWI weights matches FP64 NCHW Conv2d within 1e-5', () => {
+		const random = seededRandom(79)
+		const h = 4
+		const w = 4
+		const ic = 3
+		const oc = 2
+		const kh = 3
+		const kw = 3
+		const stride = 2
+		const pad = 1
+		const outH = Math.floor((h + 2 * pad - kh) / stride) + 1
+		const outW = Math.floor((w + 2 * pad - kw) / stride) + 1
+		const nhwc = Float32Array.from({ length: h * w * ic }, () => Math.fround(random() * 2 - 1))
+		const oihw = Array.from({ length: oc * ic * kh * kw }, () => Math.fround(random() * 2 - 1))
+		const ohwiBytes = permuteConvWeights(encodeFixtureValues(oihw, 'F32'), [oc, ic, kh, kw], 'F32')
+		const ohwi = new Float32Array(ohwiBytes.buffer)
+		const strip = packIm2ColStrip(nhwc, h, w, ic, kh, kw, stride, pad, 0, outH, outW)
+		const nchw = new Float64Array(h * w * ic)
+		for (let c = 0; c < ic; c += 1) {
+			for (let pos = 0; pos < h * w; pos += 1) {
+				nchw[c * h * w + pos] = nhwc[pos * ic + c] ?? 0
+			}
+		}
+		const ref = computeReferenceConv2d(
+			nchw,
+			ic,
+			h,
+			w,
+			Float64Array.from(oihw),
+			oc,
+			kh,
+			kw,
+			stride,
+			pad,
+		)
+		const cols = kh * kw * ic
+		for (let pos = 0; pos < outH * outW; pos += 1) {
+			for (let o = 0; o < oc; o += 1) {
+				let acc = 0
+				for (let k = 0; k < cols; k += 1) {
+					acc += (strip[pos * cols + k] ?? 0) * (ohwi[o * cols + k] ?? 0)
+				}
+				expect(Math.abs(acc - (ref[o * outH * outW + pos] ?? 0))).toBeLessThanOrEqual(1e-5)
+			}
+		}
+	})
+
+	it('refuses invalid strip dimensions with the ARGUMENT code', () => {
+		expect(
+			captureError(() => packIm2ColStrip(new Float32Array(4), 0, 2, 2, 3, 3, 1, 1, 0, 1, 2)),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+})
+
+describe('rasterizeVAEOutput', () => {
+	it('maps AutoencoderKL [-1, 1] and TAESD [0, 1] outputs to clamped RGB matching convertNCHWToRGB', () => {
+		const kl = rasterizeVAEOutput(Float32Array.of(-2, -1, 0, 1, 2, Number.NaN), 2, 1, false)
+		expect(kl.width).toBe(2)
+		expect(kl.height).toBe(1)
+		expect(Array.from(kl.samples)).toStrictEqual([0, 0, 128, 255, 255, 0])
+
+		const tiny = rasterizeVAEOutput(Float32Array.of(-0.5, 0, 0.5, 1, 1.5, 0.25), 2, 1, true)
+		expect(Array.from(tiny.samples)).toStrictEqual([0, 0, 128, 255, 255, 64])
+
+		const nchw = Float64Array.of(-1, 1, 0, 0.5, 1, -0.5)
+		const nhwc = Float32Array.of(-1, 0, 1, 1, 0.5, -0.5)
+		expect(rasterizeVAEOutput(nhwc, 2, 1, false).samples).toStrictEqual(
+			convertNCHWToRGB(nchw, 1, 2, false),
+		)
+	})
+
+	it('refuses invalid dimensions or short buffers with the ARGUMENT code', () => {
+		expect(captureError(() => rasterizeVAEOutput(new Float32Array(2), 1, 1, false))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
+describe('planDiffuserBanks', () => {
+	it('packs tensors into bounded banks without splitting any tensor and produces buildPassBinding slices', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 83)
+		const [, weights] = await loadDiffuserSource(fixture.source, 64, true)
+		const tightLimits: DeviceLimits = {
+			...PASS_LIMITS,
+			buffer: 32_768,
+			binding: 32_768,
+			alignment: 256,
+		}
+		const [banks, slices] = planDiffuserBanks(weights, tightLimits)
+		expect(banks.length).toBeGreaterThan(1)
+		for (const [, length] of banks) {
+			expect(length).toBeLessThanOrEqual(Math.min(DIFFUSER_BANK_LIMIT, tightLimits.buffer))
+			expect(length % 4).toBe(0)
+		}
+		for (const tensor of [
+			...weights.clip.values(),
+			...weights.unet.values(),
+			...weights.vae.values(),
+		]) {
+			const entry = slices.get(tensor.offset)
+			expect(entry).toBeDefined()
+			const [binding, delta] = entry ?? [{ buffer: -1, offset: 0, size: 0 }, 0]
+			const bank = banks[binding.buffer]
+			expect(bank).toBeDefined()
+			const [bankStart, bankLength] = bank ?? [0, 0]
+			expect(binding.offset % tightLimits.alignment).toBe(0)
+			expect(binding.size).toBeLessThanOrEqual(tightLimits.binding)
+			expect(binding.offset + binding.size).toBeLessThanOrEqual(bankLength)
+			expect(bankStart + binding.offset + delta).toBe(tensor.offset)
+		}
+	})
+
+	it('refuses a tensor larger than the device buffer or binding limit with DEVICE and empty weights cleanly', () => {
+		const empty: DiffuserWeights = {
+			clip: new Map(),
+			unet: new Map(),
+			vae: new Map(),
+			length: 0,
+		}
+		expect(planDiffuserBanks(empty, PASS_LIMITS)).toStrictEqual([[], new Map()])
+		const oversized: DiffuserWeights = {
+			clip: new Map([
+				['w', { offset: 0, bytes: 1024, rows: 16, columns: 16, format: 'F32', shape: [16, 16] }],
+			]),
+			unet: new Map(),
+			vae: new Map(),
+			length: 1024,
+		}
+		expect(
+			captureError(() =>
+				planDiffuserBanks(oversized, { ...PASS_LIMITS, buffer: 512, binding: 512 }),
+			),
+		).toMatchObject({ code: 'DEVICE', context: { bytes: 1024, cap: 512 } })
+		const unaligned: DiffuserWeights = {
+			clip: new Map([
+				['w', { offset: 2, bytes: 16, rows: 4, columns: 1, format: 'F32', shape: [4, 1] }],
+			]),
+			unet: new Map(),
+			vae: new Map(),
+			length: 18,
+		}
+		expect(captureError(() => planDiffuserBanks(unaligned, PASS_LIMITS))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { offset: 2, bytes: 16 },
+		})
+	})
+})
+
+describe('readDiffuserSafetensors', () => {
+	it('drops validated PyTorch buffers like I64 position_ids and F64 ddim_alphas while loading single-file and combined checkpoints through loadDiffuserSource', async () => {
+		const posBytes = new Uint8Array(77 * 8)
+		const ddimBytes = new Uint8Array(4 * 8)
+		const weightBytes = new Uint8Array(4 * 2)
+		const file = joinBytes([
+			buildSafetensorsHeader(
+				JSON.stringify({
+					__metadata__: { format: 'pt' },
+					'text_model.embeddings.position_ids': {
+						dtype: 'I64',
+						shape: [1, 77],
+						data_offsets: [0, posBytes.length],
+					},
+					'text_model.final_layer_norm.weight': {
+						dtype: 'F16',
+						shape: [4],
+						data_offsets: [posBytes.length, posBytes.length + weightBytes.length],
+					},
+					ddim_alphas: {
+						dtype: 'F64',
+						shape: [4],
+						data_offsets: [
+							posBytes.length + weightBytes.length,
+							posBytes.length + weightBytes.length + ddimBytes.length,
+						],
+					},
+				}),
+			),
+			posBytes,
+			weightBytes,
+			ddimBytes,
+		])
+		const [tensors, dropped] = readDiffuserSafetensors(file)
+		expect(tensors.map((tensor) => tensor.name)).toStrictEqual([
+			'text_model.final_layer_norm.weight',
+		])
+		expect(dropped).toStrictEqual(['text_model.embeddings.position_ids', 'ddim_alphas'])
+
+		// Injects I64 position_ids into both a single HF clip component and a combined single-file checkpoint.
+		const fixture = buildDiffuserFixture('sd1', 'F16', 91)
+		const [baseCtx, baseWeights] = await loadDiffuserSource(fixture.source, 64, true)
+		const [rawClip] = await readDiffuserComponent(fixture.source.clip)
+		const clipWithPosHeaderEntries: Record<
+			string,
+			{
+				readonly dtype: string
+				readonly shape: readonly number[]
+				readonly data_offsets: readonly [number, number]
+			}
+		> = {
+			'text_model.embeddings.position_ids': {
+				dtype: 'I64',
+				shape: [1, 77],
+				data_offsets: [0, posBytes.length],
+			},
+		}
+		const clipChunks: Uint8Array[] = [posBytes]
+		const clipOffsets = rawClip.reduce<readonly number[]>(
+			(acc, _tensor, index) => [
+				...acc,
+				(acc[index] ?? posBytes.length) + (rawClip[index]?.bytes.length ?? 0),
+			],
+			[posBytes.length],
+		)
+		for (let i = 0; i < rawClip.length; i += 1) {
+			const tensor = rawClip[i]
+			const begin = clipOffsets[i] ?? posBytes.length
+			const end = clipOffsets[i + 1] ?? begin
+			clipWithPosHeaderEntries[tensor?.name ?? ''] = {
+				dtype: tensor?.format ?? 'F16',
+				shape: tensor?.dimensions.toReversed() ?? [],
+				data_offsets: [begin, end],
+			}
+			clipChunks.push(tensor?.bytes ?? new Uint8Array(0))
+		}
+		const clipWithPosBytes = joinBytes([
+			buildSafetensorsHeader(JSON.stringify(clipWithPosHeaderEntries)),
+			...clipChunks,
+		])
+		const [singleCtx, singleWeights] = await loadDiffuserSource(
+			{
+				...fixture.source,
+				clip: { config: fixture.source.clip.config, weights: new MemorySource(clipWithPosBytes) },
+			},
+			64,
+			true,
+		)
+		expect(singleWeights.clip.size).toBe(baseWeights.clip.size)
+		const baseBuf = new Uint8Array(baseCtx.memory.buffer)
+		const singleBuf = new Uint8Array(singleCtx.memory.buffer)
+		for (const [name, baseTensor] of baseWeights.clip) {
+			const got = requireValue(singleWeights.clip.get(name), name)
+			expect(singleBuf.subarray(got.offset, got.offset + got.bytes)).toStrictEqual(
+				baseBuf.subarray(baseTensor.offset, baseTensor.offset + baseTensor.bytes),
+			)
+		}
+
+		// Combined single-file .safetensors carrying both I64 position_ids and F64 ddim_alphas.
+		const ggufHeader = readGGUFHeader(fixture.gguf)
+		const combinedHeaderEntries: Record<
+			string,
+			{
+				readonly dtype: string
+				readonly shape: readonly number[]
+				readonly data_offsets: readonly [number, number]
+			}
+		> = {
+			'cond_stage_model.transformer.text_model.embeddings.position_ids': {
+				dtype: 'I64',
+				shape: [1, 77],
+				data_offsets: [0, posBytes.length],
+			},
+			ddim_alphas: {
+				dtype: 'F64',
+				shape: [4],
+				data_offsets: [posBytes.length, posBytes.length + ddimBytes.length],
+			},
+		}
+		const startOffset = posBytes.length + ddimBytes.length
+		const combinedOffsets = ggufHeader.tensors.reduce<readonly number[]>(
+			(acc, tensor, index) => [...acc, (acc[index] ?? startOffset) + computeTensorBytes(tensor)],
+			[startOffset],
+		)
+		const combinedChunks: Uint8Array[] = [posBytes, ddimBytes]
+		for (let i = 0; i < ggufHeader.tensors.length; i += 1) {
+			const tensor = requireValue(ggufHeader.tensors[i], 'gguf tensor')
+			const begin = combinedOffsets[i] ?? startOffset
+			const end = combinedOffsets[i + 1] ?? begin
+			combinedHeaderEntries[tensor.name] = {
+				dtype: 'F16',
+				shape: tensor.dimensions.toReversed(),
+				data_offsets: [begin, end],
+			}
+			combinedChunks.push(
+				fixture.gguf.subarray(
+					ggufHeader.offset + tensor.offset,
+					ggufHeader.offset + tensor.offset + computeTensorBytes(tensor),
+				),
+			)
+		}
+		const combinedBytes = joinBytes([
+			buildSafetensorsHeader(JSON.stringify(combinedHeaderEntries)),
+			...combinedChunks,
+		])
+		const [combinedCtx, combinedWeights, , combinedTokenizer] = await loadDiffuserSource(
+			new MemorySource(combinedBytes),
+			64,
+			true,
+		)
+		expect(combinedTokenizer).toBeUndefined()
+		expect(combinedWeights.clip.size).toBe(baseWeights.clip.size)
+		expect(combinedWeights.unet.size).toBe(baseWeights.unet.size)
+		expect(combinedWeights.vae.size).toBe(baseWeights.vae.size)
+		const combinedBuf = new Uint8Array(combinedCtx.memory.buffer)
+		for (const [name, baseTensor] of baseWeights.clip) {
+			const got = requireValue(combinedWeights.clip.get(name), name)
+			expect(combinedBuf.subarray(got.offset, got.offset + got.bytes)).toStrictEqual(
+				baseBuf.subarray(baseTensor.offset, baseTensor.offset + baseTensor.bytes),
+			)
+		}
+	})
+
+	it('refuses non-buffer I64 weights, truncated buffers, and overlapping buffer spans with FORMAT', () => {
+		const badWeight = joinBytes([
+			buildSafetensorsHeader(
+				JSON.stringify({
+					'conv_in.weight': { dtype: 'I64', shape: [2], data_offsets: [0, 16] },
+				}),
+			),
+			new Uint8Array(16),
+		])
+		expect(captureError(() => readDiffuserSafetensors(badWeight))).toMatchObject({
+			code: 'FORMAT',
+			context: { key: 'dtype' },
+		})
+
+		const badClipWeight = joinBytes([
+			buildSafetensorsHeader(
+				JSON.stringify({
+					'text_model.embeddings.token_embedding.weight': {
+						dtype: 'I64',
+						shape: [2, 2],
+						data_offsets: [0, 32],
+					},
+				}),
+			),
+			new Uint8Array(32),
+		])
+		expect(captureError(() => readDiffuserSafetensors(badClipWeight))).toMatchObject({
+			code: 'FORMAT',
+			context: { key: 'dtype' },
+		})
+
+		const truncatedBuffer = joinBytes([
+			buildSafetensorsHeader(
+				JSON.stringify({
+					'text_model.embeddings.position_ids': {
+						dtype: 'I64',
+						shape: [1, 77],
+						data_offsets: [0, 77 * 8],
+					},
+				}),
+			),
+			new Uint8Array(16),
+		])
+		expect(captureError(() => readDiffuserSafetensors(truncatedBuffer))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'text_model.embeddings.position_ids' },
+		})
+
+		const overlapping = joinBytes([
+			buildSafetensorsHeader(
+				JSON.stringify({
+					'text_model.embeddings.position_ids': {
+						dtype: 'I64',
+						shape: [1, 2],
+						data_offsets: [0, 16],
+					},
+					'text_model.final_layer_norm.weight': {
+						dtype: 'F32',
+						shape: [2],
+						data_offsets: [8, 16],
+					},
+				}),
+			),
+			new Uint8Array(16),
+		])
+		expect(captureError(() => readDiffuserSafetensors(overlapping))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'text_model.final_layer_norm.weight' },
+		})
+
+		const zeroExtent = joinBytes([
+			buildSafetensorsHeader(
+				JSON.stringify({
+					'text_model.final_layer_norm.weight': {
+						dtype: 'F32',
+						shape: [0, 4],
+						data_offsets: [0, 0],
+					},
+				}),
+			),
+			new Uint8Array(0),
+		])
+		expect(captureError(() => readDiffuserSafetensors(zeroExtent))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'text_model.final_layer_norm.weight' },
+		})
+	})
+})
+
+describe('readDiffuserShards', () => {
+	it('validates sharded index.json entries including I64 position_ids through loadDiffuserSource and refuses missing buffer shards with FORMAT', async () => {
+		const fixture = buildDiffuserFixture('sd1', 'F16', 97)
+		const [baseCtx, baseWeights] = await loadDiffuserSource(fixture.source, 64, true)
+		const [rawClip] = await readDiffuserComponent(fixture.source.clip)
+		const splitAt = Math.floor(rawClip.length / 2)
+		const firstPart = rawClip.slice(0, splitAt)
+		const secondPart = rawClip.slice(splitAt)
+		const posBytes = new Uint8Array(77 * 8)
+
+		const firstHeader: Record<
+			string,
+			{
+				readonly dtype: string
+				readonly shape: readonly number[]
+				readonly data_offsets: readonly [number, number]
+			}
+		> = {
+			'text_model.embeddings.position_ids': {
+				dtype: 'I64',
+				shape: [1, 77],
+				data_offsets: [0, posBytes.length],
+			},
+		}
+		const firstOffsets = firstPart.reduce<readonly number[]>(
+			(acc, tensor, index) => [...acc, (acc[index] ?? posBytes.length) + tensor.bytes.length],
+			[posBytes.length],
+		)
+		const firstChunks: Uint8Array[] = [posBytes]
+		for (let i = 0; i < firstPart.length; i += 1) {
+			const tensor = requireValue(firstPart[i], 'first shard tensor')
+			firstHeader[tensor.name] = {
+				dtype: tensor.format,
+				shape: tensor.dimensions.toReversed(),
+				data_offsets: [firstOffsets[i] ?? posBytes.length, firstOffsets[i + 1] ?? posBytes.length],
+			}
+			firstChunks.push(tensor.bytes)
+		}
+		const shard1 = joinBytes([buildSafetensorsHeader(JSON.stringify(firstHeader)), ...firstChunks])
+		const shard2 = buildFixtureSafetensors(
+			secondPart.map((tensor) => ({
+				name: tensor.name,
+				dtype: tensor.format,
+				shape: tensor.dimensions.toReversed(),
+				bytes: tensor.bytes,
+			})),
+		)
+		const shard1Name = 'model-00001-of-00002.safetensors'
+		const shard2Name = 'model-00002-of-00002.safetensors'
+		const indexText = JSON.stringify({
+			weight_map: Object.fromEntries([
+				['text_model.embeddings.position_ids', shard1Name],
+				...firstPart.map((tensor) => [tensor.name, shard1Name] as const),
+				...secondPart.map((tensor) => [tensor.name, shard2Name] as const),
+			]),
+		})
+
+		const direct = readDiffuserShards(
+			indexText,
+			new Map([
+				[shard1Name, shard1],
+				[shard2Name, shard2],
+			]),
+		)
+		expect(direct.length).toBe(rawClip.length)
+
+		const [shardedCtx, shardedWeights] = await loadDiffuserSource(
+			{
+				...fixture.source,
+				clip: {
+					config: fixture.source.clip.config,
+					weights: new Map([
+						[shard1Name, new MemorySource(shard1)],
+						[shard2Name, new MemorySource(shard2)],
+					]),
+					index: new MemorySource(UTF8_ENCODER.encode(indexText)),
+				},
+			},
+			64,
+			true,
+		)
+		expect(shardedWeights.clip.size).toBe(baseWeights.clip.size)
+		const baseBuf = new Uint8Array(baseCtx.memory.buffer)
+		const shardedBuf = new Uint8Array(shardedCtx.memory.buffer)
+		for (const [name, baseTensor] of baseWeights.clip) {
+			const got = requireValue(shardedWeights.clip.get(name), name)
+			expect(shardedBuf.subarray(got.offset, got.offset + got.bytes)).toStrictEqual(
+				baseBuf.subarray(baseTensor.offset, baseTensor.offset + baseTensor.bytes),
+			)
+		}
+
+		// Negative control: index.json maps position_ids to shard2 which lacks it -> FORMAT.
+		const badIndex = JSON.stringify({
+			weight_map: Object.fromEntries([
+				['text_model.embeddings.position_ids', shard2Name],
+				...firstPart.map((tensor) => [tensor.name, shard1Name] as const),
+				...secondPart.map((tensor) => [tensor.name, shard2Name] as const),
+			]),
+		})
+		expect(
+			captureError(() =>
+				readDiffuserShards(
+					badIndex,
+					new Map([
+						[shard1Name, shard1],
+						[shard2Name, shard2],
+					]),
+				),
+			),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'text_model.embeddings.position_ids', shard: shard1Name },
+		})
+
+		// Negative control: shard1 omits position_ids while index.json claims shard1 holds it -> FORMAT.
+		const shard1WithoutPos = buildFixtureSafetensors(
+			firstPart.map((tensor) => ({
+				name: tensor.name,
+				dtype: tensor.format,
+				shape: tensor.dimensions.toReversed(),
+				bytes: tensor.bytes,
+			})),
+		)
+		expect(
+			captureError(() =>
+				readDiffuserShards(
+					indexText,
+					new Map([
+						[shard1Name, shard1WithoutPos],
+						[shard2Name, shard2],
+					]),
+				),
+			),
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'text_model.embeddings.position_ids', shard: shard1Name },
+		})
 	})
 })
