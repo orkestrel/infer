@@ -46,6 +46,7 @@ import type {
 	KernelForwardOptions,
 	InferJudgeOptions,
 	InferProviderOptions,
+	MaskState,
 	SamplerInterface,
 	SamplerOptions,
 	SchemaMaskInterface,
@@ -56,6 +57,8 @@ import type {
 	SharedBackboneInput,
 	SharedWeights,
 	SharedWeightsInput,
+	SpanMaskInterface,
+	SpanMaskOptions,
 	ThreadHostInterface,
 	WeightLayout,
 } from './types.js'
@@ -167,6 +170,7 @@ import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { InferJudge } from './judges/InferJudge.js'
 import { SchemaMask } from './masks/SchemaMask.js'
+import { SpanMask } from './masks/SpanMask.js'
 import { Peer } from './peers/Peer.js'
 import { BackbonePool } from './pools/BackbonePool.js'
 import { InferProvider } from './providers/InferProvider.js'
@@ -1367,6 +1371,32 @@ export async function createHTTPSource(
  */
 export function createSchemaMask(options: SchemaMaskOptions): SchemaMaskInterface {
 	return new SchemaMask(options)
+}
+
+/**
+ * Creates a span mask gating an inner `MaskInterface` behind a multi-token opening delimiter
+ * sequence, behind `SpanMaskInterface`.
+ *
+ * @remarks
+ * Throws with the `ARGUMENT` code when `options.inner` is not a valid `MaskInterface`,
+ * `options.open` is empty or contains non-integer token ids, or `options.limit` is negative or not
+ * a safe integer.
+ *
+ * @param options - The inner mask, opening delimiter token ids, optional free-phase limit, and
+ * repeat switch
+ * @returns The span mask
+ *
+ * @example
+ * ```ts
+ * const mask = createSpanMask({ inner, open: [10], limit: 32 })
+ * const state = mask.clear()
+ * state.phase // 'free'
+ * ```
+ */
+export function createSpanMask<TInner extends MaskState = MaskState>(
+	options: SpanMaskOptions<TInner>,
+): SpanMaskInterface<TInner> {
+	return new SpanMask(options)
 }
 
 /**

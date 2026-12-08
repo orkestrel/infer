@@ -3204,6 +3204,27 @@ export const INFER_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40
 export const PROVIDER_MASK_CACHE = 16
 
 /**
+ * Holds the maximum consecutive RFC 8259 whitespace bytes admitted at one JSON structural gap in
+ * `SchemaMask`.
+ *
+ * @example
+ * ```ts
+ * SCHEMA_SPACE_LIMIT // 16
+ * ```
+ */
+export const SCHEMA_SPACE_LIMIT = 16
+
+/**
+ * Holds the maximum consecutive deterministic bytes coalesced in one `SchemaMask.force` call.
+ *
+ * @example
+ * ```ts
+ * SCHEMA_FORCE_LIMIT // 128
+ * ```
+ */
+export const SCHEMA_FORCE_LIMIT = 128
+
+/**
  * Holds how many of the last token ids the presence penalty reads: Ollama's default
  * `repeat_last_n`, which it passes to llama.cpp's penalty sampler as `penalty_last_n`.
  *

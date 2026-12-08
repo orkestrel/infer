@@ -19,8 +19,9 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { UTF8_ENCODER } from '../constants.js'
+import { SCHEMA_FORCE_LIMIT, SCHEMA_SPACE_LIMIT, UTF8_ENCODER } from '../constants.js'
 import { InferError } from '../errors.js'
+import { computeCommonPrefixBytes } from '../helpers.js'
 import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../validators.js'
 
 /**
@@ -48,15 +49,18 @@ export class SchemaMask implements SchemaMaskInterface {
 	readonly #tokenizer: TokenizerInterface
 	readonly #ends: readonly number[]
 	readonly #endsSet: ReadonlySet<number>
+	readonly #prefix: number | undefined
 	readonly #nullBytes: Uint8Array
 	readonly #trueBytes: Uint8Array
 	readonly #falseBytes: Uint8Array
 	readonly #initial: SchemaMaskState
 	readonly #done: SchemaMaskState
 	readonly #cache = new Map<string, Uint32Array>()
+	readonly #forced = new Map<string, readonly number[] | undefined>()
 	#vocabulary = 0
 	#pieces: ReadonlyArray<Uint8Array | undefined> = []
 	#buckets: ReadonlyArray<readonly number[]> = []
+	#byteTokens = new Int32Array(256).fill(-1)
 
 	/**
 	 * Creates a schema mask bound to a compiled grammar and tokenizer.
@@ -109,10 +113,12 @@ export class SchemaMask implements SchemaMaskInterface {
 		this.#tokenizer = resolved.tokenizer
 		this.#ends = [...resolved.tokenizer.ends]
 		this.#endsSet = new Set(resolved.tokenizer.ends)
+		const empty = attempt(() => resolved.tokenizer.encode(''))
+		this.#prefix = empty.success && empty.value.length === 1 ? empty.value[0] : undefined
 		this.#nullBytes = UTF8_ENCODER.encode('null')
 		this.#trueBytes = UTF8_ENCODER.encode('true')
 		this.#falseBytes = UTF8_ENCODER.encode('false')
-		const rootFrame: MaskFrame = { phase: 'value', node: this.#grammar.root, spaced: true }
+		const rootFrame: MaskFrame = { phase: 'value', node: this.#grammar.root, spaces: 0 }
 		this.#initial = this.#buildState([this.#buildThread([rootFrame])])
 		this.#done = Object.freeze({
 			key: 'done',
@@ -226,15 +232,48 @@ export class SchemaMask implements SchemaMaskInterface {
 		return this.#buildState(next)
 	}
 
+	/**
+	 * Returns deterministic forced token ids implied by the current grammar state, or undefined when
+	 * multiple choices remain or no valid encoding matches the forced byte sequence.
+	 *
+	 * @param state - The grammar state to inspect
+	 * @returns Deterministic forced token ids, or undefined when sampling must choose
+	 */
+	force(state: SchemaMaskState): readonly number[] | undefined {
+		if (!isSchemaMaskState(state)) {
+			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
+		}
+		if (state.threads.length === 0) return undefined
+		if (this.#forced.has(state.key)) return this.#forced.get(state.key)
+		const sim = { current: state }
+		const collected: number[] = []
+		for (
+			let step = 0;
+			step < SCHEMA_FORCE_LIMIT && collected.length < SCHEMA_FORCE_LIMIT;
+			step += 1
+		) {
+			const chunk = this.#nextForcedBytes(sim.current)
+			if (chunk === undefined || chunk.length === 0) break
+			const [advanced, ok] = this.#advanceForcedChunk(sim.current, chunk, collected)
+			sim.current = advanced
+			if (!ok) break
+		}
+		const result = this.#encodeForcedBytes(collected, sim.current)
+		this.#forced.set(state.key, result)
+		return result
+	}
+
 	// Builds cached token byte pieces and first-byte buckets for a vocabulary size.
 	#indexVocabulary(vocabulary: number): void {
 		this.#cache.clear()
+		this.#forced.clear()
 		this.#vocabulary = vocabulary
 		const pieces: Array<Uint8Array | undefined> = Array.from(
 			{ length: vocabulary },
 			() => undefined,
 		)
 		const buckets: number[][] = Array.from({ length: 256 }, () => [])
+		const byteTokens = new Int32Array(256).fill(-1)
 		for (let id = 0; id < vocabulary; id += 1) {
 			if (this.#endsSet.has(id)) continue
 			const bytes = this.#readTokenBytes(id)
@@ -243,10 +282,14 @@ export class SchemaMask implements SchemaMaskInterface {
 			const lead = bytes[0]
 			if (lead !== undefined) {
 				buckets[lead]?.push(id)
+				if (bytes.length === 1 && byteTokens[lead] === -1) {
+					byteTokens[lead] = id
+				}
 			}
 		}
 		this.#pieces = pieces
 		this.#buckets = buckets
+		this.#byteTokens = byteTokens
 	}
 
 	// Reads one token's UTF-8 bytes from cache or tokenizer, returning undefined when out of range.
@@ -336,7 +379,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		const rest = frames.slice(0, -1)
 		switch (top.phase) {
 			case 'value':
-				return this.#stepValue(rest, top.node, top.spaced, byte)
+				return this.#stepValue(rest, top.node, top.spaces, byte)
 			case 'bytes':
 				return this.#stepLiteralBytes(rest, top.bytes, top.offset, byte)
 			case 'enum':
@@ -360,11 +403,11 @@ export class SchemaMask implements SchemaMaskInterface {
 	#stepValue(
 		rest: readonly MaskFrame[],
 		nodeIndex: number,
-		spaced: boolean,
+		spaces: number,
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
-		if (!spaced && SchemaMask.#isSpace(byte)) {
-			return [[...rest, { phase: 'value', node: nodeIndex, spaced: true }]]
+		if (spaces < SCHEMA_SPACE_LIMIT && SchemaMask.#isSpace(byte)) {
+			return [[...rest, { phase: 'value', node: nodeIndex, spaces: spaces + 1 }]]
 		}
 		const node: SchemaNode =
 			nodeIndex === -1 ? { form: 'any' } : (this.#grammar.nodes[nodeIndex] ?? { form: 'any' })
@@ -409,19 +452,16 @@ export class SchemaMask implements SchemaMaskInterface {
 				return this.#stepNumber(rest, nodeIndex, '', byte)
 			case 'array':
 				return byte === 0x5b
-					? [[...rest, { phase: 'array', node: nodeIndex, stage: 'open', count: 0, spaced: false }]]
+					? [[...rest, { phase: 'array', node: nodeIndex, stage: 'open', count: 0, spaces: 0 }]]
 					: []
 			case 'object':
 				return byte === 0x7b
-					? [
-							[
-								...rest,
-								{ phase: 'object', node: nodeIndex, stage: 'open', seen: [], spaced: false },
-							],
-						]
+					? [[...rest, { phase: 'object', node: nodeIndex, stage: 'open', seen: [], spaces: 0 }]]
 					: []
 			case 'union':
-				return node.branches.flatMap((branch) => this.#stepValue(rest, branch, true, byte))
+				return node.branches.flatMap((branch) =>
+					this.#stepValue(rest, branch, SCHEMA_SPACE_LIMIT, byte),
+				)
 			case 'any':
 				return this.#stepAny(rest, byte)
 		}
@@ -453,10 +493,10 @@ export class SchemaMask implements SchemaMaskInterface {
 			return this.#stepNumber(rest, -1, '', byte)
 		}
 		if (rest.length < 20 && byte === 0x5b) {
-			return [[...rest, { phase: 'array', node: -1, stage: 'open', count: 0, spaced: false }]]
+			return [[...rest, { phase: 'array', node: -1, stage: 'open', count: 0, spaces: 0 }]]
 		}
 		if (rest.length < 20 && byte === 0x7b) {
-			return [[...rest, { phase: 'object', node: -1, stage: 'open', seen: [], spaced: false }]]
+			return [[...rest, { phase: 'object', node: -1, stage: 'open', seen: [], spaces: 0 }]]
 		}
 		return []
 	}
@@ -604,8 +644,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.element : -1
 		const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
 		const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
-		if (!frame.spaced && SchemaMask.#isSpace(byte)) {
-			return [[...rest, { ...frame, spaced: true }]]
+		if (frame.spaces < SCHEMA_SPACE_LIMIT && SchemaMask.#isSpace(byte)) {
+			return [[...rest, { ...frame, spaces: frame.spaces + 1 }]]
 		}
 		if (frame.stage === 'open') {
 			const results: Array<readonly MaskFrame[]> = []
@@ -619,16 +659,16 @@ export class SchemaMask implements SchemaMaskInterface {
 					node: frame.node,
 					stage: 'after',
 					count: nextCount,
-					spaced: false,
+					spaces: 0,
 				}
-				results.push(...this.#stepValue([...rest, parent], item, true, byte))
+				results.push(...this.#stepValue([...rest, parent], item, SCHEMA_SPACE_LIMIT, byte))
 			}
 			return results
 		}
 		if (frame.stage === 'after') {
 			if (byte === 0x5d && frame.count >= min) return [rest]
 			if (byte === 0x2c && (max === undefined || frame.count < max)) {
-				return [[...rest, { ...frame, stage: 'comma', spaced: false }]]
+				return [[...rest, { ...frame, stage: 'comma', spaces: 0 }]]
 			}
 			return []
 		}
@@ -638,9 +678,9 @@ export class SchemaMask implements SchemaMaskInterface {
 			node: frame.node,
 			stage: 'after',
 			count: nextCount,
-			spaced: false,
+			spaces: 0,
 		}
-		return this.#stepValue([...rest, parent], item, true, byte)
+		return this.#stepValue([...rest, parent], item, SCHEMA_SPACE_LIMIT, byte)
 	}
 
 	// Steps an object container frame across open, key, colon, value, comma, and close stages.
@@ -653,8 +693,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		const properties = rawNode !== undefined && rawNode.form === 'object' ? rawNode.properties : []
 		const required = rawNode !== undefined && rawNode.form === 'object' ? rawNode.required : []
 		const additional = rawNode !== undefined && rawNode.form === 'object' ? rawNode.additional : -1
-		if (!frame.spaced && SchemaMask.#isSpace(byte)) {
-			return [[...rest, { ...frame, spaced: true }]]
+		if (frame.spaces < SCHEMA_SPACE_LIMIT && SchemaMask.#isSpace(byte)) {
+			return [[...rest, { ...frame, spaces: frame.spaces + 1 }]]
 		}
 		const allRequired = required.every((name) => frame.seen.includes(name))
 		if (frame.stage === 'open') {
@@ -667,7 +707,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		if (frame.stage === 'colon') {
 			if (byte === 0x3a) {
-				return [[...rest, { ...frame, stage: 'beforeValue', spaced: false }]]
+				return [[...rest, { ...frame, stage: 'beforeValue', spaces: 0 }]]
 			}
 			return []
 		}
@@ -678,16 +718,16 @@ export class SchemaMask implements SchemaMaskInterface {
 				node: frame.node,
 				stage: 'after',
 				seen: frame.seen,
-				spaced: false,
+				spaces: 0,
 			}
-			return this.#stepValue([...rest, parent], valueNode, true, byte)
+			return this.#stepValue([...rest, parent], valueNode, SCHEMA_SPACE_LIMIT, byte)
 		}
 		if (frame.stage === 'after') {
 			if (byte === 0x7d && allRequired) return [rest]
 			const canAddMore =
 				additional !== false || properties.some((prop) => !frame.seen.includes(prop.name))
 			if (byte === 0x2c && canAddMore) {
-				return [[...rest, { ...frame, stage: 'comma', spaced: false }]]
+				return [[...rest, { ...frame, stage: 'comma', spaces: 0 }]]
 			}
 			return []
 		}
@@ -755,7 +795,7 @@ export class SchemaMask implements SchemaMaskInterface {
 						stage: 'colon',
 						seen,
 						active: prop.node,
-						spaced: false,
+						spaces: 0,
 					},
 				])
 			} else {
@@ -850,7 +890,7 @@ export class SchemaMask implements SchemaMaskInterface {
 						stage: 'colon',
 						seen,
 						active,
-						spaced: false,
+						spaces: 0,
 					},
 				],
 			]
@@ -1019,6 +1059,256 @@ export class SchemaMask implements SchemaMaskInterface {
 		return true
 	}
 
+	// Advances simulated grammar state through a forced byte chunk up to SCHEMA_FORCE_LIMIT.
+	#advanceForcedChunk(
+		initial: SchemaMaskState,
+		chunk: Uint8Array,
+		collected: number[],
+	): readonly [state: SchemaMaskState, ok: boolean] {
+		const take = Math.min(chunk.length, SCHEMA_FORCE_LIMIT - collected.length)
+		const cur = { current: initial }
+		for (let index = 0; index < take; index += 1) {
+			const byte = chunk[index]
+			if (byte === undefined) break
+			const nextThreads = this.#stepByte(cur.current.threads, byte)
+			if (nextThreads.length === 0) return [cur.current, false]
+			cur.current = this.#buildState(nextThreads)
+			collected.push(byte)
+		}
+		return [cur.current, true]
+	}
+
+	// Returns the next forced byte sequence implied by a single non-accepting thread, or undefined.
+	#nextForcedBytes(state: SchemaMaskState): Uint8Array | undefined {
+		if (state.accepted || state.threads.length !== 1) return undefined
+		const thread = state.threads[0]
+		if (thread === undefined) return undefined
+		const top = thread.frames[thread.frames.length - 1]
+		if (top === undefined) return undefined
+		switch (top.phase) {
+			case 'value':
+				return this.#forcedForValueNode(top.node)
+			case 'bytes':
+				return top.bytes.subarray(top.offset)
+			case 'enum': {
+				const node = this.#grammar.nodes[top.node]
+				if (node === undefined || node.form !== 'enum') return undefined
+				const suffixes: Uint8Array[] = []
+				for (const choice of top.choices) {
+					const literal = node.values[choice]
+					if (literal === undefined || top.offset >= literal.length) return undefined
+					suffixes.push(literal.subarray(top.offset))
+				}
+				return computeCommonPrefixBytes(suffixes)
+			}
+			case 'key': {
+				const node = this.#grammar.nodes[top.node]
+				if (node === undefined || node.form !== 'object') return undefined
+				const suffixes: Uint8Array[] = []
+				for (const choice of top.choices) {
+					const prop = node.properties[choice]
+					if (prop === undefined || top.offset >= prop.bytes.length) return undefined
+					suffixes.push(prop.bytes.subarray(top.offset))
+				}
+				return computeCommonPrefixBytes(suffixes)
+			}
+			case 'string':
+				if (
+					top.max !== undefined &&
+					top.length >= top.max &&
+					top.length >= top.min &&
+					top.escape === 0 &&
+					top.pending === 0
+				) {
+					return Uint8Array.of(0x22)
+				}
+				return undefined
+			case 'number':
+			case 'openKey':
+				return undefined
+			case 'array': {
+				const rawNode = top.node === -1 ? undefined : this.#grammar.nodes[top.node]
+				const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.element : -1
+				const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
+				const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
+				if (top.stage === 'open') {
+					if (max !== undefined && top.count >= max) return Uint8Array.of(0x5d)
+					if (top.count < min) return this.#forcedForValueNode(item)
+					return undefined
+				}
+				if (top.stage === 'after') {
+					if (top.count < min) {
+						return max !== undefined && top.count >= max ? undefined : Uint8Array.of(0x2c)
+					}
+					if (max !== undefined && top.count >= max) return Uint8Array.of(0x5d)
+					return undefined
+				}
+				return max === undefined || top.count < max ? this.#forcedForValueNode(item) : undefined
+			}
+			case 'object': {
+				const rawNode = top.node === -1 ? undefined : this.#grammar.nodes[top.node]
+				const properties =
+					rawNode !== undefined && rawNode.form === 'object' ? rawNode.properties : []
+				const required = rawNode !== undefined && rawNode.form === 'object' ? rawNode.required : []
+				const additional =
+					rawNode !== undefined && rawNode.form === 'object' ? rawNode.additional : -1
+				const allRequired = required.every((name) => top.seen.includes(name))
+				if (top.stage === 'colon') return Uint8Array.of(0x3a)
+				if (top.stage === 'beforeValue') return this.#forcedForValueNode(top.active ?? -1)
+				if (top.stage === 'open') {
+					if (additional === false) {
+						const unseen = properties.filter((prop) => !top.seen.includes(prop.name))
+						if (allRequired && unseen.length === 0) return Uint8Array.of(0x7d)
+						if (!allRequired && unseen.length > 0) {
+							return computeCommonPrefixBytes(unseen.map((prop) => prop.bytes))
+						}
+						return undefined
+					}
+					return allRequired ? undefined : Uint8Array.of(0x22)
+				}
+				if (top.stage === 'comma') {
+					if (additional === false) {
+						const unseen = properties.filter((prop) => !top.seen.includes(prop.name))
+						if (unseen.length === 0) return undefined
+						return computeCommonPrefixBytes(unseen.map((prop) => prop.bytes))
+					}
+					return Uint8Array.of(0x22)
+				}
+				const canAddMore =
+					additional !== false || properties.some((prop) => !top.seen.includes(prop.name))
+				if (allRequired && !canAddMore) return Uint8Array.of(0x7d)
+				if (!allRequired && canAddMore) return Uint8Array.of(0x2c)
+				return undefined
+			}
+		}
+	}
+
+	// Returns deterministic opening bytes for one grammar value node, or undefined when branched.
+	#forcedForValueNode(nodeIndex: number): Uint8Array | undefined {
+		if (nodeIndex === -1) return undefined
+		const node = this.#grammar.nodes[nodeIndex]
+		if (node === undefined) return undefined
+		switch (node.form) {
+			case 'null':
+				return this.#nullBytes
+			case 'literal':
+				return node.bytes
+			case 'enum':
+				return computeCommonPrefixBytes(node.values)
+			case 'string':
+				return Uint8Array.of(0x22)
+			case 'array':
+				return Uint8Array.of(0x5b)
+			case 'object':
+				return Uint8Array.of(0x7b)
+			case 'union': {
+				if (node.branches.length === 0) return undefined
+				const prefixes: Uint8Array[] = []
+				for (const branch of node.branches) {
+					const prefix = this.#forcedForValueNode(branch)
+					if (prefix === undefined || prefix.length === 0) return undefined
+					prefixes.push(prefix)
+				}
+				return computeCommonPrefixBytes(prefixes)
+			}
+			case 'boolean':
+			case 'number':
+			case 'any':
+				return undefined
+		}
+	}
+
+	// Encodes collected forced bytes into tokenizer ids and appends canonical EOS when complete.
+	#encodeForcedBytes(
+		collected: readonly number[],
+		sim: SchemaMaskState,
+	): readonly number[] | undefined {
+		const eos =
+			this.#tokenizer.end !== undefined && this.#endsSet.has(this.#tokenizer.end)
+				? this.#tokenizer.end
+				: this.#ends[0]
+		const canClose =
+			sim.accepted &&
+			sim.threads.length > 0 &&
+			sim.threads.every((thread) => thread.frames.length === 0) &&
+			eos !== undefined &&
+			(this.#vocabulary === 0 || (eos >= 0 && eos < this.#vocabulary))
+		if (collected.length === 0) {
+			return canClose ? Object.freeze([eos]) : undefined
+		}
+		const raw = Uint8Array.from(collected)
+		const utf8 = this.#encodeForcedUtf8(raw)
+		const single = this.#encodeForcedSingleBytes(raw)
+		const chosen =
+			utf8 !== undefined && utf8.covered === raw.length
+				? utf8
+				: single !== undefined && single.covered === raw.length
+					? single
+					: utf8 !== undefined && (single === undefined || utf8.covered >= single.covered)
+						? utf8
+						: single
+		if (chosen === undefined || chosen.tokens.length === 0) return undefined
+		const tokens =
+			chosen.covered === raw.length && canClose ? [...chosen.tokens, eos] : [...chosen.tokens]
+		return Object.freeze(tokens)
+	}
+
+	// Encodes the longest complete valid UTF-8 prefix of forced bytes through tokenizer.encode.
+	#encodeForcedUtf8(
+		raw: Uint8Array,
+	): { readonly tokens: readonly number[]; readonly covered: number } | undefined {
+		const decoder = new TextDecoder('utf-8', { fatal: true })
+		const maxTrim = Math.min(3, raw.length - 1)
+		for (let trim = 0; trim <= maxTrim; trim += 1) {
+			const slice = raw.subarray(0, raw.length - trim)
+			const decoded = attempt(() => decoder.decode(slice))
+			if (!decoded.success || decoded.value.length === 0) continue
+			const encoded = attempt(() => this.#tokenizer.encode(decoded.value))
+			if (!encoded.success) return undefined
+			const tokens =
+				this.#prefix !== undefined && encoded.value[0] === this.#prefix
+					? encoded.value.slice(1)
+					: encoded.value
+			if (tokens.length === 0) return undefined
+			if (!this.#matchesEncodedBytes(tokens, slice)) return undefined
+			return { tokens, covered: slice.length }
+		}
+		return undefined
+	}
+
+	// Encodes forced bytes token-by-token through single-byte vocabulary entries when indexed.
+	#encodeForcedSingleBytes(
+		raw: Uint8Array,
+	): { readonly tokens: readonly number[]; readonly covered: number } | undefined {
+		if (this.#vocabulary === 0) return undefined
+		const tokens: number[] = []
+		for (let index = 0; index < raw.length; index += 1) {
+			const byte = raw[index]
+			if (byte === undefined) break
+			const tok = this.#byteTokens[byte] ?? -1
+			if (tok === -1 || tok >= this.#vocabulary) break
+			tokens.push(tok)
+		}
+		return tokens.length === 0 ? undefined : { tokens, covered: tokens.length }
+	}
+
+	// Verifies that candidate forced token ids decode byte-for-byte to the expected forced byte slice.
+	#matchesEncodedBytes(tokens: readonly number[], expected: Uint8Array): boolean {
+		const offset = { current: 0 }
+		for (const tok of tokens) {
+			if (this.#endsSet.has(tok)) return false
+			if (this.#vocabulary > 0 && (tok < 0 || tok >= this.#vocabulary)) return false
+			const bytes = this.#readTokenBytes(tok)
+			if (bytes === undefined || bytes.length === 0) return false
+			if (offset.current + bytes.length > expected.length) return false
+			for (let index = 0; index < bytes.length; index += 1) {
+				if (bytes[index] !== expected[offset.current + index]) return false
+			}
+			offset.current += bytes.length
+		}
+		return offset.current === expected.length
+	}
+
 	// Builds an immutable canonical SchemaMaskState from live threads.
 	#buildState(threads: readonly MaskThread[]): SchemaMaskState {
 		const ordered = threads.toSorted((left, right) =>
@@ -1053,7 +1343,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	static #renderFrameKey(frame: MaskFrame): string {
 		switch (frame.phase) {
 			case 'value':
-				return `v${frame.node}:${frame.spaced ? '1' : '0'}`
+				return `v${frame.node}:${frame.spaces}`
 			case 'bytes':
 				return `b${frame.offset}:${Array.from(frame.bytes.subarray(frame.offset)).join(',')}`
 			case 'enum':
@@ -1063,9 +1353,9 @@ export class SchemaMask implements SchemaMaskInterface {
 			case 'number':
 				return `n${frame.node}:${frame.text}`
 			case 'array':
-				return `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaced ? '1' : '0'}`
+				return `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}`
 			case 'object':
-				return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaced ? '1' : '0'}:${frame.seen.join('\u0000')}`
+				return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaces}:${frame.seen.join('\u0000')}`
 			case 'key':
 				return `k${frame.node}:${frame.offset}:${frame.choices.join(',')}`
 			case 'openKey':

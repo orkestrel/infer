@@ -6,7 +6,6 @@ import type {
 	Message,
 	ProviderRequest,
 	ProviderResult,
-	ProviderStreamOptions,
 } from '@orkestrel/agent'
 import {
 	collectQuestionKeys,
@@ -21752,23 +21751,74 @@ export function encodeProviderPrompt(
 }
 
 /**
+ * Computes the longest leading byte prefix shared by every sequence in `sequences`, returning
+ * `undefined` when `sequences` is empty or the shared prefix is empty.
+ *
+ * @param sequences - Non-empty or empty array of byte sequences to intersect at their prefix
+ * @returns Shared leading byte slice, or undefined when empty or disjoint
+ *
+ * @example
+ * ```ts
+ * computeCommonPrefixBytes([Uint8Array.of(0x22, 0x61), Uint8Array.of(0x22, 0x62)]) // Uint8Array [0x22]
+ * ```
+ */
+export function computeCommonPrefixBytes(sequences: readonly Uint8Array[]): Uint8Array | undefined {
+	const first = sequences[0]
+	if (first === undefined || first.length === 0) return undefined
+	const shared = { length: first.length }
+	for (let index = 1; index < sequences.length && shared.length > 0; index += 1) {
+		const current = sequences[index]
+		if (current === undefined || current.length === 0) return undefined
+		const bound = Math.min(shared.length, current.length)
+		let matched = 0
+		for (let offset = 0; offset < bound; offset += 1) {
+			if (first[offset] !== current[offset]) break
+			matched += 1
+		}
+		shared.length = matched
+	}
+	return shared.length === 0 ? undefined : first.subarray(0, shared.length)
+}
+
+/**
+ * Builds the Knuth-Morris-Pratt longest-proper-prefix failure table over a numeric token sequence.
+ *
+ * @param tokens - The token id sequence to preprocess
+ * @returns The `Int32Array` prefix table of length `tokens.length`
+ *
+ * @example
+ * ```ts
+ * Array.from(buildTokenPrefixTable([1, 2, 1, 2])) // [0, 0, 1, 2]
+ * ```
+ */
+export function buildTokenPrefixTable(tokens: readonly number[]): Int32Array {
+	const table = new Int32Array(tokens.length)
+	const state = { matched: 0 }
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]
+		while (state.matched > 0 && tokens[state.matched] !== token) {
+			state.matched = table[state.matched - 1] ?? 0
+		}
+		if (tokens[state.matched] === token) state.matched += 1
+		table[index] = state.matched
+	}
+	return table
+}
+
+/**
  * Refuses a provider request that asks for more than an infer provider generates, with the
  * `ARGUMENT` code, naming every refused field in one refusal.
  *
  * @remarks
- * Constrained decoding enforces direct JSON output without a reasoning prefix, so setting
- * `options.think` to `true` alongside `options.schema` is refused. A provider without a chat
- * format renders no tool and replays no tool call, so it refuses a non-empty `tools` and every
- * message whose `calls` holds an entry; a provider with a format admits them. A provider reads
- * images only with an encoder beside its format, so without both it refuses every message whose
- * `images` holds an entry. Both template and format modes admit `options.schema` and
- * `options.think` alone. The error's `context` holds `tools`, the advertised tool names; `schema`
- * and `think`, each `true`, when combined; and `images` and `calls`, the ids of the messages that
- * carry them.
+ * A provider without a chat format renders no tool and replays no tool call, so it refuses a
+ * non-empty `tools` and every message whose `calls` holds an entry; a provider with a format admits
+ * them. A provider reads images only with an encoder beside its format, so without both it refuses
+ * every message whose `images` holds an entry. Both template and format modes admit `options.schema`
+ * and `options.think` alone or together. The error's `context` holds `tools`, the advertised tool
+ * names; and `images` and `calls`, the ids of the messages that carry them.
  *
  * @param messages - The conversation
  * @param tools - The tools the request advertises, if any
- * @param options - The request's per-call options, if any
  * @param formatted - If `true`, the provider renders with a chat format and admits tools and calls;
  * if `false`, it refuses them. Default: `false`
  * @param encoded - If `true`, the provider holds an encoder beside its format and admits images; if
@@ -21776,13 +21826,12 @@ export function encodeProviderPrompt(
  *
  * @example
  * ```ts
- * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], undefined, { schema: { type: 'boolean' }, think: true }) // throws a InferError with the ARGUMENT code
+ * checkProviderRequest([{ id: 'm1', role: 'user', content: 'Hi' }], [{ name: 'lookup' }]) // throws InferError with ARGUMENT
  * ```
  */
 export function checkProviderRequest(
 	messages: readonly Message[],
 	tools?: ProviderRequest['tools'],
-	options?: ProviderStreamOptions,
 	formatted = false,
 	encoded = false,
 ): void {
@@ -21799,11 +21848,6 @@ export function checkProviderRequest(
 				{ tools: names },
 				names.length === 0,
 				`tools advertises ${names.map((name) => quoteFaultText(name)).join(', ')}, and infer calls no tool without a chat format`,
-			],
-			[
-				{ schema: true, think: true },
-				options?.schema === undefined || options.think !== true,
-				'options.think is true alongside options.schema, and constrained decoding requires direct JSON output without a reasoning prefix',
 			],
 			[
 				{ images },

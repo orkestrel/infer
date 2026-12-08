@@ -45,6 +45,7 @@ import type {
 	PredictCommand,
 	PrefillResult,
 	RestoreCommand,
+	RotaryPosition,
 	RoundCommand,
 	RoundResult,
 	SaveCommand,
@@ -9403,8 +9404,8 @@ export const PROVIDER_CASES: readonly ProviderCase[] = Object.freeze([
 
 /**
  * Lists the requests a learn provider refuses, each with the `context` its refusal carries:
- * advertised tools, think true alongside a schema, a message carrying images, a message carrying
- * tool calls, and every one of them in one request.
+ * advertised tools, a message carrying images, a message carrying tool calls, and every one of
+ * them in one request.
  */
 export const PROVIDER_REFUSALS: ReadonlyArray<
 	readonly [name: string, request: ProviderRequest, context: Readonly<Record<string, unknown>>]
@@ -9416,11 +9417,6 @@ export const PROVIDER_REFUSALS: ReadonlyArray<
 			tools: [{ name: 'lookup_order', description: 'Looks up an order by its number.' }],
 		},
 		{ tools: ['lookup_order'] },
-	],
-	[
-		'think true combined with a schema',
-		{ messages: PROVIDER_MESSAGES, options: { schema: { type: 'object' }, think: true } },
-		{ schema: true, think: true },
 	],
 	[
 		'a message carrying images',
@@ -9460,8 +9456,6 @@ export const PROVIDER_REFUSALS: ReadonlyArray<
 		},
 		{
 			tools: ['lookup_order', 'refund_order'],
-			schema: true,
-			think: true,
 			images: ['m1'],
 			calls: ['m2'],
 		},
@@ -19531,4 +19525,255 @@ export function computeReferenceHoldback(text: string, stops: readonly string[])
 		}
 	}
 	return state.best
+}
+
+/**
+ * Builds a `MaskInterface` returning deterministic forced token runs from `force` and verifying
+ * `advance` transitions for Backbone and BatchScheduler tests.
+ *
+ * @param forced - Token id sequence returned once on the initial state
+ * @param fallback - Token id returned when `force()` returns `undefined` after forced tokens finish
+ * @returns A `MaskInterface` exposing `force()` and recording observed tokens
+ */
+export function createForcedTestMask(
+	forced: readonly number[],
+	fallback = 0,
+): {
+	readonly mask: MaskInterface
+	readonly forcedCalls: { count: number }
+	readonly advanced: number[]
+} {
+	const forcedCalls = { count: 0 }
+	const advanced: number[] = []
+	return {
+		forcedCalls,
+		advanced,
+		mask: {
+			clear: () => ({ key: 'open', accepted: false, free: false }),
+			mask(state, logits) {
+				if (state.key !== 'open') {
+					for (let index = 0; index < logits.length; index += 1) {
+						if (index !== fallback) logits[index] = Number.NEGATIVE_INFINITY
+					}
+				}
+			},
+			advance(state, token) {
+				advanced.push(token)
+				const nextCount = state.key === 'open' ? 1 : Number(state.key.split(':')[1] ?? '0') + 1
+				return { key: `step:${nextCount}`, accepted: true, free: false }
+			},
+			force(state) {
+				forcedCalls.count += 1
+				return state.key === 'open' ? forced : undefined
+			},
+		},
+	}
+}
+
+/**
+ * Builds a `MaskInterface` whose `force()` throws `error` on demand for scheduler fault isolation
+ * tests.
+ *
+ * @param error - Error thrown from `force()`
+ * @returns A `MaskInterface` failing inside `force()`
+ */
+export function createBrokenForceMask(error: unknown): MaskInterface {
+	return {
+		clear: () => ({ key: '0', accepted: false, free: false }),
+		mask: noopMaskFn,
+		advance: (state) => state,
+		force: () => {
+			throw error
+		},
+	}
+}
+
+/** Provides a free-phase `MaskInterface` whose `force()` always returns `undefined`. */
+export const UNDEFINED_FORCE_MASK: MaskInterface = {
+	clear: () => ({ key: 'free', accepted: false, free: true }),
+	mask: noopMaskFn,
+	advance: (state) => state,
+	force: () => undefined,
+}
+
+/**
+ * Builds a `MaskInterface` whose `clear()` immediately accepts and whose `force()` returns `tokens`.
+ *
+ * @param tokens - Token ids returned by `force()` on non-empty requests
+ * @returns An immediately accepting `MaskInterface` for `SpanMask` repeat edge tests
+ */
+export function createImmediateAcceptMask(tokens: readonly number[]): MaskInterface {
+	return {
+		clear: () => ({ key: 'accepted', accepted: true, free: false }),
+		mask: noopMaskFn,
+		advance: (state) => state,
+		force: () => tokens,
+	}
+}
+
+function pickScriptedMaskTarget(
+	orderedRules: ReadonlyArray<readonly [suffix: readonly number[], next: number]>,
+	fallback: number,
+	entries: readonly SequenceEntry[],
+): number {
+	for (const [suffix, next] of orderedRules) {
+		if (suffix.length > entries.length) continue
+		const start = entries.length - suffix.length
+		const matched = suffix.every((token, index) => entries[start + index] === token)
+		if (matched) return next
+	}
+	return fallback
+}
+
+function buildScriptedMaskLogits(vocabulary: number, target: number): Float32Array<ArrayBuffer> {
+	const logits = new Float32Array(vocabulary)
+	if (target >= 0 && target < vocabulary) {
+		logits[target] = 12
+	}
+	return logits
+}
+
+/**
+ * Wraps a `BatchForwardInterface & SelectForwardInterface` to steer next-token logits toward
+ * suffix-matched target tokens while recording every `predict`, `select`, and `batch` call.
+ *
+ * @param inner - Underlying batch-capable selectable forward
+ * @param vocabulary - Vocabulary size of the logit arrays
+ * @param rules - Suffix-to-preferred-token rules evaluated longest-suffix-first
+ * @param fallback - Default preferred token id when no suffix rule matches
+ * @returns Wrapped forward and recorded forward calls
+ */
+export function createScriptedMaskForward(
+	inner: BatchForwardInterface & SelectForwardInterface,
+	vocabulary: number,
+	rules: ReadonlyArray<readonly [suffix: readonly number[], next: number]>,
+	fallback: number,
+): {
+	readonly forward: BatchForwardInterface & SelectForwardInterface
+	readonly calls: RecorderInterface<
+		readonly [
+			operation: string,
+			past: number,
+			rows: number,
+			positions: readonly RotaryPosition[] | undefined,
+			selection: number | undefined,
+		]
+	>
+} {
+	const calls =
+		createRecorder<
+			readonly [
+				operation: string,
+				past: number,
+				rows: number,
+				positions: readonly RotaryPosition[] | undefined,
+				selection: number | undefined,
+			]
+		>()
+	const orderedRules = [...rules].toSorted((left, right) => right[0].length - left[0].length)
+	const restore = inner.restore
+	const adapt = inner.adapt
+	const section = inner.section
+	return {
+		calls,
+		forward: {
+			embed: (command) => inner.embed(command),
+			...(restore === undefined ? {} : { restore: restore.bind(inner) }),
+			...(adapt === undefined ? {} : { adapt: adapt.bind(inner) }),
+			...(section === undefined ? {} : { section: section.bind(inner) }),
+			predict: async (command) => {
+				calls.handler('predict', command.past, command.sequence.length, undefined, undefined)
+				return buildScriptedMaskLogits(
+					vocabulary,
+					pickScriptedMaskTarget(orderedRules, fallback, command.sequence),
+				)
+			},
+			select: async (command) => {
+				calls.handler('select', command.past, command.sequence.length, undefined, command.limit)
+				const target = pickScriptedMaskTarget(orderedRules, fallback, command.sequence)
+				return {
+					ids: Uint32Array.of(target),
+					logits: Float32Array.of(12),
+				}
+			},
+			batch: async (command) => {
+				const logits: Array<Float32Array<ArrayBuffer>> = []
+				const selections: Array<SelectResult | undefined> = []
+				for (const span of command.spans) {
+					if (!span.readout) continue
+					calls.handler('batch', span.past, span.entries.length, span.positions, span.selection)
+					const target = pickScriptedMaskTarget(orderedRules, fallback, span.entries)
+					if (span.selection !== undefined) {
+						logits.push(new Float32Array(0))
+						selections.push({
+							ids: Uint32Array.of(target),
+							logits: Float32Array.of(12),
+						})
+					} else {
+						logits.push(buildScriptedMaskLogits(vocabulary, target))
+						selections.push(undefined)
+					}
+				}
+				return {
+					logits,
+					...(selections.some((entry) => entry !== undefined) ? { selections } : {}),
+				}
+			},
+			destroy: () => inner.destroy(),
+		},
+	}
+}
+
+/**
+ * Builds a tiny tokenizer carrying single-byte ASCII/UTF-8 entries, a multi-byte `</think>` token,
+ * and an end-of-generation control token for `SpanMask` and `SchemaMask` tests.
+ *
+ * @returns Tokenizer, vocabulary size, `</think>` token id, and end token id
+ */
+export function createThinkSchemaTokenizer(): {
+	readonly tokenizer: TokenizerInterface
+	readonly vocabulary: number
+	readonly thinkCloseId: number
+	readonly endId: number
+} {
+	const alphabet = buildByteTable()
+	const tokens = [...alphabet, '</think>', '<|im_end|>']
+	const thinkCloseId = alphabet.length
+	const endId = tokens.length - 1
+	const types = tokens.map((_, index) =>
+		index >= alphabet.length ? TOKEN_TYPES.control : TOKEN_TYPES.normal,
+	)
+	const tokenizer = new Tokenizer({
+		tokens,
+		types,
+		merges: [],
+		patterns: [],
+		end: endId,
+		ends: [endId],
+	})
+	return { tokenizer, vocabulary: tokens.length, thinkCloseId, endId }
+}
+
+/**
+ * Builds a minimal tokenizer lacking the `>` character so `THINK_CLOSE` cannot round-trip through
+ * `encode`/`decode`, for refusal proofs.
+ *
+ * @returns Tokenizer whose `decode(encode('</think>'))` does not equal `</think>`
+ */
+export function createThinklessTokenizer(): TokenizerInterface {
+	const alphabet = buildByteTable()
+	const filtered = alphabet.map((entry, index) => (index === 0x3e ? '<|pad|>' : entry))
+	const tokens = [...filtered, '<|im_end|>']
+	const endId = tokens.length - 1
+	const types = tokens.map((_, index) =>
+		index === endId ? TOKEN_TYPES.control : TOKEN_TYPES.normal,
+	)
+	return new Tokenizer({
+		tokens,
+		types,
+		merges: [],
+		patterns: [],
+		end: endId,
+		ends: [endId],
+	})
 }

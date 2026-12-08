@@ -340,7 +340,9 @@ import {
 	resolveProviderSampler,
 	checkProviderOptions,
 	encodeProviderPrompt,
+	buildTokenPrefixTable,
 	checkProviderRequest,
+	computeCommonPrefixBytes,
 	truncateSequence,
 	computeCompletionUsage,
 	GGUF_KEYS,
@@ -7597,13 +7599,39 @@ describe('encodeProviderPrompt', () => {
 	})
 })
 
+describe('computeCommonPrefixBytes', () => {
+	it('returns the longest shared leading byte slice or undefined when empty or disjoint', () => {
+		expect(computeCommonPrefixBytes([])).toBeUndefined()
+		expect(computeCommonPrefixBytes([new Uint8Array(0)])).toBeUndefined()
+		expect(computeCommonPrefixBytes([Uint8Array.of(1, 2), Uint8Array.of(3, 4)])).toBeUndefined()
+		expect(computeCommonPrefixBytes([Uint8Array.of(0x22, 0x61, 0x22)])).toStrictEqual(
+			Uint8Array.of(0x22, 0x61, 0x22),
+		)
+		expect(
+			computeCommonPrefixBytes([
+				Uint8Array.of(0x22, 0x61, 0x62, 0x22),
+				Uint8Array.of(0x22, 0x61, 0x63, 0x22),
+				Uint8Array.of(0x22, 0x61, 0x64, 0x22),
+			]),
+		).toStrictEqual(Uint8Array.of(0x22, 0x61))
+	})
+})
+
+describe('buildTokenPrefixTable', () => {
+	it('computes KMP longest-proper-prefix lengths across repeating token patterns', () => {
+		expect(Array.from(buildTokenPrefixTable([]))).toStrictEqual([])
+		expect(Array.from(buildTokenPrefixTable([42]))).toStrictEqual([0])
+		expect(Array.from(buildTokenPrefixTable([1, 2, 1, 2, 3, 1, 2, 1]))).toStrictEqual([
+			0, 0, 1, 2, 0, 1, 2, 3,
+		])
+	})
+})
+
 describe('checkProviderRequest', () => {
 	it.each(PROVIDER_REFUSALS)(
 		'refuses %s with ARGUMENT, named in its context',
 		(_name, request, context) => {
-			const error = captureError(() =>
-				checkProviderRequest(request.messages, request.tools, request.options),
-			)
+			const error = captureError(() => checkProviderRequest(request.messages, request.tools))
 			expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 				'ARGUMENT',
 				context,
@@ -7612,9 +7640,7 @@ describe('checkProviderRequest', () => {
 	)
 
 	it.each(PROVIDER_ADMISSIONS)('admits %s', (_name, request) => {
-		expect(() =>
-			checkProviderRequest(request.messages, request.tools, request.options),
-		).not.toThrow()
+		expect(() => checkProviderRequest(request.messages, request.tools)).not.toThrow()
 	})
 
 	it('names every refused field in one message, quoting each name and id', () => {
@@ -7622,20 +7648,15 @@ describe('checkProviderRequest', () => {
 			checkProviderRequest(
 				[{ id: 'm"1', role: 'user', content: 'hi', images: ['aGk='] }],
 				[{ name: 'lookup_order' }],
-				{ schema: { type: 'object' }, think: true },
 			),
 		)
 		expect(isInferError(error) && error.message).toBe(
-			'An infer provider refuses its request: tools advertises "lookup_order", and infer calls no tool without a chat format; options.think is true alongside options.schema, and constrained decoding requires direct JSON output without a reasoning prefix; the messages "m\\"1" carry images, which infer reads only with an encoder beside a chat format. Send it without them.',
+			'An infer provider refuses its request: tools advertises "lookup_order", and infer calls no tool without a chat format; the messages "m\\"1" carry images, which infer reads only with an encoder beside a chat format. Send it without them.',
 		)
 		expect(() => checkProviderRequest(PROVIDER_MESSAGES)).not.toThrow()
-		expect(() =>
-			checkProviderRequest(PROVIDER_MESSAGES, undefined, { schema: { type: 'object' } }),
-		).not.toThrow()
-		expect(() => checkProviderRequest(PROVIDER_MESSAGES, undefined, { think: true })).not.toThrow()
 	})
 
-	it('admits tools, think, schema alone, and replayed calls under a chat format, and refuses think true with schema and images without an encoder', () => {
+	it('admits tools and replayed calls under a chat format, and refuses images without an encoder', () => {
 		const calls = [
 			{ id: 'm1', role: 'user' as const, content: 'hi' },
 			{
@@ -7645,32 +7666,24 @@ describe('checkProviderRequest', () => {
 				calls: [{ id: 'c1', name: 'lookup_order', arguments: {} }],
 			},
 		]
-		expect(() =>
-			checkProviderRequest(calls, [{ name: 'lookup_order' }], { think: true }, true),
-		).not.toThrow()
-		expect(() =>
-			checkProviderRequest(calls, [{ name: 'lookup_order' }], { schema: { type: 'object' } }, true),
-		).not.toThrow()
+		expect(() => checkProviderRequest(calls, [{ name: 'lookup_order' }], true)).not.toThrow()
 		const error = captureError(() =>
 			checkProviderRequest(
 				[{ id: 'm3', role: 'user', content: 'hi', images: ['aGk='] }],
 				[{ name: 'lookup_order' }],
-				{ schema: { type: 'object' }, think: true },
 				true,
 			),
 		)
 		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
-			{ schema: true, think: true, images: ['m3'] },
+			{ images: ['m3'] },
 		])
 	})
 
 	it('admits images only with an encoder beside a chat format, and refuses them with an encoder alone', () => {
 		const images = [{ id: 'm4', role: 'user' as const, content: 'hi', images: ['aGk='] }]
-		expect(() => checkProviderRequest(images, undefined, undefined, true, true)).not.toThrow()
-		const error = captureError(() =>
-			checkProviderRequest(images, undefined, undefined, false, true),
-		)
+		expect(() => checkProviderRequest(images, undefined, true, true)).not.toThrow()
+		const error = captureError(() => checkProviderRequest(images, undefined, false, true))
 		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
 			{ images: ['m4'] },

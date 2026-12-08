@@ -64,10 +64,12 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   Track B): the `SmolLM2-135M` decode gap (`123.59 tok/s` `M=1`, `287.38 tok/s` `B=8`) and the
   `Qwen3.5` CPU vision encoding gap (`4,578 -> 2,307.94 ms`, matching Ollama CPU `2,264 ms`) closed
   across Speed Waves `3a`–`3c` and Waves `A`–`G` (`(3d)` CPU bounded busy-spin shipped on
-  `2026-12-05`). Open: `4B` graphics/image checks, the WebGPU `B = 4` `PASS_GEMM_MIN = 4` batch cliff
-  (`44.6 tok/s`, deferred in Speed Wave 3 until `.slot` landed), concurrent `BatchScheduler`
-  `M_knee = 32` prefill pacing behind measured inter-token stalls, ARM NEON `Q6_K`/`Q8_0`
-  repacking parity against Ollama, and wider quantization/host coverage read through item `#30` (Varentropy `T = 0` `TB-11d` closed without re-read under Track B ruling `2026-12-07`).
+  `2026-12-05`). Wave `B1` (`21b647e`) closed the WebGPU `B = 4` `PASS_GEMM_MIN` cliff (`TB-11a`),
+  linear `computeStopHoldback`/`buildCompletion` (`TB-11e.1`), `MaskState`/`MaskInterface` (`Gap G1`),
+  and Varentropy `T = 0` (`TB-11d`, closed without re-read). Open: `4B` graphics/image checks,
+  concurrent `BatchScheduler` `M_knee = 32` prefill pacing behind measured inter-token stalls, ARM NEON
+  `Q6_K`/`Q8_0` repacking parity against Ollama, and wider quantization/host coverage read through item
+  `#30`.
 - **35.** **Per-block `U_32` Rademacher–Walsh–Hadamard `'Q4_0'` paged KV cache** (Track B, triggered
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
@@ -85,10 +87,13 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
     to `studies/` and `@orkestrel/train` until backward throughput reaches `5,000` tokens/s on the
     reference host or a consumer triggers a sealed `studies/` probe beating dense LoRA and a
     uniform-router null control;
-  - _`Ouro`, `Zamba2`, and `Huginn` model families:_ deferred until upstream `llama.cpp` ships a
-    reference architecture inside the `100M–1.5B` envelope and the user gives the word;
-  - _`(3g)` `chromium-experimental-subgroup-matrix`:_ deferred with zero guard code until W3C WebGPU
-    ships unflagged on Windows Dawn D3D12 and macOS Metal and post-`8c` GEMM share exceeds `45%`;
+  - _`Ouro`, `Zamba2`, `Huginn`, `granite3.1-moe:3b`, and `gemma4` model families:_ deferred until
+    upstream `llama.cpp` ships a reference architecture inside the `100M–1.5B` envelope and the user
+    gives the word (plus `blocks`/`schedule`/`step` layer-sharing extensions if needed);
+  - _`(3g)` `chromium-experimental-subgroup-matrix` & `Wasm 3.0` multi-memory:_ deferred with zero
+    guard code until W3C WebGPU ships unflagged on Windows Dawn D3D12 and macOS Metal with
+    post-`8c` GEMM share exceeding `45%` (for `(3g)`), or Wasm 3.0 multi-memory reaches baseline
+    host coverage;
   - _Permanent `KILL` entries (do not reopen):_ `#39` synthetic `5e-3` single-layer `dot4I8Packed`
     bar (`step8c2-probe` hit `maxLogitDiff = 0.006476` on `Q4_K`; closed `#41` also stopped
     `dot4I8Packed` in Phase `1c` under `< 1.5x` whole-token GPU speedup over coalesced/block-hoisted

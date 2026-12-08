@@ -6483,11 +6483,11 @@ export interface SchemaGrammar {
  *
  * @example
  * ```ts
- * const frame: MaskFrame = { phase: 'value', node: 0, spaced: true }
+ * const frame: MaskFrame = { phase: 'value', node: 0, spaces: 0 }
  * ```
  */
 export type MaskFrame =
-	| { readonly phase: 'value'; readonly node: number; readonly spaced: boolean }
+	| { readonly phase: 'value'; readonly node: number; readonly spaces: number }
 	| { readonly phase: 'bytes'; readonly bytes: Uint8Array; readonly offset: number }
 	| {
 			readonly phase: 'enum'
@@ -6512,7 +6512,7 @@ export type MaskFrame =
 			readonly node: number
 			readonly stage: 'open' | 'after' | 'comma'
 			readonly count: number
-			readonly spaced: boolean
+			readonly spaces: number
 	  }
 	| {
 			readonly phase: 'object'
@@ -6520,7 +6520,7 @@ export type MaskFrame =
 			readonly stage: 'open' | 'after' | 'comma' | 'colon' | 'beforeValue'
 			readonly seen: readonly string[]
 			readonly active?: number
-			readonly spaced: boolean
+			readonly spaces: number
 	  }
 	| {
 			readonly phase: 'key'
@@ -6543,7 +6543,7 @@ export type MaskFrame =
  *
  * @example
  * ```ts
- * const thread: MaskThread = { key: 'v0:1', frames: [{ phase: 'value', node: 0, spaced: true }] }
+ * const thread: MaskThread = { key: 'v0:0', frames: [{ phase: 'value', node: 0, spaces: 0 }] }
  * ```
  */
 export interface MaskThread {
@@ -6650,6 +6650,19 @@ export interface MaskInterface<TState extends MaskState = MaskState> {
 	 * ```
 	 */
 	advance(state: TState, token: number): TState
+	/**
+	 * Returns a deterministic run of next token ids implied by the current mask state, or
+	 * undefined when sampling must choose.
+	 *
+	 * @param state - The current mask state
+	 * @returns Deterministic forced token ids, or undefined when multiple choices remain
+	 *
+	 * @example
+	 * ```ts
+	 * const forced = mask.force?.(state)
+	 * ```
+	 */
+	force?(state: TState): readonly number[] | undefined
 }
 
 /**
@@ -6678,6 +6691,94 @@ export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
 	 * ```
 	 */
 	accepts(state: SchemaMaskState): boolean
+	/**
+	 * Returns deterministic forced token ids implied by the current grammar state, or undefined when
+	 * sampling must choose.
+	 *
+	 * @param state - The grammar state to inspect
+	 * @returns Deterministic forced token ids, or undefined when multiple choices remain
+	 *
+	 * @example
+	 * ```ts
+	 * const forced = mask.force(state)
+	 * ```
+	 */
+	force(state: SchemaMaskState): readonly number[] | undefined
+}
+
+/**
+ * Carries an immutable delimiter-gated span mask decoding state produced by `SpanMask.clear` and
+ * `SpanMask.advance`, discriminated by `phase`.
+ *
+ * @example
+ * ```ts
+ * const state: SpanMaskState = { key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: 0, matched: 0 }
+ * ```
+ */
+export type SpanMaskState<TInner extends MaskState = MaskState> =
+	| (MaskState & { readonly phase: 'free'; readonly count: number; readonly matched: number })
+	| (MaskState & {
+			readonly phase: 'inner'
+			readonly count: number
+			readonly matched: number
+			readonly inner: TInner
+	  })
+
+/**
+ * Configures a `SpanMask` over an inner mask, an opening delimiter token sequence, an optional
+ * free-phase token limit, and a repeat policy.
+ *
+ * @example
+ * ```ts
+ * const options: SpanMaskOptions = { inner, open: [10], limit: 32, repeat: false }
+ * ```
+ */
+export interface SpanMaskOptions<TInner extends MaskState = MaskState> {
+	/** Holds the inner constraint mask activated once the `open` delimiter completes. */
+	readonly inner: MaskInterface<TInner>
+	/** Holds the non-empty token id sequence whose completion activates `inner`. */
+	readonly open: readonly number[]
+	/** Holds an optional non-negative safe integer bound on free-phase tokens before forcing `open`. */
+	readonly limit?: number
+	/** If `true`, resets back to the free phase when `inner` accepts; if `false`, remains in `inner`. Default: `false`. */
+	readonly repeat?: boolean
+}
+
+/**
+ * Gates an inner `MaskInterface` behind a multi-token opening delimiter sequence, supporting
+ * optional free-phase token limits and repeated spans.
+ *
+ * @example
+ * ```ts
+ * const mask = createSpanMask({ inner, open: [10] })
+ * const state = mask.clear()
+ * mask.force(state) // undefined while free
+ * ```
+ */
+export interface SpanMaskInterface<TInner extends MaskState = MaskState> extends MaskInterface<
+	SpanMaskState<TInner>
+> {
+	/** Holds the inner constraint mask activated once `open` completes. */
+	readonly inner: MaskInterface<TInner>
+	/** Holds the immutable non-empty delimiter token id sequence. */
+	readonly open: readonly number[]
+	/** Holds the maximum free-phase tokens admitted before forcing `open`, or undefined when unbounded. */
+	readonly limit: number | undefined
+	/** True if reaching an accepted inner state resets back to the free phase; false otherwise. */
+	readonly repeat: boolean
+	/**
+	 * Returns deterministic forced token ids from the active opening delimiter or inner mask, or
+	 * undefined when sampling must choose.
+	 *
+	 * @param state - The current span mask state
+	 * @returns Deterministic forced token ids, or undefined when multiple choices remain
+	 *
+	 * @example
+	 * ```ts
+	 * const forced = mask.force(state)
+	 * ```
+	 */
+	force(state: SpanMaskState<TInner>): readonly number[] | undefined
 }
 
 /**

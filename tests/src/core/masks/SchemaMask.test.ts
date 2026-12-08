@@ -13,7 +13,14 @@ import {
 	scanMatrixSilent,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
-import { compileSchemaGrammar, createSchemaMask, SchemaMask, UTF8_ENCODER } from '@src/core'
+import {
+	compileSchemaGrammar,
+	createSchemaMask,
+	SCHEMA_FORCE_LIMIT,
+	SCHEMA_SPACE_LIMIT,
+	SchemaMask,
+	UTF8_ENCODER,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	createSchemaTestTokenizer,
@@ -242,7 +249,7 @@ describe('SchemaMask', () => {
 		for (const [schemaIndex, schema] of schemas.entries()) {
 			const contract = createContract(schemaToShape(schema))
 			for (let seed = 1; seed <= 5; seed += 1) {
-				const run = runConstrainedSampling(schema, schemaIndex * 100 + seed, 64)
+				const run = runConstrainedSampling(schema, schemaIndex * 100 + seed, 256)
 				expect(run.accepted).toBe(true)
 				const parsed = parseJSON(run.text)
 				expect(parsed).not.toBeUndefined()
@@ -291,6 +298,152 @@ describe('SchemaMask', () => {
 		).toMatchObject({ code: 'ARGUMENT' })
 		const mask = createSchemaMask({ grammar, tokenizer, vocabulary })
 		expect(captureError(() => mask.advance(mask.clear(), 0x74))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('admits up to SCHEMA_SPACE_LIMIT whitespace bytes at each structural gap and masks the 17th', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { items: { type: 'array', items: { type: 'boolean' }, minItems: 1 } },
+				required: ['items'],
+				additionalProperties: false,
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const padded = `\n\n${' '.repeat(14)}{\n    "items":   [\n        true\n    ]\n}`
+		const bytes = Array.from(UTF8_ENCODER.encode(padded))
+		const stepped = { current: mask.clear() }
+		for (let index = 0; index < bytes.length; index += 1) {
+			stepped.current = mask.advance(stepped.current, bytes[index] ?? 0)
+		}
+		expect(mask.accepts(stepped.current)).toBe(true)
+
+		const atLimit = { current: mask.clear() }
+		for (let count = 0; count < SCHEMA_SPACE_LIMIT; count += 1) {
+			atLimit.current = mask.advance(atLimit.current, 0x20)
+		}
+		const overLimitLogits = new Float32Array(vocabulary)
+		mask.mask(atLimit.current, overLimitLogits)
+		expect(overLimitLogits[0x20]).toBe(Number.NEGATIVE_INFINITY)
+		expect(overLimitLogits[0x7b]).toBe(0)
+	})
+
+	it('forces deterministic JSON prefixes, common enum/key prefixes, array bounds, closing quotes, and EOS', () => {
+		const { tokenizer, vocabulary, endId, ids } = createSchemaTestTokenizer()
+		const statusMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { status: { type: 'boolean' } },
+				required: ['status'],
+				additionalProperties: false,
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const openForced = statusMask.force(statusMask.clear()) ?? []
+		expect(tokenizer.decode([...openForced])).toBe('{"status":')
+		const afterOpen = { current: statusMask.clear() }
+		for (let index = 0; index < openForced.length; index += 1) {
+			afterOpen.current = statusMask.advance(afterOpen.current, openForced[index] ?? 0)
+		}
+		expect(statusMask.force(afterOpen.current)).toBeUndefined()
+		const afterValue = statusMask.advance(afterOpen.current, ids['true'] ?? 0)
+		expect(statusMask.force(afterValue)).toStrictEqual([0x7d, endId])
+		const afterClose = statusMask.advance(afterValue, 0x7d)
+		expect(statusMask.force(afterClose)).toStrictEqual([endId])
+		const done = statusMask.advance(afterClose, endId)
+		expect(statusMask.force(done)).toBeUndefined()
+
+		const enumPrefixMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ enum: ['prefix_a', 'prefix_b'] }),
+			tokenizer,
+			vocabulary,
+		})
+		expect(tokenizer.decode([...(enumPrefixMask.force(enumPrefixMask.clear()) ?? [])])).toBe(
+			'"prefix_',
+		)
+
+		const overlapMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ enum: [1, 10] }),
+			tokenizer,
+			vocabulary,
+		})
+		expect(overlapMask.force(overlapMask.clear())).toStrictEqual([0x31])
+		const afterOne = overlapMask.advance(overlapMask.clear(), 0x31)
+		expect(overlapMask.force(afterOne)).toBeUndefined()
+
+		const emptyArrayMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'array', items: { type: 'boolean' }, maxItems: 0 }),
+			tokenizer,
+			vocabulary,
+		})
+		expect(emptyArrayMask.force(emptyArrayMask.clear())).toStrictEqual([0x5b, 0x5d, endId])
+
+		const fixedStringMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'string', minLength: 1, maxLength: 1 }),
+			tokenizer,
+			vocabulary,
+		})
+		const strOpen = fixedStringMask.advance(fixedStringMask.clear(), 0x22)
+		expect(fixedStringMask.force(strOpen)).toBeUndefined()
+		const strFull = fixedStringMask.advance(strOpen, 0x61)
+		expect(fixedStringMask.force(strFull)).toStrictEqual([0x22, endId])
+
+		const unionObjectMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				anyOf: [
+					{
+						type: 'object',
+						properties: { kind: { const: 'a' } },
+						required: ['kind'],
+						additionalProperties: false,
+					},
+					{
+						type: 'object',
+						properties: { kind: { const: 'b' } },
+						required: ['kind'],
+						additionalProperties: false,
+					},
+				],
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		expect(unionObjectMask.force(unionObjectMask.clear())).toStrictEqual([0x7b])
+	})
+
+	it('caps forced runs at SCHEMA_FORCE_LIMIT bytes, falls back to single bytes, and invalidates cache on reindex', () => {
+		const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
+		const longValue = 'x'.repeat(SCHEMA_FORCE_LIMIT + 32)
+		const longMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: longValue }),
+			tokenizer,
+			vocabulary,
+		})
+		const firstChunk = longMask.force(longMask.clear()) ?? []
+		expect(firstChunk.length).toBeGreaterThan(0)
+		expect(tokenizer.bytes(firstChunk[0] ?? 0).length).toBe(1)
+		expect(firstChunk.length).toBe(SCHEMA_FORCE_LIMIT)
+		const mid = { current: longMask.clear() }
+		for (let index = 0; index < firstChunk.length; index += 1) {
+			mid.current = longMask.advance(mid.current, firstChunk[index] ?? 0)
+		}
+		const secondChunk = longMask.force(mid.current) ?? []
+		expect(tokenizer.decode([...firstChunk, ...secondChunk.slice(0, -1)])).toBe(`"${longValue}"`)
+		expect(secondChunk.at(-1)).toBe(endId)
+
+		const lateVocabMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'ok' }),
+			tokenizer,
+		})
+		expect(lateVocabMask.force(lateVocabMask.clear())).toBeDefined()
+		lateVocabMask.mask(lateVocabMask.clear(), new Float32Array(vocabulary))
+		expect(lateVocabMask.force(lateVocabMask.clear())).toBeDefined()
+		expect(captureError(() => lateVocabMask.force(JSON.parse('{}')))).toMatchObject({
 			code: 'ARGUMENT',
 		})
 	})

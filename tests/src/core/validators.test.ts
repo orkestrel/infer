@@ -38,6 +38,7 @@ import {
 	isSchemaMaskState,
 	isSeed,
 	isShiftOptions,
+	isSpanMaskState,
 	isStop,
 	isTemperature,
 	isThinkingReplay,
@@ -429,10 +430,10 @@ describe('isSchemaMaskState', () => {
 		expect(isSchemaMaskState({ key: 'done', accepted: true, free: false, threads: [] })).toBe(true)
 		expect(
 			isSchemaMaskState({
-				key: 'v0:1',
+				key: 'v0:0',
 				accepted: false,
 				free: false,
-				threads: [{ key: 'v0:1', frames: [{ phase: 'value', node: 0, spaced: true }] }],
+				threads: [{ key: 'v0:0', frames: [{ phase: 'value', node: 0, spaces: 0 }] }],
 			}),
 		).toBe(true)
 		expect(
@@ -447,11 +448,68 @@ describe('isSchemaMaskState', () => {
 	})
 })
 
-describe('isMaskInterface', () => {
-	it('admits mask interfaces exposing clear, mask, and advance and refuses incomplete values', () => {
-		expect(isMaskInterface(VALID_TEST_MASK)).toBe(true)
+describe('isSpanMaskState', () => {
+	it('admits valid free and inner span mask states and refuses malformed values', () => {
 		expect(
-			[...INVALID_TEST_MASKS, ...createHostileValues()].some((value) => isMaskInterface(value)),
+			isSpanMaskState({
+				key: 'free:0:0:1',
+				accepted: false,
+				free: true,
+				phase: 'free',
+				count: 0,
+				matched: 0,
+			}),
+		).toBe(true)
+		expect(
+			isSpanMaskState({
+				key: 'inner:root',
+				accepted: true,
+				free: false,
+				phase: 'inner',
+				count: 0,
+				matched: 2,
+				inner: { key: 'root', accepted: true, free: false, threads: [] },
+			}),
+		).toBe(true)
+		expect(
+			[
+				{ key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: -1, matched: 0 },
+				{ key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: 1.5, matched: 0 },
+				{
+					key: 'free:0:0:1',
+					accepted: false,
+					free: true,
+					phase: 'free',
+					count: 0,
+					matched: 0,
+					extra: true,
+				},
+				{ key: 'inner:root', accepted: false, free: false, phase: 'inner', count: 0, matched: 1 },
+				{
+					key: 'inner:root',
+					accepted: false,
+					free: false,
+					phase: 'inner',
+					count: 0,
+					matched: 1,
+					inner: { key: 'root', accepted: 'yes', free: false },
+				},
+				...createHostileValues(),
+			].some((value) => isSpanMaskState(value)),
+		).toBe(false)
+	})
+})
+
+describe('isMaskInterface', () => {
+	it('admits mask interfaces exposing clear, mask, advance, and optional force and refuses incomplete values', () => {
+		expect(isMaskInterface(VALID_TEST_MASK)).toBe(true)
+		expect(isMaskInterface({ ...VALID_TEST_MASK, force: () => undefined })).toBe(true)
+		expect(
+			[
+				...INVALID_TEST_MASKS,
+				{ ...VALID_TEST_MASK, force: 'not-a-function' },
+				...createHostileValues(),
+			].some((value) => isMaskInterface(value)),
 		).toBe(false)
 	})
 })

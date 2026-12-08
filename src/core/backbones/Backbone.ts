@@ -690,6 +690,46 @@ export class Backbone implements BackboneInterface {
 		const history = Array.from(tokens)
 		const total = tokens.length + (options.limit ?? Number.POSITIVE_INFINITY)
 		for (;;) {
+			const forced = maskState.current === undefined ? undefined : mask?.force?.(maskState.current)
+			if (forced !== undefined && forced.length > 0) {
+				for (let index = 0; index < forced.length; index += 1) {
+					const fullNow = sequence.length >= room
+					if (fullNow && shift === undefined) return { reason: 'context' }
+					if (history.length >= total) return { reason: 'limit' }
+					if (fullNow) {
+						const keep = Math.max(0, Math.min(limit - 4, shift?.keep ?? 0))
+						const left = sequence.length - 1 - keep
+						const discard = Math.min(
+							Math.max(0, shift?.discard ?? Math.floor(left / 2)),
+							Math.max(0, left - 1),
+						)
+						if (discard === 0) return { reason: 'context' }
+						await this.#track(
+							this.#shift(Array.from(this.#forwards), sequence, keep, discard, signal, slot),
+						)
+						sequence.splice(keep, discard)
+					}
+					const token = forced[index]
+					if (token === undefined) break
+					if (matchesOutOfVocabulary(token, architecture.vocabulary)) {
+						throw new InferError(
+							`The mask forced ${token}, which is no id of the ${architecture.vocabulary}-token vocabulary.`,
+							{ code: 'ARGUMENT', context: { token } },
+						)
+					}
+					if (mask !== undefined && maskState.current !== undefined) {
+						maskState.current = mask.advance(maskState.current, token)
+					}
+					if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
+					sequence.push(token)
+					history.push(token)
+					this.#emitter.emit('token', token)
+					if (clock !== undefined) this.#mark(clock)
+					yield token
+					this.#check(signal, 'The generation')
+				}
+				continue
+			}
 			const full = sequence.length >= room
 			if (full && shift === undefined) return { reason: 'context' }
 			if (history.length >= total) return { reason: 'limit' }

@@ -1,0 +1,348 @@
+import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
+import { captureError } from '@orkestrel/test'
+import {
+	Backbone,
+	compileSchemaGrammar,
+	createBackbone,
+	createBatchScheduler,
+	createSampler,
+	createSchemaMask,
+	createSpanMask,
+	isInferError,
+	KernelForward,
+	MemorySource,
+	SerialExecutor,
+	SpanMask,
+	UTF8_ENCODER,
+} from '@src/core'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import {
+	buildTinyBase,
+	buildTinyHybridBase,
+	collectGeneration,
+	createBackboneOptions,
+	createBrokenForceMask,
+	createForcedTestMask,
+	createImmediateAcceptMask,
+	createSchemaTestTokenizer,
+	createScriptedMaskForward,
+	createSelectionForward,
+	createThinkSchemaTokenizer,
+	pickKernelForwardOptions,
+	TINY_HYBRID_LIMIT,
+	UNDEFINED_FORCE_MASK,
+} from '../../../setup.js'
+
+const LLAMA_BASE = buildTinyBase()
+const HYBRID_BASE = buildTinyHybridBase()
+
+describe('SpanMask', () => {
+	it('validates constructor options and exposes readonly configuration properties', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary,
+		})
+		const mask = createSpanMask({ inner, open: [10, 20], limit: 4, repeat: true })
+		expect(mask.inner).toBe(inner)
+		expect(mask.open).toStrictEqual([10, 20])
+		expect(mask.limit).toBe(4)
+		expect(mask.repeat).toBe(true)
+
+		expect(captureError(() => new SpanMask({ inner, open: [] }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => new SpanMask({ inner, open: [-1] }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => new SpanMask({ inner, open: [1.5] }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => new SpanMask({ inner, open: [10], limit: -1 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => new SpanMask({ inner, open: [10], limit: 1.5 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('matches multi-token delimiters via KMP, enforces limit, and transitions into inner mask', () => {
+		const { tokenizer, vocabulary, endId, ids } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary,
+		})
+		const mask = createSpanMask({ inner, open: [1, 2, 1, 3], limit: 6 })
+		const s0 = mask.clear()
+		expect(s0.phase).toBe('free')
+		expect(s0.free).toBe(true)
+		expect(mask.force(s0)).toBeUndefined()
+
+		// Feed [9, 1, 2, 1, 2, 1]: count reaches 6 (limit) with matched=3 on overlapping KMP prefix.
+		const s1 = mask.advance(s0, 9)
+		const s2 = mask.advance(s1, 1)
+		const s3 = mask.advance(s2, 2)
+		const s4 = mask.advance(s3, 1)
+		const s5 = mask.advance(s4, 2)
+		expect(s5.matched).toBe(2)
+		const s6 = mask.advance(s5, 1)
+		expect(s6.phase).toBe('free')
+		expect(s6.count).toBe(6)
+		expect(s6.matched).toBe(3)
+		expect(s6.free).toBe(false)
+		expect(mask.force(s6)).toStrictEqual([3])
+
+		const logits = new Float32Array(vocabulary)
+		mask.mask(s6, logits)
+		expect(logits[3]).toBe(0)
+		expect(logits[4]).toBe(Number.NEGATIVE_INFINITY)
+		expect(captureError(() => mask.advance(s6, 4))).toMatchObject({ code: 'ARGUMENT' })
+
+		const innerState = mask.advance(s6, 3)
+		expect(innerState.phase).toBe('inner')
+		expect(innerState.accepted).toBe(false)
+		expect(innerState.free).toBe(false)
+		const doneInner = mask.advance(innerState, ids['true'] ?? 0)
+		expect(doneInner.accepted).toBe(true)
+		expect(mask.force(doneInner)).toStrictEqual([endId])
+	})
+
+	it('forces open immediately on limit 0 and resets or trims inner forces when repeat is true', () => {
+		const { tokenizer, vocabulary, ids } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'ok' }),
+			tokenizer,
+			vocabulary,
+		})
+		const immediate = createSpanMask({ inner, open: [7, 8], limit: 0 })
+		const start = immediate.clear()
+		expect(start.free).toBe(false)
+		expect(immediate.force(start)).toStrictEqual([7, 8])
+
+		const repeating = createSpanMask({ inner, open: [9], repeat: true })
+		const opened = repeating.advance(repeating.clear(), 9)
+		expect(opened.phase).toBe('inner')
+		const forcedRepeat = repeating.force(opened) ?? []
+		expect(tokenizer.decode([...forcedRepeat])).toBe('"ok"')
+		const mid = { current: opened }
+		for (let index = 0; index < forcedRepeat.length; index += 1) {
+			mid.current = repeating.advance(mid.current, forcedRepeat[index] ?? 0)
+		}
+		expect(mid.current.phase).toBe('free')
+		expect(mid.current.count).toBe(0)
+
+		const trivialInner = createImmediateAcceptMask([ids['true'] ?? 0])
+		const trivialRepeat = createSpanMask({ inner: trivialInner, open: [5], repeat: true })
+		const afterOpen = trivialRepeat.advance(trivialRepeat.clear(), 5)
+		expect(afterOpen.phase).toBe('free')
+		expect(
+			trivialRepeat.force({
+				key: 'inner:accepted',
+				accepted: false,
+				free: false,
+				phase: 'inner',
+				count: 0,
+				matched: 1,
+				inner: { key: 'accepted', accepted: true, free: false },
+			}),
+		).toBeUndefined()
+
+		expect(captureError(() => repeating.force(JSON.parse('{}')))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			captureError(() =>
+				repeating.mask(
+					{ key: 'bad', accepted: false, free: true, phase: 'free', count: 0, matched: 1 },
+					new Float32Array(vocabulary),
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('chains SpanMask and SchemaMask forcing in Backbone.generate while preserving strict 0-ULP unforced parity', async () => {
+		const { tokenizer, vocabulary, thinkCloseId, endId } = createThinkSchemaTokenizer()
+		const baseOptions = await createBackboneOptions(LLAMA_BASE, 48)
+		const baseForward = new KernelForward(pickKernelForwardOptions(baseOptions))
+		const schema = {
+			type: 'object',
+			properties: { verdict: { enum: ['met', 'unmet'] } },
+			required: ['verdict'],
+			additionalProperties: false,
+		} as const
+		const contract = createContract(schemaToShape(schema))
+		const colonByte = 0x3a
+		const metTokens = Array.from(UTF8_ENCODER.encode('"met"'))
+		const thinkingTokens = Array.from(UTF8_ENCODER.encode('plan'))
+		const scripted = createScriptedMaskForward(
+			createSelectionForward(baseForward).forward,
+			vocabulary,
+			[
+				[[thinkingTokens[0] ?? 0], thinkingTokens[1] ?? 0],
+				[[thinkingTokens[1] ?? 0], thinkingTokens[2] ?? 0],
+				[[thinkingTokens[2] ?? 0], thinkingTokens[3] ?? 0],
+				[[thinkingTokens[3] ?? 0], thinkCloseId],
+				[[colonByte], metTokens[0] ?? 0],
+				[[metTokens[0] ?? 0], metTokens[1] ?? 0],
+				[[metTokens[1] ?? 0], metTokens[2] ?? 0],
+				[[metTokens[2] ?? 0], metTokens[3] ?? 0],
+				[[metTokens[3] ?? 0], metTokens[4] ?? 0],
+			],
+			thinkingTokens[0] ?? 0,
+		)
+		const backbone = new Backbone({
+			...baseOptions,
+			context: {
+				...baseOptions.context,
+				architecture: { ...baseOptions.context.architecture, vocabulary },
+			},
+			tokenizer,
+			forward: scripted.forward,
+		})
+		onTestFinished(() => backbone.destroy())
+		const schemaMask = createSchemaMask({
+			grammar: compileSchemaGrammar(schema),
+			tokenizer,
+			vocabulary,
+		})
+		const spanMask = createSpanMask({ inner: schemaMask, open: [thinkCloseId] })
+		const [tokens, reason] = await collectGeneration(
+			backbone.generate([1, 2], { mask: spanMask, sampler: createSampler({ temperature: 0 }) }),
+		)
+		expect(reason).toBe('end')
+		const closeIndex = tokens.indexOf(thinkCloseId)
+		expect(closeIndex).toBe(4)
+		const parsed = parseJSON(tokenizer.decode(tokens.slice(closeIndex + 1)))
+		expect(admitValue(contract, parsed).success).toBe(true)
+		expect(scripted.calls.calls.some(([op]) => op === 'select')).toBe(true)
+
+		// Verify limit: 0 forces open and SchemaMask prefix immediately with zero forwards for forced boilerplate.
+		const immediateCallsBefore = scripted.calls.count
+		const immediateMask = createSpanMask({
+			inner: createSchemaMask({
+				grammar: compileSchemaGrammar({ const: 'ok' }),
+				tokenizer,
+				vocabulary,
+			}),
+			open: [thinkCloseId],
+			limit: 0,
+		})
+		const [immediateTokens, immediateReason] = await collectGeneration(
+			backbone.generate([1, 2], { mask: immediateMask }),
+		)
+		expect(immediateReason).toBe('end')
+		expect(immediateTokens[0]).toBe(thinkCloseId)
+		expect(tokenizer.decode(immediateTokens.slice(1))).toBe('"ok"')
+		expect(scripted.calls.count).toBe(immediateCallsBefore)
+
+		// Strict 0-ULP parity when mask is absent vs mask with force() returning undefined.
+		const strictBackbone = await createBackbone(new MemorySource(LLAMA_BASE), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 24,
+		})
+		onTestFinished(() => strictBackbone.destroy())
+		const [unmasked] = await collectGeneration(
+			strictBackbone.generate([1, 2, 3], { limit: 4, sampler: createSampler({ temperature: 0 }) }),
+		)
+		const [withUndefinedForce] = await collectGeneration(
+			strictBackbone.generate([1, 2, 3], {
+				limit: 4,
+				sampler: createSampler({ temperature: 0 }),
+				mask: UNDEFINED_FORCE_MASK,
+			}),
+		)
+		expect(withUndefinedForce).toStrictEqual(unmasked)
+		expect(endId).toBeGreaterThan(0)
+	})
+
+	it('drains forced tokens in BatchScheduler across prefill-to-decode, M-RoPE positions, aborts, and faults', async () => {
+		const { tokenizer, vocabulary, thinkCloseId } = createThinkSchemaTokenizer()
+		const baseOptions = await createBackboneOptions(HYBRID_BASE, TINY_HYBRID_LIMIT)
+		const innerForward = new KernelForward(pickKernelForwardOptions(baseOptions))
+		const selectable = createSelectionForward(innerForward)
+		const schema = {
+			type: 'object',
+			properties: { flag: { type: 'boolean' } },
+			required: ['flag'],
+			additionalProperties: false,
+		} as const
+		const contract = createContract(schemaToShape(schema))
+		const scripted = createScriptedMaskForward(
+			selectable.forward,
+			vocabulary,
+			[
+				[[0x3a], 0x74],
+				[[0x74], 0x72],
+				[[0x74, 0x72], 0x75],
+				[[0x72, 0x75], 0x65],
+			],
+			0x74,
+		)
+		const scheduler = createBatchScheduler({
+			forward: scripted.forward,
+			tokenizer,
+			architecture: { ...baseOptions.context.architecture, vocabulary },
+			digest: baseOptions.digest,
+			slots: 2,
+			limit: TINY_HYBRID_LIMIT,
+			block: 4,
+			chunk: 16,
+		})
+		onTestFinished(() => scheduler.destroy())
+		const spanMask = createSpanMask({
+			inner: createSchemaMask({
+				grammar: compileSchemaGrammar(schema),
+				tokenizer,
+				vocabulary,
+			}),
+			open: [thinkCloseId],
+			limit: 0,
+		})
+		const image = {
+			digest: baseOptions.digest,
+			grid: { width: 4, height: 4, columns: 2, rows: 2 },
+			values: new Float32Array(4 * baseOptions.context.architecture.dimension),
+		}
+		const [tokens, reason] = await collectGeneration(
+			scheduler.generate([1, image], {
+				mask: spanMask,
+				sampler: createSampler({ temperature: 0 }),
+				limit: 20,
+			}),
+		)
+		expect(reason).toBe('end')
+		expect(tokens[0]).toBe(thinkCloseId)
+		const decoded = parseJSON(tokenizer.decode(tokens.slice(1)))
+		expect(admitValue(contract, decoded).success).toBe(true)
+		const decodeBatchCall = scripted.calls.calls.find(([op, past]) => op === 'batch' && past >= 5)
+		expect(decodeBatchCall?.[3]?.[0]).toStrictEqual([3, 3, 3])
+
+		// Fault in force() isolates failing slot without starving sibling request.
+		const broken = new Error('Broken force.')
+		const siblingPrompt = [1, 2, 3]
+		const [badError, [goodTokens]] = await Promise.all([
+			collectGeneration(
+				scheduler.generate(siblingPrompt, { limit: 2, mask: createBrokenForceMask(broken) }),
+			).catch((caught: unknown) => caught),
+			collectGeneration(scheduler.generate(siblingPrompt, { limit: 2 })),
+		])
+		expect(badError).toBe(broken)
+		expect(goodTokens).toHaveLength(2)
+
+		// Abort triggered inside token listener stops forced drain cleanly.
+		const controller = new AbortController()
+		const forcedState = createForcedTestMask([10, 11, 12], 0)
+		scheduler.emitter.on('token', () => {
+			controller.abort()
+		})
+		const aborted = await collectGeneration(
+			scheduler.generate(siblingPrompt, { mask: forcedState.mask, limit: 6 }, controller.signal),
+		).catch((caught: unknown) => caught)
+		expect(isInferError(aborted) && aborted.code).toBe('ABORT')
+		expect(forcedState.advanced).toStrictEqual([10])
+		expect(scheduler.stats().active).toBe(0)
+	})
+})

@@ -1939,12 +1939,10 @@ describe('setup provider fixtures', () => {
 		expect(new Set(PROVIDER_REFUSALS.map(([name]) => name)).size).toBe(PROVIDER_REFUSALS.length)
 		expect(
 			PROVIDER_REFUSALS.slice(0, -1).flatMap(([, , context]) => Object.keys(context)),
-		).toStrictEqual(['tools', 'schema', 'think', 'images', 'calls'])
+		).toStrictEqual(['tools', 'images', 'calls'])
 		expect(Object.keys(PROVIDER_REFUSALS.at(-1)?.[2] ?? {}).toSorted()).toStrictEqual([
 			'calls',
 			'images',
-			'schema',
-			'think',
 			'tools',
 		])
 		expect(PROVIDER_ADMISSIONS.map(([name]) => name)).toStrictEqual([

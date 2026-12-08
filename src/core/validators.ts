@@ -44,6 +44,7 @@ import type {
 	SelectResult,
 	SequenceEntry,
 	ShiftOptions,
+	SpanMaskState,
 	StackedTarget,
 	StepReading,
 	ThreadProgram,
@@ -79,6 +80,7 @@ import {
 	isUndefined,
 	keyOf,
 	literalOf,
+	objectOf,
 	recordOf,
 	unionOf,
 } from '@orkestrel/contract'
@@ -1319,7 +1321,7 @@ export function isSchemaMaskState(value: unknown): value is SchemaMaskState {
 }
 
 /**
- * Checks whether a value implements `MaskInterface` (`clear`, `mask`, and `advance`).
+ * Checks whether a value implements `MaskInterface` (`clear`, `mask`, `advance`, and optional `force`).
  *
  * @param value - The value to inspect
  * @returns True if `value` exposes the `MaskInterface` methods; false otherwise
@@ -1330,12 +1332,54 @@ export function isSchemaMaskState(value: unknown): value is SchemaMaskState {
  * ```
  */
 export function isMaskInterface(value: unknown): value is MaskInterface {
-	return holds(
-		() =>
-			isObject(value) &&
-			isFunction(Reflect.get(value, 'clear')) &&
-			isFunction(Reflect.get(value, 'mask')) &&
-			isFunction(Reflect.get(value, 'advance')),
+	return holds(() => {
+		if (
+			!isObject(value) ||
+			!isFunction(Reflect.get(value, 'clear')) ||
+			!isFunction(Reflect.get(value, 'mask')) ||
+			!isFunction(Reflect.get(value, 'advance'))
+		) {
+			return false
+		}
+		const force = Reflect.get(value, 'force')
+		return force === undefined || isFunction(force)
+	})
+}
+
+/**
+ * Checks whether a value is a `SpanMaskState` carrying `MaskState` fields, a `free` or `inner`
+ * phase discriminant, token counters, and an inner `MaskState` when in the `inner` phase.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `SpanMaskState`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isSpanMaskState({ key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: 0, matched: 0 }) // true
+ * isSpanMaskState({ key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: -1, matched: 0 }) // false
+ * ```
+ */
+export function isSpanMaskState(value: unknown): value is SpanMaskState {
+	return holds(() =>
+		unionOf(
+			recordOf({
+				key: isString,
+				accepted: isBoolean,
+				free: isBoolean,
+				phase: literalOf(['free']),
+				count: andOf(isNonNegativeInteger, isSafeInteger),
+				matched: andOf(isNonNegativeInteger, isSafeInteger),
+			}),
+			recordOf({
+				key: isString,
+				accepted: isBoolean,
+				free: isBoolean,
+				phase: literalOf(['inner']),
+				count: andOf(isNonNegativeInteger, isSafeInteger),
+				matched: andOf(isNonNegativeInteger, isSafeInteger),
+				inner: objectOf({ key: isString, accepted: isBoolean, free: isBoolean }),
+			}),
+		)(value),
 	)
 }
 

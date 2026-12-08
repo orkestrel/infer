@@ -20,12 +20,18 @@ import type {
 	EncoderInterface,
 	ImageEmbedding,
 	InferProviderOptions,
+	MaskInterface,
 	SamplerOptions,
 	SchemaDocument,
 	ShiftOptions,
 	TokenizerInterface,
 } from '../types.js'
-import { buildProviderResult, createThinkSplitter, ProviderAbortError } from '@orkestrel/agent'
+import {
+	buildProviderResult,
+	createThinkSplitter,
+	ProviderAbortError,
+	THINK_CLOSE,
+} from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
 import {
 	attempt,
@@ -65,6 +71,7 @@ import {
 } from '../helpers.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
+import { SpanMask } from '../masks/SpanMask.js'
 import { Sampler } from '../samplers/Sampler.js'
 
 /**
@@ -255,8 +262,10 @@ export class InferProvider implements ProviderInterface {
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
-	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; refused
-	 * when `think` is `true` alongside `schema`, and when `schema` is malformed or unsatisfiable
+	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; wraps
+	 * the compiled `SchemaMask` in a `SpanMask` gated on `</think>` when `think` is `true` outside
+	 * an assistant content prefill, and refuses malformed, unsatisfiable, or unencodable inputs
+	 * with `ARGUMENT`
 	 * @returns The turn's content, its reasoning and tool calls when present, its usage, and whether
 	 * it was truncated
 	 *
@@ -287,8 +296,10 @@ export class InferProvider implements ProviderInterface {
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
-	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; refused
-	 * when `think` is `true` alongside `schema`, and when `schema` is malformed or unsatisfiable
+	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; wraps
+	 * the compiled `SchemaMask` in a `SpanMask` gated on `</think>` when `think` is `true` outside
+	 * an assistant content prefill, and refuses malformed, unsatisfiable, or unencodable inputs
+	 * with `ARGUMENT`
 	 * @returns A generator of each settled delta, returning the turn's content, its reasoning and tool
 	 * calls when present, its usage, and whether it was truncated
 	 *
@@ -307,23 +318,13 @@ export class InferProvider implements ProviderInterface {
 		if (signal.aborted) throw new ProviderAbortError({ content: '' })
 		const format = this.#format
 		const requestedThink = options?.think ?? this.#think
-		const checkedOptions: ProviderStreamOptions | undefined =
-			options === undefined && this.#think === undefined
-				? undefined
-				: {
-						...(options?.schema === undefined ? {} : { schema: options.schema }),
-						...(requestedThink === undefined ? {} : { think: requestedThink }),
-					}
-		checkProviderRequest(
-			messages,
-			tools,
-			checkedOptions,
-			format !== undefined,
-			this.#encoder !== undefined,
-		)
+		checkProviderRequest(messages, tools, format !== undefined, this.#encoder !== undefined)
 		const { tokenizer } = this.#backbone
-		const mask = this.#resolveMask(options?.schema, tokenizer)
-		const think = requestedThink ?? (mask === undefined ? undefined : false)
+		const last = messages.at(-1)
+		const prefill = last?.role === 'assistant' && last.content !== ''
+		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
+		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
+		const mask = this.#resolveGenerationMask(schemaMask, think, prefill, tokenizer)
 		const settings: ChatFormatOptions = {
 			...(think === undefined ? {} : { think }),
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
@@ -494,6 +495,34 @@ export class InferProvider implements ProviderInterface {
 		}
 		this.#masks.set(schemaKey.value, built)
 		return built
+	}
+
+	// Wraps a compiled schema mask in a SpanMask gated on THINK_CLOSE when reasoning precedes JSON.
+	#resolveGenerationMask(
+		schemaMask: SchemaMask | undefined,
+		think: boolean | undefined,
+		prefill: boolean,
+		tokenizer: TokenizerInterface,
+	): MaskInterface | undefined {
+		if (schemaMask === undefined || think !== true || prefill) return schemaMask
+		const encoded = attempt(() => {
+			const prefix = tokenizer.encode('').length
+			return tokenizer.encode(THINK_CLOSE).slice(prefix)
+		})
+		const open = encoded.success ? encoded.value : []
+		const decoded = open.length > 0 ? attempt(() => tokenizer.decode(open)) : undefined
+		if (
+			!encoded.success ||
+			open.length === 0 ||
+			!decoded?.success ||
+			decoded.value !== THINK_CLOSE
+		) {
+			throw new InferError(
+				`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning beside a schema.`,
+				{ code: 'ARGUMENT', context: { think: true, schema: true } },
+			)
+		}
+		return new SpanMask({ inner: schemaMask, open })
 	}
 
 	// Compiles the template option, or the base file's template when the options hold none.

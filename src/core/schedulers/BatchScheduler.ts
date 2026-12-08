@@ -975,6 +975,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		const begun = metered ? performance.now() : 0
 		this.#purgeAborted()
 		this.#admitWaiting()
+		this.#drainForced(explicit)
 		const budget = Math.min(this.#chunk, this.#limit)
 		const candidates = Array.from(this.#active.values()).filter(
 			(active) =>
@@ -996,17 +997,30 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const active = decoders[index]
 			if (active === undefined) continue
 			const past = active.progress[0] ?? 0
-			const nextToken = active.sequence[active.sequence.length - 1]
-			if (nextToken === undefined) continue
+			const totalRows = active.promptRows + (active.progress[1] ?? 0)
+			const pending = totalRows - past
+			const rows = Math.min(pending, budget - decodeRows)
+			if (rows <= 0) continue
+			const startIndex = active.sequence.length - pending
+			const entries = active.sequence.slice(startIndex, startIndex + rows)
+			const lastPos = active.positions[active.positions.length - 1]
+			const nextPromptPos =
+				lastPos === undefined ? 0 : Math.max(lastPos[0], lastPos[1], lastPos[2]) + 1
+			const basePos = nextPromptPos + (past - active.promptRows)
+			const positions: RotaryPosition[] = Array.from({ length: rows }, (_, offset) => [
+				basePos + offset,
+				basePos + offset,
+				basePos + offset,
+			])
 			packed.push({
 				active,
-				entries: [nextToken],
-				positions: [[past, past, past]],
+				entries,
+				positions,
 				past,
-				rows: 1,
-				readout: true,
+				rows,
+				readout: past + rows === totalRows,
 			})
-			decodeRows += 1
+			decodeRows += rows
 		}
 		let prefillRows = 0
 		for (
@@ -1021,13 +1035,14 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const slice = this.#sliceEntries(active.prompt, past, remaining)
 			if (slice.rows === 0) continue
 			const endRow = past + slice.rows
+			const totalRows = active.promptRows + (active.progress[1] ?? 0)
 			packed.push({
 				active,
 				entries: slice.entries,
 				positions: active.positions.slice(past, endRow),
 				past,
 				rows: slice.rows,
-				readout: endRow === active.promptRows,
+				readout: endRow === totalRows,
 			})
 			prefillRows += slice.rows
 		}
@@ -1105,6 +1120,17 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const nextProcessed = prevProcessed + item.rows
 			item.active.progress[0] = nextProcessed
 			this.#cachePrefixBlocks(item.active, prevProcessed, nextProcessed)
+			const prefillTotal = item.active.promptRows + (item.active.progress[1] ?? 0)
+			if (
+				item.active.state.phase === 'prefilling' &&
+				nextProcessed === item.active.promptRows &&
+				prefillTotal > item.active.promptRows
+			) {
+				this.#active.set(item.active.slot, {
+					...item.active,
+					state: { phase: 'decoding' },
+				})
+			}
 			if (!item.readout) continue
 			if (logits === undefined) {
 				this.#rejectPending(
@@ -1192,6 +1218,98 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		for (const active of Array.from(this.#active.values())) {
 			if (this.#aborted.has(active.id)) {
 				this.#releaseSlot(active.slot)
+			}
+		}
+	}
+
+	// Emits deterministic forced tokens for active generate slots with demand before forward packing.
+	#drainForced(explicit: boolean): void {
+		for (const active of Array.from(this.#active.values())) {
+			if (this.#destroyed) return
+			if (active.mode !== 'generate' || this.#aborted.has(active.id)) continue
+			if (!explicit && active.waiters.length === 0) continue
+			if (active.mask === undefined || active.maskState === undefined) continue
+			for (let step = 0; step < this.#limit; step += 1) {
+				if (this.#destroyed || this.#aborted.has(active.id) || !this.#active.has(active.slot)) {
+					break
+				}
+				const generatedBefore = active.progress[1] ?? 0
+				const totalBefore = active.promptRows + generatedBefore
+				if (generatedBefore >= active.maxTokens || totalBefore >= this.#limit) {
+					const reason: GenerationReason = totalBefore >= this.#limit ? 'context' : 'limit'
+					active.cleanup()
+					this.#deliver(active, { done: true, result: { reason } })
+					this.#releaseSlot(active.slot)
+					break
+				}
+				const forcedResult = this.#forceMaskSafe(active.mask, active.maskState)
+				if (!forcedResult.ok) {
+					active.cleanup()
+					this.#rejectPending(active, forcedResult.error)
+					this.#releaseSlot(active.slot)
+					break
+				}
+				const forced = forcedResult.tokens
+				if (forced === undefined || forced.length === 0) break
+				for (let index = 0; index < forced.length; index += 1) {
+					if (this.#destroyed || this.#aborted.has(active.id) || !this.#active.has(active.slot)) {
+						break
+					}
+					const currentGenerated = active.progress[1] ?? 0
+					const currentTotal = active.promptRows + currentGenerated
+					if (currentGenerated >= active.maxTokens || currentTotal >= this.#limit) {
+						const reason: GenerationReason = currentTotal >= this.#limit ? 'context' : 'limit'
+						active.cleanup()
+						this.#deliver(active, { done: true, result: { reason } })
+						this.#releaseSlot(active.slot)
+						break
+					}
+					const token = forced[index]
+					if (token === undefined) break
+					if (matchesOutOfVocabulary(token, this.#architecture.vocabulary)) {
+						active.cleanup()
+						this.#rejectPending(
+							active,
+							new InferError(
+								`The mask forced ${token}, which is no id of the ${this.#architecture.vocabulary}-token vocabulary.`,
+								{ code: 'ARGUMENT', context: { token } },
+							),
+						)
+						this.#releaseSlot(active.slot)
+						break
+					}
+					const advanced = this.#advanceMaskSafe(active.mask, active.maskState, token)
+					if (!advanced.ok) {
+						active.cleanup()
+						this.#rejectPending(active, advanced.error)
+						this.#releaseSlot(active.slot)
+						break
+					}
+					active.maskState = advanced.state
+					if (this.#tokenizer.ends.includes(token)) {
+						active.cleanup()
+						this.#deliver(active, { done: true, result: { reason: 'end' } })
+						this.#releaseSlot(active.slot)
+						break
+					}
+					active.sequence.push(token)
+					active.history.push(token)
+					const generated = currentGenerated + 1
+					active.progress[1] = generated
+					this.#emitter.emit('token', active.slot, token)
+					if (this.#destroyed || this.#aborted.has(active.id) || !this.#active.has(active.slot)) {
+						break
+					}
+					this.#deliver(active, { done: false, token })
+					const totalRows = active.promptRows + generated
+					if (generated >= active.maxTokens || totalRows >= this.#limit) {
+						const reason: GenerationReason = totalRows >= this.#limit ? 'context' : 'limit'
+						active.cleanup()
+						this.#deliver(active, { done: true, result: { reason } })
+						this.#releaseSlot(active.slot)
+						break
+					}
+				}
 			}
 		}
 	}
@@ -1826,6 +1944,21 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		| { readonly ok: false; readonly error: unknown } {
 		try {
 			return { ok: true, state: mask.advance(state, token) }
+		} catch (error) {
+			return { ok: false, error }
+		}
+	}
+
+	// Queries deterministic forced token ids safely from an active mask state.
+	#forceMaskSafe(
+		mask: MaskInterface,
+		state: MaskState,
+	):
+		| { readonly ok: true; readonly tokens: readonly number[] | undefined }
+		| { readonly ok: false; readonly error: unknown } {
+		if (mask.force === undefined) return { ok: true, tokens: undefined }
+		try {
+			return { ok: true, tokens: mask.force(state) }
 		} catch (error) {
 			return { ok: false, error }
 		}

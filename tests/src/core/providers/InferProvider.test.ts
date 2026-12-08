@@ -42,6 +42,9 @@ import {
 	createRecordingExecutor,
 	createRecordingForward,
 	createScriptedBackbone,
+	createScriptedMaskForward,
+	createSelectionForward,
+	createThinklessTokenizer,
 	createTrackedTokenizer,
 	GENERATION_CHAT_PROMPT,
 	HYBRID_CHAT_LIMIT,
@@ -1037,35 +1040,146 @@ describe('InferProvider', () => {
 		expect(admitValue(contract, qwenParsed).success).toBe(true)
 	})
 
-	it('refuses an unsatisfiable options.schema or think true with options.schema before any forward', async () => {
+	it('refuses an unsatisfiable options.schema or unencodable THINK_CLOSE before any forward, and supports think true with options.schema', async () => {
 		const recording = createRecordingExecutor(new SerialExecutor())
 		const backbone = await createBackbone(new MemorySource(HYBRID_CHAT), {
 			executor: recording.executor,
 			limit: 64,
 		})
 		onTestFinished(() => backbone.destroy())
-		const provider = new InferProvider({ backbone, format: createQwen35Format() })
-		const unsat = await provider
+		const formatProvider = new InferProvider({ backbone, format: createQwen35Format() })
+		const unsat = await formatProvider
 			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: { type: 'string', enum: [] } })
 			.catch((error: unknown) => error)
 		expect(isInferError(unsat) && unsat.code).toBe('ARGUMENT')
-		const withThink = await provider
-			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
-				think: true,
-				schema: { type: 'boolean' },
-			})
-			.catch((error: unknown) => error)
-		expect(isInferError(withThink) && withThink.code).toBe('ARGUMENT')
-		const defaultThink = new InferProvider({
-			backbone,
+
+		const thinklessProvider = new InferProvider({
+			backbone: { ...createScriptedBackbone(backbone, ''), tokenizer: createThinklessTokenizer() },
 			format: createQwen35Format(),
 			think: true,
 		})
-		const fromDefault = await defaultThink
+		const unencodable = await thinklessProvider
 			.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: { type: 'boolean' } })
 			.catch((error: unknown) => error)
-		expect(isInferError(fromDefault) && fromDefault.code).toBe('ARGUMENT')
+		expect(isInferError(unencodable) && unencodable.code).toBe('ARGUMENT')
 		expect(recording.multiplies.count).toBe(0)
+
+		const options = await createBackboneOptions(HYBRID_CHAT, 128)
+		const innerForward = new KernelForward(pickKernelForwardOptions(options))
+		const vocabulary = options.context.architecture.vocabulary
+		const closeTokens = Array.from(options.tokenizer.encode('</think>'))
+		const closeTail = closeTokens.slice(-2)
+		const thinkBytes = Array.from(options.tokenizer.encode('reason'))
+		const colonTokens = Array.from(options.tokenizer.encode(':'))
+		const trueTokens = Array.from(options.tokenizer.encode('true'))
+		const schema = {
+			type: 'object',
+			properties: { answer: { type: 'boolean' } },
+			required: ['answer'],
+			additionalProperties: false,
+		} as const
+		const contract = createContract(schemaToShape(schema))
+		const scripted = createScriptedMaskForward(
+			createSelectionForward(innerForward).forward,
+			vocabulary,
+			[
+				[[thinkBytes[0] ?? 0], thinkBytes[1] ?? 0],
+				[[thinkBytes[1] ?? 0], closeTokens[0] ?? 0],
+				[[thinkBytes[1] ?? 0, closeTokens[0] ?? 0], closeTokens[1] ?? 0],
+				[[closeTokens[0] ?? 0, closeTokens[1] ?? 0], closeTokens[2] ?? 0],
+				[[closeTokens[1] ?? 0, closeTokens[2] ?? 0], closeTokens[3] ?? 0],
+				[[closeTokens[2] ?? 0, closeTokens[3] ?? 0], closeTokens[4] ?? 0],
+				[[closeTokens[3] ?? 0, closeTokens[4] ?? 0], closeTokens[5] ?? 0],
+				[[closeTokens[4] ?? 0, closeTokens[5] ?? 0], closeTokens[6] ?? 0],
+				[[closeTokens[5] ?? 0, closeTokens[6] ?? 0], closeTokens[7] ?? 0],
+				[colonTokens, trueTokens[0] ?? 0],
+				[[trueTokens[0] ?? 0], trueTokens[1] ?? 0],
+				[[trueTokens[0] ?? 0, trueTokens[1] ?? 0], trueTokens[2] ?? 0],
+				[[trueTokens[1] ?? 0, trueTokens[2] ?? 0], trueTokens[3] ?? 0],
+			],
+			thinkBytes[0] ?? 0,
+		)
+		const scriptedBackbone = new Backbone({ ...options, forward: scripted.forward })
+		onTestFinished(() => scriptedBackbone.destroy())
+
+		const [qwenDeltas, qwenResult] = await collectProviderStream(
+			new InferProvider({
+				backbone: scriptedBackbone,
+				format: createQwen35Format(),
+				sampler: { temperature: 0 },
+				think: true,
+			}).stream(PROVIDER_MESSAGES, SIGNAL, undefined, { schema }),
+		)
+		expect(qwenResult.thinking).toBe('re')
+		expect(admitValue(contract, parseJSON(qwenResult.content)).success).toBe(true)
+		expect(qwenDeltas.some((delta) => delta.channel === 'thinking')).toBe(true)
+		expect(qwenDeltas.some((delta) => delta.channel === 'content')).toBe(true)
+		expect(closeTail.length).toBe(2)
+
+		// Template mode (createThinkSplitter) also separates <think>...</think> and constrained JSON.
+		const openThinkTokens = Array.from(options.tokenizer.encode('<think>'))
+		const templateScripted = createScriptedMaskForward(
+			createSelectionForward(innerForward).forward,
+			vocabulary,
+			[
+				[[openThinkTokens[0] ?? 0], openThinkTokens[1] ?? 0],
+				[[openThinkTokens[1] ?? 0], openThinkTokens[2] ?? 0],
+				[[openThinkTokens[2] ?? 0], openThinkTokens[3] ?? 0],
+				[[openThinkTokens[3] ?? 0], openThinkTokens[4] ?? 0],
+				[[openThinkTokens[4] ?? 0], openThinkTokens[5] ?? 0],
+				[[openThinkTokens[5] ?? 0], openThinkTokens[6] ?? 0],
+				[[openThinkTokens[6] ?? 0], thinkBytes[0] ?? 0],
+				[[thinkBytes[0] ?? 0], thinkBytes[1] ?? 0],
+				[[thinkBytes[1] ?? 0], closeTokens[0] ?? 0],
+				[[thinkBytes[1] ?? 0, closeTokens[0] ?? 0], closeTokens[1] ?? 0],
+				[[closeTokens[0] ?? 0, closeTokens[1] ?? 0], closeTokens[2] ?? 0],
+				[[closeTokens[1] ?? 0, closeTokens[2] ?? 0], closeTokens[3] ?? 0],
+				[[closeTokens[2] ?? 0, closeTokens[3] ?? 0], closeTokens[4] ?? 0],
+				[[closeTokens[3] ?? 0, closeTokens[4] ?? 0], closeTokens[5] ?? 0],
+				[[closeTokens[4] ?? 0, closeTokens[5] ?? 0], closeTokens[6] ?? 0],
+				[[closeTokens[5] ?? 0, closeTokens[6] ?? 0], closeTokens[7] ?? 0],
+				[colonTokens, trueTokens[0] ?? 0],
+				[[trueTokens[0] ?? 0], trueTokens[1] ?? 0],
+				[[trueTokens[0] ?? 0, trueTokens[1] ?? 0], trueTokens[2] ?? 0],
+				[[trueTokens[1] ?? 0, trueTokens[2] ?? 0], trueTokens[3] ?? 0],
+			],
+			openThinkTokens[0] ?? 0,
+		)
+		const templateBackbone = new Backbone({ ...options, forward: templateScripted.forward })
+		onTestFinished(() => templateBackbone.destroy())
+		const templateResult = await new InferProvider({
+			backbone: templateBackbone,
+			template: HYBRID_OPTION_TEMPLATE,
+			sampler: { temperature: 0 },
+			think: true,
+		}).generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema })
+		expect(templateResult.thinking).toBe('re')
+		expect(admitValue(contract, parseJSON(templateResult.content)).success).toBe(true)
+
+		// Assistant content prefill bypasses SpanMask and constrains directly with SchemaMask.
+		const prefillScheduler = createBatchScheduler({
+			forward: scripted.forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			limit: 128,
+			slots: 2,
+		})
+		onTestFinished(() => prefillScheduler.destroy())
+		const prefillProvider = new InferProvider({
+			backbone: prefillScheduler,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			think: true,
+		})
+		const prefilled = await prefillProvider.generate(
+			[...PROVIDER_MESSAGES, { id: 'm2', role: 'assistant', content: '{"answer":' }],
+			SIGNAL,
+			undefined,
+			{ schema: { type: 'boolean' } },
+		)
+		expect(prefilled.thinking).toBeUndefined()
+		expect(prefilled.content).toBe('true')
 	})
 
 	it('honors model override, replay policy, and think constructor default with per-call override', async () => {
