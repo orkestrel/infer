@@ -30,6 +30,6 @@ Track A (`60bd63db` through `0.0.7`) and Track B (`0.0.8`–`0.0.9` and `@orkest
 - [`research/qwen.md`](research/qwen.md) — `Qwen3.5` model family files, headers, and architecture notes.
 - [`research/template.md`](research/template.md) — `Qwen3.5` Jinja chat-template subset analysis.
 - [`research/compressed.md`](research/compressed.md) — compressed GGUF quantizer parity notes.
-- [`research/neurosymbolic.md`](research/neurosymbolic.md) — neuro-symbolic `Tier-0`/`Tier-1`/`Tier-2` architecture, Option C showdown, `Probe A` & `Probe B` seams, and `M3 Arm B` `P7`/`P2` proof.
-- [`research/probes/`](research/probes/) — archived `Probe A` (`Decision Seam 1`), `Probe B` (`Arm A <10M` binder scalability), and `M3 Arm B` (`P7`/`P2` end-to-end proof) scripts and sealed JSON readings.
+- [`research/neurosymbolic.md`](research/neurosymbolic.md) — neuro-symbolic extraction stack, Typed-Exit & Repair Study, Scratch Micro-Binder Study, Explicit-Cue Proof (`v1`), Cue-Stress & Think-Trace Study (`v2`), and the ratified 4-Step Manufacturing & Assembly Blueprint (§ 14).
+- [`research/probes/`](research/probes/) — archived scripts and sealed JSON readings for `agent-contract-repair`, `scratch-micro-binder`, `pipeline-v1-explicit`, and `pipeline-v2-stress`.
 - [`research/narrate.md`](research/narrate.md) — `@orkestrel/interpret` narration probe analysis.

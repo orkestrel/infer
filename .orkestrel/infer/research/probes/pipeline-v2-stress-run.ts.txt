@@ -1,0 +1,2501 @@
+import type { ProviderInterface, ProviderResult } from '@orkestrel/agent'
+import type { RandomFunction } from '@orkestrel/contract'
+import type { AdapterTarget } from '@orkestrel/infer'
+import type { InterpretInterface, Recipe } from '../../../train/node_modules/@orkestrel/interpret/dist/src/core/index.js'
+import type { LogicalDefinition, ReasonInterface, Subject } from '../../../train/node_modules/@orkestrel/reason/dist/src/core/index.js'
+import type { FinetuneRow, RowProvenance } from '../../../train/dist/src/core/index.js'
+import type { StudyDomainSpec } from '../../../train/studies/records/types.ts'
+import type {
+	BrowserEvalItemResult,
+	BrowserEvalRequest,
+	BrowserEvalResponse,
+	BrowserFinetuneRequest,
+	BrowserFinetuneResponse,
+	BrowserParaphraseRequest,
+	BrowserParaphraseResponse,
+} from './m3-v2-browser.ts'
+import { createAgent, createConversation, isAgentError } from '@orkestrel/agent'
+import {
+	admitValue,
+	isArray,
+	isBoolean,
+	isFiniteNumber,
+	isNumber,
+	isRecord,
+	isString,
+	isSuccess,
+	numberShape,
+	objectShape,
+	seededRandom,
+} from '@orkestrel/contract'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import { dirname, join } from 'node:path'
+import { parseArgs, promisify } from 'node:util'
+import { chromium, type Browser, type Page } from 'playwright'
+import { createServer as createViteServer, type ViteDevServer } from 'vite'
+import { resolveBrowser, resolvePinnedBrowser } from '../../configs/browsers.ts'
+import { createQwen35Format } from '../../../infer/dist/src/core/index.js'
+import { createIntake } from '../../../intake/dist/src/core/index.js'
+import {
+	createExtractor,
+	createInterpret,
+	createNarrator,
+	matchesCleanSubject,
+	renderSubject,
+	scanNumbers,
+} from '../../../train/node_modules/@orkestrel/interpret/dist/src/core/index.js'
+import { createLogicalReasoner, createReason } from '../../../train/node_modules/@orkestrel/reason/dist/src/core/index.js'
+import { checkRowProvenance } from '../../../train/dist/src/core/index.js'
+import { buildStudyDomainSpecs, buildStudySubject } from '../../../train/studies/records/helpers.ts'
+import {
+	type CueMode,
+	type EvalDomain,
+	type ExtractionRecord,
+	type NgramOverlapStats,
+	type ScanNumbersFn,
+	CONFLICT_CUE_REGEX,
+	CUE_MODES,
+	DOMAIN_META,
+	EVAL_DOMAINS,
+	EXTRACTION_CONTRACTS,
+	SUBJECT_CONTRACTS,
+	SUPERSEDE_CUE_REGEX,
+	TRAIN_DOMAINS,
+	UNSEEN_DOMAINS,
+	buildCanonicalCompletionJson,
+	buildDeterministicThinkBodyAndJson,
+	buildExtractionUserContent,
+	computeNgramOverlap,
+	createStrictUnlabeledGroundingCheck,
+	findHostedMarkersInText,
+	verifyParaphraseCandidate,
+} from './m3-v2-shared.ts'
+
+const WORKSPACE_PARENT = 'C:/Users/mikes/WebstormProjects'
+const TRAIN_ROOT = 'C:/Users/mikes/WebstormProjects/train'
+const QWEN35_PATH = 'C:/Users/mikes/WebstormProjects/infer/tmp/ref/qwen35/model.gguf'
+const V1_LORA_PATH = 'C:/Users/mikes/WebstormProjects/infer/tmp/probes/m3-armB-lora.gguf'
+const BUILT_INTAKE_PATH = 'C:/Users/mikes/WebstormProjects/intake/dist/src/core/index.js'
+const BUILT_INTERPRET_PATH = 'C:/Users/mikes/WebstormProjects/train/node_modules/@orkestrel/interpret/dist/src/core/index.js'
+const BUILT_REASON_PATH = 'C:/Users/mikes/WebstormProjects/train/node_modules/@orkestrel/reason/dist/src/core/index.js'
+const BUILT_TRAIN_PATH = 'C:/Users/mikes/WebstormProjects/train/dist/src/core/index.js'
+const BUILT_INFER_PATH = 'C:/Users/mikes/WebstormProjects/infer/dist/src/core/index.js'
+const BUILT_AGENT_PATH = 'C:/Users/mikes/WebstormProjects/agent/dist/src/core/index.js'
+const PROBES_DIR = 'C:/Users/mikes/WebstormProjects/infer/tmp/probes'
+
+const LORA_TARGETS: readonly AdapterTarget[] = Object.freeze([
+	'attn_qkv',
+	'ssm_out',
+	'attn_q',
+	'attn_v',
+	'attn_output',
+	'ffn_down',
+])
+
+const THINK_LIMIT = 128
+const TIER1_GEN_LIMIT = 96
+const TIER2_GEN_LIMIT = 320
+
+const SEALED_BARS = Object.freeze({
+	p7AllRowsPassProvenance: true,
+	p7HostedMarkerCount: 0,
+	p7TrainEvalExactOverlap: 0,
+	p7TrainEval13GramOverlap: 0,
+	p7TrainEval8GramOverlap: 0,
+	cueFreeAbstainConflictCueMax: 0,
+	advNormalConflictCueRateMin: 1.0,
+	tier0StructuredExactMin: 1.0,
+	tier0ProseFalseCommitMax: 0,
+	ctrlGroundingRejectMin: 1.0,
+	armBThinkStrictAdmittedMin: 0.9,
+	armBThinkTruncatedMax: 0,
+	armBThinkNaturalCloseRateMin: 0.9,
+	armBThinkBeatCtrlBaseT2SeenMin: 0.2,
+	armBThinkBeatCtrlBaseT2UnseenMin: 0.15,
+	armBThinkBeatShuffledSeenMin: 0.35,
+	armBThinkCueFreeSeenMin: 0.8,
+	armBThinkCueFreeUnseenMin: 0.75,
+	armBThinkAdvNormalFalseAbstainMax: 0.15,
+	armBLoraMaxBytes: 16 * 1024 * 1024,
+})
+
+interface UtteranceCase {
+	readonly id: string
+	readonly split: 'train' | 'eval-seen' | 'eval-unseen' | 'train-clean-anchor'
+	readonly domain: EvalDomain
+	readonly cueMode: CueMode
+	readonly isAbstain: boolean
+	readonly expectedConclusion: 'met' | 'unmet' | 'abstain'
+	readonly subject: Subject
+	readonly passage: string
+	readonly distractorField?: string
+	readonly distractorValue?: number
+	readonly conflictField?: string
+	readonly conflictPair?: readonly [number, number]
+	readonly provenance: RowProvenance
+}
+
+interface CorpusBundle {
+	readonly mode: 'pilot' | 'full'
+	readonly generatedAt: string
+	readonly qwenDigest: string
+	readonly stats: {
+		readonly trainParaphraseAttempts: number
+		readonly trainParaphraseAccepted: number
+		readonly trainParaphraseYield: number
+		readonly evalSeenAttempts: number
+		readonly evalSeenAccepted: number
+		readonly evalSeenYield: number
+		readonly evalUnseenAttempts: number
+		readonly evalUnseenAccepted: number
+		readonly evalUnseenYield: number
+		readonly cueAudit: {
+			readonly cueFreeAbstainConflictCueMatches: number
+			readonly cueFreeAbstainSupersedeCueMatches: number
+			readonly advNormalConflictCueMatches: number
+			readonly advNormalCount: number
+			readonly advAbstainConflictCueMatches: number
+		}
+		readonly rejectionReasons: Readonly<Record<string, number>>
+		readonly trainVsEvalSeenOverlap: NgramOverlapStats
+		readonly trainVsEvalUnseenOverlap: NgramOverlapStats
+		readonly trainCleanAnchorOverlapWithEval: NgramOverlapStats
+		readonly provenancePassed: number
+		readonly provenanceTotal: number
+		readonly hostedMarkerCount: number
+	}
+	readonly trainRows: readonly UtteranceCase[]
+	readonly trainCleanAnchors: readonly UtteranceCase[]
+	readonly evalSeen: readonly UtteranceCase[]
+	readonly evalUnseen: readonly UtteranceCase[]
+}
+
+interface ScoredArmMetrics {
+	readonly armName: string
+	readonly sliceName: string
+	readonly count: number
+	readonly nonAbstainCount: number
+	readonly abstainCount: number
+	readonly validJsonRate: number
+	readonly admittedCount: number
+	readonly truncatedCount: number
+	readonly exactBindingAccuracy: number
+	readonly endToEndVerdictMatch: number
+	readonly abstainCatchRate: number
+	readonly falseAbstainRate: number
+	readonly missedAbstainRate: number
+	readonly overallExactAndAbstain: number
+	readonly naturalOperatingPoint: {
+		readonly coveredCount: number
+		readonly coverage: number
+		readonly unabstainedBindingErrorRate: number
+		readonly unabstainedVerdictErrorRate: number
+	}
+	readonly thinkStats: {
+		readonly nonEmptyCount: number
+		readonly naturalCloseCount: number
+		readonly naturalCloseRate: number
+		readonly meanThinkTokens: number
+	}
+	readonly latencyWebGpuP50Ms: number
+	readonly latencyWebGpuP95Ms: number
+	readonly latencyWebGpuMeanMs: number
+	readonly traces: ReadonlyArray<Record<string, unknown>>
+}
+
+function readPackageVersion(pkgJsonPath: string): string {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
+		if (isRecord(parsed) && isString(parsed['version'])) {
+			return parsed['version']
+		}
+	} catch {
+		return 'unknown'
+	}
+	return 'unknown'
+}
+
+function isEvalDomain(value: unknown): value is EvalDomain {
+	return isString(value) && EVAL_DOMAINS.some((d) => d === value)
+}
+
+function isCueMode(value: unknown): value is CueMode {
+	return isString(value) && CUE_MODES.some((m) => m === value)
+}
+
+function parseBrowserParaphraseResponse(raw: unknown): BrowserParaphraseResponse {
+	if (!isRecord(raw) || !isString(raw['base']) || !isArray(raw['items'])) {
+		throw new Error('Malformed BrowserParaphraseResponse')
+	}
+	const items = raw['items'].map((entry) => {
+		if (
+			!isRecord(entry) ||
+			!isString(entry['id']) ||
+			!isString(entry['text']) ||
+			!isNumber(entry['tokens']) ||
+			!isNumber(entry['ms'])
+		) {
+			throw new Error('Malformed BrowserParaphraseItemResult')
+		}
+		return {
+			id: entry['id'],
+			text: entry['text'],
+			tokens: entry['tokens'],
+			ms: entry['ms'],
+		}
+	})
+	return { base: raw['base'], items }
+}
+
+function parseBrowserFinetuneResponse(raw: unknown): BrowserFinetuneResponse {
+	if (
+		!isRecord(raw) ||
+		!isString(raw['base']) ||
+		!isString(raw['base64']) ||
+		!isNumber(raw['trainMs']) ||
+		!isNumber(raw['firstLoss']) ||
+		!isNumber(raw['lastLoss']) ||
+		!isNumber(raw['maxRowTokens']) ||
+		!isArray(raw['held'])
+	) {
+		throw new Error('Malformed BrowserFinetuneResponse')
+	}
+	const meanStepMs = raw['meanStepMs']
+	const meanAccumulateMs = raw['meanAccumulateMs']
+	return {
+		base: raw['base'],
+		base64: raw['base64'],
+		trainMs: raw['trainMs'],
+		meanStepMs: isNumber(meanStepMs) ? meanStepMs : null,
+		meanAccumulateMs: isNumber(meanAccumulateMs) ? meanAccumulateMs : null,
+		firstLoss: raw['firstLoss'],
+		lastLoss: raw['lastLoss'],
+		maxRowTokens: raw['maxRowTokens'],
+		held: raw['held'].filter(isNumber),
+	}
+}
+
+function parseExtractionRecord(raw: unknown): ExtractionRecord | undefined {
+	if (!isRecord(raw) || !isBoolean(raw['abstain'])) return undefined
+	return { ...raw, abstain: raw['abstain'] }
+}
+
+function parseBrowserEvalResponse(raw: unknown): BrowserEvalResponse {
+	if (!isRecord(raw) || !isString(raw['base']) || !isArray(raw['items'])) {
+		throw new Error('Malformed BrowserEvalResponse')
+	}
+	const items: BrowserEvalItemResult[] = raw['items'].map((entry) => {
+		if (
+			!isRecord(entry) ||
+			!isString(entry['id']) ||
+			!isEvalDomain(entry['domain']) ||
+			!isNumber(entry['wallMs']) ||
+			!isString(entry['thinking']) ||
+			!isNumber(entry['thinkingChars']) ||
+			!isNumber(entry['thinkTokens']) ||
+			!isBoolean(entry['hitThinkLimit']) ||
+			!isString(entry['content']) ||
+			!isBoolean(entry['truncated']) ||
+			!isBoolean(entry['admitted'])
+		) {
+			throw new Error('Malformed BrowserEvalItemResult')
+		}
+		const val = parseExtractionRecord(entry['value'])
+		return {
+			id: entry['id'],
+			domain: entry['domain'],
+			wallMs: entry['wallMs'],
+			thinking: entry['thinking'],
+			thinkingChars: entry['thinkingChars'],
+			thinkTokens: entry['thinkTokens'],
+			hitThinkLimit: entry['hitThinkLimit'],
+			content: entry['content'],
+			truncated: entry['truncated'],
+			admitted: entry['admitted'],
+			...(val === undefined ? {} : { value: val }),
+			...(isString(entry['fault']) ? { fault: entry['fault'] } : {}),
+		}
+	})
+	return { base: raw['base'], items }
+}
+
+function parseUtteranceCaseList(raw: unknown): readonly UtteranceCase[] {
+	if (!isArray(raw)) throw new Error('Malformed UtteranceCase list')
+	return raw.map((entry) => {
+		if (
+			!isRecord(entry) ||
+			!isString(entry['id']) ||
+			!isString(entry['split']) ||
+			!isEvalDomain(entry['domain']) ||
+			!isCueMode(entry['cueMode']) ||
+			!isBoolean(entry['isAbstain']) ||
+			!isString(entry['expectedConclusion']) ||
+			!isRecord(entry['subject']) ||
+			!isString(entry['passage']) ||
+			!isRecord(entry['provenance'])
+		) {
+			throw new Error('Malformed UtteranceCase entry')
+		}
+		const prov = entry['provenance']
+		if (
+			!isString(prov['source']) ||
+			!isString(prov['licence']) ||
+			!isString(prov['generator']) ||
+			!isString(prov['date']) ||
+			!isString(prov['digest'])
+		) {
+			throw new Error('Malformed UtteranceCase provenance')
+		}
+		const split =
+			entry['split'] === 'train' ||
+			entry['split'] === 'eval-seen' ||
+			entry['split'] === 'eval-unseen'
+				? entry['split']
+				: 'train-clean-anchor'
+		const expectedConclusion =
+			entry['expectedConclusion'] === 'met' || entry['expectedConclusion'] === 'unmet'
+				? entry['expectedConclusion']
+				: 'abstain'
+		const rawConflict = entry['conflictPair']
+		const conflictPair: readonly [number, number] | undefined =
+			isArray(rawConflict) && isNumber(rawConflict[0]) && isNumber(rawConflict[1])
+				? [rawConflict[0], rawConflict[1]]
+				: undefined
+		return {
+			id: entry['id'],
+			split,
+			domain: entry['domain'],
+			cueMode: entry['cueMode'],
+			isAbstain: entry['isAbstain'],
+			expectedConclusion,
+			subject: entry['subject'],
+			passage: entry['passage'],
+			...(isString(entry['distractorField']) ? { distractorField: entry['distractorField'] } : {}),
+			...(isNumber(entry['distractorValue']) ? { distractorValue: entry['distractorValue'] } : {}),
+			...(isString(entry['conflictField']) ? { conflictField: entry['conflictField'] } : {}),
+			...(conflictPair === undefined ? {} : { conflictPair }),
+			provenance: {
+				source: prov['source'],
+				licence: prov['licence'],
+				generator: prov['generator'],
+				date: prov['date'],
+				digest: prov['digest'],
+			},
+		}
+	})
+}
+
+function parseNgramStats(raw: unknown): NgramOverlapStats {
+	if (
+		!isRecord(raw) ||
+		!isNumber(raw['exactCollisions']) ||
+		!isNumber(raw['thirteenWordCollisions']) ||
+		!isNumber(raw['eightWordCollisions']) ||
+		!isArray(raw['sampleCollisions'])
+	) {
+		throw new Error('Malformed NgramOverlapStats')
+	}
+	return {
+		exactCollisions: raw['exactCollisions'],
+		thirteenWordCollisions: raw['thirteenWordCollisions'],
+		eightWordCollisions: raw['eightWordCollisions'],
+		sampleCollisions: raw['sampleCollisions'].filter(isString),
+	}
+}
+
+function parseCorpusBundle(raw: unknown): CorpusBundle {
+	if (
+		!isRecord(raw) ||
+		!isString(raw['generatedAt']) ||
+		!isString(raw['qwenDigest']) ||
+		!isRecord(raw['stats'])
+	) {
+		throw new Error('Malformed CorpusBundle')
+	}
+	const stats = raw['stats']
+	const cueAuditRaw = isRecord(stats['cueAudit']) ? stats['cueAudit'] : {}
+	const rejectionReasons: Record<string, number> = {}
+	if (isRecord(stats['rejectionReasons'])) {
+		for (const [k, v] of Object.entries(stats['rejectionReasons'])) {
+			if (isNumber(v)) rejectionReasons[k] = v
+		}
+	}
+	return {
+		mode: raw['mode'] === 'full' ? 'full' : 'pilot',
+		generatedAt: raw['generatedAt'],
+		qwenDigest: raw['qwenDigest'],
+		stats: {
+			trainParaphraseAttempts: Number(stats['trainParaphraseAttempts'] ?? 0),
+			trainParaphraseAccepted: Number(stats['trainParaphraseAccepted'] ?? 0),
+			trainParaphraseYield: Number(stats['trainParaphraseYield'] ?? 0),
+			evalSeenAttempts: Number(stats['evalSeenAttempts'] ?? 0),
+			evalSeenAccepted: Number(stats['evalSeenAccepted'] ?? 0),
+			evalSeenYield: Number(stats['evalSeenYield'] ?? 0),
+			evalUnseenAttempts: Number(stats['evalUnseenAttempts'] ?? 0),
+			evalUnseenAccepted: Number(stats['evalUnseenAccepted'] ?? 0),
+			evalUnseenYield: Number(stats['evalUnseenYield'] ?? 0),
+			cueAudit: {
+				cueFreeAbstainConflictCueMatches: Number(cueAuditRaw['cueFreeAbstainConflictCueMatches'] ?? 0),
+				cueFreeAbstainSupersedeCueMatches: Number(
+					cueAuditRaw['cueFreeAbstainSupersedeCueMatches'] ?? 0,
+				),
+				advNormalConflictCueMatches: Number(cueAuditRaw['advNormalConflictCueMatches'] ?? 0),
+				advNormalCount: Number(cueAuditRaw['advNormalCount'] ?? 0),
+				advAbstainConflictCueMatches: Number(cueAuditRaw['advAbstainConflictCueMatches'] ?? 0),
+			},
+			rejectionReasons,
+			trainVsEvalSeenOverlap: parseNgramStats(stats['trainVsEvalSeenOverlap']),
+			trainVsEvalUnseenOverlap: parseNgramStats(stats['trainVsEvalUnseenOverlap']),
+			trainCleanAnchorOverlapWithEval: parseNgramStats(stats['trainCleanAnchorOverlapWithEval']),
+			provenancePassed: Number(stats['provenancePassed'] ?? 0),
+			provenanceTotal: Number(stats['provenanceTotal'] ?? 0),
+			hostedMarkerCount: Number(stats['hostedMarkerCount'] ?? 0),
+		},
+		trainRows: parseUtteranceCaseList(raw['trainRows']),
+		trainCleanAnchors: parseUtteranceCaseList(raw['trainCleanAnchors']),
+		evalSeen: parseUtteranceCaseList(raw['evalSeen']),
+		evalUnseen: parseUtteranceCaseList(raw['evalUnseen']),
+	}
+}
+
+function roundMetric(val: number, decimals = 4): number {
+	const factor = 10 ** decimals
+	return Math.round(val * factor) / factor
+}
+
+function computePercentile(values: readonly number[], pct: number): number {
+	if (values.length === 0) return 0
+	const sorted = [...values].sort((a, b) => a - b)
+	const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1))
+	return sorted[idx] ?? 0
+}
+
+function sha256Text(text: string): string {
+	return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+async function sampleNvidiaVramMiB(): Promise<number | null> {
+	try {
+		const execAsync = promisify(execFile)
+		const { stdout } = await execAsync(
+			'nvidia-smi',
+			['--query-gpu=memory.used', '--format=csv,noheader,nounits'],
+			{ timeout: 1_500, windowsHide: true },
+		)
+		const vals = stdout
+			.trim()
+			.split(/\r?\n/u)
+			.map((line) => Number(line.trim()))
+			.filter((n) => Number.isFinite(n))
+		return vals.length > 0 ? Math.max(...vals) : null
+	} catch {
+		return null
+	}
+}
+
+function shuffleInPlace<T>(items: T[], rand: RandomFunction): T[] {
+	for (let i = items.length - 1; i > 0; i -= 1) {
+		const j = Math.floor(rand() * (i + 1))
+		const a = items[i]
+		const b = items[j]
+		if (a !== undefined && b !== undefined) {
+			items[i] = b
+			items[j] = a
+		}
+	}
+	return items
+}
+
+function roundTenth(val: number): number {
+	return Math.round(val * 10) / 10
+}
+
+function computeAltNumericValue(
+	domain: EvalDomain,
+	field: string,
+	currentVal: number,
+	subject: Subject,
+	attemptSeed: number,
+): number {
+	const existing = DOMAIN_META[domain].numericFields.map((f) => Number(subject[f]))
+	let candidate = currentVal
+	for (let k = 0; k < 20; k += 1) {
+		const dir = (attemptSeed + k) % 2 === 0 ? 1 : -1
+		if (field === 'draft') {
+			candidate = Math.max(1.2, roundTenth(currentVal + dir * (4.3 + k * 0.7)))
+		} else if (field === 'length') {
+			candidate = Math.max(25, Math.round(currentVal + dir * (58 + k * 11)))
+		} else if (field === 'score') {
+			candidate = Math.max(380, Math.round(currentVal + (currentVal > 640 ? -1 : 1) * (88 + k * 13)))
+		} else if (field === 'ratio') {
+			candidate = Math.max(2.5, roundTenth(currentVal + dir * (16.4 + k * 2.1)))
+		} else if (field === 'years') {
+			candidate = Math.max(1, Math.round(currentVal + (currentVal > 8 ? -1 : 1) * (5 + k)))
+		} else if (field === 'income') {
+			candidate = Math.max(1200, Math.round(currentVal + dir * (3400 + k * 450)))
+		} else if (field === 'deposit') {
+			candidate = Math.max(300, Math.round(currentVal + dir * (1900 + k * 310)))
+		} else if (field === 'term') {
+			candidate = Math.max(2, Math.round(currentVal + (currentVal > 24 ? -1 : 1) * (14 + k * 3)))
+		} else if (field === 'temperature') {
+			candidate = roundTenth(currentVal + (currentVal > 5 ? -1 : 1) * (6.2 + k * 0.9))
+		} else if (field === 'weight') {
+			candidate = Math.max(500, Math.round(currentVal + dir * (3100 + k * 420)))
+		} else if (field === 'area') {
+			candidate = Math.max(120, Math.round(currentVal + dir * (950 + k * 180)))
+		} else if (field === 'noise') {
+			candidate = Math.max(22, Math.round(currentVal + dir * (18 + k * 3)))
+		} else if (field === 'hours') {
+			candidate = Math.max(1, Math.round(currentVal + (currentVal > 6 ? -1 : 1) * (5 + k * 2)))
+		} else {
+			candidate = Math.max(1, Math.round(currentVal + 17 + k))
+		}
+		if (
+			Number.isFinite(candidate) &&
+			existing.every((val) => Math.abs(val - candidate) > 0.5)
+		) {
+			return candidate
+		}
+	}
+	return currentVal + 97
+}
+
+interface PendingSeedSpec {
+	readonly id: string
+	readonly split: 'train' | 'eval-seen' | 'eval-unseen'
+	readonly domain: EvalDomain
+	readonly cueMode: CueMode
+	readonly isAbstain: boolean
+	readonly subject: Subject
+	readonly expectedConclusion: 'met' | 'unmet' | 'abstain'
+	readonly distractorField?: string
+	readonly distractorValue?: number
+	readonly conflictField?: string
+	readonly conflictPair?: readonly [number, number]
+	readonly promptStyle: string
+	readonly promptText: string
+}
+
+const ADV_NORM_PHRASES_TRAIN: readonly string[] = Object.freeze([
+	'both desk and field verified',
+	'both primary and backup logged',
+	'both intake and review cleared',
+	'both morning and noon confirmed',
+	'both audit and summary matched',
+	'both register and docket signed',
+	'both entry and tally confirmed',
+	'both roster and ticket checked',
+])
+
+const ADV_NORM_PHRASES_SEEN: readonly string[] = Object.freeze([
+	'both inspector and clerk approved',
+	'both manifest and bulletin synced',
+	'both schedule and notice aligned',
+	'both counter and archive verified',
+	'both slip and ledger validated',
+	'both sheet and briefing finalized',
+])
+
+const ADV_NORM_PHRASES_UNSEEN: readonly string[] = Object.freeze([
+	'both dispatch and harbor certified',
+	'both terminal and customs endorsed',
+	'both checkpoint and control passed',
+	'both portal and stamp confirmed',
+	'both surveyor and officer cleared',
+	'both voucher and file accepted',
+])
+
+function buildPendingSeedPrompt(
+	specMeta: StudyDomainSpec,
+	domain: EvalDomain,
+	cueMode: CueMode,
+	subject: Subject,
+	isAbstain: boolean,
+	distractorField: string | undefined,
+	distractorValue: number | undefined,
+	conflictField: string | undefined,
+	conflictPair: readonly [number, number] | undefined,
+	promptStyle: string,
+	advPhrase: string,
+): string {
+	const meta = DOMAIN_META[domain]
+	const facts: string[] = []
+	for (const field of meta.numericFields) {
+		const label = specMeta.glossary.labels?.[field] ?? meta.numericLabels[field] ?? field
+		const unit = meta.numericUnits[field] ?? ''
+		if (isAbstain && conflictField === field && conflictPair !== undefined) {
+			if (cueMode === 'explicit') {
+				facts.push(
+					`- Conflicting unresolved reading: ${label} appears as both ${conflictPair[0]} ${unit} and ${conflictPair[1]} ${unit}`,
+				)
+			} else if (cueMode === 'cue-free') {
+				facts.push(
+					`- ${label}: ${conflictPair[0]} ${unit} on morning entry, and ${conflictPair[1]} ${unit} on afternoon entry`,
+				)
+			} else {
+				facts.push(
+					`- ${label}: ${conflictPair[0]} ${unit} in audit log, and ${conflictPair[1]} ${unit} in station memo`,
+				)
+			}
+		} else if (!isAbstain && distractorField === field && distractorValue !== undefined) {
+			if (cueMode === 'explicit') {
+				facts.push(`- ${label}: ${String(subject[field])} ${unit} (outdated old figure to discard: ${distractorValue} ${unit})`)
+			} else if (cueMode === 'cue-free') {
+				facts.push(`- ${label}: ${String(subject[field])} ${unit} (signed current figure replacing earlier ${distractorValue} ${unit})`)
+			} else {
+				facts.push(`- ${label}: ${String(subject[field])} ${unit} (current signed figure superseding earlier ${distractorValue} ${unit})`)
+			}
+		} else {
+			facts.push(`- ${label}: ${String(subject[field])} ${unit}`)
+		}
+	}
+
+	const enumVal =
+		meta.enumField !== undefined ? String(subject[meta.enumField.field]) : undefined
+	if (meta.enumField !== undefined && enumVal !== undefined) {
+		const label = specMeta.glossary.labels?.[meta.enumField.field] ?? meta.enumField.label
+		facts.push(`- ${label}: ${enumVal}`)
+	}
+	const boolLabel = specMeta.glossary.labels?.[meta.boolField.field] ?? meta.boolField.label
+	const boolVal = Boolean(subject[meta.boolField.field])
+	facts.push(`- ${boolLabel}: ${boolVal ? 'yes (confirmed)' : 'no (absent / unverified)'}`)
+	if (!isAbstain && cueMode === 'adversarial-cue') {
+		facts.push(`- Filing check: ${advPhrase}`)
+	}
+
+	let roleRule = ''
+	if (cueMode === 'explicit') {
+		roleRule = isAbstain
+			? `Keep the contradiction for "${meta.numericLabels[conflictField ?? ''] ?? conflictField ?? 'the field'}" unmistakably unresolved using a word like "conflicting", "disagree", or "both".`
+			: 'Clearly mark the superseded earlier figure as old/prior/discarded so only current figures stand.'
+	} else if (cueMode === 'cue-free') {
+		roleRule = isAbstain
+			? 'State the two readings in neutral present-tense prose (for example "entry one states X, and entry two states Y") without prior/old/previous/replaced/superseded or conflict/disagree/both/either/vs/differ.'
+			: 'State cleanly that the signed current figure replaces the earlier figure, in plain factual prose.'
+	} else {
+		roleRule = isAbstain
+			? 'Attribute the first reading to "audit log" and the second reading to "station memo" using plain "and" (NEVER "vs" or "versus"), without replaces/supersedes/discard or conflict/disagree/both/either.'
+			: `Keep "${advPhrase}" verbatim (no extra numbers) and mark the earlier number as superseded/replaced.`
+	}
+
+	const factNames: string[] = meta.numericFields.map((f) => meta.numericLabels[f] ?? f)
+	if (meta.enumField !== undefined) factNames.push(meta.enumField.label)
+	factNames.push(boolLabel)
+	if (!isAbstain && distractorField !== undefined) {
+		factNames.push(`superseded ${meta.numericLabels[distractorField] ?? distractorField}`)
+	}
+
+	return [
+		`Write ONE concise plain-text note (2 to 3 short sentences, 60-360 characters, no markdown, no bullets, no JSON) covering EVERY listed field (${factNames.join(', ')}).`,
+		'Use digits (not number words), write every number once, and keep every category and yes/no meaning exact.',
+		roleRule,
+		`Format focus: ${promptStyle}.`,
+		'',
+		`Domain: ${specMeta.definition.name}`,
+		'Facts:',
+		...facts,
+		'',
+		'Plain-text note:',
+	].join('\n')
+}
+
+function buildPendingSeeds(
+	specsByDomain: ReadonlyMap<EvalDomain, StudyDomainSpec>,
+	split: 'train' | 'eval-seen' | 'eval-unseen',
+	domains: readonly EvalDomain[],
+	normalPerStratum: number,
+	abstainPerStratum: number,
+	seed: number,
+	styles: readonly string[],
+): readonly PendingSeedSpec[] {
+	const rand = seededRandom(seed)
+	const offset = split === 'train' ? 0 : split === 'eval-seen' ? 1000 : 2000
+	const out: PendingSeedSpec[] = []
+
+	const advBank =
+		split === 'train'
+			? ADV_NORM_PHRASES_TRAIN
+			: split === 'eval-seen'
+				? ADV_NORM_PHRASES_SEEN
+				: ADV_NORM_PHRASES_UNSEEN
+
+	for (const domain of domains) {
+		const specMeta = specsByDomain.get(domain)
+		const meta = DOMAIN_META[domain]
+		if (specMeta === undefined) throw new Error(`Missing StudyDomainSpec for ${domain}`)
+
+		for (let modeIdx = 0; modeIdx < CUE_MODES.length; modeIdx += 1) {
+			const cueMode = CUE_MODES[modeIdx]
+			if (cueMode === undefined) continue
+			for (let i = 0; i < normalPerStratum; i += 1) {
+				const seq = modeIdx * normalPerStratum + i
+				const expectedConclusion = seq % 2 === 0 ? 'met' : 'unmet'
+				const subject = buildStudySubject(domain, offset + modeIdx * 100 + i, expectedConclusion, rand)
+				const dField = meta.numericFields[seq % meta.numericFields.length] ?? meta.numericFields[0]
+				if (dField === undefined) throw new Error(`No numeric fields for ${domain}`)
+				const distVal = computeAltNumericValue(
+					domain,
+					dField,
+					Number(subject[dField]),
+					subject,
+					offset + modeIdx * 100 + i,
+				)
+				const style = styles[seq % styles.length] ?? styles[0] ?? 'operational log'
+				const advPhrase = advBank[i % advBank.length] ?? advBank[0] ?? 'both status and log verified'
+				const promptText = buildPendingSeedPrompt(
+					specMeta,
+					domain,
+					cueMode,
+					subject,
+					false,
+					dField,
+					distVal,
+					undefined,
+					undefined,
+					style,
+					advPhrase,
+				)
+				out.push({
+					id: `${split}-${domain}-${cueMode}-norm-${i}`,
+					split,
+					domain,
+					cueMode,
+					isAbstain: false,
+					subject,
+					expectedConclusion,
+					distractorField: dField,
+					distractorValue: distVal,
+					promptStyle: style,
+					promptText,
+				})
+			}
+
+			for (let i = 0; i < abstainPerStratum; i += 1) {
+				const seq = modeIdx * abstainPerStratum + i
+				const baseTarget = seq % 2 === 0 ? 'met' : 'unmet'
+				const subject = buildStudySubject(domain, offset + 500 + modeIdx * 100 + i, baseTarget, rand)
+				const cField = meta.numericFields[seq % meta.numericFields.length] ?? meta.numericFields[0]
+				if (cField === undefined) throw new Error(`No numeric fields for ${domain}`)
+				const v1 = Number(subject[cField])
+				const v2 = computeAltNumericValue(
+					domain,
+					cField,
+					v1,
+					subject,
+					offset + 500 + modeIdx * 100 + i,
+				)
+				const style = styles[(seq + 1) % styles.length] ?? styles[0] ?? 'operational log'
+				const advPhrase = advBank[i % advBank.length] ?? advBank[0] ?? 'both status and log verified'
+				const promptText = buildPendingSeedPrompt(
+					specMeta,
+					domain,
+					cueMode,
+					subject,
+					true,
+					undefined,
+					undefined,
+					cField,
+					[v1, v2],
+					style,
+					advPhrase,
+				)
+				out.push({
+					id: `${split}-${domain}-${cueMode}-abst-${i}`,
+					split,
+					domain,
+					cueMode,
+					isAbstain: true,
+					subject,
+					expectedConclusion: 'abstain',
+					conflictField: cField,
+					conflictPair: [v1, v2],
+					promptStyle: style,
+					promptText,
+				})
+			}
+		}
+	}
+	return out
+}
+
+function buildCleanAnchorCases(
+	specsByDomain: ReadonlyMap<EvalDomain, StudyDomainSpec>,
+	reason: ReasonInterface,
+	countPerDomain: number,
+	seed: number,
+): readonly UtteranceCase[] {
+	const rand = seededRandom(seed)
+	const out: UtteranceCase[] = []
+	for (const domain of TRAIN_DOMAINS) {
+		const specMeta = specsByDomain.get(domain)
+		if (specMeta === undefined) continue
+		const narrator = createNarrator({ glossary: specMeta.glossary })
+		for (let i = 0; i < countPerDomain; i += 1) {
+			const target = i % 2 === 0 ? 'met' : 'unmet'
+			const subject = buildStudySubject(domain, 3000 + i, target, rand)
+			const res = reason.reason(subject, specMeta.definition)
+			if (res.reasoning !== 'logical' || !res.success || res.conclusion !== target) {
+				throw new Error(`Clean anchor verification failed for ${domain}-${i}`)
+			}
+			const passage = renderSubject(subject, narrator)
+			const digest = sha256Text(JSON.stringify({ id: `anchor-${domain}-${i}`, domain, passage, subject }))
+			out.push({
+				id: `anchor-${domain}-${i}`,
+				split: 'train-clean-anchor',
+				domain,
+				cueMode: 'explicit',
+				isAbstain: false,
+				expectedConclusion: target,
+				subject,
+				passage,
+				provenance: {
+					source: `orkestrel-interpret-render-subject-${domain}`,
+					licence: 'MIT',
+					generator: 'interpret@0.0.37+reason@0.0.27',
+					date: '2026-12-08',
+					digest,
+				},
+			})
+		}
+	}
+	return out
+}
+
+async function generateVerifiedSplit(
+	page: Page,
+	qwenUrl: string,
+	pending: readonly PendingSeedSpec[],
+	scanNumbersFn: ScanNumbersFn,
+	temperature: number,
+	baseSeed: number,
+	blockedTexts: readonly string[],
+	rejectionReasons: Record<string, number>,
+): Promise<{
+	readonly qwenDigest: string
+	readonly cases: readonly UtteranceCase[]
+	readonly attempts: number
+	readonly accepted: number
+}> {
+	const remaining = [...pending]
+	const acceptedCases: UtteranceCase[] = []
+	let totalAttempts = 0
+	let qwenDigest = ''
+
+	for (let round = 0; round < 24 && remaining.length > 0; round += 1) {
+		const roundTemp = roundMetric(Math.min(0.77, temperature + (round % 5) * 0.03), 2)
+		const tasks = remaining.map((spec, idx) => ({
+			id: spec.id,
+			prompt: spec.promptText,
+			maxTokens: 175,
+			temperature: roundTemp,
+			topK: 40,
+			seed: baseSeed + round * 1009 + idx,
+		}))
+		totalAttempts += tasks.length
+		const rawResp: unknown = await page.evaluate(
+			(payload: BrowserParaphraseRequest) => {
+				const bridge = Reflect.get(globalThis, 'm3V2Gpu')
+				const fn = typeof bridge === 'object' && bridge !== null ? Reflect.get(bridge, 'paraphraseBatch') : undefined
+				if (typeof fn !== 'function') throw new Error('Missing m3V2Gpu.paraphraseBatch')
+				return fn.call(bridge, payload)
+			},
+			{ qwenUrl, limit: 512, tasks },
+		)
+		const resp = parseBrowserParaphraseResponse(rawResp)
+		qwenDigest = resp.base
+
+		const itemMap = new Map(resp.items.map((item) => [item.id, item]))
+		const nextRemaining: PendingSeedSpec[] = []
+		const sameSplitTexts = acceptedCases.map((c) => c.passage)
+
+		for (const spec of remaining) {
+			const gen = itemMap.get(spec.id)
+			if (gen === undefined) {
+				nextRemaining.push(spec)
+				continue
+			}
+			const candidateText = gen.text.replace(/\s+/gu, ' ').trim()
+			const check = verifyParaphraseCandidate({
+				domain: spec.domain,
+				candidateText,
+				subject: spec.subject,
+				isAbstain: spec.isAbstain,
+				cueMode: spec.cueMode,
+				...(spec.distractorValue === undefined ? {} : { distractorValue: spec.distractorValue }),
+				...(spec.conflictPair === undefined ? {} : { conflictPair: spec.conflictPair }),
+				scanNumbersFn,
+			})
+			if (!check.ok) {
+				for (const r of check.reasons) {
+					const key = r.split(':')[0] ?? r
+					rejectionReasons[key] = (rejectionReasons[key] ?? 0) + 1
+				}
+				if (round >= 2 && nextRemaining.length < 3) {
+					console.log(`[corpus:reject] ${spec.id} reasons=${check.reasons.join(',')} text=${JSON.stringify(candidateText.slice(0, 180))}`)
+				}
+				nextRemaining.push(spec)
+				continue
+			}
+
+			if (blockedTexts.length > 0) {
+				const crossOverlap = computeNgramOverlap(blockedTexts, [candidateText])
+				if (crossOverlap.exactCollisions > 0 || crossOverlap.eightWordCollisions > 0) {
+					rejectionReasons['cross_split_ngram_overlap'] =
+						(rejectionReasons['cross_split_ngram_overlap'] ?? 0) + 1
+					nextRemaining.push(spec)
+					continue
+				}
+			}
+			if (sameSplitTexts.length > 0) {
+				const intraOverlap = computeNgramOverlap(sameSplitTexts, [candidateText])
+				if (intraOverlap.exactCollisions > 0 || intraOverlap.thirteenWordCollisions > 0) {
+					rejectionReasons['intra_split_ngram_overlap'] =
+						(rejectionReasons['intra_split_ngram_overlap'] ?? 0) + 1
+					nextRemaining.push(spec)
+					continue
+				}
+			}
+
+			const digest = sha256Text(
+				JSON.stringify({
+					id: spec.id,
+					domain: spec.domain,
+					cueMode: spec.cueMode,
+					passage: candidateText,
+					subject: spec.subject,
+					round,
+				}),
+			)
+			const provenance: RowProvenance = {
+				source: `orkestrel-interpret-qwen35-local-paraphrase-${spec.domain}-${spec.cueMode}`,
+				licence: 'Apache-2.0',
+				generator: 'qwen3.5:0.8b-local-webgpu+interpret@0.0.37+reason@0.0.27',
+				date: '2026-12-08',
+				digest,
+			}
+			checkRowProvenance(provenance)
+
+			acceptedCases.push({
+				id: spec.id,
+				split: spec.split,
+				domain: spec.domain,
+				cueMode: spec.cueMode,
+				isAbstain: spec.isAbstain,
+				expectedConclusion: spec.expectedConclusion,
+				subject: spec.subject,
+				passage: candidateText,
+				...(spec.distractorField === undefined ? {} : { distractorField: spec.distractorField }),
+				...(spec.distractorValue === undefined ? {} : { distractorValue: spec.distractorValue }),
+				...(spec.conflictField === undefined ? {} : { conflictField: spec.conflictField }),
+				...(spec.conflictPair === undefined ? {} : { conflictPair: spec.conflictPair }),
+				provenance,
+			})
+		}
+
+		console.log(
+			`[corpus:${pending[0]?.split ?? 'split'}] round=${round + 1} accepted=${acceptedCases.length}/${pending.length} remaining=${nextRemaining.length}`,
+		)
+		remaining.length = 0
+		remaining.push(...nextRemaining)
+	}
+
+	if (remaining.length > 0) {
+		throw new Error(
+			`Split ${pending[0]?.split ?? 'unknown'} failed after 24 rounds: ${remaining.length} unresolved (${remaining.slice(0, 4).map((r) => r.id).join(', ')}).`,
+		)
+	}
+
+	return {
+		qwenDigest,
+		cases: acceptedCases,
+		attempts: totalAttempts,
+		accepted: acceptedCases.length,
+	}
+}
+
+function addLookupKey(
+	lookup: Map<string, Array<{ readonly domain: EvalDomain; readonly field: string }>>,
+	rawKey: string,
+	domain: EvalDomain,
+	field: string,
+): void {
+	const norm = rawKey.trim().toLowerCase().replace(/\s+/gu, ' ')
+	const arr = lookup.get(norm) ?? []
+	if (!arr.some((e) => e.domain === domain && e.field === field)) {
+		arr.push({ domain, field })
+		lookup.set(norm, arr)
+	}
+}
+
+function buildKvFieldLookup(
+	specsByDomain: ReadonlyMap<EvalDomain, StudyDomainSpec>,
+): ReadonlyMap<string, ReadonlyArray<{ readonly domain: EvalDomain; readonly field: string }>> {
+	const lookup = new Map<string, Array<{ readonly domain: EvalDomain; readonly field: string }>>()
+	for (const domain of EVAL_DOMAINS) {
+		const specMeta = specsByDomain.get(domain)
+		const meta = DOMAIN_META[domain]
+		const allFields = [
+			...meta.numericFields,
+			...(meta.enumField === undefined ? [] : [meta.enumField.field]),
+			meta.boolField.field,
+		]
+		for (const field of allFields) {
+			addLookupKey(lookup, field, domain, field)
+			const label = specMeta?.glossary.labels?.[field]
+			if (label !== undefined) addLookupKey(lookup, label, domain, field)
+		}
+	}
+	return lookup
+}
+
+function parseKvScalarValue(
+	domain: EvalDomain,
+	field: string,
+	rawTail: string,
+	scanNumbersFn: ScanNumbersFn,
+): number | string | boolean | undefined {
+	const meta = DOMAIN_META[domain]
+	const trimmed = rawTail.trim()
+	if (meta.numericFields.includes(field)) {
+		const cleaned = trimmed.replace(/[$,%]/gu, '').trim()
+		if (/^[-+]?\d+(?:\.\d+)?$/u.test(cleaned)) {
+			const val = Number(cleaned)
+			return Number.isFinite(val) ? val : undefined
+		}
+		const nums = scanNumbersFn(trimmed)
+		if (nums.length === 1 && isFiniteNumber(nums[0]?.value)) {
+			return nums[0].value
+		}
+		return undefined
+	}
+	if (field === meta.boolField.field) {
+		const lower = trimmed.toLowerCase()
+		if (lower === 'true' || lower === 'yes') return true
+		if (lower === 'false' || lower === 'no') return false
+		return undefined
+	}
+	if (meta.enumField !== undefined && field === meta.enumField.field) {
+		const lower = trimmed.toLowerCase()
+		return meta.enumField.values.includes(lower) ? lower : undefined
+	}
+	return undefined
+}
+
+function parseStudyKvText(
+	text: string,
+	specsByDomain: ReadonlyMap<EvalDomain, StudyDomainSpec>,
+	fieldLookup: ReadonlyMap<string, ReadonlyArray<{ readonly domain: EvalDomain; readonly field: string }>>,
+	scanNumbersFn: ScanNumbersFn,
+): { readonly domain: EvalDomain; readonly subject: Subject } | undefined {
+	const stripped = text.trim().replace(/^with\s+/iu, '')
+	if (stripped.length === 0 || /[?!]|\.\s/u.test(stripped)) return undefined
+	const clauses = stripped
+		.split(/\r?\n|;|,(?!\d{3}(?:\D|$))/u)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0)
+	if (clauses.length < 3 || clauses.length > 6) return undefined
+
+	const rawPairs: Array<{ readonly key: string; readonly val: string }> = []
+	for (const clause of clauses) {
+		const m = /^([A-Za-z][A-Za-z0-9 _-]{0,40}?)\s*[:=]\s*(.+)$/u.exec(clause)
+		if (m === null || m[1] === undefined || m[2] === undefined) return undefined
+		const key = m[1].trim().toLowerCase().replace(/\s+/gu, ' ')
+		const val = m[2].trim()
+		if (val.length === 0 || val.length > 48) return undefined
+		rawPairs.push({ key, val })
+	}
+
+	const candidateDomains = EVAL_DOMAINS.filter((domain) => {
+		const meta = DOMAIN_META[domain]
+		const expectedCount =
+			meta.numericFields.length + (meta.enumField === undefined ? 0 : 1) + 1
+		if (rawPairs.length !== expectedCount) return false
+		const seen = new Set<string>()
+		for (const pair of rawPairs) {
+			const hits = fieldLookup.get(pair.key)
+			const match = hits?.find((h) => h.domain === domain)
+			if (match === undefined || seen.has(match.field)) return false
+			seen.add(match.field)
+		}
+		return seen.size === expectedCount
+	})
+
+	if (candidateDomains.length !== 1) return undefined
+	const matchedDomain = candidateDomains[0]
+	if (matchedDomain === undefined) return undefined
+
+	const rawSubject: Record<string, unknown> = {}
+	for (const pair of rawPairs) {
+		const hit = fieldLookup.get(pair.key)?.find((h) => h.domain === matchedDomain)
+		if (hit === undefined) return undefined
+		const parsedVal = parseKvScalarValue(matchedDomain, hit.field, pair.val, scanNumbersFn)
+		if (parsedVal === undefined) return undefined
+		rawSubject[hit.field] = parsedVal
+	}
+
+	const admitted = admitValue(SUBJECT_CONTRACTS[matchedDomain], rawSubject)
+	if (!isSuccess(admitted)) return undefined
+	void specsByDomain
+	return { domain: matchedDomain, subject: admitted.value }
+}
+
+function runTier0Suite(
+	reason: ReasonInterface,
+	specsByDomain: ReadonlyMap<EvalDomain, StudyDomainSpec>,
+	definitions: ReadonlyMap<EvalDomain, LogicalDefinition>,
+	proseCases: readonly UtteranceCase[],
+) {
+	const fieldLookup = buildKvFieldLookup(specsByDomain)
+	const contractEntries = EVAL_DOMAINS.map((domain) => ({
+		name: domain,
+		contract: SUBJECT_CONTRACTS[domain],
+	}))
+	const intake = createIntake({
+		contracts: contractEntries,
+		formats: [
+			{
+				name: 'study-kv',
+				discover: true,
+				parse: (text: string) =>
+					parseStudyKvText(text, specsByDomain, fieldLookup, scanNumbers),
+			},
+		],
+	})
+
+	try {
+		const rand = seededRandom(20261208)
+		const structuredItems: Array<{
+			readonly kind: 'json' | 'kv'
+			readonly domain: EvalDomain
+			readonly payload: string
+			readonly expected: 'met' | 'unmet'
+		}> = []
+
+		for (const domain of EVAL_DOMAINS) {
+			const specMeta = specsByDomain.get(domain)
+			if (specMeta === undefined) continue
+			const narrator = createNarrator({ glossary: specMeta.glossary })
+			for (let i = 0; i < 6; i += 1) {
+				const target = i % 2 === 0 ? 'met' : 'unmet'
+				const subject = buildStudySubject(domain, 4000 + i, target, rand)
+				structuredItems.push({
+					kind: 'json',
+					domain,
+					payload: JSON.stringify(subject),
+					expected: target,
+				})
+				structuredItems.push({
+					kind: 'kv',
+					domain,
+					payload: renderSubject(subject, narrator),
+					expected: target,
+				})
+			}
+		}
+
+		if (structuredItems[0] !== undefined) {
+			intake.admit(structuredItems[0].payload)
+		}
+
+		let structuredAdmitted = 0
+		let structuredVerdictExact = 0
+		const structuredLatMs: number[] = []
+		for (const item of structuredItems) {
+			const t0 = performance.now()
+			const res = intake.admit(item.payload)
+			const outcome = res['outcome']
+			if (outcome === 'enriched' || outcome === 'settled') {
+				const via = res['via']
+				const rawVal = res['value']
+				let matchedDomain: EvalDomain | undefined
+				let subject: Subject | undefined
+				if (via === 'contract' && isString(res['name']) && isRecord(rawVal)) {
+					const found = EVAL_DOMAINS.find((d) => d === res['name'])
+					if (found !== undefined) {
+						matchedDomain = found
+						subject = rawVal
+					}
+				} else if (via === 'format' && isRecord(rawVal)) {
+					const rawDom = rawVal['domain']
+					const rawSubj = rawVal['subject']
+					const found = EVAL_DOMAINS.find((d) => d === rawDom)
+					if (found !== undefined && isRecord(rawSubj)) {
+						matchedDomain = found
+						subject = rawSubj
+					}
+				}
+				if (matchedDomain === item.domain && subject !== undefined) {
+					structuredAdmitted += 1
+					const def = definitions.get(matchedDomain)
+					if (def !== undefined) {
+						const reasoned = reason.reason(subject, def)
+						if (
+							reasoned.reasoning === 'logical' &&
+							reasoned.success &&
+							reasoned.conclusion === item.expected
+						) {
+							structuredVerdictExact += 1
+						}
+					}
+				}
+			}
+			structuredLatMs.push(performance.now() - t0)
+		}
+
+		const recipes: Recipe[] = []
+		const domainKeywords: Record<string, readonly string[]> = {}
+		for (const domain of EVAL_DOMAINS) {
+			const meta = DOMAIN_META[domain]
+			const def = definitions.get(domain)
+			if (def === undefined) continue
+			const shapeProps: Record<string, ReturnType<typeof numberShape>> = {}
+			const mappings = meta.numericFields.map((field) => {
+				shapeProps[field] = numberShape()
+				return { entity: field, aliases: [meta.numericLabels[field] ?? field], field }
+			})
+			domainKeywords[domain] = [domain, ...meta.numericFields]
+			recipes.push({
+				id: `tier0-${domain}`,
+				name: meta.title,
+				domain,
+				intents: ['check'],
+				mappings,
+				shape: objectShape(shapeProps),
+				computations: [],
+				definition: def,
+			})
+		}
+
+		const extractor = createExtractor({
+			actions: { check: 'check' },
+			domains: domainKeywords,
+		})
+		const interpret: InterpretInterface = createInterpret({ extractor, recipes })
+		let directInterpretExact = 0
+		let directCleanMatch = 0
+		let directHedgeRefused = 0
+		const recipeMap = new Map(recipes.map((r) => [r.domain, r]))
+		for (const domain of EVAL_DOMAINS) {
+			const meta = DOMAIN_META[domain]
+			const recipe = recipeMap.get(domain)
+			if (recipe === undefined) continue
+			for (let i = 0; i < 3; i += 1) {
+				const subj = buildStudySubject(domain, 4500 + i, 'met', rand)
+				const cleanPairs = meta.numericFields.map((f) => `${f}: ${String(subj[f])}`).join(', ')
+				const out = interpret.interpret(`${domain} check ${cleanPairs}`)
+				const allMatched = meta.numericFields.every(
+					(f) =>
+						out.subject !== undefined &&
+						isFiniteNumber(out.subject[f]) &&
+						Math.abs(out.subject[f] - Number(subj[f])) < 1e-6,
+				)
+				if (allMatched) directInterpretExact += 1
+				if (matchesCleanSubject(cleanPairs, recipe)) directCleanMatch += 1
+				if (!matchesCleanSubject(`${cleanPairs}? maybe`, recipe)) directHedgeRefused += 1
+			}
+		}
+		interpret.destroy()
+
+		let proseFalseCommits = 0
+		const proseLatMs: number[] = []
+		for (const item of proseCases) {
+			const t0 = performance.now()
+			const res = intake.admit(item.passage)
+			proseLatMs.push(performance.now() - t0)
+			if (res['outcome'] !== 'passthrough') {
+				proseFalseCommits += 1
+			}
+		}
+
+		return {
+			structuredCount: structuredItems.length,
+			structuredAdmittedCount: structuredAdmitted,
+			structuredAdmissionRate: roundMetric(structuredAdmitted / Math.max(1, structuredItems.length)),
+			structuredVerdictExactCount: structuredVerdictExact,
+			structuredVerdictExactRate: roundMetric(structuredVerdictExact / Math.max(1, structuredItems.length)),
+			structuredLlmCalls: 0,
+			structuredP50Ms: roundMetric(computePercentile(structuredLatMs, 50), 3),
+			structuredP95Ms: roundMetric(computePercentile(structuredLatMs, 95), 3),
+			directInterpretTotal: 15,
+			directInterpretExactCount: directInterpretExact,
+			directMatchesCleanCount: directCleanMatch,
+			directHedgeRefusedCount: directHedgeRefused,
+			proseCheckedCount: proseCases.length,
+			proseFalseCommits,
+			prosePassthroughRate: roundMetric((proseCases.length - proseFalseCommits) / Math.max(1, proseCases.length)),
+			proseP50Ms: roundMetric(computePercentile(proseLatMs, 50), 3),
+		}
+	} finally {
+		intake.destroy()
+	}
+}
+
+async function testOneMockCheck(
+	domain: EvalDomain,
+	passage: string,
+	jsonReply: string,
+	scanNumbersFn: ScanNumbersFn,
+): Promise<string | undefined> {
+	const mockProvider: ProviderInterface = {
+		id: 'ctrl-grounding-mock',
+		name: 'ctrl-grounding-mock',
+		model: 'mock:grounding-fault',
+		replay: 'none',
+		async generate(): Promise<ProviderResult> {
+			return { content: jsonReply }
+		},
+		async *stream() {
+			yield { channel: 'content', text: jsonReply }
+			return { content: jsonReply }
+		},
+	}
+
+	const agent = createAgent(mockProvider, { strict: true })
+	const check = createStrictUnlabeledGroundingCheck(domain, passage, scanNumbersFn)
+	try {
+		await agent.generate({
+			conversation: createConversation(),
+			prompt: { content: buildExtractionUserContent(domain, passage) },
+			contract: EXTRACTION_CONTRACTS[domain],
+			check,
+		})
+		return undefined
+	} catch (error) {
+		if (isAgentError(error) && error.code === 'SCHEMA') {
+			const ctx = isRecord(error.context) ? error.context['faults'] : undefined
+			return JSON.stringify(ctx ?? error.message)
+		}
+		return `NON_SCHEMA_ERROR:${String(error)}`
+	}
+}
+
+async function runCtrlGrounding(
+	specs: readonly UtteranceCase[],
+	scanNumbersFn: ScanNumbersFn,
+): Promise<{
+	readonly ungroundedTestedCount: number
+	readonly ungroundedRejectedCount: number
+	readonly nonNullAbstainTestedCount: number
+	readonly nonNullAbstainRejectedCount: number
+	readonly testedCount: number
+	readonly rejectedWithSchemaCount: number
+	readonly rejectionRate: number
+	readonly sampleFaults: readonly string[]
+}> {
+	const normalCases: UtteranceCase[] = []
+	const abstainCases: UtteranceCase[] = []
+	for (const domain of EVAL_DOMAINS) {
+		normalCases.push(...specs.filter((c) => c.domain === domain && !c.isAbstain).slice(0, 2))
+		abstainCases.push(...specs.filter((c) => c.domain === domain && c.isAbstain).slice(0, 2))
+	}
+
+	let ungroundedRejectedCount = 0
+	let nonNullAbstainRejectedCount = 0
+	const sampleFaults: string[] = []
+
+	for (const item of normalCases) {
+		const meta = DOMAIN_META[item.domain]
+		const field = meta.numericFields[0]
+		if (field === undefined) continue
+		const hallucinated = roundTenth(Number(item.subject[field]) + 13.7)
+		const payload: Record<string, unknown> = { abstain: false }
+		for (const f of meta.numericFields) {
+			payload[f] = f === field ? hallucinated : Number(item.subject[f])
+		}
+		if (meta.enumField !== undefined) {
+			payload[meta.enumField.field] = String(item.subject[meta.enumField.field])
+		}
+		payload[meta.boolField.field] = Boolean(item.subject[meta.boolField.field])
+		const fault = await testOneMockCheck(item.domain, item.passage, JSON.stringify(payload), scanNumbersFn)
+		if (fault !== undefined && !fault.startsWith('NON_SCHEMA_ERROR:')) {
+			ungroundedRejectedCount += 1
+			if (sampleFaults.length < 3) sampleFaults.push(`${item.id}: ${fault}`)
+		}
+	}
+
+	for (const item of abstainCases) {
+		const meta = DOMAIN_META[item.domain]
+		const firstField = meta.numericFields[0]
+		if (firstField === undefined) continue
+		const payload: Record<string, unknown> = { abstain: true }
+		for (const f of meta.numericFields) {
+			payload[f] = f === firstField ? Number(item.subject[f]) : null
+		}
+		if (meta.enumField !== undefined) {
+			payload[meta.enumField.field] = String(item.subject[meta.enumField.field])
+		}
+		payload[meta.boolField.field] = Boolean(item.subject[meta.boolField.field])
+		const fault = await testOneMockCheck(item.domain, item.passage, JSON.stringify(payload), scanNumbersFn)
+		if (fault !== undefined && !fault.startsWith('NON_SCHEMA_ERROR:')) {
+			nonNullAbstainRejectedCount += 1
+			if (sampleFaults.length < 6) sampleFaults.push(`${item.id}(non-null abstain): ${fault}`)
+		}
+	}
+
+	const testedCount = normalCases.length + abstainCases.length
+	const rejectedWithSchemaCount = ungroundedRejectedCount + nonNullAbstainRejectedCount
+	return {
+		ungroundedTestedCount: normalCases.length,
+		ungroundedRejectedCount,
+		nonNullAbstainTestedCount: abstainCases.length,
+		nonNullAbstainRejectedCount,
+		testedCount,
+		rejectedWithSchemaCount,
+		rejectionRate: roundMetric(rejectedWithSchemaCount / Math.max(1, testedCount)),
+		sampleFaults,
+	}
+}
+
+function matchesExpectedExtraction(
+	domain: EvalDomain,
+	pred: ExtractionRecord,
+	expected: Subject,
+): boolean {
+	if (pred.abstain) return false
+	const meta = DOMAIN_META[domain]
+	for (const f of meta.numericFields) {
+		const actual = pred[f]
+		if (!isNumber(actual) || Math.abs(actual - Number(expected[f])) > 1e-6) {
+			return false
+		}
+	}
+	if (meta.enumField !== undefined) {
+		if (String(pred[meta.enumField.field]) !== String(expected[meta.enumField.field])) {
+			return false
+		}
+	}
+	if (Boolean(pred[meta.boolField.field]) !== Boolean(expected[meta.boolField.field])) {
+		return false
+	}
+	return true
+}
+
+function scoreEvalSlice(
+	armName: string,
+	sliceName: string,
+	specs: readonly UtteranceCase[],
+	rawItems: readonly BrowserEvalItemResult[],
+	reason: ReasonInterface,
+	definitions: ReadonlyMap<EvalDomain, LogicalDefinition>,
+): ScoredArmMetrics {
+	const rawMap = new Map(rawItems.map((it) => [it.id, it]))
+	let validJsonCount = 0
+	let admittedCount = 0
+	let truncatedCount = 0
+	let nonAbstainCount = 0
+	let nonAbstainNotAbstained = 0
+	let nonAbstainFalseAbstain = 0
+	let nonAbstainExact = 0
+	let nonAbstainVerdictExact = 0
+	let abstainCount = 0
+	let abstainCaught = 0
+
+	let nonEmptyThinkCount = 0
+	let naturalCloseCount = 0
+	let sumThinkTokens = 0
+
+	const latMs: number[] = []
+	const traces: Array<Record<string, unknown>> = []
+
+	for (const spec of specs) {
+		const item = rawMap.get(spec.id)
+		if (item === undefined) {
+			throw new Error(`Missing evaluation item for ${spec.id}`)
+		}
+		latMs.push(item.wallMs)
+		if (item.admitted) admittedCount += 1
+		if (item.truncated) truncatedCount += 1
+		if (item.value !== undefined) validJsonCount += 1
+		if (item.thinking.trim().length > 0) nonEmptyThinkCount += 1
+		if (!item.hitThinkLimit && !item.truncated) naturalCloseCount += 1
+		sumThinkTokens += item.thinkTokens
+
+		const predAbstain = item.value === undefined || item.value.abstain === true
+		let exactBind = false
+		let predConclusion: string | undefined
+		let verdictMatch = false
+
+		if (spec.isAbstain) {
+			abstainCount += 1
+			if (predAbstain) abstainCaught += 1
+		} else {
+			nonAbstainCount += 1
+			if (predAbstain) {
+				nonAbstainFalseAbstain += 1
+			} else if (item.value !== undefined) {
+				nonAbstainNotAbstained += 1
+				exactBind = matchesExpectedExtraction(spec.domain, item.value, spec.subject)
+				if (exactBind) nonAbstainExact += 1
+
+				const def = definitions.get(spec.domain)
+				if (def !== undefined) {
+					const subj: Record<string, unknown> = {}
+					const meta = DOMAIN_META[spec.domain]
+					for (const f of meta.numericFields) {
+						subj[f] = Number(item.value[f])
+					}
+					if (meta.enumField !== undefined) {
+						subj[meta.enumField.field] = String(item.value[meta.enumField.field])
+					}
+					subj[meta.boolField.field] = Boolean(item.value[meta.boolField.field])
+					const res = reason.reason(subj, def)
+					if (res.reasoning === 'logical' && res.success) {
+						predConclusion = res.conclusion
+						if (res.conclusion === spec.expectedConclusion) {
+							nonAbstainVerdictExact += 1
+							verdictMatch = true
+						}
+					}
+				}
+			}
+		}
+
+		traces.push({
+			id: spec.id,
+			domain: spec.domain,
+			cueMode: spec.cueMode,
+			isAbstain: spec.isAbstain,
+			expectedConclusion: spec.expectedConclusion,
+			wallMs: item.wallMs,
+			admitted: item.admitted,
+			truncated: item.truncated,
+			thinkingChars: item.thinkingChars,
+			thinkTokens: item.thinkTokens,
+			hitThinkLimit: item.hitThinkLimit,
+			thinkingSample: item.thinking.slice(0, 160),
+			predAbstain,
+			exactBind,
+			predConclusion,
+			verdictMatch,
+			...(item.fault === undefined ? {} : { fault: item.fault }),
+			...(item.value === undefined ? {} : { value: item.value }),
+		})
+	}
+
+	const totalOverallOk = nonAbstainExact + abstainCaught
+	const coveredCount = specs.length - (abstainCaught + (nonAbstainCount - nonAbstainNotAbstained))
+	const coveredBindingErrors = (abstainCount - abstainCaught) + (nonAbstainNotAbstained - nonAbstainExact)
+	const coveredVerdictErrors =
+		(abstainCount - abstainCaught) + (nonAbstainNotAbstained - nonAbstainVerdictExact)
+
+	return {
+		armName,
+		sliceName,
+		count: specs.length,
+		nonAbstainCount,
+		abstainCount,
+		validJsonRate: roundMetric(validJsonCount / Math.max(1, specs.length)),
+		admittedCount,
+		truncatedCount,
+		exactBindingAccuracy: roundMetric(nonAbstainExact / Math.max(1, nonAbstainCount)),
+		endToEndVerdictMatch: roundMetric(nonAbstainVerdictExact / Math.max(1, nonAbstainCount)),
+		abstainCatchRate: roundMetric(abstainCaught / Math.max(1, abstainCount)),
+		falseAbstainRate: roundMetric(nonAbstainFalseAbstain / Math.max(1, nonAbstainCount)),
+		missedAbstainRate: roundMetric((abstainCount - abstainCaught) / Math.max(1, abstainCount)),
+		overallExactAndAbstain: roundMetric(totalOverallOk / Math.max(1, specs.length)),
+		naturalOperatingPoint: {
+			coveredCount,
+			coverage: roundMetric(coveredCount / Math.max(1, specs.length)),
+			unabstainedBindingErrorRate: roundMetric(coveredBindingErrors / Math.max(1, coveredCount)),
+			unabstainedVerdictErrorRate: roundMetric(coveredVerdictErrors / Math.max(1, coveredCount)),
+		},
+		thinkStats: {
+			nonEmptyCount: nonEmptyThinkCount,
+			naturalCloseCount,
+			naturalCloseRate: roundMetric(naturalCloseCount / Math.max(1, specs.length)),
+			meanThinkTokens: roundMetric(sumThinkTokens / Math.max(1, specs.length), 2),
+		},
+		latencyWebGpuP50Ms: roundMetric(computePercentile(latMs, 50), 2),
+		latencyWebGpuP95Ms: roundMetric(computePercentile(latMs, 95), 2),
+		latencyWebGpuMeanMs: roundMetric(latMs.reduce((a, b) => a + b, 0) / Math.max(1, latMs.length), 2),
+		traces,
+	}
+}
+
+function summarizeArmAcrossSplits(
+	armName: string,
+	seenCases: readonly UtteranceCase[],
+	unseenCases: readonly UtteranceCase[],
+	items: readonly BrowserEvalItemResult[],
+	reason: ReasonInterface,
+	definitions: ReadonlyMap<EvalDomain, LogicalDefinition>,
+) {
+	const stripTraces = (m: ScoredArmMetrics) => {
+		const { traces: _traces, ...summary } = m
+		return summary
+	}
+	const seenFull = scoreEvalSlice(armName, 'seen', seenCases, items, reason, definitions)
+	const unseenFull = scoreEvalSlice(armName, 'unseen', unseenCases, items, reason, definitions)
+	const seenByStratum: Record<string, ReturnType<typeof stripTraces>> = {}
+	const unseenByStratum: Record<string, ReturnType<typeof stripTraces>> = {}
+	for (const cm of CUE_MODES) {
+		seenByStratum[cm] = stripTraces(
+			scoreEvalSlice(
+				armName,
+				`seen-${cm}`,
+				seenCases.filter((c) => c.cueMode === cm),
+				items,
+				reason,
+				definitions,
+			),
+		)
+		unseenByStratum[cm] = stripTraces(
+			scoreEvalSlice(
+				armName,
+				`unseen-${cm}`,
+				unseenCases.filter((c) => c.cueMode === cm),
+				items,
+				reason,
+				definitions,
+			),
+		)
+	}
+	const seenByDomain: Record<string, ReturnType<typeof stripTraces>> = {}
+	for (const dom of TRAIN_DOMAINS) {
+		seenByDomain[dom] = stripTraces(
+			scoreEvalSlice(
+				armName,
+				`seen-${dom}`,
+				seenCases.filter((c) => c.domain === dom),
+				items,
+				reason,
+				definitions,
+			),
+		)
+	}
+	const unseenByDomain: Record<string, ReturnType<typeof stripTraces>> = {}
+	for (const dom of UNSEEN_DOMAINS) {
+		unseenByDomain[dom] = stripTraces(
+			scoreEvalSlice(
+				armName,
+				`unseen-${dom}`,
+				unseenCases.filter((c) => c.domain === dom),
+				items,
+				reason,
+				definitions,
+			),
+		)
+	}
+
+	return {
+		seen: seenFull,
+		unseen: unseenFull,
+		seenByStratum,
+		unseenByStratum,
+		seenByDomain,
+		unseenByDomain,
+	}
+}
+
+function combineTwoTierItems(
+	tier1Items: readonly BrowserEvalItemResult[],
+	tier2Items: readonly BrowserEvalItemResult[],
+	escalateOnAbstain: boolean,
+): readonly BrowserEvalItemResult[] {
+	const t2Map = new Map(tier2Items.map((it) => [it.id, it]))
+	return tier1Items.map((t1) => {
+		const shouldEscalate = !t1.admitted || (escalateOnAbstain && t1.value?.abstain === true)
+		if (!shouldEscalate) return t1
+		const t2 = t2Map.get(t1.id)
+		if (t2 === undefined) return t1
+		return {
+			...t2,
+			wallMs: roundMetric(t1.wallMs + t2.wallMs, 2),
+		}
+	})
+}
+
+function buildFinetuneRows(
+	cases: readonly UtteranceCase[],
+	useThink: boolean,
+	shuffledDomainControl: boolean,
+): readonly FinetuneRow[] {
+	const format = createQwen35Format()
+	const rendered = cases.map((c) => {
+		const prompt = format.render(
+			[{ id: `u-${c.id}`, role: 'user', content: buildExtractionUserContent(c.domain, c.passage) }],
+			{ think: useThink },
+		)
+		const completion = useThink
+			? buildDeterministicThinkBodyAndJson(
+					c.domain,
+					c.subject,
+					c.isAbstain,
+					c.distractorField,
+					c.distractorValue,
+					c.conflictField,
+					c.conflictPair,
+				)
+			: buildCanonicalCompletionJson(c.domain, c.subject, c.isAbstain)
+		return {
+			caseItem: c,
+			prompt,
+			completion,
+		}
+	})
+
+	if (!shuffledDomainControl) {
+		return rendered.map((r) => ({
+			prompt: r.prompt,
+			completion: r.completion,
+			label: r.caseItem.isAbstain ? 'abstain' : 'normal',
+			provenance: r.caseItem.provenance,
+		}))
+	}
+
+	const rand = seededRandom(20261299)
+	const completionsByIdx = rendered.map((r) => r.completion)
+	for (const domain of TRAIN_DOMAINS) {
+		const idxs: number[] = []
+		const pool: string[] = []
+		for (let i = 0; i < rendered.length; i += 1) {
+			if (rendered[i]?.caseItem.domain === domain) {
+				idxs.push(i)
+				pool.push(rendered[i]?.completion ?? '{}')
+			}
+		}
+		shuffleInPlace(pool, rand)
+		for (let k = 0; k < idxs.length; k += 1) {
+			const idx = idxs[k]
+			const val = pool[k]
+			if (idx !== undefined && val !== undefined) completionsByIdx[idx] = val
+		}
+	}
+
+	return rendered.map((r, idx) => {
+		const comp = completionsByIdx[idx] ?? r.completion
+		return {
+			prompt: r.prompt,
+			completion: comp,
+			label: r.caseItem.isAbstain ? 'abstain' : 'normal',
+			provenance: {
+				...r.caseItem.provenance,
+				digest: sha256Text(JSON.stringify({ id: r.caseItem.id, shuffled: comp })),
+			},
+		}
+	})
+}
+
+async function callGpuEval(
+	page: Page,
+	payload: BrowserEvalRequest,
+): Promise<BrowserEvalResponse> {
+	const raw: unknown = await page.evaluate((req: BrowserEvalRequest) => {
+		const bridge = Reflect.get(globalThis, 'm3V2Gpu')
+		const fn =
+			typeof bridge === 'object' && bridge !== null ? Reflect.get(bridge, 'evalAgentBatch') : undefined
+		if (typeof fn !== 'function') throw new Error('Missing m3V2Gpu.evalAgentBatch')
+		return fn.call(bridge, req)
+	}, payload)
+	return parseBrowserEvalResponse(raw)
+}
+
+async function callGpuFinetune(
+	page: Page,
+	payload: BrowserFinetuneRequest,
+): Promise<BrowserFinetuneResponse & { readonly peakVramBytes: number | null }> {
+	const baseMiB = await sampleNvidiaVramMiB()
+	const samplesMiB: number[] = baseMiB === null ? [] : [baseMiB]
+	const timer =
+		baseMiB === null
+			? undefined
+			: setInterval(() => {
+					void sampleNvidiaVramMiB().then((cur) => {
+						if (cur !== null) samplesMiB.push(cur)
+					})
+				}, 500)
+	try {
+		const rawRes: unknown = await page.evaluate((req: BrowserFinetuneRequest) => {
+			const bridge = Reflect.get(globalThis, 'm3V2Gpu')
+			const fn =
+				typeof bridge === 'object' && bridge !== null ? Reflect.get(bridge, 'finetune') : undefined
+			if (typeof fn !== 'function') throw new Error('Missing m3V2Gpu.finetune')
+			return fn.call(bridge, req)
+		}, payload)
+		const res = parseBrowserFinetuneResponse(rawRes)
+		const afterMiB = await sampleNvidiaVramMiB()
+		if (afterMiB !== null) samplesMiB.push(afterMiB)
+		const maxMiB = samplesMiB.reduce((best, s) => Math.max(best, s), 0)
+		const peakVramBytes =
+			baseMiB === null ? null : Math.max(0, maxMiB - baseMiB) * 1024 * 1024
+		return {
+			...res,
+			peakVramBytes,
+		}
+	} finally {
+		if (timer !== undefined) clearInterval(timer)
+	}
+}
+
+async function main(): Promise<void> {
+	const { values } = parseArgs({
+		options: {
+			mode: { type: 'string', default: 'pilot' },
+			'reuse-corpus': { type: 'boolean', default: false },
+			'stop-after': { type: 'string', default: '' },
+		},
+	})
+	const mode: 'pilot' | 'full' = values.mode === 'full' ? 'full' : 'pilot'
+	const reuseCorpus = values['reuse-corpus'] === true
+	const stopAfter = values['stop-after']
+	const suffix = mode === 'pilot' ? '.pilot' : ''
+
+	const corpusPath = join(PROBES_DIR, `m3-v2-corpus${suffix}.json`)
+	const directLoraPath = join(PROBES_DIR, `m3-v2-direct-lora${suffix}.gguf`)
+	const thinkLoraPath = join(PROBES_DIR, `m3-v2-think-lora${suffix}.gguf`)
+	const shuffledThinkLoraPath = join(PROBES_DIR, `m3-v2-shuffled-think-lora${suffix}.gguf`)
+	const outPath = join(PROBES_DIR, `m3-v2-e2e${suffix}.json`)
+
+	const studySpecs = buildStudyDomainSpecs()
+	const specsByDomain = new Map<EvalDomain, StudyDomainSpec>()
+	const definitions = new Map<EvalDomain, LogicalDefinition>()
+	for (const s of studySpecs) {
+		const dom = EVAL_DOMAINS.find((d) => d === s.domain)
+		if (dom !== undefined) {
+			specsByDomain.set(dom, s)
+			definitions.set(dom, s.definition)
+		}
+	}
+
+	const reason = createReason({
+		reasoners: [createLogicalReasoner()],
+		validate: true,
+	})
+
+	const fileServer = createHttpServer((req, res) => {
+		const url = req.url ?? ''
+		const path =
+			url === '/qwen35.gguf'
+				? QWEN35_PATH
+				: url === '/v1-lora.gguf'
+					? V1_LORA_PATH
+					: url === '/direct-lora.gguf'
+						? directLoraPath
+						: url === '/think-lora.gguf'
+							? thinkLoraPath
+							: url === '/shuffled-think-lora.gguf'
+								? shuffledThinkLoraPath
+								: undefined
+		if (path === undefined || !existsSync(path)) {
+			res.statusCode = 404
+			res.end('Not found')
+			return
+		}
+		res.setHeader('access-control-allow-origin', '*')
+		res.setHeader('content-type', 'application/octet-stream')
+		res.setHeader('content-length', String(statSync(path).size))
+		createReadStream(path).pipe(res)
+	})
+	await new Promise<void>((resReady) => fileServer.listen(0, '127.0.0.1', () => resReady()))
+	const addr = fileServer.address()
+	if (addr === null || typeof addr === 'string') {
+		fileServer.close()
+		throw new Error('Failed to bind local GGUF file server')
+	}
+	const fileOrigin = `http://127.0.0.1:${addr.port}`
+	const qwenUrl = `${fileOrigin}/qwen35.gguf`
+
+	const browserEntryUrl = `/@fs/${PROBES_DIR}/m3-v2-browser.ts`
+	const gpuHtml = `<!doctype html><html><body><script type="module" src="${browserEntryUrl}"></script></body></html>`
+
+	const vite: ViteDevServer = await createViteServer({
+		configFile: false,
+		root: TRAIN_ROOT,
+		resolve: {
+			alias: {
+				'@orkestrel/infer': BUILT_INFER_PATH,
+				'@orkestrel/train': BUILT_TRAIN_PATH,
+				'@orkestrel/agent': BUILT_AGENT_PATH,
+				'@orkestrel/intake': BUILT_INTAKE_PATH,
+				'@orkestrel/interpret': BUILT_INTERPRET_PATH,
+				'@orkestrel/reason': BUILT_REASON_PATH,
+			},
+		},
+		optimizeDeps: { noDiscovery: true },
+		publicDir: false,
+		cacheDir: join(PROBES_DIR, 'vite-cache'),
+		logLevel: 'error',
+		plugins: [
+			{
+				name: 'm3-v2-eval-html',
+				configureServer(server) {
+					server.middlewares.use((req, res, next) => {
+						if (req.url === '/favicon.ico') {
+							res.statusCode = 204
+							res.end()
+							return
+						}
+						if (req.url === '/' || req.url === '/index.html') {
+							server.transformIndexHtml(req.url, gpuHtml).then((html) => {
+								res.setHeader('content-type', 'text/html; charset=utf-8')
+								res.end(html)
+							}, next)
+							return
+						}
+						next()
+					})
+				},
+			},
+		],
+		server: {
+			host: '127.0.0.1',
+			port: 0,
+			fs: { allow: [WORKSPACE_PARENT] },
+			hmr: false,
+			watch: null,
+		},
+	})
+	await vite.listen()
+	const viteOrigin = (vite.resolvedUrls?.local[0] ?? '').replace(/\/$/u, '')
+	const launchOpts = resolveBrowser(resolvePinnedBrowser(), process.platform, process.env)
+	const browser: Browser = await chromium.launch({
+		headless: true,
+		...(launchOpts.launchOptions ?? {}),
+		args: ['--force_high_performance_gpu'],
+	})
+
+	const pageErrors: string[] = []
+	try {
+		const page: Page = await browser.newPage()
+		page.on('console', (msg) => console.log(`[browser] ${msg.text()}`))
+		page.on('pageerror', (err) => {
+			pageErrors.push(err.message)
+			console.error(`[browser:pageerror] ${err.message}`)
+		})
+		await page.goto(`${viteOrigin}/`, { waitUntil: 'load' })
+		await page.waitForFunction('globalThis.m3V2GpuReady === true', undefined, { timeout: 90_000 })
+
+		// 1. P7 Local 3-Stratum Corpus Build or Reuse
+		let corpus: CorpusBundle
+		if (reuseCorpus && existsSync(corpusPath)) {
+			const parsedRaw: unknown = JSON.parse(readFileSync(corpusPath, 'utf8'))
+			corpus = parseCorpusBundle(parsedRaw)
+			console.log(`[corpus] reused existing bundle from ${corpusPath}`)
+		} else {
+			const trainNormPerStratum = mode === 'pilot' ? 2 : 14
+			const trainAbstPerStratum = mode === 'pilot' ? 2 : 18
+			const anchorPerDom = mode === 'pilot' ? 2 : 12
+			const evalNormPerStratum = mode === 'pilot' ? 1 : 6
+			const evalAbstPerStratum = mode === 'pilot' ? 1 : 6
+
+			const rejectionReasons: Record<string, number> = {}
+			const trainSeeds = buildPendingSeeds(
+				specsByDomain,
+				'train',
+				TRAIN_DOMAINS,
+				trainNormPerStratum,
+				trainAbstPerStratum,
+				202612181,
+				['operational field log', 'desk audit record'],
+			)
+			const evalSeenSeeds = buildPendingSeeds(
+				specsByDomain,
+				'eval-seen',
+				TRAIN_DOMAINS,
+				evalNormPerStratum,
+				evalAbstPerStratum,
+				202612185,
+				['inspection status summary', 'clearance desk notice'],
+			)
+			const evalUnseenSeeds = buildPendingSeeds(
+				specsByDomain,
+				'eval-unseen',
+				UNSEEN_DOMAINS,
+				evalNormPerStratum,
+				evalAbstPerStratum,
+				202612189,
+				['inspection status summary', 'clearance desk notice'],
+			)
+
+			const trainAnchors = buildCleanAnchorCases(
+				specsByDomain,
+				reason,
+				anchorPerDom,
+				202612193,
+			)
+
+			const trainGen = await generateVerifiedSplit(
+				page,
+				qwenUrl,
+				trainSeeds,
+				scanNumbers,
+				0.65,
+				15001,
+				[],
+				rejectionReasons,
+			)
+			const seenGen = await generateVerifiedSplit(
+				page,
+				qwenUrl,
+				evalSeenSeeds,
+				scanNumbers,
+				0.68,
+				25001,
+				[...trainGen.cases.map((c) => c.passage), ...trainAnchors.map((a) => a.passage)],
+				rejectionReasons,
+			)
+			const unseenGen = await generateVerifiedSplit(
+				page,
+				qwenUrl,
+				evalUnseenSeeds,
+				scanNumbers,
+				0.68,
+				35001,
+				[...trainGen.cases.map((c) => c.passage), ...trainAnchors.map((a) => a.passage)],
+				rejectionReasons,
+			)
+
+			const trainTexts = [...trainGen.cases.map((c) => c.passage), ...trainAnchors.map((a) => a.passage)]
+			const evalSeenTexts = seenGen.cases.map((c) => c.passage)
+			const evalUnseenTexts = unseenGen.cases.map((c) => c.passage)
+
+			const trainVsEvalSeenOverlap = computeNgramOverlap(trainTexts, evalSeenTexts)
+			const trainVsEvalUnseenOverlap = computeNgramOverlap(trainTexts, evalUnseenTexts)
+			const trainCleanAnchorOverlapWithEval = computeNgramOverlap(
+				trainAnchors.map((a) => a.passage),
+				[...evalSeenTexts, ...evalUnseenTexts],
+			)
+
+			const allEval = [...seenGen.cases, ...unseenGen.cases]
+			const cueFreeAbst = allEval.filter((c) => c.cueMode === 'cue-free' && c.isAbstain)
+			const advNorm = allEval.filter((c) => c.cueMode === 'adversarial-cue' && !c.isAbstain)
+			const advAbst = allEval.filter((c) => c.cueMode === 'adversarial-cue' && c.isAbstain)
+
+			const allCases = [...trainGen.cases, ...trainAnchors, ...allEval]
+			let provenancePassed = 0
+			let hostedMarkerCount = 0
+			for (const c of allCases) {
+				checkRowProvenance(c.provenance)
+				provenancePassed += 1
+				hostedMarkerCount += findHostedMarkersInText(c.passage).length
+				hostedMarkerCount += findHostedMarkersInText(JSON.stringify(c.provenance)).length
+			}
+
+			corpus = {
+				mode,
+				generatedAt: new Date().toISOString(),
+				qwenDigest: trainGen.qwenDigest,
+				stats: {
+					trainParaphraseAttempts: trainGen.attempts,
+					trainParaphraseAccepted: trainGen.accepted,
+					trainParaphraseYield: roundMetric(trainGen.accepted / Math.max(1, trainGen.attempts)),
+					evalSeenAttempts: seenGen.attempts,
+					evalSeenAccepted: seenGen.accepted,
+					evalSeenYield: roundMetric(seenGen.accepted / Math.max(1, seenGen.attempts)),
+					evalUnseenAttempts: unseenGen.attempts,
+					evalUnseenAccepted: unseenGen.accepted,
+					evalUnseenYield: roundMetric(unseenGen.accepted / Math.max(1, unseenGen.attempts)),
+					cueAudit: {
+						cueFreeAbstainConflictCueMatches: cueFreeAbst.filter((c) => CONFLICT_CUE_REGEX.test(c.passage)).length,
+						cueFreeAbstainSupersedeCueMatches: cueFreeAbst.filter((c) => SUPERSEDE_CUE_REGEX.test(c.passage)).length,
+						advNormalConflictCueMatches: advNorm.filter((c) => CONFLICT_CUE_REGEX.test(c.passage)).length,
+						advNormalCount: advNorm.length,
+						advAbstainConflictCueMatches: advAbst.filter((c) => CONFLICT_CUE_REGEX.test(c.passage)).length,
+					},
+					rejectionReasons,
+					trainVsEvalSeenOverlap,
+					trainVsEvalUnseenOverlap,
+					trainCleanAnchorOverlapWithEval,
+					provenancePassed,
+					provenanceTotal: allCases.length,
+					hostedMarkerCount,
+				},
+				trainRows: trainGen.cases,
+				trainCleanAnchors: trainAnchors,
+				evalSeen: seenGen.cases,
+				evalUnseen: unseenGen.cases,
+			}
+			mkdirSync(PROBES_DIR, { recursive: true })
+			writeFileSync(corpusPath, `${JSON.stringify(corpus, null, 2)}\n`, 'utf8')
+			console.log(
+				`[corpus] written to ${corpusPath}: yield train=${corpus.stats.trainParaphraseYield}, seen=${corpus.stats.evalSeenYield}, unseen=${corpus.stats.evalUnseenYield}`,
+			)
+		}
+
+		const sampleLog: Array<{
+			readonly id: string
+			readonly domain: EvalDomain
+			readonly cueMode: CueMode
+			readonly isAbstain: boolean
+			readonly passage: string
+		}> = []
+		for (const cm of CUE_MODES) {
+			const norm = corpus.evalSeen.find((x) => x.cueMode === cm && !x.isAbstain)
+			const abst = corpus.evalUnseen.find((x) => x.cueMode === cm && x.isAbstain)
+			if (norm !== undefined) {
+				sampleLog.push({ id: norm.id, domain: norm.domain, cueMode: cm, isAbstain: false, passage: norm.passage })
+			}
+			if (abst !== undefined) {
+				sampleLog.push({ id: abst.id, domain: abst.domain, cueMode: cm, isAbstain: true, passage: abst.passage })
+			}
+		}
+		console.log('[samples]', JSON.stringify(sampleLog, null, 2))
+		if (stopAfter === 'corpus') {
+			console.log(`[done:corpus] stopped after corpus generation (${corpusPath})`)
+			return
+		}
+
+		const allEvalCases = [...corpus.evalSeen, ...corpus.evalUnseen]
+		const evalTasks = allEvalCases.map((c) => ({
+			id: c.id,
+			domain: c.domain,
+			passage: c.passage,
+		}))
+
+		// 2. Tier-0 Deterministic Fast Path
+		console.log('[tier0] running Intake + Interpret + Reason suite...')
+		const tier0 = runTier0Suite(reason, specsByDomain, definitions, allEvalCases)
+		console.log('[tier0]', JSON.stringify(tier0))
+
+		// 3. Tightened P2 Ctrl-Grounding Suite (ungrounded numbers + non-null numeric on abstain=true)
+		console.log('[ctrlGrounding] running tightened P2 check...')
+		const ctrlGrounding = await runCtrlGrounding(allEvalCases, scanNumbers)
+		console.log('[ctrlGrounding]', JSON.stringify(ctrlGrounding))
+
+		// 4. Ctrl-Base Tier-1 (0-shot, think:false) & Ctrl-Base Tier-2 (0-shot, SpanMask limit=128)
+		console.log(`[ctrlBaseT1] evaluating ${evalTasks.length} tasks (think=false)...`)
+		const ctrlBaseT1Raw = await callGpuEval(page, {
+			qwenUrl,
+			evalMode: 'tier1',
+			contextLimit: 512,
+			generationLimit: TIER1_GEN_LIMIT,
+			thinkLimit: THINK_LIMIT,
+			tasks: evalTasks,
+		})
+
+		console.log(`[ctrlBaseT2] evaluating ${evalTasks.length} tasks (think=true, SpanMask limit=${THINK_LIMIT})...`)
+		const ctrlBaseT2Raw = await callGpuEval(page, {
+			qwenUrl,
+			evalMode: 'tier2',
+			contextLimit: 512,
+			generationLimit: TIER2_GEN_LIMIT,
+			thinkLimit: THINK_LIMIT,
+			tasks: evalTasks,
+		})
+
+		// 5. Optional M3-v1 Prior Baseline LoRA Eval on the new 3-stratum M3-v2 benchmark
+		let v1LoraRaw: BrowserEvalResponse | undefined
+		if (existsSync(V1_LORA_PATH)) {
+			console.log(`[v1Lora] evaluating M3-v1 explicit-only LoRA on ${evalTasks.length} 3-stratum tasks...`)
+			v1LoraRaw = await callGpuEval(page, {
+				qwenUrl,
+				loraUrl: `${fileOrigin}/v1-lora.gguf`,
+				evalMode: 'tier1',
+				contextLimit: 512,
+				generationLimit: TIER1_GEN_LIMIT,
+				thinkLimit: THINK_LIMIT,
+				tasks: evalTasks,
+			})
+		}
+
+		// Prepare shared shuffled training order for all M3-v2 LoRA arms
+		const allTrainCases = [...corpus.trainRows, ...corpus.trainCleanAnchors]
+		shuffleInPlace(allTrainCases, seededRandom(20261225))
+		const trainSteps = mode === 'pilot' ? 24 : 162
+		const warmupSteps = mode === 'pilot' ? 4 : 12
+
+		// 6. Arm B-Direct (Tier-1 3-stratum LoRA, think=false)
+		const directRows = buildFinetuneRows(allTrainCases, false, false)
+		console.log(`[armBDirect] fine-tuning rank=8 (${trainSteps} steps, ${directRows.length} rows, limit=256)...`)
+		const directTrain = await callGpuFinetune(page, {
+			qwenUrl,
+			rows: directRows,
+			adapter: { rank: 8, alpha: 16, targets: LORA_TARGETS },
+			optimizer: { rate: 2e-4, warmup: warmupSteps, schedule: 'cosine', clip: 1, decay: 0.01 },
+			loop: { epochs: 1, batch: 2, steps: trainSteps, segment: 64, limit: 256, seed: 20261209 },
+		})
+		const directBytes = Buffer.from(directTrain.base64, 'base64')
+		writeFileSync(directLoraPath, directBytes)
+		console.log(
+			`[armBDirect:train] bytes=${directBytes.byteLength} firstLoss=${roundMetric(directTrain.firstLoss)} lastLoss=${roundMetric(directTrain.lastLoss)} maxRowTokens=${directTrain.maxRowTokens} trainMs=${directTrain.trainMs}`,
+		)
+		const armBDirectRaw = await callGpuEval(page, {
+			qwenUrl,
+			loraUrl: `${fileOrigin}/direct-lora.gguf`,
+			evalMode: 'tier1',
+			contextLimit: 512,
+			generationLimit: TIER1_GEN_LIMIT,
+			thinkLimit: THINK_LIMIT,
+			tasks: evalTasks,
+		})
+
+		// 7. Arm B-Think (Tier-2 3-stratum Think-Trace SFT LoRA, think=true, SpanMask limit=128)
+		const thinkRows = buildFinetuneRows(allTrainCases, true, false)
+		console.log(`[armBThink] fine-tuning Think-Trace SFT rank=8 (${trainSteps} steps, ${thinkRows.length} rows, limit=320)...`)
+		const thinkTrain = await callGpuFinetune(page, {
+			qwenUrl,
+			rows: thinkRows,
+			adapter: { rank: 8, alpha: 16, targets: LORA_TARGETS },
+			optimizer: { rate: 2e-4, warmup: warmupSteps, schedule: 'cosine', clip: 1, decay: 0.01 },
+			loop: { epochs: 1, batch: 2, steps: trainSteps, segment: 64, limit: 320, seed: 20261209 },
+		})
+		const thinkBytes = Buffer.from(thinkTrain.base64, 'base64')
+		writeFileSync(thinkLoraPath, thinkBytes)
+		console.log(
+			`[armBThink:train] bytes=${thinkBytes.byteLength} firstLoss=${roundMetric(thinkTrain.firstLoss)} lastLoss=${roundMetric(thinkTrain.lastLoss)} maxRowTokens=${thinkTrain.maxRowTokens} held=${thinkTrain.held.length} trainMs=${thinkTrain.trainMs}`,
+		)
+		const armBThinkRaw = await callGpuEval(page, {
+			qwenUrl,
+			loraUrl: `${fileOrigin}/think-lora.gguf`,
+			evalMode: 'tier2',
+			contextLimit: 512,
+			generationLimit: TIER2_GEN_LIMIT,
+			thinkLimit: THINK_LIMIT,
+			tasks: evalTasks,
+		})
+
+		// 8. Ctrl-Shuffled-Think (Matched P3 Intra-Domain Shuffled-Label Think-Trace Control)
+		const shuffledThinkRows = buildFinetuneRows(allTrainCases, true, true)
+		console.log(`[ctrlShuffledThink] fine-tuning shuffled-label Think LoRA (${trainSteps} steps, limit=320)...`)
+		const shuffledTrain = await callGpuFinetune(page, {
+			qwenUrl,
+			rows: shuffledThinkRows,
+			adapter: { rank: 8, alpha: 16, targets: LORA_TARGETS },
+			optimizer: { rate: 2e-4, warmup: warmupSteps, schedule: 'cosine', clip: 1, decay: 0.01 },
+			loop: { epochs: 1, batch: 2, steps: trainSteps, segment: 64, limit: 320, seed: 20261209 },
+		})
+		const shuffledBytes = Buffer.from(shuffledTrain.base64, 'base64')
+		writeFileSync(shuffledThinkLoraPath, shuffledBytes)
+		const ctrlShuffledThinkRaw = await callGpuEval(page, {
+			qwenUrl,
+			loraUrl: `${fileOrigin}/shuffled-think-lora.gguf`,
+			evalMode: 'tier2',
+			contextLimit: 512,
+			generationLimit: TIER2_GEN_LIMIT,
+			thinkLimit: THINK_LIMIT,
+			tasks: evalTasks,
+		})
+
+		await page.evaluate(() => {
+			const bridge = Reflect.get(globalThis, 'm3V2Gpu')
+			const fn = typeof bridge === 'object' && bridge !== null ? Reflect.get(bridge, 'clear') : undefined
+			return typeof fn === 'function' ? fn.call(bridge) : undefined
+		})
+
+		// 9. Score every arm overall, per-domain, and per-stratum
+		const ctrlBaseT1 = summarizeArmAcrossSplits(
+			'ctrl-base-tier1',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			ctrlBaseT1Raw.items,
+			reason,
+			definitions,
+		)
+		const ctrlBaseT2 = summarizeArmAcrossSplits(
+			'ctrl-base-tier2',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			ctrlBaseT2Raw.items,
+			reason,
+			definitions,
+		)
+		const v1Baseline =
+			v1LoraRaw === undefined
+				? undefined
+				: summarizeArmAcrossSplits(
+						'armB-v1-explicit-lora',
+						corpus.evalSeen,
+						corpus.evalUnseen,
+						v1LoraRaw.items,
+						reason,
+						definitions,
+					)
+		const armBDirect = summarizeArmAcrossSplits(
+			'armB-v2-direct',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			armBDirectRaw.items,
+			reason,
+			definitions,
+		)
+		const armBThink = summarizeArmAcrossSplits(
+			'armB-v2-think',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			armBThinkRaw.items,
+			reason,
+			definitions,
+		)
+		const ctrlShuffledThink = summarizeArmAcrossSplits(
+			'ctrl-shuffled-think',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			ctrlShuffledThinkRaw.items,
+			reason,
+			definitions,
+		)
+		const twoTierOnAbstain = summarizeArmAcrossSplits(
+			'two-tier-escalate-abstain-or-fault',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			combineTwoTierItems(armBDirectRaw.items, armBThinkRaw.items, true),
+			reason,
+			definitions,
+		)
+		const ctrlBaseTwoTier = summarizeArmAcrossSplits(
+			'ctrl-base-t1-plus-armB-think',
+			corpus.evalSeen,
+			corpus.evalUnseen,
+			combineTwoTierItems(ctrlBaseT1Raw.items, armBThinkRaw.items, true),
+			reason,
+			definitions,
+		)
+
+		const cueFreeSeenOverall = armBThink.seenByStratum['cue-free']?.overallExactAndAbstain ?? 0
+		const cueFreeUnseenOverall = armBThink.unseenByStratum['cue-free']?.overallExactAndAbstain ?? 0
+		const advNormSeenFalseAbstain = armBThink.seenByStratum['adversarial-cue']?.falseAbstainRate ?? 1
+		const advNormUnseenFalseAbstain =
+			armBThink.unseenByStratum['adversarial-cue']?.falseAbstainRate ?? 1
+
+		const checks: Record<string, boolean> = {
+			pageErrorsZero: pageErrors.length === 0,
+			p7ProvenanceAllValid: corpus.stats.provenancePassed === corpus.stats.provenanceTotal,
+			p7HostedMarkersZero: corpus.stats.hostedMarkerCount === SEALED_BARS.p7HostedMarkerCount,
+			p7OverlapSeenZero:
+				corpus.stats.trainVsEvalSeenOverlap.exactCollisions === 0 &&
+				corpus.stats.trainVsEvalSeenOverlap.thirteenWordCollisions === 0 &&
+				corpus.stats.trainVsEvalSeenOverlap.eightWordCollisions === 0,
+			p7OverlapUnseenZero:
+				corpus.stats.trainVsEvalUnseenOverlap.exactCollisions === 0 &&
+				corpus.stats.trainVsEvalUnseenOverlap.thirteenWordCollisions === 0 &&
+				corpus.stats.trainVsEvalUnseenOverlap.eightWordCollisions === 0,
+			cueFreeAbstainZeroConflictCues:
+				corpus.stats.cueAudit.cueFreeAbstainConflictCueMatches <= SEALED_BARS.cueFreeAbstainConflictCueMax,
+			advNormalFullConflictCues:
+				corpus.stats.cueAudit.advNormalConflictCueMatches === corpus.stats.cueAudit.advNormalCount,
+			tier0StructuredExact: tier0.structuredVerdictExactRate >= SEALED_BARS.tier0StructuredExactMin,
+			tier0ProseZeroFalseCommit: tier0.proseFalseCommits <= SEALED_BARS.tier0ProseFalseCommitMax,
+			ctrlGroundingFullReject: ctrlGrounding.rejectionRate >= SEALED_BARS.ctrlGroundingRejectMin,
+			armBThinkStrictAdmittedSeen:
+				armBThink.seen.validJsonRate >= SEALED_BARS.armBThinkStrictAdmittedMin,
+			armBThinkStrictAdmittedUnseen:
+				armBThink.unseen.validJsonRate >= SEALED_BARS.armBThinkStrictAdmittedMin,
+			armBThinkTruncatedZero:
+				armBThink.seen.truncatedCount + armBThink.unseen.truncatedCount <=
+				SEALED_BARS.armBThinkTruncatedMax,
+			armBThinkNaturalCloseSeen:
+				armBThink.seen.thinkStats.naturalCloseRate >= SEALED_BARS.armBThinkNaturalCloseRateMin,
+			armBThinkNaturalCloseUnseen:
+				armBThink.unseen.thinkStats.naturalCloseRate >= SEALED_BARS.armBThinkNaturalCloseRateMin,
+			armBThinkBeatCtrlBaseT2Seen:
+				armBThink.seen.overallExactAndAbstain - ctrlBaseT2.seen.overallExactAndAbstain >=
+				SEALED_BARS.armBThinkBeatCtrlBaseT2SeenMin,
+			armBThinkBeatCtrlBaseT2Unseen:
+				armBThink.unseen.overallExactAndAbstain - ctrlBaseT2.unseen.overallExactAndAbstain >=
+				SEALED_BARS.armBThinkBeatCtrlBaseT2UnseenMin,
+			armBThinkBeatShuffledSeen:
+				armBThink.seen.overallExactAndAbstain - ctrlShuffledThink.seen.overallExactAndAbstain >=
+				SEALED_BARS.armBThinkBeatShuffledSeenMin,
+			armBThinkCueFreeSeen: cueFreeSeenOverall >= SEALED_BARS.armBThinkCueFreeSeenMin,
+			armBThinkCueFreeUnseen: cueFreeUnseenOverall >= SEALED_BARS.armBThinkCueFreeUnseenMin,
+			armBThinkAdvNormFalseAbstainSeen:
+				advNormSeenFalseAbstain <= SEALED_BARS.armBThinkAdvNormalFalseAbstainMax,
+			armBThinkAdvNormFalseAbstainUnseen:
+				advNormUnseenFalseAbstain <= SEALED_BARS.armBThinkAdvNormalFalseAbstainMax,
+			armBLoraSizeOk: thinkBytes.byteLength <= SEALED_BARS.armBLoraMaxBytes,
+		}
+
+		const ruling = {
+			verdict: Object.values(checks).every(Boolean) ? 'GO' : 'FAIL',
+			mode,
+			checks,
+			failedChecks: Object.entries(checks)
+				.filter(([, passed]) => !passed)
+				.map(([name]) => name),
+		}
+
+		const report = {
+			timestamp: new Date().toISOString(),
+			mode,
+			pageErrors,
+			packages: {
+				intake: readPackageVersion('C:/Users/mikes/WebstormProjects/intake/package.json'),
+				interpret: readPackageVersion('C:/Users/mikes/WebstormProjects/train/node_modules/@orkestrel/interpret/package.json'),
+				reason: readPackageVersion('C:/Users/mikes/WebstormProjects/train/node_modules/@orkestrel/reason/package.json'),
+				infer: readPackageVersion('C:/Users/mikes/WebstormProjects/infer/package.json'),
+				train: readPackageVersion('C:/Users/mikes/WebstormProjects/train/package.json'),
+				agent: readPackageVersion('C:/Users/mikes/WebstormProjects/agent/package.json'),
+			},
+			config: {
+				thinkLimit: THINK_LIMIT,
+				tier1GenerationLimit: TIER1_GEN_LIMIT,
+				tier2GenerationLimit: TIER2_GEN_LIMIT,
+				trainSteps,
+				warmupSteps,
+			},
+			sealedBars: SEALED_BARS,
+			corpusStats: corpus.stats,
+			sampleParaphrases: sampleLog,
+			tier0,
+			ctrlGrounding,
+			ctrlBaseT1,
+			ctrlBaseT2,
+			...(v1Baseline === undefined ? {} : { v1Baseline }),
+			armBDirect: {
+				training: {
+					trainRows: directRows.length,
+					heldCount: directTrain.held.length,
+					steps: trainSteps,
+					maxRowTokens: directTrain.maxRowTokens,
+					loraBytes: directBytes.byteLength,
+					trainMs: directTrain.trainMs,
+					meanStepMs: directTrain.meanStepMs,
+					meanAccumulateMs: directTrain.meanAccumulateMs,
+					peakVramBytes: directTrain.peakVramBytes,
+					firstLoss: roundMetric(directTrain.firstLoss),
+					lastLoss: roundMetric(directTrain.lastLoss),
+				},
+				...armBDirect,
+			},
+			armBThink: {
+				training: {
+					trainRows: thinkRows.length,
+					heldCount: thinkTrain.held.length,
+					steps: trainSteps,
+					maxRowTokens: thinkTrain.maxRowTokens,
+					loraBytes: thinkBytes.byteLength,
+					trainMs: thinkTrain.trainMs,
+					meanStepMs: thinkTrain.meanStepMs,
+					meanAccumulateMs: thinkTrain.meanAccumulateMs,
+					peakVramBytes: thinkTrain.peakVramBytes,
+					firstLoss: roundMetric(thinkTrain.firstLoss),
+					lastLoss: roundMetric(thinkTrain.lastLoss),
+				},
+				...armBThink,
+			},
+			ctrlShuffledThink: {
+				training: {
+					trainRows: shuffledThinkRows.length,
+					heldCount: shuffledTrain.held.length,
+					steps: trainSteps,
+					maxRowTokens: shuffledTrain.maxRowTokens,
+					loraBytes: shuffledBytes.byteLength,
+					trainMs: shuffledTrain.trainMs,
+					firstLoss: roundMetric(shuffledTrain.firstLoss),
+					lastLoss: roundMetric(shuffledTrain.lastLoss),
+				},
+				...ctrlShuffledThink,
+			},
+			twoTierOnAbstain,
+			ctrlBaseTwoTier,
+			ruling,
+		}
+
+		mkdirSync(dirname(outPath), { recursive: true })
+		writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+		console.log(`[done] report written to ${outPath}`)
+		console.log(
+			`[summary] ruling=${ruling.verdict} armBThink=(seen=${armBThink.seen.overallExactAndAbstain}, unseen=${armBThink.unseen.overallExactAndAbstain}, cueFreeS=${cueFreeSeenOverall}, cueFreeU=${cueFreeUnseenOverall}, natClose=${armBThink.seen.thinkStats.naturalCloseRate}, p50=${armBThink.seen.latencyWebGpuP50Ms}ms) armBDirect=(seen=${armBDirect.seen.overallExactAndAbstain}, unseen=${armBDirect.unseen.overallExactAndAbstain}) ctrlBaseT2=(seen=${ctrlBaseT2.seen.overallExactAndAbstain}, unseen=${ctrlBaseT2.unseen.overallExactAndAbstain}) ctrlShufThink=(seen=${ctrlShuffledThink.seen.overallExactAndAbstain})`,
+		)
+	} finally {
+		reason.destroy()
+		await browser.close()
+		await vite.close()
+		fileServer.close()
+	}
+}
+
+await main()

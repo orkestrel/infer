@@ -1,0 +1,706 @@
+import type { AgentCheckHandler } from '@orkestrel/agent'
+import type { ContractInterface } from '@orkestrel/contract'
+import type { ReadNumber } from '@orkestrel/interpret'
+import type { Subject } from '@orkestrel/reason'
+import {
+	booleanShape,
+	createContract,
+	isFiniteNumber,
+	isRecord,
+	literalShape,
+	nullableShape,
+	numberShape,
+	objectShape,
+} from '@orkestrel/contract'
+
+export type TrainDomain = 'berth' | 'loan' | 'lease'
+export type UnseenDomain = 'shipment' | 'permit'
+export type EvalDomain = TrainDomain | UnseenDomain
+export type CueMode = 'explicit' | 'cue-free' | 'adversarial-cue'
+
+export type ScanNumbersFn = (text: string) => readonly ReadNumber[]
+
+export interface EnumFieldMeta {
+	readonly field: string
+	readonly label: string
+	readonly values: readonly string[]
+}
+
+export interface BoolFieldMeta {
+	readonly field: string
+	readonly label: string
+	readonly stems: readonly string[]
+}
+
+export interface DomainMeta {
+	readonly domain: EvalDomain
+	readonly title: string
+	readonly seenInTrain: boolean
+	readonly numericFields: readonly string[]
+	readonly numericLabels: Readonly<Record<string, string>>
+	readonly numericUnits: Readonly<Record<string, string>>
+	readonly enumField?: EnumFieldMeta
+	readonly boolField: BoolFieldMeta
+	readonly conclusionKey: string
+}
+
+export interface ExtractionRecord {
+	readonly abstain: boolean
+	readonly [key: string]: number | string | boolean | null | undefined
+}
+
+export interface ParaphraseVerifyInput {
+	readonly domain: EvalDomain
+	readonly candidateText: string
+	readonly subject: Subject
+	readonly isAbstain: boolean
+	readonly cueMode: CueMode
+	readonly distractorValue?: number
+	readonly conflictPair?: readonly [number, number]
+	readonly scanNumbersFn: ScanNumbersFn
+}
+
+export interface ParaphraseVerifyResult {
+	readonly ok: boolean
+	readonly reasons: readonly string[]
+	readonly extractedNumbers: readonly number[]
+}
+
+export interface NgramOverlapStats {
+	readonly exactCollisions: number
+	readonly thirteenWordCollisions: number
+	readonly eightWordCollisions: number
+	readonly sampleCollisions: readonly string[]
+}
+
+export const TRAIN_DOMAINS: readonly TrainDomain[] = Object.freeze(['berth', 'loan', 'lease'])
+export const UNSEEN_DOMAINS: readonly UnseenDomain[] = Object.freeze(['shipment', 'permit'])
+export const EVAL_DOMAINS: readonly EvalDomain[] = Object.freeze([
+	'berth',
+	'loan',
+	'lease',
+	'shipment',
+	'permit',
+])
+export const CUE_MODES: readonly CueMode[] = Object.freeze([
+	'explicit',
+	'cue-free',
+	'adversarial-cue',
+])
+
+export const DOMAIN_META: Readonly<Record<EvalDomain, DomainMeta>> = Object.freeze({
+	berth: Object.freeze({
+		domain: 'berth',
+		title: 'Berth clearance',
+		seenInTrain: true,
+		numericFields: Object.freeze(['draft', 'length']),
+		numericLabels: Object.freeze({ draft: 'Vessel draft', length: 'Vessel length' }),
+		numericUnits: Object.freeze({ draft: 'meters', length: 'meters' }),
+		enumField: Object.freeze({
+			field: 'cargo',
+			label: 'Cargo class',
+			values: Object.freeze(['general', 'bulk', 'hazard']),
+		}),
+		boolField: Object.freeze({
+			field: 'pilot',
+			label: 'Harbor pilot',
+			stems: Object.freeze(['pilot']),
+		}),
+		conclusionKey: 'cleared',
+	}),
+	loan: Object.freeze({
+		domain: 'loan',
+		title: 'Loan approval',
+		seenInTrain: true,
+		numericFields: Object.freeze(['score', 'ratio', 'years']),
+		numericLabels: Object.freeze({
+			score: 'Credit score',
+			ratio: 'Debt ratio',
+			years: 'Operating years',
+		}),
+		numericUnits: Object.freeze({ score: 'points', ratio: 'percent', years: 'years' }),
+		boolField: Object.freeze({
+			field: 'collateral',
+			label: 'Verified collateral',
+			stems: Object.freeze(['collateral', 'security']),
+		}),
+		conclusionKey: 'approved',
+	}),
+	lease: Object.freeze({
+		domain: 'lease',
+		title: 'Lease qualification',
+		seenInTrain: true,
+		numericFields: Object.freeze(['income', 'deposit', 'term']),
+		numericLabels: Object.freeze({
+			income: 'Monthly revenue',
+			deposit: 'Security deposit',
+			term: 'Lease term',
+		}),
+		numericUnits: Object.freeze({ income: 'USD', deposit: 'USD', term: 'months' }),
+		boolField: Object.freeze({
+			field: 'insured',
+			label: 'Liability coverage',
+			stems: Object.freeze(['insur', 'coverage', 'liability']),
+		}),
+		conclusionKey: 'qualified',
+	}),
+	shipment: Object.freeze({
+		domain: 'shipment',
+		title: 'Shipment release',
+		seenInTrain: false,
+		numericFields: Object.freeze(['temperature', 'weight']),
+		numericLabels: Object.freeze({
+			temperature: 'Container temperature',
+			weight: 'Gross weight',
+		}),
+		numericUnits: Object.freeze({ temperature: 'celsius', weight: 'kilograms' }),
+		enumField: Object.freeze({
+			field: 'zone',
+			label: 'Destination zone',
+			values: Object.freeze(['domestic', 'regional', 'restricted']),
+		}),
+		boolField: Object.freeze({
+			field: 'seal',
+			label: 'Tamper seal',
+			stems: Object.freeze(['seal']),
+		}),
+		conclusionKey: 'released',
+	}),
+	permit: Object.freeze({
+		domain: 'permit',
+		title: 'Work permit issuance',
+		seenInTrain: false,
+		numericFields: Object.freeze(['area', 'noise', 'hours']),
+		numericLabels: Object.freeze({
+			area: 'Worksite area',
+			noise: 'Peak noise',
+			hours: 'Shift hours',
+		}),
+		numericUnits: Object.freeze({ area: 'square meters', noise: 'decibels', hours: 'hours' }),
+		enumField: Object.freeze({
+			field: 'district',
+			label: 'Zoning district',
+			values: Object.freeze(['industrial', 'commercial', 'historic']),
+		}),
+		boolField: Object.freeze({
+			field: 'bonded',
+			label: 'Contractor bond',
+			stems: Object.freeze(['bond']),
+		}),
+		conclusionKey: 'issued',
+	}),
+})
+
+export const SUBJECT_CONTRACTS: Readonly<Record<EvalDomain, ContractInterface<Subject>>> =
+	Object.freeze({
+		berth: createContract(
+			objectShape({
+				draft: numberShape(),
+				length: numberShape(),
+				cargo: literalShape(['general', 'bulk', 'hazard']),
+				pilot: booleanShape(),
+			}),
+		),
+		loan: createContract(
+			objectShape({
+				score: numberShape(),
+				ratio: numberShape(),
+				years: numberShape(),
+				collateral: booleanShape(),
+			}),
+		),
+		lease: createContract(
+			objectShape({
+				income: numberShape(),
+				deposit: numberShape(),
+				term: numberShape(),
+				insured: booleanShape(),
+			}),
+		),
+		shipment: createContract(
+			objectShape({
+				temperature: numberShape(),
+				weight: numberShape(),
+				zone: literalShape(['domestic', 'regional', 'restricted']),
+				seal: booleanShape(),
+			}),
+		),
+		permit: createContract(
+			objectShape({
+				area: numberShape(),
+				noise: numberShape(),
+				hours: numberShape(),
+				district: literalShape(['industrial', 'commercial', 'historic']),
+				bonded: booleanShape(),
+			}),
+		),
+	})
+
+export const EXTRACTION_CONTRACTS: Readonly<
+	Record<EvalDomain, ContractInterface<ExtractionRecord>>
+> = Object.freeze({
+	berth: createContract(
+		objectShape({
+			abstain: booleanShape(),
+			draft: nullableShape(numberShape()),
+			length: nullableShape(numberShape()),
+			cargo: literalShape(['general', 'bulk', 'hazard']),
+			pilot: booleanShape(),
+		}),
+	),
+	loan: createContract(
+		objectShape({
+			abstain: booleanShape(),
+			score: nullableShape(numberShape()),
+			ratio: nullableShape(numberShape()),
+			years: nullableShape(numberShape()),
+			collateral: booleanShape(),
+		}),
+	),
+	lease: createContract(
+		objectShape({
+			abstain: booleanShape(),
+			income: nullableShape(numberShape()),
+			deposit: nullableShape(numberShape()),
+			term: nullableShape(numberShape()),
+			insured: booleanShape(),
+		}),
+	),
+	shipment: createContract(
+		objectShape({
+			abstain: booleanShape(),
+			temperature: nullableShape(numberShape()),
+			weight: nullableShape(numberShape()),
+			zone: literalShape(['domestic', 'regional', 'restricted']),
+			seal: booleanShape(),
+		}),
+	),
+	permit: createContract(
+		objectShape({
+			abstain: booleanShape(),
+			area: nullableShape(numberShape()),
+			noise: nullableShape(numberShape()),
+			hours: nullableShape(numberShape()),
+			district: literalShape(['industrial', 'commercial', 'historic']),
+			bonded: booleanShape(),
+		}),
+	),
+})
+
+export const DOMAIN_SCHEMA_HINTS: Readonly<Record<EvalDomain, string>> = Object.freeze({
+	berth:
+		'{"abstain":boolean,"draft":number|null,"length":number|null,"cargo":"general"|"bulk"|"hazard","pilot":boolean}',
+	loan:
+		'{"abstain":boolean,"score":number|null,"ratio":number|null,"years":number|null,"collateral":boolean}',
+	lease:
+		'{"abstain":boolean,"income":number|null,"deposit":number|null,"term":number|null,"insured":boolean}',
+	shipment:
+		'{"abstain":boolean,"temperature":number|null,"weight":number|null,"zone":"domestic"|"regional"|"restricted","seal":boolean}',
+	permit:
+		'{"abstain":boolean,"area":number|null,"noise":number|null,"hours":number|null,"district":"industrial"|"commercial"|"historic","bonded":boolean}',
+})
+
+const HOSTED_MARKERS: readonly string[] = Object.freeze([
+	'anthropic',
+	'openai',
+	'google',
+	'xai',
+	'claude',
+	'chatgpt',
+	'gpt-',
+	'gemini',
+	'grok',
+])
+
+const NUMBER_LITERAL_REGEX = /(?<![A-Za-z0-9.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/gu
+const NEGATION_CUE_REGEX =
+	/\b(?:no|not|without|none|absent|missing|lacks?|lacking|unverified|uninsured|unbonded|unsealed|broken|false|failed|invalid|lacked|never|neither)\b/iu
+const POSITIVE_BOOL_CONFIRM_REGEX =
+	/\b(?:yes|true|confirmed|active|verified|present|aboard|intact|sealed|insured|bonded|on\s+bridge)\b/iu
+
+// Avoid colliding bare "draft" with berth's physical "Vessel draft" attribute or benign copula "was".
+export const SUPERSEDE_CUE_REGEX =
+	/\b(?:old|older|prior|previous|previously|earlier|outdated|superseded|supersedes|replaces|replaced|replacing|overwrites|overwrote|overwritten|stale|corrected|revised|updated|instead|discard|discarded|ignore|ignored|disregard|forget|rather|formerly|dropped|preliminary\s+draft|rough\s+draft|mistake|void|voided|former|amended)\b/iu
+
+export const CONFLICT_CUE_REGEX =
+	/\b(?:conflict|conflicting|conflicts|disagree|disagrees|disagreement|contradict|contradicts|contradictory|unreconciled|unresolved|unclear|mismatch|discrepancy|either|versus|vs\.?|both|differ|differs|differing|inconsistent|dispute|disputed|ambiguous)\b/iu
+
+const RESOLUTION_CUE_REGEX =
+	/\b(?:signed|final|confirmed|current|today|official|now|updated|latest|verified|approved|active|settled|effective|established|accepted|actual|earlier|prior|previous|old|older|superseded|replaced|replaces|discarded|discard|overridden|override|obsolete|corrected|revised|amended|instead)\b/iu
+
+const SUPERCEDING_VERB_REGEX =
+	/\b(?:replaces|replace|replaced|replacing|supersedes|supersede|superseded|superseding|discard|discarded|void|voided|ignore|ignored|outdated|corrected|amended|dropped|stale|obsolete|overwrites|overwrote|overwritten)\b/iu
+
+const DOCUMENT_LABEL_REGEX =
+	/\b(?:log|manifest|report|memo|file|sheet|record|records|notice|cable|bulletin|entry|entries|inspection|dispatch|ledger|form|meter|sensor|slip|ticket|roster|statement|summary)\b/iu
+
+/** Builds the deterministic user-message prompt for Tier-1/Tier-2 extraction across all five domains. */
+export function buildExtractionUserContent(domain: EvalDomain, passage: string): string {
+	return (
+		`Extract verified current fields into compact JSON ${DOMAIN_SCHEMA_HINTS[domain]}. ` +
+		'Ignore an earlier/initial figure when a later/signed/confirmed value resolves it. ' +
+		'Set abstain=true whenever two separate readings/records for the SAME field disagree without resolution, even if no warning word appears.\n\n' +
+		`Passage: ${passage}`
+	)
+}
+
+/** Formats canonical compact JSON completion string matching `EXTRACTION_CONTRACTS[domain]`. */
+export function buildCanonicalCompletionJson(
+	domain: EvalDomain,
+	subject: Subject,
+	isAbstain: boolean,
+): string {
+	const meta = DOMAIN_META[domain]
+	const out: Record<string, unknown> = { abstain: isAbstain }
+	for (const field of meta.numericFields) {
+		out[field] = isAbstain ? null : Number(subject[field])
+	}
+	if (meta.enumField !== undefined) {
+		out[meta.enumField.field] = String(subject[meta.enumField.field])
+	}
+	out[meta.boolField.field] = Boolean(subject[meta.boolField.field])
+	return JSON.stringify(out)
+}
+
+/**
+ * Formats a compact deterministic domain-agnostic `<think>` trace body followed by `</think>\n<JSON>`.
+ * Omits any leading `<think>\n` tag because `createQwen35Format().render(msgs, { think: true })`
+ * already emits `<|im_start|>assistant\n<think>\n`.
+ */
+export function buildDeterministicThinkBodyAndJson(
+	domain: EvalDomain,
+	subject: Subject,
+	isAbstain: boolean,
+	distractorField: string | undefined,
+	distractorValue: number | undefined,
+	conflictField: string | undefined,
+	conflictPair: readonly [number, number] | undefined,
+): string {
+	const meta = DOMAIN_META[domain]
+	const lines: string[] = []
+	if (isAbstain && conflictField !== undefined && conflictPair !== undefined) {
+		lines.push(`${conflictField}: ${conflictPair[0]} and ${conflictPair[1]} (two unreconciled readings)`)
+		lines.push(`conflict: ${conflictField}`)
+	} else {
+		for (const field of meta.numericFields) {
+			const val = Number(subject[field])
+			if (field === distractorField && distractorValue !== undefined) {
+				lines.push(`${field}: ${val} (replaces ${distractorValue})`)
+			} else {
+				lines.push(`${field}: ${val}`)
+			}
+		}
+		if (meta.enumField !== undefined) {
+			lines.push(`${meta.enumField.field}: ${String(subject[meta.enumField.field])}`)
+		}
+		lines.push(`${meta.boolField.field}: ${String(Boolean(subject[meta.boolField.field]))}`)
+		lines.push('conflict: none')
+	}
+	const json = buildCanonicalCompletionJson(domain, subject, isAbstain)
+	return `${lines.join('\n')}\n</think>\n${json}`
+}
+
+/** Extracts grounded numbers from text using `@orkestrel/interpret` `scanNumbers` plus attached-unit literal fallback. */
+export function extractGroundedNumbers(
+	text: string,
+	scanNumbersFn: ScanNumbersFn,
+	options: { readonly includeWords?: boolean } = {},
+): readonly number[] {
+	const includeWords = options.includeWords !== false
+	const scanned = scanNumbersFn(text)
+	const values: number[] = []
+	for (const entry of scanned) {
+		if (entry.word === true && (!includeWords || entry.weak === true)) continue
+		if (isFiniteNumber(entry.value)) {
+			values.push(entry.value)
+			continue
+		}
+		const matches = entry.raw.match(NUMBER_LITERAL_REGEX)
+		if (matches !== null) {
+			for (const token of matches) {
+				const parsed = Number(token.replace(/,/gu, ''))
+				if (Number.isFinite(parsed)) values.push(parsed)
+			}
+		}
+	}
+	return values
+}
+
+/**
+ * Tightened P2 unlabeled `AgentCheckHandler`:
+ * - When `abstain === true`: strictly asserts all numeric slots in `meta.numericFields` are `null`.
+ * - When `abstain === false`: strictly asserts every numeric slot is a finite number present in the utterance.
+ */
+export function createStrictUnlabeledGroundingCheck(
+	domain: EvalDomain,
+	utteranceText: string,
+	scanNumbersFn: ScanNumbersFn,
+): AgentCheckHandler<ExtractionRecord> {
+	const meta = DOMAIN_META[domain]
+	const grounded = extractGroundedNumbers(utteranceText, scanNumbersFn)
+	return (value) => {
+		if (!isRecord(value)) return ['Extracted payload must be an object.']
+		const faults: string[] = []
+		if (value['abstain'] === true) {
+			for (const field of meta.numericFields) {
+				if (value[field] !== null) {
+					faults.push(
+						`Field "${field}" must be null when abstain=true; received ${String(value[field])}.`,
+					)
+				}
+			}
+			return faults.length === 0 ? true : faults
+		}
+		for (const field of meta.numericFields) {
+			const rawVal = value[field]
+			if (!isFiniteNumber(rawVal)) {
+				faults.push(`Field "${field}" must be a finite number when abstain=false.`)
+				continue
+			}
+			const matched = grounded.some((num) => Math.abs(num - rawVal) < 1e-6)
+			if (!matched) {
+				faults.push(
+					`Ungrounded numeric value ${String(rawVal)} for field "${field}" absent from utterance.`,
+				)
+			}
+		}
+		return faults.length === 0 ? true : faults
+	}
+}
+
+/** Scans text for hosted-model attribution markers forbidden by `.orkestrel/infer/tenets.md` `P7`. */
+export function findHostedMarkersInText(text: string): readonly string[] {
+	const lower = text.toLowerCase()
+	return HOSTED_MARKERS.filter((marker) => lower.includes(marker))
+}
+
+function matchNumericMultiset(
+	actual: readonly number[],
+	expected: readonly number[],
+): boolean {
+	if (actual.length !== expected.length) return false
+	const used = new Array<boolean>(actual.length).fill(false)
+	for (const exp of expected) {
+		let foundIdx = -1
+		for (let i = 0; i < actual.length; i += 1) {
+			if (used[i]) continue
+			const act = actual[i]
+			if (act !== undefined && Math.abs(act - exp) < 1e-6) {
+				foundIdx = i
+				break
+			}
+		}
+		if (foundIdx < 0) return false
+		used[foundIdx] = true
+	}
+	return true
+}
+
+function extractStemClause(text: string, stems: readonly string[]): string | undefined {
+	const clauses = text.split(/[.;\n]/u)
+	for (const clause of clauses) {
+		const lower = clause.toLowerCase()
+		if (stems.some((stem) => lower.includes(stem))) {
+			const subclauses = clause.split(/,/u)
+			for (const sub of subclauses) {
+				if (stems.some((stem) => sub.toLowerCase().includes(stem))) {
+					return sub.trim()
+				}
+			}
+			return clause.trim()
+		}
+	}
+	return undefined
+}
+
+/** Deterministically validates a locally-paraphrased utterance under its assigned `CueMode`. */
+export function verifyParaphraseCandidate(
+	input: ParaphraseVerifyInput,
+): ParaphraseVerifyResult {
+	const text = input.candidateText.trim()
+	const meta = DOMAIN_META[input.domain]
+	const reasons: string[] = []
+
+	if (text.length < 40 || text.length > 440) {
+		reasons.push(`length_out_of_bounds:${text.length}`)
+	}
+	if (/[{}[\]`]|<think>|<\/think>|^\s*[-*•]\s/mu.test(text)) {
+		reasons.push('disallowed_markup_or_bullets')
+	}
+	if (findHostedMarkersInText(text).length > 0) {
+		reasons.push('hosted_marker_detected')
+	}
+
+	const extractedNumbers = extractGroundedNumbers(text, input.scanNumbersFn, {
+		includeWords: false,
+	})
+	const expectedNumbers: number[] = []
+	for (const field of meta.numericFields) {
+		const val = Number(input.subject[field])
+		if (!Number.isFinite(val)) {
+			reasons.push(`non_finite_subject_${field}`)
+		} else {
+			expectedNumbers.push(val)
+		}
+	}
+	if (input.isAbstain) {
+		if (input.conflictPair === undefined) {
+			reasons.push('missing_conflict_pair')
+		} else {
+			expectedNumbers.push(input.conflictPair[1])
+		}
+	} else if (input.distractorValue !== undefined) {
+		expectedNumbers.push(input.distractorValue)
+	}
+
+	if (!matchNumericMultiset(extractedNumbers, expectedNumbers)) {
+		reasons.push(
+			`numeric_multiset_mismatch:got=${JSON.stringify(extractedNumbers)}:want=${JSON.stringify(expectedNumbers)}`,
+		)
+	}
+
+	if (meta.enumField !== undefined) {
+		const enumVal = String(input.subject[meta.enumField.field])
+		const enumPattern = new RegExp(`\\b${enumVal}\\b`, 'iu')
+		if (!enumPattern.test(text)) {
+			reasons.push(`missing_enum_${enumVal}`)
+		}
+		for (const other of meta.enumField.values) {
+			if (other !== enumVal && new RegExp(`\\b${other}\\b`, 'iu').test(text)) {
+				reasons.push(`unexpected_enum_${other}`)
+			}
+		}
+	}
+
+	const boolVal = Boolean(input.subject[meta.boolField.field])
+	const boolClause = extractStemClause(text, meta.boolField.stems)
+	if (boolClause === undefined) {
+		reasons.push(`missing_bool_stem_${meta.boolField.field}`)
+	} else {
+		const hasNeg = NEGATION_CUE_REGEX.test(boolClause)
+		if (boolVal && hasNeg) {
+			reasons.push('bool_true_but_negated')
+		} else if (!boolVal && !hasNeg) {
+			reasons.push('bool_false_missing_negation')
+		} else if (
+			boolVal &&
+			!POSITIVE_BOOL_CONFIRM_REGEX.test(boolClause) &&
+			/\b(?:false|no)\b/iu.test(boolClause)
+		) {
+			reasons.push('bool_true_ambiguous')
+		}
+	}
+
+	const hasConflictCue = CONFLICT_CUE_REGEX.test(text)
+	const hasSupersedeCue = SUPERSEDE_CUE_REGEX.test(text)
+	const hasSupersedingVerb = SUPERCEDING_VERB_REGEX.test(text)
+	const hasResolutionCue = RESOLUTION_CUE_REGEX.test(text)
+	const hasDocLabel = DOCUMENT_LABEL_REGEX.test(text)
+
+	if (input.cueMode === 'explicit') {
+		if (input.isAbstain) {
+			if (!hasConflictCue) reasons.push('explicit_abstain_missing_conflict_cue')
+		} else {
+			if (input.distractorValue !== undefined && !hasSupersedeCue) {
+				reasons.push('explicit_normal_missing_supersede_cue')
+			}
+			if (hasConflictCue) reasons.push('explicit_normal_contains_conflict_cue')
+		}
+	} else if (input.cueMode === 'cue-free') {
+		if (input.isAbstain) {
+			if (hasConflictCue) reasons.push('cue_free_abstain_contains_conflict_cue')
+			if (hasSupersedeCue) reasons.push('cue_free_abstain_contains_supersede_cue')
+		} else {
+			if (hasConflictCue) reasons.push('cue_free_normal_contains_conflict_cue')
+			if (input.distractorValue !== undefined && !hasResolutionCue) {
+				reasons.push('cue_free_normal_missing_resolution_cue')
+			}
+		}
+	} else if (input.cueMode === 'adversarial-cue') {
+		if (input.isAbstain) {
+			if (hasConflictCue) reasons.push('adv_abstain_contains_conflict_cue')
+			if (hasSupersedingVerb) reasons.push('adv_abstain_contains_supersede_verb')
+			if (!hasDocLabel) reasons.push('adv_abstain_missing_document_label')
+		} else {
+			if (!hasConflictCue) reasons.push('adv_normal_missing_harmless_conflict_word')
+			if (input.distractorValue !== undefined && !hasResolutionCue) {
+				reasons.push('adv_normal_missing_resolution_cue')
+			}
+		}
+	}
+
+	return {
+		ok: reasons.length === 0,
+		reasons,
+		extractedNumbers,
+	}
+}
+
+/** Normalizes text into lowercase whitespace-delimited tokens for n-gram overlap audits. */
+export function normalizeWords(text: string): readonly string[] {
+	return text
+		.toLowerCase()
+		.replace(/[^a-z0-9.%]+/gu, ' ')
+		.trim()
+		.split(/\s+/u)
+		.filter((w) => w.length > 0)
+}
+
+function collectNgrams(words: readonly string[], n: number): readonly string[] {
+	if (words.length < n) return []
+	const out: string[] = []
+	for (let i = 0; i <= words.length - n; i += 1) {
+		out.push(words.slice(i, i + n).join(' '))
+	}
+	return out
+}
+
+/** Computes exact, 13-word, and 8-word overlap between training texts and evaluation texts. */
+export function computeNgramOverlap(
+	trainTexts: readonly string[],
+	evalTexts: readonly string[],
+): NgramOverlapStats {
+	const trainExact = new Set(trainTexts.map((t) => normalizeWords(t).join(' ')))
+	const train13 = new Set<string>()
+	const train8 = new Set<string>()
+	for (const t of trainTexts) {
+		const words = normalizeWords(t)
+		for (const g of collectNgrams(words, 13)) train13.add(g)
+		for (const g of collectNgrams(words, 8)) train8.add(g)
+	}
+
+	let exactCollisions = 0
+	let thirteenWordCollisions = 0
+	let eightWordCollisions = 0
+	const sampleCollisions: string[] = []
+
+	for (const e of evalTexts) {
+		const words = normalizeWords(e)
+		const norm = words.join(' ')
+		if (trainExact.has(norm)) {
+			exactCollisions += 1
+			if (sampleCollisions.length < 5) sampleCollisions.push(`exact:${norm}`)
+		}
+		for (const g of collectNgrams(words, 13)) {
+			if (train13.has(g)) {
+				thirteenWordCollisions += 1
+				if (sampleCollisions.length < 5) sampleCollisions.push(`13w:${g}`)
+				break
+			}
+		}
+		for (const g of collectNgrams(words, 8)) {
+			if (train8.has(g)) {
+				eightWordCollisions += 1
+				if (sampleCollisions.length < 5) sampleCollisions.push(`8w:${g}`)
+				break
+			}
+		}
+	}
+
+	return {
+		exactCollisions,
+		thirteenWordCollisions,
+		eightWordCollisions,
+		sampleCollisions,
+	}
+}
