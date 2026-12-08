@@ -1,18 +1,19 @@
 # Campaign Index (`.orkestrel/infer/`)
 
-Track A (`60bd63db` through `0.0.7`) is closed and published across `@orkestrel/wgsl`, `@orkestrel/infer`, and `@orkestrel/train`. Open Track B and trigger-gated items live in [ROADMAP.md](../../ROADMAP.md), `@orkestrel/train` `ROADMAP.md`, and `.orkestrel/infer/plan.md` (which also carries all open `@orkestrel/wgsl` deferrals after `.orkestrel/wgsl/` retirement in `e133c6e`). Closed Steps 1–4 designs and probe diaries live in git at tag `v0.0.1` (`60bd63db`).
+Track A (`60bd63db` through `0.0.7`) and Track B (`0.0.8`–`0.0.9` and `@orkestrel/train@0.0.8`) are closed and published across `@orkestrel/wgsl`, `@orkestrel/infer`, and `@orkestrel/train`. Open Track C promotion candidates and trigger-gated items live in [ROADMAP.md](../../ROADMAP.md), `@orkestrel/train` `ROADMAP.md`, and `.orkestrel/infer/plan.md` (which also carries all open `@orkestrel/wgsl` deferrals after `.orkestrel/wgsl/` retirement in `e133c6e`). Closed Steps 1–4 designs and probe diaries live in git at tag `v0.0.1` (`60bd63db`).
 
 ## Identifier Law
 
 - `D<n>`: process debrief findings reserved strictly for `.orkestrel/debrief.md`.
 - `#<n>`: package roadmap items in `ROADMAP.md` (`@orkestrel/infer` or `@orkestrel/train`).
 - `TB-<n>`: Track B design and tracking entries in `.orkestrel/infer/plan.md`.
+- `C<n>`: Track C promotion candidates in `.orkestrel/infer/plan.md`.
 - `W<n>`: `@orkestrel/wgsl` carried deferrals consolidated into `.orkestrel/infer/plan.md`.
 
 ## Root Campaign Files
 
 - [`tenets.md`](tenets.md) — non-negotiable engineering constraints, provenance rule, browser target, and campaign-folder rule.
-- [`plan.md`](plan.md) — Track A closeout baseline and Track B planning record, open debrief carriers, decisions, stops, deferred triggers, permanent `KILL` ledger, practices, and state.
+- [`plan.md`](plan.md) — post-Track-B baseline and Track C backlog record, open debrief carriers, decisions, stops, deferred triggers, permanent `KILL` ledger, practices, and state.
 - [`ledger.md`](ledger.md) — chronological campaign ledger (Steps 1–4 rows archived in git at tag `v0.0.1`).
 
 ## Active Research
@@ -29,4 +30,5 @@ Track A (`60bd63db` through `0.0.7`) is closed and published across `@orkestrel/
 - [`research/qwen.md`](research/qwen.md) — `Qwen3.5` model family files, headers, and architecture notes.
 - [`research/template.md`](research/template.md) — `Qwen3.5` Jinja chat-template subset analysis.
 - [`research/compressed.md`](research/compressed.md) — compressed GGUF quantizer parity notes.
+- [`research/probes/`](research/probes/) — archived Probe A (`Decision Seam 1`) and Probe B (`Arm A <10M` binder scalability) scripts and sealed JSON readings.
 - [`research/narrate.md`](research/narrate.md) — `@orkestrel/interpret` narration probe analysis.
