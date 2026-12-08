@@ -296,9 +296,6 @@ export function srcServer(override?: UserConfig): UserConfig {
 			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
 			environment: 'node',
 			browser: { enabled: false },
-			fileParallelism: false,
-			testTimeout: 30_000,
-			sequence: { groupOrder: 2 },
 		},
 	}
 	return mergeOverride(project, override)

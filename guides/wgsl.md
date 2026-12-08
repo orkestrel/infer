@@ -372,9 +372,10 @@ in `WGSL_STORAGE_ELEMENTS`, with each array stride recorded in `WGSL_STORAGE_STR
 Every refusal is a `WGSLError` whose `code` is one of `WGSL_ERROR_CODES`. The factories, the
 helpers, and the slab raise these codes:
 
-- `ARGUMENT` for a malformed argument: an empty program or fragment name, an invalid module-scope
-  WGSL identifier (struct name, `entry.name`, `uniform.name`, storage slot name, or override name;
-  struct member names stay in struct scope), a field type outside `WGSL_SCALARS`, a slot access
+- `ARGUMENT` for a malformed argument: an empty program name, an invalid module-scope
+  WGSL identifier (struct name, fragment name, `entry.name`, `uniform.name`, storage slot name, or
+  override name; struct member names stay in struct scope), a field type outside `WGSL_SCALARS`, a
+  slot access
   outside `WGSL_ACCESSES`, a storage element outside `WGSL_STORAGE_ELEMENTS`, an atomic element
   (`'atomic<u32>'` or `'atomic<i32>'`) on a `'read'` slot, a malformed pipeline override (scalar
   outside `WGSL_OVERRIDE_SCALARS`, out-of-range default, `-0` on integer overrides, or invalid or
@@ -1059,8 +1060,9 @@ link beside one another: a name clash, a uniformity error, and a barrier fault.
 - **Name for the reader and the linker.** Write functions as lowerCamel `{verb}{Noun}`, and avoid
   every entry in `WGSL_RESERVED_WORDS` and any name a consumer's entry body uses as a local.
   `WGSL_RESERVED_WORDS` (checked through `isWGSLIdentifier`) guards module-scope WGSL names only
-  (`struct` name, `entry.name`, `uniform.name`, storage slot names, override names, and factory
-  stems) and never struct field names, because struct members live in their struct's own scope.
+  (`struct` name, fragment name, `entry.name`, `uniform.name`, storage slot names, override names,
+  and factory stems) and never struct field names, because struct members live in their struct's
+  own scope.
   Write structs in PascalCase and module constants in `UPPER_SNAKE`. Declare at most one
   `var<workgroup>` per fragment, name it `{stem}Shared`, where the stem is the fragment's verb stem
   or another distinct stem when the verb's own name is taken: `sumPartials` owns `sumShared` and
