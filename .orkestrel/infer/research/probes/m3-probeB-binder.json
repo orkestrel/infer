@@ -1,0 +1,694 @@
+{
+	"sealDigest": "b59350d430e52cd22ba593019e5c9fe42c06c1a8062b8af9a176c2c4341526eb",
+	"recordedAt": "2026-12-08T10:30:36.209Z",
+	"nodeVersion": "v22.23.5",
+	"mode": "sealed",
+	"provenance": {
+		"source": "local-compositional-generator",
+		"hostedModelRows": 0,
+		"teacherDistillationRows": 0,
+		"generatorSeed": 202612091,
+		"corpusDigest": "b147ce3a5881adb5d0b14e5cf72abe50f19b22b7193270880c5afd814177814c",
+		"sealedDigest": "710a65431b60290bb1b681b5f67496458fabc31c89bcdc837d031c295f4bf5dc",
+		"trainTotal": 5400,
+		"valTotal": 600,
+		"sealedTestTotal": 144,
+		"unseenPermitTotal": 36,
+		"overlap": {
+			"exactOverlap": 0,
+			"ngram13Overlap": 0,
+			"ngram8Overlap": 0
+		}
+	},
+	"rulingSummary": {
+		"b1Go": {
+			"goCleared": false,
+			"naturalCleared": false,
+			"cov80Cleared": false,
+			"singleThresholdCleared": false,
+			"permitTransferCleared": false,
+			"latencyCleared": true,
+			"trainSpeedCleared": true,
+			"trainMsExampleP50": 16.23,
+			"trainWallUnder45Min": true,
+			"shuffledCleared": true
+		},
+		"b2CausalGo": {
+			"goCleared": false,
+			"naturalCleared": false,
+			"cov80Cleared": false,
+			"singleThresholdCleared": false,
+			"permitTransferCleared": false,
+			"latencyCleared": false,
+			"trainSpeedCleared": false,
+			"trainMsExampleP50": 152.61,
+			"trainWallUnder45Min": true,
+			"shuffledCleared": true
+		},
+		"b2ReadoutGo": {
+			"goCleared": false,
+			"naturalCleared": false,
+			"cov80Cleared": false,
+			"singleThresholdCleared": false,
+			"permitTransferCleared": false,
+			"latencyCleared": true,
+			"trainSpeedCleared": false,
+			"trainMsExampleP50": 152.61,
+			"trainWallUnder45Min": true,
+			"shuffledCleared": true
+		},
+		"recommendedRuling": "KILL <10M scratch binder for M3 (keep train #15 deferred; ship Tier-0 + Arm B + Tier-2)"
+	},
+	"candidateB1": {
+		"config": {
+			"d": 64,
+			"layers": 2,
+			"heads": 4,
+			"dFf": 128,
+			"epochs": 10,
+			"batchSize": 16
+		},
+		"gradientCheck": {
+			"passed": true,
+			"maxRelErr": 0.000157,
+			"checkedParams": 10
+		},
+		"clean": {
+			"paramCount": 374851,
+			"under10MParams": true,
+			"trainRows": 5400,
+			"valRows": 600,
+			"epochs": 10,
+			"batchSize": 16,
+			"steps": 3380,
+			"learnedLexW": [
+				3.0907,
+				3.0412
+			],
+			"trainWallMs": 877431.5,
+			"trainMsPerStepP50": 259.58,
+			"trainMsPerStepMean": 259.59,
+			"trainMsPerExampleP50": 16.23,
+			"trainMsPerExampleMean": 16.25,
+			"sealedTest": {
+				"model": "B1-SafePade-Clean:sealed144",
+				"utterances": 144,
+				"abstainThreshold": 0.5,
+				"spanAccuracy": 0.7713,
+				"bipartiteRawSlotAcc": 0.7778,
+				"unseenParaphraseBindingAccuracy": 0.7778,
+				"abstainControlCatchRate": 0.8333,
+				"endToEndVerdictMatch": 0.9815,
+				"perDomain": {
+					"berth": {
+						"raw": 0.6667,
+						"bind": 0.6667,
+						"abstain": 0.5
+					},
+					"loan": {
+						"raw": 1,
+						"bind": 1,
+						"abstain": 1
+					},
+					"lease": {
+						"raw": 0.6667,
+						"bind": 0.6667,
+						"abstain": 1
+					}
+				},
+				"naturalOperatingPoint": {
+					"coverage": 0.7917,
+					"coveredBindingAcc": 0.7368,
+					"unabstainedErrorRate": 0.2632
+				},
+				"atLeast80CoverageOperatingPoint": {
+					"coverage": 0.8056,
+					"coveredBindingAcc": 0.7241,
+					"unabstainedErrorRate": 0.2759,
+					"abstainCatchAtThreshold": 0.7778,
+					"threshold": 0
+				},
+				"atLeast75CoverageOperatingPoint": {
+					"coverage": 0.75,
+					"coveredBindingAcc": 0.7778,
+					"unabstainedErrorRate": 0.2222,
+					"abstainCatchAtThreshold": 0.8333,
+					"threshold": 0.5
+				},
+				"latencyCpuP50Ms": 3.897,
+				"latencyCpuP95Ms": 5.658
+			},
+			"unseenPermit": {
+				"model": "B1-SafePade-Clean:permit36",
+				"utterances": 36,
+				"abstainThreshold": 0.5,
+				"spanAccuracy": 0.6786,
+				"bipartiteRawSlotAcc": 0.0417,
+				"unseenParaphraseBindingAccuracy": 0.0417,
+				"abstainControlCatchRate": 0,
+				"endToEndVerdictMatch": 0.5,
+				"perDomain": {
+					"permit": {
+						"raw": 0.0417,
+						"bind": 0.0417,
+						"abstain": 0
+					}
+				},
+				"naturalOperatingPoint": {
+					"coverage": 1,
+					"coveredBindingAcc": 0.0278,
+					"unabstainedErrorRate": 0.9722
+				},
+				"atLeast80CoverageOperatingPoint": {
+					"coverage": 0.8056,
+					"coveredBindingAcc": 0.0345,
+					"unabstainedErrorRate": 0.9655,
+					"abstainCatchAtThreshold": 0.5833,
+					"threshold": 0.5017
+				},
+				"atLeast75CoverageOperatingPoint": {
+					"coverage": 0.75,
+					"coveredBindingAcc": 0.037,
+					"unabstainedErrorRate": 0.963,
+					"abstainCatchAtThreshold": 0.75,
+					"threshold": 0.5019
+				},
+				"latencyCpuP50Ms": 5.375,
+				"latencyCpuP95Ms": 5.683
+			}
+		},
+		"shuffledControl": {
+			"paramCount": 374851,
+			"under10MParams": true,
+			"trainRows": 5400,
+			"valRows": 600,
+			"epochs": 4,
+			"batchSize": 16,
+			"steps": 1352,
+			"learnedLexW": [
+				-0.0826,
+				-0.0085
+			],
+			"trainWallMs": 351329.8,
+			"trainMsPerStepP50": 259.85,
+			"trainMsPerStepMean": 259.86,
+			"trainMsPerExampleP50": 16.25,
+			"trainMsPerExampleMean": 16.27,
+			"sealedTest": {
+				"model": "B1-SafePade-Shuffled:sealed144",
+				"utterances": 144,
+				"abstainThreshold": 0.34,
+				"spanAccuracy": 0.1879,
+				"bipartiteRawSlotAcc": 0,
+				"unseenParaphraseBindingAccuracy": 0,
+				"abstainControlCatchRate": 0.5,
+				"endToEndVerdictMatch": 0.1944,
+				"perDomain": {
+					"berth": {
+						"raw": 0,
+						"bind": 0,
+						"abstain": 0
+					},
+					"loan": {
+						"raw": 0,
+						"bind": 0,
+						"abstain": 0.5
+					},
+					"lease": {
+						"raw": 0,
+						"bind": 0,
+						"abstain": 1
+					}
+				},
+				"naturalOperatingPoint": {
+					"coverage": 0.3889,
+					"coveredBindingAcc": 0,
+					"unabstainedErrorRate": 1
+				},
+				"atLeast80CoverageOperatingPoint": {
+					"coverage": 0.8056,
+					"coveredBindingAcc": 0,
+					"unabstainedErrorRate": 1,
+					"abstainCatchAtThreshold": 0.3333,
+					"threshold": 0.3087
+				},
+				"atLeast75CoverageOperatingPoint": {
+					"coverage": 0.7569,
+					"coveredBindingAcc": 0,
+					"unabstainedErrorRate": 1,
+					"abstainCatchAtThreshold": 0.5,
+					"threshold": 0.3124
+				},
+				"latencyCpuP50Ms": 3.902,
+				"latencyCpuP95Ms": 5.658
+			},
+			"unseenPermit": {
+				"model": "B1-SafePade-Shuffled:permit36",
+				"utterances": 36,
+				"abstainThreshold": 0.34,
+				"spanAccuracy": 0.006,
+				"bipartiteRawSlotAcc": 0,
+				"unseenParaphraseBindingAccuracy": 0,
+				"abstainControlCatchRate": 1,
+				"endToEndVerdictMatch": 0.0833,
+				"perDomain": {
+					"permit": {
+						"raw": 0,
+						"bind": 0,
+						"abstain": 1
+					}
+				},
+				"naturalOperatingPoint": {
+					"coverage": 0.25,
+					"coveredBindingAcc": 0,
+					"unabstainedErrorRate": 1
+				},
+				"atLeast80CoverageOperatingPoint": {
+					"coverage": 0.8056,
+					"coveredBindingAcc": 0,
+					"unabstainedErrorRate": 1,
+					"abstainCatchAtThreshold": 0.1667,
+					"threshold": 0.3171
+				},
+				"atLeast75CoverageOperatingPoint": {
+					"coverage": 0.75,
+					"coveredBindingAcc": 0,
+					"unabstainedErrorRate": 1,
+					"abstainCatchAtThreshold": 0.3333,
+					"threshold": 0.3182
+				},
+				"latencyCpuP50Ms": 5.361,
+				"latencyCpuP95Ms": 5.72
+			}
+		}
+	},
+	"candidateB2": {
+		"config": {
+			"dimension": 64,
+			"layers": 2,
+			"queries": 4,
+			"groups": 2,
+			"width": 128,
+			"vocabSize": 768,
+			"steps": 240,
+			"batch": 8,
+			"limit": 256
+		},
+		"clean": {
+			"backboneParamCount": 123200,
+			"readoutHeadParamCount": 29379,
+			"totalParamCount": 152579,
+			"under10MParams": true,
+			"vocabSize": 768,
+			"sectionTargetsCount": 11,
+			"batchSize": 8,
+			"steps": 240,
+			"learnedLexW": [
+				3.8394,
+				3.7921
+			],
+			"trainWallMs": 299868.3,
+			"trainMsPerStepP50": 1220.91,
+			"trainMsPerStepMean": 1249.45,
+			"trainMsPerExampleP50": 152.61,
+			"trainMsPerExampleMean": 156.18,
+			"finalSectionLoss": 0.1603,
+			"causalGenerate": {
+				"sealedTest": {
+					"model": "B2-TinyLlamaSection-Clean:causal:sealed144",
+					"utterances": 144,
+					"abstainThreshold": 0.5,
+					"spanAccuracy": 0.3227,
+					"bipartiteRawSlotAcc": 0,
+					"unseenParaphraseBindingAccuracy": 0,
+					"abstainControlCatchRate": 1,
+					"endToEndVerdictMatch": 0.0648,
+					"perDomain": {
+						"berth": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						},
+						"loan": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						},
+						"lease": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 0.4792,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"latencyCpuP50Ms": 32.28,
+					"latencyCpuP95Ms": 39.683
+				},
+				"unseenPermit": {
+					"model": "B2-TinyLlamaSection-Clean:causal:permit36",
+					"utterances": 36,
+					"abstainThreshold": 0.5,
+					"spanAccuracy": 0.369,
+					"bipartiteRawSlotAcc": 0,
+					"unseenParaphraseBindingAccuracy": 0,
+					"abstainControlCatchRate": 1,
+					"endToEndVerdictMatch": 0,
+					"perDomain": {
+						"permit": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 1,
+						"unabstainedErrorRate": 0
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"latencyCpuP50Ms": 43.85,
+					"latencyCpuP95Ms": 47.243
+				}
+			},
+			"prefixReadout": {
+				"sealedTest": {
+					"model": "B2-TinyLlamaSection-Clean:readout:sealed144",
+					"utterances": 144,
+					"abstainThreshold": 0.5,
+					"spanAccuracy": 0.6277,
+					"bipartiteRawSlotAcc": 0.6667,
+					"unseenParaphraseBindingAccuracy": 0.6667,
+					"abstainControlCatchRate": 0,
+					"endToEndVerdictMatch": 0.8796,
+					"perDomain": {
+						"berth": {
+							"raw": 0.8056,
+							"bind": 0.8056,
+							"abstain": 0
+						},
+						"loan": {
+							"raw": 0.75,
+							"bind": 0.75,
+							"abstain": 0
+						},
+						"lease": {
+							"raw": 0.4444,
+							"bind": 0.4444,
+							"abstain": 0
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 1,
+						"coveredBindingAcc": 0.5,
+						"unabstainedErrorRate": 0.5
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0.8056,
+						"coveredBindingAcc": 0.569,
+						"unabstainedErrorRate": 0.431,
+						"abstainCatchAtThreshold": 0.2778,
+						"threshold": 0.6008
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0.75,
+						"coveredBindingAcc": 0.6019,
+						"unabstainedErrorRate": 0.3981,
+						"abstainCatchAtThreshold": 0.3611,
+						"threshold": 0.6742
+					},
+					"latencyCpuP50Ms": 13.718,
+					"latencyCpuP95Ms": 19.324,
+					"prefixP50Ms": 13.444,
+					"headP50Ms": 0.271
+				},
+				"unseenPermit": {
+					"model": "B2-TinyLlamaSection-Clean:readout:permit36",
+					"utterances": 36,
+					"abstainThreshold": 0.5,
+					"spanAccuracy": 0.5179,
+					"bipartiteRawSlotAcc": 0.25,
+					"unseenParaphraseBindingAccuracy": 0.25,
+					"abstainControlCatchRate": 0,
+					"endToEndVerdictMatch": 0.7917,
+					"perDomain": {
+						"permit": {
+							"raw": 0.25,
+							"bind": 0.25,
+							"abstain": 0
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 1,
+						"coveredBindingAcc": 0.1667,
+						"unabstainedErrorRate": 0.8333
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0.8056,
+						"coveredBindingAcc": 0.2069,
+						"unabstainedErrorRate": 0.7931,
+						"abstainCatchAtThreshold": 0.25,
+						"threshold": 0.5084
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0.75,
+						"coveredBindingAcc": 0.2222,
+						"unabstainedErrorRate": 0.7778,
+						"abstainCatchAtThreshold": 0.25,
+						"threshold": 0.5252
+					},
+					"latencyCpuP50Ms": 25.504,
+					"latencyCpuP95Ms": 26.595
+				}
+			}
+		},
+		"shuffledControl": {
+			"backboneParamCount": 123200,
+			"readoutHeadParamCount": 29379,
+			"totalParamCount": 152579,
+			"under10MParams": true,
+			"vocabSize": 768,
+			"sectionTargetsCount": 11,
+			"batchSize": 8,
+			"steps": 48,
+			"learnedLexW": [
+				-0.049,
+				-0.0194
+			],
+			"trainWallMs": 66680.6,
+			"trainMsPerStepP50": 1233.93,
+			"trainMsPerStepMean": 1389.18,
+			"trainMsPerExampleP50": 154.24,
+			"trainMsPerExampleMean": 173.65,
+			"finalSectionLoss": 1.291,
+			"causalGenerate": {
+				"sealedTest": {
+					"model": "B2-TinyLlamaSection-Shuffled:causal:sealed144",
+					"utterances": 144,
+					"abstainThreshold": 0.5,
+					"spanAccuracy": 0.2553,
+					"bipartiteRawSlotAcc": 0,
+					"unseenParaphraseBindingAccuracy": 0,
+					"abstainControlCatchRate": 0,
+					"endToEndVerdictMatch": 0,
+					"perDomain": {
+						"berth": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 0
+						},
+						"loan": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 0
+						},
+						"lease": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 0
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 1,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"latencyCpuP50Ms": 37.032,
+					"latencyCpuP95Ms": 45.179
+				},
+				"unseenPermit": {
+					"model": "B2-TinyLlamaSection-Shuffled:causal:permit36",
+					"utterances": 36,
+					"abstainThreshold": 0.5,
+					"spanAccuracy": 0.2857,
+					"bipartiteRawSlotAcc": 0,
+					"unseenParaphraseBindingAccuracy": 0,
+					"abstainControlCatchRate": 0,
+					"endToEndVerdictMatch": 0,
+					"perDomain": {
+						"permit": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 0
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 1,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0,
+						"threshold": 0
+					},
+					"latencyCpuP50Ms": 48.727,
+					"latencyCpuP95Ms": 54.853
+				}
+			},
+			"prefixReadout": {
+				"sealedTest": {
+					"model": "B2-TinyLlamaSection-Shuffled:readout:sealed144",
+					"utterances": 144,
+					"abstainThreshold": 0.22,
+					"spanAccuracy": 0.1755,
+					"bipartiteRawSlotAcc": 0,
+					"unseenParaphraseBindingAccuracy": 0,
+					"abstainControlCatchRate": 1,
+					"endToEndVerdictMatch": 0,
+					"perDomain": {
+						"berth": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						},
+						"loan": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						},
+						"lease": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 1,
+						"unabstainedErrorRate": 0
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0.8264,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0.1667,
+						"threshold": 0.3315
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0.8264,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0.1667,
+						"threshold": 0.3315
+					},
+					"latencyCpuP50Ms": 13.915,
+					"latencyCpuP95Ms": 19.868,
+					"prefixP50Ms": 13.643,
+					"headP50Ms": 0.269
+				},
+				"unseenPermit": {
+					"model": "B2-TinyLlamaSection-Shuffled:readout:permit36",
+					"utterances": 36,
+					"abstainThreshold": 0.22,
+					"spanAccuracy": 0,
+					"bipartiteRawSlotAcc": 0,
+					"unseenParaphraseBindingAccuracy": 0,
+					"abstainControlCatchRate": 1,
+					"endToEndVerdictMatch": 0,
+					"perDomain": {
+						"permit": {
+							"raw": 0,
+							"bind": 0,
+							"abstain": 1
+						}
+					},
+					"naturalOperatingPoint": {
+						"coverage": 0,
+						"coveredBindingAcc": 1,
+						"unabstainedErrorRate": 0
+					},
+					"atLeast80CoverageOperatingPoint": {
+						"coverage": 0.8056,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0.25,
+						"threshold": 0.332
+					},
+					"atLeast75CoverageOperatingPoint": {
+						"coverage": 0.75,
+						"coveredBindingAcc": 0,
+						"unabstainedErrorRate": 1,
+						"abstainCatchAtThreshold": 0.3333,
+						"threshold": 0.3321
+					},
+					"latencyCpuP50Ms": 25.719,
+					"latencyCpuP95Ms": 28.839
+				}
+			}
+		}
+	}
+}

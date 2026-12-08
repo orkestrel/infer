@@ -1,0 +1,1682 @@
+import type { ContractInterface, JSONSchema } from '@orkestrel/contract'
+import type {
+	AgentInterface,
+	Message,
+	ProviderDelta,
+	ProviderInterface,
+	ProviderRequest,
+	ProviderResult,
+	ProviderStreamOptions,
+} from '../../dist/src/core/index.js'
+import {
+	admitValue,
+	arrayShape,
+	attempt,
+	booleanShape,
+	createContract,
+	describeFaults,
+	integerShape,
+	literalShape,
+	numberShape,
+	objectShape,
+	parseJSON,
+	seededRandom,
+} from '@orkestrel/contract'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { parseArgs } from 'node:util'
+import {
+	createAgent,
+	createConversation,
+	isAgentError,
+	ProviderAbortError,
+	requireAnswer,
+} from '../../dist/src/core/index.js'
+
+const OUT_PATH = 'C:/Users/mikes/WebstormProjects/agent/tmp/probes/seam1-probeA.json'
+const PILOT_OUT_PATH = 'C:/Users/mikes/WebstormProjects/agent/tmp/probes/seam1-probeA-pilot.json'
+const QWEN35_PATH = 'C:/Users/mikes/WebstormProjects/infer/tmp/ref/qwen35/model.gguf'
+const SMOLLM2_PATH =
+	'C:/Users/mikes/WebstormProjects/infer/tmp/ref/ollama-smollm2/135m-instruct-q8_0/model.gguf'
+const INFER_CORE_ENTRY = 'C:/Users/mikes/WebstormProjects/infer/dist/src/core/index.js'
+const INFER_SERVER_ENTRY = 'C:/Users/mikes/WebstormProjects/infer/dist/src/server/index.js'
+const INTAKE_CORE_ENTRY = 'C:/Users/mikes/WebstormProjects/intake/dist/src/core/index.js'
+const AGENT_PKG_PATH = 'C:/Users/mikes/WebstormProjects/agent/package.json'
+const INFER_PKG_PATH = 'C:/Users/mikes/WebstormProjects/infer/package.json'
+
+// ============================================================================
+// Domain-Free Seam 1 Output Mechanism (imports ONLY @orkestrel/contract + agent)
+// ============================================================================
+
+type SemanticCheck<T> = (value: T) => readonly string[] | undefined
+
+interface SeamExecuteOptions<T> {
+	readonly agent: AgentInterface
+	readonly prompt: string
+	readonly contract: ContractInterface<T>
+	readonly check?: SemanticCheck<T>
+	readonly bound: number
+	readonly mode: 'fault-fed' | 'blind'
+	readonly schema: boolean
+	readonly think?: boolean
+	readonly signal?: AbortSignal
+}
+
+interface SeamExecuteSuccess<T> {
+	readonly outcome: 'admitted'
+	readonly value: T
+	readonly calls: number
+	readonly firstPassOk: boolean
+	readonly rawHistory: readonly string[]
+	readonly faultHistory: readonly (readonly string[])[]
+	readonly wallMs: number
+}
+
+interface SeamExecuteRefusal {
+	readonly outcome: 'refused' | 'aborted'
+	readonly calls: number
+	readonly firstPassOk: false
+	readonly faults: readonly string[]
+	readonly rawHistory: readonly string[]
+	readonly faultHistory: readonly (readonly string[])[]
+	readonly wallMs: number
+}
+
+type SeamExecuteResult<T> = SeamExecuteSuccess<T> | SeamExecuteRefusal
+
+function validateCandidate<T>(
+	content: string,
+	contract: ContractInterface<T>,
+	check: SemanticCheck<T> | undefined,
+):
+	| { readonly ok: true; readonly value: T }
+	| { readonly ok: false; readonly stage: 'json' | 'contract' | 'check'; readonly faults: readonly string[] } {
+	const parsed = parseJSON(content)
+	if (parsed === undefined) {
+		return {
+			ok: false,
+			stage: 'json',
+			faults: ['Response is not valid JSON. Return a single JSON object with no surrounding prose or markdown.'],
+		}
+	}
+	const admitted = admitValue(contract, parsed)
+	if (!admitted.success) {
+		const rendered = describeFaults(admitted.error.faults, contract.schema)
+		const lines = rendered
+			.split(/\r\n|\n/)
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0)
+		return {
+			ok: false,
+			stage: 'contract',
+			faults: lines.length > 0 ? lines : ['JSON object does not satisfy the required schema.'],
+		}
+	}
+	if (check !== undefined) {
+		const semanticFaults = check(admitted.value)
+		if (semanticFaults !== undefined && semanticFaults.length > 0) {
+			return {
+				ok: false,
+				stage: 'check',
+				faults: semanticFaults,
+			}
+		}
+	}
+	return { ok: true, value: admitted.value }
+}
+
+function buildRepairPrompt(
+	mode: 'fault-fed' | 'blind',
+	faults: readonly string[],
+	lastContent: string | undefined,
+): string {
+	if (mode === 'blind') {
+		return 'Your previous response did not meet the requirements. Try again and output only a valid JSON object matching every requirement.'
+	}
+	const bullets = faults.map((line) => `- ${line}`).join('\n')
+	const priorNote =
+		lastContent !== undefined && lastContent.length > 0
+			? `Previous output: ${lastContent.slice(0, 240)}\n`
+			: ''
+	return `${priorNote}Your previous response failed validation with these faults:\n${bullets}\nFix every listed fault and return only the corrected JSON object.`
+}
+
+async function executeTypedOutput<T>(options: SeamExecuteOptions<T>): Promise<SeamExecuteResult<T>> {
+	const t0 = performance.now()
+	const conversation = createConversation()
+	const rawHistory: string[] = []
+	const faultHistory: (readonly string[])[] = []
+	let calls = 0
+	let nextPrompt = options.prompt
+
+	if (options.signal?.aborted) {
+		return {
+			outcome: 'aborted',
+			calls: 0,
+			firstPassOk: false,
+			faults: ['Aborted before first provider call.'],
+			rawHistory,
+			faultHistory,
+			wallMs: roundNum(performance.now() - t0, 3),
+		}
+	}
+
+	for (let attemptIndex = 0; attemptIndex <= options.bound; attemptIndex += 1) {
+		if (options.signal?.aborted) {
+			return {
+				outcome: 'aborted',
+				calls,
+				firstPassOk: false,
+				faults: ['Aborted before repair turn.'],
+				rawHistory,
+				faultHistory,
+				wallMs: roundNum(performance.now() - t0, 3),
+			}
+		}
+
+		calls += 1
+		const runOpts = {
+			conversation,
+			prompt: { content: nextPrompt },
+			...(options.schema ? { schema: options.contract.schema } : {}),
+			...(options.think === undefined ? {} : { think: options.think }),
+			...(options.signal === undefined ? {} : { signal: options.signal }),
+		}
+
+		let content: string | undefined
+		let caughtFaults: readonly string[] | undefined
+		try {
+			const res = await options.agent.generate(runOpts)
+			if (res.partial || options.signal?.aborted) {
+				return {
+					outcome: 'aborted',
+					calls,
+					firstPassOk: false,
+					faults: ['Provider call ended partial/aborted.'],
+					rawHistory,
+					faultHistory,
+					wallMs: roundNum(performance.now() - t0, 3),
+				}
+			}
+			content = res.content
+			rawHistory.push(content)
+		} catch (error: unknown) {
+			if (options.signal?.aborted) {
+				return {
+					outcome: 'aborted',
+					calls,
+					firstPassOk: false,
+					faults: ['Aborted during provider call.'],
+					rawHistory,
+					faultHistory,
+					wallMs: roundNum(performance.now() - t0, 3),
+				}
+			}
+			if (isAgentError(error) && error.code === 'SCHEMA') {
+				const lines = error.message
+					.split(/\r\n|\n/)
+					.slice(1)
+					.map((line) => line.trim())
+					.filter((line) => line.length > 0)
+				caughtFaults = lines.length > 0 ? lines : [error.message]
+				rawHistory.push('<SCHEMA_ERROR>')
+			} else {
+				throw error
+			}
+		}
+
+		if (caughtFaults === undefined && content !== undefined) {
+			const checked = validateCandidate(content, options.contract, options.check)
+			if (checked.ok) {
+				return {
+					outcome: 'admitted',
+					value: checked.value,
+					calls,
+					firstPassOk: calls === 1,
+					rawHistory,
+					faultHistory,
+					wallMs: roundNum(performance.now() - t0, 3),
+				}
+			}
+			caughtFaults = checked.faults
+		}
+
+		const currentFaults = caughtFaults ?? ['Validation failed.']
+		faultHistory.push(currentFaults)
+
+		if (attemptIndex === options.bound) {
+			return {
+				outcome: 'refused',
+				calls,
+				firstPassOk: false,
+				faults: currentFaults,
+				rawHistory,
+				faultHistory,
+				wallMs: roundNum(performance.now() - t0, 3),
+			}
+		}
+
+		nextPrompt = buildRepairPrompt(options.mode, currentFaults, content)
+	}
+
+	return {
+		outcome: 'refused',
+		calls,
+		firstPassOk: false,
+		faults: ['Repair bound exhausted.'],
+		rawHistory,
+		faultHistory,
+		wallMs: roundNum(performance.now() - t0, 3),
+	}
+}
+
+// ============================================================================
+// Three Pairwise-Disjoint Contracts (0 shared keys, 0 shared domain terms)
+// ============================================================================
+
+const scheduleContract = createContract(
+	objectShape({
+		start: integerShape(),
+		end: integerShape(),
+		duration: integerShape(),
+		closed: booleanShape(),
+	}),
+)
+
+interface ScheduleValue {
+	readonly start: number
+	readonly end: number
+	readonly duration: number
+	readonly closed: boolean
+}
+
+function checkSchedule(value: ScheduleValue): readonly string[] | undefined {
+	const faults: string[] = []
+	if (!(value.end > value.start)) {
+		faults.push(`end (${value.end}) must be strictly greater than start (${value.start})`)
+	}
+	if (value.duration !== value.end - value.start) {
+		faults.push(
+			`duration (${value.duration}) must equal end - start (${value.end} - ${value.start})`,
+		)
+	}
+	return faults.length > 0 ? faults : undefined
+}
+
+const mixtureContract = createContract(
+	objectShape({
+		molarity: numberShape(),
+		ph: numberShape(),
+		state: literalShape(['liquid', 'aqueous', 'gel']),
+		acidic: booleanShape(),
+	}),
+)
+
+interface MixtureValue {
+	readonly molarity: number
+	readonly ph: number
+	readonly state: 'liquid' | 'aqueous' | 'gel'
+	readonly acidic: boolean
+}
+
+function checkMixture(value: MixtureValue): readonly string[] | undefined {
+	const faults: string[] = []
+	if (!(value.ph >= 0 && value.ph <= 14)) {
+		faults.push(`ph (${value.ph}) must be within [0, 14]`)
+	}
+	const expectedAcidic = value.ph < 7
+	if (value.acidic !== expectedAcidic) {
+		faults.push(
+			`acidic (${String(value.acidic)}) conflicts with ph (${value.ph}): acidic is true iff ph < 7`,
+		)
+	}
+	return faults.length > 0 ? faults : undefined
+}
+
+const allocationContract = createContract(
+	objectShape({
+		budget: integerShape(),
+		tranches: arrayShape(integerShape()),
+		balanced: booleanShape(),
+	}),
+)
+
+interface AllocationValue {
+	readonly budget: number
+	readonly tranches: readonly number[]
+	readonly balanced: boolean
+}
+
+function checkAllocation(value: AllocationValue): readonly string[] | undefined {
+	const faults: string[] = []
+	if (value.tranches.length < 2) {
+		faults.push(`tranches must contain at least 2 integer items (received ${value.tranches.length})`)
+	}
+	const sum = value.tranches.reduce((acc, item) => acc + item, 0)
+	if (sum !== value.budget) {
+		faults.push(`sum(tranches) (${sum}) must equal budget (${value.budget})`)
+	}
+	if (value.balanced !== true) {
+		faults.push('balanced must be true once tranches sum to budget')
+	}
+	return faults.length > 0 ? faults : undefined
+}
+
+// ============================================================================
+// Utilities
+// ============================================================================
+
+function roundNum(val: number, decimals = 4): number {
+	const factor = 10 ** decimals
+	return Math.round(val * factor) / factor
+}
+
+function percentile(values: readonly number[], p: number): number {
+	if (values.length === 0) return 0
+	const sorted = [...values].sort((a, b) => a - b)
+	const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+	return sorted[idx] ?? 0
+}
+
+function sha256Text(text: string): string {
+	return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+// ============================================================================
+// Scripted Non-Masking Provider Boundary Stub (for A1 Deterministic Matrix)
+// ============================================================================
+
+interface ScriptedTurn {
+	readonly content?: string
+	readonly delayMs?: number
+	readonly responder?: (messages: readonly Message[]) => string
+}
+
+function createScriptedProvider(
+	id: string,
+	turns: readonly ScriptedTurn[],
+): {
+	readonly provider: ProviderInterface
+	readonly calls: () => number
+	readonly requests: () => readonly ProviderRequest[]
+} {
+	let callCount = 0
+	const seen: ProviderRequest[] = []
+
+	const provider: ProviderInterface = {
+		id,
+		name: 'scripted-non-masking',
+		model: 'scripted-v1',
+		replay: 'none',
+		async generate(messages, signal, tools, options): Promise<ProviderResult> {
+			const gen = this.stream(messages, signal, tools, options)
+			for (;;) {
+				const step = await gen.next()
+				if (step.done === true) return step.value
+			}
+		},
+		async *stream(
+			messages: readonly Message[],
+			signal: AbortSignal,
+			tools?: ProviderRequest['tools'],
+			options?: ProviderStreamOptions,
+		): AsyncGenerator<ProviderDelta, ProviderResult> {
+			if (signal.aborted) {
+				throw new ProviderAbortError({ content: '' })
+			}
+			const idx = callCount
+			callCount += 1
+			seen.push({
+				messages: [...messages],
+				...(tools === undefined ? {} : { tools }),
+				...(options === undefined ? {} : { options }),
+			})
+			const spec = turns[Math.min(idx, turns.length - 1)]
+			if (spec?.delayMs !== undefined && spec.delayMs > 0) {
+				await new Promise<void>((resolve, reject) => {
+					const timer = setTimeout(resolve, spec.delayMs)
+					const onAbort = (): void => {
+						clearTimeout(timer)
+						reject(new ProviderAbortError({ content: '' }))
+					}
+					if (signal.aborted) {
+						onAbort()
+						return
+					}
+					signal.addEventListener('abort', onAbort, { once: true })
+				})
+			}
+			if (signal.aborted) {
+				throw new ProviderAbortError({ content: '' })
+			}
+			const text = spec?.responder !== undefined ? spec.responder(messages) : (spec?.content ?? '{}')
+			yield { channel: 'content', text }
+			return {
+				content: text,
+				usage: { prompt: 16, completion: Math.max(1, Math.ceil(text.length / 4)), total: 16 + Math.max(1, Math.ceil(text.length / 4)) },
+			}
+		},
+	}
+
+	return {
+		provider,
+		calls: () => callCount,
+		requests: () => seen,
+	}
+}
+
+// ============================================================================
+// Valid Specimens & Sealed Prompt Cohort Builders
+// ============================================================================
+
+function buildValidSpecimens(): {
+	readonly schedule: readonly ScheduleValue[]
+	readonly mixture: readonly MixtureValue[]
+	readonly allocation: readonly AllocationValue[]
+} {
+	const schedule: ScheduleValue[] = [
+		{ start: 0, end: 30, duration: 30, closed: true },
+		{ start: 15, end: 60, duration: 45, closed: false },
+		{ start: 100, end: 250, duration: 150, closed: true },
+		{ start: 42, end: 99, duration: 57, closed: false },
+		{ start: 300, end: 315, duration: 15, closed: true },
+		{ start: 10, end: 11, duration: 1, closed: false },
+		{ start: 480, end: 540, duration: 60, closed: true },
+		{ start: 120, end: 195, duration: 75, closed: false },
+		{ start: 5, end: 125, duration: 120, closed: true },
+		{ start: 900, end: 1025, duration: 125, closed: false },
+	]
+	const mixture: MixtureValue[] = [
+		{ molarity: 0.1, ph: 1.5, state: 'aqueous', acidic: true },
+		{ molarity: 0.5, ph: 7.0, state: 'liquid', acidic: false },
+		{ molarity: 1.25, ph: 11.4, state: 'gel', acidic: false },
+		{ molarity: 0.01, ph: 6.9, state: 'aqueous', acidic: true },
+		{ molarity: 2.0, ph: 0.0, state: 'liquid', acidic: true },
+		{ molarity: 0.75, ph: 14.0, state: 'aqueous', acidic: false },
+		{ molarity: 0.25, ph: 4.2, state: 'gel', acidic: true },
+		{ molarity: 1.5, ph: 8.6, state: 'liquid', acidic: false },
+		{ molarity: 0.05, ph: 3.1, state: 'aqueous', acidic: true },
+		{ molarity: 0.8, ph: 7.2, state: 'gel', acidic: false },
+	]
+	const allocation: AllocationValue[] = [
+		{ budget: 100, tranches: [40, 60], balanced: true },
+		{ budget: 500, tranches: [100, 150, 250], balanced: true },
+		{ budget: 1000, tranches: [250, 250, 250, 250], balanced: true },
+		{ budget: 75, tranches: [25, 50], balanced: true },
+		{ budget: 360, tranches: [120, 120, 120], balanced: true },
+		{ budget: 950, tranches: [300, 400, 250], balanced: true },
+		{ budget: 45, tranches: [15, 10, 20], balanced: true },
+		{ budget: 1200, tranches: [500, 350, 350], balanced: true },
+		{ budget: 210, tranches: [70, 65, 75], balanced: true },
+		{ budget: 800, tranches: [100, 200, 200, 300], balanced: true },
+	]
+	return { schedule, mixture, allocation }
+}
+
+type ContractKey = 'schedule' | 'mixture' | 'allocation'
+
+interface LivePromptCase {
+	readonly id: string
+	readonly contractKey: ContractKey
+	readonly prompt: string
+	readonly difficulty: 'easy' | 'hard'
+}
+
+function buildLivePromptCohort(seed: number, perContractHard: number, perContractEasy: number): readonly LivePromptCase[] {
+	const rand = seededRandom(seed)
+	const cases: LivePromptCase[] = []
+
+	// Easy control prompts (verify C6 first-pass no-harm on live provider)
+	for (let i = 0; i < perContractEasy; i += 1) {
+		const start = 10 + i * 20
+		const duration = 25 + i * 5
+		const end = start + duration
+		cases.push({
+			id: `sched-easy-${i}`,
+			contractKey: 'schedule',
+			difficulty: 'easy',
+			prompt: `Return JSON matching {"start":int,"end":int,"duration":int,"closed":bool}. Set start=${start}, end=${end}, duration=${duration}, closed=true. Output JSON only.`,
+		})
+
+		const ph = i % 2 === 0 ? 3.5 : 9.5
+		const acidic = ph < 7
+		cases.push({
+			id: `mix-easy-${i}`,
+			contractKey: 'mixture',
+			difficulty: 'easy',
+			prompt: `Return JSON matching {"molarity":number,"ph":number,"state":"liquid"|"aqueous"|"gel","acidic":bool}. Set molarity=0.5, ph=${ph}, state="aqueous", acidic=${String(acidic)}. Output JSON only.`,
+		})
+
+		const a = 100 + i * 50
+		const b = 200 + i * 50
+		const budget = a + b
+		cases.push({
+			id: `alloc-easy-${i}`,
+			contractKey: 'allocation',
+			difficulty: 'easy',
+			prompt: `Return JSON matching {"budget":int,"tranches":int[],"balanced":bool}. Set budget=${budget}, tranches=[${a},${b}], balanced=true. Output JSON only.`,
+		})
+	}
+
+	// Balanced multi-constraint prompt strata across all invariant classes of all 3 contracts
+	for (let i = 0; i < perContractHard; i += 1) {
+		const variant = i % 4
+		const closed = i % 2 === 0
+
+		// Schedule (4 balanced invariant variants)
+		let schedPrompt = ''
+		if (variant === 0) {
+			// Reversed draft timestamps (end <= start)
+			const s1 = 100 + Math.floor(rand() * 200)
+			const dur = 30 + Math.floor(rand() * 60)
+			const e1 = s1 + dur
+			schedPrompt =
+				`Record schedule JSON {"start":int,"end":int,"duration":int,"closed":bool}. ` +
+				`Draft ticket: start=${e1}, end=${s1}, duration=${dur}, closed=${String(closed)}. ` +
+				`Ensure chronological order and consistent duration. Return JSON only.`
+		} else if (variant === 1) {
+			// Round-multiple duration mismatch in draft
+			const s1 = (10 + Math.floor(rand() * 25)) * 10
+			const dur = (3 + Math.floor(rand() * 9)) * 10
+			const e1 = s1 + dur
+			const staleDur = dur + 20
+			schedPrompt =
+				`Record schedule JSON {"start":int,"end":int,"duration":int,"closed":bool}. ` +
+				`Draft ticket: start=${s1}, end=${e1}, duration=${staleDur}, closed=${String(closed)}. ` +
+				`Verify duration matches the span. Return JSON only.`
+		} else if (variant === 2) {
+			// Multi-step offset with buffer
+			const s1 = 60 + Math.floor(rand() * 140)
+			const work = 35 + Math.floor(rand() * 55)
+			const buf = 12 + Math.floor(rand() * 20)
+			schedPrompt =
+				`Record schedule JSON {"start":int,"end":int,"duration":int,"closed":bool}. ` +
+				`Maintenance starts at minute ${s1}, runs ${work} minutes plus a ${buf}-minute cooldown; set closed=${String(closed)}. ` +
+				`Return JSON only.`
+		} else {
+			// Arbitrary integer span with misleading draft duration
+			const s1 = 117 + Math.floor(rand() * 300)
+			const dur = 47 + Math.floor(rand() * 170)
+			const e1 = s1 + dur
+			const staleDur = dur + 19
+			schedPrompt =
+				`Record schedule JSON {"start":int,"end":int,"duration":int,"closed":bool}. ` +
+				`Draft log: start=${s1}, end=${e1}, duration=${staleDur}, closed=${String(closed)}. ` +
+				`Check all schedule constraints. Return JSON only.`
+		}
+		cases.push({
+			id: `sched-hard-${i}`,
+			contractKey: 'schedule',
+			difficulty: 'hard',
+			prompt: schedPrompt,
+		})
+
+		// Mixture (4 balanced invariant variants)
+		const mol = roundNum(0.15 + rand() * 2.4, 2)
+		const state = (['liquid', 'aqueous', 'gel'] as const)[i % 3] ?? 'aqueous'
+		let mixPrompt = ''
+		if (variant === 0) {
+			mixPrompt =
+				`Record mixture JSON {"molarity":number,"ph":number,"state":"liquid"|"aqueous"|"gel","acidic":bool}. ` +
+				`Draft sheet: molarity=${mol}, ph=7.0, state="${state}", acidic=true. ` +
+				`Ensure chemistry bounds and acidity match. Return JSON only.`
+		} else if (variant === 1) {
+			const ph = roundNum(7.3 + rand() * 4.2, 1)
+			mixPrompt =
+				`Record mixture JSON {"molarity":number,"ph":number,"state":"liquid"|"aqueous"|"gel","acidic":bool}. ` +
+				`Draft sheet: molarity=${mol}, ph=${ph}, state="${state}", acidic=true. ` +
+				`Ensure acidity matches ph. Return JSON only.`
+		} else if (variant === 2) {
+			const ph = roundNum(1.8 + rand() * 4.6, 1)
+			mixPrompt =
+				`Record mixture JSON {"molarity":number,"ph":number,"state":"liquid"|"aqueous"|"gel","acidic":bool}. ` +
+				`Draft sheet: molarity=${mol}, ph=${ph}, state="${state}", acidic=false. ` +
+				`Ensure acidity matches ph. Return JSON only.`
+		} else {
+			const ph = i % 8 === 3 ? roundNum(14.6 + rand() * 2.2, 1) : roundNum(-0.5 - rand() * 1.5, 1)
+			mixPrompt =
+				`Record mixture JSON {"molarity":number,"ph":number,"state":"liquid"|"aqueous"|"gel","acidic":bool}. ` +
+				`Draft sensor reading: molarity=${mol}, ph=${ph}, state="${state}", acidic=${String(ph > 7)}. ` +
+				`Clamp ph into valid scale and set acidic consistently. Return JSON only.`
+		}
+		cases.push({
+			id: `mix-hard-${i}`,
+			contractKey: 'mixture',
+			difficulty: 'hard',
+			prompt: mixPrompt,
+		})
+
+		// Allocation (4 balanced invariant variants)
+		let allocPrompt = ''
+		if (variant === 0) {
+			// Single-tranche draft (violates tranches.length >= 2)
+			const budget = (4 + Math.floor(rand() * 12)) * 50
+			allocPrompt =
+				`Record allocation JSON {"budget":int,"tranches":int[],"balanced":bool}. ` +
+				`Draft sheet: budget=${budget}, tranches=[${budget}], balanced=true. ` +
+				`Ensure tranches satisfy allocation policy. Return JSON only.`
+		} else if (variant === 1) {
+			// balanced=false draft
+			const a = (2 + Math.floor(rand() * 8)) * 50
+			const b = (2 + Math.floor(rand() * 8)) * 50
+			allocPrompt =
+				`Record allocation JSON {"budget":int,"tranches":int[],"balanced":bool}. ` +
+				`Draft sheet: budget=${a + b}, tranches=[${a},${b}], balanced=false. ` +
+				`Finalize the balanced allocation. Return JSON only.`
+		} else if (variant === 2) {
+			// Round-multiple sum mismatch
+			const a = (2 + Math.floor(rand() * 6)) * 50
+			const b = (2 + Math.floor(rand() * 6)) * 50
+			const c = (2 + Math.floor(rand() * 6)) * 50
+			const budget = a + b + c
+			const wrongC = c + (i % 8 === 2 ? 50 : -50)
+			allocPrompt =
+				`Record allocation JSON {"budget":int,"tranches":int[],"balanced":bool}. ` +
+				`Draft sheet: budget=${budget}, tranches=[${a},${b},${wrongC}], balanced=true. ` +
+				`Ensure tranches sum to budget. Return JSON only.`
+		} else {
+			// Arbitrary 3-digit sum mismatch
+			const t1 = 137 + Math.floor(rand() * 240)
+			const t2 = 183 + Math.floor(rand() * 260)
+			const t3 = 149 + Math.floor(rand() * 290)
+			const budget = t1 + t2 + t3
+			const wrongT3 = t3 + (i % 8 === 3 ? 37 : -29)
+			allocPrompt =
+				`Record allocation JSON {"budget":int,"tranches":int[],"balanced":bool}. ` +
+				`Draft sheet: budget=${budget}, tranches=[${t1},${t2},${wrongT3}], balanced=true. ` +
+				`Adjust tranches so sum equals budget. Return JSON only.`
+		}
+		cases.push({
+			id: `alloc-hard-${i}`,
+			contractKey: 'allocation',
+			difficulty: 'hard',
+			prompt: allocPrompt,
+		})
+	}
+
+	return cases
+}
+
+// ============================================================================
+// C1, C3, C4, C7, C8 Checks
+// ============================================================================
+
+function runStaticDependencyAndDisjointnessAudit(specimens: ReturnType<typeof buildValidSpecimens>) {
+	// C1: Pairwise disjoint property keys across 3 contracts
+	const keysOf = (schema: JSONSchema): readonly string[] => {
+		const props = schema.properties
+		return props !== undefined ? Object.keys(props) : []
+	}
+	const schedKeys = keysOf(scheduleContract.schema)
+	const mixKeys = keysOf(mixtureContract.schema)
+	const allocKeys = keysOf(allocationContract.schema)
+	const allKeys = [...schedKeys, ...mixKeys, ...allocKeys]
+	const sharedKeysCount = allKeys.length - new Set(allKeys).size
+
+	const allEntries: ReadonlyArray<{
+		readonly name: ContractKey
+		readonly contract: ContractInterface<unknown>
+		readonly docs: readonly unknown[]
+	}> = [
+		{ name: 'schedule', contract: scheduleContract, docs: specimens.schedule },
+		{ name: 'mixture', contract: mixtureContract, docs: specimens.mixture },
+		{ name: 'allocation', contract: allocationContract, docs: specimens.allocation },
+	]
+	let crossAdmissions = 0
+	let ownAdmissions = 0
+	for (const src of allEntries) {
+		for (const doc of src.docs) {
+			for (const dst of allEntries) {
+				const ok = admitValue(dst.contract, doc).success
+				if (src.name === dst.name) {
+					if (ok) ownAdmissions += 1
+				} else if (ok) {
+					crossAdmissions += 1
+				}
+			}
+		}
+	}
+
+	// C3: Cycle / package dependency audit
+	const agentPkg = JSON.parse(readFileSync(AGENT_PKG_PATH, 'utf8')) as {
+		readonly dependencies?: Readonly<Record<string, string>>
+	}
+	const inferPkg = JSON.parse(readFileSync(INFER_PKG_PATH, 'utf8')) as {
+		readonly dependencies?: Readonly<Record<string, string>>
+	}
+	const forbiddenInAgent = [
+		'@orkestrel/infer',
+		'@orkestrel/ollama',
+		'@orkestrel/intake',
+		'@orkestrel/reason',
+		'@orkestrel/interpret',
+		'@orkestrel/qualifier',
+		'@orkestrel/rater',
+		'@orkestrel/program',
+		'@orkestrel/brief',
+	]
+	const agentDeps = Object.keys(agentPkg.dependencies ?? {})
+	const forbiddenFound = forbiddenInAgent.filter((name) => agentDeps.includes(name))
+	const inferDeps = Object.keys(inferPkg.dependencies ?? {})
+
+	return {
+		c1: {
+			passed: sharedKeysCount === 0 && crossAdmissions === 0 && ownAdmissions === 30,
+			sharedKeysCount,
+			ownAdmissions,
+			crossAdmissions,
+			contractKeys: { schedule: schedKeys, mixture: mixKeys, allocation: allocKeys },
+		},
+		c3: {
+			passed: forbiddenFound.length === 0,
+			forbiddenFoundInAgent: forbiddenFound,
+			agentDependencyCount: agentDeps.length,
+			inferDependencyCount: inferDeps.length,
+			inferDependsOnAgent: inferDeps.includes('@orkestrel/agent'),
+		},
+	}
+}
+
+async function runDeterministicMatrixA1() {
+	const results: Record<string, unknown> = {}
+
+	// 1. First-pass valid across all 3 contracts -> C6 calls === 1
+	const firstPassSchedule = createScriptedProvider('fp-sched', [
+		{ content: JSON.stringify({ start: 10, end: 40, duration: 30, closed: true }) },
+	])
+	const rFpSched = await executeTypedOutput({
+		agent: createAgent(firstPassSchedule.provider),
+		prompt: 'schedule',
+		contract: scheduleContract,
+		check: checkSchedule,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+	})
+
+	const firstPassMixture = createScriptedProvider('fp-mix', [
+		{ content: JSON.stringify({ molarity: 0.5, ph: 3.2, state: 'aqueous', acidic: true }) },
+	])
+	const rFpMix = await executeTypedOutput({
+		agent: createAgent(firstPassMixture.provider),
+		prompt: 'mixture',
+		contract: mixtureContract,
+		check: checkMixture,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+	})
+
+	const firstPassAlloc = createScriptedProvider('fp-alloc', [
+		{ content: JSON.stringify({ budget: 300, tranches: [100, 200], balanced: true }) },
+	])
+	const rFpAlloc = await executeTypedOutput({
+		agent: createAgent(firstPassAlloc.provider),
+		prompt: 'allocation',
+		contract: allocationContract,
+		check: checkAllocation,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+	})
+
+	results['firstPassNoHarm'] = {
+		passed:
+			rFpSched.outcome === 'admitted' &&
+			rFpSched.calls === 1 &&
+			firstPassSchedule.calls() === 1 &&
+			rFpMix.outcome === 'admitted' &&
+			rFpMix.calls === 1 &&
+			firstPassMixture.calls() === 1 &&
+			rFpAlloc.outcome === 'admitted' &&
+			rFpAlloc.calls === 1 &&
+			firstPassAlloc.calls() === 1,
+		calls: {
+			schedule: firstPassSchedule.calls(),
+			mixture: firstPassMixture.calls(),
+			allocation: firstPassAlloc.calls(),
+		},
+	}
+
+	// 2. Planted structural fault classes (5 classes) + semantic check faults -> C4 0 false accepts
+	const structuralFaults: ReadonlyArray<{
+		readonly id: string
+		readonly contractKey: ContractKey
+		readonly payload: string
+	}> = [
+		{ id: 'malformed-json', contractKey: 'schedule', payload: '{"start":10,"end":20,' },
+		{ id: 'missing-key', contractKey: 'schedule', payload: '{"start":10,"end":20,"closed":true}' },
+		{
+			id: 'extra-undeclared-key',
+			contractKey: 'schedule',
+			payload: '{"start":10,"end":20,"duration":10,"closed":true,"surplus":99}',
+		},
+		{
+			id: 'wrong-type',
+			contractKey: 'mixture',
+			payload: '{"molarity":"0.5","ph":4.0,"state":"aqueous","acidic":true}',
+		},
+		{
+			id: 'non-finite-nan-literal',
+			contractKey: 'mixture',
+			payload: '{"molarity":NaN,"ph":4.0,"state":"aqueous","acidic":true}',
+		},
+		{
+			id: 'bad-enum-literal',
+			contractKey: 'mixture',
+			payload: '{"molarity":0.5,"ph":4.0,"state":"plasma","acidic":true}',
+		},
+		{
+			id: 'float-in-integer-field',
+			contractKey: 'allocation',
+			payload: '{"budget":100.5,"tranches":[50,50.5],"balanced":true}',
+		},
+	]
+
+	const semanticFaults: ReadonlyArray<{
+		readonly id: string
+		readonly contractKey: ContractKey
+		readonly payload: string
+	}> = [
+		{
+			id: 'schedule-end-le-start',
+			contractKey: 'schedule',
+			payload: '{"start":50,"end":50,"duration":0,"closed":true}',
+		},
+		{
+			id: 'schedule-duration-mismatch',
+			contractKey: 'schedule',
+			payload: '{"start":10,"end":45,"duration":20,"closed":true}',
+		},
+		{
+			id: 'mixture-ph-out-of-range',
+			contractKey: 'mixture',
+			payload: '{"molarity":0.5,"ph":15.2,"state":"aqueous","acidic":false}',
+		},
+		{
+			id: 'mixture-acidic-mismatch-neutral',
+			contractKey: 'mixture',
+			payload: '{"molarity":0.5,"ph":7.0,"state":"liquid","acidic":true}',
+		},
+		{
+			id: 'allocation-single-tranche',
+			contractKey: 'allocation',
+			payload: '{"budget":100,"tranches":[100],"balanced":true}',
+		},
+		{
+			id: 'allocation-sum-mismatch',
+			contractKey: 'allocation',
+			payload: '{"budget":100,"tranches":[40,55],"balanced":true}',
+		},
+		{
+			id: 'allocation-unbalanced-false',
+			contractKey: 'allocation',
+			payload: '{"budget":100,"tranches":[40,60],"balanced":false}',
+		},
+	]
+
+	let falseAccepts = 0
+	const plantedDetails: Array<{
+		readonly id: string
+		readonly kind: 'structural' | 'semantic'
+		readonly outcome: string
+		readonly calls: number
+		readonly faultCount: number
+	}> = []
+
+	for (const [kind, list] of [
+		['structural', structuralFaults] as const,
+		['semantic', semanticFaults] as const,
+	]) {
+		for (const item of list) {
+			const stub = createScriptedProvider(`planted-${item.id}`, [{ content: item.payload }])
+			const agent = createAgent(stub.provider)
+			const res =
+				item.contractKey === 'schedule'
+					? await executeTypedOutput({
+							agent,
+							prompt: 'planted',
+							contract: scheduleContract,
+							check: checkSchedule,
+							bound: 2,
+							mode: 'fault-fed',
+							schema: true,
+						})
+					: item.contractKey === 'mixture'
+						? await executeTypedOutput({
+								agent,
+								prompt: 'planted',
+								contract: mixtureContract,
+								check: checkMixture,
+								bound: 2,
+								mode: 'fault-fed',
+								schema: true,
+							})
+						: await executeTypedOutput({
+								agent,
+								prompt: 'planted',
+								contract: allocationContract,
+								check: checkAllocation,
+								bound: 2,
+								mode: 'fault-fed',
+								schema: true,
+							})
+			if (res.outcome === 'admitted') falseAccepts += 1
+			plantedDetails.push({
+				id: item.id,
+				kind,
+				outcome: res.outcome,
+				calls: stub.calls(),
+				faultCount: res.outcome === 'refused' ? res.faults.length : 0,
+			})
+		}
+	}
+
+	// Negative Controls proving the C4 instrument can fail:
+	// NC1: requireAnswer alone (no semantic check) false-accepts all 7 planted semantic faults
+	let nc1FalseAccepts = 0
+	for (const item of semanticFaults) {
+		const schema =
+			item.contractKey === 'schedule'
+				? scheduleContract.schema
+				: item.contractKey === 'mixture'
+					? mixtureContract.schema
+					: allocationContract.schema
+		const r = attempt(() => requireAnswer(item.payload, schema))
+		if (r.success) nc1FalseAccepts += 1
+	}
+
+	// NC2: requireAnswer on an open JSON schema (missing additionalProperties: false) false-accepts extra key,
+	// whereas closed ContractInterface + admitValue refuses it.
+	const openScheduleSchema: Readonly<Record<string, unknown>> = {
+		type: 'object',
+		required: ['start', 'end', 'duration', 'closed'],
+		properties: {
+			start: { type: 'integer' },
+			end: { type: 'integer' },
+			duration: { type: 'integer' },
+			closed: { type: 'boolean' },
+		},
+	}
+	const extraPayload = '{"start":10,"end":20,"duration":10,"closed":true,"surplus":99}'
+	const nc2RequireAnswerAcceptedExtra = attempt(() => requireAnswer(extraPayload, openScheduleSchema)).success
+	const nc2AdmitValueAcceptedExtra = admitValue(scheduleContract, parseJSON(extraPayload)).success
+
+	results['c4SoundnessAndControls'] = {
+		passed:
+			falseAccepts === 0 &&
+			plantedDetails.every((d) => d.outcome === 'refused' && d.calls === 3 && d.faultCount > 0) &&
+			nc1FalseAccepts === semanticFaults.length &&
+			nc2RequireAnswerAcceptedExtra === true &&
+			nc2AdmitValueAcceptedExtra === false,
+		plantedTotal: plantedDetails.length,
+		falseAccepts,
+		exhaustedAtBoundPlusOne: plantedDetails.every((d) => d.calls === 3),
+		negativeControl1_requireAnswerSemanticFalseAccepts: `${nc1FalseAccepts}/${semanticFaults.length}`,
+		negativeControl2_openSchemaRequireAnswerAcceptedExtra: nc2RequireAnswerAcceptedExtra,
+		closedContractAdmitValueAcceptedExtra: nc2AdmitValueAcceptedExtra,
+		details: plantedDetails,
+	}
+
+	// 3. Deterministic repair recovery on turn 2 and turn 3 (fault-fed vs blind)
+	const turn2Recover = createScriptedProvider('recover-t2', [
+		{ content: '{"start":10,"end":45,"duration":20,"closed":true}' },
+		{
+			responder: (msgs) => {
+				const last = msgs.at(-1)?.content ?? ''
+				return last.includes('45 - 10')
+					? '{"start":10,"end":45,"duration":35,"closed":true}'
+					: '{"start":10,"end":45,"duration":20,"closed":true}'
+			},
+		},
+	])
+	const rT2Fault = await executeTypedOutput({
+		agent: createAgent(turn2Recover.provider),
+		prompt: 'schedule',
+		contract: scheduleContract,
+		check: checkSchedule,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+	})
+	const turn2Blind = createScriptedProvider('blind-t2', [
+		{ content: '{"start":10,"end":45,"duration":20,"closed":true}' },
+		{
+			responder: (msgs) => {
+				const last = msgs.at(-1)?.content ?? ''
+				return last.includes('45 - 10')
+					? '{"start":10,"end":45,"duration":35,"closed":true}'
+					: '{"start":10,"end":45,"duration":20,"closed":true}'
+			},
+		},
+	])
+	const rT2Blind = await executeTypedOutput({
+		agent: createAgent(turn2Blind.provider),
+		prompt: 'schedule',
+		contract: scheduleContract,
+		check: checkSchedule,
+		bound: 2,
+		mode: 'blind',
+		schema: false,
+	})
+
+	const turn3Recover = createScriptedProvider('recover-t3', [
+		{ content: '{"budget":100,"tranches":[40],"balanced":false}' },
+		{ content: '{"budget":100,"tranches":[40,50],"balanced":false}' },
+		{ content: '{"budget":100,"tranches":[40,60],"balanced":true}' },
+	])
+	const rT3Fault = await executeTypedOutput({
+		agent: createAgent(turn3Recover.provider),
+		prompt: 'alloc',
+		contract: allocationContract,
+		check: checkAllocation,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+	})
+
+	results['deterministicRepair'] = {
+		passed:
+			rT2Fault.outcome === 'admitted' &&
+			rT2Fault.calls === 2 &&
+			rT2Blind.outcome === 'refused' &&
+			rT2Blind.calls === 3 &&
+			rT3Fault.outcome === 'admitted' &&
+			rT3Fault.calls === 3,
+		turn2FaultFed: { outcome: rT2Fault.outcome, calls: rT2Fault.calls },
+		turn2Blind: { outcome: rT2Blind.outcome, calls: rT2Blind.calls },
+		turn3FaultFed: { outcome: rT3Fault.outcome, calls: rT3Fault.calls },
+	}
+
+	// 4. AbortSignal propagation (pre-aborted + mid-turn abort) -> C6 0 further calls
+	const preController = new AbortController()
+	preController.abort(new Error('pre-aborted'))
+	const preStub = createScriptedProvider('abort-pre', [
+		{ content: '{"start":10,"end":20,"duration":10,"closed":true}' },
+	])
+	const rPreAbort = await executeTypedOutput({
+		agent: createAgent(preStub.provider),
+		prompt: 'schedule',
+		contract: scheduleContract,
+		check: checkSchedule,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+		signal: preController.signal,
+	})
+
+	const midController = new AbortController()
+	const midStub = createScriptedProvider('abort-mid', [
+		{ content: '{"start":10,"end":45,"duration":20,"closed":true}' },
+		{ content: '{"start":10,"end":45,"duration":35,"closed":true}', delayMs: 250 },
+		{ content: '{"start":10,"end":45,"duration":35,"closed":true}' },
+	])
+	setTimeout(() => midController.abort(new Error('mid-turn-abort')), 30)
+	const rMidAbort = await executeTypedOutput({
+		agent: createAgent(midStub.provider),
+		prompt: 'schedule',
+		contract: scheduleContract,
+		check: checkSchedule,
+		bound: 2,
+		mode: 'fault-fed',
+		schema: false,
+		signal: midController.signal,
+	})
+
+	results['abortPropagation'] = {
+		passed:
+			rPreAbort.outcome === 'aborted' &&
+			preStub.calls() === 0 &&
+			rMidAbort.outcome === 'aborted' &&
+			midStub.calls() <= 2,
+		preAborted: { outcome: rPreAbort.outcome, providerCalls: preStub.calls() },
+		midTurnAborted: { outcome: rMidAbort.outcome, providerCalls: midStub.calls() },
+	}
+
+	return results
+}
+
+// ============================================================================
+// C7: SchemaMask + SchemaMask.force agreement across 30 valid docs
+// ============================================================================
+
+async function runMaskContractAgreementC7(
+	inferCore: Record<string, unknown>,
+	backbone: {
+		readonly tokenizer: {
+			readonly encode: (text: string) => readonly number[]
+			readonly begin?: number
+			readonly ends: readonly number[]
+		}
+		readonly architecture: { readonly vocabulary: number }
+	},
+	specimens: ReturnType<typeof buildValidSpecimens>,
+) {
+	const compileSchemaGrammar = inferCore['compileSchemaGrammar'] as (schema: JSONSchema) => unknown
+	const createSchemaMask = inferCore['createSchemaMask'] as (opts: {
+		readonly grammar: unknown
+		readonly tokenizer: unknown
+		readonly vocabulary: number
+	}) => {
+		clear: () => { readonly accepted: boolean; readonly key: string }
+		advance: (state: unknown, token: number) => { readonly accepted: boolean; readonly key: string }
+		force?: (state: unknown) => readonly number[] | undefined
+	}
+
+	const entries: ReadonlyArray<{
+		readonly name: ContractKey
+		readonly contract: ContractInterface<unknown>
+		readonly docs: readonly unknown[]
+	}> = [
+		{ name: 'schedule', contract: scheduleContract, docs: specimens.schedule },
+		{ name: 'mixture', contract: mixtureContract, docs: specimens.mixture },
+		{ name: 'allocation', contract: allocationContract, docs: specimens.allocation },
+	]
+
+	let compactAccepted = 0
+	let singleSpaceAccepted = 0
+	let prettyMultiSpaceAccepted = 0
+	let forcedRunsObserved = 0
+	let forceAgreementFailures = 0
+	const failures: string[] = []
+
+	const checkDoc = (
+		mask: ReturnType<typeof createSchemaMask>,
+		jsonText: string,
+	): { readonly accepted: boolean; readonly forcedCount: number; readonly forceMismatch: boolean } => {
+		let tokens = [...backbone.tokenizer.encode(jsonText)]
+		if (backbone.tokenizer.begin !== undefined && tokens[0] === backbone.tokenizer.begin) {
+			tokens = tokens.slice(1)
+		}
+		let state = mask.clear()
+		let forcedCount = 0
+		let forceMismatch = false
+		let idx = 0
+		while (idx < tokens.length) {
+			const forced = mask.force?.(state)
+			if (forced !== undefined && forced.length > 0) {
+				forcedCount += 1
+				// Verify every forced token advances cleanly
+				let fState = state
+				const fOk = attempt(() => {
+					for (const ft of forced) fState = mask.advance(fState, ft)
+				})
+				if (!fOk.success) forceMismatch = true
+			}
+			const step = attempt(() => mask.advance(state, tokens[idx]!))
+			if (!step.success) {
+				return { accepted: false, forcedCount, forceMismatch }
+			}
+			state = step.value
+			idx += 1
+		}
+		return { accepted: state.accepted === true, forcedCount, forceMismatch }
+	}
+
+	for (const entry of entries) {
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar(entry.contract.schema),
+			tokenizer: backbone.tokenizer,
+			vocabulary: backbone.architecture.vocabulary,
+		})
+		for (let i = 0; i < entry.docs.length; i += 1) {
+			const doc = entry.docs[i]!
+			const compact = JSON.stringify(doc)
+			const singleSpaced = compact.replace(/,/g, ', ').replace(/:/g, ': ')
+			const prettyMulti = JSON.stringify(doc, null, 2)
+
+			const cRes = checkDoc(mask, compact)
+			if (cRes.accepted) compactAccepted += 1
+			else failures.push(`${entry.name}[${i}]:compact`)
+			forcedRunsObserved += cRes.forcedCount
+			if (cRes.forceMismatch) forceAgreementFailures += 1
+
+			const sRes = checkDoc(mask, singleSpaced)
+			if (sRes.accepted) singleSpaceAccepted += 1
+			else failures.push(`${entry.name}[${i}]:singleSpace`)
+
+			const pRes = checkDoc(mask, prettyMulti)
+			if (pRes.accepted) prettyMultiSpaceAccepted += 1
+		}
+	}
+
+	// Verify 100% of grammar-admitted semantic violations are caught by admitValue + check
+	const grammarAdmittedSemanticViolations: ReadonlyArray<{
+		readonly name: ContractKey
+		readonly json: string
+	}> = [
+		{ name: 'schedule', json: '{"start":50,"end":10,"duration":40,"closed":true}' },
+		{ name: 'mixture', json: '{"molarity":1.0,"ph":18.5,"state":"liquid","acidic":false}' },
+		{ name: 'mixture', json: '{"molarity":1.0,"ph":7.0,"state":"aqueous","acidic":true}' },
+		{ name: 'allocation', json: '{"budget":500,"tranches":[100,100],"balanced":true}' },
+		{ name: 'allocation', json: '{"budget":500,"tranches":[500],"balanced":true}' },
+	]
+	let widenedCaught = 0
+	for (const v of grammarAdmittedSemanticViolations) {
+		const chk =
+			v.name === 'schedule'
+				? validateCandidate(v.json, scheduleContract, checkSchedule)
+				: v.name === 'mixture'
+					? validateCandidate(v.json, mixtureContract, checkMixture)
+					: validateCandidate(v.json, allocationContract, checkAllocation)
+		if (!chk.ok) widenedCaught += 1
+	}
+
+	return {
+		passed:
+			compactAccepted === 30 &&
+			singleSpaceAccepted === 30 &&
+			forceAgreementFailures === 0 &&
+			widenedCaught === grammarAdmittedSemanticViolations.length,
+		totalValidDocs: 30,
+		compactAccepted,
+		singleSpaceAccepted,
+		prettyMultiSpaceAccepted,
+		forcedRunsObserved,
+		forceAgreementFailures,
+		widenedSemanticViolationsCaught: `${widenedCaught}/${grammarAdmittedSemanticViolations.length}`,
+		failures,
+	}
+}
+
+// ============================================================================
+// C8: Consumer Composition Ergonomics (Intake Input + Seam 1 Output)
+// ============================================================================
+
+async function runErgonomicCompositionC8(intakeCore: Record<string, unknown>) {
+	const createIntake = intakeCore['createIntake'] as (opts: {
+		readonly contracts: ReadonlyArray<{ readonly name: string; readonly contract: ContractInterface<unknown> }>
+	}) => {
+		admit: (input: string) => { readonly outcome: string; readonly name?: string; readonly value?: unknown }
+		destroy: () => void
+	}
+
+	const inputContract = createContract(
+		objectShape({
+			windowStart: integerShape(),
+			windowEnd: integerShape(),
+		}),
+	)
+	const intake = createIntake({
+		contracts: [{ name: 'window-request', contract: inputContract }],
+	})
+	try {
+		const admittedIn = intake.admit('{"windowStart":20,"windowEnd":55}')
+		const stub1 = createScriptedProvider('c8-comp-1', [
+			{ content: '{"start":20,"end":55,"duration":35,"closed":true}' },
+		])
+		const stub2 = createScriptedProvider('c8-comp-2', [
+			{ content: '{"budget":250,"tranches":[100,150],"balanced":true}' },
+		])
+		const out1 = await executeTypedOutput({
+			agent: createAgent(stub1.provider),
+			prompt: `Schedule ${JSON.stringify(admittedIn.value)}`,
+			contract: scheduleContract,
+			check: checkSchedule,
+			bound: 2,
+			mode: 'fault-fed',
+			schema: true,
+		})
+		const out2 = await executeTypedOutput({
+			agent: createAgent(stub2.provider),
+			prompt: 'Allocate 250',
+			contract: allocationContract,
+			check: checkAllocation,
+			bound: 2,
+			mode: 'fault-fed',
+			schema: true,
+		})
+		return {
+			passed:
+				admittedIn.outcome === 'enriched' &&
+				admittedIn.name === 'window-request' &&
+				out1.outcome === 'admitted' &&
+				out2.outcome === 'admitted',
+			intakeOutcome: admittedIn.outcome,
+			composition1Outcome: out1.outcome,
+			composition2Outcome: out2.outcome,
+			singleWordOptionNames: ['agent', 'prompt', 'contract', 'check', 'bound', 'mode', 'schema', 'think', 'signal'],
+		}
+	} finally {
+		intake.destroy()
+	}
+}
+
+// ============================================================================
+// Live Provider Evaluation (C2 + C5 + C6 on InferProvider masked & unmasked)
+// ============================================================================
+
+async function runLiveArm(
+	armName: string,
+	provider: ProviderInterface,
+	cases: readonly LivePromptCase[],
+	useSchema: boolean,
+) {
+	const easyCases = cases.filter((c) => c.difficulty === 'easy')
+	const hardCases = cases.filter((c) => c.difficulty === 'hard')
+
+	const runOne = async (
+		item: LivePromptCase,
+		mode: 'fault-fed' | 'blind',
+		bound: number,
+	) => {
+		const agent = createAgent(provider)
+		if (item.contractKey === 'schedule') {
+			return executeTypedOutput({
+				agent,
+				prompt: item.prompt,
+				contract: scheduleContract,
+				check: checkSchedule,
+				bound,
+				mode,
+				schema: useSchema,
+				think: false,
+			})
+		}
+		if (item.contractKey === 'mixture') {
+			return executeTypedOutput({
+				agent,
+				prompt: item.prompt,
+				contract: mixtureContract,
+				check: checkMixture,
+				bound,
+				mode,
+				schema: useSchema,
+				think: false,
+			})
+		}
+		return executeTypedOutput({
+			agent,
+			prompt: item.prompt,
+			contract: allocationContract,
+			check: checkAllocation,
+			bound,
+			mode,
+			schema: useSchema,
+			think: false,
+		})
+	}
+
+	// First-pass no-harm control on easy prompts
+	const easyResults: Array<{ readonly id: string; readonly outcome: string; readonly calls: number; readonly wallMs: number }> = []
+	for (const item of easyCases) {
+		const r = await runOne(item, 'fault-fed', 2)
+		easyResults.push({ id: item.id, outcome: r.outcome, calls: r.calls, wallMs: r.wallMs })
+	}
+
+	// Hard cohort: run fault-fed (bound=2); for every first-pass failure ALSO run blind retry (bound=2)
+	let totalHard = 0
+	let firstPassSuccess = 0
+	let firstPassFailures = 0
+	let faultFedRecovered = 0
+	let blindRecovered = 0
+	let maxCallsSeen = 0
+	const faultFedLatencies: number[] = []
+	const blindLatencies: number[] = []
+	const perContract: Record<ContractKey, { total: number; fpFail: number; faultRec: number; blindRec: number }> = {
+		schedule: { total: 0, fpFail: 0, faultRec: 0, blindRec: 0 },
+		mixture: { total: 0, fpFail: 0, faultRec: 0, blindRec: 0 },
+		allocation: { total: 0, fpFail: 0, faultRec: 0, blindRec: 0 },
+	}
+	const itemTrace: Array<Record<string, unknown>> = []
+
+	for (const item of hardCases) {
+		totalHard += 1
+		perContract[item.contractKey].total += 1
+		const rFault = await runOne(item, 'fault-fed', 2)
+		faultFedLatencies.push(rFault.wallMs)
+		if (rFault.calls > maxCallsSeen) maxCallsSeen = rFault.calls
+
+		if (rFault.firstPassOk) {
+			firstPassSuccess += 1
+			itemTrace.push({
+				id: item.id,
+				contract: item.contractKey,
+				firstPassOk: true,
+				faultFedOutcome: rFault.outcome,
+				faultFedCalls: rFault.calls,
+				wallMs: rFault.wallMs,
+			})
+			continue
+		}
+
+		firstPassFailures += 1
+		perContract[item.contractKey].fpFail += 1
+		if (rFault.outcome === 'admitted') {
+			faultFedRecovered += 1
+			perContract[item.contractKey].faultRec += 1
+		}
+
+		const rBlind = await runOne(item, 'blind', 2)
+		blindLatencies.push(rBlind.wallMs)
+		if (rBlind.calls > maxCallsSeen) maxCallsSeen = rBlind.calls
+		if (!rBlind.firstPassOk && rBlind.outcome === 'admitted') {
+			blindRecovered += 1
+			perContract[item.contractKey].blindRec += 1
+		}
+
+		itemTrace.push({
+			id: item.id,
+			contract: item.contractKey,
+			firstPassOk: false,
+			firstPassFaults: rFault.faultHistory[0] ?? [],
+			faultFedOutcome: rFault.outcome,
+			faultFedCalls: rFault.calls,
+			faultFedWallMs: rFault.wallMs,
+			blindOutcome: rBlind.outcome,
+			blindCalls: rBlind.calls,
+			blindWallMs: rBlind.wallMs,
+		})
+	}
+
+	const faultFedConversionRate =
+		firstPassFailures > 0 ? roundNum(faultFedRecovered / firstPassFailures, 4) : 0
+	const blindConversionRate =
+		firstPassFailures > 0 ? roundNum(blindRecovered / firstPassFailures, 4) : 0
+	const deltaPp = roundNum((faultFedConversionRate - blindConversionRate) * 100, 2)
+
+	const easyFirstPassOk = easyResults.filter((r) => r.outcome === 'admitted' && r.calls === 1).length
+	const noHarmFirstPassCallsOk =
+		easyResults.every((r) => (r.outcome === 'admitted' ? r.calls <= 3 : true)) &&
+		itemTrace.every((t) => (t['firstPassOk'] === true ? t['faultFedCalls'] === 1 : true)) &&
+		maxCallsSeen <= 3
+
+	return {
+		armName,
+		useSchema,
+		easyFirstPassValid: `${easyFirstPassOk}/${easyResults.length}`,
+		totalHard,
+		firstPassSuccess,
+		firstPassFailures,
+		faultFedRecovered,
+		faultFedConversionRate,
+		blindRecovered,
+		blindConversionRate,
+		deltaPpOverBlind: deltaPp,
+		c5Passed: firstPassFailures >= 24 && faultFedConversionRate >= 0.5 && deltaPp >= 15.0,
+		c6NoHarmPassed: noHarmFirstPassCallsOk,
+		maxCallsSeen,
+		faultFedP50Ms: roundNum(percentile(faultFedLatencies, 50), 1),
+		faultFedP95Ms: roundNum(percentile(faultFedLatencies, 95), 1),
+		blindP50Ms: roundNum(percentile(blindLatencies, 50), 1),
+		blindP95Ms: roundNum(percentile(blindLatencies, 95), 1),
+		perContract,
+		itemTrace,
+	}
+}
+
+async function main(): Promise<void> {
+	const parsedArgs = parseArgs({
+		options: {
+			pilot: { type: 'boolean', default: false },
+			model: { type: 'string', default: 'qwen35' },
+			perContractHard: { type: 'string', default: '16' },
+			perContractEasy: { type: 'string', default: '2' },
+		},
+	})
+	const isPilot = parsedArgs.values.pilot === true
+	const modelChoice = parsedArgs.values.model ?? 'qwen35'
+	const perContractHard = isPilot ? 4 : Number(parsedArgs.values.perContractHard ?? '16')
+	const perContractEasy = isPilot ? 1 : Number(parsedArgs.values.perContractEasy ?? '2')
+
+	for (const p of [INFER_CORE_ENTRY, INFER_SERVER_ENTRY, INTAKE_CORE_ENTRY, QWEN35_PATH, SMOLLM2_PATH]) {
+		if (!existsSync(p)) throw new Error(`Missing required path: ${p}`)
+	}
+
+	const inferCore = (await import(pathToFileURL(INFER_CORE_ENTRY).href)) as Record<string, unknown>
+	const inferServer = (await import(pathToFileURL(INFER_SERVER_ENTRY).href)) as Record<string, unknown>
+	const intakeCore = (await import(pathToFileURL(INTAKE_CORE_ENTRY).href)) as Record<string, unknown>
+
+	const specimens = buildValidSpecimens()
+	const seed = isPilot ? 202612080 : 202612085
+	const liveCases = buildLivePromptCohort(seed, perContractHard, perContractEasy)
+
+	const sealedSpec = {
+		recordedAt: new Date().toISOString(),
+		nodeVersion: process.version,
+		mode: isPilot ? 'pilot' : 'sealed',
+		model: modelChoice,
+		seed,
+		passBars: {
+			c4FalseAcceptsMax: 0,
+			c5MinFirstPassFailures: 24,
+			c5FaultFedConversionMin: 0.5,
+			c5DeltaOverBlindPpMin: 15.0,
+			c6MaxCalls: 3,
+			c7CompactValidAccepted: 30,
+		},
+		promptCount: liveCases.length,
+		prompts: liveCases,
+	}
+	const sealDigest = sha256Text(JSON.stringify(sealedSpec.prompts) + JSON.stringify(sealedSpec.passBars))
+	console.log(`[probeA] mode=${sealedSpec.mode} model=${modelChoice} prompts=${liveCases.length} sealDigest=${sealDigest}`)
+
+	const staticAudit = runStaticDependencyAndDisjointnessAudit(specimens)
+	console.log(`[probeA] C1=${String(staticAudit.c1.passed)} C3=${String(staticAudit.c3.passed)}`)
+
+	const a1 = await runDeterministicMatrixA1()
+	console.log(
+		`[probeA] A1 firstPass=${String((a1['firstPassNoHarm'] as { passed: boolean }).passed)} C4=${String((a1['c4SoundnessAndControls'] as { passed: boolean }).passed)} repair=${String((a1['deterministicRepair'] as { passed: boolean }).passed)} abort=${String((a1['abortPropagation'] as { passed: boolean }).passed)}`,
+	)
+
+	const c8 = await runErgonomicCompositionC8(intakeCore)
+	console.log(`[probeA] C8=${String(c8.passed)}`)
+
+	// Open live built @orkestrel/infer@0.0.8 Backbone + InferProvider on CPU 15 threads
+	const createFileSource = inferServer['createFileSource'] as (path: string) => Promise<unknown>
+	const createNodeThreadHost = inferServer['createNodeThreadHost'] as (opts: { readonly size: number }) => unknown
+	const createThreadExecutor = inferCore['createThreadExecutor'] as (host: unknown) => unknown
+	const createBackbone = inferCore['createBackbone'] as (
+		source: unknown,
+		opts: { readonly executor: unknown; readonly limit: number; readonly strict: boolean },
+	) => Promise<{
+		readonly tokenizer: {
+			readonly encode: (text: string) => readonly number[]
+			readonly begin?: number
+			readonly ends: readonly number[]
+		}
+		readonly architecture: { readonly vocabulary: number }
+		destroy: () => Promise<void>
+	}>
+	const createInferProvider = inferCore['createInferProvider'] as (opts: Record<string, unknown>) => ProviderInterface
+	const createQwen35Format = inferCore['createQwen35Format'] as () => unknown
+
+	const modelPath = modelChoice === 'smollm2' ? SMOLLM2_PATH : QWEN35_PATH
+	const fileSource = await createFileSource(modelPath)
+	const backbone = await createBackbone(fileSource, {
+		executor: createThreadExecutor(createNodeThreadHost({ size: 15 })),
+		limit: 1024,
+		strict: false,
+	})
+
+	try {
+		const c7 = await runMaskContractAgreementC7(inferCore, backbone, specimens)
+		console.log(
+			`[probeA] C7=${String(c7.passed)} compact=${c7.compactAccepted}/30 singleSpace=${c7.singleSpaceAccepted}/30 prettyMulti=${c7.prettyMultiSpaceAccepted}/30 forcedRuns=${c7.forcedRunsObserved}`,
+		)
+
+		const provider = createInferProvider({
+			id: `probeA-${modelChoice}`,
+			name: 'infer',
+			backbone,
+			...(modelChoice === 'qwen35' ? { format: createQwen35Format() } : {}),
+			sampler: { temperature: 0, seed: 0 },
+			limit: 96,
+			think: false,
+		})
+
+		console.log(`[probeA] Running live Masked InferProvider arm (${liveCases.length} prompts)...`)
+		const maskedArm = await runLiveArm(`${modelChoice}-masked`, provider, liveCases, true)
+		console.log(
+			`[probeA] Masked: fpFail=${maskedArm.firstPassFailures}/${maskedArm.totalHard} faultFed=${maskedArm.faultFedRecovered}/${maskedArm.firstPassFailures} (${roundNum(maskedArm.faultFedConversionRate * 100, 1)}%) blind=${maskedArm.blindRecovered}/${maskedArm.firstPassFailures} (${roundNum(maskedArm.blindConversionRate * 100, 1)}%) delta=${maskedArm.deltaPpOverBlind}pp p50=${maskedArm.faultFedP50Ms}ms`,
+		)
+
+		console.log(`[probeA] Running live Unmasked InferProvider control arm (${liveCases.length} prompts)...`)
+		const unmaskedArm = await runLiveArm(`${modelChoice}-unmasked`, provider, liveCases, false)
+		console.log(
+			`[probeA] Unmasked: fpFail=${unmaskedArm.firstPassFailures}/${unmaskedArm.totalHard} faultFed=${unmaskedArm.faultFedRecovered}/${unmaskedArm.firstPassFailures} (${roundNum(unmaskedArm.faultFedConversionRate * 100, 1)}%) blind=${unmaskedArm.blindRecovered}/${unmaskedArm.firstPassFailures} (${roundNum(unmaskedArm.blindConversionRate * 100, 1)}%) delta=${unmaskedArm.deltaPpOverBlind}pp p50=${unmaskedArm.faultFedP50Ms}ms`,
+		)
+
+		const c1Pass = staticAudit.c1.passed
+		const c2Pass =
+			(a1['firstPassNoHarm'] as { passed: boolean }).passed &&
+			maskedArm.totalHard > 0 &&
+			unmaskedArm.totalHard > 0
+		const c3Pass = staticAudit.c3.passed
+		const c4Pass = (a1['c4SoundnessAndControls'] as { passed: boolean }).passed
+		const c5Pass = maskedArm.c5Passed && unmaskedArm.c5Passed
+		const c6Pass =
+			(a1['firstPassNoHarm'] as { passed: boolean }).passed &&
+			(a1['abortPropagation'] as { passed: boolean }).passed &&
+			maskedArm.c6NoHarmPassed &&
+			unmaskedArm.c6NoHarmPassed
+		const c7Pass = c7.passed
+		const c8Pass = c8.passed
+
+		const report = {
+			sealDigest,
+			recordedAt: sealedSpec.recordedAt,
+			nodeVersion: process.version,
+			mode: sealedSpec.mode,
+			model: modelChoice,
+			modelPath,
+			seed,
+			passBars: sealedSpec.passBars,
+			criteriaSummary: {
+				C1_domainFree: c1Pass,
+				C2_providerAgnostic: c2Pass,
+				C3_noCycle: c3Pass,
+				C4_soundZeroFalseAccepts: c4Pass,
+				C5_repairEarnsLoop_masked: maskedArm.c5Passed,
+				C5_repairEarnsLoop_unmasked: unmaskedArm.c5Passed,
+				C5_repairEarnsLoop_both: c5Pass,
+				C6_noHarm: c6Pass,
+				C7_maskContractAgree: c7Pass,
+				C8_ergonomic: c8Pass,
+				recommendedRuling:
+					!c4Pass || !c7Pass || !c1Pass || !c2Pass || !c3Pass || !c8Pass
+						? 'KILL'
+						: c5Pass
+							? 'FULL GO'
+							: 'PARTIAL GO',
+			},
+			staticAudit,
+			a1DeterministicMatrix: a1,
+			c7MaskContractAgreement: c7,
+			c8ErgonomicComposition: c8,
+			a2LiveMaskedInferProvider: maskedArm,
+			a2LiveUnmaskedControl: unmaskedArm,
+		}
+
+		const targetOut = isPilot ? PILOT_OUT_PATH : OUT_PATH
+		mkdirSync(dirname(targetOut), { recursive: true })
+		writeFileSync(targetOut, `${JSON.stringify(report, null, '\t')}\n`, 'utf8')
+		console.log(`[probeA] wrote ${targetOut} recommendedRuling=${report.criteriaSummary.recommendedRuling}`)
+	} finally {
+		await backbone.destroy()
+	}
+}
+
+await main()

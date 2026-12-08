@@ -1,0 +1,1597 @@
+{
+	"sealDigest": "8e64837ce7b4a8a8d6340c7e8771ed2f21a78227c72ef3c4ebaf6a9a5aaa168a",
+	"recordedAt": "2026-12-08T07:26:42.749Z",
+	"nodeVersion": "v22.23.5",
+	"mode": "sealed",
+	"model": "qwen35",
+	"modelPath": "C:/Users/mikes/WebstormProjects/infer/tmp/ref/qwen35/model.gguf",
+	"seed": 202612085,
+	"passBars": {
+		"c4FalseAcceptsMax": 0,
+		"c5MinFirstPassFailures": 24,
+		"c5FaultFedConversionMin": 0.5,
+		"c5DeltaOverBlindPpMin": 15,
+		"c6MaxCalls": 3,
+		"c7CompactValidAccepted": 30
+	},
+	"criteriaSummary": {
+		"C1_domainFree": true,
+		"C2_providerAgnostic": true,
+		"C3_noCycle": true,
+		"C4_soundZeroFalseAccepts": true,
+		"C5_repairEarnsLoop_masked": false,
+		"C5_repairEarnsLoop_unmasked": false,
+		"C5_repairEarnsLoop_both": false,
+		"C6_noHarm": true,
+		"C7_maskContractAgree": true,
+		"C8_ergonomic": true,
+		"recommendedRuling": "PARTIAL GO"
+	},
+	"staticAudit": {
+		"c1": {
+			"passed": true,
+			"sharedKeysCount": 0,
+			"ownAdmissions": 30,
+			"crossAdmissions": 0,
+			"contractKeys": {
+				"schedule": [
+					"start",
+					"end",
+					"duration",
+					"closed"
+				],
+				"mixture": [
+					"molarity",
+					"ph",
+					"state",
+					"acidic"
+				],
+				"allocation": [
+					"budget",
+					"tranches",
+					"balanced"
+				]
+			}
+		},
+		"c3": {
+			"passed": true,
+			"forbiddenFoundInAgent": [],
+			"agentDependencyCount": 11,
+			"inferDependencyCount": 11,
+			"inferDependsOnAgent": true
+		}
+	},
+	"a1DeterministicMatrix": {
+		"firstPassNoHarm": {
+			"passed": true,
+			"calls": {
+				"schedule": 1,
+				"mixture": 1,
+				"allocation": 1
+			}
+		},
+		"c4SoundnessAndControls": {
+			"passed": true,
+			"plantedTotal": 14,
+			"falseAccepts": 0,
+			"exhaustedAtBoundPlusOne": true,
+			"negativeControl1_requireAnswerSemanticFalseAccepts": "7/7",
+			"negativeControl2_openSchemaRequireAnswerAcceptedExtra": true,
+			"closedContractAdmitValueAcceptedExtra": false,
+			"details": [
+				{
+					"id": "malformed-json",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 2
+				},
+				{
+					"id": "missing-key",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 2
+				},
+				{
+					"id": "extra-undeclared-key",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 2
+				},
+				{
+					"id": "wrong-type",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 2
+				},
+				{
+					"id": "non-finite-nan-literal",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 2
+				},
+				{
+					"id": "bad-enum-literal",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 2
+				},
+				{
+					"id": "float-in-integer-field",
+					"kind": "structural",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 3
+				},
+				{
+					"id": "schedule-end-le-start",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				},
+				{
+					"id": "schedule-duration-mismatch",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				},
+				{
+					"id": "mixture-ph-out-of-range",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				},
+				{
+					"id": "mixture-acidic-mismatch-neutral",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				},
+				{
+					"id": "allocation-single-tranche",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				},
+				{
+					"id": "allocation-sum-mismatch",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				},
+				{
+					"id": "allocation-unbalanced-false",
+					"kind": "semantic",
+					"outcome": "refused",
+					"calls": 3,
+					"faultCount": 1
+				}
+			]
+		},
+		"deterministicRepair": {
+			"passed": true,
+			"turn2FaultFed": {
+				"outcome": "admitted",
+				"calls": 2
+			},
+			"turn2Blind": {
+				"outcome": "refused",
+				"calls": 3
+			},
+			"turn3FaultFed": {
+				"outcome": "admitted",
+				"calls": 3
+			}
+		},
+		"abortPropagation": {
+			"passed": true,
+			"preAborted": {
+				"outcome": "aborted",
+				"providerCalls": 0
+			},
+			"midTurnAborted": {
+				"outcome": "aborted",
+				"providerCalls": 2
+			}
+		}
+	},
+	"c7MaskContractAgreement": {
+		"passed": true,
+		"totalValidDocs": 30,
+		"compactAccepted": 30,
+		"singleSpaceAccepted": 30,
+		"prettyMultiSpaceAccepted": 30,
+		"forcedRunsObserved": 244,
+		"forceAgreementFailures": 0,
+		"widenedSemanticViolationsCaught": "5/5",
+		"failures": []
+	},
+	"c8ErgonomicComposition": {
+		"passed": true,
+		"intakeOutcome": "enriched",
+		"composition1Outcome": "admitted",
+		"composition2Outcome": "admitted",
+		"singleWordOptionNames": [
+			"agent",
+			"prompt",
+			"contract",
+			"check",
+			"bound",
+			"mode",
+			"schema",
+			"think",
+			"signal"
+		]
+	},
+	"a2LiveMaskedInferProvider": {
+		"armName": "qwen35-masked",
+		"useSchema": true,
+		"easyFirstPassValid": "6/6",
+		"totalHard": 48,
+		"firstPassSuccess": 7,
+		"firstPassFailures": 41,
+		"faultFedRecovered": 18,
+		"faultFedConversionRate": 0.439,
+		"blindRecovered": 0,
+		"blindConversionRate": 0,
+		"deltaPpOverBlind": 43.9,
+		"c5Passed": false,
+		"c6NoHarmPassed": true,
+		"maxCallsSeen": 3,
+		"faultFedP50Ms": 4601.8,
+		"faultFedP95Ms": 7783.1,
+		"blindP50Ms": 5148.1,
+		"blindP95Ms": 6613.3,
+		"perContract": {
+			"schedule": {
+				"total": 16,
+				"fpFail": 13,
+				"faultRec": 4,
+				"blindRec": 0
+			},
+			"mixture": {
+				"total": 16,
+				"fpFail": 16,
+				"faultRec": 14,
+				"blindRec": 0
+			},
+			"allocation": {
+				"total": 16,
+				"fpFail": 12,
+				"faultRec": 0,
+				"blindRec": 0
+			}
+		},
+		"itemTrace": [
+			{
+				"id": "sched-hard-0",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (250) must be strictly greater than start (312)",
+					"duration (62) must equal end - start (250 - 312)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7008.44,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4654.503
+			},
+			{
+				"id": "mix-hard-0",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3410.289,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4808.656
+			},
+			{
+				"id": "alloc-hard-0",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5557.494,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4216.873
+			},
+			{
+				"id": "sched-hard-1",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (60) must equal end - start (300 - 260)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5951.587,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4555.632
+			},
+			{
+				"id": "mix-hard-1",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (8.5): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3120.83,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4256.889
+			},
+			{
+				"id": "alloc-hard-1",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1615.876
+			},
+			{
+				"id": "sched-hard-2",
+				"contract": "schedule",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1602.581
+			},
+			{
+				"id": "mix-hard-2",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (4): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3097.146,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4492.264
+			},
+			{
+				"id": "alloc-hard-2",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (800) must equal budget (750)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7349.332,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5924.254
+			},
+			{
+				"id": "sched-hard-3",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (208) must equal end - start (343 - 154)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 4181.135,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5470.043
+			},
+			{
+				"id": "mix-hard-3",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (14.9) must be within [0, 14]",
+					"acidic (true) conflicts with ph (14.9): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7269.693,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5742.999
+			},
+			{
+				"id": "alloc-hard-3",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (895) must equal budget (858)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 10641.459,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5676.216
+			},
+			{
+				"id": "sched-hard-4",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (229) must be strictly greater than start (270)",
+					"duration (41) must equal end - start (229 - 270)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 4138.911,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4968.537
+			},
+			{
+				"id": "mix-hard-4",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3211.335,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4847.162
+			},
+			{
+				"id": "alloc-hard-4",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5400.493,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4714.864
+			},
+			{
+				"id": "sched-hard-5",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (100) must equal end - start (260 - 180)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6761.436,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5314.274
+			},
+			{
+				"id": "mix-hard-5",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (9.8): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3685.443,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5549.655
+			},
+			{
+				"id": "alloc-hard-5",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1607.492
+			},
+			{
+				"id": "sched-hard-6",
+				"contract": "schedule",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1875.147
+			},
+			{
+				"id": "mix-hard-6",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (3.1): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3766.882,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5451.219
+			},
+			{
+				"id": "alloc-hard-6",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (700) must equal budget (750)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6944.876,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 6373.439
+			},
+			{
+				"id": "sched-hard-7",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (134) must equal end - start (333 - 218)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6839.01,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5207.075
+			},
+			{
+				"id": "mix-hard-7",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (-1.6) must be within [0, 14]",
+					"acidic (false) conflicts with ph (-1.6): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 4601.768,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5926.029
+			},
+			{
+				"id": "alloc-hard-7",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (767) must equal budget (796)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7783.134,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 6634.735
+			},
+			{
+				"id": "sched-hard-8",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (181) must be strictly greater than start (214)",
+					"duration (33) must equal end - start (181 - 214)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 4460.278,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5246.375
+			},
+			{
+				"id": "mix-hard-8",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3802.025,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5436.082
+			},
+			{
+				"id": "alloc-hard-8",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5304.98,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 3443.498
+			},
+			{
+				"id": "sched-hard-9",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (90) must equal end - start (230 - 160)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5294.478,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4165.838
+			},
+			{
+				"id": "mix-hard-9",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (8.4): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3683.163,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4943.045
+			},
+			{
+				"id": "alloc-hard-9",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1391.929
+			},
+			{
+				"id": "sched-hard-10",
+				"contract": "schedule",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1392.819
+			},
+			{
+				"id": "mix-hard-10",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (6.4): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3299.328,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5225.396
+			},
+			{
+				"id": "alloc-hard-10",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (700) must equal budget (650)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7385.095,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 6613.264
+			},
+			{
+				"id": "sched-hard-11",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (122) must equal end - start (244 - 141)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6091.169,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4623.069
+			},
+			{
+				"id": "mix-hard-11",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (16.3) must be within [0, 14]",
+					"acidic (true) conflicts with ph (16.3): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6706.804,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4382.276
+			},
+			{
+				"id": "alloc-hard-11",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (871) must equal budget (834)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5706.824,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5276.98
+			},
+			{
+				"id": "sched-hard-12",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (258) must be strictly greater than start (344)",
+					"duration (86) must equal end - start (258 - 344)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 9301.701,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 6731.087
+			},
+			{
+				"id": "mix-hard-12",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 4710.057,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 6470.544
+			},
+			{
+				"id": "alloc-hard-12",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7006.342,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5333.637
+			},
+			{
+				"id": "sched-hard-13",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (100) must equal end - start (320 - 240)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 7443.835,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4875.455
+			},
+			{
+				"id": "mix-hard-13",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (9.2): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3136.971,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4512.56
+			},
+			{
+				"id": "alloc-hard-13",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1205.501
+			},
+			{
+				"id": "sched-hard-14",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (75) must equal end - start (199 - 125)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5816.781,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4880.835
+			},
+			{
+				"id": "mix-hard-14",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (3.2): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3383.505,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4675.757
+			},
+			{
+				"id": "alloc-hard-14",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (800) must equal budget (850)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6177.788,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5503.055
+			},
+			{
+				"id": "sched-hard-15",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (218) must equal end - start (521 - 322)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3825.513,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4441.848
+			},
+			{
+				"id": "mix-hard-15",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (-1.1) must be within [0, 14]",
+					"acidic (false) conflicts with ph (-1.1): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3635.692,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5148.091
+			},
+			{
+				"id": "alloc-hard-15",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (880) must equal budget (909)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6741.428,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4958.054
+			}
+		]
+	},
+	"a2LiveUnmaskedControl": {
+		"armName": "qwen35-unmasked",
+		"useSchema": false,
+		"easyFirstPassValid": "6/6",
+		"totalHard": 48,
+		"firstPassSuccess": 7,
+		"firstPassFailures": 41,
+		"faultFedRecovered": 18,
+		"faultFedConversionRate": 0.439,
+		"blindRecovered": 0,
+		"blindConversionRate": 0,
+		"deltaPpOverBlind": 43.9,
+		"c5Passed": false,
+		"c6NoHarmPassed": true,
+		"maxCallsSeen": 3,
+		"faultFedP50Ms": 3535.9,
+		"faultFedP95Ms": 6813.6,
+		"blindP50Ms": 4871.8,
+		"blindP95Ms": 5778,
+		"perContract": {
+			"schedule": {
+				"total": 16,
+				"fpFail": 13,
+				"faultRec": 4,
+				"blindRec": 0
+			},
+			"mixture": {
+				"total": 16,
+				"fpFail": 16,
+				"faultRec": 14,
+				"blindRec": 0
+			},
+			"allocation": {
+				"total": 16,
+				"fpFail": 12,
+				"faultRec": 0,
+				"blindRec": 0
+			}
+		},
+		"itemTrace": [
+			{
+				"id": "sched-hard-0",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (250) must be strictly greater than start (312)",
+					"duration (62) must equal end - start (250 - 312)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5845.998,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4575.08
+			},
+			{
+				"id": "mix-hard-0",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3238.444,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5168.302
+			},
+			{
+				"id": "alloc-hard-0",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 4769.912,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 3939.56
+			},
+			{
+				"id": "sched-hard-1",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (60) must equal end - start (300 - 260)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5441.583,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4597.156
+			},
+			{
+				"id": "mix-hard-1",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (8.5): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 2978.188,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4564.182
+			},
+			{
+				"id": "alloc-hard-1",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1173.692
+			},
+			{
+				"id": "sched-hard-2",
+				"contract": "schedule",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1209.295
+			},
+			{
+				"id": "mix-hard-2",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (4): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3002.716,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4710.107
+			},
+			{
+				"id": "alloc-hard-2",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (800) must equal budget (750)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6001.169,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5050.778
+			},
+			{
+				"id": "sched-hard-3",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (208) must equal end - start (343 - 154)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3271.931,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4579.638
+			},
+			{
+				"id": "mix-hard-3",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (14.9) must be within [0, 14]",
+					"acidic (true) conflicts with ph (14.9): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6219.796,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4861.568
+			},
+			{
+				"id": "alloc-hard-3",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (895) must equal budget (858)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5799.767,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5532.988
+			},
+			{
+				"id": "sched-hard-4",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (229) must be strictly greater than start (270)",
+					"duration (41) must equal end - start (229 - 270)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3138.794,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4803.017
+			},
+			{
+				"id": "mix-hard-4",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3506.657,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5473.088
+			},
+			{
+				"id": "alloc-hard-4",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5223.264,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4071.404
+			},
+			{
+				"id": "sched-hard-5",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (100) must equal end - start (260 - 180)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5666.512,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5380.285
+			},
+			{
+				"id": "mix-hard-5",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (9.8): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3149.145,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5030.004
+			},
+			{
+				"id": "alloc-hard-5",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1192.442
+			},
+			{
+				"id": "sched-hard-6",
+				"contract": "schedule",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1129.187
+			},
+			{
+				"id": "mix-hard-6",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (3.1): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3535.889,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5778.023
+			},
+			{
+				"id": "alloc-hard-6",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (700) must equal budget (750)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6813.633,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5978.79
+			},
+			{
+				"id": "sched-hard-7",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (134) must equal end - start (333 - 218)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6474.297,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5706.609
+			},
+			{
+				"id": "mix-hard-7",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (-1.6) must be within [0, 14]",
+					"acidic (false) conflicts with ph (-1.6): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 4028.461,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5409.164
+			},
+			{
+				"id": "alloc-hard-7",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (767) must equal budget (796)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6195.041,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5139.808
+			},
+			{
+				"id": "sched-hard-8",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (181) must be strictly greater than start (214)",
+					"duration (33) must equal end - start (181 - 214)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3070.069,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4748.816
+			},
+			{
+				"id": "mix-hard-8",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3205.749,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4832.38
+			},
+			{
+				"id": "alloc-hard-8",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5006.61,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 3873.572
+			},
+			{
+				"id": "sched-hard-9",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (90) must equal end - start (230 - 160)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5490.378,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4370.507
+			},
+			{
+				"id": "mix-hard-9",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (8.4): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3161.214,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5683.387
+			},
+			{
+				"id": "alloc-hard-9",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1245.873
+			},
+			{
+				"id": "sched-hard-10",
+				"contract": "schedule",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1136.396
+			},
+			{
+				"id": "mix-hard-10",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (6.4): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3302.194,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5699.168
+			},
+			{
+				"id": "alloc-hard-10",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (700) must equal budget (650)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6838.39,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 6524.325
+			},
+			{
+				"id": "sched-hard-11",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (122) must equal end - start (244 - 141)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6336.066,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5489.428
+			},
+			{
+				"id": "mix-hard-11",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (16.3) must be within [0, 14]",
+					"acidic (true) conflicts with ph (16.3): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 6958.756,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5076.022
+			},
+			{
+				"id": "alloc-hard-11",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (871) must equal budget (834)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5849.346,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4980.352
+			},
+			{
+				"id": "sched-hard-12",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"end (258) must be strictly greater than start (344)",
+					"duration (86) must equal end - start (258 - 344)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5597.771,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4614.813
+			},
+			{
+				"id": "mix-hard-12",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (7): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3292.133,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4759.704
+			},
+			{
+				"id": "alloc-hard-12",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"tranches must contain at least 2 integer items (received 1)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 4843.912,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 3797.731
+			},
+			{
+				"id": "sched-hard-13",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (100) must equal end - start (320 - 240)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5718.429,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4719.728
+			},
+			{
+				"id": "mix-hard-13",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (true) conflicts with ph (9.2): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3193.31,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4871.844
+			},
+			{
+				"id": "alloc-hard-13",
+				"contract": "allocation",
+				"firstPassOk": true,
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 1,
+				"wallMs": 1149.579
+			},
+			{
+				"id": "sched-hard-14",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (75) must equal end - start (199 - 125)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5414.67,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4535.867
+			},
+			{
+				"id": "mix-hard-14",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"acidic (false) conflicts with ph (3.2): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3151.558,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4864.559
+			},
+			{
+				"id": "alloc-hard-14",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (800) must equal budget (850)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5984.99,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4901.656
+			},
+			{
+				"id": "sched-hard-15",
+				"contract": "schedule",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"duration (218) must equal end - start (521 - 322)"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 2973.874,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4510.294
+			},
+			{
+				"id": "mix-hard-15",
+				"contract": "mixture",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"ph (-1.1) must be within [0, 14]",
+					"acidic (false) conflicts with ph (-1.1): acidic is true iff ph < 7"
+				],
+				"faultFedOutcome": "admitted",
+				"faultFedCalls": 2,
+				"faultFedWallMs": 3329.479,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 4931.884
+			},
+			{
+				"id": "alloc-hard-15",
+				"contract": "allocation",
+				"firstPassOk": false,
+				"firstPassFaults": [
+					"sum(tranches) (880) must equal budget (909)"
+				],
+				"faultFedOutcome": "refused",
+				"faultFedCalls": 3,
+				"faultFedWallMs": 5994.176,
+				"blindOutcome": "refused",
+				"blindCalls": 3,
+				"blindWallMs": 5105.09
+			}
+		]
+	}
+}

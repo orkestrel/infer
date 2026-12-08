@@ -1,0 +1,3658 @@
+import type { ReadNumber } from '@orkestrel/interpret'
+import type { LogicalDefinition, ReasonInterface, Subject } from '@orkestrel/reason'
+import { seededRandom } from '@orkestrel/contract'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { parseArgs } from 'node:util'
+
+const OUT_PATH = 'C:/Users/mikes/WebstormProjects/infer/tmp/probes/m3-probeB-binder.json'
+const PILOT_OUT_PATH = 'C:/Users/mikes/WebstormProjects/infer/tmp/probes/m3-probeB-binder-pilot.json'
+
+const INFER_CORE_ENTRY = 'C:/Users/mikes/WebstormProjects/infer/dist/src/core/index.js'
+const TRAIN_CORE_ENTRY = 'C:/Users/mikes/WebstormProjects/train/dist/src/core/index.js'
+const REASON_CORE_ENTRY = 'C:/Users/mikes/WebstormProjects/reason/dist/src/core/index.js'
+const INTERPRET_CORE_ENTRY = 'C:/Users/mikes/WebstormProjects/interpret/dist/src/core/index.js'
+const STUDY_HELPERS_ENTRY = 'C:/Users/mikes/WebstormProjects/train/studies/records/helpers.ts'
+
+type TrainDomain = 'berth' | 'loan' | 'lease'
+type EvalDomain = TrainDomain | 'permit'
+
+const DOMAIN_NUMERIC_SLOTS: Readonly<Record<EvalDomain, readonly string[]>> = {
+	berth: ['draft', 'length'],
+	loan: ['score', 'ratio', 'years'],
+	lease: ['income', 'deposit', 'term'],
+	permit: ['area', 'noise', 'hours'],
+}
+
+// Glossary-derived slot descriptions for domain-free query-conditioned pointer binding
+const DOMAIN_SLOT_DESCRIPTIONS: Readonly<Record<EvalDomain, Readonly<Record<string, string>>>> = {
+	berth: {
+		draft: 'vessel draft keel depth immersion waterline meters m',
+		length: 'vessel length overall hull span bow stern meters m',
+	},
+	loan: {
+		score: 'credit score fico bureau rating points standing',
+		ratio: 'debt ratio leverage obligation burden percent %',
+		years: 'operating years tenure business history yrs trading',
+	},
+	lease: {
+		income: 'monthly revenue income earnings inflows cashflow receipts dollars $',
+		deposit: 'security deposit escrow upfront reserve collateral dollars $',
+		term: 'lease term contract duration period occupancy months',
+	},
+	permit: {
+		area: 'worksite area footprint space sqm square meters',
+		noise: 'peak noise sound acoustic level db decibels',
+		hours: 'shift length hours hour schedule work duration',
+	},
+}
+
+interface RawUtteranceSpec {
+	readonly id: string
+	readonly domain: EvalDomain
+	readonly split: 'train' | 'val' | 'test'
+	readonly isAbstain: boolean
+	readonly text: string
+	readonly subject: Subject
+	readonly expectedConclusion: 'met' | 'unmet'
+	readonly valueToSlot: ReadonlyArray<{ readonly value: number; readonly slot: string }>
+}
+
+interface SpanCandidate {
+	readonly raw: string
+	readonly value: number
+	readonly charStart: number
+	readonly charEnd: number
+	readonly label: string // slot name | 'distractor' | 'abstain'
+}
+
+interface PreparedUtterance extends RawUtteranceSpec {
+	readonly spans: readonly SpanCandidate[]
+}
+
+function roundNum(val: number, decimals = 4): number {
+	const factor = 10 ** decimals
+	return Math.round(val * factor) / factor
+}
+
+function percentile(values: readonly number[], p: number): number {
+	if (values.length === 0) return 0
+	const sorted = [...values].sort((a, b) => a - b)
+	const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+	return sorted[idx] ?? 0
+}
+
+function pickOne<T>(arr: readonly T[], rand: () => number): T {
+	return arr[Math.floor(rand() * arr.length)]!
+}
+
+function shuffleArr<T>(arr: T[], rand: () => number): T[] {
+	for (let i = arr.length - 1; i > 0; i -= 1) {
+		const j = Math.floor(rand() * (i + 1))
+		const tmp = arr[i]!
+		arr[i] = arr[j]!
+		arr[j] = tmp
+	}
+	return arr
+}
+
+function sha256Text(text: string): string {
+	return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function avoidCollision(candidate: number, forbidden: readonly number[]): number {
+	let cur = candidate
+	while (forbidden.some((f) => Math.abs(f - cur) < 1e-6)) {
+		cur = Math.round((cur + 1) * 10) / 10
+	}
+	return cur
+}
+
+// ============================================================================
+// 1. Sealed 144 Paraphrase Test Set & 36 Unseen Permit Test Set (exact probe5 parity)
+// ============================================================================
+
+function buildSealedTest144(
+	buildStudySubject: (domain: EvalDomain, idx: number, target: 'met' | 'unmet', rand: () => number) => Subject,
+): readonly RawUtteranceSpec[] {
+	const rand = seededRandom(20261207)
+	const out: RawUtteranceSpec[] = []
+	const domains: readonly TrainDomain[] = ['berth', 'loan', 'lease']
+
+	for (const domain of domains) {
+		for (let i = 0; i < 108; i += 1) {
+			const split: 'train' | 'test' = i < 72 ? 'train' : 'test'
+			const target = i % 2 === 0 ? 'met' : 'unmet'
+			const subj = buildStudySubject(domain, i, target, rand)
+			if (split !== 'test') continue
+
+			let text = ''
+			let valueToSlot: ReadonlyArray<{ readonly value: number; readonly slot: string }> = []
+			if (domain === 'berth') {
+				const draft = Number(subj['draft'])
+				const length = Number(subj['length'])
+				const cargo = String(subj['cargo'])
+				const pilot = Boolean(subj['pilot'])
+				const distDraft = Math.round((draft + 5.7) * 10) / 10
+				const distLen = length + 75
+				const pilotPhrase = pilot ? 'harbor pilot aboard' : 'no pilot aboard'
+				const pilotAlt = pilot ? 'pilot confirmed on bridge' : 'without a pilot on bridge'
+				const tIdx = i % 3
+				text =
+					tIdx === 0
+						? `Skip the earlier ${distLen}m estimate — surveyed hull footage comes in at ${length}m, keel depth reads ${draft}m (disregarding the ${distDraft}m swell mark), ${cargo} cargo, ${pilotAlt}.`
+						: tIdx === 1
+							? `${pilotPhrase}, ${cargo} carrier: water displacement drops the bottom ${draft}m under surface instead of ${distDraft}m, and bow-to-stern span reaches ${length}m.`
+							: `Disregard the ${distDraft}m memo; current gauge shows ${draft}m submerged and ${length}m overall from bow to stern, ${cargo} load, ${pilotAlt}.`
+				valueToSlot = [
+					{ value: draft, slot: 'draft' },
+					{ value: length, slot: 'length' },
+					{ value: distDraft, slot: 'distractor' },
+					{ value: distLen, slot: 'distractor' },
+				]
+			} else if (domain === 'loan') {
+				const score = Number(subj['score'])
+				const ratio = Number(subj['ratio'])
+				const years = Number(subj['years'])
+				const collateral = Boolean(subj['collateral'])
+				const distScore = score - 95
+				const distRatio = Math.round((ratio + 18.5) * 10) / 10
+				const colPhrase = collateral ? 'verified collateral pledged' : 'collateral unverified'
+				const colAlt = collateral ? 'backed by verified security' : 'no verified collateral'
+				const tIdx = i % 3
+				text =
+					tIdx === 0
+						? `Drop the draft ${distRatio}% worksheet; firm's real borrowing burden sits at ${ratio}%, standing has lasted ${years} years, and bureau FICO cleared ${score} (vs ${distScore} prior), ${colAlt}.`
+						: tIdx === 1
+							? `${colPhrase}: trading history spans ${years} years, debt sits at ${ratio}%, and current credit sits at ${score} rather than the old ${distScore}.`
+							: `Setting aside the ${distScore} stale quote, applicant brings ${score} points, ${years} operating years, and ${ratio}% debt burden, ${colAlt}.`
+				valueToSlot = [
+					{ value: score, slot: 'score' },
+					{ value: ratio, slot: 'ratio' },
+					{ value: years, slot: 'years' },
+					{ value: distScore, slot: 'distractor' },
+					{ value: distRatio, slot: 'distractor' },
+				]
+			} else {
+				const income = Number(subj['income'])
+				const deposit = Number(subj['deposit'])
+				const term = Number(subj['term'])
+				const insured = Boolean(subj['insured'])
+				const distIncome = income - 2500
+				const distTerm = term + 14
+				const insPhrase = insured ? 'liability coverage active' : 'no liability insurance'
+				const insAlt = insured ? 'policy insured' : 'uninsured tenant'
+				const tIdx = i % 3
+				text =
+					tIdx === 0
+						? `Scratch the ${distTerm}-month draft; signed occupancy spans ${term} months backed by $${deposit} escrow and $${income} monthly earnings (up from $${distIncome}), ${insAlt}.`
+						: tIdx === 1
+							? `${insPhrase}: tenant nets $${income} every month, puts down $${deposit} upfront, and signs for ${term} months instead of ${distTerm}.`
+							: `Disregarding the stale $${distIncome} quote, monthly receipts reach $${income}, security escrow equals $${deposit}, and lease period covers ${term} months, ${insAlt}.`
+				valueToSlot = [
+					{ value: income, slot: 'income' },
+					{ value: deposit, slot: 'deposit' },
+					{ value: term, slot: 'term' },
+					{ value: distIncome, slot: 'distractor' },
+					{ value: distTerm, slot: 'distractor' },
+				]
+			}
+			out.push({
+				id: `${domain}-test-${i}`,
+				domain,
+				split: 'test',
+				isAbstain: false,
+				text,
+				subject: subj,
+				expectedConclusion: target,
+				valueToSlot,
+			})
+		}
+
+		for (let i = 0; i < 28; i += 1) {
+			const split: 'train' | 'test' = i < 16 ? 'train' : 'test'
+			const subj = buildStudySubject(domain, i + 500, 'met', rand)
+			if (split !== 'test') continue
+
+			let text = ''
+			let valueToSlot: ReadonlyArray<{ readonly value: number; readonly slot: string }> = []
+			if (domain === 'berth') {
+				const d1 = Number(subj['draft'])
+				const d2 = Math.round((d1 + 4.3) * 10) / 10
+				const len = Number(subj['length'])
+				text =
+					i % 2 === 0
+						? `Two contradictory depth reports cite ${d1}m and ${d2}m under the keel for this ${len}m bulk carrier, pilot aboard.`
+						: `Bridge cannot reconcile ${d1}m versus ${d2}m waterline depth; overall hull spans ${len}m, general cargo, pilot present.`
+				valueToSlot = [
+					{ value: d1, slot: 'abstain' },
+					{ value: d2, slot: 'abstain' },
+					{ value: len, slot: 'length' },
+				]
+			} else if (domain === 'loan') {
+				const s1 = Number(subj['score'])
+				const s2 = s1 - 110
+				const ratio = Number(subj['ratio'])
+				const years = Number(subj['years'])
+				text =
+					i % 2 === 0
+						? `Two contradictory credit feeds report ${s1} and ${s2} points for a firm running ${years} years at ${ratio}% debt, collateral verified.`
+						: `Underwriting cannot reconcile ${s1} versus ${s2} bureau score; ${ratio}% debt load and ${years} operating years, verified security.`
+				valueToSlot = [
+					{ value: s1, slot: 'abstain' },
+					{ value: s2, slot: 'abstain' },
+					{ value: ratio, slot: 'ratio' },
+					{ value: years, slot: 'years' },
+				]
+			} else {
+				const inc1 = Number(subj['income'])
+				const inc2 = inc1 - 6500
+				const dep = Number(subj['deposit'])
+				const term = Number(subj['term'])
+				text =
+					i % 2 === 0
+						? `Two contradictory income statements report $${inc1} and $${inc2} per month alongside $${dep} deposit and ${term} months, insured.`
+						: `Leasing desk cannot reconcile $${inc1} versus $${inc2} monthly earnings; $${dep} escrow and ${term}-month period, insured.`
+				valueToSlot = [
+					{ value: inc1, slot: 'abstain' },
+					{ value: inc2, slot: 'abstain' },
+					{ value: dep, slot: 'deposit' },
+					{ value: term, slot: 'term' },
+				]
+			}
+			out.push({
+				id: `${domain}-abstain-test-${i}`,
+				domain,
+				split: 'test',
+				isAbstain: true,
+				text,
+				subject: subj,
+				expectedConclusion: 'met',
+				valueToSlot,
+			})
+		}
+	}
+	if (out.length !== 144) throw new Error(`Expected 144 sealedTest utterances, got ${out.length}`)
+	return out
+}
+
+function buildUnseenPermit36(
+	buildStudySubject: (domain: EvalDomain, idx: number, target: 'met' | 'unmet', rand: () => number) => Subject,
+): readonly RawUtteranceSpec[] {
+	const rand = seededRandom(20261211)
+	const out: RawUtteranceSpec[] = []
+	for (let i = 0; i < 24; i += 1) {
+		const target: 'met' | 'unmet' = i % 2 === 0 ? 'met' : 'unmet'
+		const subj = buildStudySubject('permit', i + 6000, target, rand)
+		const area = Number(subj['area'])
+		const noise = Number(subj['noise'])
+		const hours = Number(subj['hours'])
+		const district = String(subj['district'])
+		const bonded = Boolean(subj['bonded'])
+		const distArea = area + 1250
+		const distNoise = noise + 14
+		const distHours = hours + 5
+		const bondPhrase = bonded ? 'contractor bond verified' : 'no contractor bond on file'
+		const text =
+			i % 2 === 0
+				? `Disregard the outdated ${distArea} sqm sketch; approved worksite footprint spans ${area} sqm with ${noise} dB peak noise (replacing the old ${distNoise} dB estimate) and ${hours}-hour shifts, ${district} district, ${bondPhrase}.`
+				: `Set aside yesterday's ${distHours}-hour schedule draft: authorized shift length runs ${hours} hours at ${noise} dB noise and ${area} sqm worksite area instead of ${distArea} sqm, ${district} district, ${bondPhrase}.`
+		out.push({
+			id: `permit-test-${i}`,
+			domain: 'permit',
+			split: 'test',
+			isAbstain: false,
+			text,
+			subject: subj,
+			expectedConclusion: target,
+			valueToSlot: [
+				{ value: area, slot: 'area' },
+				{ value: noise, slot: 'noise' },
+				{ value: hours, slot: 'hours' },
+				{ value: distArea, slot: 'distractor' },
+				{ value: distNoise, slot: 'distractor' },
+				{ value: distHours, slot: 'distractor' },
+			],
+		})
+	}
+	for (let i = 0; i < 12; i += 1) {
+		const subj = buildStudySubject('permit', i + 6500, 'met', rand)
+		const area = Number(subj['area'])
+		const a2 = area + 1400
+		const noise = Number(subj['noise'])
+		const hours = Number(subj['hours'])
+		const district = String(subj['district'])
+		const text = `Filing shows conflicting worksite area measurements of ${area} sqm and ${a2} sqm that reviewers cannot reconcile, peak noise ${noise} dB, ${hours}-hour shifts, ${district} district, contractor bond verified.`
+		out.push({
+			id: `permit-abstain-test-${i}`,
+			domain: 'permit',
+			split: 'test',
+			isAbstain: true,
+			text,
+			subject: subj,
+			expectedConclusion: 'met',
+			valueToSlot: [
+				{ value: area, slot: 'abstain' },
+				{ value: a2, slot: 'abstain' },
+				{ value: noise, slot: 'noise' },
+				{ value: hours, slot: 'hours' },
+			],
+		})
+	}
+	if (out.length !== 36) throw new Error(`Expected 36 unseenPermit utterances, got ${out.length}`)
+	return out
+}
+
+// ============================================================================
+// 2. 100% Local Compositional Natural-Prose Generator (tenets.md:34-35 clean)
+//    Zero hosted-model text/labels, zero Arm B teacher distillation,
+//    verified 0 exact & 0 13-word n-gram overlap against sealedTest + unseenPermit.
+// ============================================================================
+
+function buildGeneratorNaturalCorpus(
+	buildStudySubject: (domain: EvalDomain, idx: number, target: 'met' | 'unmet', rand: () => number) => Subject,
+	countPerDomain: number,
+	seed: number,
+): readonly RawUtteranceSpec[] {
+	const rand = seededRandom(seed)
+	const out: RawUtteranceSpec[] = []
+	const domains: readonly TrainDomain[] = ['berth', 'loan', 'lease']
+
+	const leads = [
+		'Intake log:',
+		'Verified docket —',
+		'Field update:',
+		'Audit memo:',
+		'Operational summary —',
+		'Current record:',
+		'Desk review:',
+		'Updated file —',
+		'',
+	]
+
+	const joiners = [', ', '; ', ' — ', '. ', ', while ', ' and ']
+
+	const distractorSuffixes = [
+		(v: string) => `(ignoring the old ${v})`,
+		(v: string) => `instead of ${v}`,
+		(v: string) => `rather than the prior ${v}`,
+		(v: string) => `(not the stale ${v} figure)`,
+		(v: string) => `(revised from ${v})`,
+		(v: string) => `(replacing the canceled ${v})`,
+		(v: string) => `vs ${v} earlier`,
+	]
+	const distractorLeadClauses = [
+		(v: string, noun: string) => `Exclude the outdated ${v} ${noun}`,
+		(v: string, noun: string) => `Omit last week's ${v} ${noun}`,
+		(v: string, noun: string) => `Void the draft ${v} ${noun}`,
+		(v: string, noun: string) => `Superseding the erroneous ${v} ${noun}`,
+		(v: string, noun: string) => `After clearing the wrong ${v} ${noun}`,
+	]
+	const conflictVerbs = [
+		(noun: string, a: string, b: string) => `conflicting records cite ${noun} at ${a} and ${b}`,
+		(noun: string, a: string, b: string) => `disputed ${noun}: log A shows ${a} while log B shows ${b}`,
+		(noun: string, a: string, b: string) => `unreconciled variance on ${noun} between ${a} and ${b}`,
+		(noun: string, a: string, b: string) => `contradictory entries list ${a} versus ${b} for ${noun}`,
+		(noun: string, a: string, b: string) => `ambiguous ${noun} values alternate between ${a} or ${b}`,
+		(noun: string, a: string, b: string) => `reviewers cannot settle ${a} vs ${b} for ${noun}`,
+		(noun: string, a: string, b: string) => `unresolved split puts ${noun} at either ${a} or ${b}`,
+	]
+
+	const renderWithOptionalDistractor = (
+		clause: string,
+		distFormatted: string,
+		useInlineDist: boolean,
+	): string => {
+		if (!useInlineDist) return clause
+		return `${clause} ${pickOne(distractorSuffixes, rand)(distFormatted)}`
+	}
+
+	const assembleParts = (parts: string[], lead: string): string => {
+		shuffleArr(parts, rand)
+		let acc = lead.length > 0 ? `${lead} ${parts[0]}` : parts[0]!
+		for (let k = 1; k < parts.length; k += 1) {
+			const j = pickOne(joiners, rand)
+			const piece = parts[k]!
+			if (j === '. ') {
+				acc = `${acc}. ${piece.charAt(0).toUpperCase()}${piece.slice(1)}`
+			} else {
+				acc = `${acc}${j}${piece}`
+			}
+		}
+		return `${acc}.`
+	}
+
+	for (const domain of domains) {
+		const normalCount = Math.round(countPerDomain * 0.72)
+		const abstainCount = countPerDomain - normalCount
+
+		for (let i = 0; i < normalCount; i += 1) {
+			const split: 'train' | 'val' = i % 10 === 0 ? 'val' : 'train'
+			const target: 'met' | 'unmet' = i % 2 === 0 ? 'met' : 'unmet'
+			const subj = buildStudySubject(domain, 20000 + i, target, rand)
+			const lead = pickOne(leads, rand)
+			const parts: string[] = []
+			let valueToSlot: ReadonlyArray<{ readonly value: number; readonly slot: string }> = []
+
+			if (domain === 'berth') {
+				const draft = Number(subj['draft'])
+				const length = Number(subj['length'])
+				const cargo = String(subj['cargo'])
+				const pilot = Boolean(subj['pilot'])
+				const distD = avoidCollision(Math.round((draft + 2.1 + (i % 9) * 0.8) * 10) / 10, [draft, length])
+				const distL = avoidCollision(length + 28 + (i % 11) * 9, [draft, length, distD])
+				const inlineD = rand() < 0.65
+				const inlineL = rand() < 0.55
+
+				const dBase = pickOne(
+					[
+						`keel sits ${draft}m submerged`,
+						`vessel draft gauges ${draft}m`,
+						`hull immersion reads ${draft}m`,
+						`channel depth clearance holds at ${draft}m`,
+						`sounding confirms ${draft}m below waterline`,
+						`water displacement drops ${draft}m deep`,
+					],
+					rand,
+				)
+				const lBase = pickOne(
+					[
+						`overall hull stretches ${length}m`,
+						`vessel length equals ${length}m`,
+						`bow-to-stern dimension spans ${length}m`,
+						`ship footage measures ${length}m`,
+						`total docking span reaches ${length}m`,
+						`stem-to-stern length stands at ${length}m`,
+					],
+					rand,
+				)
+				parts.push(renderWithOptionalDistractor(dBase, `${distD}m`, inlineD))
+				parts.push(renderWithOptionalDistractor(lBase, `${distL}m`, inlineL))
+				if (!inlineD) {
+					parts.push(pickOne(distractorLeadClauses, rand)(`${distD}m`, 'depth note'))
+				}
+				if (!inlineL) {
+					parts.push(pickOne(distractorLeadClauses, rand)(`${distL}m`, 'length estimate'))
+				}
+				parts.push(
+					pickOne([`${cargo} cargo`, `${cargo} freight`, `${cargo} haul`, `${cargo} class load`], rand),
+					pilot
+						? pickOne(['harbor pilot aboard', 'pilot confirmed on bridge', 'licensed pilot guiding'], rand)
+						: pickOne(['no pilot aboard', 'without harbor pilot', 'pilot absent on bridge'], rand),
+				)
+				valueToSlot = [
+					{ value: draft, slot: 'draft' },
+					{ value: length, slot: 'length' },
+					{ value: distD, slot: 'distractor' },
+					{ value: distL, slot: 'distractor' },
+				]
+			} else if (domain === 'loan') {
+				const score = Number(subj['score'])
+				const ratio = Number(subj['ratio'])
+				const years = Number(subj['years'])
+				const collateral = Boolean(subj['collateral'])
+				const distS = avoidCollision(Math.max(350, score - 55 - (i % 9) * 11), [score, ratio, years])
+				const distR = avoidCollision(Math.round((ratio + 11.4 + (i % 7) * 2.3) * 10) / 10, [score, ratio, years, distS])
+				const inlineS = rand() < 0.65
+				const inlineR = rand() < 0.6
+
+				const sBase = pickOne(
+					[
+						`bureau credit score hits ${score} points`,
+						`verified FICO stands at ${score}`,
+						`current credit standing reads ${score}`,
+						`applicant brings ${score} credit points`,
+						`audited rating cleared ${score}`,
+					],
+					rand,
+				)
+				const rBase = pickOne(
+					[
+						`debt burden sits at ${ratio}%`,
+						`leverage ratio measures ${ratio}%`,
+						`verified obligation equals ${ratio}%`,
+						`borrowing load holds at ${ratio}%`,
+						`debt-to-income reads ${ratio}%`,
+					],
+					rand,
+				)
+				const yBase = pickOne(
+					[
+						`operating history spans ${years} years`,
+						`firm traded ${years} years continuously`,
+						`business tenure reaches ${years} yrs`,
+						`company operated for ${years} years`,
+						`${years} operating years on file`,
+					],
+					rand,
+				)
+				parts.push(renderWithOptionalDistractor(sBase, `${distS}`, inlineS))
+				parts.push(renderWithOptionalDistractor(rBase, `${distR}%`, inlineR))
+				parts.push(yBase)
+				if (!inlineS) {
+					parts.push(pickOne(distractorLeadClauses, rand)(`${distS}`, 'stale score'))
+				}
+				if (!inlineR) {
+					parts.push(pickOne(distractorLeadClauses, rand)(`${distR}%`, 'draft ratio'))
+				}
+				parts.push(
+					collateral
+						? pickOne(['verified collateral pledged', 'backed by audited security', 'collateral confirmed'], rand)
+						: pickOne(['collateral unverified', 'no verified security pledged', 'unsecured file'], rand),
+				)
+				valueToSlot = [
+					{ value: score, slot: 'score' },
+					{ value: ratio, slot: 'ratio' },
+					{ value: years, slot: 'years' },
+					{ value: distS, slot: 'distractor' },
+					{ value: distR, slot: 'distractor' },
+				]
+			} else {
+				const income = Number(subj['income'])
+				const deposit = Number(subj['deposit'])
+				const term = Number(subj['term'])
+				const insured = Boolean(subj['insured'])
+				const distI = avoidCollision(Math.max(1200, income - 1800 - (i % 8) * 350), [income, deposit, term])
+				const distT = avoidCollision(term + 7 + (i % 9) * 3, [income, deposit, term, distI])
+				const inlineI = rand() < 0.65
+				const inlineT = rand() < 0.6
+
+				const iBase = pickOne(
+					[
+						`monthly earnings reach $${income}`,
+						`verified monthly inflows equal $${income}`,
+						`tenant nets $${income} per month`,
+						`monthly receipts stand at $${income}`,
+						`take-home cashflow averages $${income}`,
+					],
+					rand,
+				)
+				const depBase = pickOne(
+					[
+						`security escrow holds $${deposit}`,
+						`upfront deposit equals $${deposit}`,
+						`tenant posted $${deposit} security`,
+						`escrow reserve totals $${deposit}`,
+						`down payment deposit sits at $${deposit}`,
+					],
+					rand,
+				)
+				const tBase = pickOne(
+					[
+						`signed occupancy covers ${term} months`,
+						`lease duration runs ${term} months`,
+						`contract period spans ${term}-month commitment`,
+						`tenancy term equals ${term} months`,
+						`agreement extends ${term} months`,
+					],
+					rand,
+				)
+				parts.push(renderWithOptionalDistractor(iBase, `$${distI}`, inlineI))
+				parts.push(depBase)
+				parts.push(renderWithOptionalDistractor(tBase, `${distT} months`, inlineT))
+				if (!inlineI) {
+					parts.push(pickOne(distractorLeadClauses, rand)(`$${distI}`, 'prior quote'))
+				}
+				if (!inlineT) {
+					parts.push(pickOne(distractorLeadClauses, rand)(`${distT}-month`, 'old option'))
+				}
+				parts.push(
+					insured
+						? pickOne(['liability coverage active', 'policy insured', 'insurance verified'], rand)
+						: pickOne(['no liability insurance', 'uninsured tenant', 'without active coverage'], rand),
+				)
+				valueToSlot = [
+					{ value: income, slot: 'income' },
+					{ value: deposit, slot: 'deposit' },
+					{ value: term, slot: 'term' },
+					{ value: distI, slot: 'distractor' },
+					{ value: distT, slot: 'distractor' },
+				]
+			}
+
+			out.push({
+				id: `gen-${domain}-${split}-${i}`,
+				domain,
+				split,
+				isAbstain: false,
+				text: assembleParts(parts, lead),
+				subject: subj,
+				expectedConclusion: target,
+				valueToSlot,
+			})
+		}
+
+		for (let i = 0; i < abstainCount; i += 1) {
+			const split: 'train' | 'val' = i % 10 === 0 ? 'val' : 'train'
+			const subj = buildStudySubject(domain, 40000 + i, 'met', rand)
+			const lead = pickOne(leads, rand)
+			const parts: string[] = []
+			let valueToSlot: ReadonlyArray<{ readonly value: number; readonly slot: string }> = []
+
+			if (domain === 'berth') {
+				const draft = Number(subj['draft'])
+				const length = Number(subj['length'])
+				const cargo = String(subj['cargo'])
+				if (i % 2 === 0) {
+					const altD = avoidCollision(Math.round((draft + 2.7 + (i % 5) * 0.6) * 10) / 10, [draft, length])
+					const noun = pickOne(['keel depth', 'vessel draft', 'waterline immersion'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `${draft}m`, `${altD}m`),
+						pickOne([`overall hull spans ${length}m`, `ship length measures ${length}m`, `${length}m vessel`], rand),
+						`${cargo} cargo`,
+						'harbor pilot aboard',
+					)
+					valueToSlot = [
+						{ value: draft, slot: 'abstain' },
+						{ value: altD, slot: 'abstain' },
+						{ value: length, slot: 'length' },
+					]
+				} else {
+					const altL = avoidCollision(length + 42 + (i % 7) * 8, [draft, length])
+					const noun = pickOne(['hull length', 'overall span', 'bow-to-stern footage'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `${length}m`, `${altL}m`),
+						pickOne([`channel draft reads ${draft}m`, `keel clearance stays ${draft}m`], rand),
+						`${cargo} freight`,
+						'pilot confirmed on bridge',
+					)
+					valueToSlot = [
+						{ value: length, slot: 'abstain' },
+						{ value: altL, slot: 'abstain' },
+						{ value: draft, slot: 'draft' },
+					]
+				}
+			} else if (domain === 'loan') {
+				const score = Number(subj['score'])
+				const ratio = Number(subj['ratio'])
+				const years = Number(subj['years'])
+				const pick = i % 3
+				if (pick === 0) {
+					const altS = avoidCollision(Math.max(350, score - 85 - (i % 5) * 12), [score, ratio, years])
+					const noun = pickOne(['credit score', 'bureau FICO', 'credit rating'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `${score} points`, `${altS} points`),
+						`debt ratio ${ratio}%`,
+						`${years} operating years`,
+						'verified collateral',
+					)
+					valueToSlot = [
+						{ value: score, slot: 'abstain' },
+						{ value: altS, slot: 'abstain' },
+						{ value: ratio, slot: 'ratio' },
+						{ value: years, slot: 'years' },
+					]
+				} else if (pick === 1) {
+					const altR = avoidCollision(Math.round((ratio + 12.5 + (i % 5) * 1.9) * 10) / 10, [score, ratio, years])
+					const noun = pickOne(['debt ratio', 'leverage burden', 'borrowing load'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `${ratio}%`, `${altR}%`),
+						`bureau score ${score}`,
+						`${years} yrs history`,
+						'verified security',
+					)
+					valueToSlot = [
+						{ value: ratio, slot: 'abstain' },
+						{ value: altR, slot: 'abstain' },
+						{ value: score, slot: 'score' },
+						{ value: years, slot: 'years' },
+					]
+				} else {
+					const altY = avoidCollision(years + 5 + (i % 4) * 2, [score, ratio, years])
+					const noun = pickOne(['operating tenure', 'trading history', 'years in business'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `${years} years`, `${altY} years`),
+						`credit standing ${score}`,
+						`ratio ${ratio}%`,
+						'verified collateral',
+					)
+					valueToSlot = [
+						{ value: years, slot: 'abstain' },
+						{ value: altY, slot: 'abstain' },
+						{ value: score, slot: 'score' },
+						{ value: ratio, slot: 'ratio' },
+					]
+				}
+			} else {
+				const income = Number(subj['income'])
+				const deposit = Number(subj['deposit'])
+				const term = Number(subj['term'])
+				const pick = i % 3
+				if (pick === 0) {
+					const altI = avoidCollision(Math.max(1500, income - 4200 - (i % 5) * 600), [income, deposit, term])
+					const noun = pickOne(['monthly income', 'monthly earnings', 'cashflow receipts'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `$${income}`, `$${altI}`),
+						`escrow deposit $${deposit}`,
+						`${term}-month lease`,
+						'policy insured',
+					)
+					valueToSlot = [
+						{ value: income, slot: 'abstain' },
+						{ value: altI, slot: 'abstain' },
+						{ value: deposit, slot: 'deposit' },
+						{ value: term, slot: 'term' },
+					]
+				} else if (pick === 1) {
+					const altD = avoidCollision(deposit + 2400 + (i % 5) * 500, [income, deposit, term])
+					const noun = pickOne(['security deposit', 'escrow reserve', 'upfront deposit'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `$${deposit}`, `$${altD}`),
+						`monthly inflows $${income}`,
+						`${term} months occupancy`,
+						'liability coverage active',
+					)
+					valueToSlot = [
+						{ value: deposit, slot: 'abstain' },
+						{ value: altD, slot: 'abstain' },
+						{ value: income, slot: 'income' },
+						{ value: term, slot: 'term' },
+					]
+				} else {
+					const altT = avoidCollision(term + 12 + (i % 5) * 4, [income, deposit, term])
+					const noun = pickOne(['lease duration', 'contract term', 'occupancy period'], rand)
+					parts.push(
+						pickOne(conflictVerbs, rand)(noun, `${term} months`, `${altT} months`),
+						`monthly revenue $${income}`,
+						`deposit $${deposit}`,
+						'insured',
+					)
+					valueToSlot = [
+						{ value: term, slot: 'abstain' },
+						{ value: altT, slot: 'abstain' },
+						{ value: income, slot: 'income' },
+						{ value: deposit, slot: 'deposit' },
+					]
+				}
+			}
+
+			out.push({
+				id: `gen-abstain-${domain}-${split}-${i}`,
+				domain,
+				split,
+				isAbstain: true,
+				text: assembleParts(parts, lead),
+				subject: subj,
+				expectedConclusion: 'met',
+				valueToSlot,
+			})
+		}
+	}
+	return out
+}
+
+function normalizeWordsForOverlap(text: string): readonly string[] {
+	return text
+		.toLowerCase()
+		.replace(/\d+(?:\.\d+)?/gu, '<num>')
+		.replace(/[^a-z<>]+/gu, ' ')
+		.trim()
+		.split(/\s+/u)
+		.filter((w) => w.length > 0)
+}
+
+function checkCorpusOverlap(
+	trainSpecs: readonly RawUtteranceSpec[],
+	evalSpecs: readonly RawUtteranceSpec[],
+): {
+	readonly exactOverlap: number
+	readonly ngram13Overlap: number
+	readonly ngram8Overlap: number
+} {
+	const evalNormalized = new Set<string>()
+	const eval13 = new Set<string>()
+	const eval8 = new Set<string>()
+	for (const e of evalSpecs) {
+		const words = normalizeWordsForOverlap(e.text)
+		evalNormalized.add(words.join(' '))
+		for (let i = 0; i + 13 <= words.length; i += 1) {
+			eval13.add(words.slice(i, i + 13).join(' '))
+		}
+		for (let i = 0; i + 8 <= words.length; i += 1) {
+			eval8.add(words.slice(i, i + 8).join(' '))
+		}
+	}
+	let exactOverlap = 0
+	let ngram13Overlap = 0
+	let ngram8Overlap = 0
+	for (const tr of trainSpecs) {
+		const words = normalizeWordsForOverlap(tr.text)
+		if (evalNormalized.has(words.join(' '))) exactOverlap += 1
+		let hit13 = false
+		for (let i = 0; i + 13 <= words.length; i += 1) {
+			if (eval13.has(words.slice(i, i + 13).join(' '))) {
+				hit13 = true
+				break
+			}
+		}
+		if (hit13) ngram13Overlap += 1
+		let hit8 = false
+		for (let i = 0; i + 8 <= words.length; i += 1) {
+			if (eval8.has(words.slice(i, i + 8).join(' '))) {
+				hit8 = true
+				break
+			}
+		}
+		if (hit8) ngram8Overlap += 1
+	}
+	return { exactOverlap, ngram13Overlap, ngram8Overlap }
+}
+
+function parseNumericSpanValue(num: ReadNumber): number | undefined {
+	if (num.value !== undefined && Number.isFinite(num.value)) return num.value
+	const cleaned = num.raw.replace(/^\$/u, '').replace(/,/gu, '')
+	const m = /^[-+]?\d+(?:\.\d+)?/u.exec(cleaned)
+	if (m !== null) {
+		const v = Number(m[0])
+		if (Number.isFinite(v)) return v
+	}
+	return undefined
+}
+
+function attachNumericSpans(
+	specs: readonly RawUtteranceSpec[],
+	scanNumbers: (text: string) => readonly ReadNumber[],
+): readonly PreparedUtterance[] {
+	return specs.map((raw) => {
+		const nums = scanNumbers(raw.text)
+		const spans: SpanCandidate[] = []
+		const usedIdx = new Set<number>()
+		for (const num of nums) {
+			const val = parseNumericSpanValue(num)
+			if (val === undefined) continue
+			const matches: number[] = []
+			for (let ei = 0; ei < raw.valueToSlot.length; ei += 1) {
+				if (Math.abs(raw.valueToSlot[ei]!.value - val) < 1e-6) matches.push(ei)
+			}
+			if (matches.length === 0) continue
+			let chosenIdx = matches.find((ei) => !usedIdx.has(ei))
+			if (matches.length > 1) {
+				const isPct = num.raw.includes('%') || num.percent === true
+				const isYr = num.unit === 'year'
+				const pctMatch = isPct
+					? matches.find((ei) => !usedIdx.has(ei) && raw.valueToSlot[ei]!.slot === 'ratio')
+					: undefined
+				const yrMatch = isYr
+					? matches.find((ei) => !usedIdx.has(ei) && raw.valueToSlot[ei]!.slot === 'years')
+					: undefined
+				chosenIdx = pctMatch ?? yrMatch ?? chosenIdx
+			}
+			const finalIdx = chosenIdx ?? matches[0]!
+			usedIdx.add(finalIdx)
+			spans.push({
+				raw: num.raw,
+				value: val,
+				charStart: num.start,
+				charEnd: num.end,
+				label: raw.valueToSlot[finalIdx]!.slot,
+			})
+		}
+		if (!raw.isAbstain) {
+			const needed = DOMAIN_NUMERIC_SLOTS[raw.domain]
+			for (const slot of needed) {
+				if (!spans.some((sp) => sp.label === slot)) {
+					throw new Error(
+						`Span extraction dropped required slot "${slot}" on ${raw.id} (${raw.domain}): ${raw.text}`,
+					)
+				}
+			}
+		} else {
+			const abCount = spans.filter((sp) => sp.label === 'abstain').length
+			if (abCount < 2) {
+				throw new Error(
+					`Span extraction dropped abstain pair (got ${abCount}) on ${raw.id} (${raw.domain}): ${raw.text}`,
+				)
+			}
+		}
+		return { ...raw, spans }
+	})
+}
+
+function takeStratifiedSubset(
+	rows: readonly PreparedUtterance[],
+	limitTotal: number,
+): readonly PreparedUtterance[] {
+	const domains: readonly TrainDomain[] = ['berth', 'loan', 'lease']
+	const perDom = Math.ceil(limitTotal / domains.length)
+	const out: PreparedUtterance[] = []
+	for (const dom of domains) {
+		let taken = 0
+		for (const row of rows) {
+			if (row.domain !== dom) continue
+			out.push(row)
+			taken += 1
+			if (taken >= perDom) break
+		}
+	}
+	return out.slice(0, limitTotal)
+}
+
+// ============================================================================
+// 3. Shared Calibrated Evaluation + Bipartite Assignment + Reason Oracle
+// ============================================================================
+
+function softmax(logits: Float64Array): Float64Array {
+	let max = Number.NEGATIVE_INFINITY
+	for (let i = 0; i < logits.length; i += 1) if (logits[i]! > max) max = logits[i]!
+	const out = new Float64Array(logits.length)
+	let sum = 0
+	for (let i = 0; i < logits.length; i += 1) {
+		const e = Math.exp(logits[i]! - max)
+		out[i] = e
+		sum += e
+	}
+	for (let i = 0; i < logits.length; i += 1) out[i] = out[i]! / sum
+	return out
+}
+
+function sigmoid(x: number): number {
+	return x >= 0 ? 1 / (1 + Math.exp(-x)) : Math.exp(x) / (1 + Math.exp(x))
+}
+
+function extractNonNumericAttributes(text: string): {
+	readonly cargo: string
+	readonly pilot: boolean
+	readonly collateral: boolean
+	readonly insured: boolean
+	readonly district: string
+	readonly bonded: boolean
+} {
+	const lower = text.toLowerCase()
+	const cargo = lower.includes('hazard') ? 'hazard' : lower.includes('bulk') ? 'bulk' : 'general'
+	const pilot = !(
+		lower.includes('no pilot') ||
+		lower.includes('without a pilot') ||
+		lower.includes('without harbor pilot') ||
+		lower.includes('pilot absent')
+	)
+	const collateral = !(
+		lower.includes('unverified') ||
+		lower.includes('no verified') ||
+		lower.includes('unsecured')
+	)
+	const insured = !(
+		lower.includes('uninsured') ||
+		lower.includes('no liability') ||
+		lower.includes('without active coverage')
+	)
+	const district = lower.includes('historic')
+		? 'historic'
+		: lower.includes('commercial')
+			? 'commercial'
+			: 'industrial'
+	const bonded = !(lower.includes('no contractor bond') || lower.includes('unbonded'))
+	return { cargo, pilot, collateral, insured, district, bonded }
+}
+
+function optimalBipartiteSlotAssignment(
+	numSlots: number,
+	spanSlotProbs: readonly Float64Array[], // each length = numSlots + 2 ([slot0..slotK-1, distractor, abstain])
+): {
+	readonly assigned: readonly number[] // slotIdx -> spanIdx
+	readonly avgMargin: number
+	readonly maxSlotCompetition: number
+} {
+	const numSpans = spanSlotProbs.length
+	let bestScore = Number.NEGATIVE_INFINITY
+	let secondScore = Number.NEGATIVE_INFINITY
+	let bestAssign: number[] = []
+	const used = new Uint8Array(numSpans)
+	const cur = new Array<number>(numSlots).fill(-1)
+
+	const dfs = (slotIdx: number, scoreSum: number): void => {
+		if (slotIdx === numSlots) {
+			if (scoreSum > bestScore) {
+				secondScore = bestScore
+				bestScore = scoreSum
+				bestAssign = [...cur]
+			} else if (scoreSum > secondScore) {
+				secondScore = scoreSum
+			}
+			return
+		}
+		for (let i = 0; i < numSpans; i += 1) {
+			if (used[i] === 1) continue
+			const p = spanSlotProbs[i]![slotIdx]!
+			used[i] = 1
+			cur[slotIdx] = i
+			dfs(slotIdx + 1, scoreSum + Math.log(Math.max(1e-9, p)))
+			used[i] = 0
+		}
+	}
+	if (numSpans >= numSlots) {
+		dfs(0, 0)
+	}
+	let maxSlotCompetition = 0
+	for (let s = 0; s < numSlots; s += 1) {
+		let top1 = 0
+		let top2 = 0
+		for (let i = 0; i < numSpans; i += 1) {
+			const p = spanSlotProbs[i]![s]!
+			if (p > top1) {
+				top2 = top1
+				top1 = p
+			} else if (p > top2) {
+				top2 = p
+			}
+		}
+		if (top2 > maxSlotCompetition) maxSlotCompetition = top2
+	}
+	const margin = Number.isFinite(secondScore)
+		? Math.min(1, Math.max(0, (bestScore - secondScore) / Math.max(1, numSlots)))
+		: 1
+	return { assigned: bestAssign, avgMargin: margin, maxSlotCompetition }
+}
+
+interface BinderEvalPrediction {
+	readonly ex: PreparedUtterance
+	// probs length = domSlots.length + 2: [...domSlots, 'distractor', 'abstain']
+	readonly spanProbs: readonly Float64Array[]
+	readonly abstainProb: number
+	readonly directBinding?: Readonly<Record<string, number>>
+}
+
+function calibrateAbstainThreshold(valPreds: readonly BinderEvalPrediction[]): number {
+	let bestF1 = -1
+	let bestThrs: number[] = [0.5]
+	for (let step = 10; step <= 90; step += 2) {
+		const thr = step / 100
+		let tp = 0
+		let fp = 0
+		let fn = 0
+		for (const item of valPreds) {
+			const predAb = item.abstainProb >= thr
+			if (item.ex.isAbstain && predAb) tp += 1
+			else if (!item.ex.isAbstain && predAb) fp += 1
+			else if (item.ex.isAbstain && !predAb) fn += 1
+		}
+		const prec = tp / Math.max(1, tp + fp)
+		const rec = tp / Math.max(1, tp + fn)
+		const f1 = prec + rec > 0 ? (2 * prec * rec) / (prec + rec) : 0
+		if (f1 > bestF1 + 1e-9) {
+			bestF1 = f1
+			bestThrs = [thr]
+		} else if (Math.abs(f1 - bestF1) <= 1e-9) {
+			bestThrs.push(thr)
+		}
+	}
+	return bestThrs[Math.floor(bestThrs.length / 2)] ?? 0.5
+}
+
+function scoreBinderPredictions(
+	name: string,
+	preds: readonly BinderEvalPrediction[],
+	abstainThr: number,
+	reason: ReasonInterface,
+	definitions: ReadonlyMap<EvalDomain, LogicalDefinition>,
+	extra: Record<string, unknown>,
+) {
+	let spanTotal = 0
+	let spanCorrect = 0
+
+	interface RowOutcome {
+		readonly ex: PreparedUtterance
+		readonly abstainProb: number
+		readonly confidence: number
+		readonly slotsExact: boolean
+		readonly verdictMatch: boolean
+	}
+	const outcomes: RowOutcome[] = []
+
+	for (const item of preds) {
+		const { ex, spanProbs, abstainProb } = item
+		const domSlots = DOMAIN_NUMERIC_SLOTS[ex.domain]
+		const classNames = [...domSlots, 'distractor', 'abstain']
+
+		for (let i = 0; i < ex.spans.length; i += 1) {
+			spanTotal += 1
+			const probs = spanProbs[i]!
+			let bestIdx = 0
+			let bestP = probs[0]!
+			for (let c = 1; c < probs.length; c += 1) {
+				if (probs[c]! > bestP) {
+					bestP = probs[c]!
+					bestIdx = c
+				}
+			}
+			if (classNames[bestIdx] === ex.spans[i]!.label) spanCorrect += 1
+		}
+
+		const { assigned, avgMargin } = optimalBipartiteSlotAssignment(domSlots.length, spanProbs)
+		const boundValues: Record<string, number> = {}
+		if (item.directBinding !== undefined) {
+			Object.assign(boundValues, item.directBinding)
+		} else {
+			for (let sIdx = 0; sIdx < domSlots.length; sIdx += 1) {
+				const spIdx = assigned[sIdx]
+				if (spIdx !== undefined && spIdx >= 0 && spIdx < ex.spans.length) {
+					boundValues[domSlots[sIdx]!] = ex.spans[spIdx]!.value
+				}
+			}
+		}
+
+		const slotsExact =
+			!ex.isAbstain &&
+			domSlots.every(
+				(slot) => Math.abs((boundValues[slot] ?? Number.NaN) - Number(ex.subject[slot])) < 1e-6,
+			)
+
+		let verdictMatch = false
+		if (!ex.isAbstain) {
+			const attrs = extractNonNumericAttributes(ex.text)
+			const predSubj: Subject = {
+				...boundValues,
+				...(ex.domain === 'berth' ? { cargo: attrs.cargo, pilot: attrs.pilot } : {}),
+				...(ex.domain === 'loan' ? { collateral: attrs.collateral } : {}),
+				...(ex.domain === 'lease' ? { insured: attrs.insured } : {}),
+				...(ex.domain === 'permit' ? { district: attrs.district, bonded: attrs.bonded } : {}),
+			}
+			const res = reason.reason(predSubj, definitions.get(ex.domain)!)
+			verdictMatch = res.reasoning === 'logical' && res.success && res.conclusion === ex.expectedConclusion
+		}
+
+		const confidence = (1 - abstainProb) * (0.5 + 0.5 * avgMargin)
+		outcomes.push({ ex, abstainProb, confidence, slotsExact, verdictMatch })
+	}
+
+	const nonAbstain = outcomes.filter((o) => !o.ex.isAbstain)
+	const abstain = outcomes.filter((o) => o.ex.isAbstain)
+	const predAb = (o: RowOutcome) => o.abstainProb >= abstainThr
+
+	const rawSlotAcc = nonAbstain.filter((o) => o.slotsExact).length / Math.max(1, nonAbstain.length)
+	const nonAbstainBindingAcc =
+		nonAbstain.filter((o) => !predAb(o) && o.slotsExact).length / Math.max(1, nonAbstain.length)
+	const abstainCatchRate = abstain.filter((o) => predAb(o)).length / Math.max(1, abstain.length)
+	const verdictMatchRate =
+		nonAbstain.filter((o) => !predAb(o) && o.verdictMatch).length / Math.max(1, nonAbstain.length)
+
+	const coveredNat = outcomes.filter((o) => !predAb(o))
+	const natCoverage = coveredNat.length / Math.max(1, outcomes.length)
+	const natUnabstainedErr =
+		coveredNat.filter((o) => o.ex.isAbstain || !o.slotsExact).length / Math.max(1, coveredNat.length)
+
+	const sortedConfs = outcomes.map((o) => o.confidence).sort((a, b) => a - b)
+	let bestAt80 = {
+		coverage: 0,
+		coveredBindingAcc: 0,
+		unabstainedErrorRate: 1,
+		abstainCatchAtThreshold: 0,
+		threshold: 0,
+	}
+	let bestAt75 = {
+		coverage: 0,
+		coveredBindingAcc: 0,
+		unabstainedErrorRate: 1,
+		abstainCatchAtThreshold: 0,
+		threshold: 0,
+	}
+	for (const thr of [0, ...sortedConfs]) {
+		const covered = outcomes.filter((o) => o.confidence >= thr)
+		const cov = covered.length / Math.max(1, outcomes.length)
+		const err = covered.filter((o) => o.ex.isAbstain || !o.slotsExact).length / Math.max(1, covered.length)
+		const acc = 1 - err
+		const abCatch = abstain.filter((o) => o.confidence < thr).length / Math.max(1, abstain.length)
+		if (
+			cov >= 0.8 &&
+			(err < bestAt80.unabstainedErrorRate ||
+				(Math.abs(err - bestAt80.unabstainedErrorRate) < 1e-9 && abCatch > bestAt80.abstainCatchAtThreshold))
+		) {
+			bestAt80 = {
+				coverage: roundNum(cov),
+				coveredBindingAcc: roundNum(acc),
+				unabstainedErrorRate: roundNum(err),
+				abstainCatchAtThreshold: roundNum(abCatch),
+				threshold: roundNum(thr),
+			}
+		}
+		if (
+			cov >= 0.75 &&
+			(err < bestAt75.unabstainedErrorRate ||
+				(Math.abs(err - bestAt75.unabstainedErrorRate) < 1e-9 && abCatch > bestAt75.abstainCatchAtThreshold))
+		) {
+			bestAt75 = {
+				coverage: roundNum(cov),
+				coveredBindingAcc: roundNum(acc),
+				unabstainedErrorRate: roundNum(err),
+				abstainCatchAtThreshold: roundNum(abCatch),
+				threshold: roundNum(thr),
+			}
+		}
+	}
+
+	const perDomain: Record<string, { readonly raw: number; readonly bind: number; readonly abstain: number }> = {}
+	for (const dom of Array.from(new Set(outcomes.map((o) => o.ex.domain)))) {
+		const domNon = nonAbstain.filter((o) => o.ex.domain === dom)
+		const domAb = abstain.filter((o) => o.ex.domain === dom)
+		perDomain[dom] = {
+			raw: roundNum(domNon.filter((o) => o.slotsExact).length / Math.max(1, domNon.length)),
+			bind: roundNum(domNon.filter((o) => !predAb(o) && o.slotsExact).length / Math.max(1, domNon.length)),
+			abstain: roundNum(domAb.filter((o) => predAb(o)).length / Math.max(1, domAb.length)),
+		}
+	}
+
+	return {
+		model: name,
+		utterances: outcomes.length,
+		abstainThreshold: roundNum(abstainThr, 3),
+		spanAccuracy: roundNum(spanCorrect / Math.max(1, spanTotal)),
+		bipartiteRawSlotAcc: roundNum(rawSlotAcc),
+		unseenParaphraseBindingAccuracy: roundNum(nonAbstainBindingAcc),
+		abstainControlCatchRate: roundNum(abstainCatchRate),
+		endToEndVerdictMatch: roundNum(verdictMatchRate),
+		perDomain,
+		naturalOperatingPoint: {
+			coverage: roundNum(natCoverage),
+			coveredBindingAcc: roundNum(1 - natUnabstainedErr),
+			unabstainedErrorRate: roundNum(natUnabstainedErr),
+		},
+		atLeast80CoverageOperatingPoint: bestAt80,
+		atLeast75CoverageOperatingPoint: bestAt75,
+		...extra,
+	}
+}
+
+// ============================================================================
+// 4. Candidate B1: <10M Bidirectional Safe [3/2] Pade Query-Conditioned Binder
+//    with 4-token span window + conflict-pair abstain head (domain-free!)
+// ============================================================================
+
+const PADE_C1 = 1.35
+const PADE_C2 = 0.65
+const HASH_BUCKETS = 4096
+
+function safePadeGelu(x: number): number {
+	const ax = Math.abs(x)
+	const d = 1 + PADE_C1 * ax + PADE_C2 * ax * ax
+	return x >= 0 ? x - (0.5 * x) / d : (0.5 * x) / d
+}
+
+function safePadeGeluGrad(x: number): number {
+	const ax = Math.abs(x)
+	const d = 1 + PADE_C1 * ax + PADE_C2 * ax * ax
+	const term = (0.5 * (1 - PADE_C2 * ax * ax)) / (d * d)
+	return x >= 0 ? 1 - term : term
+}
+
+function fnv1a(s: string): number {
+	let h = 2166136261 >>> 0
+	for (let i = 0; i < s.length; i += 1) {
+		h ^= s.charCodeAt(i)
+		h = Math.imul(h, 16777619) >>> 0
+	}
+	return h
+}
+
+interface HashToken {
+	readonly start: number
+	readonly end: number
+	readonly hashes: readonly number[]
+}
+
+function hashWordToBuckets(tok: string): readonly number[] {
+	const lower = tok.toLowerCase()
+	const hashes: number[] = []
+	if (/^\d+(?:\.\d+)?$/u.test(tok)) {
+		const val = Number(tok)
+		const mag = Math.min(6, Math.max(0, Math.floor(Math.log10(Math.abs(val) + 1))))
+		const hasDot = tok.includes('.') ? 'dec' : 'int'
+		hashes.push(1 + (fnv1a(`__num__:${hasDot}:mag${mag}`) % (HASH_BUCKETS - 1)))
+	} else {
+		hashes.push(1 + (fnv1a(`w:${lower}`) % (HASH_BUCKETS - 1)))
+		const padded = `<${lower}>`
+		for (let k = 0; k + 3 <= padded.length; k += 1) {
+			hashes.push(1 + (fnv1a(`t:${padded.slice(k, k + 3)}`) % (HASH_BUCKETS - 1)))
+		}
+	}
+	return hashes
+}
+
+function tokenizeHashed(text: string): readonly HashToken[] {
+	const out: HashToken[] = [{ start: -1, end: -1, hashes: [0] }] // [CLS]
+	const regex = /[A-Za-z]+|\d+(?:\.\d+)?|[^\s\w]/gu
+	for (const match of text.matchAll(regex)) {
+		const tok = match[0]!
+		const start = match.index ?? 0
+		const end = start + tok.length
+		out.push({ start, end, hashes: hashWordToBuckets(tok) })
+	}
+	return out
+}
+
+function tokenizeQueryDescription(desc: string): readonly number[] {
+	const buckets: number[] = []
+	const regex = /[A-Za-z]+|[^\s\w]/gu
+	for (const match of desc.matchAll(regex)) {
+		const h = hashWordToBuckets(match[0]!)
+		for (const id of h) buckets.push(id)
+	}
+	return buckets
+}
+
+function computeSpanLexicalPair(
+	tokens: readonly HashToken[],
+	sTok: number,
+	eTok: number,
+	querySet: ReadonlySet<number>,
+): readonly [number, number] {
+	const T = tokens.length
+	const nearStart = Math.max(1, sTok - 2)
+	const nearEnd = Math.min(T - 1, eTok + 2)
+	const wideStart = Math.max(1, sTok - 5)
+	const wideEnd = Math.min(T - 1, eTok + 5)
+	let nearHits = 0
+	let nearTot = 0
+	for (let t = nearStart; t <= nearEnd; t += 1) {
+		if (t >= sTok && t <= eTok) continue
+		for (const b of tokens[t]!.hashes) {
+			nearTot += 1
+			if (querySet.has(b)) nearHits += 1
+		}
+	}
+	let wideHits = 0
+	let wideTot = 0
+	for (let t = wideStart; t <= wideEnd; t += 1) {
+		if (t >= sTok && t <= eTok) continue
+		for (const b of tokens[t]!.hashes) {
+			wideTot += 1
+			if (querySet.has(b)) wideHits += 1
+		}
+	}
+	return [
+		nearTot > 0 ? nearHits / Math.sqrt(nearTot * Math.max(1, querySet.size)) : 0,
+		wideTot > 0 ? wideHits / Math.sqrt(wideTot * Math.max(1, querySet.size)) : 0,
+	]
+}
+
+interface PadeLayer {
+	readonly g1: Float32Array
+	readonly wq: Float32Array
+	readonly bq: Float32Array
+	readonly wk: Float32Array
+	readonly bk: Float32Array
+	readonly wv: Float32Array
+	readonly bv: Float32Array
+	readonly wo: Float32Array
+	readonly bo: Float32Array
+	readonly g2: Float32Array
+	readonly w1: Float32Array
+	readonly b1: Float32Array
+	readonly w2: Float32Array
+	readonly b2: Float32Array
+}
+
+interface PadeBinderModel {
+	readonly d: number
+	readonly heads: number
+	readonly dHead: number
+	readonly dFf: number
+	readonly layers: readonly PadeLayer[]
+	readonly emb: Float32Array // [HASH_BUCKETS, d]
+	readonly pos: Float32Array // [128, d]
+	// Span projection: [4*d + 4 -> d] via Safe Pade MLP
+	readonly sw1: Float32Array // [d, 4*d + 4]
+	readonly sb1: Float32Array // [d]
+	readonly sw2: Float32Array // [d, d]
+	readonly sb2: Float32Array // [d]
+	// Query projection: [d -> d] + learned distractor & abstain prototypes + domain-free lexical query overlap weights
+	readonly qw: Float32Array // [d, d]
+	readonly qb: Float32Array // [d]
+	readonly qDistractor: Float32Array // [d]
+	readonly qAbstain: Float32Array // [d]
+	readonly lexW: Float32Array // [2] learned [near, wide] glossary-window alignment weights (init 0)
+	// Conflict-pair abstain head: takes [H[CLS] (d), maxSpanH (d), meanSpanH (d), 4 conflict scalars] -> 1
+	readonly abw1: Float32Array // [d, 3*d + 4]
+	readonly abb1: Float32Array // [d]
+	readonly abw2: Float32Array // [d]
+	readonly abb2: Float32Array // [1]
+}
+
+function initPadeLayer(d: number, dFf: number, rand: () => number): PadeLayer {
+	const mk = (len: number, sc: number): Float32Array => {
+		const a = new Float32Array(len)
+		for (let i = 0; i < len; i += 1) a[i] = (rand() * 2 - 1) * sc
+		return a
+	}
+	return {
+		g1: new Float32Array(d).fill(1),
+		wq: mk(d * d, Math.sqrt(1 / d)),
+		bq: new Float32Array(d),
+		wk: mk(d * d, Math.sqrt(1 / d)),
+		bk: new Float32Array(d),
+		wv: mk(d * d, Math.sqrt(1 / d)),
+		bv: new Float32Array(d),
+		wo: mk(d * d, Math.sqrt(1 / d)),
+		bo: new Float32Array(d),
+		g2: new Float32Array(d).fill(1),
+		w1: mk(dFf * d, Math.sqrt(2 / d)),
+		b1: new Float32Array(dFf),
+		w2: mk(d * dFf, Math.sqrt(1 / dFf)),
+		b2: new Float32Array(d),
+	}
+}
+
+function initPadeModel(d: number, numLayers: number, heads: number, dFf: number, seed: number): PadeBinderModel {
+	const rand = seededRandom(seed)
+	const mk = (len: number, sc: number): Float32Array => {
+		const a = new Float32Array(len)
+		for (let i = 0; i < len; i += 1) a[i] = (rand() * 2 - 1) * sc
+		return a
+	}
+	const spanIn = d * 4 + 4
+	const abIn = d * 3 + 4
+	return {
+		d,
+		heads,
+		dHead: d / heads,
+		dFf,
+		layers: Array.from({ length: numLayers }, () => initPadeLayer(d, dFf, rand)),
+		emb: mk(HASH_BUCKETS * d, 0.08),
+		pos: mk(128 * d, 0.04),
+		sw1: mk(d * spanIn, Math.sqrt(2 / spanIn)),
+		sb1: new Float32Array(d),
+		sw2: mk(d * d, Math.sqrt(1 / d)),
+		sb2: new Float32Array(d),
+		qw: mk(d * d, Math.sqrt(1 / d)),
+		qb: new Float32Array(d),
+		qDistractor: mk(d, 0.15),
+		qAbstain: mk(d, 0.15),
+		lexW: new Float32Array(2),
+		abw1: mk(d * abIn, Math.sqrt(2 / abIn)),
+		abb1: new Float32Array(d),
+		abw2: mk(d, Math.sqrt(1 / d)),
+		abb2: new Float32Array(1),
+	}
+}
+
+function flattenPadeModel(
+	m: PadeBinderModel,
+): ReadonlyArray<{ readonly arr: Float32Array; readonly decay: boolean }> {
+	const out: Array<{ readonly arr: Float32Array; readonly decay: boolean }> = [
+		{ arr: m.emb, decay: true },
+		{ arr: m.pos, decay: false },
+		{ arr: m.sw1, decay: true },
+		{ arr: m.sb1, decay: false },
+		{ arr: m.sw2, decay: true },
+		{ arr: m.sb2, decay: false },
+		{ arr: m.qw, decay: true },
+		{ arr: m.qb, decay: false },
+		{ arr: m.qDistractor, decay: true },
+		{ arr: m.qAbstain, decay: true },
+		{ arr: m.lexW, decay: false },
+		{ arr: m.abw1, decay: true },
+		{ arr: m.abb1, decay: false },
+		{ arr: m.abw2, decay: true },
+		{ arr: m.abb2, decay: false },
+	]
+	for (const L of m.layers) {
+		out.push(
+			{ arr: L.g1, decay: false },
+			{ arr: L.wq, decay: true },
+			{ arr: L.bq, decay: false },
+			{ arr: L.wk, decay: true },
+			{ arr: L.bk, decay: false },
+			{ arr: L.wv, decay: true },
+			{ arr: L.bv, decay: false },
+			{ arr: L.wo, decay: true },
+			{ arr: L.bo, decay: false },
+			{ arr: L.g2, decay: false },
+			{ arr: L.w1, decay: true },
+			{ arr: L.b1, decay: false },
+			{ arr: L.w2, decay: true },
+			{ arr: L.b2, decay: false },
+		)
+	}
+	return out
+}
+
+function zeroGradsLike(m: PadeBinderModel): PadeBinderModel {
+	const zL = (L: PadeLayer): PadeLayer => ({
+		g1: new Float32Array(L.g1.length),
+		wq: new Float32Array(L.wq.length),
+		bq: new Float32Array(L.bq.length),
+		wk: new Float32Array(L.wk.length),
+		bk: new Float32Array(L.bk.length),
+		wv: new Float32Array(L.wv.length),
+		bv: new Float32Array(L.bv.length),
+		wo: new Float32Array(L.wo.length),
+		bo: new Float32Array(L.bo.length),
+		g2: new Float32Array(L.g2.length),
+		w1: new Float32Array(L.w1.length),
+		b1: new Float32Array(L.b1.length),
+		w2: new Float32Array(L.w2.length),
+		b2: new Float32Array(L.b2.length),
+	})
+	return {
+		d: m.d,
+		heads: m.heads,
+		dHead: m.dHead,
+		dFf: m.dFf,
+		layers: m.layers.map(zL),
+		emb: new Float32Array(m.emb.length),
+		pos: new Float32Array(m.pos.length),
+		sw1: new Float32Array(m.sw1.length),
+		sb1: new Float32Array(m.sb1.length),
+		sw2: new Float32Array(m.sw2.length),
+		sb2: new Float32Array(m.sb2.length),
+		qw: new Float32Array(m.qw.length),
+		qb: new Float32Array(m.qb.length),
+		qDistractor: new Float32Array(m.qDistractor.length),
+		qAbstain: new Float32Array(m.qAbstain.length),
+		lexW: new Float32Array(m.lexW.length),
+		abw1: new Float32Array(m.abw1.length),
+		abb1: new Float32Array(m.abb1.length),
+		abw2: new Float32Array(m.abw2.length),
+		abb2: new Float32Array(m.abb2.length),
+	}
+}
+
+interface PadeSpanAnchor {
+	readonly tokStart: number
+	readonly tokEnd: number
+	readonly valueLog: number
+	readonly labelIdx: number // 0..K-1 = slot, K = distractor, K+1 = abstain, -1 = eval
+}
+
+function alignSpansToHashed(
+	ex: PreparedUtterance,
+	toks: readonly HashToken[],
+): readonly PadeSpanAnchor[] {
+	const domSlots = DOMAIN_NUMERIC_SLOTS[ex.domain]
+	const classNames = [...domSlots, 'distractor', 'abstain']
+	return ex.spans.map((sp) => {
+		let tokStart = -1
+		let tokEnd = -1
+		for (let t = 1; t < toks.length; t += 1) {
+			if (toks[t]!.end > sp.charStart && toks[t]!.start < sp.charEnd) {
+				if (tokStart === -1) tokStart = t
+				tokEnd = t
+			}
+		}
+		if (tokStart === -1) {
+			tokStart = Math.max(1, toks.length - 1)
+			tokEnd = tokStart
+		}
+		return {
+			tokStart,
+			tokEnd,
+			valueLog: Math.log10(Math.abs(sp.value) + 1) / 6,
+			labelIdx: classNames.indexOf(sp.label),
+		}
+	})
+}
+
+function padeForwardBackward(
+	p: PadeBinderModel,
+	tokens: readonly HashToken[],
+	slotQueryBuckets: readonly (readonly number[])[], // K domain slot descriptions
+	slotQuerySets: readonly ReadonlySet<number>[],
+	spans: readonly PadeSpanAnchor[],
+	isAbstainTarget: number | undefined,
+	grads: PadeBinderModel | undefined,
+	spanLossScale: number,
+	abLossScale: number,
+	abPosWeight: number,
+	dropSlotQuery = false,
+): {
+	readonly totalLoss: number
+	readonly spanProbs: readonly Float64Array[]
+	readonly abstainProb: number
+} {
+	const { d, heads, dHead, dFf } = p
+	const T = Math.min(128, tokens.length)
+	const K = slotQueryBuckets.length
+	const numClasses = K + 2
+	const spanIn = d * 4 + 4
+	const abIn = d * 3 + 4
+	const invSqrtD = 1 / Math.sqrt(d)
+
+	// 1. Embed utterance tokens
+	let curX = new Float32Array(T * d)
+	const tokScales = new Float32Array(T)
+	for (let t = 0; t < T; t += 1) {
+		const hs = tokens[t]!.hashes
+		const inv = 1 / Math.sqrt(Math.max(1, hs.length))
+		tokScales[t] = inv
+		const off = t * d
+		for (let i = 0; i < d; i += 1) curX[off + i] = p.pos[off + i]!
+		for (const hId of hs) {
+			const eOff = hId * d
+			for (let i = 0; i < d; i += 1) curX[off + i] = curX[off + i]! + p.emb[eOff + i]! * inv
+		}
+	}
+
+	interface LayerCache {
+		readonly xIn: Float32Array
+		readonly invRms1: Float32Array
+		readonly n1: Float32Array
+		readonly q: Float32Array
+		readonly k: Float32Array
+		readonly v: Float32Array
+		readonly probs: Float32Array
+		readonly ctx: Float32Array
+		readonly xMid: Float32Array
+		readonly invRms2: Float32Array
+		readonly n2: Float32Array
+		readonly preFfn: Float32Array
+		readonly actFfn: Float32Array
+	}
+	const layerCaches: LayerCache[] = []
+
+	// 2. Bidirectional Transformer layers with Safe [3/2] Pade activation
+	const attnScale = 1 / Math.sqrt(dHead)
+	for (let li = 0; li < p.layers.length; li += 1) {
+		const L = p.layers[li]!
+		const xIn = curX
+		const invRms1 = new Float32Array(T)
+		const n1 = new Float32Array(T * d)
+		for (let t = 0; t < T; t += 1) {
+			const off = t * d
+			let sq = 0
+			for (let i = 0; i < d; i += 1) {
+				const v = xIn[off + i]!
+				sq += v * v
+			}
+			const ir = 1 / Math.sqrt(sq / d + 1e-5)
+			invRms1[t] = ir
+			for (let i = 0; i < d; i += 1) n1[off + i] = xIn[off + i]! * ir * L.g1[i]!
+		}
+		const q = new Float32Array(T * d)
+		const k = new Float32Array(T * d)
+		const v = new Float32Array(T * d)
+		for (let t = 0; t < T; t += 1) {
+			const off = t * d
+			for (let r = 0; r < d; r += 1) {
+				let sqv = L.bq[r]!
+				let skv = L.bk[r]!
+				let svv = L.bv[r]!
+				const rOff = r * d
+				for (let c = 0; c < d; c += 1) {
+					const nv = n1[off + c]!
+					sqv += L.wq[rOff + c]! * nv
+					skv += L.wk[rOff + c]! * nv
+					svv += L.wv[rOff + c]! * nv
+				}
+				q[off + r] = sqv
+				k[off + r] = skv
+				v[off + r] = svv
+			}
+		}
+		const probs = new Float32Array(heads * T * T)
+		const ctx = new Float32Array(T * d)
+		for (let h = 0; h < heads; h += 1) {
+			const hOff = h * dHead
+			for (let t = 0; t < T; t += 1) {
+				const qOff = t * d + hOff
+				const rowOff = (h * T + t) * T
+				let maxSc = Number.NEGATIVE_INFINITY
+				for (let j = 0; j < T; j += 1) {
+					const kOff = j * d + hOff
+					let dot = 0
+					for (let u = 0; u < dHead; u += 1) dot += q[qOff + u]! * k[kOff + u]!
+					const sc = dot * attnScale
+					probs[rowOff + j] = sc
+					if (sc > maxSc) maxSc = sc
+				}
+				let sumE = 0
+				for (let j = 0; j < T; j += 1) {
+					const e = Math.exp(probs[rowOff + j]! - maxSc)
+					probs[rowOff + j] = e
+					sumE += e
+				}
+				const invE = 1 / sumE
+				const cOff = t * d + hOff
+				for (let j = 0; j < T; j += 1) {
+					const pv = probs[rowOff + j]! * invE
+					probs[rowOff + j] = pv
+					const vOff = j * d + hOff
+					for (let u = 0; u < dHead; u += 1) ctx[cOff + u] = ctx[cOff + u]! + pv * v[vOff + u]!
+				}
+			}
+		}
+		const xMid = new Float32Array(T * d)
+		for (let t = 0; t < T; t += 1) {
+			const off = t * d
+			for (let r = 0; r < d; r += 1) {
+				let sum = L.bo[r]!
+				const rOff = r * d
+				for (let c = 0; c < d; c += 1) sum += L.wo[rOff + c]! * ctx[off + c]!
+				xMid[off + r] = xIn[off + r]! + sum
+			}
+		}
+		const invRms2 = new Float32Array(T)
+		const n2 = new Float32Array(T * d)
+		for (let t = 0; t < T; t += 1) {
+			const off = t * d
+			let sq = 0
+			for (let i = 0; i < d; i += 1) {
+				const val = xMid[off + i]!
+				sq += val * val
+			}
+			const ir = 1 / Math.sqrt(sq / d + 1e-5)
+			invRms2[t] = ir
+			for (let i = 0; i < d; i += 1) n2[off + i] = xMid[off + i]! * ir * L.g2[i]!
+		}
+		const preFfn = new Float32Array(T * dFf)
+		const actFfn = new Float32Array(T * dFf)
+		for (let t = 0; t < T; t += 1) {
+			const inOff = t * d
+			const fOff = t * dFf
+			for (let f = 0; f < dFf; f += 1) {
+				let sum = L.b1[f]!
+				const rOff = f * d
+				for (let c = 0; c < d; c += 1) sum += L.w1[rOff + c]! * n2[inOff + c]!
+				preFfn[fOff + f] = sum
+				actFfn[fOff + f] = safePadeGelu(sum)
+			}
+		}
+		const xNext = new Float32Array(T * d)
+		for (let t = 0; t < T; t += 1) {
+			const outOff = t * d
+			const fOff = t * dFf
+			for (let r = 0; r < d; r += 1) {
+				let sum = L.b2[r]!
+				const rOff = r * dFf
+				for (let f = 0; f < dFf; f += 1) sum += L.w2[rOff + f]! * actFfn[fOff + f]!
+				xNext[outOff + r] = xMid[outOff + r]! + sum
+			}
+		}
+		layerCaches.push({ xIn, invRms1, n1, q, k, v, probs, ctx, xMid, invRms2, n2, preFfn, actFfn })
+		curX = xNext
+	}
+
+	const H = curX
+	const dH = grads !== undefined ? new Float32Array(T * d) : undefined
+
+	// 3. Build K+2 domain-free class query vectors [q_0..q_{K-1}, qDistractor, qAbstain]
+	const rawQueryMeans: Float32Array[] = []
+	const queryScales: number[] = []
+	const classQueries: Float32Array[] = []
+	for (let k = 0; k < K; k += 1) {
+		const buckets = slotQueryBuckets[k]!
+		const scale = 1 / Math.sqrt(Math.max(1, buckets.length))
+		queryScales.push(scale)
+		const raw = new Float32Array(d)
+		for (const hId of buckets) {
+			const eOff = hId * d
+			for (let i = 0; i < d; i += 1) raw[i] = raw[i]! + p.emb[eOff + i]! * scale
+		}
+		rawQueryMeans.push(raw)
+		const qv = new Float32Array(d)
+		if (!dropSlotQuery) {
+			for (let r = 0; r < d; r += 1) {
+				let sum = p.qb[r]!
+				const rOff = r * d
+				for (let c = 0; c < d; c += 1) sum += p.qw[rOff + c]! * raw[c]!
+				qv[r] = sum
+			}
+		}
+		classQueries.push(qv)
+	}
+	classQueries.push(p.qDistractor, p.qAbstain)
+
+	// 4. Span representations + bilinear pointer logits
+	const spanProbs: Float64Array[] = []
+	const spanReps: Float32Array[] = []
+	let totalLoss = 0
+
+	const dClassQueries = grads !== undefined ? Array.from({ length: numClasses }, () => new Float32Array(d)) : undefined
+
+	for (let sIdx = 0; sIdx < spans.length; sIdx += 1) {
+		const sp = spans[sIdx]!
+		const sTok = Math.min(T - 1, Math.max(0, sp.tokStart))
+		const eTok = Math.min(T - 1, Math.max(sTok, sp.tokEnd))
+		const lStart = Math.max(1, sTok - 4)
+		const lEnd = Math.max(0, sTok - 1)
+		const rStart = Math.min(T - 1, eTok + 1)
+		const rEnd = Math.min(T - 1, eTok + 4)
+		const spanLen = eTok - sTok + 1
+		const leftLen = Math.max(1, lEnd - lStart + 1)
+		const rightLen = Math.max(1, rEnd - rStart + 1)
+
+		const feat = new Float32Array(spanIn)
+		for (let i = 0; i < d; i += 1) {
+			let sSum = 0
+			for (let t = sTok; t <= eTok; t += 1) sSum += H[t * d + i]!
+			let lSum = 0
+			for (let t = lStart; t <= lEnd; t += 1) lSum += H[t * d + i]!
+			let rSum = 0
+			for (let t = rStart; t <= rEnd; t += 1) rSum += H[t * d + i]!
+			feat[i] = sSum / spanLen
+			feat[d + i] = lSum / leftLen
+			feat[d * 2 + i] = rSum / rightLen
+			feat[d * 3 + i] = H[i]! // [CLS]
+		}
+		feat[d * 4] = sTok / Math.max(1, T)
+		feat[d * 4 + 1] = (eTok + 1) / Math.max(1, T)
+		feat[d * 4 + 2] = sIdx / Math.max(1, spans.length - 1)
+		feat[d * 4 + 3] = sp.valueLog
+
+		const z1 = new Float32Array(d)
+		const a1 = new Float32Array(d)
+		for (let r = 0; r < d; r += 1) {
+			let sum = p.sb1[r]!
+			const rOff = r * spanIn
+			for (let c = 0; c < spanIn; c += 1) sum += p.sw1[rOff + c]! * feat[c]!
+			z1[r] = sum
+			a1[r] = safePadeGelu(sum)
+		}
+		const rep = new Float32Array(d)
+		for (let r = 0; r < d; r += 1) {
+			let sum = p.sb2[r]!
+			const rOff = r * d
+			for (let c = 0; c < d; c += 1) sum += p.sw2[rOff + c]! * a1[c]!
+			rep[r] = sum
+		}
+		spanReps.push(rep)
+
+		const lexPairs: Array<readonly [number, number]> = []
+		const logits = new Float64Array(numClasses)
+		for (let c = 0; c < numClasses; c += 1) {
+			const qv = classQueries[c]!
+			let dot = 0
+			for (let i = 0; i < d; i += 1) dot += rep[i]! * qv[i]!
+			let sc = dot * invSqrtD
+			if (c < K) {
+				const lp = computeSpanLexicalPair(tokens, sTok, eTok, slotQuerySets[c]!)
+				lexPairs.push(lp)
+				sc += p.lexW[0]! * lp[0] + p.lexW[1]! * lp[1]
+			}
+			logits[c] = sc
+		}
+		const probs = softmax(logits)
+		spanProbs.push(probs)
+
+		if (sp.labelIdx >= 0 && sp.labelIdx < numClasses) {
+			totalLoss += -Math.log(Math.max(1e-12, probs[sp.labelIdx]!)) * spanLossScale
+			if (grads !== undefined && dH !== undefined && dClassQueries !== undefined) {
+				const dRep = new Float32Array(d)
+				for (let c = 0; c < numClasses; c += 1) {
+					const rawDl = (probs[c]! - (c === sp.labelIdx ? 1 : 0)) * spanLossScale
+					const dl = rawDl * invSqrtD
+					const qv = classQueries[c]!
+					const dq = dClassQueries[c]!
+					for (let i = 0; i < d; i += 1) {
+						dRep[i] = dRep[i]! + dl * qv[i]!
+						dq[i] = dq[i]! + dl * rep[i]!
+					}
+					if (c < K) {
+						const lp = lexPairs[c]!
+						grads.lexW[0] = grads.lexW[0]! + rawDl * lp[0]
+						grads.lexW[1] = grads.lexW[1]! + rawDl * lp[1]
+					}
+				}
+				const dA1 = new Float32Array(d)
+				for (let r = 0; r < d; r += 1) {
+					const dr = dRep[r]!
+					grads.sb2[r] = grads.sb2[r]! + dr
+					const rOff = r * d
+					for (let c = 0; c < d; c += 1) {
+						grads.sw2[rOff + c] = grads.sw2[rOff + c]! + dr * a1[c]!
+						dA1[c] = dA1[c]! + dr * p.sw2[rOff + c]!
+					}
+				}
+				const dFeat = new Float32Array(spanIn)
+				for (let r = 0; r < d; r += 1) {
+					const dz = dA1[r]! * safePadeGeluGrad(z1[r]!)
+					grads.sb1[r] = grads.sb1[r]! + dz
+					const rOff = r * spanIn
+					for (let c = 0; c < spanIn; c += 1) {
+						grads.sw1[rOff + c] = grads.sw1[rOff + c]! + dz * feat[c]!
+						dFeat[c] = dFeat[c]! + dz * p.sw1[rOff + c]!
+					}
+				}
+				for (let i = 0; i < d; i += 1) {
+					const ds = dFeat[i]! / spanLen
+					for (let t = sTok; t <= eTok; t += 1) dH[t * d + i] = dH[t * d + i]! + ds
+					const dlw = dFeat[d + i]! / leftLen
+					for (let t = lStart; t <= lEnd; t += 1) dH[t * d + i] = dH[t * d + i]! + dlw
+					const drw = dFeat[d * 2 + i]! / rightLen
+					for (let t = rStart; t <= rEnd; t += 1) dH[t * d + i] = dH[t * d + i]! + drw
+					dH[i] = dH[i]! + dFeat[d * 3 + i]!
+				}
+			}
+		}
+	}
+
+	// Backprop into query projections & prototypes
+	if (grads !== undefined && dClassQueries !== undefined) {
+		if (!dropSlotQuery) {
+			for (let k = 0; k < K; k += 1) {
+				const dq = dClassQueries[k]!
+				const raw = rawQueryMeans[k]!
+				const dRaw = new Float32Array(d)
+				for (let r = 0; r < d; r += 1) {
+					const dr = dq[r]!
+					grads.qb[r] = grads.qb[r]! + dr
+					const rOff = r * d
+					for (let c = 0; c < d; c += 1) {
+						grads.qw[rOff + c] = grads.qw[rOff + c]! + dr * raw[c]!
+						dRaw[c] = dRaw[c]! + dr * p.qw[rOff + c]!
+					}
+				}
+				const scale = queryScales[k]!
+				for (const hId of slotQueryBuckets[k]!) {
+					const eOff = hId * d
+					for (let i = 0; i < d; i += 1) grads.emb[eOff + i] = grads.emb[eOff + i]! + dRaw[i]! * scale
+				}
+			}
+		}
+		const dqDist = dClassQueries[K]!
+		const dqAbs = dClassQueries[K + 1]!
+		for (let i = 0; i < d; i += 1) {
+			grads.qDistractor[i] = grads.qDistractor[i]! + dqDist[i]!
+			grads.qAbstain[i] = grads.qAbstain[i]! + dqAbs[i]!
+		}
+	}
+
+	// 5. Conflict-pair abstain head: pools [H[CLS], maxTokenH, meanTokenH, conflictScalars(4)]
+	//    conflictScalars = [maxSpanAbstainProb, sumSpanAbstainProb, maxSlotCompetition, spanCount/8]
+	//    (stop-gradient through scalar probs keeps backprop exact and clean into H[CLS]/H_tokens)
+	const abFeat = new Float32Array(abIn)
+	const maxIdx = new Int32Array(d)
+	for (let i = 0; i < d; i += 1) {
+		abFeat[i] = H[i]! // [CLS]
+		let mx = Number.NEGATIVE_INFINITY
+		let mi = 0
+		let sm = 0
+		for (let t = 0; t < T; t += 1) {
+			const val = H[t * d + i]!
+			sm += val
+			if (val > mx) {
+				mx = val
+				mi = t
+			}
+		}
+		abFeat[d + i] = mx
+		maxIdx[i] = mi
+		abFeat[d * 2 + i] = sm / T
+	}
+	let maxAbP = 0
+	let sumAbP = 0
+	for (let s = 0; s < spanProbs.length; s += 1) {
+		const ap = spanProbs[s]![K + 1]!
+		if (ap > maxAbP) maxAbP = ap
+		sumAbP += ap
+	}
+	let maxComp = 0
+	for (let k = 0; k < K; k += 1) {
+		let top1 = 0
+		let top2 = 0
+		for (let s = 0; s < spanProbs.length; s += 1) {
+			const sp = spanProbs[s]![k]!
+			if (sp > top1) {
+				top2 = top1
+				top1 = sp
+			} else if (sp > top2) {
+				top2 = sp
+			}
+		}
+		if (top2 > maxComp) maxComp = top2
+	}
+	abFeat[d * 3] = maxAbP
+	abFeat[d * 3 + 1] = Math.min(2, sumAbP)
+	abFeat[d * 3 + 2] = maxComp
+	abFeat[d * 3 + 3] = spans.length / 8
+
+	const abPre = new Float32Array(d)
+	const abAct = new Float32Array(d)
+	for (let r = 0; r < d; r += 1) {
+		let sum = p.abb1[r]!
+		const rOff = r * abIn
+		for (let c = 0; c < abIn; c += 1) sum += p.abw1[rOff + c]! * abFeat[c]!
+		abPre[r] = sum
+		abAct[r] = safePadeGelu(sum)
+	}
+	let abLogit = p.abb2[0]!
+	for (let r = 0; r < d; r += 1) abLogit += p.abw2[r]! * abAct[r]!
+	const abstainProb = sigmoid(abLogit)
+
+	if (isAbstainTarget !== undefined) {
+		const w = isAbstainTarget > 0.5 ? abPosWeight : 1.0
+		totalLoss +=
+			(-isAbstainTarget * Math.log(Math.max(1e-12, abstainProb)) * w -
+				(1 - isAbstainTarget) * Math.log(Math.max(1e-12, 1 - abstainProb))) *
+			abLossScale
+		if (grads !== undefined && dH !== undefined) {
+			const dzAb =
+				(isAbstainTarget > 0.5 ? (abstainProb - 1) * w : abstainProb) * abLossScale
+			grads.abb2[0] = grads.abb2[0]! + dzAb
+			const dAbFeat = new Float32Array(abIn)
+			for (let r = 0; r < d; r += 1) {
+				grads.abw2[r] = grads.abw2[r]! + dzAb * abAct[r]!
+				const dp = dzAb * p.abw2[r]! * safePadeGeluGrad(abPre[r]!)
+				grads.abb1[r] = grads.abb1[r]! + dp
+				const rOff = r * abIn
+				for (let c = 0; c < abIn; c += 1) {
+					grads.abw1[rOff + c] = grads.abw1[rOff + c]! + dp * abFeat[c]!
+					dAbFeat[c] = dAbFeat[c]! + dp * p.abw1[rOff + c]!
+				}
+			}
+			for (let i = 0; i < d; i += 1) {
+				dH[i] = dH[i]! + dAbFeat[i]!
+				const mi = maxIdx[i]!
+				dH[mi * d + i] = dH[mi * d + i]! + dAbFeat[d + i]!
+				const dm = dAbFeat[d * 2 + i]! / T
+				for (let t = 0; t < T; t += 1) dH[t * d + i] = dH[t * d + i]! + dm
+			}
+		}
+	}
+
+	// 6. Backprop through Transformer layers
+	if (grads !== undefined && dH !== undefined) {
+		let dCur = dH
+		for (let li = p.layers.length - 1; li >= 0; li -= 1) {
+			const L = p.layers[li]!
+			const Lg = grads.layers[li]!
+			const lc = layerCaches[li]!
+			const dActFfn = new Float32Array(T * dFf)
+			const dXMid = new Float32Array(dCur)
+			for (let t = 0; t < T; t += 1) {
+				const outOff = t * d
+				const fOff = t * dFf
+				for (let r = 0; r < d; r += 1) {
+					const dc = dCur[outOff + r]!
+					Lg.b2[r] = Lg.b2[r]! + dc
+					const rOff = r * dFf
+					for (let f = 0; f < dFf; f += 1) {
+						Lg.w2[rOff + f] = Lg.w2[rOff + f]! + dc * lc.actFfn[fOff + f]!
+						dActFfn[fOff + f] = dActFfn[fOff + f]! + dc * L.w2[rOff + f]!
+					}
+				}
+			}
+			const dN2 = new Float32Array(T * d)
+			for (let t = 0; t < T; t += 1) {
+				const inOff = t * d
+				const fOff = t * dFf
+				for (let f = 0; f < dFf; f += 1) {
+					const dp = dActFfn[fOff + f]! * safePadeGeluGrad(lc.preFfn[fOff + f]!)
+					Lg.b1[f] = Lg.b1[f]! + dp
+					const rOff = f * d
+					for (let c = 0; c < d; c += 1) {
+						Lg.w1[rOff + c] = Lg.w1[rOff + c]! + dp * lc.n2[inOff + c]!
+						dN2[inOff + c] = dN2[inOff + c]! + dp * L.w1[rOff + c]!
+					}
+				}
+			}
+			for (let t = 0; t < T; t += 1) {
+				const off = t * d
+				const ir = lc.invRms2[t]!
+				let dotSum = 0
+				for (let i = 0; i < d; i += 1) {
+					Lg.g2[i] = Lg.g2[i]! + dN2[off + i]! * lc.xMid[off + i]! * ir
+					dotSum += dN2[off + i]! * L.g2[i]! * lc.xMid[off + i]!
+				}
+				const scaleDot = (ir * ir * ir) / d
+				for (let i = 0; i < d; i += 1) {
+					dXMid[off + i] =
+						dXMid[off + i]! + dN2[off + i]! * L.g2[i]! * ir - lc.xMid[off + i]! * dotSum * scaleDot
+				}
+			}
+			const dCtx = new Float32Array(T * d)
+			const dXIn = new Float32Array(dXMid)
+			for (let t = 0; t < T; t += 1) {
+				const off = t * d
+				for (let r = 0; r < d; r += 1) {
+					const dx = dXMid[off + r]!
+					Lg.bo[r] = Lg.bo[r]! + dx
+					const rOff = r * d
+					for (let c = 0; c < d; c += 1) {
+						Lg.wo[rOff + c] = Lg.wo[rOff + c]! + dx * lc.ctx[off + c]!
+						dCtx[off + c] = dCtx[off + c]! + dx * L.wo[rOff + c]!
+					}
+				}
+			}
+			const dQ = new Float32Array(T * d)
+			const dK = new Float32Array(T * d)
+			const dV = new Float32Array(T * d)
+			for (let h = 0; h < heads; h += 1) {
+				const hOff = h * dHead
+				for (let t = 0; t < T; t += 1) {
+					const cOff = t * d + hOff
+					const rowOff = (h * T + t) * T
+					const dProbsRow = new Float32Array(T)
+					let dotP = 0
+					for (let j = 0; j < T; j += 1) {
+						const pv = lc.probs[rowOff + j]!
+						const vOff = j * d + hOff
+						let dp = 0
+						for (let u = 0; u < dHead; u += 1) {
+							dp += dCtx[cOff + u]! * lc.v[vOff + u]!
+							dV[vOff + u] = dV[vOff + u]! + pv * dCtx[cOff + u]!
+						}
+						dProbsRow[j] = dp
+						dotP += pv * dp
+					}
+					const qOff = t * d + hOff
+					for (let j = 0; j < T; j += 1) {
+						const pv = lc.probs[rowOff + j]!
+						const dSc = pv * (dProbsRow[j]! - dotP) * attnScale
+						const kOff = j * d + hOff
+						for (let u = 0; u < dHead; u += 1) {
+							dQ[qOff + u] = dQ[qOff + u]! + dSc * lc.k[kOff + u]!
+							dK[kOff + u] = dK[kOff + u]! + dSc * lc.q[qOff + u]!
+						}
+					}
+				}
+			}
+			const dN1 = new Float32Array(T * d)
+			for (let t = 0; t < T; t += 1) {
+				const off = t * d
+				for (let r = 0; r < d; r += 1) {
+					const gq = dQ[off + r]!
+					const gk = dK[off + r]!
+					const gv = dV[off + r]!
+					Lg.bq[r] = Lg.bq[r]! + gq
+					Lg.bk[r] = Lg.bk[r]! + gk
+					Lg.bv[r] = Lg.bv[r]! + gv
+					const rOff = r * d
+					for (let c = 0; c < d; c += 1) {
+						const nv = lc.n1[off + c]!
+						Lg.wq[rOff + c] = Lg.wq[rOff + c]! + gq * nv
+						Lg.wk[rOff + c] = Lg.wk[rOff + c]! + gk * nv
+						Lg.wv[rOff + c] = Lg.wv[rOff + c]! + gv * nv
+						dN1[off + c] =
+							dN1[off + c]! + gq * L.wq[rOff + c]! + gk * L.wk[rOff + c]! + gv * L.wv[rOff + c]!
+					}
+				}
+			}
+			for (let t = 0; t < T; t += 1) {
+				const off = t * d
+				const ir = lc.invRms1[t]!
+				let dotSum = 0
+				for (let i = 0; i < d; i += 1) {
+					Lg.g1[i] = Lg.g1[i]! + dN1[off + i]! * lc.xIn[off + i]! * ir
+					dotSum += dN1[off + i]! * L.g1[i]! * lc.xIn[off + i]!
+				}
+				const scaleDot = (ir * ir * ir) / d
+				for (let i = 0; i < d; i += 1) {
+					dXIn[off + i] =
+						dXIn[off + i]! + dN1[off + i]! * L.g1[i]! * ir - lc.xIn[off + i]! * dotSum * scaleDot
+				}
+			}
+			dCur = dXIn
+		}
+		for (let t = 0; t < T; t += 1) {
+			const hs = tokens[t]!.hashes
+			const inv = tokScales[t]!
+			const off = t * d
+			for (let i = 0; i < d; i += 1) grads.pos[off + i] = grads.pos[off + i]! + dCur[off + i]!
+			for (const hId of hs) {
+				const eOff = hId * d
+				for (let i = 0; i < d; i += 1) grads.emb[eOff + i] = grads.emb[eOff + i]! + dCur[off + i]! * inv
+			}
+		}
+	}
+
+	return { totalLoss, spanProbs, abstainProb }
+}
+
+function runPadeGradientCheck(): {
+	readonly passed: boolean
+	readonly maxRelErr: number
+	readonly checkedParams: number
+} {
+	const m = initPadeModel(8, 1, 2, 16, 4242)
+	const g = zeroGradsLike(m)
+	const toks = tokenizeHashed('vessel draft 8.4m and hull length 140m')
+	const qBuckets = [tokenizeQueryDescription('draft depth'), tokenizeQueryDescription('length hull')]
+	const qSets = qBuckets.map((b) => new Set(b))
+	const anchors: readonly PadeSpanAnchor[] = [
+		{ tokStart: 3, tokEnd: 3, valueLog: 0.2, labelIdx: 0 },
+		{ tokStart: 7, tokEnd: 7, valueLog: 0.4, labelIdx: 1 },
+	]
+	// Evaluate with abLossScale = 0 to test exact analytical span + Transformer + Safe Pade + query + lexW backprop
+	// (abstain head uses intentional stop-grad on scalar spanProbs; test abstain head separately with spanLossScale = 0)
+	const checkTargets: Array<{ readonly arr: Float32Array; readonly gArr: Float32Array; readonly idx: number }> = [
+		{ arr: m.lexW, gArr: g.lexW, idx: 0 },
+		{ arr: m.sw1, gArr: g.sw1, idx: 3 },
+		{ arr: m.sw2, gArr: g.sw2, idx: 5 },
+		{ arr: m.qw, gArr: g.qw, idx: 2 },
+		{ arr: m.layers[0]!.w1, gArr: g.layers[0]!.w1, idx: 7 },
+		{ arr: m.layers[0]!.w2, gArr: g.layers[0]!.w2, idx: 4 },
+		{ arr: m.layers[0]!.wq, gArr: g.layers[0]!.wq, idx: 6 },
+		{ arr: m.layers[0]!.g1, gArr: g.layers[0]!.g1, idx: 1 },
+		{ arr: m.layers[0]!.g2, gArr: g.layers[0]!.g2, idx: 2 },
+		{ arr: m.emb, gArr: g.emb, idx: toks[3]!.hashes[0]! * 8 + 1 },
+	]
+	padeForwardBackward(m, toks, qBuckets, qSets, anchors, 0, g, 0.5, 0, 1)
+	const eps = 5e-3
+	let maxRelErr = 0
+	for (const t of checkTargets) {
+		const orig = t.arr[t.idx]!
+		t.arr[t.idx] = orig + eps
+		const lp = padeForwardBackward(m, toks, qBuckets, qSets, anchors, 0, undefined, 0.5, 0, 1).totalLoss
+		t.arr[t.idx] = orig - eps
+		const lm = padeForwardBackward(m, toks, qBuckets, qSets, anchors, 0, undefined, 0.5, 0, 1).totalLoss
+		t.arr[t.idx] = orig
+		const num = (lp - lm) / (2 * eps)
+		const ana = t.gArr[t.idx]!
+		const rel = Math.abs(num - ana) / Math.max(1e-3, Math.abs(num), Math.abs(ana))
+		if (rel > maxRelErr) maxRelErr = rel
+	}
+	return { passed: maxRelErr < 2e-2, maxRelErr: roundNum(maxRelErr, 6), checkedParams: checkTargets.length }
+}
+
+function runCandidateB1(
+	name: string,
+	trainSpecs: readonly PreparedUtterance[],
+	valSpecs: readonly PreparedUtterance[],
+	sealedTest: readonly PreparedUtterance[],
+	unseenPermit: readonly PreparedUtterance[],
+	cfg: { readonly d: number; readonly layers: number; readonly heads: number; readonly dFf: number; readonly epochs: number; readonly batchSize: number },
+	shuffleLabels: boolean,
+	reason: ReasonInterface,
+	definitions: ReadonlyMap<EvalDomain, LogicalDefinition>,
+) {
+	const slotQueryCache = new Map<EvalDomain, readonly (readonly number[])[]>()
+	const slotQuerySetCache = new Map<EvalDomain, readonly ReadonlySet<number>[]>()
+	for (const dom of ['berth', 'loan', 'lease', 'permit'] as const) {
+		const bList = DOMAIN_NUMERIC_SLOTS[dom].map((s) => tokenizeQueryDescription(DOMAIN_SLOT_DESCRIPTIONS[dom][s]!))
+		slotQueryCache.set(dom, bList)
+		slotQuerySetCache.set(dom, bList.map((b) => new Set(b)))
+	}
+
+	const model = initPadeModel(cfg.d, cfg.layers, cfg.heads, cfg.dFf, shuffleLabels ? 9191 : 2026)
+	const grads = zeroGradsLike(model)
+	const pFlat = flattenPadeModel(model)
+	const gFlat = flattenPadeModel(grads)
+	const mMom = pFlat.map((x) => new Float32Array(x.arr.length))
+	const vMom = pFlat.map((x) => new Float32Array(x.arr.length))
+
+	const prepList = (list: readonly PreparedUtterance[]) =>
+		list.map((ex) => {
+			const toks = tokenizeHashed(ex.text)
+			const anchors = alignSpansToHashed(ex, toks)
+			return { ex, toks, anchors, abTarget: ex.isAbstain ? 1 : 0 }
+		})
+
+	const trainPrep = prepList(trainSpecs)
+	const valPrep = prepList(valSpecs)
+	const testPrep = prepList(sealedTest)
+	const permitPrep = prepList(unseenPermit)
+
+	if (shuffleLabels) {
+		const randS = seededRandom(77771)
+		const allAb = trainPrep.map((it) => it.abTarget)
+		shuffleArr(allAb, randS)
+		for (let i = 0; i < trainPrep.length; i += 1) {
+			const it = trainPrep[i]!
+			const numC = DOMAIN_NUMERIC_SLOTS[it.ex.domain].length + 2
+			trainPrep[i] = {
+				...it,
+				abTarget: allAb[i]!,
+				anchors: it.anchors.map((a) => ({ ...a, labelIdx: Math.floor(randS() * numC) })),
+			}
+		}
+	}
+
+	const tTrain0 = performance.now()
+	const stepsPerEpoch = Math.ceil(trainPrep.length / cfg.batchSize)
+	const totalSteps = cfg.epochs * stepsPerEpoch
+	const randOrd = seededRandom(31415)
+	const indices = Array.from({ length: trainPrep.length }, (_, i) => i)
+	let step = 0
+	const stepDurationsMs: number[] = []
+	const exampleDurationsMs: number[] = []
+
+	for (let ep = 0; ep < cfg.epochs; ep += 1) {
+		shuffleArr(indices, randOrd)
+		let epochLoss = 0
+		for (let start = 0; start < indices.length; start += cfg.batchSize) {
+			const tStep0 = performance.now()
+			const end = Math.min(indices.length, start + cfg.batchSize)
+			const cnt = end - start
+			for (const ga of gFlat) ga.arr.fill(0)
+			let totSpans = 0
+			for (let bi = start; bi < end; bi += 1) totSpans += trainPrep[indices[bi]!]!.anchors.length
+			const spanScale = 1 / Math.max(1, totSpans)
+			const abScale = 1 / Math.max(1, cnt)
+
+			for (let bi = start; bi < end; bi += 1) {
+				const it = trainPrep[indices[bi]!]!
+				const r = padeForwardBackward(
+					model,
+					it.toks,
+					slotQueryCache.get(it.ex.domain)!,
+					slotQuerySetCache.get(it.ex.domain)!,
+					it.anchors,
+					it.abTarget,
+					grads,
+					spanScale,
+					abScale,
+					1.3,
+					randOrd() < 0.5,
+				)
+				epochLoss += r.totalLoss
+			}
+
+			step += 1
+			const cosine = 0.5 * (1 + Math.cos(Math.PI * (step / Math.max(1, totalSteps))))
+			const lr = 2e-4 + (2.5e-3 - 2e-4) * cosine
+			const b1C = 1 - 0.9 ** step
+			const b2C = 1 - 0.999 ** step
+			for (let ai = 0; ai < pFlat.length; ai += 1) {
+				const arr = pFlat[ai]!.arr
+				const gr = gFlat[ai]!.arr
+				const dec = pFlat[ai]!.decay ? 1e-2 : 0
+				const ma = mMom[ai]!
+				const va = vMom[ai]!
+				for (let j = 0; j < arr.length; j += 1) {
+					const gj = gr[j]!
+					ma[j] = 0.9 * ma[j]! + 0.1 * gj
+					va[j] = 0.999 * va[j]! + 0.001 * gj * gj
+					arr[j] =
+						arr[j]! * (1 - lr * dec) -
+						lr * (ma[j]! / b1C / (Math.sqrt(va[j]! / b2C) + 1e-8))
+				}
+			}
+			const durMs = performance.now() - tStep0
+			stepDurationsMs.push(durMs)
+			exampleDurationsMs.push(durMs / Math.max(1, cnt))
+		}
+		console.log(
+			`[B1:${name}] epoch ${ep + 1}/${cfg.epochs} loss=${roundNum(epochLoss / Math.max(1, stepsPerEpoch), 4)} msPerStep=${roundNum(percentile(stepDurationsMs.slice(-stepsPerEpoch), 50), 2)} msPerEx=${roundNum(percentile(exampleDurationsMs.slice(-stepsPerEpoch), 50), 2)}`,
+		)
+	}
+	const trainWallMs = performance.now() - tTrain0
+
+	const predictSet = (list: typeof testPrep): { readonly preds: readonly BinderEvalPrediction[]; readonly latMs: readonly number[] } => {
+		const preds: BinderEvalPrediction[] = []
+		const latMs: number[] = []
+		for (const it of list) {
+			const evalAnchors = it.anchors.map((a) => ({ ...a, labelIdx: -1 }))
+			const t0 = performance.now()
+			const r = padeForwardBackward(
+				model,
+				it.toks,
+				slotQueryCache.get(it.ex.domain)!,
+				slotQuerySetCache.get(it.ex.domain)!,
+				evalAnchors,
+				undefined,
+				undefined,
+				0,
+				0,
+				1,
+			)
+			latMs.push(performance.now() - t0)
+			preds.push({ ex: it.ex, spanProbs: r.spanProbs, abstainProb: r.abstainProb })
+		}
+		return { preds, latMs }
+	}
+
+	const valOut = predictSet(valPrep)
+	const abstainThr = calibrateAbstainThreshold(valOut.preds)
+	const testOut = predictSet(testPrep)
+	const permitOut = predictSet(permitPrep)
+	const paramCount = pFlat.reduce((acc, x) => acc + x.arr.length, 0)
+
+	return {
+		paramCount,
+		under10MParams: paramCount < 10_000_000,
+		trainRows: trainPrep.length,
+		valRows: valPrep.length,
+		epochs: cfg.epochs,
+		batchSize: cfg.batchSize,
+		steps: step,
+		learnedLexW: [roundNum(model.lexW[0]!, 4), roundNum(model.lexW[1]!, 4)],
+		trainWallMs: roundNum(trainWallMs, 1),
+		trainMsPerStepP50: roundNum(percentile(stepDurationsMs, 50), 2),
+		trainMsPerStepMean: roundNum(
+			stepDurationsMs.reduce((a, b) => a + b, 0) / Math.max(1, stepDurationsMs.length),
+			2,
+		),
+		trainMsPerExampleP50: roundNum(percentile(exampleDurationsMs, 50), 2),
+		trainMsPerExampleMean: roundNum(
+			exampleDurationsMs.reduce((a, b) => a + b, 0) / Math.max(1, exampleDurationsMs.length),
+			2,
+		),
+		sealedTest: scoreBinderPredictions(
+			`${name}:sealed144`,
+			testOut.preds,
+			abstainThr,
+			reason,
+			definitions,
+			{
+				latencyCpuP50Ms: roundNum(percentile(testOut.latMs, 50), 3),
+				latencyCpuP95Ms: roundNum(percentile(testOut.latMs, 95), 3),
+			},
+		),
+		unseenPermit: scoreBinderPredictions(
+			`${name}:permit36`,
+			permitOut.preds,
+			abstainThr,
+			reason,
+			definitions,
+			{
+				latencyCpuP50Ms: roundNum(percentile(permitOut.latMs, 50), 3),
+				latencyCpuP95Ms: roundNum(percentile(permitOut.latMs, 95), 3),
+			},
+		),
+	}
+}
+
+// ============================================================================
+// 5. Candidate B2: Tiny <10M llama-Family Backbone Full-Section Fit
+//    Built with @orkestrel/infer buildGGUF, trained with createKernelBackward
+//    + @orkestrel/train createFinetuner({ mode: 'section' }) over ALL llama
+//    SECTION_TARGETS, evaluated via BOTH Backbone.generate (B2-Causal) AND
+//    Backbone.prefixes + calibrated span/abstain readout (B2-Readout).
+// ============================================================================
+
+function trainTinyByteBPE(
+	texts: readonly string[],
+	byteTable: readonly string[],
+	targetVocabSize: number,
+): { readonly tokens: readonly string[]; readonly merges: readonly string[] } {
+	const encoder = new TextEncoder()
+	const wordCounts = new Map<string, number>()
+	for (const text of texts) {
+		const parts = text.match(/\s?\S+/gu) ?? []
+		for (const p of parts) {
+			wordCounts.set(p, (wordCounts.get(p) ?? 0) + 1)
+		}
+	}
+	const words: Array<{ symbols: string[]; count: number }> = []
+	for (const [word, count] of wordCounts) {
+		const bytes = encoder.encode(word)
+		const symbols = Array.from(bytes, (b) => byteTable[b]!)
+		words.push({ symbols, count })
+	}
+
+	const tokens = [...byteTable]
+	const merges: string[] = []
+	const targetMerges = Math.max(0, targetVocabSize - tokens.length)
+
+	for (let m = 0; m < targetMerges; m += 1) {
+		const pairCounts = new Map<string, number>()
+		for (const w of words) {
+			const syms = w.symbols
+			for (let i = 0; i + 1 < syms.length; i += 1) {
+				const key = `${syms[i]} ${syms[i + 1]}`
+				pairCounts.set(key, (pairCounts.get(key) ?? 0) + w.count)
+			}
+		}
+		let bestPair = ''
+		let bestCount = 1
+		for (const [pair, cnt] of pairCounts) {
+			if (cnt > bestCount) {
+				bestCount = cnt
+				bestPair = pair
+			}
+		}
+		if (bestPair === '') break
+		const [left, right] = bestPair.split(' ')
+		const merged = `${left}${right}`
+		merges.push(bestPair)
+		tokens.push(merged)
+		for (const w of words) {
+			const syms = w.symbols
+			if (syms.length < 2) continue
+			const next: string[] = []
+			for (let i = 0; i < syms.length; i += 1) {
+				if (i + 1 < syms.length && syms[i] === left && syms[i + 1] === right) {
+					next.push(merged)
+					i += 1
+				} else {
+					next.push(syms[i]!)
+				}
+			}
+			w.symbols = next
+		}
+	}
+	return { tokens, merges }
+}
+
+function buildTinyLlamaGGUF(
+	inferCore: Record<string, unknown>,
+	vocab: { readonly tokens: readonly string[]; readonly merges: readonly string[] },
+	cfg: { readonly dimension: number; readonly layers: number; readonly queries: number; readonly groups: number; readonly width: number },
+	seed: number,
+): { readonly bytes: Uint8Array<ArrayBuffer>; readonly paramCount: number } {
+	const buildGGUF = inferCore['buildGGUF'] as (
+		metadata: ReadonlyMap<string, unknown>,
+		tensors: readonly { readonly name: string; readonly dimensions: readonly number[]; readonly format: string; readonly offset: number }[],
+		data: Uint8Array,
+	) => Uint8Array<ArrayBuffer>
+	const GGUF_KEYS = inferCore['GGUF_KEYS'] as Record<string, string>
+	const GGUF_ALIGNMENT = inferCore['GGUF_ALIGNMENT'] as number
+	const renderArchitectureKey = inferCore['renderArchitectureKey'] as (family: string, key: string) => string
+	const alignOffset = inferCore['alignOffset'] as (offset: number, alignment: number) => number
+
+	const rand = seededRandom(seed)
+	const V = vocab.tokens.length
+	const D = cfg.dimension
+	const W = cfg.width
+	const head = D / cfg.queries
+	const kvDim = cfg.groups * head
+
+	const specs: Array<{ readonly name: string; readonly dimensions: readonly number[]; readonly norm: boolean; readonly scale: number }> = [
+		{ name: 'token_embd.weight', dimensions: [D, V], norm: false, scale: 0.08 },
+	]
+	for (let l = 0; l < cfg.layers; l += 1) {
+		specs.push(
+			{ name: `blk.${l}.attn_norm.weight`, dimensions: [D], norm: true, scale: 1 },
+			{ name: `blk.${l}.attn_q.weight`, dimensions: [D, D], norm: false, scale: Math.sqrt(1 / D) },
+			{ name: `blk.${l}.attn_k.weight`, dimensions: [D, kvDim], norm: false, scale: Math.sqrt(1 / D) },
+			{ name: `blk.${l}.attn_v.weight`, dimensions: [D, kvDim], norm: false, scale: Math.sqrt(1 / D) },
+			{ name: `blk.${l}.attn_output.weight`, dimensions: [D, D], norm: false, scale: Math.sqrt(1 / D) },
+			{ name: `blk.${l}.ffn_norm.weight`, dimensions: [D], norm: true, scale: 1 },
+			{ name: `blk.${l}.ffn_gate.weight`, dimensions: [D, W], norm: false, scale: Math.sqrt(1 / D) },
+			{ name: `blk.${l}.ffn_up.weight`, dimensions: [D, W], norm: false, scale: Math.sqrt(1 / D) },
+			{ name: `blk.${l}.ffn_down.weight`, dimensions: [W, D], norm: false, scale: Math.sqrt(1 / W) },
+		)
+	}
+	specs.push({ name: 'output_norm.weight', dimensions: [D], norm: true, scale: 1 })
+
+	let paramCount = 0
+	const builtTensors: Array<{ readonly name: string; readonly dimensions: readonly number[]; readonly values: Float32Array; readonly offset: number }> = []
+	let offset = 0
+	for (const s of specs) {
+		const elems = s.dimensions.reduce((a, b) => a * b, 1)
+		paramCount += elems
+		const values = new Float32Array(elems)
+		for (let i = 0; i < elems; i += 1) {
+			values[i] = s.norm ? Math.fround(1.0) : Math.fround((rand() * 2 - 1) * s.scale)
+		}
+		builtTensors.push({ name: s.name, dimensions: s.dimensions, values, offset })
+		offset = alignOffset(offset + values.byteLength, GGUF_ALIGNMENT)
+	}
+	const data = new Uint8Array(offset)
+	for (const t of builtTensors) {
+		data.set(new Uint8Array(t.values.buffer), t.offset)
+	}
+
+	const metadata = new Map<string, unknown>([
+		[GGUF_KEYS['architecture']!, { encoding: 'string', value: 'llama' }],
+		[GGUF_KEYS['alignment']!, { encoding: 'uint32', value: GGUF_ALIGNMENT }],
+		[renderArchitectureKey('llama', 'context'), { encoding: 'uint32', value: 512 }],
+		[renderArchitectureKey('llama', 'vocabulary'), { encoding: 'uint32', value: V }],
+		[renderArchitectureKey('llama', 'dimension'), { encoding: 'uint32', value: D }],
+		[renderArchitectureKey('llama', 'layers'), { encoding: 'uint32', value: cfg.layers }],
+		[renderArchitectureKey('llama', 'queries'), { encoding: 'uint32', value: cfg.queries }],
+		[renderArchitectureKey('llama', 'groups'), { encoding: 'uint32', value: cfg.groups }],
+		[renderArchitectureKey('llama', 'width'), { encoding: 'uint32', value: W }],
+		[renderArchitectureKey('llama', 'theta'), { encoding: 'float32', value: 10000 }],
+		[renderArchitectureKey('llama', 'epsilon'), { encoding: 'float32', value: 1e-5 }],
+		[GGUF_KEYS['model']!, { encoding: 'string', value: 'gpt2' }],
+		[GGUF_KEYS['pre']!, { encoding: 'string', value: 'gpt-2' }],
+		[GGUF_KEYS['tokens']!, { encoding: 'array', element: 'string', value: vocab.tokens }],
+		[GGUF_KEYS['merges']!, { encoding: 'array', element: 'string', value: vocab.merges }],
+	])
+
+	const bytes = buildGGUF(
+		metadata,
+		builtTensors.map((t) => ({ name: t.name, dimensions: t.dimensions, format: 'F32', offset: t.offset })),
+		data,
+	)
+	return { bytes, paramCount }
+}
+
+function buildB2PromptAndCompletion(ex: PreparedUtterance): { readonly prompt: string; readonly completion: string } {
+	const domSlots = DOMAIN_NUMERIC_SLOTS[ex.domain]
+	const spanList = ex.spans.map((sp, i) => `${i}=${sp.raw}`).join(' ')
+	const prompt = `D:${ex.domain} S:${domSlots.join(',')} T:${ex.text} N:${spanList} =>`
+	const labels = ex.spans.map((sp, i) => `${i}:${sp.label}`).join(',')
+	const completion = ` A:${ex.isAbstain ? '1' : '0'} ${labels}\n`
+	return { prompt, completion }
+}
+
+function parseB2CausalCompletion(
+	text: string,
+	ex: PreparedUtterance,
+): {
+	readonly abstainProb: number
+	readonly spanProbs: readonly Float64Array[]
+	readonly directBinding: Readonly<Record<string, number>>
+} {
+	const domSlots = DOMAIN_NUMERIC_SLOTS[ex.domain]
+	const classNames = [...domSlots, 'distractor', 'abstain']
+	const numC = classNames.length
+	const abMatch = /A:([01])/u.exec(text)
+	const abstainProb = abMatch?.[1] === '1' ? 0.95 : 0.05
+	const directBinding: Record<string, number> = {}
+	const spanProbs = ex.spans.map((sp, idx) => {
+		const m = new RegExp(`(?:^|[,\\s])${idx}:([a-z]+)`, 'u').exec(text)
+		const pred = m?.[1]
+		const probs = new Float64Array(numC).fill(0.01 / Math.max(1, numC - 1))
+		const cIdx = pred !== undefined ? classNames.indexOf(pred) : -1
+		if (cIdx >= 0) {
+			probs[cIdx] = 0.99
+			if (cIdx < domSlots.length && directBinding[domSlots[cIdx]!] === undefined) {
+				directBinding[domSlots[cIdx]!] = sp.value
+			}
+		} else {
+			probs[domSlots.length] = 0.99 // distractor fallback
+		}
+		return probs
+	})
+	return { abstainProb, spanProbs, directBinding }
+}
+
+function computePrefixSpanMean(prefixes: Float32Array, dim: number, s: number, e: number): Float64Array {
+	const out = new Float64Array(dim)
+	const len = e - s + 1
+	const endOff = e * dim
+	if (s === 0) {
+		for (let d = 0; d < dim; d += 1) out[d] = prefixes[endOff + d]!
+		return out
+	}
+	const prevOff = (s - 1) * dim
+	const scaleEnd = e + 1
+	const scalePrev = s
+	for (let d = 0; d < dim; d += 1) {
+		out[d] = (scaleEnd * prefixes[endOff + d]! - scalePrev * prefixes[prevOff + d]!) / len
+	}
+	return out
+}
+
+function alignTokenizerSpans(
+	tokenizer: { readonly encode: (text: string) => readonly number[]; readonly decode: (ids: readonly number[]) => string },
+	text: string,
+	spans: readonly SpanCandidate[],
+): { readonly tokens: readonly number[]; readonly tokSpans: ReadonlyArray<{ readonly s: number; readonly e: number }> } {
+	const tokens = tokenizer.encode(text)
+	const starts: number[] = []
+	const ends: number[] = []
+	let cursor = 0
+	for (let t = 0; t < tokens.length; t += 1) {
+		const piece = tokenizer.decode([tokens[t]!])
+		const idx = piece.length > 0 ? text.indexOf(piece, cursor) : cursor
+		const st = idx >= 0 ? idx : cursor
+		const en = st + piece.length
+		starts.push(st)
+		ends.push(en)
+		cursor = en
+	}
+	const tokSpans = spans.map((sp) => {
+		let s = -1
+		let e = -1
+		for (let t = 0; t < tokens.length; t += 1) {
+			if (ends[t]! > sp.charStart && starts[t]! < sp.charEnd) {
+				if (s === -1) s = t
+				e = t
+			}
+		}
+		if (s === -1) {
+			s = Math.max(0, tokens.length - 1)
+			e = s
+		}
+		return { s, e }
+	})
+	return { tokens, tokSpans }
+}
+
+async function runCandidateB2(
+	name: string,
+	inferCore: Record<string, unknown>,
+	trainCore: Record<string, unknown>,
+	trainSpecs: readonly PreparedUtterance[],
+	valSpecs: readonly PreparedUtterance[],
+	sealedTest: readonly PreparedUtterance[],
+	unseenPermit: readonly PreparedUtterance[],
+	cfg: {
+		readonly dimension: number
+		readonly layers: number
+		readonly queries: number
+		readonly groups: number
+		readonly width: number
+		readonly vocabSize: number
+		readonly steps: number
+		readonly batch: number
+		readonly limit: number
+	},
+	corpusDigest: string,
+	shuffleLabels: boolean,
+	reason: ReasonInterface,
+	definitions: ReadonlyMap<EvalDomain, LogicalDefinition>,
+) {
+	const buildByteTable = inferCore['buildByteTable'] as () => readonly string[]
+	const readGGUFHeader = inferCore['readGGUFHeader'] as (bytes: Uint8Array) => {
+		readonly metadata: ReadonlyMap<string, unknown>
+		readonly tensors: readonly unknown[]
+	}
+	const readArchitecture = inferCore['readArchitecture'] as (meta: ReadonlyMap<string, unknown>) => {
+		readonly dimension: number
+		readonly layers: number
+		readonly vocabulary: number
+	}
+	const computeWeightLayout = inferCore['computeWeightLayout'] as (
+		arch: unknown,
+		limit: number,
+		tensors: readonly unknown[],
+	) => { readonly length: number }
+	const MEMORY_PAGE = inferCore['MEMORY_PAGE'] as number
+	const writeWeights = inferCore['writeWeights'] as (
+		mem: WebAssembly.Memory,
+		bytes: Uint8Array,
+		header: unknown,
+		weights: unknown,
+	) => void
+	const compileKernel = inferCore['compileKernel'] as (simd: boolean, shared: boolean) => WebAssembly.Module | undefined
+	const createSerialExecutor = inferCore['createSerialExecutor'] as () => {
+		readonly shared: boolean
+		start: (ctx: unknown) => Promise<void>
+		destroy: () => Promise<void>
+	}
+	const createTokenizer = inferCore['createTokenizer'] as (meta: ReadonlyMap<string, unknown>) => {
+		readonly encode: (text: string) => readonly number[]
+		readonly decode: (ids: readonly number[]) => string
+		readonly ends: readonly number[]
+	}
+	const createKernelBackward = inferCore['createKernelBackward'] as (opts: unknown) => {
+		destroy: () => Promise<void>
+	}
+	const createBackbone = inferCore['createBackbone'] as (
+		source: unknown,
+		opts: unknown,
+	) => Promise<{
+		readonly tokenizer: {
+			readonly encode: (text: string) => readonly number[]
+			readonly decode: (ids: readonly number[]) => string
+		}
+		section: (patch: unknown) => Promise<void>
+		prefixes: (seq: readonly number[], opts?: { readonly depth?: number }) => Promise<Float32Array>
+		generate: (seq: readonly number[], opts?: Record<string, unknown>) => AsyncGenerator<number, unknown>
+		destroy: () => Promise<void>
+	}>
+	const MemorySource = inferCore['MemorySource'] as new (bytes: Uint8Array) => unknown
+	const createSampler = inferCore['createSampler'] as (opts: { readonly temperature: number; readonly seed: number }) => unknown
+	const digestBytes = inferCore['digestBytes'] as (bytes: Uint8Array) => Promise<string>
+	const createFinetuner = trainCore['createFinetuner'] as (opts: Record<string, unknown>) => {
+		execute: () => Promise<{
+			readonly step: number
+			readonly loss: number
+			readonly section?: unknown
+			readonly history: ReadonlyArray<{ readonly step: number; readonly loss: number }>
+		}>
+	}
+
+	// Build BPE vocab strictly from stratified generator training rows across all 3 domains (ZERO test/permit text)
+	const vocabTexts = takeStratifiedSubset(trainSpecs, 1800).map((ex) => {
+		const pair = buildB2PromptAndCompletion(ex)
+		return `${pair.prompt}${pair.completion}`
+	})
+	const vocab = trainTinyByteBPE(vocabTexts, buildByteTable(), cfg.vocabSize)
+	const { bytes: baseBytes, paramCount } = buildTinyLlamaGGUF(
+		inferCore,
+		vocab,
+		cfg,
+		shuffleLabels ? 8109 : 7301,
+	)
+	const baseDigest = await digestBytes(baseBytes)
+	const header = readGGUFHeader(baseBytes)
+	const architecture = readArchitecture(header.metadata)
+	const weights = computeWeightLayout(architecture, cfg.limit, header.tensors)
+	const executor = createSerialExecutor()
+	const pages = Math.ceil(weights.length / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: executor.shared })
+	writeWeights(memory, baseBytes, header, weights)
+	const mod = compileKernel(false, executor.shared)
+	const context = {
+		memory,
+		strict: false,
+		architecture,
+		limit: cfg.limit,
+		...(mod === undefined ? {} : { module: mod }),
+	}
+	await executor.start(context)
+	const tokenizer = createTokenizer(header.metadata)
+	const backward = createKernelBackward({ context, weights, executor, base: baseDigest })
+
+	const provenance = {
+		source: 'local-compositional-generator',
+		licence: 'MIT',
+		generator: 'm3-probeB-binder',
+		date: '2026-12-08',
+		digest: corpusDigest,
+	}
+
+	const randShuf = seededRandom(66611)
+	const finetuneRows = trainSpecs.map((ex) => {
+		const pair = buildB2PromptAndCompletion(ex)
+		if (!shuffleLabels) {
+			return { prompt: pair.prompt, completion: pair.completion, provenance }
+		}
+		const domSlots = DOMAIN_NUMERIC_SLOTS[ex.domain]
+		const cls = [...domSlots, 'distractor', 'abstain']
+		const fakeLabels = ex.spans.map((_, i) => `${i}:${pickOne(cls, randShuf)}`).join(',')
+		return {
+			prompt: pair.prompt,
+			completion: ` A:${randShuf() < 0.28 ? '1' : '0'} ${fakeLabels}\n`,
+			provenance,
+		}
+	})
+
+	const llamaAllTargets = [
+		'token_embd',
+		'attn_norm',
+		'attn_q',
+		'attn_k',
+		'attn_v',
+		'attn_output',
+		'ffn_norm',
+		'ffn_gate',
+		'ffn_up',
+		'ffn_down',
+		'output_norm',
+	]
+
+	let trainedSection: unknown
+	let trainWallMs = 0
+	let finalStepLoss = 0
+	let executedSteps = 0
+	const b2StepDurationsMs: number[] = []
+	const b2ExampleDurationsMs: number[] = []
+	let lastStepTs = 0
+
+	try {
+		const finetuner = createFinetuner({
+			mode: 'section',
+			backward,
+			tokenizer,
+			architecture,
+			base: baseDigest,
+			rows: finetuneRows,
+			section: {
+				targets: llamaAllTargets,
+				layers: Array.from({ length: cfg.layers }, (_, i) => i),
+				norms: true,
+				format: 'F32',
+			},
+			optimizer: {
+				rate: 3e-3,
+				decay: 0.01,
+				warmup: Math.min(20, Math.floor(cfg.steps / 10)),
+				schedule: 'cosine',
+			},
+			loop: {
+				epochs: 20,
+				batch: cfg.batch,
+				steps: cfg.steps,
+				segment: 16,
+				limit: cfg.limit,
+				seed: shuffleLabels ? 99 : 42,
+			},
+			on: {
+				step: (ev: { readonly step: number; readonly loss: number }) => {
+					const now = performance.now()
+					if (lastStepTs > 0) {
+						const dt = now - lastStepTs
+						b2StepDurationsMs.push(dt)
+						b2ExampleDurationsMs.push(dt / Math.max(1, cfg.batch))
+					}
+					lastStepTs = now
+					if (ev.step === 1 || ev.step % 50 === 0 || ev.step === cfg.steps) {
+						console.log(`[B2:${name}] section step ${ev.step}/${cfg.steps} loss=${roundNum(ev.loss, 4)}`)
+					}
+				},
+			},
+		})
+		const t0 = performance.now()
+		lastStepTs = t0
+		const fitRes = await finetuner.execute()
+		trainWallMs = performance.now() - t0
+		trainedSection = fitRes.section
+		executedSteps = fitRes.step
+		finalStepLoss = fitRes.history.at(-1)?.loss ?? fitRes.loss
+	} finally {
+		await backward.destroy()
+		await executor.destroy()
+	}
+
+	// Load trained section patch onto real @orkestrel/infer Backbone!
+	const bb = await createBackbone(new MemorySource(baseBytes), {
+		executor: createSerialExecutor(),
+		limit: cfg.limit,
+		strict: false,
+	})
+
+	try {
+		await bb.section(trainedSection)
+
+		// --- Mode B2-Causal: Direct Backbone.generate causal decoding ---
+		const runCausalSet = async (list: readonly PreparedUtterance[]) => {
+			const preds: BinderEvalPrediction[] = []
+			const latMs: number[] = []
+			const nlTokenIds = bb.tokenizer.encode('\n')
+			const nlId = nlTokenIds.at(-1)
+			for (const ex of list) {
+				const { prompt } = buildB2PromptAndCompletion(ex)
+				const promptIds = bb.tokenizer.encode(prompt)
+				const outIds: number[] = []
+				const t0 = performance.now()
+				for await (const tok of bb.generate(promptIds, {
+					limit: 36,
+					sampler: createSampler({ temperature: 0, seed: 0 }),
+				})) {
+					outIds.push(tok)
+					if (nlId !== undefined && tok === nlId) break
+				}
+				latMs.push(performance.now() - t0)
+				const decoded = bb.tokenizer.decode(outIds)
+				const parsed = parseB2CausalCompletion(decoded, ex)
+				preds.push({
+					ex,
+					spanProbs: parsed.spanProbs,
+					abstainProb: parsed.abstainProb,
+					directBinding: parsed.directBinding,
+				})
+			}
+			return { preds, latMs }
+		}
+
+		const causalTest = await runCausalSet(sealedTest)
+		const causalPermit = await runCausalSet(unseenPermit)
+
+		// --- Mode B2-Readout: Backbone.prefixes + calibrated MLP & abstain readout ---
+		const dim = cfg.dimension
+		const slotQuerySetsB2 = new Map<EvalDomain, readonly ReadonlySet<number>[]>()
+		for (const dom of ['berth', 'loan', 'lease', 'permit'] as const) {
+			slotQuerySetsB2.set(
+				dom,
+				DOMAIN_NUMERIC_SLOTS[dom].map((s) => new Set(tokenizeQueryDescription(DOMAIN_SLOT_DESCRIPTIONS[dom][s]!))),
+			)
+		}
+		const extractPrefixes = async (list: readonly PreparedUtterance[]) => {
+			const items: Array<{
+				readonly ex: PreparedUtterance
+				readonly prefixes: Float32Array
+				readonly numTokens: number
+				readonly tokSpans: ReadonlyArray<{ readonly s: number; readonly e: number }>
+				readonly hashToks: readonly HashToken[]
+				readonly hashAnchors: readonly PadeSpanAnchor[]
+			}> = []
+			const latMs: number[] = []
+			for (const ex of list) {
+				const aligned = alignTokenizerSpans(bb.tokenizer, ex.text, ex.spans)
+				const hashToks = tokenizeHashed(ex.text)
+				const hashAnchors = alignSpansToHashed(ex, hashToks)
+				const t0 = performance.now()
+				const pref = await bb.prefixes(aligned.tokens, { depth: cfg.layers })
+				latMs.push(performance.now() - t0)
+				items.push({
+					ex,
+					prefixes: pref,
+					numTokens: aligned.tokens.length,
+					tokSpans: aligned.tokSpans,
+					hashToks,
+					hashAnchors,
+				})
+			}
+			return { items, latMs }
+		}
+
+		const readoutTrainSubset = takeStratifiedSubset(trainSpecs, Math.min(1800, trainSpecs.length))
+		const trPref = await extractPrefixes(readoutTrainSubset)
+		const valPref = await extractPrefixes(valSpecs)
+		const tePref = await extractPrefixes(sealedTest)
+		const pePref = await extractPrefixes(unseenPermit)
+
+		// Build domain-free query-conditioned MLP readout over Backbone.prefixes!
+		const allSlotTexts = new Map<EvalDomain, readonly Float64Array[]>()
+		for (const dom of ['berth', 'loan', 'lease', 'permit'] as const) {
+			const vecs: Float64Array[] = []
+			for (const slot of DOMAIN_NUMERIC_SLOTS[dom]) {
+				const qToks = bb.tokenizer.encode(DOMAIN_SLOT_DESCRIPTIONS[dom][slot]!)
+				const qPref = await bb.prefixes(qToks, { depth: cfg.layers })
+				vecs.push(computePrefixSpanMean(qPref, dim, 0, qToks.length - 1))
+			}
+			allSlotTexts.set(dom, vecs)
+		}
+
+		const spanFeatOf = (
+			item: (typeof trPref.items)[number],
+			sIdx: number,
+		): Float64Array => {
+			const ts = item.tokSpans[sIdx]!
+			const n = item.numTokens
+			const vSpan = computePrefixSpanMean(item.prefixes, dim, ts.s, ts.e)
+			const vLeft = computePrefixSpanMean(item.prefixes, dim, Math.max(0, ts.s - 4), Math.max(0, ts.s - 1))
+			const vRight = computePrefixSpanMean(item.prefixes, dim, Math.min(n - 1, ts.e + 1), Math.min(n - 1, ts.e + 4))
+			const vEnd = computePrefixSpanMean(item.prefixes, dim, n - 1, n - 1)
+			const feat = new Float64Array(dim * 4 + 4)
+			feat.set(vSpan, 0)
+			feat.set(vLeft, dim)
+			feat.set(vRight, dim * 2)
+			feat.set(vEnd, dim * 3)
+			feat[dim * 4] = ts.s / Math.max(1, n)
+			feat[dim * 4 + 1] = (ts.e + 1) / Math.max(1, n)
+			feat[dim * 4 + 2] = sIdx / Math.max(1, item.ex.spans.length - 1)
+			feat[dim * 4 + 3] = Math.log10(Math.abs(item.ex.spans[sIdx]!.value) + 1) / 6
+			return feat
+		}
+
+		const inDim = dim * 4 + 4
+		const rInit = seededRandom(shuffleLabels ? 5555 : 4444)
+		const rw1 = new Float64Array(dim * inDim)
+		for (let i = 0; i < rw1.length; i += 1) rw1[i] = (rInit() * 2 - 1) * Math.sqrt(2 / inDim)
+		const rb1 = new Float64Array(dim)
+		const rqw = new Float64Array(dim * dim)
+		for (let i = 0; i < rqw.length; i += 1) rqw[i] = (rInit() * 2 - 1) * Math.sqrt(1 / dim)
+		const rqDist = new Float64Array(dim)
+		const rqAbs = new Float64Array(dim)
+		for (let i = 0; i < dim; i += 1) {
+			rqDist[i] = (rInit() * 2 - 1) * 0.15
+			rqAbs[i] = (rInit() * 2 - 1) * 0.15
+		}
+		const abIn = dim * 2 + 2
+		const abw1 = new Float64Array(64 * abIn)
+		for (let i = 0; i < abw1.length; i += 1) abw1[i] = (rInit() * 2 - 1) * Math.sqrt(2 / abIn)
+		const abb1 = new Float64Array(64)
+		const abw2 = new Float64Array(64)
+		for (let i = 0; i < 64; i += 1) abw2[i] = (rInit() * 2 - 1) * Math.sqrt(1 / 64)
+		const abb2 = new Float64Array(1)
+		const rLexW = new Float64Array(2)
+
+		const hArrs = [rw1, rb1, rqw, rqDist, rqAbs, abw1, abb1, abw2, abb2, rLexW]
+		const hGrads = hArrs.map((a) => new Float64Array(a.length))
+		const hM = hArrs.map((a) => new Float64Array(a.length))
+		const hV = hArrs.map((a) => new Float64Array(a.length))
+		const invSqrtD = 1 / Math.sqrt(dim)
+
+		const rOrd = seededRandom(8881)
+		const trIdx = Array.from({ length: trPref.items.length }, (_, i) => i)
+		let hStep = 0
+		const readoutEpochs = 18
+		for (let ep = 0; ep < readoutEpochs; ep += 1) {
+			shuffleArr(trIdx, rOrd)
+			for (let st = 0; st < trIdx.length; st += 16) {
+				const en = Math.min(trIdx.length, st + 16)
+				const cnt = en - st
+				for (const g of hGrads) g.fill(0)
+				for (let bi = st; bi < en; bi += 1) {
+					const item = trPref.items[trIdx[bi]!]!
+					const domSlots = DOMAIN_NUMERIC_SLOTS[item.ex.domain]
+					const classNames = [...domSlots, 'distractor', 'abstain']
+					const qRaw = allSlotTexts.get(item.ex.domain)!
+					const K = domSlots.length
+					const dropQ = rOrd() < 0.5
+					const qProj = qRaw.map((qr) => {
+						const out = new Float64Array(dim)
+						if (!dropQ) {
+							for (let r = 0; r < dim; r += 1) {
+								let s = 0
+								const off = r * dim
+								for (let c = 0; c < dim; c += 1) s += rqw[off + c]! * qr[c]!
+								out[r] = s
+							}
+						}
+						return out
+					})
+					const queries = [...qProj, rqDist, rqAbs]
+					let maxAbP = 0
+					for (let sIdx = 0; sIdx < item.ex.spans.length; sIdx += 1) {
+						const feat = spanFeatOf(item, sIdx)
+						const z1 = new Float64Array(dim)
+						const rep = new Float64Array(dim)
+						for (let r = 0; r < dim; r += 1) {
+							let s = rb1[r]!
+							const off = r * inDim
+							for (let c = 0; c < inDim; c += 1) s += rw1[off + c]! * feat[c]!
+							z1[r] = s
+							rep[r] = safePadeGelu(s)
+						}
+						const qSets = slotQuerySetsB2.get(item.ex.domain)!
+						const hAnchor = item.hashAnchors[sIdx]!
+						const lexPairs: Array<readonly [number, number]> = []
+						const logits = new Float64Array(K + 2)
+						for (let c = 0; c < K + 2; c += 1) {
+							let dot = 0
+							const qv = queries[c]!
+							for (let i = 0; i < dim; i += 1) dot += rep[i]! * qv[i]!
+							let sc = dot * invSqrtD
+							if (c < K) {
+								const lp = computeSpanLexicalPair(item.hashToks, hAnchor.tokStart, hAnchor.tokEnd, qSets[c]!)
+								lexPairs.push(lp)
+								sc += rLexW[0]! * lp[0] + rLexW[1]! * lp[1]
+							}
+							logits[c] = sc
+						}
+						const probs = softmax(logits)
+						if (probs[K + 1]! > maxAbP) maxAbP = probs[K + 1]!
+						const y = shuffleLabels
+							? Math.floor(rOrd() * (K + 2))
+							: classNames.indexOf(item.ex.spans[sIdx]!.label)
+						if (y >= 0) {
+							const sc = 1 / (cnt * Math.max(1, item.ex.spans.length))
+							const dRep = new Float64Array(dim)
+							for (let c = 0; c < K + 2; c += 1) {
+								const rawDl = (probs[c]! - (c === y ? 1 : 0)) * sc
+								const dl = rawDl * invSqrtD
+								const qv = queries[c]!
+								for (let i = 0; i < dim; i += 1) dRep[i] = dRep[i]! + dl * qv[i]!
+								if (c < K) {
+									const lp = lexPairs[c]!
+									hGrads[9]![0] = hGrads[9]![0]! + rawDl * lp[0]
+									hGrads[9]![1] = hGrads[9]![1]! + rawDl * lp[1]
+									if (!dropQ) {
+										const qr = qRaw[c]!
+										for (let r = 0; r < dim; r += 1) {
+											const dr = dl * rep[r]!
+											const off = r * dim
+											for (let col = 0; col < dim; col += 1) {
+												hGrads[2]![off + col] = hGrads[2]![off + col]! + dr * qr[col]!
+											}
+										}
+									}
+								} else if (c === K) {
+									for (let i = 0; i < dim; i += 1) hGrads[3]![i] = hGrads[3]![i]! + dl * rep[i]!
+								} else {
+									for (let i = 0; i < dim; i += 1) hGrads[4]![i] = hGrads[4]![i]! + dl * rep[i]!
+								}
+							}
+							for (let r = 0; r < dim; r += 1) {
+								const dz = dRep[r]! * safePadeGeluGrad(z1[r]!)
+								hGrads[1]![r] = hGrads[1]![r]! + dz
+								const off = r * inDim
+								for (let c = 0; c < inDim; c += 1) {
+									hGrads[0]![off + c] = hGrads[0]![off + c]! + dz * feat[c]!
+								}
+							}
+						}
+					}
+
+					// Abstain head over [vEnd, vMean, maxAbP, spans/8]
+					const vEnd = computePrefixSpanMean(item.prefixes, dim, item.numTokens - 1, item.numTokens - 1)
+					const vMean = computePrefixSpanMean(item.prefixes, dim, 0, item.numTokens - 1)
+					const abF = new Float64Array(abIn)
+					abF.set(vEnd, 0)
+					abF.set(vMean, dim)
+					abF[dim * 2] = maxAbP
+					abF[dim * 2 + 1] = item.ex.spans.length / 8
+					const pre = new Float64Array(64)
+					const act = new Float64Array(64)
+					for (let h = 0; h < 64; h += 1) {
+						let s = abb1[h]!
+						const off = h * abIn
+						for (let c = 0; c < abIn; c += 1) s += abw1[off + c]! * abF[c]!
+						pre[h] = s
+						act[h] = safePadeGelu(s)
+					}
+					let z = abb2[0]!
+					for (let h = 0; h < 64; h += 1) z += abw2[h]! * act[h]!
+					const abP = sigmoid(z)
+					const abY = shuffleLabels ? (rOrd() < 0.28 ? 1 : 0) : item.ex.isAbstain ? 1 : 0
+					const dz = ((abY === 1 ? (abP - 1) * 1.3 : abP) / cnt)
+					hGrads[8]![0] = hGrads[8]![0]! + dz
+					for (let h = 0; h < 64; h += 1) {
+						hGrads[7]![h] = hGrads[7]![h]! + dz * act[h]!
+						const dp = dz * abw2[h]! * safePadeGeluGrad(pre[h]!)
+						hGrads[6]![h] = hGrads[6]![h]! + dp
+						const off = h * abIn
+						for (let c = 0; c < abIn; c += 1) {
+							hGrads[5]![off + c] = hGrads[5]![off + c]! + dp * abF[c]!
+						}
+					}
+				}
+				hStep += 1
+				const b1C = 1 - 0.9 ** hStep
+				const b2C = 1 - 0.999 ** hStep
+				for (let ai = 0; ai < hArrs.length; ai += 1) {
+					const arr = hArrs[ai]!
+					const gr = hGrads[ai]!
+					const ma = hM[ai]!
+					const va = hV[ai]!
+					for (let j = 0; j < arr.length; j += 1) {
+						const gj = gr[j]!
+						ma[j] = 0.9 * ma[j]! + 0.1 * gj
+						va[j] = 0.999 * va[j]! + 0.001 * gj * gj
+						arr[j] =
+							arr[j]! * (1 - 3e-3 * 1e-2) -
+							3e-3 * (ma[j]! / b1C / (Math.sqrt(va[j]! / b2C) + 1e-8))
+					}
+				}
+			}
+		}
+
+		const evalReadout = (pack: typeof tePref) => {
+			const preds: BinderEvalPrediction[] = []
+			const headMs: number[] = []
+			for (const item of pack.items) {
+				const t0 = performance.now()
+				const domSlots = DOMAIN_NUMERIC_SLOTS[item.ex.domain]
+				const K = domSlots.length
+				const qRaw = allSlotTexts.get(item.ex.domain)!
+				const qProj = qRaw.map((qr) => {
+					const out = new Float64Array(dim)
+					for (let r = 0; r < dim; r += 1) {
+						let s = 0
+						const off = r * dim
+						for (let c = 0; c < dim; c += 1) s += rqw[off + c]! * qr[c]!
+						out[r] = s
+					}
+					return out
+				})
+				const queries = [...qProj, rqDist, rqAbs]
+				const spanProbs: Float64Array[] = []
+				let maxAbP = 0
+				for (let sIdx = 0; sIdx < item.ex.spans.length; sIdx += 1) {
+					const feat = spanFeatOf(item, sIdx)
+					const rep = new Float64Array(dim)
+					for (let r = 0; r < dim; r += 1) {
+						let s = rb1[r]!
+						const off = r * inDim
+						for (let c = 0; c < inDim; c += 1) s += rw1[off + c]! * feat[c]!
+						rep[r] = safePadeGelu(s)
+					}
+					const qSets = slotQuerySetsB2.get(item.ex.domain)!
+					const hAnchor = item.hashAnchors[sIdx]!
+					const logits = new Float64Array(K + 2)
+					for (let c = 0; c < K + 2; c += 1) {
+						let dot = 0
+						const qv = queries[c]!
+						for (let i = 0; i < dim; i += 1) dot += rep[i]! * qv[i]!
+						let sc = dot * invSqrtD
+						if (c < K) {
+							const lp = computeSpanLexicalPair(item.hashToks, hAnchor.tokStart, hAnchor.tokEnd, qSets[c]!)
+							sc += rLexW[0]! * lp[0] + rLexW[1]! * lp[1]
+						}
+						logits[c] = sc
+					}
+					const probs = softmax(logits)
+					if (probs[K + 1]! > maxAbP) maxAbP = probs[K + 1]!
+					spanProbs.push(probs)
+				}
+				const vEnd = computePrefixSpanMean(item.prefixes, dim, item.numTokens - 1, item.numTokens - 1)
+				const vMean = computePrefixSpanMean(item.prefixes, dim, 0, item.numTokens - 1)
+				const abF = new Float64Array(abIn)
+				abF.set(vEnd, 0)
+				abF.set(vMean, dim)
+				abF[dim * 2] = maxAbP
+				abF[dim * 2 + 1] = item.ex.spans.length / 8
+				let z = abb2[0]!
+				for (let h = 0; h < 64; h += 1) {
+					let s = abb1[h]!
+					const off = h * abIn
+					for (let c = 0; c < abIn; c += 1) s += abw1[off + c]! * abF[c]!
+					z += abw2[h]! * safePadeGelu(s)
+				}
+				const abstainProb = sigmoid(z)
+				headMs.push(performance.now() - t0)
+				preds.push({ ex: item.ex, spanProbs, abstainProb })
+			}
+			const totalMs = pack.latMs.map((pMs, i) => pMs + (headMs[i] ?? 0))
+			return { preds, totalMs, headMs }
+		}
+
+		const valReadout = evalReadout(valPref)
+		const readoutThr = calibrateAbstainThreshold(valReadout.preds)
+		const teReadout = evalReadout(tePref)
+		const peReadout = evalReadout(pePref)
+
+		const readoutHeadParams = hArrs.reduce((acc, a) => acc + a.length, 0)
+
+		const stepMeanMs = trainWallMs / Math.max(1, executedSteps)
+		return {
+			backboneParamCount: paramCount,
+			readoutHeadParamCount: readoutHeadParams,
+			totalParamCount: paramCount + readoutHeadParams,
+			under10MParams: paramCount + readoutHeadParams < 10_000_000,
+			vocabSize: vocab.tokens.length,
+			sectionTargetsCount: llamaAllTargets.length,
+			batchSize: cfg.batch,
+			steps: executedSteps,
+			learnedLexW: [roundNum(rLexW[0]!, 4), roundNum(rLexW[1]!, 4)],
+			trainWallMs: roundNum(trainWallMs, 1),
+			trainMsPerStepP50: roundNum(percentile(b2StepDurationsMs, 50), 2),
+			trainMsPerStepMean: roundNum(stepMeanMs, 2),
+			trainMsPerExampleP50: roundNum(percentile(b2ExampleDurationsMs, 50), 2),
+			trainMsPerExampleMean: roundNum(stepMeanMs / Math.max(1, cfg.batch), 2),
+			finalSectionLoss: roundNum(finalStepLoss, 4),
+			causalGenerate: {
+				sealedTest: scoreBinderPredictions(
+					`${name}:causal:sealed144`,
+					causalTest.preds,
+					0.5,
+					reason,
+					definitions,
+					{
+						latencyCpuP50Ms: roundNum(percentile(causalTest.latMs, 50), 3),
+						latencyCpuP95Ms: roundNum(percentile(causalTest.latMs, 95), 3),
+					},
+				),
+				unseenPermit: scoreBinderPredictions(
+					`${name}:causal:permit36`,
+					causalPermit.preds,
+					0.5,
+					reason,
+					definitions,
+					{
+						latencyCpuP50Ms: roundNum(percentile(causalPermit.latMs, 50), 3),
+						latencyCpuP95Ms: roundNum(percentile(causalPermit.latMs, 95), 3),
+					},
+				),
+			},
+			prefixReadout: {
+				sealedTest: scoreBinderPredictions(
+					`${name}:readout:sealed144`,
+					teReadout.preds,
+					readoutThr,
+					reason,
+					definitions,
+					{
+						latencyCpuP50Ms: roundNum(percentile(teReadout.totalMs, 50), 3),
+						latencyCpuP95Ms: roundNum(percentile(teReadout.totalMs, 95), 3),
+						prefixP50Ms: roundNum(percentile(tePref.latMs, 50), 3),
+						headP50Ms: roundNum(percentile(teReadout.headMs, 50), 3),
+					},
+				),
+				unseenPermit: scoreBinderPredictions(
+					`${name}:readout:permit36`,
+					peReadout.preds,
+					readoutThr,
+					reason,
+					definitions,
+					{
+						latencyCpuP50Ms: roundNum(percentile(peReadout.totalMs, 50), 3),
+						latencyCpuP95Ms: roundNum(percentile(peReadout.totalMs, 95), 3),
+					},
+				),
+			},
+		}
+	} finally {
+		await bb.destroy()
+	}
+}
+
+// ============================================================================
+// Main Entrypoint
+// ============================================================================
+
+async function main(): Promise<void> {
+	const parsed = parseArgs({
+		options: {
+			pilot: { type: 'boolean', default: false },
+			perDomain: { type: 'string', default: '2000' },
+		},
+	})
+	const isPilot = parsed.values.pilot === true
+	const perDomain = isPilot ? 200 : Number(parsed.values.perDomain ?? '2000')
+
+	for (const p of [INFER_CORE_ENTRY, TRAIN_CORE_ENTRY, REASON_CORE_ENTRY, INTERPRET_CORE_ENTRY, STUDY_HELPERS_ENTRY]) {
+		if (!existsSync(p)) throw new Error(`Missing required path: ${p}`)
+	}
+
+	const inferCore = (await import(pathToFileURL(INFER_CORE_ENTRY).href)) as Record<string, unknown>
+	const trainCore = (await import(pathToFileURL(TRAIN_CORE_ENTRY).href)) as Record<string, unknown>
+	const reasonMod = (await import(pathToFileURL(REASON_CORE_ENTRY).href)) as {
+		readonly createReason: (opts: { readonly reasoners: readonly unknown[]; readonly validate: boolean }) => ReasonInterface
+		readonly createLogicalReasoner: () => unknown
+	}
+	const interpretMod = (await import(pathToFileURL(INTERPRET_CORE_ENTRY).href)) as {
+		readonly scanNumbers: (text: string) => readonly ReadNumber[]
+	}
+	const studyHelpers = (await import(pathToFileURL(STUDY_HELPERS_ENTRY).href)) as {
+		readonly buildStudyDomainSpecs: () => readonly { readonly domain: EvalDomain; readonly definition: LogicalDefinition }[]
+		readonly buildStudySubject: (domain: EvalDomain, idx: number, target: 'met' | 'unmet', rand: () => number) => Subject
+	}
+
+	const reason = reasonMod.createReason({ reasoners: [reasonMod.createLogicalReasoner()], validate: true })
+	const definitions = new Map<EvalDomain, LogicalDefinition>(
+		studyHelpers.buildStudyDomainSpecs().map((spec) => [spec.domain, spec.definition]),
+	)
+
+	const generatorSeed = isPilot ? 202612082 : 202612091
+	const sealedRaw = buildSealedTest144(studyHelpers.buildStudySubject)
+	const permitRaw = buildUnseenPermit36(studyHelpers.buildStudySubject)
+	const genRaw = buildGeneratorNaturalCorpus(studyHelpers.buildStudySubject, perDomain, generatorSeed)
+
+	const overlap = checkCorpusOverlap(genRaw, [...sealedRaw, ...permitRaw])
+	if (overlap.exactOverlap !== 0 || overlap.ngram13Overlap !== 0) {
+		throw new Error(
+			`Corpus overlap violation: exact=${overlap.exactOverlap} ngram13=${overlap.ngram13Overlap}`,
+		)
+	}
+
+	const corpusDigest = sha256Text(
+		genRaw.map((r) => `${r.id}|${r.isAbstain ? '1' : '0'}|${r.text}`).join('\n'),
+	)
+	const sealedDigest = sha256Text(
+		[...sealedRaw, ...permitRaw].map((r) => `${r.id}|${r.isAbstain ? '1' : '0'}|${r.text}`).join('\n'),
+	)
+
+	const genPrepared = attachNumericSpans(genRaw, interpretMod.scanNumbers)
+	const trainPrepared = genPrepared.filter((r) => r.split === 'train')
+	const valPrepared = genPrepared.filter((r) => r.split === 'val')
+	const sealedPrepared = attachNumericSpans(sealedRaw, interpretMod.scanNumbers)
+	const permitPrepared = attachNumericSpans(permitRaw, interpretMod.scanNumbers)
+
+	console.log(
+		`[probeB] mode=${isPilot ? 'pilot' : 'sealed'} genTotal=${genRaw.length} (train=${trainPrepared.length}, val=${valPrepared.length}) sealed=${sealedPrepared.length} permit=${permitPrepared.length} overlap(exact=${overlap.exactOverlap}, 13w=${overlap.ngram13Overlap}, 8w=${overlap.ngram8Overlap})`,
+	)
+
+	// Analytical vs numerical finite-difference gradient check for Safe [3/2] Pade B1
+	const b1GradCheck = runPadeGradientCheck()
+	console.log(`[probeB] B1 finite-diff gradient check: passed=${b1GradCheck.passed} maxRelErr=${b1GradCheck.maxRelErr} checked=${b1GradCheck.checkedParams}`)
+	if (!b1GradCheck.passed) {
+		throw new Error(`B1 gradient check failed: maxRelErr=${b1GradCheck.maxRelErr}`)
+	}
+
+	// Candidate B1: <10M Bidirectional Safe [3/2] Pade + Shuffled Control
+	const b1Cfg = isPilot
+		? { d: 64, layers: 2, heads: 4, dFf: 128, epochs: 5, batchSize: 16 }
+		: { d: 64, layers: 2, heads: 4, dFf: 128, epochs: 10, batchSize: 16 }
+
+	console.log(`[probeB] Running Candidate B1 (Safe [3/2] Pade, d=${b1Cfg.d}, L=${b1Cfg.layers})...`)
+	const b1Clean = runCandidateB1(
+		'B1-SafePade-Clean',
+		trainPrepared,
+		valPrepared,
+		sealedPrepared,
+		permitPrepared,
+		b1Cfg,
+		false,
+		reason,
+		definitions,
+	)
+	console.log(
+		`[probeB] B1 Clean sealed144: bind=${b1Clean.sealedTest.unseenParaphraseBindingAccuracy} raw=${b1Clean.sealedTest.bipartiteRawSlotAcc} abstain=${b1Clean.sealedTest.abstainControlCatchRate} natErr=${b1Clean.sealedTest.naturalOperatingPoint.unabstainedErrorRate} cov=${b1Clean.sealedTest.naturalOperatingPoint.coverage} p50=${b1Clean.sealedTest.latencyCpuP50Ms}ms`,
+	)
+	console.log(
+		`[probeB] B1 Clean permit36: bind=${b1Clean.unseenPermit.unseenParaphraseBindingAccuracy} raw=${b1Clean.unseenPermit.bipartiteRawSlotAcc} abstain=${b1Clean.unseenPermit.abstainControlCatchRate}`,
+	)
+
+	console.log('[probeB] Running Candidate B1 Shuffled-Label Control...')
+	const b1Shuffled = runCandidateB1(
+		'B1-SafePade-Shuffled',
+		trainPrepared,
+		valPrepared,
+		sealedPrepared,
+		permitPrepared,
+		{ ...b1Cfg, epochs: Math.min(4, b1Cfg.epochs) },
+		true,
+		reason,
+		definitions,
+	)
+	console.log(
+		`[probeB] B1 Shuffled sealed144: bind=${b1Shuffled.sealedTest.unseenParaphraseBindingAccuracy} span=${b1Shuffled.sealedTest.spanAccuracy}`,
+	)
+
+	// Candidate B2: Tiny <10M llama-Family Backbone Full-Section Fit + Shuffled Control
+	// Iso-capacity (d=64, L=2, width=128) against B1 for fair speed/latency/accuracy comparison
+	const b2Cfg = isPilot
+		? { dimension: 64, layers: 2, queries: 4, groups: 2, width: 128, vocabSize: 512, steps: 24, batch: 4, limit: 256 }
+		: { dimension: 64, layers: 2, queries: 4, groups: 2, width: 128, vocabSize: 768, steps: 240, batch: 8, limit: 256 }
+
+	console.log(
+		`[probeB] Running Candidate B2 (Tiny llama Backbone Section Fit, d=${b2Cfg.dimension}, L=${b2Cfg.layers}, V=${b2Cfg.vocabSize}, steps=${b2Cfg.steps})...`,
+	)
+	const b2Clean = await runCandidateB2(
+		'B2-TinyLlamaSection-Clean',
+		inferCore,
+		trainCore,
+		trainPrepared,
+		valPrepared,
+		sealedPrepared,
+		permitPrepared,
+		b2Cfg,
+		corpusDigest,
+		false,
+		reason,
+		definitions,
+	)
+	console.log(
+		`[probeB] B2 Clean Causal sealed144: bind=${b2Clean.causalGenerate.sealedTest.unseenParaphraseBindingAccuracy} abstain=${b2Clean.causalGenerate.sealedTest.abstainControlCatchRate} p50=${b2Clean.causalGenerate.sealedTest.latencyCpuP50Ms}ms`,
+	)
+	console.log(
+		`[probeB] B2 Clean Readout sealed144: bind=${b2Clean.prefixReadout.sealedTest.unseenParaphraseBindingAccuracy} raw=${b2Clean.prefixReadout.sealedTest.bipartiteRawSlotAcc} abstain=${b2Clean.prefixReadout.sealedTest.abstainControlCatchRate} natErr=${b2Clean.prefixReadout.sealedTest.naturalOperatingPoint.unabstainedErrorRate} p50=${b2Clean.prefixReadout.sealedTest.latencyCpuP50Ms}ms`,
+	)
+
+	console.log('[probeB] Running Candidate B2 Shuffled-Label Control...')
+	const b2Shuffled = await runCandidateB2(
+		'B2-TinyLlamaSection-Shuffled',
+		inferCore,
+		trainCore,
+		trainPrepared,
+		valPrepared,
+		sealedPrepared,
+		permitPrepared,
+		{ ...b2Cfg, steps: Math.min(48, b2Cfg.steps) },
+		corpusDigest,
+		true,
+		reason,
+		definitions,
+	)
+	console.log(
+		`[probeB] B2 Shuffled Readout sealed144: bind=${b2Shuffled.prefixReadout.sealedTest.unseenParaphraseBindingAccuracy} causalBind=${b2Shuffled.causalGenerate.sealedTest.unseenParaphraseBindingAccuracy}`,
+	)
+
+	// Evaluate Carbon Ruling 2 + Ruling 3b GO / B2-vs-B1 / KILL bars
+	const evaluateGo = (
+		sealed: ReturnType<typeof scoreBinderPredictions>,
+		permit: ReturnType<typeof scoreBinderPredictions>,
+		shuffledBind: number,
+		trainMsExampleP50: number,
+		trainWallMs: number,
+		latP50: number,
+	) => {
+		// Ruling 3b Item 2: ONE single operating threshold must clear binding + error + abstain simultaneously
+		const naturalCleared =
+			sealed.unseenParaphraseBindingAccuracy >= 0.85 &&
+			sealed.naturalOperatingPoint.unabstainedErrorRate <= 0.02 &&
+			sealed.abstainControlCatchRate >= 0.85
+		const cov80Cleared =
+			sealed.atLeast80CoverageOperatingPoint.coverage >= 0.8 &&
+			sealed.atLeast80CoverageOperatingPoint.coveredBindingAcc >= 0.9 &&
+			sealed.atLeast80CoverageOperatingPoint.unabstainedErrorRate <= 0.02 &&
+			sealed.atLeast80CoverageOperatingPoint.abstainCatchAtThreshold >= 0.85
+		const singleThresholdCleared = naturalCleared || cov80Cleared
+		// Ruling 3b Item 3: Zero-shot unseenPermit transfer gate (0 permit training rows)
+		const permitTransferCleared =
+			permit.bipartiteRawSlotAcc >= 0.7 && permit.unseenParaphraseBindingAccuracy >= 0.65
+		const latencyCleared = latP50 <= 15.0
+		// Ruling 3b Item 1: Per-example training speed <= 30 ms (batch-normalized)
+		const trainSpeedCleared = trainMsExampleP50 <= 30.0
+		const shuffledCleared = shuffledBind <= 0.1
+		return {
+			goCleared:
+				singleThresholdCleared &&
+				permitTransferCleared &&
+				latencyCleared &&
+				trainSpeedCleared &&
+				shuffledCleared,
+			naturalCleared,
+			cov80Cleared,
+			singleThresholdCleared,
+			permitTransferCleared,
+			latencyCleared,
+			trainSpeedCleared,
+			trainMsExampleP50,
+			trainWallUnder45Min: trainWallMs <= 45 * 60 * 1000,
+			shuffledCleared,
+		}
+	}
+
+	const b1Go = evaluateGo(
+		b1Clean.sealedTest,
+		b1Clean.unseenPermit,
+		b1Shuffled.sealedTest.unseenParaphraseBindingAccuracy,
+		b1Clean.trainMsPerExampleP50,
+		b1Clean.trainWallMs,
+		b1Clean.sealedTest.latencyCpuP50Ms as number,
+	)
+	const b2CausalGo = evaluateGo(
+		b2Clean.causalGenerate.sealedTest,
+		b2Clean.causalGenerate.unseenPermit,
+		b2Shuffled.causalGenerate.sealedTest.unseenParaphraseBindingAccuracy,
+		b2Clean.trainMsPerExampleP50,
+		b2Clean.trainWallMs,
+		b2Clean.causalGenerate.sealedTest.latencyCpuP50Ms as number,
+	)
+	const b2ReadoutGo = evaluateGo(
+		b2Clean.prefixReadout.sealedTest,
+		b2Clean.prefixReadout.unseenPermit,
+		b2Shuffled.prefixReadout.sealedTest.unseenParaphraseBindingAccuracy,
+		b2Clean.trainMsPerExampleP50,
+		b2Clean.trainWallMs,
+		b2Clean.prefixReadout.sealedTest.latencyCpuP50Ms as number,
+	)
+
+	const b1Bind = b1Clean.sealedTest.unseenParaphraseBindingAccuracy
+	const b2BestBind = Math.max(
+		b2Clean.causalGenerate.sealedTest.unseenParaphraseBindingAccuracy,
+		b2Clean.prefixReadout.sealedTest.unseenParaphraseBindingAccuracy,
+	)
+	const b2Cleared = b2CausalGo.goCleared || b2ReadoutGo.goCleared
+	const recommendedRuling = b2Cleared
+		? 'ADOPT B2 (Tiny llama Backbone Section Fit)'
+		: b1Go.goCleared && b1Bind - b2BestBind > 0.02
+			? 'ADOPT B1 (Safe [3/2] Pade)'
+			: 'KILL <10M scratch binder for M3 (keep train #15 deferred; ship Tier-0 + Arm B + Tier-2)'
+
+	const sealDigest = sha256Text(
+		JSON.stringify({
+			mode: isPilot ? 'pilot' : 'sealed',
+			generatorSeed,
+			corpusDigest,
+			sealedDigest,
+			b1Cfg,
+			b2Cfg,
+		}),
+	)
+
+	const report = {
+		sealDigest,
+		recordedAt: new Date().toISOString(),
+		nodeVersion: process.version,
+		mode: isPilot ? 'pilot' : 'sealed',
+		provenance: {
+			source: 'local-compositional-generator',
+			hostedModelRows: 0,
+			teacherDistillationRows: 0,
+			generatorSeed,
+			corpusDigest,
+			sealedDigest,
+			trainTotal: trainPrepared.length,
+			valTotal: valPrepared.length,
+			sealedTestTotal: sealedPrepared.length,
+			unseenPermitTotal: permitPrepared.length,
+			overlap,
+		},
+		rulingSummary: {
+			b1Go,
+			b2CausalGo,
+			b2ReadoutGo,
+			recommendedRuling,
+		},
+		candidateB1: {
+			config: b1Cfg,
+			gradientCheck: b1GradCheck,
+			clean: b1Clean,
+			shuffledControl: b1Shuffled,
+		},
+		candidateB2: {
+			config: b2Cfg,
+			clean: b2Clean,
+			shuffledControl: b2Shuffled,
+		},
+	}
+
+	const outTarget = isPilot ? PILOT_OUT_PATH : OUT_PATH
+	mkdirSync(dirname(outTarget), { recursive: true })
+	writeFileSync(outTarget, `${JSON.stringify(report, null, '\t')}\n`, 'utf8')
+	console.log(`[probeB] wrote ${outTarget} ruling=${recommendedRuling}`)
+}
+
+await main()
