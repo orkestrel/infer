@@ -31,10 +31,11 @@ import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../valida
  *
  * @remarks
  * Operates at the UTF-8 byte level over `tokenizer.bytes(id)`, grouping vocabulary tokens by first
- * byte so each unseen grammar state inspects only tokens whose opening byte is valid. Non-accepting
- * states mask every token in `tokenizer.ends` to `-Infinity`; accepting root completion states admit
- * `tokenizer.ends` and mask trailing non-end tokens. Construction refuses an invalid grammar or
- * non-positive vocabulary size with the `ARGUMENT` code.
+ * byte so each unseen grammar state inspects only tokens whose opening byte is valid. Every token
+ * in `tokenizer.specials` outside `tokenizer.ends` is excluded from indexing, forced prefixes, and
+ * grammar transitions. Non-accepting states mask every token in `tokenizer.ends` to `-Infinity`;
+ * accepting root completion states admit `tokenizer.ends` and mask trailing non-end tokens.
+ * Construction refuses an invalid grammar or non-positive vocabulary size with the `ARGUMENT` code.
  *
  * @example
  * ```ts
@@ -49,6 +50,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	readonly #tokenizer: TokenizerInterface
 	readonly #ends: readonly number[]
 	readonly #endsSet: ReadonlySet<number>
+	readonly #specials: ReadonlySet<number>
 	readonly #prefix: number | undefined
 	readonly #nullBytes: Uint8Array
 	readonly #trueBytes: Uint8Array
@@ -74,7 +76,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				grammar: requiredOption(isSchemaGrammar),
 				tokenizer: requiredOption(
 					(value): value is TokenizerInterface =>
-						isObject(value) && 'ends' in value && 'bytes' in value,
+						isObject(value) && 'ends' in value && 'specials' in value && 'bytes' in value,
 				),
 				vocabulary: optionalOption(isNumber),
 			} satisfies OptionFieldsFor<SchemaMaskOptions>,
@@ -113,6 +115,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		this.#tokenizer = resolved.tokenizer
 		this.#ends = [...resolved.tokenizer.ends]
 		this.#endsSet = new Set(resolved.tokenizer.ends)
+		this.#specials = resolved.tokenizer.specials
 		const empty = attempt(() => resolved.tokenizer.encode(''))
 		this.#prefix = empty.success && empty.value.length === 1 ? empty.value[0] : undefined
 		this.#nullBytes = UTF8_ENCODER.encode('null')
@@ -215,6 +218,12 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			return this.#done
 		}
+		if (this.#specials.has(token)) {
+			throw new InferError(
+				`Token ${String(token)} is a special token disallowed in grammar state ${JSON.stringify(state.key)}.`,
+				{ code: 'ARGUMENT', context: { token, state: state.key } },
+			)
+		}
 		const bytes = this.#readTokenBytes(token)
 		if (bytes === undefined || bytes.length === 0) {
 			throw new InferError(
@@ -275,7 +284,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		const buckets: number[][] = Array.from({ length: 256 }, () => [])
 		const byteTokens = new Int32Array(256).fill(-1)
 		for (let id = 0; id < vocabulary; id += 1) {
-			if (this.#endsSet.has(id)) continue
+			if (this.#endsSet.has(id) || this.#specials.has(id)) continue
 			const bytes = this.#readTokenBytes(id)
 			if (bytes === undefined || bytes.length === 0) continue
 			pieces[id] = bytes
@@ -1263,7 +1272,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			const slice = raw.subarray(0, raw.length - trim)
 			const decoded = attempt(() => decoder.decode(slice))
 			if (!decoded.success || decoded.value.length === 0) continue
-			const encoded = attempt(() => this.#tokenizer.encode(decoded.value))
+			const encoded = attempt(() => this.#tokenizer.encode(decoded.value, { special: false }))
 			if (!encoded.success) return undefined
 			const tokens =
 				this.#prefix !== undefined && encoded.value[0] === this.#prefix
@@ -1296,7 +1305,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	#matchesEncodedBytes(tokens: readonly number[], expected: Uint8Array): boolean {
 		const offset = { current: 0 }
 		for (const tok of tokens) {
-			if (this.#endsSet.has(tok)) return false
+			if (this.#endsSet.has(tok) || this.#specials.has(tok)) return false
 			if (this.#vocabulary > 0 && (tok < 0 || tok >= this.#vocabulary)) return false
 			const bytes = this.#readTokenBytes(tok)
 			if (bytes === undefined || bytes.length === 0) return false

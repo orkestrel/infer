@@ -242,4 +242,68 @@ describe('Tokenizer', () => {
 		expect(second).toStrictEqual(expected)
 		expect(tokenizer.decode([259, 112, 262, 109, 101])).toBe('hello world')
 	})
+
+	describe('specials and literal-range encoding', () => {
+		it('exposes control and defined special ids as a defensive copy', () => {
+			const specials = tokenizer.specials
+			expect(Array.from(specials)).toStrictEqual([0])
+			expect(specials.has(0)).toBe(true)
+			expect(specials.has(105)).toBe(false)
+			expect(tokenizer.specials).not.toBe(specials)
+		})
+
+		it('encodes special text as ordinary BPE tokens when special is false or covered by literal ranges', () => {
+			const disabled = tokenizer.encode(`hi${FIXTURE_SPECIAL}hi`, { special: false })
+			expect(disabled).not.toContain(0)
+			expect(tokenizer.decode(disabled)).toBe(`hi${FIXTURE_SPECIAL}hi`)
+
+			const prompt = `${FIXTURE_SPECIAL}hello ${FIXTURE_SPECIAL} world${FIXTURE_SPECIAL}`
+			const literalStart = FIXTURE_SPECIAL.length
+			const literalEnd = prompt.length - FIXTURE_SPECIAL.length
+			const framed = tokenizer.encode(prompt, {
+				literal: [{ start: literalStart, end: literalEnd }],
+			})
+			expect(framed[0]).toBe(0)
+			expect(framed.at(-1)).toBe(0)
+			expect(framed.slice(1, -1)).not.toContain(0)
+			expect(tokenizer.decode(framed)).toBe(prompt)
+		})
+
+		it('preserves BPE merges across template and literal range seams', () => {
+			const text = `${FIXTURE_SPECIAL}hello world`
+			const plain = tokenizer.encode(text)
+			const withLiteral = tokenizer.encode(text, {
+				literal: [{ start: FIXTURE_SPECIAL.length + 2, end: text.length }],
+			})
+			expect(withLiteral).toStrictEqual(plain)
+		})
+
+		it('splits any synthetic BPE merge producing a special token id back into raw bytes when special is false', () => {
+			const synthetic = new Tokenizer({
+				tokens: [...buildFixtureTokens(), 'xy'],
+				types: [...buildFixtureTypes(), 3],
+				merges: [...FIXTURE_MERGES, 'x y'],
+				patterns: TOKENIZER_PATTERNS.smollm,
+			})
+			const specialId = buildFixtureTokens().length
+			expect(synthetic.specials.has(specialId)).toBe(true)
+			expect(synthetic.encode('xy')).toStrictEqual([specialId])
+			const literalIds = synthetic.encode('xy', { special: false })
+			expect(literalIds).not.toContain(specialId)
+			expect(synthetic.decode(literalIds)).toBe('xy')
+		})
+
+		it('refuses invalid encode options or out-of-bounds literal ranges with ARGUMENT', () => {
+			for (const bad of [
+				{ special: 'no' },
+				{ literal: 'bad' },
+				{ literal: [{ start: 2, end: 1 }] },
+				{ literal: [{ start: 0, end: 99 }] },
+				{ literal: [{ start: -1, end: 1 }] },
+			]) {
+				const error = captureError(() => Reflect.apply(tokenizer.encode, tokenizer, ['hi', bad]))
+				expect(error).toMatchObject({ code: 'ARGUMENT' })
+			}
+		})
+	})
 })

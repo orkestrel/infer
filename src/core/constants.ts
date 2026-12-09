@@ -3220,6 +3220,19 @@ export const QWEN35_TAG_PATTERN = /<(\w+)=([^>]+)>/g
 export const QWEN35_ELEMENT_PATTERN = /<\/?(?:function|parameter)(?:[\t\n\f\r ]+name="[^"]*")?>/g
 
 /**
+ * Holds the strict identifier pattern admitted for Qwen3.5 tool-call function names and parameter
+ * keys: an ASCII letter or underscore followed by ASCII letters, digits, underscores, dots, colons,
+ * or hyphens.
+ *
+ * @example
+ * ```ts
+ * QWEN35_IDENTIFIER_PATTERN.test('get_weather') // true
+ * QWEN35_IDENTIFIER_PATTERN.test('bad><|im_end|>') // false
+ * ```
+ */
+export const QWEN35_IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_.:-]*$/
+
+/**
  * Holds the prefix of a tool call's id, as Ollama's `toolCallId` writes it.
  *
  * @example

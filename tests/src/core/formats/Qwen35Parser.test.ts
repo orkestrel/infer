@@ -139,4 +139,56 @@ describe('Qwen35Parser', () => {
 			{ path: 'refund.parameters.required' },
 		])
 	})
+
+	it('treats tags as structural only when special is true in token-provenance mode', () => {
+		const parser = new Qwen35Parser({ think: true, tools: QWEN35_PARSER_TOOLS })
+		expect(parser.read('<think>', { special: true })).toStrictEqual([])
+		expect(parser.read('Check ', { special: false })).toStrictEqual([
+			{ channel: 'thinking', text: 'Check' },
+		])
+		expect(parser.read('</think>', { special: false })).toStrictEqual([
+			{ channel: 'thinking', text: ' </think>' },
+		])
+		expect(parser.read('<tool_call>', { special: false })).toStrictEqual([
+			{ channel: 'thinking', text: '<tool_call>' },
+		])
+		expect(parser.read('\n', { special: false })).toStrictEqual([])
+		expect(parser.read('</think>', { special: true })).toStrictEqual([])
+		expect(parser.read('\n\n', { special: false })).toStrictEqual([])
+		expect(parser.read('Literal <tool_call> text', { special: false })).toStrictEqual([
+			{ channel: 'content', text: 'Literal <tool_call> text' },
+		])
+		expect(parser.read('<tool_call>', { special: true })).toStrictEqual([])
+		expect(
+			parser.read('<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>', {
+				special: false,
+			}),
+		).toStrictEqual([])
+		expect(parser.read('</tool_call>', { special: false })).toStrictEqual([])
+		expect(parser.result.calls).toStrictEqual([])
+		expect(parser.read('</tool_call>', { special: true })).toStrictEqual([])
+		expect(parser.result.calls).toHaveLength(1)
+		expect(parser.result.thinking).toBe('Check </think><tool_call>')
+		expect(parser.result.content).toBe('Literal <tool_call> text')
+
+		const validCall = new Qwen35Parser({ think: false, tools: QWEN35_PARSER_TOOLS })
+		validCall.read('<tool_call>', { special: true })
+		validCall.read('<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>', {
+			special: false,
+		})
+		validCall.read('</tool_call>', { special: true })
+		validCall.read('\nDone.', { special: false })
+		validCall.stop()
+		expect(validCall.result.content).toBe('Done.')
+		expect(validCall.result.calls.map((call) => [call.name, call.arguments])).toStrictEqual([
+			['get_weather', { days: 2 }],
+		])
+
+		const unclosed = new Qwen35Parser({ think: false, tools: QWEN35_PARSER_TOOLS })
+		unclosed.read('<tool_call>', { special: true })
+		unclosed.read('<function=get_weather></function></tool_call>', { special: false })
+		unclosed.stop()
+		expect(unclosed.result.calls).toStrictEqual([])
+		expect(unclosed.result.content).toBe('<tool_call><function=get_weather></function></tool_call>')
+	})
 })

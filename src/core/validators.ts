@@ -63,6 +63,7 @@ import type {
 	SpanMaskState,
 	StackedTarget,
 	StepReading,
+	TextRange,
 	ThinkOptions,
 	ThreadProgram,
 	TokenSpan,
@@ -1582,6 +1583,33 @@ export function isPassBank(value: unknown): value is PassBank {
 			return false
 		}
 		return value.end > value.start
+	})
+}
+
+/**
+ * Checks whether a value is a valid half-open UTF-16 `TextRange`: a record carrying non-negative
+ * safe integer `start` and `end` offsets with `start <= end`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `TextRange`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTextRange({ start: 0, end: 5 }) // true
+ * isTextRange({ start: 5, end: 2 }) // false
+ * ```
+ */
+export function isTextRange(value: unknown): value is TextRange {
+	return holds(() => {
+		if (
+			!recordOf({
+				start: andOf(isNonNegativeInteger, isSafeInteger),
+				end: andOf(isNonNegativeInteger, isSafeInteger),
+			})(value)
+		) {
+			return false
+		}
+		return value.start <= value.end
 	})
 }
 

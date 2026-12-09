@@ -752,6 +752,42 @@ export interface HeadRecord {
 }
 
 /**
+ * Carries a half-open UTF-16 code-unit interval `[start, end)` inside a prompt string.
+ *
+ * @example
+ * ```ts
+ * const range: TextRange = { start: 17, end: 27 }
+ * ```
+ */
+export interface TextRange {
+	/** Holds the inclusive UTF-16 start offset (`0 <= start <= end`). */
+	readonly start: number
+	/** Holds the exclusive UTF-16 end offset (`start <= end <= text.length`). */
+	readonly end: number
+}
+
+/**
+ * Configures one call to `TokenizerInterface.encode`: whether special tokens split out of the text,
+ * and optional literal ranges inside which special-token matches stay ordinary text.
+ *
+ * @remarks
+ * If `special` is `false`, no control or defined token splits out of the text. Default: `true`.
+ * When `special` is `true`, `literal` names half-open UTF-16 ranges whose overlapping special-token
+ * matches fall through to ordinary BPE with their surrounding text. Default: none.
+ *
+ * @example
+ * ```ts
+ * const options: TokenizerEncodeOptions = { special: true, literal: [{ start: 17, end: 27 }] }
+ * ```
+ */
+export interface TokenizerEncodeOptions {
+	/** If `true`, special tokens outside `literal` ranges encode as their special ids; if `false`, none do. */
+	readonly special?: boolean
+	/** Holds half-open UTF-16 ranges inside which special-token matches encode as ordinary text. */
+	readonly literal?: readonly TextRange[]
+}
+
+/**
  * Encodes text into token ids and decodes token ids into text, as the base file's tokenizer
  * metadata defines.
  *
@@ -789,12 +825,17 @@ export interface TokenizerInterface {
 	 */
 	readonly ends: readonly number[]
 	/**
+	 * Holds every `control` and `defined` special token id in the vocabulary.
+	 */
+	readonly specials: ReadonlySet<number>
+	/**
 	 * Encodes text into token ids.
 	 *
 	 * @param text - The text to encode
+	 * @param options - Optional special-token switch and literal ranges
 	 * @returns The token ids, in order
 	 */
-	encode(text: string): readonly number[]
+	encode(text: string, options?: TokenizerEncodeOptions): readonly number[]
 	/**
 	 * Decodes token ids into text.
 	 *
@@ -4740,6 +4781,8 @@ export interface ChatTemplateRenderOptions {
 	readonly enableThinking?: boolean
 	/** Enables vision index labels in templates that read Hugging Face's `add_vision_id`. */
 	readonly addVisionId?: boolean
+	/** If `true`, skips special-token refusal on untrusted inputs; if `false`, refuses configured special tokens in untrusted inputs. Default: `false`. */
+	readonly trust?: boolean
 }
 
 /**
@@ -4801,6 +4844,80 @@ export interface ChatFormatOptions {
 }
 
 /**
+ * Carries one structural or literal text part used to assemble a framed prompt and its literal
+ * ranges.
+ *
+ * @example
+ * ```ts
+ * const part: PromptPart = { text: 'Hello', literal: true }
+ * ```
+ */
+export interface PromptPart {
+	/** Holds the text contributed by this part. */
+	readonly text: string
+	/** If `true`, special tokens and image tags inside `text` stay ordinary text; if `false`, `text` is structural framing. */
+	readonly literal: boolean
+}
+
+/**
+ * Carries one decoded token piece alongside whether it arrived from a special token id.
+ *
+ * @example
+ * ```ts
+ * const piece: TokenPiece = { text: '</think>', special: true }
+ * ```
+ */
+export interface TokenPiece {
+	/** Holds the decoded text of this piece. */
+	readonly text: string
+	/** If `true`, this piece came from a `control` or `defined` special token id; if `false`, from ordinary BPE tokens. */
+	readonly special: boolean
+}
+
+/**
+ * Carries a framed chat prompt's text and the half-open UTF-16 ranges that hold untrusted literal
+ * content.
+ *
+ * @example
+ * ```ts
+ * const framed: ChatFormatResult = { text: '<|im_start|>user\nHi<|im_end|>\n', literal: [{ start: 17, end: 19 }] }
+ * ```
+ */
+export interface ChatFormatResult {
+	/** Holds the rendered prompt text. */
+	readonly text: string
+	/** Holds the half-open UTF-16 ranges of untrusted content inside `text`. */
+	readonly literal: readonly TextRange[]
+}
+
+/**
+ * Configures one `ChatParserInterface.read` call with whether the piece came from a special token
+ * id.
+ *
+ * @example
+ * ```ts
+ * const options: ChatParserReadOptions = { special: false }
+ * ```
+ */
+export interface ChatParserReadOptions {
+	/** If `true`, structural tags in the piece trigger transitions; if `false`, the piece stays in-channel; omitted keeps text matching. */
+	readonly special?: boolean
+}
+
+/**
+ * Configures a `ThinkParser` for token-id-driven `<think>…</think>` channel separation.
+ *
+ * @example
+ * ```ts
+ * const options: ThinkParserOptions = { open: true }
+ * ```
+ */
+export interface ThinkParserOptions {
+	/** If `true`, the parser starts inside a reasoning span; if `false`, outside one. Default: `false`. */
+	readonly open?: boolean
+}
+
+/**
  * Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.
  *
  * @remarks
@@ -4846,6 +4963,7 @@ export interface ChatParserInterface {
 	 * Reads one piece of the reply's text and returns the deltas it settles.
 	 *
 	 * @param text - The next piece of decoded text
+	 * @param options - Optional provenance flag stating whether the piece arrived as a special token id
 	 * @returns The `thinking` and `content` deltas the piece settles, in order
 	 *
 	 * @example
@@ -4853,7 +4971,7 @@ export interface ChatParserInterface {
 	 * parser.read('The order is late.\n</th') // [{ channel: 'thinking', text: 'The order is late.' }]
 	 * ```
 	 */
-	read(text: string): readonly ProviderDelta[]
+	read(text: string, options?: ChatParserReadOptions): readonly ProviderDelta[]
 	/**
 	 * Ends the reply and returns the deltas the held text settles.
 	 *
@@ -4901,6 +5019,19 @@ export interface ChatFormatInterface {
 	 * ```
 	 */
 	render(messages: readonly Message[], options?: ChatFormatOptions): string
+	/**
+	 * Frames a conversation into prompt text and the UTF-16 ranges of its untrusted literal content.
+	 *
+	 * @param messages - The conversation, in order
+	 * @param options - The reasoning switch and the advertised tools
+	 * @returns The prompt text and its literal ranges
+	 *
+	 * @example
+	 * ```ts
+	 * format.frame?.([{ id: 'm1', role: 'user', content: 'Hi' }], { think: false })
+	 * ```
+	 */
+	frame?(messages: readonly Message[], options?: ChatFormatOptions): ChatFormatResult
 	/**
 	 * Returns a fresh parser for the reply that follows a render.
 	 *
@@ -5031,6 +5162,8 @@ export interface ChatTemplateOptions {
 	readonly bosToken?: string
 	/** Holds the text of the end-of-sequence token; mirrors Hugging Face's `eos_token`. */
 	readonly eosToken?: string
+	/** Holds special-token strings refused inside untrusted inputs when rendering with `trust: false`. */
+	readonly specials?: readonly string[]
 }
 
 /**
@@ -5111,6 +5244,8 @@ export interface InferProviderOptions {
 	readonly truncate?: boolean
 	/** Holds an optional per-call deadline in positive finite milliseconds, up to `MAX_TIMEOUT_MS`. */
 	readonly timeout?: number
+	/** If `true`, enables special tokens and caller-typed `[img-K]` tags inside message text; if `false`, keeps untrusted content literal and refuses special tokens in Jinja template inputs. Default: `false`. */
+	readonly trust?: boolean
 }
 
 /**

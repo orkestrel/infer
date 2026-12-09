@@ -99,6 +99,7 @@ import type {
 	ThreadProgram,
 	ThreadSetup,
 	TokenSpan,
+	TokenizerEncodeOptions,
 	TokenizerInterface,
 	TrainPlan,
 	UNetArchitecture,
@@ -19326,8 +19327,11 @@ export function createTrackedTokenizer(
 		get ends() {
 			return tokenizer.ends
 		},
-		encode(text: string): readonly number[] {
-			return tokenizer.encode(text)
+		get specials() {
+			return tokenizer.specials
+		},
+		encode(text: string, options?: TokenizerEncodeOptions): readonly number[] {
+			return tokenizer.encode(text, options)
 		},
 		decode(tokens: readonly number[]): string {
 			return tokenizer.decode(tokens)

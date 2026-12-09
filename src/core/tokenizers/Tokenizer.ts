@@ -1,5 +1,10 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
-import type { TokenizerInterface, TokenizerOptions } from '../types.js'
+import type {
+	TextRange,
+	TokenizerEncodeOptions,
+	TokenizerInterface,
+	TokenizerOptions,
+} from '../types.js'
 import {
 	defaultOption,
 	isArray,
@@ -19,9 +24,11 @@ import {
 	collectEndTokens,
 	joinBytes,
 	escapePattern,
+	matchesLiteralRange,
 	quoteFaultText,
 	splitPieces,
 } from '../helpers.js'
+import { isTextRange } from '../validators.js'
 import { WordMerge } from './WordMerge.js'
 
 /**
@@ -30,7 +37,10 @@ import { WordMerge } from './WordMerge.js'
  *
  * @remarks
  * Encoding splits every `control` and `defined` token out of the text first, longest first at each
- * position, and emits its id. It splits the rest by `patterns` in order, maps each piece's UTF-8 bytes
+ * position, and emits its id unless `options.special` is `false` or the match overlaps a range in
+ * `options.literal` (leaving non-special text contiguous across literal boundaries so BPE merges
+ * stay intact, while splitting any synthetic BPE merge that equals a special id back to bytes). It
+ * splits the rest by `patterns` in order, maps each piece's UTF-8 bytes
  * to GPT-2's byte-level alphabet, merges each piece by the merge ranks through a `WordMerge`, and
  * emits each symbol's id. It prepends `begin` when `prepend` is `true`. Decoding writes each
  * `control` and `defined` token as its text and every other token through the byte-level alphabet,
@@ -125,7 +135,7 @@ export class Tokenizer implements TokenizerInterface {
 		this.#split =
 			texts.length === 0
 				? undefined
-				: new RegExp(`(${texts.map((token) => escapePattern(token)).join('|')})`, 'u')
+				: new RegExp(texts.map((token) => escapePattern(token)).join('|'), 'gu')
 		this.#alphabet = buildByteTable()
 		this.#values = new Map(this.#alphabet.map((character, byte) => [character, byte]))
 		this.#begin = begin
@@ -162,11 +172,46 @@ export class Tokenizer implements TokenizerInterface {
 		return this.#ends
 	}
 
-	encode(text: string): readonly number[] {
-		const parts = this.#split === undefined ? [text] : text.split(this.#split)
-		const ids = parts.flatMap((part, index) =>
-			index % 2 === 1 ? [this.#readId(part)] : this.#encodeText(part),
-		)
+	/** Holds every `control` and `defined` special token id in the vocabulary. */
+	get specials(): ReadonlySet<number> {
+		return new Set(this.#specials)
+	}
+
+	encode(text: string, options?: TokenizerEncodeOptions): readonly number[] {
+		const resolved =
+			options === undefined
+				? { special: true, literal: undefined }
+				: resolveOptions(
+						options,
+						{
+							special: defaultOption(isBoolean, true),
+							literal: optionalOption((value): value is readonly TextRange[] => isArray(value)),
+						} satisfies OptionFieldsFor<TokenizerEncodeOptions>,
+						{
+							door: 'Tokenizer.encode',
+							refuse: (fault) => {
+								const cause = optionFaultToError(fault, 'Tokenizer.encode')
+								return new InferError(cause.message, {
+									code: 'ARGUMENT',
+									...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+									cause,
+								})
+							},
+							check: (candidate) => {
+								if (candidate.literal === undefined) return
+								for (let index = 0; index < candidate.literal.length; index += 1) {
+									const range = candidate.literal[index]
+									if (!isTextRange(range) || range.end > text.length) {
+										throw new InferError(
+											`The literal range at index ${index} is outside [0, ${text.length}] or not a valid TextRange.`,
+											{ code: 'ARGUMENT', context: { field: 'literal', index } },
+										)
+									}
+								}
+							},
+						},
+					)
+		const ids = this.#encodeWithRanges(text, resolved.special, resolved.literal)
 		return this.#begin === undefined || !this.#prepend ? ids : [this.#begin, ...ids]
 	}
 
@@ -201,7 +246,37 @@ export class Tokenizer implements TokenizerInterface {
 		return resolved
 	}
 
-	// Splits text by each pattern in turn, then encodes each piece.
+	// Splits text on special tokens outside `literal` ranges while keeping adjacent plain text fused.
+	#encodeWithRanges(
+		text: string,
+		special: boolean,
+		literal: readonly TextRange[] | undefined,
+	): readonly number[] {
+		if (!special || this.#split === undefined) return this.#encodeText(text)
+		const hasLiteral = literal !== undefined && literal.length > 0
+		const matches = Array.from(text.matchAll(this.#split)).filter(
+			(match) =>
+				!hasLiteral || !matchesLiteralRange(match.index, match.index + match[0].length, literal),
+		)
+		if (matches.length === 0) return this.#encodeText(text)
+		const ids: number[] = []
+		let cursor = 0
+		for (let index = 0; index < matches.length; index += 1) {
+			const match = matches[index]
+			if (match === undefined) continue
+			if (match.index > cursor) {
+				ids.push(...this.#encodeText(text.slice(cursor, match.index)))
+			}
+			ids.push(this.#readId(match[0]))
+			cursor = match.index + match[0].length
+		}
+		if (cursor < text.length) {
+			ids.push(...this.#encodeText(text.slice(cursor)))
+		}
+		return ids
+	}
+
+	// Splits text by each pattern in turn, then encodes each piece without emitting special ids.
 	#encodeText(text: string): readonly number[] {
 		const pieces = this.#patterns.reduce<readonly string[]>(
 			(current, pattern) => current.flatMap((piece) => splitPieces(piece, pattern)),
@@ -213,7 +288,11 @@ export class Tokenizer implements TokenizerInterface {
 				{ ranks: this.#ranks },
 			)
 				.execute()
-				.map((symbol) => this.#readId(symbol)),
+				.flatMap((symbol) => {
+					const id = this.#readId(symbol)
+					if (!this.#specials.has(id) || symbol.length <= 1) return [id]
+					return Array.from(symbol, (character) => this.#readId(character))
+				}),
 		)
 	}
 

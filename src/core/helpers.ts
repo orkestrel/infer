@@ -56,6 +56,8 @@ import type {
 	BatchPage,
 	BindingKey,
 	CacheSnapshot,
+	ChatFormatResult,
+	ChatTemplateRenderOptions,
 	DeviceReading,
 	DraftCountInput,
 	DraftRound,
@@ -153,6 +155,7 @@ import type {
 	PassSectionEntry,
 	PassSectionLayout,
 	PassSelection,
+	PromptPart,
 	QuantizationFormat,
 	QuantizationRecipe,
 	RecurCommand,
@@ -169,6 +172,8 @@ import type {
 	SkinnyPass,
 	ThreadMessage,
 	ThreadSetup,
+	TextRange,
+	TokenPiece,
 	TokenSpan,
 	TokenizerInterface,
 	TrainPlan,
@@ -238,6 +243,7 @@ import {
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
+	isObject,
 	isRecord,
 	isSafeInteger,
 	isSharedArrayBuffer,
@@ -400,6 +406,7 @@ import {
 	WASM_TYPES,
 	PRESENCE_WINDOW,
 	QWEN35_ELEMENT_PATTERN,
+	QWEN35_IDENTIFIER_PATTERN,
 	QWEN35_RESPONSE_CLOSE,
 	QWEN35_RESPONSE_OPEN,
 	QWEN35_TAG_PATTERN,
@@ -22942,16 +22949,330 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
 }
 
 /**
+ * Checks whether a half-open UTF-16 interval `[start, end)` overlaps any non-empty literal range.
+ *
+ * @param start - The inclusive UTF-16 start offset
+ * @param end - The exclusive UTF-16 end offset
+ * @param literal - The literal ranges to test against
+ * @returns True if `[start, end)` overlaps at least one non-empty range in `literal`; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesLiteralRange(17, 27, [{ start: 17, end: 27 }]) // true
+ * matchesLiteralRange(27, 37, [{ start: 17, end: 27 }]) // false
+ * ```
+ */
+export function matchesLiteralRange(
+	start: number,
+	end: number,
+	literal: readonly TextRange[],
+): boolean {
+	return literal.some((range) => range.start < range.end && start < range.end && end > range.start)
+}
+
+/**
+ * Projects a list of half-open UTF-16 `TextRange` intervals onto the slice `[start, end)`,
+ * clamping each range to the slice, shifting it by `-start`, and omitting empty intersections.
+ *
+ * @param ranges - The source ranges in the parent string
+ * @param start - The inclusive UTF-16 start offset of the slice
+ * @param end - The exclusive UTF-16 end offset of the slice
+ * @returns The shifted non-empty ranges inside `[0, end - start)`
+ *
+ * @example
+ * ```ts
+ * sliceTextRanges([{ start: 5, end: 12 }], 8, 15) // [{ start: 0, end: 4 }]
+ * ```
+ */
+export function sliceTextRanges(
+	ranges: readonly TextRange[],
+	start: number,
+	end: number,
+): readonly TextRange[] {
+	return ranges.flatMap((range) => {
+		const clippedStart = Math.max(range.start, start)
+		const clippedEnd = Math.min(range.end, end)
+		return clippedStart < clippedEnd
+			? [{ start: clippedStart - start, end: clippedEnd - start }]
+			: []
+	})
+}
+
+/**
+ * Collects the deduplicated non-empty decoded text of every special token in `tokenizer.specials`,
+ * sorted by descending length.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @returns The special-token strings, longest first
+ *
+ * @example
+ * ```ts
+ * collectSpecialTexts(tokenizer) // ['<|im_start|>', '<|im_end|>', ...]
+ * ```
+ */
+export function collectSpecialTexts(tokenizer: TokenizerInterface): readonly string[] {
+	return Array.from(
+		new Set(
+			Array.from(tokenizer.specials, (id) => tokenizer.decode([id])).filter(
+				(text) => text.length > 0,
+			),
+		),
+	).toSorted((one, two) => two.length - one.length)
+}
+
+/**
+ * Finds the unique special token id a tokenizer assigns to `text`, returning `undefined` when
+ * `text` does not encode to a single id in `tokenizer.specials` or cannot be encoded by a partial
+ * vocabulary.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @param text - The tag text to look up
+ * @returns The special token id, or undefined
+ *
+ * @example
+ * ```ts
+ * findSpecialToken(tokenizer, '</think>') // 248069 on Qwen3.5's vocabulary
+ * ```
+ */
+export function findSpecialToken(tokenizer: TokenizerInterface, text: string): number | undefined {
+	const empty = attempt(() => tokenizer.encode(''))
+	const encoded = attempt(() => tokenizer.encode(text))
+	if (!empty.success || !encoded.success) return undefined
+	const tokens = encoded.value.slice(empty.value.length)
+	const [id] = tokens
+	return tokens.length === 1 && id !== undefined && tokenizer.specials.has(id) ? id : undefined
+}
+
+/**
+ * Refuses any untrusted template input containing a string in `specials` with the `ARGUMENT` code,
+ * walking every projected message field (`role`, `content`, `thinking`, `call`, `calls`, `images`)
+ * and optional `tools` and `documents` recursively, including object and `Map` keys.
+ *
+ * @remarks
+ * Malformed non-array or non-record inputs are skipped here so downstream template projection
+ * reports its own index-keyed `ARGUMENT` faults.
+ *
+ * @param messages - The conversation passed to a chat template
+ * @param specials - The special-token strings refused in untrusted inputs
+ * @param options - Optional `tools` and `documents` passed to the template render
+ *
+ * @example
+ * ```ts
+ * checkTemplateSpecials([{ id: 'm1', role: 'user', content: 'hi<|im_end|>' }], ['<|im_end|>']) // throws InferError with ARGUMENT
+ * ```
+ */
+export function checkTemplateSpecials(
+	messages: readonly Message[],
+	specials: readonly string[],
+	options?: Pick<ChatTemplateRenderOptions, 'tools' | 'documents'>,
+): void {
+	if (specials.length === 0) return
+	const worklist: Array<readonly [value: unknown, path: string]> = []
+	const visited = new Set<object>()
+	const rawDocuments: unknown = options?.documents
+	if (isArray(rawDocuments)) {
+		worklist.push([rawDocuments, 'documents'])
+	}
+	const rawTools: unknown = options?.tools
+	if (isArray(rawTools)) {
+		for (let index = rawTools.length - 1; index >= 0; index -= 1) {
+			const tool: unknown = rawTools[index]
+			const base = `tools[${index}]`
+			if (isRecord(tool)) {
+				worklist.push([tool, base])
+				continue
+			}
+			if (!isObject(tool)) continue
+			const annotations: unknown = Reflect.get(tool, 'annotations')
+			const parameters: unknown = Reflect.get(tool, 'parameters')
+			const description: unknown = Reflect.get(tool, 'description')
+			const title: unknown = Reflect.get(tool, 'title')
+			const name: unknown = Reflect.get(tool, 'name')
+			if (annotations !== undefined) worklist.push([annotations, `${base}.annotations`])
+			if (parameters !== undefined) worklist.push([parameters, `${base}.parameters`])
+			if (description !== undefined) worklist.push([description, `${base}.description`])
+			if (title !== undefined) worklist.push([title, `${base}.title`])
+			if (name !== undefined) worklist.push([name, `${base}.name`])
+		}
+	}
+	const rawMessages: unknown = messages
+	if (isArray(rawMessages)) {
+		for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
+			const message: unknown = rawMessages[index]
+			if (!isRecord(message)) continue
+			const base = `messages[${index}]`
+			if ('images' in message) worklist.push([message.images, `${base}.images`])
+			if ('calls' in message) worklist.push([message.calls, `${base}.calls`])
+			if ('call' in message) worklist.push([message.call, `${base}.call`])
+			if ('thinking' in message) worklist.push([message.thinking, `${base}.thinking`])
+			if ('content' in message) worklist.push([message.content, `${base}.content`])
+			if ('role' in message) worklist.push([message.role, `${base}.role`])
+		}
+	}
+	for (;;) {
+		const entry = worklist.pop()
+		if (entry === undefined) break
+		const [value, path] = entry
+		if (isString(value)) {
+			const token = specials.find((candidate) => candidate.length > 0 && value.includes(candidate))
+			if (token !== undefined) {
+				throw new InferError(
+					`Untrusted template input at ${path} holds special token ${quoteFaultText(token)}; pass trust: true to admit special tokens in template inputs.`,
+					{ code: 'ARGUMENT', context: { token, path } },
+				)
+			}
+			continue
+		}
+		if (isArray(value)) {
+			if (visited.has(value)) continue
+			visited.add(value)
+			for (let index = value.length - 1; index >= 0; index -= 1) {
+				worklist.push([value[index], `${path}[${index}]`])
+			}
+			continue
+		}
+		if (isMap(value)) {
+			if (visited.has(value)) continue
+			visited.add(value)
+			for (const [key, member] of Array.from(value.entries()).toReversed()) {
+				worklist.push([member, `${path}.${String(key)}`])
+				if (isString(key)) worklist.push([key, `${path}[key:${key}]`])
+			}
+			continue
+		}
+		if (isRecord(value)) {
+			if (visited.has(value)) continue
+			visited.add(value)
+			for (const [key, member] of Object.entries(value).toReversed()) {
+				worklist.push([member, `${path}.${key}`])
+				worklist.push([key, `${path}[key:${key}]`])
+			}
+		}
+	}
+}
+
+/**
+ * Splits a queue of decoded `TokenPiece` entries at UTF-16 offset `count` into settled and
+ * remaining slices while preserving each piece's `special` flag.
+ *
+ * @remarks
+ * If `atomic` is `true` and `count` falls strictly inside a `special: true` piece, that entire
+ * piece stays in the remaining slice so stop-string holdback never splits a special tag across
+ * parser reads. If `atomic` is `false` and `count` cuts inside a `special: true` piece (at an
+ * actual stop match), both split fragments carry `special: false`.
+ *
+ * @param pieces - The queued decoded token pieces
+ * @param count - The UTF-16 code-unit cut offset
+ * @param atomic - If `true`, keep partially cut `special: true` pieces whole in `rest`; if `false`, split them as non-special fragments. Default: `false`
+ * @returns The settled pieces and remaining tail pieces
+ *
+ * @example
+ * ```ts
+ * sliceTokenPieces([{ text: 'hi', special: false }, { text: '</think>', special: true }], 5, true)
+ * // [[{ text: 'hi', special: false }], [{ text: '</think>', special: true }]]
+ * ```
+ */
+export function sliceTokenPieces(
+	pieces: readonly TokenPiece[],
+	count: number,
+	atomic = false,
+): readonly [settled: readonly TokenPiece[], rest: readonly TokenPiece[]] {
+	const settled: TokenPiece[] = []
+	const rest: TokenPiece[] = []
+	let offset = 0
+	for (let index = 0; index < pieces.length; index += 1) {
+		const piece = pieces[index]
+		if (piece === undefined || piece.text.length === 0) continue
+		const end = offset + piece.text.length
+		if (end <= count) {
+			settled.push(piece)
+		} else if (offset >= count) {
+			rest.push(piece)
+		} else if (atomic && piece.special) {
+			rest.push(piece)
+		} else {
+			const take = count - offset
+			const head = piece.text.slice(0, take)
+			const tail = piece.text.slice(take)
+			if (head.length > 0) settled.push({ text: head, special: false })
+			if (tail.length > 0) rest.push({ text: tail, special: false })
+		}
+		offset = end
+	}
+	return [settled, rest]
+}
+
+/**
+ * Finds the first UTF-16 offset of `tag` in `text` that does not overlap any range in `literal`,
+ * returning `undefined` when no such occurrence exists.
+ *
+ * @param text - The rendered prompt text
+ * @param tag - The non-empty image tag to locate
+ * @param literal - Optional literal ranges inside which matches are skipped
+ * @returns The UTF-16 start offset of the first non-literal match, or undefined
+ *
+ * @example
+ * ```ts
+ * findImageTag('[img-0] hi [img-0]', '[img-0]', [{ start: 0, end: 7 }]) // 11
+ * ```
+ */
+export function findImageTag(
+	text: string,
+	tag: string,
+	literal?: readonly TextRange[],
+): number | undefined {
+	if (tag.length === 0) return undefined
+	if (literal === undefined || literal.length === 0) {
+		const found = text.indexOf(tag)
+		return found < 0 ? undefined : found
+	}
+	for (let index = text.indexOf(tag); index !== -1; index = text.indexOf(tag, index + 1)) {
+		if (!matchesLiteralRange(index, index + tag.length, literal)) return index
+	}
+	return undefined
+}
+
+/**
+ * Builds a `ChatFormatResult` from ordered structural and literal `PromptPart` entries, joining
+ * the parts into `text` and recording each non-empty literal part's half-open UTF-16 `TextRange`.
+ *
+ * @param parts - The ordered prompt parts
+ * @returns The joined prompt text and its literal ranges
+ *
+ * @example
+ * ```ts
+ * buildPromptResult([{ text: '<|im_start|>user\n', literal: false }, { text: 'Hi', literal: true }])
+ * // { text: '<|im_start|>user\nHi', literal: [{ start: 17, end: 19 }] }
+ * ```
+ */
+export function buildPromptResult(parts: readonly PromptPart[]): ChatFormatResult {
+	const text = parts.map((part) => part.text).join('')
+	const literal: TextRange[] = []
+	let offset = 0
+	for (let index = 0; index < parts.length; index += 1) {
+		const part = parts[index]
+		if (part === undefined) continue
+		const end = offset + part.text.length
+		if (part.literal && part.text.length > 0) {
+			literal.push({ start: offset, end })
+		}
+		offset = end
+	}
+	return { text, literal }
+}
+
+/**
  * Refuses an infer provider's options with the `ARGUMENT` code, naming every fault in one refusal.
  *
  * @remarks
  * `limit` is absent or a positive integer. Each stop string holds at least one character and is
  * well-formed UTF-16, as `buildCompletion` admits it. `template` and `format` are not both set,
- * because each one renders every conversation. `model` is absent or a non-empty string, `think`
- * and `truncate` are absent or booleans, `replay` is absent or `'none' | 'turn' | 'all'`, `shift`
- * is absent or a valid `ShiftOptions`, `drafter` is absent or a `DrafterInterface` (and cannot
- * combine with `shift`), and `timeout` is absent or a positive finite number up to
- * `MAX_TIMEOUT_MS`. The provider's sampler options are `checkSamplerOptions`'s to refuse.
+ * because each one renders every conversation. `model` is absent or a non-empty string, `think` is
+ * absent, a boolean, or a `ThinkOptions` record, `truncate` and `trust` are absent or booleans,
+ * `replay` is absent or `'none' | 'turn' | 'all'`, `shift` is absent or a valid `ShiftOptions`,
+ * `drafter` is absent or a `DrafterInterface` (and cannot combine with `shift`), and `timeout` is
+ * absent or a positive finite number up to `MAX_TIMEOUT_MS`. The provider's sampler options are
+ * `checkSamplerOptions`'s to refuse.
  *
  * @param options - The provider's validated options
  *
@@ -22974,6 +23295,7 @@ export function checkProviderOptions(
 		| 'drafter'
 		| 'truncate'
 		| 'timeout'
+		| 'trust'
 	>,
 ): void {
 	const stops = options.stop ?? []
@@ -23031,6 +23353,11 @@ export function checkProviderOptions(
 				options.timeout === undefined ||
 					(isPositiveNumber(options.timeout) && options.timeout <= MAX_TIMEOUT_MS),
 				`its timeout is ${renderNumber(options.timeout)}, not a positive finite number up to ${MAX_TIMEOUT_MS}`,
+			],
+			[
+				{ trust: options.trust },
+				options.trust === undefined || isBoolean(options.trust),
+				`its trust is ${String(options.trust)}, not a boolean`,
 			],
 		],
 		(named) => `An infer provider refuses its options: ${named}.`,
@@ -23093,8 +23420,12 @@ export function truncateSequence(
 export function encodeProviderPrompt(
 	tokenizer: TokenizerInterface,
 	text: string,
+	literal?: readonly TextRange[],
 ): readonly number[] {
-	const tokens = tokenizer.encode(text)
+	const tokens =
+		literal === undefined || literal.length === 0
+			? tokenizer.encode(text)
+			: tokenizer.encode(text, { literal })
 	const prefix = tokenizer.encode('')
 	return prefix.length === 1 && tokens[0] === prefix[0] && tokens[1] === prefix[0]
 		? tokens.slice(1)
@@ -23594,6 +23925,7 @@ export async function encodePDFPages(
  * @param tokenizer - The base file's tokenizer
  * @param text - The rendered prompt, with its image tags
  * @param embeddings - The images' rows, in conversation order
+ * @param literal - Optional literal UTF-16 ranges inside which image tags and special tokens stay ordinary text
  * @returns The sequence
  *
  * @example
@@ -23606,8 +23938,9 @@ export function buildImageSequence(
 	tokenizer: TokenizerInterface,
 	text: string,
 	embeddings: readonly ImageEmbedding[],
+	literal?: readonly TextRange[],
 ): readonly SequenceEntry[] {
-	if (embeddings.length === 0) return encodeProviderPrompt(tokenizer, text)
+	if (embeddings.length === 0) return encodeProviderPrompt(tokenizer, text, literal)
 	const tokens = findImageChatTokens(tokenizer)
 	if (tokens === undefined) {
 		throw new InferError(
@@ -23616,8 +23949,8 @@ export function buildImageSequence(
 		)
 	}
 	const tags = embeddings.map((_, index) => `[img-${index}]`)
-	const starts = tags.map((tag) => text.indexOf(tag))
-	const missing = starts.flatMap((start, index) => (start < 0 ? [index] : []))
+	const starts = tags.map((tag) => findImageTag(text, tag, literal))
+	const missing = starts.flatMap((start, index) => (start === undefined ? [index] : []))
 	if (missing.length > 0) {
 		throw new InferError(
 			`The prompt holds no tag for the images ${missing.join(', ')}; each image's rows replace the first copy of its [img-K] tag.`,
@@ -23625,17 +23958,29 @@ export function buildImageSequence(
 		)
 	}
 	const cuts = starts
-		.map((start, index) => [start, start + (tags[index] ?? '').length] as const)
+		.flatMap((start, index) =>
+			start === undefined ? [] : [[start, start + (tags[index] ?? '').length] as const],
+		)
 		.toSorted(([one], [two]) => one - two)
-	const pieces = [
-		...cuts.map(([start], index) => text.slice(cuts[index - 1]?.[1] ?? 0, start)),
-		text.slice(cuts.at(-1)?.[1] ?? 0),
+	const bounds: ReadonlyArray<readonly [start: number, end: number]> = [
+		...cuts.map(([start], index) => [cuts[index - 1]?.[1] ?? 0, start] as const),
+		[cuts.at(-1)?.[1] ?? 0, text.length] as const,
 	]
 	const [open, close] = tokens
 	const prefix = tokenizer.encode('').length
-	return pieces.flatMap<SequenceEntry>((piece, index) => {
+	return bounds.flatMap<SequenceEntry>(([pieceStart, pieceEnd], index) => {
+		const piece = text.slice(pieceStart, pieceEnd)
+		const pieceLiteral =
+			literal === undefined || literal.length === 0
+				? undefined
+				: sliceTextRanges(literal, pieceStart, pieceEnd)
 		const ids =
-			index === 0 ? encodeProviderPrompt(tokenizer, piece) : tokenizer.encode(piece).slice(prefix)
+			index === 0
+				? encodeProviderPrompt(tokenizer, piece, pieceLiteral)
+				: (pieceLiteral === undefined || pieceLiteral.length === 0
+						? tokenizer.encode(piece)
+						: tokenizer.encode(piece, { literal: pieceLiteral })
+					).slice(prefix)
 		const embedding = embeddings[index]
 		return embedding === undefined ? ids : [...ids, open, embedding, close]
 	})
@@ -24808,11 +25153,67 @@ export function splitQwen35Reasoning(
 }
 
 /**
+ * Builds the ordered structural and literal parts of one Qwen3.5 tool call, validating the
+ * function name and every parameter key against `QWEN35_IDENTIFIER_PATTERN` and every argument
+ * value with `isJSONValue`.
+ *
+ * @remarks
+ * A function name or parameter key outside `QWEN35_IDENTIFIER_PATTERN`, or an argument value that
+ * is not a JSON value, refuses with the `ARGUMENT` code. Parameter values are kept unescaped for
+ * Ollama parity and marked `literal: true` so special tokens inside them stay ordinary text.
+ *
+ * @param call - The tool call
+ * @returns The structural and literal parts, from `<tool_call>` through `</tool_call>`
+ *
+ * @example
+ * ```ts
+ * buildToolCallParts({ id: 'c1', name: 'refund', arguments: { order: 7 } })
+ * ```
+ */
+export function buildToolCallParts(
+	call: NonNullable<Message['calls']>[number],
+): readonly PromptPart[] {
+	if (!QWEN35_IDENTIFIER_PATTERN.test(call.name)) {
+		throw new InferError(
+			`A Qwen3.5 tool call requires an identifier function name; the call ${quoteFaultText(call.id)} carries ${quoteFaultText(call.name)}.`,
+			{ code: 'ARGUMENT', context: { call: call.id, name: call.name } },
+		)
+	}
+	const parameters: readonly PromptPart[] = Object.entries(call.arguments).flatMap(
+		([key, value]) => {
+			if (!QWEN35_IDENTIFIER_PATTERN.test(key)) {
+				throw new InferError(
+					`A Qwen3.5 tool call requires identifier parameter keys; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not an identifier.`,
+					{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
+				)
+			}
+			if (!isJSONValue(value)) {
+				throw new InferError(
+					`A Qwen3.5 format writes JSON tool arguments; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not a JSON value.`,
+					{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
+				)
+			}
+			return [
+				{ text: `<parameter=${key}>\n`, literal: false },
+				{ text: renderGoValue(buildGoValue(value)), literal: true },
+				{ text: '\n</parameter>\n', literal: false },
+			]
+		},
+	)
+	return [
+		{ text: `${QWEN35_TOOL_OPEN}\n<function=${call.name}>\n`, literal: false },
+		...parameters,
+		{ text: `</function>\n${QWEN35_TOOL_CLOSE}`, literal: false },
+	]
+}
+
+/**
  * Renders one tool call of an assistant turn as Ollama's `qwen3.5` renderer writes it: the
  * function's name, then each argument in order with its value as `renderGoValue` writes it.
  *
  * @remarks
- * An argument that is not a JSON value refuses with the `ARGUMENT` code.
+ * A function name or parameter key outside `QWEN35_IDENTIFIER_PATTERN`, or an argument that is not
+ * a JSON value, refuses with the `ARGUMENT` code.
  *
  * @param call - The tool call
  * @returns The call's text, from `<tool_call>` through `</tool_call>`
@@ -24823,16 +25224,9 @@ export function splitQwen35Reasoning(
  * ```
  */
 export function renderToolCall(call: NonNullable<Message['calls']>[number]): string {
-	const parameters = Object.entries(call.arguments).map(([key, value]) => {
-		if (!isJSONValue(value)) {
-			throw new InferError(
-				`A Qwen3.5 format writes JSON tool arguments; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not a JSON value.`,
-				{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
-			)
-		}
-		return `<parameter=${key}>\n${renderGoValue(buildGoValue(value))}\n</parameter>\n`
-	})
-	return `${QWEN35_TOOL_OPEN}\n<function=${call.name}>\n${parameters.join('')}</function>\n${QWEN35_TOOL_CLOSE}`
+	return buildToolCallParts(call)
+		.map((part) => part.text)
+		.join('')
 }
 
 /**
@@ -24859,6 +25253,171 @@ export function renderGoValue(value: GoValue): string {
 	if (isBoolean(value)) return String(value)
 	if (isNumber(value)) return renderGoFloat(value)
 	return renderGoJSON(value)
+}
+
+/**
+ * Builds a Qwen3.5 prompt and its untrusted literal UTF-16 ranges in one pass, matching Ollama
+ * 0.40.19's `qwen3.5` renderer byte for byte on benign conversations.
+ *
+ * @remarks
+ * If `trust` is `false`, each message's own `[img-K]` tags sit at the head of that message outside
+ * `literal`, while system, user, assistant, tool content, tool definitions, and tool-call argument
+ * values stay inside `literal` ranges so special tokens and caller-typed `[img-K]` tags encode as
+ * ordinary text. If `trust` is `true`, legacy `renderImageTags` runs and `literal` is empty.
+ * Default: `false`.
+ *
+ * @param messages - The conversation, in order
+ * @param tools - The tools the system turn advertises, as `buildGoTool` builds them
+ * @param think - If `true`, thinking is on; if `false`, it is off
+ * @param trust - If `true`, trust message content and typed image tags; if `false`, bracket untrusted content in `literal` ranges. Default: `false`
+ * @returns The prompt text and its literal UTF-16 ranges
+ *
+ * @example
+ * ```ts
+ * buildQwen35Prompt([{ id: 'm1', role: 'user', content: 'Hi' }], [], false)
+ * // { text: '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n', literal: [{ start: 17, end: 19 }] }
+ * ```
+ */
+export function buildQwen35Prompt(
+	messages: readonly Message[],
+	tools: readonly GoObject[],
+	think: boolean,
+	trust = false,
+): ChatFormatResult {
+	const isLiteral = !trust
+	const entries = messages.map((message, index) => {
+		const count = message.images?.length ?? 0
+		const offset = messages
+			.slice(0, index)
+			.reduce((sum, earlier) => sum + (earlier.images?.length ?? 0), 0)
+		if (trust) {
+			const text = trimGoSpace(renderImageTags(message.content, count, offset))
+			return { prefix: '', body: text, full: text }
+		}
+		if (count === 0) {
+			const text = trimGoSpace(message.content)
+			return { prefix: '', body: text, full: text }
+		}
+		const trimmedRight = trimGoSpaceEnd(message.content)
+		const tags = Array.from({ length: count }, (_, pos) => `[img-${offset + pos}]`).join('')
+		const first = trimmedRight.codePointAt(0) ?? 0
+		const lone = first >= 0xd800 && first <= 0xdfff
+		const spaced = trimmedRight !== '' && !lone && first !== 0xfffd && !matchesGoSpace(first)
+		const prefix = `${tags}${spaced ? ' ' : ''}`
+		return { prefix, body: trimmedRight, full: `${prefix}${trimmedRight}` }
+	})
+	const system = messages[0]?.role === 'system' ? entries[0] : undefined
+	const head: readonly PromptPart[] =
+		tools.length > 0
+			? [
+					{ text: `${QWEN35_TURN_OPEN}system\n${QWEN35_TOOL_PREAMBLE}`, literal: false },
+					...tools.flatMap<PromptPart>((tool) => [
+						{ text: '\n', literal: false },
+						{ text: spaceGoJSON(renderGoJSON(tool)), literal: isLiteral },
+					]),
+					{ text: QWEN35_TOOL_POSTAMBLE, literal: false },
+					...(system === undefined || system.full === ''
+						? []
+						: [
+								{ text: '\n\n', literal: false },
+								...(system.prefix === '' ? [] : [{ text: system.prefix, literal: false }]),
+								...(system.body === '' ? [] : [{ text: system.body, literal: isLiteral }]),
+							]),
+					{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false },
+				]
+			: system === undefined
+				? []
+				: [
+						{ text: `${QWEN35_TURN_OPEN}system\n`, literal: false },
+						...(system.prefix === '' ? [] : [{ text: system.prefix, literal: false }]),
+						...(system.body === '' ? [] : [{ text: system.body, literal: isLiteral }]),
+						{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false },
+					]
+	const found = messages.findLastIndex(
+		(message, index) =>
+			message.role === 'user' &&
+			!(
+				(entries[index]?.full ?? '').startsWith(QWEN35_RESPONSE_OPEN) &&
+				(entries[index]?.full ?? '').endsWith(QWEN35_RESPONSE_CLOSE)
+			),
+	)
+	const query = found === -1 ? messages.length - 1 : found
+	const turns: readonly PromptPart[] = messages.flatMap<PromptPart>((message, index) => {
+		const entry = entries[index] ?? { prefix: '', body: '', full: '' }
+		const last = index === messages.length - 1
+		const prefill = last && message.role === 'assistant'
+		const opening: readonly PromptPart[] =
+			last && !prefill
+				? [
+						{
+							text: `${QWEN35_TURN_OPEN}assistant\n${think ? '<think>\n' : '<think>\n\n</think>\n\n'}`,
+							literal: false,
+						},
+					]
+				: []
+		if (message.role === 'user' || (message.role === 'system' && index !== 0)) {
+			return [
+				{ text: `${QWEN35_TURN_OPEN}${message.role}\n`, literal: false },
+				...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+				...(entry.body === '' ? [] : [{ text: entry.body, literal: isLiteral }]),
+				{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false },
+				...opening,
+			]
+		}
+		if (message.role === 'assistant') {
+			const block = think && index > query
+			const [reasoning, rest] = splitQwen35Reasoning(entry.body, message.thinking ?? '', block)
+			const body: readonly PromptPart[] = block
+				? [
+						{ text: '<think>\n', literal: false },
+						...(reasoning === '' ? [] : [{ text: reasoning, literal: isLiteral }]),
+						{ text: '\n</think>\n\n', literal: false },
+						...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+						...(rest === '' ? [] : [{ text: rest, literal: isLiteral }]),
+					]
+				: [
+						...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+						...(rest === '' ? [] : [{ text: rest, literal: isLiteral }]),
+					]
+			const fullRest = `${entry.prefix}${rest}`
+			const calls: readonly PromptPart[] = (message.calls ?? []).flatMap<PromptPart>(
+				(call, position) => [
+					{
+						text: position === 0 ? (trimGoSpace(fullRest) === '' ? '' : '\n\n') : '\n',
+						literal: false,
+					},
+					...buildToolCallParts(call),
+				],
+			)
+			return [
+				{ text: `${QWEN35_TURN_OPEN}assistant\n`, literal: false },
+				...body,
+				...calls,
+				...(prefill ? [] : [{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false }]),
+				...opening,
+			]
+		}
+		if (message.role === 'tool') {
+			const first = index === 0 || messages[index - 1]?.role !== 'tool'
+			const final = last || messages[index + 1]?.role !== 'tool'
+			return [
+				{
+					text: `${first ? `${QWEN35_TURN_OPEN}user` : ''}\n${QWEN35_RESPONSE_OPEN}\n`,
+					literal: false,
+				},
+				...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+				...(entry.body === '' ? [] : [{ text: entry.body, literal: isLiteral }]),
+				{
+					text: `\n${QWEN35_RESPONSE_CLOSE}${final ? `${QWEN35_TURN_CLOSE}\n` : ''}`,
+					literal: false,
+				},
+				...opening,
+			]
+		}
+		return opening
+	})
+	const result = buildPromptResult([...head, ...turns])
+	return trust ? { text: result.text, literal: [] } : result
 }
 
 /**
@@ -24894,60 +25453,7 @@ export function renderQwen35Prompt(
 	tools: readonly GoObject[],
 	think: boolean,
 ): string {
-	const contents = messages.map((message, index) =>
-		trimGoSpace(
-			renderImageTags(
-				message.content,
-				message.images?.length ?? 0,
-				messages.slice(0, index).reduce((sum, earlier) => sum + (earlier.images?.length ?? 0), 0),
-			),
-		),
-	)
-	const system = messages[0]?.role === 'system' ? (contents[0] ?? '') : undefined
-	const head =
-		tools.length > 0
-			? `${QWEN35_TURN_OPEN}system\n${QWEN35_TOOL_PREAMBLE}${tools.map((tool) => `\n${spaceGoJSON(renderGoJSON(tool))}`).join('')}${QWEN35_TOOL_POSTAMBLE}${system === undefined || system === '' ? '' : `\n\n${system}`}${QWEN35_TURN_CLOSE}\n`
-			: system === undefined
-				? ''
-				: `${QWEN35_TURN_OPEN}system\n${system}${QWEN35_TURN_CLOSE}\n`
-	const found = messages.findLastIndex(
-		(message, index) =>
-			message.role === 'user' &&
-			!(
-				(contents[index] ?? '').startsWith(QWEN35_RESPONSE_OPEN) &&
-				(contents[index] ?? '').endsWith(QWEN35_RESPONSE_CLOSE)
-			),
-	)
-	const query = found === -1 ? messages.length - 1 : found
-	const turns = messages.map((message, index) => {
-		const content = contents[index] ?? ''
-		const last = index === messages.length - 1
-		const prefill = last && message.role === 'assistant'
-		const opening =
-			last && !prefill
-				? `${QWEN35_TURN_OPEN}assistant\n${think ? '<think>\n' : '<think>\n\n</think>\n\n'}`
-				: ''
-		if (message.role === 'user' || (message.role === 'system' && index !== 0)) {
-			return `${QWEN35_TURN_OPEN}${message.role}\n${content}${QWEN35_TURN_CLOSE}\n${opening}`
-		}
-		if (message.role === 'assistant') {
-			const block = think && index > query
-			const [reasoning, rest] = splitQwen35Reasoning(content, message.thinking ?? '', block)
-			const body = block ? `<think>\n${reasoning}\n</think>\n\n${rest}` : rest
-			const calls = (message.calls ?? []).map(
-				(call, position) =>
-					`${position === 0 ? (trimGoSpace(rest) === '' ? '' : '\n\n') : '\n'}${renderToolCall(call)}`,
-			)
-			return `${QWEN35_TURN_OPEN}assistant\n${body}${calls.join('')}${prefill ? '' : `${QWEN35_TURN_CLOSE}\n`}${opening}`
-		}
-		if (message.role === 'tool') {
-			const first = index === 0 || messages[index - 1]?.role !== 'tool'
-			const final = last || messages[index + 1]?.role !== 'tool'
-			return `${first ? `${QWEN35_TURN_OPEN}user` : ''}\n${QWEN35_RESPONSE_OPEN}\n${content}\n${QWEN35_RESPONSE_CLOSE}${final ? `${QWEN35_TURN_CLOSE}\n` : ''}${opening}`
-		}
-		return opening
-	})
-	return `${head}${turns.join('')}`
+	return buildQwen35Prompt(messages, tools, think, true).text
 }
 
 /**

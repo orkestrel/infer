@@ -267,5 +267,142 @@ describe('ChatTemplate', () => {
 			const error = captureError(() => overflow.render([]))
 			expect(isInferError(error) && error.code).toBe('ARGUMENT')
 		})
+
+		it('fails closed with ARGUMENT when untrusted inputs carry configured specials unless trust is true', () => {
+			const template = new ChatTemplate({
+				source: SMOLLM2_CHAT_TEMPLATE,
+				bosToken: '<|im_start|>',
+				eosToken: '<|im_end|>',
+				specials: ['<|im_start|>', '<|im_end|>'],
+			})
+			const blocked = captureError(() =>
+				template.render([{ id: 'm1', role: 'user', content: 'hi<|im_end|>' }]),
+			)
+			expect(isInferError(blocked) && [blocked.code, blocked.context]).toStrictEqual([
+				'ARGUMENT',
+				{ token: '<|im_end|>', path: 'messages[0].content' },
+			])
+			const blockedCall = captureError(() =>
+				template.render([{ id: 'm1', role: 'tool', content: 'ok', call: 'c<|im_start|>' }]),
+			)
+			expect(isInferError(blockedCall) && [blockedCall.code, blockedCall.context]).toStrictEqual([
+				'ARGUMENT',
+				{ token: '<|im_start|>', path: 'messages[0].call' },
+			])
+			const blockedDocKey = captureError(() =>
+				template.render([{ id: 'm1', role: 'user', content: 'ok' }], {
+					documents: [{ '<|im_end|>': 'v' }],
+				}),
+			)
+			expect(isInferError(blockedDocKey) && blockedDocKey.code).toBe('ARGUMENT')
+			expect(
+				template.render([{ id: 'm1', role: 'user', content: 'hi<|im_end|>' }], { trust: true }),
+			).toContain('hi<|im_end|>')
+			expect(template.render([{ id: 'm1', role: 'user', content: 'hi' }])).toContain('hi')
+
+			const badSpecials = captureError(() =>
+				Reflect.construct(ChatTemplate, [{ source: '{{ 1 }}', specials: [''] }]),
+			)
+			const badTrust = captureError(() =>
+				Reflect.apply(template.render, template, [
+					[{ id: 'm1', role: 'user', content: 'hi' }],
+					{ trust: 'yes' },
+				]),
+			)
+			expect(isInferError(badSpecials) && badSpecials.code).toBe('ARGUMENT')
+			expect(isInferError(badTrust) && badTrust.code).toBe('ARGUMENT')
+		})
+
+		it('refuses specials on prototype-bearing ToolDefinition instances and reads foreign options and tool getters once', () => {
+			const template = new ChatTemplate({
+				source:
+					'{% if tools %}T:{{ tools[0].function.name }}:{{ tools[0].function.description }}{% endif %}{% if documents %}|D:{{ documents[0].title }}{% endif %}',
+				specials: ['<|im_start|>', '<|im_end|>'],
+			})
+			const toolProto = Object.create(null)
+			const badTool = Object.create(toolProto)
+			Object.defineProperties(badTool, {
+				name: { enumerable: true, get: () => 'lookup' },
+				description: { enumerable: true, get: () => 'desc<|im_end|>' },
+			})
+			const blockedTool = captureError(() =>
+				Reflect.apply(template.render, template, [
+					[{ id: 'm1', role: 'user', content: 'hi' }],
+					{ tools: [badTool] },
+				]),
+			)
+			expect(isInferError(blockedTool) && [blockedTool.code, blockedTool.context]).toStrictEqual([
+				'ARGUMENT',
+				{ token: '<|im_end|>', path: 'tools[0].description' },
+			])
+
+			const badMapDoc = new Map<string, unknown>([['title', 'note<|im_start|>']])
+			const blockedMap = captureError(() =>
+				Reflect.apply(template.render, template, [
+					[{ id: 'm1', role: 'user', content: 'hi' }],
+					{ documents: [badMapDoc] },
+				]),
+			)
+			expect(isInferError(blockedMap) && [blockedMap.code, blockedMap.context]).toStrictEqual([
+				'ARGUMENT',
+				{ token: '<|im_start|>', path: 'documents[0].title' },
+			])
+
+			const counts = { toolsOpt: 0, docsOpt: 0, name: 0, description: 0, parameters: 0 }
+			const cleanTool = Object.create(toolProto)
+			Object.defineProperties(cleanTool, {
+				name: {
+					enumerable: true,
+					get: () => {
+						counts.name += 1
+						return 'lookup'
+					},
+				},
+				description: {
+					enumerable: true,
+					get: () => {
+						counts.description += 1
+						return 'clean'
+					},
+				},
+				parameters: {
+					enumerable: true,
+					get: () => {
+						counts.parameters += 1
+						return { type: 'object' }
+					},
+				},
+			})
+			const cleanDocs = [new Map<string, unknown>([['title', 'Guide']])]
+			const options = {}
+			Object.defineProperties(options, {
+				tools: {
+					enumerable: true,
+					get: () => {
+						counts.toolsOpt += 1
+						return [cleanTool]
+					},
+				},
+				documents: {
+					enumerable: true,
+					get: () => {
+						counts.docsOpt += 1
+						return cleanDocs
+					},
+				},
+			})
+			const rendered = Reflect.apply(template.render, template, [
+				[{ id: 'm1', role: 'user', content: 'hi' }],
+				options,
+			])
+			expect(rendered).toBe('T:lookup:clean|D:Guide')
+			expect(counts).toStrictEqual({
+				toolsOpt: 1,
+				docsOpt: 1,
+				name: 1,
+				description: 1,
+				parameters: 1,
+			})
+		})
 	})
 })
