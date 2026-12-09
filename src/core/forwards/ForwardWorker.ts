@@ -18,6 +18,7 @@ import type {
 	ForwardRequest,
 	ForwardSetup,
 	ForwardValue,
+	ForwardWorkerInterface,
 	ForwardWorkerOptions,
 	ImageEmbedding,
 	RotaryPosition,
@@ -126,7 +127,7 @@ import { Section } from '../sections/Section.js'
  * const worker = new ForwardWorker({ port: self, host: createWebThreadHost })
  * ```
  */
-export class ForwardWorker {
+export class ForwardWorker implements ForwardWorkerInterface {
 	readonly #port: ForwardPort
 	readonly #host: ForwardWorkerOptions['host']
 	readonly #listener: (event: MessageEvent) => void

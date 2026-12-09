@@ -13,6 +13,7 @@ import type {
 import type { MessagePort } from 'node:worker_threads'
 import type {
 	BackwardSetup,
+	BackwardWorkerInterface,
 	FileSourceInput,
 	RangeHandlerOptions,
 	ThreadBackwardInput,
@@ -538,6 +539,6 @@ export async function createThreadBackward(
  * if (parentPort !== null) createBackwardWorker(parentPort)
  * ```
  */
-export function createBackwardWorker(port: MessagePort): BackwardWorker {
+export function createBackwardWorker(port: MessagePort): BackwardWorkerInterface {
 	return new BackwardWorker(port)
 }

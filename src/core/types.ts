@@ -915,6 +915,27 @@ export interface WordMergeOptions {
 }
 
 /**
+ * Merges one word's symbols by a BPE merge list's ranks: the adjacent pair ranked first, the
+ * leftmost among equal ranks, until no adjacent pair has a rank.
+ *
+ * @example
+ * ```ts
+ * const merge: WordMergeInterface = new WordMerge(['a', 'b', 'c'], {
+ * 	ranks: new Map([['a b', 0], ['ab c', 1]]),
+ * })
+ * merge.execute() // ['abc']
+ * ```
+ */
+export interface WordMergeInterface {
+	/**
+	 * Merges the word until no adjacent pair has a rank.
+	 *
+	 * @returns The merged symbols, in order
+	 */
+	execute(): readonly string[]
+}
+
+/**
  * Carries what an executor needs to run the forward's kernels: the memory, the compiled kernel, the
  * kernel mode, and the shape the memory is laid out for.
  *
@@ -1913,6 +1934,167 @@ export interface ExpertCommand {
 	readonly weights?: number
 	/** Holds the element offset from activations of `[count, dimension]` scatter-sum outputs. */
 	readonly target?: number
+}
+
+/**
+ * Runs the forward's kernels over one context's memory on the calling thread, one share at a time.
+ *
+ * @example
+ * ```ts
+ * const kernel: KernelInterface = new Kernel({ memory, module, strict: true, architecture, limit: 128 })
+ * kernel.quantize(command)
+ * kernel.multiply(command, 0, 768)
+ * ```
+ */
+export interface KernelInterface {
+	/** Holds the context the kernel runs over. */
+	readonly context: ExecutorContext | VisionContext
+	/**
+	 * Quantizes a multiply's or an expert pass's input rows into the memory's quantized region, as
+	 * `ACTIVATION_FORMATS` pairs the command's format, and does nothing for `F32` activations.
+	 *
+	 * @param command - The multiply or expert command whose input rows to quantize
+	 */
+	quantize(command: MultiplyCommand | ExpertCommand): void
+	/**
+	 * Runs a matrix multiply over weight rows `[start, end)`.
+	 *
+	 * @param command - The multiply to run
+	 * @param start - The share's first weight row
+	 * @param end - The weight row after the share's last
+	 */
+	multiply(command: MultiplyCommand, start: number, end: number): void
+	/**
+	 * Runs a decoder's or a vision encoder's attention pass over items `[start, end)`, where an item
+	 * is a token or a patch times its heads plus a head.
+	 *
+	 * @param command - The attention pass to run
+	 * @param start - The share's first item
+	 * @param end - The item after the share's last
+	 */
+	attend(command: AttendCommand | VisionAttendCommand, start: number, end: number): void
+	/**
+	 * Runs a SwiGLU gate over items `[start, end)`, where an item is a row times the gate's width
+	 * plus a lane.
+	 *
+	 * @param command - The gate to run
+	 * @param start - The share's first item
+	 * @param end - The item after the share's last
+	 */
+	gate(command: GateCommand, start: number, end: number): void
+	/**
+	 * Runs a delta block's causal convolution over channels `[start, end)`.
+	 *
+	 * @param command - The convolution to run
+	 * @param start - The share's first channel
+	 * @param end - The channel after the share's last
+	 */
+	convolve(command: ConvolveCommand, start: number, end: number): void
+	/**
+	 * Runs the gated delta rule over value heads `[start, end)`.
+	 *
+	 * @param command - The pass to run
+	 * @param start - The share's first value head
+	 * @param end - The value head after the share's last
+	 */
+	recur(command: RecurCommand, start: number, end: number): void
+	/**
+	 * Runs a transposed matrix multiply `dX += dY * W` over columns `[start, end)`.
+	 *
+	 * @param command - The transposed multiply to run
+	 * @param start - The share's first column
+	 * @param end - The column after the share's last
+	 */
+	multiplyTranspose(command: MultiplyCommand, start: number, end: number): void
+	/**
+	 * Runs RMS normalization over rows `[start, end)`.
+	 *
+	 * @param command - The normalization command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	normalize(command: NormalizeCommand, start: number, end: number): void
+	/**
+	 * Runs in-place rotary turns over work items `[start, end)` (`token * heads + head`).
+	 *
+	 * @param command - The rotation command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	rotate(command: RotateCommand, start: number, end: number): void
+	/**
+	 * Scales contiguous heads to unit L2 norm in place over items `[start, end)` (`token * rows + head`).
+	 *
+	 * @param command - The unit normalization command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	unit(command: UnitCommand, start: number, end: number): void
+	/**
+	 * Applies sigmoid to delta-block betas and decay to alphas over items `[start, end)` (`token * values + head`).
+	 *
+	 * @param command - The decay command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	decay(command: DecayCommand, start: number, end: number): void
+	/**
+	 * Adds a source float slice into a target float slice in place over `[start, end)`.
+	 *
+	 * @param command - The addition command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	add(command: AddCommand, start: number, end: number): void
+	/**
+	 * Applies the table GELU in place over elements `[start, end)` of a vision encoder's slice.
+	 *
+	 * @param command - The activation command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	activate(command: ActivateCommand, start: number, end: number): void
+	/**
+	 * Adds a bias vector in place to rows `[start, end)`.
+	 *
+	 * @param command - The bias command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	bias(command: BiasCommand, start: number, end: number): void
+	/**
+	 * Runs layer normalization with gain and bias over rows `[start, end)`.
+	 *
+	 * @param command - The layer normalization command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	center(command: CenterCommand, start: number, end: number): void
+	/**
+	 * Copies rows `[start, end)` of kernel memory, keeping every bit pattern.
+	 *
+	 * @param command - The row copy command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	copy(command: CopyCommand, start: number, end: number): void
+	/**
+	 * Runs a single-wakeup mixture-of-experts pass over `(token, slot)` work indices `[start, end)`.
+	 *
+	 * @param command - The expert pass to run
+	 * @param start - First work index
+	 * @param end - One past the last work index
+	 */
+	experts(command: ExpertCommand, start: number, end: number): void
+	/**
+	 * Scatters and accumulates routed mixture-of-experts outputs into the destination tensor over
+	 * tokens `[start, end)`.
+	 *
+	 * @param command - The expert pass carrying `weights` and `target` offsets
+	 * @param start - First token index
+	 * @param end - One past the last token index
+	 */
+	scatterExperts(command: ExpertCommand, start: number, end: number): void
 }
 
 /**
@@ -7297,6 +7479,24 @@ export interface ForwardWorkerOptions {
 	readonly port: ForwardPort
 	/** Holds the factory of the thread host the threaded kernel rung starts. */
 	readonly host?: (options?: ThreadHostOptions) => ThreadHostInterface
+}
+
+/**
+ * Serves a `PortForward`'s requests on the far side of a message port: the worker side of the
+ * forward seam, which owns the forward, its executor, and its device.
+ *
+ * @example
+ * ```ts
+ * const worker: ForwardWorkerInterface = createForwardWorker({ port: self, host: createWebThreadHost })
+ * await worker.destroy()
+ * ```
+ */
+export interface ForwardWorkerInterface {
+	/**
+	 * Destroys the forward, its executor, and its device, stops listening, and closes the port; a
+	 * second call does nothing.
+	 */
+	destroy(): Promise<void>
 }
 
 /**

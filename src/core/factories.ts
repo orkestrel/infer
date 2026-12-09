@@ -32,6 +32,7 @@ import type {
 	ExecutorInterface,
 	BatchForwardInterface,
 	ForwardFunction,
+	ForwardWorkerInterface,
 	ForwardWorkerOptions,
 	VisionContext,
 	GGUFValue,
@@ -1020,7 +1021,7 @@ export async function createGraphicsEncoder(
  * const worker = createForwardWorker({ port: self, host: createWebThreadHost })
  * ```
  */
-export function createForwardWorker(options: ForwardWorkerOptions): ForwardWorker {
+export function createForwardWorker(options: ForwardWorkerOptions): ForwardWorkerInterface {
 	return new ForwardWorker(options)
 }
 

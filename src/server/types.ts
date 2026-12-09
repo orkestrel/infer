@@ -324,3 +324,30 @@ export interface WorkerBackward {
 	/** Holds the shared stop slot each worker request checks. */
 	readonly stop: Int32Array<SharedArrayBuffer>
 }
+
+/**
+ * Serves a thread backward's requests inside its Node worker thread over shared WebAssembly
+ * memory, running a `KernelBackward` and a `ThreadExecutor` of its own.
+ *
+ * @example
+ * ```ts
+ * import { parentPort } from 'node:worker_threads'
+ *
+ * const worker: BackwardWorkerInterface | undefined =
+ * 	parentPort === null ? undefined : createBackwardWorker(parentPort)
+ * await worker?.destroy()
+ * ```
+ */
+export interface BackwardWorkerInterface {
+	/**
+	 * Stops any in-flight backward work, destroys the backward engine and its executor, stops
+	 * listening, and closes the port; a second call does nothing.
+	 *
+	 * @example
+	 * ```ts
+	 * const worker = createBackwardWorker(port)
+	 * await worker.destroy()
+	 * ```
+	 */
+	destroy(): Promise<void>
+}

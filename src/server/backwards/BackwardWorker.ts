@@ -1,5 +1,10 @@
-import type { ForwardFault } from '@src/core'
-import type { BackwardRequest, BackwardValue, WorkerBackward } from '../types.js'
+import type { ExecutorContext, ForwardFault, ThreadHostOptions } from '@src/core'
+import type {
+	BackwardRequest,
+	BackwardValue,
+	BackwardWorkerInterface,
+	WorkerBackward,
+} from '../types.js'
 import type { MessagePort } from 'node:worker_threads'
 import { isRecord } from '@orkestrel/contract'
 import {
@@ -30,10 +35,12 @@ import { isBackwardRequest, isBackwardSetup } from '../validators.js'
  * if (parentPort !== null) new BackwardWorker(parentPort)
  * ```
  */
-export class BackwardWorker {
+export class BackwardWorker implements BackwardWorkerInterface {
 	readonly #port: MessagePort
+	readonly #listener: (message: unknown) => void
 	readonly #controllers = new Map<number, AbortController>()
 	#started: Promise<WorkerBackward | undefined> | undefined
+	#closing: Promise<void> | undefined
 	#destroyed = false
 
 	/**
@@ -44,7 +51,23 @@ export class BackwardWorker {
 	 */
 	constructor(port: MessagePort) {
 		this.#port = port
-		port.on('message', (message: unknown) => this.#receive(message))
+		this.#listener = this.#receive.bind(this)
+		port.on('message', this.#listener)
+	}
+
+	/**
+	 * Stops any in-flight backward work, destroys the backward engine and its executor, stops
+	 * listening, and closes the port; a second call does nothing.
+	 */
+	async destroy(): Promise<void> {
+		if (this.#closing !== undefined) return this.#closing
+		this.#destroyed = true
+		this.#port.off('message', this.#listener)
+		const failure = new InferError('The backward worker has been destroyed.', { code: 'DESTROYED' })
+		for (const active of this.#controllers.values()) active.abort(failure)
+		const closing = this.#close()
+		this.#closing = closing
+		return closing
 	}
 
 	// Takes the first message as setup and every later one as a request.
@@ -75,14 +98,10 @@ export class BackwardWorker {
 			return undefined
 		}
 		const { context, weights, base, host, stop } = message
-		const executor = new ThreadExecutor(new NodeThreadHost(host))
-		try {
-			await executor.start(context)
-		} catch (error) {
+		const executor = await this.#startExecutor(context, host)
+		if (executor === undefined) return undefined
+		if (this.#destroyed) {
 			await executor.destroy()
-			this.#port.postMessage({
-				error: `The backward worker's executor failed to start: ${error instanceof Error ? error.message : String(error)}`,
-			})
 			return undefined
 		}
 		try {
@@ -98,6 +117,28 @@ export class BackwardWorker {
 			await executor.destroy()
 			this.#port.postMessage({
 				error: `The backward worker failed to bind its backward engine: ${error instanceof Error ? error.message : String(error)}`,
+			})
+			return undefined
+		}
+	}
+
+	// Constructs and starts the worker's thread executor, posting an error reply on failure.
+	async #startExecutor(
+		context: ExecutorContext,
+		host: ThreadHostOptions,
+	): Promise<ThreadExecutor | undefined> {
+		try {
+			const executor = new ThreadExecutor(new NodeThreadHost(host))
+			try {
+				await executor.start(context)
+				return executor
+			} catch (error) {
+				await executor.destroy()
+				throw error
+			}
+		} catch (error) {
+			this.#port.postMessage({
+				error: `The backward worker's executor failed to start: ${error instanceof Error ? error.message : String(error)}`,
 			})
 			return undefined
 		}
@@ -139,7 +180,11 @@ export class BackwardWorker {
 				[...collectBackwardBuffers(value)],
 			)
 		} catch (error) {
-			this.#refuse(message, error)
+			const reason = controller.signal.reason
+			this.#refuse(
+				message,
+				this.#destroyed && isInferError(reason) && reason.code === 'DESTROYED' ? reason : error,
+			)
 		} finally {
 			this.#controllers.delete(message.id)
 		}
@@ -151,7 +196,10 @@ export class BackwardWorker {
 		started: WorkerBackward,
 		signal: AbortSignal,
 	): Promise<BackwardValue | undefined> {
-		const { backward, executor } = started
+		if (request.command !== 'destroy' && this.#destroyed) {
+			throw new InferError('The backward worker has been destroyed.', { code: 'DESTROYED' })
+		}
+		const { backward } = started
 		switch (request.command) {
 			case 'configure':
 				await backward.configure(request.input.plan)
@@ -172,15 +220,34 @@ export class BackwardWorker {
 				return backward.export(signal)
 			case 'abort':
 				return undefined
-			case 'destroy':
+			case 'destroy': {
 				this.#destroyed = true
-				for (const active of this.#controllers.values()) active.abort()
-				try {
-					await backward.destroy()
-				} finally {
-					await executor.destroy()
-				}
+				const failure = new InferError('The backward worker has been destroyed.', {
+					code: 'DESTROYED',
+				})
+				for (const active of this.#controllers.values()) active.abort(failure)
+				await this.#release(started)
 				return undefined
+			}
+		}
+	}
+
+	// Awaits any in-flight startup, destroys the started backward and executor, and closes the port.
+	async #close(): Promise<void> {
+		try {
+			const started = await this.#started?.catch(() => undefined)
+			if (started !== undefined) await this.#release(started)
+		} finally {
+			this.#port.close()
+		}
+	}
+
+	// Destroys the started backward engine and its executor in order.
+	async #release(started: WorkerBackward): Promise<void> {
+		try {
+			await started.backward.destroy()
+		} finally {
+			await started.executor.destroy()
 		}
 	}
 

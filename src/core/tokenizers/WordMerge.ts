@@ -1,5 +1,5 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
-import type { WordMergeOptions } from '../types.js'
+import type { WordMergeInterface, WordMergeOptions } from '../types.js'
 import { isMap, optionFaultToError, requiredOption, resolveOptionFields } from '@orkestrel/contract'
 import { InferError } from '../errors.js'
 
@@ -21,7 +21,7 @@ import { InferError } from '../errors.js'
  * merge.execute() // ['abc']
  * ```
  */
-export class WordMerge {
+export class WordMerge implements WordMergeInterface {
 	readonly #ranks: ReadonlyMap<string, number>
 	readonly #symbols: Map<number, readonly [text: string, end: number, prior: number | undefined]>
 	readonly #queue: Array<readonly [rank: number, start: number, middle: number, end: number]>
