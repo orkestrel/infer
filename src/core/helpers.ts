@@ -144,6 +144,7 @@ import type {
 	DeviceTier,
 	PassAdapterLayout,
 	PassAdapterPair,
+	PassBank,
 	PassBinding,
 	PassDispatch,
 	PassFuseOptions,
@@ -365,6 +366,7 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	PASS_BANK_CAP,
 	PASS_DECODE,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
@@ -17741,15 +17743,16 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
 
 /**
  * Computes where every region of a vision encoder's memory that a projector's shape and a token
- * limit fix sits: the activations, the GELU lookup table, the quantized activations, and where the
- * weights begin.
+ * limit fix sits, aliasing disjoint activation live ranges across three slabs.
  *
  * @remarks
- * The activations sit from element 0, their rows in the order `VisionLayout` names: `merge * merge *
- * limit` patch rows each for `patches`, `residual`, `normed`, `projected`, `attended`, and `up`, and
- * `limit` token rows each for `merged` and `output`. The 65,536-entry GELU lookup table follows on a
- * `MEMORY_ALIGNMENT` boundary, and the quantized region follows the table on another. The quantized
- * region holds no byte, so the weights begin there.
+ * `residual` opens at element 0 (`[0, P * dimension)` for `P = merge * merge * limit`), `normed`
+ * sits at `P * dimension`, `patches`, `projected`, `up`, and `output` alias dead lifetimes from
+ * `2 * P * dimension`, `attended` sits at
+ * `2 * P * dimension + max(3 * P * dimension, P * 3 * patch * patch)` disjoint from both `patches`
+ * and `projected`, and `merged` aliases dead `residual` at element 0. The 65,536-entry GELU lookup
+ * table follows on a `MEMORY_ALIGNMENT` boundary (omitted on WebGPU), and the quantized region
+ * follows the table on another. The quantized region holds no byte, so the weights begin there.
  *
  * @param projector - The encoder's shape
  * @param limit - The most image tokens one encode admits
@@ -17757,24 +17760,31 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
  *
  * @example
  * ```ts
- * computeVisionLayout(projector, 1024).residual // 3_145_728, for Qwen3.5-0.8B's projector
+ * computeVisionLayout(projector, 1024).residual // 0
  * ```
  */
 export function computeVisionLayout(projector: Projector, limit: number): VisionLayout {
 	const { dimension, width, projection, patch, merge } = projector
-	const patches = merge * merge * limit
-	const residual = patches * 3 * patch * patch
-	const normed = residual + patches * dimension
-	const projected = normed + patches * dimension
-	const attended = projected + 3 * patches * dimension
-	const up = attended + patches * dimension
-	const merged = up + patches * width
-	const output = merged + patches * dimension
-	const table = alignOffset(output + limit * projection, MEMORY_ALIGNMENT)
+	const count = merge * merge * limit
+	const residual = 0
+	const normed = count * dimension
+	const patches = 2 * count * dimension
+	const projected = 2 * count * dimension
+	const attended =
+		2 * count * dimension + Math.max(3 * count * dimension, count * 3 * patch * patch)
+	const up = 2 * count * dimension
+	const merged = 0
+	const output = 2 * count * dimension
+	const end = Math.max(
+		attended + count * dimension,
+		up + count * width,
+		output + limit * projection,
+	)
+	const table = alignOffset(end, MEMORY_ALIGNMENT)
 	const quantized = 4 * alignOffset(table + 0x1_0000, MEMORY_ALIGNMENT)
 	return {
 		activations: 0,
-		patches: 0,
+		patches,
 		residual,
 		normed,
 		projected,
@@ -17848,7 +17858,9 @@ export function listProjectorShapes(
  * byte where `computeVisionLayout` begins the weights.
  *
  * @remarks
- * Every tensor takes 32-bit floats, an `F16` or `BF16` one widened on load, in the order
+ * Every 2D linear weight matrix keeps native `BF16` (2 bytes per element) when stored as `BF16` and
+ * `F32` (4 bytes per element) otherwise, an `F16` one widened on load; patch convolution kernels,
+ * the position embedding, and every 1D norm or bias keep `F32`. Tensors sit in the order
  * `listProjectorShapes` lists, each starting on a 64-byte boundary. A matrix's rows are its outermost
  * extent, so each patch kernel holds `dimension` rows of `patch * patch * 3` values. Thrown with the
  * `FORMAT` code when the tensors lack one the forward reads, hold one of other extents, hold one in a
@@ -17878,37 +17890,45 @@ export function computeProjectorLayout(
 		)
 	}
 	const shapes = listProjectorShapes(projector)
-	const sizes = shapes.map(([name, dimensions]) => {
-		const tensor = named.get(name)
-		if (tensor === undefined) {
-			throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
-				code: 'FORMAT',
-				context: { name },
-			})
-		}
-		if (!matchesElements(tensor.dimensions, dimensions)) {
-			throw new InferError(
-				`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
-				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
-			)
-		}
-		if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
-			throw new InferError(
-				`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
-				{ code: 'FORMAT', context: { name, format: tensor.format } },
-			)
-		}
-		return 4 * computeElements(dimensions)
-	})
-	const offsets = new Float64Array(sizes.length)
+	const specs = shapes.map(
+		([name, dimensions]): readonly [format: 'F32' | 'BF16', bytes: number] => {
+			const tensor = named.get(name)
+			if (tensor === undefined) {
+				throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			if (!matchesElements(tensor.dimensions, dimensions)) {
+				throw new InferError(
+					`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
+					{
+						code: 'FORMAT',
+						context: { name, dimensions: tensor.dimensions, expected: dimensions },
+					},
+				)
+			}
+			if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
+				throw new InferError(
+					`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
+					{ code: 'FORMAT', context: { name, format: tensor.format } },
+				)
+			}
+			const keepBF16 =
+				tensor.format === 'BF16' && dimensions.length === 2 && name !== 'v.position_embd.weight'
+			const format: 'F32' | 'BF16' = keepBF16 ? 'BF16' : 'F32'
+			return [format, (keepBF16 ? 2 : 4) * computeElements(dimensions)]
+		},
+	)
+	const offsets = new Float64Array(specs.length)
 	let next = computeVisionLayout(projector, limit).weights
-	for (let index = 0; index < sizes.length; index += 1) {
+	for (let index = 0; index < specs.length; index += 1) {
 		offsets[index] = next
-		next = alignOffset(next + (sizes[index] ?? 0), 4 * MEMORY_ALIGNMENT)
+		next = alignOffset(next + (specs[index]?.[1] ?? 0), 4 * MEMORY_ALIGNMENT)
 	}
 	const regions = shapes.map(([, dimensions], index): MatrixLayout => ({
 		offset: offsets[index] ?? 0,
-		format: 'F32',
+		format: specs[index]?.[0] ?? 'F32',
 		rows: dimensions.length > 1 ? (dimensions.at(-1) ?? 1) : 1,
 	}))
 	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
@@ -17997,14 +18017,16 @@ export function listProjectorRegions(weights: ProjectorLayout): readonly MatrixL
 
 /**
  * Writes a projector file's vision weights into an encoder's memory where a projector layout places
- * them, each tensor as 32-bit floats.
+ * them, keeping native `BF16` linear matrices as stored bytes and widening `F16` and non-matrix
+ * tensors to 32-bit floats.
  *
  * @remarks
- * An `F32` tensor is copied as its stored bytes, and an `F16` or `BF16` one widened. The layout must
- * come from `computeProjectorLayout` over the same header, which refuses a missing tensor, one of
- * other extents, and one of another format. Thrown with the `FORMAT` code when the header lacks a
- * tensor the layout places, and with the `ARGUMENT` code when the layout places another number of
- * regions than the header's projector reads.
+ * An `F32` tensor or a native `BF16` linear matrix region is copied as its stored bytes, and every
+ * other `F16` or `BF16` tensor is widened. The layout must come from `computeProjectorLayout` over
+ * the same header, which refuses a missing tensor, one of other extents, and one of another format.
+ * Thrown with the `FORMAT` code when the header lacks a tensor the layout places, and with the
+ * `ARGUMENT` code when the layout places another number of regions than the header's projector
+ * reads.
  *
  * @param memory - The encoder's memory, at least `weights.length` bytes long
  * @param bytes - The whole projector file
@@ -18044,9 +18066,11 @@ export function writeProjectorWeights(
 			header.offset + tensor.offset,
 			header.offset + tensor.offset + computeTensorBytes(tensor),
 		)
+		const region = regions[index]
+		const raw = tensor.format === 'F32' || (tensor.format === 'BF16' && region?.format === 'BF16')
 		target.set(
-			tensor.format === 'F32' ? source : new Uint8Array(widenTensor(source, tensor.format).buffer),
-			regions[index]?.offset ?? 0,
+			raw ? source : new Uint8Array(widenTensor(source, tensor.format).buffer),
+			region?.offset ?? 0,
 		)
 	}
 }
@@ -18057,17 +18081,19 @@ export function writeProjectorWeights(
  *
  * @remarks
  * The projector's counts and the limit must be positive integers, the heads must divide the
- * dimension into heads whose width is a multiple of 4, the patch must divide the image size, and the
- * memory must hold the activation rows `computeVisionLayout` places.
+ * dimension into heads whose width is a multiple of 4, and the patch must divide the image size.
+ * When `allocated` is true (default), the memory must hold the activation rows `computeVisionLayout`
+ * places; preloaded GPU encoders pass `false` so zero-page contexts skip the WASM size check.
  *
  * @param context - The vision context
+ * @param allocated - Whether `context.memory` must hold resident activations (default `true`)
  *
  * @example
  * ```ts
  * checkVisionContext({ ...context, limit: 0 }) // throws a InferError with the ARGUMENT code
  * ```
  */
-export function checkVisionContext(context: VisionContext): void {
+export function checkVisionContext(context: VisionContext, allocated = true): void {
 	const { projector, limit, memory } = context
 	const { dimension, layers, heads, width, projection, patch, merge, size } = projector
 	const counts = { dimension, layers, heads, width, projection, patch, merge, size, limit }
@@ -18084,6 +18110,7 @@ export function checkVisionContext(context: VisionContext): void {
 			{ code: 'ARGUMENT', context: { dimension, heads, patch, size } },
 		)
 	}
+	if (!allocated) return
 	const needed = computeVisionLayout(projector, limit).weights
 	if (memory.buffer.byteLength < needed) {
 		throw new InferError(
@@ -25501,18 +25528,20 @@ export function buildSigmoidPass(
  * `table` of the weights' buffer. Every other offset counts the state's elements.
  *
  * The table binding covers the rows the pass reads: rows `0` to `past + count`, or to `past + 1` in
- * the `shift` mode. Where `limit` is given and the table sits in the weights' buffer 1, the binding
- * covers all `limit` rows of the table instead, so its range stays the same for every `past` and
- * `count` and a statement's bind cache reuses one bind group across decode steps. A full table whose
- * binding would pass the device's `binding` limit falls back to the rows the pass reads. A table in
- * any other buffer, such as a multimodal rotary override, keeps the rows the pass reads.
+ * the `shift` mode. Where `limit` is given and `buffer` matches the static rotary table's device
+ * buffer index (`bank`, default `1`), the binding covers all `limit` rows of the table instead, so
+ * its range stays the same for every `past` and `count` and a statement's bind cache reuses one
+ * bind group across decode steps. A full table whose binding would pass the device's `binding`
+ * limit falls back to the rows the pass reads. A table in any other buffer, such as a multimodal
+ * rotary override, keeps the rows the pass reads.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param table - The byte offset of the rotary table
  * @param options - The first head's offset as `base`, the token stride, the head count, the head
  * pitch, the pairs per head, whether pairs are adjacent, the past, the token count, the mode, the
- * table's buffer index, and `limit`, the table's row count, which binds the whole table
+ * table's device `buffer` index (default `1`), the static rotary `bank` index (default `1`) that
+ * enables full-table caching, and `limit`, the table's row count, which binds the whole table
  * @returns The pass
  *
  * @example
@@ -25536,6 +25565,7 @@ export function buildRotatePass(
 		readonly count: number
 		readonly mode?: 'forward' | 'inverse' | 'shift'
 		readonly buffer?: number
+		readonly bank?: number
 		readonly limit?: number
 	},
 ): PassDispatch {
@@ -25550,12 +25580,13 @@ export function buildRotatePass(
 		count,
 		mode = 'forward',
 		buffer = 1,
+		bank = 1,
 		limit,
 	} = options
 	const start = table - (table % limits.alignment)
 	const full =
 		limit !== undefined &&
-		buffer === 1 &&
+		buffer === bank &&
 		alignOffset(table + 8 * pairs * limit - start, 4) <= limits.binding
 	const tableEnd = full
 		? table + 8 * pairs * limit
@@ -26393,18 +26424,22 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 
 /**
  * Builds the bytes of a pass plan's weights buffer from the kernel memory's: its weights, each `Q8_0`
- * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block.
+ * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block; or
+ * streams one `PassBank` in 4-byte-aligned chunks when `stream` is given.
  *
  * @remarks
  * A stacked `Q8_0` expert tensor repacks expert by expert, each `stride`-byte slice on its own, so
  * every expert's codes open its slice and its half scales follow its codes.
  * Every weight keeps its byte offset from the memory's `weights` byte, so a `WeightLayout` offset
  * less that byte counts the buffer's bytes. The table, `computeRotaryImage`'s values, starts at
- * `computePassTable`. The plan's state buffer starts as zeros, and the forward writes its token ids.
+ * `computePassTable`. When `stream` is supplied, emits `stream.bank`'s raw bytes and coalesced
+ * 4-byte-aligned repacked `Q8_0` slices through `stream.write` in chunks of at most `stream.chunk`
+ * bytes (default 64 MiB) without allocating a full-model staging buffer, and returns an empty array.
  *
  * @param memory - The kernel memory's bytes, its weights in place
  * @param input - The plan's input
- * @returns A fresh array of the buffer's bytes, as long as the plan's second buffer
+ * @param stream - Optional single-bank streaming sink `{ bank, chunk?, write }`
+ * @returns A fresh array of the buffer's bytes, or an empty array when `stream` is provided
  *
  * @example
  * ```ts
@@ -26414,13 +26449,14 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 export function buildPassWeights(
 	memory: Uint8Array,
 	input: PassPlanInput,
+	stream?: {
+		readonly bank: PassBank
+		readonly chunk?: number
+		readonly write: (offset: number, data: Uint8Array, start?: number, length?: number) => void
+	},
 ): Uint8Array<ArrayBuffer> {
 	const { architecture, weights, limit } = input
 	const { dimension, queries, head, width, delta } = architecture
-	const base = computeMemoryLayout(architecture, limit).weights
-	const table = computePassTable(input)
-	const attention = weights.blocks.some((block) => block.mixer === 'attention')
-	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
 	const inner = (delta?.values ?? 0) * (delta?.head ?? 0)
 	const runs: ReadonlyArray<readonly [run: MatrixLayout, columns: number]> = [
 		[weights.embedding, dimension],
@@ -26432,8 +26468,13 @@ export function buildPassWeights(
 			[block.down, width],
 		]),
 	]
-	const slices = weights.blocks.flatMap(
-		(block): ReadonlyArray<readonly [offset: number, size: number]> =>
+	const slices: ReadonlyArray<readonly [offset: number, size: number]> = [
+		...runs.flatMap(([run, columns]): ReadonlyArray<readonly [number, number]> =>
+			run.format === 'Q8_0' && run.rows > 0
+				? [[run.offset, (run.rows * columns * GGUF_BLOCKS.Q8_0.bytes) / GGUF_BLOCKS.Q8_0.elements]]
+				: [],
+		),
+		...weights.blocks.flatMap((block): ReadonlyArray<readonly [number, number]> =>
 			block.experts === undefined
 				? []
 				: [block.experts.gate, block.experts.up, block.experts.down]
@@ -26444,14 +26485,94 @@ export function buildPassWeights(
 								stack.stride,
 							]),
 						),
-	)
+		),
+	]
+	if (stream !== undefined) {
+		const { bank, write } = stream
+		const rawChunk = stream.chunk ?? 64 * 1024 * 1024
+		const chunk = Math.max(4, rawChunk - (rawChunk % 4))
+		for (let cursor = bank.start; cursor < bank.end; cursor += chunk) {
+			const end = Math.min(bank.end, cursor + chunk)
+			const span = end - cursor
+			if (span % 4 === 0) {
+				write(cursor - bank.start, memory, cursor, span)
+			} else {
+				const aligned = alignOffset(span, 4)
+				const tail = new Uint8Array(aligned)
+				tail.set(memory.subarray(cursor, end))
+				write(cursor - bank.start, tail, 0, aligned)
+			}
+		}
+		const inBank = slices
+			.filter(([offset, size]) => size > 0 && offset >= bank.start && offset + size <= bank.end)
+			.toSorted(([left], [right]) => left - right)
+		// Coalesce Q8_0 slices sharing a 4-byte word (such as odd-stride MoE experts where
+		// stride % 4 === 2) so every write stays 4-byte aligned in offset and length without clobbering
+		// neighboring repacked bytes.
+		const groups = inBank.reduce<
+			ReadonlyArray<{
+				readonly alignedStart: number
+				readonly alignedEnd: number
+				readonly items: ReadonlyArray<readonly [offset: number, size: number]>
+			}>
+		>((acc, item) => {
+			const [offset, size] = item
+			const localStart = offset - bank.start
+			const alignedStart = localStart - (localStart % 4)
+			const alignedEnd = alignOffset(localStart + size, 4)
+			const previous = acc.at(-1)
+			if (previous !== undefined && alignedStart < previous.alignedEnd) {
+				return [
+					...acc.slice(0, -1),
+					{
+						alignedStart: previous.alignedStart,
+						alignedEnd: Math.max(previous.alignedEnd, alignedEnd),
+						items: [...previous.items, item],
+					},
+				]
+			}
+			return [...acc, { alignedStart, alignedEnd, items: [item] }]
+		}, [])
+		for (const group of groups) {
+			const { alignedStart, alignedEnd, items } = group
+			const single = items.length === 1 ? items[0] : undefined
+			if (
+				single !== undefined &&
+				single[0] - bank.start === alignedStart &&
+				single[1] === alignedEnd - alignedStart
+			) {
+				const [offset, size] = single
+				const repacked = repackQ8_0Run(memory.subarray(offset, offset + size))
+				for (let pos = 0; pos < repacked.byteLength; pos += chunk) {
+					const len = Math.min(chunk, repacked.byteLength - pos)
+					write(alignedStart + pos, repacked, pos, len)
+				}
+				continue
+			}
+			const staged = new Uint8Array(alignedEnd - alignedStart)
+			const rawEnd = Math.min(bank.end, bank.start + alignedEnd)
+			if (rawEnd > bank.start + alignedStart) {
+				staged.set(memory.subarray(bank.start + alignedStart, rawEnd), 0)
+			}
+			for (const [offset, size] of items) {
+				staged.set(
+					repackQ8_0Run(memory.subarray(offset, offset + size)),
+					offset - bank.start - alignedStart,
+				)
+			}
+			for (let pos = 0; pos < staged.byteLength; pos += chunk) {
+				const len = Math.min(chunk, staged.byteLength - pos)
+				write(alignedStart + pos, staged, pos, len)
+			}
+		}
+		return new Uint8Array(0)
+	}
+	const base = computeMemoryLayout(architecture, limit).weights
+	const table = computePassTable(input)
+	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
 	const bytes = new Uint8Array(table + image.byteLength)
 	bytes.set(memory.subarray(base, weights.length))
-	for (const [run, columns] of runs) {
-		if (run.format !== 'Q8_0') continue
-		const size = (run.rows * columns * GGUF_BLOCKS.Q8_0.bytes) / GGUF_BLOCKS.Q8_0.elements
-		bytes.set(repackQ8_0Run(memory.subarray(run.offset, run.offset + size)), run.offset - base)
-	}
 	for (const [offset, size] of slices) {
 		bytes.set(repackQ8_0Run(memory.subarray(offset, offset + size)), offset - base)
 	}
@@ -26551,16 +26672,17 @@ export function buildPassAdapter(
  * @remarks
  * Emits no pass when `adapter` is undefined, `adapter.scale === 0`, or `count === 0`. For each
  * matched pair with non-zero effective factor `scale * (alpha / rank)`, emits one `project`
- * dispatch computing `h = x * A^T` into buffer 2 scratch followed by one `accumulate` dispatch
- * adding `factor * (h * B^T)` into the slice of buffer 0 (`state`).
+ * dispatch computing `h = x * A^T` into the adapter buffer scratch followed by one `accumulate`
+ * dispatch adding `factor * (h * B^T)` into the slice of buffer 0 (`state`).
  *
  * @param limits - The device's limits
  * @param state - The state's binding (buffer 0)
  * @param adapter - Optional active LoRA adapter
- * @param adapterLayout - Buffer 2 layout computed by `computePassAdapterLayout`
+ * @param adapterLayout - Adapter buffer layout computed by `computePassAdapterLayout`
  * @param layer - Zero-based decoder block index
  * @param slices - Target stems paired with their `(input, output, stride)` element offsets in buffer 0
  * @param count - Number of token rows in the pass
+ * @param buffer - Device buffer index holding the adapter buffer (default `2`; in multi-bank plans sits past all weight banks and any spilled rotary buffer)
  * @returns The LoRA passes, in dispatch order
  *
  * @example
@@ -26578,11 +26700,12 @@ export function buildLoraPasses(
 		readonly [target: AdapterTarget, input: number, output: number, stride: number]
 	>,
 	count: number,
+	buffer = 2,
 ): readonly PassDispatch[] {
 	if (adapter === undefined || adapterLayout === undefined || adapter.scale === 0 || count === 0) {
 		return []
 	}
-	const binding: PassBinding = { buffer: 2, offset: 0, size: adapterLayout.length }
+	const binding: PassBinding = { buffer, offset: 0, size: adapterLayout.length }
 	return slices.flatMap(([target, input, output, stride]): readonly PassDispatch[] => {
 		const index = adapter.pairs.findIndex(
 			(candidate) => candidate.layer === layer && candidate.target === target,
@@ -26975,6 +27098,7 @@ export function buildAdamWPasses(
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -26982,7 +27106,11 @@ export function buildAdamWPasses(
  * buildAttentionPasses(input, 3).at(-1)?.program // 'add'
  * ```
  */
-export function buildAttentionPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+export function buildAttentionPasses(
+	input: PassPlanInput,
+	layer: number,
+	plan?: PassPlan,
+): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, past } = input
 	const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
 	const { gated, normed, interleaved } = ARCHITECTURE_FAMILIES[family]
@@ -27007,7 +27135,6 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 	const normedRows = layout.activations + layout.normed
 	const attended = layout.activations + layout.attended
 	const gates = layout.activations + layout.gates
-	const table = computePassTable(input)
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const adapterLayout =
@@ -27016,7 +27143,17 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const rotaryBuffer = rotarySpill ? 1 + banks.length : banks.length
+	const lastBank = banks.at(-1)
+	const table =
+		rotarySpill || lastBank === undefined
+			? 0
+			: alignOffset(lastBank.end - lastBank.start, limits.alignment)
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const attnNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qPatch = sectionLayout?.entries.get(`${layer}:attn_q`)
 	const kPatch = sectionLayout?.entries.get(`${layer}:attn_k`)
@@ -27025,23 +27162,40 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 	const kNormPatch = sectionLayout?.entries.get(`${layer}:attn_k_norm`)
 	const outPatch = sectionLayout?.entries.get(`${layer}:attn_output`)
 	const allProjPatched = qPatch !== undefined && kPatch !== undefined && vPatch !== undefined
+	const [attnNormOff, attnNormBuf] =
+		attnNormPatch === undefined
+			? resolvePassBank(banks, block.attention)
+			: [attnNormPatch.offset, sectionBuffer]
+	const [qNormOff, qNormBuf] =
+		!normed || qNormPatch !== undefined
+			? [qNormPatch?.offset ?? 0, sectionBuffer]
+			: resolvePassBank(banks, block.query ?? 0)
+	const [kNormOff, kNormBuf] =
+		!normed || kNormPatch !== undefined
+			? [kNormPatch?.offset ?? 0, sectionBuffer]
+			: resolvePassBank(banks, block.key ?? 0)
+	const [outOff, outBuf] =
+		outPatch === undefined
+			? resolvePassBank(banks, block.output.offset)
+			: [outPatch.offset, sectionBuffer]
 	return [
-		buildNormalizePass(limits, state, attnNormPatch?.offset ?? block.attention - base, {
+		buildNormalizePass(limits, state, attnNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(attnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: attnNormBuf,
 		}),
 		...(allProjPatched
 			? []
-			: block.projection.flatMap((run, index) =>
-					buildMultiplyPasses(
+			: block.projection.flatMap((run, index) => {
+					const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+					return buildMultiplyPasses(
 						limits,
 						state,
-						{ ...run, offset: run.offset - base },
+						{ ...run, offset: runOff },
 						{
 							columns: dimension,
 							count,
@@ -27052,9 +27206,10 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 									block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
 								stride: projection,
 							},
+							buffer: runBuf,
 						},
-					),
-				)),
+					)
+				})),
 		...(qPatch === undefined
 			? []
 			: buildMultiplyPasses(
@@ -27109,6 +27264,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 				['attn_v', normedRows, projected + keyed + span, projection],
 			],
 			count,
+			adapterBuffer,
 		),
 		...(gated
 			? [
@@ -27122,23 +27278,23 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			: []),
 		...(normed
 			? [
-					buildNormalizePass(limits, state, qNormPatch?.offset ?? (block.query ?? 0) - base, {
+					buildNormalizePass(limits, state, qNormOff, {
 						width: head,
 						epsilon,
 						count,
 						heads: queries,
 						source: { offset: projected, stride: projection, pitch },
 						destination: { offset: projected, stride: projection, pitch },
-						...(qNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+						buffer: qNormBuf,
 					}),
-					buildNormalizePass(limits, state, kNormPatch?.offset ?? (block.key ?? 0) - base, {
+					buildNormalizePass(limits, state, kNormOff, {
 						width: head,
 						epsilon,
 						count,
 						heads: groups,
 						source: { offset: projected + keyed, stride: projection, pitch: head },
 						destination: { offset: projected + keyed, stride: projection, pitch: head },
-						...(kNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+						buffer: kNormBuf,
 					}),
 				]
 			: []),
@@ -27151,6 +27307,8 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			interleaved,
 			past,
 			count,
+			buffer: rotaryBuffer,
+			bank: rotaryBuffer,
 			limit,
 		}),
 		buildRotatePass(limits, state, table, {
@@ -27162,6 +27320,8 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			interleaved,
 			past,
 			count,
+			buffer: rotaryBuffer,
+			bank: rotaryBuffer,
 			limit,
 		}),
 		buildCopyPass(limits, state, {
@@ -27196,14 +27356,14 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			limits,
 			state,
 			outPatch === undefined
-				? { ...block.output, offset: block.output.offset - base }
-				: { offset: outPatch.offset, format: 'F32', rows: outPatch.rows },
+				? { ...block.output, offset: outOff }
+				: { offset: outOff, format: 'F32', rows: outPatch.rows },
 			{
 				columns: width,
 				count,
 				source: attended,
 				destination: { offset: normedRows, stride: dimension },
-				...(outPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: outBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27214,6 +27374,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			layer,
 			[['attn_output', attended, normedRows, dimension]],
 			count,
+			adapterBuffer,
 		),
 		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
 			base: residual,
@@ -27237,6 +27398,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27244,7 +27406,11 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
  * buildDeltaPasses(input, 0).some((pass) => pass.program === 'recur') // true
  * ```
  */
-export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+export function buildDeltaPasses(
+	input: PassPlanInput,
+	layer: number,
+	plan?: PassPlan,
+): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, past } = input
 	const { dimension, epsilon, delta } = architecture
 	const layout = computeMemoryLayout(architecture, limit)
@@ -27278,7 +27444,11 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const deltaNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qkvPatch = sectionLayout?.entries.get(`${layer}:attn_qkv`)
 	const gatePatch = sectionLayout?.entries.get(`${layer}:attn_gate`)
@@ -27294,23 +27464,44 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 		gatePatch !== undefined &&
 		betaPatch !== undefined &&
 		alphaPatch !== undefined
+	const [deltaNormOff, deltaNormBuf] =
+		deltaNormPatch === undefined
+			? resolvePassBank(banks, block.delta)
+			: [deltaNormPatch.offset, sectionBuffer]
+	const [tapsOff, tapsBuf] =
+		tapsPatch === undefined ? resolvePassBank(banks, block.taps) : [tapsPatch.offset, sectionBuffer]
+	const [biasOff, biasBuf] =
+		biasPatch === undefined ? resolvePassBank(banks, block.bias) : [biasPatch.offset, sectionBuffer]
+	const [decayOff, decayBuf] =
+		decayPatch === undefined
+			? resolvePassBank(banks, block.decay)
+			: [decayPatch.offset, sectionBuffer]
+	const [ssmNormOff, ssmNormBuf] =
+		ssmNormPatch === undefined
+			? resolvePassBank(banks, block.norm)
+			: [ssmNormPatch.offset, sectionBuffer]
+	const [outOff, outBuf] =
+		outPatch === undefined
+			? resolvePassBank(banks, block.output.offset)
+			: [outPatch.offset, sectionBuffer]
 	return [
-		buildNormalizePass(limits, state, deltaNormPatch?.offset ?? block.delta - base, {
+		buildNormalizePass(limits, state, deltaNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(deltaNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: deltaNormBuf,
 		}),
 		...(allProjPatched
 			? []
-			: block.projection.flatMap((run, index) =>
-					buildMultiplyPasses(
+			: block.projection.flatMap((run, index) => {
+					const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+					return buildMultiplyPasses(
 						limits,
 						state,
-						{ ...run, offset: run.offset - base },
+						{ ...run, offset: runOff },
 						{
 							columns: dimension,
 							count,
@@ -27321,9 +27512,10 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 									block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
 								stride,
 							},
+							buffer: runBuf,
 						},
-					),
-				)),
+					)
+				})),
 		...(qkvPatch === undefined
 			? []
 			: buildMultiplyPasses(
@@ -27393,15 +27585,16 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 				['ssm_alpha', normedRows, projected + channels + inner + values, stride],
 			],
 			count,
+			adapterBuffer,
 		),
-		buildConvolvePass(limits, state, tapsPatch?.offset ?? block.taps - base, {
+		buildConvolvePass(limits, state, tapsOff, {
 			rows: projected,
 			stride,
 			window: cache.window,
 			count,
 			channels,
 			cold,
-			...(tapsPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: tapsBuf,
 		}),
 		buildUnitPass(limits, state, {
 			base: projected,
@@ -27421,10 +27614,10 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			limits,
 			state,
 			{
-				bias: biasPatch?.offset ?? block.bias - base,
-				factor: decayPatch?.offset ?? block.decay - base,
-				...(biasPatch === undefined ? {} : { biasBuffer: sectionBuffer }),
-				...(decayPatch === undefined ? {} : { factorBuffer: sectionBuffer }),
+				bias: biasOff,
+				factor: decayOff,
+				biasBuffer: biasBuf,
+				factorBuffer: decayBuf,
 			},
 			{ base: betas + values, stride, width: values, count },
 		),
@@ -27439,14 +27632,14 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			stride,
 			cold,
 		}),
-		buildNormalizePass(limits, state, ssmNormPatch?.offset ?? block.norm - base, {
+		buildNormalizePass(limits, state, ssmNormOff, {
 			width: head,
 			epsilon,
 			count,
 			heads: values,
 			source: outputs,
 			destination: outputs,
-			...(ssmNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: ssmNormBuf,
 		}),
 		buildCopyPass(limits, state, {
 			count,
@@ -27459,14 +27652,14 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			limits,
 			state,
 			outPatch === undefined
-				? { ...block.output, offset: block.output.offset - base }
-				: { offset: outPatch.offset, format: 'F32', rows: outPatch.rows },
+				? { ...block.output, offset: outOff }
+				: { offset: outOff, format: 'F32', rows: outPatch.rows },
 			{
 				columns: inner,
 				count,
 				source: product,
 				destination: { offset: normedRows, stride: dimension },
-				...(outPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: outBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27477,6 +27670,7 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			layer,
 			[['ssm_out', product, normedRows, dimension]],
 			count,
+			adapterBuffer,
 		),
 		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
 			base: residual,
@@ -27501,6 +27695,7 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27508,7 +27703,11 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
  * buildFeedPasses(input, 0)[0]?.program // 'normalize'
  * ```
  */
-export function buildFeedPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+export function buildFeedPasses(
+	input: PassPlanInput,
+	layer: number,
+	plan?: PassPlan,
+): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, depth } = input
 	const { dimension, width, epsilon } = architecture
 	const layout = computeMemoryLayout(architecture, limit)
@@ -27533,7 +27732,12 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const { banks, buffers } = resolvedPlan
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const next = weights.blocks[layer + 1]
 	const nextNormPatch = sectionLayout?.entries.get(`${layer + 1}:ffn_norm`)
 	const predicted =
@@ -27543,46 +27747,62 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				layout.experts.ledger +
 				1 +
 				2 * (layer + 1) * Math.ceil((architecture.moe?.experts ?? 0) / 32)
+	const [nextNormOff, nextNormBuf] =
+		input.lookahead === false || next?.experts === undefined || layer + 1 >= depth
+			? [0, 1]
+			: nextNormPatch === undefined
+				? resolvePassBank(banks, next.feedforward)
+				: [nextNormPatch.offset, sectionBuffer]
 	const lookahead =
 		input.lookahead === false || next?.experts === undefined || layer + 1 >= depth
 			? []
 			: [
-					buildNormalizePass(limits, state, nextNormPatch?.offset ?? next.feedforward - base, {
+					buildNormalizePass(limits, state, nextNormOff, {
 						width: dimension,
 						epsilon,
 						count,
 						heads: 1,
 						source: { offset: residual, stride: dimension, pitch: dimension },
 						destination: { offset: normedRows, stride: dimension, pitch: dimension },
-						...(nextNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+						buffer: nextNormBuf,
 					}),
-					...buildRouterPasses(input, layer + 1, predicted),
+					...buildRouterPasses(input, layer + 1, predicted, resolvedPlan),
 				]
-	if (block.experts !== undefined) return [...lookahead, ...buildExpertFeedPasses(input, layer)]
+	if (block.experts !== undefined)
+		return [...lookahead, ...buildExpertFeedPasses(input, layer, resolvedPlan)]
 	const ffnNormPatch =
 		sectionLayout?.entries.get(`${layer}:ffn_norm`) ??
 		sectionLayout?.entries.get(`${layer}:post_attention_norm`)
 	const gatePatch = sectionLayout?.entries.get(`${layer}:ffn_gate`)
 	const upPatch = sectionLayout?.entries.get(`${layer}:ffn_up`)
 	const downPatch = sectionLayout?.entries.get(`${layer}:ffn_down`)
+	const [ffnNormOff, ffnNormBuf] =
+		ffnNormPatch === undefined
+			? resolvePassBank(banks, block.feedforward)
+			: [ffnNormPatch.offset, sectionBuffer]
+	const [downOff, downBuf] =
+		downPatch === undefined
+			? resolvePassBank(banks, block.down.offset)
+			: [downPatch.offset, sectionBuffer]
 	return [
 		...lookahead,
-		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
+		buildNormalizePass(limits, state, ffnNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(ffnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: ffnNormBuf,
 		}),
 		...(gatePatch !== undefined && upPatch !== undefined
 			? []
-			: block.gate.flatMap((run, index) =>
-					buildMultiplyPasses(
+			: block.gate.flatMap((run, index) => {
+					const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+					return buildMultiplyPasses(
 						limits,
 						state,
-						{ ...run, offset: run.offset - base },
+						{ ...run, offset: runOff },
 						{
 							columns: dimension,
 							count,
@@ -27593,9 +27813,10 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 									block.gate.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
 								stride: 2 * width,
 							},
+							buffer: runBuf,
 						},
-					),
-				)),
+					)
+				})),
 		...(gatePatch === undefined
 			? []
 			: buildMultiplyPasses(
@@ -27635,20 +27856,21 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				['ffn_up', normedRows, gatedRows + width, 2 * width],
 			],
 			count,
+			adapterBuffer,
 		),
 		buildGatePass(limits, state, { source: gatedRows, destination: product, width, count }),
 		...buildMultiplyPasses(
 			limits,
 			state,
 			downPatch === undefined
-				? { ...block.down, offset: block.down.offset - base }
-				: { offset: downPatch.offset, format: 'F32', rows: downPatch.rows },
+				? { ...block.down, offset: downOff }
+				: { offset: downOff, format: 'F32', rows: downPatch.rows },
 			{
 				columns: width,
 				count,
 				source: product,
 				destination: { offset: normedRows, stride: dimension },
-				...(downPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: downBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27659,6 +27881,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 			layer,
 			[['ffn_down', product, normedRows, dimension]],
 			count,
+			adapterBuffer,
 		),
 		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
 			base: residual,
@@ -27683,6 +27906,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
  * @param input - The plan's input
  * @param layer - The block whose router runs
  * @param mask - The element offset of the ledger mask the route writes
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27694,6 +27918,7 @@ export function buildRouterPasses(
 	input: PassPlanInput,
 	layer: number,
 	mask: number,
+	plan?: PassPlan,
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count } = input
 	const { dimension, moe } = architecture
@@ -27714,20 +27939,29 @@ export function buildRouterPasses(
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const routerPatch = sectionLayout?.entries.get(`${layer}:ffn_gate_inp`)
+	const [routerOff, routerBuf] =
+		routerPatch === undefined
+			? resolvePassBank(banks, experts.router.offset)
+			: [routerPatch.offset, sectionBuffer]
 	return [
 		...buildMultiplyPasses(
 			limits,
 			state,
 			routerPatch === undefined
-				? { ...experts.router, offset: experts.router.offset - base }
-				: { offset: routerPatch.offset, format: 'F32', rows: routerPatch.rows },
+				? { ...experts.router, offset: routerOff }
+				: { offset: routerOff, format: 'F32', rows: routerPatch.rows },
 			{
 				columns: dimension,
 				count,
 				source: normedRows,
 				destination: { offset: scores, stride: moe.experts },
-				...(routerPatch === undefined ? {} : { buffer: activeAdapter === undefined ? 2 : 3 }),
+				buffer: routerBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27740,6 +27974,7 @@ export function buildRouterPasses(
 			layer,
 			[['ffn_gate_inp', normedRows, scores, moe.experts]],
 			count,
+			adapterBuffer,
 		),
 		...buildRoutePasses(limits, state, {
 			logits: { offset: scores, stride: moe.experts },
@@ -27774,6 +28009,7 @@ export function buildRouterPasses(
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27784,6 +28020,7 @@ export function buildRouterPasses(
 export function buildExpertFeedPasses(
 	input: PassPlanInput,
 	layer: number,
+	plan?: PassPlan,
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count } = input
 	const { dimension, width, epsilon, moe } = architecture
@@ -27817,17 +28054,28 @@ export function buildExpertFeedPasses(
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const { banks, buffers } = resolvedPlan
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const ffnNormPatch = sectionLayout?.entries.get(`${layer}:ffn_norm`)
+	const [ffnNormOff, ffnNormBuf] =
+		ffnNormPatch === undefined
+			? resolvePassBank(banks, block.feedforward)
+			: [ffnNormPatch.offset, sectionBuffer]
 	const stacks = STACKED_TARGETS.map((target) => {
 		const patch = sectionLayout?.entries.get(`${layer}:${target}`)
 		const stored =
 			target === 'ffn_gate_exps' ? feed.gate : target === 'ffn_up_exps' ? feed.up : feed.down
+		const [storedOff, storedBuf] =
+			patch === undefined ? resolvePassBank(banks, stored.offset) : [patch.offset, sectionBuffer]
 		const stack: StackedMatrixLayout =
 			patch === undefined
-				? { ...stored, offset: stored.offset - base }
+				? { ...stored, offset: storedOff }
 				: {
-						offset: patch.offset,
+						offset: storedOff,
 						format: 'F32',
 						rows: patch.rows,
 						experts,
@@ -27859,7 +28107,7 @@ export function buildExpertFeedPasses(
 					}
 		return {
 			stack,
-			buffer: patch === undefined ? 1 : sectionBuffer,
+			buffer: storedBuf,
 			lora:
 				pair === undefined || lower === undefined || lift === undefined
 					? undefined
@@ -27891,19 +28139,20 @@ export function buildExpertFeedPasses(
 		Math.min(3 * limit, down.lora === undefined ? items : Math.floor(room / down.lora.rank)),
 	)
 	return [
-		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
+		buildNormalizePass(limits, state, ffnNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(ffnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: ffnNormBuf,
 		}),
 		...buildRouterPasses(
 			input,
 			layer,
 			layout.activations + scratch.ledger + 1 + (2 * layer + 1) * Math.ceil(experts / 32),
+			resolvedPlan,
 		),
 		...[gate, up].flatMap((entry, half): readonly PassDispatch[] => [
 			buildExpertPass(limits, state, entry.stack, {
@@ -27925,6 +28174,7 @@ export function buildExpertFeedPasses(
 						source: { offset: normedRows, stride: dimension, spread: active },
 						hidden,
 						destination: { offset: rows + half * width, stride: 2 * width },
+						buffer: adapterBuffer,
 					})),
 		]),
 		...itemRuns.flatMap(([first, end]): readonly PassDispatch[] => [
@@ -27953,6 +28203,7 @@ export function buildExpertFeedPasses(
 						source: { offset: products, stride: width, spread: 1 },
 						hidden,
 						destination: { offset: outputs + first * dimension, stride: dimension },
+						buffer: adapterBuffer,
 					})),
 		]),
 		buildMixturePass(limits, state, {
@@ -28016,9 +28267,10 @@ export function buildExpertLoraPasses(
 		readonly source: { readonly offset: number; readonly stride: number; readonly spread: number }
 		readonly hidden: number
 		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly buffer?: number
 	},
 ): readonly PassDispatch[] {
-	const { columns, active, routes, source, hidden, destination } = options
+	const { columns, active, routes, source, hidden, destination, buffer = 2 } = options
 	if (lora.factor === 0) return []
 	return runs.flatMap(([start, end]): readonly PassDispatch[] => {
 		const first = start * active
@@ -28036,7 +28288,7 @@ export function buildExpertLoraPasses(
 				destination: { offset: hidden, stride: lora.rank },
 				accumulate: false,
 				transpose: false,
-				buffer: 2,
+				buffer,
 			}),
 			buildFactorPass(limits, state, {
 				source: { offset: hidden, stride: lora.rank },
@@ -28056,35 +28308,213 @@ export function buildExpertLoraPasses(
 				},
 				accumulate: true,
 				transpose: false,
-				buffer: 2,
+				buffer,
 			}),
 		]
 	})
 }
 
 /**
- * Plans one graphics forward's passes: its two or three device buffers, the embedding rows, and the
- * first `depth` blocks over `count` rows into cache rows `past` onward.
+ * Plans the contiguous weight bank windows `[start, end)` that partition a model's packed weights
+ * in `WeightLayout` order within the device's buffer limit and optional per-bank byte cap.
  *
  * @remarks
- * Buffer 0 holds the state, the kernel memory's bytes before its weights, which every pass binds
+ * Cuts occur strictly at tensor boundaries in ascending byte-offset order, so no matrix run or
+ * `Q8_0` codes-plus-scales pair ever straddles two banks. Each bank's `start` aligns down from its
+ * first tensor offset relative to the weight image base by `limits.alignment`, preserving every
+ * tensor's offset modulo `limits.alignment` so `buildMatrixParts` produces identical row splits to
+ * a single-buffer plan. The effective greedy target is `Math.min(cap ?? PASS_BANK_CAP,
+ * limits.buffer)`; an atomic tensor wider than `cap` receives its own bank when its aligned span
+ * is at most `limits.buffer`, and throws with code `DEVICE` otherwise. Thrown with code `ARGUMENT`
+ * when `limits.buffer` or `limits.alignment` is no positive integer, or when `cap` is given and is
+ * no positive integer.
+ *
+ * @param weights - The decoder `WeightLayout` or vision `ProjectorLayout` in kernel memory
+ * @param limits - The WebGPU device limits constraining buffer size and storage offset alignment
+ * @param cap - Optional per-bank byte cap. Default: `PASS_BANK_CAP`
+ * @returns The ordered, frozen weight bank windows covering the packed weight image
+ *
+ * @example
+ * ```ts
+ * const banks = planPassBanks(weights, limits)
+ * banks.length >= 1 // true
+ * ```
+ */
+export function planPassBanks(
+	weights: WeightLayout | ProjectorLayout,
+	limits: DeviceLimits,
+	cap?: number,
+): readonly PassBank[] {
+	if (!isPositiveInteger(limits.buffer) || !isPositiveInteger(limits.alignment)) {
+		throw new InferError(
+			`Bank planning requires positive buffer (${String(limits.buffer)}) and alignment (${String(limits.alignment)}) limits.`,
+			{ code: 'ARGUMENT', context: { limits } },
+		)
+	}
+	if (cap !== undefined && !isPositiveInteger(cap)) {
+		throw new InferError(
+			`Bank planning requires a positive integer cap; received ${String(cap)}.`,
+			{ code: 'ARGUMENT', context: { cap } },
+		)
+	}
+	const target = Math.min(cap ?? PASS_BANK_CAP, limits.buffer)
+	const rawOffsets: readonly number[] =
+		'patch' in weights
+			? listProjectorRegions(weights).map((region) => region.offset)
+			: [
+					...(weights.embedding.rows > 0 ? [weights.embedding.offset] : []),
+					...(weights.output === undefined ? [] : [weights.output.offset]),
+					...weights.blocks.flatMap((block): readonly number[] => [
+						...(block.mixer === 'attention'
+							? [
+									block.attention,
+									...block.projection.map((run) => run.offset),
+									...(block.query === undefined ? [] : [block.query]),
+									...(block.key === undefined ? [] : [block.key]),
+									block.output.offset,
+								]
+							: [
+									block.delta,
+									...block.projection.map((run) => run.offset),
+									block.taps,
+									block.bias,
+									block.decay,
+									block.norm,
+									block.output.offset,
+								]),
+						block.feedforward,
+						...block.gate.map((run) => run.offset),
+						...(block.experts === undefined
+							? block.down.rows > 0
+								? [block.down.offset]
+								: []
+							: [
+									block.experts.router.offset,
+									block.experts.gate.offset,
+									block.experts.up.offset,
+									block.experts.down.offset,
+								]),
+					]),
+					weights.norm,
+				]
+	const starts = Array.from(new Set(rawOffsets)).toSorted((left, right) => left - right)
+	const base = starts[0]
+	if (base === undefined || weights.length <= base) {
+		return Object.freeze([])
+	}
+	const spans = starts.map((start, index): readonly [start: number, end: number] => [
+		start,
+		starts[index + 1] ?? weights.length,
+	])
+	const grouped = spans.reduce<{
+		readonly finalized: readonly PassBank[]
+		readonly current: PassBank | undefined
+	}>(
+		(acc, [tensorStart, tensorEnd]) => {
+			const alignedStart = base + (tensorStart - base) - ((tensorStart - base) % limits.alignment)
+			const singleSpan = tensorEnd - alignedStart
+			if (singleSpan > limits.buffer) {
+				throw new InferError(
+					`A tensor window of ${singleSpan} bytes passes the device buffer limit of ${limits.buffer} bytes.`,
+					{
+						code: 'DEVICE',
+						context: { start: alignedStart, end: tensorEnd, buffer: limits.buffer },
+					},
+				)
+			}
+			if (acc.current === undefined) {
+				return {
+					finalized: acc.finalized,
+					current: { start: alignedStart, end: tensorEnd },
+				}
+			}
+			if (tensorEnd - acc.current.start <= target) {
+				return {
+					finalized: acc.finalized,
+					current: { start: acc.current.start, end: tensorEnd },
+				}
+			}
+			return {
+				finalized: [...acc.finalized, acc.current],
+				current: { start: alignedStart, end: tensorEnd },
+			}
+		},
+		{ finalized: [], current: undefined },
+	)
+	const banks =
+		grouped.current === undefined ? grouped.finalized : [...grouped.finalized, grouped.current]
+	return Object.freeze(banks.map((bank) => Object.freeze(bank)))
+}
+
+/**
+ * Resolves a byte offset in kernel memory to its bank-relative byte offset and device buffer index
+ * (`1 + bankIndex`).
+ *
+ * @remarks
+ * Searches `banks` in ascending order for the first window `[start, end)` containing `offset`
+ * (`start <= offset < end`). Device buffer `0` holds the forward state, so bank `i` maps to buffer
+ * index `1 + i`. Forward-order matching preserves ownership even when a later bank aligns its
+ * `start` down across the tail of the preceding bank. Thrown with code `ARGUMENT` when `offset` is
+ * no non-negative safe integer or falls outside every bank in `banks`.
+ *
+ * @param banks - The planned weight banks in device buffer order
+ * @param offset - The byte offset in kernel memory to resolve
+ * @returns The `[offset, buffer]` pair naming the bank-relative byte offset and device buffer index
+ *
+ * @example
+ * ```ts
+ * resolvePassBank([{ start: 1024, end: 4096 }], 2048) // [1024, 1]
+ * ```
+ */
+export function resolvePassBank(
+	banks: readonly PassBank[],
+	offset: number,
+): readonly [offset: number, buffer: number] {
+	if (!isNonNegativeInteger(offset) || !isSafeInteger(offset)) {
+		throw new InferError(
+			`Bank resolution requires a non-negative safe integer offset; received ${String(offset)}.`,
+			{ code: 'ARGUMENT', context: { offset } },
+		)
+	}
+	const index = banks.findIndex((bank) => bank.start <= offset && offset < bank.end)
+	const bank = banks[index]
+	if (index < 0 || bank === undefined) {
+		throw new InferError(
+			`Byte offset ${offset} falls outside all ${banks.length} planned weight banks.`,
+			{ code: 'ARGUMENT', context: { offset, banks: banks.length } },
+		)
+	}
+	return [offset - bank.start, 1 + index]
+}
+
+/**
+ * Plans one graphics forward's passes: its positional device buffers (`[state, ...banks, rotary?,
+ * adapter?, section?]`), the embedding rows, and the first `depth` blocks over `count` rows into
+ * cache rows `past` onward.
+ *
+ * @remarks
+ * Buffer `0` holds the state, the kernel memory's bytes before its weights, which every pass binds
  * whole as its first binding; the forward writes each row's token id there, as a 32-bit unsigned
- * integer, from the normed rows' first element. Buffer 1 holds `buildPassWeights`' bytes. When
- * `input.adapter` is present with non-zero `scale`, buffer 2 holds the rank scratch region and
- * aligned LoRA matrices laid out by `computePassAdapterLayout`. The passes run the embedding rows,
- * then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and its `buildFeedPasses`,
- * so the block's output stands in the residual rows, as the CPU's forward leaves it. Where the base
+ * integer, from the normed rows' first element. Buffers `1..banks.length` hold the multi-bank
+ * weight windows planned by `planPassBanks` (capped at `min(input.cap ?? PASS_BANK_CAP,
+ * limits.buffer)`). When the base runs attention, the rotary table appends at the aligned end of
+ * the last bank, or spills into its own buffer `1 + banks.length` if appending would exceed the
+ * bank cap. When `input.adapter` is present with non-zero `scale`, its rank scratch region and
+ * aligned LoRA matrices sit in buffer `1 + banks.length + (rotarySpill ? 1 : 0)`. When
+ * `input.patch` is present, its replacement tensors sit in the next buffer after the adapter (or at
+ * the adapter slot when no active adapter is bound). The passes run the embedding rows, then each
+ * block's mixer (`buildAttentionPasses` or `buildDeltaPasses`) and its `buildFeedPasses`, so the
+ * block's output stands in the residual rows, as the CPU's forward leaves it. Where the base
  * declares an `ArchitectureScales` embedding multiplier other than 1, a `factor` pass ends the
- * embedding rows' passes. A readout's
- * passes follow them. `spans` counts the embedding rows' passes, then each block's (including any
- * LoRA dispatches inside that block), so `computePassSubmissions` can group the blocks. Thrown with
- * the `ARGUMENT` code when `count` is no positive integer, `past` no non-negative one, their sum
- * past the limit, or `depth` outside 0 to the blocks; and with the `DEVICE` code when a buffer
- * passes the device's `buffer` limit, a whole-buffer binding passes its `binding` limit, or a
- * pass's binding or workgroups pass theirs.
+ * embedding rows' passes. A readout's passes follow them. `spans` counts the embedding rows'
+ * passes, then each block's (including any LoRA dispatches inside that block), so
+ * `computePassSubmissions` can group the blocks. Thrown with the `ARGUMENT` code when `count` is no
+ * positive integer, `past` no non-negative one, their sum past the limit, or `depth` outside 0 to
+ * the blocks; and with the `DEVICE` code when a buffer passes the device's `buffer` limit, a
+ * whole-buffer binding passes its `binding` limit, or a pass's binding or workgroups pass theirs.
  *
  * @param input - The shape, the weights, the limit, the device's limits, optional active adapter,
- * and the rows the forward runs
+ * optional section patch, optional per-bank `cap`, and the rows the forward runs
  * @returns The plan
  *
  * @example
@@ -28108,7 +28538,22 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		)
 	}
 	const layout = computeMemoryLayout(architecture, limit)
+	const banks = planPassBanks(weights, limits, input.cap)
 	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const rotaryBytes = attention ? 4 * limit * architecture.rotary : 0
+	const lastBank = banks.at(-1)
+	const tailAligned =
+		lastBank === undefined ? 0 : alignOffset(lastBank.end - lastBank.start, limits.alignment)
+	const bankCap = Math.min(input.cap ?? PASS_BANK_CAP, limits.buffer)
+	const rotarySpill =
+		rotaryBytes > 0 && (lastBank === undefined || tailAligned + rotaryBytes > bankCap)
+	const bankSizes = banks.map((bank, index) =>
+		index === banks.length - 1
+			? rotarySpill
+				? alignOffset(bank.end - bank.start, 4)
+				: tailAligned + rotaryBytes
+			: alignOffset(bank.end - bank.start, 4),
+	)
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const adapterLayout =
@@ -28117,10 +28562,12 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const buffers = [
 		layout.weights,
-		computePassTable(input) + (attention ? 4 * limit * architecture.rotary : 0),
+		...bankSizes,
+		...(rotarySpill ? [rotaryBytes] : []),
 		...(adapterLayout === undefined ? [] : [adapterLayout.length]),
 		...(sectionLayout === undefined ? [] : [sectionLayout.length]),
 	]
@@ -28131,8 +28578,13 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			{ code: 'DEVICE', context: { buffers, buffer: limits.buffer, binding: limits.binding } },
 		)
 	}
+	const headPlan: PassPlan = { buffers, banks, passes: [], spans: [] }
 	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
 	const embPatch = sectionLayout?.entries.get('top:token_embd')
+	const [embOff, embBuf] =
+		embPatch === undefined
+			? resolvePassBank(banks, weights.embedding.offset)
+			: [embPatch.offset, sectionBuffer]
 	const scale = resolveArchitectureScales(architecture).embedding
 	const rows = { offset: layout.activations + layout.residual, stride: architecture.dimension }
 	const embedding = [
@@ -28140,14 +28592,14 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			limits,
 			state,
 			embPatch === undefined
-				? { ...weights.embedding, offset: weights.embedding.offset - layout.weights }
-				: { offset: embPatch.offset, format: 'F32', rows: embPatch.rows },
+				? { ...weights.embedding, offset: embOff }
+				: { offset: embOff, format: 'F32', rows: embPatch.rows },
 			{
 				columns: architecture.dimension,
 				ids: layout.activations + layout.normed,
 				destination: layout.activations + layout.residual,
 				count,
-				...(embPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: embBuf,
 			},
 		),
 		...(scale === 1
@@ -28166,12 +28618,13 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		.slice(0, depth)
 		.map((block, layer) => [
 			...(block.mixer === 'attention'
-				? buildAttentionPasses(input, layer)
-				: buildDeltaPasses(input, layer)),
-			...buildFeedPasses(input, layer),
+				? buildAttentionPasses(input, layer, headPlan)
+				: buildDeltaPasses(input, layer, headPlan)),
+			...buildFeedPasses(input, layer, headPlan),
 		])
 	return {
 		buffers,
+		banks,
 		passes: [...embedding, ...blocks.flat()],
 		spans: [embedding.length, ...blocks.map((passes) => passes.length)],
 	}
@@ -28344,8 +28797,10 @@ export function inferDeviceTier(
  *
  * @remarks
  * A page with no reading is refused as `absent` alone. A run whose largest buffer or binding equals
- * the reading's limit is admitted. The result and its list are frozen. Thrown with the `ARGUMENT`
- * code when `buffer` or `binding` is not a non-negative safe integer, naming each such member.
+ * the reading's limit is admitted; for multi-bank forwards, pass the largest of the state, weight
+ * banks, adapter, and section buffers (`Math.max(...plan.buffers)`). The result and its list are
+ * frozen. Thrown with the `ARGUMENT` code when `buffer` or `binding` is not a non-negative safe
+ * integer, naming each such member.
  *
  * @param input - The reading, and the most bytes one buffer and one binding of the run hold
  * @returns The refusals and adapter diagnostics; an empty refusal list admits the run
@@ -32914,11 +33369,11 @@ export function computeTotalVariation(left: TokenDistribution, right: TokenDistr
  * Resolves the `VISION_PROGRAMS` member that runs one `VisionPassDispatch`.
  *
  * @remarks
- * A `multiply` pass runs `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below
- * `PASS_GEMM_TILE`, and `tile` from there, its activation row count read from its parameter at
- * index 7; every other
- * pass runs the program of its own name. Thrown with the `ARGUMENT` code when a `multiply` pass
- * names a weight format other than `F32`, the one format a vision encoder's weights hold.
+ * A `multiply` pass runs `decode` (`decodeBF16` for `BF16`) below `PASS_GEMM_MIN` activation rows,
+ * `tile32` (`tile32BF16` for `BF16`) below `PASS_GEMM_TILE`, and `tile` (`tileBF16` for `BF16`)
+ * from there, its activation row count read from its parameter at index 7; every other pass runs
+ * the program of its own name. Thrown with the `ARGUMENT` code when a `multiply` pass names a
+ * weight format other than `F32` or `BF16`.
  *
  * @param dispatch - The vision pass
  * @returns The program's name
@@ -32931,13 +33386,16 @@ export function computeTotalVariation(left: TokenDistribution, right: TokenDistr
 export function resolveVisionProgram(dispatch: VisionPassDispatch): VisionProgram {
 	const { program, format, parameters } = dispatch
 	if (program !== 'multiply') return program
-	if (format !== 'F32') {
+	if (format !== 'F32' && format !== 'BF16') {
 		throw new InferError(
-			`A vision multiply pass reads F32 weights; it names ${format ?? 'no format'}.`,
+			`A vision multiply pass reads F32 or BF16 weights; it names ${format ?? 'no format'}.`,
 			{ code: 'ARGUMENT', context: { program, format } },
 		)
 	}
 	const count = parameters[7] ?? 0
+	if (format === 'BF16') {
+		return count < PASS_GEMM_MIN ? 'decodeBF16' : count < PASS_GEMM_TILE ? 'tile32BF16' : 'tileBF16'
+	}
 	return count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
 }
 
@@ -34099,20 +34557,22 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		)
 	}
 	const vision = computeVisionLayout(projector, limit)
-	const stateBytes = vision.weights
-	const weightBytes = weights.length - vision.weights
+	const stateBytes = 4 * vision.table
 	const anglesBytes = Math.max(16, count * head * 4)
-	if (stateBytes > limits.buffer || weightBytes > limits.buffer || anglesBytes > limits.buffer) {
+	if (stateBytes > limits.buffer || anglesBytes > limits.buffer) {
 		throw new InferError(
-			`Vision encoder device buffers (${stateBytes}, ${weightBytes}, ${anglesBytes}) pass maxBufferSize ${limits.buffer}.`,
+			`Vision encoder device buffers (${stateBytes}, ${anglesBytes}) pass maxBufferSize ${limits.buffer}.`,
 			{
 				code: 'DEVICE',
-				context: { stateBytes, weightBytes, anglesBytes, buffer: limits.buffer },
+				context: { stateBytes, anglesBytes, buffer: limits.buffer },
 			},
 		)
 	}
+	const banks = planPassBanks(weights, limits)
+	const bankSizes = banks.map((bank) => alignOffset(bank.end - bank.start, 4))
+	const anglesBuffer = 1 + banks.length
 	const [stateBinding] = buildPassBinding(0, 0, stateBytes, limits)
-	const [anglesBinding] = buildPassBinding(2, 0, anglesBytes, limits)
+	const [anglesBinding] = buildPassBinding(anglesBuffer, 0, anglesBytes, limits)
 	const { patches, residual, normed, projected, attended, up, merged, output } = vision
 	const patchSpan = 3 * patch * patch
 	const tokens = count / perToken
@@ -34149,17 +34609,18 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 			destOffset,
 			stride,
 			rowCount,
-		]): readonly VisionPassDispatch[] =>
-			buildMultiplyPasses(
+		]): readonly VisionPassDispatch[] => {
+			const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+			return buildMultiplyPasses(
 				limits,
 				stateBinding,
-				{ ...run, offset: run.offset - vision.weights },
+				{ ...run, offset: runOff },
 				{
 					columns: columnsWidth,
 					count: rowCount,
 					source: sourceOffset,
 					destination: { offset: destOffset, stride },
-					buffer: 1,
+					buffer: runBuf,
 				},
 			).map((pass) => ({
 				program: 'multiply',
@@ -34167,7 +34628,8 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 				bindings: pass.bindings,
 				groups: pass.groups,
 				parameters: pass.parameters,
-			})),
+			}))
+		},
 	)
 
 	const biasSpecs: ReadonlyArray<readonly [number, number, number, number]> = [
@@ -34183,10 +34645,11 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 	]
 	const biases = biasSpecs.map(
 		([biasOffset, targetOffset, rowWidth, rowCount]): VisionPassDispatch => {
+			const [localOff, biasBuf] = resolvePassBank(banks, biasOffset)
 			const [biasBinding, byteDelta] = buildPassBinding(
-				1,
-				biasOffset - vision.weights,
-				biasOffset - vision.weights + 4 * rowWidth,
+				biasBuf,
+				localOff,
+				localOff + 4 * rowWidth,
 				limits,
 			)
 			return {
@@ -34203,16 +34666,18 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		weights.norm,
 	]
 	const norms = normSpecs.map((norm): VisionPassDispatch => {
+		const [gainOff, gainBuf] = resolvePassBank(banks, norm.gain)
 		const [gainBinding, gainDelta] = buildPassBinding(
-			1,
-			norm.gain - vision.weights,
-			norm.gain - vision.weights + 4 * dimension,
+			gainBuf,
+			gainOff,
+			gainOff + 4 * dimension,
 			limits,
 		)
+		const [biasOff, biasBuf] = resolvePassBank(banks, norm.bias)
 		const [biasBinding, biasDelta] = buildPassBinding(
-			1,
-			norm.bias - vision.weights,
-			norm.bias - vision.weights + 4 * dimension,
+			biasBuf,
+			biasOff,
+			biasOff + 4 * dimension,
 			limits,
 		)
 		return {
@@ -34317,7 +34782,8 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		...(outBias === undefined ? [] : [outBias]),
 	]
 	return {
-		buffers: [stateBytes, weightBytes, anglesBytes],
+		buffers: [stateBytes, ...bankSizes, anglesBytes],
+		banks,
 		stem,
 		blocks,
 		head: headPasses,

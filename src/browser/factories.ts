@@ -160,6 +160,7 @@ export async function createWorkerForward(
 			pager: optionalOption(isExpertPager),
 			chunk: optionalOption(isNumber),
 			taper: optionalOption(isNumber),
+			cap: optionalOption(isNumber),
 			features: optionalOption(isRecord),
 			languages: optionalOption(
 				(value): value is NonNullable<WorkerForwardOptions['languages']> =>
@@ -233,6 +234,7 @@ export async function createWorkerForward(
 			limits: resolved.limits,
 			chunk: resolved.chunk,
 			taper: resolved.taper,
+			cap: resolved.cap,
 			features: resolved.features,
 			languages: resolved.languages === undefined ? undefined : Array.from(resolved.languages),
 		}),

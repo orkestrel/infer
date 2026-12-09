@@ -71,6 +71,7 @@ import {
 	isForwardSequence,
 	isForwardSetup,
 	isMatrixLayout,
+	isPassBank,
 	isWeightLayout,
 } from '@src/core'
 import { holds, isRecord } from '@orkestrel/contract'
@@ -874,12 +875,41 @@ describe('forward wire guards', () => {
 		expect([
 			isWeightLayout(weights),
 			isMatrixLayout(weights.embedding),
+			isPassBank({ start: 0, end: 1024 }),
+			isPassBank({ start: 1024, end: 1024 }),
+			isPassBank({ start: 1024, end: 512 }),
+			isPassBank({ start: -1, end: 512 }),
+			isPassBank({ start: 0, end: 512, extra: 1 }),
+			isPassBank(
+				new Proxy(
+					{},
+					{
+						get() {
+							throw new Error('boom')
+						},
+					},
+				),
+			),
 			isExecutorContext(context),
 			isWeightLayout({ ...weights, length: 'long' }),
 			isMatrixLayout({}),
 			isExecutorContext(rest),
 			isExecutorContext({ ...context, strict: 1 }),
-		]).toStrictEqual([true, true, true, false, false, false, false])
+		]).toStrictEqual([
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+			false,
+			false,
+			true,
+			false,
+			false,
+			false,
+			false,
+		])
 		expect(memory.buffer.byteLength).toBeGreaterThan(0)
 		await options.executor.destroy()
 	})

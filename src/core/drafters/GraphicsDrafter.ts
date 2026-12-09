@@ -207,7 +207,14 @@ export class GraphicsDrafter implements DrafterInterface {
 			past: 0,
 			depth: 1,
 		}
-		const [stateBytes = 0, storedBytes = 0] = planPasses(planInput).buffers
+		const plan = planPasses(planInput)
+		if (plan.banks.length > 1) {
+			throw new InferError(
+				`A graphics drafter supports a single weight bank; ${plan.banks.length} banks exceed this limit.`,
+				{ code: 'DEVICE', context: { banks: plan.banks.length } },
+			)
+		}
+		const [stateBytes = 0, storedBytes = 0] = plan.buffers
 		const unrollBytes = alignOffset(Math.max(16, 8 * count), 16)
 		if (unrollBytes > this.#limits.buffer || unrollBytes > this.#limits.binding) {
 			throw new InferError(

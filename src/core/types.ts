@@ -1491,7 +1491,8 @@ export interface NormLayout {
  * @remarks
  * `matrix` holds the weight rows as one run, and `bias` is the byte offset of one 32-bit float per
  * row, mirroring a `.weight` and a `.bias` tensor such as `v.blk.0.attn_qkv.weight` and
- * `v.blk.0.attn_qkv.bias`. The matrix keeps `F32`: a `BF16` or `F16` file matrix widens on load.
+ * `v.blk.0.attn_qkv.bias`. The matrix keeps `F32` or native `BF16`, while an `F16` file matrix
+ * widens to `F32` on load.
  *
  * @example
  * ```ts
@@ -1539,8 +1540,8 @@ export interface VisionBlockLayout {
  * where `VisionLayout` begins the weights.
  *
  * @remarks
- * It derives from the projector's shape and the file's tensor records: every matrix and vector
- * keeps `F32`, a `BF16` or `F16` tensor widened on load. `patch` holds the patch
+ * It derives from the projector's shape and the file's tensor records: every 1D vector and every
+ * `F16` tensor widens to `F32` on load, while linear weight matrices keep `F32` or native `BF16`. `patch` holds the patch
  * convolution's kernels, mirroring `v.patch_embd.weight` and `v.patch_embd.weight.1`, the two
  * temporal slices of a still frame, each as `projector.dimension` rows of `patch * patch * 3` values;
  * `bias` is the byte offset of the convolution's bias, mirroring `v.patch_embd.bias`. `position` is
@@ -1581,18 +1582,18 @@ export interface ProjectorLayout {
  * @remarks
  * Every member derives from the projector and the limit alone, so a worker computes it rather than
  * receiving it. The regions follow one another in this order, each aligned to `MEMORY_ALIGNMENT`
- * elements: the activations from element 0, the GELU lookup table, the quantized activations, and
- * then the weights, which `ProjectorLayout` locates. `table` counts elements from element 0 and
- * holds one `f32` GELU value for each of the 65,536 half-precision bit patterns, as
- * `buildGELUTable` builds them. The image holds `merge * merge * limit` patches at most. The activation
- * members count elements from `activations`, one row per patch unless named otherwise: `patches`
- * holds each patch's `patch * patch * 3` input values, `residual` the residual stream, `normed` the
- * normalized rows, `projected` the fused query, key, and value rows, `attended` the attention output
- * rows, and `up` the feed-forward up rows. `merged` holds one row of `merge * merge * dimension`
- * values per token, the merger's hidden rows, and `output` one row of `projection` values per token.
- * The normed rows of `merge * merge` consecutive patches are the merger's input row of one token.
+ * elements: the disjoint live-range activation slabs from element 0, the GELU lookup table, the
+ * quantized activations, and then the weights, which `ProjectorLayout` locates. `table` counts
+ * elements from element 0 and holds one `f32` GELU value for each of the 65,536 half-precision bit
+ * patterns, as `buildGELUTable` builds them; a WebGPU encoder omits `table` from its state buffer.
+ * The image holds `P = merge * merge * limit` patches at most. `residual` opens at element 0
+ * (`[0, P * dimension)`), `normed` follows at `P * dimension`, `patches`, `projected`, `up`, and
+ * `output` alias dead lifetimes starting at `2 * P * dimension`, `attended` sits at
+ * `2 * P * dimension + max(3 * P * dimension, P * 3 * patch * patch)` disjoint from both `patches`
+ * and `projected`, and `merged` aliases dead `residual` at element 0 after `v.post_ln`.
  * `quantized` and `weights` count bytes, as `MemoryLayout`'s do. The quantized region holds no
- * byte, because every matrix of an encoder keeps `F32`, so `quantized` equals `weights`.
+ * byte, because an encoder reads `F32` and `BF16` weights directly without quantizing activations,
+ * so `quantized` equals `weights`.
  *
  * @example
  * ```ts
@@ -3891,6 +3892,28 @@ export interface PassAdapterLayout {
 }
 
 /**
+ * Locates one contiguous weight bank window in a model's packed kernel memory, as `[start, end)`.
+ *
+ * @remarks
+ * `start` and `end` count bytes from the start of the kernel memory, aligned to the device's
+ * storage buffer offset alignment at `start` relative to the weight image base so every tensor
+ * inside the bank preserves its offset modulo `limits.alignment`. `planPassBanks` plans one or
+ * more banks in `WeightLayout` order, and `PassPlan.banks` carries them in device buffer order
+ * (`1..banks.length`).
+ *
+ * @example
+ * ```ts
+ * const bank: PassBank = { start: 1_048_576, end: 1_074_790_400 }
+ * ```
+ */
+export interface PassBank {
+	/** Holds the inclusive byte offset where the bank begins in kernel memory. */
+	readonly start: number
+	/** Holds the exclusive byte offset where the bank ends in kernel memory. */
+	readonly end: number
+}
+
+/**
  * Locates one storage binding of a compute pass: a byte window of one device buffer.
  *
  * @remarks
@@ -3991,12 +4014,14 @@ export interface PassPlanInput {
 	readonly past: number
 	/** Holds the number of decoder blocks the forward runs. */
 	readonly depth: number
-	/** Holds an optional active LoRA adapter whose pairs run in device buffer 2. */
+	/** Holds an optional active LoRA adapter whose pairs run in device buffer `1 + banks.length + (rotarySpill ? 1 : 0)`. */
 	readonly adapter?: AdapterInterface
 	/** Holds an optional active full-rank section patch whose replacement tensors run in a dedicated device buffer. */
 	readonly patch?: SectionInterface
 	/** Enables the lookahead route pass for the next MoE layer when true or omitted. */
 	readonly lookahead?: boolean
+	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
+	readonly cap?: number
 }
 
 /**
@@ -4019,15 +4044,19 @@ export interface PassFuseOptions {
 }
 
 /**
- * Carries one graphics forward's plan: the device buffers it binds and its block passes, in
- * dispatch order.
+ * Carries one graphics forward's plan: the device buffers it binds, its weight bank windows, and
+ * its block passes, in dispatch order.
  *
  * @remarks
- * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`. Every
- * binding of `passes` lies inside one of them. `passes` runs the embedding rows and the blocks the
- * input names, in order, and the readout's passes follow them. `spans` holds the number of the
- * embedding rows' passes, then the number of each block's, in order, so it sums to the length of
- * `passes`; `computePassSubmissions` groups the blocks into submissions by it.
+ * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`, ordered as
+ * `[state, ...banks, rotary?, adapter?, section?]`. `banks` holds the planned kernel-memory byte
+ * windows backing device buffers `1..banks.length`; when the rotary table does not fit at the
+ * aligned tail of the last bank, it spills into buffer `1 + banks.length` and shifts any active
+ * `adapter` and `section` buffers by one slot. Every binding of `passes` lies inside one of them.
+ * `passes` runs the embedding rows and the blocks the input names, in order, and the readout's
+ * passes follow them. `spans` holds the number of the embedding rows' passes, then the number of
+ * each block's, in order, so it sums to the length of `passes`; `computePassSubmissions` groups the
+ * blocks into submissions by it.
  *
  * @example
  * ```ts
@@ -4037,6 +4066,8 @@ export interface PassFuseOptions {
 export interface PassPlan {
 	/** Holds each device buffer's byte length. */
 	readonly buffers: readonly number[]
+	/** Holds the planned weight bank windows in kernel memory, matching device buffers `1..banks.length`. */
+	readonly banks: readonly PassBank[]
 	/** Holds the forward's compute passes, in dispatch order. */
 	readonly passes: readonly PassDispatch[]
 	/** Holds the number of the embedding rows' passes, then of each block's, in order. */
@@ -6852,6 +6883,8 @@ export interface ForwardSetup {
 	readonly chunk?: number
 	/** Holds the row at which a pass of the graphics rung runs half of `chunk` rows. */
 	readonly taper?: number
+	/** Holds an optional per-bank byte ceiling for multi-bank weight layouts of the graphics rung. */
+	readonly cap?: number
 	/** Holds optional shader feature overrides of the graphics rung. */
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions of the graphics rung, as a list a clone carries. */
@@ -7448,7 +7481,8 @@ export type VisionPassProgram =
 
 /**
  * Names each `@orkestrel/wgsl` program a WebGPU vision `GraphicsEncoder` prepares: one per vision
- * pass program, with the multiply split into its `decode`, `tile32`, and `tile` entries.
+ * pass program, with the multiply split into its `F32` (`decode`, `tile32`, `tile`) and `BF16`
+ * (`decodeBF16`, `tile32BF16`, `tileBF16`) entries.
  *
  * @example
  * ```ts
@@ -7465,6 +7499,9 @@ export type VisionProgram =
 	| 'decode'
 	| 'tile32'
 	| 'tile'
+	| 'decodeBF16'
+	| 'tile32BF16'
+	| 'tileBF16'
 
 /**
  * Describes one planned compute dispatch of a WebGPU vision `GraphicsEncoder` pass: its program
@@ -7513,7 +7550,8 @@ export interface VisionPassPlanInput {
 }
 
 /**
- * Holds the complete pass plan and device buffer byte sizes for one `GraphicsEncoder` encode call.
+ * Holds the complete pass plan, weight bank windows, and device buffer byte sizes for one
+ * `GraphicsEncoder` encode call.
  *
  * @example
  * ```ts
@@ -7521,8 +7559,10 @@ export interface VisionPassPlanInput {
  * ```
  */
 export interface VisionPassPlan {
-	/** Holds the byte sizes of buffer 0 (`state`), buffer 1 (`weights`), and buffer 2 (`angles`). */
-	readonly buffers: readonly [state: number, weights: number, angles: number]
+	/** Holds the byte sizes of buffer 0 (`state`), buffers `1..banks.length` (`weights`), and the trailing `angles` buffer. */
+	readonly buffers: readonly number[]
+	/** Holds the planned weight bank windows in vision memory order, matching buffers `1..banks.length`. */
+	readonly banks: readonly PassBank[]
 	/** Holds the patch-stem passes before transformer block `0`. */
 	readonly stem: readonly VisionPassDispatch[]
 	/** Holds the ordered pass sequence for each vision transformer block. */
@@ -7859,9 +7899,10 @@ export interface DeltaWYScratch {
  *
  * @remarks
  * `context`, `weights`, and optional LoRA `adapter` are as `ForwardOptions` holds them; the
- * graphics half uploads the weights' bytes from the context's memory to the provided `device`.
- * Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`. Thrown with the `ARGUMENT` code
- * at construction for a `chunk` or a `taper` that is no positive integer.
+ * graphics half streams the weights' bytes from the context's memory to the provided `device`.
+ * Default `chunk` scales inversely with `layers * width` inside `[PASS_GEMM_TILE, FORWARD_CHUNK]`;
+ * default `taper`: `FORWARD_TAPER`; default `cap`: `PASS_BANK_CAP`. Thrown with the `ARGUMENT` code
+ * at construction for a `chunk`, `taper`, or `cap` that is no positive integer.
  *
  * @example
  * ```ts
@@ -7873,6 +7914,8 @@ export interface GraphicsForwardOptions extends ForwardOptions, GraphicsShaderOp
 	readonly chunk?: number
 	/** Holds the row at which a pass runs half of `chunk` rows. */
 	readonly taper?: number
+	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
+	readonly cap?: number
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }
@@ -8363,6 +8406,10 @@ export interface GraphicsEncoderOptions extends GraphicsShaderOptions {
 	readonly weights: ProjectorLayout
 	/** Holds the 64-character lowercase SHA-256 digest of the bound projector file. */
 	readonly digest: Digest
+	/** Holds optional pre-uploaded weight bank buffers matching `planVisionPasses`, paired with `position` to skip reading `context.memory`. */
+	readonly buffers?: readonly GPUBuffer[]
+	/** Holds an optional pre-extracted `F32` position embedding table, paired with `buffers`. */
+	readonly position?: Float32Array
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }

@@ -266,6 +266,7 @@ export class ForwardWorker {
 					...(languages === undefined ? {} : { languages }),
 					...(setup.chunk === undefined ? {} : { chunk: setup.chunk }),
 					...(setup.taper === undefined ? {} : { taper: setup.taper }),
+					...(setup.cap === undefined ? {} : { cap: setup.cap }),
 					...(setup.features === undefined ? {} : { features: setup.features }),
 					...(adapter === undefined ? {} : { adapter }),
 					...(patch === undefined ? {} : { patch }),

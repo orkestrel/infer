@@ -18552,7 +18552,7 @@ export function drawMoEWeight(seed: number, index: number, scale: number): numbe
 export function buildMoEBase(
 	options: {
 		readonly architecture?: Architecture
-		readonly format?: 'F32' | 'Q4_K'
+		readonly format?: 'F32' | 'Q4_K' | 'Q8_0'
 		readonly seed?: number
 		readonly shared?: boolean
 	} = {},
@@ -18572,7 +18572,7 @@ export function buildMoEBase(
 		{
 			name: 'token_embd.weight',
 			dimensions: [dimension, vocabulary],
-			format: format === 'Q4_K' ? 'Q4_K' : 'F32',
+			format: format === 'Q4_K' ? 'Q4_K' : format === 'Q8_0' ? 'Q8_0' : 'F32',
 			norm: false,
 			scale: 0.12,
 		},
@@ -18586,8 +18586,9 @@ export function buildMoEBase(
 	]
 	for (let layer = 0; layer < layers; layer += 1) {
 		const prefix = `blk.${layer}.`
-		const matFormat: GGUFFormat = format === 'Q4_K' ? 'Q4_K' : 'F32'
-		const downFormat: GGUFFormat = format === 'Q4_K' ? 'Q6_K' : 'F32'
+		const matFormat: GGUFFormat = format === 'Q4_K' ? 'Q4_K' : format === 'Q8_0' ? 'Q8_0' : 'F32'
+		const downFormat: GGUFFormat =
+			format === 'Q4_K' ? 'Q6_K' : format === 'Q8_0' && width % 32 === 0 ? 'Q8_0' : 'F32'
 		specs.push(
 			{
 				name: `${prefix}attn_norm.weight`,
@@ -18697,13 +18698,13 @@ export function buildMoEBase(
 					? Math.fround(1 + drawMoEWeight(tensorSeed, index, spec.scale))
 					: drawMoEWeight(tensorSeed, index, spec.scale)
 			}
-		} else if (spec.format === 'Q4_K' || spec.format === 'Q6_K') {
+		} else if (spec.format === 'Q4_K' || spec.format === 'Q6_K' || spec.format === 'Q8_0') {
 			const blockBytes = GGUF_BLOCKS[spec.format].bytes
 			const blocks = computeTensorBytes(record) / blockBytes
 			writeRandomBlocks(spec.format, payload, record.offset, blocks, tensorSeed)
-			// Clamp half-precision super-block scales into a small realistic weight range (~[-0.25, 0.25])
+			// Clamp half-precision block scales into a small realistic weight range (~[-0.25, 0.25])
 			// so quantized MoE forward tests mirror trained weights rather than 1e4 random extremes.
-			const scaleOffsets = spec.format === 'Q4_K' ? [0, 2] : [208]
+			const scaleOffsets = spec.format === 'Q4_K' ? [0, 2] : spec.format === 'Q6_K' ? [208] : [0]
 			for (let block = 0; block < blocks; block += 1) {
 				for (const at of scaleOffsets) {
 					const position = record.offset + block * blockBytes + at

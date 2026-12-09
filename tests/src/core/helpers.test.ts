@@ -470,7 +470,10 @@ import {
 	PASS_GEMM_MIN,
 	PASS_SKINNY_RANK,
 	PASS_SKINNY_SPAN,
+	PASS_BANK_CAP,
+	planPassBanks,
 	planPasses,
+	resolvePassBank,
 	readAdapter,
 	resolvePassProgram,
 	resolveSkinnyPass,
@@ -515,6 +518,7 @@ import {
 	TOKENIZER_PATTERNS,
 	WASM_OPCODES,
 	buildAttendPass,
+	buildAttentionPasses,
 	buildFeedPasses,
 	buildExpertFeedPasses,
 	buildExpertLoraPasses,
@@ -9110,22 +9114,48 @@ describe('readProjectorNumbers', () => {
 })
 
 describe('computeVisionLayout', () => {
-	it('places the patch rows from element 0, each region after the last, and the weights at the aligned end with an empty quantized region', () => {
+	it('aliases disjoint activation live ranges across three slabs and places the GELU table and weights at the aligned end', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		expect(computeVisionLayout(projector, 8)).toStrictEqual({
 			activations: 0,
-			patches: 0,
-			residual: 384,
-			normed: 896,
-			projected: 1408,
-			attended: 2944,
-			up: 3456,
-			merged: 4224,
-			output: 4736,
-			table: 4832,
-			quantized: 281_472,
-			weights: 281_472,
+			patches: 1024,
+			residual: 0,
+			normed: 512,
+			projected: 1024,
+			attended: 2560,
+			up: 1024,
+			merged: 0,
+			output: 1024,
+			table: 3072,
+			quantized: 274_432,
+			weights: 274_432,
 		})
+	})
+
+	it('fits 4B projector GPU state within 128 MiB at limit=1024 with disjoint live ranges', () => {
+		const projector4b = {
+			dimension: 1024,
+			layers: 27,
+			heads: 16,
+			width: 4096,
+			projection: 2560,
+			patch: 16,
+			merge: 2,
+			size: 768,
+			epsilon: 1e-6,
+			mean: [0.5, 0.5, 0.5] as const,
+			scale: [0.5, 0.5, 0.5] as const,
+		}
+		const layout = computeVisionLayout(projector4b, 1024)
+		const patches = 4 * 1024
+		const patchSpan = 3 * 16 * 16
+		const gpuStateBytes = 4 * layout.table
+		expect(gpuStateBytes).toBe(100_663_296)
+		expect(gpuStateBytes).toBeLessThanOrEqual(128 * 1024 * 1024)
+		expect(layout.attended).toBeGreaterThanOrEqual(layout.patches + patches * patchSpan)
+		expect(layout.attended).toBeGreaterThanOrEqual(layout.projected + 3 * patches * 1024)
+		expect(layout.attended).toBeGreaterThanOrEqual(layout.normed + patches * 1024)
+		expect(layout.output).toBeGreaterThanOrEqual(layout.merged + patches * 1024)
 	})
 
 	it('places the 65,536-entry GELU table between the output rows and the quantized region', () => {
@@ -9157,7 +9187,7 @@ describe('listProjectorShapes', () => {
 })
 
 describe('computeProjectorLayout', () => {
-	it('places every tensor as F32 from the vision weights on 64-byte boundaries, a matrix holding its outermost extent as rows', () => {
+	it('keeps native BF16 on 2D linear matrices and F32 on all other tensors on 64-byte boundaries', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const header = readGGUFHeader(buildTinyProjector(projector))
 		const weights = computeProjectorLayout(projector, 8, header.tensors)
@@ -9170,7 +9200,11 @@ describe('computeProjectorLayout', () => {
 					(index === 0 || region.offset > (regions[index - 1]?.offset ?? 0)),
 			),
 		).toBe(true)
-		expect(regions.every((region) => region.format === 'F32')).toBe(true)
+		expect(regions.every((region) => region.format === 'F32' || region.format === 'BF16')).toBe(
+			true,
+		)
+		expect(weights.hidden.matrix.format).toBe('BF16')
+		expect(weights.output.matrix.format).toBe('F32')
 		expect(weights.blocks.map((block) => block.projection.matrix.rows)).toStrictEqual([48, 48])
 		expect([
 			weights.patch[0]?.rows,
@@ -9229,8 +9263,13 @@ describe('writeProjectorWeights', () => {
 		const regions = listProjectorRegions(weights)
 		const matched = listProjectorShapes(projector).map(([name], index) => {
 			const expected = readProjectorTensor(bytes, header, name)
-			const start = (regions[index]?.offset ?? 0) / 4
-			return matchesBits(new Float32Array(memory.buffer, start * 4, expected.length), expected)
+			const region = regions[index]
+			const offset = region?.offset ?? 0
+			const actual =
+				region?.format === 'BF16'
+					? widenTensor(new Uint8Array(memory.buffer, offset, 2 * expected.length), 'BF16')
+					: new Float32Array(memory.buffer, offset, expected.length)
+			return matchesBits(actual, expected)
 		})
 		expect(matched.every(Boolean)).toBe(true)
 		expect(header.tensors.find((tensor) => tensor.name === 'mm.2.weight')?.format).toBe('F16')
@@ -9288,12 +9327,12 @@ describe('buildVisionAttendArguments', () => {
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const context = { memory, strict: true, projector, limit: 8 }
 		// At a limit of 8, the narrow projector places 32 patches: its fused rows start at element
-		// 1408 and its output rows at element 2944, a fused row 48 elements and an output row 16.
+		// 1024 and its output rows at element 2560, a fused row 48 elements and an output row 16.
 		expect(buildVisionAttendArguments(context, { patches: 16 }, 3)).toStrictEqual([
-			4 * (1408 + 3 * 48),
-			4 * (1408 + 16),
-			4 * (1408 + 32),
-			4 * (2944 + 3 * 16),
+			4 * (1024 + 3 * 48),
+			4 * (1024 + 16),
+			4 * (1024 + 32),
+			4 * (2560 + 3 * 16),
 			15,
 			2,
 			1,
@@ -9337,12 +9376,12 @@ describe('buildVisionTileArguments', () => {
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const context = { memory, strict: true, projector, limit: 8 }
 		// At a limit of 8, the narrow projector places 32 patches: its fused rows start at element
-		// 1408 and its output rows at element 2944, a fused row 48 elements and an output row 16.
+		// 1024 and its output rows at element 2560, a fused row 48 elements and an output row 16.
 		expect(buildVisionTileArguments(context, { patches: 20 }, 16, 4)).toStrictEqual([
-			4 * (1408 + 16 * 48),
-			4 * (1408 + 16),
-			4 * (1408 + 32),
-			4 * (2944 + 16 * 16),
+			4 * (1024 + 16 * 48),
+			4 * (1024 + 16),
+			4 * (1024 + 32),
+			4 * (2560 + 16 * 16),
 			19,
 			2,
 			4,
@@ -11425,6 +11464,187 @@ describe('planPasses', () => {
 		expect(
 			passes.filter((pass) => ['route', 'expert', 'mixture', 'factor'].includes(pass.program)),
 		).toStrictEqual([])
+	})
+	it('plans multi-bank buffers, preserves modulo alignment, routes adapter/section past all banks, and spills rotary on tight caps', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const totalWeights = options.weights.length - options.weights.embedding.offset
+		const tightCap = Math.max(4096, Math.floor(totalWeights / 3))
+		const wideAlignmentLimits = { ...PASS_LIMITS, alignment: 512 }
+		const banks = planPassBanks(options.weights, wideAlignmentLimits, tightCap)
+		expect(banks.length).toBeGreaterThanOrEqual(2)
+		const base = options.weights.embedding.offset
+		for (const block of options.weights.blocks) {
+			const [localOff, buf] = resolvePassBank(banks, block.output.offset)
+			expect(buf).toBeGreaterThanOrEqual(1)
+			expect(buf).toBeLessThanOrEqual(banks.length)
+			expect(localOff % wideAlignmentLimits.alignment).toBe(
+				(block.output.offset - base) % wideAlignmentLimits.alignment,
+			)
+		}
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			base: 'b'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			scale: 1,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q', 2, 4, 71)],
+		})
+		const patch = new Section({
+			digest: 'c'.repeat(64),
+			base: 'b'.repeat(64),
+			family: architecture.family,
+			entries: [buildSectionEntry(architecture, 'output_norm')],
+		})
+		const multi = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+			adapter,
+			patch,
+			cap: tightCap,
+		})
+		expect(multi.banks.length).toBeGreaterThanOrEqual(2)
+		const loraPasses = multi.passes.filter((pass) => pass.program === 'lora')
+		expect(loraPasses.length).toBeGreaterThan(0)
+		expect(loraPasses.every((pass) => pass.bindings[1]?.buffer === 1 + multi.banks.length)).toBe(
+			true,
+		)
+		const rotatePasses = multi.passes.filter((pass) => pass.program === 'rotate')
+		expect(rotatePasses.length).toBeGreaterThan(0)
+		expect(
+			rotatePasses.every(
+				(pass) =>
+					pass.bindings[1]?.buffer === multi.banks.length &&
+					pass.bindings[1].size >= 4 * 12 * architecture.rotary,
+			),
+		).toBe(true)
+
+		// Force rotarySpill === true by capping banks right below tailAligned + rotaryBytes so the
+		// rotary table spills to buffer (1 + banks.length) and adapter/section shift by +1.
+		const rotaryBytes = 4 * 12 * architecture.rotary
+		const fullSpan = options.weights.length - options.weights.embedding.offset
+		const spillCap = alignOffset(fullSpan, PASS_LIMITS.alignment)
+		expect(spillCap + rotaryBytes).toBeGreaterThan(spillCap)
+		const spilledInput = {
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+			adapter,
+			patch,
+			cap: spillCap,
+		}
+		const spilled = planPasses(spilledInput)
+		const spilledRotaryBuffer = 1 + spilled.banks.length
+		expect(spilled.buffers.length).toBe(spilledRotaryBuffer + 3)
+		expect(spilled.buffers[spilledRotaryBuffer]).toBe(rotaryBytes)
+		const spilledRotate = spilled.passes.filter((pass) => pass.program === 'rotate')
+		expect(spilledRotate.length).toBeGreaterThan(0)
+		expect(
+			spilledRotate.every(
+				(pass) =>
+					pass.bindings[1]?.buffer === spilledRotaryBuffer &&
+					pass.bindings[1].offset === 0 &&
+					pass.bindings[1].size >= rotaryBytes,
+			),
+		).toBe(true)
+		const spilledLora = spilled.passes.filter((pass) => pass.program === 'lora')
+		expect(spilledLora.length).toBeGreaterThan(0)
+		expect(spilledLora.every((pass) => pass.bindings[1]?.buffer === spilledRotaryBuffer + 1)).toBe(
+			true,
+		)
+		expect(buildAttentionPasses(spilledInput, 0)).toStrictEqual(
+			spilled.passes.slice(
+				spilled.spans[0] ?? 0,
+				(spilled.spans[0] ?? 0) + buildAttentionPasses(spilledInput, 0).length,
+			),
+		)
+
+		expect(PASS_BANK_CAP).toBe(2 ** 30)
+		const badCap = captureError(() => planPassBanks(options.weights, PASS_LIMITS, 0))
+		const badOff = captureError(() => resolvePassBank(multi.banks, options.weights.length + 64))
+		const tooSmall = captureError(() =>
+			planPassBanks(options.weights, { ...PASS_LIMITS, buffer: 128 }),
+		)
+		expect([
+			isInferError(badCap) ? badCap.code : badCap,
+			isInferError(badOff) ? badOff.code : badOff,
+			isInferError(tooSmall) ? tooSmall.code : tooSmall,
+		]).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'DEVICE'])
+	})
+
+	it('streams odd-block Q8_0 matrices and odd-stride Q8_0 MoE stacks with 4-byte-aligned writes matching buildPassWeights bit-for-bit', async () => {
+		const oddHybrid = await createBackboneOptions(
+			buildTinyHybridBase(
+				13,
+				265,
+				[
+					[
+						'tokenizer.ggml.tokens',
+						{ encoding: 'array', element: 'string', value: [...buildFixtureTokens(), '<|odd|>'] },
+					],
+					[
+						'tokenizer.ggml.token_type',
+						{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3] },
+					],
+				],
+				'Q8_0',
+			),
+			12,
+		)
+		await oddHybrid.executor.destroy()
+		const oddMoeArch = {
+			...TINY_MOE_ARCHITECTURE,
+			width: 17,
+			vocabulary: 33,
+			moe: { experts: 3, active: 2 },
+		}
+		const oddMoe = await createBackboneOptions(
+			buildMoEBase({ architecture: oddMoeArch, format: 'Q8_0', seed: 29 }),
+			12,
+		)
+		await oddMoe.executor.destroy()
+
+		for (const options of [oddHybrid, oddMoe]) {
+			const input = {
+				architecture: options.context.architecture,
+				weights: options.weights,
+				limit: 12,
+				limits: PASS_LIMITS,
+				count: 1,
+				past: 0,
+				depth: options.context.architecture.layers,
+			}
+			const raw = new Uint8Array(options.context.memory.buffer)
+			const mono = buildPassWeights(raw, input)
+			const [bank] = planPassBanks(options.weights, PASS_LIMITS)
+			const singleBank = requireValue(bank, 'single bank')
+			const streamed = new Uint8Array(alignOffset(singleBank.end - singleBank.start, 4))
+			const writes: Array<readonly [number, number]> = []
+			const empty = buildPassWeights(raw, input, {
+				bank: singleBank,
+				chunk: 2048,
+				write: (offset, data, start = 0, length = data.byteLength - start) => {
+					expect(offset % 4).toBe(0)
+					expect(length % 4).toBe(0)
+					writes.push([offset, length])
+					streamed.set(data.subarray(start, start + length), offset)
+				},
+			})
+			expect(empty.byteLength).toBe(0)
+			expect(writes.length).toBeGreaterThan(1)
+			const span = singleBank.end - singleBank.start
+			expect(streamed.subarray(0, span)).toStrictEqual(mono.subarray(0, span))
+		}
 	})
 })
 

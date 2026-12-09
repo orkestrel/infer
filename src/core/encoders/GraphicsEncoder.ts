@@ -18,6 +18,7 @@ import {
 	defaultOption,
 	isArray,
 	isBoolean,
+	isFloat32Array,
 	isObject,
 	isRecord,
 	isString,
@@ -30,6 +31,7 @@ import { createWGSLSession } from '@orkestrel/wgsl'
 import { SHA256_PATTERN, VISION_PROGRAMS } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
+	alignOffset,
 	buildVisionBuffers,
 	buildVisionValues,
 	checkDestroyed,
@@ -80,7 +82,7 @@ export class GraphicsEncoder implements EncoderInterface {
 	readonly #layout: VisionLayout
 	readonly #limits: DeviceLimits
 	readonly #stateBuffer: GPUBuffer
-	readonly #weightsBuffer: GPUBuffer
+	readonly #weightBuffers: readonly GPUBuffer[]
 	readonly #anglesBuffer: GPUBuffer
 	readonly #positionTable: Float32Array
 	readonly #patchScratch: Float32Array
@@ -90,10 +92,11 @@ export class GraphicsEncoder implements EncoderInterface {
 
 	/**
 	 * Creates a WebGPU vision encoder over an active `GPUDevice`, opens its `@orkestrel/wgsl` session,
-	 * and uploads immutable projector weights from `options.context.memory` once.
+	 * and either adopts preloaded GPU weight buffers (`options.buffers` with `options.position`) or
+	 * uploads immutable projector weights from `options.context.memory` once.
 	 *
 	 * @param device - The WebGPU device
-	 * @param options - Vision context, projector weight layout, SHA-256 digest, ownership, and shader flags
+	 * @param options - Vision context, projector weight layout, SHA-256 digest, optional preloaded weight buffers and position table, ownership, and shader flags
 	 */
 	constructor(device: GPUDevice, options: GraphicsEncoderOptions) {
 		const resolved = resolveOptions(
@@ -112,6 +115,8 @@ export class GraphicsEncoder implements EncoderInterface {
 						'output' in value,
 				),
 				digest: requiredOption(isString),
+				buffers: optionalOption((value): value is readonly GPUBuffer[] => isArray(value)),
+				position: optionalOption(isFloat32Array),
 				features: optionalOption(isRecord),
 				languages: optionalOption(
 					(value): value is NonNullable<GraphicsEncoderOptions['languages']> =>
@@ -130,14 +135,21 @@ export class GraphicsEncoder implements EncoderInterface {
 					})
 				},
 				check: (candidate) => {
-					checkVisionContext(candidate.context)
+					const preloaded = candidate.buffers !== undefined || candidate.position !== undefined
+					if (preloaded && (candidate.buffers === undefined || candidate.position === undefined)) {
+						throw new InferError(
+							'A vision encoder requires both preloaded weight buffers and position table together.',
+							{ code: 'ARGUMENT' },
+						)
+					}
+					checkVisionContext(candidate.context, !preloaded)
 					if (!SHA256_PATTERN.test(candidate.digest)) {
 						throw new InferError(
 							`A vision encoder requires a 64-character lowercase SHA-256 digest; received ${JSON.stringify(candidate.digest)}.`,
 							{ code: 'ARGUMENT', context: { digest: candidate.digest } },
 						)
 					}
-					if (candidate.context.memory.buffer.byteLength < candidate.weights.length) {
+					if (!preloaded && candidate.context.memory.buffer.byteLength < candidate.weights.length) {
 						throw new InferError(
 							`A vision encoder refuses its weights: memory holds ${candidate.context.memory.buffer.byteLength} bytes, fewer than ${candidate.weights.length}.`,
 							{
@@ -152,7 +164,7 @@ export class GraphicsEncoder implements EncoderInterface {
 				},
 			},
 		)
-		const { context, weights, digest, features, owned } = resolved
+		const { context, weights, digest, buffers, position, features, owned } = resolved
 		const languages =
 			resolved.languages ??
 			(typeof navigator === 'object' && navigator !== null
@@ -176,7 +188,7 @@ export class GraphicsEncoder implements EncoderInterface {
 			rows: projector.merge,
 			limits: this.#limits,
 		})
-		const [stateBytes, weightBytes] = representative.buffers
+		const stateBytes = representative.buffers[0] ?? 0
 		const headWidth = projector.dimension / projector.heads
 		const maxPatches = projector.merge * projector.merge * limit
 		const maxAnglesBytes = Math.max(16, maxPatches * headWidth * 4)
@@ -193,25 +205,70 @@ export class GraphicsEncoder implements EncoderInterface {
 				},
 			)
 		}
+		const gridSide = projector.size / projector.patch
+		const expectedPositionLength = gridSide * gridSide * projector.dimension
+		if (buffers !== undefined && position !== undefined) {
+			if (buffers.length !== representative.banks.length) {
+				throw new InferError(
+					`A vision encoder expected ${representative.banks.length} weight bank buffers; received ${buffers.length}.`,
+					{
+						code: 'ARGUMENT',
+						context: { expected: representative.banks.length, received: buffers.length },
+					},
+				)
+			}
+			if (position.length !== expectedPositionLength) {
+				throw new InferError(
+					`A vision encoder expected ${expectedPositionLength} position values; received ${position.length}.`,
+					{
+						code: 'ARGUMENT',
+						context: { expected: expectedPositionLength, received: position.length },
+					},
+				)
+			}
+		}
 		const shader = readShaderFeatures(device, context.strict, features)
+		const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
+		const uniformSize =
+			this.#limits.buffer < 65_536
+				? this.#limits.buffer - (this.#limits.buffer % uniformAlignment)
+				: undefined
 		this.#session = createWGSLSession(device, {
 			extensions: { f16: shader.f16, subgroups: shader.subgroups },
 			...(languages === undefined ? {} : { languages }),
+			...(uniformSize === undefined ? {} : { uniform: { size: uniformSize } }),
 		})
 		this.#stateBuffer = createPassBuffer(device, stateBytes)
-		this.#weightsBuffer = createPassBuffer(device, weightBytes)
 		this.#anglesBuffer = createPassBuffer(device, maxAnglesBytes)
-		device.queue.writeBuffer(
-			this.#weightsBuffer,
-			0,
-			new Uint8Array(context.memory.buffer, this.#layout.weights, weightBytes),
-		)
-		const gridSide = projector.size / projector.patch
-		this.#positionTable = new Float32Array(
-			context.memory.buffer,
-			weights.position,
-			gridSide * gridSide * projector.dimension,
-		).slice()
+		if (buffers !== undefined && position !== undefined) {
+			this.#weightBuffers = [...buffers]
+			this.#positionTable = position.slice()
+		} else {
+			const chunkLimit = 64 * 1024 * 1024
+			const rawMemory = new Uint8Array(context.memory.buffer)
+			this.#weightBuffers = representative.banks.map((bank) => {
+				const size = alignOffset(bank.end - bank.start, 4)
+				const gpuBuffer = createPassBuffer(device, size)
+				for (let cursor = bank.start; cursor < bank.end; cursor += chunkLimit) {
+					const end = Math.min(bank.end, cursor + chunkLimit)
+					const span = end - cursor
+					if (span % 4 === 0) {
+						device.queue.writeBuffer(gpuBuffer, cursor - bank.start, rawMemory, cursor, span)
+					} else {
+						const aligned = alignOffset(span, 4)
+						const tail = new Uint8Array(aligned)
+						tail.set(rawMemory.subarray(cursor, end))
+						device.queue.writeBuffer(gpuBuffer, cursor - bank.start, tail)
+					}
+				}
+				return gpuBuffer
+			})
+			this.#positionTable = new Float32Array(
+				context.memory.buffer,
+				weights.position,
+				expectedPositionLength,
+			).slice()
+		}
 		this.#patchScratch = new Float32Array(maxPatches * 3 * projector.patch * projector.patch)
 	}
 
@@ -268,7 +325,7 @@ export class GraphicsEncoder implements EncoderInterface {
 		await Promise.allSettled(Array.from(this.#encodes))
 		await this.#session.destroy()
 		this.#stateBuffer.destroy()
-		this.#weightsBuffer.destroy()
+		for (const buffer of this.#weightBuffers) buffer.destroy()
 		this.#anglesBuffer.destroy()
 		if (this.#owned) this.#device.destroy()
 	}
@@ -287,7 +344,20 @@ export class GraphicsEncoder implements EncoderInterface {
 	async #compile(): Promise<VisionStatementMap> {
 		const session = this.#session
 		try {
-			const [layernorm, bias, gelu, attend, add, rotate, decode, tile32, tile] = await Promise.all([
+			const [
+				layernorm,
+				bias,
+				gelu,
+				attend,
+				add,
+				rotate,
+				decode,
+				tile32,
+				tile,
+				decodeBF16,
+				tile32BF16,
+				tileBF16,
+			] = await Promise.all([
 				session.prepare(VISION_PROGRAMS.layernorm),
 				session.prepare(VISION_PROGRAMS.bias),
 				session.prepare(VISION_PROGRAMS.gelu),
@@ -297,8 +367,24 @@ export class GraphicsEncoder implements EncoderInterface {
 				session.prepare(VISION_PROGRAMS.decode),
 				session.prepare(VISION_PROGRAMS.tile32),
 				session.prepare(VISION_PROGRAMS.tile),
+				session.prepare(VISION_PROGRAMS.decodeBF16),
+				session.prepare(VISION_PROGRAMS.tile32BF16),
+				session.prepare(VISION_PROGRAMS.tileBF16),
 			])
-			return { layernorm, bias, gelu, attend, add, rotate, decode, tile32, tile }
+			return {
+				layernorm,
+				bias,
+				gelu,
+				attend,
+				add,
+				rotate,
+				decode,
+				tile32,
+				tile,
+				decodeBF16,
+				tile32BF16,
+				tileBF16,
+			}
 		} catch (cause) {
 			throw wrapWGSLError(cause)
 		}
@@ -310,7 +396,7 @@ export class GraphicsEncoder implements EncoderInterface {
 		statements: VisionStatementMap,
 		passes: readonly VisionPassDispatch[],
 	): void {
-		const buffers = [this.#stateBuffer, this.#weightsBuffer, this.#anglesBuffer]
+		const buffers = [this.#stateBuffer, ...this.#weightBuffers, this.#anglesBuffer]
 		for (const pass of passes) {
 			const statement = statements[resolveVisionProgram(pass)]
 			const { program } = statement
@@ -366,7 +452,7 @@ export class GraphicsEncoder implements EncoderInterface {
 		const batch = this.#session.batch()
 		try {
 			batch.write(
-				{ buffer: this.#stateBuffer },
+				{ buffer: this.#stateBuffer, offset: 4 * this.#layout.patches },
 				this.#patchScratch.subarray(0, count * 3 * patch * patch),
 			)
 			batch.write({ buffer: this.#stateBuffer, offset: 4 * this.#layout.attended }, positions)

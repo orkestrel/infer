@@ -61,6 +61,7 @@ import type {
 	SectionInput,
 	SectionInterface,
 	SelectForwardInterface,
+	SHA256State,
 	SharedBackboneInput,
 	SharedWeights,
 	SharedWeightsInput,
@@ -103,6 +104,8 @@ import {
 	MEMORY_PAGE,
 	PEER_SLOTS,
 	PIECE_LIMIT,
+	SHA256_PIECE,
+	SHA256_START,
 	THREAD_FAULT_LIMIT,
 	THREAD_STATUS_SLOTS,
 	TOKEN_TYPES,
@@ -111,6 +114,7 @@ import {
 } from './constants.js'
 import { InferError } from './errors.js'
 import {
+	alignOffset,
 	buildRangeHeaders,
 	checkAdapterBinding,
 	checkCount,
@@ -123,17 +127,28 @@ import {
 	computePieces,
 	computePrefixStamp,
 	computeSharedPoolLayout,
+	computeTensorBytes,
+	createPassBuffer,
 	decodeDraftRound,
 	decodeDraftVerdict,
 	digestBytes,
 	encodeDraftRound,
+	finishSHA256,
+	listProjectorRegions,
+	listProjectorShapes,
 	loadDiffuserSource,
 	mergeDiffuserAdapters,
+	planVisionPasses,
 	readAdapter,
 	readCLIPTokenizerSource,
+	readDeviceLimits,
 	readDiffuserAdapter,
 	readDrafterArchitecture,
+	readGGUF,
 	readSection,
+	resolvePassBank,
+	updateSHA256,
+	widenTensor,
 	writeDrafterWeights,
 	computeProjectorLayout,
 	computeTensorCount,
@@ -788,20 +803,22 @@ export async function createEncoder(
 }
 
 /**
- * Creates a WebGPU vision encoder by reading a projector file into a memory of its own and
- * uploading its weights to a device it borrows or requests.
+ * Creates a WebGPU vision encoder by streaming a projector file's tensors directly into GPU weight
+ * buffers on a device it borrows or requests, without staging the file in a WebAssembly memory.
  *
  * @remarks
- * Reads the whole file through the source, digests it, reads its projector, lays its weights out as
- * `computeProjectorLayout` places them for `limit`, and writes them into an unshared memory. It
- * then borrows `input.device`, or requests a device with `input.request`, `input.limits`, and
- * `input.features` through `resolveGraphicsDevice`, builds the encoder and warms its programs inside
- * `verifyGraphicsStartup`. Rejects with the `ARGUMENT` code for a `limit` that is no positive
- * integer or a layout that passes `KERNEL_PAGES` pages, the `FORMAT` code for a file that is no
- * projector the encoder reads, the `HOST` code where neither `input.device` nor
- * `globalThis.navigator?.gpu` exists, the `DEVICE` code when no adapter or device serves the
- * request or the upload fails, and the `ABORT` code when the signal aborts. A device it requested is
- * destroyed on any startup failure and by the encoder's `destroy`; a borrowed device stays alive.
+ * Reads the GGUF header through `readGGUF`, lays out the projector's weights as
+ * `computeProjectorLayout` places them for `limit`, digests the file in streaming `SHA256_PIECE`
+ * chunks, and acquires `input.device` or requests one through `resolveGraphicsDevice`. Each tensor
+ * is read through positioned source reads and written directly to its GPU weight bank buffer (keeping
+ * native `BF16` linear matrices unexpanded and widening `F16` and non-matrix tensors to `F32`)
+ * while extracting the `F32` position table for CPU patch interpolation, then warms all programs
+ * inside `verifyGraphicsStartup`. Rejects with the `ARGUMENT` code for a `limit` that is no
+ * positive integer, the `FORMAT` code for a file that is no projector the encoder reads, the `HOST`
+ * code where neither `input.device` nor `globalThis.navigator?.gpu` exists, the `DEVICE` code when
+ * no adapter or device serves the request or the upload fails, and the `ABORT` code when the signal
+ * aborts. A device it requested is destroyed on any startup failure and by the encoder's `destroy`;
+ * a borrowed device stays alive.
  *
  * @param source - The projector file's bytes
  * @param input - The kernel mode, the most image tokens one encode reads, the signal, and the device
@@ -853,22 +870,21 @@ export async function createGraphicsEncoder(
 	)
 	const { strict, limit, signal } = resolved
 	checkSignal(signal, 'The graphics encoder load')
-	const [bytes, digest, header] = await readGGUFFile(source, 'The graphics encoder load', signal)
+	const header = await readGGUF(source, signal)
+	checkSignal(signal, 'The graphics encoder load')
 	const projector = readProjector(header.metadata)
-	const most = KERNEL_PAGES * MEMORY_PAGE
-	const regions = computeVisionLayout(projector, limit).weights
-	const weights =
-		regions > most ? undefined : computeProjectorLayout(projector, limit, header.tensors)
-	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
-	if (weights === undefined || pages > KERNEL_PAGES) {
-		throw new InferError(
-			`The projector at a limit of ${limit} needs ${pages} memory pages; one WebAssembly memory holds ${KERNEL_PAGES}.`,
-			{ code: 'ARGUMENT', context: { limit, pages } },
-		)
-	}
-	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-	writeProjectorWeights(memory, bytes, header, weights)
-	const context: VisionContext = { memory, strict, projector, limit }
+	const weights = computeProjectorLayout(projector, limit, header.tensors)
+	const hashState = await computePieces(0, source.size, SHA256_PIECE).reduce<Promise<SHA256State>>(
+		async (pending, [start, length]) => {
+			const previous = await pending
+			checkSignal(signal, 'The graphics encoder load')
+			const chunk = await source.read(start, length, signal)
+			checkSignal(signal, 'The graphics encoder load')
+			return updateSHA256(previous, chunk)
+		},
+		Promise.resolve(SHA256_START),
+	)
+	const digest = finishSHA256(hashState)
 	const [device, owned, languages] = await resolveGraphicsDevice(
 		resolved,
 		'The graphics encoder',
@@ -879,18 +895,109 @@ export async function createGraphicsEncoder(
 		owned,
 		'The graphics encoder',
 		async () => {
-			const encoder = new GraphicsEncoder(device, {
-				context,
+			const limits = readDeviceLimits(device.limits)
+			const representative = planVisionPasses({
+				projector,
 				weights,
-				digest,
-				owned,
-				...pickDefined({
-					features: resolved.features,
-					languages,
-				}),
+				limit,
+				columns: projector.merge,
+				rows: projector.merge,
+				limits,
 			})
-			await encoder.warmup()
-			return encoder
+			const weightBuffers = representative.banks.map((bank) =>
+				createPassBuffer(device, alignOffset(bank.end - bank.start, 4)),
+			)
+			try {
+				const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
+				const shapes = listProjectorShapes(projector)
+				const regions = listProjectorRegions(weights)
+				const chunkLimit = 64 * 1024 * 1024
+				const uploaded = await shapes.reduce<
+					Promise<{ readonly position: Float32Array | undefined; readonly queued: number }>
+				>(
+					async (pending, [name], index) => {
+						const state = await pending
+						checkSignal(signal, 'The graphics encoder load')
+						const tensor = named.get(name)
+						const region = regions[index]
+						if (tensor === undefined || region === undefined) {
+							throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+								code: 'FORMAT',
+								context: { name },
+							})
+						}
+						const raw = await source.read(
+							header.offset + tensor.offset,
+							computeTensorBytes(tensor),
+							signal,
+						)
+						checkSignal(signal, 'The graphics encoder load')
+						const keepRaw =
+							tensor.format === 'F32' || (tensor.format === 'BF16' && region.format === 'BF16')
+						const widened = keepRaw ? undefined : widenTensor(raw, tensor.format)
+						const payload =
+							widened === undefined
+								? raw
+								: new Uint8Array(widened.buffer, widened.byteOffset, widened.byteLength)
+						const nextPosition =
+							name === 'v.position_embd.weight'
+								? (widened ??
+									new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4).slice())
+								: state.position
+						const [localOffset, bankBuffer] = resolvePassBank(representative.banks, region.offset)
+						const gpuBuffer = weightBuffers[bankBuffer - 1]
+						if (gpuBuffer !== undefined) {
+							for (let pos = 0; pos < payload.byteLength; pos += chunkLimit) {
+								const len = Math.min(chunkLimit, payload.byteLength - pos)
+								if (len % 4 === 0) {
+									device.queue.writeBuffer(gpuBuffer, localOffset + pos, payload, pos, len)
+								} else {
+									const aligned = alignOffset(len, 4)
+									const tail = new Uint8Array(aligned)
+									tail.set(payload.subarray(pos, pos + len))
+									device.queue.writeBuffer(gpuBuffer, localOffset + pos, tail)
+								}
+							}
+						}
+						const nextQueued = state.queued + payload.byteLength
+						if (nextQueued >= chunkLimit) {
+							await device.queue.onSubmittedWorkDone()
+							return { position: nextPosition, queued: 0 }
+						}
+						return { position: nextPosition, queued: nextQueued }
+					},
+					Promise.resolve({ position: undefined, queued: 0 }),
+				)
+				if (uploaded.position === undefined) {
+					throw new InferError('The file lacks the tensor "v.position_embd.weight".', {
+						code: 'FORMAT',
+						context: { name: 'v.position_embd.weight' },
+					})
+				}
+				const context: VisionContext = {
+					memory: new WebAssembly.Memory({ initial: 0, maximum: 0 }),
+					strict,
+					projector,
+					limit,
+				}
+				const encoder = new GraphicsEncoder(device, {
+					context,
+					weights,
+					digest,
+					buffers: weightBuffers,
+					position: uploaded.position,
+					owned,
+					...pickDefined({
+						features: resolved.features,
+						languages,
+					}),
+				})
+				await encoder.warmup()
+				return encoder
+			} catch (cause) {
+				for (const buffer of weightBuffers) buffer.destroy()
+				throw cause
+			}
 		},
 		signal,
 	)
@@ -1709,7 +1816,7 @@ export async function createSharedBackbone(
  * @remarks
  * A fallback adapter is admitted, because it proves correctness, though not speed. Rejects with the
  * `HOST` code when neither `options.device` nor `globalThis.navigator?.gpu` is present; with the
- * `ARGUMENT` code for a `chunk` or a `taper` that is no positive integer, as the forward's
+ * `ARGUMENT` code for a `chunk`, `taper`, or `cap` that is no positive integer, as the forward's
  * constructor refuses it; with the `DEVICE` code when the host offers no adapter for the request,
  * the adapter refuses the device, the device's limits cannot hold the plan, or the weights' write
  * reports a validation or an out-of-memory error; and with the `ABORT` code when the signal
@@ -1718,8 +1825,9 @@ export async function createSharedBackbone(
  * leaves the caller's device alive.
  *
  * @param options - The context and weights the forward runs over, optional borrowed device,
- * adapter request, device limits, optional shader feature overrides, and chunk/taper bounds.
- * Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`
+ * adapter request, device limits, optional shader feature overrides, and chunk/taper/cap bounds.
+ * Default `chunk` scales inversely with `layers * width` inside `[PASS_GEMM_TILE, FORWARD_CHUNK]`;
+ * default `taper`: `FORWARD_TAPER`; default `cap`: `PASS_BANK_CAP`
  * @param signal - Cancels the creation
  * @returns The forward, owning its device unless `options.device` was supplied
  *
@@ -1773,6 +1881,7 @@ export async function createGraphicsForward(
 			pager: optionalOption(isExpertPager),
 			chunk: optionalOption(isNumber),
 			taper: optionalOption(isNumber),
+			cap: optionalOption(isNumber),
 			device: optionalOption(
 				(value): value is GPUDevice =>
 					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
@@ -1800,6 +1909,7 @@ export async function createGraphicsForward(
 					checkCount(candidate.chunk, 'A graphics forward', 'chunk')
 				if (candidate.taper !== undefined)
 					checkCount(candidate.taper, 'A graphics forward', 'taper')
+				if (candidate.cap !== undefined) checkCount(candidate.cap, 'A graphics forward', 'cap')
 			},
 		},
 	)
@@ -1823,6 +1933,7 @@ export async function createGraphicsForward(
 					pager: resolved.pager,
 					chunk: resolved.chunk,
 					taper: resolved.taper,
+					cap: resolved.cap,
 					features: resolved.features,
 					languages,
 				}),
