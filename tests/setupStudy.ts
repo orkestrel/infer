@@ -28,6 +28,7 @@ import type {
 	StudyConsumerTurn,
 	StudyGuide,
 } from '../studies/generation/index.js'
+import { createRasterDecoder } from '@orkestrel/image'
 import * as ollama from '@orkestrel/ollama'
 import {
 	arrayOf,
@@ -2724,7 +2725,10 @@ export async function runStudyQwen35FixtureImage(
 ): Promise<
 	Readonly<{ prompt: number; logits: readonly Float32Array[]; picks: readonly number[] }>
 > {
-	const raster = learn.decodeImage(await readFile(join(WORKSPACE_ROOT, 'tests', 'fixtures', file)))
+	const raster = createRasterDecoder(
+		await readFile(join(WORKSPACE_ROOT, 'tests', 'fixtures', file)),
+		{ png: { checksum: false, strict: false } },
+	).decode()
 	const middle = (Math.floor(raster.height / 2) * raster.width + Math.floor(raster.width / 2)) * 3
 	const samples = moved
 		? raster.samples.map((value, at) => (at !== middle ? value : value === 255 ? 254 : value + 1))

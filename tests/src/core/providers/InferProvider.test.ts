@@ -12,8 +12,6 @@ import {
 	createQwen35Format,
 	createSampler,
 	createSerialExecutor,
-	decodeJPEG,
-	decodePNG,
 	encodeImages,
 	prepareImage,
 	GGUF_KEYS,
@@ -24,6 +22,7 @@ import {
 	MemorySource,
 	SerialExecutor,
 } from '@src/core'
+import { createJPEGDecoder, createPNGDecoder } from '@orkestrel/image'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildProviderChatBase,
@@ -737,10 +736,22 @@ describe('InferProvider', () => {
 			prompt: { content: 'Compare them.', images },
 		}).result
 		const one = await encoder.encode(
-			prepareImage(decodePNG(readPNGFixture(IMAGE_CHAT_FILES.color)), IMAGE_CHAT_PROJECTOR),
+			prepareImage(
+				createPNGDecoder(readPNGFixture(IMAGE_CHAT_FILES.color), {
+					checksum: false,
+					strict: false,
+				}).decode(),
+				IMAGE_CHAT_PROJECTOR,
+			),
 		)
 		const two = await encoder.encode(
-			prepareImage(decodePNG(readPNGFixture(IMAGE_CHAT_FILES.palette)), IMAGE_CHAT_PROJECTOR),
+			prepareImage(
+				createPNGDecoder(readPNGFixture(IMAGE_CHAT_FILES.palette), {
+					checksum: false,
+					strict: false,
+				}).decode(),
+				IMAGE_CHAT_PROJECTOR,
+			),
 		)
 		const { tokenizer } = backbone
 		const head = tokenizer.encode('<|im_start|>user\n')
@@ -783,7 +794,10 @@ describe('InferProvider', () => {
 			prompt: { content: 'What is this?', images },
 		}).result
 		const embedded = await encoder.encode(
-			prepareImage(decodeJPEG(readPNGFixture(JPEG_CHAT_FILE)), IMAGE_CHAT_PROJECTOR),
+			prepareImage(
+				createJPEGDecoder(readPNGFixture(JPEG_CHAT_FILE)).decode(),
+				IMAGE_CHAT_PROJECTOR,
+			),
 		)
 		const { tokenizer } = backbone
 		const head = tokenizer.encode('<|im_start|>user\n')

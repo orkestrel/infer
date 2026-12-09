@@ -8,7 +8,6 @@ import {
 	createQwen35Format,
 	createSerialExecutor,
 	createThreadExecutor,
-	encodePNG,
 	finishSHA256,
 	HTTPSource,
 	SHA256_START,
@@ -18,17 +17,13 @@ import {
 	readGGUF,
 	readGGUFHeader,
 	readGGUFTensor,
-	decodeJPEG,
-	decodePNG,
 	digestBytes,
-	inflate,
-	inflateRaw,
-	isInferError,
 	prepareImage,
 } from '@src/core'
+import { createPNGDecoder } from '@orkestrel/image'
 import { readDevice, WebThreadHost } from '@src/browser'
 import { createAgent, createRelayProvider, isProviderError } from '@orkestrel/agent'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { commands } from 'vitest/browser'
 import {
 	answerOnPage,
@@ -101,15 +96,13 @@ import {
 	IMAGE_DIGEST,
 	IMAGE_PROJECTOR,
 	readPNGFixture,
-	JPEG_REFUSALS,
 	createImageChat,
 	createJPEGChat,
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
 } from '../../setup.js'
-import { decodeBase64, encodeHex } from '@orkestrel/codec'
+import { encodeHex } from '@orkestrel/codec'
 import {
-	captureError,
 	createRecorder,
 	filterMatrixDistinct,
 	renderMatrixFindings,
@@ -121,8 +114,6 @@ import {
 	scanMatrixSpoken,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
-import manifest from '../../fixtures/png/manifest.json' with { type: 'json' }
-import jpegManifest from '../../fixtures/jpeg/manifest.json' with { type: 'json' }
 import { seededRandom } from '@orkestrel/contract'
 
 // The block multiplies across Web Workers: each format's planted matrix, multiplied through
@@ -377,91 +368,6 @@ describe('the strict forward and a head through ThreadExecutor on Web Workers, i
 
 // The byte source's Chromium reading: the case `tests/src/core/sources/HTTPSource.test.ts` runs on
 // Node, run through the page's own `Response`, `Headers`, and `AbortSignal`.
-// The PNG decoder's committed results, read in Chromium as `tests/src/core/helpers.test.ts` reads
-// them in Node: the streams node:zlib wrote, every fixture's samples and refusals, and one prepared
-// image's digest.
-describe('inflate, in Chromium', () => {
-	it.each(manifest.streams)(
-		'inflates the $name stream to its plain bytes',
-		({ packed, plain, raw }) => {
-			const bytes = requireValue(decodeBase64(packed))
-			expect(raw ? inflateRaw(bytes) : inflate(bytes)).toStrictEqual(
-				requireValue(decodeBase64(plain)),
-			)
-		},
-	)
-})
-
-describe('decodePNG, in Chromium', () => {
-	const files = import.meta.glob<string>('../../fixtures/png/*.png', {
-		query: '?inline',
-		import: 'default',
-		eager: true,
-	})
-
-	it.each(manifest.images)(
-		'decodes $file to the samples it was written from',
-		({ file, width, height, samples }) => {
-			const raster = decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`])))
-			expect([raster.width, raster.height]).toStrictEqual([width, height])
-			expect(raster.samples).toStrictEqual(requireValue(decodeBase64(samples)))
-		},
-	)
-
-	it.each(manifest.refusals)('refuses %s with the FORMAT code', (file) => {
-		const error = captureError(() =>
-			decodePNG(readPNGFixture(requireValue(files[`../../fixtures/png/${file}`]))),
-		)
-		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
-	})
-})
-
-describe('decodeJPEG, in Chromium', () => {
-	const files = import.meta.glob<string>('../../fixtures/jpeg/*.jpg', {
-		query: '?inline',
-		import: 'default',
-		eager: true,
-	})
-
-	it.each(jpegManifest.files)(
-		'decodes $file to the samples whose digest Node reads',
-		async ({ file, frame, decoded }) => {
-			const raster = decodeJPEG(readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`])))
-			expect([
-				raster.width,
-				raster.height,
-				await digestBytes(new Uint8Array(raster.samples)),
-			]).toStrictEqual([frame.width, frame.height, decoded])
-		},
-	)
-
-	it.each(jpegManifest.variants)(
-		'decodes $file with byte $offset set to $value to the samples whose digest Node reads',
-		async ({ file, offset, value, decoded }) => {
-			const bytes = readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))
-			const changed = Uint8Array.from(bytes, (byte, index) => (index === offset ? value : byte))
-			expect(await digestBytes(new Uint8Array(decodeJPEG(changed).samples))).toBe(decoded)
-		},
-	)
-
-	it('decodes progressive.jpg to the samples of its baseline twin', () => {
-		const baseline = decodeJPEG(
-			readPNGFixture(requireValue(files['../../fixtures/jpeg/baseline.jpg'])),
-		)
-		const progressive = decodeJPEG(
-			readPNGFixture(requireValue(files['../../fixtures/jpeg/progressive.jpg'])),
-		)
-		expect(progressive.samples).toStrictEqual(baseline.samples)
-	})
-
-	it.each(JPEG_REFUSALS)('refuses %s with the FORMAT code', (file) => {
-		const error = captureError(() =>
-			decodeJPEG(readPNGFixture(requireValue(files[`../../fixtures/jpeg/${file}`]))),
-		)
-		expect(isInferError(error) ? error.code : error).toBe('FORMAT')
-	})
-})
-
 describe('prepareImage, in Chromium', () => {
 	it('prepares the rgb8 fixture to the values whose digest Node reads', async () => {
 		const files = import.meta.glob<string>('../../fixtures/png/rgb8.png', {
@@ -470,7 +376,10 @@ describe('prepareImage, in Chromium', () => {
 			eager: true,
 		})
 		const image = prepareImage(
-			decodePNG(readPNGFixture(requireValue(files['../../fixtures/png/rgb8.png']))),
+			createPNGDecoder(readPNGFixture(requireValue(files['../../fixtures/png/rgb8.png'])), {
+				checksum: false,
+				strict: false,
+			}).decode(),
 			IMAGE_PROJECTOR,
 		)
 		expect(image.grid).toStrictEqual({ width: 128, height: 96, columns: 4, rows: 3 })
@@ -845,49 +754,5 @@ describe('browserRouting decision matrix, in Chromium', () => {
 			],
 		}
 		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
-	})
-})
-
-describe('pure-TypeScript PNG encoding in Chromium', () => {
-	it('decodes encodePNG output to exact RGB pixels through createImageBitmap and OffscreenCanvas', async () => {
-		const sizes: ReadonlyArray<readonly [width: number, height: number]> = [
-			[1, 1],
-			[13, 11],
-			[256, 192],
-		]
-		for (const [width, height] of sizes) {
-			const random = seededRandom(0x517cc1b7 ^ (width * 31 + height))
-			const samples = Uint8Array.from({ length: width * height * 3 }, (_, index) => {
-				const pixel = Math.floor(index / 3)
-				const channel = index % 3
-				const x = pixel % width
-				const y = Math.floor(pixel / width)
-				const jitter = Math.floor(random() * 32)
-				return (
-					(channel === 0 ? x + jitter : channel === 1 ? y + jitter : (x * 3 + y * 5) ^ jitter) &
-					0xff
-				)
-			})
-			const png = encodePNG({ width, height, samples })
-			const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }), {
-				colorSpaceConversion: 'none',
-			})
-			onTestFinished(() => bitmap.close())
-			expect([bitmap.width, bitmap.height]).toStrictEqual([width, height])
-			const canvas = new OffscreenCanvas(width, height)
-			const context = requireValue(canvas.getContext('2d'), '2d context')
-			context.drawImage(bitmap, 0, 0)
-			const rgba = context.getImageData(0, 0, width, height).data
-			const recovered = new Uint8Array(width * height * 3)
-			let alphaMin = 255
-			for (let pixel = 0; pixel < width * height; pixel += 1) {
-				recovered[pixel * 3] = rgba[pixel * 4] ?? 0
-				recovered[pixel * 3 + 1] = rgba[pixel * 4 + 1] ?? 0
-				recovered[pixel * 3 + 2] = rgba[pixel * 4 + 2] ?? 0
-				alphaMin = Math.min(alphaMin, rgba[pixel * 4 + 3] ?? 0)
-			}
-			expect(alphaMin).toBe(255)
-			expect(recovered).toStrictEqual(samples)
-		}
 	})
 })

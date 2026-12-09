@@ -58,13 +58,12 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   only when a long-context workload exceeds the `Q8_0` KV arena budget and real-model RoPE keys clear
   `cos >= 0.995` over unrotated `'Q4_0'`, `3 to 4 h`; `math-physics-frontiers.md` `P1b`): head-wide
   `U_256` rotation is permanently closed by `P1` isotropic crest inflation.
-- **37.** **Shared image, codec, and byte-source extraction evaluation (open after Step 6c):**
-  duplication between `@orkestrel/infer` and `@orkestrel/pdf@0.0.3` is established as of `2026-12-03`
-  (two JPEG decoders, two bounded inflaters, identical `PDFSourceInterface` / `ByteSourceInterface`
-  contracts); Wave `B4` shipped synchronous pure-TypeScript `deflate` and `encodePNG` reusing
-  `@orkestrel/pdf`'s CRC-32 and chunk builders while JPEG, inflate, and `ByteSourceInterface`
-  evaluation remains open. Evaluate centralizing shared image, byte-source, and codec primitives
-  into `@orkestrel/codec` and `@orkestrel/image`.
+- **37.** **Shared image, codec, and byte-source extraction (image half closed, byte-source half open):**
+  the image, PNG, JPEG, inflate, deflate, and bicubic resampling half closed onto
+  `@orkestrel/image@^0.0.1` and `@orkestrel/pdf@^0.0.5`, deleting all duplicate image/codec
+  types, constants, and helpers from `@orkestrel/infer` while keeping `stb_image` 2.32 parity
+  for vision decoding and `Raster` outputs for latent diffusion. Only the shared
+  `ByteSourceInterface` / `PDFSourceInterface` byte-source pager half remains queued for `C5`.
 - **40.** **Track B architecture and GPU hardware deferrals and permanent `KILL` entries (`2026-12-03`
   deep-round rulings, `0 h` committed):**
   - _Physical-vs-logical block schedule (`blocks`, `schedule`,

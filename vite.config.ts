@@ -28,6 +28,7 @@ const optimizeDeps = {
 		'@orkestrel/codec',
 		'@orkestrel/contract',
 		'@orkestrel/emitter',
+		'@orkestrel/image',
 		'@orkestrel/indexeddb',
 		'@orkestrel/pdf',
 		'@orkestrel/pool',

@@ -81,12 +81,12 @@ import {
 	createQwen35Format,
 	createSharedWeights,
 	createThreadExecutor,
-	decodeImage,
 	MemorySource,
 	prepareImage,
 	SchemaMask,
 	UTF8_ENCODER,
 } from '@src/core'
+import { createRasterDecoder } from '@orkestrel/image'
 import { createFileSource, createNodeThreadHost, createRangeHandler } from '@src/server'
 import { StudyGenerationDaemon } from '../studies/generation/daemons/StudyGenerationDaemon.js'
 import {
@@ -2076,7 +2076,9 @@ export async function readLoadedImageArm(
 		)
 		try {
 			const grid = prepareImage(
-				decodeImage(requireValue(decodeBase64(image), 'the image’s bytes')),
+				createRasterDecoder(requireValue(decodeBase64(image), 'the image’s bytes'), {
+					png: { checksum: false, strict: false },
+				}).decode(),
 				encoder.projector,
 			).grid
 			const rows: ImageRow[] = []
@@ -2090,7 +2092,10 @@ export async function readLoadedImageArm(
 					...HARNESS_IMAGE_ARMS.filter((arm) => arm !== 'ollama').map((arm) => async () => {
 						await emptyBackboneCache(backbone, backbone.tokenizer.encode(text))
 						const begun = performance.now()
-						const raster = decodeImage(requireValue(decodeBase64(image), 'the image’s bytes'))
+						const raster = createRasterDecoder(
+							requireValue(decodeBase64(image), 'the image’s bytes'),
+							{ png: { checksum: false, strict: false } },
+						).decode()
 						const embedding = await encoder.encode(prepareImage(raster, encoder.projector))
 						const sequence = buildImageSequence(backbone.tokenizer, text, [embedding])
 						const run = await timeGeneration(backbone.generate(sequence, { limit: 1 }))

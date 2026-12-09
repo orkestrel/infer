@@ -1,14 +1,13 @@
 import type { DiffuserOptions, DiffuserProgress, DiffuserSchedule } from '@src/core'
+import { createPNGDecoder, createPNGEncoder } from '@orkestrel/image'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	CLIPTokenizer,
 	compileKernel,
-	decodePNG,
 	DIFFUSER_BAND_ROWS,
 	DIFFUSER_NOISE_STREAM,
 	DIFFUSER_STEP_STREAM,
 	Diffuser,
-	encodePNG,
 	isDiffuser,
 	loadDiffuserSource,
 	MemorySource,
@@ -556,8 +555,8 @@ describe('Diffuser', () => {
 		})
 		expect(Array.from(lcmG8.raster.samples)).not.toStrictEqual(Array.from(lcmG1.raster.samples))
 
-		const png = encodePNG(first.raster)
-		const decoded = decodePNG(png)
+		const png = createPNGEncoder(first.raster).encode()
+		const decoded = createPNGDecoder(png).decode()
 		expect(decoded.width).toBe(first.raster.width)
 		expect(decoded.height).toBe(first.raster.height)
 		expect(Array.from(decoded.samples)).toStrictEqual(Array.from(first.raster.samples))

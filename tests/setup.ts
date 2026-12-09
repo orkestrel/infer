@@ -102,9 +102,6 @@ import type {
 	UNetStage,
 	VAEArchitecture,
 	WeightFormat,
-	JPEGBits,
-	JPEGFrame,
-	JPEGTables,
 } from '@src/core'
 import type {
 	JudgeAnswer,
@@ -346,82 +343,6 @@ export function readPNGFixture(url: string): Uint8Array {
 	if (bytes === undefined) throw new Error(`The PNG fixture URL ${url.slice(0, 40)} is not base64.`)
 	return bytes
 }
-
-/**
- * Holds a hand-written JPEG frame: 40 by 16 pixels at 4:2:0, so its luma takes 2 by 2 blocks of each
- * of its 3 by 1 interleaved units and each chroma component one.
- */
-export const JPEG_FRAME: JPEGFrame = Object.freeze({
-	width: 40,
-	height: 16,
-	progressive: false,
-	components: Object.freeze([
-		{
-			id: 1,
-			horizontal: 2,
-			vertical: 2,
-			quantizer: 0,
-			width: 40,
-			height: 16,
-			stride: 48,
-			rows: 16,
-		},
-		{ id: 2, horizontal: 1, vertical: 1, quantizer: 1, width: 20, height: 8, stride: 24, rows: 8 },
-		{ id: 3, horizontal: 1, vertical: 1, quantizer: 1, width: 20, height: 8, stride: 24, rows: 8 },
-	]),
-	horizontal: 2,
-	vertical: 2,
-	columns: 3,
-	rows: 1,
-})
-
-/** Holds the JPEG tables a file holds before any segment defines one. */
-export const JPEG_TABLES: JPEGTables = Object.freeze({
-	quantizers: Object.freeze([undefined, undefined, undefined, undefined]),
-	dc: Object.freeze([undefined, undefined, undefined, undefined]),
-	ac: Object.freeze([undefined, undefined, undefined, undefined]),
-	interval: 0,
-	jfif: false,
-	transform: undefined,
-})
-
-/** Holds a hand-written JPEG frame of 2 by 1 pixels and three components at 4:4:4. */
-export const JPEG_ROW_FRAME: JPEGFrame = Object.freeze({
-	width: 2,
-	height: 1,
-	progressive: false,
-	components: Object.freeze(
-		[1, 2, 3].map((id) => ({
-			id,
-			horizontal: 1,
-			vertical: 1,
-			quantizer: 0,
-			width: 2,
-			height: 1,
-			stride: 8,
-			rows: 8,
-		})),
-	),
-	horizontal: 1,
-	vertical: 1,
-	columns: 1,
-	rows: 1,
-})
-
-/** Holds each refused JPEG fixture with a phrase its refusal names. */
-export const JPEG_REFUSALS = Object.freeze([
-	['precision.jpg', '12-bit samples'],
-	['arithmetic.jpg', 'arithmetic-coded'],
-] as const)
-
-/** Holds an empty JPEG entropy buffer at a file's first byte. */
-export const JPEG_BITS: JPEGBits = Object.freeze({
-	offset: 0,
-	buffer: 0,
-	count: 0,
-	marker: undefined,
-	ended: false,
-})
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -12232,68 +12153,6 @@ export const RENDERS_SEGMENT_START = 650
 export function moveSegment(text: string, segment: string, start: number): string {
 	const end = start + segment.length
 	return `${text.slice(0, start)}${text.slice(end, end + 1)}${segment}${text.slice(end + 1)}`
-}
-
-/**
- * Builds a zlib stream of stored deflate blocks, whose checksum is left out.
- *
- * @param parts - Each block's bytes, at most 65,535 a block
- * @param trailing - Bytes appended after the blocks, in which case no block is marked final
- * @returns The stream
- * @example buildStoredZlib([Uint8Array.of(7, 9)]) // Uint8Array [0x78, 1, 1, 2, 0, 253, 255, 7, 9]
- */
-export function buildStoredZlib(
-	parts: readonly Uint8Array[],
-	trailing?: Uint8Array,
-): Uint8Array<ArrayBuffer> {
-	const blocks = parts.flatMap((part, index) => [
-		Uint8Array.of(
-			trailing === undefined && index === parts.length - 1 ? 1 : 0,
-			part.length & 255,
-			part.length >> 8,
-			~part.length & 255,
-			(~part.length >> 8) & 255,
-		),
-		part,
-	])
-	return joinBytes([Uint8Array.of(0x78, 0x01), ...blocks, trailing ?? new Uint8Array(0)])
-}
-
-/**
- * Builds a PNG file of 8 bits a sample, not interlaced, with one `IDAT` chunk and zero checksums.
- *
- * @param width - The width in pixels, under 2^32
- * @param height - The height in pixels, under 2^32
- * @param color - The colour type
- * @param data - The `IDAT` chunk's bytes
- * @returns The file
- * @example buildPNGFile(1, 1, 2, buildStoredZlib([Uint8Array.of(0, 1, 2, 3)]))
- */
-export function buildPNGFile(
-	width: number,
-	height: number,
-	color: number,
-	data: Uint8Array,
-): Uint8Array<ArrayBuffer> {
-	const header = new Uint8Array(13)
-	const view = new DataView(header.buffer)
-	view.setUint32(0, width)
-	view.setUint32(4, height)
-	header.set([8, color], 8)
-	const chunks: ReadonlyArray<readonly [type: string, data: Uint8Array]> = [
-		['IHDR', header],
-		['IDAT', data],
-		['IEND', new Uint8Array(0)],
-	]
-	return joinBytes([
-		Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10),
-		...chunks.flatMap(([type, content]) => {
-			const head = new Uint8Array(8)
-			new DataView(head.buffer).setUint32(0, content.length)
-			head.set(UTF8_ENCODER.encode(type), 4)
-			return [head, content, new Uint8Array(4)]
-		}),
-	])
 }
 
 /** Holds one device rounding's relative size: WGSL lets an inexact result take either neighbour. */

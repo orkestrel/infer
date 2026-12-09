@@ -271,8 +271,6 @@ import {
 	buildDecodeBlock,
 	buildDecodeFaults,
 	buildDecodeReference,
-	buildPNGFile,
-	buildStoredZlib,
 	createImageChat,
 	moveSegment,
 	buildDecodeTotal,
@@ -385,8 +383,6 @@ import {
 	readArchitecture,
 	readCheckpoint,
 	readGGUFHeader,
-	readPNGChunks,
-	readPNGHeader,
 	readSafetensors,
 	SerialExecutor,
 	THREAD_OPCODES,
@@ -2484,25 +2480,6 @@ describe('setup image fixture and segment builders', () => {
 		await backbone.predict([0])
 		expect(decoding.multiplies.count).toBeGreaterThan(0)
 		expect(encoding.multiplies.count).toBe(0)
-	})
-
-	it('marks the last stored block final, and none when trailing bytes follow', () => {
-		expect(Array.from(buildStoredZlib([Uint8Array.of(7, 9)]))).toStrictEqual([
-			0x78, 1, 1, 2, 0, 253, 255, 7, 9,
-		])
-		expect(Array.from(buildStoredZlib([Uint8Array.of(7)], Uint8Array.of(5)))).toStrictEqual([
-			0x78, 1, 0, 1, 0, 254, 255, 7, 5,
-		])
-	})
-
-	it('writes a PNG file the chunk reader reads back', () => {
-		const file = buildPNGFile(2, 1, 0, Uint8Array.of(1, 2, 3))
-		expect(readPNGChunks(file).map(([type, , length]) => [type, length])).toStrictEqual([
-			['IHDR', 13],
-			['IDAT', 3],
-			['IEND', 0],
-		])
-		expect(readPNGHeader(file, 16, 13)).toMatchObject({ width: 2, height: 1, depth: 8 })
 	})
 })
 

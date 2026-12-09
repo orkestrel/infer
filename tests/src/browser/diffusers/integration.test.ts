@@ -1,3 +1,4 @@
+import { createPNGEncoder } from '@orkestrel/image'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	computeWGSLErf,
@@ -27,7 +28,6 @@ import {
 	DIFFUSER_SHADERS,
 	DIFFUSER_STEP_STREAM,
 	digestBytes,
-	encodePNG,
 	GGUF_FORMATS,
 	GraphicsDiffuser,
 	isInferError,
@@ -1562,7 +1562,7 @@ describe('GraphicsDiffuser WebGPU', () => {
 			expect(maxAbsDiff).toBeLessThanOrEqual(1)
 
 			// Verify PNG encode + browser createImageBitmap decode round-trip.
-			const png = encodePNG(result.raster)
+			const png = createPNGEncoder(result.raster).encode()
 			const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }))
 			onTestFinished(() => bitmap.close())
 			expect(bitmap.width).toBe(width)

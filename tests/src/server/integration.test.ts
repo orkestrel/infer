@@ -1,5 +1,5 @@
 import type { BackboneInterface } from '@src/core'
-import { seededRandom } from '@orkestrel/contract'
+import { createPNGDecoder, createPNGEncoder, readPNGFile, unfilterPNG } from '@orkestrel/image'
 import {
 	buildHeadGGUF,
 	compileKernel,
@@ -10,19 +10,11 @@ import {
 	createInferJudge,
 	createSerialExecutor,
 	createThreadExecutor,
-	decodePNG,
-	DEFLATE_BLOCK,
-	deflate,
-	deflateRaw,
-	encodePNG,
-	joinBytes,
 	MemorySource,
-	readPNGFile,
-	unfilterPNG,
 } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import { createNodeThreadHost } from '@src/server'
-import { inflateRawSync, inflateSync } from 'node:zlib'
+import { inflateSync } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildDiffuserFixture,
@@ -300,69 +292,8 @@ describe('granitemoe MoE over Node worker threads', () => {
 	})
 })
 
-describe('pure-TypeScript deflate and PNG encoding against node:zlib', () => {
-	it('interoperates with node:zlib inflateRawSync across empty, repetitive, multi-chunk, mixed, and high-entropy inputs', () => {
-		const random = seededRandom(0x9e3779b9)
-		const noise = Uint8Array.from({ length: DEFLATE_BLOCK + 2048 }, () =>
-			Math.floor(random() * 256),
-		)
-		const randomTail = seededRandom(0x13579bdf)
-		const mixed = joinBytes([
-			Uint8Array.from({ length: DEFLATE_BLOCK }, (_, index) => (index % 23) & 0xff),
-			Uint8Array.from({ length: 4096 }, () => Math.floor(randomTail() * 256)),
-		])
-		const samples: readonly Uint8Array[] = [
-			new Uint8Array(0),
-			Uint8Array.of(42),
-			new Uint8Array(8192).fill(0x5a),
-			Uint8Array.from(
-				{ length: DEFLATE_BLOCK * 2 + 1500 },
-				(_, index) => ((index % 113) + Math.floor(index / 512)) & 0xff,
-			),
-			noise,
-			mixed,
-		]
-		for (const plain of samples) {
-			const inflated = inflateRawSync(deflateRaw(plain))
-			expect(
-				new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength),
-			).toStrictEqual(plain)
-		}
-	})
-
-	it('interoperates with node:zlib inflateSync including RFC 1950 header, Adler-32 trailer, and PNG IDAT scanlines', () => {
-		const plain = Uint8Array.from(
-			{ length: DEFLATE_BLOCK + 4096 },
-			(_, index) => ((index * 7) ^ (index >>> 5)) & 0xff,
-		)
-		const inflated = inflateSync(deflate(plain))
-		expect(new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength)).toStrictEqual(
-			plain,
-		)
-		expect(inflateSync(deflate(new Uint8Array(0)))).toHaveLength(0)
-
-		const width = 128
-		const height = 96
-		const random = seededRandom(0x2468ace1)
-		const samples = Uint8Array.from({ length: width * height * 3 }, (_, index) => {
-			const pixel = Math.floor(index / 3)
-			const channel = index % 3
-			const x = pixel % width
-			const y = Math.floor(pixel / width)
-			const jitter = Math.floor(random() * 16)
-			return (
-				(channel === 0 ? x * 2 + jitter : channel === 1 ? y * 2 + jitter : (x + y) ^ jitter) & 0xff
-			)
-		})
-		const parsed = readPNGFile(encodePNG({ width, height, samples }))
-		const idat = inflateSync(parsed.data)
-		const filtered = new Uint8Array(idat.buffer, idat.byteOffset, idat.byteLength)
-		expect(unfilterPNG(filtered, 0, height, width * 3, 3)).toStrictEqual(samples)
-	})
-})
-
 describe('end-to-end diffusion image generation and PNG verification in Node', () => {
-	it('generates matching 8-bit RGB rasters from HF DiffuserSource and GGUF and round-trips through encodePNG, decodePNG, and node:zlib', async () => {
+	it('generates matching 8-bit RGB rasters from HF DiffuserSource and GGUF and round-trips through @orkestrel/image PNG codec and node:zlib', async () => {
 		const sd1 = buildDiffuserFixture('sd1', 'F16', 17)
 		const sdxs = buildDiffuserFixture('sdxs', 'F16', 23)
 		const [sd1HF, sd1GGUF, sdxsHF, sdxsGGUF] = await Promise.all([
@@ -385,13 +316,13 @@ describe('end-to-end diffusion image generation and PNG verification in Node', (
 				Array.from(sdxsHFRes.raster.samples),
 			)
 			for (const result of [sd1HFRes, sdxsGGUFRes]) {
-				const png = encodePNG(result.raster)
-				const decoded = decodePNG(png)
+				const png = createPNGEncoder(result.raster).encode()
+				const decoded = createPNGDecoder(png).decode()
 				expect(decoded.width).toBe(32)
 				expect(decoded.height).toBe(32)
 				expect(Array.from(decoded.samples)).toStrictEqual(Array.from(result.raster.samples))
 				const parsed = readPNGFile(png)
-				const inflated = inflateSync(parsed.data)
+				const inflated = inflateSync(parsed.stream)
 				const filtered = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength)
 				expect(unfilterPNG(filtered, 0, 32, 32 * 3, 3)).toStrictEqual(result.raster.samples)
 			}

@@ -34,6 +34,7 @@ import {
 	THINK_CLOSE,
 } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
+import { createRasterDecoder, isImageError } from '@orkestrel/image'
 import {
 	attempt,
 	canonicalStringify,
@@ -65,7 +66,6 @@ import {
 	computeCompletionUsage,
 	computeImageGrid,
 	countSequenceRows,
-	decodeImage,
 	encodeImages,
 	resolveProviderSampler,
 	truncateSequence,
@@ -442,8 +442,21 @@ export class InferProvider implements ProviderInterface {
 		})
 		if (images.length === 0 || files.length < images.length) return
 		const grids = files.map((file) => {
-			const { width, height } = decodeImage(file)
-			return computeImageGrid(width, height, encoder.projector)
+			try {
+				const { width, height } = createRasterDecoder(file, {
+					png: { checksum: false, strict: false },
+				}).decode()
+				return computeImageGrid(width, height, encoder.projector)
+			} catch (error) {
+				if (isImageError(error)) {
+					throw new InferError(error.message, {
+						code: error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
+						...(error.context === undefined ? {} : { context: error.context }),
+						cause: error,
+					})
+				}
+				throw error
+			}
 		})
 		if (grids.some(({ columns, rows }) => columns * rows > encoder.limit)) return
 		const { architecture, digest, limit, tokenizer } = this.#backbone

@@ -88,6 +88,7 @@ await new GuideCommand({
 	const { isRecord, parseJSON } = await import('@orkestrel/contract')
 	const { computeSymbolKey, findMissingSymbols } = await import('@orkestrel/guide')
 	const { createAgent, isJudgeAbortError, isJudgeError } = await import('@orkestrel/agent')
+	const { createPNGDecoder, createPNGEncoder } = await import('@orkestrel/image')
 	const { captureError, requireValue, waitForDelay } = await import('@orkestrel/test')
 	const { createScratch } = await import('@orkestrel/test/server')
 	const { MAX_TIMEOUT_MS } = await import('@orkestrel/timeout')
@@ -96,7 +97,6 @@ await new GuideCommand({
 		backwardDeltaLogDecay,
 		backwardDeltaWY,
 		buildCompletion,
-		buildDeflateIndex,
 		buildGGUF,
 		buildHeadGGUF,
 		computeActivationOffset,
@@ -106,7 +106,6 @@ await new GuideCommand({
 		computeSectionOrdinal,
 		computeSignature,
 		CONTROL_SLOTS,
-		countDeflateSymbols,
 		createBackbone,
 		createChatTemplate,
 		createDeltaWYScratch,
@@ -122,15 +121,11 @@ await new GuideCommand({
 		createThreadDeadline,
 		createThreadExecutor,
 		decodeCompactTensor,
-		decodePNG,
 		DELTA_WY_CHUNK,
 		digestBytes,
 		encodeCompactTensor,
 		encodePDFPages,
-		encodePNG,
 		encodeProviderPrompt,
-		expandDeflateLevel,
-		findDeflateMatch,
 		forwardDeltaWY,
 		GGUF_ALIGNMENT,
 		GGUF_MAGIC,
@@ -140,8 +135,6 @@ await new GuideCommand({
 		joinBytes,
 		KERNEL_PROGRAM,
 		MemorySource,
-		mergeDeflateLevel,
-		packDeflateBits,
 		readArchitecture,
 		readGGUFHeader,
 		renderPDFImages,
@@ -928,26 +921,7 @@ await new GuideCommand({
 			)
 		})
 
-		it('executes the deflate helper calls shown in the API example fence without error', () => {
-			const rawData = Uint8Array.of(1, 2, 3, 4)
-			const [packed, carryBits, carryCount] = packDeflateBits([
-				(0b101 << 5) | 3,
-				(0b11011 << 5) | 5,
-			])
-			expect(Array.from(packed)).toStrictEqual([0xdd])
-			expect([carryBits, carryCount]).toStrictEqual([0, 0])
-			expect(countDeflateSymbols(rawData, rawData.length, 256)[1]).toBe(1)
-			const leaves = [
-				[1, 0, -1, -1],
-				[2, 1, -1, -1],
-			] as const
-			const levels = mergeDeflateLevel(leaves, [leaves], 1)
-			expect(expandDeflateLevel(levels, 0, [0, 1])).toStrictEqual([0, 1])
-			const [byHash, byPos] = buildDeflateIndex(rawData)
-			expect(findDeflateMatch(rawData, 0, byHash, byPos)).toStrictEqual([0, 0])
-		})
-
-		it('generates a seeded raster through createDiffuser and round-trips it through encodePNG and decodePNG', async () => {
+		it('generates a seeded raster through createDiffuser and round-trips it through @orkestrel/image PNG codec', async () => {
 			const bundle = buildDiffuserFixture('sdxs', 'F16', 11)
 			const diffuser = await createDiffuser(bundle.source, { limit: 64, strict: true })
 			try {
@@ -958,8 +932,8 @@ await new GuideCommand({
 					steps: 1,
 					seed: 42,
 				})
-				const png = encodePNG(result.raster)
-				const decoded = decodePNG(png)
+				const png = createPNGEncoder(result.raster).encode()
+				const decoded = createPNGDecoder(png).decode()
 				expect(decoded.width === 32 && decoded.height === 32).toBe(true)
 				expect(decoded.samples.length === 32 * 32 * 3).toBe(true)
 				expect(decoded.samples).toStrictEqual(result.raster.samples)
