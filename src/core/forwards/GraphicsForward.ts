@@ -146,6 +146,7 @@ import {
 	resolvePassProgram,
 	wrapWGSLError,
 	writeCacheRow,
+	writeSharedEmbedding,
 	yieldFrame,
 	yieldTurn,
 } from '../helpers.js'
@@ -557,6 +558,23 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#patch = patch
 			this.#sectionBuffer = sectionBuffer
 			this.#sectionLayout = sectionLayout
+		}
+		if (weights.embedding.rows > 0) {
+			const [embOffset, embBufferIndex] = resolvePassBank(this.#banks, weights.embedding.offset)
+			const embBuffer = this.#weightBuffers[embBufferIndex - 1]
+			if (embBuffer !== undefined) {
+				writeSharedEmbedding(this, {
+					embedding: weights.embedding,
+					graphics: {
+						device,
+						buffer: embBuffer,
+						offset: embOffset,
+						ready: this.#upload,
+						check: () => checkDestroyed(this.#destroyed, 'The forward'),
+					},
+					check: () => checkDestroyed(this.#destroyed, 'The forward'),
+				})
+			}
 		}
 	}
 

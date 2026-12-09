@@ -91,6 +91,7 @@ import type {
 	DeltaState,
 	Digest,
 	DrafterLayout,
+	DrafterLayoutOptions,
 	DrafterResult,
 	ExecutorContext,
 	ExecutorInterface,
@@ -112,6 +113,7 @@ import type {
 	RotateCommand,
 	RoundLayout,
 	SequenceEntry,
+	SharedEmbedding,
 	SharedPoolLayout,
 	EncoderInterface,
 	EncoderOptions,
@@ -3389,6 +3391,7 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		...shape,
 		delta: readDeltaBlock(metadata, width),
 		...(sections === undefined ? {} : { sections }),
+		...(predictors === 0 ? {} : { predictors }),
 	}
 	const key = renderArchitectureKey(family, 'recurrent')
 	const flags = readMetadataBooleans(metadata, key)
@@ -20426,6 +20429,7 @@ export function computeWeightLayout(
 	architecture: Architecture,
 	limit: number,
 	tensors: readonly GGUFTensor[],
+	options?: Pick<DrafterLayoutOptions, 'shared'>,
 ): WeightLayout {
 	const sharedTensor = tensors.find((tensor) =>
 		/^blk\.\d+\.ffn_(?:gate|up|down)_shexp\.weight$/.test(tensor.name),
@@ -20440,7 +20444,9 @@ export function computeWeightLayout(
 	const mixers = computeMixers(architecture)
 	const untied = named.has('output.weight')
 	const placements: ReadonlyArray<readonly [name: string, suffix: string, fused: string]> = [
-		['token_embd.weight', 'token_embd.weight', 'embedding'],
+		...(options?.shared === true
+			? []
+			: ([['token_embd.weight', 'token_embd.weight', 'embedding']] as const)),
 		...mixers.flatMap((mixer, layer) =>
 			Object.entries(BLOCK_TENSORS[architecture.family][mixer]).map(
 				([suffix, member]): readonly [string, string, string] => [
@@ -20749,9 +20755,12 @@ export function writeWeights(
 	const target = new Uint8Array(memory.buffer)
 	const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
 	const tables = BLOCK_TENSORS[readFamily(header.metadata)]
+	const embeddingGroup: ReadonlyArray<
+		readonly [names: readonly string[], runs: readonly MatrixLayout[]]
+	> = weights.embedding.rows === 0 ? [] : [[['token_embd.weight'], [weights.embedding]]]
 	const groups: ReadonlyArray<readonly [names: readonly string[], runs: readonly MatrixLayout[]]> =
 		[
-			[['token_embd.weight'], [weights.embedding]],
+			...embeddingGroup,
 			...weights.blocks.flatMap((block, layer) => {
 				const entries = Object.entries(tables[block.mixer])
 				return Array.from(
@@ -21768,7 +21777,7 @@ export function checkGeneration(
  * ```
  */
 export function readDrafterArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Architecture {
-	const { delta: _delta, ...shape } = readArchitecture(metadata)
+	const { delta: _delta, predictors: _predictors, ...shape } = readArchitecture(metadata)
 	const key = renderArchitectureKey(shape.family, 'predictors')
 	const predictors = readMetadataInteger(metadata, key)
 	if (shape.family !== 'qwen35' || predictors !== 1) {
@@ -21827,21 +21836,78 @@ export function mapDrafterTensors(tensors: readonly GGUFTensor[]): readonly GGUF
 }
 
 /**
+ * Extracts the inline multi-token prediction block's tensors from a combined GGUF tensor list,
+ * renaming them under block 0 and mapping its shared head normalization to `output_norm.weight`.
+ *
+ * @remarks
+ * Searches for `blk.<layers>.nextn.eh_proj.weight` first, and falls back to `mtp.nextn.eh_proj.weight`
+ * when absent. Backbone tensors (`blk.0` through `blk.<layers - 1>`, `output_norm.weight`,
+ * `output.weight`, and `token_embd.weight`) are omitted so callers can slice-read only the
+ * prediction block's tensors at their original file offsets. Thrown with the `ARGUMENT` code when
+ * `layers` is not a positive integer, and with the `FORMAT` code when no inline prediction block is
+ * present or when any `blk.*` tensor sits past `layers`.
+ *
+ * @param tensors - The combined GGUF header's tensor records
+ * @param layers - The backbone decoder block count (`blocks - predictors`)
+ * @returns The extracted and renamed prediction tensors, in file order
+ *
+ * @example
+ * ```ts
+ * extractDrafterTensors(header.tensors, 32).length // 15
+ * ```
+ */
+export function extractDrafterTensors(
+	tensors: readonly GGUFTensor[],
+	layers: number,
+): readonly GGUFTensor[] {
+	checkCount(layers, 'Inline drafter extraction', 'layers')
+	const blockPrefix = `blk.${layers}.`
+	const mtpPrefix = 'mtp.'
+	const prefix = tensors.some((tensor) => tensor.name === `${blockPrefix}${DRAFTER_TENSORS.block}`)
+		? blockPrefix
+		: tensors.some((tensor) => tensor.name === `${mtpPrefix}${DRAFTER_TENSORS.block}`)
+			? mtpPrefix
+			: undefined
+	const stray = tensors.find((tensor) => {
+		if (!tensor.name.startsWith('blk.')) return false
+		const match = /^blk\.(\d+)\./u.exec(tensor.name)
+		if (match === null) return true
+		return Number(match[1]) > layers
+	})
+	if (prefix === undefined || stray !== undefined) {
+		throw new InferError(
+			`Inline drafter extraction requires ${quoteFaultText(`${blockPrefix}${DRAFTER_TENSORS.block}`)} or ${quoteFaultText(`${mtpPrefix}${DRAFTER_TENSORS.block}`)} with no block past ${layers}; ${prefix === undefined ? 'no prediction block names it' : `${quoteFaultText(stray?.name ?? '')} sits past block ${layers}`}.`,
+			{ code: 'FORMAT', context: { layers, prefix: prefix ?? '', name: stray?.name ?? '' } },
+		)
+	}
+	return tensors.flatMap((tensor): GGUFTensor[] => {
+		if (!tensor.name.startsWith(prefix)) return []
+		if (tensor.name === `${prefix}${DRAFTER_TENSORS.norm}`) {
+			return [{ ...tensor, name: 'output_norm.weight' }]
+		}
+		return [{ ...tensor, name: `blk.0.${tensor.name.slice(prefix.length)}` }]
+	})
+}
+
+/**
  * Computes where every weight of a draft file sits in a drafter's memory: a decoder of one attention
  * block's weights, then the joining stage's gains and matrix.
  *
  * @remarks
  * The decoder's weights take the places `computeWeightLayout` gives the tensors `mapDrafterTensors`
- * names, after the regions `computeMemoryLayout` places. The token embedding normalization's gain,
+ * (or `extractDrafterTensors` when `options.layers` is provided) names, after the regions
+ * `computeMemoryLayout` places. When `options.shared` is `true`, `token_embd.weight` is omitted so
+ * the drafter shares its backbone's resident embedding. The token embedding normalization's gain,
  * the target state normalization's gain, and the `[dimension, 2 * dimension]` joining matrix follow,
  * each on a 64-byte boundary, the matrix in its file's format, `F16` widened to `F32`.
  * Thrown with the `FORMAT` code as `computeWeightLayout` throws, when a joining tensor is missing or
- * holds other extents, and when the feed-forward width is below the dimension, since the joining
+ * holds other extents, and when the feed-forward width is below the dimension, because the joining
  * stage's input rows of `2 * dimension` values sit in the gate and up rows.
  *
  * @param architecture - The drafter's shape, as `readDrafterArchitecture` reads it
  * @param limit - The most cache rows the drafter's block holds
- * @param tensors - The draft file's tensor records
+ * @param tensors - The GGUF header's unmapped tensor records
+ * @param options - Optional inline `layers` count and `shared` embedding flag
  * @returns The layout; its `length` is the memory's bytes
  *
  * @example
@@ -21853,6 +21919,7 @@ export function computeDrafterLayout(
 	architecture: Architecture,
 	limit: number,
 	tensors: readonly GGUFTensor[],
+	options?: DrafterLayoutOptions,
 ): DrafterLayout {
 	const { dimension, width } = architecture
 	if (width < dimension) {
@@ -21861,8 +21928,20 @@ export function computeDrafterLayout(
 			{ code: 'FORMAT', context: { width, dimension } },
 		)
 	}
-	const mapped = mapDrafterTensors(tensors)
-	const layout = computeWeightLayout(architecture, limit, mapped)
+	const shared = options?.shared === true
+	const mapped =
+		options?.layers === undefined
+			? mapDrafterTensors(tensors)
+			: [
+					...extractDrafterTensors(tensors, options.layers),
+					...(shared ? [] : tensors.filter((tensor) => tensor.name === 'token_embd.weight')),
+				]
+	const layout = computeWeightLayout(
+		architecture,
+		limit,
+		mapped,
+		shared ? { shared: true } : undefined,
+	)
 	const named = new Map(mapped.map((tensor) => [tensor.name, tensor]))
 	const joined: ReadonlyArray<readonly [name: string, dimensions: readonly number[]]> = [
 		[DRAFTER_TENSORS.token, [dimension]],
@@ -21959,6 +22038,190 @@ export function writeDrafterWeights(
 		),
 		weights.state,
 	)
+}
+
+/**
+ * Reads only the selected draft tensors from a byte source at their file offsets, writes them into
+ * a drafter's memory according to `weights`, and returns a streaming SHA-256 digest of the slices.
+ *
+ * @remarks
+ * Takes pre-mapped tensor records directly (such as the 15 tensors from `extractDrafterTensors`, or
+ * 16 when `token_embd.weight` is included for an unshared layout) without calling
+ * `mapDrafterTensors` again or reading the full GGUF file. Validates quantized block scales through
+ * `readBlockScale` and widens `F16` and one-dimensional tensors through `widenTensor`, matching
+ * `writeWeights` and `writeDrafterWeights`. Rejects with the `FORMAT` code when a required tensor
+ * is absent or carries a non-finite scale, and with `ABORT` when `signal` aborts.
+ *
+ * @param memory - The drafter's memory, at least `weights.length` bytes long
+ * @param source - The GGUF byte source supporting positioned reads
+ * @param header - The file's GGUF header (supplying `offset` and family metadata)
+ * @param weights - Where the draft weights sit in `memory`
+ * @param tensors - The pre-mapped tensor records carrying their original file offsets
+ * @param signal - Cancels the positioned reads; rejects with the `ABORT` code
+ * @returns The 64-character lowercase hexadecimal SHA-256 digest over the extracted slices
+ *
+ * @example
+ * ```ts
+ * const digest = await writeDrafterSlices(memory, source, header, weights, extracted)
+ * digest.length // 64
+ * ```
+ */
+export async function writeDrafterSlices(
+	memory: WebAssembly.Memory,
+	source: ByteSourceInterface,
+	header: GGUFHeader,
+	weights: DrafterLayout,
+	tensors: readonly GGUFTensor[],
+	signal?: AbortSignal,
+): Promise<Digest> {
+	const target = new Uint8Array(memory.buffer)
+	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
+	const tables = BLOCK_TENSORS[readFamily(header.metadata)]
+	const embeddingGroup: ReadonlyArray<
+		readonly [names: readonly string[], runs: readonly MatrixLayout[]]
+	> = weights.embedding.rows === 0 ? [] : [[['token_embd.weight'], [weights.embedding]]]
+	const groups: ReadonlyArray<readonly [names: readonly string[], runs: readonly MatrixLayout[]]> =
+		[
+			...embeddingGroup,
+			...weights.blocks.flatMap((block, layer) => {
+				const entries = Object.entries(tables[block.mixer])
+				return Array.from(
+					collectBlockRuns(block),
+					([member, runs]): readonly [readonly string[], readonly MatrixLayout[]] => [
+						entries
+							.filter(([, holder]) => holder === member)
+							.map(([suffix]) => `blk.${layer}.${suffix}`),
+						runs,
+					],
+				)
+			}),
+			[['output_norm.weight'], [{ offset: weights.norm, format: 'F32', rows: 1 }]],
+			[[DRAFTER_TENSORS.projection], [weights.projection]],
+			[[DRAFTER_TENSORS.token], [{ offset: weights.token, format: 'F32', rows: 1 }]],
+			[[DRAFTER_TENSORS.state], [{ offset: weights.state, format: 'F32', rows: 1 }]],
+		]
+	const items = groups.flatMap(([names, runs]) => {
+		const members = names.map((name) => {
+			const tensor = named.get(name)
+			if (tensor === undefined) {
+				throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			return tensor
+		})
+		const columns = members[0]?.dimensions[0] ?? 1
+		return members.map((tensor, index) => {
+			const row = members
+				.slice(0, index)
+				.reduce((sum, member) => sum + (member.dimensions[1] ?? 1), 0)
+			const first = runs
+				.map((_, position) => runs.slice(0, position).reduce((sum, prior) => sum + prior.rows, 0))
+				.findLastIndex((start) => start <= row)
+			const run = runs[first] ?? weights.projection
+			const start = runs.slice(0, first).reduce((sum, prior) => sum + prior.rows, 0)
+			const { elements, bytes: size } = GGUF_BLOCKS[run.format]
+			const offset = run.offset + ((row - start) * columns * size) / elements
+			return { tensor, run, offset, size }
+		})
+	})
+	const hashState = await items.reduce<Promise<SHA256State>>(
+		async (pending, { tensor, run, offset, size }) => {
+			const previous = await pending
+			checkSignal(signal, 'The drafter load')
+			const slice = await source.read(
+				header.offset + tensor.offset,
+				computeTensorBytes(tensor),
+				signal,
+			)
+			checkSignal(signal, 'The drafter load')
+			const scales =
+				run.format !== tensor.format
+					? []
+					: tensor.format === 'Q4_K'
+						? [0, 2]
+						: tensor.format === 'Q6_K'
+							? [208]
+							: tensor.format === 'Q8_0' || tensor.format === 'Q5_0'
+								? [0]
+								: []
+			const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength)
+			for (let block = 0; scales.length > 0 && block < slice.length / size; block += 1) {
+				for (const at of scales) readBlockScale(view, block * size + at, tensor.format)
+			}
+			target.set(
+				run.format === tensor.format
+					? slice
+					: new Uint8Array(widenTensor(slice, tensor.format).buffer),
+				offset,
+			)
+			const label = UTF8_ENCODER.encode(
+				`${tensor.name}:${tensor.format}:${tensor.dimensions.join(',')}\0`,
+			)
+			return updateSHA256(updateSHA256(previous, label), slice)
+		},
+		Promise.resolve(SHA256_START),
+	)
+	return finishSHA256(hashState)
+}
+
+/**
+ * Reads the registered `SharedEmbedding` handle associated with a live backbone or forward
+ * instance, or `undefined` when none is bound.
+ *
+ * @remarks
+ * Stores the underlying `WeakMap` lazily under `Symbol.for('@orkestrel/infer:sharedEmbedding')` on
+ * this helper so bindings collect automatically with their owning object without exposing mutable
+ * module state.
+ *
+ * @param owner - The backbone or forward object to look up
+ * @returns The bound shared embedding handle, or undefined when absent
+ *
+ * @example
+ * ```ts
+ * readSharedEmbedding({}) // undefined
+ * ```
+ */
+export function readSharedEmbedding(owner: object): SharedEmbedding | undefined {
+	const slot = Symbol.for('@orkestrel/infer:sharedEmbedding')
+	const candidate: unknown = Reflect.get(readSharedEmbedding, slot)
+	if (!(candidate instanceof WeakMap)) return undefined
+	const entry: SharedEmbedding | undefined = candidate.get(owner)
+	return entry
+}
+
+/**
+ * Associates a `SharedEmbedding` handle with a live backbone or forward instance, refusing a
+ * duplicate registration on the same owner with the `ARGUMENT` code.
+ *
+ * @remarks
+ * Each owner accepts at most one registration for its lifetime, keeping the bound handle immutable
+ * across concurrent drafters.
+ *
+ * @param owner - The backbone or forward object that owns the resident embedding
+ * @param entry - The readonly shared embedding handle to bind
+ *
+ * @example
+ * ```ts
+ * const owner = {}
+ * writeSharedEmbedding(owner, entry)
+ * readSharedEmbedding(owner) === entry // true
+ * ```
+ */
+export function writeSharedEmbedding(owner: object, entry: SharedEmbedding): void {
+	const slot = Symbol.for('@orkestrel/infer:sharedEmbedding')
+	const existing: unknown = Reflect.get(readSharedEmbedding, slot)
+	const store = existing instanceof WeakMap ? existing : new WeakMap<object, SharedEmbedding>()
+	if (!(existing instanceof WeakMap)) {
+		Reflect.set(readSharedEmbedding, slot, store)
+	}
+	if (store.has(owner)) {
+		throw new InferError('A shared embedding handle is already bound to this owner.', {
+			code: 'ARGUMENT',
+		})
+	}
+	store.set(owner, entry)
 }
 
 /**
@@ -29087,39 +29350,43 @@ export function planPasses(input: PassPlanInput): PassPlan {
 	const headPlan: PassPlan = { buffers, banks, passes: [], spans: [] }
 	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
 	const embPatch = sectionLayout?.entries.get('top:token_embd')
-	const [embOff, embBuf] =
-		embPatch === undefined
+	const hasEmbedding = embPatch !== undefined || weights.embedding.rows > 0
+	const [embOff, embBuf] = !hasEmbedding
+		? [0, 1]
+		: embPatch === undefined
 			? resolvePassBank(banks, weights.embedding.offset)
 			: [embPatch.offset, sectionBuffer]
 	const scale = resolveArchitectureScales(architecture).embedding
 	const rows = { offset: layout.activations + layout.residual, stride: architecture.dimension }
-	const embedding = [
-		...buildEmbedPasses(
-			limits,
-			state,
-			embPatch === undefined
-				? { ...weights.embedding, offset: embOff }
-				: { offset: embOff, format: 'F32', rows: embPatch.rows },
-			{
-				columns: architecture.dimension,
-				ids: layout.activations + layout.normed,
-				destination: layout.activations + layout.residual,
-				count,
-				buffer: embBuf,
-			},
-		),
-		...(scale === 1
-			? []
-			: [
-					buildFactorPass(limits, state, {
-						source: rows,
-						destination: rows,
+	const embedding: readonly PassDispatch[] = !hasEmbedding
+		? []
+		: [
+				...buildEmbedPasses(
+					limits,
+					state,
+					embPatch === undefined
+						? { ...weights.embedding, offset: embOff }
+						: { offset: embOff, format: 'F32', rows: embPatch.rows },
+					{
+						columns: architecture.dimension,
+						ids: layout.activations + layout.normed,
+						destination: layout.activations + layout.residual,
 						count,
-						width: architecture.dimension,
-						scale,
-					}),
-				]),
-	]
+						buffer: embBuf,
+					},
+				),
+				...(scale === 1
+					? []
+					: [
+							buildFactorPass(limits, state, {
+								source: rows,
+								destination: rows,
+								count,
+								width: architecture.dimension,
+								scale,
+							}),
+						]),
+			]
 	const blocks = weights.blocks
 		.slice(0, depth)
 		.map((block, layer) => [

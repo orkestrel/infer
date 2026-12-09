@@ -163,10 +163,14 @@ import {
 	checkDrafterBinding,
 	computeDrafterLayout,
 	computeDrafterPrefix,
+	extractDrafterTensors,
 	mapDrafterTensors,
 	readDrafterArchitecture,
+	readSharedEmbedding,
 	sumDrafterResults,
+	writeDrafterSlices,
 	writeDrafterWeights,
+	writeSharedEmbedding,
 	DRAFTER_TENSORS,
 	readGGUF,
 	readGGUFHeader,
@@ -774,6 +778,8 @@ import {
 	wrapByteSource,
 	TINY_HYBRID_LIMIT,
 	buildTinyDrafterFile,
+	buildTinyInlineDrafterBundle,
+	createTrackingSource,
 	buildDrafterStates,
 	buildRotaryHybridBase,
 	buildSequenceImage,
@@ -2017,7 +2023,7 @@ describe('readArchitecture', () => {
 				...counted,
 				['qwen35.attention.recurrent_layers', flags],
 			])
-			expect(readArchitecture(metadata)).toStrictEqual(HYBRID_ARCHITECTURE)
+			expect(readArchitecture(metadata)).toStrictEqual({ ...HYBRID_ARCHITECTURE, predictors: 1 })
 		}
 		const defaulted = buildHybridMetadata([
 			['qwen35.attention.head_count_kv', undefined],
@@ -7214,6 +7220,126 @@ describe('mapDrafterTensors', () => {
 		for (const records of [lacking, stray, readGGUFHeader(buildTinyHybridBase()).tensors]) {
 			expect(captureError(() => mapDrafterTensors(records))).toMatchObject({ code: 'FORMAT' })
 		}
+	})
+})
+
+describe('extractDrafterTensors', () => {
+	it('extracts inline blk.<layers> tensors, renames shared_head_norm to output_norm, and drops backbone tensors', () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const header = readGGUFHeader(bundle.combined)
+		const fullArchitecture = readArchitecture(header.metadata)
+		expect(fullArchitecture.layers).toBe(4)
+		expect(fullArchitecture.predictors).toBe(1)
+		expect(readDrafterArchitecture(header.metadata).predictors).toBeUndefined()
+		expect(readArchitecture(readGGUFHeader(bundle.base).metadata).predictors).toBeUndefined()
+
+		const extracted = extractDrafterTensors(header.tensors, fullArchitecture.layers)
+		expect(extracted).toHaveLength(15)
+		expect(extracted.some((tensor) => tensor.name === 'token_embd.weight')).toBe(false)
+		expect(extracted.some((tensor) => tensor.name.startsWith('blk.4.'))).toBe(false)
+		expect(extracted.some((tensor) => tensor.name === DRAFTER_TENSORS.projection)).toBe(true)
+		const sharedNorm = header.tensors.find(
+			(tensor) => tensor.name === 'blk.4.nextn.shared_head_norm.weight',
+		)
+		const backboneNorm = header.tensors.find((tensor) => tensor.name === 'output_norm.weight')
+		const mappedNorm = extracted.find((tensor) => tensor.name === 'output_norm.weight')
+		expect(mappedNorm?.offset).toBe(sharedNorm?.offset)
+		expect(mappedNorm?.offset).not.toBe(backboneNorm?.offset)
+	})
+
+	it('extracts GGUF-suffixed mtp.* tensors and refuses invalid layers or blocks past layers', () => {
+		const header = readGGUFHeader(buildTinyInlineDrafterBundle().combined)
+		const mtpTensors = header.tensors.map((tensor) =>
+			tensor.name.startsWith('blk.4.')
+				? { ...tensor, name: `mtp.${tensor.name.slice('blk.4.'.length)}` }
+				: tensor,
+		)
+		const extracted = extractDrafterTensors(mtpTensors, 4)
+		expect(extracted).toHaveLength(15)
+		expect(extracted.some((tensor) => tensor.name === 'output_norm.weight')).toBe(true)
+		expect(extracted.some((tensor) => tensor.name === DRAFTER_TENSORS.projection)).toBe(true)
+
+		expect(captureError(() => extractDrafterTensors(header.tensors, 0))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => extractDrafterTensors(header.tensors, 3))).toMatchObject({
+			code: 'FORMAT',
+		})
+		const pastLayer: readonly GGUFTensor[] = [
+			...header.tensors,
+			{ name: 'blk.5.attn_norm.weight', dimensions: [32], format: 'F32', offset: 0 },
+		]
+		expect(captureError(() => extractDrafterTensors(pastLayer, 4))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('writeDrafterSlices', () => {
+	it('reads only the 15 inline predictor slices and omits token_embd.weight from the shared layout', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const header = readGGUFHeader(bundle.combined)
+		const architecture = readDrafterArchitecture(header.metadata)
+		const sharedLayout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors, {
+			layers: 4,
+			shared: true,
+		})
+		const fullLayout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors, {
+			layers: 4,
+			shared: false,
+		})
+		expect(sharedLayout.embedding.rows).toBe(0)
+		expect(fullLayout.length - sharedLayout.length).toBe(
+			alignOffset(bundle.tokenEmbeddingBytes, 64),
+		)
+
+		const extracted = extractDrafterTensors(header.tensors, 4)
+		const tracked = createTrackingSource(bundle.combined)
+		const pages = Math.ceil(sharedLayout.length / 65_536)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const digest = await writeDrafterSlices(memory, tracked.source, header, sharedLayout, extracted)
+		expect(digest).toMatch(/^[0-9a-f]{64}$/u)
+		expect(tracked.reads).toHaveLength(15)
+		const embd = header.tensors.find((tensor) => tensor.name === 'token_embd.weight')
+		const embdStart = header.offset + (embd?.offset ?? 0)
+		const embdEnd = embdStart + bundle.tokenEmbeddingBytes
+		expect(
+			tracked.reads.every(([start, length]) => start + length <= embdStart || start >= embdEnd),
+		).toBe(true)
+
+		await expect(
+			writeDrafterSlices(
+				memory,
+				tracked.source,
+				header,
+				sharedLayout,
+				extracted,
+				AbortSignal.abort(new Error('stop')),
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('readSharedEmbedding and writeSharedEmbedding', () => {
+	it('binds one SharedEmbedding per owner and refuses duplicate registration with ARGUMENT', () => {
+		const owner = {}
+		expect(readSharedEmbedding(owner)).toBeUndefined()
+		writeSharedEmbedding(owner, {
+			embedding: { offset: 256, format: 'Q8_0', rows: 16 },
+			check: () => undefined,
+		})
+		const stored = readSharedEmbedding(owner)
+		expect(stored?.embedding).toStrictEqual({ offset: 256, format: 'Q8_0', rows: 16 })
+		expect(
+			captureError(() =>
+				writeSharedEmbedding(owner, {
+					embedding: { offset: 256, format: 'Q8_0', rows: 16 },
+					check: () => undefined,
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
 	})
 })
 

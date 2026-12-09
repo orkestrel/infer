@@ -104,9 +104,11 @@ import {
 	matchesCount,
 	matchesOutOfVocabulary,
 	readCacheRow,
+	readSharedEmbedding,
 	renderNumber,
 	sumDrafterResults,
 	writeCacheRow,
+	writeSharedEmbedding,
 } from '../helpers.js'
 import { isExpertPager } from '../validators.js'
 import { KernelForward } from '../forwards/KernelForward.js'
@@ -379,6 +381,17 @@ export class Backbone implements BackboneInterface {
 		this.#emitter = new Emitter<BackboneEventMap>(
 			pickDefined({ on: resolved.on, error: resolved.error }),
 		)
+		const forwardShared = readSharedEmbedding(forward)
+		writeSharedEmbedding(this, {
+			embedding: weights.embedding,
+			context,
+			lock: (work) => this.#runShared(work),
+			...(forwardShared?.graphics === undefined ? {} : { graphics: forwardShared.graphics }),
+			check: () => {
+				checkDestroyed(this.#destroyed, 'The backbone')
+				forwardShared?.check()
+			},
+		})
 	}
 
 	get architecture(): Architecture {
@@ -1892,6 +1905,21 @@ export class Backbone implements BackboneInterface {
 		} finally {
 			this.#forwards.delete(forward)
 		}
+	}
+
+	// Serializes shared-embedding readout work behind active forwards and before `destroy`.
+	#runShared<T>(work: () => Promise<T> | T): Promise<T> {
+		this.#check(undefined)
+		const prior = Array.from(this.#forwards)
+		return this.#track(this.#executeShared(prior, work))
+	}
+
+	async #executeShared<T>(
+		prior: ReadonlyArray<Promise<unknown>>,
+		work: () => Promise<T> | T,
+	): Promise<T> {
+		await this.#follow(prior, undefined)
+		return await work()
 	}
 
 	// Waits for every forward that arrived earlier, then checks the signal and `destroy`.

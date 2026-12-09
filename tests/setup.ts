@@ -9699,6 +9699,153 @@ export function buildTinyDrafterFile(seed = 29): Uint8Array<ArrayBuffer> {
 }
 
 /**
+ * Builds a matched tiny inline-MTP bundle sharing the same base `token_embd.weight` between a
+ * combined model+MTP file (`blk.0..3.*` + `blk.4.*`) and a standalone draft file (`blk.4.*` only),
+ * keeping backbone `output_norm.weight` distinct from `blk.4.nextn.shared_head_norm.weight`.
+ *
+ * @param baseSeed - Seed for the base decoder weights; default: 13
+ * @param draftSeed - Seed for the 15 inline MTP block tensors; default: 29
+ * @returns The base file, combined inline file, matched standalone draft file, and embedding bytes
+ */
+export function buildTinyInlineDrafterBundle(
+	baseSeed = 13,
+	draftSeed = 29,
+): {
+	readonly base: Uint8Array<ArrayBuffer>
+	readonly combined: Uint8Array<ArrayBuffer>
+	readonly standalone: Uint8Array<ArrayBuffer>
+	readonly tokenEmbeddingBytes: number
+} {
+	const base = buildTinyHybridBase(baseSeed)
+	const draft = buildTinyDrafterFile(draftSeed)
+	const baseHeader = readGGUFHeader(base)
+	const draftHeader = readGGUFHeader(draft)
+	const draftBlockTensors = draftHeader.tensors.filter((tensor) => tensor.name.startsWith('blk.4.'))
+	const baseEmbedding = requireValue(
+		baseHeader.tensors.find((tensor) => tensor.name === 'token_embd.weight'),
+		'base token_embd.weight',
+	)
+	const baseNorm = requireValue(
+		baseHeader.tensors.find((tensor) => tensor.name === 'output_norm.weight'),
+		'base output_norm.weight',
+	)
+	const metadata = new Map<string, GGUFValue>([
+		...baseHeader.metadata,
+		['qwen35.block_count', { encoding: 'uint32', value: 5 }],
+		['qwen35.nextn_predict_layers', { encoding: 'uint32', value: 1 }],
+		[
+			'qwen35.attention.recurrent_layers',
+			{ encoding: 'array', element: 'bool', value: [true, true, true, false, false] },
+		],
+	])
+	const combinedParts = [
+		...baseHeader.tensors.map((tensor) => ({
+			tensor,
+			bytes: base.subarray(
+				baseHeader.offset + tensor.offset,
+				baseHeader.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		})),
+		...draftBlockTensors.map((tensor) => ({
+			tensor,
+			bytes: draft.subarray(
+				draftHeader.offset + tensor.offset,
+				draftHeader.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		})),
+	]
+	const combinedBuilt = combinedParts.reduce<{
+		readonly records: readonly GGUFTensor[]
+		readonly chunks: readonly Uint8Array[]
+		readonly cursor: number
+	}>(
+		(acc, part) => {
+			const aligned = alignOffset(acc.cursor, GGUF_ALIGNMENT)
+			const pad = aligned - acc.cursor
+			return {
+				records: [...acc.records, { ...part.tensor, offset: aligned }],
+				chunks:
+					pad > 0 ? [...acc.chunks, new Uint8Array(pad), part.bytes] : [...acc.chunks, part.bytes],
+				cursor: aligned + part.bytes.byteLength,
+			}
+		},
+		{ records: [], chunks: [], cursor: 0 },
+	)
+	const standaloneParts = [
+		{
+			tensor: baseNorm,
+			bytes: base.subarray(
+				baseHeader.offset + baseNorm.offset,
+				baseHeader.offset + baseNorm.offset + computeTensorBytes(baseNorm),
+			),
+		},
+		{
+			tensor: baseEmbedding,
+			bytes: base.subarray(
+				baseHeader.offset + baseEmbedding.offset,
+				baseHeader.offset + baseEmbedding.offset + computeTensorBytes(baseEmbedding),
+			),
+		},
+		...draftBlockTensors.map((tensor) => ({
+			tensor,
+			bytes: draft.subarray(
+				draftHeader.offset + tensor.offset,
+				draftHeader.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		})),
+	]
+	const standaloneBuilt = standaloneParts.reduce<{
+		readonly records: readonly GGUFTensor[]
+		readonly chunks: readonly Uint8Array[]
+		readonly cursor: number
+	}>(
+		(acc, part) => {
+			const aligned = alignOffset(acc.cursor, GGUF_ALIGNMENT)
+			const pad = aligned - acc.cursor
+			return {
+				records: [...acc.records, { ...part.tensor, offset: aligned }],
+				chunks:
+					pad > 0 ? [...acc.chunks, new Uint8Array(pad), part.bytes] : [...acc.chunks, part.bytes],
+				cursor: aligned + part.bytes.byteLength,
+			}
+		},
+		{ records: [], chunks: [], cursor: 0 },
+	)
+	return {
+		base,
+		combined: buildGGUF(metadata, combinedBuilt.records, joinBytes(combinedBuilt.chunks)),
+		standalone: buildGGUF(metadata, standaloneBuilt.records, joinBytes(standaloneBuilt.chunks)),
+		tokenEmbeddingBytes: computeTensorBytes(baseEmbedding),
+	}
+}
+
+/**
+ * Creates a byte source over `bytes` that records every `[offset, length]` positioned read request.
+ *
+ * @param bytes - The backing file bytes
+ * @returns The source and its recorded read ranges
+ */
+export function createTrackingSource(bytes: Uint8Array<ArrayBuffer>): {
+	readonly source: ByteSourceInterface
+	readonly reads: Array<readonly [offset: number, length: number]>
+} {
+	const inner = new MemorySource(bytes)
+	const reads: Array<readonly [offset: number, length: number]> = []
+	return {
+		reads,
+		source: {
+			get size(): number {
+				return inner.size
+			},
+			read(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+				reads.push([offset, length])
+				return inner.read(offset, length, signal)
+			},
+		},
+	}
+}
+
+/**
  * Computes the last row of an independent reference forward of a draft file's block from position 0:
  * each row's embedding and state RMS-normalized by the joining gains, the joining matrix, the
  * attention block as `computeHybridLogits` runs one, the shared head normalization of the last row,

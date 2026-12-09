@@ -675,6 +675,8 @@ export interface Architecture {
 	readonly moe?: MoEBlock
 	/** Holds explicit scalar multipliers for embeddings, attention, residuals, and logits. */
 	readonly scales?: ArchitectureScales
+	/** Holds the number of multi-token prediction blocks carried after the decoder blocks, or undefined when none are declared. */
+	readonly predictors?: number
 }
 
 /**
@@ -1746,6 +1748,69 @@ export interface DrafterLayout extends WeightLayout {
 	readonly state: number
 	/** Holds the matrix that joins the normalized embedding and state. */
 	readonly projection: MatrixLayout
+}
+
+/**
+ * Configures how `computeDrafterLayout` selects and sizes a draft block's tensors.
+ *
+ * @remarks
+ * Passing `layers` extracts inline prediction tensors from a combined model header instead of
+ * requiring a standalone draft header. Setting `shared` to `true` omits `token_embd.weight` from
+ * the drafter's own memory layout so the drafter reuses its backbone's resident embedding.
+ *
+ * @example
+ * ```ts
+ * const options: DrafterLayoutOptions = { layers: 32, shared: true }
+ * ```
+ */
+export interface DrafterLayoutOptions {
+	/** Holds the backbone decoder layer count used to extract inline prediction tensors, or undefined for standalone draft files. */
+	readonly layers?: number
+	/** If `true`, omits `token_embd.weight` from the drafter layout; if `false`, includes it. Default: `false`. */
+	readonly shared?: boolean
+}
+
+/**
+ * Carries a live backbone's WebGPU token embedding buffer slice for zero-copy drafter reuse.
+ *
+ * @example
+ * ```ts
+ * const graphics: SharedGraphicsEmbedding = { device, buffer, offset: 0, ready, check }
+ * ```
+ */
+export interface SharedGraphicsEmbedding {
+	/** Holds the WebGPU device that owns `buffer`. */
+	readonly device: GPUDevice
+	/** Holds the resident weight bank buffer storing `token_embd.weight`. */
+	readonly buffer: GPUBuffer
+	/** Holds the byte offset of `token_embd.weight` inside `buffer`. */
+	readonly offset: number
+	/** Resolves after the owning forward finishes uploading its weight banks. */
+	readonly ready: Promise<void>
+	/** Throws with the `DESTROYED` code after the owning forward has been destroyed. */
+	readonly check: () => void
+}
+
+/**
+ * Carries a live backbone's resident token embedding metadata for zero-grow drafter sharing across
+ * CPU and WebGPU runtimes.
+ *
+ * @example
+ * ```ts
+ * const shared: SharedEmbedding = { embedding: weights.embedding, context, check }
+ * ```
+ */
+export interface SharedEmbedding {
+	/** Holds the token embedding matrix layout in the backbone's weight space. */
+	readonly embedding: MatrixLayout
+	/** Holds the backbone executor context whose memory stores `embedding`, when CPU memory is retained. */
+	readonly context?: ExecutorContext
+	/** Runs a CPU shared-embedding readout serialized behind active backbone forwards and before teardown. */
+	readonly lock?: <T>(work: () => Promise<T> | T) => Promise<T>
+	/** Holds the WebGPU buffer slice storing `embedding` when the backbone runs on WebGPU. */
+	readonly graphics?: SharedGraphicsEmbedding
+	/** Throws with the `DESTROYED` code after the owning backbone or forward has been destroyed. */
+	readonly check: () => void
 }
 
 /**
@@ -4560,6 +4625,8 @@ export interface DrafterOptions {
 	readonly base: Digest
 	/** Holds the number of tokens each `propose` resolves. */
 	readonly count: number
+	/** Holds the backbone's resident embedding handle when the drafter omits its own `token_embd.weight`. */
+	readonly embedding?: SharedEmbedding
 }
 
 /**
@@ -8318,6 +8385,8 @@ export interface GraphicsDrafterOptions extends GraphicsShaderOptions {
 	readonly count: number
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
+	/** Holds the backbone's resident embedding handle when the drafter omits its own `token_embd.weight`. */
+	readonly embedding?: SharedEmbedding
 }
 
 /**

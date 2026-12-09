@@ -16,19 +16,24 @@ import {
 	GGUF_ALIGNMENT,
 	GraphicsDrafter,
 	isInferError,
+	MEMORY_PAGE,
 	MemorySource,
 	readDrafterArchitecture,
 	readGGUFHeader,
+	readSharedEmbedding,
 	widenTensor,
 	writeDrafterWeights,
+	writeSharedEmbedding,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildDrafterStates,
 	buildTinyDrafterFile,
 	buildTinyHybridBase,
+	buildTinyInlineDrafterBundle,
 	collectDrafterGeneration,
 	createBackboneOptions,
+	createTrackingSource,
 	DRAFTER_PROMPT,
 	pickGraphicsForwardInput,
 	TINY_HYBRID_ARCHITECTURE,
@@ -426,5 +431,262 @@ describe('GraphicsDrafter', { timeout: 120_000 }, () => {
 		const probe = createPassBuffer(opened.device, 16)
 		probe.destroy()
 		await opened.device.queue.onSubmittedWorkDone()
+	})
+
+	it('shares backbone GPU buffer 2 for inline combined MTP with 0-ULP parity, borrowed-device safety, and CPU-backbone fallback', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const opened = await openPassDevice()
+		onTestFinished(() => opened.device.destroy())
+
+		const gpuBackbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+			forward: (input, signal) =>
+				createGraphicsForward(
+					{ ...pickGraphicsForwardInput(input), device: opened.device },
+					signal,
+				),
+		})
+		onTestFinished(() => gpuBackbone.destroy())
+
+		const standaloneGpu = await createGraphicsDrafter(new MemorySource(bundle.standalone), {
+			backbone: gpuBackbone,
+			count: 2,
+			device: opened.device,
+		})
+		onTestFinished(() => standaloneGpu.destroy())
+
+		const tracked = createTrackingSource(bundle.combined)
+		const inlineGpu = await createGraphicsDrafter(tracked.source, {
+			backbone: gpuBackbone,
+			count: 2,
+		})
+		onTestFinished(() => inlineGpu.destroy())
+		expect(tracked.reads.length).toBeLessThanOrEqual(20)
+
+		const states = buildDrafterStates(TOKENS.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 19)
+		const expectedProposals = await standaloneGpu.propose(TOKENS, states)
+		expect(await inlineGpu.propose(TOKENS, states)).toStrictEqual(expectedProposals)
+
+		const standaloneDraft = requireValue(
+			standaloneGpu.draft?.bind(standaloneGpu),
+			'standaloneGpu draft',
+		)
+		const inlineDraft = requireValue(inlineGpu.draft?.bind(inlineGpu), 'inlineGpu draft')
+		const expectedCoupled = await standaloneDraft(
+			TOKENS,
+			states,
+			createSampler({ temperature: 0.7, topK: 8, seed: 41 }),
+		)
+		const actualCoupled = await inlineDraft(
+			TOKENS,
+			states,
+			createSampler({ temperature: 0.7, topK: 8, seed: 41 }),
+		)
+		expect(actualCoupled.map((item) => item.token)).toStrictEqual(
+			expectedCoupled.map((item) => item.token),
+		)
+
+		const [plainTokens] = await collectDrafterGeneration(
+			gpuBackbone.generate(DRAFTER_PROMPT, {
+				limit: 6,
+				sampler: createSampler({ temperature: 0 }),
+			}),
+		)
+		const [specTokens, specMeta] = await collectDrafterGeneration(
+			gpuBackbone.generate(DRAFTER_PROMPT, {
+				limit: 6,
+				sampler: createSampler({ temperature: 0 }),
+				drafter: inlineGpu,
+			}),
+		)
+		expect(specTokens).toStrictEqual(plainTokens)
+		expect(specMeta.drafter?.generated ?? 0).toBeGreaterThan(0)
+
+		await inlineGpu.destroy()
+		expect(await gpuBackbone.predict(TOKENS)).toHaveLength(TINY_HYBRID_ARCHITECTURE.vocabulary)
+
+		const cpuBackbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => cpuBackbone.destroy())
+		const crossDeviceGpu = await createGraphicsDrafter(new MemorySource(bundle.combined), {
+			backbone: cpuBackbone,
+			count: 2,
+			device: opened.device,
+		})
+		onTestFinished(() => crossDeviceGpu.destroy())
+		expect(await crossDeviceGpu.propose(TOKENS, states)).toStrictEqual(expectedProposals)
+
+		const tempBackbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+			forward: (input, signal) =>
+				createGraphicsForward(
+					{ ...pickGraphicsForwardInput(input), device: opened.device },
+					signal,
+				),
+		})
+		const tempInline = await createGraphicsDrafter(new MemorySource(bundle.combined), {
+			backbone: tempBackbone,
+			count: 2,
+		})
+		onTestFinished(() => tempInline.destroy())
+		await tempBackbone.destroy()
+		await expect(tempInline.propose(TOKENS, states)).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('refuses cross-device GPU-only and out-of-bounds SharedEmbedding handles on GraphicsDrafter and falls back cleanly in createGraphicsDrafter', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const openedA = await openPassDevice()
+		onTestFinished(() => openedA.device.destroy())
+		const openedB = await openPassDevice()
+		onTestFinished(() => openedB.device.destroy())
+
+		const gpuBackboneA = await createBackbone(new MemorySource(bundle.combined), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+			forward: (input, signal) =>
+				createGraphicsForward(
+					{ ...pickGraphicsForwardInput(input), device: openedA.device },
+					signal,
+				),
+		})
+		onTestFinished(() => gpuBackboneA.destroy())
+
+		const sharedA = requireValue(readSharedEmbedding(gpuBackboneA), 'sharedA')
+		const graphicsA = requireValue(sharedA.graphics, 'sharedA.graphics')
+		const header = readGGUFHeader(bundle.combined)
+		const architecture = readDrafterArchitecture(header.metadata)
+		const weights = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors, {
+			layers: TINY_HYBRID_ARCHITECTURE.layers,
+			shared: true,
+		})
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const context = { memory, strict: true, architecture, limit: TINY_HYBRID_LIMIT }
+		const digest = '0'.repeat(64)
+
+		// D1: direct new GraphicsDrafter on deviceB with a GPU-only handle from deviceA refuses with ARGUMENT.
+		expect(
+			() =>
+				new GraphicsDrafter(openedB.device, {
+					context,
+					weights,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: sharedA.embedding,
+						graphics: graphicsA,
+						check: sharedA.check,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// D2: mismatched embedding rows refuse with ARGUMENT.
+		expect(
+			() =>
+				new GraphicsDrafter(openedA.device, {
+					context,
+					weights,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: { ...sharedA.embedding, rows: architecture.vocabulary - 1 },
+						graphics: graphicsA,
+						check: sharedA.check,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// D2: same-device graphics offset past GPUBuffer size refuses with ARGUMENT.
+		expect(
+			() =>
+				new GraphicsDrafter(openedA.device, {
+					context,
+					weights,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: sharedA.embedding,
+						graphics: { ...graphicsA, offset: graphicsA.buffer.size },
+						check: sharedA.check,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// D2: CPU-fallback offset past WebAssembly.Memory refuses with ARGUMENT instead of V8 RangeError.
+		const tinySharedMemory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		expect(
+			() =>
+				new GraphicsDrafter(openedB.device, {
+					context,
+					weights,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: {
+							offset: tinySharedMemory.buffer.byteLength - 4,
+							format: 'F32',
+							rows: architecture.vocabulary,
+						},
+						context: {
+							memory: tinySharedMemory,
+							strict: true,
+							architecture,
+							limit: TINY_HYBRID_LIMIT,
+						},
+						check: () => undefined,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		// D1 factory fallback: createGraphicsDrafter on deviceB with a GPU-only SharedEmbedding on deviceA
+		// loads [tokenEmbedding, ...extracted] and matches standalone 0-ULP instead of binding buffer 1.
+		const gpuOnlyBackboneA = {
+			architecture: gpuBackboneA.architecture,
+			digest: gpuBackboneA.digest,
+			tokenizer: gpuBackboneA.tokenizer,
+			strict: gpuBackboneA.strict,
+			limit: gpuBackboneA.limit,
+			...(gpuBackboneA.emitter === undefined ? {} : { emitter: gpuBackboneA.emitter }),
+			embed: gpuBackboneA.embed.bind(gpuBackboneA),
+			predict: gpuBackboneA.predict.bind(gpuBackboneA),
+			generate: gpuBackboneA.generate.bind(gpuBackboneA),
+			destroy: gpuBackboneA.destroy.bind(gpuBackboneA),
+		}
+		writeSharedEmbedding(gpuOnlyBackboneA, {
+			embedding: sharedA.embedding,
+			graphics: graphicsA,
+			check: sharedA.check,
+		})
+
+		const standaloneB = await createGraphicsDrafter(new MemorySource(bundle.standalone), {
+			backbone: gpuBackboneA,
+			count: 2,
+			device: openedB.device,
+		})
+		onTestFinished(() => standaloneB.destroy())
+
+		const fallbackB = await createGraphicsDrafter(new MemorySource(bundle.combined), {
+			backbone: gpuOnlyBackboneA,
+			count: 2,
+			device: openedB.device,
+		})
+		onTestFinished(() => fallbackB.destroy())
+
+		const states = buildDrafterStates(TOKENS.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 23)
+		expect(await fallbackB.propose(TOKENS, states)).toStrictEqual(
+			await standaloneB.propose(TOKENS, states),
+		)
 	})
 })

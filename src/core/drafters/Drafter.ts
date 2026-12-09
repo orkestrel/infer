@@ -10,15 +10,19 @@ import type {
 	MatrixLayout,
 	MemoryLayout,
 	SamplerInterface,
+	SharedEmbedding,
 } from '../types.js'
 import {
+	isFunction,
 	isNumber,
 	isObject,
 	isString,
+	optionalOption,
 	optionFaultToError,
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
+import { GGUF_BLOCKS } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
 	buildRunCommands,
@@ -27,12 +31,16 @@ import {
 	checkSignal,
 	computeMemoryLayout,
 	computeDrafterPrefix,
+	computeTensorBytes,
 	computeTopK,
+	matchesBlocks,
 	matchesOutOfVocabulary,
+	readEmbeddingRow,
 	writeNormedRows,
 	writeSequenceRows,
 	yieldTurn,
 } from '../helpers.js'
+import { Kernel } from '../kernels/Kernel.js'
 import { AttentionMixer } from '../mixers/AttentionMixer.js'
 
 /**
@@ -86,6 +94,9 @@ export class Drafter implements DrafterInterface {
 	readonly #layout: MemoryLayout
 	readonly #mixer: AttentionMixer
 	readonly #view: Float32Array
+	readonly #shared: SharedEmbedding | undefined
+	readonly #readoutKernel: Kernel | undefined
+	readonly #readoutLayout: MemoryLayout | undefined
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly number[] = []
 	#states: readonly Float32Array[] = []
@@ -105,7 +116,7 @@ export class Drafter implements DrafterInterface {
 	 * file's digest, and the tokens each proposal holds
 	 */
 	constructor(options: DrafterOptions) {
-		const { context, weights, executor, digest, base, count } = resolveOptions(
+		const { context, weights, executor, digest, base, count, embedding } = resolveOptions(
 			options,
 			{
 				context: requiredOption(
@@ -138,6 +149,14 @@ export class Drafter implements DrafterInterface {
 				digest: requiredOption(isString),
 				base: requiredOption(isString),
 				count: requiredOption(isNumber),
+				embedding: optionalOption(
+					(value): value is SharedEmbedding =>
+						isObject(value) &&
+						'embedding' in value &&
+						'check' in value &&
+						isObject(value.embedding) &&
+						isFunction(value.check),
+				),
 			} satisfies OptionFieldsFor<DrafterOptions>,
 			{
 				door: 'Drafter',
@@ -158,6 +177,68 @@ export class Drafter implements DrafterInterface {
 							{ code: 'ARGUMENT', context: { bytes, needed: candidate.weights.length } },
 						)
 					}
+					if (candidate.embedding === undefined && candidate.weights.embedding.rows === 0) {
+						throw new InferError(
+							'A drafter layout that omits token_embd.weight requires a shared embedding handle.',
+							{ code: 'ARGUMENT', context: { field: 'embedding' } },
+						)
+					}
+					if (candidate.embedding !== undefined) {
+						const shared = candidate.embedding
+						if (shared.context === undefined) {
+							throw new InferError(
+								'A CPU drafter shared embedding handle requires a backbone executor context.',
+								{ code: 'ARGUMENT', context: { field: 'embedding' } },
+							)
+						}
+						const { dimension, vocabulary } = candidate.context.architecture
+						if (shared.embedding.rows !== vocabulary) {
+							throw new InferError(
+								`A drafter shared embedding holds ${shared.embedding.rows} rows, not the vocabulary size ${vocabulary}.`,
+								{
+									code: 'ARGUMENT',
+									context: { field: 'embedding', rows: shared.embedding.rows, vocabulary },
+								},
+							)
+						}
+						if (
+							!(shared.embedding.format in GGUF_BLOCKS) ||
+							!matchesBlocks([dimension, shared.embedding.rows], shared.embedding.format)
+						) {
+							throw new InferError(
+								`A drafter shared embedding format ${shared.embedding.format} does not fit dimension ${dimension}.`,
+								{
+									code: 'ARGUMENT',
+									context: { field: 'embedding', format: shared.embedding.format, dimension },
+								},
+							)
+						}
+						const embeddingBytes = computeTensorBytes({
+							name: 'token_embd.weight',
+							dimensions: [dimension, shared.embedding.rows],
+							format: shared.embedding.format,
+							offset: shared.embedding.offset,
+						})
+						const sharedBytes = shared.context.memory.buffer.byteLength
+						if (
+							!Number.isSafeInteger(shared.embedding.offset) ||
+							shared.embedding.offset < 0 ||
+							shared.embedding.offset + embeddingBytes > sharedBytes
+						) {
+							throw new InferError(
+								`A drafter shared embedding slice (${shared.embedding.offset} + ${embeddingBytes} bytes) exceeds its memory of ${sharedBytes} bytes.`,
+								{
+									code: 'ARGUMENT',
+									context: {
+										field: 'embedding',
+										offset: shared.embedding.offset,
+										needed: embeddingBytes,
+										bytes: sharedBytes,
+									},
+								},
+							)
+						}
+					}
 				},
 			},
 		)
@@ -170,6 +251,17 @@ export class Drafter implements DrafterInterface {
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
 		this.#mixer = new AttentionMixer({ context, executor, weights })
 		this.#view = new Float32Array(context.memory.buffer)
+		this.#shared = embedding
+		this.#readoutKernel =
+			embedding?.context === undefined ? undefined : new Kernel(embedding.context)
+		this.#readoutLayout =
+			embedding?.context === undefined
+				? undefined
+				: computeMemoryLayout(
+						embedding.context.architecture,
+						embedding.context.limit,
+						embedding.context.offset,
+					)
 	}
 
 	get digest(): Digest {
@@ -262,6 +354,7 @@ export class Drafter implements DrafterInterface {
 
 	#check(signal: AbortSignal | undefined): void {
 		checkDestroyed(this.#destroyed, 'The drafter')
+		this.#shared?.check()
 		checkSignal(signal, 'The draft')
 	}
 
@@ -326,7 +419,7 @@ export class Drafter implements DrafterInterface {
 		await Promise.allSettled(prior)
 		this.#check(signal)
 		const [past, fed] = this.#prepare(tokens, states)
-		const [scores, state] = this.#forwardLogits(tokens.slice(past), fed, past)
+		const [scores, state] = await this.#forwardLogits(tokens.slice(past), fed, past, signal)
 		const token = computeTopK(scores, 1)[0] ?? 0
 		this.#cached = tokens
 		this.#states = [
@@ -349,7 +442,7 @@ export class Drafter implements DrafterInterface {
 		await Promise.allSettled(prior)
 		this.#check(signal)
 		const [past, fed] = this.#prepare(tokens, states)
-		const [scores, state] = this.#forwardLogits(tokens.slice(past), fed, past)
+		const [scores, state] = await this.#forwardLogits(tokens.slice(past), fed, past, signal)
 		const distribution = distribute(scores, tokens)
 		const token = draw(distribution)
 		this.#cached = tokens
@@ -384,7 +477,7 @@ export class Drafter implements DrafterInterface {
 		if (left === 0) return []
 		await yieldTurn()
 		this.#check(signal)
-		const [scores, own] = this.#forwardLogits([token], [state], row)
+		const [scores, own] = await this.#forwardLogits([token], [state], row, signal)
 		const next = computeTopK(scores, 1)[0] ?? 0
 		return [next, ...(await this.#draft(next, own, row + 1, left - 1, signal))]
 	}
@@ -403,7 +496,7 @@ export class Drafter implements DrafterInterface {
 		if (left === 0) return []
 		await yieldTurn()
 		this.#check(signal)
-		const [scores, own] = this.#forwardLogits([token], [state], row)
+		const [scores, own] = await this.#forwardLogits([token], [state], row, signal)
 		const distribution = distribute(scores, history)
 		const next = draw(distribution)
 		return [
@@ -423,25 +516,37 @@ export class Drafter implements DrafterInterface {
 
 	// Runs rows `past` onward, each a token with a state, through the joining stage and the block, and
 	// returns the last row's logits view and the drafter's own state there.
-	#forwardLogits(
+	async #forwardLogits(
 		tokens: readonly number[],
 		states: readonly Float32Array[],
 		past: number,
-	): readonly [scores: Float32Array, state: Float32Array] {
+		signal: AbortSignal | undefined,
+	): Promise<readonly [scores: Float32Array, state: Float32Array]> {
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
 		const { activations, residual, normed, gated, logits } = this.#layout
 		const weights = this.#weights
 		const view = this.#view
 		const count = tokens.length
-		writeSequenceRows(
-			this.#context.memory,
-			weights.embedding,
-			dimension,
-			tokens,
-			0,
-			count,
-			activations + residual,
-		)
+		const shared = this.#shared
+		if (shared?.context !== undefined) {
+			shared.check()
+			for (let row = 0; row < count; row += 1) {
+				view.set(
+					readEmbeddingRow(shared.context.memory, shared.embedding, dimension, tokens[row] ?? 0),
+					activations + residual + row * dimension,
+				)
+			}
+		} else {
+			writeSequenceRows(
+				this.#context.memory,
+				weights.embedding,
+				dimension,
+				tokens,
+				0,
+				count,
+				activations + residual,
+			)
+		}
 		for (const [row, state] of states.entries()) {
 			view.set(state, activations + normed + row * dimension)
 		}
@@ -480,11 +585,65 @@ export class Drafter implements DrafterInterface {
 			dimension,
 			epsilon,
 		)
+		if (
+			shared?.context !== undefined &&
+			this.#readoutKernel !== undefined &&
+			this.#readoutLayout !== undefined
+		) {
+			const stateCopy = view.slice(activations + normed, activations + normed + dimension)
+			const kernel = this.#readoutKernel
+			const readoutLayout = this.#readoutLayout
+			const sharedContext = shared.context
+			if (shared.lock !== undefined) {
+				await shared.lock(() =>
+					this.#multiplyShared(shared, sharedContext, kernel, readoutLayout, stateCopy, signal),
+				)
+			} else {
+				this.#multiplyShared(shared, sharedContext, kernel, readoutLayout, stateCopy, signal)
+			}
+			this.#check(signal)
+			return [view.subarray(activations + logits, activations + logits + vocabulary), stateCopy]
+		}
 		this.#multiply([weights.embedding], dimension, normed, logits, vocabulary, 1)
 		return [
 			view.subarray(activations + logits, activations + logits + vocabulary),
 			view.slice(activations + normed, activations + normed + dimension),
 		]
+	}
+
+	// Projects one normalized drafter state through the backbone's shared embedding without growing memory.
+	#multiplyShared(
+		shared: SharedEmbedding,
+		sharedContext: ExecutorContext,
+		kernel: Kernel,
+		readoutLayout: MemoryLayout,
+		stateCopy: Float32Array,
+		signal: AbortSignal | undefined,
+	): void {
+		this.#check(signal)
+		const { dimension, vocabulary } = this.#context.architecture
+		const { activations, logits } = this.#layout
+		const sharedView = new Float32Array(sharedContext.memory.buffer)
+		sharedView.set(stateCopy, readoutLayout.activations + readoutLayout.normed)
+		const command = {
+			weight: shared.embedding.offset,
+			format: shared.embedding.format,
+			rows: vocabulary,
+			columns: dimension,
+			input: readoutLayout.normed,
+			output: readoutLayout.logits,
+			stride: vocabulary,
+			count: 1,
+		}
+		kernel.quantize(command)
+		kernel.multiply(command, 0, vocabulary)
+		this.#view.set(
+			sharedView.subarray(
+				readoutLayout.activations + readoutLayout.logits,
+				readoutLayout.activations + readoutLayout.logits + vocabulary,
+			),
+			activations + logits,
+		)
 	}
 
 	// Runs the block's feed-forward half: normalize, project to gate and up, gate, project down, add.

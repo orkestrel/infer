@@ -134,6 +134,7 @@ import {
 	decodeDraftVerdict,
 	digestBytes,
 	encodeDraftRound,
+	extractDrafterTensors,
 	finishSHA256,
 	listProjectorRegions,
 	listProjectorShapes,
@@ -147,9 +148,11 @@ import {
 	readDrafterArchitecture,
 	readGGUF,
 	readSection,
+	readSharedEmbedding,
 	resolvePassBank,
 	updateSHA256,
 	widenTensor,
+	writeDrafterSlices,
 	writeDrafterWeights,
 	computeProjectorLayout,
 	computeTensorCount,
@@ -1095,13 +1098,30 @@ export async function createDrafter(
 	const { backbone, executor, count, signal } = resolved
 	const { strict, limit } = backbone
 	checkSignal(signal, 'The drafter load')
-	const [bytes, digest, header] = await readGGUFFile(source, 'The drafter load', signal)
+	const header = await readGGUF(source, signal)
+	const fullArchitecture = readArchitecture(header.metadata)
 	const architecture = readDrafterArchitecture(header.metadata)
 	checkDrafterBinding(architecture, backbone.architecture)
+	const blockPrefix = `blk.${fullArchitecture.layers}.`
+	const hasBackboneBlocks = header.tensors.some(
+		(tensor) => tensor.name.startsWith('blk.') && !tensor.name.startsWith(blockPrefix),
+	)
+	const hasMtpPrefix = header.tensors.some((tensor) => tensor.name.startsWith('mtp.'))
+	const tokenEmbedding = header.tensors.find((tensor) => tensor.name === 'token_embd.weight')
+	const inline = hasBackboneBlocks || hasMtpPrefix || tokenEmbedding === undefined
+	const shared = inline ? readSharedEmbedding(backbone) : undefined
+	const useShared = shared?.context !== undefined
 	const most = KERNEL_PAGES * MEMORY_PAGE
 	const regions = 4 * computeMemoryLength(architecture, limit)
 	const weights =
-		regions > most ? undefined : computeDrafterLayout(architecture, limit, header.tensors)
+		regions > most
+			? undefined
+			: computeDrafterLayout(
+					architecture,
+					limit,
+					header.tensors,
+					inline ? { layers: fullArchitecture.layers, shared: useShared } : undefined,
+				)
 	const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
 	if (weights === undefined || pages > KERNEL_PAGES) {
 		throw new InferError(
@@ -1110,7 +1130,26 @@ export async function createDrafter(
 		)
 	}
 	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: executor.shared })
-	writeDrafterWeights(memory, bytes, header, weights)
+	const extracted = inline
+		? extractDrafterTensors(header.tensors, fullArchitecture.layers)
+		: undefined
+	const standalone = inline ? undefined : await readGGUFFile(source, 'The drafter load', signal)
+	if (standalone !== undefined) {
+		writeDrafterWeights(memory, standalone[0], standalone[2], weights)
+	}
+	const digest =
+		standalone !== undefined
+			? standalone[1]
+			: await writeDrafterSlices(
+					memory,
+					source,
+					header,
+					weights,
+					useShared || tokenEmbedding === undefined
+						? (extracted ?? [])
+						: [tokenEmbedding, ...(extracted ?? [])],
+					signal,
+				)
 	const module = compileKernel(strict, executor.shared)
 	const context: ExecutorContext = {
 		memory,
@@ -1125,7 +1164,15 @@ export async function createDrafter(
 		await executor.destroy()
 		throw error
 	}
-	return new Drafter({ context, weights, executor, digest, base: backbone.digest, count })
+	return new Drafter({
+		context,
+		weights,
+		executor,
+		digest,
+		base: backbone.digest,
+		count,
+		...(useShared && shared !== undefined ? { embedding: shared } : {}),
+	})
 }
 
 /**
@@ -2112,19 +2159,38 @@ export async function createGraphicsDrafter(
 	const { backbone, count, signal } = resolved
 	const { strict, limit } = backbone
 	checkSignal(signal, 'The drafter load')
-	const [device, owned, languages] = await resolveGraphicsDevice(
-		resolved,
-		'The graphics drafter',
-		signal,
+	const header = await readGGUF(source, signal)
+	const fullArchitecture = readArchitecture(header.metadata)
+	const architecture = readDrafterArchitecture(header.metadata)
+	checkDrafterBinding(architecture, backbone.architecture)
+	const blockPrefix = `blk.${fullArchitecture.layers}.`
+	const hasBackboneBlocks = header.tensors.some(
+		(tensor) => tensor.name.startsWith('blk.') && !tensor.name.startsWith(blockPrefix),
 	)
+	const hasMtpPrefix = header.tensors.some((tensor) => tensor.name.startsWith('mtp.'))
+	const tokenEmbedding = header.tensors.find((tensor) => tensor.name === 'token_embd.weight')
+	const inline = hasBackboneBlocks || hasMtpPrefix || tokenEmbedding === undefined
+	const shared = inline ? readSharedEmbedding(backbone) : undefined
+	const borrowGraphics = inline && resolved.device === undefined && shared?.graphics !== undefined
+	if (borrowGraphics && shared !== undefined) shared.check()
+	const [device, owned, languages] =
+		borrowGraphics && shared?.graphics !== undefined
+			? ([shared.graphics.device, false, undefined] as const)
+			: await resolveGraphicsDevice(resolved, 'The graphics drafter', signal)
 	try {
-		const [bytes, digest, header] = await readGGUFFile(source, 'The drafter load', signal)
-		const architecture = readDrafterArchitecture(header.metadata)
-		checkDrafterBinding(architecture, backbone.architecture)
+		const useShared =
+			shared !== undefined && (shared.graphics?.device === device || shared.context !== undefined)
 		const most = KERNEL_PAGES * MEMORY_PAGE
 		const regions = 4 * computeMemoryLength(architecture, limit)
 		const weights =
-			regions > most ? undefined : computeDrafterLayout(architecture, limit, header.tensors)
+			regions > most
+				? undefined
+				: computeDrafterLayout(
+						architecture,
+						limit,
+						header.tensors,
+						inline ? { layers: fullArchitecture.layers, shared: useShared } : undefined,
+					)
 		const pages = Math.ceil((weights?.length ?? regions) / MEMORY_PAGE)
 		if (weights === undefined || pages > KERNEL_PAGES) {
 			throw new InferError(
@@ -2133,7 +2199,26 @@ export async function createGraphicsDrafter(
 			)
 		}
 		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-		writeDrafterWeights(memory, bytes, header, weights)
+		const extracted = inline
+			? extractDrafterTensors(header.tensors, fullArchitecture.layers)
+			: undefined
+		const standalone = inline ? undefined : await readGGUFFile(source, 'The drafter load', signal)
+		if (standalone !== undefined) {
+			writeDrafterWeights(memory, standalone[0], standalone[2], weights)
+		}
+		const digest =
+			standalone !== undefined
+				? standalone[1]
+				: await writeDrafterSlices(
+						memory,
+						source,
+						header,
+						weights,
+						useShared || tokenEmbedding === undefined
+							? (extracted ?? [])
+							: [tokenEmbedding, ...(extracted ?? [])],
+						signal,
+					)
 		const context: ExecutorContext = { memory, strict, architecture, limit }
 		return await verifyGraphicsStartup(
 			device,
@@ -2150,6 +2235,7 @@ export async function createGraphicsDrafter(
 					...pickDefined({
 						features: resolved.features,
 						languages,
+						embedding: useShared ? shared : undefined,
 					}),
 				}),
 			signal,
