@@ -15,6 +15,7 @@ import {
 	CLIPTokenizer,
 	computeDiffuserLayout,
 	createDiffuser,
+	createDiffuserAdapter,
 	createGraphicsDiffuser,
 	createPassBuffer,
 	decodeQ4K,
@@ -45,9 +46,13 @@ import {
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildDiffuserEncoderBundle,
 	buildDiffuserFixture,
+	buildDiffuserLoRASafetensors,
 	buildDiffuserTensorData,
 	buildFixtureSafetensors,
+	buildSyntheticMask,
+	buildSyntheticRaster,
 	CLIP_FIXTURE_MERGES,
 	CLIP_FIXTURE_TOKENS,
 	computeReferenceCLIP,
@@ -61,7 +66,7 @@ import {
 import { openPassDevice, recordDevice } from '../../../setupBrowser.js'
 
 describe('DIFFUSER_SHADERS WebGPU', () => {
-	it('compiles and prepares all 20 diffusion shaders with zero compilation errors across every extension combination the adapter grants', async () => {
+	it('compiles and prepares all 21 diffusion shaders with zero compilation errors across every extension combination the adapter grants', async () => {
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
 		const features = readShaderFeatures(adapter, false)
 		const device = await adapter.requestDevice({
@@ -73,7 +78,7 @@ describe('DIFFUSER_SHADERS WebGPU', () => {
 		const shaders: readonly WGSLProgram[] = Object.values(DIFFUSER_SHADERS).flatMap(
 			(entry): readonly WGSLProgram[] => ('entry' in entry ? [entry] : Object.values(entry)),
 		)
-		expect(shaders).toHaveLength(20)
+		expect(shaders).toHaveLength(21)
 
 		const combinations = [
 			{ f16: false, subgroups: false },
@@ -2434,5 +2439,260 @@ describe('GraphicsDiffuser WebGPU', () => {
 			Math.abs(v - (cpuResult.raster.samples[i] ?? 0)),
 		).reduce((a, b) => Math.max(a, b), 0)
 		expect(maxDiff).toBeLessThanOrEqual(1)
+	})
+
+	it('executes DIFFUSER_SHADERS.blend matching CPU Philox RePaint formula with and without noise', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		onTestFinished(() => session.destroy())
+		const blend = await session.prepare(DIFFUSER_SHADERS.blend)
+
+		const spatial = 16
+		const channels = 4
+		const total = spatial * channels
+		const seed = 91
+		const step = 3
+		const state = 0.85
+		const noise = 0.52
+
+		const latentInit = Float32Array.from({ length: total }, (_, i) => ((i % 7) - 3) * 0.25)
+		const reference = Float32Array.from({ length: total }, (_, i) => ((i % 5) - 2) * 0.3)
+		const mask = Float32Array.from({ length: spatial }, (_, p) => (p % 2 === 0 ? 0 : 1))
+
+		const latentBuf = createPassBuffer(device, total * 4)
+		const refBuf = createPassBuffer(device, total * 4)
+		const maskBuf = createPassBuffer(device, spatial * 4)
+		onTestFinished(() => {
+			latentBuf.destroy()
+			refBuf.destroy()
+			maskBuf.destroy()
+		})
+		device.queue.writeBuffer(latentBuf, 0, latentInit)
+		device.queue.writeBuffer(refBuf, 0, reference)
+		device.queue.writeBuffer(maskBuf, 0, mask)
+
+		const batch = session.batch()
+		batch.encode(
+			blend.bind({
+				latent: { buffer: latentBuf },
+				reference: { buffer: refBuf },
+				mask: { buffer: maskBuf },
+			}),
+			{ latent: 0, reference: 0, mask: 0, spatial, channels, seed, step, state, noise },
+			[1, 1, 1],
+		)
+		const read = batch.read(latentBuf, 0, total * 4)
+		await batch.execute()
+		const actual = new Float32Array(await read)
+		const cpuNoise = sampleDiffuserNoise(total, seed, step, DIFFUSER_NOISE_STREAM)
+		for (let i = 0; i < total; i += 1) {
+			const w = mask[Math.floor(i / channels)] ?? 0
+			const refVal = state * (reference[i] ?? 0) + noise * (cpuNoise[i] ?? 0)
+			const expected = w * (latentInit[i] ?? 0) + (1 - w) * refVal
+			expect(Math.abs((actual[i] ?? 0) - expected)).toBeLessThanOrEqual(1e-4)
+		}
+
+		// Zero-noise blend (exact linear interpolation without Philox noise).
+		device.queue.writeBuffer(latentBuf, 0, latentInit)
+		const zeroBatch = session.batch()
+		zeroBatch.encode(
+			blend.bind({
+				latent: { buffer: latentBuf },
+				reference: { buffer: refBuf },
+				mask: { buffer: maskBuf },
+			}),
+			{ latent: 0, reference: 0, mask: 0, spatial, channels, seed, step, state: 1, noise: 0 },
+			[1, 1, 1],
+		)
+		const readZero = zeroBatch.read(latentBuf, 0, total * 4)
+		await zeroBatch.execute()
+		const zeroActual = new Float32Array(await readZero)
+		for (let i = 0; i < total; i += 1) {
+			const w = mask[Math.floor(i / channels)] ?? 0
+			const expected = w * (latentInit[i] ?? 0) + (1 - w) * (reference[i] ?? 0)
+			expect(zeroActual[i]).toBeCloseTo(expected, 6)
+		}
+	})
+
+	it.for([
+		{ label: 'AutoencoderKL', variant: 'sd1' as const },
+		{ label: 'AutoencoderTiny (TAESD)', variant: 'sdxs' as const },
+	])(
+		'matches CPU Diffuser.encode and decode on WebGPU GraphicsDiffuser for $label',
+		async ({ variant }) => {
+			const bundle = buildDiffuserEncoderBundle(variant, 'F16', 97)
+			const { device } = await openPassDevice()
+			onTestFinished(() => device.destroy())
+			const [cpu, gpu] = await Promise.all([
+				createDiffuser(bundle.source, { limit: 64, strict: true }),
+				createGraphicsDiffuser(bundle.source, { device, limit: 64, strict: true }),
+			])
+			onTestFinished(() => {
+				cpu.destroy()
+				gpu.destroy()
+			})
+			await gpu.warmup()
+
+			const raster = buildSyntheticRaster(32, 32, 33)
+			const [cpuLatent, gpuLatent] = await Promise.all([cpu.encode(raster), gpu.encode(raster)])
+			expect([gpuLatent.width, gpuLatent.height, gpuLatent.channels]).toStrictEqual([4, 4, 4])
+			let maxLatentDiff = 0
+			for (let i = 0; i < cpuLatent.samples.length; i += 1) {
+				maxLatentDiff = Math.max(
+					maxLatentDiff,
+					Math.abs((gpuLatent.samples[i] ?? 0) - (cpuLatent.samples[i] ?? 0)),
+				)
+			}
+			expect(maxLatentDiff).toBeLessThan(1e-3)
+
+			const [cpuDecoded, gpuDecoded] = await Promise.all([
+				cpu.decode(cpuLatent),
+				gpu.decode(gpuLatent),
+			])
+			const maxByteDiff = Array.from(gpuDecoded.samples, (v, i) =>
+				Math.abs(v - (cpuDecoded.samples[i] ?? 0)),
+			).reduce((a, b) => Math.max(a, b), 0)
+			expect(maxByteDiff).toBeLessThanOrEqual(1)
+		},
+	)
+
+	it('matches CPU Diffuser on WebGPU for img2img, 4-channel RePaint, 9-channel native inpainting, and Diffusion LoRA', async () => {
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const image = buildSyntheticRaster(32, 32, 41)
+		const halfMask = buildSyntheticMask(32, 32, { x0: 16, y0: 0, x1: 32, y1: 32 })
+
+		// 1. img2img (strength = 0 & 0.5) + 4-channel RePaint on sd1 encoder bundle.
+		const encBundle = buildDiffuserEncoderBundle('sd1', 'F16', 101)
+		const [cpuEnc, gpuEnc] = await Promise.all([
+			createDiffuser(encBundle.source, { limit: 64, strict: true }),
+			createGraphicsDiffuser(encBundle.source, { device, limit: 64, strict: true }),
+		])
+		onTestFinished(() => {
+			cpuEnc.destroy()
+			gpuEnc.destroy()
+		})
+		await gpuEnc.warmup()
+
+		for (const req of [
+			{ prompt: 'a red apple', image, strength: 0, width: 32, height: 32, steps: 2, seed: 5 },
+			{ prompt: 'a red apple', image, strength: 0.5, width: 32, height: 32, steps: 2, seed: 5 },
+			{
+				prompt: 'a red apple',
+				image,
+				mask: halfMask,
+				strength: 0.75,
+				width: 32,
+				height: 32,
+				steps: 2,
+				seed: 5,
+			},
+		]) {
+			const [cpuOut, gpuOut] = await Promise.all([cpuEnc.generate(req), gpuEnc.generate(req)])
+			expect(gpuOut.steps).toBe(cpuOut.steps)
+			const diff = Array.from(gpuOut.raster.samples, (v, i) =>
+				Math.abs(v - (cpuOut.raster.samples[i] ?? 0)),
+			).reduce((a, b) => Math.max(a, b), 0)
+			expect(diff).toBeLessThanOrEqual(1)
+		}
+
+		// 2. 9-channel native inpainting UNet parity.
+		const inpaintBundle = buildDiffuserEncoderBundle('sd1', 'F16', 103, { inpaint: true })
+		const [cpuInp, gpuInp] = await Promise.all([
+			createDiffuser(inpaintBundle.source, { limit: 64, strict: true }),
+			createGraphicsDiffuser(inpaintBundle.source, { device, limit: 64, strict: true }),
+		])
+		onTestFinished(() => {
+			cpuInp.destroy()
+			gpuInp.destroy()
+		})
+		await gpuInp.warmup()
+		const inpaintReq = {
+			prompt: 'a red apple',
+			image,
+			mask: halfMask,
+			strength: 0.75,
+			width: 32,
+			height: 32,
+			steps: 2,
+			seed: 11,
+		}
+		const [cpuInpOut, gpuInpOut] = await Promise.all([
+			cpuInp.generate(inpaintReq),
+			gpuInp.generate(inpaintReq),
+		])
+		const inpDiff = Array.from(gpuInpOut.raster.samples, (v, i) =>
+			Math.abs(v - (cpuInpOut.raster.samples[i] ?? 0)),
+		).reduce((a, b) => Math.max(a, b), 0)
+		expect(inpDiff).toBeLessThanOrEqual(1)
+
+		// 3. Diffusion LoRA parity + scale=0 0-LSB & identical digest guarantee.
+		const loraBytes = buildDiffuserLoRASafetensors([
+			{
+				prefix: 'lora_te_text_model_encoder_layers_0_self_attn_q_proj',
+				style: 'kohya',
+				shapeDown: [2, 16],
+				shapeUp: [16, 2],
+				down: Array.from({ length: 32 }, (_, i) => ((i % 5) - 2) / 4),
+				up: Array.from({ length: 32 }, (_, i) => ((i % 7) - 3) / 4),
+				alpha: 4,
+			},
+			{
+				prefix: 'lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q',
+				style: 'kohya',
+				shapeDown: [2, 8],
+				shapeUp: [8, 2],
+				down: Array.from({ length: 16 }, (_, i) => ((i % 3) - 1) / 2),
+				up: Array.from({ length: 16 }, (_, i) => ((i % 5) - 2) / 2),
+				alpha: 4,
+			},
+		])
+		const adapter = await createDiffuserAdapter(new MemorySource(loraBytes))
+		const [cpuLora, gpuBase, gpuZero, gpuLora] = await Promise.all([
+			createDiffuser(encBundle.source, { limit: 64, strict: true, adapters: [adapter] }),
+			createGraphicsDiffuser(encBundle.source, { device, limit: 64, strict: true }),
+			createGraphicsDiffuser(encBundle.source, {
+				device,
+				limit: 64,
+				strict: true,
+				adapters: [adapter.scaled(0)],
+			}),
+			createGraphicsDiffuser(encBundle.source, {
+				device,
+				limit: 64,
+				strict: true,
+				adapters: [adapter],
+			}),
+		])
+		onTestFinished(() => {
+			cpuLora.destroy()
+			gpuBase.destroy()
+			gpuZero.destroy()
+			gpuLora.destroy()
+		})
+		await Promise.all([gpuBase.warmup(), gpuZero.warmup(), gpuLora.warmup()])
+
+		expect(gpuZero.digest).toBe(gpuBase.digest)
+		expect(gpuLora.digest).not.toBe(gpuBase.digest)
+
+		const loraReq = { prompt: 'a red apple', width: 32, height: 32, steps: 2, seed: 23 }
+		const [cpuLoraOut, gpuBaseOut, gpuZeroOut, gpuLoraOut] = await Promise.all([
+			cpuLora.generate(loraReq),
+			gpuBase.generate(loraReq),
+			gpuZero.generate(loraReq),
+			gpuLora.generate(loraReq),
+		])
+		// scale=0 is 0-LSB bit-identical to base on WebGPU.
+		expect(Array.from(gpuZeroOut.raster.samples)).toStrictEqual(
+			Array.from(gpuBaseOut.raster.samples),
+		)
+		expect(Array.from(gpuLoraOut.raster.samples)).not.toStrictEqual(
+			Array.from(gpuBaseOut.raster.samples),
+		)
+		const loraDiff = Array.from(gpuLoraOut.raster.samples, (v, i) =>
+			Math.abs(v - (cpuLoraOut.raster.samples[i] ?? 0)),
+		).reduce((a, b) => Math.max(a, b), 0)
+		expect(loraDiff).toBeLessThanOrEqual(1)
 	})
 })

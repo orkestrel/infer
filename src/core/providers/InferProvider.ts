@@ -34,7 +34,7 @@ import {
 	THINK_CLOSE,
 } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
-import { createRasterDecoder, isImageError } from '@orkestrel/image'
+import { isImageError, readImageDimensions } from '@orkestrel/image'
 import {
 	attempt,
 	canonicalStringify,
@@ -443,9 +443,13 @@ export class InferProvider implements ProviderInterface {
 		if (images.length === 0 || files.length < images.length) return
 		const grids = files.map((file) => {
 			try {
-				const { width, height } = createRasterDecoder(file, {
-					png: { checksum: false, strict: false },
-				}).decode()
+				const { format, width, height } = readImageDimensions(file)
+				if (format !== 'png' && format !== 'jpeg') {
+					throw new InferError(
+						`An infer provider accepts only PNG and JPEG images; received ${format}.`,
+						{ code: 'FORMAT', context: { format } },
+					)
+				}
 				return computeImageGrid(width, height, encoder.projector)
 			} catch (error) {
 				if (isImageError(error)) {

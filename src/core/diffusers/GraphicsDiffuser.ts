@@ -1,4 +1,5 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
+import type { Raster } from '@orkestrel/image'
 import type {
 	WGSLBatchInterface,
 	WGSLSessionInterface,
@@ -9,6 +10,7 @@ import type {
 	DiffuserArchitecture,
 	DiffuserContext,
 	DiffuserInterface,
+	DiffuserLatent,
 	DiffuserRequest,
 	DiffuserResult,
 	DiffuserTensor,
@@ -30,20 +32,31 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
+import { isTimeoutSignal } from '@orkestrel/timeout'
 import { createWGSLSession } from '@orkestrel/wgsl'
-import { DIFFUSER_HEAD_LIMIT, DIFFUSER_SHADERS, GGUF_BLOCKS, PASS_WORKGROUP } from '../constants.js'
+import {
+	DIFFUSER_HEAD_LIMIT,
+	DIFFUSER_SHADERS,
+	DIFFUSER_STRENGTH,
+	GGUF_BLOCKS,
+	PASS_WORKGROUP,
+} from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
 	alignOffset,
 	checkDestroyed,
+	checkDiffuserLatent,
 	checkDiffuserOptions,
 	checkDiffuserRequest,
 	checkDiffuserWeights,
 	checkSignal,
+	computeDiffuserNoiseScale,
 	computePassGroups,
 	computeTimestepEmbedding,
 	createPassBuffer,
 	planDiffuserBanks,
+	prepareDiffuserImage,
+	prepareDiffuserMask,
 	rasterizeVAEOutput,
 	readDeviceLimits,
 	readShaderFeatures,
@@ -98,6 +111,9 @@ export class GraphicsDiffuser implements DiffuserInterface {
 	readonly #uncondOffset: number
 	readonly #tembOffset: number
 	readonly #uncondPredOffset: number
+	readonly #refLatentOffset: number
+	readonly #maskedLatentOffset: number
+	readonly #maskOffset: number
 	readonly #convFormats: readonly GGUFFormat[]
 	readonly #active = new Set<Promise<unknown>>()
 	#compiled:
@@ -153,6 +169,10 @@ export class GraphicsDiffuser implements DiffuserInterface {
 				readonly noise: WGSLStatementInterface<
 					(typeof DIFFUSER_SHADERS)['noise']['slots'],
 					(typeof DIFFUSER_SHADERS)['noise']['uniform']['struct']['fields']
+				>
+				readonly blend: WGSLStatementInterface<
+					(typeof DIFFUSER_SHADERS)['blend']['slots'],
+					(typeof DIFFUSER_SHADERS)['blend']['uniform']['struct']['fields']
 				>
 				readonly conv: ReadonlyMap<
 					GGUFFormat,
@@ -353,6 +373,9 @@ export class GraphicsDiffuser implements DiffuserInterface {
 				this.#uncondOffset = sizing.uncondOffset
 				this.#tembOffset = sizing.tembOffset
 				this.#uncondPredOffset = sizing.uncondPredOffset
+				this.#refLatentOffset = sizing.refLatentOffset
+				this.#maskedLatentOffset = sizing.maskedLatentOffset
+				this.#maskOffset = sizing.maskOffset
 				this.#convFormats = Array.from(
 					new Set<GGUFFormat>([
 						...Array.from(weights.clip.values(), (tensor) => tensor.format),
@@ -417,8 +440,107 @@ export class GraphicsDiffuser implements DiffuserInterface {
 	async generate(request: DiffuserRequest): Promise<DiffuserResult> {
 		this.#check(undefined)
 		checkDiffuserRequest(request, this.#architecture, this.#limit)
+		if (request.image !== undefined && this.#architecture.vae.encoder !== true) {
+			throw new InferError('This graphics diffuser checkpoint carries no VAE encoder weights.', {
+				code: 'UNSUPPORTED',
+			})
+		}
 		this.#check(request.signal)
 		const run = this.#generate(Array.from(this.#active), request)
+		this.#active.add(run)
+		try {
+			return await run
+		} finally {
+			this.#active.delete(run)
+		}
+	}
+
+	/**
+	 * Encodes one 8-bit RGB raster into a scaled diffusion latent tensor through the WebGPU VAE
+	 * encoder.
+	 *
+	 * @remarks
+	 * Rejects asynchronously with `DESTROYED` after `destroy`, `ARGUMENT` for invalid rasters or
+	 * dimensions outside `limit` or indivisible by the VAE downsample factor, `ABORT` when `signal`
+	 * aborts, and `UNSUPPORTED` when the loaded checkpoint carries no VAE encoder weights.
+	 *
+	 * @param image - The 8-bit RGB raster to encode
+	 * @param signal - Optional abort signal
+	 * @returns The encoded NHWC diffusion latent
+	 */
+	async encode(image: Raster, signal?: AbortSignal): Promise<DiffuserLatent> {
+		this.#check(undefined)
+		if (signal !== undefined && !isTimeoutSignal(signal)) {
+			throw new InferError(
+				'A graphics diffuser encode call needs a native AbortSignal as its signal.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+		this.#check(signal)
+		const { vae } = this.#architecture
+		const vaeFactor = 2 ** Math.max(0, vae.stages.length - 1)
+		const prepared = prepareDiffuserImage(
+			image,
+			image?.width ?? 0,
+			image?.height ?? 0,
+			vae.tiny === true,
+		)
+		if (
+			image.width > this.#limit ||
+			image.height > this.#limit ||
+			image.width % vaeFactor !== 0 ||
+			image.height % vaeFactor !== 0
+		) {
+			throw new InferError(
+				`Encode image dimensions ${image.width}x${image.height} must be positive multiples of ${vaeFactor} within limit ${this.#limit}.`,
+				{
+					code: 'ARGUMENT',
+					context: {
+						width: image.width,
+						height: image.height,
+						stride: vaeFactor,
+						limit: this.#limit,
+					},
+				},
+			)
+		}
+		if (vae.encoder !== true) {
+			throw new InferError('This graphics diffuser checkpoint carries no VAE encoder weights.', {
+				code: 'UNSUPPORTED',
+			})
+		}
+		const run = this.#encode(Array.from(this.#active), prepared, image.width, image.height, signal)
+		this.#active.add(run)
+		try {
+			return await run
+		} finally {
+			this.#active.delete(run)
+		}
+	}
+
+	/**
+	 * Decodes one scaled diffusion latent tensor into an 8-bit RGB raster through the WebGPU VAE
+	 * decoder.
+	 *
+	 * @remarks
+	 * Rejects asynchronously with `DESTROYED` after `destroy`, `ARGUMENT` when `latent` fails
+	 * `checkDiffuserLatent` or `signal` is not an `AbortSignal`, and `ABORT` when `signal` aborts.
+	 *
+	 * @param latent - The NHWC diffusion latent to decode
+	 * @param signal - Optional abort signal
+	 * @returns The decoded 8-bit RGB raster
+	 */
+	async decode(latent: DiffuserLatent, signal?: AbortSignal): Promise<Raster> {
+		this.#check(undefined)
+		if (signal !== undefined && !isTimeoutSignal(signal)) {
+			throw new InferError(
+				'A graphics diffuser decode call needs a native AbortSignal as its signal.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+		checkDiffuserLatent(latent, this.#architecture, this.#limit)
+		this.#check(signal)
+		const run = this.#decode(Array.from(this.#active), latent, signal)
 		this.#active.add(run)
 		try {
 			return await run
@@ -490,6 +612,9 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		readonly uncondOffset: number
 		readonly tembOffset: number
 		readonly uncondPredOffset: number
+		readonly refLatentOffset: number
+		readonly maskedLatentOffset: number
+		readonly maskOffset: number
 	} {
 		const { clip, unet, vae } = architecture
 		const maxBind = Math.min(limits.binding, limits.buffer)
@@ -617,10 +742,40 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			},
 		)
 
-		const unetPeak = Math.max(upSim.peak, downSim.skipTotal)
+		const unetPeak = Math.max(
+			upSim.peak,
+			downSim.skipTotal,
+			maxLatPlane * (unet.inputs ?? unet.channels),
+		)
 		const vaeMidC = vae.stages[0] ?? 16
 		const vaeMidPeak =
 			vae.attention && vae.tiny !== true ? 3 * maxLatPlane * vaeMidC : maxLatPlane * vaeMidC
+
+		const vaeEncPeak =
+			vae.encoder !== true
+				? 0
+				: vae.stages.toReversed().reduce<{
+						readonly side: number
+						readonly peak: number
+					}>(
+						(acc, stageC, s) => {
+							const stageElems = acc.side * acc.side * stageC
+							const stageBytes = stageElems * 4
+							if (stageBytes > maxBind) {
+								throw new InferError(
+									`VAE encoder stage ${s} tensor (${stageBytes} B) passes device binding limit (${maxBind} B).`,
+									{ code: 'DEVICE', context: { stage: s, bytes: stageBytes, binding: maxBind } },
+								)
+							}
+							const nextSide =
+								s < vae.stages.length - 1 ? Math.max(1, Math.floor(acc.side / 2)) : acc.side
+							return { side: nextSide, peak: Math.max(acc.peak, stageElems) }
+						},
+						{
+							side: limit,
+							peak: Math.max(vaeMidPeak, limit * limit * vae.out, maxLatPlane * vae.channels * 2),
+						},
+					).peak
 
 		const vaeSim = vae.stages.reduce<{
 			readonly side: number
@@ -671,6 +826,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			clipPeak,
 			unetPeak,
 			vaeSim.peak,
+			vaeEncPeak,
 			maxLatElements,
 			unet.model,
 			unet.time,
@@ -682,7 +838,10 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		const uncondOffset = condOffset + condSpan
 		const tembOffset = uncondOffset + condSpan
 		const uncondPredOffset = tembOffset + unet.time
-		const auxBytes = alignOffset(Math.max(16, (uncondPredOffset + maxLatElements) * 4), 16)
+		const refLatentOffset = uncondPredOffset + maxLatElements
+		const maskedLatentOffset = refLatentOffset + maxLatElements
+		const maskOffset = maskedLatentOffset + maxLatElements
+		const auxBytes = alignOffset(Math.max(16, (maskOffset + maxLatPlane) * 4), 16)
 		const latentBytes = alignOffset(Math.max(16, maxLatElements * 4), 16)
 
 		if (actBytes > maxBind) {
@@ -720,6 +879,9 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			uncondOffset,
 			tembOffset,
 			uncondPredOffset,
+			refLatentOffset,
+			maskedLatentOffset,
+			maskOffset,
 		}
 	}
 
@@ -753,6 +915,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 				attend,
 				step,
 				noise,
+				blend,
 				convEntries,
 			] = await Promise.all([
 				session.prepare(DIFFUSER_SHADERS.groupnorm),
@@ -768,6 +931,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 				session.prepare(DIFFUSER_SHADERS.attend),
 				session.prepare(DIFFUSER_SHADERS.step),
 				session.prepare(DIFFUSER_SHADERS.noise),
+				session.prepare(DIFFUSER_SHADERS.blend),
 				Promise.all(
 					this.#convFormats.map(
 						async (format) =>
@@ -790,6 +954,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 				attend,
 				step,
 				noise,
+				blend,
 				conv: new Map(convEntries),
 			}
 		} catch (cause) {
@@ -982,7 +1147,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		batch: WGSLBatchInterface,
 		params: {
 			readonly weight: DiffuserTensor
-			readonly bias?: DiffuserTensor
+			readonly bias?: DiffuserTensor | undefined
 			readonly source: GPUBuffer
 			readonly sourceOffset: number
 			readonly destination: GPUBuffer
@@ -1296,6 +1461,44 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		batch.encode(
 			this.#ready().noise.bind({ destination: { buffer: destination } }),
 			{ destination: 0, length, seed, step, scale },
+			computePassGroups(Math.ceil(blocks / PASS_WORKGROUP), this.#limits),
+		)
+	}
+
+	#encodeBlend(
+		batch: WGSLBatchInterface,
+		params: {
+			readonly latent: GPUBuffer
+			readonly reference: GPUBuffer
+			readonly referenceOffset: number
+			readonly mask: GPUBuffer
+			readonly maskOffset: number
+			readonly spatial: number
+			readonly channels: number
+			readonly seed: number
+			readonly step: number
+			readonly state: number
+			readonly noise: number
+		},
+	): void {
+		const blocks = Math.ceil((params.spatial * params.channels) / 4)
+		batch.encode(
+			this.#ready().blend.bind({
+				latent: { buffer: params.latent },
+				reference: { buffer: params.reference },
+				mask: { buffer: params.mask },
+			}),
+			{
+				latent: 0,
+				reference: params.referenceOffset,
+				mask: params.maskOffset,
+				spatial: params.spatial,
+				channels: params.channels,
+				seed: params.seed,
+				step: params.step,
+				state: params.state,
+				noise: params.noise,
+			},
 			computePassGroups(Math.ceil(blocks / PASS_WORKGROUP), this.#limits),
 		)
 	}
@@ -2169,21 +2372,68 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		const [act0, act1, , skipBuf] = this.#act
 		const latPlane = latHeight * latWidth
 
-		// Scale noisy latent into act0 as UNet input without modifying #latentBuffer.
-		this.#encodeAdd(batch, {
-			source: this.#latentBuffer,
-			sourceBase: 0,
-			sourceStride: unet.channels,
-			sourceCol: 0,
-			destination: act0,
-			destinationBase: 0,
-			destinationStride: unet.channels,
-			destinationCol: 0,
-			width: unet.channels,
-			count: latPlane,
-			sourceScale: inputScale,
-			destinationScale: 0,
-		})
+		const inChannels = unet.inputs ?? unet.channels
+		if (inChannels === unet.channels) {
+			// Scale noisy latent into act0 as UNet input without modifying #latentBuffer.
+			this.#encodeAdd(batch, {
+				source: this.#latentBuffer,
+				sourceBase: 0,
+				sourceStride: unet.channels,
+				sourceCol: 0,
+				destination: act0,
+				destinationBase: 0,
+				destinationStride: unet.channels,
+				destinationCol: 0,
+				width: unet.channels,
+				count: latPlane,
+				sourceScale: inputScale,
+				destinationScale: 0,
+			})
+		} else {
+			// Concatenate scaled latent (C), spatial mask (1), and masked image latent (C) into act0.
+			this.#encodeAdd(batch, {
+				source: this.#latentBuffer,
+				sourceBase: 0,
+				sourceStride: unet.channels,
+				sourceCol: 0,
+				destination: act0,
+				destinationBase: 0,
+				destinationStride: inChannels,
+				destinationCol: 0,
+				width: unet.channels,
+				count: latPlane,
+				sourceScale: inputScale,
+				destinationScale: 0,
+			})
+			this.#encodeAdd(batch, {
+				source: this.#auxBuffer,
+				sourceBase: this.#maskOffset,
+				sourceStride: 1,
+				sourceCol: 0,
+				destination: act0,
+				destinationBase: 0,
+				destinationStride: inChannels,
+				destinationCol: unet.channels,
+				width: 1,
+				count: latPlane,
+				sourceScale: 1,
+				destinationScale: 0,
+			})
+			this.#encodeAdd(batch, {
+				source: this.#auxBuffer,
+				sourceBase: this.#maskedLatentOffset,
+				sourceStride: unet.channels,
+				sourceCol: 0,
+				destination: act0,
+				destinationBase: 0,
+				destinationStride: inChannels,
+				destinationCol: unet.channels + 1,
+				width: unet.channels,
+				count: latPlane,
+				sourceScale: 1,
+				destinationScale: 0,
+			})
+		}
 		// Stem conv_in: act0 -> act1, then push onto skipBuf.
 		this.#encodeConv(batch, {
 			weight: this.#tensor(unetWeights, 'conv_in.weight'),
@@ -2193,9 +2443,9 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			destinationOffset: 0,
 			inHeight: latHeight,
 			inWidth: latWidth,
-			inChannels: unet.channels,
+			inChannels,
 			inChannelOffset: 0,
-			fullInChannels: unet.channels,
+			fullInChannels: inChannels,
 			outHeight: latHeight,
 			outWidth: latWidth,
 			outStride: unet.model,
@@ -3707,6 +3957,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			readonly height: number
 			readonly width: number
 		},
+		prefix: string,
 	): {
 		readonly lo: GPUBuffer
 		readonly hi: GPUBuffer | undefined
@@ -3731,8 +3982,8 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			sourceOffset: 0,
 			destination: workA,
 			destinationOffset: 0,
-			gain: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.group_norm.weight'),
-			bias: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.group_norm.bias'),
+			gain: this.#tensor(vaeWeights, `${prefix}.group_norm.weight`),
+			bias: this.#tensor(vaeWeights, `${prefix}.group_norm.bias`),
 			spatial: latPlane,
 			channels: midC,
 			groups: vae.groups,
@@ -3740,8 +3991,8 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			epsilon: vae.epsilon,
 		})
 		this.#encodeLinear(batch, {
-			weight: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_q.weight'),
-			bias: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_q.bias'),
+			weight: this.#tensor(vaeWeights, `${prefix}.to_q.weight`),
+			bias: this.#optionalTensor(vaeWeights, `${prefix}.to_q.bias`),
 			source: workA,
 			sourceOffset: 0,
 			destination: workB,
@@ -3751,8 +4002,8 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			outWidth: midC,
 		})
 		this.#encodeLinear(batch, {
-			weight: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_k.weight'),
-			bias: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_k.bias'),
+			weight: this.#tensor(vaeWeights, `${prefix}.to_k.weight`),
+			bias: this.#optionalTensor(vaeWeights, `${prefix}.to_k.bias`),
 			source: workA,
 			sourceOffset: 0,
 			destination: workB,
@@ -3762,8 +4013,8 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			outWidth: midC,
 		})
 		this.#encodeLinear(batch, {
-			weight: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_v.weight'),
-			bias: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_v.bias'),
+			weight: this.#tensor(vaeWeights, `${prefix}.to_v.weight`),
+			bias: this.#optionalTensor(vaeWeights, `${prefix}.to_v.bias`),
 			source: workA,
 			sourceOffset: 0,
 			destination: workB,
@@ -3788,8 +4039,8 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			causal: false,
 		})
 		this.#encodeLinear(batch, {
-			weight: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_out.weight'),
-			bias: this.#tensor(vaeWeights, 'decoder.mid_block.attentions.0.to_out.bias'),
+			weight: this.#tensor(vaeWeights, `${prefix}.to_out.weight`),
+			bias: this.#optionalTensor(vaeWeights, `${prefix}.to_out.bias`),
 			source: workA,
 			sourceOffset: 0,
 			destination: workB,
@@ -3979,7 +4230,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			midC,
 			'decoder.mid_block.resnets.0',
 		)
-		const afterMidAttn = this.#encodeVAEMidAttention(batch, mid0)
+		const afterMidAttn = this.#encodeVAEMidAttention(batch, mid0, 'decoder.mid_block.attentions.0')
 		const mid1 = this.#encodeKLVAEResNet(batch, afterMidAttn, midC, 'decoder.mid_block.resnets.1')
 
 		const last = vae.stages.reduce<{
@@ -4057,6 +4308,479 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		return outBuf
 	}
 
+	#encodeVAEEncoder(
+		batch: WGSLBatchInterface,
+		prepared: Float32Array<ArrayBuffer>,
+		height: number,
+		width: number,
+		destination: GPUBuffer,
+		destinationOffset: number,
+	): void {
+		const { vae } = this.#architecture
+		const vaeWeights = this.#weights.vae
+		const [act0, act1] = this.#act
+		const encStages = vae.stages.toReversed()
+		const encLayers =
+			vae.tiny === true
+				? vae.layers.toReversed()
+				: vae.layers.toReversed().map((count) => Math.max(1, count - 1))
+		const c0 = encStages[0] ?? 16
+		batch.write({ buffer: act0 }, prepared)
+		this.#encodeConv(batch, {
+			weight: this.#tensor(vaeWeights, 'encoder.conv_in.weight'),
+			source: act0,
+			sourceOffset: 0,
+			destination: act1,
+			destinationOffset: 0,
+			inHeight: height,
+			inWidth: width,
+			inChannels: vae.out,
+			inChannelOffset: 0,
+			fullInChannels: vae.out,
+			outHeight: height,
+			outWidth: width,
+			outStride: c0,
+			rows: c0,
+			rowOffset: 0,
+			kernelHeight: 3,
+			kernelWidth: 3,
+			strideY: 1,
+			strideX: 1,
+			padY: 1,
+			padX: 1,
+			accumulate: 0,
+		})
+		const stemBias = this.#optionalTensor(vaeWeights, 'encoder.conv_in.bias')
+		if (stemBias !== undefined) {
+			this.#encodeBias(batch, act1, 0, stemBias, 0, c0, height * width)
+		}
+		if (vae.tiny === true) {
+			const last = encStages.reduce<{
+				readonly lo: GPUBuffer
+				readonly hi: GPUBuffer | undefined
+				readonly channels: number
+				readonly height: number
+				readonly width: number
+			}>(
+				(stageState, stageC, s) => {
+					const blockCount = encLayers[s] ?? 1
+					const afterBlocks = Array.from({ length: blockCount }).reduce<typeof stageState>(
+						(prev, _unused, l) =>
+							this.#encodeTinyVAEResNet(
+								batch,
+								prev,
+								stageC,
+								`encoder.down_blocks.${s}.resnets.${l}`,
+							),
+						stageState,
+					)
+					if (s >= encStages.length - 1) return afterBlocks
+					const nextChannels = encStages[s + 1] ?? afterBlocks.channels
+					const nextHeight = Math.floor((afterBlocks.height + 2 - 3) / 2) + 1
+					const nextWidth = Math.floor((afterBlocks.width + 2 - 3) / 2) + 1
+					const [dsBuf] = this.#freeBuffers([afterBlocks.lo])
+					if (dsBuf === undefined) {
+						throw new InferError('Tiny VAE encoder downsample requires a free scratch buffer.', {
+							code: 'DEVICE',
+						})
+					}
+					const dsPrefix = `encoder.down_blocks.${s}.downsamplers.0.conv`
+					this.#encodeConv(batch, {
+						weight: this.#tensor(vaeWeights, `${dsPrefix}.weight`),
+						source: afterBlocks.lo,
+						sourceOffset: 0,
+						destination: dsBuf,
+						destinationOffset: 0,
+						inHeight: afterBlocks.height,
+						inWidth: afterBlocks.width,
+						inChannels: afterBlocks.channels,
+						inChannelOffset: 0,
+						fullInChannels: afterBlocks.channels,
+						outHeight: nextHeight,
+						outWidth: nextWidth,
+						outStride: nextChannels,
+						rows: nextChannels,
+						rowOffset: 0,
+						kernelHeight: 3,
+						kernelWidth: 3,
+						strideY: 2,
+						strideX: 2,
+						padY: 1,
+						padX: 1,
+						accumulate: 0,
+					})
+					const dsBias = this.#optionalTensor(vaeWeights, `${dsPrefix}.bias`)
+					if (dsBias !== undefined) {
+						this.#encodeBias(batch, dsBuf, 0, dsBias, 0, nextChannels, nextHeight * nextWidth)
+					}
+					return {
+						lo: dsBuf,
+						hi: undefined,
+						channels: nextChannels,
+						height: nextHeight,
+						width: nextWidth,
+					}
+				},
+				{ lo: act1, hi: undefined, channels: c0, height, width },
+			)
+			const [outBuf] = this.#freeBuffers([last.lo])
+			if (outBuf === undefined) {
+				throw new InferError('Tiny VAE encoder output conv requires a free scratch buffer.', {
+					code: 'DEVICE',
+				})
+			}
+			const latPlane = last.height * last.width
+			this.#encodeConv(batch, {
+				weight: this.#tensor(vaeWeights, 'encoder.conv_out.weight'),
+				source: last.lo,
+				sourceOffset: 0,
+				destination: outBuf,
+				destinationOffset: 0,
+				inHeight: last.height,
+				inWidth: last.width,
+				inChannels: last.channels,
+				inChannelOffset: 0,
+				fullInChannels: last.channels,
+				outHeight: last.height,
+				outWidth: last.width,
+				outStride: vae.channels,
+				rows: vae.channels,
+				rowOffset: 0,
+				kernelHeight: 3,
+				kernelWidth: 3,
+				strideY: 1,
+				strideX: 1,
+				padY: 1,
+				padX: 1,
+				accumulate: 0,
+			})
+			const outBias = this.#optionalTensor(vaeWeights, 'encoder.conv_out.bias')
+			if (outBias !== undefined) {
+				this.#encodeBias(batch, outBuf, 0, outBias, 0, vae.channels, latPlane)
+			}
+			if (vae.shift !== 0) {
+				this.#encodeStep(batch, {
+					latent: outBuf,
+					prediction: this.#auxBuffer,
+					predictionOffset: 0,
+					length: latPlane * vae.channels,
+					seed: 0,
+					step: 0,
+					clamp: false,
+					state: vae.scale,
+					output: 0,
+					noise: 0,
+					shift: -vae.shift * vae.scale,
+				})
+			}
+			this.#encodeAdd(batch, {
+				source: outBuf,
+				sourceBase: 0,
+				sourceStride: vae.channels,
+				sourceCol: 0,
+				destination,
+				destinationBase: destinationOffset,
+				destinationStride: vae.channels,
+				destinationCol: 0,
+				width: vae.channels,
+				count: latPlane,
+				sourceScale: vae.shift === 0 ? vae.scale : 1,
+				destinationScale: 0,
+			})
+			return
+		}
+		const asymmetric = vae.padded !== true
+		const down = encStages.reduce<{
+			readonly lo: GPUBuffer
+			readonly hi: GPUBuffer | undefined
+			readonly channels: number
+			readonly height: number
+			readonly width: number
+		}>(
+			(stageState, stageC, s) => {
+				const blockCount = encLayers[s] ?? 1
+				const afterBlocks = Array.from({ length: blockCount }).reduce<typeof stageState>(
+					(prev, _unused, l) =>
+						this.#encodeKLVAEResNet(batch, prev, stageC, `encoder.down_blocks.${s}.resnets.${l}`),
+					stageState,
+				)
+				if (s >= encStages.length - 1) return afterBlocks
+				const pad = asymmetric ? 0 : 1
+				const nextHeight = asymmetric
+					? Math.floor((afterBlocks.height + 1 - 3) / 2) + 1
+					: Math.floor((afterBlocks.height + 2 - 3) / 2) + 1
+				const nextWidth = asymmetric
+					? Math.floor((afterBlocks.width + 1 - 3) / 2) + 1
+					: Math.floor((afterBlocks.width + 2 - 3) / 2) + 1
+				const [dsBuf] = this.#freeBuffers([afterBlocks.lo])
+				if (dsBuf === undefined) {
+					throw new InferError('VAE encoder downsample requires a free scratch buffer.', {
+						code: 'DEVICE',
+					})
+				}
+				const dsPrefix = `encoder.down_blocks.${s}.downsamplers.0.conv`
+				this.#encodeConv(batch, {
+					weight: this.#tensor(vaeWeights, `${dsPrefix}.weight`),
+					source: afterBlocks.lo,
+					sourceOffset: 0,
+					destination: dsBuf,
+					destinationOffset: 0,
+					inHeight: afterBlocks.height,
+					inWidth: afterBlocks.width,
+					inChannels: afterBlocks.channels,
+					inChannelOffset: 0,
+					fullInChannels: afterBlocks.channels,
+					outHeight: nextHeight,
+					outWidth: nextWidth,
+					outStride: afterBlocks.channels,
+					rows: afterBlocks.channels,
+					rowOffset: 0,
+					kernelHeight: 3,
+					kernelWidth: 3,
+					strideY: 2,
+					strideX: 2,
+					padY: pad,
+					padX: pad,
+					accumulate: 0,
+				})
+				const dsBias = this.#optionalTensor(vaeWeights, `${dsPrefix}.bias`)
+				if (dsBias !== undefined) {
+					this.#encodeBias(batch, dsBuf, 0, dsBias, 0, afterBlocks.channels, nextHeight * nextWidth)
+				}
+				return {
+					lo: dsBuf,
+					hi: undefined,
+					channels: afterBlocks.channels,
+					height: nextHeight,
+					width: nextWidth,
+				}
+			},
+			{ lo: act1, hi: undefined, channels: c0, height, width },
+		)
+		const mid0 = this.#encodeKLVAEResNet(batch, down, down.channels, 'encoder.mid_block.resnets.0')
+		const afterMidAttn = this.#encodeVAEMidAttention(batch, mid0, 'encoder.mid_block.attentions.0')
+		const mid1 = this.#encodeKLVAEResNet(
+			batch,
+			afterMidAttn,
+			down.channels,
+			'encoder.mid_block.resnets.1',
+		)
+		const [normBuf, convOutBuf, quantBuf] = this.#freeBuffers([mid1.lo])
+		if (normBuf === undefined || convOutBuf === undefined || quantBuf === undefined) {
+			throw new InferError('VAE encoder output head requires three free scratch buffers.', {
+				code: 'DEVICE',
+			})
+		}
+		const latPlane = mid1.height * mid1.width
+		const momentChannels = vae.channels * 2
+		this.#encodeGroupNorm(batch, {
+			source: mid1.lo,
+			sourceOffset: 0,
+			destination: normBuf,
+			destinationOffset: 0,
+			gain: this.#tensor(vaeWeights, 'encoder.conv_norm_out.weight'),
+			bias: this.#tensor(vaeWeights, 'encoder.conv_norm_out.bias'),
+			spatial: latPlane,
+			channels: mid1.channels,
+			groups: vae.groups,
+			paramOffset: 0,
+			epsilon: vae.epsilon,
+		})
+		this.#encodeActivation(batch, 'silu', normBuf, 0, latPlane * mid1.channels)
+		this.#encodeConv(batch, {
+			weight: this.#tensor(vaeWeights, 'encoder.conv_out.weight'),
+			source: normBuf,
+			sourceOffset: 0,
+			destination: convOutBuf,
+			destinationOffset: 0,
+			inHeight: mid1.height,
+			inWidth: mid1.width,
+			inChannels: mid1.channels,
+			inChannelOffset: 0,
+			fullInChannels: mid1.channels,
+			outHeight: mid1.height,
+			outWidth: mid1.width,
+			outStride: momentChannels,
+			rows: momentChannels,
+			rowOffset: 0,
+			kernelHeight: 3,
+			kernelWidth: 3,
+			strideY: 1,
+			strideX: 1,
+			padY: 1,
+			padX: 1,
+			accumulate: 0,
+		})
+		const convOutBias = this.#optionalTensor(vaeWeights, 'encoder.conv_out.bias')
+		if (convOutBias !== undefined) {
+			this.#encodeBias(batch, convOutBuf, 0, convOutBias, 0, momentChannels, latPlane)
+		}
+		const momentsBuf = vae.pre === true ? quantBuf : convOutBuf
+		if (vae.pre === true) {
+			this.#encodeConv(batch, {
+				weight: this.#tensor(vaeWeights, 'quant_conv.weight'),
+				source: convOutBuf,
+				sourceOffset: 0,
+				destination: quantBuf,
+				destinationOffset: 0,
+				inHeight: mid1.height,
+				inWidth: mid1.width,
+				inChannels: momentChannels,
+				inChannelOffset: 0,
+				fullInChannels: momentChannels,
+				outHeight: mid1.height,
+				outWidth: mid1.width,
+				outStride: momentChannels,
+				rows: momentChannels,
+				rowOffset: 0,
+				kernelHeight: 1,
+				kernelWidth: 1,
+				strideY: 1,
+				strideX: 1,
+				padY: 0,
+				padX: 0,
+				accumulate: 0,
+			})
+			const quantBias = this.#optionalTensor(vaeWeights, 'quant_conv.bias')
+			if (quantBias !== undefined) {
+				this.#encodeBias(batch, quantBuf, 0, quantBias, 0, momentChannels, latPlane)
+			}
+		}
+		if (vae.shift === 0) {
+			this.#encodeAdd(batch, {
+				source: momentsBuf,
+				sourceBase: 0,
+				sourceStride: momentChannels,
+				sourceCol: 0,
+				destination,
+				destinationBase: destinationOffset,
+				destinationStride: vae.channels,
+				destinationCol: 0,
+				width: vae.channels,
+				count: latPlane,
+				sourceScale: vae.scale,
+				destinationScale: 0,
+			})
+		} else {
+			this.#encodeAdd(batch, {
+				source: momentsBuf,
+				sourceBase: 0,
+				sourceStride: momentChannels,
+				sourceCol: 0,
+				destination: normBuf,
+				destinationBase: 0,
+				destinationStride: vae.channels,
+				destinationCol: 0,
+				width: vae.channels,
+				count: latPlane,
+				sourceScale: 1,
+				destinationScale: 0,
+			})
+			this.#encodeStep(batch, {
+				latent: normBuf,
+				prediction: this.#auxBuffer,
+				predictionOffset: 0,
+				length: latPlane * vae.channels,
+				seed: 0,
+				step: 0,
+				clamp: false,
+				state: vae.scale,
+				output: 0,
+				noise: 0,
+				shift: -vae.shift * vae.scale,
+			})
+			this.#encodeAdd(batch, {
+				source: normBuf,
+				sourceBase: 0,
+				sourceStride: vae.channels,
+				sourceCol: 0,
+				destination,
+				destinationBase: destinationOffset,
+				destinationStride: vae.channels,
+				destinationCol: 0,
+				width: vae.channels,
+				count: latPlane,
+				sourceScale: 1,
+				destinationScale: 0,
+			})
+		}
+	}
+
+	async #encode(
+		prior: ReadonlyArray<Promise<unknown>>,
+		prepared: Float32Array<ArrayBuffer>,
+		width: number,
+		height: number,
+		signal: AbortSignal | undefined,
+	): Promise<DiffuserLatent> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		await this.#prepare()
+		this.#check(signal)
+		const { vae } = this.#architecture
+		const vaeFactor = 2 ** Math.max(0, vae.stages.length - 1)
+		const latWidth = width / vaeFactor
+		const latHeight = height / vaeFactor
+		const latElements = latWidth * latHeight * vae.channels
+		const batch = this.#session.batch()
+		try {
+			this.#encodeVAEEncoder(batch, prepared, height, width, this.#latentBuffer, 0)
+			const readback = batch.read(this.#latentBuffer, 0, latElements * 4)
+			const [, bytes] = await Promise.all([batch.execute(signal), readback])
+			return {
+				width: latWidth,
+				height: latHeight,
+				channels: vae.channels,
+				samples: new Float32Array(bytes),
+			}
+		} catch (cause) {
+			if (!batch.submitted) batch.abort()
+			throw wrapWGSLError(cause)
+		}
+	}
+
+	async #decode(
+		prior: ReadonlyArray<Promise<unknown>>,
+		latent: DiffuserLatent,
+		signal: AbortSignal | undefined,
+	): Promise<Raster> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		await this.#prepare()
+		this.#check(signal)
+		const { vae } = this.#architecture
+		const vaeFactor = 2 ** Math.max(0, vae.stages.length - 1)
+		const width = latent.width * vaeFactor
+		const height = latent.height * vaeFactor
+		const batch = this.#session.batch()
+		try {
+			batch.write({ buffer: this.#latentBuffer }, latent.samples)
+			const decodedBuffer = this.#encodeVAE(batch, latent.height, latent.width)
+			const readback = batch.read(decodedBuffer, 0, height * width * vae.out * 4)
+			const [, bytes] = await Promise.all([batch.execute(signal), readback])
+			return rasterizeVAEOutput(new Float32Array(bytes), width, height, vae.tiny === true)
+		} catch (cause) {
+			if (!batch.submitted) batch.abort()
+			throw wrapWGSLError(cause)
+		}
+	}
+
+	#maskImage(
+		image: Float32Array<ArrayBuffer>,
+		mask: Float32Array<ArrayBuffer>,
+	): Float32Array<ArrayBuffer> {
+		const pixels = mask.length
+		const output = new Float32Array(image.length)
+		for (let p = 0; p < pixels; p += 1) {
+			const keep = (mask[p] ?? 0) >= 0.5 ? 0 : 1
+			const base = p * 3
+			output[base] = Math.fround((image[base] ?? 0) * keep)
+			output[base + 1] = Math.fround((image[base + 1] ?? 0) * keep)
+			output[base + 2] = Math.fround((image[base + 2] ?? 0) * keep)
+		}
+		return output
+	}
+
 	async #generate(
 		prior: ReadonlyArray<Promise<unknown>>,
 		request: DiffuserRequest,
@@ -4078,16 +4802,116 @@ export class GraphicsDiffuser implements DiffuserInterface {
 		const schedule = resolveDiffuserSchedule(this.#architecture, request)
 		const seed = request.seed ?? globalThis.crypto.getRandomValues(new Uint32Array(1))[0] ?? 0
 		const useCFG = unet.guidance === undefined && guidance > 1
+		const unetInputs = unet.inputs ?? unet.channels
+		const isInpaintUNet = unetInputs === 2 * unet.channels + 1
+		const hasImage = request.image !== undefined
+		const strength = request.strength ?? DIFFUSER_STRENGTH
+		const totalSteps = schedule.steps.length
+		const activeCount = !hasImage
+			? totalSteps
+			: strength === 0
+				? 0
+				: Math.max(1, Math.min(totalSteps, Math.floor(totalSteps * strength)))
+		const activeSteps = schedule.steps.slice(totalSteps - activeCount)
+		const useRepaint = hasImage && request.mask !== undefined && !isInpaintUNet
 
 		const batch = this.#session.batch()
 		try {
-			this.#encodeCLIP(batch, request.prompt, this.#condOffset)
-			if (useCFG) {
-				this.#encodeCLIP(batch, request.negative ?? '', this.#uncondOffset)
+			if (request.image !== undefined) {
+				const preparedImage = prepareDiffuserImage(request.image, width, height, vae.tiny === true)
+				this.#encodeVAEEncoder(
+					batch,
+					preparedImage,
+					height,
+					width,
+					this.#auxBuffer,
+					this.#refLatentOffset,
+				)
+				if (request.mask !== undefined) {
+					const latentMask = prepareDiffuserMask(request.mask, latWidth, latHeight)
+					batch.write({ buffer: this.#auxBuffer, offset: this.#maskOffset * 4 }, latentMask)
+					if (isInpaintUNet) {
+						const pixelMask = prepareDiffuserMask(request.mask, width, height)
+						const maskedImage = this.#maskImage(preparedImage, pixelMask)
+						this.#encodeVAEEncoder(
+							batch,
+							maskedImage,
+							height,
+							width,
+							this.#auxBuffer,
+							this.#maskedLatentOffset,
+						)
+					}
+				} else if (isInpaintUNet) {
+					batch.write(
+						{ buffer: this.#auxBuffer, offset: this.#maskOffset * 4 },
+						new Float32Array(latPlane).fill(1),
+					)
+					batch.write(
+						{ buffer: this.#auxBuffer, offset: this.#maskedLatentOffset * 4 },
+						new Float32Array(latElements),
+					)
+				}
+			} else if (isInpaintUNet) {
+				batch.write(
+					{ buffer: this.#auxBuffer, offset: this.#maskOffset * 4 },
+					new Float32Array(latPlane).fill(1),
+				)
+				batch.write(
+					{ buffer: this.#auxBuffer, offset: this.#maskedLatentOffset * 4 },
+					new Float32Array(latElements),
+				)
 			}
-			this.#encodeNoise(batch, this.#latentBuffer, latElements, seed, 0, schedule.scale)
 
-			for (const [stepIndex, step] of schedule.steps.entries()) {
+			if (activeSteps.length > 0) {
+				this.#encodeCLIP(batch, request.prompt, this.#condOffset)
+				if (useCFG) {
+					this.#encodeCLIP(batch, request.negative ?? '', this.#uncondOffset)
+				}
+			}
+
+			const firstStep = activeSteps[0]
+			if (!hasImage) {
+				this.#encodeNoise(batch, this.#latentBuffer, latElements, seed, 0, schedule.scale)
+			} else if (firstStep === undefined) {
+				this.#encodeAdd(batch, {
+					source: this.#auxBuffer,
+					sourceBase: this.#refLatentOffset,
+					sourceStride: unet.channels,
+					sourceCol: 0,
+					destination: this.#latentBuffer,
+					destinationBase: 0,
+					destinationStride: unet.channels,
+					destinationCol: 0,
+					width: unet.channels,
+					count: latPlane,
+					sourceScale: 1,
+					destinationScale: 0,
+				})
+			} else {
+				const [sig0, noi0] = computeDiffuserNoiseScale(
+					scheduleDefaults,
+					firstStep.timestep,
+					firstStep.input,
+				)
+				this.#encodeNoise(batch, this.#latentBuffer, latElements, seed, 0, noi0)
+				this.#encodeAdd(batch, {
+					source: this.#auxBuffer,
+					sourceBase: this.#refLatentOffset,
+					sourceStride: unet.channels,
+					sourceCol: 0,
+					destination: this.#latentBuffer,
+					destinationBase: 0,
+					destinationStride: unet.channels,
+					destinationCol: 0,
+					width: unet.channels,
+					count: latPlane,
+					sourceScale: sig0,
+					destinationScale: 1,
+				})
+			}
+
+			for (const [stepIndex, step] of activeSteps.entries()) {
 				this.#encodeTimestep(batch, step.timestep, guidance)
 				if (useCFG) {
 					const uncondOut = this.#encodeUNet(
@@ -4155,12 +4979,32 @@ export class GraphicsDiffuser implements DiffuserInterface {
 						shift: 0,
 					})
 				}
+				if (useRepaint) {
+					const nextStep = activeSteps[stepIndex + 1]
+					const [blendState, blendNoise] =
+						nextStep === undefined
+							? ([1, 0] as const)
+							: computeDiffuserNoiseScale(scheduleDefaults, nextStep.timestep, nextStep.input)
+					this.#encodeBlend(batch, {
+						latent: this.#latentBuffer,
+						reference: this.#auxBuffer,
+						referenceOffset: this.#refLatentOffset,
+						mask: this.#auxBuffer,
+						maskOffset: this.#maskOffset,
+						spatial: latPlane,
+						channels: unet.channels,
+						seed: nextStep === undefined ? 0 : seed,
+						step: nextStep === undefined ? 0 : stepIndex + 1,
+						state: blendState,
+						noise: blendNoise,
+					})
+				}
 				batch.flush()
 				await yieldTurn()
 				this.#check(request.signal)
 				request.progress?.({
 					step: stepIndex + 1,
-					steps: schedule.steps.length,
+					steps: activeSteps.length,
 					timestep: step.timestep,
 				})
 				this.#check(request.signal)
@@ -4173,7 +5017,7 @@ export class GraphicsDiffuser implements DiffuserInterface {
 			return {
 				raster: rasterizeVAEOutput(decoded, width, height, vae.tiny === true),
 				seed,
-				steps: schedule.steps.length,
+				steps: activeSteps.length,
 			}
 		} catch (cause) {
 			if (!batch.submitted) batch.abort()

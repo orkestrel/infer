@@ -1,9 +1,11 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
+import type { Raster } from '@orkestrel/image'
 import type {
 	CLIPTokenizerInterface,
 	DiffuserArchitecture,
 	DiffuserContext,
 	DiffuserInterface,
+	DiffuserLatent,
 	DiffuserLayout,
 	DiffuserOptions,
 	DiffuserRequest,
@@ -20,12 +22,14 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
+import { isTimeoutSignal } from '@orkestrel/timeout'
 import {
 	ACTIVATION_FORMATS,
 	DIFFUSER_ALIGNMENT,
 	DIFFUSER_BAND_ROWS,
 	DIFFUSER_NOISE_STREAM,
 	DIFFUSER_STEP_STREAM,
+	DIFFUSER_STRENGTH,
 	DIFFUSER_STRIP_LIMIT,
 	GGUF_BLOCKS,
 } from '../constants.js'
@@ -35,12 +39,14 @@ import {
 	attendDiffuser,
 	buildHalfTable,
 	checkDestroyed,
+	checkDiffuserLatent,
 	checkDiffuserOptions,
 	checkDiffuserRequest,
 	checkDiffuserWeights,
 	checkSignal,
 	computeActivationBytes,
 	computeDiffuserLayout,
+	computeDiffuserNoiseScale,
 	computeExactGELU,
 	computeGEGLU,
 	computeGroupNorm,
@@ -58,6 +64,8 @@ import {
 	multiplyBlockRows,
 	multiplyRows,
 	packIm2ColStrip,
+	prepareDiffuserImage,
+	prepareDiffuserMask,
 	quantizeInputRows,
 	rasterizeVAEOutput,
 	readExport,
@@ -113,7 +121,7 @@ export class Diffuser implements DiffuserInterface {
 	readonly #u16: Uint16Array
 	readonly #halfTable: Float32Array<ArrayBuffer>
 	readonly #instance: WebAssembly.Instance | undefined
-	readonly #generations = new Set<Promise<DiffuserResult>>()
+	readonly #generations = new Set<Promise<unknown>>()
 	#destroyed = false
 
 	/**
@@ -235,8 +243,109 @@ export class Diffuser implements DiffuserInterface {
 	async generate(request: DiffuserRequest): Promise<DiffuserResult> {
 		checkDestroyed(this.#destroyed, 'The diffuser')
 		checkDiffuserRequest(request, this.#context.architecture, this.#context.limit)
+		if (request.image !== undefined && this.#context.architecture.vae.encoder !== true) {
+			throw new InferError('This diffuser checkpoint carries no VAE encoder weights.', {
+				code: 'UNSUPPORTED',
+			})
+		}
 		checkSignal(request.signal, 'The generation')
 		const run = this.#generate(Array.from(this.#generations), request)
+		this.#generations.add(run)
+		try {
+			return await run
+		} finally {
+			this.#generations.delete(run)
+		}
+	}
+
+	/**
+	 * Encodes one 8-bit RGB raster into a scaled diffusion latent tensor through the VAE encoder.
+	 *
+	 * @remarks
+	 * Rejects asynchronously with `DESTROYED` after `destroy`, `ARGUMENT` for invalid rasters or
+	 * dimensions outside `limit` or indivisible by the VAE downsample factor, `ABORT` when `signal`
+	 * aborts, and `UNSUPPORTED` when the loaded checkpoint carries no VAE encoder weights.
+	 *
+	 * @param image - The 8-bit RGB raster to encode
+	 * @param signal - Optional abort signal
+	 * @returns The encoded NHWC diffusion latent
+	 */
+	async encode(image: Raster, signal?: AbortSignal): Promise<DiffuserLatent> {
+		checkDestroyed(this.#destroyed, 'The diffuser')
+		if (signal !== undefined && !isTimeoutSignal(signal)) {
+			throw new InferError('A diffuser encode call needs a native AbortSignal as its signal.', {
+				code: 'ARGUMENT',
+			})
+		}
+		checkSignal(signal, 'The encode')
+		const { vae } = this.#context.architecture
+		const vaeFactor = 2 ** Math.max(0, vae.stages.length - 1)
+		const prepared = prepareDiffuserImage(
+			image,
+			image?.width ?? 0,
+			image?.height ?? 0,
+			vae.tiny === true,
+		)
+		if (
+			image.width > this.#context.limit ||
+			image.height > this.#context.limit ||
+			image.width % vaeFactor !== 0 ||
+			image.height % vaeFactor !== 0
+		) {
+			throw new InferError(
+				`Encode image dimensions ${image.width}x${image.height} must be positive multiples of ${vaeFactor} within limit ${this.#context.limit}.`,
+				{
+					code: 'ARGUMENT',
+					context: {
+						width: image.width,
+						height: image.height,
+						stride: vaeFactor,
+						limit: this.#context.limit,
+					},
+				},
+			)
+		}
+		if (vae.encoder !== true) {
+			throw new InferError('This diffuser checkpoint carries no VAE encoder weights.', {
+				code: 'UNSUPPORTED',
+			})
+		}
+		const run = this.#encode(
+			Array.from(this.#generations),
+			prepared,
+			image.width,
+			image.height,
+			signal,
+		)
+		this.#generations.add(run)
+		try {
+			return await run
+		} finally {
+			this.#generations.delete(run)
+		}
+	}
+
+	/**
+	 * Decodes one scaled diffusion latent tensor into an 8-bit RGB raster through the VAE decoder.
+	 *
+	 * @remarks
+	 * Rejects asynchronously with `DESTROYED` after `destroy`, `ARGUMENT` when `latent` fails
+	 * `checkDiffuserLatent` or `signal` is not an `AbortSignal`, and `ABORT` when `signal` aborts.
+	 *
+	 * @param latent - The NHWC diffusion latent to decode
+	 * @param signal - Optional abort signal
+	 * @returns The decoded 8-bit RGB raster
+	 */
+	async decode(latent: DiffuserLatent, signal?: AbortSignal): Promise<Raster> {
+		checkDestroyed(this.#destroyed, 'The diffuser')
+		if (signal !== undefined && !isTimeoutSignal(signal)) {
+			throw new InferError('A diffuser decode call needs a native AbortSignal as its signal.', {
+				code: 'ARGUMENT',
+			})
+		}
+		checkDiffuserLatent(latent, this.#context.architecture, this.#context.limit)
+		checkSignal(signal, 'The decode')
+		const run = this.#decode(Array.from(this.#generations), latent, signal)
 		this.#generations.add(run)
 		try {
 			return await run
@@ -270,6 +379,48 @@ export class Diffuser implements DiffuserInterface {
 		}
 	}
 
+	async #encode(
+		prior: ReadonlyArray<Promise<unknown>>,
+		prepared: Float32Array<ArrayBuffer>,
+		width: number,
+		height: number,
+		signal: AbortSignal | undefined,
+	): Promise<DiffuserLatent> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const { vae } = this.#context.architecture
+		const vaeFactor = 2 ** Math.max(0, vae.stages.length - 1)
+		const samples = this.#encodeVAE(prepared, height, width)
+		await yieldTurn()
+		this.#check(signal)
+		return {
+			width: width / vaeFactor,
+			height: height / vaeFactor,
+			channels: vae.channels,
+			samples,
+		}
+	}
+
+	async #decode(
+		prior: ReadonlyArray<Promise<unknown>>,
+		latent: DiffuserLatent,
+		signal: AbortSignal | undefined,
+	): Promise<Raster> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const { vae } = this.#context.architecture
+		const vaeFactor = 2 ** Math.max(0, vae.stages.length - 1)
+		const decoded = this.#decodeVAE(latent.samples, latent.height, latent.width)
+		await yieldTurn()
+		this.#check(signal)
+		return rasterizeVAEOutput(
+			decoded,
+			latent.width * vaeFactor,
+			latent.height * vaeFactor,
+			vae.tiny === true,
+		)
+	}
+
 	async #generate(
 		prior: ReadonlyArray<Promise<unknown>>,
 		request: DiffuserRequest,
@@ -282,23 +433,75 @@ export class Diffuser implements DiffuserInterface {
 		const vaeFactor = 2 ** Math.max(0, architecture.vae.stages.length - 1)
 		const latentWidth = width / vaeFactor
 		const latentHeight = height / vaeFactor
+		const latentPlane = latentHeight * latentWidth
 		const guidance = request.guidance ?? architecture.schedule.guidance
 		const seed = request.seed ?? Math.floor(Math.random() * 0x1_0000_0000) >>> 0
 		const schedule = resolveDiffuserSchedule(architecture, request)
 		const useCFG = architecture.unet.guidance === undefined && guidance > 1
+		const unetInputs = architecture.unet.inputs ?? architecture.unet.channels
+		const isInpaintUNet = unetInputs === 2 * architecture.unet.channels + 1
 
-		const cond = this.#encodePrompt(request.prompt)
-		const uncond = useCFG ? this.#encodePrompt(request.negative ?? '') : undefined
+		const preparedImage =
+			request.image === undefined
+				? undefined
+				: prepareDiffuserImage(request.image, width, height, architecture.vae.tiny === true)
+		const z0 =
+			preparedImage === undefined ? undefined : this.#encodeVAE(preparedImage, height, width)
+		const latentMask =
+			request.mask !== undefined
+				? prepareDiffuserMask(request.mask, latentWidth, latentHeight)
+				: isInpaintUNet
+					? new Float32Array(latentPlane).fill(1)
+					: undefined
+		const maskedLatent = !isInpaintUNet
+			? undefined
+			: preparedImage !== undefined && request.mask !== undefined
+				? this.#encodeVAE(
+						this.#maskImage(preparedImage, prepareDiffuserMask(request.mask, width, height)),
+						height,
+						width,
+					)
+				: new Float32Array(latentPlane * architecture.unet.channels)
+
+		const strength = request.strength ?? DIFFUSER_STRENGTH
+		const totalSteps = schedule.steps.length
+		const activeCount =
+			z0 === undefined
+				? totalSteps
+				: strength === 0
+					? 0
+					: Math.max(1, Math.min(totalSteps, Math.floor(totalSteps * strength)))
+		const activeSteps = schedule.steps.slice(totalSteps - activeCount)
+
+		const cond = activeSteps.length > 0 ? this.#encodePrompt(request.prompt) : undefined
+		const uncond =
+			activeSteps.length > 0 && useCFG ? this.#encodePrompt(request.negative ?? '') : undefined
 		await yieldTurn()
 		this.#check(request.signal)
 
-		const latentCount = latentHeight * latentWidth * architecture.unet.channels
-		const initialNoise = sampleDiffuserNoise(latentCount, seed, 0, DIFFUSER_NOISE_STREAM)
-		const initialLatent = Float32Array.from(initialNoise, (value) =>
-			Math.fround(value * schedule.scale),
-		)
+		const latentCount = latentPlane * architecture.unet.channels
+		const firstStep = activeSteps[0]
+		const [initStateScale, initNoiseScale] =
+			z0 !== undefined && firstStep !== undefined
+				? computeDiffuserNoiseScale(architecture.schedule, firstStep.timestep, firstStep.input)
+				: ([0, schedule.scale] as const)
+		const initialNoise =
+			z0 === undefined || firstStep !== undefined
+				? sampleDiffuserNoise(latentCount, seed, 0, DIFFUSER_NOISE_STREAM)
+				: undefined
+		const initialLatent =
+			z0 === undefined
+				? Float32Array.from(initialNoise ?? new Float32Array(latentCount), (value) =>
+						Math.fround(value * initNoiseScale),
+					)
+				: firstStep === undefined
+					? z0
+					: Float32Array.from(z0, (value, idx) =>
+							Math.fround(initStateScale * value + initNoiseScale * (initialNoise?.[idx] ?? 0)),
+						)
 
-		const finalLatent = await schedule.steps.reduce<Promise<Float32Array<ArrayBuffer>>>(
+		const useRepaint = z0 !== undefined && latentMask !== undefined && !isInpaintUNet
+		const finalLatent = await activeSteps.reduce<Promise<Float32Array<ArrayBuffer>>>(
 			async (previous, step, index) => {
 				const current = await previous
 				this.#check(request.signal)
@@ -306,28 +509,65 @@ export class Diffuser implements DiffuserInterface {
 					step.input === 1
 						? current
 						: Float32Array.from(current, (value) => Math.fround(value * step.input))
+				const unetInput =
+					isInpaintUNet && latentMask !== undefined && maskedLatent !== undefined
+						? this.#packInpaintInput(
+								scaled,
+								latentMask,
+								maskedLatent,
+								latentPlane,
+								architecture.unet.channels,
+							)
+						: scaled
 				const pred =
-					useCFG && uncond !== undefined
+					useCFG && uncond !== undefined && cond !== undefined
 						? this.#blendCFG(
-								this.#runUNet(scaled, latentHeight, latentWidth, step.timestep, uncond, guidance),
-								this.#runUNet(scaled, latentHeight, latentWidth, step.timestep, cond, guidance),
+								this.#runUNet(
+									unetInput,
+									latentHeight,
+									latentWidth,
+									step.timestep,
+									uncond,
+									guidance,
+								),
+								this.#runUNet(unetInput, latentHeight, latentWidth, step.timestep, cond, guidance),
 								guidance,
 							)
-						: this.#runUNet(scaled, latentHeight, latentWidth, step.timestep, cond, guidance)
+						: this.#runUNet(
+								unetInput,
+								latentHeight,
+								latentWidth,
+								step.timestep,
+								cond ?? new Float32Array(0),
+								guidance,
+							)
 				const stepNoise =
 					step.noise > 0
 						? sampleDiffuserNoise(latentCount, seed, index + 1, DIFFUSER_STEP_STREAM)
 						: undefined
-				const next = Float32Array.from(current, (value, pos) =>
+				const stepped = Float32Array.from(current, (value, pos) =>
 					Math.fround(
 						step.state * value +
 							step.output * (pred[pos] ?? 0) +
 							(stepNoise === undefined ? 0 : step.noise * (stepNoise[pos] ?? 0)),
 					),
 				)
+				const next =
+					useRepaint && z0 !== undefined && latentMask !== undefined
+						? this.#blendRepaint(
+								stepped,
+								z0,
+								latentMask,
+								latentPlane,
+								architecture.unet.channels,
+								activeSteps[index + 1],
+								seed,
+								index + 1,
+							)
+						: stepped
 				request.progress?.({
 					step: index + 1,
-					steps: schedule.steps.length,
+					steps: activeSteps.length,
 					timestep: step.timestep,
 				})
 				await yieldTurn()
@@ -339,7 +579,7 @@ export class Diffuser implements DiffuserInterface {
 
 		const decoded = this.#decodeVAE(finalLatent, latentHeight, latentWidth)
 		const raster = rasterizeVAEOutput(decoded, width, height, architecture.vae.tiny === true)
-		return { raster, seed, steps: schedule.steps.length }
+		return { raster, seed, steps: activeSteps.length }
 	}
 
 	#encodePrompt(prompt: string): Float32Array<ArrayBuffer> {
@@ -449,7 +689,16 @@ export class Diffuser implements DiffuserInterface {
 					)
 		const tMid = computeSiLU(this.#linear(tInput, 1, weights, 'time_embedding.linear_1'))
 		const tEmb = this.#linear(tMid, 1, weights, 'time_embedding.linear_2')
-		const stem = this.#conv(latent, height, width, unet.channels, weights, 'conv_in', 1, 1)
+		const stem = this.#conv(
+			latent,
+			height,
+			width,
+			unet.inputs ?? unet.channels,
+			weights,
+			'conv_in',
+			1,
+			1,
+		)
 
 		const downState = unet.stages.reduce<{
 			readonly values: Float32Array<ArrayBuffer>
@@ -727,6 +976,260 @@ export class Diffuser implements DiffuserInterface {
 		)
 	}
 
+	#encodeVAE(
+		image: Float32Array<ArrayBuffer>,
+		height: number,
+		width: number,
+	): Float32Array<ArrayBuffer> {
+		const { vae } = this.#context.architecture
+		const weights = this.#weights.vae
+		const encStages = vae.stages.toReversed()
+		const encLayers =
+			vae.tiny === true
+				? vae.layers.toReversed()
+				: vae.layers.toReversed().map((count) => Math.max(1, count - 1))
+		const c0 = encStages[0] ?? 16
+		if (vae.tiny === true) {
+			const stem = this.#conv(image, height, width, vae.out, weights, 'encoder.conv_in', 1, 1)
+			const last = encStages.reduce<{
+				readonly values: Float32Array<ArrayBuffer>
+				readonly channels: number
+				readonly height: number
+				readonly width: number
+			}>(
+				(acc, stageChannels, s) => {
+					const blockCount = encLayers[s] ?? 1
+					const afterBlocks = Array.from({ length: blockCount }).reduce<typeof acc>(
+						(prev, _unused, l) => {
+							const prefix = `encoder.down_blocks.${s}.resnets.${l}`
+							const c1 = computeReLU(
+								this.#conv(
+									prev.values,
+									prev.height,
+									prev.width,
+									prev.channels,
+									weights,
+									`${prefix}.conv1`,
+									1,
+									1,
+								),
+							)
+							const c2 = computeReLU(
+								this.#conv(
+									c1,
+									prev.height,
+									prev.width,
+									stageChannels,
+									weights,
+									`${prefix}.conv2`,
+									1,
+									1,
+								),
+							)
+							const c3 = this.#conv(
+								c2,
+								prev.height,
+								prev.width,
+								stageChannels,
+								weights,
+								`${prefix}.conv3`,
+								1,
+								1,
+							)
+							const skip =
+								prev.channels === stageChannels && !weights.has(`${prefix}.conv_shortcut.weight`)
+									? prev.values
+									: this.#conv(
+											prev.values,
+											prev.height,
+											prev.width,
+											prev.channels,
+											weights,
+											`${prefix}.conv_shortcut`,
+											1,
+											0,
+										)
+							return {
+								values: computeReLU(this.#addVectors(c3, skip)),
+								channels: stageChannels,
+								height: prev.height,
+								width: prev.width,
+							}
+						},
+						acc,
+					)
+					if (s >= encStages.length - 1) return afterBlocks
+					const nextChannels = encStages[s + 1] ?? afterBlocks.channels
+					const nextHeight = Math.floor((afterBlocks.height + 2 - 3) / 2) + 1
+					const nextWidth = Math.floor((afterBlocks.width + 2 - 3) / 2) + 1
+					const ds = this.#conv(
+						afterBlocks.values,
+						afterBlocks.height,
+						afterBlocks.width,
+						afterBlocks.channels,
+						weights,
+						`encoder.down_blocks.${s}.downsamplers.0.conv`,
+						2,
+						1,
+					)
+					return {
+						values: ds,
+						channels: nextChannels,
+						height: nextHeight,
+						width: nextWidth,
+					}
+				},
+				{ values: stem, channels: c0, height, width },
+			)
+			const raw = this.#conv(
+				last.values,
+				last.height,
+				last.width,
+				last.channels,
+				weights,
+				'encoder.conv_out',
+				1,
+				1,
+			)
+			return vae.scale === 1 && vae.shift === 0
+				? raw
+				: Float32Array.from(raw, (value) => Math.fround((value - vae.shift) * vae.scale))
+		}
+		const stem = this.#conv(image, height, width, vae.out, weights, 'encoder.conv_in', 1, 1)
+		const asymmetric = vae.padded !== true
+		const down = encStages.reduce<{
+			readonly values: Float32Array<ArrayBuffer>
+			readonly channels: number
+			readonly height: number
+			readonly width: number
+		}>(
+			(acc, stageChannels, s) => {
+				const blockCount = encLayers[s] ?? 1
+				const afterBlocks = Array.from({ length: blockCount }).reduce<typeof acc>(
+					(prev, _unused, l) => ({
+						values: this.#runResNet(
+							prev.values,
+							prev.channels,
+							stageChannels,
+							prev.height,
+							prev.width,
+							vae.groups,
+							vae.epsilon,
+							`encoder.down_blocks.${s}.resnets.${l}`,
+							weights,
+						),
+						channels: stageChannels,
+						height: prev.height,
+						width: prev.width,
+					}),
+					acc,
+				)
+				if (s >= encStages.length - 1) return afterBlocks
+				const pad = asymmetric ? 0 : 1
+				const nextHeight = asymmetric
+					? Math.floor((afterBlocks.height + 1 - 3) / 2) + 1
+					: Math.floor((afterBlocks.height + 2 - 3) / 2) + 1
+				const nextWidth = asymmetric
+					? Math.floor((afterBlocks.width + 1 - 3) / 2) + 1
+					: Math.floor((afterBlocks.width + 2 - 3) / 2) + 1
+				const ds = this.#conv(
+					afterBlocks.values,
+					afterBlocks.height,
+					afterBlocks.width,
+					afterBlocks.channels,
+					weights,
+					`encoder.down_blocks.${s}.downsamplers.0.conv`,
+					2,
+					pad,
+					asymmetric,
+				)
+				return {
+					values: ds,
+					channels: afterBlocks.channels,
+					height: nextHeight,
+					width: nextWidth,
+				}
+			},
+			{ values: stem, channels: c0, height, width },
+		)
+		const mid0 = this.#runResNet(
+			down.values,
+			down.channels,
+			down.channels,
+			down.height,
+			down.width,
+			vae.groups,
+			vae.epsilon,
+			'encoder.mid_block.resnets.0',
+			weights,
+		)
+		const midAttn = vae.attention
+			? this.#runVAEMidAttention(
+					mid0,
+					down.channels,
+					down.height,
+					down.width,
+					vae.groups,
+					vae.epsilon,
+					weights,
+					'encoder.mid_block.attentions.0',
+				)
+			: mid0
+		const mid1 = this.#runResNet(
+			midAttn,
+			down.channels,
+			down.channels,
+			down.height,
+			down.width,
+			vae.groups,
+			vae.epsilon,
+			'encoder.mid_block.resnets.1',
+			weights,
+		)
+		const normOut = computeGroupNorm(
+			mid1,
+			this.#vector(weights, 'encoder.conv_norm_out.weight'),
+			this.#vector(weights, 'encoder.conv_norm_out.bias'),
+			down.height * down.width,
+			down.channels,
+			vae.groups,
+			vae.epsilon,
+		)
+		const convOut = this.#conv(
+			computeSiLU(normOut),
+			down.height,
+			down.width,
+			down.channels,
+			weights,
+			'encoder.conv_out',
+			1,
+			1,
+		)
+		const moments =
+			vae.pre === true
+				? this.#conv(
+						convOut,
+						down.height,
+						down.width,
+						vae.channels * 2,
+						weights,
+						'quant_conv',
+						1,
+						0,
+					)
+				: convOut
+		const pixels = down.height * down.width
+		const out = new Float32Array(pixels * vae.channels)
+		for (let p = 0; p < pixels; p += 1) {
+			const srcBase = p * (vae.channels * 2)
+			const dstBase = p * vae.channels
+			for (let c = 0; c < vae.channels; c += 1) {
+				out[dstBase + c] = Math.fround(((moments[srcBase + c] ?? 0) - vae.shift) * vae.scale)
+			}
+		}
+		return out
+	}
+
 	#decodeVAE(
 		latent: Float32Array<ArrayBuffer>,
 		height: number,
@@ -866,7 +1369,16 @@ export class Diffuser implements DiffuserInterface {
 			weights,
 		)
 		const midAttn = vae.attention
-			? this.#runVAEMidAttention(mid0, c0, height, width, vae.groups, vae.epsilon, weights)
+			? this.#runVAEMidAttention(
+					mid0,
+					c0,
+					height,
+					width,
+					vae.groups,
+					vae.epsilon,
+					weights,
+					'decoder.mid_block.attentions.0',
+				)
 			: mid0
 		const mid1 = this.#runResNet(
 			midAttn,
@@ -1135,9 +1647,9 @@ export class Diffuser implements DiffuserInterface {
 		groups: number,
 		epsilon: number,
 		weights: ReadonlyMap<string, DiffuserTensor>,
+		prefix: string,
 	): Float32Array<ArrayBuffer> {
 		const pixels = height * width
-		const prefix = 'decoder.mid_block.attentions.0'
 		const normed = computeGroupNorm(
 			input,
 			this.#vector(weights, `${prefix}.group_norm.weight`),
@@ -1164,16 +1676,18 @@ export class Diffuser implements DiffuserInterface {
 		prefix: string,
 		stride: number,
 		pad: number,
+		asymmetric = false,
 	): Float32Array<ArrayBuffer> {
 		const weight = this.#require(weights, `${prefix}.weight`)
 		const bias = this.#optional(weights, `${prefix}.bias`)
 		const kernelHeight = weight.shape.length === 4 ? (weight.shape[1] ?? 1) : 1
 		const kernelWidth = weight.shape.length === 4 ? (weight.shape[2] ?? 1) : 1
-		if (kernelHeight === 1 && kernelWidth === 1 && stride === 1 && pad === 0) {
+		if (kernelHeight === 1 && kernelWidth === 1 && stride === 1 && pad === 0 && !asymmetric) {
 			return this.#multiplyMatrix(input, height * width, weight, bias)
 		}
-		const outHeight = Math.floor((height + 2 * pad - kernelHeight) / stride) + 1
-		const outWidth = Math.floor((width + 2 * pad - kernelWidth) / stride) + 1
+		const padTotal = asymmetric ? 1 : 2 * pad
+		const outHeight = Math.floor((height + padTotal - kernelHeight) / stride) + 1
+		const outWidth = Math.floor((width + padTotal - kernelWidth) / stride) + 1
 		const colWidth = kernelHeight * kernelWidth * inChannels
 		const stripRows = Math.max(
 			1,
@@ -1558,6 +2072,83 @@ export class Diffuser implements DiffuserInterface {
 			const base = p * channels
 			for (let c = 0; c < channels; c += 1) {
 				output[base + c] = Math.fround((input[base + c] ?? 0) + (bias[c] ?? 0))
+			}
+		}
+		return output
+	}
+
+	#maskImage(
+		image: Float32Array<ArrayBuffer>,
+		mask: Float32Array<ArrayBuffer>,
+	): Float32Array<ArrayBuffer> {
+		const pixels = mask.length
+		const output = new Float32Array(image.length)
+		for (let p = 0; p < pixels; p += 1) {
+			const keep = (mask[p] ?? 0) >= 0.5 ? 0 : 1
+			const base = p * 3
+			output[base] = Math.fround((image[base] ?? 0) * keep)
+			output[base + 1] = Math.fround((image[base + 1] ?? 0) * keep)
+			output[base + 2] = Math.fround((image[base + 2] ?? 0) * keep)
+		}
+		return output
+	}
+
+	#packInpaintInput(
+		scaled: Float32Array<ArrayBuffer>,
+		mask: Float32Array<ArrayBuffer>,
+		maskedLatent: Float32Array<ArrayBuffer>,
+		pixels: number,
+		channels: number,
+	): Float32Array<ArrayBuffer> {
+		const stride = channels * 2 + 1
+		const output = new Float32Array(pixels * stride)
+		for (let p = 0; p < pixels; p += 1) {
+			const srcBase = p * channels
+			const dstBase = p * stride
+			for (let c = 0; c < channels; c += 1) {
+				output[dstBase + c] = scaled[srcBase + c] ?? 0
+			}
+			output[dstBase + channels] = mask[p] ?? 0
+			for (let c = 0; c < channels; c += 1) {
+				output[dstBase + channels + 1 + c] = maskedLatent[srcBase + c] ?? 0
+			}
+		}
+		return output
+	}
+
+	#blendRepaint(
+		stepped: Float32Array<ArrayBuffer>,
+		reference: Float32Array<ArrayBuffer>,
+		mask: Float32Array<ArrayBuffer>,
+		pixels: number,
+		channels: number,
+		nextStep: { readonly timestep: number; readonly input: number } | undefined,
+		seed: number,
+		stepIndex: number,
+	): Float32Array<ArrayBuffer> {
+		const [stateScale, noiseScale] =
+			nextStep === undefined
+				? ([1, 0] as const)
+				: computeDiffuserNoiseScale(
+						this.#context.architecture.schedule,
+						nextStep.timestep,
+						nextStep.input,
+					)
+		const noise =
+			noiseScale === 0
+				? undefined
+				: sampleDiffuserNoise(pixels * channels, seed, stepIndex, DIFFUSER_NOISE_STREAM)
+		const output = new Float32Array(pixels * channels)
+		for (let p = 0; p < pixels; p += 1) {
+			const weight = mask[p] ?? 0
+			const keep = 1 - weight
+			const base = p * channels
+			for (let c = 0; c < channels; c += 1) {
+				const idx = base + c
+				const refVal =
+					stateScale * (reference[idx] ?? 0) +
+					(noise === undefined ? 0 : noiseScale * (noise[idx] ?? 0))
+				output[idx] = Math.fround(weight * (stepped[idx] ?? 0) + keep * refVal)
 			}
 		}
 		return output

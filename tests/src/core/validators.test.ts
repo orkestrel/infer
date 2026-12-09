@@ -21,6 +21,10 @@ import {
 	isDeltaSnapshot,
 	isDeltaState,
 	isDiffuser,
+	isDiffuserAdapter,
+	isDiffuserAdapterPair,
+	isDiffuserAdapterTarget,
+	isDiffuserLatent,
 	isDiffuserSchedule,
 	isDiffuserSource,
 	isDiffuserTokenizerSource,
@@ -1298,6 +1302,8 @@ describe('isDiffuser', () => {
 			strict: false,
 			limit: 512,
 			generate: stageNothing,
+			encode: stageNothing,
+			decode: stageNothing,
 			destroy: verifyNothing,
 		}
 		expect(isDiffuser(base)).toBe(true)
@@ -1308,9 +1314,11 @@ describe('isDiffuser', () => {
 			isDiffuser({ ...base, strict: 1 }),
 			isDiffuser({ ...base, limit: 0 }),
 			isDiffuser({ ...base, generate: null }),
+			isDiffuser({ ...base, encode: undefined }),
+			isDiffuser({ ...base, decode: null }),
 			isDiffuser({ ...base, destroy: undefined }),
 			isDiffuser('diffuser'),
-		]).toStrictEqual([false, false, false, false, false, false, false])
+		]).toStrictEqual([false, false, false, false, false, false, false, false, false])
 	})
 
 	it('stays total over malformed values', () => {
@@ -1390,6 +1398,110 @@ describe('isDiffuserSchedule', () => {
 	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(isDiffuserSchedule(value)).toBe(false)
+		}
+	})
+})
+
+describe('isDiffuserLatent', () => {
+	it('recognizes valid unshared Float32Array latents and refuses bad shapes or non-finite values', () => {
+		const valid = { width: 4, height: 4, channels: 4, samples: new Float32Array(64) }
+		expect(isDiffuserLatent(valid)).toBe(true)
+		const badFinite = new Float32Array(64)
+		badFinite[3] = Number.NaN
+		expect([
+			isDiffuserLatent({ ...valid, width: 0 }),
+			isDiffuserLatent({ ...valid, height: -1 }),
+			isDiffuserLatent({ ...valid, channels: 1.5 }),
+			isDiffuserLatent({ ...valid, samples: new Float32Array(63) }),
+			isDiffuserLatent({ ...valid, samples: badFinite }),
+			isDiffuserLatent({ ...valid, extra: true }),
+			isDiffuserLatent(null),
+		]).toStrictEqual([false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuserLatent(value)).toBe(false)
+		}
+	})
+})
+
+describe('isDiffuserAdapterTarget', () => {
+	it('recognizes clip and unet and refuses every other value', () => {
+		expect(isDiffuserAdapterTarget('clip')).toBe(true)
+		expect(isDiffuserAdapterTarget('unet')).toBe(true)
+		expect([
+			isDiffuserAdapterTarget('vae'),
+			isDiffuserAdapterTarget(''),
+			isDiffuserAdapterTarget(0),
+		]).toStrictEqual([false, false, false])
+	})
+})
+
+describe('isDiffuserAdapterPair', () => {
+	it('recognizes valid diffusion adapter pairs and refuses mismatched lengths or non-finite weights', () => {
+		const pair = {
+			target: 'unet' as const,
+			name: 'conv_in.weight',
+			rows: 4,
+			columns: 8,
+			rank: 2,
+			alpha: 4,
+			down: new Float32Array(16),
+			up: new Float32Array(8),
+		}
+		expect(isDiffuserAdapterPair(pair)).toBe(true)
+		const nanDown = new Float32Array(16)
+		nanDown[0] = Number.POSITIVE_INFINITY
+		expect([
+			isDiffuserAdapterPair({ ...pair, target: 'vae' }),
+			isDiffuserAdapterPair({ ...pair, name: '' }),
+			isDiffuserAdapterPair({ ...pair, alpha: 0 }),
+			isDiffuserAdapterPair({ ...pair, down: new Float32Array(15) }),
+			isDiffuserAdapterPair({ ...pair, up: new Float32Array(7) }),
+			isDiffuserAdapterPair({ ...pair, down: nanDown }),
+			isDiffuserAdapterPair({ ...pair, extra: 1 }),
+		]).toStrictEqual([false, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuserAdapterPair(value)).toBe(false)
+		}
+	})
+})
+
+describe('isDiffuserAdapter', () => {
+	it('recognizes structural DiffuserAdapterInterface contracts and refuses off-shape objects', () => {
+		const pair = {
+			target: 'unet' as const,
+			name: 'conv_in.weight',
+			rows: 4,
+			columns: 8,
+			rank: 2,
+			alpha: 4,
+			down: new Float32Array(16),
+			up: new Float32Array(8),
+		}
+		const adapter = {
+			digest: 'a'.repeat(64),
+			scale: 0.5,
+			pairs: [pair],
+			scaled: stageNothing,
+		}
+		expect(isDiffuserAdapter(adapter)).toBe(true)
+		expect([
+			isDiffuserAdapter({ ...adapter, digest: 'short' }),
+			isDiffuserAdapter({ ...adapter, scale: Number.NaN }),
+			isDiffuserAdapter({ ...adapter, pairs: [] }),
+			isDiffuserAdapter({ ...adapter, scaled: null }),
+			isDiffuserAdapter(null),
+		]).toStrictEqual([false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isDiffuserAdapter(value)).toBe(false)
 		}
 	})
 })

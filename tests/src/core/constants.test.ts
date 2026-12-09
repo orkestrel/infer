@@ -8,6 +8,7 @@ import {
 	buildPassBuffers,
 	buildPassValues,
 	DELTA_FORMATS,
+	DIFFUSER_ADAPTER_TARGETS,
 	DIFFUSER_ALIGNMENT,
 	DIFFUSER_BAND_ROWS,
 	DIFFUSER_BUFFERS,
@@ -19,6 +20,7 @@ import {
 	DIFFUSER_SHADERS,
 	DIFFUSER_SHAPES,
 	DIFFUSER_STEP_STREAM,
+	DIFFUSER_STRENGTH,
 	DIFFUSER_STRIP_LIMIT,
 	DRAFT_COUNT,
 	DRAFT_SPARSE_LIMIT,
@@ -1682,22 +1684,39 @@ const DIFFUSER_SHAPE_FIELDS: ReadonlyArray<{
 			['scale', 'f32'],
 		],
 	},
+	{
+		program: 'blend',
+		fields: [
+			['latent', 'u32'],
+			['reference', 'u32'],
+			['mask', 'u32'],
+			['spatial', 'u32'],
+			['channels', 'u32'],
+			['seed', 'u32'],
+			['step', 'u32'],
+			['state', 'f32'],
+			['noise', 'f32'],
+		],
+	},
 ]
 
 describe('DIFFUSER_SHADERS', () => {
-	it('fixes diffusion scalar bounds, attention head limit, and independent Philox noise stream constants', () => {
+	it('fixes diffusion scalar bounds, default strength, adapter targets, attention head limit, and independent Philox noise stream constants', () => {
 		expect(DIFFUSER_ALIGNMENT).toBe(32)
 		expect(DIFFUSER_STRIP_LIMIT).toBe(16 * 1024 * 1024)
 		expect(DIFFUSER_BAND_ROWS).toBe(64)
 		expect(DIFFUSER_HEAD_LIMIT).toBe(512)
 		expect(DIFFUSER_HEAD_LIMIT % PASS_WORKGROUP).toBe(0)
+		expect(DIFFUSER_STRENGTH).toBe(0.8)
+		expect(Object.isFrozen(DIFFUSER_ADAPTER_TARGETS)).toBe(true)
+		expect([...DIFFUSER_ADAPTER_TARGETS]).toStrictEqual(['clip', 'unet'])
 		expect(DIFFUSER_NOISE_KEY).toBe(0x9e37_79b9)
 		expect(DIFFUSER_NOISE_STREAM).toBe(0)
 		expect(DIFFUSER_STEP_STREAM).toBe(1)
 		expect(DIFFUSER_NOISE_STREAM).not.toBe(DIFFUSER_STEP_STREAM)
 	})
 
-	it('freezes DIFFUSER_SHAPES, DIFFUSER_FRAGMENTS, DIFFUSER_SHADERS, and conv format map across all 14 DIFFUSER_PROGRAMS and 7 GGUF formats', () => {
+	it('freezes DIFFUSER_SHAPES, DIFFUSER_FRAGMENTS, DIFFUSER_SHADERS, and conv format map across all 15 DIFFUSER_PROGRAMS and 7 GGUF formats', () => {
 		expect(Object.isFrozen(DIFFUSER_SHAPES)).toBe(true)
 		expect(Object.isFrozen(DIFFUSER_FRAGMENTS)).toBe(true)
 		expect(Object.isFrozen(DIFFUSER_SHADERS)).toBe(true)
@@ -1710,8 +1729,8 @@ describe('DIFFUSER_SHADERS', () => {
 		expect(Object.keys(DIFFUSER_SHADERS.conv).toSorted()).toStrictEqual(
 			[...DIFFUSER_FORMATS].toSorted(),
 		)
-		expect(DIFFUSER_ALL_SHADERS).toHaveLength(20)
-		expect(new Set(DIFFUSER_ALL_SHADERS.map((program) => program.name)).size).toBe(20)
+		expect(DIFFUSER_ALL_SHADERS).toHaveLength(21)
+		expect(new Set(DIFFUSER_ALL_SHADERS.map((program) => program.name)).size).toBe(21)
 	})
 
 	it.for(DIFFUSER_SHAPE_FIELDS)(
@@ -1735,7 +1754,7 @@ describe('DIFFUSER_SHADERS', () => {
 	)
 
 	it.for(EXTENSIONS)(
-		'renders all 20 diffusion shaders under $label with zero enable f16 directives, zero duplicate workgroup variables, and zero legacy syntax',
+		'renders all 21 diffusion shaders under $label with zero enable f16 directives, zero duplicate workgroup variables, and zero legacy syntax',
 		({ extensions }) => {
 			const sources: ReadonlyArray<readonly [name: string, source: string]> =
 				DIFFUSER_ALL_SHADERS.map(
@@ -1842,12 +1861,16 @@ describe('DIFFUSER_SHADERS', () => {
 		expect(DIFFUSER_SHADERS.bias.fragments.map((item) => item.name)).toContain('diffuserParam')
 		expect(DIFFUSER_SHADERS.noise.fragments.map((item) => item.name)).toContain('random')
 		expect(DIFFUSER_SHADERS.step.fragments.map((item) => item.name)).toContain('random')
+		expect(DIFFUSER_SHADERS.blend.fragments.map((item) => item.name)).toContain('random')
 		const noiseSource = renderWGSLProgram(DIFFUSER_SHADERS.noise, NEITHER)
 		const stepSource = renderWGSLProgram(DIFFUSER_SHADERS.step, NEITHER)
+		const blendSource = renderWGSLProgram(DIFFUSER_SHADERS.blend, NEITHER)
 		expect(noiseSource).toContain(`vec4u(block, shape.step, ${DIFFUSER_NOISE_STREAM}u, 0u)`)
 		expect(stepSource).toContain(`vec4u(block, shape.step, ${DIFFUSER_STEP_STREAM}u, 0u)`)
+		expect(blendSource).toContain(`vec4u(block, shape.step, ${DIFFUSER_NOISE_STREAM}u, 0u)`)
 		expect(noiseSource).toContain(`0x${DIFFUSER_NOISE_KEY.toString(16)}u`)
 		expect(stepSource).toContain(`0x${DIFFUSER_NOISE_KEY.toString(16)}u`)
+		expect(blendSource).toContain(`0x${DIFFUSER_NOISE_KEY.toString(16)}u`)
 	})
 })
 

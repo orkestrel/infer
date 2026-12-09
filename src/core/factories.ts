@@ -18,6 +18,7 @@ import type {
 	ChatTemplateInterface,
 	ChatTemplateOptions,
 	CLIPTokenizerInterface,
+	DiffuserAdapterInput,
 	DiffuserContext,
 	DiffuserInput,
 	DiffuserSource,
@@ -69,6 +70,7 @@ import type {
 	WeightLayout,
 } from './types.js'
 import {
+	arrayOf,
 	defaultOption,
 	isArray,
 	isBoolean,
@@ -105,6 +107,7 @@ import {
 	THREAD_STATUS_SLOTS,
 	TOKEN_TYPES,
 	TOKENIZER_PATTERNS,
+	UTF8_ENCODER,
 } from './constants.js'
 import { InferError } from './errors.js'
 import {
@@ -125,8 +128,10 @@ import {
 	digestBytes,
 	encodeDraftRound,
 	loadDiffuserSource,
+	mergeDiffuserAdapters,
 	readAdapter,
 	readCLIPTokenizerSource,
+	readDiffuserAdapter,
 	readDrafterArchitecture,
 	readSection,
 	writeDrafterWeights,
@@ -163,10 +168,13 @@ import { parseRangeResponse } from './parsers.js'
 import {
 	isByteSource,
 	isCLIPTokenizer,
+	isDiffuserAdapter,
 	isDiffuserTokenizerSource,
 	isExpertPager,
+	isPositiveNumber,
 } from './validators.js'
 import { Adapter } from './adapters/Adapter.js'
+import { DiffuserAdapter } from './adapters/DiffuserAdapter.js'
 import { Backbone } from './backbones/Backbone.js'
 import { GraphicsBackward } from './backwards/GraphicsBackward.js'
 import { KernelBackward } from './backwards/KernelBackward.js'
@@ -2347,6 +2355,7 @@ export async function createDiffuser(
 				(value): value is CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource =>
 					isCLIPTokenizer(value) || isByteSource(value) || isDiffuserTokenizerSource(value),
 			),
+			adapters: optionalOption(arrayOf(isDiffuserAdapter)),
 			signal: optionalOption(isTimeoutSignal),
 		} satisfies OptionFieldsFor<DiffuserInput>,
 		{
@@ -2366,12 +2375,31 @@ export async function createDiffuser(
 	)
 	const { strict, limit, signal } = resolved
 	checkSignal(signal, 'The diffuser load')
-	const [loadedContext, weights, digest, embeddedTokenizer] = await loadDiffuserSource(
+	const [loadedContext, loadedWeights, baseDigest, embeddedTokenizer] = await loadDiffuserSource(
 		source,
 		limit,
 		strict,
 		signal,
 	)
+	const [mergedContext, weights] =
+		resolved.adapters !== undefined && resolved.adapters.length > 0
+			? mergeDiffuserAdapters(loadedContext, loadedWeights, resolved.adapters)
+			: ([loadedContext, loadedWeights] as const)
+	const activeAdapters = (resolved.adapters ?? []).filter((adapter) => adapter.scale !== 0)
+	const digest =
+		activeAdapters.length === 0
+			? baseDigest
+			: await digestBytes(
+					UTF8_ENCODER.encode(
+						[
+							baseDigest,
+							...activeAdapters.map(
+								(adapter) =>
+									`${adapter.digest}:${Object.is(adapter.scale, -0) ? 0 : adapter.scale}`,
+							),
+						].join('\n'),
+					),
+				)
 	const tokenizer: CLIPTokenizerInterface | undefined =
 		resolved.tokenizer !== undefined
 			? isCLIPTokenizer(resolved.tokenizer)
@@ -2388,7 +2416,7 @@ export async function createDiffuser(
 	}
 	const module = compileKernel(strict, false)
 	const context: DiffuserContext = {
-		...loadedContext,
+		...mergedContext,
 		...pickDefined({ module }),
 	}
 	return new Diffuser({ context, weights, tokenizer, digest })
@@ -2434,6 +2462,7 @@ export async function createGraphicsDiffuser(
 				(value): value is CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource =>
 					isCLIPTokenizer(value) || isByteSource(value) || isDiffuserTokenizerSource(value),
 			),
+			adapters: optionalOption(arrayOf(isDiffuserAdapter)),
 			signal: optionalOption(isTimeoutSignal),
 			device: optionalOption(
 				(value): value is GPUDevice =>
@@ -2464,12 +2493,31 @@ export async function createGraphicsDiffuser(
 	)
 	const { strict, limit, signal } = resolved
 	checkSignal(signal, 'The graphics diffuser load')
-	const [context, weights, digest, embeddedTokenizer] = await loadDiffuserSource(
+	const [loadedContext, loadedWeights, baseDigest, embeddedTokenizer] = await loadDiffuserSource(
 		source,
 		limit,
 		strict,
 		signal,
 	)
+	const [context, weights] =
+		resolved.adapters !== undefined && resolved.adapters.length > 0
+			? mergeDiffuserAdapters(loadedContext, loadedWeights, resolved.adapters)
+			: ([loadedContext, loadedWeights] as const)
+	const activeAdapters = (resolved.adapters ?? []).filter((adapter) => adapter.scale !== 0)
+	const digest =
+		activeAdapters.length === 0
+			? baseDigest
+			: await digestBytes(
+					UTF8_ENCODER.encode(
+						[
+							baseDigest,
+							...activeAdapters.map(
+								(adapter) =>
+									`${adapter.digest}:${Object.is(adapter.scale, -0) ? 0 : adapter.scale}`,
+							),
+						].join('\n'),
+					),
+				)
 	const tokenizer: CLIPTokenizerInterface | undefined =
 		resolved.tokenizer !== undefined
 			? isCLIPTokenizer(resolved.tokenizer)
@@ -2514,5 +2562,69 @@ export async function createGraphicsDiffuser(
 			return diffuser
 		},
 		signal,
+	)
+}
+
+/**
+ * Creates an immutable diffusion LoRA adapter by reading a safetensors checkpoint through a byte
+ * source.
+ *
+ * @remarks
+ * Validates `input` through `resolveOptions`, checking that `scale` is finite, `alpha` (when
+ * supplied) is positive and finite, and `signal` is a native `AbortSignal`. Rejects with the
+ * `ARGUMENT` code for invalid options, the `ABORT` code when `signal` aborts, and the `FORMAT`
+ * code when `readDiffuserAdapter` refuses the checkpoint.
+ *
+ * @param source - The diffusion LoRA safetensors byte source
+ * @param input - Optional initial scale, fallback alpha, and abort signal
+ * @returns The immutable diffusion LoRA adapter
+ *
+ * @example
+ * ```ts
+ * const adapter = await createDiffuserAdapter(new MemorySource(bytes), { scale: 0.8 })
+ * adapter.pairs.length > 0 // true
+ * ```
+ */
+export async function createDiffuserAdapter(
+	source: ByteSourceInterface,
+	input?: DiffuserAdapterInput,
+): Promise<DiffuserAdapter> {
+	const resolved = resolveOptions(
+		input,
+		{
+			scale: optionalOption(isNumber),
+			alpha: optionalOption(isNumber),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<DiffuserAdapterInput>,
+		{
+			door: 'createDiffuserAdapter',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'createDiffuserAdapter')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				if (candidate.scale !== undefined && !isFiniteNumber(candidate.scale)) {
+					throw new InferError(
+						`A diffuser adapter needs a finite scale; it received ${renderNumber(candidate.scale)}.`,
+						{ code: 'ARGUMENT', context: { scale: candidate.scale } },
+					)
+				}
+				if (candidate.alpha !== undefined && !isPositiveNumber(candidate.alpha)) {
+					throw new InferError(
+						`A diffuser adapter needs a positive finite alpha; it received ${renderNumber(candidate.alpha)}.`,
+						{ code: 'ARGUMENT', context: { alpha: candidate.alpha } },
+					)
+				}
+			},
+		},
+	)
+	checkSignal(resolved.signal, 'The diffuser adapter load')
+	const options = await readDiffuserAdapter(source, resolved)
+	return new DiffuserAdapter(
+		resolved.scale === undefined ? options : { ...options, scale: resolved.scale },
 	)
 }

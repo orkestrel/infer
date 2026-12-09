@@ -23,7 +23,9 @@ import type { Raster } from '@orkestrel/image'
 import {
 	checkRaster,
 	createRasterDecoder,
+	encodePNGStream,
 	isImageError,
+	isRaster,
 	resizeRasterBicubic,
 } from '@orkestrel/image'
 import type { PDFSourceInput } from '@orkestrel/pdf'
@@ -184,9 +186,15 @@ import type {
 	CLIPActivation,
 	CLIPArchitecture,
 	CLIPTokenizerOptions,
+	DiffuserAdapterInput,
+	DiffuserAdapterInterface,
+	DiffuserAdapterOptions,
+	DiffuserAdapterPair,
+	DiffuserAdapterTarget,
 	DiffuserArchitecture,
 	DiffuserComponentSource,
 	DiffuserContext,
+	DiffuserLatent,
 	DiffuserLayout,
 	DiffuserOptions,
 	DiffuserPrediction,
@@ -423,6 +431,9 @@ import {
 	isByteSource,
 	isCLIPTokenizer,
 	isCompactDither,
+	isDiffuserAdapter,
+	isDiffuserAdapterPair,
+	isDiffuserLatent,
 	isDiffuserSchedule,
 	isDiffuserSource,
 	isDiffuserTokenizerSource,
@@ -23442,8 +23453,20 @@ export async function renderPDFImages(
 	const images: string[] = []
 	for (const index of resolvePDFPages(pages, document.count)) {
 		const page = await document.page(index, signal)
-		const raster = await createPDFPageRenderer(page, grid).render(signal)
-		images.push(encodeBase64(await raster.png()))
+		const renderer = createPDFPageRenderer(page, grid)
+		const png = await encodePNGStream(
+			renderer.width,
+			renderer.height,
+			{
+				async *[Symbol.asyncIterator]() {
+					for await (const strip of renderer.strips(signal)) {
+						yield { width: strip.width, height: strip.height, samples: strip.pixels }
+					}
+				},
+			},
+			signal,
+		)
+		images.push(encodeBase64(png))
 	}
 	return images
 }
@@ -37502,16 +37525,19 @@ export function readUNetArchitecture(bytes: Uint8Array): UNetArchitecture {
 	}
 	const record = readJSONRecord(text, 'UNet config.json')
 	const subject = 'UNet config.json'
-	const channels = readJSONMember(record, 'in_channels', isPositiveInteger, subject)
-	if (Object.hasOwn(record, 'out_channels') && record['out_channels'] !== null) {
-		const outChannels = readJSONMember(record, 'out_channels', isPositiveInteger, subject)
-		if (outChannels !== channels) {
-			throw new InferError(
-				`The ${subject} out_channels ${outChannels} does not match in_channels ${channels}.`,
-				{ code: 'FORMAT', context: { channels, outChannels } },
-			)
-		}
+	const inChannels = readJSONMember(record, 'in_channels', isPositiveInteger, subject)
+	const outChannels =
+		Object.hasOwn(record, 'out_channels') && record['out_channels'] !== null
+			? readJSONMember(record, 'out_channels', isPositiveInteger, subject)
+			: inChannels
+	if (inChannels !== outChannels && inChannels !== 2 * outChannels + 1) {
+		throw new InferError(
+			`The ${subject} out_channels ${outChannels} does not match in_channels ${inChannels}.`,
+			{ code: 'FORMAT', context: { channels: inChannels, outChannels } },
+		)
 	}
+	const channels = outChannels
+	const inputs = inChannels === outChannels ? undefined : inChannels
 	const blockOutChannels = readJSONMember(
 		record,
 		'block_out_channels',
@@ -37682,6 +37708,7 @@ export function readUNetArchitecture(bytes: Uint8Array): UNetArchitecture {
 		stages,
 		...(middle === undefined ? {} : { middle }),
 		...(guidance === undefined ? {} : { guidance }),
+		...(inputs === undefined ? {} : { inputs }),
 	}
 }
 
@@ -37802,6 +37829,14 @@ export function readVAEArchitecture(bytes: Uint8Array): VAEArchitecture {
 		Object.hasOwn(record, 'use_post_quant_conv') && record['use_post_quant_conv'] !== null
 			? readJSONMember(record, 'use_post_quant_conv', isBoolean, subject)
 			: true
+	const pre =
+		Object.hasOwn(record, 'use_quant_conv') && record['use_quant_conv'] !== null
+			? readJSONMember(record, 'use_quant_conv', isBoolean, subject)
+			: undefined
+	const padded =
+		Object.hasOwn(record, 'down_block_padded') && record['down_block_padded'] !== null
+			? readJSONMember(record, 'down_block_padded', isBoolean, subject)
+			: undefined
 	return {
 		channels,
 		out,
@@ -37813,6 +37848,8 @@ export function readVAEArchitecture(bytes: Uint8Array): VAEArchitecture {
 		layers: stages.map(() => layersPerBlock + 1),
 		attention,
 		post,
+		...(pre === undefined ? {} : { pre }),
+		...(padded === undefined ? {} : { padded }),
 	}
 }
 
@@ -38592,27 +38629,89 @@ export function normalizeVAETensorName(
 		name.startsWith('cond_stage_model.') ||
 		name.startsWith('model.diffusion_model.') ||
 		name.startsWith('diffusion_model.') ||
-		name.startsWith('text_model.') ||
-		name.startsWith('encoder.') ||
-		name.startsWith('first_stage_model.encoder.') ||
-		name.startsWith('quant_conv.') ||
-		name.startsWith('first_stage_model.quant_conv.') ||
-		name.startsWith('taesd_encoder.')
+		name.startsWith('text_model.')
 	) {
 		return undefined
 	}
 	const stripped = name.startsWith('first_stage_model.')
 		? name.slice('first_stage_model.'.length)
 		: name
+	const isEncoderKey =
+		stripped.startsWith('encoder.') ||
+		stripped.startsWith('quant_conv.') ||
+		stripped.startsWith('taesd_encoder.')
+	if (isEncoderKey && architecture.encoder !== true) {
+		return undefined
+	}
 	if (architecture.tiny === true) {
 		if (
 			stripped === 'decoder.conv_in.weight' ||
 			stripped === 'decoder.conv_in.bias' ||
 			stripped === 'decoder.conv_out.weight' ||
 			stripped === 'decoder.conv_out.bias' ||
-			stripped.startsWith('decoder.up_blocks.')
+			stripped.startsWith('decoder.up_blocks.') ||
+			stripped === 'encoder.conv_in.weight' ||
+			stripped === 'encoder.conv_in.bias' ||
+			stripped === 'encoder.conv_out.weight' ||
+			stripped === 'encoder.conv_out.bias' ||
+			stripped.startsWith('encoder.down_blocks.')
 		) {
 			return stripped
+		}
+		const tinyEncMatch = /^(?:taesd_)?encoder\.layers\.(\d+)\.(.+)$/u.exec(stripped)
+		if (tinyEncMatch !== null) {
+			const targetIdx = Number(tinyEncMatch[1])
+			const tail = tinyEncMatch[2] ?? ''
+			if (targetIdx === 0 && (tail === 'weight' || tail === 'bias')) {
+				return `encoder.conv_in.${tail}`
+			}
+			const encLayers = architecture.layers.toReversed()
+			const walked = encLayers.reduce<{
+				readonly cursor: number
+				readonly found: string | undefined
+			}>(
+				(state, blockCount, s) => {
+					if (state.found !== undefined) return state
+					const start = s === 0 ? state.cursor : state.cursor + 1
+					if (s > 0 && state.cursor === targetIdx && (tail === 'weight' || tail === 'bias')) {
+						return {
+							cursor: start,
+							found: `encoder.down_blocks.${s - 1}.downsamplers.0.conv.${tail}`,
+						}
+					}
+					return Array.from({ length: blockCount }).reduce<typeof state>(
+						(inner, _ignored, l) => {
+							if (inner.found !== undefined) return inner
+							if (inner.cursor === targetIdx) {
+								const prefix = `encoder.down_blocks.${s}.resnets.${l}`
+								if (tail === 'conv.0.weight' || tail === 'conv.0.bias') {
+									return { cursor: inner.cursor + 1, found: `${prefix}.conv1.${tail.slice(7)}` }
+								}
+								if (tail === 'conv.2.weight' || tail === 'conv.2.bias') {
+									return { cursor: inner.cursor + 1, found: `${prefix}.conv2.${tail.slice(7)}` }
+								}
+								if (tail === 'conv.4.weight' || tail === 'conv.4.bias') {
+									return { cursor: inner.cursor + 1, found: `${prefix}.conv3.${tail.slice(7)}` }
+								}
+								if (tail === 'skip.weight' || tail === 'skip.bias') {
+									return {
+										cursor: inner.cursor + 1,
+										found: `${prefix}.conv_shortcut.${tail.slice(5)}`,
+									}
+								}
+							}
+							return { cursor: inner.cursor + 1, found: undefined }
+						},
+						{ cursor: start, found: undefined },
+					)
+				},
+				{ cursor: 1, found: undefined },
+			)
+			if (walked.found !== undefined) return walked.found
+			if (walked.cursor === targetIdx && (tail === 'weight' || tail === 'bias')) {
+				return `encoder.conv_out.${tail}`
+			}
+			return undefined
 		}
 		const tinyMatch = /^(taesd_)?decoder\.layers\.(\d+)\.(.+)$/u.exec(stripped)
 		if (tinyMatch === null) return undefined
@@ -38673,23 +38772,42 @@ export function normalizeVAETensorName(
 		}
 		return undefined
 	}
-	if (stripped === 'post_quant_conv.weight' || stripped === 'post_quant_conv.bias') return stripped
+	if (
+		stripped === 'post_quant_conv.weight' ||
+		stripped === 'post_quant_conv.bias' ||
+		stripped === 'quant_conv.weight' ||
+		stripped === 'quant_conv.bias'
+	) {
+		return stripped
+	}
 	if (
 		stripped === 'decoder.conv_in.weight' ||
 		stripped === 'decoder.conv_in.bias' ||
 		stripped === 'decoder.conv_out.weight' ||
 		stripped === 'decoder.conv_out.bias' ||
 		stripped === 'decoder.conv_norm_out.weight' ||
-		stripped === 'decoder.conv_norm_out.bias'
+		stripped === 'decoder.conv_norm_out.bias' ||
+		stripped === 'encoder.conv_in.weight' ||
+		stripped === 'encoder.conv_in.bias' ||
+		stripped === 'encoder.conv_out.weight' ||
+		stripped === 'encoder.conv_out.bias' ||
+		stripped === 'encoder.conv_norm_out.weight' ||
+		stripped === 'encoder.conv_norm_out.bias'
 	) {
 		return stripped
 	}
 	if (stripped === 'decoder.norm_out.weight' || stripped === 'decoder.norm_out.bias') {
 		return `decoder.conv_norm_out.${stripped.slice('decoder.norm_out.'.length)}`
 	}
-	const midAttnMatch = /^decoder\.(?:mid_block\.attentions\.0|mid\.attn_1)\.(.+)$/u.exec(stripped)
+	if (stripped === 'encoder.norm_out.weight' || stripped === 'encoder.norm_out.bias') {
+		return `encoder.conv_norm_out.${stripped.slice('encoder.norm_out.'.length)}`
+	}
+	const midAttnMatch = /^(decoder|encoder)\.(?:mid_block\.attentions\.0|mid\.attn_1)\.(.+)$/u.exec(
+		stripped,
+	)
 	if (midAttnMatch !== null) {
-		const tail = midAttnMatch[1] ?? ''
+		const side = midAttnMatch[1] ?? 'decoder'
+		const tail = midAttnMatch[2] ?? ''
 		const mapped =
 			/^(group_norm|norm|to_q|query|q|to_k|key|k|to_v|value|v|to_out\.0|to_out|proj_out)\.(weight|bias)$/u.exec(
 				tail,
@@ -38707,15 +38825,15 @@ export function normalizeVAETensorName(
 						: part === 'to_v' || part === 'value' || part === 'v'
 							? 'to_v'
 							: 'to_out'
-		return `decoder.mid_block.attentions.0.${canonical}.${kind}`
+		return `${side}.mid_block.attentions.0.${canonical}.${kind}`
 	}
-	const midResMatch = /^decoder\.(?:mid_block\.resnets\.(0|1)|mid\.block_(1|2))\.(.+)$/u.exec(
-		stripped,
-	)
+	const midResMatch =
+		/^(decoder|encoder)\.(?:mid_block\.resnets\.(0|1)|mid\.block_(1|2))\.(.+)$/u.exec(stripped)
 	if (midResMatch !== null) {
-		const idx = midResMatch[1] !== undefined ? Number(midResMatch[1]) : Number(midResMatch[2]) - 1
-		const tail = (midResMatch[3] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
-		return `decoder.mid_block.resnets.${idx}.${tail}`
+		const side = midResMatch[1] ?? 'decoder'
+		const idx = midResMatch[2] !== undefined ? Number(midResMatch[2]) : Number(midResMatch[3]) - 1
+		const tail = (midResMatch[4] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
+		return `${side}.mid_block.resnets.${idx}.${tail}`
 	}
 	const hfUpRes = /^decoder\.up_blocks\.(\d+)\.resnets\.(\d+)\.(.+)$/u.exec(stripped)
 	if (hfUpRes !== null) {
@@ -38724,6 +38842,27 @@ export function normalizeVAETensorName(
 	}
 	if (/^decoder\.up_blocks\.\d+\.upsamplers\.0\.conv\.(weight|bias)$/u.test(stripped)) {
 		return stripped
+	}
+	const hfDownRes = /^encoder\.down_blocks\.(\d+)\.resnets\.(\d+)\.(.+)$/u.exec(stripped)
+	if (hfDownRes !== null) {
+		const tail = (hfDownRes[3] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
+		return `encoder.down_blocks.${hfDownRes[1]}.resnets.${hfDownRes[2]}.${tail}`
+	}
+	if (/^encoder\.down_blocks\.\d+\.downsamplers\.0\.conv\.(weight|bias)$/u.test(stripped)) {
+		return stripped
+	}
+	const ldmDownBlock = /^encoder\.down\.(\d+)\.block\.(\d+)\.(.+)$/u.exec(stripped)
+	if (ldmDownBlock !== null) {
+		const stageIdx = Number(ldmDownBlock[1])
+		if (stageIdx < 0 || stageIdx >= architecture.stages.length) return undefined
+		const tail = (ldmDownBlock[3] ?? '').replace(/^nin_shortcut\./u, 'conv_shortcut.')
+		return `encoder.down_blocks.${stageIdx}.resnets.${ldmDownBlock[2]}.${tail}`
+	}
+	const ldmDownSample = /^encoder\.down\.(\d+)\.downsample\.conv\.(weight|bias)$/u.exec(stripped)
+	if (ldmDownSample !== null) {
+		const stageIdx = Number(ldmDownSample[1])
+		if (stageIdx < 0 || stageIdx >= architecture.stages.length) return undefined
+		return `encoder.down_blocks.${stageIdx}.downsamplers.0.conv.${ldmDownSample[2]}`
 	}
 	const ldmUpBlock = /^decoder\.up\.(\d+)\.block\.(\d+)\.(.+)$/u.exec(stripped)
 	if (ldmUpBlock !== null) {
@@ -38798,7 +38937,17 @@ export function inferDiffuserArchitecture(
 			tensor.name.includes('.attn.in_proj_weight'),
 	)
 	const clipLayerIndices = tensors.flatMap((tensor) => {
-		const match = /(?:encoder\.layers|transformer\.resblocks)\.(\d+)\./u.exec(tensor.name)
+		if (
+			tensor.name.startsWith('taesd_encoder.') ||
+			tensor.name.startsWith('taesd_decoder.') ||
+			tensor.name.startsWith('first_stage_model.')
+		) {
+			return []
+		}
+		const match =
+			/(?:^|\.)(?:encoder\.layers|transformer\.resblocks)\.(\d+)\.(?:self_attn|layer_norm|mlp|attn|ln_)/u.exec(
+				tensor.name,
+			)
 		return match === null ? [] : [Number(match[1])]
 	})
 	const clipLayers = clipLayerIndices.length === 0 ? 0 : Math.max(...clipLayerIndices) + 1
@@ -38866,8 +39015,11 @@ export function inferDiffuserArchitecture(
 					!tensor.name.startsWith('first_stage_model.') &&
 					!tensor.name.startsWith('text_model.') &&
 					!tensor.name.startsWith('taesd_decoder.') &&
+					!tensor.name.startsWith('taesd_encoder.') &&
 					!tensor.name.startsWith('decoder.') &&
-					!tensor.name.startsWith('encoder.'),
+					!tensor.name.startsWith('encoder.') &&
+					!tensor.name.startsWith('quant_conv.') &&
+					!tensor.name.startsWith('post_quant_conv.'),
 			)
 			.map((tensor) => {
 				const key = tensor.name.startsWith('model.diffusion_model.')
@@ -38879,6 +39031,7 @@ export function inferDiffuserArchitecture(
 			}),
 	)
 	const convInShape = unetShapes.get('conv_in.weight') ?? unetShapes.get('input_blocks.0.0.weight')
+	const convOutShape = unetShapes.get('conv_out.weight') ?? unetShapes.get('out.2.weight')
 	const time1Shape =
 		unetShapes.get('time_embedding.linear_1.weight') ?? unetShapes.get('time_embed.0.weight')
 	if (
@@ -38893,7 +39046,19 @@ export function inferDiffuserArchitecture(
 		)
 	}
 	const unetModel = convInShape[0] ?? 0
-	const unetChannels = convInShape[1] ?? 0
+	const unetInChannels = convInShape[1] ?? 0
+	const unetOutChannels =
+		convOutShape !== undefined && convOutShape.length === 4
+			? (convOutShape[0] ?? unetInChannels)
+			: unetInChannels
+	if (unetInChannels !== unetOutChannels && unetInChannels !== 2 * unetOutChannels + 1) {
+		throw new InferError(
+			`Cannot infer UNet architecture: conv_in channels ${unetInChannels} are incompatible with conv_out channels ${unetOutChannels}.`,
+			{ code: 'FORMAT', context: { inputs: unetInChannels, channels: unetOutChannels } },
+		)
+	}
+	const unetChannels = unetOutChannels
+	const unetInputs = unetInChannels === unetOutChannels ? undefined : unetInChannels
 	const unetTime = time1Shape[0] ?? 0
 	const guidanceShape =
 		unetShapes.get('time_embedding.cond_proj.weight') ??
@@ -39109,6 +39274,7 @@ export function inferDiffuserArchitecture(
 				}
 			: {}),
 		...(unetGuidance === undefined ? {} : { guidance: unetGuidance }),
+		...(unetInputs === undefined ? {} : { inputs: unetInputs }),
 	}
 	const rawMetaPrediction =
 		metadata === undefined
@@ -39256,6 +39422,12 @@ export function inferDiffuserArchitecture(
 				code: 'FORMAT',
 			})
 		}
+		const hasTinyEncoder = tensors.some(
+			(tensor) =>
+				tensor.name === 'taesd_encoder.layers.0.weight' ||
+				tensor.name === 'encoder.layers.0.weight' ||
+				tensor.name === 'encoder.conv_in.weight',
+		)
 		const vae: VAEArchitecture = {
 			channels: firstWeight[1] ?? 4,
 			out: lastWeight[0] ?? 3,
@@ -39268,6 +39440,7 @@ export function inferDiffuserArchitecture(
 			attention: false,
 			post: false,
 			tiny: true,
+			...(hasTinyEncoder ? { encoder: true } : {}),
 		}
 		return { clip, unet, vae, schedule }
 	}
@@ -39277,7 +39450,14 @@ export function inferDiffuserArchitecture(
 				(tensor) =>
 					tensor.name.startsWith('first_stage_model.') ||
 					tensor.name.startsWith('decoder.') ||
-					tensor.name.startsWith('post_quant_conv.'),
+					tensor.name.startsWith('post_quant_conv.') ||
+					tensor.name.startsWith('encoder.conv_') ||
+					tensor.name.startsWith('encoder.down_') ||
+					tensor.name.startsWith('encoder.down.') ||
+					tensor.name.startsWith('encoder.mid_') ||
+					tensor.name.startsWith('encoder.mid.') ||
+					tensor.name.startsWith('encoder.norm_out.') ||
+					tensor.name.startsWith('quant_conv.'),
 			)
 			.map((tensor) => {
 				const key = tensor.name.startsWith('first_stage_model.')
@@ -39364,6 +39544,7 @@ export function inferDiffuserArchitecture(
 			: vaeMin >= 4 && vaeStages.every((c) => c % 4 === 0)
 				? 4
 				: 1
+	const hasKLEncoder = vaeShapes.has('encoder.conv_in.weight')
 	const vae: VAEArchitecture = {
 		channels: vaeConvIn[1] ?? 4,
 		out: vaeConvOut[0] ?? 3,
@@ -39377,6 +39558,13 @@ export function inferDiffuserArchitecture(
 			vaeShapes.has('decoder.mid_block.attentions.0.group_norm.weight') ||
 			vaeShapes.has('decoder.mid.attn_1.norm.weight'),
 		post: vaeShapes.has('post_quant_conv.weight'),
+		...(hasKLEncoder
+			? {
+					encoder: true,
+					pre: vaeShapes.has('quant_conv.weight'),
+					padded: false,
+				}
+			: {}),
 	}
 	return { clip, unet, vae, schedule }
 }
@@ -39440,7 +39628,7 @@ export function computeDiffuserLayout(
 	)
 	const maxUNetIn = Math.max(architecture.unet.model, maxUNetStage * 2)
 	const maxVAE = Math.max(
-		architecture.vae.channels,
+		architecture.vae.channels * 2,
 		architecture.vae.out,
 		...architecture.vae.stages,
 	)
@@ -39449,7 +39637,7 @@ export function computeDiffuserLayout(
 		architecture.unet.time,
 		architecture.unet.context,
 		architecture.unet.guidance ?? 0,
-		architecture.unet.channels * 9,
+		(architecture.unet.inputs ?? architecture.unet.channels) * 9,
 		maxAttnInner,
 		maxUNetIn * 9,
 		maxVAE * 9,
@@ -39553,6 +39741,16 @@ export function checkDiffuserWeights(
 		throw new InferError(
 			`UNet latent channel count ${unet.channels} does not match VAE latent channel count ${vae.channels}.`,
 			{ code: 'FORMAT', context: { unet: unet.channels, vae: vae.channels } },
+		)
+	}
+	if (
+		unet.inputs !== undefined &&
+		unet.inputs !== unet.channels &&
+		unet.inputs !== 2 * unet.channels + 1
+	) {
+		throw new InferError(
+			`UNet input channel count ${unet.inputs} must equal ${unet.channels} or ${2 * unet.channels + 1}.`,
+			{ code: 'FORMAT', context: { inputs: unet.inputs, channels: unet.channels } },
 		)
 	}
 	if (unet.stages.length === 0) {
@@ -39981,7 +40179,7 @@ export function checkDiffuserWeights(
 			name: 'conv_in.weight',
 			kind: 'conv3x3',
 			rows: unet.model,
-			columns: unet.channels,
+			columns: unet.inputs ?? unet.channels,
 			required: true,
 		},
 		{
@@ -40723,7 +40921,385 @@ export function checkDiffuserWeights(
 					},
 				]
 
-	const specs = [...clipSpecs, ...unetSpecs, ...vaeSpecs]
+	const encStages = vae.stages.toReversed()
+	const encLayers =
+		vae.tiny === true
+			? vae.layers.toReversed()
+			: vae.layers.toReversed().map((count) => Math.max(1, count - 1))
+	const encC0 = encStages[0] ?? 0
+	const encCLast = encStages[encStages.length - 1] ?? encC0
+	const vaeEncWalk = encStages.reduce<{
+		readonly current: number
+		readonly blocks: ReadonlyArray<readonly [prefix: string, inC: number, outC: number]>
+		readonly downs: ReadonlyArray<readonly [prefix: string, inC: number, outC: number]>
+	}>(
+		(acc, stageC, s) => {
+			const blockCount = encLayers[s] ?? 1
+			const afterBlocks = Array.from({ length: blockCount }).reduce<typeof acc>(
+				(prev, _unused, l) => ({
+					current: stageC,
+					blocks: [...prev.blocks, [`encoder.down_blocks.${s}.resnets.${l}`, prev.current, stageC]],
+					downs: prev.downs,
+				}),
+				acc,
+			)
+			if (s >= encStages.length - 1) return afterBlocks
+			const nextOut =
+				vae.tiny === true ? (encStages[s + 1] ?? afterBlocks.current) : afterBlocks.current
+			return {
+				current: nextOut,
+				blocks: afterBlocks.blocks,
+				downs: [
+					...afterBlocks.downs,
+					[`encoder.down_blocks.${s}.downsamplers.0.conv`, afterBlocks.current, nextOut],
+				],
+			}
+		},
+		{ current: encC0, blocks: [], downs: [] },
+	)
+	const vaeEncoderSpecs: ReadonlyArray<{
+		readonly map: ReadonlyMap<string, DiffuserTensor>
+		readonly name: string
+		readonly kind: 'vector' | 'matrix' | 'linear1x1' | 'conv3x3'
+		readonly rows: number
+		readonly columns: number
+		readonly required: boolean
+	}> =
+		vae.encoder !== true
+			? []
+			: vae.tiny === true
+				? [
+						{
+							map: weights.vae,
+							name: 'encoder.conv_in.weight',
+							kind: 'conv3x3',
+							rows: encC0,
+							columns: vae.out,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: 'encoder.conv_in.bias',
+							kind: 'vector',
+							rows: 1,
+							columns: encC0,
+							required: false,
+						},
+						...vaeEncWalk.blocks.flatMap(([prefix, inC, outC]) => [
+							{
+								map: weights.vae,
+								name: `${prefix}.conv1.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: inC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv1.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv2.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: outC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv2.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv3.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: outC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv3.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv_shortcut.weight`,
+								kind: 'linear1x1' as const,
+								rows: outC,
+								columns: inC,
+								required: inC !== outC,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv_shortcut.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+						]),
+						...vaeEncWalk.downs.flatMap(([prefix, inC, outC]) => [
+							{
+								map: weights.vae,
+								name: `${prefix}.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: inC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+						]),
+						{
+							map: weights.vae,
+							name: 'encoder.conv_out.weight',
+							kind: 'conv3x3',
+							rows: vae.channels,
+							columns: vaeEncWalk.current,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: 'encoder.conv_out.bias',
+							kind: 'vector',
+							rows: 1,
+							columns: vae.channels,
+							required: false,
+						},
+					]
+				: [
+						{
+							map: weights.vae,
+							name: 'encoder.conv_in.weight',
+							kind: 'conv3x3',
+							rows: encC0,
+							columns: vae.out,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: 'encoder.conv_in.bias',
+							kind: 'vector',
+							rows: 1,
+							columns: encC0,
+							required: false,
+						},
+						...[
+							...vaeEncWalk.blocks,
+							['encoder.mid_block.resnets.0', encCLast, encCLast] as const,
+							['encoder.mid_block.resnets.1', encCLast, encCLast] as const,
+						].flatMap(([prefix, inC, outC]) => [
+							{
+								map: weights.vae,
+								name: `${prefix}.norm1.weight`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: inC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.norm1.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: inC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv1.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: inC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv1.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.norm2.weight`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.norm2.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv2.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: outC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv2.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv_shortcut.weight`,
+								kind: 'linear1x1' as const,
+								rows: outC,
+								columns: inC,
+								required: inC !== outC,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.conv_shortcut.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+						]),
+						...vaeEncWalk.downs.flatMap(([prefix, inC, outC]) => [
+							{
+								map: weights.vae,
+								name: `${prefix}.weight`,
+								kind: 'conv3x3' as const,
+								rows: outC,
+								columns: inC,
+								required: true,
+							},
+							{
+								map: weights.vae,
+								name: `${prefix}.bias`,
+								kind: 'vector' as const,
+								rows: 1,
+								columns: outC,
+								required: false,
+							},
+						]),
+						...(vae.attention
+							? [
+									{
+										map: weights.vae,
+										name: 'encoder.mid_block.attentions.0.group_norm.weight',
+										kind: 'vector' as const,
+										rows: 1,
+										columns: encCLast,
+										required: true,
+									},
+									{
+										map: weights.vae,
+										name: 'encoder.mid_block.attentions.0.group_norm.bias',
+										kind: 'vector' as const,
+										rows: 1,
+										columns: encCLast,
+										required: true,
+									},
+									...(['to_q', 'to_k', 'to_v', 'to_out'] as const).flatMap((proj) => [
+										{
+											map: weights.vae,
+											name: `encoder.mid_block.attentions.0.${proj}.weight`,
+											kind: 'linear1x1' as const,
+											rows: encCLast,
+											columns: encCLast,
+											required: true,
+										},
+										{
+											map: weights.vae,
+											name: `encoder.mid_block.attentions.0.${proj}.bias`,
+											kind: 'vector' as const,
+											rows: 1,
+											columns: encCLast,
+											required: false,
+										},
+									]),
+								]
+							: []),
+						{
+							map: weights.vae,
+							name: 'encoder.conv_norm_out.weight',
+							kind: 'vector',
+							rows: 1,
+							columns: encCLast,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: 'encoder.conv_norm_out.bias',
+							kind: 'vector',
+							rows: 1,
+							columns: encCLast,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: 'encoder.conv_out.weight',
+							kind: 'conv3x3',
+							rows: vae.channels * 2,
+							columns: encCLast,
+							required: true,
+						},
+						{
+							map: weights.vae,
+							name: 'encoder.conv_out.bias',
+							kind: 'vector',
+							rows: 1,
+							columns: vae.channels * 2,
+							required: false,
+						},
+						...(vae.pre === true
+							? [
+									{
+										map: weights.vae,
+										name: 'quant_conv.weight',
+										kind: 'linear1x1' as const,
+										rows: vae.channels * 2,
+										columns: vae.channels * 2,
+										required: true,
+									},
+									{
+										map: weights.vae,
+										name: 'quant_conv.bias',
+										kind: 'vector' as const,
+										rows: 1,
+										columns: vae.channels * 2,
+										required: false,
+									},
+								]
+							: []),
+					]
+
+	const specs = [...clipSpecs, ...unetSpecs, ...vaeSpecs, ...vaeEncoderSpecs]
 
 	for (const spec of specs) {
 		const tensor = spec.map.get(spec.name)
@@ -41404,6 +41980,28 @@ export async function loadDiffuserSource(
 		const [rawClip, clipChunks] = await readDiffuserComponent(source.clip, signal)
 		const [rawUNet, unetChunks] = await readDiffuserComponent(source.unet, signal)
 		const [rawVAE, vaeChunks] = await readDiffuserComponent(source.vae, signal)
+		const hasVAEEncoder = rawVAE.some(
+			(tensor) =>
+				tensor.name === 'encoder.conv_in.weight' ||
+				tensor.name === 'first_stage_model.encoder.conv_in.weight' ||
+				tensor.name === 'encoder.layers.0.weight' ||
+				tensor.name === 'taesd_encoder.layers.0.weight',
+		)
+		const hasQuantConv = rawVAE.some(
+			(tensor) =>
+				tensor.name === 'quant_conv.weight' ||
+				tensor.name === 'first_stage_model.quant_conv.weight',
+		)
+		const resolvedVAE: VAEArchitecture = !hasVAEEncoder
+			? vae
+			: vae.tiny === true
+				? { ...vae, encoder: true }
+				: {
+						...vae,
+						encoder: true,
+						pre: vae.pre ?? hasQuantConv,
+						padded: vae.padded ?? false,
+					}
 		const digestChunks: readonly Uint8Array[] = [
 			clipConfigBytes,
 			...clipChunks,
@@ -41419,7 +42017,7 @@ export async function loadDiffuserSource(
 			new DataView(header.buffer).setBigUint64(0, BigInt(chunk.length), true)
 			return updateSHA256(updateSHA256(state, header), chunk)
 		}, SHA256_START)
-		const architecture: DiffuserArchitecture = { clip, unet, vae, schedule }
+		const architecture: DiffuserArchitecture = { clip, unet, vae: resolvedVAE, schedule }
 		const [context, weights] = packDiffuserWeights(
 			architecture,
 			rawClip,
@@ -42224,6 +42822,24 @@ export function checkDiffuserRequest(
 				{ negative: typeof request.negative },
 				request.negative === undefined || isString(request.negative),
 				'negative prompt must be a string when supplied',
+			],
+			[
+				{ image: request.image !== undefined },
+				request.image === undefined || isRaster(request.image),
+				'image must be a valid Raster when supplied',
+			],
+			[
+				{ mask: request.mask !== undefined, image: request.image !== undefined },
+				request.mask === undefined || (request.image !== undefined && isRaster(request.mask)),
+				request.image === undefined && request.mask !== undefined
+					? 'mask requires image to be supplied'
+					: 'mask must be a valid Raster when supplied',
+			],
+			[
+				{ strength: request.strength },
+				request.strength === undefined ||
+					(isFiniteNumber(request.strength) && request.strength >= 0 && request.strength <= 1),
+				`strength ${String(request.strength)} must be a finite number in [0, 1]`,
 			],
 			[
 				{ width, limit, stride },
@@ -43251,4 +43867,929 @@ export function readDiffuserShards(
 		)
 	}
 	return perShard.flatMap((entry) => entry.tensors)
+}
+
+/**
+ * Checks a `DiffuserAdapterOptions` record for a SHA-256 digest, an optional finite scale, and a
+ * non-empty list of valid `DiffuserAdapterPair` entries with distinct `(target, name)` slots.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when any field or pair fails validation.
+ *
+ * @param options - The diffusion adapter options to check
+ *
+ * @example
+ * ```ts
+ * checkDiffuserAdapterOptions({ digest: 'a'.repeat(64), pairs })
+ * ```
+ */
+export function checkDiffuserAdapterOptions(options: DiffuserAdapterOptions): void {
+	if (!isString(options.digest) || !SHA256_PATTERN.test(options.digest)) {
+		throw new InferError(
+			`A diffuser adapter needs a 64-character lowercase SHA-256 digest; it received ${quoteFaultText(String(options.digest))}.`,
+			{ code: 'ARGUMENT', context: { digest: options.digest } },
+		)
+	}
+	if (options.scale !== undefined && !isFiniteNumber(options.scale)) {
+		throw new InferError(
+			`A diffuser adapter needs a finite scale; it received ${renderNumber(options.scale)}.`,
+			{ code: 'ARGUMENT', context: { scale: options.scale } },
+		)
+	}
+	if (!isArray(options.pairs) || options.pairs.length === 0) {
+		throw new InferError('A diffuser adapter needs at least one low-rank LoRA pair.', {
+			code: 'ARGUMENT',
+			context: { pairs: isArray(options.pairs) ? options.pairs.length : 0 },
+		})
+	}
+	for (const pair of options.pairs) {
+		if (!isDiffuserAdapterPair(pair)) {
+			throw new InferError(
+				'A diffuser adapter pair failed shape, target, or finite-weight validation.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+	}
+	const duplicate = options.pairs.find(
+		(pair, index) =>
+			options.pairs.findIndex(
+				(other) => other.target === pair.target && other.name === pair.name,
+			) !== index,
+	)
+	if (duplicate !== undefined) {
+		throw new InferError(
+			`A diffuser adapter holds duplicate pairs for ${quoteFaultText(duplicate.name)} on ${duplicate.target}.`,
+			{ code: 'ARGUMENT', context: { target: duplicate.target, name: duplicate.name } },
+		)
+	}
+}
+
+/**
+ * Checks a `DiffuserLatent` against a model's VAE channel count and maximum pixel `limit`.
+ *
+ * @remarks
+ * Thrown with the `ARGUMENT` code when `latent` fails `isDiffuserLatent`, its `channels` disagrees
+ * with `architecture.vae.channels`, or its decoded pixel dimensions exceed `limit`.
+ *
+ * @param latent - The diffusion latent to check
+ * @param architecture - The diffusion model architecture
+ * @param limit - The maximum output side length in pixels
+ *
+ * @example
+ * ```ts
+ * checkDiffuserLatent(latent, architecture, 512)
+ * ```
+ */
+export function checkDiffuserLatent(
+	latent: DiffuserLatent,
+	architecture: DiffuserArchitecture,
+	limit: number,
+): void {
+	if (!isPositiveInteger(limit)) {
+		throw new InferError(
+			`A diffuser refuses this latent: limit ${String(limit)} must be a positive integer.`,
+			{ code: 'ARGUMENT', context: { limit } },
+		)
+	}
+	if (!isDiffuserLatent(latent)) {
+		throw new InferError(
+			'A diffuser refuses this latent: expected positive dimensions and finite Float32Array samples.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const vaeFactor = 2 ** Math.max(0, architecture.vae.stages.length - 1)
+	const pixelWidth = latent.width * vaeFactor
+	const pixelHeight = latent.height * vaeFactor
+	checkFaults(
+		[
+			[
+				{ channels: latent.channels, expected: architecture.vae.channels },
+				latent.channels === architecture.vae.channels,
+				`latent channels ${latent.channels} must match VAE channels ${architecture.vae.channels}`,
+			],
+			[
+				{ width: pixelWidth, limit },
+				pixelWidth <= limit,
+				`decoded width ${pixelWidth} exceeds limit ${limit}`,
+			],
+			[
+				{ height: pixelHeight, limit },
+				pixelHeight <= limit,
+				`decoded height ${pixelHeight} exceeds limit ${limit}`,
+			],
+		],
+		(named) => `A diffuser refuses this latent: ${named}.`,
+	)
+}
+
+/**
+ * Maps a raw Kohya or Diffusers/PEFT diffusion LoRA tensor stem to its canonical `[target, name]`
+ * weight key pair, or returns `undefined` when unrecognized or outside single-CLIP SD1/SD2 scope.
+ *
+ * @param name - The raw LoRA tensor stem without `.lora_down`/`.lora_up`/`.alpha` suffix
+ * @returns The canonical `[target, name]` weight pair, or `undefined` when unrecognized
+ *
+ * @example
+ * ```ts
+ * normalizeDiffuserAdapterKey('lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q')
+ * // ['unet', 'down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q.weight']
+ * ```
+ */
+export function normalizeDiffuserAdapterKey(
+	name: string,
+): readonly [target: DiffuserAdapterTarget, name: string] | undefined {
+	if (!isNonEmptyString(name)) return undefined
+	if (name.startsWith('lora_te2_') || name.startsWith('text_encoder_2.')) return undefined
+	if (name.startsWith('lora_te_') || name.startsWith('lora_te1_')) {
+		const body = name.startsWith('lora_te1_')
+			? name.slice('lora_te1_'.length)
+			: name.slice('lora_te_'.length)
+		const match =
+			/^(?:text_model_)?encoder_layers_(\d+)_(?:self_attn_(q_proj|k_proj|v_proj|out_proj)|mlp_(fc1|fc2))$/u.exec(
+				body,
+			)
+		if (match === null) return undefined
+		const layer = match[1] ?? ''
+		const attn = match[2]
+		if (attn !== undefined) return ['clip', `encoder.layers.${layer}.self_attn.${attn}.weight`]
+		const mlp = match[3]
+		if (mlp !== undefined) return ['clip', `encoder.layers.${layer}.mlp.${mlp}.weight`]
+		return undefined
+	}
+	if (name.startsWith('lora_unet_')) {
+		const body = name.slice('lora_unet_'.length)
+		if (body === 'conv_in' || body === 'conv_out') return ['unet', `${body}.weight`]
+		if (body === 'time_embedding_linear_1') return ['unet', 'time_embedding.linear_1.weight']
+		if (body === 'time_embedding_linear_2') return ['unet', 'time_embedding.linear_2.weight']
+		if (body === 'time_embedding_cond_proj') return ['unet', 'time_embedding.cond_proj.weight']
+		const stageMatch = /^(?:(down_blocks|up_blocks)_(\d+)|(mid_block))_(.+)$/u.exec(body)
+		if (stageMatch === null) return undefined
+		const stagePrefix =
+			stageMatch[3] !== undefined ? 'mid_block' : `${stageMatch[1] ?? ''}.${stageMatch[2] ?? ''}`
+		const tail = stageMatch[4] ?? ''
+		const attnMatch = /^attentions_(\d+)_(.+)$/u.exec(tail)
+		if (attnMatch !== null) {
+			const attnIdx = attnMatch[1] ?? ''
+			const attnTail = attnMatch[2] ?? ''
+			if (attnTail === 'proj_in' || attnTail === 'proj_out') {
+				return ['unet', `${stagePrefix}.attentions.${attnIdx}.${attnTail}.weight`]
+			}
+			const tbMatch = /^transformer_blocks_(\d+)_(.+)$/u.exec(attnTail)
+			if (tbMatch === null) return undefined
+			const tbIdx = tbMatch[1] ?? ''
+			const tbTail = tbMatch[2] ?? ''
+			const qkvMatch = /^attn(1|2)_to_(q|k|v)$/u.exec(tbTail)
+			if (qkvMatch !== null) {
+				return [
+					'unet',
+					`${stagePrefix}.attentions.${attnIdx}.transformer_blocks.${tbIdx}.attn${qkvMatch[1] ?? ''}.to_${qkvMatch[2] ?? ''}.weight`,
+				]
+			}
+			const outMatch = /^attn(1|2)_to_out_0$/u.exec(tbTail)
+			if (outMatch !== null) {
+				return [
+					'unet',
+					`${stagePrefix}.attentions.${attnIdx}.transformer_blocks.${tbIdx}.attn${outMatch[1] ?? ''}.to_out.0.weight`,
+				]
+			}
+			if (tbTail === 'ff_net_0_proj') {
+				return [
+					'unet',
+					`${stagePrefix}.attentions.${attnIdx}.transformer_blocks.${tbIdx}.ff.net.0.proj.weight`,
+				]
+			}
+			if (tbTail === 'ff_net_2') {
+				return [
+					'unet',
+					`${stagePrefix}.attentions.${attnIdx}.transformer_blocks.${tbIdx}.ff.net.2.weight`,
+				]
+			}
+			return undefined
+		}
+		const resMatch = /^resnets_(\d+)_(conv1|conv2|conv_shortcut|time_emb_proj)$/u.exec(tail)
+		if (resMatch !== null) {
+			return ['unet', `${stagePrefix}.resnets.${resMatch[1] ?? ''}.${resMatch[2] ?? ''}.weight`]
+		}
+		if (tail === 'downsamplers_0_conv') {
+			return ['unet', `${stagePrefix}.downsamplers.0.conv.weight`]
+		}
+		if (tail === 'upsamplers_0_conv') {
+			return ['unet', `${stagePrefix}.upsamplers.0.conv.weight`]
+		}
+		return undefined
+	}
+	const unpeft = name.startsWith('base_model.model.')
+		? name.slice('base_model.model.'.length)
+		: name
+	if (
+		unpeft.startsWith('text_encoder.') ||
+		unpeft.startsWith('text_encoder_1.') ||
+		unpeft.startsWith('clip.') ||
+		unpeft.startsWith('text_model.') ||
+		unpeft.startsWith('cond_stage_model.')
+	) {
+		const stripped = unpeft.startsWith('text_encoder.')
+			? unpeft.slice('text_encoder.'.length)
+			: unpeft.startsWith('text_encoder_1.')
+				? unpeft.slice('text_encoder_1.'.length)
+				: unpeft.startsWith('clip.')
+					? unpeft.slice('clip.'.length)
+					: unpeft
+		const withWeight = stripped.endsWith('.weight') ? stripped : `${stripped}.weight`
+		const canonical = normalizeCLIPTensorName(withWeight)
+		return canonical === undefined ? undefined : ['clip', canonical]
+	}
+	const unetRaw = unpeft.startsWith('unet.') ? unpeft.slice('unet.'.length) : unpeft
+	const unetNoProc = unetRaw
+		.replace(/\.processor\.to_out_lora$/u, '.to_out.0')
+		.replace(/\.processor\.(to_[qkv])_lora$/u, '.$1')
+		.replace(/\.processor\./u, '.')
+		.replace(/_lora$/u, '')
+		.replace(/\.(attn[12])\.to_out$/u, '.$1.to_out.0')
+	const unetWeight = unetNoProc.endsWith('.weight') ? unetNoProc : `${unetNoProc}.weight`
+	if (
+		unetWeight === 'conv_in.weight' ||
+		unetWeight === 'conv_out.weight' ||
+		unetWeight === 'time_embedding.linear_1.weight' ||
+		unetWeight === 'time_embedding.linear_2.weight' ||
+		unetWeight === 'time_embedding.cond_proj.weight' ||
+		/^(?:down_blocks\.\d+|up_blocks\.\d+|mid_block)\.(?:resnets\.\d+\.(?:conv1|conv2|conv_shortcut|time_emb_proj)|downsamplers\.0\.conv|upsamplers\.0\.conv|attentions\.\d+\.(?:proj_in|proj_out|transformer_blocks\.\d+\.(?:attn[12]\.(?:to_[qkv]|to_out\.0)|ff\.net\.(?:0\.proj|2))))\.weight$/u.test(
+			unetWeight,
+		)
+	) {
+		return ['unet', unetWeight]
+	}
+	return undefined
+}
+
+/**
+ * Reads a diffusion LoRA safetensors checkpoint through a byte source and returns validated
+ * `DiffuserAdapterOptions` widened to single precision.
+ *
+ * @remarks
+ * Supports both Kohya (`lora_unet_*` / `lora_te_*` / `lora_te1_*` with `.lora_down.weight`,
+ * `.lora_up.weight`, and 0D/1D `.alpha` scalars) and Diffusers/PEFT (`.lora_A.weight` /
+ * `.lora_B.weight`, `.lora.down.weight` / `.lora.up.weight`, and `processor.*_lora.{down,up}.weight`)
+ * checkpoints over 2D linear and 4D Conv2D weights in `F32`, `F16`, or `BF16`. Rejects
+ * asynchronously with `ARGUMENT` on invalid inputs, `ABORT` when `input.signal` aborts, and
+ * `FORMAT` on malformed safetensors headers, unpaired weights, or non-finite values.
+ *
+ * @param source - The diffusion LoRA safetensors byte source
+ * @param input - Optional scale, fallback alpha, and abort signal
+ * @returns The parsed adapter options ready for `new DiffuserAdapter(...)`
+ *
+ * @example
+ * ```ts
+ * const options = await readDiffuserAdapter(new MemorySource(bytes))
+ * options.pairs.length > 0 // true
+ * ```
+ */
+export async function readDiffuserAdapter(
+	source: ByteSourceInterface,
+	input?: DiffuserAdapterInput,
+): Promise<DiffuserAdapterOptions> {
+	if (!isByteSource(source)) {
+		throw new InferError('A diffuser adapter source must satisfy ByteSourceInterface.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const resolved = resolveOptions(
+		input,
+		{
+			scale: optionalOption(isNumber),
+			alpha: optionalOption(isNumber),
+			signal: optionalOption(isTimeoutSignal),
+		} satisfies OptionFieldsFor<DiffuserAdapterInput>,
+		{
+			door: 'readDiffuserAdapter',
+			refuse: (fault) => {
+				const cause = optionFaultToError(fault, 'readDiffuserAdapter')
+				return new InferError(cause.message, {
+					code: 'ARGUMENT',
+					...(fault.key === undefined ? {} : { context: { field: fault.key } }),
+					cause,
+				})
+			},
+			check: (candidate) => {
+				if (candidate.scale !== undefined && !isFiniteNumber(candidate.scale)) {
+					throw new InferError(
+						`A diffuser adapter needs a finite scale; it received ${renderNumber(candidate.scale)}.`,
+						{ code: 'ARGUMENT', context: { scale: candidate.scale } },
+					)
+				}
+				if (candidate.alpha !== undefined && !isPositiveNumber(candidate.alpha)) {
+					throw new InferError(
+						`A diffuser adapter needs a positive finite alpha; it received ${renderNumber(candidate.alpha)}.`,
+						{ code: 'ARGUMENT', context: { alpha: candidate.alpha } },
+					)
+				}
+			},
+		},
+	)
+	checkSignal(resolved.signal, 'The diffuser adapter load')
+	const bytes = await source.read(0, source.size, resolved.signal)
+	const digest = await digestBytes(bytes)
+	checkSignal(resolved.signal, 'The diffuser adapter load')
+	if (bytes.length < 8) {
+		throw new InferError(
+			`The safetensors adapter holds ${bytes.length} bytes, fewer than its 8-byte header length.`,
+			{ code: 'FORMAT', context: { size: bytes.length } },
+		)
+	}
+	const headerBytesLength = new DataView(
+		bytes.buffer,
+		bytes.byteOffset,
+		bytes.byteLength,
+	).getBigUint64(0, true)
+	if (headerBytesLength > BigInt(Math.min(SAFETENSORS_HEADER_LIMIT, bytes.length - 8))) {
+		throw new InferError(
+			`The safetensors adapter header declares ${headerBytesLength} bytes, past the file or limit.`,
+			{ code: 'FORMAT', context: { length: String(headerBytesLength) } },
+		)
+	}
+	const start = 8 + Number(headerBytesLength)
+	const text = decodeUTF8(bytes.subarray(8, start))
+	if (text === undefined) {
+		throw new InferError('The safetensors adapter header is not well-formed UTF-8.', {
+			code: 'FORMAT',
+		})
+	}
+	const available = bytes.length - start
+	const json = readJSONRecord(text, 'safetensors adapter header')
+	const rawEntries = Object.entries(json)
+		.filter(([name]) => name !== '__metadata__')
+		.map(([name, entry]) => {
+			const subject = `safetensors adapter entry ${quoteFaultText(name)}`
+			if (!isRecord(entry)) {
+				throw new InferError(`The ${subject} is not an object.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			const dtype = readJSONMember(
+				entry,
+				'dtype',
+				(value): value is keyof typeof SAFETENSORS_BYTES =>
+					isString(value) && Object.hasOwn(SAFETENSORS_BYTES, value),
+				subject,
+			)
+			const shape = readJSONMember(entry, 'shape', isIntegerList, subject)
+			const [first, last] = readJSONMember(
+				entry,
+				'data_offsets',
+				(value): value is readonly number[] => isIntegerList(value) && value.length === 2,
+				subject,
+			)
+			const begin = first ?? 0
+			const end = last ?? 0
+			const expected = computeElements(shape) * SAFETENSORS_BYTES[dtype]
+			if (begin < 0 || begin > end || end > available || end - begin !== expected) {
+				throw new InferError(
+					`The ${subject} spans data bytes ${begin} to ${end}; its ${dtype} shape [${shape.join(', ')}] needs ${expected} bytes within ${available} bytes.`,
+					{ code: 'FORMAT', context: { name, begin, end, available } },
+				)
+			}
+			return { name, dtype, shape, begin, end, slice: bytes.subarray(start + begin, start + end) }
+		})
+	const sortedSpans = rawEntries.toSorted(
+		(left, right) => left.begin - right.begin || left.end - right.end,
+	)
+	const overlap = sortedSpans.find(
+		(current, index) => index > 0 && (sortedSpans[index - 1]?.end ?? 0) > current.begin,
+	)
+	if (overlap !== undefined) {
+		throw new InferError(
+			`The safetensors adapter entry ${quoteFaultText(overlap.name)} overlaps the entry before it.`,
+			{ code: 'FORMAT', context: { name: overlap.name } },
+		)
+	}
+	const classified = rawEntries.flatMap((entry) => {
+		const roleMatch =
+			/^(.+)\.(?:(lora_down\.weight|lora_A\.weight|lora\.down\.weight)|(lora_up\.weight|lora_B\.weight|lora\.up\.weight)|(alpha))$/u.exec(
+				entry.name,
+			) ?? /^(.+_lora)\.(?:(down\.weight)|(up\.weight))$/u.exec(entry.name)
+		if (roleMatch === null) {
+			if (entry.name.startsWith('lora_te2_') || entry.name.startsWith('text_encoder_2.')) {
+				return []
+			}
+			throw new InferError(`Unsupported diffusion LoRA tensor ${quoteFaultText(entry.name)}.`, {
+				code: 'FORMAT',
+				context: { name: entry.name },
+			})
+		}
+		const stem = roleMatch[1] ?? ''
+		const role: 'down' | 'up' | 'alpha' =
+			roleMatch[2] !== undefined ? 'down' : roleMatch[3] !== undefined ? 'up' : 'alpha'
+		const mapped = normalizeDiffuserAdapterKey(stem)
+		if (mapped === undefined) return []
+		const [target, canonical] = mapped
+		return [{ key: `${target}:${canonical}`, target, canonical, role, entry }]
+	})
+	const uniqueKeys = [...new Set(classified.map((entry) => entry.key))]
+	if (uniqueKeys.length === 0) {
+		throw new InferError(
+			'The diffusion LoRA checkpoint contains no supported CLIP or UNet pairs.',
+			{
+				code: 'FORMAT',
+			},
+		)
+	}
+	const pairs: readonly DiffuserAdapterPair[] = uniqueKeys.map((key) => {
+		const group = classified.filter((entry) => entry.key === key)
+		const downs = group.filter((entry) => entry.role === 'down')
+		const ups = group.filter((entry) => entry.role === 'up')
+		const alphas = group.filter((entry) => entry.role === 'alpha')
+		const first = group[0]
+		if (downs.length !== 1 || ups.length !== 1 || alphas.length > 1 || first === undefined) {
+			throw new InferError(
+				`Diffusion LoRA slot ${quoteFaultText(key)} must hold one down tensor, one up tensor, and at most one alpha scalar.`,
+				{
+					code: 'FORMAT',
+					context: { key, downs: downs.length, ups: ups.length, alphas: alphas.length },
+				},
+			)
+		}
+		const downEntry = downs[0]?.entry
+		const upEntry = ups[0]?.entry
+		if (downEntry === undefined || upEntry === undefined) {
+			throw new InferError(`Diffusion LoRA slot ${quoteFaultText(key)} is incomplete.`, {
+				code: 'FORMAT',
+				context: { key },
+			})
+		}
+		if (
+			!literalOf(SAFETENSORS_FORMATS)(downEntry.dtype) ||
+			!literalOf(SAFETENSORS_FORMATS)(upEntry.dtype)
+		) {
+			throw new InferError(
+				`Diffusion LoRA slot ${quoteFaultText(key)} carries unsupported weight dtype (${downEntry.dtype}, ${upEntry.dtype}).`,
+				{ code: 'FORMAT', context: { key, down: downEntry.dtype, up: upEntry.dtype } },
+			)
+		}
+		const downShape = downEntry.shape
+		const upShape = upEntry.shape
+		const is2D = downShape.length === 2 && upShape.length === 2
+		const is4D =
+			downShape.length === 4 && upShape.length === 4 && upShape[2] === 1 && upShape[3] === 1
+		if (!is2D && !is4D) {
+			throw new InferError(
+				`Diffusion LoRA slot ${quoteFaultText(key)} carries unsupported shapes [${downShape.join(', ')}] and [${upShape.join(', ')}].`,
+				{ code: 'FORMAT', context: { key } },
+			)
+		}
+		const rank = downShape[0] ?? 0
+		const upRank = upShape[1] ?? 0
+		const rows = upShape[0] ?? 0
+		const columns = is2D
+			? (downShape[1] ?? 0)
+			: (downShape[1] ?? 0) * (downShape[2] ?? 0) * (downShape[3] ?? 0)
+		if (
+			!isPositiveInteger(rank) ||
+			rank !== upRank ||
+			!isPositiveInteger(rows) ||
+			!isPositiveInteger(columns)
+		) {
+			throw new InferError(
+				`Diffusion LoRA slot ${quoteFaultText(key)} has mismatched rank or non-positive extents.`,
+				{ code: 'FORMAT', context: { key, rank, upRank, rows, columns } },
+			)
+		}
+		const down = widenTensor(downEntry.slice, downEntry.dtype)
+		const up = widenTensor(upEntry.slice, upEntry.dtype)
+		if (!down.every(Number.isFinite) || !up.every(Number.isFinite)) {
+			throw new InferError(
+				`Diffusion LoRA slot ${quoteFaultText(key)} holds non-finite weight values.`,
+				{ code: 'FORMAT', context: { key } },
+			)
+		}
+		const alphaEntry = alphas[0]?.entry
+		if (alphaEntry !== undefined && computeElements(alphaEntry.shape) !== 1) {
+			throw new InferError(
+				`Diffusion LoRA alpha ${quoteFaultText(alphaEntry.name)} must hold a single scalar value.`,
+				{ code: 'FORMAT', context: { name: alphaEntry.name } },
+			)
+		}
+		if (
+			alphaEntry !== undefined &&
+			alphaEntry.dtype !== 'F32' &&
+			alphaEntry.dtype !== 'F16' &&
+			alphaEntry.dtype !== 'BF16' &&
+			alphaEntry.dtype !== 'F64' &&
+			alphaEntry.dtype !== 'I32' &&
+			alphaEntry.dtype !== 'I64'
+		) {
+			throw new InferError(
+				`Diffusion LoRA alpha ${quoteFaultText(alphaEntry.name)} uses unsupported dtype ${alphaEntry.dtype}.`,
+				{ code: 'FORMAT', context: { name: alphaEntry.name, dtype: alphaEntry.dtype } },
+			)
+		}
+		const alphaView =
+			alphaEntry === undefined
+				? undefined
+				: new DataView(
+						alphaEntry.slice.buffer,
+						alphaEntry.slice.byteOffset,
+						alphaEntry.slice.byteLength,
+					)
+		const readAlpha =
+			alphaEntry === undefined || alphaView === undefined
+				? (resolved.alpha ?? rank)
+				: alphaEntry.dtype === 'F32'
+					? alphaView.getFloat32(0, true)
+					: alphaEntry.dtype === 'F16'
+						? widenHalf(alphaView.getUint16(0, true))
+						: alphaEntry.dtype === 'BF16'
+							? (widenTensor(alphaEntry.slice, 'BF16')[0] ?? Number.NaN)
+							: alphaEntry.dtype === 'F64'
+								? alphaView.getFloat64(0, true)
+								: alphaEntry.dtype === 'I32'
+									? alphaView.getInt32(0, true)
+									: Number(alphaView.getBigInt64(0, true))
+		if (!isPositiveNumber(readAlpha)) {
+			throw new InferError(
+				`Diffusion LoRA slot ${quoteFaultText(key)} resolved non-positive alpha ${renderNumber(readAlpha)}.`,
+				{ code: 'FORMAT', context: { key, alpha: readAlpha } },
+			)
+		}
+		return {
+			target: first.target,
+			name: first.canonical,
+			rows,
+			columns,
+			rank,
+			alpha: readAlpha,
+			down,
+			up,
+		}
+	})
+	return {
+		digest,
+		pairs,
+		...pickDefined({ scale: resolved.scale }),
+	}
+}
+
+/**
+ * Merges one or more diffusion LoRA adapters into packed CLIP and UNet weights without mutating
+ * the input memory or weight maps.
+ *
+ * @remarks
+ * Validates every adapter and verifies every pair against `weights.clip` or `weights.unet` even
+ * when `adapter.scale === 0`, refusing missing target tensors or mismatched shapes with `BINDING`.
+ * When no adapter has a non-zero scale, returns `[context, weights]` untouched (`0`-LSB). Active
+ * pairs accumulate in `Float64` (accounting for OHWI vs OIHW 3x3 convolution weight order) and
+ * re-quantize once back into each tensor's original `GGUFFormat`, requiring `0 B` extra VRAM and
+ * `0` extra GPU dispatches.
+ *
+ * @param context - The base packed diffusion context
+ * @param weights - The base packed diffusion weight maps
+ * @param adapters - The diffusion LoRA adapters to merge
+ * @returns The merged `[context, weights]` pair
+ *
+ * @example
+ * ```ts
+ * const [mergedContext, mergedWeights] = mergeDiffuserAdapters(context, weights, [adapter])
+ * mergedWeights.length === weights.length // true
+ * ```
+ */
+export function mergeDiffuserAdapters(
+	context: DiffuserContext,
+	weights: DiffuserWeights,
+	adapters: readonly DiffuserAdapterInterface[],
+): readonly [context: DiffuserContext, weights: DiffuserWeights] {
+	if (!isRecord(context) || !(context.memory instanceof WebAssembly.Memory)) {
+		throw new InferError('Merging diffuser adapters requires a valid DiffuserContext.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (!isRecord(weights) || !isMap(weights.clip) || !isMap(weights.unet) || !isMap(weights.vae)) {
+		throw new InferError('Merging diffuser adapters requires valid DiffuserWeights.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (!isArray(adapters)) {
+		throw new InferError('Merging diffuser adapters requires an adapter array.', {
+			code: 'ARGUMENT',
+		})
+	}
+	for (const adapter of adapters) {
+		if (!isDiffuserAdapter(adapter)) {
+			throw new InferError('Each diffuser adapter must satisfy DiffuserAdapterInterface.', {
+				code: 'ARGUMENT',
+			})
+		}
+		checkDiffuserAdapterOptions({
+			digest: adapter.digest,
+			pairs: adapter.pairs,
+			scale: adapter.scale,
+		})
+		for (const pair of adapter.pairs) {
+			const map = pair.target === 'clip' ? weights.clip : weights.unet
+			const baseTensor = map.get(pair.name)
+			if (baseTensor === undefined) {
+				throw new InferError(
+					`Diffusion LoRA pair ${quoteFaultText(pair.name)} targets a missing ${pair.target} tensor.`,
+					{ code: 'BINDING', context: { target: pair.target, name: pair.name } },
+				)
+			}
+			if (baseTensor.rows !== pair.rows || baseTensor.columns !== pair.columns) {
+				throw new InferError(
+					`Diffusion LoRA pair ${quoteFaultText(pair.name)} has shape [${pair.rows}, ${pair.columns}]; the ${pair.target} base tensor is [${baseTensor.rows}, ${baseTensor.columns}].`,
+					{
+						code: 'BINDING',
+						context: {
+							target: pair.target,
+							name: pair.name,
+							rows: pair.rows,
+							columns: pair.columns,
+							expectedRows: baseTensor.rows,
+							expectedColumns: baseTensor.columns,
+						},
+					},
+				)
+			}
+		}
+	}
+	const activePairs = adapters
+		.filter((adapter) => adapter.scale !== 0)
+		.flatMap((adapter) =>
+			adapter.pairs.map((pair) => ({
+				key: `${pair.target}:${pair.name}`,
+				scale: adapter.scale,
+				pair,
+			})),
+		)
+	if (activePairs.length === 0) return [context, weights]
+	const uniqueSlots = [...new Set(activePairs.map((entry) => entry.key))]
+	const sourceBytes = new Uint8Array(context.memory.buffer)
+	const patches = uniqueSlots
+		.flatMap((slot) => {
+			const entries = activePairs.filter((entry) => entry.key === slot)
+			const first = entries[0]
+			if (first === undefined) return []
+			const map = first.pair.target === 'clip' ? weights.clip : weights.unet
+			const tensor = map.get(first.pair.name)
+			if (tensor === undefined) return []
+			const baseSlice = sourceBytes.subarray(tensor.offset, tensor.offset + tensor.bytes)
+			const base = widenTensor(baseSlice, tensor.format)
+			const { rows, columns } = tensor
+			const kh = tensor.shape.length === 4 ? (tensor.shape[1] ?? 1) : 1
+			const kw = tensor.shape.length === 4 ? (tensor.shape[2] ?? 1) : 1
+			const ic = tensor.shape.length === 4 ? (tensor.shape[3] ?? 1) : columns
+			const isSpatialConv = tensor.shape.length === 4 && (kh > 1 || kw > 1)
+			const merged = new Float32Array(rows * columns)
+			for (let oc = 0; oc < rows; oc += 1) {
+				const rowOffset = oc * columns
+				for (let col = 0; col < columns; col += 1) {
+					const oihwCol = isSpatialConv
+						? ((col % ic) * kh + Math.floor(Math.floor(col / ic) / kw)) * kw +
+							(Math.floor(col / ic) % kw)
+						: col
+					let sum = base[rowOffset + col] ?? 0
+					for (let e = 0; e < entries.length; e += 1) {
+						const entry = entries[e]
+						if (entry === undefined) continue
+						const { pair, scale } = entry
+						const factor = scale * (pair.alpha / pair.rank)
+						const upBase = oc * pair.rank
+						for (let r = 0; r < pair.rank; r += 1) {
+							sum += factor * (pair.up[upBase + r] ?? 0) * (pair.down[r * columns + oihwCol] ?? 0)
+						}
+					}
+					merged[rowOffset + col] = Math.fround(sum)
+				}
+			}
+			if (tensor.format === 'F32') {
+				return [
+					{
+						offset: tensor.offset,
+						bytes: tensor.bytes,
+						encoded: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+					},
+				]
+			}
+			if (tensor.format === 'F16') {
+				const encoded = new Uint8Array(merged.length * 2)
+				const u16 = new Uint16Array(encoded.buffer)
+				const u32 = new Uint32Array(merged.buffer, merged.byteOffset, merged.length)
+				for (let i = 0; i < merged.length; i += 1) {
+					u16[i] = narrowHalf(u32[i] ?? 0)
+				}
+				return [{ offset: tensor.offset, bytes: tensor.bytes, encoded }]
+			}
+			if (tensor.format === 'BF16') {
+				const encoded = new Uint8Array(merged.length * 2)
+				const u16 = new Uint16Array(encoded.buffer)
+				const u32 = new Uint32Array(merged.buffer, merged.byteOffset, merged.length)
+				for (let i = 0; i < merged.length; i += 1) {
+					const bits = u32[i] ?? 0
+					u16[i] =
+						(bits & 0x7fff_ffff) > 0x7f80_0000
+							? ((bits >>> 16) | 0x0040) & 0xffff
+							: ((bits + 0x7fff + ((bits >>> 16) & 1)) >>> 16) & 0xffff
+				}
+				return [{ offset: tensor.offset, bytes: tensor.bytes, encoded }]
+			}
+			return [
+				{
+					offset: tensor.offset,
+					bytes: tensor.bytes,
+					encoded: quantizeTensor(merged, tensor.format),
+				},
+			]
+		})
+		.toSorted((left, right) => left.offset - right.offset)
+	const pages = Math.max(1, Math.ceil(sourceBytes.byteLength / MEMORY_PAGE))
+	const nextMemory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+	const targetBytes = new Uint8Array(nextMemory.buffer)
+	const endCursor = patches.reduce((cursor, patch) => {
+		if (
+			patch.offset < cursor ||
+			patch.encoded.byteLength !== patch.bytes ||
+			patch.offset + patch.bytes > sourceBytes.byteLength
+		) {
+			throw new InferError(
+				`Merged diffuser adapter tensor span [${patch.offset}, ${patch.offset + patch.bytes}) overlaps or exceeds weight memory.`,
+				{ code: 'FORMAT', context: { offset: patch.offset, bytes: patch.bytes, cursor } },
+			)
+		}
+		if (patch.offset > cursor) {
+			targetBytes.set(sourceBytes.subarray(cursor, patch.offset), cursor)
+		}
+		targetBytes.set(patch.encoded, patch.offset)
+		return patch.offset + patch.bytes
+	}, 0)
+	if (endCursor < sourceBytes.byteLength) {
+		targetBytes.set(sourceBytes.subarray(endCursor), endCursor)
+	}
+	return [{ ...context, memory: nextMemory }, weights]
+}
+
+/**
+ * Resizes and normalizes an 8-bit RGB raster into NHWC single-precision VAE encoder input values
+ * (`[0, 1]` when `tiny` is `true`, `[-1, 1]` when `tiny` is `false`).
+ *
+ * @remarks
+ * Validates `image` through `@orkestrel/image` `checkRaster` (mapping `ImageError` to `InferError`
+ * with the `ARGUMENT` code) and resizes through `resizeRasterBicubic` when dimensions differ from
+ * `[width, height]`.
+ *
+ * @param image - The source 8-bit RGB raster
+ * @param width - The target width in pixels
+ * @param height - The target height in pixels
+ * @param tiny - If `true`, maps samples to `[0, 1]`; if `false`, maps samples to `[-1, 1]`
+ * @returns The NHWC `[height, width, 3]` normalized `Float32Array`
+ *
+ * @example
+ * ```ts
+ * prepareDiffuserImage(raster, 512, 512, false).length // 512 * 512 * 3
+ * ```
+ */
+export function prepareDiffuserImage(
+	image: Raster,
+	width: number,
+	height: number,
+	tiny: boolean,
+): Float32Array<ArrayBuffer> {
+	try {
+		checkRaster(image)
+		if (!isPositiveInteger(width) || !isPositiveInteger(height) || !isBoolean(tiny)) {
+			throw new InferError(
+				`Diffusion image preparation requires positive width (${String(width)}), height (${String(height)}), and boolean tiny flag.`,
+				{ code: 'ARGUMENT', context: { width, height, tiny } },
+			)
+		}
+		const resized =
+			image.width === width && image.height === height
+				? image
+				: resizeRasterBicubic(image, width, height)
+		const total = width * height * 3
+		const output = new Float32Array(total)
+		for (let i = 0; i < total; i += 1) {
+			const unit = (resized.samples[i] ?? 0) / 255
+			output[i] = Math.fround(tiny ? unit : unit * 2 - 1)
+		}
+		return output
+	} catch (error) {
+		if (isImageError(error)) {
+			throw new InferError(error.message, {
+				code: 'ARGUMENT',
+				...(error.context === undefined ? {} : { context: error.context }),
+				cause: error,
+			})
+		}
+		throw error
+	}
+}
+
+/**
+ * Resizes and binarizes an 8-bit RGB inpainting mask raster into a single-channel `[height, width]`
+ * float mask (`1` where repainted, `0` where preserved) using exact box-area averaging.
+ *
+ * @remarks
+ * Validates `mask` through `@orkestrel/image` `checkRaster` (mapping `ImageError` to `InferError`
+ * with the `ARGUMENT` code). Each output cell averages RGB luminance `(R + G + B) / 3` across its
+ * exact source box and thresholds at `>= 128` (`1` = repaint, `0` = preserve).
+ *
+ * @param mask - The source 8-bit RGB mask raster
+ * @param width - The target spatial width
+ * @param height - The target spatial height
+ * @returns The `[height, width]` float mask of length `width * height`
+ *
+ * @example
+ * ```ts
+ * prepareDiffuserMask(mask, 64, 64).length // 4096
+ * ```
+ */
+export function prepareDiffuserMask(
+	mask: Raster,
+	width: number,
+	height: number,
+): Float32Array<ArrayBuffer> {
+	try {
+		checkRaster(mask)
+	} catch (error) {
+		if (isImageError(error)) {
+			throw new InferError(error.message, { code: 'ARGUMENT', cause: error })
+		}
+		throw error
+	}
+	if (!isPositiveInteger(width) || !isPositiveInteger(height)) {
+		throw new InferError(
+			`Diffusion mask preparation requires positive width (${String(width)}) and height (${String(height)}).`,
+			{ code: 'ARGUMENT', context: { width, height } },
+		)
+	}
+	const srcW = mask.width
+	const srcH = mask.height
+	const samples = mask.samples
+	const output = new Float32Array(width * height)
+	for (let ty = 0; ty < height; ty += 1) {
+		const y0 = (ty * srcH) / height
+		const y1 = ((ty + 1) * srcH) / height
+		const syStart = Math.floor(y0)
+		const syEnd = Math.min(srcH, Math.ceil(y1))
+		for (let tx = 0; tx < width; tx += 1) {
+			const x0 = (tx * srcW) / width
+			const x1 = ((tx + 1) * srcW) / width
+			const sxStart = Math.floor(x0)
+			const sxEnd = Math.min(srcW, Math.ceil(x1))
+			let sum = 0
+			let area = 0
+			for (let sy = syStart; sy < syEnd; sy += 1) {
+				const wy = Math.min(sy + 1, y1) - Math.max(sy, y0)
+				for (let sx = sxStart; sx < sxEnd; sx += 1) {
+					const wx = Math.min(sx + 1, x1) - Math.max(sx, x0)
+					const weight = wy * wx
+					const idx = (sy * srcW + sx) * 3
+					const lum = ((samples[idx] ?? 0) + (samples[idx + 1] ?? 0) + (samples[idx + 2] ?? 0)) / 3
+					sum += lum * weight
+					area += weight
+				}
+			}
+			output[ty * width + tx] = area > 0 && sum / area >= 128 ? 1 : 0
+		}
+	}
+	return output
+}
+
+/**
+ * Computes the forward-diffusion `[state, noise]` coefficients at a discrete training `timestep`
+ * for image-to-image noising and inpainting latent blending.
+ *
+ * @remarks
+ * Divides `sqrt(alpha_t)` and `sqrt(1 - alpha_t)` by `input` (`1` for DDIM and LCM; `step.input`
+ * for Euler), yielding `[1, sigma_t]` in variance-exploding coordinates and `[sqrt(alpha_t),
+ * sqrt(1 - alpha_t)]` in variance-preserving coordinates. Thrown with the `ARGUMENT` code when
+ * `timestep` or `input` is out of range.
+ *
+ * @param options - The diffusion schedule options
+ * @param timestep - The integer training timestep in `0..options.timesteps - 1`
+ * @param input - Optional model input scale (`step.input`). Default: `1`
+ * @returns The `[state, noise]` multiplier pair
+ *
+ * @example
+ * ```ts
+ * const [state, noise] = computeDiffuserNoiseScale(scheduleOptions, 500)
+ * Math.hypot(state, noise) // ~1
+ * ```
+ */
+export function computeDiffuserNoiseScale(
+	options: DiffuserScheduleOptions,
+	timestep: number,
+	input = 1,
+): readonly [state: number, noise: number] {
+	const alphas = computeDiffuserAlphas(options)
+	if (
+		!isNonNegativeInteger(timestep) ||
+		timestep >= options.timesteps ||
+		!isPositiveNumber(input)
+	) {
+		throw new InferError(
+			`Noise scale requires timestep in 0..${options.timesteps - 1} (${String(timestep)}) and positive input scale (${String(input)}).`,
+			{ code: 'ARGUMENT', context: { timestep, timesteps: options.timesteps, input } },
+		)
+	}
+	const alpha = alphas[timestep] ?? 0
+	return [Math.sqrt(alpha) / input, Math.sqrt(1 - alpha) / input]
 }

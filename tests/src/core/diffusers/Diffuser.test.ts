@@ -1,17 +1,24 @@
 import type { DiffuserOptions, DiffuserProgress, DiffuserSchedule } from '@src/core'
-import { createPNGDecoder, createPNGEncoder } from '@orkestrel/image'
+import { createPNGDecoder, createPNGEncoder, isImageError } from '@orkestrel/image'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	CLIPTokenizer,
 	compileKernel,
+	computeDiffuserNoiseScale,
+	createDiffuser,
+	createDiffuserAdapter,
 	DIFFUSER_BAND_ROWS,
 	DIFFUSER_NOISE_STREAM,
 	DIFFUSER_STEP_STREAM,
 	Diffuser,
 	isDiffuser,
+	isDiffuserLatent,
+	isInferError,
 	loadDiffuserSource,
 	MemorySource,
 	packDiffuserWeights,
+	prepareDiffuserImage,
+	prepareDiffuserMask,
 	readDiffuserComponent,
 	readDiffuserSafetensors,
 	resolveDiffuserSchedule,
@@ -19,12 +26,17 @@ import {
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildDiffuserEncoderBundle,
 	buildDiffuserFixture,
+	buildDiffuserLoRASafetensors,
 	buildDiffuserTensorData,
 	buildFixtureSafetensors,
+	buildSyntheticMask,
+	buildSyntheticRaster,
 	computeReferenceCLIP,
 	computeReferenceUNet,
 	computeReferenceVAE,
+	computeReferenceVAEEncoder,
 	convertNCHWToRGB,
 	transposeSequenceToNCHW,
 } from '../../../setup.js'
@@ -1259,5 +1271,398 @@ describe('Diffuser', () => {
 		})
 		expect(first.raster.samples.some((sample) => sample !== 0)).toBe(true)
 		expect(Array.from(second.raster.samples)).not.toStrictEqual(Array.from(first.raster.samples))
+	})
+
+	it.for([
+		{ label: 'AutoencoderKL (shift=0)', variant: 'sd1' as const, shift: 0 },
+		{ label: 'AutoencoderKL (shift=0.1159)', variant: 'sd1' as const, shift: 0.1159 },
+		{ label: 'AutoencoderTiny (TAESD)', variant: 'sdxs' as const, shift: 0 },
+	])(
+		'encodes and decodes via VAE matching FP64 NCHW oracle across HF, GGUF, WASM, and TS for $label',
+		async ({ variant, shift }) => {
+			const bundle = buildDiffuserEncoderBundle(variant, 'F16', 53, { shift })
+			const wasmModule = requireValue(compileKernel(true, false), 'strict SIMD kernel')
+			const raster = buildSyntheticRaster(32, 32, 13)
+			const [hfLoaded, ggufLoaded] = await Promise.all([
+				loadDiffuserSource(bundle.source, 64, true),
+				loadDiffuserSource(new MemorySource(bundle.gguf), 64, true),
+			])
+			const [hfCtx, hfWeights, hfDigest, hfTok] = hfLoaded
+			const [ggufCtx, ggufWeights, ggufDigest, ggufTok] = ggufLoaded
+			expect(hfCtx.architecture.vae.encoder).toBe(true)
+			expect(ggufCtx.architecture.vae.encoder).toBe(true)
+
+			const wasmDiffuser = new Diffuser({
+				context: { ...hfCtx, module: wasmModule },
+				weights: hfWeights,
+				tokenizer: new CLIPTokenizer(requireValue(hfTok, 'hf tok')),
+				digest: hfDigest,
+			})
+			const tsDiffuser = new Diffuser({
+				context: hfCtx,
+				weights: hfWeights,
+				tokenizer: new CLIPTokenizer(requireValue(hfTok, 'hf tok')),
+				digest: hfDigest,
+			})
+			const ggufDiffuser = new Diffuser({
+				context: { ...ggufCtx, module: wasmModule },
+				weights: ggufWeights,
+				tokenizer: new CLIPTokenizer(requireValue(ggufTok, 'gguf tok')),
+				digest: ggufDigest,
+			})
+			onTestFinished(() => {
+				wasmDiffuser.destroy()
+				tsDiffuser.destroy()
+				ggufDiffuser.destroy()
+			})
+
+			const [wasmLatent, tsLatent, ggufLatent] = await Promise.all([
+				wasmDiffuser.encode(raster),
+				tsDiffuser.encode(raster),
+				ggufDiffuser.encode(raster),
+			])
+			expect(isDiffuserLatent(wasmLatent)).toBe(true)
+			expect([wasmLatent.width, wasmLatent.height, wasmLatent.channels]).toStrictEqual([4, 4, 4])
+			// WASM/TS float32 parity (within 1e-5) and HF/GGUF parity (accounting for GGUF default shift=0).
+			let maxWasmTsDiff = 0
+			let maxGgufDiff = 0
+			const shiftOffset = shift * bundle.architecture.vae.scale
+			for (let i = 0; i < wasmLatent.samples.length; i += 1) {
+				const w = wasmLatent.samples[i] ?? 0
+				maxWasmTsDiff = Math.max(maxWasmTsDiff, Math.abs(w - (tsLatent.samples[i] ?? 0)))
+				maxGgufDiff = Math.max(
+					maxGgufDiff,
+					Math.abs(w - ((ggufLatent.samples[i] ?? 0) - shiftOffset)),
+				)
+			}
+			expect(maxWasmTsDiff).toBeLessThan(1e-5)
+			expect(maxGgufDiff).toBeLessThan(1e-6)
+
+			// Compare against independent FP64 NCHW encoder oracle.
+			const refNCHW = computeReferenceVAEEncoder(
+				raster.samples,
+				32,
+				32,
+				bundle.architecture.vae,
+				bundle.weights.vae,
+			)
+			const plane = wasmLatent.width * wasmLatent.height
+			let maxErr = 0
+			for (let p = 0; p < plane; p += 1) {
+				for (let c = 0; c < wasmLatent.channels; c += 1) {
+					const actual = wasmLatent.samples[p * wasmLatent.channels + c] ?? 0
+					const expected = refNCHW[c * plane + p] ?? 0
+					maxErr = Math.max(maxErr, Math.abs(actual - expected))
+				}
+			}
+			expect(maxErr).toBeLessThan(2e-3)
+
+			// Decode matches FP64 NCHW decoder oracle.
+			const decoded = await wasmDiffuser.decode(wasmLatent)
+			expect([decoded.width, decoded.height]).toStrictEqual([32, 32])
+			const latentNCHW = transposeSequenceToNCHW(
+				Float64Array.from(wasmLatent.samples),
+				wasmLatent.channels,
+				plane,
+			)
+			const refRGB = convertNCHWToRGB(
+				computeReferenceVAE(latentNCHW, 4, 4, bundle.architecture.vae, bundle.weights.vae),
+				32,
+				32,
+				variant === 'sdxs',
+			)
+			let maxByteDiff = 0
+			for (let i = 0; i < refRGB.length; i += 1) {
+				maxByteDiff = Math.max(maxByteDiff, Math.abs((decoded.samples[i] ?? 0) - (refRGB[i] ?? 0)))
+			}
+			expect(maxByteDiff).toBeLessThanOrEqual(1)
+		},
+	)
+
+	it('rejects asynchronously from encode and decode on invalid inputs, aborts, destroyed instances, and decoder-only checkpoints', async () => {
+		const decoderOnly = buildDiffuserFixture('sd1', 'F16', 19)
+		const diffuser = await createDiffuser(decoderOnly.source, { limit: 64 })
+		onTestFinished(() => diffuser.destroy())
+		const raster = buildSyntheticRaster(32, 32, 3)
+
+		// Decoder-only checkpoint rejects encode with UNSUPPORTED.
+		await expect(diffuser.encode(raster)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+		await expect(
+			diffuser.generate({ prompt: 'a red apple', image: raster, width: 32, height: 32, steps: 2 }),
+		).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+
+		// Invalid raster dimensions / non-multiples / exceeding limit reject with ARGUMENT.
+		await expect(diffuser.encode(buildSyntheticRaster(30, 32, 3))).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await expect(diffuser.encode(buildSyntheticRaster(128, 32, 3))).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await expect(
+			diffuser.encode({ width: 32, height: 32, samples: new Uint8Array(10) }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		// Invalid latent rejects decode with ARGUMENT.
+		await expect(
+			diffuser.decode({ width: 4, height: 4, channels: 3, samples: new Float32Array(4 * 4 * 3) }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			diffuser.decode({
+				width: 16,
+				height: 16,
+				channels: 4,
+				samples: new Float32Array(16 * 16 * 4),
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		// Aborted signal rejects with ABORT.
+		const controller = new AbortController()
+		controller.abort()
+		await expect(diffuser.encode(raster, controller.signal)).rejects.toMatchObject({
+			code: 'ABORT',
+		})
+		await expect(
+			diffuser.decode(
+				{ width: 4, height: 4, channels: 4, samples: new Float32Array(4 * 4 * 4) },
+				controller.signal,
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+
+		// Destroyed diffuser rejects with DESTROYED.
+		diffuser.destroy()
+		await expect(diffuser.encode(raster)).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(
+			diffuser.decode({ width: 4, height: 4, channels: 4, samples: new Float32Array(4 * 4 * 4) }),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('runs img2img with strength slicing, strength=0 clean round-trip, image resizing, and unified noise scaling', async () => {
+		const bundle = buildDiffuserEncoderBundle('sd1', 'F16', 61)
+		const diffuser = await createDiffuser(bundle.source, { limit: 64 })
+		onTestFinished(() => diffuser.destroy())
+		const raster = buildSyntheticRaster(32, 32, 21)
+
+		// prepareDiffuserImage resizes mismatched rasters and maps ImageError to InferError('ARGUMENT').
+		const resized = prepareDiffuserImage(buildSyntheticRaster(16, 16, 21), 32, 32, false)
+		expect(resized).toHaveLength(32 * 32 * 3)
+		const badRasterErr = captureError(() =>
+			prepareDiffuserImage({ width: 4, height: 4, samples: new Uint8Array(1) }, 4, 4, false),
+		)
+		expect(isInferError(badRasterErr) ? badRasterErr.code : undefined).toBe('ARGUMENT')
+		const oversizeErr = captureError(() =>
+			prepareDiffuserImage(buildSyntheticRaster(4, 4, 1), 70_000, 4, false),
+		)
+		expect(isInferError(oversizeErr) ? oversizeErr.code : undefined).toBe('ARGUMENT')
+		expect(isInferError(oversizeErr) ? isImageError(oversizeErr.cause) : false).toBe(true)
+
+		// Unified computeDiffuserNoiseScale across Euler (input = sqrt(alpha)) and DDIM/LCM (input = 1).
+		const sched = bundle.architecture.schedule
+		const [ddimSig, ddimNoise] = computeDiffuserNoiseScale(sched, 500, 1)
+		expect(ddimSig * ddimSig + ddimNoise * ddimNoise).toBeCloseTo(1, 12)
+		const [eulerSig, eulerNoise] = computeDiffuserNoiseScale(sched, 500, ddimSig)
+		expect(eulerSig).toBeCloseTo(1, 12)
+		expect(eulerNoise).toBeCloseTo(ddimNoise / ddimSig, 12)
+
+		// strength === 0 performs 0 denoising steps and equals decode(encode(image)) bit-for-bit.
+		const directDecoded = await diffuser.decode(await diffuser.encode(raster))
+		const zeroResult = await diffuser.generate({
+			prompt: 'a red apple',
+			image: raster,
+			strength: 0,
+			width: 32,
+			height: 32,
+			steps: 4,
+			seed: 7,
+		})
+		expect(zeroResult.steps).toBe(0)
+		expect(Array.from(zeroResult.raster.samples)).toStrictEqual(Array.from(directDecoded.samples))
+
+		// strength = 0.5 slices 4 steps down to 2 steps and diverges from both strength=0 and txt2img.
+		const halfResult = await diffuser.generate({
+			prompt: 'a red apple',
+			image: raster,
+			strength: 0.5,
+			width: 32,
+			height: 32,
+			steps: 4,
+			seed: 7,
+		})
+		const txtResult = await diffuser.generate({
+			prompt: 'a red apple',
+			width: 32,
+			height: 32,
+			steps: 4,
+			seed: 7,
+		})
+		expect(halfResult.steps).toBe(2)
+		expect(Array.from(halfResult.raster.samples)).not.toStrictEqual(
+			Array.from(zeroResult.raster.samples),
+		)
+		expect(Array.from(halfResult.raster.samples)).not.toStrictEqual(
+			Array.from(txtResult.raster.samples),
+		)
+	})
+
+	it('performs 4-channel RePaint inpainting and 9-channel native inpainting UNet inference', async () => {
+		// prepareDiffuserMask exact box-area averaging + binarization.
+		const halfMask = buildSyntheticMask(32, 32, { x0: 16, y0: 0, x1: 32, y1: 32 })
+		const maskLatent = prepareDiffuserMask(halfMask, 4, 4)
+		expect(maskLatent).toHaveLength(16)
+		for (let y = 0; y < 4; y += 1) {
+			expect(maskLatent[y * 4 + 0]).toBe(0)
+			expect(maskLatent[y * 4 + 1]).toBe(0)
+			expect(maskLatent[y * 4 + 2]).toBe(1)
+			expect(maskLatent[y * 4 + 3]).toBe(1)
+		}
+
+		// 4-channel RePaint path.
+		const repaintBundle = buildDiffuserEncoderBundle('sd1', 'F16', 71)
+		const repaintDiffuser = await createDiffuser(repaintBundle.source, { limit: 64 })
+		onTestFinished(() => repaintDiffuser.destroy())
+		const image = buildSyntheticRaster(32, 32, 9)
+
+		// mask without image must reject with ARGUMENT.
+		await expect(
+			repaintDiffuser.generate({
+				prompt: 'a red apple',
+				mask: halfMask,
+				width: 32,
+				height: 32,
+				steps: 2,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		// All-black mask (0 everywhere) preserves the encoded reference latent through RePaint.
+		const blackMask = buildSyntheticMask(32, 32, { x0: 0, y0: 0, x1: 0, y1: 0 })
+		const whiteMask = buildSyntheticMask(32, 32, { x0: 0, y0: 0, x1: 32, y1: 32 })
+		const roundTrip = await repaintDiffuser.decode(await repaintDiffuser.encode(image))
+		const kept = await repaintDiffuser.generate({
+			prompt: 'a red apple',
+			image,
+			mask: blackMask,
+			strength: 0.75,
+			width: 32,
+			height: 32,
+			steps: 2,
+			seed: 13,
+		})
+		const repainted = await repaintDiffuser.generate({
+			prompt: 'a red apple',
+			image,
+			mask: whiteMask,
+			strength: 0.75,
+			width: 32,
+			height: 32,
+			steps: 2,
+			seed: 13,
+		})
+		const partial = await repaintDiffuser.generate({
+			prompt: 'a red apple',
+			image,
+			mask: halfMask,
+			strength: 0.75,
+			width: 32,
+			height: 32,
+			steps: 2,
+			seed: 13,
+		})
+		expect(Array.from(kept.raster.samples)).toStrictEqual(Array.from(roundTrip.samples))
+		expect(Array.from(repainted.raster.samples)).not.toStrictEqual(Array.from(roundTrip.samples))
+		expect(Array.from(partial.raster.samples)).not.toStrictEqual(Array.from(kept.raster.samples))
+		expect(Array.from(partial.raster.samples)).not.toStrictEqual(
+			Array.from(repainted.raster.samples),
+		)
+
+		// 9-channel native inpainting UNet across both HF safetensors and GGUF.
+		const inpaintBundle = buildDiffuserEncoderBundle('sd1', 'F16', 79, { inpaint: true })
+		const [hfInpaint, ggufInpaint] = await Promise.all([
+			createDiffuser(inpaintBundle.source, { limit: 64 }),
+			createDiffuser(new MemorySource(inpaintBundle.gguf), { limit: 64 }),
+		])
+		onTestFinished(() => {
+			hfInpaint.destroy()
+			ggufInpaint.destroy()
+		})
+		expect(hfInpaint.architecture.unet.inputs).toBe(9)
+		expect(ggufInpaint.architecture.unet.inputs).toBe(9)
+		const hfOut = await hfInpaint.generate({
+			prompt: 'a red apple',
+			image,
+			mask: halfMask,
+			strength: 0.75,
+			width: 32,
+			height: 32,
+			steps: 2,
+			seed: 17,
+		})
+		const ggufOut = await ggufInpaint.generate({
+			prompt: 'a red apple',
+			image,
+			mask: halfMask,
+			strength: 0.75,
+			width: 32,
+			height: 32,
+			steps: 2,
+			seed: 17,
+		})
+		expect(Array.from(ggufOut.raster.samples)).toStrictEqual(Array.from(hfOut.raster.samples))
+	})
+
+	it('applies CLIP and UNet LoRA adapters via createDiffuser and guarantees 0-LSB and identical digest at scale 0', async () => {
+		const bundle = buildDiffuserFixture('sd1', 'F16', 83)
+		const loraBytes = buildDiffuserLoRASafetensors([
+			{
+				prefix: 'lora_te_text_model_encoder_layers_0_self_attn_q_proj',
+				style: 'kohya',
+				shapeDown: [2, 16],
+				shapeUp: [16, 2],
+				down: Array.from({ length: 32 }, (_, i) => ((i % 5) - 2) / 4),
+				up: Array.from({ length: 32 }, (_, i) => ((i % 7) - 3) / 4),
+				alpha: 4,
+			},
+			{
+				prefix: 'lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q',
+				style: 'kohya',
+				shapeDown: [2, 8],
+				shapeUp: [8, 2],
+				down: Array.from({ length: 16 }, (_, i) => ((i % 3) - 1) / 2),
+				up: Array.from({ length: 16 }, (_, i) => ((i % 5) - 2) / 2),
+				alpha: 4,
+			},
+			{
+				prefix: 'lora_unet_down_blocks_0_resnets_0_conv1',
+				style: 'kohya',
+				shapeDown: [2, 8, 3, 3],
+				shapeUp: [8, 2, 1, 1],
+				down: Array.from({ length: 2 * 8 * 9 }, (_, i) => ((i % 9) - 4) / 8),
+				up: Array.from({ length: 16 }, (_, i) => ((i % 5) - 2) / 4),
+				alpha: 2,
+			},
+		])
+		const adapter = await createDiffuserAdapter(new MemorySource(loraBytes))
+		const [base, zeroAdapted, adapted] = await Promise.all([
+			createDiffuser(bundle.source, { limit: 64 }),
+			createDiffuser(bundle.source, { limit: 64, adapters: [adapter.scaled(0)] }),
+			createDiffuser(bundle.source, { limit: 64, adapters: [adapter] }),
+		])
+		onTestFinished(() => {
+			base.destroy()
+			zeroAdapted.destroy()
+			adapted.destroy()
+		})
+
+		expect(zeroAdapted.digest).toBe(base.digest)
+		expect(adapted.digest).not.toBe(base.digest)
+
+		const req = { prompt: 'a red apple', width: 32, height: 32, steps: 2, seed: 29 }
+		const [baseRes, zeroRes, adaptedRes] = await Promise.all([
+			base.generate(req),
+			zeroAdapted.generate(req),
+			adapted.generate(req),
+		])
+		expect(Array.from(zeroRes.raster.samples)).toStrictEqual(Array.from(baseRes.raster.samples))
+		expect(Array.from(adaptedRes.raster.samples)).not.toStrictEqual(
+			Array.from(baseRes.raster.samples),
+		)
 	})
 })

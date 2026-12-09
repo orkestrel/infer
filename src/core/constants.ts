@@ -16167,6 +16167,26 @@ export const DIFFUSER_LIMIT = 512
 export const DIFFUSER_BANK_LIMIT = 256 * 1024 * 1024
 
 /**
+ * Holds the default denoising strength for image-to-image and inpainting requests.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_STRENGTH // 0.8
+ * ```
+ */
+export const DIFFUSER_STRENGTH = 0.8
+
+/**
+ * Lists the diffusion pipeline components a LoRA adapter pair can target.
+ *
+ * @example
+ * ```ts
+ * DIFFUSER_ADAPTER_TARGETS.includes('unet') // true
+ * ```
+ */
+export const DIFFUSER_ADAPTER_TARGETS = Object.freeze(['clip', 'unet'] as const)
+
+/**
  * Lists the noise or target prediction conventions supported by diffusion schedules.
  *
  * @example
@@ -16210,6 +16230,7 @@ export const DIFFUSER_PROGRAMS = Object.freeze([
 	'attend',
 	'step',
 	'noise',
+	'blend',
 ] as const)
 
 /**
@@ -16426,6 +16447,17 @@ export const DIFFUSER_SHAPES = Object.freeze({
 		seed: 'u32',
 		step: 'u32',
 		scale: 'f32',
+	}),
+	blend: createWGSLStruct('Shape', {
+		latent: 'u32',
+		reference: 'u32',
+		mask: 'u32',
+		spatial: 'u32',
+		channels: 'u32',
+		seed: 'u32',
+		step: 'u32',
+		state: 'f32',
+		noise: 'f32',
 	}),
 }) satisfies Readonly<Record<DiffuserProgram, WGSLStruct>>
 
@@ -17203,6 +17235,47 @@ export const DIFFUSER_SHADERS = Object.freeze({
 			destination: { access: 'read_write', element: 'f32' },
 		},
 		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.noise },
+		uses: [WGSL_PLACE, WGSL_RANDOM],
+	}),
+	blend: createWGSLProgram({
+		name: 'diffuser.blend',
+		entry: {
+			name: 'main',
+			size: [64, 1, 1],
+			source: /* wgsl */ `
+	let block = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let base = block * 4u;
+	let total = shape.spatial * shape.channels;
+	if (base >= total) {
+		return;
+	}
+	var z = vec4<f32>(0.0);
+	if (shape.noise != 0.0) {
+		let words = computePhilox(
+			vec4u(block, shape.step, ${DIFFUSER_NOISE_STREAM}u, 0u),
+			vec2u(shape.seed, 0x${DIFFUSER_NOISE_KEY.toString(16)}u),
+		);
+		let pair0 = sampleNormalPair(words.x, words.y);
+		let pair1 = sampleNormalPair(words.z, words.w);
+		z = vec4<f32>(pair0.x, pair0.y, pair1.x, pair1.y);
+	}
+	for (var lane = 0u; lane < 4u; lane += 1u) {
+		let idx = base + lane;
+		if (idx < total) {
+			let pos = idx / shape.channels;
+			let weight = mask[shape.mask + pos];
+			let refVal = shape.state * reference[shape.reference + idx] + shape.noise * z[lane];
+			latent[shape.latent + idx] = weight * latent[shape.latent + idx] + (1.0 - weight) * refVal;
+		}
+	}
+`,
+		},
+		slots: {
+			latent: { access: 'read_write', element: 'f32' },
+			reference: { access: 'read', element: 'f32' },
+			mask: { access: 'read', element: 'f32' },
+		},
+		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.blend },
 		uses: [WGSL_PLACE, WGSL_RANDOM],
 	}),
 }) satisfies { readonly conv: Readonly<Record<GGUFFormat, WGSLProgram>> } & Readonly<

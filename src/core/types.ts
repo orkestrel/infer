@@ -21,6 +21,7 @@ import type {
 	DELTA_FORMATS,
 	DEVICE_REFUSALS,
 	DEVICE_TIERS,
+	DIFFUSER_ADAPTER_TARGETS,
 	DIFFUSER_PREDICTIONS,
 	DIFFUSER_PROGRAMS,
 	DIFFUSER_SPACINGS,
@@ -9051,6 +9052,157 @@ export type DiffuserSpacing = (typeof DIFFUSER_SPACINGS)[number]
 export type DiffuserProgram = (typeof DIFFUSER_PROGRAMS)[number]
 
 /**
+ * Names a diffusion pipeline component a LoRA adapter pair modifies, one of
+ * `DIFFUSER_ADAPTER_TARGETS`.
+ *
+ * @example
+ * ```ts
+ * const target: DiffuserAdapterTarget = 'unet'
+ * ```
+ */
+export type DiffuserAdapterTarget = (typeof DIFFUSER_ADAPTER_TARGETS)[number]
+
+/**
+ * Carries an encoded NHWC diffusion latent tensor alongside its spatial and channel dimensions.
+ *
+ * @example
+ * ```ts
+ * const latent: DiffuserLatent = {
+ * 	width: 64,
+ * 	height: 64,
+ * 	channels: 4,
+ * 	samples: new Float32Array(64 * 64 * 4),
+ * }
+ * ```
+ */
+export interface DiffuserLatent {
+	/** Holds the latent width in spatial elements (`imageWidth / 8`). */
+	readonly width: number
+	/** Holds the latent height in spatial elements (`imageHeight / 8`). */
+	readonly height: number
+	/** Holds the latent channel count (`4` for Stable Diffusion checkpoints). */
+	readonly channels: number
+	/** Holds the NHWC `[height, width, channels]` scaled latent values in single precision. */
+	readonly samples: Float32Array<ArrayBuffer>
+}
+
+/**
+ * Carries one low-rank LoRA matrix pair targeting a canonical CLIP or UNet weight tensor.
+ *
+ * @remarks
+ * `name` is the canonical tensor weight key within `target` (`'clip'` or `'unet'`). `down` holds
+ * the `[rank, columns]` row-major projection and `up` holds the `[rows, rank]` row-major
+ * projection, both in single precision over unshared `ArrayBuffer` storage.
+ *
+ * @example
+ * ```ts
+ * const pair: DiffuserAdapterPair = {
+ * 	target: 'unet',
+ * 	name: 'down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q.weight',
+ * 	rows: 320,
+ * 	columns: 320,
+ * 	rank: 4,
+ * 	alpha: 4,
+ * 	down: new Float32Array(4 * 320),
+ * 	up: new Float32Array(320 * 4),
+ * }
+ * ```
+ */
+export interface DiffuserAdapterPair {
+	/** Names the diffusion component (`'clip'` or `'unet'`) this pair adapts. */
+	readonly target: DiffuserAdapterTarget
+	/** Holds the canonical base weight tensor name within `target`. */
+	readonly name: string
+	/** Holds the output row count of the adapted base weight tensor. */
+	readonly rows: number
+	/** Holds the input column count of the adapted base weight tensor. */
+	readonly columns: number
+	/** Holds the low-rank inner dimension shared by `down` and `up`. */
+	readonly rank: number
+	/** Holds the positive scaling numerator applied as `scale * (alpha / rank)`. */
+	readonly alpha: number
+	/** Holds the `[rank, columns]` row-major down-projection weights in single precision. */
+	readonly down: Float32Array<ArrayBuffer>
+	/** Holds the `[rows, rank]` row-major up-projection weights in single precision. */
+	readonly up: Float32Array<ArrayBuffer>
+}
+
+/**
+ * Configures an immutable diffusion LoRA adapter from its file digest, low-rank pairs, and
+ * optional scale multiplier.
+ *
+ * @remarks
+ * `scale` defaults to `1`; `0` disables weight merging while keeping pair validation active.
+ *
+ * @example
+ * ```ts
+ * const options: DiffuserAdapterOptions = { digest, pairs, scale: 1 }
+ * ```
+ */
+export interface DiffuserAdapterOptions {
+	/** Holds the 64-character lowercase SHA-256 digest of the adapter source bytes. */
+	readonly digest: Digest
+	/** Holds the non-empty list of low-rank CLIP and UNet projection pairs. */
+	readonly pairs: readonly DiffuserAdapterPair[]
+	/** Holds the optional finite scale multiplier. Default: `1`. */
+	readonly scale?: number
+}
+
+/**
+ * Holds an immutable diffusion LoRA adapter whose low-rank pairs merge into CLIP and UNet weights
+ * at load time.
+ *
+ * @remarks
+ * `scaled` returns a fresh immutable adapter view sharing the underlying `down` and `up` typed
+ * arrays with zero weight copying.
+ *
+ * @example
+ * ```ts
+ * const halved = adapter.scaled(0.5)
+ * halved.scale // 0.5
+ * ```
+ */
+export interface DiffuserAdapterInterface {
+	/** Holds the 64-character lowercase SHA-256 digest of the adapter source bytes. */
+	readonly digest: Digest
+	/** Holds the active finite scale multiplier. */
+	readonly scale: number
+	/** Holds the immutable list of low-rank CLIP and UNet projection pairs. */
+	readonly pairs: readonly DiffuserAdapterPair[]
+	/**
+	 * Returns a fresh immutable adapter view with another finite scale, sharing every pair's weight
+	 * arrays.
+	 *
+	 * @param scale - The finite scale multiplier for the returned view
+	 * @returns The scaled adapter view
+	 *
+	 * @example
+	 * ```ts
+	 * const disabled = adapter.scaled(0)
+	 * disabled.scale // 0
+	 * ```
+	 */
+	scaled(scale: number): DiffuserAdapterInterface
+}
+
+/**
+ * Configures `createDiffuserAdapter` when loading a diffusion LoRA safetensors checkpoint.
+ *
+ * @example
+ * ```ts
+ * const input: DiffuserAdapterInput = { scale: 0.75 }
+ * ```
+ */
+export interface DiffuserAdapterInput {
+	/** Holds the optional finite scale multiplier. Default: `1`. */
+	readonly scale?: number
+	/** Holds an optional fallback positive finite alpha for pairs that omit a `.alpha` tensor. */
+	readonly alpha?: number
+	/** Cancels the adapter read, rejecting with the `ABORT` code. */
+	readonly signal?: AbortSignal
+}
+
+/**
  * Describes a CLIP text encoder's transformer dimensions, activation, and token boundaries.
  *
  * @example
@@ -9188,6 +9340,8 @@ export interface UNetArchitecture {
 	readonly middle?: UNetMiddle
 	/** Holds the sinusoidal guidance projection width (`time_cond_proj_dim`) for guidance-distilled checkpoints, or undefined when absent. */
 	readonly guidance?: number
+	/** Holds the UNet input stem channel count (`9` for native inpainting checkpoints), defaulting to `channels` when omitted. */
+	readonly inputs?: number
 }
 
 /**
@@ -9232,6 +9386,12 @@ export interface VAEArchitecture {
 	readonly post: boolean
 	/** If `true`, selects the three-convolution `relu` residual decoder used by `AutoencoderTiny` (`TAESD`); default `false`. */
 	readonly tiny?: boolean
+	/** If `true`, the loaded weights include the VAE encoder tower required for `encode`, image-to-image, and inpainting. */
+	readonly encoder?: boolean
+	/** If `true`, the VAE encoder applies the pre-quantization `quant_conv` 1x1 convolution. */
+	readonly pre?: boolean
+	/** If `true`, VAE encoder downsamplers use asymmetric right/bottom padding rather than symmetric padding. */
+	readonly padded?: boolean
 }
 
 /**
@@ -9589,6 +9749,12 @@ export interface DiffuserRequest {
 	readonly prompt: string
 	/** Holds optional negative prompt text evaluated when standard CFG is active (`guidance > 1` without `UNetArchitecture.guidance`). */
 	readonly negative?: string
+	/** Supplies an input 8-bit RGB raster for image-to-image or inpainting generation. */
+	readonly image?: Raster
+	/** Supplies an 8-bit RGB mask raster (`>= 128` repainted, `< 128` preserved) for inpainting when `image` is also supplied. */
+	readonly mask?: Raster
+	/** Holds the denoising strength in `(0, 1]` applied when `image` is supplied. Default: `DIFFUSER_STRENGTH`. */
+	readonly strength?: number
 	/** Holds the requested output width in pixels, a positive multiple of `8 * 2^downsamples` within `limit`. */
 	readonly width?: number
 	/** Holds the requested output height in pixels, a positive multiple of `8 * 2^downsamples` within `limit`. */
@@ -9655,6 +9821,34 @@ export interface DiffuserInterface {
 	 */
 	generate(request: DiffuserRequest): Promise<DiffuserResult>
 	/**
+	 * Encodes one 8-bit RGB raster into a scaled diffusion latent tensor through the VAE encoder.
+	 *
+	 * @param image - The 8-bit RGB raster to encode
+	 * @param signal - Optional abort signal
+	 * @returns The encoded NHWC diffusion latent
+	 *
+	 * @example
+	 * ```ts
+	 * const latent = await diffuser.encode(image)
+	 * latent.channels // 4
+	 * ```
+	 */
+	encode(image: Raster, signal?: AbortSignal): Promise<DiffuserLatent>
+	/**
+	 * Decodes one scaled diffusion latent tensor into an 8-bit RGB raster through the VAE decoder.
+	 *
+	 * @param latent - The NHWC diffusion latent to decode
+	 * @param signal - Optional abort signal
+	 * @returns The decoded 8-bit RGB raster
+	 *
+	 * @example
+	 * ```ts
+	 * const raster = await diffuser.decode(latent)
+	 * raster.width // latent.width * 8
+	 * ```
+	 */
+	decode(latent: DiffuserLatent, signal?: AbortSignal): Promise<Raster>
+	/**
 	 * Waits for active generations, releases owned buffers or devices, and rejects further calls.
 	 *
 	 * @returns A promise that settles when teardown completes
@@ -9701,6 +9895,8 @@ export interface DiffuserInput {
 	readonly limit?: number
 	/** Supplies an explicit CLIP tokenizer or tokenizer byte source when loading a single-file checkpoint. */
 	readonly tokenizer?: CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource
+	/** Supplies optional diffusion LoRA adapters merged into CLIP and UNet weights during load. */
+	readonly adapters?: readonly DiffuserAdapterInterface[]
 	/** Cancels checkpoint loading with the `ABORT` error code. */
 	readonly signal?: AbortSignal
 }
@@ -9733,6 +9929,8 @@ export interface GraphicsDiffuserInput extends GraphicsDeviceOptions {
 	readonly limit?: number
 	/** Supplies an explicit CLIP tokenizer or tokenizer byte source when loading a single-file checkpoint. */
 	readonly tokenizer?: CLIPTokenizerInterface | ByteSourceInterface | DiffuserTokenizerSource
+	/** Supplies optional diffusion LoRA adapters merged into CLIP and UNet weights during load. */
+	readonly adapters?: readonly DiffuserAdapterInterface[]
 	/** Cancels device resolution or checkpoint loading with the `ABORT` error code. */
 	readonly signal?: AbortSignal
 }

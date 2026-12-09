@@ -17,7 +17,11 @@ import type {
 	CompactDither,
 	DeltaSnapshot,
 	DeltaState,
+	DiffuserAdapterInterface,
+	DiffuserAdapterPair,
+	DiffuserAdapterTarget,
 	DiffuserInterface,
+	DiffuserLatent,
 	DiffuserSchedule,
 	DiffuserSource,
 	DiffuserStep,
@@ -107,6 +111,7 @@ import {
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
 	CACHE_FORMATS,
+	DIFFUSER_ADAPTER_TARGETS,
 	FORWARD_RUNTIMES,
 	GGUF_FORMATS,
 	INFER_ERROR_CODES,
@@ -2102,6 +2107,8 @@ export function isDiffuser(value: unknown): value is DiffuserInterface {
 		const strict: unknown = Reflect.get(value, 'strict')
 		const limit: unknown = Reflect.get(value, 'limit')
 		const generate: unknown = Reflect.get(value, 'generate')
+		const encode: unknown = Reflect.get(value, 'encode')
+		const decode: unknown = Reflect.get(value, 'decode')
 		const destroy: unknown = Reflect.get(value, 'destroy')
 		return (
 			isObject(architecture) &&
@@ -2113,6 +2120,8 @@ export function isDiffuser(value: unknown): value is DiffuserInterface {
 			isBoolean(strict) &&
 			isPositiveInteger(limit) &&
 			isFunction(generate) &&
+			isFunction(encode) &&
+			isFunction(decode) &&
 			isFunction(destroy)
 		)
 	})
@@ -2235,4 +2244,126 @@ export function isDiffuserSchedule(value: unknown): value is DiffuserSchedule {
 			steps: arrayOf((entry): entry is DiffuserStep => isStep(entry)),
 		})(value),
 	)
+}
+
+/**
+ * Checks whether a value is a valid `DiffuserLatent` record carrying positive integer `width`,
+ * `height`, and `channels` and an unshared single-precision `samples` array of length
+ * `width * height * channels` with finite values.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `DiffuserLatent`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserLatent({ width: 2, height: 2, channels: 4, samples: new Float32Array(16) }) // true
+ * ```
+ */
+export function isDiffuserLatent(value: unknown): value is DiffuserLatent {
+	return holds(
+		() =>
+			recordOf({
+				width: isPositiveInteger,
+				height: isPositiveInteger,
+				channels: isPositiveInteger,
+				samples: isUnsharedFloat32Array,
+			})(value) &&
+			value.samples.length === value.width * value.height * value.channels &&
+			value.samples.every(Number.isFinite),
+	)
+}
+
+/**
+ * Checks whether a value is a declared diffusion LoRA component target, one of the
+ * `DIFFUSER_ADAPTER_TARGETS` members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a declared diffusion adapter target; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserAdapterTarget('unet') // true
+ * isDiffuserAdapterTarget('vae') // false
+ * ```
+ */
+export function isDiffuserAdapterTarget(value: unknown): value is DiffuserAdapterTarget {
+	return isString(value) && DIFFUSER_ADAPTER_TARGETS.some((target) => target === value)
+}
+
+/**
+ * Checks whether a value is a valid diffusion LoRA adapter pair with a declared component target,
+ * non-empty tensor name, positive dimensions and rank, positive finite alpha, and finite unshared
+ * single-precision `down` and `up` arrays of matching lengths.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `DiffuserAdapterPair`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserAdapterPair({
+ * 	target: 'unet',
+ * 	name: 'conv_in.weight',
+ * 	rows: 2,
+ * 	columns: 2,
+ * 	rank: 1,
+ * 	alpha: 1,
+ * 	down: new Float32Array(2),
+ * 	up: new Float32Array(2),
+ * }) // true
+ * ```
+ */
+export function isDiffuserAdapterPair(value: unknown): value is DiffuserAdapterPair {
+	return holds(() => {
+		if (
+			!recordOf({
+				target: isDiffuserAdapterTarget,
+				name: isNonEmptyString,
+				rows: isPositiveInteger,
+				columns: isPositiveInteger,
+				rank: isPositiveInteger,
+				alpha: isPositiveNumber,
+				down: isUnsharedFloat32Array,
+				up: isUnsharedFloat32Array,
+			})(value)
+		) {
+			return false
+		}
+		return (
+			value.down.length === value.rank * value.columns &&
+			value.up.length === value.rows * value.rank &&
+			value.down.every(Number.isFinite) &&
+			value.up.every(Number.isFinite)
+		)
+	})
+}
+
+/**
+ * Checks whether a value satisfies the structural `DiffuserAdapterInterface` contract: an object
+ * carrying a SHA-256 `digest`, a finite `scale`, a non-empty array of valid `DiffuserAdapterPair`
+ * records, and a `scaled` method.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `DiffuserAdapterInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isDiffuserAdapter(null) // false
+ * ```
+ */
+export function isDiffuserAdapter(value: unknown): value is DiffuserAdapterInterface {
+	return holds(() => {
+		if (!isObject(value)) return false
+		const digest: unknown = Reflect.get(value, 'digest')
+		const scale: unknown = Reflect.get(value, 'scale')
+		const pairs: unknown = Reflect.get(value, 'pairs')
+		const scaled: unknown = Reflect.get(value, 'scaled')
+		return (
+			isString(digest) &&
+			SHA256_PATTERN.test(digest) &&
+			isFiniteNumber(scale) &&
+			arrayOf(isDiffuserAdapterPair)(pairs) &&
+			pairs.length > 0 &&
+			isFunction(scaled)
+		)
+	})
 }

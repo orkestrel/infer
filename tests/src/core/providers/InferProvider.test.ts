@@ -1,5 +1,6 @@
 import type { AgentChunk, Message } from '@orkestrel/agent'
 import { createAgent, isProviderAbortError } from '@orkestrel/agent'
+import { decodeBase64, encodeBase64 } from '@orkestrel/codec'
 import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
@@ -22,7 +23,7 @@ import {
 	MemorySource,
 	SerialExecutor,
 } from '@src/core'
-import { createJPEGDecoder, createPNGDecoder } from '@orkestrel/image'
+import { createJPEGDecoder, createPNGDecoder, isImageError } from '@orkestrel/image'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildProviderChatBase,
@@ -891,6 +892,59 @@ describe('InferProvider', () => {
 				SIGNAL,
 			),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { rows: expect.any(Number) } })
+		expect(recording.multiplies.count).toBe(0)
+		expect(decoder.multiplies.count).toBe(0)
+	})
+
+	it('admits images through header inspection without decoding pixel data and maps GIF, WebP, and corrupt inputs to InferError FORMAT', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const decoder = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
+
+		// Header-only PNG (signature + IHDR = 33 bytes, no IDAT): `.decode()` would throw FORMAT,
+		// so refusing with ARGUMENT proves `#admit` inspected only the header without decoding pixels.
+		const fullPng = requireValue(
+			decodeBase64(IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)),
+		)
+		const headerOnlyPng = encodeBase64(fullPng.subarray(0, 33))
+		await expect(
+			provider.generate(
+				[
+					{
+						id: 'm1',
+						role: 'user',
+						content: 'Compare them.',
+						images: Array.from({ length: 24 }, () => headerOnlyPng),
+					},
+				],
+				SIGNAL,
+			),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { rows: expect.any(Number) } })
+
+		// GIF89a (1x1), WebP VP8L (1x1), and corrupt bytes must all map cleanly to InferError('FORMAT').
+		const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0])
+		const webpBytes = new Uint8Array([
+			0x52, 0x49, 0x46, 0x46, 20, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 8, 0, 0,
+			0, 0x2f, 0, 0, 0, 0, 0, 0, 0,
+		])
+		const corruptBytes = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01])
+		for (const raw of [gifBytes, webpBytes, corruptBytes]) {
+			const err = await provider
+				.generate(
+					[{ id: 'm1', role: 'user', content: 'Inspect.', images: [encodeBase64(raw)] }],
+					SIGNAL,
+				)
+				.then(
+					() => undefined,
+					(reason: unknown) => reason,
+				)
+			expect(isInferError(err) ? err.code : undefined).toBe('FORMAT')
+			expect(isImageError(err)).toBe(false)
+		}
 		expect(recording.multiplies.count).toBe(0)
 		expect(decoder.multiplies.count).toBe(0)
 	})
