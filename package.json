@@ -87,7 +87,7 @@
 		"test:setup:browser": "vitest run --config vite.config.ts --no-cache --project setup:browser"
 	},
 	"dependencies": {
-		"@orkestrel/agent": "^0.0.55",
+		"@orkestrel/agent": "^0.0.57",
 		"@orkestrel/codec": "^0.0.17",
 		"@orkestrel/contract": "^0.0.29",
 		"@orkestrel/emitter": "^0.0.21",
@@ -104,11 +104,11 @@
 		"@microsoft/api-extractor": "^7.60.2",
 		"@orkestrel/browser": "^0.0.40",
 		"@orkestrel/guide": "^0.0.38",
-		"@orkestrel/ollama": "^0.0.50",
+		"@orkestrel/ollama": "^0.0.52",
 		"@orkestrel/probe": "^0.0.36",
 		"@orkestrel/process": "^0.0.25",
-		"@orkestrel/scaffold": "^0.0.160",
-		"@orkestrel/study": "^0.0.36",
+		"@orkestrel/scaffold": "^0.0.162",
+		"@orkestrel/study": "^0.0.38",
 		"@orkestrel/test": "^0.0.57",
 		"@types/node": "^26.6.11",
 		"@vitest/browser-playwright": "^5.1.2",

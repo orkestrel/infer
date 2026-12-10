@@ -8,7 +8,12 @@ import {
 } from '@src/core'
 import { NodeThreadHost } from '@src/server'
 import { expect, it, onTestFinished } from 'vitest'
-import { createMemory, executeForward, fillMemory, SMOLLM_ARCHITECTURE } from '../../../setup.js'
+import {
+	createWASMMemory,
+	executeForward,
+	fillMemory,
+	SMOLLM_ARCHITECTURE,
+} from '../../../setup.js'
 
 // SmolLM2-135M's shape with a one-token embedding: the embedding is never multiplied, so it adds
 // memory and no cost. The cost bar is the round-two speed probe's reading, recorded in `eb9eb20`:
@@ -25,7 +30,7 @@ it('reads the SmolLM2-135M kernels on 15 workers and on one thread against the 2
 	bench,
 }) => {
 	const { dimension, width } = ARCHITECTURE
-	const memory = createMemory(ARCHITECTURE, LIMIT, true)
+	const memory = createWASMMemory(ARCHITECTURE, LIMIT, true)
 	fillMemory(memory, 11)
 	const module = requireValue(compileKernel(false, true))
 	const context = { memory, module, strict: false, architecture: ARCHITECTURE, limit: LIMIT }
