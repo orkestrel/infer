@@ -364,6 +364,13 @@ import {
 	writeWeights,
 	yieldTurn,
 	biasLogits,
+	adjustSelectLogits,
+	checkSelectAdjustment,
+	collectSelectEntries,
+	computeAdjustedLogit,
+	mergeSelectCandidates,
+	resolveSelectAdjustment,
+	PRESENCE_WINDOW,
 	computeMinP,
 	penalizeLogits,
 	resolveProviderSampler,
@@ -8088,6 +8095,200 @@ describe('biasLogits', () => {
 	})
 })
 
+describe('computeAdjustedLogit', () => {
+	it('applies repeat, frequency, presence, then bias, each rounded to single precision', () => {
+		// By hand: 3.3 / 1.3, then − 2 × 0.4, then − 1.5, each through Math.fround; −3.3 × 1.3
+		// for the negative logit, which repeat multiplies.
+		const step = Math.fround(Math.fround(3.3) / Math.fround(1.3))
+		const frequent = Math.fround(step - Math.fround(2 * Math.fround(0.4)))
+		const penalty = { repeat: 1.3, frequency: 0.4, presence: 1.5 }
+		expect(computeAdjustedLogit(Math.fround(3.3), 2, undefined, penalty)).toBe(
+			Math.fround(frequent - 1.5),
+		)
+		expect(computeAdjustedLogit(Math.fround(-3.3), 1, undefined, { repeat: 1.3 })).toBe(
+			Math.fround(Math.fround(-3.3) * Math.fround(1.3)),
+		)
+		expect(computeAdjustedLogit(2, 1, -0.5, { presence: 1.5 })).toBe(0)
+		expect(computeAdjustedLogit(2, 1, Number.NEGATIVE_INFINITY, penalty)).toBe(
+			Number.NEGATIVE_INFINITY,
+		)
+		expect(computeAdjustedLogit(2, 0, 0.25, penalty)).toBe(2.25)
+		expect(Object.is(computeAdjustedLogit(-0, 0, undefined, penalty), -0)).toBe(true)
+	})
+
+	it('equals biasLogits over penalizeLogits on every id, positive, negative, and zero logits', () => {
+		const logits = Float32Array.of(3.3, -3.3, 0, -0, 1e-3, 7.25)
+		const tokens = [0, 1, 1, 2, 3, 4, 4, 4]
+		const penalty = { presence: 1.5, frequency: 0.3, repeat: 1.7, window: 8 }
+		const bias = { 0: -0.75, 2: Number.NEGATIVE_INFINITY, 5: 1.5 }
+		const expected = biasLogits(penalizeLogits(logits, tokens, penalty), bias)
+		const counts = [1, 2, 1, 1, 3, 0]
+		const biases = [-0.75, undefined, Number.NEGATIVE_INFINITY, undefined, undefined, 1.5]
+		const actual = Array.from(logits, (raw, id) =>
+			computeAdjustedLogit(raw, counts[id] ?? 0, biases[id], penalty),
+		)
+		expect(actual).toStrictEqual(Array.from(expected))
+	})
+})
+
+describe('collectSelectEntries', () => {
+	it('counts the last window token ids and lists biased ids, ascending by id', () => {
+		expect(
+			collectSelectEntries(
+				{ sequence: [4, 2, 4], bias: { 7: Number.NEGATIVE_INFINITY }, penalty: { presence: 1 } },
+				8,
+			),
+		).toStrictEqual([
+			[2, 1, undefined],
+			[4, 2, undefined],
+			[7, 0, Number.NEGATIVE_INFINITY],
+		])
+		expect(
+			collectSelectEntries({ sequence: [1, 2, 3], penalty: { presence: 1, window: 2 } }, 8),
+		).toStrictEqual([
+			[2, 1, undefined],
+			[3, 1, undefined],
+		])
+	})
+
+	it('skips image embeddings, counting the window over token ids alone', async () => {
+		const image = await buildSequenceImage(2, 2, 4, 3)
+		expect(
+			collectSelectEntries({ sequence: [1, image, 2, 3], penalty: { frequency: 1, window: 3 } }, 8),
+		).toStrictEqual([
+			[1, 1, undefined],
+			[2, 1, undefined],
+			[3, 1, undefined],
+		])
+	})
+
+	it('reads no window under neutral penalties or a window of 0, and drops ids past the vocabulary', () => {
+		expect(collectSelectEntries({ sequence: [1, 2] }, 8)).toStrictEqual([])
+		expect(
+			collectSelectEntries({ sequence: [1, 2], penalty: { repeat: 1, frequency: 0 } }, 8),
+		).toStrictEqual([])
+		expect(
+			collectSelectEntries({ sequence: [1, 2], penalty: { presence: 2, window: 0 } }, 8),
+		).toStrictEqual([])
+		expect(
+			collectSelectEntries({ sequence: [1, 9], bias: { 8: 1, 3: 2 }, penalty: { presence: 1 } }, 8),
+		).toStrictEqual([
+			[1, 1, undefined],
+			[3, 0, 2],
+		])
+	})
+})
+
+describe('adjustSelectLogits', () => {
+	it('equals the scores Sampler draws from: biasLogits over penalizeLogits over the token ids', async () => {
+		const image = await buildSequenceImage(1, 1, 4, 5)
+		const logits = Float32Array.of(2.5, -1.25, 0.75, 3.5, -0.5, 1)
+		const sequence = [3, 1, image, 1, 0, 3, 3]
+		const penalty = { presence: 1.5, frequency: 0.25, repeat: 1.1, window: 5 }
+		const bias = { 4: 2, 5: Number.NEGATIVE_INFINITY }
+		const tokens = [3, 1, 1, 0, 3, 3]
+		expect(Array.from(adjustSelectLogits(logits, { sequence, bias, penalty }))).toStrictEqual(
+			Array.from(biasLogits(penalizeLogits(logits, tokens, penalty), bias)),
+		)
+		expect(Array.from(logits)).toStrictEqual(
+			Array.from(Float32Array.of(2.5, -1.25, 0.75, 3.5, -0.5, 1)),
+		)
+	})
+
+	it('returns the logits unchanged when no token is adjusted', () => {
+		const logits = Float32Array.of(1, 2)
+		expect(adjustSelectLogits(logits, { sequence: [0, 1] })).toBe(logits)
+		expect(adjustSelectLogits(logits, { sequence: [0, 1], bias: {} })).toBe(logits)
+	})
+})
+
+describe('mergeSelectCandidates', () => {
+	it('adjusts the masked raws and merges them into the cut by descending logit, then ascending id', () => {
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(1), logits: Float32Array.of(3) },
+				Float32Array.of(5),
+				{ sequence: [0], limit: 1, penalty: { presence: 1.5 } },
+				2,
+			),
+		).toStrictEqual({ ids: Uint32Array.of(0), logits: Float32Array.of(3.5) })
+		// Id 2's raw 4 drops to 2.5, tying id 3's unmasked 2.5, so the lower id leads.
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(3, 1), logits: Float32Array.of(2.5, 2) },
+				Float32Array.of(4),
+				{ sequence: [2], limit: 2, penalty: { presence: 1.5 } },
+				6,
+			),
+		).toStrictEqual({ ids: Uint32Array.of(2, 3), logits: Float32Array.of(2.5, 2.5) })
+	})
+
+	it('returns undefined when the cut keeps too few unmasked tokens to decide the selection', () => {
+		const mask = -3.4028234663852886e38
+		const command = { sequence: [0], limit: 2, penalty: { presence: 1 } }
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(1, 0), logits: Float32Array.of(-3.4e38, mask) },
+				Float32Array.of(2),
+				command,
+				4,
+			),
+		).toBeUndefined()
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(1, 0), logits: Float32Array.of(-3.4e38, mask) },
+				Float32Array.of(2),
+				command,
+				2,
+			),
+		).toStrictEqual({ ids: Uint32Array.of(0, 1), logits: Float32Array.of(1, -3.4e38) })
+	})
+})
+
+describe('checkSelectAdjustment', () => {
+	it('passes absent and in-range bias and penalties', () => {
+		expect(checkSelectAdjustment({})).toBeUndefined()
+		expect(
+			checkSelectAdjustment({
+				bias: { 0: Number.NEGATIVE_INFINITY, 5: -2 },
+				penalty: { presence: -1, frequency: 0.5, repeat: 1.1, window: 0 },
+			}),
+		).toBeUndefined()
+	})
+
+	it.each([
+		['an infinite bias', { bias: { 0: Number.POSITIVE_INFINITY } }, ['bias']],
+		['a repeat of 0', { penalty: { repeat: 0 } }, ['repeat']],
+		['a negative window', { penalty: { window: -1 } }, ['window']],
+		[
+			'a NaN presence and an infinite frequency',
+			{ penalty: { presence: Number.NaN, frequency: Number.POSITIVE_INFINITY } },
+			['presence', 'frequency'],
+		],
+		['a penalty that is no record', { penalty: 3 }, ['penalty']],
+	])('refuses %s with ARGUMENT', (_name, command, keys) => {
+		const refusal = captureError(() => invokeUnchecked(undefined, checkSelectAdjustment, [command]))
+		expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+		expect(isInferError(refusal) && Object.keys(refusal.context ?? {})).toStrictEqual(keys)
+	})
+})
+
+describe('resolveSelectAdjustment', () => {
+	it('carries a penalty only off its neutral values and a bias only with a key', () => {
+		expect(resolveSelectAdjustment(undefined)).toStrictEqual({})
+		expect(resolveSelectAdjustment({ temperature: 1, topK: 20 })).toStrictEqual({})
+		expect(resolveSelectAdjustment({ presence: 1.5, window: 0, bias: {} })).toStrictEqual({})
+		expect(resolveSelectAdjustment({ presence: 1.5, temperature: 1 })).toStrictEqual({
+			penalty: { presence: 1.5, frequency: 0, repeat: 1, window: PRESENCE_WINDOW },
+		})
+		const bias = { 2: Number.NEGATIVE_INFINITY }
+		expect(resolveSelectAdjustment({ repeat: 1.1, window: 8, bias })).toStrictEqual({
+			bias,
+			penalty: { presence: 0, frequency: 0, repeat: 1.1, window: 8 },
+		})
+	})
+})
+
 describe('encodeProviderPrompt', () => {
 	const plain = createTokenizer(readGGUFHeader(buildTinyChatBase()).metadata)
 	const prepending = createTokenizer(
@@ -12061,6 +12262,17 @@ describe('resolvePassProgram', () => {
 				parameters: [],
 			}),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+
+	it('resolves a select pass with mode 4 to mask', () => {
+		expect(
+			resolvePassProgram({
+				program: 'select',
+				bindings: [],
+				groups: [1, 1, 1],
+				parameters: [4, 0, 0, 0, 1, 0, 0],
+			}),
+		).toStrictEqual({ program: 'select', entry: 'mask' })
 	})
 
 	it('resolves the slots entry from the trailing selector word of copy, convolve, and recur', () => {

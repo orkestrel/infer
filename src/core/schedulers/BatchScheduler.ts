@@ -75,6 +75,7 @@ import {
 	matchesOutOfVocabulary,
 	quoteFaultText,
 	renderNumber,
+	resolveSelectAdjustment,
 } from '../helpers.js'
 import { isCacheFormat, isSelectForward } from '../validators.js'
 import { Sampler } from '../samplers/Sampler.js'
@@ -1088,8 +1089,17 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				item.active.mask !== undefined &&
 				item.active.maskState !== undefined &&
 				!item.active.maskState.free
+			// A span's selection carries no bias or penalty, so a sampler with either reads full logits.
+			const adjustment = resolveSelectAdjustment(
+				item.active.sampler instanceof Sampler ? item.active.sampler.options : undefined,
+			)
 			const selection =
-				selectCapable && item.readout && item.active.mode === 'generate' && !masked
+				selectCapable &&
+				item.readout &&
+				item.active.mode === 'generate' &&
+				!masked &&
+				adjustment.bias === undefined &&
+				adjustment.penalty === undefined
 					? item.active.sampler === undefined
 						? 1
 						: item.active.sampler instanceof Sampler

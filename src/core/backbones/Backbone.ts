@@ -40,6 +40,7 @@ import type {
 	ScoreResult,
 	SectionInput,
 	SectionInterface,
+	SelectCommand,
 	SelectForwardInterface,
 	SelectResult,
 	SequenceEntry,
@@ -106,6 +107,7 @@ import {
 	readCacheRow,
 	readSharedEmbedding,
 	renderNumber,
+	resolveSelectAdjustment,
 	sumDrafterResults,
 	writeCacheRow,
 	writeSharedEmbedding,
@@ -812,8 +814,25 @@ export class Backbone implements BackboneInterface {
 			const entries = this.#admit(sequence, signal)
 			const masked =
 				mask !== undefined && maskState.current !== undefined && !maskState.current.free
+			const adjustment = resolveSelectAdjustment(
+				sampler instanceof Sampler ? sampler.options : undefined,
+			)
+			const plain = adjustment.bias === undefined && adjustment.penalty === undefined
+			// A selection reads its penalty window from the sequence, which a shift leaves shorter
+			// than the sampler's history; it selects only while both windows hold the same ids.
+			const reach = adjustment.penalty?.window ?? 0
+			const numeric =
+				reach === 0
+					? history
+					: sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+			const aligned =
+				numeric.length === history.length ||
+				(numeric.length >= reach &&
+					numeric
+						.slice(numeric.length - reach)
+						.every((id, index) => id === history[history.length - reach + index]))
 			const pickLimit =
-				!isSelectForward(this.#forward) || masked
+				!isSelectForward(this.#forward) || masked || !aligned
 					? undefined
 					: sampler === undefined
 						? 1
@@ -822,6 +841,7 @@ export class Backbone implements BackboneInterface {
 							: undefined
 			const advanceCount =
 				pickLimit === 1 &&
+				plain &&
 				mask === undefined &&
 				isSelectForward(this.#forward) &&
 				this.#forward.advance !== undefined &&
@@ -863,7 +883,15 @@ export class Backbone implements BackboneInterface {
 			}
 			const token =
 				pickLimit !== undefined
-					? await this.#pick(Array.from(this.#forwards), entries, pickLimit, sampler, signal, slot)
+					? await this.#pick(
+							Array.from(this.#forwards),
+							entries,
+							pickLimit,
+							adjustment,
+							sampler,
+							signal,
+							slot,
+						)
 					: this.#drawMasked(
 							await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot)),
 							history,
@@ -1274,8 +1302,14 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<readonly [samples: readonly number[], states: readonly Float32Array[]]> {
 		const chunk = proposals.slice(0, ROUND_ROWS - 1)
+		// A round's selection carries no bias or penalty, so a sampler with either reads full rows.
+		const adjustment = resolveSelectAdjustment(
+			sampler instanceof Sampler ? sampler.options : undefined,
+		)
 		const selection =
 			isSelectForward(this.#forward) &&
+			adjustment.bias === undefined &&
+			adjustment.penalty === undefined &&
 			(sampler === undefined || (sampler instanceof Sampler && sampler.limit === 1))
 				? 1
 				: undefined
@@ -2109,11 +2143,12 @@ export class Backbone implements BackboneInterface {
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		limit: number,
+		adjustment: Pick<SelectCommand, 'bias' | 'penalty'>,
 		sampler: SamplerInterface | undefined,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
 	): Promise<number> {
-		const top = await this.#track(this.#selectTop(prior, sequence, limit, signal, key))
+		const top = await this.#track(this.#selectTop(prior, sequence, limit, adjustment, signal, key))
 		const { vocabulary } = this.#context.architecture
 		const token = sampler instanceof Sampler ? sampler.select(top) : (top.ids[0] ?? 0)
 		if (matchesOutOfVocabulary(token, vocabulary)) {
@@ -2169,11 +2204,13 @@ export class Backbone implements BackboneInterface {
 		return result
 	}
 
-	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`.
+	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`,
+	// with the sampler's bias and recent-token penalties applied before the cut.
 	async #selectTop(
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		limit: number,
+		adjustment: Pick<SelectCommand, 'bias' | 'penalty'>,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
 	): Promise<SelectResult> {
@@ -2192,6 +2229,7 @@ export class Backbone implements BackboneInterface {
 			sequence,
 			past,
 			limit,
+			...adjustment,
 			check: () => this.#check(signal),
 		})
 		if (metered) this.#rate(countSequenceRows(sequence) - past, begun)

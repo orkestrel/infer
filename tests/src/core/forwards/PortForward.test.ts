@@ -1,7 +1,8 @@
-import type { BatchPage, DeltaState, RotaryPosition } from '@src/core'
-import { requireValue } from '@orkestrel/test'
+import type { BatchPage, DeltaState, RotaryPosition, SamplerOptions, SelectResult } from '@src/core'
+import { invokeUnchecked, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
+	biasLogits,
 	compileKernel,
 	computeCachePageBytes,
 	computeCacheRowBytes,
@@ -15,7 +16,10 @@ import {
 	isForwardRequest,
 	isInferError,
 	KernelForward,
+	penalizeLogits,
 	PortForward,
+	resolveSelectAdjustment,
+	Sampler,
 	Section,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -25,6 +29,7 @@ import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	createRoundOptions,
+	SELECT_PENALTY_CASES,
 	stageNothing,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
@@ -355,6 +360,106 @@ describe('PortForward', () => {
 				return { ids, logits: Float32Array.from(ids, (id) => row[id] ?? 0) }
 			}),
 		)
+	})
+
+	it('relays a selection bias and penalties to the kernel rung, which cuts the logits Sampler scores to the bits and draw for draw', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const executor = createSerialExecutor()
+		await executor.start(context)
+		onTestFinished(() => executor.destroy())
+		const reference = new KernelForward({ context, weights: options.weights, executor })
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const forward = new PortForward({ port: port2, context })
+		const check = stageNothing
+		const row = await reference.predict({ sequence: TOKENS, past: 0, check })
+		const top = computeTopK(row, 1)[0] ?? 0
+		const cases: ReadonlyArray<readonly [name: string, options: SamplerOptions]> = [
+			...SELECT_PENALTY_CASES,
+			[
+				'a greedy ban of the top logit',
+				{ temperature: 0, bias: { [top]: Number.NEGATIVE_INFINITY } },
+			],
+			[
+				'a sampled ban of the top logit',
+				{ temperature: 1, topK: 6, bias: { [top]: Number.NEGATIVE_INFINITY }, seed: 4 },
+			],
+		]
+		const readings = []
+		// The port serves one request at a time, so the log fills in case order.
+		for (const [name, sampler] of cases) {
+			const count = requireValue(new Sampler(sampler).limit)
+			const selected = await forward.select({
+				sequence: TOKENS,
+				past: 0,
+				limit: count,
+				...resolveSelectAdjustment(sampler),
+				check,
+			})
+			const scores = biasLogits(penalizeLogits(row, TOKENS, sampler), sampler.bias ?? {})
+			const ids = computeTopK(scores, count)
+			const device = new Sampler(sampler)
+			const local = new Sampler(sampler)
+			readings.push({
+				name,
+				ids: Array.from(selected.ids),
+				want: Array.from(ids),
+				logits: Array.from(selected.logits),
+				scores: Array.from(ids, (id) => scores[id] ?? 0),
+				draws: Array.from({ length: 16 }, () => device.select(selected)),
+				reference: Array.from({ length: 16 }, () => local.sample(row, TOKENS)),
+			})
+		}
+		expect(
+			readings.map(({ name, ids, logits, draws }) => [name, ids, logits, draws]),
+		).toStrictEqual(
+			readings.map(({ name, want, scores, reference: drawn }) => [name, want, scores, drawn]),
+		)
+		expect(
+			readings.filter(({ name }) => name.includes('ban')).map(({ ids }) => ids.includes(top)),
+		).toStrictEqual([false, false])
+		const faults = await Promise.all(
+			[
+				{ bias: { 0: Number.POSITIVE_INFINITY } },
+				{ penalty: { window: 1.5 } },
+				{ penalty: { repeat: -1 } },
+				{ penalty: 'none' },
+			].map(async (adjustment) =>
+				invokeUnchecked<Promise<SelectResult>>(forward, forward.select, [
+					{ sequence: TOKENS, past: 0, limit: 1, check, ...adjustment },
+				]).then(
+					() => undefined,
+					(error: unknown) => error,
+				),
+			),
+		)
+		expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 
 	it('refuses an adapter and a patch of an unknown family with the family it names', async () => {

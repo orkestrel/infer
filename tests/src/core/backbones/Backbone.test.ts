@@ -3,6 +3,7 @@ import type {
 	GenerationResult,
 	ImageEmbedding,
 	InferMetricName,
+	SamplerOptions,
 	SelectForwardInterface,
 	SequenceEntry,
 } from '@src/core'
@@ -33,6 +34,7 @@ import {
 	KernelForward,
 	MEMORY_PAGE,
 	MemorySource,
+	resolveSelectAdjustment,
 	ROUND_ROWS,
 	Section,
 	SerialExecutor,
@@ -55,6 +57,7 @@ import {
 	createSingleForbiddenMask,
 	createAdvanceTrackingForward,
 	buildRotaryHybridBase,
+	buildRoundSequence,
 	buildSequenceImage,
 	createRoundOptions,
 	readRegion,
@@ -77,6 +80,7 @@ import {
 	predictCold,
 	ROUND_RESET_CASES,
 	ROUND_RESET_PREFIX,
+	SELECT_PENALTY_CASES,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 	computeReferenceFeature,
@@ -2865,6 +2869,189 @@ describe('Backbone', () => {
 					}),
 				),
 			).rejects.toMatchObject({ code: 'ARGUMENT' })
+		})
+
+		it('selects on the device with the sampler bias and penalties, token for token with the full-logit path, and keeps advance off', async () => {
+			const ends = (await createBackboneOptions(BASE, 24)).tokenizer.ends
+			const ignore = Object.fromEntries(ends.map((id) => [id, Number.NEGATIVE_INFINITY]))
+			const image = await buildRoundSequence()
+			const runs: ReadonlyArray<
+				readonly [
+					name: string,
+					base: Uint8Array<ArrayBuffer>,
+					limit: number,
+					prompt: readonly SequenceEntry[],
+					options: SamplerOptions,
+				]
+			> = [
+				...SELECT_PENALTY_CASES.map(
+					([name, options]) => [name, BASE, 24, [72, 101, 108, 108, 72], options] as const,
+				),
+				['ignore_eos, greedy', BASE, 24, [72, 101, 108], { temperature: 0, bias: ignore }],
+				[
+					'ignore_eos, sampled',
+					BASE,
+					24,
+					[72, 101, 108],
+					{ temperature: 1, topK: 8, presence: 1.5, bias: ignore, seed: 5 },
+				],
+				[
+					'an image prompt',
+					buildRotaryHybridBase(),
+					TINY_HYBRID_LIMIT,
+					image,
+					{ temperature: 0, presence: 1.5 },
+				],
+			]
+			const readings = await Promise.all(
+				runs.map(async ([name, base, limit, prompt, options]) => {
+					const plain = await createBackboneOptions(base, limit)
+					const device = await createBackboneOptions(base, limit)
+					const selectable = createSelectionForward(
+						new KernelForward(pickKernelForwardOptions(device)),
+					)
+					const { commands } = selectable
+					const reference = new Backbone({
+						...plain,
+						forward: createRecordingForward(new KernelForward(pickKernelForwardOptions(plain)))
+							.forward,
+					})
+					const backbone = new Backbone({ ...device, forward: selectable.forward })
+					onTestFinished(async () => {
+						await reference.destroy()
+						await backbone.destroy()
+					})
+					const want = await collectGeneration(
+						reference.generate(prompt, { limit: 8, sampler: createSampler(options) }),
+					)
+					const got = await collectGeneration(
+						backbone.generate(prompt, { limit: 8, sampler: createSampler(options) }),
+					)
+					const { bias, penalty } = resolveSelectAdjustment(options)
+					return {
+						name,
+						got,
+						want,
+						carried: commands.calls.map(([command]) => ({
+							bias: command.bias,
+							penalty: command.penalty,
+						})),
+						expected: commands.calls.map(() => ({ bias, penalty })),
+						selected: commands.calls.length,
+						advanced: selectable.calls.calls.some(([operation]) => operation === 'advance'),
+						ended: got[0].some((token) => ends.includes(token)),
+					}
+				}),
+			)
+			expect(readings.map(({ name, got }) => [name, got])).toStrictEqual(
+				readings.map(({ name, want }) => [name, want]),
+			)
+			expect(readings.map(({ name, carried }) => [name, carried])).toStrictEqual(
+				readings.map(({ name, expected }) => [name, expected]),
+			)
+			expect(readings.every(({ selected }) => selected > 0)).toBe(true)
+			expect(readings.map(({ advanced }) => advanced)).toStrictEqual(readings.map(() => false))
+			expect(
+				readings
+					.filter(({ name }) => name.startsWith('ignore_eos'))
+					.map(({ got, ended }) => [got[1], ended]),
+			).toStrictEqual([
+				['limit', false],
+				['limit', false],
+			])
+		})
+
+		it('selects with a penalty window across a context shift only while the shifted sequence holds the history window', async () => {
+			const readings = await Promise.all(
+				[2, 64].map(async (window) => {
+					const plain = await createBackboneOptions(BASE, 16)
+					const device = await createBackboneOptions(BASE, 16)
+					const inner = new KernelForward(pickKernelForwardOptions(device))
+					const selectable = createSelectionForward(inner)
+					const reference = new Backbone({
+						...plain,
+						forward: createRecordingForward(new KernelForward(pickKernelForwardOptions(plain)))
+							.forward,
+					})
+					const backbone = new Backbone({
+						...device,
+						forward: { ...selectable.forward, shift: async (command) => inner.shift(command) },
+					})
+					onTestFinished(async () => {
+						await reference.destroy()
+						await backbone.destroy()
+					})
+					const options = { temperature: 0, presence: 1.5, window }
+					const shift = { keep: 2 }
+					const want = await collectGeneration(
+						reference.generate([72, 101, 108], {
+							limit: 20,
+							shift,
+							sampler: createSampler(options),
+						}),
+					)
+					const got = await collectGeneration(
+						backbone.generate([72, 101, 108], {
+							limit: 20,
+							shift,
+							sampler: createSampler(options),
+						}),
+					)
+					return {
+						got,
+						want,
+						selected: selectable.calls.calls.filter(([operation]) => operation === 'select').length,
+					}
+				}),
+			)
+			expect(readings.map(({ got }) => got)).toStrictEqual(readings.map(({ want }) => want))
+			expect(readings.map(({ got }) => got[0].length)).toStrictEqual([20, 20])
+			// A window of 2 survives every shift; a window of 64 reaches past the shifted sequence.
+			const [narrow, wide] = readings.map(({ selected }) => selected)
+			expect(narrow).toBe(20)
+			expect(wide).toBeGreaterThan(0)
+			expect(wide).toBeLessThan(20)
+		})
+
+		it('keeps a verify round off device selection when the greedy sampler carries a penalty or bias', async () => {
+			const prompt = [72, 101, 108, 108, 72]
+			const readings = await Promise.all(
+				[
+					{ temperature: 0, presence: 1.5 },
+					{ temperature: 0, bias: { 108: Number.NEGATIVE_INFINITY } },
+				].map(async (options) => {
+					const plain = await createRoundOptions(BASE, 24)
+					const device = await createRoundOptions(BASE, 24)
+					const selectable = createSelectionForward(
+						new KernelForward(pickKernelForwardOptions(device)),
+					)
+					const reference = new Backbone(plain)
+					const backbone = new Backbone({ ...device, forward: selectable.forward })
+					onTestFinished(async () => {
+						await reference.destroy()
+						await backbone.destroy()
+					})
+					const [want] = await collectGeneration(
+						reference.generate(prompt, { limit: 6, sampler: createSampler(options) }),
+					)
+					const { drafter } = createScriptedDrafter(backbone.digest, 2, want)
+					const [got] = await collectGeneration(
+						backbone.generate(prompt, { limit: 6, drafter, sampler: createSampler(options) }),
+					)
+					return {
+						got,
+						want,
+						selections: selectable.calls.calls
+							.filter(([operation]) => operation === 'verify')
+							.map(([, , , selection]) => selection),
+					}
+				}),
+			)
+			expect(readings.map(({ got }) => got)).toStrictEqual(readings.map(({ want }) => want))
+			expect(readings.every(({ selections }) => selections.length > 0)).toBe(true)
+			expect(readings.flatMap(({ selections }) => selections)).toStrictEqual(
+				readings.flatMap(({ selections }) => selections.map(() => undefined)),
+			)
 		})
 	})
 

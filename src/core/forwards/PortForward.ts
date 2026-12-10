@@ -248,18 +248,28 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	 *
 	 * @remarks
 	 * The worker selects on its forward's own device top-k where the forward has one. On the kernel
-	 * rung it cuts the logits the forward predicts to the top candidates, so both rungs answer.
+	 * rung it cuts the logits the forward predicts to the top candidates, so both rungs answer. The
+	 * command's `bias` and `penalty` cross the channel as they are, and both rungs apply them before
+	 * the cut.
 	 *
-	 * @param command - The sequence, the rows its caches hold, the candidate limit, and the stop check
+	 * @param command - The sequence, the rows its caches hold, the candidate limit, the bias and
+	 * penalties, and the stop check
 	 * @returns The top candidate ids and logits
 	 */
 	async select(command: SelectCommand): Promise<SelectResult> {
 		const transfer: Transferable[] = []
 		const fresh: Digest[] = []
 		const sequence = this.#wire(command.sequence, transfer, fresh)
+		const { bias, penalty } = command
 		return this.#send(
 			'select',
-			{ sequence, past: command.past, limit: command.limit },
+			{
+				sequence,
+				past: command.past,
+				limit: command.limit,
+				...(bias === undefined ? {} : { bias }),
+				...(penalty === undefined ? {} : { penalty }),
+			},
 			command.check,
 			isSelectResult,
 			transfer,

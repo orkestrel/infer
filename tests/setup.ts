@@ -5688,10 +5688,11 @@ export function createRoundlessForward(inner: ForwardInterface): ForwardInterfac
 
 /**
  * Wraps a `KernelForward` with `select`, `advance`, selection-aware `verify`, and selection-aware
- * `batch`, recording each call's operation, past row, count, and requested selection limit.
+ * `batch`, recording each call's operation, past row, count, and requested selection limit, and
+ * each `select` command whole.
  *
  * @param inner - The real CPU forward
- * @returns The selectable, batchable forward wrapper and its call recorder
+ * @returns The selectable, batchable forward wrapper, its call recorder, and its select recorder
  */
 export function createSelectionForward(inner: KernelForward): {
 	readonly forward: BatchForwardInterface & SelectForwardInterface
@@ -5703,7 +5704,9 @@ export function createSelectionForward(inner: KernelForward): {
 			selection: number | undefined,
 		]
 	>
+	readonly commands: RecorderInterface<readonly [command: SelectCommand]>
 } {
+	const commands = createRecorder<readonly [command: SelectCommand]>()
 	const calls =
 		createRecorder<
 			readonly [
@@ -5715,6 +5718,7 @@ export function createSelectionForward(inner: KernelForward): {
 		>()
 	return {
 		calls,
+		commands,
 		forward: {
 			embed: (command: EmbedCommand) => inner.embed(command),
 			predict: (command: PredictCommand) => inner.predict(command),
@@ -5724,12 +5728,8 @@ export function createSelectionForward(inner: KernelForward): {
 			section: (command) => inner.section(command),
 			select: async (command: SelectCommand): Promise<SelectResult> => {
 				calls.handler('select', command.past, command.limit, command.limit)
-				const logits = await inner.predict(command)
-				const top = computeTopK(logits, command.limit)
-				return {
-					ids: Uint32Array.from(top),
-					logits: Float32Array.from(top.map((id) => logits[id] ?? 0)),
-				}
+				commands.handler(command)
+				return inner.select(command)
 			},
 			advance: async (command: AdvanceCommand): Promise<AdvanceResult> => {
 				calls.handler('advance', command.past, command.count, 1)
@@ -8256,6 +8256,24 @@ export const SAMPLER_GREEDY_CASES: readonly SamplerCase[] = Object.freeze([
 		expected: 1,
 	},
 ])
+
+/**
+ * Lists the sampler options a device selection with `bias` and `penalty` must match `Sampler` on:
+ * Ollama's Qwen3.5 defaults, frequency and repeat penalties greedy and sampled, a narrow window,
+ * and finite biases beside a presence penalty.
+ */
+export const SELECT_PENALTY_CASES: ReadonlyArray<readonly [name: string, options: SamplerOptions]> =
+	Object.freeze([
+		['the Qwen3.5 defaults', { presence: 1.5, temperature: 1, topK: 20, topP: 0.95, seed: 7 }],
+		['a greedy frequency penalty', { frequency: 0.75, temperature: 0 }],
+		['a sampled repeat penalty', { repeat: 1.7, temperature: 0.8, topK: 8, seed: 11 }],
+		['a greedy repeat penalty', { repeat: 3, temperature: 0 }],
+		['a narrow window', { presence: 4, window: 2, temperature: 0 }],
+		[
+			'finite biases beside a presence penalty',
+			{ presence: 0.5, bias: { 5: 2.5, 200: -1 }, temperature: 1, topK: 4, seed: 3 },
+		],
+	])
 
 /**
  * Lists the chain's fixtures: each draws once with a seed of `SAMPLER_SEEDS`, and each name states

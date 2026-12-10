@@ -11378,7 +11378,7 @@ export const FORWARD_FAMILIES: {
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 47 programs across the 26 pass programs `PassFamily` leaves out.
+ * program that runs it: 48 programs across the 26 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -11394,8 +11394,14 @@ export const FORWARD_FAMILIES: {
  * into `main`, `inverse`, and `shift`, `copy`, `convolve`, and `recur` into `main`, `slot`, and
  * `slots`, `attend` into strict 2-pass `main`, `slot`, and `slots` plus fast 1-pass tiled `fast`,
  * `slotFast`, and `slotsFast`, `lora` into `project` and `accumulate`, `select` into `argmax1`,
- * `argmax2`, `topk1`, and `topk2`, `adamw` into `norm`, `reduce`, and `update`, and `route` into
- * `main`, `tally`, and `combined`.
+ * `argmax2`, `topk1`, `topk2`, and `mask`, `adamw` into `norm`, `reduce`, and `update`, and `route`
+ * into `main`, `tally`, and `combined`.
+ *
+ * `select.mask` runs one workgroup over `length` token ids read from its `entries` slot: it copies
+ * each token's logit word at `source + id` to `destination + index`, then overwrites the logit with
+ * the bits of `-3.4028234663852886e38`, so the top-k stages after it rank every listed token last
+ * and the host adjusts the copied logits exactly. It moves words alone and runs no float
+ * arithmetic.
  *
  * `expertBucket.main` sorts the routed items of `state` by expert into the `buckets` words, one
  * workgroup of up to 256 experts: a header of `[tiles, itemsBase, 0, 0]`, one
@@ -13155,6 +13161,26 @@ export const FORWARD_PROGRAMS: {
 			slots: { state: { access: 'read_write', element: 'u32' } },
 			uniform: { name: 'shape', struct: PASS_SHAPES.select },
 			uses: [FORWARD_FRAGMENTS.selection],
+		}),
+		mask: createWGSLProgram({
+			name: 'select.mask',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	for (var index = local; index < shape.length; index += 64u) {
+		let at = shape.source + entries[index];
+		state[shape.destination + index] = state[at];
+		state[at] = 0xff7fffffu;
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'u32' },
+				entries: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.select },
 		}),
 	}),
 	outer: Object.freeze({

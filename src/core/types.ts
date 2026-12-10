@@ -3889,8 +3889,27 @@ export interface ForwardInterface {
 }
 
 /**
+ * Carries the recent-token penalties a device-side selection applies before its top-k cut.
+ *
+ * @remarks
+ * Each key reads as `SamplerOptions` states it, with the same defaults: `presence` 0, `frequency`
+ * 0, `repeat` 1, and `window` `PRESENCE_WINDOW`.
+ *
+ * @example
+ * ```ts
+ * const penalty: SelectPenalty = { presence: 1.5, window: 64 }
+ * ```
+ */
+export type SelectPenalty = Pick<SamplerOptions, 'presence' | 'frequency' | 'repeat' | 'window'>
+
+/**
  * Describes one top-k token selection command sent to a forward seam that selects candidates on the
  * device without reading back the whole vocabulary.
+ *
+ * @remarks
+ * `penalty` reads the last `window` token ids of `sequence`, skipping image embeddings, and adjusts
+ * each one's logit as `Sampler` does: `repeat`, then `frequency`, then `presence`, then `bias`. The
+ * top-k cut runs over the adjusted logits, and `SelectResult.logits` holds the adjusted values.
  *
  * @example
  * ```ts
@@ -3900,6 +3919,10 @@ export interface ForwardInterface {
 export interface SelectCommand extends PredictCommand {
 	/** Holds the number of top candidates to return (`1` to `PASS_SELECT_LIMIT`). */
 	readonly limit: number
+	/** Holds additive logit offsets keyed by token id, as `SamplerOptions.bias` states it. */
+	readonly bias?: Readonly<Record<number, number>>
+	/** Holds the recent-token penalties, read over the last `window` token ids of `sequence`. */
+	readonly penalty?: SelectPenalty
 }
 
 /**
@@ -8037,14 +8060,15 @@ export type PassFamily = Extract<
  * from there; `multiply` adds the 64-wide `tile` from `PASS_GEMM_TILE` rows, `fast` for coalesced
  * fast-mode decode, and `gate` / `gateFast` for fused Gate+Up+SwiGLU projections. `rotate` adds
  * the `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
- * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
- * stages, `route` its `tally` and `combined` modes, `expert` its `gradient`, `fast`, and `tile32`
- * modes, `expertGate` its `main`, `fast`, and `tile32` entries, `attend` its `main`, `slot`,
- * `fast`, `slotFast`, `slots`, and `slotsFast` entries, and `copy`, `convolve`, and `recur` their
- * GPU-resident batched `slot` entries and multi-slot batched `slots` entries alongside `main`.
- * Every other member keeps the one entry `main`. The fused passes are `addNorm`, `ropeCache`,
- * `deltaPrep`, `deltaGateNorm`, and `routeFused`; `expertBucket` is a single-entry tile-bucketing
- * pass whose one program runs on the `state` and `buckets` buffers in every weight format.
+ * `argmax1`, `argmax2`, `topk1`, `topk2`, and `mask` stages, `adamw` its `norm`, `reduce`, and
+ * `update` stages, `route` its `tally` and `combined` modes, `expert` its `gradient`, `fast`, and
+ * `tile32` modes, `expertGate` its `main`, `fast`, and `tile32` entries, `attend` its `main`,
+ * `slot`, `fast`, `slotFast`, `slots`, and `slotsFast` entries, and `copy`, `convolve`, and
+ * `recur` their GPU-resident batched `slot` entries and multi-slot batched `slots` entries
+ * alongside `main`. Every other member keeps the one entry `main`. The fused passes are
+ * `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`; `expertBucket` is a
+ * single-entry tile-bucketing pass whose one program runs on the `state` and `buckets` buffers
+ * in every weight format.
  *
  * @example
  * ```ts
@@ -8085,7 +8109,7 @@ export interface PassEntryMap {
 	/** Names the entries of the `lora` pass program. */
 	readonly lora: 'project' | 'accumulate'
 	/** Names the entries of the `select` pass program. */
-	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2'
+	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2' | 'mask'
 	/** Names the entries of the `transpose` pass program. */
 	readonly transpose: 'decode' | 'tile32'
 	/** Names the entry of the `outer` pass program. */

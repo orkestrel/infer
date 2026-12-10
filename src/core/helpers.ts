@@ -169,6 +169,8 @@ import type {
 	SectionInterface,
 	SectionOptions,
 	SectionTarget,
+	SelectCommand,
+	SelectPenalty,
 	ShaderFeatures,
 	SHA256State,
 	SkinnyPass,
@@ -25811,17 +25813,9 @@ export function penalizeLogits(
 		}
 	}
 	if (counts.size === 0) return logits
-	const presence32 = Math.fround(presence)
-	const frequency32 = Math.fround(frequency)
-	const repeat32 = Math.fround(repeat)
 	const output = new Float32Array(logits)
 	for (const [id, count] of counts) {
-		const raw = output[id] ?? 0
-		const repeated =
-			repeat === 1 ? raw : raw <= 0 ? Math.fround(raw * repeat32) : Math.fround(raw / repeat32)
-		const frequent =
-			frequency === 0 ? repeated : Math.fround(repeated - Math.fround(count * frequency32))
-		output[id] = presence === 0 ? frequent : Math.fround(frequent - presence32)
+		output[id] = computeAdjustedLogit(output[id] ?? 0, count, undefined, options)
 	}
 	return output
 }
@@ -25849,13 +25843,280 @@ export function biasLogits(
 	for (const [key, delta] of entries) {
 		const id = Number(key)
 		if (Number.isInteger(id) && id >= 0 && id < output.length) {
-			output[id] =
-				delta === Number.NEGATIVE_INFINITY
-					? Number.NEGATIVE_INFINITY
-					: Math.fround((output[id] ?? 0) + Math.fround(delta))
+			output[id] = computeAdjustedLogit(output[id] ?? 0, 0, delta, {})
 		}
 	}
 	return output
+}
+
+/**
+ * Computes one token's logit after llama.cpp's recent-token penalties and an additive bias, in the
+ * order `Sampler` applies them.
+ *
+ * @remarks
+ * When `count` is above 0, `repeat` multiplies a logit of at most 0 by `repeat` and divides a
+ * positive logit by it, `frequency` subtracts `count * frequency`, and `presence` subtracts
+ * `presence`, each step rounded to single precision and skipped at its neutral value. Then a
+ * `-Infinity` bias sets `-Infinity`, and a finite bias adds itself, rounded to single precision.
+ * `penalizeLogits` and `biasLogits` adjust each token through it.
+ *
+ * @param raw - The token's logit
+ * @param count - The number of times the token appears in the penalty window
+ * @param bias - The token's additive bias, or undefined for none
+ * @param penalty - The `presence`, `frequency`, and `repeat` penalties
+ * @returns The adjusted logit
+ *
+ * @example
+ * ```ts
+ * computeAdjustedLogit(2, 1, -0.5, { presence: 1.5 }) // 0
+ * ```
+ */
+export function computeAdjustedLogit(
+	raw: number,
+	count: number,
+	bias: number | undefined,
+	penalty: SelectPenalty,
+): number {
+	const presence = count === 0 ? 0 : (penalty.presence ?? 0)
+	const frequency = count === 0 ? 0 : (penalty.frequency ?? 0)
+	const repeat = count === 0 ? 1 : (penalty.repeat ?? 1)
+	const repeat32 = Math.fround(repeat)
+	const repeated =
+		repeat === 1 ? raw : raw <= 0 ? Math.fround(raw * repeat32) : Math.fround(raw / repeat32)
+	const frequent =
+		frequency === 0 ? repeated : Math.fround(repeated - Math.fround(count * Math.fround(frequency)))
+	const present = presence === 0 ? frequent : Math.fround(frequent - Math.fround(presence))
+	if (bias === undefined) return present
+	return bias === Number.NEGATIVE_INFINITY
+		? Number.NEGATIVE_INFINITY
+		: Math.fround(present + Math.fround(bias))
+}
+
+/**
+ * Refuses a selection's `bias` and `penalty` outside their ranges with the `ARGUMENT` code, naming
+ * every faulty member in one refusal.
+ *
+ * @remarks
+ * An absent member passes. `bias` passes `isLogitBias`. `penalty` is a plain record whose
+ * `presence` and `frequency` are finite numbers, whose `repeat` is a finite number above 0, and
+ * whose `window` is a non-negative safe integer, each absent key passing, as
+ * `checkSamplerOptions` reads the same keys.
+ *
+ * @param command - The selection's bias and penalty
+ *
+ * @example
+ * ```ts
+ * checkSelectAdjustment({ penalty: { repeat: 0 } }) // throws a InferError with the ARGUMENT code
+ * ```
+ */
+export function checkSelectAdjustment(command: Pick<SelectCommand, 'bias' | 'penalty'>): void {
+	const { bias, penalty } = command
+	const record = penalty === undefined || isRecord(penalty)
+	const { presence, frequency, repeat, window } = record ? (penalty ?? {}) : {}
+	checkFaults(
+		[
+			[
+				{ bias },
+				bias === undefined || isLogitBias(bias),
+				'bias is not a plain record mapping non-negative integer token ids to finite numbers or -Infinity',
+			],
+			[{ penalty: typeof penalty }, record, `penalty is of type ${typeof penalty}, not a record`],
+			[
+				{ presence },
+				presence === undefined || isFiniteNumber(presence),
+				`presence is ${renderNumber(presence)}, not a finite number`,
+			],
+			[
+				{ frequency },
+				frequency === undefined || isFiniteNumber(frequency),
+				`frequency is ${renderNumber(frequency)}, not a finite number`,
+			],
+			[
+				{ repeat },
+				repeat === undefined || isPositiveNumber(repeat),
+				`repeat is ${renderNumber(repeat)}, not a finite number above 0`,
+			],
+			[
+				{ window },
+				window === undefined || (isNonNegativeInteger(window) && isSafeInteger(window)),
+				`window is ${renderNumber(window)}, not a non-negative integer`,
+			],
+		],
+		(named) => `A selection refuses its penalties: ${named}.`,
+	)
+}
+
+/**
+ * Resolves the `bias` and `penalty` a device-side selection carries to match a sampler's options.
+ *
+ * @remarks
+ * Carries `penalty` only when `window` is above 0 and some penalty leaves its neutral value
+ * (`presence` 0, `frequency` 0, `repeat` 1), and `bias` only when it holds a key. Absent options,
+ * or options with neither, resolve to an empty record, so a caller reads a plain selection there.
+ *
+ * @param options - The sampler's options
+ * @returns The selection's `bias` and `penalty`, each present only where it changes a logit
+ *
+ * @example
+ * ```ts
+ * resolveSelectAdjustment({ presence: 1.5, temperature: 1 })
+ * // { penalty: { presence: 1.5, frequency: 0, repeat: 1, window: 64 } }
+ * ```
+ */
+export function resolveSelectAdjustment(
+	options: SamplerOptions | undefined,
+): Pick<SelectCommand, 'bias' | 'penalty'> {
+	const presence = options?.presence ?? 0
+	const frequency = options?.frequency ?? 0
+	const repeat = options?.repeat ?? 1
+	const window = options?.window ?? PRESENCE_WINDOW
+	const bias = options?.bias
+	const penalized = window > 0 && (presence !== 0 || frequency !== 0 || repeat !== 1)
+	return {
+		...(bias === undefined || Object.keys(bias).length === 0 ? {} : { bias }),
+		...(penalized ? { penalty: { presence, frequency, repeat, window } } : {}),
+	}
+}
+
+/**
+ * Collects the tokens a selection's `bias` and `penalty` adjust, ascending by id, each with its
+ * count in the penalty window and its bias.
+ *
+ * @remarks
+ * The window is the last `window` token ids of `sequence`, image embeddings skipped, read only
+ * when some penalty leaves its neutral value. A token id or bias key that is no integer from 0 to
+ * below `vocabulary` is left out, as `penalizeLogits` and `biasLogits` leave it.
+ *
+ * @param command - The selection's sequence, bias, and penalty
+ * @param vocabulary - The number of logits
+ * @returns One `[id, count, bias]` entry per adjusted token
+ *
+ * @example
+ * ```ts
+ * const command = { sequence: [4, 2, 4], bias: { 7: -Infinity }, penalty: { presence: 1 } }
+ * collectSelectEntries(command, 8) // [[2, 1, undefined], [4, 2, undefined], [7, 0, -Infinity]]
+ * ```
+ */
+export function collectSelectEntries(
+	command: Pick<SelectCommand, 'sequence' | 'bias' | 'penalty'>,
+	vocabulary: number,
+): ReadonlyArray<readonly [id: number, count: number, bias: number | undefined]> {
+	const { sequence, bias, penalty } = command
+	const window = penalty?.window ?? PRESENCE_WINDOW
+	const penalized =
+		window > 0 &&
+		((penalty?.presence ?? 0) !== 0 ||
+			(penalty?.frequency ?? 0) !== 0 ||
+			(penalty?.repeat ?? 1) !== 1)
+	const tokens = penalized
+		? sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+		: []
+	const counts = Map.groupBy(
+		tokens
+			.slice(Math.max(0, tokens.length - window))
+			.filter((id) => Number.isInteger(id) && id >= 0 && id < vocabulary),
+		(id) => id,
+	)
+	const biases = new Map(
+		Object.entries(bias ?? {}).flatMap(([key, delta]) => {
+			const id = Number(key)
+			return Number.isInteger(id) && id >= 0 && id < vocabulary ? [[id, delta] as const] : []
+		}),
+	)
+	return Array.from(new Set([...counts.keys(), ...biases.keys()]))
+		.sort((left, right) => left - right)
+		.map((id) => [id, counts.get(id)?.length ?? 0, biases.get(id)] as const)
+}
+
+/**
+ * Adjusts a selection's logits by its `bias` and `penalty`, returning a fresh array when any token
+ * changes or `logits` unchanged otherwise.
+ *
+ * @remarks
+ * Each entry `collectSelectEntries` collects takes `computeAdjustedLogit`, so the result equals
+ * `biasLogits(penalizeLogits(logits, tokens, penalty), bias)` over the sequence's token ids, as
+ * `Sampler` scores them.
+ *
+ * @param logits - The next-token logits
+ * @param command - The selection's sequence, bias, and penalty
+ * @returns The adjusted logits
+ *
+ * @example
+ * ```ts
+ * adjustSelectLogits(Float32Array.of(2, 1), { sequence: [0], penalty: { presence: 1.5 } })
+ * // Float32Array [0.5, 1]
+ * ```
+ */
+export function adjustSelectLogits(
+	logits: Float32Array,
+	command: Pick<SelectCommand, 'sequence' | 'bias' | 'penalty'>,
+): Float32Array {
+	const entries = collectSelectEntries(command, logits.length)
+	if (entries.length === 0) return logits
+	const output = new Float32Array(logits)
+	const penalty = command.penalty ?? {}
+	for (const [id, count, bias] of entries) {
+		output[id] = computeAdjustedLogit(logits[id] ?? 0, count, bias, penalty)
+	}
+	return output
+}
+
+/**
+ * Merges a device top-k cut over masked logits with the adjusted logits of the masked tokens into
+ * the selection the adjusted logits give.
+ *
+ * @remarks
+ * The device masks each token `collectSelectEntries` names before its cut and gathers that token's
+ * raw logit into `raws`, in entry order. The merge drops the masked tokens from `candidates`,
+ * adjusts each raw logit with `computeAdjustedLogit`, and keeps the top `limit` of both by
+ * descending logit and ascending id, as `computeTopK` orders them. Returns undefined when the cut
+ * holds fewer unmasked tokens than the result needs and leaves some unmasked token out, since
+ * that token could outrank an adjusted one; the caller then reads the whole row.
+ *
+ * @param candidates - The device's top-k cut over the masked logits
+ * @param raws - The masked tokens' raw logits, in entry order
+ * @param command - The selection's sequence, limit, bias, and penalty
+ * @param vocabulary - The number of logits
+ * @returns The adjusted selection, or undefined when the cut cannot decide it
+ *
+ * @example
+ * ```ts
+ * const candidates = { ids: Uint32Array.of(1), logits: Float32Array.of(3) }
+ * const command = { sequence: [0], limit: 1, penalty: { presence: 1.5 } }
+ * mergeSelectCandidates(candidates, Float32Array.of(5), command, 2)
+ * // { ids: Uint32Array [0], logits: Float32Array [3.5] }
+ * ```
+ */
+export function mergeSelectCandidates(
+	candidates: SelectResult,
+	raws: Float32Array,
+	command: Pick<SelectCommand, 'sequence' | 'limit' | 'bias' | 'penalty'>,
+	vocabulary: number,
+): SelectResult | undefined {
+	const entries = collectSelectEntries(command, vocabulary)
+	const masked = new Set(entries.map(([id]) => id))
+	const count = Math.min(command.limit, vocabulary)
+	const kept = Array.from(
+		candidates.ids,
+		(id, index) => [id, candidates.logits[index] ?? 0] as const,
+	)
+		.filter(([id]) => !masked.has(id))
+		.slice(0, count)
+	if (kept.length < count && kept.length < vocabulary - entries.length) return undefined
+	const penalty = command.penalty ?? {}
+	const adjusted = entries.map(
+		([id, tally, bias], index) =>
+			[id, computeAdjustedLogit(raws[index] ?? 0, tally, bias, penalty)] as const,
+	)
+	const merged = [...kept, ...adjusted]
+		.sort(([leftId, left], [rightId, right]) =>
+			left > right ? -1 : left < right ? 1 : leftId - rightId,
+		)
+		.slice(0, count)
+	return {
+		ids: Uint32Array.from(merged, ([id]) => id),
+		logits: Float32Array.from(merged, ([, logit]) => logit),
+	}
 }
 
 /**
@@ -34326,15 +34587,15 @@ export function resolveSkinnyPass(
  * (0, 1, 2, or 3); an `expertGate` pass runs `main`, `fast`, or `tile32` by its nineteenth
  * parameter (0, 1, or 2); an `expertBucket` pass runs `main`; a `route` pass runs `main`,
  * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `project` when its first
- * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`, or
- * `topk2` by its first parameter; an `adamw` pass runs `norm`, `reduce`, or `update` by its first
- * parameter; a `rotate` pass runs `main`, `inverse`, or `shift` by its optional tenth parameter;
- * `copy`, `attend`, and `recur` run `slot` when given extra cache/slot bindings
- * (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot` when `bindings.length > 2`
- * and `main` otherwise; a trailing `slots` selector word of 1 (index 6 on `copy`, 15 on `attend`,
- * 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry before the binding count
- * is read, and an `attend` pass whose `fast` word at index 14 is also 1 runs `slotsFast`; every
- * other pass runs `main`. The selection holds `format` exactly when
+ * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`,
+ * `topk2`, or `mask` by its first parameter (0, 1, 2, 3, or 4); an `adamw` pass runs `norm`,
+ * `reduce`, or `update` by its first parameter; a `rotate` pass runs `main`, `inverse`, or
+ * `shift` by its optional tenth parameter; `copy`, `attend`, and `recur` run `slot` when given
+ * extra cache/slot bindings (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot`
+ * when `bindings.length > 2` and `main` otherwise; a trailing `slots` selector word of 1 (index 6
+ * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
+ * before the binding count is read, and an `attend` pass whose `fast` word at index 14 is also 1
+ * runs `slotsFast`; every other pass runs `main`. The selection holds `format` exactly when
  * the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a `multiply`,
  * `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
@@ -34400,7 +34661,16 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 	}
 	if (program === 'select') {
 		const mode = parameters[0] ?? 0
-		const entry = mode === 0 ? 'argmax1' : mode === 1 ? 'argmax2' : mode === 2 ? 'topk1' : 'topk2'
+		const entry =
+			mode === 0
+				? 'argmax1'
+				: mode === 1
+					? 'argmax2'
+					: mode === 2
+						? 'topk1'
+						: mode === 3
+							? 'topk2'
+							: 'mask'
 		return { program, entry }
 	}
 	if (program === 'adamw') {

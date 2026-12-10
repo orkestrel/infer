@@ -87,6 +87,7 @@ import {
 } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
+	adjustSelectLogits,
 	alignOffset,
 	buildAttentionPasses,
 	buildAttendPass,
@@ -115,6 +116,8 @@ import {
 	checkCount,
 	checkDestroyed,
 	checkSectionBinding,
+	checkSelectAdjustment,
+	collectSelectEntries,
 	computeChannels,
 	computeDeltaProjection,
 	computeDeltaStamp,
@@ -135,6 +138,7 @@ import {
 	createPassBuffer,
 	fusePasses,
 	joinBytes,
+	mergeSelectCandidates,
 	planPasses,
 	readCacheRow,
 	readDeviceLimits,
@@ -248,6 +252,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#deltaSnapshotBuffer: GPUBuffer | undefined
 	#deltaSnapshotBytes = 0
 	#vramDelta: DeltaState | undefined
+	#maskBuffer: GPUBuffer | undefined
+	#maskBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap> | undefined
 	#unrollBuffer: GPUBuffer | undefined
 	#decodeUnroll:
 		| {
@@ -662,6 +668,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		unique.set(FORWARD_PROGRAMS.copy.main.name, FORWARD_PROGRAMS.copy.main)
 		unique.set(FORWARD_PROGRAMS.copy.slot.name, FORWARD_PROGRAMS.copy.slot)
 		unique.set(FORWARD_PROGRAMS.copy.slots.name, FORWARD_PROGRAMS.copy.slots)
+		unique.set(FORWARD_PROGRAMS.select.mask.name, FORWARD_PROGRAMS.select.mask)
 		if (this.#attentionCaches().length > 0) {
 			unique.set(FORWARD_PROGRAMS.attend.slots.name, FORWARD_PROGRAMS.attend.slots)
 			if (!this.#context.strict) {
@@ -799,7 +806,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * token ids and logits on the GPU (`8` B readback for greedy, `<= 512` B for `limit <= 64`),
 	 * preserving exact lowest-token-id tie order.
 	 *
-	 * @param command - The sequence, cached row count, candidate limit, and stop check
+	 * @remarks
+	 * With `bias` or `penalty`, one `select.mask` workgroup copies the raw logit of each token
+	 * `collectSelectEntries` names and masks it before the cut, the readback grows by 4 B per such
+	 * token, and `mergeSelectCandidates` adjusts those logits on the host and merges them into the
+	 * cut, so the result equals `Sampler`'s scores bit for bit. Where the activation scratch holds
+	 * too few words for the copied logits, or the cut holds too few unmasked tokens to decide, it
+	 * reads the whole row and adjusts it with `adjustSelectLogits`. Rejects with the `ARGUMENT` code
+	 * where `checkSelectAdjustment` refuses `bias` or `penalty`.
+	 *
+	 * @param command - The sequence, cached row count, candidate limit, bias, penalties, and stop
+	 * check
 	 * @returns Top candidate ids and logits in descending-logit, ascending-id order
 	 */
 	async select(command: SelectCommand): Promise<SelectResult> {
@@ -901,18 +918,152 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
 			)
 		}
+		checkSelectAdjustment(command)
 		const k = Math.min(limit, vocabulary)
 		const lastToken = sequence[past]
-		const bytes =
+		const cached =
 			past >= 1 &&
 			totalRows === past + 1 &&
 			past + 1 <= this.#context.limit &&
 			typeof lastToken === 'number' &&
 			!sequence.some((entry) => typeof entry !== 'number') &&
 			this.#canDecodeCached()
-				? await this.#runDecodeCached(lastToken, past, k, check)
-				: await this.#runSelectFallback(sequence, past, totalRows, k, check)
-		return this.#unpackSelect(bytes, k)
+		const entries = collectSelectEntries(command, vocabulary)
+		if (entries.length === 0) {
+			const bytes =
+				cached && typeof lastToken === 'number'
+					? await this.#runDecodeCached(lastToken, past, k, check)
+					: await this.#runSelectFallback(sequence, past, totalRows, k, check)
+			return this.#unpackSelect(bytes, k)
+		}
+		const { activations, logits } = this.#layout
+		const { destination } = this.#planSelectPasses(k)
+		// The masked tokens' raw logits land after the cut's words, inside the activation scratch.
+		const gather = destination + 2 * k
+		if (gather + entries.length > activations + logits) {
+			const row = await this.#predict({ sequence, past, check })
+			return this.#cut(adjustSelectLogits(row, command), k)
+		}
+		const ids = Uint32Array.from(entries, ([id]) => id)
+		const mask = await this.#ensureMask(ids.length)
+		const bytes =
+			cached && typeof lastToken === 'number'
+				? await this.#runDecodeCached(lastToken, past, k, check, { ...mask, ids, gather })
+				: await this.#runSelectMasked(sequence, past, totalRows, k, { ...mask, ids, gather }, check)
+		const raws = new Float32Array(bytes.slice(8 * k, 8 * k + 4 * ids.length))
+		const merged = mergeSelectCandidates(this.#unpackSelect(bytes, k), raws, command, vocabulary)
+		if (merged !== undefined) return merged
+		// The cut holds too few unmasked tokens to decide: read the masked row and restore its raws.
+		const row = new Float32Array(
+			await this.#readState([[4 * (activations + logits), 4 * vocabulary]]),
+		)
+		for (let index = 0; index < ids.length; index += 1) {
+			row[ids[index] ?? 0] = raws[index] ?? 0
+		}
+		return this.#cut(adjustSelectLogits(row, command), k)
+	}
+
+	// Cuts a row of logits to its top `k` candidates, highest logit first.
+	#cut(row: Float32Array, k: number): SelectResult {
+		const order = computeTopK(row, k)
+		return {
+			ids: Uint32Array.from(order),
+			logits: Float32Array.from(order, (id) => row[id] ?? 0),
+		}
+	}
+
+	// Grows the persistent mask id buffer to hold `count` token ids and binds the `select.mask`
+	// program over the state and that buffer, rebinding only after the buffer grows.
+	async #ensureMask(count: number): Promise<{
+		readonly buffer: GPUBuffer
+		readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+	}> {
+		const statement = await this.#prepareNamed(FORWARD_PROGRAMS.select.mask)
+		const needed = 2 ** Math.ceil(Math.log2(Math.max(256, 4 * count)))
+		if (this.#maskBuffer === undefined || this.#maskBuffer.size < needed) {
+			this.#maskBuffer?.destroy()
+			this.#maskBuffer = createPassBuffer(this.#device, needed)
+			this.#maskBinding = undefined
+		}
+		const buffer = this.#maskBuffer
+		const binding =
+			this.#maskBinding ??
+			statement.bind(
+				buildPassBuffers(
+					statement.program,
+					[this.#state(), { buffer: 1, offset: 0, size: buffer.size }],
+					[this.#stateBuffer, buffer],
+				),
+			)
+		this.#maskBinding = binding
+		return { buffer, binding }
+	}
+
+	// Records the `select.mask` dispatch: copies each listed token's logit to `gather` and masks it.
+	#encodeMask(
+		batch: WGSLBatchInterface,
+		mask: {
+			readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+			readonly ids: Uint32Array
+			readonly gather: number
+		},
+	): void {
+		const { activations, logits } = this.#layout
+		batch.encode(
+			mask.binding,
+			buildPassValues(FORWARD_PROGRAMS.select.mask.uniform.struct, [
+				4,
+				activations + logits,
+				0,
+				mask.gather,
+				mask.ids.length,
+				0,
+				0,
+			]),
+			[1, 1, 1],
+		)
+	}
+
+	// Runs a general sequence's rows and readout, then masks the listed tokens, cuts the top `k`, and
+	// reads the cut with the masked tokens' raw logits in one window.
+	async #runSelectMasked(
+		sequence: readonly SequenceEntry[],
+		past: number,
+		totalRows: number,
+		k: number,
+		mask: {
+			readonly buffer: GPUBuffer
+			readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+			readonly ids: Uint32Array
+			readonly gather: number
+		},
+		check: () => void,
+	): Promise<ArrayBuffer> {
+		const { steps, lastCount } = this.#planSequence(sequence, past, totalRows)
+		await this.#run(steps, this.#buildReadoutPasses(lastCount), 0, 0, check)
+		const { passes, destination } = this.#planSelectPasses(k)
+		const statements = await this.#preparePasses(passes)
+		check()
+		checkDestroyed(this.#destroyed, 'The forward')
+		const bytes = await this.#finishBatches(async (executions) => {
+			const batch = this.#session.batch()
+			try {
+				batch.write({ buffer: mask.buffer }, mask.ids)
+				this.#encodeMask(batch, mask)
+				this.#encodePasses(batch, statements, passes, this.#activeBuffers())
+				const read = this.#recordState(batch, [[4 * destination, 4 * (2 * k + mask.ids.length)]])
+				batch.submit()
+				const settled = this.#settle(batch)
+				executions.push(settled)
+				await settled
+				return read === undefined ? new ArrayBuffer(0) : await read
+			} catch (cause) {
+				if (!batch.submitted) batch.abort()
+				throw cause
+			}
+		})
+		check()
+		return bytes
 	}
 
 	/**
@@ -2880,6 +3031,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#scratchCapacity = 0
 		this.#unrollBuffer?.destroy()
 		this.#unrollBuffer = undefined
+		this.#maskBuffer?.destroy()
+		this.#maskBuffer = undefined
+		this.#maskBinding = undefined
 		this.#deltaSnapshotBuffer?.destroy()
 		this.#deltaSnapshotBuffer = undefined
 		this.#deltaSnapshotBytes = 0
@@ -3824,12 +3978,20 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return built
 	}
 
-	// Runs one cached single-token decode (+ optional selection) with zero pass planning or binding allocs.
+	// Runs one cached single-token decode (+ optional selection) with zero pass planning or binding
+	// allocs; a mask copies and masks its listed tokens' logits before the selection, and the read
+	// window then carries their raw logits after the cut.
 	async #runDecodeCached(
 		tokenId: number,
 		past: number,
 		selectLimit: number | undefined,
 		check: () => void,
+		mask?: {
+			readonly buffer: GPUBuffer
+			readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+			readonly ids: Uint32Array
+			readonly gather: number
+		},
 	): Promise<ArrayBuffer> {
 		const cache = await this.#ensureDecodeCache()
 		const selectEntry =
@@ -3843,7 +4005,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const primary: readonly [byteOffset: number, byteLength: number] =
 			selectEntry === undefined || selectLimit === undefined
 				? [4 * (activations + logits), 4 * vocabulary]
-				: [4 * selectEntry.destination, 8 * selectLimit]
+				: [4 * selectEntry.destination, 8 * selectLimit + 4 * (mask?.ids.length ?? 0)]
 		const windows: ReadonlyArray<readonly [byteOffset: number, byteLength: number]> = [
 			primary,
 			...ledger,
@@ -3853,6 +4015,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const batch = this.#session.batch()
 			try {
 				batch.write({ buffer: state, offset: 4 * (activations + normed) }, this.#tokenWord)
+				if (mask !== undefined) batch.write({ buffer: mask.buffer }, mask.ids)
 				this.#clearLedger(batch)
 				for (const entry of cache.entries) {
 					if (entry.patch.kind === 'past') {
@@ -3867,6 +4030,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					batch.encode(entry.binding, entry.values, entry.groups)
 				}
 				if (selectEntry !== undefined) {
+					if (mask !== undefined) this.#encodeMask(batch, mask)
 					for (const sEntry of selectEntry.entries) {
 						batch.encode(sEntry.binding, sEntry.values, sEntry.groups)
 					}

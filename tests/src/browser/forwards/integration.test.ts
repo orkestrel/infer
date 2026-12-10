@@ -12,6 +12,8 @@ import type {
 	ForwardSetup,
 	ImageEmbedding,
 	RotaryPosition,
+	SamplerOptions,
+	SequenceEntry,
 } from '@src/core'
 import { isRecord } from '@orkestrel/contract'
 import { createRecorder, requireValue, waitForEvent } from '@orkestrel/test'
@@ -22,6 +24,7 @@ import {
 	alignOffset,
 	Backbone,
 	BatchScheduler,
+	biasLogits,
 	buildGGUF,
 	buildPassBuffers,
 	buildPassValues,
@@ -45,9 +48,11 @@ import {
 	isInferError,
 	joinBytes,
 	KernelForward,
+	penalizeLogits,
 	planPasses,
 	PortForward,
 	readDeviceLimits,
+	resolveSelectAdjustment,
 	ROUND_ROWS,
 	Sampler,
 	Section,
@@ -77,6 +82,7 @@ import {
 	pickGraphicsForwardOptions,
 	pickKernelForwardOptions,
 	QUANT_MOE_ARCHITECTURE,
+	SELECT_PENALTY_CASES,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_DRAWS,
@@ -689,6 +695,162 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			expect(proposals.count).toBeGreaterThan(0)
 			expect(draftedTokens).toStrictEqual(plainTokens)
 		}
+	})
+
+	it('masks and adjusts bias and penalties around the GPU cut to the bits of Sampler over the predicted row, cached, uncached, and over an image', async () => {
+		const runs: ReadonlyArray<
+			readonly [family: string, base: Uint8Array<ArrayBuffer>, limit: number, image: boolean]
+		> = [
+			['llama', buildTinyBase(), 20, false],
+			['qwen35', buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, true],
+		]
+		const readings: Array<{
+			readonly name: string
+			readonly ids: readonly number[]
+			readonly want: readonly number[]
+			readonly bits: boolean
+			readonly draws: readonly number[]
+			readonly reference: readonly number[]
+		}> = []
+		// Every case runs on one device after the one before it, so the log fills in run order.
+		for (const [family, base, limit, imaged] of runs) {
+			const options = await createBackboneOptions(base, limit)
+			await options.executor.destroy()
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+			onTestFinished(() => forward.destroy())
+			await forward.warmup()
+			const { vocabulary, dimension } = options.context.architecture
+			const ends = options.tokenizer.ends
+			const image: ImageEmbedding = {
+				grid: { width: 28, height: 28, columns: 2, rows: 1 },
+				values: Float32Array.from({ length: 2 * dimension }, (_, index) => ((index % 7) - 3) * 0.1),
+				digest: 'b'.repeat(64),
+			}
+			const tokens = [...PASS_BLOCK_TOKENS, 263, 5, 263]
+			const shapes: ReadonlyArray<
+				readonly [shape: string, sequence: readonly SequenceEntry[], past: number]
+			> = [
+				['uncached', tokens, 0],
+				['cached', tokens, tokens.length - 1],
+				...(imaged ? [['an image', [3, image, 5, 3, 5, 5], 0] as const] : []),
+			]
+			for (const [shape, sequence, past] of shapes) {
+				// A cold prefix rebuilds the delta state a cached row reads; an uncached select runs
+				// every row from 0 again, so its one-token prefix changes nothing it reads.
+				const prefix = sequence.slice(0, Math.max(past, 1))
+				await forward.predict({ sequence: prefix, past: 0, check: () => undefined })
+				const row = await forward.predict({ sequence, past, check: () => undefined })
+				const top = computeTopK(row, 1)[0] ?? 0
+				const history = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+				const cases: ReadonlyArray<readonly [name: string, options: SamplerOptions]> = [
+					...SELECT_PENALTY_CASES,
+					['no adjusted token, a window of 0', { temperature: 0, presence: 1.5, window: 0 }],
+					[
+						'a greedy ban of the top logit',
+						{ temperature: 0, bias: { [top]: Number.NEGATIVE_INFINITY } },
+					],
+					[
+						'a sampled ban of the top logit',
+						{ temperature: 1, topK: 12, bias: { [top]: Number.NEGATIVE_INFINITY }, seed: 3 },
+					],
+					[
+						'ignore_eos with a presence penalty',
+						{
+							temperature: 0,
+							presence: 1.5,
+							bias: Object.fromEntries(ends.map((id) => [id, Number.NEGATIVE_INFINITY])),
+						},
+					],
+					[
+						'a bias on every id',
+						{
+							temperature: 1,
+							topK: 64,
+							seed: 8,
+							bias: Object.fromEntries(
+								Array.from({ length: vocabulary }, (_, id) => [
+									id,
+									id % 3 === 0 ? Number.NEGATIVE_INFINITY : (id % 5) * 0.25,
+								]),
+							),
+						},
+					],
+				]
+				for (const [name, sampler] of cases) {
+					await forward.predict({ sequence: prefix, past: 0, check: () => undefined })
+					const count = requireValue(new Sampler(sampler).limit)
+					const selected = await forward.select({
+						sequence,
+						past,
+						limit: count,
+						...resolveSelectAdjustment(sampler),
+						check: () => undefined,
+					})
+					const scores = biasLogits(penalizeLogits(row, history, sampler), sampler.bias ?? {})
+					const want = computeTopK(scores, count)
+					const picker = new Sampler(sampler)
+					const local = new Sampler(sampler)
+					readings.push({
+						name: `${family}, ${shape}: ${name}`,
+						ids: Array.from(selected.ids),
+						want: Array.from(want),
+						bits: matchesBits(
+							selected.logits,
+							Float32Array.from(want, (id) => scores[id] ?? 0),
+						),
+						draws: Array.from({ length: 16 }, () => picker.select(selected)),
+						reference: Array.from({ length: 16 }, () => local.sample(row, history)),
+					})
+				}
+			}
+		}
+		expect(readings.map(({ name, ids }) => [name, ids])).toStrictEqual(
+			readings.map(({ name, want }) => [name, want]),
+		)
+		expect(readings.map(({ name, bits }) => [name, bits])).toStrictEqual(
+			readings.map(({ name }) => [name, true]),
+		)
+		expect(readings.map(({ name, draws }) => [name, draws])).toStrictEqual(
+			readings.map(({ name, reference }) => [name, reference]),
+		)
+		// Eleven cases over two llama shapes and three qwen35 shapes.
+		expect(readings).toHaveLength(5 * 11)
+	})
+
+	it('refuses a malformed selection bias or penalty with ARGUMENT before running a row on the device', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 20)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+		onTestFinished(() => forward.destroy())
+		const faults = await Promise.all(
+			[
+				{ bias: { 0: Number.POSITIVE_INFINITY } },
+				{ bias: { 1.5: 2 } },
+				{ penalty: { repeat: 0 } },
+				{ penalty: { window: -2 } },
+			].map(async (adjustment) =>
+				forward
+					.select({
+						sequence: PASS_BLOCK_TOKENS,
+						past: 0,
+						limit: 1,
+						...adjustment,
+						check: () => undefined,
+					})
+					.then(
+						() => undefined,
+						(error: unknown) => error,
+					),
+			),
+		)
+		expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 
 	it('executes steady-state decode with zero createBuffer calls and matches GPU select against CPU Sampler including tie-order negative control', async () => {

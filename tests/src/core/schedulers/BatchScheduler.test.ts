@@ -5,6 +5,7 @@ import type {
 	DeltaState,
 	GenerationOptions,
 	InferMetricName,
+	SamplerOptions,
 } from '@src/core'
 import {
 	captureError,
@@ -47,6 +48,7 @@ import {
 	isBatchStats,
 	isCacheFormat,
 	isDeltaSnapshot,
+	isInferError,
 	MemorySource,
 	readCacheRow,
 	readFloatBits,
@@ -72,6 +74,7 @@ import {
 	createBatchSchedulerFixture,
 	createBrokenClearMask,
 	createForbiddingMask,
+	createRecordingForward,
 	createSelectionForward,
 	findArgmax,
 	matchesBits,
@@ -1150,6 +1153,91 @@ describe('BatchScheduler matrix', () => {
 		expect(
 			selectable.calls.calls.some(([op, , , selection]) => op === 'batch' && selection === 4),
 		).toBe(true)
+	})
+
+	it('keeps a span off device selection under sampler bias or penalties and draws what the full-logit path draws', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 24)
+		const ends = options.tokenizer.ends
+		const ignore = Object.fromEntries(ends.map((id) => [id, Number.NEGATIVE_INFINITY]))
+		const cases: ReadonlyArray<readonly [name: string, sampler: SamplerOptions]> = [
+			['the Qwen3.5 defaults', { presence: 1.5, temperature: 1, topK: 20, topP: 0.95, seed: 7 }],
+			['ignore_eos, greedy', { temperature: 0, bias: ignore }],
+			['ignore_eos, sampled', { temperature: 1, topK: 8, presence: 1.5, bias: ignore, seed: 5 }],
+			['a plain top-k control', { temperature: 0.8, topK: 4, topP: 0.9, seed: 7 }],
+		]
+		const selectable = createSelectionForward(new KernelForward(pickKernelForwardOptions(options)))
+		const scheduler = createBatchScheduler({
+			forward: selectable.forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 4,
+			limit: 24,
+			block: 4,
+			chunk: 16,
+		})
+		const plain = await createBackboneOptions(buildTinyBase(), 24)
+		const reference = new Backbone({
+			...plain,
+			forward: createRecordingForward(new KernelForward(pickKernelForwardOptions(plain))).forward,
+		})
+		onTestFinished(async () => {
+			await scheduler.destroy()
+			await reference.destroy()
+		})
+		const prompts = [
+			[72, 101, 108, 108, 72],
+			[1, 2, 3],
+			[4, 5, 6, 4],
+			[7, 8, 9],
+		]
+		const got = await Promise.all(
+			cases.map(async ([, sampler], index) =>
+				collectGeneration(
+					scheduler.generate(prompts[index] ?? [], { limit: 6, sampler: createSampler(sampler) }),
+				),
+			),
+		)
+		// The reference backbone runs one generation at a time, so its log fills in case order.
+		const want: Array<Awaited<ReturnType<typeof collectGeneration>>> = []
+		for (const [index, [, sampler]] of cases.entries()) {
+			want.push(
+				await collectGeneration(
+					reference.generate(prompts[index] ?? [], { limit: 6, sampler: createSampler(sampler) }),
+				),
+			)
+		}
+		expect(cases.map(([name], index) => [name, got[index]])).toStrictEqual(
+			cases.map(([name], index) => [name, want[index]]),
+		)
+		expect(
+			got.slice(1, 3).map(([tokens, reason]) => [tokens.some((id) => ends.includes(id)), reason]),
+		).toStrictEqual([
+			[false, 'limit'],
+			[false, 'limit'],
+		])
+		const selections = new Set(
+			selectable.calls.calls.flatMap(([operation, , , selection]) =>
+				operation === 'batch' ? [selection] : [],
+			),
+		)
+		// Only the plain control asks for a device cut; every adjusted sampler reads full logits.
+		expect(selections).toStrictEqual(new Set([undefined, 4]))
+	})
+
+	it('refuses a sampler whose bias or penalties fall outside their ranges with ARGUMENT before it reaches a span', () => {
+		const refusals = [
+			{ bias: { 0: Number.POSITIVE_INFINITY } },
+			{ presence: Number.NaN },
+			{ repeat: 0 },
+			{ window: -1 },
+		].map((sampler) => captureError(() => createSampler(sampler)))
+		expect(refusals.map((refusal) => isInferError(refusal) && refusal.code)).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 
 	it('requests device-side selection in BatchSpan when forward implements select and emits unmasked vs masked siblings cleanly', async () => {

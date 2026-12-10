@@ -59,6 +59,8 @@ import {
 } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
+	adjustSelectLogits,
+	checkSelectAdjustment,
 	collectBuffers,
 	computeDeltaStateSizes,
 	computeMixers,
@@ -77,6 +79,7 @@ import {
 	isDeltaState,
 	isForwardRequest,
 	isForwardSetup,
+	isLogitBias,
 	isSectionOptions,
 	isSelectForward,
 } from '../validators.js'
@@ -387,13 +390,32 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			return forward.prefill({ sequence: resolved, past, check })
 		}
 		if (command === 'select') {
-			const { sequence, past, limit } = this.#read(
+			const { sequence, past, limit, bias, penalty } = this.#read(
 				input,
-				recordOf({ sequence: isArray, past: isNumber, limit: isNumber }),
+				recordOf(
+					{
+						sequence: isArray,
+						past: isNumber,
+						limit: isNumber,
+						bias: isLogitBias,
+						penalty: recordOf(
+							{ presence: isNumber, frequency: isNumber, repeat: isNumber, window: isNumber },
+							['presence', 'frequency', 'repeat', 'window'],
+						),
+					},
+					['bias', 'penalty'],
+				),
 				command,
 			)
 			const resolved = this.#resolve(sequence, fresh, command)
-			return this.#select(forward, { sequence: resolved, past, limit, check })
+			return this.#select(forward, {
+				sequence: resolved,
+				past,
+				limit,
+				...(bias === undefined ? {} : { bias }),
+				...(penalty === undefined ? {} : { penalty }),
+				check,
+			})
 		}
 		if (command === 'advance') {
 			const { sequence, past, count } = this.#read(
@@ -492,7 +514,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 	}
 
 	// Selects the top candidates of the next token: the forward's own select where it has one, and a
-	// top-k cut of its predicted logits otherwise.
+	// top-k cut of its predicted logits, adjusted by the command's bias and penalties, otherwise.
 	async #select(forward: BatchForwardInterface, command: SelectCommand): Promise<SelectResult> {
 		if (isSelectForward(forward)) return forward.select(command)
 		const { sequence, past, limit, check } = command
@@ -502,6 +524,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				{ code: 'ARGUMENT', context: { limit } },
 			)
 		}
+		checkSelectAdjustment(command)
 		const rows = countSequenceRows(sequence)
 		if (rows <= past) {
 			throw new InferError(
@@ -510,7 +533,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			)
 		}
 		const raw = await forward.predict({ sequence, past, check })
-		return this.#pick(raw, limit)
+		return this.#pick(adjustSelectLogits(raw, command), limit)
 	}
 
 	// Decodes greedy tokens: the forward's own advance where it has one, and one predicted row per
