@@ -968,6 +968,7 @@ describe('src core entry', () => {
 				'QWEN35_BLOCK_TENSORS',
 				'QWEN35_BOOKKEEPING',
 				'QWEN35_CONTEXT',
+				'QWEN35_MTP_TENSORS',
 				'QWEN35_SPLIT_PATTERN',
 				'QWEN35_TENSORS',
 				'QWEN35_THETA',

@@ -1,12 +1,75 @@
+import type { Raster } from '@orkestrel/image'
 import type { DeviceReading, GraphicsDeviceOptions, HostReading } from '@src/core'
 import { isFiniteNumber } from '@orkestrel/contract'
+import { createRasterDecoder, detectImageFormat, isImageError } from '@orkestrel/image'
+import { decodeBrowserImage } from '@orkestrel/image/browser'
 import {
+	checkSignal,
 	inferDeviceTier,
+	InferError,
 	readDeviceLimits,
 	readHostSimd,
 	recordThreadFault,
 	resolveThreadSize,
 } from '@src/core'
+
+/**
+ * Decodes a PNG, JPEG, WebP, or GIF file's bytes into an 8-bit RGB raster for an infer provider's
+ * `decoder` option.
+ *
+ * @remarks
+ * PNG and JPEG files decode through `@orkestrel/image`'s `createRasterDecoder` with the
+ * `stb_image`-compatible PNG options `encodeImages` uses, so their rasters match the provider's
+ * default path byte for byte. WebP and GIF files decode through the browser's native codecs by
+ * `@orkestrel/image/browser`'s `decodeBrowserImage`, which drops the alpha channel and reads the
+ * default frame of an animated file, as `createImageBitmap` does. Thrown with the `ARGUMENT` code
+ * when `bytes` is not a `Uint8Array`, with the `ABORT` code when `signal` has aborted or aborts
+ * during the decode, and with the `FORMAT` code for a file of another format or a malformed file.
+ * A thrown `ImageError` keeps its `context` and becomes the `cause`.
+ *
+ * @param bytes - The image file's bytes
+ * @param signal - Cancels the decode; it then rejects with the `ABORT` code
+ * @returns The decoded raster
+ *
+ * @example
+ * ```ts
+ * const provider = new InferProvider({ backbone, format, encoder, decoder: decodeWebImage })
+ * const raster = await decodeWebImage(webpBytes)
+ * raster.samples.length // raster.width * raster.height * 3
+ * ```
+ */
+export async function decodeWebImage(
+	bytes: Uint8Array,
+	signal?: AbortSignal,
+): Promise<Raster<ArrayBuffer>> {
+	if (!(bytes instanceof Uint8Array)) {
+		throw new InferError('The image decode reads a Uint8Array of image file bytes.', {
+			code: 'ARGUMENT',
+			context: { field: 'bytes' },
+		})
+	}
+	checkSignal(signal, 'The image decode')
+	const format = detectImageFormat(bytes)
+	try {
+		if (format === 'png' || format === 'jpeg') {
+			return createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode()
+		}
+		if (format === 'webp' || format === 'gif') {
+			return await decodeBrowserImage(bytes, signal === undefined ? undefined : { signal })
+		}
+	} catch (error) {
+		if (!isImageError(error)) throw error
+		throw new InferError(error.message, {
+			code: error.code === 'ABORT' ? 'ABORT' : error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
+			...(error.context === undefined ? {} : { context: error.context }),
+			cause: error,
+		})
+	}
+	throw new InferError(
+		'The image decode reads PNG, JPEG, WebP, and GIF files; these bytes open no such file.',
+		{ code: 'FORMAT', context: { length: bytes.length } },
+	)
+}
 
 /**
  * Records the first failure among a host's Web Workers in the host's status buffer, listening to one

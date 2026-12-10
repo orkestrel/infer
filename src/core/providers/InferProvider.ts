@@ -19,6 +19,7 @@ import type {
 	ChatTemplateInterface,
 	DrafterInterface,
 	EncoderInterface,
+	ImageDecodeHandler,
 	ImageEmbedding,
 	InferProviderOptions,
 	MaskInterface,
@@ -48,6 +49,7 @@ import {
 	defaultOption,
 	isArray,
 	isBoolean,
+	isFunction,
 	isNumber,
 	isObject,
 	isRecord,
@@ -111,7 +113,8 @@ import { Sampler } from '../samplers/Sampler.js'
  * `stop` strings. A `BackbonePool` as the `backbone` serves concurrent calls, one backbone each.
  *
  * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
- * or JPEG files, and encodes every image of the conversation on each call, in the encoder's own
+ * or JPEG files, or also WebP and GIF files when its `decoder` option turns each file into a
+ * raster, and encodes every image of the conversation on each call, in the encoder's own
  * memory, before the generation starts. Before the first encode, it refuses a prompt that lacks an
  * image's tag, as `buildImageSequence` does, and one whose rows, each image's included, do not fit
  * the backbone's `limit`, as `checkGeneration` does.
@@ -166,6 +169,7 @@ export class InferProvider implements ProviderInterface {
 	readonly #template: ChatTemplateInterface | undefined
 	readonly #format: ChatFormatInterface | undefined
 	readonly #encoder: EncoderInterface | undefined
+	readonly #decoder: ImageDecodeHandler | undefined
 	readonly #sampler: SamplerOptions
 	readonly #limit: number | undefined
 	readonly #stop: readonly string[]
@@ -185,8 +189,9 @@ export class InferProvider implements ProviderInterface {
 	 * option, or the base file's chat template, and the encoder option.
 	 *
 	 * @param options - The provider's identity, model override, backbone or scheduler, template or
-	 * format, encoder, sampler options, token cap, stop strings, reasoning defaults, replay policy,
-	 * shift or drafter settings, truncation switch, per-call deadline, and trust switch
+	 * format, encoder, image decoder, sampler options, token cap, stop strings, reasoning
+	 * defaults, replay policy, shift or drafter settings, truncation switch, per-call deadline, and
+	 * trust switch
 	 */
 	constructor(options: InferProviderOptions) {
 		const resolved = resolveOptions(
@@ -208,6 +213,7 @@ export class InferProvider implements ProviderInterface {
 					(value): value is EncoderInterface =>
 						isObject(value) && 'encode' in value && 'projector' in value,
 				),
+				decoder: optionalOption((value): value is ImageDecodeHandler => isFunction(value)),
 				sampler: optionalOption((value): value is SamplerOptions => isRecord(value)),
 				limit: optionalOption(isNumber),
 				stop: optionalOption((value): value is readonly string[] => isArray(value)),
@@ -253,6 +259,7 @@ export class InferProvider implements ProviderInterface {
 		const backbone = resolved.backbone
 		this.#format = resolved.format
 		this.#encoder = resolved.encoder
+		this.#decoder = resolved.decoder
 		this.#template = resolved.format === undefined ? InferProvider.#compile(resolved) : undefined
 		this.#id = resolved.id
 		this.#name = resolved.name
@@ -604,9 +611,9 @@ export class InferProvider implements ProviderInterface {
 		const grids = files.map((file) => {
 			try {
 				const { format, width, height } = readImageDimensions(file)
-				if (format !== 'png' && format !== 'jpeg') {
+				if (this.#decoder === undefined && format !== 'png' && format !== 'jpeg') {
 					throw new InferError(
-						`An infer provider accepts only PNG and JPEG images; received ${format}.`,
+						`An infer provider without a decoder accepts only PNG and JPEG images; received ${format}.`,
 						{ code: 'FORMAT', context: { format } },
 					)
 				}
@@ -643,7 +650,7 @@ export class InferProvider implements ProviderInterface {
 		const encoder = this.#encoder
 		if (encoder === undefined) return []
 		try {
-			return await encodeImages(messages, encoder, signal)
+			return await encodeImages(messages, encoder, signal, this.#decoder)
 		} catch (error) {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(

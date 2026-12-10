@@ -26,7 +26,9 @@ import {
 	MemorySource,
 	SerialExecutor,
 } from '@src/core'
-import { createJPEGDecoder, createPNGDecoder, isImageError } from '@orkestrel/image'
+import type { ImageErrorCode } from '@orkestrel/image'
+import type { InferErrorCode } from '@src/core'
+import { createJPEGDecoder, createPNGDecoder, ImageError, isImageError } from '@orkestrel/image'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildProviderChatBase,
@@ -981,6 +983,136 @@ describe('InferProvider', () => {
 		}
 		expect(recording.multiplies.count).toBe(0)
 		expect(decoder.multiplies.count).toBe(0)
+	})
+
+	it('admits GIF and WebP files through a decoder option, decoding each once, and answers as the PNG path answers', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const raster = createPNGDecoder(readPNGFixture(IMAGE_CHAT_FILES.color), {
+			checksum: false,
+			strict: false,
+		}).decode()
+		const { width, height } = raster
+		const packed = (width - 1) | ((height - 1) << 14)
+		const gif = Uint8Array.of(
+			...[0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
+			...[width & 255, width >> 8, height & 255, height >> 8, 0, 0, 0],
+		)
+		const webp = Uint8Array.of(
+			...[0x52, 0x49, 0x46, 0x46, 20, 0, 0, 0, 0x57, 0x45, 0x42, 0x50],
+			...[0x56, 0x50, 0x38, 0x4c, 8, 0, 0, 0, 0x2f],
+			...[packed & 255, (packed >> 8) & 255, (packed >> 16) & 255, (packed >>> 24) & 255, 0, 0, 0],
+		)
+		const calls: Array<readonly [bytes: readonly number[], signal: AbortSignal | undefined]> = []
+		const decoded = new InferProvider({
+			backbone,
+			encoder,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			limit: 8,
+			decoder: (bytes, signal) => {
+				calls.push([Array.from(bytes), signal])
+				return Promise.resolve(raster)
+			},
+		})
+		const plain = new InferProvider({
+			backbone,
+			encoder,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			limit: 8,
+		})
+		const png = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		const expected = await plain.generate(
+			[{ id: 'm1', role: 'user', content: 'What is this?', images: [png] }],
+			SIGNAL,
+		)
+		for (const file of [gif, webp]) {
+			const result = await decoded.generate(
+				[{ id: 'm1', role: 'user', content: 'What is this?', images: [encodeBase64(file)] }],
+				SIGNAL,
+			)
+			expect(result).toStrictEqual(expected)
+		}
+		expect(calls).toStrictEqual([
+			[Array.from(gif), expect.any(AbortSignal)],
+			[Array.from(webp), expect.any(AbortSignal)],
+		])
+		await expect(
+			plain.generate(
+				[{ id: 'm1', role: 'user', content: 'What is this?', images: [encodeBase64(webp)] }],
+				SIGNAL,
+			),
+		).rejects.toMatchObject({ code: 'FORMAT', context: { format: 'webp' } })
+		const bmp = encodeBase64(Uint8Array.of(0x42, 0x4d, 0, 0, 0, 0, 0, 0, 0, 0))
+		await expect(
+			decoded.generate(
+				[{ id: 'm1', role: 'user', content: 'What is this?', images: [bmp] }],
+				SIGNAL,
+			),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+		expect(calls).toHaveLength(2)
+		const refused = captureError(() =>
+			Reflect.construct(InferProvider, [
+				{ backbone, encoder, format: createQwen35Format(), decoder: 'webp' },
+			]),
+		)
+		expect(isInferError(refused) && [refused.code, refused.context]).toStrictEqual([
+			'ARGUMENT',
+			{ field: 'decoder' },
+		])
+	})
+
+	it('decodes through a decoder in encodeImages, checking the signal around each call and mapping its ImageError codes', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const raster = createPNGDecoder(readPNGFixture(IMAGE_CHAT_FILES.color), {
+			checksum: false,
+			strict: false,
+		}).decode()
+		const png = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		const messages: readonly Message[] = [
+			{ id: 'm1', role: 'user', content: 'What is this?', images: [png] },
+		]
+		const [plain] = await encodeImages(messages, encoder)
+		const [decoded] = await encodeImages(messages, encoder, undefined, () => raster)
+		expect(decoded?.digest).toBe(plain?.digest)
+		expect(Array.from(decoded?.values ?? [])).toStrictEqual(Array.from(plain?.values ?? []))
+		const calls: Uint8Array[] = []
+		await expect(
+			encodeImages(messages, encoder, AbortSignal.abort(), (bytes) => {
+				calls.push(bytes)
+				return raster
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(calls).toHaveLength(0)
+		const controller = new AbortController()
+		await expect(
+			encodeImages(messages, encoder, controller.signal, () => {
+				controller.abort()
+				return raster
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		const mappings: ReadonlyArray<readonly [ImageErrorCode, InferErrorCode]> = [
+			['ARGUMENT', 'ARGUMENT'],
+			['ABORT', 'ABORT'],
+			['UNSUPPORTED', 'FORMAT'],
+			['LIMIT', 'FORMAT'],
+		]
+		for (const [code, mapped] of mappings) {
+			const error = await encodeImages(messages, encoder, undefined, () => {
+				throw new ImageError('The decoder refuses the file.', { code, context: { code } })
+			}).then(
+				() => undefined,
+				(reason: unknown) => reason,
+			)
+			expect(isInferError(error) && [error.code, error.context]).toStrictEqual([mapped, { code }])
+			expect(isInferError(error) && isImageError(error.cause)).toBe(true)
+		}
 	})
 
 	it('admits a typed tag that takes an image under trust: true and prevents cross-turn [img-0] theft under default trust: false', async () => {

@@ -30,7 +30,6 @@ import {
 	FORWARD_RUNTIMES,
 	INFER_ERROR_CODES,
 	InferError,
-	isExpertPager,
 	PortForward,
 	resolveThreadTimeout,
 	sectionToOptions,
@@ -157,7 +156,6 @@ export async function createWorkerForward(
 					'entries' in value &&
 					'entry' in value,
 			),
-			pager: optionalOption(isExpertPager),
 			chunk: optionalOption(isNumber),
 			taper: optionalOption(isNumber),
 			cap: optionalOption(isNumber),

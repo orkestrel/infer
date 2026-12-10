@@ -5483,8 +5483,8 @@ export interface ThinkOptions {
 
 /**
  * Configures an infer provider: identity, model override, backbone or scheduler, template or format,
- * encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter,
- * truncation, and timeout.
+ * encoder, image decoder, sampler, cap, stop strings, think default, replay policy, context shift,
+ * drafter, truncation, and timeout.
  *
  * @remarks
  * `id` defaults to a random UUID, and `name` defaults to `'infer'`. `template` is a chat template's
@@ -5501,7 +5501,11 @@ export interface ThinkOptions {
  * messages beside a `format`: the provider encodes each image into the encoder's own memory and
  * generates after the image rows, which `buildImageSequence` places. Options that hold an encoder
  * that `checkImageChatOptions` refuses refuse with the `ARGUMENT` code. Default: none, so the
- * provider refuses images. `sampler` configures the sampler
+ * provider refuses images. `decoder` turns each image file into a raster before `prepareImage`
+ * reads it, so the provider admits WebP and GIF files beside PNG and JPEG. Options whose `decoder`
+ * is not a function refuse with the `ARGUMENT` code. Default: none, so the provider decodes PNG
+ * and JPEG files through `@orkestrel/image`'s `createRasterDecoder` and refuses other formats with
+ * the `FORMAT` code. `sampler` configures the sampler
  * the provider builds for each call, so a set `seed` repeats the same text on every call. Each of its
  * keys defaults alone to Ollama's default: `temperature` 0.8, `topK` 40, and `topP` 0.9. `limit` is
  * the most tokens one call generates, a positive integer. Default: no cap, so a call runs until an
@@ -5528,6 +5532,11 @@ export interface InferProviderOptions {
 	readonly format?: ChatFormatInterface
 	/** Holds the vision encoder that reads each image of a request, beside a format. */
 	readonly encoder?: EncoderInterface
+	/**
+	 * Holds the image file decoder that turns each image into a raster, which widens the admitted
+	 * formats from PNG and JPEG to PNG, JPEG, WebP, and GIF.
+	 */
+	readonly decoder?: ImageDecodeHandler
 	/** Holds the options of the sampler each call builds. */
 	readonly sampler?: SamplerOptions
 	/** Holds the most tokens one call generates. */
@@ -9312,6 +9321,26 @@ export interface HostChoiceResult {
 	/** Holds why each refused remote mode was refused. */
 	readonly refusals: readonly HostRefusal[]
 }
+
+/**
+ * Decodes one image file's bytes into an 8-bit RGB raster for an infer provider's encoder.
+ *
+ * @remarks
+ * An `InferProvider` calls it through its `decoder` option for each image of a request, after the
+ * image's header names a PNG, JPEG, WebP, or GIF file, and checks the signal before and after each
+ * call. A thrown `ImageError` from `@orkestrel/image` maps to an `InferError` with the `ABORT`
+ * code for its own `ABORT` code, the `ARGUMENT` code for its own `ARGUMENT` code, and with the
+ * `FORMAT` code otherwise.
+ *
+ * @example
+ * ```ts
+ * const handler: ImageDecodeHandler = (bytes, signal) => decodeWebImage(bytes, signal)
+ * ```
+ */
+export type ImageDecodeHandler = (
+	bytes: Uint8Array,
+	signal?: AbortSignal,
+) => Raster | Promise<Raster>
 
 /**
  * Answers one peer frame with its reply frame: the whole transport contract between a local peer

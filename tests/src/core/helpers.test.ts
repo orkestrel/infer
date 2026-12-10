@@ -25,6 +25,7 @@ import type {
 	DiffuserSchedule,
 	DiffuserScheduleOptions,
 	DiffuserWeights,
+	QuantizationRecipe,
 	UNetArchitecture,
 	VAEArchitecture,
 } from '@src/core'
@@ -125,6 +126,8 @@ import {
 	buildBaseMetadata,
 	configToMetadata,
 	createBackbone,
+	createDrafter,
+	createSampler,
 	createSerialExecutor,
 	createThreadExecutor,
 	createTokenizer,
@@ -153,6 +156,8 @@ import {
 	InferError,
 	listLlamaTensors,
 	listQwen35Tensors,
+	QWEN35_BOOKKEEPING,
+	QWEN35_MTP_TENSORS,
 	LLAMA_BOOKKEEPING,
 	matchesPrintable,
 	matchesTensor,
@@ -782,6 +787,9 @@ import {
 	readPNGFixture,
 	buildTinyHybridBase,
 	buildTinyHybridSafetensors,
+	buildTinyMTPSafetensors,
+	collectDrafterGeneration,
+	DRAFTER_PROMPT,
 	wrapByteSource,
 	TINY_HYBRID_LIMIT,
 	buildTinyDrafterFile,
@@ -826,7 +834,7 @@ import {
 	computeReferenceUpsample2x,
 	convertNCHWToRGB,
 } from '../../setup.js'
-import { seededRandom } from '@orkestrel/contract'
+import { isRecord, parseJSONAs, seededRandom } from '@orkestrel/contract'
 import {
 	captureError,
 	createHostileValues,
@@ -3631,6 +3639,246 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		expect(captureError(() => listQwen35Tensors(TINY_ARCHITECTURE, true))).toMatchObject({
 			code: 'ARGUMENT',
 		})
+	})
+
+	it('lists the 15 mtp.* tensors of a prediction block under blk.<layers>. and keeps mtp.* out of QWEN35_BOOKKEEPING', () => {
+		const { layers, dimension } = TINY_HYBRID_ARCHITECTURE
+		const trunk = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true)
+		const plan = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true, 'model.language_model.', 1)
+		expect(plan.slice(0, trunk.length)).toStrictEqual(trunk)
+		const block = plan.slice(trunk.length)
+		expect(block).toHaveLength(15)
+		expect(block.slice(0, 4)).toStrictEqual(
+			Object.entries(QWEN35_MTP_TENSORS).map(([source, target]) => [
+				`mtp.${source}`,
+				`blk.${layers}.${target}`,
+				target === 'nextn.eh_proj.weight' ? [2 * dimension, dimension] : [dimension],
+			]),
+		)
+		expect(block.slice(4).map(([source, target]) => [source, target])).toStrictEqual(
+			trunk
+				.filter(([, target]) => target.startsWith('blk.3.'))
+				.map(([source, target]) => [
+					source.replace('model.language_model.layers.3.', 'mtp.layers.0.'),
+					target.replace('blk.3.', `blk.${layers}.`),
+				]),
+		)
+		expect(
+			listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, false, 'model.', 1).map(([source]) => source),
+		).toContain('mtp.layers.0.self_attn.q_proj.weight')
+		for (const predictors of [2, -1, 0.5]) {
+			expect(
+				captureError(() => listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true, 'model.', predictors)),
+			).toMatchObject({ code: 'ARGUMENT', context: { predictors } })
+		}
+		expect(computeTensorDimensions('nextn.hnorm.weight', TINY_HYBRID_ARCHITECTURE)).toStrictEqual([
+			dimension,
+		])
+		expect(
+			[
+				'model.visual.patch_embed.weight',
+				'visual.blocks.0.attn.qkv.weight',
+				'model.language_model.layers.0.self_attn.rotary_emb.inv_freq',
+				'mtp.fc.weight',
+				'mtp.layers.0.input_layernorm.weight',
+			].map((name) => QWEN35_BOOKKEEPING.some((pattern) => pattern.test(name))),
+		).toStrictEqual([true, true, true, false, false])
+	})
+
+	it('imports a complete mtp.* block as an inline prediction block that createBackbone and createDrafter read, unquantized, Q8_0, and Q4_K_M', async () => {
+		const { weights, tokenizer, config, draft } = await buildTinyMTPSafetensors()
+		const trunk = await buildTinyHybridSafetensors()
+		const { layers } = TINY_HYBRID_ARCHITECTURE
+		const imported = importBase(weights, tokenizer, config)
+		const streamed = joinBytes(
+			await Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: new MemorySource(weights) },
+					tokenizer,
+					config,
+					chunk: 256,
+				}),
+			),
+		)
+		expect(streamed).toStrictEqual(imported)
+		const header = readGGUFHeader(imported)
+		expect(header.metadata.get('qwen35.block_count')).toStrictEqual({
+			encoding: 'uint32',
+			value: layers + 1,
+		})
+		expect(header.metadata.get('qwen35.nextn_predict_layers')).toStrictEqual({
+			encoding: 'uint32',
+			value: 1,
+		})
+		const architecture = readArchitecture(header.metadata)
+		expect([architecture.layers, architecture.predictors]).toStrictEqual([layers, 1])
+		const block = header.tensors.filter((tensor) => tensor.name.startsWith(`blk.${layers}.`))
+		expect(block).toHaveLength(15)
+		const draftHeader = readGGUFHeader(draft)
+		const draftSource = new MemorySource(draft)
+		const importedSource = new MemorySource(imported)
+		for (const tensor of block) {
+			const reference = requireValue(
+				draftHeader.tensors.find((entry) => entry.name === tensor.name),
+				tensor.name,
+			)
+			expect(tensor.format).toBe('F32')
+			expect(tensor.dimensions).toStrictEqual(reference.dimensions)
+			const values = await readGGUFTensor(importedSource, header, tensor)
+			const expected = await readGGUFTensor(draftSource, draftHeader, reference)
+			expect(values).toHaveLength(expected.length)
+			const drift = values.reduce(
+				(most, value, index) => Math.max(most, Math.abs(value - (expected[index] ?? 0))),
+				0,
+			)
+			expect(drift).toBeLessThan(1e-6)
+		}
+		const recipes: ReadonlyArray<QuantizationRecipe | undefined> = [undefined, 'Q8_0', 'Q4_K_M']
+		for (const recipe of recipes) {
+			const file =
+				recipe === undefined
+					? imported
+					: joinBytes(
+							await Array.fromAsync(
+								streamBase({
+									source: { layout: 'single', weights: new MemorySource(weights) },
+									tokenizer,
+									config,
+									recipe,
+								}),
+							),
+						)
+			const plain = joinBytes(
+				await Array.fromAsync(
+					streamBase({
+						source: { layout: 'single', weights: new MemorySource(trunk.weights) },
+						tokenizer: trunk.tokenizer,
+						config: trunk.config,
+						...(recipe === undefined ? {} : { recipe }),
+					}),
+				),
+			)
+			const fileHeader = readGGUFHeader(file)
+			expect(
+				fileHeader.tensors
+					.filter((tensor) => tensor.name.startsWith(`blk.${layers}.nextn.`))
+					.filter((tensor) => tensor.dimensions.length === 1)
+					.map((tensor) => tensor.format),
+			).toStrictEqual(['F32', 'F32', 'F32'])
+			const backbone = await createBackbone(new MemorySource(file), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const lone = await createBackbone(new MemorySource(plain), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => lone.destroy())
+			expect(backbone.architecture.predictors).toBe(1)
+			expect(Array.from(await backbone.predict([1, 2, 3, 4]))).toStrictEqual(
+				Array.from(await lone.predict([1, 2, 3, 4])),
+			)
+			const drafter = await createDrafter(new MemorySource(file), {
+				backbone,
+				executor: createSerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => drafter.destroy())
+			const [plainTokens] = await collectDrafterGeneration(
+				backbone.generate(DRAFTER_PROMPT, { limit: 6, sampler: createSampler({ temperature: 0 }) }),
+			)
+			const [draftedTokens, drafted] = await collectDrafterGeneration(
+				backbone.generate(DRAFTER_PROMPT, {
+					limit: 6,
+					sampler: createSampler({ temperature: 0 }),
+					drafter,
+				}),
+			)
+			expect(draftedTokens).toStrictEqual(plainTokens)
+			expect(drafted.drafter?.generated ?? 0).toBeGreaterThan(0)
+		}
+	})
+
+	it('refuses a partial or misshapen mtp.* block with FORMAT and appends a recurrent flag for the prediction block', async () => {
+		const { weights, tokenizer, config, predictor } = await buildTinyMTPSafetensors()
+		const trunk = await buildTinyHybridSafetensors()
+		const kept = readCheckpoint(trunk.weights)
+		const lone = requireValue(
+			readCheckpoint(weights).find((tensor) => tensor.name === 'mtp.fc.weight'),
+			'mtp.fc.weight',
+		)
+		expect(captureError(() => importTensors([...kept, lone], tokenizer, config))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'mtp.pre_fc_norm_embedding.weight' },
+		})
+		const misshapen = predictor.map((entry) =>
+			entry.name === 'mtp.norm.weight'
+				? { ...entry, shape: [entry.shape.length], bytes: entry.bytes.subarray(0, 4) }
+				: entry,
+		)
+		const checkpoint = readCheckpoint(
+			buildFixtureSafetensors([
+				...kept.map((tensor) => ({
+					name: tensor.name,
+					dtype: tensor.format,
+					shape: tensor.dimensions.toReversed(),
+					bytes: tensor.bytes,
+				})),
+				...misshapen,
+			]),
+		)
+		expect(captureError(() => importTensors(checkpoint, tokenizer, config))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'mtp.norm.weight' },
+		})
+		const stray = { ...lone, name: 'mtp.layers.1.mlp.up_proj.weight' }
+		expect(
+			captureError(() => importTensors([...readCheckpoint(weights), stray], tokenizer, config)),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'mtp.layers.1.mlp.up_proj.weight' } })
+		const root = requireValue(parseJSONAs(config, isRecord), 'config.json')
+		const text = root['text_config']
+		const textConfig = isRecord(text) ? text : {}
+		const layered = JSON.stringify({
+			...root,
+			text_config: {
+				...textConfig,
+				layer_types: ['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'],
+				mtp_num_hidden_layers: 1,
+			},
+		})
+		const header = readGGUFHeader(importBase(weights, tokenizer, layered))
+		expect(header.metadata.get('qwen35.attention.recurrent_layers')).toStrictEqual({
+			encoding: 'array',
+			element: 'bool',
+			value: [true, true, true, false, false],
+		})
+		expect(readArchitecture(header.metadata).predictors).toBe(1)
+		const stripped = readGGUFHeader(importBase(trunk.weights, trunk.tokenizer, layered))
+		expect(stripped.metadata.has('qwen35.nextn_predict_layers')).toBe(false)
+		expect(stripped.metadata.get('qwen35.block_count')).toStrictEqual({
+			encoding: 'uint32',
+			value: TINY_HYBRID_ARCHITECTURE.layers,
+		})
+		for (const count of [-1, 1.5, '1']) {
+			expect(
+				captureError(() =>
+					configToMetadata(
+						JSON.stringify({
+							...root,
+							text_config: { ...textConfig, mtp_num_hidden_layers: count },
+						}),
+					),
+				),
+			).toMatchObject({ code: 'FORMAT' })
+			expect(
+				captureError(() =>
+					configToMetadata(JSON.stringify({ ...root, mtp_num_hidden_layers: count })),
+				),
+			).toMatchObject({ code: 'FORMAT' })
+		}
 	})
 
 	it('resolves tensor formats and applies pointwise Qwen3.5 transforms directly', () => {

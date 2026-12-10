@@ -188,6 +188,7 @@ import {
 	LLAMA_TENSORS,
 	MEMORY_PAGE,
 	readArchitecture,
+	readCheckpoint,
 	readGGUFHeader,
 	readSafetensors,
 	THREAD_FAULT_RECORDER,
@@ -348,6 +349,17 @@ export function readPNGFixture(url: string): Uint8Array {
 	if (bytes === undefined) throw new Error(`The PNG fixture URL ${url.slice(0, 40)} is not base64.`)
 	return bytes
 }
+
+/**
+ * Holds a 1x1 GIF89a file whose one pixel is red (`[255, 0, 0]`), in base64: a two-entry global
+ * color table, a graphic control extension, and one LZW image block.
+ */
+export const GIF_PIXEL_FILE = 'R0lGODlhAQABAIAAAP8AAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw=='
+
+/**
+ * Holds the 1x1 lossless WebP (VP8L) file Google's WebP FAQ gives for feature detection, in base64.
+ */
+export const WEBP_PIXEL_FILE = 'UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=='
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -20047,9 +20059,63 @@ export async function buildTinyHybridSafetensors(
 			shape: [4],
 			bytes: new Uint8Array(16),
 		},
-		{ name: 'mtp.fc.weight', dtype: 'F32', shape: [4], bytes: new Uint8Array(16) },
 	])
 	return { referenceBytes, weights, tokenizer, config }
+}
+
+/**
+ * Builds the `buildTinyHybridSafetensors` checkpoint with the 15 `mtp.*` tensors of a multi-token
+ * prediction block, as a Hugging Face Qwen3.5 checkpoint stores them: the block of
+ * `buildTinyDrafterFile`, its `Q8_0` matrices dequantized to F32 and each of its gains shifted by
+ * `-1`, the zero-centered form the importer shifts back.
+ *
+ * @param seed - The draft file's seed; default: 29
+ * @returns The trunk's tokenizer and config texts, the checkpoint with the block, the block's
+ * entries alone, and the draft file the block is read from
+ */
+export async function buildTinyMTPSafetensors(seed = 29): Promise<{
+	readonly weights: Uint8Array<ArrayBuffer>
+	readonly tokenizer: string
+	readonly config: string
+	readonly predictor: readonly SafetensorsEntry[]
+	readonly draft: Uint8Array<ArrayBuffer>
+}> {
+	const { weights: trunk, tokenizer, config } = await buildTinyHybridSafetensors()
+	const draft = buildTinyDrafterFile(seed)
+	const draftSource = new MemorySource(draft)
+	const header = await readGGUF(draftSource)
+	const sources = new Map(
+		listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true, 'model.language_model.', 1)
+			.slice(-15)
+			.map(([source, target]) => [target, source]),
+	)
+	const predictor: SafetensorsEntry[] = []
+	for (const tensor of header.tensors) {
+		const name = sources.get(tensor.name)
+		if (name === undefined) continue
+		const values = await readGGUFTensor(draftSource, header, tensor)
+		const stored =
+			tensor.dimensions.length === 1 ? Float32Array.from(values, (value) => value - 1) : values
+		predictor.push({
+			name,
+			dtype: 'F32',
+			shape: tensor.dimensions.toReversed(),
+			bytes: new Uint8Array(stored.buffer),
+		})
+	}
+	const kept = readCheckpoint(trunk).map((tensor): SafetensorsEntry => ({
+		name: tensor.name,
+		dtype: tensor.format,
+		shape: tensor.dimensions.toReversed(),
+		bytes: tensor.bytes,
+	}))
+	return {
+		weights: buildFixtureSafetensors([...kept, ...predictor]),
+		tokenizer,
+		config,
+		predictor,
+		draft,
+	}
 }
 
 /**

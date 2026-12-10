@@ -1373,19 +1373,44 @@ export const QWEN35_BLOCK_TENSORS = Object.freeze({
 })
 
 /**
- * Lists the patterns of non-decoder and bookkeeping tensors a Hugging Face Qwen3.5 checkpoint can
- * store (`*.rotary_emb.inv_freq`, `model.visual.*` / `visual.*`, and `mtp.*`), which the text-decoder
- * importer drops.
+ * Maps each Hugging Face Qwen3.5 multi-token prediction tensor suffix after `mtp.` and outside its
+ * decoder block to the GGUF suffix of the inline prediction block.
+ *
+ * @remarks
+ * The importer places each one under `blk.<layers>.`, the block after the trunk's last, beside the
+ * `mtp.layers.0.*` block tensors `QWEN35_BLOCK_TENSORS.attention` maps, as llama.cpp's converter
+ * names them.
  *
  * @example
  * ```ts
- * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('mtp.fc.weight')) // true
+ * QWEN35_MTP_TENSORS['fc.weight'] // 'nextn.eh_proj.weight'
+ * ```
+ */
+export const QWEN35_MTP_TENSORS = Object.freeze({
+	'pre_fc_norm_embedding.weight': 'nextn.enorm.weight',
+	'pre_fc_norm_hidden.weight': 'nextn.hnorm.weight',
+	'fc.weight': 'nextn.eh_proj.weight',
+	'norm.weight': 'nextn.shared_head_norm.weight',
+} as const)
+
+/**
+ * Lists the patterns of non-decoder and bookkeeping tensors a Hugging Face Qwen3.5 checkpoint can
+ * store (`*.rotary_emb.inv_freq` and `model.visual.*` / `visual.*`), which the text-decoder
+ * importer drops.
+ *
+ * @remarks
+ * The `mtp.*` tensors of a multi-token prediction block are kept and mapped through
+ * `QWEN35_MTP_TENSORS` rather than dropped.
+ *
+ * @example
+ * ```ts
+ * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('model.visual.patch_embed.weight')) // true
+ * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('mtp.fc.weight')) // false
  * ```
  */
 export const QWEN35_BOOKKEEPING: readonly RegExp[] = Object.freeze([
 	/\.rotary_emb\.inv_freq$/,
 	/^(?:model\.)?visual\./,
-	/^mtp\./,
 ])
 
 /**

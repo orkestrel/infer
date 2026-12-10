@@ -102,6 +102,7 @@ import type {
 	ExpertLookaheadResult,
 	ExpertRoute,
 	ExpertScratchLayout,
+	ImageDecodeHandler,
 	ImageEmbedding,
 	ImageGrid,
 	ImageTensor,
@@ -332,6 +333,7 @@ import {
 	QWEN35_BLOCK_TENSORS,
 	QWEN35_BOOKKEEPING,
 	QWEN35_CONTEXT,
+	QWEN35_MTP_TENSORS,
 	QWEN35_SPLIT_PATTERN,
 	QWEN35_TENSORS,
 	QWEN35_THETA,
@@ -3713,6 +3715,9 @@ export function matchesPrintable(byte: number): boolean {
  * `rope_parameters` provides `rope_theta` (default `QWEN35_THETA`), `partial_rotary_factor`
  * (default `1`), and optional `mrope_section` (padded from 3 to 4 `int32` counts), and optional
  * `layer_types` emits `qwen35.attention.recurrent_layers` matching the interval.
+ * `mtp_num_hidden_layers`, in `text_config` or at the root, is absent or a non-negative integer;
+ * it emits no key, because the checkpoint's `mtp.*` tensors decide whether `planBaseTensors`
+ * plans a prediction block.
  *
  * Thrown with the `FORMAT` code on the first member it cannot read or when the head invariants fail.
  *
@@ -3854,6 +3859,21 @@ export function configToMetadata(config: string): ReadonlyMap<string, GGUFValue>
 			(value) => isUndefined(value) || value === 'float32',
 			subject,
 		)
+		// The mtp.* tensors decide the prediction block; a stripped checkpoint can keep this count.
+		checkJSONMember(
+			textConfig,
+			'mtp_num_hidden_layers',
+			(value) => isUndefined(value) || isNonNegativeInteger(value),
+			subject,
+		)
+		if (modelType === 'qwen3_5') {
+			checkJSONMember(
+				json,
+				'mtp_num_hidden_layers',
+				(value) => isUndefined(value) || isNonNegativeInteger(value),
+				'config.json',
+			)
+		}
 		const dimension = readJSONMember(textConfig, 'hidden_size', isPositiveInteger, subject)
 		const layers = readJSONMember(textConfig, 'num_hidden_layers', isPositiveInteger, subject)
 		const queries = readJSONMember(textConfig, 'num_attention_heads', isPositiveInteger, subject)
@@ -4763,7 +4783,9 @@ export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boo
  * Computes the GGUF extents, innermost first, of one decoder tensor from its GGUF name suffix.
  *
  * @remarks
- * Thrown with the `ARGUMENT` code for a suffix outside `LLAMA_TENSORS` and `BLOCK_TENSORS`, and for a
+ * Reads the `QWEN35_MTP_TENSORS` suffixes of a prediction block too: its three gains are
+ * `[dimension]` and its joining matrix is `[2 * dimension, dimension]`. Thrown with the `ARGUMENT`
+ * code for a suffix outside `LLAMA_TENSORS`, `BLOCK_TENSORS`, and `QWEN35_MTP_TENSORS`, and for a
  * delta block's own suffix where the architecture has no delta blocks.
  *
  * @param suffix - The GGUF name, or for a block tensor the part after `blk.<n>.`
@@ -4789,7 +4811,12 @@ export function computeTensorDimensions(
 		case 'ffn_norm.weight':
 		case 'post_attention_norm.weight':
 		case 'output_norm.weight':
+		case 'nextn.enorm.weight':
+		case 'nextn.hnorm.weight':
+		case 'nextn.shared_head_norm.weight':
 			return [dimension]
+		case 'nextn.eh_proj.weight':
+			return [2 * dimension, dimension]
 		case 'attn_q.weight':
 			return [dimension, gated * queries * head]
 		case 'attn_k.weight':
@@ -4900,8 +4927,11 @@ export function listLlamaTensors(
  * @remarks
  * Uses `QWEN35_TENSORS` (`${prefix}embed_tokens.weight`, `${prefix}norm.weight`, and unprefixed
  * `lm_head.weight` when not tied) and `QWEN35_BLOCK_TENSORS` according to each layer's
- * `computeMixers` mixer. Thrown with the `ARGUMENT` code when `architecture.family` is not `'qwen35'`
- * or lacks `delta`.
+ * `computeMixers` mixer. With `predictors` of 1, the 15 tensors of the multi-token prediction block
+ * follow, under `blk.<layers>.` as `extractDrafterTensors` reads them: the `mtp.*` tensors
+ * `QWEN35_MTP_TENSORS` maps, then the `mtp.layers.0.*` attention block
+ * `QWEN35_BLOCK_TENSORS.attention` maps. Thrown with the `ARGUMENT` code when
+ * `architecture.family` is not `'qwen35'` or lacks `delta`, and when `predictors` is not 0 or 1.
  *
  * @param architecture - The decoder's shape
  * @param tied - If `true`, `lm_head.weight` reuses the embedding and is omitted; if `false`, it is
@@ -4909,22 +4939,31 @@ export function listLlamaTensors(
  * @param prefix - The Hugging Face weight prefix before `embed_tokens.weight` and `layers.`
  * (`'model.language_model.'` for multimodal `qwen3_5`, `'model.'` for `qwen3_5_text`). Default:
  * `'model.language_model.'`
+ * @param predictors - The multi-token prediction blocks the checkpoint holds, 0 or 1. Default: 0
  * @returns The tensors, in GGUF order
  *
  * @example
  * ```ts
  * listQwen35Tensors(architecture, true).length // computeTensorCount(architecture, true)
+ * listQwen35Tensors(architecture, true, 'model.', 1).at(-1)?.[1] // 'blk.24.ffn_down.weight'
  * ```
  */
 export function listQwen35Tensors(
 	architecture: Architecture,
 	tied: boolean,
 	prefix = 'model.language_model.',
+	predictors = 0,
 ): ReadonlyArray<readonly [source: string, target: string, dimensions: readonly number[]]> {
 	if (architecture.family !== 'qwen35' || architecture.delta === undefined) {
 		throw new InferError(
 			`listQwen35Tensors requires a qwen35 architecture; it received ${quoteFaultText(architecture.family)}.`,
 			{ code: 'ARGUMENT', context: { family: architecture.family } },
+		)
+	}
+	if (predictors !== 0 && predictors !== 1) {
+		throw new InferError(
+			`listQwen35Tensors reads 0 or 1 prediction blocks; it received ${String(predictors)}.`,
+			{ code: 'ARGUMENT', context: { predictors } },
 		)
 	}
 	const mixers = computeMixers(architecture)
@@ -4947,11 +4986,34 @@ export function listQwen35Tensors(
 			] as const,
 	)
 	const [embedding, norm, output] = outer
+	const block = `blk.${architecture.layers}.`
+	const predictor =
+		predictors === 0
+			? []
+			: [
+					...Object.entries(QWEN35_MTP_TENSORS).map(
+						([source, target]) =>
+							[
+								`mtp.${source}`,
+								`${block}${target}`,
+								computeTensorDimensions(target, architecture),
+							] as const,
+					),
+					...Object.entries(QWEN35_BLOCK_TENSORS.attention).map(
+						([source, target]) =>
+							[
+								`mtp.layers.0.${source}`,
+								`${block}${target}`,
+								computeTensorDimensions(target, architecture),
+							] as const,
+					),
+				]
 	return [
 		...(embedding === undefined ? [] : [embedding]),
 		...blocks,
 		...(norm === undefined ? [] : [norm]),
 		...(tied || output === undefined ? [] : [output]),
+		...predictor,
 	]
 }
 
@@ -5219,13 +5281,22 @@ export function buildBaseMetadata(
  * Resolves the planned Hugging Face-to-GGUF tensor list and validates bookkeeping, counts, names,
  * and extents against `metadata` and `architecture`.
  *
+ * @remarks
+ * A `qwen35` checkpoint that keeps any `mtp.*` tensor holds one multi-token prediction block: its
+ * plan lists the block's 15 tensors as `listQwen35Tensors` lists them with `predictors` of 1, so a
+ * missing, misshapen, or unmapped `mtp.*` tensor refuses with the `FORMAT` code. Its metadata then
+ * counts the block in `block_count`, sets `nextn_predict_layers` to 1, and, where the metadata
+ * holds `attention.recurrent_layers`, flags the block as an attention block. The trunk's memory
+ * check stays the trunk's, because a drafter loads the block into a memory of its own.
+ *
  * @param architecture - The decoder's shape
  * @param metadata - The GGUF metadata map
  * @param tied - Whether `lm_head.weight` is tied to `embed_tokens.weight`
  * @param prefix - Checkpoint weight prefix (`'model.'` or `'model.language_model.'`)
  * @param embeddingName - Full source name of the token embedding tensor
  * @param rawTensors - Unfiltered checkpoint tensor descriptors
- * @returns Filtered tensor lookup and ordered `[source, target, dimensions]` plan
+ * @returns Filtered tensor lookup, ordered `[source, target, dimensions]` plan, prediction block
+ * count, and the metadata the GGUF file carries
  *
  * @example
  * ```ts
@@ -5245,11 +5316,17 @@ export function planBaseTensors<T extends GGUFTensor & { readonly format: Safete
 	readonly plan: ReadonlyArray<
 		readonly [source: string, target: string, dimensions: readonly number[]]
 	>
+	readonly predictors: number
+	readonly metadata: ReadonlyMap<string, GGUFValue>
 } {
 	const patterns = architecture.family === 'qwen35' ? QWEN35_BOOKKEEPING : LLAMA_BOOKKEEPING
 	const kept = rawTensors.filter(
 		(tensor) => !patterns.some((pattern) => tensor.name.search(pattern) !== -1),
 	)
+	const predictors =
+		architecture.family === 'qwen35' && kept.some((tensor) => tensor.name.startsWith('mtp.'))
+			? 1
+			: 0
 	const count = computeTensorCount(architecture, true)
 	if (kept.length < count) {
 		const held = new Set(kept.map((tensor) => tensor.name))
@@ -5309,7 +5386,7 @@ export function planBaseTensors<T extends GGUFTensor & { readonly format: Safete
 	}
 	const plan =
 		architecture.family === 'qwen35'
-			? listQwen35Tensors(architecture, tied, prefix)
+			? listQwen35Tensors(architecture, tied, prefix, predictors)
 			: listLlamaTensors(architecture, tied)
 	const planned = new Set(plan.map(([source]) => source))
 	const unmapped = kept.find(
@@ -5351,7 +5428,23 @@ export function planBaseTensors<T extends GGUFTensor & { readonly format: Safete
 			)
 		}
 	}
-	return { kept, named, plan }
+	if (predictors === 0) return { kept, named, plan, predictors, metadata }
+	const family = architecture.family
+	const recurrentKey = renderArchitectureKey(family, 'recurrent')
+	const recurrent = readMetadataBooleans(metadata, recurrentKey)
+	const emitted = new Map(metadata)
+	emitted.set(renderArchitectureKey(family, 'layers'), {
+		encoding: 'uint32',
+		value: architecture.layers + predictors,
+	})
+	emitted.set(renderArchitectureKey(family, 'predictors'), {
+		encoding: 'uint32',
+		value: predictors,
+	})
+	if (recurrent !== undefined) {
+		emitted.set(recurrentKey, { encoding: 'array', element: 'bool', value: [...recurrent, false] })
+	}
+	return { kept, named, plan, predictors, metadata: emitted }
 }
 
 /**
@@ -5442,6 +5535,11 @@ export function resolveQuantizedFormat(
  * Transforms one Hugging Face checkpoint tensor's payload bytes into the target GGUF representation
  * for `architecture` and `target`.
  *
+ * @remarks
+ * For `qwen35`, each zero-centered gain (`output_norm`, `attn_norm`, `post_attention_norm`,
+ * `attn_q_norm`, `attn_k_norm`, and a prediction block's `nextn.enorm`, `nextn.hnorm`, and
+ * `nextn.shared_head_norm`) widens to F32 and shifts by `+1.0`, as llama.cpp's converter shifts it.
+ *
  * @example
  * ```ts
  * transformBaseTensor(Uint8Array.of(0x80, 0x3f), 'output_norm.weight', [1], 'BF16', qwenArch)
@@ -5495,7 +5593,10 @@ export function transformBaseTensor(
 		target.endsWith('.attn_norm.weight') ||
 		target.endsWith('.post_attention_norm.weight') ||
 		target.endsWith('.attn_q_norm.weight') ||
-		target.endsWith('.attn_k_norm.weight')
+		target.endsWith('.attn_k_norm.weight') ||
+		target.endsWith('.nextn.enorm.weight') ||
+		target.endsWith('.nextn.hnorm.weight') ||
+		target.endsWith('.nextn.shared_head_norm.weight')
 	if (shiftedNorm) {
 		const widened = widenTensor(bytes, sourceFormat)
 		return encodeGGUFNumbers(
@@ -5561,15 +5662,21 @@ export function transformBaseTensor(
  *
  * For `llama`: each one-dimensional tensor widens to F32 and `attn_q`/`attn_k` reorder using
  * `interleaveRotary`; `LLAMA_BOOKKEEPING` tensors are dropped. For `qwen35`: `QWEN35_BOOKKEEPING`
- * tensors (`*.rotary_emb.inv_freq`, `model.visual.*`/`visual.*`, `mtp.*`) are dropped;
+ * tensors (`*.rotary_emb.inv_freq` and `model.visual.*`/`visual.*`) are dropped;
  * `ssm_conv1d.weight` squeezes its middle unit axis and widens to F32; `output_norm`,
- * `attn_norm`, `post_attention_norm`, `attn_q_norm`, and `attn_k_norm` widen to F32 and shift by
- * `+1.0`; `ssm_norm.weight` and `ssm_dt.bias` widen to F32 without shifting; `ssm_a` (`A_log`)
- * widens to F32 as `-exp(x)`; grouped delta value heads reorder when `values > keys`; and
- * truncated vocabularies pad with `"[PAD<id>]"` (`TOKEN_TYPES.unused`) up to `vocab_size`.
+ * `attn_norm`, `post_attention_norm`, `attn_q_norm`, `attn_k_norm`, `nextn.enorm`, `nextn.hnorm`,
+ * and `nextn.shared_head_norm` widen to F32 and shift by `+1.0`; `ssm_norm.weight` and
+ * `ssm_dt.bias` widen to F32 without shifting; `ssm_a` (`A_log`) widens to F32 as `-exp(x)`;
+ * grouped delta value heads reorder when `values > keys`; and truncated vocabularies pad with
+ * `"[PAD<id>]"` (`TOKEN_TYPES.unused`) up to `vocab_size`. A checkpoint that holds the 15 `mtp.*`
+ * tensors of a multi-token prediction block imports them as an inline block under
+ * `blk.<layers>.`, as `planBaseTensors` plans them, with a `block_count` of the trunk's blocks
+ * plus 1 and a `nextn_predict_layers` of 1, so `createBackbone` reads the trunk and
+ * `createDrafter` reads the block from the one file.
  *
  * Thrown with the `FORMAT` code on unreadable inputs, mismatched counts or shapes, unmapped or
- * missing tensors, or memory past `KERNEL_PAGES * MEMORY_PAGE`.
+ * missing tensors, a partial or misshapen `mtp.*` block, or memory past
+ * `KERNEL_PAGES * MEMORY_PAGE`.
  *
  * @param tensors - The checkpoint's tensors
  * @param tokenizer - The `tokenizer.json` text
@@ -5601,14 +5708,11 @@ export function importTensors(
 		...tensor,
 		offset: 0,
 	}))
-	const { named, plan } = planBaseTensors(
-		architecture,
-		metadata,
-		tied,
-		prefix,
-		embeddingName,
-		indexed,
-	)
+	const {
+		named,
+		plan,
+		metadata: emitted,
+	} = planBaseTensors(architecture, metadata, tied, prefix, embeddingName, indexed)
 	const output = named.get('lm_head.weight')
 	const embedding = named.get(embeddingName)
 	if (
@@ -5656,7 +5760,7 @@ export function importTensors(
 		data.set(entry.bytes, offset)
 		return { name: entry.name, dimensions: entry.dimensions, format: entry.format, offset }
 	})
-	return buildGGUF(metadata, records, data)
+	return buildGGUF(emitted, records, data)
 }
 
 /**
@@ -5987,14 +6091,11 @@ export async function* streamBase(
 			sourceTensors.push(tensor)
 		}
 	}
-	const { named, plan } = planBaseTensors(
-		architecture,
-		metadata,
-		tied,
-		prefix,
-		embeddingName,
-		sourceTensors,
-	)
+	const {
+		named,
+		plan,
+		metadata: emitted,
+	} = planBaseTensors(architecture, metadata, tied, prefix, embeddingName, sourceTensors)
 	const output = named.get('lm_head.weight')
 	const embedding = named.get(embeddingName)
 	if (tied && output !== undefined && embedding !== undefined) {
@@ -6091,7 +6192,7 @@ export async function* streamBase(
 			}
 		}
 	}
-	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
+	const alignment = resolveAlignment(emitted.get(GGUF_KEYS.alignment))
 	if (alignment === undefined) {
 		throw new InferError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
 			code: 'ARGUMENT',
@@ -6154,8 +6255,8 @@ export async function* streamBase(
 	checkGGUFTensors(records, position, alignment)
 	const rawHeader = joinBytes([
 		encodeGGUFNumbers('uint32', [GGUF_MAGIC, GGUF_VERSION]),
-		encodeGGUFBigInts('uint64', [BigInt(records.length), BigInt(metadata.size)]),
-		...Array.from(metadata, ([key, value]) =>
+		encodeGGUFBigInts('uint64', [BigInt(records.length), BigInt(emitted.size)]),
+		...Array.from(emitted, ([key, value]) =>
 			joinBytes([encodeGGUFString(key), encodeGGUFValue(value)]),
 		),
 		...records.map((tensor) => encodeGGUFTensor(tensor)),
@@ -23907,18 +24008,22 @@ export function checkImageChatOptions(
  * Ollama numbers them.
  *
  * @remarks
- * Each image is read as canonical padded Base64 by `decodeBase64`, decoded through
- * `@orkestrel/image`'s `createRasterDecoder` with `stb_image`-compatible PNG options, prepared for
- * the encoder's projector by `prepareImage`, and checked by `checkEncoderImage` before the first
- * encode, so a refused image costs no encode. Then each encodes in turn. A text that is not Base64
- * refuses with the `ARGUMENT` code, naming each one by its message's id and its index, in `images`;
- * an unrecognized or malformed image file refuses with the `FORMAT` code; the other refusals are
- * those helpers' and the encoder's. A conversation without images returns an empty list and never
- * calls the encoder.
+ * Each image is read as canonical padded Base64 by `decodeBase64`, decoded into a raster,
+ * prepared for the encoder's projector by `prepareImage`, and checked by `checkEncoderImage`
+ * before the first encode, so a refused image costs no encode. Then each encodes in turn. Without
+ * `decoder`, each file decodes synchronously through `@orkestrel/image`'s `createRasterDecoder`
+ * with `stb_image`-compatible PNG options. With `decoder`, each file decodes through it in turn,
+ * with `signal` checked before and after each call. A text that is not Base64 refuses with the
+ * `ARGUMENT` code, naming each one by its message's id and its index, in `images`; an unrecognized
+ * or malformed image file refuses with the `FORMAT` code, and a thrown `ImageError` keeps its
+ * `ABORT` or `ARGUMENT` code and maps to `FORMAT` otherwise; the other refusals are those helpers',
+ * the decoder's, and the encoder's. A conversation without images returns an empty list and never
+ * calls the decoder or the encoder.
  *
  * @param messages - The conversation, in order
  * @param encoder - The vision encoder
- * @param signal - Cancels the encodes; they then reject with the `ABORT` code
+ * @param signal - Cancels the decodes and the encodes; they then reject with the `ABORT` code
+ * @param decoder - Decodes each image file into a raster in place of `createRasterDecoder`
  * @returns One embedding per image, in conversation order
  *
  * @example
@@ -23931,6 +24036,7 @@ export async function encodeImages(
 	messages: readonly Message[],
 	encoder: EncoderInterface,
 	signal?: AbortSignal,
+	decoder?: ImageDecodeHandler,
 ): Promise<readonly ImageEmbedding[]> {
 	const texts = messages.flatMap((message) =>
 		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
@@ -23949,26 +24055,35 @@ export async function encodeImages(
 		],
 		(named) => `An infer provider refuses its request: ${named}.`,
 	)
-	const tensors = decoded.flatMap((bytes) => {
-		if (bytes === undefined) return []
+	const tensors: ImageTensor[] = []
+	for (const bytes of decoded) {
+		if (bytes === undefined) continue
 		try {
-			return [
-				prepareImage(
-					createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode(),
-					encoder.projector,
-				),
-			]
+			if (decoder === undefined) {
+				tensors.push(
+					prepareImage(
+						createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode(),
+						encoder.projector,
+					),
+				)
+				continue
+			}
+			checkSignal(signal, 'The image encode')
+			const raster = await decoder(bytes, signal)
+			checkSignal(signal, 'The image encode')
+			tensors.push(prepareImage(raster, encoder.projector))
 		} catch (error) {
 			if (isImageError(error)) {
 				throw new InferError(error.message, {
-					code: error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
+					code:
+						error.code === 'ABORT' ? 'ABORT' : error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
 					...(error.context === undefined ? {} : { context: error.context }),
 					cause: error,
 				})
 			}
 			throw error
 		}
-	})
+	}
 	for (const tensor of tensors) checkEncoderImage(tensor, encoder.projector, encoder.limit)
 	const embeddings: ImageEmbedding[] = []
 	for (const tensor of tensors) embeddings.push(await encoder.encode(tensor, signal))
