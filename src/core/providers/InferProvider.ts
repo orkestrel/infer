@@ -25,6 +25,7 @@ import type {
 	SamplerOptions,
 	SchemaDocument,
 	SchemaMaskState,
+	SequenceEntry,
 	ShiftOptions,
 	SpanMaskState,
 	TextRange,
@@ -370,7 +371,7 @@ export class InferProvider implements ProviderInterface {
 			...(think === undefined ? {} : { think }),
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
 		}
-		const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer)
+		const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, true)
 		const specials = tokenizer.specials
 		const specialThink = findSpecialToken(tokenizer, THINK_CLOSE) !== undefined
 		const specialTool =
@@ -411,6 +412,19 @@ export class InferProvider implements ProviderInterface {
 			const prompt = this.#truncate ? truncateSequence(built, this.#backbone.limit - 1) : built
 			const rows = countSequenceRows(prompt)
 			const slot = messages[0]?.id
+			const prior =
+				messages.length < 2
+					? undefined
+					: this.#renderPrior(messages.slice(0, -1), format, settings, think, tools, tokenizer)
+			// The earlier turns' tokens bound a prefix snapshot only where the prompt starts with them
+			// exactly, as token ids, and runs past them.
+			const prefix =
+				prior !== undefined &&
+				prior.length > 0 &&
+				prior.length < prompt.length &&
+				prior.every((entry, index) => typeof entry === 'number' && entry === prompt[index])
+					? prior.length
+					: undefined
 			const generation = this.#backbone.generate(
 				prompt,
 				{
@@ -420,6 +434,7 @@ export class InferProvider implements ProviderInterface {
 					...(slot === undefined ? {} : { slot }),
 					...(this.#shift === undefined ? {} : { shift: this.#shift }),
 					...(this.#drafter === undefined ? {} : { drafter: this.#drafter }),
+					...(prefix === undefined ? {} : { prefix }),
 				},
 				active,
 			)
@@ -519,7 +534,8 @@ export class InferProvider implements ProviderInterface {
 		}
 	}
 
-	// Renders the conversation with the format or template, honoring `trust` policy.
+	// Renders the conversation with the format or template, honoring `trust` policy; `opening` adds the
+	// template's generation prompt.
 	#renderPrompt(
 		messages: readonly Message[],
 		format: ChatFormatInterface | undefined,
@@ -527,12 +543,13 @@ export class InferProvider implements ProviderInterface {
 		think: boolean | undefined,
 		tools: ProviderRequest['tools'],
 		tokenizer: TokenizerInterface,
+		opening: boolean,
 	): ChatFormatResult {
 		if (format === undefined) {
 			return {
 				text:
 					this.#template?.render(messages, {
-						addGenerationPrompt: true,
+						addGenerationPrompt: opening,
 						...(think === undefined ? {} : { enableThinking: think }),
 						trust: this.#trust,
 					}) ?? '',
@@ -552,6 +569,25 @@ export class InferProvider implements ProviderInterface {
 				: [...collectSpecialTexts(tokenizer), '[img-', '[img]']
 		checkTemplateSpecials(messages, denied, tools === undefined ? {} : { tools })
 		return { text: format.render(messages, settings), literal: [] }
+	}
+
+	// Renders and encodes the conversation before its last message, without the template's generation
+	// prompt and without image rows. A render that refuses the shorter conversation keeps no prefix
+	// snapshot rather than failing a turn whose whole conversation renders.
+	#renderPrior(
+		messages: readonly Message[],
+		format: ChatFormatInterface | undefined,
+		settings: ChatFormatOptions,
+		think: boolean | undefined,
+		tools: ProviderRequest['tools'],
+		tokenizer: TokenizerInterface,
+	): readonly SequenceEntry[] | undefined {
+		try {
+			const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, false)
+			return buildImageSequence(tokenizer, framed.text, [], framed.literal)
+		} catch {
+			return undefined
+		}
 	}
 
 	// Refuses, before any image encodes, what the prompt of the images' grids refuses. It leaves an

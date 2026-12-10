@@ -139,6 +139,7 @@ import {
 	listProjectorRegions,
 	listProjectorShapes,
 	loadDiffuserSource,
+	matchesCount,
 	mergeDiffuserAdapters,
 	planVisionPasses,
 	readAdapter,
@@ -394,15 +395,16 @@ export function createThreadDeadline(
  * `SharedArrayBuffer` with the `HOST` code.
  *
  * The file loads whole at every size and digests through `digestBytes`, and the adapter and patch
- * bindings are checked against that digest before the executor starts. The memory holds
- * every block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with
- * the `ARGUMENT` code for a `limit` or `slots` that is not a positive integer or whose memory exceeds one
- * WebAssembly memory of `KERNEL_PAGES` pages, the `ABORT` code when the signal aborts, the `FORMAT`
- * code for a file that is not a Llama or Qwen3.5 base the forward reads or that exceeds that memory
- * at a limit of 1, the `SOURCE` code
- * for a read the source refuses, and the `HOST` code where a file of fewer than `SHA256_LIMIT` bytes
- * loads on a host that withholds `crypto.subtle`; each of those leaves the executor unstarted. When
- * the executor's start fails, it destroys the executor and rejects with the start's failure.
+ * bindings are checked against that digest before the executor starts. The memory holds every
+ * block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with the
+ * `ARGUMENT` code for a `limit` or `slots` that is not a positive integer or whose memory exceeds
+ * one WebAssembly memory of `KERNEL_PAGES` pages, or a `prefixes` that is not a non-negative
+ * integer, the `ABORT` code when the signal aborts, the `FORMAT` code for a file that is not a
+ * Llama or Qwen3.5 base the forward reads or that exceeds that memory at a limit of 1, the
+ * `SOURCE` code for a read the source refuses, and the `HOST` code where a file of fewer than
+ * `SHA256_LIMIT` bytes loads on a host that withholds `crypto.subtle`; each of those leaves the
+ * executor unstarted. When the executor's start fails, it destroys the executor and rejects with
+ * the start's failure.
  *
  * With a `forward` function, it creates the backbone's forward seam over the context and the weights
  * once the executor has started, passing the load's signal; when that creation or the backbone's
@@ -429,7 +431,7 @@ export function createThreadDeadline(
  * @param source - The base file's bytes
  * @param input - The executor, which has not started, the kernel mode, the state limit, the load's
  * signal, the function that creates the forward seam, the event hooks and their error handler, and
- * the most cache slots the backbone keeps
+ * the most cache slots and prefix snapshots the backbone keeps
  * @returns The loaded backbone
  *
  * @example
@@ -464,6 +466,7 @@ export async function createBackbone(
 			on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
 			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 			slots: optionalOption(isNumber),
+			prefixes: optionalOption(isNumber),
 			adapter: optionalOption(
 				(value): value is AdapterInterface =>
 					isObject(value) &&
@@ -495,6 +498,12 @@ export async function createBackbone(
 			check: (candidate) => {
 				checkCount(candidate.limit, 'A backbone', 'limit')
 				if (candidate.slots !== undefined) checkCount(candidate.slots, 'A backbone', 'slots')
+				if (candidate.prefixes !== undefined && !matchesCount(candidate.prefixes, 0)) {
+					throw new InferError(
+						`A backbone needs a non-negative integer prefixes; ${renderNumber(candidate.prefixes)} is not one.`,
+						{ code: 'ARGUMENT', context: { prefixes: candidate.prefixes } },
+					)
+				}
 				if (candidate.adapter !== undefined && !isFiniteNumber(candidate.adapter.scale)) {
 					throw new InferError(
 						`A backbone adapter needs a finite scale; it received ${renderNumber(candidate.adapter.scale)}.`,
@@ -609,6 +618,7 @@ export async function createBackbone(
 					on: resolved.on,
 					error: resolved.error,
 					slots: resolved.slots,
+					prefixes: resolved.prefixes,
 					pager: resolved.pager,
 				}),
 			})
@@ -1756,6 +1766,7 @@ export async function createSharedBackbone(
 			on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
 			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 			slots: optionalOption(isNumber),
+			prefixes: optionalOption(isNumber),
 			pager: optionalOption(isExpertPager),
 		} satisfies OptionFieldsFor<SharedBackboneInput>,
 		{
@@ -1780,6 +1791,12 @@ export async function createSharedBackbone(
 					)
 				}
 				if (candidate.slots !== undefined) checkCount(candidate.slots, 'A backbone', 'slots')
+				if (candidate.prefixes !== undefined && !matchesCount(candidate.prefixes, 0)) {
+					throw new InferError(
+						`A backbone needs a non-negative integer prefixes; ${renderNumber(candidate.prefixes)} is not one.`,
+						{ code: 'ARGUMENT', context: { prefixes: candidate.prefixes } },
+					)
+				}
 				if (candidate.adapter !== undefined) {
 					if (!isFiniteNumber(candidate.adapter.scale)) {
 						throw new InferError(
@@ -1834,6 +1851,7 @@ export async function createSharedBackbone(
 					on: resolved.on,
 					error: resolved.error,
 					slots: resolved.slots,
+					prefixes: resolved.prefixes,
 					pager: resolved.pager,
 				}),
 			})

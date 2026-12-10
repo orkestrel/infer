@@ -17349,13 +17349,14 @@ export const BATCH_SCHEDULER_MATRIX_SPOKEN: ReadonlyArray<
 	[/\bdestroy(?:ing|ed)?\b/i, ['event', 'from']],
 ])
 
-/** Records one coalesced `BatchForwardInterface.batch` call's span count, row count, readouts, and page ids. */
+/** Records one coalesced `BatchForwardInterface.batch` call's span count, row count, readouts, page ids, and writebacks. */
 export interface RecordedBatchCall {
 	readonly spans: number
 	readonly rows: number
 	readonly readouts: number
 	readonly pasts: readonly number[]
 	readonly pageIds: ReadonlyArray<readonly number[]>
+	readonly writebacks: readonly boolean[]
 }
 
 /** Holds a `BatchScheduler` test fixture with its recording forward and isolated reference `Backbone`. */
@@ -17419,6 +17420,7 @@ export function createRecordingBatchForward(forward: BatchForwardInterface): {
 					readouts,
 					pasts: command.spans.map((span) => span.past),
 					pageIds: command.spans.map((span) => span.pages.map((page) => page.id)),
+					writebacks: command.spans.map((span) => span.writeback !== false),
 				})
 				return forward.batch(command)
 			},

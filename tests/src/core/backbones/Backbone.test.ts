@@ -25,6 +25,8 @@ import {
 	computeTopK,
 	createSampler,
 	createSection,
+	createSharedBackbone,
+	createSharedWeights,
 	createThreadExecutor,
 	importBase,
 	isInferError,
@@ -3664,5 +3666,346 @@ describe('Backbone settled prefix', () => {
 			backbone.generate([1, 2, 3], { limit: 2, drafter, mask: customMask }),
 		).catch((caught: unknown) => caught)
 		expect(isInferError(unsupported) && unsupported.code).toBe('UNSUPPORTED')
+	})
+})
+
+describe('Backbone prefix snapshots', () => {
+	const system: readonly number[] = [72, 101, 108, 108, 111, 33]
+	const first: readonly number[] = [263, 0, 5]
+	const second: readonly number[] = [33, 17, 90]
+	const heads: ReadonlyArray<readonly number[]> = [
+		[72, 101, 108, 108],
+		[263, 0, 5, 200],
+		[33, 17, 90, 11],
+	]
+	const tail: readonly number[] = [44, 55]
+
+	it('restores a hybrid system prefix for the next conversation, so it forwards only the rows after it and draws the tokens and logits of a cold backbone', async () => {
+		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT))
+		onTestFinished(() => cold.destroy())
+		const one = [...system, ...first]
+		const two = [...system, ...second]
+		const [opening] = await collectGeneration(
+			backbone.generate(one, { limit: 2, prefix: system.length }),
+		)
+		const [reply] = await collectGeneration(
+			backbone.generate(two, { limit: 2, prefix: system.length }),
+		)
+		// The first turn runs the 6 system rows, keeps their copy, then runs its 3 rows and a drawn
+		// token; the second, which a delta block cannot rewind into, loads that copy and runs its own.
+		expect(recording.commands.calls).toStrictEqual([
+			['predict', 0],
+			['save', 6],
+			['predict', 6],
+			['predict', 9],
+			['load', 6],
+			['predict', 6],
+			['predict', 9],
+		])
+		const [coldOpening] = await collectGeneration(cold.generate(one, { limit: 2 }))
+		const [coldReply] = await collectGeneration(cold.generate(two, { limit: 2 }))
+		expect([opening, reply]).toStrictEqual([coldOpening, coldReply])
+		const third = [...system, ...tail]
+		const before = recording.commands.calls.length
+		const warm = await backbone.predict(third)
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['load', 6],
+			['predict', 6],
+		])
+		expect(matchesBits(warm, await predictCold(HYBRID, third, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
+	it('drops the snapshot used least recently past its prefixes, so a hit keeps its prefix and the other runs from row 0', async () => {
+		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const a = requireValue(heads[0], 'the first head')
+		const b = requireValue(heads[1], 'the second head')
+		const c = requireValue(heads[2], 'the third head')
+		await collectGeneration(backbone.generate([...a, ...tail], { limit: 1, prefix: 4 }))
+		await collectGeneration(backbone.generate([...b, ...tail], { limit: 1, prefix: 4 }))
+		await collectGeneration(backbone.generate([...a, 9, 9], { limit: 1 }))
+		await collectGeneration(backbone.generate([...c, ...tail], { limit: 1, prefix: 4 }))
+		await collectGeneration(backbone.generate([...b, 7, 7], { limit: 1 }))
+		await collectGeneration(backbone.generate([...a, 7, 7], { limit: 1 }))
+		// The hit on the first head makes the second the least recently used when the third arrives.
+		expect(recording.commands.calls).toStrictEqual([
+			['predict', 0],
+			['save', 4],
+			['predict', 4],
+			['predict', 0],
+			['save', 4],
+			['predict', 4],
+			['load', 4],
+			['predict', 4],
+			['predict', 0],
+			['save', 4],
+			['predict', 4],
+			['predict', 0],
+			['load', 4],
+			['predict', 4],
+		])
+	})
+
+	it('drops every snapshot when the adapter or the section patch changes, so the next forward over a kept prefix runs from row 0', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const a = requireValue(heads[0], 'the first head')
+		const b = requireValue(heads[1], 'the second head')
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(backbone.architecture, [[0, 'attn_q']], {
+					base: backbone.digest,
+					seed: 19,
+				}),
+			),
+		)
+		await collectGeneration(backbone.generate([...a, ...tail], { limit: 1, prefix: 4 }))
+		await collectGeneration(backbone.generate([...b, ...tail], { limit: 1 }))
+		await collectGeneration(backbone.generate([...a, 9, 9], { limit: 1 }))
+		await collectGeneration(backbone.generate([...b, ...tail], { limit: 1 }))
+		const adapted = recording.commands.calls.length
+		await backbone.adapt(adapter)
+		await collectGeneration(backbone.generate([...a, 9, 9], { limit: 1 }))
+		// The first turns load the kept head once; after the switch, the head runs from row 0.
+		expect(recording.commands.calls.slice(0, adapted)).toStrictEqual([
+			['predict', 0],
+			['save', 4],
+			['predict', 4],
+			['predict', 0],
+			['load', 4],
+			['predict', 4],
+			['predict', 0],
+		])
+		expect(recording.commands.calls.slice(adapted)).toStrictEqual([
+			['adapt', adapter.scale],
+			['predict', 0],
+		])
+		// The recording forward has no section switch, so the patch's proof reads the logits: a kept
+		// head's unpatched rows would give other bits than a backbone patched from the start.
+		const sectioned = new Backbone({ ...(await createBackboneOptions(BASE, 16)), prefixes: 2 })
+		onTestFinished(() => sectioned.destroy())
+		const patch = await createSection(
+			new MemorySource(
+				buildFixtureSectionGGUF({
+					family: sectioned.architecture.family,
+					base: sectioned.digest,
+					entries: [buildSectionEntry(sectioned.architecture, 'ffn_down', 0, 0.25)],
+				}),
+			),
+			{ backbone: sectioned },
+		)
+		const reference = new Backbone({ ...(await createBackboneOptions(BASE, 16)), patch })
+		onTestFinished(() => reference.destroy())
+		await collectGeneration(sectioned.generate([...a, ...tail], { limit: 1, prefix: 4 }))
+		await collectGeneration(sectioned.generate([...b, ...tail], { limit: 1 }))
+		await sectioned.section(patch)
+		const patched = await sectioned.predict([...a, 9, 9])
+		expect(matchesBits(patched, await reference.predict([...a, 9, 9]))).toBe(true)
+	})
+
+	it('refreshes a held prefix snapshot a generation captures again over its live cache, so the snapshot used least recently drops first', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, slots: 4, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const a = requireValue(heads[0], 'the first head')
+		const b = requireValue(heads[1], 'the second head')
+		const c = requireValue(heads[2], 'the third head')
+		await collectGeneration(
+			backbone.generate([...a, ...tail], { limit: 1, prefix: 4, slot: 'one' }),
+		)
+		await collectGeneration(
+			backbone.generate([...b, ...tail], { limit: 1, prefix: 4, slot: 'two' }),
+		)
+		// The first slot's live cache covers the first head, so this generation loads no snapshot.
+		await collectGeneration(backbone.generate([...a, 9, 9], { limit: 1, prefix: 4, slot: 'one' }))
+		await collectGeneration(
+			backbone.generate([...c, ...tail], { limit: 1, prefix: 4, slot: 'three' }),
+		)
+		const before = recording.commands.calls.length
+		await collectGeneration(backbone.generate([...a, 7, 7], { limit: 1, slot: 'four' }))
+		// The new slot parks the third slot's 6 rows, then loads the refreshed first head.
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['save', 6],
+			['load', 4],
+			['predict', 4],
+		])
+	})
+
+	it('keeps no prefix snapshot of a load, so a text prompt of zero ids on another slot never recalls the image rows the snapshot holds', async () => {
+		const rotary = buildRotaryHybridBase()
+		const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const source = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => source.destroy())
+		await source.predict([image, 72, 101, 108])
+		const snapshot = await source.save()
+		// The image's 4 rows encode as 4 zero ids in the snapshot's tokens.
+		expect(Array.from(snapshot.tokens)).toStrictEqual([0, 0, 0, 0, 72, 101, 108])
+		const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2, prefixes: 1 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => cold.destroy())
+		await backbone.load(snapshot)
+		const text = [0, 0, 0, 0, 72, 101, 108, 5]
+		const [drawn] = await collectGeneration(backbone.generate(text, { limit: 1, slot: 'x' }))
+		const [coldDrawn] = await collectGeneration(cold.generate(text, { limit: 1 }))
+		expect(drawn).toStrictEqual(coldDrawn)
+		// The load writes the image rows into the forward; the new slot runs the text from row 0.
+		expect(recording.commands.calls).toStrictEqual([
+			['load', 7],
+			['predict', 0],
+		])
+	})
+
+	it('runs an unkeyed prefix after a load from row 0, so no prefix snapshot keeps the image rows another slot recalls', async () => {
+		const rotary = buildRotaryHybridBase()
+		const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const source = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => source.destroy())
+		await source.predict([image, 72, 101, 108])
+		const snapshot = await source.save()
+		const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, slots: 2, prefixes: 1 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => cold.destroy())
+		await backbone.load(snapshot)
+		const opening = [0, 0, 0, 0, 72, 101, 108, 5, 6]
+		const reply = [0, 0, 0, 0, 72, 101, 108, 5, 9]
+		await collectGeneration(backbone.generate(opening, { limit: 1, prefix: 8 }))
+		const [drawn] = await collectGeneration(backbone.generate(reply, { limit: 1, slot: 'x' }))
+		const [coldDrawn] = await collectGeneration(cold.generate(reply, { limit: 1 }))
+		// The prefix runs its 8 text rows from row 0 over the loaded image rows, keeps their copy, and
+		// the new slot loads that clean copy and runs its last row.
+		expect(recording.commands.calls).toStrictEqual([
+			['load', 7],
+			['predict', 0],
+			['save', 8],
+			['predict', 8],
+			['load', 8],
+			['predict', 8],
+		])
+		expect(drawn).toStrictEqual(coldDrawn)
+		const warm = await backbone.predict(reply)
+		expect(matchesBits(warm, await predictCold(rotary, reply, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
+	it('runs a single-slot keyed prefix after a load from row 0, so its prefix snapshot holds the text rows of a cold backbone', async () => {
+		const rotary = buildRotaryHybridBase()
+		const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const source = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => source.destroy())
+		await source.predict([image, 72, 101, 108])
+		const snapshot = await source.save()
+		const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, slots: 1, prefixes: 1 })
+		onTestFinished(() => backbone.destroy())
+		await backbone.load(snapshot)
+		const opening = [0, 0, 0, 0, 72, 101, 108, 5, 6]
+		const reply = [0, 0, 0, 0, 72, 101, 108, 5, 9]
+		await collectGeneration(backbone.generate(opening, { limit: 1, slot: 'a', prefix: 8 }))
+		// The single slot takes the loaded rows, yet the prefix runs from row 0 and keeps text rows.
+		expect(recording.commands.calls).toStrictEqual([
+			['load', 7],
+			['predict', 0],
+			['save', 8],
+			['predict', 8],
+		])
+		const before = recording.commands.calls.length
+		const warm = await backbone.predict(reply)
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['load', 8],
+			['predict', 8],
+		])
+		expect(matchesBits(warm, await predictCold(rotary, reply, TINY_HYBRID_LIMIT))).toBe(true)
+	})
+
+	it('keeps no snapshot of a head that holds an image, and never loads a snapshot of zero token ids for an image prompt', async () => {
+		const rotary = buildRotaryHybridBase()
+		const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => cold.destroy())
+		const pictured: readonly SequenceEntry[] = [image, 72, 101, 108]
+		const [drawn] = await collectGeneration(backbone.generate(pictured, { limit: 1, prefix: 3 }))
+		// The image fills 4 rows, as the 4 zero ids after it in the snapshot's key would.
+		await collectGeneration(backbone.generate([0, 0, 0, 0, 72, 101], { limit: 1, prefix: 4 }))
+		const before = recording.commands.calls.length
+		const [again] = await collectGeneration(backbone.generate(pictured, { limit: 1 }))
+		expect(recording.commands.calls.slice(0, before)).toStrictEqual([
+			['predict', 0],
+			['predict', 0],
+			['save', 4],
+			['predict', 4],
+		])
+		expect(recording.commands.calls.slice(before)).toStrictEqual([['predict', 0]])
+		const [coldDrawn] = await collectGeneration(cold.generate(pictured, { limit: 1 }))
+		expect([drawn, again]).toStrictEqual([coldDrawn, coldDrawn])
+	})
+
+	it.each([-1, 1.5, Number.NaN])(
+		'refuses a prefixes or a generation prefix of %s with ARGUMENT',
+		async (value) => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			expect(captureError(() => new Backbone({ ...options, prefixes: value }))).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefixes'),
+			})
+			const backbone = new Backbone(options)
+			const refusal = await backbone
+				.generate([72, 101], { prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+			})
+			const executor = new SerialExecutor()
+			const load = await createBackbone(new MemorySource(BASE), {
+				executor,
+				prefixes: value,
+			}).catch((caught: unknown) => caught)
+			expect(load).toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('prefixes') })
+			const shared = await createSharedWeights(new MemorySource(BASE), { slots: 1, limit: 16 })
+			const bind = await createSharedBackbone(shared, {
+				slot: 0,
+				executor: new SerialExecutor(),
+				prefixes: value,
+			}).catch((caught: unknown) => caught)
+			expect(bind).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefixes'),
+				context: { prefixes: value },
+			})
+		},
+	)
+
+	it('refuses prefixes over a forward that saves no cache with UNSUPPORTED, and keeps no snapshot with the default of 0', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const roundless = createRoundlessForward(new KernelForward(pickKernelForwardOptions(options)))
+		expect(
+			captureError(() => new Backbone({ ...options, forward: roundless, prefixes: 1 })),
+		).toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('save or load') })
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		await collectGeneration(backbone.generate([...system, ...first], { limit: 1, prefix: 6 }))
+		expect(recording.commands.calls).toStrictEqual([['predict', 0]])
 	})
 })

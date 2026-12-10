@@ -566,9 +566,12 @@ describe('BatchScheduler', () => {
 		expect(captureError(() => new BatchScheduler({ ...validBase, chunk: -1 }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
-		expect(captureError(() => new BatchScheduler({ ...validBase, prefixes: -1 }))).toMatchObject({
-			code: 'ARGUMENT',
-		})
+		for (const prefixes of [-1, 1.5, Number.NaN]) {
+			expect(captureError(() => new BatchScheduler({ ...validBase, prefixes }))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { prefixes },
+			})
+		}
 		expect(captureError(() => new BatchScheduler({ ...validBase, digest: 'bad' }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
@@ -1209,4 +1212,75 @@ describe('BatchScheduler matrix', () => {
 		expect(bad).toBe(fault)
 		expect(sibling).toStrictEqual(first)
 	})
+})
+
+describe('BatchScheduler prefix boundary', () => {
+	const system = Array.from({ length: 10 }, (_, index) => 1 + index)
+	const one = [...system, 11, 12, 13, 14]
+	const two = [...system, 21, 22, 23, 24]
+	const config = {
+		limit: TINY_HYBRID_LIMIT,
+		slots: 1,
+		block: 4,
+		chunk: 8,
+		cache: 'F32',
+		prefixes: 4,
+	} as const
+
+	it('ends a hybrid prefill chunk on the block-aligned prefix, writes back no chunk after it, keeps its blocks alone, and resumes the next conversation there with the reference tokens', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, config)
+		onTestFinished(() => fx.destroy())
+		const [first] = await collectGeneration(
+			fx.scheduler.generate(one, { limit: 1, prefix: system.length }),
+		)
+		// The 10-row prefix rounds down to the 8 rows of 2 whole blocks.
+		expect(fx.calls.calls.map(([call]) => [call.pasts, call.rows, call.writebacks])).toStrictEqual([
+			[[0], 8, [true]],
+			[[8], 6, [false]],
+		])
+		expect(fx.scheduler.stats().prefixes).toBe(2)
+		const before = fx.calls.calls.length
+		const hits = fx.scheduler.stats().hits
+		const [second] = await collectGeneration(
+			fx.scheduler.generate(two, { limit: 1, prefix: system.length }),
+		)
+		expect(
+			fx.calls.calls.slice(before).map(([call]) => [call.pasts, call.rows, call.writebacks]),
+		).toStrictEqual([[[8], 6, [false]]])
+		expect(fx.scheduler.stats().hits).toBe(hits + 1)
+		const [expectedFirst] = await collectGeneration(fx.reference.generate(one, { limit: 1 }))
+		const [expectedSecond] = await collectGeneration(fx.reference.generate(two, { limit: 1 }))
+		expect([first, second]).toStrictEqual([expectedFirst, expectedSecond])
+	})
+
+	it('still writes back every prefill chunk and snapshots each chunk end of a hybrid prompt without a prefix', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, config)
+		onTestFinished(() => fx.destroy())
+		const [tokens] = await collectGeneration(fx.scheduler.generate(one, { limit: 1 }))
+		expect(fx.calls.calls.map(([call]) => [call.pasts, call.rows, call.writebacks])).toStrictEqual([
+			[[0], 8, [true]],
+			[[8], 6, [true]],
+		])
+		// Three whole blocks and the prompt's 2-row tail.
+		expect(fx.scheduler.stats().prefixes).toBe(4)
+		const [expected] = await collectGeneration(fx.reference.generate(one, { limit: 1 }))
+		expect(tokens).toStrictEqual(expected)
+	})
+
+	it.each([-1, 1.5, Number.NaN])(
+		'refuses a generation prefix of %s with ARGUMENT',
+		async (value) => {
+			const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 1 })
+			onTestFinished(() => fx.destroy())
+			const refusal = await fx.scheduler
+				.generate([1, 2, 3], { prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+			})
+			expect(fx.calls.count).toBe(0)
+		},
+	)
 })

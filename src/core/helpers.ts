@@ -21708,10 +21708,11 @@ export function computeDeltaStateSizes(architecture: Architecture): readonly [nu
  * @remarks
  * A generation reads a prompt of token ids and image embeddings that fills 1 to `limit` − 1 cache
  * rows, as `countSequenceRows` counts them, so one drawn token fits within `limit`, each id a safe
- * integer from 0 to below `architecture.vocabulary`, and an `options.limit` that is absent or a
- * positive integer. An embedding's own shape is the forward's to refuse. The error's `context` holds
- * `rows`, the rows the prompt fills, when that count is out of range; `index`, the first entry that
- * holds no id of the vocabulary; and `limit`, the option's value, when it is faulty.
+ * integer from 0 to below `architecture.vocabulary`, an `options.limit` that is absent or a
+ * positive integer, and an `options.prefix` that is absent or a non-negative integer. An
+ * embedding's own shape is the forward's to refuse. The error's `context` holds `rows`, the rows the
+ * prompt fills, when that count is out of range; `index`, the first entry that holds no id of the
+ * vocabulary; and `limit` and `prefix`, each the option's value, when it is faulty.
  *
  * @param sequence - The prompt's token ids and image embeddings
  * @param options - The generation's options
@@ -21751,6 +21752,12 @@ export function checkGeneration(
 				'its mask must implement MaskInterface (clear, mask, advance)',
 			],
 			buildLimitFault(options.limit),
+			[
+				{ prefix: options.prefix },
+				options.prefix === undefined ||
+					(isNumber(options.prefix) && matchesCount(options.prefix, 0)),
+				`its prefix is ${renderNumber(options.prefix)}, not a non-negative integer`,
+			],
 		],
 		(named) => `A generation refuses its input: ${named}.`,
 	)

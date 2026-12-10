@@ -2802,6 +2802,14 @@ export interface Projector {
  * parks outside it. Default: 1. More than one over a forward that leaves `save` or `load` out
  * refuses with the `UNSUPPORTED` code.
  *
+ * `prefixes` caps the LRU prefix state snapshots the backbone keeps, a non-negative integer: each
+ * a copy the forward's `save` took at a generation's `prefix` boundary, which a later forward
+ * whose sequence starts with those token ids loads instead of running them again. A `load` keeps
+ * none, since a cache snapshot's tokens hold an image's rows as zero ids, and a `prefix` over the
+ * rows it wrote runs from row 0 or a kept snapshot. Default: 0, so the backbone keeps none. A
+ * count that is no non-negative integer refuses with the `ARGUMENT` code, and more than 0 over a
+ * forward that leaves `save` or `load` out with the `UNSUPPORTED` code.
+ *
  * @example
  * ```ts
  * const options: BackboneOptions = { context, weights, executor, digest, tokenizer, tied: true }
@@ -2828,6 +2836,8 @@ export interface BackboneOptions {
 	readonly error?: EmitterErrorHandler
 	/** Holds the most conversations whose cache slots the backbone keeps at once. */
 	readonly slots?: number
+	/** Holds the most LRU prefix state snapshots the backbone keeps. Default: 0. */
+	readonly prefixes?: number
 	/** Holds the active LoRA adapter bound to the backbone at construction. */
 	readonly adapter?: AdapterInterface
 	/** Holds the active full-rank section patch bound to the backbone at construction. */
@@ -2851,10 +2861,10 @@ export interface BackboneOptions {
  *
  * `forward` creates the forward seam the loaded backbone runs through, over the context and the
  * weights the load lays out, once the executor has started. Default: the CPU half over them and
- * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events reach
- * these hooks alone, since they fire before the backbone exists, and the backbone's later events
- * reach them too. `error` receives a listener's throw. `slots` is the backbone's, as
- * `BackboneOptions` states it.
+ * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events
+ * reach these hooks alone, since they fire before the backbone exists, and the backbone's later
+ * events reach them too. `error` receives a listener's throw. `slots` and `prefixes` are the
+ * backbone's, as `BackboneOptions` states them.
  *
  * `shared` selects whether the load allocates a shared memory and compiles the kernel for it.
  * Default: the executor's `shared`. Thrown with the `ARGUMENT` code for `shared: false` under a
@@ -2885,6 +2895,11 @@ export interface BackboneInput {
 	readonly error?: EmitterErrorHandler
 	/** Holds the most conversations whose cache slots the loaded backbone keeps at once. */
 	readonly slots?: number
+	/**
+	 * Holds the most LRU prefix state snapshots the loaded backbone keeps, as `BackboneOptions`
+	 * states it. Default: 0.
+	 */
+	readonly prefixes?: number
 	/** Holds the initial LoRA adapter bound to the loaded backbone. */
 	readonly adapter?: AdapterInterface
 	/** Holds the initial full-rank section patch bound to the loaded backbone. */
@@ -4898,6 +4913,16 @@ export type GenerationReason = 'end' | 'limit' | 'context'
  * rather than ending with `context`. Default: none, so the shift is off, as llama.cpp's server
  * leaves it.
  *
+ * `prefix` counts the prompt's leading rows the generation keeps as a reusable prefix state
+ * snapshot, a non-negative integer, such as the rows of the conversation before its last message.
+ * On a backbone whose `prefixes` is more than 0, a generation without a drafter over a prompt
+ * whose first `prefix` entries are token ids runs those rows first, copies the cache after them,
+ * then runs the rest; a `prefix` at or past the prompt's last row keeps the rows before that last
+ * one. A later forward whose sequence starts with those token ids loads the copy instead of
+ * running them again. A batch scheduler keeps the boundary rounded down to its `block`, as
+ * `BatchScheduler` states. A `prefix` that is no non-negative integer refuses with the `ARGUMENT`
+ * code on the first `next()`. Default: none, and `0` keeps no snapshot.
+ *
  * @example
  * ```ts
  * const options: GenerationOptions = { sampler: createSampler({ seed: 7 }), limit: 256 }
@@ -4916,6 +4941,11 @@ export interface GenerationOptions {
 	readonly slot?: string
 	/** Holds the context shift's kept prefix and dropped run, which turn the shift on. */
 	readonly shift?: ShiftOptions
+	/**
+	 * Holds the number of leading prompt rows the generation keeps as a reusable prefix state
+	 * snapshot.
+	 */
+	readonly prefix?: number
 }
 
 /**
@@ -7860,6 +7890,11 @@ export interface SharedBackboneInput {
 	readonly error?: EmitterErrorHandler
 	/** Holds the maximum parked cache slots kept by this backbone. Default: `1`. */
 	readonly slots?: number
+	/**
+	 * Holds the most LRU prefix state snapshots this backbone keeps, as `BackboneOptions` states
+	 * it. Default: `0`.
+	 */
+	readonly prefixes?: number
 	/** Holds the optional expert pager used for lookahead prefetching and exact verification. */
 	readonly pager?: ExpertPagerInterface
 }

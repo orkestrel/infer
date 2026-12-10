@@ -2073,3 +2073,72 @@ describe('InferProvider', () => {
 		})
 	})
 })
+
+describe('InferProvider prefix', () => {
+	const settings = { sampler: { temperature: 0 }, limit: 3 }
+
+	it("passes the earlier turns' tokens as the generation's prefix, so the backbone keeps their rows and the reply matches a provider over a backbone without snapshots", async () => {
+		const options = await createBackboneOptions(CHAT, 96)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const inner = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => inner.destroy())
+		const recorded = createRecordingBackbone(inner)
+		const fresh = new Backbone(await createBackboneOptions(CHAT, 96))
+		onTestFinished(() => fresh.destroy())
+		const turn: readonly Message[] = [
+			{ id: 'first', role: 'user', content: 'hi' },
+			{ id: 'answer', role: 'assistant', content: 'hello' },
+			{ id: 'again', role: 'user', content: 'Where is my refund?' },
+		]
+		const reply = await new InferProvider({ backbone: recorded.backbone, ...settings }).generate(
+			turn,
+			SIGNAL,
+		)
+		const [prompt] = requireValue(recorded.generations.calls[0], 'the generation')
+		const saves = recording.commands.calls.filter(([operation]) => operation === 'save')
+		const rows = requireValue(saves[0]?.[1], 'the kept rows')
+		expect(saves).toHaveLength(1)
+		// The kept rows end where the last user turn opens, which the template renders after them.
+		expect(options.tokenizer.decode(prompt.slice(0, rows))).toBe(
+			'<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n',
+		)
+		expect(options.tokenizer.decode(prompt.slice(rows))).toBe(
+			'<|im_start|>user\nWhere is my refund?<|im_end|>\n<|im_start|>assistant\n',
+		)
+		expect(reply).toStrictEqual(
+			await new InferProvider({ backbone: fresh, ...settings }).generate(turn, SIGNAL),
+		)
+	})
+
+	it('passes no prefix for a lone message, or where the earlier turns render no exact token prefix of the prompt', async () => {
+		const options = await createBackboneOptions(CHAT, 96)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		await new InferProvider({ backbone, ...settings }).generate(
+			[{ id: 'only', role: 'user', content: 'hi' }],
+			SIGNAL,
+		)
+		const hybrid = await createBackboneOptions(HYBRID_CHAT, 128)
+		const framed = createRecordingForward(new KernelForward(pickKernelForwardOptions(hybrid)))
+		const formatted = new Backbone({ ...hybrid, forward: framed.forward, prefixes: 2 })
+		onTestFinished(() => formatted.destroy())
+		// The format opens the assistant's reply after the system turn alone, where the prompt opens
+		// the user's turn.
+		await new InferProvider({
+			backbone: formatted,
+			format: createQwen35Format(),
+			...settings,
+		}).generate(
+			[
+				{ id: 'system', role: 'system', content: 'Be brief.' },
+				{ id: 'ask', role: 'user', content: 'hi' },
+			],
+			SIGNAL,
+		)
+		expect(recording.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([])
+		expect(framed.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([])
+		expect(recording.commands.calls.length).toBeGreaterThan(0)
+		expect(framed.commands.calls.length).toBeGreaterThan(0)
+	})
+})
