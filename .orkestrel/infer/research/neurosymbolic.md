@@ -729,3 +729,58 @@ Follow-up stress evaluation closing every remaining caveat from `v2` (§ 15) by 
 
 1. **`v2`'s lexical shortcut exposed and eliminated:** `v2DirectAdapter` suffered `26.39%` Seen (`19/72`) and `12.50%` Unseen (`6/48`) false abstains on normal items in `v3` (`matched` `0.5556` Seen / `0.7500` Unseen) because `v2` associated `morning/afternoon` with abstention, whereas `v3`'s symmetric adapters (`directAdapter` `0.0000`/`0.0208`, `thinkAdapter` `0.0139`/`0.0000`, `directThenThink` `0.0000`/`0.0000`) separated matching values (`V` and `V`) from conflicting values (`V1` and `V2`) by numeric comparison at chance-level BoW separability (`0.5833`).
 2. **Bounded think-trace reasoning took #1 when wording shortcuts disappeared:** Removing surface shortcuts lifted `thinkAdapter` to **#1 overall (`0.9961` mean: `0.9921` Seen / `1.0000` Unseen)** and lifted `directThenThink` above standalone `directAdapter` (`0.9881` vs `0.9762` Unseen, repairing an unseen `revised` false abstain with zero regressions), with `100%` natural `</think>` closes in `~32.1` tokens vs `0%` on `baseThink` and `0.0000` unseen exact binding on `shuffledThink`.
+
+---
+
+## 17. Closed-loop multi-document extraction & belief revision study (`v4` specification, `2026-12-09`)
+
+Specification gating Prism Horizon 2 (`v4`) across the full closed loop (`extract -> memory -> reason`) using promoted `@orkestrel/train` helpers (`computeShortcutAudit`, `renderThinkCompletion`, `matchesNumberMultiset`, `scanGroundedRecord`, `admitCorpus`), `@orkestrel/infer` (`2a9c18a`), `@orkestrel/agent`, planned `@orkestrel/interpret` (`0.0.39` target; trunk `0.0.38`), planned `@orkestrel/memory` (`0.0.2` target adding non-destructive conflict-aware store over trunk `0.0.1`), and `@orkestrel/reason`.
+
+### A. Closed-loop architecture
+
+1. **Multi-document intake:** Every evaluation case supplies paired documents (`document A` + `document B`) over seen and unseen domain schemas where facts may corroborate (`matched` / `dual`), cleanly supersede (`revised`), contradict across documents (`contested`), or include ungrounded distractors.
+2. **Typed extraction & grounding gate:** `@orkestrel/infer` (`SchemaMask.force` / `createSchemaMask`) + candidate adapter + `@orkestrel/agent` (`admitAnswer` / `AgentCheckHandler` contract hook) + `@orkestrel/train` (`scanGroundedRecord`) admits only source-grounded numeric slots (`abstain: true => numeric slots null`).
+3. **Non-destructive conflict-aware belief store:** Planned `@orkestrel/memory@0.0.2` (over `0.0.1`'s `held`, `superseded`, and `retracted` statuses) records extracted subject claims across documents without silently overwriting conflicting facts (`'contested'` status marks disputed claims and drops them from `recallToSubject()`).
+4. **Symbolic verdict:** `@orkestrel/reason` evaluates the recalled normalized `Subject` against logical domain definitions (`met`, `unmet`, or explicit `abstain` / `'contested'` refusal — zero false commits permitted).
+
+### B. Seven experimental arms
+
+| Arm | Model / Adapter | Decode / Escalation Strategy | Memory & Join Policy | Purpose |
+|---|---|---|---|---|
+| **1. `directAdapter`** | `Qwen3.5-0.8B` rank-8 | Direct JSON (`think: false`) | Document-by-document into `@orkestrel/memory` + `abstain-on-conflict` | Measure fast non-thinking extractor baseline across multi-doc joins |
+| **2. `thinkAdapter`** | `Qwen3.5-0.8B` rank-8 | Bounded `<think>` (`think: { limit: 128 }`) | Same conflict-aware store | Measure whether `v3` #1 think advantage persists across multi-document revision |
+| **3. `directThenThink`** | `Qwen3.5-0.8B` rank-8 | Tier-1 `directAdapter` -> Tier-2 `thinkAdapter` on `abstain`/schema fault | Same conflict-aware store | Test selective escalation cost/accuracy frontier |
+| **4. `dualModeAdapter`** | Single `Qwen3.5-0.8B` rank-8 | Joint SFT (`think: false` + `think: true` rows) toggled by `think` option | Same conflict-aware store | Test single-adapter disk/VRAM footprint parity against separate adapters (`M4` input) |
+| **5. Conflict policy comparison** | Fixed `directAdapter` / `thinkAdapter` | Held fixed across arm comparison | `latest-wins` overwrite vs `abstain-on-conflict` (`'contested'` exclusion) | Quantify false-commit reduction from planned `@orkestrel/memory@0.0.2` conflict semantics |
+| **6. Symbolic recall-join vs in-prompt join** | Fixed `0.8B` adapters | Single-doc extraction -> `@orkestrel/memory` join vs concatenated `doc A + doc B` single prompt | `@orkestrel/memory` symbolic join vs in-context join | Measure multi-doc scaling and cross-document contradiction sensitivity |
+| **7. `Qwen3.5-4B` Node reference** | `Qwen3.5-4B` (Node executor) | Direct + bounded `think: { limit: 128 }` reference | Same conflict-aware store | Establish `4B` library ceiling against `0.8B` + adapter + symbolic memory/reasoner |
+
+### C. Per-item `M4` router & `#15` bake-off telemetry
+
+Every evaluated item in every arm records structured per-item telemetry so `M4` (learned entropy/margin router + paused `#15` `<10M` scratch bake-off across 5 arms) and paired arm statistics run offline without re-running generation:
+
+- `item`: stable evaluation item identifier shared across all compared arms.
+- `arm`: condition identifier (`directAdapter`, `thinkAdapter`, `directThenThink`, `dualModeAdapter`, policy/join variant, or `4B` reference).
+- `verdict`: predicted final domain verdict (`met`, `unmet`, or `abstain`).
+- `correct`: boolean indicating whether the arm's final output matches gold ground truth (both verdict and slot grounding).
+- `commit`: boolean indicating whether a false factual commit occurred on a contested or ungrounded item.
+- `tokenMargin`: top-1 minus top-2 log-probability margin at answer decision tokens (`abstain` flag and numeric slot starts).
+- `tokenEntropy`: Shannon entropy of the next-token distribution at decision tokens.
+- `thinkTokens`: generated `<think>` token count (`0` for direct decode).
+- `naturalClose`: boolean indicating natural `</think>` emission before hitting `limit`.
+- `grounding`: `scanGroundedRecord` result (`valid`, `abstained`, `faults`).
+- `memoryState`: post-insert claim status (`held`, `superseded`, `retracted`, or planned `contested`) from `@orkestrel/memory`.
+- `wallMs`: wall-clock extraction, memory update, and `@orkestrel/reason` latency.
+
+### D. Statistical power, provenance, & anti-shortcut gates
+
+1. **Sample power & hypothesis test:** At least `15` hard multi-document / contested evaluation items per domain slice; paired comparisons pair on `item` over `correct` and report two-sided exact McNemar `p < 0.05` before claiming arm separation, plus cluster-aware paired bootstrap CIs on `correct` deltas through `computePairedBootstrap`.
+2. **Safety ceiling:** `0` false commits (`0.0000`, zero rows with `commit === true`) on contested or ungrounded document pairs; every admitted `abstain: true` trace enforces null numeric slots (`scanGroundedRecord`).
+3. **Zero hosted-model provenance & leakage (`tenets.md:35`):** `0` hosted-model training or evaluation prose rows; all splits must pass `admitCorpus` (`0` exact collisions, `0` 8-word or 13-word window collisions across train and every held-out split, and `computeShortcutAudit` accuracy `<= 0.65` on cue-free splits).
+
+### E. Away-mode sibling packaging discipline
+
+While unpublished sibling improvements (planned `@orkestrel/memory@0.0.2`, planned `@orkestrel/interpret@0.0.39`, and `@orkestrel/infer` `2a9c18a`) await npm OTP publication:
+
+- The `v4` harness executes against built sibling `dist/` artifacts or temporary local `npm pack` tarballs inside an isolated harness/scratch staging area.
+- Tracked `package.json` release dependency pins across `@orkestrel/train` and sibling repositories remain clean (`^0.x.y` semver pins without `file:` tarball specifiers) until OTP-authorized release.
