@@ -119,7 +119,7 @@ import {
 	computeRelativeError,
 	createContext,
 	createInertHost,
-	createMemory,
+	createWASMMemory,
 	computeGateReference,
 	executeForward,
 	fillMemory,
@@ -832,7 +832,7 @@ describe('setup tile fixtures', () => {
 
 describe('setup kernel fixtures', () => {
 	it('sizes a memory for the weights, the cache, and every activation row', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const rows = computeProjection(TEST_ARCHITECTURE) + 3 * 64 + 3 * 160
 		const activations = (computeActivationOffset(TEST_ARCHITECTURE, 8) + 8 * rows) * 4
 		const needed =
@@ -840,13 +840,13 @@ describe('setup kernel fixtures', () => {
 		expect(needed).toBeGreaterThan(activations)
 		expect(memory.buffer.byteLength).toBeGreaterThanOrEqual(needed)
 		expect(memory.buffer.byteLength - needed).toBeLessThan(65536)
-		expect(createMemory(TEST_ARCHITECTURE, 8, true).buffer).toBeInstanceOf(SharedArrayBuffer)
+		expect(createWASMMemory(TEST_ARCHITECTURE, 8, true).buffer).toBeInstanceOf(SharedArrayBuffer)
 	})
 
 	it('fills the same values for the same seed and other values for another', () => {
-		const first = createMemory(TEST_ARCHITECTURE, 8, false)
-		const second = createMemory(TEST_ARCHITECTURE, 8, false)
-		const third = createMemory(TEST_ARCHITECTURE, 8, false)
+		const first = createWASMMemory(TEST_ARCHITECTURE, 8, false)
+		const second = createWASMMemory(TEST_ARCHITECTURE, 8, false)
+		const third = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		fillMemory(first, 3)
 		fillMemory(second, 3)
 		fillMemory(third, 4)
@@ -864,7 +864,7 @@ describe('setup kernel fixtures', () => {
 	})
 
 	it('copies a region rather than viewing it', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const copy = readRegion(memory, 2, 3)
 		new Float32Array(memory.buffer).set([1, 2, 3], 2)
 		expect(copy).toStrictEqual(new Float32Array([0, 0, 0]))
@@ -1076,7 +1076,7 @@ describe('setup kernel fixtures', () => {
 	})
 
 	it('computes a gate command products from the rows a memory holds', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		new Float32Array(memory.buffer).set([1, -2, 3, 0.5, 0, 4, 2, 2], 110)
 		const products = computeGateReference(memory, 100, {
 			input: 10,

@@ -2112,7 +2112,7 @@ export const MULTIPLY_SHAPES: readonly MultiplyShape[] = Object.freeze([
 ])
 
 /**
- * Holds the byte where the weights begin in a memory `createMemory` lays out for `TEST_ARCHITECTURE`
+ * Holds the byte where the weights begin in a memory `createWASMMemory` lays out for `TEST_ARCHITECTURE`
  * at a limit of 48.
  */
 export const TEST_WEIGHTS = computeMemoryLayout(TEST_ARCHITECTURE, 48).weights
@@ -2187,7 +2187,7 @@ export const SMOLLM_ARCHITECTURE: Architecture = Object.freeze({
  * Llama-style forward writes for `limit` tokens, its quantized region, and then its weights as
  * 32-bit floats from `computeMemoryLayout`'s `weights` byte.
  */
-export function createMemory(
+export function createWASMMemory(
 	architecture: Architecture,
 	limit: number,
 	shared: boolean,
@@ -2214,7 +2214,7 @@ export function createContext(fixture: ContextFixture = {}): ExecutorContext {
 	const limit = fixture.limit ?? 48
 	const strict = fixture.strict ?? true
 	const shared = fixture.shared ?? false
-	const memory = createMemory(architecture, limit, shared)
+	const memory = createWASMMemory(architecture, limit, shared)
 	fillMemory(memory, fixture.seed ?? 7)
 	if (fixture.compiled === false) return { memory, strict, architecture, limit }
 	const module = requireValue(
@@ -2334,7 +2334,7 @@ export function matchesCacheBits(left: CacheState, right: CacheState): boolean {
  * gate, and the down projection, over `count` tokens after `past` cached ones.
  *
  * @remarks
- * The weights are 32-bit floats from `computeMemoryLayout`'s `weights` byte, where `createMemory`
+ * The weights are 32-bit floats from `computeMemoryLayout`'s `weights` byte, where `createWASMMemory`
  * leaves room for them, in their canonical order: the embedding, then each block's norm gain, fused
  * projection, output projection, norm gain, gate and up matrices, and down matrix. Each multiply
  * names its byte offset, the `F32` format, and a stride of its rows. The activations hold the

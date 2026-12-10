@@ -723,7 +723,7 @@ import {
 	HAND_METADATA,
 	HEAD_RECORD_FIXTURE,
 	createContext,
-	createMemory,
+	createWASMMemory,
 	createVisionContext,
 	buildGELUProbes,
 	readRegion,
@@ -5050,7 +5050,7 @@ describe('computeDot', () => {
 	})
 
 	it('orders the row sums multiplyRows writes', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
 		view.set([1, 1, 1], 100)
 		view.set([2 ** 53, 1, -(2 ** 53)], 0)
@@ -5064,7 +5064,7 @@ describe('computeDot', () => {
 
 describe('multiplyRows', () => {
 	it('multiplies a share of rows into the memory and leaves the rest', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
 		view.set([1, 2, 3, 4, 5, 6], 0)
 		view.set([1, 0, -1, 2, 1, 0], 100)
@@ -5076,7 +5076,7 @@ describe('multiplyRows', () => {
 	})
 
 	it('writes each token row a stride apart, leaving the elements between untouched', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
 		view.set([1, 2, 3, 4, 5, 6], 0)
 		view.set([1, 0, -1, 2, 1, 0], 100)
@@ -5088,7 +5088,7 @@ describe('multiplyRows', () => {
 
 describe('multiplyBF16Rows', () => {
 	it('multiplies a share of BF16 rows from any column count into the memory and leaves the rest', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
 		new Uint8Array(memory.buffer).set(encodeBF16([1, 2, 3, 4, 5, 6]), 0)
 		view.set([1, 0, -1, 2, 1, 0], 100)
@@ -5263,7 +5263,7 @@ describe('helpers block kernel references', () => {
 
 describe('attendRows', () => {
 	it('returns the only value a first token attends, and a softmax mix for the second', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
 		view.set([1, 0, 0, 0, 0, 1, 0, 0], 0)
 		view.set([1, 0, 0, 0, 0, 2, 0, 0], 100)
@@ -5373,7 +5373,7 @@ describe('attendRows', () => {
 
 describe('gateRows', () => {
 	it('gates each row of a share by its own gate and up values, and leaves the rest', () => {
-		const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+		const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 		const view = new Float32Array(memory.buffer)
 		view.set([0, 1, 4, 3, -2, 0.5, 2, -1], 100)
 		view.set([99, 99, 99, 99], 200)
@@ -5389,7 +5389,7 @@ describe('gateRows', () => {
 
 	it('writes the bits of the inline loop it replaced in the backbone, in both modes', () => {
 		for (const strict of [true, false]) {
-			const memory = createMemory(TEST_ARCHITECTURE, 8, false)
+			const memory = createWASMMemory(TEST_ARCHITECTURE, 8, false)
 			const view = new Float32Array(memory.buffer)
 			const rows = Float32Array.from({ length: 60 }, (_, index) => Math.sin(index * 0.7) * 6)
 			view.set(rows, 100)
@@ -8950,7 +8950,7 @@ describe('helpers delta block references', () => {
 	const stride = computeDeltaProjection(delta)
 	const layout = computeMemoryLayout(architecture, 8)
 	const context: ExecutorContext = {
-		memory: createMemory(architecture, 8, false),
+		memory: createWASMMemory(architecture, 8, false),
 		strict: true,
 		architecture,
 		limit: 8,
