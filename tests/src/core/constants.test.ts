@@ -189,11 +189,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 47 format-free programs and 96 family programs, 143 forward programs in all', () => {
-		expect(FREE).toHaveLength(47)
+	it('counts 48 format-free programs and 96 family programs, 144 forward programs in all', () => {
+		expect(FREE).toHaveLength(48)
 		expect(FAMILY_PROGRAMS).toHaveLength(96)
-		expect(PROGRAMS).toHaveLength(143)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(143)
+		expect(PROGRAMS).toHaveLength(144)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(144)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -216,7 +216,7 @@ describe('FORWARD_PROGRAMS', () => {
 			['recur', ['main', 'slot', 'slots']],
 			['pool', ['main']],
 			['lora', ['project', 'accumulate']],
-			['select', ['argmax1', 'argmax2', 'topk1', 'topk2']],
+			['select', ['argmax1', 'argmax2', 'topk1', 'topk2', 'mask']],
 			['outer', ['main']],
 			['adamw', ['norm', 'reduce', 'update']],
 			['route', ['main', 'tally', 'combined']],
@@ -243,7 +243,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(47)
+		expect(readings).toHaveLength(48)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -268,6 +268,7 @@ describe('FORWARD_PROGRAMS', () => {
 			words,
 			words,
 			words,
+			{ entries: { access: 'read', element: 'u32' }, ...words },
 		])
 		expect(Object.values(FORWARD_PROGRAMS.route).map((program) => program.slots)).toStrictEqual([
 			words,
@@ -434,7 +435,7 @@ describe('FORWARD_PROGRAMS', () => {
 	})
 
 	it.for(EXTENSIONS)(
-		'renders all 143 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
+		'renders all 144 forward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = PROGRAMS.filter((program) =>
 				/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(
