@@ -138,7 +138,7 @@ describe('createThreadForward', { timeout: 30_000 }, () => {
 		expect(matchesBits(logits, await lone.predict([263, 0, 5]))).toBe(true)
 	})
 
-	it('rejects a start bound that is no positive integer with ARGUMENT, and an aborted signal with ABORT', async () => {
+	it('rejects a start bound that is no positive integer and a pager with ARGUMENT, and an aborted signal with ABORT', async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
 		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
 		const { backbone, options } = await loadRecordedBackbone(base, {
@@ -153,6 +153,11 @@ describe('createThreadForward', { timeout: 30_000 }, () => {
 		).rejects.toMatchObject({
 			code: 'ARGUMENT',
 		})
+		await expect(
+			Reflect.apply(createThreadForward, undefined, [
+				{ context: options.context, weights: options.weights, pager: { stage: () => undefined } },
+			]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'pager' } })
 		await expect(
 			createThreadForward(
 				{ context: options.context, weights: options.weights, address: FORWARD_SILENT_ENTRY },

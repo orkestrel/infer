@@ -14,11 +14,14 @@ import {
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
 import {
+	buildByteTable,
 	compileSchemaGrammar,
 	createSchemaMask,
 	SCHEMA_FORCE_LIMIT,
 	SCHEMA_SPACE_LIMIT,
 	SchemaMask,
+	TOKEN_TYPES,
+	Tokenizer,
 	UTF8_ENCODER,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
@@ -446,6 +449,61 @@ describe('SchemaMask', () => {
 		expect(captureError(() => lateVocabMask.force(JSON.parse('{}')))).toMatchObject({
 			code: 'ARGUMENT',
 		})
+	})
+
+	it('excludes non-end special tokens from mask, advance, and force while keeping ends at acceptance', () => {
+		const base = buildByteTable()
+		const tokens = [...base, '<|im_end|>', '</think>', '<tool_call>', '<|vision_start|>']
+		const endId = base.length
+		const thinkCloseId = base.length + 1
+		const toolOpenId = base.length + 2
+		const visionStartId = base.length + 3
+		const types = tokens.map((_, index) =>
+			index >= endId ? TOKEN_TYPES.control : TOKEN_TYPES.normal,
+		)
+		const tokenizer = new Tokenizer({
+			tokens,
+			types,
+			merges: [],
+			patterns: [],
+			end: endId,
+			ends: [endId],
+		})
+		const stringMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'string' }),
+			tokenizer,
+			vocabulary: tokens.length,
+		})
+		const opened = stringMask.advance(stringMask.clear(), 0x22)
+		const logits = new Float32Array(tokens.length)
+		stringMask.mask(opened, logits)
+		expect(logits[thinkCloseId]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logits[toolOpenId]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logits[visionStartId]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logits[endId]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logits[0x3c]).toBe(0)
+		for (const specialId of [thinkCloseId, toolOpenId, visionStartId]) {
+			expect(captureError(() => stringMask.advance(opened, specialId))).toMatchObject({
+				code: 'ARGUMENT',
+			})
+		}
+
+		const closed = stringMask.advance(opened, 0x22)
+		const doneLogits = new Float32Array(tokens.length)
+		stringMask.mask(closed, doneLogits)
+		expect(doneLogits[endId]).toBe(0)
+		expect(doneLogits[thinkCloseId]).toBe(Number.NEGATIVE_INFINITY)
+
+		const constMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: '</think>' }),
+			tokenizer,
+			vocabulary: tokens.length,
+		})
+		const forced = constMask.force(constMask.clear()) ?? []
+		expect(forced.length).toBeGreaterThan(0)
+		expect(forced).not.toContain(thinkCloseId)
+		expect(forced.at(-1)).toBe(endId)
+		expect(tokenizer.decode(forced.slice(0, -1))).toBe('"</think>"')
 	})
 })
 

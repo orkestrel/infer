@@ -56,6 +56,8 @@ import type {
 	BatchPage,
 	BindingKey,
 	CacheSnapshot,
+	ChatFormatResult,
+	ChatTemplateRenderOptions,
 	DeviceReading,
 	DraftCountInput,
 	DraftRound,
@@ -89,6 +91,7 @@ import type {
 	DeltaState,
 	Digest,
 	DrafterLayout,
+	DrafterLayoutOptions,
 	DrafterResult,
 	ExecutorContext,
 	ExecutorInterface,
@@ -99,6 +102,7 @@ import type {
 	ExpertLookaheadResult,
 	ExpertRoute,
 	ExpertScratchLayout,
+	ImageDecodeHandler,
 	ImageEmbedding,
 	ImageGrid,
 	ImageTensor,
@@ -110,6 +114,7 @@ import type {
 	RotateCommand,
 	RoundLayout,
 	SequenceEntry,
+	SharedEmbedding,
 	SharedPoolLayout,
 	EncoderInterface,
 	EncoderOptions,
@@ -144,6 +149,7 @@ import type {
 	DeviceTier,
 	PassAdapterLayout,
 	PassAdapterPair,
+	PassBank,
 	PassBinding,
 	PassDispatch,
 	PassFuseOptions,
@@ -152,6 +158,7 @@ import type {
 	PassSectionEntry,
 	PassSectionLayout,
 	PassSelection,
+	PromptPart,
 	QuantizationFormat,
 	QuantizationRecipe,
 	RecurCommand,
@@ -163,11 +170,15 @@ import type {
 	SectionInterface,
 	SectionOptions,
 	SectionTarget,
+	SelectCommand,
+	SelectPenalty,
 	ShaderFeatures,
 	SHA256State,
 	SkinnyPass,
 	ThreadMessage,
 	ThreadSetup,
+	TextRange,
+	TokenPiece,
 	TokenSpan,
 	TokenizerInterface,
 	TrainPlan,
@@ -237,6 +248,7 @@ import {
 	isNonNegativeInteger,
 	isNull,
 	isNumber,
+	isObject,
 	isRecord,
 	isSafeInteger,
 	isSharedArrayBuffer,
@@ -321,6 +333,7 @@ import {
 	QWEN35_BLOCK_TENSORS,
 	QWEN35_BOOKKEEPING,
 	QWEN35_CONTEXT,
+	QWEN35_MTP_TENSORS,
 	QWEN35_SPLIT_PATTERN,
 	QWEN35_TENSORS,
 	QWEN35_THETA,
@@ -365,6 +378,7 @@ import {
 	LITTLE_ENDIAN,
 	MEMORY_ALIGNMENT,
 	MULTIPLY_LOCALS,
+	PASS_BANK_CAP,
 	PASS_DECODE,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
@@ -398,6 +412,7 @@ import {
 	WASM_TYPES,
 	PRESENCE_WINDOW,
 	QWEN35_ELEMENT_PATTERN,
+	QWEN35_IDENTIFIER_PATTERN,
 	QWEN35_RESPONSE_CLOSE,
 	QWEN35_RESPONSE_OPEN,
 	QWEN35_TAG_PATTERN,
@@ -3380,6 +3395,7 @@ export function readArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Arch
 		...shape,
 		delta: readDeltaBlock(metadata, width),
 		...(sections === undefined ? {} : { sections }),
+		...(predictors === 0 ? {} : { predictors }),
 	}
 	const key = renderArchitectureKey(family, 'recurrent')
 	const flags = readMetadataBooleans(metadata, key)
@@ -3699,6 +3715,9 @@ export function matchesPrintable(byte: number): boolean {
  * `rope_parameters` provides `rope_theta` (default `QWEN35_THETA`), `partial_rotary_factor`
  * (default `1`), and optional `mrope_section` (padded from 3 to 4 `int32` counts), and optional
  * `layer_types` emits `qwen35.attention.recurrent_layers` matching the interval.
+ * `mtp_num_hidden_layers`, in `text_config` or at the root, is absent or a non-negative integer;
+ * it emits no key, because the checkpoint's `mtp.*` tensors decide whether `planBaseTensors`
+ * plans a prediction block.
  *
  * Thrown with the `FORMAT` code on the first member it cannot read or when the head invariants fail.
  *
@@ -3840,6 +3859,21 @@ export function configToMetadata(config: string): ReadonlyMap<string, GGUFValue>
 			(value) => isUndefined(value) || value === 'float32',
 			subject,
 		)
+		// The mtp.* tensors decide the prediction block; a stripped checkpoint can keep this count.
+		checkJSONMember(
+			textConfig,
+			'mtp_num_hidden_layers',
+			(value) => isUndefined(value) || isNonNegativeInteger(value),
+			subject,
+		)
+		if (modelType === 'qwen3_5') {
+			checkJSONMember(
+				json,
+				'mtp_num_hidden_layers',
+				(value) => isUndefined(value) || isNonNegativeInteger(value),
+				'config.json',
+			)
+		}
 		const dimension = readJSONMember(textConfig, 'hidden_size', isPositiveInteger, subject)
 		const layers = readJSONMember(textConfig, 'num_hidden_layers', isPositiveInteger, subject)
 		const queries = readJSONMember(textConfig, 'num_attention_heads', isPositiveInteger, subject)
@@ -4749,7 +4783,9 @@ export function matchesTensor(one: CheckpointTensor, two: CheckpointTensor): boo
  * Computes the GGUF extents, innermost first, of one decoder tensor from its GGUF name suffix.
  *
  * @remarks
- * Thrown with the `ARGUMENT` code for a suffix outside `LLAMA_TENSORS` and `BLOCK_TENSORS`, and for a
+ * Reads the `QWEN35_MTP_TENSORS` suffixes of a prediction block too: its three gains are
+ * `[dimension]` and its joining matrix is `[2 * dimension, dimension]`. Thrown with the `ARGUMENT`
+ * code for a suffix outside `LLAMA_TENSORS`, `BLOCK_TENSORS`, and `QWEN35_MTP_TENSORS`, and for a
  * delta block's own suffix where the architecture has no delta blocks.
  *
  * @param suffix - The GGUF name, or for a block tensor the part after `blk.<n>.`
@@ -4775,7 +4811,12 @@ export function computeTensorDimensions(
 		case 'ffn_norm.weight':
 		case 'post_attention_norm.weight':
 		case 'output_norm.weight':
+		case 'nextn.enorm.weight':
+		case 'nextn.hnorm.weight':
+		case 'nextn.shared_head_norm.weight':
 			return [dimension]
+		case 'nextn.eh_proj.weight':
+			return [2 * dimension, dimension]
 		case 'attn_q.weight':
 			return [dimension, gated * queries * head]
 		case 'attn_k.weight':
@@ -4886,8 +4927,11 @@ export function listLlamaTensors(
  * @remarks
  * Uses `QWEN35_TENSORS` (`${prefix}embed_tokens.weight`, `${prefix}norm.weight`, and unprefixed
  * `lm_head.weight` when not tied) and `QWEN35_BLOCK_TENSORS` according to each layer's
- * `computeMixers` mixer. Thrown with the `ARGUMENT` code when `architecture.family` is not `'qwen35'`
- * or lacks `delta`.
+ * `computeMixers` mixer. With `predictors` of 1, the 15 tensors of the multi-token prediction block
+ * follow, under `blk.<layers>.` as `extractDrafterTensors` reads them: the `mtp.*` tensors
+ * `QWEN35_MTP_TENSORS` maps, then the `mtp.layers.0.*` attention block
+ * `QWEN35_BLOCK_TENSORS.attention` maps. Thrown with the `ARGUMENT` code when
+ * `architecture.family` is not `'qwen35'` or lacks `delta`, and when `predictors` is not 0 or 1.
  *
  * @param architecture - The decoder's shape
  * @param tied - If `true`, `lm_head.weight` reuses the embedding and is omitted; if `false`, it is
@@ -4895,22 +4939,31 @@ export function listLlamaTensors(
  * @param prefix - The Hugging Face weight prefix before `embed_tokens.weight` and `layers.`
  * (`'model.language_model.'` for multimodal `qwen3_5`, `'model.'` for `qwen3_5_text`). Default:
  * `'model.language_model.'`
+ * @param predictors - The multi-token prediction blocks the checkpoint holds, 0 or 1. Default: 0
  * @returns The tensors, in GGUF order
  *
  * @example
  * ```ts
  * listQwen35Tensors(architecture, true).length // computeTensorCount(architecture, true)
+ * listQwen35Tensors(architecture, true, 'model.', 1).at(-1)?.[1] // 'blk.24.ffn_down.weight'
  * ```
  */
 export function listQwen35Tensors(
 	architecture: Architecture,
 	tied: boolean,
 	prefix = 'model.language_model.',
+	predictors = 0,
 ): ReadonlyArray<readonly [source: string, target: string, dimensions: readonly number[]]> {
 	if (architecture.family !== 'qwen35' || architecture.delta === undefined) {
 		throw new InferError(
 			`listQwen35Tensors requires a qwen35 architecture; it received ${quoteFaultText(architecture.family)}.`,
 			{ code: 'ARGUMENT', context: { family: architecture.family } },
+		)
+	}
+	if (predictors !== 0 && predictors !== 1) {
+		throw new InferError(
+			`listQwen35Tensors reads 0 or 1 prediction blocks; it received ${String(predictors)}.`,
+			{ code: 'ARGUMENT', context: { predictors } },
 		)
 	}
 	const mixers = computeMixers(architecture)
@@ -4933,11 +4986,34 @@ export function listQwen35Tensors(
 			] as const,
 	)
 	const [embedding, norm, output] = outer
+	const block = `blk.${architecture.layers}.`
+	const predictor =
+		predictors === 0
+			? []
+			: [
+					...Object.entries(QWEN35_MTP_TENSORS).map(
+						([source, target]) =>
+							[
+								`mtp.${source}`,
+								`${block}${target}`,
+								computeTensorDimensions(target, architecture),
+							] as const,
+					),
+					...Object.entries(QWEN35_BLOCK_TENSORS.attention).map(
+						([source, target]) =>
+							[
+								`mtp.layers.0.${source}`,
+								`${block}${target}`,
+								computeTensorDimensions(target, architecture),
+							] as const,
+					),
+				]
 	return [
 		...(embedding === undefined ? [] : [embedding]),
 		...blocks,
 		...(norm === undefined ? [] : [norm]),
 		...(tied || output === undefined ? [] : [output]),
+		...predictor,
 	]
 }
 
@@ -5205,13 +5281,22 @@ export function buildBaseMetadata(
  * Resolves the planned Hugging Face-to-GGUF tensor list and validates bookkeeping, counts, names,
  * and extents against `metadata` and `architecture`.
  *
+ * @remarks
+ * A `qwen35` checkpoint that keeps any `mtp.*` tensor holds one multi-token prediction block: its
+ * plan lists the block's 15 tensors as `listQwen35Tensors` lists them with `predictors` of 1, so a
+ * missing, misshapen, or unmapped `mtp.*` tensor refuses with the `FORMAT` code. Its metadata then
+ * counts the block in `block_count`, sets `nextn_predict_layers` to 1, and, where the metadata
+ * holds `attention.recurrent_layers`, flags the block as an attention block. The trunk's memory
+ * check stays the trunk's, because a drafter loads the block into a memory of its own.
+ *
  * @param architecture - The decoder's shape
  * @param metadata - The GGUF metadata map
  * @param tied - Whether `lm_head.weight` is tied to `embed_tokens.weight`
  * @param prefix - Checkpoint weight prefix (`'model.'` or `'model.language_model.'`)
  * @param embeddingName - Full source name of the token embedding tensor
  * @param rawTensors - Unfiltered checkpoint tensor descriptors
- * @returns Filtered tensor lookup and ordered `[source, target, dimensions]` plan
+ * @returns Filtered tensor lookup, ordered `[source, target, dimensions]` plan, prediction block
+ * count, and the metadata the GGUF file carries
  *
  * @example
  * ```ts
@@ -5231,11 +5316,17 @@ export function planBaseTensors<T extends GGUFTensor & { readonly format: Safete
 	readonly plan: ReadonlyArray<
 		readonly [source: string, target: string, dimensions: readonly number[]]
 	>
+	readonly predictors: number
+	readonly metadata: ReadonlyMap<string, GGUFValue>
 } {
 	const patterns = architecture.family === 'qwen35' ? QWEN35_BOOKKEEPING : LLAMA_BOOKKEEPING
 	const kept = rawTensors.filter(
 		(tensor) => !patterns.some((pattern) => tensor.name.search(pattern) !== -1),
 	)
+	const predictors =
+		architecture.family === 'qwen35' && kept.some((tensor) => tensor.name.startsWith('mtp.'))
+			? 1
+			: 0
 	const count = computeTensorCount(architecture, true)
 	if (kept.length < count) {
 		const held = new Set(kept.map((tensor) => tensor.name))
@@ -5295,7 +5386,7 @@ export function planBaseTensors<T extends GGUFTensor & { readonly format: Safete
 	}
 	const plan =
 		architecture.family === 'qwen35'
-			? listQwen35Tensors(architecture, tied, prefix)
+			? listQwen35Tensors(architecture, tied, prefix, predictors)
 			: listLlamaTensors(architecture, tied)
 	const planned = new Set(plan.map(([source]) => source))
 	const unmapped = kept.find(
@@ -5337,7 +5428,23 @@ export function planBaseTensors<T extends GGUFTensor & { readonly format: Safete
 			)
 		}
 	}
-	return { kept, named, plan }
+	if (predictors === 0) return { kept, named, plan, predictors, metadata }
+	const family = architecture.family
+	const recurrentKey = renderArchitectureKey(family, 'recurrent')
+	const recurrent = readMetadataBooleans(metadata, recurrentKey)
+	const emitted = new Map(metadata)
+	emitted.set(renderArchitectureKey(family, 'layers'), {
+		encoding: 'uint32',
+		value: architecture.layers + predictors,
+	})
+	emitted.set(renderArchitectureKey(family, 'predictors'), {
+		encoding: 'uint32',
+		value: predictors,
+	})
+	if (recurrent !== undefined) {
+		emitted.set(recurrentKey, { encoding: 'array', element: 'bool', value: [...recurrent, false] })
+	}
+	return { kept, named, plan, predictors, metadata: emitted }
 }
 
 /**
@@ -5428,6 +5535,11 @@ export function resolveQuantizedFormat(
  * Transforms one Hugging Face checkpoint tensor's payload bytes into the target GGUF representation
  * for `architecture` and `target`.
  *
+ * @remarks
+ * For `qwen35`, each zero-centered gain (`output_norm`, `attn_norm`, `post_attention_norm`,
+ * `attn_q_norm`, `attn_k_norm`, and a prediction block's `nextn.enorm`, `nextn.hnorm`, and
+ * `nextn.shared_head_norm`) widens to F32 and shifts by `+1.0`, as llama.cpp's converter shifts it.
+ *
  * @example
  * ```ts
  * transformBaseTensor(Uint8Array.of(0x80, 0x3f), 'output_norm.weight', [1], 'BF16', qwenArch)
@@ -5481,7 +5593,10 @@ export function transformBaseTensor(
 		target.endsWith('.attn_norm.weight') ||
 		target.endsWith('.post_attention_norm.weight') ||
 		target.endsWith('.attn_q_norm.weight') ||
-		target.endsWith('.attn_k_norm.weight')
+		target.endsWith('.attn_k_norm.weight') ||
+		target.endsWith('.nextn.enorm.weight') ||
+		target.endsWith('.nextn.hnorm.weight') ||
+		target.endsWith('.nextn.shared_head_norm.weight')
 	if (shiftedNorm) {
 		const widened = widenTensor(bytes, sourceFormat)
 		return encodeGGUFNumbers(
@@ -5547,15 +5662,21 @@ export function transformBaseTensor(
  *
  * For `llama`: each one-dimensional tensor widens to F32 and `attn_q`/`attn_k` reorder using
  * `interleaveRotary`; `LLAMA_BOOKKEEPING` tensors are dropped. For `qwen35`: `QWEN35_BOOKKEEPING`
- * tensors (`*.rotary_emb.inv_freq`, `model.visual.*`/`visual.*`, `mtp.*`) are dropped;
+ * tensors (`*.rotary_emb.inv_freq` and `model.visual.*`/`visual.*`) are dropped;
  * `ssm_conv1d.weight` squeezes its middle unit axis and widens to F32; `output_norm`,
- * `attn_norm`, `post_attention_norm`, `attn_q_norm`, and `attn_k_norm` widen to F32 and shift by
- * `+1.0`; `ssm_norm.weight` and `ssm_dt.bias` widen to F32 without shifting; `ssm_a` (`A_log`)
- * widens to F32 as `-exp(x)`; grouped delta value heads reorder when `values > keys`; and
- * truncated vocabularies pad with `"[PAD<id>]"` (`TOKEN_TYPES.unused`) up to `vocab_size`.
+ * `attn_norm`, `post_attention_norm`, `attn_q_norm`, `attn_k_norm`, `nextn.enorm`, `nextn.hnorm`,
+ * and `nextn.shared_head_norm` widen to F32 and shift by `+1.0`; `ssm_norm.weight` and
+ * `ssm_dt.bias` widen to F32 without shifting; `ssm_a` (`A_log`) widens to F32 as `-exp(x)`;
+ * grouped delta value heads reorder when `values > keys`; and truncated vocabularies pad with
+ * `"[PAD<id>]"` (`TOKEN_TYPES.unused`) up to `vocab_size`. A checkpoint that holds the 15 `mtp.*`
+ * tensors of a multi-token prediction block imports them as an inline block under
+ * `blk.<layers>.`, as `planBaseTensors` plans them, with a `block_count` of the trunk's blocks
+ * plus 1 and a `nextn_predict_layers` of 1, so `createBackbone` reads the trunk and
+ * `createDrafter` reads the block from the one file.
  *
  * Thrown with the `FORMAT` code on unreadable inputs, mismatched counts or shapes, unmapped or
- * missing tensors, or memory past `KERNEL_PAGES * MEMORY_PAGE`.
+ * missing tensors, a partial or misshapen `mtp.*` block, or memory past
+ * `KERNEL_PAGES * MEMORY_PAGE`.
  *
  * @param tensors - The checkpoint's tensors
  * @param tokenizer - The `tokenizer.json` text
@@ -5587,14 +5708,11 @@ export function importTensors(
 		...tensor,
 		offset: 0,
 	}))
-	const { named, plan } = planBaseTensors(
-		architecture,
-		metadata,
-		tied,
-		prefix,
-		embeddingName,
-		indexed,
-	)
+	const {
+		named,
+		plan,
+		metadata: emitted,
+	} = planBaseTensors(architecture, metadata, tied, prefix, embeddingName, indexed)
 	const output = named.get('lm_head.weight')
 	const embedding = named.get(embeddingName)
 	if (
@@ -5642,7 +5760,7 @@ export function importTensors(
 		data.set(entry.bytes, offset)
 		return { name: entry.name, dimensions: entry.dimensions, format: entry.format, offset }
 	})
-	return buildGGUF(metadata, records, data)
+	return buildGGUF(emitted, records, data)
 }
 
 /**
@@ -5973,14 +6091,11 @@ export async function* streamBase(
 			sourceTensors.push(tensor)
 		}
 	}
-	const { named, plan } = planBaseTensors(
-		architecture,
-		metadata,
-		tied,
-		prefix,
-		embeddingName,
-		sourceTensors,
-	)
+	const {
+		named,
+		plan,
+		metadata: emitted,
+	} = planBaseTensors(architecture, metadata, tied, prefix, embeddingName, sourceTensors)
 	const output = named.get('lm_head.weight')
 	const embedding = named.get(embeddingName)
 	if (tied && output !== undefined && embedding !== undefined) {
@@ -6077,7 +6192,7 @@ export async function* streamBase(
 			}
 		}
 	}
-	const alignment = resolveAlignment(metadata.get(GGUF_KEYS.alignment))
+	const alignment = resolveAlignment(emitted.get(GGUF_KEYS.alignment))
 	if (alignment === undefined) {
 		throw new InferError(`The ${GGUF_KEYS.alignment} key holds a positive uint32 when present.`, {
 			code: 'ARGUMENT',
@@ -6140,8 +6255,8 @@ export async function* streamBase(
 	checkGGUFTensors(records, position, alignment)
 	const rawHeader = joinBytes([
 		encodeGGUFNumbers('uint32', [GGUF_MAGIC, GGUF_VERSION]),
-		encodeGGUFBigInts('uint64', [BigInt(records.length), BigInt(metadata.size)]),
-		...Array.from(metadata, ([key, value]) =>
+		encodeGGUFBigInts('uint64', [BigInt(records.length), BigInt(emitted.size)]),
+		...Array.from(emitted, ([key, value]) =>
 			joinBytes([encodeGGUFString(key), encodeGGUFValue(value)]),
 		),
 		...records.map((tensor) => encodeGGUFTensor(tensor)),
@@ -17741,15 +17856,16 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
 
 /**
  * Computes where every region of a vision encoder's memory that a projector's shape and a token
- * limit fix sits: the activations, the GELU lookup table, the quantized activations, and where the
- * weights begin.
+ * limit fix sits, aliasing disjoint activation live ranges across three slabs.
  *
  * @remarks
- * The activations sit from element 0, their rows in the order `VisionLayout` names: `merge * merge *
- * limit` patch rows each for `patches`, `residual`, `normed`, `projected`, `attended`, and `up`, and
- * `limit` token rows each for `merged` and `output`. The 65,536-entry GELU lookup table follows on a
- * `MEMORY_ALIGNMENT` boundary, and the quantized region follows the table on another. The quantized
- * region holds no byte, so the weights begin there.
+ * `residual` opens at element 0 (`[0, P * dimension)` for `P = merge * merge * limit`), `normed`
+ * sits at `P * dimension`, `patches`, `projected`, `up`, and `output` alias dead lifetimes from
+ * `2 * P * dimension`, `attended` sits at
+ * `2 * P * dimension + max(3 * P * dimension, P * 3 * patch * patch)` disjoint from both `patches`
+ * and `projected`, and `merged` aliases dead `residual` at element 0. The 65,536-entry GELU lookup
+ * table follows on a `MEMORY_ALIGNMENT` boundary (omitted on WebGPU), and the quantized region
+ * follows the table on another. The quantized region holds no byte, so the weights begin there.
  *
  * @param projector - The encoder's shape
  * @param limit - The most image tokens one encode admits
@@ -17757,24 +17873,31 @@ export function readProjector(metadata: ReadonlyMap<string, GGUFValue>): Project
  *
  * @example
  * ```ts
- * computeVisionLayout(projector, 1024).residual // 3_145_728, for Qwen3.5-0.8B's projector
+ * computeVisionLayout(projector, 1024).residual // 0
  * ```
  */
 export function computeVisionLayout(projector: Projector, limit: number): VisionLayout {
 	const { dimension, width, projection, patch, merge } = projector
-	const patches = merge * merge * limit
-	const residual = patches * 3 * patch * patch
-	const normed = residual + patches * dimension
-	const projected = normed + patches * dimension
-	const attended = projected + 3 * patches * dimension
-	const up = attended + patches * dimension
-	const merged = up + patches * width
-	const output = merged + patches * dimension
-	const table = alignOffset(output + limit * projection, MEMORY_ALIGNMENT)
+	const count = merge * merge * limit
+	const residual = 0
+	const normed = count * dimension
+	const patches = 2 * count * dimension
+	const projected = 2 * count * dimension
+	const attended =
+		2 * count * dimension + Math.max(3 * count * dimension, count * 3 * patch * patch)
+	const up = 2 * count * dimension
+	const merged = 0
+	const output = 2 * count * dimension
+	const end = Math.max(
+		attended + count * dimension,
+		up + count * width,
+		output + limit * projection,
+	)
+	const table = alignOffset(end, MEMORY_ALIGNMENT)
 	const quantized = 4 * alignOffset(table + 0x1_0000, MEMORY_ALIGNMENT)
 	return {
 		activations: 0,
-		patches: 0,
+		patches,
 		residual,
 		normed,
 		projected,
@@ -17848,7 +17971,9 @@ export function listProjectorShapes(
  * byte where `computeVisionLayout` begins the weights.
  *
  * @remarks
- * Every tensor takes 32-bit floats, an `F16` or `BF16` one widened on load, in the order
+ * Every 2D linear weight matrix keeps native `BF16` (2 bytes per element) when stored as `BF16` and
+ * `F32` (4 bytes per element) otherwise, an `F16` one widened on load; patch convolution kernels,
+ * the position embedding, and every 1D norm or bias keep `F32`. Tensors sit in the order
  * `listProjectorShapes` lists, each starting on a 64-byte boundary. A matrix's rows are its outermost
  * extent, so each patch kernel holds `dimension` rows of `patch * patch * 3` values. Thrown with the
  * `FORMAT` code when the tensors lack one the forward reads, hold one of other extents, hold one in a
@@ -17878,37 +18003,45 @@ export function computeProjectorLayout(
 		)
 	}
 	const shapes = listProjectorShapes(projector)
-	const sizes = shapes.map(([name, dimensions]) => {
-		const tensor = named.get(name)
-		if (tensor === undefined) {
-			throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
-				code: 'FORMAT',
-				context: { name },
-			})
-		}
-		if (!matchesElements(tensor.dimensions, dimensions)) {
-			throw new InferError(
-				`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
-				{ code: 'FORMAT', context: { name, dimensions: tensor.dimensions, expected: dimensions } },
-			)
-		}
-		if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
-			throw new InferError(
-				`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
-				{ code: 'FORMAT', context: { name, format: tensor.format } },
-			)
-		}
-		return 4 * computeElements(dimensions)
-	})
-	const offsets = new Float64Array(sizes.length)
+	const specs = shapes.map(
+		([name, dimensions]): readonly [format: 'F32' | 'BF16', bytes: number] => {
+			const tensor = named.get(name)
+			if (tensor === undefined) {
+				throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			if (!matchesElements(tensor.dimensions, dimensions)) {
+				throw new InferError(
+					`The tensor ${quoteFaultText(name)} has extents [${tensor.dimensions.join(', ')}]; the encoder reads [${dimensions.join(', ')}].`,
+					{
+						code: 'FORMAT',
+						context: { name, dimensions: tensor.dimensions, expected: dimensions },
+					},
+				)
+			}
+			if (tensor.format !== 'F32' && tensor.format !== 'F16' && tensor.format !== 'BF16') {
+				throw new InferError(
+					`The tensor ${quoteFaultText(name)} is stored as ${tensor.format}; the encoder reads F32, F16, and BF16 tensors.`,
+					{ code: 'FORMAT', context: { name, format: tensor.format } },
+				)
+			}
+			const keepBF16 =
+				tensor.format === 'BF16' && dimensions.length === 2 && name !== 'v.position_embd.weight'
+			const format: 'F32' | 'BF16' = keepBF16 ? 'BF16' : 'F32'
+			return [format, (keepBF16 ? 2 : 4) * computeElements(dimensions)]
+		},
+	)
+	const offsets = new Float64Array(specs.length)
 	let next = computeVisionLayout(projector, limit).weights
-	for (let index = 0; index < sizes.length; index += 1) {
+	for (let index = 0; index < specs.length; index += 1) {
 		offsets[index] = next
-		next = alignOffset(next + (sizes[index] ?? 0), 4 * MEMORY_ALIGNMENT)
+		next = alignOffset(next + (specs[index]?.[1] ?? 0), 4 * MEMORY_ALIGNMENT)
 	}
 	const regions = shapes.map(([, dimensions], index): MatrixLayout => ({
 		offset: offsets[index] ?? 0,
-		format: 'F32',
+		format: specs[index]?.[0] ?? 'F32',
 		rows: dimensions.length > 1 ? (dimensions.at(-1) ?? 1) : 1,
 	}))
 	const empty: MatrixLayout = { offset: 0, format: 'F32', rows: 0 }
@@ -17997,14 +18130,16 @@ export function listProjectorRegions(weights: ProjectorLayout): readonly MatrixL
 
 /**
  * Writes a projector file's vision weights into an encoder's memory where a projector layout places
- * them, each tensor as 32-bit floats.
+ * them, keeping native `BF16` linear matrices as stored bytes and widening `F16` and non-matrix
+ * tensors to 32-bit floats.
  *
  * @remarks
- * An `F32` tensor is copied as its stored bytes, and an `F16` or `BF16` one widened. The layout must
- * come from `computeProjectorLayout` over the same header, which refuses a missing tensor, one of
- * other extents, and one of another format. Thrown with the `FORMAT` code when the header lacks a
- * tensor the layout places, and with the `ARGUMENT` code when the layout places another number of
- * regions than the header's projector reads.
+ * An `F32` tensor or a native `BF16` linear matrix region is copied as its stored bytes, and every
+ * other `F16` or `BF16` tensor is widened. The layout must come from `computeProjectorLayout` over
+ * the same header, which refuses a missing tensor, one of other extents, and one of another format.
+ * Thrown with the `FORMAT` code when the header lacks a tensor the layout places, and with the
+ * `ARGUMENT` code when the layout places another number of regions than the header's projector
+ * reads.
  *
  * @param memory - The encoder's memory, at least `weights.length` bytes long
  * @param bytes - The whole projector file
@@ -18044,9 +18179,11 @@ export function writeProjectorWeights(
 			header.offset + tensor.offset,
 			header.offset + tensor.offset + computeTensorBytes(tensor),
 		)
+		const region = regions[index]
+		const raw = tensor.format === 'F32' || (tensor.format === 'BF16' && region?.format === 'BF16')
 		target.set(
-			tensor.format === 'F32' ? source : new Uint8Array(widenTensor(source, tensor.format).buffer),
-			regions[index]?.offset ?? 0,
+			raw ? source : new Uint8Array(widenTensor(source, tensor.format).buffer),
+			region?.offset ?? 0,
 		)
 	}
 }
@@ -18057,17 +18194,19 @@ export function writeProjectorWeights(
  *
  * @remarks
  * The projector's counts and the limit must be positive integers, the heads must divide the
- * dimension into heads whose width is a multiple of 4, the patch must divide the image size, and the
- * memory must hold the activation rows `computeVisionLayout` places.
+ * dimension into heads whose width is a multiple of 4, and the patch must divide the image size.
+ * When `allocated` is true (default), the memory must hold the activation rows `computeVisionLayout`
+ * places; preloaded GPU encoders pass `false` so zero-page contexts skip the WASM size check.
  *
  * @param context - The vision context
+ * @param allocated - Whether `context.memory` must hold resident activations (default `true`)
  *
  * @example
  * ```ts
  * checkVisionContext({ ...context, limit: 0 }) // throws a InferError with the ARGUMENT code
  * ```
  */
-export function checkVisionContext(context: VisionContext): void {
+export function checkVisionContext(context: VisionContext, allocated = true): void {
 	const { projector, limit, memory } = context
 	const { dimension, layers, heads, width, projection, patch, merge, size } = projector
 	const counts = { dimension, layers, heads, width, projection, patch, merge, size, limit }
@@ -18084,6 +18223,7 @@ export function checkVisionContext(context: VisionContext): void {
 			{ code: 'ARGUMENT', context: { dimension, heads, patch, size } },
 		)
 	}
+	if (!allocated) return
 	const needed = computeVisionLayout(projector, limit).weights
 	if (memory.buffer.byteLength < needed) {
 		throw new InferError(
@@ -20392,6 +20532,7 @@ export function computeWeightLayout(
 	architecture: Architecture,
 	limit: number,
 	tensors: readonly GGUFTensor[],
+	options?: Pick<DrafterLayoutOptions, 'shared'>,
 ): WeightLayout {
 	const sharedTensor = tensors.find((tensor) =>
 		/^blk\.\d+\.ffn_(?:gate|up|down)_shexp\.weight$/.test(tensor.name),
@@ -20406,7 +20547,9 @@ export function computeWeightLayout(
 	const mixers = computeMixers(architecture)
 	const untied = named.has('output.weight')
 	const placements: ReadonlyArray<readonly [name: string, suffix: string, fused: string]> = [
-		['token_embd.weight', 'token_embd.weight', 'embedding'],
+		...(options?.shared === true
+			? []
+			: ([['token_embd.weight', 'token_embd.weight', 'embedding']] as const)),
 		...mixers.flatMap((mixer, layer) =>
 			Object.entries(BLOCK_TENSORS[architecture.family][mixer]).map(
 				([suffix, member]): readonly [string, string, string] => [
@@ -20715,9 +20858,12 @@ export function writeWeights(
 	const target = new Uint8Array(memory.buffer)
 	const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
 	const tables = BLOCK_TENSORS[readFamily(header.metadata)]
+	const embeddingGroup: ReadonlyArray<
+		readonly [names: readonly string[], runs: readonly MatrixLayout[]]
+	> = weights.embedding.rows === 0 ? [] : [[['token_embd.weight'], [weights.embedding]]]
 	const groups: ReadonlyArray<readonly [names: readonly string[], runs: readonly MatrixLayout[]]> =
 		[
-			[['token_embd.weight'], [weights.embedding]],
+			...embeddingGroup,
 			...weights.blocks.flatMap((block, layer) => {
 				const entries = Object.entries(tables[block.mixer])
 				return Array.from(
@@ -21665,10 +21811,11 @@ export function computeDeltaStateSizes(architecture: Architecture): readonly [nu
  * @remarks
  * A generation reads a prompt of token ids and image embeddings that fills 1 to `limit` − 1 cache
  * rows, as `countSequenceRows` counts them, so one drawn token fits within `limit`, each id a safe
- * integer from 0 to below `architecture.vocabulary`, and an `options.limit` that is absent or a
- * positive integer. An embedding's own shape is the forward's to refuse. The error's `context` holds
- * `rows`, the rows the prompt fills, when that count is out of range; `index`, the first entry that
- * holds no id of the vocabulary; and `limit`, the option's value, when it is faulty.
+ * integer from 0 to below `architecture.vocabulary`, an `options.limit` that is absent or a
+ * positive integer, and an `options.prefix` that is absent or a non-negative integer. An
+ * embedding's own shape is the forward's to refuse. The error's `context` holds `rows`, the rows the
+ * prompt fills, when that count is out of range; `index`, the first entry that holds no id of the
+ * vocabulary; and `limit` and `prefix`, each the option's value, when it is faulty.
  *
  * @param sequence - The prompt's token ids and image embeddings
  * @param options - The generation's options
@@ -21708,6 +21855,12 @@ export function checkGeneration(
 				'its mask must implement MaskInterface (clear, mask, advance)',
 			],
 			buildLimitFault(options.limit),
+			[
+				{ prefix: options.prefix },
+				options.prefix === undefined ||
+					(isNumber(options.prefix) && matchesCount(options.prefix, 0)),
+				`its prefix is ${renderNumber(options.prefix)}, not a non-negative integer`,
+			],
 		],
 		(named) => `A generation refuses its input: ${named}.`,
 	)
@@ -21734,7 +21887,7 @@ export function checkGeneration(
  * ```
  */
 export function readDrafterArchitecture(metadata: ReadonlyMap<string, GGUFValue>): Architecture {
-	const { delta: _delta, ...shape } = readArchitecture(metadata)
+	const { delta: _delta, predictors: _predictors, ...shape } = readArchitecture(metadata)
 	const key = renderArchitectureKey(shape.family, 'predictors')
 	const predictors = readMetadataInteger(metadata, key)
 	if (shape.family !== 'qwen35' || predictors !== 1) {
@@ -21793,21 +21946,78 @@ export function mapDrafterTensors(tensors: readonly GGUFTensor[]): readonly GGUF
 }
 
 /**
+ * Extracts the inline multi-token prediction block's tensors from a combined GGUF tensor list,
+ * renaming them under block 0 and mapping its shared head normalization to `output_norm.weight`.
+ *
+ * @remarks
+ * Searches for `blk.<layers>.nextn.eh_proj.weight` first, and falls back to `mtp.nextn.eh_proj.weight`
+ * when absent. Backbone tensors (`blk.0` through `blk.<layers - 1>`, `output_norm.weight`,
+ * `output.weight`, and `token_embd.weight`) are omitted so callers can slice-read only the
+ * prediction block's tensors at their original file offsets. Thrown with the `ARGUMENT` code when
+ * `layers` is not a positive integer, and with the `FORMAT` code when no inline prediction block is
+ * present or when any `blk.*` tensor sits past `layers`.
+ *
+ * @param tensors - The combined GGUF header's tensor records
+ * @param layers - The backbone decoder block count (`blocks - predictors`)
+ * @returns The extracted and renamed prediction tensors, in file order
+ *
+ * @example
+ * ```ts
+ * extractDrafterTensors(header.tensors, 32).length // 15
+ * ```
+ */
+export function extractDrafterTensors(
+	tensors: readonly GGUFTensor[],
+	layers: number,
+): readonly GGUFTensor[] {
+	checkCount(layers, 'Inline drafter extraction', 'layers')
+	const blockPrefix = `blk.${layers}.`
+	const mtpPrefix = 'mtp.'
+	const prefix = tensors.some((tensor) => tensor.name === `${blockPrefix}${DRAFTER_TENSORS.block}`)
+		? blockPrefix
+		: tensors.some((tensor) => tensor.name === `${mtpPrefix}${DRAFTER_TENSORS.block}`)
+			? mtpPrefix
+			: undefined
+	const stray = tensors.find((tensor) => {
+		if (!tensor.name.startsWith('blk.')) return false
+		const match = /^blk\.(\d+)\./u.exec(tensor.name)
+		if (match === null) return true
+		return Number(match[1]) > layers
+	})
+	if (prefix === undefined || stray !== undefined) {
+		throw new InferError(
+			`Inline drafter extraction requires ${quoteFaultText(`${blockPrefix}${DRAFTER_TENSORS.block}`)} or ${quoteFaultText(`${mtpPrefix}${DRAFTER_TENSORS.block}`)} with no block past ${layers}; ${prefix === undefined ? 'no prediction block names it' : `${quoteFaultText(stray?.name ?? '')} sits past block ${layers}`}.`,
+			{ code: 'FORMAT', context: { layers, prefix: prefix ?? '', name: stray?.name ?? '' } },
+		)
+	}
+	return tensors.flatMap((tensor): GGUFTensor[] => {
+		if (!tensor.name.startsWith(prefix)) return []
+		if (tensor.name === `${prefix}${DRAFTER_TENSORS.norm}`) {
+			return [{ ...tensor, name: 'output_norm.weight' }]
+		}
+		return [{ ...tensor, name: `blk.0.${tensor.name.slice(prefix.length)}` }]
+	})
+}
+
+/**
  * Computes where every weight of a draft file sits in a drafter's memory: a decoder of one attention
  * block's weights, then the joining stage's gains and matrix.
  *
  * @remarks
  * The decoder's weights take the places `computeWeightLayout` gives the tensors `mapDrafterTensors`
- * names, after the regions `computeMemoryLayout` places. The token embedding normalization's gain,
+ * (or `extractDrafterTensors` when `options.layers` is provided) names, after the regions
+ * `computeMemoryLayout` places. When `options.shared` is `true`, `token_embd.weight` is omitted so
+ * the drafter shares its backbone's resident embedding. The token embedding normalization's gain,
  * the target state normalization's gain, and the `[dimension, 2 * dimension]` joining matrix follow,
  * each on a 64-byte boundary, the matrix in its file's format, `F16` widened to `F32`.
  * Thrown with the `FORMAT` code as `computeWeightLayout` throws, when a joining tensor is missing or
- * holds other extents, and when the feed-forward width is below the dimension, since the joining
+ * holds other extents, and when the feed-forward width is below the dimension, because the joining
  * stage's input rows of `2 * dimension` values sit in the gate and up rows.
  *
  * @param architecture - The drafter's shape, as `readDrafterArchitecture` reads it
  * @param limit - The most cache rows the drafter's block holds
- * @param tensors - The draft file's tensor records
+ * @param tensors - The GGUF header's unmapped tensor records
+ * @param options - Optional inline `layers` count and `shared` embedding flag
  * @returns The layout; its `length` is the memory's bytes
  *
  * @example
@@ -21819,6 +22029,7 @@ export function computeDrafterLayout(
 	architecture: Architecture,
 	limit: number,
 	tensors: readonly GGUFTensor[],
+	options?: DrafterLayoutOptions,
 ): DrafterLayout {
 	const { dimension, width } = architecture
 	if (width < dimension) {
@@ -21827,8 +22038,20 @@ export function computeDrafterLayout(
 			{ code: 'FORMAT', context: { width, dimension } },
 		)
 	}
-	const mapped = mapDrafterTensors(tensors)
-	const layout = computeWeightLayout(architecture, limit, mapped)
+	const shared = options?.shared === true
+	const mapped =
+		options?.layers === undefined
+			? mapDrafterTensors(tensors)
+			: [
+					...extractDrafterTensors(tensors, options.layers),
+					...(shared ? [] : tensors.filter((tensor) => tensor.name === 'token_embd.weight')),
+				]
+	const layout = computeWeightLayout(
+		architecture,
+		limit,
+		mapped,
+		shared ? { shared: true } : undefined,
+	)
 	const named = new Map(mapped.map((tensor) => [tensor.name, tensor]))
 	const joined: ReadonlyArray<readonly [name: string, dimensions: readonly number[]]> = [
 		[DRAFTER_TENSORS.token, [dimension]],
@@ -21925,6 +22148,190 @@ export function writeDrafterWeights(
 		),
 		weights.state,
 	)
+}
+
+/**
+ * Reads only the selected draft tensors from a byte source at their file offsets, writes them into
+ * a drafter's memory according to `weights`, and returns a streaming SHA-256 digest of the slices.
+ *
+ * @remarks
+ * Takes pre-mapped tensor records directly (such as the 15 tensors from `extractDrafterTensors`, or
+ * 16 when `token_embd.weight` is included for an unshared layout) without calling
+ * `mapDrafterTensors` again or reading the full GGUF file. Validates quantized block scales through
+ * `readBlockScale` and widens `F16` and one-dimensional tensors through `widenTensor`, matching
+ * `writeWeights` and `writeDrafterWeights`. Rejects with the `FORMAT` code when a required tensor
+ * is absent or carries a non-finite scale, and with `ABORT` when `signal` aborts.
+ *
+ * @param memory - The drafter's memory, at least `weights.length` bytes long
+ * @param source - The GGUF byte source supporting positioned reads
+ * @param header - The file's GGUF header (supplying `offset` and family metadata)
+ * @param weights - Where the draft weights sit in `memory`
+ * @param tensors - The pre-mapped tensor records carrying their original file offsets
+ * @param signal - Cancels the positioned reads; rejects with the `ABORT` code
+ * @returns The 64-character lowercase hexadecimal SHA-256 digest over the extracted slices
+ *
+ * @example
+ * ```ts
+ * const digest = await writeDrafterSlices(memory, source, header, weights, extracted)
+ * digest.length // 64
+ * ```
+ */
+export async function writeDrafterSlices(
+	memory: WebAssembly.Memory,
+	source: ByteSourceInterface,
+	header: GGUFHeader,
+	weights: DrafterLayout,
+	tensors: readonly GGUFTensor[],
+	signal?: AbortSignal,
+): Promise<Digest> {
+	const target = new Uint8Array(memory.buffer)
+	const named = new Map(tensors.map((tensor) => [tensor.name, tensor]))
+	const tables = BLOCK_TENSORS[readFamily(header.metadata)]
+	const embeddingGroup: ReadonlyArray<
+		readonly [names: readonly string[], runs: readonly MatrixLayout[]]
+	> = weights.embedding.rows === 0 ? [] : [[['token_embd.weight'], [weights.embedding]]]
+	const groups: ReadonlyArray<readonly [names: readonly string[], runs: readonly MatrixLayout[]]> =
+		[
+			...embeddingGroup,
+			...weights.blocks.flatMap((block, layer) => {
+				const entries = Object.entries(tables[block.mixer])
+				return Array.from(
+					collectBlockRuns(block),
+					([member, runs]): readonly [readonly string[], readonly MatrixLayout[]] => [
+						entries
+							.filter(([, holder]) => holder === member)
+							.map(([suffix]) => `blk.${layer}.${suffix}`),
+						runs,
+					],
+				)
+			}),
+			[['output_norm.weight'], [{ offset: weights.norm, format: 'F32', rows: 1 }]],
+			[[DRAFTER_TENSORS.projection], [weights.projection]],
+			[[DRAFTER_TENSORS.token], [{ offset: weights.token, format: 'F32', rows: 1 }]],
+			[[DRAFTER_TENSORS.state], [{ offset: weights.state, format: 'F32', rows: 1 }]],
+		]
+	const items = groups.flatMap(([names, runs]) => {
+		const members = names.map((name) => {
+			const tensor = named.get(name)
+			if (tensor === undefined) {
+				throw new InferError(`The file lacks the tensor ${quoteFaultText(name)}.`, {
+					code: 'FORMAT',
+					context: { name },
+				})
+			}
+			return tensor
+		})
+		const columns = members[0]?.dimensions[0] ?? 1
+		return members.map((tensor, index) => {
+			const row = members
+				.slice(0, index)
+				.reduce((sum, member) => sum + (member.dimensions[1] ?? 1), 0)
+			const first = runs
+				.map((_, position) => runs.slice(0, position).reduce((sum, prior) => sum + prior.rows, 0))
+				.findLastIndex((start) => start <= row)
+			const run = runs[first] ?? weights.projection
+			const start = runs.slice(0, first).reduce((sum, prior) => sum + prior.rows, 0)
+			const { elements, bytes: size } = GGUF_BLOCKS[run.format]
+			const offset = run.offset + ((row - start) * columns * size) / elements
+			return { tensor, run, offset, size }
+		})
+	})
+	const hashState = await items.reduce<Promise<SHA256State>>(
+		async (pending, { tensor, run, offset, size }) => {
+			const previous = await pending
+			checkSignal(signal, 'The drafter load')
+			const slice = await source.read(
+				header.offset + tensor.offset,
+				computeTensorBytes(tensor),
+				signal,
+			)
+			checkSignal(signal, 'The drafter load')
+			const scales =
+				run.format !== tensor.format
+					? []
+					: tensor.format === 'Q4_K'
+						? [0, 2]
+						: tensor.format === 'Q6_K'
+							? [208]
+							: tensor.format === 'Q8_0' || tensor.format === 'Q5_0'
+								? [0]
+								: []
+			const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength)
+			for (let block = 0; scales.length > 0 && block < slice.length / size; block += 1) {
+				for (const at of scales) readBlockScale(view, block * size + at, tensor.format)
+			}
+			target.set(
+				run.format === tensor.format
+					? slice
+					: new Uint8Array(widenTensor(slice, tensor.format).buffer),
+				offset,
+			)
+			const label = UTF8_ENCODER.encode(
+				`${tensor.name}:${tensor.format}:${tensor.dimensions.join(',')}\0`,
+			)
+			return updateSHA256(updateSHA256(previous, label), slice)
+		},
+		Promise.resolve(SHA256_START),
+	)
+	return finishSHA256(hashState)
+}
+
+/**
+ * Reads the registered `SharedEmbedding` handle associated with a live backbone or forward
+ * instance, or `undefined` when none is bound.
+ *
+ * @remarks
+ * Stores the underlying `WeakMap` lazily under `Symbol.for('@orkestrel/infer:sharedEmbedding')` on
+ * this helper so bindings collect automatically with their owning object without exposing mutable
+ * module state.
+ *
+ * @param owner - The backbone or forward object to look up
+ * @returns The bound shared embedding handle, or undefined when absent
+ *
+ * @example
+ * ```ts
+ * readSharedEmbedding({}) // undefined
+ * ```
+ */
+export function readSharedEmbedding(owner: object): SharedEmbedding | undefined {
+	const slot = Symbol.for('@orkestrel/infer:sharedEmbedding')
+	const candidate: unknown = Reflect.get(readSharedEmbedding, slot)
+	if (!(candidate instanceof WeakMap)) return undefined
+	const entry: SharedEmbedding | undefined = candidate.get(owner)
+	return entry
+}
+
+/**
+ * Associates a `SharedEmbedding` handle with a live backbone or forward instance, refusing a
+ * duplicate registration on the same owner with the `ARGUMENT` code.
+ *
+ * @remarks
+ * Each owner accepts at most one registration for its lifetime, keeping the bound handle immutable
+ * across concurrent drafters.
+ *
+ * @param owner - The backbone or forward object that owns the resident embedding
+ * @param entry - The readonly shared embedding handle to bind
+ *
+ * @example
+ * ```ts
+ * const owner = {}
+ * writeSharedEmbedding(owner, entry)
+ * readSharedEmbedding(owner) === entry // true
+ * ```
+ */
+export function writeSharedEmbedding(owner: object, entry: SharedEmbedding): void {
+	const slot = Symbol.for('@orkestrel/infer:sharedEmbedding')
+	const existing: unknown = Reflect.get(readSharedEmbedding, slot)
+	const store = existing instanceof WeakMap ? existing : new WeakMap<object, SharedEmbedding>()
+	if (!(existing instanceof WeakMap)) {
+		Reflect.set(readSharedEmbedding, slot, store)
+	}
+	if (store.has(owner)) {
+		throw new InferError('A shared embedding handle is already bound to this owner.', {
+			code: 'ARGUMENT',
+		})
+	}
+	store.set(owner, entry)
 }
 
 /**
@@ -22915,16 +23322,330 @@ export function resolveProviderSampler(options: SamplerOptions = {}): SamplerOpt
 }
 
 /**
+ * Checks whether a half-open UTF-16 interval `[start, end)` overlaps any non-empty literal range.
+ *
+ * @param start - The inclusive UTF-16 start offset
+ * @param end - The exclusive UTF-16 end offset
+ * @param literal - The literal ranges to test against
+ * @returns True if `[start, end)` overlaps at least one non-empty range in `literal`; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesLiteralRange(17, 27, [{ start: 17, end: 27 }]) // true
+ * matchesLiteralRange(27, 37, [{ start: 17, end: 27 }]) // false
+ * ```
+ */
+export function matchesLiteralRange(
+	start: number,
+	end: number,
+	literal: readonly TextRange[],
+): boolean {
+	return literal.some((range) => range.start < range.end && start < range.end && end > range.start)
+}
+
+/**
+ * Projects a list of half-open UTF-16 `TextRange` intervals onto the slice `[start, end)`,
+ * clamping each range to the slice, shifting it by `-start`, and omitting empty intersections.
+ *
+ * @param ranges - The source ranges in the parent string
+ * @param start - The inclusive UTF-16 start offset of the slice
+ * @param end - The exclusive UTF-16 end offset of the slice
+ * @returns The shifted non-empty ranges inside `[0, end - start)`
+ *
+ * @example
+ * ```ts
+ * sliceTextRanges([{ start: 5, end: 12 }], 8, 15) // [{ start: 0, end: 4 }]
+ * ```
+ */
+export function sliceTextRanges(
+	ranges: readonly TextRange[],
+	start: number,
+	end: number,
+): readonly TextRange[] {
+	return ranges.flatMap((range) => {
+		const clippedStart = Math.max(range.start, start)
+		const clippedEnd = Math.min(range.end, end)
+		return clippedStart < clippedEnd
+			? [{ start: clippedStart - start, end: clippedEnd - start }]
+			: []
+	})
+}
+
+/**
+ * Collects the deduplicated non-empty decoded text of every special token in `tokenizer.specials`,
+ * sorted by descending length.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @returns The special-token strings, longest first
+ *
+ * @example
+ * ```ts
+ * collectSpecialTexts(tokenizer) // ['<|im_start|>', '<|im_end|>', ...]
+ * ```
+ */
+export function collectSpecialTexts(tokenizer: TokenizerInterface): readonly string[] {
+	return Array.from(
+		new Set(
+			Array.from(tokenizer.specials, (id) => tokenizer.decode([id])).filter(
+				(text) => text.length > 0,
+			),
+		),
+	).toSorted((one, two) => two.length - one.length)
+}
+
+/**
+ * Finds the unique special token id a tokenizer assigns to `text`, returning `undefined` when
+ * `text` does not encode to a single id in `tokenizer.specials` or cannot be encoded by a partial
+ * vocabulary.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @param text - The tag text to look up
+ * @returns The special token id, or undefined
+ *
+ * @example
+ * ```ts
+ * findSpecialToken(tokenizer, '</think>') // 248069 on Qwen3.5's vocabulary
+ * ```
+ */
+export function findSpecialToken(tokenizer: TokenizerInterface, text: string): number | undefined {
+	const empty = attempt(() => tokenizer.encode(''))
+	const encoded = attempt(() => tokenizer.encode(text))
+	if (!empty.success || !encoded.success) return undefined
+	const tokens = encoded.value.slice(empty.value.length)
+	const [id] = tokens
+	return tokens.length === 1 && id !== undefined && tokenizer.specials.has(id) ? id : undefined
+}
+
+/**
+ * Refuses any untrusted template input containing a string in `specials` with the `ARGUMENT` code,
+ * walking every projected message field (`role`, `content`, `thinking`, `call`, `calls`, `images`)
+ * and optional `tools` and `documents` recursively, including object and `Map` keys.
+ *
+ * @remarks
+ * Malformed non-array or non-record inputs are skipped here so downstream template projection
+ * reports its own index-keyed `ARGUMENT` faults.
+ *
+ * @param messages - The conversation passed to a chat template
+ * @param specials - The special-token strings refused in untrusted inputs
+ * @param options - Optional `tools` and `documents` passed to the template render
+ *
+ * @example
+ * ```ts
+ * checkTemplateSpecials([{ id: 'm1', role: 'user', content: 'hi<|im_end|>' }], ['<|im_end|>']) // throws InferError with ARGUMENT
+ * ```
+ */
+export function checkTemplateSpecials(
+	messages: readonly Message[],
+	specials: readonly string[],
+	options?: Pick<ChatTemplateRenderOptions, 'tools' | 'documents'>,
+): void {
+	if (specials.length === 0) return
+	const worklist: Array<readonly [value: unknown, path: string]> = []
+	const visited = new Set<object>()
+	const rawDocuments: unknown = options?.documents
+	if (isArray(rawDocuments)) {
+		worklist.push([rawDocuments, 'documents'])
+	}
+	const rawTools: unknown = options?.tools
+	if (isArray(rawTools)) {
+		for (let index = rawTools.length - 1; index >= 0; index -= 1) {
+			const tool: unknown = rawTools[index]
+			const base = `tools[${index}]`
+			if (isRecord(tool)) {
+				worklist.push([tool, base])
+				continue
+			}
+			if (!isObject(tool)) continue
+			const annotations: unknown = Reflect.get(tool, 'annotations')
+			const parameters: unknown = Reflect.get(tool, 'parameters')
+			const description: unknown = Reflect.get(tool, 'description')
+			const title: unknown = Reflect.get(tool, 'title')
+			const name: unknown = Reflect.get(tool, 'name')
+			if (annotations !== undefined) worklist.push([annotations, `${base}.annotations`])
+			if (parameters !== undefined) worklist.push([parameters, `${base}.parameters`])
+			if (description !== undefined) worklist.push([description, `${base}.description`])
+			if (title !== undefined) worklist.push([title, `${base}.title`])
+			if (name !== undefined) worklist.push([name, `${base}.name`])
+		}
+	}
+	const rawMessages: unknown = messages
+	if (isArray(rawMessages)) {
+		for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
+			const message: unknown = rawMessages[index]
+			if (!isRecord(message)) continue
+			const base = `messages[${index}]`
+			if ('images' in message) worklist.push([message.images, `${base}.images`])
+			if ('calls' in message) worklist.push([message.calls, `${base}.calls`])
+			if ('call' in message) worklist.push([message.call, `${base}.call`])
+			if ('thinking' in message) worklist.push([message.thinking, `${base}.thinking`])
+			if ('content' in message) worklist.push([message.content, `${base}.content`])
+			if ('role' in message) worklist.push([message.role, `${base}.role`])
+		}
+	}
+	for (;;) {
+		const entry = worklist.pop()
+		if (entry === undefined) break
+		const [value, path] = entry
+		if (isString(value)) {
+			const token = specials.find((candidate) => candidate.length > 0 && value.includes(candidate))
+			if (token !== undefined) {
+				throw new InferError(
+					`Untrusted template input at ${path} holds special token ${quoteFaultText(token)}; pass trust: true to admit special tokens in template inputs.`,
+					{ code: 'ARGUMENT', context: { token, path } },
+				)
+			}
+			continue
+		}
+		if (isArray(value)) {
+			if (visited.has(value)) continue
+			visited.add(value)
+			for (let index = value.length - 1; index >= 0; index -= 1) {
+				worklist.push([value[index], `${path}[${index}]`])
+			}
+			continue
+		}
+		if (isMap(value)) {
+			if (visited.has(value)) continue
+			visited.add(value)
+			for (const [key, member] of Array.from(value.entries()).toReversed()) {
+				worklist.push([member, `${path}.${String(key)}`])
+				if (isString(key)) worklist.push([key, `${path}[key:${key}]`])
+			}
+			continue
+		}
+		if (isRecord(value)) {
+			if (visited.has(value)) continue
+			visited.add(value)
+			for (const [key, member] of Object.entries(value).toReversed()) {
+				worklist.push([member, `${path}.${key}`])
+				worklist.push([key, `${path}[key:${key}]`])
+			}
+		}
+	}
+}
+
+/**
+ * Splits a queue of decoded `TokenPiece` entries at UTF-16 offset `count` into settled and
+ * remaining slices while preserving each piece's `special` flag.
+ *
+ * @remarks
+ * If `atomic` is `true` and `count` falls strictly inside a `special: true` piece, that entire
+ * piece stays in the remaining slice so stop-string holdback never splits a special tag across
+ * parser reads. If `atomic` is `false` and `count` cuts inside a `special: true` piece (at an
+ * actual stop match), both split fragments carry `special: false`.
+ *
+ * @param pieces - The queued decoded token pieces
+ * @param count - The UTF-16 code-unit cut offset
+ * @param atomic - If `true`, keep partially cut `special: true` pieces whole in `rest`; if `false`, split them as non-special fragments. Default: `false`
+ * @returns The settled pieces and remaining tail pieces
+ *
+ * @example
+ * ```ts
+ * sliceTokenPieces([{ text: 'hi', special: false }, { text: '</think>', special: true }], 5, true)
+ * // [[{ text: 'hi', special: false }], [{ text: '</think>', special: true }]]
+ * ```
+ */
+export function sliceTokenPieces(
+	pieces: readonly TokenPiece[],
+	count: number,
+	atomic = false,
+): readonly [settled: readonly TokenPiece[], rest: readonly TokenPiece[]] {
+	const settled: TokenPiece[] = []
+	const rest: TokenPiece[] = []
+	let offset = 0
+	for (let index = 0; index < pieces.length; index += 1) {
+		const piece = pieces[index]
+		if (piece === undefined || piece.text.length === 0) continue
+		const end = offset + piece.text.length
+		if (end <= count) {
+			settled.push(piece)
+		} else if (offset >= count) {
+			rest.push(piece)
+		} else if (atomic && piece.special) {
+			rest.push(piece)
+		} else {
+			const take = count - offset
+			const head = piece.text.slice(0, take)
+			const tail = piece.text.slice(take)
+			if (head.length > 0) settled.push({ text: head, special: false })
+			if (tail.length > 0) rest.push({ text: tail, special: false })
+		}
+		offset = end
+	}
+	return [settled, rest]
+}
+
+/**
+ * Finds the first UTF-16 offset of `tag` in `text` that does not overlap any range in `literal`,
+ * returning `undefined` when no such occurrence exists.
+ *
+ * @param text - The rendered prompt text
+ * @param tag - The non-empty image tag to locate
+ * @param literal - Optional literal ranges inside which matches are skipped
+ * @returns The UTF-16 start offset of the first non-literal match, or undefined
+ *
+ * @example
+ * ```ts
+ * findImageTag('[img-0] hi [img-0]', '[img-0]', [{ start: 0, end: 7 }]) // 11
+ * ```
+ */
+export function findImageTag(
+	text: string,
+	tag: string,
+	literal?: readonly TextRange[],
+): number | undefined {
+	if (tag.length === 0) return undefined
+	if (literal === undefined || literal.length === 0) {
+		const found = text.indexOf(tag)
+		return found < 0 ? undefined : found
+	}
+	for (let index = text.indexOf(tag); index !== -1; index = text.indexOf(tag, index + 1)) {
+		if (!matchesLiteralRange(index, index + tag.length, literal)) return index
+	}
+	return undefined
+}
+
+/**
+ * Builds a `ChatFormatResult` from ordered structural and literal `PromptPart` entries, joining
+ * the parts into `text` and recording each non-empty literal part's half-open UTF-16 `TextRange`.
+ *
+ * @param parts - The ordered prompt parts
+ * @returns The joined prompt text and its literal ranges
+ *
+ * @example
+ * ```ts
+ * buildPromptResult([{ text: '<|im_start|>user\n', literal: false }, { text: 'Hi', literal: true }])
+ * // { text: '<|im_start|>user\nHi', literal: [{ start: 17, end: 19 }] }
+ * ```
+ */
+export function buildPromptResult(parts: readonly PromptPart[]): ChatFormatResult {
+	const text = parts.map((part) => part.text).join('')
+	const literal: TextRange[] = []
+	let offset = 0
+	for (let index = 0; index < parts.length; index += 1) {
+		const part = parts[index]
+		if (part === undefined) continue
+		const end = offset + part.text.length
+		if (part.literal && part.text.length > 0) {
+			literal.push({ start: offset, end })
+		}
+		offset = end
+	}
+	return { text, literal }
+}
+
+/**
  * Refuses an infer provider's options with the `ARGUMENT` code, naming every fault in one refusal.
  *
  * @remarks
  * `limit` is absent or a positive integer. Each stop string holds at least one character and is
  * well-formed UTF-16, as `buildCompletion` admits it. `template` and `format` are not both set,
- * because each one renders every conversation. `model` is absent or a non-empty string, `think`
- * and `truncate` are absent or booleans, `replay` is absent or `'none' | 'turn' | 'all'`, `shift`
- * is absent or a valid `ShiftOptions`, `drafter` is absent or a `DrafterInterface` (and cannot
- * combine with `shift`), and `timeout` is absent or a positive finite number up to
- * `MAX_TIMEOUT_MS`. The provider's sampler options are `checkSamplerOptions`'s to refuse.
+ * because each one renders every conversation. `model` is absent or a non-empty string, `think` is
+ * absent, a boolean, or a `ThinkOptions` record, `truncate` and `trust` are absent or booleans,
+ * `replay` is absent or `'none' | 'turn' | 'all'`, `shift` is absent or a valid `ShiftOptions`,
+ * `drafter` is absent or a `DrafterInterface` (and cannot combine with `shift`), and `timeout` is
+ * absent or a positive finite number up to `MAX_TIMEOUT_MS`. The provider's sampler options are
+ * `checkSamplerOptions`'s to refuse.
  *
  * @param options - The provider's validated options
  *
@@ -22947,6 +23668,7 @@ export function checkProviderOptions(
 		| 'drafter'
 		| 'truncate'
 		| 'timeout'
+		| 'trust'
 	>,
 ): void {
 	const stops = options.stop ?? []
@@ -23004,6 +23726,11 @@ export function checkProviderOptions(
 				options.timeout === undefined ||
 					(isPositiveNumber(options.timeout) && options.timeout <= MAX_TIMEOUT_MS),
 				`its timeout is ${renderNumber(options.timeout)}, not a positive finite number up to ${MAX_TIMEOUT_MS}`,
+			],
+			[
+				{ trust: options.trust },
+				options.trust === undefined || isBoolean(options.trust),
+				`its trust is ${String(options.trust)}, not a boolean`,
 			],
 		],
 		(named) => `An infer provider refuses its options: ${named}.`,
@@ -23066,8 +23793,12 @@ export function truncateSequence(
 export function encodeProviderPrompt(
 	tokenizer: TokenizerInterface,
 	text: string,
+	literal?: readonly TextRange[],
 ): readonly number[] {
-	const tokens = tokenizer.encode(text)
+	const tokens =
+		literal === undefined || literal.length === 0
+			? tokenizer.encode(text)
+			: tokenizer.encode(text, { literal })
 	const prefix = tokenizer.encode('')
 	return prefix.length === 1 && tokens[0] === prefix[0] && tokens[1] === prefix[0]
 		? tokens.slice(1)
@@ -23277,18 +24008,22 @@ export function checkImageChatOptions(
  * Ollama numbers them.
  *
  * @remarks
- * Each image is read as canonical padded Base64 by `decodeBase64`, decoded through
- * `@orkestrel/image`'s `createRasterDecoder` with `stb_image`-compatible PNG options, prepared for
- * the encoder's projector by `prepareImage`, and checked by `checkEncoderImage` before the first
- * encode, so a refused image costs no encode. Then each encodes in turn. A text that is not Base64
- * refuses with the `ARGUMENT` code, naming each one by its message's id and its index, in `images`;
- * an unrecognized or malformed image file refuses with the `FORMAT` code; the other refusals are
- * those helpers' and the encoder's. A conversation without images returns an empty list and never
- * calls the encoder.
+ * Each image is read as canonical padded Base64 by `decodeBase64`, decoded into a raster,
+ * prepared for the encoder's projector by `prepareImage`, and checked by `checkEncoderImage`
+ * before the first encode, so a refused image costs no encode. Then each encodes in turn. Without
+ * `decoder`, each file decodes synchronously through `@orkestrel/image`'s `createRasterDecoder`
+ * with `stb_image`-compatible PNG options. With `decoder`, each file decodes through it in turn,
+ * with `signal` checked before and after each call. A text that is not Base64 refuses with the
+ * `ARGUMENT` code, naming each one by its message's id and its index, in `images`; an unrecognized
+ * or malformed image file refuses with the `FORMAT` code, and a thrown `ImageError` keeps its
+ * `ABORT` or `ARGUMENT` code and maps to `FORMAT` otherwise; the other refusals are those helpers',
+ * the decoder's, and the encoder's. A conversation without images returns an empty list and never
+ * calls the decoder or the encoder.
  *
  * @param messages - The conversation, in order
  * @param encoder - The vision encoder
- * @param signal - Cancels the encodes; they then reject with the `ABORT` code
+ * @param signal - Cancels the decodes and the encodes; they then reject with the `ABORT` code
+ * @param decoder - Decodes each image file into a raster in place of `createRasterDecoder`
  * @returns One embedding per image, in conversation order
  *
  * @example
@@ -23301,6 +24036,7 @@ export async function encodeImages(
 	messages: readonly Message[],
 	encoder: EncoderInterface,
 	signal?: AbortSignal,
+	decoder?: ImageDecodeHandler,
 ): Promise<readonly ImageEmbedding[]> {
 	const texts = messages.flatMap((message) =>
 		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
@@ -23319,26 +24055,35 @@ export async function encodeImages(
 		],
 		(named) => `An infer provider refuses its request: ${named}.`,
 	)
-	const tensors = decoded.flatMap((bytes) => {
-		if (bytes === undefined) return []
+	const tensors: ImageTensor[] = []
+	for (const bytes of decoded) {
+		if (bytes === undefined) continue
 		try {
-			return [
-				prepareImage(
-					createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode(),
-					encoder.projector,
-				),
-			]
+			if (decoder === undefined) {
+				tensors.push(
+					prepareImage(
+						createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode(),
+						encoder.projector,
+					),
+				)
+				continue
+			}
+			checkSignal(signal, 'The image encode')
+			const raster = await decoder(bytes, signal)
+			checkSignal(signal, 'The image encode')
+			tensors.push(prepareImage(raster, encoder.projector))
 		} catch (error) {
 			if (isImageError(error)) {
 				throw new InferError(error.message, {
-					code: error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
+					code:
+						error.code === 'ABORT' ? 'ABORT' : error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
 					...(error.context === undefined ? {} : { context: error.context }),
 					cause: error,
 				})
 			}
 			throw error
 		}
-	})
+	}
 	for (const tensor of tensors) checkEncoderImage(tensor, encoder.projector, encoder.limit)
 	const embeddings: ImageEmbedding[] = []
 	for (const tensor of tensors) embeddings.push(await encoder.encode(tensor, signal))
@@ -23567,6 +24312,7 @@ export async function encodePDFPages(
  * @param tokenizer - The base file's tokenizer
  * @param text - The rendered prompt, with its image tags
  * @param embeddings - The images' rows, in conversation order
+ * @param literal - Optional literal UTF-16 ranges inside which image tags and special tokens stay ordinary text
  * @returns The sequence
  *
  * @example
@@ -23579,8 +24325,9 @@ export function buildImageSequence(
 	tokenizer: TokenizerInterface,
 	text: string,
 	embeddings: readonly ImageEmbedding[],
+	literal?: readonly TextRange[],
 ): readonly SequenceEntry[] {
-	if (embeddings.length === 0) return encodeProviderPrompt(tokenizer, text)
+	if (embeddings.length === 0) return encodeProviderPrompt(tokenizer, text, literal)
 	const tokens = findImageChatTokens(tokenizer)
 	if (tokens === undefined) {
 		throw new InferError(
@@ -23589,8 +24336,8 @@ export function buildImageSequence(
 		)
 	}
 	const tags = embeddings.map((_, index) => `[img-${index}]`)
-	const starts = tags.map((tag) => text.indexOf(tag))
-	const missing = starts.flatMap((start, index) => (start < 0 ? [index] : []))
+	const starts = tags.map((tag) => findImageTag(text, tag, literal))
+	const missing = starts.flatMap((start, index) => (start === undefined ? [index] : []))
 	if (missing.length > 0) {
 		throw new InferError(
 			`The prompt holds no tag for the images ${missing.join(', ')}; each image's rows replace the first copy of its [img-K] tag.`,
@@ -23598,17 +24345,29 @@ export function buildImageSequence(
 		)
 	}
 	const cuts = starts
-		.map((start, index) => [start, start + (tags[index] ?? '').length] as const)
+		.flatMap((start, index) =>
+			start === undefined ? [] : [[start, start + (tags[index] ?? '').length] as const],
+		)
 		.toSorted(([one], [two]) => one - two)
-	const pieces = [
-		...cuts.map(([start], index) => text.slice(cuts[index - 1]?.[1] ?? 0, start)),
-		text.slice(cuts.at(-1)?.[1] ?? 0),
+	const bounds: ReadonlyArray<readonly [start: number, end: number]> = [
+		...cuts.map(([start], index) => [cuts[index - 1]?.[1] ?? 0, start] as const),
+		[cuts.at(-1)?.[1] ?? 0, text.length] as const,
 	]
 	const [open, close] = tokens
 	const prefix = tokenizer.encode('').length
-	return pieces.flatMap<SequenceEntry>((piece, index) => {
+	return bounds.flatMap<SequenceEntry>(([pieceStart, pieceEnd], index) => {
+		const piece = text.slice(pieceStart, pieceEnd)
+		const pieceLiteral =
+			literal === undefined || literal.length === 0
+				? undefined
+				: sliceTextRanges(literal, pieceStart, pieceEnd)
 		const ids =
-			index === 0 ? encodeProviderPrompt(tokenizer, piece) : tokenizer.encode(piece).slice(prefix)
+			index === 0
+				? encodeProviderPrompt(tokenizer, piece, pieceLiteral)
+				: (pieceLiteral === undefined || pieceLiteral.length === 0
+						? tokenizer.encode(piece)
+						: tokenizer.encode(piece, { literal: pieceLiteral })
+					).slice(prefix)
 		const embedding = embeddings[index]
 		return embedding === undefined ? ids : [...ids, open, embedding, close]
 	})
@@ -24781,11 +25540,67 @@ export function splitQwen35Reasoning(
 }
 
 /**
+ * Builds the ordered structural and literal parts of one Qwen3.5 tool call, validating the
+ * function name and every parameter key against `QWEN35_IDENTIFIER_PATTERN` and every argument
+ * value with `isJSONValue`.
+ *
+ * @remarks
+ * A function name or parameter key outside `QWEN35_IDENTIFIER_PATTERN`, or an argument value that
+ * is not a JSON value, refuses with the `ARGUMENT` code. Parameter values are kept unescaped for
+ * Ollama parity and marked `literal: true` so special tokens inside them stay ordinary text.
+ *
+ * @param call - The tool call
+ * @returns The structural and literal parts, from `<tool_call>` through `</tool_call>`
+ *
+ * @example
+ * ```ts
+ * buildToolCallParts({ id: 'c1', name: 'refund', arguments: { order: 7 } })
+ * ```
+ */
+export function buildToolCallParts(
+	call: NonNullable<Message['calls']>[number],
+): readonly PromptPart[] {
+	if (!QWEN35_IDENTIFIER_PATTERN.test(call.name)) {
+		throw new InferError(
+			`A Qwen3.5 tool call requires an identifier function name; the call ${quoteFaultText(call.id)} carries ${quoteFaultText(call.name)}.`,
+			{ code: 'ARGUMENT', context: { call: call.id, name: call.name } },
+		)
+	}
+	const parameters: readonly PromptPart[] = Object.entries(call.arguments).flatMap(
+		([key, value]) => {
+			if (!QWEN35_IDENTIFIER_PATTERN.test(key)) {
+				throw new InferError(
+					`A Qwen3.5 tool call requires identifier parameter keys; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not an identifier.`,
+					{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
+				)
+			}
+			if (!isJSONValue(value)) {
+				throw new InferError(
+					`A Qwen3.5 format writes JSON tool arguments; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not a JSON value.`,
+					{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
+				)
+			}
+			return [
+				{ text: `<parameter=${key}>\n`, literal: false },
+				{ text: renderGoValue(buildGoValue(value)), literal: true },
+				{ text: '\n</parameter>\n', literal: false },
+			]
+		},
+	)
+	return [
+		{ text: `${QWEN35_TOOL_OPEN}\n<function=${call.name}>\n`, literal: false },
+		...parameters,
+		{ text: `</function>\n${QWEN35_TOOL_CLOSE}`, literal: false },
+	]
+}
+
+/**
  * Renders one tool call of an assistant turn as Ollama's `qwen3.5` renderer writes it: the
  * function's name, then each argument in order with its value as `renderGoValue` writes it.
  *
  * @remarks
- * An argument that is not a JSON value refuses with the `ARGUMENT` code.
+ * A function name or parameter key outside `QWEN35_IDENTIFIER_PATTERN`, or an argument that is not
+ * a JSON value, refuses with the `ARGUMENT` code.
  *
  * @param call - The tool call
  * @returns The call's text, from `<tool_call>` through `</tool_call>`
@@ -24796,16 +25611,9 @@ export function splitQwen35Reasoning(
  * ```
  */
 export function renderToolCall(call: NonNullable<Message['calls']>[number]): string {
-	const parameters = Object.entries(call.arguments).map(([key, value]) => {
-		if (!isJSONValue(value)) {
-			throw new InferError(
-				`A Qwen3.5 format writes JSON tool arguments; the argument ${quoteFaultText(key)} of the call ${quoteFaultText(call.id)} is not a JSON value.`,
-				{ code: 'ARGUMENT', context: { call: call.id, argument: key } },
-			)
-		}
-		return `<parameter=${key}>\n${renderGoValue(buildGoValue(value))}\n</parameter>\n`
-	})
-	return `${QWEN35_TOOL_OPEN}\n<function=${call.name}>\n${parameters.join('')}</function>\n${QWEN35_TOOL_CLOSE}`
+	return buildToolCallParts(call)
+		.map((part) => part.text)
+		.join('')
 }
 
 /**
@@ -24832,6 +25640,171 @@ export function renderGoValue(value: GoValue): string {
 	if (isBoolean(value)) return String(value)
 	if (isNumber(value)) return renderGoFloat(value)
 	return renderGoJSON(value)
+}
+
+/**
+ * Builds a Qwen3.5 prompt and its untrusted literal UTF-16 ranges in one pass, matching Ollama
+ * 0.40.19's `qwen3.5` renderer byte for byte on benign conversations.
+ *
+ * @remarks
+ * If `trust` is `false`, each message's own `[img-K]` tags sit at the head of that message outside
+ * `literal`, while system, user, assistant, tool content, tool definitions, and tool-call argument
+ * values stay inside `literal` ranges so special tokens and caller-typed `[img-K]` tags encode as
+ * ordinary text. If `trust` is `true`, legacy `renderImageTags` runs and `literal` is empty.
+ * Default: `false`.
+ *
+ * @param messages - The conversation, in order
+ * @param tools - The tools the system turn advertises, as `buildGoTool` builds them
+ * @param think - If `true`, thinking is on; if `false`, it is off
+ * @param trust - If `true`, trust message content and typed image tags; if `false`, bracket untrusted content in `literal` ranges. Default: `false`
+ * @returns The prompt text and its literal UTF-16 ranges
+ *
+ * @example
+ * ```ts
+ * buildQwen35Prompt([{ id: 'm1', role: 'user', content: 'Hi' }], [], false)
+ * // { text: '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n', literal: [{ start: 17, end: 19 }] }
+ * ```
+ */
+export function buildQwen35Prompt(
+	messages: readonly Message[],
+	tools: readonly GoObject[],
+	think: boolean,
+	trust = false,
+): ChatFormatResult {
+	const isLiteral = !trust
+	const entries = messages.map((message, index) => {
+		const count = message.images?.length ?? 0
+		const offset = messages
+			.slice(0, index)
+			.reduce((sum, earlier) => sum + (earlier.images?.length ?? 0), 0)
+		if (trust) {
+			const text = trimGoSpace(renderImageTags(message.content, count, offset))
+			return { prefix: '', body: text, full: text }
+		}
+		if (count === 0) {
+			const text = trimGoSpace(message.content)
+			return { prefix: '', body: text, full: text }
+		}
+		const trimmedRight = trimGoSpaceEnd(message.content)
+		const tags = Array.from({ length: count }, (_, pos) => `[img-${offset + pos}]`).join('')
+		const first = trimmedRight.codePointAt(0) ?? 0
+		const lone = first >= 0xd800 && first <= 0xdfff
+		const spaced = trimmedRight !== '' && !lone && first !== 0xfffd && !matchesGoSpace(first)
+		const prefix = `${tags}${spaced ? ' ' : ''}`
+		return { prefix, body: trimmedRight, full: `${prefix}${trimmedRight}` }
+	})
+	const system = messages[0]?.role === 'system' ? entries[0] : undefined
+	const head: readonly PromptPart[] =
+		tools.length > 0
+			? [
+					{ text: `${QWEN35_TURN_OPEN}system\n${QWEN35_TOOL_PREAMBLE}`, literal: false },
+					...tools.flatMap<PromptPart>((tool) => [
+						{ text: '\n', literal: false },
+						{ text: spaceGoJSON(renderGoJSON(tool)), literal: isLiteral },
+					]),
+					{ text: QWEN35_TOOL_POSTAMBLE, literal: false },
+					...(system === undefined || system.full === ''
+						? []
+						: [
+								{ text: '\n\n', literal: false },
+								...(system.prefix === '' ? [] : [{ text: system.prefix, literal: false }]),
+								...(system.body === '' ? [] : [{ text: system.body, literal: isLiteral }]),
+							]),
+					{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false },
+				]
+			: system === undefined
+				? []
+				: [
+						{ text: `${QWEN35_TURN_OPEN}system\n`, literal: false },
+						...(system.prefix === '' ? [] : [{ text: system.prefix, literal: false }]),
+						...(system.body === '' ? [] : [{ text: system.body, literal: isLiteral }]),
+						{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false },
+					]
+	const found = messages.findLastIndex(
+		(message, index) =>
+			message.role === 'user' &&
+			!(
+				(entries[index]?.full ?? '').startsWith(QWEN35_RESPONSE_OPEN) &&
+				(entries[index]?.full ?? '').endsWith(QWEN35_RESPONSE_CLOSE)
+			),
+	)
+	const query = found === -1 ? messages.length - 1 : found
+	const turns: readonly PromptPart[] = messages.flatMap<PromptPart>((message, index) => {
+		const entry = entries[index] ?? { prefix: '', body: '', full: '' }
+		const last = index === messages.length - 1
+		const prefill = last && message.role === 'assistant'
+		const opening: readonly PromptPart[] =
+			last && !prefill
+				? [
+						{
+							text: `${QWEN35_TURN_OPEN}assistant\n${think ? '<think>\n' : '<think>\n\n</think>\n\n'}`,
+							literal: false,
+						},
+					]
+				: []
+		if (message.role === 'user' || (message.role === 'system' && index !== 0)) {
+			return [
+				{ text: `${QWEN35_TURN_OPEN}${message.role}\n`, literal: false },
+				...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+				...(entry.body === '' ? [] : [{ text: entry.body, literal: isLiteral }]),
+				{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false },
+				...opening,
+			]
+		}
+		if (message.role === 'assistant') {
+			const block = think && index > query
+			const [reasoning, rest] = splitQwen35Reasoning(entry.body, message.thinking ?? '', block)
+			const body: readonly PromptPart[] = block
+				? [
+						{ text: '<think>\n', literal: false },
+						...(reasoning === '' ? [] : [{ text: reasoning, literal: isLiteral }]),
+						{ text: '\n</think>\n\n', literal: false },
+						...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+						...(rest === '' ? [] : [{ text: rest, literal: isLiteral }]),
+					]
+				: [
+						...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+						...(rest === '' ? [] : [{ text: rest, literal: isLiteral }]),
+					]
+			const fullRest = `${entry.prefix}${rest}`
+			const calls: readonly PromptPart[] = (message.calls ?? []).flatMap<PromptPart>(
+				(call, position) => [
+					{
+						text: position === 0 ? (trimGoSpace(fullRest) === '' ? '' : '\n\n') : '\n',
+						literal: false,
+					},
+					...buildToolCallParts(call),
+				],
+			)
+			return [
+				{ text: `${QWEN35_TURN_OPEN}assistant\n`, literal: false },
+				...body,
+				...calls,
+				...(prefill ? [] : [{ text: `${QWEN35_TURN_CLOSE}\n`, literal: false }]),
+				...opening,
+			]
+		}
+		if (message.role === 'tool') {
+			const first = index === 0 || messages[index - 1]?.role !== 'tool'
+			const final = last || messages[index + 1]?.role !== 'tool'
+			return [
+				{
+					text: `${first ? `${QWEN35_TURN_OPEN}user` : ''}\n${QWEN35_RESPONSE_OPEN}\n`,
+					literal: false,
+				},
+				...(entry.prefix === '' ? [] : [{ text: entry.prefix, literal: false }]),
+				...(entry.body === '' ? [] : [{ text: entry.body, literal: isLiteral }]),
+				{
+					text: `\n${QWEN35_RESPONSE_CLOSE}${final ? `${QWEN35_TURN_CLOSE}\n` : ''}`,
+					literal: false,
+				},
+				...opening,
+			]
+		}
+		return opening
+	})
+	const result = buildPromptResult([...head, ...turns])
+	return trust ? { text: result.text, literal: [] } : result
 }
 
 /**
@@ -24867,60 +25840,7 @@ export function renderQwen35Prompt(
 	tools: readonly GoObject[],
 	think: boolean,
 ): string {
-	const contents = messages.map((message, index) =>
-		trimGoSpace(
-			renderImageTags(
-				message.content,
-				message.images?.length ?? 0,
-				messages.slice(0, index).reduce((sum, earlier) => sum + (earlier.images?.length ?? 0), 0),
-			),
-		),
-	)
-	const system = messages[0]?.role === 'system' ? (contents[0] ?? '') : undefined
-	const head =
-		tools.length > 0
-			? `${QWEN35_TURN_OPEN}system\n${QWEN35_TOOL_PREAMBLE}${tools.map((tool) => `\n${spaceGoJSON(renderGoJSON(tool))}`).join('')}${QWEN35_TOOL_POSTAMBLE}${system === undefined || system === '' ? '' : `\n\n${system}`}${QWEN35_TURN_CLOSE}\n`
-			: system === undefined
-				? ''
-				: `${QWEN35_TURN_OPEN}system\n${system}${QWEN35_TURN_CLOSE}\n`
-	const found = messages.findLastIndex(
-		(message, index) =>
-			message.role === 'user' &&
-			!(
-				(contents[index] ?? '').startsWith(QWEN35_RESPONSE_OPEN) &&
-				(contents[index] ?? '').endsWith(QWEN35_RESPONSE_CLOSE)
-			),
-	)
-	const query = found === -1 ? messages.length - 1 : found
-	const turns = messages.map((message, index) => {
-		const content = contents[index] ?? ''
-		const last = index === messages.length - 1
-		const prefill = last && message.role === 'assistant'
-		const opening =
-			last && !prefill
-				? `${QWEN35_TURN_OPEN}assistant\n${think ? '<think>\n' : '<think>\n\n</think>\n\n'}`
-				: ''
-		if (message.role === 'user' || (message.role === 'system' && index !== 0)) {
-			return `${QWEN35_TURN_OPEN}${message.role}\n${content}${QWEN35_TURN_CLOSE}\n${opening}`
-		}
-		if (message.role === 'assistant') {
-			const block = think && index > query
-			const [reasoning, rest] = splitQwen35Reasoning(content, message.thinking ?? '', block)
-			const body = block ? `<think>\n${reasoning}\n</think>\n\n${rest}` : rest
-			const calls = (message.calls ?? []).map(
-				(call, position) =>
-					`${position === 0 ? (trimGoSpace(rest) === '' ? '' : '\n\n') : '\n'}${renderToolCall(call)}`,
-			)
-			return `${QWEN35_TURN_OPEN}assistant\n${body}${calls.join('')}${prefill ? '' : `${QWEN35_TURN_CLOSE}\n`}${opening}`
-		}
-		if (message.role === 'tool') {
-			const first = index === 0 || messages[index - 1]?.role !== 'tool'
-			const final = last || messages[index + 1]?.role !== 'tool'
-			return `${first ? `${QWEN35_TURN_OPEN}user` : ''}\n${QWEN35_RESPONSE_OPEN}\n${content}\n${QWEN35_RESPONSE_CLOSE}${final ? `${QWEN35_TURN_CLOSE}\n` : ''}${opening}`
-		}
-		return opening
-	})
-	return `${head}${turns.join('')}`
+	return buildQwen35Prompt(messages, tools, think, true).text
 }
 
 /**
@@ -25008,17 +25928,9 @@ export function penalizeLogits(
 		}
 	}
 	if (counts.size === 0) return logits
-	const presence32 = Math.fround(presence)
-	const frequency32 = Math.fround(frequency)
-	const repeat32 = Math.fround(repeat)
 	const output = new Float32Array(logits)
 	for (const [id, count] of counts) {
-		const raw = output[id] ?? 0
-		const repeated =
-			repeat === 1 ? raw : raw <= 0 ? Math.fround(raw * repeat32) : Math.fround(raw / repeat32)
-		const frequent =
-			frequency === 0 ? repeated : Math.fround(repeated - Math.fround(count * frequency32))
-		output[id] = presence === 0 ? frequent : Math.fround(frequent - presence32)
+		output[id] = computeAdjustedLogit(output[id] ?? 0, count, undefined, options)
 	}
 	return output
 }
@@ -25046,13 +25958,280 @@ export function biasLogits(
 	for (const [key, delta] of entries) {
 		const id = Number(key)
 		if (Number.isInteger(id) && id >= 0 && id < output.length) {
-			output[id] =
-				delta === Number.NEGATIVE_INFINITY
-					? Number.NEGATIVE_INFINITY
-					: Math.fround((output[id] ?? 0) + Math.fround(delta))
+			output[id] = computeAdjustedLogit(output[id] ?? 0, 0, delta, {})
 		}
 	}
 	return output
+}
+
+/**
+ * Computes one token's logit after llama.cpp's recent-token penalties and an additive bias, in the
+ * order `Sampler` applies them.
+ *
+ * @remarks
+ * When `count` is above 0, `repeat` multiplies a logit of at most 0 by `repeat` and divides a
+ * positive logit by it, `frequency` subtracts `count * frequency`, and `presence` subtracts
+ * `presence`, each step rounded to single precision and skipped at its neutral value. Then a
+ * `-Infinity` bias sets `-Infinity`, and a finite bias adds itself, rounded to single precision.
+ * `penalizeLogits` and `biasLogits` adjust each token through it.
+ *
+ * @param raw - The token's logit
+ * @param count - The number of times the token appears in the penalty window
+ * @param bias - The token's additive bias, or undefined for none
+ * @param penalty - The `presence`, `frequency`, and `repeat` penalties
+ * @returns The adjusted logit
+ *
+ * @example
+ * ```ts
+ * computeAdjustedLogit(2, 1, -0.5, { presence: 1.5 }) // 0
+ * ```
+ */
+export function computeAdjustedLogit(
+	raw: number,
+	count: number,
+	bias: number | undefined,
+	penalty: SelectPenalty,
+): number {
+	const presence = count === 0 ? 0 : (penalty.presence ?? 0)
+	const frequency = count === 0 ? 0 : (penalty.frequency ?? 0)
+	const repeat = count === 0 ? 1 : (penalty.repeat ?? 1)
+	const repeat32 = Math.fround(repeat)
+	const repeated =
+		repeat === 1 ? raw : raw <= 0 ? Math.fround(raw * repeat32) : Math.fround(raw / repeat32)
+	const frequent =
+		frequency === 0 ? repeated : Math.fround(repeated - Math.fround(count * Math.fround(frequency)))
+	const present = presence === 0 ? frequent : Math.fround(frequent - Math.fround(presence))
+	if (bias === undefined) return present
+	return bias === Number.NEGATIVE_INFINITY
+		? Number.NEGATIVE_INFINITY
+		: Math.fround(present + Math.fround(bias))
+}
+
+/**
+ * Refuses a selection's `bias` and `penalty` outside their ranges with the `ARGUMENT` code, naming
+ * every faulty member in one refusal.
+ *
+ * @remarks
+ * An absent member passes. `bias` passes `isLogitBias`. `penalty` is a plain record whose
+ * `presence` and `frequency` are finite numbers, whose `repeat` is a finite number above 0, and
+ * whose `window` is a non-negative safe integer, each absent key passing, as
+ * `checkSamplerOptions` reads the same keys.
+ *
+ * @param command - The selection's bias and penalty
+ *
+ * @example
+ * ```ts
+ * checkSelectAdjustment({ penalty: { repeat: 0 } }) // throws a InferError with the ARGUMENT code
+ * ```
+ */
+export function checkSelectAdjustment(command: Pick<SelectCommand, 'bias' | 'penalty'>): void {
+	const { bias, penalty } = command
+	const record = penalty === undefined || isRecord(penalty)
+	const { presence, frequency, repeat, window } = record ? (penalty ?? {}) : {}
+	checkFaults(
+		[
+			[
+				{ bias },
+				bias === undefined || isLogitBias(bias),
+				'bias is not a plain record mapping non-negative integer token ids to finite numbers or -Infinity',
+			],
+			[{ penalty: typeof penalty }, record, `penalty is of type ${typeof penalty}, not a record`],
+			[
+				{ presence },
+				presence === undefined || isFiniteNumber(presence),
+				`presence is ${renderNumber(presence)}, not a finite number`,
+			],
+			[
+				{ frequency },
+				frequency === undefined || isFiniteNumber(frequency),
+				`frequency is ${renderNumber(frequency)}, not a finite number`,
+			],
+			[
+				{ repeat },
+				repeat === undefined || isPositiveNumber(repeat),
+				`repeat is ${renderNumber(repeat)}, not a finite number above 0`,
+			],
+			[
+				{ window },
+				window === undefined || (isNonNegativeInteger(window) && isSafeInteger(window)),
+				`window is ${renderNumber(window)}, not a non-negative integer`,
+			],
+		],
+		(named) => `A selection refuses its penalties: ${named}.`,
+	)
+}
+
+/**
+ * Resolves the `bias` and `penalty` a device-side selection carries to match a sampler's options.
+ *
+ * @remarks
+ * Carries `penalty` only when `window` is above 0 and some penalty leaves its neutral value
+ * (`presence` 0, `frequency` 0, `repeat` 1), and `bias` only when it holds a key. Absent options,
+ * or options with neither, resolve to an empty record, so a caller reads a plain selection there.
+ *
+ * @param options - The sampler's options
+ * @returns The selection's `bias` and `penalty`, each present only where it changes a logit
+ *
+ * @example
+ * ```ts
+ * resolveSelectAdjustment({ presence: 1.5, temperature: 1 })
+ * // { penalty: { presence: 1.5, frequency: 0, repeat: 1, window: 64 } }
+ * ```
+ */
+export function resolveSelectAdjustment(
+	options: SamplerOptions | undefined,
+): Pick<SelectCommand, 'bias' | 'penalty'> {
+	const presence = options?.presence ?? 0
+	const frequency = options?.frequency ?? 0
+	const repeat = options?.repeat ?? 1
+	const window = options?.window ?? PRESENCE_WINDOW
+	const bias = options?.bias
+	const penalized = window > 0 && (presence !== 0 || frequency !== 0 || repeat !== 1)
+	return {
+		...(bias === undefined || Object.keys(bias).length === 0 ? {} : { bias }),
+		...(penalized ? { penalty: { presence, frequency, repeat, window } } : {}),
+	}
+}
+
+/**
+ * Collects the tokens a selection's `bias` and `penalty` adjust, ascending by id, each with its
+ * count in the penalty window and its bias.
+ *
+ * @remarks
+ * The window is the last `window` token ids of `sequence`, image embeddings skipped, read only
+ * when some penalty leaves its neutral value. A token id or bias key that is no integer from 0 to
+ * below `vocabulary` is left out, as `penalizeLogits` and `biasLogits` leave it.
+ *
+ * @param command - The selection's sequence, bias, and penalty
+ * @param vocabulary - The number of logits
+ * @returns One `[id, count, bias]` entry per adjusted token
+ *
+ * @example
+ * ```ts
+ * const command = { sequence: [4, 2, 4], bias: { 7: -Infinity }, penalty: { presence: 1 } }
+ * collectSelectEntries(command, 8) // [[2, 1, undefined], [4, 2, undefined], [7, 0, -Infinity]]
+ * ```
+ */
+export function collectSelectEntries(
+	command: Pick<SelectCommand, 'sequence' | 'bias' | 'penalty'>,
+	vocabulary: number,
+): ReadonlyArray<readonly [id: number, count: number, bias: number | undefined]> {
+	const { sequence, bias, penalty } = command
+	const window = penalty?.window ?? PRESENCE_WINDOW
+	const penalized =
+		window > 0 &&
+		((penalty?.presence ?? 0) !== 0 ||
+			(penalty?.frequency ?? 0) !== 0 ||
+			(penalty?.repeat ?? 1) !== 1)
+	const tokens = penalized
+		? sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+		: []
+	const counts = Map.groupBy(
+		tokens
+			.slice(Math.max(0, tokens.length - window))
+			.filter((id) => Number.isInteger(id) && id >= 0 && id < vocabulary),
+		(id) => id,
+	)
+	const biases = new Map(
+		Object.entries(bias ?? {}).flatMap(([key, delta]) => {
+			const id = Number(key)
+			return Number.isInteger(id) && id >= 0 && id < vocabulary ? [[id, delta] as const] : []
+		}),
+	)
+	return Array.from(new Set([...counts.keys(), ...biases.keys()]))
+		.sort((left, right) => left - right)
+		.map((id) => [id, counts.get(id)?.length ?? 0, biases.get(id)] as const)
+}
+
+/**
+ * Adjusts a selection's logits by its `bias` and `penalty`, returning a fresh array when any token
+ * changes or `logits` unchanged otherwise.
+ *
+ * @remarks
+ * Each entry `collectSelectEntries` collects takes `computeAdjustedLogit`, so the result equals
+ * `biasLogits(penalizeLogits(logits, tokens, penalty), bias)` over the sequence's token ids, as
+ * `Sampler` scores them.
+ *
+ * @param logits - The next-token logits
+ * @param command - The selection's sequence, bias, and penalty
+ * @returns The adjusted logits
+ *
+ * @example
+ * ```ts
+ * adjustSelectLogits(Float32Array.of(2, 1), { sequence: [0], penalty: { presence: 1.5 } })
+ * // Float32Array [0.5, 1]
+ * ```
+ */
+export function adjustSelectLogits(
+	logits: Float32Array,
+	command: Pick<SelectCommand, 'sequence' | 'bias' | 'penalty'>,
+): Float32Array {
+	const entries = collectSelectEntries(command, logits.length)
+	if (entries.length === 0) return logits
+	const output = new Float32Array(logits)
+	const penalty = command.penalty ?? {}
+	for (const [id, count, bias] of entries) {
+		output[id] = computeAdjustedLogit(logits[id] ?? 0, count, bias, penalty)
+	}
+	return output
+}
+
+/**
+ * Merges a device top-k cut over masked logits with the adjusted logits of the masked tokens into
+ * the selection the adjusted logits give.
+ *
+ * @remarks
+ * The device masks each token `collectSelectEntries` names before its cut and gathers that token's
+ * raw logit into `raws`, in entry order. The merge drops the masked tokens from `candidates`,
+ * adjusts each raw logit with `computeAdjustedLogit`, and keeps the top `limit` of both by
+ * descending logit and ascending id, as `computeTopK` orders them. Returns undefined when the cut
+ * holds fewer unmasked tokens than the result needs and leaves some unmasked token out, since
+ * that token could outrank an adjusted one; the caller then reads the whole row.
+ *
+ * @param candidates - The device's top-k cut over the masked logits
+ * @param raws - The masked tokens' raw logits, in entry order
+ * @param command - The selection's sequence, limit, bias, and penalty
+ * @param vocabulary - The number of logits
+ * @returns The adjusted selection, or undefined when the cut cannot decide it
+ *
+ * @example
+ * ```ts
+ * const candidates = { ids: Uint32Array.of(1), logits: Float32Array.of(3) }
+ * const command = { sequence: [0], limit: 1, penalty: { presence: 1.5 } }
+ * mergeSelectCandidates(candidates, Float32Array.of(5), command, 2)
+ * // { ids: Uint32Array [0], logits: Float32Array [3.5] }
+ * ```
+ */
+export function mergeSelectCandidates(
+	candidates: SelectResult,
+	raws: Float32Array,
+	command: Pick<SelectCommand, 'sequence' | 'limit' | 'bias' | 'penalty'>,
+	vocabulary: number,
+): SelectResult | undefined {
+	const entries = collectSelectEntries(command, vocabulary)
+	const masked = new Set(entries.map(([id]) => id))
+	const count = Math.min(command.limit, vocabulary)
+	const kept = Array.from(
+		candidates.ids,
+		(id, index) => [id, candidates.logits[index] ?? 0] as const,
+	)
+		.filter(([id]) => !masked.has(id))
+		.slice(0, count)
+	if (kept.length < count && kept.length < vocabulary - entries.length) return undefined
+	const penalty = command.penalty ?? {}
+	const adjusted = entries.map(
+		([id, tally, bias], index) =>
+			[id, computeAdjustedLogit(raws[index] ?? 0, tally, bias, penalty)] as const,
+	)
+	const merged = [...kept, ...adjusted]
+		.sort(([leftId, left], [rightId, right]) =>
+			left > right ? -1 : left < right ? 1 : leftId - rightId,
+		)
+		.slice(0, count)
+	return {
+		ids: Uint32Array.from(merged, ([id]) => id),
+		logits: Float32Array.from(merged, ([, logit]) => logit),
+	}
 }
 
 /**
@@ -25501,18 +26680,20 @@ export function buildSigmoidPass(
  * `table` of the weights' buffer. Every other offset counts the state's elements.
  *
  * The table binding covers the rows the pass reads: rows `0` to `past + count`, or to `past + 1` in
- * the `shift` mode. Where `limit` is given and the table sits in the weights' buffer 1, the binding
- * covers all `limit` rows of the table instead, so its range stays the same for every `past` and
- * `count` and a statement's bind cache reuses one bind group across decode steps. A full table whose
- * binding would pass the device's `binding` limit falls back to the rows the pass reads. A table in
- * any other buffer, such as a multimodal rotary override, keeps the rows the pass reads.
+ * the `shift` mode. Where `limit` is given and `buffer` matches the static rotary table's device
+ * buffer index (`bank`, default `1`), the binding covers all `limit` rows of the table instead, so
+ * its range stays the same for every `past` and `count` and a statement's bind cache reuses one
+ * bind group across decode steps. A full table whose binding would pass the device's `binding`
+ * limit falls back to the rows the pass reads. A table in any other buffer, such as a multimodal
+ * rotary override, keeps the rows the pass reads.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param table - The byte offset of the rotary table
  * @param options - The first head's offset as `base`, the token stride, the head count, the head
  * pitch, the pairs per head, whether pairs are adjacent, the past, the token count, the mode, the
- * table's buffer index, and `limit`, the table's row count, which binds the whole table
+ * table's device `buffer` index (default `1`), the static rotary `bank` index (default `1`) that
+ * enables full-table caching, and `limit`, the table's row count, which binds the whole table
  * @returns The pass
  *
  * @example
@@ -25536,6 +26717,7 @@ export function buildRotatePass(
 		readonly count: number
 		readonly mode?: 'forward' | 'inverse' | 'shift'
 		readonly buffer?: number
+		readonly bank?: number
 		readonly limit?: number
 	},
 ): PassDispatch {
@@ -25550,12 +26732,13 @@ export function buildRotatePass(
 		count,
 		mode = 'forward',
 		buffer = 1,
+		bank = 1,
 		limit,
 	} = options
 	const start = table - (table % limits.alignment)
 	const full =
 		limit !== undefined &&
-		buffer === 1 &&
+		buffer === bank &&
 		alignOffset(table + 8 * pairs * limit - start, 4) <= limits.binding
 	const tableEnd = full
 		? table + 8 * pairs * limit
@@ -26393,18 +27576,22 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 
 /**
  * Builds the bytes of a pass plan's weights buffer from the kernel memory's: its weights, each `Q8_0`
- * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block.
+ * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block; or
+ * streams one `PassBank` in 4-byte-aligned chunks when `stream` is given.
  *
  * @remarks
  * A stacked `Q8_0` expert tensor repacks expert by expert, each `stride`-byte slice on its own, so
  * every expert's codes open its slice and its half scales follow its codes.
  * Every weight keeps its byte offset from the memory's `weights` byte, so a `WeightLayout` offset
  * less that byte counts the buffer's bytes. The table, `computeRotaryImage`'s values, starts at
- * `computePassTable`. The plan's state buffer starts as zeros, and the forward writes its token ids.
+ * `computePassTable`. When `stream` is supplied, emits `stream.bank`'s raw bytes and coalesced
+ * 4-byte-aligned repacked `Q8_0` slices through `stream.write` in chunks of at most `stream.chunk`
+ * bytes (default 64 MiB) without allocating a full-model staging buffer, and returns an empty array.
  *
  * @param memory - The kernel memory's bytes, its weights in place
  * @param input - The plan's input
- * @returns A fresh array of the buffer's bytes, as long as the plan's second buffer
+ * @param stream - Optional single-bank streaming sink `{ bank, chunk?, write }`
+ * @returns A fresh array of the buffer's bytes, or an empty array when `stream` is provided
  *
  * @example
  * ```ts
@@ -26414,13 +27601,14 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 export function buildPassWeights(
 	memory: Uint8Array,
 	input: PassPlanInput,
+	stream?: {
+		readonly bank: PassBank
+		readonly chunk?: number
+		readonly write: (offset: number, data: Uint8Array, start?: number, length?: number) => void
+	},
 ): Uint8Array<ArrayBuffer> {
 	const { architecture, weights, limit } = input
 	const { dimension, queries, head, width, delta } = architecture
-	const base = computeMemoryLayout(architecture, limit).weights
-	const table = computePassTable(input)
-	const attention = weights.blocks.some((block) => block.mixer === 'attention')
-	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
 	const inner = (delta?.values ?? 0) * (delta?.head ?? 0)
 	const runs: ReadonlyArray<readonly [run: MatrixLayout, columns: number]> = [
 		[weights.embedding, dimension],
@@ -26432,8 +27620,13 @@ export function buildPassWeights(
 			[block.down, width],
 		]),
 	]
-	const slices = weights.blocks.flatMap(
-		(block): ReadonlyArray<readonly [offset: number, size: number]> =>
+	const slices: ReadonlyArray<readonly [offset: number, size: number]> = [
+		...runs.flatMap(([run, columns]): ReadonlyArray<readonly [number, number]> =>
+			run.format === 'Q8_0' && run.rows > 0
+				? [[run.offset, (run.rows * columns * GGUF_BLOCKS.Q8_0.bytes) / GGUF_BLOCKS.Q8_0.elements]]
+				: [],
+		),
+		...weights.blocks.flatMap((block): ReadonlyArray<readonly [number, number]> =>
 			block.experts === undefined
 				? []
 				: [block.experts.gate, block.experts.up, block.experts.down]
@@ -26444,14 +27637,94 @@ export function buildPassWeights(
 								stack.stride,
 							]),
 						),
-	)
+		),
+	]
+	if (stream !== undefined) {
+		const { bank, write } = stream
+		const rawChunk = stream.chunk ?? 64 * 1024 * 1024
+		const chunk = Math.max(4, rawChunk - (rawChunk % 4))
+		for (let cursor = bank.start; cursor < bank.end; cursor += chunk) {
+			const end = Math.min(bank.end, cursor + chunk)
+			const span = end - cursor
+			if (span % 4 === 0) {
+				write(cursor - bank.start, memory, cursor, span)
+			} else {
+				const aligned = alignOffset(span, 4)
+				const tail = new Uint8Array(aligned)
+				tail.set(memory.subarray(cursor, end))
+				write(cursor - bank.start, tail, 0, aligned)
+			}
+		}
+		const inBank = slices
+			.filter(([offset, size]) => size > 0 && offset >= bank.start && offset + size <= bank.end)
+			.toSorted(([left], [right]) => left - right)
+		// Coalesce Q8_0 slices sharing a 4-byte word (such as odd-stride MoE experts where
+		// stride % 4 === 2) so every write stays 4-byte aligned in offset and length without clobbering
+		// neighboring repacked bytes.
+		const groups = inBank.reduce<
+			ReadonlyArray<{
+				readonly alignedStart: number
+				readonly alignedEnd: number
+				readonly items: ReadonlyArray<readonly [offset: number, size: number]>
+			}>
+		>((acc, item) => {
+			const [offset, size] = item
+			const localStart = offset - bank.start
+			const alignedStart = localStart - (localStart % 4)
+			const alignedEnd = alignOffset(localStart + size, 4)
+			const previous = acc.at(-1)
+			if (previous !== undefined && alignedStart < previous.alignedEnd) {
+				return [
+					...acc.slice(0, -1),
+					{
+						alignedStart: previous.alignedStart,
+						alignedEnd: Math.max(previous.alignedEnd, alignedEnd),
+						items: [...previous.items, item],
+					},
+				]
+			}
+			return [...acc, { alignedStart, alignedEnd, items: [item] }]
+		}, [])
+		for (const group of groups) {
+			const { alignedStart, alignedEnd, items } = group
+			const single = items.length === 1 ? items[0] : undefined
+			if (
+				single !== undefined &&
+				single[0] - bank.start === alignedStart &&
+				single[1] === alignedEnd - alignedStart
+			) {
+				const [offset, size] = single
+				const repacked = repackQ8_0Run(memory.subarray(offset, offset + size))
+				for (let pos = 0; pos < repacked.byteLength; pos += chunk) {
+					const len = Math.min(chunk, repacked.byteLength - pos)
+					write(alignedStart + pos, repacked, pos, len)
+				}
+				continue
+			}
+			const staged = new Uint8Array(alignedEnd - alignedStart)
+			const rawEnd = Math.min(bank.end, bank.start + alignedEnd)
+			if (rawEnd > bank.start + alignedStart) {
+				staged.set(memory.subarray(bank.start + alignedStart, rawEnd), 0)
+			}
+			for (const [offset, size] of items) {
+				staged.set(
+					repackQ8_0Run(memory.subarray(offset, offset + size)),
+					offset - bank.start - alignedStart,
+				)
+			}
+			for (let pos = 0; pos < staged.byteLength; pos += chunk) {
+				const len = Math.min(chunk, staged.byteLength - pos)
+				write(alignedStart + pos, staged, pos, len)
+			}
+		}
+		return new Uint8Array(0)
+	}
+	const base = computeMemoryLayout(architecture, limit).weights
+	const table = computePassTable(input)
+	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
 	const bytes = new Uint8Array(table + image.byteLength)
 	bytes.set(memory.subarray(base, weights.length))
-	for (const [run, columns] of runs) {
-		if (run.format !== 'Q8_0') continue
-		const size = (run.rows * columns * GGUF_BLOCKS.Q8_0.bytes) / GGUF_BLOCKS.Q8_0.elements
-		bytes.set(repackQ8_0Run(memory.subarray(run.offset, run.offset + size)), run.offset - base)
-	}
 	for (const [offset, size] of slices) {
 		bytes.set(repackQ8_0Run(memory.subarray(offset, offset + size)), offset - base)
 	}
@@ -26551,16 +27824,17 @@ export function buildPassAdapter(
  * @remarks
  * Emits no pass when `adapter` is undefined, `adapter.scale === 0`, or `count === 0`. For each
  * matched pair with non-zero effective factor `scale * (alpha / rank)`, emits one `project`
- * dispatch computing `h = x * A^T` into buffer 2 scratch followed by one `accumulate` dispatch
- * adding `factor * (h * B^T)` into the slice of buffer 0 (`state`).
+ * dispatch computing `h = x * A^T` into the adapter buffer scratch followed by one `accumulate`
+ * dispatch adding `factor * (h * B^T)` into the slice of buffer 0 (`state`).
  *
  * @param limits - The device's limits
  * @param state - The state's binding (buffer 0)
  * @param adapter - Optional active LoRA adapter
- * @param adapterLayout - Buffer 2 layout computed by `computePassAdapterLayout`
+ * @param adapterLayout - Adapter buffer layout computed by `computePassAdapterLayout`
  * @param layer - Zero-based decoder block index
  * @param slices - Target stems paired with their `(input, output, stride)` element offsets in buffer 0
  * @param count - Number of token rows in the pass
+ * @param buffer - Device buffer index holding the adapter buffer (default `2`; in multi-bank plans sits past all weight banks and any spilled rotary buffer)
  * @returns The LoRA passes, in dispatch order
  *
  * @example
@@ -26578,11 +27852,12 @@ export function buildLoraPasses(
 		readonly [target: AdapterTarget, input: number, output: number, stride: number]
 	>,
 	count: number,
+	buffer = 2,
 ): readonly PassDispatch[] {
 	if (adapter === undefined || adapterLayout === undefined || adapter.scale === 0 || count === 0) {
 		return []
 	}
-	const binding: PassBinding = { buffer: 2, offset: 0, size: adapterLayout.length }
+	const binding: PassBinding = { buffer, offset: 0, size: adapterLayout.length }
 	return slices.flatMap(([target, input, output, stride]): readonly PassDispatch[] => {
 		const index = adapter.pairs.findIndex(
 			(candidate) => candidate.layer === layer && candidate.target === target,
@@ -26975,6 +28250,7 @@ export function buildAdamWPasses(
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -26982,7 +28258,11 @@ export function buildAdamWPasses(
  * buildAttentionPasses(input, 3).at(-1)?.program // 'add'
  * ```
  */
-export function buildAttentionPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+export function buildAttentionPasses(
+	input: PassPlanInput,
+	layer: number,
+	plan?: PassPlan,
+): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, past } = input
 	const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
 	const { gated, normed, interleaved } = ARCHITECTURE_FAMILIES[family]
@@ -27007,7 +28287,6 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 	const normedRows = layout.activations + layout.normed
 	const attended = layout.activations + layout.attended
 	const gates = layout.activations + layout.gates
-	const table = computePassTable(input)
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const adapterLayout =
@@ -27016,7 +28295,17 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const rotaryBuffer = rotarySpill ? 1 + banks.length : banks.length
+	const lastBank = banks.at(-1)
+	const table =
+		rotarySpill || lastBank === undefined
+			? 0
+			: alignOffset(lastBank.end - lastBank.start, limits.alignment)
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const attnNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qPatch = sectionLayout?.entries.get(`${layer}:attn_q`)
 	const kPatch = sectionLayout?.entries.get(`${layer}:attn_k`)
@@ -27025,23 +28314,40 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 	const kNormPatch = sectionLayout?.entries.get(`${layer}:attn_k_norm`)
 	const outPatch = sectionLayout?.entries.get(`${layer}:attn_output`)
 	const allProjPatched = qPatch !== undefined && kPatch !== undefined && vPatch !== undefined
+	const [attnNormOff, attnNormBuf] =
+		attnNormPatch === undefined
+			? resolvePassBank(banks, block.attention)
+			: [attnNormPatch.offset, sectionBuffer]
+	const [qNormOff, qNormBuf] =
+		!normed || qNormPatch !== undefined
+			? [qNormPatch?.offset ?? 0, sectionBuffer]
+			: resolvePassBank(banks, block.query ?? 0)
+	const [kNormOff, kNormBuf] =
+		!normed || kNormPatch !== undefined
+			? [kNormPatch?.offset ?? 0, sectionBuffer]
+			: resolvePassBank(banks, block.key ?? 0)
+	const [outOff, outBuf] =
+		outPatch === undefined
+			? resolvePassBank(banks, block.output.offset)
+			: [outPatch.offset, sectionBuffer]
 	return [
-		buildNormalizePass(limits, state, attnNormPatch?.offset ?? block.attention - base, {
+		buildNormalizePass(limits, state, attnNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(attnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: attnNormBuf,
 		}),
 		...(allProjPatched
 			? []
-			: block.projection.flatMap((run, index) =>
-					buildMultiplyPasses(
+			: block.projection.flatMap((run, index) => {
+					const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+					return buildMultiplyPasses(
 						limits,
 						state,
-						{ ...run, offset: run.offset - base },
+						{ ...run, offset: runOff },
 						{
 							columns: dimension,
 							count,
@@ -27052,9 +28358,10 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 									block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
 								stride: projection,
 							},
+							buffer: runBuf,
 						},
-					),
-				)),
+					)
+				})),
 		...(qPatch === undefined
 			? []
 			: buildMultiplyPasses(
@@ -27109,6 +28416,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 				['attn_v', normedRows, projected + keyed + span, projection],
 			],
 			count,
+			adapterBuffer,
 		),
 		...(gated
 			? [
@@ -27122,23 +28430,23 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			: []),
 		...(normed
 			? [
-					buildNormalizePass(limits, state, qNormPatch?.offset ?? (block.query ?? 0) - base, {
+					buildNormalizePass(limits, state, qNormOff, {
 						width: head,
 						epsilon,
 						count,
 						heads: queries,
 						source: { offset: projected, stride: projection, pitch },
 						destination: { offset: projected, stride: projection, pitch },
-						...(qNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+						buffer: qNormBuf,
 					}),
-					buildNormalizePass(limits, state, kNormPatch?.offset ?? (block.key ?? 0) - base, {
+					buildNormalizePass(limits, state, kNormOff, {
 						width: head,
 						epsilon,
 						count,
 						heads: groups,
 						source: { offset: projected + keyed, stride: projection, pitch: head },
 						destination: { offset: projected + keyed, stride: projection, pitch: head },
-						...(kNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+						buffer: kNormBuf,
 					}),
 				]
 			: []),
@@ -27151,6 +28459,8 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			interleaved,
 			past,
 			count,
+			buffer: rotaryBuffer,
+			bank: rotaryBuffer,
 			limit,
 		}),
 		buildRotatePass(limits, state, table, {
@@ -27162,6 +28472,8 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			interleaved,
 			past,
 			count,
+			buffer: rotaryBuffer,
+			bank: rotaryBuffer,
 			limit,
 		}),
 		buildCopyPass(limits, state, {
@@ -27196,14 +28508,14 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			limits,
 			state,
 			outPatch === undefined
-				? { ...block.output, offset: block.output.offset - base }
-				: { offset: outPatch.offset, format: 'F32', rows: outPatch.rows },
+				? { ...block.output, offset: outOff }
+				: { offset: outOff, format: 'F32', rows: outPatch.rows },
 			{
 				columns: width,
 				count,
 				source: attended,
 				destination: { offset: normedRows, stride: dimension },
-				...(outPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: outBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27214,6 +28526,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
 			layer,
 			[['attn_output', attended, normedRows, dimension]],
 			count,
+			adapterBuffer,
 		),
 		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
 			base: residual,
@@ -27237,6 +28550,7 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27244,7 +28558,11 @@ export function buildAttentionPasses(input: PassPlanInput, layer: number): reado
  * buildDeltaPasses(input, 0).some((pass) => pass.program === 'recur') // true
  * ```
  */
-export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+export function buildDeltaPasses(
+	input: PassPlanInput,
+	layer: number,
+	plan?: PassPlan,
+): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, past } = input
 	const { dimension, epsilon, delta } = architecture
 	const layout = computeMemoryLayout(architecture, limit)
@@ -27278,7 +28596,11 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const deltaNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qkvPatch = sectionLayout?.entries.get(`${layer}:attn_qkv`)
 	const gatePatch = sectionLayout?.entries.get(`${layer}:attn_gate`)
@@ -27294,23 +28616,44 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 		gatePatch !== undefined &&
 		betaPatch !== undefined &&
 		alphaPatch !== undefined
+	const [deltaNormOff, deltaNormBuf] =
+		deltaNormPatch === undefined
+			? resolvePassBank(banks, block.delta)
+			: [deltaNormPatch.offset, sectionBuffer]
+	const [tapsOff, tapsBuf] =
+		tapsPatch === undefined ? resolvePassBank(banks, block.taps) : [tapsPatch.offset, sectionBuffer]
+	const [biasOff, biasBuf] =
+		biasPatch === undefined ? resolvePassBank(banks, block.bias) : [biasPatch.offset, sectionBuffer]
+	const [decayOff, decayBuf] =
+		decayPatch === undefined
+			? resolvePassBank(banks, block.decay)
+			: [decayPatch.offset, sectionBuffer]
+	const [ssmNormOff, ssmNormBuf] =
+		ssmNormPatch === undefined
+			? resolvePassBank(banks, block.norm)
+			: [ssmNormPatch.offset, sectionBuffer]
+	const [outOff, outBuf] =
+		outPatch === undefined
+			? resolvePassBank(banks, block.output.offset)
+			: [outPatch.offset, sectionBuffer]
 	return [
-		buildNormalizePass(limits, state, deltaNormPatch?.offset ?? block.delta - base, {
+		buildNormalizePass(limits, state, deltaNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(deltaNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: deltaNormBuf,
 		}),
 		...(allProjPatched
 			? []
-			: block.projection.flatMap((run, index) =>
-					buildMultiplyPasses(
+			: block.projection.flatMap((run, index) => {
+					const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+					return buildMultiplyPasses(
 						limits,
 						state,
-						{ ...run, offset: run.offset - base },
+						{ ...run, offset: runOff },
 						{
 							columns: dimension,
 							count,
@@ -27321,9 +28664,10 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 									block.projection.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
 								stride,
 							},
+							buffer: runBuf,
 						},
-					),
-				)),
+					)
+				})),
 		...(qkvPatch === undefined
 			? []
 			: buildMultiplyPasses(
@@ -27393,15 +28737,16 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 				['ssm_alpha', normedRows, projected + channels + inner + values, stride],
 			],
 			count,
+			adapterBuffer,
 		),
-		buildConvolvePass(limits, state, tapsPatch?.offset ?? block.taps - base, {
+		buildConvolvePass(limits, state, tapsOff, {
 			rows: projected,
 			stride,
 			window: cache.window,
 			count,
 			channels,
 			cold,
-			...(tapsPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: tapsBuf,
 		}),
 		buildUnitPass(limits, state, {
 			base: projected,
@@ -27421,10 +28766,10 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			limits,
 			state,
 			{
-				bias: biasPatch?.offset ?? block.bias - base,
-				factor: decayPatch?.offset ?? block.decay - base,
-				...(biasPatch === undefined ? {} : { biasBuffer: sectionBuffer }),
-				...(decayPatch === undefined ? {} : { factorBuffer: sectionBuffer }),
+				bias: biasOff,
+				factor: decayOff,
+				biasBuffer: biasBuf,
+				factorBuffer: decayBuf,
 			},
 			{ base: betas + values, stride, width: values, count },
 		),
@@ -27439,14 +28784,14 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			stride,
 			cold,
 		}),
-		buildNormalizePass(limits, state, ssmNormPatch?.offset ?? block.norm - base, {
+		buildNormalizePass(limits, state, ssmNormOff, {
 			width: head,
 			epsilon,
 			count,
 			heads: values,
 			source: outputs,
 			destination: outputs,
-			...(ssmNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: ssmNormBuf,
 		}),
 		buildCopyPass(limits, state, {
 			count,
@@ -27459,14 +28804,14 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			limits,
 			state,
 			outPatch === undefined
-				? { ...block.output, offset: block.output.offset - base }
-				: { offset: outPatch.offset, format: 'F32', rows: outPatch.rows },
+				? { ...block.output, offset: outOff }
+				: { offset: outOff, format: 'F32', rows: outPatch.rows },
 			{
 				columns: inner,
 				count,
 				source: product,
 				destination: { offset: normedRows, stride: dimension },
-				...(outPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: outBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27477,6 +28822,7 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
 			layer,
 			[['ssm_out', product, normedRows, dimension]],
 			count,
+			adapterBuffer,
 		),
 		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
 			base: residual,
@@ -27501,6 +28847,7 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27508,7 +28855,11 @@ export function buildDeltaPasses(input: PassPlanInput, layer: number): readonly 
  * buildFeedPasses(input, 0)[0]?.program // 'normalize'
  * ```
  */
-export function buildFeedPasses(input: PassPlanInput, layer: number): readonly PassDispatch[] {
+export function buildFeedPasses(
+	input: PassPlanInput,
+	layer: number,
+	plan?: PassPlan,
+): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, depth } = input
 	const { dimension, width, epsilon } = architecture
 	const layout = computeMemoryLayout(architecture, limit)
@@ -27533,7 +28884,12 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const { banks, buffers } = resolvedPlan
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const next = weights.blocks[layer + 1]
 	const nextNormPatch = sectionLayout?.entries.get(`${layer + 1}:ffn_norm`)
 	const predicted =
@@ -27543,46 +28899,62 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				layout.experts.ledger +
 				1 +
 				2 * (layer + 1) * Math.ceil((architecture.moe?.experts ?? 0) / 32)
+	const [nextNormOff, nextNormBuf] =
+		input.lookahead === false || next?.experts === undefined || layer + 1 >= depth
+			? [0, 1]
+			: nextNormPatch === undefined
+				? resolvePassBank(banks, next.feedforward)
+				: [nextNormPatch.offset, sectionBuffer]
 	const lookahead =
 		input.lookahead === false || next?.experts === undefined || layer + 1 >= depth
 			? []
 			: [
-					buildNormalizePass(limits, state, nextNormPatch?.offset ?? next.feedforward - base, {
+					buildNormalizePass(limits, state, nextNormOff, {
 						width: dimension,
 						epsilon,
 						count,
 						heads: 1,
 						source: { offset: residual, stride: dimension, pitch: dimension },
 						destination: { offset: normedRows, stride: dimension, pitch: dimension },
-						...(nextNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+						buffer: nextNormBuf,
 					}),
-					...buildRouterPasses(input, layer + 1, predicted),
+					...buildRouterPasses(input, layer + 1, predicted, resolvedPlan),
 				]
-	if (block.experts !== undefined) return [...lookahead, ...buildExpertFeedPasses(input, layer)]
+	if (block.experts !== undefined)
+		return [...lookahead, ...buildExpertFeedPasses(input, layer, resolvedPlan)]
 	const ffnNormPatch =
 		sectionLayout?.entries.get(`${layer}:ffn_norm`) ??
 		sectionLayout?.entries.get(`${layer}:post_attention_norm`)
 	const gatePatch = sectionLayout?.entries.get(`${layer}:ffn_gate`)
 	const upPatch = sectionLayout?.entries.get(`${layer}:ffn_up`)
 	const downPatch = sectionLayout?.entries.get(`${layer}:ffn_down`)
+	const [ffnNormOff, ffnNormBuf] =
+		ffnNormPatch === undefined
+			? resolvePassBank(banks, block.feedforward)
+			: [ffnNormPatch.offset, sectionBuffer]
+	const [downOff, downBuf] =
+		downPatch === undefined
+			? resolvePassBank(banks, block.down.offset)
+			: [downPatch.offset, sectionBuffer]
 	return [
 		...lookahead,
-		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
+		buildNormalizePass(limits, state, ffnNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(ffnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: ffnNormBuf,
 		}),
 		...(gatePatch !== undefined && upPatch !== undefined
 			? []
-			: block.gate.flatMap((run, index) =>
-					buildMultiplyPasses(
+			: block.gate.flatMap((run, index) => {
+					const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+					return buildMultiplyPasses(
 						limits,
 						state,
-						{ ...run, offset: run.offset - base },
+						{ ...run, offset: runOff },
 						{
 							columns: dimension,
 							count,
@@ -27593,9 +28965,10 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 									block.gate.slice(0, index).reduce((sum, prior) => sum + prior.rows, 0),
 								stride: 2 * width,
 							},
+							buffer: runBuf,
 						},
-					),
-				)),
+					)
+				})),
 		...(gatePatch === undefined
 			? []
 			: buildMultiplyPasses(
@@ -27635,20 +29008,21 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 				['ffn_up', normedRows, gatedRows + width, 2 * width],
 			],
 			count,
+			adapterBuffer,
 		),
 		buildGatePass(limits, state, { source: gatedRows, destination: product, width, count }),
 		...buildMultiplyPasses(
 			limits,
 			state,
 			downPatch === undefined
-				? { ...block.down, offset: block.down.offset - base }
-				: { offset: downPatch.offset, format: 'F32', rows: downPatch.rows },
+				? { ...block.down, offset: downOff }
+				: { offset: downOff, format: 'F32', rows: downPatch.rows },
 			{
 				columns: width,
 				count,
 				source: product,
 				destination: { offset: normedRows, stride: dimension },
-				...(downPatch === undefined ? {} : { buffer: sectionBuffer }),
+				buffer: downBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27659,6 +29033,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
 			layer,
 			[['ffn_down', product, normedRows, dimension]],
 			count,
+			adapterBuffer,
 		),
 		...buildResidualPasses(limits, state, resolveArchitectureScales(architecture).residual, {
 			base: residual,
@@ -27683,6 +29058,7 @@ export function buildFeedPasses(input: PassPlanInput, layer: number): readonly P
  * @param input - The plan's input
  * @param layer - The block whose router runs
  * @param mask - The element offset of the ledger mask the route writes
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27694,6 +29070,7 @@ export function buildRouterPasses(
 	input: PassPlanInput,
 	layer: number,
 	mask: number,
+	plan?: PassPlan,
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count } = input
 	const { dimension, moe } = architecture
@@ -27714,20 +29091,29 @@ export function buildRouterPasses(
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const routerPatch = sectionLayout?.entries.get(`${layer}:ffn_gate_inp`)
+	const [routerOff, routerBuf] =
+		routerPatch === undefined
+			? resolvePassBank(banks, experts.router.offset)
+			: [routerPatch.offset, sectionBuffer]
 	return [
 		...buildMultiplyPasses(
 			limits,
 			state,
 			routerPatch === undefined
-				? { ...experts.router, offset: experts.router.offset - base }
-				: { offset: routerPatch.offset, format: 'F32', rows: routerPatch.rows },
+				? { ...experts.router, offset: routerOff }
+				: { offset: routerOff, format: 'F32', rows: routerPatch.rows },
 			{
 				columns: dimension,
 				count,
 				source: normedRows,
 				destination: { offset: scores, stride: moe.experts },
-				...(routerPatch === undefined ? {} : { buffer: activeAdapter === undefined ? 2 : 3 }),
+				buffer: routerBuf,
 			},
 		),
 		...buildLoraPasses(
@@ -27740,6 +29126,7 @@ export function buildRouterPasses(
 			layer,
 			[['ffn_gate_inp', normedRows, scores, moe.experts]],
 			count,
+			adapterBuffer,
 		),
 		...buildRoutePasses(limits, state, {
 			logits: { offset: scores, stride: moe.experts },
@@ -27774,6 +29161,7 @@ export function buildRouterPasses(
  *
  * @param input - The plan's input
  * @param layer - The block
+ * @param plan - Optional precomputed `PassPlan` header (`banks` and `buffers`) reused across blocks
  * @returns The passes, in dispatch order
  *
  * @example
@@ -27784,6 +29172,7 @@ export function buildRouterPasses(
 export function buildExpertFeedPasses(
 	input: PassPlanInput,
 	layer: number,
+	plan?: PassPlan,
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count } = input
 	const { dimension, width, epsilon, moe } = architecture
@@ -27817,17 +29206,28 @@ export function buildExpertFeedPasses(
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const { banks, buffers } = resolvedPlan
+	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
+	const rotarySpill = buffers.length - 1 - extra > banks.length
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const ffnNormPatch = sectionLayout?.entries.get(`${layer}:ffn_norm`)
+	const [ffnNormOff, ffnNormBuf] =
+		ffnNormPatch === undefined
+			? resolvePassBank(banks, block.feedforward)
+			: [ffnNormPatch.offset, sectionBuffer]
 	const stacks = STACKED_TARGETS.map((target) => {
 		const patch = sectionLayout?.entries.get(`${layer}:${target}`)
 		const stored =
 			target === 'ffn_gate_exps' ? feed.gate : target === 'ffn_up_exps' ? feed.up : feed.down
+		const [storedOff, storedBuf] =
+			patch === undefined ? resolvePassBank(banks, stored.offset) : [patch.offset, sectionBuffer]
 		const stack: StackedMatrixLayout =
 			patch === undefined
-				? { ...stored, offset: stored.offset - base }
+				? { ...stored, offset: storedOff }
 				: {
-						offset: patch.offset,
+						offset: storedOff,
 						format: 'F32',
 						rows: patch.rows,
 						experts,
@@ -27859,7 +29259,7 @@ export function buildExpertFeedPasses(
 					}
 		return {
 			stack,
-			buffer: patch === undefined ? 1 : sectionBuffer,
+			buffer: storedBuf,
 			lora:
 				pair === undefined || lower === undefined || lift === undefined
 					? undefined
@@ -27891,19 +29291,20 @@ export function buildExpertFeedPasses(
 		Math.min(3 * limit, down.lora === undefined ? items : Math.floor(room / down.lora.rank)),
 	)
 	return [
-		buildNormalizePass(limits, state, ffnNormPatch?.offset ?? block.feedforward - base, {
+		buildNormalizePass(limits, state, ffnNormOff, {
 			width: dimension,
 			epsilon,
 			count,
 			heads: 1,
 			source: { offset: residual, stride: dimension, pitch: dimension },
 			destination: { offset: normedRows, stride: dimension, pitch: dimension },
-			...(ffnNormPatch === undefined ? {} : { buffer: sectionBuffer }),
+			buffer: ffnNormBuf,
 		}),
 		...buildRouterPasses(
 			input,
 			layer,
 			layout.activations + scratch.ledger + 1 + (2 * layer + 1) * Math.ceil(experts / 32),
+			resolvedPlan,
 		),
 		...[gate, up].flatMap((entry, half): readonly PassDispatch[] => [
 			buildExpertPass(limits, state, entry.stack, {
@@ -27925,6 +29326,7 @@ export function buildExpertFeedPasses(
 						source: { offset: normedRows, stride: dimension, spread: active },
 						hidden,
 						destination: { offset: rows + half * width, stride: 2 * width },
+						buffer: adapterBuffer,
 					})),
 		]),
 		...itemRuns.flatMap(([first, end]): readonly PassDispatch[] => [
@@ -27953,6 +29355,7 @@ export function buildExpertFeedPasses(
 						source: { offset: products, stride: width, spread: 1 },
 						hidden,
 						destination: { offset: outputs + first * dimension, stride: dimension },
+						buffer: adapterBuffer,
 					})),
 		]),
 		buildMixturePass(limits, state, {
@@ -28016,9 +29419,10 @@ export function buildExpertLoraPasses(
 		readonly source: { readonly offset: number; readonly stride: number; readonly spread: number }
 		readonly hidden: number
 		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly buffer?: number
 	},
 ): readonly PassDispatch[] {
-	const { columns, active, routes, source, hidden, destination } = options
+	const { columns, active, routes, source, hidden, destination, buffer = 2 } = options
 	if (lora.factor === 0) return []
 	return runs.flatMap(([start, end]): readonly PassDispatch[] => {
 		const first = start * active
@@ -28036,7 +29440,7 @@ export function buildExpertLoraPasses(
 				destination: { offset: hidden, stride: lora.rank },
 				accumulate: false,
 				transpose: false,
-				buffer: 2,
+				buffer,
 			}),
 			buildFactorPass(limits, state, {
 				source: { offset: hidden, stride: lora.rank },
@@ -28056,35 +29460,213 @@ export function buildExpertLoraPasses(
 				},
 				accumulate: true,
 				transpose: false,
-				buffer: 2,
+				buffer,
 			}),
 		]
 	})
 }
 
 /**
- * Plans one graphics forward's passes: its two or three device buffers, the embedding rows, and the
- * first `depth` blocks over `count` rows into cache rows `past` onward.
+ * Plans the contiguous weight bank windows `[start, end)` that partition a model's packed weights
+ * in `WeightLayout` order within the device's buffer limit and optional per-bank byte cap.
  *
  * @remarks
- * Buffer 0 holds the state, the kernel memory's bytes before its weights, which every pass binds
+ * Cuts occur strictly at tensor boundaries in ascending byte-offset order, so no matrix run or
+ * `Q8_0` codes-plus-scales pair ever straddles two banks. Each bank's `start` aligns down from its
+ * first tensor offset relative to the weight image base by `limits.alignment`, preserving every
+ * tensor's offset modulo `limits.alignment` so `buildMatrixParts` produces identical row splits to
+ * a single-buffer plan. The effective greedy target is `Math.min(cap ?? PASS_BANK_CAP,
+ * limits.buffer)`; an atomic tensor wider than `cap` receives its own bank when its aligned span
+ * is at most `limits.buffer`, and throws with code `DEVICE` otherwise. Thrown with code `ARGUMENT`
+ * when `limits.buffer` or `limits.alignment` is no positive integer, or when `cap` is given and is
+ * no positive integer.
+ *
+ * @param weights - The decoder `WeightLayout` or vision `ProjectorLayout` in kernel memory
+ * @param limits - The WebGPU device limits constraining buffer size and storage offset alignment
+ * @param cap - Optional per-bank byte cap. Default: `PASS_BANK_CAP`
+ * @returns The ordered, frozen weight bank windows covering the packed weight image
+ *
+ * @example
+ * ```ts
+ * const banks = planPassBanks(weights, limits)
+ * banks.length >= 1 // true
+ * ```
+ */
+export function planPassBanks(
+	weights: WeightLayout | ProjectorLayout,
+	limits: DeviceLimits,
+	cap?: number,
+): readonly PassBank[] {
+	if (!isPositiveInteger(limits.buffer) || !isPositiveInteger(limits.alignment)) {
+		throw new InferError(
+			`Bank planning requires positive buffer (${String(limits.buffer)}) and alignment (${String(limits.alignment)}) limits.`,
+			{ code: 'ARGUMENT', context: { limits } },
+		)
+	}
+	if (cap !== undefined && !isPositiveInteger(cap)) {
+		throw new InferError(
+			`Bank planning requires a positive integer cap; received ${String(cap)}.`,
+			{ code: 'ARGUMENT', context: { cap } },
+		)
+	}
+	const target = Math.min(cap ?? PASS_BANK_CAP, limits.buffer)
+	const rawOffsets: readonly number[] =
+		'patch' in weights
+			? listProjectorRegions(weights).map((region) => region.offset)
+			: [
+					...(weights.embedding.rows > 0 ? [weights.embedding.offset] : []),
+					...(weights.output === undefined ? [] : [weights.output.offset]),
+					...weights.blocks.flatMap((block): readonly number[] => [
+						...(block.mixer === 'attention'
+							? [
+									block.attention,
+									...block.projection.map((run) => run.offset),
+									...(block.query === undefined ? [] : [block.query]),
+									...(block.key === undefined ? [] : [block.key]),
+									block.output.offset,
+								]
+							: [
+									block.delta,
+									...block.projection.map((run) => run.offset),
+									block.taps,
+									block.bias,
+									block.decay,
+									block.norm,
+									block.output.offset,
+								]),
+						block.feedforward,
+						...block.gate.map((run) => run.offset),
+						...(block.experts === undefined
+							? block.down.rows > 0
+								? [block.down.offset]
+								: []
+							: [
+									block.experts.router.offset,
+									block.experts.gate.offset,
+									block.experts.up.offset,
+									block.experts.down.offset,
+								]),
+					]),
+					weights.norm,
+				]
+	const starts = Array.from(new Set(rawOffsets)).toSorted((left, right) => left - right)
+	const base = starts[0]
+	if (base === undefined || weights.length <= base) {
+		return Object.freeze([])
+	}
+	const spans = starts.map((start, index): readonly [start: number, end: number] => [
+		start,
+		starts[index + 1] ?? weights.length,
+	])
+	const grouped = spans.reduce<{
+		readonly finalized: readonly PassBank[]
+		readonly current: PassBank | undefined
+	}>(
+		(acc, [tensorStart, tensorEnd]) => {
+			const alignedStart = base + (tensorStart - base) - ((tensorStart - base) % limits.alignment)
+			const singleSpan = tensorEnd - alignedStart
+			if (singleSpan > limits.buffer) {
+				throw new InferError(
+					`A tensor window of ${singleSpan} bytes passes the device buffer limit of ${limits.buffer} bytes.`,
+					{
+						code: 'DEVICE',
+						context: { start: alignedStart, end: tensorEnd, buffer: limits.buffer },
+					},
+				)
+			}
+			if (acc.current === undefined) {
+				return {
+					finalized: acc.finalized,
+					current: { start: alignedStart, end: tensorEnd },
+				}
+			}
+			if (tensorEnd - acc.current.start <= target) {
+				return {
+					finalized: acc.finalized,
+					current: { start: acc.current.start, end: tensorEnd },
+				}
+			}
+			return {
+				finalized: [...acc.finalized, acc.current],
+				current: { start: alignedStart, end: tensorEnd },
+			}
+		},
+		{ finalized: [], current: undefined },
+	)
+	const banks =
+		grouped.current === undefined ? grouped.finalized : [...grouped.finalized, grouped.current]
+	return Object.freeze(banks.map((bank) => Object.freeze(bank)))
+}
+
+/**
+ * Resolves a byte offset in kernel memory to its bank-relative byte offset and device buffer index
+ * (`1 + bankIndex`).
+ *
+ * @remarks
+ * Searches `banks` in ascending order for the first window `[start, end)` containing `offset`
+ * (`start <= offset < end`). Device buffer `0` holds the forward state, so bank `i` maps to buffer
+ * index `1 + i`. Forward-order matching preserves ownership even when a later bank aligns its
+ * `start` down across the tail of the preceding bank. Thrown with code `ARGUMENT` when `offset` is
+ * no non-negative safe integer or falls outside every bank in `banks`.
+ *
+ * @param banks - The planned weight banks in device buffer order
+ * @param offset - The byte offset in kernel memory to resolve
+ * @returns The `[offset, buffer]` pair naming the bank-relative byte offset and device buffer index
+ *
+ * @example
+ * ```ts
+ * resolvePassBank([{ start: 1024, end: 4096 }], 2048) // [1024, 1]
+ * ```
+ */
+export function resolvePassBank(
+	banks: readonly PassBank[],
+	offset: number,
+): readonly [offset: number, buffer: number] {
+	if (!isNonNegativeInteger(offset) || !isSafeInteger(offset)) {
+		throw new InferError(
+			`Bank resolution requires a non-negative safe integer offset; received ${String(offset)}.`,
+			{ code: 'ARGUMENT', context: { offset } },
+		)
+	}
+	const index = banks.findIndex((bank) => bank.start <= offset && offset < bank.end)
+	const bank = banks[index]
+	if (index < 0 || bank === undefined) {
+		throw new InferError(
+			`Byte offset ${offset} falls outside all ${banks.length} planned weight banks.`,
+			{ code: 'ARGUMENT', context: { offset, banks: banks.length } },
+		)
+	}
+	return [offset - bank.start, 1 + index]
+}
+
+/**
+ * Plans one graphics forward's passes: its positional device buffers (`[state, ...banks, rotary?,
+ * adapter?, section?]`), the embedding rows, and the first `depth` blocks over `count` rows into
+ * cache rows `past` onward.
+ *
+ * @remarks
+ * Buffer `0` holds the state, the kernel memory's bytes before its weights, which every pass binds
  * whole as its first binding; the forward writes each row's token id there, as a 32-bit unsigned
- * integer, from the normed rows' first element. Buffer 1 holds `buildPassWeights`' bytes. When
- * `input.adapter` is present with non-zero `scale`, buffer 2 holds the rank scratch region and
- * aligned LoRA matrices laid out by `computePassAdapterLayout`. The passes run the embedding rows,
- * then each block's mixer, `buildAttentionPasses` or `buildDeltaPasses`, and its `buildFeedPasses`,
- * so the block's output stands in the residual rows, as the CPU's forward leaves it. Where the base
+ * integer, from the normed rows' first element. Buffers `1..banks.length` hold the multi-bank
+ * weight windows planned by `planPassBanks` (capped at `min(input.cap ?? PASS_BANK_CAP,
+ * limits.buffer)`). When the base runs attention, the rotary table appends at the aligned end of
+ * the last bank, or spills into its own buffer `1 + banks.length` if appending would exceed the
+ * bank cap. When `input.adapter` is present with non-zero `scale`, its rank scratch region and
+ * aligned LoRA matrices sit in buffer `1 + banks.length + (rotarySpill ? 1 : 0)`. When
+ * `input.patch` is present, its replacement tensors sit in the next buffer after the adapter (or at
+ * the adapter slot when no active adapter is bound). The passes run the embedding rows, then each
+ * block's mixer (`buildAttentionPasses` or `buildDeltaPasses`) and its `buildFeedPasses`, so the
+ * block's output stands in the residual rows, as the CPU's forward leaves it. Where the base
  * declares an `ArchitectureScales` embedding multiplier other than 1, a `factor` pass ends the
- * embedding rows' passes. A readout's
- * passes follow them. `spans` counts the embedding rows' passes, then each block's (including any
- * LoRA dispatches inside that block), so `computePassSubmissions` can group the blocks. Thrown with
- * the `ARGUMENT` code when `count` is no positive integer, `past` no non-negative one, their sum
- * past the limit, or `depth` outside 0 to the blocks; and with the `DEVICE` code when a buffer
- * passes the device's `buffer` limit, a whole-buffer binding passes its `binding` limit, or a
- * pass's binding or workgroups pass theirs.
+ * embedding rows' passes. A readout's passes follow them. `spans` counts the embedding rows'
+ * passes, then each block's (including any LoRA dispatches inside that block), so
+ * `computePassSubmissions` can group the blocks. Thrown with the `ARGUMENT` code when `count` is no
+ * positive integer, `past` no non-negative one, their sum past the limit, or `depth` outside 0 to
+ * the blocks; and with the `DEVICE` code when a buffer passes the device's `buffer` limit, a
+ * whole-buffer binding passes its `binding` limit, or a pass's binding or workgroups pass theirs.
  *
  * @param input - The shape, the weights, the limit, the device's limits, optional active adapter,
- * and the rows the forward runs
+ * optional section patch, optional per-bank `cap`, and the rows the forward runs
  * @returns The plan
  *
  * @example
@@ -28108,7 +29690,22 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		)
 	}
 	const layout = computeMemoryLayout(architecture, limit)
+	const banks = planPassBanks(weights, limits, input.cap)
 	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const rotaryBytes = attention ? 4 * limit * architecture.rotary : 0
+	const lastBank = banks.at(-1)
+	const tailAligned =
+		lastBank === undefined ? 0 : alignOffset(lastBank.end - lastBank.start, limits.alignment)
+	const bankCap = Math.min(input.cap ?? PASS_BANK_CAP, limits.buffer)
+	const rotarySpill =
+		rotaryBytes > 0 && (lastBank === undefined || tailAligned + rotaryBytes > bankCap)
+	const bankSizes = banks.map((bank, index) =>
+		index === banks.length - 1
+			? rotarySpill
+				? alignOffset(bank.end - bank.start, 4)
+				: tailAligned + rotaryBytes
+			: alignOffset(bank.end - bank.start, 4),
+	)
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const adapterLayout =
@@ -28117,10 +29714,12 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const sectionBuffer = activeAdapter === undefined ? 2 : 3
+	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const buffers = [
 		layout.weights,
-		computePassTable(input) + (attention ? 4 * limit * architecture.rotary : 0),
+		...bankSizes,
+		...(rotarySpill ? [rotaryBytes] : []),
 		...(adapterLayout === undefined ? [] : [adapterLayout.length]),
 		...(sectionLayout === undefined ? [] : [sectionLayout.length]),
 	]
@@ -28131,47 +29730,57 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			{ code: 'DEVICE', context: { buffers, buffer: limits.buffer, binding: limits.binding } },
 		)
 	}
+	const headPlan: PassPlan = { buffers, banks, passes: [], spans: [] }
 	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
 	const embPatch = sectionLayout?.entries.get('top:token_embd')
+	const hasEmbedding = embPatch !== undefined || weights.embedding.rows > 0
+	const [embOff, embBuf] = !hasEmbedding
+		? [0, 1]
+		: embPatch === undefined
+			? resolvePassBank(banks, weights.embedding.offset)
+			: [embPatch.offset, sectionBuffer]
 	const scale = resolveArchitectureScales(architecture).embedding
 	const rows = { offset: layout.activations + layout.residual, stride: architecture.dimension }
-	const embedding = [
-		...buildEmbedPasses(
-			limits,
-			state,
-			embPatch === undefined
-				? { ...weights.embedding, offset: weights.embedding.offset - layout.weights }
-				: { offset: embPatch.offset, format: 'F32', rows: embPatch.rows },
-			{
-				columns: architecture.dimension,
-				ids: layout.activations + layout.normed,
-				destination: layout.activations + layout.residual,
-				count,
-				...(embPatch === undefined ? {} : { buffer: sectionBuffer }),
-			},
-		),
-		...(scale === 1
-			? []
-			: [
-					buildFactorPass(limits, state, {
-						source: rows,
-						destination: rows,
+	const embedding: readonly PassDispatch[] = !hasEmbedding
+		? []
+		: [
+				...buildEmbedPasses(
+					limits,
+					state,
+					embPatch === undefined
+						? { ...weights.embedding, offset: embOff }
+						: { offset: embOff, format: 'F32', rows: embPatch.rows },
+					{
+						columns: architecture.dimension,
+						ids: layout.activations + layout.normed,
+						destination: layout.activations + layout.residual,
 						count,
-						width: architecture.dimension,
-						scale,
-					}),
-				]),
-	]
+						buffer: embBuf,
+					},
+				),
+				...(scale === 1
+					? []
+					: [
+							buildFactorPass(limits, state, {
+								source: rows,
+								destination: rows,
+								count,
+								width: architecture.dimension,
+								scale,
+							}),
+						]),
+			]
 	const blocks = weights.blocks
 		.slice(0, depth)
 		.map((block, layer) => [
 			...(block.mixer === 'attention'
-				? buildAttentionPasses(input, layer)
-				: buildDeltaPasses(input, layer)),
-			...buildFeedPasses(input, layer),
+				? buildAttentionPasses(input, layer, headPlan)
+				: buildDeltaPasses(input, layer, headPlan)),
+			...buildFeedPasses(input, layer, headPlan),
 		])
 	return {
 		buffers,
+		banks,
 		passes: [...embedding, ...blocks.flat()],
 		spans: [embedding.length, ...blocks.map((passes) => passes.length)],
 	}
@@ -28344,8 +29953,10 @@ export function inferDeviceTier(
  *
  * @remarks
  * A page with no reading is refused as `absent` alone. A run whose largest buffer or binding equals
- * the reading's limit is admitted. The result and its list are frozen. Thrown with the `ARGUMENT`
- * code when `buffer` or `binding` is not a non-negative safe integer, naming each such member.
+ * the reading's limit is admitted; for multi-bank forwards, pass the largest of the state, weight
+ * banks, adapter, and section buffers (`Math.max(...plan.buffers)`). The result and its list are
+ * frozen. Thrown with the `ARGUMENT` code when `buffer` or `binding` is not a non-negative safe
+ * integer, naming each such member.
  *
  * @param input - The reading, and the most bytes one buffer and one binding of the run hold
  * @returns The refusals and adapter diagnostics; an empty refusal list admits the run
@@ -32914,11 +34525,11 @@ export function computeTotalVariation(left: TokenDistribution, right: TokenDistr
  * Resolves the `VISION_PROGRAMS` member that runs one `VisionPassDispatch`.
  *
  * @remarks
- * A `multiply` pass runs `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below
- * `PASS_GEMM_TILE`, and `tile` from there, its activation row count read from its parameter at
- * index 7; every other
- * pass runs the program of its own name. Thrown with the `ARGUMENT` code when a `multiply` pass
- * names a weight format other than `F32`, the one format a vision encoder's weights hold.
+ * A `multiply` pass runs `decode` (`decodeBF16` for `BF16`) below `PASS_GEMM_MIN` activation rows,
+ * `tile32` (`tile32BF16` for `BF16`) below `PASS_GEMM_TILE`, and `tile` (`tileBF16` for `BF16`)
+ * from there, its activation row count read from its parameter at index 7; every other pass runs
+ * the program of its own name. Thrown with the `ARGUMENT` code when a `multiply` pass names a
+ * weight format other than `F32` or `BF16`.
  *
  * @param dispatch - The vision pass
  * @returns The program's name
@@ -32931,13 +34542,16 @@ export function computeTotalVariation(left: TokenDistribution, right: TokenDistr
 export function resolveVisionProgram(dispatch: VisionPassDispatch): VisionProgram {
 	const { program, format, parameters } = dispatch
 	if (program !== 'multiply') return program
-	if (format !== 'F32') {
+	if (format !== 'F32' && format !== 'BF16') {
 		throw new InferError(
-			`A vision multiply pass reads F32 weights; it names ${format ?? 'no format'}.`,
+			`A vision multiply pass reads F32 or BF16 weights; it names ${format ?? 'no format'}.`,
 			{ code: 'ARGUMENT', context: { program, format } },
 		)
 	}
 	const count = parameters[7] ?? 0
+	if (format === 'BF16') {
+		return count < PASS_GEMM_MIN ? 'decodeBF16' : count < PASS_GEMM_TILE ? 'tile32BF16' : 'tileBF16'
+	}
 	return count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
 }
 
@@ -33088,15 +34702,15 @@ export function resolveSkinnyPass(
  * (0, 1, 2, or 3); an `expertGate` pass runs `main`, `fast`, or `tile32` by its nineteenth
  * parameter (0, 1, or 2); an `expertBucket` pass runs `main`; a `route` pass runs `main`,
  * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `project` when its first
- * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`, or
- * `topk2` by its first parameter; an `adamw` pass runs `norm`, `reduce`, or `update` by its first
- * parameter; a `rotate` pass runs `main`, `inverse`, or `shift` by its optional tenth parameter;
- * `copy`, `attend`, and `recur` run `slot` when given extra cache/slot bindings
- * (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot` when `bindings.length > 2`
- * and `main` otherwise; a trailing `slots` selector word of 1 (index 6 on `copy`, 15 on `attend`,
- * 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry before the binding count
- * is read, and an `attend` pass whose `fast` word at index 14 is also 1 runs `slotsFast`; every
- * other pass runs `main`. The selection holds `format` exactly when
+ * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`,
+ * `topk2`, or `mask` by its first parameter (0, 1, 2, 3, or 4); an `adamw` pass runs `norm`,
+ * `reduce`, or `update` by its first parameter; a `rotate` pass runs `main`, `inverse`, or
+ * `shift` by its optional tenth parameter; `copy`, `attend`, and `recur` run `slot` when given
+ * extra cache/slot bindings (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot`
+ * when `bindings.length > 2` and `main` otherwise; a trailing `slots` selector word of 1 (index 6
+ * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
+ * before the binding count is read, and an `attend` pass whose `fast` word at index 14 is also 1
+ * runs `slotsFast`; every other pass runs `main`. The selection holds `format` exactly when
  * the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a `multiply`,
  * `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
@@ -33162,7 +34776,16 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 	}
 	if (program === 'select') {
 		const mode = parameters[0] ?? 0
-		const entry = mode === 0 ? 'argmax1' : mode === 1 ? 'argmax2' : mode === 2 ? 'topk1' : 'topk2'
+		const entry =
+			mode === 0
+				? 'argmax1'
+				: mode === 1
+					? 'argmax2'
+					: mode === 2
+						? 'topk1'
+						: mode === 3
+							? 'topk2'
+							: 'mask'
 		return { program, entry }
 	}
 	if (program === 'adamw') {
@@ -34099,20 +35722,22 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		)
 	}
 	const vision = computeVisionLayout(projector, limit)
-	const stateBytes = vision.weights
-	const weightBytes = weights.length - vision.weights
+	const stateBytes = 4 * vision.table
 	const anglesBytes = Math.max(16, count * head * 4)
-	if (stateBytes > limits.buffer || weightBytes > limits.buffer || anglesBytes > limits.buffer) {
+	if (stateBytes > limits.buffer || anglesBytes > limits.buffer) {
 		throw new InferError(
-			`Vision encoder device buffers (${stateBytes}, ${weightBytes}, ${anglesBytes}) pass maxBufferSize ${limits.buffer}.`,
+			`Vision encoder device buffers (${stateBytes}, ${anglesBytes}) pass maxBufferSize ${limits.buffer}.`,
 			{
 				code: 'DEVICE',
-				context: { stateBytes, weightBytes, anglesBytes, buffer: limits.buffer },
+				context: { stateBytes, anglesBytes, buffer: limits.buffer },
 			},
 		)
 	}
+	const banks = planPassBanks(weights, limits)
+	const bankSizes = banks.map((bank) => alignOffset(bank.end - bank.start, 4))
+	const anglesBuffer = 1 + banks.length
 	const [stateBinding] = buildPassBinding(0, 0, stateBytes, limits)
-	const [anglesBinding] = buildPassBinding(2, 0, anglesBytes, limits)
+	const [anglesBinding] = buildPassBinding(anglesBuffer, 0, anglesBytes, limits)
 	const { patches, residual, normed, projected, attended, up, merged, output } = vision
 	const patchSpan = 3 * patch * patch
 	const tokens = count / perToken
@@ -34149,17 +35774,18 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 			destOffset,
 			stride,
 			rowCount,
-		]): readonly VisionPassDispatch[] =>
-			buildMultiplyPasses(
+		]): readonly VisionPassDispatch[] => {
+			const [runOff, runBuf] = resolvePassBank(banks, run.offset)
+			return buildMultiplyPasses(
 				limits,
 				stateBinding,
-				{ ...run, offset: run.offset - vision.weights },
+				{ ...run, offset: runOff },
 				{
 					columns: columnsWidth,
 					count: rowCount,
 					source: sourceOffset,
 					destination: { offset: destOffset, stride },
-					buffer: 1,
+					buffer: runBuf,
 				},
 			).map((pass) => ({
 				program: 'multiply',
@@ -34167,7 +35793,8 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 				bindings: pass.bindings,
 				groups: pass.groups,
 				parameters: pass.parameters,
-			})),
+			}))
+		},
 	)
 
 	const biasSpecs: ReadonlyArray<readonly [number, number, number, number]> = [
@@ -34183,10 +35810,11 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 	]
 	const biases = biasSpecs.map(
 		([biasOffset, targetOffset, rowWidth, rowCount]): VisionPassDispatch => {
+			const [localOff, biasBuf] = resolvePassBank(banks, biasOffset)
 			const [biasBinding, byteDelta] = buildPassBinding(
-				1,
-				biasOffset - vision.weights,
-				biasOffset - vision.weights + 4 * rowWidth,
+				biasBuf,
+				localOff,
+				localOff + 4 * rowWidth,
 				limits,
 			)
 			return {
@@ -34203,16 +35831,18 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		weights.norm,
 	]
 	const norms = normSpecs.map((norm): VisionPassDispatch => {
+		const [gainOff, gainBuf] = resolvePassBank(banks, norm.gain)
 		const [gainBinding, gainDelta] = buildPassBinding(
-			1,
-			norm.gain - vision.weights,
-			norm.gain - vision.weights + 4 * dimension,
+			gainBuf,
+			gainOff,
+			gainOff + 4 * dimension,
 			limits,
 		)
+		const [biasOff, biasBuf] = resolvePassBank(banks, norm.bias)
 		const [biasBinding, biasDelta] = buildPassBinding(
-			1,
-			norm.bias - vision.weights,
-			norm.bias - vision.weights + 4 * dimension,
+			biasBuf,
+			biasOff,
+			biasOff + 4 * dimension,
 			limits,
 		)
 		return {
@@ -34317,7 +35947,8 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 		...(outBias === undefined ? [] : [outBias]),
 	]
 	return {
-		buffers: [stateBytes, weightBytes, anglesBytes],
+		buffers: [stateBytes, ...bankSizes, anglesBytes],
+		banks,
 		stem,
 		blocks,
 		head: headPasses,

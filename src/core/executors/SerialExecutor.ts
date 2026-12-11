@@ -11,6 +11,7 @@ import type {
 	ExecutorInterface,
 	ExpertCommand,
 	GateCommand,
+	KernelInterface,
 	MultiplyCommand,
 	NormalizeCommand,
 	RecurCommand,
@@ -50,7 +51,7 @@ import { Kernel } from '../kernels/Kernel.js'
  * ```
  */
 export class SerialExecutor implements ExecutorInterface {
-	#kernel: Kernel | undefined
+	#kernel: KernelInterface | undefined
 	#destroyed = false
 
 	/** False: the calling thread alone reads the memory. */

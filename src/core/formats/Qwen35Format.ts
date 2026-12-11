@@ -1,6 +1,11 @@
 import type { Message } from '@orkestrel/agent'
-import type { ChatFormatInterface, ChatFormatOptions, ChatParserInterface } from '../types.js'
-import { buildGoTool, renderQwen35Prompt } from '../helpers.js'
+import type {
+	ChatFormatInterface,
+	ChatFormatOptions,
+	ChatFormatResult,
+	ChatParserInterface,
+} from '../types.js'
+import { buildGoTool, buildQwen35Prompt, renderQwen35Prompt } from '../helpers.js'
 import { Qwen35Parser } from './Qwen35Parser.js'
 
 /**
@@ -36,6 +41,22 @@ export class Qwen35Format implements ChatFormatInterface {
 			messages,
 			(options.tools ?? []).map((tool) => buildGoTool(tool)),
 			options.think ?? true,
+		)
+	}
+
+	/**
+	 * Frames a conversation into prompt text and the UTF-16 ranges of its untrusted literal content.
+	 *
+	 * @param messages - The conversation, in order
+	 * @param options - The reasoning switch and the advertised tools
+	 * @returns The prompt text and its literal ranges
+	 */
+	frame(messages: readonly Message[], options: ChatFormatOptions = {}): ChatFormatResult {
+		return buildQwen35Prompt(
+			messages,
+			(options.tools ?? []).map((tool) => buildGoTool(tool)),
+			options.think ?? true,
+			false,
 		)
 	}
 

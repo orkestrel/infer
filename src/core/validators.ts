@@ -40,6 +40,7 @@ import type {
 	MoEBlock,
 	OptimizerStep,
 	ParameterState,
+	PassBank,
 	PDFEncodePagesOptions,
 	PDFRenderImagesOptions,
 	MaskInterface,
@@ -62,6 +63,7 @@ import type {
 	SpanMaskState,
 	StackedTarget,
 	StepReading,
+	TextRange,
 	ThinkOptions,
 	ThreadProgram,
 	TokenSpan,
@@ -1558,6 +1560,60 @@ export function isBatchStats(value: unknown): value is BatchStats {
 }
 
 /**
+ * Checks whether a value is a weight bank window record: exactly a non-negative safe integer
+ * `start` and a safe integer `end` strictly greater than `start`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `PassBank`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPassBank({ start: 1_048_576, end: 2_097_152 }) // true
+ * isPassBank({ start: 2_097_152, end: 1_048_576 }) // false
+ * ```
+ */
+export function isPassBank(value: unknown): value is PassBank {
+	return holds(() => {
+		if (
+			!recordOf({
+				start: andOf(isNonNegativeInteger, isSafeInteger),
+				end: andOf(isNonNegativeInteger, isSafeInteger),
+			})(value)
+		) {
+			return false
+		}
+		return value.end > value.start
+	})
+}
+
+/**
+ * Checks whether a value is a valid half-open UTF-16 `TextRange`: a record carrying non-negative
+ * safe integer `start` and `end` offsets with `start <= end`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `TextRange`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isTextRange({ start: 0, end: 5 }) // true
+ * isTextRange({ start: 5, end: 2 }) // false
+ * ```
+ */
+export function isTextRange(value: unknown): value is TextRange {
+	return holds(() => {
+		if (
+			!recordOf({
+				start: andOf(isNonNegativeInteger, isSafeInteger),
+				end: andOf(isNonNegativeInteger, isSafeInteger),
+			})(value)
+		) {
+			return false
+		}
+		return value.start <= value.end
+	})
+}
+
+/**
  * Checks whether a value is a matrix's place in a kernel memory: exactly its `offset`, its
  * `format`, a weight format, and its `rows`.
  *
@@ -1814,6 +1870,7 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					limits: isRecord,
 					chunk: isPositiveInteger,
 					taper: isPositiveInteger,
+					cap: isPositiveInteger,
 					features: isRecord,
 					languages: arrayOf(isString),
 				},
@@ -1829,6 +1886,7 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					'limits',
 					'chunk',
 					'taper',
+					'cap',
 					'features',
 					'languages',
 				],

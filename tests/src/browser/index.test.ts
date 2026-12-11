@@ -19,6 +19,7 @@ describe('src browser entry', () => {
 				'readDevice',
 				'readWebHost',
 				'buildPieceRange',
+				'decodeWebImage',
 			].toSorted(),
 		)
 	})

@@ -1,4 +1,6 @@
 import type { BatchPage, DeltaState } from '@src/core'
+import { decodeBase64 } from '@orkestrel/codec'
+import { createRasterDecoder, isImageError } from '@orkestrel/image'
 import { createRecorder, requireValue, waitForCondition } from '@orkestrel/test'
 import { WGSL_USAGE } from '@orkestrel/wgsl'
 import {
@@ -10,6 +12,7 @@ import {
 	extractBatchPageRows,
 	extractCachedDigests,
 	extractPieceBytes,
+	isInferError,
 	matchesDeltaStamp,
 	readDeviceLimits,
 	readShaderFeatures,
@@ -18,9 +21,21 @@ import {
 	THREAD_STATUS_SLOTS,
 	writeCacheRow,
 } from '@src/core'
-import { buildPieceRange, readDevice, readWebHost, watchThreadWorker } from '@src/browser'
+import {
+	buildPieceRange,
+	decodeWebImage,
+	readDevice,
+	readWebHost,
+	watchThreadWorker,
+} from '@src/browser'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { CACHE_DIGESTS, PASS_LIMITS } from '../../setup.js'
+import {
+	CACHE_DIGESTS,
+	GIF_PIXEL_FILE,
+	PASS_LIMITS,
+	readPNGFixture,
+	WEBP_PIXEL_FILE,
+} from '../../setup.js'
 
 // These cases hand the listeners a status buffer over an ordinary ArrayBuffer, which Atomics also
 // writes on the calling thread, so they hold whether or not a page is cross-origin isolated.
@@ -437,5 +452,46 @@ describe('extractBatchPageRows', () => {
 describe('applyBatchPageRows', () => {
 	it('ignores empty byte payloads without throwing', () => {
 		expect(() => applyBatchPageRows([], 0, 0, 0, new Uint8Array(0))).not.toThrow()
+	})
+})
+
+describe('decodeWebImage', () => {
+	it('decodes PNG and JPEG files as createRasterDecoder does, and GIF and WebP files through the native codecs', async () => {
+		const files = import.meta.glob<string>(
+			['../../fixtures/png/rgb8.png', '../../fixtures/jpeg/restart.jpg'],
+			{ query: '?inline', import: 'default', eager: true },
+		)
+		for (const name of ['../../fixtures/png/rgb8.png', '../../fixtures/jpeg/restart.jpg']) {
+			const bytes = readPNGFixture(requireValue(files[name], name))
+			expect(await decodeWebImage(bytes)).toStrictEqual(
+				createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode(),
+			)
+		}
+		const gif = requireValue(decodeBase64(GIF_PIXEL_FILE), 'the GIF fixture')
+		expect(await decodeWebImage(gif)).toStrictEqual({
+			width: 1,
+			height: 1,
+			samples: Uint8Array.of(255, 0, 0),
+		})
+		const webp = await decodeWebImage(
+			requireValue(decodeBase64(WEBP_PIXEL_FILE), 'the WebP fixture'),
+		)
+		expect([webp.width, webp.height, webp.samples.length]).toStrictEqual([1, 1, 3])
+	})
+
+	it('refuses other and malformed files with FORMAT, a non-Uint8Array with ARGUMENT, and an aborted signal with ABORT', async () => {
+		const gif = requireValue(decodeBase64(GIF_PIXEL_FILE), 'the GIF fixture')
+		const bmp = Uint8Array.of(0x42, 0x4d, 0x1e, 0, 0, 0, 0, 0, 0, 0, 0x1a, 0, 0, 0)
+		await expect(decodeWebImage(bmp)).rejects.toMatchObject({ code: 'FORMAT' })
+		const malformed = await decodeWebImage(gif.subarray(0, 20)).then(
+			() => undefined,
+			(reason: unknown) => reason,
+		)
+		expect(isInferError(malformed) && malformed.code).toBe('FORMAT')
+		expect(isInferError(malformed) && isImageError(malformed.cause)).toBe(true)
+		await expect(Reflect.apply(decodeWebImage, undefined, [Array.from(gif)])).rejects.toMatchObject(
+			{ code: 'ARGUMENT', context: { field: 'bytes' } },
+		)
+		await expect(decodeWebImage(gif, AbortSignal.abort())).rejects.toMatchObject({ code: 'ABORT' })
 	})
 })

@@ -675,6 +675,8 @@ export interface Architecture {
 	readonly moe?: MoEBlock
 	/** Holds explicit scalar multipliers for embeddings, attention, residuals, and logits. */
 	readonly scales?: ArchitectureScales
+	/** Holds the number of multi-token prediction blocks carried after the decoder blocks, or undefined when none are declared. */
+	readonly predictors?: number
 }
 
 /**
@@ -752,6 +754,42 @@ export interface HeadRecord {
 }
 
 /**
+ * Carries a half-open UTF-16 code-unit interval `[start, end)` inside a prompt string.
+ *
+ * @example
+ * ```ts
+ * const range: TextRange = { start: 17, end: 27 }
+ * ```
+ */
+export interface TextRange {
+	/** Holds the inclusive UTF-16 start offset (`0 <= start <= end`). */
+	readonly start: number
+	/** Holds the exclusive UTF-16 end offset (`start <= end <= text.length`). */
+	readonly end: number
+}
+
+/**
+ * Configures one call to `TokenizerInterface.encode`: whether special tokens split out of the text,
+ * and optional literal ranges inside which special-token matches stay ordinary text.
+ *
+ * @remarks
+ * If `special` is `false`, no control or defined token splits out of the text. Default: `true`.
+ * When `special` is `true`, `literal` names half-open UTF-16 ranges whose overlapping special-token
+ * matches fall through to ordinary BPE with their surrounding text. Default: none.
+ *
+ * @example
+ * ```ts
+ * const options: TokenizerEncodeOptions = { special: true, literal: [{ start: 17, end: 27 }] }
+ * ```
+ */
+export interface TokenizerEncodeOptions {
+	/** If `true`, special tokens outside `literal` ranges encode as their special ids; if `false`, none do. */
+	readonly special?: boolean
+	/** Holds half-open UTF-16 ranges inside which special-token matches encode as ordinary text. */
+	readonly literal?: readonly TextRange[]
+}
+
+/**
  * Encodes text into token ids and decodes token ids into text, as the base file's tokenizer
  * metadata defines.
  *
@@ -789,12 +827,17 @@ export interface TokenizerInterface {
 	 */
 	readonly ends: readonly number[]
 	/**
+	 * Holds every `control` and `defined` special token id in the vocabulary.
+	 */
+	readonly specials: ReadonlySet<number>
+	/**
 	 * Encodes text into token ids.
 	 *
 	 * @param text - The text to encode
+	 * @param options - Optional special-token switch and literal ranges
 	 * @returns The token ids, in order
 	 */
-	encode(text: string): readonly number[]
+	encode(text: string, options?: TokenizerEncodeOptions): readonly number[]
 	/**
 	 * Decodes token ids into text.
 	 *
@@ -871,6 +914,27 @@ export interface TokenizerOptions {
 export interface WordMergeOptions {
 	/** Holds each merge, as `"a b"`, by rank. */
 	readonly ranks: ReadonlyMap<string, number>
+}
+
+/**
+ * Merges one word's symbols by a BPE merge list's ranks: the adjacent pair ranked first, the
+ * leftmost among equal ranks, until no adjacent pair has a rank.
+ *
+ * @example
+ * ```ts
+ * const merge: WordMergeInterface = new WordMerge(['a', 'b', 'c'], {
+ * 	ranks: new Map([['a b', 0], ['ab c', 1]]),
+ * })
+ * merge.execute() // ['abc']
+ * ```
+ */
+export interface WordMergeInterface {
+	/**
+	 * Merges the word until no adjacent pair has a rank.
+	 *
+	 * @returns The merged symbols, in order
+	 */
+	execute(): readonly string[]
 }
 
 /**
@@ -1491,7 +1555,8 @@ export interface NormLayout {
  * @remarks
  * `matrix` holds the weight rows as one run, and `bias` is the byte offset of one 32-bit float per
  * row, mirroring a `.weight` and a `.bias` tensor such as `v.blk.0.attn_qkv.weight` and
- * `v.blk.0.attn_qkv.bias`. The matrix keeps `F32`: a `BF16` or `F16` file matrix widens on load.
+ * `v.blk.0.attn_qkv.bias`. The matrix keeps `F32` or native `BF16`, while an `F16` file matrix
+ * widens to `F32` on load.
  *
  * @example
  * ```ts
@@ -1539,8 +1604,8 @@ export interface VisionBlockLayout {
  * where `VisionLayout` begins the weights.
  *
  * @remarks
- * It derives from the projector's shape and the file's tensor records: every matrix and vector
- * keeps `F32`, a `BF16` or `F16` tensor widened on load. `patch` holds the patch
+ * It derives from the projector's shape and the file's tensor records: every 1D vector and every
+ * `F16` tensor widens to `F32` on load, while linear weight matrices keep `F32` or native `BF16`. `patch` holds the patch
  * convolution's kernels, mirroring `v.patch_embd.weight` and `v.patch_embd.weight.1`, the two
  * temporal slices of a still frame, each as `projector.dimension` rows of `patch * patch * 3` values;
  * `bias` is the byte offset of the convolution's bias, mirroring `v.patch_embd.bias`. `position` is
@@ -1581,18 +1646,18 @@ export interface ProjectorLayout {
  * @remarks
  * Every member derives from the projector and the limit alone, so a worker computes it rather than
  * receiving it. The regions follow one another in this order, each aligned to `MEMORY_ALIGNMENT`
- * elements: the activations from element 0, the GELU lookup table, the quantized activations, and
- * then the weights, which `ProjectorLayout` locates. `table` counts elements from element 0 and
- * holds one `f32` GELU value for each of the 65,536 half-precision bit patterns, as
- * `buildGELUTable` builds them. The image holds `merge * merge * limit` patches at most. The activation
- * members count elements from `activations`, one row per patch unless named otherwise: `patches`
- * holds each patch's `patch * patch * 3` input values, `residual` the residual stream, `normed` the
- * normalized rows, `projected` the fused query, key, and value rows, `attended` the attention output
- * rows, and `up` the feed-forward up rows. `merged` holds one row of `merge * merge * dimension`
- * values per token, the merger's hidden rows, and `output` one row of `projection` values per token.
- * The normed rows of `merge * merge` consecutive patches are the merger's input row of one token.
+ * elements: the disjoint live-range activation slabs from element 0, the GELU lookup table, the
+ * quantized activations, and then the weights, which `ProjectorLayout` locates. `table` counts
+ * elements from element 0 and holds one `f32` GELU value for each of the 65,536 half-precision bit
+ * patterns, as `buildGELUTable` builds them; a WebGPU encoder omits `table` from its state buffer.
+ * The image holds `P = merge * merge * limit` patches at most. `residual` opens at element 0
+ * (`[0, P * dimension)`), `normed` follows at `P * dimension`, `patches`, `projected`, `up`, and
+ * `output` alias dead lifetimes starting at `2 * P * dimension`, `attended` sits at
+ * `2 * P * dimension + max(3 * P * dimension, P * 3 * patch * patch)` disjoint from both `patches`
+ * and `projected`, and `merged` aliases dead `residual` at element 0 after `v.post_ln`.
  * `quantized` and `weights` count bytes, as `MemoryLayout`'s do. The quantized region holds no
- * byte, because every matrix of an encoder keeps `F32`, so `quantized` equals `weights`.
+ * byte, because an encoder reads `F32` and `BF16` weights directly without quantizing activations,
+ * so `quantized` equals `weights`.
  *
  * @example
  * ```ts
@@ -1683,6 +1748,69 @@ export interface DrafterLayout extends WeightLayout {
 	readonly state: number
 	/** Holds the matrix that joins the normalized embedding and state. */
 	readonly projection: MatrixLayout
+}
+
+/**
+ * Configures how `computeDrafterLayout` selects and sizes a draft block's tensors.
+ *
+ * @remarks
+ * Passing `layers` extracts inline prediction tensors from a combined model header instead of
+ * requiring a standalone draft header. Setting `shared` to `true` omits `token_embd.weight` from
+ * the drafter's own memory layout so the drafter reuses its backbone's resident embedding.
+ *
+ * @example
+ * ```ts
+ * const options: DrafterLayoutOptions = { layers: 32, shared: true }
+ * ```
+ */
+export interface DrafterLayoutOptions {
+	/** Holds the backbone decoder layer count used to extract inline prediction tensors, or undefined for standalone draft files. */
+	readonly layers?: number
+	/** If `true`, omits `token_embd.weight` from the drafter layout; if `false`, includes it. Default: `false`. */
+	readonly shared?: boolean
+}
+
+/**
+ * Carries a live backbone's WebGPU token embedding buffer slice for zero-copy drafter reuse.
+ *
+ * @example
+ * ```ts
+ * const graphics: SharedGraphicsEmbedding = { device, buffer, offset: 0, ready, check }
+ * ```
+ */
+export interface SharedGraphicsEmbedding {
+	/** Holds the WebGPU device that owns `buffer`. */
+	readonly device: GPUDevice
+	/** Holds the resident weight bank buffer storing `token_embd.weight`. */
+	readonly buffer: GPUBuffer
+	/** Holds the byte offset of `token_embd.weight` inside `buffer`. */
+	readonly offset: number
+	/** Resolves after the owning forward finishes uploading its weight banks. */
+	readonly ready: Promise<void>
+	/** Throws with the `DESTROYED` code after the owning forward has been destroyed. */
+	readonly check: () => void
+}
+
+/**
+ * Carries a live backbone's resident token embedding metadata for zero-grow drafter sharing across
+ * CPU and WebGPU runtimes.
+ *
+ * @example
+ * ```ts
+ * const shared: SharedEmbedding = { embedding: weights.embedding, context, check }
+ * ```
+ */
+export interface SharedEmbedding {
+	/** Holds the token embedding matrix layout in the backbone's weight space. */
+	readonly embedding: MatrixLayout
+	/** Holds the backbone executor context whose memory stores `embedding`, when CPU memory is retained. */
+	readonly context?: ExecutorContext
+	/** Runs a CPU shared-embedding readout serialized behind active backbone forwards and before teardown. */
+	readonly lock?: <T>(work: () => Promise<T> | T) => Promise<T>
+	/** Holds the WebGPU buffer slice storing `embedding` when the backbone runs on WebGPU. */
+	readonly graphics?: SharedGraphicsEmbedding
+	/** Throws with the `DESTROYED` code after the owning backbone or forward has been destroyed. */
+	readonly check: () => void
 }
 
 /**
@@ -1871,6 +1999,167 @@ export interface ExpertCommand {
 	readonly weights?: number
 	/** Holds the element offset from activations of `[count, dimension]` scatter-sum outputs. */
 	readonly target?: number
+}
+
+/**
+ * Runs the forward's kernels over one context's memory on the calling thread, one share at a time.
+ *
+ * @example
+ * ```ts
+ * const kernel: KernelInterface = new Kernel({ memory, module, strict: true, architecture, limit: 128 })
+ * kernel.quantize(command)
+ * kernel.multiply(command, 0, 768)
+ * ```
+ */
+export interface KernelInterface {
+	/** Holds the context the kernel runs over. */
+	readonly context: ExecutorContext | VisionContext
+	/**
+	 * Quantizes a multiply's or an expert pass's input rows into the memory's quantized region, as
+	 * `ACTIVATION_FORMATS` pairs the command's format, and does nothing for `F32` activations.
+	 *
+	 * @param command - The multiply or expert command whose input rows to quantize
+	 */
+	quantize(command: MultiplyCommand | ExpertCommand): void
+	/**
+	 * Runs a matrix multiply over weight rows `[start, end)`.
+	 *
+	 * @param command - The multiply to run
+	 * @param start - The share's first weight row
+	 * @param end - The weight row after the share's last
+	 */
+	multiply(command: MultiplyCommand, start: number, end: number): void
+	/**
+	 * Runs a decoder's or a vision encoder's attention pass over items `[start, end)`, where an item
+	 * is a token or a patch times its heads plus a head.
+	 *
+	 * @param command - The attention pass to run
+	 * @param start - The share's first item
+	 * @param end - The item after the share's last
+	 */
+	attend(command: AttendCommand | VisionAttendCommand, start: number, end: number): void
+	/**
+	 * Runs a SwiGLU gate over items `[start, end)`, where an item is a row times the gate's width
+	 * plus a lane.
+	 *
+	 * @param command - The gate to run
+	 * @param start - The share's first item
+	 * @param end - The item after the share's last
+	 */
+	gate(command: GateCommand, start: number, end: number): void
+	/**
+	 * Runs a delta block's causal convolution over channels `[start, end)`.
+	 *
+	 * @param command - The convolution to run
+	 * @param start - The share's first channel
+	 * @param end - The channel after the share's last
+	 */
+	convolve(command: ConvolveCommand, start: number, end: number): void
+	/**
+	 * Runs the gated delta rule over value heads `[start, end)`.
+	 *
+	 * @param command - The pass to run
+	 * @param start - The share's first value head
+	 * @param end - The value head after the share's last
+	 */
+	recur(command: RecurCommand, start: number, end: number): void
+	/**
+	 * Runs a transposed matrix multiply `dX += dY * W` over columns `[start, end)`.
+	 *
+	 * @param command - The transposed multiply to run
+	 * @param start - The share's first column
+	 * @param end - The column after the share's last
+	 */
+	multiplyTranspose(command: MultiplyCommand, start: number, end: number): void
+	/**
+	 * Runs RMS normalization over rows `[start, end)`.
+	 *
+	 * @param command - The normalization command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	normalize(command: NormalizeCommand, start: number, end: number): void
+	/**
+	 * Runs in-place rotary turns over work items `[start, end)` (`token * heads + head`).
+	 *
+	 * @param command - The rotation command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	rotate(command: RotateCommand, start: number, end: number): void
+	/**
+	 * Scales contiguous heads to unit L2 norm in place over items `[start, end)` (`token * rows + head`).
+	 *
+	 * @param command - The unit normalization command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	unit(command: UnitCommand, start: number, end: number): void
+	/**
+	 * Applies sigmoid to delta-block betas and decay to alphas over items `[start, end)` (`token * values + head`).
+	 *
+	 * @param command - The decay command
+	 * @param start - First work item
+	 * @param end - One past the last work item
+	 */
+	decay(command: DecayCommand, start: number, end: number): void
+	/**
+	 * Adds a source float slice into a target float slice in place over `[start, end)`.
+	 *
+	 * @param command - The addition command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	add(command: AddCommand, start: number, end: number): void
+	/**
+	 * Applies the table GELU in place over elements `[start, end)` of a vision encoder's slice.
+	 *
+	 * @param command - The activation command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	activate(command: ActivateCommand, start: number, end: number): void
+	/**
+	 * Adds a bias vector in place to rows `[start, end)`.
+	 *
+	 * @param command - The bias command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	bias(command: BiasCommand, start: number, end: number): void
+	/**
+	 * Runs layer normalization with gain and bias over rows `[start, end)`.
+	 *
+	 * @param command - The layer normalization command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	center(command: CenterCommand, start: number, end: number): void
+	/**
+	 * Copies rows `[start, end)` of kernel memory, keeping every bit pattern.
+	 *
+	 * @param command - The row copy command
+	 * @param start - First row
+	 * @param end - One past the last row
+	 */
+	copy(command: CopyCommand, start: number, end: number): void
+	/**
+	 * Runs a single-wakeup mixture-of-experts pass over `(token, slot)` work indices `[start, end)`.
+	 *
+	 * @param command - The expert pass to run
+	 * @param start - First work index
+	 * @param end - One past the last work index
+	 */
+	experts(command: ExpertCommand, start: number, end: number): void
+	/**
+	 * Scatters and accumulates routed mixture-of-experts outputs into the destination tensor over
+	 * tokens `[start, end)`.
+	 *
+	 * @param command - The expert pass carrying `weights` and `target` offsets
+	 * @param start - First token index
+	 * @param end - One past the last token index
+	 */
+	scatterExperts(command: ExpertCommand, start: number, end: number): void
 }
 
 /**
@@ -2513,6 +2802,14 @@ export interface Projector {
  * parks outside it. Default: 1. More than one over a forward that leaves `save` or `load` out
  * refuses with the `UNSUPPORTED` code.
  *
+ * `prefixes` caps the LRU prefix state snapshots the backbone keeps, a non-negative integer: each
+ * a copy the forward's `save` took at a generation's `prefix` boundary, which a later forward
+ * whose sequence starts with those token ids loads instead of running them again. A `load` keeps
+ * none, since a cache snapshot's tokens hold an image's rows as zero ids, and a `prefix` over the
+ * rows it wrote runs from row 0 or a kept snapshot. Default: 0, so the backbone keeps none. A
+ * count that is no non-negative integer refuses with the `ARGUMENT` code, and more than 0 over a
+ * forward that leaves `save` or `load` out with the `UNSUPPORTED` code.
+ *
  * @example
  * ```ts
  * const options: BackboneOptions = { context, weights, executor, digest, tokenizer, tied: true }
@@ -2539,6 +2836,8 @@ export interface BackboneOptions {
 	readonly error?: EmitterErrorHandler
 	/** Holds the most conversations whose cache slots the backbone keeps at once. */
 	readonly slots?: number
+	/** Holds the most LRU prefix state snapshots the backbone keeps. Default: 0. */
+	readonly prefixes?: number
 	/** Holds the active LoRA adapter bound to the backbone at construction. */
 	readonly adapter?: AdapterInterface
 	/** Holds the active full-rank section patch bound to the backbone at construction. */
@@ -2562,10 +2861,10 @@ export interface BackboneOptions {
  *
  * `forward` creates the forward seam the loaded backbone runs through, over the context and the
  * weights the load lays out, once the executor has started. Default: the CPU half over them and
- * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events reach
- * these hooks alone, since they fire before the backbone exists, and the backbone's later events
- * reach them too. `error` receives a listener's throw. `slots` is the backbone's, as
- * `BackboneOptions` states it.
+ * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events
+ * reach these hooks alone, since they fire before the backbone exists, and the backbone's later
+ * events reach them too. `error` receives a listener's throw. `slots` and `prefixes` are the
+ * backbone's, as `BackboneOptions` states them.
  *
  * `shared` selects whether the load allocates a shared memory and compiles the kernel for it.
  * Default: the executor's `shared`. Thrown with the `ARGUMENT` code for `shared: false` under a
@@ -2596,6 +2895,11 @@ export interface BackboneInput {
 	readonly error?: EmitterErrorHandler
 	/** Holds the most conversations whose cache slots the loaded backbone keeps at once. */
 	readonly slots?: number
+	/**
+	 * Holds the most LRU prefix state snapshots the loaded backbone keeps, as `BackboneOptions`
+	 * states it. Default: 0.
+	 */
+	readonly prefixes?: number
 	/** Holds the initial LoRA adapter bound to the loaded backbone. */
 	readonly adapter?: AdapterInterface
 	/** Holds the initial full-rank section patch bound to the loaded backbone. */
@@ -3585,8 +3889,27 @@ export interface ForwardInterface {
 }
 
 /**
+ * Carries the recent-token penalties a device-side selection applies before its top-k cut.
+ *
+ * @remarks
+ * Each key reads as `SamplerOptions` states it, with the same defaults: `presence` 0, `frequency`
+ * 0, `repeat` 1, and `window` `PRESENCE_WINDOW`.
+ *
+ * @example
+ * ```ts
+ * const penalty: SelectPenalty = { presence: 1.5, window: 64 }
+ * ```
+ */
+export type SelectPenalty = Pick<SamplerOptions, 'presence' | 'frequency' | 'repeat' | 'window'>
+
+/**
  * Describes one top-k token selection command sent to a forward seam that selects candidates on the
  * device without reading back the whole vocabulary.
+ *
+ * @remarks
+ * `penalty` reads the last `window` token ids of `sequence`, skipping image embeddings, and adjusts
+ * each one's logit as `Sampler` does: `repeat`, then `frequency`, then `presence`, then `bias`. The
+ * top-k cut runs over the adjusted logits, and `SelectResult.logits` holds the adjusted values.
  *
  * @example
  * ```ts
@@ -3596,6 +3919,10 @@ export interface ForwardInterface {
 export interface SelectCommand extends PredictCommand {
 	/** Holds the number of top candidates to return (`1` to `PASS_SELECT_LIMIT`). */
 	readonly limit: number
+	/** Holds additive logit offsets keyed by token id, as `SamplerOptions.bias` states it. */
+	readonly bias?: Readonly<Record<number, number>>
+	/** Holds the recent-token penalties, read over the last `window` token ids of `sequence`. */
+	readonly penalty?: SelectPenalty
 }
 
 /**
@@ -3891,6 +4218,28 @@ export interface PassAdapterLayout {
 }
 
 /**
+ * Locates one contiguous weight bank window in a model's packed kernel memory, as `[start, end)`.
+ *
+ * @remarks
+ * `start` and `end` count bytes from the start of the kernel memory, aligned to the device's
+ * storage buffer offset alignment at `start` relative to the weight image base so every tensor
+ * inside the bank preserves its offset modulo `limits.alignment`. `planPassBanks` plans one or
+ * more banks in `WeightLayout` order, and `PassPlan.banks` carries them in device buffer order
+ * (`1..banks.length`).
+ *
+ * @example
+ * ```ts
+ * const bank: PassBank = { start: 1_048_576, end: 1_074_790_400 }
+ * ```
+ */
+export interface PassBank {
+	/** Holds the inclusive byte offset where the bank begins in kernel memory. */
+	readonly start: number
+	/** Holds the exclusive byte offset where the bank ends in kernel memory. */
+	readonly end: number
+}
+
+/**
  * Locates one storage binding of a compute pass: a byte window of one device buffer.
  *
  * @remarks
@@ -3991,12 +4340,14 @@ export interface PassPlanInput {
 	readonly past: number
 	/** Holds the number of decoder blocks the forward runs. */
 	readonly depth: number
-	/** Holds an optional active LoRA adapter whose pairs run in device buffer 2. */
+	/** Holds an optional active LoRA adapter whose pairs run in device buffer `1 + banks.length + (rotarySpill ? 1 : 0)`. */
 	readonly adapter?: AdapterInterface
 	/** Holds an optional active full-rank section patch whose replacement tensors run in a dedicated device buffer. */
 	readonly patch?: SectionInterface
 	/** Enables the lookahead route pass for the next MoE layer when true or omitted. */
 	readonly lookahead?: boolean
+	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
+	readonly cap?: number
 }
 
 /**
@@ -4019,15 +4370,19 @@ export interface PassFuseOptions {
 }
 
 /**
- * Carries one graphics forward's plan: the device buffers it binds and its block passes, in
- * dispatch order.
+ * Carries one graphics forward's plan: the device buffers it binds, its weight bank windows, and
+ * its block passes, in dispatch order.
  *
  * @remarks
- * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`. Every
- * binding of `passes` lies inside one of them. `passes` runs the embedding rows and the blocks the
- * input names, in order, and the readout's passes follow them. `spans` holds the number of the
- * embedding rows' passes, then the number of each block's, in order, so it sums to the length of
- * `passes`; `computePassSubmissions` groups the blocks into submissions by it.
+ * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`, ordered as
+ * `[state, ...banks, rotary?, adapter?, section?]`. `banks` holds the planned kernel-memory byte
+ * windows backing device buffers `1..banks.length`; when the rotary table does not fit at the
+ * aligned tail of the last bank, it spills into buffer `1 + banks.length` and shifts any active
+ * `adapter` and `section` buffers by one slot. Every binding of `passes` lies inside one of them.
+ * `passes` runs the embedding rows and the blocks the input names, in order, and the readout's
+ * passes follow them. `spans` holds the number of the embedding rows' passes, then the number of
+ * each block's, in order, so it sums to the length of `passes`; `computePassSubmissions` groups the
+ * blocks into submissions by it.
  *
  * @example
  * ```ts
@@ -4037,6 +4392,8 @@ export interface PassFuseOptions {
 export interface PassPlan {
 	/** Holds each device buffer's byte length. */
 	readonly buffers: readonly number[]
+	/** Holds the planned weight bank windows in kernel memory, matching device buffers `1..banks.length`. */
+	readonly banks: readonly PassBank[]
 	/** Holds the forward's compute passes, in dispatch order. */
 	readonly passes: readonly PassDispatch[]
 	/** Holds the number of the embedding rows' passes, then of each block's, in order. */
@@ -4306,6 +4663,8 @@ export interface DrafterOptions {
 	readonly base: Digest
 	/** Holds the number of tokens each `propose` resolves. */
 	readonly count: number
+	/** Holds the backbone's resident embedding handle when the drafter omits its own `token_embd.weight`. */
+	readonly embedding?: SharedEmbedding
 }
 
 /**
@@ -4577,6 +4936,16 @@ export type GenerationReason = 'end' | 'limit' | 'context'
  * rather than ending with `context`. Default: none, so the shift is off, as llama.cpp's server
  * leaves it.
  *
+ * `prefix` counts the prompt's leading rows the generation keeps as a reusable prefix state
+ * snapshot, a non-negative integer, such as the rows of the conversation before its last message.
+ * On a backbone whose `prefixes` is more than 0, a generation without a drafter over a prompt
+ * whose first `prefix` entries are token ids runs those rows first, copies the cache after them,
+ * then runs the rest; a `prefix` at or past the prompt's last row keeps the rows before that last
+ * one. A later forward whose sequence starts with those token ids loads the copy instead of
+ * running them again. A batch scheduler keeps the boundary rounded down to its `block`, as
+ * `BatchScheduler` states. A `prefix` that is no non-negative integer refuses with the `ARGUMENT`
+ * code on the first `next()`. Default: none, and `0` keeps no snapshot.
+ *
  * @example
  * ```ts
  * const options: GenerationOptions = { sampler: createSampler({ seed: 7 }), limit: 256 }
@@ -4595,6 +4964,11 @@ export interface GenerationOptions {
 	readonly slot?: string
 	/** Holds the context shift's kept prefix and dropped run, which turn the shift on. */
 	readonly shift?: ShiftOptions
+	/**
+	 * Holds the number of leading prompt rows the generation keeps as a reusable prefix state
+	 * snapshot.
+	 */
+	readonly prefix?: number
 }
 
 /**
@@ -4709,6 +5083,8 @@ export interface ChatTemplateRenderOptions {
 	readonly enableThinking?: boolean
 	/** Enables vision index labels in templates that read Hugging Face's `add_vision_id`. */
 	readonly addVisionId?: boolean
+	/** If `true`, skips special-token refusal on untrusted inputs; if `false`, refuses configured special tokens in untrusted inputs. Default: `false`. */
+	readonly trust?: boolean
 }
 
 /**
@@ -4770,6 +5146,80 @@ export interface ChatFormatOptions {
 }
 
 /**
+ * Carries one structural or literal text part used to assemble a framed prompt and its literal
+ * ranges.
+ *
+ * @example
+ * ```ts
+ * const part: PromptPart = { text: 'Hello', literal: true }
+ * ```
+ */
+export interface PromptPart {
+	/** Holds the text contributed by this part. */
+	readonly text: string
+	/** If `true`, special tokens and image tags inside `text` stay ordinary text; if `false`, `text` is structural framing. */
+	readonly literal: boolean
+}
+
+/**
+ * Carries one decoded token piece alongside whether it arrived from a special token id.
+ *
+ * @example
+ * ```ts
+ * const piece: TokenPiece = { text: '</think>', special: true }
+ * ```
+ */
+export interface TokenPiece {
+	/** Holds the decoded text of this piece. */
+	readonly text: string
+	/** If `true`, this piece came from a `control` or `defined` special token id; if `false`, from ordinary BPE tokens. */
+	readonly special: boolean
+}
+
+/**
+ * Carries a framed chat prompt's text and the half-open UTF-16 ranges that hold untrusted literal
+ * content.
+ *
+ * @example
+ * ```ts
+ * const framed: ChatFormatResult = { text: '<|im_start|>user\nHi<|im_end|>\n', literal: [{ start: 17, end: 19 }] }
+ * ```
+ */
+export interface ChatFormatResult {
+	/** Holds the rendered prompt text. */
+	readonly text: string
+	/** Holds the half-open UTF-16 ranges of untrusted content inside `text`. */
+	readonly literal: readonly TextRange[]
+}
+
+/**
+ * Configures one `ChatParserInterface.read` call with whether the piece came from a special token
+ * id.
+ *
+ * @example
+ * ```ts
+ * const options: ChatParserReadOptions = { special: false }
+ * ```
+ */
+export interface ChatParserReadOptions {
+	/** If `true`, structural tags in the piece trigger transitions; if `false`, the piece stays in-channel; omitted keeps text matching. */
+	readonly special?: boolean
+}
+
+/**
+ * Configures a `ThinkParser` for token-id-driven `<think>…</think>` channel separation.
+ *
+ * @example
+ * ```ts
+ * const options: ThinkParserOptions = { open: true }
+ * ```
+ */
+export interface ThinkParserOptions {
+	/** If `true`, the parser starts inside a reasoning span; if `false`, outside one. Default: `false`. */
+	readonly open?: boolean
+}
+
+/**
  * Carries what a chat parser has read of one reply: its reasoning, its content, and its tool calls.
  *
  * @remarks
@@ -4815,6 +5265,7 @@ export interface ChatParserInterface {
 	 * Reads one piece of the reply's text and returns the deltas it settles.
 	 *
 	 * @param text - The next piece of decoded text
+	 * @param options - Optional provenance flag stating whether the piece arrived as a special token id
 	 * @returns The `thinking` and `content` deltas the piece settles, in order
 	 *
 	 * @example
@@ -4822,7 +5273,7 @@ export interface ChatParserInterface {
 	 * parser.read('The order is late.\n</th') // [{ channel: 'thinking', text: 'The order is late.' }]
 	 * ```
 	 */
-	read(text: string): readonly ProviderDelta[]
+	read(text: string, options?: ChatParserReadOptions): readonly ProviderDelta[]
 	/**
 	 * Ends the reply and returns the deltas the held text settles.
 	 *
@@ -4870,6 +5321,19 @@ export interface ChatFormatInterface {
 	 * ```
 	 */
 	render(messages: readonly Message[], options?: ChatFormatOptions): string
+	/**
+	 * Frames a conversation into prompt text and the UTF-16 ranges of its untrusted literal content.
+	 *
+	 * @param messages - The conversation, in order
+	 * @param options - The reasoning switch and the advertised tools
+	 * @returns The prompt text and its literal ranges
+	 *
+	 * @example
+	 * ```ts
+	 * format.frame?.([{ id: 'm1', role: 'user', content: 'Hi' }], { think: false })
+	 * ```
+	 */
+	frame?(messages: readonly Message[], options?: ChatFormatOptions): ChatFormatResult
 	/**
 	 * Returns a fresh parser for the reply that follows a render.
 	 *
@@ -5000,6 +5464,8 @@ export interface ChatTemplateOptions {
 	readonly bosToken?: string
 	/** Holds the text of the end-of-sequence token; mirrors Hugging Face's `eos_token`. */
 	readonly eosToken?: string
+	/** Holds special-token strings refused inside untrusted inputs when rendering with `trust: false`. */
+	readonly specials?: readonly string[]
 }
 
 /**
@@ -5017,8 +5483,8 @@ export interface ThinkOptions {
 
 /**
  * Configures an infer provider: identity, model override, backbone or scheduler, template or format,
- * encoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter,
- * truncation, and timeout.
+ * encoder, image decoder, sampler, cap, stop strings, think default, replay policy, context shift,
+ * drafter, truncation, and timeout.
  *
  * @remarks
  * `id` defaults to a random UUID, and `name` defaults to `'infer'`. `template` is a chat template's
@@ -5035,7 +5501,11 @@ export interface ThinkOptions {
  * messages beside a `format`: the provider encodes each image into the encoder's own memory and
  * generates after the image rows, which `buildImageSequence` places. Options that hold an encoder
  * that `checkImageChatOptions` refuses refuse with the `ARGUMENT` code. Default: none, so the
- * provider refuses images. `sampler` configures the sampler
+ * provider refuses images. `decoder` turns each image file into a raster before `prepareImage`
+ * reads it, so the provider admits WebP and GIF files beside PNG and JPEG. Options whose `decoder`
+ * is not a function refuse with the `ARGUMENT` code. Default: none, so the provider decodes PNG
+ * and JPEG files through `@orkestrel/image`'s `createRasterDecoder` and refuses other formats with
+ * the `FORMAT` code. `sampler` configures the sampler
  * the provider builds for each call, so a set `seed` repeats the same text on every call. Each of its
  * keys defaults alone to Ollama's default: `temperature` 0.8, `topK` 40, and `topP` 0.9. `limit` is
  * the most tokens one call generates, a positive integer. Default: no cap, so a call runs until an
@@ -5062,6 +5532,11 @@ export interface InferProviderOptions {
 	readonly format?: ChatFormatInterface
 	/** Holds the vision encoder that reads each image of a request, beside a format. */
 	readonly encoder?: EncoderInterface
+	/**
+	 * Holds the image file decoder that turns each image into a raster, which widens the admitted
+	 * formats from PNG and JPEG to PNG, JPEG, WebP, and GIF.
+	 */
+	readonly decoder?: ImageDecodeHandler
 	/** Holds the options of the sampler each call builds. */
 	readonly sampler?: SamplerOptions
 	/** Holds the most tokens one call generates. */
@@ -5080,6 +5555,8 @@ export interface InferProviderOptions {
 	readonly truncate?: boolean
 	/** Holds an optional per-call deadline in positive finite milliseconds, up to `MAX_TIMEOUT_MS`. */
 	readonly timeout?: number
+	/** If `true`, enables special tokens and caller-typed `[img-K]` tags inside message text; if `false`, keeps untrusted content literal and refuses special tokens in Jinja template inputs. Default: `false`. */
+	readonly trust?: boolean
 }
 
 /**
@@ -6852,6 +7329,8 @@ export interface ForwardSetup {
 	readonly chunk?: number
 	/** Holds the row at which a pass of the graphics rung runs half of `chunk` rows. */
 	readonly taper?: number
+	/** Holds an optional per-bank byte ceiling for multi-bank weight layouts of the graphics rung. */
+	readonly cap?: number
 	/** Holds optional shader feature overrides of the graphics rung. */
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions of the graphics rung, as a list a clone carries. */
@@ -7129,6 +7608,24 @@ export interface ForwardWorkerOptions {
 	readonly port: ForwardPort
 	/** Holds the factory of the thread host the threaded kernel rung starts. */
 	readonly host?: (options?: ThreadHostOptions) => ThreadHostInterface
+}
+
+/**
+ * Serves a `PortForward`'s requests on the far side of a message port: the worker side of the
+ * forward seam, which owns the forward, its executor, and its device.
+ *
+ * @example
+ * ```ts
+ * const worker: ForwardWorkerInterface = createForwardWorker({ port: self, host: createWebThreadHost })
+ * await worker.destroy()
+ * ```
+ */
+export interface ForwardWorkerInterface {
+	/**
+	 * Destroys the forward, its executor, and its device, stops listening, and closes the port; a
+	 * second call does nothing.
+	 */
+	destroy(): Promise<void>
 }
 
 /**
@@ -7425,6 +7922,11 @@ export interface SharedBackboneInput {
 	readonly error?: EmitterErrorHandler
 	/** Holds the maximum parked cache slots kept by this backbone. Default: `1`. */
 	readonly slots?: number
+	/**
+	 * Holds the most LRU prefix state snapshots this backbone keeps, as `BackboneOptions` states
+	 * it. Default: `0`.
+	 */
+	readonly prefixes?: number
 	/** Holds the optional expert pager used for lookahead prefetching and exact verification. */
 	readonly pager?: ExpertPagerInterface
 }
@@ -7448,7 +7950,8 @@ export type VisionPassProgram =
 
 /**
  * Names each `@orkestrel/wgsl` program a WebGPU vision `GraphicsEncoder` prepares: one per vision
- * pass program, with the multiply split into its `decode`, `tile32`, and `tile` entries.
+ * pass program, with the multiply split into its `F32` (`decode`, `tile32`, `tile`) and `BF16`
+ * (`decodeBF16`, `tile32BF16`, `tileBF16`) entries.
  *
  * @example
  * ```ts
@@ -7465,6 +7968,9 @@ export type VisionProgram =
 	| 'decode'
 	| 'tile32'
 	| 'tile'
+	| 'decodeBF16'
+	| 'tile32BF16'
+	| 'tileBF16'
 
 /**
  * Describes one planned compute dispatch of a WebGPU vision `GraphicsEncoder` pass: its program
@@ -7513,7 +8019,8 @@ export interface VisionPassPlanInput {
 }
 
 /**
- * Holds the complete pass plan and device buffer byte sizes for one `GraphicsEncoder` encode call.
+ * Holds the complete pass plan, weight bank windows, and device buffer byte sizes for one
+ * `GraphicsEncoder` encode call.
  *
  * @example
  * ```ts
@@ -7521,8 +8028,10 @@ export interface VisionPassPlanInput {
  * ```
  */
 export interface VisionPassPlan {
-	/** Holds the byte sizes of buffer 0 (`state`), buffer 1 (`weights`), and buffer 2 (`angles`). */
-	readonly buffers: readonly [state: number, weights: number, angles: number]
+	/** Holds the byte sizes of buffer 0 (`state`), buffers `1..banks.length` (`weights`), and the trailing `angles` buffer. */
+	readonly buffers: readonly number[]
+	/** Holds the planned weight bank windows in vision memory order, matching buffers `1..banks.length`. */
+	readonly banks: readonly PassBank[]
 	/** Holds the patch-stem passes before transformer block `0`. */
 	readonly stem: readonly VisionPassDispatch[]
 	/** Holds the ordered pass sequence for each vision transformer block. */
@@ -7560,14 +8069,15 @@ export type PassFamily = Extract<
  * from there; `multiply` adds the 64-wide `tile` from `PASS_GEMM_TILE` rows, `fast` for coalesced
  * fast-mode decode, and `gate` / `gateFast` for fused Gate+Up+SwiGLU projections. `rotate` adds
  * the `inverse` and `shift` modes, `lora` its `project` and `accumulate` halves, `select` its
- * `argmax1`, `argmax2`, `topk1`, and `topk2` stages, `adamw` its `norm`, `reduce`, and `update`
- * stages, `route` its `tally` and `combined` modes, `expert` its `gradient`, `fast`, and `tile32`
- * modes, `expertGate` its `main`, `fast`, and `tile32` entries, `attend` its `main`, `slot`,
- * `fast`, `slotFast`, `slots`, and `slotsFast` entries, and `copy`, `convolve`, and `recur` their
- * GPU-resident batched `slot` entries and multi-slot batched `slots` entries alongside `main`.
- * Every other member keeps the one entry `main`. The fused passes are `addNorm`, `ropeCache`,
- * `deltaPrep`, `deltaGateNorm`, and `routeFused`; `expertBucket` is a single-entry tile-bucketing
- * pass whose one program runs on the `state` and `buckets` buffers in every weight format.
+ * `argmax1`, `argmax2`, `topk1`, `topk2`, and `mask` stages, `adamw` its `norm`, `reduce`, and
+ * `update` stages, `route` its `tally` and `combined` modes, `expert` its `gradient`, `fast`, and
+ * `tile32` modes, `expertGate` its `main`, `fast`, and `tile32` entries, `attend` its `main`,
+ * `slot`, `fast`, `slotFast`, `slots`, and `slotsFast` entries, and `copy`, `convolve`, and
+ * `recur` their GPU-resident batched `slot` entries and multi-slot batched `slots` entries
+ * alongside `main`. Every other member keeps the one entry `main`. The fused passes are
+ * `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`; `expertBucket` is a
+ * single-entry tile-bucketing pass whose one program runs on the `state` and `buckets` buffers
+ * in every weight format.
  *
  * @example
  * ```ts
@@ -7608,7 +8118,7 @@ export interface PassEntryMap {
 	/** Names the entries of the `lora` pass program. */
 	readonly lora: 'project' | 'accumulate'
 	/** Names the entries of the `select` pass program. */
-	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2'
+	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2' | 'mask'
 	/** Names the entries of the `transpose` pass program. */
 	readonly transpose: 'decode' | 'tile32'
 	/** Names the entry of the `outer` pass program. */
@@ -7859,9 +8369,10 @@ export interface DeltaWYScratch {
  *
  * @remarks
  * `context`, `weights`, and optional LoRA `adapter` are as `ForwardOptions` holds them; the
- * graphics half uploads the weights' bytes from the context's memory to the provided `device`.
- * Default chunk: `FORWARD_CHUNK`; default taper: `FORWARD_TAPER`. Thrown with the `ARGUMENT` code
- * at construction for a `chunk` or a `taper` that is no positive integer.
+ * graphics half streams the weights' bytes from the context's memory to the provided `device`.
+ * Default `chunk` scales inversely with `layers * width` inside `[PASS_GEMM_TILE, FORWARD_CHUNK]`;
+ * default `taper`: `FORWARD_TAPER`; default `cap`: `PASS_BANK_CAP`. Thrown with the `ARGUMENT` code
+ * at construction for a `chunk`, `taper`, or `cap` that is no positive integer.
  *
  * @example
  * ```ts
@@ -7873,6 +8384,8 @@ export interface GraphicsForwardOptions extends ForwardOptions, GraphicsShaderOp
 	readonly chunk?: number
 	/** Holds the row at which a pass runs half of `chunk` rows. */
 	readonly taper?: number
+	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
+	readonly cap?: number
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }
@@ -7940,6 +8453,8 @@ export interface GraphicsDrafterOptions extends GraphicsShaderOptions {
 	readonly count: number
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
+	/** Holds the backbone's resident embedding handle when the drafter omits its own `token_embd.weight`. */
+	readonly embedding?: SharedEmbedding
 }
 
 /**
@@ -8363,6 +8878,10 @@ export interface GraphicsEncoderOptions extends GraphicsShaderOptions {
 	readonly weights: ProjectorLayout
 	/** Holds the 64-character lowercase SHA-256 digest of the bound projector file. */
 	readonly digest: Digest
+	/** Holds optional pre-uploaded weight bank buffers matching `planVisionPasses`, paired with `position` to skip reading `context.memory`. */
+	readonly buffers?: readonly GPUBuffer[]
+	/** Holds an optional pre-extracted `F32` position embedding table, paired with `buffers`. */
+	readonly position?: Float32Array
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }
@@ -8802,6 +9321,26 @@ export interface HostChoiceResult {
 	/** Holds why each refused remote mode was refused. */
 	readonly refusals: readonly HostRefusal[]
 }
+
+/**
+ * Decodes one image file's bytes into an 8-bit RGB raster for an infer provider's encoder.
+ *
+ * @remarks
+ * An `InferProvider` calls it through its `decoder` option for each image of a request, after the
+ * image's header names a PNG, JPEG, WebP, or GIF file, and checks the signal before and after each
+ * call. A thrown `ImageError` from `@orkestrel/image` maps to an `InferError` with the `ABORT`
+ * code for its own `ABORT` code, the `ARGUMENT` code for its own `ARGUMENT` code, and with the
+ * `FORMAT` code otherwise.
+ *
+ * @example
+ * ```ts
+ * const handler: ImageDecodeHandler = (bytes, signal) => decodeWebImage(bytes, signal)
+ * ```
+ */
+export type ImageDecodeHandler = (
+	bytes: Uint8Array,
+	signal?: AbortSignal,
+) => Raster | Promise<Raster>
 
 /**
  * Answers one peer frame with its reply frame: the whole transport contract between a local peer

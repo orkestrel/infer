@@ -13,6 +13,7 @@ import type {
 import type { MessagePort } from 'node:worker_threads'
 import type {
 	BackwardSetup,
+	BackwardWorkerInterface,
 	FileSourceInput,
 	RangeHandlerOptions,
 	ThreadBackwardInput,
@@ -47,7 +48,6 @@ import {
 	createThreadDeadline,
 	INFER_ERROR_CODES,
 	InferError,
-	isExpertPager,
 	PIECE_LIMIT,
 	PortForward,
 	quoteFaultText,
@@ -272,7 +272,6 @@ export async function createThreadForward(
 					'entries' in value &&
 					'entry' in value,
 			),
-			pager: optionalOption(isExpertPager),
 			host: defaultOption((value): value is ThreadHostOptions => isRecord(value), {}),
 			address: optionalOption(
 				(value): value is string | URL => isString(value) || value instanceof URL,
@@ -538,6 +537,6 @@ export async function createThreadBackward(
  * if (parentPort !== null) createBackwardWorker(parentPort)
  * ```
  */
-export function createBackwardWorker(port: MessagePort): BackwardWorker {
+export function createBackwardWorker(port: MessagePort): BackwardWorkerInterface {
 	return new BackwardWorker(port)
 }

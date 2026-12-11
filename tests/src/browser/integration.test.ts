@@ -21,7 +21,7 @@ import {
 	prepareImage,
 } from '@src/core'
 import { createPNGDecoder } from '@orkestrel/image'
-import { readDevice, WebThreadHost } from '@src/browser'
+import { decodeWebImage, readDevice, WebThreadHost } from '@src/browser'
 import { createAgent, createRelayProvider, isProviderError } from '@orkestrel/agent'
 import { describe, expect, it } from 'vitest'
 import { commands } from 'vitest/browser'
@@ -48,6 +48,8 @@ import {
 	QWEN35_RENDERS,
 	QWEN35_ROUND_LIMIT,
 	buildHandGGUF,
+	GIF_PIXEL_FILE,
+	WEBP_PIXEL_FILE,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTinyHybridBase,
@@ -101,7 +103,7 @@ import {
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
 } from '../../setup.js'
-import { encodeHex } from '@orkestrel/codec'
+import { decodeBase64, encodeHex } from '@orkestrel/codec'
 import {
 	createRecorder,
 	filterMatrixDistinct,
@@ -438,6 +440,46 @@ describe('InferProvider, in Chromium', () => {
 				prompt: { content: 'What is this?', images: [url.slice(url.indexOf(',') + 1)] },
 			}).result
 			expect(result).toMatchObject(JPEG_CHAT_REPLY)
+		} finally {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		}
+	})
+
+	it('answers PNG files through decodeWebImage with the committed reply, and GIF and WebP files through the native codecs', async () => {
+		const files = import.meta.glob<string>('../../fixtures/png/{rgb8,palette8}.png', {
+			query: '?inline',
+			import: 'default',
+			eager: true,
+		})
+		const { backbone, encoder } = await createImageChat()
+		try {
+			const settings = {
+				backbone,
+				encoder,
+				format: createQwen35Format(),
+				sampler: { temperature: 0 },
+				limit: 8,
+			}
+			const provider = createInferProvider({ ...settings, decoder: decodeWebImage })
+			const images = ['rgb8', 'palette8'].map((name) => {
+				const url = requireValue(files[`../../fixtures/png/${name}.png`])
+				return url.slice(url.indexOf(',') + 1)
+			})
+			const result = await createAgent(provider).stream({
+				prompt: { content: 'Compare them.', images },
+			}).result
+			expect(result).toMatchObject(IMAGE_CHAT_REPLY)
+			const signal = new AbortController().signal
+			for (const file of [GIF_PIXEL_FILE, WEBP_PIXEL_FILE]) {
+				const raster = await decodeWebImage(requireValue(decodeBase64(file), 'the fixture'))
+				const fixed = createInferProvider({ ...settings, decoder: () => raster })
+				const messages: readonly Message[] = [
+					{ id: 'm1', role: 'user', content: 'What is this?', images: [file] },
+				]
+				const native = await provider.generate(messages, signal)
+				expect(native).toStrictEqual(await fixed.generate(messages, signal))
+				expect(native.usage?.prompt).toBeGreaterThan(0)
+			}
 		} finally {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		}

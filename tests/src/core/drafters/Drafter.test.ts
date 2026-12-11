@@ -1,10 +1,14 @@
 import { requireValue } from '@orkestrel/test'
 import {
+	computeDrafterLayout,
 	createBackbone,
 	createDrafter,
 	createSampler,
 	Drafter,
+	MEMORY_PAGE,
 	MemorySource,
+	readDrafterArchitecture,
+	readGGUFHeader,
 	SerialExecutor,
 } from '@src/core'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
@@ -12,8 +16,12 @@ import {
 	buildDrafterStates,
 	buildTinyDrafterFile,
 	buildTinyHybridBase,
+	buildTinyInlineDrafterBundle,
+	collectDrafterGeneration,
 	computeDrafterReference,
 	createRecordingExecutor,
+	createTrackingSource,
+	DRAFTER_PROMPT,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
@@ -288,5 +296,219 @@ describe('Drafter', () => {
 		await expect(
 			draft([1], [], createSampler({ temperature: 0.8, seed: 7 })),
 		).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('matches standalone Drafter at 0-ULP over inline combined MTP with zero-grow shared embedding, concurrent backbone calls, and lifecycle isolation', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const backbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(backbone.architecture.layers).toBe(4)
+		expect(backbone.architecture.predictors).toBe(1)
+
+		const standalone = await createDrafter(new MemorySource(bundle.standalone), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(() => standalone.destroy())
+
+		const tracked = createTrackingSource(bundle.combined)
+		const inline = await createDrafter(tracked.source, {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(() => inline.destroy())
+		expect(tracked.reads.length).toBeLessThanOrEqual(20)
+
+		const states = buildDrafterStates(TOKENS.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 17)
+		expect(await inline.propose(TOKENS, states)).toStrictEqual(
+			await standalone.propose(TOKENS, states),
+		)
+
+		const standaloneDraft = requireValue(standalone.draft?.bind(standalone), 'standalone draft')
+		const inlineDraft = requireValue(inline.draft?.bind(inline), 'inline draft')
+		const coupledStandalone = await standaloneDraft(
+			TOKENS,
+			states,
+			createSampler({ temperature: 0.7, topK: 8, seed: 31 }),
+		)
+		const coupledInline = await inlineDraft(
+			TOKENS,
+			states,
+			createSampler({ temperature: 0.7, topK: 8, seed: 31 }),
+		)
+		expect(coupledInline.map((item) => item.token)).toStrictEqual(
+			coupledStandalone.map((item) => item.token),
+		)
+
+		const [plainTokens] = await collectDrafterGeneration(
+			backbone.generate(DRAFTER_PROMPT, { limit: 6, sampler: createSampler({ temperature: 0 }) }),
+		)
+		const [inlineTokens, inlineMeta] = await collectDrafterGeneration(
+			backbone.generate(DRAFTER_PROMPT, {
+				limit: 6,
+				sampler: createSampler({ temperature: 0 }),
+				drafter: inline,
+			}),
+		)
+		expect(inlineTokens).toStrictEqual(plainTokens)
+		expect(inlineMeta.drafter?.generated ?? 0).toBeGreaterThan(0)
+
+		const [logits, concurrentProposals] = await Promise.all([
+			backbone.predict(TOKENS),
+			inline.propose(TOKENS, states),
+		])
+		expect(logits).toHaveLength(TINY_HYBRID_ARCHITECTURE.vocabulary)
+		expect(concurrentProposals).toStrictEqual(await standalone.propose(TOKENS, states))
+
+		const mockBackbone = {
+			architecture: backbone.architecture,
+			digest: backbone.digest,
+			tokenizer: backbone.tokenizer,
+			strict: backbone.strict,
+			limit: backbone.limit,
+			...(backbone.emitter === undefined ? {} : { emitter: backbone.emitter }),
+			embed: backbone.embed.bind(backbone),
+			predict: backbone.predict.bind(backbone),
+			generate: backbone.generate.bind(backbone),
+			destroy: backbone.destroy.bind(backbone),
+		}
+		const fallbackDrafter = await createDrafter(new MemorySource(bundle.combined), {
+			backbone: mockBackbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(() => fallbackDrafter.destroy())
+		expect(await fallbackDrafter.propose(TOKENS, states)).toStrictEqual(
+			await standalone.propose(TOKENS, states),
+		)
+
+		const ephemeralBackbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		const boundDrafter = await createDrafter(new MemorySource(bundle.combined), {
+			backbone: ephemeralBackbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		onTestFinished(() => boundDrafter.destroy())
+		await ephemeralBackbone.destroy()
+		await expect(boundDrafter.propose(TOKENS, states)).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+
+	it('refuses invalid shared embedding handles at Drafter construction with ARGUMENT', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const header = readGGUFHeader(bundle.combined)
+		const architecture = readDrafterArchitecture(header.metadata)
+		const weights = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors, {
+			layers: TINY_HYBRID_ARCHITECTURE.layers,
+			shared: true,
+		})
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const context = { memory, strict: true, architecture, limit: TINY_HYBRID_LIMIT }
+		const executor = new SerialExecutor()
+		await executor.start(context)
+		onTestFinished(() => executor.destroy())
+		const sharedMemory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const sharedContext = {
+			memory: sharedMemory,
+			strict: true,
+			architecture,
+			limit: TINY_HYBRID_LIMIT,
+		}
+		const digest = '0'.repeat(64)
+
+		expect(
+			() =>
+				new Drafter({
+					context,
+					weights,
+					executor,
+					digest,
+					base: digest,
+					count: 1,
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		expect(
+			() =>
+				new Drafter({
+					context,
+					weights,
+					executor,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: { offset: 0, format: 'F32', rows: architecture.vocabulary },
+						check: () => undefined,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		expect(
+			() =>
+				new Drafter({
+					context,
+					weights,
+					executor,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: { offset: 0, format: 'F32', rows: architecture.vocabulary - 1 },
+						context: sharedContext,
+						check: () => undefined,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		expect(
+			() =>
+				new Drafter({
+					context,
+					weights,
+					executor,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: {
+							offset: sharedMemory.buffer.byteLength - 4,
+							format: 'F32',
+							rows: architecture.vocabulary,
+						},
+						context: sharedContext,
+						check: () => undefined,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+
+		expect(
+			() =>
+				new Drafter({
+					context,
+					weights,
+					executor,
+					digest,
+					base: digest,
+					count: 1,
+					embedding: {
+						embedding: { offset: -4, format: 'F32', rows: architecture.vocabulary },
+						context: sharedContext,
+						check: () => undefined,
+					},
+				}),
+		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 	})
 })

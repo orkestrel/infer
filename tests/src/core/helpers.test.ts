@@ -25,6 +25,7 @@ import type {
 	DiffuserSchedule,
 	DiffuserScheduleOptions,
 	DiffuserWeights,
+	QuantizationRecipe,
 	UNetArchitecture,
 	VAEArchitecture,
 } from '@src/core'
@@ -125,6 +126,8 @@ import {
 	buildBaseMetadata,
 	configToMetadata,
 	createBackbone,
+	createDrafter,
+	createSampler,
 	createSerialExecutor,
 	createThreadExecutor,
 	createTokenizer,
@@ -153,6 +156,8 @@ import {
 	InferError,
 	listLlamaTensors,
 	listQwen35Tensors,
+	QWEN35_BOOKKEEPING,
+	QWEN35_MTP_TENSORS,
 	LLAMA_BOOKKEEPING,
 	matchesPrintable,
 	matchesTensor,
@@ -163,10 +168,14 @@ import {
 	checkDrafterBinding,
 	computeDrafterLayout,
 	computeDrafterPrefix,
+	extractDrafterTensors,
 	mapDrafterTensors,
 	readDrafterArchitecture,
+	readSharedEmbedding,
 	sumDrafterResults,
+	writeDrafterSlices,
 	writeDrafterWeights,
+	writeSharedEmbedding,
 	DRAFTER_TENSORS,
 	readGGUF,
 	readGGUFHeader,
@@ -360,6 +369,13 @@ import {
 	writeWeights,
 	yieldTurn,
 	biasLogits,
+	adjustSelectLogits,
+	checkSelectAdjustment,
+	collectSelectEntries,
+	computeAdjustedLogit,
+	mergeSelectCandidates,
+	resolveSelectAdjustment,
+	PRESENCE_WINDOW,
 	computeMinP,
 	penalizeLogits,
 	resolveProviderSampler,
@@ -422,10 +438,19 @@ import {
 	writePatchRows,
 	writeProjectorWeights,
 	buildGoTool,
+	buildPromptResult,
+	buildQwen35Prompt,
+	buildToolCallParts,
+	checkTemplateSpecials,
+	collectSpecialTexts,
 	compareGoKeys,
 	computeHeldSuffix,
 	decodeGoXML,
+	findImageTag,
+	findSpecialToken,
+	matchesLiteralRange,
 	penalizePresence,
+	QWEN35_IDENTIFIER_PATTERN,
 	readToolCall,
 	renderGoFloat,
 	renderGoJSON,
@@ -433,6 +458,9 @@ import {
 	renderGoValue,
 	renderImageTags,
 	renderQwen35Prompt,
+	renderToolCall,
+	sliceTextRanges,
+	sliceTokenPieces,
 	spaceGoJSON,
 	splitQwen35Reasoning,
 	trimGoSpace,
@@ -470,7 +498,10 @@ import {
 	PASS_GEMM_MIN,
 	PASS_SKINNY_RANK,
 	PASS_SKINNY_SPAN,
+	PASS_BANK_CAP,
+	planPassBanks,
 	planPasses,
+	resolvePassBank,
 	readAdapter,
 	resolvePassProgram,
 	resolveSkinnyPass,
@@ -515,6 +546,7 @@ import {
 	TOKENIZER_PATTERNS,
 	WASM_OPCODES,
 	buildAttendPass,
+	buildAttentionPasses,
 	buildFeedPasses,
 	buildExpertFeedPasses,
 	buildExpertLoraPasses,
@@ -755,9 +787,14 @@ import {
 	readPNGFixture,
 	buildTinyHybridBase,
 	buildTinyHybridSafetensors,
+	buildTinyMTPSafetensors,
+	collectDrafterGeneration,
+	DRAFTER_PROMPT,
 	wrapByteSource,
 	TINY_HYBRID_LIMIT,
 	buildTinyDrafterFile,
+	buildTinyInlineDrafterBundle,
+	createTrackingSource,
 	buildDrafterStates,
 	buildRotaryHybridBase,
 	buildSequenceImage,
@@ -772,6 +809,7 @@ import {
 	QWEN35_REFUND_JSON,
 	QWEN35_REFUND_TOOL,
 	buildImageChatBase,
+	createThinklessTokenizer,
 	buildTinyHybridChatBase,
 	createImageChat,
 	createRecordingExecutor,
@@ -796,7 +834,7 @@ import {
 	computeReferenceUpsample2x,
 	convertNCHWToRGB,
 } from '../../setup.js'
-import { seededRandom } from '@orkestrel/contract'
+import { isRecord, parseJSONAs, seededRandom } from '@orkestrel/contract'
 import {
 	captureError,
 	createHostileValues,
@@ -2000,7 +2038,7 @@ describe('readArchitecture', () => {
 				...counted,
 				['qwen35.attention.recurrent_layers', flags],
 			])
-			expect(readArchitecture(metadata)).toStrictEqual(HYBRID_ARCHITECTURE)
+			expect(readArchitecture(metadata)).toStrictEqual({ ...HYBRID_ARCHITECTURE, predictors: 1 })
 		}
 		const defaulted = buildHybridMetadata([
 			['qwen35.attention.head_count_kv', undefined],
@@ -3601,6 +3639,246 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		expect(captureError(() => listQwen35Tensors(TINY_ARCHITECTURE, true))).toMatchObject({
 			code: 'ARGUMENT',
 		})
+	})
+
+	it('lists the 15 mtp.* tensors of a prediction block under blk.<layers>. and keeps mtp.* out of QWEN35_BOOKKEEPING', () => {
+		const { layers, dimension } = TINY_HYBRID_ARCHITECTURE
+		const trunk = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true)
+		const plan = listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true, 'model.language_model.', 1)
+		expect(plan.slice(0, trunk.length)).toStrictEqual(trunk)
+		const block = plan.slice(trunk.length)
+		expect(block).toHaveLength(15)
+		expect(block.slice(0, 4)).toStrictEqual(
+			Object.entries(QWEN35_MTP_TENSORS).map(([source, target]) => [
+				`mtp.${source}`,
+				`blk.${layers}.${target}`,
+				target === 'nextn.eh_proj.weight' ? [2 * dimension, dimension] : [dimension],
+			]),
+		)
+		expect(block.slice(4).map(([source, target]) => [source, target])).toStrictEqual(
+			trunk
+				.filter(([, target]) => target.startsWith('blk.3.'))
+				.map(([source, target]) => [
+					source.replace('model.language_model.layers.3.', 'mtp.layers.0.'),
+					target.replace('blk.3.', `blk.${layers}.`),
+				]),
+		)
+		expect(
+			listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, false, 'model.', 1).map(([source]) => source),
+		).toContain('mtp.layers.0.self_attn.q_proj.weight')
+		for (const predictors of [2, -1, 0.5]) {
+			expect(
+				captureError(() => listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true, 'model.', predictors)),
+			).toMatchObject({ code: 'ARGUMENT', context: { predictors } })
+		}
+		expect(computeTensorDimensions('nextn.hnorm.weight', TINY_HYBRID_ARCHITECTURE)).toStrictEqual([
+			dimension,
+		])
+		expect(
+			[
+				'model.visual.patch_embed.weight',
+				'visual.blocks.0.attn.qkv.weight',
+				'model.language_model.layers.0.self_attn.rotary_emb.inv_freq',
+				'mtp.fc.weight',
+				'mtp.layers.0.input_layernorm.weight',
+			].map((name) => QWEN35_BOOKKEEPING.some((pattern) => pattern.test(name))),
+		).toStrictEqual([true, true, true, false, false])
+	})
+
+	it('imports a complete mtp.* block as an inline prediction block that createBackbone and createDrafter read, unquantized, Q8_0, and Q4_K_M', async () => {
+		const { weights, tokenizer, config, draft } = await buildTinyMTPSafetensors()
+		const trunk = await buildTinyHybridSafetensors()
+		const { layers } = TINY_HYBRID_ARCHITECTURE
+		const imported = importBase(weights, tokenizer, config)
+		const streamed = joinBytes(
+			await Array.fromAsync(
+				streamBase({
+					source: { layout: 'single', weights: new MemorySource(weights) },
+					tokenizer,
+					config,
+					chunk: 256,
+				}),
+			),
+		)
+		expect(streamed).toStrictEqual(imported)
+		const header = readGGUFHeader(imported)
+		expect(header.metadata.get('qwen35.block_count')).toStrictEqual({
+			encoding: 'uint32',
+			value: layers + 1,
+		})
+		expect(header.metadata.get('qwen35.nextn_predict_layers')).toStrictEqual({
+			encoding: 'uint32',
+			value: 1,
+		})
+		const architecture = readArchitecture(header.metadata)
+		expect([architecture.layers, architecture.predictors]).toStrictEqual([layers, 1])
+		const block = header.tensors.filter((tensor) => tensor.name.startsWith(`blk.${layers}.`))
+		expect(block).toHaveLength(15)
+		const draftHeader = readGGUFHeader(draft)
+		const draftSource = new MemorySource(draft)
+		const importedSource = new MemorySource(imported)
+		for (const tensor of block) {
+			const reference = requireValue(
+				draftHeader.tensors.find((entry) => entry.name === tensor.name),
+				tensor.name,
+			)
+			expect(tensor.format).toBe('F32')
+			expect(tensor.dimensions).toStrictEqual(reference.dimensions)
+			const values = await readGGUFTensor(importedSource, header, tensor)
+			const expected = await readGGUFTensor(draftSource, draftHeader, reference)
+			expect(values).toHaveLength(expected.length)
+			const drift = values.reduce(
+				(most, value, index) => Math.max(most, Math.abs(value - (expected[index] ?? 0))),
+				0,
+			)
+			expect(drift).toBeLessThan(1e-6)
+		}
+		const recipes: ReadonlyArray<QuantizationRecipe | undefined> = [undefined, 'Q8_0', 'Q4_K_M']
+		for (const recipe of recipes) {
+			const file =
+				recipe === undefined
+					? imported
+					: joinBytes(
+							await Array.fromAsync(
+								streamBase({
+									source: { layout: 'single', weights: new MemorySource(weights) },
+									tokenizer,
+									config,
+									recipe,
+								}),
+							),
+						)
+			const plain = joinBytes(
+				await Array.fromAsync(
+					streamBase({
+						source: { layout: 'single', weights: new MemorySource(trunk.weights) },
+						tokenizer: trunk.tokenizer,
+						config: trunk.config,
+						...(recipe === undefined ? {} : { recipe }),
+					}),
+				),
+			)
+			const fileHeader = readGGUFHeader(file)
+			expect(
+				fileHeader.tensors
+					.filter((tensor) => tensor.name.startsWith(`blk.${layers}.nextn.`))
+					.filter((tensor) => tensor.dimensions.length === 1)
+					.map((tensor) => tensor.format),
+			).toStrictEqual(['F32', 'F32', 'F32'])
+			const backbone = await createBackbone(new MemorySource(file), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => backbone.destroy())
+			const lone = await createBackbone(new MemorySource(plain), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: TINY_HYBRID_LIMIT,
+			})
+			onTestFinished(() => lone.destroy())
+			expect(backbone.architecture.predictors).toBe(1)
+			expect(Array.from(await backbone.predict([1, 2, 3, 4]))).toStrictEqual(
+				Array.from(await lone.predict([1, 2, 3, 4])),
+			)
+			const drafter = await createDrafter(new MemorySource(file), {
+				backbone,
+				executor: createSerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => drafter.destroy())
+			const [plainTokens] = await collectDrafterGeneration(
+				backbone.generate(DRAFTER_PROMPT, { limit: 6, sampler: createSampler({ temperature: 0 }) }),
+			)
+			const [draftedTokens, drafted] = await collectDrafterGeneration(
+				backbone.generate(DRAFTER_PROMPT, {
+					limit: 6,
+					sampler: createSampler({ temperature: 0 }),
+					drafter,
+				}),
+			)
+			expect(draftedTokens).toStrictEqual(plainTokens)
+			expect(drafted.drafter?.generated ?? 0).toBeGreaterThan(0)
+		}
+	})
+
+	it('refuses a partial or misshapen mtp.* block with FORMAT and appends a recurrent flag for the prediction block', async () => {
+		const { weights, tokenizer, config, predictor } = await buildTinyMTPSafetensors()
+		const trunk = await buildTinyHybridSafetensors()
+		const kept = readCheckpoint(trunk.weights)
+		const lone = requireValue(
+			readCheckpoint(weights).find((tensor) => tensor.name === 'mtp.fc.weight'),
+			'mtp.fc.weight',
+		)
+		expect(captureError(() => importTensors([...kept, lone], tokenizer, config))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'mtp.pre_fc_norm_embedding.weight' },
+		})
+		const misshapen = predictor.map((entry) =>
+			entry.name === 'mtp.norm.weight'
+				? { ...entry, shape: [entry.shape.length], bytes: entry.bytes.subarray(0, 4) }
+				: entry,
+		)
+		const checkpoint = readCheckpoint(
+			buildFixtureSafetensors([
+				...kept.map((tensor) => ({
+					name: tensor.name,
+					dtype: tensor.format,
+					shape: tensor.dimensions.toReversed(),
+					bytes: tensor.bytes,
+				})),
+				...misshapen,
+			]),
+		)
+		expect(captureError(() => importTensors(checkpoint, tokenizer, config))).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'mtp.norm.weight' },
+		})
+		const stray = { ...lone, name: 'mtp.layers.1.mlp.up_proj.weight' }
+		expect(
+			captureError(() => importTensors([...readCheckpoint(weights), stray], tokenizer, config)),
+		).toMatchObject({ code: 'FORMAT', context: { name: 'mtp.layers.1.mlp.up_proj.weight' } })
+		const root = requireValue(parseJSONAs(config, isRecord), 'config.json')
+		const text = root['text_config']
+		const textConfig = isRecord(text) ? text : {}
+		const layered = JSON.stringify({
+			...root,
+			text_config: {
+				...textConfig,
+				layer_types: ['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'],
+				mtp_num_hidden_layers: 1,
+			},
+		})
+		const header = readGGUFHeader(importBase(weights, tokenizer, layered))
+		expect(header.metadata.get('qwen35.attention.recurrent_layers')).toStrictEqual({
+			encoding: 'array',
+			element: 'bool',
+			value: [true, true, true, false, false],
+		})
+		expect(readArchitecture(header.metadata).predictors).toBe(1)
+		const stripped = readGGUFHeader(importBase(trunk.weights, trunk.tokenizer, layered))
+		expect(stripped.metadata.has('qwen35.nextn_predict_layers')).toBe(false)
+		expect(stripped.metadata.get('qwen35.block_count')).toStrictEqual({
+			encoding: 'uint32',
+			value: TINY_HYBRID_ARCHITECTURE.layers,
+		})
+		for (const count of [-1, 1.5, '1']) {
+			expect(
+				captureError(() =>
+					configToMetadata(
+						JSON.stringify({
+							...root,
+							text_config: { ...textConfig, mtp_num_hidden_layers: count },
+						}),
+					),
+				),
+			).toMatchObject({ code: 'FORMAT' })
+			expect(
+				captureError(() =>
+					configToMetadata(JSON.stringify({ ...root, mtp_num_hidden_layers: count })),
+				),
+			).toMatchObject({ code: 'FORMAT' })
+		}
 	})
 
 	it('resolves tensor formats and applies pointwise Qwen3.5 transforms directly', () => {
@@ -7200,6 +7478,126 @@ describe('mapDrafterTensors', () => {
 	})
 })
 
+describe('extractDrafterTensors', () => {
+	it('extracts inline blk.<layers> tensors, renames shared_head_norm to output_norm, and drops backbone tensors', () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const header = readGGUFHeader(bundle.combined)
+		const fullArchitecture = readArchitecture(header.metadata)
+		expect(fullArchitecture.layers).toBe(4)
+		expect(fullArchitecture.predictors).toBe(1)
+		expect(readDrafterArchitecture(header.metadata).predictors).toBeUndefined()
+		expect(readArchitecture(readGGUFHeader(bundle.base).metadata).predictors).toBeUndefined()
+
+		const extracted = extractDrafterTensors(header.tensors, fullArchitecture.layers)
+		expect(extracted).toHaveLength(15)
+		expect(extracted.some((tensor) => tensor.name === 'token_embd.weight')).toBe(false)
+		expect(extracted.some((tensor) => tensor.name.startsWith('blk.4.'))).toBe(false)
+		expect(extracted.some((tensor) => tensor.name === DRAFTER_TENSORS.projection)).toBe(true)
+		const sharedNorm = header.tensors.find(
+			(tensor) => tensor.name === 'blk.4.nextn.shared_head_norm.weight',
+		)
+		const backboneNorm = header.tensors.find((tensor) => tensor.name === 'output_norm.weight')
+		const mappedNorm = extracted.find((tensor) => tensor.name === 'output_norm.weight')
+		expect(mappedNorm?.offset).toBe(sharedNorm?.offset)
+		expect(mappedNorm?.offset).not.toBe(backboneNorm?.offset)
+	})
+
+	it('extracts GGUF-suffixed mtp.* tensors and refuses invalid layers or blocks past layers', () => {
+		const header = readGGUFHeader(buildTinyInlineDrafterBundle().combined)
+		const mtpTensors = header.tensors.map((tensor) =>
+			tensor.name.startsWith('blk.4.')
+				? { ...tensor, name: `mtp.${tensor.name.slice('blk.4.'.length)}` }
+				: tensor,
+		)
+		const extracted = extractDrafterTensors(mtpTensors, 4)
+		expect(extracted).toHaveLength(15)
+		expect(extracted.some((tensor) => tensor.name === 'output_norm.weight')).toBe(true)
+		expect(extracted.some((tensor) => tensor.name === DRAFTER_TENSORS.projection)).toBe(true)
+
+		expect(captureError(() => extractDrafterTensors(header.tensors, 0))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => extractDrafterTensors(header.tensors, 3))).toMatchObject({
+			code: 'FORMAT',
+		})
+		const pastLayer: readonly GGUFTensor[] = [
+			...header.tensors,
+			{ name: 'blk.5.attn_norm.weight', dimensions: [32], format: 'F32', offset: 0 },
+		]
+		expect(captureError(() => extractDrafterTensors(pastLayer, 4))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('writeDrafterSlices', () => {
+	it('reads only the 15 inline predictor slices and omits token_embd.weight from the shared layout', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const header = readGGUFHeader(bundle.combined)
+		const architecture = readDrafterArchitecture(header.metadata)
+		const sharedLayout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors, {
+			layers: 4,
+			shared: true,
+		})
+		const fullLayout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors, {
+			layers: 4,
+			shared: false,
+		})
+		expect(sharedLayout.embedding.rows).toBe(0)
+		expect(fullLayout.length - sharedLayout.length).toBe(
+			alignOffset(bundle.tokenEmbeddingBytes, 64),
+		)
+
+		const extracted = extractDrafterTensors(header.tensors, 4)
+		const tracked = createTrackingSource(bundle.combined)
+		const pages = Math.ceil(sharedLayout.length / 65_536)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const digest = await writeDrafterSlices(memory, tracked.source, header, sharedLayout, extracted)
+		expect(digest).toMatch(/^[0-9a-f]{64}$/u)
+		expect(tracked.reads).toHaveLength(15)
+		const embd = header.tensors.find((tensor) => tensor.name === 'token_embd.weight')
+		const embdStart = header.offset + (embd?.offset ?? 0)
+		const embdEnd = embdStart + bundle.tokenEmbeddingBytes
+		expect(
+			tracked.reads.every(([start, length]) => start + length <= embdStart || start >= embdEnd),
+		).toBe(true)
+
+		await expect(
+			writeDrafterSlices(
+				memory,
+				tracked.source,
+				header,
+				sharedLayout,
+				extracted,
+				AbortSignal.abort(new Error('stop')),
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('readSharedEmbedding and writeSharedEmbedding', () => {
+	it('binds one SharedEmbedding per owner and refuses duplicate registration with ARGUMENT', () => {
+		const owner = {}
+		expect(readSharedEmbedding(owner)).toBeUndefined()
+		writeSharedEmbedding(owner, {
+			embedding: { offset: 256, format: 'Q8_0', rows: 16 },
+			check: () => undefined,
+		})
+		const stored = readSharedEmbedding(owner)
+		expect(stored?.embedding).toStrictEqual({ offset: 256, format: 'Q8_0', rows: 16 })
+		expect(
+			captureError(() =>
+				writeSharedEmbedding(owner, {
+					embedding: { offset: 256, format: 'Q8_0', rows: 16 },
+					check: () => undefined,
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+})
+
 describe('computeDrafterLayout', () => {
 	it("places one block's weights after the regions, then the two joining gains and the joining matrix on 64-byte boundaries", () => {
 		const header = readGGUFHeader(buildTinyDrafterFile())
@@ -7942,6 +8340,200 @@ describe('biasLogits', () => {
 		const biased = biasLogits(logits, { 0: 2.5, 1: Number.NEGATIVE_INFINITY, 99: 5 })
 		expect(Array.from(biased)).toStrictEqual([3.5, Number.NEGATIVE_INFINITY, 3])
 		expect(Array.from(logits)).toStrictEqual([1, 2, 3])
+	})
+})
+
+describe('computeAdjustedLogit', () => {
+	it('applies repeat, frequency, presence, then bias, each rounded to single precision', () => {
+		// By hand: 3.3 / 1.3, then − 2 × 0.4, then − 1.5, each through Math.fround; −3.3 × 1.3
+		// for the negative logit, which repeat multiplies.
+		const step = Math.fround(Math.fround(3.3) / Math.fround(1.3))
+		const frequent = Math.fround(step - Math.fround(2 * Math.fround(0.4)))
+		const penalty = { repeat: 1.3, frequency: 0.4, presence: 1.5 }
+		expect(computeAdjustedLogit(Math.fround(3.3), 2, undefined, penalty)).toBe(
+			Math.fround(frequent - 1.5),
+		)
+		expect(computeAdjustedLogit(Math.fround(-3.3), 1, undefined, { repeat: 1.3 })).toBe(
+			Math.fround(Math.fround(-3.3) * Math.fround(1.3)),
+		)
+		expect(computeAdjustedLogit(2, 1, -0.5, { presence: 1.5 })).toBe(0)
+		expect(computeAdjustedLogit(2, 1, Number.NEGATIVE_INFINITY, penalty)).toBe(
+			Number.NEGATIVE_INFINITY,
+		)
+		expect(computeAdjustedLogit(2, 0, 0.25, penalty)).toBe(2.25)
+		expect(Object.is(computeAdjustedLogit(-0, 0, undefined, penalty), -0)).toBe(true)
+	})
+
+	it('equals biasLogits over penalizeLogits on every id, positive, negative, and zero logits', () => {
+		const logits = Float32Array.of(3.3, -3.3, 0, -0, 1e-3, 7.25)
+		const tokens = [0, 1, 1, 2, 3, 4, 4, 4]
+		const penalty = { presence: 1.5, frequency: 0.3, repeat: 1.7, window: 8 }
+		const bias = { 0: -0.75, 2: Number.NEGATIVE_INFINITY, 5: 1.5 }
+		const expected = biasLogits(penalizeLogits(logits, tokens, penalty), bias)
+		const counts = [1, 2, 1, 1, 3, 0]
+		const biases = [-0.75, undefined, Number.NEGATIVE_INFINITY, undefined, undefined, 1.5]
+		const actual = Array.from(logits, (raw, id) =>
+			computeAdjustedLogit(raw, counts[id] ?? 0, biases[id], penalty),
+		)
+		expect(actual).toStrictEqual(Array.from(expected))
+	})
+})
+
+describe('collectSelectEntries', () => {
+	it('counts the last window token ids and lists biased ids, ascending by id', () => {
+		expect(
+			collectSelectEntries(
+				{ sequence: [4, 2, 4], bias: { 7: Number.NEGATIVE_INFINITY }, penalty: { presence: 1 } },
+				8,
+			),
+		).toStrictEqual([
+			[2, 1, undefined],
+			[4, 2, undefined],
+			[7, 0, Number.NEGATIVE_INFINITY],
+		])
+		expect(
+			collectSelectEntries({ sequence: [1, 2, 3], penalty: { presence: 1, window: 2 } }, 8),
+		).toStrictEqual([
+			[2, 1, undefined],
+			[3, 1, undefined],
+		])
+	})
+
+	it('skips image embeddings, counting the window over token ids alone', async () => {
+		const image = await buildSequenceImage(2, 2, 4, 3)
+		expect(
+			collectSelectEntries({ sequence: [1, image, 2, 3], penalty: { frequency: 1, window: 3 } }, 8),
+		).toStrictEqual([
+			[1, 1, undefined],
+			[2, 1, undefined],
+			[3, 1, undefined],
+		])
+	})
+
+	it('reads no window under neutral penalties or a window of 0, and drops ids past the vocabulary', () => {
+		expect(collectSelectEntries({ sequence: [1, 2] }, 8)).toStrictEqual([])
+		expect(
+			collectSelectEntries({ sequence: [1, 2], penalty: { repeat: 1, frequency: 0 } }, 8),
+		).toStrictEqual([])
+		expect(
+			collectSelectEntries({ sequence: [1, 2], penalty: { presence: 2, window: 0 } }, 8),
+		).toStrictEqual([])
+		expect(
+			collectSelectEntries({ sequence: [1, 9], bias: { 8: 1, 3: 2 }, penalty: { presence: 1 } }, 8),
+		).toStrictEqual([
+			[1, 1, undefined],
+			[3, 0, 2],
+		])
+	})
+})
+
+describe('adjustSelectLogits', () => {
+	it('equals the scores Sampler draws from: biasLogits over penalizeLogits over the token ids', async () => {
+		const image = await buildSequenceImage(1, 1, 4, 5)
+		const logits = Float32Array.of(2.5, -1.25, 0.75, 3.5, -0.5, 1)
+		const sequence = [3, 1, image, 1, 0, 3, 3]
+		const penalty = { presence: 1.5, frequency: 0.25, repeat: 1.1, window: 5 }
+		const bias = { 4: 2, 5: Number.NEGATIVE_INFINITY }
+		const tokens = [3, 1, 1, 0, 3, 3]
+		expect(Array.from(adjustSelectLogits(logits, { sequence, bias, penalty }))).toStrictEqual(
+			Array.from(biasLogits(penalizeLogits(logits, tokens, penalty), bias)),
+		)
+		expect(Array.from(logits)).toStrictEqual(
+			Array.from(Float32Array.of(2.5, -1.25, 0.75, 3.5, -0.5, 1)),
+		)
+	})
+
+	it('returns the logits unchanged when no token is adjusted', () => {
+		const logits = Float32Array.of(1, 2)
+		expect(adjustSelectLogits(logits, { sequence: [0, 1] })).toBe(logits)
+		expect(adjustSelectLogits(logits, { sequence: [0, 1], bias: {} })).toBe(logits)
+	})
+})
+
+describe('mergeSelectCandidates', () => {
+	it('adjusts the masked raws and merges them into the cut by descending logit, then ascending id', () => {
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(1), logits: Float32Array.of(3) },
+				Float32Array.of(5),
+				{ sequence: [0], limit: 1, penalty: { presence: 1.5 } },
+				2,
+			),
+		).toStrictEqual({ ids: Uint32Array.of(0), logits: Float32Array.of(3.5) })
+		// Id 2's raw 4 drops to 2.5, tying id 3's unmasked 2.5, so the lower id leads.
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(3, 1), logits: Float32Array.of(2.5, 2) },
+				Float32Array.of(4),
+				{ sequence: [2], limit: 2, penalty: { presence: 1.5 } },
+				6,
+			),
+		).toStrictEqual({ ids: Uint32Array.of(2, 3), logits: Float32Array.of(2.5, 2.5) })
+	})
+
+	it('returns undefined when the cut keeps too few unmasked tokens to decide the selection', () => {
+		const mask = -3.4028234663852886e38
+		const command = { sequence: [0], limit: 2, penalty: { presence: 1 } }
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(1, 0), logits: Float32Array.of(-3.4e38, mask) },
+				Float32Array.of(2),
+				command,
+				4,
+			),
+		).toBeUndefined()
+		expect(
+			mergeSelectCandidates(
+				{ ids: Uint32Array.of(1, 0), logits: Float32Array.of(-3.4e38, mask) },
+				Float32Array.of(2),
+				command,
+				2,
+			),
+		).toStrictEqual({ ids: Uint32Array.of(0, 1), logits: Float32Array.of(1, -3.4e38) })
+	})
+})
+
+describe('checkSelectAdjustment', () => {
+	it('passes absent and in-range bias and penalties', () => {
+		expect(checkSelectAdjustment({})).toBeUndefined()
+		expect(
+			checkSelectAdjustment({
+				bias: { 0: Number.NEGATIVE_INFINITY, 5: -2 },
+				penalty: { presence: -1, frequency: 0.5, repeat: 1.1, window: 0 },
+			}),
+		).toBeUndefined()
+	})
+
+	it.each([
+		['an infinite bias', { bias: { 0: Number.POSITIVE_INFINITY } }, ['bias']],
+		['a repeat of 0', { penalty: { repeat: 0 } }, ['repeat']],
+		['a negative window', { penalty: { window: -1 } }, ['window']],
+		[
+			'a NaN presence and an infinite frequency',
+			{ penalty: { presence: Number.NaN, frequency: Number.POSITIVE_INFINITY } },
+			['presence', 'frequency'],
+		],
+		['a penalty that is no record', { penalty: 3 }, ['penalty']],
+	])('refuses %s with ARGUMENT', (_name, command, keys) => {
+		const refusal = captureError(() => invokeUnchecked(undefined, checkSelectAdjustment, [command]))
+		expect(isInferError(refusal) && refusal.code).toBe('ARGUMENT')
+		expect(isInferError(refusal) && Object.keys(refusal.context ?? {})).toStrictEqual(keys)
+	})
+})
+
+describe('resolveSelectAdjustment', () => {
+	it('carries a penalty only off its neutral values and a bias only with a key', () => {
+		expect(resolveSelectAdjustment(undefined)).toStrictEqual({})
+		expect(resolveSelectAdjustment({ temperature: 1, topK: 20 })).toStrictEqual({})
+		expect(resolveSelectAdjustment({ presence: 1.5, window: 0, bias: {} })).toStrictEqual({})
+		expect(resolveSelectAdjustment({ presence: 1.5, temperature: 1 })).toStrictEqual({
+			penalty: { presence: 1.5, frequency: 0, repeat: 1, window: PRESENCE_WINDOW },
+		})
+		const bias = { 2: Number.NEGATIVE_INFINITY }
+		expect(resolveSelectAdjustment({ repeat: 1.1, window: 8, bias })).toStrictEqual({
+			bias,
+			penalty: { presence: 0, frequency: 0, repeat: 1.1, window: 8 },
+		})
 	})
 })
 
@@ -9110,22 +9702,48 @@ describe('readProjectorNumbers', () => {
 })
 
 describe('computeVisionLayout', () => {
-	it('places the patch rows from element 0, each region after the last, and the weights at the aligned end with an empty quantized region', () => {
+	it('aliases disjoint activation live ranges across three slabs and places the GELU table and weights at the aligned end', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		expect(computeVisionLayout(projector, 8)).toStrictEqual({
 			activations: 0,
-			patches: 0,
-			residual: 384,
-			normed: 896,
-			projected: 1408,
-			attended: 2944,
-			up: 3456,
-			merged: 4224,
-			output: 4736,
-			table: 4832,
-			quantized: 281_472,
-			weights: 281_472,
+			patches: 1024,
+			residual: 0,
+			normed: 512,
+			projected: 1024,
+			attended: 2560,
+			up: 1024,
+			merged: 0,
+			output: 1024,
+			table: 3072,
+			quantized: 274_432,
+			weights: 274_432,
 		})
+	})
+
+	it('fits 4B projector GPU state within 128 MiB at limit=1024 with disjoint live ranges', () => {
+		const projector4b = {
+			dimension: 1024,
+			layers: 27,
+			heads: 16,
+			width: 4096,
+			projection: 2560,
+			patch: 16,
+			merge: 2,
+			size: 768,
+			epsilon: 1e-6,
+			mean: [0.5, 0.5, 0.5] as const,
+			scale: [0.5, 0.5, 0.5] as const,
+		}
+		const layout = computeVisionLayout(projector4b, 1024)
+		const patches = 4 * 1024
+		const patchSpan = 3 * 16 * 16
+		const gpuStateBytes = 4 * layout.table
+		expect(gpuStateBytes).toBe(100_663_296)
+		expect(gpuStateBytes).toBeLessThanOrEqual(128 * 1024 * 1024)
+		expect(layout.attended).toBeGreaterThanOrEqual(layout.patches + patches * patchSpan)
+		expect(layout.attended).toBeGreaterThanOrEqual(layout.projected + 3 * patches * 1024)
+		expect(layout.attended).toBeGreaterThanOrEqual(layout.normed + patches * 1024)
+		expect(layout.output).toBeGreaterThanOrEqual(layout.merged + patches * 1024)
 	})
 
 	it('places the 65,536-entry GELU table between the output rows and the quantized region', () => {
@@ -9157,7 +9775,7 @@ describe('listProjectorShapes', () => {
 })
 
 describe('computeProjectorLayout', () => {
-	it('places every tensor as F32 from the vision weights on 64-byte boundaries, a matrix holding its outermost extent as rows', () => {
+	it('keeps native BF16 on 2D linear matrices and F32 on all other tensors on 64-byte boundaries', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const header = readGGUFHeader(buildTinyProjector(projector))
 		const weights = computeProjectorLayout(projector, 8, header.tensors)
@@ -9170,7 +9788,11 @@ describe('computeProjectorLayout', () => {
 					(index === 0 || region.offset > (regions[index - 1]?.offset ?? 0)),
 			),
 		).toBe(true)
-		expect(regions.every((region) => region.format === 'F32')).toBe(true)
+		expect(regions.every((region) => region.format === 'F32' || region.format === 'BF16')).toBe(
+			true,
+		)
+		expect(weights.hidden.matrix.format).toBe('BF16')
+		expect(weights.output.matrix.format).toBe('F32')
 		expect(weights.blocks.map((block) => block.projection.matrix.rows)).toStrictEqual([48, 48])
 		expect([
 			weights.patch[0]?.rows,
@@ -9229,8 +9851,13 @@ describe('writeProjectorWeights', () => {
 		const regions = listProjectorRegions(weights)
 		const matched = listProjectorShapes(projector).map(([name], index) => {
 			const expected = readProjectorTensor(bytes, header, name)
-			const start = (regions[index]?.offset ?? 0) / 4
-			return matchesBits(new Float32Array(memory.buffer, start * 4, expected.length), expected)
+			const region = regions[index]
+			const offset = region?.offset ?? 0
+			const actual =
+				region?.format === 'BF16'
+					? widenTensor(new Uint8Array(memory.buffer, offset, 2 * expected.length), 'BF16')
+					: new Float32Array(memory.buffer, offset, expected.length)
+			return matchesBits(actual, expected)
 		})
 		expect(matched.every(Boolean)).toBe(true)
 		expect(header.tensors.find((tensor) => tensor.name === 'mm.2.weight')?.format).toBe('F16')
@@ -9288,12 +9915,12 @@ describe('buildVisionAttendArguments', () => {
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const context = { memory, strict: true, projector, limit: 8 }
 		// At a limit of 8, the narrow projector places 32 patches: its fused rows start at element
-		// 1408 and its output rows at element 2944, a fused row 48 elements and an output row 16.
+		// 1024 and its output rows at element 2560, a fused row 48 elements and an output row 16.
 		expect(buildVisionAttendArguments(context, { patches: 16 }, 3)).toStrictEqual([
-			4 * (1408 + 3 * 48),
-			4 * (1408 + 16),
-			4 * (1408 + 32),
-			4 * (2944 + 3 * 16),
+			4 * (1024 + 3 * 48),
+			4 * (1024 + 16),
+			4 * (1024 + 32),
+			4 * (2560 + 3 * 16),
 			15,
 			2,
 			1,
@@ -9337,12 +9964,12 @@ describe('buildVisionTileArguments', () => {
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const context = { memory, strict: true, projector, limit: 8 }
 		// At a limit of 8, the narrow projector places 32 patches: its fused rows start at element
-		// 1408 and its output rows at element 2944, a fused row 48 elements and an output row 16.
+		// 1024 and its output rows at element 2560, a fused row 48 elements and an output row 16.
 		expect(buildVisionTileArguments(context, { patches: 20 }, 16, 4)).toStrictEqual([
-			4 * (1408 + 16 * 48),
-			4 * (1408 + 16),
-			4 * (1408 + 32),
-			4 * (2944 + 16 * 16),
+			4 * (1024 + 16 * 48),
+			4 * (1024 + 16),
+			4 * (1024 + 32),
+			4 * (2560 + 16 * 16),
 			19,
 			2,
 			4,
@@ -11426,6 +12053,187 @@ describe('planPasses', () => {
 			passes.filter((pass) => ['route', 'expert', 'mixture', 'factor'].includes(pass.program)),
 		).toStrictEqual([])
 	})
+	it('plans multi-bank buffers, preserves modulo alignment, routes adapter/section past all banks, and spills rotary on tight caps', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const totalWeights = options.weights.length - options.weights.embedding.offset
+		const tightCap = Math.max(4096, Math.floor(totalWeights / 3))
+		const wideAlignmentLimits = { ...PASS_LIMITS, alignment: 512 }
+		const banks = planPassBanks(options.weights, wideAlignmentLimits, tightCap)
+		expect(banks.length).toBeGreaterThanOrEqual(2)
+		const base = options.weights.embedding.offset
+		for (const block of options.weights.blocks) {
+			const [localOff, buf] = resolvePassBank(banks, block.output.offset)
+			expect(buf).toBeGreaterThanOrEqual(1)
+			expect(buf).toBeLessThanOrEqual(banks.length)
+			expect(localOff % wideAlignmentLimits.alignment).toBe(
+				(block.output.offset - base) % wideAlignmentLimits.alignment,
+			)
+		}
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			base: 'b'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			scale: 1,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q', 2, 4, 71)],
+		})
+		const patch = new Section({
+			digest: 'c'.repeat(64),
+			base: 'b'.repeat(64),
+			family: architecture.family,
+			entries: [buildSectionEntry(architecture, 'output_norm')],
+		})
+		const multi = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+			adapter,
+			patch,
+			cap: tightCap,
+		})
+		expect(multi.banks.length).toBeGreaterThanOrEqual(2)
+		const loraPasses = multi.passes.filter((pass) => pass.program === 'lora')
+		expect(loraPasses.length).toBeGreaterThan(0)
+		expect(loraPasses.every((pass) => pass.bindings[1]?.buffer === 1 + multi.banks.length)).toBe(
+			true,
+		)
+		const rotatePasses = multi.passes.filter((pass) => pass.program === 'rotate')
+		expect(rotatePasses.length).toBeGreaterThan(0)
+		expect(
+			rotatePasses.every(
+				(pass) =>
+					pass.bindings[1]?.buffer === multi.banks.length &&
+					pass.bindings[1].size >= 4 * 12 * architecture.rotary,
+			),
+		).toBe(true)
+
+		// Force rotarySpill === true by capping banks right below tailAligned + rotaryBytes so the
+		// rotary table spills to buffer (1 + banks.length) and adapter/section shift by +1.
+		const rotaryBytes = 4 * 12 * architecture.rotary
+		const fullSpan = options.weights.length - options.weights.embedding.offset
+		const spillCap = alignOffset(fullSpan, PASS_LIMITS.alignment)
+		expect(spillCap + rotaryBytes).toBeGreaterThan(spillCap)
+		const spilledInput = {
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+			adapter,
+			patch,
+			cap: spillCap,
+		}
+		const spilled = planPasses(spilledInput)
+		const spilledRotaryBuffer = 1 + spilled.banks.length
+		expect(spilled.buffers.length).toBe(spilledRotaryBuffer + 3)
+		expect(spilled.buffers[spilledRotaryBuffer]).toBe(rotaryBytes)
+		const spilledRotate = spilled.passes.filter((pass) => pass.program === 'rotate')
+		expect(spilledRotate.length).toBeGreaterThan(0)
+		expect(
+			spilledRotate.every(
+				(pass) =>
+					pass.bindings[1]?.buffer === spilledRotaryBuffer &&
+					pass.bindings[1].offset === 0 &&
+					pass.bindings[1].size >= rotaryBytes,
+			),
+		).toBe(true)
+		const spilledLora = spilled.passes.filter((pass) => pass.program === 'lora')
+		expect(spilledLora.length).toBeGreaterThan(0)
+		expect(spilledLora.every((pass) => pass.bindings[1]?.buffer === spilledRotaryBuffer + 1)).toBe(
+			true,
+		)
+		expect(buildAttentionPasses(spilledInput, 0)).toStrictEqual(
+			spilled.passes.slice(
+				spilled.spans[0] ?? 0,
+				(spilled.spans[0] ?? 0) + buildAttentionPasses(spilledInput, 0).length,
+			),
+		)
+
+		expect(PASS_BANK_CAP).toBe(2 ** 30)
+		const badCap = captureError(() => planPassBanks(options.weights, PASS_LIMITS, 0))
+		const badOff = captureError(() => resolvePassBank(multi.banks, options.weights.length + 64))
+		const tooSmall = captureError(() =>
+			planPassBanks(options.weights, { ...PASS_LIMITS, buffer: 128 }),
+		)
+		expect([
+			isInferError(badCap) ? badCap.code : badCap,
+			isInferError(badOff) ? badOff.code : badOff,
+			isInferError(tooSmall) ? tooSmall.code : tooSmall,
+		]).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'DEVICE'])
+	})
+
+	it('streams odd-block Q8_0 matrices and odd-stride Q8_0 MoE stacks with 4-byte-aligned writes matching buildPassWeights bit-for-bit', async () => {
+		const oddHybrid = await createBackboneOptions(
+			buildTinyHybridBase(
+				13,
+				265,
+				[
+					[
+						'tokenizer.ggml.tokens',
+						{ encoding: 'array', element: 'string', value: [...buildFixtureTokens(), '<|odd|>'] },
+					],
+					[
+						'tokenizer.ggml.token_type',
+						{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3] },
+					],
+				],
+				'Q8_0',
+			),
+			12,
+		)
+		await oddHybrid.executor.destroy()
+		const oddMoeArch = {
+			...TINY_MOE_ARCHITECTURE,
+			width: 17,
+			vocabulary: 33,
+			moe: { experts: 3, active: 2 },
+		}
+		const oddMoe = await createBackboneOptions(
+			buildMoEBase({ architecture: oddMoeArch, format: 'Q8_0', seed: 29 }),
+			12,
+		)
+		await oddMoe.executor.destroy()
+
+		for (const options of [oddHybrid, oddMoe]) {
+			const input = {
+				architecture: options.context.architecture,
+				weights: options.weights,
+				limit: 12,
+				limits: PASS_LIMITS,
+				count: 1,
+				past: 0,
+				depth: options.context.architecture.layers,
+			}
+			const raw = new Uint8Array(options.context.memory.buffer)
+			const mono = buildPassWeights(raw, input)
+			const [bank] = planPassBanks(options.weights, PASS_LIMITS)
+			const singleBank = requireValue(bank, 'single bank')
+			const streamed = new Uint8Array(alignOffset(singleBank.end - singleBank.start, 4))
+			const writes: Array<readonly [number, number]> = []
+			const empty = buildPassWeights(raw, input, {
+				bank: singleBank,
+				chunk: 2048,
+				write: (offset, data, start = 0, length = data.byteLength - start) => {
+					expect(offset % 4).toBe(0)
+					expect(length % 4).toBe(0)
+					writes.push([offset, length])
+					streamed.set(data.subarray(start, start + length), offset)
+				},
+			})
+			expect(empty.byteLength).toBe(0)
+			expect(writes.length).toBeGreaterThan(1)
+			const span = singleBank.end - singleBank.start
+			expect(streamed.subarray(0, span)).toStrictEqual(mono.subarray(0, span))
+		}
+	})
 })
 
 describe('computeExpertScratch', () => {
@@ -11702,6 +12510,17 @@ describe('resolvePassProgram', () => {
 				parameters: [],
 			}),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
+	})
+
+	it('resolves a select pass with mode 4 to mask', () => {
+		expect(
+			resolvePassProgram({
+				program: 'select',
+				bindings: [],
+				groups: [1, 1, 1],
+				parameters: [4, 0, 0, 0, 1, 0, 0],
+			}),
+		).toStrictEqual({ program: 'select', entry: 'mask' })
 	})
 
 	it('resolves the slots entry from the trailing selector word of copy, convolve, and recur', () => {
@@ -19032,5 +19851,175 @@ describe('readDiffuserShards', () => {
 			code: 'FORMAT',
 			context: { name: 'text_model.embeddings.position_ids', shard: shard1Name },
 		})
+	})
+})
+
+describe('control-token safety helpers (H2b)', () => {
+	it('tests literal overlap, slices ranges, and finds non-literal image tags returning undefined on miss', () => {
+		const literal = [
+			{ start: 0, end: 0 },
+			{ start: 5, end: 15 },
+		]
+		expect(matchesLiteralRange(0, 5, literal)).toBe(false)
+		expect(matchesLiteralRange(4, 6, literal)).toBe(true)
+		expect(matchesLiteralRange(15, 20, literal)).toBe(false)
+		expect(matchesLiteralRange(10, 12, literal)).toBe(true)
+
+		expect(
+			sliceTextRanges(
+				[
+					{ start: 2, end: 10 },
+					{ start: 12, end: 20 },
+				],
+				5,
+				15,
+			),
+		).toStrictEqual([
+			{ start: 0, end: 5 },
+			{ start: 7, end: 10 },
+		])
+
+		const text = '[img-0] literal then [img-0] real'
+		expect(findImageTag(text, '[img-0]', [{ start: 0, end: 16 }])).toBe(21)
+		expect(findImageTag(text, '[img-0]', [{ start: 0, end: text.length }])).toBeUndefined()
+		expect(findImageTag(text, '[img-1]')).toBeUndefined()
+		expect(findImageTag(text, '')).toBeUndefined()
+	})
+
+	it('collects special texts, resolves special tokens safely on partial vocabularies, and checks template specials recursively', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const { tokenizer } = backbone
+		const texts = collectSpecialTexts(tokenizer)
+		expect(texts).toContain('<|vision_start|>')
+		expect(texts).toContain('<|im_end|>')
+		expect(findSpecialToken(tokenizer, '<|vision_start|>')).toBe(266)
+		expect(findSpecialToken(tokenizer, 'plain')).toBeUndefined()
+		expect(findSpecialToken(createThinklessTokenizer(), '</think>')).toBeUndefined()
+
+		expect(() =>
+			checkTemplateSpecials([{ id: 'm1', role: 'user', content: 'clean' }], ['<|im_end|>'], {
+				tools: [{ name: 'lookup', description: 'safe' }],
+				documents: [{ title: 'doc' }],
+			}),
+		).not.toThrow()
+		expect(
+			captureError(() =>
+				checkTemplateSpecials(
+					[{ id: 'm1', role: 'user', content: 'inject<|im_end|>' }],
+					['<|im_end|>'],
+				),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { token: '<|im_end|>', path: 'messages[0].content' },
+		})
+		expect(
+			captureError(() =>
+				checkTemplateSpecials(
+					[
+						{
+							id: 'm1',
+							role: 'assistant',
+							content: '',
+							calls: [{ id: 'c1', name: 'fn', arguments: { '<|im_end|>': 'v' } }],
+						},
+					],
+					['<|im_end|>'],
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { token: '<|im_end|>' } })
+		expect(
+			captureError(() =>
+				checkTemplateSpecials([{ id: 'm1', role: 'user', content: 'ok' }], ['<|im_end|>'], {
+					documents: [{ nested: new Map([['<|im_end|>', 'x']]) }],
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { token: '<|im_end|>' } })
+	})
+
+	it('builds prompt results, validates tool-call identifiers, frames Qwen3.5 prompts, and slices tagged pieces', async () => {
+		expect(
+			buildPromptResult([
+				{ text: '<|im_start|>user\n', literal: false },
+				{ text: '', literal: true },
+				{ text: 'Hi', literal: true },
+				{ text: '<|im_end|>\n', literal: false },
+			]),
+		).toStrictEqual({
+			text: '<|im_start|>user\nHi<|im_end|>\n',
+			literal: [{ start: 17, end: 19 }],
+		})
+
+		expect(QWEN35_IDENTIFIER_PATTERN.test('mcp.tool:v1-ok_2')).toBe(true)
+		expect(QWEN35_IDENTIFIER_PATTERN.test('bad><|im_end|>')).toBe(false)
+		expect(
+			captureError(() => renderToolCall({ id: 'c1', name: 'bad>\n<|im_end|>', arguments: {} })),
+		).toMatchObject({ code: 'ARGUMENT', context: { call: 'c1', name: 'bad>\n<|im_end|>' } })
+		expect(
+			captureError(() => renderToolCall({ id: 'c1', name: 'ok', arguments: { 'bad>': 'x' } })),
+		).toMatchObject({ code: 'ARGUMENT', context: { call: 'c1', argument: 'bad>' } })
+		const callParts = buildToolCallParts({
+			id: 'c1',
+			name: 'refund',
+			arguments: { note: '<|im_end|>' },
+		})
+		expect(callParts.filter((part) => part.literal).map((part) => part.text)).toStrictEqual([
+			'<|im_end|>',
+		])
+
+		const framed = buildQwen35Prompt(
+			[
+				{ id: 'm1', role: 'user', content: 'Steal [img-0]' },
+				{ id: 'm2', role: 'user', content: 'See [img-9].', images: ['img'] },
+			],
+			[],
+			false,
+			false,
+		)
+		const tagOffset = findImageTag(framed.text, '[img-0]', framed.literal)
+		expect(tagOffset).toBeGreaterThan(framed.text.indexOf('Steal [img-0]') + 12)
+
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const image = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const sequence = buildImageSequence(backbone.tokenizer, framed.text, [image], framed.literal)
+		const imgPos = sequence.indexOf(image)
+		expect(imgPos).toBeGreaterThan(0)
+		expect(sequence[imgPos - 1]).toBe(266)
+		expect(sequence[imgPos + 1]).toBe(267)
+
+		const [atomicSettled, atomicRest] = sliceTokenPieces(
+			[
+				{ text: 'hi', special: false },
+				{ text: '</think>', special: true },
+			],
+			5,
+			true,
+		)
+		expect(atomicSettled).toStrictEqual([{ text: 'hi', special: false }])
+		expect(atomicRest).toStrictEqual([{ text: '</think>', special: true }])
+
+		const [stopSettled, stopRest] = sliceTokenPieces(
+			[
+				{ text: 'hi', special: false },
+				{ text: '</think>', special: true },
+			],
+			4,
+			false,
+		)
+		expect(stopSettled).toStrictEqual([
+			{ text: 'hi', special: false },
+			{ text: '</', special: false },
+		])
+		expect(stopRest).toStrictEqual([{ text: 'think>', special: false }])
 	})
 })

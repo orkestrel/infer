@@ -99,6 +99,7 @@ import type {
 	ThreadProgram,
 	ThreadSetup,
 	TokenSpan,
+	TokenizerEncodeOptions,
 	TokenizerInterface,
 	TrainPlan,
 	UNetArchitecture,
@@ -187,6 +188,7 @@ import {
 	LLAMA_TENSORS,
 	MEMORY_PAGE,
 	readArchitecture,
+	readCheckpoint,
 	readGGUFHeader,
 	readSafetensors,
 	THREAD_FAULT_RECORDER,
@@ -347,6 +349,17 @@ export function readPNGFixture(url: string): Uint8Array {
 	if (bytes === undefined) throw new Error(`The PNG fixture URL ${url.slice(0, 40)} is not base64.`)
 	return bytes
 }
+
+/**
+ * Holds a 1x1 GIF89a file whose one pixel is red (`[255, 0, 0]`), in base64: a two-entry global
+ * color table, a graphic control extension, and one LZW image block.
+ */
+export const GIF_PIXEL_FILE = 'R0lGODlhAQABAIAAAP8AAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw=='
+
+/**
+ * Holds the 1x1 lossless WebP (VP8L) file Google's WebP FAQ gives for feature detection, in base64.
+ */
+export const WEBP_PIXEL_FILE = 'UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=='
 
 /** Describes one metadata entry of a hand-written GGUF file: its key, its encoding, its payload. */
 export interface HandEntry {
@@ -5687,10 +5700,11 @@ export function createRoundlessForward(inner: ForwardInterface): ForwardInterfac
 
 /**
  * Wraps a `KernelForward` with `select`, `advance`, selection-aware `verify`, and selection-aware
- * `batch`, recording each call's operation, past row, count, and requested selection limit.
+ * `batch`, recording each call's operation, past row, count, and requested selection limit, and
+ * each `select` command whole.
  *
  * @param inner - The real CPU forward
- * @returns The selectable, batchable forward wrapper and its call recorder
+ * @returns The selectable, batchable forward wrapper, its call recorder, and its select recorder
  */
 export function createSelectionForward(inner: KernelForward): {
 	readonly forward: BatchForwardInterface & SelectForwardInterface
@@ -5702,7 +5716,9 @@ export function createSelectionForward(inner: KernelForward): {
 			selection: number | undefined,
 		]
 	>
+	readonly commands: RecorderInterface<readonly [command: SelectCommand]>
 } {
+	const commands = createRecorder<readonly [command: SelectCommand]>()
 	const calls =
 		createRecorder<
 			readonly [
@@ -5714,6 +5730,7 @@ export function createSelectionForward(inner: KernelForward): {
 		>()
 	return {
 		calls,
+		commands,
 		forward: {
 			embed: (command: EmbedCommand) => inner.embed(command),
 			predict: (command: PredictCommand) => inner.predict(command),
@@ -5723,12 +5740,8 @@ export function createSelectionForward(inner: KernelForward): {
 			section: (command) => inner.section(command),
 			select: async (command: SelectCommand): Promise<SelectResult> => {
 				calls.handler('select', command.past, command.limit, command.limit)
-				const logits = await inner.predict(command)
-				const top = computeTopK(logits, command.limit)
-				return {
-					ids: Uint32Array.from(top),
-					logits: Float32Array.from(top.map((id) => logits[id] ?? 0)),
-				}
+				commands.handler(command)
+				return inner.select(command)
 			},
 			advance: async (command: AdvanceCommand): Promise<AdvanceResult> => {
 				calls.handler('advance', command.past, command.count, 1)
@@ -8257,6 +8270,24 @@ export const SAMPLER_GREEDY_CASES: readonly SamplerCase[] = Object.freeze([
 ])
 
 /**
+ * Lists the sampler options a device selection with `bias` and `penalty` must match `Sampler` on:
+ * Ollama's Qwen3.5 defaults, frequency and repeat penalties greedy and sampled, a narrow window,
+ * and finite biases beside a presence penalty.
+ */
+export const SELECT_PENALTY_CASES: ReadonlyArray<readonly [name: string, options: SamplerOptions]> =
+	Object.freeze([
+		['the Qwen3.5 defaults', { presence: 1.5, temperature: 1, topK: 20, topP: 0.95, seed: 7 }],
+		['a greedy frequency penalty', { frequency: 0.75, temperature: 0 }],
+		['a sampled repeat penalty', { repeat: 1.7, temperature: 0.8, topK: 8, seed: 11 }],
+		['a greedy repeat penalty', { repeat: 3, temperature: 0 }],
+		['a narrow window', { presence: 4, window: 2, temperature: 0 }],
+		[
+			'finite biases beside a presence penalty',
+			{ presence: 0.5, bias: { 5: 2.5, 200: -1 }, temperature: 1, topK: 4, seed: 3 },
+		],
+	])
+
+/**
  * Lists the chain's fixtures: each draws once with a seed of `SAMPLER_SEEDS`, and each name states
  * what a wrong order of steps or a wrong tie rule returns instead.
  */
@@ -9695,6 +9726,153 @@ export function buildTinyDrafterFile(seed = 29): Uint8Array<ArrayBuffer> {
 		],
 	])
 	return buildGGUF(metadata, records, data)
+}
+
+/**
+ * Builds a matched tiny inline-MTP bundle sharing the same base `token_embd.weight` between a
+ * combined model+MTP file (`blk.0..3.*` + `blk.4.*`) and a standalone draft file (`blk.4.*` only),
+ * keeping backbone `output_norm.weight` distinct from `blk.4.nextn.shared_head_norm.weight`.
+ *
+ * @param baseSeed - Seed for the base decoder weights; default: 13
+ * @param draftSeed - Seed for the 15 inline MTP block tensors; default: 29
+ * @returns The base file, combined inline file, matched standalone draft file, and embedding bytes
+ */
+export function buildTinyInlineDrafterBundle(
+	baseSeed = 13,
+	draftSeed = 29,
+): {
+	readonly base: Uint8Array<ArrayBuffer>
+	readonly combined: Uint8Array<ArrayBuffer>
+	readonly standalone: Uint8Array<ArrayBuffer>
+	readonly tokenEmbeddingBytes: number
+} {
+	const base = buildTinyHybridBase(baseSeed)
+	const draft = buildTinyDrafterFile(draftSeed)
+	const baseHeader = readGGUFHeader(base)
+	const draftHeader = readGGUFHeader(draft)
+	const draftBlockTensors = draftHeader.tensors.filter((tensor) => tensor.name.startsWith('blk.4.'))
+	const baseEmbedding = requireValue(
+		baseHeader.tensors.find((tensor) => tensor.name === 'token_embd.weight'),
+		'base token_embd.weight',
+	)
+	const baseNorm = requireValue(
+		baseHeader.tensors.find((tensor) => tensor.name === 'output_norm.weight'),
+		'base output_norm.weight',
+	)
+	const metadata = new Map<string, GGUFValue>([
+		...baseHeader.metadata,
+		['qwen35.block_count', { encoding: 'uint32', value: 5 }],
+		['qwen35.nextn_predict_layers', { encoding: 'uint32', value: 1 }],
+		[
+			'qwen35.attention.recurrent_layers',
+			{ encoding: 'array', element: 'bool', value: [true, true, true, false, false] },
+		],
+	])
+	const combinedParts = [
+		...baseHeader.tensors.map((tensor) => ({
+			tensor,
+			bytes: base.subarray(
+				baseHeader.offset + tensor.offset,
+				baseHeader.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		})),
+		...draftBlockTensors.map((tensor) => ({
+			tensor,
+			bytes: draft.subarray(
+				draftHeader.offset + tensor.offset,
+				draftHeader.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		})),
+	]
+	const combinedBuilt = combinedParts.reduce<{
+		readonly records: readonly GGUFTensor[]
+		readonly chunks: readonly Uint8Array[]
+		readonly cursor: number
+	}>(
+		(acc, part) => {
+			const aligned = alignOffset(acc.cursor, GGUF_ALIGNMENT)
+			const pad = aligned - acc.cursor
+			return {
+				records: [...acc.records, { ...part.tensor, offset: aligned }],
+				chunks:
+					pad > 0 ? [...acc.chunks, new Uint8Array(pad), part.bytes] : [...acc.chunks, part.bytes],
+				cursor: aligned + part.bytes.byteLength,
+			}
+		},
+		{ records: [], chunks: [], cursor: 0 },
+	)
+	const standaloneParts = [
+		{
+			tensor: baseNorm,
+			bytes: base.subarray(
+				baseHeader.offset + baseNorm.offset,
+				baseHeader.offset + baseNorm.offset + computeTensorBytes(baseNorm),
+			),
+		},
+		{
+			tensor: baseEmbedding,
+			bytes: base.subarray(
+				baseHeader.offset + baseEmbedding.offset,
+				baseHeader.offset + baseEmbedding.offset + computeTensorBytes(baseEmbedding),
+			),
+		},
+		...draftBlockTensors.map((tensor) => ({
+			tensor,
+			bytes: draft.subarray(
+				draftHeader.offset + tensor.offset,
+				draftHeader.offset + tensor.offset + computeTensorBytes(tensor),
+			),
+		})),
+	]
+	const standaloneBuilt = standaloneParts.reduce<{
+		readonly records: readonly GGUFTensor[]
+		readonly chunks: readonly Uint8Array[]
+		readonly cursor: number
+	}>(
+		(acc, part) => {
+			const aligned = alignOffset(acc.cursor, GGUF_ALIGNMENT)
+			const pad = aligned - acc.cursor
+			return {
+				records: [...acc.records, { ...part.tensor, offset: aligned }],
+				chunks:
+					pad > 0 ? [...acc.chunks, new Uint8Array(pad), part.bytes] : [...acc.chunks, part.bytes],
+				cursor: aligned + part.bytes.byteLength,
+			}
+		},
+		{ records: [], chunks: [], cursor: 0 },
+	)
+	return {
+		base,
+		combined: buildGGUF(metadata, combinedBuilt.records, joinBytes(combinedBuilt.chunks)),
+		standalone: buildGGUF(metadata, standaloneBuilt.records, joinBytes(standaloneBuilt.chunks)),
+		tokenEmbeddingBytes: computeTensorBytes(baseEmbedding),
+	}
+}
+
+/**
+ * Creates a byte source over `bytes` that records every `[offset, length]` positioned read request.
+ *
+ * @param bytes - The backing file bytes
+ * @returns The source and its recorded read ranges
+ */
+export function createTrackingSource(bytes: Uint8Array<ArrayBuffer>): {
+	readonly source: ByteSourceInterface
+	readonly reads: Array<readonly [offset: number, length: number]>
+} {
+	const inner = new MemorySource(bytes)
+	const reads: Array<readonly [offset: number, length: number]> = []
+	return {
+		reads,
+		source: {
+			get size(): number {
+				return inner.size
+			},
+			read(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+				reads.push([offset, length])
+				return inner.read(offset, length, signal)
+			},
+		},
+	}
 }
 
 /**
@@ -17201,13 +17379,14 @@ export const BATCH_SCHEDULER_MATRIX_SPOKEN: ReadonlyArray<
 	[/\bdestroy(?:ing|ed)?\b/i, ['event', 'from']],
 ])
 
-/** Records one coalesced `BatchForwardInterface.batch` call's span count, row count, readouts, and page ids. */
+/** Records one coalesced `BatchForwardInterface.batch` call's span count, row count, readouts, page ids, and writebacks. */
 export interface RecordedBatchCall {
 	readonly spans: number
 	readonly rows: number
 	readonly readouts: number
 	readonly pasts: readonly number[]
 	readonly pageIds: ReadonlyArray<readonly number[]>
+	readonly writebacks: readonly boolean[]
 }
 
 /** Holds a `BatchScheduler` test fixture with its recording forward and isolated reference `Backbone`. */
@@ -17271,6 +17450,7 @@ export function createRecordingBatchForward(forward: BatchForwardInterface): {
 					readouts,
 					pasts: command.spans.map((span) => span.past),
 					pageIds: command.spans.map((span) => span.pages.map((page) => page.id)),
+					writebacks: command.spans.map((span) => span.writeback !== false),
 				})
 				return forward.batch(command)
 			},
@@ -18552,7 +18732,7 @@ export function drawMoEWeight(seed: number, index: number, scale: number): numbe
 export function buildMoEBase(
 	options: {
 		readonly architecture?: Architecture
-		readonly format?: 'F32' | 'Q4_K'
+		readonly format?: 'F32' | 'Q4_K' | 'Q8_0'
 		readonly seed?: number
 		readonly shared?: boolean
 	} = {},
@@ -18572,7 +18752,7 @@ export function buildMoEBase(
 		{
 			name: 'token_embd.weight',
 			dimensions: [dimension, vocabulary],
-			format: format === 'Q4_K' ? 'Q4_K' : 'F32',
+			format: format === 'Q4_K' ? 'Q4_K' : format === 'Q8_0' ? 'Q8_0' : 'F32',
 			norm: false,
 			scale: 0.12,
 		},
@@ -18586,8 +18766,9 @@ export function buildMoEBase(
 	]
 	for (let layer = 0; layer < layers; layer += 1) {
 		const prefix = `blk.${layer}.`
-		const matFormat: GGUFFormat = format === 'Q4_K' ? 'Q4_K' : 'F32'
-		const downFormat: GGUFFormat = format === 'Q4_K' ? 'Q6_K' : 'F32'
+		const matFormat: GGUFFormat = format === 'Q4_K' ? 'Q4_K' : format === 'Q8_0' ? 'Q8_0' : 'F32'
+		const downFormat: GGUFFormat =
+			format === 'Q4_K' ? 'Q6_K' : format === 'Q8_0' && width % 32 === 0 ? 'Q8_0' : 'F32'
 		specs.push(
 			{
 				name: `${prefix}attn_norm.weight`,
@@ -18697,13 +18878,13 @@ export function buildMoEBase(
 					? Math.fround(1 + drawMoEWeight(tensorSeed, index, spec.scale))
 					: drawMoEWeight(tensorSeed, index, spec.scale)
 			}
-		} else if (spec.format === 'Q4_K' || spec.format === 'Q6_K') {
+		} else if (spec.format === 'Q4_K' || spec.format === 'Q6_K' || spec.format === 'Q8_0') {
 			const blockBytes = GGUF_BLOCKS[spec.format].bytes
 			const blocks = computeTensorBytes(record) / blockBytes
 			writeRandomBlocks(spec.format, payload, record.offset, blocks, tensorSeed)
-			// Clamp half-precision super-block scales into a small realistic weight range (~[-0.25, 0.25])
+			// Clamp half-precision block scales into a small realistic weight range (~[-0.25, 0.25])
 			// so quantized MoE forward tests mirror trained weights rather than 1e4 random extremes.
-			const scaleOffsets = spec.format === 'Q4_K' ? [0, 2] : [208]
+			const scaleOffsets = spec.format === 'Q4_K' ? [0, 2] : spec.format === 'Q6_K' ? [208] : [0]
 			for (let block = 0; block < blocks; block += 1) {
 				for (const at of scaleOffsets) {
 					const position = record.offset + block * blockBytes + at
@@ -19325,8 +19506,11 @@ export function createTrackedTokenizer(
 		get ends() {
 			return tokenizer.ends
 		},
-		encode(text: string): readonly number[] {
-			return tokenizer.encode(text)
+		get specials() {
+			return tokenizer.specials
+		},
+		encode(text: string, options?: TokenizerEncodeOptions): readonly number[] {
+			return tokenizer.encode(text, options)
 		},
 		decode(tokens: readonly number[]): string {
 			return tokenizer.decode(tokens)
@@ -19875,9 +20059,63 @@ export async function buildTinyHybridSafetensors(
 			shape: [4],
 			bytes: new Uint8Array(16),
 		},
-		{ name: 'mtp.fc.weight', dtype: 'F32', shape: [4], bytes: new Uint8Array(16) },
 	])
 	return { referenceBytes, weights, tokenizer, config }
+}
+
+/**
+ * Builds the `buildTinyHybridSafetensors` checkpoint with the 15 `mtp.*` tensors of a multi-token
+ * prediction block, as a Hugging Face Qwen3.5 checkpoint stores them: the block of
+ * `buildTinyDrafterFile`, its `Q8_0` matrices dequantized to F32 and each of its gains shifted by
+ * `-1`, the zero-centered form the importer shifts back.
+ *
+ * @param seed - The draft file's seed; default: 29
+ * @returns The trunk's tokenizer and config texts, the checkpoint with the block, the block's
+ * entries alone, and the draft file the block is read from
+ */
+export async function buildTinyMTPSafetensors(seed = 29): Promise<{
+	readonly weights: Uint8Array<ArrayBuffer>
+	readonly tokenizer: string
+	readonly config: string
+	readonly predictor: readonly SafetensorsEntry[]
+	readonly draft: Uint8Array<ArrayBuffer>
+}> {
+	const { weights: trunk, tokenizer, config } = await buildTinyHybridSafetensors()
+	const draft = buildTinyDrafterFile(seed)
+	const draftSource = new MemorySource(draft)
+	const header = await readGGUF(draftSource)
+	const sources = new Map(
+		listQwen35Tensors(TINY_HYBRID_ARCHITECTURE, true, 'model.language_model.', 1)
+			.slice(-15)
+			.map(([source, target]) => [target, source]),
+	)
+	const predictor: SafetensorsEntry[] = []
+	for (const tensor of header.tensors) {
+		const name = sources.get(tensor.name)
+		if (name === undefined) continue
+		const values = await readGGUFTensor(draftSource, header, tensor)
+		const stored =
+			tensor.dimensions.length === 1 ? Float32Array.from(values, (value) => value - 1) : values
+		predictor.push({
+			name,
+			dtype: 'F32',
+			shape: tensor.dimensions.toReversed(),
+			bytes: new Uint8Array(stored.buffer),
+		})
+	}
+	const kept = readCheckpoint(trunk).map((tensor): SafetensorsEntry => ({
+		name: tensor.name,
+		dtype: tensor.format,
+		shape: tensor.dimensions.toReversed(),
+		bytes: tensor.bytes,
+	}))
+	return {
+		weights: buildFixtureSafetensors([...kept, ...predictor]),
+		tokenizer,
+		config,
+		predictor,
+		draft,
+	}
 }
 
 /**

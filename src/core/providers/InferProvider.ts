@@ -14,17 +14,24 @@ import type {
 	BatchSchedulerInterface,
 	ChatFormatInterface,
 	ChatFormatOptions,
+	ChatFormatResult,
 	ChatParserInterface,
 	ChatTemplateInterface,
 	DrafterInterface,
 	EncoderInterface,
+	ImageDecodeHandler,
 	ImageEmbedding,
 	InferProviderOptions,
 	MaskInterface,
 	SamplerOptions,
 	SchemaDocument,
+	SchemaMaskState,
+	SequenceEntry,
 	ShiftOptions,
+	SpanMaskState,
+	TextRange,
 	ThinkOptions,
+	TokenPiece,
 	TokenizerInterface,
 } from '../types.js'
 import {
@@ -32,6 +39,7 @@ import {
 	createThinkSplitter,
 	ProviderAbortError,
 	THINK_CLOSE,
+	THINK_OPEN,
 } from '@orkestrel/agent'
 import { decodeBase64 } from '@orkestrel/codec'
 import { isImageError, readImageDimensions } from '@orkestrel/image'
@@ -41,6 +49,7 @@ import {
 	defaultOption,
 	isArray,
 	isBoolean,
+	isFunction,
 	isNumber,
 	isObject,
 	isRecord,
@@ -54,7 +63,13 @@ import {
 } from '@orkestrel/contract'
 import { Timeout } from '@orkestrel/timeout'
 import { compileSchemaGrammar } from '../compilers.js'
-import { INFER_MODEL_PREFIX, INFER_PROVIDER_NAME, PROVIDER_MASK_CACHE } from '../constants.js'
+import {
+	INFER_MODEL_PREFIX,
+	INFER_PROVIDER_NAME,
+	PROVIDER_MASK_CACHE,
+	QWEN35_TOOL_CLOSE,
+	QWEN35_TOOL_OPEN,
+} from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
 	buildImageSequence,
@@ -63,14 +78,19 @@ import {
 	checkProviderOptions,
 	checkProviderRequest,
 	checkSamplerOptions,
+	checkTemplateSpecials,
+	collectSpecialTexts,
 	computeCompletionUsage,
 	computeImageGrid,
 	countSequenceRows,
 	encodeImages,
+	findSpecialToken,
 	resolveProviderSampler,
+	sliceTokenPieces,
 	truncateSequence,
 } from '../helpers.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
+import { ThinkParser } from '../chats/ThinkParser.js'
 import { isThinkOptions } from '../validators.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
 import { SpanMask } from '../masks/SpanMask.js'
@@ -93,20 +113,25 @@ import { Sampler } from '../samplers/Sampler.js'
  * `stop` strings. A `BackbonePool` as the `backbone` serves concurrent calls, one backbone each.
  *
  * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
- * or JPEG files, and encodes every image of the conversation on each call, in the encoder's own
+ * or JPEG files, or also WebP and GIF files when its `decoder` option turns each file into a
+ * raster, and encodes every image of the conversation on each call, in the encoder's own
  * memory, before the generation starts. Before the first encode, it refuses a prompt that lacks an
  * image's tag, as `buildImageSequence` does, and one whose rows, each image's included, do not fit
  * the backbone's `limit`, as `checkGeneration` does.
  *
  * With a `format`, the provider admits a request's `think`, its tools, and the tool calls its
- * history holds, and passes `think` and the tools to the format's `render` and `parse`. Each settled
- * piece of text goes to the format's parser, and `stream` yields each `thinking` and `content` delta
- * the parser returns; the result's `content`, `thinking`, and `tools` are what the parser read after
- * its `stop`. Without a `format`, the provider renders with its template and its generation prompt,
+ * history holds, and renders through `format.frame` when `trust` is `false` (falling back to
+ * `checkTemplateSpecials` before `format.render` for a custom format without `frame`) or
+ * `format.render` when `trust` is `true`, passing `think` and the tools to `parse`. When `trust` is
+ * `false` and the tokenizer exposes the required special token ids, decoded pieces carry token
+ * provenance into the parser so only genuine special tokens drive channel switches (gated to match
+ * `SpanMask` phases when constrained decoding is active); otherwise settled text feeds the parser
+ * directly. Without a `format`, the provider renders with its template and its generation prompt,
  * with the texts of the tokenizer's `begin` and `end` tokens as `bos_token` and `eos_token` (passing
- * `enableThinking` when `think` is set), and routes each settled piece of text through
- * `@orkestrel/agent`'s `createThinkSplitter()` so `<think>…</think>` spans separate cleanly into
- * `thinking` and `content` deltas and join into `result.thinking` and `result.content`. When `think`
+ * `enableThinking` when `think` is set and `trust` as configured), and routes `<think>…</think>`
+ * replies through `ThinkParser` when `trust` is `false` and the tokenizer exposes `</think>` as a
+ * special token, or `@orkestrel/agent`'s `createThinkSplitter()` otherwise, so reasoning and content
+ * separate cleanly into deltas and join into `result.thinking` and `result.content`. When `think`
  * is passed as a `ThinkOptions` record, reasoning defaults to enabled and an optional non-negative
  * safe integer `limit` bounds the free-phase tokens before `SpanMask` forces `</think>` beside a
  * schema when no per-call `think` override is passed. `generate`
@@ -144,6 +169,7 @@ export class InferProvider implements ProviderInterface {
 	readonly #template: ChatTemplateInterface | undefined
 	readonly #format: ChatFormatInterface | undefined
 	readonly #encoder: EncoderInterface | undefined
+	readonly #decoder: ImageDecodeHandler | undefined
 	readonly #sampler: SamplerOptions
 	readonly #limit: number | undefined
 	readonly #stop: readonly string[]
@@ -155,6 +181,7 @@ export class InferProvider implements ProviderInterface {
 	readonly #drafter: DrafterInterface | undefined
 	readonly #truncate: boolean
 	readonly #timeout: number | undefined
+	readonly #trust: boolean
 	readonly #masks = new Map<string, SchemaMask>()
 
 	/**
@@ -162,8 +189,9 @@ export class InferProvider implements ProviderInterface {
 	 * option, or the base file's chat template, and the encoder option.
 	 *
 	 * @param options - The provider's identity, model override, backbone or scheduler, template or
-	 * format, encoder, sampler options, token cap, stop strings, reasoning defaults, replay policy,
-	 * shift or drafter settings, truncation switch, and per-call deadline
+	 * format, encoder, image decoder, sampler options, token cap, stop strings, reasoning
+	 * defaults, replay policy, shift or drafter settings, truncation switch, per-call deadline, and
+	 * trust switch
 	 */
 	constructor(options: InferProviderOptions) {
 		const resolved = resolveOptions(
@@ -185,6 +213,7 @@ export class InferProvider implements ProviderInterface {
 					(value): value is EncoderInterface =>
 						isObject(value) && 'encode' in value && 'projector' in value,
 				),
+				decoder: optionalOption((value): value is ImageDecodeHandler => isFunction(value)),
 				sampler: optionalOption((value): value is SamplerOptions => isRecord(value)),
 				limit: optionalOption(isNumber),
 				stop: optionalOption((value): value is readonly string[] => isArray(value)),
@@ -199,6 +228,7 @@ export class InferProvider implements ProviderInterface {
 				),
 				truncate: defaultOption(isBoolean, false),
 				timeout: optionalOption(isNumber),
+				trust: defaultOption(isBoolean, false),
 			} satisfies OptionFieldsFor<InferProviderOptions>,
 			{
 				door: 'InferProvider',
@@ -229,6 +259,7 @@ export class InferProvider implements ProviderInterface {
 		const backbone = resolved.backbone
 		this.#format = resolved.format
 		this.#encoder = resolved.encoder
+		this.#decoder = resolved.decoder
 		this.#template = resolved.format === undefined ? InferProvider.#compile(resolved) : undefined
 		this.#id = resolved.id
 		this.#name = resolved.name
@@ -246,6 +277,7 @@ export class InferProvider implements ProviderInterface {
 		this.#drafter = resolved.drafter
 		this.#truncate = resolved.truncate
 		this.#timeout = resolved.timeout
+		this.#trust = resolved.trust
 	}
 
 	get id(): string {
@@ -335,21 +367,44 @@ export class InferProvider implements ProviderInterface {
 		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
 		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
 		const thinkLimit = options?.think === undefined ? this.#thinkLimit : undefined
-		const mask = this.#resolveGenerationMask(schemaMask, think, thinkLimit, prefill, tokenizer)
+		const [mask, spanMask] = this.#resolveGenerationMask(
+			schemaMask,
+			think,
+			thinkLimit,
+			prefill,
+			tokenizer,
+		)
 		const settings: ChatFormatOptions = {
 			...(think === undefined ? {} : { think }),
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
 		}
-		const text =
-			format === undefined
-				? (this.#template?.render(messages, {
-						addGenerationPrompt: true,
-						...(think === undefined ? {} : { enableThinking: think }),
-					}) ?? '')
-				: format.render(messages, settings)
-		const parser = format?.parse(messages, settings)
-		const splitter = format === undefined && think === true ? createThinkSplitter() : undefined
-		this.#admit(messages, text)
+		const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, true)
+		const specials = tokenizer.specials
+		const specialThink = findSpecialToken(tokenizer, THINK_CLOSE) !== undefined
+		const specialTool =
+			findSpecialToken(tokenizer, QWEN35_TOOL_OPEN) !== undefined &&
+			findSpecialToken(tokenizer, QWEN35_TOOL_CLOSE) !== undefined
+		const idDrivenFormat =
+			format !== undefined &&
+			!this.#trust &&
+			specialThink &&
+			(spanMask !== undefined || (tools?.length ?? 0) === 0 || specialTool)
+		const idDrivenTemplate = format === undefined && think === true && !this.#trust && specialThink
+		const parser: ChatParserInterface | undefined =
+			format !== undefined
+				? format.parse(messages, settings)
+				: idDrivenTemplate
+					? new ThinkParser({
+							open: spanMask !== undefined || framed.text.trimEnd().endsWith(THINK_OPEN),
+						})
+					: undefined
+		const splitter: ThinkSplitterInterface | undefined =
+			format === undefined && think === true && !idDrivenTemplate
+				? createThinkSplitter()
+				: undefined
+		const idDriven = idDrivenFormat || idDrivenTemplate
+		const singleSpanOpen = spanMask !== undefined && spanMask.open.length === 1
+		this.#admit(messages, framed.text, framed.literal)
 		const deadline =
 			this.#timeout === undefined
 				? undefined
@@ -360,10 +415,23 @@ export class InferProvider implements ProviderInterface {
 			const embeddings = await this.#encode(messages, active)
 			// An encoder reads the signal between its blocks, so an abort in the last one resolves.
 			if (embeddings.length > 0 && active.aborted) throw new ProviderAbortError({ content: '' })
-			const built = buildImageSequence(tokenizer, text, embeddings)
+			const built = buildImageSequence(tokenizer, framed.text, embeddings, framed.literal)
 			const prompt = this.#truncate ? truncateSequence(built, this.#backbone.limit - 1) : built
 			const rows = countSequenceRows(prompt)
 			const slot = messages[0]?.id
+			const prior =
+				messages.length < 2
+					? undefined
+					: this.#renderPrior(messages.slice(0, -1), format, settings, think, tools, tokenizer)
+			// The earlier turns' tokens bound a prefix snapshot only where the prompt starts with them
+			// exactly, as token ids, and runs past them.
+			const prefix =
+				prior !== undefined &&
+				prior.length > 0 &&
+				prior.length < prompt.length &&
+				prior.every((entry, index) => typeof entry === 'number' && entry === prompt[index])
+					? prior.length
+					: undefined
 			const generation = this.#backbone.generate(
 				prompt,
 				{
@@ -373,22 +441,50 @@ export class InferProvider implements ProviderInterface {
 					...(slot === undefined ? {} : { slot }),
 					...(this.#shift === undefined ? {} : { shift: this.#shift }),
 					...(this.#drafter === undefined ? {} : { drafter: this.#drafter }),
+					...(prefix === undefined ? {} : { prefix }),
 				},
 				active,
 			)
 			const decoder = new TextDecoder()
-			const settled: string[] = []
-			const pending = { count: 0, tail: '' }
+			const steps: Array<{
+				readonly settled: string
+				readonly count: number
+				readonly tail: readonly TokenPiece[]
+				readonly span: SpanMaskState<SchemaMaskState> | undefined
+			}> = []
 			try {
 				for (;;) {
+					const previous = steps.at(-1)
+					const prevTail = previous?.tail ?? []
+					const prevCount = previous?.count ?? 0
+					const prevSpan = previous === undefined ? spanMask?.clear() : previous.span
 					const step = await generation.next()
-					if (step.done !== true) pending.count += 1
+					const count = step.done === true ? prevCount : prevCount + 1
 					const reason = step.done === true ? step.value.reason : undefined
-					const decoded =
-						step.done !== true
-							? decoder.decode(tokenizer.bytes(step.value), { stream: true })
-							: decoder.decode()
-					const combined = `${pending.tail}${decoded}`
+					const nextSpan =
+						step.done !== true && spanMask !== undefined && prevSpan !== undefined
+							? spanMask.advance(prevSpan, step.value)
+							: prevSpan
+					const spanTransition = prevSpan?.phase === 'free' && nextSpan?.phase === 'inner'
+					const isSpecial =
+						step.done !== true && (specials.has(step.value) || (singleSpanOpen && spanTransition))
+					const spanGate: 'none' | 'free' | 'transition' | 'inner' =
+						step.done === true || spanMask === undefined
+							? 'none'
+							: spanTransition
+								? 'transition'
+								: nextSpan?.phase === 'inner'
+									? 'inner'
+									: 'free'
+					const incoming = InferProvider.#decodeStep(
+						decoder,
+						tokenizer,
+						step.done === true ? undefined : step.value,
+						isSpecial,
+						spanGate,
+					)
+					const queued = [...prevTail, ...incoming]
+					const combined = queued.map((entry) => entry.text).join('')
 					const match = InferProvider.#matchStop(combined, this.#stop, this.#stopTables)
 					const settledReason = match !== undefined ? 'stop' : reason
 					const settleCount =
@@ -397,17 +493,32 @@ export class InferProvider implements ProviderInterface {
 							: settledReason !== undefined
 								? combined.length
 								: combined.length - InferProvider.#holdback(combined, this.#stop, this.#stopTables)
-					const piece = combined.slice(0, settleCount)
-					pending.tail = settledReason !== undefined ? '' : combined.slice(settleCount)
-					if (piece.length > 0) settled.push(piece)
-					const found = InferProvider.#read(parser, splitter, piece, settledReason !== undefined)
+					const [settledPieces, restTail] = sliceTokenPieces(
+						queued,
+						settleCount,
+						settledReason === undefined,
+					)
+					const settledText = settledPieces.map((entry) => entry.text).join('')
+					steps.push({
+						settled: settledText,
+						count,
+						tail: settledReason !== undefined ? [] : restTail,
+						span: nextSpan,
+					})
+					const found = InferProvider.#read(
+						parser,
+						splitter,
+						settledPieces,
+						idDriven,
+						settledReason !== undefined,
+					)
 					yield* found
 					if (settledReason !== undefined) {
 						return InferProvider.#assemble(
 							parser,
 							splitter,
-							settled.join(''),
-							computeCompletionUsage(rows, pending.count, reason),
+							steps.map((entry) => entry.settled).join(''),
+							computeCompletionUsage(rows, count, reason),
 							settledReason === 'limit' || settledReason === 'context' ? true : undefined,
 						)
 					}
@@ -418,8 +529,8 @@ export class InferProvider implements ProviderInterface {
 					InferProvider.#assemble(
 						parser,
 						splitter,
-						settled.join(''),
-						computeCompletionUsage(rows, pending.count),
+						steps.map((entry) => entry.settled).join(''),
+						computeCompletionUsage(rows, steps.at(-1)?.count ?? 0),
 						undefined,
 					),
 					isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
@@ -430,9 +541,65 @@ export class InferProvider implements ProviderInterface {
 		}
 	}
 
+	// Renders the conversation with the format or template, honoring `trust` policy; `opening` adds the
+	// template's generation prompt.
+	#renderPrompt(
+		messages: readonly Message[],
+		format: ChatFormatInterface | undefined,
+		settings: ChatFormatOptions,
+		think: boolean | undefined,
+		tools: ProviderRequest['tools'],
+		tokenizer: TokenizerInterface,
+		opening: boolean,
+	): ChatFormatResult {
+		if (format === undefined) {
+			return {
+				text:
+					this.#template?.render(messages, {
+						addGenerationPrompt: opening,
+						...(think === undefined ? {} : { enableThinking: think }),
+						trust: this.#trust,
+					}) ?? '',
+				literal: [],
+			}
+		}
+		if (this.#trust) {
+			return { text: format.render(messages, settings), literal: [] }
+		}
+		if (format.frame !== undefined) {
+			return format.frame(messages, settings)
+		}
+		// Custom ChatFormatInterface without `frame` fails closed under `trust: false`.
+		const denied =
+			this.#encoder === undefined
+				? collectSpecialTexts(tokenizer)
+				: [...collectSpecialTexts(tokenizer), '[img-', '[img]']
+		checkTemplateSpecials(messages, denied, tools === undefined ? {} : { tools })
+		return { text: format.render(messages, settings), literal: [] }
+	}
+
+	// Renders and encodes the conversation before its last message, without the template's generation
+	// prompt and without image rows. A render that refuses the shorter conversation keeps no prefix
+	// snapshot rather than failing a turn whose whole conversation renders.
+	#renderPrior(
+		messages: readonly Message[],
+		format: ChatFormatInterface | undefined,
+		settings: ChatFormatOptions,
+		think: boolean | undefined,
+		tools: ProviderRequest['tools'],
+		tokenizer: TokenizerInterface,
+	): readonly SequenceEntry[] | undefined {
+		try {
+			const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, false)
+			return buildImageSequence(tokenizer, framed.text, [], framed.literal)
+		} catch {
+			return undefined
+		}
+	}
+
 	// Refuses, before any image encodes, what the prompt of the images' grids refuses. It leaves an
 	// image `encodeImages` refuses to that call, which refuses it before its first encode.
-	#admit(messages: readonly Message[], text: string): void {
+	#admit(messages: readonly Message[], text: string, literal: readonly TextRange[]): void {
 		const encoder = this.#encoder
 		if (encoder === undefined) return
 		const images = messages.flatMap((message) => message.images ?? [])
@@ -444,9 +611,9 @@ export class InferProvider implements ProviderInterface {
 		const grids = files.map((file) => {
 			try {
 				const { format, width, height } = readImageDimensions(file)
-				if (format !== 'png' && format !== 'jpeg') {
+				if (this.#decoder === undefined && format !== 'png' && format !== 'jpeg') {
 					throw new InferError(
-						`An infer provider accepts only PNG and JPEG images; received ${format}.`,
+						`An infer provider without a decoder accepts only PNG and JPEG images; received ${format}.`,
 						{ code: 'FORMAT', context: { format } },
 					)
 				}
@@ -469,6 +636,7 @@ export class InferProvider implements ProviderInterface {
 			tokenizer,
 			text,
 			grids.map((grid) => ({ grid, values: new Float32Array(0), digest })),
+			literal,
 		)
 		const sequence = this.#truncate ? truncateSequence(built, limit - 1) : built
 		checkGeneration(sequence, {}, architecture, limit)
@@ -482,7 +650,7 @@ export class InferProvider implements ProviderInterface {
 		const encoder = this.#encoder
 		if (encoder === undefined) return []
 		try {
-			return await encodeImages(messages, encoder, signal)
+			return await encodeImages(messages, encoder, signal, this.#decoder)
 		} catch (error) {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(
@@ -532,8 +700,8 @@ export class InferProvider implements ProviderInterface {
 		thinkLimit: number | undefined,
 		prefill: boolean,
 		tokenizer: TokenizerInterface,
-	): MaskInterface | undefined {
-		if (schemaMask === undefined || think !== true || prefill) return schemaMask
+	): readonly [mask: MaskInterface | undefined, spanMask: SpanMask<SchemaMaskState> | undefined] {
+		if (schemaMask === undefined || think !== true || prefill) return [schemaMask, undefined]
 		const encoded = attempt(() => {
 			const prefix = tokenizer.encode('').length
 			return tokenizer.encode(THINK_CLOSE).slice(prefix)
@@ -551,7 +719,12 @@ export class InferProvider implements ProviderInterface {
 				{ code: 'ARGUMENT', context: { think: true, schema: true } },
 			)
 		}
-		return new SpanMask({ inner: schemaMask, open, ...pickDefined({ limit: thinkLimit }) })
+		const spanMask = new SpanMask({
+			inner: schemaMask,
+			open,
+			...pickDefined({ limit: thinkLimit }),
+		})
+		return [spanMask, spanMask]
 	}
 
 	// Compiles the template option, or the base file's template when the options hold none.
@@ -569,6 +742,7 @@ export class InferProvider implements ProviderInterface {
 		}
 		return new ChatTemplate({
 			source,
+			specials: collectSpecialTexts(backbone.tokenizer),
 			...pickDefined({
 				bosToken: begin === undefined ? undefined : backbone.tokenizer.decode([begin]),
 				eosToken: end === undefined ? undefined : backbone.tokenizer.decode([end]),
@@ -650,17 +824,58 @@ export class InferProvider implements ProviderInterface {
 		return state.best
 	}
 
-	// Passes one settled piece through the format parser or think splitter, ending it on the last piece.
+	// Decodes one stream step into tagged pieces, flushing incomplete UTF-8 before any special token.
+	static #decodeStep(
+		decoder: TextDecoder,
+		tokenizer: TokenizerInterface,
+		token: number | undefined,
+		isSpecial: boolean,
+		spanGate: 'none' | 'free' | 'transition' | 'inner',
+	): readonly TokenPiece[] {
+		if (token === undefined) {
+			const flushed = decoder.decode()
+			return flushed.length > 0 ? [{ text: flushed, special: false }] : []
+		}
+		if (isSpecial) {
+			const flushed = decoder.decode()
+			const specialText = new TextDecoder().decode(tokenizer.bytes(token))
+			const specialAllowed =
+				spanGate === 'none'
+					? true
+					: spanGate === 'transition'
+						? specialText === THINK_CLOSE
+						: spanGate === 'free'
+							? specialText === THINK_OPEN
+							: false
+			return [
+				...(flushed.length > 0 ? [{ text: flushed, special: false }] : []),
+				...(specialText.length > 0 ? [{ text: specialText, special: specialAllowed }] : []),
+			]
+		}
+		const text = decoder.decode(tokenizer.bytes(token), { stream: true })
+		return text.length > 0 ? [{ text, special: false }] : []
+	}
+
+	// Passes settled pieces through the format/think parser or think splitter, ending it on the last piece.
 	static #read(
 		parser: ChatParserInterface | undefined,
 		splitter: ThinkSplitterInterface | undefined,
-		piece: string,
+		pieces: readonly TokenPiece[],
+		idDriven: boolean,
 		last: boolean,
 	): readonly ProviderDelta[] {
 		if (parser !== undefined) {
-			const read = piece.length > 0 ? parser.read(piece) : []
+			if (idDriven) {
+				const read = pieces.flatMap((entry) =>
+					entry.text.length > 0 ? parser.read(entry.text, { special: entry.special }) : [],
+				)
+				return last ? [...read, ...parser.stop()] : read
+			}
+			const joined = pieces.map((entry) => entry.text).join('')
+			const read = joined.length > 0 ? parser.read(joined) : []
 			return last ? [...read, ...parser.stop()] : read
 		}
+		const piece = pieces.map((entry) => entry.text).join('')
 		if (splitter === undefined) {
 			return piece.length > 0 ? [{ channel: 'content', text: piece }] : []
 		}

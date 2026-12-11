@@ -316,8 +316,38 @@ describe('Encoder', () => {
 				}),
 			),
 		).toStrictEqual(['decode', 'tile32', 'tile32', 'tile'])
+		expect(
+			[1, 4, 31, 32].map((count) =>
+				resolveVisionProgram({
+					...multiply,
+					format: 'BF16',
+					parameters: multiply.parameters.map((value, index) => (index === 7 ? count : value)),
+				}),
+			),
+		).toStrictEqual(['decodeBF16', 'tile32BF16', 'tile32BF16', 'tileBF16'])
+		const bf16Source = renderWGSLProgram(VISION_PROGRAMS.decodeBF16, {
+			extensions: { f16: false, subgroups: false },
+		})
+		expect(bf16Source).toContain('widenBFloat(')
+		expect(bf16Source).toContain('<< 16u')
 		const quantized = captureError(() => resolveVisionProgram({ ...multiply, format: 'Q8_0' }))
 		expect(isInferError(quantized) && quantized.code).toBe('ARGUMENT')
+		const multiBank = planVisionPasses({
+			projector: shape,
+			weights,
+			limit,
+			columns: shape.merge,
+			rows: shape.merge,
+			limits: {
+				...limits,
+				buffer: Math.max(
+					plan.buffers[0] ?? 0,
+					Math.ceil((weights.length - computeVisionLayout(shape, limit).weights) / 2),
+				),
+			},
+		})
+		expect(multiBank.banks.length).toBeGreaterThanOrEqual(2)
+		expect(multiBank.buffers.length).toBe(2 + multiBank.banks.length)
 		const tile32 = renderWGSLProgram(VISION_PROGRAMS.tile32, {
 			extensions: { f16: true, subgroups: true },
 		})

@@ -102,14 +102,16 @@ export interface FileSourceInput {
  * built `@orkestrel/infer/server` entry the factory runs from; a consumer that bundles infer again,
  * or runs it from its TypeScript source, passes the address of a module that exports it. `timeout`
  * bounds, in milliseconds, the forward worker's start and its destroy, a positive integer up to
- * `MAX_TIMEOUT_MS`. Default: `THREAD_TIMEOUT`.
+ * `MAX_TIMEOUT_MS`. Default: `THREAD_TIMEOUT`. It holds no `pager`, because an expert pager runs on
+ * the calling thread and the worker's forward never calls one, so `createThreadForward` refuses a
+ * `pager` key with the `ARGUMENT` code as an unknown option.
  *
  * @example
  * ```ts
  * const input: ThreadForwardInput = { context, weights, host: { size: 8 } }
  * ```
  */
-export interface ThreadForwardInput extends ForwardOptions {
+export interface ThreadForwardInput extends Omit<ForwardOptions, 'pager'> {
 	/** Holds the options of the kernel host the forward worker starts. */
 	readonly host?: ThreadHostOptions
 	/** Holds the address of the module the forward worker imports. */
@@ -323,4 +325,31 @@ export interface WorkerBackward {
 	readonly executor: ExecutorInterface
 	/** Holds the shared stop slot each worker request checks. */
 	readonly stop: Int32Array<SharedArrayBuffer>
+}
+
+/**
+ * Serves a thread backward's requests inside its Node worker thread over shared WebAssembly
+ * memory, running a `KernelBackward` and a `ThreadExecutor` of its own.
+ *
+ * @example
+ * ```ts
+ * import { parentPort } from 'node:worker_threads'
+ *
+ * const worker: BackwardWorkerInterface | undefined =
+ * 	parentPort === null ? undefined : createBackwardWorker(parentPort)
+ * await worker?.destroy()
+ * ```
+ */
+export interface BackwardWorkerInterface {
+	/**
+	 * Stops any in-flight backward work, destroys the backward engine and its executor, stops
+	 * listening, and closes the port; a second call does nothing.
+	 *
+	 * @example
+	 * ```ts
+	 * const worker = createBackwardWorker(port)
+	 * await worker.destroy()
+	 * ```
+	 */
+	destroy(): Promise<void>
 }

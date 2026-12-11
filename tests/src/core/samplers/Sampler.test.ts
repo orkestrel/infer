@@ -198,15 +198,43 @@ describe('Sampler', () => {
 		expect(disabled.sample(logits, [0, 0])).toBe(0)
 	})
 
-	it('applies additive and -Infinity token bias before sampling and clears limit when non-empty', () => {
+	it('applies additive and -Infinity token bias before sampling and keeps limit with a bias', () => {
 		const logits = Float32Array.of(2, 1, 0)
 		const banned = new Sampler({ temperature: 0, bias: { 0: Number.NEGATIVE_INFINITY } })
-		expect(banned.limit).toBeUndefined()
+		expect(banned.limit).toBe(1)
 		expect(banned.sample(logits)).toBe(1)
 		const boosted = new Sampler({ temperature: 0, bias: { 2: 5 } })
 		expect(boosted.sample(logits)).toBe(2)
 		const empty = new Sampler({ temperature: 0, bias: {} })
 		expect(empty.limit).toBe(1)
+	})
+
+	it('keeps the device limit under penalties and bias, and clears it for min-p and wide top-k', () => {
+		const qwen = { presence: 1.5, temperature: 1, topK: 20, topP: 0.95, seed: 7 }
+		expect(new Sampler(qwen).limit).toBe(20)
+		expect(new Sampler({ temperature: 0, presence: 1.5 }).limit).toBe(1)
+		expect(new Sampler({ temperature: 0, frequency: 0.5, repeat: 1.2 }).limit).toBe(1)
+		expect(new Sampler({ temperature: 1, topK: 64, bias: { 3: -2 }, seed: 7 }).limit).toBe(64)
+		expect(new Sampler({ ...qwen, minP: 0.05 }).limit).toBeUndefined()
+		expect(new Sampler({ temperature: 0, presence: 1.5, minP: 0.05 }).limit).toBeUndefined()
+		expect(new Sampler({ ...qwen, topK: 65 }).limit).toBeUndefined()
+		expect(new Sampler({ temperature: 1, presence: 1.5, seed: 7 }).limit).toBeUndefined()
+	})
+
+	it('honors a -Infinity bias at temperature 0 with and without history, in sample and distribute', () => {
+		const logits = Float32Array.of(2, 1, 0)
+		const banned = new Sampler({ temperature: 0, bias: { 0: Number.NEGATIVE_INFINITY } })
+		expect(banned.sample(logits, [])).toBe(1)
+		expect(banned.sample(logits, [0, 2])).toBe(1)
+		expect(Array.from(banned.distribute(logits).ids)).toStrictEqual([1])
+		const penalized = new Sampler({
+			temperature: 0,
+			presence: 0.5,
+			bias: { 1: Number.NEGATIVE_INFINITY },
+		})
+		// By hand: id 0 drops to 1.5 in the window, id 1 is banned, and id 2 stays 0.
+		expect(penalized.sample(logits, [0])).toBe(0)
+		expect(penalized.sample(Float32Array.of(0.25, 1, 0.5), [0])).toBe(2)
 	})
 
 	it('exposes its normalized options as a frozen snapshot that keeps every set key and omits absent optional ones', () => {

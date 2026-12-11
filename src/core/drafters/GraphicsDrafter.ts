@@ -21,11 +21,13 @@ import type {
 	PassPlanInput,
 	SamplerInterface,
 	ShaderFeatures,
+	SharedEmbedding,
 } from '../types.js'
 import {
 	defaultOption,
 	isArray,
 	isBoolean,
+	isFunction,
 	isNumber,
 	isObject,
 	isRecord,
@@ -56,8 +58,10 @@ import {
 	computeDrafterPrefix,
 	computeMemoryLayout,
 	computePassGroups,
+	computeTensorBytes,
 	createPassBuffer,
 	fusePasses,
+	matchesBlocks,
 	matchesOutOfVocabulary,
 	planPasses,
 	readDeviceLimits,
@@ -102,6 +106,10 @@ export class GraphicsDrafter implements DrafterInterface {
 	readonly #features: ShaderFeatures
 	readonly #layout: MemoryLayout
 	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
+	readonly #shared: SharedEmbedding | undefined
+	readonly #embeddingBuffer: GPUBuffer | undefined
+	readonly #embeddingOffset: number
+	readonly #ownsEmbeddingBuffer: boolean
 	readonly #unrollBuffer: GPUBuffer
 	readonly #session: WGSLSessionInterface
 	readonly #statements = new Map<
@@ -161,6 +169,14 @@ export class GraphicsDrafter implements DrafterInterface {
 						isArray(value) || isObject(value),
 				),
 				owned: defaultOption(isBoolean, false),
+				embedding: optionalOption(
+					(value): value is SharedEmbedding =>
+						isObject(value) &&
+						'embedding' in value &&
+						'check' in value &&
+						isObject(value.embedding) &&
+						isFunction(value.check),
+				),
 			} satisfies OptionFieldsFor<GraphicsDrafterOptions>,
 			{
 				door: 'GraphicsDrafter',
@@ -184,10 +200,96 @@ export class GraphicsDrafter implements DrafterInterface {
 							},
 						)
 					}
+					if (candidate.embedding === undefined && candidate.weights.embedding.rows === 0) {
+						throw new InferError(
+							'A graphics drafter layout that omits token_embd.weight requires a shared embedding handle.',
+							{ code: 'ARGUMENT', context: { field: 'embedding' } },
+						)
+					}
+					if (candidate.embedding !== undefined) {
+						const shared = candidate.embedding
+						const borrowsGraphics = shared.graphics?.device === device
+						if (!borrowsGraphics && shared.context === undefined) {
+							throw new InferError(
+								'A graphics drafter shared embedding handle requires a matching WebGPU device buffer or CPU memory context.',
+								{ code: 'ARGUMENT', context: { field: 'embedding' } },
+							)
+						}
+						const { dimension, vocabulary } = candidate.context.architecture
+						if (shared.embedding.rows !== vocabulary) {
+							throw new InferError(
+								`A graphics drafter shared embedding holds ${shared.embedding.rows} rows, not the vocabulary size ${vocabulary}.`,
+								{
+									code: 'ARGUMENT',
+									context: { field: 'embedding', rows: shared.embedding.rows, vocabulary },
+								},
+							)
+						}
+						if (
+							!(shared.embedding.format in GGUF_BLOCKS) ||
+							!matchesBlocks([dimension, shared.embedding.rows], shared.embedding.format)
+						) {
+							throw new InferError(
+								`A graphics drafter shared embedding format ${shared.embedding.format} does not fit dimension ${dimension}.`,
+								{
+									code: 'ARGUMENT',
+									context: { field: 'embedding', format: shared.embedding.format, dimension },
+								},
+							)
+						}
+						const embeddingBytes = computeTensorBytes({
+							name: 'token_embd.weight',
+							dimensions: [dimension, shared.embedding.rows],
+							format: shared.embedding.format,
+							offset: shared.embedding.offset,
+						})
+						if (borrowsGraphics && shared.graphics !== undefined) {
+							const graphicsBytes = shared.graphics.buffer.size
+							if (
+								!Number.isSafeInteger(shared.graphics.offset) ||
+								shared.graphics.offset < 0 ||
+								shared.graphics.offset + embeddingBytes > graphicsBytes
+							) {
+								throw new InferError(
+									`A graphics drafter shared embedding buffer slice (${shared.graphics.offset} + ${embeddingBytes} bytes) exceeds its buffer of ${graphicsBytes} bytes.`,
+									{
+										code: 'ARGUMENT',
+										context: {
+											field: 'embedding',
+											offset: shared.graphics.offset,
+											needed: embeddingBytes,
+											bytes: graphicsBytes,
+										},
+									},
+								)
+							}
+						} else if (shared.context !== undefined) {
+							const sharedBytes = shared.context.memory.buffer.byteLength
+							if (
+								!Number.isSafeInteger(shared.embedding.offset) ||
+								shared.embedding.offset < 0 ||
+								shared.embedding.offset + embeddingBytes > sharedBytes
+							) {
+								throw new InferError(
+									`A graphics drafter shared embedding slice (${shared.embedding.offset} + ${embeddingBytes} bytes) exceeds its memory of ${sharedBytes} bytes.`,
+									{
+										code: 'ARGUMENT',
+										context: {
+											field: 'embedding',
+											offset: shared.embedding.offset,
+											needed: embeddingBytes,
+											bytes: sharedBytes,
+										},
+									},
+								)
+							}
+						}
+					}
 				},
 			},
 		)
-		const { context, weights, digest, base, count, features, languages, owned } = resolved
+		const { context, weights, digest, base, count, features, languages, owned, embedding } =
+			resolved
 		this.#device = device
 		this.#ownsDevice = owned
 		this.#context = context
@@ -195,6 +297,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		this.#digest = digest
 		this.#base = base
 		this.#count = count
+		this.#shared = embedding
 		this.#limits = readDeviceLimits(device.limits)
 		this.#features = readShaderFeatures(device, context.strict, features)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
@@ -207,7 +310,14 @@ export class GraphicsDrafter implements DrafterInterface {
 			past: 0,
 			depth: 1,
 		}
-		const [stateBytes = 0, storedBytes = 0] = planPasses(planInput).buffers
+		const plan = planPasses(planInput)
+		if (plan.banks.length > 1) {
+			throw new InferError(
+				`A graphics drafter supports a single weight bank; ${plan.banks.length} banks exceed this limit.`,
+				{ code: 'DEVICE', context: { banks: plan.banks.length } },
+			)
+		}
+		const [stateBytes = 0, storedBytes = 0] = plan.buffers
 		const unrollBytes = alignOffset(Math.max(16, 8 * count), 16)
 		if (unrollBytes > this.#limits.buffer || unrollBytes > this.#limits.binding) {
 			throw new InferError(
@@ -222,36 +332,106 @@ export class GraphicsDrafter implements DrafterInterface {
 				},
 			)
 		}
-		const rawMemory = new Uint8Array(context.memory.buffer)
-		const weightBytes = buildPassWeights(rawMemory, planInput)
-		if (weights.projection.format === 'Q8_0') {
-			const projSize =
-				(weights.projection.rows * (2 * context.architecture.dimension) * GGUF_BLOCKS.Q8_0.bytes) /
-				GGUF_BLOCKS.Q8_0.elements
-			weightBytes.set(
-				repackQ8_0Run(
-					rawMemory.subarray(weights.projection.offset, weights.projection.offset + projSize),
-				),
-				weights.projection.offset - this.#layout.weights,
+		const canBorrowGraphics =
+			embedding?.graphics !== undefined && embedding.graphics.device === device
+		const fallbackMatrix =
+			embedding !== undefined && !canBorrowGraphics ? embedding.embedding : undefined
+		const fallbackSize =
+			fallbackMatrix === undefined
+				? 0
+				: computeTensorBytes({
+						name: 'token_embd.weight',
+						dimensions: [context.architecture.dimension, fallbackMatrix.rows],
+						format: fallbackMatrix.format,
+						offset: fallbackMatrix.offset,
+					})
+		const fallbackBufferBytes = fallbackMatrix === undefined ? 0 : alignOffset(fallbackSize, 4)
+		if (fallbackMatrix !== undefined && fallbackBufferBytes > this.#limits.buffer) {
+			throw new InferError(
+				`A graphics drafter embedding buffer of ${fallbackBufferBytes} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: fallbackBufferBytes, buffer: this.#limits.buffer },
+				},
 			)
 		}
-		this.#buffers = [createPassBuffer(device, stateBytes), createPassBuffer(device, storedBytes)]
-		device.queue.writeBuffer(this.#buffers[1], 0, weightBytes)
-		this.#unrollBuffer = createPassBuffer(device, unrollBytes)
-		const oneStepPasses = this.#buildStepPasses(1, 0, 0).length
-		const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
-		const initialUniformBytes = alignOffset(
-			Math.min(
-				this.#limits.buffer,
-				Math.max(256 * uniformAlignment, (count * oneStepPasses + 32) * uniformAlignment),
-			),
-			4,
-		)
-		this.#session = createWGSLSession(device, {
-			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
-			...(languages === undefined ? {} : { languages }),
-			uniform: { size: initialUniformBytes },
-		})
+		const allocated: GPUBuffer[] = []
+		try {
+			const rawMemory = new Uint8Array(context.memory.buffer)
+			const weightBytes = buildPassWeights(rawMemory, planInput)
+			if (weights.projection.format === 'Q8_0') {
+				const projSize =
+					(weights.projection.rows *
+						(2 * context.architecture.dimension) *
+						GGUF_BLOCKS.Q8_0.bytes) /
+					GGUF_BLOCKS.Q8_0.elements
+				weightBytes.set(
+					repackQ8_0Run(
+						rawMemory.subarray(weights.projection.offset, weights.projection.offset + projSize),
+					),
+					weights.projection.offset - this.#layout.weights,
+				)
+			}
+			const stateBuffer = createPassBuffer(device, stateBytes)
+			allocated.push(stateBuffer)
+			const weightsBuffer = createPassBuffer(device, storedBytes)
+			allocated.push(weightsBuffer)
+			device.queue.writeBuffer(weightsBuffer, 0, weightBytes)
+			const unrollBuffer = createPassBuffer(device, unrollBytes)
+			allocated.push(unrollBuffer)
+			if (canBorrowGraphics && embedding?.graphics !== undefined) {
+				this.#embeddingBuffer = embedding.graphics.buffer
+				this.#embeddingOffset = embedding.graphics.offset
+				this.#ownsEmbeddingBuffer = false
+			} else if (fallbackMatrix !== undefined && embedding?.context !== undefined) {
+				const ownedEmbedding = createPassBuffer(device, fallbackBufferBytes)
+				allocated.push(ownedEmbedding)
+				const sourceBytes = new Uint8Array(
+					embedding.context.memory.buffer,
+					fallbackMatrix.offset,
+					fallbackSize,
+				)
+				const uploadBytes =
+					fallbackMatrix.format === 'Q8_0' ? repackQ8_0Run(sourceBytes) : sourceBytes
+				const chunk = 67_108_864
+				for (let cursor = 0; cursor < uploadBytes.byteLength; cursor += chunk) {
+					const span = Math.min(chunk, uploadBytes.byteLength - cursor)
+					if (span % 4 === 0) {
+						device.queue.writeBuffer(ownedEmbedding, cursor, uploadBytes, cursor, span)
+					} else {
+						const tail = new Uint8Array(alignOffset(span, 4))
+						tail.set(uploadBytes.subarray(cursor, cursor + span))
+						device.queue.writeBuffer(ownedEmbedding, cursor, tail)
+					}
+				}
+				this.#embeddingBuffer = ownedEmbedding
+				this.#embeddingOffset = 0
+				this.#ownsEmbeddingBuffer = true
+			} else {
+				this.#embeddingBuffer = undefined
+				this.#embeddingOffset = 0
+				this.#ownsEmbeddingBuffer = false
+			}
+			this.#buffers = [stateBuffer, weightsBuffer]
+			this.#unrollBuffer = unrollBuffer
+			const oneStepPasses = this.#buildStepPasses(1, 0, 0).length
+			const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
+			const initialUniformBytes = alignOffset(
+				Math.min(
+					this.#limits.buffer,
+					Math.max(256 * uniformAlignment, (count * oneStepPasses + 32) * uniformAlignment),
+				),
+				4,
+			)
+			this.#session = createWGSLSession(device, {
+				extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+				...(languages === undefined ? {} : { languages }),
+				uniform: { size: initialUniformBytes },
+			})
+		} catch (error) {
+			for (const buffer of allocated) buffer.destroy()
+			throw error
+		}
 	}
 
 	/** Holds the SHA-256 digest of the draft file. */
@@ -354,12 +534,14 @@ export class GraphicsDrafter implements DrafterInterface {
 		await this.#session.destroy()
 		this.#buffers[0].destroy()
 		this.#buffers[1].destroy()
+		if (this.#ownsEmbeddingBuffer) this.#embeddingBuffer?.destroy()
 		this.#unrollBuffer.destroy()
 		if (this.#ownsDevice) this.#device.destroy()
 	}
 
 	#check(signal: AbortSignal | undefined): void {
 		checkDestroyed(this.#destroyed, 'The drafter')
+		this.#shared?.check()
 		checkSignal(signal, 'The draft')
 	}
 
@@ -438,13 +620,19 @@ export class GraphicsDrafter implements DrafterInterface {
 			),
 		).flat()
 		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
+			await this.#shared.graphics.ready
+		}
 		this.#check(signal)
 		const fedData = new Float32Array(missingTokens.length * dimension)
 		for (const [row, state] of fed.entries()) {
 			fedData.set(state, row * dimension)
 		}
 		const tokenData = Uint32Array.from(missingTokens)
-		const buffers = [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
+		const buffers =
+			this.#embeddingBuffer === undefined
+				? [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
+				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer, this.#unrollBuffer]
 		const bytes = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
@@ -555,13 +743,19 @@ export class GraphicsDrafter implements DrafterInterface {
 			strict: this.#context.strict,
 		})
 		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
+			await this.#shared.graphics.ready
+		}
 		this.#check(signal)
 		const fedData = new Float32Array(tokens.length * dimension)
 		for (const [row, state] of fed.entries()) {
 			fedData.set(state, row * dimension)
 		}
 		const tokenData = Uint32Array.from(tokens)
-		const buffers = [this.#buffers[0], this.#buffers[1]]
+		const buffers =
+			this.#embeddingBuffer === undefined
+				? [this.#buffers[0], this.#buffers[1]]
+				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer]
 		const [stateBytes, logitBytes] = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
@@ -609,18 +803,19 @@ export class GraphicsDrafter implements DrafterInterface {
 			past,
 			depth: 1,
 		}
+		const embeddingMatrix =
+			this.#shared === undefined
+				? { ...this.#weights.embedding, offset: this.#weights.embedding.offset - base }
+				: { ...this.#shared.embedding, offset: this.#embeddingOffset }
+		const embeddingBufferIndex = this.#embeddingBuffer === undefined ? 1 : 2
 		const corePasses: readonly PassDispatch[] = [
-			...buildEmbedPasses(
-				this.#limits,
-				stateBinding,
-				{ ...this.#weights.embedding, offset: this.#weights.embedding.offset - base },
-				{
-					columns: dimension,
-					ids: activations + gated,
-					destination: activations + residual,
-					count,
-				},
-			),
+			...buildEmbedPasses(this.#limits, stateBinding, embeddingMatrix, {
+				columns: dimension,
+				ids: activations + gated,
+				destination: activations + residual,
+				count,
+				buffer: embeddingBufferIndex,
+			}),
 			buildNormalizePass(this.#limits, stateBinding, this.#weights.token - base, {
 				width: dimension,
 				epsilon,
@@ -666,22 +861,22 @@ export class GraphicsDrafter implements DrafterInterface {
 				},
 				destination: { offset: activations + normed, stride: dimension, pitch: dimension },
 			}),
-			...buildMultiplyPasses(
-				this.#limits,
-				stateBinding,
-				{ ...this.#weights.embedding, offset: this.#weights.embedding.offset - base },
-				{
-					columns: dimension,
-					count: 1,
-					source: activations + normed,
-					destination: { offset: activations + logits, stride: vocabulary },
-				},
-			),
+			...buildMultiplyPasses(this.#limits, stateBinding, embeddingMatrix, {
+				columns: dimension,
+				count: 1,
+				source: activations + normed,
+				destination: { offset: activations + logits, stride: vocabulary },
+				buffer: embeddingBufferIndex,
+			}),
 		]
 		if (stepIndex === undefined) return corePasses
 		const [selectPasses, selectDest] = this.#planArgmaxPasses()
 		const unrollSize = alignOffset(Math.max(16, 8 * this.#count), 16)
-		const unrollBinding: PassBinding = { buffer: 2, offset: 0, size: unrollSize }
+		const unrollBinding: PassBinding = {
+			buffer: this.#embeddingBuffer === undefined ? 2 : 3,
+			offset: 0,
+			size: unrollSize,
+		}
 		const copyToUnroll: PassDispatch = {
 			program: 'copy',
 			bindings: [stateBinding, unrollBinding],

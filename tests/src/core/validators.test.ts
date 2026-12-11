@@ -71,6 +71,8 @@ import {
 	isForwardSequence,
 	isForwardSetup,
 	isMatrixLayout,
+	isPassBank,
+	isTextRange,
 	isWeightLayout,
 } from '@src/core'
 import { holds, isRecord } from '@orkestrel/contract'
@@ -874,12 +876,41 @@ describe('forward wire guards', () => {
 		expect([
 			isWeightLayout(weights),
 			isMatrixLayout(weights.embedding),
+			isPassBank({ start: 0, end: 1024 }),
+			isPassBank({ start: 1024, end: 1024 }),
+			isPassBank({ start: 1024, end: 512 }),
+			isPassBank({ start: -1, end: 512 }),
+			isPassBank({ start: 0, end: 512, extra: 1 }),
+			isPassBank(
+				new Proxy(
+					{},
+					{
+						get() {
+							throw new Error('boom')
+						},
+					},
+				),
+			),
 			isExecutorContext(context),
 			isWeightLayout({ ...weights, length: 'long' }),
 			isMatrixLayout({}),
 			isExecutorContext(rest),
 			isExecutorContext({ ...context, strict: 1 }),
-		]).toStrictEqual([true, true, true, false, false, false, false])
+		]).toStrictEqual([
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+			false,
+			false,
+			true,
+			false,
+			false,
+			false,
+			false,
+		])
 		expect(memory.buffer.byteLength).toBeGreaterThan(0)
 		await options.executor.destroy()
 	})
@@ -1502,6 +1533,27 @@ describe('isDiffuserAdapter', () => {
 	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(isDiffuserAdapter(value)).toBe(false)
+		}
+	})
+})
+
+describe('isTextRange', () => {
+	it('admits non-negative safe integer half-open intervals including empty ranges and refuses off-shape records', () => {
+		expect([
+			isTextRange({ start: 0, end: 0 }),
+			isTextRange({ start: 4, end: 12 }),
+			isTextRange({ start: 5, end: 4 }),
+			isTextRange({ start: -1, end: 4 }),
+			isTextRange({ start: 0, end: 1.5 }),
+			isTextRange({ start: 0, end: Number.MAX_SAFE_INTEGER + 1 }),
+			isTextRange({ start: 0, end: 4, extra: 1 }),
+			isTextRange(null),
+		]).toStrictEqual([true, true, false, false, false, false, false, false])
+	})
+
+	it('stays total over malformed values', () => {
+		for (const value of createHostileValues()) {
+			expect(isTextRange(value)).toBe(false)
 		}
 	})
 })

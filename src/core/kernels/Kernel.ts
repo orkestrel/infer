@@ -10,6 +10,7 @@ import type {
 	ExecutorContext,
 	ExpertCommand,
 	GateCommand,
+	KernelInterface,
 	MultiplyCommand,
 	NormalizeCommand,
 	RecurCommand,
@@ -106,7 +107,7 @@ import {
  * kernel.multiply(command, 0, 768)
  * ```
  */
-export class Kernel {
+export class Kernel implements KernelInterface {
 	readonly #context: ExecutorContext | VisionContext
 	readonly #instance: WebAssembly.Instance | undefined
 

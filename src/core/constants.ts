@@ -285,6 +285,22 @@ export const PASS_ADVANCE_LIMIT = 8
 export const FRAME_SLICE_MS = 16
 
 /**
+ * Holds the default per-bank byte cap (`1 GiB`) when partitioning model weights across multiple
+ * WebGPU device buffers.
+ *
+ * @remarks
+ * `planPassBanks` caps greedy bank packing at `Math.min(cap ?? PASS_BANK_CAP, limits.buffer)` so
+ * multi-gigabyte models fit within `1 GiB` WebGPU buffer budgets while keeping smaller models in a
+ * single bank.
+ *
+ * @example
+ * ```ts
+ * PASS_BANK_CAP // 1073741824
+ * ```
+ */
+export const PASS_BANK_CAP = 2 ** 30
+
+/**
  * Holds the weight rows, and the activation rows, one workgroup of a multiply's legacy 64x64 tile
  * entry computes.
  *
@@ -1357,19 +1373,44 @@ export const QWEN35_BLOCK_TENSORS = Object.freeze({
 })
 
 /**
- * Lists the patterns of non-decoder and bookkeeping tensors a Hugging Face Qwen3.5 checkpoint can
- * store (`*.rotary_emb.inv_freq`, `model.visual.*` / `visual.*`, and `mtp.*`), which the text-decoder
- * importer drops.
+ * Maps each Hugging Face Qwen3.5 multi-token prediction tensor suffix after `mtp.` and outside its
+ * decoder block to the GGUF suffix of the inline prediction block.
+ *
+ * @remarks
+ * The importer places each one under `blk.<layers>.`, the block after the trunk's last, beside the
+ * `mtp.layers.0.*` block tensors `QWEN35_BLOCK_TENSORS.attention` maps, as llama.cpp's converter
+ * names them.
  *
  * @example
  * ```ts
- * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('mtp.fc.weight')) // true
+ * QWEN35_MTP_TENSORS['fc.weight'] // 'nextn.eh_proj.weight'
+ * ```
+ */
+export const QWEN35_MTP_TENSORS = Object.freeze({
+	'pre_fc_norm_embedding.weight': 'nextn.enorm.weight',
+	'pre_fc_norm_hidden.weight': 'nextn.hnorm.weight',
+	'fc.weight': 'nextn.eh_proj.weight',
+	'norm.weight': 'nextn.shared_head_norm.weight',
+} as const)
+
+/**
+ * Lists the patterns of non-decoder and bookkeeping tensors a Hugging Face Qwen3.5 checkpoint can
+ * store (`*.rotary_emb.inv_freq` and `model.visual.*` / `visual.*`), which the text-decoder
+ * importer drops.
+ *
+ * @remarks
+ * The `mtp.*` tensors of a multi-token prediction block are kept and mapped through
+ * `QWEN35_MTP_TENSORS` rather than dropped.
+ *
+ * @example
+ * ```ts
+ * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('model.visual.patch_embed.weight')) // true
+ * QWEN35_BOOKKEEPING.some((pattern) => pattern.test('mtp.fc.weight')) // false
  * ```
  */
 export const QWEN35_BOOKKEEPING: readonly RegExp[] = Object.freeze([
 	/\.rotary_emb\.inv_freq$/,
 	/^(?:model\.)?visual\./,
-	/^mtp\./,
 ])
 
 /**
@@ -3204,6 +3245,19 @@ export const QWEN35_TAG_PATTERN = /<(\w+)=([^>]+)>/g
 export const QWEN35_ELEMENT_PATTERN = /<\/?(?:function|parameter)(?:[\t\n\f\r ]+name="[^"]*")?>/g
 
 /**
+ * Holds the strict identifier pattern admitted for Qwen3.5 tool-call function names and parameter
+ * keys: an ASCII letter or underscore followed by ASCII letters, digits, underscores, dots, colons,
+ * or hyphens.
+ *
+ * @example
+ * ```ts
+ * QWEN35_IDENTIFIER_PATTERN.test('get_weather') // true
+ * QWEN35_IDENTIFIER_PATTERN.test('bad><|im_end|>') // false
+ * ```
+ */
+export const QWEN35_IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_.:-]*$/
+
+/**
  * Holds the prefix of a tool call's id, as Ollama's `toolCallId` writes it.
  *
  * @example
@@ -3909,18 +3963,20 @@ export const VISION_SHAPES: Readonly<Record<VisionPassProgram, WGSLStruct>> = Ob
 
 /**
  * Holds the WGSL fragments the vision programs link beside `WGSL_PLACE`, `WGSL_SUM`, `WGSL_PEAK`,
- * and `WGSL_FLOAT` of `@orkestrel/wgsl`: the `F32` weight reader, the multiply's row reduction,
- * its two tile bodies, and the attention pass's workgroup storage.
+ * `WGSL_BFLOAT`, and `WGSL_FLOAT` of `@orkestrel/wgsl`: the `F32` and `BF16` weight readers, the
+ * multiply's row reduction, its two tile bodies, and the attention pass's workgroup storage.
  *
  * @remarks
- * `weight` declares `readWeight(row, column)` over the `weights` slot at the byte offset
- * `shape.weights`, rows `shape.columns` wide. `row` declares `writeRow`, which sums 32 lanes of one
- * weight row: 8 lanes sum 4 each, then one lane sums those 8; its `subgroups` variant sums each
- * subgroup of at most 32 invocations through `subgroupAdd`, then one lane sums the 32 entries.
- * `tile32` and `tile` declare the multiply's 32x32 and 64x64 tile bodies, which stage decoded weight
- * rows and activation rows in workgroup storage; each `f16` variant stages the weights as halves and
- * keeps every sum in single precision. The `tile32` and `tile` programs list `weight` beside them.
- * `attention` declares the attention pass's query and score storage.
+ * `weight` declares `readWeight(row, column)` over the `weights` slot as 32-bit floats at the byte
+ * offset `shape.weights`, rows `shape.columns` wide; `weightBF16` declares `readWeight(row,
+ * column)` over packed 16-bit bfloat words using `WGSL_BFLOAT`'s `widenBFloat`. `row` declares
+ * `writeRow`, which sums 32 lanes of one weight row: 8 lanes sum 4 each, then one lane sums those
+ * 8; its `subgroups` variant sums each subgroup of at most 32 invocations through `subgroupAdd`,
+ * then one lane sums the 32 entries. `tile32` and `tile` declare the multiply's 32x32 and 64x64
+ * tile bodies, which stage decoded weight rows and activation rows in workgroup storage; each `f16`
+ * variant stages the weights as halves and keeps every sum in single precision. The `tile32` and
+ * `tile` programs list `weight` or `weightBF16` beside them. `attention` declares the attention
+ * pass's query and score storage.
  *
  * @example
  * ```ts
@@ -3928,7 +3984,7 @@ export const VISION_SHAPES: Readonly<Record<VisionPassProgram, WGSLStruct>> = Ob
  * ```
  */
 export const VISION_FRAGMENTS: Readonly<
-	Record<'weight' | 'row' | 'tile32' | 'tile' | 'attention', WGSLFragment>
+	Record<'weight' | 'weightBF16' | 'row' | 'tile32' | 'tile' | 'attention', WGSLFragment>
 > = Object.freeze({
 	weight: createWGSLFragment({
 		name: 'weight',
@@ -3937,6 +3993,17 @@ fn readWeight(row: u32, column: u32) -> f32 {
 	return bitcast<f32>(weights[(shape.weights >> 2u) + row * shape.columns + column]);
 }
 `,
+	}),
+	weightBF16: createWGSLFragment({
+		name: 'weightBF16',
+		source: /* wgsl */ `
+fn readWeight(row: u32, column: u32) -> f32 {
+	let address = shape.weights + 2u * (row * shape.columns + column);
+	let half = (weights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+	return widenBFloat(half);
+}
+`,
+		uses: [WGSL_BFLOAT],
 	}),
 	row: createWGSLFragment({
 		name: 'row',
@@ -4348,16 +4415,17 @@ var<workgroup> sShared: array<f32, 64>;
  * Maps each vision program to its `@orkestrel/wgsl` declaration, which a `GraphicsEncoder`
  * prepares once on its session: fused mean and variance `layernorm`, per-channel `bias`, `tanh`
  * `gelu`, unmasked bidirectional online-softmax `attend`, the residual `add`, the rotary `rotate`,
- * and the `F32` multiply's `decode`, `tile32`, and `tile` entries.
+ * and the `F32` and `BF16` multiply `decode`, `tile32`, and `tile` entries.
  *
  * @remarks
  * Every program binds the state as its first slot and reads its uniform as `shape`, of the
  * `VISION_SHAPES` struct its pass program names. `layernorm` and `bias` read their gains and biases
  * from the weights' buffer as 32-bit words, `rotate` reads the angle table, and the multiply reads
- * the weights. `resolveVisionProgram` picks the program a planned pass runs. Each body keeps the
- * arithmetic of the hand-written source it replaces, in the same order, reading its workgroup index
- * through `WGSL_PLACE`, its workgroup sums through `WGSL_SUM`, and its attention tile maxima
- * through `WGSL_PEAK`.
+ * the weights as 32-bit floats (`decode`, `tile32`, `tile`) or native 16-bit bfloats (`decodeBF16`,
+ * `tile32BF16`, `tileBF16`). `resolveVisionProgram` picks the program a planned pass runs. Each
+ * body keeps the arithmetic of the hand-written source it replaces, in the same order, reading its
+ * workgroup index through `WGSL_PLACE`, its workgroup sums through `WGSL_SUM`, and its attention
+ * tile maxima through `WGSL_PEAK`.
  *
  * @example
  * ```ts
@@ -4624,6 +4692,55 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
 		},
 		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
 		uses: [VISION_FRAGMENTS.weight, VISION_FRAGMENTS.tile],
+	}),
+	decodeBF16: createWGSLProgram({
+		name: 'decodeBF16',
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let row = readPlace(dispatch) * 8u + local / 32u;
+	let lane = local % 32u;
+	let live = row < shape.rows;
+	for (var activation = 0u; activation < shape.count; activation += 1u) {
+		var sum = 0.0;
+		if (live) {
+			let start = shape.source + activation * shape.columns;
+			for (var column = lane; column < shape.columns; column += 32u) {
+				sum = sum + readWeight(row, column) * state[start + column];
+			}
+		}
+		writeRow(invocation, dispatch, live, sum, shape.destination + activation * shape.stride + row);
+	}
+`,
+		},
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
+		uses: [WGSL_PLACE, VISION_FRAGMENTS.weightBF16, VISION_FRAGMENTS.row],
+	}),
+	tile32BF16: createWGSLProgram({
+		name: 'tile32BF16',
+		entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
+		uses: [VISION_FRAGMENTS.weightBF16, VISION_FRAGMENTS.tile32],
+	}),
+	tileBF16: createWGSLProgram({
+		name: 'tileBF16',
+		entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+		slots: {
+			state: { access: 'read_write', element: 'f32' },
+			weights: { access: 'read', element: 'u32' },
+		},
+		uniform: { name: 'shape', struct: VISION_SHAPES.multiply },
+		uses: [VISION_FRAGMENTS.weightBF16, VISION_FRAGMENTS.tile],
 	}),
 })
 
@@ -11286,7 +11403,7 @@ export const FORWARD_FAMILIES: {
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 47 programs across the 26 pass programs `PassFamily` leaves out.
+ * program that runs it: 48 programs across the 26 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -11302,8 +11419,14 @@ export const FORWARD_FAMILIES: {
  * into `main`, `inverse`, and `shift`, `copy`, `convolve`, and `recur` into `main`, `slot`, and
  * `slots`, `attend` into strict 2-pass `main`, `slot`, and `slots` plus fast 1-pass tiled `fast`,
  * `slotFast`, and `slotsFast`, `lora` into `project` and `accumulate`, `select` into `argmax1`,
- * `argmax2`, `topk1`, and `topk2`, `adamw` into `norm`, `reduce`, and `update`, and `route` into
- * `main`, `tally`, and `combined`.
+ * `argmax2`, `topk1`, `topk2`, and `mask`, `adamw` into `norm`, `reduce`, and `update`, and `route`
+ * into `main`, `tally`, and `combined`.
+ *
+ * `select.mask` runs one workgroup over `length` token ids read from its `entries` slot: it copies
+ * each token's logit word at `source + id` to `destination + index`, then overwrites the logit with
+ * the bits of `-3.4028234663852886e38`, so the top-k stages after it rank every listed token last
+ * and the host adjusts the copied logits exactly. It moves words alone and runs no float
+ * arithmetic.
  *
  * `expertBucket.main` sorts the routed items of `state` by expert into the `buckets` words, one
  * workgroup of up to 256 experts: a header of `[tiles, itemsBase, 0, 0]`, one
@@ -13063,6 +13186,26 @@ export const FORWARD_PROGRAMS: {
 			slots: { state: { access: 'read_write', element: 'u32' } },
 			uniform: { name: 'shape', struct: PASS_SHAPES.select },
 			uses: [FORWARD_FRAGMENTS.selection],
+		}),
+		mask: createWGSLProgram({
+			name: 'select.mask',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	for (var index = local; index < shape.length; index += 64u) {
+		let at = shape.source + entries[index];
+		state[shape.destination + index] = state[at];
+		state[at] = 0xff7fffffu;
+	}
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'u32' },
+				entries: { access: 'read', element: 'u32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.select },
 		}),
 	}),
 	outer: Object.freeze({

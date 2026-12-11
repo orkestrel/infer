@@ -12,14 +12,16 @@ import type { ForwardRuntime, GraphicsForwardInput, ThreadHostOptions } from '@s
  * `runtime` forces a rung; absent, the worker derives it from the host. `host` sizes the thread
  * host of the threaded kernel rung. `address` is the module the worker imports, which must export
  * `createForwardWorker`. Default: `import.meta.url`. `timeout` bounds the worker's start and its
- * destroy, in milliseconds. Default: `THREAD_TIMEOUT`.
+ * destroy, in milliseconds. Default: `THREAD_TIMEOUT`. It holds no `pager`, because an expert pager
+ * runs on the calling thread and the worker's forward never calls one, so `createWorkerForward`
+ * refuses a `pager` key with the `ARGUMENT` code as an unknown option.
  *
  * @example
  * ```ts
  * const options: WorkerForwardOptions = { context, weights, request: { powerPreference: 'high-performance' } }
  * ```
  */
-export interface WorkerForwardOptions extends Omit<GraphicsForwardInput, 'device'> {
+export interface WorkerForwardOptions extends Omit<GraphicsForwardInput, 'device' | 'pager'> {
 	/** Holds the rung the worker runs; absent, the worker derives it from the host. */
 	readonly runtime?: ForwardRuntime
 	/** Holds the options of the thread host the threaded kernel rung starts. */

@@ -75,6 +75,7 @@ import {
 	matchesOutOfVocabulary,
 	quoteFaultText,
 	renderNumber,
+	resolveSelectAdjustment,
 } from '../helpers.js'
 import { isCacheFormat, isSelectForward } from '../validators.js'
 import { Sampler } from '../samplers/Sampler.js'
@@ -94,6 +95,12 @@ import { Sampler } from '../samplers/Sampler.js'
  * abort, or `destroy`. On hybrid `qwen35` architectures, live `DeltaState` pool slots remain
  * strictly `'F32'` and are never shared mutably across requests, while resting prefix snapshots
  * under `'F16'` or `'Q8_0'` narrow once to `'F16'` (falling back to `'F32'` on overflow).
+ *
+ * A generation whose options carry a `prefix` over a token-id prompt, with `prefixes` above 0, rounds
+ * the boundary down to a whole `block` and ends a prefill chunk on it. On a hybrid architecture it
+ * keeps the radix blocks up to that boundary alone, with one `DeltaState` snapshot there, and runs
+ * the prefill chunks after it with `writeback: false`, so the forward reads back no delta state and
+ * no KV rows past the boundary. Without a `prefix`, a hybrid prompt snapshots each chunk's end.
  *
  * `adapt` places an admission fence, drains active slots of the prior epoch, updates the forward's
  * adapter, and clears the prefix cache whenever `(adapter?.digest, scale)` changes. `destroy`
@@ -159,6 +166,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		readonly sampler?: SamplerInterface
 		readonly mask?: MaskInterface
 		readonly maxTokens: number
+		readonly boundary?: number
 		readonly signal?: AbortSignal
 		readonly cleanup: () => void
 		readonly predict?: PromiseWithResolvers<Float32Array<ArrayBuffer>>
@@ -189,6 +197,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly mask?: MaskInterface
 			maskState?: MaskState
 			readonly maxTokens: number
+			readonly boundary?: number
 			readonly signal?: AbortSignal
 			readonly cleanup: () => void
 			readonly predict?: PromiseWithResolvers<Float32Array<ArrayBuffer>>
@@ -455,7 +464,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	 * Generates token ids after a prompt through continuous batched iterations.
 	 *
 	 * @param sequence - Prompt token ids and optional image embeddings, filling 1 to `limit - 1` rows
-	 * @param options - Optional sampler and cap on new tokens
+	 * @param options - Optional sampler, cap on new tokens, and prefix boundary
 	 * @param signal - Cancels this request without disturbing sibling slots
 	 * @returns An async generator yielding drawn token ids and settling with `GenerationResult`
 	 */
@@ -481,6 +490,11 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 		const promptRows = countSequenceRows(entries)
 		const positions = computeRotaryPositions(entries)
+		// The radix cache keys token-id prompts alone, in whole blocks.
+		const boundary =
+			this.#prefixCap > 0 && entries.length === promptRows
+				? Math.floor(Math.min(options.prefix ?? 0, promptRows) / this.#block) * this.#block
+				: 0
 		const id = this.#nextJobId + 1
 		this.#nextJobId = id
 		const cleanup = this.#bindAbort(id, signal)
@@ -494,6 +508,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			...(options.sampler === undefined ? {} : { sampler: options.sampler }),
 			...(options.mask === undefined ? {} : { mask: options.mask }),
 			maxTokens: options.limit ?? Number.POSITIVE_INFINITY,
+			...(boundary > 0 ? { boundary } : {}),
 			...(signal === undefined ? {} : { signal }),
 			cleanup,
 			queue: [],
@@ -1032,7 +1047,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			if (active === undefined) continue
 			const past = active.progress[0] ?? 0
 			const remaining = budget - decodeRows - prefillRows
-			const slice = this.#sliceEntries(active.prompt, past, remaining)
+			const boundary = active.boundary ?? 0
+			// A chunk that would cross the caller's prefix boundary stops on it, so a snapshot lands there.
+			const slice = this.#sliceEntries(
+				active.prompt,
+				past,
+				past < boundary ? Math.min(remaining, boundary - past) : remaining,
+			)
 			if (slice.rows === 0) continue
 			const endRow = past + slice.rows
 			const totalRows = active.promptRows + (active.progress[1] ?? 0)
@@ -1057,13 +1078,28 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
 			// Both forwards may mutate `span.delta` (the CPU forward ignores `writeback`), so mark dirty first.
 			if (this.#hybrid) this.#deltaZeroed[item.active.slot] = 0
-			const writeback = !this.#hybrid || (this.#prefixCap > 0 && item.past < item.active.promptRows)
+			// Past a caller's prefix boundary, a hybrid prompt keeps no prefix node, so its rows stay on
+			// the device; before it, the radix pages must hold their rows on the host.
+			const writeback =
+				!this.#hybrid ||
+				(this.#prefixCap > 0 &&
+					item.past < item.active.promptRows &&
+					item.past < (item.active.boundary ?? item.active.promptRows))
 			const masked =
 				item.active.mask !== undefined &&
 				item.active.maskState !== undefined &&
 				!item.active.maskState.free
+			// A span's selection carries no bias or penalty, so a sampler with either reads full logits.
+			const adjustment = resolveSelectAdjustment(
+				item.active.sampler instanceof Sampler ? item.active.sampler.options : undefined,
+			)
 			const selection =
-				selectCapable && item.readout && item.active.mode === 'generate' && !masked
+				selectCapable &&
+				item.readout &&
+				item.active.mode === 'generate' &&
+				!masked &&
+				adjustment.bias === undefined &&
+				adjustment.penalty === undefined
 					? item.active.sampler === undefined
 						? 1
 						: item.active.sampler instanceof Sampler
@@ -1353,6 +1389,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 						? {}
 						: { mask: next.mask, maskState: cleared.state }),
 					maxTokens: next.maxTokens,
+					...(next.boundary === undefined ? {} : { boundary: next.boundary }),
 					...(next.signal === undefined ? {} : { signal: next.signal }),
 					cleanup: next.cleanup,
 					...(next.predict === undefined ? {} : { predict: next.predict }),
@@ -1478,6 +1515,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 
 	// Inserts newly completed full `block`-token prefix pages and prompt-end partial tail pages into
 	// the LRU radix cache, retaining their KV pages and snapshotting hybrid `DeltaState` boundaries.
+	// A hybrid request with a caller's prefix boundary keeps the blocks up to it alone, with its one
+	// `DeltaState` snapshot there.
 	#cachePrefixBlocks(
 		active: {
 			readonly slot: number
@@ -1486,6 +1525,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly pages: readonly number[]
 			readonly prefixHashes: string[]
 			readonly progress: Int32Array
+			readonly boundary?: number
 		},
 		prevProcessed: number,
 		nextProcessed: number,
@@ -1501,6 +1541,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		// pass revisits them (to reinsert pruned ancestors and keep the radix chain intact).
 		const startBlock = this.#hybrid && end === active.promptRows ? 0 : cachedBlocks
 		let priorHash = startBlock === 0 ? '' : (active.prefixHashes[startBlock - 1] ?? '')
+		const reach = this.#hybrid ? (active.boundary ?? active.promptRows) : active.promptRows
 		for (let blockIndex = startBlock; blockIndex < fullCount; blockIndex += 1) {
 			const start = blockIndex * this.#block
 			const hash =
@@ -1511,12 +1552,15 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const pageId = active.pages[blockIndex]
 			if (
 				pageId !== undefined &&
+				blockEnd <= reach &&
 				(blockEnd > prevProcessed || (this.#hybrid && end === active.promptRows)) &&
 				!this.#prefixNodes.has(hash)
 			) {
 				const slice = active.prompt.slice(start, blockEnd)
 				const snapshot =
-					this.#hybrid && blockEnd === nextProcessed
+					this.#hybrid &&
+					blockEnd === nextProcessed &&
+					(active.boundary === undefined || blockEnd === active.boundary)
 						? this.#snapshotDeltaSlot(active.slot, blockEnd)
 						: undefined
 				this.#insertPrefixNode(
@@ -1534,7 +1578,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 		if (fullCount > cachedBlocks) active.progress[2] = fullCount
 		// Cache partial prompt-end tail page so sibling requests sharing the prompt prefix trigger COW.
-		if (end === active.promptRows && end % this.#block !== 0) {
+		if (end === active.promptRows && end % this.#block !== 0 && end <= reach) {
 			const start = fullCount * this.#block
 			const slice = active.prompt.slice(start, end)
 			const hash = computePrefixHash(adapterKey, priorHash, slice)

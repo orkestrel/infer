@@ -2,6 +2,7 @@ import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ProviderDelta } from '@orkestrel/agent'
 import type {
 	ChatParserInterface,
+	ChatParserReadOptions,
 	ChatParserResult,
 	GoObject,
 	Qwen35ParserOptions,
@@ -63,8 +64,10 @@ export class Qwen35Parser implements ChatParserInterface {
 	#buffer = ''
 	#leading: boolean
 	#trimming = false
+	#trimmingContent = false
 	#collecting = false
 	#pending = ''
+	#idMode = false
 	#stopped = false
 
 	/**
@@ -110,11 +113,14 @@ export class Qwen35Parser implements ChatParserInterface {
 	 * Reads one piece of the reply's text and returns the deltas it settles.
 	 *
 	 * @param text - The next piece of decoded text
+	 * @param options - Optional provenance flag stating whether the piece arrived as a special token id
 	 * @returns The `thinking` delta, then the `content` delta, each where the piece settles one
 	 */
-	read(text: string): readonly ProviderDelta[] {
+	read(text: string, options?: ChatParserReadOptions): readonly ProviderDelta[] {
 		this.#check()
-		return this.#add(text, false)
+		if (options?.special === undefined) return this.#add(text, false)
+		this.#idMode = true
+		return this.#addToken(text, options.special)
 	}
 
 	/**
@@ -125,7 +131,15 @@ export class Qwen35Parser implements ChatParserInterface {
 	stop(): readonly ProviderDelta[] {
 		this.#check()
 		this.#stopped = true
-		return this.#add('', true)
+		if (!this.#idMode) return this.#add('', true)
+		if (this.#state !== 'content') return []
+		const tail = this.#collecting ? `${QWEN35_TOOL_OPEN}${this.#pending}` : this.#pending
+		this.#pending = ''
+		this.#collecting = false
+		if (tail.length === 0) return []
+		const deltas: readonly ProviderDelta[] = [{ channel: 'content', text: tail }]
+		this.#deltas.push(...deltas)
+		return deltas
 	}
 
 	// Refuses a read after the reply ended.
@@ -143,6 +157,119 @@ export class Qwen35Parser implements ChatParserInterface {
 			.filter((delta) => delta.channel === channel)
 			.map((delta) => delta.text)
 			.join('')
+	}
+
+	// Processes one token-provenance piece without allowing non-special text to trigger structural tags.
+	#addToken(text: string, special: boolean): readonly ProviderDelta[] {
+		if (text.length === 0) return []
+		if (this.#state === 'thinking') {
+			return this.#readTokenThinking(text, special)
+		}
+		if (this.#state === 'eating') {
+			if (special && text === QWEN35_TOOL_OPEN) {
+				this.#buffer = ''
+				this.#state = 'content'
+				this.#collecting = true
+				this.#pending = ''
+				return []
+			}
+			const trimmed = trimGoSpaceStart(`${this.#buffer}${text}`)
+			this.#buffer = ''
+			if (trimmed === '') return []
+			this.#state = 'content'
+			return this.#readTokenContent(trimmed, special)
+		}
+		return this.#readTokenContent(text, special)
+	}
+
+	// Handles one token-provenance piece while in the thinking state.
+	#readTokenThinking(text: string, special: boolean): readonly ProviderDelta[] {
+		if (special && text === THINK_OPEN && this.#leading) {
+			this.#buffer = ''
+			this.#leading = false
+			this.#trimming = true
+			return []
+		}
+		if (special && text === THINK_CLOSE) {
+			this.#leading = false
+			this.#trimming = false
+			const thinking = trimGoSpaceEnd(this.#buffer)
+			this.#buffer = ''
+			this.#state = 'eating'
+			return this.#recordDelta('thinking', thinking)
+		}
+		if (special && text === QWEN35_TOOL_OPEN) {
+			this.#leading = false
+			this.#trimming = false
+			const thinking = trimGoSpaceEnd(this.#buffer)
+			this.#buffer = ''
+			this.#state = 'content'
+			this.#collecting = true
+			this.#pending = ''
+			return this.#recordDelta('thinking', thinking)
+		}
+		const combined = `${this.#buffer}${text}`
+		if (this.#leading) {
+			const trimmed = trimGoSpaceStart(combined)
+			if (trimmed === '') {
+				this.#buffer = combined
+				return []
+			}
+			this.#leading = false
+		}
+		const current = this.#trimming ? trimGoSpaceStart(combined) : combined
+		if (this.#trimming) {
+			if (current === '') {
+				this.#buffer = ''
+				return []
+			}
+			this.#trimming = false
+		}
+		const settled = trimGoSpaceEnd(current)
+		this.#buffer = current.slice(settled.length)
+		return this.#recordDelta('thinking', settled)
+	}
+
+	// Handles one token-provenance piece while in the content state.
+	#readTokenContent(text: string, special: boolean): readonly ProviderDelta[] {
+		if (this.#collecting) {
+			if (special && text === QWEN35_TOOL_CLOSE) {
+				const call = readToolCall(this.#pending, this.#tools)
+				this.#calls.push({ id: generateToolCallId(), ...call })
+				this.#pending = ''
+				this.#collecting = false
+				this.#trimmingContent = true
+				return []
+			}
+			this.#pending = `${this.#pending}${text}`
+			return []
+		}
+		if (special && text === QWEN35_TOOL_OPEN) {
+			this.#pending = ''
+			this.#collecting = true
+			this.#trimmingContent = false
+			return []
+		}
+		const raw = `${this.#pending}${text}`
+		const current = this.#trimmingContent ? trimGoSpaceStart(raw) : raw
+		if (this.#trimmingContent) {
+			if (current === '') {
+				this.#pending = ''
+				return []
+			}
+			this.#trimmingContent = false
+		}
+		const settled = trimGoSpaceEnd(current)
+		this.#pending = current.slice(settled.length)
+		return this.#recordDelta('content', settled)
+	}
+
+	// Records and returns one non-empty channel delta.
+	#recordDelta(channel: ProviderDelta['channel'], text: string): readonly ProviderDelta[] {
+		if (text.length === 0) return []
+		const deltas: readonly ProviderDelta[] = [{ channel, text }]
+		this.#deltas.push(...deltas)
+		return deltas
 	}
 
 	// Mirrors Qwen35Parser.Add: settles the buffer's events, then passes content to the call reader.

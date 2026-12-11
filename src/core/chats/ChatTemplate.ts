@@ -19,7 +19,7 @@ import type {
 	ChatTemplateRenderOptions,
 } from '../types.js'
 import { InferError } from '../errors.js'
-import { buildChatMessages } from '../helpers.js'
+import { buildChatMessages, checkTemplateSpecials } from '../helpers.js'
 
 /**
  * Renders a conversation into prompt text with the chat template a base file carries, through
@@ -28,13 +28,15 @@ import { buildChatMessages } from '../helpers.js'
  * @remarks
  * The constructor reads its options once and compiles the source with `createTemplateTree`,
  * translating `TemplateError` `'FORMAT'` into `InferError` `'FORMAT'` (preserving `feature`,
- * `line`, and `column`). It refuses options that are not an object, a `source` that is not a
- * string, and a `bosToken` or `eosToken` that is not a string, with the `ARGUMENT` code. A render
- * reads `messages`, `add_generation_prompt`, `bos_token`, and `eos_token`, plus `tools` and
- * `documents` (defaulting to `none` when omitted), and optional `enable_thinking` and
- * `add_vision_id`. It translates `TemplateError` `'EVALUATION'` and `'RAISE'` into `InferError`
- * `'ARGUMENT'` (preserving `context.message` on `raise_exception` and `context.feature` on
- * runtime refusals).
+ * `line`, and `column`). It refuses options that are not an object, a `source`, `bosToken`, or
+ * `eosToken` that is not a string, and a `specials` option that is not an array of non-empty
+ * strings, with the `ARGUMENT` code. A render reads `messages`, `add_generation_prompt`,
+ * `bos_token`, and `eos_token`, plus `tools` and `documents` (defaulting to `none` when omitted),
+ * and optional `enable_thinking`, `add_vision_id`, and `trust` (default `false`). When `trust` is
+ * `false` and `specials` is non-empty, `checkTemplateSpecials` refuses any configured special
+ * token inside `messages`, `tools`, or `documents` with the `ARGUMENT` code. It translates
+ * `TemplateError` `'EVALUATION'` and `'RAISE'` into `InferError` `'ARGUMENT'` (preserving
+ * `context.message` on `raise_exception` and `context.feature` on runtime refusals).
  *
  * @example
  * ```ts
@@ -47,12 +49,13 @@ export class ChatTemplate implements ChatTemplateInterface {
 	readonly #tree: TemplateTreeInterface
 	readonly #bos: string | undefined
 	readonly #eos: string | undefined
+	readonly #specials: readonly string[]
 
 	/**
 	 * Creates one chat template by compiling its source.
 	 *
-	 * @param options - The template's Jinja source and the texts of the base file's
-	 * beginning-of-sequence and end-of-sequence tokens
+	 * @param options - The template's Jinja source, the texts of the base file's beginning-of-sequence
+	 * and end-of-sequence tokens, and optional special-token texts refused in untrusted inputs
 	 */
 	constructor(options: ChatTemplateOptions) {
 		const resolved = resolveOptions(
@@ -61,6 +64,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 				source: requiredOption(isString),
 				bosToken: optionalOption(isString),
 				eosToken: optionalOption(isString),
+				specials: optionalOption((value): value is readonly string[] => isArray(value)),
 			} satisfies OptionFieldsFor<ChatTemplateOptions>,
 			{
 				door: 'ChatTemplate',
@@ -69,6 +73,12 @@ export class ChatTemplate implements ChatTemplateInterface {
 						return new InferError('A chat template takes an options object holding its source.', {
 							code: 'ARGUMENT',
 						})
+					}
+					if (fault.key === 'specials') {
+						return new InferError(
+							'A chat template takes specials as an array of non-empty strings.',
+							{ code: 'ARGUMENT', context: { field: 'specials' } },
+						)
 					}
 					if (fault.reason !== 'unknown') {
 						return new InferError(
@@ -83,6 +93,17 @@ export class ChatTemplate implements ChatTemplateInterface {
 						cause,
 					})
 				},
+				check: (candidate) => {
+					if (
+						candidate.specials !== undefined &&
+						!candidate.specials.every((entry) => isString(entry) && entry.length > 0)
+					) {
+						throw new InferError(
+							'A chat template takes specials as an array of non-empty strings.',
+							{ code: 'ARGUMENT', context: { field: 'specials' } },
+						)
+					}
+				},
 			},
 		)
 		try {
@@ -93,6 +114,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 		this.#source = resolved.source
 		this.#bos = resolved.bosToken
 		this.#eos = resolved.eosToken
+		this.#specials = Object.freeze([...(resolved.specials ?? [])])
 	}
 
 	get source(): string {
@@ -103,7 +125,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 	 * Renders a conversation into prompt text.
 	 *
 	 * @param messages - The conversation, in order
-	 * @param options - Optional generation prompt, tools, documents, thinking, and vision settings
+	 * @param options - Optional generation prompt, tools, documents, thinking, vision, and trust settings
 	 * @returns The prompt text
 	 *
 	 * @example
@@ -123,25 +145,29 @@ export class ChatTemplate implements ChatTemplateInterface {
 		const enableThinking: unknown =
 			given === undefined ? undefined : Reflect.get(given, 'enableThinking')
 		const addVisionId: unknown = given === undefined ? undefined : Reflect.get(given, 'addVisionId')
+		const trust: unknown = given === undefined ? false : (Reflect.get(given, 'trust') ?? false)
 		if (
 			typeof prompt !== 'boolean' ||
+			typeof trust !== 'boolean' ||
 			(enableThinking !== undefined && typeof enableThinking !== 'boolean') ||
 			(addVisionId !== undefined && typeof addVisionId !== 'boolean')
 		) {
 			throw new InferError(
-				'A chat template render takes addGenerationPrompt, enableThinking, and addVisionId as booleans.',
+				'A chat template render takes addGenerationPrompt, enableThinking, addVisionId, and trust as booleans.',
 				{ code: 'ARGUMENT' },
 			)
 		}
-		if (
-			documents !== undefined &&
-			(!isArray(documents) || !documents.every((item) => isRecord(item) || isMap(item)))
-		) {
-			throw new InferError('A chat template render takes documents as an array of objects.', {
-				code: 'ARGUMENT',
+		const validatedDocuments =
+			documents === undefined ? null : ChatTemplate.#readDocuments(documents)
+		const projectedTools = tools === undefined ? null : ChatTemplate.#projectTools(tools)
+		if (!trust && this.#specials.length > 0) {
+			checkTemplateSpecials(messages, this.#specials, {
+				...(projectedTools === null
+					? {}
+					: { tools: projectedTools.map((entry) => entry.function) }),
+				...(validatedDocuments === null ? {} : { documents: validatedDocuments.records }),
 			})
 		}
-		const projectedTools = tools === undefined ? null : ChatTemplate.#projectTools(tools)
 		try {
 			return this.#tree.evaluate({
 				messages: buildChatMessages(messages),
@@ -149,7 +175,7 @@ export class ChatTemplate implements ChatTemplateInterface {
 				bos_token: this.#bos,
 				eos_token: this.#eos,
 				tools: projectedTools,
-				documents: documents ?? null,
+				documents: validatedDocuments === null ? null : validatedDocuments.raw,
 				...(enableThinking === undefined ? {} : { enable_thinking: enableThinking }),
 				...(addVisionId === undefined ? {} : { add_vision_id: addVisionId }),
 			})
@@ -158,8 +184,41 @@ export class ChatTemplate implements ChatTemplateInterface {
 		}
 	}
 
+	// Validates retrieval documents once and produces plain record views for special-token scanning.
+	static #readDocuments(documents: unknown): {
+		readonly raw: ReadonlyArray<Readonly<Record<string, unknown>> | ReadonlyMap<unknown, unknown>>
+		readonly records: ReadonlyArray<Readonly<Record<string, unknown>>>
+	} {
+		if (!isArray(documents)) {
+			throw new InferError('A chat template render takes documents as an array of objects.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const raw: Array<Readonly<Record<string, unknown>> | ReadonlyMap<unknown, unknown>> = []
+		const records: Array<Readonly<Record<string, unknown>>> = []
+		for (const item of documents) {
+			if (isRecord(item)) {
+				raw.push(item)
+				records.push(item)
+			} else if (isMap(item)) {
+				raw.push(item)
+				records.push(
+					Object.fromEntries(Array.from(item.entries(), ([key, value]) => [String(key), value])),
+				)
+			} else {
+				throw new InferError('A chat template render takes documents as an array of objects.', {
+					code: 'ARGUMENT',
+				})
+			}
+		}
+		return { raw, records }
+	}
+
 	// Projects `@orkestrel/agent` tool definitions into Hugging Face's `{ type: 'function', function }` schema.
-	static #projectTools(tools: unknown): ReadonlyArray<Readonly<Record<string, unknown>>> {
+	static #projectTools(tools: unknown): ReadonlyArray<{
+		readonly type: 'function'
+		readonly function: NonNullable<ChatTemplateRenderOptions['tools']>[number]
+	}> {
 		if (!isArray(tools)) {
 			throw new InferError('A chat template render takes tools as an array of tool definitions.', {
 				code: 'ARGUMENT',

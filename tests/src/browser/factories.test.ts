@@ -439,7 +439,7 @@ describe('browser factories', () => {
 		})
 	})
 
-	it('refuses options.device with ARGUMENT and creates a PortForward over the worker', async () => {
+	it('refuses options.device and options.pager with ARGUMENT and creates a PortForward over the worker', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
@@ -450,6 +450,11 @@ describe('browser factories', () => {
 				{ context: options.context, weights: options.weights, device: borrowed },
 			]),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
+		await expect(
+			Reflect.apply(createWorkerForward, undefined, [
+				{ context: options.context, weights: options.weights, pager: { stage: () => undefined } },
+			]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'pager' } })
 		const forward = await createWorkerForward({
 			context: options.context,
 			weights: options.weights,

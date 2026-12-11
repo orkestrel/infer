@@ -2865,6 +2865,10 @@ describe('setup batch scheduler fixtures', () => {
 		const logits = await fx.scheduler.predict([1, 2, 3])
 		expect(logits.length).toBe(TINY_ARCHITECTURE.vocabulary)
 		expect(fx.calls.count).toBeGreaterThan(0)
+		// An attention base writes every span back.
+		expect(fx.calls.calls.flatMap(([call]) => call.writebacks)).toStrictEqual(
+			fx.calls.calls.flatMap(([call]) => call.pasts.map(() => true)),
+		)
 		const wrapped = createRecordingBatchForward(fx.forward)
 		expect(wrapped.calls.count).toBe(0)
 		expect(await runPlantedSharedDeltaControl()).toBe(false)

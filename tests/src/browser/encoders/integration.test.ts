@@ -3,6 +3,7 @@ import { decodeBase64 } from '@orkestrel/codec'
 import { computePDFGrid, createPDFDocument } from '@orkestrel/pdf'
 import {
 	computeProjectorLayout,
+	computeVisionLayout,
 	createEncoder,
 	createGraphicsEncoder,
 	createSerialExecutor,
@@ -11,6 +12,8 @@ import {
 	GraphicsEncoder,
 	isInferError,
 	MemorySource,
+	planVisionPasses,
+	readDeviceLimits,
 	readGGUFHeader,
 	readProjector,
 	writeProjectorWeights,
@@ -201,5 +204,83 @@ describe('GraphicsEncoder', () => {
 		const [[columns = 1, rows = 1] = []] = grids
 		const embedding = await encoder.encode(buildTinyImage(shape, columns, rows, 17))
 		expect(embedding.values.every(Number.isFinite)).toBe(true)
+	})
+
+	it('matches forced-F32 GraphicsEncoder at 0-ULP on native BF16 matrices and supports multi-bank fallback', async () => {
+		const { projector, grids, limit } = requireValue(TINY_PROJECTORS[0], 'the narrow projector')
+		const bytes = buildTinyProjector(projector)
+		const header = readGGUFHeader(bytes)
+		const shape = readProjector(header.metadata)
+		const nativeWeights = computeProjectorLayout(shape, limit, header.tensors)
+		expect(nativeWeights.hidden.matrix.format).toBe('BF16')
+
+		const f32Tensors = header.tensors.map((tensor) => ({ ...tensor, format: 'F32' as const }))
+		const f32Weights = computeProjectorLayout(shape, limit, f32Tensors)
+		const f32Mem = new WebAssembly.Memory({
+			initial: Math.ceil(f32Weights.length / 65_536),
+			maximum: Math.ceil(f32Weights.length / 65_536),
+		})
+		writeProjectorWeights(f32Mem, bytes, header, f32Weights)
+		const digest = await digestBytes(bytes)
+		const opened = await openPassDevice()
+		const f32Gpu = new GraphicsEncoder(opened.device, {
+			context: { memory: f32Mem, strict: true, projector: shape, limit },
+			weights: f32Weights,
+			digest,
+		})
+		onTestFinished(() => f32Gpu.destroy())
+
+		const streamed = await createGraphicsEncoder(new MemorySource(bytes), {
+			device: opened.device,
+			strict: true,
+			limit,
+		})
+		onTestFinished(() => streamed.destroy())
+
+		const multiOpened = await openPassDevice()
+		const realLimits = multiOpened.device.limits
+		const vision = computeVisionLayout(shape, limit)
+		const tightBuffer = Math.max(
+			4 * vision.table,
+			Math.ceil((nativeWeights.length - vision.weights) / 2),
+		)
+		Object.defineProperty(multiOpened.device, 'limits', {
+			configurable: true,
+			value: {
+				maxBufferSize: tightBuffer,
+				maxStorageBufferBindingSize: realLimits.maxStorageBufferBindingSize,
+				maxStorageBuffersPerShaderStage: realLimits.maxStorageBuffersPerShaderStage,
+				minStorageBufferOffsetAlignment: realLimits.minStorageBufferOffsetAlignment,
+				maxComputeWorkgroupsPerDimension: realLimits.maxComputeWorkgroupsPerDimension,
+				maxComputeInvocationsPerWorkgroup: realLimits.maxComputeInvocationsPerWorkgroup,
+				maxComputeWorkgroupStorageSize: realLimits.maxComputeWorkgroupStorageSize,
+				minUniformBufferOffsetAlignment: realLimits.minUniformBufferOffsetAlignment,
+			},
+		})
+		const multiPlan = planVisionPasses({
+			projector: shape,
+			weights: nativeWeights,
+			limit,
+			columns: shape.merge,
+			rows: shape.merge,
+			limits: readDeviceLimits(multiOpened.device.limits),
+		})
+		expect(multiPlan.banks.length).toBeGreaterThanOrEqual(2)
+		const multiGpu = await createGraphicsEncoder(new MemorySource(bytes), {
+			device: multiOpened.device,
+			strict: true,
+			limit,
+		})
+		onTestFinished(() => multiGpu.destroy())
+
+		const [[columns = 1, rows = 1] = []] = grids
+		const image = buildTinyImage(shape, columns, rows, 23)
+		const [refOut, bf16Out, multiOut] = await Promise.all([
+			f32Gpu.encode(image),
+			streamed.encode(image),
+			multiGpu.encode(image),
+		])
+		expect(bf16Out.digest).toBe(refOut.digest)
+		expect(multiOut.digest).toBe(refOut.digest)
 	})
 })

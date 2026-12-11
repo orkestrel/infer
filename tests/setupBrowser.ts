@@ -2851,7 +2851,6 @@ export function pickWorkerForwardOptions(options: WorkerForwardOptions): WorkerF
 		...pickDefined({
 			adapter: options.adapter,
 			patch: options.patch,
-			pager: options.pager,
 			chunk: options.chunk,
 			taper: options.taper,
 			features: options.features,

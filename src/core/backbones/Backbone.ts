@@ -40,6 +40,7 @@ import type {
 	ScoreResult,
 	SectionInput,
 	SectionInterface,
+	SelectCommand,
 	SelectForwardInterface,
 	SelectResult,
 	SequenceEntry,
@@ -104,9 +105,12 @@ import {
 	matchesCount,
 	matchesOutOfVocabulary,
 	readCacheRow,
+	readSharedEmbedding,
 	renderNumber,
+	resolveSelectAdjustment,
 	sumDrafterResults,
 	writeCacheRow,
+	writeSharedEmbedding,
 } from '../helpers.js'
 import { isExpertPager } from '../validators.js'
 import { KernelForward } from '../forwards/KernelForward.js'
@@ -178,6 +182,19 @@ import { isCacheFormat, isSelectForward } from '../validators.js'
  * prefix decides what it reuses, as it does for a call that names no key. A parked slot drops a
  * round's delta copy, so a rewind inside that round's rows runs from position 0.
  *
+ * The options' `prefixes` sets how many prefix snapshots the backbone keeps, each a copy the
+ * forward's `save` took of a token-id prefix's rows. A generation without a drafter whose options
+ * carry a `prefix` runs that many leading prompt rows first, at most all but the last, and keeps
+ * their copy, unless the head holds an image embedding. A `load` keeps no snapshot, since a cache
+ * snapshot's tokens hold an image's rows as zero ids; its rows serve the slot it writes alone, and
+ * a prefix a generation keeps over them runs from row 0 or a kept snapshot, wherever that slot
+ * moves. A prefix a generation keeps again marks its snapshot used most recently. A forward
+ * whose sequence starts with a snapshot's token ids, past what the cached list, a round's copy,
+ * or a draft checkpoint keeps of it, loads the longest such snapshot and runs the rows after it,
+ * so a base with delta blocks reuses a shared system prompt across conversations that diverge
+ * after it. Snapshots serve every slot. When the snapshots are all held, the one used least
+ * recently is dropped. A change of adapter or section patch drops them all, as `destroy` does.
+ *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and its command's
  * `check` checks them again where `ForwardInterface` states: the default forward yields to the host
@@ -209,13 +226,16 @@ export class Backbone implements BackboneInterface {
 	readonly #hybrid: boolean
 	readonly #round: RoundLayout
 	readonly #slots: number
+	readonly #capacity: number
 	readonly #emitter: Emitter<BackboneEventMap>
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly SequenceEntry[] = []
+	#snapshots: readonly CacheSlot[] = []
 	#settled: readonly number[] = []
 	#checkpoint: { readonly cached: readonly number[]; readonly cache: CacheState } | undefined
 	#state: DeltaState | undefined
 	#key: string | undefined
+	#loaded = false
 	#parked: ReadonlyMap<string, CacheSlot> = new Map()
 	#adapter: AdapterInterface | undefined
 	#patch: SectionInterface | undefined
@@ -227,20 +247,20 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @remarks
 	 * Thrown with the `ARGUMENT` code as `checkBackboneOptions` states, when the memory holds fewer
-	 * bytes than the `weights` layout's `length`, for a `slots` that is no positive integer, or for
-	 * an adapter with a non-finite scale; with the `BINDING` code when an initial adapter or section
-	 * patch does not fit the base architecture or digest; and with the `UNSUPPORTED` code for more
-	 * than one slot over a forward that leaves `save` or `load` out, an active initial adapter over a
-	 * forward that leaves `adapt` out, or an initial section patch over a forward that leaves
-	 * `section` out.
+	 * bytes than the `weights` layout's `length`, for a `slots` that is no positive integer, a
+	 * `prefixes` that is no non-negative integer, or an adapter with a non-finite scale; with the
+	 * `BINDING` code when an initial adapter or section patch does not fit the base architecture or
+	 * digest; and with the `UNSUPPORTED` code for more than one slot or any prefix snapshot over a
+	 * forward that leaves `save` or `load` out, an active initial adapter over a forward that leaves
+	 * `adapt` out, or an initial section patch over a forward that leaves `section` out.
 	 *
 	 * @param options - The context the executor started on, where the base's weights sit in its
 	 * memory, the started executor, which the backbone then owns, the digest and the tokenizer of the
 	 * base file, whether the base ties its output projection to its embedding, the forward seam,
 	 * which the backbone then owns, an optional initial LoRA adapter, an optional initial full-rank
-	 * section patch, the event hooks and their error handler, and the most cache slots it keeps.
-	 * Default forward: a `KernelForward` over the context, the weights, and the executor. Default
-	 * slots: 1.
+	 * section patch, the event hooks and their error handler, the most cache slots it keeps, and the
+	 * most prefix snapshots it keeps. Default forward: a `KernelForward` over the context, the
+	 * weights, and the executor. Default slots: 1. Default prefixes: 0.
 	 */
 	constructor(options: BackboneOptions) {
 		const resolved = resolveOptions(
@@ -283,6 +303,7 @@ export class Backbone implements BackboneInterface {
 				on: optionalOption((value): value is EmitterHooks<BackboneEventMap> => isRecord(value)),
 				error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 				slots: defaultOption(isNumber, 1),
+				prefixes: defaultOption(isNumber, 0),
 				adapter: optionalOption(
 					(value): value is AdapterInterface =>
 						isObject(value) &&
@@ -319,8 +340,25 @@ export class Backbone implements BackboneInterface {
 				},
 			},
 		)
-		const { context, weights, executor, digest, tokenizer, slots, adapter, patch, pager } = resolved
+		const {
+			context,
+			weights,
+			executor,
+			digest,
+			tokenizer,
+			slots,
+			prefixes,
+			adapter,
+			patch,
+			pager,
+		} = resolved
 		checkCount(slots, 'A backbone', 'slots')
+		if (!matchesCount(prefixes, 0)) {
+			throw new InferError(
+				`A backbone needs a non-negative integer prefixes; ${renderNumber(prefixes)} is not one.`,
+				{ code: 'ARGUMENT', context: { prefixes } },
+			)
+		}
 		const bytes = context.memory.buffer.byteLength
 		if (bytes < weights.length) {
 			throw new InferError(
@@ -354,6 +392,12 @@ export class Backbone implements BackboneInterface {
 				{ code: 'UNSUPPORTED', context: { slots } },
 			)
 		}
+		if (prefixes > 0 && (forward.save === undefined || forward.load === undefined)) {
+			throw new InferError(
+				`A backbone keeps ${prefixes} prefix snapshots only over a forward that saves and loads its cache, and its forward leaves save or load out; load it with no prefixes, or on a forward that saves and loads, such as the default KernelForward.`,
+				{ code: 'UNSUPPORTED', context: { prefixes } },
+			)
+		}
 		if (adapter !== undefined && adapter.scale !== 0 && forward.adapt === undefined) {
 			throw new InferError(
 				'The backbone runs over a forward seam that does not support adapters; use a forward that implements adapt, such as the default KernelForward.',
@@ -370,6 +414,7 @@ export class Backbone implements BackboneInterface {
 		this.#executor = executor
 		this.#forward = forward
 		this.#slots = slots
+		this.#capacity = prefixes
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
@@ -379,6 +424,17 @@ export class Backbone implements BackboneInterface {
 		this.#emitter = new Emitter<BackboneEventMap>(
 			pickDefined({ on: resolved.on, error: resolved.error }),
 		)
+		const forwardShared = readSharedEmbedding(forward)
+		writeSharedEmbedding(this, {
+			embedding: weights.embedding,
+			context,
+			lock: (work) => this.#runShared(work),
+			...(forwardShared?.graphics === undefined ? {} : { graphics: forwardShared.graphics }),
+			check: () => {
+				checkDestroyed(this.#destroyed, 'The backbone')
+				forwardShared?.check()
+			},
+		})
 	}
 
 	get architecture(): Architecture {
@@ -622,7 +678,7 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @param prompt - The prompt's token ids and image embeddings, filling 1 to `limit` − 1 cache rows
 	 * @param options - The sampler, the cap on new tokens, the drafter, the conversation's slot key,
-	 * and the context shift
+	 * the context shift, and the prompt rows to keep as a prefix snapshot
 	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code.
 	 * An abort after a step's last block check lets that step yield its token, after which the next
 	 * `next()` rejects, or return `end` for an end token.
@@ -685,6 +741,14 @@ export class Backbone implements BackboneInterface {
 		if (drafter !== undefined && tokens.length === sequence.length) {
 			const end = Math.min(room, sequence.length + (options.limit ?? limit))
 			return yield* this.#accept(tokens, drafter, sampler, end, signal, slot, clock)
+		}
+		// A snapshot keys token ids alone, so a head that holds an image embedding keeps none.
+		const boundary = Math.min(options.prefix ?? 0, sequence.length - 1)
+		const head = sequence
+			.slice(0, boundary)
+			.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+		if (drafter === undefined && this.#capacity > 0 && boundary > 0 && head.length === boundary) {
+			await this.#track(this.#capture(Array.from(this.#forwards), head, signal, slot))
 		}
 		// The sampler's history: the prompt's token ids and every token drawn, which a shift keeps.
 		const history = Array.from(tokens)
@@ -750,8 +814,25 @@ export class Backbone implements BackboneInterface {
 			const entries = this.#admit(sequence, signal)
 			const masked =
 				mask !== undefined && maskState.current !== undefined && !maskState.current.free
+			const adjustment = resolveSelectAdjustment(
+				sampler instanceof Sampler ? sampler.options : undefined,
+			)
+			const plain = adjustment.bias === undefined && adjustment.penalty === undefined
+			// A selection reads its penalty window from the sequence, which a shift leaves shorter
+			// than the sampler's history; it selects only while both windows hold the same ids.
+			const reach = adjustment.penalty?.window ?? 0
+			const numeric =
+				reach === 0
+					? history
+					: sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+			const aligned =
+				numeric.length === history.length ||
+				(numeric.length >= reach &&
+					numeric
+						.slice(numeric.length - reach)
+						.every((id, index) => id === history[history.length - reach + index]))
 			const pickLimit =
-				!isSelectForward(this.#forward) || masked
+				!isSelectForward(this.#forward) || masked || !aligned
 					? undefined
 					: sampler === undefined
 						? 1
@@ -760,6 +841,7 @@ export class Backbone implements BackboneInterface {
 							: undefined
 			const advanceCount =
 				pickLimit === 1 &&
+				plain &&
 				mask === undefined &&
 				isSelectForward(this.#forward) &&
 				this.#forward.advance !== undefined &&
@@ -801,7 +883,15 @@ export class Backbone implements BackboneInterface {
 			}
 			const token =
 				pickLimit !== undefined
-					? await this.#pick(Array.from(this.#forwards), entries, pickLimit, sampler, signal, slot)
+					? await this.#pick(
+							Array.from(this.#forwards),
+							entries,
+							pickLimit,
+							adjustment,
+							sampler,
+							signal,
+							slot,
+						)
 					: this.#drawMasked(
 							await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot)),
 							history,
@@ -1063,7 +1153,9 @@ export class Backbone implements BackboneInterface {
 		await Promise.allSettled(Array.from(this.#forwards))
 		this.#settled = []
 		this.#checkpoint = undefined
+		this.#loaded = false
 		this.#parked = new Map()
+		this.#snapshots = []
 		try {
 			await this.#forward.destroy()
 		} finally {
@@ -1210,8 +1302,14 @@ export class Backbone implements BackboneInterface {
 		key: string | undefined,
 	): Promise<readonly [samples: readonly number[], states: readonly Float32Array[]]> {
 		const chunk = proposals.slice(0, ROUND_ROWS - 1)
+		// A round's selection carries no bias or penalty, so a sampler with either reads full rows.
+		const adjustment = resolveSelectAdjustment(
+			sampler instanceof Sampler ? sampler.options : undefined,
+		)
 		const selection =
 			isSelectForward(this.#forward) &&
+			adjustment.bias === undefined &&
+			adjustment.penalty === undefined &&
 			(sampler === undefined || (sampler instanceof Sampler && sampler.limit === 1))
 				? 1
 				: undefined
@@ -1843,6 +1941,7 @@ export class Backbone implements BackboneInterface {
 			this.#state = undefined
 			this.#checkpoint = undefined
 			this.#key = undefined
+			this.#loaded = false
 			return
 		}
 		const run = this.#forward.load
@@ -1877,11 +1976,12 @@ export class Backbone implements BackboneInterface {
 		this.#state = undefined
 		this.#checkpoint = undefined
 		this.#key = undefined
-		await run.call(this.#forward, {
-			state: { rows, keys, values, ...(delta === undefined ? {} : { delta }) },
-		})
+		this.#loaded = false
+		const state: CacheState = { rows, keys, values, ...(delta === undefined ? {} : { delta }) }
+		await run.call(this.#forward, { state })
 		this.#cached = Array.from(snapshot.tokens)
 		this.#settled = Array.from(snapshot.tokens)
+		this.#loaded = true
 	}
 
 	// Holds a forward among those in flight until it settles, so later forwards and `destroy` wait.
@@ -1892,6 +1992,21 @@ export class Backbone implements BackboneInterface {
 		} finally {
 			this.#forwards.delete(forward)
 		}
+	}
+
+	// Serializes shared-embedding readout work behind active forwards and before `destroy`.
+	#runShared<T>(work: () => Promise<T> | T): Promise<T> {
+		this.#check(undefined)
+		const prior = Array.from(this.#forwards)
+		return this.#track(this.#executeShared(prior, work))
+	}
+
+	async #executeShared<T>(
+		prior: ReadonlyArray<Promise<unknown>>,
+		work: () => Promise<T> | T,
+	): Promise<T> {
+		await this.#follow(prior, undefined)
+		return await work()
 	}
 
 	// Waits for every forward that arrived earlier, then checks the signal and `destroy`.
@@ -1922,7 +2037,9 @@ export class Backbone implements BackboneInterface {
 			this.#checkpoint = undefined
 			this.#state = undefined
 			this.#parked = new Map()
+			this.#snapshots = []
 			this.#key = undefined
+			this.#loaded = false
 		}
 		this.#adapter = next
 	}
@@ -1946,7 +2063,9 @@ export class Backbone implements BackboneInterface {
 			this.#checkpoint = undefined
 			this.#state = undefined
 			this.#parked = new Map()
+			this.#snapshots = []
 			this.#key = undefined
+			this.#loaded = false
 		}
 		this.#patch = next
 	}
@@ -2024,11 +2143,12 @@ export class Backbone implements BackboneInterface {
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		limit: number,
+		adjustment: Pick<SelectCommand, 'bias' | 'penalty'>,
 		sampler: SamplerInterface | undefined,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
 	): Promise<number> {
-		const top = await this.#track(this.#selectTop(prior, sequence, limit, signal, key))
+		const top = await this.#track(this.#selectTop(prior, sequence, limit, adjustment, signal, key))
 		const { vocabulary } = this.#context.architecture
 		const token = sampler instanceof Sampler ? sampler.select(top) : (top.ids[0] ?? 0)
 		if (matchesOutOfVocabulary(token, vocabulary)) {
@@ -2084,11 +2204,13 @@ export class Backbone implements BackboneInterface {
 		return result
 	}
 
-	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`.
+	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`,
+	// with the sampler's bias and recent-token penalties applied before the cut.
 	async #selectTop(
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		limit: number,
+		adjustment: Pick<SelectCommand, 'bias' | 'penalty'>,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
 	): Promise<SelectResult> {
@@ -2107,6 +2229,7 @@ export class Backbone implements BackboneInterface {
 			sequence,
 			past,
 			limit,
+			...adjustment,
 			check: () => this.#check(signal),
 		})
 		if (metered) this.#rate(countSequenceRows(sequence) - past, begun)
@@ -2180,6 +2303,7 @@ export class Backbone implements BackboneInterface {
 		await this.#select(key)
 		this.#state = undefined
 		this.#cached = []
+		this.#loaded = false
 		const metered = this.#emitter.count('metric') > 0
 		const begun = metered ? performance.now() : 0
 		const opening =
@@ -2191,6 +2315,40 @@ export class Backbone implements BackboneInterface {
 		if (metered) this.#rate(countSequenceRows(sequence), begun)
 		this.#cached = sequence
 		return opening
+	}
+
+	// Runs a generation's prefix of token ids on the slot a key names, reusing what the cache or a
+	// shorter snapshot holds of it, and keeps the forward's copy of its rows as a prefix snapshot. A
+	// prefix a snapshot already holds runs nothing, since the generation's first forward loads it or
+	// the live cache covers it, and marks that snapshot used most recently. Rows a `load` wrote serve
+	// no prefix, since their zero ids may stand for an image's rows, so the prefix runs past them.
+	async #capture(
+		prior: ReadonlyArray<Promise<unknown>>,
+		prefix: readonly number[],
+		signal: AbortSignal | undefined,
+		key: string | undefined,
+	): Promise<void> {
+		await this.#follow(prior, signal)
+		const held = this.#snapshots.find(
+			(slot) =>
+				slot.cached.length === prefix.length &&
+				computeSharedPrefix(slot.cached, prefix) === prefix.length,
+		)
+		if (held !== undefined) {
+			this.#keep(held.cached, held.cache)
+			return
+		}
+		const run = this.#forward.save
+		if (run === undefined) return
+		this.#settled = []
+		await this.#select(key)
+		const past = await this.#rewind(prefix, 1, false)
+		const metered = this.#emitter.count('metric') > 0
+		const begun = metered ? performance.now() : 0
+		await this.#forward.predict({ sequence: prefix, past, check: () => this.#check(signal) })
+		if (metered) this.#rate(prefix.length - past, begun)
+		this.#cached = prefix
+		this.#keep(prefix, await run.call(this.#forward, { rows: prefix.length }))
 	}
 
 	// Drops a generation's cache rows `keep` to before `keep + discard` through the forward's `shift`,
@@ -2258,6 +2416,7 @@ export class Backbone implements BackboneInterface {
 		this.#settled = []
 		this.#checkpoint = undefined
 		this.#cached = []
+		this.#loaded = false
 		if (target === undefined) return
 		await this.#forward.load?.({ state: target.cache })
 		this.#cached = target.cached
@@ -2268,40 +2427,108 @@ export class Backbone implements BackboneInterface {
 	// forward write a round's copy back and rerun the rows it keeps when the sequence leaves the list
 	// inside them. Where no round's copy serves, it has the forward load the one checkpoint a draft
 	// round took, when the sequence keeps that checkpoint's whole prefix, so only the rows after the
-	// prefix run again.
-	async #rewind(sequence: readonly SequenceEntry[], need: number): Promise<number> {
-		const cached = this.#cached
-		const state = this.#state
-		const checkpoint = this.#checkpoint
+	// prefix run again. A prefix snapshot whose tokens the sequence starts with, and which reaches
+	// past every other way to keep rows, loads instead. Without `allowLoaded`, rows a `load` wrote
+	// count as none, so only a prefix snapshot or row 0 serves.
+	async #rewind(
+		sequence: readonly SequenceEntry[],
+		need: number,
+		allowLoaded = true,
+	): Promise<number> {
+		const cold = this.#loaded && !allowLoaded
+		const cached = cold ? [] : this.#cached
+		const state = cold ? undefined : this.#state
+		const checkpoint = cold ? undefined : this.#checkpoint
 		this.#state = undefined
 		this.#checkpoint = undefined
+		if (cold) this.#loaded = false
 		const shared = computeSharedPrefix(cached, sequence)
 		const bound = sequence.length - need
+		const reach = Math.min(shared, bound)
+		const stored = this.#recall(sequence, bound)
+		const stretch = stored?.cached.length ?? 0
 		if (!this.#hybrid) {
-			this.#cached = sequence.slice(0, Math.min(shared, bound))
+			if (stored !== undefined && stretch > reach) return this.#restore(stored)
+			this.#cached = sequence.slice(0, reach)
+			if (reach === 0) this.#loaded = false
 			return countSequenceRows(this.#cached)
 		}
 		this.#cached = []
-		if (shared === cached.length && cached.length <= bound) return countSequenceRows(cached)
-		const kept = countSequenceRows(sequence.slice(0, Math.min(shared, bound)))
-		if (state === undefined || kept < state.past || this.#forward.restore === undefined) {
-			if (
-				checkpoint !== undefined &&
-				this.#forward.load !== undefined &&
-				shared < cached.length &&
-				checkpoint.cached.length <= bound &&
-				computeSharedPrefix(checkpoint.cached, sequence) === checkpoint.cached.length
-			) {
-				await this.#forward.load({ state: checkpoint.cache })
-				return checkpoint.cached.length
-			}
-			return 0
+		if (shared === cached.length && cached.length <= bound && stretch <= cached.length) {
+			if (cached.length === 0) this.#loaded = false
+			return countSequenceRows(cached)
 		}
-		const metered = this.#emitter.count('metric') > 0
-		const begun = metered ? performance.now() : 0
-		await this.#forward.restore({ state, count: kept - state.past })
-		if (metered) this.#emitter.emit('metric', 'restore', performance.now() - begun)
-		return kept
+		const kept = countSequenceRows(sequence.slice(0, reach))
+		if (
+			state !== undefined &&
+			kept >= state.past &&
+			this.#forward.restore !== undefined &&
+			stretch <= reach
+		) {
+			const metered = this.#emitter.count('metric') > 0
+			const begun = metered ? performance.now() : 0
+			await this.#forward.restore({ state, count: kept - state.past })
+			if (metered) this.#emitter.emit('metric', 'restore', performance.now() - begun)
+			return kept
+		}
+		if (
+			checkpoint !== undefined &&
+			this.#forward.load !== undefined &&
+			shared < cached.length &&
+			checkpoint.cached.length <= bound &&
+			stretch <= checkpoint.cached.length &&
+			computeSharedPrefix(checkpoint.cached, sequence) === checkpoint.cached.length
+		) {
+			await this.#forward.load({ state: checkpoint.cache })
+			return checkpoint.cached.length
+		}
+		if (stored !== undefined) return this.#restore(stored)
+		this.#loaded = false
+		return 0
+	}
+
+	// Finds the longest prefix snapshot whose token ids a sequence starts with, at most `bound` long.
+	// A snapshot holds token ids alone, so an image embedding in the sequence never matches one.
+	#recall(sequence: readonly SequenceEntry[], bound: number): CacheSlot | undefined {
+		return this.#snapshots
+			.filter(
+				(slot) =>
+					slot.cached.length <= bound &&
+					computeSharedPrefix(slot.cached, sequence) === slot.cached.length,
+			)
+			.reduce<CacheSlot | undefined>(
+				(best, slot) =>
+					best === undefined || slot.cached.length > best.cached.length ? slot : best,
+				undefined,
+			)
+	}
+
+	// Loads a prefix snapshot into the forward's cache, marks it used most recently, and returns the
+	// rows it holds. On a base with delta blocks the cached list stays empty until the forward
+	// resolves.
+	async #restore(stored: CacheSlot): Promise<number> {
+		const run = this.#forward.load
+		this.#cached = []
+		this.#loaded = false
+		if (run === undefined) return 0
+		this.#keep(stored.cached, stored.cache)
+		await run.call(this.#forward, { state: stored.cache })
+		this.#cached = this.#hybrid ? [] : stored.cached
+		return stored.cached.length
+	}
+
+	// Keeps a prefix snapshot as the one used most recently, replacing any of the same token ids, and
+	// drops the ones used least recently past the capacity.
+	#keep(cached: readonly SequenceEntry[], cache: CacheState): void {
+		const others = this.#snapshots.filter(
+			(slot) =>
+				slot.cached.length !== cached.length ||
+				computeSharedPrefix(slot.cached, cached) !== cached.length,
+		)
+		const order = 1 + Math.max(0, ...others.map((slot) => slot.order))
+		this.#snapshots = [...others, { cached, cache, order }]
+			.sort((left, right) => right.order - left.order)
+			.slice(0, this.#capacity)
 	}
 
 	// Reports a forward's prompt rate to a `metric` listener as `prefill`, in rows per second, when it

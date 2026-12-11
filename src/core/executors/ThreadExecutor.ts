@@ -13,6 +13,7 @@ import type {
 	ExecutorInterface,
 	ExpertCommand,
 	GateCommand,
+	KernelInterface,
 	MultiplyCommand,
 	NormalizeCommand,
 	RecurCommand,
@@ -127,7 +128,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	readonly #ring: SharedArrayBuffer
 	readonly #ringView: Int32Array<SharedArrayBuffer>
 	readonly #plan: Int32Array
-	#kernel: Kernel | undefined
+	#kernel: KernelInterface | undefined
 	#instance: WebAssembly.Instance | undefined
 	#fns: ReadonlyArray<AnyFunction | undefined> | undefined
 	#arity: Int32Array | undefined
@@ -641,7 +642,7 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	// Returns the started kernel unless destroyed or latched fail-closed by a prior fault.
-	#requireKernel(): Kernel {
+	#requireKernel(): KernelInterface {
 		const kernel = requireKernel(this.#kernel, this.#destroyed)
 		if (this.#fault !== undefined) throw this.#fault
 		return kernel

@@ -12,6 +12,8 @@ import type {
 	ForwardSetup,
 	ImageEmbedding,
 	RotaryPosition,
+	SamplerOptions,
+	SequenceEntry,
 } from '@src/core'
 import { isRecord } from '@orkestrel/contract'
 import { createRecorder, requireValue, waitForEvent } from '@orkestrel/test'
@@ -19,8 +21,10 @@ import { createWorkerForward } from '@src/browser'
 import {
 	ADAPTER_TARGET_SPECS,
 	Adapter,
+	alignOffset,
 	Backbone,
 	BatchScheduler,
+	biasLogits,
 	buildGGUF,
 	buildPassBuffers,
 	buildPassValues,
@@ -44,9 +48,11 @@ import {
 	isInferError,
 	joinBytes,
 	KernelForward,
+	penalizeLogits,
 	planPasses,
 	PortForward,
 	readDeviceLimits,
+	resolveSelectAdjustment,
 	ROUND_ROWS,
 	Sampler,
 	Section,
@@ -55,6 +61,8 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildFixtureTokens,
+	buildFixtureTypes,
 	buildHybridMetadata,
 	buildHybridTensors,
 	buildMoEBase,
@@ -74,6 +82,7 @@ import {
 	pickGraphicsForwardOptions,
 	pickKernelForwardOptions,
 	QUANT_MOE_ARCHITECTURE,
+	SELECT_PENALTY_CASES,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_DRAWS,
@@ -686,6 +695,162 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			expect(proposals.count).toBeGreaterThan(0)
 			expect(draftedTokens).toStrictEqual(plainTokens)
 		}
+	})
+
+	it('masks and adjusts bias and penalties around the GPU cut to the bits of Sampler over the predicted row, cached, uncached, and over an image', async () => {
+		const runs: ReadonlyArray<
+			readonly [family: string, base: Uint8Array<ArrayBuffer>, limit: number, image: boolean]
+		> = [
+			['llama', buildTinyBase(), 20, false],
+			['qwen35', buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, true],
+		]
+		const readings: Array<{
+			readonly name: string
+			readonly ids: readonly number[]
+			readonly want: readonly number[]
+			readonly bits: boolean
+			readonly draws: readonly number[]
+			readonly reference: readonly number[]
+		}> = []
+		// Every case runs on one device after the one before it, so the log fills in run order.
+		for (const [family, base, limit, imaged] of runs) {
+			const options = await createBackboneOptions(base, limit)
+			await options.executor.destroy()
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+			onTestFinished(() => forward.destroy())
+			await forward.warmup()
+			const { vocabulary, dimension } = options.context.architecture
+			const ends = options.tokenizer.ends
+			const image: ImageEmbedding = {
+				grid: { width: 28, height: 28, columns: 2, rows: 1 },
+				values: Float32Array.from({ length: 2 * dimension }, (_, index) => ((index % 7) - 3) * 0.1),
+				digest: 'b'.repeat(64),
+			}
+			const tokens = [...PASS_BLOCK_TOKENS, 263, 5, 263]
+			const shapes: ReadonlyArray<
+				readonly [shape: string, sequence: readonly SequenceEntry[], past: number]
+			> = [
+				['uncached', tokens, 0],
+				['cached', tokens, tokens.length - 1],
+				...(imaged ? [['an image', [3, image, 5, 3, 5, 5], 0] as const] : []),
+			]
+			for (const [shape, sequence, past] of shapes) {
+				// A cold prefix rebuilds the delta state a cached row reads; an uncached select runs
+				// every row from 0 again, so its one-token prefix changes nothing it reads.
+				const prefix = sequence.slice(0, Math.max(past, 1))
+				await forward.predict({ sequence: prefix, past: 0, check: () => undefined })
+				const row = await forward.predict({ sequence, past, check: () => undefined })
+				const top = computeTopK(row, 1)[0] ?? 0
+				const history = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+				const cases: ReadonlyArray<readonly [name: string, options: SamplerOptions]> = [
+					...SELECT_PENALTY_CASES,
+					['no adjusted token, a window of 0', { temperature: 0, presence: 1.5, window: 0 }],
+					[
+						'a greedy ban of the top logit',
+						{ temperature: 0, bias: { [top]: Number.NEGATIVE_INFINITY } },
+					],
+					[
+						'a sampled ban of the top logit',
+						{ temperature: 1, topK: 12, bias: { [top]: Number.NEGATIVE_INFINITY }, seed: 3 },
+					],
+					[
+						'ignore_eos with a presence penalty',
+						{
+							temperature: 0,
+							presence: 1.5,
+							bias: Object.fromEntries(ends.map((id) => [id, Number.NEGATIVE_INFINITY])),
+						},
+					],
+					[
+						'a bias on every id',
+						{
+							temperature: 1,
+							topK: 64,
+							seed: 8,
+							bias: Object.fromEntries(
+								Array.from({ length: vocabulary }, (_, id) => [
+									id,
+									id % 3 === 0 ? Number.NEGATIVE_INFINITY : (id % 5) * 0.25,
+								]),
+							),
+						},
+					],
+				]
+				for (const [name, sampler] of cases) {
+					await forward.predict({ sequence: prefix, past: 0, check: () => undefined })
+					const count = requireValue(new Sampler(sampler).limit)
+					const selected = await forward.select({
+						sequence,
+						past,
+						limit: count,
+						...resolveSelectAdjustment(sampler),
+						check: () => undefined,
+					})
+					const scores = biasLogits(penalizeLogits(row, history, sampler), sampler.bias ?? {})
+					const want = computeTopK(scores, count)
+					const picker = new Sampler(sampler)
+					const local = new Sampler(sampler)
+					readings.push({
+						name: `${family}, ${shape}: ${name}`,
+						ids: Array.from(selected.ids),
+						want: Array.from(want),
+						bits: matchesBits(
+							selected.logits,
+							Float32Array.from(want, (id) => scores[id] ?? 0),
+						),
+						draws: Array.from({ length: 16 }, () => picker.select(selected)),
+						reference: Array.from({ length: 16 }, () => local.sample(row, history)),
+					})
+				}
+			}
+		}
+		expect(readings.map(({ name, ids }) => [name, ids])).toStrictEqual(
+			readings.map(({ name, want }) => [name, want]),
+		)
+		expect(readings.map(({ name, bits }) => [name, bits])).toStrictEqual(
+			readings.map(({ name }) => [name, true]),
+		)
+		expect(readings.map(({ name, draws }) => [name, draws])).toStrictEqual(
+			readings.map(({ name, reference }) => [name, reference]),
+		)
+		// Eleven cases over two llama shapes and three qwen35 shapes.
+		expect(readings).toHaveLength(5 * 11)
+	})
+
+	it('refuses a malformed selection bias or penalty with ARGUMENT before running a row on the device', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 20)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+		onTestFinished(() => forward.destroy())
+		const faults = await Promise.all(
+			[
+				{ bias: { 0: Number.POSITIVE_INFINITY } },
+				{ bias: { 1.5: 2 } },
+				{ penalty: { repeat: 0 } },
+				{ penalty: { window: -2 } },
+			].map(async (adjustment) =>
+				forward
+					.select({
+						sequence: PASS_BLOCK_TOKENS,
+						past: 0,
+						limit: 1,
+						...adjustment,
+						check: () => undefined,
+					})
+					.then(
+						() => undefined,
+						(error: unknown) => error,
+					),
+			),
+		)
+		expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 
 	it('executes steady-state decode with zero createBuffer calls and matches GPU select against CPU Sampler including tie-order negative control', async () => {
@@ -4160,5 +4325,304 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		const evicted = requireValue(images.at(-1), 'the request image after the eviction')
 		expect(evicted['values']).toBeInstanceOf(Float32Array)
 		expect(evicted['digest']).toBe(image.digest)
+	})
+
+	it('matches single-bank GraphicsForward at 0-ULP in multi-bank mode with active LoRA adapter and section', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), 12)
+		await options.executor.destroy()
+		const strictContext = { ...options.context, strict: true }
+		const { architecture } = strictContext
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			base: 'b'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			scale: 0.75,
+			pairs: [
+				buildAdapterPair(architecture, 0, 'attn_qkv', 2, 4, 19),
+				buildAdapterPair(architecture, architecture.layers - 1, 'attn_q', 2, 4, 23),
+			],
+		})
+		const patch = new Section({
+			digest: 'c'.repeat(64),
+			base: 'b'.repeat(64),
+			family: architecture.family,
+			entries: [buildSectionEntry(architecture, 'output_norm')],
+		})
+		const singleOpened = await openPassDevice()
+		const single = new GraphicsForward(singleOpened.device, {
+			context: strictContext,
+			weights: options.weights,
+			adapter,
+			patch,
+		})
+		onTestFinished(() => single.destroy())
+
+		const multiOpened = await openPassDevice()
+		const realLimits = multiOpened.device.limits
+		const stateBytes = computeMemoryLayout(architecture, 12).weights
+		const weightBytes = options.weights.length - options.weights.embedding.offset
+		const tightBuffer = Math.max(stateBytes, Math.ceil(weightBytes / 3))
+		Object.defineProperty(multiOpened.device, 'limits', {
+			configurable: true,
+			value: {
+				maxBufferSize: tightBuffer,
+				maxStorageBufferBindingSize: realLimits.maxStorageBufferBindingSize,
+				maxStorageBuffersPerShaderStage: realLimits.maxStorageBuffersPerShaderStage,
+				minStorageBufferOffsetAlignment: realLimits.minStorageBufferOffsetAlignment,
+				maxComputeWorkgroupsPerDimension: realLimits.maxComputeWorkgroupsPerDimension,
+				maxComputeInvocationsPerWorkgroup: realLimits.maxComputeInvocationsPerWorkgroup,
+				maxComputeWorkgroupStorageSize: realLimits.maxComputeWorkgroupStorageSize,
+				minUniformBufferOffsetAlignment: realLimits.minUniformBufferOffsetAlignment,
+			},
+		})
+		const multiPlan = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits: readDeviceLimits(multiOpened.device.limits),
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+			adapter,
+			patch,
+		})
+		expect(multiPlan.banks.length).toBeGreaterThanOrEqual(2)
+
+		const multi = new GraphicsForward(multiOpened.device, {
+			context: strictContext,
+			weights: options.weights,
+			adapter,
+			patch,
+		})
+		onTestFinished(() => multi.destroy())
+		await Promise.all([single.warmup(), multi.warmup()])
+
+		const tokens = [1, 2, 3, 4]
+		const refLogits = await single.predict({ sequence: tokens, past: 0, check: () => undefined })
+		const multiLogits = await multi.predict({ sequence: tokens, past: 0, check: () => undefined })
+		expect(matchesBits(multiLogits, refLogits)).toBe(true)
+
+		const nextSeq = [...tokens, 5]
+		const refNext = await single.predict({
+			sequence: nextSeq,
+			past: tokens.length,
+			check: () => undefined,
+		})
+		const multiNext = await multi.predict({
+			sequence: nextSeq,
+			past: tokens.length,
+			check: () => undefined,
+		})
+		expect(matchesBits(multiNext, refNext)).toBe(true)
+	})
+
+	it('matches single-bank GraphicsForward at 0-ULP when rotarySpill triggers with active LoRA and section', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), 12)
+		await options.executor.destroy()
+		const strictContext = { ...options.context, strict: true }
+		const { architecture } = strictContext
+		const adapter = new Adapter({
+			digest: 'd'.repeat(64),
+			base: 'e'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			scale: 0.75,
+			pairs: [
+				buildAdapterPair(architecture, 0, 'attn_qkv', 2, 4, 29),
+				buildAdapterPair(architecture, architecture.layers - 1, 'attn_q', 2, 4, 31),
+			],
+		})
+		const patch = new Section({
+			digest: 'f'.repeat(64),
+			base: 'e'.repeat(64),
+			family: architecture.family,
+			entries: [buildSectionEntry(architecture, 'output_norm')],
+		})
+		const singleOpened = await openPassDevice()
+		const single = new GraphicsForward(singleOpened.device, {
+			context: strictContext,
+			weights: options.weights,
+			adapter,
+			patch,
+		})
+		onTestFinished(() => single.destroy())
+
+		const spillOpened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		spillOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const limits = readDeviceLimits(spillOpened.device.limits)
+		const fullSpan = options.weights.length - options.weights.embedding.offset
+		const spillCap = alignOffset(fullSpan, limits.alignment)
+		const spillPlan = planPasses({
+			architecture,
+			weights: options.weights,
+			limit: 12,
+			limits,
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+			adapter,
+			patch,
+			cap: spillCap,
+		})
+		// [state, ...banks, rotary, adapter, section] => length === 1 + banks.length + 3
+		expect(spillPlan.buffers.length).toBe(1 + spillPlan.banks.length + 3)
+
+		const spilled = new GraphicsForward(spillOpened.device, {
+			context: strictContext,
+			weights: options.weights,
+			adapter,
+			patch,
+			cap: spillCap,
+		})
+		onTestFinished(() => spilled.destroy())
+		await Promise.all([single.warmup(), spilled.warmup()])
+
+		const tokens = [1, 2, 3, 4]
+		const refLogits = await single.predict({ sequence: tokens, past: 0, check: () => undefined })
+		const spillLogits = await spilled.predict({ sequence: tokens, past: 0, check: () => undefined })
+		expect(matchesBits(spillLogits, refLogits)).toBe(true)
+
+		const nextSeq = [...tokens, 5]
+		const refNext = await single.predict({
+			sequence: nextSeq,
+			past: tokens.length,
+			check: () => undefined,
+		})
+		const spillNext = await spilled.predict({
+			sequence: nextSeq,
+			past: tokens.length,
+			check: () => undefined,
+		})
+		expect(matchesBits(spillNext, refNext)).toBe(true)
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('uploads and runs odd-block Q8_0 matrices and odd-stride Q8_0 MoE stacks on WebGPU without OperationError', async () => {
+		const oddHybrid = await createBackboneOptions(
+			buildTinyHybridBase(
+				13,
+				265,
+				[
+					[
+						'tokenizer.ggml.tokens',
+						{ encoding: 'array', element: 'string', value: [...buildFixtureTokens(), '<|odd|>'] },
+					],
+					[
+						'tokenizer.ggml.token_type',
+						{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3] },
+					],
+				],
+				'Q8_0',
+			),
+			12,
+		)
+		onTestFinished(() => oddHybrid.executor.destroy())
+		const oddMoeArch = {
+			...TINY_MOE_ARCHITECTURE,
+			width: 17,
+			vocabulary: 33,
+			moe: { experts: 3, active: 2 },
+		}
+		const oddMoe = await createBackboneOptions(
+			buildMoEBase({ architecture: oddMoeArch, format: 'Q8_0', seed: 29 }),
+			12,
+		)
+		onTestFinished(() => oddMoe.executor.destroy())
+
+		// Odd-block Q8_0 hybrid base (token_embd 265 * 32 -> 9010 B, len % 4 === 2):
+		// must upload without WebGPU OperationError and match CPU KernelForward within bound.
+		const hybridStrict = { ...oddHybrid.context, strict: true }
+		const hybridCpu = new KernelForward({
+			context: hybridStrict,
+			weights: oddHybrid.weights,
+			executor: oddHybrid.executor,
+		})
+		const hybridOpened = await openPassDevice()
+		const hybridUncaptured: GPUError[] = []
+		hybridOpened.device.addEventListener('uncapturederror', (event) => {
+			hybridUncaptured.push(event.error)
+		})
+		const hybridGpu = new GraphicsForward(hybridOpened.device, {
+			context: hybridStrict,
+			weights: oddHybrid.weights,
+		})
+		onTestFinished(() => hybridGpu.destroy())
+		await hybridGpu.warmup()
+		const tokens = [1, 2, 3]
+		const hybridExpected = await hybridCpu.predict({
+			sequence: tokens,
+			past: 0,
+			check: () => undefined,
+		})
+		const hybridActual = await hybridGpu.predict({
+			sequence: tokens,
+			past: 0,
+			check: () => undefined,
+		})
+		const hybridMultiOpened = await openPassDevice()
+		hybridMultiOpened.device.addEventListener('uncapturederror', (event) => {
+			hybridUncaptured.push(event.error)
+		})
+		const hybridCap = Math.max(
+			4096,
+			Math.floor((oddHybrid.weights.length - oddHybrid.weights.embedding.offset) / 2),
+		)
+		const hybridMultiGpu = new GraphicsForward(hybridMultiOpened.device, {
+			context: hybridStrict,
+			weights: oddHybrid.weights,
+			cap: hybridCap,
+		})
+		onTestFinished(() => hybridMultiGpu.destroy())
+		await hybridMultiGpu.warmup()
+		const hybridMultiActual = await hybridMultiGpu.predict({
+			sequence: tokens,
+			past: 0,
+			check: () => undefined,
+		})
+		const hybridDiff = compareVectors(hybridActual, hybridExpected)
+		expect(hybridDiff.cosine).toBeGreaterThan(0.999)
+		expect(createSampler({ seed: 1, temperature: 0 }).sample(hybridActual)).toBe(
+			createSampler({ seed: 1, temperature: 0 }).sample(hybridExpected),
+		)
+		expect(matchesBits(hybridMultiActual, hybridActual)).toBe(true)
+		expect(hybridUncaptured).toStrictEqual([])
+
+		// Odd-stride Q8_0 MoE stack (stride = 17 * 34 = 578 B, expert 1 at offset % 4 === 2):
+		// must upload and run in both single-bank and multi-bank modes with zero OperationError,
+		// zero uncaptured GPU errors, and 0-ULP parity across banking boundaries.
+		const moeStrict = { ...oddMoe.context, strict: true }
+		const moeSingleOpened = await openPassDevice()
+		const moeMultiOpened = await openPassDevice()
+		const moeUncaptured: GPUError[] = []
+		for (const dev of [moeSingleOpened.device, moeMultiOpened.device]) {
+			dev.addEventListener('uncapturederror', (event) => {
+				moeUncaptured.push(event.error)
+			})
+		}
+		const moeSingle = new GraphicsForward(moeSingleOpened.device, {
+			context: moeStrict,
+			weights: oddMoe.weights,
+		})
+		const moeCap = Math.max(
+			4096,
+			Math.floor((oddMoe.weights.length - oddMoe.weights.embedding.offset) / 2),
+		)
+		const moeMulti = new GraphicsForward(moeMultiOpened.device, {
+			context: moeStrict,
+			weights: oddMoe.weights,
+			cap: moeCap,
+		})
+		onTestFinished(() => moeSingle.destroy())
+		onTestFinished(() => moeMulti.destroy())
+		await Promise.all([moeSingle.warmup(), moeMulti.warmup()])
+		const moeRef = await moeSingle.predict({ sequence: tokens, past: 0, check: () => undefined })
+		const moeActual = await moeMulti.predict({ sequence: tokens, past: 0, check: () => undefined })
+		expect(moeRef.every((value) => Number.isFinite(value))).toBe(true)
+		expect(matchesBits(moeActual, moeRef)).toBe(true)
+		expect(moeUncaptured).toStrictEqual([])
 	})
 })

@@ -67,6 +67,7 @@ import {
 import { InferError } from '../errors.js'
 import {
 	addScaledSlice,
+	adjustSelectLogits,
 	alignOffset,
 	applyAdapterPair,
 	applyLayerAdapters,
@@ -78,6 +79,7 @@ import {
 	checkCount,
 	checkDestroyed,
 	checkSectionBinding,
+	checkSelectAdjustment,
 	computeActivationBytes,
 	computeChannels,
 	computeContextRound,
@@ -363,8 +365,9 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	 * top `limit` candidates.
 	 *
 	 * @remarks
-	 * Rejects with the `ARGUMENT` code when `limit` is no integer from 1 to `PASS_SELECT_LIMIT`, or
-	 * the sequence holds no row after `past`.
+	 * Rejects with the `ARGUMENT` code when `limit` is no integer from 1 to `PASS_SELECT_LIMIT`, when
+	 * `checkSelectAdjustment` refuses `bias` or `penalty`, or when the sequence holds no row after
+	 * `past`. `adjustSelectLogits` applies `bias` and `penalty` to the row before the cut.
 	 *
 	 * @param command - The sequence, the rows its caches hold, the candidate limit, and the stop check
 	 * @returns The top candidates' ids and logits, in descending logit and ascending id order
@@ -383,6 +386,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 				{ code: 'ARGUMENT', context: { limit } },
 			)
 		}
+		checkSelectAdjustment(command)
 		const totalRows = countSequenceRows(sequence)
 		if (totalRows <= past) {
 			throw new InferError(
@@ -391,7 +395,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 			)
 		}
 		const row = await this.predict({ sequence, past, check })
-		return this.#pick(row, limit)
+		return this.#pick(adjustSelectLogits(row, command), limit)
 	}
 
 	/**

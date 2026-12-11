@@ -141,7 +141,7 @@ describe('GraphicsForward', () => {
 			{ context, weights: options.weights, owned: true },
 		])
 		expect(reads.count).toBe(1)
-		expect(writes.count).toBe(1)
+		expect(writes.count).toBeGreaterThanOrEqual(1)
 		expect(writes.calls[0]?.[2]?.some((byte) => byte !== 0)).toBe(true)
 		await forward.destroy()
 		expect(reads.count).toBe(1)

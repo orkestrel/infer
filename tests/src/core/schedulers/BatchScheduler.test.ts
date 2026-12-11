@@ -5,6 +5,7 @@ import type {
 	DeltaState,
 	GenerationOptions,
 	InferMetricName,
+	SamplerOptions,
 } from '@src/core'
 import {
 	captureError,
@@ -47,6 +48,7 @@ import {
 	isBatchStats,
 	isCacheFormat,
 	isDeltaSnapshot,
+	isInferError,
 	MemorySource,
 	readCacheRow,
 	readFloatBits,
@@ -72,6 +74,7 @@ import {
 	createBatchSchedulerFixture,
 	createBrokenClearMask,
 	createForbiddingMask,
+	createRecordingForward,
 	createSelectionForward,
 	findArgmax,
 	matchesBits,
@@ -566,9 +569,12 @@ describe('BatchScheduler', () => {
 		expect(captureError(() => new BatchScheduler({ ...validBase, chunk: -1 }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
-		expect(captureError(() => new BatchScheduler({ ...validBase, prefixes: -1 }))).toMatchObject({
-			code: 'ARGUMENT',
-		})
+		for (const prefixes of [-1, 1.5, Number.NaN]) {
+			expect(captureError(() => new BatchScheduler({ ...validBase, prefixes }))).toMatchObject({
+				code: 'ARGUMENT',
+				context: { prefixes },
+			})
+		}
 		expect(captureError(() => new BatchScheduler({ ...validBase, digest: 'bad' }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
@@ -1149,6 +1155,91 @@ describe('BatchScheduler matrix', () => {
 		).toBe(true)
 	})
 
+	it('keeps a span off device selection under sampler bias or penalties and draws what the full-logit path draws', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 24)
+		const ends = options.tokenizer.ends
+		const ignore = Object.fromEntries(ends.map((id) => [id, Number.NEGATIVE_INFINITY]))
+		const cases: ReadonlyArray<readonly [name: string, sampler: SamplerOptions]> = [
+			['the Qwen3.5 defaults', { presence: 1.5, temperature: 1, topK: 20, topP: 0.95, seed: 7 }],
+			['ignore_eos, greedy', { temperature: 0, bias: ignore }],
+			['ignore_eos, sampled', { temperature: 1, topK: 8, presence: 1.5, bias: ignore, seed: 5 }],
+			['a plain top-k control', { temperature: 0.8, topK: 4, topP: 0.9, seed: 7 }],
+		]
+		const selectable = createSelectionForward(new KernelForward(pickKernelForwardOptions(options)))
+		const scheduler = createBatchScheduler({
+			forward: selectable.forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 4,
+			limit: 24,
+			block: 4,
+			chunk: 16,
+		})
+		const plain = await createBackboneOptions(buildTinyBase(), 24)
+		const reference = new Backbone({
+			...plain,
+			forward: createRecordingForward(new KernelForward(pickKernelForwardOptions(plain))).forward,
+		})
+		onTestFinished(async () => {
+			await scheduler.destroy()
+			await reference.destroy()
+		})
+		const prompts = [
+			[72, 101, 108, 108, 72],
+			[1, 2, 3],
+			[4, 5, 6, 4],
+			[7, 8, 9],
+		]
+		const got = await Promise.all(
+			cases.map(async ([, sampler], index) =>
+				collectGeneration(
+					scheduler.generate(prompts[index] ?? [], { limit: 6, sampler: createSampler(sampler) }),
+				),
+			),
+		)
+		// The reference backbone runs one generation at a time, so its log fills in case order.
+		const want: Array<Awaited<ReturnType<typeof collectGeneration>>> = []
+		for (const [index, [, sampler]] of cases.entries()) {
+			want.push(
+				await collectGeneration(
+					reference.generate(prompts[index] ?? [], { limit: 6, sampler: createSampler(sampler) }),
+				),
+			)
+		}
+		expect(cases.map(([name], index) => [name, got[index]])).toStrictEqual(
+			cases.map(([name], index) => [name, want[index]]),
+		)
+		expect(
+			got.slice(1, 3).map(([tokens, reason]) => [tokens.some((id) => ends.includes(id)), reason]),
+		).toStrictEqual([
+			[false, 'limit'],
+			[false, 'limit'],
+		])
+		const selections = new Set(
+			selectable.calls.calls.flatMap(([operation, , , selection]) =>
+				operation === 'batch' ? [selection] : [],
+			),
+		)
+		// Only the plain control asks for a device cut; every adjusted sampler reads full logits.
+		expect(selections).toStrictEqual(new Set([undefined, 4]))
+	})
+
+	it('refuses a sampler whose bias or penalties fall outside their ranges with ARGUMENT before it reaches a span', () => {
+		const refusals = [
+			{ bias: { 0: Number.POSITIVE_INFINITY } },
+			{ presence: Number.NaN },
+			{ repeat: 0 },
+			{ window: -1 },
+		].map((sampler) => captureError(() => createSampler(sampler)))
+		expect(refusals.map((refusal) => isInferError(refusal) && refusal.code)).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
+	})
+
 	it('requests device-side selection in BatchSpan when forward implements select and emits unmasked vs masked siblings cleanly', async () => {
 		const options = await createBackboneOptions(LLAMA_BASE, 24)
 		const selectable = createSelectionForward(new KernelForward(pickKernelForwardOptions(options)))
@@ -1209,4 +1300,75 @@ describe('BatchScheduler matrix', () => {
 		expect(bad).toBe(fault)
 		expect(sibling).toStrictEqual(first)
 	})
+})
+
+describe('BatchScheduler prefix boundary', () => {
+	const system = Array.from({ length: 10 }, (_, index) => 1 + index)
+	const one = [...system, 11, 12, 13, 14]
+	const two = [...system, 21, 22, 23, 24]
+	const config = {
+		limit: TINY_HYBRID_LIMIT,
+		slots: 1,
+		block: 4,
+		chunk: 8,
+		cache: 'F32',
+		prefixes: 4,
+	} as const
+
+	it('ends a hybrid prefill chunk on the block-aligned prefix, writes back no chunk after it, keeps its blocks alone, and resumes the next conversation there with the reference tokens', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, config)
+		onTestFinished(() => fx.destroy())
+		const [first] = await collectGeneration(
+			fx.scheduler.generate(one, { limit: 1, prefix: system.length }),
+		)
+		// The 10-row prefix rounds down to the 8 rows of 2 whole blocks.
+		expect(fx.calls.calls.map(([call]) => [call.pasts, call.rows, call.writebacks])).toStrictEqual([
+			[[0], 8, [true]],
+			[[8], 6, [false]],
+		])
+		expect(fx.scheduler.stats().prefixes).toBe(2)
+		const before = fx.calls.calls.length
+		const hits = fx.scheduler.stats().hits
+		const [second] = await collectGeneration(
+			fx.scheduler.generate(two, { limit: 1, prefix: system.length }),
+		)
+		expect(
+			fx.calls.calls.slice(before).map(([call]) => [call.pasts, call.rows, call.writebacks]),
+		).toStrictEqual([[[8], 6, [false]]])
+		expect(fx.scheduler.stats().hits).toBe(hits + 1)
+		const [expectedFirst] = await collectGeneration(fx.reference.generate(one, { limit: 1 }))
+		const [expectedSecond] = await collectGeneration(fx.reference.generate(two, { limit: 1 }))
+		expect([first, second]).toStrictEqual([expectedFirst, expectedSecond])
+	})
+
+	it('still writes back every prefill chunk and snapshots each chunk end of a hybrid prompt without a prefix', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, config)
+		onTestFinished(() => fx.destroy())
+		const [tokens] = await collectGeneration(fx.scheduler.generate(one, { limit: 1 }))
+		expect(fx.calls.calls.map(([call]) => [call.pasts, call.rows, call.writebacks])).toStrictEqual([
+			[[0], 8, [true]],
+			[[8], 6, [true]],
+		])
+		// Three whole blocks and the prompt's 2-row tail.
+		expect(fx.scheduler.stats().prefixes).toBe(4)
+		const [expected] = await collectGeneration(fx.reference.generate(one, { limit: 1 }))
+		expect(tokens).toStrictEqual(expected)
+	})
+
+	it.each([-1, 1.5, Number.NaN])(
+		'refuses a generation prefix of %s with ARGUMENT',
+		async (value) => {
+			const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 1 })
+			onTestFinished(() => fx.destroy())
+			const refusal = await fx.scheduler
+				.generate([1, 2, 3], { prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+			})
+			expect(fx.calls.count).toBe(0)
+		},
+	)
 })

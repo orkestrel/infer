@@ -158,16 +158,16 @@ export class Sampler implements SamplerInterface {
 
 	/**
 	 * Holds the bounded top-k candidate count (`1` for greedy or `topK <= PASS_SELECT_LIMIT`) when
-	 * device-side selection can run without full-vocabulary readback, or `undefined` when recent
-	 * penalties, logit bias, min-p filtering, or wide/unbounded top-k sampling
-	 * requires full logits.
+	 * device-side selection can run without full-vocabulary readback, or `undefined` when min-p
+	 * filtering or wide/unbounded top-k sampling requires full logits.
+	 *
+	 * @remarks
+	 * Recent-token penalties and logit bias leave the count in place: a selection carries them as
+	 * `SelectCommand.penalty` and `SelectCommand.bias`, which `resolveSelectAdjustment` builds from
+	 * `options`, and applies them before its top-k cut.
 	 */
 	get limit(): number | undefined {
-		const penalized =
-			this.#window > 0 && (this.#presence !== 0 || this.#frequency !== 0 || this.#repeat !== 1)
-		if (penalized || this.#minP > 0 || this.#bias !== undefined) {
-			return undefined
-		}
+		if (this.#minP > 0) return undefined
 		if (this.#temperature === 0) return 1
 		if (this.#topK !== undefined && this.#topK <= PASS_SELECT_LIMIT) return this.#topK
 		return undefined

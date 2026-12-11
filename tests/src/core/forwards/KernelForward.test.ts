@@ -1,8 +1,16 @@
-import type { BatchPage, BatchSpan, DeltaState, RotaryPosition } from '@src/core'
-import { captureError, createRecorder, requireValue } from '@orkestrel/test'
+import type {
+	BatchPage,
+	BatchSpan,
+	DeltaState,
+	RotaryPosition,
+	SelectResult,
+	SequenceEntry,
+} from '@src/core'
+import { captureError, createRecorder, invokeUnchecked, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
 	Backbone,
+	biasLogits,
 	compileKernel,
 	computeCachePageBytes,
 	computeCacheRowBytes,
@@ -15,12 +23,16 @@ import {
 	createSerialExecutor,
 	isInferError,
 	KernelForward,
+	penalizeLogits,
+	resolveSelectAdjustment,
+	Sampler,
 	Section,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildMoEBase,
+	buildRoundSequence,
 	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -43,6 +55,7 @@ import {
 	predictCold,
 	QUANT_MOE_ARCHITECTURE,
 	readForwardRun,
+	SELECT_PENALTY_CASES,
 	stageNothing,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
@@ -1129,6 +1142,130 @@ describe('KernelForward', () => {
 				{ limit: 1.5 },
 				{ past: TOKENS.length, rows: TOKENS.length },
 			])
+		})
+
+		it('cuts the logits Sampler scores under bias and penalties, to the bits and draw for draw, over token ids and an image', async () => {
+			const image = await buildRoundSequence()
+			const runs: ReadonlyArray<
+				readonly [base: Uint8Array<ArrayBuffer>, limit: number, sequence: readonly SequenceEntry[]]
+			> = [
+				[BASE, 16, TOKENS],
+				[HYBRID, TINY_HYBRID_LIMIT, TOKENS],
+				[HYBRID, TINY_HYBRID_LIMIT, image],
+			]
+			const readings = await Promise.all(
+				runs.flatMap(([base, limit, sequence]) =>
+					SELECT_PENALTY_CASES.map(async ([name, options]) => {
+						const backbone = await createBackboneOptions(base, limit)
+						onTestFinished(() => backbone.executor.destroy())
+						const forward = new KernelForward(pickKernelForwardOptions(backbone))
+						const check = createRecorder<readonly []>().handler
+						const row = await forward.predict({ sequence, past: 0, check })
+						const tokens = sequence.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+						const count = requireValue(new Sampler(options).limit)
+						const selected = await forward.select({
+							sequence,
+							past: 0,
+							limit: count,
+							...resolveSelectAdjustment(options),
+							check,
+						})
+						const scores = biasLogits(penalizeLogits(row, tokens, options), options.bias ?? {})
+						const ids = computeTopK(scores, count)
+						const reference = new Sampler(options)
+						const device = new Sampler(options)
+						return {
+							name,
+							ids: Array.from(selected.ids),
+							want: Array.from(ids),
+							bits: matchesBits(
+								selected.logits,
+								Float32Array.from(ids, (id) => scores[id] ?? 0),
+							),
+							draws: Array.from({ length: 16 }, () => device.select(selected)),
+							reference: Array.from({ length: 16 }, () => reference.sample(row, tokens)),
+							signs: [
+								tokens.some((id) => (row[id] ?? 0) > 0),
+								tokens.some((id) => (row[id] ?? 0) <= 0),
+							],
+						}
+					}),
+				),
+			)
+			expect(readings.map(({ name, ids }) => [name, ids])).toStrictEqual(
+				readings.map(({ name, want }) => [name, want]),
+			)
+			expect(readings.every(({ bits }) => bits)).toBe(true)
+			expect(readings.map(({ name, draws }) => [name, draws])).toStrictEqual(
+				readings.map(({ name, reference }) => [name, reference]),
+			)
+			// The repeat cases read both branches: the window holds positive and non-positive logits.
+			expect(readings.map(({ signs }) => signs)).toContainEqual([true, true])
+		})
+
+		it('honors a -Infinity bias on the highest logit, greedy and sampled, and orders an exact tie by ascending id', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(pickKernelForwardOptions(options))
+			const check = createRecorder<readonly []>().handler
+			const row = await forward.predict({ sequence: TOKENS, past: 0, check })
+			const [top = 0, next = 0] = computeTopK(row, 2)
+			const ban = { [top]: Number.NEGATIVE_INFINITY }
+			const greedy = await forward.select({ sequence: TOKENS, past: 0, limit: 1, bias: ban, check })
+			expect(Array.from(greedy.ids)).toStrictEqual([next])
+			const sampled = { temperature: 1, topK: 5, bias: ban, seed: 9 }
+			const cut = await forward.select({ sequence: TOKENS, past: 0, limit: 5, bias: ban, check })
+			expect(Array.from(cut.ids)).not.toContain(top)
+			const device = new Sampler(sampled)
+			const reference = new Sampler(sampled)
+			expect(Array.from({ length: 16 }, () => device.select(cut))).toStrictEqual(
+				Array.from({ length: 16 }, () => reference.sample(row, TOKENS)),
+			)
+			// A bias lifting the runner-up onto the top logit exactly, found by single-precision steps.
+			const lift = Array.from({ length: 64 }, (_, step) =>
+				Math.fround((row[top] ?? 0) - (row[next] ?? 0) + (step - 32) * 2 ** -20),
+			).find((delta) => Math.fround((row[next] ?? 0) + delta) === row[top])
+			const tie = await forward.select({
+				sequence: TOKENS,
+				past: 0,
+				limit: 2,
+				bias: { [next]: requireValue(lift) },
+				check,
+			})
+			expect(Array.from(tie.ids)).toStrictEqual([Math.min(top, next), Math.max(top, next)])
+			expect(tie.logits[0]).toBe(tie.logits[1])
+		})
+
+		it('refuses a malformed bias or penalty with ARGUMENT before running a row', async () => {
+			const options = await createBackboneOptions(BASE, 16)
+			onTestFinished(() => options.executor.destroy())
+			const forward = new KernelForward(pickKernelForwardOptions(options))
+			const check = createRecorder<readonly []>()
+			const commands = [
+				{ bias: { 0: Number.POSITIVE_INFINITY } },
+				{ bias: { '-1': 2 } },
+				{ penalty: { repeat: 0 } },
+				{ penalty: { window: 1.5 } },
+				{ penalty: { presence: Number.NaN } },
+				{ penalty: 'none' },
+			]
+			const faults = await Promise.all(
+				commands.map(async (command) =>
+					invokeUnchecked<Promise<SelectResult>>(forward, forward.select, [
+						{ sequence: TOKENS, past: 0, limit: 1, check: check.handler, ...command },
+					]).then(
+						() => undefined,
+						(error: unknown) => error,
+					),
+				),
+			)
+			expect(faults.map((fault) => isInferError(fault) && fault.code)).toStrictEqual(
+				commands.map(() => 'ARGUMENT'),
+			)
+			expect(
+				faults.map((fault) => isInferError(fault) && Object.keys(fault.context ?? {})),
+			).toStrictEqual([['bias'], ['bias'], ['repeat'], ['window'], ['presence'], ['penalty']])
+			expect(check.count).toBe(0)
 		})
 	})
 
