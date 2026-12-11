@@ -28,6 +28,7 @@ import {
 	createSection,
 	createSharedBackbone,
 	createSharedWeights,
+	createSpanMask,
 	createThreadExecutor,
 	importBase,
 	isInferError,
@@ -50,6 +51,7 @@ import {
 	buildTinyDrafterFile,
 	collectDrafterGeneration,
 	collectHeardGeneration,
+	createForbiddingMask,
 	createKeepingSampler,
 	createMockAdvanceForward,
 	createScriptedDrafter,
@@ -3854,6 +3856,63 @@ describe('Backbone settled prefix', () => {
 		).catch((caught: unknown) => caught)
 		expect(isInferError(unsupported) && unsupported.code).toBe('UNSUPPORTED')
 	})
+})
+
+describe('Backbone selection dispatch', () => {
+	it.each([
+		{ name: 'unmasked steps with limit 1', limit: 1, mode: 'none', route: 'select' },
+		{ name: 'free SpanMask steps with limit 1', limit: 1, mode: 'free', route: 'select' },
+		{ name: 'masked non-free steps with limit 1', limit: 1, mode: 'masked', route: 'sample' },
+		{
+			name: 'unmasked steps with limit undefined',
+			limit: undefined,
+			mode: 'none',
+			route: 'sample',
+		},
+	])(
+		'routes a custom SamplerInterface wrapper through $route for $name',
+		async ({ limit, mode, route }) => {
+			const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+			const selectable = createSelectionForward(
+				new KernelForward(pickKernelForwardOptions(options)),
+			)
+			const backbone = new Backbone({ ...options, forward: selectable.forward })
+			onTestFinished(() => backbone.destroy())
+			const inner = createSampler({ temperature: 0 })
+			const routes: string[] = []
+			const mask =
+				mode === 'free'
+					? createSpanMask({ inner: createForbiddingMask(0), open: [999], limit: 5 })
+					: mode === 'masked'
+						? createForbiddingMask(0)
+						: undefined
+			await collectGeneration(
+				backbone.generate([1, 2, 3], {
+					limit: 3,
+					sampler: {
+						seed: 0,
+						limit,
+						sample: (logits, tokens) => {
+							routes.push('sample')
+							return inner.sample(logits, tokens)
+						},
+						select: (candidates) => {
+							routes.push('select')
+							return inner.select !== undefined
+								? inner.select(candidates)
+								: (candidates.ids[0] ?? 0)
+						},
+					},
+					...(mask === undefined ? {} : { mask }),
+				}),
+			)
+			expect(routes.length).toBeGreaterThan(0)
+			expect(routes.every((entry) => entry === route)).toBe(true)
+			expect(selectable.calls.calls.some(([operation]) => operation === 'select')).toBe(
+				route === 'select',
+			)
+		},
+	)
 })
 
 describe('Backbone prefix snapshots', () => {

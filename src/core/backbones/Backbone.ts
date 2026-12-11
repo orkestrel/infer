@@ -815,7 +815,7 @@ export class Backbone implements BackboneInterface {
 			const masked =
 				mask !== undefined && maskState.current !== undefined && !maskState.current.free
 			const adjustment = resolveSelectAdjustment(
-				sampler instanceof Sampler ? sampler.options : undefined,
+				sampler !== undefined && typeof sampler.select === 'function' ? sampler.options : undefined,
 			)
 			const plain = adjustment.bias === undefined && adjustment.penalty === undefined
 			// A selection reads its penalty window from the sequence, which a shift leaves shorter
@@ -836,7 +836,7 @@ export class Backbone implements BackboneInterface {
 					? undefined
 					: sampler === undefined
 						? 1
-						: sampler instanceof Sampler
+						: typeof sampler.select === 'function'
 							? sampler.limit
 							: undefined
 			const advanceCount =
@@ -2150,7 +2150,10 @@ export class Backbone implements BackboneInterface {
 	): Promise<number> {
 		const top = await this.#track(this.#selectTop(prior, sequence, limit, adjustment, signal, key))
 		const { vocabulary } = this.#context.architecture
-		const token = sampler instanceof Sampler ? sampler.select(top) : (top.ids[0] ?? 0)
+		const token =
+			sampler !== undefined && typeof sampler.select === 'function'
+				? sampler.select(top)
+				: (top.ids[0] ?? 0)
 		if (matchesOutOfVocabulary(token, vocabulary)) {
 			throw new InferError(
 				`The sampler drew ${token}, which is no id of the ${vocabulary}-token vocabulary.`,
