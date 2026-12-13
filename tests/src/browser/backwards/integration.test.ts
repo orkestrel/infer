@@ -13,6 +13,7 @@ import {
 	DELTA_WY_CHUNK,
 	FORWARD_PROGRAMS,
 	GraphicsBackward,
+	importBase,
 	readDeviceLimits,
 	readFloatBits,
 	readShaderFeatures,
@@ -22,9 +23,13 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildCompressedBase,
+	buildConfigJSON,
+	buildFixtureSafetensors,
+	buildFixtureValues,
 	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
+	buildTokenizerJSON,
 	createBackboneOptions,
 	pickKernelBackwardOptions,
 	runBackwardSteps,
@@ -710,6 +715,162 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const parity = await compareBackwardGradients(twin, 64, plan, example, 1, 2e-2)
 		expect(parity.cosine).toBeGreaterThanOrEqual(0.99995)
 		expect(parity.maxDiff).toBeLessThanOrEqual(1e-4)
+	})
+
+	it('matches KernelBackward across multi-tile multi-segment attention backward at L=160, seg=80 and head=16', async () => {
+		const hidden = 96
+		const kvWidth = 48
+		const ffn = 128
+		const layers = 2
+		const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+			['model.embed_tokens.weight', [264, hidden]],
+			...Array.from(
+				{ length: layers },
+				(_, layer): ReadonlyArray<readonly [string, readonly number[]]> => [
+					[`model.layers.${layer}.input_layernorm.weight`, [hidden]],
+					[`model.layers.${layer}.self_attn.q_proj.weight`, [hidden, hidden]],
+					[`model.layers.${layer}.self_attn.k_proj.weight`, [kvWidth, hidden]],
+					[`model.layers.${layer}.self_attn.v_proj.weight`, [kvWidth, hidden]],
+					[`model.layers.${layer}.self_attn.o_proj.weight`, [hidden, hidden]],
+					[`model.layers.${layer}.post_attention_layernorm.weight`, [hidden]],
+					[`model.layers.${layer}.mlp.gate_proj.weight`, [ffn, hidden]],
+					[`model.layers.${layer}.mlp.up_proj.weight`, [ffn, hidden]],
+					[`model.layers.${layer}.mlp.down_proj.weight`, [hidden, ffn]],
+				],
+			).flat(),
+			['model.norm.weight', [hidden]],
+		]
+		const base = importBase(
+			buildFixtureSafetensors(
+				specs.map(([name, shape], index) => {
+					const count = shape.reduce((acc, dim) => acc * dim, 1)
+					const vals = Float32Array.from(buildFixtureValues(index, count), (value) =>
+						name.endsWith('norm.weight') ? 1 + value / 120 : value / 128,
+					)
+					return {
+						name,
+						dtype: 'F32' as const,
+						shape,
+						bytes: new Uint8Array(vals.buffer),
+					}
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: hidden,
+				intermediate_size: ffn,
+				num_attention_heads: 6,
+				num_key_value_heads: 3,
+				num_hidden_layers: layers,
+			}),
+		)
+		const tokens = Uint32Array.from({ length: 160 }, (_, index) => (index * 7 + 3) % 16)
+		const example = { tokens, prompt: 8 }
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 80,
+			adapter: {
+				rank: 2,
+				alpha: 4,
+				targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
+				seed: 29,
+			},
+		}
+		const parity = await compareBackwardGradients(base, 160, plan, example, 1, 2e-2)
+		expect(parity.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(parity.maxDiff).toBeLessThanOrEqual(1e-4)
+	})
+
+	it('matches KernelBackward across multi-tile query and KV splits on head=64 (L=96, seg=80) and partial-chunk widths (head=12, head=20)', async () => {
+		const { twin } = buildCompressedBase()
+		const head64Parity = await compareBackwardGradients(
+			twin,
+			96,
+			{
+				mode: 'adapter',
+				segment: 80,
+				adapter: {
+					rank: 2,
+					alpha: 4,
+					targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
+					seed: 31,
+				},
+			},
+			{ tokens: Uint32Array.from({ length: 96 }, (_, index) => (index * 5 + 3) % 16), prompt: 8 },
+			1,
+			2e-2,
+		)
+		expect(head64Parity.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(head64Parity.maxDiff).toBeLessThanOrEqual(1e-4)
+
+		for (const geometry of [
+			{ hidden: 48, heads: 4, groups: 2, ffn: 64, length: 72, seed: 37, mult: 11, add: 1 },
+			{ hidden: 80, heads: 4, groups: 2, ffn: 96, length: 72, seed: 41, mult: 13, add: 5 },
+		]) {
+			const kvWidth = (geometry.hidden / geometry.heads) * geometry.groups
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, geometry.hidden]],
+				['model.layers.0.input_layernorm.weight', [geometry.hidden]],
+				['model.layers.0.self_attn.q_proj.weight', [geometry.hidden, geometry.hidden]],
+				['model.layers.0.self_attn.k_proj.weight', [kvWidth, geometry.hidden]],
+				['model.layers.0.self_attn.v_proj.weight', [kvWidth, geometry.hidden]],
+				['model.layers.0.self_attn.o_proj.weight', [geometry.hidden, geometry.hidden]],
+				['model.layers.0.post_attention_layernorm.weight', [geometry.hidden]],
+				['model.layers.0.mlp.gate_proj.weight', [geometry.ffn, geometry.hidden]],
+				['model.layers.0.mlp.up_proj.weight', [geometry.ffn, geometry.hidden]],
+				['model.layers.0.mlp.down_proj.weight', [geometry.hidden, geometry.ffn]],
+				['model.norm.weight', [geometry.hidden]],
+			]
+			const base = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const count = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, count), (value) =>
+							name.endsWith('norm.weight') ? 1 + value / 120 : value / 128,
+						)
+						return {
+							name,
+							dtype: 'F32' as const,
+							shape,
+							bytes: new Uint8Array(vals.buffer),
+						}
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: geometry.hidden,
+					intermediate_size: geometry.ffn,
+					num_attention_heads: geometry.heads,
+					num_key_value_heads: geometry.groups,
+					num_hidden_layers: 1,
+				}),
+			)
+			const parity = await compareBackwardGradients(
+				base,
+				geometry.length,
+				{
+					mode: 'adapter',
+					segment: geometry.length,
+					adapter: {
+						rank: 2,
+						alpha: 4,
+						targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
+						seed: geometry.seed,
+					},
+				},
+				{
+					tokens: Uint32Array.from(
+						{ length: geometry.length },
+						(_, index) => (index * geometry.mult + geometry.add) % 16,
+					),
+					prompt: 8,
+				},
+				1,
+				2e-2,
+			)
+			expect(parity.cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(parity.maxDiff).toBeLessThanOrEqual(1e-4)
+		}
 	})
 
 	it('coalesces compute passes and reuses cached bind groups with zero steady-state allocations on repeated steps', async () => {

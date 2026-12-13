@@ -3313,7 +3313,7 @@ export class GraphicsBackward implements BackwardInterface {
 				readFloatBits(architecture.scales?.attention ?? 1 / Math.sqrt(head)),
 				wl.attention.deltas,
 			],
-			computePassGroups(count * queries, this.#limits),
+			computePassGroups(Math.ceil(count / PASS_WORKGROUP) * queries, this.#limits),
 		)
 		if (gated) {
 			this.#dispatchCorePass(
@@ -5082,7 +5082,7 @@ export class GraphicsBackward implements BackwardInterface {
 					readFloatBits(architecture.scales?.attention ?? 1 / Math.sqrt(head)),
 					wl.attention.deltas,
 				],
-				computePassGroups(segLen * queries, this.#limits),
+				computePassGroups(Math.ceil(segLen / PASS_WORKGROUP) * queries, this.#limits),
 			)
 			// Save pre-gate attended in wl.attention.queries.gradients.raw temporarily if gated, and form post-gate into wl.attention.queries.gradients.rotated
 			const outInput = gated ? wl.attention.queries.gradients.rotated : wl.attention.output
@@ -5231,7 +5231,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'bwdQ',
 				[state],
 				attendParams,
-				computePassGroups(segLen * queries, this.#limits),
+				computePassGroups(Math.ceil(segLen / PASS_WORKGROUP) * queries, this.#limits),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -5239,7 +5239,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'bwdKV',
 				[state],
 				attendParams,
-				computePassGroups(totalLen * groups, this.#limits),
+				computePassGroups(
+					Math.ceil(Math.min(totalLen, t0 + segLen) / PASS_WORKGROUP) * groups,
+					this.#limits,
+				),
 			)
 
 			// Copy accumulated layerDK[t0..t1], layerDV[t0..t1] into dKSeg, dVSeg
