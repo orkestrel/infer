@@ -221,12 +221,16 @@ export class ThreadExecutor implements ExecutorInterface {
 		const quantizer =
 			activation === 'Q8_0' ? THREAD_OPCODES.quantizeQ8_0Share : THREAD_OPCODES.quantizeQ8_KShare
 		const size = this.#host.size
-		const requested =
+		const baseRequested =
 			command.count === 1 && size >= 4
 				? Math.ceil(size / 2)
 				: command.count <= 8 && size >= 12
 					? size - 3
 					: size + 1
+		const requested =
+			command.count === 1 && (command.rows * command.columns <= 1_048_576 || command.columns <= 256)
+				? Math.min(baseRequested, 4)
+				: baseRequested
 		if (!this.#recording) {
 			if (parallel) {
 				const [input, output, columns, count] = buildQuantizeArguments(context, command)
@@ -287,7 +291,11 @@ export class ThreadExecutor implements ExecutorInterface {
 		}
 		const values = this.#guard(() => buildAttendArguments(decoder, command))
 		const inline = command.count === 1 && command.past < 256
-		this.#submit(THREAD_OPCODES.attend, values, total, 1, this.#host.size + 1, inline, true)
+		const requested =
+			command.count === 1 && decoder.architecture.dimension <= 256
+				? Math.min(this.#host.size + 1, 4)
+				: this.#host.size + 1
+		this.#submit(THREAD_OPCODES.attend, values, total, 1, requested, inline, true)
 	}
 
 	/**

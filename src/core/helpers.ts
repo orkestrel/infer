@@ -36128,6 +36128,23 @@ export function fusePasses(
 		if (!strict && p0.program === 'attend' && (p0.parameters[14] ?? 0) === 0) {
 			const count = p0.parameters[9] ?? 0
 			const heads = p0.parameters[10] ?? 0
+			const width = p0.parameters[12] ?? 0
+			if (
+				(p0.parameters[15] ?? 0) === 0 &&
+				p0.bindings.length <= 1 &&
+				count >= 1 &&
+				count <= 8 &&
+				width >= 1 &&
+				width <= 256
+			) {
+				output.push({
+					...p0,
+					groups: computePassGroups(count * heads, limits),
+					parameters: [...p0.parameters.slice(0, 14), 2],
+				})
+				cursor[0] = i + 1
+				continue
+			}
 			const ratio = Math.max(1, p0.parameters[11] ?? 1)
 			const kvGroups = Math.ceil(heads / ratio)
 			output.push({

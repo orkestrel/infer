@@ -1,5 +1,5 @@
 import type { JSONSchema } from '@orkestrel/contract'
-import type { SchemaDocument } from '@src/core'
+import type { SchemaDocument, TokenizerInterface } from '@src/core'
 import { admitValue, attempt, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
 import {
 	captureError,
@@ -718,5 +718,112 @@ describe('SchemaMask LCP and number cache key differential oracle', () => {
 			return JSON.stringify(got) === JSON.stringify(oracle) ? [] : [suffix]
 		})
 		expect(mismatches).toStrictEqual([])
+	})
+})
+
+describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', () => {
+	it('reuses the cached vocabulary index across domains while keeping mask bitsets bit-identical and isolated', () => {
+		const { tokenizer, vocabulary, ids } = createSchemaTestTokenizer()
+		const byteReads = { count: 0 }
+		const trackedTokenizer: TokenizerInterface = Object.assign(
+			{
+				span: tokenizer.span,
+				...(tokenizer.template === undefined ? {} : { template: tokenizer.template }),
+				...(tokenizer.begin === undefined ? {} : { begin: tokenizer.begin }),
+				...(tokenizer.end === undefined ? {} : { end: tokenizer.end }),
+				ends: tokenizer.ends,
+				specials: tokenizer.specials,
+			},
+			{
+				encode: (text: string, options?: { readonly special?: boolean }) =>
+					tokenizer.encode(text, options),
+				decode: (tokens: readonly number[]) => tokenizer.decode(tokens),
+				bytes: (token: number) => {
+					byteReads.count += 1
+					return tokenizer.bytes(token)
+				},
+			},
+		)
+		const firstSchema: JSONSchema = {
+			type: 'object',
+			properties: {
+				verdict: { enum: ['met', 'unmet'] },
+				score: { type: 'number' },
+			},
+			required: ['verdict', 'score'],
+			additionalProperties: false,
+		}
+		const secondSchema: JSONSchema = {
+			type: 'array',
+			items: { type: 'string', minLength: 1 },
+			minItems: 1,
+			maxItems: 2,
+		}
+		const first = createSchemaMask({
+			grammar: compileSchemaGrammar(firstSchema),
+			tokenizer: trackedTokenizer,
+			vocabulary,
+		})
+		const afterFirst = byteReads.count
+		expect(afterFirst).toBeGreaterThan(0)
+
+		const second = createSchemaMask({
+			grammar: compileSchemaGrammar(secondSchema),
+			tokenizer: trackedTokenizer,
+			vocabulary,
+		})
+		expect(byteReads.count).toBe(afterFirst)
+
+		const firstStandalone = createSchemaMask({
+			grammar: compileSchemaGrammar(firstSchema),
+			tokenizer,
+			vocabulary,
+		})
+		const secondStandalone = createSchemaMask({
+			grammar: compileSchemaGrammar(secondSchema),
+			tokenizer,
+			vocabulary,
+		})
+
+		const firstBits = requireValue(first.bitset(first.clear(), vocabulary), 'first bitset')
+		const firstRef = requireValue(
+			firstStandalone.bitset(firstStandalone.clear(), vocabulary),
+			'first ref bitset',
+		)
+		expect(Array.from(firstBits)).toStrictEqual(Array.from(firstRef))
+
+		const secondBits = requireValue(second.bitset(second.clear(), vocabulary), 'second bitset')
+		const secondRef = requireValue(
+			secondStandalone.bitset(secondStandalone.clear(), vocabulary),
+			'second ref bitset',
+		)
+		expect(Array.from(secondBits)).toStrictEqual(Array.from(secondRef))
+		expect(byteReads.count).toBe(afterFirst)
+
+		// Mutating a returned bitset never affects cached bitsets on either mask.
+		firstBits.fill(0)
+		expect(Array.from(requireValue(first.bitset(first.clear(), vocabulary)))).toStrictEqual(
+			Array.from(firstRef),
+		)
+		expect(Array.from(requireValue(second.bitset(second.clear(), vocabulary)))).toStrictEqual(
+			Array.from(secondRef),
+		)
+
+		const afterOpen = second.advance(second.clear(), 0x5b)
+		const afterQuote = second.advance(afterOpen, ids['caf_lead'] ?? 0)
+		const afterLeadRef = secondStandalone.advance(
+			secondStandalone.advance(secondStandalone.clear(), 0x5b),
+			ids['caf_lead'] ?? 0,
+		)
+		expect(Array.from(requireValue(second.bitset(afterQuote, vocabulary)))).toStrictEqual(
+			Array.from(requireValue(secondStandalone.bitset(afterLeadRef, vocabulary))),
+		)
+
+		// A distinct vocabulary size on the same tokenizer builds and caches its own entry cleanly.
+		const smaller = vocabulary - 2
+		const smallBits = requireValue(second.bitset(second.clear(), smaller))
+		const smallRef = requireValue(secondStandalone.bitset(secondStandalone.clear(), smaller))
+		expect(Array.from(smallBits)).toStrictEqual(Array.from(smallRef))
+		expect(byteReads.count).toBeGreaterThan(afterFirst)
 	})
 })

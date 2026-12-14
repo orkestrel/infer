@@ -449,10 +449,91 @@ describe('ThreadExecutor', () => {
 		// `TINY_HYBRID_ARCHITECTURE` has attention on `layer: 3` with `queries: 4` -> `shares = 4` -> `workerCount = 3`.
 		executor.attend({ layer: 3, count: 1, past: 256 })
 		expect(recorded.activeSlots).toStrictEqual([3])
-		// Single-token `multiply` on `size = 15` requests `Math.ceil(15 / 2) = 8` shares -> `workerCount = 7` (< 15).
+		// Single-token small `multiply` (`columns = 64 <= 256`) on `size = 15` caps at 4 shares -> `workerCount = 3`.
 		executor.multiply({ ...MULTIPLY, count: 1, output: 12_000 })
-		expect(recorded.activeSlots).toStrictEqual([3, 7])
+		expect(recorded.activeSlots).toStrictEqual([3, 3])
 		await executor.destroy()
+	})
+
+	it('caps single-token multiply shares to 4 total threads for small work while keeping full shares for large work without altering resolveThreadSize', async () => {
+		const recorded: number[] = []
+		const executor = new ThreadExecutor({
+			size: 15,
+			start: async (_program, setup) => {
+				const control = new Int32Array(setup.control)
+				Atomics.store(control, CONTROL_SLOTS.ready, 15)
+			},
+			wait: (control) => {
+				const active = Atomics.load(control, CONTROL_SLOTS.bounds + 15 + 1)
+				recorded.push(active)
+				Atomics.store(control, CONTROL_SLOTS.done, active)
+			},
+			destroy: async () => undefined,
+		})
+		const widePages = 320
+		const memory = new WebAssembly.Memory({ initial: widePages, maximum: widePages, shared: true })
+		const context = {
+			...createContext({ shared: true }),
+			memory,
+		}
+		await executor.start(context)
+		// Small columns (<= 256) even with large row count caps at 4 total shares (3 workers + 1 caller).
+		executor.multiply({
+			...MULTIPLY,
+			rows: 5000,
+			stride: 5000,
+			columns: 256,
+			count: 1,
+			output: 12_000,
+		})
+		// Small matrix area (<= 1_048_576) with columns > 256 caps at 4 total shares (3 workers + 1 caller).
+		executor.multiply({
+			...MULTIPLY,
+			rows: 1024,
+			stride: 1024,
+			columns: 512,
+			count: 1,
+			output: 12_000,
+		})
+		// Large decode matrix (columns > 256 and rows * columns > 1_048_576) keeps full Math.ceil(15 / 2) = 8 shares (7 workers).
+		executor.multiply({
+			...MULTIPLY,
+			rows: 3584,
+			stride: 3584,
+			columns: 1024,
+			count: 1,
+			output: 12_000,
+		})
+		expect(recorded).toStrictEqual([3, 3, 7])
+		await executor.destroy()
+
+		const smallRecorded: number[] = []
+		const smallExecutor = new ThreadExecutor({
+			size: 15,
+			start: async (_program, setup) => {
+				const control = new Int32Array(setup.control)
+				Atomics.store(control, CONTROL_SLOTS.ready, 15)
+			},
+			wait: (control) => {
+				const active = Atomics.load(control, CONTROL_SLOTS.bounds + 15 + 1)
+				smallRecorded.push(active)
+				Atomics.store(control, CONTROL_SLOTS.done, active)
+			},
+			destroy: async () => undefined,
+		})
+		const smallArch = {
+			...TEST_ARCHITECTURE,
+			dimension: 192,
+			queries: 12,
+			groups: 6,
+			head: 16,
+			rotary: 16,
+			width: 512,
+		}
+		await smallExecutor.start(createContext({ shared: true, architecture: smallArch, limit: 384 }))
+		smallExecutor.attend({ layer: 0, count: 1, past: 320 })
+		expect(smallRecorded).toStrictEqual([3])
+		await smallExecutor.destroy()
 	})
 
 	it('settles a full-pool multiply on a 6-worker host through wait to the bits of a serial executor', async () => {

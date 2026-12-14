@@ -1,5 +1,11 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
-import type { WGSLBatchInterface, WGSLSessionInterface } from '@orkestrel/wgsl'
+import type {
+	WGSLBatchInterface,
+	WGSLFieldMap,
+	WGSLSessionInterface,
+	WGSLSlotMap,
+	WGSLStatementInterface,
+} from '@orkestrel/wgsl'
 import type {
 	DeviceLimits,
 	Digest,
@@ -12,7 +18,8 @@ import type {
 	VisionContext,
 	VisionLayout,
 	VisionPassDispatch,
-	VisionStatementMap,
+	VisionProgram,
+	WeightFormat,
 } from '../types.js'
 import {
 	defaultOption,
@@ -96,7 +103,9 @@ export class GraphicsEncoder implements EncoderInterface {
 			readonly angles: Float32Array<ArrayBuffer>
 		}
 	>()
-	#statements: Promise<VisionStatementMap> | undefined
+	#statements:
+		| Promise<Map<VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>>
+		| undefined
 	#lastAnglesKey: string | undefined
 	#destroyed = false
 
@@ -347,56 +356,48 @@ export class GraphicsEncoder implements EncoderInterface {
 		checkSignal(signal, 'The encode')
 	}
 
-	// Latches one preparation of every program, so a repeated call awaits the same statements.
-	#prepare(): Promise<VisionStatementMap> {
+	// Latches one preparation of required programs, so a repeated call awaits the same statements.
+	#prepare(): Promise<Map<VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>> {
 		this.#statements ??= this.#compile()
 		return this.#statements
 	}
 
-	async #compile(): Promise<VisionStatementMap> {
+	async #compile(): Promise<Map<VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>> {
 		const session = this.#session
+		const formats = new Set<WeightFormat>([
+			...this.#weights.patch.map((matrix) => matrix.format),
+			...this.#weights.blocks.flatMap((block) => [
+				block.projection.matrix.format,
+				block.output.matrix.format,
+				block.up.matrix.format,
+				block.down.matrix.format,
+			]),
+			this.#weights.hidden.matrix.format,
+			this.#weights.output.matrix.format,
+		])
+		const f32Programs: readonly VisionProgram[] = ['decode', 'tile32', 'tile']
+		const bf16Programs: readonly VisionProgram[] = ['decodeBF16', 'tile32BF16', 'tileBF16']
+		const needed: readonly VisionProgram[] = [
+			'layernorm',
+			'bias',
+			'gelu',
+			'attend',
+			'add',
+			'rotate',
+			...(formats.has('F32') ? f32Programs : []),
+			...(formats.has('BF16') ? bf16Programs : []),
+		]
 		try {
-			const [
-				layernorm,
-				bias,
-				gelu,
-				attend,
-				add,
-				rotate,
-				decode,
-				tile32,
-				tile,
-				decodeBF16,
-				tile32BF16,
-				tileBF16,
-			] = await Promise.all([
-				session.prepare(VISION_PROGRAMS.layernorm),
-				session.prepare(VISION_PROGRAMS.bias),
-				session.prepare(VISION_PROGRAMS.gelu),
-				session.prepare(VISION_PROGRAMS.attend),
-				session.prepare(VISION_PROGRAMS.add),
-				session.prepare(VISION_PROGRAMS.rotate),
-				session.prepare(VISION_PROGRAMS.decode),
-				session.prepare(VISION_PROGRAMS.tile32),
-				session.prepare(VISION_PROGRAMS.tile),
-				session.prepare(VISION_PROGRAMS.decodeBF16),
-				session.prepare(VISION_PROGRAMS.tile32BF16),
-				session.prepare(VISION_PROGRAMS.tileBF16),
-			])
-			return {
-				layernorm,
-				bias,
-				gelu,
-				attend,
-				add,
-				rotate,
-				decode,
-				tile32,
-				tile,
-				decodeBF16,
-				tile32BF16,
-				tileBF16,
-			}
+			const prepared = await Promise.all(
+				needed.map(
+					async (
+						name,
+					): Promise<
+						readonly [VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>]
+					> => [name, await session.prepare(VISION_PROGRAMS[name])],
+				),
+			)
+			return new Map(prepared)
 		} catch (cause) {
 			throw wrapWGSLError(cause)
 		}
@@ -405,12 +406,19 @@ export class GraphicsEncoder implements EncoderInterface {
 	// Records one chunk of vision passes on the open batch.
 	#encodePasses(
 		batch: WGSLBatchInterface,
-		statements: VisionStatementMap,
+		statements: ReadonlyMap<VisionProgram, WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>,
 		passes: readonly VisionPassDispatch[],
 	): void {
 		const buffers = [this.#stateBuffer, ...this.#weightBuffers, this.#anglesBuffer]
 		for (const pass of passes) {
-			const statement = statements[resolveVisionProgram(pass)]
+			const name = resolveVisionProgram(pass)
+			const statement = statements.get(name)
+			if (statement === undefined) {
+				throw new InferError(`A vision ${name} pass holds no prepared statement.`, {
+					code: 'ARGUMENT',
+					context: { program: name },
+				})
+			}
 			const { program } = statement
 			batch.encode(
 				statement.bind(buildVisionBuffers(program, pass, buffers)),
@@ -488,6 +496,21 @@ export class GraphicsEncoder implements EncoderInterface {
 
 		const key = `${columns}x${rows}`
 		const prep = this.#prepareGrid(key, columns, rows)
+		const missing = Array.from(
+			new Set(prep.passes.map((pass) => resolveVisionProgram(pass))),
+		).filter((name) => !statements.has(name))
+		if (missing.length > 0) {
+			try {
+				await Promise.all(
+					missing.map(async (name) => {
+						statements.set(name, await this.#session.prepare(VISION_PROGRAMS[name]))
+					}),
+				)
+			} catch (cause) {
+				throw wrapWGSLError(cause)
+			}
+			this.#check(signal)
+		}
 
 		writePatchRows(this.#patchScratch, 0, image, projector)
 

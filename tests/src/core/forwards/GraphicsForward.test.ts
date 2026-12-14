@@ -5,8 +5,10 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildMoEBase,
 	buildTinyBase,
+	buildTinyHybridBase,
 	createBackboneOptions,
 	stageNothing,
+	TINY_HYBRID_ARCHITECTURE,
 	TINY_MOE_ARCHITECTURE,
 	verifyNothing,
 } from '../../../setup.js'
@@ -147,5 +149,282 @@ describe('GraphicsForward', () => {
 		expect(reads.count).toBe(1)
 		expect(bufferEnds.count).toBeGreaterThan(0)
 		expect(deviceEnds.count).toBe(1)
+	})
+
+	it('warms all block kinds in hybrid architectures and prunes unreachable shaders per architecture', async () => {
+		const bufferEnds = createRecorder()
+		const writes = createRecorder()
+		const submits = createRecorder()
+		const pushes = createRecorder()
+		const deviceEnds = createRecorder()
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+
+		// 1. Hybrid model (delta layers 0..2, attention layer 3) at limit >= 32: must warm BOTH delta and attention prefill/decode shaders, and skip expert*.
+		const hybridCompiled: string[] = []
+		const hybridOptions = await createBackboneOptions(
+			buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'Q8_0'),
+			64,
+		)
+		onTestFinished(() => hybridOptions.executor.destroy())
+		const hybridDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: { writeBuffer: writes.handler, submit: submits.handler },
+				pushErrorScope: pushes.handler,
+				destroy: deviceEnds.handler,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: bufferEnds.handler,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) hybridCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const hybridForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			hybridDevice,
+			{
+				context: { ...hybridOptions.context, strict: false },
+				weights: hybridOptions.weights,
+			},
+		])
+		await hybridForward.warmup()
+		await hybridForward.destroy()
+		expect(hybridCompiled).toContain('convolve.main')
+		expect(hybridCompiled).toContain('recur.main')
+		expect(hybridCompiled).toContain('deltaPrep.main')
+		expect(hybridCompiled).toContain('deltaGateNorm.main')
+		expect(hybridCompiled).toContain('convolve.slots')
+		expect(hybridCompiled).not.toContain('recur.slots')
+		expect(hybridCompiled).toContain('attend.decode')
+		expect(hybridCompiled).toContain('attend.fast')
+		expect(hybridCompiled).toContain('ropeCache.main')
+		expect(hybridCompiled).toContain('attend.slots')
+		expect(hybridCompiled).toContain('attend.slotsFast')
+		expect(hybridCompiled).toContain('copy.slots')
+		expect(hybridCompiled.some((name) => name.startsWith('expert'))).toBe(false)
+		expect(hybridCompiled.some((name) => name.startsWith('route'))).toBe(false)
+
+		// 2. Pure attention model: must prune delta*, convolve*, recur*, expert*, and route* shaders.
+		const attnCompiled: string[] = []
+		const attnOptions = await createBackboneOptions(buildTinyBase(), 64)
+		onTestFinished(() => attnOptions.executor.destroy())
+		const attnDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: { writeBuffer: writes.handler, submit: submits.handler },
+				pushErrorScope: pushes.handler,
+				destroy: deviceEnds.handler,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: bufferEnds.handler,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) attnCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const attnForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			attnDevice,
+			{
+				context: { ...attnOptions.context, strict: false },
+				weights: attnOptions.weights,
+			},
+		])
+		await attnForward.warmup()
+		await attnForward.destroy()
+		expect(attnCompiled).toContain('attend.decode')
+		expect(attnCompiled).toContain('attend.fast')
+		expect(attnCompiled).toContain('copy.slots')
+		expect(attnCompiled.some((name) => name.startsWith('convolve'))).toBe(false)
+		expect(attnCompiled.some((name) => name.startsWith('recur'))).toBe(false)
+		expect(attnCompiled.some((name) => name.startsWith('delta'))).toBe(false)
+		expect(attnCompiled.some((name) => name.startsWith('expert'))).toBe(false)
+		expect(attnCompiled.some((name) => name.startsWith('route'))).toBe(false)
+
+		// 3. Pure delta model (no attention blocks): must prune attend*, ropeCache*, copy.slots, expert*, and route*.
+		const deltaOnlyCompiled: string[] = []
+		const deltaOnlyArchitecture = {
+			...TINY_HYBRID_ARCHITECTURE,
+			layers: 1,
+		}
+		const deltaOnlyWeights = {
+			...hybridOptions.weights,
+			blocks: hybridOptions.weights.blocks.slice(0, 1),
+		}
+		const deltaOnlyDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: { writeBuffer: writes.handler, submit: submits.handler },
+				pushErrorScope: pushes.handler,
+				destroy: deviceEnds.handler,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: bufferEnds.handler,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) deltaOnlyCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const deltaOnlyForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			deltaOnlyDevice,
+			{
+				context: {
+					memory: hybridOptions.context.memory,
+					strict: false,
+					architecture: deltaOnlyArchitecture,
+					limit: 64,
+				},
+				weights: deltaOnlyWeights,
+			},
+		])
+		await deltaOnlyForward.warmup()
+		await deltaOnlyForward.destroy()
+		expect(deltaOnlyCompiled).toContain('convolve.main')
+		expect(deltaOnlyCompiled).toContain('recur.main')
+		expect(deltaOnlyCompiled).toContain('convolve.slots')
+		expect(deltaOnlyCompiled.some((name) => name.startsWith('attend'))).toBe(false)
+		expect(deltaOnlyCompiled.some((name) => name.startsWith('ropeCache'))).toBe(false)
+		expect(deltaOnlyCompiled).not.toContain('copy.slots')
+		expect(deltaOnlyCompiled.some((name) => name.startsWith('expert'))).toBe(false)
+
+		// 4. MoE attention model: !strict warms expert* and prunes delta*, strict skips expertBucket / tile32.
+		const moeLooseCompiled: string[] = []
+		const moeStrictCompiled: string[] = []
+		const moeOptions = await createBackboneOptions(
+			buildMoEBase({
+				architecture: {
+					...TINY_MOE_ARCHITECTURE,
+					dimension: 256,
+					queries: 4,
+					groups: 2,
+					head: 64,
+					rotary: 64,
+					width: 256,
+				},
+				format: 'Q4_K',
+				seed: 11,
+			}),
+			64,
+		)
+		onTestFinished(() => moeOptions.executor.destroy())
+		const moeLooseDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: { writeBuffer: writes.handler, submit: submits.handler },
+				pushErrorScope: pushes.handler,
+				destroy: deviceEnds.handler,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: bufferEnds.handler,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) moeLooseCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const moeStrictDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: { writeBuffer: writes.handler, submit: submits.handler },
+				pushErrorScope: pushes.handler,
+				destroy: deviceEnds.handler,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: bufferEnds.handler,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) moeStrictCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const moeLoose: GraphicsForward = Reflect.construct(GraphicsForward, [
+			moeLooseDevice,
+			{
+				context: { ...moeOptions.context, strict: false },
+				weights: moeOptions.weights,
+			},
+		])
+		const moeStrict: GraphicsForward = Reflect.construct(GraphicsForward, [
+			moeStrictDevice,
+			{
+				context: { ...moeOptions.context, strict: true },
+				weights: moeOptions.weights,
+			},
+		])
+		await Promise.all([moeLoose.warmup(), moeStrict.warmup()])
+		await Promise.all([moeLoose.destroy(), moeStrict.destroy()])
+		expect(moeLooseCompiled).toContain('expertBucket.main')
+		expect(moeLooseCompiled).toContain('expertGate.Q4_K.tile32')
+		expect(moeLooseCompiled).toContain('expert.Q4_K.tile32')
+		expect(moeLooseCompiled.some((name) => name.startsWith('convolve'))).toBe(false)
+		expect(moeLooseCompiled.some((name) => name.startsWith('recur'))).toBe(false)
+		expect(moeStrictCompiled).not.toContain('expertBucket.main')
+		expect(moeStrictCompiled).not.toContain('expert.Q4_K.tile32')
 	})
 })

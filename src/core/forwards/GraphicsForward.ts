@@ -634,11 +634,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const gemmCount = Math.min(limit, PASS_GEMM_MIN)
 		const gemmPlan =
 			gemmCount >= PASS_GEMM_MIN
-				? planPasses(this.#input(gemmCount, 0, Math.min(1, architecture.layers)))
+				? planPasses(this.#input(gemmCount, 0, architecture.layers))
 				: undefined
 		const tilePlan =
 			limit >= PASS_GEMM_TILE
-				? planPasses(this.#input(PASS_GEMM_TILE, 0, Math.min(1, architecture.layers)))
+				? planPasses(this.#input(PASS_GEMM_TILE, 0, architecture.layers))
 				: undefined
 		const state = this.#state()
 		const [normOffset, normBuffer] = this.#resolveOutputNorm()
@@ -695,15 +695,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		unique.set(FORWARD_PROGRAMS.copy.main.name, FORWARD_PROGRAMS.copy.main)
 		unique.set(FORWARD_PROGRAMS.copy.slot.name, FORWARD_PROGRAMS.copy.slot)
-		unique.set(FORWARD_PROGRAMS.copy.slots.name, FORWARD_PROGRAMS.copy.slots)
 		unique.set(FORWARD_PROGRAMS.select.mask.name, FORWARD_PROGRAMS.select.mask)
 		if (this.#attentionCaches().length > 0) {
+			unique.set(FORWARD_PROGRAMS.copy.slots.name, FORWARD_PROGRAMS.copy.slots)
 			unique.set(FORWARD_PROGRAMS.attend.slots.name, FORWARD_PROGRAMS.attend.slots)
 			if (!this.#context.strict) {
 				unique.set(FORWARD_PROGRAMS.attend.slotsFast.name, FORWARD_PROGRAMS.attend.slotsFast)
 			}
 		}
-		if (architecture.delta !== undefined) {
+		if (
+			architecture.delta !== undefined &&
+			this.#weights.blocks.some((block) => block.mixer === 'delta')
+		) {
 			unique.set(FORWARD_PROGRAMS.convolve.slots.name, FORWARD_PROGRAMS.convolve.slots)
 			if (architecture.delta.head === 128) {
 				unique.set(FORWARD_PROGRAMS.recur.slots.name, FORWARD_PROGRAMS.recur.slots)
@@ -4712,29 +4715,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return output
 	}
 
-	// Upgrades eligible short-window non-slot `attend` passes (`count <= 8`, `width <= 256`) to warp-parallel `attend.decode`.
-	#rewriteDecodeAttend(passes: readonly PassDispatch[]): readonly PassDispatch[] {
-		if (this.#context.strict) return passes
-		return passes.map((pass): PassDispatch => {
-			if (
-				pass.program !== 'attend' ||
-				(pass.parameters[15] ?? 0) !== 0 ||
-				pass.bindings.length > 1
-			) {
-				return pass
-			}
-			const count = pass.parameters[9] ?? 0
-			const heads = pass.parameters[10] ?? 0
-			const width = pass.parameters[12] ?? 0
-			if (count < 1 || count > 8 || width < 1 || width > 256) return pass
-			return {
-				...pass,
-				groups: computePassGroups(count * heads, this.#limits),
-				parameters: [...pass.parameters.slice(0, 14), 2],
-			}
-		})
-	}
-
 	// Builds and caches steady-state `M = 1..8` decode + readout bindings once per weights/adapter/section epoch.
 	async #ensurePlan(
 		count: number,
@@ -4789,12 +4769,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			bitsetPasses !== undefined
 				? [this.#buildOutputNormPass(count), ...bitsetPasses]
 				: this.#buildReadoutPasses(count)
-		const fused = this.#rewriteDecodeAttend(
-			fusePasses(this.#fuseAdapterPasses([...plan.passes, ...readout]), {
-				limits: this.#limits,
-				strict: this.#context.strict,
-			}),
-		)
+		const fused = fusePasses(this.#fuseAdapterPasses([...plan.passes, ...readout]), {
+			limits: this.#limits,
+			strict: this.#context.strict,
+		})
 		const statements = await Promise.all(fused.map((pass) => this.#preparePass(pass)))
 		const buffers =
 			bitsetFused && bitsetBuf !== undefined
@@ -5151,9 +5129,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const end = start + size
 			cursor[0] = end
 			const tiled = this.#applyExpertTile32(
-				this.#rewriteDecodeAttend(
-					fusePasses(this.#fuseAdapterPasses(passes.slice(start, end)), options),
-				),
+				fusePasses(this.#fuseAdapterPasses(passes.slice(start, end)), options),
 				rowCount,
 				bucketBufIdx,
 			)

@@ -48,6 +48,22 @@ import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../valida
  * ```
  */
 export class SchemaMask implements SchemaMaskInterface {
+	static readonly #vocabularyCache = new WeakMap<
+		TokenizerInterface,
+		Map<
+			number,
+			{
+				readonly pieces: ReadonlyArray<Uint8Array | undefined>
+				readonly sortedPieces: ReadonlyArray<{
+					readonly bytes: Uint8Array
+					readonly ids: readonly number[]
+				}>
+				readonly lcp: Uint32Array<ArrayBuffer>
+				readonly hasLargeExpToken: boolean
+				readonly byteTokens: Int32Array<ArrayBuffer>
+			}
+		>
+	>()
 	readonly #grammar: SchemaGrammar
 	readonly #tokenizer: TokenizerInterface
 	readonly #ends: readonly number[]
@@ -322,6 +338,16 @@ export class SchemaMask implements SchemaMaskInterface {
 		this.#cache.clear()
 		this.#forced.clear()
 		this.#vocabulary = vocabulary
+		this.#pieces = []
+		const cached = SchemaMask.#vocabularyCache.get(this.#tokenizer)?.get(vocabulary)
+		if (cached !== undefined) {
+			this.#pieces = cached.pieces
+			this.#sortedPieces = cached.sortedPieces
+			this.#lcp = cached.lcp
+			this.#hasLargeExpToken = cached.hasLargeExpToken
+			this.#byteTokens = cached.byteTokens
+			return
+		}
 		const pieces: Array<Uint8Array | undefined> = Array.from(
 			{ length: vocabulary },
 			() => undefined,
@@ -335,8 +361,14 @@ export class SchemaMask implements SchemaMaskInterface {
 			const bytes = this.#readTokenBytes(id)
 			if (bytes === undefined || bytes.length === 0) continue
 			pieces[id] = bytes
-			const rawKey = Array.from(bytes, (b) => String.fromCharCode(b)).join('')
-			if (!flags.hasLargeExp && largeExpPattern.test(rawKey)) {
+			let rawKey = ''
+			let hasExp = false
+			for (let index = 0; index < bytes.length; index += 1) {
+				const byte = bytes[index] ?? 0
+				if (byte === 0x65 || byte === 0x45) hasExp = true
+				rawKey += String.fromCharCode(byte)
+			}
+			if (!flags.hasLargeExp && hasExp && largeExpPattern.test(rawKey)) {
 				flags.hasLargeExp = true
 			}
 			const group = byText.get(rawKey)
@@ -350,18 +382,43 @@ export class SchemaMask implements SchemaMaskInterface {
 				byteTokens[lead] = id
 			}
 		}
-		const sorted = Array.from(byText.values()).sort((a, b) =>
-			SchemaMask.#compareTokenBytes(a.bytes, b.bytes),
+		const sorted = Object.freeze(
+			Array.from(byText.values())
+				.sort((a, b) => SchemaMask.#compareTokenBytes(a.bytes, b.bytes))
+				.map((entry) => Object.freeze({ bytes: entry.bytes, ids: Object.freeze(entry.ids) })),
 		)
 		const lcp = new Uint32Array(sorted.length)
 		for (let i = 1; i < sorted.length; i += 1) {
 			const prev = sorted[i - 1]?.bytes
 			const curr = sorted[i]?.bytes
 			if (prev !== undefined && curr !== undefined) {
-				lcp[i] = computeCommonPrefixBytes([prev, curr])?.length ?? 0
+				const limit = Math.min(prev.length, curr.length)
+				lcp[i] = limit
+				for (let prefix = 0; prefix < limit; prefix += 1) {
+					if (prev[prefix] !== curr[prefix]) {
+						lcp[i] = prefix
+						break
+					}
+				}
 			}
 		}
-		this.#pieces = pieces
+		const frozenPieces = Object.freeze(pieces)
+		const existing = SchemaMask.#vocabularyCache.get(this.#tokenizer)
+		const bySize = existing ?? new Map()
+		if (existing === undefined) {
+			SchemaMask.#vocabularyCache.set(this.#tokenizer, bySize)
+		}
+		bySize.set(
+			vocabulary,
+			Object.freeze({
+				pieces: frozenPieces,
+				sortedPieces: sorted,
+				lcp,
+				hasLargeExpToken: flags.hasLargeExp,
+				byteTokens,
+			}),
+		)
+		this.#pieces = frozenPieces
 		this.#sortedPieces = sorted
 		this.#lcp = lcp
 		this.#hasLargeExpToken = flags.hasLargeExp

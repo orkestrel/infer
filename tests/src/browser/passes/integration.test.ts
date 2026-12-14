@@ -769,11 +769,33 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				scale: 1,
 			},
 		)
+		const fastBasePass = buildAttendPass(
+			opened.limits,
+			{ buffer: 0, offset: 0, size: state.byteLength },
+			{
+				query: { offset: 0, stride: 1, pitch: 1 },
+				keys: 16,
+				values: 128,
+				span: 1,
+				destination: { offset: 240, stride: 1 },
+				past: positions - 1,
+				count: 9,
+				heads: 1,
+				ratio: 1,
+				width: 1,
+				scale: 1,
+			},
+		)
 		const strictPasses = fusePasses([basePass], { limits: opened.limits, strict: true })
-		const fastPasses = fusePasses([basePass], { limits: opened.limits, strict: false })
+		const decodePasses = fusePasses([basePass], { limits: opened.limits, strict: false })
+		const fastPasses = fusePasses([fastBasePass], { limits: opened.limits, strict: false })
 		expect(resolvePassProgram(requireValue(strictPasses[0], 'strict attend'))).toStrictEqual({
 			program: 'attend',
 			entry: 'main',
+		})
+		expect(resolvePassProgram(requireValue(decodePasses[0], 'decode attend'))).toStrictEqual({
+			program: 'attend',
+			entry: 'decode',
 		})
 		expect(resolvePassProgram(requireValue(fastPasses[0], 'fast attend'))).toStrictEqual({
 			program: 'attend',
@@ -783,6 +805,15 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			name: 'attend.main strict positions=65',
 			buffers: [new Uint8Array(state.buffer)],
 			steps: [{ writes: [], passes: strictPasses }],
+			output: [240, 1],
+			reference: Float64Array.of(0),
+			bounds: Float64Array.of(1),
+			width: 1,
+		})
+		const decodeOut = await runPassCase(opened.device, {
+			name: 'attend.decode positions=65',
+			buffers: [new Uint8Array(state.buffer)],
+			steps: [{ writes: [], passes: decodePasses }],
 			output: [240, 1],
 			reference: Float64Array.of(0),
 			bounds: Float64Array.of(1),
@@ -807,6 +838,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				),
 		)
 		expect(strictOut[0]).toBe(expected2Pass)
+		expect(Math.abs((decodeOut[0] ?? 0) - expected2Pass)).toBeLessThan(1e-6)
 		expect(Math.abs((fastOut[0] ?? 0) - expected2Pass)).toBeLessThan(1e-6)
 	})
 
@@ -890,7 +922,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		'matches Float64 attention reference across GQA ratio=4 (heads=8, groups=2, width=%d) in attend.fast, attend.slotsFast, and attend.slotsF16Fast',
 		async (width) => {
 			const opened = requireValue(held.opened, 'the pass device')
-			const count = 3
+			const count = 9
 			const past = 70
 			const totalPos = past + count
 			const heads = 8
