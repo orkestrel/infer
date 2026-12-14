@@ -6419,8 +6419,7 @@ export interface TrainPlan {
 
 /**
  * Carries one teacher-forced training example for `BackwardInterface.accumulate`: token ids, prompt
- * boundary, an optional loss scale multiplier, and an optional flag to materialize per-token
- * cross-entropy losses.
+ * boundary, optional loss multiplier, per-token loss flag, and non-negative per-target weights.
  *
  * @example
  * ```ts
@@ -6436,6 +6435,12 @@ export interface TokenSpan {
 	readonly scale?: number
 	/** If `true`, populates `StepReading.losses` with unscaled per-target-token cross-entropy in nats. Default: `false`. */
 	readonly detailed?: boolean
+	/**
+	 * Optional per-target-token loss weights (`weights.length === tokens.length - prompt`), where
+	 * `weights[i]` weights target token `tokens[prompt + i]` (`weights[i] >= 0`, finite, positive
+	 * total sum). Normalized by `sum(weights)` in `f64` so total gradient mass scales solely by `scale`.
+	 */
+	readonly weights?: Float32Array
 }
 
 /**
@@ -8166,8 +8171,8 @@ export interface VisionPassPlan {
 }
 
 /**
- * Names the five graphics forward program families whose `@orkestrel/wgsl` programs differ by
- * weight format: `multiply`, `transpose`, `embed`, `expert`, and `expertGate`.
+ * Names the six graphics forward program families whose `@orkestrel/wgsl` programs differ by
+ * weight format: `multiply`, `multiplyBitset`, `transpose`, `embed`, `expert`, and `expertGate`.
  *
  * @remarks
  * Every other `PassProgram` member runs one program per entry whatever the format. A family's
@@ -8180,7 +8185,7 @@ export interface VisionPassPlan {
  */
 export type PassFamily = Extract<
 	PassProgram,
-	'multiply' | 'transpose' | 'embed' | 'expert' | 'expertGate'
+	'multiply' | 'multiplyBitset' | 'transpose' | 'embed' | 'expert' | 'expertGate'
 >
 
 /**
@@ -8223,7 +8228,15 @@ export interface PassEntryMap {
 	/** Names the entries of the `copy` pass program. */
 	readonly copy: 'main' | 'slot' | 'slots' | 'slotsF16'
 	/** Names the entries of the `attend` pass program. */
-	readonly attend: 'main' | 'slot' | 'fast' | 'slotFast' | 'slots' | 'slotsFast' | 'slotsF16Fast'
+	readonly attend:
+		| 'main'
+		| 'slot'
+		| 'fast'
+		| 'slotFast'
+		| 'slots'
+		| 'slotsFast'
+		| 'slotsF16Fast'
+		| 'decode'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
@@ -8272,6 +8285,10 @@ export interface PassEntryMap {
 	readonly expertGate: 'main' | 'fast' | 'tile32'
 	/** Names the entry of the `expertBucket` pass program. */
 	readonly expertBucket: 'main'
+	/** Names the entry of the `multiplyBitset` pass program. */
+	readonly multiplyBitset: 'main'
+	/** Names the entries of the `multiplyLora` pass program. */
+	readonly multiplyLora: 'fast1' | 'fast' | 'gateFast1' | 'gateFast'
 }
 
 /**
@@ -8388,6 +8405,8 @@ export interface BackwardEntryMap {
 	readonly deltaDecayBwd: 'logDecayFwd' | 'main'
 	/** Names the entry of the embedding scatter-add program. */
 	readonly scatterEmb: 'main'
+	/** Names the entries of the sparse row gather and scatter program. */
+	readonly rows: 'gather' | 'scatter'
 	/** Names the entry of the scaled row copy program. */
 	readonly scaleCopy: 'main'
 	/** Names the entries of the mixture-of-experts backward program. */

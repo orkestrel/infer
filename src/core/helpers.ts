@@ -245,6 +245,7 @@ import {
 	isArray,
 	isBoolean,
 	isFiniteNumber,
+	isFloat32Array,
 	isFunction,
 	isJSONValue,
 	isMap,
@@ -31320,7 +31321,7 @@ export function checkTrainPlan(plan: TrainPlan, architecture: Architecture): voi
 
 /**
  * Validates a `TokenSpan` against the context token limit and vocabulary size, refusing invalid
- * lengths, prompt boundaries, token ids, or loss scales with the `ARGUMENT` code.
+ * lengths, prompt boundaries, token ids, scales, or weights with the `ARGUMENT` code.
  *
  * @param example - The token span to validate
  * @param limit - The context's maximum sequence length
@@ -31363,6 +31364,32 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 			{ code: 'ARGUMENT', context: { detailed: example.detailed } },
 		)
 	}
+	if (example.weights !== undefined) {
+		const count = example.tokens.length - example.prompt
+		if (!isFloat32Array(example.weights) || example.weights.length !== count) {
+			throw new InferError(
+				`A training example weights array must be a Float32Array of length ${count}; it received ${isFloat32Array(example.weights) ? example.weights.length : typeof example.weights}.`,
+				{ code: 'ARGUMENT', context: { count, weights: example.weights?.length } },
+			)
+		}
+		let sum = 0
+		for (let index = 0; index < count; index += 1) {
+			const weight = example.weights[index]
+			if (weight === undefined || !Number.isFinite(weight) || weight < 0) {
+				throw new InferError(
+					`Training example weight at index ${index} must be a non-negative finite number; it received ${String(weight)}.`,
+					{ code: 'ARGUMENT', context: { index, weight } },
+				)
+			}
+			sum += weight
+		}
+		if (!Number.isFinite(sum) || sum <= 0) {
+			throw new InferError(
+				`Training example weights must have a finite positive sum; it received ${String(sum)}.`,
+				{ code: 'ARGUMENT', context: { sum } },
+			)
+		}
+	}
 	for (let index = 0; index < example.tokens.length; index += 1) {
 		const token = example.tokens[index] ?? vocabulary
 		if (token >= vocabulary) {
@@ -31372,6 +31399,50 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 			)
 		}
 	}
+}
+
+/**
+ * Resolves normalized Option-A per-target gradient scales and loss weights for one weighted
+ * `TokenSpan`, returning `undefined` when `example.weights` is omitted.
+ *
+ * @param example - The validated token span
+ * @returns Normalized per-target loss weights (`f32` and `f64`) and scaled gradient weights, or
+ *   `undefined` when unweighted
+ *
+ * @example
+ * ```ts
+ * resolveSpanWeights({ tokens: Uint32Array.of(1, 2, 3), prompt: 1 }) // undefined
+ * ```
+ */
+export function resolveSpanWeights(example: TokenSpan):
+	| {
+			readonly count: number
+			readonly gradScales: Float32Array
+			readonly lossWeights: Float32Array
+			readonly lossWeightsF64: Float64Array
+	  }
+	| undefined {
+	const weights = example.weights
+	if (weights === undefined) return undefined
+	const count = example.tokens.length - example.prompt
+	const scale = example.scale ?? 1
+	let sum = 0
+	for (let index = 0; index < count; index += 1) {
+		sum += weights[index] ?? 0
+	}
+	const gradScales = new Float32Array(count)
+	const lossWeights = new Float32Array(count)
+	const lossWeightsF64 = new Float64Array(count)
+	for (let index = 0; index < count; index += 1) {
+		const weight = weights[index] ?? 0
+		const lossWeight = weight / sum
+		const lw32 = Math.fround(lossWeight)
+		const gradScale = Math.fround((scale * weight) / sum)
+		lossWeightsF64[index] = lossWeight === 0 ? 0 : lossWeight
+		lossWeights[index] = lw32 === 0 ? 0 : lw32
+		gradScales[index] = gradScale === 0 ? 0 : gradScale
+	}
+	return { count, gradScales, lossWeights, lossWeightsF64 }
 }
 
 /**
@@ -35193,6 +35264,7 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 	const { program, format, parameters } = dispatch
 	if (
 		program === 'multiply' ||
+		program === 'multiplyBitset' ||
 		program === 'transpose' ||
 		program === 'embed' ||
 		program === 'expert' ||
@@ -35204,6 +35276,7 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 				context: { program },
 			})
 		}
+		if (program === 'multiplyBitset') return { program, entry: 'main', format }
 		if (program === 'multiply') {
 			const mode = parameters[8] ?? 0
 			const count = parameters[7] ?? 0
@@ -35285,12 +35358,22 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
 	if (program === 'attend') {
-		const fast = (parameters[14] ?? 0) === 1
 		const mode = parameters[15] ?? 0
 		if (mode === 2) return { program, entry: 'slotsF16Fast' }
-		if (mode === 1) return { program, entry: fast ? 'slotsFast' : 'slots' }
+		if (mode === 1) {
+			const fast = (parameters[14] ?? 0) === 1
+			return { program, entry: fast ? 'slotsFast' : 'slots' }
+		}
 		const slot = dispatch.bindings.length > 1
+		const variant = parameters[14] ?? 0
+		if (!slot && variant === 2) return { program, entry: 'decode' }
+		const fast = variant === 1
 		return { program, entry: fast ? (slot ? 'slotFast' : 'fast') : slot ? 'slot' : 'main' }
+	}
+	if (program === 'multiplyLora') {
+		const mode = parameters[27] ?? 0
+		const entry = mode === 1 ? 'fast' : mode === 2 ? 'gateFast1' : mode === 3 ? 'gateFast' : 'fast1'
+		return { program, entry }
 	}
 	if (program === 'convolve') {
 		if ((parameters[7] ?? 0) === 1) return { program, entry: 'slots' }

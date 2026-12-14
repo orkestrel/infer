@@ -11,6 +11,7 @@ import type {
 import type {
 	AdaptCommand,
 	AdapterInterface,
+	AdapterTarget,
 	AdvanceCommand,
 	AdvanceResult,
 	AttentionCache,
@@ -29,6 +30,7 @@ import type {
 	GraphicsForwardOptions,
 	LoadCommand,
 	MemoryLayout,
+	PassAdapterLayout,
 	PassBank,
 	PassBinding,
 	PassDispatch,
@@ -52,6 +54,7 @@ import type {
 	SequenceEntry,
 	ShaderFeatures,
 	ShiftCommand,
+	WeightFormat,
 	WeightLayout,
 } from '../types.js'
 import {
@@ -80,6 +83,7 @@ import {
 	FRAME_SLICE_MS,
 	LITTLE_ENDIAN,
 	PASS_ADVANCE_LIMIT,
+	PASS_DECODE,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
 	PASS_SELECT_LIMIT,
@@ -289,37 +293,55 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#batchReadoutBuffer: GPUBuffer | undefined
 	#batchReadoutCapacity = 0
 	#batchClock = 0
-	#decodeCache:
+	#epoch = 0
+	readonly #plans = new Map<
+		number,
+		{
+			readonly bitsetFused: boolean
+			readonly entries: ReadonlyArray<{
+				readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+				readonly values: Record<string, number>
+				readonly groups: readonly [number, number, number]
+				readonly patch:
+					| { readonly kind: 'none' }
+					| { readonly kind: 'past' }
+					| {
+							readonly kind: 'ropeCache'
+							readonly baseKeyCache: number
+							readonly baseValCache: number
+							readonly kvSpan: number
+					  }
+					| { readonly kind: 'copyDst'; readonly baseDst: number; readonly stride: number }
+			}>
+			readonly selectByLimit: Map<
+				number,
+				{
+					readonly entries: ReadonlyArray<{
+						readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+						readonly values: Record<string, number>
+						readonly groups: readonly [number, number, number]
+					}>
+					readonly destination: number
+				}
+			>
+		}
+	>()
+	readonly #tokenWords = new Uint32Array(8)
+	#bitsetUpload: Uint32Array<ArrayBuffer> | undefined
+	#fusedAdapter:
 		| {
-				readonly entries: ReadonlyArray<{
-					readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
-					readonly values: Record<string, number>
-					readonly groups: readonly [number, number, number]
-					readonly patch:
-						| { readonly kind: 'none' }
-						| { readonly kind: 'past' }
-						| {
-								readonly kind: 'ropeCache'
-								readonly baseKeyCache: number
-								readonly baseValCache: number
-								readonly kvSpan: number
-						  }
-						| { readonly kind: 'copyDst'; readonly baseDst: number; readonly stride: number }
-				}>
-				readonly selectByLimit: Map<
-					number,
+				readonly length: number
+				readonly scratchWord: number
+				readonly groups: ReadonlyMap<
+					string,
 					{
-						readonly entries: ReadonlyArray<{
-							readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
-							readonly values: Record<string, number>
-							readonly groups: readonly [number, number, number]
-						}>
-						readonly destination: number
+						readonly stackedDownWord: number
+						readonly totalRank: number
+						readonly offsets: ReadonlyMap<number, number>
 					}
 				>
 		  }
 		| undefined
-	readonly #tokenWord = new Uint32Array(1)
 	#batchTokenIds = new Uint32Array(0)
 	#batchRotaryAngles = new Float32Array(0)
 	#batchTable = new Uint32Array(0)
@@ -716,7 +738,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		await Promise.all(Array.from(unique.values(), (program) => this.#prepareNamed(program)))
 		if (limit >= 2 && architecture.layers > 0 && this.#canDecodeCached()) {
-			const cached = await this.#ensureDecodeCache()
+			const cached = await this.#ensurePlan(1, false)
 			if (architecture.vocabulary >= 1) {
 				const selected = await this.#ensureDecodeSelect(cached, 1)
 				await this.#ensureDecodeUnroll(selected.destination)
@@ -823,16 +845,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
 			)
 		}
-		const lastToken = sequence[past]
-		if (
-			past >= 1 &&
-			totalRows === past + 1 &&
-			past + 1 <= this.#context.limit &&
-			typeof lastToken === 'number' &&
-			!sequence.some((entry) => typeof entry !== 'number') &&
-			this.#canDecodeCached()
-		) {
-			const bytes = await this.#runDecodeCached(lastToken, past, undefined, check)
+		if (this.#canRunCached(sequence, past, totalRows)) {
+			const tokens = sequence
+				.slice(past, totalRows)
+				.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+			const bytes = await this.#runDecodeCached(tokens, past, undefined, check)
 			return new Float32Array(bytes)
 		}
 		const { steps, lastCount } = this.#planSequence(sequence, past, totalRows)
@@ -962,27 +979,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const bitset = command.bitset
 		if (bitset !== undefined) this.#checkBitset(bitset, vocabulary)
 		const k = Math.min(limit, vocabulary)
-		const lastToken = sequence[past]
-		const cached =
-			past >= 1 &&
-			totalRows === past + 1 &&
-			past + 1 <= this.#context.limit &&
-			typeof lastToken === 'number' &&
-			!sequence.some((entry) => typeof entry !== 'number') &&
-			this.#canDecodeCached()
-		const bitsetWordsCount = Math.ceil(vocabulary / 32)
+		const cached = this.#canRunCached(sequence, past, totalRows)
+		const cachedTokens = cached
+			? sequence
+					.slice(past, totalRows)
+					.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
+			: undefined
 		const bitsetPlan =
-			bitset === undefined
-				? undefined
-				: {
-						...(await this.#ensureBitset(bitsetWordsCount)),
-						words: bitset.subarray(0, bitsetWordsCount),
-					}
+			bitset === undefined ? undefined : await this.#prepareBitsetPlan(bitset, vocabulary)
 		const entries = collectSelectEntries(command, vocabulary)
 		if (entries.length === 0) {
 			const bytes =
-				cached && typeof lastToken === 'number'
-					? await this.#runDecodeCached(lastToken, past, k, check, undefined, bitsetPlan)
+				cachedTokens !== undefined
+					? await this.#runDecodeCached(cachedTokens, past, k, check, undefined, bitsetPlan)
 					: bitsetPlan !== undefined
 						? await this.#runSelectMasked(
 								sequence,
@@ -1009,9 +1018,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const ids = Uint32Array.from(entries, ([id]) => id)
 		const mask = await this.#ensureMask(ids.length)
 		const bytes =
-			cached && typeof lastToken === 'number'
+			cachedTokens !== undefined
 				? await this.#runDecodeCached(
-						lastToken,
+						cachedTokens,
 						past,
 						k,
 						check,
@@ -1055,6 +1064,27 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			}
 		}
 		return this.#cut(adjustSelectLogits(row, command), k)
+	}
+
+	// Allocates and copies a `+1` zero-padded bitset upload word view so `multiplyBitset` safely reads `wordIdx + 1`.
+	async #prepareBitsetPlan(
+		bitset: Uint32Array,
+		vocabulary: number,
+	): Promise<{
+		readonly buffer: GPUBuffer
+		readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+		readonly words: Uint32Array
+	}> {
+		const words = Math.ceil(vocabulary / 32)
+		const size = words + 1
+		const bitsetState = await this.#ensureBitset(size)
+		const upload =
+			this.#bitsetUpload !== undefined && this.#bitsetUpload.length === size
+				? this.#bitsetUpload
+				: (this.#bitsetUpload = new Uint32Array(size))
+		upload.set(bitset.subarray(0, words))
+		upload[words] = 0
+		return { ...bitsetState, words: upload }
 	}
 
 	// Validates a candidate-selection bitset covers every word of `vocabulary`.
@@ -1110,6 +1140,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#bitsetBuffer = createPassBuffer(this.#device, needed)
 			this.#bitsetBinding = undefined
 			this.#batchPlan = undefined
+			this.#invalidateDecodePlans()
 		}
 		return this.#bitsetBuffer
 	}
@@ -1219,7 +1250,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	// Runs a general sequence's rows and readout, then masks the listed tokens, cuts the top `k`, and
-	// reads the cut with the masked tokens' raw logits in one window.
+	// reads the cut with the masked tokens' raw logits in one submission.
 	async #runSelectMasked(
 		sequence: readonly SequenceEntry[],
 		past: number,
@@ -1243,38 +1274,51 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		check: () => void,
 	): Promise<ArrayBuffer> {
 		const { steps, lastCount } = this.#planSequence(sequence, past, totalRows)
-		await this.#run(steps, this.#buildReadoutPasses(lastCount), 0, 0, check)
 		const { passes, destination } = this.#planSelectPasses(k)
 		const statements = await this.#preparePasses(passes)
 		const { activations, logits } = this.#layout
 		const { vocabulary } = this.#context.architecture
-		check()
-		checkDestroyed(this.#destroyed, 'The forward')
-		const bytes = await this.#finishBatches(async (executions) => {
-			const batch = this.#session.batch()
-			try {
-				if (bitset !== undefined) batch.write({ buffer: bitset.buffer }, bitset.words)
-				if (mask !== undefined) batch.write({ buffer: mask.buffer }, mask.ids)
-				if (bitset !== undefined) {
-					this.#encodeBitset(batch, bitset.binding, activations + logits, 0, vocabulary)
-				}
-				if (mask !== undefined) this.#encodeMask(batch, mask)
-				this.#encodePasses(batch, statements, passes, this.#activeBuffers())
-				const read = this.#recordState(batch, [
-					[4 * destination, 4 * (2 * k + (mask?.ids.length ?? 0))],
-				])
-				batch.submit()
-				const settled = this.#settle(batch)
-				executions.push(settled)
-				await settled
-				return read === undefined ? new ArrayBuffer(0) : await read
-			} catch (cause) {
-				if (!batch.submitted) batch.abort()
-				throw cause
-			}
-		})
-		check()
-		return bytes
+		const baseBuffers = this.#activeBuffers()
+		const bitsetPasses =
+			bitset === undefined
+				? undefined
+				: this.#buildBitsetReadoutPasses(bitset.buffer, baseBuffers.length)
+		const readout =
+			bitsetPasses !== undefined
+				? [this.#buildOutputNormPass(lastCount)]
+				: this.#buildReadoutPasses(lastCount)
+		const bitsetStatements =
+			bitsetPasses !== undefined ? await this.#preparePasses(bitsetPasses) : undefined
+		const bitsetBuffers =
+			bitset !== undefined && bitsetPasses !== undefined
+				? this.#activeBuffers(undefined, undefined, undefined, undefined, bitset.buffer)
+				: baseBuffers
+		const results = await this.#runMulti(
+			steps,
+			readout,
+			[[4 * destination, 4 * (2 * k + (mask?.ids.length ?? 0))]],
+			check,
+			{
+				uploads: (batch) => {
+					if (bitset !== undefined) batch.write({ buffer: bitset.buffer }, bitset.words)
+					if (mask !== undefined) batch.write({ buffer: mask.buffer }, mask.ids)
+				},
+				encode: (batch) => {
+					if (
+						bitset !== undefined &&
+						bitsetPasses !== undefined &&
+						bitsetStatements !== undefined
+					) {
+						this.#encodePasses(batch, bitsetStatements, bitsetPasses, bitsetBuffers)
+					} else if (bitset !== undefined) {
+						this.#encodeBitset(batch, bitset.binding, activations + logits, 0, vocabulary)
+					}
+					if (mask !== undefined) this.#encodeMask(batch, mask)
+					this.#encodePasses(batch, statements, passes, baseBuffers)
+				},
+			},
+		)
+		return results[0] ?? new ArrayBuffer(0)
 	}
 
 	/**
@@ -1353,7 +1397,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#pager === undefined &&
 			this.#canDecodeCached()
 		) {
-			const cache = await this.#ensureDecodeCache()
+			const cache = await this.#ensurePlan(1, false)
 			const selectEntry = await this.#ensureDecodeSelect(cache, 1)
 			const unroll = await this.#ensureDecodeUnroll(selectEntry.destination)
 			check()
@@ -1365,10 +1409,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const unrollBytes = 8 * count
 			const ledgerBytes = ledger[0]?.[1] ?? 0
 			const [unrollRaw, ledgerRaw] = await this.#finishBatches(async (executions) => {
-				this.#tokenWord[0] = lastToken
+				this.#tokenWords[0] = lastToken
 				const batch = this.#session.batch()
 				try {
-					batch.write({ buffer: state, offset: 4 * (activations + normed) }, this.#tokenWord)
+					batch.write(
+						{ buffer: state, offset: 4 * (activations + normed) },
+						this.#tokenWords.subarray(0, 1),
+					)
 					this.#clearLedger(batch)
 					for (let s = 0; s < count; s += 1) {
 						const pos = past + s
@@ -2345,9 +2392,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		if (command.adapter === undefined) {
 			this.#adapterBuffer?.destroy()
 			this.#adapterBuffer = undefined
+			this.#fusedAdapter = undefined
 			this.#clearBatchSlots()
-			this.#decodeCache = undefined
-			this.#decodeUnroll = undefined
+			this.#invalidateDecodePlans()
 			this.#adapterDigest = undefined
 			this.#adapter = undefined
 			return
@@ -2366,35 +2413,36 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		if (this.#adapterDigest === command.adapter.digest && this.#adapterBuffer !== undefined) {
 			if (this.#adapter?.scale !== nextAdapter.scale) {
 				this.#clearBatchSlots()
-				this.#decodeCache = undefined
-				this.#decodeUnroll = undefined
+				this.#invalidateDecodePlans()
 			}
 			this.#adapter = nextAdapter
 			return
 		}
-		const { length } = computePassAdapterLayout(
+		const baseLayout = computePassAdapterLayout(
 			nextAdapter,
 			this.#context.limit,
 			this.#limits.alignment,
 		)
-		if (length > this.#limits.buffer || length > this.#limits.binding) {
+		if (baseLayout.length > this.#limits.buffer || baseLayout.length > this.#limits.binding) {
 			throw new InferError(
-				`A graphics forward adapter buffer of ${length} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				`A graphics forward adapter buffer of ${baseLayout.length} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
 				{
 					code: 'DEVICE',
-					context: { bytes: length, buffer: this.#limits.buffer, binding: this.#limits.binding },
+					context: {
+						bytes: baseLayout.length,
+						buffer: this.#limits.buffer,
+						binding: this.#limits.binding,
+					},
 				},
 			)
 		}
+		const baseBytes = buildPassAdapter(nextAdapter, this.#context.limit, this.#limits)
+		const packed = this.#buildFusedAdapterData(nextAdapter, baseLayout, baseBytes)
 		const device = this.#device
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
-		const buffer = createPassBuffer(device, length)
-		device.queue.writeBuffer(
-			buffer,
-			0,
-			buildPassAdapter(nextAdapter, this.#context.limit, this.#limits),
-		)
+		const buffer = createPassBuffer(device, packed.bytes.byteLength)
+		device.queue.writeBuffer(buffer, 0, packed.bytes)
 		await device.queue.onSubmittedWorkDone()
 		const invalid = await device.popErrorScope()
 		const exhausted = await device.popErrorScope()
@@ -2408,11 +2456,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		this.#adapterBuffer?.destroy()
 		this.#adapterBuffer = buffer
+		this.#fusedAdapter = packed.meta
 		this.#adapterDigest = nextAdapter.digest
 		this.#adapter = nextAdapter
 		this.#clearBatchSlots()
-		this.#decodeCache = undefined
-		this.#decodeUnroll = undefined
+		this.#invalidateDecodePlans()
 	}
 
 	/**
@@ -2433,8 +2481,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#sectionBuffer?.destroy()
 			this.#sectionBuffer = undefined
 			this.#clearBatchSlots()
-			this.#decodeCache = undefined
-			this.#decodeUnroll = undefined
+			this.#invalidateDecodePlans()
 			this.#sectionLayout = undefined
 			this.#patch = undefined
 			return
@@ -2479,8 +2526,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#sectionLayout = layout
 		this.#patch = command.patch
 		this.#clearBatchSlots()
-		this.#decodeCache = undefined
-		this.#decodeUnroll = undefined
+		this.#invalidateDecodePlans()
 	}
 
 	/**
@@ -3326,8 +3372,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		await this.#session.destroy()
 		this.#statements.clear()
 		this.#resolvedStatements.clear()
-		this.#decodeCache = undefined
-		this.#decodeUnroll = undefined
+		this.#invalidateDecodePlans()
+		this.#bitsetUpload = undefined
 		this.#vramDelta = undefined
 		this.#clearBatchSlots()
 		this.#scratchBuffer?.destroy()
@@ -3358,6 +3404,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchTable = new Uint32Array(0)
 		this.#adapterBuffer?.destroy()
 		this.#adapterBuffer = undefined
+		this.#fusedAdapter = undefined
 		this.#adapterDigest = undefined
 		this.#adapter = undefined
 		this.#sectionBuffer?.destroy()
@@ -3561,27 +3608,95 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return { offset: run.offset + firstRow * rowBytes, format: run.format, rows: rowCount }
 	}
 
-	// Builds final RMSNorm + readout multiply passes for the last row of a `lastCount`-row pass.
-	#buildReadoutPasses(lastCount: number): readonly PassDispatch[] {
-		const { dimension, vocabulary, epsilon } = this.#context.architecture
-		const { activations, residual, normed, logits } = this.#layout
+	// Builds the final RMSNorm pass reading the last row of a `lastCount`-row forward pass.
+	#buildOutputNormPass(lastCount: number): PassDispatch {
+		const { dimension, epsilon } = this.#context.architecture
+		const { activations, residual, normed } = this.#layout
 		const state = this.#state()
 		const [normOffset, normBuffer] = this.#resolveOutputNorm()
+		return buildNormalizePass(this.#limits, state, normOffset, {
+			width: dimension,
+			epsilon,
+			count: 1,
+			heads: 1,
+			source: {
+				offset: activations + residual + (lastCount - 1) * dimension,
+				stride: dimension,
+				pitch: dimension,
+			},
+			destination: { offset: activations + normed, stride: dimension, pitch: dimension },
+			...(normBuffer === 1 ? {} : { buffer: normBuffer }),
+		})
+	}
+
+	// Builds bitset-sparse LM-head readout passes skipping all-disallowed 8-row workgroups and rows.
+	#buildBitsetReadoutPasses(
+		bitsetBuffer: GPUBuffer,
+		bitsetBufferIndex: number,
+	): readonly PassDispatch[] | undefined {
+		const { architecture, strict } = this.#context
+		if (strict || resolveArchitectureScales(architecture).logit !== 1) return undefined
+		const { dimension, vocabulary } = architecture
+		const { activations, normed, logits } = this.#layout
+		const state = this.#state()
+		const [readoutMatrix, readoutBuffer] = this.#resolveReadoutMatrix()
+		const fastMasks: Readonly<
+			Record<WeightFormat, readonly [weightMask: number, scaleMask: number, colMask: number]>
+		> = {
+			F32: [3, 0, 0],
+			BF16: [3, 0, 1],
+			Q8_0: [3, 1, 31],
+			Q5_0: [1, 0, 31],
+			Q4_K: [3, 0, 255],
+			Q6_K: [1, 0, 255],
+		}
+		const [wMask, sMask, cMask] = fastMasks[readoutMatrix.format]
+		const multiplyPasses = buildMultiplyPasses(this.#limits, state, readoutMatrix, {
+			columns: dimension,
+			count: 1,
+			source: activations + normed,
+			destination: { offset: activations + logits, stride: vocabulary },
+			...(readoutBuffer === 1 ? {} : { buffer: readoutBuffer }),
+		})
+		for (const pass of multiplyPasses) {
+			const wOff = pass.parameters[0] ?? 0
+			const sOff = pass.parameters[1] ?? 0
+			const cols = pass.parameters[3] ?? 0
+			if (cols <= 0 || (wOff & wMask) !== 0 || (sOff & sMask) !== 0 || (cols & cMask) !== 0) {
+				return undefined
+			}
+		}
+		const bitsetBinding: PassBinding = {
+			buffer: bitsetBufferIndex,
+			offset: 0,
+			size: bitsetBuffer.size,
+		}
+		return multiplyPasses.map((pass): PassDispatch => ({
+			program: 'multiplyBitset',
+			format: readoutMatrix.format,
+			bindings: [...pass.bindings, bitsetBinding],
+			groups: pass.groups,
+			parameters: [
+				pass.parameters[0] ?? 0,
+				pass.parameters[1] ?? 0,
+				pass.parameters[2] ?? 0,
+				pass.parameters[3] ?? 0,
+				pass.parameters[4] ?? 0,
+				pass.parameters[5] ?? 0,
+				(pass.parameters[5] ?? 0) - (activations + logits),
+				1,
+			],
+		}))
+	}
+
+	// Builds final RMSNorm + readout multiply passes for the last row of a `lastCount`-row pass.
+	#buildReadoutPasses(lastCount: number): readonly PassDispatch[] {
+		const { dimension, vocabulary } = this.#context.architecture
+		const { activations, normed, logits } = this.#layout
+		const state = this.#state()
 		const [readoutMatrix, readoutBuffer] = this.#resolveReadoutMatrix()
 		return [
-			buildNormalizePass(this.#limits, state, normOffset, {
-				width: dimension,
-				epsilon,
-				count: 1,
-				heads: 1,
-				source: {
-					offset: activations + residual + (lastCount - 1) * dimension,
-					stride: dimension,
-					pitch: dimension,
-				},
-				destination: { offset: activations + normed, stride: dimension, pitch: dimension },
-				...(normBuffer === 1 ? {} : { buffer: normBuffer }),
-			}),
+			this.#buildOutputNormPass(lastCount),
 			...buildMultiplyPasses(this.#limits, state, readoutMatrix, {
 				columns: dimension,
 				count: 1,
@@ -4121,8 +4236,511 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return alignOffset(table + 4 * limit * rotary - start, 4) <= this.#limits.binding
 	}
 
-	// Builds and caches steady-state `M = 1` decode + readout bindings once per weights/adapter/section state.
-	async #ensureDecodeCache(): Promise<{
+	// Invalidates cached steady-state decode/speculative plans whenever bindings change.
+	#invalidateDecodePlans(): void {
+		this.#epoch += 1
+		this.#plans.clear()
+		this.#decodeUnroll = undefined
+	}
+
+	// Returns true when `totalRows - past` lies in `1..8` token-only cached decode/speculative rows.
+	#canRunCached(sequence: readonly SequenceEntry[], past: number, totalRows: number): boolean {
+		const count = totalRows - past
+		return (
+			past >= 1 &&
+			count >= 1 &&
+			count <= 8 &&
+			count <= this.#chunk &&
+			totalRows <= this.#context.limit &&
+			!sequence.some((entry) => typeof entry !== 'number') &&
+			this.#canDecodeCached()
+		)
+	}
+
+	// Packs base adapter weights + stacked sibling `A` matrices & a fused scratch region when `!strict`.
+	#buildFusedAdapterData(
+		adapter: AdapterInterface,
+		baseLayout: PassAdapterLayout,
+		baseBytes: Uint8Array,
+	): {
+		readonly bytes: Uint8Array<ArrayBuffer>
+		readonly meta:
+			| {
+					readonly length: number
+					readonly scratchWord: number
+					readonly groups: ReadonlyMap<
+						string,
+						{
+							readonly stackedDownWord: number
+							readonly totalRank: number
+							readonly offsets: ReadonlyMap<number, number>
+						}
+					>
+			  }
+			| undefined
+	} {
+		if (this.#context.strict) {
+			return { bytes: new Uint8Array(baseBytes), meta: undefined }
+		}
+		const alignment = this.#limits.alignment
+		const layers = new Set(adapter.pairs.map((pair) => pair.layer))
+		const targetGroups: ReadonlyArray<readonly AdapterTarget[]> = [
+			['attn_q', 'attn_k', 'attn_v'],
+			['attn_qkv', 'attn_gate'],
+			['ssm_beta', 'ssm_alpha'],
+			['ffn_gate', 'ffn_up'],
+		]
+		const stackedSpecs: Array<{
+			readonly key: string
+			readonly pairs: ReadonlyArray<{
+				readonly downWord: number
+				readonly rank: number
+				readonly columns: number
+				readonly down: Float32Array
+			}>
+			readonly totalRank: number
+			readonly offsets: ReadonlyMap<number, number>
+			readonly byteOffset: number
+		}> = []
+		const rankCap = { max: Math.max(1, ...adapter.pairs.map((pair) => pair.rank)) }
+		const cursor = { bytes: alignOffset(baseLayout.length, alignment) }
+		for (const layer of layers) {
+			for (const targets of targetGroups) {
+				const members: Array<{
+					readonly downWord: number
+					readonly rank: number
+					readonly columns: number
+					readonly down: Float32Array
+				}> = []
+				for (const target of targets) {
+					const index = adapter.pairs.findIndex((p) => p.layer === layer && p.target === target)
+					const pair = index === -1 ? undefined : adapter.pairs[index]
+					const offsets = index === -1 ? undefined : baseLayout.pairs[index]
+					if (pair !== undefined && offsets !== undefined) {
+						members.push({
+							downWord: offsets.down / 4,
+							rank: pair.rank,
+							columns: pair.columns,
+							down: pair.down,
+						})
+					}
+				}
+				if (members.length < 2) continue
+				const cols = members[0]?.columns ?? 0
+				if (cols <= 0 || members.some((m) => m.columns !== cols)) continue
+				const totalRank = members.reduce((sum, m) => sum + m.rank, 0)
+				rankCap.max = Math.max(rankCap.max, totalRank)
+				const offMap = new Map<number, number>()
+				const rAcc = { cur: 0 }
+				for (const m of members) {
+					offMap.set(m.downWord, rAcc.cur)
+					rAcc.cur += m.rank
+				}
+				const byteOffset = alignOffset(cursor.bytes, alignment)
+				cursor.bytes = alignOffset(byteOffset + 4 * totalRank * cols, alignment)
+				stackedSpecs.push({
+					key: members.map((m) => m.downWord).join(','),
+					pairs: members,
+					totalRank,
+					offsets: offMap,
+					byteOffset,
+				})
+			}
+		}
+		const active = Math.min(this.#context.limit, FORWARD_CHUNK)
+		const scratchOffset = alignOffset(cursor.bytes, alignment)
+		const totalLength = alignOffset(scratchOffset + 4 * active * rankCap.max, alignment)
+		if (totalLength > this.#limits.buffer || totalLength > this.#limits.binding) {
+			return { bytes: new Uint8Array(baseBytes), meta: undefined }
+		}
+		const bytes = new Uint8Array(totalLength)
+		bytes.set(baseBytes, 0)
+		const groups = new Map<
+			string,
+			{
+				readonly stackedDownWord: number
+				readonly totalRank: number
+				readonly offsets: ReadonlyMap<number, number>
+			}
+		>()
+		for (const spec of stackedSpecs) {
+			const writePos = { off: spec.byteOffset }
+			for (const member of spec.pairs) {
+				const slice = new Uint8Array(
+					member.down.buffer,
+					member.down.byteOffset,
+					member.down.byteLength,
+				)
+				bytes.set(slice, writePos.off)
+				writePos.off += slice.byteLength
+			}
+			groups.set(spec.key, {
+				stackedDownWord: spec.byteOffset / 4,
+				totalRank: spec.totalRank,
+				offsets: spec.offsets,
+			})
+		}
+		return {
+			bytes,
+			meta: {
+				length: totalLength,
+				scratchWord: scratchOffset / 4,
+				groups,
+			},
+		}
+	}
+
+	// Merges Q8_0 `multiply` + trailing `lora` pairs (+ optional SwiGLU `gate`) into `multiplyLora`.
+	#fuseAdapterPasses(passes: readonly PassDispatch[]): readonly PassDispatch[] {
+		const fusedMeta = this.#fusedAdapter
+		if (
+			this.#context.strict ||
+			fusedMeta === undefined ||
+			this.#adapterBuffer === undefined ||
+			this.#adapter === undefined ||
+			this.#adapter.scale === 0
+		) {
+			return passes
+		}
+		const adapterBind: PassBinding = {
+			buffer: 1 + this.#weightBuffers.length,
+			offset: 0,
+			size: fusedMeta.length,
+		}
+		const output: PassDispatch[] = []
+		const cursor = { idx: 0 }
+		for (const _ of passes) {
+			const i = cursor.idx
+			if (i >= passes.length) break
+			const p0 = passes[i]
+			if (p0 === undefined) break
+			if (p0.program !== 'multiply' || p0.format !== 'Q8_0' || (p0.parameters[8] ?? 0) !== 0) {
+				output.push(p0)
+				cursor.idx = i + 1
+				continue
+			}
+			const wOff = p0.parameters[0] ?? 0
+			const sOff = p0.parameters[1] ?? 0
+			const rows = p0.parameters[2] ?? 0
+			const cols = p0.parameters[3] ?? 0
+			const src = p0.parameters[4] ?? 0
+			const dst = p0.parameters[5] ?? 0
+			const stride = p0.parameters[6] ?? 0
+			const count = p0.parameters[7] ?? 0
+			const aligned =
+				cols > 0 &&
+				rows > 0 &&
+				(wOff & 3) === 0 &&
+				(sOff & 1) === 0 &&
+				(cols & 31) === 0 &&
+				count >= 1 &&
+				count <= 16
+			const disjoint = src + count * cols <= dst || dst + count * stride <= src
+			if (!aligned || !disjoint) {
+				output.push(p0)
+				cursor.idx = i + 1
+				continue
+			}
+			const matched: Array<{
+				readonly downWord: number
+				readonly upWord: number
+				readonly dst: number
+				readonly rows: number
+				readonly rank: number
+				readonly factorBits: number
+				readonly proj: PassDispatch
+			}> = []
+			for (let k = 0; k < 4; k += 1) {
+				const pr = passes[i + 1 + 2 * k]
+				const ac = passes[i + 2 + 2 * k]
+				if (
+					pr?.program !== 'lora' ||
+					ac?.program !== 'lora' ||
+					(pr.parameters[0] ?? 0) !== 0 ||
+					(ac.parameters[0] ?? 0) !== 1
+				) {
+					break
+				}
+				const acDst = ac.parameters[3] ?? 0
+				const acRows = ac.parameters[5] ?? 0
+				const rank = pr.parameters[7] ?? 0
+				const ok =
+					rank > 0 &&
+					acRows > 0 &&
+					(pr.parameters[3] ?? 0) === src &&
+					(pr.parameters[6] ?? 0) === cols &&
+					(pr.parameters[8] ?? 0) === count &&
+					(ac.parameters[4] ?? 0) === stride &&
+					(ac.parameters[8] ?? 0) === count &&
+					(ac.parameters[7] ?? 0) === rank &&
+					acDst >= dst &&
+					acDst + acRows <= dst + rows &&
+					!matched.some((prev) => !(acDst + acRows <= prev.dst || prev.dst + prev.rows <= acDst))
+				if (!ok) break
+				matched.push({
+					downWord: pr.parameters[1] ?? 0,
+					upWord: ac.parameters[1] ?? 0,
+					dst: acDst,
+					rows: acRows,
+					rank,
+					factorBits: ac.parameters[9] ?? 0,
+					proj: pr,
+				})
+			}
+
+			// Case A: Gate+Up Q8_0 multiply + 0..2 matched LoRA slices + `gate` -> `multiplyLora.gateFast{1}`
+			const pGate = passes[i + 1 + 2 * matched.length]
+			if (matched.length <= 2 && pGate?.program === 'gate') {
+				const gSrc = pGate.parameters[0] ?? 0
+				const gDst = pGate.parameters[1] ?? 0
+				const gWidth = pGate.parameters[2] ?? 0
+				const gCount = pGate.parameters[3] ?? 0
+				const slicesValid = matched.every(
+					(m) => (m.dst === dst || m.dst === dst + gWidth) && m.rows === gWidth,
+				)
+				const groupKey = matched.map((m) => m.downWord).join(',')
+				const stacked = matched.length === 2 ? fusedMeta.groups.get(groupKey) : undefined
+				if (
+					gWidth > 0 &&
+					rows === 2 * gWidth &&
+					dst === gSrc &&
+					stride === 2 * gWidth &&
+					count === gCount &&
+					slicesValid &&
+					(matched.length <= 1 || count === 1 || stacked !== undefined)
+				) {
+					const emitOffsets = new Map<number, number>()
+					if (stacked !== undefined && matched[0] !== undefined) {
+						for (const m of matched) {
+							emitOffsets.set(m.downWord, stacked.offsets.get(m.downWord) ?? 0)
+						}
+						output.push({
+							program: 'lora',
+							bindings: [p0.bindings[0] ?? matched[0].proj.bindings[0] ?? adapterBind, adapterBind],
+							groups: computePassGroups(count * stacked.totalRank, this.#limits),
+							parameters: [
+								0,
+								stacked.stackedDownWord,
+								fusedMeta.scratchWord,
+								src,
+								cols,
+								0,
+								cols,
+								stacked.totalRank,
+								count,
+								0,
+							],
+						})
+					} else {
+						const runOff = { cur: 0 }
+						for (const m of matched) {
+							emitOffsets.set(m.downWord, runOff.cur)
+							output.push({
+								...m.proj,
+								bindings: [m.proj.bindings[0] ?? adapterBind, adapterBind],
+								parameters: [
+									m.proj.parameters[0] ?? 0,
+									m.proj.parameters[1] ?? 0,
+									fusedMeta.scratchWord + runOff.cur,
+									src,
+									cols,
+									m.proj.parameters[5] ?? 0,
+									cols,
+									m.rank,
+									count,
+									0,
+								],
+							})
+							runOff.cur += m.rank
+						}
+					}
+					const gateSlice = matched.find((m) => m.dst === dst)
+					const upSlice = matched.find((m) => m.dst === dst + gWidth)
+					const hStride = stacked?.totalRank ?? matched.reduce((sum, m) => sum + m.rank, 0)
+					output.push({
+						program: 'multiplyLora',
+						bindings: [...p0.bindings, adapterBind],
+						groups: computePassGroups(Math.ceil(gWidth / PASS_DECODE), this.#limits),
+						parameters: [
+							wOff,
+							sOff,
+							gWidth,
+							cols,
+							src,
+							gDst,
+							gWidth,
+							count,
+							hStride,
+							0,
+							gWidth,
+							gateSlice?.upWord ?? 0,
+							gateSlice === undefined
+								? 0
+								: fusedMeta.scratchWord + (emitOffsets.get(gateSlice.downWord) ?? 0),
+							gateSlice?.rank ?? 0,
+							gateSlice?.factorBits ?? 0,
+							0,
+							gWidth,
+							upSlice?.upWord ?? 0,
+							upSlice === undefined
+								? 0
+								: fusedMeta.scratchWord + (emitOffsets.get(upSlice.downWord) ?? 0),
+							upSlice?.rank ?? 0,
+							upSlice?.factorBits ?? 0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							count === 1 ? 2 : 3,
+						],
+					})
+					cursor.idx = i + 2 + 2 * matched.length
+					continue
+				}
+			}
+
+			// Case B: General Q8_0 multiply + 0..3 LoRA slices -> `multiplyLora.fast{1}`
+			const sliceCount = { take: matched.length }
+			if (sliceCount.take === 4) {
+				const prefix2Key = matched
+					.slice(0, 2)
+					.map((m) => m.downWord)
+					.join(',')
+				sliceCount.take = fusedMeta.groups.has(prefix2Key) ? 2 : 1
+			}
+			const usedPre = matched.slice(0, sliceCount.take)
+			const usedKeyPre = usedPre.map((m) => m.downWord).join(',')
+			const stackedPre = usedPre.length >= 2 ? fusedMeta.groups.get(usedKeyPre) : undefined
+			const used =
+				usedPre.length >= 2 && stackedPre === undefined && count > 1 ? usedPre.slice(0, 1) : usedPre
+			if (used.length >= 1 || count === 1) {
+				const usedKey = used.map((m) => m.downWord).join(',')
+				const stacked = used.length >= 2 ? fusedMeta.groups.get(usedKey) : undefined
+				const emitOffsets = new Map<number, number>()
+				if (stacked !== undefined && used[0] !== undefined) {
+					for (const m of used) {
+						emitOffsets.set(m.downWord, stacked.offsets.get(m.downWord) ?? 0)
+					}
+					output.push({
+						program: 'lora',
+						bindings: [p0.bindings[0] ?? used[0].proj.bindings[0] ?? adapterBind, adapterBind],
+						groups: computePassGroups(count * stacked.totalRank, this.#limits),
+						parameters: [
+							0,
+							stacked.stackedDownWord,
+							fusedMeta.scratchWord,
+							src,
+							cols,
+							0,
+							cols,
+							stacked.totalRank,
+							count,
+							0,
+						],
+					})
+				} else {
+					const runOff = { cur: 0 }
+					for (const m of used) {
+						emitOffsets.set(m.downWord, runOff.cur)
+						output.push({
+							...m.proj,
+							bindings: [m.proj.bindings[0] ?? adapterBind, adapterBind],
+							parameters: [
+								m.proj.parameters[0] ?? 0,
+								m.proj.parameters[1] ?? 0,
+								fusedMeta.scratchWord + runOff.cur,
+								src,
+								cols,
+								m.proj.parameters[5] ?? 0,
+								cols,
+								m.rank,
+								count,
+								0,
+							],
+						})
+						runOff.cur += m.rank
+					}
+				}
+				const s0 = used[0]
+				const s1 = used[1]
+				const s2 = used[2]
+				const hStride = stacked?.totalRank ?? used.reduce((sum, m) => sum + m.rank, 0)
+				output.push({
+					program: 'multiplyLora',
+					bindings: [...p0.bindings, adapterBind],
+					groups: computePassGroups(Math.ceil(rows / PASS_DECODE), this.#limits),
+					parameters: [
+						wOff,
+						sOff,
+						rows,
+						cols,
+						src,
+						dst,
+						stride,
+						count,
+						hStride,
+						s0 === undefined ? 0 : s0.dst - dst,
+						s0 === undefined ? 0 : s0.dst - dst + s0.rows,
+						s0?.upWord ?? 0,
+						s0 === undefined ? 0 : fusedMeta.scratchWord + (emitOffsets.get(s0.downWord) ?? 0),
+						s0?.rank ?? 0,
+						s0?.factorBits ?? 0,
+						s1 === undefined ? 0 : s1.dst - dst,
+						s1 === undefined ? 0 : s1.dst - dst + s1.rows,
+						s1?.upWord ?? 0,
+						s1 === undefined ? 0 : fusedMeta.scratchWord + (emitOffsets.get(s1.downWord) ?? 0),
+						s1?.rank ?? 0,
+						s1?.factorBits ?? 0,
+						s2 === undefined ? 0 : s2.dst - dst,
+						s2 === undefined ? 0 : s2.dst - dst + s2.rows,
+						s2?.upWord ?? 0,
+						s2 === undefined ? 0 : fusedMeta.scratchWord + (emitOffsets.get(s2.downWord) ?? 0),
+						s2?.rank ?? 0,
+						s2?.factorBits ?? 0,
+						count === 1 ? 0 : 1,
+					],
+				})
+				cursor.idx = i + 1 + 2 * used.length
+				continue
+			}
+
+			output.push(p0)
+			cursor.idx = i + 1
+		}
+		return output
+	}
+
+	// Upgrades eligible short-window non-slot `attend` passes (`count <= 8`, `width <= 256`) to warp-parallel `attend.decode`.
+	#rewriteDecodeAttend(passes: readonly PassDispatch[]): readonly PassDispatch[] {
+		if (this.#context.strict) return passes
+		return passes.map((pass): PassDispatch => {
+			if (
+				pass.program !== 'attend' ||
+				(pass.parameters[15] ?? 0) !== 0 ||
+				pass.bindings.length > 1
+			) {
+				return pass
+			}
+			const count = pass.parameters[9] ?? 0
+			const heads = pass.parameters[10] ?? 0
+			const width = pass.parameters[12] ?? 0
+			if (count < 1 || count > 8 || width < 1 || width > 256) return pass
+			return {
+				...pass,
+				groups: computePassGroups(count * heads, this.#limits),
+				parameters: [...pass.parameters.slice(0, 14), 2],
+			}
+		})
+	}
+
+	// Builds and caches steady-state `M = 1..8` decode + readout bindings once per weights/adapter/section epoch.
+	async #ensurePlan(
+		count: number,
+		useBitsetReadout: boolean,
+	): Promise<{
+		readonly bitsetFused: boolean
 		readonly entries: ReadonlyArray<{
 			readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
 			readonly values: Record<string, number>
@@ -4150,19 +4768,38 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			}
 		>
 	}> {
-		if (this.#decodeCache !== undefined) return this.#decodeCache
-		const { layers, groups: kvHeads, head } = this.#context.architecture
+		const { layers, groups: kvHeads, head, vocabulary } = this.#context.architecture
+		const bitsetBuf = useBitsetReadout
+			? this.#ensureBitsetBuffer(Math.ceil(vocabulary / 32) + 1)
+			: undefined
+		const key = this.#epoch * 32 + ((count << 1) | (useBitsetReadout ? 1 : 0))
+		const hit = this.#plans.get(key)
+		if (hit !== undefined) return hit
 		const { limit } = this.#context
 		const cacheSpan = kvHeads * head
 		const caches = this.#attentionCaches()
-		const plan = planPasses(this.#input(1, 1, layers))
-		const readout = this.#buildReadoutPasses(1)
-		const fused = fusePasses([...plan.passes, ...readout], {
-			limits: this.#limits,
-			strict: this.#context.strict,
-		})
+		const plan = planPasses(this.#input(count, 1, layers))
+		const baseBuffers = this.#activeBuffers()
+		const bitsetPasses =
+			bitsetBuf === undefined
+				? undefined
+				: this.#buildBitsetReadoutPasses(bitsetBuf, baseBuffers.length)
+		const bitsetFused = bitsetPasses !== undefined
+		const readout =
+			bitsetPasses !== undefined
+				? [this.#buildOutputNormPass(count), ...bitsetPasses]
+				: this.#buildReadoutPasses(count)
+		const fused = this.#rewriteDecodeAttend(
+			fusePasses(this.#fuseAdapterPasses([...plan.passes, ...readout]), {
+				limits: this.#limits,
+				strict: this.#context.strict,
+			}),
+		)
 		const statements = await Promise.all(fused.map((pass) => this.#preparePass(pass)))
-		const buffers = this.#activeBuffers()
+		const buffers =
+			bitsetFused && bitsetBuf !== undefined
+				? this.#activeBuffers(undefined, undefined, undefined, undefined, bitsetBuf)
+				: baseBuffers
 		const entries = fused.map((pass, index) => {
 			const statement = statements[index]
 			if (statement === undefined) {
@@ -4218,6 +4855,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			return { binding, values, groups: pass.groups, patch: { kind: 'none' as const } }
 		})
 		const built = {
+			bitsetFused,
 			entries,
 			selectByLimit: new Map<
 				number,
@@ -4231,7 +4869,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				}
 			>(),
 		}
-		this.#decodeCache = built
+		this.#plans.set(key, built)
 		return built
 	}
 
@@ -4289,11 +4927,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return built
 	}
 
-	// Runs one cached single-token decode (+ optional selection) with zero pass planning or binding
+	// Runs one cached 1..8 token decode (+ optional selection) with zero pass planning or binding
 	// allocs; a mask copies and masks its listed tokens' logits before the selection, and the read
 	// window then carries their raw logits after the cut.
 	async #runDecodeCached(
-		tokenId: number,
+		tokens: readonly number[],
 		past: number,
 		selectLimit: number | undefined,
 		check: () => void,
@@ -4309,7 +4947,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			readonly words: Uint32Array
 		},
 	): Promise<ArrayBuffer> {
-		const cache = await this.#ensureDecodeCache()
+		const count = tokens.length
+		const wantBitsetReadout =
+			bitset !== undefined &&
+			selectLimit !== undefined &&
+			!this.#context.strict &&
+			resolveArchitectureScales(this.#context.architecture).logit === 1
+		const cache = await this.#ensurePlan(count, wantBitsetReadout)
 		const selectEntry =
 			selectLimit === undefined ? undefined : await this.#ensureDecodeSelect(cache, selectLimit)
 		check()
@@ -4327,10 +4971,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...ledger,
 		]
 		const packed = await this.#finishBatches(async (executions) => {
-			this.#tokenWord[0] = tokenId
+			for (let i = 0; i < count; i += 1) {
+				this.#tokenWords[i] = tokens[i] ?? 0
+			}
 			const batch = this.#session.batch()
 			try {
-				batch.write({ buffer: state, offset: 4 * (activations + normed) }, this.#tokenWord)
+				batch.write(
+					{ buffer: state, offset: 4 * (activations + normed) },
+					this.#tokenWords.subarray(0, count),
+				)
 				if (bitset !== undefined) batch.write({ buffer: bitset.buffer }, bitset.words)
 				if (mask !== undefined) batch.write({ buffer: mask.buffer }, mask.ids)
 				this.#clearLedger(batch)
@@ -4347,7 +4996,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					batch.encode(entry.binding, entry.values, entry.groups)
 				}
 				if (selectEntry !== undefined) {
-					if (bitset !== undefined) {
+					if (bitset !== undefined && !cache.bitsetFused) {
 						this.#encodeBitset(batch, bitset.binding, activations + logits, 0, vocabulary)
 					}
 					if (mask !== undefined) this.#encodeMask(batch, mask)
@@ -4502,7 +5151,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const end = start + size
 			cursor[0] = end
 			const tiled = this.#applyExpertTile32(
-				fusePasses(passes.slice(start, end), options),
+				this.#rewriteDecodeAttend(
+					fusePasses(this.#fuseAdapterPasses(passes.slice(start, end)), options),
+				),
 				rowCount,
 				bucketBufIdx,
 			)
@@ -4660,6 +5311,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		readout: readonly PassDispatch[],
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
+		tail?: {
+			readonly uploads?: (batch: WGSLBatchInterface) => void
+			readonly encode: (batch: WGSLBatchInterface) => void
+		},
 	): Promise<readonly ArrayBuffer[]> {
 		const last = steps.length - 1
 		const runs = await Promise.all(
@@ -4691,7 +5346,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		checkDestroyed(this.#destroyed, 'The forward')
 		const ledger = this.#ledgerReadback()
 		const windows = [...readbacks, ...ledger]
-		const bytes = await this.#submit(runs, windows, check)
+		const bytes = await this.#submit(runs, windows, check, tail)
 		const [slices] = windows.reduce<[ArrayBuffer[], number]>(
 			([acc, cursor], [, length]) => {
 				const size = length >= 4 ? length : 0
@@ -4721,6 +5376,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}>,
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
+		tail?: {
+			readonly uploads?: (batch: WGSLBatchInterface) => void
+			readonly encode: (batch: WGSLBatchInterface) => void
+		},
 	): { readonly settled: Promise<void>; readonly read: Promise<ArrayBuffer> | undefined } {
 		const state = this.#stateBuffer
 		const { activations, normed, projected } = this.#layout
@@ -4732,6 +5391,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const imageBytes = 4 * dimension * Math.max(0, ...imageRows)
 		const batch = this.#session.batch()
 		try {
+			tail?.uploads?.(batch)
 			// One reservation at the largest need keeps every run's encoded bucket window on one buffer.
 			const expertBucket =
 				maxBucketBytes > 0 ? this.#reserveExpertBucketBuffer(maxBucketBytes) : undefined
@@ -4828,6 +5488,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					}
 				}
 			}
+			tail?.encode(batch)
 			const read = this.#recordState(batch, readbacks)
 			batch.submit()
 			return { settled: this.#settle(batch), read }
@@ -4852,11 +5513,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}>,
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
+		tail?: {
+			readonly uploads?: (batch: WGSLBatchInterface) => void
+			readonly encode: (batch: WGSLBatchInterface) => void
+		},
 	): Promise<ArrayBuffer> {
 		const dispatches = runs.reduce((sum, run) => sum + run.passes.length, 0)
 		return this.#finishBatches(async (executions) => {
 			const { settled, read } = await this.#scoped('forward', dispatches, () => {
-				const launched = this.#launchRuns(runs, readbacks, check)
+				const launched = this.#launchRuns(runs, readbacks, check, tail)
 				executions.push(launched.settled)
 				return launched
 			})
@@ -4885,6 +5550,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		switch (selection.program) {
 			case 'multiply':
 				return FORWARD_FAMILIES.multiply[selection.format][selection.entry]
+			case 'multiplyBitset':
+				return FORWARD_FAMILIES.multiplyBitset[selection.format][selection.entry]
 			case 'transpose':
 				return FORWARD_FAMILIES.transpose[selection.format][selection.entry]
 			case 'embed':
@@ -4911,6 +5578,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				return FORWARD_PROGRAMS.adamw[selection.entry]
 			case 'route':
 				return FORWARD_PROGRAMS.route[selection.entry]
+			case 'multiplyLora':
+				return FORWARD_PROGRAMS.multiplyLora[selection.entry]
 			default:
 				return FORWARD_PROGRAMS[selection.program].main
 		}

@@ -21,6 +21,7 @@ import { createWorkerForward } from '@src/browser'
 import {
 	ADAPTER_TARGET_SPECS,
 	Adapter,
+	adjustSelectLogits,
 	alignOffset,
 	Backbone,
 	BatchScheduler,
@@ -45,6 +46,7 @@ import {
 	createSchemaMask,
 	digestBytes,
 	FORWARD_CHUNK,
+	FORWARD_FAMILIES,
 	FORWARD_FRAGMENTS,
 	FORWARD_IMAGE_LIMIT,
 	FORWARD_PROGRAMS,
@@ -52,6 +54,7 @@ import {
 	isInferError,
 	joinBytes,
 	KernelForward,
+	PASS_SHAPES,
 	penalizeLogits,
 	planPasses,
 	PortForward,
@@ -5195,6 +5198,568 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			}),
 		)
 		expect(gpuSchedGen).toStrictEqual(cpuSchedGen)
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('caches multi-token M=1..8 decode and adapter epochs plus single-submit masked select on Llama and Qwen3.5', async () => {
+		const llamaAdapter = new Adapter({
+			digest: '3'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 401),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_output', 2, 4, 402),
+			],
+		})
+		const hybridAdapter = new Adapter({
+			digest: '4'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 403),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_q', 2, 4, 404),
+			],
+		})
+		for (const [rawBase, limit, adapter] of [
+			[buildTinyBase(), 32, llamaAdapter],
+			[buildTinyHybridBase(13, 264, [], 'F32'), TINY_HYBRID_LIMIT, hybridAdapter],
+		] as const) {
+			const options = await createBackboneOptions(rawBase, limit)
+			onTestFinished(() => options.executor.destroy())
+			const fastContext = { ...options.context, strict: false }
+			const cpu = new KernelForward({
+				context: fastContext,
+				weights: options.weights,
+				executor: options.executor,
+			})
+			const opened = await openPassDevice()
+			const uncaptured: GPUError[] = []
+			opened.device.addEventListener('uncapturederror', (event) => {
+				uncaptured.push(event.error)
+			})
+			const gpu = new GraphicsForward(opened.device, {
+				context: fastContext,
+				weights: options.weights,
+			})
+			onTestFinished(() => gpu.destroy())
+			await gpu.warmup()
+
+			const vocabulary = fastContext.architecture.vocabulary
+			const bitset = new Uint32Array(Math.ceil(vocabulary / 32))
+			for (const id of [1, 7, 19, 33, 64, 101]) {
+				bitset[id >>> 5] = (bitset[id >>> 5] ?? 0) | (1 << (id & 31))
+			}
+
+			// Cold past=0 single-submit #runSelectMasked parity.
+			const coldCmd = {
+				sequence: [1, 2, 3],
+				past: 0,
+				limit: 4,
+				bias: { 7: 2.5, 33: -1.5 },
+				penalty: { repeat: 0.25, presence: 0.25, window: 8 },
+				bitset,
+				check: stageNothing,
+			}
+			const coldCpu = await cpu.select(coldCmd)
+			const coldGpu = await gpu.select(coldCmd)
+			expect(Array.from(coldGpu.ids)).toStrictEqual(Array.from(coldCpu.ids))
+			expect(
+				compareVectors(coldGpu.logits.subarray(0, 4), coldCpu.logits.subarray(0, 4)).maxDiff,
+			).toBeLessThan(1e-4)
+
+			// Seed KV/delta prefix then verify M = 1, 2, 4, 5, 8 cached predict & select.
+			const prefix = [1, 2, 3, 4]
+			const seedCpu = await cpu.predict({ sequence: prefix, past: 0, check: stageNothing })
+			const seedGpu = await gpu.predict({ sequence: prefix, past: 0, check: stageNothing })
+			expect(compareVectors(seedGpu, seedCpu).maxDiff).toBeLessThan(1e-4)
+
+			for (const m of [1, 2, 4, 5, 8]) {
+				const ext = [...prefix, ...Array.from({ length: m }, (_, i) => ((i * 7 + 5) % 60) + 1)]
+				const pCpu = await cpu.predict({ sequence: ext, past: prefix.length, check: stageNothing })
+				const pGpu = await gpu.predict({ sequence: ext, past: prefix.length, check: stageNothing })
+				expect(compareVectors(pGpu, pCpu).maxDiff).toBeLessThan(1e-4)
+
+				const sCmd = {
+					sequence: ext,
+					past: prefix.length,
+					limit: 4,
+					bias: { 19: 1.75, 64: -0.75 },
+					penalty: { repeat: 0.2, presence: 0.1, window: 6 },
+					bitset,
+					check: stageNothing,
+				}
+				const sCpu = await cpu.select(sCmd)
+				const sGpu = await gpu.select(sCmd)
+				expect(Array.from(sGpu.ids)).toStrictEqual(Array.from(sCpu.ids))
+				expect(
+					compareVectors(sGpu.logits.subarray(0, 4), sCpu.logits.subarray(0, 4)).maxDiff,
+				).toBeLessThan(1e-4)
+			}
+
+			// Epoch invalidation across adapter attach, scale change, and clear.
+			await cpu.adapt({ adapter })
+			await gpu.adapt({ adapter })
+			const adaptedSeq = [...prefix, 9, 11, 13, 15]
+			const a1Cpu = await cpu.select({
+				sequence: adaptedSeq,
+				past: prefix.length,
+				limit: 4,
+				bitset,
+				check: stageNothing,
+			})
+			const a1Gpu = await gpu.select({
+				sequence: adaptedSeq,
+				past: prefix.length,
+				limit: 4,
+				bitset,
+				check: stageNothing,
+			})
+			expect(Array.from(a1Gpu.ids)).toStrictEqual(Array.from(a1Cpu.ids))
+			expect(
+				compareVectors(a1Gpu.logits.subarray(0, 4), a1Cpu.logits.subarray(0, 4)).maxDiff,
+			).toBeLessThan(1e-4)
+
+			await cpu.adapt({ adapter, scale: 0.5 })
+			await gpu.adapt({ adapter, scale: 0.5 })
+			const a2Cpu = await cpu.predict({
+				sequence: [...prefix, 17],
+				past: prefix.length,
+				check: stageNothing,
+			})
+			const a2Gpu = await gpu.predict({
+				sequence: [...prefix, 17],
+				past: prefix.length,
+				check: stageNothing,
+			})
+			expect(compareVectors(a2Gpu, a2Cpu).maxDiff).toBeLessThan(1e-4)
+
+			await cpu.adapt({})
+			await gpu.adapt({})
+			const a3Cpu = await cpu.select({
+				sequence: adaptedSeq,
+				past: prefix.length,
+				limit: 4,
+				bitset,
+				check: stageNothing,
+			})
+			const a3Gpu = await gpu.select({
+				sequence: adaptedSeq,
+				past: prefix.length,
+				limit: 4,
+				bitset,
+				check: stageNothing,
+			})
+			expect(Array.from(a3Gpu.ids)).toStrictEqual(Array.from(a3Cpu.ids))
+			expect(
+				compareVectors(a3Gpu.logits.subarray(0, 4), a3Cpu.logits.subarray(0, 4)).maxDiff,
+			).toBeLessThan(1e-4)
+
+			expect(uncaptured).toStrictEqual([])
+		}
+	})
+
+	it('runs multiplyBitset sparse LM-head readout with exact parity across F32, Q8_0, dense/mixed/zero WGs, cross-word boundaries, and odd v0', async () => {
+		const oddHybridRaw = buildTinyHybridBase(
+			13,
+			265,
+			[
+				[
+					'tokenizer.ggml.tokens',
+					{ encoding: 'array', element: 'string', value: [...buildFixtureTokens(), '<|odd|>'] },
+				],
+				[
+					'tokenizer.ggml.token_type',
+					{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3] },
+				],
+			],
+			'Q8_0',
+		)
+		for (const [rawBase, limit, allowedIds] of [
+			[buildTinyBase(), 32, [0, 1, 2, 3, 4, 5, 6, 7, 16, 23, 31, 32, 63, 64, 255]],
+			[
+				oddHybridRaw,
+				16,
+				[0, 7, 31, 32, 63, 64, 128, 135, 256, 257, 258, 259, 260, 261, 262, 263, 264],
+			],
+		] as const) {
+			const options = await createBackboneOptions(rawBase, limit)
+			onTestFinished(() => options.executor.destroy())
+			const fastContext = { ...options.context, strict: false }
+			const cpu = new KernelForward({
+				context: fastContext,
+				weights: options.weights,
+				executor: options.executor,
+			})
+			const opened = await openPassDevice()
+			const uncaptured: GPUError[] = []
+			opened.device.addEventListener('uncapturederror', (event) => {
+				uncaptured.push(event.error)
+			})
+			const gpu = new GraphicsForward(opened.device, {
+				context: fastContext,
+				weights: options.weights,
+			})
+			const gpuRef = new GraphicsForward(opened.device, {
+				context: fastContext,
+				weights: options.weights,
+			})
+			onTestFinished(() => gpu.destroy())
+			onTestFinished(() => gpuRef.destroy())
+			await Promise.all([gpu.warmup(), gpuRef.warmup()])
+
+			const vocabulary = fastContext.architecture.vocabulary
+			const bitset = new Uint32Array(Math.ceil(vocabulary / 32))
+			for (const id of allowedIds) {
+				bitset[id >>> 5] = (bitset[id >>> 5] ?? 0) | (1 << (id & 31))
+			}
+
+			// Cold path + warm M=1 and M=3 cached paths + bias/penalty mask + empty-bitset edge.
+			const coldCmd = {
+				sequence: [1, 2, 3],
+				past: 0,
+				limit: 6,
+				bias: { 7: 1.5, 63: -0.75 },
+				penalty: { repeat: 0.2, presence: 0.1, window: 6 },
+				bitset,
+				check: stageNothing,
+			}
+			const coldCpu = await cpu.select(coldCmd)
+			const coldGpu = await gpu.select(coldCmd)
+			const coldRefRaw = await gpuRef.predict({
+				sequence: coldCmd.sequence,
+				past: coldCmd.past,
+				check: stageNothing,
+			})
+			const coldMasked = Float32Array.from(coldRefRaw, (val, id) =>
+				(((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 1 ? val : Number.NEGATIVE_INFINITY,
+			)
+			const coldAdj = adjustSelectLogits(coldMasked, coldCmd)
+			const coldOrder = computeTopK(coldAdj, coldCmd.limit)
+			expect(Array.from(coldGpu.ids)).toStrictEqual(Array.from(coldCpu.ids))
+			expect(Array.from(coldGpu.ids)).toStrictEqual(Array.from(coldOrder))
+			expect(
+				compareVectors(
+					coldGpu.logits,
+					Float32Array.from(coldOrder, (id) => coldAdj[id] ?? 0),
+				).maxDiff,
+			).toBeLessThan(1e-4)
+
+			await cpu.predict({ sequence: [1, 2, 3, 4], past: 0, check: stageNothing })
+			await gpu.predict({ sequence: [1, 2, 3, 4], past: 0, check: stageNothing })
+			await gpuRef.predict({ sequence: [1, 2, 3, 4], past: 0, check: stageNothing })
+
+			for (const ext of [
+				[1, 2, 3, 4, 5],
+				[1, 2, 3, 4, 5, 9, 12],
+			]) {
+				const warmCmd = { sequence: ext, past: 4, limit: 6, bitset, check: stageNothing }
+				const warmCpu = await cpu.select(warmCmd)
+				const warmGpu = await gpu.select(warmCmd)
+				const warmRefRaw = await gpuRef.predict({
+					sequence: ext,
+					past: 4,
+					check: stageNothing,
+				})
+				const warmMasked = Float32Array.from(warmRefRaw, (val, id) =>
+					(((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 1 ? val : Number.NEGATIVE_INFINITY,
+				)
+				const warmOrder = computeTopK(warmMasked, warmCmd.limit)
+				expect(warmGpu.ids[0]).toBe(warmCpu.ids[0])
+				expect(Array.from(warmGpu.ids)).toStrictEqual(Array.from(warmOrder))
+				expect(
+					compareVectors(
+						warmGpu.logits,
+						Float32Array.from(warmOrder, (id) => warmMasked[id] ?? 0),
+					).maxDiff,
+				).toBeLessThan(1e-4)
+			}
+
+			// All-zero bitset forces every WG to take the mask8 == 0 early exit cleanly.
+			const zeroCmd = {
+				sequence: [1, 2, 3, 4, 6],
+				past: 4,
+				limit: 4,
+				bitset: new Uint32Array(Math.ceil(vocabulary / 32)),
+				check: stageNothing,
+			}
+			const zeroGpu = await gpu.select(zeroCmd)
+			expect(Array.from(zeroGpu.logits)).toStrictEqual([
+				Number.NEGATIVE_INFINITY,
+				Number.NEGATIVE_INFINITY,
+				Number.NEGATIVE_INFINITY,
+				Number.NEGATIVE_INFINITY,
+			])
+			expect(uncaptured).toStrictEqual([])
+		}
+
+		// Direct odd v0 (v0 % 32 === 29) cross-word bitset read test (`bitShift > 24u` branch).
+		const directOpened = await openPassDevice()
+		const directUncaptured: GPUError[] = []
+		directOpened.device.addEventListener('uncapturederror', (event) => {
+			directUncaptured.push(event.error)
+		})
+		const session = createWGSLSession(directOpened.device)
+		onTestFinished(() => session.destroy())
+		const rows = 12
+		const cols = 16
+		const v0 = 29
+		const weightData = Float32Array.from(
+			{ length: rows * cols },
+			(_, idx) => ((idx % 7) - 3) * 0.25,
+		)
+		const stateData = new Float32Array(cols + rows)
+		for (let c = 0; c < cols; c += 1) stateData[c] = (c + 1) * 0.1
+		// Allow global bit 31 (local row 2 -> lo) and global bit 34 (local row 5 -> hi from bitset[wordIdx + 1]).
+		const rawBitset = new Uint32Array([0x80000000 >>> 0, 1 << 2, 0])
+		const stateBuf = createPassBuffer(directOpened.device, stateData.byteLength)
+		const weightBuf = createPassBuffer(directOpened.device, weightData.byteLength)
+		const bitsetBuf = createPassBuffer(directOpened.device, Math.max(256, rawBitset.byteLength))
+		directOpened.device.queue.writeBuffer(stateBuf, 0, stateData)
+		directOpened.device.queue.writeBuffer(weightBuf, 0, weightData)
+		directOpened.device.queue.writeBuffer(bitsetBuf, 0, rawBitset)
+		const program = FORWARD_FAMILIES.multiplyBitset.F32.main
+		const statement = await session.prepare(program)
+		const binding = statement.bind(
+			buildPassBuffers(
+				program,
+				[
+					{ buffer: 0, offset: 0, size: stateBuf.size },
+					{ buffer: 1, offset: 0, size: weightBuf.size },
+					{ buffer: 2, offset: 0, size: bitsetBuf.size },
+				],
+				[stateBuf, weightBuf, bitsetBuf],
+			),
+		)
+		const batch = session.batch()
+		batch.encode(
+			binding,
+			buildPassValues(PASS_SHAPES.multiplyBitset, [0, 0, rows, cols, 0, cols, v0, 1]),
+			[Math.ceil(rows / 8), 1, 1],
+		)
+		const readPromise = batch.read(stateBuf, 4 * cols, 4 * rows)
+		batch.submit()
+		const actual = new Float32Array(await readPromise)
+		stateBuf.destroy()
+		weightBuf.destroy()
+		bitsetBuf.destroy()
+		const expected = Array.from({ length: rows }, (_, r) => {
+			const g = v0 + r
+			const allowed = ((rawBitset[g >>> 5] ?? 0) >>> (g & 31)) & 1
+			return allowed === 1
+				? Array.from(
+						{ length: cols },
+						(__, c) => (weightData[r * cols + c] ?? 0) * (stateData[c] ?? 0),
+					).reduce((a, b) => a + b, 0)
+				: -3.4028234663852886e38
+		})
+		for (let r = 0; r < rows; r += 1) {
+			expect(Math.abs((actual[r] ?? 0) - (expected[r] ?? 0))).toBeLessThan(1e-4)
+		}
+		expect(directUncaptured).toStrictEqual([])
+	})
+
+	it('matches strict GPU across multiplyLora and attend.decode over Q8_0 hybrid LoRA and long warp-merge windows', async () => {
+		const adapter = new Adapter({
+			digest: '5'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 501),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_gate', 2, 4, 502),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ssm_beta', 2, 4, 503),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ssm_alpha', 2, 4, 504),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ssm_out', 2, 4, 505),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_gate', 2, 4, 506),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_up', 2, 4, 507),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_down', 2, 4, 508),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_q', 2, 4, 509),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_k', 2, 4, 510),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_v', 2, 4, 511),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_output', 2, 4, 512),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_gate', 2, 4, 513),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_up', 2, 4, 514),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_down', 2, 4, 515),
+			],
+		})
+		const options = await createBackboneOptions(buildTinyHybridBase(13, 264, [], 'Q8_0'), 64)
+		onTestFinished(() => options.executor.destroy())
+		const strictOpened = await openPassDevice()
+		const fastOpened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		strictOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		fastOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const refGpu = new GraphicsForward(strictOpened.device, {
+			context: { ...options.context, strict: true },
+			weights: options.weights,
+		})
+		const fastGpu = new GraphicsForward(fastOpened.device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+		})
+		onTestFinished(() => refGpu.destroy())
+		onTestFinished(() => fastGpu.destroy())
+		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+		await Promise.all([refGpu.adapt({ adapter }), fastGpu.adapt({ adapter })])
+
+		const vocab = options.context.architecture.vocabulary
+		const bitset = new Uint32Array(Math.ceil(vocab / 32))
+		for (const id of [0, 3, 17, 63, 128, 255, 260, 263]) {
+			bitset[id >>> 5] = (bitset[id >>> 5] ?? 0) | (1 << (id & 31))
+		}
+
+		// Prefill + cached decode across warp boundaries (past = 2, 7, 8, 15, 33) and M = 1, 2, 4.
+		const prompt = Array.from({ length: 33 }, (_, i) => (i % 19) + 1)
+		for (const seedLen of [2, 7, 8, 15, 33]) {
+			const seq = prompt.slice(0, seedLen)
+			const rSeed = await refGpu.predict({ sequence: seq, past: 0, check: stageNothing })
+			const fSeed = await fastGpu.predict({ sequence: seq, past: 0, check: stageNothing })
+			expect(compareVectors(fSeed, rSeed).maxDiff).toBeLessThan(1e-3)
+		}
+		for (const m of [1, 2, 4]) {
+			const ext = [...prompt, ...Array.from({ length: m }, (_, i) => i + 40)]
+			const rPred = await refGpu.predict({
+				sequence: ext,
+				past: prompt.length,
+				check: stageNothing,
+			})
+			const fPred = await fastGpu.predict({
+				sequence: ext,
+				past: prompt.length,
+				check: stageNothing,
+			})
+			expect(compareVectors(fPred, rPred).maxDiff).toBeLessThan(1e-3)
+
+			const cmd = { sequence: ext, past: prompt.length, limit: 4, bitset, check: stageNothing }
+			const rSel = await refGpu.select(cmd)
+			const fSel = await fastGpu.select(cmd)
+			expect(Array.from(fSel.ids)).toStrictEqual(Array.from(rSel.ids))
+			expect(compareVectors(fSel.logits, rSel.logits).maxDiff).toBeLessThan(1e-3)
+		}
+
+		// Rescale and detach epochs.
+		await Promise.all([
+			refGpu.adapt({ adapter, scale: 0.5 }),
+			fastGpu.adapt({ adapter, scale: 0.5 }),
+		])
+		const scaledExt = [...prompt, 51, 52]
+		expect(
+			compareVectors(
+				await fastGpu.predict({ sequence: scaledExt, past: prompt.length, check: stageNothing }),
+				await refGpu.predict({ sequence: scaledExt, past: prompt.length, check: stageNothing }),
+			).maxDiff,
+		).toBeLessThan(1e-3)
+
+		await Promise.all([refGpu.adapt({}), fastGpu.adapt({})])
+		expect(
+			compareVectors(
+				await fastGpu.predict({
+					sequence: [...prompt, 53],
+					past: prompt.length,
+					check: stageNothing,
+				}),
+				await refGpu.predict({
+					sequence: [...prompt, 53],
+					past: prompt.length,
+					check: stageNothing,
+				}),
+			).maxDiff,
+		).toBeLessThan(1e-3)
+
+		// Direct head=128 attend.decode vs attend.main parity at past=35 (5 warp steps).
+		const attnDev = await openPassDevice()
+		attnDev.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const attnSess = createWGSLSession(attnDev.device)
+		onTestFinished(() => attnSess.destroy())
+		const pastPos = 35
+		const attnHeads = 8
+		const attnKv = 2
+		const attnRatio = attnHeads / attnKv
+		const attnHeadDim = 128
+		const kvSpan = attnKv * attnHeadDim
+		const qOff = 0
+		const kOff = attnHeads * attnHeadDim
+		const vOff = kOff + (pastPos + 1) * kvSpan
+		const outMainOff = vOff + (pastPos + 1) * kvSpan
+		const outDecOff = outMainOff + attnHeads * attnHeadDim
+		const stateFloats = Float32Array.from({ length: outDecOff + attnHeads * attnHeadDim }, (_, i) =>
+			i < outMainOff ? Math.sin(i * 0.13) * 0.5 : 0,
+		)
+		const stateBuf = createPassBuffer(attnDev.device, stateFloats.byteLength)
+		attnDev.device.queue.writeBuffer(stateBuf, 0, stateFloats)
+		const [mainStmt, decStmt] = await Promise.all([
+			attnSess.prepare(FORWARD_PROGRAMS.attend.main),
+			attnSess.prepare(FORWARD_PROGRAMS.attend.decode),
+		])
+		const mainBind = mainStmt.bind(
+			buildPassBuffers(
+				FORWARD_PROGRAMS.attend.main,
+				[{ buffer: 0, offset: 0, size: stateBuf.size }],
+				[stateBuf],
+			),
+		)
+		const decBind = decStmt.bind(
+			buildPassBuffers(
+				FORWARD_PROGRAMS.attend.decode,
+				[{ buffer: 0, offset: 0, size: stateBuf.size }],
+				[stateBuf],
+			),
+		)
+		const scaleBits = new Uint32Array(Float32Array.of(1 / Math.sqrt(attnHeadDim)).buffer)[0] ?? 0
+		const attnBatch = attnSess.batch()
+		attnBatch.encode(
+			mainBind,
+			buildPassValues(PASS_SHAPES.attend, [
+				qOff,
+				attnHeads * attnHeadDim,
+				attnHeadDim,
+				kOff,
+				vOff,
+				kvSpan,
+				outMainOff,
+				attnHeads * attnHeadDim,
+				pastPos,
+				1,
+				attnHeads,
+				attnRatio,
+				attnHeadDim,
+				scaleBits,
+			]),
+			[attnHeads, 1, 1],
+		)
+		attnBatch.encode(
+			decBind,
+			buildPassValues(PASS_SHAPES.attend, [
+				qOff,
+				attnHeads * attnHeadDim,
+				attnHeadDim,
+				kOff,
+				vOff,
+				kvSpan,
+				outDecOff,
+				attnHeads * attnHeadDim,
+				pastPos,
+				1,
+				attnHeads,
+				attnRatio,
+				attnHeadDim,
+				scaleBits,
+			]),
+			[attnHeads, 1, 1],
+		)
+		const mainOutP = attnBatch.read(stateBuf, 4 * outMainOff, 4 * attnHeads * attnHeadDim)
+		const decOutP = attnBatch.read(stateBuf, 4 * outDecOff, 4 * attnHeads * attnHeadDim)
+		attnBatch.submit()
+		const [mainOutRaw, decOutRaw] = await Promise.all([mainOutP, decOutP])
+		stateBuf.destroy()
+		expect(
+			compareVectors(new Float32Array(decOutRaw), new Float32Array(mainOutRaw)).maxDiff,
+		).toBeLessThan(1e-5)
 		expect(uncaptured).toStrictEqual([])
 	})
 })

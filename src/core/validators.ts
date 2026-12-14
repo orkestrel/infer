@@ -1181,7 +1181,8 @@ export function isTrainPlan(value: unknown): value is TrainPlan {
 
 /**
  * Checks whether a value is a valid `TokenSpan` record carrying token ids, a positive prompt length,
- * and an optional non-zero finite loss scale (`0`, `NaN`, and `+-Infinity` return `false`).
+ * an optional non-zero finite loss scale, and optional non-negative finite `weights` with a positive
+ * sum.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `TokenSpan`; false otherwise
@@ -1192,17 +1193,32 @@ export function isTrainPlan(value: unknown): value is TrainPlan {
  * ```
  */
 export function isTokenSpan(value: unknown): value is TokenSpan {
-	return holds(() =>
-		recordOf(
-			{
-				tokens: isUint32Array,
-				prompt: isPositiveInteger,
-				scale: (candidate): candidate is number => isFiniteNumber(candidate) && candidate !== 0,
-				detailed: isBoolean,
-			},
-			['scale', 'detailed'],
-		)(value),
-	)
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					tokens: isUint32Array,
+					prompt: isPositiveInteger,
+					scale: (candidate): candidate is number => isFiniteNumber(candidate) && candidate !== 0,
+					detailed: isBoolean,
+					weights: isFloat32Array,
+				},
+				['scale', 'detailed', 'weights'],
+			)(value)
+		) {
+			return false
+		}
+		if (value.weights === undefined) return true
+		const count = value.tokens.length - value.prompt
+		if (count <= 0 || value.weights.length !== count) return false
+		let sum = 0
+		for (let i = 0; i < count; i += 1) {
+			const weight = value.weights[i]
+			if (weight === undefined || !Number.isFinite(weight) || weight < 0) return false
+			sum += weight
+		}
+		return Number.isFinite(sum) && sum > 0
+	})
 }
 
 /**

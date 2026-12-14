@@ -974,6 +974,8 @@ export class GraphicsDrafter implements DrafterInterface {
 				return FORWARD_FAMILIES.expert[selection.format][selection.entry]
 			case 'expertGate':
 				return FORWARD_FAMILIES.expertGate[selection.format][selection.entry]
+			case 'multiplyBitset':
+				return FORWARD_FAMILIES.multiplyBitset[selection.format][selection.entry]
 			case 'copy':
 				return FORWARD_PROGRAMS.copy[selection.entry]
 			case 'attend':
@@ -992,6 +994,8 @@ export class GraphicsDrafter implements DrafterInterface {
 				return FORWARD_PROGRAMS.adamw[selection.entry]
 			case 'route':
 				return FORWARD_PROGRAMS.route[selection.entry]
+			case 'multiplyLora':
+				return FORWARD_PROGRAMS.multiplyLora[selection.entry]
 			default:
 				return FORWARD_PROGRAMS[selection.program].main
 		}

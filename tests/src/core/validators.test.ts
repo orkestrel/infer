@@ -56,6 +56,7 @@ import {
 	isSeed,
 	isShiftOptions,
 	isThinkOptions,
+	isTokenSpan,
 	isSpanMaskState,
 	isStop,
 	isTemperature,
@@ -1660,5 +1661,22 @@ describe('isParameterScale and isOptimizerStep', () => {
 		for (const value of createHostileValues()) {
 			expect(isOptimizerStep(value)).toBe(false)
 		}
+	})
+})
+
+describe('isTokenSpan', () => {
+	it('accepts valid optional Option-A weights and refuses invalid weight arrays', () => {
+		const tokens = Uint32Array.of(1, 2, 3, 4, 5)
+		expect([
+			isTokenSpan({ tokens, prompt: 2 }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(0, 1, 2.5) }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(1e-40, 0, 1e37) }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(1, 2) }),
+			isTokenSpan({ tokens, prompt: 2, weights: [1, 2, 3] }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(1, -0.1, 2) }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(1, Number.NaN, 2) }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(1, Number.POSITIVE_INFINITY, 2) }),
+			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(0, 0, 0) }),
+		]).toStrictEqual([true, true, true, false, false, false, false, false, false])
 	})
 })

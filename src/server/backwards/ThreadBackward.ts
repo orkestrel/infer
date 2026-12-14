@@ -22,6 +22,7 @@ import {
 	instanceOf,
 	isFiniteNumber,
 	isNumber,
+	isObject,
 	isUndefined,
 	optionalOption,
 	optionFaultToError,
@@ -144,7 +145,7 @@ export class ThreadBackward implements BackwardInterface {
 	 * @returns The example's cross-entropy loss and scored token count
 	 */
 	async accumulate(example: TokenSpan, signal?: AbortSignal): Promise<StepReading> {
-		return this.#send('accumulate', { example }, signal, isStepReading)
+		return this.#send('accumulate', { example: this.#cloneSpan(example) }, signal, isStepReading)
 	}
 
 	/**
@@ -159,7 +160,12 @@ export class ThreadBackward implements BackwardInterface {
 		examples: readonly TokenSpan[],
 		signal?: AbortSignal,
 	): Promise<readonly StepReading[]> {
-		return this.#send('batch', { examples }, signal, arrayOf(isStepReading))
+		return this.#send(
+			'batch',
+			{ examples: examples.map((example) => this.#cloneSpan(example)) },
+			signal,
+			arrayOf(isStepReading),
+		)
 	}
 
 	/**
@@ -244,6 +250,27 @@ export class ThreadBackward implements BackwardInterface {
 			})
 			for (const call of this.#calls.values()) call.reply.reject(failure)
 			this.#calls.clear()
+		}
+	}
+
+	// Slices subarray views so structured clone never copies a larger shared backing buffer.
+	#cloneSpan(example: TokenSpan): TokenSpan {
+		if (!isObject(example)) return example
+		const tokens =
+			example.tokens instanceof Uint32Array &&
+			example.tokens.byteLength !== example.tokens.buffer.byteLength
+				? example.tokens.slice()
+				: example.tokens
+		const weights =
+			example.weights instanceof Float32Array &&
+			example.weights.byteLength !== example.weights.buffer.byteLength
+				? example.weights.slice()
+				: example.weights
+		if (tokens === example.tokens && weights === example.weights) return example
+		return {
+			...example,
+			tokens,
+			...(weights === undefined ? {} : { weights }),
 		}
 	}
 

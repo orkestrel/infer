@@ -208,6 +208,35 @@ describe('ThreadBackward', { timeout: 30_000 }, () => {
 		expect(isInferError(abortedExport)).toBe(true)
 		expect(abortedExport).toMatchObject({ code: 'ABORT' })
 
+		await pair.thread.zero()
+		await pair.kernel.zero()
+		const backingTokens = Uint32Array.of(99, 98, ...SPAN.tokens, 77)
+		const backingWeights = Float32Array.of(-99, 0.25, 0, 3.5, 0.5, 0, 1.75, -99)
+		const weightedViewSpan = {
+			tokens: backingTokens.subarray(2, 2 + SPAN.tokens.length),
+			prompt: SPAN.prompt,
+			scale: 0.75,
+			detailed: true,
+			weights: backingWeights.subarray(1, 1 + (SPAN.tokens.length - SPAN.prompt)),
+		}
+		const threadWeightedAcc = await pair.thread.accumulate(weightedViewSpan)
+		const kernelWeightedAcc = await pair.kernel.accumulate(weightedViewSpan)
+		expect(threadWeightedAcc).toStrictEqual(kernelWeightedAcc)
+		expect(backingTokens.buffer.byteLength).toBeGreaterThan(0)
+		expect(backingWeights.buffer.byteLength).toBeGreaterThan(0)
+		expect(backingTokens[0]).toBe(99)
+		expect(backingWeights[0]).toBe(-99)
+
+		const threadWeightedBatch = await pair.thread.batch([
+			weightedViewSpan,
+			{ ...SPAN, scale: -0.5, weights: Float32Array.of(0, 1, 0, 2, 0, 1) },
+		])
+		const kernelWeightedBatch = await pair.kernel.batch([
+			weightedViewSpan,
+			{ ...SPAN, scale: -0.5, weights: Float32Array.of(0, 1, 0, 2, 0, 1) },
+		])
+		expect(threadWeightedBatch).toStrictEqual(kernelWeightedBatch)
+
 		await pair.thread.destroy()
 		await pair.thread.destroy()
 		const destroyedFault = await pair.thread.zero().catch((error: unknown) => error)

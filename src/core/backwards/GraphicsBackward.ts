@@ -149,6 +149,7 @@ import {
 	resolvePassProgram,
 	resolveSectionTargets,
 	resolveSkinnyPass,
+	resolveSpanWeights,
 	selectLisaLayers,
 	widenTensor,
 	wrapWGSLError,
@@ -565,6 +566,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const { architecture, limit } = this.#context
 		const { dimension, layers, vocabulary, delta } = architecture
 		checkTokenSpan(example, limit, vocabulary)
+		const spanWeights = resolveSpanWeights(example)
 		const tokens = example.tokens
 		const totalLen = tokens.length
 		const prompt = example.prompt
@@ -572,14 +574,28 @@ export class GraphicsBackward implements BackwardInterface {
 		const scale = example.scale ?? 1
 		const detailed = example.detailed === true
 		const gradScale = scale / count
+		const weightUpload = new Float32Array(spanWeights === undefined ? 0 : count * 2)
+		if (spanWeights !== undefined) {
+			weightUpload.set(spanWeights.gradScales, 0)
+			weightUpload.set(spanWeights.lossWeights, count)
+		}
 		const segments = computeRowPasses(0, totalLen, this.#segment)
 		const maxSegLen = Math.max(1, ...segments.map(([start, end]) => end - start))
-		const wl = this.#ensureWorkspace(totalLen, maxSegLen, segments.length)
+		const wl = this.#ensureWorkspace(
+			totalLen,
+			maxSegLen,
+			segments.length,
+			totalLen,
+			1,
+			weightUpload.length,
+		)
 		if (detailed) this.#ensureLogprobsBuffer(count)
 		await this.#preparePrograms()
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		checkSignal(signal, 'The backward pass')
 		this.#slice = performance.now()
+		const numStrips = Math.ceil(vocabulary / wl.readout.strip)
+		const scalarWeightsBase = BACKWARD_LIMITS.scalarWords + wl.readout.batch * (4 + numStrips)
 
 		// Write tokens & zero scalar[0] (loss accumulator) on one ordered batch across all phases.
 		const tokenBytes = new Uint32Array(totalLen)
@@ -621,6 +637,9 @@ export class GraphicsBackward implements BackwardInterface {
 			try {
 				batch.write({ buffer: this.#tokensBuf }, tokenBytes)
 				batch.write({ buffer: this.#scalarBuf }, Float32Array.of(0, count))
+				if (weightUpload.length > 0) {
+					batch.write({ buffer: this.#scalarBuf, offset: scalarWeightsBase * 4 }, weightUpload)
+				}
 				if (this.#pendingZero) {
 					batch.clear(this.#gradBuf)
 					this.#pendingZero = false
@@ -679,6 +698,8 @@ export class GraphicsBackward implements BackwardInterface {
 					0,
 					0,
 					detailed ? 0 : undefined,
+					spanWeights === undefined ? undefined : scalarWeightsBase,
+					spanWeights === undefined ? undefined : scalarWeightsBase + count,
 				)
 				this.#flushIfBudgeted(batch, 2 * totalLen * dimension * vocabulary)
 
@@ -726,19 +747,11 @@ export class GraphicsBackward implements BackwardInterface {
 			)
 		}
 		const lossSum = scalars[0] ?? 0
-		if (detailed && logprobs !== undefined) {
-			const losses = new Float32Array(count)
-			for (let i = 0; i < count; i += 1) {
-				const lp = logprobs[i] ?? 0
-				losses[i] = Number.isNaN(lp) ? Number.NaN : Math.max(0, -lp)
-			}
-			return { loss: (lossSum / count) * scale, count, losses }
-		}
-		return { loss: (lossSum / count) * scale, count }
+		return this.#buildStepReading(example, lossSum, logprobs, detailed ? 0 : undefined)
 	}
 
-	// Executes `batch()` by packing same-length attention runs into B × L chunks and falling back
-	// to pipelined single-readback sequential chunks for heterogeneous or DeltaNet spans.
+	// Executes `batch()` using either strict input-order runs or `!strict` 1D DP length-sorted
+	// right-padded buckets with unified sparse-target readout and single readback per chunk.
 	async #batch(
 		examples: readonly TokenSpan[],
 		signal?: AbortSignal,
@@ -762,45 +775,120 @@ export class GraphicsBackward implements BackwardInterface {
 		const maxChunkScalars = Math.max(1, BACKWARD_LIMITS.scalarWords - 4)
 		const chunks = this.#planBatchChunks(examples, maxChunkScalars)
 
-		const readings: StepReading[] = []
+		const readings = new Array<StepReading>(examples.length)
 		for (const chunk of chunks) {
 			checkSignal(signal, 'The backward pass')
 			const chunkReadings = chunk.packed
 				? await this.#runPackedChunk(chunk.items, signal)
 				: await this.#runPipelinedChunk(chunk.items, signal)
-			readings.push(...chunkReadings)
+			for (let i = 0; i < chunk.indices.length; i += 1) {
+				const originalIndex = chunk.indices[i]
+				const reading = chunkReadings[i]
+				if (originalIndex !== undefined && reading !== undefined) {
+					readings[originalIndex] = reading
+				}
+			}
 		}
 		return readings
 	}
 
-	// Groups spans in input order into packed same-length chunks and pipelined sequential chunks.
+	// Plans packed and pipelined chunks; preserves input order in strict mode, or sorts descending
+	// by length and runs a calibrated 1D DP bucket partition outside strict mode.
 	#planBatchChunks(
 		examples: readonly TokenSpan[],
 		maxChunkScalars: number,
-	): ReadonlyArray<{ readonly packed: boolean; readonly items: readonly TokenSpan[] }> {
-		const chunks: Array<{ readonly packed: boolean; readonly items: readonly TokenSpan[] }> = []
-		const seqQueue: TokenSpan[] = []
-		const run: TokenSpan[] = []
-		for (const example of examples) {
-			if (run.length > 0 && run[0]?.tokens.length !== example.tokens.length) {
-				this.#appendBatchRun(run, seqQueue, chunks, maxChunkScalars)
-				run.length = 0
+	): ReadonlyArray<{
+		readonly packed: boolean
+		readonly items: readonly TokenSpan[]
+		readonly indices: readonly number[]
+	}> {
+		const chunks: Array<{
+			readonly packed: boolean
+			readonly items: readonly TokenSpan[]
+			readonly indices: readonly number[]
+		}> = []
+		if (this.#context.strict) {
+			const seqQueue: Array<{ readonly example: TokenSpan; readonly index: number }> = []
+			const run: Array<{ readonly example: TokenSpan; readonly index: number }> = []
+			for (let index = 0; index < examples.length; index += 1) {
+				const example = examples[index]
+				if (example === undefined) continue
+				if (run.length > 0 && run[0]?.example.tokens.length !== example.tokens.length) {
+					this.#appendBatchRun(run, seqQueue, chunks, maxChunkScalars)
+					run.length = 0
+				}
+				run.push({ example, index })
 			}
-			run.push(example)
+			if (run.length > 0) this.#appendBatchRun(run, seqQueue, chunks, maxChunkScalars)
+			this.#flushSequentialQueue(seqQueue, chunks, maxChunkScalars)
+			return chunks
 		}
-		if (run.length > 0) this.#appendBatchRun(run, seqQueue, chunks, maxChunkScalars)
+
+		const sorted = examples
+			.map((example, index) => ({ example, index }))
+			.sort((a, b) => b.example.tokens.length - a.example.tokens.length || a.index - b.index)
+		const n = sorted.length
+		const layers = Math.max(1, this.#context.architecture.layers)
+		const attnLayers = this.#weights.blocks.filter((b) => b.mixer === 'attention').length
+		const cFixed = 13.274
+		const cLinear = 0.009295
+		const cAttn = 5.13e-6 * (attnLayers / layers)
+		const maxBCache = new Map<number, number>()
+		const dp = new Float64Array(n + 1).fill(Number.POSITIVE_INFINITY)
+		const prev = new Int32Array(n + 1).fill(-1)
+		dp[0] = 0
+		for (let j = 1; j <= n; j += 1) {
+			for (let i = j - 1; i >= 0; i -= 1) {
+				const B = j - i
+				const P = sorted[i]?.example.tokens.length ?? 0
+				if (B >= 2 && B > this.#cachedFitPackedBatch(P, maxChunkScalars, maxBCache)) break
+				const cost = (dp[i] ?? 0) + cFixed + B * P * cLinear + B * P * P * cAttn
+				if (cost < (dp[j] ?? Number.POSITIVE_INFINITY)) {
+					dp[j] = cost
+					prev[j] = i
+				}
+			}
+		}
+
+		const ranges: Array<readonly [start: number, end: number]> = []
+		const tail = { cursor: n }
+		while (tail.cursor > 0) {
+			const start = prev[tail.cursor] ?? 0
+			ranges.push([start, tail.cursor])
+			tail.cursor = start
+		}
+		ranges.reverse()
+
+		const seqQueue: Array<{ readonly example: TokenSpan; readonly index: number }> = []
+		for (const [start, end] of ranges) {
+			const slice = sorted.slice(start, end)
+			if (slice.length >= 2) {
+				this.#flushSequentialQueue(seqQueue, chunks, maxChunkScalars)
+				chunks.push({
+					packed: true,
+					items: slice.map((entry) => entry.example),
+					indices: slice.map((entry) => entry.index),
+				})
+			} else {
+				seqQueue.push(...slice)
+			}
+		}
 		this.#flushSequentialQueue(seqQueue, chunks, maxChunkScalars)
 		return chunks
 	}
 
 	// Appends one same-length run as packed B × L chunks when profitable, or queues it sequentially.
 	#appendBatchRun(
-		run: readonly TokenSpan[],
-		seqQueue: TokenSpan[],
-		chunks: Array<{ readonly packed: boolean; readonly items: readonly TokenSpan[] }>,
+		run: ReadonlyArray<{ readonly example: TokenSpan; readonly index: number }>,
+		seqQueue: Array<{ readonly example: TokenSpan; readonly index: number }>,
+		chunks: Array<{
+			readonly packed: boolean
+			readonly items: readonly TokenSpan[]
+			readonly indices: readonly number[]
+		}>,
 		maxChunkScalars: number,
 	): void {
-		const seqLen = run[0]?.tokens.length ?? 0
+		const seqLen = run[0]?.example.tokens.length ?? 0
 		const maxB = run.length >= 2 ? this.#fitPackedBatch(seqLen, run.length) : 1
 		if (maxB < 2) {
 			seqQueue.push(...run)
@@ -810,21 +898,47 @@ export class GraphicsBackward implements BackwardInterface {
 		for (let offset = 0; offset < run.length; offset += maxB) {
 			const slice = run.slice(offset, Math.min(run.length, offset + maxB))
 			if (slice.length >= 2) {
-				chunks.push({ packed: true, items: slice })
+				chunks.push({
+					packed: true,
+					items: slice.map((entry) => entry.example),
+					indices: slice.map((entry) => entry.index),
+				})
 			} else {
 				seqQueue.push(...slice)
 			}
 		}
 	}
 
+	// Memoizes `#fitPackedBatch` across candidate DP breakpoints for distinct sequence lengths.
+	#cachedFitPackedBatch(
+		seqLen: number,
+		maxChunkScalars: number,
+		cache: Map<number, number>,
+	): number {
+		const hit = cache.get(seqLen)
+		if (hit !== undefined) return hit
+		const fit = this.#fitPackedBatch(seqLen, maxChunkScalars)
+		cache.set(seqLen, fit)
+		return fit
+	}
+
 	// Flushes buffered sequential examples into bounded single-readback pipelined chunks.
 	#flushSequentialQueue(
-		seqQueue: TokenSpan[],
-		chunks: Array<{ readonly packed: boolean; readonly items: readonly TokenSpan[] }>,
+		seqQueue: Array<{ readonly example: TokenSpan; readonly index: number }>,
+		chunks: Array<{
+			readonly packed: boolean
+			readonly items: readonly TokenSpan[]
+			readonly indices: readonly number[]
+		}>,
 		maxChunkScalars: number,
 	): void {
 		for (let offset = 0; offset < seqQueue.length; offset += maxChunkScalars) {
-			chunks.push({ packed: false, items: seqQueue.slice(offset, offset + maxChunkScalars) })
+			const slice = seqQueue.slice(offset, offset + maxChunkScalars)
+			chunks.push({
+				packed: false,
+				items: slice.map((entry) => entry.example),
+				indices: slice.map((entry) => entry.index),
+			})
 		}
 		seqQueue.length = 0
 	}
@@ -906,7 +1020,7 @@ export class GraphicsBackward implements BackwardInterface {
 						)
 			if (
 				workBytes <= maxBinding &&
-				dResBytes <= maxBinding &&
+				dResBytes + this.#limits.alignment <= maxBinding &&
 				entryBytes <= maxBuffer &&
 				boundsBytes <= maxBuffer
 			) {
@@ -925,7 +1039,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const first = chunk[0]
 		if (first === undefined) return []
 		const batchCount = chunk.length
-		const seqLen = first.tokens.length
+		const seqLen = Math.max(1, ...chunk.map((ex) => ex.tokens.length))
 		const packedTotal = batchCount * seqLen
 		const { architecture } = this.#context
 		const { dimension, layers, vocabulary, delta } = architecture
@@ -941,49 +1055,53 @@ export class GraphicsBackward implements BackwardInterface {
 		const deltaMatLen = delta === undefined ? 0 : delta.values * delta.head * delta.head
 		const deltaBoundStride = deltaWinLen + deltaMatLen
 
-		const uniformPrompt = first.prompt
-		const uniformScale = first.scale ?? 1
-		const uniformReadout = chunk.every(
-			(ex) => ex.prompt === uniformPrompt && (ex.scale ?? 1) === uniformScale,
-		)
-
-		const segTargetCounts: number[] = []
-		const targetTotal = { count: 0 }
-		if (uniformReadout) {
-			for (const [t0, t1] of segments) {
-				const hitStart = Math.max(t0, uniformPrompt - 1)
-				const hitEnd = Math.min(t1, seqLen - 1)
-				const hitLen = Math.max(0, hitEnd - hitStart)
-				segTargetCounts.push(hitLen)
-				targetTotal.count += batchCount * hitLen
-			}
-		}
-
-		const tokenUpload = new Uint32Array(packedTotal + targetTotal.count)
+		const { bases: detailBases, floats: detailFloats } = this.#planDetailedSpans(chunk)
+		const rowExample: number[] = []
+		const rowGather: number[] = []
+		const rowTargets: number[] = []
+		const rowGradScales: number[] = []
+		const rowLossWeights: number[] = []
+		const rowDetailOffsets: number[] = []
 		for (let b = 0; b < batchCount; b += 1) {
 			const ex = chunk[b]
-			if (ex !== undefined) tokenUpload.set(ex.tokens, b * seqLen)
-		}
-		const segTargetOffsets: number[] = []
-		if (uniformReadout) {
-			const cursor = { offset: packedTotal }
-			for (const [s, [t0]] of segments.entries()) {
-				segTargetOffsets.push(cursor.offset)
-				const hitLen = segTargetCounts[s] ?? 0
-				if (hitLen <= 0) continue
-				const hitStart = Math.max(t0, uniformPrompt - 1)
-				for (let b = 0; b < batchCount; b += 1) {
-					const exTokens = chunk[b]?.tokens
-					if (exTokens === undefined) continue
-					for (let pos = 0; pos < hitLen; pos += 1) {
-						tokenUpload[cursor.offset + b * hitLen + pos] = exTokens[hitStart + pos + 1] ?? 0
-					}
-				}
-				cursor.offset += batchCount * hitLen
+			if (ex === undefined) continue
+			const exLen = ex.tokens.length
+			const exCount = exLen - ex.prompt
+			const exScale = ex.scale ?? 1
+			const spanWeights = resolveSpanWeights(ex)
+			const exDetailBase = detailBases[b]
+			for (let i = 0; i < exCount; i += 1) {
+				const gs =
+					spanWeights === undefined
+						? Math.fround(exScale / exCount)
+						: (spanWeights.gradScales[i] ?? 0)
+				if (spanWeights !== undefined && gs === 0 && ex.detailed !== true) continue
+				rowExample.push(b)
+				rowGather.push(b * seqLen + (ex.prompt - 1 + i))
+				rowTargets.push(ex.tokens[ex.prompt + i] ?? 0)
+				rowGradScales.push(gs)
+				rowLossWeights.push(spanWeights === undefined ? 1 : (spanWeights.lossWeights[i] ?? 0))
+				rowDetailOffsets.push(exDetailBase === undefined ? -1 : exDetailBase + i)
 			}
 		}
+		const activeRows = rowGather.length
+		const lengthsOffset = packedTotal
+		const gatherIndicesOffset = packedTotal + batchCount
+		const targetsOffset = gatherIndicesOffset + activeRows
+		const tokenUpload = new Uint32Array(targetsOffset + activeRows)
+		for (let b = 0; b < batchCount; b += 1) {
+			const ex = chunk[b]
+			if (ex === undefined) continue
+			tokenUpload.set(ex.tokens, b * seqLen)
+			tokenUpload[lengthsOffset + b] = ex.tokens.length
+		}
+		tokenUpload.set(rowGather, gatherIndicesOffset)
+		tokenUpload.set(rowTargets, targetsOffset)
 
-		const { bases: detailBases, floats: detailFloats } = this.#planDetailedSpans(chunk)
+		const weightUpload = new Float32Array(activeRows * 2)
+		weightUpload.set(rowGradScales, 0)
+		weightUpload.set(rowLossWeights, activeRows)
+
 		if (detailFloats > 0) this.#ensureLogprobsBuffer(detailFloats)
 		const wl = this.#ensureWorkspace(
 			packedTotal,
@@ -991,11 +1109,14 @@ export class GraphicsBackward implements BackwardInterface {
 			segments.length,
 			tokenUpload.length,
 			batchCount,
+			weightUpload.length,
 		)
 		await this.#preparePrograms()
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		checkSignal(signal, 'The backward pass')
 		this.#slice = performance.now()
+		const numStrips = Math.ceil(vocabulary / wl.readout.strip)
+		const scalarWeightsBase = BACKWARD_LIMITS.scalarWords + wl.readout.batch * (4 + numStrips)
 
 		const fault =
 			wl.experts === undefined || architecture.moe === undefined
@@ -1030,6 +1151,9 @@ export class GraphicsBackward implements BackwardInterface {
 			try {
 				batch.write({ buffer: this.#tokensBuf }, tokenUpload)
 				batch.write({ buffer: this.#scalarBuf }, scalarClear)
+				if (weightUpload.length > 0) {
+					batch.write({ buffer: this.#scalarBuf, offset: scalarWeightsBase * 4 }, weightUpload)
+				}
 				if (this.#pendingZero) {
 					batch.clear(this.#gradBuf)
 					this.#pendingZero = false
@@ -1082,42 +1206,19 @@ export class GraphicsBackward implements BackwardInterface {
 
 				await this.#pause(signal)
 
-				// 3. Final RMSNorm + strip-mined cross-entropy forward & backward.
-				if (uniformReadout) {
-					const uniformCount = seqLen - uniformPrompt
-					const uniformGradScale = uniformScale / uniformCount
-					this.#readoutBackwardPacked(
-						batch,
-						seqLen,
-						batchCount,
-						uniformPrompt,
-						segments,
-						segTargetOffsets,
-						uniformGradScale,
-						wl,
-						detailFloats > 0 ? detailBases : undefined,
-					)
-				} else {
-					for (let b = 0; b < batchCount; b += 1) {
-						const ex = chunk[b]
-						if (ex === undefined) continue
-						const exCount = seqLen - ex.prompt
-						const exScale = ex.scale ?? 1
-						this.#readoutBackward(
-							batch,
-							seqLen,
-							ex.prompt,
-							segments,
-							exScale / exCount,
-							wl,
-							b * seqLen,
-							b * seqLen,
-							4 + b,
-							detailBases[b],
-						)
-					}
-				}
-				this.#flushIfBudgeted(batch, 2 * packedTotal * dimension * vocabulary)
+				// 3. Final RMSNorm + strip-mined cross-entropy forward & backward over active sparse rows.
+				this.#readoutBackwardSparse(
+					batch,
+					packedTotal,
+					activeRows,
+					rowExample,
+					rowDetailOffsets,
+					gatherIndicesOffset,
+					targetsOffset,
+					scalarWeightsBase,
+					wl,
+				)
+				this.#flushIfBudgeted(batch, 2 * activeRows * dimension * vocabulary)
 
 				// 4. Reverse layer sweep with packed segment recomputation.
 				for (let layer = layers - 1; layer >= 0; layer -= 1) {
@@ -1144,10 +1245,18 @@ export class GraphicsBackward implements BackwardInterface {
 					}
 				}
 
-				// 5. Input embedding scatter-add + single scalar readback for all B examples.
+				// 5. Length-guarded input embedding scatter-add + single scalar readback for all B examples.
 				const embSlot = this.#sections.get('top:token_embd')
 				if (embSlot !== undefined && this.#dResidualBuf !== undefined) {
-					this.#scatterEmbeddingGrad(batch, packedTotal, embSlot.offset, wl, 0)
+					this.#scatterEmbeddingGrad(
+						batch,
+						packedTotal,
+						embSlot.offset,
+						wl,
+						0,
+						lengthsOffset,
+						seqLen,
+					)
 				}
 				const scalarBytes = scalarHeaderWords * 4
 				const read = this.#readBatchResult(batch, scalarBytes, fault, detailFloats * 4)
@@ -1188,9 +1297,21 @@ export class GraphicsBackward implements BackwardInterface {
 		const maxSegments = computeRowPasses(0, maxLen, this.#segment)
 		const maxSegLen = Math.max(1, ...maxSegments.map(([start, end]) => end - start))
 		const totalTokens = chunk.reduce((acc, ex) => acc + ex.tokens.length, 0)
+		const spanWeightList = chunk.map((ex) => resolveSpanWeights(ex))
+		const totalWeightFloats = spanWeightList.reduce(
+			(acc, sw) => acc + (sw === undefined ? 0 : sw.count * 2),
+			0,
+		)
 		const { bases: detailBases, floats: detailFloats } = this.#planDetailedSpans(chunk)
 		if (detailFloats > 0) this.#ensureLogprobsBuffer(detailFloats)
-		const wl = this.#ensureWorkspace(maxLen, maxSegLen, maxSegments.length, totalTokens)
+		const wl = this.#ensureWorkspace(
+			maxLen,
+			maxSegLen,
+			maxSegments.length,
+			totalTokens,
+			1,
+			totalWeightFloats,
+		)
 		await this.#preparePrograms()
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		checkSignal(signal, 'The backward pass')
@@ -1198,11 +1319,25 @@ export class GraphicsBackward implements BackwardInterface {
 
 		const tokenUpload = new Uint32Array(totalTokens)
 		const tokenOffsets: number[] = []
+		const weightOffsets: Array<number | undefined> = []
+		const weightUpload = new Float32Array(totalWeightFloats)
+		const wCursor = { offset: 0 }
 		const cursor = { offset: 0 }
-		for (const ex of chunk) {
+		for (let idx = 0; idx < chunk.length; idx += 1) {
+			const ex = chunk[idx]
+			if (ex === undefined) continue
 			tokenOffsets.push(cursor.offset)
 			tokenUpload.set(ex.tokens, cursor.offset)
 			cursor.offset += ex.tokens.length
+			const sw = spanWeightList[idx]
+			if (sw === undefined) {
+				weightOffsets.push(undefined)
+			} else {
+				weightOffsets.push(wCursor.offset)
+				weightUpload.set(sw.gradScales, wCursor.offset)
+				weightUpload.set(sw.lossWeights, wCursor.offset + sw.count)
+				wCursor.offset += sw.count * 2
+			}
 		}
 
 		const fault =
@@ -1224,12 +1359,17 @@ export class GraphicsBackward implements BackwardInterface {
 		const scalarClear = new Float32Array(scalarHeaderWords)
 		this.#batchWork = 0
 		this.#batchDispatches = 0
+		const numStrips = Math.ceil(vocabulary / wl.readout.strip)
+		const scalarWeightsBase = BACKWARD_LIMITS.scalarWords + wl.readout.batch * (4 + numStrips)
 
 		const { scalars, faultWord, logprobs } = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
 				batch.write({ buffer: this.#tokensBuf }, tokenUpload)
 				batch.write({ buffer: this.#scalarBuf }, scalarClear)
+				if (weightUpload.length > 0) {
+					batch.write({ buffer: this.#scalarBuf, offset: scalarWeightsBase * 4 }, weightUpload)
+				}
 				if (this.#pendingZero) {
 					batch.clear(this.#gradBuf)
 					this.#pendingZero = false
@@ -1304,6 +1444,7 @@ export class GraphicsBackward implements BackwardInterface {
 					}
 
 					await this.#pause(signal)
+					const wOff = weightOffsets[idx]
 					this.#readoutBackward(
 						batch,
 						totalLen,
@@ -1315,6 +1456,8 @@ export class GraphicsBackward implements BackwardInterface {
 						0,
 						4 + idx,
 						detailBases[idx],
+						wOff === undefined ? undefined : scalarWeightsBase + wOff,
+						wOff === undefined ? undefined : scalarWeightsBase + wOff + count,
 					)
 					this.#flushIfBudgeted(batch, 2 * totalLen * dimension * vocabulary)
 
@@ -1914,6 +2057,7 @@ export class GraphicsBackward implements BackwardInterface {
 			'rotateBatch',
 			'attendBwd',
 			'scatterEmb',
+			'rows',
 			'scaleCopy',
 			'unitBwd',
 			'convolveBwd',
@@ -1960,7 +2104,11 @@ export class GraphicsBackward implements BackwardInterface {
 				...(moe === undefined ? [] : Object.values<WGSLProgram>(FORWARD_FAMILIES.expert[format])),
 			]),
 		]
-		await Promise.all(programs.map((program) => this.#prepareNamed(program)))
+		for (let offset = 0; offset < programs.length; offset += 8) {
+			await Promise.all(
+				programs.slice(offset, offset + 8).map((program) => this.#prepareNamed(program)),
+			)
+		}
 		this.#programsReady = true
 	}
 
@@ -2149,15 +2297,16 @@ export class GraphicsBackward implements BackwardInterface {
 	): StepReading {
 		const count = example.tokens.length - example.prompt
 		const scale = example.scale ?? 1
+		const meanLoss = (example.weights === undefined ? lossSum / count : lossSum) * scale
 		if (example.detailed === true && logprobs !== undefined && detailBase !== undefined) {
 			const losses = new Float32Array(count)
 			for (let i = 0; i < count; i += 1) {
 				const lp = logprobs[detailBase + i] ?? 0
 				losses[i] = Number.isNaN(lp) ? Number.NaN : Math.max(0, -lp)
 			}
-			return { loss: (lossSum / count) * scale, count, losses }
+			return { loss: meanLoss, count, losses }
 		}
-		return { loss: (lossSum / count) * scale, count }
+		return { loss: meanLoss, count }
 	}
 
 	// Computes contiguous destination float offsets in `#logprobsBuf` for spans requesting `detailed` losses.
@@ -3037,6 +3186,7 @@ export class GraphicsBackward implements BackwardInterface {
 		segmentCount: number,
 		tokensCapacity = totalLen,
 		deltaBatches = 1,
+		extraScalars = 0,
 	): GraphicsWorkLayout {
 		const { architecture } = this.#context
 		const { dimension, layers, width, queries, groups, head, vocabulary, delta } = architecture
@@ -3151,7 +3301,8 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#tokensBuf = this.#createStorageBuffer(this.#tokensCapacity * 4, 'tokens')
 		}
 		const numStrips = Math.ceil(vocabulary / layout.readout.strip)
-		const needScalars = BACKWARD_LIMITS.scalarWords + layout.readout.batch * (4 + numStrips)
+		const needScalars =
+			BACKWARD_LIMITS.scalarWords + layout.readout.batch * (4 + numStrips) + extraScalars
 		if (this.#scalarCapacityFloats < needScalars) {
 			this.#scalarBuf.destroy()
 			this.#scalarCapacityFloats = needScalars
@@ -3622,8 +3773,9 @@ export class GraphicsBackward implements BackwardInterface {
 		return [binding, relByteOffset / 4]
 	}
 
-	// Returns the GPUBuffer for an abstract buffer index (`0..11`, plus extra weight banks `12+`).
+	// Returns the GPUBuffer for an abstract buffer index (`-1`, `0..11`, plus extra weight banks `12+`).
 	#resolveBuffer(index: number): GPUBuffer {
+		if (index === -1 && this.#blockEntryBuf !== undefined) return this.#blockEntryBuf
 		if (index === 0 && this.#workBuf !== undefined) return this.#workBuf
 		if (index === 1 && this.#weightBuffers[0] !== undefined) return this.#weightBuffers[0]
 		if (index === 2) return this.#paramBuf
@@ -3666,6 +3818,8 @@ export class GraphicsBackward implements BackwardInterface {
 				return FORWARD_FAMILIES.expert[selection.format][selection.entry]
 			case 'expertGate':
 				return FORWARD_FAMILIES.expertGate[selection.format][selection.entry]
+			case 'multiplyBitset':
+				return FORWARD_FAMILIES.multiplyBitset[selection.format][selection.entry]
 			case 'copy':
 				return FORWARD_PROGRAMS.copy[selection.entry]
 			case 'attend':
@@ -3684,6 +3838,8 @@ export class GraphicsBackward implements BackwardInterface {
 				return FORWARD_PROGRAMS.adamw[selection.entry]
 			case 'route':
 				return FORWARD_PROGRAMS.route[selection.entry]
+			case 'multiplyLora':
+				return FORWARD_PROGRAMS.multiplyLora[selection.entry]
 			default:
 				return FORWARD_PROGRAMS[selection.program].main
 		}
@@ -6669,24 +6825,35 @@ export class GraphicsBackward implements BackwardInterface {
 		rowBase = 0,
 		scalarIndex = 0,
 		detailBase?: number,
+		gradScalesOffset?: number,
+		lossWeightsOffset?: number,
 	): void {
 		const { layers } = this.#context.architecture
 		const batchSize = wl.readout.batch
 		const statsOffset = BACKWARD_LIMITS.scalarWords
 		const logprobsOffset = BACKWARD_LIMITS.scalarWords + batchSize * 3
+		const weighted = gradScalesOffset !== undefined && lossWeightsOffset !== undefined ? 1 : 0
 
 		for (const [t0, t1] of segments) {
 			const hitStart = Math.max(t0, prompt - 1)
 			const hitEnd = Math.min(t1, totalRows - 1)
 			if (hitEnd <= hitStart) continue
 			const hitCount = hitEnd - hitStart
-			const segDetailBase =
-				detailBase === undefined ? undefined : detailBase + (hitStart - (prompt - 1))
+			const segWeightBase = hitStart - (prompt - 1)
+			const segDetailBase = detailBase === undefined ? undefined : detailBase + segWeightBase
 			this.#copyEntryToWork(batch, layers, rowBase + hitStart, hitCount, wl.residual.input, wl)
 			this.#prepareReadoutNorm(batch, hitCount, wl)
 
 			for (let batchStart = 0; batchStart < hitCount; batchStart += batchSize) {
 				const chunkRows = Math.min(batchSize, hitCount - batchStart)
+				const gsOff =
+					weighted === 1 && gradScalesOffset !== undefined
+						? gradScalesOffset + segWeightBase + batchStart
+						: 0
+				const lwOff =
+					weighted === 1 && lossWeightsOffset !== undefined
+						? lossWeightsOffset + segWeightBase + batchStart
+						: 0
 				this.#dispatchReadoutChunk(
 					batch,
 					chunkRows,
@@ -6700,9 +6867,15 @@ export class GraphicsBackward implements BackwardInterface {
 							logprobsOffset,
 							scalarIndex,
 							rows: chunkRows,
+							gradScalesOffset: gsOff,
+							lossWeightsOffset: lwOff,
+							weighted,
 							...(segDetailBase === undefined ? {} : { detailOffset: segDetailBase + batchStart }),
 						},
 					],
+					gsOff,
+					lwOff,
+					weighted,
 				)
 			}
 
@@ -6711,89 +6884,107 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 	}
 
-	// Runs packed B × L final RMSNorm + strip-mined cross-entropy for examples sharing prompt & scale.
-	#readoutBackwardPacked(
+	// Runs unified final RMSNorm + strip-mined cross-entropy across arbitrary sparse target rows
+	// gathered from blockEntry[layers] and scattered back to #dResidualBuf across B examples.
+	#readoutBackwardSparse(
 		batch: WGSLBatchInterface,
-		seqLen: number,
-		batchCount: number,
-		prompt: number,
-		segments: ReadonlyArray<readonly [start: number, end: number]>,
-		segTargetOffsets: readonly number[],
-		gradScale: number,
+		packedTotal: number,
+		activeRows: number,
+		rowExample: readonly number[],
+		rowDetailOffsets: readonly number[],
+		gatherIndicesOffset: number,
+		targetsOffset: number,
+		scalarWeightsBase: number,
 		wl: GraphicsWorkLayout,
-		detailBases?: ReadonlyArray<number | undefined>,
 	): void {
-		const { layers } = this.#context.architecture
-		const batchSize = wl.readout.batch
-		const baseStats = BACKWARD_LIMITS.scalarWords
-		const baseLogprobs = BACKWARD_LIMITS.scalarWords + batchSize * 3
+		if (activeRows <= 0) return
+		const { dimension, layers } = this.#context.architecture
+		const chunkLimit = Math.max(1, Math.min(wl.readout.batch, wl.segment))
+		const statsBase = BACKWARD_LIMITS.scalarWords
+		const logprobsBase = BACKWARD_LIMITS.scalarWords + wl.readout.batch * 3
+		const state = this.#stateBinding()
+		const tokensBinding: PassBinding = { buffer: 8, offset: 0, size: this.#tokensBuf.size }
+		const entryLayerByteStart = layers * wl.sequence * dimension * 4
+		const entryLayerByteEnd = entryLayerByteStart + packedTotal * dimension * 4
+		const [entryBinding, entryRelByteOff] = buildPassBinding(
+			-1,
+			entryLayerByteStart,
+			entryLayerByteEnd,
+			this.#limits,
+		)
+		const entryFloatOff = entryRelByteOff / 4
+		const dResBinding: PassBinding | undefined =
+			this.#dResidualBuf === undefined
+				? undefined
+				: { buffer: 9, offset: 0, size: this.#dResidualBuf.size }
 
-		for (const [s, [t0, t1]] of segments.entries()) {
-			const hitStart = Math.max(t0, prompt - 1)
-			const hitEnd = Math.min(t1, seqLen - 1)
-			if (hitEnd <= hitStart) continue
-			const hitLen = hitEnd - hitStart
-			const packedHits = batchCount * hitLen
-			const segTargetOffset = segTargetOffsets[s] ?? 0
-			this.#copyEntryBatchToWork(
+		for (let rowStart = 0; rowStart < activeRows; rowStart += chunkLimit) {
+			const chunkRows = Math.min(chunkLimit, activeRows - rowStart)
+			this.#dispatchBackwardPass(
 				batch,
-				layers,
-				hitStart,
-				hitLen,
-				batchCount,
-				seqLen,
-				wl.residual.input,
-				wl,
+				'rows',
+				'gather',
+				[entryBinding, tokensBinding, state],
+				[entryFloatOff, wl.residual.input, gatherIndicesOffset + rowStart, chunkRows, dimension],
+				computePassGroups(Math.ceil((chunkRows * dimension) / PASS_WORKGROUP), this.#limits),
 			)
-			this.#prepareReadoutNorm(batch, packedHits, wl)
+			this.#prepareReadoutNorm(batch, chunkRows, wl)
 
-			for (let batchStart = 0; batchStart < packedHits; batchStart += batchSize) {
-				const chunkRows = Math.min(batchSize, packedHits - batchStart)
-				const finalizeSlices: Array<{
-					readonly statsOffset: number
-					readonly logprobsOffset: number
-					readonly scalarIndex: number
-					readonly rows: number
-					readonly detailOffset?: number
-				}> = []
-				const firstExample = Math.floor(batchStart / hitLen)
-				const lastExample = Math.floor((batchStart + chunkRows - 1) / hitLen)
-				for (let b = firstExample; b <= lastExample; b += 1) {
-					const lo = Math.max(batchStart, b * hitLen)
-					const hi = Math.min(batchStart + chunkRows, (b + 1) * hitLen)
-					if (hi <= lo) continue
-					const rel = lo - batchStart
-					const exDetailBase = detailBases?.[b]
-					finalizeSlices.push({
-						statsOffset: baseStats + rel * 3,
-						logprobsOffset: baseLogprobs + rel,
-						scalarIndex: 4 + b,
-						rows: hi - lo,
-						...(exDetailBase === undefined
-							? {}
-							: { detailOffset: exDetailBase + (hitStart - (prompt - 1)) + (lo - b * hitLen) }),
-					})
+			const finalizeSlices: Array<{
+				readonly statsOffset: number
+				readonly logprobsOffset: number
+				readonly scalarIndex: number
+				rows: number
+				readonly gradScalesOffset: number
+				readonly lossWeightsOffset: number
+				readonly weighted: number
+				readonly detailOffset?: number
+			}> = []
+			for (let pos = rowStart; pos < rowStart + chunkRows; pos += 1) {
+				const b = rowExample[pos] ?? 0
+				const last = finalizeSlices[finalizeSlices.length - 1]
+				if (last !== undefined && last.scalarIndex === 4 + b) {
+					last.rows += 1
+					continue
 				}
-				this.#dispatchReadoutChunk(
-					batch,
-					chunkRows,
-					batchStart,
-					segTargetOffset + batchStart,
-					gradScale,
-					wl,
-					finalizeSlices,
-				)
+				const rel = pos - rowStart
+				const detailOff = rowDetailOffsets[pos] ?? -1
+				finalizeSlices.push({
+					statsOffset: statsBase + rel * 3,
+					logprobsOffset: logprobsBase + rel,
+					scalarIndex: 4 + b,
+					rows: 1,
+					gradScalesOffset: scalarWeightsBase + pos,
+					lossWeightsOffset: scalarWeightsBase + activeRows + pos,
+					weighted: 1,
+					...(detailOff >= 0 ? { detailOffset: detailOff } : {}),
+				})
 			}
 
-			this.#finishReadoutNorm(batch, packedHits, wl)
-			this.#copyWorkToDResBatch(
+			this.#dispatchReadoutChunk(
 				batch,
-				wl.residual.gradients.output,
-				hitStart,
-				hitLen,
-				batchCount,
-				seqLen,
+				chunkRows,
+				0,
+				targetsOffset + rowStart,
+				0,
+				wl,
+				finalizeSlices,
+				scalarWeightsBase + rowStart,
+				scalarWeightsBase + activeRows + rowStart,
+				1,
 			)
+
+			this.#finishReadoutNorm(batch, chunkRows, wl)
+			if (dResBinding !== undefined) {
+				this.#dispatchBackwardPass(
+					batch,
+					'rows',
+					'scatter',
+					[state, tokensBinding, dResBinding],
+					[wl.residual.gradients.output, 0, gatherIndicesOffset + rowStart, chunkRows, dimension],
+					computePassGroups(Math.ceil((chunkRows * dimension) / PASS_WORKGROUP), this.#limits),
+				)
+			}
 		}
 	}
 
@@ -6857,8 +7048,14 @@ export class GraphicsBackward implements BackwardInterface {
 			readonly logprobsOffset: number
 			readonly scalarIndex: number
 			readonly rows: number
+			readonly gradScalesOffset: number
+			readonly lossWeightsOffset: number
+			readonly weighted: number
 			readonly detailOffset?: number
 		}>,
+		gradScalesOffset: number,
+		lossWeightsOffset: number,
+		weighted: number,
 	): void {
 		const { dimension, vocabulary } = this.#context.architecture
 		const state = this.#stateBinding()
@@ -6934,6 +7131,9 @@ export class GraphicsBackward implements BackwardInterface {
 						peaksOffset,
 						numStrips,
 						stripIndex,
+						gradScalesOffset,
+						lossWeightsOffset,
+						weighted,
 					],
 					computePassGroups(chunkRows, this.#limits),
 				)
@@ -6954,6 +7154,9 @@ export class GraphicsBackward implements BackwardInterface {
 						v0,
 						v0 === 0 ? 1 : 0,
 						readFloatBits(gradScale),
+						gradScalesOffset,
+						lossWeightsOffset,
+						weighted,
 					],
 					computePassGroups(chunkRows, this.#limits),
 				)
@@ -6978,6 +7181,9 @@ export class GraphicsBackward implements BackwardInterface {
 					0,
 					0,
 					readFloatBits(gradScale),
+					slice.gradScalesOffset,
+					slice.lossWeightsOffset,
+					slice.weighted,
 				],
 				[1, 1, 1],
 			)
@@ -7016,6 +7222,9 @@ export class GraphicsBackward implements BackwardInterface {
 						peaksOffset,
 						numStrips,
 						stripIndex,
+						gradScalesOffset,
+						lossWeightsOffset,
+						weighted,
 					],
 					computePassGroups(Math.ceil((chunkRows * stripPairs) / PASS_WORKGROUP), this.#limits),
 				)
@@ -7050,6 +7259,9 @@ export class GraphicsBackward implements BackwardInterface {
 						v0,
 						0,
 						readFloatBits(gradScale),
+						gradScalesOffset,
+						lossWeightsOffset,
+						weighted,
 					],
 					computePassGroups(Math.ceil((chunkRows * vRows) / PASS_WORKGROUP), this.#limits),
 				)
@@ -8841,6 +9053,8 @@ export class GraphicsBackward implements BackwardInterface {
 		embGradOffset: number,
 		_wl: GraphicsWorkLayout,
 		tokenOffset = 0,
+		lengthsOffset = 0,
+		seqLen = 0,
 	): void {
 		const { dimension, vocabulary } = this.#context.architecture
 		if (this.#dResidualBuf === undefined) return
@@ -8873,7 +9087,7 @@ export class GraphicsBackward implements BackwardInterface {
 				{ buffer: 8, offset: 0, size: this.#tokensBuf.size },
 				{ buffer: 3, offset: 0, size: this.#gradBuf.size },
 			],
-			[0, embGradOffset, totalLen, dimension, tokenOffset],
+			[0, embGradOffset, totalLen, dimension, tokenOffset, lengthsOffset, seqLen],
 			gx <= this.#limits.groups ? [gx, stripes, 1] : computePassGroups(gx, this.#limits),
 		)
 	}

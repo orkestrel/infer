@@ -1,6 +1,6 @@
 import type { JSONSchema } from '@orkestrel/contract'
 import type { SchemaDocument } from '@src/core'
-import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
+import { admitValue, attempt, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
 import {
 	captureError,
 	filterMatrixDistinct,
@@ -599,5 +599,124 @@ describe('SchemaMask matrix', () => {
 		expect(
 			scanMatrixUnlisted(matrix, 'construct', [...SCHEMA_MASK_CONSTRUCTS, 'missing']).length,
 		).toBeGreaterThan(0)
+	})
+})
+
+describe('SchemaMask LCP and number cache key differential oracle', () => {
+	it('matches brute-force advance() across unbounded/bounded numbers, e308 exponent guard, shared-prefix tokens, multibyte UTF-8, and >256 LRU eviction', () => {
+		const extraPieces = [
+			'12',
+			'123',
+			'12a',
+			'.5',
+			'.5,',
+			'99',
+			'10.',
+			'e308,',
+			'E+300',
+			'e-5',
+			'😀',
+			'😀"',
+			'{"u":',
+			'"u":',
+			'"i":',
+			'"b":',
+		]
+		const base = buildByteTable()
+		const extraStrings = extraPieces.map((piece) =>
+			Array.from(UTF8_ENCODER.encode(piece), (byte) => base[byte] ?? '').join(''),
+		)
+		const tokens = [...base, ...extraStrings, '<|im_end|>']
+		const eosId = tokens.length - 1
+		const types = tokens.map((_, index) =>
+			index === eosId ? TOKEN_TYPES.control : TOKEN_TYPES.normal,
+		)
+		const tokenizer = new Tokenizer({
+			tokens,
+			types,
+			merges: [],
+			patterns: [],
+			end: eosId,
+			ends: [eosId],
+		})
+		const schema: JSONSchema = {
+			type: 'object',
+			properties: {
+				u: { type: 'number' },
+				i: { type: 'integer' },
+				b: { type: 'number', minimum: 10, exclusiveMaximum: 100 },
+				s: { type: 'string' },
+			},
+			required: ['u', 'i', 'b', 's'],
+			additionalProperties: false,
+		}
+		const mask = new SchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer })
+		const vocab = tokens.length
+
+		const s0 = mask.clear()
+		const sU = Array.from(UTF8_ENCODER.encode('{"u":')).reduce(
+			(st, byte) => mask.advance(st, byte),
+			s0,
+		)
+		const afterU = Array.from(UTF8_ENCODER.encode('123,"i":')).reduce(
+			(st, byte) => mask.advance(st, byte),
+			sU,
+		)
+		const afterB = Array.from(UTF8_ENCODER.encode('42,"b":')).reduce(
+			(st, byte) => mask.advance(st, byte),
+			afterU,
+		)
+		const afterS = Array.from(UTF8_ENCODER.encode('55,"s":"hi')).reduce(
+			(st, byte) => mask.advance(st, byte),
+			afterB,
+		)
+		// Exercise > 256 distinct states before verifying states across the LRU eviction boundary.
+		for (let k = 100; k < 370; k += 1) {
+			const st = Array.from(UTF8_ENCODER.encode(String(k).slice(0, 2))).reduce(
+				(cur, byte) => mask.advance(cur, byte),
+				afterB,
+			)
+			mask.bitset(st, vocab)
+		}
+
+		const probes = [
+			[sU, ''],
+			[sU, '-'],
+			[sU, '0'],
+			[sU, '-0'],
+			[sU, '12'],
+			[sU, '99'],
+			[sU, '12.'],
+			[sU, '12.3'],
+			[sU, '1234567890123456789012'],
+			[sU, '12345678901234567890123'],
+			[sU, '123456789012345678901234'],
+			[afterU, ''],
+			[afterU, '-0'],
+			[afterU, '1234567890123456789012'],
+			[afterB, ''],
+			[afterB, '9'],
+			[afterB, '10.'],
+			[afterS, ''],
+			[afterS, '"'],
+		] as const
+
+		const mismatches = probes.flatMap(([baseState, suffix]) => {
+			const targetState = Array.from(UTF8_ENCODER.encode(suffix)).reduce(
+				(cur, byte) => mask.advance(cur, byte),
+				baseState,
+			)
+			const packed = requireValue(mask.bitset(targetState, vocab), 'oracle bitset')
+			const oracle = Array.from(
+				{ length: vocab },
+				(_, id) => attempt(() => mask.advance(targetState, id)).success,
+			)
+			const got = Array.from(
+				{ length: vocab },
+				(_, id) => (((packed[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 1,
+			)
+			return JSON.stringify(got) === JSON.stringify(oracle) ? [] : [suffix]
+		})
+		expect(mismatches).toStrictEqual([])
 	})
 })

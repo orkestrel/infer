@@ -63,7 +63,12 @@ export class SchemaMask implements SchemaMaskInterface {
 	readonly #forced = new Map<string, readonly number[] | undefined>()
 	#vocabulary = 0
 	#pieces: ReadonlyArray<Uint8Array | undefined> = []
-	#buckets: ReadonlyArray<readonly number[]> = []
+	#sortedPieces: ReadonlyArray<{
+		readonly bytes: Uint8Array
+		readonly ids: readonly number[]
+	}> = []
+	#lcp = new Uint32Array(0)
+	#hasLargeExpToken = false
 	#byteTokens = new Int32Array(256).fill(-1)
 
 	/**
@@ -220,11 +225,21 @@ export class SchemaMask implements SchemaMaskInterface {
 		if (this.#vocabulary !== vocabulary) {
 			this.#indexVocabulary(vocabulary)
 		}
-		const cached = this.#cache.get(state.key)
-		const bitmask = cached ?? this.#computeBitmask(state)
-		if (cached === undefined) {
-			this.#cache.set(state.key, bitmask)
+		const cacheKey = this.#bitmaskCacheKey(state)
+		const cached = this.#cache.get(cacheKey)
+		if (cached !== undefined) {
+			this.#cache.delete(cacheKey)
+			this.#cache.set(cacheKey, cached)
+			return cached
 		}
+		const bitmask = this.#computeBitmask(state)
+		if (this.#cache.size >= 256) {
+			const oldest = this.#cache.keys().next()
+			if (oldest.done !== true && oldest.value !== undefined) {
+				this.#cache.delete(oldest.value)
+			}
+		}
+		this.#cache.set(cacheKey, bitmask)
 		return bitmask
 	}
 
@@ -302,7 +317,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		return result
 	}
 
-	// Builds cached token byte pieces and first-byte buckets for a vocabulary size.
+	// Builds cached token byte pieces and UTF-8 byte-sorted LCP index for a vocabulary size.
 	#indexVocabulary(vocabulary: number): void {
 		this.#cache.clear()
 		this.#forced.clear()
@@ -311,23 +326,45 @@ export class SchemaMask implements SchemaMaskInterface {
 			{ length: vocabulary },
 			() => undefined,
 		)
-		const buckets: number[][] = Array.from({ length: 256 }, () => [])
+		const byText = new Map<string, { readonly bytes: Uint8Array; readonly ids: number[] }>()
 		const byteTokens = new Int32Array(256).fill(-1)
+		const largeExpPattern = /[eE]\+?0*(?:2[89][0-9]|[3-9][0-9]{2}|[1-9][0-9]{3})/u
+		const flags = { hasLargeExp: false }
 		for (let id = 0; id < vocabulary; id += 1) {
 			if (this.#endsSet.has(id) || this.#specials.has(id)) continue
 			const bytes = this.#readTokenBytes(id)
 			if (bytes === undefined || bytes.length === 0) continue
 			pieces[id] = bytes
+			const rawKey = Array.from(bytes, (b) => String.fromCharCode(b)).join('')
+			if (!flags.hasLargeExp && largeExpPattern.test(rawKey)) {
+				flags.hasLargeExp = true
+			}
+			const group = byText.get(rawKey)
+			if (group === undefined) {
+				byText.set(rawKey, { bytes, ids: [id] })
+			} else {
+				group.ids.push(id)
+			}
 			const lead = bytes[0]
-			if (lead !== undefined) {
-				buckets[lead]?.push(id)
-				if (bytes.length === 1 && byteTokens[lead] === -1) {
-					byteTokens[lead] = id
-				}
+			if (lead !== undefined && bytes.length === 1 && byteTokens[lead] === -1) {
+				byteTokens[lead] = id
+			}
+		}
+		const sorted = Array.from(byText.values()).sort((a, b) =>
+			SchemaMask.#compareTokenBytes(a.bytes, b.bytes),
+		)
+		const lcp = new Uint32Array(sorted.length)
+		for (let i = 1; i < sorted.length; i += 1) {
+			const prev = sorted[i - 1]?.bytes
+			const curr = sorted[i]?.bytes
+			if (prev !== undefined && curr !== undefined) {
+				lcp[i] = computeCommonPrefixBytes([prev, curr])?.length ?? 0
 			}
 		}
 		this.#pieces = pieces
-		this.#buckets = buckets
+		this.#sortedPieces = sorted
+		this.#lcp = lcp
+		this.#hasLargeExpToken = flags.hasLargeExp
 		this.#byteTokens = byteTokens
 	}
 
@@ -341,7 +378,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		return result.success ? result.value : undefined
 	}
 
-	// Computes the Uint32Array valid-token bitmask for one grammar state using first-byte buckets.
+	// Computes the Uint32Array valid-token bitmask for one grammar state over byte-sorted LCP pieces.
 	#computeBitmask(state: SchemaMaskState): Uint32Array {
 		const words = new Uint32Array(Math.ceil(this.#vocabulary / 32))
 		if (state.accepted) {
@@ -353,25 +390,101 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 		}
 		if (state.threads.length === 0) return words
-		for (let byte = 0; byte < 256; byte += 1) {
-			const bucket = this.#buckets[byte]
-			if (bucket === undefined || bucket.length === 0) continue
-			const afterFirst = this.#stepByte(state.threads, byte)
-			if (afterFirst.length === 0) continue
-			for (let index = 0; index < bucket.length; index += 1) {
-				const tokenId = bucket[index]
-				if (tokenId === undefined) continue
-				const bytes = this.#pieces[tokenId]
-				if (bytes === undefined) continue
-				const allowed =
-					bytes.length === 1 ? true : this.#stepBytesFrom(afterFirst, bytes, 1).length > 0
-				if (allowed) {
-					const wordIndex = tokenId >>> 5
-					words[wordIndex] = (words[wordIndex] ?? 0) | (1 << (tokenId & 31))
-				}
+		const stack: Array<readonly MaskThread[]> = [state.threads]
+		const cursor = { valid: 0, fail: Number.POSITIVE_INFINITY }
+		const sorted = this.#sortedPieces
+		const lcp = this.#lcp
+		for (let i = 0; i < sorted.length; i += 1) {
+			const common = lcp[i] ?? 0
+			if (common >= cursor.fail) continue
+			const entry = sorted[i]
+			if (entry === undefined) continue
+			const bytes = entry.bytes
+			const startDepth = Math.min(common, cursor.valid)
+			const matched = this.#advanceLcpPiece(stack, startDepth, bytes)
+			if (matched < bytes.length) {
+				cursor.valid = matched
+				cursor.fail = matched + 1
+				continue
+			}
+			cursor.valid = bytes.length
+			cursor.fail = Number.POSITIVE_INFINITY
+			for (const tokenId of entry.ids) {
+				const wordIndex = tokenId >>> 5
+				words[wordIndex] = (words[wordIndex] ?? 0) | (1 << (tokenId & 31))
 			}
 		}
 		return words
+	}
+
+	// Advances cached LCP thread stack across `bytes[startDepth..]` and returns matched depth.
+	#advanceLcpPiece(
+		stack: Array<readonly MaskThread[]>,
+		startDepth: number,
+		bytes: Uint8Array,
+	): number {
+		for (let d = startDepth; d < bytes.length; d += 1) {
+			const prev = stack[d]
+			const byte = bytes[d]
+			if (prev === undefined || byte === undefined) return d
+			const next = this.#stepByte(prev, byte)
+			if (next.length === 0) return d
+			stack[d + 1] = next
+		}
+		return bytes.length
+	}
+
+	// Renders a canonical bitmask cache key collapsing equivalent unbounded number prefixes.
+	#bitmaskCacheKey(state: SchemaMaskState): string {
+		const threadKeys: string[] = []
+		for (const thread of state.threads) {
+			const frameKeys: string[] = []
+			for (const frame of thread.frames) {
+				frameKeys.push(this.#renderBitmaskFrameKey(frame))
+			}
+			threadKeys.push(frameKeys.join('/'))
+		}
+		return `${state.accepted ? '1' : '0'}:${threadKeys.join('|')}`
+	}
+
+	// Renders one stack frame key for bitmask lookup while keeping `state.key` & `force()` exact.
+	#renderBitmaskFrameKey(frame: MaskFrame): string {
+		if (frame.phase !== 'number') return SchemaMask.#renderFrameKey(frame)
+		const rawNode = frame.node === -1 ? undefined : this.#grammar.nodes[frame.node]
+		const unbounded =
+			rawNode === undefined ||
+			(rawNode.form === 'number' && rawNode.min === undefined && rawNode.max === undefined)
+		const integer = rawNode !== undefined && rawNode.form === 'number' ? rawNode.integer : false
+		if (
+			!unbounded ||
+			frame.text.includes('e') ||
+			frame.text.includes('E') ||
+			(!integer && this.#hasLargeExpToken)
+		) {
+			return SchemaMask.#renderFrameKey(frame)
+		}
+		const phase = SchemaMask.#classifyUnboundedNumberPhase(frame.text)
+		const rem = 24 - frame.text.length
+		return `n${frame.node}:${phase}:${rem}`
+	}
+
+	// Compares two raw token byte slices lexicographically by unsigned byte order.
+	static #compareTokenBytes(left: Uint8Array, right: Uint8Array): number {
+		const limit = Math.min(left.length, right.length)
+		for (let index = 0; index < limit; index += 1) {
+			const diff = (left[index] ?? 0) - (right[index] ?? 0)
+			if (diff !== 0) return diff
+		}
+		return left.length - right.length
+	}
+
+	// Classifies an exponent-free unbounded number prefix into its finite automaton phase.
+	static #classifyUnboundedNumberPhase(text: string): string {
+		if (text === '') return 'empty'
+		if (text === '-') return 'sign'
+		if (text === '0' || text === '-0') return 'zero'
+		if (text.endsWith('.')) return 'point'
+		return text.includes('.') ? 'fraction' : 'whole'
 	}
 
 	// Steps threads through all bytes of a token piece.

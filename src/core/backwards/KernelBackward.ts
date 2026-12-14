@@ -113,6 +113,7 @@ import {
 	resolveAdapterTargets,
 	resolveArchitectureScales,
 	resolveSectionTargets,
+	resolveSpanWeights,
 	scaleSlice,
 	selectLisaLayers,
 	sliceMatrixRuns,
@@ -339,6 +340,7 @@ export class KernelBackward implements BackwardInterface {
 		const { architecture, limit } = this.#context
 		const { dimension, layers, vocabulary, delta } = architecture
 		checkTokenSpan(example, limit, vocabulary)
+		const spanWeights = resolveSpanWeights(example)
 		const tokens = example.tokens
 		const totalLen = tokens.length
 		const prompt = example.prompt
@@ -407,6 +409,8 @@ export class KernelBackward implements BackwardInterface {
 			segments,
 			gradScale,
 			tokenLosses,
+			spanWeights?.gradScales,
+			spanWeights?.lossWeightsF64,
 		)
 
 		// Reverse layer sweep with single-block segment recomputation.
@@ -441,10 +445,11 @@ export class KernelBackward implements BackwardInterface {
 			}
 		}
 
+		const meanLoss = (spanWeights === undefined ? lossSum / count : lossSum) * scale
 		if (example.detailed === true && tokenLosses !== undefined) {
-			return { loss: (lossSum / count) * scale, count, losses: tokenLosses }
+			return { loss: meanLoss, count, losses: tokenLosses }
 		}
-		return { loss: (lossSum / count) * scale, count }
+		return { loss: meanLoss, count }
 	}
 
 	/**
@@ -2763,6 +2768,8 @@ export class KernelBackward implements BackwardInterface {
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
 		gradScale: number,
 		tokenLosses?: Float32Array,
+		gradScales?: Float32Array,
+		lossWeights?: Float64Array,
 	): number {
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
 		const { strict, memory, module } = this.#context
@@ -2891,9 +2898,14 @@ export class KernelBackward implements BackwardInterface {
 					const lz = (maxVal[r] ?? 0) + Math.log(sumExp[r] ?? 1)
 					logZ[r] = lz
 					const tokenCe = lz - (targetLogit[r] ?? 0)
-					lossSum += tokenCe
+					const targetIndex = hitStart + batch + r - (prompt - 1)
+					if (lossWeights === undefined) {
+						lossSum += tokenCe
+					} else {
+						const lw = lossWeights[targetIndex] ?? 0
+						if (lw > 0) lossSum += lw * tokenCe
+					}
 					if (tokenLosses !== undefined) {
-						const targetIndex = hitStart + batch + r - (prompt - 1)
 						tokenLosses[targetIndex] = Number.isNaN(tokenCe) ? Number.NaN : Math.max(0, tokenCe)
 					}
 				}
@@ -2945,12 +2957,18 @@ export class KernelBackward implements BackwardInterface {
 						const rowOff = activations + logits + r * vRows
 						if (!singleStrip) scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = tokens[hitStart + batch + r + 1] ?? 0
-						const lz = logZ[r] ?? 0
-						for (let c = 0; c < vRows; c += 1) {
-							const diff = (view[rowOff + c] ?? 0) - lz
-							const prob = strict ? exponentiate(diff) : Math.exp(diff)
-							const indicator = v0 + c === targetId ? 1 : 0
-							view[rowOff + c] = Math.fround(gradScale * inverseLogitScale * (prob - indicator))
+						const targetIndex = hitStart + batch + r - (prompt - 1)
+						const rowScale = gradScales === undefined ? gradScale : (gradScales[targetIndex] ?? 0)
+						if (rowScale === 0) {
+							view.fill(0, rowOff, rowOff + vRows)
+						} else {
+							const lz = logZ[r] ?? 0
+							for (let c = 0; c < vRows; c += 1) {
+								const diff = (view[rowOff + c] ?? 0) - lz
+								const prob = strict ? exponentiate(diff) : Math.exp(diff)
+								const indicator = v0 + c === targetId ? 1 : 0
+								view[rowOff + c] = Math.fround(rowScale * inverseLogitScale * (prob - indicator))
+							}
 						}
 					}
 					if (readoutOverride !== undefined) {

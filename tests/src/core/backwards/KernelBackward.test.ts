@@ -1243,4 +1243,143 @@ describe('KernelBackward', () => {
 		)
 		expect(Array.from(normCau.values)).toStrictEqual(Array.from(normStd.values))
 	})
+
+	it('honors Option-A TokenSpan.weights for gradients, zero-weight masking, detailed losses, extreme ratios, and validation', async () => {
+		const base = buildTinyBase()
+		const ref = await createConfiguredBackward(base, 16, {
+			mode: 'adapter',
+			segment: 64,
+			adapter: { rank: 4, alpha: 8, seed: 11 },
+		})
+		const dut = await createConfiguredBackward(base, 16, {
+			mode: 'adapter',
+			segment: 64,
+			adapter: { rank: 4, alpha: 8, seed: 11 },
+		})
+		onTestFinished(async () => {
+			await ref.backward.destroy()
+			await ref.options.executor.destroy()
+			await dut.backward.destroy()
+			await dut.options.executor.destroy()
+		})
+
+		await runBackwardSteps(ref.backward, LLAMA_SPAN, 1, 1, 5e-2)
+		await runBackwardSteps(dut.backward, LLAMA_SPAN, 1, 1, 5e-2)
+
+		// Uniform constant weights match unweighted accumulate.
+		const targetCount = LLAMA_SPAN.tokens.length - LLAMA_SPAN.prompt
+		const uniformWeights = new Float32Array(targetCount).fill(3.25)
+		await ref.backward.zero()
+		await dut.backward.zero()
+		const refUnweighted = await ref.backward.accumulate({ ...LLAMA_SPAN, detailed: true })
+		const dutUniform = await dut.backward.accumulate({
+			...LLAMA_SPAN,
+			detailed: true,
+			weights: uniformWeights,
+		})
+		expect(dutUniform.count).toBe(refUnweighted.count)
+		expect(Math.abs(dutUniform.loss - refUnweighted.loss)).toBeLessThanOrEqual(1e-6)
+		expect(dutUniform.losses).toStrictEqual(refUnweighted.losses)
+		const refGradsUniform = await probeBackwardGradients(ref.backward, LLAMA_SPAN)
+		const dutGradsUniform = await probeBackwardGradients(dut.backward, {
+			...LLAMA_SPAN,
+			weights: uniformWeights,
+		})
+		const maxUniformDiff = refGradsUniform.reduce((worst, state, idx) => {
+			const other = requireValue(dutGradsUniform[idx], 'matching uniform grad')
+			return state.first.reduce(
+				(inner, val, elem) => Math.max(inner, Math.abs(val - (other.first[elem] ?? 0))),
+				worst,
+			)
+		}, 0)
+		expect(maxUniformDiff).toBeLessThanOrEqual(1e-6)
+
+		// Central finite differences match upweighted + zero-masked target spans.
+		const sparseWeights = Float32Array.of(0.1, 0, 8.5, 0, 0.4, 0)
+		const weightedSpan = { ...LLAMA_SPAN, weights: sparseWeights, detailed: true }
+		const fdReport = await checkKernelFiniteDiff(dut.backward, weightedSpan, 1e-3, 3)
+		expect(fdReport.cosine).toBeGreaterThanOrEqual(0.9999)
+		await dut.backward.zero()
+		const weightedReading = await dut.backward.accumulate(weightedSpan)
+		expect(weightedReading.count).toBe(targetCount)
+		const rawLosses = requireValue(weightedReading.losses, 'detailed weighted losses')
+		const unmaskedLosses = requireValue(refUnweighted.losses, 'detailed unweighted losses')
+		expect(rawLosses).toHaveLength(targetCount)
+		expect(rawLosses.every((v) => Number.isFinite(v) && v >= 0)).toBe(true)
+		expect(Array.from(rawLosses)).toStrictEqual(Array.from(unmaskedLosses))
+
+		// Single-slot weight matches an all-zero-except-slot weighting and ignores masked tokens.
+		await ref.backward.zero()
+		await dut.backward.zero()
+		const slotTwoOne = await ref.backward.accumulate({
+			...LLAMA_SPAN,
+			weights: Float32Array.of(0, 0, 1, 0, 0, 0),
+		})
+		const slotTwoHundred = await dut.backward.accumulate({
+			...LLAMA_SPAN,
+			weights: Float32Array.of(0, 0, 100, 0, 0, 0),
+		})
+		expect(Math.abs(slotTwoOne.loss - slotTwoHundred.loss)).toBeLessThanOrEqual(1e-6)
+		const refSingleGrads = await probeBackwardGradients(ref.backward, {
+			...LLAMA_SPAN,
+			weights: Float32Array.of(0, 0, 1, 0, 0, 0),
+		})
+		const dutSingleGrads = await probeBackwardGradients(dut.backward, {
+			...LLAMA_SPAN,
+			weights: Float32Array.of(0, 0, 100, 0, 0, 0),
+		})
+		const maxSingleDiff = refSingleGrads.reduce((worst, state, idx) => {
+			const other = requireValue(dutSingleGrads[idx], 'matching single-slot grad')
+			return state.first.reduce(
+				(inner, val, elem) => Math.max(inner, Math.abs(val - (other.first[elem] ?? 0))),
+				worst,
+			)
+		}, 0)
+		expect(maxSingleDiff).toBe(0)
+
+		// Negative scale combines cleanly with weights to cancel gradients exactly.
+		await dut.backward.zero()
+		const posWeighted = await dut.backward.accumulate({
+			...LLAMA_SPAN,
+			scale: 1.5,
+			weights: sparseWeights,
+		})
+		const negWeighted = await dut.backward.accumulate({
+			...LLAMA_SPAN,
+			scale: -1.5,
+			weights: sparseWeights,
+		})
+		expect(Math.abs(posWeighted.loss + negWeighted.loss)).toBeLessThanOrEqual(1e-6)
+		const canceledNorm = await dut.backward.step({
+			step: 3,
+			rate: 1e-3,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		expect(canceledNorm).toBeLessThanOrEqual(1e-6)
+
+		// Extreme dynamic range (subnormal 1e-40 alongside 1e37) stays finite.
+		await dut.backward.zero()
+		const extremeReading = await dut.backward.accumulate({
+			...LLAMA_SPAN,
+			weights: Float32Array.of(1e-40, 0, 1e37, 1e-40, 0, 0),
+		})
+		expect(Number.isFinite(extremeReading.loss)).toBe(true)
+
+		await expect(
+			dut.backward.accumulate({ ...LLAMA_SPAN, weights: Float32Array.of(1, 2) }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			dut.backward.accumulate({ ...LLAMA_SPAN, weights: new Float32Array(targetCount) }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			dut.backward.accumulate({
+				...LLAMA_SPAN,
+				weights: Float32Array.of(1, -1, 1, 1, 1, 1),
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
 })

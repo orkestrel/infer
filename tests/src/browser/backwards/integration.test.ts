@@ -32,6 +32,7 @@ import {
 	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
+	buildTinyUntiedBase,
 	buildTokenizerJSON,
 	createBackboneOptions,
 	pickKernelBackwardOptions,
@@ -540,7 +541,10 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			context: options.context,
 			weights: options.weights,
 		})
-		onTestFinished(() => backward.destroy())
+		onTestFinished(async () => {
+			await backward.destroy()
+			device.destroy()
+		})
 
 		// Unconfigured refusal
 		await expect(backward.zero()).rejects.toMatchObject({ code: 'ARGUMENT' })
@@ -597,7 +601,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 
 	it('catches planted negative controls on WGSL AdamW bias correction and norm clipping', async () => {
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const total = 16
 		const params = Float32Array.from({ length: total }, (_, i) => (i - 8) * 0.1)
 		const grads = Float32Array.from({ length: total }, () => 2.5)
@@ -667,6 +670,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			bFirst.destroy()
 			bSecond.destroy()
 			bScalars.destroy()
+			device.destroy()
 		})
 		const [sNorm, sRed, sGood, sNoClip, sNoBias] = await Promise.all([
 			session.prepare(FORWARD_PROGRAMS.adamw.norm),
@@ -961,7 +965,10 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			context: options.context,
 			weights: options.weights,
 		})
-		onTestFinished(() => backward.destroy())
+		onTestFinished(async () => {
+			await backward.destroy()
+			device.destroy()
+		})
 		await backward.configure({
 			mode: 'adapter',
 			segment: 4,
@@ -1026,7 +1033,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 
 	it('matches lossStrip through shifted f16 lossCache across multiple strips', async () => {
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const rows = 4
 		const stripWidth = 32
 		const numStrips = 2
@@ -1055,6 +1061,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			stripAccumBuf.destroy()
 			cacheAccumBuf.destroy()
 			cacheBuf.destroy()
+			device.destroy()
 		})
 		device.queue.writeBuffer(tokenBuf, 0, targets)
 		const [sStripStats, sStripFin, sStripGrad, sCacheStats, sCacheGrad] = await Promise.all([
@@ -1098,6 +1105,9 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				s * stripWidth,
 				s === 0 ? 1 : 0,
 				readFloatBits(gradScale),
+				0,
+				0,
+				0,
 			]
 			const cacheBindings = [
 				{ buffer: 0, offset: 0, size: cacheStateBuf.size },
@@ -1105,7 +1115,16 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
 				{ buffer: 3, offset: 0, size: cacheBuf.size },
 			] as const
-			const cacheParams = [...stripParams, vocabPairs, peaksOffset, numStrips, s]
+			const cacheParams = [
+				...stripParams.slice(0, 10),
+				vocabPairs,
+				peaksOffset,
+				numStrips,
+				s,
+				0,
+				0,
+				0,
+			]
 			const batch = session.batch()
 			batch.encode(
 				sStripStats.bind(
@@ -1167,6 +1186,9 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				0,
 				0,
 				readFloatBits(gradScale),
+				0,
+				0,
+				0,
 			]
 			const stripGradParams = [
 				0,
@@ -1179,8 +1201,20 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				s * stripWidth,
 				0,
 				readFloatBits(gradScale),
+				0,
+				0,
+				0,
 			]
-			const cacheGradParams = [...stripGradParams, vocabPairs, peaksOffset, numStrips, s]
+			const cacheGradParams = [
+				...stripGradParams.slice(0, 10),
+				vocabPairs,
+				peaksOffset,
+				numStrips,
+				s,
+				0,
+				0,
+				0,
+			]
 			const batch = session.batch()
 			batch.encode(
 				sStripFin.bind(
@@ -1253,7 +1287,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			{ features: { f16: true } },
 			'The shader-f16 parity check',
 		)
-		onTestFinished(() => f16Device.destroy())
 		expect(f16Device.features.has('shader-f16')).toBe(true)
 		expect(readShaderFeatures(f16Device, false, { f16: true }).f16).toBe(true)
 		const f32Back = await createGraphicsBackward({
@@ -1270,6 +1303,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		onTestFinished(async () => {
 			await f32Back.destroy()
 			await f16Back.destroy()
+			f16Device.destroy()
 		})
 		await f32Back.configure(plan)
 		await f16Back.configure(plan)
@@ -1476,13 +1510,13 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		borrowed.pushErrorScope('out-of-memory')
 		borrowed.pushErrorScope('validation')
 		const probe = createPassBuffer(borrowed, 64)
-		onTestFinished(() => probe.destroy())
 		const encoder = borrowed.createCommandEncoder()
 		encoder.clearBuffer(probe, 0, 64)
 		borrowed.queue.submit([encoder.finish()])
 		await borrowed.queue.onSubmittedWorkDone()
 		expect(await borrowed.popErrorScope()).toBeNull()
 		expect(await borrowed.popErrorScope()).toBeNull()
+		probe.destroy()
 
 		// Prove an owned device transitions to lost with reason 'destroyed' on destroy().
 		const { device: ownedDevice } = await openPassDevice()
@@ -1537,7 +1571,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const cappedOpts = await createBackboneOptions(buildTinyBase(), 16)
 		await cappedOpts.executor.destroy()
 		const { device: rawDevice } = await openPassDevice()
-		onTestFinished(() => rawDevice.destroy())
 		const tightLimit = 3 * paramBytes - 1024
 		expect(tightLimit).toBeGreaterThan(Math.max(paramBytes, cappedOpts.weights.length))
 		expect(tightLimit).toBeLessThan(3 * paramBytes)
@@ -1559,7 +1592,10 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			context: cappedOpts.context,
 			weights: cappedOpts.weights,
 		})
-		onTestFinished(() => capped.destroy())
+		onTestFinished(async () => {
+			await capped.destroy()
+			rawDevice.destroy()
+		})
 		await capped.configure(plan)
 		await capped.zero()
 		await capped.accumulate(example)
@@ -2172,19 +2208,26 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			}
 		}
 
-		// 3. Qwen3.5 hybrid DeltaNet batch (pipelined single-readback fallback).
+		// 3. Qwen3.5 hybrid DeltaNet batch (!strict DP-packed B=2 + strict:true pipelined fallback).
 		{
 			const base = buildTinyHybridBase()
 			const cpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
 			const gpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			const strictOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
 			await gpuOpts.executor.destroy()
+			await strictOpts.executor.destroy()
 			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
 			const gpu = await createGraphicsBackward({
 				context: { ...gpuOpts.context, strict: false },
 				weights: gpuOpts.weights,
 			})
+			const strictGpu = await createGraphicsBackward({
+				context: { ...strictOpts.context, strict: true },
+				weights: strictOpts.weights,
+			})
 			onTestFinished(async () => {
 				await gpu.destroy()
+				await strictGpu.destroy()
 				await cpu.destroy()
 				await cpuOpts.executor.destroy()
 			})
@@ -2195,6 +2238,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			}
 			await cpu.configure(plan)
 			await gpu.configure(plan)
+			await strictGpu.configure(plan)
 			const hybridSpans = [
 				{
 					tokens: Uint32Array.from({ length: 24 }, (_, i) => (i * 3 + 1) % 16),
@@ -2228,11 +2272,12 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				const c = requireValue(cpuHybridSnap[i], 'cpu hybrid grad')
 				const g = requireValue(gpuHybridSnap[i], 'gpu hybrid grad')
 				const cmp = compareVectors(c.first, g.first)
+				const peak = c.first.reduce((best, val) => Math.max(best, Math.abs(val)), 1)
 				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
-				expect(cmp.maxDiff).toBeLessThanOrEqual(5e-3)
+				expect(cmp.maxDiff / peak).toBeLessThanOrEqual(5e-3)
 			}
 
-			// Pipelined gpu.batch vs sequential gpu.accumulate from identical restored initial weights.
+			// !strict DP-packed gpu.batch vs sequential gpu.accumulate from identical restored initial weights.
 			await gpu.restore(initialGpuSnap)
 			await gpu.zero()
 			const seqGpuHybrid = []
@@ -2249,7 +2294,27 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				const batG = requireValue(gpuHybridSnap[i], 'gpu batch hybrid grad')
 				const seqG = requireValue(seqGpuHybridSnap[i], 'gpu seq hybrid grad')
 				const cmp = compareVectors(seqG.first, batG.first)
+				const peak = seqG.first.reduce((best, val) => Math.max(best, Math.abs(val)), 1)
 				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99999)
+				expect(cmp.maxDiff / peak).toBeLessThanOrEqual(5e-3)
+			}
+
+			// strict:true keeps pipelined sequential execution matching strict sequential accumulate within 1e-5.
+			await strictGpu.restore(initialGpuSnap)
+			await strictGpu.zero()
+			await strictGpu.batch(hybridSpans)
+			await strictGpu.step(probe)
+			const strictBatSnap = await strictGpu.snapshot()
+			await strictGpu.restore(initialGpuSnap)
+			await strictGpu.zero()
+			for (const span of hybridSpans) await strictGpu.accumulate(span)
+			await strictGpu.step(probe)
+			const strictSeqSnap = await strictGpu.snapshot()
+			for (let i = 0; i < strictBatSnap.length; i += 1) {
+				const batS = requireValue(strictBatSnap[i], 'strict batch hybrid grad')
+				const seqS = requireValue(strictSeqSnap[i], 'strict seq hybrid grad')
+				const cmp = compareVectors(seqS.first, batS.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.999999)
 				expect(cmp.maxDiff).toBeLessThanOrEqual(1e-5)
 			}
 		}
@@ -3117,6 +3182,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		})
 		onTestFinished(async () => {
 			await backward.destroy()
+			device.destroy()
 			await cpu.destroy()
 			await cpuOpts.executor.destroy()
 		})
@@ -3635,7 +3701,6 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			cautious: true,
 		}
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const limits = readDeviceLimits(device.limits)
 		const total = 128
 		const bytes = total * 4
@@ -3652,6 +3717,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			bFirst.destroy()
 			bSecond.destroy()
 			bScalars.destroy()
+			device.destroy()
 		})
 		const cpuP = new Float32Array(total).fill(2)
 		const cpuG = new Float32Array(total)
@@ -3756,5 +3822,298 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		// Slice B (6.25% aligned -> 4x scale from 0.25 floor): strictly tighter than 16x
 		expect(gpuOut[64]).toBeCloseTo(refPB[0] ?? 0, 6)
 		expect(gpuOut[70]).toBeCloseTo(2 * (1 - 1e-2 * 0.5), 6)
+	})
+
+	it('matches KernelBackward across GPU Option-A TokenSpan.weights (zero-mask, detailed losses, negative scale, extreme weights, strict & fast)', async () => {
+		const llama = buildTinyUntiedBase()
+		const qwen = buildTinyHybridBase(13, undefined, [], 'Q8_0')
+		const configs = [
+			{
+				label: 'llama-fast',
+				base: llama,
+				limit: 16,
+				strict: false,
+				plan: {
+					mode: 'adapter',
+					segment: 4,
+					adapter: { rank: 2, alpha: 4, seed: 11 },
+				} satisfies TrainPlan,
+				tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8),
+				prompt: 2,
+				weights: Float32Array.of(0.1, 0, 7.5, 0, 1.4, 0),
+			},
+			{
+				label: 'llama-strict',
+				base: llama,
+				limit: 16,
+				strict: true,
+				plan: {
+					mode: 'adapter',
+					segment: 4,
+					adapter: { rank: 2, alpha: 4, seed: 11 },
+				} satisfies TrainPlan,
+				tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8),
+				prompt: 2,
+				weights: Float32Array.of(1e-40, 0, 1e37, 0, 1e-40, 0),
+			},
+			{
+				label: 'qwen35-fast',
+				base: qwen,
+				limit: TINY_HYBRID_LIMIT,
+				strict: false,
+				plan: {
+					mode: 'adapter',
+					segment: 8,
+					adapter: { rank: 2, alpha: 4, seed: 19 },
+				} satisfies TrainPlan,
+				tokens: Uint32Array.of(2, 5, 1, 7, 4, 9, 3, 6, 8, 10),
+				prompt: 3,
+				weights: Float32Array.of(0.25, 0, 4.5, 0, 1.25, 0.5, 0),
+			},
+		] as const
+
+		for (const cfg of configs) {
+			const cpuOpts = await createBackboneOptions(cfg.base, cfg.limit)
+			const gpuOpts = await createBackboneOptions(cfg.base, cfg.limit)
+			const cpu = await createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: cfg.strict },
+				weights: gpuOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			await cpu.configure(cfg.plan)
+			await gpu.configure(cfg.plan)
+			await runBackwardSteps(cpu, { tokens: cfg.tokens, prompt: cfg.prompt }, 1, 1, 2e-2)
+			await runBackwardSteps(gpu, { tokens: cfg.tokens, prompt: cfg.prompt }, 1, 1, 2e-2)
+			await cpu.zero()
+			await gpu.zero()
+
+			const span = {
+				tokens: cfg.tokens,
+				prompt: cfg.prompt,
+				weights: cfg.weights,
+				detailed: true,
+			}
+			const cpuRes = await cpu.accumulate(span)
+			const gpuRes = await gpu.accumulate(span)
+			expect(gpuRes.count).toBe(cpuRes.count)
+			expect(Number.isFinite(gpuRes.loss)).toBe(true)
+			expect(Math.abs(gpuRes.loss - cpuRes.loss)).toBeLessThanOrEqual(
+				Math.max(1e-4, Math.abs(cpuRes.loss) * 5e-4),
+			)
+			const cLosses = requireValue(cpuRes.losses, `${cfg.label} cpu losses`)
+			const gLosses = requireValue(gpuRes.losses, `${cfg.label} gpu losses`)
+			expect(gLosses).toHaveLength(cLosses.length)
+			for (let t = 0; t < cLosses.length; t += 1) {
+				expect(Math.abs((gLosses[t] ?? 0) - (cLosses[t] ?? 0))).toBeLessThanOrEqual(
+					Math.max(2e-4, Math.abs(cLosses[t] ?? 0) * 5e-4),
+				)
+			}
+
+			// Opposite-sign scale cancels gradients cleanly on GPU.
+			await gpu.accumulate({ ...span, scale: -1, detailed: false })
+			const zeroStep: OptimizerStep = {
+				step: 2,
+				rate: 0,
+				decay: 0,
+				first: 0,
+				second: 0,
+				epsilon: 1e-8,
+				clip: 0,
+			}
+			const cancelNorm = await gpu.step(zeroStep)
+			expect(cancelNorm).toBeLessThanOrEqual(1e-5)
+
+			await cpu.zero()
+			await gpu.zero()
+			await cpu.accumulate(span)
+			await gpu.accumulate(span)
+			await cpu.step({ ...zeroStep, step: 3 })
+			await gpu.step({ ...zeroStep, step: 3 })
+			const cSnap = await cpu.snapshot()
+			const gSnap = await gpu.snapshot()
+			for (let p = 0; p < cSnap.length; p += 1) {
+				const cmp = compareVectors(
+					requireValue(gSnap[p], 'gpu snap').first,
+					requireValue(cSnap[p], 'cpu snap').first,
+				)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+			}
+			await cpu.destroy()
+			await gpu.destroy()
+			await cpuOpts.executor.destroy()
+			await gpuOpts.executor.destroy()
+		}
+	})
+
+	it('packs heterogeneous-length !strict batches across Llama (zero pad emb[0] grad), Qwen3.5, and MoE with exact input-order readings and compact scalar readbacks', async () => {
+		const llama = buildTinyUntiedBase()
+		const qwen = buildTinyHybridBase(13, undefined, [], 'Q8_0')
+		const moe = buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 })
+		const probeStep: OptimizerStep = {
+			step: 1,
+			rate: 0,
+			decay: 0,
+			first: 0,
+			second: 0,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+
+		// Heterogeneous batch spans (no token ID 0 in any span, unsorted lengths, mixed weights/scales/detailed)
+		const suites = [
+			{
+				label: 'llama-section-embd',
+				base: llama,
+				limit: 16,
+				plan: {
+					mode: 'section',
+					segment: 4,
+					section: { layers: [0], targets: ['token_embd', 'attn_q', 'output'], norms: true },
+				} satisfies TrainPlan,
+				checkZeroEmbRow: true,
+				examples: [
+					{ tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8, 10, 12), prompt: 2, scale: 0.5 },
+					{
+						tokens: Uint32Array.of(2, 4, 6, 8, 10),
+						prompt: 1,
+						detailed: true,
+						weights: Float32Array.of(0.5, 0, 2.5, 1),
+					},
+					{ tokens: Uint32Array.of(3, 5, 7, 9, 11, 13, 14, 15, 2, 4, 6, 8), prompt: 4, scale: 1.5 },
+					{ tokens: Uint32Array.of(4, 6, 8, 10, 12, 14), prompt: 2, detailed: true },
+				],
+			},
+			{
+				label: 'qwen35-lora',
+				base: qwen,
+				limit: TINY_HYBRID_LIMIT,
+				plan: {
+					mode: 'adapter',
+					segment: 6,
+					adapter: { rank: 2, alpha: 4, seed: 17 },
+				} satisfies TrainPlan,
+				checkZeroEmbRow: false,
+				examples: [
+					{ tokens: Uint32Array.of(2, 5, 1, 7, 4, 9, 3, 6, 8, 10, 11, 12), prompt: 3 },
+					{
+						tokens: Uint32Array.of(1, 4, 7, 2, 5, 8, 3),
+						prompt: 2,
+						weights: Float32Array.of(0.2, 0, 3, 1.5, 0.3),
+						detailed: true,
+					},
+					{ tokens: Uint32Array.of(3, 6, 9, 12, 4, 7, 10, 13, 5), prompt: 2, scale: 0.75 },
+				],
+			},
+			{
+				label: 'moe-lora',
+				base: moe,
+				limit: 16,
+				plan: {
+					mode: 'adapter',
+					segment: 4,
+					adapter: { rank: 2, alpha: 4, seed: 29 },
+				} satisfies TrainPlan,
+				checkZeroEmbRow: false,
+				examples: [
+					{ tokens: Uint32Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9), prompt: 2 },
+					{ tokens: Uint32Array.of(2, 3, 4, 5, 6), prompt: 1, scale: 1.25 },
+					{
+						tokens: Uint32Array.of(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13),
+						prompt: 3,
+						weights: Float32Array.of(1, 0, 2, 0, 1, 0.5, 0.5, 0),
+					},
+				],
+			},
+		] as const
+
+		for (const suite of suites) {
+			const seqOpts = await createBackboneOptions(suite.base, suite.limit)
+			const batOpts = await createBackboneOptions(suite.base, suite.limit)
+			const { device: batDevice } = await openPassDevice()
+			const copySizes: number[] = []
+			const origCreate = batDevice.createCommandEncoder.bind(batDevice)
+			Object.defineProperty(batDevice, 'createCommandEncoder', {
+				configurable: true,
+				value: (desc?: GPUCommandEncoderDescriptor) => {
+					const enc = origCreate(desc)
+					const origCopy = enc.copyBufferToBuffer.bind(enc)
+					Object.defineProperty(enc, 'copyBufferToBuffer', {
+						configurable: true,
+						value: (
+							src: GPUBuffer,
+							srcOff: number,
+							dst: GPUBuffer,
+							dstOff: number,
+							size: number,
+						) => {
+							copySizes.push(size)
+							origCopy(src, srcOff, dst, dstOff, size)
+						},
+					})
+					return enc
+				},
+			})
+			const seqGpu = await createGraphicsBackward({
+				context: { ...seqOpts.context, strict: false },
+				weights: seqOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			const batGpu = new GraphicsBackward(batDevice, {
+				context: { ...batOpts.context, strict: false },
+				weights: batOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			await seqGpu.configure(suite.plan)
+			await batGpu.configure(suite.plan)
+			const warmSpan = suite.examples[0]
+			await seqGpu.accumulate(warmSpan)
+			await batGpu.accumulate(warmSpan)
+			await seqGpu.step({ ...probeStep, rate: 2e-2 })
+			await batGpu.step({ ...probeStep, rate: 2e-2 })
+			await seqGpu.zero()
+			await batGpu.zero()
+
+			const seqReadings = []
+			for (const ex of suite.examples) {
+				seqReadings.push(await seqGpu.accumulate(ex))
+			}
+			copySizes.length = 0
+			const batReadings = await batGpu.batch(suite.examples)
+			expect(batReadings).toHaveLength(suite.examples.length)
+			for (let i = 0; i < suite.examples.length; i += 1) {
+				const sr = requireValue(seqReadings[i], `${suite.label} seq[${i}]`)
+				const br = requireValue(batReadings[i], `${suite.label} bat[${i}]`)
+				expect(br.count).toBe(sr.count)
+				expect(Math.abs(br.loss - sr.loss)).toBeLessThanOrEqual(
+					Math.max(1e-4, Math.abs(sr.loss) * 1e-4),
+				)
+				expect(br.losses?.length).toBe(sr.losses?.length)
+			}
+
+			await seqGpu.step({ ...probeStep, step: 2 })
+			await batGpu.step({ ...probeStep, step: 2 })
+			const sSnap = await seqGpu.snapshot()
+			const bSnap = await batGpu.snapshot()
+			for (let p = 0; p < sSnap.length; p += 1) {
+				const sp = requireValue(sSnap[p], 'seq param')
+				const bp = requireValue(bSnap[p], 'bat param')
+				const cmp = compareVectors(bp.first, sp.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99999)
+			}
+			const embParam = bSnap.find((entry) => entry.name === 'token_embd.weight')
+			const embPadZero =
+				embParam === undefined || !suite.checkZeroEmbRow
+					? true
+					: Array.from(embParam.first.subarray(0, embParam.shape[1] ?? 0)).every((v) => v === 0)
+			expect(embPadZero).toBe(true)
+			expect(Math.min(...copySizes)).toBeLessThanOrEqual(4 * (4 + suite.examples.length))
+
+			await seqGpu.destroy()
+			await batGpu.destroy()
+			batDevice.destroy()
+			await seqOpts.executor.destroy()
+			await batOpts.executor.destroy()
+		}
 	})
 })
