@@ -5800,6 +5800,27 @@ describe('checkContext', () => {
 			code: 'ARGUMENT',
 		})
 	})
+
+	it('caps checkContext activation scratch requirement at FORWARD_CHUNK when limit is larger', () => {
+		const largeLimit = 2048
+		const pages = Math.ceil((4 * computeMemoryLength(TEST_ARCHITECTURE, largeLimit)) / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		expect(() => checkContext({ ...context, memory, limit: largeLimit })).not.toThrow()
+		const minimumBytes =
+			(computeActivationOffset(TEST_ARCHITECTURE, largeLimit) +
+				FORWARD_CHUNK *
+					(computeProjectedWidth(TEST_ARCHITECTURE) +
+						TEST_ARCHITECTURE.queries * TEST_ARCHITECTURE.head)) *
+			4
+		const shortPages = Math.floor((minimumBytes - 4) / MEMORY_PAGE)
+		const shortMemory = new WebAssembly.Memory({ initial: shortPages, maximum: shortPages })
+		expect(
+			captureError(() => checkContext({ ...context, memory: shortMemory, limit: largeLimit })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { bytes: shortPages * MEMORY_PAGE, needed: minimumBytes },
+		})
+	})
 })
 
 describe('checkBackboneOptions', () => {

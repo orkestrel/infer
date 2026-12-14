@@ -17267,7 +17267,7 @@ export function computeBlockOffset(
  * The activations follow the cache, so the offset derives from the architecture and the limit
  * alone. The executor's `attend` reads the fused projection rows from
  * activation element 0, `computeProjection` elements each, and writes its output rows
- * from activation element `limit * computeProjectedWidth`, `limit` rows of `queries * head` elements.
+ * from activation element `Math.min(limit, FORWARD_CHUNK) * computeProjectedWidth`, `Math.min(limit, FORWARD_CHUNK)` rows of `queries * head` elements.
  * A forward places its other activation rows after those, and sizes the memory to hold them.
  *
  * @example
@@ -17443,7 +17443,7 @@ export function checkContext(context: ExecutorContext | VisionContext): void {
 	const needed =
 		(offset +
 			computeActivationOffset(architecture, limit) +
-			limit * (computeProjectedWidth(architecture) + queries * head)) *
+			Math.min(limit, FORWARD_CHUNK) * (computeProjectedWidth(architecture) + queries * head)) *
 		4
 	if (memory.buffer.byteLength < needed) {
 		throw new InferError(
