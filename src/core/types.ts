@@ -4268,8 +4268,8 @@ export interface PassBinding {
  * workgroups, and its uniform values.
  *
  * @remarks
- * `format` is the weight format a `multiply` or an `embed` decodes, and absent for every other
- * program. `bindings` are in the order the program's binding slots declare them. `groups` is the
+ * `format` is the weight format a `PassFamily` pass (`multiply`, `multiplyBitset`, `transpose`,
+ * `embed`, `expert`, `expertGate`) or `multiplyLora` decodes, and absent for every other program. `bindings` are in the order the program's binding slots declare them. `groups` is the
  * workgroup count on each of the three axes, each at most the limits' `groups`. `parameters` are the
  * values the program's uniform block holds, in its order, each written as the 32-bit type the
  * program declares at its position.

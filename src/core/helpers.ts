@@ -35248,8 +35248,10 @@ export function resolveSkinnyPass(
  * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
  * before the binding count is read, an `attend` pass whose `fast` word at index 14 is also 1 runs
  * `slotsFast`, a `copy` pass with index 6 equal to 2 runs `slotsF16`, an `attend` pass with index
- * 15 equal to 2 runs `slotsF16Fast` (or `slotsF16Decode` when index 14 is 2), and an `attend` pass
- * with index 15 equal to 1 and index 14 equal to 2 runs `slotsDecode`; every other pass runs `main`. The selection holds `format`
+ * 15 equal to 2 runs `slotsF16Fast` (or `slotsF16Decode` when index 14 is 2), an `attend` pass
+ * with index 15 equal to 1 and index 14 equal to 2 runs `slotsDecode`, and a `multiplyLora` pass
+ * runs `fast1`, `fast`, `gateFast1`, or `gateFast` (or `q4kFast1`, `q4kFast`, `q4kGateFast1`, or
+ * `q4kGateFast` when `format` is `Q4_K`) by its twenty-eighth parameter (0, 1, 2, or 3); every other pass runs `main`. The selection holds `format`
  * exactly when the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a
  * `multiply`, `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
@@ -35415,8 +35417,8 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slot`
  * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
  * eligible passes to `multiply.fast` and `multiply.gateFast` (including up to `16` activation rows
- * (including up to `16` activation rows on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`),
- * `expert.fast`, `expertGate.fast`, `attend.decode` / `attend.slotsDecode` / `attend.slotsF16Decode`
+ * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`, `attend.decode` /
+ * `attend.slotsDecode` / `attend.slotsF16Decode`
  * (for short-window passes with `1 <= count <= 8` and `width <= 256`, even `width` for `F16`),
  * `attend.fast`/`attend.slotFast`, `attend.slotsFast`, and `routeFused` (requiring
  * format-specific weight, scale, and span alignment and block or column divisibility). Never
