@@ -2104,9 +2104,9 @@ export class GraphicsBackward implements BackwardInterface {
 				...(moe === undefined ? [] : Object.values<WGSLProgram>(FORWARD_FAMILIES.expert[format])),
 			]),
 		]
-		for (let offset = 0; offset < programs.length; offset += 8) {
+		for (let offset = 0; offset < programs.length; offset += 4) {
 			await Promise.all(
-				programs.slice(offset, offset + 8).map((program) => this.#prepareNamed(program)),
+				programs.slice(offset, offset + 4).map((program) => this.#prepareNamed(program)),
 			)
 		}
 		this.#programsReady = true

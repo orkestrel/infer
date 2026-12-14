@@ -26,7 +26,7 @@ import {
 	resolvePassProgram,
 	widenTensor,
 } from '@src/core'
-import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildCompressedBase,
 	buildEmbedCase,
@@ -60,12 +60,17 @@ import {
 // Each pass program runs alone on hand tensors on this page's WebGPU device, then the planner runs
 // whole blocks of the tiny bases, each within its bound of the CPU path fixed before the device ran.
 // Both suites run on the one device the first of them opens.
-const held: { opened?: PassDevice } = {}
+const held: { opened?: PassDevice | undefined } = {}
 
 describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 	beforeAll(async () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
+
+	afterAll(() => {
+		held.opened?.device.destroy()
+		held.opened = undefined
+	})
 
 	it('covers every pass program with a kernel case, a planned and fused granitemoe or hybrid block, or an expertBucket dispatch', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
@@ -1112,6 +1117,11 @@ describe('planPasses', { timeout: 120_000 }, () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
 
+	afterAll(() => {
+		held.opened?.device.destroy()
+		held.opened = undefined
+	})
+
 	it.for(PASS_BLOCK_CASES)(
 		'holds %s within its bound of the strict CPU forward',
 		async ([name, base, limit, split, depth]) => {
@@ -1155,6 +1165,11 @@ describe('BACKWARD_PROGRAMS skinny F32', { timeout: 120_000 }, () => {
 	beforeAll(async () => {
 		held.opened ??= await openPassDevice()
 	}, 120_000)
+
+	afterAll(() => {
+		held.opened?.device.destroy()
+		held.opened = undefined
+	})
 
 	it.for([5, 63] as const)(
 		'matches the f64 reference on skinnyMultiply.main over 3 rows of 1000 columns at %s tokens',

@@ -256,6 +256,7 @@ import {
 	buildTransposePasses,
 	buildUnitPass,
 	computeDecay,
+	computePassGroups,
 	computeRotaryImage,
 	computeRotaryTable,
 	computeRotaryAxes,
@@ -265,6 +266,7 @@ import {
 	computeSigmoid,
 	convolveRows,
 	gateRows,
+	PASS_DECODE,
 	PASS_GEMM_MIN,
 	planPasses,
 	recurRows,
@@ -13917,7 +13919,161 @@ export const PASS_KERNEL_CASES: ReadonlyArray<
 	['select', buildSelectCase],
 	['outer', buildOuterCase],
 	['adamw', buildAdamWCase],
+	['multiplyBitset F32', buildMultiplyBitsetCase],
+	['multiplyLora Q8_0', buildMultiplyLoraCase],
 ])
+
+/**
+ * Builds a kernel case for `multiplyBitset` (`F32`), exercising mixed allowed/disallowed rows in
+ * workgroup 0 and an all-disallowed workgroup 1 that triggers the workgroup-uniform bitset skip.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildMultiplyBitsetCase(limits: DeviceLimits): PassCase {
+	const [rows, columns] = [16, 32]
+	const matrix = buildPassMatrix('F32', rows, columns, PASS_SEED + 33)
+	const activations = drawPassValues(columns, PASS_SEED + 34, -1, 1)
+	const state = Float32Array.from({ length: columns + rows }, (_, index) =>
+		index < columns ? (activations[index] ?? 0) : 0,
+	)
+	const weights = padPassBytes(matrix)
+	const allowedMask = 0x0000_00a5
+	const bitset = Uint32Array.of(allowedMask, 0)
+	const [products, magnitudes] = computePassProducts(
+		widenTensor(matrix, 'F32'),
+		activations,
+		rows,
+		columns,
+	)
+	const disallowed =
+		new Float32Array(Uint32Array.of(0xff7fffff).buffer)[0] ?? -3.402_823_466_385_288_6e38
+	const depth = computeMultiplyDepth('F32', columns, 1)
+	const gamma = computePassGamma(depth)
+	return {
+		name: 'multiplyBitset F32',
+		buffers: [new Uint8Array(state.buffer), weights, new Uint8Array(bitset.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					{
+						program: 'multiplyBitset',
+						format: 'F32',
+						bindings: [
+							bindPassState(state),
+							{ buffer: 1, offset: 0, size: weights.length },
+							{ buffer: 2, offset: 0, size: bitset.byteLength },
+						],
+						groups: computePassGroups(Math.ceil(rows / PASS_DECODE), limits),
+						parameters: [0, 0, rows, columns, 0, columns, 0, 1],
+					},
+				],
+			},
+		],
+		output: [columns, rows],
+		reference: Float64Array.from(products, (value, row) =>
+			((allowedMask >>> row) & 1) !== 0 ? value : disallowed,
+		),
+		bounds: Float64Array.from(magnitudes, (magnitude, row) =>
+			((allowedMask >>> row) & 1) !== 0 ? gamma * magnitude + depth * PASS_FLUSH + 1e-6 : 1,
+		),
+		width: rows,
+	}
+}
+
+/**
+ * Builds a kernel case for fused `multiplyLora.fast1` (`Q8_0` base dot product plus rank-4 LoRA
+ * accumulation on `adapter` slice 0), matching dequantized CPU products within pass precision.
+ *
+ * @param limits - The device's limits
+ * @returns The case
+ */
+export function buildMultiplyLoraCase(limits: DeviceLimits): PassCase {
+	const [rows, columns, rank, factor] = [16, 32, 4, 1.5]
+	const matrix = buildPassMatrix('Q8_0', rows, columns, PASS_SEED + 35)
+	const repacked = padPassBytes(repackQ8_0Run(matrix))
+	const activations = drawPassValues(columns, PASS_SEED + 36, -1, 1)
+	const state = Float32Array.from({ length: columns + rows }, (_, index) =>
+		index < columns ? (activations[index] ?? 0) : 0,
+	)
+	const h0 = drawPassValues(rank, PASS_SEED + 37, -1, 1)
+	const up0 = drawPassValues(rows * rank, PASS_SEED + 38, -1, 1)
+	const adapter = Float32Array.from({ length: rank + rows * rank }, (_, index) =>
+		index < rank ? (h0[index] ?? 0) : (up0[index - rank] ?? 0),
+	)
+	const [products, magnitudes] = computePassProducts(
+		widenTensor(matrix, 'Q8_0'),
+		activations,
+		rows,
+		columns,
+	)
+	const depth = computeMultiplyDepth('Q8_0', columns, 1) + rank
+	const gamma = computePassGamma(depth)
+	const reference = Float64Array.from(products, (base, row) => {
+		const lora = h0.reduce((sum, v, k) => sum + v * (up0[row * rank + k] ?? 0), 0)
+		return base + factor * lora
+	})
+	const bounds = Float64Array.from(magnitudes, (magnitude, row) => {
+		const loraMag =
+			Math.abs(factor) * h0.reduce((sum, v, k) => sum + Math.abs(v * (up0[row * rank + k] ?? 0)), 0)
+		return gamma * (magnitude + loraMag) + depth * PASS_FLUSH + 1e-6
+	})
+	return {
+		name: 'multiplyLora Q8_0',
+		buffers: [new Uint8Array(state.buffer), repacked, new Uint8Array(adapter.buffer)],
+		steps: [
+			{
+				writes: [],
+				passes: [
+					{
+						program: 'multiplyLora',
+						bindings: [
+							bindPassState(state),
+							{ buffer: 1, offset: 0, size: repacked.length },
+							{ buffer: 1, offset: 0, size: repacked.length },
+							{ buffer: 2, offset: 0, size: adapter.byteLength },
+						],
+						groups: computePassGroups(Math.ceil(rows / PASS_DECODE), limits),
+						parameters: [
+							0,
+							rows * columns,
+							rows,
+							columns,
+							0,
+							columns,
+							rows,
+							1,
+							rank,
+							0,
+							rows,
+							rank,
+							0,
+							rank,
+							readFloatBits(factor),
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+							0,
+						],
+					},
+				],
+			},
+		],
+		output: [columns, rows],
+		reference,
+		bounds,
+		width: rows,
+	}
+}
 
 /**
  * Builds a kernel case by its name in `PASS_KERNEL_CASES`.

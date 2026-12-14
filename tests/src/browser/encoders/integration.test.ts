@@ -146,7 +146,10 @@ describe('GraphicsEncoder', () => {
 		const opened = await openPassDevice()
 		const record = recordDevice(opened.device)
 		const encoder = new GraphicsEncoder(opened.device, { context, weights, digest })
-		onTestFinished(() => encoder.destroy())
+		onTestFinished(async () => {
+			await encoder.destroy()
+			opened.device.destroy()
+		})
 		await encoder.warmup()
 		const [[columns = 1, rows = 1] = []] = grids
 		const image = buildTinyImage(shape, columns, rows, 13)
@@ -199,7 +202,10 @@ describe('GraphicsEncoder', () => {
 			digest,
 			languages: [],
 		})
-		onTestFinished(() => encoder.destroy())
+		onTestFinished(async () => {
+			await encoder.destroy()
+			opened.device.destroy()
+		})
 		await encoder.warmup()
 		const [[columns = 1, rows = 1] = []] = grids
 		const embedding = await encoder.encode(buildTinyImage(shape, columns, rows, 17))
@@ -228,14 +234,17 @@ describe('GraphicsEncoder', () => {
 			weights: f32Weights,
 			digest,
 		})
-		onTestFinished(() => f32Gpu.destroy())
+		onTestFinished(async () => {
+			await streamed.destroy()
+			await f32Gpu.destroy()
+			opened.device.destroy()
+		})
 
 		const streamed = await createGraphicsEncoder(new MemorySource(bytes), {
 			device: opened.device,
 			strict: true,
 			limit,
 		})
-		onTestFinished(() => streamed.destroy())
 
 		const multiOpened = await openPassDevice()
 		const realLimits = multiOpened.device.limits
@@ -271,7 +280,10 @@ describe('GraphicsEncoder', () => {
 			strict: true,
 			limit,
 		})
-		onTestFinished(() => multiGpu.destroy())
+		onTestFinished(async () => {
+			await multiGpu.destroy()
+			multiOpened.device.destroy()
+		})
 
 		const [[columns = 1, rows = 1] = []] = grids
 		const image = buildTinyImage(shape, columns, rows, 23)
@@ -301,7 +313,10 @@ describe('GraphicsEncoder', () => {
 				strict: false,
 				limit,
 			})
-			onTestFinished(() => gpu.destroy())
+			onTestFinished(async () => {
+				await gpu.destroy()
+				opened.device.destroy()
+			})
 
 			const [[cols0 = 1, rows0 = 1] = []] = grids
 			const warmImage = buildTinyImage(projector, cols0, rows0, 31)

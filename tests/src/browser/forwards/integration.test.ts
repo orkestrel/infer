@@ -368,7 +368,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				weights: options.weights,
 				chunk,
 			})
-			onTestFinished(() => forward.destroy())
+			onTestFinished(async () => {
+				await forward.destroy()
+				device.destroy()
+			})
 			const { submits } = recordDevice(device)
 			await forward.predict({ sequence: ROWS, past: 0, check: () => undefined })
 			expect(submits.count).toBe(prompt)
@@ -406,7 +409,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			chunk: 6,
 			taper: 6,
 		})
-		onTestFinished(() => forward.destroy())
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
 		const { submits } = recordDevice(device)
 		await forward.predict({ sequence: ROWS, past: 0, check: () => undefined })
 		expect(submits.count).toBe(7)
@@ -486,7 +492,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				weights: options.weights,
 				chunk: 4,
 			})
-			onTestFinished(() => forward.destroy())
+			onTestFinished(async () => {
+				await forward.destroy()
+				device.destroy()
+			})
 			const { submits, pushes, pops, buffers } = recordDevice(device)
 			const stop = new AbortController()
 			await expect(
@@ -525,7 +534,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				chunk: 4,
 			})
 			const backbone = new Backbone({ ...options, forward })
-			onTestFinished(() => backbone.destroy())
+			onTestFinished(async () => {
+				await backbone.destroy()
+				device.destroy()
+			})
 			await backbone.predict(ROWS.slice(0, 4))
 			const stop = new AbortController()
 			const wait = device.queue.onSubmittedWorkDone.bind(device.queue)
@@ -575,7 +587,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				weights: options.weights,
 				chunk: 4,
 			})
-			onTestFinished(() => forward.destroy())
+			onTestFinished(async () => {
+				await forward.destroy()
+				device.destroy()
+			})
 			const checks = createRecorder<readonly []>()
 			// The second check runs between passes, inside the forward's error scopes: a buffer that maps
 			// and binds as a uniform is invalid there.
@@ -727,7 +742,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			await options.executor.destroy()
 			const { device } = await openPassDevice()
 			const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
-			onTestFinished(() => forward.destroy())
+			onTestFinished(async () => {
+				await forward.destroy()
+				device.destroy()
+			})
 			await forward.warmup()
 			const { vocabulary, dimension } = options.context.architecture
 			const ends = options.tokenizer.ends
@@ -832,7 +850,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await options.executor.destroy()
 		const { device } = await openPassDevice()
 		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
-		onTestFinished(() => forward.destroy())
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
 		const faults = await Promise.all(
 			[
 				{ bias: { 0: Number.POSITIVE_INFINITY } },
@@ -867,7 +888,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await options.executor.destroy()
 		const { device } = await openPassDevice()
 		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
-		onTestFinished(() => forward.destroy())
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
 		await forward.warmup()
 		// Prime cache with prompt
 		await forward.predict({ sequence: PASS_BLOCK_TOKENS, past: 0, check: () => undefined })
@@ -1380,7 +1404,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await options.executor.destroy()
 		const { device } = await openPassDevice()
 		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
-		onTestFinished(() => forward.destroy())
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
 
 		const baseLogits = await forward.predict({
 			sequence: PASS_BLOCK_TOKENS,
@@ -1574,7 +1601,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			},
 		})
 		const tightForward = new GraphicsForward(tightDevice, pickGraphicsForwardOptions(tinyOpts))
-		onTestFinished(() => tightForward.destroy())
+		onTestFinished(async () => {
+			await tightForward.destroy()
+			tightDevice.destroy()
+		})
 		const overflowSlots = Math.floor(tightBound / slotBytes) + 1
 		const hugeSpans = Array.from({ length: overflowSlots }, (_, idx) => ({
 			entries: [1],
@@ -2040,6 +2070,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			await prefillStrict.destroy()
 			await fastForward.destroy()
 			await strictForward.destroy()
+			device.destroy()
 		})
 		await fastForward.warmup()
 		await prefillFast.warmup()
@@ -2347,7 +2378,6 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			0,
 		)
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const baseline = new GraphicsForward(device, {
 			context: options.context,
 			weights: options.weights,
@@ -2361,6 +2391,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		onTestFinished(async () => {
 			await nonStrict.destroy()
 			await baseline.destroy()
+			device.destroy()
 		})
 		expect(nonStrict.features.f16).toBe(device.features.has('shader-f16'))
 		const baselineLogits = await baseline.predict({
@@ -2387,7 +2418,6 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			const refOpts = await createBackboneOptions(base, limit)
 			const advOpts = await createBackboneOptions(base, limit)
 			const { device } = await openPassDevice()
-			onTestFinished(() => device.destroy())
 			const refForward = new GraphicsForward(device, pickGraphicsForwardOptions(refOpts))
 			const advForward = new GraphicsForward(device, pickGraphicsForwardOptions(advOpts))
 			await refForward.warmup()
@@ -2395,6 +2425,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			onTestFinished(async () => {
 				await refForward.destroy()
 				await advForward.destroy()
+				device.destroy()
 			})
 
 			// Prime caches with prompt.
@@ -2466,10 +2497,12 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		const options = await createBackboneOptions(buildTinyBase(), 24)
 		await options.executor.destroy()
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
 		await forward.warmup()
-		onTestFinished(() => forward.destroy())
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
 
 		const arch = options.context.architecture
 		const stride = arch.groups * arch.head * 4
@@ -2580,11 +2613,11 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		)
 		const cpuForward = new KernelForward(pickKernelForwardOptions(cpuOpts))
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const gpuForward = new GraphicsForward(device, pickGraphicsForwardOptions(gpuOpts))
 		onTestFinished(async () => {
 			await cpuForward.destroy()
 			await gpuForward.destroy()
+			device.destroy()
 		})
 
 		const prefix = [1, 2, 3]
@@ -2641,13 +2674,13 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		const refOpts = await createBackboneOptions(WIDE_HYBRID_BASE, TINY_HYBRID_LIMIT)
 		const cpuForward = new KernelForward(pickKernelForwardOptions(cpuOpts))
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const gpuForward = new GraphicsForward(device, pickGraphicsForwardOptions(gpuOpts))
 		const refForward = new GraphicsForward(device, pickGraphicsForwardOptions(refOpts))
 		onTestFinished(async () => {
 			await cpuForward.destroy()
 			await gpuForward.destroy()
 			await refForward.destroy()
+			device.destroy()
 		})
 		const greedy = new Sampler({ temperature: 0 })
 		const prefix = [1, 2, 3]
@@ -2728,11 +2761,11 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		const gpuOpts = await createBackboneOptions(buildTinyBase(), 3)
 		const cpuForward = new KernelForward(pickKernelForwardOptions(cpuOpts))
 		const { device } = await openPassDevice()
-		onTestFinished(() => device.destroy())
 		const gpuForward = new GraphicsForward(device, pickGraphicsForwardOptions(gpuOpts))
 		onTestFinished(async () => {
 			await cpuForward.destroy()
 			await gpuForward.destroy()
+			device.destroy()
 		})
 
 		const roundSeq = [1, 2, 3]
@@ -4365,7 +4398,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			adapter,
 			patch,
 		})
-		onTestFinished(() => single.destroy())
+		onTestFinished(async () => {
+			await single.destroy()
+			singleOpened.device.destroy()
+		})
 
 		const multiOpened = await openPassDevice()
 		const realLimits = multiOpened.device.limits
@@ -4404,7 +4440,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			adapter,
 			patch,
 		})
-		onTestFinished(() => multi.destroy())
+		onTestFinished(async () => {
+			await multi.destroy()
+			multiOpened.device.destroy()
+		})
 		await Promise.all([single.warmup(), multi.warmup()])
 
 		const tokens = [1, 2, 3, 4]
@@ -4455,7 +4494,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			adapter,
 			patch,
 		})
-		onTestFinished(() => single.destroy())
+		onTestFinished(async () => {
+			await single.destroy()
+			singleOpened.device.destroy()
+		})
 
 		const spillOpened = await openPassDevice()
 		const uncaptured: GPUError[] = []
@@ -4487,7 +4529,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			patch,
 			cap: spillCap,
 		})
-		onTestFinished(() => spilled.destroy())
+		onTestFinished(async () => {
+			await spilled.destroy()
+			spillOpened.device.destroy()
+		})
 		await Promise.all([single.warmup(), spilled.warmup()])
 
 		const tokens = [1, 2, 3, 4]
@@ -4559,7 +4604,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			context: hybridStrict,
 			weights: oddHybrid.weights,
 		})
-		onTestFinished(() => hybridGpu.destroy())
+		onTestFinished(async () => {
+			await hybridGpu.destroy()
+			hybridOpened.device.destroy()
+		})
 		await hybridGpu.warmup()
 		const tokens = [1, 2, 3]
 		const hybridExpected = await hybridCpu.predict({
@@ -4585,7 +4633,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			weights: oddHybrid.weights,
 			cap: hybridCap,
 		})
-		onTestFinished(() => hybridMultiGpu.destroy())
+		onTestFinished(async () => {
+			await hybridMultiGpu.destroy()
+			hybridMultiOpened.device.destroy()
+		})
 		await hybridMultiGpu.warmup()
 		const hybridMultiActual = await hybridMultiGpu.predict({
 			sequence: tokens,
@@ -4625,8 +4676,12 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			weights: oddMoe.weights,
 			cap: moeCap,
 		})
-		onTestFinished(() => moeSingle.destroy())
-		onTestFinished(() => moeMulti.destroy())
+		onTestFinished(async () => {
+			await moeSingle.destroy()
+			await moeMulti.destroy()
+			moeSingleOpened.device.destroy()
+			moeMultiOpened.device.destroy()
+		})
 		await Promise.all([moeSingle.warmup(), moeMulti.warmup()])
 		const moeRef = await moeSingle.predict({ sequence: tokens, past: 0, check: () => undefined })
 		const moeActual = await moeMulti.predict({ sequence: tokens, past: 0, check: () => undefined })
@@ -4654,7 +4709,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			context: strictContext,
 			weights: options.weights,
 		})
-		onTestFinished(() => gpu.destroy())
+		onTestFinished(async () => {
+			await gpu.destroy()
+			opened.device.destroy()
+		})
 		await gpu.warmup()
 
 		const vocabulary = strictContext.architecture.vocabulary
@@ -4731,7 +4789,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			context: fastContext,
 			weights: options.weights,
 		})
-		onTestFinished(() => gpu.destroy())
+		onTestFinished(async () => {
+			await gpu.destroy()
+			opened.device.destroy()
+		})
 		await gpu.warmup()
 
 		const arch = fastContext.architecture
@@ -4940,7 +5001,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			context: strictContext,
 			weights: options.weights,
 		})
-		onTestFinished(() => gpu.destroy())
+		onTestFinished(async () => {
+			await gpu.destroy()
+			opened.device.destroy()
+		})
 		await gpu.warmup()
 
 		const arch = strictContext.architecture
@@ -5146,7 +5210,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			}),
 		})
 		onTestFinished(() => cpuBackbone.destroy())
-		onTestFinished(() => gpuBackbone.destroy())
+		onTestFinished(async () => {
+			await gpuBackbone.destroy()
+			gpuBackboneOpened.device.destroy()
+		})
 		const cpuGen = await collectGeneration(
 			cpuBackbone.generate([1, 2], {
 				mask: schemaMask,
@@ -5241,7 +5308,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 				context: fastContext,
 				weights: options.weights,
 			})
-			onTestFinished(() => gpu.destroy())
+			onTestFinished(async () => {
+				await gpu.destroy()
+				opened.device.destroy()
+			})
 			await gpu.warmup()
 
 			const vocabulary = fastContext.architecture.vocabulary
@@ -5403,8 +5473,11 @@ describe('PortForward', { timeout: 120_000 }, () => {
 				context: fastContext,
 				weights: options.weights,
 			})
-			onTestFinished(() => gpu.destroy())
-			onTestFinished(() => gpuRef.destroy())
+			onTestFinished(async () => {
+				await gpu.destroy()
+				await gpuRef.destroy()
+				opened.device.destroy()
+			})
 			await Promise.all([gpu.warmup(), gpuRef.warmup()])
 
 			const vocabulary = fastContext.architecture.vocabulary
@@ -5499,7 +5572,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			directUncaptured.push(event.error)
 		})
 		const session = createWGSLSession(directOpened.device)
-		onTestFinished(() => session.destroy())
+		onTestFinished(async () => {
+			await session.destroy()
+			directOpened.device.destroy()
+		})
 		const rows = 12
 		const cols = 16
 		const v0 = 29
@@ -5600,8 +5676,12 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			context: { ...options.context, strict: false },
 			weights: options.weights,
 		})
-		onTestFinished(() => refGpu.destroy())
-		onTestFinished(() => fastGpu.destroy())
+		onTestFinished(async () => {
+			await refGpu.destroy()
+			await fastGpu.destroy()
+			strictOpened.device.destroy()
+			fastOpened.device.destroy()
+		})
 		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
 		await Promise.all([refGpu.adapt({ adapter }), fastGpu.adapt({ adapter })])
 
@@ -5675,7 +5755,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			uncaptured.push(event.error)
 		})
 		const attnSess = createWGSLSession(attnDev.device)
-		onTestFinished(() => attnSess.destroy())
+		onTestFinished(async () => {
+			await attnSess.destroy()
+			attnDev.device.destroy()
+		})
 		const pastPos = 35
 		const attnHeads = 8
 		const attnKv = 2

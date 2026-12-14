@@ -1099,6 +1099,13 @@ describe('src core entry', () => {
 				'buildQwen35Prompt',
 				'findImageTag',
 				'sliceTokenPieces',
+				'buildAdamWSlices',
+				'buildSectionRuns',
+				'computeParameterReading',
+				'isParameterReading',
+				'isParameterScale',
+				'resolveOptimizerStep',
+				'resolveSpanWeights',
 			].toSorted(),
 		)
 	})
