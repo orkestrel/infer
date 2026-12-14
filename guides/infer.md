@@ -4052,9 +4052,10 @@ pager runs on the calling thread and the worker's forward never calls one, so
 `createWorkerForward` refuses a `pager` key with the `ARGUMENT` code. `decodeWebImage` decodes
 PNG and JPEG files through `createRasterDecoder` and WebP and GIF files through the browser's
 native codecs; pass it as `InferProviderOptions.decoder` to admit WebP and GIF images. The core
-`GraphicsEncoder` runs vision projector encoding directly on a WebGPU device, preparing each
-`VISION_PROGRAMS` member a single time as a statement on one `@orkestrel/wgsl` session and
-recording each submission's passes in one batch. `readWebHost` reads what the page offers the host
+`GraphicsEncoder` runs vision projector encoding directly on a WebGPU device, preparing the
+`VISION_PROGRAMS` members the projector's weight formats need a single time as statements on one
+`@orkestrel/wgsl` session (preparing any other program on first use) and recording each submission's
+passes in one batch. `readWebHost` reads what the page offers the host
 chooser. `CachedSource` keeps a model file in the page's IndexedDB: pass `createCachedSource` over
 an upstream source, such as an HTTP source, to `createBackbone`, and a later load over the same key
 reads the file with no request to the upstream source. An entry is readable only once every piece
@@ -5083,11 +5084,11 @@ parts.length <= 8 // true
 
 #### `GraphicsEncoder`
 
-| Method    | Returns                   | Summary                                                                                                                              |
-| --------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `warmup`  | `Promise<void>`           | Prepares every `VISION_PROGRAMS` member as a statement on this encoder's session, so steady-state `encode` calls create no pipeline. |
-| `encode`  | `Promise<ImageEmbedding>` | Encodes one prepared image into embedding rows on the WebGPU device.                                                                 |
-| `destroy` | `Promise<void>`           | Waits for active encodes, destroys the session and every GPU buffer, and destroys the WebGPU device when the encoder owns it.        |
+| Method    | Returns                   | Summary                                                                                                                                                                                                             |
+| --------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `warmup`  | `Promise<void>`           | Prepares the `VISION_PROGRAMS` members this projector's weight formats need as statements on this encoder's session, so steady-state `encode` calls create no pipeline; any other program is prepared on first use. |
+| `encode`  | `Promise<ImageEmbedding>` | Encodes one prepared image into embedding rows on the WebGPU device.                                                                                                                                                |
+| `destroy` | `Promise<void>`           | Waits for active encodes, destroys the session and every GPU buffer, and destroys the WebGPU device when the encoder owns it.                                                                                       |
 
 #### `GraphicsDrafter`
 

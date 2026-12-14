@@ -968,10 +968,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const gatedWidth = Math.max(2 * width, 2 * deltaInner)
 		const prodWidth = Math.max(width, deltaInner)
 		const maxNormHeads = Math.max(1, queries, groups, deltaValues)
-		const readoutCapRows = Math.max(
-			1,
-			Math.floor((64 * 1024 * 1024) / (4 * Math.max(1, readoutStrip))),
-		)
+		const readoutBatchCap = this.#computeReadoutBatch(maxSeg, readoutStrip)
 		const deltaLayers = this.#weights.blocks.filter((b) => b.mixer === 'delta').length
 		const deltaBoundStride =
 			delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * deltaChannels + deltaMatLen
@@ -1003,7 +1000,8 @@ export class GraphicsBackward implements BackwardInterface {
 				deltaMatLen,
 				deltaBatches: candidate,
 				readoutStrip,
-				readoutBatch: Math.min(segLen, readoutCapRows),
+				readoutBatch:
+					candidate === 1 ? readoutBatchCap : this.#computeReadoutBatch(segLen, readoutStrip),
 				maxRank,
 				width,
 				experts: moe?.experts ?? 0,
@@ -3209,6 +3207,24 @@ export class GraphicsBackward implements BackwardInterface {
 		return new Float32Array(rows * columns)
 	}
 
+	// Computes the strip-mined readout row chunk size aligned to `BACKWARD_LIMITS.readoutCacheCap`.
+	#computeReadoutBatch(segLen: number, readoutStrip: number): number {
+		const { vocabulary } = this.#context.architecture
+		const baseReadoutBatch = Math.min(
+			segLen,
+			Math.max(1, Math.floor((64 * 1024 * 1024) / (4 * Math.max(1, readoutStrip)))),
+		)
+		if (vocabulary <= readoutStrip || this.#context.strict) return baseReadoutBatch
+		const readoutCacheRowBytes = Math.ceil(vocabulary / 2) * 4
+		const rawCacheBatch = Math.max(
+			1,
+			Math.floor(BACKWARD_LIMITS.readoutCacheCap / Math.max(1, readoutCacheRowBytes)),
+		)
+		const alignedCacheBatch =
+			rawCacheBatch >= 64 ? Math.floor(rawCacheBatch / 64) * 64 : rawCacheBatch
+		return Math.min(baseReadoutBatch, alignedCacheBatch)
+	}
+
 	// Computes and ensures GPU workspace buffers for `totalLen` tokens and `segLen` segments.
 	#ensureWorkspace(
 		totalLen: number,
@@ -3222,21 +3238,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const { dimension, layers, width, queries, groups, head, vocabulary, delta } = architecture
 		const maxRank = Math.max(1, ...this.#adapters.map((pair) => pair.rank))
 		const readoutStrip = Math.min(VOCABULARY_STRIP, vocabulary)
-		const baseReadoutBatch = Math.min(
-			segLen,
-			Math.max(1, Math.floor((64 * 1024 * 1024) / (4 * Math.max(1, readoutStrip)))),
-		)
-		const readoutCacheRowBytes = Math.ceil(vocabulary / 2) * 4
-		const rawCacheBatch = Math.max(
-			1,
-			Math.floor(BACKWARD_LIMITS.readoutCacheCap / Math.max(1, readoutCacheRowBytes)),
-		)
-		const alignedCacheBatch =
-			rawCacheBatch >= 64 ? Math.floor(rawCacheBatch / 64) * 64 : rawCacheBatch
-		const readoutBatch =
-			vocabulary > readoutStrip && !this.#context.strict
-				? Math.min(baseReadoutBatch, alignedCacheBatch)
-				: baseReadoutBatch
+		const readoutBatch = this.#computeReadoutBatch(segLen, readoutStrip)
 		const kvSpan = groups * head
 		const qWidth = queries * head
 		const attnProj = computeProjection(architecture)

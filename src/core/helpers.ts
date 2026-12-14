@@ -35399,7 +35399,8 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slot`
  * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
  * eligible passes to `multiply.fast` and `multiply.gateFast` (including up to `16` activation rows
- * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`,
+ * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`, `attend.decode`
+ * (for short-window non-slot passes with `count <= 8` and `width <= 256`),
  * `attend.fast`/`attend.slotFast`, `attend.slotsFast` (the trailing `slots` word at index 15 is
  * kept), and `routeFused` (requiring
  * format-specific weight, scale, and span alignment and block or column divisibility). Never

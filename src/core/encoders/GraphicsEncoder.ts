@@ -308,8 +308,9 @@ export class GraphicsEncoder implements EncoderInterface {
 	}
 
 	/**
-	 * Prepares every `VISION_PROGRAMS` member as a statement on this encoder's session, so
-	 * steady-state `encode` calls create no pipeline.
+	 * Prepares the `VISION_PROGRAMS` members this projector's weight formats need as statements on
+	 * this encoder's session, so steady-state `encode` calls create no pipeline; any other program
+	 * is prepared on first use.
 	 */
 	async warmup(): Promise<void> {
 		await this.#prepare()
