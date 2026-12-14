@@ -220,7 +220,6 @@ export class GraphicsBackward implements BackwardInterface {
 			readonly record: Record<string, number>
 		}
 	>()
-	#programsReady = false
 	readonly #view: Float32Array
 	#tail: Promise<void> = Promise.resolve()
 	#slice = performance.now()
@@ -1977,7 +1976,6 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#ready.clear()
 		this.#bindingCache.clear()
 		this.#uniformCache.clear()
-		this.#programsReady = false
 		this.#plan = undefined
 		this.#adapters = []
 		this.#adapterIndex.clear()
@@ -2024,8 +2022,7 @@ export class GraphicsBackward implements BackwardInterface {
 	// this base can dispatch, so the synchronous dispatch helpers find each one ready; each program
 	// prepares once per engine.
 	async #preparePrograms(): Promise<void> {
-		if (this.#programsReady) return
-		const { delta, moe } = this.#context.architecture
+		const { delta, moe, dimension, width, queries, head, vocabulary } = this.#context.architecture
 		const { embedding, output, blocks } = this.#weights
 		const matrices: readonly MatrixLayout[] = [
 			embedding,
@@ -2042,17 +2039,27 @@ export class GraphicsBackward implements BackwardInterface {
 		]
 		const formats = new Set<WeightFormat>([
 			'F32',
-			'BF16',
-			this.#lisaFormat,
+			...(this.#plan?.mode === 'section' && this.#plan.section?.interval !== undefined
+				? [this.#lisaFormat]
+				: []),
 			...matrices.map((matrix) => matrix.format),
 			...Array.from(this.#overlays.values(), (compact) => compact.format),
 		])
+		const strict = this.#context.strict
+		const maxMatDim = Math.max(
+			dimension,
+			2 * width,
+			queries * head,
+			vocabulary,
+			computeProjection(this.#context.architecture),
+			delta === undefined ? 0 : computeDeltaProjection(delta),
+			moe?.experts ?? 0,
+		)
 		const backward: readonly BackwardPassProgram[] = [
 			'lossStrip',
-			'lossCache',
+			...(strict ? ([] as const) : (['lossCache', 'gateFast'] as const)),
 			'normBwd',
 			'swigluBwd',
-			'gateFast',
 			'gateBwd',
 			'rotateBatch',
 			'attendBwd',
@@ -2066,13 +2073,14 @@ export class GraphicsBackward implements BackwardInterface {
 			'mixtureBwd',
 			'skinnyMultiply',
 			'skinnyTranspose',
-			'wideMultiply',
-			'tallMultiply',
-			'tallTranspose',
-			'wideOuter',
+			...(strict || maxMatDim < 256 ? ([] as const) : (['wideMultiply'] as const)),
+			...(strict || maxMatDim < PASS_TILE
+				? ([] as const)
+				: (['tallMultiply', 'tallTranspose'] as const)),
+			...(strict || maxMatDim < 512 ? ([] as const) : (['wideOuter'] as const)),
 		]
 		const deltaPrograms = ['unitBwd', 'convolveBwd', 'deltaRecurBwd', 'deltaDecayBwd']
-		const core: ReadonlyArray<Exclude<PassProgram, PassFamily>> = [
+		const core: ReadonlyArray<Exclude<PassProgram, PassFamily | 'outer'>> = [
 			'normalize',
 			'copy',
 			'rotate',
@@ -2081,10 +2089,19 @@ export class GraphicsBackward implements BackwardInterface {
 			'add',
 			'gate',
 			'unit',
-			'outer',
 			'adamw',
 			'route',
 			'mixture',
+		]
+		const outerPrograms: readonly WGSLProgram[] = [
+			FORWARD_PROGRAMS.outer.main,
+			...(strict
+				? []
+				: [
+						FORWARD_PROGRAMS.outer.reduce,
+						...(maxMatDim >= PASS_TILE ? [FORWARD_PROGRAMS.outer.tile] : []),
+						...(maxMatDim >= 256 ? [FORWARD_PROGRAMS.outer.tile128] : []),
+					]),
 		]
 		const programs: readonly WGSLProgram[] = [
 			...backward
@@ -2097,19 +2114,30 @@ export class GraphicsBackward implements BackwardInterface {
 			...core
 				.filter((name) => moe !== undefined || (name !== 'route' && name !== 'mixture'))
 				.flatMap((name) => Object.values<WGSLProgram>(FORWARD_PROGRAMS[name])),
+			...outerPrograms,
 			...Array.from(formats).flatMap((format) => [
-				...Object.values<WGSLProgram>(FORWARD_FAMILIES.multiply[format]),
+				FORWARD_FAMILIES.multiply[format].decode,
+				FORWARD_FAMILIES.multiply[format].tile32,
+				FORWARD_FAMILIES.multiply[format].tile,
 				...Object.values<WGSLProgram>(FORWARD_FAMILIES.transpose[format]),
-				...Object.values<WGSLProgram>(FORWARD_FAMILIES.embed[format]),
-				...(moe === undefined ? [] : Object.values<WGSLProgram>(FORWARD_FAMILIES.expert[format])),
+				FORWARD_FAMILIES.embed[format].main,
+				...(moe === undefined
+					? []
+					: [
+							FORWARD_FAMILIES.expert[format].main,
+							FORWARD_FAMILIES.expert[format].gradient,
+							FORWARD_FAMILIES.expert[format].tile32,
+							...(strict ? [] : [FORWARD_FAMILIES.expert[format].fast]),
+						]),
 			]),
 		]
-		for (let offset = 0; offset < programs.length; offset += 4) {
+		const missing = programs.filter((program) => !this.#ready.has(program.name))
+		if (missing.length === 0) return
+		for (let offset = 0; offset < missing.length; offset += 4) {
 			await Promise.all(
-				programs.slice(offset, offset + 4).map((program) => this.#prepareNamed(program)),
+				missing.slice(offset, offset + 4).map((program) => this.#prepareNamed(program)),
 			)
 		}
-		this.#programsReady = true
 	}
 
 	// Prepares a program's statement once per program name on the session, recording it as ready for
