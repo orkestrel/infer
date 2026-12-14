@@ -16,8 +16,10 @@ import {
 	createGraphicsBackward,
 	createKernelBackward,
 	createPassBuffer,
+	FORWARD_FAMILIES,
 	FORWARD_FRAGMENTS,
 	fusePasses,
+	narrowHalf,
 	PASS_PROGRAMS,
 	planPasses,
 	repackQ8_0Run,
@@ -391,7 +393,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			source: reader.source.replace(order, swapped),
 			uses: [...reader.uses],
 		})
-		const kase = buildMultiplyCase('Q4_K', 9, opened.limits)
+		const kase = buildEmbedCase('Q4_K', opened.limits)
 		const check = checkPassOutput(
 			kase,
 			await runPassCase(opened.device, kase, (program) =>
@@ -813,6 +815,296 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		expect(Math.abs((result.fastOut[0] ?? 0) - result.ref0)).toBeLessThan(1e-5)
 		expect(Math.abs((result.fastOut[1] ?? 0) - result.ref1)).toBeLessThan(1e-5)
 	})
+
+	it.for([
+		['Q4_K', 9, 'tile32'],
+		['Q4_K', 40, 'tile'],
+		['BF16', 9, 'tile32'],
+		['BF16', 40, 'tile'],
+	] as const)(
+		'matches CPU reference within 1e-4 on hoisted %s multiply.%s at count=%d and breaks on Q4_K nibble mutation',
+		async ([format, count, entry]) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const kase = buildMultiplyCase(format, count, opened.limits)
+			const lastPass = requireValue(
+				kase.steps.at(-1)?.passes.at(-1),
+				`the ${format} multiply.${entry} pass`,
+			)
+			expect(resolvePassProgram(lastPass)).toStrictEqual({
+				program: 'multiply',
+				format,
+				entry,
+			})
+			const out = await runPassCase(opened.device, kase)
+			const check = checkPassOutput(kase, out)
+			expect(check.refusal).toBeUndefined()
+			expect(check.ratio).toBeLessThanOrEqual(1)
+			const targetFrag =
+				format === 'Q4_K'
+					? requireValue(
+							FORWARD_FAMILIES.multiply.Q4_K[entry].fragments.find((frag) =>
+								frag.source.includes('q & 0xfu'),
+							),
+							'the Q4_K tile fragment',
+						)
+					: undefined
+			const mutated =
+				targetFrag === undefined
+					? undefined
+					: createWGSLFragment({
+							name: targetFrag.name,
+							source: targetFrag.source.replace('q & 0xfu', '(q >> 4u) & 0xfu'),
+							uses: [...targetFrag.uses],
+							variants: targetFrag.variants.map((variant) => ({
+								...variant,
+								source: variant.source.replace('q & 0xfu', '(q >> 4u) & 0xfu'),
+							})),
+						})
+			const mutatedCheck =
+				mutated === undefined
+					? undefined
+					: checkPassOutput(
+							kase,
+							await runPassCase(opened.device, kase, (program) =>
+								createWGSLProgram({
+									name: program.name,
+									entry: program.entry,
+									slots: program.slots,
+									uniform: program.uniform,
+									uses: program.fragments.map((fragment) =>
+										fragment === targetFrag ? mutated : fragment,
+									),
+								}),
+							),
+						)
+			expect(mutatedCheck === undefined ? 2 : mutatedCheck.ratio).toBeGreaterThan(1)
+		},
+	)
+
+	it.for([64, 256])(
+		'matches Float64 attention reference across GQA ratio=4 (heads=8, groups=2, width=%d) in attend.fast, attend.slotsFast, and attend.slotsF16Fast',
+		async (width) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const count = 3
+			const past = 70
+			const totalPos = past + count
+			const heads = 8
+			const groups = 2
+			const ratio = 4
+			const span = groups * width
+			const queryStride = heads * width
+			const scale = 1 / Math.sqrt(width)
+			const qSize = count * queryStride
+			const kvSize = totalPos * span
+			const stateLen = qSize + 2 * kvSize + qSize
+			const state = new Float32Array(stateLen)
+			const qOff = 0
+			const kOff = qSize
+			const vOff = qSize + kvSize
+			const dstOff = qSize + 2 * kvSize
+			for (let i = 0; i < qSize; i += 1) {
+				state[qOff + i] = (((i * 17) % 19) - 9) * 0.04
+			}
+			for (let i = 0; i < kvSize; i += 1) {
+				state[kOff + i] = (((i * 13) % 23) - 11) * 0.03
+				state[vOff + i] = (((i * 29) % 17) - 8) * 0.05
+			}
+			const references = new Float64Array(qSize)
+			for (let token = 0; token < count; token += 1) {
+				const positions = past + token + 1
+				for (let headIdx = 0; headIdx < heads; headIdx += 1) {
+					const bundle = Math.floor(headIdx / ratio)
+					const qBase = qOff + token * queryStride + headIdx * width
+					const scores = Array.from({ length: positions }, (_, pos) => {
+						const kBase = kOff + pos * span + bundle * width
+						let dot = 0
+						for (let d = 0; d < width; d += 1) {
+							dot += (state[qBase + d] ?? 0) * (state[kBase + d] ?? 0)
+						}
+						return dot * scale
+					})
+					const peak = Math.max(...scores)
+					const weights = scores.map((s) => Math.exp(s - peak))
+					const mass = weights.reduce((a, b) => a + b, 0)
+					const outBase = token * queryStride + headIdx * width
+					for (let d = 0; d < width; d += 1) {
+						let acc = 0
+						for (let pos = 0; pos < positions; pos += 1) {
+							const vBase = vOff + pos * span + bundle * width
+							acc += (weights[pos] ?? 0) * (state[vBase + d] ?? 0)
+						}
+						references[outBase + d] = acc / mass
+					}
+				}
+			}
+			const stateBind = { buffer: 0, offset: 0, size: state.byteLength }
+			const fastRaw = buildAttendPass(opened.limits, stateBind, {
+				query: { offset: qOff, stride: queryStride, pitch: width },
+				keys: kOff,
+				values: vOff,
+				span,
+				destination: { offset: dstOff, stride: queryStride },
+				past,
+				count,
+				heads,
+				ratio,
+				width,
+				scale,
+			})
+			const fastPasses = fusePasses([fastRaw], { limits: opened.limits, strict: false })
+			expect(resolvePassProgram(requireValue(fastPasses[0], 'gqa fast'))).toStrictEqual({
+				program: 'attend',
+				entry: 'fast',
+			})
+			const fastOut = await runPassCase(opened.device, {
+				name: `gqa fast width=${width}`,
+				buffers: [new Uint8Array(state.buffer)],
+				steps: [{ writes: [], passes: fastPasses }],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			const fastDiff = fastOut.reduce(
+				(best, val, idx) => Math.max(best, Math.abs(val - (references[idx] ?? 0))),
+				0,
+			)
+			expect(fastDiff).toBeLessThan(1e-4)
+
+			// Verify batched slotsFast and slotsF16Fast with two heterogeneous slots sharing ratio=4 K/V.
+			const slotStride = 2 * kvSize
+			const rowTable = 2 * slotStride
+			const spanTable = rowTable + 2 * count
+			const header = spanTable
+			const cacheF32 = new Float32Array(header + 4)
+			const cacheF32Words = new Uint32Array(cacheF32.buffer)
+			cacheF32.set(state.subarray(kOff, kOff + kvSize), 0)
+			cacheF32.set(state.subarray(vOff, vOff + kvSize), kvSize)
+			cacheF32.set(state.subarray(kOff, kOff + kvSize), slotStride)
+			cacheF32.set(state.subarray(vOff, vOff + kvSize), slotStride + kvSize)
+			for (let t = 0; t < count; t += 1) {
+				cacheF32Words[rowTable + 2 * t] = t % 2
+				cacheF32Words[rowTable + 2 * t + 1] = past + t
+			}
+			cacheF32Words[header] = slotStride
+			cacheF32Words[header + 1] = rowTable
+			cacheF32Words[header + 2] = spanTable
+			cacheF32Words[header + 3] = 0
+			const slotsF32Bind = { buffer: 1, offset: 0, size: cacheF32.byteLength }
+			const slotsRaw = buildAttendPass(opened.limits, stateBind, {
+				query: { offset: qOff, stride: queryStride, pitch: width },
+				keys: 0,
+				values: kvSize,
+				span,
+				destination: { offset: dstOff, stride: queryStride },
+				past: totalPos,
+				count,
+				heads,
+				ratio,
+				width,
+				scale,
+			})
+			const slotsFastPasses = fusePasses(
+				[
+					{
+						...slotsRaw,
+						bindings: [stateBind, slotsF32Bind],
+						parameters: [...slotsRaw.parameters, 0, 1],
+					},
+				],
+				{ limits: opened.limits, strict: false },
+			)
+			expect(resolvePassProgram(requireValue(slotsFastPasses[0], 'gqa slotsFast'))).toStrictEqual({
+				program: 'attend',
+				entry: 'slotsFast',
+			})
+			const slotsOut = await runPassCase(opened.device, {
+				name: `gqa slotsFast width=${width}`,
+				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF32.buffer)],
+				steps: [{ writes: [], passes: slotsFastPasses }],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			const slotsDiff = slotsOut.reduce(
+				(best, val, idx) => Math.max(best, Math.abs(val - (references[idx] ?? 0))),
+				0,
+			)
+			expect(slotsDiff).toBeLessThan(1e-4)
+
+			// Packed u32 F16 cache (2 f16 values per u32 word).
+			const kvWords = kvSize >> 1
+			const f16SlotWords = 2 * kvWords
+			const f16RowTable = 2 * f16SlotWords
+			const f16Header = f16RowTable + 2 * count
+			const stateWords = new Uint32Array(state.buffer)
+			const cacheF16Words = new Uint32Array(f16Header + 4)
+			for (let s = 0; s < 2; s += 1) {
+				const base = s * f16SlotWords
+				for (let w = 0; w < kvWords; w += 1) {
+					const kLo = narrowHalf(stateWords[kOff + 2 * w] ?? 0)
+					const kHi = narrowHalf(stateWords[kOff + 2 * w + 1] ?? 0)
+					cacheF16Words[base + w] = kLo | (kHi << 16)
+					const vLo = narrowHalf(stateWords[vOff + 2 * w] ?? 0)
+					const vHi = narrowHalf(stateWords[vOff + 2 * w + 1] ?? 0)
+					cacheF16Words[base + kvWords + w] = vLo | (vHi << 16)
+				}
+			}
+			for (let t = 0; t < count; t += 1) {
+				cacheF16Words[f16RowTable + 2 * t] = t % 2
+				cacheF16Words[f16RowTable + 2 * t + 1] = past + t
+			}
+			cacheF16Words[f16Header] = f16SlotWords
+			cacheF16Words[f16Header + 1] = f16RowTable
+			cacheF16Words[f16Header + 2] = f16Header
+			cacheF16Words[f16Header + 3] = 0
+			const slotsF16Bind = { buffer: 1, offset: 0, size: cacheF16Words.byteLength }
+			const slotsF16Raw = buildAttendPass(opened.limits, stateBind, {
+				query: { offset: qOff, stride: queryStride, pitch: width },
+				keys: 0,
+				values: kvWords,
+				span: span >> 1,
+				destination: { offset: dstOff, stride: queryStride },
+				past: totalPos,
+				count,
+				heads,
+				ratio,
+				width,
+				scale,
+			})
+			const slotsF16Pass: PassDispatch = {
+				...slotsF16Raw,
+				bindings: [stateBind, slotsF16Bind],
+				groups: [count * groups, 1, 1],
+				parameters: [...slotsF16Raw.parameters, 1, 2],
+			}
+			expect(resolvePassProgram(slotsF16Pass)).toStrictEqual({
+				program: 'attend',
+				entry: 'slotsF16Fast',
+			})
+			const slotsF16Out = await runPassCase(opened.device, {
+				name: `gqa slotsF16Fast width=${width}`,
+				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF16Words.buffer)],
+				steps: [{ writes: [], passes: [slotsF16Pass] }],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			const slotsF16Diff = slotsF16Out.reduce(
+				(best, val, idx) => Math.max(best, Math.abs(val - (references[idx] ?? 0))),
+				0,
+			)
+			expect(slotsF16Out.some((v) => Math.abs(v) > 1e-3)).toBe(true)
+			expect(slotsF16Diff).toBeLessThan(1e-3)
+			expect(
+				slotsF16Out.some(
+					(_, idx) => Math.abs((slotsF16Out[idx] ?? 0) + (references[idx] ?? 0)) > 1e-4,
+				),
+			).toBe(true)
+		},
+	)
 })
 
 describe('planPasses', { timeout: 120_000 }, () => {

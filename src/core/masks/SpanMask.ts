@@ -144,6 +144,35 @@ export class SpanMask<TInner extends MaskState = MaskState> implements SpanMaskI
 	}
 
 	/**
+	 * Returns a fresh packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words when
+	 * forcing the opening delimiter or delegating to `inner.bitset`, or undefined while
+	 * unconstrained or when `inner` provides none.
+	 *
+	 * @param state - The current span mask state
+	 * @param vocabulary - The model's vocabulary size
+	 * @returns A fresh allowed-token bitset, or undefined
+	 */
+	bitset(state: SpanMaskState<TInner>, vocabulary: number): Uint32Array | undefined {
+		this.#checkState(state)
+		if (!isNonNegativeInteger(vocabulary) || !isSafeInteger(vocabulary)) {
+			throw new InferError(
+				`A span mask bitset requires a non-negative safe integer vocabulary size; it received ${String(vocabulary)}.`,
+				{ code: 'ARGUMENT', context: { vocabulary } },
+			)
+		}
+		if (state.phase === 'inner') {
+			return this.#inner.bitset?.(state.inner, vocabulary)
+		}
+		if (this.#limit === undefined || state.count < this.#limit) return undefined
+		const words = new Uint32Array(Math.ceil(vocabulary / 32))
+		const expected = this.#open[state.matched]
+		if (expected !== undefined && expected >= 0 && expected < vocabulary) {
+			words[expected >>> 5] = (1 << (expected & 31)) >>> 0
+		}
+		return words
+	}
+
+	/**
 	 * Masks disallowed token logits in place when forcing the opening delimiter or delegating to the
 	 * inner mask; leaves logits unchanged while unconstrained in the `free` phase.
 	 *

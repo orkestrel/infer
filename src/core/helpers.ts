@@ -142,6 +142,9 @@ import type {
 	MoEBlock,
 	MultiplyCommand,
 	OptimizerStep,
+	ParameterReading,
+	ParameterScale,
+	ParameterState,
 	DeviceChoiceInput,
 	DeviceChoiceResult,
 	DeviceLimits,
@@ -169,6 +172,7 @@ import type {
 	SectionFormat,
 	SectionInterface,
 	SectionOptions,
+	SectionRun,
 	SectionTarget,
 	SelectCommand,
 	SelectPenalty,
@@ -368,6 +372,7 @@ import {
 	EXPONENTIAL_SUBNORMAL,
 	EXPONENTIAL_TAYLOR,
 	EXPONENTIAL_UNDERFLOW,
+	FORWARD_CHUNK,
 	GATE_LOCALS,
 	RECUR_LOCALS,
 	KERNEL_BAND,
@@ -458,6 +463,7 @@ import {
 	isLogitBias,
 	isMaskInterface,
 	isMinP,
+	isParameterScale,
 	isPDFEncodePagesOptions,
 	isPDFRenderImagesOptions,
 	isPositiveInteger,
@@ -18320,22 +18326,26 @@ export function writePatchRows(
 ): void {
 	const { patch, merge } = projector
 	const { width, height } = image.grid
+	const { values } = image
 	const area = patch * patch
 	const span = 3 * area
 	const plane = width * height
-	for (const [position, [row, column]] of computePatchOrder(
-		width / patch,
-		height / patch,
-		merge,
-	).entries()) {
-		for (let item = 0; item < span; item += 1) {
-			const channel = Math.floor(item / area)
-			const rest = item - channel * area
-			const line = Math.floor(rest / patch)
-			view[offset + position * span + item] =
-				image.values[
-					channel * plane + (row * patch + line) * width + column * patch + (rest - line * patch)
-				] ?? 0
+	const order = computePatchOrder(width / patch, height / patch, merge)
+	for (let position = 0; position < order.length; position += 1) {
+		const [row = 0, column = 0] = order[position] ?? []
+		const dstBase = offset + position * span
+		const yBase = row * patch
+		const xBase = column * patch
+		for (let channel = 0; channel < 3; channel += 1) {
+			const channelBase = channel * plane
+			const dstChannel = dstBase + channel * area
+			for (let line = 0; line < patch; line += 1) {
+				const srcRow = channelBase + (yBase + line) * width + xBase
+				const dstRow = dstChannel + line * patch
+				for (let col = 0; col < patch; col += 1) {
+					view[dstRow + col] = values[srcRow + col] ?? 0
+				}
+			}
 		}
 	}
 }
@@ -18372,19 +18382,21 @@ export function computePatchPositions(
 	const { dimension, merge, patch, size } = projector
 	const side = size / patch
 	const order = computePatchOrder(columns, rows, merge)
-	const length = order.length * dimension
+	const out = new Float32Array(order.length * dimension)
 	if (columns === side && rows === side) {
-		return Float32Array.from({ length }, (_, at) => {
-			const position = Math.floor(at / dimension)
+		for (let position = 0; position < order.length; position += 1) {
 			const [row = 0, column = 0] = order[position] ?? []
-			return view[table + (row * side + column) * dimension + (at - position * dimension)] ?? 0
-		})
+			const srcBase = table + (row * side + column) * dimension
+			const dstBase = position * dimension
+			for (let lane = 0; lane < dimension; lane += 1) {
+				out[dstBase + lane] = view[srcBase + lane] ?? 0
+			}
+		}
+		return out
 	}
 	const across = Math.fround(columns > 1 && side > 1 ? (columns - 1) / (side - 1) : columns / side)
 	const down = Math.fround(rows > 1 && side > 1 ? (rows - 1) / (side - 1) : rows / side)
-	return Float32Array.from({ length }, (_, at) => {
-		const position = Math.floor(at / dimension)
-		const lane = at - position * dimension
+	for (let position = 0; position < order.length; position += 1) {
 		const [row = 0, column = 0] = order[position] ?? []
 		const y = Math.fround(row / down)
 		const x = Math.fround(column / across)
@@ -18394,20 +18406,28 @@ export function computePatchPositions(
 		const right = Math.max(0, Math.min(Math.floor(x) + 1, side - 1))
 		const dy = Math.max(0, Math.min(Math.fround(y - top), 1))
 		const dx = Math.max(0, Math.min(Math.fround(x - left), 1))
-		const a = view[table + (top * side + left) * dimension + lane] ?? 0
-		const b = view[table + (top * side + right) * dimension + lane] ?? 0
-		const c = view[table + (bottom * side + left) * dimension + lane] ?? 0
-		const d = view[table + (bottom * side + right) * dimension + lane] ?? 0
 		const ex = Math.fround(1 - dx)
 		const ey = Math.fround(1 - dy)
-		const ab = Math.fround(
-			Math.fround(Math.fround(a * ex) * ey) + Math.fround(Math.fround(b * dx) * ey),
-		)
-		return Math.fround(
-			Math.fround(ab + Math.fround(Math.fround(c * ex) * dy)) +
-				Math.fround(Math.fround(d * dx) * dy),
-		)
-	})
+		const baseA = table + (top * side + left) * dimension
+		const baseB = table + (top * side + right) * dimension
+		const baseC = table + (bottom * side + left) * dimension
+		const baseD = table + (bottom * side + right) * dimension
+		const dstBase = position * dimension
+		for (let lane = 0; lane < dimension; lane += 1) {
+			const a = view[baseA + lane] ?? 0
+			const b = view[baseB + lane] ?? 0
+			const c = view[baseC + lane] ?? 0
+			const d = view[baseD + lane] ?? 0
+			const ab = Math.fround(
+				Math.fround(Math.fround(a * ex) * ey) + Math.fround(Math.fround(b * dx) * ey),
+			)
+			out[dstBase + lane] = Math.fround(
+				Math.fround(ab + Math.fround(Math.fround(c * ex) * dy)) +
+					Math.fround(Math.fround(d * dx) * dy),
+			)
+		}
+	}
+	return out
 }
 
 /**
@@ -18443,20 +18463,30 @@ export function computePatchAngles(
 ): Float32Array<ArrayBuffer> {
 	const order = computePatchOrder(columns, rows, merge)
 	const quarter = head / 4
-	const scale = Math.fround(VISION_THETA ** Math.fround(-2 / (head / 2)))
-	return Float32Array.from({ length: order.length * head }, (_, at) => {
-		const position = Math.floor(at / head)
-		const slot = at - position * head
-		const pair = Math.floor(slot / 2)
+	const pairs = head / 2
+	const scale = Math.fround(VISION_THETA ** Math.fround(-2 / pairs))
+	const out = new Float32Array(order.length * head)
+	for (let position = 0; position < order.length; position += 1) {
 		const [row = 0, column = 0] = order[position] ?? []
-		const start = pair < quarter ? row : column
-		const steps = pair < quarter ? pair : pair - quarter
-		const angle = Array.from({ length: steps }).reduce<number>(
-			(theta) => Math.fround(theta * scale),
-			start,
-		)
-		return slot % 2 === 0 ? Math.cos(angle) : Math.sin(angle)
-	})
+		const dstBase = position * head
+		{
+			let rowTheta = row
+			for (let pair = 0; pair < quarter; pair += 1) {
+				out[dstBase + 2 * pair] = Math.cos(rowTheta)
+				out[dstBase + 2 * pair + 1] = Math.sin(rowTheta)
+				rowTheta = Math.fround(rowTheta * scale)
+			}
+		}
+		{
+			let colTheta = column
+			for (let pair = quarter; pair < pairs; pair += 1) {
+				out[dstBase + 2 * pair] = Math.cos(colTheta)
+				out[dstBase + 2 * pair + 1] = Math.sin(colTheta)
+				colTheta = Math.fround(colTheta * scale)
+			}
+		}
+	}
+	return out
 }
 
 /**
@@ -19490,7 +19520,8 @@ export function buildCopyArguments(
 
 /**
  * Builds the `attend` export's arguments for a command, every one but the share, refusing a command
- * outside the context's layers and limit with the `ARGUMENT` code.
+ * outside the context's layers, active scratch limit (`Math.min(limit, FORWARD_CHUNK)`), and limit
+ * with the `ARGUMENT` code.
  *
  * @remarks
  * It returns the byte addresses of the projection rows, the layer's key rows, its value rows, and
@@ -19524,16 +19555,18 @@ export function buildAttendArguments(
 	const { layer, count, past } = command
 	const { architecture, limit } = context
 	const { layers, queries, groups, head } = architecture
+	const activeLimit = Math.min(limit, FORWARD_CHUNK)
 	const layout = computeMemoryLayout(architecture, limit, context.offset)
 	const cache = layout.blocks[layer]
 	if (
 		cache?.mixer !== 'attention' ||
 		!matchesCount(count, 1) ||
+		count > activeLimit ||
 		!matchesCount(past, 0) ||
 		past + count > limit
 	) {
 		throw new InferError(
-			`An attention pass needs a layer below ${layers} whose block is an attention block, a positive count, and a past whose sum with the count is at most the limit of ${limit}.`,
+			`An attention pass needs a layer below ${layers} whose block is an attention block, a positive count of at most ${activeLimit}, and a past whose sum with the count is at most the limit of ${limit}.`,
 			{ code: 'ARGUMENT', context: { layer, count, past, limit } },
 		)
 	}
@@ -19777,7 +19810,8 @@ export function buildGateArguments(
  * It returns the byte addresses of the fused projection rows, of the layer's window, and of its taps,
  * then `count`, the number of channels, and the projection row's width, `computeDeltaProjection`. The
  * convolution covers one item per channel. The layer's block must be a delta block, `count` a
- * positive integer no larger than the limit, and the taps must end within the memory.
+ * positive integer no larger than `Math.min(limit, FORWARD_CHUNK)`, and the taps must end within the
+ * memory.
  *
  * @example
  * ```ts
@@ -19790,6 +19824,7 @@ export function buildConvolveArguments(
 ): readonly [number, number, number, number, number, number] {
 	const { layer, weight, count } = command
 	const { architecture, limit, memory } = context
+	const activeLimit = Math.min(limit, FORWARD_CHUNK)
 	const layout = computeMemoryLayout(architecture, limit, context.offset)
 	const cache = layout.blocks[layer]
 	const { delta } = architecture
@@ -19798,12 +19833,12 @@ export function buildConvolveArguments(
 		cache?.mixer !== 'delta' ||
 		delta === undefined ||
 		!matchesCount(count, 1) ||
-		count > limit ||
+		count > activeLimit ||
 		!matchesCount(weight, 0) ||
 		weight + 4 * CONVOLUTION_TAPS * channels > memory.buffer.byteLength
 	) {
 		throw new InferError(
-			`A convolution needs a layer below ${architecture.layers} whose block is a delta block, a positive count of at most the limit of ${limit}, and taps that end within the memory.`,
+			`A convolution needs a layer below ${architecture.layers} whose block is a delta block, a positive count of at most the active limit of ${activeLimit}, and taps that end within the memory.`,
 			{ code: 'ARGUMENT', context: { layer, weight, count, limit } },
 		)
 	}
@@ -19819,7 +19854,8 @@ export function buildConvolveArguments(
 
 /**
  * Builds a `recur` command's arguments, every one but the share, refusing a command outside the
- * context's delta blocks and limit with the `ARGUMENT` code.
+ * context's delta blocks and active scratch limit (`Math.min(limit, FORWARD_CHUNK)`) with the
+ * `ARGUMENT` code.
  *
  * @remarks
  * It returns the byte addresses of the fused projection rows, of the layer's matrices, and of the
@@ -19838,12 +19874,18 @@ export function buildRecurArguments(
 ): readonly [number, number, number, number, number, number, number, number, number] {
 	const { layer, count } = command
 	const { architecture, limit } = context
+	const activeLimit = Math.min(limit, FORWARD_CHUNK)
 	const layout = computeMemoryLayout(architecture, limit, context.offset)
 	const cache = layout.blocks[layer]
 	const { delta } = architecture
-	if (cache?.mixer !== 'delta' || delta === undefined || !matchesCount(count, 1) || count > limit) {
+	if (
+		cache?.mixer !== 'delta' ||
+		delta === undefined ||
+		!matchesCount(count, 1) ||
+		count > activeLimit
+	) {
 		throw new InferError(
-			`A delta pass needs a layer below ${architecture.layers} whose block is a delta block, and a positive count of at most the limit of ${limit}.`,
+			`A delta pass needs a layer below ${architecture.layers} whose block is a delta block, and a positive count of at most the active limit of ${activeLimit}.`,
 			{ code: 'ARGUMENT', context: { layer, count, limit } },
 		)
 	}
@@ -20310,11 +20352,11 @@ export async function raceThreadStart(
  * @remarks
  * The blocks' caches sit from element 0, one after another in layer order, as `computeBlockOffset`
  * places them. The activations sit where `computeActivationOffset` places them, their rows in the
- * order `MemoryLayout` names, `limit` rows each, then the one logits row of `vocabulary` elements and
- * the gate rows of a family whose `gated` is `true`. The quantized region follows, `4 * limit *
- * widest` bytes, `widest` the largest of `dimension`, `queries * head`, and `width`, and the weights
- * begin after it. Each region starts on a `MEMORY_ALIGNMENT` boundary. `computeWeightLayout` places
- * the weights from `weights`.
+ * order `MemoryLayout` names, `Math.min(limit, FORWARD_CHUNK)` rows each, then the one logits row
+ * of `vocabulary` elements and the gate rows of a family whose `gated` is `true`. The quantized
+ * region follows, `4 * Math.min(limit, FORWARD_CHUNK) * widest` bytes, `widest` the largest of
+ * `dimension`, `queries * head`, and `width`, and the weights begin after it. Each region starts on
+ * a `MEMORY_ALIGNMENT` boundary. `computeWeightLayout` places the weights from `weights`.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -20331,17 +20373,19 @@ export function computeMemoryLayout(
 	offset = 0,
 ): MemoryLayout {
 	const { family, dimension, queries, groups, head, width, vocabulary, delta, moe } = architecture
+	const active = Math.min(limit, FORWARD_CHUNK)
 	const window = delta === undefined ? 0 : (delta.taps - 1) * computeChannels(delta)
 	const activations = offset + computeActivationOffset(architecture, limit)
-	const attended = limit * computeProjectedWidth(architecture)
-	const residual = attended + limit * queries * head
-	const normed = residual + limit * dimension
-	const gated = normed + limit * dimension
-	const product = gated + 2 * limit * width
-	const logits = product + limit * width
+	const attended = active * computeProjectedWidth(architecture)
+	const residual = attended + active * queries * head
+	const normed = residual + active * dimension
+	const gated = normed + active * dimension
+	const product = gated + 2 * active * width
+	const logits = product + active * width
 	const gates = logits + vocabulary
-	const baseEnd = gates + (ARCHITECTURE_FAMILIES[family].gated ? limit * queries * head : 0)
-	const scratch = moe === undefined ? undefined : computeExpertScratch(architecture, limit, baseEnd)
+	const baseEnd = gates + (ARCHITECTURE_FAMILIES[family].gated ? active * queries * head : 0)
+	const scratch =
+		moe === undefined ? undefined : computeExpertScratch(architecture, active, baseEnd)
 	const quantized = alignOffset(activations + (scratch?.[1] ?? baseEnd), MEMORY_ALIGNMENT)
 	const widest = Math.max(dimension, queries * head, width)
 	return {
@@ -20363,7 +20407,7 @@ export function computeMemoryLayout(
 		gates,
 		...(scratch === undefined ? {} : { experts: scratch[0] }),
 		quantized: 4 * quantized,
-		weights: 4 * alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT),
+		weights: 4 * alignOffset(quantized + active * widest, MEMORY_ALIGNMENT),
 	}
 }
 
@@ -20373,10 +20417,11 @@ export function computeMemoryLayout(
  *
  * @remarks
  * Equals a quarter of the `weights` byte of `computeMemoryLayout` for the same arguments: the cache,
- * the activations, and the quantized region. The weights follow, as many bytes as
- * `computeWeightLayout` counts for the base's tensor formats, so a memory holds at least this many
- * elements, and a shape whose count passes one WebAssembly memory is refused before anything is
- * read.
+ * the activations, and the quantized region. Activation and quantized scratch size is capped at
+ * `Math.min(limit, FORWARD_CHUNK)` rows while KV cache spans `limit`. The weights follow, as many
+ * bytes as `computeWeightLayout` counts for the base's tensor formats, so a memory holds at least
+ * this many elements, and a shape whose count passes one WebAssembly memory is refused before
+ * anything is read.
  *
  * @param architecture - The decoder's shape
  * @param limit - The most state tokens one forward admits
@@ -20389,23 +20434,24 @@ export function computeMemoryLayout(
  */
 export function computeMemoryLength(architecture: Architecture, limit: number): number {
 	const { family, dimension, queries, head, width, vocabulary, moe } = architecture
+	const active = Math.min(limit, FORWARD_CHUNK)
 	const attended = queries * head
 	const baseEnd =
-		limit * computeProjectedWidth(architecture) +
-		(ARCHITECTURE_FAMILIES[family].gated ? 2 : 1) * limit * attended +
-		2 * limit * dimension +
-		3 * limit * width +
+		active * computeProjectedWidth(architecture) +
+		(ARCHITECTURE_FAMILIES[family].gated ? 2 : 1) * active * attended +
+		2 * active * dimension +
+		3 * active * width +
 		vocabulary
 	const moeEnd =
 		moe === undefined
 			? baseEnd
-			: (computeExpertScratch(architecture, limit, baseEnd)?.[1] ?? baseEnd)
+			: (computeExpertScratch(architecture, active, baseEnd)?.[1] ?? baseEnd)
 	const quantized = alignOffset(
 		computeActivationOffset(architecture, limit) + moeEnd,
 		MEMORY_ALIGNMENT,
 	)
 	const widest = Math.max(dimension, attended, width)
-	return alignOffset(quantized + limit * widest, MEMORY_ALIGNMENT)
+	return alignOffset(quantized + active * widest, MEMORY_ALIGNMENT)
 }
 
 /**
@@ -27737,9 +27783,9 @@ export function buildPassWeights(
  * and `up` weight matrices inside device buffer 2.
  *
  * @remarks
- * Places the `h` scratch region at byte 0 with room for `limit * maxRank` single-precision values,
- * then places each pair's `down` (`[rank, columns]`) and `up` (`[rows, rank]`) matrices in
- * `adapter.pairs` order, every region aligned to `alignment` bytes.
+ * Places the `h` scratch region at byte 0 with room for `Math.min(limit, FORWARD_CHUNK) * maxRank`
+ * single-precision values, then places each pair's `down` (`[rank, columns]`) and `up`
+ * (`[rows, rank]`) matrices in `adapter.pairs` order, every region aligned to `alignment` bytes.
  *
  * @param adapter - The LoRA adapter whose pairs buffer 2 holds
  * @param limit - The backbone's state limit in rows
@@ -27758,7 +27804,8 @@ export function computePassAdapterLayout(
 	alignment: number,
 ): PassAdapterLayout {
 	const maxRank = Math.max(1, ...adapter.pairs.map((pair) => pair.rank))
-	const scratchBytes = alignOffset(Math.max(16, 4 * limit * maxRank), alignment)
+	const active = Math.min(limit, FORWARD_CHUNK)
+	const scratchBytes = alignOffset(Math.max(16, 4 * active * maxRank), alignment)
 	const spans = adapter.pairs.map(
 		(pair) =>
 			[
@@ -28040,7 +28087,8 @@ export function buildSelectPasses(
 
 /**
  * Builds the `transpose` (`dX += dY @ W`) backward passes for one quantized or floating-point base
- * matrix run, selecting the 2D `32x32` tiled GEMM from `PASS_GEMM_MIN` rows upward.
+ * matrix run, selecting the `32x32` tiled GEMM from `PASS_GEMM_MIN` rows and `64x64` from
+ * `PASS_GEMM_TILE` rows upward.
  *
  * @param limits - The device's limits
  * @param state - The activation/gradient buffer binding (buffer 0)
@@ -28069,13 +28117,15 @@ export function buildTransposePasses(
 ): readonly PassDispatch[] {
 	const { columns, count, source, destination, accumulate, buffer = 1 } = options
 	const tiled = count >= PASS_GEMM_MIN
+	const largeTile = count >= PASS_GEMM_TILE
+	const tileWidth = largeTile ? PASS_TILE : PASS_GEMM_TILE
 	return buildMatrixParts(limits, run, columns, 0, buffer).map(
 		([first, rows, bindings, offsets], partIndex): PassDispatch => ({
 			program: 'transpose',
 			format: run.format,
 			bindings: [state, ...bindings],
 			groups: tiled
-				? [Math.ceil(columns / PASS_GEMM_TILE), Math.ceil(count / PASS_GEMM_TILE), 1]
+				? [Math.ceil(columns / tileWidth), Math.ceil(count / tileWidth), 1]
 				: computePassGroups(Math.ceil((count * columns) / PASS_WORKGROUP), limits),
 			parameters: [
 				offsets[0] ?? 0,
@@ -28153,13 +28203,92 @@ export function buildOuterPass(
 }
 
 /**
- * Builds the three on-device `adamw` passes (`norm`, `reduce`, `update`) for global-L2-norm-clipped
- * decoupled AdamW over contiguous parameter/gradient/moment slabs.
+ * Coalesces ordered trainable parameter slots into contiguous `adamw.update` dispatch slices grouped
+ * by matching `(localStep, rate, decay)`, while keeping Cautious multi-dimensional tensors
+ * separate for per-tensor alignment counting.
+ *
+ * @param slots - Ordered contiguous parameter slots with name, slab offset, length, local step, and optional tensor shape
+ * @param update - The optimizer step carrying base and per-parameter hyperparameters
+ * @returns Contiguous merged slices preserving order and resolved per-slice rate, decay, and cautious mode
+ *
+ * @example
+ * ```ts
+ * buildAdamWSlices([{ name: 'a', offset: 0, length: 4, localStep: 1 }], { step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 }).length // 1
+ * ```
+ */
+export function buildAdamWSlices(
+	slots: ReadonlyArray<{
+		readonly name: string
+		readonly offset: number
+		readonly length: number
+		readonly localStep: number
+		readonly shape?: readonly number[]
+	}>,
+	update: OptimizerStep,
+): ReadonlyArray<{
+	readonly offset: number
+	readonly length: number
+	readonly localStep: number
+	readonly rate: number
+	readonly decay: number
+	readonly cautious?: boolean
+}> {
+	const merged: Array<{
+		offset: number
+		length: number
+		localStep: number
+		rate: number
+		decay: number
+		cautious: boolean
+	}> = []
+	for (const slot of slots) {
+		const resolved = resolveOptimizerStep(update, slot.name)
+		const cautious =
+			update.cautious === true && (slot.shape === undefined || slot.shape.length >= 2)
+		const prev = merged.at(-1)
+		if (
+			!cautious &&
+			prev !== undefined &&
+			!prev.cautious &&
+			prev.offset + prev.length === slot.offset &&
+			prev.localStep === slot.localStep &&
+			readFloatBits(prev.rate) === readFloatBits(resolved.rate) &&
+			readFloatBits(prev.decay) === readFloatBits(resolved.decay)
+		) {
+			prev.length += slot.length
+			continue
+		}
+		merged.push({
+			offset: slot.offset,
+			length: slot.length,
+			localStep: slot.localStep,
+			rate: resolved.rate,
+			decay: resolved.decay,
+			cautious,
+		})
+	}
+	return Object.freeze(
+		merged.map((entry) =>
+			Object.freeze({
+				offset: entry.offset,
+				length: entry.length,
+				localStep: entry.localStep,
+				rate: entry.rate,
+				decay: entry.decay,
+				...(entry.cautious ? { cautious: true } : {}),
+			}),
+		),
+	)
+}
+
+/**
+ * Builds the on-device `adamw` passes (`norm`, `reduce`, and per-slice `update` or `count`,
+ * `tally`, `cautious`) for global-L2-norm-clipped decoupled AdamW over contiguous parameter slabs.
  *
  * @param limits - The device's limits
  * @param bindings - The five storage bindings (`params`, `grads`, `firsts`, `seconds`, `scalars`)
  * @param options - Total active parameter count, update hyperparameters, gradient scale, and slices
- * with their deterministic per-slot `localStep` for bias correction
+ * with their deterministic per-slot `localStep` for bias correction and optional resolved `rate`/`decay`/`cautious`
  * @returns The `adamw` passes in dispatch order
  *
  * @example
@@ -28184,6 +28313,9 @@ export function buildAdamWPasses(
 			readonly offset: number
 			readonly length: number
 			readonly localStep: number
+			readonly rate?: number
+			readonly decay?: number
+			readonly cautious?: boolean
 		}>
 	},
 ): readonly PassDispatch[] {
@@ -28191,12 +28323,10 @@ export function buildAdamWPasses(
 	const blocks = Math.min(256, Math.max(1, Math.ceil(total / PASS_WORKGROUP)), limits.groups)
 	const gradScaleBits = readFloatBits(gradScale)
 	const clipBits = readFloatBits(update.clip)
-	const rateBits = readFloatBits(update.rate)
-	const decayBits = readFloatBits(update.decay)
 	const beta1Bits = readFloatBits(update.first)
 	const beta2Bits = readFloatBits(update.second)
 	const epsilonBits = readFloatBits(update.epsilon)
-	return [
+	const passes: PassDispatch[] = [
 		{
 			program: 'adamw',
 			bindings,
@@ -28209,31 +28339,149 @@ export function buildAdamWPasses(
 			groups: [1, 1, 1],
 			parameters: [1, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0],
 		},
-		...slices.map((slice): PassDispatch => {
-			const corr1 = 1 - update.first ** slice.localStep
-			const corr2 = 1 - update.second ** slice.localStep
-			return {
-				program: 'adamw',
-				bindings,
-				groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
-				parameters: [
-					2,
-					slice.offset,
-					slice.length,
-					blocks,
-					gradScaleBits,
-					clipBits,
-					rateBits,
-					decayBits,
-					beta1Bits,
-					beta2Bits,
-					readFloatBits(corr1),
-					readFloatBits(corr2),
-					epsilonBits,
-				],
-			}
-		}),
 	]
+	for (const slice of slices) {
+		const corr1 = 1 - update.first ** slice.localStep
+		const corr2 = 1 - update.second ** slice.localStep
+		const rateBits = readFloatBits(slice.rate ?? update.rate)
+		const decayBits = readFloatBits(slice.decay ?? update.decay)
+		const corr1Bits = readFloatBits(corr1)
+		const corr2Bits = readFloatBits(corr2)
+		if (slice.cautious === true) {
+			const sliceBlocks = Math.min(
+				256,
+				Math.max(1, Math.ceil(slice.length / PASS_WORKGROUP)),
+				limits.groups,
+			)
+			const shared = [
+				slice.offset,
+				slice.length,
+				sliceBlocks,
+				gradScaleBits,
+				clipBits,
+				rateBits,
+				decayBits,
+				beta1Bits,
+				beta2Bits,
+				corr1Bits,
+				corr2Bits,
+				epsilonBits,
+			] as const
+			passes.push(
+				{ program: 'adamw', bindings, groups: [sliceBlocks, 1, 1], parameters: [3, ...shared] },
+				{ program: 'adamw', bindings, groups: [1, 1, 1], parameters: [4, ...shared] },
+				{
+					program: 'adamw',
+					bindings,
+					groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
+					parameters: [5, ...shared],
+				},
+			)
+			continue
+		}
+		passes.push({
+			program: 'adamw',
+			bindings,
+			groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
+			parameters: [
+				2,
+				slice.offset,
+				slice.length,
+				blocks,
+				gradScaleBits,
+				clipBits,
+				rateBits,
+				decayBits,
+				beta1Bits,
+				beta2Bits,
+				corr1Bits,
+				corr2Bits,
+				epsilonBits,
+			],
+		})
+	}
+	return passes
+}
+
+/**
+ * Coalesces consecutive contiguous section linear slices into larger GEMM runs for `forward`,
+ * `outer`, or `transpose` dispatches when enabled.
+ *
+ * @remarks
+ * Only merges adjacent slices in the same weight buffer whose weight matrices, activation offsets,
+ * activation strides, and (for `outer`) writable gradient slabs are contiguous. Read-only overlay
+ * slices (`activeOffset` absent) are omitted in `outer` mode and never merged with active buffer `2`.
+ *
+ * @param slices - Ordered resolved section slices from a linear group
+ * @param columns - Input feature width per weight row in `F32` elements
+ * @param coalesce - True to merge contiguous slices; false to preserve each slice individually
+ * @param mode - Pass kind being partitioned (`'forward'`, `'outer'`, or `'transpose'`)
+ * @returns Frozen contiguous section runs in dispatch order
+ *
+ * @example
+ * ```ts
+ * buildSectionRuns([{ buffer: 2, weightOffset: 0, rows: 64, activationOffset: 0, activationStride: 128, activeOffset: 0 }, { buffer: 2, weightOffset: 6144, rows: 64, activationOffset: 64, activationStride: 128, activeOffset: 6144 }], 96, true, 'forward').length // 1
+ * ```
+ */
+export function buildSectionRuns(
+	slices: readonly SectionRun[],
+	columns: number,
+	coalesce: boolean,
+	mode: 'forward' | 'outer' | 'transpose',
+): readonly SectionRun[] {
+	const candidates =
+		mode === 'outer' ? slices.filter((slice) => slice.activeOffset !== undefined) : slices
+	const runs: Array<{
+		buffer: number
+		weightOffset: number
+		rows: number
+		activationOffset: number
+		activationStride: number
+		activeOffset: number | undefined
+	}> = []
+	for (const slice of candidates) {
+		const prev = runs.at(-1)
+		const activeContiguous =
+			prev !== undefined &&
+			prev.activeOffset !== undefined &&
+			slice.activeOffset !== undefined &&
+			prev.activeOffset + prev.rows * columns === slice.activeOffset
+		if (
+			coalesce &&
+			prev !== undefined &&
+			prev.buffer === slice.buffer &&
+			prev.weightOffset + prev.rows * columns === slice.weightOffset &&
+			prev.activationStride === slice.activationStride &&
+			prev.activationOffset + prev.rows === slice.activationOffset &&
+			(mode !== 'outer' || activeContiguous)
+		) {
+			prev.rows += slice.rows
+			if (!activeContiguous) {
+				prev.activeOffset = undefined
+			}
+			continue
+		}
+		runs.push({
+			buffer: slice.buffer,
+			weightOffset: slice.weightOffset,
+			rows: slice.rows,
+			activationOffset: slice.activationOffset,
+			activationStride: slice.activationStride,
+			activeOffset: slice.activeOffset,
+		})
+	}
+	return Object.freeze(
+		runs.map((run) =>
+			Object.freeze({
+				buffer: run.buffer,
+				weightOffset: run.weightOffset,
+				rows: run.rows,
+				activationOffset: run.activationOffset,
+				activationStride: run.activationStride,
+				...(run.activeOffset === undefined ? {} : { activeOffset: run.activeOffset }),
+			}),
+		),
+	)
 }
 
 /**
@@ -29677,15 +29925,17 @@ export function resolvePassBank(
  */
 export function planPasses(input: PassPlanInput): PassPlan {
 	const { architecture, weights, limit, limits, count, past, depth } = input
+	const activeLimit = Math.min(limit, FORWARD_CHUNK)
 	if (
 		!matchesCount(count, 1) ||
+		count > activeLimit ||
 		!matchesCount(past, 0) ||
 		past + count > limit ||
 		!matchesCount(depth, 0) ||
 		depth > weights.blocks.length
 	) {
 		throw new InferError(
-			`A pass plan runs a positive count of rows after a past whose sum with it is at most the limit of ${limit}, through 0 to ${weights.blocks.length} blocks.`,
+			`A pass plan runs 1 to ${activeLimit} rows after a past whose sum with it is at most the limit of ${limit}, through 0 to ${weights.blocks.length} blocks.`,
 			{ code: 'ARGUMENT', context: { count, past, limit, depth } },
 		)
 	}
@@ -31107,6 +31357,12 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 			{ code: 'ARGUMENT', context: { scale: example.scale } },
 		)
 	}
+	if (example.detailed !== undefined && !isBoolean(example.detailed)) {
+		throw new InferError(
+			`A training example detailed flag must be a boolean; it received ${typeof example.detailed}.`,
+			{ code: 'ARGUMENT', context: { detailed: example.detailed } },
+		)
+	}
 	for (let index = 0; index < example.tokens.length; index += 1) {
 		const token = example.tokens[index] ?? vocabulary
 		if (token >= vocabulary) {
@@ -31119,17 +31375,60 @@ export function checkTokenSpan(example: TokenSpan, limit: number, vocabulary: nu
 }
 
 /**
+ * Resolves the effective learning rate and decoupled weight decay coefficient for a named parameter
+ * by multiplying `OptimizerStep` base scalars with any matching `parameters[name]` override.
+ *
+ * @remarks
+ * Both `rate` and `decay` in `ParameterScale` are multiplicative factors on `update.rate` and
+ * `update.decay`. Because decoupled AdamW applies weight decay `p * (effectiveRate * effectiveDecay)`,
+ * scaling `rate` by `k` while leaving `decay` unset scales decay mass by `k`; set `decay: 1 / k`
+ * to hold per-step decay mass constant.
+ *
+ * @param update - The optimizer step configuration
+ * @param name - The trainable parameter tensor name
+ * @returns Effective `{ rate, decay }` scalars for the named parameter
+ *
+ * @example
+ * ```ts
+ * resolveOptimizerStep({ step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1, parameters: { 'blk.0.attn_q.weight.lora_b': { rate: 16, decay: 0 } } }, 'blk.0.attn_q.weight.lora_b') // { rate: 0.0016, decay: 0 }
+ * ```
+ */
+export function resolveOptimizerStep(
+	update: OptimizerStep,
+	name: string,
+): { readonly rate: number; readonly decay: number } {
+	const parameters = update.parameters
+	const scale: ParameterScale | undefined =
+		parameters !== undefined && Object.hasOwn(parameters, name) ? parameters[name] : undefined
+	return {
+		rate: update.rate * (scale?.rate ?? 1),
+		decay: update.decay * (scale?.decay ?? 1),
+	}
+}
+
+/**
  * Validates an `OptimizerStep` record, refusing invalid step indices, rates, moment decays,
- * epsilon, clip bounds, or gradient scales with the `ARGUMENT` code.
+ * epsilon, clip bounds, gradient scales, or unknown/invalid `parameters` entries with the
+ * `ARGUMENT` code.
  *
  * @param update - The optimizer step configuration to validate
+ * @param names - Optional known trainable parameter name set validated against `update.parameters`
  *
  * @example
  * ```ts
  * checkOptimizerStep({ step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 })
  * ```
  */
-export function checkOptimizerStep(update: OptimizerStep): void {
+export function checkOptimizerStep(update: OptimizerStep, names?: ReadonlySet<string>): void {
+	const parameters = update.parameters
+	const entries =
+		parameters !== undefined && isRecord(parameters) ? Object.entries(parameters) : undefined
+	const invalidEntries =
+		entries?.filter(([key, entry]) => !isNonEmptyString(key) || !isParameterScale(entry)) ?? []
+	const unknownNames =
+		names === undefined || entries === undefined
+			? []
+			: entries.map(([key]) => key).filter((key) => isNonEmptyString(key) && !names.has(key))
 	checkFaults(
 		[
 			[
@@ -31171,6 +31470,22 @@ export function checkOptimizerStep(update: OptimizerStep): void {
 				{ scale: update.scale },
 				update.scale === undefined || isPositiveNumber(update.scale),
 				`its scale is ${renderNumber(update.scale)}, not a positive finite number`,
+			],
+			[
+				{ parameters },
+				parameters === undefined ||
+					(isRecord(parameters) && entries !== undefined && invalidEntries.length === 0),
+				'its parameters must be a map of valid ParameterScale multipliers',
+			],
+			[
+				{ parameters },
+				unknownNames.length === 0,
+				`its parameters contain unknown keys: ${unknownNames.map((name) => quoteFaultText(name)).join(', ')}`,
+			],
+			[
+				{ cautious: update.cautious },
+				update.cautious === undefined || isBoolean(update.cautious),
+				'its cautious flag must be a boolean',
 			],
 		],
 		(named) => `An optimizer step refuses: ${named}.`,
@@ -33326,6 +33641,8 @@ export function backwardAttentionTile(
  * @param gradScale - Batch gradient multiplier (`update.scale ?? 1`)
  * @param clipScale - Global L2 norm clip multiplier in `(0, 1]`
  * @param localStep - 1-based step count used for bias correction
+ * @param name - Optional parameter tensor name resolved against `update.parameters`
+ * @param shape - Optional tensor shape dimensions (`shape.length >= 2` enables Cautious masking when requested)
  *
  * @example
  * ```ts
@@ -33341,12 +33658,38 @@ export function stepAdamW(
 	gradScale: number,
 	clipScale: number,
 	localStep: number,
+	name?: string,
+	shape?: readonly number[],
 ): void {
-	const { rate, decay, first: beta1, second: beta2, epsilon } = update
+	const { rate, decay } = name === undefined ? update : resolveOptimizerStep(update, name)
+	const { first: beta1, second: beta2, epsilon } = update
 	const corr1 = 1 - beta1 ** localStep
 	const corr2 = 1 - beta2 ** localStep
 	const scale = gradScale * clipScale
-	const retain = 1 - rate * decay
+	const decayRate = rate * decay
+	const useCautious = update.cautious === true && (shape === undefined || shape.length >= 2)
+	if (useCautious) {
+		let alignedCount = 0
+		for (let index = 0; index < values.length; index += 1) {
+			const g = Math.fround((grad[index] ?? 0) * scale)
+			const m = Math.fround(beta1 * (first[index] ?? 0) + (1 - beta1) * g)
+			if ((m > 0 && g > 0) || (m < 0 && g < 0)) alignedCount += 1
+		}
+		const invShare =
+			alignedCount > 0 && values.length > 0 ? 1 / Math.max(alignedCount / values.length, 0.25) : 0
+		for (let index = 0; index < values.length; index += 1) {
+			const g = Math.fround((grad[index] ?? 0) * scale)
+			const m = Math.fround(beta1 * (first[index] ?? 0) + (1 - beta1) * g)
+			const v = Math.fround(beta2 * (second[index] ?? 0) + (1 - beta2) * g * g)
+			first[index] = m
+			second[index] = v
+			const w = values[index] ?? 0
+			const aligned = (m > 0 && g > 0) || (m < 0 && g < 0)
+			const step = aligned ? (rate * invShare * (m / corr1)) / (Math.sqrt(v / corr2) + epsilon) : 0
+			values[index] = Math.fround(w - (w * decayRate + step))
+		}
+		return
+	}
 	for (let index = 0; index < values.length; index += 1) {
 		const g = (grad[index] ?? 0) * scale
 		const m = beta1 * (first[index] ?? 0) + (1 - beta1) * g
@@ -33355,10 +33698,132 @@ export function stepAdamW(
 		second[index] = Math.fround(v)
 		const mHat = Math.fround(m) / corr1
 		const vHat = Math.fround(v) / corr2
-		values[index] = Math.fround(
-			(values[index] ?? 0) * retain - (rate * mHat) / (Math.sqrt(vHat) + epsilon),
+		const w = values[index] ?? 0
+		values[index] = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
+	}
+}
+
+/**
+ * Computes one active parameter tensor's value, gradient, peak, projected AdamW update norms, and
+ * sign alignment in `Float64` without mutating parameters, gradients, or optimizer moments.
+ *
+ * @param state - The active parameter values and AdamW moment buffers
+ * @param gradients - The accumulated `F32` gradients matching `state.values.length`
+ * @param update - The optimizer hyperparameters for the upcoming `step` call
+ * @param clipScale - The precomputed global L2 clip multiplier in `(0, 1]`
+ * @param localStep - The 1-based local AdamW bias-correction step index for this tensor
+ * @returns An immutable `ParameterReading` with L2 `gradient`, `weight`, `update` norms, L-infinity `peak`, and sign `alignment`
+ *
+ * @example
+ * ```ts
+ * const reading = computeParameterReading(state, gradients, { step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 }, 1, 1)
+ * reading.gradient >= 0 // true
+ * ```
+ */
+export function computeParameterReading(
+	state: ParameterState,
+	gradients: Float32Array,
+	update: OptimizerStep,
+	clipScale: number,
+	localStep: number,
+): ParameterReading {
+	const { name, shape, values, first, second } = state
+	const length = values.length
+	if (gradients.length !== length || first.length !== length || second.length !== length) {
+		throw new InferError(
+			`A parameter measurement requires matching buffer lengths for ${quoteFaultText(name)}.`,
+			{
+				code: 'ARGUMENT',
+				context: {
+					name,
+					values: length,
+					gradients: gradients.length,
+					first: first.length,
+					second: second.length,
+				},
+			},
 		)
 	}
+	const { rate, decay } = resolveOptimizerStep(update, name)
+	const { first: beta1, second: beta2, epsilon } = update
+	const gradScale = update.scale ?? 1
+	const corr1 = 1 - beta1 ** localStep
+	const corr2 = 1 - beta2 ** localStep
+	const decayRate = rate * decay
+	const useCautious = update.cautious === true && shape.length >= 2
+	let gradSq = 0
+	let peak = 0
+	let weightSq = 0
+	let updateSq = 0
+	let alignedCount = 0
+	let poisoned = false
+	for (let index = 0; index < length; index += 1) {
+		const gScaled = (gradients[index] ?? 0) * gradScale
+		gradSq += gScaled * gScaled
+		const absG = Math.abs(gScaled)
+		if (Number.isNaN(absG)) {
+			peak = Number.NaN
+		} else if (!Number.isNaN(peak) && absG > peak) {
+			peak = absG
+		}
+		const w = values[index] ?? 0
+		weightSq += w * w
+		const g = gScaled * clipScale
+		const g32 = Math.fround(g)
+		const m32 = Math.fround(beta1 * (first[index] ?? 0) + (1 - beta1) * g32)
+		if (Number.isNaN(g32) || Number.isNaN(m32)) {
+			poisoned = true
+		} else if ((m32 > 0 && g32 > 0) || (m32 < 0 && g32 < 0)) {
+			alignedCount += 1
+		}
+		if (!useCautious) {
+			const m = beta1 * (first[index] ?? 0) + (1 - beta1) * g
+			const v = beta2 * (second[index] ?? 0) + (1 - beta2) * g * g
+			const mHat = Math.fround(m) / corr1
+			const vHat = Math.fround(v) / corr2
+			const next = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
+			const delta = next - w
+			updateSq += delta * delta
+		}
+	}
+	const alignment = poisoned ? Number.NaN : length === 0 ? 0 : alignedCount / length
+	if (useCautious) {
+		const invShare = poisoned
+			? Number.NaN
+			: alignedCount > 0 && length > 0
+				? 1 / Math.max(alignedCount / length, 0.25)
+				: 0
+		let cautiousUpdateSq = 0
+		for (let index = 0; index < length; index += 1) {
+			const g = Math.fround((gradients[index] ?? 0) * gradScale * clipScale)
+			const m = Math.fround(beta1 * (first[index] ?? 0) + (1 - beta1) * g)
+			const v = Math.fround(beta2 * (second[index] ?? 0) + (1 - beta2) * g * g)
+			const w = values[index] ?? 0
+			const aligned = (m > 0 && g > 0) || (m < 0 && g < 0)
+			const step = aligned ? (rate * invShare * (m / corr1)) / (Math.sqrt(v / corr2) + epsilon) : 0
+			const next = Math.fround(w - (w * decayRate + step))
+			const delta = next - w
+			cautiousUpdateSq += delta * delta
+		}
+		return Object.freeze({
+			name,
+			shape: Object.freeze([...shape]),
+			gradient: Math.sqrt(gradSq),
+			peak,
+			weight: Math.sqrt(weightSq),
+			update: Math.sqrt(cautiousUpdateSq),
+			alignment,
+		})
+	}
+	return Object.freeze({
+		name,
+		shape: Object.freeze([...shape]),
+		gradient: Math.sqrt(gradSq),
+		peak,
+		weight: Math.sqrt(weightSq),
+		update: Math.sqrt(updateSq),
+		alignment,
+	})
 }
 
 /**
@@ -34697,22 +35162,24 @@ export function resolveSkinnyPass(
  * A `multiply` pass runs `fast`, `gate`, or `gateFast` by its optional ninth parameter (`1`, `2`,
  * or `3`) or else `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below `PASS_GEMM_TILE`,
  * and `tile` from there, its row count read from parameter 7; a `transpose` pass runs `decode`
- * below `PASS_GEMM_MIN` and `tile32` from there, its count read from index 8; an `embed` pass runs
+ * below `PASS_GEMM_MIN` rows, `tile32` below `PASS_GEMM_TILE`, and `tile` from there, its count
+ * read from index 8; an `embed` pass runs
  * `main`; an `expert` pass runs `main`, `gradient`, `fast`, or `tile32` by its sixteenth parameter
  * (0, 1, 2, or 3); an `expertGate` pass runs `main`, `fast`, or `tile32` by its nineteenth
  * parameter (0, 1, or 2); an `expertBucket` pass runs `main`; a `route` pass runs `main`,
  * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `project` when its first
  * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`,
- * `topk2`, or `mask` by its first parameter (0, 1, 2, 3, or 4); an `adamw` pass runs `norm`,
- * `reduce`, or `update` by its first parameter; a `rotate` pass runs `main`, `inverse`, or
+ * `topk2`, `mask`, or `bitset` by its first parameter (0, 1, 2, 3, 4, or 5); an `adamw` pass runs
+ * `norm`, `reduce`, or `update` by its first parameter; a `rotate` pass runs `main`, `inverse`, or
  * `shift` by its optional tenth parameter; `copy`, `attend`, and `recur` run `slot` when given
  * extra cache/slot bindings (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot`
  * when `bindings.length > 2` and `main` otherwise; a trailing `slots` selector word of 1 (index 6
  * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
- * before the binding count is read, and an `attend` pass whose `fast` word at index 14 is also 1
- * runs `slotsFast`; every other pass runs `main`. The selection holds `format` exactly when
- * the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a `multiply`,
- * `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
+ * before the binding count is read, an `attend` pass whose `fast` word at index 14 is also 1 runs
+ * `slotsFast`, a `copy` pass with index 6 equal to 2 runs `slotsF16`, and an `attend` pass with
+ * index 15 equal to 2 runs `slotsF16Fast`; every other pass runs `main`. The selection holds `format`
+ * exactly when the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a
+ * `multiply`, `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
  * @param dispatch - The pass
  * @returns The selection the pass runs
@@ -34755,7 +35222,8 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 			return { program, entry, format }
 		}
 		if (program === 'transpose') {
-			const entry = (parameters[8] ?? 0) < PASS_GEMM_MIN ? 'decode' : 'tile32'
+			const count = parameters[8] ?? 0
+			const entry = count < PASS_GEMM_MIN ? 'decode' : count < PASS_GEMM_TILE ? 'tile32' : 'tile'
 			return { program, entry, format }
 		}
 		if (program === 'embed') return { program, entry: 'main', format }
@@ -34785,24 +35253,42 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 						? 'topk1'
 						: mode === 3
 							? 'topk2'
-							: 'mask'
+							: mode === 5
+								? 'bitset'
+								: 'mask'
 		return { program, entry }
 	}
 	if (program === 'adamw') {
 		const mode = parameters[0] ?? 0
-		return { program, entry: mode === 0 ? 'norm' : mode === 1 ? 'reduce' : 'update' }
+		const entry =
+			mode === 0
+				? 'norm'
+				: mode === 1
+					? 'reduce'
+					: mode === 3
+						? 'count'
+						: mode === 4
+							? 'tally'
+							: mode === 5
+								? 'cautious'
+								: 'update'
+		return { program, entry }
 	}
 	if (program === 'rotate') {
 		const mode = parameters[9] ?? 0
 		return { program, entry: mode === 1 ? 'inverse' : mode === 2 ? 'shift' : 'main' }
 	}
 	if (program === 'copy') {
-		if ((parameters[6] ?? 0) === 1) return { program, entry: 'slots' }
+		const mode = parameters[6] ?? 0
+		if (mode === 1) return { program, entry: 'slots' }
+		if (mode === 2) return { program, entry: 'slotsF16' }
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
 	if (program === 'attend') {
 		const fast = (parameters[14] ?? 0) === 1
-		if ((parameters[15] ?? 0) === 1) return { program, entry: fast ? 'slotsFast' : 'slots' }
+		const mode = parameters[15] ?? 0
+		if (mode === 2) return { program, entry: 'slotsF16Fast' }
+		if (mode === 1) return { program, entry: fast ? 'slotsFast' : 'slots' }
 		const slot = dispatch.bindings.length > 1
 		return { program, entry: fast ? (slot ? 'slotFast' : 'fast') : slot ? 'slot' : 'main' }
 	}
@@ -35557,8 +36043,13 @@ export function fusePasses(
 			}
 		}
 		if (!strict && p0.program === 'attend' && (p0.parameters[14] ?? 0) === 0) {
+			const count = p0.parameters[9] ?? 0
+			const heads = p0.parameters[10] ?? 0
+			const ratio = Math.max(1, p0.parameters[11] ?? 1)
+			const kvGroups = Math.ceil(heads / ratio)
 			output.push({
 				...p0,
+				groups: computePassGroups(count * kvGroups, limits),
 				parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
 			})
 			cursor[0] = i + 1
@@ -35908,7 +36399,7 @@ export function planVisionPasses(input: VisionPassPlanInput): VisionPassPlan {
 			{
 				program: 'attend',
 				bindings: [stateBinding],
-				groups: computePassGroups(count * heads, limits),
+				groups: computePassGroups(Math.ceil(count / 4) * heads, limits),
 				parameters: [projected, attended, count, heads, head, dimension],
 			},
 			...(multiplies[mIdx + 1] ?? []),

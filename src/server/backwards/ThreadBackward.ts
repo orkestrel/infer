@@ -3,6 +3,7 @@ import type {
 	AdapterOptions,
 	BackwardInterface,
 	OptimizerStep,
+	ParameterReading,
 	ParameterState,
 	SectionOptions,
 	StepReading,
@@ -33,6 +34,7 @@ import {
 	checkSignal,
 	createThreadDeadline,
 	isAdapterOptions,
+	isParameterReading,
 	isParameterState,
 	isSectionOptions,
 	isStepReading,
@@ -146,6 +148,21 @@ export class ThreadBackward implements BackwardInterface {
 	}
 
 	/**
+	 * Runs teacher-forced forward and segmented backward passes over a batch of examples on the
+	 * worker, adding every example's gradients into the active accumulators in input order.
+	 *
+	 * @param examples - The ordered token spans and prompt boundaries
+	 * @param signal - Cancels the batch; it then rejects with the `ABORT` code
+	 * @returns Ordered cross-entropy loss and scored token count per example
+	 */
+	async batch(
+		examples: readonly TokenSpan[],
+		signal?: AbortSignal,
+	): Promise<readonly StepReading[]> {
+		return this.#send('batch', { examples }, signal, arrayOf(isStepReading))
+	}
+
+	/**
 	 * Clips accumulated gradients and applies one decoupled AdamW step on the worker.
 	 *
 	 * @param update - The optimizer hyperparameters and gradient clipping bound
@@ -154,6 +171,18 @@ export class ThreadBackward implements BackwardInterface {
 	 */
 	async step(update: OptimizerStep, signal?: AbortSignal): Promise<number> {
 		return this.#send('step', { update }, signal, isFiniteNumber)
+	}
+
+	/**
+	 * Measures every active trainable tensor's gradient, peak, weight, and projected AdamW update
+	 * norms on the backward worker without mutating parameters, gradients, or moments.
+	 *
+	 * @param update - The optimizer hyperparameters the following `step` call will apply
+	 * @param signal - Cancels the measurement; it then rejects with the `ABORT` code
+	 * @returns Ordered diagnostic readings for each active trainable tensor
+	 */
+	async measure(update: OptimizerStep, signal?: AbortSignal): Promise<readonly ParameterReading[]> {
+		return this.#send('measure', { update }, signal, arrayOf(isParameterReading))
 	}
 
 	/**

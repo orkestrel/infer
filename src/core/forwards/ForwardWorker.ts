@@ -390,7 +390,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			return forward.prefill({ sequence: resolved, past, check })
 		}
 		if (command === 'select') {
-			const { sequence, past, limit, bias, penalty } = this.#read(
+			const { sequence, past, limit, bias, penalty, bitset } = this.#read(
 				input,
 				recordOf(
 					{
@@ -402,8 +402,9 @@ export class ForwardWorker implements ForwardWorkerInterface {
 							{ presence: isNumber, frequency: isNumber, repeat: isNumber, window: isNumber },
 							['presence', 'frequency', 'repeat', 'window'],
 						),
+						bitset: isUint32Array,
 					},
-					['bias', 'penalty'],
+					['bias', 'penalty', 'bitset'],
 				),
 				command,
 			)
@@ -414,6 +415,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				limit,
 				...(bias === undefined ? {} : { bias }),
 				...(penalty === undefined ? {} : { penalty }),
+				...(bitset === undefined ? {} : { bitset }),
 				check,
 			})
 		}
@@ -532,8 +534,28 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				{ code: 'ARGUMENT', context: { past, rows } },
 			)
 		}
+		const vocabulary = this.#architecture?.vocabulary
+		const bitset = command.bitset
+		if (bitset !== undefined && vocabulary !== undefined) {
+			const needed = Math.ceil(vocabulary / 32)
+			if (!(bitset instanceof Uint32Array) || bitset.length < needed) {
+				throw new InferError(
+					`A selection bitset needs at least ${needed} words for a ${vocabulary}-token vocabulary.`,
+					{
+						code: 'ARGUMENT',
+						context: { words: bitset instanceof Uint32Array ? bitset.length : 0, needed },
+					},
+				)
+			}
+		}
 		const raw = await forward.predict({ sequence, past, check })
-		return this.#pick(adjustSelectLogits(raw, command), limit)
+		const masked =
+			bitset === undefined
+				? raw
+				: Float32Array.from(raw, (value, id) =>
+						(((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0 ? Number.NEGATIVE_INFINITY : value,
+					)
+		return this.#pick(adjustSelectLogits(masked, command), limit)
 	}
 
 	// Decodes greedy tokens: the forward's own advance where it has one, and one predicted row per
@@ -683,9 +705,10 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				readout: isBoolean,
 				writeback: isBoolean,
 				selection: isNumber,
+				bitset: isUint32Array,
 				delta: isRecord,
 			},
-			['writeback', 'selection', 'delta'],
+			['writeback', 'selection', 'bitset', 'delta'],
 		)
 		const pageShape = recordOf(
 			{
@@ -728,6 +751,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				readout: span.readout,
 				...(span.writeback === undefined ? {} : { writeback: span.writeback }),
 				...(span.selection === undefined ? {} : { selection: span.selection }),
+				...(span.bitset === undefined ? {} : { bitset: span.bitset }),
 			}
 			if (span.delta === undefined) return base
 			const spec = this.#read(span.delta, deltaShape, 'batch')

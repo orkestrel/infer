@@ -814,6 +814,10 @@ export class Backbone implements BackboneInterface {
 			const entries = this.#admit(sequence, signal)
 			const masked =
 				mask !== undefined && maskState.current !== undefined && !maskState.current.free
+			const maskBitset =
+				masked && mask !== undefined && maskState.current !== undefined
+					? mask.bitset?.(maskState.current, architecture.vocabulary)
+					: undefined
 			const adjustment = resolveSelectAdjustment(
 				sampler !== undefined && typeof sampler.select === 'function' ? sampler.options : undefined,
 			)
@@ -832,7 +836,7 @@ export class Backbone implements BackboneInterface {
 						.slice(numeric.length - reach)
 						.every((id, index) => id === history[history.length - reach + index]))
 			const pickLimit =
-				!isSelectForward(this.#forward) || masked || !aligned
+				!isSelectForward(this.#forward) || (masked && maskBitset === undefined) || !aligned
 					? undefined
 					: sampler === undefined
 						? 1
@@ -891,6 +895,7 @@ export class Backbone implements BackboneInterface {
 							sampler,
 							signal,
 							slot,
+							maskBitset,
 						)
 					: this.#drawMasked(
 							await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot)),
@@ -2147,8 +2152,11 @@ export class Backbone implements BackboneInterface {
 		sampler: SamplerInterface | undefined,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
+		bitset?: Uint32Array,
 	): Promise<number> {
-		const top = await this.#track(this.#selectTop(prior, sequence, limit, adjustment, signal, key))
+		const top = await this.#track(
+			this.#selectTop(prior, sequence, limit, adjustment, signal, key, bitset),
+		)
 		const { vocabulary } = this.#context.architecture
 		const token =
 			sampler !== undefined && typeof sampler.select === 'function'
@@ -2216,6 +2224,7 @@ export class Backbone implements BackboneInterface {
 		adjustment: Pick<SelectCommand, 'bias' | 'penalty'>,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
+		bitset?: Uint32Array,
 	): Promise<SelectResult> {
 		await this.#follow(prior, signal)
 		this.#settled = []
@@ -2233,6 +2242,7 @@ export class Backbone implements BackboneInterface {
 			past,
 			limit,
 			...adjustment,
+			...(bitset === undefined ? {} : { bitset }),
 			check: () => this.#check(signal),
 		})
 		if (metered) this.#rate(countSequenceRows(sequence) - past, begun)

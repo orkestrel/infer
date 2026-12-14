@@ -78,6 +78,7 @@ import {
 	FORWARD_PROGRAMS,
 	FORWARD_TAPER,
 	FRAME_SLICE_MS,
+	LITTLE_ENDIAN,
 	PASS_ADVANCE_LIMIT,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
@@ -254,6 +255,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#vramDelta: DeltaState | undefined
 	#maskBuffer: GPUBuffer | undefined
 	#maskBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap> | undefined
+	#bitsetBuffer: GPUBuffer | undefined
+	#bitsetBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap> | undefined
 	#unrollBuffer: GPUBuffer | undefined
 	#decodeUnroll:
 		| {
@@ -281,6 +284,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#batchSlotBuffer: GPUBuffer | undefined
 	#batchSlotCapacity = 0
 	#batchRowCapacity = 0
+	#batchSlotF16 = false
+	#batchSlotBytes = 0
 	#batchReadoutBuffer: GPUBuffer | undefined
 	#batchReadoutCapacity = 0
 	#batchClock = 0
@@ -324,6 +329,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				readonly readouts: ReadonlyArray<{
 					readonly row: number
 					readonly selection: number | undefined
+					readonly bitsetOffset: number | undefined
 					readonly byteOffset: number
 					readonly byteLength: number
 				}>
@@ -502,7 +508,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				),
 			),
 		)
-		this.#chunk = chunk ?? defaultChunk
+		this.#chunk = Math.min(chunk ?? defaultChunk, FORWARD_CHUNK)
 		this.#taper = taper
 		this.#cap = cap
 		this.#limits = limits
@@ -735,24 +741,58 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { tokens, depth, check } = command
 		const { dimension, epsilon } = this.#context.architecture
 		const { activations, residual, normed } = this.#layout
-		const { passes, spans } = planPasses(this.#input(tokens.length, 0, depth))
+		const activeLimit = Math.min(this.#context.limit, FORWARD_CHUNK)
+		if (
+			tokens.length === 0 ||
+			tokens.length > this.#context.limit ||
+			tokens.length <= activeLimit
+		) {
+			const { passes, spans } = planPasses(this.#input(tokens.length, 0, depth))
+			const [normOffset, normBuffer] = this.#resolveOutputNorm()
+			const pool = buildPoolPass(this.#limits, this.#state(), normOffset, {
+				source: activations + residual,
+				count: tokens.length,
+				width: dimension,
+				epsilon,
+				destination: activations + normed,
+				...(normBuffer === 1 ? {} : { buffer: normBuffer }),
+			})
+			const bytes = await this.#run(
+				[{ ids: tokens, passes, spans }],
+				[pool],
+				4 * (activations + normed),
+				4 * dimension,
+				check,
+			)
+			return new Float32Array(bytes)
+		}
 		const [normOffset, normBuffer] = this.#resolveOutputNorm()
-		const pool = buildPoolPass(this.#limits, this.#state(), normOffset, {
-			source: activations + residual,
-			count: tokens.length,
-			width: dimension,
-			epsilon,
-			destination: activations + normed,
-			...(normBuffer === 1 ? {} : { buffer: normBuffer }),
-		})
-		const bytes = await this.#run(
-			[{ ids: tokens, passes, spans }],
-			[pool],
-			4 * (activations + normed),
-			4 * dimension,
-			check,
-		)
-		return new Float32Array(bytes)
+		const chunks = computeRowPasses(0, tokens.length, this.#chunk, this.#taper)
+		const sum = new Float64Array(dimension)
+		for (const [start, end] of chunks) {
+			const count = end - start
+			const { passes, spans } = planPasses(this.#input(count, start, depth))
+			const pool = buildPoolPass(this.#limits, this.#state(), normOffset, {
+				source: activations + residual,
+				count,
+				width: dimension,
+				epsilon,
+				destination: activations + normed,
+				...(normBuffer === 1 ? {} : { buffer: normBuffer }),
+			})
+			const bytes = await this.#run(
+				[{ ids: tokens.slice(start, end), passes, spans }],
+				[pool],
+				4 * (activations + normed),
+				4 * dimension,
+				check,
+			)
+			const chunkMean = new Float32Array(bytes)
+			for (let lane = 0; lane < dimension; lane += 1) {
+				sum[lane] = (sum[lane] ?? 0) + count * (chunkMean[lane] ?? 0)
+			}
+		}
+		return Float32Array.from(sum, (value) => value / tokens.length)
 	}
 
 	/**
@@ -919,6 +959,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 		}
 		checkSelectAdjustment(command)
+		const bitset = command.bitset
+		if (bitset !== undefined) this.#checkBitset(bitset, vocabulary)
 		const k = Math.min(limit, vocabulary)
 		const lastToken = sequence[past]
 		const cached =
@@ -928,30 +970,75 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			typeof lastToken === 'number' &&
 			!sequence.some((entry) => typeof entry !== 'number') &&
 			this.#canDecodeCached()
+		const bitsetWordsCount = Math.ceil(vocabulary / 32)
+		const bitsetPlan =
+			bitset === undefined
+				? undefined
+				: {
+						...(await this.#ensureBitset(bitsetWordsCount)),
+						words: bitset.subarray(0, bitsetWordsCount),
+					}
 		const entries = collectSelectEntries(command, vocabulary)
 		if (entries.length === 0) {
 			const bytes =
 				cached && typeof lastToken === 'number'
-					? await this.#runDecodeCached(lastToken, past, k, check)
-					: await this.#runSelectFallback(sequence, past, totalRows, k, check)
-			return this.#unpackSelect(bytes, k)
+					? await this.#runDecodeCached(lastToken, past, k, check, undefined, bitsetPlan)
+					: bitsetPlan !== undefined
+						? await this.#runSelectMasked(
+								sequence,
+								past,
+								totalRows,
+								k,
+								undefined,
+								bitsetPlan,
+								check,
+							)
+						: await this.#runSelectFallback(sequence, past, totalRows, k, check)
+			const unpacked = this.#unpackSelect(bytes, k)
+			return bitset === undefined ? unpacked : this.#rewriteDisallowed(unpacked, bitset)
 		}
 		const { activations, logits } = this.#layout
 		const { destination } = this.#planSelectPasses(k)
 		// The masked tokens' raw logits land after the cut's words, inside the activation scratch.
 		const gather = destination + 2 * k
 		if (gather + entries.length > activations + logits) {
-			const row = await this.#predict({ sequence, past, check })
-			return this.#cut(adjustSelectLogits(row, command), k)
+			const rawRow = await this.#predict({ sequence, past, check })
+			const maskedRow = bitset === undefined ? rawRow : this.#maskBitset(rawRow, bitset)
+			return this.#cut(adjustSelectLogits(maskedRow, command), k)
 		}
 		const ids = Uint32Array.from(entries, ([id]) => id)
 		const mask = await this.#ensureMask(ids.length)
 		const bytes =
 			cached && typeof lastToken === 'number'
-				? await this.#runDecodeCached(lastToken, past, k, check, { ...mask, ids, gather })
-				: await this.#runSelectMasked(sequence, past, totalRows, k, { ...mask, ids, gather }, check)
+				? await this.#runDecodeCached(
+						lastToken,
+						past,
+						k,
+						check,
+						{ ...mask, ids, gather },
+						bitsetPlan,
+					)
+				: await this.#runSelectMasked(
+						sequence,
+						past,
+						totalRows,
+						k,
+						{ ...mask, ids, gather },
+						bitsetPlan,
+						check,
+					)
+		const unpacked = this.#unpackSelect(bytes, k)
+		const candidates = bitset === undefined ? unpacked : this.#rewriteDisallowed(unpacked, bitset)
 		const raws = new Float32Array(bytes.slice(8 * k, 8 * k + 4 * ids.length))
-		const merged = mergeSelectCandidates(this.#unpackSelect(bytes, k), raws, command, vocabulary)
+		if (bitset !== undefined) {
+			for (let index = 0; index < ids.length; index += 1) {
+				const id = ids[index] ?? 0
+				if ((((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0) {
+					raws[index] = Number.NEGATIVE_INFINITY
+				}
+			}
+		}
+		const merged = mergeSelectCandidates(candidates, raws, command, vocabulary)
 		if (merged !== undefined) return merged
 		// The cut holds too few unmasked tokens to decide: read the masked row and restore its raws.
 		const row = new Float32Array(
@@ -960,7 +1047,114 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		for (let index = 0; index < ids.length; index += 1) {
 			row[ids[index] ?? 0] = raws[index] ?? 0
 		}
+		if (bitset !== undefined) {
+			for (let id = 0; id < row.length; id += 1) {
+				if ((((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0) {
+					row[id] = Number.NEGATIVE_INFINITY
+				}
+			}
+		}
 		return this.#cut(adjustSelectLogits(row, command), k)
+	}
+
+	// Validates a candidate-selection bitset covers every word of `vocabulary`.
+	#checkBitset(bitset: Uint32Array, vocabulary: number): void {
+		const needed = Math.ceil(vocabulary / 32)
+		if (!(bitset instanceof Uint32Array) || bitset.length < needed) {
+			throw new InferError(
+				`A selection bitset needs at least ${needed} words for a ${vocabulary}-token vocabulary.`,
+				{
+					code: 'ARGUMENT',
+					context: { words: bitset instanceof Uint32Array ? bitset.length : 0, needed },
+				},
+			)
+		}
+	}
+
+	// Returns a copy of `row` with every disallowed token in `bitset` set to `-Infinity`.
+	#maskBitset(row: Float32Array, bitset: Uint32Array): Float32Array<ArrayBuffer> {
+		const out = new Float32Array(row)
+		for (let id = 0; id < out.length; id += 1) {
+			if ((((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0) {
+				out[id] = Number.NEGATIVE_INFINITY
+			}
+		}
+		return out
+	}
+
+	// Rewrites device `-FLT_MAX` logits of disallowed candidates in `result` to exact `-Infinity`.
+	#rewriteDisallowed(result: SelectResult, bitset: Uint32Array): SelectResult {
+		for (let index = 0; index < result.ids.length; index += 1) {
+			const id = result.ids[index] ?? 0
+			if ((((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0) {
+				result.logits[index] = Number.NEGATIVE_INFINITY
+			}
+		}
+		return result
+	}
+
+	// Grows the persistent bitset buffer to hold `words` 32-bit bitset words, invalidating cached bindings.
+	#ensureBitsetBuffer(words: number): GPUBuffer {
+		const needed = 2 ** Math.ceil(Math.log2(Math.max(256, 4 * words)))
+		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
+			throw new InferError(
+				`A graphics forward bitset buffer of ${needed} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: needed, buffer: this.#limits.buffer, binding: this.#limits.binding },
+				},
+			)
+		}
+		if (this.#bitsetBuffer === undefined || this.#bitsetBuffer.size < needed) {
+			this.#bitsetBuffer?.destroy()
+			this.#bitsetBuffer = createPassBuffer(this.#device, needed)
+			this.#bitsetBinding = undefined
+			this.#batchPlan = undefined
+		}
+		return this.#bitsetBuffer
+	}
+
+	// Ensures the persistent bitset buffer and binds `select.bitset` over state and bitset.
+	async #ensureBitset(words: number): Promise<{
+		readonly buffer: GPUBuffer
+		readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+	}> {
+		const statement = await this.#prepareNamed(FORWARD_PROGRAMS.select.bitset)
+		const buffer = this.#ensureBitsetBuffer(words)
+		const binding =
+			this.#bitsetBinding ??
+			statement.bind(
+				buildPassBuffers(
+					statement.program,
+					[this.#state(), { buffer: 1, offset: 0, size: buffer.size }],
+					[this.#stateBuffer, buffer],
+				),
+			)
+		this.#bitsetBinding = binding
+		return { buffer, binding }
+	}
+
+	// Records the `select.bitset` dispatch overwriting disallowed logits at `source` with `-FLT_MAX`.
+	#encodeBitset(
+		batch: WGSLBatchInterface,
+		binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>,
+		source: number,
+		wordOffset: number,
+		vocabulary: number,
+	): void {
+		batch.encode(
+			binding,
+			buildPassValues(FORWARD_PROGRAMS.select.bitset.uniform.struct, [
+				5,
+				source,
+				wordOffset,
+				0,
+				vocabulary,
+				0,
+				0,
+			]),
+			computePassGroups(Math.ceil(vocabulary / 64), this.#limits),
+		)
 	}
 
 	// Cuts a row of logits to its top `k` candidates, highest logit first.
@@ -1031,27 +1225,44 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		past: number,
 		totalRows: number,
 		k: number,
-		mask: {
-			readonly buffer: GPUBuffer
-			readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
-			readonly ids: Uint32Array
-			readonly gather: number
-		},
+		mask:
+			| {
+					readonly buffer: GPUBuffer
+					readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+					readonly ids: Uint32Array
+					readonly gather: number
+			  }
+			| undefined,
+		bitset:
+			| {
+					readonly buffer: GPUBuffer
+					readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+					readonly words: Uint32Array
+			  }
+			| undefined,
 		check: () => void,
 	): Promise<ArrayBuffer> {
 		const { steps, lastCount } = this.#planSequence(sequence, past, totalRows)
 		await this.#run(steps, this.#buildReadoutPasses(lastCount), 0, 0, check)
 		const { passes, destination } = this.#planSelectPasses(k)
 		const statements = await this.#preparePasses(passes)
+		const { activations, logits } = this.#layout
+		const { vocabulary } = this.#context.architecture
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
 		const bytes = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
-				batch.write({ buffer: mask.buffer }, mask.ids)
-				this.#encodeMask(batch, mask)
+				if (bitset !== undefined) batch.write({ buffer: bitset.buffer }, bitset.words)
+				if (mask !== undefined) batch.write({ buffer: mask.buffer }, mask.ids)
+				if (bitset !== undefined) {
+					this.#encodeBitset(batch, bitset.binding, activations + logits, 0, vocabulary)
+				}
+				if (mask !== undefined) this.#encodeMask(batch, mask)
 				this.#encodePasses(batch, statements, passes, this.#activeBuffers())
-				const read = this.#recordState(batch, [[4 * destination, 4 * (2 * k + mask.ids.length)]])
+				const read = this.#recordState(batch, [
+					[4 * destination, 4 * (2 * k + (mask?.ids.length ?? 0))],
+				])
 				batch.submit()
 				const settled = this.#settle(batch)
 				executions.push(settled)
@@ -2559,13 +2770,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		if (spans.length === 0) return { logits: [] }
 		const { architecture, limit } = this.#context
 		const { dimension, vocabulary, groups, head, rotary, delta } = architecture
+		for (const span of spans) {
+			if (span.bitset !== undefined) this.#checkBitset(span.bitset, vocabulary)
+		}
 		const spanRows = spans.map((span) => countSequenceRows(span.entries))
 		const total = spanRows.reduce((sum, count) => sum + count, 0)
 		if (total === 0) return { logits: [] }
-		if (total > limit) {
+		const maxBatch = Math.min(limit, FORWARD_CHUNK)
+		if (total > maxBatch) {
 			throw new InferError(
-				`A coalesced batch iteration holds ${total} packed rows, exceeding the context limit of ${limit}.`,
-				{ code: 'ARGUMENT', context: { total, limit } },
+				`A coalesced batch iteration holds ${total} packed rows, exceeding the active chunk limit of ${maxBatch}.`,
+				{ code: 'ARGUMENT', context: { total, limit: maxBatch } },
 			)
 		}
 		const attnBlocks = this.#attentionCaches()
@@ -2640,12 +2855,34 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 		const activeCount = spanRows.filter((count) => count > 0).length
 		const spanWidth = groups * head
-		const attnLayerBytes = 4 * limit * spanWidth
+		const activeFirst = spans.find((_, index) => (spanRows[index] ?? 0) > 0)
+		const useF16KV =
+			!this.#context.strict &&
+			LITTLE_ENDIAN &&
+			attnCount > 0 &&
+			head % 2 === 0 &&
+			activeFirst?.pages[0]?.format === 'F16' &&
+			spans.every(
+				(span, index) =>
+					(spanRows[index] ?? 0) === 0 ||
+					span.pages.every((page) => page.format === 'F16' && page.stride === 2 * spanWidth),
+			)
+		const kvRowBytes = useF16KV ? 2 * spanWidth : 4 * spanWidth
+		const attnLayerBytes = limit * kvRowBytes
 		const attnSlotBytes = attnCount * 2 * attnLayerBytes
 		const winElems = delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(delta)
 		const matElems = delta === undefined ? 0 : delta.values * delta.head * delta.head
 		const deltaLayerBytes = 4 * (winElems + matElems)
 		const slotBytes = alignOffset(Math.max(16, attnSlotBytes + deltaCount * deltaLayerBytes), 16)
+		const formatMismatch =
+			this.#batchSlotBuffer !== undefined &&
+			(this.#batchSlotF16 !== useF16KV || this.#batchSlotBytes !== slotBytes)
+		const retiredFormatBuffer = formatMismatch ? this.#batchSlotBuffer : undefined
+		if (formatMismatch) {
+			this.#batchSlotBuffer = undefined
+			this.#batchSlotCapacity = 0
+			this.#clearBatchSlots()
+		}
 		const neededSlots = this.#computeBatchSlotNeed(
 			spans,
 			spanRows,
@@ -2655,7 +2892,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			deltaCount,
 			activeCount,
 		)
-		const slotAlloc = this.#ensureBatchSlotBuffer(neededSlots, slotBytes, total)
+		const slotAlloc = this.#ensureBatchSlotBuffer(neededSlots, slotBytes, total, useF16KV)
 		const slotBuffer = slotAlloc.buffer
 		try {
 			const assignment = this.#assignBatchSlots(
@@ -2671,24 +2908,35 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				deltaCount,
 				winElems,
 				deltaLayerBytes,
+				useF16KV,
 			)
 			const spanSlots = assignment.assigned
+			const neededBitsetWords = Math.ceil(vocabulary / 32)
 			const readouts: Array<{
 				readonly row: number
 				readonly selection: number | undefined
+				readonly bitset: Uint32Array | undefined
+				readonly bitsetOffset: number | undefined
 				readonly byteOffset: number
 				readonly byteLength: number
 			}> = []
 			let readoutBytes = 0
+			let bitsetReadoutCount = 0
 			for (let index = 0; index < spans.length; index += 1) {
 				const span = spans[index]
 				const count = spanRows[index] ?? 0
 				if (span === undefined || count === 0 || !span.readout) continue
 				const sel = span.selection === undefined ? undefined : Math.min(span.selection, vocabulary)
+				const bitset = sel !== undefined ? span.bitset : undefined
+				const bitsetOffset =
+					bitset === undefined ? undefined : bitsetReadoutCount * neededBitsetWords
+				if (bitset !== undefined) bitsetReadoutCount += 1
 				const byteLength = sel === undefined ? 4 * vocabulary : 8 * sel
 				readouts.push({
 					row: (rowOffsets[index] ?? 0) + count - 1,
 					selection: sel,
+					bitset,
+					bitsetOffset,
 					byteOffset: readoutBytes,
 					byteLength,
 				})
@@ -2704,7 +2952,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				(sum, span, index) =>
 					sum +
 					((spanRows[index] ?? 0) > 0 && span.writeback !== false
-						? attnCount * 2 * (spanRows[index] ?? 0) * spanWidth * 4
+						? attnCount * 2 * (spanRows[index] ?? 0) * kvRowBytes
 						: 0),
 				0,
 			)
@@ -2772,6 +3020,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const multimodal = hasImages
 				? await this.#scoped('step', 0, () => this.#ensureMultimodalBuffer(4 * total * dimension))
 				: undefined
+			const bitsetWordsTotal = bitsetReadoutCount * neededBitsetWords
+			const bitsetBuffer =
+				bitsetWordsTotal > 0 ? this.#ensureBitsetBuffer(bitsetWordsTotal) : undefined
+			const packedBitsets = bitsetWordsTotal > 0 ? new Uint32Array(bitsetWordsTotal) : undefined
+			if (packedBitsets !== undefined) {
+				for (const entry of readouts) {
+					if (entry.bitset !== undefined && entry.bitsetOffset !== undefined) {
+						packedBitsets.set(entry.bitset.subarray(0, neededBitsetWords), entry.bitsetOffset)
+					}
+				}
+			}
 			const baseBuffers = this.#activeBuffers()
 			const rotaryBufIdx = attnCount > 0 ? baseBuffers.length : -1
 			const readoutBufIdx =
@@ -2779,11 +3038,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const slotBufIdx =
 				baseBuffers.length + (attnCount > 0 ? 1 : 0) + (batchReadoutBuffer !== undefined ? 1 : 0)
 			const bucketBufIdx = expertBucketBuffer === undefined ? -1 : slotBufIdx + 1
+			const bitsetBufIdx =
+				bitsetBuffer === undefined ? -1 : bucketBufIdx >= 0 ? bucketBufIdx + 1 : slotBufIdx + 1
 			const buffers = this.#activeBuffers(
 				rotaryOverride,
 				batchReadoutBuffer,
 				slotBuffer,
 				expertBucketBuffer,
+				bitsetBuffer,
 			)
 			const singleSpanCount = spanRows.filter((count) => count === 1).length
 			const attendPast = spans.reduce(
@@ -2823,7 +3085,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							attnSlotBytes,
 							deltaCount,
 							deltaLayerBytes,
+							useF16KV,
+							kvRowBytes,
 							readouts,
+							bitsetBuffer,
+							bitsetBufIdx,
 							selectTailElems,
 							maxSelection,
 							readoutChunkCap,
@@ -2857,7 +3123,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					buffers,
 				))
 			if (cacheable && cached === undefined) {
-				this.#batchPlan = { total, readouts, ledger: ledgerWindow, buffers: planBuffers, ops }
+				this.#batchPlan = {
+					total,
+					readouts: readouts.map((entry) => ({
+						row: entry.row,
+						selection: entry.selection,
+						bitsetOffset: entry.bitsetOffset,
+						byteOffset: entry.byteOffset,
+						byteLength: entry.byteLength,
+					})),
+					ledger: ledgerWindow,
+					buffers: planBuffers,
+					ops,
+				}
 			}
 			const table = this.#packBatchTable(
 				spans,
@@ -2876,6 +3154,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					const batch = this.#session.batch()
 					try {
 						batch.write({ buffer: slotBuffer, offset: table.offset }, table.words)
+						if (bitsetBuffer !== undefined && packedBitsets !== undefined) {
+							batch.write({ buffer: bitsetBuffer }, packedBitsets)
+						}
 						this.#clearLedger(batch)
 						this.#uploadBatchInputs(
 							spans,
@@ -2918,18 +3199,40 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					: new Float32Array(range.slice(entry.byteOffset, entry.byteOffset + entry.byteLength)),
 			)
 			const selections = hasSelection
-				? readouts.map((entry) =>
-						entry.selection === undefined
-							? undefined
-							: this.#unpackSelect(range, entry.selection, entry.byteOffset),
-					)
+				? readouts.map((entry) => {
+						if (entry.selection === undefined) return undefined
+						const unpacked = this.#unpackSelect(range, entry.selection, entry.byteOffset)
+						return entry.bitset === undefined
+							? unpacked
+							: this.#rewriteDisallowed(unpacked, entry.bitset)
+					})
 				: undefined
 			for (const kvRec of plan?.kvReadbacks ?? []) {
 				const span = spans[kvRec.spanIndex]
 				if (span === undefined) continue
+				const pageBlock = span.pages[0]?.block ?? 1
+				if (useF16KV) {
+					const kView = new Uint16Array(range, kvRec.keyByte, kvRec.count * spanWidth)
+					const vView = new Uint16Array(range, kvRec.valByte, kvRec.count * spanWidth)
+					for (let t = 0; t < kvRec.count; t += 1) {
+						const pos = span.past + t
+						const pageIdx = Math.floor(pos / pageBlock)
+						const inPage = pos - pageIdx * pageBlock
+						const page = span.pages[pageIdx]
+						if (page === undefined) continue
+						const kByte = (kvRec.attnRank * 2 * page.block + inPage) * page.stride
+						const vByte = ((kvRec.attnRank * 2 + 1) * page.block + inPage) * page.stride
+						new Uint16Array(page.buffer, kByte, spanWidth).set(
+							kView.subarray(t * spanWidth, (t + 1) * spanWidth),
+						)
+						new Uint16Array(page.buffer, vByte, spanWidth).set(
+							vView.subarray(t * spanWidth, (t + 1) * spanWidth),
+						)
+					}
+					continue
+				}
 				const kView = new Float32Array(range, kvRec.keyByte, kvRec.count * spanWidth)
 				const vView = new Float32Array(range, kvRec.valByte, kvRec.count * spanWidth)
-				const pageBlock = span.pages[0]?.block ?? 1
 				for (let t = 0; t < kvRec.count; t += 1) {
 					const pos = span.past + t
 					const pageIdx = Math.floor(pos / pageBlock)
@@ -3002,9 +3305,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			check()
 			return selections === undefined ? { logits } : { logits, selections }
 		} finally {
-			if (slotAlloc.retired !== undefined) {
+			if (slotAlloc.retired !== undefined || retiredFormatBuffer !== undefined) {
 				await this.#device.queue.onSubmittedWorkDone().catch(() => undefined)
-				slotAlloc.retired.destroy()
+				slotAlloc.retired?.destroy()
+				retiredFormatBuffer?.destroy()
 			}
 		}
 	}
@@ -3034,6 +3338,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#maskBuffer?.destroy()
 		this.#maskBuffer = undefined
 		this.#maskBinding = undefined
+		this.#bitsetBuffer?.destroy()
+		this.#bitsetBuffer = undefined
+		this.#bitsetBinding = undefined
 		this.#deltaSnapshotBuffer?.destroy()
 		this.#deltaSnapshotBuffer = undefined
 		this.#deltaSnapshotBytes = 0
@@ -3041,6 +3348,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchSlotBuffer = undefined
 		this.#batchSlotCapacity = 0
 		this.#batchRowCapacity = 0
+		this.#batchSlotF16 = false
+		this.#batchSlotBytes = 0
 		this.#batchReadoutBuffer?.destroy()
 		this.#batchReadoutBuffer = undefined
 		this.#batchReadoutCapacity = 0
@@ -3180,6 +3489,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		batchReadout?: GPUBuffer,
 		batchSlot?: GPUBuffer,
 		expertBucket?: GPUBuffer,
+		bitsetBuffer?: GPUBuffer,
 	): readonly GPUBuffer[] {
 		const hasActiveAdapter =
 			this.#adapter !== undefined && this.#adapter.scale !== 0 && this.#adapterBuffer !== undefined
@@ -3192,6 +3502,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...(batchReadout === undefined ? [] : [batchReadout]),
 			...(batchSlot === undefined ? [] : [batchSlot]),
 			...(expertBucket === undefined ? [] : [expertBucket]),
+			...(bitsetBuffer === undefined ? [] : [bitsetBuffer]),
 		]
 	}
 
@@ -3992,6 +4303,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			readonly ids: Uint32Array
 			readonly gather: number
 		},
+		bitset?: {
+			readonly buffer: GPUBuffer
+			readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+			readonly words: Uint32Array
+		},
 	): Promise<ArrayBuffer> {
 		const cache = await this.#ensureDecodeCache()
 		const selectEntry =
@@ -4015,6 +4331,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const batch = this.#session.batch()
 			try {
 				batch.write({ buffer: state, offset: 4 * (activations + normed) }, this.#tokenWord)
+				if (bitset !== undefined) batch.write({ buffer: bitset.buffer }, bitset.words)
 				if (mask !== undefined) batch.write({ buffer: mask.buffer }, mask.ids)
 				this.#clearLedger(batch)
 				for (const entry of cache.entries) {
@@ -4030,6 +4347,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					batch.encode(entry.binding, entry.values, entry.groups)
 				}
 				if (selectEntry !== undefined) {
+					if (bitset !== undefined) {
+						this.#encodeBitset(batch, bitset.binding, activations + logits, 0, vocabulary)
+					}
 					if (mask !== undefined) this.#encodeMask(batch, mask)
 					for (const sEntry of selectEntry.entries) {
 						batch.encode(sEntry.binding, sEntry.values, sEntry.groups)
@@ -4890,12 +5210,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		neededSlots: number,
 		slotBytes: number,
 		rows: number,
+		useF16KV: boolean,
 	): { readonly buffer: GPUBuffer; readonly retired: GPUBuffer | undefined } {
 		const targetSlots = Math.max(1, neededSlots, this.#batchSlotCapacity)
 		if (
 			this.#batchSlotBuffer !== undefined &&
 			targetSlots <= this.#batchSlotCapacity &&
-			rows <= this.#batchRowCapacity
+			rows <= this.#batchRowCapacity &&
+			this.#batchSlotF16 === useF16KV &&
+			this.#batchSlotBytes === slotBytes
 		) {
 			return { buffer: this.#batchSlotBuffer, retired: undefined }
 		}
@@ -4927,6 +5250,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchSlotBuffer = newBuffer
 		this.#batchSlotCapacity = targetSlots
 		this.#batchRowCapacity = targetRows
+		this.#batchSlotF16 = useF16KV
+		this.#batchSlotBytes = slotBytes
 		this.#batchPlan = undefined
 		for (let slot = oldCap; slot < targetSlots; slot += 1) {
 			this.#batchSlots.push({ pageIds: [], past: -1, lastUsed: 0, dirty: false })
@@ -5026,6 +5351,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		readouts: ReadonlyArray<{
 			readonly row: number
 			readonly selection: number | undefined
+			readonly bitsetOffset: number | undefined
 			readonly byteOffset: number
 			readonly byteLength: number
 		}>,
@@ -5051,6 +5377,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				right === undefined ||
 				left.row !== right.row ||
 				left.selection !== right.selection ||
+				left.bitsetOffset !== right.bitsetOffset ||
 				left.byteOffset !== right.byteOffset ||
 				left.byteLength !== right.byteLength
 			) {
@@ -5077,6 +5404,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		deltaCount: number,
 		winElems: number,
 		deltaLayerBytes: number,
+		useF16KV: boolean,
 	): { readonly assigned: readonly number[]; readonly reusedHit: readonly boolean[] } {
 		const { groups, head } = this.#context.architecture
 		const spanWidth = groups * head
@@ -5187,11 +5515,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#batchSlots[slot] = { pageIds: [], past: -1, lastUsed: 0, dirty: false }
 			if (span.past === 0) continue
 			if (!kvHit && attnCount > 0) {
-				const kBuf = new Float32Array(span.past * spanWidth)
-				const vBuf = new Float32Array(span.past * spanWidth)
 				const firstFormat = span.pages[0]?.format ?? 'F32'
-				for (let aRank = 0; aRank < attnCount; aRank += 1) {
-					if (firstFormat === 'F32') {
+				if (useF16KV) {
+					const kBuf = new Uint16Array(span.past * spanWidth)
+					const vBuf = new Uint16Array(span.past * spanWidth)
+					for (let aRank = 0; aRank < attnCount; aRank += 1) {
 						for (let pageIdx = 0; pageIdx < prefixPageCount; pageIdx += 1) {
 							const page = span.pages[pageIdx]
 							if (page === undefined) continue
@@ -5200,22 +5528,43 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							const elems = rowsInPage * spanWidth
 							const kByte = aRank * 2 * page.block * page.stride
 							const vByte = (aRank * 2 + 1) * page.block * page.stride
-							kBuf.set(new Float32Array(page.buffer, kByte, elems), startPos * spanWidth)
-							vBuf.set(new Float32Array(page.buffer, vByte, elems), startPos * spanWidth)
+							kBuf.set(new Uint16Array(page.buffer, kByte, elems), startPos * spanWidth)
+							vBuf.set(new Uint16Array(page.buffer, vByte, elems), startPos * spanWidth)
 						}
-					} else {
-						for (let pos = 0; pos < span.past; pos += 1) {
-							const pageIdx = Math.floor(pos / pageBlock)
-							const page = span.pages[pageIdx]
-							if (page === undefined) continue
-							const inPage = pos - pageIdx * pageBlock
-							readCacheRow(page, aRank, false, inPage, kBuf, pos * spanWidth, spanWidth)
-							readCacheRow(page, aRank, true, inPage, vBuf, pos * spanWidth, spanWidth)
-						}
+						const baseByte = slot * slotBytes + aRank * 2 * attnLayerBytes
+						this.#device.queue.writeBuffer(slotBuffer, baseByte, kBuf)
+						this.#device.queue.writeBuffer(slotBuffer, baseByte + attnLayerBytes, vBuf)
 					}
-					const baseByte = slot * slotBytes + aRank * 2 * attnLayerBytes
-					this.#device.queue.writeBuffer(slotBuffer, baseByte, kBuf)
-					this.#device.queue.writeBuffer(slotBuffer, baseByte + attnLayerBytes, vBuf)
+				} else {
+					const kBuf = new Float32Array(span.past * spanWidth)
+					const vBuf = new Float32Array(span.past * spanWidth)
+					for (let aRank = 0; aRank < attnCount; aRank += 1) {
+						if (firstFormat === 'F32') {
+							for (let pageIdx = 0; pageIdx < prefixPageCount; pageIdx += 1) {
+								const page = span.pages[pageIdx]
+								if (page === undefined) continue
+								const startPos = pageIdx * pageBlock
+								const rowsInPage = Math.min(pageBlock, span.past - startPos)
+								const elems = rowsInPage * spanWidth
+								const kByte = aRank * 2 * page.block * page.stride
+								const vByte = (aRank * 2 + 1) * page.block * page.stride
+								kBuf.set(new Float32Array(page.buffer, kByte, elems), startPos * spanWidth)
+								vBuf.set(new Float32Array(page.buffer, vByte, elems), startPos * spanWidth)
+							}
+						} else {
+							for (let pos = 0; pos < span.past; pos += 1) {
+								const pageIdx = Math.floor(pos / pageBlock)
+								const page = span.pages[pageIdx]
+								if (page === undefined) continue
+								const inPage = pos - pageIdx * pageBlock
+								readCacheRow(page, aRank, false, inPage, kBuf, pos * spanWidth, spanWidth)
+								readCacheRow(page, aRank, true, inPage, vBuf, pos * spanWidth, spanWidth)
+							}
+						}
+						const baseByte = slot * slotBytes + aRank * 2 * attnLayerBytes
+						this.#device.queue.writeBuffer(slotBuffer, baseByte, kBuf)
+						this.#device.queue.writeBuffer(slotBuffer, baseByte + attnLayerBytes, vBuf)
+					}
 				}
 			}
 			if (!deltaHit && deltaCount > 0 && span.delta !== undefined) {
@@ -5392,12 +5741,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		readonly attnSlotBytes: number
 		readonly deltaCount: number
 		readonly deltaLayerBytes: number
+		readonly useF16KV: boolean
+		readonly kvRowBytes: number
 		readonly readouts: ReadonlyArray<{
 			readonly row: number
 			readonly selection: number | undefined
+			readonly bitset: Uint32Array | undefined
+			readonly bitsetOffset: number | undefined
 			readonly byteOffset: number
 			readonly byteLength: number
 		}>
+		readonly bitsetBuffer: GPUBuffer | undefined
+		readonly bitsetBufIdx: number
 		readonly selectTailElems: number
 		readonly maxSelection: number
 		readonly readoutChunkCap: number
@@ -5449,7 +5804,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			attnLayerBytes,
 			attnSlotBytes,
 			deltaLayerBytes,
+			useF16KV,
+			kvRowBytes,
 			readouts,
+			bitsetBuffer,
+			bitsetBufIdx,
 			selectTailElems,
 			maxSelection,
 			readoutChunkCap,
@@ -5613,31 +5972,41 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				// table, so one pass per kind covers every span; `attendPast` bounds the longest span.
 				const layerKeys = (attnRank * 2 * attnLayerBytes) / 4
 				const layerValues = ((attnRank * 2 + 1) * attnLayerBytes) / 4
+				const copyWidth = useF16KV ? spanWidth / 2 : spanWidth
+				const copyMode = useF16KV ? 2 : 1
 				const copyK = buildCopyPass(this.#limits, state, {
 					count: total,
-					width: spanWidth,
+					width: copyWidth,
 					source: { offset: activations + projected + keyed, stride: projection },
-					destination: { offset: layerKeys, stride: spanWidth },
+					destination: { offset: layerKeys, stride: copyWidth },
 				})
 				ops.push({
 					op: 'pass',
-					pass: { ...copyK, bindings: [state, slotBinding], parameters: [...copyK.parameters, 1] },
+					pass: {
+						...copyK,
+						bindings: [state, slotBinding],
+						parameters: [...copyK.parameters, copyMode],
+					},
 				})
 				const copyV = buildCopyPass(this.#limits, state, {
 					count: total,
-					width: spanWidth,
+					width: copyWidth,
 					source: { offset: activations + projected + keyed + spanWidth, stride: projection },
-					destination: { offset: layerValues, stride: spanWidth },
+					destination: { offset: layerValues, stride: copyWidth },
 				})
 				ops.push({
 					op: 'pass',
-					pass: { ...copyV, bindings: [state, slotBinding], parameters: [...copyV.parameters, 1] },
+					pass: {
+						...copyV,
+						bindings: [state, slotBinding],
+						parameters: [...copyV.parameters, copyMode],
+					},
 				})
 				const attendSlots = buildAttendPass(this.#limits, state, {
 					query: { offset: activations + projected, stride: projection, pitch },
 					keys: layerKeys,
 					values: layerValues,
-					span: spanWidth,
+					span: copyWidth,
 					destination: { offset: activations + attended, stride: width },
 					past: attendPast,
 					count: total,
@@ -5646,12 +6015,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					width: head,
 					...(architecture.scales === undefined ? {} : { scale: architecture.scales.attention }),
 				})
+				const attendFast = useF16KV || !this.#context.strict
 				ops.push({
 					op: 'pass',
 					pass: {
 						...attendSlots,
 						bindings: [state, slotBinding],
-						parameters: [...attendSlots.parameters, this.#context.strict ? 0 : 1, 1],
+						groups: attendFast
+							? computePassGroups(total * groups, this.#limits)
+							: attendSlots.groups,
+						parameters: [...attendSlots.parameters, attendFast ? 1 : 0, useF16KV ? 2 : 1],
 					},
 				})
 				for (let sIdx = 0; sIdx < spans.length; sIdx += 1) {
@@ -5662,8 +6035,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					const slotKeysByte = slot * slotBytes + attnRank * 2 * attnLayerBytes
 					const slotValsByte = slotKeysByte + attnLayerBytes
 					if (span.writeback !== false) {
-						const newKvBytes = 4 * count * spanWidth
-						const appendOff = 4 * span.past * spanWidth
+						const newKvBytes = count * kvRowBytes
+						const appendOff = span.past * kvRowBytes
 						deferredCopies.push({
 							op: 'copy',
 							src: slotBuffer,
@@ -5884,6 +6257,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					ops.push({ op: 'pass', pass })
 				}
 				if (entry?.selection !== undefined) {
+					if (entry.bitsetOffset !== undefined && bitsetBuffer !== undefined && bitsetBufIdx >= 0) {
+						ops.push({
+							op: 'pass',
+							pass: {
+								program: 'select',
+								bindings: [state, { buffer: bitsetBufIdx, offset: 0, size: bitsetBuffer.size }],
+								groups: computePassGroups(Math.ceil(vocabulary / 64), this.#limits),
+								parameters: [5, activations + logits, entry.bitsetOffset, 0, vocabulary, 0, 0],
+							},
+						})
+					}
 					const { passes: selectPasses, destination } = this.#planSelectPasses(entry.selection)
 					for (const pass of selectPasses) ops.push({ op: 'pass', pass })
 					ops.push({
@@ -5975,6 +6359,24 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							const k = item.selection
 							const dest = winnerCursor
 							winnerCursor += 2 * k
+							if (
+								item.bitsetOffset !== undefined &&
+								bitsetBuffer !== undefined &&
+								bitsetBufIdx >= 0
+							) {
+								ops.push({
+									op: 'pass',
+									pass: {
+										program: 'select',
+										bindings: [
+											readoutState,
+											{ buffer: bitsetBufIdx, offset: 0, size: bitsetBuffer.size },
+										],
+										groups: computePassGroups(Math.ceil(vocabulary / 64), this.#limits),
+										parameters: [5, logitRow, item.bitsetOffset, 0, vocabulary, 0, 0],
+									},
+								})
+							}
 							const rawSel = buildSelectPasses(this.#limits, readoutState, {
 								source: logitRow,
 								scratch: scratchBase,

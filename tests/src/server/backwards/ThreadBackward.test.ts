@@ -105,11 +105,13 @@ describe('ThreadBackward', { timeout: 30_000 }, () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
 		const pair = await loadThreadBackwardPair(base, limit)
 		onTestFinished(() => pair.destroy())
-		await pair.thread.configure({
-			mode: 'adapter',
+		const plan = {
+			mode: 'adapter' as const,
 			segment: 4,
 			adapter: { rank: 2, alpha: 4, seed: 5 },
-		})
+		}
+		await pair.thread.configure(plan)
+		await pair.kernel.configure(plan)
 		const controller = new AbortController()
 		controller.abort('stop')
 		const abortedAccumulate = await pair.thread
@@ -117,6 +119,88 @@ describe('ThreadBackward', { timeout: 30_000 }, () => {
 			.catch((error: unknown) => error)
 		expect(isInferError(abortedAccumulate)).toBe(true)
 		expect(abortedAccumulate).toMatchObject({ code: 'ABORT' })
+
+		const abortedBatch = await pair.thread
+			.batch([SPAN, SPAN], controller.signal)
+			.catch((error: unknown) => error)
+		expect(isInferError(abortedBatch)).toBe(true)
+		expect(abortedBatch).toMatchObject({ code: 'ABORT' })
+
+		await pair.thread.zero()
+		await pair.kernel.zero()
+		expect(await pair.thread.batch([])).toStrictEqual([])
+		expect(await pair.kernel.batch([])).toStrictEqual([])
+		const threadReadings = await pair.thread.batch([SPAN, { ...SPAN, scale: 0.5 }])
+		const kernelReadings = await pair.kernel.batch([SPAN, { ...SPAN, scale: 0.5 }])
+		expect(threadReadings).toStrictEqual(kernelReadings)
+		const threadBatchNorm = await pair.thread.step({
+			step: 1,
+			rate: 1e-3,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		const kernelBatchNorm = await pair.kernel.step({
+			step: 1,
+			rate: 1e-3,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		expect(threadBatchNorm).toBe(kernelBatchNorm)
+
+		await pair.thread.zero()
+		await pair.kernel.zero()
+		const threadDetailed = await pair.thread.batch([SPAN, { ...SPAN, scale: 0.5, detailed: true }])
+		const kernelDetailed = await pair.kernel.batch([SPAN, { ...SPAN, scale: 0.5, detailed: true }])
+		expect(threadDetailed[0]?.losses).toBeUndefined()
+		expect(kernelDetailed[0]?.losses).toBeUndefined()
+		expect(threadDetailed[1]?.losses).toStrictEqual(kernelDetailed[1]?.losses)
+		const measureStep = {
+			step: 2,
+			rate: 1e-3,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0.5,
+			parameters: {
+				'blk.0.attn_q.weight.lora_b': { rate: 8, decay: 0 },
+				'blk.0.attn_v.weight.lora_a': { rate: 0 },
+			},
+		}
+		const threadMeasure = await pair.thread.measure(measureStep)
+		const kernelMeasure = await pair.kernel.measure(measureStep)
+		expect(threadMeasure).toStrictEqual(kernelMeasure)
+
+		const cautiousStep = {
+			...measureStep,
+			cautious: true,
+		}
+		const threadCautiousMeasure = await pair.thread.measure(cautiousStep)
+		const kernelCautiousMeasure = await pair.kernel.measure(cautiousStep)
+		expect(threadCautiousMeasure).toStrictEqual(kernelCautiousMeasure)
+		const threadCautiousNorm = await pair.thread.step(cautiousStep)
+		const kernelCautiousNorm = await pair.kernel.step(cautiousStep)
+		expect(threadCautiousNorm).toBe(kernelCautiousNorm)
+		expect(
+			matchesParameterSnapshots(await pair.kernel.snapshot(), await pair.thread.snapshot()),
+		).toBe(true)
+
+		const snapBeforeRefusal = await pair.thread.snapshot()
+		const invalidStep = await pair.thread
+			.step({
+				...measureStep,
+				parameters: { 'blk.99.unknown.weight': { rate: 2 } },
+			})
+			.catch((error: unknown) => error)
+		expect(isInferError(invalidStep)).toBe(true)
+		expect(invalidStep).toMatchObject({ code: 'ARGUMENT' })
+		expect(matchesParameterSnapshots(snapBeforeRefusal, await pair.thread.snapshot())).toBe(true)
 
 		const abortedExport = await pair.thread
 			.export(controller.signal)

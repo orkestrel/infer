@@ -4,6 +4,7 @@ import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel
 import {
 	captureError,
 	filterMatrixDistinct,
+	invokeUnchecked,
 	parseMatrix,
 	requireValue,
 	resolveMatrix,
@@ -504,6 +505,54 @@ describe('SchemaMask', () => {
 		expect(forced).not.toContain(thinkCloseId)
 		expect(forced.at(-1)).toBe(endId)
 		expect(tokenizer.decode(forced.slice(0, -1))).toBe('"</think>"')
+	})
+
+	it('exposes packed bitsets matching mask(), lazily indexes vocabularies, owns returned copies, and refuses bad inputs', () => {
+		const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
+		const schema: SchemaDocument = {
+			type: 'object',
+			properties: { ok: { type: 'boolean' } },
+			required: ['ok'],
+			additionalProperties: false,
+		}
+		// Construct without pre-indexed vocabulary to verify lazy indexing on bitset().
+		const mask = createSchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer })
+		const opening = mask.clear()
+		const bits0 = requireValue(mask.bitset(opening, vocabulary), 'opening bitset')
+		expect(bits0).toBeInstanceOf(Uint32Array)
+		expect(bits0.length).toBe(Math.ceil(vocabulary / 32))
+
+		const expectedLogits = new Float32Array(vocabulary)
+		mask.mask(opening, expectedLogits)
+		for (let id = 0; id < vocabulary; id += 1) {
+			const admitted = ((bits0[id >>> 5] ?? 0) & (1 << (id & 31))) !== 0
+			expect(admitted).toBe(expectedLogits[id] === 0)
+		}
+
+		// Mutating caller's returned array must not corrupt cached mask state.
+		bits0.fill(0)
+		const bits1 = requireValue(mask.bitset(opening, vocabulary), 'fresh bitset')
+		expect(((bits1[0x7b >>> 5] ?? 0) & (1 << (0x7b & 31))) !== 0).toBe(true)
+		const checkLogits = new Float32Array(vocabulary)
+		mask.mask(opening, checkLogits)
+		expect(checkLogits[0x7b]).toBe(0)
+
+		// Advance until root closes and verify endId bit is admitted.
+		const state = Array.from(UTF8_ENCODER.encode('{"ok":true}')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			opening,
+		)
+		const closingBits = requireValue(mask.bitset(state, vocabulary), 'closing bitset')
+		expect(((closingBits[endId >>> 5] ?? 0) & (1 << (endId & 31))) !== 0).toBe(true)
+
+		expect(mask.bitset(opening, 0)).toStrictEqual(new Uint32Array(0))
+		expect(captureError(() => mask.bitset(opening, -1))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => mask.bitset(opening, 1.5))).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => invokeUnchecked(mask, mask.bitset, [{ key: 'bad' }, vocabulary])),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
 	})
 })
 

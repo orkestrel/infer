@@ -50,6 +50,7 @@ import {
 	BATCH_CHUNK,
 	BATCH_PREFIXES,
 	BATCH_SLOTS,
+	FORWARD_CHUNK,
 	SHA256_PATTERN,
 } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -991,7 +992,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		this.#purgeAborted()
 		this.#admitWaiting()
 		this.#drainForced(explicit)
-		const budget = Math.min(this.#chunk, this.#limit)
+		const budget = Math.min(this.#chunk, this.#limit, FORWARD_CHUNK)
 		const candidates = Array.from(this.#active.values()).filter(
 			(active) =>
 				!this.#aborted.has(active.id) &&
@@ -1089,6 +1090,10 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				item.active.mask !== undefined &&
 				item.active.maskState !== undefined &&
 				!item.active.maskState.free
+			const bitset =
+				masked && item.active.mask !== undefined && item.active.maskState !== undefined
+					? item.active.mask.bitset?.(item.active.maskState, this.#architecture.vocabulary)
+					: undefined
 			// A span's selection carries no bias or penalty, so a sampler with either reads full logits.
 			const adjustment = resolveSelectAdjustment(
 				item.active.sampler instanceof Sampler ? item.active.sampler.options : undefined,
@@ -1097,7 +1102,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				selectCapable &&
 				item.readout &&
 				item.active.mode === 'generate' &&
-				!masked &&
+				(!masked || bitset !== undefined) &&
 				adjustment.bias === undefined &&
 				adjustment.penalty === undefined
 					? item.active.sampler === undefined
@@ -1115,6 +1120,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				readout: item.readout,
 				...(writeback ? {} : { writeback: false }),
 				...(selection === undefined ? {} : { selection }),
+				...(selection !== undefined && bitset !== undefined ? { bitset } : {}),
 			}
 		})
 		this.#inBatch = true

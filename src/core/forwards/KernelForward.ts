@@ -56,6 +56,7 @@ import {
 } from '@orkestrel/contract'
 import {
 	ACTIVATION_FORMATS,
+	FORWARD_CHUNK,
 	FRAME_SLICE_MS,
 	ARCHITECTURE_FAMILIES,
 	CONVOLUTION_TAPS,
@@ -311,7 +312,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		this.#context = context
 		this.#executor = executor
 		this.#weights = weights
-		this.#chunk = chunk
+		this.#chunk = chunk === undefined ? undefined : Math.min(chunk, FORWARD_CHUNK)
 		this.#pager = pager
 		this.#adapter = adapter
 		this.#patch = patch
@@ -343,8 +344,27 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	async embed(command: EmbedCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { tokens, depth, check } = command
-		await this.#pass(tokens, 0, tokens.length, depth, check, false)
-		return this.#pool(tokens.length)
+		const activeLimit = Math.min(this.#context.limit, FORWARD_CHUNK)
+		if (tokens.length <= activeLimit) {
+			await this.#pass(tokens, 0, tokens.length, depth, check, false)
+			return this.#pool(tokens.length)
+		}
+		const { dimension } = this.#context.architecture
+		const passes = computeRowPasses(0, tokens.length, this.#chunk ?? FORWARD_CHUNK)
+		const sum = new Float64Array(dimension)
+		for (const [start, end] of passes) {
+			if (start > 0) {
+				await yieldTurn()
+				check()
+			}
+			const count = end - start
+			await this.#pass(tokens, start, end, depth, check, false)
+			const chunkMean = this.#pool(count)
+			for (let lane = 0; lane < dimension; lane += 1) {
+				sum[lane] = (sum[lane] ?? 0) + count * (chunkMean[lane] ?? 0)
+			}
+		}
+		return Float32Array.from(sum, (value) => value / tokens.length)
 	}
 
 	/**
@@ -394,7 +414,10 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 				{ code: 'ARGUMENT', context: { past, rows: totalRows } },
 			)
 		}
-		const row = await this.predict({ sequence, past, check })
+		const { vocabulary } = this.#context.architecture
+		if (command.bitset !== undefined) this.#checkBitset(command.bitset, vocabulary)
+		const raw = await this.predict({ sequence, past, check })
+		const row = command.bitset === undefined ? raw : this.#maskBitset(raw, command.bitset)
 		return this.#pick(adjustSelectLogits(row, command), limit)
 	}
 
@@ -839,13 +862,17 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		if (spans.length === 0) return { logits: [] }
 		const { architecture, limit } = this.#context
 		const { dimension, vocabulary } = architecture
+		for (const span of spans) {
+			if (span.bitset !== undefined) this.#checkBitset(span.bitset, vocabulary)
+		}
 		const spanRows = spans.map((span) => countSequenceRows(span.entries))
 		const total = spanRows.reduce((sum, count) => sum + count, 0)
 		if (total === 0) return { logits: [] }
-		if (total > limit) {
+		const activeLimit = Math.min(limit, FORWARD_CHUNK)
+		if (total > activeLimit) {
 			throw new InferError(
-				`A coalesced batch iteration holds ${total} packed rows, exceeding the context limit of ${limit}.`,
-				{ code: 'ARGUMENT', context: { total, limit } },
+				`A coalesced batch iteration holds ${total} packed rows, exceeding the active chunk limit of ${activeLimit}.`,
+				{ code: 'ARGUMENT', context: { total, limit: activeLimit } },
 			)
 		}
 		const rowOffsets = new Uint32Array(spans.length)
@@ -912,7 +939,13 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const readouts = spans.flatMap((span, index) => {
 			const count = spanRows[index] ?? 0
 			return span.readout && count > 0
-				? [{ row: (rowOffsets[index] ?? 0) + count - 1, selection: span.selection }]
+				? [
+						{
+							row: (rowOffsets[index] ?? 0) + count - 1,
+							selection: span.selection,
+							bitset: span.bitset,
+						},
+					]
 				: []
 		})
 		const readoutRows = readouts.map((entry) => entry.row)
@@ -921,7 +954,8 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 			const [entry] = readouts
 			const full = this.#project((entry?.row ?? 0) + 1)
 			if (entry?.selection !== undefined) {
-				return { logits: [new Float32Array(0)], selections: [this.#pick(full, entry.selection)] }
+				const masked = entry.bitset === undefined ? full : this.#maskBitset(full, entry.bitset)
+				return { logits: [new Float32Array(0)], selections: [this.#pick(masked, entry.selection)] }
 			}
 			return { logits: [full] }
 		}
@@ -996,11 +1030,12 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 						? (outputs[idx] ?? new Float32Array(0))
 						: new Float32Array(0),
 				),
-				selections: readouts.map((entry, idx) =>
-					entry.selection === undefined
-						? undefined
-						: this.#pick(outputs[idx] ?? new Float32Array(0), entry.selection),
-				),
+				selections: readouts.map((entry, idx) => {
+					if (entry.selection === undefined) return undefined
+					const raw = outputs[idx] ?? new Float32Array(0)
+					const masked = entry.bitset === undefined ? raw : this.#maskBitset(raw, entry.bitset)
+					return this.#pick(masked, entry.selection)
+				}),
 			}
 		}
 		return { logits: outputs }
@@ -1024,6 +1059,31 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const ids = new Uint32Array(order.length)
 		ids.set(order)
 		return { ids, logits: Float32Array.from(order, (id) => row[id] ?? 0) }
+	}
+
+	// Validates a candidate-selection bitset covers every word of `vocabulary`.
+	#checkBitset(bitset: Uint32Array, vocabulary: number): void {
+		const needed = Math.ceil(vocabulary / 32)
+		if (!(bitset instanceof Uint32Array) || bitset.length < needed) {
+			throw new InferError(
+				`A selection bitset needs at least ${needed} words for a ${vocabulary}-token vocabulary.`,
+				{
+					code: 'ARGUMENT',
+					context: { words: bitset instanceof Uint32Array ? bitset.length : 0, needed },
+				},
+			)
+		}
+	}
+
+	// Returns a copy of `row` with every disallowed token in `bitset` set to `-Infinity`.
+	#maskBitset(row: Float32Array, bitset: Uint32Array): Float32Array<ArrayBuffer> {
+		const out = new Float32Array(row)
+		for (let id = 0; id < out.length; id += 1) {
+			if ((((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0) {
+				out[id] = Number.NEGATIVE_INFINITY
+			}
+		}
+		return out
 	}
 
 	// Lists the attention blocks' caches, in layer order.
@@ -1070,7 +1130,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		check: () => void,
 		states: boolean,
 	): Promise<readonly [count: number, states: readonly Float32Array[]]> {
-		const rows = computeRowPasses(from, to, this.#chunk)
+		const rows = computeRowPasses(from, to, this.#chunk ?? FORWARD_CHUNK)
 		const passes: Array<readonly Float32Array[]> = []
 		for (const [start, end] of rows) {
 			if (start > from) {

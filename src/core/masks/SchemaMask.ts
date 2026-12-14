@@ -11,8 +11,10 @@ import type {
 } from '../types.js'
 import {
 	attempt,
+	isNonNegativeInteger,
 	isNumber,
 	isObject,
+	isSafeInteger,
 	optionalOption,
 	optionFaultToError,
 	parseJSON,
@@ -161,6 +163,28 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	/**
+	 * Returns a fresh packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words for
+	 * the given grammar state.
+	 *
+	 * @param state - The current grammar state
+	 * @param vocabulary - The model's vocabulary size
+	 * @returns A fresh allowed-token bitset, or undefined when unavailable
+	 */
+	bitset(state: SchemaMaskState, vocabulary: number): Uint32Array | undefined {
+		if (!isSchemaMaskState(state)) {
+			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
+		}
+		if (!isNonNegativeInteger(vocabulary) || !isSafeInteger(vocabulary)) {
+			throw new InferError(
+				`A schema mask bitset requires a non-negative safe integer vocabulary size; it received ${String(vocabulary)}.`,
+				{ code: 'ARGUMENT', context: { vocabulary } },
+			)
+		}
+		if (vocabulary === 0) return new Uint32Array(0)
+		return new Uint32Array(this.#resolveBitmask(state, vocabulary))
+	}
+
+	/**
 	 * Masks every disallowed token logit to `-Infinity` in place for the given grammar state.
 	 *
 	 * @param state - The current grammar state
@@ -171,14 +195,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
 		}
 		if (logits.length === 0) return
-		if (this.#vocabulary !== logits.length) {
-			this.#indexVocabulary(logits.length)
-		}
-		const cached = this.#cache.get(state.key)
-		const bitmask = cached ?? this.#computeBitmask(state)
-		if (cached === undefined) {
-			this.#cache.set(state.key, bitmask)
-		}
+		const bitmask = this.#resolveBitmask(state, logits.length)
 		for (let wordIndex = 0; wordIndex < bitmask.length; wordIndex += 1) {
 			const word = bitmask[wordIndex] ?? 0
 			if (word === 0xffffffff) continue
@@ -196,6 +213,19 @@ export class SchemaMask implements SchemaMaskInterface {
 				}
 			}
 		}
+	}
+
+	// Returns the cached allowed-token bitset for `state` at `vocabulary`, indexing if needed.
+	#resolveBitmask(state: SchemaMaskState, vocabulary: number): Uint32Array {
+		if (this.#vocabulary !== vocabulary) {
+			this.#indexVocabulary(vocabulary)
+		}
+		const cached = this.#cache.get(state.key)
+		const bitmask = cached ?? this.#computeBitmask(state)
+		if (cached === undefined) {
+			this.#cache.set(state.key, bitmask)
+		}
+		return bitmask
 	}
 
 	/**

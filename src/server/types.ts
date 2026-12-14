@@ -8,6 +8,7 @@ import type {
 	ForwardFault,
 	ForwardOptions,
 	OptimizerStep,
+	ParameterReading,
 	ParameterState,
 	SectionOptions,
 	StepReading,
@@ -197,8 +198,12 @@ export interface BackwardInputMap {
 	readonly zero: Readonly<Record<string, never>>
 	/** Holds an `accumulate` request's token span. */
 	readonly accumulate: { readonly example: TokenSpan }
+	/** Holds a `batch` request's ordered token spans. */
+	readonly batch: { readonly examples: readonly TokenSpan[] }
 	/** Holds a `step` request's optimizer update. */
 	readonly step: { readonly update: OptimizerStep }
+	/** Holds a `measure` request's optimizer update. */
+	readonly measure: { readonly update: OptimizerStep }
 	/** Holds a `snapshot` request's empty input. */
 	readonly snapshot: Readonly<Record<string, never>>
 	/** Holds a `restore` request's checkpoint states. */
@@ -247,7 +252,9 @@ export type BackwardRequest = {
  */
 export type BackwardValue =
 	| StepReading
+	| readonly StepReading[]
 	| number
+	| readonly ParameterReading[]
 	| readonly ParameterState[]
 	| AdapterOptions
 	| SectionOptions

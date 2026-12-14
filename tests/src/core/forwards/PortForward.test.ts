@@ -815,4 +815,114 @@ describe('PortForward', () => {
 		expect(second).toStrictEqual(expected)
 		expect(sent).toStrictEqual([true, true, false])
 	})
+
+	it('clones and transfers candidate bitsets across PortForward.select and PortForward.batch without detaching the caller bitset', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const executor = createSerialExecutor()
+		await executor.start(context)
+		onTestFinished(() => executor.destroy())
+		const reference = new KernelForward({
+			context,
+			weights: options.weights,
+			executor,
+		})
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const forward = new PortForward({ port: port2, context: options.context })
+
+		const words = Math.ceil(architecture.vocabulary / 32)
+		const bitset = new Uint32Array(words)
+		for (const id of [2, 11, 29]) bitset[id >>> 5] = (bitset[id >>> 5] ?? 0) | (1 << (id & 31))
+		const bitsetCopy = new Uint32Array(bitset)
+
+		const selectExpected = await reference.select({
+			sequence: [263, 0, 5],
+			past: 0,
+			limit: 4,
+			bias: { 263: 25, 11: -1 },
+			penalty: { repeat: 0.5, window: 8 },
+			bitset,
+			check: stageNothing,
+		})
+		const selectActual = await forward.select({
+			sequence: [263, 0, 5],
+			past: 0,
+			limit: 4,
+			bias: { 263: 25, 11: -1 },
+			penalty: { repeat: 0.5, window: 8 },
+			bitset,
+			check: stageNothing,
+		})
+		expect(selectActual).toStrictEqual(selectExpected)
+		expect(bitset).toStrictEqual(bitsetCopy)
+
+		const pageA: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(computeCachePageBytes(architecture, 16, 'F32')),
+			stride: computeCacheRowBytes(architecture.groups * architecture.head, 'F32'),
+		}
+		const pageB: BatchPage = {
+			...pageA,
+			buffer: pageA.buffer.slice(0),
+		}
+		const batchExpected = await reference.batch({
+			spans: [
+				{
+					entries: [263, 0],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [pageA],
+					readout: true,
+					selection: 2,
+					bitset,
+				},
+			],
+			check: stageNothing,
+		})
+		const batchActual = await forward.batch({
+			spans: [
+				{
+					entries: [263, 0],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [pageB],
+					readout: true,
+					selection: 2,
+					bitset,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(batchActual).toStrictEqual(batchExpected)
+		expect(bitset).toStrictEqual(bitsetCopy)
+	})
 })

@@ -283,4 +283,60 @@ describe('GraphicsEncoder', () => {
 		expect(bf16Out.digest).toBe(refOut.digest)
 		expect(multiOut.digest).toBe(refOut.digest)
 	})
+
+	it.for(TINY_PROJECTORS)(
+		'encodes $name in loose f16 mode across alternating and repeated grids using prep and angles caches with zero steady-state GPU allocations',
+		async ({ projector, grids, limit }) => {
+			const bytes = buildTinyProjector(projector)
+			const cpu = await createEncoder(new MemorySource(bytes), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit,
+			})
+			onTestFinished(() => cpu.destroy())
+			const opened = await openPassDevice()
+			const record = recordDevice(opened.device)
+			const gpu = await createGraphicsEncoder(new MemorySource(bytes), {
+				device: opened.device,
+				strict: false,
+				limit,
+			})
+			onTestFinished(() => gpu.destroy())
+
+			const [[cols0 = 1, rows0 = 1] = []] = grids
+			const warmImage = buildTinyImage(projector, cols0, rows0, 31)
+			const warmOut = await gpu.encode(warmImage)
+
+			for (const [columns, rows] of grids) {
+				const image = buildTinyImage(projector, columns, rows, 41)
+				const expected = await cpu.encode(image)
+				const actual = await gpu.encode(image)
+				expect(actual.grid).toStrictEqual(expected.grid)
+				const dotSum = expected.values.reduce(
+					(sum, value, index) => sum + value * (actual.values[index] ?? 0),
+					0,
+				)
+				const expectedSq = expected.values.reduce((sum, value) => sum + value * value, 0)
+				const actualSq = actual.values.reduce((sum, value) => sum + value * value, 0)
+				const cosine = dotSum / Math.max(1e-12, Math.sqrt(expectedSq * actualSq))
+				const maxAbsDiff = expected.values.reduce(
+					(best, value, index) => Math.max(best, Math.abs(value - (actual.values[index] ?? 0))),
+					0,
+				)
+				expect(computeRelativeError(expected.values, actual.values)).toBeLessThanOrEqual(1e-3)
+				expect(maxAbsDiff).toBeLessThanOrEqual(1e-2)
+				expect(cosine).toBeGreaterThanOrEqual(0.999_99)
+			}
+
+			// Repeat the warm image grid twice after all grids are warmed to verify prep-cache and last-angles skip preserve bits with zero allocations.
+			const repeatA = await gpu.encode(warmImage)
+			const steady = [record.buffers.count, record.groups.count, record.pipelines.count]
+			const repeatB = await gpu.encode(warmImage)
+			expect(repeatA.digest).toBe(warmOut.digest)
+			expect(repeatB.digest).toBe(warmOut.digest)
+			expect([record.buffers.count, record.groups.count, record.pipelines.count]).toStrictEqual(
+				steady,
+			)
+		},
+	)
 })

@@ -16,6 +16,7 @@ import {
 	isAdapterOptions,
 	isExecutorContext,
 	isOptimizerStep,
+	isParameterReading,
 	isParameterState,
 	isPositiveInteger,
 	isSectionOptions,
@@ -84,7 +85,17 @@ export function isBackwardRequest(value: unknown): value is BackwardRequest {
 		}),
 		recordOf({
 			id: isPositiveInteger,
+			command: literalOf('batch'),
+			input: recordOf({ examples: arrayOf(isTokenSpan) }),
+		}),
+		recordOf({
+			id: isPositiveInteger,
 			command: literalOf('step'),
+			input: recordOf({ update: isOptimizerStep }),
+		}),
+		recordOf({
+			id: isPositiveInteger,
+			command: literalOf('measure'),
 			input: recordOf({ update: isOptimizerStep }),
 		}),
 		recordOf({ id: isPositiveInteger, command: literalOf('snapshot'), input: recordOf({}) }),
@@ -122,7 +133,9 @@ export function isBackwardReply(value: unknown): value is BackwardReply {
 				outcome: literalOf('value'),
 				value: unionOf(
 					isStepReading,
+					arrayOf(isStepReading),
 					isFiniteNumber,
+					arrayOf(isParameterReading),
 					arrayOf(isParameterState),
 					isAdapterOptions,
 					isSectionOptions,

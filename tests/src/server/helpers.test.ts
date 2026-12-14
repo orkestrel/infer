@@ -101,6 +101,16 @@ describe('collectBackwardBuffers', () => {
 		}
 		expect(collectBackwardBuffers([state])).toStrictEqual([state.first.buffer])
 	})
+
+	it('returns an empty list for StepReading and StepReading[] batch replies', () => {
+		expect(collectBackwardBuffers({ loss: 1.25, count: 4 })).toStrictEqual([])
+		expect(
+			collectBackwardBuffers([
+				{ loss: 1.25, count: 4 },
+				{ loss: 0.75, count: 2 },
+			]),
+		).toStrictEqual([])
+	})
 })
 
 describe('readNodeHost', () => {

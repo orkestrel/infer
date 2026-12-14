@@ -1210,6 +1210,11 @@ describe('graphics factories', () => {
 			{ context: options.context, weights: options.weights, owned: true },
 			null,
 			{ context: options.context, weights: options.weights, device: null },
+			{ context: options.context, weights: options.weights, cap: 0 },
+			{ context: options.context, weights: options.weights, cap: -1 },
+			{ context: options.context, weights: options.weights, cap: 1.5 },
+			{ context: options.context, weights: options.weights, cap: Number.NaN },
+			{ context: options.context, weights: options.weights, cap: '65536' },
 		]
 		const drafterFaults: readonly unknown[] = [
 			{ backbone, typo: 1 },

@@ -30,6 +30,9 @@ import {
 	buildPassValues,
 	buildSelectPasses,
 	checkSignal,
+	compileSchemaGrammar,
+	computeCachePageBytes,
+	computeCacheRowBytes,
 	computeDeltaStateSizes,
 	computeElements,
 	computeMemoryLayout,
@@ -39,6 +42,7 @@ import {
 	createGraphicsForward,
 	createPassBuffer,
 	createSampler,
+	createSchemaMask,
 	digestBytes,
 	FORWARD_CHUNK,
 	FORWARD_FRAGMENTS,
@@ -51,6 +55,7 @@ import {
 	penalizeLogits,
 	planPasses,
 	PortForward,
+	readCacheRow,
 	readDeviceLimits,
 	resolveSelectAdjustment,
 	ROUND_ROWS,
@@ -83,6 +88,7 @@ import {
 	pickKernelForwardOptions,
 	QUANT_MOE_ARCHITECTURE,
 	SELECT_PENALTY_CASES,
+	stageNothing,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_DRAWS,
@@ -4624,5 +4630,571 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		expect(moeRef.every((value) => Number.isFinite(value))).toBe(true)
 		expect(matchesBits(moeActual, moeRef)).toBe(true)
 		expect(moeUncaptured).toStrictEqual([])
+	})
+
+	it('runs contexts above FORWARD_CHUNK across chunked prefill, decode, and embed while rejecting oversized batches', async () => {
+		const limit = 512
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const strictContext = { ...options.context, strict: true }
+		const cpu = new KernelForward({
+			context: strictContext,
+			weights: options.weights,
+			executor: options.executor,
+		})
+		const opened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		opened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const gpu = new GraphicsForward(opened.device, {
+			context: strictContext,
+			weights: options.weights,
+		})
+		onTestFinished(() => gpu.destroy())
+		await gpu.warmup()
+
+		const vocabulary = strictContext.architecture.vocabulary
+		const tokens = Array.from({ length: 340 }, (_, index) => (index * 17 + 3) % vocabulary)
+		const embeddedCpu = await cpu.embed({ tokens, depth: 2, check: () => undefined })
+		const embeddedGpu = await gpu.embed({ tokens, depth: 2, check: () => undefined })
+		expect(compareVectors(embeddedGpu, embeddedCpu).cosine).toBeGreaterThan(0.99999)
+		expect(compareVectors(embeddedGpu, embeddedCpu).maxDiff).toBeLessThan(1e-4)
+
+		const prefillCpu = await cpu.predict({ sequence: tokens, past: 0, check: () => undefined })
+		const prefillGpu = await gpu.predict({ sequence: tokens, past: 0, check: () => undefined })
+		expect(compareVectors(prefillGpu, prefillCpu).cosine).toBeGreaterThan(0.99999)
+		expect(compareVectors(prefillGpu, prefillCpu).maxDiff).toBeLessThan(1e-4)
+
+		const extended = [...tokens, 5]
+		const decodeCpu = await cpu.predict({
+			sequence: extended,
+			past: tokens.length,
+			check: () => undefined,
+		})
+		const decodeGpu = await gpu.predict({
+			sequence: extended,
+			past: tokens.length,
+			check: () => undefined,
+		})
+		expect(compareVectors(decodeGpu, decodeCpu).cosine).toBeGreaterThan(0.99999)
+		expect(compareVectors(decodeGpu, decodeCpu).maxDiff).toBeLessThan(1e-4)
+
+		const { groups, head } = strictContext.architecture
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(computeCachePageBytes(strictContext.architecture, 16, 'F32')),
+			stride: computeCacheRowBytes(groups * head, 'F32'),
+		}
+		const oversized = Array.from({ length: FORWARD_CHUNK + 1 }, () => 1)
+		await expect(
+			gpu.batch({
+				spans: [
+					{
+						entries: oversized,
+						past: 0,
+						positions: oversized.map((_, i): RotaryPosition => [i, i, i]),
+						pages: Array.from({ length: Math.ceil(oversized.length / 16) }, (_, p) => ({
+							...page,
+							id: p + 1,
+							buffer: page.buffer.slice(0),
+						})),
+						readout: true,
+					},
+				],
+				check: () => undefined,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('runs GPU F16 KV batch cache with writeback parity and invalidates cleanly across F16/F32 switches', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		onTestFinished(() => options.executor.destroy())
+		const fastContext = { ...options.context, strict: false }
+		const cpu = new KernelForward({
+			context: fastContext,
+			weights: options.weights,
+			executor: options.executor,
+		})
+		const opened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		opened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const gpu = new GraphicsForward(opened.device, {
+			context: fastContext,
+			weights: options.weights,
+		})
+		onTestFinished(() => gpu.destroy())
+		await gpu.warmup()
+
+		const arch = fastContext.architecture
+		const spanWidth = arch.groups * arch.head
+		const block = 16
+		const f16Bytes = computeCachePageBytes(arch, block, 'F16')
+		const f16Stride = computeCacheRowBytes(spanWidth, 'F16')
+		const gpuF16A: readonly BatchPage[] = [
+			{ id: 10, format: 'F16', block, buffer: new ArrayBuffer(f16Bytes), stride: f16Stride },
+		]
+		const gpuF16B: readonly BatchPage[] = [
+			{ id: 11, format: 'F16', block, buffer: new ArrayBuffer(f16Bytes), stride: f16Stride },
+		]
+		const cpuF16A: readonly BatchPage[] = [
+			{ id: 10, format: 'F16', block, buffer: new ArrayBuffer(f16Bytes), stride: f16Stride },
+		]
+		const cpuF16B: readonly BatchPage[] = [
+			{ id: 11, format: 'F16', block, buffer: new ArrayBuffer(f16Bytes), stride: f16Stride },
+		]
+
+		const step1Gpu = await gpu.batch({
+			spans: [
+				{
+					entries: [1, 2, 3, 4],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+						[3, 3, 3],
+					],
+					pages: gpuF16A,
+					readout: true,
+				},
+				{
+					entries: [5, 6, 7],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: gpuF16B,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const step1Cpu = await cpu.batch({
+			spans: [
+				{
+					entries: [1, 2, 3, 4],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+						[3, 3, 3],
+					],
+					pages: cpuF16A,
+					readout: true,
+				},
+				{
+					entries: [5, 6, 7],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: cpuF16B,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		expect(
+			compareVectors(
+				requireValue(step1Gpu.logits[0], 'gpu step1 0'),
+				requireValue(step1Cpu.logits[0], 'cpu step1 0'),
+			).cosine,
+		).toBeGreaterThan(0.9995)
+		expect(
+			compareVectors(
+				requireValue(step1Gpu.logits[1], 'gpu step1 1'),
+				requireValue(step1Cpu.logits[1], 'cpu step1 1'),
+			).cosine,
+		).toBeGreaterThan(0.9995)
+
+		// Decode steps hitting cached F16 GPU slots and writing F16 KV back to host pages.
+		const step2Gpu = await gpu.batch({
+			spans: [
+				{ entries: [8], past: 4, positions: [[4, 4, 4]], pages: gpuF16A, readout: true },
+				{ entries: [9], past: 3, positions: [[3, 3, 3]], pages: gpuF16B, readout: true },
+			],
+			check: () => undefined,
+		})
+		const step2Cpu = await cpu.batch({
+			spans: [
+				{ entries: [8], past: 4, positions: [[4, 4, 4]], pages: cpuF16A, readout: true },
+				{ entries: [9], past: 3, positions: [[3, 3, 3]], pages: cpuF16B, readout: true },
+			],
+			check: () => undefined,
+		})
+		expect(
+			compareVectors(
+				requireValue(step2Gpu.logits[0], 'gpu step2 0'),
+				requireValue(step2Cpu.logits[0], 'cpu step2 0'),
+			).cosine,
+		).toBeGreaterThan(0.9995)
+		expect(
+			compareVectors(
+				requireValue(step2Gpu.logits[1], 'gpu step2 1'),
+				requireValue(step2Cpu.logits[1], 'cpu step2 1'),
+			).cosine,
+		).toBeGreaterThan(0.9995)
+
+		const gpuKeyRow = new Float32Array(spanWidth)
+		const cpuKeyRow = new Float32Array(spanWidth)
+		readCacheRow(requireValue(gpuF16A[0]), 0, false, 4, gpuKeyRow, 0, spanWidth)
+		readCacheRow(requireValue(cpuF16A[0]), 0, false, 4, cpuKeyRow, 0, spanWidth)
+		expect(compareVectors(gpuKeyRow, cpuKeyRow).cosine).toBeGreaterThan(0.999)
+
+		// Switch same forward instance F16 -> F32 -> F16 cleanly.
+		const f32Bytes = computeCachePageBytes(arch, block, 'F32')
+		const f32Stride = computeCacheRowBytes(spanWidth, 'F32')
+		const gpuF32: readonly BatchPage[] = [
+			{ id: 20, format: 'F32', block, buffer: new ArrayBuffer(f32Bytes), stride: f32Stride },
+		]
+		const cpuF32: readonly BatchPage[] = [
+			{ id: 20, format: 'F32', block, buffer: new ArrayBuffer(f32Bytes), stride: f32Stride },
+		]
+		const f32Gpu = await gpu.batch({
+			spans: [
+				{
+					entries: [1, 2, 3, 4],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+						[3, 3, 3],
+					],
+					pages: gpuF32,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		const f32Cpu = await cpu.batch({
+			spans: [
+				{
+					entries: [1, 2, 3, 4],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+						[3, 3, 3],
+					],
+					pages: cpuF32,
+					readout: true,
+				},
+			],
+			check: () => undefined,
+		})
+		expect(
+			compareVectors(
+				requireValue(f32Gpu.logits[0], 'f32 switch gpu'),
+				requireValue(f32Cpu.logits[0], 'f32 switch cpu'),
+			).cosine,
+		).toBeGreaterThan(0.9999)
+
+		const backToF16Gpu = await gpu.batch({
+			spans: [{ entries: [10], past: 4, positions: [[4, 4, 4]], pages: gpuF16A, readout: true }],
+			check: () => undefined,
+		})
+		const backToF16Cpu = await cpu.batch({
+			spans: [{ entries: [10], past: 4, positions: [[4, 4, 4]], pages: cpuF16A, readout: true }],
+			check: () => undefined,
+		})
+		expect(
+			compareVectors(
+				requireValue(backToF16Gpu.logits[0], 'f16 back gpu'),
+				requireValue(backToF16Cpu.logits[0], 'f16 back cpu'),
+			).cosine,
+		).toBeGreaterThan(0.9995)
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('applies GPU bitset selection across cold/cached select, batch, Backbone, and BatchScheduler with schema masks', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		onTestFinished(() => options.executor.destroy())
+		const strictContext = { ...options.context, strict: true }
+		const cpu = new KernelForward({
+			context: strictContext,
+			weights: options.weights,
+			executor: options.executor,
+		})
+		const opened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		opened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const gpu = new GraphicsForward(opened.device, {
+			context: strictContext,
+			weights: options.weights,
+		})
+		onTestFinished(() => gpu.destroy())
+		await gpu.warmup()
+
+		const arch = strictContext.architecture
+		const vocabulary = arch.vocabulary
+		const words = Math.ceil(vocabulary / 32)
+		const bitsetA = new Uint32Array(words)
+		for (const id of [4, 17, 63]) bitsetA[id >>> 5] = (bitsetA[id >>> 5] ?? 0) | (1 << (id & 31))
+		const bitsetB = new Uint32Array(words)
+		for (const id of [2, 35, 128]) bitsetB[id >>> 5] = (bitsetB[id >>> 5] ?? 0) | (1 << (id & 31))
+		const coldPlainCmd = {
+			sequence: [1, 2, 3],
+			past: 0,
+			limit: 5,
+			bitset: bitsetA,
+			check: stageNothing,
+		}
+		const coldAdjCmd = {
+			sequence: [1, 2, 3],
+			past: 0,
+			limit: 5,
+			bias: { 1: 40, 17: -0.25 },
+			penalty: { repeat: 0.5, presence: 0.5, window: 8 },
+			bitset: bitsetA,
+			check: stageNothing,
+		}
+		const cachedAdjCmd = {
+			sequence: [1, 2, 3, 9],
+			past: 3,
+			limit: 5,
+			bias: { 9: 30, 35: -0.5 },
+			penalty: { repeat: 0.5, presence: 0.25, window: 8 },
+			bitset: bitsetB,
+			check: stageNothing,
+		}
+		for (const cmd of [coldPlainCmd, coldAdjCmd, cachedAdjCmd]) {
+			const expected = await cpu.select(cmd)
+			const actual = await gpu.select(cmd)
+			expect(Array.from(actual.ids)).toStrictEqual(Array.from(expected.ids))
+			expect(actual.logits[3]).toBe(Number.NEGATIVE_INFINITY)
+			expect(actual.logits[4]).toBe(Number.NEGATIVE_INFINITY)
+			expect(
+				compareVectors(actual.logits.subarray(0, 3), expected.logits.subarray(0, 3)).maxDiff,
+			).toBeLessThan(1e-4)
+		}
+
+		// Single-readout and multi-readout cached batch with distinct per-span bitsets.
+		const f32PageBytes = computeCachePageBytes(arch, 16, 'F32')
+		const f32PageStride = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const p0Cpu: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(f32PageBytes),
+			stride: f32PageStride,
+		}
+		const p1Cpu: BatchPage = {
+			id: 2,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(f32PageBytes),
+			stride: f32PageStride,
+		}
+		const p0Gpu: BatchPage = { ...p0Cpu, buffer: p0Cpu.buffer.slice(0) }
+		const p1Gpu: BatchPage = { ...p1Cpu, buffer: p1Cpu.buffer.slice(0) }
+		const singleSpan = {
+			entries: [1, 2, 3],
+			past: 0,
+			positions: [[0, 0, 0] as const, [1, 1, 1] as const, [2, 2, 2] as const],
+			pages: [
+				{
+					id: 3,
+					format: 'F32' as const,
+					block: 16,
+					buffer: new ArrayBuffer(f32PageBytes),
+					stride: f32PageStride,
+				},
+			],
+			readout: true,
+			selection: 4,
+			bitset: bitsetA,
+		}
+		const singleCpu = await cpu.batch({
+			spans: [singleSpan],
+			check: stageNothing,
+		})
+		const singleGpu = await gpu.batch({
+			spans: [
+				{
+					...singleSpan,
+					pages: [{ ...requireValue(singleSpan.pages[0]), buffer: new ArrayBuffer(f32PageBytes) }],
+				},
+			],
+			check: stageNothing,
+		})
+		expect(Array.from(requireValue(singleGpu.selections?.[0]).ids)).toStrictEqual(
+			Array.from(requireValue(singleCpu.selections?.[0]).ids),
+		)
+
+		const bits1A = new Uint32Array(words)
+		for (const id of [2, 11]) bits1A[id >>> 5] = (bits1A[id >>> 5] ?? 0) | (1 << (id & 31))
+		const bits1B = new Uint32Array(words)
+		for (const id of [30, 77]) bits1B[id >>> 5] = (bits1B[id >>> 5] ?? 0) | (1 << (id & 31))
+		const bits2A = new Uint32Array(words)
+		for (const id of [5, 22]) bits2A[id >>> 5] = (bits2A[id >>> 5] ?? 0) | (1 << (id & 31))
+		const bits2B = new Uint32Array(words)
+		for (const id of [40, 88]) bits2B[id >>> 5] = (bits2B[id >>> 5] ?? 0) | (1 << (id & 31))
+		const multi1SpansCpu: readonly BatchSpan[] = [
+			{
+				entries: [1, 2, 3],
+				past: 0,
+				positions: [
+					[0, 0, 0],
+					[1, 1, 1],
+					[2, 2, 2],
+				],
+				pages: [p0Cpu],
+				readout: true,
+				selection: 3,
+				bitset: bits1A,
+			},
+			{
+				entries: [4, 5],
+				past: 0,
+				positions: [
+					[0, 0, 0],
+					[1, 1, 1],
+				],
+				pages: [p1Cpu],
+				readout: true,
+				selection: 3,
+				bitset: bits1B,
+			},
+		]
+		const multi1SpansGpu: readonly BatchSpan[] = [
+			{ ...requireValue(multi1SpansCpu[0]), pages: [p0Gpu] },
+			{ ...requireValue(multi1SpansCpu[1]), pages: [p1Gpu] },
+		]
+		const multi1Cpu = await cpu.batch({ spans: multi1SpansCpu, check: stageNothing })
+		const multi1Gpu = await gpu.batch({ spans: multi1SpansGpu, check: stageNothing })
+		expect(Array.from(requireValue(multi1Gpu.selections?.[0]).ids)).toStrictEqual(
+			Array.from(requireValue(multi1Cpu.selections?.[0]).ids),
+		)
+		expect(Array.from(requireValue(multi1Gpu.selections?.[1]).ids)).toStrictEqual(
+			Array.from(requireValue(multi1Cpu.selections?.[1]).ids),
+		)
+
+		// Consecutive single-row decode step reusing cached batchPlan with updated bitsets.
+		const multi2SpansCpu: readonly BatchSpan[] = [
+			{
+				entries: [11],
+				past: 3,
+				positions: [[3, 3, 3]],
+				pages: [p0Cpu],
+				readout: true,
+				selection: 3,
+				bitset: bits2A,
+			},
+			{
+				entries: [30],
+				past: 2,
+				positions: [[2, 2, 2]],
+				pages: [p1Cpu],
+				readout: true,
+				selection: 3,
+				bitset: bits2B,
+			},
+		]
+		const multi2SpansGpu: readonly BatchSpan[] = [
+			{ ...requireValue(multi2SpansCpu[0]), pages: [p0Gpu] },
+			{ ...requireValue(multi2SpansCpu[1]), pages: [p1Gpu] },
+		]
+		const multi2Cpu = await cpu.batch({ spans: multi2SpansCpu, check: stageNothing })
+		const multi2Gpu = await gpu.batch({ spans: multi2SpansGpu, check: stageNothing })
+		expect(Array.from(requireValue(multi2Gpu.selections?.[0]).ids)).toStrictEqual(
+			Array.from(requireValue(multi2Cpu.selections?.[0]).ids),
+		)
+		expect(Array.from(requireValue(multi2Gpu.selections?.[1]).ids)).toStrictEqual(
+			Array.from(requireValue(multi2Cpu.selections?.[1]).ids),
+		)
+
+		// End-to-end Backbone + SchemaMask and BatchScheduler + SchemaMask parity.
+		const schemaMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer: options.tokenizer,
+			vocabulary,
+		})
+		const gpuBackboneOptions = await createBackboneOptions(buildTinyBase(), 32)
+		const gpuBackboneOpened = await openPassDevice()
+		gpuBackboneOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const cpuBackboneOptions = await createBackboneOptions(buildTinyBase(), 32)
+		const cpuBackbone = new Backbone({
+			...cpuBackboneOptions,
+			context: { ...cpuBackboneOptions.context, strict: true },
+		})
+		const gpuBackbone = new Backbone({
+			...gpuBackboneOptions,
+			context: { ...gpuBackboneOptions.context, strict: true },
+			forward: new GraphicsForward(gpuBackboneOpened.device, {
+				context: { ...gpuBackboneOptions.context, strict: true },
+				weights: gpuBackboneOptions.weights,
+			}),
+		})
+		onTestFinished(() => cpuBackbone.destroy())
+		onTestFinished(() => gpuBackbone.destroy())
+		const cpuGen = await collectGeneration(
+			cpuBackbone.generate([1, 2], {
+				mask: schemaMask,
+				sampler: createSampler({ temperature: 0 }),
+				limit: 8,
+			}),
+		)
+		const gpuGen = await collectGeneration(
+			gpuBackbone.generate([1, 2], {
+				mask: schemaMask,
+				sampler: createSampler({ temperature: 0 }),
+				limit: 8,
+			}),
+		)
+		expect(gpuGen).toStrictEqual(cpuGen)
+
+		const cpuScheduler = new BatchScheduler({
+			forward: cpu,
+			tokenizer: options.tokenizer,
+			architecture: arch,
+			digest: options.digest,
+			limit: 32,
+			slots: 2,
+			block: 16,
+		})
+		const gpuScheduler = new BatchScheduler({
+			forward: gpu,
+			tokenizer: options.tokenizer,
+			architecture: arch,
+			digest: options.digest,
+			limit: 32,
+			slots: 2,
+			block: 16,
+		})
+		onTestFinished(() => cpuScheduler.destroy())
+		onTestFinished(() => gpuScheduler.destroy())
+		const cpuSchedGen = await collectGeneration(
+			cpuScheduler.generate([1, 2], {
+				mask: schemaMask,
+				sampler: createSampler({ temperature: 0 }),
+				limit: 8,
+			}),
+		)
+		const gpuSchedGen = await collectGeneration(
+			gpuScheduler.generate([1, 2], {
+				mask: schemaMask,
+				sampler: createSampler({ temperature: 0 }),
+				limit: 8,
+			}),
+		)
+		expect(gpuSchedGen).toStrictEqual(cpuSchedGen)
+		expect(uncaptured).toStrictEqual([])
 	})
 })

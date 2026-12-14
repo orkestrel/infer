@@ -2160,4 +2160,98 @@ describe('KernelForward recording scopes', () => {
 			expect([ring.closed, ring.tasks.length]).toStrictEqual([1, 0])
 		},
 	)
+
+	it('honors candidate bitsets in select and batch including bias/penalties and refuses short bitsets', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const forward = new KernelForward(pickKernelForwardOptions(options))
+		onTestFinished(() => forward.destroy())
+		const { vocabulary, groups, head } = options.context.architecture
+		const words = Math.ceil(vocabulary / 32)
+		const bitset = new Uint32Array(words)
+		const allowed = [3, 19, 45]
+		for (const id of allowed) bitset[id >>> 5] = (bitset[id >>> 5] ?? 0) | (1 << (id & 31))
+
+		const raw = await forward.predict({ sequence: [263, 0, 5], past: 0, check: stageNothing })
+		const expectedMasked = Float32Array.from(raw, (value, id) =>
+			allowed.includes(id) ? value : Number.NEGATIVE_INFINITY,
+		)
+		// Include repeat < 1 and positive bias on disallowed id 263 to prove bitset stays -Infinity.
+		const command = {
+			sequence: [263, 0, 5],
+			past: 0,
+			limit: 5,
+			bias: { 263: 50, 19: -0.5 },
+			penalty: { repeat: 0.5, presence: 0.25, window: 8 },
+			bitset,
+			check: stageNothing,
+		}
+		const adjusted = penalizeLogits(expectedMasked, [263, 0, 5], command.penalty)
+		const biased = biasLogits(adjusted, command.bias)
+		const top = computeTopK(biased, 5)
+		const selected = await forward.select(command)
+		expect(selected.ids).toStrictEqual(top)
+		expect(Array.from(selected.logits)).toStrictEqual(Array.from(top, (id) => biased[id] ?? 0))
+		expect(allowed.includes(selected.ids[0] ?? -1)).toBe(true)
+		expect(selected.logits[3]).toBe(Number.NEGATIVE_INFINITY)
+		expect(selected.logits[4]).toBe(Number.NEGATIVE_INFINITY)
+
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(computeCachePageBytes(options.context.architecture, 16, 'F32')),
+			stride: computeCacheRowBytes(groups * head, 'F32'),
+		}
+		const batchOut = await forward.batch({
+			spans: [
+				{
+					entries: [263, 0, 5],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: [page],
+					readout: true,
+					selection: 2,
+					bitset,
+				},
+			],
+			check: stageNothing,
+		})
+		const batchSel = requireValue(batchOut.selections?.[0], 'batch selection')
+		const plainOrder = computeTopK(expectedMasked, 2)
+		expect(batchSel.ids).toStrictEqual(plainOrder)
+		expect(Array.from(batchSel.logits)).toStrictEqual(
+			Array.from(plainOrder, (id) => expectedMasked[id] ?? 0),
+		)
+
+		await expect(
+			forward.select({
+				sequence: [263],
+				past: 0,
+				limit: 1,
+				bitset: new Uint32Array(Math.max(0, words - 1)),
+				check: stageNothing,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			forward.batch({
+				spans: [
+					{
+						entries: [263],
+						past: 0,
+						positions: [[0, 0, 0]],
+						pages: [page],
+						readout: true,
+						selection: 1,
+						bitset: new Uint32Array(Math.max(0, words - 1)),
+					},
+				],
+				check: stageNothing,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	})
 })

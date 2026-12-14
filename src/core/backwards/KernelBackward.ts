@@ -18,6 +18,7 @@ import type {
 	MatrixLayout,
 	MemoryLayout,
 	OptimizerStep,
+	ParameterReading,
 	ParameterState,
 	SectionEntry,
 	SectionFormat,
@@ -35,6 +36,7 @@ import type {
 } from '../types.js'
 import {
 	attempt,
+	isArray,
 	isObject,
 	isString,
 	optionalOption,
@@ -51,6 +53,7 @@ import {
 	BLOCK_TENSORS,
 	CONVOLUTION_TAPS,
 	DELTA_WY_CHUNK,
+	FORWARD_CHUNK,
 	GGUF_BLOCKS,
 	SECTION_NORM_TARGETS,
 	SECTION_TARGETS,
@@ -86,6 +89,7 @@ import {
 	computeMasses,
 	computeMemoryLayout,
 	computeMixers,
+	computeParameterReading,
 	computeProjection,
 	computeRotaryAxes,
 	computeRotaryTable,
@@ -178,6 +182,7 @@ export class KernelBackward implements BackwardInterface {
 	#lisaFormat: SectionFormat = 'BF16'
 	#lisaStochastic = false
 	#lisaSeed = 0
+	readonly #names = new Set<string>()
 	#destroyed = false
 
 	/**
@@ -281,7 +286,10 @@ export class KernelBackward implements BackwardInterface {
 		const snapshot = planOutcome.value
 		checkTrainPlan(snapshot, architecture)
 		this.#plan = snapshot
-		this.#segment = snapshot.segment ?? BACKWARD_SEGMENT
+		this.#segment = Math.min(
+			snapshot.segment ?? BACKWARD_SEGMENT,
+			Math.min(this.#context.limit, FORWARD_CHUNK),
+		)
 		this.#adapters = []
 		this.#adapterIndex.clear()
 		this.#sections.clear()
@@ -295,6 +303,7 @@ export class KernelBackward implements BackwardInterface {
 		this.#lisaFormat = 'BF16'
 		this.#lisaStochastic = false
 		this.#lisaSeed = 0
+		this.#names.clear()
 		if (snapshot.mode === 'adapter') {
 			this.#configureAdapter(snapshot)
 			return
@@ -389,7 +398,16 @@ export class KernelBackward implements BackwardInterface {
 		// Final RMSNorm + strip-mined cross-entropy forward & backward.
 		const dResidual = new Float32Array(totalLen * dimension)
 		const lastEntry = blockEntry[layers] ?? new Float32Array(totalLen * dimension)
-		const lossSum = this.#readoutBackward(tokens, prompt, lastEntry, dResidual, segments, gradScale)
+		const tokenLosses = example.detailed === true ? new Float32Array(count) : undefined
+		const lossSum = this.#readoutBackward(
+			tokens,
+			prompt,
+			lastEntry,
+			dResidual,
+			segments,
+			gradScale,
+			tokenLosses,
+		)
 
 		// Reverse layer sweep with single-block segment recomputation.
 		for (let layer = layers - 1; layer >= 0; layer -= 1) {
@@ -423,7 +441,39 @@ export class KernelBackward implements BackwardInterface {
 			}
 		}
 
+		if (example.detailed === true && tokenLosses !== undefined) {
+			return { loss: (lossSum / count) * scale, count, losses: tokenLosses }
+		}
 		return { loss: (lossSum / count) * scale, count }
+	}
+
+	/**
+	 * Runs teacher-forced forward and segmented backward passes over a batch of token spans, adding
+	 * every example's gradients sequentially into the active accumulators and returning each
+	 * example's reading in input order.
+	 *
+	 * @param examples - The ordered token sequences, prompt boundaries, and optional loss multipliers
+	 * @param signal - Cancels the batch; it then rejects with the `ABORT` code
+	 * @returns Ordered mean cross-entropy loss and scored token count per example
+	 */
+	async batch(
+		examples: readonly TokenSpan[],
+		signal?: AbortSignal,
+	): Promise<readonly StepReading[]> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		this.#requirePlan()
+		checkSignal(signal, 'The backward pass')
+		if (!isArray(examples)) {
+			throw new InferError('The backward batch requires an array of token spans.', {
+				code: 'ARGUMENT',
+			})
+		}
+		const { limit, architecture } = this.#context
+		for (const example of examples) checkTokenSpan(example, limit, architecture.vocabulary)
+		if (examples.length === 0) return []
+		const readings: StepReading[] = []
+		for (const example of examples) readings.push(await this.accumulate(example, signal))
+		return readings
 	}
 
 	/**
@@ -438,7 +488,7 @@ export class KernelBackward implements BackwardInterface {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The optimizer step')
-		checkOptimizerStep(update)
+		checkOptimizerStep(update, this.#names)
 		const gradScale = update.scale ?? 1
 		const slots = this.#activeSlots()
 		let normSq = 0
@@ -464,6 +514,8 @@ export class KernelBackward implements BackwardInterface {
 					gradScale,
 					clipScale,
 					update.step,
+					slot.name,
+					slot.shape,
 				)
 			}
 		} else {
@@ -483,6 +535,8 @@ export class KernelBackward implements BackwardInterface {
 					gradScale,
 					clipScale,
 					localStep,
+					entry.name,
+					entry.slot.shape,
 				)
 			}
 		}
@@ -494,6 +548,94 @@ export class KernelBackward implements BackwardInterface {
 			this.#rotateLisa(Math.floor(update.step / this.#lisaInterval), update.step)
 		}
 		return norm
+	}
+
+	/**
+	 * Measures every active trainable tensor's gradient, peak, weight, and projected AdamW update
+	 * norms in `Float64` without mutating parameters, gradients, or moments. Readings follow
+	 * `snapshot` order and omit inactive LISA overlays.
+	 *
+	 * @param update - The optimizer step hyperparameters the following `step` call will apply
+	 * @param signal - Cancels the measurement; it then rejects with the `ABORT` code
+	 * @returns Ordered diagnostic readings for each active trainable tensor
+	 */
+	async measure(update: OptimizerStep, signal?: AbortSignal): Promise<readonly ParameterReading[]> {
+		checkDestroyed(this.#destroyed, 'The backward engine')
+		const plan = this.#requirePlan()
+		checkSignal(signal, 'The parameter measurement')
+		checkOptimizerStep(update, this.#names)
+		const gradScale = update.scale ?? 1
+		const slots = this.#activeSlots()
+		let normSq = 0
+		for (let s = 0; s < slots.length; s += 1) {
+			const slot = slots[s]
+			if (slot === undefined) continue
+			const grad = slot.gradients
+			for (let index = 0; index < grad.length; index += 1) {
+				const val = (grad[index] ?? 0) * gradScale
+				normSq += val * val
+			}
+		}
+		const norm = Math.sqrt(normSq)
+		const clipScale = update.clip > 0 && norm > update.clip ? update.clip / (norm + 1e-12) : 1
+		const out: ParameterReading[] = []
+		if (plan.mode === 'adapter') {
+			for (const pair of this.#adapters) {
+				out.push(
+					computeParameterReading(
+						{
+							name: pair.down.name,
+							shape: pair.down.shape,
+							values: pair.down.values,
+							first: pair.down.first,
+							second: pair.down.second,
+						},
+						pair.down.gradients,
+						update,
+						clipScale,
+						update.step,
+					),
+					computeParameterReading(
+						{
+							name: pair.up.name,
+							shape: pair.up.shape,
+							values: pair.up.values,
+							first: pair.up.first,
+							second: pair.up.second,
+						},
+						pair.up.gradients,
+						update,
+						clipScale,
+						update.step,
+					),
+				)
+			}
+			return Object.freeze(out)
+		}
+		const keys = [...this.#sections.keys()].toSorted((left, right) =>
+			this.#compareSectionKey(left, right),
+		)
+		for (const key of keys) {
+			const entry = this.#sections.get(key)
+			if (entry === undefined) continue
+			const localStep = this.#computeSectionStep(entry, update.step)
+			out.push(
+				computeParameterReading(
+					{
+						name: entry.name,
+						shape: entry.slot.shape,
+						values: entry.slot.values,
+						first: entry.slot.first,
+						second: entry.slot.second,
+					},
+					entry.slot.gradients,
+					update,
+					clipScale,
+					localStep,
+				),
+			)
+		}
+		return Object.freeze(out)
 	}
 
 	/**
@@ -809,6 +951,8 @@ export class KernelBackward implements BackwardInterface {
 					},
 				}
 				slots.push(entry)
+				this.#names.add(entry.down.name)
+				this.#names.add(entry.up.name)
 				this.#adapterIndex.set(`${layer}:${target}`, entry)
 			}
 		}
@@ -860,6 +1004,9 @@ export class KernelBackward implements BackwardInterface {
 					'The section training plan matched no weight targets on this architecture.',
 					{ code: 'ARGUMENT' },
 				)
+			}
+			for (const entry of this.#sections.values()) {
+				this.#names.add(entry.name)
 			}
 			return
 		}
@@ -916,6 +1063,14 @@ export class KernelBackward implements BackwardInterface {
 				'The LISA section training plan matched no weight targets on this architecture.',
 				{ code: 'ARGUMENT' },
 			)
+		}
+		for (const entry of this.#sections.values()) {
+			this.#names.add(entry.name)
+		}
+		for (const layer of this.#lisaPool) {
+			for (const target of resolveSectionTargets(architecture, layer, this.#lisaTargets)) {
+				this.#names.add(`blk.${layer}.${SECTION_TARGET_SUFFIXES[target]}`)
+			}
 		}
 	}
 
@@ -2607,6 +2762,7 @@ export class KernelBackward implements BackwardInterface {
 		dResidual: Float32Array,
 		segments: ReadonlyArray<readonly [start: number, end: number]>,
 		gradScale: number,
+		tokenLosses?: Float32Array,
 	): number {
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
 		const { strict, memory, module } = this.#context
@@ -2734,7 +2890,12 @@ export class KernelBackward implements BackwardInterface {
 				for (let r = 0; r < bCount; r += 1) {
 					const lz = (maxVal[r] ?? 0) + Math.log(sumExp[r] ?? 1)
 					logZ[r] = lz
-					lossSum += lz - (targetLogit[r] ?? 0)
+					const tokenCe = lz - (targetLogit[r] ?? 0)
+					lossSum += tokenCe
+					if (tokenLosses !== undefined) {
+						const targetIndex = hitStart + batch + r - (prompt - 1)
+						tokenLosses[targetIndex] = Number.isNaN(tokenCe) ? Number.NaN : Math.max(0, tokenCe)
+					}
 				}
 
 				// Pass 2: form exact dZ strip and accumulate dH += dZ @ W_out (+ dW_out if active).

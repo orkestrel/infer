@@ -2,6 +2,7 @@ import { createWGSLProgram, createWGSLSession, WGSL_USAGE } from '@orkestrel/wgs
 import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
+	alignOffset,
 	BACKWARD_LIMITS,
 	BACKWARD_PROGRAMS,
 	buildAdamWPasses,
@@ -14,6 +15,8 @@ import {
 	FORWARD_PROGRAMS,
 	GraphicsBackward,
 	importBase,
+	isParameterReading,
+	planPasses,
 	readDeviceLimits,
 	readFloatBits,
 	readShaderFeatures,
@@ -300,7 +303,13 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			20,
 			2e-4,
 		)
-		expect(hybridParity.maxLossDiff).toBeLessThanOrEqual(1e-4)
+		// Steps 1-5 prior to deterministic BF16 LISA rotation hold <= 1e-4; a single weight near a BF16 midpoint can flip by 1 BF16 ULP after step 5 across GPU vendors.
+		for (let i = 0; i < 5; i += 1) {
+			expect(
+				Math.abs((hybridParity.cpuLosses[i] ?? 0) - (hybridParity.gpuLosses[i] ?? 0)),
+			).toBeLessThanOrEqual(1e-4)
+		}
+		expect(hybridParity.maxLossDiff).toBeLessThanOrEqual(2.5e-4)
 		expect(hybridParity.minCosine).toBeGreaterThanOrEqual(0.9999)
 		expect(hybridParity.gpuLosses[19] ?? 99).toBeLessThan(hybridParity.gpuLosses[0] ?? 0)
 
@@ -696,6 +705,77 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		expect(compareVectors(goodOut, ref).maxDiff).toBeLessThan(1e-6)
 		expect(compareVectors(noClipOut, ref).maxDiff).toBeGreaterThan(1e-4)
 		expect(compareVectors(noBiasOut, ref).maxDiff).toBeGreaterThan(1e-4)
+
+		// Sub-ULP f32 decay cancellation check: rate * decay = 2e-8 vanishes under `1.0 - rate * decay` in f32
+		const brokenRetainSource = goodSource.replace(
+			'let decayRate = rate * bitcast<f32>(shape.decay);\n\tlet w = params[at];\n\tparams[at] = w - (w * decayRate + (rate * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon)));',
+			'let retain = 1.0 - rate * bitcast<f32>(shape.decay);\n\tparams[at] = params[at] * retain - (rate * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));',
+		)
+		expect(brokenRetainSource).not.toBe(goodSource)
+		const brokenRetain = createWGSLProgram({
+			name: 'adamw.update.noretain',
+			entry: { ...FORWARD_PROGRAMS.adamw.update.entry, source: brokenRetainSource },
+			slots: FORWARD_PROGRAMS.adamw.update.slots,
+			uniform: FORWARD_PROGRAMS.adamw.update.uniform,
+			uses: FORWARD_PROGRAMS.adamw.update.fragments,
+		})
+		const sNoRetain = await session.prepare(brokenRetain)
+		const subParams = Float32Array.from({ length: total }, () => 1.0)
+		const subGrads = Float32Array.from({ length: total }, () => 1.0)
+		const subMoments = new Float32Array(total)
+		const subUpdate: OptimizerStep = {
+			step: 1,
+			rate: 2e-8,
+			decay: 1,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		const cpuSub = subParams.slice()
+		stepAdamW(cpuSub, subGrads, subMoments.slice(), subMoments.slice(), subUpdate, 1, 1, 1)
+		const subPasses = buildAdamWPasses(
+			readDeviceLimits(device.limits),
+			[
+				{ buffer: 0, offset: 0, size: bParams.size },
+				{ buffer: 1, offset: 0, size: bGrads.size },
+				{ buffer: 2, offset: 0, size: bFirst.size },
+				{ buffer: 3, offset: 0, size: bSecond.size },
+				{ buffer: 4, offset: 0, size: bScalars.size },
+			],
+			{
+				total,
+				update: subUpdate,
+				gradScale: 1,
+				slices: [{ offset: 0, length: total, localStep: 1 }],
+			},
+		)
+		const subOutputs: Float32Array[] = []
+		for (const stmt of [sGood, sNoRetain]) {
+			device.queue.writeBuffer(bParams, 0, subParams)
+			device.queue.writeBuffer(bGrads, 0, subGrads)
+			device.queue.writeBuffer(bFirst, 0, subMoments)
+			device.queue.writeBuffer(bSecond, 0, subMoments)
+			device.queue.writeBuffer(bScalars, 0, scalars)
+			const batch = session.batch()
+			for (const [programStatement, pass] of [
+				[sNorm, requireValue(subPasses[0], 'sp0')],
+				[sRed, requireValue(subPasses[1], 'sp1')],
+				[stmt, requireValue(subPasses[2], 'sp2')],
+			] as const) {
+				batch.encode(
+					programStatement.bind(buildPassBuffers(programStatement.program, pass.bindings, bufs)),
+					buildPassValues(programStatement.program.uniform.struct, pass.parameters),
+					pass.groups,
+				)
+			}
+			const outBytes = batch.read(bParams, 0, subParams.byteLength)
+			await batch.execute()
+			subOutputs.push(new Float32Array(await outBytes))
+		}
+		expect(cpuSub[0]).toBeLessThan(1.0)
+		expect(requireValue(subOutputs[0], 'fixedSub')[0]).toBe(cpuSub[0])
+		expect(requireValue(subOutputs[1], 'brokenRetain')[0]).toBe(1.0)
 	})
 
 	it('matches KernelBackward across multi-tile collaborative attention backward at L=64 and head=64', async () => {
@@ -1541,5 +1621,2140 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		await expect(backward.accumulate({ ...example, scale: 0 })).rejects.toMatchObject({
 			code: 'ARGUMENT',
 		})
+	})
+
+	it('maintains multi-segment activation-cache parity across Llama and Qwen3.5 in strict and fast modes', async () => {
+		const llamaExample = {
+			tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 19 + 3) % 264),
+			prompt: 4,
+		}
+		const llamaParity = await runBackwardParity(
+			buildTinyBase(),
+			32,
+			{
+				mode: 'adapter',
+				segment: 4,
+				adapter: {
+					rank: 2,
+					alpha: 4,
+					targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_gate', 'ffn_down'],
+					seed: 31,
+				},
+			},
+			llamaExample,
+			2,
+			1e-2,
+		)
+		expect(llamaParity.maxLossDiff).toBeLessThanOrEqual(1e-4)
+		expect(llamaParity.minCosine).toBeGreaterThanOrEqual(0.99995)
+
+		const hybridExample = {
+			tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 23 + 5) % 264),
+			prompt: 4,
+		}
+		const hybridParity = await runBackwardParity(
+			buildTinyHybridBase(19, 264, [], 'Q8_0'),
+			TINY_HYBRID_LIMIT,
+			{
+				mode: 'section',
+				segment: 4,
+				section: {
+					layers: [0, 1, 2, 3],
+					targets: [
+						'attn_q',
+						'attn_k',
+						'attn_v',
+						'attn_output',
+						'attn_norm',
+						'ffn_gate',
+						'ffn_up',
+						'ffn_down',
+						'post_attention_norm',
+						'output_norm',
+					],
+				},
+			},
+			hybridExample,
+			2,
+			1e-2,
+		)
+		expect(hybridParity.maxLossDiff).toBeLessThanOrEqual(5e-4)
+		expect(hybridParity.minCosine).toBeGreaterThanOrEqual(0.9999)
+	})
+
+	it('matches KernelBackward on split-row normBwd.dgain (rows >= 32, strict: false) and handles lazy zero -> step', async () => {
+		const base = buildTinyBase()
+		const cpuOpts = await createBackboneOptions(base, 128)
+		const gpuOpts = await createBackboneOptions(base, 128)
+		await gpuOpts.executor.destroy()
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		const gpu = await createGraphicsBackward({
+			context: { ...gpuOpts.context, strict: false },
+			weights: gpuOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 96,
+			section: {
+				layers: [0, 1, 2],
+				norms: true,
+				targets: ['attn_q', 'attn_output', 'attn_norm', 'ffn_norm', 'output_norm'],
+			},
+		}
+		await cpu.configure(plan)
+		await gpu.configure(plan)
+		const before = await gpu.snapshot()
+		await gpu.zero()
+		const zeroNorm = await gpu.step({
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		})
+		expect(zeroNorm).toBe(0)
+		const afterEmpty = await gpu.snapshot()
+		expect(snapshotsMatchBits(before, afterEmpty)).toBe(true)
+
+		const longSpan = {
+			tokens: Uint32Array.from({ length: 96 }, (_, i) => (i * 37 + 7) % 264),
+			prompt: 16,
+		}
+		await cpu.zero()
+		await gpu.zero()
+		const cpuRead = await cpu.accumulate(longSpan)
+		const gpuRead = await gpu.accumulate(longSpan)
+		expect(Math.abs(gpuRead.loss - cpuRead.loss)).toBeLessThanOrEqual(1e-4)
+		const update: OptimizerStep = {
+			step: 2,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await cpu.step(update)
+		await gpu.step(update)
+		const cpuSnap = await cpu.snapshot()
+		const gpuSnap = await gpu.snapshot()
+		expect(cpuSnap.length).toBe(gpuSnap.length)
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = requireValue(cpuSnap[i], 'cpu tensor')
+			const g = requireValue(gpuSnap[i], 'gpu tensor')
+			const cmp = compareVectors(c.values, g.values)
+			expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+		}
+	})
+
+	it('matches KernelBackward at head=32 (count=64 GEMMs + attendBwd lanes=2) and head=64 under subgroups on and off', async () => {
+		const head32Hidden = 64
+		const head32KvWidth = 32
+		const head32Ffn = 96
+		const head32Specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+			['model.embed_tokens.weight', [264, head32Hidden]],
+			['model.layers.0.input_layernorm.weight', [head32Hidden]],
+			['model.layers.0.self_attn.q_proj.weight', [head32Hidden, head32Hidden]],
+			['model.layers.0.self_attn.k_proj.weight', [head32KvWidth, head32Hidden]],
+			['model.layers.0.self_attn.v_proj.weight', [head32KvWidth, head32Hidden]],
+			['model.layers.0.self_attn.o_proj.weight', [head32Hidden, head32Hidden]],
+			['model.layers.0.post_attention_layernorm.weight', [head32Hidden]],
+			['model.layers.0.mlp.gate_proj.weight', [head32Ffn, head32Hidden]],
+			['model.layers.0.mlp.up_proj.weight', [head32Ffn, head32Hidden]],
+			['model.layers.0.mlp.down_proj.weight', [head32Hidden, head32Ffn]],
+			['model.norm.weight', [head32Hidden]],
+		]
+		const head32Base = importBase(
+			buildFixtureSafetensors(
+				head32Specs.map(([name, shape], index) => {
+					const count = shape.reduce((acc, dim) => acc * dim, 1)
+					const vals = Float32Array.from(buildFixtureValues(index, count), (value) =>
+						name.endsWith('norm.weight') ? 1 + value / 120 : value / 128,
+					)
+					return {
+						name,
+						dtype: 'F32' as const,
+						shape,
+						bytes: new Uint8Array(vals.buffer),
+					}
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: head32Hidden,
+				intermediate_size: head32Ffn,
+				num_attention_heads: 2,
+				num_key_value_heads: 1,
+				num_hidden_layers: 1,
+			}),
+		)
+		const head32Parity = await compareBackwardGradients(
+			head32Base,
+			64,
+			{
+				mode: 'section',
+				segment: 64,
+				section: {
+					layers: [0],
+					targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_down'],
+				},
+			},
+			{ tokens: Uint32Array.from({ length: 64 }, (_, index) => (index * 11 + 3) % 16), prompt: 8 },
+			1,
+			1e-2,
+		)
+		expect(head32Parity.cosine).toBeGreaterThanOrEqual(0.99995)
+		expect(head32Parity.maxDiff).toBeLessThanOrEqual(1e-4)
+
+		const { twin } = buildCompressedBase()
+		const cpuOpts = await createBackboneOptions(twin, 64)
+		await cpuOpts.executor.destroy()
+		const cpuOpts2 = await createBackboneOptions(twin, 64)
+		const gpuOptsA = await createBackboneOptions(twin, 64)
+		const gpuOptsB = await createBackboneOptions(twin, 64)
+		await gpuOptsA.executor.destroy()
+		await gpuOptsB.executor.destroy()
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts2))
+		const gpuShared = await createGraphicsBackward({
+			context: { ...gpuOptsA.context, strict: false },
+			weights: gpuOptsA.weights,
+			features: { subgroups: false, f16: false },
+		})
+		const gpuSubgroups = await createGraphicsBackward({
+			context: { ...gpuOptsB.context, strict: false },
+			weights: gpuOptsB.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		onTestFinished(async () => {
+			await gpuShared.destroy()
+			await gpuSubgroups.destroy()
+			await cpu.destroy()
+			await cpuOpts2.executor.destroy()
+		})
+		const head64Plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 64,
+			adapter: {
+				rank: 2,
+				alpha: 4,
+				targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
+				seed: 43,
+			},
+		}
+		await cpu.configure(head64Plan)
+		await gpuShared.configure(head64Plan)
+		await gpuSubgroups.configure(head64Plan)
+		const head64Span = {
+			tokens: Uint32Array.from({ length: 64 }, (_, i) => (i * 19 + 5) % 16),
+			prompt: 8,
+		}
+		await cpu.zero()
+		await gpuShared.zero()
+		await gpuSubgroups.zero()
+		const cpuRead = await cpu.accumulate(head64Span)
+		const sharedRead = await gpuShared.accumulate(head64Span)
+		const subgroupRead = await gpuSubgroups.accumulate(head64Span)
+		expect(Math.abs(sharedRead.loss - cpuRead.loss)).toBeLessThanOrEqual(1e-4)
+		expect(Math.abs(subgroupRead.loss - cpuRead.loss)).toBeLessThanOrEqual(1e-4)
+		const update: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await cpu.step(update)
+		await gpuShared.step(update)
+		await gpuSubgroups.step(update)
+		const cpuSnap = await cpu.snapshot()
+		const sharedSnap = await gpuShared.snapshot()
+		const subgroupSnap = await gpuSubgroups.snapshot()
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = requireValue(cpuSnap[i], 'cpu tensor')
+			const s = requireValue(sharedSnap[i], 'shared tensor')
+			const g = requireValue(subgroupSnap[i], 'subgroup tensor')
+			expect(compareVectors(c.values, s.values).cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(compareVectors(c.values, g.values).cosine).toBeGreaterThanOrEqual(0.99995)
+		}
+	})
+
+	it('matches KernelBackward at head=16, count=128 (outer.tile + splitK reduce + transpose.tile + attendBwd 2-half split)', async () => {
+		const hidden = 128
+		const kvWidth = 64
+		const ffn = 128
+		const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+			['model.embed_tokens.weight', [264, hidden]],
+			['model.layers.0.input_layernorm.weight', [hidden]],
+			['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+			['model.layers.0.self_attn.k_proj.weight', [kvWidth, hidden]],
+			['model.layers.0.self_attn.v_proj.weight', [kvWidth, hidden]],
+			['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+			['model.layers.0.post_attention_layernorm.weight', [hidden]],
+			['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+			['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+			['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+			['model.norm.weight', [hidden]],
+		]
+		const base = importBase(
+			buildFixtureSafetensors(
+				specs.map(([name, shape], index) => {
+					const size = shape.reduce((acc, dim) => acc * dim, 1)
+					const vals = Float32Array.from(buildFixtureValues(index, size), (value) =>
+						name.endsWith('norm.weight') ? 1 + value / 120 : value / 128,
+					)
+					return {
+						name,
+						dtype: 'F32' as const,
+						shape,
+						bytes: new Uint8Array(vals.buffer),
+					}
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: hidden,
+				intermediate_size: ffn,
+				num_attention_heads: 8,
+				num_key_value_heads: 4,
+				num_hidden_layers: 1,
+			}),
+		)
+		const cpuOpts = await createBackboneOptions(base, 128)
+		const gpuOpts = await createBackboneOptions(base, 128)
+		await gpuOpts.executor.destroy()
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		const gpu = await createGraphicsBackward({
+			context: { ...gpuOpts.context, strict: false },
+			weights: gpuOpts.weights,
+		})
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 128,
+			section: {
+				layers: [0],
+				targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_gate', 'ffn_up', 'ffn_down'],
+			},
+		}
+		await cpu.configure(plan)
+		await gpu.configure(plan)
+		const span = {
+			tokens: Uint32Array.from({ length: 128 }, (_, i) => (i * 23 + 9) % 16),
+			prompt: 16,
+		}
+		await cpu.zero()
+		await gpu.zero()
+		const cpuRead = await cpu.accumulate(span)
+		const gpuRead = await gpu.accumulate(span)
+		expect(Math.abs(gpuRead.loss - cpuRead.loss)).toBeLessThanOrEqual(1e-4)
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		await cpu.step(probe)
+		await gpu.step(probe)
+		const cpuGradSnap = await cpu.snapshot()
+		const gpuGradSnap = await gpu.snapshot()
+		expect(cpuGradSnap.length).toBe(gpuGradSnap.length)
+		for (let i = 0; i < cpuGradSnap.length; i += 1) {
+			const c = requireValue(cpuGradSnap[i], 'cpu grad tensor')
+			const g = requireValue(gpuGradSnap[i], 'gpu grad tensor')
+			const cmp = compareVectors(c.first, g.first)
+			expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+			expect(cmp.maxDiff).toBeLessThanOrEqual(1e-4)
+			expect(compareVectors(c.values, g.values).cosine).toBeGreaterThanOrEqual(0.99995)
+		}
+	})
+
+	it('matches KernelBackward across GraphicsBackward.batch for packed single-segment (with token_embd), packed multi-segment strided caches, heterogeneous spans, Qwen3.5 DeltaNet, and []', async () => {
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+
+		// 1. Packed single-segment B=4, L=64, seg=64 with active token_embd (scatterEmb tokensOffset = 0).
+		{
+			const base = buildTinyBase()
+			const cpuOpts = await createBackboneOptions(base, 64)
+			const gpuOpts = await createBackboneOptions(base, 64)
+			await gpuOpts.executor.destroy()
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: false },
+				weights: gpuOpts.weights,
+			})
+			onTestFinished(async () => {
+				await gpu.destroy()
+				await cpu.destroy()
+				await cpuOpts.executor.destroy()
+			})
+			const plan: TrainPlan = {
+				mode: 'section',
+				segment: 64,
+				section: {
+					layers: [0, 1],
+					targets: [
+						'token_embd',
+						'attn_q',
+						'attn_k',
+						'attn_v',
+						'attn_output',
+						'ffn_gate',
+						'ffn_up',
+						'ffn_down',
+					],
+				},
+			}
+			await cpu.configure(plan)
+			await gpu.configure(plan)
+			expect(await gpu.batch([])).toStrictEqual([])
+
+			const spans = Array.from({ length: 4 }, (_item, b) => ({
+				tokens: Uint32Array.from({ length: 64 }, (_tok, i) => (b * 5 + i * 7 + 3) % 16),
+				prompt: 8,
+				scale: 0.5,
+			}))
+			await cpu.zero()
+			await gpu.zero()
+			const cpuReadings = []
+			for (const span of spans) cpuReadings.push(await cpu.accumulate(span))
+			const gpuReadings = await gpu.batch(spans)
+			expect(gpuReadings).toHaveLength(4)
+			for (let b = 0; b < 4; b += 1) {
+				expect(gpuReadings[b]?.count).toBe(cpuReadings[b]?.count)
+				expect(
+					Math.abs((gpuReadings[b]?.loss ?? 0) - (cpuReadings[b]?.loss ?? 0)),
+				).toBeLessThanOrEqual(1e-4)
+			}
+			await cpu.step(probe)
+			await gpu.step(probe)
+			const cpuSnap = await cpu.snapshot()
+			const gpuSnap = await gpu.snapshot()
+			expect(cpuSnap.length).toBe(gpuSnap.length)
+			for (let i = 0; i < cpuSnap.length; i += 1) {
+				const c = requireValue(cpuSnap[i], 'cpu grad')
+				const g = requireValue(gpuSnap[i], 'gpu grad')
+				const cmp = compareVectors(c.first, g.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(cmp.maxDiff).toBeLessThanOrEqual(1e-4)
+			}
+		}
+
+		// 2. Packed multi-segment B=3, L=96, seg=32 exercising strided copies + attnCache/ffnCache + non-uniform prompt/scale & mixed heterogeneous fallback.
+		{
+			const base = buildTinyBase()
+			const cpuOpts = await createBackboneOptions(base, 96)
+			const gpuOpts = await createBackboneOptions(base, 96)
+			await gpuOpts.executor.destroy()
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: false },
+				weights: gpuOpts.weights,
+			})
+			onTestFinished(async () => {
+				await gpu.destroy()
+				await cpu.destroy()
+				await cpuOpts.executor.destroy()
+			})
+			const plan: TrainPlan = {
+				mode: 'adapter',
+				segment: 32,
+				adapter: { rank: 4, alpha: 8, seed: 13 },
+			}
+			await cpu.configure(plan)
+			await gpu.configure(plan)
+
+			const packedSpans = [
+				{
+					tokens: Uint32Array.from({ length: 96 }, (_, i) => (i * 3 + 1) % 16),
+					prompt: 12,
+					scale: 1,
+				},
+				{
+					tokens: Uint32Array.from({ length: 96 }, (_, i) => (i * 5 + 2) % 16),
+					prompt: 12,
+					scale: 1,
+				},
+				{
+					tokens: Uint32Array.from({ length: 96 }, (_, i) => (i * 7 + 4) % 16),
+					prompt: 12,
+					scale: 1,
+				},
+			]
+			await cpu.zero()
+			await gpu.zero()
+			const cpuPacked = []
+			for (const span of packedSpans) cpuPacked.push(await cpu.accumulate(span))
+			const gpuPacked = await gpu.batch(packedSpans)
+			expect(gpuPacked).toHaveLength(3)
+			for (let b = 0; b < 3; b += 1) {
+				expect(gpuPacked[b]?.count).toBe(cpuPacked[b]?.count)
+				expect(Math.abs((gpuPacked[b]?.loss ?? 0) - (cpuPacked[b]?.loss ?? 0))).toBeLessThanOrEqual(
+					1e-4,
+				)
+			}
+			await cpu.step(probe)
+			await gpu.step(probe)
+			const cpuSnap2 = await cpu.snapshot()
+			const gpuSnap2 = await gpu.snapshot()
+			for (let i = 0; i < cpuSnap2.length; i += 1) {
+				const c = requireValue(cpuSnap2[i], 'cpu multi-seg grad')
+				const g = requireValue(gpuSnap2[i], 'gpu multi-seg grad')
+				const cmp = compareVectors(c.first, g.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(cmp.maxDiff).toBeLessThanOrEqual(1e-4)
+			}
+
+			// Heterogeneous prompts/scales (same length) + heterogeneous lengths in one mixed batch.
+			const mixedSpans = [
+				{
+					tokens: Uint32Array.from({ length: 48 }, (_, i) => (i * 11 + 1) % 16),
+					prompt: 4,
+					scale: 0.5,
+				},
+				{
+					tokens: Uint32Array.from({ length: 48 }, (_, i) => (i * 13 + 3) % 16),
+					prompt: 10,
+					scale: 1.5,
+				},
+				{
+					tokens: Uint32Array.from({ length: 32 }, (_, i) => (i * 17 + 5) % 16),
+					prompt: 6,
+					scale: 1,
+				},
+			]
+			await cpu.zero()
+			await gpu.zero()
+			const cpuMixed = []
+			for (const span of mixedSpans) cpuMixed.push(await cpu.accumulate(span))
+			const gpuMixed = await gpu.batch(mixedSpans)
+			expect(gpuMixed).toHaveLength(3)
+			for (let b = 0; b < 3; b += 1) {
+				expect(gpuMixed[b]?.count).toBe(cpuMixed[b]?.count)
+				expect(Math.abs((gpuMixed[b]?.loss ?? 0) - (cpuMixed[b]?.loss ?? 0))).toBeLessThanOrEqual(
+					1e-4,
+				)
+			}
+			await cpu.step(probe)
+			await gpu.step(probe)
+			const cpuMixedSnap = await cpu.snapshot()
+			const gpuMixedSnap = await gpu.snapshot()
+			for (let i = 0; i < cpuMixedSnap.length; i += 1) {
+				const c = requireValue(cpuMixedSnap[i], 'cpu mixed grad')
+				const g = requireValue(gpuMixedSnap[i], 'gpu mixed grad')
+				const cmp = compareVectors(c.first, g.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(cmp.maxDiff).toBeLessThanOrEqual(1e-4)
+			}
+		}
+
+		// 3. Qwen3.5 hybrid DeltaNet batch (pipelined single-readback fallback).
+		{
+			const base = buildTinyHybridBase()
+			const cpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			const gpuOpts = await createBackboneOptions(base, TINY_HYBRID_LIMIT)
+			await gpuOpts.executor.destroy()
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: false },
+				weights: gpuOpts.weights,
+			})
+			onTestFinished(async () => {
+				await gpu.destroy()
+				await cpu.destroy()
+				await cpuOpts.executor.destroy()
+			})
+			const plan: TrainPlan = {
+				mode: 'adapter',
+				segment: 16,
+				adapter: { rank: 2, alpha: 4, seed: 7 },
+			}
+			await cpu.configure(plan)
+			await gpu.configure(plan)
+			const hybridSpans = [
+				{
+					tokens: Uint32Array.from({ length: 24 }, (_, i) => (i * 3 + 1) % 16),
+					prompt: 4,
+					scale: 1,
+				},
+				{
+					tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 5 + 2) % 16),
+					prompt: 3,
+					scale: 0.75,
+				},
+			]
+			const initialGpuSnap = await gpu.snapshot()
+			await cpu.zero()
+			await gpu.zero()
+			const cpuHybrid = []
+			for (const span of hybridSpans) cpuHybrid.push(await cpu.accumulate(span))
+			const gpuHybrid = await gpu.batch(hybridSpans)
+			expect(gpuHybrid).toHaveLength(2)
+			for (let b = 0; b < 2; b += 1) {
+				expect(gpuHybrid[b]?.count).toBe(cpuHybrid[b]?.count)
+				expect(Math.abs((gpuHybrid[b]?.loss ?? 0) - (cpuHybrid[b]?.loss ?? 0))).toBeLessThanOrEqual(
+					1e-4,
+				)
+			}
+			await cpu.step(probe)
+			await gpu.step(probe)
+			const cpuHybridSnap = await cpu.snapshot()
+			const gpuHybridSnap = await gpu.snapshot()
+			for (let i = 0; i < cpuHybridSnap.length; i += 1) {
+				const c = requireValue(cpuHybridSnap[i], 'cpu hybrid grad')
+				const g = requireValue(gpuHybridSnap[i], 'gpu hybrid grad')
+				const cmp = compareVectors(c.first, g.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(cmp.maxDiff).toBeLessThanOrEqual(5e-3)
+			}
+
+			// Pipelined gpu.batch vs sequential gpu.accumulate from identical restored initial weights.
+			await gpu.restore(initialGpuSnap)
+			await gpu.zero()
+			const seqGpuHybrid = []
+			for (const span of hybridSpans) seqGpuHybrid.push(await gpu.accumulate(span))
+			for (let b = 0; b < 2; b += 1) {
+				expect(gpuHybrid[b]?.count).toBe(seqGpuHybrid[b]?.count)
+				expect(
+					Math.abs((gpuHybrid[b]?.loss ?? 0) - (seqGpuHybrid[b]?.loss ?? 0)),
+				).toBeLessThanOrEqual(1e-5)
+			}
+			await gpu.step(probe)
+			const seqGpuHybridSnap = await gpu.snapshot()
+			for (let i = 0; i < gpuHybridSnap.length; i += 1) {
+				const batG = requireValue(gpuHybridSnap[i], 'gpu batch hybrid grad')
+				const seqG = requireValue(seqGpuHybridSnap[i], 'gpu seq hybrid grad')
+				const cmp = compareVectors(seqG.first, batG.first)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.99999)
+				expect(cmp.maxDiff).toBeLessThanOrEqual(1e-5)
+			}
+		}
+	})
+
+	it('matches KernelBackward across Wave 2C kernels at B=6 L=128 (totalLen=768): wideMultiply, outer.tile128, attendBwd width=32 exp2, and striped scatterEmb', async () => {
+		const hidden = 128
+		const kvWidth = 64
+		const ffn = 512
+		const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+			['model.embed_tokens.weight', [264, hidden]],
+			['model.layers.0.input_layernorm.weight', [hidden]],
+			['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+			['model.layers.0.self_attn.k_proj.weight', [kvWidth, hidden]],
+			['model.layers.0.self_attn.v_proj.weight', [kvWidth, hidden]],
+			['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+			['model.layers.0.post_attention_layernorm.weight', [hidden]],
+			['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+			['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+			['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+			['model.norm.weight', [hidden]],
+		]
+		const base = importBase(
+			buildFixtureSafetensors(
+				specs.map(([name, shape], index) => {
+					const size = shape.reduce((acc, dim) => acc * dim, 1)
+					const vals = Float32Array.from(buildFixtureValues(index, size), (value) =>
+						name.endsWith('norm.weight') ? 1 + value / 120 : value / 128,
+					)
+					return {
+						name,
+						dtype: 'F32' as const,
+						shape,
+						bytes: new Uint8Array(vals.buffer),
+					}
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: hidden,
+				intermediate_size: ffn,
+				num_attention_heads: 4,
+				num_key_value_heads: 2,
+				num_hidden_layers: 1,
+			}),
+		)
+		const cpuOpts = await createBackboneOptions(base, 128)
+		const gpuOpts = await createBackboneOptions(base, 128)
+		await gpuOpts.executor.destroy()
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		const gpu = await createGraphicsBackward({
+			context: { ...gpuOpts.context, strict: false },
+			weights: gpuOpts.weights,
+		})
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 128,
+			section: {
+				layers: [0],
+				targets: [
+					'token_embd',
+					'attn_q',
+					'attn_k',
+					'attn_v',
+					'attn_output',
+					'ffn_gate',
+					'ffn_up',
+					'ffn_down',
+					'output',
+				],
+			},
+		}
+		await cpu.configure(plan)
+		await gpu.configure(plan)
+		const spans = Array.from({ length: 6 }, (_b, b) => ({
+			tokens: Uint32Array.from({ length: 128 }, (_i, i) => (i * (17 + b * 4) + b * 7 + 1) % 32),
+			prompt: 8,
+			scale: 0.25,
+		}))
+		await cpu.zero()
+		await gpu.zero()
+		const cpuReads = []
+		for (const span of spans) cpuReads.push(await cpu.accumulate(span))
+		const gpuReads = await gpu.batch(spans)
+		expect(gpuReads).toHaveLength(6)
+		for (let b = 0; b < 6; b += 1) {
+			expect(Math.abs((gpuReads[b]?.loss ?? 0) - (cpuReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-4,
+			)
+		}
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		await cpu.step(probe)
+		await gpu.step(probe)
+		const cpuSnap = await cpu.snapshot()
+		const gpuSnap = await gpu.snapshot()
+		expect(gpuSnap.length).toBe(cpuSnap.length)
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = requireValue(cpuSnap[i], 'cpu wave2c tensor')
+			const g = requireValue(gpuSnap[i], 'gpu wave2c tensor')
+			const cmp = compareVectors(c.first, g.first)
+			expect(cmp.cosine).toBeGreaterThanOrEqual(0.99999)
+			expect(cmp.maxDiff).toBeLessThanOrEqual(1e-4)
+		}
+	})
+
+	it('matches single-bank GraphicsBackward and KernelBackward in multi-bank and rotary-spill modes across Llama F32, Q8_0, and Qwen3.5 hybrid DeltaNet', async () => {
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		const probeLimits = await openPassDevice()
+		const limits = probeLimits.limits
+		probeLimits.device.destroy()
+
+		const { compressed: q8Llama } = buildCompressedBase()
+		const bankCases: ReadonlyArray<{
+			readonly label: string
+			readonly base: Uint8Array<ArrayBuffer>
+			readonly limit: number
+			readonly plans: readonly TrainPlan[]
+			readonly example: { readonly tokens: Uint32Array; readonly prompt: number }
+			readonly capMode: 'multi' | 'spill'
+			readonly minBanks: number
+			readonly requireRotarySpill: boolean
+			readonly cpuMaxDiff: number
+		}> = [
+			{
+				label: 'llama-f32-multi-section',
+				base: buildTinyBase(),
+				limit: 16,
+				capMode: 'multi',
+				minBanks: 3,
+				requireRotarySpill: false,
+				// Intel Gen-9 strict vs CPU already reaches 4.86e-4 across 4-layer DeltaNet + attention.
+				cpuMaxDiff: 1e-3,
+				example: {
+					tokens: Uint32Array.from({ length: 12 }, (_, i) => (i * 5 + 1) % 16),
+					prompt: 2,
+				},
+				plans: [
+					{
+						mode: 'section',
+						segment: 12,
+						section: {
+							layers: [0, 1],
+							targets: [
+								'token_embd',
+								'attn_q',
+								'attn_k',
+								'attn_v',
+								'attn_output',
+								'ffn_gate',
+								'ffn_up',
+								'ffn_down',
+								'output_norm',
+								'output',
+							],
+						},
+					},
+				],
+			},
+			{
+				label: 'llama-q8-multi-adapter',
+				base: q8Llama,
+				limit: 16,
+				capMode: 'multi',
+				minBanks: 3,
+				requireRotarySpill: false,
+				cpuMaxDiff: 5e-3,
+				example: {
+					tokens: Uint32Array.from({ length: 12 }, (_, i) => (i * 3 + 2) % 16),
+					prompt: 2,
+				},
+				plans: [
+					{
+						mode: 'adapter',
+						segment: 12,
+						adapter: { rank: 4, alpha: 8, seed: 7 },
+					},
+				],
+			},
+			{
+				label: 'llama-q8-rotary-spill-adapter',
+				base: q8Llama,
+				limit: 16,
+				capMode: 'spill',
+				minBanks: 1,
+				requireRotarySpill: true,
+				cpuMaxDiff: 5e-3,
+				example: {
+					tokens: Uint32Array.from({ length: 12 }, (_, i) => (i * 3 + 2) % 16),
+					prompt: 2,
+				},
+				plans: [
+					{
+						mode: 'adapter',
+						segment: 12,
+						adapter: { rank: 4, alpha: 8, seed: 11 },
+					},
+				],
+			},
+			{
+				label: 'qwen35-f32-multi-lisa-section',
+				base: buildTinyHybridBase(13, undefined, [], 'F32'),
+				limit: TINY_HYBRID_LIMIT,
+				capMode: 'multi',
+				minBanks: 3,
+				requireRotarySpill: false,
+				// Intel Gen-9 strict vs CPU already reaches 4.86e-4 across 4-layer DeltaNet + attention.
+				cpuMaxDiff: 1e-3,
+				example: {
+					tokens: Uint32Array.from({ length: 20 }, (_, i) => (i * 7 + 3) % 264),
+					prompt: 4,
+				},
+				plans: [
+					{
+						mode: 'section',
+						segment: 10,
+						section: {
+							layers: [0, 1],
+							targets: [
+								'token_embd',
+								'ssm_conv1d',
+								'ssm_dt',
+								'ssm_a',
+								'ssm_norm',
+								'ssm_out',
+								'attn_q_norm',
+								'attn_k_norm',
+								'post_attention_norm',
+								'output',
+							],
+						},
+					},
+					{
+						mode: 'section',
+						segment: 10,
+						section: {
+							layers: [2, 3],
+							targets: [
+								'token_embd',
+								'ssm_conv1d',
+								'ssm_dt',
+								'ssm_a',
+								'ssm_norm',
+								'ssm_out',
+								'attn_q_norm',
+								'attn_k_norm',
+								'post_attention_norm',
+								'output',
+							],
+						},
+					},
+				],
+			},
+			{
+				label: 'qwen35-q8-spill-adapter',
+				base: buildTinyHybridBase(13, undefined, [], 'Q8_0'),
+				limit: TINY_HYBRID_LIMIT,
+				capMode: 'spill',
+				minBanks: 1,
+				requireRotarySpill: true,
+				cpuMaxDiff: 5e-3,
+				example: {
+					tokens: Uint32Array.from({ length: 20 }, (_, i) => (i * 11 + 5) % 264),
+					prompt: 4,
+				},
+				plans: [
+					{
+						mode: 'adapter',
+						segment: 10,
+						adapter: { rank: 2, alpha: 4, seed: 19 },
+					},
+				],
+			},
+		]
+
+		for (const item of bankCases) {
+			const cpuOpts = await createBackboneOptions(item.base, item.limit)
+			const singleOpts = await createBackboneOptions(item.base, item.limit)
+			await singleOpts.executor.destroy()
+			const multiOpts = await createBackboneOptions(item.base, item.limit)
+			await multiOpts.executor.destroy()
+			const fullSpan = multiOpts.weights.length - multiOpts.weights.embedding.offset
+			const chosenCap =
+				item.capMode === 'spill'
+					? alignOffset(fullSpan, limits.alignment)
+					: alignOffset(Math.max(1024, Math.ceil(fullSpan / 4)), limits.alignment)
+			const plan = planPasses({
+				architecture: multiOpts.context.architecture,
+				weights: multiOpts.weights,
+				limit: item.limit,
+				limits,
+				count: 1,
+				past: 0,
+				depth: multiOpts.weights.blocks.length,
+				cap: chosenCap,
+			})
+			expect(plan.banks.length, `${item.label} bank count`).toBeGreaterThanOrEqual(item.minBanks)
+			expect(plan.buffers.length, `${item.label} buffer count`).toBeGreaterThanOrEqual(
+				1 + plan.banks.length + (item.requireRotarySpill ? 1 : 0),
+			)
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const single = await createGraphicsBackward({
+				context: { ...singleOpts.context, strict: false },
+				weights: singleOpts.weights,
+			})
+			const multi = await createGraphicsBackward({
+				context: { ...multiOpts.context, strict: false },
+				weights: multiOpts.weights,
+				cap: chosenCap,
+			})
+			try {
+				for (let p = 0; p < item.plans.length; p += 1) {
+					const activePlan = requireValue(item.plans[p], `${item.label} plan`)
+					await cpu.configure(activePlan)
+					await single.configure(activePlan)
+					await multi.configure(activePlan)
+					await cpu.zero()
+					await single.zero()
+					await multi.zero()
+					const cRead = await cpu.accumulate(item.example)
+					const sRead = await single.accumulate(item.example)
+					const mRead = await multi.accumulate(item.example)
+					expect(
+						Math.abs(mRead.loss - sRead.loss),
+						`${item.label} single vs multi loss`,
+					).toBeLessThanOrEqual(1e-5)
+					expect(
+						Math.abs(mRead.loss - cRead.loss),
+						`${item.label} cpu vs multi loss`,
+					).toBeLessThanOrEqual(1e-4)
+					await cpu.step({ ...probe, step: p + 1 })
+					await single.step({ ...probe, step: p + 1 })
+					await multi.step({ ...probe, step: p + 1 })
+					const cpuSnap = await cpu.snapshot()
+					const singleSnap = await single.snapshot()
+					const multiSnap = await multi.snapshot()
+					expect(multiSnap.length).toBe(singleSnap.length)
+					expect(multiSnap.length).toBe(cpuSnap.length)
+					for (let i = 0; i < multiSnap.length; i += 1) {
+						const c = requireValue(cpuSnap[i], `${item.label} cpu param`)
+						const s = requireValue(singleSnap[i], `${item.label} single param`)
+						const m = requireValue(multiSnap[i], `${item.label} multi param`)
+						const sm = compareVectors(s.first, m.first)
+						expect(sm.cosine, `${item.label} ${s.name} single/multi cos`).toBeGreaterThanOrEqual(
+							0.99999,
+						)
+						expect(sm.maxDiff, `${item.label} ${s.name} single/multi maxDiff`).toBeLessThanOrEqual(
+							1e-5,
+						)
+						const cm = compareVectors(c.first, m.first)
+						expect(cm.cosine, `${item.label} ${c.name} cpu/multi cos`).toBeGreaterThanOrEqual(
+							0.99995,
+						)
+						expect(cm.maxDiff, `${item.label} ${c.name} cpu/multi maxDiff`).toBeLessThanOrEqual(
+							item.cpuMaxDiff,
+						)
+					}
+				}
+			} finally {
+				await multi.destroy()
+				await single.destroy()
+				await cpu.destroy()
+				await cpuOpts.executor.destroy()
+			}
+		}
+	})
+
+	it('matches KernelBackward in packed batch() on multi-segment Qwen3.5 hybrid DeltaNet across LoRA adapter and section modes', async () => {
+		const probe: OptimizerStep = {
+			step: 1,
+			rate: 1e-7,
+			decay: 0,
+			first: 0,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+
+		// 1. Qwen3.5 Q8_0 LoRA adapter mode: B=4, L=48, seg=16 (3 segments) with mixed prompt and scale
+		{
+			const base = buildTinyHybridBase(13, undefined, [], 'Q8_0')
+			const cpuOpts = await createBackboneOptions(base, 48)
+			const gpuOpts = await createBackboneOptions(base, 48)
+			await gpuOpts.executor.destroy()
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: false },
+				weights: gpuOpts.weights,
+			})
+			try {
+				const plan: TrainPlan = {
+					mode: 'adapter',
+					segment: 16,
+					adapter: { rank: 2, alpha: 4, seed: 17 },
+				}
+				await cpu.configure(plan)
+				await gpu.configure(plan)
+				const spans = [
+					{
+						tokens: Uint32Array.from({ length: 48 }, (_, i) => (i * 3 + 1) % 264),
+						prompt: 4,
+						scale: 1,
+					},
+					{
+						tokens: Uint32Array.from({ length: 48 }, (_, i) => (i * 5 + 2) % 264),
+						prompt: 8,
+						scale: 0.5,
+					},
+					{
+						tokens: Uint32Array.from({ length: 48 }, (_, i) => (i * 7 + 3) % 264),
+						prompt: 6,
+						scale: 0.75,
+					},
+					{
+						tokens: Uint32Array.from({ length: 48 }, (_, i) => (i * 11 + 5) % 264),
+						prompt: 10,
+						scale: 0.25,
+					},
+				]
+				const initial = await gpu.snapshot()
+				await cpu.zero()
+				await gpu.zero()
+				const cpuReads = []
+				for (const span of spans) cpuReads.push(await cpu.accumulate(span))
+				const gpuReads = await gpu.batch(spans)
+				expect(gpuReads).toHaveLength(4)
+				for (let b = 0; b < 4; b += 1) {
+					expect(gpuReads[b]?.count).toBe(cpuReads[b]?.count)
+					expect(Math.abs((gpuReads[b]?.loss ?? 0) - (cpuReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+						1e-4,
+					)
+				}
+				await cpu.step(probe)
+				await gpu.step(probe)
+				const cpuSnap = await cpu.snapshot()
+				const gpuSnap = await gpu.snapshot()
+				expect(gpuSnap.length).toBe(cpuSnap.length)
+
+				// Match sequential gpu.accumulate from identical restored initial weights first
+				await gpu.restore(initial)
+				await gpu.zero()
+				const seqReads = []
+				for (const span of spans) seqReads.push(await gpu.accumulate(span))
+				for (let b = 0; b < 4; b += 1) {
+					expect(Math.abs((gpuReads[b]?.loss ?? 0) - (seqReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+						1e-5,
+					)
+				}
+				await gpu.step(probe)
+				const seqSnap = await gpu.snapshot()
+				for (let i = 0; i < gpuSnap.length; i += 1) {
+					const bat = requireValue(gpuSnap[i], 'gpu batch delta adapter grad')
+					const seq = requireValue(seqSnap[i], 'gpu seq delta adapter grad')
+					const cmp = compareVectors(seq.first, bat.first)
+					expect(cmp.cosine, `${bat.name} non-strict seq vs bat cos`).toBeGreaterThanOrEqual(
+						0.99999,
+					)
+				}
+
+				for (let i = 0; i < cpuSnap.length; i += 1) {
+					const c = requireValue(cpuSnap[i], 'cpu packed delta adapter grad')
+					const g = requireValue(gpuSnap[i], 'gpu packed delta adapter grad')
+					const cmp = compareVectors(c.first, g.first)
+					expect(cmp.cosine, `${c.name} cpu vs gpu cos`).toBeGreaterThanOrEqual(0.99995)
+				}
+
+				// Strict F32 parity: packed batch() matches sequential accumulate() within 1e-5 relative diff
+				const strictOpts = await createBackboneOptions(base, 48)
+				await strictOpts.executor.destroy()
+				const strictGpu = await createGraphicsBackward({
+					context: { ...strictOpts.context, strict: true },
+					weights: strictOpts.weights,
+				})
+				try {
+					await strictGpu.configure(plan)
+					await strictGpu.restore(initial)
+					await strictGpu.zero()
+					const strictBatReads = await strictGpu.batch(spans)
+					await strictGpu.step(probe)
+					const strictBatSnap = await strictGpu.snapshot()
+					await strictGpu.restore(initial)
+					await strictGpu.zero()
+					const strictSeqReads = []
+					for (const span of spans) strictSeqReads.push(await strictGpu.accumulate(span))
+					for (let b = 0; b < 4; b += 1) {
+						expect(
+							Math.abs((strictBatReads[b]?.loss ?? 0) - (strictSeqReads[b]?.loss ?? 0)),
+						).toBeLessThanOrEqual(1e-5)
+					}
+					await strictGpu.step(probe)
+					const strictSeqSnap = await strictGpu.snapshot()
+					expect(strictBatSnap.length).toBe(strictSeqSnap.length)
+					for (let i = 0; i < strictBatSnap.length; i += 1) {
+						const bat = requireValue(strictBatSnap[i], 'strict batch delta adapter grad')
+						const seq = requireValue(strictSeqSnap[i], 'strict seq delta adapter grad')
+						const cmp = compareVectors(seq.first, bat.first)
+						expect(cmp.cosine, `${bat.name} strict seq vs bat cos`).toBeGreaterThanOrEqual(0.999999)
+						let relMax = 0
+						for (let j = 0; j < seq.first.length; j += 1) {
+							const sv = seq.first[j] ?? 0
+							const bv = bat.first[j] ?? 0
+							const rd = Math.abs(sv - bv) / Math.max(1, Math.abs(sv), Math.abs(bv))
+							relMax = Math.max(relMax, rd)
+						}
+						expect(relMax, `${bat.name} strict seq vs bat relDiff`).toBeLessThanOrEqual(5e-5)
+					}
+				} finally {
+					await strictGpu.destroy()
+				}
+			} finally {
+				await gpu.destroy()
+				await cpu.destroy()
+				await cpuOpts.executor.destroy()
+			}
+		}
+
+		// 2. Qwen3.5 F32 full-rank section mode: B=4, L=144, seg=72 (2 segments x 2 Compact WY chunks)
+		{
+			const base = buildTinyHybridBase(13, undefined, [], 'F32')
+			const limit = 144
+			const cpuOpts = await createBackboneOptions(base, limit)
+			const gpuOpts = await createBackboneOptions(base, limit)
+			await gpuOpts.executor.destroy()
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: false },
+				weights: gpuOpts.weights,
+			})
+			try {
+				const plan: TrainPlan = {
+					mode: 'section',
+					segment: 72,
+					section: {
+						layers: [0, 1, 2, 3],
+						targets: [
+							'token_embd',
+							'ssm_conv1d',
+							'ssm_dt',
+							'ssm_a',
+							'ssm_norm',
+							'ssm_out',
+							'attn_q_norm',
+							'attn_k_norm',
+							'post_attention_norm',
+							'output',
+						],
+					},
+				}
+				await cpu.configure(plan)
+				await gpu.configure(plan)
+				const spans = [
+					{
+						tokens: Uint32Array.from({ length: limit }, (_, i) => (i * 3 + 1) % 264),
+						prompt: 4,
+						scale: 1,
+					},
+					{
+						tokens: Uint32Array.from({ length: limit }, (_, i) => (i * 5 + 2) % 264),
+						prompt: 8,
+						scale: 0.5,
+					},
+					{
+						tokens: Uint32Array.from({ length: limit }, (_, i) => (i * 7 + 3) % 264),
+						prompt: 6,
+						scale: 0.75,
+					},
+					{
+						tokens: Uint32Array.from({ length: limit }, (_, i) => (i * 11 + 5) % 264),
+						prompt: 12,
+						scale: 0.25,
+					},
+				]
+				const initial = await gpu.snapshot()
+				await cpu.zero()
+				await gpu.zero()
+				const cpuReads = []
+				for (const span of spans) cpuReads.push(await cpu.accumulate(span))
+				const gpuReads = await gpu.batch(spans)
+				expect(gpuReads).toHaveLength(4)
+				for (let b = 0; b < 4; b += 1) {
+					expect(gpuReads[b]?.count).toBe(cpuReads[b]?.count)
+					expect(Math.abs((gpuReads[b]?.loss ?? 0) - (cpuReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+						1e-4,
+					)
+				}
+				await cpu.step(probe)
+				await gpu.step(probe)
+				const cpuSnap = await cpu.snapshot()
+				const gpuSnap = await gpu.snapshot()
+				expect(gpuSnap.length).toBe(cpuSnap.length)
+				for (let i = 0; i < cpuSnap.length; i += 1) {
+					const c = requireValue(cpuSnap[i], 'cpu packed delta section grad')
+					const g = requireValue(gpuSnap[i], 'gpu packed delta section grad')
+					const cmp = compareVectors(c.first, g.first)
+					expect(cmp.cosine, `${c.name} cpu vs gpu section cos`).toBeGreaterThanOrEqual(0.99995)
+					let relMax = 0
+					for (let j = 0; j < c.first.length; j += 1) {
+						const cv = c.first[j] ?? 0
+						const gv = g.first[j] ?? 0
+						const rd = Math.abs(cv - gv) / Math.max(1, Math.abs(cv), Math.abs(gv))
+						relMax = Math.max(relMax, rd)
+					}
+					expect(relMax, `${c.name} cpu vs gpu section relDiff`).toBeLessThanOrEqual(5e-4)
+				}
+
+				// Match sequential gpu.accumulate from identical restored initial weights
+				await gpu.restore(initial)
+				await gpu.zero()
+				const seqReads = []
+				for (const span of spans) seqReads.push(await gpu.accumulate(span))
+				for (let b = 0; b < 4; b += 1) {
+					expect(Math.abs((gpuReads[b]?.loss ?? 0) - (seqReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+						1e-5,
+					)
+				}
+				await gpu.step(probe)
+				const seqSnap = await gpu.snapshot()
+				for (let i = 0; i < gpuSnap.length; i += 1) {
+					const bat = requireValue(gpuSnap[i], 'gpu batch delta section grad')
+					const seq = requireValue(seqSnap[i], 'gpu seq delta section grad')
+					const cmp = compareVectors(seq.first, bat.first)
+					expect(
+						cmp.cosine,
+						`${bat.name} seq vs bat cos=${cmp.cosine} maxDiff=${cmp.maxDiff}`,
+					).toBeGreaterThanOrEqual(0.99999)
+					let relMax = 0
+					for (let j = 0; j < seq.first.length; j += 1) {
+						const sv = seq.first[j] ?? 0
+						const bv = bat.first[j] ?? 0
+						const rd = Math.abs(sv - bv) / Math.max(1, Math.abs(sv), Math.abs(bv))
+						relMax = Math.max(relMax, rd)
+					}
+					expect(relMax, `${bat.name} seq vs bat relDiff=${relMax}`).toBeLessThanOrEqual(1e-5)
+				}
+			} finally {
+				await gpu.destroy()
+				await cpu.destroy()
+				await cpuOpts.executor.destroy()
+			}
+		}
+	})
+
+	it('matches KernelBackward across limit=1024 segment=1024 including token_embd.weight without scratch overflow', async () => {
+		const base = buildTinyBase()
+		const cpuOpts = await createBackboneOptions(base, 1024)
+		const gpuOpts = await createBackboneOptions(base, 1024)
+		await gpuOpts.executor.destroy()
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		const gpu = await createGraphicsBackward({
+			context: { ...gpuOpts.context, strict: true },
+			weights: gpuOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 1024,
+			section: {
+				targets: [
+					'token_embd',
+					'attn_norm',
+					'attn_q',
+					'attn_k',
+					'attn_v',
+					'attn_output',
+					'ffn_norm',
+					'ffn_gate',
+					'ffn_up',
+					'ffn_down',
+					'output_norm',
+				],
+			},
+		}
+		await cpu.configure(plan)
+		await gpu.configure(plan)
+		const longSpan = {
+			tokens: Uint32Array.from({ length: 1024 }, (_, i) => (i * 37 + 7) % 264),
+			prompt: 16,
+		}
+		await cpu.zero()
+		await gpu.zero()
+		const cpuRead = await cpu.accumulate(longSpan)
+		const gpuRead = await gpu.accumulate(longSpan)
+		expect(gpuRead.count).toBe(cpuRead.count)
+		expect(Math.abs(gpuRead.loss - cpuRead.loss)).toBeLessThanOrEqual(1e-5)
+
+		const optStep: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await cpu.step(optStep)
+		await gpu.step(optStep)
+		const cpuSnap = await cpu.snapshot()
+		const gpuSnap = await gpu.snapshot()
+		expect(gpuSnap.length).toBe(cpuSnap.length)
+		expect(gpuSnap.some((entry) => entry.name === 'token_embd.weight')).toBe(true)
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = requireValue(cpuSnap[i], 'cpu limit=1024 seg=1024 snapshot')
+			const g = requireValue(gpuSnap[i], 'gpu limit=1024 seg=1024 snapshot')
+			expect(g.name).toBe(c.name)
+			const cmp = compareVectors(c.first, g.first)
+			expect(cmp.cosine, `${c.name} cpu vs gpu cos`).toBeGreaterThanOrEqual(0.999999)
+			expect(cmp.maxDiff, `${c.name} cpu vs gpu maxDiff`).toBeLessThanOrEqual(1e-5)
+		}
+	})
+
+	it('matches strict mode across tallMultiply, tallTranspose, wideOuter, and attendBwd 128-thread dispatch thresholds', async () => {
+		const w3cTensors: ReadonlyArray<readonly [name: string, shape: readonly number[]]> = [
+			['model.embed_tokens.weight', [264, 64]],
+			['model.layers.0.input_layernorm.weight', [64]],
+			['model.layers.0.self_attn.q_proj.weight', [64, 64]],
+			['model.layers.0.self_attn.k_proj.weight', [32, 64]],
+			['model.layers.0.self_attn.v_proj.weight', [32, 64]],
+			['model.layers.0.self_attn.o_proj.weight', [64, 64]],
+			['model.layers.0.post_attention_layernorm.weight', [64]],
+			['model.layers.0.mlp.gate_proj.weight', [512, 64]],
+			['model.layers.0.mlp.up_proj.weight', [512, 64]],
+			['model.layers.0.mlp.down_proj.weight', [64, 512]],
+			['model.norm.weight', [64]],
+		]
+		const bytes = importBase(
+			buildFixtureSafetensors(
+				w3cTensors.map(([name, shape], index) => {
+					const vals = Float32Array.from(
+						buildFixtureValues(
+							index,
+							shape.reduce((product, extent) => product * extent, 1),
+						),
+						(v) => (name.endsWith('norm.weight') ? 1 + v / 120 : v / 64),
+					)
+					return { name, dtype: 'F32', shape, bytes: new Uint8Array(vals.buffer) }
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: 64,
+				intermediate_size: 512,
+				num_attention_heads: 8,
+				num_key_value_heads: 4,
+				num_hidden_layers: 1,
+				max_position_embeddings: 1024,
+			}),
+		)
+		const strictOpts = await createBackboneOptions(bytes, 512)
+		const fastOpts = await createBackboneOptions(bytes, 512)
+		await strictOpts.executor.destroy()
+		await fastOpts.executor.destroy()
+		const strictGpu = await createGraphicsBackward({
+			context: { ...strictOpts.context, strict: true },
+			weights: strictOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		const fastGpu = await createGraphicsBackward({
+			context: { ...fastOpts.context, strict: false },
+			weights: fastOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		onTestFinished(async () => {
+			await strictGpu.destroy()
+			await fastGpu.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 512,
+			section: {
+				targets: [
+					'token_embd',
+					'attn_norm',
+					'attn_q',
+					'attn_k',
+					'attn_v',
+					'attn_output',
+					'ffn_norm',
+					'ffn_gate',
+					'ffn_up',
+					'ffn_down',
+					'output_norm',
+				],
+			},
+		}
+		await strictGpu.configure(plan)
+		await fastGpu.configure(plan)
+		const spans = Array.from({ length: 4 }, (_item, b) => ({
+			tokens: Uint32Array.from({ length: 512 }, (_token, i) => (i * 37 + b * 19 + 5) % 264),
+			prompt: 16,
+		}))
+		await strictGpu.zero()
+		await fastGpu.zero()
+		const strictReads = await strictGpu.batch(spans)
+		const fastReads = await fastGpu.batch(spans)
+		expect(fastReads).toHaveLength(4)
+		for (let b = 0; b < 4; b += 1) {
+			expect(fastReads[b]?.count).toBe(strictReads[b]?.count)
+			expect(Math.abs((fastReads[b]?.loss ?? 0) - (strictReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-5,
+			)
+		}
+		const optStep: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await strictGpu.step(optStep)
+		await fastGpu.step(optStep)
+		const strictSnap = await strictGpu.snapshot()
+		const fastSnap = await fastGpu.snapshot()
+		expect(fastSnap).toHaveLength(strictSnap.length)
+		for (let i = 0; i < strictSnap.length; i += 1) {
+			const s = requireValue(strictSnap[i], 'strict wave3c snapshot')
+			const f = requireValue(fastSnap[i], 'fast wave3c snapshot')
+			expect(f.name).toBe(s.name)
+			const cmp = compareVectors(s.first, f.first)
+			expect(cmp.cosine, `${s.name} strict vs wave3c cos`).toBeGreaterThanOrEqual(0.999999)
+			expect(cmp.maxDiff, `${s.name} strict vs wave3c maxDiff`).toBeLessThanOrEqual(1e-5)
+		}
+	})
+
+	it('preserves zero-overhead readbacks when off and matches KernelBackward on measure() and single/multi-segment detailed batches', async () => {
+		const base = buildTinyBase()
+		const gpuOpts = await createBackboneOptions(base, 16)
+		const cpuOpts = await createBackboneOptions(base, 16)
+		await gpuOpts.executor.destroy()
+		const { device } = await openPassDevice()
+		const backward = new GraphicsBackward(device, {
+			context: gpuOpts.context,
+			weights: gpuOpts.weights,
+		})
+		const cpu = createKernelBackward({
+			context: cpuOpts.context,
+			weights: cpuOpts.weights,
+			executor: cpuOpts.executor,
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await cpu.destroy()
+			await cpuOpts.executor.destroy()
+		})
+
+		const copySizes: number[] = []
+		const origCreate = device.createCommandEncoder.bind(device)
+		Object.defineProperty(device, 'createCommandEncoder', {
+			configurable: true,
+			value: (desc?: GPUCommandEncoderDescriptor) => {
+				const enc = origCreate(desc)
+				const origCopy = enc.copyBufferToBuffer.bind(enc)
+				Object.defineProperty(enc, 'copyBufferToBuffer', {
+					configurable: true,
+					value: (src: GPUBuffer, srcOff: number, dst: GPUBuffer, dstOff: number, size: number) => {
+						copySizes.push(size)
+						origCopy(src, srcOff, dst, dstOff, size)
+					},
+				})
+				return enc
+			},
+		})
+
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 3,
+			adapter: {
+				rank: 2,
+				alpha: 4,
+				targets: ['attn_q', 'attn_v', 'ffn_gate', 'ffn_down'],
+				seed: 5,
+			},
+		}
+		await backward.configure(plan)
+		await cpu.configure(plan)
+		const spanA = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1, 4, 6), prompt: 2 }
+		const spanB = { tokens: Uint32Array.of(2, 4, 6, 1, 3, 5, 7, 0), prompt: 2 }
+
+		// Plain batch readback must read only scalar header `(4 + 2) * 4 = 24` bytes (zero extra telemetry copies).
+		await backward.zero()
+		const plainReads = await backward.batch([spanA, spanB])
+		expect(plainReads[0]?.losses).toBeUndefined()
+		expect(plainReads[1]?.losses).toBeUndefined()
+		expect(copySizes.at(-1)).toBe(24)
+
+		// Mixed plain + detailed across multi-segment packed batch (`segment = 3 < seqLen = 8`).
+		copySizes.length = 0
+		await backward.zero()
+		await cpu.zero()
+		const gpuMixed = await backward.batch([
+			spanA,
+			{ ...spanB, detailed: true, scale: 0.5 },
+			spanB,
+			{ ...spanA, detailed: true },
+		])
+		const cpuMixed = await cpu.batch([
+			spanA,
+			{ ...spanB, detailed: true, scale: 0.5 },
+			spanB,
+			{ ...spanA, detailed: true },
+		])
+		expect(gpuMixed[0]?.losses).toBeUndefined()
+		expect(gpuMixed[2]?.losses).toBeUndefined()
+		for (const idx of [1, 3] as const) {
+			const gLosses = requireValue(gpuMixed[idx]?.losses, `gpu detailed losses[${idx}]`)
+			const cLosses = requireValue(cpuMixed[idx]?.losses, `cpu detailed losses[${idx}]`)
+			expect(gLosses.length).toBe(cLosses.length)
+			for (let t = 0; t < cLosses.length; t += 1) {
+				expect(Math.abs((gLosses[t] ?? 0) - (cLosses[t] ?? 0))).toBeLessThanOrEqual(1e-5)
+			}
+		}
+
+		// Non-mutating measure() parity vs KernelBackward + step() norm agreement.
+		const snapBefore = await backward.snapshot()
+		const optStep: OptimizerStep = {
+			step: 1,
+			rate: 5e-3,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0.2,
+			scale: 0.5,
+		}
+		const gpuMeasure = await backward.measure(optStep)
+		const cpuMeasure = await cpu.measure(optStep)
+		const snapAfterMeasure = await backward.snapshot()
+		expect(snapshotsMatchBits(snapBefore, snapAfterMeasure)).toBe(true)
+		expect(gpuMeasure).toHaveLength(cpuMeasure.length)
+		for (let i = 0; i < cpuMeasure.length; i += 1) {
+			const gm = requireValue(gpuMeasure[i], 'gpu measure')
+			const cm = requireValue(cpuMeasure[i], 'cpu measure')
+			expect(isParameterReading(gm)).toBe(true)
+			expect(gm.name).toBe(cm.name)
+			const gradTol = Math.max(1e-5, Math.abs(cm.gradient) * 1e-4)
+			const weightTol = Math.max(1e-5, Math.abs(cm.weight) * 1e-4)
+			const updateTol = Math.max(1e-5, Math.abs(cm.update) * 1e-4)
+			expect(Math.abs(gm.gradient - cm.gradient), `${gm.name} grad`).toBeLessThanOrEqual(gradTol)
+			expect(Math.abs(gm.peak - cm.peak), `${gm.name} peak`).toBeLessThanOrEqual(gradTol)
+			expect(Math.abs(gm.weight - cm.weight), `${gm.name} weight`).toBeLessThanOrEqual(weightTol)
+			expect(Math.abs(gm.update - cm.update), `${gm.name} update`).toBeLessThanOrEqual(updateTol)
+		}
+		copySizes.length = 0
+		await backward.step(optStep)
+		expect(copySizes).toStrictEqual([12])
+	})
+
+	it('maintains strict vs fast parity under low-norm Q/K cancellation, sharp logits, opposite-sign batch scales, and multi-step d192x4@2K trajectory', async () => {
+		const tensors: ReadonlyArray<readonly [name: string, shape: readonly number[]]> = [
+			['model.embed_tokens.weight', [264, 192]],
+			...Array.from({ length: 4 }, (_, layer) => [
+				[`model.layers.${layer}.input_layernorm.weight`, [192]] as const,
+				[`model.layers.${layer}.self_attn.q_proj.weight`, [192, 192]] as const,
+				[`model.layers.${layer}.self_attn.k_proj.weight`, [96, 192]] as const,
+				[`model.layers.${layer}.self_attn.v_proj.weight`, [96, 192]] as const,
+				[`model.layers.${layer}.self_attn.o_proj.weight`, [192, 192]] as const,
+				[`model.layers.${layer}.post_attention_layernorm.weight`, [192]] as const,
+				[`model.layers.${layer}.mlp.gate_proj.weight`, [512, 192]] as const,
+				[`model.layers.${layer}.mlp.up_proj.weight`, [512, 192]] as const,
+				[`model.layers.${layer}.mlp.down_proj.weight`, [192, 512]] as const,
+			]).flat(),
+			['model.norm.weight', [192]],
+		]
+		const bytes = importBase(
+			buildFixtureSafetensors(
+				tensors.map(([name, shape], index) => {
+					const vals = Float32Array.from(
+						buildFixtureValues(
+							index,
+							shape.reduce((product, extent) => product * extent, 1),
+						),
+						(v) => {
+							if (name.endsWith('norm.weight')) return 1 + v / 120
+							// Layer 0 uses ~1.8e-4 low-norm Q/K (tests dP - D cancellation); Layer 1 uses ~0.3 sharp Q/K logits.
+							if (
+								name.includes('layers.0.') &&
+								(name.includes('q_proj') || name.includes('k_proj'))
+							) {
+								return v * 1e-5
+							}
+							if (
+								name.includes('layers.1.') &&
+								(name.includes('q_proj') || name.includes('k_proj'))
+							) {
+								return v / 60
+							}
+							return v / 900
+						},
+					)
+					return { name, dtype: 'F32', shape, bytes: new Uint8Array(vals.buffer) }
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: 192,
+				intermediate_size: 512,
+				num_attention_heads: 12,
+				num_key_value_heads: 6,
+				num_hidden_layers: 4,
+				max_position_embeddings: 2048,
+			}),
+		)
+		const strictOpts = await createBackboneOptions(bytes, 2048)
+		const fastOpts = await createBackboneOptions(bytes, 2048)
+		await strictOpts.executor.destroy()
+		await fastOpts.executor.destroy()
+		const strictGpu = await createGraphicsBackward({
+			context: { ...strictOpts.context, strict: true },
+			weights: strictOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		const fastGpu = await createGraphicsBackward({
+			context: { ...fastOpts.context, strict: false },
+			weights: fastOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		onTestFinished(async () => {
+			await strictGpu.destroy()
+			await fastGpu.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 2048,
+			section: {
+				targets: [
+					'token_embd',
+					'attn_norm',
+					'attn_q',
+					'attn_k',
+					'attn_v',
+					'attn_output',
+					'ffn_norm',
+					'ffn_gate',
+					'ffn_up',
+					'ffn_down',
+					'output_norm',
+				],
+			},
+		}
+		await strictGpu.configure(plan)
+		await fastGpu.configure(plan)
+		// Step 1 with opposite-sign batch scales (stresses outer splitK cancellation & tallTranspose).
+		const b0 = Array.from({ length: 4 }, (_, b) => ({
+			tokens: Uint32Array.from({ length: 2048 }, (__, i) => (i * 41 + b * 23 + 3) % 264),
+			prompt: 32,
+			scale: b % 2 === 0 ? 1 : -1,
+			detailed: b === 0,
+		}))
+		await strictGpu.zero()
+		await fastGpu.zero()
+		const sR0 = await strictGpu.batch(b0)
+		const fR0 = await fastGpu.batch(b0)
+		for (let b = 0; b < 4; b += 1) {
+			expect(Math.abs((fR0[b]?.loss ?? 0) - (sR0[b]?.loss ?? 0))).toBeLessThanOrEqual(5e-6)
+		}
+		const sL0 = requireValue(sR0[0]?.losses, 'strict detailed[0]')
+		const fL0 = requireValue(fR0[0]?.losses, 'fast detailed[0]')
+		for (let t = 0; t < sL0.length; t += 1) {
+			expect(Math.abs((fL0[t] ?? 0) - (sL0[t] ?? 0))).toBeLessThanOrEqual(1e-5)
+		}
+		const stepBase = {
+			rate: 5e-4,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await strictGpu.step({ ...stepBase, step: 1 })
+		await fastGpu.step({ ...stepBase, step: 1 })
+		const sSnap1 = await strictGpu.snapshot()
+		const fSnap1 = await fastGpu.snapshot()
+		for (let i = 0; i < sSnap1.length; i += 1) {
+			const s = requireValue(sSnap1[i], 'strict adv step1')
+			const f = requireValue(fSnap1[i], 'fast adv step1')
+			const cmp = compareVectors(s.first, f.first)
+			expect(cmp.cosine, `${s.name} step1 cos`).toBeGreaterThanOrEqual(0.999999)
+			expect(cmp.maxDiff, `${s.name} step1 maxDiff`).toBeLessThanOrEqual(1e-5)
+		}
+
+		// Steps 2..5 multi-step trajectory drift check on normal positive batch.
+		for (let st = 2; st <= 5; st += 1) {
+			const bi = Array.from({ length: 4 }, (_, b) => ({
+				tokens: Uint32Array.from(
+					{ length: 2048 },
+					(__, i) => (i * 41 + b * 23 + st * 13 + 3) % 264,
+				),
+				prompt: 32,
+				scale: 1,
+				detailed: b === 0,
+			}))
+			await strictGpu.zero()
+			await fastGpu.zero()
+			const sr = await strictGpu.batch(bi)
+			const fr = await fastGpu.batch(bi)
+			for (let b = 0; b < 4; b += 1) {
+				expect(
+					Math.abs((fr[b]?.loss ?? 0) - (sr[b]?.loss ?? 0)),
+					`step ${st} loss[${b}]`,
+				).toBeLessThanOrEqual(5e-6)
+			}
+			await strictGpu.step({ ...stepBase, step: st })
+			await fastGpu.step({ ...stepBase, step: st })
+		}
+		const sSnap5 = await strictGpu.snapshot()
+		const fSnap5 = await fastGpu.snapshot()
+		for (let i = 0; i < sSnap5.length; i += 1) {
+			const s = requireValue(sSnap5[i], 'strict adv step5')
+			const f = requireValue(fSnap5[i], 'fast adv step5')
+			const cmp = compareVectors(s.values, f.values)
+			expect(cmp.cosine, `${s.name} step5 param cos`).toBeGreaterThanOrEqual(0.999999)
+		}
+	})
+
+	it('matches CPU, strict GPU, and fast GPU bit-tight across OptimizerStep.parameters, f32 decay cancellation fix, and atomic unknown-key refusal', async () => {
+		const base = buildTinyBase()
+		const optionsCpu = await createBackboneOptions(base, 16)
+		const optionsStrict = await createBackboneOptions(base, 16)
+		const optionsFast = await createBackboneOptions(base, 16)
+		const cpu = await createKernelBackward(pickKernelBackwardOptions(optionsCpu))
+		const strictGpu = await createGraphicsBackward({
+			context: { ...optionsStrict.context, strict: true },
+			weights: optionsStrict.weights,
+		})
+		const fastGpu = await createGraphicsBackward({
+			context: optionsFast.context,
+			weights: optionsFast.weights,
+		})
+		onTestFinished(async () => {
+			await cpu.destroy()
+			await strictGpu.destroy()
+			await fastGpu.destroy()
+			await optionsCpu.executor.destroy()
+			await optionsStrict.executor.destroy()
+			await optionsFast.executor.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'attn_v'], seed: 23 },
+		}
+		await cpu.configure(plan)
+		await strictGpu.configure(plan)
+		await fastGpu.configure(plan)
+		const span = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1), prompt: 2 }
+		await cpu.zero()
+		await strictGpu.zero()
+		await fastGpu.zero()
+		await cpu.accumulate(span)
+		await strictGpu.accumulate(span)
+		await fastGpu.accumulate(span)
+		const warmupStep: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await cpu.step(warmupStep)
+		await strictGpu.step(warmupStep)
+		await fastGpu.step(warmupStep)
+		await cpu.zero()
+		await strictGpu.zero()
+		await fastGpu.zero()
+		await cpu.accumulate(span)
+		await strictGpu.accumulate(span)
+		await fastGpu.accumulate(span)
+
+		const beforeFast = await fastGpu.snapshot()
+		const badStep: OptimizerStep = {
+			step: 2,
+			rate: 1e-4,
+			decay: 0.05,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			parameters: { 'blk.99.missing.weight.lora_a': { rate: 2 } },
+		}
+		await expect(fastGpu.measure(badStep)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(fastGpu.step(badStep)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(snapshotsMatchBits(beforeFast, await fastGpu.snapshot())).toBe(true)
+
+		const scaledStep: OptimizerStep = {
+			step: 2,
+			rate: 1e-4,
+			decay: 0.05,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			parameters: {
+				'blk.0.attn_q.weight.lora_a': { rate: 1e-2, decay: 1e-3 },
+				'blk.0.attn_q.weight.lora_b': { rate: 16, decay: 0 },
+				'blk.0.attn_v.weight.lora_a': { rate: 0 },
+			},
+		}
+		const cpuMeasure = await cpu.measure(scaledStep)
+		const strictMeasure = await strictGpu.measure(scaledStep)
+		const fastMeasure = await fastGpu.measure(scaledStep)
+		expect(strictMeasure.length).toBe(cpuMeasure.length)
+		for (let i = 0; i < cpuMeasure.length; i += 1) {
+			const c = requireValue(cpuMeasure[i], 'cpu measure')
+			const s = requireValue(strictMeasure[i], 'strict measure')
+			const f = requireValue(fastMeasure[i], 'fast measure')
+			expect(Math.abs(s.update - c.update)).toBeLessThanOrEqual(1e-5)
+			expect(Math.abs(f.update - c.update)).toBeLessThanOrEqual(1e-5)
+		}
+
+		await cpu.step(scaledStep)
+		await strictGpu.step(scaledStep)
+		await fastGpu.step(scaledStep)
+		const cpuSnap = await cpu.snapshot()
+		const strictSnap = await strictGpu.snapshot()
+		const fastSnap = await fastGpu.snapshot()
+		expect(strictSnap).toHaveLength(cpuSnap.length)
+		expect(fastSnap).toHaveLength(cpuSnap.length)
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = requireValue(cpuSnap[i], 'cpu snap')
+			const s = requireValue(strictSnap[i], 'strict snap')
+			const f = requireValue(fastSnap[i], 'fast snap')
+			expect(s.name).toBe(c.name)
+			expect(f.name).toBe(c.name)
+			expect(compareVectors(s.values, c.values).maxDiff).toBeLessThanOrEqual(1e-5)
+			expect(compareVectors(f.values, c.values).maxDiff).toBeLessThanOrEqual(1e-5)
+			expect(compareVectors(s.first, c.first).maxDiff).toBeLessThanOrEqual(1e-5)
+			expect(compareVectors(f.first, c.first).maxDiff).toBeLessThanOrEqual(1e-5)
+		}
+
+		// Frozen parameter remains bit-identical
+		const vABefore = requireValue(
+			beforeFast.find((s) => s.name === 'blk.0.attn_v.weight.lora_a'),
+			'vA before',
+		)
+		const vAAfter = requireValue(
+			fastSnap.find((s) => s.name === 'blk.0.attn_v.weight.lora_a'),
+			'vA after',
+		)
+		expect(Array.from(vAAfter.values)).toStrictEqual(Array.from(vABefore.values))
+
+		// Verify 5e-9 weight decay actually moved non-zero weights even on small gradient/frozen grad scale
+		const qABefore = requireValue(
+			beforeFast.find((s) => s.name === 'blk.0.attn_q.weight.lora_a'),
+			'qA before',
+		)
+		const qAAfterStrict = requireValue(
+			strictSnap.find((s) => s.name === 'blk.0.attn_q.weight.lora_a'),
+			'qA after strict',
+		)
+		const qAAfterCpu = requireValue(
+			cpuSnap.find((s) => s.name === 'blk.0.attn_q.weight.lora_a'),
+			'qA after cpu',
+		)
+		expect(compareVectors(qAAfterStrict.values, qAAfterCpu.values).maxDiff).toBeLessThanOrEqual(
+			1e-6,
+		)
+		expect(qAAfterStrict.values.some((v, idx) => v !== qABefore.values[idx])).toBe(true)
+	})
+
+	it('matches CPU, strict GPU, and coalesced fast GPU across section Cautious AdamW, alignment telemetry, 1D norm skip, 0.25 floor, and zero-aligned decay', async () => {
+		const base = buildTinyBase()
+		const optionsCpu = await createBackboneOptions(base, 16)
+		const optionsStrict = await createBackboneOptions(base, 16)
+		const optionsFast = await createBackboneOptions(base, 16)
+		const cpu = await createKernelBackward(pickKernelBackwardOptions(optionsCpu))
+		const strictGpu = await createGraphicsBackward({
+			context: { ...optionsStrict.context, strict: true },
+			weights: optionsStrict.weights,
+		})
+		const fastGpu = await createGraphicsBackward({
+			context: optionsFast.context,
+			weights: optionsFast.weights,
+		})
+		onTestFinished(async () => {
+			await cpu.destroy()
+			await strictGpu.destroy()
+			await fastGpu.destroy()
+			await optionsCpu.executor.destroy()
+			await optionsStrict.executor.destroy()
+			await optionsFast.executor.destroy()
+		})
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 4,
+			section: {
+				layers: [0],
+				targets: ['attn_norm', 'attn_q', 'attn_k', 'attn_v', 'ffn_norm', 'ffn_gate', 'ffn_up'],
+				norms: true,
+			},
+		}
+		await cpu.configure(plan)
+		await strictGpu.configure(plan)
+		await fastGpu.configure(plan)
+		const span = { tokens: Uint32Array.of(3, 0, 5, 2, 7, 1), prompt: 2 }
+
+		for (let stepIdx = 1; stepIdx <= 2; stepIdx += 1) {
+			await cpu.zero()
+			await strictGpu.zero()
+			await fastGpu.zero()
+			await cpu.accumulate(span)
+			await strictGpu.accumulate(span)
+			await fastGpu.accumulate(span)
+			const cautiousUpdate: OptimizerStep = {
+				step: stepIdx,
+				rate: 1e-3,
+				decay: 0.05,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+				cautious: true,
+			}
+			const cpuMeasure = await cpu.measure(cautiousUpdate)
+			const strictMeasure = await strictGpu.measure(cautiousUpdate)
+			const fastMeasure = await fastGpu.measure(cautiousUpdate)
+			expect(strictMeasure.length).toBe(cpuMeasure.length)
+			for (let i = 0; i < cpuMeasure.length; i += 1) {
+				const c = requireValue(cpuMeasure[i], 'cpu cautious measure')
+				const s = requireValue(strictMeasure[i], 'strict cautious measure')
+				const f = requireValue(fastMeasure[i], 'fast cautious measure')
+				expect(isParameterReading(s)).toBe(true)
+				expect(isParameterReading(f)).toBe(true)
+				expect(Math.abs((s.alignment ?? -1) - (c.alignment ?? -2))).toBeLessThanOrEqual(1e-4)
+				expect(Math.abs((f.alignment ?? -1) - (c.alignment ?? -2))).toBeLessThanOrEqual(1e-4)
+				expect(Math.abs(s.update - c.update)).toBeLessThanOrEqual(1e-5)
+				expect(Math.abs(f.update - c.update)).toBeLessThanOrEqual(1e-5)
+			}
+			await cpu.step(cautiousUpdate)
+			await strictGpu.step(cautiousUpdate)
+			await fastGpu.step(cautiousUpdate)
+			const cpuSnap = await cpu.snapshot()
+			const strictSnap = await strictGpu.snapshot()
+			const fastSnap = await fastGpu.snapshot()
+			for (let i = 0; i < cpuSnap.length; i += 1) {
+				const c = requireValue(cpuSnap[i], 'cpu cautious snap')
+				const s = requireValue(strictSnap[i], 'strict cautious snap')
+				const f = requireValue(fastSnap[i], 'fast cautious snap')
+				expect(s.values.every(Number.isFinite) && f.values.every(Number.isFinite)).toBe(true)
+				expect(compareVectors(s.values, c.values).maxDiff).toBeLessThanOrEqual(1e-5)
+				expect(compareVectors(f.values, c.values).maxDiff).toBeLessThanOrEqual(1e-5)
+				expect(compareVectors(s.first, c.first).maxDiff).toBeLessThanOrEqual(1e-5)
+				expect(compareVectors(f.first, c.first).maxDiff).toBeLessThanOrEqual(1e-5)
+			}
+		}
+
+		// Adversarial 0%-aligned and <= 25% sparse floor parity on device adamw.{count,tally,cautious}
+		const adversarialUpdate: OptimizerStep = {
+			step: 3,
+			rate: 1e-2,
+			decay: 0.5,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 10,
+			cautious: true,
+		}
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const limits = readDeviceLimits(device.limits)
+		const total = 128
+		const bytes = total * 4
+		const bParams = createPassBuffer(device, bytes)
+		const bGrads = createPassBuffer(device, bytes)
+		const bFirst = createPassBuffer(device, bytes)
+		const bSecond = createPassBuffer(device, bytes)
+		const bScalars = createPassBuffer(device, (BACKWARD_LIMITS.scalarWords + 256) * 4)
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		onTestFinished(async () => {
+			await session.destroy()
+			bParams.destroy()
+			bGrads.destroy()
+			bFirst.destroy()
+			bSecond.destroy()
+			bScalars.destroy()
+		})
+		const cpuP = new Float32Array(total).fill(2)
+		const cpuG = new Float32Array(total)
+		const cpuM = new Float32Array(total)
+		const cpuV = new Float32Array(total).fill(0.01)
+		// Slice A [0..64): 0/64 aligned; Slice B [64..128): 4/64 = 6.25% aligned (clamped to 0.25 => 4x, NOT 16x)
+		for (let i = 0; i < 64; i += 1) {
+			cpuG[i] = 0.25
+			cpuM[i] = -5
+		}
+		for (let i = 64; i < 128; i += 1) {
+			cpuG[i] = 0.25
+			cpuM[i] = i < 68 ? 1 : -5
+		}
+		const refPA = cpuP.subarray(0, 64).slice()
+		const refMA = cpuM.subarray(0, 64).slice()
+		const refVA = cpuV.subarray(0, 64).slice()
+		stepAdamW(
+			refPA,
+			cpuG.subarray(0, 64),
+			refMA,
+			refVA,
+			adversarialUpdate,
+			1,
+			1,
+			3,
+			undefined,
+			[8, 8],
+		)
+		const refPB = cpuP.subarray(64, 128).slice()
+		const refMB = cpuM.subarray(64, 128).slice()
+		const refVB = cpuV.subarray(64, 128).slice()
+		stepAdamW(
+			refPB,
+			cpuG.subarray(64, 128),
+			refMB,
+			refVB,
+			adversarialUpdate,
+			1,
+			1,
+			3,
+			undefined,
+			[8, 8],
+		)
+
+		device.queue.writeBuffer(bParams, 0, cpuP)
+		device.queue.writeBuffer(bGrads, 0, cpuG)
+		device.queue.writeBuffer(bFirst, 0, cpuM)
+		device.queue.writeBuffer(bSecond, 0, cpuV)
+		device.queue.writeBuffer(bScalars, 0, new Float32Array(BACKWARD_LIMITS.scalarWords + 256))
+		const [stNorm, stRed, stCnt, stTally, stCau] = await Promise.all([
+			session.prepare(FORWARD_PROGRAMS.adamw.norm),
+			session.prepare(FORWARD_PROGRAMS.adamw.reduce),
+			session.prepare(FORWARD_PROGRAMS.adamw.count),
+			session.prepare(FORWARD_PROGRAMS.adamw.tally),
+			session.prepare(FORWARD_PROGRAMS.adamw.cautious),
+		])
+		const stmtByMode = new Map([
+			[0, stNorm],
+			[1, stRed],
+			[3, stCnt],
+			[4, stTally],
+			[5, stCau],
+		])
+		const bufs = [bParams, bGrads, bFirst, bSecond, bScalars]
+		const passes = buildAdamWPasses(
+			limits,
+			[
+				{ buffer: 0, offset: 0, size: bParams.size },
+				{ buffer: 1, offset: 0, size: bGrads.size },
+				{ buffer: 2, offset: 0, size: bFirst.size },
+				{ buffer: 3, offset: 0, size: bSecond.size },
+				{ buffer: 4, offset: 0, size: bScalars.size },
+			],
+			{
+				total,
+				update: adversarialUpdate,
+				gradScale: 1,
+				slices: [
+					{ offset: 0, length: 64, localStep: 3, cautious: true },
+					{ offset: 64, length: 64, localStep: 3, cautious: true },
+				],
+			},
+		)
+		const batch = session.batch()
+		for (const pass of passes) {
+			const stmt = requireValue(stmtByMode.get(pass.parameters[0] ?? 0), 'adamw stmt')
+			batch.encode(
+				stmt.bind(buildPassBuffers(stmt.program, pass.bindings, bufs)),
+				buildPassValues(stmt.program.uniform.struct, pass.parameters),
+				pass.groups,
+			)
+		}
+		const gpuOutBytes = batch.read(bParams, 0, bytes)
+		await batch.execute()
+		const gpuOut = new Float32Array(await gpuOutBytes)
+		expect(gpuOut.every(Number.isFinite)).toBe(true)
+		expect(compareVectors(gpuOut.subarray(0, 64), refPA).maxDiff).toBeLessThanOrEqual(1e-6)
+		expect(compareVectors(gpuOut.subarray(64, 128), refPB).maxDiff).toBeLessThanOrEqual(1e-6)
+		// Slice A (0% aligned): exact decoupled weight decay 2 * (1 - 0.01 * 0.5) = 1.99
+		expect(gpuOut[0]).toBeCloseTo(2 * (1 - 1e-2 * 0.5), 6)
+		// Slice B (6.25% aligned -> 4x scale from 0.25 floor): strictly tighter than 16x
+		expect(gpuOut[64]).toBeCloseTo(refPB[0] ?? 0, 6)
+		expect(gpuOut[70]).toBeCloseTo(2 * (1 - 1e-2 * 0.5), 6)
 	})
 })

@@ -10,6 +10,7 @@ import type {
 	BackboneOptions,
 	DeviceReading,
 	PassDispatch,
+	SectionRun,
 	SkinnyPass,
 	WeightFormat,
 	BatchPage,
@@ -32,6 +33,12 @@ import type {
 import type { QuantFormat } from '../../setup.js'
 import {
 	buildAdamWPasses,
+	buildAdamWSlices,
+	buildSectionRuns,
+	checkOptimizerStep,
+	computeParameterReading,
+	resolveOptimizerStep,
+	stepAdamW,
 	BACKWARD_LIMITS,
 	buildConvolveArguments,
 	buildOuterPass,
@@ -6208,6 +6215,18 @@ describe('buildAttendArguments', () => {
 		expect(() => buildAttendArguments(context, { layer: 0, count: 4, past: 4 })).not.toThrow()
 	})
 
+	it('refuses count above active FORWARD_CHUNK scratch limit even when limit is larger', () => {
+		const largeContext = createContext({ limit: 512 })
+		expect(() =>
+			buildAttendArguments(largeContext, { layer: 0, count: FORWARD_CHUNK, past: 0 }),
+		).not.toThrow()
+		expect(
+			captureError(() =>
+				buildAttendArguments(largeContext, { layer: 0, count: FORWARD_CHUNK + 1, past: 0 }),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
 	it("resolves a hybrid shape's attention block after its delta blocks, over its own head and output width, and refuses a delta block", () => {
 		const hybrid = { ...context, architecture: HYBRID_ARCHITECTURE }
 		const activations = computeActivationOffset(HYBRID_ARCHITECTURE, 8)
@@ -7074,7 +7093,7 @@ describe('forward helpers', () => {
 
 	it('counts the memory past 4 GiB in bytes for a shape whose weights pass it, and refuses a missing tensor or other extents with FORMAT', () => {
 		const tensors = buildLayoutTensors(LAYOUT_ARCHITECTURE, LAYOUT_FORMATS)
-		expect(computeWeightLayout(LAYOUT_ARCHITECTURE, 2 ** 20, tensors).length).toBeGreaterThan(
+		expect(computeWeightLayout(LAYOUT_ARCHITECTURE, 2 ** 21, tensors).length).toBeGreaterThan(
 			KERNEL_PAGES * MEMORY_PAGE,
 		)
 		expect(
@@ -9637,6 +9656,38 @@ describe('helpers delta block references', () => {
 		}
 	})
 
+	it('refuses convolve and recur count above active FORWARD_CHUNK scratch limit when limit is larger', () => {
+		const largeLayout = computeMemoryLayout(architecture, 512)
+		const largeContext: ExecutorContext = {
+			memory: createWASMMemory(architecture, 512, false),
+			strict: true,
+			architecture,
+			limit: 512,
+		}
+		expect(() =>
+			buildConvolveArguments(largeContext, {
+				layer: 0,
+				weight: largeLayout.weights,
+				count: FORWARD_CHUNK,
+			}),
+		).not.toThrow()
+		expect(
+			captureError(() =>
+				buildConvolveArguments(largeContext, {
+					layer: 0,
+					weight: largeLayout.weights,
+					count: FORWARD_CHUNK + 1,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(() =>
+			buildRecurArguments(largeContext, { layer: 0, count: FORWARD_CHUNK }),
+		).not.toThrow()
+		expect(
+			captureError(() => buildRecurArguments(largeContext, { layer: 0, count: FORWARD_CHUNK + 1 })),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
 	it('refuses a delta block of other than four taps or of heads no multiple of 4 wide with ARGUMENT', () => {
 		for (const changed of [
 			{ ...delta, taps: 3 },
@@ -10236,6 +10287,11 @@ describe('computePatchPositions', () => {
 		expect(Array.from(computePatchPositions(view, 0, projector, 3, 3))).toStrictEqual([
 			0, 0.5, 1, 1, 1.5, 2, 2, 2.5, 3,
 		])
+		const multiLane = { ...projector, dimension: 4, patch: 2, merge: 2, size: 4 }
+		const multiTable = Float32Array.from({ length: 16 }, (_, idx) => (idx - 7) * 0.25)
+		const resized = computePatchPositions(multiTable, 0, multiLane, 4, 2)
+		expect(resized).toHaveLength(4 * 2 * 4)
+		expect(resized.every(Number.isFinite)).toBe(true)
 	})
 })
 
@@ -10256,6 +10312,9 @@ describe('computePatchAngles', () => {
 				Math.fround(Math.sin(angle)),
 			]),
 		)
+		const asym = computePatchAngles(12, 4, 2, 2)
+		expect(asym).toHaveLength(4 * 2 * 12)
+		expect(asym.every(Number.isFinite)).toBe(true)
 	})
 })
 
@@ -11908,8 +11967,31 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 				accumulate: true,
 			},
 		)
+		const trLarge = buildTransposePasses(
+			PASS_LIMITS,
+			state,
+			{ offset: 0, format: 'F32', rows: 8 },
+			{
+				columns: 96,
+				count: 32,
+				source: { offset: 0, stride: 8 },
+				destination: { offset: 64, stride: 96 },
+				accumulate: true,
+			},
+		)
 		expect(trSmall[0]?.program).toBe('transpose')
 		expect(trTiled[0]?.groups).toStrictEqual([1, 1, 1])
+		expect(resolvePassProgram(requireValue(trTiled[0], 'trTiled'))).toStrictEqual({
+			program: 'transpose',
+			entry: 'tile32',
+			format: 'F32',
+		})
+		expect(trLarge[0]?.groups).toStrictEqual([2, 1, 1])
+		expect(resolvePassProgram(requireValue(trLarge[0], 'trLarge'))).toStrictEqual({
+			program: 'transpose',
+			entry: 'tile',
+			format: 'F32',
+		})
 
 		const outer = buildOuterPass(PASS_LIMITS, state, target, {
 			left: { offset: 0, stride: 8 },
@@ -11935,9 +12017,16 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 				clip: 1,
 			},
 			gradScale: 1,
-			slices: [{ offset: 0, length: 32, localStep: 1 }],
+			slices: [
+				{ offset: 0, length: 16, localStep: 1 },
+				{ offset: 16, length: 16, localStep: 1, rate: 5e-4, decay: 0 },
+			],
 		})
-		expect(adam.map((p) => p.parameters[0])).toStrictEqual([0, 1, 2])
+		expect(adam.map((p) => p.parameters[0])).toStrictEqual([0, 1, 2, 2])
+		expect(adam[2]?.parameters[6]).toBe(readFloatBits(1e-3))
+		expect(adam[2]?.parameters[7]).toBe(readFloatBits(1e-2))
+		expect(adam[3]?.parameters[6]).toBe(readFloatBits(5e-4))
+		expect(adam[3]?.parameters[7]).toBe(readFloatBits(0))
 
 		const patch = new Section({
 			digest: 'a'.repeat(64),
@@ -12291,6 +12380,29 @@ describe('computeExpertScratch', () => {
 			weights: 0,
 		})
 		expect(sparse.quantized).toBeGreaterThan(plain.quantized)
+	})
+
+	it('decouples activation and adapter scratch capacity at FORWARD_CHUNK while scaling KV cache with limit', () => {
+		const adapter = new Adapter({
+			digest: 'd'.repeat(64),
+			family: 'llama',
+			alpha: 8,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 17)],
+		})
+		for (const architecture of [SMOLLM_ARCHITECTURE, QWEN35_ARCHITECTURE, TINY_MOE_ARCHITECTURE]) {
+			const baseLayout = computeMemoryLayout(architecture, FORWARD_CHUNK)
+			const baseScratch = baseLayout.weights / 4 - baseLayout.activations
+			for (const limit of [1024, 4096]) {
+				const largeLayout = computeMemoryLayout(architecture, limit)
+				const largeScratch = largeLayout.weights / 4 - largeLayout.activations
+				expect(largeScratch).toBe(baseScratch)
+				expect(largeLayout.activations).toBeGreaterThan(baseLayout.activations)
+				expect(4 * computeMemoryLength(architecture, limit)).toBe(largeLayout.weights)
+			}
+		}
+		expect(computePassAdapterLayout(adapter, 4096, PASS_LIMITS.alignment)).toStrictEqual(
+			computePassAdapterLayout(adapter, FORWARD_CHUNK, PASS_LIMITS.alignment),
+		)
 	})
 })
 
@@ -13905,6 +14017,24 @@ describe('buildLoraPasses and resolvePassProgram', () => {
 		expect(
 			buildLoraPasses(PASS_LIMITS, state, adapter, layout, 1, [['attn_q', 16, 128, 64]], 3),
 		).toStrictEqual([])
+	})
+
+	it('rejects pass plans whose count exceeds FORWARD_CHUNK even when context limit is larger', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 512)
+		await options.executor.destroy()
+		expect(
+			captureError(() =>
+				planPasses({
+					architecture: options.context.architecture,
+					weights: options.weights,
+					limit: 512,
+					limits: PASS_LIMITS,
+					count: FORWARD_CHUNK + 1,
+					past: 0,
+					depth: options.context.architecture.layers,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
 	})
 })
 
@@ -16605,9 +16735,20 @@ describe('fusePasses', () => {
 		const strictSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: true })[0])
 		expect(resolvePassProgram(strictSlots)).toStrictEqual({ program: 'attend', entry: 'slots' })
 		expect(strictSlots.parameters).toStrictEqual([...base, 0, 1])
+		expect(strictSlots.groups).toStrictEqual([1, 1, 1])
 		const looseSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: false })[0])
 		expect(resolvePassProgram(looseSlots)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
 		expect(looseSlots.parameters).toStrictEqual([...base, 1, 1])
+		expect(looseSlots.groups).toStrictEqual([1, 1, 1])
+		const gqaPass: PassDispatch = {
+			program: 'attend',
+			bindings: [state],
+			groups: [32, 1, 1],
+			parameters: [0, 64, 64, 128, 192, 256, 512, 64, 1, 4, 8, 4, 64, 1],
+		}
+		const gqaFused = requireValue(fusePasses([gqaPass], { limits: PASS_LIMITS, strict: false })[0])
+		expect(gqaFused.groups).toStrictEqual([8, 1, 1])
+		expect(resolvePassProgram(gqaFused)).toStrictEqual({ program: 'attend', entry: 'fast' })
 		const slotsFast: PassDispatch = { ...slots, parameters: [...base, 1, 1] }
 		for (const strict of [true, false]) {
 			const kept = requireValue(fusePasses([slotsFast], { limits: PASS_LIMITS, strict })[0])
@@ -20021,5 +20162,403 @@ describe('control-token safety helpers (H2b)', () => {
 			{ text: '</', special: false },
 		])
 		expect(stopRest).toStrictEqual([{ text: 'think>', special: false }])
+	})
+
+	it('resolves per-parameter OptimizerStep multipliers, coalesces AdamW slices, checks known names, and preserves small f32 decay steps', () => {
+		const update = {
+			step: 1,
+			rate: 1e-4,
+			decay: 0.05,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			parameters: {
+				'blk.0.attn_q.weight.lora_a': { rate: 2 },
+				'blk.0.attn_q.weight.lora_b': { rate: 16, decay: 0 },
+				'blk.0.attn_v.weight.lora_a': { decay: 0.5 },
+			},
+		}
+		expect(resolveOptimizerStep(update, 'blk.0.attn_q.weight.lora_a')).toStrictEqual({
+			rate: 2e-4,
+			decay: 0.05,
+		})
+		expect(resolveOptimizerStep(update, 'blk.0.attn_q.weight.lora_b')).toStrictEqual({
+			rate: 1.6e-3,
+			decay: 0,
+		})
+		expect(resolveOptimizerStep(update, 'blk.0.attn_v.weight.lora_a')).toStrictEqual({
+			rate: 1e-4,
+			decay: 0.025,
+		})
+		// Inherited Object.prototype property names never match update.parameters
+		expect(resolveOptimizerStep(update, 'toString')).toStrictEqual({
+			rate: 1e-4,
+			decay: 0.05,
+		})
+
+		expect(buildAdamWSlices([], update)).toStrictEqual([])
+		const baseOnly = {
+			step: update.step,
+			rate: update.rate,
+			decay: update.decay,
+			first: update.first,
+			second: update.second,
+			epsilon: update.epsilon,
+			clip: update.clip,
+		}
+		const uniformSlots = [
+			{ name: 'blk.0.attn_q.weight.lora_a', offset: 0, length: 8, localStep: 1 },
+			{ name: 'blk.0.attn_q.weight.lora_b', offset: 8, length: 8, localStep: 1 },
+		]
+		const slicesNone = buildAdamWSlices(uniformSlots, baseOnly)
+		const slicesEmpty = buildAdamWSlices(uniformSlots, { ...update, parameters: {} })
+		const slicesOnes = buildAdamWSlices(uniformSlots, {
+			...update,
+			parameters: {
+				'blk.0.attn_q.weight.lora_a': { rate: 1, decay: 1 },
+				'blk.0.attn_q.weight.lora_b': { rate: 1, decay: 1 },
+			},
+		})
+		expect(slicesEmpty).toStrictEqual(slicesNone)
+		expect(slicesOnes).toStrictEqual(slicesNone)
+		expect(slicesNone).toHaveLength(1)
+
+		const coalesced = buildAdamWSlices(
+			[
+				{ name: 'blk.0.attn_q.weight.lora_a', offset: 0, length: 8, localStep: 1 },
+				{ name: 'blk.1.attn_q.weight.lora_a', offset: 8, length: 8, localStep: 1 },
+				{ name: 'blk.0.attn_q.weight.lora_b', offset: 16, length: 8, localStep: 1 },
+				{ name: 'blk.0.attn_k.weight.lora_a', offset: 24, length: 8, localStep: 2 },
+			],
+			{
+				...update,
+				parameters: {
+					'blk.0.attn_q.weight.lora_a': { rate: 2 },
+					'blk.1.attn_q.weight.lora_a': { rate: 2 },
+					'blk.0.attn_q.weight.lora_b': { rate: 16, decay: 0 },
+				},
+			},
+		)
+		expect(coalesced).toStrictEqual([
+			{ offset: 0, length: 16, localStep: 1, rate: 2e-4, decay: 0.05 },
+			{ offset: 16, length: 8, localStep: 1, rate: 1.6e-3, decay: 0 },
+			{ offset: 24, length: 8, localStep: 2, rate: 1e-4, decay: 0.05 },
+		])
+
+		const known = new Set([
+			'blk.0.attn_q.weight.lora_a',
+			'blk.0.attn_q.weight.lora_b',
+			'blk.0.attn_v.weight.lora_a',
+		])
+		expect(() => checkOptimizerStep(update, known)).not.toThrow()
+		expect(
+			captureError(() =>
+				checkOptimizerStep(
+					{ ...update, parameters: { 'blk.99.missing.weight': { rate: 1 } } },
+					known,
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		// Sub-ULP decay cancellation check: w = 1.0, rate * decay = 2e-8 + coherent adamStep = 2e-8
+		const cancelUpdate = {
+			step: 1,
+			rate: 2e-8,
+			decay: 1,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			parameters: { small: { rate: 1, decay: 1 } },
+		}
+		const values = Float32Array.of(1.0)
+		const grad = Float32Array.of(1.0)
+		const first = Float32Array.of(0.0)
+		const second = Float32Array.of(0.0)
+		const reading = computeParameterReading(
+			{ name: 'small', shape: [1], values, first, second },
+			grad,
+			cancelUpdate,
+			1,
+			1,
+		)
+		stepAdamW(values, grad, first, second, cancelUpdate, 1, 1, 1, 'small')
+		expect(values[0]).toBeLessThan(1.0)
+		expect(reading.update).toBeCloseTo(Math.abs((values[0] ?? 1) - 1), 12)
+	})
+
+	it('coalesces contiguous section runs per buffer, stride, and outer trainability without merging overlays', () => {
+		const slices: readonly SectionRun[] = [
+			{
+				buffer: 2,
+				weightOffset: 0,
+				rows: 4,
+				activationOffset: 0,
+				activationStride: 12,
+				activeOffset: 0,
+			},
+			{
+				buffer: 2,
+				weightOffset: 16,
+				rows: 4,
+				activationOffset: 4,
+				activationStride: 12,
+				activeOffset: 16,
+			},
+			{
+				buffer: 7,
+				weightOffset: 32,
+				rows: 4,
+				activationOffset: 8,
+				activationStride: 12,
+			},
+		]
+		// strict (coalesce=false) leaves all 3 slices separate in forward/transpose and drops overlay in outer
+		expect(buildSectionRuns(slices, 4, false, 'forward')).toHaveLength(3)
+		expect(buildSectionRuns(slices, 4, false, 'outer')).toHaveLength(2)
+
+		// forward/transpose merge buffer 2 slices (rows=8) while leaving buffer 7 separate
+		const fwdRuns = buildSectionRuns(slices, 4, true, 'forward')
+		expect(fwdRuns).toStrictEqual([
+			{
+				buffer: 2,
+				weightOffset: 0,
+				rows: 8,
+				activationOffset: 0,
+				activationStride: 12,
+				activeOffset: 0,
+			},
+			{
+				buffer: 7,
+				weightOffset: 32,
+				rows: 4,
+				activationOffset: 8,
+				activationStride: 12,
+			},
+		])
+
+		// outer omits inactive overlay; active slices split when a frozen middle slice separates them
+		const lisaSplit: readonly SectionRun[] = [
+			{
+				buffer: 2,
+				weightOffset: 0,
+				rows: 4,
+				activationOffset: 0,
+				activationStride: 12,
+				activeOffset: 0,
+			},
+			{
+				buffer: 7,
+				weightOffset: 100,
+				rows: 4,
+				activationOffset: 4,
+				activationStride: 12,
+			},
+			{
+				buffer: 2,
+				weightOffset: 32,
+				rows: 4,
+				activationOffset: 8,
+				activationStride: 12,
+				activeOffset: 32,
+			},
+		]
+		expect(buildSectionRuns(lisaSplit, 4, true, 'outer')).toStrictEqual([
+			{
+				buffer: 2,
+				weightOffset: 0,
+				rows: 4,
+				activationOffset: 0,
+				activationStride: 12,
+				activeOffset: 0,
+			},
+			{
+				buffer: 2,
+				weightOffset: 32,
+				rows: 4,
+				activationOffset: 8,
+				activationStride: 12,
+				activeOffset: 32,
+			},
+		])
+
+		// Disjoint strides (for example, directQkv) or non-contiguous weights stay unmerged
+		const disjointStride: readonly SectionRun[] = [
+			{
+				buffer: 2,
+				weightOffset: 0,
+				rows: 4,
+				activationOffset: 0,
+				activationStride: 8,
+				activeOffset: 0,
+			},
+			{
+				buffer: 2,
+				weightOffset: 16,
+				rows: 4,
+				activationOffset: 4,
+				activationStride: 4,
+				activeOffset: 16,
+			},
+		]
+		expect(buildSectionRuns(disjointStride, 4, true, 'forward')).toHaveLength(2)
+	})
+
+	it('computes sign alignment and Cautious AdamW masking with 0.25 floor, 1D skip, and unmasked decay', () => {
+		const limits = {
+			...PASS_LIMITS,
+			buffer: 1024 * 1024,
+			binding: 1024 * 1024,
+			groups: 65535,
+		}
+		const bindings = [
+			{ buffer: 2, offset: 0, size: 1024 },
+			{ buffer: 3, offset: 0, size: 1024 },
+			{ buffer: 4, offset: 0, size: 1024 },
+			{ buffer: 5, offset: 0, size: 1024 },
+			{ buffer: 6, offset: 0, size: 1024 },
+		] as const
+		const cautiousStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0.5,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			cautious: true,
+		}
+		const mixedSlots = [
+			{ name: 'blk.0.attn_norm.weight', offset: 0, length: 4, localStep: 1, shape: [4] },
+			{ name: 'blk.0.ffn_norm.weight', offset: 4, length: 4, localStep: 1, shape: [4] },
+			{ name: 'blk.0.attn_q.weight', offset: 8, length: 16, localStep: 1, shape: [4, 4] },
+			{ name: 'blk.0.attn_k.weight', offset: 24, length: 16, localStep: 1, shape: [4, 4] },
+		]
+		const slices = buildAdamWSlices(mixedSlots, cautiousStep)
+		// 1D norms coalesce together without cautious; 2D matrices remain separate per tensor
+		expect(slices).toStrictEqual([
+			{ offset: 0, length: 8, localStep: 1, rate: 1e-2, decay: 0.5 },
+			{ offset: 8, length: 16, localStep: 1, rate: 1e-2, decay: 0.5, cautious: true },
+			{ offset: 24, length: 16, localStep: 1, rate: 1e-2, decay: 0.5, cautious: true },
+		])
+		const passes = buildAdamWPasses(limits, bindings, {
+			total: 40,
+			update: cautiousStep,
+			gradScale: 1,
+			slices,
+		})
+		// norm (0), reduce (1), 1D update (2), then [count(3), tally(4), cautious(5)] x 2
+		expect(passes.map((pass) => pass.parameters[0])).toStrictEqual([0, 1, 2, 3, 4, 5, 3, 4, 5])
+
+		// 1D tensor skips cautious even when cautious: true
+		const normW = Float32Array.of(1, -1, 0.5, 0.25)
+		const normG = Float32Array.of(0.1, 0.2, -0.3, 0.4)
+		const normMStd = Float32Array.of(-0.5, -0.5, 0.5, -0.5)
+		const normVStd = Float32Array.of(0.1, 0.1, 0.1, 0.1)
+		const normWStd = normW.slice()
+		const normMCau = normMStd.slice()
+		const normVCau = normVStd.slice()
+		const normWCau = normW.slice()
+		stepAdamW(
+			normWStd,
+			normG,
+			normMStd,
+			normVStd,
+			{ ...cautiousStep, cautious: false },
+			1,
+			1,
+			1,
+			undefined,
+			[4],
+		)
+		stepAdamW(normWCau, normG, normMCau, normVCau, cautiousStep, 1, 1, 1, undefined, [4])
+		expect(Array.from(normWCau)).toStrictEqual(Array.from(normWStd))
+
+		// Adversarial sub-normal alignment guard: m * g underflows f32 (1e-25 * 1e-25 === 0) yet both positive
+		const subReading = computeParameterReading(
+			{
+				name: 'subnormal',
+				shape: [2, 1],
+				values: Float32Array.of(1, 1),
+				first: Float32Array.of(1e-25, -1e-25),
+				second: Float32Array.of(0, 0),
+			},
+			Float32Array.of(1e-25, 1e-25),
+			{ ...cautiousStep, first: 0.9 },
+			1,
+			1,
+		)
+		expect(subReading.alignment).toBe(0.5)
+
+		// Adversarial nnz = 3 / 192 (< 0.25): share clamped to 0.25 (4x scaling, not 64x)
+		const sparseLen = 192
+		const sparseW = new Float32Array(sparseLen).fill(1)
+		const sparseG = new Float32Array(sparseLen).fill(0)
+		const sparseM = new Float32Array(sparseLen).fill(-1)
+		const sparseV = new Float32Array(sparseLen).fill(0.01)
+		for (let i = 0; i < 3; i += 1) {
+			sparseG[i] = 1
+			sparseM[i] = 1
+		}
+		const sparseReading = computeParameterReading(
+			{ name: 'sparse2d', shape: [12, 16], values: sparseW, first: sparseM, second: sparseV },
+			sparseG,
+			cautiousStep,
+			1,
+			1,
+		)
+		expect(sparseReading.alignment).toBeCloseTo(3 / 192, 12)
+		const sparseWBefore = sparseW.slice()
+		stepAdamW(sparseW, sparseG, sparseM, sparseV, cautiousStep, 1, 1, 1, 'sparse2d', [12, 16])
+		let sparseDeltaSq = 0
+		for (let i = 0; i < sparseLen; i += 1) {
+			const d = (sparseW[i] ?? 0) - (sparseWBefore[i] ?? 0)
+			sparseDeltaSq += d * d
+		}
+		expect(Math.abs(sparseReading.update - Math.sqrt(sparseDeltaSq))).toBeLessThanOrEqual(1e-6)
+		// Opposing elements still receive decoupled weight decay w - w * rate * decay
+		expect(sparseW[10]).toBeCloseTo(1 - 1 * 1e-2 * 0.5, 6)
+		// Aligned elements use 4x scale (1 / 0.25), strictly bounded well below 64x (~1.93)
+		const stepDeltaAligned = 1 - 1 * 1e-2 * 0.5 - (sparseW[0] ?? 1)
+		expect(stepDeltaAligned).toBeCloseTo(
+			(4 * 1e-2 * (1 / 0.1)) / (Math.sqrt(0.01099 / 0.001) + 1e-8),
+			4,
+		)
+		expect(stepDeltaAligned).toBeLessThan(0.15)
+
+		// Adversarial 0% aligned: zero Adam step + unmasked weight decay, zero NaN
+		const zeroW = Float32Array.of(2, -2)
+		const zeroG = Float32Array.of(0.5, -0.5)
+		const zeroM = Float32Array.of(-2, 2)
+		const zeroV = Float32Array.of(0.1, 0.1)
+		const zeroReading = computeParameterReading(
+			{ name: 'zero2d', shape: [2, 1], values: zeroW, first: zeroM, second: zeroV },
+			zeroG,
+			cautiousStep,
+			1,
+			1,
+		)
+		expect(zeroReading.alignment).toBe(0)
+		stepAdamW(zeroW, zeroG, zeroM, zeroV, cautiousStep, 1, 1, 1, 'zero2d', [2, 1])
+		expect(Number.isFinite(zeroW[0]) && Number.isFinite(zeroW[1])).toBe(true)
+		expect(zeroW[0]).toBeCloseTo(2 * (1 - 1e-2 * 0.5), 6)
+		expect(zeroW[1]).toBeCloseTo(-2 * (1 - 1e-2 * 0.5), 6)
+
+		// Poisoned NaN tensor yields NaN alignment and passes isParameterReading
+		const nanReading = computeParameterReading(
+			{
+				name: 'nan2d',
+				shape: [2, 1],
+				values: Float32Array.of(1, 1),
+				first: Float32Array.of(0, 0),
+				second: Float32Array.of(0, 0),
+			},
+			Float32Array.of(Number.NaN, 1),
+			cautiousStep,
+			1,
+			1,
+		)
+		expect(Number.isNaN(nanReading.alignment)).toBe(true)
 	})
 })

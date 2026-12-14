@@ -39,6 +39,8 @@ import type {
 	MatrixLayout,
 	MoEBlock,
 	OptimizerStep,
+	ParameterReading,
+	ParameterScale,
 	ParameterState,
 	PassBank,
 	PDFEncodePagesOptions,
@@ -1196,15 +1198,16 @@ export function isTokenSpan(value: unknown): value is TokenSpan {
 				tokens: isUint32Array,
 				prompt: isPositiveInteger,
 				scale: (candidate): candidate is number => isFiniteNumber(candidate) && candidate !== 0,
+				detailed: isBoolean,
 			},
-			['scale'],
+			['scale', 'detailed'],
 		)(value),
 	)
 }
 
 /**
- * Checks whether a value is a valid `StepReading` record carrying a finite loss and positive scored
- * token count.
+ * Checks whether a value is a valid `StepReading` record carrying a finite loss, positive scored
+ * token count, and optional per-token cross-entropy losses matching `count`.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `StepReading`; false otherwise
@@ -1215,7 +1218,57 @@ export function isTokenSpan(value: unknown): value is TokenSpan {
  * ```
  */
 export function isStepReading(value: unknown): value is StepReading {
-	return holds(() => recordOf({ loss: isFiniteNumber, count: isPositiveInteger })(value))
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					loss: isFiniteNumber,
+					count: isPositiveInteger,
+					losses: isFloat32Array,
+				},
+				['losses'],
+			)(value)
+		) {
+			return false
+		}
+		return (
+			value.losses === undefined ||
+			(value.losses.length === value.count &&
+				value.losses.every((entry) => isFiniteNumber(entry) && entry >= 0))
+		)
+	})
+}
+
+/**
+ * Checks whether a value is a valid `ParameterScale` record carrying optional non-negative finite
+ * rate and decay multipliers.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ParameterScale`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isParameterScale({ rate: 2, decay: 0 }) // true
+ * ```
+ */
+export function isParameterScale(value: unknown): value is ParameterScale {
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					rate: isFiniteNumber,
+					decay: isFiniteNumber,
+				},
+				['rate', 'decay'],
+			)(value)
+		) {
+			return false
+		}
+		return (
+			(value.rate === undefined || value.rate >= 0) &&
+			(value.decay === undefined || value.decay >= 0)
+		)
+	})
 }
 
 /**
@@ -1231,21 +1284,33 @@ export function isStepReading(value: unknown): value is StepReading {
  * ```
  */
 export function isOptimizerStep(value: unknown): value is OptimizerStep {
-	return holds(() =>
-		recordOf(
-			{
-				step: isPositiveInteger,
-				rate: isFiniteNumber,
-				decay: isFiniteNumber,
-				first: isFiniteNumber,
-				second: isFiniteNumber,
-				epsilon: isPositiveNumber,
-				clip: isFiniteNumber,
-				scale: isPositiveNumber,
-			},
-			['scale'],
-		)(value),
-	)
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					step: isPositiveInteger,
+					rate: isFiniteNumber,
+					decay: isFiniteNumber,
+					first: isFiniteNumber,
+					second: isFiniteNumber,
+					epsilon: isPositiveNumber,
+					clip: isFiniteNumber,
+					scale: isPositiveNumber,
+					parameters: isRecord,
+					cautious: isBoolean,
+				},
+				['scale', 'parameters', 'cautious'],
+			)(value)
+		) {
+			return false
+		}
+		const parameters = value.parameters
+		if (parameters === undefined) {
+			return true
+		}
+		const entries = Object.entries(parameters)
+		return entries.every(([key, entry]) => isNonEmptyString(key) && isParameterScale(entry))
+	})
 }
 
 /**
@@ -1286,6 +1351,38 @@ export function isParameterState(value: unknown): value is ParameterState {
 			value.second.every(Number.isFinite)
 		)
 	})
+}
+
+/**
+ * Checks whether a value is a valid `ParameterReading` record carrying a parameter name, positive
+ * shape dimensions, non-negative diagnostic metrics (`NaN` and `+Infinity` allowed to report
+ * poisoned tensors), and an optional `[0, 1]` sign `alignment`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ParameterReading`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isParameterReading({ name: 'output_norm.weight', shape: [2], gradient: 0.1, peak: 0.05, weight: 1.4, update: 0.002, alignment: 0.5 }) // true
+ * ```
+ */
+export function isParameterReading(value: unknown): value is ParameterReading {
+	return holds(
+		() =>
+			recordOf(
+				{
+					name: isNonEmptyString,
+					shape: arrayOf(isPositiveInteger),
+					gradient: (candidate): candidate is number => isNumber(candidate) && !(candidate < 0),
+					peak: (candidate): candidate is number => isNumber(candidate) && !(candidate < 0),
+					weight: (candidate): candidate is number => isNumber(candidate) && !(candidate < 0),
+					update: (candidate): candidate is number => isNumber(candidate) && !(candidate < 0),
+					alignment: (candidate): candidate is number =>
+						isNumber(candidate) && !(candidate < 0) && !(candidate > 1),
+				},
+				['alignment'],
+			)(value) && value.shape.length > 0,
+	)
 }
 
 /**
@@ -1390,7 +1487,10 @@ export function isMaskInterface(value: unknown): value is MaskInterface {
 			return false
 		}
 		const force = Reflect.get(value, 'force')
-		return force === undefined || isFunction(force)
+		const bitset = Reflect.get(value, 'bitset')
+		return (
+			(force === undefined || isFunction(force)) && (bitset === undefined || isFunction(bitset))
+		)
 	})
 }
 

@@ -1,5 +1,5 @@
 import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
-import { captureError } from '@orkestrel/test'
+import { captureError, invokeUnchecked } from '@orkestrel/test'
 import {
 	Backbone,
 	compileSchemaGrammar,
@@ -35,6 +35,14 @@ import {
 
 const LLAMA_BASE = buildTinyBase()
 const HYBRID_BASE = buildTinyHybridBase()
+
+const NO_BITSET_MASK = {
+	clear: () => ({ key: '0', accepted: false, free: false }),
+	mask: (_state: unknown, logits: Float32Array) => {
+		logits.fill(0)
+	},
+	advance: (state: { key: string; accepted: boolean; free: boolean }) => state,
+}
 
 describe('SpanMask', () => {
 	it('validates constructor options and exposes readonly configuration properties', () => {
@@ -344,5 +352,40 @@ describe('SpanMask', () => {
 		expect(isInferError(aborted) && aborted.code).toBe('ABORT')
 		expect(forcedState.advanced).toStrictEqual([10])
 		expect(scheduler.stats().active).toBe(0)
+	})
+
+	it('returns undefined bitsets while free, 1-hot bitsets when forcing open, and delegates in inner phase', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary,
+		})
+		const gated = createSpanMask({ inner, open: [10, 11], limit: 1 })
+		const s0 = gated.clear()
+		expect(gated.bitset(s0, vocabulary)).toBeUndefined()
+
+		const forcedOpen = gated.advance(s0, 99)
+		expect(forcedOpen.free).toBe(false)
+		const hot0 = gated.bitset(forcedOpen, vocabulary)
+		expect(hot0).toBeInstanceOf(Uint32Array)
+		expect((hot0?.[10 >>> 5] ?? 0) & (1 << (10 & 31))).not.toBe(0)
+		expect((hot0?.[11 >>> 5] ?? 0) & (1 << (11 & 31))).toBe(0)
+
+		const afterFirst = gated.advance(forcedOpen, 10)
+		const inInner = gated.advance(afterFirst, 11)
+		expect(inInner.phase).toBe('inner')
+		expect(gated.bitset(inInner, vocabulary)).toStrictEqual(inner.bitset(inner.clear(), vocabulary))
+
+		const delegatedEmpty = createSpanMask({ inner: NO_BITSET_MASK, open: [10], limit: 0 })
+		const innerOnly = delegatedEmpty.advance(delegatedEmpty.clear(), 10)
+		expect(delegatedEmpty.bitset(innerOnly, vocabulary)).toBeUndefined()
+
+		expect(captureError(() => gated.bitset(s0, -1))).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => invokeUnchecked(gated, gated.bitset, [{ key: 'bad' }, vocabulary])),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
 	})
 })

@@ -79,6 +79,17 @@ describe('isBackwardRequest', () => {
 					command: 'accumulate',
 					input: { example: { tokens: Uint32Array.of(1, 2, 3, 4), prompt: 2 } },
 				},
+				{
+					id: 11,
+					command: 'batch',
+					input: {
+						examples: [
+							{ tokens: Uint32Array.of(1, 2, 3, 4), prompt: 2 },
+							{ tokens: Uint32Array.of(2, 3, 4, 5), prompt: 1, scale: 0.5 },
+						],
+					},
+				},
+				{ id: 12, command: 'batch', input: { examples: [] } },
 				{ id: 4, command: 'step', input: { update: UPDATE } },
 				{ id: 5, command: 'snapshot', input: {} },
 				{ id: 6, command: 'restore', input: { states: [STATE] } },
@@ -103,6 +114,8 @@ describe('isBackwardRequest', () => {
 				{ id: 1, command: 'abort', input: { target: 0 } },
 				{ id: 1, command: 'step', input: { update: { ...UPDATE, step: '1' } } },
 				{ id: 1, command: 'accumulate', input: { example: { tokens: [1, 2], prompt: 1 } } },
+				{ id: 1, command: 'batch', input: { examples: [{ tokens: [1, 2], prompt: 1 }] } },
+				{ id: 1, command: 'batch', input: { examples: 'bad' } },
 				{ id: 1, command: 'restore', input: { states: [{ ...STATE, values: [0] }] } },
 				{ id: 1, command: 'configure', input: { plan: { mode: 'other' } } },
 				{ command: 'destroy', input: {} },
@@ -117,6 +130,15 @@ describe('isBackwardReply', () => {
 			[
 				{ id: 1, outcome: 'value' },
 				{ id: 2, outcome: 'value', value: { loss: 1.5, count: 4 } },
+				{
+					id: 7,
+					outcome: 'value',
+					value: [
+						{ loss: 1.5, count: 4 },
+						{ loss: 0.75, count: 2 },
+					],
+				},
+				{ id: 8, outcome: 'value', value: [] },
 				{ id: 3, outcome: 'value', value: 0.25 },
 				{ id: 4, outcome: 'value', value: [STATE] },
 				{ id: 5, outcome: 'fault', fault: { code: 'ABORT', message: 'stopped' } },
@@ -137,6 +159,7 @@ describe('isBackwardReply', () => {
 				{ id: 1, outcome: 'answer' },
 				{ id: 1, outcome: 'value', value: Number.NaN },
 				{ id: 1, outcome: 'value', value: 'loss' },
+				{ id: 1, outcome: 'value', value: [{ loss: 1.5, count: 0 }] },
 				{ id: 1, outcome: 'value', value: [{ ...STATE, shape: 'wide' }] },
 				{ id: 1, outcome: 'fault', fault: { code: 'LOST', message: 'gone' } },
 				{ id: 1, outcome: 'fault', fault: { code: 'ABORT' } },

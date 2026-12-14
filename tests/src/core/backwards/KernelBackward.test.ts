@@ -1,14 +1,19 @@
 import { requireValue } from '@orkestrel/test'
+import type { OptimizerStep } from '@src/core'
 import {
 	Adapter,
 	computeMemoryLayout,
+	computeParameterReading,
 	createKernelBackward,
 	createKernelForward,
 	DELTA_WY_CHUNK,
 	digestBytes,
 	isAdapterOptions,
 	isInferError,
+	isOptimizerStep,
+	isParameterReading,
 	isSectionOptions,
+	isStepReading,
 	isTokenSpan,
 	KernelBackward,
 	Section,
@@ -748,4 +753,494 @@ describe('KernelBackward', () => {
 			)
 		},
 	)
+
+	it('matches sequential accumulate across KernelBackward.batch, handles empty [], validates spans, and honors AbortSignal', async () => {
+		const base = buildTinyBase()
+		const seq = await createConfiguredBackward(base, 16, {
+			mode: 'adapter',
+			segment: 64,
+			adapter: { rank: 4, alpha: 8, seed: 11 },
+		})
+		const bat = await createConfiguredBackward(base, 16, {
+			mode: 'adapter',
+			segment: 64,
+			adapter: { rank: 4, alpha: 8, seed: 11 },
+		})
+		onTestFinished(async () => {
+			await seq.backward.destroy()
+			await seq.options.executor.destroy()
+			await bat.backward.destroy()
+			await bat.options.executor.destroy()
+		})
+
+		expect(await bat.backward.batch([])).toStrictEqual([])
+
+		const firstSpan = LLAMA_SPAN
+		const secondSpan = {
+			tokens: Uint32Array.from(LLAMA_SPAN.tokens, (id, idx) => (id + idx + 1) % 16),
+			prompt: 2,
+			scale: 0.75,
+		}
+		const spans = [firstSpan, secondSpan]
+		await seq.backward.zero()
+		await bat.backward.zero()
+		const seqReadings = [
+			await seq.backward.accumulate(firstSpan),
+			await seq.backward.accumulate(secondSpan),
+		]
+		const batReadings = await bat.backward.batch(spans)
+		expect(batReadings).toStrictEqual(seqReadings)
+
+		const optStep = {
+			step: 1,
+			rate: 1e-3,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		expect(await bat.backward.step(optStep)).toBe(await seq.backward.step(optStep))
+		expect(
+			matchesParameterSnapshots(await bat.backward.snapshot(), await seq.backward.snapshot()),
+		).toBe(true)
+
+		await expect(
+			bat.backward.batch([{ tokens: Uint32Array.of(1, 2, 3, 4), prompt: 4 }]),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		const controller = new AbortController()
+		controller.abort('stop')
+		await expect(bat.backward.batch(spans, controller.signal)).rejects.toMatchObject({
+			code: 'ABORT',
+		})
+	})
+
+	it(
+		'clamps segment to active FORWARD_CHUNK so limit=1024 segment=1024 preserves base weights and matches segment=64 on token_embd.weight',
+		{ timeout: 60_000 },
+		async () => {
+			const base = buildTinyBase()
+			const section = {
+				targets: [
+					'token_embd',
+					'attn_norm',
+					'attn_q',
+					'attn_k',
+					'attn_v',
+					'attn_output',
+					'ffn_norm',
+					'ffn_gate',
+					'ffn_up',
+					'ffn_down',
+					'output_norm',
+				],
+			} as const
+			const longSpan = {
+				tokens: Uint32Array.from({ length: 1024 }, (_, i) => (i * 37 + 7) % 264),
+				prompt: 16,
+			}
+			const clampRun = await createConfiguredBackward(base, 1024, {
+				mode: 'section',
+				segment: 1024,
+				section,
+			})
+			const refRun = await createConfiguredBackward(base, 1024, {
+				mode: 'section',
+				segment: 64,
+				section,
+			})
+			onTestFinished(async () => {
+				await clampRun.backward.destroy()
+				await clampRun.options.executor.destroy()
+				await refRun.backward.destroy()
+				await refRun.options.executor.destroy()
+			})
+			const weightsOffset = computeMemoryLayout(clampRun.options.context.architecture, 1024).weights
+			const beforeDigest = await digestBytes(
+				new Uint8Array(clampRun.options.context.memory.buffer.slice(weightsOffset)),
+			)
+			await clampRun.backward.zero()
+			await refRun.backward.zero()
+			const clampRead = await clampRun.backward.accumulate(longSpan)
+			const refRead = await refRun.backward.accumulate(longSpan)
+			const afterDigest = await digestBytes(
+				new Uint8Array(clampRun.options.context.memory.buffer.slice(weightsOffset)),
+			)
+			expect(afterDigest).toBe(beforeDigest)
+			expect(clampRead.count).toBe(refRead.count)
+			expect(Math.abs(clampRead.loss - refRead.loss)).toBeLessThanOrEqual(1e-5)
+
+			const optStep = {
+				step: 1,
+				rate: 1e-2,
+				decay: 0,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			}
+			await clampRun.backward.step(optStep)
+			await refRun.backward.step(optStep)
+			const clampSnap = await clampRun.backward.snapshot()
+			const refSnap = await refRun.backward.snapshot()
+			expect(clampSnap.length).toBe(refSnap.length)
+			expect(clampSnap.some((entry) => entry.name === 'token_embd.weight')).toBe(true)
+			for (let i = 0; i < refSnap.length; i += 1) {
+				const clamped = requireValue(clampSnap[i], 'clamped snapshot entry')
+				const reference = requireValue(refSnap[i], 'reference snapshot entry')
+				expect(clamped.name).toBe(reference.name)
+				let maxDiff = 0
+				for (let j = 0; j < reference.first.length; j += 1) {
+					maxDiff = Math.max(maxDiff, Math.abs((clamped.first[j] ?? 0) - (reference.first[j] ?? 0)))
+				}
+				expect(maxDiff, `${clamped.name} segment=1024 vs 64 maxDiff`).toBeLessThanOrEqual(1e-5)
+			}
+		},
+	)
+
+	it('computes non-mutating ParameterReading telemetry via measure() matching exact step deltas and opt-in detailed per-token losses', async () => {
+		expect(
+			isParameterReading({
+				name: 'w',
+				shape: [2, 3],
+				gradient: 0.5,
+				peak: 0.3,
+				weight: 2,
+				update: 0.01,
+			}),
+		).toBe(true)
+		expect(
+			isParameterReading({
+				name: 'poisoned',
+				shape: [2],
+				gradient: Number.NaN,
+				peak: Number.POSITIVE_INFINITY,
+				weight: 1,
+				update: Number.NaN,
+			}),
+		).toBe(true)
+		expect(
+			isParameterReading({
+				name: 'neg',
+				shape: [2],
+				gradient: -0.1,
+				peak: 0.1,
+				weight: 1,
+				update: 0,
+			}),
+		).toBe(false)
+		expect(isTokenSpan({ tokens: Uint32Array.of(1, 2, 3), prompt: 1, detailed: true })).toBe(true)
+		expect(isStepReading({ loss: 1.2, count: 2, losses: Float32Array.of(1.0, 1.4) })).toBe(true)
+		expect(isStepReading({ loss: 1.2, count: 2, losses: Float32Array.of(1.0) })).toBe(false)
+		expect(isStepReading({ loss: 1.2, count: 2, losses: Float32Array.of(-0.1, 2.5) })).toBe(false)
+
+		const helperState = {
+			name: 'test.weight',
+			shape: [4],
+			values: Float32Array.of(1, -2, 0.5, 0.25),
+			first: Float32Array.of(0.1, -0.2, 0.05, 0),
+			second: Float32Array.of(0.01, 0.04, 0.0025, 0.001),
+		}
+		const helperGrad = Float32Array.of(0.5, -1.5, 0.25, 0)
+		const optUpdate = {
+			step: 3,
+			rate: 1e-2,
+			decay: 0.1,
+			first: 0.9,
+			second: 0.99,
+			epsilon: 1e-8,
+			clip: 1,
+			scale: 0.5,
+		}
+		const clipScale = 0.75
+		const computed = computeParameterReading(helperState, helperGrad, optUpdate, clipScale, 3)
+		expect(computed.peak).toBeCloseTo(1.5 * 0.5, 12)
+		const refBefore = helperState.values.slice()
+		const afterValues = helperState.values.slice()
+		const afterFirst = helperState.first.slice()
+		const afterSecond = helperState.second.slice()
+		const { stepAdamW } = await import('@src/core')
+		stepAdamW(afterValues, helperGrad, afterFirst, afterSecond, optUpdate, 0.5, clipScale, 3)
+		let expectedDeltaSq = 0
+		for (let i = 0; i < afterValues.length; i += 1) {
+			const diff = (afterValues[i] ?? 0) - (refBefore[i] ?? 0)
+			expectedDeltaSq += diff * diff
+		}
+		expect(computed.update).toBeCloseTo(Math.sqrt(expectedDeltaSq), 12)
+
+		const base = buildTinyBase()
+		const { backward, options } = await createConfiguredBackward(base, 16, {
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 2, alpha: 4, seed: 7 },
+		})
+		onTestFinished(async () => {
+			await backward.destroy()
+			await options.executor.destroy()
+		})
+		await backward.zero()
+		const plain = await backward.accumulate(LLAMA_SPAN)
+		expect(plain.losses).toBeUndefined()
+		await backward.zero()
+		const detailed = await backward.accumulate({ ...LLAMA_SPAN, scale: 0.5, detailed: true })
+		const losses = requireValue(detailed.losses, 'detailed token losses')
+		expect(losses.length).toBe(detailed.count)
+		const meanLoss = losses.reduce((sum, entry) => sum + entry, 0) / Math.max(1, losses.length)
+		expect(Math.abs(meanLoss * 0.5 - detailed.loss)).toBeLessThanOrEqual(1e-6)
+
+		const snapBefore = await backward.snapshot()
+		const stepUpdate = {
+			step: 1,
+			rate: 5e-3,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0.2,
+			scale: 0.5,
+		}
+		const measured = await backward.measure(stepUpdate)
+		const snapAfterMeasure = await backward.snapshot()
+		expect(matchesParameterSnapshots(snapBefore, snapAfterMeasure)).toBe(true)
+		expect(measured).toHaveLength(snapBefore.length)
+		const globalNorm = await backward.step(stepUpdate)
+		const snapAfterStep = await backward.snapshot()
+		let sumSq = 0
+		for (let t = 0; t < measured.length; t += 1) {
+			const m = requireValue(measured[t], 'measured reading')
+			const before = requireValue(snapBefore[t], 'before snapshot')
+			const after = requireValue(snapAfterStep[t], 'after snapshot')
+			expect(m.name).toBe(before.name)
+			expect(isParameterReading(m)).toBe(true)
+			sumSq += m.gradient * m.gradient
+			let actualUpdateSq = 0
+			for (let i = 0; i < before.values.length; i += 1) {
+				const d = (after.values[i] ?? 0) - (before.values[i] ?? 0)
+				actualUpdateSq += d * d
+			}
+			expect(Math.abs(m.update - Math.sqrt(actualUpdateSq))).toBeLessThanOrEqual(1e-6)
+		}
+		expect(Math.abs(Math.sqrt(sumSq) - globalNorm)).toBeLessThanOrEqual(1e-6)
+
+		// Per-tensor LoRA+ scaling & weight freeze through OptimizerStep.parameters
+		const loraPairBase = buildTinyBase()
+		const loraScaleSetup = await createConfiguredBackward(loraPairBase, 16, {
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'attn_v'], seed: 13 },
+		})
+		onTestFinished(async () => {
+			await loraScaleSetup.backward.destroy()
+			await loraScaleSetup.options.executor.destroy()
+		})
+		await loraScaleSetup.backward.zero()
+		await loraScaleSetup.backward.accumulate(LLAMA_SPAN)
+		const beforeLoraScale = await loraScaleSetup.backward.snapshot()
+		const qA = requireValue(
+			beforeLoraScale.find((s) => s.name === 'blk.0.attn_q.weight.lora_a'),
+			'lora_a',
+		)
+		const qB = requireValue(
+			beforeLoraScale.find((s) => s.name === 'blk.0.attn_q.weight.lora_b'),
+			'lora_b',
+		)
+		const vA = requireValue(
+			beforeLoraScale.find((s) => s.name === 'blk.0.attn_v.weight.lora_a'),
+			'frozen lora_a',
+		)
+		const unknownUpdate = {
+			step: 1,
+			rate: 1e-3,
+			decay: 0.1,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			parameters: { 'blk.99.missing.weight.lora_a': { rate: 2 } },
+		}
+		await expect(loraScaleSetup.backward.measure(unknownUpdate)).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await expect(loraScaleSetup.backward.step(unknownUpdate)).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			matchesParameterSnapshots(beforeLoraScale, await loraScaleSetup.backward.snapshot()),
+		).toBe(true)
+
+		const loraPlusUpdate = {
+			step: 1,
+			rate: 1e-3,
+			decay: 0.1,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			parameters: {
+				[qB.name]: { rate: 8, decay: 0 },
+				[vA.name]: { rate: 0 },
+			},
+		}
+		expect(isOptimizerStep(loraPlusUpdate)).toBe(true)
+		const loraMeasured = await loraScaleSetup.backward.measure(loraPlusUpdate)
+		await loraScaleSetup.backward.step(loraPlusUpdate)
+		const afterLoraScale = await loraScaleSetup.backward.snapshot()
+		for (let t = 0; t < loraMeasured.length; t += 1) {
+			const m = requireValue(loraMeasured[t], 'lora measured')
+			const before = requireValue(beforeLoraScale[t], 'lora before')
+			const after = requireValue(afterLoraScale[t], 'lora after')
+			let deltaSq = 0
+			for (let i = 0; i < before.values.length; i += 1) {
+				const d = (after.values[i] ?? 0) - (before.values[i] ?? 0)
+				deltaSq += d * d
+			}
+			expect(Math.abs(m.update - Math.sqrt(deltaSq))).toBeLessThanOrEqual(1e-6)
+		}
+		const afterFrozenVA = requireValue(
+			afterLoraScale.find((s) => s.name === vA.name),
+			'frozen vA after step',
+		)
+		expect(Array.from(afterFrozenVA.values)).toStrictEqual(Array.from(vA.values))
+		const afterQA = requireValue(
+			afterLoraScale.find((s) => s.name === qA.name),
+			'unscaled qA after step',
+		)
+		const afterQB = requireValue(
+			afterLoraScale.find((s) => s.name === qB.name),
+			'scaled qB after step',
+		)
+		expect(afterQA.values.some((val, i) => val !== qA.values[i])).toBe(true)
+		expect(afterQB.values.some((val, i) => val !== qB.values[i])).toBe(true)
+
+		// Section + LISA mode: valid inactive LISA key silently skipped; unknown key refused atomically
+		const lisaBase = buildTinyBase()
+		const lisaSetup = await createConfiguredBackward(lisaBase, 16, {
+			mode: 'section',
+			segment: 4,
+			section: {
+				layers: [0, 1],
+				targets: ['attn_q'],
+				blocks: 1,
+				interval: 2,
+				norms: false,
+			},
+		})
+		onTestFinished(async () => {
+			await lisaSetup.backward.destroy()
+			await lisaSetup.options.executor.destroy()
+		})
+		await lisaSetup.backward.zero()
+		await lisaSetup.backward.accumulate(LLAMA_SPAN)
+		const lisaBefore = await lisaSetup.backward.snapshot()
+		const activeKey = requireValue(lisaBefore[0]?.name, 'active LISA key')
+		const inactiveKey =
+			activeKey === 'blk.0.attn_q.weight' ? 'blk.1.attn_q.weight' : 'blk.0.attn_q.weight'
+		await expect(
+			lisaSetup.backward.step({
+				step: 1,
+				rate: 1e-3,
+				decay: 0.01,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+				parameters: { 'blk.0.ffn_gate.weight': { rate: 2 } },
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(matchesParameterSnapshots(lisaBefore, await lisaSetup.backward.snapshot())).toBe(true)
+		await expect(
+			lisaSetup.backward.step({
+				step: 1,
+				rate: 1e-3,
+				decay: 0.01,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+				parameters: { [inactiveKey]: { rate: 4 }, [activeKey]: { rate: 0 } },
+			}),
+		).resolves.toBeGreaterThanOrEqual(0)
+		const lisaAfter = await lisaSetup.backward.snapshot()
+		expect(Array.from(requireValue(lisaAfter[0], 'lisa frozen').values)).toStrictEqual(
+			Array.from(requireValue(lisaBefore[0], 'lisa before').values),
+		)
+
+		// Cautious AdamW across mixed 1D norms + 2D section matrices + invalid cautious refusal
+		const baseCau = buildTinyBase()
+		const setupStd = await createConfiguredBackward(baseCau, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_norm', 'attn_q'], norms: true },
+		})
+		const setupCau = await createConfiguredBackward(baseCau, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_norm', 'attn_q'], norms: true },
+		})
+		onTestFinished(async () => {
+			await setupStd.backward.destroy()
+			await setupStd.options.executor.destroy()
+			await setupCau.backward.destroy()
+			await setupCau.options.executor.destroy()
+		})
+		const badCautious: OptimizerStep = {
+			step: 1,
+			rate: 1e-3,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+			cautious: true,
+		}
+		Reflect.set(badCautious, 'cautious', 'yes')
+		await expect(setupCau.backward.step(badCautious)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		for (let stepIdx = 1; stepIdx <= 2; stepIdx += 1) {
+			await setupStd.backward.zero()
+			await setupCau.backward.zero()
+			await setupStd.backward.accumulate(LLAMA_SPAN)
+			await setupCau.backward.accumulate(LLAMA_SPAN)
+			const cauUpdate: OptimizerStep = {
+				step: stepIdx,
+				rate: 2e-3,
+				decay: 0.05,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+				cautious: true,
+			}
+			const readingCau = await setupCau.backward.measure(cauUpdate)
+			const beforeCau = await setupCau.backward.snapshot()
+			await setupStd.backward.step({ ...cauUpdate, cautious: false })
+			await setupCau.backward.step(cauUpdate)
+			const afterCau = await setupCau.backward.snapshot()
+			for (let t = 0; t < readingCau.length; t += 1) {
+				const r = requireValue(readingCau[t], 'cautious reading')
+				const b = requireValue(beforeCau[t], 'cautious before')
+				const a = requireValue(afterCau[t], 'cautious after')
+				expect(r.alignment).toBeGreaterThanOrEqual(0)
+				expect(r.alignment).toBeLessThanOrEqual(1)
+				expect(a.values.every(Number.isFinite)).toBe(true)
+				let deltaSq = 0
+				for (let i = 0; i < b.values.length; i += 1) {
+					const d = (a.values[i] ?? 0) - (b.values[i] ?? 0)
+					deltaSq += d * d
+				}
+				expect(Math.abs(r.update - Math.sqrt(deltaSq))).toBeLessThanOrEqual(1e-6)
+			}
+		}
+		const afterStd = await setupStd.backward.snapshot()
+		const afterCau = await setupCau.backward.snapshot()
+		const normStd = requireValue(
+			afterStd.find((s) => s.shape.length === 1),
+			'std 1d norm',
+		)
+		const normCau = requireValue(
+			afterCau.find((s) => s.shape.length === 1),
+			'cau 1d norm',
+		)
+		expect(Array.from(normCau.values)).toStrictEqual(Array.from(normStd.values))
+	})
 })

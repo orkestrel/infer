@@ -87,7 +87,17 @@ export class GraphicsEncoder implements EncoderInterface {
 	readonly #positionTable: Float32Array
 	readonly #patchScratch: Float32Array
 	readonly #encodes = new Set<Promise<ImageEmbedding>>()
+	readonly #prepCache = new Map<
+		string,
+		{
+			readonly passes: readonly VisionPassDispatch[]
+			readonly ends: readonly number[]
+			readonly positions: Float32Array<ArrayBuffer>
+			readonly angles: Float32Array<ArrayBuffer>
+		}
+	>()
 	#statements: Promise<VisionStatementMap> | undefined
+	#lastAnglesKey: string | undefined
 	#destroyed = false
 
 	/**
@@ -323,6 +333,8 @@ export class GraphicsEncoder implements EncoderInterface {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		await Promise.allSettled(Array.from(this.#encodes))
+		this.#prepCache.clear()
+		this.#lastAnglesKey = undefined
 		await this.#session.destroy()
 		this.#stateBuffer.destroy()
 		for (const buffer of this.#weightBuffers) buffer.destroy()
@@ -408,19 +420,21 @@ export class GraphicsEncoder implements EncoderInterface {
 		}
 	}
 
-	async #encode(
-		prior: ReadonlyArray<Promise<unknown>>,
-		image: ImageTensor,
-		signal: AbortSignal | undefined,
-	): Promise<ImageEmbedding> {
-		await Promise.allSettled(prior)
-		this.#check(signal)
+	// Returns cached pass schedule, position table, and rotary angles for a `(columns, rows)` grid.
+	#prepareGrid(
+		key: string,
+		columns: number,
+		rows: number,
+	): {
+		readonly passes: readonly VisionPassDispatch[]
+		readonly ends: readonly number[]
+		readonly positions: Float32Array<ArrayBuffer>
+		readonly angles: Float32Array<ArrayBuffer>
+	} {
+		const cached = this.#prepCache.get(key)
+		if (cached !== undefined) return cached
 		const projector = this.#projector
-		const { dimension, heads, patch, merge, projection } = projector
-		const columns = image.grid.width / patch
-		const rows = image.grid.height / patch
-		const count = columns * rows
-		const tokens = count / (merge * merge)
+		const { dimension, heads, merge } = projector
 		const plan = planVisionPasses({
 			projector,
 			weights: this.#weights,
@@ -434,13 +448,6 @@ export class GraphicsEncoder implements EncoderInterface {
 			...plan.blocks.flat(),
 			...plan.head,
 		]
-		const statements = await this.#prepare()
-		this.#check(signal)
-
-		writePatchRows(this.#patchScratch, 0, image, projector)
-		const positions = computePatchPositions(this.#positionTable, 0, projector, columns, rows)
-		const angles = computePatchAngles(dimension / heads, columns, rows, merge)
-
 		// Each flush holds up to 6 blocks, the stem before the first and the head after the last.
 		const sizes = plan.blocks.map((block) => block.length)
 		const chunks = Math.max(1, Math.ceil(sizes.length / 6))
@@ -449,6 +456,43 @@ export class GraphicsEncoder implements EncoderInterface {
 				? passes.length
 				: plan.stem.length + sizes.slice(0, (chunk + 1) * 6).reduce((sum, size) => sum + size, 0),
 		)
+		const built = {
+			passes,
+			ends,
+			positions: computePatchPositions(this.#positionTable, 0, projector, columns, rows),
+			angles: computePatchAngles(dimension / heads, columns, rows, merge),
+		}
+		if (this.#prepCache.size >= 16) {
+			const oldest = this.#prepCache.keys().next().value
+			if (oldest !== undefined) this.#prepCache.delete(oldest)
+		}
+		this.#prepCache.set(key, built)
+		return built
+	}
+
+	async #encode(
+		prior: ReadonlyArray<Promise<unknown>>,
+		image: ImageTensor,
+		signal: AbortSignal | undefined,
+	): Promise<ImageEmbedding> {
+		await Promise.allSettled(prior)
+		this.#check(signal)
+		const projector = this.#projector
+		const { patch, merge, projection } = projector
+		const columns = image.grid.width / patch
+		const rows = image.grid.height / patch
+		const count = columns * rows
+		const tokens = count / (merge * merge)
+		const statements = await this.#prepare()
+		this.#check(signal)
+
+		const key = `${columns}x${rows}`
+		const prep = this.#prepareGrid(key, columns, rows)
+
+		writePatchRows(this.#patchScratch, 0, image, projector)
+
+		const { passes, ends, positions, angles } = prep
+		const writeAngles = this.#lastAnglesKey !== key
 		const batch = this.#session.batch()
 		try {
 			batch.write(
@@ -456,7 +500,7 @@ export class GraphicsEncoder implements EncoderInterface {
 				this.#patchScratch.subarray(0, count * 3 * patch * patch),
 			)
 			batch.write({ buffer: this.#stateBuffer, offset: 4 * this.#layout.attended }, positions)
-			batch.write({ buffer: this.#anglesBuffer }, angles)
+			if (writeAngles) batch.write({ buffer: this.#anglesBuffer }, angles)
 			for (const [chunk, end] of ends.entries()) {
 				if (chunk > 0) {
 					batch.flush()
@@ -467,6 +511,7 @@ export class GraphicsEncoder implements EncoderInterface {
 			}
 			const output = batch.read(this.#stateBuffer, 4 * this.#layout.output, 4 * tokens * projection)
 			const [, bytes] = await Promise.all([batch.execute(signal), output])
+			this.#lastAnglesKey = key
 			const values = new Float32Array(bytes)
 			return {
 				grid: image.grid,
@@ -474,6 +519,7 @@ export class GraphicsEncoder implements EncoderInterface {
 				digest: await digestBytes(new Uint8Array(values.buffer)),
 			}
 		} catch (cause) {
+			this.#lastAnglesKey = undefined
 			if (!batch.submitted) batch.abort()
 			throw wrapWGSLError(cause)
 		}

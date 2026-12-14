@@ -19,12 +19,22 @@ import { availableParallelism, totalmem } from 'node:os'
 export function collectBackwardBuffers(value: BackwardValue | undefined): readonly ArrayBuffer[] {
 	if (value === undefined || isNumber(value)) return []
 	const arrays: readonly Float32Array[] = isArray(value)
-		? value.flatMap((state) => [state.values, state.first, state.second])
-		: 'pairs' in value
-			? value.pairs.flatMap((pair) => [pair.down, pair.up])
-			: 'entries' in value
-				? value.entries.map((entry) => entry.values)
-				: []
+		? value.flatMap((item) =>
+				'values' in item
+					? [item.values, item.first, item.second]
+					: 'losses' in item && item.losses !== undefined
+						? [item.losses]
+						: [],
+			)
+		: 'losses' in value
+			? value.losses === undefined
+				? []
+				: [value.losses]
+			: 'pairs' in value
+				? value.pairs.flatMap((pair) => [pair.down, pair.up])
+				: 'entries' in value
+					? value.entries.map((entry) => entry.values)
+					: []
 	return [...new Set(arrays.map((array) => array.buffer))].filter(isArrayBuffer)
 }
 

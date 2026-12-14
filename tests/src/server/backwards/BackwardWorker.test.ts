@@ -91,6 +91,26 @@ describe('BackwardWorker', { timeout: 30_000 }, () => {
 		})
 		expect((await configured)[0]).toStrictEqual({ id: 1, outcome: 'value' })
 
+		const emptyBatch = once(port2, 'message')
+		port2.postMessage({ id: 10, command: 'batch', input: { examples: [] } })
+		expect((await emptyBatch)[0]).toStrictEqual({ id: 10, outcome: 'value', value: [] })
+
+		const wireBatch = once(port2, 'message')
+		port2.postMessage({
+			id: 11,
+			command: 'batch',
+			input: { examples: [SPAN, { ...SPAN, scale: 0.5 }] },
+		})
+		const [batchReply] = await wireBatch
+		expect(batchReply).toMatchObject({
+			id: 11,
+			outcome: 'value',
+			value: [
+				{ count: SPAN.tokens.length - SPAN.prompt },
+				{ count: SPAN.tokens.length - SPAN.prompt },
+			],
+		})
+
 		const wireDestroyed = once(port2, 'message')
 		port2.postMessage({ id: 2, command: 'destroy', input: {} })
 		expect((await wireDestroyed)[0]).toStrictEqual({ id: 2, outcome: 'value' })

@@ -2058,6 +2058,7 @@ export async function createGraphicsBackward(
 					'length' in value,
 			),
 			base: optionalOption(isString),
+			cap: optionalOption(isNumber),
 			device: optionalOption(
 				(value): value is GPUDevice =>
 					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
@@ -2080,6 +2081,10 @@ export async function createGraphicsBackward(
 					cause,
 				})
 			},
+			check: (candidate) => {
+				if (candidate.cap !== undefined)
+					checkCount(candidate.cap, 'A graphics backward engine', 'cap')
+			},
 		},
 	)
 	const [device, owned, languages] = await resolveGraphicsDevice(
@@ -2098,6 +2103,7 @@ export async function createGraphicsBackward(
 				owned,
 				...pickDefined({
 					base: resolved.base,
+					cap: resolved.cap,
 					features: resolved.features,
 					languages,
 				}),

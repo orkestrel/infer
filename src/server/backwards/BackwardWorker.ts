@@ -209,8 +209,12 @@ export class BackwardWorker implements BackwardWorkerInterface {
 				return undefined
 			case 'accumulate':
 				return backward.accumulate(request.input.example, signal)
+			case 'batch':
+				return backward.batch(request.input.examples, signal)
 			case 'step':
 				return backward.step(request.input.update, signal)
+			case 'measure':
+				return backward.measure(request.input.update, signal)
 			case 'snapshot':
 				return backward.snapshot(signal)
 			case 'restore':

@@ -44,6 +44,9 @@ import {
 	isMaskInterface,
 	isMaskState,
 	isMinP,
+	isOptimizerStep,
+	isParameterReading,
+	isParameterScale,
 	isPositiveInteger,
 	isPositiveNumber,
 	isPrefillResult,
@@ -1554,6 +1557,108 @@ describe('isTextRange', () => {
 	it('stays total over malformed values', () => {
 		for (const value of createHostileValues()) {
 			expect(isTextRange(value)).toBe(false)
+		}
+	})
+})
+
+describe('isParameterScale and isOptimizerStep', () => {
+	it('accepts valid ParameterScale multipliers and refuses negative, non-finite, or extra fields', () => {
+		expect([
+			isParameterScale({}),
+			isParameterScale({ rate: 0 }),
+			isParameterScale({ decay: 0 }),
+			isParameterScale({ rate: 16, decay: 0.25 }),
+			isParameterScale({ rate: -1e-4 }),
+			isParameterScale({ decay: -0.01 }),
+			isParameterScale({ rate: Number.NaN }),
+			isParameterScale({ decay: Number.POSITIVE_INFINITY }),
+			isParameterScale({ rate: 2, extra: 1 }),
+			isParameterScale(null),
+		]).toStrictEqual([true, true, true, true, false, false, false, false, false, false])
+	})
+
+	it('validates OptimizerStep records with and without per-parameter ParameterScale overrides', () => {
+		const base = {
+			step: 1,
+			rate: 1e-4,
+			decay: 0.01,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		expect([
+			isOptimizerStep(base),
+			isOptimizerStep({ ...base, scale: 0.5 }),
+			isOptimizerStep({ ...base, cautious: true }),
+			isOptimizerStep({ ...base, cautious: false }),
+			isOptimizerStep({ ...base, cautious: 1 }),
+			isOptimizerStep({ ...base, cautious: 'true' }),
+			isOptimizerStep({ ...base, cautious: null }),
+			isOptimizerStep({
+				...base,
+				parameters: {
+					'blk.0.attn_q.weight.lora_a': { rate: 1 },
+					'blk.0.attn_q.weight.lora_b': { rate: 16, decay: 0 },
+				},
+			}),
+			isOptimizerStep({ ...base, parameters: {} }),
+			isOptimizerStep({ ...base, parameters: { '': { rate: 1 } } }),
+			isOptimizerStep({ ...base, parameters: { 'blk.0.attn_q.weight': { rate: -1 } } }),
+			isOptimizerStep({ ...base, parameters: { 'blk.0.attn_q.weight': { decay: -0.1 } } }),
+			isOptimizerStep({ ...base, parameters: null }),
+		]).toStrictEqual([
+			true,
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+			true,
+			true,
+			false,
+			false,
+			false,
+			false,
+		])
+	})
+
+	it('validates ParameterReading records with optional [0, 1] or NaN sign alignment', () => {
+		const validReading = {
+			name: 'output_norm.weight',
+			shape: [2],
+			gradient: 0.1,
+			peak: 0.05,
+			weight: 1.4,
+			update: 0.002,
+		}
+		expect([
+			isParameterReading(validReading),
+			isParameterReading({ ...validReading, alignment: 0 }),
+			isParameterReading({ ...validReading, alignment: 0.5 }),
+			isParameterReading({ ...validReading, alignment: 1 }),
+			isParameterReading({ ...validReading, alignment: Number.NaN }),
+			isParameterReading({ ...validReading, alignment: -0.01 }),
+			isParameterReading({ ...validReading, alignment: 1.01 }),
+			isParameterReading({ ...validReading, alignment: Number.POSITIVE_INFINITY }),
+			isParameterReading({ ...validReading, alignment: Number.NEGATIVE_INFINITY }),
+			isParameterReading({ ...validReading, alignment: '0.5' }),
+		]).toStrictEqual([true, true, true, true, true, false, false, false, false, false])
+		for (const value of createHostileValues()) {
+			expect(isParameterReading(value)).toBe(false)
+		}
+	})
+
+	it('stays total over malformed values', () => {
+		const scaleHostile = createHostileValues().filter(
+			(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
+		)
+		for (const value of scaleHostile) {
+			expect(isParameterScale(value)).toBe(false)
+		}
+		for (const value of createHostileValues()) {
+			expect(isOptimizerStep(value)).toBe(false)
 		}
 	})
 })

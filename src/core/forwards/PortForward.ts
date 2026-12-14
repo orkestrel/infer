@@ -260,7 +260,9 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		const transfer: Transferable[] = []
 		const fresh: Digest[] = []
 		const sequence = this.#wire(command.sequence, transfer, fresh)
-		const { bias, penalty } = command
+		const { bias, penalty, bitset } = command
+		const wiredBitset = bitset === undefined ? undefined : bitset.slice()
+		if (wiredBitset !== undefined) transfer.push(wiredBitset.buffer)
 		return this.#send(
 			'select',
 			{
@@ -269,6 +271,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 				limit: command.limit,
 				...(bias === undefined ? {} : { bias }),
 				...(penalty === undefined ? {} : { penalty }),
+				...(wiredBitset === undefined ? {} : { bitset: wiredBitset }),
 			},
 			command.check,
 			isSelectResult,
@@ -547,6 +550,8 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 				transfer.push(copy)
 				return { ...shape, buffer: copy }
 			})
+			const wiredBitset = span.bitset === undefined ? undefined : span.bitset.slice()
+			if (wiredBitset !== undefined) transfer.push(wiredBitset.buffer)
 			const base = {
 				entries: this.#wire(span.entries, transfer, fresh),
 				past: span.past,
@@ -555,6 +560,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 				readout: span.readout,
 				...(span.writeback === undefined ? {} : { writeback: span.writeback }),
 				...(span.selection === undefined ? {} : { selection: span.selection }),
+				...(wiredBitset === undefined ? {} : { bitset: wiredBitset }),
 			}
 			if (span.delta === undefined) {
 				ids.push(undefined)

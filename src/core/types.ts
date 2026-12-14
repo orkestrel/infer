@@ -3923,6 +3923,8 @@ export interface SelectCommand extends PredictCommand {
 	readonly bias?: Readonly<Record<number, number>>
 	/** Holds the recent-token penalties, read over the last `window` token ids of `sequence`. */
 	readonly penalty?: SelectPenalty
+	/** Holds an optional allowed-token bitset of at least `Math.ceil(vocabulary / 32)` 32-bit words where bit `id` is `1` when token `id` is admitted and `0` when masked to `-Infinity` before bias, penalties, and the top-k cut. */
+	readonly bitset?: Uint32Array
 }
 
 /**
@@ -6417,7 +6419,8 @@ export interface TrainPlan {
 
 /**
  * Carries one teacher-forced training example for `BackwardInterface.accumulate`: token ids, prompt
- * boundary, and an optional loss scale multiplier.
+ * boundary, an optional loss scale multiplier, and an optional flag to materialize per-token
+ * cross-entropy losses.
  *
  * @example
  * ```ts
@@ -6431,11 +6434,13 @@ export interface TokenSpan {
 	readonly prompt: number
 	/** Holds an optional non-zero finite weight scaling loss and gradients; negative values subtract gradients. Default: `1`. */
 	readonly scale?: number
+	/** If `true`, populates `StepReading.losses` with unscaled per-target-token cross-entropy in nats. Default: `false`. */
+	readonly detailed?: boolean
 }
 
 /**
- * Carries the scalar cross-entropy loss and scored token count returned by one
- * `BackwardInterface.accumulate` pass.
+ * Carries the scalar cross-entropy loss, scored token count, and optional per-token cross-entropy
+ * losses returned by one `BackwardInterface.accumulate` pass.
  *
  * @example
  * ```ts
@@ -6447,6 +6452,12 @@ export interface StepReading {
 	readonly loss: number
 	/** Holds the number of target tokens scored in this example. */
 	readonly count: number
+	/**
+	 * Holds unscaled per-target-token cross-entropy losses in nats (`losses.length === count`,
+	 * every element `>= 0`, `losses[i]` scoring `tokens[prompt + i]`) when `TokenSpan.detailed` is
+	 * `true`; omitted otherwise.
+	 */
+	readonly losses?: Float32Array
 }
 
 /**
@@ -6457,6 +6468,17 @@ export interface StepReading {
  * ```ts
  * const update: OptimizerStep = { step: 1, rate: 1e-4, decay: 0.01, first: 0.9, second: 0.999, epsilon: 1e-8, clip: 1 }
  * ```
+ */
+/** Defines per-parameter multiplier overrides applied to an {@link OptimizerStep}. */
+export interface ParameterScale {
+	/** Holds an optional multiplier applied to {@link OptimizerStep.rate}. */
+	readonly rate?: number
+	/** Holds an optional multiplier applied to {@link OptimizerStep.decay}. */
+	readonly decay?: number
+}
+
+/**
+ * Defines optimizer update hyperparameters for one backward step.
  */
 export interface OptimizerStep {
 	/** Holds the 1-based optimizer step index used for AdamW bias correction. */
@@ -6475,6 +6497,10 @@ export interface OptimizerStep {
 	readonly clip: number
 	/** Holds an optional multiplier applied to accumulated gradients before norm clipping. */
 	readonly scale?: number
+	/** Holds optional per-parameter rate and decay multipliers keyed by parameter name. */
+	readonly parameters?: Readonly<Record<string, ParameterScale>>
+	/** Holds whether Cautious AdamW masks opposing updates on multi-dimensional tensors while keeping decoupled decay unmasked. */
+	readonly cautious?: boolean
 }
 
 /**
@@ -6500,8 +6526,41 @@ export interface ParameterState {
 }
 
 /**
- * Runs differentiable forward/backward passes, on-device AdamW steps, checkpoint snapshots, and
- * immutable artifact export over frozen base weights on any host.
+ * Carries one active trainable parameter tensor's diagnostic norms as `BackwardInterface.measure`
+ * computes them without mutating parameters, gradients, or moments.
+ *
+ * @remarks
+ * `gradient`, `weight`, and `update` are L2 norms, `peak` is the L-infinity norm of the scaled
+ * gradient, and `alignment` is the fraction of elements whose post-update first moment and scaled
+ * clipped gradient share a strict non-zero sign; a non-finite value reports a poisoned tensor.
+ * Callers derive the relative update ratio as `update / weight`.
+ *
+ * @example
+ * ```ts
+ * const reading: ParameterReading = { name: 'output_norm.weight', shape: [96], gradient: 0.12, peak: 0.03, weight: 9.8, update: 0.004, alignment: 0.55 }
+ * ```
+ */
+export interface ParameterReading {
+	/** Holds the canonical parameter tensor name, matching `ParameterState.name`. */
+	readonly name: string
+	/** Holds the tensor shape dimensions in row-major order. */
+	readonly shape: readonly number[]
+	/** Holds the L2 norm of the accumulated gradient after `OptimizerStep.scale` and before clipping. */
+	readonly gradient: number
+	/** Holds the largest absolute element of that scaled gradient. */
+	readonly peak: number
+	/** Holds the L2 norm of the tensor's current `F32` values. */
+	readonly weight: number
+	/** Holds the L2 norm of the parameter delta `step(update)` would apply to this tensor. */
+	readonly update: number
+	/** Holds the fraction of elements where the post-update first moment and clipped scaled gradient share a strict non-zero sign, in `[0, 1]` (`NaN` when poisoned). */
+	readonly alignment?: number
+}
+
+/**
+ * Runs differentiable forward/backward passes, on-device AdamW steps, non-mutating parameter norm
+ * measurements, checkpoint snapshots, and immutable artifact export over frozen base weights on any
+ * host.
  *
  * @example
  * ```ts
@@ -6532,6 +6591,16 @@ export interface BackwardInterface {
 	 */
 	accumulate(example: TokenSpan, signal?: AbortSignal): Promise<StepReading>
 	/**
+	 * Runs teacher-forced forward and segmented backward passes over a batch of token spans, adding
+	 * every example's parameter gradients into the device gradient accumulators and returning each
+	 * example's reading in input order.
+	 *
+	 * @param examples - The token sequences, prompt lengths, and optional loss scale multipliers
+	 * @param signal - Cancels the batch; it then rejects with the `ABORT` code
+	 * @returns Ordered mean cross-entropy loss and scored token count per example
+	 */
+	batch(examples: readonly TokenSpan[], signal?: AbortSignal): Promise<readonly StepReading[]>
+	/**
 	 * Clips accumulated gradients to `update.clip`, applies one decoupled AdamW step in place, and
 	 * returns the pre-clip global L2 gradient norm.
 	 *
@@ -6540,6 +6609,16 @@ export interface BackwardInterface {
 	 * @returns The pre-clip global L2 gradient norm
 	 */
 	step(update: OptimizerStep, signal?: AbortSignal): Promise<number>
+	/**
+	 * Measures every active trainable tensor's gradient, peak, weight, and projected AdamW update
+	 * norms without mutating parameters, gradients, or moments. Readings follow `snapshot` order
+	 * and omit inactive LISA overlays.
+	 *
+	 * @param update - The optimizer step hyperparameters the following `step` call will apply
+	 * @param signal - Cancels the measurement; it then rejects with the `ABORT` code
+	 * @returns Ordered diagnostic readings for each active trainable tensor
+	 */
+	measure(update: OptimizerStep, signal?: AbortSignal): Promise<readonly ParameterReading[]>
 	/**
 	 * Materializes all trainable parameter values and AdamW moments for GGUF checkpoint persistence.
 	 *
@@ -6984,6 +7063,21 @@ export interface MaskInterface<TState extends MaskState = MaskState> {
 	 * ```
 	 */
 	force?(state: TState): readonly number[] | undefined
+	/**
+	 * Returns a fresh packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words for
+	 * `state` (bit `id` is `1` when token `id` is admitted), or undefined when unconstrained or
+	 * unavailable so callers fall back to `mask`.
+	 *
+	 * @param state - The current mask state
+	 * @param vocabulary - The model's vocabulary size
+	 * @returns A fresh allowed-token bitset, or undefined
+	 *
+	 * @example
+	 * ```ts
+	 * const words = mask.bitset?.(state, 32)
+	 * ```
+	 */
+	bitset?(state: TState, vocabulary: number): Uint32Array | undefined
 }
 
 /**
@@ -7025,6 +7119,20 @@ export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
 	 * ```
 	 */
 	force(state: SchemaMaskState): readonly number[] | undefined
+	/**
+	 * Returns a fresh packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words for
+	 * `state`, or undefined when empty.
+	 *
+	 * @param state - The current grammar state
+	 * @param vocabulary - The model's vocabulary size
+	 * @returns A fresh allowed-token bitset, or undefined
+	 *
+	 * @example
+	 * ```ts
+	 * const words = mask.bitset(state, 32)
+	 * ```
+	 */
+	bitset(state: SchemaMaskState, vocabulary: number): Uint32Array | undefined
 }
 
 /**
@@ -7100,6 +7208,21 @@ export interface SpanMaskInterface<TInner extends MaskState = MaskState> extends
 	 * ```
 	 */
 	force(state: SpanMaskState<TInner>): readonly number[] | undefined
+	/**
+	 * Returns a fresh packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words for
+	 * `state` when forcing the opening delimiter or delegating to `inner.bitset`, or undefined while
+	 * unconstrained or when `inner` provides none.
+	 *
+	 * @param state - The current span mask state
+	 * @param vocabulary - The model's vocabulary size
+	 * @returns A fresh allowed-token bitset, or undefined
+	 *
+	 * @example
+	 * ```ts
+	 * const words = mask.bitset(state, 32)
+	 * ```
+	 */
+	bitset(state: SpanMaskState<TInner>, vocabulary: number): Uint32Array | undefined
 }
 
 /**
@@ -7149,6 +7272,8 @@ export interface BatchSpan {
 	readonly writeback?: boolean
 	/** Holds the optional device top-k candidate count (`1` to `PASS_SELECT_LIMIT`) honored when `readout` is true; when honored, `BatchResult.logits` holds an empty `Float32Array(0)` placeholder at that readout position and results arrive in `BatchResult.selections`. */
 	readonly selection?: number
+	/** Holds an optional allowed-token bitset of at least `Math.ceil(vocabulary / 32)` 32-bit words applied before device-side `selection` when `readout` and `selection` are set. */
+	readonly bitset?: Uint32Array
 }
 
 /**
@@ -8096,9 +8221,9 @@ export interface PassEntryMap {
 	/** Names the entries of the `rotate` pass program. */
 	readonly rotate: 'main' | 'inverse' | 'shift'
 	/** Names the entries of the `copy` pass program. */
-	readonly copy: 'main' | 'slot' | 'slots'
+	readonly copy: 'main' | 'slot' | 'slots' | 'slotsF16'
 	/** Names the entries of the `attend` pass program. */
-	readonly attend: 'main' | 'slot' | 'fast' | 'slotFast' | 'slots' | 'slotsFast'
+	readonly attend: 'main' | 'slot' | 'fast' | 'slotFast' | 'slots' | 'slotsFast' | 'slotsF16Fast'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
@@ -8118,13 +8243,13 @@ export interface PassEntryMap {
 	/** Names the entries of the `lora` pass program. */
 	readonly lora: 'project' | 'accumulate'
 	/** Names the entries of the `select` pass program. */
-	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2' | 'mask'
+	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2' | 'mask' | 'bitset'
 	/** Names the entries of the `transpose` pass program. */
-	readonly transpose: 'decode' | 'tile32'
-	/** Names the entry of the `outer` pass program. */
-	readonly outer: 'main'
+	readonly transpose: 'decode' | 'tile32' | 'tile'
+	/** Names the entries of the `outer` pass program. */
+	readonly outer: 'main' | 'tile' | 'tile128' | 'reduce'
 	/** Names the entries of the `adamw` pass program. */
-	readonly adamw: 'norm' | 'reduce' | 'update'
+	readonly adamw: 'norm' | 'reduce' | 'update' | 'count' | 'tally' | 'cautious'
 	/** Names the entries of the `route` pass program. */
 	readonly route: 'main' | 'tally' | 'combined'
 	/** Names the entries of the `expert` pass program. */
@@ -8201,8 +8326,12 @@ export type PassSelection<P extends PassProgram = PassProgram> = {
  * `lossStrip` serves both `GraphicsBackward` and the forward's `score`, which runs its `stats` and
  * `finalize` entries. `lossCache` adds the readout cache to `stats`. `deltaRecurBwd` holds the
  * `wy*` gated delta rule entries and `reduceGrouped`. `skinnyMultiply` and `skinnyTranspose` each
- * declare one `main` entry, which `resolveSkinnyPass` routes an `F32` low-rank `multiply` or
- * `transpose` pass to outside strict mode. Every entry is a 64-invocation workgroup.
+ * declare one `main` entry on 64-invocation workgroups, which `resolveSkinnyPass` routes an `F32`
+ * low-rank `multiply` or `transpose` pass to outside strict mode. `wideMultiply` (`128×64×16`),
+ * `tallMultiply` (`64×128×16`), `tallTranspose` (`64×128×16`), and `wideOuter` (`64×128×16`) run
+ * 256-invocation `vec4<f32>` wide/tall tile passes outside strict mode, while for `head <= 16`
+ * outside strict mode, `attendBwd.fwdStatsFast` (`64`), `attendBwd.bwdQFast` (`128`), and
+ * `attendBwd.bwdKVFast` (`64`) run `lse2` + optional `f16` fast-path attention passes.
  *
  * @example
  * ```ts
@@ -8216,12 +8345,24 @@ export interface BackwardEntryMap {
 	readonly lossCache: 'stats' | 'grad'
 	/** Names the entries of the normalization backward program. */
 	readonly normBwd: 'dx' | 'dgain'
-	/** Names the entry of the gated feed-forward activation backward program. */
-	readonly swigluBwd: 'main'
+	/** Names the entries of the gated feed-forward activation backward program. */
+	readonly swigluBwd: 'main' | 'fast'
+	/** Names the entry of the fast vec4 SwiGLU gate forward program. */
+	readonly gateFast: 'main'
 	/** Names the entry of the attention output gate backward program. */
 	readonly gateBwd: 'main'
+	/** Names the entries of the batched rotary position encoding program. */
+	readonly rotateBatch: 'main' | 'inverse'
 	/** Names the entries of the attention backward program. */
-	readonly attendBwd: 'fwdStats' | 'prepDelta' | 'bwdQ' | 'bwdKV'
+	readonly attendBwd:
+		| 'fwdStats'
+		| 'fwdStatsFast'
+		| 'prepDelta'
+		| 'prepDeltaFast'
+		| 'bwdQ'
+		| 'bwdQFast'
+		| 'bwdKV'
+		| 'bwdKVFast'
 	/** Names the entry of the unit normalization backward program. */
 	readonly unitBwd: 'main'
 	/** Names the entries of the causal convolution backward program. */
@@ -8255,6 +8396,14 @@ export interface BackwardEntryMap {
 	readonly skinnyMultiply: 'main'
 	/** Names the entry of the skinny `F32` low-rank transposed multiply program. */
 	readonly skinnyTranspose: 'main'
+	/** Names the entry of the wide `F32` tiled multiply program (`128×64×16`). */
+	readonly wideMultiply: 'main'
+	/** Names the entry of the tall `F32` tiled multiply program (`64×128×16`). */
+	readonly tallMultiply: 'main'
+	/** Names the entry of the tall `F32` tiled transposed multiply program (`64×128×16`). */
+	readonly tallTranspose: 'main'
+	/** Names the entry of the wide `F32` tiled outer-product gradient program (`64×128×16`). */
+	readonly wideOuter: 'main'
 }
 
 /**
@@ -8416,6 +8565,8 @@ export interface GraphicsBackwardOptions extends GraphicsShaderOptions {
 	readonly weights: WeightLayout
 	/** Holds the optional 64-character lowercase SHA-256 digest of the bound base file. */
 	readonly base?: Digest
+	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
+	readonly cap?: number
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }
@@ -8565,7 +8716,8 @@ export interface GraphicsOverlaySlot {
 }
 
 /**
- * Describes one sub-target slice inside a fused projection or gate matrix group.
+ * Describes one sub-target slice inside a fused projection or gate matrix group, with optional
+ * direct destination or source overrides.
  *
  * @example
  * ```ts
@@ -8581,6 +8733,44 @@ export interface GraphicsLinearSlice {
 	readonly rows: number
 	/** Holds the element offset within each output row. */
 	readonly offset: number
+	/** Holds an optional direct destination override for non-gated attention projection writes. */
+	readonly destination?: {
+		/** Holds the starting element offset in the work buffer. */
+		readonly offset: number
+		/** Holds the row stride in elements. */
+		readonly stride: number
+	}
+	/** Holds an optional direct source override for non-gated attention projection gradient reads. */
+	readonly source?: {
+		/** Holds the starting element offset in the work buffer. */
+		readonly offset: number
+		/** Holds the row stride in elements. */
+		readonly stride: number
+	}
+}
+
+/**
+ * Describes one contiguous weight-and-activation linear pass run produced by coalescing adjacent
+ * section slices within a linear group.
+ *
+ * @example
+ * ```ts
+ * const run: SectionRun = { buffer: 2, weightOffset: 0, rows: 192, activationOffset: 0, activationStride: 192, activeOffset: 0 }
+ * ```
+ */
+export interface SectionRun {
+	/** Holds the GPU storage buffer index holding the slice weights (`2` active section or `7` overlay). */
+	readonly buffer: number
+	/** Holds the starting `F32` element offset inside that weight buffer. */
+	readonly weightOffset: number
+	/** Holds the output row count covered by this contiguous run. */
+	readonly rows: number
+	/** Holds the starting activation or gradient element offset per token row. */
+	readonly activationOffset: number
+	/** Holds the activation or gradient row stride in elements. */
+	readonly activationStride: number
+	/** Holds the starting active gradient slab offset in elements when trainable; absent for read-only overlays. */
+	readonly activeOffset?: number
 }
 
 /**
