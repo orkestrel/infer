@@ -4116,4 +4116,108 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			await batOpts.executor.destroy()
 		}
 	})
+
+	it('matches sequential and KernelBackward across B=2 multi-chunk non-multiple-of-64 Compact WY segments (segLen = 96)', async () => {
+		const f32Base = buildTinyHybridBase(13, undefined, [], 'F32')
+		const limit = 160
+		const segLen = 96
+		expect(segLen % DELTA_WY_CHUNK).toBe(32)
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: segLen,
+			section: {
+				layers: [2, 3],
+				targets: [
+					'ssm_conv1d',
+					'ssm_dt',
+					'ssm_a',
+					'ssm_norm',
+					'ssm_out',
+					'attn_q_norm',
+					'attn_k_norm',
+					'post_attention_norm',
+				],
+			},
+		}
+		const examples = [
+			{
+				tokens: Uint32Array.from({ length: segLen }, (_, index) => (index * 11 + 3) % 264),
+				prompt: 4,
+			},
+			{
+				tokens: Uint32Array.from({ length: segLen }, (_, index) => (index * 7 + 19) % 264),
+				prompt: 6,
+			},
+		]
+		const probeStep: OptimizerStep = {
+			step: 1,
+			rate: 0,
+			decay: 0,
+			first: 0,
+			second: 0,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+
+		for (const strict of [false, true]) {
+			const seqOpts = await createBackboneOptions(f32Base, limit)
+			const batOpts = await createBackboneOptions(f32Base, limit)
+			const cpuOpts = await createBackboneOptions(f32Base, limit)
+			const seqGpu = await createGraphicsBackward({
+				context: { ...seqOpts.context, strict },
+				weights: seqOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			const batGpu = await createGraphicsBackward({
+				context: { ...batOpts.context, strict },
+				weights: batOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			const cpuOracle = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			onTestFinished(async () => {
+				await seqGpu.destroy()
+				await batGpu.destroy()
+				await cpuOracle.destroy()
+				await seqOpts.executor.destroy()
+				await batOpts.executor.destroy()
+				await cpuOpts.executor.destroy()
+			})
+
+			await seqGpu.configure(plan)
+			await batGpu.configure(plan)
+			await cpuOracle.configure(plan)
+
+			const seqReadings = []
+			for (const ex of examples) {
+				seqReadings.push(await seqGpu.accumulate(ex))
+				await cpuOracle.accumulate(ex)
+			}
+			const batReadings = await batGpu.batch(examples)
+			expect(batReadings).toHaveLength(examples.length)
+			for (let i = 0; i < examples.length; i += 1) {
+				const sr = requireValue(seqReadings[i], `seq[${i}]`)
+				const br = requireValue(batReadings[i], `bat[${i}]`)
+				expect(br.count).toBe(sr.count)
+				expect(Math.abs(br.loss - sr.loss)).toBeLessThanOrEqual(1e-5)
+			}
+
+			await seqGpu.step(probeStep)
+			await batGpu.step(probeStep)
+			await cpuOracle.step(probeStep)
+			const seqSnap = await seqGpu.snapshot()
+			const batSnap = await batGpu.snapshot()
+			const cpuSnap = await cpuOracle.snapshot()
+			for (let p = 0; p < seqSnap.length; p += 1) {
+				const sp = requireValue(seqSnap[p], 'seq param')
+				const bp = requireValue(batSnap[p], 'bat param')
+				const cp = requireValue(cpuSnap[p], 'cpu param')
+				const seqVsBat = compareVectors(bp.first, sp.first)
+				const cpuVsBat = compareVectors(bp.first, cp.first)
+				expect(seqVsBat.cosine).toBeGreaterThanOrEqual(0.99999)
+				expect(seqVsBat.maxDiff).toBeLessThanOrEqual(1e-5)
+				expect(cpuVsBat.cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(cpuVsBat.maxDiff).toBeLessThanOrEqual(5e-4)
+			}
+		}
+	})
 })

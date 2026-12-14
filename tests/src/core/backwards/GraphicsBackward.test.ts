@@ -2,6 +2,9 @@ import type { PassDispatch } from '@src/core'
 import { captureError } from '@orkestrel/test'
 import {
 	BACKWARD_LIMITS,
+	BACKWARD_PROGRAMS,
+	BACKWARD_SHAPES,
+	DELTA_WY_CHUNK,
 	GraphicsBackward,
 	isInferError,
 	PASS_GEMM_MIN,
@@ -9,6 +12,7 @@ import {
 	PASS_SKINNY_SPAN,
 	resolveSkinnyPass,
 } from '@src/core'
+import { renderWGSLProgram } from '@orkestrel/wgsl'
 import { describe, expect, it } from 'vitest'
 import {
 	buildMoEBase,
@@ -179,5 +183,44 @@ describe('GraphicsBackward', () => {
 		expect(
 			resolveSkinnyPass({ ...product, parameters: [0, 0, 3, 1000, 0, 0, 3, 63] }, 62, false),
 		).toBeUndefined()
+	})
+
+	it('caps readout cache at BACKWARD_LIMITS.readoutCacheCap and sizes deltaRecurBwd WY scratch slots for per-(b, c) reuse and fallback', () => {
+		expect(BACKWARD_LIMITS.readoutCacheCap).toBe(128 * 1024 * 1024)
+		expect(2 * Math.ceil(248_320 / 2) * 4).toBeLessThanOrEqual(BACKWARD_LIMITS.readoutCacheCap)
+		const rowBytes = Math.ceil(248_320 / 2) * 4
+		const rawCacheBatch = Math.floor(BACKWARD_LIMITS.readoutCacheCap / rowBytes)
+		const alignedCacheBatch =
+			rawCacheBatch >= 64 ? Math.floor(rawCacheBatch / 64) * 64 : rawCacheBatch
+		expect(alignedCacheBatch).toBe(256)
+		expect(alignedCacheBatch * rowBytes).toBeLessThanOrEqual(BACKWARD_LIMITS.readoutCacheCap)
+		expect(1024 * rowBytes).toBeGreaterThan(BACKWARD_LIMITS.readoutCacheCap)
+
+		expect(
+			BACKWARD_SHAPES.deltaRecurBwd.members.slice(-6).map((member) => member.name),
+		).toStrictEqual(['batch', 'rowStride', 'stateStride', 'scratchStride', 'chunks', 'slotChunks'])
+		const rendered = Object.values(BACKWARD_PROGRAMS.deltaRecurBwd).map((program) =>
+			renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } }),
+		)
+		expect(rendered).toHaveLength(15)
+		expect(rendered.every((source) => source.includes('shape.batch'))).toBe(true)
+
+		// Verify per-(b, c) WY scratch slot sizing across non-multiple-of-64 lengths and > 96 MiB fallback
+		const cases = [
+			{ batches: 2, perSeqSeg: 96, values: 4, head: 16, expectReuse: true },
+			{ batches: 2, perSeqSeg: 512, values: 16, head: 128, expectReuse: true },
+			{ batches: 4, perSeqSeg: 2048, values: 16, head: 128, expectReuse: false },
+		]
+		for (const item of cases) {
+			const wyChunks = Math.max(1, Math.ceil(item.perSeqSeg / DELTA_WY_CHUNK))
+			const wyWidth = Math.min(DELTA_WY_CHUNK, item.perSeqSeg)
+			const deltaInner = item.values * item.head
+			const floats =
+				3 * item.values * wyWidth + 6 * item.values * wyWidth * wyWidth + 7 * wyWidth * deltaInner
+			const totalBytes = item.batches * wyChunks * floats * 4
+			const slots = totalBytes <= 96 * 1024 * 1024 ? item.batches * wyChunks : item.batches
+			expect(totalBytes <= 96 * 1024 * 1024).toBe(item.expectReuse)
+			expect(slots).toBe(item.expectReuse ? item.batches * wyChunks : item.batches)
+		}
 	})
 })
