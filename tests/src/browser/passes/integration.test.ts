@@ -842,11 +842,11 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 		expect(Math.abs((fastOut[0] ?? 0) - expected2Pass)).toBeLessThan(1e-6)
 	})
 
-	it('isolates heterogeneous per-slot positions and tile peaks in attend.slots and attend.slotsFast', async () => {
+	it('isolates heterogeneous per-slot positions and tile peaks in attend.slots and attend.slotsDecode', async () => {
 		const opened = requireValue(held.opened, 'the pass device')
 		const result = await runRaggedAttendSlotsPass(opened)
 		expect(result.strictEntry).toStrictEqual({ program: 'attend', entry: 'slots' })
-		expect(result.fastEntry).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+		expect(result.fastEntry).toStrictEqual({ program: 'attend', entry: 'slotsDecode' })
 		expect(Math.abs((result.strictOut[0] ?? 0) - result.ref0)).toBeLessThan(1e-5)
 		expect(Math.abs((result.strictOut[1] ?? 0) - result.ref1)).toBeLessThan(1e-5)
 		expect(Math.abs((result.fastOut[0] ?? 0) - result.ref0)).toBeLessThan(1e-5)
@@ -1140,6 +1140,234 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 					(_, idx) => Math.abs((slotsF16Out[idx] ?? 0) + (references[idx] ?? 0)) > 1e-4,
 				),
 			).toBe(true)
+		},
+	)
+
+	it.for([64, 256])(
+		'matches Float64 attention reference across GQA ratio=4 (heads=8, groups=2, width=%d, count=4) in attend.slotsDecode and attend.slotsF16Decode and writes 0 when positions is 0',
+		async (width) => {
+			const opened = requireValue(held.opened, 'the pass device')
+			const count = 4
+			const slotPos = [3, 18, 35, 71] as const
+			const totalPos = 72
+			const heads = 8
+			const groups = 2
+			const ratio = 4
+			const span = groups * width
+			const queryStride = heads * width
+			const scale = 1 / Math.sqrt(width)
+			const qSize = count * queryStride
+			const kvSize = totalPos * span
+			const state = new Float32Array(qSize + qSize)
+			const qOff = 0
+			const dstOff = qSize
+			for (let i = 0; i < qSize; i += 1) {
+				state[qOff + i] = (((i * 19) % 23) - 11) * 0.04
+			}
+			const f32SlotElems = 2 * kvSize
+			const f32RowTable = 2 * f32SlotElems
+			const f32Header = f32RowTable + 2 * count
+			const cacheF32 = new Float32Array(f32Header + 4)
+			const cacheF32Words = new Uint32Array(cacheF32.buffer)
+			for (let s = 0; s < 2; s += 1) {
+				const base = s * f32SlotElems
+				for (let i = 0; i < kvSize; i += 1) {
+					cacheF32[base + i] = ((((i + s * 17) * 13) % 29) - 14) * 0.03
+					cacheF32[base + kvSize + i] = ((((i + s * 31) * 7) % 19) - 9) * 0.05
+				}
+			}
+			for (let t = 0; t < count; t += 1) {
+				cacheF32Words[f32RowTable + 2 * t] = t % 2
+				cacheF32Words[f32RowTable + 2 * t + 1] = slotPos[t] ?? 0
+			}
+			cacheF32Words[f32Header] = f32SlotElems
+			cacheF32Words[f32Header + 1] = f32RowTable
+			cacheF32Words[f32Header + 2] = f32Header
+			cacheF32Words[f32Header + 3] = 0
+
+			const references = new Float64Array(qSize)
+			for (let token = 0; token < count; token += 1) {
+				const slot = token % 2
+				const slotBase = slot * f32SlotElems
+				const positions = Math.min(totalPos, (slotPos[token] ?? 0) + 1)
+				for (let headIdx = 0; headIdx < heads; headIdx += 1) {
+					const bundle = Math.floor(headIdx / ratio)
+					const qBase = qOff + token * queryStride + headIdx * width
+					const scores = Array.from({ length: positions }, (_, pos) => {
+						const kBase = slotBase + pos * span + bundle * width
+						let dot = 0
+						for (let d = 0; d < width; d += 1) {
+							dot += (state[qBase + d] ?? 0) * (cacheF32[kBase + d] ?? 0)
+						}
+						return dot * scale
+					})
+					const peak = Math.max(...scores)
+					const weights = scores.map((s) => Math.exp(s - peak))
+					const mass = weights.reduce((a, b) => a + b, 0)
+					const outBase = token * queryStride + headIdx * width
+					for (let d = 0; d < width; d += 1) {
+						let sum = 0
+						for (let pos = 0; pos < positions; pos += 1) {
+							const vBase = slotBase + kvSize + pos * span + bundle * width
+							sum += ((weights[pos] ?? 0) / mass) * (cacheF32[vBase + d] ?? 0)
+						}
+						references[outBase + d] = sum
+					}
+				}
+			}
+
+			const stateBind = { buffer: 0, offset: 0, size: state.byteLength }
+			const slotsF32Bind = { buffer: 1, offset: 0, size: cacheF32.byteLength }
+			const slotsF32Raw = buildAttendPass(opened.limits, stateBind, {
+				query: { offset: qOff, stride: queryStride, pitch: width },
+				keys: 0,
+				values: kvSize,
+				span,
+				destination: { offset: dstOff, stride: queryStride },
+				past: totalPos,
+				count,
+				heads,
+				ratio,
+				width,
+				scale,
+			})
+			const f32Passes = fusePasses(
+				[
+					{
+						...slotsF32Raw,
+						bindings: [stateBind, slotsF32Bind],
+						parameters: [...slotsF32Raw.parameters, 0, 1],
+					},
+				],
+				{ limits: opened.limits, strict: false },
+			)
+			expect(resolvePassProgram(requireValue(f32Passes[0], 'slotsDecode'))).toStrictEqual({
+				program: 'attend',
+				entry: 'slotsDecode',
+			})
+			const f32Out = await runPassCase(opened.device, {
+				name: `gqa slotsDecode width=${width}`,
+				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF32.buffer)],
+				steps: [{ writes: [], passes: f32Passes }],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			expect(
+				f32Out.reduce(
+					(best, val, idx) => Math.max(best, Math.abs(val - (references[idx] ?? 0))),
+					0,
+				),
+			).toBeLessThan(1e-4)
+
+			const kvWords = kvSize >> 1
+			const f16SlotWords = 2 * kvWords
+			const f16RowTable = 2 * f16SlotWords
+			const f16Header = f16RowTable + 2 * count
+			const f32Bits = new Uint32Array(cacheF32.buffer)
+			const cacheF16Words = new Uint32Array(f16Header + 4)
+			for (let s = 0; s < 2; s += 1) {
+				const srcBase = s * f32SlotElems
+				const dstBase = s * f16SlotWords
+				for (let w = 0; w < kvWords; w += 1) {
+					const kLo = narrowHalf(f32Bits[srcBase + 2 * w] ?? 0)
+					const kHi = narrowHalf(f32Bits[srcBase + 2 * w + 1] ?? 0)
+					cacheF16Words[dstBase + w] = kLo | (kHi << 16)
+					const vLo = narrowHalf(f32Bits[srcBase + kvSize + 2 * w] ?? 0)
+					const vHi = narrowHalf(f32Bits[srcBase + kvSize + 2 * w + 1] ?? 0)
+					cacheF16Words[dstBase + kvWords + w] = vLo | (vHi << 16)
+				}
+			}
+			for (let t = 0; t < count; t += 1) {
+				cacheF16Words[f16RowTable + 2 * t] = t % 2
+				cacheF16Words[f16RowTable + 2 * t + 1] = slotPos[t] ?? 0
+			}
+			cacheF16Words[f16Header] = f16SlotWords
+			cacheF16Words[f16Header + 1] = f16RowTable
+			cacheF16Words[f16Header + 2] = f16Header
+			cacheF16Words[f16Header + 3] = 0
+			const slotsF16Bind = { buffer: 1, offset: 0, size: cacheF16Words.byteLength }
+			const slotsF16Raw = buildAttendPass(opened.limits, stateBind, {
+				query: { offset: qOff, stride: queryStride, pitch: width },
+				keys: 0,
+				values: kvWords,
+				span: span >> 1,
+				destination: { offset: dstOff, stride: queryStride },
+				past: totalPos,
+				count,
+				heads,
+				ratio,
+				width,
+				scale,
+			})
+			const f16Passes = fusePasses(
+				[
+					{
+						...slotsF16Raw,
+						bindings: [stateBind, slotsF16Bind],
+						parameters: [...slotsF16Raw.parameters, 0, 2],
+					},
+				],
+				{ limits: opened.limits, strict: false },
+			)
+			expect(resolvePassProgram(requireValue(f16Passes[0], 'slotsF16Decode'))).toStrictEqual({
+				program: 'attend',
+				entry: 'slotsF16Decode',
+			})
+			const f16Out = await runPassCase(opened.device, {
+				name: `gqa slotsF16Decode width=${width}`,
+				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF16Words.buffer)],
+				steps: [{ writes: [], passes: f16Passes }],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			expect(
+				f16Out.reduce(
+					(best, val, idx) => Math.max(best, Math.abs(val - (references[idx] ?? 0))),
+					0,
+				),
+			).toBeLessThan(1e-3)
+
+			// Zero-position guard: past = 0 yields finite 0.0 without NaN (-inf - (-inf)).
+			const zeroF32 = requireValue(f32Passes[0], 'zero f32')
+			const zeroF16 = requireValue(f16Passes[0], 'zero f16')
+			const zeroF32Out = await runPassCase(opened.device, {
+				name: `zero positions slotsDecode width=${width}`,
+				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF32.buffer)],
+				steps: [
+					{
+						writes: [],
+						passes: [
+							{ ...zeroF32, parameters: zeroF32.parameters.map((v, i) => (i === 8 ? 0 : v)) },
+						],
+					},
+				],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			const zeroF16Out = await runPassCase(opened.device, {
+				name: `zero positions slotsF16Decode width=${width}`,
+				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF16Words.buffer)],
+				steps: [
+					{
+						writes: [],
+						passes: [
+							{ ...zeroF16, parameters: zeroF16.parameters.map((v, i) => (i === 8 ? 0 : v)) },
+						],
+					},
+				],
+				output: [dstOff, qSize],
+				reference: new Float64Array(0),
+				bounds: new Float64Array(0),
+				width: qSize,
+			})
+			expect(zeroF32Out.every((v) => v === 0)).toBe(true)
+			expect(zeroF16Out.every((v) => v === 0)).toBe(true)
 		},
 	)
 })

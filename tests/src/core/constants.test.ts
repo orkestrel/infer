@@ -197,11 +197,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 62 format-free programs and 108 family programs, 170 forward programs in all', () => {
-		expect(FREE).toHaveLength(62)
+	it('counts 68 format-free programs and 108 family programs, 176 forward programs in all', () => {
+		expect(FREE).toHaveLength(68)
 		expect(FAMILY_PROGRAMS).toHaveLength(108)
-		expect(PROGRAMS).toHaveLength(170)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(170)
+		expect(PROGRAMS).toHaveLength(176)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(176)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -216,7 +216,18 @@ describe('FORWARD_PROGRAMS', () => {
 			['copy', ['main', 'slot', 'slots', 'slotsF16']],
 			[
 				'attend',
-				['main', 'slot', 'fast', 'slotFast', 'slots', 'slotsFast', 'slotsF16Fast', 'decode'],
+				[
+					'main',
+					'slot',
+					'fast',
+					'slotFast',
+					'slots',
+					'slotsFast',
+					'slotsF16Fast',
+					'decode',
+					'slotsDecode',
+					'slotsF16Decode',
+				],
 			],
 			['scale', ['main']],
 			['add', ['main']],
@@ -239,11 +250,23 @@ describe('FORWARD_PROGRAMS', () => {
 			['deltaGateNorm', ['main']],
 			['routeFused', ['main']],
 			['expertBucket', ['main']],
-			['multiplyLora', ['fast1', 'fast', 'gateFast1', 'gateFast']],
+			[
+				'multiplyLora',
+				[
+					'fast1',
+					'fast',
+					'gateFast1',
+					'gateFast',
+					'q4kFast1',
+					'q4kFast',
+					'q4kGateFast1',
+					'q4kGateFast',
+				],
+			],
 		])
 	})
 
-	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer, routeFused, expertBucket, multiplyLora, and attend.decode at 256', () => {
+	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer, routeFused, expertBucket, multiplyLora, and attend decode variants at 256', () => {
 		const readings = Object.entries<Readonly<Record<string, WGSLProgram>>>(
 			FORWARD_PROGRAMS,
 		).flatMap(([program, entries]) =>
@@ -255,7 +278,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(62)
+		expect(readings).toHaveLength(68)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -264,7 +287,7 @@ describe('FORWARD_PROGRAMS', () => {
 					Object.keys(entries).map((entry) => [
 						'main',
 						['outer', 'routeFused', 'expertBucket', 'multiplyLora'].includes(program) ||
-						(program === 'attend' && entry === 'decode')
+						(program === 'attend' && ['decode', 'slotsDecode', 'slotsF16Decode'].includes(entry))
 							? [256, 1, 1]
 							: [64, 1, 1],
 						'shape',
@@ -554,6 +577,10 @@ describe('FORWARD_PROGRAMS', () => {
 			FORWARD_PROGRAMS.multiplyLora.fast,
 			FORWARD_PROGRAMS.multiplyLora.gateFast1,
 			FORWARD_PROGRAMS.multiplyLora.gateFast,
+			FORWARD_PROGRAMS.multiplyLora.q4kFast1,
+			FORWARD_PROGRAMS.multiplyLora.q4kFast,
+			FORWARD_PROGRAMS.multiplyLora.q4kGateFast1,
+			FORWARD_PROGRAMS.multiplyLora.q4kGateFast,
 			FORWARD_FAMILIES.expert.F32.fast,
 			FORWARD_FAMILIES.expertGate.F32.fast,
 			FORWARD_PROGRAMS.routeFused.main,
@@ -564,9 +591,17 @@ describe('FORWARD_PROGRAMS', () => {
 		}
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.fast1, sg)).not.toContain('actTile')
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.gateFast1, sg)).not.toContain('actTile')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.q4kFast1, sg)).not.toContain('actTile')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.q4kGateFast1, sg)).not.toContain(
+			'actTile',
+		)
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.fast, sg)).toContain('actTile')
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.gateFast, sg)).toContain('actTile')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.q4kFast, sg)).toContain('actTile')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.multiplyLora.q4kGateFast, sg)).toContain('actTile')
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.decode, sg)).toContain('subgroupAdd(')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsDecode, sg)).toContain('subgroupAdd(')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsF16Decode, sg)).toContain('subgroupAdd(')
 		expect(
 			FORMATS.every((format) =>
 				renderWGSLProgram(FORWARD_FAMILIES.multiplyBitset[format].main, sg).includes(
@@ -826,6 +861,38 @@ describe('resolvePassProgram', () => {
 				parameters: WORDS.map((value, at) => (at === 14 ? 1 : at === 15 ? 2 : value)),
 			}),
 		).toStrictEqual({ program: 'attend', entry: 'slotsF16Fast' })
+		expect(
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 2 : at === 15 ? 1 : value)),
+			}),
+		).toStrictEqual({ program: 'attend', entry: 'slotsDecode' })
+		expect(
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 2 : at === 15 ? 2 : value)),
+			}),
+		).toStrictEqual({ program: 'attend', entry: 'slotsF16Decode' })
+		expect(
+			[0, 1, 2, 3].map((mode) =>
+				resolvePassProgram({
+					program: 'multiplyLora',
+					format: 'Q4_K',
+					bindings: [binding, binding, binding],
+					groups: GROUPS,
+					parameters: Array.from({ length: 28 }, (_, at) => (at === 27 ? mode : 0)),
+				}),
+			),
+		).toStrictEqual([
+			{ program: 'multiplyLora', entry: 'q4kFast1' },
+			{ program: 'multiplyLora', entry: 'q4kFast' },
+			{ program: 'multiplyLora', entry: 'q4kGateFast1' },
+			{ program: 'multiplyLora', entry: 'q4kGateFast' },
+		])
 	})
 
 	it.for(FAMILIES.map((program) => ({ program })))(
@@ -1337,7 +1404,14 @@ describe('BACKWARD_PROGRAMS', () => {
 				program.name === 'wideMultiply.main' ||
 				program.name === 'tallMultiply.main' ||
 				program.name === 'tallTranspose.main' ||
-				program.name === 'wideOuter.main'
+				program.name === 'wideOuter.main' ||
+				program.name === 'deltaRecurBwd.wyGram' ||
+				program.name === 'deltaRecurBwd.wyProjB' ||
+				program.name === 'deltaRecurBwd.wyFwdState' ||
+				program.name === 'deltaRecurBwd.wyBwdDSK' ||
+				program.name === 'deltaRecurBwd.wyBwdPairs' ||
+				program.name === 'deltaRecurBwd.wyBwdQK' ||
+				program.name === 'deltaRecurBwd.wyBwdStateUpdate'
 					? [256, 1, 1]
 					: program.name === 'attendBwd.fwdStatsFast' || program.name === 'attendBwd.bwdQFast'
 						? [128, 1, 1]

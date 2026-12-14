@@ -701,6 +701,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			unique.set(FORWARD_PROGRAMS.attend.slots.name, FORWARD_PROGRAMS.attend.slots)
 			if (!this.#context.strict) {
 				unique.set(FORWARD_PROGRAMS.attend.slotsFast.name, FORWARD_PROGRAMS.attend.slotsFast)
+				unique.set(FORWARD_PROGRAMS.attend.slotsDecode.name, FORWARD_PROGRAMS.attend.slotsDecode)
+				unique.set(
+					FORWARD_PROGRAMS.attend.slotsF16Decode.name,
+					FORWARD_PROGRAMS.attend.slotsF16Decode,
+				)
 			}
 		}
 		if (
@@ -4393,7 +4398,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
-	// Merges Q8_0 `multiply` + trailing `lora` pairs (+ optional SwiGLU `gate`) into `multiplyLora`.
+	// Merges Q8_0 or Q4_K `multiply` + trailing `lora` pairs (+ optional SwiGLU `gate`) into `multiplyLora`.
 	#fuseAdapterPasses(passes: readonly PassDispatch[]): readonly PassDispatch[] {
 		const fusedMeta = this.#fusedAdapter
 		if (
@@ -4417,7 +4422,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			if (i >= passes.length) break
 			const p0 = passes[i]
 			if (p0 === undefined) break
-			if (p0.program !== 'multiply' || p0.format !== 'Q8_0' || (p0.parameters[8] ?? 0) !== 0) {
+			if (
+				p0.program !== 'multiply' ||
+				(p0.format !== 'Q8_0' && p0.format !== 'Q4_K') ||
+				(p0.parameters[8] ?? 0) !== 0
+			) {
 				output.push(p0)
 				cursor.idx = i + 1
 				continue
@@ -4434,8 +4443,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				cols > 0 &&
 				rows > 0 &&
 				(wOff & 3) === 0 &&
-				(sOff & 1) === 0 &&
-				(cols & 31) === 0 &&
+				(p0.format === 'Q4_K' ? (cols & 255) === 0 : (sOff & 1) === 0 && (cols & 31) === 0) &&
 				count >= 1 &&
 				count <= 16
 			const disjoint = src + count * cols <= dst || dst + count * stride <= src
@@ -4491,7 +4499,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				})
 			}
 
-			// Case A: Gate+Up Q8_0 multiply + 0..2 matched LoRA slices + `gate` -> `multiplyLora.gateFast{1}`
+			// Case A: Gate+Up Q8_0/Q4_K multiply + 0..2 matched LoRA slices + `gate` -> `multiplyLora.{q4kG,g}ateFast{1}`
 			const pGate = passes[i + 1 + 2 * matched.length]
 			if (matched.length <= 2 && pGate?.program === 'gate') {
 				const gSrc = pGate.parameters[0] ?? 0
@@ -4562,6 +4570,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					const hStride = stacked?.totalRank ?? matched.reduce((sum, m) => sum + m.rank, 0)
 					output.push({
 						program: 'multiplyLora',
+						format: p0.format,
 						bindings: [...p0.bindings, adapterBind],
 						groups: computePassGroups(Math.ceil(gWidth / PASS_DECODE), this.#limits),
 						parameters: [
@@ -4604,7 +4613,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				}
 			}
 
-			// Case B: General Q8_0 multiply + 0..3 LoRA slices -> `multiplyLora.fast{1}`
+			// Case B: General Q8_0/Q4_K multiply + 0..3 LoRA slices -> `multiplyLora.{q4kF,f}ast{1}`
 			const sliceCount = { take: matched.length }
 			if (sliceCount.take === 4) {
 				const prefix2Key = matched
@@ -4672,6 +4681,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const hStride = stacked?.totalRank ?? used.reduce((sum, m) => sum + m.rank, 0)
 				output.push({
 					program: 'multiplyLora',
+					format: p0.format,
 					bindings: [...p0.bindings, adapterBind],
 					groups: computePassGroups(Math.ceil(rows / PASS_DECODE), this.#limits),
 					parameters: [

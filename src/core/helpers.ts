@@ -35247,8 +35247,9 @@ export function resolveSkinnyPass(
  * when `bindings.length > 2` and `main` otherwise; a trailing `slots` selector word of 1 (index 6
  * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
  * before the binding count is read, an `attend` pass whose `fast` word at index 14 is also 1 runs
- * `slotsFast`, a `copy` pass with index 6 equal to 2 runs `slotsF16`, and an `attend` pass with
- * index 15 equal to 2 runs `slotsF16Fast`; every other pass runs `main`. The selection holds `format`
+ * `slotsFast`, a `copy` pass with index 6 equal to 2 runs `slotsF16`, an `attend` pass with index
+ * 15 equal to 2 runs `slotsF16Fast` (or `slotsF16Decode` when index 14 is 2), and an `attend` pass
+ * with index 15 equal to 1 and index 14 equal to 2 runs `slotsDecode`; every other pass runs `main`. The selection holds `format`
  * exactly when the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a
  * `multiply`, `transpose`, `embed`, `expert`, or `expertGate` pass names no weight format.
  *
@@ -35359,19 +35360,34 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 	}
 	if (program === 'attend') {
 		const mode = parameters[15] ?? 0
-		if (mode === 2) return { program, entry: 'slotsF16Fast' }
+		const variant = parameters[14] ?? 0
+		if (mode === 2) {
+			return { program, entry: variant === 2 ? 'slotsF16Decode' : 'slotsF16Fast' }
+		}
 		if (mode === 1) {
-			const fast = (parameters[14] ?? 0) === 1
-			return { program, entry: fast ? 'slotsFast' : 'slots' }
+			return {
+				program,
+				entry: variant === 2 ? 'slotsDecode' : variant === 1 ? 'slotsFast' : 'slots',
+			}
 		}
 		const slot = dispatch.bindings.length > 1
-		const variant = parameters[14] ?? 0
 		if (!slot && variant === 2) return { program, entry: 'decode' }
 		const fast = variant === 1
 		return { program, entry: fast ? (slot ? 'slotFast' : 'fast') : slot ? 'slot' : 'main' }
 	}
 	if (program === 'multiplyLora') {
 		const mode = parameters[27] ?? 0
+		if (format === 'Q4_K') {
+			const entry =
+				mode === 1
+					? 'q4kFast'
+					: mode === 2
+						? 'q4kGateFast1'
+						: mode === 3
+							? 'q4kGateFast'
+							: 'q4kFast1'
+			return { program, entry }
+		}
 		const entry = mode === 1 ? 'fast' : mode === 2 ? 'gateFast1' : mode === 3 ? 'gateFast' : 'fast1'
 		return { program, entry }
 	}
@@ -35399,10 +35415,10 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slot`
  * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
  * eligible passes to `multiply.fast` and `multiply.gateFast` (including up to `16` activation rows
- * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`, `attend.decode`
- * (for short-window non-slot passes with `count <= 8` and `width <= 256`),
- * `attend.fast`/`attend.slotFast`, `attend.slotsFast` (the trailing `slots` word at index 15 is
- * kept), and `routeFused` (requiring
+ * (including up to `16` activation rows on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`),
+ * `expert.fast`, `expertGate.fast`, `attend.decode` / `attend.slotsDecode` / `attend.slotsF16Decode`
+ * (for short-window passes with `1 <= count <= 8` and `width <= 256`, even `width` for `F16`),
+ * `attend.fast`/`attend.slotFast`, `attend.slotsFast`, and `routeFused` (requiring
  * format-specific weight, scale, and span alignment and block or column divisibility). Never
  * fuses past LoRA dispatches or across submission boundaries. An `expertBucket` pass, an `expert`
  * pass whose selector word at index 15 is 3 (`tile32`), and an `expertGate` pass whose selector
@@ -36126,18 +36142,14 @@ export function fusePasses(
 				continue
 			}
 		}
-		if (!strict && p0.program === 'attend' && (p0.parameters[14] ?? 0) === 0) {
+		if (!strict && p0.program === 'attend') {
+			const mode = p0.parameters[15] ?? 0
+			const variant = p0.parameters[14] ?? 0
 			const count = p0.parameters[9] ?? 0
 			const heads = p0.parameters[10] ?? 0
 			const width = p0.parameters[12] ?? 0
-			if (
-				(p0.parameters[15] ?? 0) === 0 &&
-				p0.bindings.length <= 1 &&
-				count >= 1 &&
-				count <= 8 &&
-				width >= 1 &&
-				width <= 256
-			) {
+			const decodeWindow = count >= 1 && count <= 8 && width >= 1 && width <= 256
+			if (mode === 0 && variant === 0 && p0.bindings.length <= 1 && decodeWindow) {
 				output.push({
 					...p0,
 					groups: computePassGroups(count * heads, limits),
@@ -36146,15 +36158,35 @@ export function fusePasses(
 				cursor[0] = i + 1
 				continue
 			}
-			const ratio = Math.max(1, p0.parameters[11] ?? 1)
-			const kvGroups = Math.ceil(heads / ratio)
-			output.push({
-				...p0,
-				groups: computePassGroups(count * kvGroups, limits),
-				parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
-			})
-			cursor[0] = i + 1
-			continue
+			if (mode === 1 && (variant === 0 || variant === 1) && decodeWindow) {
+				output.push({
+					...p0,
+					groups: computePassGroups(count * heads, limits),
+					parameters: [...p0.parameters.slice(0, 14), 2, 1],
+				})
+				cursor[0] = i + 1
+				continue
+			}
+			if (mode === 2 && (variant === 0 || variant === 1) && decodeWindow && (width & 1) === 0) {
+				output.push({
+					...p0,
+					groups: computePassGroups(count * heads, limits),
+					parameters: [...p0.parameters.slice(0, 14), 2, 2],
+				})
+				cursor[0] = i + 1
+				continue
+			}
+			if (variant === 0) {
+				const ratio = Math.max(1, p0.parameters[11] ?? 1)
+				const kvGroups = Math.ceil(heads / ratio)
+				output.push({
+					...p0,
+					groups: computePassGroups(count * kvGroups, limits),
+					parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
+				})
+				cursor[0] = i + 1
+				continue
+			}
 		}
 
 		output.push(p0)

@@ -16747,7 +16747,7 @@ describe('fusePasses', () => {
 	})
 
 	it('keeps attend.slots under strict true, promotes it to attend.slotsFast under strict false, and keeps attend.slotsFast', () => {
-		const base = [0, 64, 64, 128, 192, 256, 512, 64, 1, 1, 2, 2, 64, 1]
+		const base = [0, 64, 64, 128, 192, 256, 512, 64, 1, 9, 2, 2, 64, 1]
 		const slots: PassDispatch = {
 			program: 'attend',
 			bindings: [state],
@@ -16761,7 +16761,7 @@ describe('fusePasses', () => {
 		const looseSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: false })[0])
 		expect(resolvePassProgram(looseSlots)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
 		expect(looseSlots.parameters).toStrictEqual([...base, 1, 1])
-		expect(looseSlots.groups).toStrictEqual([1, 1, 1])
+		expect(looseSlots.groups).toStrictEqual([9, 1, 1])
 		const gqaPass: PassDispatch = {
 			program: 'attend',
 			bindings: [state],
@@ -16777,6 +16777,42 @@ describe('fusePasses', () => {
 			expect(resolvePassProgram(kept)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
 			expect(kept.parameters).toStrictEqual([...base, 1, 1])
 		}
+		const decodeBase = [0, 64, 64, 128, 192, 256, 512, 64, 1, 4, 8, 4, 128, 1]
+		for (const [mode, entry] of [
+			[1, 'slotsDecode'],
+			[2, 'slotsF16Decode'],
+		] as const) {
+			for (const initialVariant of [0, 1]) {
+				const pass: PassDispatch = {
+					program: 'attend',
+					bindings: [state, { buffer: 2, offset: 0, size: 65_536 }],
+					groups: [8, 1, 1],
+					parameters: [...decodeBase, initialVariant, mode],
+				}
+				const keptStrict = requireValue(
+					fusePasses([pass], { limits: PASS_LIMITS, strict: true })[0],
+				)
+				expect(resolvePassProgram(keptStrict)).toStrictEqual({
+					program: 'attend',
+					entry: mode === 2 ? 'slotsF16Fast' : initialVariant === 1 ? 'slotsFast' : 'slots',
+				})
+				const promoted = requireValue(fusePasses([pass], { limits: PASS_LIMITS, strict: false })[0])
+				expect(resolvePassProgram(promoted)).toStrictEqual({ program: 'attend', entry })
+				expect(promoted.groups).toStrictEqual([32, 1, 1])
+				expect(promoted.parameters).toStrictEqual([...decodeBase, 2, mode])
+			}
+		}
+		const oddF16: PassDispatch = {
+			program: 'attend',
+			bindings: [state, { buffer: 2, offset: 0, size: 65_536 }],
+			groups: [8, 1, 1],
+			parameters: [0, 64, 64, 128, 192, 256, 512, 64, 1, 4, 8, 4, 65, 1, 1, 2],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([oddF16], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'attend', entry: 'slotsF16Fast' })
 	})
 
 	it('promotes 14-word and 15-word attend.main and attend.slot passes to fast and slotFast under strict false', () => {

@@ -8237,6 +8237,8 @@ export interface PassEntryMap {
 		| 'slotsFast'
 		| 'slotsF16Fast'
 		| 'decode'
+		| 'slotsDecode'
+		| 'slotsF16Decode'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
@@ -8288,7 +8290,15 @@ export interface PassEntryMap {
 	/** Names the entry of the `multiplyBitset` pass program. */
 	readonly multiplyBitset: 'main'
 	/** Names the entries of the `multiplyLora` pass program. */
-	readonly multiplyLora: 'fast1' | 'fast' | 'gateFast1' | 'gateFast'
+	readonly multiplyLora:
+		| 'fast1'
+		| 'fast'
+		| 'gateFast1'
+		| 'gateFast'
+		| 'q4kFast1'
+		| 'q4kFast'
+		| 'q4kGateFast1'
+		| 'q4kGateFast'
 }
 
 /**

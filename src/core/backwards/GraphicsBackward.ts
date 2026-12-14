@@ -968,7 +968,6 @@ export class GraphicsBackward implements BackwardInterface {
 		const gatedWidth = Math.max(2 * width, 2 * deltaInner)
 		const prodWidth = Math.max(width, deltaInner)
 		const maxNormHeads = Math.max(1, queries, groups, deltaValues)
-		const readoutBatchCap = this.#computeReadoutBatch(maxSeg, readoutStrip)
 		const deltaLayers = this.#weights.blocks.filter((b) => b.mixer === 'delta').length
 		const deltaBoundStride =
 			delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * deltaChannels + deltaMatLen
@@ -1000,8 +999,7 @@ export class GraphicsBackward implements BackwardInterface {
 				deltaMatLen,
 				deltaBatches: candidate,
 				readoutStrip,
-				readoutBatch:
-					candidate === 1 ? readoutBatchCap : this.#computeReadoutBatch(segLen, readoutStrip),
+				readoutBatch: this.#computeReadoutBatch(segLen, readoutStrip),
 				maxRank,
 				width,
 				experts: moe?.experts ?? 0,
@@ -9226,7 +9224,7 @@ export class GraphicsBackward implements BackwardInterface {
 			[state],
 			params,
 			computePassGroups(
-				Math.ceil((totalChunks * values * cLen * cLen) / PASS_WORKGROUP),
+				totalChunks * values * Math.ceil(cLen / 32) * Math.ceil(cLen / 32),
 				this.#limits,
 			),
 		)
@@ -9418,7 +9416,7 @@ export class GraphicsBackward implements BackwardInterface {
 				[state],
 				params,
 				computePassGroups(
-					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					batchCount * values * Math.ceil(cLen / 32) * Math.ceil(head / 32),
 					this.#limits,
 				),
 			)
@@ -9445,13 +9443,14 @@ export class GraphicsBackward implements BackwardInterface {
 				),
 			)
 			if (writeEndState || c + 1 < chunkCount) {
+				const dTiles = Math.ceil(head / 32)
 				this.#dispatchBackwardPass(
 					batch,
 					'deltaRecurBwd',
 					'wyFwdState',
 					[state],
 					params,
-					computePassGroups(Math.ceil((batchCount * matLen) / PASS_WORKGROUP), this.#limits),
+					computePassGroups(batchCount * values * dTiles * dTiles, this.#limits),
 				)
 			}
 		}
@@ -9561,7 +9560,7 @@ export class GraphicsBackward implements BackwardInterface {
 					[state],
 					params,
 					computePassGroups(
-						Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+						batchCount * values * Math.ceil(cLen / 32) * Math.ceil(head / 32),
 						this.#limits,
 					),
 				)
@@ -9577,16 +9576,15 @@ export class GraphicsBackward implements BackwardInterface {
 					),
 				)
 			}
+			const mTiles = Math.ceil(cLen / 32)
+			const dTiles = Math.ceil(head / 32)
 			this.#dispatchBackwardPass(
 				batch,
 				'deltaRecurBwd',
 				'wyBwdDSK',
 				[state],
 				params,
-				computePassGroups(
-					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
-					this.#limits,
-				),
+				computePassGroups(batchCount * values * mTiles * dTiles, this.#limits),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9605,10 +9603,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdPairs',
 				[state],
 				params,
-				computePassGroups(
-					Math.ceil((batchCount * values * cLen * cLen) / PASS_WORKGROUP),
-					this.#limits,
-				),
+				computePassGroups(batchCount * values * mTiles * mTiles, this.#limits),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9616,10 +9611,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdQK',
 				[state],
 				params,
-				computePassGroups(
-					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
-					this.#limits,
-				),
+				computePassGroups(batchCount * values * mTiles * dTiles, this.#limits),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9643,7 +9635,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdStateUpdate',
 				[state],
 				params,
-				computePassGroups(Math.ceil((batchCount * matLen) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(batchCount * values * dTiles * dTiles, this.#limits),
 			)
 		}
 		this.#dispatchBackwardPass(

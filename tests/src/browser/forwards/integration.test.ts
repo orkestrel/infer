@@ -69,8 +69,10 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildCompressedBase,
 	buildFixtureTokens,
 	buildFixtureTypes,
+	buildFormatPlan,
 	buildHybridMetadata,
 	buildHybridTensors,
 	buildMoEBase,
@@ -5845,4 +5847,211 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		).toBeLessThan(1e-5)
 		expect(uncaptured).toStrictEqual([])
 	})
+
+	it('matches strict GPU across multiplyLora.q4k* over Q4_K LoRA at M = 1, 2, 4', async () => {
+		const { compressed } = buildCompressedBase(buildFormatPlan('Q4_K'))
+		const options = await createBackboneOptions(compressed, 32)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const adapter = new Adapter({
+			digest: '6'.repeat(64),
+			family: arch.family,
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(arch, 0, 'attn_q', 2, 4, 601),
+				buildAdapterPair(arch, 0, 'attn_k', 2, 4, 602),
+				buildAdapterPair(arch, 0, 'attn_v', 2, 4, 603),
+				buildAdapterPair(arch, 0, 'attn_output', 2, 4, 604),
+				buildAdapterPair(arch, 0, 'ffn_gate', 2, 4, 605),
+				buildAdapterPair(arch, 0, 'ffn_up', 2, 4, 606),
+				buildAdapterPair(arch, 0, 'ffn_down', 2, 4, 607),
+				buildAdapterPair(arch, 1, 'attn_q', 2, 4, 608),
+				buildAdapterPair(arch, 1, 'ffn_gate', 2, 4, 609),
+				buildAdapterPair(arch, 1, 'ffn_up', 2, 4, 610),
+				buildAdapterPair(arch, 1, 'ffn_down', 2, 4, 611),
+			],
+		})
+		const strictOpened = await openPassDevice()
+		const fastOpened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		strictOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		fastOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const refGpu = new GraphicsForward(strictOpened.device, {
+			context: { ...options.context, strict: true },
+			weights: options.weights,
+		})
+		const fastGpu = new GraphicsForward(fastOpened.device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+		})
+		onTestFinished(async () => {
+			await refGpu.destroy()
+			await fastGpu.destroy()
+			strictOpened.device.destroy()
+			fastOpened.device.destroy()
+		})
+		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+		await Promise.all([refGpu.adapt({ adapter }), fastGpu.adapt({ adapter })])
+
+		const seed = [1, 5, 9]
+		expect(
+			compareVectors(
+				await fastGpu.predict({ sequence: seed, past: 0, check: stageNothing }),
+				await refGpu.predict({ sequence: seed, past: 0, check: stageNothing }),
+			).maxDiff,
+		).toBeLessThan(1e-3)
+		for (const m of [1, 2, 4]) {
+			const seq = [...seed, ...Array.from({ length: m }, (_, i) => i + 12)]
+			expect(
+				compareVectors(
+					await fastGpu.predict({ sequence: seq, past: seed.length, check: stageNothing }),
+					await refGpu.predict({ sequence: seq, past: seed.length, check: stageNothing }),
+				).maxDiff,
+			).toBeLessThan(1e-3)
+		}
+		await Promise.all([
+			refGpu.adapt({ adapter, scale: 0.5 }),
+			fastGpu.adapt({ adapter, scale: 0.5 }),
+		])
+		expect(
+			compareVectors(
+				await fastGpu.predict({ sequence: [...seed, 25], past: seed.length, check: stageNothing }),
+				await refGpu.predict({ sequence: [...seed, 25], past: seed.length, check: stageNothing }),
+			).maxDiff,
+		).toBeLessThan(1e-3)
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it.for(['F32', 'F16'] as const)(
+		'matches strict GPU across attend.slotsDecode and attend.slotsF16Decode in batched %s paged KV decode (B = 4 and B = 8)',
+		async (kvFormat) => {
+			const limit = 64
+			const base = buildTinyHybridBase(13, 264, [], 'Q8_0')
+			const options = await createBackboneOptions(base, limit)
+			await options.executor.destroy()
+			const strictOpened = await openPassDevice()
+			const fastOpened = await openPassDevice()
+			const uncaptured: GPUError[] = []
+			strictOpened.device.addEventListener('uncapturederror', (event) => {
+				uncaptured.push(event.error)
+			})
+			fastOpened.device.addEventListener('uncapturederror', (event) => {
+				uncaptured.push(event.error)
+			})
+			const refGpu = new GraphicsForward(strictOpened.device, {
+				context: { ...options.context, strict: true },
+				weights: options.weights,
+			})
+			const fastGpu = new GraphicsForward(fastOpened.device, {
+				context: { ...options.context, strict: false },
+				weights: options.weights,
+			})
+			onTestFinished(async () => {
+				await refGpu.destroy()
+				await fastGpu.destroy()
+				strictOpened.device.destroy()
+				fastOpened.device.destroy()
+			})
+			await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+
+			const arch = options.context.architecture
+			const attnCount = computeMixers(arch).filter((mixer) => mixer === 'attention').length
+			const deltaCount = computeMixers(arch).filter((mixer) => mixer === 'delta').length
+			const [winSize, matSize] = computeDeltaStateSizes(arch)
+			const spanWidth = arch.groups * arch.head
+			const stride = computeCacheRowBytes(spanWidth, kvFormat)
+			const pageBytes = Math.max(1, attnCount) * 2 * limit * stride
+			const promptLengths = [1, 7, 8, 15, 33, 35, 39, 41] as const
+			const [refPages, fastPages] = Array.from({ length: 2 }, () =>
+				Array.from({ length: promptLengths.length }, (_, id): BatchPage => ({
+					id: id + 1,
+					format: kvFormat,
+					block: limit,
+					stride,
+					buffer: new ArrayBuffer(pageBytes),
+				})),
+			)
+			const [refDeltas, fastDeltas] = Array.from({ length: 2 }, () =>
+				Array.from({ length: promptLengths.length }, (): DeltaState => ({
+					past: 0,
+					windows: Array.from({ length: deltaCount }, () => new Float32Array(winSize)),
+					matrices: Array.from({ length: deltaCount }, () => new Float32Array(matSize)),
+				})),
+			)
+
+			// Seed all 8 streams at heterogeneous lengths spanning 1..41 positions (across warp boundaries).
+			for (let idx = 0; idx < promptLengths.length; idx += 1) {
+				const len = promptLengths[idx] ?? 1
+				const entries = Array.from({ length: len }, (_, t) => ((t + idx * 5) % 23) + 1)
+				const pos: readonly RotaryPosition[] = entries.map((_, p) => [p, p, p])
+				await Promise.all([
+					refGpu.batch({
+						spans: [
+							{
+								entries,
+								past: 0,
+								positions: pos,
+								pages: [requireValue(refPages?.[idx], 'batch page')],
+								delta: requireValue(refDeltas?.[idx], 'delta state'),
+								readout: false,
+							},
+						],
+						check: stageNothing,
+					}),
+					fastGpu.batch({
+						spans: [
+							{
+								entries,
+								past: 0,
+								positions: pos,
+								pages: [requireValue(fastPages?.[idx], 'batch page')],
+								delta: requireValue(fastDeltas?.[idx], 'delta state'),
+								readout: false,
+							},
+						],
+						check: stageNothing,
+					}),
+				])
+			}
+
+			// Single-token decode across B = 4 then B = 8 triggers attend.slotsDecode / slotsF16Decode.
+			const currentPast: number[] = [...promptLengths]
+			for (const bSize of [4, 8]) {
+				const refSpans: readonly BatchSpan[] = currentPast.slice(0, bSize).map((past, idx) => ({
+					entries: [((past + idx * 7) % 31) + 1],
+					past,
+					positions: [[past, past, past]],
+					pages: [requireValue(refPages?.[idx], 'decode page')],
+					delta: requireValue(refDeltas?.[idx], 'decode delta'),
+					readout: true,
+				}))
+				const fastSpans: readonly BatchSpan[] = currentPast.slice(0, bSize).map((past, idx) => ({
+					entries: [((past + idx * 7) % 31) + 1],
+					past,
+					positions: [[past, past, past]],
+					pages: [requireValue(fastPages?.[idx], 'decode page')],
+					delta: requireValue(fastDeltas?.[idx], 'decode delta'),
+					readout: true,
+				}))
+				const [refOut, fastOut] = await Promise.all([
+					refGpu.batch({ spans: refSpans, check: stageNothing }),
+					fastGpu.batch({ spans: fastSpans, check: stageNothing }),
+				])
+				expect(fastOut.logits).toHaveLength(bSize)
+				for (let idx = 0; idx < bSize; idx += 1) {
+					const rLogit = requireValue(refOut.logits[idx], 'ref batch logits')
+					const fLogit = requireValue(fastOut.logits[idx], 'fast batch logits')
+					const cmp = compareVectors(fLogit, rLogit)
+					expect(cmp.cosine).toBeGreaterThan(0.9999)
+					expect(cmp.maxDiff).toBeLessThan(kvFormat === 'F16' ? 1e-2 : 1e-3)
+					currentPast[idx] = (currentPast[idx] ?? 0) + 1
+				}
+			}
+			expect(uncaptured).toStrictEqual([])
+		},
+	)
 })
