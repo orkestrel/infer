@@ -237,6 +237,8 @@ export class GraphicsBackward implements BackwardInterface {
 	#deltaBatchCapacity = 0
 	#deltaSeqSegCapacity = 0
 	#deltaTrajSlotFloats = 0
+	#deltaWyScratchFloats = 0
+	#deltaWyScratchSlots = 0
 	#blockEntryBuf: GPUBuffer | undefined
 	#blockEntryFloats = 0
 	#dResidualBuf: GPUBuffer | undefined
@@ -3220,10 +3222,21 @@ export class GraphicsBackward implements BackwardInterface {
 		const { dimension, layers, width, queries, groups, head, vocabulary, delta } = architecture
 		const maxRank = Math.max(1, ...this.#adapters.map((pair) => pair.rank))
 		const readoutStrip = Math.min(VOCABULARY_STRIP, vocabulary)
-		const readoutBatch = Math.min(
+		const baseReadoutBatch = Math.min(
 			segLen,
 			Math.max(1, Math.floor((64 * 1024 * 1024) / (4 * Math.max(1, readoutStrip)))),
 		)
+		const readoutCacheRowBytes = Math.ceil(vocabulary / 2) * 4
+		const rawCacheBatch = Math.max(
+			1,
+			Math.floor(BACKWARD_LIMITS.readoutCacheCap / Math.max(1, readoutCacheRowBytes)),
+		)
+		const alignedCacheBatch =
+			rawCacheBatch >= 64 ? Math.floor(rawCacheBatch / 64) * 64 : rawCacheBatch
+		const readoutBatch =
+			vocabulary > readoutStrip && !this.#context.strict
+				? Math.min(baseReadoutBatch, alignedCacheBatch)
+				: baseReadoutBatch
 		const kvSpan = groups * head
 		const qWidth = queries * head
 		const attnProj = computeProjection(architecture)
@@ -3286,6 +3299,12 @@ export class GraphicsBackward implements BackwardInterface {
 			: prev
 
 		if (needWorkRealloc) {
+			const wyScratch = this.#computeDeltaWyScratch(
+				normalizedDeltaBatches,
+				perSeqSeg,
+				deltaValues,
+				deltaInner,
+			)
 			this.#workBuf?.destroy()
 			this.#workBuf = this.#createStorageBuffer(layout.floats * 4, 'workspace')
 			this.#workLayout = layout
@@ -3293,6 +3312,8 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#deltaSeqSegCapacity = perSeqSeg
 			this.#deltaTrajSlotFloats =
 				(Math.max(1, Math.ceil(perSeqSeg / DELTA_WY_CHUNK)) + 1) * deltaMatLen
+			this.#deltaWyScratchFloats = wyScratch.floats
+			this.#deltaWyScratchSlots = wyScratch.slots
 		}
 		const needEntryFloats = (layers + 1) * totalLen * dimension
 		if (this.#blockEntryBuf === undefined || this.#blockEntryFloats < needEntryFloats) {
@@ -3338,7 +3359,11 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 		if (vocabulary > layout.readout.strip && !this.#context.strict) {
 			const cacheBytes = layout.readout.batch * Math.ceil(vocabulary / 2) * 4
-			const maxAllowed = Math.min(this.#limits.buffer, BACKWARD_LIMITS.bufferLimit)
+			const maxAllowed = Math.min(
+				this.#limits.buffer,
+				BACKWARD_LIMITS.bufferLimit,
+				BACKWARD_LIMITS.readoutCacheCap,
+			)
 			if (
 				cacheBytes <= maxAllowed &&
 				(this.#readoutCacheBuffer === undefined || this.#readoutCacheBytes < cacheBytes)
@@ -3346,7 +3371,15 @@ export class GraphicsBackward implements BackwardInterface {
 				this.#readoutCacheBuffer?.destroy()
 				this.#readoutCacheBuffer = this.#createStorageBuffer(cacheBytes, 'readoutCache')
 				this.#readoutCacheBytes = this.#readoutCacheBuffer.size
+			} else if (cacheBytes > maxAllowed && this.#readoutCacheBuffer !== undefined) {
+				this.#readoutCacheBuffer.destroy()
+				this.#readoutCacheBuffer = undefined
+				this.#readoutCacheBytes = 0
 			}
+		} else if (this.#readoutCacheBuffer !== undefined) {
+			this.#readoutCacheBuffer.destroy()
+			this.#readoutCacheBuffer = undefined
+			this.#readoutCacheBytes = 0
 		}
 		if (this.#cachePlan === undefined || this.#cachePlan.sequence < totalLen) {
 			const capBytes = Math.min(
@@ -3503,13 +3536,12 @@ export class GraphicsBackward implements BackwardInterface {
 		const deltaBatches = Math.max(1, sizes.deltaBatches ?? 1)
 		const perSeqSeg = Math.max(1, Math.ceil(sizes.segLen / deltaBatches))
 		const wyChunks = Math.max(1, Math.ceil(perSeqSeg / DELTA_WY_CHUNK))
-		const wyWidth = Math.min(DELTA_WY_CHUNK, perSeqSeg)
-		const wyScratchFloats =
-			sizes.deltaValues === 0
-				? 0
-				: 3 * sizes.deltaValues * wyWidth +
-					6 * sizes.deltaValues * wyWidth * wyWidth +
-					7 * wyWidth * sizes.deltaInner
+		const wyScratch = this.#computeDeltaWyScratch(
+			deltaBatches,
+			perSeqSeg,
+			sizes.deltaValues,
+			sizes.deltaInner,
+		)
 		const allocs: readonly number[] = [
 			sizes.totalLen * sizes.kvSpan, // 0: layerK
 			sizes.totalLen * sizes.kvSpan, // 1: layerV
@@ -3554,7 +3586,7 @@ export class GraphicsBackward implements BackwardInterface {
 			sizes.segLen * sizes.deltaValues, // 40: betaSig
 			sizes.segLen * sizes.deltaValues, // 41: decayVal
 			sizes.segLen * sizes.deltaValues, // 42: alphaRaw
-			deltaBatches * (wyChunks + 1) * sizes.deltaMatLen + wyScratchFloats, // 43: delta chunk states + WY scratch
+			deltaBatches * (wyChunks + 1) * sizes.deltaMatLen + wyScratch.slots * wyScratch.floats, // 43: delta chunk states + WY scratch
 			sizes.deltaMatLen * deltaBatches, // 44: dState
 			sizes.segLen * sizes.deltaInner, // 45: recurOut
 			sizes.segLen * sizes.deltaInner, // 46: dRecurOut
@@ -5966,18 +5998,14 @@ export class GraphicsBackward implements BackwardInterface {
 				destination: { offset: kOff, stride: qkWidth },
 			}),
 		)
-		// Run Difference-Form Compact WY forward per sequence -> trajCarry[b] / chunkStates + recurOut[b]
+		// Run Difference-Form Compact WY forward across all packed sequences -> trajCarry[b] / chunkStates + recurOut[b]
 		const wyScratchOff =
 			wl.delta.recurrence.trajectory + this.#deltaBatchCapacity * this.#deltaTrajSlotFloats
 		const wyChunks = Math.ceil(count / DELTA_WY_CHUNK)
 		const scaleBits = readFloatBits(1 / Math.sqrt(head))
-		for (let b = 0; b < batchCount; b += 1) {
-			const tokBase = b * count
-			const stateBase =
-				batchCount === 1
-					? wl.delta.recurrence.trajectory
-					: wl.delta.recurrence.trajectory + b * this.#deltaTrajSlotFloats
-			if (batchCount > 1) {
+		if (batchCount > 1) {
+			for (let b = 0; b < batchCount; b += 1) {
+				const stateBase = wl.delta.recurrence.trajectory + b * this.#deltaTrajSlotFloats
 				this.#dispatchCorePass(
 					batch,
 					buildCopyPass(this.#limits, state, {
@@ -5988,23 +6016,31 @@ export class GraphicsBackward implements BackwardInterface {
 					}),
 				)
 			}
-			this.#dispatchDeltaWYForward(batch, {
-				state,
-				qOffset: qOff + tokBase * qkWidth,
-				kOffset: kOff + tokBase * qkWidth,
-				vOffset: wl.delta.convolution.gradient + tokBase * inner,
-				betaOffset: wl.delta.gates.beta + tokBase * values,
-				logOffset: wl.delta.gates.decay + tokBase * values,
-				stateBase,
-				scratchOffset: wyScratchOff,
-				outOffset: wl.delta.recurrence.output + tokBase * inner,
-				count,
-				keys,
-				values,
-				head,
-				scaleBits,
-				writeEndState: true,
-			})
+		}
+		this.#dispatchDeltaWYForward(batch, {
+			state,
+			qOffset: qOff,
+			kOffset: kOff,
+			vOffset: wl.delta.convolution.gradient,
+			betaOffset: wl.delta.gates.beta,
+			logOffset: wl.delta.gates.decay,
+			stateBase: wl.delta.recurrence.trajectory,
+			scratchOffset: wyScratchOff,
+			outOffset: wl.delta.recurrence.output,
+			count,
+			keys,
+			values,
+			head,
+			scaleBits,
+			writeEndState: true,
+			batchCount,
+			rowStride: count,
+			stateStride: this.#deltaTrajSlotFloats,
+			scratchStride: this.#deltaWyScratchFloats,
+			reuseAllChunks: this.#deltaWyScratchSlots >= batchCount * wyChunks,
+		})
+		for (let b = 0; b < batchCount; b += 1) {
+			const stateBase = wl.delta.recurrence.trajectory + b * this.#deltaTrajSlotFloats
 			// Advance S_carry[b] = S[end] for the next segment
 			this.#dispatchCorePass(
 				batch,
@@ -8678,32 +8714,35 @@ export class GraphicsBackward implements BackwardInterface {
 				values,
 			)
 			for (let b = 0; b < batchCount; b += 1) {
-				const tokBase = b * segLen
-				const trajBase =
-					batchCount === 1
-						? wl.delta.recurrence.trajectory
-						: wl.delta.recurrence.trajectory + b * this.#deltaTrajSlotFloats
+				const trajBase = wl.delta.recurrence.trajectory + b * this.#deltaTrajSlotFloats
 				const boundFloatOff =
 					((deltaLayerOrd * batchCount + b) * segments.length + s) * deltaBoundStride
 				this.#copyBoundsToWork(batch, boundFloatOff + winLen, trajBase, matLen)
-				this.#dispatchDeltaWYForward(batch, {
-					state,
-					qOffset: qOff + tokBase * qkWidth,
-					kOffset: kOff + tokBase * qkWidth,
-					vOffset: vOff + tokBase * inner,
-					betaOffset: wl.delta.gates.beta + tokBase * values,
-					logOffset: wl.delta.gates.decay + tokBase * values,
-					stateBase: trajBase,
-					scratchOffset: wyScratchOff,
-					outOffset: wl.delta.recurrence.output + tokBase * inner,
-					count: segLen,
-					keys,
-					values,
-					head,
-					scaleBits,
-					writeEndState: false,
-				})
 			}
+			const wyChunks = Math.ceil(segLen / DELTA_WY_CHUNK)
+			const reuseAllChunks = this.#deltaWyScratchSlots >= batchCount * wyChunks
+			this.#dispatchDeltaWYForward(batch, {
+				state,
+				qOffset: qOff,
+				kOffset: kOff,
+				vOffset: vOff,
+				betaOffset: wl.delta.gates.beta,
+				logOffset: wl.delta.gates.decay,
+				stateBase: wl.delta.recurrence.trajectory,
+				scratchOffset: wyScratchOff,
+				outOffset: wl.delta.recurrence.output,
+				count: segLen,
+				keys,
+				values,
+				head,
+				scaleBits,
+				writeEndState: false,
+				batchCount,
+				rowStride: segLen,
+				stateStride: this.#deltaTrajSlotFloats,
+				scratchStride: this.#deltaWyScratchFloats,
+				reuseAllChunks,
+			})
 			this.#normalizeForward(batch, {
 				layer,
 				target: 'ssm_norm',
@@ -8842,37 +8881,34 @@ export class GraphicsBackward implements BackwardInterface {
 				width: head,
 				accumulateDx: false,
 			})
-			// Backward through Difference-Form Compact WY DeltaNet recurrence per sequence (updates dState[b] in place!)
-			for (let b = 0; b < batchCount; b += 1) {
-				const tokBase = b * segLen
-				const trajBase =
-					batchCount === 1
-						? wl.delta.recurrence.trajectory
-						: wl.delta.recurrence.trajectory + b * this.#deltaTrajSlotFloats
-				this.#dispatchDeltaWYBackward(batch, {
-					state,
-					qOffset: qOff + tokBase * qkWidth,
-					kOffset: kOff + tokBase * qkWidth,
-					vOffset: vOff + tokBase * inner,
-					betaOffset: wl.delta.gates.beta + tokBase * values,
-					logOffset: wl.delta.gates.decay + tokBase * values,
-					stateBase: trajBase,
-					scratchOffset: wyScratchOff,
-					dOutOffset: wl.delta.recurrence.gradients.output + tokBase * inner,
-					dStateOffset: wl.delta.recurrence.state + b * matLen,
-					dqHeadOffset: wl.delta.recurrence.gradients.queries + tokBase * inner,
-					dkHeadOffset: wl.delta.recurrence.gradients.keys + tokBase * inner,
-					dvOffset: wl.delta.recurrence.gradients.values + tokBase * inner,
-					dBetaOffset: wl.delta.gates.gradients.beta + tokBase * values,
-					dLogOffset: wl.delta.gates.gradients.decay + tokBase * values,
-					count: segLen,
-					keys,
-					values,
-					head,
-					scaleBits,
-					recomputeLast: batchCount > 1,
-				})
-			}
+			// Backward through Difference-Form Compact WY DeltaNet recurrence across all sequences (updates dState[0..B-1] in place!)
+			this.#dispatchDeltaWYBackward(batch, {
+				state,
+				qOffset: qOff,
+				kOffset: kOff,
+				vOffset: vOff,
+				betaOffset: wl.delta.gates.beta,
+				logOffset: wl.delta.gates.decay,
+				stateBase: wl.delta.recurrence.trajectory,
+				scratchOffset: wyScratchOff,
+				dOutOffset: wl.delta.recurrence.gradients.output,
+				dStateOffset: wl.delta.recurrence.state,
+				dqHeadOffset: wl.delta.recurrence.gradients.queries,
+				dkHeadOffset: wl.delta.recurrence.gradients.keys,
+				dvOffset: wl.delta.recurrence.gradients.values,
+				dBetaOffset: wl.delta.gates.gradients.beta,
+				dLogOffset: wl.delta.gates.gradients.decay,
+				count: segLen,
+				keys,
+				values,
+				head,
+				scaleBits,
+				batchCount,
+				rowStride: segLen,
+				stateStride: this.#deltaTrajSlotFloats,
+				scratchStride: this.#deltaWyScratchFloats,
+				reuseAllChunks,
+			})
 			// Backward through unit-normalization of Q and K across all packed rows
 			// Write dPreUnit Q into wl.delta.convolution.gradient[0..qkWidth], dPreUnit K into wl.delta.convolution.gradient[qkWidth..2*qkWidth], dV into wl.delta.convolution.gradient[2*qkWidth..channels]
 			this.#dispatchBackwardPass(
@@ -9145,6 +9181,63 @@ export class GraphicsBackward implements BackwardInterface {
 		)
 	}
 
+	// Computes per-chunk WY scratch floats and slot count (per-(b, c) when <= 96 MiB, else per-b).
+	#computeDeltaWyScratch(
+		deltaBatches: number,
+		perSeqSeg: number,
+		deltaValues: number,
+		deltaInner: number,
+	): { readonly floats: number; readonly slots: number } {
+		if (deltaValues === 0) return { floats: 0, slots: 0 }
+		const wyChunks = Math.max(1, Math.ceil(perSeqSeg / DELTA_WY_CHUNK))
+		const wyWidth = Math.min(DELTA_WY_CHUNK, perSeqSeg)
+		const floats =
+			3 * deltaValues * wyWidth + 6 * deltaValues * wyWidth * wyWidth + 7 * wyWidth * deltaInner
+		const perSeqWyBytes = deltaBatches * wyChunks * floats * 4
+		const slots = perSeqWyBytes <= 96 * 1024 * 1024 ? deltaBatches * wyChunks : deltaBatches
+		return { floats, slots }
+	}
+
+	// Dispatches `wyLam`, `wyGram`, and `wySolve` over `batchCount * chunks` `(b, c)` pairs.
+	#dispatchDeltaWYPrep(
+		batch: WGSLBatchInterface,
+		state: PassBinding,
+		params: readonly number[],
+		batchCount: number,
+		chunks: number,
+		cLen: number,
+		values: number,
+	): void {
+		const totalChunks = batchCount * chunks
+		this.#dispatchBackwardPass(
+			batch,
+			'deltaRecurBwd',
+			'wyLam',
+			[state],
+			params,
+			computePassGroups(Math.ceil((totalChunks * values) / PASS_WORKGROUP), this.#limits),
+		)
+		this.#dispatchBackwardPass(
+			batch,
+			'deltaRecurBwd',
+			'wyGram',
+			[state],
+			params,
+			computePassGroups(
+				Math.ceil((totalChunks * values * cLen * cLen) / PASS_WORKGROUP),
+				this.#limits,
+			),
+		)
+		this.#dispatchBackwardPass(
+			batch,
+			'deltaRecurBwd',
+			'wySolve',
+			[state],
+			params,
+			computePassGroups(Math.ceil((totalChunks * values * cLen) / PASS_WORKGROUP), this.#limits),
+		)
+	}
+
 	// Dispatches Difference-Form Compact WY C = 64 forward recurrence across chunks.
 	#dispatchDeltaWYForward(
 		batch: WGSLBatchInterface,
@@ -9164,6 +9257,11 @@ export class GraphicsBackward implements BackwardInterface {
 			readonly head: number
 			readonly scaleBits: number
 			readonly writeEndState: boolean
+			readonly batchCount: number
+			readonly rowStride: number
+			readonly stateStride: number
+			readonly scratchStride: number
+			readonly reuseAllChunks: boolean
 		},
 	): void {
 		const {
@@ -9182,11 +9280,100 @@ export class GraphicsBackward implements BackwardInterface {
 			head,
 			scaleBits,
 			writeEndState,
+			batchCount,
+			rowStride,
+			stateStride,
+			scratchStride,
+			reuseAllChunks,
 		} = options
 		const qkWidth = keys * head
 		const inner = values * head
 		const matLen = values * head * head
 		const chunkCount = Math.ceil(count / DELTA_WY_CHUNK)
+		const slotChunks = reuseAllChunks ? chunkCount : 1
+		if (reuseAllChunks) {
+			const fullChunks = Math.floor(count / DELTA_WY_CHUNK)
+			if (fullChunks > 0) {
+				this.#dispatchDeltaWYPrep(
+					batch,
+					state,
+					[
+						qOffset,
+						kOffset,
+						vOffset,
+						betaOffset,
+						logOffset,
+						stateBase,
+						stateBase + matLen,
+						outOffset,
+						0,
+						0,
+						0,
+						0,
+						0,
+						0,
+						0,
+						scratchOffset,
+						DELTA_WY_CHUNK,
+						keys,
+						values,
+						head,
+						scaleBits,
+						batchCount,
+						rowStride,
+						stateStride,
+						scratchStride,
+						fullChunks,
+						slotChunks,
+					],
+					batchCount,
+					fullChunks,
+					DELTA_WY_CHUNK,
+					values,
+				)
+			}
+			const tailLen = count - fullChunks * DELTA_WY_CHUNK
+			if (tailLen > 0) {
+				const tailStart = fullChunks * DELTA_WY_CHUNK
+				this.#dispatchDeltaWYPrep(
+					batch,
+					state,
+					[
+						qOffset + tailStart * qkWidth,
+						kOffset + tailStart * qkWidth,
+						vOffset + tailStart * inner,
+						betaOffset + tailStart * values,
+						logOffset + tailStart * values,
+						stateBase + fullChunks * matLen,
+						stateBase + (fullChunks + 1) * matLen,
+						outOffset + tailStart * inner,
+						0,
+						0,
+						0,
+						0,
+						0,
+						0,
+						0,
+						scratchOffset + fullChunks * scratchStride,
+						tailLen,
+						keys,
+						values,
+						head,
+						scaleBits,
+						batchCount,
+						rowStride,
+						stateStride,
+						scratchStride,
+						1,
+						slotChunks,
+					],
+					batchCount,
+					1,
+					tailLen,
+					values,
+				)
+			}
+		}
 		for (let c = 0; c < chunkCount; c += 1) {
 			const cStart = c * DELTA_WY_CHUNK
 			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
@@ -9206,44 +9393,32 @@ export class GraphicsBackward implements BackwardInterface {
 				0,
 				0,
 				0,
-				scratchOffset,
+				scratchOffset + (reuseAllChunks ? c * scratchStride : 0),
 				cLen,
 				keys,
 				values,
 				head,
 				scaleBits,
+				batchCount,
+				rowStride,
+				stateStride,
+				scratchStride,
+				1,
+				slotChunks,
 			]
-			this.#dispatchBackwardPass(
-				batch,
-				'deltaRecurBwd',
-				'wyLam',
-				[state],
-				params,
-				computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
-			)
-			this.#dispatchBackwardPass(
-				batch,
-				'deltaRecurBwd',
-				'wyGram',
-				[state],
-				params,
-				computePassGroups(Math.ceil((values * cLen * cLen) / PASS_WORKGROUP), this.#limits),
-			)
-			this.#dispatchBackwardPass(
-				batch,
-				'deltaRecurBwd',
-				'wySolve',
-				[state],
-				params,
-				computePassGroups(Math.ceil((values * cLen) / PASS_WORKGROUP), this.#limits),
-			)
+			if (!reuseAllChunks) {
+				this.#dispatchDeltaWYPrep(batch, state, params, batchCount, 1, cLen, values)
+			}
 			this.#dispatchBackwardPass(
 				batch,
 				'deltaRecurBwd',
 				'wyProjB',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9251,7 +9426,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'wySolveR',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9259,7 +9437,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyFwdOut',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			if (writeEndState || c + 1 < chunkCount) {
 				this.#dispatchBackwardPass(
@@ -9268,7 +9449,7 @@ export class GraphicsBackward implements BackwardInterface {
 					'wyFwdState',
 					[state],
 					params,
-					computePassGroups(Math.ceil(matLen / PASS_WORKGROUP), this.#limits),
+					computePassGroups(Math.ceil((batchCount * matLen) / PASS_WORKGROUP), this.#limits),
 				)
 			}
 		}
@@ -9298,7 +9479,11 @@ export class GraphicsBackward implements BackwardInterface {
 			readonly values: number
 			readonly head: number
 			readonly scaleBits: number
-			readonly recomputeLast?: boolean
+			readonly batchCount: number
+			readonly rowStride: number
+			readonly stateStride: number
+			readonly scratchStride: number
+			readonly reuseAllChunks: boolean
 		},
 	): void {
 		const {
@@ -9322,11 +9507,17 @@ export class GraphicsBackward implements BackwardInterface {
 			values,
 			head,
 			scaleBits,
+			batchCount,
+			rowStride,
+			stateStride,
+			scratchStride,
+			reuseAllChunks,
 		} = options
 		const qkWidth = keys * head
 		const inner = values * head
 		const matLen = values * head * head
 		const chunkCount = Math.ceil(count / DELTA_WY_CHUNK)
+		const slotChunks = reuseAllChunks ? chunkCount : 1
 		for (let c = chunkCount - 1; c >= 0; c -= 1) {
 			const cStart = c * DELTA_WY_CHUNK
 			const cLen = Math.min(DELTA_WY_CHUNK, count - cStart)
@@ -9346,45 +9537,31 @@ export class GraphicsBackward implements BackwardInterface {
 				dvOffset + cStart * inner,
 				dBetaOffset + cStart * values,
 				dLogOffset + cStart * values,
-				scratchOffset,
+				scratchOffset + (reuseAllChunks ? c * scratchStride : 0),
 				cLen,
 				keys,
 				values,
 				head,
 				scaleBits,
+				batchCount,
+				rowStride,
+				stateStride,
+				scratchStride,
+				1,
+				slotChunks,
 			]
-			if (c < chunkCount - 1 || options.recomputeLast === true) {
-				this.#dispatchBackwardPass(
-					batch,
-					'deltaRecurBwd',
-					'wyLam',
-					[state],
-					params,
-					computePassGroups(Math.ceil(values / PASS_WORKGROUP), this.#limits),
-				)
-				this.#dispatchBackwardPass(
-					batch,
-					'deltaRecurBwd',
-					'wyGram',
-					[state],
-					params,
-					computePassGroups(Math.ceil((values * cLen * cLen) / PASS_WORKGROUP), this.#limits),
-				)
-				this.#dispatchBackwardPass(
-					batch,
-					'deltaRecurBwd',
-					'wySolve',
-					[state],
-					params,
-					computePassGroups(Math.ceil((values * cLen) / PASS_WORKGROUP), this.#limits),
-				)
+			if (!reuseAllChunks && c < chunkCount - 1) {
+				this.#dispatchDeltaWYPrep(batch, state, params, batchCount, 1, cLen, values)
 				this.#dispatchBackwardPass(
 					batch,
 					'deltaRecurBwd',
 					'wyProjB',
 					[state],
 					params,
-					computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+					computePassGroups(
+						Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+						this.#limits,
+					),
 				)
 				this.#dispatchBackwardPass(
 					batch,
@@ -9392,7 +9569,10 @@ export class GraphicsBackward implements BackwardInterface {
 					'wySolveR',
 					[state],
 					params,
-					computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+					computePassGroups(
+						Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+						this.#limits,
+					),
 				)
 			}
 			this.#dispatchBackwardPass(
@@ -9401,7 +9581,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdDSK',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9409,7 +9592,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdDB',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9417,7 +9603,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdPairs',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * cLen) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * cLen) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9425,7 +9614,10 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdQK',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen * head) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(
+					Math.ceil((batchCount * values * cLen * head) / PASS_WORKGROUP),
+					this.#limits,
+				),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9433,7 +9625,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdBetaLam',
 				[state],
 				params,
-				computePassGroups(Math.ceil((values * cLen) / PASS_WORKGROUP), this.#limits),
+				computePassGroups(Math.ceil((batchCount * values * cLen) / PASS_WORKGROUP), this.#limits),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9441,7 +9633,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdLogSuffix',
 				[state],
 				params,
-				computePassGroups(values, this.#limits),
+				computePassGroups(batchCount * values, this.#limits),
 			)
 			this.#dispatchBackwardPass(
 				batch,
@@ -9449,7 +9641,7 @@ export class GraphicsBackward implements BackwardInterface {
 				'wyBwdStateUpdate',
 				[state],
 				params,
-				computePassGroups(Math.ceil(matLen / PASS_WORKGROUP), this.#limits),
+				computePassGroups(Math.ceil((batchCount * matLen) / PASS_WORKGROUP), this.#limits),
 			)
 		}
 		this.#dispatchBackwardPass(
@@ -9479,8 +9671,14 @@ export class GraphicsBackward implements BackwardInterface {
 				values,
 				head,
 				scaleBits,
+				batchCount,
+				rowStride,
+				stateStride,
+				scratchStride,
+				1,
+				slotChunks,
 			],
-			computePassGroups(Math.ceil((count * qkWidth) / PASS_WORKGROUP), this.#limits),
+			computePassGroups(Math.ceil((batchCount * count * qkWidth) / PASS_WORKGROUP), this.#limits),
 		)
 	}
 }

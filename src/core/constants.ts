@@ -5032,6 +5032,7 @@ export const BACKWARD_LIMITS = Object.freeze({
 	flushWorkBudget: 120_000_000_000,
 	flushDispatchCap: 10_000,
 	activationCacheCap: 512 * 1024 * 1024,
+	readoutCacheCap: 128 * 1024 * 1024,
 	outerSplitFloats: 2 * 1024 * 1024,
 })
 
@@ -18101,6 +18102,12 @@ export const BACKWARD_SHAPES: Readonly<Record<BackwardPassProgram, WGSLStruct>> 
 		values: 'u32',
 		width: 'u32',
 		scale: 'u32',
+		batch: 'u32',
+		rowStride: 'u32',
+		stateStride: 'u32',
+		scratchStride: 'u32',
+		chunks: 'u32',
+		slotChunks: 'u32',
 	}),
 	deltaDecayBwd: createWGSLStruct('Shape', {
 		alphaRaw: 'u32',
@@ -21275,16 +21282,22 @@ export const BACKWARD_PROGRAMS: {
 				size: [64, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
-	let h = readPlace(dispatch) * 64u + local;
 	let H = shape.values;
-	if (h >= H) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * shape.chunks * H) {
 		return;
 	}
+	let chIdx = gIdx / H;
+	let h = gIdx % H;
+	let b = chIdx / shape.chunks;
+	let ch = chIdx % shape.chunks;
 	let M = shape.count;
-	let lamOff = shape.wyScratch;
+	let tokBase = b * shape.rowStride + ch * M;
+	let lamOff = shape.wyScratch + (b * shape.slotChunks + ch) * shape.scratchStride;
+	let logBase = shape.logOffset + tokBase * H;
 	var acc = 0.0;
 	for (var t = 0u; t < M; t += 1u) {
-		acc = acc + state[shape.logOffset + t * H + h];
+		acc = acc + state[logBase + t * H + h];
 		state[lamOff + h * M + t] = acc;
 	}
 `,
@@ -21305,15 +21318,20 @@ export const BACKWARD_PROGRAMS: {
 	let D = shape.width;
 	let CC = M * M;
 	let HCC = H * CC;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCC) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * shape.chunks * HCC) {
 		return;
 	}
+	let chIdx = gIdx / HCC;
+	let idx = gIdx % HCC;
+	let b = chIdx / shape.chunks;
+	let ch = chIdx % shape.chunks;
+	let tokBase = b * shape.rowStride + ch * M;
 	let h = idx / CC;
 	let r = idx % CC;
 	let t = r / M;
 	let s = r % M;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + (b * shape.slotChunks + ch) * shape.scratchStride;
 	let kkOff = lamOff + H * M;
 	let aaOff = kkOff + HCC;
 	let ppOff = aaOff + HCC;
@@ -21324,9 +21342,9 @@ export const BACKWARD_PROGRAMS: {
 		return;
 	}
 	let g = h % shape.keys;
-	let qBase = shape.qOffset + (t * shape.keys + g) * D;
-	let ktBase = shape.kOffset + (t * shape.keys + g) * D;
-	let ksBase = shape.kOffset + (s * shape.keys + g) * D;
+	let qBase = shape.qOffset + ((tokBase + t) * shape.keys + g) * D;
+	let ktBase = shape.kOffset + ((tokBase + t) * shape.keys + g) * D;
+	let ksBase = shape.kOffset + ((tokBase + s) * shape.keys + g) * D;
 	var dotQK = 0.0;
 	var dotKK = 0.0;
 	for (var d = 0u; d < D; d += 1u) {
@@ -21356,18 +21374,24 @@ export const BACKWARD_PROGRAMS: {
 	let M = shape.count;
 	let H = shape.values;
 	let HC = H * M;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HC) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * shape.chunks * HC) {
 		return;
 	}
+	let chIdx = gIdx / HC;
+	let idx = gIdx % HC;
+	let b = chIdx / shape.chunks;
+	let ch = chIdx % shape.chunks;
+	let tokBase = b * shape.rowStride + ch * M;
 	let h = idx / M;
 	let c = idx % M;
 	let CC = M * M;
 	let HCC = H * CC;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + (b * shape.slotChunks + ch) * shape.scratchStride;
 	let kkOff = lamOff + HC;
 	let aaOff = kkOff + HCC;
 	let ttOff = aaOff + 2u * HCC;
+	let betaBase = shape.betaOffset + tokBase * H;
 	for (var t = 0u; t < M; t += 1u) {
 		let outIdx = ttOff + (h * M + t) * M + c;
 		if (t < c) {
@@ -21375,7 +21399,7 @@ export const BACKWARD_PROGRAMS: {
 			continue;
 		}
 		var acc = select(0.0, 1.0, t == c);
-		let betaT = state[shape.betaOffset + t * H + h];
+		let betaT = state[betaBase + t * H + h];
 		for (var m = c; m < t; m += 1u) {
 			let e = (h * M + t) * M + m;
 			acc = acc - (betaT * state[aaOff + e] * state[kkOff + e]) * state[ttOff + (h * M + m) * M + c];
@@ -21400,22 +21424,25 @@ export const BACKWARD_PROGRAMS: {
 	let D = shape.width;
 	let HC = H * M;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCD) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCD) {
 		return;
 	}
+	let b = gIdx / HCD;
+	let idx = gIdx % HCD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / (M * D);
 	let rem = idx % (M * D);
 	let t = rem / D;
 	let line = rem % D;
 	let g = h % shape.keys;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let uuOff = lamOff + HC + 6u * H * M * M;
 	let ccOff = uuOff + HCD;
 	let bbOff = ccOff + HCD;
-	let sRow = shape.sInOffset + (h * D + line) * D;
-	let qBase = shape.qOffset + (t * shape.keys + g) * D;
-	let kBase = shape.kOffset + (t * shape.keys + g) * D;
+	let sRow = shape.sInOffset + b * shape.stateStride + (h * D + line) * D;
+	let qBase = shape.qOffset + ((tokBase + t) * shape.keys + g) * D;
+	let kBase = shape.kOffset + ((tokBase + t) * shape.keys + g) * D;
 	var uVal = emptyCompensatedSum();
 	var cVal = emptyCompensatedSum();
 	for (var col = 0u; col < D; col += 1u) {
@@ -21427,9 +21454,9 @@ export const BACKWARD_PROGRAMS: {
 	let cTotal = cVal.sum + cVal.error;
 	state[uuOff + idx] = uTotal;
 	state[ccOff + idx] = cTotal;
-	let betaT = state[shape.betaOffset + t * H + h];
+	let betaT = state[shape.betaOffset + (tokBase + t) * H + h];
 	let aT = exp(state[lamOff + h * M + t]);
-	let vVal = state[shape.vOffset + (t * H + h) * D + line];
+	let vVal = state[shape.vOffset + ((tokBase + t) * H + h) * D + line];
 	state[bbOff + idx] = betaT * (vVal - aT * uTotal);
 `,
 			},
@@ -21449,15 +21476,17 @@ export const BACKWARD_PROGRAMS: {
 	let D = shape.width;
 	let HC = H * M;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCD) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCD) {
 		return;
 	}
+	let b = gIdx / HCD;
+	let idx = gIdx % HCD;
 	let h = idx / (M * D);
 	let rem = idx % (M * D);
 	let t = rem / D;
 	let d = rem % D;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let ttOff = lamOff + HC + 3u * H * M * M;
 	let bbOff = lamOff + HC + 6u * H * M * M + 2u * HCD;
 	let rrOff = bbOff + HCD;
@@ -21484,15 +21513,18 @@ export const BACKWARD_PROGRAMS: {
 	let D = shape.width;
 	let HC = H * M;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCD) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCD) {
 		return;
 	}
+	let b = gIdx / HCD;
+	let idx = gIdx % HCD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / (M * D);
 	let rem = idx % (M * D);
 	let t = rem / D;
 	let d = rem % D;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let ppOff = lamOff + HC + 2u * H * M * M;
 	let ccOff = lamOff + HC + 6u * H * M * M + HCD;
 	let rrOff = ccOff + 2u * HCD;
@@ -21502,7 +21534,7 @@ export const BACKWARD_PROGRAMS: {
 		acc = acc + state[ppOff + (h * M + t) * M + s] * state[rrOff + (h * M + s) * D + d];
 	}
 	let scale = bitcast<f32>(shape.scale);
-	state[shape.outOffset + (t * H + h) * D + d] = acc * scale;
+	state[shape.outOffset + ((tokBase + t) * H + h) * D + d] = acc * scale;
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
@@ -21520,29 +21552,35 @@ export const BACKWARD_PROGRAMS: {
 	let H = shape.values;
 	let D = shape.width;
 	let DD = D * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= H * DD) {
+	let HDD = H * DD;
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HDD) {
 		return;
 	}
+	let b = gIdx / HDD;
+	let idx = gIdx % HDD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / DD;
 	let rem = idx % DD;
 	let line = rem / D;
 	let col = rem % D;
 	let g = h % shape.keys;
 	let HC = H * M;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let aaOff = lamOff + HC + H * M * M;
 	let rrOff = lamOff + HC + 6u * H * M * M + 3u * HC * D;
 	let last = M - 1u;
 	let aEnd = exp(state[lamOff + h * M + last]);
-	var acc = pushCompensatedSum(emptyCompensatedSum(), aEnd * state[shape.sInOffset + idx]);
+	let sIn = shape.sInOffset + b * shape.stateStride;
+	let sOut = shape.sOutOffset + b * shape.stateStride;
+	var acc = pushCompensatedSum(emptyCompensatedSum(), aEnd * state[sIn + idx]);
 	for (var s = 0u; s < M; s += 1u) {
 		let eS = state[aaOff + (h * M + last) * M + s];
 		let rVal = state[rrOff + (h * M + s) * D + line];
-		let kVal = state[shape.kOffset + (s * shape.keys + g) * D + col];
+		let kVal = state[shape.kOffset + ((tokBase + s) * shape.keys + g) * D + col];
 		acc = pushCompensatedSum(acc, eS * rVal * kVal);
 	}
-	state[shape.sOutOffset + idx] = acc.sum + acc.error;
+	state[sOut + idx] = acc.sum + acc.error;
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
@@ -21561,22 +21599,25 @@ export const BACKWARD_PROGRAMS: {
 	let D = shape.width;
 	let HC = H * M;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCD) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCD) {
 		return;
 	}
+	let b = gIdx / HCD;
+	let idx = gIdx % HCD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / (M * D);
 	let rem = idx % (M * D);
 	let s = rem / D;
 	let line = rem % D;
 	let g = h % shape.keys;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let aaOff = lamOff + HC + H * M * M;
 	let ppOff = aaOff + H * M * M;
 	let dskOff = lamOff + HC + 6u * H * M * M + 4u * HCD;
 	let drOff = dskOff + HCD;
-	let dsRow = shape.dStateOffset + (h * D + line) * D;
-	let kBase = shape.kOffset + (s * shape.keys + g) * D;
+	let dsRow = shape.dStateOffset + b * H * D * D + (h * D + line) * D;
+	let kBase = shape.kOffset + ((tokBase + s) * shape.keys + g) * D;
 	var dsk = 0.0;
 	for (var col = 0u; col < D; col += 1u) {
 		dsk = dsk + state[dsRow + col] * state[kBase + col];
@@ -21587,7 +21628,7 @@ export const BACKWARD_PROGRAMS: {
 	var drAcc = eS * dsk;
 	for (var t = s; t < M; t += 1u) {
 		let pVal = state[ppOff + (h * M + t) * M + s];
-		let oVal = scale * state[shape.dOutOffset + (t * H + h) * D + line];
+		let oVal = scale * state[shape.dOutOffset + ((tokBase + t) * H + h) * D + line];
 		drAcc = drAcc + pVal * oVal;
 	}
 	state[drOff + idx] = drAcc;
@@ -21609,15 +21650,18 @@ export const BACKWARD_PROGRAMS: {
 	let D = shape.width;
 	let HC = H * M;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCD) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCD) {
 		return;
 	}
+	let b = gIdx / HCD;
+	let idx = gIdx % HCD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / (M * D);
 	let rem = idx % (M * D);
 	let s = rem / D;
 	let d = rem % D;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let ttOff = lamOff + HC + 3u * H * M * M;
 	let drOff = lamOff + HC + 6u * H * M * M + 5u * HCD;
 	let dbOff = drOff + HCD;
@@ -21626,7 +21670,7 @@ export const BACKWARD_PROGRAMS: {
 		acc = acc + state[ttOff + (h * M + t) * M + s] * state[drOff + (h * M + t) * D + d];
 	}
 	state[dbOff + idx] = acc;
-	state[shape.dvOffset + (s * H + h) * D + d] = state[shape.betaOffset + s * H + h] * acc;
+	state[shape.dvOffset + ((tokBase + s) * H + h) * D + d] = state[shape.betaOffset + (tokBase + s) * H + h] * acc;
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
@@ -21647,15 +21691,18 @@ export const BACKWARD_PROGRAMS: {
 	let HCC = H * CC;
 	let HC = H * M;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCC) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCC) {
 		return;
 	}
+	let b = gIdx / HCC;
+	let idx = gIdx % HCC;
+	let tokBase = b * shape.rowStride;
 	let h = idx / CC;
 	let r = idx % CC;
 	let t = r / M;
 	let s = r % M;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let dpOff = lamOff + HC + 4u * HCC;
 	let dlOff = dpOff + HCC;
 	if (s > t) {
@@ -21666,7 +21713,7 @@ export const BACKWARD_PROGRAMS: {
 	let rrOff = lamOff + HC + 6u * HCC + 3u * HCD;
 	let dbOff = rrOff + 3u * HCD;
 	let scale = bitcast<f32>(shape.scale);
-	let oBase = shape.dOutOffset + (t * H + h) * D;
+	let oBase = shape.dOutOffset + ((tokBase + t) * H + h) * D;
 	let rBase = rrOff + (h * M + s) * D;
 	let dbBase = dbOff + (h * M + t) * D;
 	var dotOR = 0.0;
@@ -21700,16 +21747,19 @@ export const BACKWARD_PROGRAMS: {
 	let CC = M * M;
 	let HCC = H * CC;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HCD) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HCD) {
 		return;
 	}
+	let b = gIdx / HCD;
+	let idx = gIdx % HCD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / (M * D);
 	let rem = idx % (M * D);
 	let u = rem / D;
 	let col = rem % D;
 	let g = h % shape.keys;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let aaOff = lamOff + HC + HCC;
 	let dpOff = lamOff + HC + 4u * HCC;
 	let dlOff = dpOff + HCC;
@@ -21717,13 +21767,13 @@ export const BACKWARD_PROGRAMS: {
 	let dbOff = rrOff + 3u * HCD;
 	let aU = exp(state[lamOff + h * M + u]);
 	let eU = exp(state[lamOff + h * M + (M - 1u)] - state[lamOff + h * M + u]);
-	let betaU = state[shape.betaOffset + u * H + h];
+	let betaU = state[shape.betaOffset + (tokBase + u) * H + h];
 	let scale = bitcast<f32>(shape.scale);
 	var dqAcc = 0.0;
 	var dkAcc = 0.0;
-	let sHeadBase = shape.sInOffset + h * D * D + col;
-	let dsHeadBase = shape.dStateOffset + h * D * D + col;
-	let oBaseU = shape.dOutOffset + (u * H + h) * D;
+	let sHeadBase = shape.sInOffset + b * shape.stateStride + h * D * D + col;
+	let dsHeadBase = shape.dStateOffset + b * H * D * D + h * D * D + col;
+	let oBaseU = shape.dOutOffset + ((tokBase + u) * H + h) * D;
 	let rBaseU = rrOff + (h * M + u) * D;
 	let dbBaseU = dbOff + (h * M + u) * D;
 	for (var line = 0u; line < D; line += 1u) {
@@ -21737,25 +21787,25 @@ export const BACKWARD_PROGRAMS: {
 	for (var s = 0u; s <= u; s += 1u) {
 		let e = (h * M + u) * M + s;
 		let coeff = state[aaOff + e] * state[dpOff + e];
-		dqAcc = dqAcc + coeff * state[shape.kOffset + (s * shape.keys + g) * D + col];
+		dqAcc = dqAcc + coeff * state[shape.kOffset + ((tokBase + s) * shape.keys + g) * D + col];
 	}
 	for (var t = u; t < M; t += 1u) {
 		let e = (h * M + t) * M + u;
 		let coeff = state[aaOff + e] * state[dpOff + e];
-		dkAcc = dkAcc + coeff * state[shape.qOffset + (t * shape.keys + g) * D + col];
+		dkAcc = dkAcc + coeff * state[shape.qOffset + ((tokBase + t) * shape.keys + g) * D + col];
 	}
 	for (var s = 0u; s < u; s += 1u) {
 		let e = (h * M + u) * M + s;
 		let coeff = betaU * state[aaOff + e] * state[dlOff + e];
-		dkAcc = dkAcc + coeff * state[shape.kOffset + (s * shape.keys + g) * D + col];
+		dkAcc = dkAcc + coeff * state[shape.kOffset + ((tokBase + s) * shape.keys + g) * D + col];
 	}
 	for (var t = u + 1u; t < M; t += 1u) {
 		let e = (h * M + t) * M + u;
-		let betaT = state[shape.betaOffset + t * H + h];
+		let betaT = state[shape.betaOffset + (tokBase + t) * H + h];
 		let coeff = betaT * state[aaOff + e] * state[dlOff + e];
-		dkAcc = dkAcc + coeff * state[shape.kOffset + (t * shape.keys + g) * D + col];
+		dkAcc = dkAcc + coeff * state[shape.kOffset + ((tokBase + t) * shape.keys + g) * D + col];
 	}
-	let outIdx = (u * H + h) * D + col;
+	let outIdx = ((tokBase + u) * H + h) * D + col;
 	state[shape.dqHeadOffset + outIdx] = dqAcc;
 	state[shape.dkHeadOffset + outIdx] = dkAcc;
 `,
@@ -21778,13 +21828,16 @@ export const BACKWARD_PROGRAMS: {
 	let CC = M * M;
 	let HCC = H * CC;
 	let HCD = HC * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= HC) {
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HC) {
 		return;
 	}
+	let b = gIdx / HC;
+	let idx = gIdx % HC;
+	let tokBase = b * shape.rowStride;
 	let h = idx / M;
 	let u = idx % M;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let kkOff = lamOff + HC;
 	let aaOff = kkOff + HCC;
 	let ppOff = aaOff + HCC;
@@ -21799,10 +21852,10 @@ export const BACKWARD_PROGRAMS: {
 	let rdskOff = dlamOff + HC;
 	let aU = exp(state[lamOff + h * M + u]);
 	let eU = exp(state[lamOff + h * M + (M - 1u)] - state[lamOff + h * M + u]);
-	let betaU = state[shape.betaOffset + u * H + h];
+	let betaU = state[shape.betaOffset + (tokBase + u) * H + h];
 	let scale = bitcast<f32>(shape.scale);
 	let hdBase = (h * M + u) * D;
-	let tokenBase = (u * H + h) * D;
+	let tokenBase = ((tokBase + u) * H + h) * D;
 	var dBetaAcc = 0.0;
 	var dlamAcc = 0.0;
 	var rdskDot = 0.0;
@@ -21828,10 +21881,10 @@ export const BACKWARD_PROGRAMS: {
 	}
 	for (var t = u + 1u; t < M; t += 1u) {
 		let e = (h * M + t) * M + u;
-		let betaT = state[shape.betaOffset + t * H + h];
+		let betaT = state[shape.betaOffset + (tokBase + t) * H + h];
 		dlamAcc = dlamAcc - (state[ppOff + e] * state[dpOff + e] + betaT * state[aaOff + e] * state[kkOff + e] * state[dlOff + e]);
 	}
-	state[shape.dBetaOffset + u * H + h] = dBetaAcc;
+	state[shape.dBetaOffset + (tokBase + u) * H + h] = dBetaAcc;
 	state[dlamOff + h * M + u] = dlamAcc;
 `,
 			},
@@ -21846,9 +21899,11 @@ export const BACKWARD_PROGRAMS: {
 				size: [64, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
-	let h = readPlace(dispatch);
+	let bh = readPlace(dispatch);
 	let H = shape.values;
-	let live = h < H;
+	let live = bh < shape.batch * H;
+	let b = bh / H;
+	let h = bh % H;
 	let M = shape.count;
 	let D = shape.width;
 	let DD = D * D;
@@ -21856,13 +21911,14 @@ export const BACKWARD_PROGRAMS: {
 	let CC = M * M;
 	let HCC = H * CC;
 	let HCD = HC * D;
-	let lamOff = shape.wyScratch;
+	let tokBase = b * shape.rowStride;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
 	let dlamOff = lamOff + HC + 6u * HCC + 7u * HCD;
 	let rdskOff = dlamOff + HC;
 	var part = 0.0;
 	if (live) {
-		let sBase = shape.sInOffset + h * DD;
-		let dsBase = shape.dStateOffset + h * DD;
+		let sBase = shape.sInOffset + b * shape.stateStride + h * DD;
+		let dsBase = shape.dStateOffset + b * H * DD + h * DD;
 		for (var i = local; i < DD; i += 64u) {
 			part = part + state[dsBase + i] * state[sBase + i];
 		}
@@ -21880,7 +21936,7 @@ export const BACKWARD_PROGRAMS: {
 		for (var rev = 0u; rev < M; rev += 1u) {
 			let t = last - rev;
 			suffix = suffix + state[dlamOff + h * M + t];
-			state[shape.dLogOffset + t * H + h] = suffix;
+			state[shape.dLogOffset + (tokBase + t) * H + h] = suffix;
 		}
 	}
 `,
@@ -21900,28 +21956,33 @@ export const BACKWARD_PROGRAMS: {
 	let H = shape.values;
 	let D = shape.width;
 	let DD = D * D;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= H * DD) {
+	let HDD = H * DD;
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * HDD) {
 		return;
 	}
+	let b = gIdx / HDD;
+	let idx = gIdx % HDD;
+	let tokBase = b * shape.rowStride;
 	let h = idx / DD;
 	let rem = idx % DD;
 	let line = rem / D;
 	let col = rem % D;
 	let g = h % shape.keys;
-	let lamOff = shape.wyScratch;
+	let lamOff = shape.wyScratch + b * shape.slotChunks * shape.scratchStride;
+	let dStateBase = shape.dStateOffset + b * HDD;
 	let scale = bitcast<f32>(shape.scale);
 	let aEnd = exp(state[lamOff + h * M + (M - 1u)]);
-	var acc = aEnd * state[shape.dStateOffset + idx];
+	var acc = aEnd * state[dStateBase + idx];
 	for (var t = 0u; t < M; t += 1u) {
 		let aT = exp(state[lamOff + h * M + t]);
-		let qVal = state[shape.qOffset + (t * shape.keys + g) * D + col];
-		let kVal = state[shape.kOffset + (t * shape.keys + g) * D + col];
-		let oScaled = scale * state[shape.dOutOffset + (t * H + h) * D + line];
-		let dvVal = state[shape.dvOffset + (t * H + h) * D + line];
+		let qVal = state[shape.qOffset + ((tokBase + t) * shape.keys + g) * D + col];
+		let kVal = state[shape.kOffset + ((tokBase + t) * shape.keys + g) * D + col];
+		let oScaled = scale * state[shape.dOutOffset + ((tokBase + t) * H + h) * D + line];
+		let dvVal = state[shape.dvOffset + ((tokBase + t) * H + h) * D + line];
 		acc = acc + aT * (oScaled * qVal - dvVal * kVal);
 	}
-	state[shape.dStateOffset + idx] = acc;
+	state[dStateBase + idx] = acc;
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
@@ -21935,25 +21996,32 @@ export const BACKWARD_PROGRAMS: {
 				size: [64, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
-	let total = shape.count * shape.keys * shape.width;
-	let idx = readPlace(dispatch) * 64u + local;
-	if (idx >= total) {
+	let kw = shape.keys * shape.width;
+	let seqTotal = shape.count * kw;
+	let gIdx = readPlace(dispatch) * 64u + local;
+	if (gIdx >= shape.batch * seqTotal) {
 		return;
 	}
-	let kw = shape.keys * shape.width;
+	let b = gIdx / seqTotal;
+	let idx = gIdx % seqTotal;
+	let tokBase = b * shape.rowStride;
 	let t = idx / kw;
 	let rem = idx % kw;
 	let g = rem / shape.width;
 	let col = rem % shape.width;
+	let dqHeadOff = shape.dqHeadOffset + tokBase * shape.values * shape.width;
+	let dkHeadOff = shape.dkHeadOffset + tokBase * shape.values * shape.width;
+	let qOff = shape.qOffset + tokBase * kw;
+	let kOff = shape.kOffset + tokBase * kw;
 	var dqSum = 0.0;
 	var dkSum = 0.0;
 	for (var h = g; h < shape.values; h += shape.keys) {
 		let off = (t * shape.values + h) * shape.width + col;
-		dqSum = dqSum + state[shape.dqHeadOffset + off];
-		dkSum = dkSum + state[shape.dkHeadOffset + off];
+		dqSum = dqSum + state[dqHeadOff + off];
+		dkSum = dkSum + state[dkHeadOff + off];
 	}
-	state[shape.qOffset + idx] = dqSum;
-	state[shape.kOffset + idx] = dkSum;
+	state[qOff + idx] = dqSum;
+	state[kOff + idx] = dkSum;
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },

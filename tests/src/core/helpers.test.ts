@@ -16037,6 +16037,7 @@ describe('DOM-free WebGPU helpers and constants', () => {
 		expect(BACKWARD_LIMITS.uniformCapacity).toBe(16_384)
 		expect(BACKWARD_LIMITS.headLimit).toBe(512)
 		expect(BACKWARD_LIMITS.scalarBytes).toBe(12)
+		expect(BACKWARD_LIMITS.readoutCacheCap).toBe(128 * 1024 * 1024)
 		const limits = readDeviceLimits({
 			maxBufferSize: PASS_LIMITS.buffer,
 			maxStorageBufferBindingSize: PASS_LIMITS.binding,

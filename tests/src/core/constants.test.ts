@@ -1311,7 +1311,7 @@ const BACKWARD_FIELDS: ReadonlyArray<{
 	{ module: 'attendBwd', fields: 19 },
 	{ module: 'unitBwd', fields: 12 },
 	{ module: 'convolveBwd', fields: 11 },
-	{ module: 'deltaRecurBwd', fields: 21 },
+	{ module: 'deltaRecurBwd', fields: 27 },
 	{ module: 'deltaDecayBwd', fields: 14 },
 	{ module: 'scatterEmb', fields: 7 },
 	{ module: 'rows', fields: 5 },
