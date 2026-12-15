@@ -18,9 +18,11 @@ import {
 	computeDeltaStateSizes,
 	computeLookaheadResult,
 	computeMemoryLayout,
+	computeMemoryLength,
 	computeMixers,
 	computeTopK,
 	createSerialExecutor,
+	FORWARD_CHUNK,
 	isInferError,
 	KernelForward,
 	penalizeLogits,
@@ -213,6 +215,56 @@ describe('KernelForward', () => {
 				'ARGUMENT',
 			])
 		})
+
+		it(
+			'runs 400-token predict and embed at limit = 1024 (> FORWARD_CHUNK) in minimal WASM memory without weight corruption',
+			{
+				timeout: 15_000,
+			},
+			async () => {
+				const largeLimit = 1024
+				const wide = await createBackboneOptions(HYBRID, largeLimit)
+				const ref = await createBackboneOptions(HYBRID, largeLimit)
+				onTestFinished(() => wide.executor.destroy())
+				onTestFinished(() => ref.executor.destroy())
+				const chunkLayout = computeMemoryLayout(wide.context.architecture, FORWARD_CHUNK)
+				const wideLayout = computeMemoryLayout(wide.context.architecture, largeLimit)
+				expect(wideLayout.weights - 4 * wideLayout.activations).toBe(
+					chunkLayout.weights - 4 * chunkLayout.activations,
+				)
+				expect(4 * wideLayout.activations).toBeGreaterThan(4 * chunkLayout.activations)
+				expect(wide.context.memory.buffer.byteLength).toBeGreaterThanOrEqual(
+					4 * computeMemoryLength(wide.context.architecture, largeLimit),
+				)
+				const beforeWeights = new Uint8Array(
+					wide.context.memory.buffer.slice(wideLayout.weights, wide.weights.length),
+				)
+				const forward = new KernelForward(pickKernelForwardOptions(wide))
+				const reference = new KernelForward({ ...pickKernelForwardOptions(ref), chunk: 64 })
+				const sequence = Array.from(
+					{ length: 400 },
+					(_, index) => TOKENS[index % TOKENS.length] ?? 0,
+				)
+				const actualPredict = await forward.predict({ sequence, past: 0, check: stageNothing })
+				const expectedPredict = await reference.predict({ sequence, past: 0, check: stageNothing })
+				expect(matchesBits(actualPredict, expectedPredict)).toBe(true)
+				const actualEmbed = await forward.embed({
+					tokens: sequence,
+					depth: TINY_HYBRID_ARCHITECTURE.layers,
+					check: stageNothing,
+				})
+				const expectedEmbed = await reference.embed({
+					tokens: sequence,
+					depth: TINY_HYBRID_ARCHITECTURE.layers,
+					check: stageNothing,
+				})
+				expect(matchesBits(actualEmbed, expectedEmbed)).toBe(true)
+				const afterWeights = new Uint8Array(
+					wide.context.memory.buffer.slice(wideLayout.weights, wide.weights.length),
+				)
+				expect(afterWeights).toStrictEqual(beforeWeights)
+			},
+		)
 	})
 
 	describe('pager', () => {

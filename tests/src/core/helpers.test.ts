@@ -361,6 +361,7 @@ import {
 	Kernel,
 	buildChatMessages,
 	computeMemoryLength,
+	computePassTable,
 	computeRotaryTable,
 	computeSharedPrefix,
 	computeSignature,
@@ -12414,7 +12415,7 @@ describe('computeExpertScratch', () => {
 		for (const architecture of [SMOLLM_ARCHITECTURE, QWEN35_ARCHITECTURE, TINY_MOE_ARCHITECTURE]) {
 			const baseLayout = computeMemoryLayout(architecture, FORWARD_CHUNK)
 			const baseScratch = baseLayout.weights / 4 - baseLayout.activations
-			for (const limit of [1024, 4096]) {
+			for (const limit of [1024, 4096, 8192, 16384, 65536]) {
 				const largeLayout = computeMemoryLayout(architecture, limit)
 				const largeScratch = largeLayout.weights / 4 - largeLayout.activations
 				expect(largeScratch).toBe(baseScratch)
@@ -12422,7 +12423,36 @@ describe('computeExpertScratch', () => {
 				expect(4 * computeMemoryLength(architecture, limit)).toBe(largeLayout.weights)
 			}
 		}
-		expect(computePassAdapterLayout(adapter, 4096, PASS_LIMITS.alignment)).toStrictEqual(
+		for (const [architecture, tensors] of [
+			[SMOLLM_ARCHITECTURE, buildLayoutTensors(SMOLLM_ARCHITECTURE, {})],
+			[QWEN35_ARCHITECTURE, buildQwen35Tensors()],
+		] as const) {
+			const baseWeights = computeWeightLayout(architecture, FORWARD_CHUNK, tensors)
+			const baseTable = computePassTable({
+				architecture,
+				weights: baseWeights,
+				limit: FORWARD_CHUNK,
+				limits: PASS_LIMITS,
+				count: 1,
+				past: 0,
+				depth: 1,
+			})
+			for (const limit of [8192, 65536]) {
+				const deepWeights = computeWeightLayout(architecture, limit, tensors)
+				expect(
+					computePassTable({
+						architecture,
+						weights: deepWeights,
+						limit,
+						limits: PASS_LIMITS,
+						count: 1,
+						past: 0,
+						depth: 1,
+					}),
+				).toBe(baseTable)
+			}
+		}
+		expect(computePassAdapterLayout(adapter, 65536, PASS_LIMITS.alignment)).toStrictEqual(
 			computePassAdapterLayout(adapter, FORWARD_CHUNK, PASS_LIMITS.alignment),
 		)
 	})

@@ -1,4 +1,11 @@
-import { HTTPSource, PIECE_LIMIT, readGGUF, readGGUFHeader, readGGUFTensor } from '@src/core'
+import {
+	createHTTPSource,
+	HTTPSource,
+	PIECE_LIMIT,
+	readGGUF,
+	readGGUFHeader,
+	readGGUFTensor,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildHandGGUF, createRangeFetch, HAND_FILE } from '../../../setup.js'
 
@@ -149,5 +156,66 @@ describe('HTTPSource', () => {
 				}),
 			)
 		}
+	})
+
+	it('reads ranges past 2 GiB (D130) with 64-bit safe Content-Range parsing and multi-piece reassembly', async () => {
+		const totalSize = 3 * 2 ** 30 + 64
+		const seenRanges: string[] = []
+		const discovered = await createHTTPSource(url, {
+			fetch: async (_input, init): Promise<Response> => {
+				const rangeHeader = new Headers(init?.headers).get('range') ?? ''
+				seenRanges.push(rangeHeader)
+				const match = /^bytes=(\d+)-(\d+)$/u.exec(rangeHeader)
+				if (!match) return new Response(null, { status: 416 })
+				const first = Number(match[1])
+				const last = Number(match[2])
+				const payload = Uint8Array.from(
+					{ length: last - first + 1 },
+					(_, offset) => (first + offset) % 251,
+				)
+				return new Response(payload, {
+					status: 206,
+					headers: { 'content-range': `bytes ${first}-${last}/${totalSize}` },
+				})
+			},
+		})
+		expect(discovered.size).toBe(totalSize)
+		const crossingOffset = 2 ** 31 - 16
+		const crossing = await discovered.read(crossingOffset, 32)
+		expect(Array.from(crossing)).toStrictEqual(
+			Array.from({ length: 32 }, (_, index) => (crossingOffset + index) % 251),
+		)
+		const paged = new HTTPSource(url, {
+			size: totalSize,
+			piece: 16,
+			fetch: async (_input, init): Promise<Response> => {
+				const rangeHeader = new Headers(init?.headers).get('range') ?? ''
+				seenRanges.push(rangeHeader)
+				const match = /^bytes=(\d+)-(\d+)$/u.exec(rangeHeader)
+				if (!match) return new Response(null, { status: 416 })
+				const first = Number(match[1])
+				const last = Number(match[2])
+				const payload = Uint8Array.from(
+					{ length: last - first + 1 },
+					(_, offset) => (first + offset) % 251,
+				)
+				return new Response(payload, {
+					status: 206,
+					headers: { 'content-range': `bytes ${first}-${last}/${totalSize}` },
+				})
+			},
+		})
+		const tailOffset = 3 * 2 ** 30 + 16
+		const tail = await paged.read(tailOffset, 48)
+		expect(Array.from(tail)).toStrictEqual(
+			Array.from({ length: 48 }, (_, index) => (tailOffset + index) % 251),
+		)
+		expect(seenRanges).toStrictEqual([
+			'bytes=0-0',
+			`bytes=${crossingOffset}-${crossingOffset + 31}`,
+			`bytes=${tailOffset}-${tailOffset + 15}`,
+			`bytes=${tailOffset + 16}-${tailOffset + 31}`,
+			`bytes=${tailOffset + 32}-${tailOffset + 47}`,
+		])
 	})
 })

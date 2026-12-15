@@ -344,25 +344,22 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	async embed(command: EmbedCommand): Promise<Float32Array<ArrayBuffer>> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { tokens, depth, check } = command
+		const { dimension } = this.#context.architecture
+		const sum = new Float64Array(dimension)
 		const activeLimit = Math.min(this.#context.limit, FORWARD_CHUNK)
 		if (tokens.length <= activeLimit) {
 			await this.#pass(tokens, 0, tokens.length, depth, check, false)
-			return this.#pool(tokens.length)
+			this.#accumulatePool(tokens.length, sum)
+			return Float32Array.from(sum, (value) => value / tokens.length)
 		}
-		const { dimension } = this.#context.architecture
 		const passes = computeRowPasses(0, tokens.length, this.#chunk ?? FORWARD_CHUNK)
-		const sum = new Float64Array(dimension)
 		for (const [start, end] of passes) {
 			if (start > 0) {
 				await yieldTurn()
 				check()
 			}
-			const count = end - start
 			await this.#pass(tokens, start, end, depth, check, false)
-			const chunkMean = this.#pool(count)
-			for (let lane = 0; lane < dimension; lane += 1) {
-				sum[lane] = (sum[lane] ?? 0) + count * (chunkMean[lane] ?? 0)
-			}
+			this.#accumulatePool(end - start, sum)
 		}
 		return Float32Array.from(sum, (value) => value / tokens.length)
 	}
@@ -1779,8 +1776,9 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		addScaledSlice(this.#view, residual, normed, length, scale, this.#executor)
 	}
 
-	// Averages the tokens' final-normalized residual rows, each rounded to single precision first.
-	#pool(count: number): Float32Array<ArrayBuffer> {
+	// Accumulates the tokens' final-normalized residual rows, each rounded to single precision first,
+	// into `sum`.
+	#accumulatePool(count: number, sum: Float64Array): void {
 		const { dimension, epsilon } = this.#context.architecture
 		const view = this.#view
 		const source = this.#layout.activations + this.#layout.residual
@@ -1789,16 +1787,16 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const scales = Array.from({ length: count }, (_, token) =>
 			computeRowScale(view, source + token * dimension, dimension, epsilon),
 		)
-		return Float32Array.from({ length: dimension }, (_, lane) => {
+		for (let lane = 0; lane < dimension; lane += 1) {
 			const weight = override === undefined ? (view[gain + lane] ?? 0) : (override[lane] ?? 0)
-			let sum = 0
 			for (let token = 0; token < count; token += 1) {
-				sum += Math.fround(
-					weight * (view[source + token * dimension + lane] ?? 0) * (scales[token] ?? 0),
-				)
+				sum[lane] =
+					(sum[lane] ?? 0) +
+					Math.fround(
+						weight * (view[source + token * dimension + lane] ?? 0) * (scales[token] ?? 0),
+					)
 			}
-			return sum / count
-		})
+		}
 	}
 
 	// Final-normalizes the last of `count` residual rows into the first normed row, multiplies it by
