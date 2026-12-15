@@ -47,6 +47,7 @@ import {
 	isOptimizerStep,
 	isParameterReading,
 	isParameterScale,
+	isParameterState,
 	isPositiveInteger,
 	isPositiveNumber,
 	isPrefillResult,
@@ -1596,6 +1597,11 @@ describe('isParameterScale and isOptimizerStep', () => {
 			isOptimizerStep({ ...base, cautious: 1 }),
 			isOptimizerStep({ ...base, cautious: 'true' }),
 			isOptimizerStep({ ...base, cautious: null }),
+			isOptimizerStep({ ...base, compensated: true }),
+			isOptimizerStep({ ...base, compensated: false }),
+			isOptimizerStep({ ...base, compensated: 1 }),
+			isOptimizerStep({ ...base, compensated: 'true' }),
+			isOptimizerStep({ ...base, compensated: null }),
 			isOptimizerStep({
 				...base,
 				parameters: {
@@ -1621,8 +1627,43 @@ describe('isParameterScale and isOptimizerStep', () => {
 			false,
 			false,
 			false,
+			true,
+			true,
+			false,
+			false,
+			false,
 			false,
 		])
+	})
+
+	it('validates ParameterState records with optional F32 Knuth TwoSum compensation buffers', () => {
+		const validState = {
+			name: 'blk.0.attn_norm.weight',
+			shape: [2],
+			values: Float32Array.of(1, 1),
+			first: Float32Array.of(0, 0),
+			second: Float32Array.of(0, 0),
+		}
+		expect([
+			isParameterState(validState),
+			isParameterState({ ...validState, compensation: Float32Array.of(1e-8, -1e-8) }),
+			isParameterState({
+				...validState,
+				first: new Float32Array(0),
+				second: new Float32Array(0),
+				compensation: new Float32Array(0),
+			}),
+			isParameterState({ ...validState, compensation: Float32Array.of(1e-8) }),
+			isParameterState({ ...validState, compensation: Float32Array.of(Number.NaN, 0) }),
+			isParameterState({
+				...validState,
+				first: new Float32Array(0),
+				second: new Float32Array(0),
+				compensation: Float32Array.of(1e-8, 0),
+			}),
+			isParameterState({ ...validState, compensation: new Float32Array(0) }),
+			isParameterState({ ...validState, compensation: [0, 0] }),
+		]).toStrictEqual([true, true, true, false, false, false, false, false])
 	})
 
 	it('validates ParameterReading records with optional [0, 1] or NaN sign alignment', () => {

@@ -191,6 +191,38 @@ describe('ThreadBackward', { timeout: 30_000 }, () => {
 			matchesParameterSnapshots(await pair.kernel.snapshot(), await pair.thread.snapshot()),
 		).toBe(true)
 
+		const compensatedStep = {
+			...measureStep,
+			step: 3,
+			rate: 1e-8,
+			compensated: true,
+		}
+		const threadCompMeasure = await pair.thread.measure(compensatedStep)
+		const kernelCompMeasure = await pair.kernel.measure(compensatedStep)
+		expect(threadCompMeasure).toStrictEqual(kernelCompMeasure)
+		const threadCompNorm = await pair.thread.step(compensatedStep)
+		const kernelCompNorm = await pair.kernel.step(compensatedStep)
+		expect(threadCompNorm).toBe(kernelCompNorm)
+		const threadCompSnap = await pair.thread.snapshot()
+		const kernelCompSnap = await pair.kernel.snapshot()
+		expect(matchesParameterSnapshots(threadCompSnap, kernelCompSnap)).toBe(true)
+		expect(
+			threadCompSnap.every((state, index) => {
+				const expected = kernelCompSnap[index]?.compensation
+				return (
+					state.compensation !== undefined &&
+					expected !== undefined &&
+					state.compensation.length === expected.length &&
+					state.compensation.every((value, at) => Object.is(value, expected[at]))
+				)
+			}),
+		).toBe(true)
+		await pair.thread.restore(threadCompSnap)
+		await pair.kernel.restore(kernelCompSnap)
+		expect(
+			matchesParameterSnapshots(await pair.kernel.snapshot(), await pair.thread.snapshot()),
+		).toBe(true)
+
 		const snapBeforeRefusal = await pair.thread.snapshot()
 		const invalidStep = await pair.thread
 			.step({

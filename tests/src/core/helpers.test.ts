@@ -22,6 +22,7 @@ import type {
 	HostChoiceInput,
 	HostReading,
 	ImageEmbedding,
+	OptimizerStep,
 	DeviceLimits,
 	DiffuserSchedule,
 	DiffuserScheduleOptions,
@@ -20674,5 +20675,99 @@ describe('control-token safety helpers (H2b)', () => {
 			1,
 		)
 		expect(Number.isNaN(nanReading.alignment)).toBe(true)
+
+		// Opt-in Knuth TwoSum compensation rescues sub-ULP AdamW updates where plain F32 stalls
+		const subUlpStep: OptimizerStep = {
+			step: 1,
+			rate: 5e-9,
+			decay: 0,
+			first: 0,
+			second: 0,
+			epsilon: 1e-8,
+			clip: 0,
+			compensated: true,
+		}
+		const subNaiveStep: OptimizerStep = { ...subUlpStep, compensated: false }
+		const naiveW = Float32Array.of(1, -1)
+		const compW = Float32Array.of(1, -1)
+		const compRes = Float32Array.of(0, 0)
+		const cauCompW = Float32Array.of(1, -1)
+		const cauCompRes = Float32Array.of(0, 0)
+		const tinyGrad = Float32Array.of(1, -1)
+		for (let i = 0; i < 60; i += 1) {
+			stepAdamW(
+				naiveW,
+				tinyGrad,
+				Float32Array.of(0, 0),
+				Float32Array.of(0, 0),
+				subNaiveStep,
+				1,
+				1,
+				1,
+			)
+			stepAdamW(
+				compW,
+				tinyGrad,
+				Float32Array.of(0, 0),
+				Float32Array.of(0, 0),
+				subUlpStep,
+				1,
+				1,
+				1,
+				undefined,
+				undefined,
+				compRes,
+			)
+			stepAdamW(
+				cauCompW,
+				tinyGrad,
+				Float32Array.of(0, 0),
+				Float32Array.of(0, 0),
+				{ ...subUlpStep, cautious: true },
+				1,
+				1,
+				1,
+				undefined,
+				[2, 1],
+				cauCompRes,
+			)
+		}
+		// Each step is ~5e-9 (< 0.05 * ULP(1.0)), so 60 steps = ~3e-7 (> 2.5 ULP); naive F32 stalls at +-1
+		expect(naiveW[0]).toBe(1)
+		expect(naiveW[1]).toBe(-1)
+		expect(compW[0] ?? 1).toBeLessThan(1 - 2e-7)
+		expect(compW[1] ?? -1).toBeGreaterThan(-1 + 2e-7)
+		expect(cauCompW[0] ?? 1).toBeLessThan(1 - 2e-7)
+		expect(cauCompW[1] ?? -1).toBeGreaterThan(-1 + 2e-7)
+		const compSubReading = computeParameterReading(
+			{
+				name: 'norm.weight',
+				shape: [2],
+				values: Float32Array.of(1, -1),
+				first: Float32Array.of(0, 0),
+				second: Float32Array.of(0, 0),
+				compensation: Float32Array.of(0, 0),
+			},
+			tinyGrad,
+			subUlpStep,
+			1,
+			1,
+		)
+		expect(compSubReading.update).toBeGreaterThan(5e-9)
+		expect(() =>
+			stepAdamW(
+				compW,
+				tinyGrad,
+				Float32Array.of(0, 0),
+				Float32Array.of(0, 0),
+				subUlpStep,
+				1,
+				1,
+				1,
+				undefined,
+				undefined,
+				Float32Array.of(0),
+			),
+		).toThrow('matching compensation length')
 	})
 })

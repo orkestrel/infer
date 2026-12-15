@@ -231,6 +231,7 @@ export class GraphicsBackward implements BackwardInterface {
 	#gradBuf: GPUBuffer
 	#firstBuf: GPUBuffer
 	#secondBuf: GPUBuffer
+	#compBuf: GPUBuffer | undefined
 	#overlayBuf: GPUBuffer
 	#workBuf: GPUBuffer | undefined
 	#workLayout: GraphicsWorkLayout | undefined
@@ -293,6 +294,7 @@ export class GraphicsBackward implements BackwardInterface {
 	#lisaStochastic = false
 	#lisaSeed = 0
 	readonly #names = new Set<string>()
+	#compensated = false
 	#destroyed = false
 	#ending: Promise<void> | undefined
 
@@ -505,6 +507,7 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#lisaStochastic = false
 		this.#lisaSeed = 0
 		this.#names.clear()
+		this.#compensated = false
 		if (snapshot.mode === 'adapter') {
 			this.#configureAdapter(snapshot)
 		} else {
@@ -1564,6 +1567,14 @@ export class GraphicsBackward implements BackwardInterface {
 						shape: slot.shape,
 					}))
 		const slices = buildAdamWSlices(activeSlices, update)
+		const compensated = update.compensated === true
+		if (compensated && this.#compBuf === undefined) {
+			this.#compBuf = this.#createStorageBuffer(
+				Math.max(16, this.#totalActive * 4),
+				'compensations',
+			)
+			this.#bindingCache.clear()
+		}
 		const bindings: readonly [PassBinding, PassBinding, PassBinding, PassBinding, PassBinding] = [
 			{ buffer: 2, offset: 0, size: this.#paramBuf.size },
 			{ buffer: 3, offset: 0, size: this.#gradBuf.size },
@@ -1575,10 +1586,16 @@ export class GraphicsBackward implements BackwardInterface {
 			total: this.#totalActive,
 			update,
 			gradScale,
+			...(compensated && this.#compBuf !== undefined
+				? { compensation: { buffer: -2, offset: 0, size: this.#compBuf.size } }
+				: {}),
 			slices,
 		})
 		await this.#preparePrograms()
 		checkDestroyed(this.#destroyed, 'The backward engine')
+		if (compensated) {
+			this.#compensated = true
+		}
 		const scalars = await this.#finishBatches(async (executions) => {
 			const { read } = this.#record('step', executions, (batch) => {
 				if (this.#pendingZero) {
@@ -1628,9 +1645,21 @@ export class GraphicsBackward implements BackwardInterface {
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The parameter measurement')
 		checkOptimizerStep(update, this.#names)
+		const withComp = this.#compensated && this.#compBuf !== undefined
 		const buffers = this.#pendingZero
-			? [this.#paramBuf, this.#firstBuf, this.#secondBuf]
-			: [this.#paramBuf, this.#gradBuf, this.#firstBuf, this.#secondBuf]
+			? [
+					this.#paramBuf,
+					this.#firstBuf,
+					this.#secondBuf,
+					...(withComp && this.#compBuf !== undefined ? [this.#compBuf] : []),
+				]
+			: [
+					this.#paramBuf,
+					this.#gradBuf,
+					this.#firstBuf,
+					this.#secondBuf,
+					...(withComp && this.#compBuf !== undefined ? [this.#compBuf] : []),
+				]
 		const reads = await this.#readFloatBuffers(buffers, this.#totalActive)
 		checkSignal(signal, 'The parameter measurement')
 		const paramsHost = reads[0] ?? new Float32Array(0)
@@ -1639,6 +1668,9 @@ export class GraphicsBackward implements BackwardInterface {
 			: (reads[1] ?? new Float32Array(0))
 		const firstHost = reads[this.#pendingZero ? 1 : 2] ?? new Float32Array(0)
 		const secondHost = reads[this.#pendingZero ? 2 : 3] ?? new Float32Array(0)
+		const compHost = withComp
+			? (reads[this.#pendingZero ? 3 : 4] ?? new Float32Array(0))
+			: undefined
 		const gradScale = update.scale ?? 1
 		let normSq = 0
 		for (let index = 0; index < this.#totalActive; index += 1) {
@@ -1658,6 +1690,14 @@ export class GraphicsBackward implements BackwardInterface {
 							values: paramsHost.subarray(pair.down.offset, pair.down.offset + pair.down.length),
 							first: firstHost.subarray(pair.down.offset, pair.down.offset + pair.down.length),
 							second: secondHost.subarray(pair.down.offset, pair.down.offset + pair.down.length),
+							...(compHost === undefined
+								? {}
+								: {
+										compensation: compHost.subarray(
+											pair.down.offset,
+											pair.down.offset + pair.down.length,
+										),
+									}),
 						},
 						gradsHost.subarray(pair.down.offset, pair.down.offset + pair.down.length),
 						update,
@@ -1671,6 +1711,14 @@ export class GraphicsBackward implements BackwardInterface {
 							values: paramsHost.subarray(pair.up.offset, pair.up.offset + pair.up.length),
 							first: firstHost.subarray(pair.up.offset, pair.up.offset + pair.up.length),
 							second: secondHost.subarray(pair.up.offset, pair.up.offset + pair.up.length),
+							...(compHost === undefined
+								? {}
+								: {
+										compensation: compHost.subarray(
+											pair.up.offset,
+											pair.up.offset + pair.up.length,
+										),
+									}),
 						},
 						gradsHost.subarray(pair.up.offset, pair.up.offset + pair.up.length),
 						update,
@@ -1691,6 +1739,9 @@ export class GraphicsBackward implements BackwardInterface {
 						values: paramsHost.subarray(slot.offset, slot.offset + slot.length),
 						first: firstHost.subarray(slot.offset, slot.offset + slot.length),
 						second: secondHost.subarray(slot.offset, slot.offset + slot.length),
+						...(compHost === undefined
+							? {}
+							: { compensation: compHost.subarray(slot.offset, slot.offset + slot.length) }),
 					},
 					gradsHost.subarray(slot.offset, slot.offset + slot.length),
 					update,
@@ -1718,12 +1769,19 @@ export class GraphicsBackward implements BackwardInterface {
 		checkDestroyed(this.#destroyed, 'The backward engine')
 		const plan = this.#requirePlan()
 		checkSignal(signal, 'The checkpoint snapshot')
+		const withComp = this.#compensated && this.#compBuf !== undefined
 		const [
 			paramsHost = new Float32Array(0),
 			firstHost = new Float32Array(0),
 			secondHost = new Float32Array(0),
+			compHost,
 		] = await this.#readFloatBuffers(
-			[this.#paramBuf, this.#firstBuf, this.#secondBuf],
+			[
+				this.#paramBuf,
+				this.#firstBuf,
+				this.#secondBuf,
+				...(withComp && this.#compBuf !== undefined ? [this.#compBuf] : []),
+			],
 			this.#totalActive,
 		)
 		checkSignal(signal, 'The checkpoint snapshot')
@@ -1737,6 +1795,14 @@ export class GraphicsBackward implements BackwardInterface {
 						values: paramsHost.slice(pair.down.offset, pair.down.offset + pair.down.length),
 						first: firstHost.slice(pair.down.offset, pair.down.offset + pair.down.length),
 						second: secondHost.slice(pair.down.offset, pair.down.offset + pair.down.length),
+						...(this.#compensated
+							? {
+									compensation:
+										compHost !== undefined
+											? compHost.slice(pair.down.offset, pair.down.offset + pair.down.length)
+											: new Float32Array(pair.down.length),
+								}
+							: {}),
 					},
 					{
 						name: pair.up.name,
@@ -1744,6 +1810,14 @@ export class GraphicsBackward implements BackwardInterface {
 						values: paramsHost.slice(pair.up.offset, pair.up.offset + pair.up.length),
 						first: firstHost.slice(pair.up.offset, pair.up.offset + pair.up.length),
 						second: secondHost.slice(pair.up.offset, pair.up.offset + pair.up.length),
+						...(this.#compensated
+							? {
+									compensation:
+										compHost !== undefined
+											? compHost.slice(pair.up.offset, pair.up.offset + pair.up.length)
+											: new Float32Array(pair.up.length),
+								}
+							: {}),
 					},
 				)
 			}
@@ -1762,6 +1836,14 @@ export class GraphicsBackward implements BackwardInterface {
 					values: paramsHost.slice(active.offset, active.offset + active.length),
 					first: firstHost.slice(active.offset, active.offset + active.length),
 					second: secondHost.slice(active.offset, active.offset + active.length),
+					...(this.#compensated
+						? {
+								compensation:
+									compHost !== undefined
+										? compHost.slice(active.offset, active.offset + active.length)
+										: new Float32Array(active.length),
+							}
+						: {}),
 				})
 				continue
 			}
@@ -1825,7 +1907,8 @@ export class GraphicsBackward implements BackwardInterface {
 				if (
 					state.values.length !== slot.length ||
 					state.first.length !== slot.length ||
-					state.second.length !== slot.length
+					state.second.length !== slot.length ||
+					(state.compensation !== undefined && state.compensation.length !== slot.length)
 				) {
 					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} has mismatched shape or moments.`,
@@ -1834,19 +1917,41 @@ export class GraphicsBackward implements BackwardInterface {
 				}
 				seen.add(state.name)
 			}
+			const hasCompensation = states.some(
+				(state) => state.compensation !== undefined && state.compensation.length > 0,
+			)
+			this.#compensated = hasCompensation
 			const paramsHost = new Float32Array(this.#totalActive)
 			const firstHost = new Float32Array(this.#totalActive)
 			const secondHost = new Float32Array(this.#totalActive)
+			const compHost = hasCompensation ? new Float32Array(this.#totalActive) : undefined
 			for (const state of states) {
 				const slot = byName.get(state.name)
 				if (slot === undefined) continue
 				paramsHost.set(state.values, slot.offset)
 				firstHost.set(state.first, slot.offset)
 				secondHost.set(state.second, slot.offset)
+				if (compHost !== undefined && state.compensation !== undefined) {
+					compHost.set(state.compensation, slot.offset)
+				}
 			}
 			this.#device.queue.writeBuffer(this.#paramBuf, 0, paramsHost)
 			this.#device.queue.writeBuffer(this.#firstBuf, 0, firstHost)
 			this.#device.queue.writeBuffer(this.#secondBuf, 0, secondHost)
+			if (compHost !== undefined) {
+				if (this.#compBuf === undefined) {
+					this.#compBuf = this.#createStorageBuffer(
+						Math.max(16, this.#totalActive * 4),
+						'compensations',
+					)
+					this.#bindingCache.clear()
+				}
+				this.#device.queue.writeBuffer(this.#compBuf, 0, compHost)
+			} else if (this.#compBuf !== undefined) {
+				this.#compBuf.destroy()
+				this.#compBuf = undefined
+				this.#bindingCache.clear()
+			}
 			this.#pendingZero = true
 			return
 		}
@@ -1988,6 +2093,8 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#gradBuf.destroy()
 		this.#firstBuf.destroy()
 		this.#secondBuf.destroy()
+		this.#compBuf?.destroy()
+		this.#compBuf = undefined
 		this.#overlayBuf.destroy()
 		this.#workBuf?.destroy()
 		this.#blockEntryBuf?.destroy()
@@ -2747,12 +2854,13 @@ export class GraphicsBackward implements BackwardInterface {
 		}
 	}
 
-	// Reallocates param, grad, first, and second GPU buffers and uploads initial values/moments.
+	// Reallocates param, grad, first, second, and optional compensation GPU buffers.
 	#reallocateTrainBuffers(
 		totalElements: number,
 		params: Float32Array,
 		first?: Float32Array,
 		second?: Float32Array,
+		compensation?: Float32Array,
 	): void {
 		this.#totalActive = totalElements
 		const bytes = Math.max(16, totalElements * 4)
@@ -2760,10 +2868,15 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#gradBuf.destroy()
 		this.#firstBuf.destroy()
 		this.#secondBuf.destroy()
+		this.#compBuf?.destroy()
+		this.#compBuf = undefined
 		this.#paramBuf = this.#createStorageBuffer(bytes, 'params')
 		this.#gradBuf = this.#createStorageBuffer(bytes, 'grads')
 		this.#firstBuf = this.#createStorageBuffer(bytes, 'firsts')
 		this.#secondBuf = this.#createStorageBuffer(bytes, 'seconds')
+		if (compensation !== undefined) {
+			this.#compBuf = this.#createStorageBuffer(bytes, 'compensations')
+		}
 		this.#bindingCache.clear()
 		this.#pendingZero = false
 		if (params.length > 0) {
@@ -2791,6 +2904,15 @@ export class GraphicsBackward implements BackwardInterface {
 				second.buffer,
 				second.byteOffset,
 				second.byteLength,
+			)
+		}
+		if (this.#compBuf !== undefined && compensation !== undefined && compensation.length > 0) {
+			this.#device.queue.writeBuffer(
+				this.#compBuf,
+				0,
+				compensation.buffer,
+				compensation.byteOffset,
+				compensation.byteLength,
 			)
 		}
 	}
@@ -2831,12 +2953,19 @@ export class GraphicsBackward implements BackwardInterface {
 	async #rotateLisa(round: number, step: number): Promise<void> {
 		const { architecture } = this.#context
 		const nextLayers = new Set<number>(selectLisaLayers(this.#lisaPool, this.#lisaBlocks, round))
+		const withComp = this.#compensated && this.#compBuf !== undefined
 		const [
 			paramsHost = new Float32Array(0),
 			firstHost = new Float32Array(0),
 			secondHost = new Float32Array(0),
+			compHost,
 		] = await this.#readFloatBuffers(
-			[this.#paramBuf, this.#firstBuf, this.#secondBuf],
+			[
+				this.#paramBuf,
+				this.#firstBuf,
+				this.#secondBuf,
+				...(withComp && this.#compBuf !== undefined ? [this.#compBuf] : []),
+			],
 			this.#totalActive,
 		)
 		const preserved = new Map<
@@ -2846,11 +2975,17 @@ export class GraphicsBackward implements BackwardInterface {
 				readonly values: Float32Array
 				readonly first: Float32Array
 				readonly second: Float32Array
+				readonly compensation?: Float32Array
 			}
 		>()
 		for (const [key, slot] of this.#sections.entries()) {
 			const values = paramsHost.slice(slot.offset, slot.offset + slot.length)
 			if (!slot.anchor && slot.layer !== undefined && !nextLayers.has(slot.layer)) {
+				if (compHost !== undefined) {
+					for (let index = 0; index < values.length; index += 1) {
+						values[index] = Math.fround((values[index] ?? 0) + (compHost[slot.offset + index] ?? 0))
+					}
+				}
 				const target = SECTION_TARGETS.find((item) => item === slot.target)
 				if (target !== undefined) {
 					this.#overlays.set(
@@ -2887,6 +3022,9 @@ export class GraphicsBackward implements BackwardInterface {
 				values,
 				first: firstHost.slice(slot.offset, slot.offset + slot.length),
 				second: secondHost.slice(slot.offset, slot.offset + slot.length),
+				...(compHost === undefined
+					? {}
+					: { compensation: compHost.slice(slot.offset, slot.offset + slot.length) }),
 			})
 		}
 		this.#lisaActive.clear()
@@ -2947,14 +3085,18 @@ export class GraphicsBackward implements BackwardInterface {
 		const nextParams = new Float32Array(cursor)
 		const nextFirst = new Float32Array(cursor)
 		const nextSecond = new Float32Array(cursor)
+		const nextComp = this.#compensated ? new Float32Array(cursor) : undefined
 		for (const [key, slot] of this.#sections.entries()) {
 			const item = preserved.get(key)
 			if (item === undefined) continue
 			nextParams.set(item.values, slot.offset)
 			nextFirst.set(item.first, slot.offset)
 			nextSecond.set(item.second, slot.offset)
+			if (nextComp !== undefined && item.compensation !== undefined) {
+				nextComp.set(item.compensation, slot.offset)
+			}
 		}
-		this.#reallocateTrainBuffers(cursor, nextParams, nextFirst, nextSecond)
+		this.#reallocateTrainBuffers(cursor, nextParams, nextFirst, nextSecond, nextComp)
 		this.#uploadOverlays()
 		await this.#device.queue.onSubmittedWorkDone()
 	}
@@ -3014,6 +3156,12 @@ export class GraphicsBackward implements BackwardInterface {
 			if (state.values.length !== expected) {
 				throw new InferError(
 					`Checkpoint restore tensor ${quoteFaultText(state.name)} has length ${state.values.length}; expected ${expected}.`,
+					{ code: 'BINDING', context: { name: state.name } },
+				)
+			}
+			if (state.compensation !== undefined && state.compensation.length !== expected) {
+				throw new InferError(
+					`Checkpoint restore tensor ${quoteFaultText(state.name)} has compensation length ${state.compensation.length}; expected ${expected}.`,
 					{ code: 'BINDING', context: { name: state.name } },
 				)
 			}
@@ -3086,17 +3234,25 @@ export class GraphicsBackward implements BackwardInterface {
 			})
 			cursor += length
 		}
+		const hasCompensation = activeItems.some(
+			(item) => item.state.compensation !== undefined && item.state.compensation.length > 0,
+		)
+		this.#compensated = hasCompensation
 		const paramsHost = new Float32Array(cursor)
 		const firstHost = new Float32Array(cursor)
 		const secondHost = new Float32Array(cursor)
+		const compHost = hasCompensation ? new Float32Array(cursor) : undefined
 		for (const item of activeItems) {
 			const slot = this.#sections.get(item.key)
 			if (slot === undefined) continue
 			paramsHost.set(item.state.values, slot.offset)
 			firstHost.set(item.state.first, slot.offset)
 			secondHost.set(item.state.second, slot.offset)
+			if (compHost !== undefined && item.state.compensation !== undefined) {
+				compHost.set(item.state.compensation, slot.offset)
+			}
 		}
-		this.#reallocateTrainBuffers(cursor, paramsHost, firstHost, secondHost)
+		this.#reallocateTrainBuffers(cursor, paramsHost, firstHost, secondHost, compHost)
 		this.#uploadOverlays()
 		await this.#device.queue.onSubmittedWorkDone()
 	}
@@ -3833,8 +3989,9 @@ export class GraphicsBackward implements BackwardInterface {
 		return [binding, relByteOffset / 4]
 	}
 
-	// Returns the GPUBuffer for an abstract buffer index (`-1`, `0..11`, plus extra weight banks `12+`).
+	// Returns the GPUBuffer for an abstract buffer index (`-2`, `-1`, `0..11`, plus extra weight banks `12+`).
 	#resolveBuffer(index: number): GPUBuffer {
+		if (index === -2 && this.#compBuf !== undefined) return this.#compBuf
 		if (index === -1 && this.#blockEntryBuf !== undefined) return this.#blockEntryBuf
 		if (index === 0 && this.#workBuf !== undefined) return this.#workBuf
 		if (index === 1 && this.#weightBuffers[0] !== undefined) return this.#weightBuffers[0]

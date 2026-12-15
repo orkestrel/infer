@@ -28283,12 +28283,13 @@ export function buildAdamWSlices(
 }
 
 /**
- * Builds the on-device `adamw` passes (`norm`, `reduce`, and per-slice `update` or `count`,
- * `tally`, `cautious`) for global-L2-norm-clipped decoupled AdamW over contiguous parameter slabs.
+ * Builds the on-device `adamw` passes (`norm`, `reduce`, and per-slice `update`,
+ * `updateCompensated`, or `count`, `tally`, `cautious`, `cautiousCompensated`) for
+ * global-L2-norm-clipped decoupled AdamW over contiguous parameter slabs.
  *
  * @param limits - The device's limits
  * @param bindings - The five storage bindings (`params`, `grads`, `firsts`, `seconds`, `scalars`)
- * @param options - Total active parameter count, update hyperparameters, gradient scale, and slices
+ * @param options - Total active parameter count, update hyperparameters, gradient scale, optional `compensation` storage binding, and slices
  * with their deterministic per-slot `localStep` for bias correction and optional resolved `rate`/`decay`/`cautious`
  * @returns The `adamw` passes in dispatch order
  *
@@ -28310,6 +28311,7 @@ export function buildAdamWPasses(
 		readonly total: number
 		readonly update: OptimizerStep
 		readonly gradScale: number
+		readonly compensation?: PassBinding
 		readonly slices: ReadonlyArray<{
 			readonly offset: number
 			readonly length: number
@@ -28320,7 +28322,18 @@ export function buildAdamWPasses(
 		}>
 	},
 ): readonly PassDispatch[] {
-	const { total, update, gradScale, slices } = options
+	const { total, update, gradScale, compensation, slices } = options
+	if (update.compensated === true && compensation === undefined) {
+		throw new InferError('Compensated AdamW requires a compensation storage binding.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const updateBindings: readonly PassBinding[] =
+		update.compensated === true && compensation !== undefined
+			? [...bindings, compensation]
+			: bindings
+	const updateMode = update.compensated === true ? 6 : 2
+	const cautiousMode = update.compensated === true ? 7 : 5
 	const blocks = Math.min(256, Math.max(1, Math.ceil(total / PASS_WORKGROUP)), limits.groups)
 	const gradScaleBits = readFloatBits(gradScale)
 	const clipBits = readFloatBits(update.clip)
@@ -28373,19 +28386,19 @@ export function buildAdamWPasses(
 				{ program: 'adamw', bindings, groups: [1, 1, 1], parameters: [4, ...shared] },
 				{
 					program: 'adamw',
-					bindings,
+					bindings: updateBindings,
 					groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
-					parameters: [5, ...shared],
+					parameters: [cautiousMode, ...shared],
 				},
 			)
 			continue
 		}
 		passes.push({
 			program: 'adamw',
-			bindings,
+			bindings: updateBindings,
 			groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
 			parameters: [
-				2,
+				updateMode,
 				slice.offset,
 				slice.length,
 				blocks,
@@ -31558,6 +31571,11 @@ export function checkOptimizerStep(update: OptimizerStep, names?: ReadonlySet<st
 				update.cautious === undefined || isBoolean(update.cautious),
 				'its cautious flag must be a boolean',
 			],
+			[
+				{ compensated: update.compensated },
+				update.compensated === undefined || isBoolean(update.compensated),
+				'its compensated flag must be a boolean',
+			],
 		],
 		(named) => `An optimizer step refuses: ${named}.`,
 	)
@@ -33702,7 +33720,9 @@ export function backwardAttentionTile(
 
 /**
  * Applies one decoupled AdamW parameter update in place using precomputed gradient scale and
- * global-norm clip scale.
+ * global-norm clip scale. Supports per-parameter overrides from `update.parameters`, optional
+ * Cautious AdamW alignment masking (`update.cautious`), and optional Knuth TwoSum compensation
+ * (`update.compensated`).
  *
  * @param values - Trainable `F32` parameter values updated in place
  * @param grad - Accumulated `F32` parameter gradients
@@ -33714,6 +33734,7 @@ export function backwardAttentionTile(
  * @param localStep - 1-based step count used for bias correction
  * @param name - Optional parameter tensor name resolved against `update.parameters`
  * @param shape - Optional tensor shape dimensions (`shape.length >= 2` enables Cautious masking when requested)
+ * @param compensation - Optional `F32` Knuth TwoSum residual buffer updated in place when `update.compensated` is `true`
  *
  * @example
  * ```ts
@@ -33731,7 +33752,14 @@ export function stepAdamW(
 	localStep: number,
 	name?: string,
 	shape?: readonly number[],
+	compensation?: Float32Array,
 ): void {
+	if (compensation !== undefined && compensation.length !== values.length) {
+		throw new InferError(
+			`A compensated AdamW step requires a matching compensation length (${compensation.length} vs ${values.length}).`,
+			{ code: 'ARGUMENT', context: { compensation: compensation.length, values: values.length } },
+		)
+	}
 	const { rate, decay } = name === undefined ? update : resolveOptimizerStep(update, name)
 	const { first: beta1, second: beta2, epsilon } = update
 	const corr1 = 1 - beta1 ** localStep
@@ -33739,6 +33767,7 @@ export function stepAdamW(
 	const scale = gradScale * clipScale
 	const decayRate = rate * decay
 	const useCautious = update.cautious === true && (shape === undefined || shape.length >= 2)
+	const useCompensated = update.compensated === true && compensation !== undefined
 	if (useCautious) {
 		let alignedCount = 0
 		for (let index = 0; index < values.length; index += 1) {
@@ -33757,7 +33786,28 @@ export function stepAdamW(
 			const w = values[index] ?? 0
 			const aligned = (m > 0 && g > 0) || (m < 0 && g < 0)
 			const step = aligned ? (rate * invShare * (m / corr1)) / (Math.sqrt(v / corr2) + epsilon) : 0
-			values[index] = Math.fround(w - (w * decayRate + step))
+			if (useCompensated) {
+				const comp = compensation[index] ?? 0
+				const negDelta = Math.fround(
+					-Math.fround(Math.fround(w * Math.fround(decayRate)) + Math.fround(step)),
+				)
+				const combinedHead = Math.fround(comp + negDelta)
+				const combinedDiff = Math.fround(combinedHead - comp)
+				const combinedTail = Math.fround(
+					Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
+						Math.fround(negDelta - combinedDiff),
+				)
+				const updatedHead = Math.fround(w + combinedHead)
+				const updatedDiff = Math.fround(updatedHead - w)
+				const updatedTail = Math.fround(
+					Math.fround(w - Math.fround(updatedHead - updatedDiff)) +
+						Math.fround(combinedHead - updatedDiff),
+				)
+				values[index] = updatedHead
+				compensation[index] = Math.fround(updatedTail + combinedTail)
+			} else {
+				values[index] = Math.fround(w - (w * decayRate + step))
+			}
 		}
 		return
 	}
@@ -33770,7 +33820,30 @@ export function stepAdamW(
 		const mHat = Math.fround(m) / corr1
 		const vHat = Math.fround(v) / corr2
 		const w = values[index] ?? 0
-		values[index] = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
+		if (useCompensated) {
+			const comp = compensation[index] ?? 0
+			const step = Math.fround(
+				Math.fround(Math.fround(rate) * Math.fround(mHat)) /
+					Math.fround(Math.fround(Math.sqrt(Math.fround(vHat))) + Math.fround(epsilon)),
+			)
+			const negDelta = Math.fround(-Math.fround(Math.fround(w * Math.fround(decayRate)) + step))
+			const combinedHead = Math.fround(comp + negDelta)
+			const combinedDiff = Math.fround(combinedHead - comp)
+			const combinedTail = Math.fround(
+				Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
+					Math.fround(negDelta - combinedDiff),
+			)
+			const updatedHead = Math.fround(w + combinedHead)
+			const updatedDiff = Math.fround(updatedHead - w)
+			const updatedTail = Math.fround(
+				Math.fround(w - Math.fround(updatedHead - updatedDiff)) +
+					Math.fround(combinedHead - updatedDiff),
+			)
+			values[index] = updatedHead
+			compensation[index] = Math.fround(updatedTail + combinedTail)
+		} else {
+			values[index] = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
+		}
 	}
 }
 
@@ -33798,9 +33871,14 @@ export function computeParameterReading(
 	clipScale: number,
 	localStep: number,
 ): ParameterReading {
-	const { name, shape, values, first, second } = state
+	const { name, shape, values, first, second, compensation } = state
 	const length = values.length
-	if (gradients.length !== length || first.length !== length || second.length !== length) {
+	if (
+		gradients.length !== length ||
+		first.length !== length ||
+		second.length !== length ||
+		(compensation !== undefined && compensation.length !== length)
+	) {
 		throw new InferError(
 			`A parameter measurement requires matching buffer lengths for ${quoteFaultText(name)}.`,
 			{
@@ -33822,6 +33900,7 @@ export function computeParameterReading(
 	const corr2 = 1 - beta2 ** localStep
 	const decayRate = rate * decay
 	const useCautious = update.cautious === true && shape.length >= 2
+	const useCompensated = update.compensated === true
 	let gradSq = 0
 	let peak = 0
 	let weightSq = 0
@@ -33852,9 +33931,32 @@ export function computeParameterReading(
 			const v = beta2 * (second[index] ?? 0) + (1 - beta2) * g * g
 			const mHat = Math.fround(m) / corr1
 			const vHat = Math.fround(v) / corr2
-			const next = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
-			const delta = next - w
-			updateSq += delta * delta
+			if (useCompensated) {
+				const comp = compensation?.[index] ?? 0
+				const step = Math.fround(
+					Math.fround(Math.fround(rate) * Math.fround(mHat)) /
+						Math.fround(Math.fround(Math.sqrt(Math.fround(vHat))) + Math.fround(epsilon)),
+				)
+				const negDelta = Math.fround(-Math.fround(Math.fround(w * Math.fround(decayRate)) + step))
+				const combinedHead = Math.fround(comp + negDelta)
+				const combinedDiff = Math.fround(combinedHead - comp)
+				const combinedTail = Math.fround(
+					Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
+						Math.fround(negDelta - combinedDiff),
+				)
+				const nextHead = Math.fround(w + combinedHead)
+				const nextDiff = Math.fround(nextHead - w)
+				const nextTail = Math.fround(
+					Math.fround(w - Math.fround(nextHead - nextDiff)) + Math.fround(combinedHead - nextDiff),
+				)
+				const nextComp = Math.fround(nextTail + combinedTail)
+				const delta = nextHead - w + (nextComp - comp)
+				updateSq += delta * delta
+			} else {
+				const next = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
+				const delta = next - w
+				updateSq += delta * delta
+			}
 		}
 	}
 	const alignment = poisoned ? Number.NaN : length === 0 ? 0 : alignedCount / length
@@ -33872,9 +33974,30 @@ export function computeParameterReading(
 			const w = values[index] ?? 0
 			const aligned = (m > 0 && g > 0) || (m < 0 && g < 0)
 			const step = aligned ? (rate * invShare * (m / corr1)) / (Math.sqrt(v / corr2) + epsilon) : 0
-			const next = Math.fround(w - (w * decayRate + step))
-			const delta = next - w
-			cautiousUpdateSq += delta * delta
+			if (useCompensated) {
+				const comp = compensation?.[index] ?? 0
+				const negDelta = Math.fround(
+					-Math.fround(Math.fround(w * Math.fround(decayRate)) + Math.fround(step)),
+				)
+				const combinedHead = Math.fround(comp + negDelta)
+				const combinedDiff = Math.fround(combinedHead - comp)
+				const combinedTail = Math.fround(
+					Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
+						Math.fround(negDelta - combinedDiff),
+				)
+				const nextHead = Math.fround(w + combinedHead)
+				const nextDiff = Math.fround(nextHead - w)
+				const nextTail = Math.fround(
+					Math.fround(w - Math.fround(nextHead - nextDiff)) + Math.fround(combinedHead - nextDiff),
+				)
+				const nextComp = Math.fround(nextTail + combinedTail)
+				const delta = nextHead - w + (nextComp - comp)
+				cautiousUpdateSq += delta * delta
+			} else {
+				const next = Math.fround(w - (w * decayRate + step))
+				const delta = next - w
+				cautiousUpdateSq += delta * delta
+			}
 		}
 		return Object.freeze({
 			name,
@@ -35347,7 +35470,11 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 							? 'tally'
 							: mode === 5
 								? 'cautious'
-								: 'update'
+								: mode === 6
+									? 'updateCompensated'
+									: mode === 7
+										? 'cautiousCompensated'
+										: 'update'
 		return { program, entry }
 	}
 	if (program === 'rotate') {

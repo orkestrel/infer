@@ -1,5 +1,5 @@
 import { createWGSLProgram, createWGSLSession, WGSL_USAGE } from '@orkestrel/wgsl'
-import type { OptimizerStep, ParameterState, TrainPlan } from '@src/core'
+import type { OptimizerStep, ParameterState, TokenSpan, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
 	alignOffset,
@@ -4219,5 +4219,154 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				expect(cpuVsBat.maxDiff).toBeLessThanOrEqual(5e-4)
 			}
 		}
+	})
+
+	it('matches KernelBackward across opt-in Knuth TwoSum compensated AdamW (cautious false/true, sub-ULP progress, snapshot/restore, and LISA)', async () => {
+		const f32Base = buildTinyUntiedBase()
+		const limit = 16
+		const span: TokenSpan = { tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8), prompt: 2 }
+
+		for (const cautious of [false, true]) {
+			const gpuOpts = await createBackboneOptions(f32Base, limit)
+			const cpuOpts = await createBackboneOptions(f32Base, limit)
+			const gpu = await createGraphicsBackward({
+				context: { ...gpuOpts.context, strict: true },
+				weights: gpuOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			onTestFinished(async () => {
+				await gpu.destroy()
+				await cpu.destroy()
+				await gpuOpts.executor.destroy()
+				await cpuOpts.executor.destroy()
+			})
+
+			const plan: TrainPlan = {
+				mode: 'section',
+				segment: 4,
+				section: { layers: [0, 1], targets: ['attn_q'], blocks: 1, interval: 2, norms: true },
+			}
+			await gpu.configure(plan)
+			await cpu.configure(plan)
+
+			const opt: OptimizerStep = {
+				step: 1,
+				rate: 2e-7,
+				decay: 0.01,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+				cautious,
+				compensated: true,
+			}
+
+			for (let step = 1; step <= 3; step += 1) {
+				await gpu.zero()
+				await cpu.zero()
+				await gpu.accumulate(span)
+				await cpu.accumulate(span)
+
+				const gpuMeas = await gpu.measure({ ...opt, step })
+				const cpuMeas = await cpu.measure({ ...opt, step })
+				for (let i = 0; i < cpuMeas.length; i += 1) {
+					const g = requireValue(gpuMeas[i], `gpu meas[${i}]`)
+					const c = requireValue(cpuMeas[i], `cpu meas[${i}]`)
+					expect(Math.abs(g.update - c.update)).toBeLessThanOrEqual(1e-7)
+				}
+
+				await gpu.step({ ...opt, step })
+				await cpu.step({ ...opt, step })
+			}
+			const midGpu = await gpu.snapshot()
+			await gpu.restore(midGpu)
+			await gpu.zero()
+			await cpu.zero()
+			await gpu.accumulate(span)
+			await cpu.accumulate(span)
+			await gpu.step({ ...opt, step: 4 })
+			await cpu.step({ ...opt, step: 4 })
+
+			const gpuSnap = await gpu.snapshot()
+			const cpuSnap = await cpu.snapshot()
+			expect(gpuSnap).toHaveLength(cpuSnap.length)
+			for (let i = 0; i < cpuSnap.length; i += 1) {
+				const g = requireValue(gpuSnap[i], `gpu snap[${i}]`)
+				const c = requireValue(cpuSnap[i], `cpu snap[${i}]`)
+				expect(compareVectors(g.values, c.values).maxDiff).toBeLessThanOrEqual(1e-6)
+				expect(
+					compareVectors(
+						g.compensation ?? new Float32Array(0),
+						c.compensation ?? new Float32Array(0),
+					).maxDiff,
+				).toBeLessThanOrEqual(1e-6)
+			}
+		}
+
+		// Sub-ULP GPU progress check on |w| = 1.0 norms where naive F32 stalls
+		const naiveOpts = await createBackboneOptions(f32Base, limit)
+		const compOpts = await createBackboneOptions(f32Base, limit)
+		const naiveGpu = await createGraphicsBackward({
+			context: { ...naiveOpts.context, strict: false },
+			weights: naiveOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		const compGpu = await createGraphicsBackward({
+			context: { ...compOpts.context, strict: false },
+			weights: compOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		onTestFinished(async () => {
+			await naiveGpu.destroy()
+			await compGpu.destroy()
+			await naiveOpts.executor.destroy()
+			await compOpts.executor.destroy()
+		})
+		const normPlan: TrainPlan = {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_q'], norms: true },
+		}
+		await naiveGpu.configure(normPlan)
+		await compGpu.configure(normPlan)
+		const initNorm = requireValue(
+			(await naiveGpu.snapshot()).find((s) => s.name.includes('_norm.weight')),
+			'init norm',
+		)
+		const tailOpt: OptimizerStep = {
+			step: 1,
+			rate: 5e-9,
+			decay: 0,
+			first: 0,
+			second: 0,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		for (let step = 1; step <= 40; step += 1) {
+			await naiveGpu.zero()
+			await compGpu.zero()
+			await naiveGpu.accumulate(span)
+			await compGpu.accumulate(span)
+			await naiveGpu.step({ ...tailOpt, step, compensated: false })
+			await compGpu.step({ ...tailOpt, step, compensated: true })
+		}
+		const naiveFinal = await naiveGpu.snapshot()
+		const compFinal = await compGpu.snapshot()
+		expect(naiveFinal.every((s) => s.compensation === undefined)).toBe(true)
+		expect(
+			compFinal.some((s) => s.compensation !== undefined && s.compensation.some((v) => v !== 0)),
+		).toBe(true)
+		const naiveNorm = requireValue(
+			naiveFinal.find((s) => s.name.includes('_norm.weight')),
+			'naive norm',
+		)
+		const compNorm = requireValue(
+			compFinal.find((s) => s.name.includes('_norm.weight')),
+			'comp norm',
+		)
+		// With |w| in [0.75, 1.25] and step ~5e-9 (< 0.17 * half-ULP), naive norms stall bit-for-bit while compensated advances
+		expect(naiveNorm.values.every((v, idx) => v === initNorm.values[idx])).toBe(true)
+		expect(compNorm.values.some((v, idx) => v !== initNorm.values[idx])).toBe(true)
 	})
 })

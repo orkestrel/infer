@@ -13628,7 +13628,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 68 programs across the 27 pass programs `PassFamily` leaves out.
+ * program that runs it: 70 programs across the 27 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -17234,6 +17234,94 @@ var<workgroup> kvTile: array<f32, 1040>;
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.adamw },
 			uses: [WGSL_PLACE],
+		}),
+		updateCompensated: createWGSLProgram({
+			name: 'adamw.updateCompensated',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let idx = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (idx >= shape.length) {
+		return;
+	}
+	let at = shape.offset + idx;
+	let scale = bitcast<f32>(shape.gradScale) * scalars[3u];
+	let g = grads[at] * scale;
+	let beta1 = bitcast<f32>(shape.beta1);
+	let beta2 = bitcast<f32>(shape.beta2);
+	let m = beta1 * firsts[at] + (1.0 - beta1) * g;
+	let v = beta2 * seconds[at] + (1.0 - beta2) * g * g;
+	firsts[at] = m;
+	seconds[at] = v;
+	let mHat = m / bitcast<f32>(shape.corr1);
+	let vHat = v / bitcast<f32>(shape.corr2);
+	let rate = bitcast<f32>(shape.rate);
+	let decayRate = rate * bitcast<f32>(shape.decay);
+	let w = params[at];
+	let delta = w * decayRate + (rate * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));
+	let combined = computeExactSum(compensations[at], -delta);
+	let updated = computeExactSum(w, combined.head);
+	params[at] = updated.head;
+	compensations[at] = updated.tail + combined.tail;
+`,
+			},
+			slots: {
+				params: { access: 'read_write', element: 'f32' },
+				grads: { access: 'read_write', element: 'f32' },
+				firsts: { access: 'read_write', element: 'f32' },
+				seconds: { access: 'read_write', element: 'f32' },
+				scalars: { access: 'read_write', element: 'f32' },
+				compensations: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.adamw },
+			uses: [WGSL_PLACE, WGSL_EFT],
+		}),
+		cautiousCompensated: createWGSLProgram({
+			name: 'adamw.cautiousCompensated',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let idx = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	if (idx >= shape.length) {
+		return;
+	}
+	let at = shape.offset + idx;
+	let scale = bitcast<f32>(shape.gradScale) * scalars[3u];
+	let g = grads[at] * scale;
+	let beta1 = bitcast<f32>(shape.beta1);
+	let beta2 = bitcast<f32>(shape.beta2);
+	let m = beta1 * firsts[at] + (1.0 - beta1) * g;
+	let v = beta2 * seconds[at] + (1.0 - beta2) * g * g;
+	firsts[at] = m;
+	seconds[at] = v;
+	let rate = bitcast<f32>(shape.rate);
+	let decayRate = rate * bitcast<f32>(shape.decay);
+	var step = 0.0;
+	if ((m > 0.0 && g > 0.0) || (m < 0.0 && g < 0.0)) {
+		let mHat = m / bitcast<f32>(shape.corr1);
+		let vHat = v / bitcast<f32>(shape.corr2);
+		step = (rate * scalars[4u] * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));
+	}
+	let w = params[at];
+	let delta = w * decayRate + step;
+	let combined = computeExactSum(compensations[at], -delta);
+	let updated = computeExactSum(w, combined.head);
+	params[at] = updated.head;
+	compensations[at] = updated.tail + combined.tail;
+`,
+			},
+			slots: {
+				params: { access: 'read_write', element: 'f32' },
+				grads: { access: 'read_write', element: 'f32' },
+				firsts: { access: 'read_write', element: 'f32' },
+				seconds: { access: 'read_write', element: 'f32' },
+				scalars: { access: 'read_write', element: 'f32' },
+				compensations: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.adamw },
+			uses: [WGSL_PLACE, WGSL_EFT],
 		}),
 	}),
 	route: Object.freeze({

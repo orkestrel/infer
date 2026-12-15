@@ -21,7 +21,9 @@ export function collectBackwardBuffers(value: BackwardValue | undefined): readon
 	const arrays: readonly Float32Array[] = isArray(value)
 		? value.flatMap((item) =>
 				'values' in item
-					? [item.values, item.first, item.second]
+					? item.compensation === undefined
+						? [item.values, item.first, item.second]
+						: [item.values, item.first, item.second, item.compensation]
 					: 'losses' in item && item.losses !== undefined
 						? [item.losses]
 						: [],

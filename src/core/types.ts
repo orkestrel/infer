@@ -6506,11 +6506,13 @@ export interface OptimizerStep {
 	readonly parameters?: Readonly<Record<string, ParameterScale>>
 	/** Holds whether Cautious AdamW masks opposing updates on multi-dimensional tensors while keeping decoupled decay unmasked. */
 	readonly cautious?: boolean
+	/** Holds whether Knuth TwoSum error-free compensation tracks sub-ULP weight residuals across steps. */
+	readonly compensated?: boolean
 }
 
 /**
- * Carries one trainable parameter tensor together with its first and second AdamW moments for
- * checkpoint snapshotting and exact resume.
+ * Carries one trainable parameter tensor together with its first and second AdamW moments (and
+ * optional Knuth TwoSum residual) for checkpoint snapshotting and exact resume.
  *
  * @example
  * ```ts
@@ -6528,6 +6530,8 @@ export interface ParameterState {
 	readonly first: Float32Array
 	/** Holds the `F32` AdamW second-moment buffer. */
 	readonly second: Float32Array
+	/** Holds the optional `F32` Knuth TwoSum weight-update residual buffer persisted when compensated AdamW is active (empty only on inactive LISA overlays). */
+	readonly compensation?: Float32Array
 }
 
 /**
@@ -8264,7 +8268,15 @@ export interface PassEntryMap {
 	/** Names the entries of the `outer` pass program. */
 	readonly outer: 'main' | 'tile' | 'tile128' | 'reduce'
 	/** Names the entries of the `adamw` pass program. */
-	readonly adamw: 'norm' | 'reduce' | 'update' | 'count' | 'tally' | 'cautious'
+	readonly adamw:
+		| 'norm'
+		| 'reduce'
+		| 'update'
+		| 'count'
+		| 'tally'
+		| 'cautious'
+		| 'updateCompensated'
+		| 'cautiousCompensated'
 	/** Names the entries of the `route` pass program. */
 	readonly route: 'main' | 'tally' | 'combined'
 	/** Names the entries of the `expert` pass program. */

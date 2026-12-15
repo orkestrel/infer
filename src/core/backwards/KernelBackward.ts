@@ -184,6 +184,8 @@ export class KernelBackward implements BackwardInterface {
 	#lisaStochastic = false
 	#lisaSeed = 0
 	readonly #names = new Set<string>()
+	readonly #compensations = new Map<string, Float32Array>()
+	#compensated = false
 	#destroyed = false
 
 	/**
@@ -305,6 +307,8 @@ export class KernelBackward implements BackwardInterface {
 		this.#lisaStochastic = false
 		this.#lisaSeed = 0
 		this.#names.clear()
+		this.#compensations.clear()
+		this.#compensated = false
 		if (snapshot.mode === 'adapter') {
 			this.#configureAdapter(snapshot)
 			return
@@ -508,8 +512,13 @@ export class KernelBackward implements BackwardInterface {
 		}
 		const norm = Math.sqrt(normSq)
 		const clipScale = update.clip > 0 && norm > update.clip ? update.clip / (norm + 1e-12) : 1
+		const compensated = update.compensated === true
+		if (compensated) this.#compensated = true
 		if (plan.mode === 'adapter') {
 			for (const slot of slots) {
+				const comp = compensated
+					? this.#resolveCompensation(slot.name, slot.values.length)
+					: undefined
 				stepAdamW(
 					slot.values,
 					slot.gradients,
@@ -521,6 +530,7 @@ export class KernelBackward implements BackwardInterface {
 					update.step,
 					slot.name,
 					slot.shape,
+					comp,
 				)
 			}
 		} else {
@@ -531,6 +541,9 @@ export class KernelBackward implements BackwardInterface {
 				const entry = this.#sections.get(key)
 				if (entry === undefined) continue
 				const localStep = this.#computeSectionStep(entry, update.step)
+				const comp = compensated
+					? this.#resolveCompensation(entry.name, entry.slot.values.length)
+					: undefined
 				stepAdamW(
 					entry.slot.values,
 					entry.slot.gradients,
@@ -542,6 +555,7 @@ export class KernelBackward implements BackwardInterface {
 					localStep,
 					entry.name,
 					entry.slot.shape,
+					comp,
 				)
 			}
 		}
@@ -586,6 +600,8 @@ export class KernelBackward implements BackwardInterface {
 		const out: ParameterReading[] = []
 		if (plan.mode === 'adapter') {
 			for (const pair of this.#adapters) {
+				const downComp = this.#compensations.get(pair.down.name)
+				const upComp = this.#compensations.get(pair.up.name)
 				out.push(
 					computeParameterReading(
 						{
@@ -594,6 +610,7 @@ export class KernelBackward implements BackwardInterface {
 							values: pair.down.values,
 							first: pair.down.first,
 							second: pair.down.second,
+							...(downComp === undefined ? {} : { compensation: downComp }),
 						},
 						pair.down.gradients,
 						update,
@@ -607,6 +624,7 @@ export class KernelBackward implements BackwardInterface {
 							values: pair.up.values,
 							first: pair.up.first,
 							second: pair.up.second,
+							...(upComp === undefined ? {} : { compensation: upComp }),
 						},
 						pair.up.gradients,
 						update,
@@ -624,6 +642,7 @@ export class KernelBackward implements BackwardInterface {
 			const entry = this.#sections.get(key)
 			if (entry === undefined) continue
 			const localStep = this.#computeSectionStep(entry, update.step)
+			const comp = this.#compensations.get(entry.name)
 			out.push(
 				computeParameterReading(
 					{
@@ -632,6 +651,7 @@ export class KernelBackward implements BackwardInterface {
 						values: entry.slot.values,
 						first: entry.slot.first,
 						second: entry.slot.second,
+						...(comp === undefined ? {} : { compensation: comp }),
 					},
 					entry.slot.gradients,
 					update,
@@ -664,6 +684,13 @@ export class KernelBackward implements BackwardInterface {
 						values: pair.down.values.slice(),
 						first: pair.down.first.slice(),
 						second: pair.down.second.slice(),
+						...(this.#compensated
+							? {
+									compensation:
+										this.#compensations.get(pair.down.name)?.slice() ??
+										new Float32Array(pair.down.values.length),
+								}
+							: {}),
 					},
 					{
 						name: pair.up.name,
@@ -671,6 +698,13 @@ export class KernelBackward implements BackwardInterface {
 						values: pair.up.values.slice(),
 						first: pair.up.first.slice(),
 						second: pair.up.second.slice(),
+						...(this.#compensated
+							? {
+									compensation:
+										this.#compensations.get(pair.up.name)?.slice() ??
+										new Float32Array(pair.up.values.length),
+								}
+							: {}),
 					},
 				)
 			}
@@ -689,6 +723,13 @@ export class KernelBackward implements BackwardInterface {
 					values: active.slot.values.slice(),
 					first: active.slot.first.slice(),
 					second: active.slot.second.slice(),
+					...(this.#compensated
+						? {
+								compensation:
+									this.#compensations.get(active.name)?.slice() ??
+									new Float32Array(active.slot.values.length),
+							}
+						: {}),
 				})
 				continue
 			}
@@ -752,7 +793,8 @@ export class KernelBackward implements BackwardInterface {
 				if (
 					state.values.length !== slot.values.length ||
 					state.first.length !== slot.first.length ||
-					state.second.length !== slot.second.length
+					state.second.length !== slot.second.length ||
+					(state.compensation !== undefined && state.compensation.length !== slot.values.length)
 				) {
 					throw new InferError(
 						`Checkpoint restore tensor ${quoteFaultText(state.name)} has mismatched shape or moments.`,
@@ -761,6 +803,11 @@ export class KernelBackward implements BackwardInterface {
 				}
 				seen.add(state.name)
 			}
+			this.#compensations.clear()
+			const hasCompensation = states.some(
+				(state) => state.compensation !== undefined && state.compensation.length > 0,
+			)
+			this.#compensated = hasCompensation
 			for (const state of states) {
 				const slot = byName.get(state.name)
 				if (slot === undefined) continue
@@ -768,6 +815,14 @@ export class KernelBackward implements BackwardInterface {
 				slot.first.set(state.first)
 				slot.second.set(state.second)
 				slot.gradients.fill(0)
+				if (hasCompensation) {
+					this.#compensations.set(
+						slot.name,
+						state.compensation !== undefined
+							? state.compensation.slice()
+							: new Float32Array(slot.values.length),
+					)
+				}
 			}
 			return
 		}
@@ -1124,6 +1179,15 @@ export class KernelBackward implements BackwardInterface {
 		})
 	}
 
+	// Returns or initializes the F32 Knuth TwoSum residual array for one parameter slot.
+	#resolveCompensation(name: string, length: number): Float32Array {
+		const existing = this.#compensations.get(name)
+		if (existing !== undefined) return existing
+		const created = new Float32Array(length)
+		this.#compensations.set(name, created)
+		return created
+	}
+
 	// Rotates active LISA blocks at optimizer `step`: compacts leaving blocks, dithered by `step`
 	// when the plan rounds stochastically, and activates entering blocks.
 	#rotateLisa(round: number, step: number): void {
@@ -1133,10 +1197,18 @@ export class KernelBackward implements BackwardInterface {
 			if (nextLayers.has(layer)) continue
 			for (const [key, entry] of [...this.#sections.entries()]) {
 				if (entry.layer === layer && !entry.anchor) {
+					const comp = this.#compensated ? this.#compensations.get(entry.name) : undefined
+					const sourceValues =
+						comp === undefined
+							? entry.slot.values
+							: Float32Array.from(entry.slot.values, (value, index) =>
+									Math.fround(value + (comp[index] ?? 0)),
+								)
+					if (comp !== undefined) this.#compensations.delete(entry.name)
 					this.#overlays.set(
 						key,
 						encodeCompactTensor(
-							entry.slot.values,
+							sourceValues,
 							entry.rows,
 							entry.columns,
 							this.#lisaFormat,
@@ -1230,6 +1302,16 @@ export class KernelBackward implements BackwardInterface {
 					{ code: 'BINDING', context: { name: state.name } },
 				)
 			}
+			if (
+				!(state.first.length === 0 && state.second.length === 0) &&
+				state.compensation !== undefined &&
+				state.compensation.length !== expectedLength
+			) {
+				throw new InferError(
+					`Checkpoint restore tensor ${quoteFaultText(state.name)} has mismatched compensation length.`,
+					{ code: 'BINDING', context: { name: state.name } },
+				)
+			}
 			seen.add(state.name)
 			parsed.push({
 				key: `${layer ?? 'top'}:${target}`,
@@ -1246,6 +1328,14 @@ export class KernelBackward implements BackwardInterface {
 		this.#overlays.clear()
 		this.#overlayMeta.clear()
 		this.#lisaActive.clear()
+		this.#compensations.clear()
+		const hasCompensation = parsed.some(
+			(entry) =>
+				!(entry.state.first.length === 0 && entry.state.second.length === 0) &&
+				entry.state.compensation !== undefined &&
+				entry.state.compensation.length > 0,
+		)
+		this.#compensated = hasCompensation
 		for (const entry of parsed) {
 			if (entry.state.first.length === 0 && entry.state.second.length === 0) {
 				this.#overlays.set(
@@ -1268,6 +1358,14 @@ export class KernelBackward implements BackwardInterface {
 					...(entry.experts === undefined ? {} : { experts: entry.experts }),
 				})
 				continue
+			}
+			if (hasCompensation) {
+				this.#compensations.set(
+					entry.name,
+					entry.state.compensation !== undefined
+						? entry.state.compensation.slice()
+						: new Float32Array(entry.state.values.length),
+				)
 			}
 			const anchor =
 				this.#lisaInterval === undefined

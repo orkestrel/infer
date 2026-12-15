@@ -113,7 +113,7 @@ const SELECTORS: ReadonlyArray<{
 	{ program: 'rotate', word: 9, modes: [0, 1, 2] },
 	{ program: 'lora', word: 0, modes: [0, 1] },
 	{ program: 'select', word: 0, modes: [0, 1, 2, 3, 4, 5] },
-	{ program: 'adamw', word: 0, modes: [0, 1, 2, 3, 4, 5] },
+	{ program: 'adamw', word: 0, modes: [0, 1, 2, 3, 4, 5, 6, 7] },
 	{ program: 'route', word: 12, modes: [0, 1, 2] },
 	{ program: 'attend', word: 14, modes: [0, 1, 2] },
 	{ program: 'multiplyLora', word: 27, modes: [0, 1, 2, 3] },
@@ -197,11 +197,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 68 format-free programs and 108 family programs, 176 forward programs in all', () => {
-		expect(FREE).toHaveLength(68)
+	it('counts 70 format-free programs and 108 family programs, 178 forward programs in all', () => {
+		expect(FREE).toHaveLength(70)
 		expect(FAMILY_PROGRAMS).toHaveLength(108)
-		expect(PROGRAMS).toHaveLength(176)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(176)
+		expect(PROGRAMS).toHaveLength(178)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(178)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -240,7 +240,19 @@ describe('FORWARD_PROGRAMS', () => {
 			['lora', ['project', 'accumulate']],
 			['select', ['argmax1', 'argmax2', 'topk1', 'topk2', 'mask', 'bitset']],
 			['outer', ['main', 'tile', 'tile128', 'reduce']],
-			['adamw', ['norm', 'reduce', 'update', 'count', 'tally', 'cautious']],
+			[
+				'adamw',
+				[
+					'norm',
+					'reduce',
+					'update',
+					'count',
+					'tally',
+					'cautious',
+					'updateCompensated',
+					'cautiousCompensated',
+				],
+			],
 			['route', ['main', 'tally', 'combined']],
 			['mixture', ['main']],
 			['factor', ['main']],
@@ -278,7 +290,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(68)
+		expect(readings).toHaveLength(70)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -702,7 +714,16 @@ describe('resolvePassProgram', () => {
 			['main', 'inverse', 'shift'],
 			['project', 'accumulate'],
 			['argmax1', 'argmax2', 'topk1', 'topk2', 'mask', 'bitset'],
-			['norm', 'reduce', 'update', 'count', 'tally', 'cautious'],
+			[
+				'norm',
+				'reduce',
+				'update',
+				'count',
+				'tally',
+				'cautious',
+				'updateCompensated',
+				'cautiousCompensated',
+			],
 			['main', 'tally', 'combined'],
 			['main', 'fast', 'decode'],
 			['fast1', 'fast', 'gateFast1', 'gateFast'],

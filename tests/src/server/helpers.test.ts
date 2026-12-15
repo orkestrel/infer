@@ -24,6 +24,7 @@ describe('collectBackwardBuffers', () => {
 			values: new Float32Array(3),
 			first: new Float32Array(3),
 			second: new Float32Array(3),
+			compensation: new Float32Array(3),
 		}
 		expect(collectBackwardBuffers([one, two])).toStrictEqual([
 			one.values.buffer,
@@ -32,6 +33,7 @@ describe('collectBackwardBuffers', () => {
 			two.values.buffer,
 			two.first.buffer,
 			two.second.buffer,
+			two.compensation.buffer,
 		])
 		expect(collectBackwardBuffers([])).toStrictEqual([])
 	})

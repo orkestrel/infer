@@ -1382,4 +1382,84 @@ describe('KernelBackward', () => {
 			}),
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
 	})
+
+	it('tracks Knuth TwoSum compensation through KernelBackward step, measure, snapshot, restore, and LISA', async () => {
+		const base = buildTinyBase()
+		const plain = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_q'], norms: true },
+		})
+		const compEngine = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_q'], norms: true },
+		})
+		const lisaComp = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0, 1], targets: ['attn_q'], blocks: 1, interval: 1, norms: true },
+		})
+		onTestFinished(async () => {
+			await plain.backward.destroy()
+			await plain.options.executor.destroy()
+			await compEngine.backward.destroy()
+			await compEngine.options.executor.destroy()
+			await lisaComp.backward.destroy()
+			await lisaComp.options.executor.destroy()
+		})
+
+		const plainOpt: OptimizerStep = {
+			step: 1,
+			rate: 1e-8,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		for (let step = 1; step <= 15; step += 1) {
+			await plain.backward.zero()
+			await plain.backward.accumulate(LLAMA_SPAN)
+			await plain.backward.step({ ...plainOpt, step, compensated: false })
+
+			await compEngine.backward.zero()
+			await compEngine.backward.accumulate(LLAMA_SPAN)
+			const reading = await compEngine.backward.measure({ ...plainOpt, step, compensated: true })
+			expect(reading.some((item) => item.update > 0)).toBe(true)
+			await compEngine.backward.step({ ...plainOpt, step, compensated: true })
+		}
+		const midSnap = await compEngine.backward.snapshot()
+		expect(midSnap.every((item) => item.compensation !== undefined)).toBe(true)
+		await compEngine.backward.restore(midSnap)
+		for (let step = 16; step <= 25; step += 1) {
+			await plain.backward.zero()
+			await plain.backward.accumulate(LLAMA_SPAN)
+			await plain.backward.step({ ...plainOpt, step, compensated: false })
+
+			await compEngine.backward.zero()
+			await compEngine.backward.accumulate(LLAMA_SPAN)
+			const reading = await compEngine.backward.measure({ ...plainOpt, step, compensated: true })
+			expect(reading.some((item) => item.update > 0)).toBe(true)
+			await compEngine.backward.step({ ...plainOpt, step, compensated: true })
+		}
+
+		const plainSnap = await plain.backward.snapshot()
+		const compSnap = await compEngine.backward.snapshot()
+		expect(plainSnap.every((item) => item.compensation === undefined)).toBe(true)
+		expect(compSnap.every((item) => item.compensation !== undefined)).toBe(true)
+		expect(compSnap.some((item) => item.compensation?.some((val) => val !== 0) === true)).toBe(true)
+
+		// LISA rotation preserves active anchor compensation and folds leaving block compensation cleanly
+		await lisaComp.backward.zero()
+		await lisaComp.backward.accumulate(LLAMA_SPAN)
+		await lisaComp.backward.step({ ...plainOpt, step: 1, rate: 1e-4, compensated: true })
+		const lisaSnap = await lisaComp.backward.snapshot()
+		const inactiveOverlay = lisaSnap.find((s) => s.first.length === 0)
+		expect(inactiveOverlay?.compensation).toBeUndefined()
+		expect(
+			lisaSnap.filter((s) => s.first.length > 0).every((s) => s.compensation !== undefined),
+		).toBe(true)
+		await lisaComp.backward.restore(lisaSnap)
+	})
 })

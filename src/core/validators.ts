@@ -1314,8 +1314,9 @@ export function isOptimizerStep(value: unknown): value is OptimizerStep {
 					scale: isPositiveNumber,
 					parameters: isRecord,
 					cautious: isBoolean,
+					compensated: isBoolean,
 				},
-				['scale', 'parameters', 'cautious'],
+				['scale', 'parameters', 'cautious', 'compensated'],
 			)(value)
 		) {
 			return false
@@ -1331,7 +1332,8 @@ export function isOptimizerStep(value: unknown): value is OptimizerStep {
 
 /**
  * Checks whether a value is a valid `ParameterState` record carrying a parameter name, positive
- * shape dimensions, finite `F32` values, and matching or empty `F32` optimizer moment buffers.
+ * shape dimensions, finite `F32` values, matching or empty `F32` optimizer moment buffers, and an
+ * optional matching or empty `F32` Knuth TwoSum compensation buffer.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `ParameterState`; false otherwise
@@ -1344,13 +1346,17 @@ export function isOptimizerStep(value: unknown): value is OptimizerStep {
 export function isParameterState(value: unknown): value is ParameterState {
 	return holds(() => {
 		if (
-			!recordOf({
-				name: isNonEmptyString,
-				shape: arrayOf(isPositiveInteger),
-				values: isFloat32Array,
-				first: isFloat32Array,
-				second: isFloat32Array,
-			})(value)
+			!recordOf(
+				{
+					name: isNonEmptyString,
+					shape: arrayOf(isPositiveInteger),
+					values: isFloat32Array,
+					first: isFloat32Array,
+					second: isFloat32Array,
+					compensation: isFloat32Array,
+				},
+				['compensation'],
+			)(value)
 		) {
 			return false
 		}
@@ -1358,10 +1364,17 @@ export function isParameterState(value: unknown): value is ParameterState {
 		const momentsOk =
 			(value.first.length === size && value.second.length === size) ||
 			(value.first.length === 0 && value.second.length === 0)
+		const compensationOk =
+			value.compensation === undefined ||
+			(value.first.length === size &&
+				value.compensation.length === size &&
+				value.compensation.every(Number.isFinite)) ||
+			(value.first.length === 0 && value.compensation.length === 0)
 		return (
 			value.shape.length > 0 &&
 			value.values.length === size &&
 			momentsOk &&
+			compensationOk &&
 			value.values.every(Number.isFinite) &&
 			value.first.every(Number.isFinite) &&
 			value.second.every(Number.isFinite)
