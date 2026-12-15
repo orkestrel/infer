@@ -27,7 +27,7 @@ import {
 	SerialExecutor,
 } from '@src/core'
 import type { ImageErrorCode } from '@orkestrel/image'
-import type { InferErrorCode } from '@src/core'
+import type { InferErrorCode, MaskInterface } from '@src/core'
 import { createJPEGDecoder, createPNGDecoder, ImageError, isImageError } from '@orkestrel/image'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -1642,10 +1642,22 @@ describe('InferProvider', () => {
 		onTestFinished(() => inner.destroy())
 		const indexCalls = { count: 0 }
 		const trackedTokenizer = createTrackedTokenizer(inner.tokenizer, indexCalls)
-		const trackedBackbone = {
-			...createScriptedBackbone(inner, '{}'),
-			tokenizer: trackedTokenizer,
-		}
+		const scripted = createScriptedBackbone(inner, '{}')
+		const seenMasks: Array<MaskInterface | undefined> = []
+		const trackedBackbone = Object.assign(
+			{ ...scripted },
+			{
+				tokenizer: trackedTokenizer,
+				generate: (
+					prompt: Parameters<typeof scripted.generate>[0],
+					options: Parameters<typeof scripted.generate>[1],
+					signal: Parameters<typeof scripted.generate>[2],
+				) => {
+					seenMasks.push(options?.mask)
+					return scripted.generate(prompt, options, signal)
+				},
+			},
+		)
 		const provider = new InferProvider({ backbone: trackedBackbone, limit: 8 })
 		const schemaA = {
 			type: 'object',
@@ -1664,8 +1676,10 @@ describe('InferProvider', () => {
 		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaA })
 		const afterFirst = indexCalls.count
 		expect(afterFirst).toBeGreaterThanOrEqual(indexed)
+		expect(seenMasks[0]).toBeDefined()
 		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaReordered })
 		expect(indexCalls.count - afterFirst).toBeLessThan(indexed)
+		expect(seenMasks[1]).toBe(seenMasks[0])
 
 		for (let i = 0; i < 16; i += 1) {
 			await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
@@ -1674,7 +1688,12 @@ describe('InferProvider', () => {
 		}
 		const beforeEvictedRepeat = indexCalls.count
 		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaA })
-		expect(indexCalls.count - beforeEvictedRepeat).toBeGreaterThanOrEqual(indexed)
+		const evictedMask = seenMasks[seenMasks.length - 1]
+		expect(evictedMask).toBeDefined()
+		expect(evictedMask).not.toBe(seenMasks[0])
+		expect(indexCalls.count - beforeEvictedRepeat).toBeLessThan(indexed)
+		await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, { schema: schemaA })
+		expect(seenMasks[seenMasks.length - 1]).toBe(evictedMask)
 	})
 
 	it('honors ThinkOptions limit beside a schema, zero limit, empty record, per-call override, and invalid ThinkOptions refusal', async () => {
