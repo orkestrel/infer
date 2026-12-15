@@ -93,7 +93,7 @@
 		"@orkestrel/emitter": "^0.0.23",
 		"@orkestrel/image": "^0.0.5",
 		"@orkestrel/indexeddb": "^0.0.25",
-		"@orkestrel/pdf": "^0.0.10",
+		"@orkestrel/pdf": "^0.0.11",
 		"@orkestrel/pool": "^0.0.28",
 		"@orkestrel/server": "^0.0.36",
 		"@orkestrel/template": "^0.0.25",
