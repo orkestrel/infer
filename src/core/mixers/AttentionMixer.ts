@@ -37,17 +37,18 @@ import {
  * keys and values.
  *
  * @remarks
- * `mix` runs, for each token, the attention normalization, the fused projection, and, on the calling
- * thread, the steps its family's `ARCHITECTURE_FAMILIES` entry names: where `gated` is `true`, each
- * query head's gate, stored as its sigmoid in the `gates` rows, and the query heads moved together over
- * the gates; where `normed` is `true`, each query and key head's RMS normalization with its block's
- * gain; and the rotation of each query and key head's first `rotary` elements at the token's
- * `RotaryPosition`, pairing adjacent elements where `interleaved` is `true` and elements half the
- * rotary width apart otherwise. Each pair turns by the axis `computeRotaryAxes` gives it, and a pair
- * of the fourth axis by position 0. It caches the keys and values at the token's cache row, runs the
- * executor's attention pass, scales each output by its gate where `gated` is `true`, and writes the
- * output projection into the normed rows. The calling thread's steps run in double precision,
- * storing each element in single precision, and the sigmoid exponentiates as the context's mode does.
+ * `mix` runs, for each token, the attention normalization, the fused projection, and the steps its
+ * family's `ARCHITECTURE_FAMILIES` entry names: where `gated` is `true`, each query head's gate
+ * copied into `gates` and the query heads moved together (on the calling thread through `#gate` when
+ * `executor.copy` or `executor.modulate` is absent); where `normed` is `true`, each query and key
+ * head's RMS normalization with its block's gain; and the rotation of each query and key head's first
+ * `rotary` elements at the token's `RotaryPosition`, pairing adjacent elements where `interleaved` is
+ * `true` and elements half the rotary width apart otherwise. Each pair turns by the axis
+ * `computeRotaryAxes` gives it, and a pair of the fourth axis by position 0. It caches the keys and
+ * values at the token's cache row, runs the executor's attention pass, modulates each output by its
+ * gate sigmoid where `gated` is `true` (through `executor.modulate` when present), and writes the output
+ * projection into the normed rows. The calling thread's steps run in double precision, storing each
+ * element in single precision, and the sigmoid exponentiates as the context's mode does.
  * A forward reads only cache rows it has written, so `clear` and `replay` have nothing to reset or
  * rerun, and `mix` keeps nothing. `mix` opens no command recording: it calls the executor's `execute`
  * before each step the calling thread runs over the kernel memory, so a recording the forward opened
@@ -73,6 +74,12 @@ export class AttentionMixer implements MixerInterface {
 	readonly #rotary: Float64Array
 	readonly #axes: readonly number[]
 	readonly #view: Float32Array
+	readonly #memoryF64: Float64Array
+	readonly #maxScratchPerToken: number
+	#lastTableOffset = -1
+	#lastPos0 = -1
+	#lastPos1 = -1
+	#lastPos2 = -1
 
 	/**
 	 * Creates the attention mixer of a backbone.
@@ -138,6 +145,8 @@ export class AttentionMixer implements MixerInterface {
 		this.#rotary = computeRotaryTable(context.architecture, context.limit)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#view = new Float32Array(context.memory.buffer)
+		this.#memoryF64 = new Float64Array(context.memory.buffer)
+		this.#maxScratchPerToken = this.#computeMaxScratch(weights)
 	}
 
 	/**
@@ -290,11 +299,19 @@ export class AttentionMixer implements MixerInterface {
 		const canRotateWasm =
 			this.#executor.rotate !== undefined &&
 			this.#layout.quantized + ropeBytes <= this.#layout.weights
+		const canGateWasm =
+			canRotateWasm &&
+			this.#executor.copy !== undefined &&
+			this.#executor.modulate !== undefined &&
+			(!normed ||
+				(qNormPatch === undefined &&
+					kNormPatch === undefined &&
+					this.#executor.normalize !== undefined))
 		const pinned =
 			canRotateWasm &&
 			this.#layout.quantized + this.#scratch(block, count) + alignedRope <= this.#layout.weights
 		if (
-			gated ||
+			(gated && !canGateWasm) ||
 			!canRotateWasm ||
 			(normed &&
 				(qNormPatch !== undefined ||
@@ -305,7 +322,30 @@ export class AttentionMixer implements MixerInterface {
 		}
 		for (let token = 0; token < count; token += 1) {
 			const row = activations + projected + token * projection
-			if (gated) this.#gate(row, activations + gates + token * width, strict)
+			if (gated) {
+				if (canGateWasm) {
+					this.#executor.copy?.({
+						source: row + head,
+						target: activations + gates + token * width,
+						width: head,
+						count: queries,
+						stride: 2 * head,
+						pitch: head,
+					})
+					if (queries > 1) {
+						this.#executor.copy?.({
+							source: row + 2 * head,
+							target: row + head,
+							width: head,
+							count: queries - 1,
+							stride: 2 * head,
+							pitch: head,
+						})
+					}
+				} else {
+					this.#gate(row, activations + gates + token * width, strict)
+				}
+			}
 			if (normed) {
 				if (qNormPatch !== undefined) {
 					this.#normalizeOverride(qNormPatch.values, row, row, queries, head, epsilon)
@@ -361,16 +401,41 @@ export class AttentionMixer implements MixerInterface {
 		if (canRotateWasm) {
 			if (!pinned) this.#executor.execute?.()
 			const tableOffset = pinned ? this.#layout.weights - alignedRope : this.#layout.quantized
-			const table = new Float64Array(this.#context.memory.buffer, tableOffset, count * rotary)
-			for (let token = 0; token < count; token += 1) {
-				const slot = past + token
-				const position = positions?.[token] ?? [slot, slot, slot]
-				const dstBase = token * rotary
-				for (let pair = 0; pair < half; pair += 1) {
-					const value = position[this.#axes[pair] ?? 3] ?? 0
-					const angle = 2 * (value * half + pair)
-					table[dstBase + 2 * pair] = this.#rotary[angle] ?? 1
-					table[dstBase + 2 * pair + 1] = this.#rotary[angle + 1] ?? 0
+			const tableBase = tableOffset >>> 3
+			const table = this.#memoryF64
+			const singlePosition = count === 1 ? (positions?.[0] ?? [past, past, past]) : undefined
+			const cacheValid =
+				count === 1 &&
+				pinned &&
+				this.#layout.quantized + this.#maxScratchPerToken + alignedRope <= this.#layout.weights
+			if (
+				cacheValid &&
+				singlePosition !== undefined &&
+				tableOffset === this.#lastTableOffset &&
+				singlePosition[0] === this.#lastPos0 &&
+				singlePosition[1] === this.#lastPos1 &&
+				singlePosition[2] === this.#lastPos2
+			) {
+				// Reuses the already-populated pinned single-token cos/sin rotary table.
+			} else {
+				for (let token = 0; token < count; token += 1) {
+					const slot = past + token
+					const position = positions?.[token] ?? [slot, slot, slot]
+					const dstBase = tableBase + token * rotary
+					for (let pair = 0; pair < half; pair += 1) {
+						const value = position[this.#axes[pair] ?? 3] ?? 0
+						const angle = 2 * (value * half + pair)
+						table[dstBase + 2 * pair] = this.#rotary[angle] ?? 1
+						table[dstBase + 2 * pair + 1] = this.#rotary[angle + 1] ?? 0
+					}
+				}
+				if (cacheValid && singlePosition !== undefined) {
+					this.#lastTableOffset = tableOffset
+					this.#lastPos0 = singlePosition[0]
+					this.#lastPos1 = singlePosition[1]
+					this.#lastPos2 = singlePosition[2]
+				} else {
+					this.#lastTableOffset = -1
 				}
 			}
 			this.#executor.rotate?.({
@@ -422,11 +487,19 @@ export class AttentionMixer implements MixerInterface {
 		}
 		this.#executor.attend({ layer, count, past })
 		if (gated) {
-			this.#executor.execute?.()
-			const output = activations + attended
-			const scales = activations + gates
-			for (let index = 0; index < count * width; index += 1) {
-				view[output + index] = (view[output + index] ?? 0) * (view[scales + index] ?? 0)
+			if (canGateWasm) {
+				this.#executor.modulate?.({
+					target: activations + attended,
+					gate: activations + gates,
+					length: count * width,
+				})
+			} else {
+				this.#executor.execute?.()
+				const output = activations + attended
+				const scales = activations + gates
+				for (let index = 0; index < count * width; index += 1) {
+					view[output + index] = (view[output + index] ?? 0) * (view[scales + index] ?? 0)
+				}
 			}
 		}
 		const outPatch = patch?.entry('attn_output', layer)
@@ -556,6 +629,54 @@ export class AttentionMixer implements MixerInterface {
 			),
 		)
 		return count * widest
+	}
+
+	// Returns the maximum 1-token quantized scratch requirement across every block in the model so
+	// pinned rotary-table caching is skipped whenever any intermediate block could overlap it.
+	#computeMaxScratch(weights: WeightLayout): number {
+		const { dimension, queries, head, width, delta } = this.#context.architecture
+		const deltaInner = delta === undefined ? dimension : delta.values * delta.head
+		return weights.blocks.reduce((best, item) => {
+			const formats: ReadonlyArray<readonly [WeightFormat, number]> =
+				item.mixer === 'attention'
+					? [
+							...item.projection.map(({ format }): readonly [WeightFormat, number] => [
+								format,
+								dimension,
+							]),
+							[item.output.format, queries * head],
+							...item.gate.map(({ format }): readonly [WeightFormat, number] => [
+								format,
+								dimension,
+							]),
+							[item.down.format, width],
+							...(item.experts === undefined
+								? []
+								: [[item.experts.router.format, dimension] as const]),
+						]
+					: [
+							...item.projection.map(({ format }): readonly [WeightFormat, number] => [
+								format,
+								dimension,
+							]),
+							[item.output.format, deltaInner],
+							...item.gate.map(({ format }): readonly [WeightFormat, number] => [
+								format,
+								dimension,
+							]),
+							[item.down.format, width],
+							...(item.experts === undefined
+								? []
+								: [[item.experts.router.format, dimension] as const]),
+						]
+			const blockMax = Math.max(
+				0,
+				...formats.map(([format, columns]) =>
+					ACTIVATION_FORMATS[format] === 'F32' ? 0 : computeActivationBytes(format, columns),
+				),
+			)
+			return Math.max(best, blockMax)
+		}, 0)
 	}
 
 	// Stores each query head's gate as its sigmoid, then moves each query head over the gate before it.

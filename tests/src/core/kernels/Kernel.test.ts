@@ -3,6 +3,7 @@ import { captureError, requireValue } from '@orkestrel/test'
 import {
 	addRows,
 	addScaledSlice,
+	attendRows,
 	biasRows,
 	buildKernel,
 	buildVisionAttendArguments,
@@ -17,10 +18,13 @@ import {
 	gateRows,
 	isInferError,
 	Kernel,
+	modulateRows,
 	multiplyBF16Rows,
 	multiplyRows,
+	multiplyTransposeRows,
 	readExport,
 	readFloatBits,
+	recurRows,
 	widenTensor,
 	writeLayerNormRows,
 	writeNormedRows,
@@ -743,6 +747,304 @@ describe('Kernel', () => {
 					const singleToken0 = requireValue(batchOutputs[0], 'M=1 output')
 					const batchToken0 = requireValue(batchOutputs[1], 'M=5 output').subarray(0, rows)
 					expect(strict ? matchesBits(singleToken0, batchToken0) : true).toBe(true)
+				}
+			}
+		},
+	)
+
+	it.each([true, false] as const)(
+		'runs recur across head widths, counts, and shares, strict %s',
+		(strict) => {
+			for (const head of [4, 8, 16, 64, 128] as const) {
+				const delta = {
+					...requireValue(TINY_HYBRID_ARCHITECTURE.delta, 'delta block'),
+					keys: 2,
+					values: 4,
+					head,
+					taps: 4,
+				}
+				const architecture = {
+					...TINY_HYBRID_ARCHITECTURE,
+					dimension: delta.values * head,
+					width: 2 * delta.values * head,
+					delta,
+				}
+				for (const count of [1, 5] as const) {
+					const ctx = createContext({ strict, architecture, limit: 16, compiled: true })
+					const refCtx = createContext({ strict, architecture, limit: 16, compiled: false })
+					const layout = computeMemoryLayout(architecture, 16)
+					const stride = 2 * delta.keys * head + 2 * delta.values * head + 2 * delta.values
+					const view = new Float32Array(ctx.memory.buffer)
+					const refView = new Float32Array(refCtx.memory.buffer)
+					const projOff = layout.activations + layout.projected
+					const outOff = layout.activations + layout.gated + delta.values * head
+					for (let t = 0; t < count; t += 1) {
+						for (let j = 0; j < stride; j += 1) {
+							const v = Math.fround((((t * 17 + j * 11) % 23) - 11) * 0.08)
+							view[projOff + t * stride + j] = v
+							refView[projOff + t * stride + j] = v
+						}
+						const extra = projOff + t * stride + 2 * (delta.keys + delta.values) * head
+						for (let h = 0; h < delta.values; h += 1) {
+							const b = Math.fround(0.2 + 0.15 * h)
+							const d = Math.fround(0.85 - 0.05 * h)
+							view[extra + h] = b
+							refView[extra + h] = b
+							view[extra + delta.values + h] = d
+							refView[extra + delta.values + h] = d
+						}
+					}
+					const deltaCache = requireValue(
+						layout.blocks.find((b) => b.mixer === 'delta'),
+						'delta cache',
+					)
+					const stateLen = delta.values * head * head
+					for (let i = 0; i < stateLen; i += 1) {
+						const s = Math.fround((((i * 7) % 19) - 9) * 0.03)
+						view[deltaCache.matrix + i] = s
+						refView[deltaCache.matrix + i] = s
+					}
+					const wasmKernel = new Kernel(ctx)
+					const command = { layer: 0, count }
+					wasmKernel.recur(command, 0, 1)
+					wasmKernel.recur(command, 1, delta.values)
+					const spacing = 2 * delta.values * head
+					recurRows(
+						refCtx.memory,
+						4 * projOff,
+						4 * deltaCache.matrix,
+						4 * outOff,
+						count,
+						delta.keys,
+						delta.values,
+						head,
+						stride,
+						spacing,
+						0,
+						delta.values,
+					)
+					for (let t = 0; t < count; t += 1) {
+						const span = delta.values * head
+						const actual = readRegion(ctx.memory, outOff + t * spacing, span)
+						const expected = readRegion(refCtx.memory, outOff + t * spacing, span)
+						expect(
+							strict
+								? matchesBits(actual, expected)
+								: computeRelativeError(actual, expected) < 1e-5,
+						).toBe(true)
+					}
+					const actualState = readRegion(ctx.memory, deltaCache.matrix, stateLen)
+					const expectedState = readRegion(refCtx.memory, deltaCache.matrix, stateLen)
+					expect(
+						strict
+							? matchesBits(actualState, expectedState)
+							: computeRelativeError(actualState, expectedState) < 1e-5,
+					).toBe(true)
+				}
+			}
+		},
+	)
+
+	it.each([true, false] as const)(
+		'runs modulate across lengths and shares and refuses invalid bounds with ARGUMENT, strict %s',
+		(strict) => {
+			for (const length of [1, 3, 4, 7, 16, 35] as const) {
+				const wasmCtx = createContext({ strict, compiled: true })
+				const refCtx = createContext({ strict, compiled: false })
+				const base = computeActivationOffset(TEST_ARCHITECTURE, 48)
+				const gate = base + 64
+				for (const ctx of [wasmCtx, refCtx]) {
+					const view = new Float32Array(ctx.memory.buffer)
+					for (let i = 0; i < length; i += 1) {
+						view[base + i] = Math.fround((i - length / 2) * 0.35)
+						view[gate + i] = Math.fround(((i * 5) % 13) * 0.4 - 2.4)
+					}
+				}
+				const cmd = { target: base, gate, length }
+				const split = Math.floor(length / 2)
+				const wasmKernel = new Kernel(wasmCtx)
+				const shares =
+					split > 0 ? [[0, split] as const, [split, length] as const] : [[0, length] as const]
+				for (const [start, end] of shares) wasmKernel.modulate(cmd, start, end)
+				modulateRows(refCtx.memory, strict, 4 * base, 4 * gate, 0, length)
+				const actualTarget = readRegion(wasmCtx.memory, base, length)
+				const expectedTarget = readRegion(refCtx.memory, base, length)
+				const actualGate = readRegion(wasmCtx.memory, gate, length)
+				const expectedGate = readRegion(refCtx.memory, gate, length)
+				expect(
+					strict
+						? matchesBits(actualTarget, expectedTarget) && matchesBits(actualGate, expectedGate)
+						: computeRelativeError(actualTarget, expectedTarget) < 1e-5 &&
+								computeRelativeError(actualGate, expectedGate) < 1e-5,
+				).toBe(true)
+			}
+			const kernel = new Kernel(createContext({ strict }))
+			const base = computeActivationOffset(TEST_ARCHITECTURE, 48)
+			expect(
+				captureError(() => kernel.modulate({ target: base, gate: base + 3, length: 8 }, 0, 8)),
+			).toMatchObject({ code: 'ARGUMENT' })
+			expect(
+				captureError(() => kernel.modulate({ target: base, gate: base + 16, length: 0 }, 0, 0)),
+			).toMatchObject({ code: 'ARGUMENT' })
+		},
+	)
+
+	it.each([true, false] as const)(
+		'runs attend across head widths and past offsets, strict %s',
+		(strict) => {
+			for (const head of [4, 8, 16, 64] as const) {
+				const architecture = {
+					...TEST_ARCHITECTURE,
+					dimension: 2 * head,
+					queries: 2,
+					groups: 1,
+					head,
+					rotary: head,
+					width: 4 * head,
+				}
+				for (const past of [0, 3, 17] as const) {
+					const ctx = createContext({ strict, architecture, limit: 32, compiled: true })
+					const refCtx = createContext({ strict, architecture, limit: 32, compiled: false })
+					const layout = computeMemoryLayout(architecture, 32)
+					const cache = requireValue(
+						layout.blocks.find((b) => b.mixer === 'attention'),
+						'attention cache',
+					)
+					const proj = 4 * head
+					const span = head
+					const qOff = layout.activations + layout.projected
+					for (const memory of [ctx.memory, refCtx.memory]) {
+						const floats = new Float32Array(memory.buffer)
+						for (let c = 0; c < 2 * head; c += 1) {
+							floats[qOff + c] = Math.fround((((c * 7) % 13) - 6) * 0.12)
+						}
+						for (let p = 0; p <= past; p += 1) {
+							for (let d = 0; d < span; d += 1) {
+								floats[cache.keys + p * span + d] = Math.fround(
+									(((p * 11 + d * 3) % 17) - 8) * 0.08,
+								)
+								floats[cache.values + p * span + d] = Math.fround(
+									(((p * 5 + d * 9) % 19) - 9) * 0.07,
+								)
+							}
+						}
+					}
+					new Kernel(ctx).attend({ layer: 0, count: 1, past }, 0, architecture.queries)
+					attendRows(
+						refCtx.memory,
+						strict,
+						4 * qOff,
+						4 * cache.keys,
+						4 * cache.values,
+						4 * (layout.activations + layout.attended),
+						past,
+						architecture.queries,
+						2,
+						head,
+						proj,
+						span,
+						architecture.dimension,
+						readFloatBits(1 / Math.sqrt(head)),
+						0,
+						architecture.queries,
+					)
+					const actual = readRegion(ctx.memory, layout.activations + layout.attended, 2 * head)
+					const expected = readRegion(refCtx.memory, layout.activations + layout.attended, 2 * head)
+					expect(computeRelativeError(actual, expected)).toBeLessThan(1e-5)
+					const splitView = new Float32Array(ctx.memory.buffer)
+					splitView.fill(
+						0,
+						layout.activations + layout.attended,
+						layout.activations + layout.attended + 2 * head,
+					)
+					const wasmKernel = new Kernel(ctx)
+					wasmKernel.attend({ layer: 0, count: 1, past }, 0, 1)
+					wasmKernel.attend({ layer: 0, count: 1, past }, 1, architecture.queries)
+					expect(
+						matchesBits(
+							readRegion(ctx.memory, layout.activations + layout.attended, 2 * head),
+							actual,
+						),
+					).toBe(true)
+				}
+			}
+		},
+	)
+
+	it.each([
+		['F32', true],
+		['F32', false],
+		['BF16', true],
+		['BF16', false],
+	] as const)(
+		'runs %s count=1 and count=3 multiplyTranspose across odd row counts, strict %s',
+		(format, strict) => {
+			const bfloat = format === 'BF16'
+			for (const rows of [1, 2, 3, 5, 8] as const) {
+				for (const columns of [4, 8, 16] as const) {
+					for (const count of [1, 3] as const) {
+						const wasmCtx = createContext({ strict, compiled: true })
+						const refCtx = createContext({ strict, compiled: false })
+						const layout = computeMemoryLayout(TEST_ARCHITECTURE, 48)
+						const wByte = layout.weights
+						const inEl = 0
+						const outEl = count * rows
+						const wU16W = new Uint16Array(wasmCtx.memory.buffer, wByte, rows * columns)
+						const wU16R = new Uint16Array(refCtx.memory.buffer, wByte, rows * columns)
+						const fW = new Float32Array(wasmCtx.memory.buffer)
+						const fR = new Float32Array(refCtx.memory.buffer)
+						for (let i = 0; i < rows * columns; i += 1) {
+							const bits = (i % 3 === 0 ? 0x8000 : 0) | 0x3f80 | ((i * 13) & 0x01ff)
+							const f = Math.fround(((i % 11) - 5) * 0.25)
+							const ok = bfloat
+								? ((wU16W[i] = bits), (wU16R[i] = bits))
+								: ((fW[wByte / 4 + i] = f), (fR[wByte / 4 + i] = f))
+							void ok
+						}
+						for (let t = 0; t < count; t += 1) {
+							for (let r = 0; r < rows; r += 1) {
+								const v = Math.fround((((t * 7 + r * 5) % 13) - 6) * 0.15)
+								fW[layout.activations + inEl + t * rows + r] = v
+								fR[layout.activations + inEl + t * rows + r] = v
+							}
+							for (let c = 0; c < columns; c += 1) {
+								const init = Math.fround((t + c) * 0.05)
+								fW[layout.activations + outEl + t * columns + c] = init
+								fR[layout.activations + outEl + t * columns + c] = init
+							}
+						}
+						const command: MultiplyCommand = {
+							weight: wByte,
+							format,
+							rows,
+							columns,
+							input: inEl,
+							output: outEl,
+							stride: rows,
+							count,
+						}
+						new Kernel(wasmCtx).multiplyTranspose(command, 0, columns)
+						multiplyTransposeRows(
+							refCtx.memory,
+							format,
+							wByte,
+							4 * (layout.activations + inEl),
+							4 * (layout.activations + outEl),
+							rows,
+							columns,
+							count,
+							rows,
+							0,
+							columns,
+						)
+						const actual = readRegion(wasmCtx.memory, layout.activations + outEl, count * columns)
+						const expected = readRegion(refCtx.memory, layout.activations + outEl, count * columns)
+						expect(
+							strict
+								? matchesBits(actual, expected)
+								: computeRelativeError(actual, expected) < 1e-5,
+						).toBe(true)
+					}
 				}
 			}
 		},

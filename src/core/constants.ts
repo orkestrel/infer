@@ -2343,6 +2343,7 @@ export const THREAD_OPCODES = Object.freeze({
 	center: 29,
 	copy: 30,
 	ring: 31,
+	modulate: 32,
 } as const)
 
 /**

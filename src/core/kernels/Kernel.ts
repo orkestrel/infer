@@ -11,6 +11,7 @@ import type {
 	ExpertCommand,
 	GateCommand,
 	KernelInterface,
+	ModulateCommand,
 	MultiplyCommand,
 	NormalizeCommand,
 	RecurCommand,
@@ -37,6 +38,7 @@ import {
 	buildDecayArguments,
 	buildExpertArguments,
 	buildGateArguments,
+	buildModulateArguments,
 	buildMultiplyArguments,
 	buildMultiplyTransposeArguments,
 	buildNormalizeArguments,
@@ -67,6 +69,7 @@ import {
 	multiplyBlockRows,
 	multiplyRows,
 	multiplyTransposeRows,
+	modulateRows,
 	quantizeInputRows,
 	readExport,
 	recurRows,
@@ -420,6 +423,23 @@ export class Kernel implements KernelInterface {
 			return
 		}
 		addRows(this.#context.memory, ...values, start, end)
+	}
+
+	/**
+	 * Replaces each `gate` element with its sigmoid and scales `target` by it over `[start, end)`.
+	 *
+	 * @param command - The modulation command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	modulate(command: ModulateCommand, start: number, end: number): void {
+		const values = buildModulateArguments(this.#context, command)
+		checkShare(start, end, command.length)
+		if (this.#instance !== undefined) {
+			readExport(this.#instance, 'modulate')(...values, start, end)
+			return
+		}
+		modulateRows(this.#context.memory, this.#context.strict, ...values, start, end)
 	}
 
 	/**

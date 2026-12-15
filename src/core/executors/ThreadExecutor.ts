@@ -14,6 +14,7 @@ import type {
 	ExpertCommand,
 	GateCommand,
 	KernelInterface,
+	ModulateCommand,
 	MultiplyCommand,
 	NormalizeCommand,
 	RecurCommand,
@@ -53,6 +54,7 @@ import {
 	buildDecayArguments,
 	buildExpertArguments,
 	buildGateArguments,
+	buildModulateArguments,
 	buildMultiplyArguments,
 	buildMultiplyTransposeArguments,
 	buildNormalizeArguments,
@@ -490,6 +492,26 @@ export class ThreadExecutor implements ExecutorInterface {
 		const inline = length < 16_384
 		const requested = this.#host.size + 1
 		this.#submit(THREAD_OPCODES.add, values, length, MEMORY_ALIGNMENT, requested, inline, true)
+	}
+
+	/**
+	 * Replaces each `gate` element with its sigmoid and scales `target` by it in place, dispatching
+	 * across threads when `length >= 16384`.
+	 *
+	 * @param command - The modulation command
+	 */
+	modulate(command: ModulateCommand): void {
+		const kernel = this.#requireKernel()
+		const { context } = kernel
+		if (context.module === undefined) {
+			kernel.modulate(command, 0, command.length)
+			return
+		}
+		const values = this.#guard(() => buildModulateArguments(context, command))
+		const { length } = command
+		const inline = length < 16_384
+		const requested = this.#host.size + 1
+		this.#submit(THREAD_OPCODES.modulate, values, length, MEMORY_ALIGNMENT, requested, inline, true)
 	}
 
 	/**

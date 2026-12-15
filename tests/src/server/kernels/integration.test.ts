@@ -111,14 +111,15 @@ describe('ThreadExecutor', { timeout: 60_000 }, () => {
 // Chromium. Each case's convolution, then its delta rule, runs through the module on the serial
 // executor and through KERNEL_PROGRAM on two and on three workers, which split the channels and the
 // value heads two ways, each over a memory filled from one seed, and is read against the TypeScript
-// references over another: everything below the quantized region, bit for bit.
+// references over another across everything below the quantized region: bit for bit in strict mode,
+// and within 1e-5 relative error with cross-worker bit determinism in fast mode.
 describe('the delta kernels serially and on Node workers', { timeout: 60_000 }, () => {
 	it.for(
 		[true, false].flatMap((strict) =>
 			DELTA_CASES.map((delta) => [delta.name, strict, delta] as const),
 		),
 	)(
-		"writes the references' bits serially and on two and three workers, at %s, strict %s",
+		'matches the references and worker determinism serially and on two and three workers, at %s, strict %s',
 		async ([, strict, delta]) => {
 			expect(await buildDeltaReadings(createNodeThreadHost, delta, strict)).toStrictEqual([
 				[0, true],

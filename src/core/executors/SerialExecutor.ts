@@ -12,6 +12,7 @@ import type {
 	ExpertCommand,
 	GateCommand,
 	KernelInterface,
+	ModulateCommand,
 	MultiplyCommand,
 	NormalizeCommand,
 	RecurCommand,
@@ -186,6 +187,15 @@ export class SerialExecutor implements ExecutorInterface {
 	 */
 	add(command: AddCommand): void {
 		requireKernel(this.#kernel, this.#destroyed).add(command, 0, command.length)
+	}
+
+	/**
+	 * Replaces each `gate` element with its sigmoid and scales `target` by it on the calling thread.
+	 *
+	 * @param command - The modulation command
+	 */
+	modulate(command: ModulateCommand): void {
+		requireKernel(this.#kernel, this.#destroyed).modulate(command, 0, command.length)
 	}
 
 	/**

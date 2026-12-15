@@ -2447,4 +2447,79 @@ describe('ThreadExecutor', () => {
 			expect(Atomics.load(control, CONTROL_SLOTS.generation)).toBe(generation)
 		})
 	})
+
+	it.each([64, 16_384] as const)(
+		'runs modulate to the bits of SerialExecutor at length %s',
+		async (length) => {
+			const limit = 1024
+			const threadCtx = createContext({ shared: true, limit })
+			const serialCtx = createContext({ shared: false, limit })
+			const layout = computeMemoryLayout(TEST_ARCHITECTURE, limit)
+			const target = 0
+			const gate = length
+			for (const memory of [threadCtx.memory, serialCtx.memory]) {
+				const floats = new Float32Array(memory.buffer)
+				for (let i = 0; i < length; i += 1) {
+					floats[layout.activations + target + i] = Math.fround(((i % 19) - 9) * 0.2)
+					floats[layout.activations + gate + i] = Math.fround(((i % 17) - 8) * 0.3)
+				}
+			}
+			const recorded: { waitCount: number; instance?: WebAssembly.Instance } = { waitCount: 0 }
+			const threadExec = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					recorded.instance = new WebAssembly.Instance(
+						requireValue(threadCtx.module, 'the compiled kernel'),
+						{ env: { memory: threadCtx.memory, exp: Math.exp } },
+					)
+					Atomics.store(new Int32Array(setup.control), CONTROL_SLOTS.ready, 4)
+				},
+				wait: (control) => {
+					recorded.waitCount += 1
+					const active = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(requireValue(recorded.instance, 'the worker instance'), name)
+					for (let worker = 0; worker < active; worker += 1) {
+						share(
+							...values,
+							Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+							Atomics.load(control, CONTROL_SLOTS.bounds + worker + 1),
+						)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, active)
+				},
+				destroy: async () => undefined,
+			})
+			const serialExec = new SerialExecutor()
+			onTestFinished(async () => {
+				await threadExec.destroy()
+				await serialExec.destroy()
+			})
+			await threadExec.start(threadCtx)
+			await serialExec.start(serialCtx)
+			threadExec.modulate({ target, gate, length })
+			serialExec.modulate({ target, gate, length })
+			expect(recorded.waitCount).toBe(length < 16_384 ? 0 : 1)
+			expect(
+				matchesBits(
+					readRegion(threadCtx.memory, layout.activations + target, length),
+					readRegion(serialCtx.memory, layout.activations + target, length),
+				),
+			).toBe(true)
+			expect(
+				matchesBits(
+					readRegion(threadCtx.memory, layout.activations + gate, length),
+					readRegion(serialCtx.memory, layout.activations + gate, length),
+				),
+			).toBe(true)
+		},
+	)
 })

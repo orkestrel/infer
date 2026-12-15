@@ -2112,6 +2112,15 @@ export interface KernelInterface {
 	 */
 	add(command: AddCommand, start: number, end: number): void
 	/**
+	 * Replaces each `gate` element with its sigmoid and scales `target` by it in place over
+	 * `[start, end)`.
+	 *
+	 * @param command - The modulation command
+	 * @param start - First element
+	 * @param end - One past the last element
+	 */
+	modulate(command: ModulateCommand, start: number, end: number): void
+	/**
 	 * Applies the table GELU in place over elements `[start, end)` of a vision encoder's slice.
 	 *
 	 * @param command - The activation command
@@ -2299,6 +2308,17 @@ export interface ExecutorInterface {
 	 * ```
 	 */
 	add?(command: AddCommand): void
+	/**
+	 * Replaces each `gate` element with its sigmoid and scales `target` by it in place.
+	 *
+	 * @param command - The gated-output modulation pass to run
+	 *
+	 * @example
+	 * ```ts
+	 * executor.modulate?.({ target: 0, gate: 64, length: 64 })
+	 * ```
+	 */
+	modulate?(command: ModulateCommand): void
 	/**
 	 * Runs a single-wakeup mixture-of-experts pass over `command.count * command.active` routed
 	 * `(token, slot)` expert evaluations, quantizing shared token inputs once before dispatching.
@@ -6003,6 +6023,24 @@ export interface AddCommand {
 	readonly length: number
 	/** Holds the scalar factor applied to each source element before addition; defaults to `1`. */
 	readonly scale?: number
+}
+
+/**
+ * Describes one in-place gated modulation pass in kernel memory: stores `sigmoid(gate[i])` back
+ * to `gate[i]` and multiplies `target[i]` by it across `length` elements.
+ *
+ * @example
+ * ```ts
+ * const command: ModulateCommand = { target: 0, gate: 64, length: 64 }
+ * ```
+ */
+export interface ModulateCommand {
+	/** Holds the element offset of the target slice scaled in place. */
+	readonly target: number
+	/** Holds the element offset of the gate logits replaced with their sigmoids. */
+	readonly gate: number
+	/** Holds the number of 32-bit float elements to modulate. */
+	readonly length: number
 }
 
 /**

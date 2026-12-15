@@ -34,8 +34,9 @@ import {
 
 const HYBRID = buildTinyHybridBase()
 const BASE = buildTinyBase()
-// Each case names a gated block's setup and the executes a mix of it calls: one before the per-token
-// gate, one before the gated output scaling, and one before each patched or adapted step.
+// Each case names a gated block's setup and the executes a mix of it calls: copy + modulate keep a
+// plain gated block in one unbroken ring (0 flushes), and patched/adapted steps call execute before
+// their calling-thread passes.
 const GATED_CASES: ReadonlyArray<
 	readonly [
 		name: string,
@@ -44,7 +45,7 @@ const GATED_CASES: ReadonlyArray<
 		executes: number,
 	]
 > = [
-	['a plain block', undefined, undefined, 2],
+	['a plain block', undefined, undefined, 0],
 	[
 		'a block patched at attn_norm and attn_output',
 		undefined,
@@ -56,7 +57,7 @@ const GATED_CASES: ReadonlyArray<
 				buildSectionEntry(TINY_HYBRID_ARCHITECTURE, 'attn_output', 3),
 			],
 		}),
-		4,
+		2,
 	],
 	[
 		'a block adapted at attn_q and attn_output',
@@ -70,7 +71,7 @@ const GATED_CASES: ReadonlyArray<
 			],
 		}),
 		undefined,
-		4,
+		2,
 	],
 ]
 
@@ -594,6 +595,10 @@ describe('AttentionMixer', () => {
 						ring.tasks.push(() => inner.copy?.(command))
 						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
 					},
+					modulate: (command) => {
+						ring.tasks.push(() => inner.modulate?.(command))
+						ring.tasks.splice(0, ring.closed * ring.tasks.length).forEach((task) => task())
+					},
 					defer: () => {
 						defers.handler()
 						ring.closed = 0
@@ -718,5 +723,63 @@ describe('AttentionMixer', () => {
 			'attend',
 		])
 		expect(tables.calls).toStrictEqual([[layout.quantized], [layout.quantized]])
+	})
+
+	it('falls back to calling-thread gate and output scaling when executor.modulate is absent to the exact bits of WASM modulate', async () => {
+		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const reference = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => reference.executor.destroy())
+		const inner = options.executor
+		const executes = createRecorder<readonly []>()
+		const ring: { readonly tasks: Array<() => void> } = { tasks: [] }
+		const fallbackMixer = new AttentionMixer({
+			...pickMixerOptions(options),
+			executor: {
+				shared: inner.shared,
+				start: async (context) => inner.start(context),
+				multiply: (command) => ring.tasks.push(() => inner.multiply(command)),
+				attend: (command) => ring.tasks.push(() => inner.attend(command)),
+				gate: (command) => ring.tasks.push(() => inner.gate(command)),
+				convolve: (command) => ring.tasks.push(() => inner.convolve(command)),
+				recur: (command) => ring.tasks.push(() => inner.recur(command)),
+				normalize: (command) => ring.tasks.push(() => inner.normalize?.(command)),
+				rotate: (command) => ring.tasks.push(() => inner.rotate?.(command)),
+				copy: (command) => ring.tasks.push(() => inner.copy?.(command)),
+				execute: () => {
+					executes.handler()
+					ring.tasks.splice(0).forEach((task) => task())
+				},
+				destroy: async () => inner.destroy(),
+			},
+		})
+		const wasmMixer = new AttentionMixer(pickMixerOptions(reference))
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT)
+		const input = Float32Array.from({ length: 3 * TINY_HYBRID_ARCHITECTURE.dimension }, (_, i) =>
+			Math.cos(i + 3),
+		)
+		new Float32Array(options.context.memory.buffer).set(input, layout.activations + layout.residual)
+		new Float32Array(reference.context.memory.buffer).set(
+			input,
+			layout.activations + layout.residual,
+		)
+		fallbackMixer.mix(3, 3, 0)
+		ring.tasks.splice(0).forEach((task) => task())
+		wasmMixer.mix(3, 3, 0)
+		expect(executes.count).toBe(2)
+		expect(
+			matchesBits(
+				readRegion(
+					options.context.memory,
+					layout.activations + layout.normed,
+					3 * TINY_HYBRID_ARCHITECTURE.dimension,
+				),
+				readRegion(
+					reference.context.memory,
+					layout.activations + layout.normed,
+					3 * TINY_HYBRID_ARCHITECTURE.dimension,
+				),
+			),
+		).toBe(true)
 	})
 })

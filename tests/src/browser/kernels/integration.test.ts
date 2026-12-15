@@ -108,14 +108,15 @@ describe('ThreadExecutor', { timeout: 60_000 }, () => {
 
 // The delta kernels in this cross-origin isolated page: the cases
 // `tests/src/server/kernels/integration.test.ts` states, on the page's serial executor and through
-// KERNEL_PROGRAM on two and on three Web Workers.
+// KERNEL_PROGRAM on two and on three Web Workers (bit for bit in strict mode; within 1e-5 relative
+// error with cross-worker bit determinism in fast mode).
 describe('the delta kernels serially and on Web Workers, in Chromium', { timeout: 60_000 }, () => {
 	it.for(
 		[true, false].flatMap((strict) =>
 			DELTA_CASES.map((delta) => [delta.name, strict, delta] as const),
 		),
 	)(
-		"writes the references' bits serially and on two and three workers, at %s, strict %s",
+		'matches the references and worker determinism serially and on two and three workers, at %s, strict %s',
 		async ([, strict, delta]) => {
 			expect(await buildDeltaReadings(createWebThreadHost, delta, strict)).toStrictEqual([
 				[0, true],

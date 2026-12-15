@@ -10219,6 +10219,7 @@ describe('emitAttendTile', () => {
 				'bias',
 				'center',
 				'copy',
+				'modulate',
 			],
 			[
 				'multiply',
@@ -10253,6 +10254,7 @@ describe('emitAttendTile', () => {
 				'bias',
 				'center',
 				'copy',
+				'modulate',
 				'exponentiate',
 			],
 		])

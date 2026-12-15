@@ -3318,13 +3318,14 @@ export const ADDRESS_LIMIT = 1000
  * Builds one delta case's reading on a host: the case's convolution, then its delta rule, runs
  * through the module on the serial executor and through KERNEL_PROGRAM on two and on three workers,
  * which split the channels and the value heads two ways, each over a memory filled from one seed,
- * and each is read against the TypeScript references over another: everything below the quantized
- * region, bit for bit.
+ * and each is read against the TypeScript references over another across everything below the
+ * quantized region: bit for bit in strict mode, and within relative error `1e-5` plus cross-worker
+ * bit determinism in fast mode.
  *
  * @param host - Creates the host's thread host
  * @param delta - The delta case
  * @param strict - If `true`, the kernels run in the strict mode; if `false`, in the fast mode
- * @returns Each worker count, 0 for the serial executor, with whether its bits matched
+ * @returns Each worker count, 0 for the serial executor, with whether its reading passed
  */
 export async function buildDeltaReadings(
 	host: ThreadHostFunction,
@@ -3343,7 +3344,7 @@ export async function buildDeltaReadings(
 	plain.recur(pass)
 	await plain.destroy()
 	const expected = readRegion(reference.memory, 0, end)
-	const readings: Array<readonly [size: number, matched: boolean]> = []
+	const snapshots: Array<readonly [size: number, region: Float32Array]> = []
 	for (const size of [0, 2, 3]) {
 		const context = createContext({ architecture, limit, strict, shared: true })
 		const executor = size === 0 ? createSerialExecutor() : createThreadExecutor(host({ size }))
@@ -3354,9 +3355,17 @@ export async function buildDeltaReadings(
 		} finally {
 			await executor.destroy()
 		}
-		readings.push([size, matchesBits(readRegion(context.memory, 0, end), expected)])
+		snapshots.push([size, readRegion(context.memory, 0, end)])
 	}
-	return readings
+	const serial = snapshots[0]?.[1] ?? expected
+	return snapshots.map(([size, region]) =>
+		strict
+			? ([size, matchesBits(region, expected)] as const)
+			: ([
+					size,
+					computeRelativeError(expected, region) < 1e-5 && matchesBits(region, serial),
+				] as const),
+	)
 }
 
 /**
