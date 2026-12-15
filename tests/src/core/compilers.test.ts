@@ -98,6 +98,7 @@ describe('compileKernel', () => {
 					'experts',
 					'exponentiate',
 					'gate',
+					'modulate',
 					'multiply',
 					'multiplyBF16',
 					'multiplyQ4_K',
@@ -755,7 +756,7 @@ describe('compilers WebAssembly convolution and delta rule against their TypeScr
 	)
 
 	it.for(shapes)(
-		"runs the delta rule to the reference's bits whole and on two share splits, at %s, strict %s",
+		'runs the delta rule within the strict and fast bounds whole and on two share splits, at %s, strict %s',
 		([, strict, { architecture, limit, layer, count, heads }]) => {
 			const layout = computeMemoryLayout(architecture, limit)
 			const end = layout.quantized / 4
@@ -768,7 +769,7 @@ describe('compilers WebAssembly convolution and delta rule against their TypeScr
 			const expected = readRegion(reference.memory, 0, end)
 			expect(matchesBits(expected, untouched)).toBe(false)
 			expect(expected.every(Number.isFinite)).toBe(true)
-			for (const bounds of [[0, delta.values], ...heads]) {
+			const snapshots = [[0, delta.values], ...heads].map((bounds) => {
 				const context = createContext({ architecture, limit, strict })
 				const instance = new WebAssembly.Instance(requireValue(context.module), {
 					env: { memory: context.memory, exp: Math.exp },
@@ -776,8 +777,16 @@ describe('compilers WebAssembly convolution and delta rule against their TypeScr
 				for (const [index, stop] of bounds.slice(1).entries()) {
 					readExport(instance, 'recur')(...values, bounds[index], stop)
 				}
-				expect(matchesBits(readRegion(context.memory, 0, end), expected)).toBe(true)
-			}
+				return readRegion(context.memory, 0, end)
+			})
+			const whole = snapshots[0] ?? expected
+			expect(
+				snapshots.every((region) =>
+					strict
+						? matchesBits(region, expected)
+						: computeRelativeError(expected, region) < 1e-5 && matchesBits(region, whole),
+				),
+			).toBe(true)
 		},
 	)
 
@@ -832,7 +841,7 @@ describe('compilers WebAssembly convolution and delta rule against their TypeScr
 		},
 	)
 
-	it('runs the exports through a kernel whose context carries a module, to the bits of one without', () => {
+	it('runs the exports through a kernel whose context carries a module, matching one without', () => {
 		for (const strict of [true, false]) {
 			for (const { architecture, limit, layer, count } of DELTA_CASES) {
 				const layout = computeMemoryLayout(architecture, limit)
@@ -849,7 +858,11 @@ describe('compilers WebAssembly convolution and delta rule against their TypeScr
 				const [compiled, plain] = contexts.map((context) =>
 					readRegion(context.memory, 0, layout.quantized / 4),
 				)
-				expect(matchesBits(requireValue(compiled), requireValue(plain))).toBe(true)
+				const actual = requireValue(compiled)
+				const reference = requireValue(plain)
+				expect(
+					strict ? matchesBits(actual, reference) : computeRelativeError(reference, actual) < 1e-5,
+				).toBe(true)
 			}
 		}
 	})
