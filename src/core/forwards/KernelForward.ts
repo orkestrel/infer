@@ -659,7 +659,8 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 
 	/**
 	 * Evaluates teacher-forced next-token cross-entropy loss and per-position log-probabilities over
-	 * a sequence using vocabulary strip-mining (`VOCABULARY_STRIP`) without exceeding `layout.logits`.
+	 * a sequence using vocabulary strip-mining (`VOCABULARY_STRIP`) over the idle post-block
+	 * `[gated, logits + vocabulary)` scratch region.
 	 *
 	 * @param command - The sequence, prompt boundary, and stop check
 	 * @returns Mean cross-entropy loss, scored token count, and per-position log-probabilities
@@ -668,7 +669,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, prompt, check } = command
 		const { dimension, vocabulary, layers } = this.#context.architecture
-		const { activations, normed, logits } = this.#layout
+		const { activations, normed, gated, logits } = this.#layout
 		const strict = this.#context.strict
 		const totalRows = countSequenceRows(sequence)
 		const count = totalRows - prompt
@@ -692,12 +693,14 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const readout = this.#weights.output ?? this.#weights.embedding
 		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readout.format]
 		const rowBytes = (dimension / blockElements) * blockBytes
+		const scoreOutput = gated
+		const scoreCapacity = logits - gated + vocabulary
 		const stripWidth = Math.min(VOCABULARY_STRIP, vocabulary)
-		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
+		const batchSize = Math.max(1, Math.floor(scoreCapacity / stripWidth))
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
 		const inverseLogitScale = logitScale === 1 ? 1 : Math.fround(1 / logitScale)
 		const view = this.#view
-		const passes = computeRowPasses(0, totalRows, this.#chunk ?? 64)
+		const passes = computeRowPasses(0, totalRows, this.#chunk ?? FORWARD_CHUNK)
 		for (const [start, end] of passes) {
 			if (start > 0) {
 				await yieldTurn()
@@ -729,7 +732,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 							vRows,
 							dimension,
 							activations + normed + batch * dimension,
-							activations + logits,
+							activations + scoreOutput,
 							vRows,
 							bCount,
 							strict,
@@ -741,13 +744,13 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 							rows: vRows,
 							columns: dimension,
 							input: normed + batch * dimension,
-							output: logits,
+							output: scoreOutput,
 							stride: vRows,
 							count: bCount,
 						})
 					}
 					for (let r = 0; r < bCount; r += 1) {
-						const rowOff = activations + logits + r * vRows
+						const rowOff = activations + scoreOutput + r * vRows
 						scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = targets[hitStart + batch + r - (prompt - 1)] ?? 0
 						if (targetId >= v0 && targetId < v0 + vRows) {
@@ -803,7 +806,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const running = new Float64Array(dimension)
 		const gainOverride = this.#patch?.entry('output_norm')?.values
 		const view = this.#view
-		const passes = computeRowPasses(0, length, this.#chunk ?? 64)
+		const passes = computeRowPasses(0, length, this.#chunk ?? FORWARD_CHUNK)
 		for (const [start, end] of passes) {
 			if (start > 0) {
 				await yieldTurn()
@@ -957,7 +960,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 			return { logits: [full] }
 		}
 		const view = this.#view
-		const { activations, normed, logits } = this.#layout
+		const { activations, normed, gated, logits } = this.#layout
 		for (let dst = 0; dst < readoutRows.length; dst += 1) {
 			const src = readoutRows[dst] ?? 0
 			if (dst !== src) {
@@ -981,8 +984,14 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const readout = this.#weights.output ?? this.#weights.embedding
 		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readout.format]
 		const rowBytes = (dimension / blockElements) * blockBytes
-		const maxBatch = Math.min(readoutRows.length, vocabulary)
-		const stripWidth = Math.min(VOCABULARY_STRIP, Math.max(1, Math.floor(vocabulary / maxBatch)))
+		const batchOutput = gated
+		const batchCapacity = logits - gated + vocabulary
+		const maxBatch = Math.min(readoutRows.length, batchCapacity)
+		const stripWidth = Math.min(
+			VOCABULARY_STRIP,
+			vocabulary,
+			Math.max(1, Math.floor(batchCapacity / maxBatch)),
+		)
 		for (let batch = 0; batch < readoutRows.length; batch += maxBatch) {
 			const bCount = Math.min(maxBatch, readoutRows.length - batch)
 			for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
@@ -995,7 +1004,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 						vRows,
 						dimension,
 						activations + normed + batch * dimension,
-						activations + logits,
+						activations + batchOutput,
 						vRows,
 						bCount,
 						this.#context.strict,
@@ -1007,14 +1016,14 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 						rows: vRows,
 						columns: dimension,
 						input: normed + batch * dimension,
-						output: logits,
+						output: batchOutput,
 						stride: vRows,
 						count: bCount,
 					})
 				}
 				const inverseLogitScale = scales.logit === 1 ? 1 : Math.fround(1 / scales.logit)
 				for (let r = 0; r < bCount; r += 1) {
-					const sourceOffset = activations + logits + r * vRows
+					const sourceOffset = activations + batchOutput + r * vRows
 					scaleSlice(view, sourceOffset, vRows, inverseLogitScale)
 					outputs[batch + r]?.set(view.subarray(sourceOffset, sourceOffset + vRows), v0)
 				}

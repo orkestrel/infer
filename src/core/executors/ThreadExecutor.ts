@@ -292,7 +292,9 @@ export class ThreadExecutor implements ExecutorInterface {
 		const values = this.#guard(() => buildAttendArguments(decoder, command))
 		const inline = command.count === 1 && command.past < 256
 		const requested =
-			command.count === 1 && decoder.architecture.dimension <= 256
+			command.count === 1 &&
+			(decoder.architecture.dimension <= 256 ||
+				total * command.past * decoder.architecture.head < 524_288)
 				? Math.min(this.#host.size + 1, 4)
 				: this.#host.size + 1
 		this.#submit(THREAD_OPCODES.attend, values, total, 1, requested, inline, true)

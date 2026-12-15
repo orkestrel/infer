@@ -7537,22 +7537,52 @@ export function emitReduction(
 	width: number,
 	bfloat = false,
 ): readonly number[] {
-	const { column, limit } = MULTIPLY_LOCALS
+	const { column, limit, band: bandFirst, group: groupFirst, lane, value } = MULTIPLY_LOCALS
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
 	const bands = Array.from({ length: height }, (_, band) => band)
 	const groups = Array.from({ length: width }, (_, group) => group)
-	const body = [
-		...bands.flatMap((band) => emitWeight(band, bfloat)),
-		...groups.flatMap((group) => [
-			...emitInput(group),
-			...bands.flatMap((band) => emitAccumulate(strict, band, group)),
-		]),
-		...emitIncrement(column, 16),
-	]
-	return [
-		...emitConstant(0),
-		...emitSet(column),
-		...emitLoop([...emitGet(column), ...emitGet(limit), WASM_OPCODES.i32GeS], body),
-	]
+	const [unrolledSteps = [], tailSteps = []] = [[0, 16], [0]].map((offsets) =>
+		offsets.flatMap((stepOffset) => {
+			const weightOffset = bfloat ? stepOffset >> 1 : stepOffset
+			return [
+				...bands.flatMap((band) => [
+					...(bfloat
+						? [
+								...emitGet(bandFirst + band),
+								...emitGet(column),
+								...emitConstant(1),
+								op.i32ShrU,
+								op.i32Add,
+								...emitAccess(emitSimd(simd.load64Zero), 0, weightOffset),
+								...emitSimd(simd.i32LowU),
+								...emitConstant(16),
+								...emitSimd(simd.i32Shl),
+							]
+						: [
+								...emitAddress(bandFirst + band, column),
+								...emitAccess(emitSimd(simd.load), 2, stepOffset),
+							]),
+					...emitSet(lane + band),
+				]),
+				...groups.flatMap((group) => [
+					...emitAddress(groupFirst + group, column),
+					...emitAccess(emitSimd(simd.load), 2, stepOffset),
+					...emitSet(value),
+					...bands.flatMap((band) => emitAccumulate(strict, band, group)),
+				]),
+			]
+		}),
+	)
+	const unrolled = emitLoop(
+		[...emitOffset(column, 32), ...emitGet(limit), op.i32GtS],
+		[...unrolledSteps, ...emitIncrement(column, 32)],
+	)
+	const tail = emitLoop(
+		[...emitGet(column), ...emitGet(limit), op.i32GeS],
+		[...tailSteps, ...emitIncrement(column, 16)],
+	)
+	return [...emitConstant(0), ...emitSet(column), ...unrolled, ...tail]
 }
 
 /**
@@ -7658,8 +7688,29 @@ export function emitBands(strict: boolean, height: number, bfloat = false): read
  * ```
  */
 export function emitMultiply(strict: boolean, bfloat = false): readonly number[] {
-	const { columns, pitch, span, limit, tile, count, stop, start, row } = MULTIPLY_LOCALS
-	const { i32Shl, i32GeS, i32LtS, select, end } = WASM_OPCODES
+	const {
+		weights,
+		input,
+		output,
+		columns,
+		count,
+		start,
+		end,
+		row,
+		column,
+		pitch,
+		span,
+		limit,
+		tile,
+		stop,
+		band: bandFirst,
+		sum,
+		lane,
+		value,
+	} = MULTIPLY_LOCALS
+	const op = WASM_OPCODES
+	const simd = WASM_SIMD
+	const weightColumn = MULTIPLY_LOCALS.group + 2
 	const locals = encodeVector([
 		[14, WASM_TYPES.i32],
 		[11, WASM_TYPES.v128],
@@ -7667,15 +7718,15 @@ export function emitMultiply(strict: boolean, bfloat = false): readonly number[]
 	const prologue = [
 		...emitGet(columns),
 		...emitConstant(bfloat ? 1 : 2),
-		i32Shl,
+		op.i32Shl,
 		...emitSet(pitch),
 		...emitGet(columns),
 		...emitConstant(2),
-		i32Shl,
+		op.i32Shl,
 		...emitSet(span),
 		...emitGet(columns),
 		...emitConstant(2),
-		i32Shl,
+		op.i32Shl,
 		...emitSet(limit),
 		...emitConstant(0),
 		...emitSet(tile),
@@ -7685,12 +7736,90 @@ export function emitMultiply(strict: boolean, bfloat = false): readonly number[]
 		...emitGet(count),
 		...emitOffset(tile, KERNEL_TILE),
 		...emitGet(count),
-		i32LtS,
-		select,
+		op.i32LtS,
+		op.select,
 		...emitSet(stop),
 	]
+	const gemvBands = [4, 2, 1].flatMap((height) => {
+		const bands = Array.from({ length: height }, (_, index) => index)
+		const pointers = bands.flatMap((band) => [
+			...emitGet(weights),
+			...emitOffset(row, band),
+			...emitGet(pitch),
+			op.i32Mul,
+			op.i32Add,
+			...emitSet(bandFirst + band),
+		])
+		const zeros = bands.flatMap((band) => [...emitZero(), ...emitSet(sum + band)])
+		const [unrolledSteps = [], tailSteps = []] = [[0, 16], [0]].map((offsets) =>
+			offsets.flatMap((stepOffset) => {
+				const weightOffset = bfloat ? stepOffset >> 1 : stepOffset
+				return [
+					...emitAddress(input, column),
+					...emitAccess(emitSimd(simd.load), 2, stepOffset),
+					...emitSet(value),
+					...bands.flatMap((band) => [
+						...(bfloat
+							? [
+									...emitAddress(bandFirst + band, weightColumn),
+									...emitAccess(emitSimd(simd.load64Zero), 0, weightOffset),
+									...emitSimd(simd.i32LowU),
+									...emitConstant(16),
+									...emitSimd(simd.i32Shl),
+								]
+							: [
+									...emitAddress(bandFirst + band, column),
+									...emitAccess(emitSimd(simd.load), 2, stepOffset),
+								]),
+						...emitSet(lane),
+						...emitMultiplyAdd(strict, emitGet(lane), emitGet(value), emitGet(sum + band)),
+						...emitSet(sum + band),
+					]),
+				]
+			}),
+		)
+		const stores = bands.flatMap((band) => [
+			...emitGet(output),
+			...emitOffset(row, band),
+			...emitConstant(2),
+			op.i32Shl,
+			op.i32Add,
+			...emitReduce(sum + band),
+			op.f32Store,
+			2,
+			0,
+		])
+		return emitLoop(
+			[...emitOffset(row, height), ...emitGet(end), op.i32GtS],
+			[
+				...pointers,
+				...zeros,
+				...emitConstant(0),
+				...emitSet(column),
+				...(bfloat ? [...emitConstant(0), ...emitSet(weightColumn)] : []),
+				...emitLoop(
+					[...emitOffset(column, 32), ...emitGet(limit), op.i32GtS],
+					[
+						...unrolledSteps,
+						...emitIncrement(column, 32),
+						...(bfloat ? emitIncrement(weightColumn, 16) : []),
+					],
+				),
+				...emitLoop(
+					[...emitGet(column), ...emitGet(limit), op.i32GeS],
+					[
+						...tailSteps,
+						...emitIncrement(column, 16),
+						...(bfloat ? emitIncrement(weightColumn, 8) : []),
+					],
+				),
+				...stores,
+				...emitIncrement(row, height),
+			],
+		)
+	})
 	const tiles = emitLoop(
-		[...emitGet(tile), ...emitGet(count), i32GeS],
+		[...emitGet(tile), ...emitGet(count), op.i32GeS],
 		[
 			...bound,
 			...emitGet(start),
@@ -7700,7 +7829,20 @@ export function emitMultiply(strict: boolean, bfloat = false): readonly number[]
 			...emitIncrement(tile, KERNEL_TILE),
 		],
 	)
-	const body = [...locals, ...prologue, ...tiles, end]
+	const dispatch = [
+		...emitGet(count),
+		...emitConstant(1),
+		op.i32Eq,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(start),
+		...emitSet(row),
+		...gemvBands,
+		op.else,
+		...tiles,
+		op.end,
+	]
+	const body = [...locals, ...prologue, ...dispatch, op.end]
 	return [...encodeUnsigned(body.length), ...body]
 }
 
@@ -11362,8 +11504,7 @@ export function emitRecur(): readonly number[] {
  * ```
  */
 export function emitFastMultiply(bfloat: boolean): readonly number[] {
-	// Uses 2x4 register tiling (8 accumulators) to stay within x86-64's 16 XMM registers without
-	// the register spills measured with 4x8 tiling on BF16.
+	// Keeps <= 12 v128 locals across both M=1 dual-accumulator GEMV and 2x4 M>1 register tiling.
 	const op = WASM_OPCODES
 	const simd = WASM_SIMD
 	const weights = 0
@@ -11382,15 +11523,108 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 	const row = 14
 	const token = 15
 	const col = 16
-	const bandBase = 17
-	const groupBase = 21
-	const weightBase = 29
-	const val = 33
-	const sumBase = 34
+	const weightCol = 17
+	const bandBase = 18
+	const groupBase = 22
+	const sumBase = 26
+	const accBBase = 30
+	const x0 = 34
+	const x1 = 35
+	const w0 = 36
+	const w1 = 37
 	const locals = encodeVector([
-		[20, WASM_TYPES.i32],
-		[37, WASM_TYPES.v128],
+		[17, WASM_TYPES.i32],
+		[12, WASM_TYPES.v128],
 	])
+	const gemvBands = [4, 2, 1].flatMap((height) => {
+		const bands = Array.from({ length: height }, (_, index) => index)
+		const pointers = bands.flatMap((band) => [
+			...emitGet(weights),
+			...emitOffset(row, band),
+			...emitGet(pitch),
+			op.i32Mul,
+			op.i32Add,
+			...emitSet(bandBase + band),
+		])
+		const zeros = bands.flatMap((band) => [
+			...emitZero(),
+			...emitSet(sumBase + band),
+			...emitZero(),
+			...emitSet(accBBase + band),
+		])
+		const [unrolledStep = [], tailStep = []] = [
+			[
+				[0, sumBase],
+				[16, accBBase],
+			] as const,
+			[[0, sumBase]] as const,
+		].map((lanes) =>
+			lanes.flatMap(([stepOffset, accBase]) => [
+				...emitAddress(input, col),
+				...emitAccess(emitSimd(simd.load), 2, stepOffset),
+				...emitSet(stepOffset === 0 ? x0 : x1),
+				...bands.flatMap((band) => [
+					...(bfloat
+						? [
+								...emitAddress(bandBase + band, weightCol),
+								...emitAccess(emitSimd(simd.load64Zero), 0, stepOffset >> 1),
+								...emitSimd(simd.i32LowU),
+								...emitConstant(16),
+								...emitSimd(simd.i32Shl),
+							]
+						: [
+								...emitAddress(bandBase + band, col),
+								...emitAccess(emitSimd(simd.load), 2, stepOffset),
+							]),
+					...emitSet(stepOffset === 0 ? w0 : w1),
+					...emitGet(stepOffset === 0 ? w0 : w1),
+					...emitGet(stepOffset === 0 ? x0 : x1),
+					...emitGet(accBase + band),
+					...emitSimd(simd.madd),
+					...emitSet(accBase + band),
+				]),
+			]),
+		)
+		const stores = bands.flatMap((band) => [
+			...emitGet(sumBase + band),
+			...emitGet(accBBase + band),
+			...emitSimd(simd.add),
+			...emitSet(sumBase + band),
+			...emitGet(output),
+			...emitOffset(row, band),
+			...emitConstant(2),
+			op.i32Shl,
+			op.i32Add,
+			...emitReduce(sumBase + band),
+			op.f32Store,
+			2,
+			0,
+		])
+		return emitLoop(
+			[...emitOffset(row, height), ...emitGet(end), op.i32GtS],
+			[
+				...pointers,
+				...zeros,
+				...emitConstant(0),
+				...emitSet(col),
+				...(bfloat ? [...emitConstant(0), ...emitSet(weightCol)] : []),
+				...emitLoop(
+					[...emitOffset(col, 32), ...emitGet(limit), op.i32GtS],
+					[
+						...unrolledStep,
+						...emitIncrement(col, 32),
+						...(bfloat ? emitIncrement(weightCol, 16) : []),
+					],
+				),
+				...emitLoop(
+					[...emitGet(col), ...emitGet(limit), op.i32GeS],
+					[...tailStep, ...emitIncrement(col, 16), ...(bfloat ? emitIncrement(weightCol, 8) : [])],
+				),
+				...stores,
+				...emitIncrement(row, height),
+			],
+		)
+	})
 	const bandLoops = (
 		[
 			[2, [4, 1]],
@@ -11417,36 +11651,39 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 				...emitSet(groupBase + group),
 			])
 			const zeros = bands.flatMap((band) =>
-				groups.flatMap((group) => [...emitZero(), ...emitSet(sumBase + band * 8 + group)]),
+				groups.flatMap((group) => [...emitZero(), ...emitSet(sumBase + band * 4 + group)]),
 			)
-			const loads = bands.flatMap((band) => [
-				...(bfloat
-					? [
-							...emitGet(bandBase + band),
-							...emitGet(col),
-							...emitConstant(1),
-							op.i32ShrU,
-							op.i32Add,
-							...emitAccess(emitSimd(simd.load64Zero), 0, 0),
-							...emitSimd(simd.i32LowU),
-							...emitConstant(16),
-							...emitSimd(simd.i32Shl),
-						]
-					: [...emitAddress(bandBase + band, col), ...emitLoad()]),
-				...emitSet(weightBase + band),
-			])
-			const mads = groups.flatMap((group) => [
-				...emitAddress(groupBase + group, col),
-				...emitLoad(),
-				...emitSet(val),
-				...bands.flatMap((band) => [
-					...emitGet(weightBase + band),
-					...emitGet(val),
-					...emitGet(sumBase + band * 8 + group),
-					...emitSimd(simd.madd),
-					...emitSet(sumBase + band * 8 + group),
+			const [unrolledTileSteps = [], tailTileSteps = []] = [[0, 16], [0]].map((offsets) =>
+				offsets.flatMap((stepOffset) => [
+					...bands.flatMap((band) => [
+						...(bfloat
+							? [
+									...emitAddress(bandBase + band, weightCol),
+									...emitAccess(emitSimd(simd.load64Zero), 0, stepOffset >> 1),
+									...emitSimd(simd.i32LowU),
+									...emitConstant(16),
+									...emitSimd(simd.i32Shl),
+								]
+							: [
+									...emitAddress(bandBase + band, col),
+									...emitAccess(emitSimd(simd.load), 2, stepOffset),
+								]),
+						...emitSet(x0 + band),
+					]),
+					...groups.flatMap((group) => [
+						...emitAddress(groupBase + group, col),
+						...emitAccess(emitSimd(simd.load), 2, stepOffset),
+						...emitSet(w0),
+						...bands.flatMap((band) => [
+							...emitGet(x0 + band),
+							...emitGet(w0),
+							...emitGet(sumBase + band * 4 + group),
+							...emitSimd(simd.madd),
+							...emitSet(sumBase + band * 4 + group),
+						]),
+					]),
 				]),
-			])
+			)
 			const stores = bands.flatMap((band) =>
 				groups.flatMap((group) => [
 					...emitGet(output),
@@ -11458,7 +11695,7 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 					...emitConstant(2),
 					op.i32Shl,
 					op.i32Add,
-					...emitReduce(sumBase + band * 8 + group),
+					...emitReduce(sumBase + band * 4 + group),
 					op.f32Store,
 					2,
 					0,
@@ -11471,9 +11708,22 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 					...zeros,
 					...emitConstant(0),
 					...emitSet(col),
+					...(bfloat ? [...emitConstant(0), ...emitSet(weightCol)] : []),
+					...emitLoop(
+						[...emitOffset(col, 32), ...emitGet(limit), op.i32GtS],
+						[
+							...unrolledTileSteps,
+							...emitIncrement(col, 32),
+							...(bfloat ? emitIncrement(weightCol, 16) : []),
+						],
+					),
 					...emitLoop(
 						[...emitGet(col), ...emitGet(limit), op.i32GeS],
-						[...loads, ...mads, ...emitIncrement(col, 16)],
+						[
+							...tailTileSteps,
+							...emitIncrement(col, 16),
+							...(bfloat ? emitIncrement(weightCol, 8) : []),
+						],
 					),
 					...stores,
 					...emitIncrement(token, width),
@@ -11523,7 +11773,20 @@ export function emitFastMultiply(bfloat: boolean): readonly number[] {
 			...emitIncrement(tile, KERNEL_TILE),
 		],
 	)
-	const body = [...locals, ...prologue, ...tiles, op.end]
+	const dispatch = [
+		...emitGet(count),
+		...emitConstant(1),
+		op.i32Eq,
+		op.if,
+		WASM_TYPES.empty,
+		...emitGet(start),
+		...emitSet(row),
+		...gemvBands,
+		op.else,
+		...tiles,
+		op.end,
+	]
+	const body = [...locals, ...prologue, ...dispatch, op.end]
 	return [...encodeUnsigned(body.length), ...body]
 }
 
@@ -22836,6 +23099,7 @@ export async function yieldTurn(): Promise<void> {
 			'message',
 			() => {
 				channel.port1.close()
+				channel.port2.close()
 				resolve()
 			},
 			{ once: true },

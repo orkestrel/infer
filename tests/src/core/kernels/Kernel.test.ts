@@ -17,6 +17,7 @@ import {
 	gateRows,
 	isInferError,
 	Kernel,
+	multiplyBF16Rows,
 	multiplyRows,
 	readExport,
 	readFloatBits,
@@ -643,6 +644,106 @@ describe('Kernel', () => {
 					batchCmd.rows,
 				)
 				expect(matchesBits(singleOut, batchOut)).toBe(true)
+			}
+		},
+	)
+
+	it.each([
+		['F32', true],
+		['F32', false],
+		['BF16', true],
+		['BF16', false],
+	] as const)(
+		'runs %s M=1 and M=5 multiply across remainder row and column tiles, strict %s',
+		(format, strict) => {
+			const bfloat = format === 'BF16'
+			expect(WebAssembly.validate(buildKernel(strict, false))).toBe(true)
+			expect(WebAssembly.validate(buildKernel(strict, true))).toBe(true)
+			const compiledModule = requireValue(compileKernel(strict, false), 'compiled kernel module')
+			const rowCases = [1, 2, 3, 4, 5, 7, 13] as const
+			const columnCases = [4, 8, 12, 16, 384] as const
+			const countCases = [1, 5] as const
+			const runReference = bfloat ? multiplyBF16Rows : multiplyRows
+			for (const columns of columnCases) {
+				const ctx = createContext({ strict, compiled: false })
+				const layout = computeMemoryLayout(ctx.architecture, ctx.limit)
+				const maxRows = 13
+				const needBytes = Math.max(
+					layout.weights + maxRows * columns * (bfloat ? 2 : 4),
+					4 * (layout.activations + 16_384),
+				)
+				const pages = Math.max(
+					Math.ceil(needBytes / 65_536),
+					Math.ceil(ctx.memory.buffer.byteLength / 65_536),
+				)
+				const wasmMemory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+				const refMemory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+				const wasmFloats = new Float32Array(wasmMemory.buffer)
+				const refFloats = new Float32Array(refMemory.buffer)
+				const weightBase = layout.weights
+				const wU16 = new Uint16Array(wasmMemory.buffer, weightBase, maxRows * columns)
+				const rU16 = new Uint16Array(refMemory.buffer, weightBase, maxRows * columns)
+				const wBaseF = weightBase / 4
+				for (let i = 0; i < maxRows * columns; i += 1) {
+					const sign = i % 3 === 0 ? 0x8000 : 0
+					const bits = sign | 0x3f80 | ((i * 19) & 0x01ff)
+					const f = Math.fround(((i % 17) - 8) * 0.125)
+					const written = bfloat
+						? ((wU16[i] = bits), (rU16[i] = bits))
+						: ((wasmFloats[wBaseF + i] = f), (refFloats[wBaseF + i] = f))
+					void written
+				}
+				const inputOffset = 0
+				for (let t = 0; t < 5; t += 1) {
+					for (let c = 0; c < columns; c += 1) {
+						const v = Math.fround((((t * 13 + c * 7) % 19) - 9) * 0.1)
+						wasmFloats[layout.activations + inputOffset + t * columns + c] = v
+						refFloats[layout.activations + inputOffset + t * columns + c] = v
+					}
+				}
+				const outputOffset = 5 * columns
+				const wasmKernel = new Kernel({
+					architecture: ctx.architecture,
+					limit: ctx.limit,
+					strict,
+					memory: wasmMemory,
+					module: compiledModule,
+				})
+				for (const rows of rowCases) {
+					const batchOutputs: Float32Array[] = []
+					for (const count of countCases) {
+						const command: MultiplyCommand = {
+							weight: weightBase,
+							format,
+							rows,
+							columns,
+							input: inputOffset,
+							output: outputOffset,
+							stride: rows,
+							count,
+						}
+						wasmKernel.multiply(command, 0, rows)
+						runReference(
+							refMemory,
+							weightBase,
+							4 * (layout.activations + inputOffset),
+							4 * (layout.activations + outputOffset),
+							rows,
+							columns,
+							count,
+							rows,
+							0,
+							rows,
+						)
+						const actual = readRegion(wasmMemory, layout.activations + outputOffset, count * rows)
+						const expected = readRegion(refMemory, layout.activations + outputOffset, count * rows)
+						expect(computeRelativeError(actual, expected)).toBeLessThan(1e-5)
+						batchOutputs.push(actual)
+					}
+					const singleToken0 = requireValue(batchOutputs[0], 'M=1 output')
+					const batchToken0 = requireValue(batchOutputs[1], 'M=5 output').subarray(0, rows)
+					expect(strict ? matchesBits(singleToken0, batchToken0) : true).toBe(true)
+				}
 			}
 		},
 	)

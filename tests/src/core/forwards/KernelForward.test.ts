@@ -265,6 +265,50 @@ describe('KernelForward', () => {
 				expect(afterWeights).toStrictEqual(beforeWeights)
 			},
 		)
+
+		it(
+			'batches score() and prefixes() over 128 tokens (> 64) to exact chunked reference bits without corrupting weights',
+			{
+				timeout: 15_000,
+			},
+			async () => {
+				const limit = 256
+				const wide = await createBackboneOptions(HYBRID, limit)
+				const ref = await createBackboneOptions(HYBRID, limit)
+				onTestFinished(() => wide.executor.destroy())
+				onTestFinished(() => ref.executor.destroy())
+				const layout = computeMemoryLayout(wide.context.architecture, limit)
+				const beforeWeights = new Uint8Array(
+					wide.context.memory.buffer.slice(layout.weights, wide.weights.length),
+				)
+				const forward = new KernelForward(pickKernelForwardOptions(wide))
+				const reference = new KernelForward({ ...pickKernelForwardOptions(ref), chunk: 17 })
+				const sequence = Array.from(
+					{ length: 128 },
+					(_, index) => TOKENS[index % TOKENS.length] ?? 0,
+				)
+				const actualScore = await forward.score({ sequence, prompt: 1, check: stageNothing })
+				const expectedScore = await reference.score({ sequence, prompt: 1, check: stageNothing })
+				expect(actualScore.count).toBe(expectedScore.count)
+				expect(actualScore.loss).toBe(expectedScore.loss)
+				expect(matchesBits(actualScore.logprobs, expectedScore.logprobs)).toBe(true)
+				const actualPrefixes = await forward.prefixes({
+					tokens: Uint32Array.from(sequence),
+					depth: TINY_HYBRID_ARCHITECTURE.layers,
+					check: stageNothing,
+				})
+				const expectedPrefixes = await reference.prefixes({
+					tokens: Uint32Array.from(sequence),
+					depth: TINY_HYBRID_ARCHITECTURE.layers,
+					check: stageNothing,
+				})
+				expect(matchesBits(actualPrefixes, expectedPrefixes)).toBe(true)
+				const afterWeights = new Uint8Array(
+					wide.context.memory.buffer.slice(layout.weights, wide.weights.length),
+				)
+				expect(afterWeights).toStrictEqual(beforeWeights)
+			},
+		)
 	})
 
 	describe('pager', () => {

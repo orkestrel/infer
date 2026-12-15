@@ -534,6 +534,66 @@ describe('ThreadExecutor', () => {
 		smallExecutor.attend({ layer: 0, count: 1, past: 320 })
 		expect(smallRecorded).toStrictEqual([3])
 		await smallExecutor.destroy()
+
+		const mediumRecorded: number[] = []
+		const mediumExecutor = new ThreadExecutor({
+			size: 15,
+			start: async (_program, setup) => {
+				const control = new Int32Array(setup.control)
+				Atomics.store(control, CONTROL_SLOTS.ready, 15)
+			},
+			wait: (control) => {
+				const active = Atomics.load(control, CONTROL_SLOTS.bounds + 15 + 1)
+				mediumRecorded.push(active)
+				Atomics.store(control, CONTROL_SLOTS.done, active)
+			},
+			destroy: async () => undefined,
+		})
+		const mediumArch = {
+			...TEST_ARCHITECTURE,
+			dimension: 384,
+			queries: 24,
+			groups: 12,
+			head: 16,
+			rotary: 16,
+			width: 1024,
+		}
+		await mediumExecutor.start(
+			createContext({ shared: true, architecture: mediumArch, limit: 512 }),
+		)
+		// 24 * 320 * 16 = 122_880 < 524_288 -> caps at 4 total shares (3 workers).
+		mediumExecutor.attend({ layer: 0, count: 1, past: 320 })
+		expect(mediumRecorded).toStrictEqual([3])
+		await mediumExecutor.destroy()
+
+		const largeRecorded: number[] = []
+		const largeExecutor = new ThreadExecutor({
+			size: 15,
+			start: async (_program, setup) => {
+				const control = new Int32Array(setup.control)
+				Atomics.store(control, CONTROL_SLOTS.ready, 15)
+			},
+			wait: (control) => {
+				const active = Atomics.load(control, CONTROL_SLOTS.bounds + 15 + 1)
+				largeRecorded.push(active)
+				Atomics.store(control, CONTROL_SLOTS.done, active)
+			},
+			destroy: async () => undefined,
+		})
+		const largeArch = {
+			...TEST_ARCHITECTURE,
+			dimension: 2048,
+			queries: 8,
+			groups: 4,
+			head: 256,
+			rotary: 256,
+			width: 4096,
+		}
+		await largeExecutor.start(createContext({ shared: true, architecture: largeArch, limit: 512 }))
+		// 8 * 256 * 256 = 524_288 >= 524_288 -> keeps all 8 shares (7 workers on 8 query heads).
+		largeExecutor.attend({ layer: 0, count: 1, past: 256 })
+		expect(largeRecorded).toStrictEqual([7])
+		await largeExecutor.destroy()
 	})
 
 	it('settles a full-pool multiply on a 6-worker host through wait to the bits of a serial executor', async () => {
