@@ -3373,7 +3373,7 @@ export class GraphicsBackward implements BackwardInterface {
 			Math.max(1, Math.floor((64 * 1024 * 1024) / (4 * Math.max(1, readoutStrip)))),
 		)
 		if (vocabulary <= readoutStrip || this.#context.strict) return baseReadoutBatch
-		const readoutCacheRowBytes = Math.ceil(vocabulary / 2) * 4
+		const readoutCacheRowBytes = vocabulary * 4
 		const rawCacheBatch = Math.max(
 			1,
 			Math.floor(BACKWARD_LIMITS.readoutCacheCap / Math.max(1, readoutCacheRowBytes)),
@@ -3518,7 +3518,7 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#scalarBuf = this.#createStorageBuffer(this.#scalarCapacityFloats * 4, 'scalars')
 		}
 		if (vocabulary > layout.readout.strip && !this.#context.strict) {
-			const cacheBytes = layout.readout.batch * Math.ceil(vocabulary / 2) * 4
+			const cacheBytes = layout.readout.batch * vocabulary * 4
 			const maxAllowed = Math.min(
 				this.#limits.buffer,
 				BACKWARD_LIMITS.bufferLimit,
@@ -7297,7 +7297,6 @@ export class GraphicsBackward implements BackwardInterface {
 		const stripWidth = wl.readout.strip
 		const batchSize = wl.readout.batch
 		const singleStrip = vocabulary <= stripWidth
-		const vocabPairs = Math.ceil(vocabulary / 2)
 		const { logit } = resolveArchitectureScales(this.#context.architecture)
 		const inverse = logit === 1 ? 1 : 1 / logit
 		const numStrips = Math.ceil(vocabulary / stripWidth)
@@ -7308,7 +7307,7 @@ export class GraphicsBackward implements BackwardInterface {
 			!singleStrip &&
 			!this.#context.strict &&
 			this.#readoutCacheBuffer !== undefined &&
-			this.#readoutCacheBytes >= batchSize * vocabPairs * 4
+			this.#readoutCacheBytes >= batchSize * vocabulary * 4
 		const lossBindings: readonly PassBinding[] = [
 			state,
 			{ buffer: 8, offset: 0, size: this.#tokensBuf.size },
@@ -7319,7 +7318,7 @@ export class GraphicsBackward implements BackwardInterface {
 				? [...lossBindings, { buffer: 10, offset: 0, size: this.#readoutCacheBuffer.size }]
 				: lossBindings
 
-		// Pass 1: online logsumexp across vocabulary strips (and pack shifted f16 cache when active).
+		// Pass 1: online logsumexp across vocabulary strips (and store shifted f32 cache when active).
 		for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
 			const stripIndex = Math.floor(v0 / stripWidth)
 			const vRows = Math.min(stripWidth, vocabulary - v0)
@@ -7352,7 +7351,7 @@ export class GraphicsBackward implements BackwardInterface {
 						v0,
 						v0 === 0 ? 1 : 0,
 						readFloatBits(gradScale),
-						vocabPairs,
+						vocabulary,
 						peaksOffset,
 						numStrips,
 						stripIndex,
@@ -7421,12 +7420,11 @@ export class GraphicsBackward implements BackwardInterface {
 			}
 		}
 
-		// Pass 2: form dZ strip (from f16 readout cache or full f32 recompute) and accumulate dNormed += dZ @ W_out (+ dW_out if active).
+		// Pass 2: form dZ strip (from f32 readout cache or full f32 recompute) and accumulate dNormed += dZ @ W_out (+ dW_out if active).
 		for (let v0 = 0; v0 < vocabulary; v0 += stripWidth) {
 			const stripIndex = Math.floor(v0 / stripWidth)
 			const vRows = Math.min(stripWidth, vocabulary - v0)
 			if (useCache) {
-				const stripPairs = Math.ceil(vRows / 2)
 				this.#dispatchBackwardPass(
 					batch,
 					'lossCache',
@@ -7443,7 +7441,7 @@ export class GraphicsBackward implements BackwardInterface {
 						v0,
 						0,
 						readFloatBits(gradScale),
-						vocabPairs,
+						vocabulary,
 						peaksOffset,
 						numStrips,
 						stripIndex,
@@ -7451,7 +7449,7 @@ export class GraphicsBackward implements BackwardInterface {
 						lossWeightsOffset,
 						weighted,
 					],
-					computePassGroups(Math.ceil((chunkRows * stripPairs) / PASS_WORKGROUP), this.#limits),
+					computePassGroups(Math.ceil((chunkRows * vRows) / PASS_WORKGROUP), this.#limits),
 				)
 			} else {
 				if (!singleStrip) {

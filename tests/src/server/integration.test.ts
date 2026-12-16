@@ -1,5 +1,6 @@
-import type { BackboneInterface } from '@src/core'
+import type { BackboneInterface, PDFJobPoolInterface } from '@src/core'
 import { createPNGDecoder, createPNGEncoder, readPNGFile, unfilterPNG } from '@orkestrel/image'
+import type { createPDFNodeWorker } from '@orkestrel/pdf/server'
 import {
 	buildHeadGGUF,
 	compileKernel,
@@ -15,7 +16,7 @@ import {
 import { requireValue } from '@orkestrel/test'
 import { createNodeThreadHost } from '@src/server'
 import { inflateSync } from 'node:zlib'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, expectTypeOf, it } from 'vitest'
 import {
 	buildDiffuserFixture,
 	buildHeadFixture,
@@ -329,5 +330,11 @@ describe('end-to-end diffusion image generation and PNG verification in Node', (
 		} finally {
 			await Promise.all([sd1HF.destroy(), sd1GGUF.destroy(), sdxsHF.destroy(), sdxsGGUF.destroy()])
 		}
+	})
+})
+
+describe('PDFJobPoolInterface Node worker assignability', () => {
+	it('accepts QueueInterface returned by createPDFNodeWorker without casts', () => {
+		expectTypeOf<ReturnType<typeof createPDFNodeWorker>>().toExtend<PDFJobPoolInterface>()
 	})
 })

@@ -857,17 +857,9 @@ export class Backbone implements BackboneInterface {
 					: 1
 			if (advanceCount >= 2) {
 				const generationEpoch = this.#epoch
-				const batchResult = await this.#track(
-					this.#advanceTokens(
-						Array.from(this.#forwards),
-						entries,
-						advanceCount,
-						signal,
-						slot,
-						mask !== undefined,
-					),
+				const advanced = await this.#track(
+					this.#advanceTokens(Array.from(this.#forwards), entries, advanceCount, signal, slot),
 				)
-				const { result: advanced, snapshot } = batchResult
 				for (let idx = 0; idx < advanced.ids.length; idx += 1) {
 					if (idx > 0 && this.#epoch !== generationEpoch) break
 					const token =
@@ -888,15 +880,11 @@ export class Backbone implements BackboneInterface {
 					}
 					if (this.#tokenizer.ends.includes(token)) {
 						if (idx < advanced.ids.length - 1) {
-							await this.#track(
-								this.#rewindAdvance(
-									Array.from(this.#forwards),
-									entries,
-									advanced.ids.subarray(0, idx),
-									snapshot,
-									signal,
-								),
-							)
+							await this.#runShared(async () => {
+								await this.#select(slot)
+								const kept = await this.#rewind(sequence, 1)
+								this.#cached = sequence.slice(0, kept)
+							}, signal)
 						}
 						return { reason: 'end' }
 					}
@@ -912,15 +900,11 @@ export class Backbone implements BackboneInterface {
 						(!maskState.current.free || mask.force?.(maskState.current) !== undefined)
 					) {
 						if (idx < advanced.ids.length - 1) {
-							await this.#track(
-								this.#rewindAdvance(
-									Array.from(this.#forwards),
-									entries,
-									advanced.ids.subarray(0, idx + 1),
-									snapshot,
-									signal,
-								),
-							)
+							await this.#runShared(async () => {
+								await this.#select(slot)
+								const kept = await this.#rewind(sequence, 1)
+								this.#cached = sequence.slice(0, kept)
+							}, signal)
 						}
 						break
 					}
@@ -2041,18 +2025,19 @@ export class Backbone implements BackboneInterface {
 		}
 	}
 
-	// Serializes shared-embedding readout work behind active forwards and before `destroy`.
-	#runShared<T>(work: () => Promise<T> | T): Promise<T> {
-		this.#check(undefined)
+	// Serializes work behind active forwards and before `destroy`.
+	#runShared<T>(work: () => Promise<T> | T, signal?: AbortSignal): Promise<T> {
+		this.#check(signal)
 		const prior = Array.from(this.#forwards)
-		return this.#track(this.#executeShared(prior, work))
+		return this.#track(this.#executeShared(prior, work, signal))
 	}
 
 	async #executeShared<T>(
 		prior: ReadonlyArray<Promise<unknown>>,
 		work: () => Promise<T> | T,
+		signal?: AbortSignal,
 	): Promise<T> {
-		await this.#follow(prior, undefined)
+		await this.#follow(prior, signal)
 		return await work()
 	}
 
@@ -2214,15 +2199,14 @@ export class Backbone implements BackboneInterface {
 	}
 
 	// Runs multiple consecutive greedy decode tokens in one `advance` submission when supported,
-	// capturing a pre-batch delta snapshot on hybrid models when a free-span mask can transition.
+	// storing any returned pre-batch delta state for `#rewind` on hybrid models.
 	async #advanceTokens(
 		prior: ReadonlyArray<Promise<unknown>>,
 		sequence: readonly SequenceEntry[],
 		count: number,
 		signal: AbortSignal | undefined,
 		key: string | undefined,
-		captureDelta = false,
-	): Promise<{ readonly result: AdvanceResult; readonly snapshot?: CacheState }> {
+	): Promise<AdvanceResult> {
 		await this.#follow(prior, signal)
 		this.#settled = []
 		await this.#select(key)
@@ -2245,19 +2229,10 @@ export class Backbone implements BackboneInterface {
 			if (metered) this.#rate(rows, begun)
 			this.#cached = sequence
 			return {
-				result: {
-					ids: Uint32Array.of(single.ids[0] ?? 0),
-					logits: Float32Array.of(single.logits[0] ?? 0),
-				},
+				ids: Uint32Array.of(single.ids[0] ?? 0),
+				logits: Float32Array.of(single.logits[0] ?? 0),
 			}
 		}
-		const snapshot =
-			captureDelta &&
-			this.#hybrid &&
-			this.#forward.save !== undefined &&
-			this.#forward.load !== undefined
-				? await this.#forward.save({ rows: 0 })
-				: undefined
 		const result = await this.#forward.advance({
 			sequence,
 			past,
@@ -2265,31 +2240,8 @@ export class Backbone implements BackboneInterface {
 			check: () => this.#check(signal),
 		})
 		this.#cached = [...sequence, ...Array.from(result.ids.subarray(0, result.ids.length - 1))]
-		return snapshot === undefined ? { result } : { result, snapshot }
-	}
-
-	// Rewinds `#cached` (and restores pre-batch delta state on hybrid bases) when an `advance` batch
-	// stops early on a mask transition, end token, or epoch change.
-	async #rewindAdvance(
-		prior: ReadonlyArray<Promise<unknown>>,
-		sequence: readonly SequenceEntry[],
-		kept: Uint32Array,
-		snapshot: CacheState | undefined,
-		signal: AbortSignal | undefined,
-	): Promise<void> {
-		await this.#follow(prior, signal)
-		if (!this.#hybrid) {
-			const tail = kept.length > 0 ? Array.from(kept.subarray(0, kept.length - 1)) : []
-			this.#cached =
-				kept.length === 0 ? sequence.slice(0, sequence.length - 1) : [...sequence, ...tail]
-			return
-		}
-		if (snapshot !== undefined && this.#forward.load !== undefined) {
-			await this.#forward.load({ state: snapshot })
-			this.#cached = sequence.slice(0, sequence.length - 1)
-			return
-		}
-		this.#cached = []
+		this.#state = result.state
+		return result
 	}
 
 	// Runs device-side top-k selection on a forward seam that implements `SelectForwardInterface`,

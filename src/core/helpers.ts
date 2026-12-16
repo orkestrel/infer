@@ -29,11 +29,15 @@ import {
 	readImageDimensions,
 	resizeRasterBicubic,
 } from '@orkestrel/image'
-import type { PDFSourceInput } from '@orkestrel/pdf'
+import type { PDFPageCategory, PDFPageInterface, PDFSourceInput } from '@orkestrel/pdf'
 import {
 	createPDFDocument,
+	createPDFPageAnalyzer,
 	createPDFPageRenderer,
+	inferPDFPageCategory,
+	isPDFBox,
 	isPDFSource,
+	PDFError,
 	PDF_GRID_PRESET_TOKENS,
 } from '@orkestrel/pdf'
 import type {
@@ -109,7 +113,10 @@ import type {
 	ImageGrid,
 	ImageTensor,
 	NormalizeCommand,
+	PDFEncodePageOptions,
 	PDFEncodePagesOptions,
+	PDFExtractPagesOptions,
+	PDFPageContent,
 	PDFRenderImagesOptions,
 	Projector,
 	RotaryPosition,
@@ -244,6 +251,7 @@ import {
 	canonicalStringify,
 	defaultOption,
 	describeFaults,
+	holds,
 	isArray,
 	isBoolean,
 	isFiniteNumber,
@@ -467,7 +475,9 @@ import {
 	isMaskInterface,
 	isMinP,
 	isParameterScale,
+	isPDFEncodePageOptions,
 	isPDFEncodePagesOptions,
+	isPDFExtractPagesOptions,
 	isPDFRenderImagesOptions,
 	isPositiveInteger,
 	isPositiveNumber,
@@ -25480,73 +25490,60 @@ export function checkImageChatOptions(
 }
 
 /**
- * Encodes every image a conversation's messages carry into embedding rows, in conversation order, as
- * Ollama numbers them.
+ * Encodes decoded image file buffers into embedding rows with a vision encoder, in order.
  *
  * @remarks
- * Each image is read as canonical padded Base64 by `decodeBase64`, decoded into a raster,
- * prepared for the encoder's projector by `prepareImage`, and checked by `checkEncoderImage`
- * before the first encode, so a refused image costs no encode. Then each encodes in turn. Without
- * `decoder`, each file decodes synchronously through `@orkestrel/image`'s `createRasterDecoder`
- * with `stb_image`-compatible PNG options. With `decoder`, each file decodes through it in turn,
- * with `signal` checked before and after each call. A text that is not Base64 refuses with the
- * `ARGUMENT` code, naming each one by its message's id and its index, in `images`; an unrecognized
- * or malformed image file refuses with the `FORMAT` code, and a thrown `ImageError` keeps its
- * `ABORT` or `ARGUMENT` code and maps to `FORMAT` otherwise; the other refusals are those helpers',
- * the decoder's, and the encoder's. A conversation without images returns an empty list and never
- * calls the decoder or the encoder.
+ * Validates `files`, `encoder`, and optional `decoder` with `ARGUMENT` before reading any file,
+ * checks every file's header dimensions and grid token ceiling against `encoder.limit` before
+ * decoding pixels, prepares each decoded raster through `prepareImage`, validates each prepared
+ * tensor through `checkEncoderImage` before the first encode, and then encodes each tensor in turn.
+ * Without `decoder`, each file decodes synchronously through `@orkestrel/image`'s
+ * `createRasterDecoder` with `stb_image`-compatible PNG options, and an unrecognized or malformed
+ * file refuses with `FORMAT`. With `decoder`, files whose headers `readImageDimensions` cannot parse
+ * skip the early header check and pass directly to `decoder` in turn, checking `signal` before and
+ * after each call; any thrown `ImageError` keeps `ABORT` or `ARGUMENT` and maps to `FORMAT`
+ * otherwise. An empty `files` list returns an empty list without calling `decoder` or `encoder`.
  *
- * @param messages - The conversation, in order
+ * @param files - The encoded image files (PNG, JPEG, or formats supported by `decoder`), in order
  * @param encoder - The vision encoder
  * @param signal - Cancels the decodes and the encodes; they then reject with the `ABORT` code
  * @param decoder - Decodes each image file into a raster in place of `createRasterDecoder`
- * @returns One embedding per image, in conversation order
+ * @returns One embedding per image file, in order
  *
  * @example
  * ```ts
- * const embeddings = await encodeImages([{ id: 'm1', role: 'user', content: 'What is this?', images: [png] }], encoder)
+ * const embeddings = await encodeImageFiles([pngBytes], encoder)
  * embeddings.length // 1
  * ```
  */
-export async function encodeImages(
-	messages: readonly Message[],
+export async function encodeImageFiles(
+	files: readonly Uint8Array[],
 	encoder: EncoderInterface,
 	signal?: AbortSignal,
 	decoder?: ImageDecodeHandler,
 ): Promise<readonly ImageEmbedding[]> {
-	const attached: unknown = Object.getOwnPropertyDescriptor(
-		messages,
-		Symbol.for('@orkestrel/infer.decodedImages'),
-	)?.value
-	const predecoded =
-		Array.isArray(attached) &&
-		attached.every((entry): entry is Uint8Array => entry instanceof Uint8Array)
-			? attached
-			: undefined
-	const texts =
-		predecoded === undefined
-			? messages.flatMap((message) =>
-					(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
-				)
-			: []
-	const decoded = predecoded ?? texts.map(({ text }) => decodeBase64(text))
-	if (predecoded === undefined) {
-		const faults = texts.flatMap(({ message, index }, position) =>
-			decoded[position] === undefined ? [{ message, index }] : [],
-		)
-		checkFaults(
+	checkFaults(
+		[
 			[
-				[
-					{ images: faults },
-					faults.length === 0,
-					`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
-				],
+				{ files: typeof files },
+				Array.isArray(files) && files.every((entry) => entry instanceof Uint8Array),
+				'its files are not a list of Uint8Array image buffers',
 			],
-			(named) => `An infer provider refuses its request: ${named}.`,
-		)
-	}
-	for (const bytes of decoded) {
-		if (bytes === undefined) continue
+			[
+				{ encoder: typeof encoder },
+				isEncoder(encoder),
+				'its encoder does not satisfy EncoderInterface',
+			],
+			[
+				{ decoder: typeof decoder },
+				decoder === undefined || typeof decoder === 'function',
+				'its decoder is not a function',
+			],
+		],
+		(named) => `An image encode refuses its request: ${named}.`,
+	)
+	if (files.length === 0) return []
+	for (const bytes of files) {
 		if (decoder !== undefined) checkSignal(signal, 'The image encode')
 		try {
 			const { format, width, height } = readImageDimensions(bytes)
@@ -25578,8 +25575,7 @@ export async function encodeImages(
 		}
 	}
 	const tensors: ImageTensor[] = []
-	for (const bytes of decoded) {
-		if (bytes === undefined) continue
+	for (const bytes of files) {
 		try {
 			if (decoder !== undefined) checkSignal(signal, 'The image encode')
 			const raster =
@@ -25606,6 +25602,56 @@ export async function encodeImages(
 	const embeddings: ImageEmbedding[] = []
 	for (const tensor of tensors) embeddings.push(await encoder.encode(tensor, signal))
 	return embeddings
+}
+
+/**
+ * Encodes every image a conversation's messages carry into embedding rows, in conversation order, as
+ * Ollama numbers them.
+ *
+ * @remarks
+ * Each image is read as canonical padded Base64 by `decodeBase64` and forwarded to
+ * `encodeImageFiles`. A text that is not Base64 refuses with the `ARGUMENT` code, naming each one
+ * by its message's id and its index, in `images`; the other refusals (`ARGUMENT`, `FORMAT`, and
+ * `ABORT`) are `encodeImageFiles`'s, the decoder's, and the encoder's. A conversation without
+ * images returns an empty list and never calls the decoder or the encoder.
+ *
+ * @param messages - The conversation, in order
+ * @param encoder - The vision encoder
+ * @param signal - Cancels the decodes and the encodes; they then reject with the `ABORT` code
+ * @param decoder - Decodes each image file into a raster in place of `createRasterDecoder`
+ * @returns One embedding per image, in conversation order
+ *
+ * @example
+ * ```ts
+ * const embeddings = await encodeImages([{ id: 'm1', role: 'user', content: 'What is this?', images: [png] }], encoder)
+ * embeddings.length // 1
+ * ```
+ */
+export async function encodeImages(
+	messages: readonly Message[],
+	encoder: EncoderInterface,
+	signal?: AbortSignal,
+	decoder?: ImageDecodeHandler,
+): Promise<readonly ImageEmbedding[]> {
+	const texts = messages.flatMap((message) =>
+		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
+	)
+	const decoded = texts.map(({ text }) => decodeBase64(text))
+	const faults = texts.flatMap(({ message, index }, position) =>
+		decoded[position] === undefined ? [{ message, index }] : [],
+	)
+	checkFaults(
+		[
+			[
+				{ images: faults },
+				faults.length === 0,
+				`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
+			],
+		],
+		(named) => `An infer provider refuses its request: ${named}.`,
+	)
+	const files = decoded.flatMap((bytes) => (bytes === undefined ? [] : [bytes]))
+	return encodeImageFiles(files, encoder, signal, decoder)
 }
 
 /**
@@ -25735,6 +25781,87 @@ export async function renderPDFImages(
 }
 
 /**
+ * Encodes one opened PDF page into embedding rows with a caller-owned encoder, rendering the page
+ * at the encoder's own grid so its samples reach the encoder with no resize.
+ *
+ * @remarks
+ * Renders `page` at `@orkestrel/pdf`'s `computePDFGrid` for `tokens` (else `preset` in
+ * `PDF_GRID_PRESET_TOKENS`, default `'balanced'`), capped at `encoder.limit` and aligned to the
+ * projector's `patch * merge`. A page whose rendered grid falls under `IMAGE_TOKEN_FLOOR` tokens is
+ * enlarged by `prepareImage` and checked by `checkEncoderImage` before encoding, matching
+ * `encodePDFPages`. Refuses a non-page (checked structurally over `index`, `width`, `height`,
+ * `cropBox`, `resources`, and `contents`), an encoder that `isEncoder` refuses, or options that
+ * `isPDFEncodePageOptions` refuses with the `ARGUMENT` code before reading the page; refuses an
+ * aborted signal with `ABORT`. Does not destroy `encoder`.
+ *
+ * @param page - The opened PDF page handle
+ * @param encoder - The vision encoder, which the caller owns
+ * @param options - The token budget preset or explicit token cap
+ * @param signal - Cancels page reads, rendering, and encoding
+ * @returns The encoded image embedding for `page`
+ *
+ * @example
+ * ```ts
+ * const embedding = await encodePDFPage(page, encoder, { preset: 'balanced' })
+ * embedding.grid.columns * embedding.grid.rows <= encoder.limit // true
+ * ```
+ */
+export async function encodePDFPage(
+	page: PDFPageInterface,
+	encoder: EncoderInterface,
+	options?: PDFEncodePageOptions,
+	signal?: AbortSignal,
+): Promise<ImageEmbedding> {
+	const validPage = holds(() => {
+		if (!isObject(page)) return false
+		const index: unknown = Reflect.get(page, 'index')
+		const width: unknown = Reflect.get(page, 'width')
+		const height: unknown = Reflect.get(page, 'height')
+		const cropBox: unknown = Reflect.get(page, 'cropBox')
+		const resources: unknown = Reflect.get(page, 'resources')
+		const contents: unknown = Reflect.get(page, 'contents')
+		return (
+			isNonNegativeInteger(index) &&
+			isPositiveNumber(width) &&
+			isPositiveNumber(height) &&
+			isPDFBox(cropBox) &&
+			isFunction(resources) &&
+			isFunction(contents)
+		)
+	})
+	checkFaults(
+		[
+			[{ page: typeof page }, validPage, 'its page does not satisfy PDFPageInterface'],
+			[
+				{ encoder: typeof encoder },
+				isEncoder(encoder),
+				'its encoder does not satisfy EncoderInterface',
+			],
+			[
+				{ options: typeof options },
+				options === undefined || isPDFEncodePageOptions(options),
+				'its options are not a record of a preset of "sparse", "balanced", or "dense" and positive integer tokens',
+			],
+		],
+		(named) => `A PDF page encode refuses its request: ${named}.`,
+	)
+	checkSignal(signal, 'The PDF page encode')
+	const { projector, limit } = encoder
+	const tokens = Math.min(
+		options?.tokens ?? PDF_GRID_PRESET_TOKENS[options?.preset ?? 'balanced'],
+		limit,
+	)
+	const align = projector.patch * projector.merge
+	const result = await createPDFPageRenderer(page, { tokens, align }).render(signal)
+	const tensor = prepareImage(
+		{ width: result.width, height: result.height, samples: result.pixels },
+		projector,
+	)
+	checkEncoderImage(tensor, projector, limit)
+	return encoder.encode(tensor, signal)
+}
+
+/**
  * Encodes a PDF's pages into embedding rows with a caller-owned encoder, rendering each page at the
  * encoder's own grid so its samples reach the encoder with no resize.
  *
@@ -25746,7 +25873,10 @@ export async function renderPDFImages(
  * tokens, which a budget near the floor can give, is enlarged by `computeImageGrid` and resized as
  * any image is, and that enlarged grid can pass a `limit` near the floor. Each page is checked by
  * `checkEncoderImage`, which refuses such a page with the `ARGUMENT` code before its encode, and
- * encoded before the next renders, in the order `pages` gives. The encoder is neither created nor
+ * encoded in the order `pages` gives. When `options.pool` is supplied with a `Uint8Array` source,
+ * page counting and rendering run through `options.pool` using a fresh copy of `source` per job so
+ * the caller's bytes are never detached, forwarding `options.limits`, mapping any `PDFJobRefusal` to
+ * `PDFError`, and preserving page order; neither `encoder` nor `options.pool` is created or
  * destroyed here. A source that is not a `Uint8Array` or a PDF source, an encoder that `isEncoder`
  * refuses, options that `isPDFEncodePagesOptions` refuses, and a page index past the document's last
  * page refuse with the `ARGUMENT` code before any page renders; a signal aborted before the call
@@ -25756,7 +25886,7 @@ export async function renderPDFImages(
  *
  * @param source - The PDF's bytes or a random-access PDF source
  * @param encoder - The vision encoder, which the caller owns
- * @param options - The pages, the token budget, and the reader's safety caps
+ * @param options - The pages, token budget, safety caps, and optional worker pool
  * @param signal - Cancels the reads, renders, and encodes
  * @returns One embedding per page, in page order
  *
@@ -25783,34 +25913,278 @@ export async function encodePDFPages(
 			[
 				{ options: typeof options },
 				options === undefined || isPDFEncodePagesOptions(options),
-				'its options are not a record of optional pages of non-negative integers, a preset of "sparse", "balanced", or "dense", positive integer tokens, and a limits record',
+				'its options are not a record of optional pages of non-negative integers, a preset of "sparse", "balanced", or "dense", positive integer tokens, a limits record, and a pool',
 			],
 		],
 		(named) => `A PDF encode refuses its request: ${named}.`,
 	)
 	checkSignal(signal, 'The PDF encode')
-	const { projector, limit } = encoder
-	const tokens = Math.min(
-		options?.tokens ?? PDF_GRID_PRESET_TOKENS[options?.preset ?? 'balanced'],
-		limit,
-	)
-	const align = projector.patch * projector.merge
+	const pool = options?.pool
+	const limits = options?.limits
+	if (pool !== undefined && source instanceof Uint8Array) {
+		const { projector, limit } = encoder
+		const tokens = Math.min(
+			options?.tokens ?? PDF_GRID_PRESET_TOKENS[options?.preset ?? 'balanced'],
+			limit,
+		)
+		const align = projector.patch * projector.merge
+		const jobSignal = signal === undefined ? undefined : { signal }
+		const countOutcome = await pool.enqueue(
+			{
+				operation: 'count',
+				source: { via: 'bytes', bytes: new Uint8Array(source) },
+				...(limits === undefined ? {} : { limits }),
+			},
+			jobSignal,
+		)
+		if ('code' in countOutcome) {
+			throw new PDFError(countOutcome.message, { code: countOutcome.code })
+		}
+		if (countOutcome.operation !== 'count') {
+			throw new PDFError(`Expected PDF count result; received ${countOutcome.operation}.`, {
+				code: 'STATE',
+			})
+		}
+		const indices = resolvePDFPages(options?.pages, countOutcome.count)
+		if (indices.length === 0) return []
+		const outcomes = await Promise.all(
+			indices.map((index) =>
+				pool.enqueue(
+					{
+						operation: 'render',
+						source: { via: 'bytes', bytes: new Uint8Array(source) },
+						index,
+						render: { tokens, align },
+						...(limits === undefined ? {} : { limits }),
+					},
+					jobSignal,
+				),
+			),
+		)
+		const embeddings: ImageEmbedding[] = []
+		for (const outcome of outcomes) {
+			if ('code' in outcome) throw new PDFError(outcome.message, { code: outcome.code })
+			if (outcome.operation !== 'render') {
+				throw new PDFError(`Expected PDF render result; received ${outcome.operation}.`, {
+					code: 'STATE',
+				})
+			}
+			const tensor = prepareImage(
+				{ width: outcome.width, height: outcome.height, samples: outcome.pixels },
+				projector,
+			)
+			checkEncoderImage(tensor, projector, limit)
+			embeddings.push(await encoder.encode(tensor, signal))
+		}
+		return embeddings
+	}
+	const pageOptions =
+		options?.preset === undefined && options?.tokens === undefined
+			? undefined
+			: pickDefined({ preset: options?.preset, tokens: options?.tokens })
 	const document = await createPDFDocument(source, {
-		...(options?.limits === undefined ? {} : { limits: options.limits }),
+		...(limits === undefined ? {} : { limits }),
 		...(signal === undefined ? {} : { signal }),
 	})
 	const embeddings: ImageEmbedding[] = []
 	for (const index of resolvePDFPages(options?.pages, document.count)) {
 		const page = await document.page(index, signal)
-		const result = await createPDFPageRenderer(page, { tokens, align }).render(signal)
-		const tensor = prepareImage(
-			{ width: result.width, height: result.height, samples: result.pixels },
-			projector,
-		)
-		checkEncoderImage(tensor, projector, limit)
-		embeddings.push(await encoder.encode(tensor, signal))
+		embeddings.push(await encodePDFPage(page, encoder, pageOptions, signal))
 	}
 	return embeddings
+}
+
+/**
+ * Extracts reading-order text, page drawing profiles, and selective vision embeddings from a PDF
+ * document, skipping vision work for excluded page categories.
+ *
+ * @remarks
+ * Validates `source`, `encoder`, and `options` (`isPDFExtractPagesOptions`) with `ARGUMENT` before
+ * opening the document, and validates `pages` bounds through `resolvePDFPages`. For each selected
+ * page, extracts `text` and `profile` through `PDFPageAnalyzer` (or `options.pool` on `Uint8Array`
+ * sources) and computes `embedding` through `encodePDFPage` (or `options.pool` `render` +
+ * `encoder.encode`) only when `inferPDFPageCategory(profile)` is in `options.categories` (all four
+ * categories `'blank'`, `'scanned'`, `'digital'`, `'mixed'` by default). When `options.pool` runs
+ * over a `Uint8Array` source, each job copies `source` bytes so the caller's array is never
+ * detached, forwards `options.limits`, maps any `PDFJobRefusal` to `PDFError`, and returns entries
+ * in requested page order; neither `encoder` nor `options.pool` is created or destroyed.
+ *
+ * @param source - The PDF's bytes or a random-access PDF source
+ * @param encoder - The vision encoder, which the caller owns
+ * @param options - Pages, token budget, safety caps, optional worker pool, and encoded categories
+ * @param signal - Cancels reads, analysis, rendering, and encoding
+ * @returns One `PDFPageContent` entry per requested page, in requested order
+ *
+ * @example
+ * ```ts
+ * const contents = await extractPDFPages(bytes, encoder, { categories: ['scanned', 'mixed'] })
+ * contents.every((entry) => entry.text.index >= 0) // true
+ * ```
+ */
+export async function extractPDFPages(
+	source: PDFSourceInput,
+	encoder: EncoderInterface,
+	options?: PDFExtractPagesOptions,
+	signal?: AbortSignal,
+): Promise<readonly PDFPageContent[]> {
+	checkFaults(
+		[
+			buildPDFSourceFault(source),
+			[
+				{ encoder: typeof encoder },
+				isEncoder(encoder),
+				'its encoder does not satisfy EncoderInterface',
+			],
+			[
+				{ options: typeof options },
+				options === undefined || isPDFExtractPagesOptions(options),
+				'its options are not a record of optional pages, preset, tokens, limits, pool, and categories',
+			],
+		],
+		(named) => `A PDF extract refuses its request: ${named}.`,
+	)
+	checkSignal(signal, 'The PDF extract')
+	const selected = new Set<PDFPageCategory>(
+		options?.categories ?? ['blank', 'scanned', 'digital', 'mixed'],
+	)
+	const pool = options?.pool
+	const limits = options?.limits
+	if (pool !== undefined && source instanceof Uint8Array) {
+		const { projector, limit } = encoder
+		const tokens = Math.min(
+			options?.tokens ?? PDF_GRID_PRESET_TOKENS[options?.preset ?? 'balanced'],
+			limit,
+		)
+		const align = projector.patch * projector.merge
+		const jobSignal = signal === undefined ? undefined : { signal }
+		const countOutcome = await pool.enqueue(
+			{
+				operation: 'count',
+				source: { via: 'bytes', bytes: new Uint8Array(source) },
+				...(limits === undefined ? {} : { limits }),
+			},
+			jobSignal,
+		)
+		if ('code' in countOutcome) {
+			throw new PDFError(countOutcome.message, { code: countOutcome.code })
+		}
+		if (countOutcome.operation !== 'count') {
+			throw new PDFError(`Expected PDF count result; received ${countOutcome.operation}.`, {
+				code: 'STATE',
+			})
+		}
+		const indices = resolvePDFPages(options?.pages, countOutcome.count)
+		if (indices.length === 0) return []
+		const analyzed = await Promise.all(
+			indices.map(async (index) => {
+				const [textOutcome, profileOutcome] = await Promise.all([
+					pool.enqueue(
+						{
+							operation: 'text',
+							source: { via: 'bytes', bytes: new Uint8Array(source) },
+							index,
+							...(limits === undefined ? {} : { limits }),
+						},
+						jobSignal,
+					),
+					pool.enqueue(
+						{
+							operation: 'profile',
+							source: { via: 'bytes', bytes: new Uint8Array(source) },
+							index,
+							...(limits === undefined ? {} : { limits }),
+						},
+						jobSignal,
+					),
+				])
+				if ('code' in textOutcome) {
+					throw new PDFError(textOutcome.message, { code: textOutcome.code })
+				}
+				if (textOutcome.operation !== 'text') {
+					throw new PDFError(`Expected PDF text result; received ${textOutcome.operation}.`, {
+						code: 'STATE',
+					})
+				}
+				if ('code' in profileOutcome) {
+					throw new PDFError(profileOutcome.message, { code: profileOutcome.code })
+				}
+				if (profileOutcome.operation !== 'profile') {
+					throw new PDFError(`Expected PDF profile result; received ${profileOutcome.operation}.`, {
+						code: 'STATE',
+					})
+				}
+				return {
+					index,
+					text: textOutcome.text,
+					profile: profileOutcome.profile,
+					encode: selected.has(inferPDFPageCategory(profileOutcome.profile)),
+				}
+			}),
+		)
+		const renderTargets = analyzed.flatMap((entry, position) =>
+			entry.encode ? [{ index: entry.index, position }] : [],
+		)
+		const renderOutcomes = await Promise.all(
+			renderTargets.map(({ index }) =>
+				pool.enqueue(
+					{
+						operation: 'render',
+						source: { via: 'bytes', bytes: new Uint8Array(source) },
+						index,
+						render: { tokens, align },
+						...(limits === undefined ? {} : { limits }),
+					},
+					jobSignal,
+				),
+			),
+		)
+		const embeddings = new Map<number, ImageEmbedding>()
+		for (let i = 0; i < renderTargets.length; i += 1) {
+			const target = renderTargets[i]
+			const outcome = renderOutcomes[i]
+			if (target === undefined || outcome === undefined) continue
+			if ('code' in outcome) throw new PDFError(outcome.message, { code: outcome.code })
+			if (outcome.operation !== 'render') {
+				throw new PDFError(`Expected PDF render result; received ${outcome.operation}.`, {
+					code: 'STATE',
+				})
+			}
+			const tensor = prepareImage(
+				{ width: outcome.width, height: outcome.height, samples: outcome.pixels },
+				projector,
+			)
+			checkEncoderImage(tensor, projector, limit)
+			embeddings.set(target.position, await encoder.encode(tensor, signal))
+		}
+		return analyzed.map((entry, position) => {
+			const embedding = embeddings.get(position)
+			return embedding === undefined
+				? { text: entry.text, profile: entry.profile }
+				: { text: entry.text, profile: entry.profile, embedding }
+		})
+	}
+	const pageOptions =
+		options?.preset === undefined && options?.tokens === undefined
+			? undefined
+			: pickDefined({ preset: options?.preset, tokens: options?.tokens })
+	const document = await createPDFDocument(source, {
+		...(limits === undefined ? {} : { limits }),
+		...(signal === undefined ? {} : { signal }),
+	})
+	const contents: PDFPageContent[] = []
+	for (const index of resolvePDFPages(options?.pages, document.count)) {
+		const page = await document.page(index, signal)
+		const analyzer = createPDFPageAnalyzer(page)
+		const text = await analyzer.text(signal)
+		const profile = await analyzer.profile(signal)
+		if (selected.has(inferPDFPageCategory(profile))) {
+			const embedding = await encodePDFPage(page, encoder, pageOptions, signal)
+			contents.push({ text, profile, embedding })
+		} else {
+			contents.push({ text, profile })
+		}
+	}
+	return contents
 }
 
 /**

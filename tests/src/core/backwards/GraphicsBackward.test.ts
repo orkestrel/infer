@@ -187,12 +187,12 @@ describe('GraphicsBackward', () => {
 
 	it('caps readout cache at BACKWARD_LIMITS.readoutCacheCap and sizes deltaRecurBwd WY scratch slots for per-(b, c) reuse and fallback', () => {
 		expect(BACKWARD_LIMITS.readoutCacheCap).toBe(128 * 1024 * 1024)
-		expect(2 * Math.ceil(248_320 / 2) * 4).toBeLessThanOrEqual(BACKWARD_LIMITS.readoutCacheCap)
-		const rowBytes = Math.ceil(248_320 / 2) * 4
+		expect(2 * 248_320 * 4).toBeLessThanOrEqual(BACKWARD_LIMITS.readoutCacheCap)
+		const rowBytes = 248_320 * 4
 		const rawCacheBatch = Math.floor(BACKWARD_LIMITS.readoutCacheCap / rowBytes)
 		const alignedCacheBatch =
 			rawCacheBatch >= 64 ? Math.floor(rawCacheBatch / 64) * 64 : rawCacheBatch
-		expect(alignedCacheBatch).toBe(256)
+		expect(alignedCacheBatch).toBe(128)
 		expect(alignedCacheBatch * rowBytes).toBeLessThanOrEqual(BACKWARD_LIMITS.readoutCacheCap)
 		expect(1024 * rowBytes).toBeGreaterThan(BACKWARD_LIMITS.readoutCacheCap)
 

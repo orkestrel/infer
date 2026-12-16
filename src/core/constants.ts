@@ -19411,7 +19411,7 @@ fn runAttendBwdKVFast(invocation: Invocation, dispatch: Dispatch) {
  * name from its module and entry, such as `lossStrip.stats`, and reads its uniform as `shape` over
  * the `BACKWARD_SHAPES` struct of its module. It binds its slots in each module's slot declaration
  * order. `lossStrip` (`stats`, `grad`, `finalize`) and `lossCache` (`stats`, `grad`, which adds the
- * `u32` readout `cache` slot) take their maximum from `WGSL_PEAK` and their sum from
+ * `f32` readout `cache` slot) take their maximum from `WGSL_PEAK` and their sum from
  * `BACKWARD_FRAGMENTS.treeSum`, never `WGSL_SUM`. `finalize` links `treeSum` alone, as it takes no
  * workgroup index and no maximum. `attendBwd` (`fwdStats`, `fwdStatsFast`, `prepDelta`, `bwdQ`,
  * `bwdQFast`, `bwdKV`, `bwdKVFast`) links `BACKWARD_FRAGMENTS.attendBwd` for the baseline paths
@@ -19601,22 +19601,14 @@ export const BACKWARD_PROGRAMS: {
 		prevSum = accum[statOff + 1u];
 	}
 	let newMax = max(peak, prevMax);
-	let pairs = (shape.width + 1u) >> 1u;
-	let cacheBase = row * shape.cacheStride + (shape.v0 >> 1u);
+	let cacheBase = row * shape.cacheStride + shape.v0;
 	var sum = 0.0;
 	if (live) {
-		for (var pair = local; pair < pairs; pair += 64u) {
-			let col0 = pair * 2u;
-			let z0 = state[rowOff + col0];
-			let e0 = exp(z0 - peak);
-			sum = sum + e0;
-			var e1 = 0.0;
-			if (col0 + 1u < shape.width) {
-				let z1 = state[rowOff + col0 + 1u];
-				e1 = exp(z1 - peak);
-				sum = sum + e1;
-			}
-			cache[cacheBase + pair] = pack2x16float(vec2<f32>(e0, e1));
+		for (var col = local; col < shape.width; col += 64u) {
+			let z = state[rowOff + col];
+			let e = exp(z - peak);
+			sum = sum + e;
+			cache[cacheBase + col] = e;
 		}
 	}
 	let stripSum = sumTree(invocation, dispatch, sum);
@@ -19645,7 +19637,7 @@ export const BACKWARD_PROGRAMS: {
 				state: { access: 'read_write', element: 'f32' },
 				tokens: { access: 'read', element: 'u32' },
 				accum: { access: 'read_write', element: 'f32' },
-				cache: { access: 'read_write', element: 'u32' },
+				cache: { access: 'read_write', element: 'f32' },
 			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.lossCache },
 			uses: [WGSL_PLACE, WGSL_PEAK, BACKWARD_FRAGMENTS.treeSum],
@@ -19657,15 +19649,13 @@ export const BACKWARD_PROGRAMS: {
 				size: [64, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
-	let pairs = (shape.width + 1u) >> 1u;
 	let idx = readPlace(dispatch) * 64u + local;
-	let row = idx / pairs;
+	let row = idx / shape.width;
 	if (row >= shape.rows) {
 		return;
 	}
-	let pair = idx % pairs;
-	let col0 = pair * 2u;
-	let base = shape.logits + row * shape.width + col0;
+	let col = idx % shape.width;
+	let base = shape.logits + row * shape.width + col;
 	let gScale = select(
 		bitcast<f32>(shape.gradScale),
 		accum[shape.gradScales + row],
@@ -19673,9 +19663,6 @@ export const BACKWARD_PROGRAMS: {
 	);
 	if (gScale == 0.0) {
 		state[base] = 0.0;
-		if (col0 + 1u < shape.width) {
-			state[base + 1u] = 0.0;
-		}
 		return;
 	}
 	let statOff = shape.stats + row * 3u;
@@ -19683,20 +19670,16 @@ export const BACKWARD_PROGRAMS: {
 	let peak = accum[shape.peaks + row * shape.numStrips + shape.stripIndex];
 	let factor = exp(peak - logZ);
 	let targetId = tokens[shape.targets + row];
-	let rel = unpack2x16float(cache[row * shape.cacheStride + (shape.v0 >> 1u) + pair]);
-	let ind0 = select(0.0, 1.0, shape.v0 + col0 == targetId);
-	state[base] = gScale * (rel.x * factor - ind0);
-	if (col0 + 1u < shape.width) {
-		let ind1 = select(0.0, 1.0, shape.v0 + col0 + 1u == targetId);
-		state[base + 1u] = gScale * (rel.y * factor - ind1);
-	}
+	let rel = cache[row * shape.cacheStride + shape.v0 + col];
+	let ind = select(0.0, 1.0, shape.v0 + col == targetId);
+	state[base] = gScale * (rel * factor - ind);
 `,
 			},
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				tokens: { access: 'read', element: 'u32' },
 				accum: { access: 'read_write', element: 'f32' },
-				cache: { access: 'read_write', element: 'u32' },
+				cache: { access: 'read_write', element: 'f32' },
 			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.lossCache },
 			uses: [WGSL_PLACE, WGSL_PEAK, BACKWARD_FRAGMENTS.treeSum],

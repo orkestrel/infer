@@ -134,9 +134,7 @@ import {
 	computePassSubmissions,
 	computeProjection,
 	computeRotaryAxes,
-	computeRotaryImage,
 	computeRotarySlice,
-	computeRotaryTable,
 	computeRowPasses,
 	computeTopK,
 	countSequenceRows,
@@ -212,7 +210,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #limits: DeviceLimits
 	readonly #features: ShaderFeatures
 	readonly #layout: MemoryLayout
-	readonly #rotaryTable: Float64Array
+	#rotaryTable: Float64Array = new Float64Array(0)
+	#rotaryDeviceRows = 0
 	readonly #rotaryAxes: readonly number[]
 	readonly #stateBuffer: GPUBuffer
 	readonly #weightBuffers: readonly GPUBuffer[]
@@ -312,6 +311,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							readonly kvSpan: number
 					  }
 					| { readonly kind: 'copyDst'; readonly baseDst: number; readonly stride: number }
+					| { readonly kind: 'convolve'; readonly index: number }
 			}>
 			readonly selectByLimit: Map<
 				number,
@@ -479,10 +479,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		if (patch !== undefined) {
 			checkSectionBinding(patch, context.architecture)
 		}
-		const adapterLength =
+		const adapterLayout =
 			adapter === undefined
 				? undefined
-				: computePassAdapterLayout(adapter, context.limit, limits.alignment).length
+				: computePassAdapterLayout(adapter, context.limit, limits.alignment)
+		const adapterLength = adapterLayout?.length
 		if (
 			adapterLength !== undefined &&
 			(adapterLength > limits.buffer || adapterLength > limits.binding)
@@ -536,12 +537,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#limits = limits
 		this.#features = readShaderFeatures(device, context.strict, features)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit)
-		this.#rotaryTable = computeRotaryTable(context.architecture, context.limit)
 		this.#rotaryAxes = computeRotaryAxes(context.architecture)
 		this.#pager = pager
 		const input = this.#input(1, 0, 0)
 		const plan = planPasses(input)
-		const attention = weights.blocks.some((block) => block.mixer === 'attention')
 		const lastBank = plan.banks.at(-1)
 		const tailAligned =
 			lastBank === undefined ? 0 : alignOffset(lastBank.end - lastBank.start, limits.alignment)
@@ -556,7 +555,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#weightBuffers = plan.buffers
 			.slice(1, 1 + weightBufferCount)
 			.map((size) => createPassBuffer(device, size))
-		this.#upload = this.#uploadWeights(new Uint8Array(context.memory.buffer), input, attention)
+		this.#upload = this.#uploadWeights(new Uint8Array(context.memory.buffer), input)
 		this.#tail = this.#upload.then(
 			() => undefined,
 			() => undefined,
@@ -579,11 +578,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...(options.languages === undefined ? {} : { languages: options.languages }),
 			uniform: { size: initialUniformBytes },
 		})
-		if (adapter !== undefined && adapterLength !== undefined) {
-			const adapterBuffer = createPassBuffer(device, adapterLength)
-			device.queue.writeBuffer(adapterBuffer, 0, buildPassAdapter(adapter, context.limit, limits))
+		if (adapter !== undefined && adapterLayout !== undefined) {
+			const baseBytes = buildPassAdapter(adapter, context.limit, limits)
+			const fused = this.#buildFusedAdapterData(adapter, adapterLayout, baseBytes)
+			const adapterBuffer = createPassBuffer(device, Math.max(16, fused.bytes.byteLength))
+			if (fused.bytes.byteLength > 0) {
+				device.queue.writeBuffer(adapterBuffer, 0, fused.bytes)
+			}
 			this.#adapter = adapter
 			this.#adapterBuffer = adapterBuffer
+			this.#fusedAdapter = fused.meta
 			this.#adapterDigest = adapter.digest
 		}
 		if (patch !== undefined && sectionLayout !== undefined) {
@@ -772,6 +776,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { dimension, epsilon } = this.#context.architecture
 		const { activations, residual, normed } = this.#layout
 		const activeLimit = Math.min(this.#context.limit, FORWARD_CHUNK)
+		if (
+			depth > 0 &&
+			tokens.length > 0 &&
+			tokens.length <= this.#context.limit &&
+			this.#weights.blocks.slice(0, depth).some((block) => block.mixer === 'attention')
+		) {
+			this.#ensureRotaryDevice(tokens.length)
+		}
 		if (
 			tokens.length === 0 ||
 			tokens.length > this.#context.limit ||
@@ -1337,10 +1349,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 
 	/**
 	 * Decodes `command.count` consecutive greedy tokens from `past` onward on the GPU in one
-	 * submission and one `8 * count` byte readback (`1 <= count <= PASS_ADVANCE_LIMIT`).
+	 * submission and one `8 * count` byte readback (`1 <= count <= PASS_ADVANCE_LIMIT`), retaining
+	 * pre-batch delta state and projected inputs for `restore` on hybrid models.
 	 *
 	 * @param command - The sequence, cached row count, token count, and stop check
-	 * @returns Decoded greedy token ids and their winning logits, in generation order
+	 * @returns Decoded greedy token ids and their winning logits, in generation order, plus pre-batch
+	 * delta state on hybrid bases
 	 */
 	async advance(command: AdvanceCommand): Promise<AdvanceResult> {
 		return this.#serialize(() => this.#advance(command))
@@ -1416,7 +1430,20 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const unroll = await this.#ensureDecodeUnroll(selectEntry.destination)
 			check()
 			checkDestroyed(this.#destroyed, 'The forward')
-			const { activations, normed } = this.#layout
+			this.#ensureRotaryDevice(past + count)
+			const { delta } = this.#context.architecture
+			const { activations, normed, projected } = this.#layout
+			const deltaBlocks = this.#deltaCaches()
+			const hasDelta = delta !== undefined && deltaBlocks.length > 0
+			const winBytes = delta === undefined ? 0 : 4 * (CONVOLUTION_TAPS - 1) * computeChannels(delta)
+			const matBytes = delta === undefined ? 0 : 4 * delta.values * delta.head * delta.head
+			const deltaSnapshotBytes = deltaBlocks.length * (winBytes + matBytes)
+			const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
+			const snapshotBuf =
+				hasDelta && deltaSnapshotBytes > 0
+					? this.#ensureDeltaSnapshotBuffer(deltaSnapshotBytes)
+					: undefined
+			const roundBuf = hasDelta ? this.#ensureRoundBuffer(count) : undefined
 			const state = this.#stateBuffer
 			const unrollBuf = this.#ensureUnrollBuffer()
 			const ledger = this.#ledgerReadback()
@@ -1431,6 +1458,29 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						this.#tokenWords.subarray(0, 1),
 					)
 					this.#clearLedger(batch)
+					if (snapshotBuf !== undefined) {
+						let snapCursor = 0
+						for (let bIdx = 0; bIdx < deltaBlocks.length; bIdx += 1) {
+							const block = deltaBlocks[bIdx]
+							if (block === undefined) continue
+							if (winBytes > 0) {
+								batch.copy(
+									{ buffer: state, offset: 4 * block.window },
+									{ buffer: snapshotBuf, offset: snapCursor },
+									winBytes,
+								)
+								snapCursor += winBytes
+							}
+							if (matBytes > 0) {
+								batch.copy(
+									{ buffer: state, offset: 4 * block.matrix },
+									{ buffer: snapshotBuf, offset: snapCursor },
+									matBytes,
+								)
+								snapCursor += matBytes
+							}
+						}
+					}
 					for (let s = 0; s < count; s += 1) {
 						const pos = past + s
 						for (const entry of cache.entries) {
@@ -1442,6 +1492,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 								entry.values.valCache = entry.patch.baseValCache + pos * entry.patch.kvSpan
 							} else if (entry.patch.kind === 'copyDst') {
 								entry.values.destination = entry.patch.baseDst + pos * entry.patch.stride
+							} else if (
+								entry.patch.kind === 'convolve' &&
+								roundBuf !== undefined &&
+								deltaStride > 0
+							) {
+								batch.copy(
+									{ buffer: state, offset: 4 * (activations + projected) },
+									{
+										buffer: roundBuf,
+										offset: 4 * (entry.patch.index * this.#roundCapacityRows + s) * deltaStride,
+									},
+									4 * deltaStride,
+								)
 							}
 							batch.encode(entry.binding, entry.values, entry.groups)
 						}
@@ -1472,7 +1535,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				this.#settleLedger(new Uint32Array(ledgerRaw))
 			}
 			check()
-			return this.#unpackSelect(unrollRaw, count)
+			const savedDelta: DeltaState | undefined =
+				hasDelta && snapshotBuf !== undefined
+					? Object.freeze({
+							past,
+							windows: Object.freeze([]),
+							matrices: Object.freeze([]),
+						})
+					: undefined
+			if (savedDelta !== undefined) {
+				this.#vramDelta = savedDelta
+			}
+			const unpacked = this.#unpackSelect(unrollRaw, count)
+			return savedDelta === undefined ? unpacked : { ...unpacked, state: savedDelta }
 		}
 		const rolling = Array.from(sequence)
 		const ids = new Uint32Array(count)
@@ -2016,15 +2091,25 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { delta, epsilon } = this.#context.architecture
 		const deltaBlocks = this.#deltaCaches()
 		const snapshotBuf = this.#deltaSnapshotBuffer
+		const isVramMarker = state.windows.length === 0 && state.matrices.length === 0
 		const useVram =
 			delta !== undefined &&
 			deltaBlocks.length > 0 &&
 			snapshotBuf !== undefined &&
 			this.#vramDelta !== undefined &&
-			(state === this.#vramDelta ||
-				(state.past === this.#vramDelta.past &&
-					state.windows.length === 0 &&
-					state.matrices.length === 0))
+			(state === this.#vramDelta || (state.past === this.#vramDelta.past && isVramMarker))
+		if (!useVram && delta !== undefined && deltaBlocks.length > 0 && isVramMarker) {
+			throw new InferError(
+				'The graphics forward holds no matching VRAM delta snapshot for this restore; run a fresh verify or advance round first.',
+				{
+					code: 'ARGUMENT',
+					context: {
+						past: state.past,
+						...(this.#vramDelta === undefined ? {} : { snapshotPast: this.#vramDelta.past }),
+					},
+				},
+			)
+		}
 		if (!useVram) {
 			this.#writeDeltaState(state)
 		}
@@ -2348,6 +2433,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 		const statements = await Promise.all(rotatePasses.map((pass) => this.#preparePass(pass)))
 		checkDestroyed(this.#destroyed, 'The forward')
+		this.#ensureRotaryDevice(discard + 1)
 		const state = this.#stateBuffer
 		const buffers = this.#activeBuffers()
 		const scratch = await this.#scoped('shift', rotatePasses.length, () =>
@@ -2762,6 +2848,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { dimension, epsilon } = this.#context.architecture
 		const { activations, residual, normed } = this.#layout
 		const length = tokens.length
+		if (
+			depth > 0 &&
+			length > 0 &&
+			length <= this.#context.limit &&
+			this.#weights.blocks.slice(0, depth).some((block) => block.mixer === 'attention')
+		) {
+			this.#ensureRotaryDevice(length)
+		}
 		const list = Array.from(tokens)
 		const out = new Float32Array(length * dimension)
 		const running = new Float64Array(dimension)
@@ -2914,6 +3008,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				: computeDeltaStamp(span.delta),
 		)
 		const activeCount = spanRows.filter((count) => count > 0).length
+		if (rotary > 0 && attnCount > 0) {
+			this.#ensureRotaryDevice(
+				spans.reduce((max, span, index) => Math.max(max, span.past + (spanRows[index] ?? 0)), 0),
+			)
+		}
 		const spanWidth = groups * head
 		const activeFirst = spans.find((_, index) => (spanRows[index] ?? 0) > 0)
 		const useF16KV =
@@ -3449,11 +3548,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	// Streams weight banks into GPU buffers in <= 64 MiB chunks with per-bank error scopes and sync.
-	async #uploadWeights(
-		rawMemory: Uint8Array,
-		uploadInput: PassPlanInput,
-		attention: boolean,
-	): Promise<void> {
+	async #uploadWeights(rawMemory: Uint8Array, uploadInput: PassPlanInput): Promise<void> {
 		const chunkLimit = 64 * 1024 * 1024
 		const scoped =
 			typeof this.#device.pushErrorScope === 'function' &&
@@ -3474,10 +3569,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					this.#device.queue.writeBuffer(buffer, offset, data, start, length)
 				},
 			})
-			if (attention && this.#rotaryBuffer === 1 + bankIndex) {
-				const image = computeRotaryImage(this.#context.architecture, this.#context.limit)
-				this.#device.queue.writeBuffer(buffer, this.#rotaryOffset, image)
-			}
 			const invalidScope = scoped ? this.#device.popErrorScope() : undefined
 			const exhaustedScope = scoped ? this.#device.popErrorScope() : undefined
 			if (syncQueue) await this.#device.queue.onSubmittedWorkDone()
@@ -3490,31 +3581,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						`The graphics device refused weight bank ${bankIndex}: ${error.message}`,
 						{ code: 'DEVICE', cause: error },
 					)
-				}
-			}
-		}
-		if (attention && this.#rotaryBuffer > this.#banks.length && !this.#destroyed) {
-			const rotaryBuf = this.#weightBuffers[this.#rotaryBuffer - 1]
-			if (rotaryBuf !== undefined) {
-				if (scoped) {
-					this.#device.pushErrorScope('out-of-memory')
-					this.#device.pushErrorScope('validation')
-				}
-				const image = computeRotaryImage(this.#context.architecture, this.#context.limit)
-				this.#device.queue.writeBuffer(rotaryBuf, 0, image)
-				const invalidScope = scoped ? this.#device.popErrorScope() : undefined
-				const exhaustedScope = scoped ? this.#device.popErrorScope() : undefined
-				if (syncQueue) await this.#device.queue.onSubmittedWorkDone()
-				if (invalidScope !== undefined && exhaustedScope !== undefined) {
-					const invalid = await invalidScope
-					const exhausted = await exhaustedScope
-					const error = invalid ?? exhausted
-					if (error !== null) {
-						throw new InferError(
-							`The graphics device refused the rotary table buffer: ${error.message}`,
-							{ code: 'DEVICE', cause: error },
-						)
-					}
 				}
 			}
 		}
@@ -3810,6 +3876,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	} {
 		const { layers, rotary } = this.#context.architecture
 		const hasImages = sequence.some((entry) => typeof entry !== 'number')
+		if (!hasImages) this.#ensureRotaryDevice(to)
 		const rows = keepRound
 			? ([[from, to]] as const)
 			: computeRowPasses(from, to, this.#chunk, this.#taper)
@@ -3949,6 +4016,68 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return this.#multimodalBuffer
 	}
 
+	// Grows the host `Float64` rotary table lazily in power-of-two chunks up to `context.limit`
+	// with 0-ULP identical `Math.cos`/`Math.sin` values.
+	#ensureRotaryTable(needed: number): void {
+		const { architecture, limit } = this.#context
+		const { theta, rotary } = architecture
+		if (rotary <= 0) return
+		const current = this.#rotaryTable.length / rotary
+		if (needed <= current) return
+		const target = Math.min(limit, Math.max(2048, 2 ** Math.ceil(Math.log2(Math.max(1, needed)))))
+		if (target <= current) return
+		const half = rotary / 2
+		const divisors = Float64Array.from({ length: half }, (_, pair) =>
+			Math.pow(theta, (2 * pair) / rotary),
+		)
+		const next = new Float64Array(target * rotary)
+		if (current > 0) next.set(this.#rotaryTable)
+		for (let position = current; position < target; position += 1) {
+			const base = position * rotary
+			for (let pair = 0; pair < half; pair += 1) {
+				const angle = position / (divisors[pair] ?? 1)
+				next[base + 2 * pair] = Math.cos(angle)
+				next[base + 2 * pair + 1] = Math.sin(angle)
+			}
+		}
+		this.#rotaryTable = next
+	}
+
+	// Lazily grows and uploads newly needed rotary rows to the device rotary table buffer in
+	// power-of-two chunks up to `context.limit`, handling both inline bank tail and spill buffers.
+	#ensureRotaryDevice(needed: number): void {
+		const { architecture, limit } = this.#context
+		const { rotary } = architecture
+		if (rotary <= 0 || !this.#weights.blocks.some((block) => block.mixer === 'attention')) {
+			return
+		}
+		if (needed <= this.#rotaryDeviceRows) return
+		const target = Math.min(limit, Math.max(2048, 2 ** Math.ceil(Math.log2(Math.max(1, needed)))))
+		if (target <= this.#rotaryDeviceRows) return
+		this.#ensureRotaryTable(target)
+		const rotaryBuf = this.#weightBuffers[this.#rotaryBuffer - 1]
+		if (rotaryBuf === undefined) return
+		const pairs = rotary / 2
+		const table = this.#rotaryTable
+		const axes = this.#rotaryAxes
+		const startRow = this.#rotaryDeviceRows
+		const rows = target - startRow
+		const slice = new Float32Array(rows * rotary)
+		for (let r = 0; r < rows; r += 1) {
+			const slot = startRow + r
+			for (let pair = 0; pair < pairs; pair += 1) {
+				const axis = axes[pair] ?? 3
+				const value = axis === 3 ? 0 : slot
+				const src = 2 * (value * pairs + pair)
+				const dst = 2 * (r * pairs + pair)
+				slice[dst] = table[src] ?? 0
+				slice[dst + 1] = table[src + 1] ?? 0
+			}
+		}
+		this.#device.queue.writeBuffer(rotaryBuf, this.#rotaryOffset + startRow * rotary * 4, slice)
+		this.#rotaryDeviceRows = target
+	}
+
 	// Builds per-row multi-axis rotary `(cos, sin)` values for a multimodal `[from, to)` slice.
 	#buildMultimodalRotary(
 		sequence: readonly SequenceEntry[],
@@ -3959,6 +4088,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const pairs = rotary / 2
 		const positions = computeRotarySlice(sequence, from, to)
 		const count = positions?.length ?? to - from
+		const maxCoord =
+			positions === undefined
+				? to - 1
+				: positions.reduce((best, pos) => Math.max(best, pos[0] ?? 0, pos[1] ?? 0, pos[2] ?? 0), 0)
+		this.#ensureRotaryTable(maxCoord + 1)
 		const out = new Float32Array(count * rotary)
 		const table = this.#rotaryTable
 		const axes = this.#rotaryAxes
@@ -4752,6 +4886,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						readonly kvSpan: number
 				  }
 				| { readonly kind: 'copyDst'; readonly baseDst: number; readonly stride: number }
+				| { readonly kind: 'convolve'; readonly index: number }
 		}>
 		readonly selectByLimit: Map<
 			number,
@@ -4845,6 +4980,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						groups: pass.groups,
 						patch: { kind: 'copyDst' as const, baseDst: dst - width, stride: width },
 					}
+				}
+			}
+			if (pass.program === 'convolve') {
+				return {
+					binding,
+					values,
+					groups: pass.groups,
+					patch: {
+						kind: 'convolve' as const,
+						index: fused.slice(0, index).filter((item) => item.program === 'convolve').length,
+					},
 				}
 			}
 			return { binding, values, groups: pass.groups, patch: { kind: 'none' as const } }
@@ -4953,6 +5099,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			selectLimit === undefined ? undefined : await this.#ensureDecodeSelect(cache, selectLimit)
 		check()
 		checkDestroyed(this.#destroyed, 'The forward')
+		this.#ensureRotaryDevice(past + count)
 		const { activations, normed, logits } = this.#layout
 		const { vocabulary } = this.#context.architecture
 		const state = this.#stateBuffer
@@ -6335,6 +6482,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 		if (rotaryOverride !== undefined) {
 			const pairs = rotary / 2
+			const maxCoord = spans.reduce((best, span, index) => {
+				const count = spanRows[index] ?? 0
+				if (count === 0) return best
+				const spanMax = span.positions.reduce(
+					(inner, pos) =>
+						pos === undefined ? inner : Math.max(inner, pos[0] ?? 0, pos[1] ?? 0, pos[2] ?? 0),
+					span.past + count - 1,
+				)
+				return Math.max(best, spanMax)
+			}, 0)
+			this.#ensureRotaryTable(maxCoord + 1)
 			if (this.#batchRotaryAngles.length < total * rotary) {
 				this.#batchRotaryAngles = new Float32Array(total * rotary)
 			}

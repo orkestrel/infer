@@ -1037,39 +1037,9 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		expect(Math.abs(second.loss - first.loss)).toBeLessThanOrEqual(1e-6)
 	})
 
-	it('matches lossStrip through shifted f16 lossCache across multiple strips', async () => {
+	it('matches lossStrip through shifted f32 lossCache across multiple strips including vocabulary above 16_384', async () => {
 		const { device } = await openPassDevice()
-		const rows = 4
-		const stripWidth = 32
-		const numStrips = 2
-		const vocab = stripWidth * numStrips
-		const vocabPairs = vocab / 2
-		const gradScale = 1 / rows
-		const targets = Uint32Array.of(5, 37, 19, 61)
-		const allLogits = Float32Array.from(
-			{ length: rows * vocab },
-			(_, idx) => (((idx * 37 + 11) % 101) / 100) * 26 - 8,
-		)
-		const stateFloats = rows * stripWidth
-		const accumFloats = 260 + rows * (4 + numStrips)
-		const stripBuf = createPassBuffer(device, stateFloats * 4)
-		const cacheStateBuf = createPassBuffer(device, stateFloats * 4)
-		const tokenBuf = createPassBuffer(device, targets.byteLength)
-		const stripAccumBuf = createPassBuffer(device, accumFloats * 4)
-		const cacheAccumBuf = createPassBuffer(device, accumFloats * 4)
-		const cacheBuf = createPassBuffer(device, rows * vocabPairs * 4)
 		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
-		onTestFinished(async () => {
-			await session.destroy()
-			stripBuf.destroy()
-			cacheStateBuf.destroy()
-			tokenBuf.destroy()
-			stripAccumBuf.destroy()
-			cacheAccumBuf.destroy()
-			cacheBuf.destroy()
-			device.destroy()
-		})
-		device.queue.writeBuffer(tokenBuf, 0, targets)
 		const [sStripStats, sStripFin, sStripGrad, sCacheStats, sCacheGrad] = await Promise.all([
 			session.prepare(BACKWARD_PROGRAMS.lossStrip.stats),
 			session.prepare(BACKWARD_PROGRAMS.lossStrip.finalize),
@@ -1077,202 +1047,227 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			session.prepare(BACKWARD_PROGRAMS.lossCache.stats),
 			session.prepare(BACKWARD_PROGRAMS.lossCache.grad),
 		])
+		const cases = [
+			{ rows: 4, stripWidth: 32, vocab: 64, targets: Uint32Array.of(5, 37, 19, 61) },
+			{ rows: 2, stripWidth: 16_384, vocab: 16_417, targets: Uint32Array.of(5, 16_400) },
+		] as const
+		const buffers: GPUBuffer[] = []
+		onTestFinished(async () => {
+			await session.destroy()
+			for (const buffer of buffers) buffer.destroy()
+			device.destroy()
+		})
+		for (const { rows, stripWidth, vocab, targets } of cases) {
+			const numStrips = Math.ceil(vocab / stripWidth)
+			const gradScale = 1 / rows
+			const allLogits = Float32Array.from(
+				{ length: rows * vocab },
+				(_, idx) => (((idx * 37 + 11) % 101) / 100) * 26 - 8,
+			)
+			const stateFloats = rows * stripWidth
+			const accumFloats = 260 + rows * (4 + numStrips)
+			const stripBuf = createPassBuffer(device, stateFloats * 4)
+			const cacheStateBuf = createPassBuffer(device, stateFloats * 4)
+			const tokenBuf = createPassBuffer(device, targets.byteLength)
+			const stripAccumBuf = createPassBuffer(device, accumFloats * 4)
+			const cacheAccumBuf = createPassBuffer(device, accumFloats * 4)
+			const cacheBuf = createPassBuffer(device, rows * vocab * 4)
+			buffers.push(stripBuf, cacheStateBuf, tokenBuf, stripAccumBuf, cacheAccumBuf, cacheBuf)
+			device.queue.writeBuffer(tokenBuf, 0, targets)
 
-		const stripGrads: Float32Array[] = []
-		const cacheGrads: Float32Array[] = []
-		const statsOffset = 260
-		const logprobsOffset = 260 + rows * 3
-		const peaksOffset = 260 + rows * 4
+			const stripGrads: Float32Array[] = []
+			const cacheGrads: Float32Array[] = []
+			const statsOffset = 260
+			const logprobsOffset = 260 + rows * 3
+			const peaksOffset = 260 + rows * 4
 
-		// Pass 1: run both strips on lossStrip and lossCache
-		for (let s = 0; s < numStrips; s += 1) {
-			const stripData = new Float32Array(stateFloats)
-			for (let r = 0; r < rows; r += 1) {
-				stripData.set(
-					allLogits.subarray(r * vocab + s * stripWidth, r * vocab + (s + 1) * stripWidth),
-					r * stripWidth,
+			// Pass 1: run all strips on lossStrip and lossCache
+			for (let s = 0; s < numStrips; s += 1) {
+				const v0 = s * stripWidth
+				const vRows = Math.min(stripWidth, vocab - v0)
+				const stripData = new Float32Array(stateFloats)
+				for (let r = 0; r < rows; r += 1) {
+					stripData.set(allLogits.subarray(r * vocab + v0, r * vocab + v0 + vRows), r * vRows)
+				}
+				device.queue.writeBuffer(stripBuf, 0, stripData)
+				device.queue.writeBuffer(cacheStateBuf, 0, stripData)
+				const stripBindings = [
+					{ buffer: 0, offset: 0, size: stripBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: stripAccumBuf.size },
+				] as const
+				const stripParams = [
+					0,
+					0,
+					statsOffset,
+					logprobsOffset,
+					0,
+					rows,
+					vRows,
+					v0,
+					s === 0 ? 1 : 0,
+					readFloatBits(gradScale),
+					0,
+					0,
+					0,
+				]
+				const cacheBindings = [
+					{ buffer: 0, offset: 0, size: cacheStateBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
+					{ buffer: 3, offset: 0, size: cacheBuf.size },
+				] as const
+				const cacheParams = [...stripParams.slice(0, 10), vocab, peaksOffset, numStrips, s, 0, 0, 0]
+				const batch = session.batch()
+				batch.encode(
+					sStripStats.bind(
+						buildPassBuffers(sStripStats.program, stripBindings, [
+							stripBuf,
+							tokenBuf,
+							stripAccumBuf,
+						]),
+					),
+					buildPassValues(sStripStats.program.uniform.struct, stripParams),
+					[rows, 1, 1],
 				)
-			}
-			device.queue.writeBuffer(stripBuf, 0, stripData)
-			device.queue.writeBuffer(cacheStateBuf, 0, stripData)
-			const stripBindings = [
-				{ buffer: 0, offset: 0, size: stripBuf.size },
-				{ buffer: 1, offset: 0, size: tokenBuf.size },
-				{ buffer: 2, offset: 0, size: stripAccumBuf.size },
-			] as const
-			const stripParams = [
-				0,
-				0,
-				statsOffset,
-				logprobsOffset,
-				0,
-				rows,
-				stripWidth,
-				s * stripWidth,
-				s === 0 ? 1 : 0,
-				readFloatBits(gradScale),
-				0,
-				0,
-				0,
-			]
-			const cacheBindings = [
-				{ buffer: 0, offset: 0, size: cacheStateBuf.size },
-				{ buffer: 1, offset: 0, size: tokenBuf.size },
-				{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
-				{ buffer: 3, offset: 0, size: cacheBuf.size },
-			] as const
-			const cacheParams = [
-				...stripParams.slice(0, 10),
-				vocabPairs,
-				peaksOffset,
-				numStrips,
-				s,
-				0,
-				0,
-				0,
-			]
-			const batch = session.batch()
-			batch.encode(
-				sStripStats.bind(
-					buildPassBuffers(sStripStats.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
-				),
-				buildPassValues(sStripStats.program.uniform.struct, stripParams),
-				[rows, 1, 1],
-			)
-			batch.encode(
-				sCacheStats.bind(
-					buildPassBuffers(sCacheStats.program, cacheBindings, [
-						cacheStateBuf,
-						tokenBuf,
-						cacheAccumBuf,
-						cacheBuf,
-					]),
-				),
-				buildPassValues(sCacheStats.program.uniform.struct, cacheParams),
-				[rows, 1, 1],
-			)
-			await batch.execute()
-		}
-
-		// Pass 2: finalize + compute dZ on both strips (lossCache skips reloading logits!)
-		for (let s = 0; s < numStrips; s += 1) {
-			const stripData = new Float32Array(stateFloats)
-			for (let r = 0; r < rows; r += 1) {
-				stripData.set(
-					allLogits.subarray(r * vocab + s * stripWidth, r * vocab + (s + 1) * stripWidth),
-					r * stripWidth,
+				batch.encode(
+					sCacheStats.bind(
+						buildPassBuffers(sCacheStats.program, cacheBindings, [
+							cacheStateBuf,
+							tokenBuf,
+							cacheAccumBuf,
+							cacheBuf,
+						]),
+					),
+					buildPassValues(sCacheStats.program.uniform.struct, cacheParams),
+					[rows, 1, 1],
 				)
+				await batch.execute()
 			}
-			device.queue.writeBuffer(stripBuf, 0, stripData)
-			// Overwrite cacheStateBuf with NaN-safe sentinel to prove grad reads cacheBuf, not state!
-			device.queue.writeBuffer(
-				cacheStateBuf,
-				0,
-				Float32Array.from({ length: stateFloats }, () => -999),
-			)
-			const stripBindings = [
-				{ buffer: 0, offset: 0, size: stripBuf.size },
-				{ buffer: 1, offset: 0, size: tokenBuf.size },
-				{ buffer: 2, offset: 0, size: stripAccumBuf.size },
-			] as const
-			const cacheBindings = [
-				{ buffer: 0, offset: 0, size: cacheStateBuf.size },
-				{ buffer: 1, offset: 0, size: tokenBuf.size },
-				{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
-				{ buffer: 3, offset: 0, size: cacheBuf.size },
-			] as const
-			const finParams = [
-				0,
-				0,
-				statsOffset,
-				logprobsOffset,
-				0,
-				rows,
-				stripWidth,
-				0,
-				0,
-				readFloatBits(gradScale),
-				0,
-				0,
-				0,
-			]
-			const stripGradParams = [
-				0,
-				0,
-				statsOffset,
-				logprobsOffset,
-				0,
-				rows,
-				stripWidth,
-				s * stripWidth,
-				0,
-				readFloatBits(gradScale),
-				0,
-				0,
-				0,
-			]
-			const cacheGradParams = [
-				...stripGradParams.slice(0, 10),
-				vocabPairs,
-				peaksOffset,
-				numStrips,
-				s,
-				0,
-				0,
-				0,
-			]
-			const batch = session.batch()
-			batch.encode(
-				sStripFin.bind(
-					buildPassBuffers(sStripFin.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
-				),
-				buildPassValues(sStripFin.program.uniform.struct, finParams),
-				[1, 1, 1],
-			)
-			batch.encode(
-				sStripFin.bind(
-					buildPassBuffers(sStripFin.program, stripBindings, [
-						cacheStateBuf,
-						tokenBuf,
-						cacheAccumBuf,
-					]),
-				),
-				buildPassValues(sStripFin.program.uniform.struct, finParams),
-				[1, 1, 1],
-			)
-			batch.encode(
-				sStripGrad.bind(
-					buildPassBuffers(sStripGrad.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
-				),
-				buildPassValues(sStripGrad.program.uniform.struct, stripGradParams),
-				[Math.ceil((rows * stripWidth) / 64), 1, 1],
-			)
-			batch.encode(
-				sCacheGrad.bind(
-					buildPassBuffers(sCacheGrad.program, cacheBindings, [
-						cacheStateBuf,
-						tokenBuf,
-						cacheAccumBuf,
-						cacheBuf,
-					]),
-				),
-				buildPassValues(sCacheGrad.program.uniform.struct, cacheGradParams),
-				[Math.ceil((rows * (stripWidth / 2)) / 64), 1, 1],
-			)
-			const stripBytes = batch.read(stripBuf, 0, stateFloats * 4)
-			const cacheBytes = batch.read(cacheStateBuf, 0, stateFloats * 4)
-			await batch.execute()
-			stripGrads.push(new Float32Array(await stripBytes))
-			cacheGrads.push(new Float32Array(await cacheBytes))
-		}
 
-		for (let s = 0; s < numStrips; s += 1) {
-			const cmp = compareVectors(
-				requireValue(cacheGrads[s], 'cached grad strip'),
-				requireValue(stripGrads[s], 'exact grad strip'),
-			)
-			expect(cmp.cosine).toBeGreaterThanOrEqual(0.99999)
-			expect(cmp.maxDiff).toBeLessThanOrEqual(5e-4)
+			// Pass 2: finalize + compute dZ on all strips (lossCache skips reloading logits!)
+			for (let s = 0; s < numStrips; s += 1) {
+				const v0 = s * stripWidth
+				const vRows = Math.min(stripWidth, vocab - v0)
+				const stripData = new Float32Array(stateFloats)
+				for (let r = 0; r < rows; r += 1) {
+					stripData.set(allLogits.subarray(r * vocab + v0, r * vocab + v0 + vRows), r * vRows)
+				}
+				device.queue.writeBuffer(stripBuf, 0, stripData)
+				// Overwrite cacheStateBuf with NaN-safe sentinel to prove grad reads cacheBuf, not state!
+				device.queue.writeBuffer(
+					cacheStateBuf,
+					0,
+					Float32Array.from({ length: stateFloats }, () => -999),
+				)
+				const stripBindings = [
+					{ buffer: 0, offset: 0, size: stripBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: stripAccumBuf.size },
+				] as const
+				const cacheBindings = [
+					{ buffer: 0, offset: 0, size: cacheStateBuf.size },
+					{ buffer: 1, offset: 0, size: tokenBuf.size },
+					{ buffer: 2, offset: 0, size: cacheAccumBuf.size },
+					{ buffer: 3, offset: 0, size: cacheBuf.size },
+				] as const
+				const finParams = [
+					0,
+					0,
+					statsOffset,
+					logprobsOffset,
+					0,
+					rows,
+					vRows,
+					0,
+					0,
+					readFloatBits(gradScale),
+					0,
+					0,
+					0,
+				]
+				const stripGradParams = [
+					0,
+					0,
+					statsOffset,
+					logprobsOffset,
+					0,
+					rows,
+					vRows,
+					v0,
+					0,
+					readFloatBits(gradScale),
+					0,
+					0,
+					0,
+				]
+				const cacheGradParams = [
+					...stripGradParams.slice(0, 10),
+					vocab,
+					peaksOffset,
+					numStrips,
+					s,
+					0,
+					0,
+					0,
+				]
+				const batch = session.batch()
+				batch.encode(
+					sStripFin.bind(
+						buildPassBuffers(sStripFin.program, stripBindings, [stripBuf, tokenBuf, stripAccumBuf]),
+					),
+					buildPassValues(sStripFin.program.uniform.struct, finParams),
+					[1, 1, 1],
+				)
+				batch.encode(
+					sStripFin.bind(
+						buildPassBuffers(sStripFin.program, stripBindings, [
+							cacheStateBuf,
+							tokenBuf,
+							cacheAccumBuf,
+						]),
+					),
+					buildPassValues(sStripFin.program.uniform.struct, finParams),
+					[1, 1, 1],
+				)
+				batch.encode(
+					sStripGrad.bind(
+						buildPassBuffers(sStripGrad.program, stripBindings, [
+							stripBuf,
+							tokenBuf,
+							stripAccumBuf,
+						]),
+					),
+					buildPassValues(sStripGrad.program.uniform.struct, stripGradParams),
+					[Math.ceil((rows * vRows) / 64), 1, 1],
+				)
+				batch.encode(
+					sCacheGrad.bind(
+						buildPassBuffers(sCacheGrad.program, cacheBindings, [
+							cacheStateBuf,
+							tokenBuf,
+							cacheAccumBuf,
+							cacheBuf,
+						]),
+					),
+					buildPassValues(sCacheGrad.program.uniform.struct, cacheGradParams),
+					[Math.ceil((rows * vRows) / 64), 1, 1],
+				)
+				const stripBytes = batch.read(stripBuf, 0, rows * vRows * 4)
+				const cacheBytes = batch.read(cacheStateBuf, 0, rows * vRows * 4)
+				await batch.execute()
+				stripGrads.push(new Float32Array(await stripBytes))
+				cacheGrads.push(new Float32Array(await cacheBytes))
+			}
+
+			for (let s = 0; s < numStrips; s += 1) {
+				const cmp = compareVectors(
+					requireValue(cacheGrads[s], 'cached grad strip'),
+					requireValue(stripGrads[s], 'exact grad strip'),
+				)
+				expect(cmp.cosine).toBeGreaterThanOrEqual(0.999999)
+				expect(cmp.maxDiff).toBeLessThanOrEqual(1e-6)
+			}
 		}
 	})
 

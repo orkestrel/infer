@@ -478,11 +478,14 @@ import {
 	checkImageChatOptions,
 	createEncoder,
 	createQwen35Format,
+	encodeImageFiles,
 	encodeImages,
 	buildPDFSourceFault,
 	resolvePDFPages,
 	renderPDFImages,
+	encodePDFPage,
 	encodePDFPages,
+	extractPDFPages,
 	findImageChatTokens,
 	ATTEND_TILE,
 	buildVisionTileArguments,
@@ -667,10 +670,15 @@ import { isJudgeError } from '@orkestrel/agent'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { decodeBase64, encodeBase64, encodeHex } from '@orkestrel/codec'
 import { createPNGDecoder, createPNGEncoder } from '@orkestrel/image'
+import type { PDFJob } from '@orkestrel/pdf'
 import {
 	computePDFGrid,
 	createPDFDocument,
+	createPDFPageAnalyzer,
 	createPDFPageRenderer,
+	executePDFJob,
+	inferPDFPageCategory,
+	isPDFError,
 	PDF_GRID_PRESET_TOKENS,
 	PDFInMemorySource,
 } from '@orkestrel/pdf'
@@ -8945,6 +8953,64 @@ describe('encodeImages', () => {
 	})
 })
 
+describe('encodeImageFiles', () => {
+	const files = import.meta.glob<string>('../../fixtures/png/{rgb8,palette8}.png', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const color = requireValue(files['../../fixtures/png/rgb8.png'])
+	const palette = requireValue(files['../../fixtures/png/palette8.png'])
+
+	it('encodes raw image byte buffers matching encodeImages and skips empty file lists', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		expect(await encodeImageFiles([], encoder)).toStrictEqual([])
+		expect(recording.multiplies.count).toBe(0)
+		const raw = [readPNGFixture(color), readPNGFixture(palette)]
+		const fromFiles = await encodeImageFiles(raw, encoder)
+		const fromMessages = await encodeImages(
+			[
+				{ id: 'm1', role: 'user', content: 'a', images: [color.slice(color.indexOf(',') + 1)] },
+				{ id: 'm2', role: 'user', content: 'b', images: [palette.slice(palette.indexOf(',') + 1)] },
+			],
+			encoder,
+		)
+		expect(fromFiles).toStrictEqual(fromMessages)
+	})
+
+	it('forwards unparseable headers to a custom decoder and refuses bad inputs with ARGUMENT, FORMAT, or ABORT', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const customBytes = Uint8Array.of(1, 2, 3, 4)
+		const side = IMAGE_CHAT_PROJECTOR.patch * IMAGE_CHAT_PROJECTOR.merge
+		const decoded = await encodeImageFiles([customBytes], encoder, undefined, async () => ({
+			width: side,
+			height: side,
+			samples: new Uint8Array(side * side * 3),
+		}))
+		expect(decoded).toHaveLength(1)
+		await expect(
+			invokeUnchecked(undefined, encodeImageFiles, ['bad', encoder]),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(encodeImageFiles([customBytes], encoder)).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+		await expect(
+			encodeImageFiles([customBytes], encoder, AbortSignal.abort('stop'), async () => ({
+				width: side,
+				height: side,
+				samples: new Uint8Array(side * side * 3),
+			})),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
 describe('buildPDFSourceFault', () => {
 	it('passes a byte array and a PDF source, and fails any other value', () => {
 		expect(buildPDFSourceFault(new Uint8Array(0))).toStrictEqual([
@@ -9263,6 +9329,152 @@ describe('encodePDFPages', () => {
 		)
 		expect(isInferError(aborted) && aborted.code).toBe('ABORT')
 		expect(recording.multiplies.count).toBeGreaterThan(0)
+	})
+
+	it('offloads Uint8Array rendering through options.pool without detaching source bytes and maps PDFJobRefusal to PDFError', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const sourceCopy = new Uint8Array(bytes)
+		const seenLimits: unknown[] = []
+		const direct = await encodePDFPages(sourceCopy, encoder, { pages: [2, 0], preset: 'sparse' })
+		const pooled = await encodePDFPages(sourceCopy, encoder, {
+			pages: [2, 0],
+			preset: 'sparse',
+			limits: { extent: 20_000 },
+			pool: {
+				enqueue: async (job: PDFJob, opts?: { readonly signal?: AbortSignal }) => {
+					seenLimits.push(job.limits)
+					// Simulate worker transfer detaching the job's copied buffer.
+					expect(
+						job.source.via === 'bytes' &&
+							structuredClone(job.source.bytes, { transfer: [job.source.bytes.buffer] }).byteLength,
+					).toBe(bytes.byteLength)
+					return executePDFJob(job, sourceCopy, opts?.signal)
+				},
+			},
+		})
+		expect(pooled).toStrictEqual(direct)
+		expect(sourceCopy.buffer.byteLength).toBe(bytes.byteLength)
+		expect(seenLimits.every((entry) => entry !== undefined)).toBe(true)
+
+		const refusal = await encodePDFPages(sourceCopy, encoder, {
+			pool: {
+				enqueue: async () => ({
+					operation: 'count' as const,
+					code: 'ENCRYPTED' as const,
+					message: 'Encrypted PDF documents are not supported.',
+				}),
+			},
+		}).catch((error: unknown) => error)
+		expect(isPDFError(refusal) && refusal.code).toBe('ENCRYPTED')
+	})
+})
+
+describe('encodePDFPage', () => {
+	const files = import.meta.glob<string>('../../fixtures/pdf/pages.pdf', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const url = requireValue(files['../../fixtures/pdf/pages.pdf'])
+	const bytes = requireValue(decodeBase64(url.slice(url.indexOf(',') + 1)))
+
+	it('encodes one opened PDFPageInterface matching encodePDFPages and refuses invalid pages, options, or aborted signals', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const document = await createPDFDocument(bytes)
+		const page = await document.page(1)
+		const single = await encodePDFPage(page, encoder, { preset: 'sparse', tokens: 12 })
+		const [listed] = await encodePDFPages(bytes, encoder, {
+			pages: [1],
+			preset: 'sparse',
+			tokens: 12,
+		})
+		expect(single).toStrictEqual(listed)
+		await expect(invokeUnchecked(undefined, encodePDFPage, [{}, encoder])).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+		await expect(
+			invokeUnchecked(undefined, encodePDFPage, [page, encoder, { align: 4 }]),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		await expect(
+			encodePDFPage(page, encoder, undefined, AbortSignal.abort('stop')),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+})
+
+describe('extractPDFPages', () => {
+	const files = import.meta.glob<string>('../../fixtures/pdf/pages.pdf', {
+		query: '?inline',
+		import: 'default',
+		eager: true,
+	})
+	const url = requireValue(files['../../fixtures/pdf/pages.pdf'])
+	const bytes = requireValue(decodeBase64(url.slice(url.indexOf(',') + 1)))
+
+	it('extracts text, profile, and category-filtered embeddings in page order with or without options.pool', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const document = await createPDFDocument(bytes)
+		const allContents = await extractPDFPages(bytes, encoder, { preset: 'sparse' })
+		expect(allContents).toHaveLength(document.count)
+		expect(allContents.every((entry) => entry.embedding !== undefined)).toBe(true)
+		expect(allContents.map((entry) => entry.text.index)).toStrictEqual([0, 1, 2])
+
+		const pageZero = await document.page(0)
+		const profileZero = await createPDFPageAnalyzer(pageZero).profile()
+		const catZero = inferPDFPageCategory(profileZero)
+		const excluded = (['blank', 'scanned', 'digital', 'mixed'] as const).filter(
+			(category) => category !== catZero,
+		)
+		const callsBefore = recording.multiplies.count
+		const [filteredZero] = await extractPDFPages(bytes, encoder, {
+			pages: [0],
+			categories: excluded,
+		})
+		expect(filteredZero?.embedding).toBeUndefined()
+		expect(recording.multiplies.count).toBe(callsBefore)
+
+		const sourceCopy = new Uint8Array(bytes)
+		const pooled = await extractPDFPages(sourceCopy, encoder, {
+			pages: [2, 0],
+			preset: 'sparse',
+			categories: [catZero],
+			limits: { extent: 20_000 },
+			pool: {
+				enqueue: async (job: PDFJob, opts?: { readonly signal?: AbortSignal }) => {
+					expect(
+						job.source.via === 'bytes' &&
+							structuredClone(job.source.bytes, { transfer: [job.source.bytes.buffer] }).byteLength,
+					).toBe(bytes.byteLength)
+					return executePDFJob(job, sourceCopy, opts?.signal)
+				},
+			},
+		})
+		expect(sourceCopy.buffer.byteLength).toBe(bytes.byteLength)
+		expect(pooled.map((entry) => entry.text.index)).toStrictEqual([2, 0])
+		expect(pooled[1]?.embedding).toStrictEqual(allContents[0]?.embedding)
+		expect(pooled[0]?.embedding !== undefined).toBe(
+			inferPDFPageCategory(requireValue(pooled[0]).profile) === catZero,
+		)
+
+		const refusal = await extractPDFPages(sourceCopy, encoder, {
+			pool: {
+				enqueue: async () => ({
+					operation: 'text' as const,
+					code: 'FORMAT' as const,
+					message: 'Malformed page stream.',
+				}),
+			},
+		}).catch((error: unknown) => error)
+		expect(isPDFError(refusal) && refusal.code).toBe('FORMAT')
 	})
 })
 

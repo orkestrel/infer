@@ -67,6 +67,7 @@ import {
 	sectionToOptions,
 } from '../helpers.js'
 import {
+	isAdvanceResult,
 	isCacheState,
 	isForwardReply,
 	isPrefillResult,
@@ -299,7 +300,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			'advance',
 			{ sequence, past: command.past, count: command.count },
 			command.check,
-			isSelectResult,
+			isAdvanceResult,
 			transfer,
 			fresh,
 		)

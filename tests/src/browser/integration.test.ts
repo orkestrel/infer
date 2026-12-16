@@ -1,4 +1,6 @@
 import type { AgentChunk, Message } from '@orkestrel/agent'
+import type { PDFJobPoolInterface } from '@src/core'
+import type { createPDFWebWorker } from '@orkestrel/pdf/browser'
 import {
 	chooseDevice,
 	compileKernel,
@@ -23,7 +25,7 @@ import {
 import { createPNGDecoder } from '@orkestrel/image'
 import { decodeWebImage, readDevice, WebThreadHost } from '@src/browser'
 import { createAgent, createRelayProvider, isProviderError } from '@orkestrel/agent'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 import { commands } from 'vitest/browser'
 import {
 	answerOnPage,
@@ -796,5 +798,11 @@ describe('browserRouting decision matrix, in Chromium', () => {
 			],
 		}
 		expect(scanMatrix(conflicting).length).toBeGreaterThan(0)
+	})
+})
+
+describe('PDFJobPoolInterface Web worker assignability', () => {
+	it('accepts QueueInterface returned by createPDFWebWorker without casts', () => {
+		expectTypeOf<ReturnType<typeof createPDFWebWorker>>().toExtend<PDFJobPoolInterface>()
 	})
 })

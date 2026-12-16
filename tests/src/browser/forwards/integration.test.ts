@@ -6054,4 +6054,130 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			expect(uncaptured).toStrictEqual([])
 		},
 	)
+
+	it('snapshots and replays hybrid delta state on GraphicsForward.advance and refuses stale sentinels after intervening predict', async () => {
+		const cpuOpts = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		const gpuOpts = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		const refOpts = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		const cpuForward = new KernelForward(pickKernelForwardOptions(cpuOpts))
+		const { device } = await openPassDevice()
+		const gpuForward = new GraphicsForward(device, pickGraphicsForwardOptions(gpuOpts))
+		const refForward = new KernelForward(pickKernelForwardOptions(refOpts))
+		onTestFinished(async () => {
+			await Promise.all([cpuForward.destroy(), gpuForward.destroy(), refForward.destroy()])
+			device.destroy()
+		})
+
+		const prefix = [2, 4, 6]
+		await gpuForward.predict({ sequence: prefix.slice(0, -1), past: 0, check: stageNothing })
+		const advanced = await gpuForward.advance({
+			sequence: prefix,
+			past: prefix.length - 1,
+			count: 4,
+			check: stageNothing,
+		})
+		const state = requireValue(advanced.state, 'hybrid advance delta state')
+		expect(state.past).toBe(prefix.length - 1)
+		expect(state.windows).toStrictEqual([])
+		expect(state.matrices).toStrictEqual([])
+
+		// Rewind to kept = 2 rows (sequence[2] + advanced.ids[0]), then predict diverging token 9.
+		await gpuForward.restore({ state, count: 2 })
+		const divergeSeq = [...prefix, advanced.ids[0] ?? 0, 9]
+		const gpuLogits = await gpuForward.predict({
+			sequence: divergeSeq,
+			past: prefix.length + 1,
+			check: stageNothing,
+		})
+		const refLogits = await refForward.predict({
+			sequence: divergeSeq,
+			past: 0,
+			check: stageNothing,
+		})
+		expect(compareVectors(gpuLogits, refLogits).maxDiff).toBeLessThan(1e-4)
+
+		// Intervening predict cleared #vramDelta, so restoring the stale sentinel must refuse with ARGUMENT.
+		await expect(gpuForward.restore({ state, count: 1 })).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('matches constructor-bound adapter logits to adapt() with fused multiplyLora on WebGPU', async () => {
+		const q8Base = buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'Q8_0')
+		const adapter = new Adapter({
+			digest: 'c'.repeat(64),
+			family: TINY_HYBRID_ARCHITECTURE.family,
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_gate'),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_up'),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_down'),
+			],
+		})
+		const ctorOpts = await createBackboneOptions(q8Base, 32)
+		const adaptOpts = await createBackboneOptions(q8Base, 32)
+		const { device } = await openPassDevice()
+		const ctorGpu = new GraphicsForward(device, {
+			...pickGraphicsForwardOptions(ctorOpts),
+			context: { ...ctorOpts.context, strict: false },
+			adapter,
+		})
+		const adaptGpu = new GraphicsForward(device, {
+			...pickGraphicsForwardOptions(adaptOpts),
+			context: { ...adaptOpts.context, strict: false },
+		})
+		onTestFinished(async () => {
+			await Promise.all([ctorGpu.destroy(), adaptGpu.destroy()])
+			device.destroy()
+		})
+		await adaptGpu.adapt({ adapter })
+		const ctorLogits = await ctorGpu.predict({
+			sequence: [1, 3, 5, 7],
+			past: 0,
+			check: stageNothing,
+		})
+		const adaptLogits = await adaptGpu.predict({
+			sequence: [1, 3, 5, 7],
+			past: 0,
+			check: stageNothing,
+		})
+		expect(matchesBits(ctorLogits, adaptLogits)).toBe(true)
+	})
+
+	it('matches strict logits across lazy rotary growth past 2048 tokens on WebGPU', async () => {
+		const limit = 2060
+		const base = buildTinyBase()
+		const gpuOpts = await createBackboneOptions(base, limit)
+		const cpuOpts = await createBackboneOptions(base, limit)
+		const { device } = await openPassDevice()
+		const gpuForward = new GraphicsForward(device, {
+			...pickGraphicsForwardOptions(gpuOpts),
+			context: { ...gpuOpts.context, strict: true },
+		})
+		const cpuForward = new KernelForward({
+			...pickKernelForwardOptions(cpuOpts),
+			context: { ...cpuOpts.context, strict: true },
+		})
+		onTestFinished(async () => {
+			await Promise.all([gpuForward.destroy(), cpuForward.destroy()])
+			device.destroy()
+		})
+		const seq = Array.from(
+			{ length: 2052 },
+			(_, idx) => (idx * 7 + 1) % gpuOpts.context.architecture.vocabulary,
+		)
+		await gpuForward.predict({ sequence: seq.slice(0, 2048), past: 0, check: stageNothing })
+		const gpuLogits = await gpuForward.predict({ sequence: seq, past: 2048, check: stageNothing })
+		const cpuLogits = await cpuForward.predict({ sequence: seq, past: 0, check: stageNothing })
+		expect(compareVectors(gpuLogits, cpuLogits).maxDiff).toBeLessThan(1e-4)
+	})
 })

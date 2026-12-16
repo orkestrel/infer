@@ -11,6 +11,7 @@ import {
 	isAdapterPair,
 	isAdapterSlot,
 	isAdapterTarget,
+	isAdvanceResult,
 	isArchitectureScales,
 	isBaseImportSource,
 	isBaseQuantizeInput,
@@ -33,7 +34,10 @@ import {
 	isExpertPager,
 	isMoEBlock,
 	isSectionEntry,
+	isPDFEncodePageOptions,
 	isPDFEncodePagesOptions,
+	isPDFExtractPagesOptions,
+	isPDFJobPool,
 	isPDFRenderImagesOptions,
 	isQuantizationFormat,
 	isQuantizationRecipe,
@@ -794,6 +798,18 @@ describe('isPDFEncodePagesOptions', () => {
 				),
 			].some((value) => isPDFEncodePagesOptions(value)),
 		).toBe(false)
+	})
+
+	it('accepts optional pool alongside pages, preset, tokens, and limits and refuses invalid pool', () => {
+		expect([
+			isPDFEncodePagesOptions({
+				pages: [0],
+				tokens: 300,
+				pool: { enqueue: async () => ({ operation: 'count', count: 1, version: '1.7' }) },
+			}),
+			isPDFEncodePagesOptions({ pool: {} }),
+			isPDFEncodePagesOptions({ align: 32 }),
+		]).toStrictEqual([true, false, false])
 	})
 })
 
@@ -1719,5 +1735,91 @@ describe('isTokenSpan', () => {
 			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(1, Number.POSITIVE_INFINITY, 2) }),
 			isTokenSpan({ tokens, prompt: 2, weights: Float32Array.of(0, 0, 0) }),
 		]).toStrictEqual([true, true, true, false, false, false, false, false, false])
+	})
+})
+
+describe('isAdvanceResult', () => {
+	it('accepts valid AdvanceResult records with or without DeltaState and refuses undefined state or malformed shapes', () => {
+		const ids = Uint32Array.of(1, 2)
+		const logits = Float32Array.of(3.5, 4.2)
+		const state = { past: 2, windows: [new Float32Array(4)], matrices: [new Float32Array(8)] }
+		const sharedIds = new Uint32Array(new SharedArrayBuffer(8))
+		const sharedLogits = new Float32Array(new SharedArrayBuffer(8))
+		expect([
+			isAdvanceResult({ ids, logits }),
+			isAdvanceResult({ ids, logits, state }),
+			isAdvanceResult({ ids, logits, state: { past: 2, windows: [], matrices: [] } }),
+			isAdvanceResult({ ids, logits, state: undefined }),
+			isAdvanceResult({ ids: new Uint32Array(0), logits: new Float32Array(0) }),
+			isAdvanceResult({ ids, logits: Float32Array.of(1) }),
+			isAdvanceResult({ ids: sharedIds, logits }),
+			isAdvanceResult({ ids, logits: sharedLogits }),
+			isAdvanceResult({ ids, logits, extra: true }),
+		]).toStrictEqual([true, true, true, false, false, false, false, false, false])
+		for (const value of createHostileValues()) {
+			expect(isAdvanceResult(value)).toBe(false)
+		}
+	})
+})
+
+describe('isPDFJobPool', () => {
+	it('accepts plain and prototype-backed pool objects with enqueue and extra members, and refuses missing enqueue', () => {
+		const prototypePool = Object.assign(
+			Object.create({
+				enqueue: async () => ({ operation: 'count', count: 1, version: '1.7' }),
+			}),
+			{ count: 0, active: 0 },
+		)
+		expect([
+			isPDFJobPool({ enqueue: async () => ({ operation: 'count', count: 1, version: '1.7' }) }),
+			isPDFJobPool(prototypePool),
+			isPDFJobPool({}),
+			isPDFJobPool({ enqueue: 'yes' }),
+			isPDFJobPool(null),
+		]).toStrictEqual([true, true, false, false, false])
+		for (const value of createHostileValues()) {
+			expect(isPDFJobPool(value)).toBe(false)
+		}
+	})
+})
+
+describe('isPDFEncodePageOptions', () => {
+	it('accepts valid preset and positive integer tokens and refuses extra keys', () => {
+		expect([
+			isPDFEncodePageOptions({}),
+			isPDFEncodePageOptions({ preset: 'dense' }),
+			isPDFEncodePageOptions({ tokens: 128 }),
+			isPDFEncodePageOptions({ preset: 'sparse', tokens: 64 }),
+			isPDFEncodePageOptions({ align: 4 }),
+			isPDFEncodePageOptions({ pages: [0] }),
+			isPDFEncodePageOptions({ tokens: 0 }),
+			isPDFEncodePageOptions({ preset: 'huge' }),
+		]).toStrictEqual([true, true, true, true, false, false, false, false])
+		for (const value of createHostileValues().filter(
+			(entry) => !holds(() => isRecord(entry) && Object.keys(entry).length === 0),
+		)) {
+			expect(isPDFEncodePageOptions(value)).toBe(false)
+		}
+	})
+})
+
+describe('isPDFExtractPagesOptions', () => {
+	it('accepts valid PDFExtractPagesOptions and refuses unknown categories or extra keys', () => {
+		expect([
+			isPDFExtractPagesOptions({}),
+			isPDFExtractPagesOptions({
+				categories: ['scanned', 'mixed'],
+				preset: 'balanced',
+				pool: { enqueue: async () => ({ operation: 'count', count: 1, version: '1.7' }) },
+			}),
+			isPDFExtractPagesOptions({ categories: [] }),
+			isPDFExtractPagesOptions({ categories: ['other'] }),
+			isPDFExtractPagesOptions({ extra: true }),
+		]).toStrictEqual([true, true, true, false, false])
+		for (const value of createHostileValues().filter(
+			(entry) => !holds(() => isRecord(entry) && Object.keys(entry).length === 0),
+		)) {
+			expect(isPDFExtractPagesOptions(value)).toBe(false)
+		}
 	})
 })

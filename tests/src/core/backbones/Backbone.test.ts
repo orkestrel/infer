@@ -1,8 +1,12 @@
 import type {
+	AdvanceCommand,
 	BackboneInterface,
+	EmbedCommand,
 	GenerationResult,
 	ImageEmbedding,
 	InferMetricName,
+	PredictCommand,
+	RestoreCommand,
 	SamplerOptions,
 	SelectForwardInterface,
 	SequenceEntry,
@@ -4403,5 +4407,121 @@ describe('Backbone prefix snapshots', () => {
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		await collectGeneration(backbone.generate([...system, ...first], { limit: 1, prefix: 6 }))
 		expect(recording.commands.calls).toStrictEqual([['predict', 0]])
+	})
+})
+
+describe('Backbone hybrid advance rewind', () => {
+	it.for([0, 1, 2, 3])(
+		'delegates hybrid mask transitions at batch index %i to restore with exact kept counts',
+		async (transitionIndex) => {
+			const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+			const inner = new KernelForward(pickKernelForwardOptions(options))
+			const restoreCalls: RestoreCommand[] = []
+			const deltaState = { past: 3, windows: [], matrices: [] }
+			const closeId = 15
+			const braceId = 16
+			const fillerIds = [10, 11, 12, 13]
+			const scriptedIds = Uint32Array.from(
+				fillerIds.map((id, idx) => (idx === transitionIndex ? closeId : id)),
+			)
+			const scriptedLogits = Float32Array.of(4, 3.5, 3, 2.5)
+			const backbone = new Backbone({
+				...options,
+				forward: Object.assign(createSelectionForward(inner).forward, {
+					restore: async (cmd: RestoreCommand) => {
+						restoreCalls.push(cmd)
+						const saved = await inner.save({ rows: cmd.state.past })
+						await inner.restore({ state: saved.delta ?? cmd.state, count: cmd.count })
+					},
+					advance: async (cmd: AdvanceCommand) => {
+						const count = cmd.count
+						return {
+							ids: scriptedIds.subarray(0, count),
+							logits: scriptedLogits.subarray(0, count),
+							state: deltaState,
+						}
+					},
+				}),
+			})
+			onTestFinished(() => backbone.destroy())
+			const [tokens] = await collectGeneration(
+				backbone.generate([1, 2, 3], {
+					limit: transitionIndex + 3,
+					mask: {
+						clear: () => ({ key: 'think', accepted: false, free: true }),
+						mask: () => undefined,
+						advance: (state, token) =>
+							token === closeId
+								? { key: 'forceBrace', accepted: false, free: false }
+								: state.key === 'forceBrace'
+									? { key: 'json', accepted: true, free: false }
+									: state,
+						force: (state) => (state.key === 'forceBrace' ? [braceId] : undefined),
+					},
+				}),
+			)
+			expect(tokens.slice(0, transitionIndex + 3)).toStrictEqual([
+				81,
+				...scriptedIds.subarray(0, transitionIndex + 1),
+				braceId,
+			])
+			const expectedRestores =
+				transitionIndex < 3 ? [{ state: deltaState, count: transitionIndex + 1 }] : []
+			expect(restoreCalls).toStrictEqual(expectedRestores)
+		},
+	)
+
+	it('preserves next-turn hybrid cache on early EOS during advance and skips stale restore after intervening predict or embed', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const calls: string[] = []
+		const restoreCounts: number[] = []
+		const deltaState = { past: 3, windows: [], matrices: [] }
+		const eos = options.tokenizer.ends[0] ?? 2
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign(createSelectionForward(inner).forward, {
+				embed: (cmd: EmbedCommand) => {
+					calls.push(`embed:${cmd.tokens.length}`)
+					return inner.embed(cmd)
+				},
+				predict: (cmd: PredictCommand) => {
+					calls.push(`predict:${cmd.past}`)
+					return inner.predict(cmd)
+				},
+				restore: async (cmd: RestoreCommand) => {
+					restoreCounts.push(cmd.count)
+					const saved = await inner.save({ rows: cmd.state.past })
+					await inner.restore({ state: saved.delta ?? cmd.state, count: cmd.count })
+				},
+				advance: async (cmd: AdvanceCommand) => {
+					calls.push(`advance:${cmd.past}`)
+					return {
+						ids: Uint32Array.of(5, eos, 7, 8).subarray(0, cmd.count),
+						logits: Float32Array.of(4, 3, 2, 1).subarray(0, cmd.count),
+						state: deltaState,
+					}
+				},
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+
+		// 1. Early EOS at index 1 restores 1 row (sequence.length - 1 = 4, deltaState.past = 3 -> count = 1)
+		//    and keeps cached prefix [1, 2, 3, 81] for the next turn.
+		const [firstTurn] = await collectGeneration(backbone.generate([1, 2, 3], { limit: 5 }))
+		expect(firstTurn).toStrictEqual([81, 5])
+		expect(restoreCounts).toStrictEqual([1])
+		await backbone.predict([1, 2, 3, 81, 9])
+		expect(calls.at(-1)).toBe('predict:4')
+
+		// 2. Intervening embed/predict while advance generator is paused clears #state before EOS rewind.
+		const gen = backbone.generate([1, 2, 3], { limit: 5 })
+		expect(await gen.next()).toStrictEqual({ value: 81, done: false })
+		expect(await gen.next()).toStrictEqual({ value: 5, done: false })
+		await backbone.embed([10, 11], 1)
+		const restoresBeforeResume = restoreCounts.length
+		const secondStep = await gen.next()
+		expect(secondStep.done).toBe(true)
+		expect(restoreCounts).toHaveLength(restoresBeforeResume)
 	})
 })

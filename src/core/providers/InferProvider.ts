@@ -83,6 +83,7 @@ import {
 	computeCompletionUsage,
 	computeImageGrid,
 	countSequenceRows,
+	encodeImageFiles,
 	encodeImages,
 	findSpecialToken,
 	resolveProviderSampler,
@@ -658,14 +659,10 @@ export class InferProvider implements ProviderInterface {
 		const encoder = this.#encoder
 		if (encoder === undefined) return []
 		if (decoded !== undefined && decoded.length === 0) return []
-		const input =
-			decoded === undefined
-				? messages
-				: Object.defineProperty([...messages], Symbol.for('@orkestrel/infer.decodedImages'), {
-						value: decoded,
-					})
 		try {
-			return await encodeImages(input, encoder, signal, this.#decoder)
+			return decoded === undefined
+				? await encodeImages(messages, encoder, signal, this.#decoder)
+				: await encodeImageFiles(decoded, encoder, signal, this.#decoder)
 		} catch (error) {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(

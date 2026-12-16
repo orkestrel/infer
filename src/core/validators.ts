@@ -5,6 +5,7 @@ import type {
 	AdapterPair,
 	AdapterSlot,
 	AdapterTarget,
+	AdvanceResult,
 	ArchitectureScales,
 	BatchPage,
 	BaseImportSource,
@@ -43,7 +44,10 @@ import type {
 	ParameterScale,
 	ParameterState,
 	PassBank,
+	PDFEncodePageOptions,
 	PDFEncodePagesOptions,
+	PDFExtractPagesOptions,
+	PDFJobPoolInterface,
 	PDFRenderImagesOptions,
 	MaskInterface,
 	MaskState,
@@ -457,9 +461,56 @@ export function isPDFRenderImagesOptions(value: unknown): value is PDFRenderImag
 }
 
 /**
+ * Checks whether a value satisfies the structural `PDFJobPoolInterface` contract: an object
+ * carrying an `enqueue` function.
+ *
+ * @remarks
+ * The pool is a foreign implementation (`createPDFNodeWorker` or `createPDFWebWorker`), so the guard
+ * accepts plain records and class instances alike without checking extra members.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `PDFJobPoolInterface`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFJobPool({ enqueue: async () => ({ operation: 'count', count: 1, version: '1.7' }) }) // true
+ * isPDFJobPool({}) // false
+ * ```
+ */
+export function isPDFJobPool(value: unknown): value is PDFJobPoolInterface {
+	return holds(() => isObject(value) && isFunction(Reflect.get(value, 'enqueue')))
+}
+
+/**
+ * Checks whether a value is a valid `PDFEncodePageOptions` record: an optional `preset` that
+ * `PDF_GRID_PRESET_TOKENS` names and optional positive integer `tokens`, with no other key.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `PDFEncodePageOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFEncodePageOptions({ preset: 'dense' }) // true
+ * isPDFEncodePageOptions({ align: 32 }) // false
+ * ```
+ */
+export function isPDFEncodePageOptions(value: unknown): value is PDFEncodePageOptions {
+	return holds(() =>
+		recordOf(
+			{
+				preset: keyOf(PDF_GRID_PRESET_TOKENS),
+				tokens: isPositiveInteger,
+			},
+			['preset', 'tokens'],
+		)(value),
+	)
+}
+
+/**
  * Checks whether a value is a valid `PDFEncodePagesOptions` record: optional `pages` of
  * non-negative safe integers, an optional `preset` that `PDF_GRID_PRESET_TOKENS` names, optional
- * positive integer `tokens`, and an optional `limits` record, with no other key.
+ * positive integer `tokens`, an optional `limits` record, and an optional `pool` satisfying
+ * `PDFJobPoolInterface`, with no other key.
  *
  * @remarks
  * `limits` is checked as a record only; the PDF reader refuses a malformed cap inside it with its
@@ -482,8 +533,39 @@ export function isPDFEncodePagesOptions(value: unknown): value is PDFEncodePages
 				preset: keyOf(PDF_GRID_PRESET_TOKENS),
 				tokens: isPositiveInteger,
 				limits: isRecord,
+				pool: isPDFJobPool,
 			},
-			['pages', 'preset', 'tokens', 'limits'],
+			['pages', 'preset', 'tokens', 'limits', 'pool'],
+		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a valid `PDFExtractPagesOptions` record: every `PDFEncodePagesOptions`
+ * field plus an optional `categories` array of `'blank' | 'scanned' | 'digital' | 'mixed'`, with no
+ * other key.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `PDFExtractPagesOptions` record; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFExtractPagesOptions({ categories: ['scanned', 'mixed'] }) // true
+ * isPDFExtractPagesOptions({ categories: ['other'] }) // false
+ * ```
+ */
+export function isPDFExtractPagesOptions(value: unknown): value is PDFExtractPagesOptions {
+	return holds(() =>
+		recordOf(
+			{
+				pages: arrayOf(andOf(isNonNegativeInteger, isSafeInteger)),
+				preset: keyOf(PDF_GRID_PRESET_TOKENS),
+				tokens: isPositiveInteger,
+				limits: isRecord,
+				pool: isPDFJobPool,
+				categories: arrayOf(literalOf('blank', 'scanned', 'digital', 'mixed')),
+			},
+			['pages', 'preset', 'tokens', 'limits', 'pool', 'categories'],
 		)(value),
 	)
 }
@@ -1603,6 +1685,37 @@ export function isSelectResult(value: unknown): value is SelectResult {
 }
 
 /**
+ * Checks whether a value is a multi-step greedy advance result record: non-empty `ids` and `logits`
+ * arrays of equal length over owned `ArrayBuffer`s, an optional delta `state`, and no other member.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `AdvanceResult`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isAdvanceResult({ ids: Uint32Array.of(1), logits: Float32Array.of(2) }) // true
+ * isAdvanceResult({ ids: Uint32Array.of(1), logits: Float32Array.of(2), state: undefined }) // false
+ * ```
+ */
+export function isAdvanceResult(value: unknown): value is AdvanceResult {
+	return holds(() => {
+		if (
+			!recordOf(
+				{
+					ids: isUnsharedUint32Array,
+					logits: isUnsharedFloat32Array,
+					state: isDeltaState,
+				},
+				['state'],
+			)(value)
+		) {
+			return false
+		}
+		return value.ids.length > 0 && value.ids.length === value.logits.length
+	})
+}
+
+/**
  * Checks whether a forward seam exposes a `select` method for device-side top-k selection.
  *
  * @param forward - The forward seam to inspect
@@ -2200,6 +2313,7 @@ export function isForwardReply(value: unknown): value is ForwardReply {
 				value: unionOf(
 					isUnsharedFloat32Array,
 					isSelectResult,
+					isAdvanceResult,
 					isRoundResult,
 					isPrefillResult,
 					isCacheState,

@@ -1548,7 +1548,7 @@ describe('BACKWARD_PROGRAMS', () => {
 			state: floats,
 			tokens: words,
 			accum: floats,
-			cache: { access: 'read_write', element: 'u32' },
+			cache: floats,
 		})
 		expect(BACKWARD_PROGRAMS.normBwd.dx.slots).toStrictEqual({
 			state: floats,

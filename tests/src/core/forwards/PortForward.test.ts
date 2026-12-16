@@ -925,4 +925,49 @@ describe('PortForward', () => {
 		expect(batchActual).toStrictEqual(batchExpected)
 		expect(bitset).toStrictEqual(bitsetCopy)
 	})
+
+	it('forwards AdvanceResult including optional DeltaState intact across the port boundary', async () => {
+		const { port1, port2 } = new MessageChannel()
+		onTestFinished(() => {
+			port1.close()
+			port2.close()
+		})
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const expectedState: DeltaState = {
+			past: 2,
+			windows: [new Float32Array([1, 2])],
+			matrices: [new Float32Array([3, 4])],
+		}
+		port1.addEventListener('message', (event) => {
+			if (!isForwardRequest(event.data)) return
+			if (event.data.command === 'advance') {
+				port1.postMessage({
+					id: event.data.id,
+					outcome: 'value',
+					value: {
+						ids: Uint32Array.of(5, 6),
+						logits: Float32Array.of(2.5, 1.5),
+						state: expectedState,
+					},
+				})
+				return
+			}
+			if (event.data.command === 'destroy') {
+				port1.postMessage({ id: event.data.id, outcome: 'value', value: undefined })
+			}
+		})
+		port1.start()
+		const forward = new PortForward({ port: port2, context: options.context })
+		const result = await forward.advance({
+			sequence: [1, 2, 3],
+			past: 2,
+			count: 2,
+			check: stageNothing,
+		})
+		expect(result.ids).toStrictEqual(Uint32Array.of(5, 6))
+		expect(result.logits).toStrictEqual(Float32Array.of(2.5, 1.5))
+		expect(result.state).toStrictEqual(expectedState)
+		await forward.destroy()
+	})
 })

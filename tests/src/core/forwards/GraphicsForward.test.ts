@@ -1,13 +1,21 @@
 import { captureError, createRecorder } from '@orkestrel/test'
 import { WGSL_USAGE } from '@orkestrel/wgsl'
-import { GraphicsForward, isInferError } from '@src/core'
+import {
+	Adapter,
+	computePassAdapterLayout,
+	computeRotaryImage,
+	GraphicsForward,
+	isInferError,
+} from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
 	createBackboneOptions,
 	stageNothing,
+	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_MOE_ARCHITECTURE,
 	verifyNothing,
@@ -426,5 +434,299 @@ describe('GraphicsForward', () => {
 		expect(moeLooseCompiled.some((name) => name.startsWith('recur'))).toBe(false)
 		expect(moeStrictCompiled).not.toContain('expertBucket.main')
 		expect(moeStrictCompiled).not.toContain('expert.Q4_K.tile32')
+	})
+
+	it('initializes #fusedAdapter in the constructor when adapter is supplied so multiplyLora compiles automatically', async () => {
+		const options = await createBackboneOptions(
+			buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'Q8_0'),
+			64,
+		)
+		onTestFinished(() => options.executor.destroy())
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: TINY_HYBRID_ARCHITECTURE.family,
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_gate'),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_up'),
+			],
+		})
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const baseLayout = computePassAdapterLayout(adapter, 64, 256)
+		const ctorCreatedSizes: number[] = []
+		const ctorCompiled: string[] = []
+		const ctorDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+					ctorCreatedSizes.push(descriptor.size)
+					return { size: descriptor.size, usage: descriptor.usage, destroy: () => undefined }
+				},
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) ctorCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const ctorForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			ctorDevice,
+			{
+				context: { ...options.context, strict: false },
+				weights: options.weights,
+				adapter,
+			},
+		])
+		await ctorForward.warmup()
+		await ctorForward.destroy()
+
+		const adaptCompiled: string[] = []
+		const adaptDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) adaptCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const adaptForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			adaptDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		await adaptForward.adapt({ adapter })
+		await adaptForward.warmup()
+		await adaptForward.destroy()
+
+		expect(ctorCreatedSizes.some((size) => size > baseLayout.length)).toBe(true)
+		expect(ctorCompiled.some((name) => name.startsWith('multiplyLora.'))).toBe(true)
+		expect(ctorCompiled.filter((name) => name.startsWith('multiplyLora.'))).toStrictEqual(
+			adaptCompiled.filter((name) => name.startsWith('multiplyLora.')),
+		)
+	})
+
+	it('refuses an empty VRAM delta sentinel on restore when no matching snapshot is live', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const device = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			device,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		await expect(
+			forward.restore({ state: { past: 2, windows: [], matrices: [] }, count: 1 }),
+		).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { past: 2 },
+		})
+	})
+
+	it('uploads rotary rows lazily in power-of-two chunks with 0-ULP computeRotaryImage parity for single-bank and rotary-spill layouts', async () => {
+		const limit = 65_536
+		const arch = {
+			...TINY_ARCHITECTURE,
+			layers: 1,
+			rotary: TINY_ARCHITECTURE.head,
+		}
+		const baseOptions = await createBackboneOptions(buildTinyBase(), 64)
+		onTestFinished(() => baseOptions.executor.destroy())
+		const eager = computeRotaryImage(arch, 4096)
+		const rowBytes = 4 * arch.rotary
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		for (const cap of [undefined, 4 * arch.rotary * 64]) {
+			const writes: Array<{
+				readonly buffer: unknown
+				readonly offset: number
+				readonly bytes: Uint8Array<ArrayBuffer>
+			}> = []
+			const device = Object.assign(
+				{
+					limits,
+					features: new Set<string>(),
+					lost: new Promise<never>(stageNothing),
+					queue: {
+						writeBuffer: (
+							buffer: unknown,
+							offset: number,
+							data: ArrayBufferView | ArrayBuffer,
+							dataOffset = 0,
+							dataSize?: number,
+						) => {
+							const raw =
+								data instanceof ArrayBuffer
+									? new Uint8Array(data, dataOffset, dataSize ?? data.byteLength - dataOffset)
+									: new Uint8Array(
+											data.buffer,
+											data.byteOffset + dataOffset,
+											dataSize ?? data.byteLength - dataOffset,
+										)
+							writes.push({ buffer, offset, bytes: new Uint8Array(raw) })
+						},
+						submit: () => undefined,
+						onSubmittedWorkDone: async () => undefined,
+					},
+					pushErrorScope: () => undefined,
+					destroy: () => undefined,
+				},
+				{
+					createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+						size: descriptor.size,
+						usage: descriptor.usage,
+						destroy: () => undefined,
+						mapAsync: async () => undefined,
+						getMappedRange: () => new ArrayBuffer(descriptor.size),
+						unmap: () => undefined,
+					}),
+					createBindGroupLayout: () => ({}),
+					createBindGroup: () => ({}),
+					createPipelineLayout: () => ({}),
+					createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+					createComputePipelineAsync: async () => ({}),
+					createCommandEncoder: () => ({
+						beginComputePass: () => ({
+							setPipeline: () => undefined,
+							setBindGroup: () => undefined,
+							dispatchWorkgroups: () => undefined,
+							end: () => undefined,
+						}),
+						copyBufferToBuffer: () => undefined,
+						finish: () => ({}),
+					}),
+					popErrorScope: async () => null,
+				},
+			)
+			const context = {
+				...baseOptions.context,
+				architecture: arch,
+				limit,
+			}
+			const weights = {
+				...baseOptions.weights,
+				blocks: baseOptions.weights.blocks.slice(0, 1),
+			}
+			const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+				device,
+				{ context, weights, ...(cap === undefined ? {} : { cap }) },
+			])
+			await forward.embed({ tokens: [1, 2, 3, 4], depth: 0, check: stageNothing })
+			// Construction must not upload full 65_536-row rotary table; embed(depth:0) does not grow rotary.
+			const writesBeforeAttn = writes.filter((entry) => entry.bytes.byteLength === 2048 * rowBytes)
+			expect(writesBeforeAttn).toHaveLength(0)
+
+			// First attention pass (past=0, count=4) grows lazily to <= 2048 rows (2048).
+			await forward.embed({ tokens: [1, 2, 3, 4], depth: 1, check: stageNothing })
+			const firstGrowth = writes.filter((entry) => entry.bytes.byteLength === 2048 * rowBytes)
+			expect(firstGrowth).toHaveLength(1)
+			const firstSlice = firstGrowth[0]
+			expect(new Float32Array((firstSlice?.bytes ?? new Uint8Array(0)).buffer)).toStrictEqual(
+				eager.subarray(0, 2048 * arch.rotary),
+			)
+
+			// Crossing 2048 rows (2052 tokens) grows to 4096 rows and uploads only rows [2048, 4096).
+			await forward.embed({
+				tokens: Array.from({ length: 2052 }, (_, i) => i % arch.vocabulary),
+				depth: 1,
+				check: stageNothing,
+			})
+			const growths = writes.filter((entry) => entry.bytes.byteLength === 2048 * rowBytes)
+			expect(growths).toHaveLength(2)
+			const secondSlice = growths[1]
+			expect((secondSlice?.offset ?? 0) - (firstSlice?.offset ?? 0)).toBe(2048 * rowBytes)
+			expect(new Float32Array((secondSlice?.bytes ?? new Uint8Array(0)).buffer)).toStrictEqual(
+				eager.subarray(2048 * arch.rotary, 4096 * arch.rotary),
+			)
+			await forward.destroy()
+		}
 	})
 })

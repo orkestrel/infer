@@ -8,7 +8,15 @@ import type {
 import type { JSONSchema } from '@orkestrel/contract'
 import type { EmitterErrorHandler, EmitterHooks, EmitterInterface } from '@orkestrel/emitter'
 import type { Raster } from '@orkestrel/image'
-import type { PDFGridPreset, PDFLimitInput } from '@orkestrel/pdf'
+import type {
+	PDFGridPreset,
+	PDFJob,
+	PDFJobOutcome,
+	PDFLimitInput,
+	PDFPageCategory,
+	PDFPageProfile,
+	PDFTextPage,
+} from '@orkestrel/pdf'
 import type { WGSLFieldMap, WGSLSlotMap, WGSLStatementInterface } from '@orkestrel/wgsl'
 import type {
 	ACTIVATION_FORMATS,
@@ -3461,6 +3469,59 @@ export interface PDFRenderImagesOptions {
 }
 
 /**
+ * Defines a structured-cloneable PDF worker pool capable of running core `@orkestrel/pdf` jobs,
+ * satisfied structurally by `@orkestrel/pdf/server`'s `createPDFNodeWorker` and
+ * `@orkestrel/pdf/browser`'s `createPDFWebWorker`.
+ *
+ * @remarks
+ * Callers own and destroy the pool. When passed to `encodePDFPages` or `extractPDFPages` with a
+ * `Uint8Array` source, each job copies the source bytes into its own buffer before enqueuing so the
+ * caller's `Uint8Array` is never detached across worker transfers, forwards `limits` to every job,
+ * maps any `PDFJobRefusal` settlement into a thrown `PDFError`, and settles results in requested
+ * page order.
+ *
+ * @example
+ * ```ts
+ * const pool: PDFJobPoolInterface = { enqueue: (job, options) => executePDFJob(job, bytes, options?.signal) }
+ * ```
+ */
+export interface PDFJobPoolInterface {
+	/**
+	 * Enqueues one PDF job for off-thread execution and settles with its result or deterministic refusal.
+	 *
+	 * @param job - Structured-cloneable PDF job descriptor
+	 * @param options - Optional cancellation signal for this job entry
+	 *
+	 * @example
+	 * ```ts
+	 * const outcome = await pool.enqueue({ operation: 'count', source: { via: 'bytes', bytes } })
+	 * ```
+	 */
+	enqueue(job: PDFJob, options?: { readonly signal?: AbortSignal }): Promise<PDFJobOutcome>
+}
+
+/**
+ * Configures how `encodePDFPage` renders a single opened PDF page for an encoder.
+ *
+ * @remarks
+ * `preset` names the vision token budget the page renders at, as `@orkestrel/pdf`'s
+ * `PDF_GRID_PRESET_TOKENS` maps it. Default: `'balanced'`. `tokens` caps the page's tokens and
+ * takes precedence over `preset`. Either budget is capped at the encoder's `limit`, and the page
+ * renders at a multiple of the projector's `patch * merge`.
+ *
+ * @example
+ * ```ts
+ * const options: PDFEncodePageOptions = { preset: 'dense' }
+ * ```
+ */
+export interface PDFEncodePageOptions {
+	/** Holds the vision token budget preset the page renders at. */
+	readonly preset?: PDFGridPreset
+	/** Holds the most tokens the page renders at, taking precedence over `preset`. */
+	readonly tokens?: number
+}
+
+/**
  * Configures how `encodePDFPages` renders a PDF's pages for an encoder.
  *
  * @remarks
@@ -3469,21 +3530,66 @@ export interface PDFRenderImagesOptions {
  * `PDF_GRID_PRESET_TOKENS` maps it. Default: `'balanced'`. `tokens` caps each page's tokens and takes
  * precedence over `preset`. Either budget is capped at the encoder's `limit`, and each page renders
  * at a multiple of the encoder's `patch * merge`. `limits` overrides the PDF reader's safety caps.
+ * `pool` supplies an optional `@orkestrel/pdf` worker pool (`createPDFNodeWorker` or
+ * `createPDFWebWorker`) to render in-memory `Uint8Array` sources off the calling thread while
+ * copying source bytes per job, forwarding `limits`, mapping `PDFJobRefusal` to `PDFError`, and
+ * preserving page order; the caller owns and destroys `pool`.
  *
  * @example
  * ```ts
  * const options: PDFEncodePagesOptions = { pages: [0], tokens: 300 }
  * ```
  */
-export interface PDFEncodePagesOptions {
+export interface PDFEncodePagesOptions extends PDFEncodePageOptions {
 	/** Holds the zero-based indices of the pages to encode, in order. */
 	readonly pages?: readonly number[]
-	/** Holds the vision token budget preset each page renders at. */
-	readonly preset?: PDFGridPreset
-	/** Holds the most tokens each page renders at, taking precedence over `preset`. */
-	readonly tokens?: number
 	/** Holds overrides of the PDF reader's safety caps. */
 	readonly limits?: PDFLimitInput
+	/** Holds an optional worker pool for off-thread page rendering of `Uint8Array` sources. */
+	readonly pool?: PDFJobPoolInterface
+}
+
+/**
+ * Configures how `extractPDFPages` extracts text, profiles, and selective page embeddings from a
+ * PDF document.
+ *
+ * @remarks
+ * Inherits `pages`, `preset`, `tokens`, `limits`, and `pool` from `PDFEncodePagesOptions`.
+ * `categories` selects which `PDFPageCategory` values (`'blank'`, `'scanned'`, `'digital'`,
+ * `'mixed'`), as `@orkestrel/pdf`'s `inferPDFPageCategory(profile)` classifies them, receive a
+ * vision `embedding`. Default: all four categories.
+ *
+ * @example
+ * ```ts
+ * const options: PDFExtractPagesOptions = { categories: ['scanned', 'mixed'], preset: 'balanced' }
+ * ```
+ */
+export interface PDFExtractPagesOptions extends PDFEncodePagesOptions {
+	/** Holds the page categories to vision-encode into `embedding`. Default: every category. */
+	readonly categories?: readonly PDFPageCategory[]
+}
+
+/**
+ * Carries one PDF page's extracted reading-order text, drawing profile, and optional vision
+ * embedding returned by `extractPDFPages`.
+ *
+ * @remarks
+ * `text.index` holds the zero-based page index, and `@orkestrel/pdf`'s
+ * `inferPDFPageCategory(profile)` derives the page's category. `embedding` is present when the
+ * derived category is included in `PDFExtractPagesOptions.categories`.
+ *
+ * @example
+ * ```ts
+ * const category = inferPDFPageCategory(content.profile)
+ * ```
+ */
+export interface PDFPageContent {
+	/** Holds the page's zero-based index, point geometry, and reading-order text blocks. */
+	readonly text: PDFTextPage
+	/** Holds the page's glyph, image, path, and coverage profile. */
+	readonly profile: PDFPageProfile
+	/** Holds the page's vision embedding when its derived category was selected for vision encoding. */
+	readonly embedding?: ImageEmbedding
 }
 
 /**
@@ -3977,7 +4083,14 @@ export interface AdvanceCommand extends PredictCommand {
 }
 
 /**
- * Carries the winning token ids and their logits from a multi-step greedy `advance` command.
+ * Carries the winning token ids and their logits from a multi-step greedy `advance` command, plus
+ * the pre-batch delta state on hybrid bases.
+ *
+ * @remarks
+ * `state` holds the pre-batch delta state on hybrid bases when the unrolled device advance path
+ * runs, which a later `restore` uses to rewind on early end tokens or mask transitions. It is
+ * omitted on attention-only bases, when the rolling single-step path runs, and on CPU
+ * `ForwardWorker` advances.
  *
  * @example
  * ```ts
@@ -3989,6 +4102,8 @@ export interface AdvanceResult {
 	readonly ids: Uint32Array<ArrayBuffer>
 	/** Holds the winning logit of each decoded token id, in the same order. */
 	readonly logits: Float32Array<ArrayBuffer>
+	/** Holds the delta blocks' state before the advanced rows, where the base has delta blocks. */
+	readonly state?: DeltaState
 }
 
 /**
@@ -4015,7 +4130,8 @@ export interface SelectForwardInterface extends ForwardInterface {
 	 * readback.
 	 *
 	 * @param command - The sequence, cached row count, token count, and stop check
-	 * @returns The decoded greedy token ids and their winning logits, in generation order
+	 * @returns The decoded greedy token ids and their winning logits, in generation order, plus the
+	 * optional pre-batch delta state on hybrid bases
 	 */
 	advance?(command: AdvanceCommand): Promise<AdvanceResult>
 }
