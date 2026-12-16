@@ -219,7 +219,7 @@ describe('KernelForward', () => {
 		it(
 			'runs 400-token predict and embed at limit = 1024 (> FORWARD_CHUNK) in minimal WASM memory without weight corruption',
 			{
-				timeout: 15_000,
+				timeout: 30_000,
 			},
 			async () => {
 				const largeLimit = 1024

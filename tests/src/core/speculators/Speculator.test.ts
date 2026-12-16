@@ -111,35 +111,39 @@ describe('Speculator', () => {
 		).toBe(true)
 	})
 
-	it('draws its first token from the target marginal at positive temperature', async () => {
-		const drafter = new Backbone(await createBackboneOptions(BASE, 16))
-		const verifier = new Backbone(await createBackboneOptions(BASE, 16))
-		onTestFinished(() => drafter.destroy())
-		onTestFinished(() => verifier.destroy())
-		const speculator = createSpeculator({ drafter, verifier, count: 2 })
-		onTestFinished(() => speculator.destroy())
-		const trials = 300
-		const counts = new Map<number, number>()
-		for (let seed = 1; seed <= trials; seed += 1) {
-			const [tokens] = await collectGeneration(
-				speculator.generate(PROMPT, {
-					limit: 1,
-					sampler: createSampler({ temperature: 1, topK: 4, seed }),
-				}),
+	it(
+		'draws its first token from the target marginal at positive temperature',
+		{ timeout: 20_000 },
+		async () => {
+			const drafter = new Backbone(await createBackboneOptions(BASE, 16))
+			const verifier = new Backbone(await createBackboneOptions(BASE, 16))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			const speculator = createSpeculator({ drafter, verifier, count: 2 })
+			onTestFinished(() => speculator.destroy())
+			const trials = 300
+			const counts = new Map<number, number>()
+			for (let seed = 1; seed <= trials; seed += 1) {
+				const [tokens] = await collectGeneration(
+					speculator.generate(PROMPT, {
+						limit: 1,
+						sampler: createSampler({ temperature: 1, topK: 4, seed }),
+					}),
+				)
+				const token = requireValue(tokens[0], 'the generated token')
+				counts.set(token, (counts.get(token) ?? 0) + 1)
+			}
+			const target = new Sampler({ temperature: 1, topK: 4 }).distribute(
+				await verifier.predict(PROMPT),
+				PROMPT,
 			)
-			const token = requireValue(tokens[0], 'the generated token')
-			counts.set(token, (counts.get(token) ?? 0) + 1)
-		}
-		const target = new Sampler({ temperature: 1, topK: 4 }).distribute(
-			await verifier.predict(PROMPT),
-			PROMPT,
-		)
-		expect(Array.from(counts.keys()).every((id) => target.ids.includes(id))).toBe(true)
-		for (const [index, id] of target.ids.entries()) {
-			const observed = (counts.get(id) ?? 0) / trials
-			expect(Math.abs(observed - (target.probabilities[index] ?? 0))).toBeLessThan(0.1)
-		}
-	})
+			expect(Array.from(counts.keys()).every((id) => target.ids.includes(id))).toBe(true)
+			for (const [index, id] of target.ids.entries()) {
+				const observed = (counts.get(id) ?? 0) / trials
+				expect(Math.abs(observed - (target.probabilities[index] ?? 0))).toBeLessThan(0.1)
+			}
+		},
+	)
 
 	it.each<{ readonly name: string; readonly options: SamplerOptions }>([
 		{

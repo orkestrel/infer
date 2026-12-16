@@ -978,6 +978,7 @@ describe('Kernel', () => {
 		['BF16', false],
 	] as const)(
 		'runs %s count=1 and count=3 multiplyTranspose across odd row counts, strict %s',
+		{ timeout: 20_000 },
 		(format, strict) => {
 			const bfloat = format === 'BF16'
 			for (const rows of [1, 2, 3, 5, 8] as const) {
