@@ -26,6 +26,7 @@ import {
 	encodePNGStream,
 	isImageError,
 	isRaster,
+	readImageDimensions,
 	resizeRasterBicubic,
 } from '@orkestrel/image'
 import type { PDFSourceInput } from '@orkestrel/pdf'
@@ -8734,7 +8735,7 @@ export function emitRoundAway(target: number): readonly number[] {
  * emitQ8_0Quantize().length > 0 // true
  * ```
  */
-export function emitQ8_0Quantize(): readonly number[] {
+export function emitQ8_0Quantize(strict = true): readonly number[] {
 	const locals = MULTIPLY_LOCALS.quantize
 	const opcodes = WASM_OPCODES
 	const simd = WASM_SIMD
@@ -8781,8 +8782,20 @@ export function emitQ8_0Quantize(): readonly number[] {
 				...emitVector(emitGet(locals.source), 64 * half + 16 * part),
 				...emitGet(locals.multiplier),
 				...emitSimd(simd.mul),
-				...emitSet(locals.vector),
-				...emitRoundAway(locals.lanes + part),
+				...(strict
+					? [...emitSet(locals.vector), ...emitRoundAway(locals.lanes + part)]
+					: [
+							...emitSet(locals.vector),
+							...emitGet(locals.vector),
+							...emitGet(locals.vector),
+							...emitWords(0x80000000),
+							...emitSimd(simd.and),
+							...emitWords(0x3effffff),
+							...emitSimd(simd.or),
+							...emitSimd(simd.add),
+							...emitSimd(simd.truncate),
+							...emitSet(locals.lanes + part),
+						]),
 			]),
 			...emitNarrow(16 * half),
 		]),
@@ -13800,6 +13813,7 @@ export function emitMultiplyTranspose(strict: boolean, format: WeightFormat): re
 	const end = 8
 	const col = 9
 	const row = 10
+	const tok = 11
 	const rowBytes = 12
 	const blkPtr = 13
 	const scratch = 15
@@ -13814,11 +13828,36 @@ export function emitMultiplyTranspose(strict: boolean, format: WeightFormat): re
 	const bits = 31
 	const scVec = 32
 	const minVec = 33
-	const declaration = encodeVector([
-		[11, WASM_TYPES.i32],
-		[2, WASM_TYPES.f32],
-		[14, WASM_TYPES.v128],
-	])
+	const fastQuant = !strict && format !== 'F32' && format !== 'BF16'
+	const blkPtr2 = 36
+	const inPtr = 37
+	const dstPtr = 38
+	const inStride = 39
+	const colBytes = 40
+	const scalesLow2 = 41
+	const scalesHigh2 = 42
+	const minsLow2 = 43
+	const minsHigh2 = 44
+	const scale2 = 46
+	const shift2 = 47
+	const w2Base = 48
+	const dy2 = 56
+	const declaration = encodeVector(
+		fastQuant
+			? [
+					[11, WASM_TYPES.i32],
+					[2, WASM_TYPES.f32],
+					[14, WASM_TYPES.v128],
+					[10, WASM_TYPES.i32],
+					[2, WASM_TYPES.f32],
+					[10, WASM_TYPES.v128],
+				]
+			: [
+					[11, WASM_TYPES.i32],
+					[2, WASM_TYPES.f32],
+					[14, WASM_TYPES.v128],
+				],
+	)
 	const q5Mask = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
 	const q6Runs = [0, 1].flatMap((half) =>
 		[0, 1, 2, 3].flatMap((part) => [0, 1].map((quarter) => [half, part, quarter] as const)),
@@ -14077,6 +14116,249 @@ export function emitMultiplyTranspose(strict: boolean, format: WeightFormat): re
 		...emitMultiplyAdd(strict, emitGet(dyLocal), emitGet(wBase), emitGet(accLocal)),
 		...emitSet(accLocal),
 	]
+	const [emitFastSingleScatter, emitFastPairScatter] = [false, true].map((paired) =>
+		[4, 8].map((vecCount) =>
+			Array.from({ length: format === 'Q4_K' ? 8 : format === 'Q6_K' ? 16 : 1 }, (_, subIndex) => {
+				const colOffset =
+					format === 'Q4_K'
+						? 32 * subIndex
+						: format === 'Q6_K'
+							? 128 * (q6Runs[subIndex]?.[0] ?? 0) +
+								32 * (q6Runs[subIndex]?.[1] ?? 0) +
+								16 * (q6Runs[subIndex]?.[2] ?? 0)
+							: 0
+				return [
+					...emitGet(inputArg),
+					...emitGet(row),
+					...emitConstant(2),
+					op.i32Shl,
+					op.i32Add,
+					...emitSet(inPtr),
+					...emitGet(outputArg),
+					...emitOffset(col, colOffset),
+					...emitConstant(2),
+					op.i32Shl,
+					op.i32Add,
+					...emitSet(dstPtr),
+					...emitConstant(0),
+					...emitSet(tok),
+					...emitLoop(
+						[...emitGet(tok), ...emitGet(countArg), op.i32GeS],
+						[
+							...emitGet(inPtr),
+							...emitAccess([op.f32Load], 2, 0),
+							...emitSimd(simd.splat),
+							...emitSet(dyLocal),
+							...(paired
+								? [
+										...emitGet(inPtr),
+										...emitAccess([op.f32Load], 2, 4),
+										...emitSimd(simd.splat),
+										...emitSet(dy2),
+									]
+								: []),
+							...Array.from({ length: vecCount }, (_lane, index) => [
+								...emitGet(dstPtr),
+								...(paired
+									? [
+											...emitGet(dy2),
+											...emitGet(w2Base + index),
+											...emitGet(dyLocal),
+											...emitGet(wBase + index),
+											...emitGet(dstPtr),
+											...emitAccess(emitSimd(simd.load), 2, 16 * index),
+											...emitSimd(simd.madd),
+											...emitSimd(simd.madd),
+										]
+									: [
+											...emitGet(dyLocal),
+											...emitGet(wBase + index),
+											...emitGet(dstPtr),
+											...emitAccess(emitSimd(simd.load), 2, 16 * index),
+											...emitSimd(simd.madd),
+										]),
+								...emitAccess(emitSimd(simd.store), 2, 16 * index),
+							]).flat(),
+							...emitAddress(inPtr, inStride),
+							...emitSet(inPtr),
+							...emitAddress(dstPtr, colBytes),
+							...emitSet(dstPtr),
+							...emitIncrement(tok, 1),
+						],
+					),
+				]
+			}),
+		),
+	)
+	const [dequantQ8OrQ5Ptr0, dequantQ8OrQ5Ptr1] = [blkPtr, blkPtr2].map((ptr) =>
+		format === 'Q8_0'
+			? [
+					...emitHalf(ptr, 0, scratch),
+					...emitSimd(simd.splat),
+					...emitSet(scVec),
+					...emitVector(emitGet(ptr), 2),
+					...emitSet(raw),
+					...emitTransposeWiden16(0, false),
+					...emitVector(emitGet(ptr), 18),
+					...emitSet(raw),
+					...emitTransposeWiden16(4, false),
+				]
+			: [
+					...emitHalf(ptr, 0, scratch),
+					...emitSimd(simd.splat),
+					...emitSet(scVec),
+					...emitGet(ptr),
+					...emitAccess([op.i32Load], 0, 2),
+					...emitSimd(simd.i32Splat),
+					...emitSet(bits),
+					...[0, 1].flatMap((half) => [
+						...emitVector(emitGet(ptr), 6),
+						...(half === 0
+							? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+							: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+						...emitGet(bits),
+						...emitBytes(Array.from({ length: 16 }, (_, lane) => 2 * half + Math.floor(lane / 8))),
+						...emitSimd(simd.swizzle),
+						...emitBytes(q5Mask),
+						...emitSimd(simd.and),
+						...emitBytes(q5Mask),
+						...emitSimd(simd.i8Eq),
+						...emitWords(0x10101010),
+						...emitSimd(simd.and),
+						...emitSimd(simd.or),
+						...emitWords(0x10101010),
+						...emitSimd(simd.i8Sub),
+						...emitSet(raw),
+						...emitTransposeWiden16(4 * half, false),
+					]),
+				],
+	)
+	const [q4kHeaderPtr0, q4kHeaderPtr1] = [
+		[blkPtr, scale, shift, scalesLow, scalesHigh, minsLow, minsHigh] as const,
+		[blkPtr2, scale2, shift2, scalesLow2, scalesHigh2, minsLow2, minsHigh2] as const,
+	].map(([ptr, sc, sh, sLo, sHi, mLo, mHi]) => [
+		...emitHalf(ptr, 0, scratch),
+		...emitSet(sc),
+		...emitHalf(ptr, 2, scratch),
+		...emitSet(sh),
+		...emitGet(ptr),
+		...emitAccess([op.i32Load], 0, 4),
+		...emitConstant(0x3f3f3f3f),
+		op.i32And,
+		...emitSet(sLo),
+		...emitGet(ptr),
+		...emitAccess([op.i32Load], 0, 12),
+		...emitConstant(0x0f0f0f0f),
+		op.i32And,
+		...emitGet(ptr),
+		...emitAccess([op.i32Load], 0, 4),
+		...emitConstant(6),
+		op.i32ShrU,
+		...emitConstant(0x03030303),
+		op.i32And,
+		...emitConstant(4),
+		op.i32Shl,
+		op.i32Or,
+		...emitSet(sHi),
+		...emitGet(ptr),
+		...emitAccess([op.i32Load], 0, 8),
+		...emitConstant(0x3f3f3f3f),
+		op.i32And,
+		...emitSet(mLo),
+		...emitGet(ptr),
+		...emitAccess([op.i32Load], 0, 12),
+		...emitConstant(4),
+		op.i32ShrU,
+		...emitConstant(0x0f0f0f0f),
+		op.i32And,
+		...emitGet(ptr),
+		...emitAccess([op.i32Load], 0, 8),
+		...emitConstant(6),
+		op.i32ShrU,
+		...emitConstant(0x03030303),
+		op.i32And,
+		...emitConstant(4),
+		op.i32Shl,
+		op.i32Or,
+		...emitSet(mHi),
+	])
+	const [q4kChunksPtr0, q4kChunksPtr1] = [
+		[blkPtr, scale, shift, scalesLow, scalesHigh, minsLow, minsHigh] as const,
+		[blkPtr2, scale2, shift2, scalesLow2, scalesHigh2, minsLow2, minsHigh2] as const,
+	].map(([ptr, sc, sh, sLo, sHi, mLo, mHi]) =>
+		[0, 1, 2, 3].flatMap((chunk) =>
+			[0, 1].map((nibble) => {
+				const index = 2 * chunk + nibble
+				return [
+					...emitGet(sc),
+					...emitGet(index < 4 ? sLo : sHi),
+					...emitConstant(8 * (index % 4)),
+					op.i32ShrU,
+					...emitConstant(0xff),
+					op.i32And,
+					op.f32ConvertI32S,
+					op.f32Mul,
+					...emitSimd(simd.splat),
+					...emitSet(scVec),
+					...emitGet(sh),
+					...emitGet(index < 4 ? mLo : mHi),
+					...emitConstant(8 * (index % 4)),
+					op.i32ShrU,
+					...emitConstant(0xff),
+					op.i32And,
+					op.f32ConvertI32S,
+					op.f32Mul,
+					...emitSimd(simd.splat),
+					...emitSet(minVec),
+					...emitVector(emitGet(ptr), 16 + 32 * chunk),
+					...(nibble === 0
+						? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+						: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+					...emitSet(raw),
+					...emitTransposeWiden16(0, true),
+					...emitVector(emitGet(ptr), 16 + 32 * chunk + 16),
+					...(nibble === 0
+						? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+						: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+					...emitSet(raw),
+					...emitTransposeWiden16(4, true),
+				]
+			}),
+		),
+	)
+	const [q6kChunksPtr0, q6kChunksPtr1] = [[blkPtr, scale] as const, [blkPtr2, scale2] as const].map(
+		([ptr, sc]) =>
+			q6Runs.map(([half, part, quarter]) => [
+				...emitGet(sc),
+				...emitGet(ptr),
+				...emitAccess([op.i32Load8S], 0, 192 + 8 * half + 2 * part + quarter),
+				op.f32ConvertI32S,
+				op.f32Mul,
+				...emitSimd(simd.splat),
+				...emitSet(scVec),
+				...emitVector(emitGet(ptr), 64 * half + 32 * (part % 2) + 16 * quarter),
+				...(part < 2
+					? [...emitWords(0x0f0f0f0f), ...emitSimd(simd.and)]
+					: [...emitConstant(4), ...emitSimd(simd.i8ShrU)]),
+				...emitVector(emitGet(ptr), 128 + 32 * half + 16 * quarter),
+				...(part === 0 ? [] : [...emitConstant(2 * part), ...emitSimd(simd.i8ShrU)]),
+				...emitWords(0x03030303),
+				...emitSimd(simd.and),
+				...emitConstant(4),
+				...emitSimd(simd.i8Shl),
+				...emitSimd(simd.or),
+				...emitWords(0x20202020),
+				...emitSimd(simd.i8Sub),
+				...emitSet(raw),
+				...emitTransposeWiden16(0, false),
+			]),
+	)
+	const [copyW4ToW2, copyW8ToW2] = [4, 8].map((vecCount) =>
+		Array.from({ length: vecCount }, (_, index) => [
+			...emitGet(wBase + index),
+			...emitSet(w2Base + index),
+		]).flat(),
+	)
 	const denseRowPass =
 		format === 'F32' || format === 'BF16'
 			? [
@@ -14123,18 +14405,204 @@ export function emitMultiplyTranspose(strict: boolean, format: WeightFormat): re
 					),
 					op.end,
 				]
-			: [
-					...initBlkPtr,
-					...emitConstant(0),
-					...emitSet(row),
-					...emitLoop(
-						[...emitGet(row), ...emitGet(rows), op.i32GeS],
-						[...rowBody, ...advanceBlkPtr, ...emitIncrement(row, 1)],
-					),
-				]
+			: fastQuant
+				? format === 'Q8_0' || format === 'Q5_0'
+					? [
+							...emitGet(countArg),
+							...emitConstant(1),
+							op.i32Eq,
+							op.if,
+							WASM_TYPES.empty,
+							...emitGet(outputArg),
+							...emitGet(col),
+							...emitConstant(2),
+							op.i32Shl,
+							op.i32Add,
+							...emitSet(dstPtr),
+							...Array.from({ length: 8 }, (_, index) => [
+								...emitGet(dstPtr),
+								...emitAccess(emitSimd(simd.load), 2, 16 * index),
+								...emitSet(w2Base + index),
+							]).flat(),
+							...emitGet(inputArg),
+							...emitSet(inPtr),
+							...initBlkPtr,
+							...emitConstant(0),
+							...emitSet(row),
+							...emitLoop(
+								[...emitOffset(row, 2), ...emitGet(rows), op.i32GtS],
+								[
+									...[0, 1].flatMap((stepIdx) => [
+										...emitGet(inPtr),
+										...emitAccess([op.f32Load], 2, 4 * stepIdx),
+										...emitSimd(simd.splat),
+										...emitSet(dyLocal),
+										...(dequantQ8OrQ5Ptr0 ?? []),
+										...advanceBlkPtr,
+										...Array.from({ length: 8 }, (_, index) => [
+											...emitGet(dyLocal),
+											...emitGet(wBase + index),
+											...emitGet(w2Base + index),
+											...emitSimd(simd.madd),
+											...emitSet(w2Base + index),
+										]).flat(),
+									]),
+									...emitIncrement(inPtr, 8),
+									...emitIncrement(row, 2),
+								],
+							),
+							...emitLoop(
+								[...emitGet(row), ...emitGet(rows), op.i32GeS],
+								[
+									...emitGet(inPtr),
+									...emitAccess([op.f32Load], 2, 0),
+									...emitSimd(simd.splat),
+									...emitSet(dyLocal),
+									...(dequantQ8OrQ5Ptr0 ?? []),
+									...advanceBlkPtr,
+									...Array.from({ length: 8 }, (_, index) => [
+										...emitGet(dyLocal),
+										...emitGet(wBase + index),
+										...emitGet(w2Base + index),
+										...emitSimd(simd.madd),
+										...emitSet(w2Base + index),
+									]).flat(),
+									...emitIncrement(inPtr, 4),
+									...emitIncrement(row, 1),
+								],
+							),
+							...Array.from({ length: 8 }, (_, index) => [
+								...emitGet(dstPtr),
+								...emitGet(w2Base + index),
+								...emitAccess(emitSimd(simd.store), 2, 16 * index),
+							]).flat(),
+							op.else,
+							...initBlkPtr,
+							...emitConstant(0),
+							...emitSet(row),
+							...emitLoop(
+								[...emitOffset(row, 2), ...emitGet(rows), op.i32GtS],
+								[
+									...emitAddress(blkPtr, rowBytes),
+									...emitSet(blkPtr2),
+									...(dequantQ8OrQ5Ptr1 ?? []),
+									...(copyW8ToW2 ?? []),
+									...(dequantQ8OrQ5Ptr0 ?? []),
+									...emitAddress(blkPtr2, rowBytes),
+									...emitSet(blkPtr),
+									...(emitFastPairScatter?.[1]?.[0] ?? []),
+									...emitIncrement(row, 2),
+								],
+							),
+							...emitLoop(
+								[...emitGet(row), ...emitGet(rows), op.i32GeS],
+								[
+									...(dequantQ8OrQ5Ptr0 ?? []),
+									...advanceBlkPtr,
+									...(emitFastSingleScatter?.[1]?.[0] ?? []),
+									...emitIncrement(row, 1),
+								],
+							),
+							op.end,
+						]
+					: format === 'Q4_K'
+						? [
+								...initBlkPtr,
+								...emitConstant(0),
+								...emitSet(row),
+								...emitLoop(
+									[...emitOffset(row, 2), ...emitGet(rows), op.i32GtS],
+									[
+										...emitAddress(blkPtr, rowBytes),
+										...emitSet(blkPtr2),
+										...(q4kHeaderPtr0 ?? []),
+										...(q4kHeaderPtr1 ?? []),
+										...Array.from({ length: 8 }, (_, subIndex) => [
+											...(q4kChunksPtr1?.[subIndex] ?? []),
+											...(copyW8ToW2 ?? []),
+											...(q4kChunksPtr0?.[subIndex] ?? []),
+											...(emitFastPairScatter?.[1]?.[subIndex] ?? []),
+										]).flat(),
+										...emitAddress(blkPtr2, rowBytes),
+										...emitSet(blkPtr),
+										...emitIncrement(row, 2),
+									],
+								),
+								...emitLoop(
+									[...emitGet(row), ...emitGet(rows), op.i32GeS],
+									[
+										...(q4kHeaderPtr0 ?? []),
+										...Array.from({ length: 8 }, (_, subIndex) => [
+											...(q4kChunksPtr0?.[subIndex] ?? []),
+											...(emitFastSingleScatter?.[1]?.[subIndex] ?? []),
+										]).flat(),
+										...advanceBlkPtr,
+										...emitIncrement(row, 1),
+									],
+								),
+							]
+						: [
+								...initBlkPtr,
+								...emitConstant(0),
+								...emitSet(row),
+								...emitLoop(
+									[...emitOffset(row, 2), ...emitGet(rows), op.i32GtS],
+									[
+										...emitAddress(blkPtr, rowBytes),
+										...emitSet(blkPtr2),
+										...emitHalf(blkPtr, 208, scratch),
+										...emitSet(scale),
+										...emitHalf(blkPtr2, 208, scratch),
+										...emitSet(scale2),
+										...Array.from({ length: 16 }, (_, subIndex) => [
+											...(q6kChunksPtr1?.[subIndex] ?? []),
+											...(copyW4ToW2 ?? []),
+											...(q6kChunksPtr0?.[subIndex] ?? []),
+											...(emitFastPairScatter?.[0]?.[subIndex] ?? []),
+										]).flat(),
+										...emitAddress(blkPtr2, rowBytes),
+										...emitSet(blkPtr),
+										...emitIncrement(row, 2),
+									],
+								),
+								...emitLoop(
+									[...emitGet(row), ...emitGet(rows), op.i32GeS],
+									[
+										...emitHalf(blkPtr, 208, scratch),
+										...emitSet(scale),
+										...Array.from({ length: 16 }, (_, subIndex) => [
+											...(q6kChunksPtr0?.[subIndex] ?? []),
+											...(emitFastSingleScatter?.[0]?.[subIndex] ?? []),
+										]).flat(),
+										...advanceBlkPtr,
+										...emitIncrement(row, 1),
+									],
+								),
+							]
+				: [
+						...initBlkPtr,
+						...emitConstant(0),
+						...emitSet(row),
+						...emitLoop(
+							[...emitGet(row), ...emitGet(rows), op.i32GeS],
+							[...rowBody, ...advanceBlkPtr, ...emitIncrement(row, 1)],
+						),
+					]
 	const body = [
 		...declaration,
 		...computeRowBytes,
+		...(fastQuant
+			? [
+					...emitGet(6),
+					...emitConstant(2),
+					op.i32Shl,
+					...emitSet(inStride),
+					...emitGet(columns),
+					...emitConstant(2),
+					op.i32Shl,
+					...emitSet(colBytes),
+				]
+			: []),
 		...emitGet(start),
 		...emitSet(col),
 		...emitLoop(
@@ -16224,7 +16692,11 @@ export function buildKernel(strict: boolean, shared: boolean): Uint8Array<ArrayB
 				? emitBlockMultiply(GGUF_BLOCKS.Q6_K, computeActivationBytes('Q6_K', 256), emitQ6_KBlock)
 				: emitFastBlockMultiply('Q6_K', relaxedDot, gemvBase + 3),
 		],
-		['quantizeQ8_0', 4, emitQuantize(32, computeActivationBytes('Q8_0', 32), emitQ8_0Quantize())],
+		[
+			'quantizeQ8_0',
+			4,
+			emitQuantize(32, computeActivationBytes('Q8_0', 32), emitQ8_0Quantize(strict)),
+		],
 		['quantizeQ8_K', 4, emitQuantize(256, computeActivationBytes('Q4_K', 256), emitQ8_KQuantize())],
 	]
 	const internal: ReadonlyArray<readonly [type: number, body: readonly number[]]> = strict
@@ -16967,13 +17439,15 @@ export function normalizeRaster(raster: Raster, projector: Projector): Float32Ar
 	)
 	const plane = raster.width * raster.height
 	const values = new Float32Array(plane * 3)
-	for (let index = 0; index < values.length; index += 1) {
-		const channel = Math.floor(index / plane)
-		const sample = Math.fround((raster.samples[(index - channel * plane) * 3 + channel] ?? 0) / 255)
-		values[index] = Math.fround(
-			Math.fround(sample - Math.fround(projector.mean[channel] ?? 0)) /
-				Math.fround(projector.scale[channel] ?? 1),
-		)
+	const samples = raster.samples
+	for (let channel = 0; channel < 3; channel += 1) {
+		const mean = Math.fround(projector.mean[channel] ?? 0)
+		const scale = Math.fround(projector.scale[channel] ?? 1)
+		const base = channel * plane
+		for (let pixel = 0; pixel < plane; pixel += 1) {
+			const sample = Math.fround((samples[pixel * 3 + channel] ?? 0) / 255)
+			values[base + pixel] = Math.fround(Math.fround(sample - mean) / scale)
+		}
 	}
 	return values
 }
@@ -21725,13 +22199,19 @@ export function computeRotaryTable(
 ): Float64Array<ArrayBuffer> {
 	const { theta, rotary } = architecture
 	const half = rotary / 2
-	return Float64Array.from({ length: limit * rotary }, (_, slot) => {
-		const index = Math.floor(slot / 2)
-		const position = Math.floor(index / half)
-		const pair = index - position * half
-		const angle = position / Math.pow(theta, (2 * pair) / rotary)
-		return slot % 2 === 0 ? Math.cos(angle) : Math.sin(angle)
-	})
+	const divisors = Float64Array.from({ length: half }, (_, pair) =>
+		Math.pow(theta, (2 * pair) / rotary),
+	)
+	const table = new Float64Array(limit * rotary)
+	for (let position = 0; position < limit; position += 1) {
+		const base = position * rotary
+		for (let pair = 0; pair < half; pair += 1) {
+			const angle = position / (divisors[pair] ?? 1)
+			table[base + 2 * pair] = Math.cos(angle)
+			table[base + 2 * pair + 1] = Math.sin(angle)
+		}
+	}
+	return table
 }
 
 /**
@@ -25034,41 +25514,84 @@ export async function encodeImages(
 	signal?: AbortSignal,
 	decoder?: ImageDecodeHandler,
 ): Promise<readonly ImageEmbedding[]> {
-	const texts = messages.flatMap((message) =>
-		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
-	)
-	const decoded = texts.map(({ text }) => decodeBase64(text))
-	const faults = texts.flatMap(({ message, index }, position) =>
-		decoded[position] === undefined ? [{ message, index }] : [],
-	)
-	checkFaults(
-		[
+	const attached: unknown = Object.getOwnPropertyDescriptor(
+		messages,
+		Symbol.for('@orkestrel/infer.decodedImages'),
+	)?.value
+	const predecoded =
+		Array.isArray(attached) &&
+		attached.every((entry): entry is Uint8Array => entry instanceof Uint8Array)
+			? attached
+			: undefined
+	const texts =
+		predecoded === undefined
+			? messages.flatMap((message) =>
+					(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
+				)
+			: []
+	const decoded = predecoded ?? texts.map(({ text }) => decodeBase64(text))
+	if (predecoded === undefined) {
+		const faults = texts.flatMap(({ message, index }, position) =>
+			decoded[position] === undefined ? [{ message, index }] : [],
+		)
+		checkFaults(
 			[
-				{ images: faults },
-				faults.length === 0,
-				`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
+				[
+					{ images: faults },
+					faults.length === 0,
+					`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
+				],
 			],
-		],
-		(named) => `An infer provider refuses its request: ${named}.`,
-	)
+			(named) => `An infer provider refuses its request: ${named}.`,
+		)
+	}
+	for (const bytes of decoded) {
+		if (bytes === undefined) continue
+		if (decoder !== undefined) checkSignal(signal, 'The image encode')
+		try {
+			const { format, width, height } = readImageDimensions(bytes)
+			if (decoder === undefined && format !== 'png' && format !== 'jpeg') continue
+			const grid = computeImageGrid(width, height, encoder.projector)
+			const tokens = grid.columns * grid.rows
+			checkFaults(
+				[
+					[
+						{ tokens, limit: encoder.limit },
+						tokens <= encoder.limit,
+						`the image takes ${tokens} tokens, more than the limit of ${encoder.limit}`,
+					],
+				],
+				(named) => `An encoder refuses the image: ${named}.`,
+			)
+		} catch (error) {
+			if (isInferError(error)) throw error
+			if (isImageError(error)) {
+				if (decoder !== undefined) continue
+				throw new InferError(error.message, {
+					code:
+						error.code === 'ABORT' ? 'ABORT' : error.code === 'ARGUMENT' ? 'ARGUMENT' : 'FORMAT',
+					...(error.context === undefined ? {} : { context: error.context }),
+					cause: error,
+				})
+			}
+			throw error
+		}
+	}
 	const tensors: ImageTensor[] = []
 	for (const bytes of decoded) {
 		if (bytes === undefined) continue
 		try {
-			if (decoder === undefined) {
-				tensors.push(
-					prepareImage(
-						createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode(),
-						encoder.projector,
-					),
-				)
-				continue
-			}
-			checkSignal(signal, 'The image encode')
-			const raster = await decoder(bytes, signal)
-			checkSignal(signal, 'The image encode')
-			tensors.push(prepareImage(raster, encoder.projector))
+			if (decoder !== undefined) checkSignal(signal, 'The image encode')
+			const raster =
+				decoder === undefined
+					? createRasterDecoder(bytes, { png: { checksum: false, strict: false } }).decode()
+					: await decoder(bytes, signal)
+			if (decoder !== undefined) checkSignal(signal, 'The image encode')
+			const tensor = prepareImage(raster, encoder.projector)
+			checkEncoderImage(tensor, encoder.projector, encoder.limit)
+			tensors.push(tensor)
 		} catch (error) {
+			if (isInferError(error)) throw error
 			if (isImageError(error)) {
 				throw new InferError(error.message, {
 					code:
@@ -25080,7 +25603,6 @@ export async function encodeImages(
 			throw error
 		}
 	}
-	for (const tensor of tensors) checkEncoderImage(tensor, encoder.projector, encoder.limit)
 	const embeddings: ImageEmbedding[] = []
 	for (const tensor of tensors) embeddings.push(await encoder.encode(tensor, signal))
 	return embeddings

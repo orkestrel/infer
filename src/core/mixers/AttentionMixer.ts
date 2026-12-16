@@ -71,7 +71,7 @@ export class AttentionMixer implements MixerInterface {
 	readonly #executor: ExecutorInterface
 	readonly #weights: WeightLayout
 	readonly #layout: MemoryLayout
-	readonly #rotary: Float64Array
+	#rotary: Float64Array
 	readonly #axes: readonly number[]
 	readonly #view: Float32Array
 	readonly #memoryF64: Float64Array
@@ -142,7 +142,7 @@ export class AttentionMixer implements MixerInterface {
 		this.#executor = executor
 		this.#weights = weights
 		this.#layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
-		this.#rotary = computeRotaryTable(context.architecture, context.limit)
+		this.#rotary = new Float64Array(0)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#view = new Float32Array(context.memory.buffer)
 		this.#memoryF64 = new Float64Array(context.memory.buffer)
@@ -172,6 +172,20 @@ export class AttentionMixer implements MixerInterface {
 	): void {
 		const [block, cache] = this.#read(layer)
 		this.#check(count, positions)
+		const needed =
+			positions === undefined
+				? past + count
+				: positions.reduce(
+						(best, position) =>
+							Math.max(
+								best,
+								(position[0] ?? 0) + 1,
+								(position[1] ?? 0) + 1,
+								(position[2] ?? 0) + 1,
+							),
+						past + count,
+					)
+		this.#ensureRotary(needed)
 		const { architecture, strict } = this.#context
 		const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
 		const { gated, interleaved, normed } = ARCHITECTURE_FAMILIES[family]
@@ -299,103 +313,159 @@ export class AttentionMixer implements MixerInterface {
 		const canRotateWasm =
 			this.#executor.rotate !== undefined &&
 			this.#layout.quantized + ropeBytes <= this.#layout.weights
+		const canNormalizeWasm =
+			canRotateWasm &&
+			qNormPatch === undefined &&
+			kNormPatch === undefined &&
+			this.#executor.normalize !== undefined
 		const canGateWasm =
 			canRotateWasm &&
 			this.#executor.copy !== undefined &&
 			this.#executor.modulate !== undefined &&
-			(!normed ||
-				(qNormPatch === undefined &&
-					kNormPatch === undefined &&
-					this.#executor.normalize !== undefined))
+			(!normed || canNormalizeWasm)
 		const pinned =
 			canRotateWasm &&
 			this.#layout.quantized + this.#scratch(block, count) + alignedRope <= this.#layout.weights
-		if (
-			(gated && !canGateWasm) ||
-			!canRotateWasm ||
-			(normed &&
-				(qNormPatch !== undefined ||
-					kNormPatch !== undefined ||
-					this.#executor.normalize === undefined))
-		) {
+		if ((gated && !canGateWasm) || !canRotateWasm || (normed && !canNormalizeWasm)) {
 			this.#executor.execute?.()
 		}
-		for (let token = 0; token < count; token += 1) {
-			const row = activations + projected + token * projection
+		const commandsPerToken = (gated ? (queries > 1 ? 2 : 1) : 0) + (normed ? 2 : 0)
+		const coalescedCommands =
+			(gated ? queries + (queries > 1 ? queries - 1 : 0) : 0) + (normed ? queries + groups : 0)
+		if (
+			count > 1 &&
+			canRotateWasm &&
+			(!gated || canGateWasm) &&
+			(!normed || canNormalizeWasm) &&
+			commandsPerToken > 0 &&
+			coalescedCommands < count * commandsPerToken
+		) {
 			if (gated) {
-				if (canGateWasm) {
+				for (let q = 0; q < queries; q += 1) {
 					this.#executor.copy?.({
-						source: row + head,
-						target: activations + gates + token * width,
+						source: activations + projected + head + q * 2 * head,
+						target: activations + gates + q * head,
 						width: head,
-						count: queries,
-						stride: 2 * head,
-						pitch: head,
+						count,
+						stride: projection,
+						pitch: width,
 					})
-					if (queries > 1) {
-						this.#executor.copy?.({
-							source: row + 2 * head,
-							target: row + head,
-							width: head,
-							count: queries - 1,
-							stride: 2 * head,
-							pitch: head,
-						})
-					}
-				} else {
-					this.#gate(row, activations + gates + token * width, strict)
+				}
+				for (let q = 1; q < queries; q += 1) {
+					this.#executor.copy?.({
+						source: activations + projected + q * 2 * head,
+						target: activations + projected + q * head,
+						width: head,
+						count,
+						stride: projection,
+						pitch: projection,
+					})
 				}
 			}
 			if (normed) {
-				if (qNormPatch !== undefined) {
-					this.#normalizeOverride(qNormPatch.values, row, row, queries, head, epsilon)
-				} else if (this.#executor.normalize !== undefined) {
-					this.#executor.normalize({
+				for (let q = 0; q < queries; q += 1) {
+					this.#executor.normalize?.({
 						gain: block.query ?? 0,
-						source: row,
-						target: row,
-						rows: queries,
+						source: activations + projected + q * head,
+						target: activations + projected + q * head,
+						rows: count,
 						width: head,
+						stride: projection,
+						spacing: projection,
 						epsilon,
 					})
-				} else {
-					writeNormedRows(view, (block.query ?? 0) / 4, row, row, queries, head, epsilon)
 				}
-				if (kNormPatch !== undefined) {
-					this.#normalizeOverride(
-						kNormPatch.values,
-						row + keyed,
-						row + keyed,
-						groups,
-						head,
-						epsilon,
-					)
-				} else if (this.#executor.normalize !== undefined) {
-					this.#executor.normalize({
+				for (let g = 0; g < groups; g += 1) {
+					this.#executor.normalize?.({
 						gain: block.key ?? 0,
-						source: row + keyed,
-						target: row + keyed,
-						rows: groups,
+						source: activations + projected + keyed + g * head,
+						target: activations + projected + keyed + g * head,
+						rows: count,
 						width: head,
+						stride: projection,
+						spacing: projection,
 						epsilon,
 					})
-				} else {
-					writeNormedRows(
-						view,
-						(block.key ?? 0) / 4,
-						row + keyed,
-						row + keyed,
-						groups,
-						head,
-						epsilon,
-					)
 				}
 			}
-			if (!canRotateWasm) {
-				const slot = past + token
-				const position = positions?.[token] ?? [slot, slot, slot]
-				this.#rotate(row, queries, position)
-				this.#rotate(row + keyed, groups, position)
+		} else {
+			for (let token = 0; token < count; token += 1) {
+				const row = activations + projected + token * projection
+				if (gated) {
+					if (canGateWasm) {
+						this.#executor.copy?.({
+							source: row + head,
+							target: activations + gates + token * width,
+							width: head,
+							count: queries,
+							stride: 2 * head,
+							pitch: head,
+						})
+						if (queries > 1) {
+							this.#executor.copy?.({
+								source: row + 2 * head,
+								target: row + head,
+								width: head,
+								count: queries - 1,
+								stride: 2 * head,
+								pitch: head,
+							})
+						}
+					} else {
+						this.#gate(row, activations + gates + token * width, strict)
+					}
+				}
+				if (normed) {
+					if (qNormPatch !== undefined) {
+						this.#normalizeOverride(qNormPatch.values, row, row, queries, head, epsilon)
+					} else if (this.#executor.normalize !== undefined) {
+						this.#executor.normalize({
+							gain: block.query ?? 0,
+							source: row,
+							target: row,
+							rows: queries,
+							width: head,
+							epsilon,
+						})
+					} else {
+						writeNormedRows(view, (block.query ?? 0) / 4, row, row, queries, head, epsilon)
+					}
+					if (kNormPatch !== undefined) {
+						this.#normalizeOverride(
+							kNormPatch.values,
+							row + keyed,
+							row + keyed,
+							groups,
+							head,
+							epsilon,
+						)
+					} else if (this.#executor.normalize !== undefined) {
+						this.#executor.normalize({
+							gain: block.key ?? 0,
+							source: row + keyed,
+							target: row + keyed,
+							rows: groups,
+							width: head,
+							epsilon,
+						})
+					} else {
+						writeNormedRows(
+							view,
+							(block.key ?? 0) / 4,
+							row + keyed,
+							row + keyed,
+							groups,
+							head,
+							epsilon,
+						)
+					}
+				}
+				if (!canRotateWasm) {
+					const slot = past + token
+					const position = positions?.[token] ?? [slot, slot, slot]
+					this.#rotate(row, queries, position)
+					this.#rotate(row + keyed, groups, position)
+				}
 			}
 		}
 		if (canRotateWasm) {
@@ -735,5 +805,16 @@ export class AttentionMixer implements MixerInterface {
 			view[start] = first * cosine - second * sine
 			view[partner] = second * cosine + first * sine
 		}
+	}
+
+	// Grows the CPU rotary cos/sin table lazily in power-of-two chunks up to `context.limit`.
+	#ensureRotary(needed: number): void {
+		const { architecture, limit } = this.#context
+		if (architecture.rotary <= 0) return
+		const current = this.#rotary.length / architecture.rotary
+		if (needed <= current) return
+		const target = Math.min(limit, Math.max(2048, 2 ** Math.ceil(Math.log2(Math.max(1, needed)))))
+		if (target <= current) return
+		this.#rotary = computeRotaryTable(architecture, target)
 	}
 }

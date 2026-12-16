@@ -8,6 +8,7 @@ import {
 	computeMemoryLayout,
 	computeProjection,
 	computeRotaryAxes,
+	computeRotaryTable,
 	DeltaMixer,
 	readGGUFHeader,
 	Section,
@@ -781,5 +782,147 @@ describe('AttentionMixer', () => {
 				),
 			),
 		).toBe(true)
+	})
+
+	it('coalesces gated and normed copy and normalize commands across multi-row passes to exact strict bits', async () => {
+		const count = 16
+		const limit = 32
+		const batch = await createBackboneOptions(HYBRID, limit)
+		onTestFinished(() => batch.executor.destroy())
+		const seq = await createBackboneOptions(HYBRID, limit)
+		onTestFinished(() => seq.executor.destroy())
+		const names: string[] = []
+		const inner = batch.executor
+		const batchMixer = new AttentionMixer({
+			...pickMixerOptions(batch),
+			executor: {
+				shared: inner.shared,
+				start: async (context) => inner.start(context),
+				multiply: (command) => inner.multiply(command),
+				attend: (command) => inner.attend(command),
+				gate: (command) => inner.gate(command),
+				convolve: (command) => inner.convolve(command),
+				recur: (command) => inner.recur(command),
+				normalize: (command) => {
+					names.push('normalize')
+					inner.normalize?.(command)
+				},
+				rotate: (command) => {
+					names.push('rotate')
+					inner.rotate?.(command)
+				},
+				copy: (command) => {
+					names.push('copy')
+					inner.copy?.(command)
+				},
+				modulate: (command) => {
+					names.push('modulate')
+					inner.modulate?.(command)
+				},
+				execute: () => inner.execute?.(),
+				destroy: async () => inner.destroy(),
+			},
+		})
+		const seqMixer = new AttentionMixer(pickMixerOptions(seq))
+		const layout = computeMemoryLayout(TINY_HYBRID_ARCHITECTURE, limit)
+		const dim = TINY_HYBRID_ARCHITECTURE.dimension
+		const input = Float32Array.from({ length: count * dim }, (_, i) => Math.sin(i * 0.37 + 1))
+		new Float32Array(batch.context.memory.buffer).set(input, layout.activations + layout.residual)
+		batchMixer.mix(3, count, 0)
+		const { queries, groups } = TINY_HYBRID_ARCHITECTURE
+		const gateNormCommands = names.filter((name) => name === 'copy' || name === 'normalize')
+		expect(gateNormCommands.length).toBeLessThanOrEqual(
+			3 + queries + (queries - 1) + queries + groups,
+		)
+		const batchOut = readRegion(
+			batch.context.memory,
+			layout.activations + layout.normed,
+			count * dim,
+		)
+		const seqOut = new Float32Array(count * dim)
+		for (let t = 0; t < count; t += 1) {
+			new Float32Array(seq.context.memory.buffer).set(
+				input.subarray(t * dim, (t + 1) * dim),
+				layout.activations + layout.residual,
+			)
+			seqMixer.mix(3, 1, t)
+			seqOut.set(readRegion(seq.context.memory, layout.activations + layout.normed, dim), t * dim)
+		}
+		expect(matchesBits(batchOut, seqOut)).toBe(true)
+	})
+
+	it('grows the CPU rotary table lazily across 2048-position chunks to exact eager computeRotaryTable bits', async () => {
+		const limit = 4096
+		const arch = {
+			...TINY_ARCHITECTURE,
+			rotary: 16,
+			head: 16,
+			queries: 2,
+			groups: 1,
+		}
+		const layout = computeMemoryLayout(arch, limit)
+		const words = layout.activations + limit * computeProjection(arch) + 4096
+		const memory = new WebAssembly.Memory({
+			initial: Math.ceil((words * 4) / 65_536),
+			maximum: Math.ceil((words * 4) / 65_536),
+		})
+		const mixer = new AttentionMixer({
+			context: { memory, strict: true, architecture: arch, limit },
+			executor: {
+				shared: false,
+				start: async () => undefined,
+				multiply: () => undefined,
+				attend: () => undefined,
+				gate: () => undefined,
+				convolve: () => undefined,
+				recur: () => undefined,
+				destroy: async () => undefined,
+			},
+			weights: {
+				embedding: { offset: layout.weights, format: 'F32', rows: arch.vocabulary },
+				blocks: [
+					{
+						mixer: 'attention',
+						attention: layout.weights,
+						projection: [{ offset: layout.weights, format: 'F32', rows: 64 }],
+						output: { offset: layout.weights, format: 'F32', rows: arch.dimension },
+						feedforward: layout.weights,
+						gate: [{ offset: layout.weights, format: 'F32', rows: arch.width }],
+						down: { offset: layout.weights, format: 'F32', rows: arch.dimension },
+					},
+				],
+				norm: layout.weights,
+				length: words * 4,
+			},
+		})
+		const projectedBase = layout.activations + layout.projected
+		const floats = new Float32Array(memory.buffer)
+		const sample = Float32Array.from({ length: computeProjection(arch) }, (_, i) =>
+			Math.fround(Math.sin(i * 0.5 + 1)),
+		)
+		const pos = 2050
+		const eagerTable = computeRotaryTable(arch, limit)
+		const expectedQ = new Float32Array(sample.subarray(0, arch.queries * arch.head))
+		const half = arch.rotary / 2
+		for (let headIdx = 0; headIdx < arch.queries; headIdx += 1) {
+			for (let pair = 0; pair < half; pair += 1) {
+				const angle = 2 * (pos * half + pair)
+				const cos = eagerTable[angle] ?? 0
+				const sin = eagerTable[angle + 1] ?? 0
+				const s = headIdx * arch.head + 2 * pair
+				const first = expectedQ[s] ?? 0
+				const second = expectedQ[s + 1] ?? 0
+				expectedQ[s] = first * cos - second * sin
+				expectedQ[s + 1] = second * cos + first * sin
+			}
+		}
+		floats.set(sample, projectedBase)
+		mixer.mix(0, 1, 0, [[0, 0, 0]])
+		floats.set(sample, projectedBase)
+		mixer.mix(0, 1, 0, [[pos, pos, pos]])
+		const actualQ = readRegion(memory, projectedBase, arch.queries * arch.head)
+		expect(matchesBits(actualQ, expectedQ)).toBe(true)
+		expect(eagerTable[2 * (pos * half) + 0]).toBe(Math.cos(pos))
+		expect(eagerTable[2 * (pos * half) + 1]).toBe(Math.sin(pos))
 	})
 })

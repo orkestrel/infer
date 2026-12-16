@@ -5747,6 +5747,8 @@ export function createSelectionForward(inner: KernelForward): {
 			predict: (command: PredictCommand) => inner.predict(command),
 			prefill: (command: PredictCommand) => inner.prefill(command),
 			restore: (command: RestoreCommand) => inner.restore(command),
+			save: (command: SaveCommand) => inner.save(command),
+			load: (command: LoadCommand) => inner.load(command),
 			adapt: (command: AdaptCommand) => inner.adapt(command),
 			section: (command) => inner.section(command),
 			select: async (command: SelectCommand): Promise<SelectResult> => {

@@ -404,7 +404,7 @@ export class InferProvider implements ProviderInterface {
 				: undefined
 		const idDriven = idDrivenFormat || idDrivenTemplate
 		const singleSpanOpen = spanMask !== undefined && spanMask.open.length === 1
-		this.#admit(messages, framed.text, framed.literal)
+		const decodedImages = this.#admit(messages, framed.text, framed.literal)
 		const deadline =
 			this.#timeout === undefined
 				? undefined
@@ -412,7 +412,7 @@ export class InferProvider implements ProviderInterface {
 		deadline?.start()
 		const active = deadline === undefined ? signal : AbortSignal.any([signal, deadline.signal])
 		try {
-			const embeddings = await this.#encode(messages, active)
+			const embeddings = await this.#encode(messages, active, decodedImages)
 			// An encoder reads the signal between its blocks, so an abort in the last one resolves.
 			if (embeddings.length > 0 && active.aborted) throw new ProviderAbortError({ content: '' })
 			const built = buildImageSequence(tokenizer, framed.text, embeddings, framed.literal)
@@ -597,17 +597,23 @@ export class InferProvider implements ProviderInterface {
 		}
 	}
 
-	// Refuses, before any image encodes, what the prompt of the images' grids refuses. It leaves an
-	// image `encodeImages` refuses to that call, which refuses it before its first encode.
-	#admit(messages: readonly Message[], text: string, literal: readonly TextRange[]): void {
+	// Refuses, before any image encodes, what the prompt of the images' grids refuses, and returns
+	// the decoded byte buffers for #encode to reuse. It leaves an image `encodeImages` refuses to
+	// that call, which refuses it before its first encode.
+	#admit(
+		messages: readonly Message[],
+		text: string,
+		literal: readonly TextRange[],
+	): readonly Uint8Array[] | undefined {
 		const encoder = this.#encoder
-		if (encoder === undefined) return
+		if (encoder === undefined) return undefined
 		const images = messages.flatMap((message) => message.images ?? [])
 		const files = images.flatMap((image) => {
 			const bytes = decodeBase64(image)
 			return bytes === undefined ? [] : [bytes]
 		})
-		if (images.length === 0 || files.length < images.length) return
+		if (images.length === 0) return []
+		if (files.length < images.length) return undefined
 		const grids = files.map((file) => {
 			try {
 				const { format, width, height } = readImageDimensions(file)
@@ -629,7 +635,7 @@ export class InferProvider implements ProviderInterface {
 				throw error
 			}
 		})
-		if (grids.some(({ columns, rows }) => columns * rows > encoder.limit)) return
+		if (grids.some(({ columns, rows }) => columns * rows > encoder.limit)) return files
 		const { architecture, digest, limit, tokenizer } = this.#backbone
 		// The sequence's tags and rows depend on each image's grid alone, not on its embedding rows.
 		const built = buildImageSequence(
@@ -640,17 +646,26 @@ export class InferProvider implements ProviderInterface {
 		)
 		const sequence = this.#truncate ? truncateSequence(built, limit - 1) : built
 		checkGeneration(sequence, {}, architecture, limit)
+		return files
 	}
 
 	// Encodes the conversation's images, turning an abort during the encodes into the provider's abort.
 	async #encode(
 		messages: readonly Message[],
 		signal: AbortSignal,
+		decoded?: readonly Uint8Array[],
 	): Promise<readonly ImageEmbedding[]> {
 		const encoder = this.#encoder
 		if (encoder === undefined) return []
+		if (decoded !== undefined && decoded.length === 0) return []
+		const input =
+			decoded === undefined
+				? messages
+				: Object.defineProperty([...messages], Symbol.for('@orkestrel/infer.decodedImages'), {
+						value: decoded,
+					})
 		try {
-			return await encodeImages(messages, encoder, signal, this.#decoder)
+			return await encodeImages(input, encoder, signal, this.#decoder)
 		} catch (error) {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(

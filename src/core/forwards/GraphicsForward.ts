@@ -1074,6 +1074,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return this.#cut(adjustSelectLogits(row, command), k)
 	}
 
+	// Returns a reusable host upload scratch view of at least `words` 32-bit elements.
+	#reserveBitsetUpload(words: number): Uint32Array<ArrayBuffer> {
+		const scratch =
+			this.#bitsetUpload !== undefined && this.#bitsetUpload.length >= words
+				? this.#bitsetUpload
+				: (this.#bitsetUpload = new Uint32Array(words))
+		return scratch.length === words ? scratch : scratch.subarray(0, words)
+	}
+
 	// Allocates and copies a `+1` zero-padded bitset upload word view so `multiplyBitset` safely reads `wordIdx + 1`.
 	async #prepareBitsetPlan(
 		bitset: Uint32Array,
@@ -1086,10 +1095,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const words = Math.ceil(vocabulary / 32)
 		const size = words + 1
 		const bitsetState = await this.#ensureBitset(size)
-		const upload =
-			this.#bitsetUpload !== undefined && this.#bitsetUpload.length === size
-				? this.#bitsetUpload
-				: (this.#bitsetUpload = new Uint32Array(size))
+		const upload = this.#reserveBitsetUpload(size)
 		upload.set(bitset.subarray(0, words))
 		upload[words] = 0
 		return { ...bitsetState, words: upload }
@@ -3077,7 +3083,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const bitsetWordsTotal = bitsetReadoutCount * neededBitsetWords
 			const bitsetBuffer =
 				bitsetWordsTotal > 0 ? this.#ensureBitsetBuffer(bitsetWordsTotal) : undefined
-			const packedBitsets = bitsetWordsTotal > 0 ? new Uint32Array(bitsetWordsTotal) : undefined
+			const packedBitsets =
+				bitsetWordsTotal > 0 ? this.#reserveBitsetUpload(bitsetWordsTotal) : undefined
 			if (packedBitsets !== undefined) {
 				for (const entry of readouts) {
 					if (entry.bitset !== undefined && entry.bitsetOffset !== undefined) {

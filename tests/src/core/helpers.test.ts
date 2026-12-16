@@ -666,7 +666,7 @@ import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
 import { MAX_TIMEOUT_MS } from '@orkestrel/timeout'
 import { decodeBase64, encodeBase64, encodeHex } from '@orkestrel/codec'
-import { createPNGDecoder } from '@orkestrel/image'
+import { createPNGDecoder, createPNGEncoder } from '@orkestrel/image'
 import {
 	computePDFGrid,
 	createPDFDocument,
@@ -8895,6 +8895,52 @@ describe('encodeImages', () => {
 				encoder,
 			),
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(recording.multiplies.count).toBe(0)
+	})
+
+	it('checks image header limits before decoding any earlier image pixels', async () => {
+		const side = IMAGE_CHAT_PROJECTOR.patch * IMAGE_CHAT_PROJECTOR.merge
+		const tiny = createPNGEncoder({
+			width: side,
+			height: side,
+			samples: new Uint8Array(side * side * 3),
+		}).encode()
+		const tinyBase64 = encodeBase64(tiny)
+		const paletteBase64 = palette.slice(palette.indexOf(',') + 1)
+		const grid = prepareImage(
+			createPNGDecoder(readPNGFixture(palette), { checksum: false, strict: false }).decode(),
+			IMAGE_CHAT_PROJECTOR,
+		).grid
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const encoder = await createEncoder(
+			new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)),
+			{
+				executor: recording.executor,
+				strict: true,
+				limit: grid.columns * grid.rows - 1,
+			},
+		)
+		onTestFinished(() => encoder.destroy())
+		const calls = createRecorder<readonly [bytes: Uint8Array]>()
+		await expect(
+			encodeImages(
+				[
+					{
+						id: 'm1',
+						role: 'user',
+						content: 'a',
+						images: [tinyBase64, paletteBase64],
+					},
+				],
+				encoder,
+				undefined,
+				(bytes) => {
+					calls.handler(bytes)
+					return createPNGDecoder(bytes, { checksum: false, strict: false }).decode()
+				},
+			),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+		expect(calls.calls.length).toBe(0)
 		expect(recording.multiplies.count).toBe(0)
 	})
 })

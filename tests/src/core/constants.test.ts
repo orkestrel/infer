@@ -1346,7 +1346,8 @@ describe('ring and skinny constants', () => {
 			THREAD_OPCODES.copy,
 			THREAD_OPCODES.ring,
 			THREAD_OPCODES.modulate,
-		]).toStrictEqual([26, 27, 28, 29, 30, 31, 32])
+			THREAD_OPCODES.scatterExperts,
+		]).toStrictEqual([26, 27, 28, 29, 30, 31, 32, 33])
 		expect(new Set(Object.values(THREAD_OPCODES)).size).toBe(Object.keys(THREAD_OPCODES).length)
 	})
 

@@ -2308,11 +2308,16 @@ describe('ThreadExecutor', () => {
 			executor.unit(scaling)
 			expect(record.opcodes).toStrictEqual([])
 			executor.experts(command)
-			expect(record.opcodes).toStrictEqual([THREAD_OPCODES.unit, THREAD_OPCODES.experts])
+			expect(record.opcodes).toStrictEqual([
+				THREAD_OPCODES.unit,
+				THREAD_OPCODES.experts,
+				THREAD_OPCODES.scatterExperts,
+			])
 			executor.unit(scaling)
 			expect(record.opcodes).toStrictEqual([
 				THREAD_OPCODES.unit,
 				THREAD_OPCODES.experts,
+				THREAD_OPCODES.scatterExperts,
 				THREAD_OPCODES.unit,
 			])
 		})
@@ -2518,6 +2523,189 @@ describe('ThreadExecutor', () => {
 				matchesBits(
 					readRegion(threadCtx.memory, layout.activations + gate, length),
 					readRegion(serialCtx.memory, layout.activations + gate, length),
+				),
+			).toBe(true)
+		},
+	)
+
+	it.each([
+		[64, 64, 0],
+		[64, 68, 1],
+	] as const)(
+		'runs multiplyTranspose inline at %s x %s for slabs up to 4096 elements and dispatches larger slabs',
+		async (rows, columns, expectedWaits) => {
+			const limit = 1024
+			const threadCtx = createContext({ shared: true, limit })
+			const serialCtx = createContext({ shared: false, limit })
+			const layout = computeMemoryLayout(TEST_ARCHITECTURE, limit)
+			const input = 0
+			const output = 256
+			for (const memory of [threadCtx.memory, serialCtx.memory]) {
+				const floats = new Float32Array(memory.buffer)
+				for (let i = 0; i < rows * columns; i += 1) {
+					floats[layout.weights / 4 + i] = Math.fround(((i % 13) - 6) * 0.1)
+				}
+				for (let r = 0; r < rows; r += 1) {
+					floats[layout.activations + input + r] = Math.fround(((r % 7) - 3) * 0.25)
+				}
+			}
+			const recorded: { waitCount: number; instance?: WebAssembly.Instance } = { waitCount: 0 }
+			const threadExec = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					recorded.instance = new WebAssembly.Instance(
+						requireValue(threadCtx.module, 'the compiled kernel'),
+						{ env: { memory: threadCtx.memory, exp: Math.exp } },
+					)
+					Atomics.store(new Int32Array(setup.control), CONTROL_SLOTS.ready, 4)
+				},
+				wait: (control) => {
+					recorded.waitCount += 1
+					const active = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(requireValue(recorded.instance, 'the worker instance'), name)
+					for (let worker = 0; worker < active; worker += 1) {
+						share(
+							...values,
+							Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+							Atomics.load(control, CONTROL_SLOTS.bounds + worker + 1),
+						)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, active)
+				},
+				destroy: async () => undefined,
+			})
+			const serialExec = new SerialExecutor()
+			onTestFinished(async () => {
+				await threadExec.destroy()
+				await serialExec.destroy()
+			})
+			await threadExec.start(threadCtx)
+			await serialExec.start(serialCtx)
+			const command = {
+				weight: layout.weights,
+				format: 'F32' as const,
+				rows,
+				columns,
+				input,
+				output,
+				stride: columns,
+				count: 1,
+			}
+			threadExec.multiplyTranspose(command)
+			serialExec.multiplyTranspose(command)
+			expect(recorded.waitCount).toBe(expectedWaits)
+			expect(
+				matchesBits(
+					readRegion(threadCtx.memory, layout.activations + output, columns),
+					readRegion(serialCtx.memory, layout.activations + output, columns),
+				),
+			).toBe(true)
+		},
+	)
+
+	it.each([1, 4] as const)(
+		'runs experts scatter inline at count %s for one token and dispatches scatterExperts across threads for multiple tokens',
+		async (count) => {
+			const limit = 8
+			const threadCtx = createContext({
+				architecture: TINY_MOE_ARCHITECTURE,
+				limit,
+				shared: true,
+			})
+			const serialCtx = createContext({
+				architecture: TINY_MOE_ARCHITECTURE,
+				limit,
+				shared: false,
+			})
+			const layout = computeMemoryLayout(TINY_MOE_ARCHITECTURE, limit)
+			const scratch = requireValue(layout.experts, 'the expert scratch')
+			for (const memory of [threadCtx.memory, serialCtx.memory]) {
+				const ints = new Int32Array(memory.buffer)
+				const floats = new Float32Array(memory.buffer)
+				for (let index = 0; index < count * 2; index += 1) {
+					ints[layout.activations + scratch.routes + index] = index % 4
+					floats[layout.activations + scratch.weights + index] = ((index % 3) + 1) * 0.25
+				}
+				for (let index = 0; index < count * 32; index += 1) {
+					floats[layout.activations + layout.normed + index] = Math.fround(((index % 11) - 5) * 0.1)
+				}
+			}
+			const recorded: { opcodes: number[]; instance?: WebAssembly.Instance } = { opcodes: [] }
+			const threadExec = new ThreadExecutor({
+				size: 4,
+				start: async (_program, setup) => {
+					recorded.instance = new WebAssembly.Instance(
+						requireValue(threadCtx.module, 'the compiled kernel'),
+						{ env: { memory: threadCtx.memory, exp: Math.exp } },
+					)
+					Atomics.store(new Int32Array(setup.control), CONTROL_SLOTS.ready, 4)
+				},
+				wait: (control) => {
+					const active = Atomics.load(control, CONTROL_SLOTS.bounds + 4 + 1)
+					const opcode = Atomics.load(control, CONTROL_SLOTS.opcode)
+					recorded.opcodes.push(opcode)
+					const arity = Atomics.load(control, CONTROL_SLOTS.arity)
+					const values = Array.from({ length: arity }, (_, slot) =>
+						Atomics.load(control, CONTROL_SLOTS.arguments + slot),
+					)
+					const [name] = requireValue(
+						Object.entries(THREAD_OPCODES).find(([, code]) => code === opcode),
+						'the opcode name',
+					)
+					const share = readExport(requireValue(recorded.instance, 'the worker instance'), name)
+					for (let worker = 0; worker < active; worker += 1) {
+						share(
+							...values,
+							Atomics.load(control, CONTROL_SLOTS.bounds + worker),
+							Atomics.load(control, CONTROL_SLOTS.bounds + worker + 1),
+						)
+					}
+					Atomics.store(control, CONTROL_SLOTS.done, active)
+				},
+				destroy: async () => undefined,
+			})
+			const serialExec = new SerialExecutor()
+			onTestFinished(async () => {
+				await threadExec.destroy()
+				await serialExec.destroy()
+			})
+			await threadExec.start(threadCtx)
+			await serialExec.start(serialCtx)
+			const command: ExpertCommand = {
+				gate: { offset: layout.weights, format: 'Q8_0', rows: 16, experts: 4, stride: 544 },
+				up: { offset: layout.weights + 4096, format: 'Q8_0', rows: 16, experts: 4, stride: 544 },
+				down: { offset: layout.weights + 8192, format: 'F32', rows: 32, experts: 4, stride: 2048 },
+				input: layout.normed,
+				routes: scratch.routes,
+				scratch: scratch.scratch,
+				output: scratch.output,
+				weights: scratch.weights,
+				target: layout.residual,
+				dimension: 32,
+				width: 16,
+				active: 2,
+				count,
+			}
+			threadExec.experts(command)
+			serialExec.experts(command)
+			expect(recorded.opcodes).toStrictEqual(
+				count === 1
+					? [THREAD_OPCODES.experts]
+					: [THREAD_OPCODES.experts, THREAD_OPCODES.scatterExperts],
+			)
+			expect(
+				matchesBits(
+					readRegion(threadCtx.memory, layout.activations + layout.residual, count * 32),
+					readRegion(serialCtx.memory, layout.activations + layout.residual, count * 32),
 				),
 			).toBe(true)
 		},

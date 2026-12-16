@@ -69,6 +69,7 @@ import {
 	checkSignal,
 	checkStart,
 	checkVisionCommand,
+	computeMemoryLayout,
 	computeShare,
 	renderMultiplyExport,
 	renderMultiplyTransposeExport,
@@ -391,13 +392,14 @@ export class ThreadExecutor implements ExecutorInterface {
 			command.format === 'F32' || command.format === 'BF16'
 				? 4
 				: GGUF_BLOCKS[command.format].elements
+		const inline = command.rows * command.columns <= 4096
 		this.#submit(
 			THREAD_OPCODES[renderMultiplyTransposeExport(command.format)],
 			values,
 			command.columns,
 			band,
 			this.#host.size + 1,
-			false,
+			inline,
 			true,
 		)
 	}
@@ -651,7 +653,25 @@ export class ThreadExecutor implements ExecutorInterface {
 		const values = buildExpertArguments(decoder, command)
 		this.#dispatch(THREAD_OPCODES.experts, values, total, 1, this.#host.size + 1, true)
 		if (command.weights !== undefined && command.target !== undefined) {
-			kernel.scatterExperts(command, 0, command.count)
+			if (command.count > 1) {
+				const layout = computeMemoryLayout(decoder.architecture, decoder.limit, decoder.offset)
+				this.#dispatch(
+					THREAD_OPCODES.scatterExperts,
+					[
+						4 * (layout.activations + command.output),
+						4 * (layout.activations + command.weights),
+						4 * (layout.activations + command.target),
+						command.dimension,
+						command.active,
+					],
+					command.count,
+					1,
+					this.#host.size + 1,
+					true,
+				)
+			} else {
+				kernel.scatterExperts(command, 0, command.count)
+			}
 		}
 	}
 

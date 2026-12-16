@@ -21,6 +21,7 @@ import type {
 import type { WGSLFragment, WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
 import {
 	createWGSLArgReduce,
+	createWGSLButterfly,
 	createWGSLFragment,
 	createWGSLMonoidReduce,
 	createWGSLPairSort,
@@ -28,6 +29,7 @@ import {
 	createWGSLReduce,
 	createWGSLScan,
 	createWGSLStruct,
+	WGSL_ACTIVATION,
 	WGSL_BFLOAT,
 	WGSL_BYTES,
 	WGSL_COMPENSATED,
@@ -2344,6 +2346,7 @@ export const THREAD_OPCODES = Object.freeze({
 	copy: 30,
 	ring: 31,
 	modulate: 32,
+	scatterExperts: 33,
 } as const)
 
 /**
@@ -5496,15 +5499,23 @@ export const FORWARD_FRAGMENTS = Object.freeze({
 		name: 'weightBytes',
 		source: /* wgsl */ `
 fn readByte(address: u32) -> u32 {
-	return (weights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
+	return readWordByte(weights[address >> 2u], address);
 }
 
 fn readHalfAligned(address: u32) -> u32 {
-	return (weights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+	return readWordHalf(weights[address >> 2u], address >> 1u);
 }
 
 fn readHalf(address: u32) -> u32 {
 	return readByte(address) | (readByte(address + 1u) << 8u);
+}
+
+fn readQ4KWord(byteOffset: u32) -> u32 {
+	let word = byteOffset >> 2u;
+	if ((byteOffset & 3u) == 0u) {
+		return weights[word];
+	}
+	return readUnalignedWord(weights[word], weights[word + 1u], byteOffset);
 }
 `,
 		uses: [WGSL_BYTES],
@@ -5531,7 +5542,7 @@ fn readWeight(row: u32, column: u32) -> f32 {
 		source: /* wgsl */ `
 fn readScale(block: u32) -> f32 {
 	let address = shape.scales + 2u * block;
-	return widenHalf((scales[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu);
+	return widenHalf(readWordHalf(scales[address >> 2u], address >> 1u));
 }
 
 fn readWeight(row: u32, column: u32) -> f32 {
@@ -5539,7 +5550,7 @@ fn readWeight(row: u32, column: u32) -> f32 {
 	return f32(code) * readScale(row * (shape.columns / 32u) + column / 32u);
 }
 `,
-		uses: [WGSL_HALF],
+		uses: [WGSL_HALF, WGSL_BYTES],
 	}),
 	readerQ5_0: createWGSLFragment({
 		name: 'readerQ5_0',
@@ -6559,12 +6570,12 @@ fn decodeGateDot(invocation: Invocation, dispatch: Dispatch) {
 		let g = reduceRow(invocation, dispatch, sumGate);
 		let u = reduceRow(invocation, dispatch, sumUp);
 		if (live && lane == 0u) {
-			state[shape.destination + activation * shape.stride + row] = (g / (1.0 + exp(-g))) * u;
+			state[shape.destination + activation * shape.stride + row] = computeSwiglu(g, u);
 		}
 	}
 }
 `,
-		uses: [WGSL_PLACE],
+		uses: [WGSL_PLACE, WGSL_ACTIVATION],
 	}),
 	multiplyExpertsDot: createWGSLFragment({
 		name: 'multiplyExpertsDot',
@@ -6634,19 +6645,19 @@ fn readStateF32Vec4(address: u32) -> vec4<f32> {
 }
 
 fn readGateByte(address: u32) -> u32 {
-	return (gateWeights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
+	return readWordByte(gateWeights[address >> 2u], address);
 }
 
 fn readGateHalfAligned(address: u32) -> u32 {
-	return (gateWeights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+	return readWordHalf(gateWeights[address >> 2u], address >> 1u);
 }
 
 fn readUpByte(address: u32) -> u32 {
-	return (upWeights[address >> 2u] >> ((address & 3u) * 8u)) & 0xffu;
+	return readWordByte(upWeights[address >> 2u], address);
 }
 
 fn readUpHalfAligned(address: u32) -> u32 {
-	return (upWeights[address >> 2u] >> ((address & 2u) * 8u)) & 0xffffu;
+	return readWordHalf(upWeights[address >> 2u], address >> 1u);
 }
 `,
 		uses: [WGSL_BYTES],
@@ -6682,11 +6693,11 @@ fn expertGateMain(invocation: Invocation, dispatch: Dispatch) {
 			g = g + lanesGate[local + at];
 			u = u + lanesUp[local + at];
 		}
-		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>((g / (1.0 + exp(-g))) * u);
+		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>(computeSwiglu(g, u));
 	}
 }
 `,
-		uses: [WGSL_PLACE],
+		uses: [WGSL_PLACE, WGSL_ACTIVATION],
 	}),
 	expertGateFastDriver: createWGSLFragment({
 		name: 'expertGateFastDriver',
@@ -6708,12 +6719,13 @@ fn expertGateFast(invocation: Invocation, dispatch: Dispatch) {
 	}
 	let total = reduceGateFast(invocation, dispatch, sums);
 	if (inside && lane == 0u) {
-		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>((total.x / (1.0 + exp(-total.x))) * total.y);
+		state[shape.destination + item * shape.destinationStride + row] = bitcast<u32>(computeSwiglu(total.x, total.y));
 	}
 }
 `,
 		uses: [
 			WGSL_PLACE,
+			WGSL_ACTIVATION,
 			createWGSLReduce({
 				name: 'reduceGateFast',
 				workgroup: 256,
@@ -6796,8 +6808,8 @@ fn dotGateUp(chosen: u32, row: u32, lane: u32, start: u32) -> vec2<f32> {
 	for (var b = 0u; b < blocks; b += 1u) {
 		let ga = gScale + 2u * (rowBlocks + b);
 		let ua = uScale + 2u * (rowBlocks + b);
-		let gs = widenHalf((gateScales[ga >> 2u] >> ((ga & 2u) * 8u)) & 0xffffu);
-		let us = widenHalf((upScales[ua >> 2u] >> ((ua & 2u) * 8u)) & 0xffffu);
+		let gs = widenHalf(readWordHalf(gateScales[ga >> 2u], ga >> 1u));
+		let us = widenHalf(readWordHalf(upScales[ua >> 2u], ua >> 1u));
 		let column = b * 32u + lane;
 		let x = readStateF32(start + column);
 		sumG = sumG + (f32(signByte(readGateByte(gByte + column))) * gs) * x;
@@ -8908,7 +8920,7 @@ fn decodeQ4_KRun(q: u32, scale: f32, shift: f32, high: u32) -> vec4<f32> {
 
 fn writeGateTile32Cell(row: u32, token: u32, tileLen: u32, gate: f32, up: f32) {
 	if (row < shape.rows && token < tileLen) {
-		state[shape.destination + tItems[token] * shape.destinationStride + row] = bitcast<u32>((gate / (1.0 + exp(-gate))) * up);
+		state[shape.destination + tItems[token] * shape.destinationStride + row] = bitcast<u32>(computeSwiglu(gate, up));
 	}
 }
 
@@ -9060,7 +9072,7 @@ fn expertGateTile32(invocation: Invocation, dispatch: Dispatch) {
 	writeGateTile32Cell(r0 + 1u, tOff + 1u, tileLen, g11, u11);
 }
 `,
-		uses: [WGSL_HALF],
+		uses: [WGSL_HALF, WGSL_ACTIVATION],
 	}),
 	multiplyBitsetMask: createWGSLFragment({
 		name: 'multiplyBitsetMask',
@@ -9320,44 +9332,45 @@ fn writeLoraGateBatch(
 ) {
 	let rg0 = reduceRow(invocation, dispatch, accGate[0u]);
 	let ru0 = reduceRow(invocation, dispatch, accUp[0u]);
-	if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+	if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = computeSwiglu(rg0, ru0); }
 	if (batch > 1u) {
 		let rg1 = reduceRow(invocation, dispatch, accGate[1u]);
 		let ru1 = reduceRow(invocation, dispatch, accUp[1u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = computeSwiglu(rg1, ru1); }
 	}
 	if (batch > 2u) {
 		let rg2 = reduceRow(invocation, dispatch, accGate[2u]);
 		let ru2 = reduceRow(invocation, dispatch, accUp[2u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = computeSwiglu(rg2, ru2); }
 	}
 	if (batch > 3u) {
 		let rg3 = reduceRow(invocation, dispatch, accGate[3u]);
 		let ru3 = reduceRow(invocation, dispatch, accUp[3u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = computeSwiglu(rg3, ru3); }
 	}
 	if (batch > 4u) {
 		let rg4 = reduceRow(invocation, dispatch, accGate[4u]);
 		let ru4 = reduceRow(invocation, dispatch, accUp[4u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = computeSwiglu(rg4, ru4); }
 	}
 	if (batch > 5u) {
 		let rg5 = reduceRow(invocation, dispatch, accGate[5u]);
 		let ru5 = reduceRow(invocation, dispatch, accUp[5u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = computeSwiglu(rg5, ru5); }
 	}
 	if (batch > 6u) {
 		let rg6 = reduceRow(invocation, dispatch, accGate[6u]);
 		let ru6 = reduceRow(invocation, dispatch, accUp[6u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = computeSwiglu(rg6, ru6); }
 	}
 	if (batch > 7u) {
 		let rg7 = reduceRow(invocation, dispatch, accGate[7u]);
 		let ru7 = reduceRow(invocation, dispatch, accUp[7u]);
-		if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+		if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = computeSwiglu(rg7, ru7); }
 	}
 }
 `,
+		uses: [WGSL_ACTIVATION],
 	}),
 })
 
@@ -9556,7 +9569,7 @@ export const FORWARD_FAMILIES: {
 		let g = reduceRow(invocation, dispatch, sumGate);
 		let u = reduceRow(invocation, dispatch, sumUp);
 		if (live && lane == 0u) {
-			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+			state[shape.destination + row] = computeSwiglu(g, u);
 		}
 		return;
 	}
@@ -9625,41 +9638,41 @@ export const FORWARD_FAMILIES: {
 		}
 		let rg0 = reduceRow(invocation, dispatch, g0);
 		let ru0 = reduceRow(invocation, dispatch, u0);
-		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = computeSwiglu(rg0, ru0); }
 		if (batch > 1u) {
 			let rg1 = reduceRow(invocation, dispatch, g1);
 			let ru1 = reduceRow(invocation, dispatch, u1);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = computeSwiglu(rg1, ru1); }
 		}
 		if (batch > 2u) {
 			let rg2 = reduceRow(invocation, dispatch, g2);
 			let ru2 = reduceRow(invocation, dispatch, u2);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = computeSwiglu(rg2, ru2); }
 		}
 		if (batch > 3u) {
 			let rg3 = reduceRow(invocation, dispatch, g3);
 			let ru3 = reduceRow(invocation, dispatch, u3);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = computeSwiglu(rg3, ru3); }
 		}
 		if (batch > 4u) {
 			let rg4 = reduceRow(invocation, dispatch, g4);
 			let ru4 = reduceRow(invocation, dispatch, u4);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = computeSwiglu(rg4, ru4); }
 		}
 		if (batch > 5u) {
 			let rg5 = reduceRow(invocation, dispatch, g5);
 			let ru5 = reduceRow(invocation, dispatch, u5);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = computeSwiglu(rg5, ru5); }
 		}
 		if (batch > 6u) {
 			let rg6 = reduceRow(invocation, dispatch, g6);
 			let ru6 = reduceRow(invocation, dispatch, u6);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = computeSwiglu(rg6, ru6); }
 		}
 		if (batch > 7u) {
 			let rg7 = reduceRow(invocation, dispatch, g7);
 			let ru7 = reduceRow(invocation, dispatch, u7);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = computeSwiglu(rg7, ru7); }
 		}
 	}
 `,
@@ -9674,6 +9687,7 @@ export const FORWARD_FAMILIES: {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.dotF32,
 					FORWARD_FRAGMENTS.rowFast,
+					WGSL_ACTIVATION,
 					WGSL_PLACE,
 				],
 			}),
@@ -10317,7 +10331,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		let g = reduceRow(invocation, dispatch, sumGate);
 		let u = reduceRow(invocation, dispatch, sumUp);
 		if (live && lane == 0u) {
-			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+			state[shape.destination + row] = computeSwiglu(g, u);
 		}
 		return;
 	}
@@ -10410,41 +10424,41 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		}
 		let rg0 = reduceRow(invocation, dispatch, g0);
 		let ru0 = reduceRow(invocation, dispatch, u0);
-		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = computeSwiglu(rg0, ru0); }
 		if (batch > 1u) {
 			let rg1 = reduceRow(invocation, dispatch, g1);
 			let ru1 = reduceRow(invocation, dispatch, u1);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = computeSwiglu(rg1, ru1); }
 		}
 		if (batch > 2u) {
 			let rg2 = reduceRow(invocation, dispatch, g2);
 			let ru2 = reduceRow(invocation, dispatch, u2);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = computeSwiglu(rg2, ru2); }
 		}
 		if (batch > 3u) {
 			let rg3 = reduceRow(invocation, dispatch, g3);
 			let ru3 = reduceRow(invocation, dispatch, u3);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = computeSwiglu(rg3, ru3); }
 		}
 		if (batch > 4u) {
 			let rg4 = reduceRow(invocation, dispatch, g4);
 			let ru4 = reduceRow(invocation, dispatch, u4);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = computeSwiglu(rg4, ru4); }
 		}
 		if (batch > 5u) {
 			let rg5 = reduceRow(invocation, dispatch, g5);
 			let ru5 = reduceRow(invocation, dispatch, u5);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = computeSwiglu(rg5, ru5); }
 		}
 		if (batch > 6u) {
 			let rg6 = reduceRow(invocation, dispatch, g6);
 			let ru6 = reduceRow(invocation, dispatch, u6);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = computeSwiglu(rg6, ru6); }
 		}
 		if (batch > 7u) {
 			let rg7 = reduceRow(invocation, dispatch, g7);
 			let ru7 = reduceRow(invocation, dispatch, u7);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = computeSwiglu(rg7, ru7); }
 		}
 	}
 `,
@@ -10459,6 +10473,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 					FORWARD_FRAGMENTS.dotBF16Fast,
 					FORWARD_FRAGMENTS.rowFast,
 					FORWARD_FRAGMENTS.bf16BatchTile,
+					WGSL_ACTIVATION,
 					WGSL_PLACE,
 				],
 			}),
@@ -10668,7 +10683,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		let g = reduceRow(invocation, dispatch, sumGate);
 		let u = reduceRow(invocation, dispatch, sumUp);
 		if (live && lane == 0u) {
-			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+			state[shape.destination + row] = computeSwiglu(g, u);
 		}
 		return;
 	}
@@ -10736,41 +10751,41 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		}
 		let rg0 = reduceRow(invocation, dispatch, g0);
 		let ru0 = reduceRow(invocation, dispatch, u0);
-		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = computeSwiglu(rg0, ru0); }
 		if (batch > 1u) {
 			let rg1 = reduceRow(invocation, dispatch, g1);
 			let ru1 = reduceRow(invocation, dispatch, u1);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = computeSwiglu(rg1, ru1); }
 		}
 		if (batch > 2u) {
 			let rg2 = reduceRow(invocation, dispatch, g2);
 			let ru2 = reduceRow(invocation, dispatch, u2);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = computeSwiglu(rg2, ru2); }
 		}
 		if (batch > 3u) {
 			let rg3 = reduceRow(invocation, dispatch, g3);
 			let ru3 = reduceRow(invocation, dispatch, u3);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = computeSwiglu(rg3, ru3); }
 		}
 		if (batch > 4u) {
 			let rg4 = reduceRow(invocation, dispatch, g4);
 			let ru4 = reduceRow(invocation, dispatch, u4);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = computeSwiglu(rg4, ru4); }
 		}
 		if (batch > 5u) {
 			let rg5 = reduceRow(invocation, dispatch, g5);
 			let ru5 = reduceRow(invocation, dispatch, u5);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = computeSwiglu(rg5, ru5); }
 		}
 		if (batch > 6u) {
 			let rg6 = reduceRow(invocation, dispatch, g6);
 			let ru6 = reduceRow(invocation, dispatch, u6);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = computeSwiglu(rg6, ru6); }
 		}
 		if (batch > 7u) {
 			let rg7 = reduceRow(invocation, dispatch, g7);
 			let ru7 = reduceRow(invocation, dispatch, u7);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = computeSwiglu(rg7, ru7); }
 		}
 	}
 `,
@@ -10786,6 +10801,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 					FORWARD_FRAGMENTS.stateFloat,
 					FORWARD_FRAGMENTS.rowFast,
 					FORWARD_FRAGMENTS.q80BatchTile,
+					WGSL_ACTIVATION,
 					WGSL_PLACE,
 				],
 			}),
@@ -10944,15 +10960,6 @@ var<workgroup> sbW3: array<u32, 32>;
 var<workgroup> tW: array<vec4<f32>, 288>;
 var<workgroup> tA: array<vec4<f32>, 288>;
 
-fn readQ4KWord(byteOffset: u32) -> u32 {
-	let word = byteOffset >> 2u;
-	let shift = (byteOffset & 3u) * 8u;
-	if (shift == 0u) {
-		return weights[word];
-	}
-	return (weights[word] >> shift) | (weights[word + 1u] << (32u - shift));
-}
-
 fn tile32(invocation: Invocation, dispatch: Dispatch) {
 	let local = invocation.local_invocation_index;
 	let rowBase = dispatch.workgroup_id.x * 32u;
@@ -11078,15 +11085,6 @@ var<workgroup> sbW2: array<u32, 32>;
 var<workgroup> sbW3: array<u32, 32>;
 var<workgroup> tW: array<vec4<f16>, 288>;
 var<workgroup> tA: array<vec4<f32>, 288>;
-
-fn readQ4KWord(byteOffset: u32) -> u32 {
-	let word = byteOffset >> 2u;
-	let shift = (byteOffset & 3u) * 8u;
-	if (shift == 0u) {
-		return weights[word];
-	}
-	return (weights[word] >> shift) | (weights[word + 1u] << (32u - shift));
-}
 
 fn tile32(invocation: Invocation, dispatch: Dispatch) {
 	let local = invocation.local_invocation_index;
@@ -11214,7 +11212,7 @@ fn tile32(invocation: Invocation, dispatch: Dispatch) {
 `,
 							},
 						],
-						uses: [WGSL_HALF, WGSL_FLOAT],
+						uses: [WGSL_HALF, WGSL_FLOAT, FORWARD_FRAGMENTS.bytes],
 					}),
 				],
 			}),
@@ -11239,15 +11237,6 @@ var<workgroup> sbW2: array<u32, 64>;
 var<workgroup> sbW3: array<u32, 64>;
 var<workgroup> tileWeights: array<f32, 1056>;
 var<workgroup> tileInputs: array<f32, 1056>;
-
-fn readQ4KWord(byteOffset: u32) -> u32 {
-	let word = byteOffset >> 2u;
-	let shift = (byteOffset & 3u) * 8u;
-	if (shift == 0u) {
-		return weights[word];
-	}
-	return (weights[word] >> shift) | (weights[word + 1u] << (32u - shift));
-}
 
 fn tile(invocation: Invocation, dispatch: Dispatch) {
 	let local = invocation.local_invocation_index;
@@ -11432,15 +11421,6 @@ var<workgroup> sbW3: array<u32, 64>;
 var<workgroup> tileWeights: array<f16, 1056>;
 var<workgroup> tileInputs: array<f32, 1056>;
 
-fn readQ4KWord(byteOffset: u32) -> u32 {
-	let word = byteOffset >> 2u;
-	let shift = (byteOffset & 3u) * 8u;
-	if (shift == 0u) {
-		return weights[word];
-	}
-	return (weights[word] >> shift) | (weights[word + 1u] << (32u - shift));
-}
-
 fn tile(invocation: Invocation, dispatch: Dispatch) {
 	let local = invocation.local_invocation_index;
 	let rowBase = dispatch.workgroup_id.x * 64u;
@@ -11614,7 +11594,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 `,
 							},
 						],
-						uses: [WGSL_HALF, WGSL_FLOAT],
+						uses: [WGSL_HALF, WGSL_FLOAT, FORWARD_FRAGMENTS.bytes],
 					}),
 				],
 			}),
@@ -11753,7 +11733,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		let g = reduceRow(invocation, dispatch, sumGate);
 		let u = reduceRow(invocation, dispatch, sumUp);
 		if (live && lane == 0u) {
-			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+			state[shape.destination + row] = computeSwiglu(g, u);
 		}
 		return;
 	}
@@ -11855,41 +11835,41 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		}
 		let rg0 = reduceRow(invocation, dispatch, g0);
 		let ru0 = reduceRow(invocation, dispatch, u0);
-		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = computeSwiglu(rg0, ru0); }
 		if (batch > 1u) {
 			let rg1 = reduceRow(invocation, dispatch, g1);
 			let ru1 = reduceRow(invocation, dispatch, u1);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = computeSwiglu(rg1, ru1); }
 		}
 		if (batch > 2u) {
 			let rg2 = reduceRow(invocation, dispatch, g2);
 			let ru2 = reduceRow(invocation, dispatch, u2);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = computeSwiglu(rg2, ru2); }
 		}
 		if (batch > 3u) {
 			let rg3 = reduceRow(invocation, dispatch, g3);
 			let ru3 = reduceRow(invocation, dispatch, u3);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = computeSwiglu(rg3, ru3); }
 		}
 		if (batch > 4u) {
 			let rg4 = reduceRow(invocation, dispatch, g4);
 			let ru4 = reduceRow(invocation, dispatch, u4);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = computeSwiglu(rg4, ru4); }
 		}
 		if (batch > 5u) {
 			let rg5 = reduceRow(invocation, dispatch, g5);
 			let ru5 = reduceRow(invocation, dispatch, u5);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = computeSwiglu(rg5, ru5); }
 		}
 		if (batch > 6u) {
 			let rg6 = reduceRow(invocation, dispatch, g6);
 			let ru6 = reduceRow(invocation, dispatch, u6);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = computeSwiglu(rg6, ru6); }
 		}
 		if (batch > 7u) {
 			let rg7 = reduceRow(invocation, dispatch, g7);
 			let ru7 = reduceRow(invocation, dispatch, u7);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = computeSwiglu(rg7, ru7); }
 		}
 	}
 `,
@@ -11906,6 +11886,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 					FORWARD_FRAGMENTS.dotQ4_KFast,
 					FORWARD_FRAGMENTS.rowFast,
 					FORWARD_FRAGMENTS.q4kBatchTile,
+					WGSL_ACTIVATION,
 					WGSL_PLACE,
 				],
 			}),
@@ -12105,7 +12086,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		let g = reduceRow(invocation, dispatch, sumGate);
 		let u = reduceRow(invocation, dispatch, sumUp);
 		if (live && lane == 0u) {
-			state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+			state[shape.destination + row] = computeSwiglu(g, u);
 		}
 		return;
 	}
@@ -12199,41 +12180,41 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		}
 		let rg0 = reduceRow(invocation, dispatch, g0);
 		let ru0 = reduceRow(invocation, dispatch, u0);
-		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = (rg0 / (1.0 + exp(-rg0))) * ru0; }
+		if (live && lane == 0u) { state[shape.destination + actBase * shape.stride + row] = computeSwiglu(rg0, ru0); }
 		if (batch > 1u) {
 			let rg1 = reduceRow(invocation, dispatch, g1);
 			let ru1 = reduceRow(invocation, dispatch, u1);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = (rg1 / (1.0 + exp(-rg1))) * ru1; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 1u) * shape.stride + row] = computeSwiglu(rg1, ru1); }
 		}
 		if (batch > 2u) {
 			let rg2 = reduceRow(invocation, dispatch, g2);
 			let ru2 = reduceRow(invocation, dispatch, u2);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = (rg2 / (1.0 + exp(-rg2))) * ru2; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 2u) * shape.stride + row] = computeSwiglu(rg2, ru2); }
 		}
 		if (batch > 3u) {
 			let rg3 = reduceRow(invocation, dispatch, g3);
 			let ru3 = reduceRow(invocation, dispatch, u3);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = (rg3 / (1.0 + exp(-rg3))) * ru3; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 3u) * shape.stride + row] = computeSwiglu(rg3, ru3); }
 		}
 		if (batch > 4u) {
 			let rg4 = reduceRow(invocation, dispatch, g4);
 			let ru4 = reduceRow(invocation, dispatch, u4);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = (rg4 / (1.0 + exp(-rg4))) * ru4; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 4u) * shape.stride + row] = computeSwiglu(rg4, ru4); }
 		}
 		if (batch > 5u) {
 			let rg5 = reduceRow(invocation, dispatch, g5);
 			let ru5 = reduceRow(invocation, dispatch, u5);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = (rg5 / (1.0 + exp(-rg5))) * ru5; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 5u) * shape.stride + row] = computeSwiglu(rg5, ru5); }
 		}
 		if (batch > 6u) {
 			let rg6 = reduceRow(invocation, dispatch, g6);
 			let ru6 = reduceRow(invocation, dispatch, u6);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = (rg6 / (1.0 + exp(-rg6))) * ru6; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 6u) * shape.stride + row] = computeSwiglu(rg6, ru6); }
 		}
 		if (batch > 7u) {
 			let rg7 = reduceRow(invocation, dispatch, g7);
 			let ru7 = reduceRow(invocation, dispatch, u7);
-			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = (rg7 / (1.0 + exp(-rg7))) * ru7; }
+			if (live && lane == 0u) { state[shape.destination + (actBase + 7u) * shape.stride + row] = computeSwiglu(rg7, ru7); }
 		}
 	}
 `,
@@ -12249,6 +12230,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 					FORWARD_FRAGMENTS.dotQ6_KFast,
 					FORWARD_FRAGMENTS.rowFast,
 					FORWARD_FRAGMENTS.q6kBatchTile,
+					WGSL_ACTIVATION,
 					WGSL_PLACE,
 				],
 			}),
@@ -15357,12 +15339,12 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let row = shape.source + index + (index / shape.width) * shape.width;
 	let lead = state[row];
 	let up = state[row + shape.width];
-	state[shape.destination + index] = lead / (1.0 + exp(-lead)) * up;
+	state[shape.destination + index] = computeSwiglu(lead, up);
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: PASS_SHAPES.gate },
-			uses: [WGSL_PLACE],
+			uses: [WGSL_PLACE, WGSL_ACTIVATION],
 		}),
 	}),
 	convolve: Object.freeze({
@@ -17878,7 +17860,7 @@ var<workgroup> routeScalar: f32;
 		for (var lane = local; lane < shape.width; lane += 64u) {
 			let g = state[gateSrc + lane];
 			let normed = bitcast<f32>(weights[shape.gain + lane]) * state[src + lane] * scale;
-			state[dst + lane] = (g / (1.0 + exp(-g))) * normed;
+			state[dst + lane] = computeSwiglu(g, normed);
 		}
 	}
 `,
@@ -17888,7 +17870,7 @@ var<workgroup> routeScalar: f32;
 				weights: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.deltaGateNorm },
-			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.sumRow, WGSL_NORMALIZATION],
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.sumRow, WGSL_NORMALIZATION, WGSL_ACTIVATION],
 		}),
 	}),
 	routeFused: Object.freeze({
@@ -18072,7 +18054,7 @@ var<workgroup> routeScalar: f32;
 	let g = reduceRow(invocation, dispatch, sumGate);
 	let u = reduceRow(invocation, dispatch, sumUp);
 	if (live && lane == 0u) {
-		state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		state[shape.destination + row] = computeSwiglu(g, u);
 	}
 `,
 			},
@@ -18088,6 +18070,7 @@ var<workgroup> routeScalar: f32;
 				FORWARD_FRAGMENTS.stateFloat,
 				FORWARD_FRAGMENTS.rowFast,
 				FORWARD_FRAGMENTS.loraSingle,
+				WGSL_ACTIVATION,
 				WGSL_PLACE,
 			],
 		}),
@@ -18337,7 +18320,7 @@ var<workgroup> routeScalar: f32;
 	let g = reduceRow(invocation, dispatch, sumGate);
 	let u = reduceRow(invocation, dispatch, sumUp);
 	if (live && lane == 0u) {
-		state[shape.destination + row] = (g / (1.0 + exp(-g))) * u;
+		state[shape.destination + row] = computeSwiglu(g, u);
 	}
 `,
 			},
@@ -18354,6 +18337,7 @@ var<workgroup> routeScalar: f32;
 				FORWARD_FRAGMENTS.dotQ4_KFast,
 				FORWARD_FRAGMENTS.rowFast,
 				FORWARD_FRAGMENTS.loraSingle,
+				WGSL_ACTIVATION,
 				WGSL_PLACE,
 			],
 		}),
@@ -18859,8 +18843,6 @@ var<workgroup> tileB: array<vec4<f32>, 256>;
 var<workgroup> sharedM: array<f32, 64>;
 var<workgroup> sharedInvL: array<f32, 64>;
 var<workgroup> sharedD: array<f32, 64>;
-var<workgroup> sharedRedA: array<f32, 64>;
-var<workgroup> sharedRedB: array<f32, 64>;
 
 fn readHead4(base: u32, col: u32, width: u32) -> vec4<f32> {
 	if (col >= width) {
@@ -18916,165 +18898,22 @@ fn addHead4(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	}),
 	attendReduce: createWGSLFragment({
 		name: 'attendReduce',
-		source: /* wgsl */ `
-fn reduceD(invocation: Invocation, dispatch: Dispatch, val: f32, lanes: u32) -> f32 {
-	let local = invocation.local_invocation_index;
-	var acc = val;
-	if (lanes >= 2u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 1u];
-		workgroupBarrier();
-	}
-	if (lanes >= 4u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 2u];
-		workgroupBarrier();
-	}
-	if (lanes >= 8u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 4u];
-		workgroupBarrier();
-	}
-	if (lanes >= 16u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 8u];
-		workgroupBarrier();
-	}
-	return acc;
-}
-
-fn reduceD2(invocation: Invocation, dispatch: Dispatch, val: vec2<f32>, lanes: u32) -> vec2<f32> {
-	let local = invocation.local_invocation_index;
-	var acc = val;
-	if (lanes >= 2u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 1u];
-		acc.y = acc.y + sharedRedB[local ^ 1u];
-		workgroupBarrier();
-	}
-	if (lanes >= 4u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 2u];
-		acc.y = acc.y + sharedRedB[local ^ 2u];
-		workgroupBarrier();
-	}
-	if (lanes >= 8u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 4u];
-		acc.y = acc.y + sharedRedB[local ^ 4u];
-		workgroupBarrier();
-	}
-	if (lanes >= 16u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 8u];
-		acc.y = acc.y + sharedRedB[local ^ 8u];
-		workgroupBarrier();
-	}
-	return acc;
-}
-`,
-		variants: [
-			{
-				extensions: ['subgroups'],
-				linear: true,
-				source: /* wgsl */ `
-fn reduceD(invocation: Invocation, dispatch: Dispatch, val: f32, lanes: u32) -> f32 {
-	if (dispatch.subgroup_size >= lanes) {
-		var acc = val;
-		if (lanes >= 2u) { acc = acc + subgroupShuffleXor(acc, 1u); }
-		if (lanes >= 4u) { acc = acc + subgroupShuffleXor(acc, 2u); }
-		if (lanes >= 8u) { acc = acc + subgroupShuffleXor(acc, 4u); }
-		if (lanes >= 16u) { acc = acc + subgroupShuffleXor(acc, 8u); }
-		return acc;
-	}
-	let local = invocation.local_invocation_index;
-	var acc = val;
-	if (lanes >= 2u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 1u];
-		workgroupBarrier();
-	}
-	if (lanes >= 4u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 2u];
-		workgroupBarrier();
-	}
-	if (lanes >= 8u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 4u];
-		workgroupBarrier();
-	}
-	if (lanes >= 16u) {
-		sharedRedA[local] = acc;
-		workgroupBarrier();
-		acc = acc + sharedRedA[local ^ 8u];
-		workgroupBarrier();
-	}
-	return acc;
-}
-
-fn reduceD2(invocation: Invocation, dispatch: Dispatch, val: vec2<f32>, lanes: u32) -> vec2<f32> {
-	if (dispatch.subgroup_size >= lanes) {
-		var acc = val;
-		if (lanes >= 2u) { acc = acc + subgroupShuffleXor(acc, 1u); }
-		if (lanes >= 4u) { acc = acc + subgroupShuffleXor(acc, 2u); }
-		if (lanes >= 8u) { acc = acc + subgroupShuffleXor(acc, 4u); }
-		if (lanes >= 16u) { acc = acc + subgroupShuffleXor(acc, 8u); }
-		return acc;
-	}
-	let local = invocation.local_invocation_index;
-	var acc = val;
-	if (lanes >= 2u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 1u];
-		acc.y = acc.y + sharedRedB[local ^ 1u];
-		workgroupBarrier();
-	}
-	if (lanes >= 4u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 2u];
-		acc.y = acc.y + sharedRedB[local ^ 2u];
-		workgroupBarrier();
-	}
-	if (lanes >= 8u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 4u];
-		acc.y = acc.y + sharedRedB[local ^ 4u];
-		workgroupBarrier();
-	}
-	if (lanes >= 16u) {
-		sharedRedA[local] = acc.x;
-		sharedRedB[local] = acc.y;
-		workgroupBarrier();
-		acc.x = acc.x + sharedRedA[local ^ 8u];
-		acc.y = acc.y + sharedRedB[local ^ 8u];
-		workgroupBarrier();
-	}
-	return acc;
-}
-`,
-			},
+		source: '',
+		uses: [
+			createWGSLButterfly({
+				name: 'reduceD',
+				workgroup: 64,
+				width: 16,
+				operation: 'sum',
+				element: 'f32',
+			}),
+			createWGSLButterfly({
+				name: 'reduceD2',
+				workgroup: 64,
+				width: 16,
+				operation: 'sum',
+				element: 'vec2f',
+			}),
 		],
 	}),
 	mixtureBwd: createWGSLFragment({
@@ -20083,7 +19922,12 @@ export const BACKWARD_PROGRAMS: {
 		state[row + shape.width + 2u],
 		state[row + shape.width + 3u],
 	);
-	let out = (lead / (vec4<f32>(1.0) + exp(-lead))) * up;
+	let out = vec4<f32>(
+		computeSwiglu(lead.x, up.x),
+		computeSwiglu(lead.y, up.y),
+		computeSwiglu(lead.z, up.z),
+		computeSwiglu(lead.w, up.w),
+	);
 	let dst = shape.destination + tok * shape.width + vecCol;
 	state[dst] = out.x;
 	state[dst + 1u] = out.y;
@@ -20093,7 +19937,7 @@ export const BACKWARD_PROGRAMS: {
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.gateFast },
-			uses: [WGSL_PLACE],
+			uses: [WGSL_PLACE, WGSL_ACTIVATION],
 		}),
 	}),
 	gateBwd: Object.freeze({

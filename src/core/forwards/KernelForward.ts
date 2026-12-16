@@ -202,9 +202,10 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	readonly #round: RoundLayout
 	readonly #mixers: ReadonlyMap<BlockMixer, MixerInterface>
 	readonly #view: Float32Array
+	readonly #intView: Int32Array
 	readonly #chunk: number | undefined
 	readonly #pager: ExpertPagerInterface | undefined
-	readonly #rotary: Float64Array
+	#rotary: Float64Array
 	readonly #axes: readonly number[]
 	readonly #copies: DeltaState | undefined
 	#adapter: AdapterInterface | undefined
@@ -316,7 +317,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		this.#pager = pager
 		this.#adapter = adapter
 		this.#patch = patch
-		this.#rotary = computeRotaryTable(context.architecture, context.limit)
+		this.#rotary = new Float64Array(0)
 		this.#axes = computeRotaryAxes(context.architecture)
 		this.#layout = computeMemoryLayout(context.architecture, context.limit, context.offset)
 		this.#round = computeContextRound(context, weights.length)
@@ -330,6 +331,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 				: []),
 		])
 		this.#view = new Float32Array(context.memory.buffer)
+		this.#intView = new Int32Array(context.memory.buffer)
 		this.#copies = mixers.has('delta')
 			? copyDeltaState(context.memory, context.architecture, this.#layout, 0)
 			: undefined
@@ -1166,6 +1168,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const { interleaved } = ARCHITECTURE_FAMILIES[family]
 		const half = rotary / 2
 		const view = this.#view
+		this.#ensureRotary(count + 1)
 		const table = this.#rotary
 		for (let index = 0; index < groups * half; index += 1) {
 			const pair = index % half
@@ -1484,17 +1487,10 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		const totalWork = count * moe.active
 		const outputBase = activations + expertScratch.output
 		if (!hasExpertOverrides) {
-			const routeView = new Int32Array(
-				memory.buffer,
-				4 * (activations + expertScratch.routes),
-				totalWork,
-			)
-			routeView.set(route.indices)
+			this.#intView.set(route.indices, activations + expertScratch.routes)
 			const useExecutorScatter = this.#executor.experts !== undefined
 			if (useExecutorScatter) {
-				new Float32Array(memory.buffer, 4 * (activations + expertScratch.weights), totalWork).set(
-					route.weights,
-				)
+				this.#view.set(route.weights, activations + expertScratch.weights)
 			}
 			const command = {
 				gate: expertsLayout.gate,
@@ -2616,6 +2612,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	): void {
 		const half = rotary / 2
 		const view = this.#view
+		this.#ensureRotary(Math.max(0, position[0] ?? 0, position[1] ?? 0, position[2] ?? 0) + 1)
 		const table = this.#rotary
 		const axes = this.#axes
 		for (let index = 0; index < heads * half; index += 1) {
@@ -2631,5 +2628,16 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 			view[start] = first * cosine - second * sine
 			view[partner] = second * cosine + first * sine
 		}
+	}
+
+	// Grows the CPU rotary cos/sin table lazily in power-of-two chunks up to `context.limit`.
+	#ensureRotary(needed: number): void {
+		const { architecture, limit } = this.#context
+		if (architecture.rotary <= 0) return
+		const current = this.#rotary.length / architecture.rotary
+		if (needed <= current) return
+		const target = Math.min(limit, Math.max(2048, 2 ** Math.ceil(Math.log2(Math.max(1, needed)))))
+		if (target <= current) return
+		this.#rotary = computeRotaryTable(architecture, target)
 	}
 }

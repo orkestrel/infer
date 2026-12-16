@@ -80,6 +80,7 @@ export class DeltaMixer implements MixerInterface {
 	readonly #ranks: ReadonlyMap<number, number>
 	readonly #view: Float32Array
 	readonly #wyScratch: DeltaWYScratch
+	#logDecayScratch: Float32Array = new Float32Array(0)
 	#patch: SectionInterface | undefined
 
 	/**
@@ -503,7 +504,11 @@ export class DeltaMixer implements MixerInterface {
 			this.#executor.execute?.()
 			const biases = block.bias / 4
 			const factors = block.decay / 4
-			const logDecay = new Float32Array(count * values)
+			const decayLength = count * values
+			if (this.#logDecayScratch.length < decayLength) {
+				this.#logDecayScratch = new Float32Array(decayLength)
+			}
+			const logDecay = this.#logDecayScratch.subarray(0, decayLength)
 			for (let token = 0; token < count; token += 1) {
 				const row = start + token * stride
 				const betas = row + channels + inner
