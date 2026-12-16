@@ -1568,11 +1568,17 @@ export class GraphicsBackward implements BackwardInterface {
 					}))
 		const slices = buildAdamWSlices(activeSlices, update)
 		const compensated = update.compensated === true
-		if (compensated && this.#compBuf === undefined) {
-			this.#compBuf = this.#createStorageBuffer(
-				Math.max(16, this.#totalActive * 4),
-				'compensations',
-			)
+		if (compensated) {
+			if (this.#compBuf === undefined) {
+				this.#compBuf = this.#createStorageBuffer(
+					Math.max(16, this.#totalActive * 4),
+					'compensations',
+				)
+				this.#bindingCache.clear()
+			}
+		} else if (this.#compBuf !== undefined) {
+			this.#compBuf.destroy()
+			this.#compBuf = undefined
 			this.#bindingCache.clear()
 		}
 		const bindings: readonly [PassBinding, PassBinding, PassBinding, PassBinding, PassBinding] = [
@@ -1593,9 +1599,7 @@ export class GraphicsBackward implements BackwardInterface {
 		})
 		await this.#preparePrograms()
 		checkDestroyed(this.#destroyed, 'The backward engine')
-		if (compensated) {
-			this.#compensated = true
-		}
+		this.#compensated = compensated
 		const scalars = await this.#finishBatches(async (executions) => {
 			const { read } = this.#record('step', executions, (batch) => {
 				if (this.#pendingZero) {

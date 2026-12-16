@@ -17,6 +17,7 @@ import {
 	isTokenSpan,
 	KernelBackward,
 	Section,
+	stepAdamW,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -960,7 +961,6 @@ describe('KernelBackward', () => {
 		const afterValues = helperState.values.slice()
 		const afterFirst = helperState.first.slice()
 		const afterSecond = helperState.second.slice()
-		const { stepAdamW } = await import('@src/core')
 		stepAdamW(afterValues, helperGrad, afterFirst, afterSecond, optUpdate, 0.5, clipScale, 3)
 		let expectedDeltaSq = 0
 		for (let i = 0; i < afterValues.length; i += 1) {
@@ -1461,5 +1461,132 @@ describe('KernelBackward', () => {
 			lisaSnap.filter((s) => s.first.length > 0).every((s) => s.compensation !== undefined),
 		).toBe(true)
 		await lisaComp.backward.restore(lisaSnap)
+	})
+
+	it('clears compensation state across true, false, and true AdamW steps to match a fresh engine', async () => {
+		const base = buildTinyBase()
+		const switched = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_q'], norms: true },
+		})
+		const fresh = await createConfiguredBackward(base, 16, {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_q'], norms: true },
+		})
+		onTestFinished(async () => {
+			await switched.backward.destroy()
+			await switched.options.executor.destroy()
+			await fresh.backward.destroy()
+			await fresh.options.executor.destroy()
+		})
+
+		const opt: OptimizerStep = {
+			step: 1,
+			rate: 1e-8,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		for (let step = 1; step <= 10; step += 1) {
+			await switched.backward.zero()
+			await switched.backward.accumulate(LLAMA_SPAN)
+			await switched.backward.step({ ...opt, step, compensated: true })
+		}
+		const compSnap = await switched.backward.snapshot()
+		expect(compSnap.some((item) => item.compensation?.some((val) => val !== 0) === true)).toBe(true)
+
+		await switched.backward.zero()
+		await switched.backward.accumulate(LLAMA_SPAN)
+		await switched.backward.step({ ...opt, step: 11, compensated: false })
+		const clearedSnap = await switched.backward.snapshot()
+		expect(clearedSnap.every((item) => item.compensation === undefined)).toBe(true)
+
+		await fresh.backward.restore(clearedSnap)
+		for (let step = 12; step <= 16; step += 1) {
+			await switched.backward.zero()
+			await switched.backward.accumulate(LLAMA_SPAN)
+			await switched.backward.step({ ...opt, step, compensated: true })
+
+			await fresh.backward.zero()
+			await fresh.backward.accumulate(LLAMA_SPAN)
+			await fresh.backward.step({ ...opt, step, compensated: true })
+		}
+		expect(
+			matchesParameterSnapshots(
+				await switched.backward.snapshot(),
+				await fresh.backward.snapshot(),
+			),
+		).toBe(true)
+	})
+
+	it('preserves Float64 decay accuracy across two-stage EFT when step dominates weight decay', () => {
+		const rate = 1e-1
+		const decay = 1e-8
+		const opt: OptimizerStep = {
+			step: 1,
+			rate,
+			decay,
+			first: 0,
+			second: 0,
+			epsilon: 1e-8,
+			clip: 0,
+			compensated: true,
+		}
+		const wStd = Float32Array.of(1.0, -1.5)
+		const cStd = Float32Array.of(0, 0)
+		const wCau = Float32Array.of(1.0, -1.5)
+		const cCau = Float32Array.of(0, 0)
+		const wOracle = Float64Array.of(1.0, -1.5)
+		const decayRate = rate * decay
+		const posGrad = Float32Array.of(1.0, 1.0)
+		const negGrad = Float32Array.of(-1.0, -1.0)
+
+		for (let step = 1; step <= 1000; step += 1) {
+			const g = step % 2 === 1 ? posGrad : negGrad
+			const sign = step % 2 === 1 ? 1 : -1
+			const step64 = (rate * sign) / (1 + 1e-8)
+			for (let i = 0; i < wOracle.length; i += 1) {
+				const wo = wOracle[i] ?? 0
+				wOracle[i] = wo - (wo * decayRate + step64)
+			}
+			stepAdamW(
+				wStd,
+				g,
+				Float32Array.of(0, 0),
+				Float32Array.of(0, 0),
+				{ ...opt, step },
+				1,
+				1,
+				step,
+				undefined,
+				undefined,
+				cStd,
+			)
+			stepAdamW(
+				wCau,
+				g,
+				Float32Array.of(0, 0),
+				Float32Array.of(0, 0),
+				{ ...opt, step, cautious: true },
+				1,
+				1,
+				step,
+				undefined,
+				[2, 1],
+				cCau,
+			)
+		}
+
+		for (let i = 0; i < wOracle.length; i += 1) {
+			const oracle = wOracle[i] ?? 0
+			const stdRel = Math.abs((wStd[i] ?? 0) + (cStd[i] ?? 0) - oracle) / Math.abs(oracle)
+			const cauRel = Math.abs((wCau[i] ?? 0) + (cCau[i] ?? 0) - oracle) / Math.abs(oracle)
+			expect(stdRel).toBeLessThan(1e-8)
+			expect(cauRel).toBeLessThan(1e-8)
+		}
 	})
 })

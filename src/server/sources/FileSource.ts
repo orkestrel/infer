@@ -1,5 +1,6 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { ByteSourceInterface } from '@src/core'
+import type { FileHandle } from 'node:fs/promises'
 import type { FileSourceOptions } from '../types.js'
 import {
 	defaultOption,
@@ -27,15 +28,15 @@ import { open } from 'node:fs/promises'
  * Reads a model file from the local file system through `node:fs`.
  *
  * @remarks
- * Each read opens the file, reads its range one host read per piece of at most `piece` bytes, in
- * order, into one array, and closes it, so the source holds no handle and needs no teardown. A
- * failing close leaves the read's own outcome in place. `size` is the length the file had when the
- * source was created; a read the file no longer holds rejects with the `SOURCE` code, naming the
- * piece that came up short, as does a host failure, which the error carries as its cause. A read past
- * `size` rejects with the `SOURCE` code, a negative or fractional range with the `ARGUMENT` code, and
- * an aborted signal with the `ABORT` code. A `size` that is not a non-negative integer, or a `piece`
- * that is not an integer from 1 to `PIECE_LIMIT`, throws with the `ARGUMENT` code. Create one
- * through `createFileSource`, which reads the size.
+ * Each read opens the file, reads its range in pieces of at most `piece` bytes (looping on partial
+ * host reads until each piece fills or EOF), in order, into one array, and closes it, so the source
+ * holds no handle and needs no teardown. A failing close leaves the read's own outcome in place.
+ * `size` is the length the file had when the source was created; a read the file no longer holds
+ * rejects with the `SOURCE` code, naming the piece that came up short, as does a host failure, which
+ * the error carries as its cause. A read past `size` rejects with the `SOURCE` code, a negative or
+ * fractional range with the `ARGUMENT` code, and an aborted signal with the `ABORT` code. A `size`
+ * that is not a non-negative integer, or a `piece` that is not an integer from 1 to `PIECE_LIMIT`,
+ * throws with the `ARGUMENT` code. Create one through `createFileSource`, which reads the size.
  *
  * @example
  * ```ts
@@ -119,13 +120,7 @@ export class FileSource implements ByteSourceInterface {
 		})
 		try {
 			for (const [first, size] of computePieces(offset, length, this.#piece)) {
-				const { bytesRead } = await handle.read(bytes, first - offset, size, first)
-				if (bytesRead !== size) {
-					throw new InferError(
-						`The file ${quoteFaultText(String(this.#path))} returned ${bytesRead} of the ${size} bytes at ${first}; it is shorter than its ${this.#size}-byte size.`,
-						{ code: 'SOURCE', context: { offset: first, length: size, read: bytesRead } },
-					)
-				}
+				await this.#fillPiece(handle, bytes, first - offset, first, size, signal)
 			}
 		} catch (error) {
 			throw buildSourceError(
@@ -138,5 +133,28 @@ export class FileSource implements ByteSourceInterface {
 		}
 		checkSignal(signal, 'The read')
 		return bytes
+	}
+
+	// Fills one piece across partial host reads until `size` bytes arrive or EOF.
+	async #fillPiece(
+		handle: FileHandle,
+		bytes: Uint8Array<ArrayBuffer>,
+		target: number,
+		position: number,
+		size: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		let read = 0
+		for (let step = 0; step < size && read < size; step += 1) {
+			checkSignal(signal, 'The read')
+			const { bytesRead } = await handle.read(bytes, target + read, size - read, position + read)
+			if (bytesRead <= 0) {
+				throw new InferError(
+					`The file ${quoteFaultText(String(this.#path))} returned ${read} of the ${size} bytes at ${position}; it is shorter than its ${this.#size}-byte size.`,
+					{ code: 'SOURCE', context: { offset: position, length: size, read } },
+				)
+			}
+			read += bytesRead
+		}
 	}
 }

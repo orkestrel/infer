@@ -193,4 +193,54 @@ describe('FileSource', () => {
 			)
 		}
 	})
+
+	it('fills a piece across multiple partial host reads in order', async () => {
+		const reads = createRecorder<[offset: number, length: number, position: number, read: number]>()
+		const source = new FileSource(path, {
+			size: bytes.length,
+			piece: 5,
+			open: async (file, flags) => {
+				const handle = await open(file, flags)
+				const read = handle.read.bind(handle)
+				return Object.defineProperty(handle, 'read', {
+					value: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+						const chunk = Math.min(2, length)
+						const result = await read(buffer, offset, chunk, position)
+						reads.handler(offset, length, position, result.bytesRead)
+						return result
+					},
+				})
+			},
+		})
+		expect(Array.from(await source.read(1, 7))).toStrictEqual([1, 2, 3, 4, 5, 6, 7])
+		expect(reads.calls).toStrictEqual([
+			[0, 5, 1, 2],
+			[2, 3, 3, 2],
+			[4, 1, 5, 1],
+			[5, 2, 6, 2],
+		])
+	})
+
+	it('rejects with SOURCE when a partial piece hits EOF before completion', async () => {
+		const calls = createRecorder<[]>()
+		const source = new FileSource(path, {
+			size: bytes.length,
+			piece: 4,
+			open: async (file, flags) => {
+				const handle = await open(file, flags)
+				const read = handle.read.bind(handle)
+				return Object.defineProperty(handle, 'read', {
+					value: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+						calls.handler()
+						if (calls.count === 1) return read(buffer, offset, Math.min(2, length), position)
+						return { bytesRead: 0, buffer }
+					},
+				})
+			},
+		})
+		await expect(source.read(0, 4)).rejects.toMatchObject({
+			code: 'SOURCE',
+			context: { offset: 0, length: 4, read: 2 },
+		})
+	})
 })

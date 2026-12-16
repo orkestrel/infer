@@ -1,4 +1,10 @@
-import { createWGSLProgram, createWGSLSession, WGSL_USAGE } from '@orkestrel/wgsl'
+import {
+	createWGSLProgram,
+	createWGSLSession,
+	createWGSLStruct,
+	WGSL_EFT,
+	WGSL_USAGE,
+} from '@orkestrel/wgsl'
 import type { OptimizerStep, ParameterState, TokenSpan, TrainPlan } from '@src/core'
 import { requireValue } from '@orkestrel/test'
 import {
@@ -4368,5 +4374,204 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		// With |w| in [0.75, 1.25] and step ~5e-9 (< 0.17 * half-ULP), naive norms stall bit-for-bit while compensated advances
 		expect(naiveNorm.values.every((v, idx) => v === initNorm.values[idx])).toBe(true)
 		expect(compNorm.values.some((v, idx) => v !== initNorm.values[idx])).toBe(true)
+	})
+
+	it('resets stale compensation across true, false, and true AdamW steps and matches KernelBackward on two-stage decay EFT', async () => {
+		const f32Base = buildTinyUntiedBase()
+		const limit = 16
+		const span: TokenSpan = { tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8), prompt: 2 }
+
+		// (a) true -> false -> true stale-residual reset + KernelBackward parity
+		const gpuOpts = await createBackboneOptions(f32Base, limit)
+		const freshGpuOpts = await createBackboneOptions(f32Base, limit)
+		const cpuOpts = await createBackboneOptions(f32Base, limit)
+		const gpu = await createGraphicsBackward({
+			context: { ...gpuOpts.context, strict: true },
+			weights: gpuOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		const freshGpu = await createGraphicsBackward({
+			context: { ...freshGpuOpts.context, strict: true },
+			weights: freshGpuOpts.weights,
+			languages: navigator.gpu.wgslLanguageFeatures,
+		})
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		onTestFinished(async () => {
+			await gpu.destroy()
+			await freshGpu.destroy()
+			await cpu.destroy()
+			await gpuOpts.executor.destroy()
+			await freshGpuOpts.executor.destroy()
+			await cpuOpts.executor.destroy()
+		})
+
+		const plan: TrainPlan = {
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['attn_q'], norms: true },
+		}
+		await gpu.configure(plan)
+		await freshGpu.configure(plan)
+		await cpu.configure(plan)
+
+		const subOpt: OptimizerStep = {
+			step: 1,
+			rate: 5e-9,
+			decay: 0,
+			first: 0,
+			second: 0,
+			epsilon: 1e-8,
+			clip: 0,
+		}
+		for (let step = 1; step <= 5; step += 1) {
+			await gpu.zero()
+			await cpu.zero()
+			await gpu.accumulate(span)
+			await cpu.accumulate(span)
+			await gpu.step({ ...subOpt, step, compensated: true })
+			await cpu.step({ ...subOpt, step, compensated: true })
+		}
+		const activeGpuSnap = await gpu.snapshot()
+		expect(
+			activeGpuSnap.some(
+				(s) => s.compensation !== undefined && s.compensation.some((v) => v !== 0),
+			),
+		).toBe(true)
+
+		await gpu.zero()
+		await cpu.zero()
+		await gpu.accumulate(span)
+		await cpu.accumulate(span)
+		await gpu.step({ ...subOpt, step: 6, compensated: false })
+		await cpu.step({ ...subOpt, step: 6, compensated: false })
+		const clearedGpuSnap = await gpu.snapshot()
+		const clearedCpuSnap = await cpu.snapshot()
+		expect(clearedGpuSnap.every((s) => s.compensation === undefined)).toBe(true)
+		expect(clearedCpuSnap.every((s) => s.compensation === undefined)).toBe(true)
+
+		await freshGpu.restore(clearedGpuSnap)
+		for (let step = 7; step <= 10; step += 1) {
+			await gpu.zero()
+			await freshGpu.zero()
+			await cpu.zero()
+			await gpu.accumulate(span)
+			await freshGpu.accumulate(span)
+			await cpu.accumulate(span)
+			await gpu.step({ ...subOpt, step, compensated: true })
+			await freshGpu.step({ ...subOpt, step, compensated: true })
+			await cpu.step({ ...subOpt, step, compensated: true })
+		}
+		const resumedGpuSnap = await gpu.snapshot()
+		const freshResumedGpuSnap = await freshGpu.snapshot()
+		const resumedCpuSnap = await cpu.snapshot()
+		expect(snapshotsMatchBits(resumedGpuSnap, freshResumedGpuSnap)).toBe(true)
+		for (let i = 0; i < resumedCpuSnap.length; i += 1) {
+			const g = requireValue(resumedGpuSnap[i], `resumed gpu snap[${i}]`)
+			const c = requireValue(resumedCpuSnap[i], `resumed cpu snap[${i}]`)
+			expect(compareVectors(g.values, c.values).maxDiff).toBeLessThanOrEqual(1e-6)
+			expect(
+				compareVectors(g.compensation ?? new Float32Array(0), c.compensation ?? new Float32Array(0))
+					.maxDiff,
+			).toBeLessThanOrEqual(1e-6)
+		}
+
+		// (b) 2-stage decay-separated EFT parity with KernelBackward when |step| >> |w * decayRate|
+		for (const cautious of [false, true]) {
+			const dGpuOpts = await createBackboneOptions(f32Base, limit)
+			const dCpuOpts = await createBackboneOptions(f32Base, limit)
+			const dGpu = await createGraphicsBackward({
+				context: { ...dGpuOpts.context, strict: true },
+				weights: dGpuOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			})
+			const dCpu = createKernelBackward(pickKernelBackwardOptions(dCpuOpts))
+			onTestFinished(async () => {
+				await dGpu.destroy()
+				await dCpu.destroy()
+				await dGpuOpts.executor.destroy()
+				await dCpuOpts.executor.destroy()
+			})
+			await dGpu.configure(plan)
+			await dCpu.configure(plan)
+			const decayDomOpt: OptimizerStep = {
+				step: 1,
+				rate: 5e-2,
+				decay: 1e-7,
+				first: 0,
+				second: 0,
+				epsilon: 1e-8,
+				clip: 0,
+				cautious,
+				compensated: true,
+			}
+			for (let step = 1; step <= 6; step += 1) {
+				await dGpu.zero()
+				await dCpu.zero()
+				await dGpu.accumulate(span)
+				await dCpu.accumulate(span)
+				await dGpu.step({ ...decayDomOpt, step })
+				await dCpu.step({ ...decayDomOpt, step })
+			}
+			const dGpuSnap = await dGpu.snapshot()
+			const dCpuSnap = await dCpu.snapshot()
+			for (let i = 0; i < dCpuSnap.length; i += 1) {
+				const g = requireValue(dGpuSnap[i], `decay gpu snap[${i}]`)
+				const c = requireValue(dCpuSnap[i], `decay cpu snap[${i}]`)
+				expect(compareVectors(g.values, c.values).maxDiff).toBeLessThanOrEqual(1e-6)
+				expect(
+					compareVectors(
+						g.compensation ?? new Float32Array(0),
+						c.compensation ?? new Float32Array(0),
+					).maxDiff,
+				).toBeLessThanOrEqual(1e-6)
+			}
+		}
+
+		// (c) Live WebGPU adapter non-reassociation proof: computeExactSum(1.0, 2^-25).tail !== 0
+		const { device } = await openPassDevice()
+		const program = createWGSLProgram({
+			name: 'probe.eftNonReassoc',
+			entry: {
+				name: 'main',
+				size: [1, 1, 1],
+				source: /* wgsl */ `
+	let pair = computeExactSum(inputs[0], inputs[1]);
+	outputs[0] = pair.head;
+	outputs[1] = pair.tail;
+`,
+			},
+			slots: {
+				inputs: { access: 'read', element: 'f32' },
+				outputs: { access: 'read_write', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: createWGSLStruct('Shape', { count: 'u32' }) },
+			uses: [WGSL_EFT],
+		})
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		const inBuf = createPassBuffer(device, 16)
+		const outBuf = createPassBuffer(device, 16)
+		onTestFinished(async () => {
+			await session.destroy()
+			inBuf.destroy()
+			outBuf.destroy()
+			device.destroy()
+		})
+		const tinySubUlp = 2 ** -25
+		device.queue.writeBuffer(inBuf, 0, Float32Array.of(1.0, tinySubUlp, 0, 0))
+		const statement = await session.prepare(program)
+		const batch = session.batch()
+		batch.encode(
+			statement.bind({
+				inputs: { buffer: inBuf },
+				outputs: { buffer: outBuf },
+			}),
+			{ count: 1 },
+			[1, 1, 1],
+		)
+		const outBytes = batch.read(outBuf, 0, 16)
+		await batch.execute()
+		const eftOut = new Float32Array(await outBytes)
+		expect(eftOut[0]).toBe(1.0)
+		expect(eftOut[1]).toBe(tinySubUlp)
 	})
 })

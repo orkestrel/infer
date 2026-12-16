@@ -35259,23 +35259,27 @@ export function stepAdamW(
 			const step = aligned ? (rate * invShare * (m / corr1)) / (Math.sqrt(v / corr2) + epsilon) : 0
 			if (useCompensated) {
 				const comp = compensation[index] ?? 0
-				const negDelta = Math.fround(
-					-Math.fround(Math.fround(w * Math.fround(decayRate)) + Math.fround(step)),
+				const negStep = Math.fround(-Math.fround(step))
+				const negDecay = Math.fround(-Math.fround(w * Math.fround(decayRate)))
+				const deltaHead = Math.fround(negStep + negDecay)
+				const deltaDiff = Math.fround(deltaHead - negStep)
+				const deltaTail = Math.fround(
+					Math.fround(negStep - Math.fround(deltaHead - deltaDiff)) +
+						Math.fround(negDecay - deltaDiff),
 				)
-				const combinedHead = Math.fround(comp + negDelta)
-				const combinedDiff = Math.fround(combinedHead - comp)
-				const combinedTail = Math.fround(
-					Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
-						Math.fround(negDelta - combinedDiff),
+				const accHead = Math.fround(comp + deltaHead)
+				const accDiff = Math.fround(accHead - comp)
+				const accTail = Math.fround(
+					Math.fround(comp - Math.fround(accHead - accDiff)) + Math.fround(deltaHead - accDiff),
 				)
-				const updatedHead = Math.fround(w + combinedHead)
+				const updatedHead = Math.fround(w + accHead)
 				const updatedDiff = Math.fround(updatedHead - w)
 				const updatedTail = Math.fround(
 					Math.fround(w - Math.fround(updatedHead - updatedDiff)) +
-						Math.fround(combinedHead - updatedDiff),
+						Math.fround(accHead - updatedDiff),
 				)
 				values[index] = updatedHead
-				compensation[index] = Math.fround(updatedTail + combinedTail)
+				compensation[index] = Math.fround(updatedTail + Math.fround(accTail + deltaTail))
 			} else {
 				values[index] = Math.fround(w - (w * decayRate + step))
 			}
@@ -35297,21 +35301,27 @@ export function stepAdamW(
 				Math.fround(Math.fround(rate) * Math.fround(mHat)) /
 					Math.fround(Math.fround(Math.sqrt(Math.fround(vHat))) + Math.fround(epsilon)),
 			)
-			const negDelta = Math.fround(-Math.fround(Math.fround(w * Math.fround(decayRate)) + step))
-			const combinedHead = Math.fround(comp + negDelta)
-			const combinedDiff = Math.fround(combinedHead - comp)
-			const combinedTail = Math.fround(
-				Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
-					Math.fround(negDelta - combinedDiff),
+			const negStep = Math.fround(-step)
+			const negDecay = Math.fround(-Math.fround(w * Math.fround(decayRate)))
+			const deltaHead = Math.fround(negStep + negDecay)
+			const deltaDiff = Math.fround(deltaHead - negStep)
+			const deltaTail = Math.fround(
+				Math.fround(negStep - Math.fround(deltaHead - deltaDiff)) +
+					Math.fround(negDecay - deltaDiff),
 			)
-			const updatedHead = Math.fround(w + combinedHead)
+			const accHead = Math.fround(comp + deltaHead)
+			const accDiff = Math.fround(accHead - comp)
+			const accTail = Math.fround(
+				Math.fround(comp - Math.fround(accHead - accDiff)) + Math.fround(deltaHead - accDiff),
+			)
+			const updatedHead = Math.fround(w + accHead)
 			const updatedDiff = Math.fround(updatedHead - w)
 			const updatedTail = Math.fround(
 				Math.fround(w - Math.fround(updatedHead - updatedDiff)) +
-					Math.fround(combinedHead - updatedDiff),
+					Math.fround(accHead - updatedDiff),
 			)
 			values[index] = updatedHead
-			compensation[index] = Math.fround(updatedTail + combinedTail)
+			compensation[index] = Math.fround(updatedTail + Math.fround(accTail + deltaTail))
 		} else {
 			values[index] = Math.fround(w - (w * decayRate + (rate * mHat) / (Math.sqrt(vHat) + epsilon)))
 		}
@@ -35408,19 +35418,25 @@ export function computeParameterReading(
 					Math.fround(Math.fround(rate) * Math.fround(mHat)) /
 						Math.fround(Math.fround(Math.sqrt(Math.fround(vHat))) + Math.fround(epsilon)),
 				)
-				const negDelta = Math.fround(-Math.fround(Math.fround(w * Math.fround(decayRate)) + step))
-				const combinedHead = Math.fround(comp + negDelta)
-				const combinedDiff = Math.fround(combinedHead - comp)
-				const combinedTail = Math.fround(
-					Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
-						Math.fround(negDelta - combinedDiff),
+				const negStep = Math.fround(-step)
+				const negDecay = Math.fround(-Math.fround(w * Math.fround(decayRate)))
+				const deltaHead = Math.fround(negStep + negDecay)
+				const deltaDiff = Math.fround(deltaHead - negStep)
+				const deltaTail = Math.fround(
+					Math.fround(negStep - Math.fround(deltaHead - deltaDiff)) +
+						Math.fround(negDecay - deltaDiff),
 				)
-				const nextHead = Math.fround(w + combinedHead)
+				const accHead = Math.fround(comp + deltaHead)
+				const accDiff = Math.fround(accHead - comp)
+				const accTail = Math.fround(
+					Math.fround(comp - Math.fround(accHead - accDiff)) + Math.fround(deltaHead - accDiff),
+				)
+				const nextHead = Math.fround(w + accHead)
 				const nextDiff = Math.fround(nextHead - w)
 				const nextTail = Math.fround(
-					Math.fround(w - Math.fround(nextHead - nextDiff)) + Math.fround(combinedHead - nextDiff),
+					Math.fround(w - Math.fround(nextHead - nextDiff)) + Math.fround(accHead - nextDiff),
 				)
-				const nextComp = Math.fround(nextTail + combinedTail)
+				const nextComp = Math.fround(nextTail + Math.fround(accTail + deltaTail))
 				const delta = nextHead - w + (nextComp - comp)
 				updateSq += delta * delta
 			} else {
@@ -35447,21 +35463,25 @@ export function computeParameterReading(
 			const step = aligned ? (rate * invShare * (m / corr1)) / (Math.sqrt(v / corr2) + epsilon) : 0
 			if (useCompensated) {
 				const comp = compensation?.[index] ?? 0
-				const negDelta = Math.fround(
-					-Math.fround(Math.fround(w * Math.fround(decayRate)) + Math.fround(step)),
+				const negStep = Math.fround(-Math.fround(step))
+				const negDecay = Math.fround(-Math.fround(w * Math.fround(decayRate)))
+				const deltaHead = Math.fround(negStep + negDecay)
+				const deltaDiff = Math.fround(deltaHead - negStep)
+				const deltaTail = Math.fround(
+					Math.fround(negStep - Math.fround(deltaHead - deltaDiff)) +
+						Math.fround(negDecay - deltaDiff),
 				)
-				const combinedHead = Math.fround(comp + negDelta)
-				const combinedDiff = Math.fround(combinedHead - comp)
-				const combinedTail = Math.fround(
-					Math.fround(comp - Math.fround(combinedHead - combinedDiff)) +
-						Math.fround(negDelta - combinedDiff),
+				const accHead = Math.fround(comp + deltaHead)
+				const accDiff = Math.fround(accHead - comp)
+				const accTail = Math.fround(
+					Math.fround(comp - Math.fround(accHead - accDiff)) + Math.fround(deltaHead - accDiff),
 				)
-				const nextHead = Math.fround(w + combinedHead)
+				const nextHead = Math.fround(w + accHead)
 				const nextDiff = Math.fround(nextHead - w)
 				const nextTail = Math.fround(
-					Math.fround(w - Math.fround(nextHead - nextDiff)) + Math.fround(combinedHead - nextDiff),
+					Math.fround(w - Math.fround(nextHead - nextDiff)) + Math.fround(accHead - nextDiff),
 				)
-				const nextComp = Math.fround(nextTail + combinedTail)
+				const nextComp = Math.fround(nextTail + Math.fround(accTail + deltaTail))
 				const delta = nextHead - w + (nextComp - comp)
 				cautiousUpdateSq += delta * delta
 			} else {

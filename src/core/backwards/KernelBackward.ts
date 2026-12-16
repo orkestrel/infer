@@ -513,7 +513,12 @@ export class KernelBackward implements BackwardInterface {
 		const norm = Math.sqrt(normSq)
 		const clipScale = update.clip > 0 && norm > update.clip ? update.clip / (norm + 1e-12) : 1
 		const compensated = update.compensated === true
-		if (compensated) this.#compensated = true
+		if (compensated) {
+			this.#compensated = true
+		} else {
+			this.#compensations.clear()
+			this.#compensated = false
+		}
 		if (plan.mode === 'adapter') {
 			for (const slot of slots) {
 				const comp = compensated

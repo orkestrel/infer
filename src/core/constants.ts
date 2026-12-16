@@ -17242,11 +17242,12 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let rate = bitcast<f32>(shape.rate);
 	let decayRate = rate * bitcast<f32>(shape.decay);
 	let w = params[at];
-	let delta = w * decayRate + (rate * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));
-	let combined = computeExactSum(compensations[at], -delta);
-	let updated = computeExactSum(w, combined.head);
+	let step = (rate * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));
+	let deltaSum = computeExactSum(-step, -(w * decayRate));
+	let acc = computeExactSum(compensations[at], deltaSum.head);
+	let updated = computeExactSum(w, acc.head);
 	params[at] = updated.head;
-	compensations[at] = updated.tail + combined.tail;
+	compensations[at] = updated.tail + (acc.tail + deltaSum.tail);
 `,
 			},
 			slots: {
@@ -17288,11 +17289,11 @@ var<workgroup> kvTile: array<f32, 1040>;
 		step = (rate * scalars[4u] * mHat) / (sqrt(vHat) + bitcast<f32>(shape.epsilon));
 	}
 	let w = params[at];
-	let delta = w * decayRate + step;
-	let combined = computeExactSum(compensations[at], -delta);
-	let updated = computeExactSum(w, combined.head);
+	let deltaSum = computeExactSum(-step, -(w * decayRate));
+	let acc = computeExactSum(compensations[at], deltaSum.head);
+	let updated = computeExactSum(w, acc.head);
 	params[at] = updated.head;
-	compensations[at] = updated.tail + combined.tail;
+	compensations[at] = updated.tail + (acc.tail + deltaSum.tail);
 `,
 			},
 			slots: {
