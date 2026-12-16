@@ -83,7 +83,6 @@ import {
 	FORWARD_PROGRAMS,
 	FRAME_SLICE_MS,
 	GGUF_BLOCKS,
-	PASS_BANK_CAP,
 	PASS_DECODE,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
@@ -139,6 +138,7 @@ import {
 	encodeCompactTensor,
 	fillAdapterDown,
 	planPassBanks,
+	planPassRotary,
 	quoteFaultText,
 	readBaseMatrix,
 	readDeviceLimits,
@@ -372,42 +372,6 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#view = new Float32Array(resolved.context.memory.buffer)
 
 		const { architecture, limit, memory } = resolved.context
-		const banks = planPassBanks(resolved.weights, this.#limits, resolved.cap)
-		const attention = resolved.weights.blocks.some((block) => block.mixer === 'attention')
-		const rotaryBytes = attention ? 4 * limit * architecture.rotary : 0
-		if (rotaryBytes > 0) {
-			this.#checkBufferBound(rotaryBytes, 'rotary', true)
-		}
-		const lastBank = banks.at(-1)
-		const tailAligned =
-			lastBank === undefined
-				? 0
-				: alignOffset(lastBank.end - lastBank.start, this.#limits.alignment)
-		const bankCap = Math.min(resolved.cap ?? PASS_BANK_CAP, this.#limits.buffer)
-		const rotarySpill =
-			rotaryBytes > 0 && (lastBank === undefined || tailAligned + rotaryBytes > bankCap)
-		const bankSizes = banks.map((bank, index) =>
-			index === banks.length - 1
-				? rotarySpill
-					? alignOffset(bank.end - bank.start, 4)
-					: tailAligned + rotaryBytes
-				: alignOffset(bank.end - bank.start, 4),
-		)
-		const weightSizes = [...bankSizes, ...(rotarySpill ? [rotaryBytes] : [])]
-		const weightBufferCount = weightSizes.length
-		this.#banks = banks
-		this.#rotaryBuffer = rotarySpill
-			? banks.length === 0
-				? 1
-				: 11 + banks.length
-			: banks.length <= 1
-				? 1
-				: 10 + banks.length
-		this.#rotaryOffset = rotarySpill ? 0 : tailAligned
-		this.#weightBuffers = (weightBufferCount > 0 ? weightSizes : [16]).map((size) => {
-			this.#checkBufferBound(size, 'weights', false)
-			return createPassBuffer(device, size)
-		})
 		const planInput = {
 			architecture,
 			weights: resolved.weights,
@@ -418,6 +382,34 @@ export class GraphicsBackward implements BackwardInterface {
 			depth: 0,
 			...(resolved.cap === undefined ? {} : { cap: resolved.cap }),
 		}
+		const banks = planPassBanks(resolved.weights, this.#limits, resolved.cap)
+		const rotary = planPassRotary(planInput, banks)
+		const rotaryBytes = rotary?.size ?? 0
+		if (rotaryBytes > 0) {
+			this.#checkBufferBound(rotaryBytes, 'rotary', true)
+		}
+		const lastBank = banks.at(-1)
+		const tailAligned =
+			lastBank === undefined
+				? 0
+				: alignOffset(lastBank.end - lastBank.start, this.#limits.alignment)
+		const rotarySpill = rotary !== undefined && rotary.buffer > banks.length
+		const bankSizes = banks.map((bank, index) =>
+			index === banks.length - 1
+				? rotarySpill
+					? alignOffset(bank.end - bank.start, 4)
+					: tailAligned + rotaryBytes
+				: alignOffset(bank.end - bank.start, 4),
+		)
+		const weightSizes = [...bankSizes, ...(rotarySpill ? [rotaryBytes] : [])]
+		const weightBufferCount = weightSizes.length
+		this.#banks = banks
+		this.#rotaryBuffer = rotary === undefined || rotary.buffer <= 1 ? 1 : 10 + rotary.buffer
+		this.#rotaryOffset = rotary?.offset ?? 0
+		this.#weightBuffers = (weightBufferCount > 0 ? weightSizes : [16]).map((size) => {
+			this.#checkBufferBound(size, 'weights', false)
+			return createPassBuffer(device, size)
+		})
 		const rawMemory = new Uint8Array(memory.buffer)
 		const uploadChunk = 64 * 1024 * 1024
 		for (const [bankIndex, bank] of this.#banks.entries()) {
@@ -4161,6 +4153,8 @@ export class GraphicsBackward implements BackwardInterface {
 				return FORWARD_PROGRAMS.recur[selection.entry]
 			case 'rotate':
 				return FORWARD_PROGRAMS.rotate[selection.entry]
+			case 'ropeCache':
+				return FORWARD_PROGRAMS.ropeCache[selection.entry]
 			case 'lora':
 				return FORWARD_PROGRAMS.lora[selection.entry]
 			case 'select':

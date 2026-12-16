@@ -4508,15 +4508,136 @@ export interface PassFuseOptions {
 }
 
 /**
+ * Carries one graphics forward's planned Buffer 0 activation and scratch layout, with element
+ * offsets starting at zero.
+ *
+ * @remarks
+ * Holds per-pass working tensors for at most `Math.min(limit, FORWARD_CHUNK)` rows. Dense
+ * decoders omit the `hidden` LoRA scratch region, while mixture-of-experts decoders include both
+ * `experts` and `hidden`.
+ *
+ * @example
+ * ```ts
+ * const state = computePassStateLayout(architecture, 128)
+ * state.projected // 0
+ * ```
+ */
+export interface PassStateLayout {
+	/** Holds the element offset where projected mixer inputs begin (`0`). */
+	readonly projected: number
+	/** Holds the element offset where attended head outputs begin. */
+	readonly attended: number
+	/** Holds the element offset where residual activation rows begin. */
+	readonly residual: number
+	/** Holds the element offset where normalized activation rows begin. */
+	readonly normed: number
+	/** Holds the element offset where gated feed-forward rows begin. */
+	readonly gated: number
+	/** Holds the element offset where gated product rows begin. */
+	readonly product: number
+	/** Holds the element offset where vocabulary readout logits begin. */
+	readonly logits: number
+	/** Holds the element offset where attention gate rows begin. */
+	readonly gates: number
+	/** Holds optional mixture-of-experts scratch offsets in elements. */
+	readonly experts?: ExpertScratchLayout
+	/** Holds the element offset of stacked LoRA hidden scratch on mixture-of-experts models. */
+	readonly hidden?: number
+	/** Holds the total Buffer 0 allocation length in bytes. */
+	readonly length: number
+}
+
+/**
+ * Carries where a planned forward's cosine/sine rotary table sits across weight banks or an
+ * overflow buffer.
+ *
+ * @example
+ * ```ts
+ * const rotary: PassRotary = { buffer: 1, offset: 0, size: 32_768 }
+ * ```
+ */
+export interface PassRotary {
+	/** Holds the device buffer index carrying the rotary table (`buffer > banks.length` indicates spill). */
+	readonly buffer: number
+	/** Holds the aligned byte offset of the rotary table within `buffer`. */
+	readonly offset: number
+	/** Holds the aligned byte size of the rotary table. */
+	readonly size: number
+}
+
+/**
+ * Carries one attention block's device cache slice and relative `K`/`V` offsets.
+ *
+ * @example
+ * ```ts
+ * cache.mixer // 'attention'
+ * ```
+ */
+export interface PassAttentionCache extends PassBinding {
+	/** Identifies an attention mixer cache slice. */
+	readonly mixer: 'attention'
+	/** Holds the relative offset of keys in 32-bit elements from the slice start. */
+	readonly keys: number
+	/** Holds the relative offset of values in 32-bit elements from the slice start. */
+	readonly values: number
+	/** Holds one cached KV row width in bytes. */
+	readonly stride: number
+}
+
+/**
+ * Carries one Gated DeltaNet block's device cache slice and relative state offsets.
+ *
+ * @example
+ * ```ts
+ * cache.mixer // 'delta'
+ * ```
+ */
+export interface PassDeltaCache extends PassBinding {
+	/** Identifies a gated delta mixer cache slice. */
+	readonly mixer: 'delta'
+	/** Holds the relative offset of the convolution window in 32-bit elements from the slice start. */
+	readonly window: number
+	/** Holds the relative offset of the recurrent matrix in 32-bit elements from the slice start. */
+	readonly matrix: number
+}
+
+/**
+ * Discriminates one decoder block's device cache slice between attention and Gated DeltaNet layers.
+ *
+ * @example
+ * ```ts
+ * const kind: PassBlockCache['mixer'] = block.mixer
+ * ```
+ */
+export type PassBlockCache = PassAttentionCache | PassDeltaCache
+
+/**
+ * Carries all planned cache bank buffer sizes and per-block cache slices for one graphics forward.
+ *
+ * @example
+ * ```ts
+ * plan.caches.buffers.length // >= 1
+ * ```
+ */
+export interface PassCachePlan {
+	/** Holds each planned cache buffer's byte length, ordered from the first cache buffer index. */
+	readonly buffers: readonly number[]
+	/** Holds one cache slice per decoder block in layer order. */
+	readonly blocks: readonly PassBlockCache[]
+}
+
+/**
  * Carries one graphics forward's plan: the device buffers it binds, its weight bank windows, and
  * its block passes, in dispatch order.
  *
  * @remarks
  * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`, ordered as
- * `[state, ...banks, rotary?, adapter?, section?]`. `banks` holds the planned kernel-memory byte
- * windows backing device buffers `1..banks.length`; when the rotary table does not fit at the
- * aligned tail of the last bank, it spills into buffer `1 + banks.length` and shifts any active
- * `adapter` and `section` buffers by one slot. Every binding of `passes` lies inside one of them.
+ * `[state, ...banks, rotary?, ...caches, adapter?, section?]`. `banks` holds the planned
+ * kernel-memory byte windows backing device buffers `1..banks.length`; when the rotary table does
+ * not fit at the aligned tail of the last bank, it spills into buffer `1 + banks.length`; `caches`
+ * holds the planned attention KV and delta cache buffers right after the weight banks and any
+ * spilled rotary buffer, shifting any active `adapter` and `section` buffers by their count. Every
+ * binding of `passes` lies inside one of them.
  * `passes` runs the embedding rows and the blocks the input names, in order, and the readout's
  * passes follow them. `spans` holds the number of the embedding rows' passes, then the number of
  * each block's, in order, so it sums to the length of `passes`; `computePassSubmissions` groups the
@@ -4532,6 +4653,14 @@ export interface PassPlan {
 	readonly buffers: readonly number[]
 	/** Holds the planned weight bank windows in kernel memory, matching device buffers `1..banks.length`. */
 	readonly banks: readonly PassBank[]
+	/** Holds where the rotary table sits when at least one attention block is present. */
+	readonly rotary?: PassRotary
+	/** Holds the planned cache buffer sizes and per-block cache slices. */
+	readonly caches: PassCachePlan
+	/** Holds the device buffer index of the active LoRA adapter when bound. */
+	readonly adapter?: number
+	/** Holds the device buffer index of the active section patch when bound. */
+	readonly section?: number
 	/** Holds the forward's compute passes, in dispatch order. */
 	readonly passes: readonly PassDispatch[]
 	/** Holds the number of the embedding rows' passes, then of each block's, in order. */
@@ -8405,6 +8534,7 @@ export interface PassEntryMap {
 		| 'slotsF16Fast'
 		| 'slotsQ8_0Fast'
 		| 'decode'
+		| 'slotDecode'
 		| 'slotsDecode'
 		| 'slotsF16Decode'
 		| 'slotsQ8_0Decode'
@@ -8452,8 +8582,8 @@ export interface PassEntryMap {
 	readonly factor: 'main'
 	/** Names the entries of the `addNorm` pass program. */
 	readonly addNorm: 'main' | 'fast'
-	/** Names the entry of the `ropeCache` pass program. */
-	readonly ropeCache: 'main'
+	/** Names the entries of the `ropeCache` pass program. */
+	readonly ropeCache: 'main' | 'slot'
 	/** Names the entry of the `deltaPrep` pass program. */
 	readonly deltaPrep: 'main'
 	/** Names the entry of the `deltaGateNorm` pass program. */

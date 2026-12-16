@@ -198,11 +198,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 75 format-free programs and 114 family programs, 189 forward programs in all', () => {
-		expect(FREE).toHaveLength(75)
+	it('counts 77 format-free programs and 114 family programs, 191 forward programs in all', () => {
+		expect(FREE).toHaveLength(77)
 		expect(FAMILY_PROGRAMS).toHaveLength(114)
-		expect(PROGRAMS).toHaveLength(189)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(189)
+		expect(PROGRAMS).toHaveLength(191)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(191)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -227,6 +227,7 @@ describe('FORWARD_PROGRAMS', () => {
 					'slotsF16Fast',
 					'slotsQ8_0Fast',
 					'decode',
+					'slotDecode',
 					'slotsDecode',
 					'slotsF16Decode',
 					'slotsQ8_0Decode',
@@ -260,7 +261,7 @@ describe('FORWARD_PROGRAMS', () => {
 			['mixture', ['main']],
 			['factor', ['main']],
 			['addNorm', ['main', 'fast']],
-			['ropeCache', ['main']],
+			['ropeCache', ['main', 'slot']],
 			['deltaPrep', ['main']],
 			['deltaGateNorm', ['main']],
 			['routeFused', ['main']],
@@ -293,7 +294,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(75)
+		expect(readings).toHaveLength(77)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -304,7 +305,9 @@ describe('FORWARD_PROGRAMS', () => {
 						['outer', 'routeFused', 'expertBucket', 'multiplyLora'].includes(program) ||
 						(program === 'lora' && entry === 'projectFast') ||
 						(program === 'attend' &&
-							['decode', 'slotsDecode', 'slotsF16Decode', 'slotsQ8_0Decode'].includes(entry))
+							['decode', 'slotDecode', 'slotsDecode', 'slotsF16Decode', 'slotsQ8_0Decode'].includes(
+								entry,
+							))
 							? [256, 1, 1]
 							: [64, 1, 1],
 						'shape',
@@ -879,6 +882,72 @@ describe('resolvePassProgram', () => {
 			{ program: 'recur', entry: 'main' },
 			{ program: 'recur', entry: 'slot' },
 		])
+	})
+
+	it('selects slotDecode for a decode attend that binds a cache and ropeCache.slot beyond two bindings', () => {
+		const b: PassBinding = { buffer: 0, offset: 0, size: 64 }
+		expect([
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [b],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 2 : value)),
+			}),
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 2 : value)),
+			}),
+			resolvePassProgram({
+				program: 'ropeCache',
+				bindings: [b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+			resolvePassProgram({
+				program: 'ropeCache',
+				bindings: [b, b, b],
+				groups: GROUPS,
+				parameters: WORDS,
+			}),
+		]).toStrictEqual([
+			{ program: 'attend', entry: 'decode' },
+			{ program: 'attend', entry: 'slotDecode' },
+			{ program: 'ropeCache', entry: 'main' },
+			{ program: 'ropeCache', entry: 'slot' },
+		])
+	})
+
+	it('reads and writes the cache slot in attend.slotDecode and ropeCache.slot while their single-buffer twins keep the state', () => {
+		const decode = FORWARD_PROGRAMS.attend.decode
+		const slotDecode = FORWARD_PROGRAMS.attend.slotDecode
+		expect(slotDecode.entry.size).toStrictEqual(decode.entry.size)
+		expect(slotDecode.slots).toStrictEqual({
+			state: { access: 'read_write', element: 'f32' },
+			cache: { access: 'read', element: 'f32' },
+		})
+		expect(slotDecode.entry.source).toContain('cache[kRow + d]')
+		expect(slotDecode.entry.source).toContain('cache[vRow + d]')
+		expect(slotDecode.entry.source).not.toContain('state[kRow + d]')
+		expect(slotDecode.entry.source).not.toContain('state[vRow + d]')
+		expect(slotDecode.entry.source).toContain('qDecode[local] = state[query + local]')
+		const main = FORWARD_PROGRAMS.ropeCache.main
+		const slot = FORWARD_PROGRAMS.ropeCache.slot
+		expect(slot.slots).toStrictEqual({
+			state: { access: 'read_write', element: 'f32' },
+			table: { access: 'read', element: 'f32' },
+			cache: { access: 'read_write', element: 'f32' },
+		})
+		expect(main.slots).toStrictEqual({
+			state: { access: 'read_write', element: 'f32' },
+			table: { access: 'read', element: 'f32' },
+		})
+		expect(slot.entry.source).toContain('cache[kDst + off0]')
+		expect(slot.entry.source).toContain('cache[kDst + tail] = state[kSrc + tail]')
+		expect(slot.entry.source).toContain('cache[shape.valCache + token * kvSpan + vRel]')
+		expect(slot.entry.source).toContain('state[start] = first * cosine - second * sine')
+		expect(slot.uniform.struct).toBe(main.uniform.struct)
 	})
 
 	it.for(BATCHED)(

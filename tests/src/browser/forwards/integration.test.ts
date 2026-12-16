@@ -359,8 +359,8 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 	it.for([
 		[FORWARD_CHUNK, 1, 1, 1],
 		[12, 3, 1, 3],
-		[5, 8, 1, 3],
-		[4, 9, 1, 3],
+		[5, 8, 1, 8],
+		[4, 9, 1, 9],
 	] as const)(
 		'submits at chunk %s a 12-row prompt in %s submissions, a one-row step in %s, and an embed in %s',
 		async ([chunk, prompt, step, embed]) => {
@@ -403,7 +403,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		expect(checks.count).toBe(5)
 	})
 
-	it('submits at chunk 6 and taper 6 a 12-row prompt in 7 submissions, a one-row step in 1, and an embed in 3', async () => {
+	it('submits at chunk 6 and taper 6 a 12-row prompt in 7 submissions, a one-row step in 1, and an embed in 7', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
 		const { device } = await openPassDevice()
@@ -423,7 +423,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		await forward.predict({ sequence: ROWS, past: ROWS.length - 1, check: () => undefined })
 		expect(submits.count).toBe(8)
 		await forward.embed({ tokens: ROWS, depth: 3, check: () => undefined })
-		expect(submits.count).toBe(11)
+		expect(submits.count).toBe(15)
 	})
 
 	it.for(FORWARD_CASES)(
@@ -4523,8 +4523,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			patch,
 			cap: spillCap,
 		})
-		// [state, ...banks, rotary, adapter, section] => length === 1 + banks.length + 3
-		expect(spillPlan.buffers.length).toBe(1 + spillPlan.banks.length + 3)
+		// [state, ...banks, rotary, ...caches, adapter, section] => length === 1 + banks.length + 1 + caches.buffers.length + 2
+		expect(spillPlan.buffers.length).toBe(
+			1 + spillPlan.banks.length + 1 + spillPlan.caches.buffers.length + 2,
+		)
 
 		const spilled = new GraphicsForward(spillOpened.device, {
 			context: strictContext,

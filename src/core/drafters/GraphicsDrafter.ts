@@ -15,10 +15,11 @@ import type {
 	DraftProposal,
 	ExecutorContext,
 	GraphicsDrafterOptions,
-	MemoryLayout,
 	PassBinding,
 	PassDispatch,
+	PassPlan,
 	PassPlanInput,
+	PassStateLayout,
 	SamplerInterface,
 	ShaderFeatures,
 	SharedEmbedding,
@@ -64,6 +65,8 @@ import {
 	computeDrafterPrefix,
 	computeMemoryLayout,
 	computePassGroups,
+	computePassStateLayout,
+	computeRotaryImage,
 	computeRowPasses,
 	computeTensorBytes,
 	createPassBuffer,
@@ -85,13 +88,15 @@ import {
  * with an `8 * count` byte readback.
  *
  * @remarks
- * Buffer 0 holds the state (activation rows and the draft attention block's KV cache); buffer 1
- * holds immutable repacked base weights (including the `Q8_0`-repacked joining matrix when
- * quantized) and the rotary table; buffer 2 holds the persistent `8 * count` byte unroll buffer for
- * greedy proposals. `propose` runs Step 0 over the missing prefix rows (`tokens.slice(past)`) and
- * Steps `1 .. count - 1` (each 1 row at `tokens.length + step - 1`) in one batch, one `submit()`,
- * and one readback; `draft` runs each step's forward and reads back its own state and vocabulary
- * logits for coupled sampling through `sampler.distribute` and `sampler.draw`.
+ * Buffer 0 holds the activation and scratch rows; buffers `1..banks.length` hold immutable repacked
+ * base weight banks (including the `Q8_0`-repacked joining matrix when quantized) and any inline
+ * rotary table (with an overflow bank when spilled); the draft block's cache buffers follow; and
+ * the trailing unroll buffer holds the persistent `8 * count` byte greedy proposal buffer, while
+ * any external shared embedding buffer binds dynamically. `propose` runs Step 0 over the missing
+ * prefix rows (`tokens.slice(past)`) and Steps `1 .. count - 1` (each 1 row at
+ * `tokens.length + step - 1`) in one batch, one `submit()`, and one readback; `draft` runs each
+ * step's forward and reads back its own state and vocabulary logits for coupled sampling through
+ * `sampler.distribute` and `sampler.draw`.
  *
  * @example
  * ```ts
@@ -111,8 +116,11 @@ export class GraphicsDrafter implements DrafterInterface {
 	readonly #count: number
 	readonly #limits: DeviceLimits
 	readonly #features: ShaderFeatures
-	readonly #layout: MemoryLayout
-	readonly #buffers: readonly [state: GPUBuffer, weights: GPUBuffer]
+	readonly #stateLayout: PassStateLayout
+	readonly #memoryBase: number
+	readonly #plan: PassPlan
+	readonly #stateBuffer: GPUBuffer
+	readonly #buffers: readonly GPUBuffer[]
 	readonly #shared: SharedEmbedding | undefined
 	readonly #embeddingBuffer: GPUBuffer | undefined
 	readonly #embeddingOffset: number
@@ -307,7 +315,8 @@ export class GraphicsDrafter implements DrafterInterface {
 		this.#shared = embedding
 		this.#limits = readDeviceLimits(device.limits)
 		this.#features = readShaderFeatures(device, context.strict, features)
-		this.#layout = computeMemoryLayout(context.architecture, context.limit)
+		this.#stateLayout = computePassStateLayout(context.architecture, context.limit)
+		this.#memoryBase = computeMemoryLayout(context.architecture, context.limit).weights
 		const planInput: PassPlanInput = {
 			architecture: context.architecture,
 			weights,
@@ -324,7 +333,10 @@ export class GraphicsDrafter implements DrafterInterface {
 				{ code: 'DEVICE', context: { banks: plan.banks.length } },
 			)
 		}
+		const rotarySpill = plan.rotary !== undefined && plan.rotary.buffer > plan.banks.length
+		const weightBufferCount = plan.banks.length + (rotarySpill ? 1 : 0)
 		const [stateBytes = 0, storedBytes = 0] = plan.buffers
+		this.#plan = plan
 		const unrollBytes = alignOffset(Math.max(16, 8 * count), 16)
 		if (unrollBytes > this.#limits.buffer || unrollBytes > this.#limits.binding) {
 			throw new InferError(
@@ -376,14 +388,36 @@ export class GraphicsDrafter implements DrafterInterface {
 					repackQ8_0Run(
 						rawMemory.subarray(weights.projection.offset, weights.projection.offset + projSize),
 					),
-					weights.projection.offset - this.#layout.weights,
+					weights.projection.offset - this.#memoryBase,
 				)
 			}
 			const stateBuffer = createPassBuffer(device, stateBytes)
 			allocated.push(stateBuffer)
-			const weightsBuffer = createPassBuffer(device, storedBytes)
-			allocated.push(weightsBuffer)
-			device.queue.writeBuffer(weightsBuffer, 0, weightBytes)
+			const weightBuffers = plan.buffers.slice(1, 1 + weightBufferCount).map((size) => {
+				const buffer = createPassBuffer(device, size)
+				allocated.push(buffer)
+				return buffer
+			})
+			const [weightsBuffer, spillBuffer] = weightBuffers
+			if (weightsBuffer !== undefined) {
+				if (rotarySpill) {
+					device.queue.writeBuffer(weightsBuffer, 0, weightBytes, 0, storedBytes)
+				} else {
+					device.queue.writeBuffer(weightsBuffer, 0, weightBytes)
+				}
+			}
+			if (spillBuffer !== undefined) {
+				device.queue.writeBuffer(
+					spillBuffer,
+					0,
+					computeRotaryImage(context.architecture, context.limit),
+				)
+			}
+			const cacheBuffers = plan.caches.buffers.map((size) => {
+				const buffer = createPassBuffer(device, size)
+				allocated.push(buffer)
+				return buffer
+			})
 			const unrollBuffer = createPassBuffer(device, unrollBytes)
 			allocated.push(unrollBuffer)
 			if (canBorrowGraphics && embedding?.graphics !== undefined) {
@@ -419,7 +453,8 @@ export class GraphicsDrafter implements DrafterInterface {
 				this.#embeddingOffset = 0
 				this.#ownsEmbeddingBuffer = false
 			}
-			this.#buffers = [stateBuffer, weightsBuffer]
+			this.#stateBuffer = stateBuffer
+			this.#buffers = [stateBuffer, ...weightBuffers, ...cacheBuffers]
 			this.#unrollBuffer = unrollBuffer
 			const oneStepPasses = this.#buildStepPasses(1, 0, 0).length
 			const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
@@ -539,8 +574,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		this.#destroyed = true
 		await Promise.allSettled(Array.from(this.#forwards))
 		await this.#session.destroy()
-		this.#buffers[0].destroy()
-		this.#buffers[1].destroy()
+		for (const buffer of this.#buffers) buffer.destroy()
 		if (this.#ownsEmbeddingBuffer) this.#embeddingBuffer?.destroy()
 		this.#unrollBuffer.destroy()
 		if (this.#ownsDevice) this.#device.destroy()
@@ -614,7 +648,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		const [past, fed] = this.#prepare(tokens, states)
 		const missingTokens = tokens.slice(past)
 		const { dimension } = this.#context.architecture
-		const { activations, normed, gated } = this.#layout
+		const { normed, gated } = this.#stateLayout
 		const fuseOptions = { limits: this.#limits, strict: this.#context.strict }
 		const prefixChunks = computeRowPasses(0, missingTokens.length, FORWARD_CHUNK)
 		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
@@ -623,8 +657,8 @@ export class GraphicsDrafter implements DrafterInterface {
 		this.#check(signal)
 		const buffers =
 			this.#embeddingBuffer === undefined
-				? [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
-				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer, this.#unrollBuffer]
+				? [...this.#buffers, this.#unrollBuffer]
+				: [...this.#buffers, this.#embeddingBuffer, this.#unrollBuffer]
 		for (const [start, end] of prefixChunks.slice(0, -1)) {
 			await this.#runPrefixChunk(
 				missingTokens.slice(start, end),
@@ -657,8 +691,8 @@ export class GraphicsDrafter implements DrafterInterface {
 		const bytes = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
-				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + gated) }, tokenData)
-				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + normed) }, fedData)
+				batch.write({ buffer: this.#stateBuffer, offset: 4 * gated }, tokenData)
+				batch.write({ buffer: this.#stateBuffer, offset: 4 * normed }, fedData)
 				this.#encodePasses(batch, statements, passes, buffers)
 				const result = batch.read(this.#unrollBuffer, 0, 8 * this.#count)
 				batch.submit()
@@ -759,7 +793,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		signal: AbortSignal | undefined,
 	): Promise<void> {
 		const { dimension } = this.#context.architecture
-		const { activations, normed, gated } = this.#layout
+		const { normed, gated } = this.#stateLayout
 		const passes = fusePasses(this.#buildStepPasses(tokens.length, past, undefined, false), {
 			limits: this.#limits,
 			strict: this.#context.strict,
@@ -774,8 +808,8 @@ export class GraphicsDrafter implements DrafterInterface {
 		await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
-				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + gated) }, tokenData)
-				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + normed) }, fedData)
+				batch.write({ buffer: this.#stateBuffer, offset: 4 * gated }, tokenData)
+				batch.write({ buffer: this.#stateBuffer, offset: 4 * normed }, fedData)
 				this.#encodePasses(batch, statements, passes, buffers)
 				batch.submit()
 				const done = this.#settle(batch)
@@ -797,7 +831,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		signal: AbortSignal | undefined,
 	): Promise<readonly [scores: Float32Array, state: Float32Array]> {
 		const { dimension, vocabulary } = this.#context.architecture
-		const { activations, normed, gated, logits } = this.#layout
+		const { normed, gated, logits } = this.#stateLayout
 		const chunks = computeRowPasses(0, tokens.length, FORWARD_CHUNK)
 		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
 			await this.#shared.graphics.ready
@@ -805,8 +839,8 @@ export class GraphicsDrafter implements DrafterInterface {
 		this.#check(signal)
 		const buffers =
 			this.#embeddingBuffer === undefined
-				? [this.#buffers[0], this.#buffers[1]]
-				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer]
+				? this.#buffers
+				: [...this.#buffers, this.#embeddingBuffer]
 		for (const [start, end] of chunks.slice(0, -1)) {
 			await this.#runPrefixChunk(
 				tokens.slice(start, end),
@@ -836,12 +870,12 @@ export class GraphicsDrafter implements DrafterInterface {
 		const [stateBytes, logitBytes] = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
-				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + gated) }, tokenData)
-				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + normed) }, fedData)
+				batch.write({ buffer: this.#stateBuffer, offset: 4 * gated }, tokenData)
+				batch.write({ buffer: this.#stateBuffer, offset: 4 * normed }, fedData)
 				this.#encodePasses(batch, statements, passes, buffers)
 				const result = batch.read([
-					{ buffer: this.#buffers[0], offset: 4 * (activations + normed), size: 4 * dimension },
-					{ buffer: this.#buffers[0], offset: 4 * (activations + logits), size: 4 * vocabulary },
+					{ buffer: this.#stateBuffer, offset: 4 * normed, size: 4 * dimension },
+					{ buffer: this.#stateBuffer, offset: 4 * logits, size: 4 * vocabulary },
 				])
 				batch.submit()
 				const done = this.#settle(batch)
@@ -869,9 +903,9 @@ export class GraphicsDrafter implements DrafterInterface {
 	): readonly PassDispatch[] {
 		const { architecture, limit } = this.#context
 		const { dimension, vocabulary, epsilon } = architecture
-		const { activations, residual, normed, gated, logits } = this.#layout
-		const base = this.#layout.weights
-		const stateBinding: PassBinding = { buffer: 0, offset: 0, size: base }
+		const { residual, normed, gated, logits } = this.#stateLayout
+		const base = this.#memoryBase
+		const stateBinding: PassBinding = { buffer: 0, offset: 0, size: this.#stateLayout.length }
 		const planInput: PassPlanInput = {
 			architecture,
 			weights: this.#weights,
@@ -885,12 +919,12 @@ export class GraphicsDrafter implements DrafterInterface {
 			this.#shared === undefined
 				? { ...this.#weights.embedding, offset: this.#weights.embedding.offset - base }
 				: { ...this.#shared.embedding, offset: this.#embeddingOffset }
-		const embeddingBufferIndex = this.#embeddingBuffer === undefined ? 1 : 2
+		const embeddingBufferIndex = this.#embeddingBuffer === undefined ? 1 : this.#buffers.length
 		const corePasses: readonly PassDispatch[] = [
 			...buildEmbedPasses(this.#limits, stateBinding, embeddingMatrix, {
 				columns: dimension,
-				ids: activations + gated,
-				destination: activations + residual,
+				ids: gated,
+				destination: residual,
 				count,
 				buffer: embeddingBufferIndex,
 			}),
@@ -899,17 +933,17 @@ export class GraphicsDrafter implements DrafterInterface {
 				epsilon,
 				count,
 				heads: 1,
-				source: { offset: activations + residual, stride: dimension, pitch: dimension },
-				destination: { offset: activations + gated, stride: 2 * dimension, pitch: dimension },
+				source: { offset: residual, stride: dimension, pitch: dimension },
+				destination: { offset: gated, stride: 2 * dimension, pitch: dimension },
 			}),
 			buildNormalizePass(this.#limits, stateBinding, this.#weights.state - base, {
 				width: dimension,
 				epsilon,
 				count,
 				heads: 1,
-				source: { offset: activations + normed, stride: dimension, pitch: dimension },
+				source: { offset: normed, stride: dimension, pitch: dimension },
 				destination: {
-					offset: activations + gated + dimension,
+					offset: gated + dimension,
 					stride: 2 * dimension,
 					pitch: dimension,
 				},
@@ -921,12 +955,12 @@ export class GraphicsDrafter implements DrafterInterface {
 				{
 					columns: 2 * dimension,
 					count,
-					source: activations + gated,
-					destination: { offset: activations + residual, stride: dimension },
+					source: gated,
+					destination: { offset: residual, stride: dimension },
 				},
 			),
-			...buildAttentionPasses(planInput, 0),
-			...buildFeedPasses(planInput, 0),
+			...buildAttentionPasses(planInput, 0, this.#plan),
+			...buildFeedPasses(planInput, 0, this.#plan),
 		]
 		if (!readout) return corePasses
 		const readoutPasses: readonly PassDispatch[] = [
@@ -937,17 +971,17 @@ export class GraphicsDrafter implements DrafterInterface {
 				count: 1,
 				heads: 1,
 				source: {
-					offset: activations + residual + (count - 1) * dimension,
+					offset: residual + (count - 1) * dimension,
 					stride: dimension,
 					pitch: dimension,
 				},
-				destination: { offset: activations + normed, stride: dimension, pitch: dimension },
+				destination: { offset: normed, stride: dimension, pitch: dimension },
 			}),
 			...buildMultiplyPasses(this.#limits, stateBinding, embeddingMatrix, {
 				columns: dimension,
 				count: 1,
-				source: activations + normed,
-				destination: { offset: activations + logits, stride: vocabulary },
+				source: normed,
+				destination: { offset: logits, stride: vocabulary },
 				buffer: embeddingBufferIndex,
 			}),
 		]
@@ -955,7 +989,7 @@ export class GraphicsDrafter implements DrafterInterface {
 		const [selectPasses, selectDest] = this.#planArgmaxPasses()
 		const unrollSize = alignOffset(Math.max(16, 8 * this.#count), 16)
 		const unrollBinding: PassBinding = {
-			buffer: this.#embeddingBuffer === undefined ? 2 : 3,
+			buffer: this.#embeddingBuffer === undefined ? this.#buffers.length : this.#buffers.length + 1,
 			offset: 0,
 			size: unrollSize,
 		}
@@ -972,29 +1006,29 @@ export class GraphicsDrafter implements DrafterInterface {
 							count: 1,
 							width: 1,
 							source: { offset: selectDest, stride: 1 },
-							destination: { offset: activations + gated, stride: 1 },
+							destination: { offset: gated, stride: 1 },
 						}),
 					]
 				: []
 		return [...readoutPasses, ...selectPasses, copyToUnroll, ...copyNextToken]
 	}
 
-	// Plans two-pass GPU argmax in `[activations, activations + normed)` without touching `ownState` at `activations + normed`.
+	// Plans two-pass GPU argmax in `[0, normed)` without touching `ownState` at `normed`.
 	#planArgmaxPasses(): readonly [passes: readonly PassDispatch[], destination: number] {
 		const { vocabulary } = this.#context.architecture
-		const { activations, normed, logits } = this.#layout
-		const stateBinding: PassBinding = { buffer: 0, offset: 0, size: this.#layout.weights }
+		const { normed, logits } = this.#stateLayout
+		const stateBinding: PassBinding = { buffer: 0, offset: 0, size: this.#stateLayout.length }
 		const maxScratch = Math.max(0, normed - 2)
 		const maxBlocksAllowed = Math.max(1, Math.floor(maxScratch / 2))
 		const rawSelect = buildSelectPasses(this.#limits, stateBinding, {
-			source: activations + logits,
-			scratch: activations,
-			destination: activations + Math.min(maxBlocksAllowed, 256) * 2,
+			source: logits,
+			scratch: 0,
+			destination: Math.min(maxBlocksAllowed, 256) * 2,
 			length: vocabulary,
 			limit: 1,
 		})
 		const actualBlocks = Math.min(rawSelect[0]?.parameters[6] ?? 1, maxBlocksAllowed)
-		const destination = activations + actualBlocks * 2
+		const destination = actualBlocks * 2
 		const passes: readonly PassDispatch[] =
 			actualBlocks === (rawSelect[0]?.parameters[6] ?? 1)
 				? rawSelect.map((pass) => ({
@@ -1002,7 +1036,7 @@ export class GraphicsDrafter implements DrafterInterface {
 						parameters: [
 							pass.parameters[0] ?? 0,
 							pass.parameters[1] ?? 0,
-							activations,
+							0,
 							destination,
 							vocabulary,
 							1,
@@ -1014,29 +1048,13 @@ export class GraphicsDrafter implements DrafterInterface {
 							program: 'select',
 							bindings: [stateBinding],
 							groups: [actualBlocks, 1, 1],
-							parameters: [
-								0,
-								activations + logits,
-								activations,
-								destination,
-								vocabulary,
-								1,
-								actualBlocks,
-							],
+							parameters: [0, logits, 0, destination, vocabulary, 1, actualBlocks],
 						},
 						{
 							program: 'select',
 							bindings: [stateBinding],
 							groups: [1, 1, 1],
-							parameters: [
-								1,
-								activations + logits,
-								activations,
-								destination,
-								vocabulary,
-								1,
-								actualBlocks,
-							],
+							parameters: [1, logits, 0, destination, vocabulary, 1, actualBlocks],
 						},
 					]
 		return [passes, destination]
@@ -1068,6 +1086,8 @@ export class GraphicsDrafter implements DrafterInterface {
 				return FORWARD_PROGRAMS.recur[selection.entry]
 			case 'rotate':
 				return FORWARD_PROGRAMS.rotate[selection.entry]
+			case 'ropeCache':
+				return FORWARD_PROGRAMS.ropeCache[selection.entry]
 			case 'lora':
 				return FORWARD_PROGRAMS.lora[selection.entry]
 			case 'select':

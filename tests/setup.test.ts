@@ -233,6 +233,7 @@ import {
 	FORWARD_RUN_TAIL,
 	matchesForwardRun,
 	readForwardRun,
+	createMockGraphicsDevice,
 } from './setup.js'
 import type { LeaseEvent } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
@@ -3581,5 +3582,47 @@ describe('buildDiffuserFixture', () => {
 			sd1F32.weights.unet,
 		)
 		expect(stBlock).toHaveLength(8 * 2 * 2)
+	})
+
+	it('tracks allocations, queue writes, copies, binds, shader labels, and destroys with createMockGraphicsDevice', async () => {
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 4096,
+			maxStorageBufferBindingSize: 1024,
+		})
+		expect(mock.limits.maxBufferSize).toBe(4096)
+		expect(mock.limits.maxStorageBufferBindingSize).toBe(1024)
+
+		const src = mock.device.createBuffer({ size: 512, usage: 0 })
+		const dst = mock.device.createBuffer({ size: 512, usage: 0 })
+		const payload = new Uint8Array([10, 20, 30, 40])
+		mock.device.queue.writeBuffer(src, 256, payload)
+		const encoder = mock.device.createCommandEncoder()
+		encoder.copyBufferToBuffer(src, 256, dst, 0, 4)
+		encoder.clearBuffer(src, 256, 4)
+		encoder.finish()
+		await src.mapAsync()
+		expect(new Uint8Array(src.getMappedRange(256, 4))).toStrictEqual(new Uint8Array([0, 0, 0, 0]))
+		src.unmap()
+		await dst.mapAsync()
+		expect(new Uint8Array(dst.getMappedRange(0, 4))).toStrictEqual(payload)
+		dst.unmap()
+		expect(mock.copies).toStrictEqual([{ srcId: 0, srcOff: 256, dstId: 1, dstOff: 0, size: 4 }])
+
+		expect(mock.device.createBindGroupLayout()).toBeDefined()
+		mock.device.createBindGroup({
+			entries: [
+				{ resource: { buffer: src, offset: 0, size: 256 } },
+				{ resource: { buffer: dst, offset: 256, size: 256 } },
+			],
+		})
+		expect(mock.boundIds).toStrictEqual(new Set([0, 1]))
+		expect(mock.bindEntries).toHaveLength(2)
+
+		await mock.device.createShaderModule({ label: 'ropeCache.slot' }).getCompilationInfo()
+		expect(mock.compiled).toStrictEqual(['ropeCache.slot'])
+
+		src.destroy()
+		expect(mock.buffers[0]?.destroyed).toBe(true)
+		expect(mock.buffers[1]?.destroyed).toBe(false)
 	})
 })

@@ -163,13 +163,17 @@ import type {
 	PassAdapterPair,
 	PassBank,
 	PassBinding,
+	PassBlockCache,
+	PassCachePlan,
 	PassDispatch,
 	PassFuseOptions,
 	PassPlan,
 	PassPlanInput,
+	PassRotary,
 	PassSectionEntry,
 	PassSectionLayout,
 	PassSelection,
+	PassStateLayout,
 	PromptPart,
 	QuantizationFormat,
 	QuantizationRecipe,
@@ -28689,11 +28693,14 @@ export function buildRotatePass(
  *
  * @remarks
  * Row `t` reads from `source.offset + t * source.stride` and writes to `destination.offset + t *
- * destination.stride`; the two ranges must not overlap. Offsets count the state's elements.
+ * destination.stride`; the two ranges must not overlap. Offsets count the state's elements. With a
+ * `cache` binding the destination rows land in that cache slice, so the destination offset counts its
+ * elements and the program runs as the `slot` entry.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
- * @param options - The row count, the row width, and where the rows are read and written
+ * @param options - The row count, the row width, where the rows are read and written, and an optional
+ * cache slice binding the destination rows land in
  * @returns The pass
  *
  * @example
@@ -28709,12 +28716,13 @@ export function buildCopyPass(
 		readonly width: number
 		readonly source: { readonly offset: number; readonly stride: number }
 		readonly destination: { readonly offset: number; readonly stride: number }
+		readonly cache?: PassBinding
 	},
 ): PassDispatch {
-	const { count, width, source, destination } = options
+	const { count, width, source, destination, cache } = options
 	return {
 		program: 'copy',
-		bindings: [state],
+		bindings: cache === undefined ? [state] : [state, cache],
 		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
 		parameters: [
 			source.offset,
@@ -28737,14 +28745,15 @@ export function buildCopyPass(
  * `keys` and `values`. Its scores take `scale` rounded to single precision, `1 / √width` by default
  * and an `ArchitectureScales` attention multiplier where the base declares one, its weights
  * `exp(score - peak)`, and its output, at `destination.offset + t * destination.stride + h * width`,
- * the weighted mean of the values. Offsets count the state's elements. Thrown with the `ARGUMENT`
- * code when `width` passes 512, the most lanes the program's workgroup holds.
+ * the weighted mean of the values. Offsets count the state's elements, but with a `cache` binding the
+ * `keys` and `values` count that cache slice's elements and the pass binds it second. Thrown with the
+ * `ARGUMENT` code when `width` passes 512, the most lanes the program's workgroup holds.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param options - Where the queries, keys, values, and outputs sit, the cache row width as `span`,
  * the past, the token count, the query heads, the query heads per group as `ratio`, the head width,
- * and the optional score scale
+ * the optional score scale, and an optional cache slice binding
  * @returns The pass
  *
  * @example
@@ -28767,6 +28776,7 @@ export function buildAttendPass(
 		readonly ratio: number
 		readonly width: number
 		readonly scale?: number
+		readonly cache?: PassBinding
 	},
 ): PassDispatch {
 	const {
@@ -28780,6 +28790,7 @@ export function buildAttendPass(
 		heads,
 		ratio,
 		width,
+		cache,
 		scale = 1 / Math.sqrt(width),
 	} = options
 	if (width > 8 * PASS_WORKGROUP) {
@@ -28790,7 +28801,7 @@ export function buildAttendPass(
 	}
 	return {
 		program: 'attend',
-		bindings: [state],
+		bindings: cache === undefined ? [state] : [state, cache],
 		groups: computePassGroups(count * heads, limits),
 		parameters: [
 			query.offset,
@@ -29209,13 +29220,14 @@ export function buildExpertPass(
  * Each channel reads its three earlier inputs from the window, `channels` elements a row, or zeros
  * where `cold` is `true`, convolves each of `count` rows from `rows` in order with its four taps,
  * stores the sum's SiLU over its input, and writes its last three inputs back to the window. `taps`
- * counts bytes in the weights' buffer, and every other offset counts the state's elements.
+ * counts bytes in the weights' buffer, and every other offset counts the state's elements, but with a
+ * `cache` binding `window` counts that cache slice's elements.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param taps - The byte offset of the taps, four for each channel
  * @param options - The rows' offset and stride, the window's offset, the row count, the channel
- * count, and whether the window starts from zeros
+ * count, whether the window starts from zeros, and an optional cache slice binding
  * @returns The pass
  *
  * @example
@@ -29235,13 +29247,14 @@ export function buildConvolvePass(
 		readonly channels: number
 		readonly cold: boolean
 		readonly buffer?: number
+		readonly cache?: PassBinding
 	},
 ): PassDispatch {
-	const { rows, stride, window, count, channels, cold, buffer = 1 } = options
+	const { rows, stride, window, count, channels, cold, buffer = 1, cache } = options
 	const [binding, offset] = buildPassBinding(buffer, taps, taps + 16 * channels, limits)
 	return {
 		program: 'convolve',
-		bindings: [state, binding],
+		bindings: cache === undefined ? [state, binding] : [state, binding, cache],
 		groups: computePassGroups(Math.ceil(channels / PASS_WORKGROUP), limits),
 		parameters: [rows, stride, window, count, channels, offset / 4, cold ? 1 : 0],
 	}
@@ -29317,13 +29330,14 @@ export function buildDecayPass(
  * writes its dot product with the query, scaled by `1 / √width` rounded to single precision, at
  * `destination.offset + t * destination.spacing + j * width`. Each dot product sums column `k` into
  * lane `k % 4` and reduces the lanes as `(0 + 1) + (2 + 3)`, as the CPU's does; `width` is a
- * multiple of 4. Offsets count the state's elements.
+ * multiple of 4. Offsets count the state's elements, but with a `cache` binding `cells` counts that
+ * cache slice's elements.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param options - The projection rows' offset, the matrices' offset, the outputs' offset and
- * spacing, the row count, the key and value heads, the head width, the row stride, and whether the
- * matrices start from zeros
+ * spacing, the row count, the key and value heads, the head width, the row stride, whether the
+ * matrices start from zeros, and an optional cache slice binding
  * @returns The pass
  *
  * @example
@@ -29344,12 +29358,13 @@ export function buildRecurPass(
 		readonly width: number
 		readonly stride: number
 		readonly cold: boolean
+		readonly cache?: PassBinding
 	},
 ): PassDispatch {
-	const { rows, cells, destination, count, keys, values, width, stride, cold } = options
+	const { rows, cells, destination, count, keys, values, width, stride, cold, cache } = options
 	return {
 		program: 'recur',
-		bindings: [state],
+		bindings: cache === undefined ? [state] : [state, cache],
 		groups: computePassGroups(Math.ceil((values * width) / PASS_WORKGROUP), limits),
 		parameters: [
 			rows,
@@ -30399,27 +30414,27 @@ export function buildAttentionPasses(
 	const { architecture, weights, limit, limits, count, past } = input
 	const { family, dimension, queries, groups, head, rotary, epsilon } = architecture
 	const { gated, normed, interleaved } = ARCHITECTURE_FAMILIES[family]
-	const layout = computeMemoryLayout(architecture, limit)
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const block = weights.blocks[layer]
-	const cache = layout.blocks[layer]
+	const cache = resolvedPlan.caches.blocks[layer]
 	if (block?.mixer !== 'attention' || cache?.mixer !== 'attention') {
 		throw new InferError(`Block ${layer} is no attention block of the weights.`, {
 			code: 'ARGUMENT',
 			context: { layer },
 		})
 	}
-	const base = layout.weights
-	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const state: PassBinding = { buffer: 0, offset: 0, size: stateLayout.length }
 	const projection = computeProjection(architecture)
 	const width = queries * head
 	const span = groups * head
 	const keyed = (gated ? 2 : 1) * width
 	const pitch = (gated ? 2 : 1) * head
-	const projected = layout.activations + layout.projected
-	const residual = layout.activations + layout.residual
-	const normedRows = layout.activations + layout.normed
-	const attended = layout.activations + layout.attended
-	const gates = layout.activations + layout.gates
+	const projected = stateLayout.projected
+	const residual = stateLayout.residual
+	const normedRows = stateLayout.normed
+	const attended = stateLayout.attended
+	const gates = stateLayout.gates
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const adapterLayout =
@@ -30428,17 +30443,14 @@ export function buildAttentionPasses(
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
-	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
-	const rotarySpill = buffers.length - 1 - extra > banks.length
-	const rotaryBuffer = rotarySpill ? 1 + banks.length : banks.length
-	const lastBank = banks.at(-1)
-	const table =
-		rotarySpill || lastBank === undefined
-			? 0
-			: alignOffset(lastBank.end - lastBank.start, limits.alignment)
-	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
-	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
+	const { banks } = resolvedPlan
+	const { buffer: rotaryBuffer, offset: table } = resolvedPlan.rotary ?? {
+		buffer: 1,
+		offset: 0,
+	}
+	const adapterBuffer = resolvedPlan.adapter ?? 0
+	const sectionBuffer = resolvedPlan.section ?? 0
+	const cacheBinding: PassBinding = { buffer: cache.buffer, offset: cache.offset, size: cache.size }
 	const attnNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qPatch = sectionLayout?.entries.get(`${layer}:attn_q`)
 	const kPatch = sectionLayout?.entries.get(`${layer}:attn_k`)
@@ -30614,12 +30626,14 @@ export function buildAttentionPasses(
 			width: span,
 			source: { offset: projected + keyed, stride: projection },
 			destination: { offset: cache.keys + past * span, stride: span },
+			cache: cacheBinding,
 		}),
 		buildCopyPass(limits, state, {
 			count,
 			width: span,
 			source: { offset: projected + keyed + span, stride: projection },
 			destination: { offset: cache.values + past * span, stride: span },
+			cache: cacheBinding,
 		}),
 		buildAttendPass(limits, state, {
 			query: { offset: projected, stride: projection, pitch },
@@ -30632,6 +30646,7 @@ export function buildAttentionPasses(
 			heads: queries,
 			ratio: queries / groups,
 			width: head,
+			cache: cacheBinding,
 			...(architecture.scales === undefined ? {} : { scale: architecture.scales.attention }),
 		}),
 		...(gated
@@ -30698,9 +30713,10 @@ export function buildDeltaPasses(
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, past } = input
 	const { dimension, epsilon, delta } = architecture
-	const layout = computeMemoryLayout(architecture, limit)
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const block = weights.blocks[layer]
-	const cache = layout.blocks[layer]
+	const cache = resolvedPlan.caches.blocks[layer]
 	if (delta === undefined || block?.mixer !== 'delta' || cache?.mixer !== 'delta') {
 		throw new InferError(`Block ${layer} is no delta block of the weights.`, {
 			code: 'ARGUMENT',
@@ -30708,16 +30724,15 @@ export function buildDeltaPasses(
 		})
 	}
 	const { keys, values, head } = delta
-	const base = layout.weights
-	const state: PassBinding = { buffer: 0, offset: 0, size: base }
+	const state: PassBinding = { buffer: 0, offset: 0, size: stateLayout.length }
 	const stride = computeDeltaProjection(delta)
 	const channels = computeChannels(delta)
 	const inner = values * head
-	const projected = layout.activations + layout.projected
-	const residual = layout.activations + layout.residual
-	const normedRows = layout.activations + layout.normed
-	const gatedRows = layout.activations + layout.gated
-	const product = layout.activations + layout.product
+	const projected = stateLayout.projected
+	const residual = stateLayout.residual
+	const normedRows = stateLayout.normed
+	const gatedRows = stateLayout.gated
+	const product = stateLayout.product
 	const betas = projected + channels + inner
 	const outputs = { offset: gatedRows + inner, stride: 2 * inner, pitch: head }
 	const cold = past === 0
@@ -30729,11 +30744,10 @@ export function buildDeltaPasses(
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
-	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
-	const rotarySpill = buffers.length - 1 - extra > banks.length
-	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
-	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
+	const { banks } = resolvedPlan
+	const adapterBuffer = resolvedPlan.adapter ?? 0
+	const sectionBuffer = resolvedPlan.section ?? 0
+	const cacheBinding: PassBinding = { buffer: cache.buffer, offset: cache.offset, size: cache.size }
 	const deltaNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qkvPatch = sectionLayout?.entries.get(`${layer}:attn_qkv`)
 	const gatePatch = sectionLayout?.entries.get(`${layer}:attn_gate`)
@@ -30880,6 +30894,7 @@ export function buildDeltaPasses(
 			channels,
 			cold,
 			buffer: tapsBuf,
+			cache: cacheBinding,
 		}),
 		buildUnitPass(limits, state, {
 			base: projected,
@@ -30916,6 +30931,7 @@ export function buildDeltaPasses(
 			width: head,
 			stride,
 			cold,
+			cache: cacheBinding,
 		}),
 		buildNormalizePass(limits, state, ssmNormOff, {
 			width: head,
@@ -30995,7 +31011,7 @@ export function buildFeedPasses(
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count, depth } = input
 	const { dimension, width, epsilon } = architecture
-	const layout = computeMemoryLayout(architecture, limit)
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const block = weights.blocks[layer]
 	if (block === undefined) {
 		throw new InferError(`Block ${layer} is no block of the weights.`, {
@@ -31003,12 +31019,11 @@ export function buildFeedPasses(
 			context: { layer },
 		})
 	}
-	const base = layout.weights
-	const state: PassBinding = { buffer: 0, offset: 0, size: base }
-	const residual = layout.activations + layout.residual
-	const normedRows = layout.activations + layout.normed
-	const gatedRows = layout.activations + layout.gated
-	const product = layout.activations + layout.product
+	const state: PassBinding = { buffer: 0, offset: 0, size: stateLayout.length }
+	const residual = stateLayout.residual
+	const normedRows = stateLayout.normed
+	const gatedRows = stateLayout.gated
+	const product = stateLayout.product
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const adapterLayout =
@@ -31018,18 +31033,15 @@ export function buildFeedPasses(
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
 	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
-	const { banks, buffers } = resolvedPlan
-	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
-	const rotarySpill = buffers.length - 1 - extra > banks.length
-	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
-	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
+	const { banks } = resolvedPlan
+	const adapterBuffer = resolvedPlan.adapter ?? 0
+	const sectionBuffer = resolvedPlan.section ?? 0
 	const next = weights.blocks[layer + 1]
 	const nextNormPatch = sectionLayout?.entries.get(`${layer + 1}:ffn_norm`)
 	const predicted =
-		layout.experts === undefined
+		stateLayout.experts === undefined
 			? 0
-			: layout.activations +
-				layout.experts.ledger +
+			: stateLayout.experts.ledger +
 				1 +
 				2 * (layer + 1) * Math.ceil((architecture.moe?.experts ?? 0) / 32)
 	const [nextNormOff, nextNormBuf] =
@@ -31207,28 +31219,26 @@ export function buildRouterPasses(
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count } = input
 	const { dimension, moe } = architecture
-	const layout = computeMemoryLayout(architecture, limit)
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const experts = weights.blocks[layer]?.experts
-	const scratch = layout.experts
+	const scratch = stateLayout.experts
 	if (moe === undefined || scratch === undefined || experts === undefined) {
 		throw new InferError(`Block ${layer} is no mixture-of-experts block of the weights.`, {
 			code: 'ARGUMENT',
 			context: { layer },
 		})
 	}
-	const base = layout.weights
-	const state: PassBinding = { buffer: 0, offset: 0, size: base }
-	const normedRows = layout.activations + layout.normed
-	const scores = layout.activations + scratch.scores
+	const state: PassBinding = { buffer: 0, offset: 0, size: stateLayout.length }
+	const normedRows = stateLayout.normed
+	const scores = scratch.scores
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const { banks, buffers } = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
-	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
-	const rotarySpill = buffers.length - 1 - extra > banks.length
-	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
-	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
+	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
+	const { banks } = resolvedPlan
+	const adapterBuffer = resolvedPlan.adapter ?? 0
+	const sectionBuffer = resolvedPlan.section ?? 0
 	const routerPatch = sectionLayout?.entries.get(`${layer}:ffn_gate_inp`)
 	const [routerOff, routerBuf] =
 		routerPatch === undefined
@@ -31263,12 +31273,12 @@ export function buildRouterPasses(
 		),
 		...buildRoutePasses(limits, state, {
 			logits: { offset: scores, stride: moe.experts },
-			routes: layout.activations + scratch.routes,
-			weights: layout.activations + scratch.weights,
+			routes: scratch.routes,
+			weights: scratch.weights,
 			count,
 			experts: moe.experts,
 			active: moe.active,
-			fault: layout.activations + scratch.ledger,
+			fault: scratch.ledger,
 			mask,
 		}),
 	]
@@ -31309,10 +31319,16 @@ export function buildExpertFeedPasses(
 ): readonly PassDispatch[] {
 	const { architecture, weights, limit, limits, count } = input
 	const { dimension, width, epsilon, moe } = architecture
-	const layout = computeMemoryLayout(architecture, limit)
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const block = weights.blocks[layer]
-	const scratch = layout.experts
-	if (moe === undefined || scratch === undefined || block?.experts === undefined) {
+	const scratch = stateLayout.experts
+	const hidden = stateLayout.hidden
+	if (
+		moe === undefined ||
+		scratch === undefined ||
+		hidden === undefined ||
+		block?.experts === undefined
+	) {
 		throw new InferError(`Block ${layer} is no mixture-of-experts block of the weights.`, {
 			code: 'ARGUMENT',
 			context: { layer },
@@ -31320,16 +31336,14 @@ export function buildExpertFeedPasses(
 	}
 	const { active, experts } = moe
 	const feed = block.experts
-	const base = layout.weights
-	const state: PassBinding = { buffer: 0, offset: 0, size: base }
-	const residual = layout.activations + layout.residual
-	const normedRows = layout.activations + layout.normed
-	const products = layout.activations + layout.gated
-	const routes = layout.activations + scratch.routes
-	const rows = layout.activations + scratch.scratch
-	const outputs = layout.activations + scratch.output
-	const hidden = layout.quantized / 4
-	const room = (layout.weights - layout.quantized) / 4
+	const state: PassBinding = { buffer: 0, offset: 0, size: stateLayout.length }
+	const residual = stateLayout.residual
+	const normedRows = stateLayout.normed
+	const products = stateLayout.gated
+	const routes = scratch.routes
+	const rows = scratch.scratch
+	const outputs = scratch.output
+	const room = stateLayout.length / 4 - hidden
 	const items = count * active
 	const activeAdapter =
 		input.adapter !== undefined && input.adapter.scale !== 0 ? input.adapter : undefined
@@ -31340,11 +31354,9 @@ export function buildExpertFeedPasses(
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
 	const resolvedPlan = plan ?? planPasses({ ...input, count: 1, past: 0, depth: 0 })
-	const { banks, buffers } = resolvedPlan
-	const extra = (activeAdapter === undefined ? 0 : 1) + (input.patch === undefined ? 0 : 1)
-	const rotarySpill = buffers.length - 1 - extra > banks.length
-	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
-	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
+	const { banks } = resolvedPlan
+	const adapterBuffer = resolvedPlan.adapter ?? 0
+	const sectionBuffer = resolvedPlan.section ?? 0
 	const ffnNormPatch = sectionLayout?.entries.get(`${layer}:ffn_norm`)
 	const [ffnNormOff, ffnNormBuf] =
 		ffnNormPatch === undefined
@@ -31437,7 +31449,7 @@ export function buildExpertFeedPasses(
 		...buildRouterPasses(
 			input,
 			layer,
-			layout.activations + scratch.ledger + 1 + (2 * layer + 1) * Math.ceil(experts / 32),
+			scratch.ledger + 1 + (2 * layer + 1) * Math.ceil(experts / 32),
 			resolvedPlan,
 		),
 		...[gate, up].flatMap((entry, half): readonly PassDispatch[] => [
@@ -31494,7 +31506,7 @@ export function buildExpertFeedPasses(
 		]),
 		buildMixturePass(limits, state, {
 			output: { offset: outputs, stride: dimension },
-			weights: layout.activations + scratch.weights,
+			weights: scratch.weights,
 			active,
 			destination: { offset: normedRows, stride: dimension },
 			count,
@@ -31598,6 +31610,154 @@ export function buildExpertLoraPasses(
 			}),
 		]
 	})
+}
+
+/**
+ * Computes one graphics forward's Buffer 0 activation and scratch layout from offset zero.
+ *
+ * @remarks
+ * Holds the same activation, logits, gate, and expert scratch rows as `computeMemoryLayout`, for at
+ * most `Math.min(limit, FORWARD_CHUNK)` rows, but counts every element offset from the start of
+ * buffer 0 (`projected` is `0`), because the attention and delta caches live in their own device
+ * buffers. A dense decoder's `length` covers the rows through the gate rows; a mixture-of-experts
+ * decoder's adds `hidden`, the aligned region the stacked LoRA scratch uses, `Math.min(limit,
+ * FORWARD_CHUNK) * widest` elements wide. `computeMemoryLayout` and `computeMemoryLength` stay
+ * unchanged, as the CPU and WebAssembly memories and the weight base depend on them.
+ *
+ * @param architecture - The decoder's shape
+ * @param limit - The most cache rows one forward admits
+ * @returns The Buffer 0 layout
+ *
+ * @example
+ * ```ts
+ * computePassStateLayout(architecture, 128).projected // 0
+ * ```
+ */
+export function computePassStateLayout(architecture: Architecture, limit: number): PassStateLayout {
+	const { family, dimension, queries, head, width, vocabulary, moe } = architecture
+	const active = Math.min(limit, FORWARD_CHUNK)
+	const attended = active * computeProjectedWidth(architecture)
+	const residual = attended + active * queries * head
+	const normed = residual + active * dimension
+	const gated = normed + active * dimension
+	const product = gated + 2 * active * width
+	const logits = product + active * width
+	const gates = logits + vocabulary
+	const baseEnd = gates + (ARCHITECTURE_FAMILIES[family].gated ? active * queries * head : 0)
+	const scratch =
+		moe === undefined ? undefined : computeExpertScratch(architecture, active, baseEnd)
+	const hidden = alignOffset(scratch?.[1] ?? baseEnd, MEMORY_ALIGNMENT)
+	const widest = Math.max(dimension, queries * head, width)
+	return {
+		projected: 0,
+		attended,
+		residual,
+		normed,
+		gated,
+		product,
+		logits,
+		gates,
+		...(scratch === undefined ? {} : { experts: scratch[0] }),
+		...(moe === undefined ? {} : { hidden }),
+		length:
+			moe === undefined
+				? 4 * alignOffset(baseEnd, MEMORY_ALIGNMENT)
+				: 4 * alignOffset(hidden + active * widest, MEMORY_ALIGNMENT),
+	}
+}
+
+/**
+ * Plans where the cosine/sine rotary table sits across weight banks or an overflow buffer.
+ *
+ * @remarks
+ * Returns `undefined` when no block of the weights runs attention or the architecture's `rotary`
+ * is not positive. The table, `4 * limit * rotary` bytes, appends at the aligned end of the last
+ * bank when it fits within `Math.min(input.cap ?? PASS_BANK_CAP, limits.buffer)`; otherwise it
+ * spills into its own buffer `1 + banks.length` at offset `0`.
+ *
+ * @param input - Pass planning inputs
+ * @param banks - Planned weight banks
+ * @returns The rotary buffer, offset, and size, or `undefined` when no attention block is present
+ *
+ * @example
+ * ```ts
+ * planPassRotary(input, banks)?.buffer // >= 1
+ * ```
+ */
+export function planPassRotary(
+	input: PassPlanInput,
+	banks: readonly PassBank[],
+): PassRotary | undefined {
+	const attention = input.weights.blocks.some((block) => block.mixer === 'attention')
+	const size = attention ? 4 * input.limit * input.architecture.rotary : 0
+	if (size <= 0) return undefined
+	const lastBank = banks.at(-1)
+	const tailAligned =
+		lastBank === undefined ? 0 : alignOffset(lastBank.end - lastBank.start, input.limits.alignment)
+	const bankCap = Math.min(input.cap ?? PASS_BANK_CAP, input.limits.buffer)
+	const spilled = lastBank === undefined || tailAligned + size > bankCap
+	return {
+		buffer: spilled ? 1 + banks.length : Math.max(1, banks.length),
+		offset: spilled ? 0 : tailAligned,
+		size,
+	}
+}
+
+/**
+ * Plans banked device cache buffers and aligned per-block cache slices starting at buffer `base`.
+ *
+ * @remarks
+ * Packs each block's slice in layer order into cache buffers capped at `Math.min(PASS_BANK_CAP,
+ * limits.buffer)`, starting another buffer where a slice would pass the cap, and aligns every slice's
+ * start to `limits.alignment`. An attention block's slice holds `limit` key rows then `limit`
+ * value rows of `groups * head` elements (`keys` is `0` and `values` is `limit * groups * head`,
+ * both in elements from the slice start); a delta block's holds the `taps - 1` convolution window
+ * rows then its value heads' matrices (`window` is `0`). Thrown with the `DEVICE` code when one
+ * block's slice passes `limits.binding` or `limits.buffer`.
+ *
+ * @param input - Pass planning inputs
+ * @param base - First device buffer index assigned to caches
+ * @returns The cache bank byte sizes and per-block cache slices
+ *
+ * @example
+ * ```ts
+ * planPassCaches(input, 2).blocks.length === input.architecture.layers // true
+ * ```
+ */
+export function planPassCaches(input: PassPlanInput, base: number): PassCachePlan {
+	const { architecture, limit, limits } = input
+	const { groups, head, delta } = architecture
+	const cap = Math.min(PASS_BANK_CAP, limits.buffer)
+	const buffers: number[] = []
+	const blocks: PassBlockCache[] = []
+	for (const mixer of computeMixers(architecture)) {
+		const keyed = limit * groups * head
+		const window = delta === undefined ? 0 : (delta.taps - 1) * computeChannels(delta)
+		const matrix = delta === undefined ? 0 : delta.values * delta.head * delta.head
+		const size = mixer === 'attention' ? 8 * keyed : 4 * (window + matrix)
+		if (size > limits.binding || size > limits.buffer) {
+			throw new InferError(
+				`A ${mixer} block's cache slice of ${size} bytes passes the device's binding limit of ${limits.binding} or buffer limit of ${limits.buffer} bytes.`,
+				{
+					code: 'DEVICE',
+					context: { size, binding: limits.binding, buffer: limits.buffer, layer: blocks.length },
+				},
+			)
+		}
+		const tail = buffers.at(-1)
+		const start = tail === undefined ? 0 : alignOffset(tail, limits.alignment)
+		const joined = tail !== undefined && start + size <= cap
+		const offset = joined ? start : 0
+		const index = joined ? buffers.length - 1 : buffers.length
+		buffers[index] = offset + size
+		const binding: PassBinding = { buffer: base + index, offset, size }
+		blocks.push(
+			mixer === 'attention'
+				? { ...binding, mixer, keys: 0, values: keyed, stride: 4 * groups * head }
+				: { ...binding, mixer, window: 0, matrix: window },
+		)
+	}
+	return { buffers, blocks }
 }
 
 /**
@@ -31775,29 +31935,32 @@ export function resolvePassBank(
 
 /**
  * Plans one graphics forward's passes: its positional device buffers (`[state, ...banks, rotary?,
- * adapter?, section?]`), the embedding rows, and the first `depth` blocks over `count` rows into
- * cache rows `past` onward.
+ * ...caches, adapter?, section?]`), the embedding rows, and the first `depth` blocks over `count` rows
+ * into cache rows `past` onward.
  *
  * @remarks
- * Buffer `0` holds the state, the kernel memory's bytes before its weights, which every pass binds
- * whole as its first binding; the forward writes each row's token id there, as a 32-bit unsigned
- * integer, from the normed rows' first element. Buffers `1..banks.length` hold the multi-bank
- * weight windows planned by `planPassBanks` (capped at `min(input.cap ?? PASS_BANK_CAP,
- * limits.buffer)`). When the base runs attention, the rotary table appends at the aligned end of
- * the last bank, or spills into its own buffer `1 + banks.length` if appending would exceed the
- * bank cap. When `input.adapter` is present with non-zero `scale`, its rank scratch region and
- * aligned LoRA matrices sit in buffer `1 + banks.length + (rotarySpill ? 1 : 0)`. When
- * `input.patch` is present, its replacement tensors sit in the next buffer after the adapter (or at
- * the adapter slot when no active adapter is bound). The passes run the embedding rows, then each
- * block's mixer (`buildAttentionPasses` or `buildDeltaPasses`) and its `buildFeedPasses`, so the
- * block's output stands in the residual rows, as the CPU's forward leaves it. Where the base
- * declares an `ArchitectureScales` embedding multiplier other than 1, a `factor` pass ends the
- * embedding rows' passes. A readout's passes follow them. `spans` counts the embedding rows'
- * passes, then each block's (including any LoRA dispatches inside that block), so
+ * Buffer `0` holds the state, the activation and scratch rows of `computePassStateLayout`, from
+ * element `0`, which every pass binds whole as its first binding; the forward writes each row's
+ * token id there, as a 32-bit unsigned integer, from the normed rows' first element. The kernel
+ * memory's cache region no longer sits in buffer `0`: `planPassCaches` packs each block's cache
+ * slice into the cache buffers that follow the weight buffers. Buffers `1..banks.length` hold the
+ * multi-bank weight windows planned by `planPassBanks` (capped at `min(input.cap ??
+ * PASS_BANK_CAP, limits.buffer)`). When the base runs attention, the rotary table appends at the
+ * aligned end of the last bank, or spills into its own buffer `1 + banks.length` if appending
+ * would exceed the bank cap (`planPassRotary`). The cache buffers follow, then, when `input.adapter`
+ * is present with non-zero `scale`, its rank scratch region and aligned LoRA matrices in one
+ * buffer, and, when `input.patch` is present, its replacement tensors in the next. The returned
+ * plan names each of those positions in `rotary`, `caches`, `adapter`, and `section`. The passes run
+ * the embedding rows, then each block's mixer (`buildAttentionPasses` or `buildDeltaPasses`) and
+ * its `buildFeedPasses`, so the block's output stands in the residual rows, as the CPU's forward
+ * leaves it. Where the base declares an `ArchitectureScales` embedding multiplier other than 1, a
+ * `factor` pass ends the embedding rows' passes. A readout's passes follow them. `spans` counts the
+ * embedding rows' passes, then each block's (including any LoRA dispatches inside that block), so
  * `computePassSubmissions` can group the blocks. Thrown with the `ARGUMENT` code when `count` is no
  * positive integer, `past` no non-negative one, their sum past the limit, or `depth` outside 0 to
  * the blocks; and with the `DEVICE` code when a buffer passes the device's `buffer` limit, a
- * whole-buffer binding passes its `binding` limit, or a pass's binding or workgroups pass theirs.
+ * whole-buffer or cache-slice binding passes its `binding` limit, or a pass's binding or
+ * workgroups pass theirs.
  *
  * @param input - The shape, the weights, the limit, the device's limits, optional active adapter,
  * optional section patch, optional per-bank `cap`, and the rows the forward runs
@@ -31825,21 +31988,18 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			{ code: 'ARGUMENT', context: { count, past, limit, depth } },
 		)
 	}
-	const layout = computeMemoryLayout(architecture, limit)
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const banks = planPassBanks(weights, limits, input.cap)
-	const attention = weights.blocks.some((block) => block.mixer === 'attention')
-	const rotaryBytes = attention ? 4 * limit * architecture.rotary : 0
+	const rotary = planPassRotary(input, banks)
+	const rotarySpill = rotary !== undefined && rotary.buffer > banks.length
 	const lastBank = banks.at(-1)
 	const tailAligned =
 		lastBank === undefined ? 0 : alignOffset(lastBank.end - lastBank.start, limits.alignment)
-	const bankCap = Math.min(input.cap ?? PASS_BANK_CAP, limits.buffer)
-	const rotarySpill =
-		rotaryBytes > 0 && (lastBank === undefined || tailAligned + rotaryBytes > bankCap)
 	const bankSizes = banks.map((bank, index) =>
 		index === banks.length - 1
 			? rotarySpill
 				? alignOffset(bank.end - bank.start, 4)
-				: tailAligned + rotaryBytes
+				: tailAligned + (rotary?.size ?? 0)
 			: alignOffset(bank.end - bank.start, 4),
 	)
 	const activeAdapter =
@@ -31850,24 +32010,41 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
-	const adapterBuffer = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const cacheBase = 1 + banks.length + (rotarySpill ? 1 : 0)
+	const caches = planPassCaches(input, cacheBase)
+	const adapterBuffer = cacheBase + caches.buffers.length
 	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const buffers = [
-		layout.weights,
+		stateLayout.length,
 		...bankSizes,
-		...(rotarySpill ? [rotaryBytes] : []),
+		...(rotary !== undefined && rotarySpill ? [rotary.size] : []),
+		...caches.buffers,
 		...(adapterLayout === undefined ? [] : [adapterLayout.length]),
 		...(sectionLayout === undefined ? [] : [sectionLayout.length]),
 	]
-	const widestBinding = Math.max(layout.weights, adapterLayout?.length ?? 0)
+	const widestBinding = Math.max(
+		stateLayout.length,
+		rotary?.size ?? 0,
+		adapterLayout?.length ?? 0,
+		...caches.blocks.map((block) => block.size),
+	)
 	if (buffers.some((bytes) => bytes > limits.buffer) || widestBinding > limits.binding) {
 		throw new InferError(
 			`A pass plan needs buffers of ${buffers.join(' and ')} bytes and a binding of ${widestBinding}; the device admits ${limits.buffer} and ${limits.binding}.`,
 			{ code: 'DEVICE', context: { buffers, buffer: limits.buffer, binding: limits.binding } },
 		)
 	}
-	const headPlan: PassPlan = { buffers, banks, passes: [], spans: [] }
-	const state: PassBinding = { buffer: 0, offset: 0, size: layout.weights }
+	const headPlan: PassPlan = {
+		buffers,
+		banks,
+		...(rotary === undefined ? {} : { rotary }),
+		caches,
+		...(activeAdapter === undefined ? {} : { adapter: adapterBuffer }),
+		...(sectionLayout === undefined ? {} : { section: sectionBuffer }),
+		passes: [],
+		spans: [],
+	}
+	const state: PassBinding = { buffer: 0, offset: 0, size: stateLayout.length }
 	const embPatch = sectionLayout?.entries.get('top:token_embd')
 	const hasEmbedding = embPatch !== undefined || weights.embedding.rows > 0
 	const [embOff, embBuf] = !hasEmbedding
@@ -31876,7 +32053,7 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			? resolvePassBank(banks, weights.embedding.offset)
 			: [embPatch.offset, sectionBuffer]
 	const scale = resolveArchitectureScales(architecture).embedding
-	const rows = { offset: layout.activations + layout.residual, stride: architecture.dimension }
+	const rows = { offset: stateLayout.residual, stride: architecture.dimension }
 	const embedding: readonly PassDispatch[] = !hasEmbedding
 		? []
 		: [
@@ -31888,8 +32065,8 @@ export function planPasses(input: PassPlanInput): PassPlan {
 						: { offset: embOff, format: 'F32', rows: embPatch.rows },
 					{
 						columns: architecture.dimension,
-						ids: layout.activations + layout.normed,
-						destination: layout.activations + layout.residual,
+						ids: stateLayout.normed,
+						destination: stateLayout.residual,
 						count,
 						buffer: embBuf,
 					},
@@ -31917,6 +32094,10 @@ export function planPasses(input: PassPlanInput): PassPlan {
 	return {
 		buffers,
 		banks,
+		...(rotary === undefined ? {} : { rotary }),
+		caches,
+		...(activeAdapter === undefined ? {} : { adapter: adapterBuffer }),
+		...(sectionLayout === undefined ? {} : { section: sectionBuffer }),
 		passes: [...embedding, ...blocks.flat()],
 		spans: [embedding.length, ...blocks.map((passes) => passes.length)],
 	}
@@ -37261,7 +37442,8 @@ export function resolveSkinnyPass(
  * `topk2`, `mask`, or `bitset` by its first parameter (0, 1, 2, 3, 4, or 5); an `adamw` pass runs
  * `norm`, `reduce`, or `update` by its first parameter; a `rotate` pass runs `main`, `inverse`, or
  * `shift` by its optional tenth parameter; `copy`, `attend`, and `recur` run `slot` when given
- * extra cache/slot bindings (`bindings.length > 1`) and `main` otherwise; `convolve` runs `slot`
+ * extra cache/slot bindings (`bindings.length > 1`) and `main` otherwise; `ropeCache` runs `slot` when
+ * it binds a cache slice (`bindings.length > 2`) and `main` otherwise; `convolve` runs `slot`
  * when `bindings.length > 2` and `main` otherwise; a trailing `slots` selector word of 1 (index 6
  * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
  * before the binding count is read, an `attend` pass whose `fast` word at index 14 is also 1 runs
@@ -37407,7 +37589,7 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 			}
 		}
 		const slot = dispatch.bindings.length > 1
-		if (!slot && variant === 2) return { program, entry: 'decode' }
+		if (variant === 2) return { program, entry: slot ? 'slotDecode' : 'decode' }
 		const fast = variant === 1
 		return { program, entry: fast ? (slot ? 'slotFast' : 'fast') : slot ? 'slot' : 'main' }
 	}
@@ -37435,6 +37617,9 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		if ((parameters[11] ?? 0) === 1) return { program, entry: 'slots' }
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
+	if (program === 'ropeCache') {
+		return { program, entry: dispatch.bindings.length > 2 ? 'slot' : 'main' }
+	}
 	return { program, entry: 'main' }
 }
 
@@ -37448,11 +37633,13 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * `ropeCache`, `unit + sigmoid + decay` into `deltaPrep`, `normalize + copy + gate` into
  * `deltaGateNorm`, `multiply(Gate+Up) + gate` into `multiply.gate`, `expert(Gate) + expert(Up) +
  * gate` into `expertGate.main`, and `route(main) + route(tally)` into `route.combined` (matching
- * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slot`
- * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
+ * `copy.main` `bindings.length === 1` and a `copy` selector word at index 6 of 0, so `copy.slots`
+ * batched passes never fuse; a `rotate(Q) + rotate(K)` pair followed by two `copy.slot` passes that
+ * bind the same cache slice fuses into `ropeCache.slot`, whose bindings are `[state, table, cache]`). When `options.strict` is `false`, also promotes
  * eligible passes to `multiply.fast` and `multiply.gateFast` (including up to `16` activation rows
  * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`, `attend.decode` /
- * `attend.slotsDecode` / `attend.slotsF16Decode` / `attend.slotsQ8_0Decode`
+ * `attend.slotsDecode` / `attend.slotsF16Decode` / `attend.slotsQ8_0Decode` (and `attend.slotDecode`
+ * for a single-sequence `attend.slot` pass that binds a cache slice)
  * (for short-window passes with `1 <= count <= 8` and `width <= 256`, even `width` for `F16` and
  * 32-aligned `width` for `Q8_0`),
  * `attend.fast`/`attend.slotFast`, `attend.slotsFast`, `addNorm.fast` (when `width % 4 === 0`),
@@ -37610,8 +37797,9 @@ export function fusePasses(
 			p1?.program === 'rotate' &&
 			p2?.program === 'copy' &&
 			p3?.program === 'copy' &&
-			p2.bindings.length === 1 &&
-			p3.bindings.length === 1 &&
+			p2.bindings.length >= 1 &&
+			p2.bindings.length <= 2 &&
+			p3.bindings.length === p2.bindings.length &&
 			(p2.parameters[6] ?? 0) === 0 &&
 			(p3.parameters[6] ?? 0) === 0 &&
 			(p0.parameters[9] ?? 0) === 0 &&
@@ -37646,7 +37834,17 @@ export function fusePasses(
 			const cVDstStride = p3.parameters[3] ?? 0
 			const cVCount = p3.parameters[4] ?? 0
 			const cVWidth = p3.parameters[5] ?? 0
+			const kCache = p2.bindings[1]
+			const vCache = p3.bindings[1]
+			const sameCache =
+				kCache === undefined
+					? vCache === undefined
+					: vCache !== undefined &&
+						kCache.buffer === vCache.buffer &&
+						kCache.offset === vCache.offset &&
+						kCache.size === vCache.size
 			if (
+				sameCache &&
 				t0 !== undefined &&
 				t1 !== undefined &&
 				t0.buffer === t1.buffer &&
@@ -37666,17 +37864,17 @@ export function fusePasses(
 				cKDstStride === kvSpan &&
 				cKCount === count &&
 				cKWidth === kvSpan &&
-				cKDst !== kBase &&
+				(kCache !== undefined || cKDst !== kBase) &&
 				cVSrcStride === qStride &&
 				cVDstStride === kvSpan &&
 				cVCount === count &&
 				cVWidth === kvSpan &&
-				cVDst !== cVSrc
+				(kCache !== undefined || cVDst !== cVSrc)
 			) {
 				const each = qHeads * pairs + kvHeads * (head - pairs) + kvSpan
 				output.push({
 					program: 'ropeCache',
-					bindings: p0.bindings,
+					bindings: kCache === undefined ? p0.bindings : [...p0.bindings, kCache],
 					groups: computePassGroups(Math.ceil((count * each) / PASS_WORKGROUP), limits),
 					parameters: [
 						qBase,
@@ -38173,7 +38371,7 @@ export function fusePasses(
 			const heads = p0.parameters[10] ?? 0
 			const width = p0.parameters[12] ?? 0
 			const decodeWindow = count >= 1 && count <= 8 && width >= 1 && width <= 256
-			if (mode === 0 && variant === 0 && p0.bindings.length <= 1 && decodeWindow) {
+			if (mode === 0 && variant === 0 && p0.bindings.length <= 2 && decodeWindow) {
 				output.push({
 					...p0,
 					groups: computePassGroups(count * heads, limits),

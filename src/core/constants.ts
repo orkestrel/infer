@@ -13824,7 +13824,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 
 /**
  * Maps each format-free graphics forward pass program, then each entry, to the `@orkestrel/wgsl`
- * program that runs it: 75 programs across the 27 pass programs `PassFamily` leaves out.
+ * program that runs it: 77 programs across the 27 pass programs `PassFamily` leaves out.
  *
  * @remarks
  * Every program names its entry `main` and takes its program name from its pass program and entry,
@@ -13839,12 +13839,13 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
  * `select`, and `route` bind the state as words; `outer` binds it read-only beside its `outGrad`
  * slot; `lora` and `adamw` bind their adapter and optimizer slots read-write. Every program runs 64
  * invocations except `outer`, `routeFused`, `expertBucket`, `multiplyLora`, `lora.projectFast`,
- * `attend.decode`, `attend.slotsDecode`, `attend.slotsF16Decode`, and `attend.slotsQ8_0Decode`,
- * which run 256. `rotate` splits into `main`, `inverse`, and `shift`, `copy` into `main`, `slot`,
+ * `attend.decode`, `attend.slotDecode`, `attend.slotsDecode`, `attend.slotsF16Decode`, and
+ * `attend.slotsQ8_0Decode`, which run 256. `rotate` splits into `main`, `inverse`, and `shift`, `copy` into `main`, `slot`,
  * `slots`, `slotsF16`, and `slotsQ8_0`, `addNorm` into `main` and `fast`,
  * `convolve` and `recur` into `main`, `slot`, and `slots`, `attend` into strict 2-pass `main`,
  * `slot`, and `slots` plus fast 1-pass tiled `fast`, `slotFast`, `slotsFast`, `slotsF16Fast`,
- * `slotsQ8_0Fast`, `decode`, `slotsDecode`, `slotsF16Decode`, and `slotsQ8_0Decode`,
+ * `slotsQ8_0Fast`, `decode`, `slotDecode`, `slotsDecode`, `slotsF16Decode`, and `slotsQ8_0Decode`,
+ * `ropeCache` into `main` and `slot` (the rotated keys and the values copy into the `cache` slot),
  * `multiplyLora` into `fast1`, `fast`, `gateFast1`,
  * `gateFast`, `q4kFast1`, `q4kFast`, `q4kGateFast1`, and `q4kGateFast`,
  * `lora` into `project`, `projectFast`, and `accumulate`, `select` into `argmax1`, `argmax2`, `topk1`, `topk2`,
@@ -15644,6 +15645,83 @@ var<workgroup> kvTile: array<f32, 1040>;
 `,
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
+			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
+			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.attendDecodeState, FORWARD_FRAGMENTS.attendDecode],
+		}),
+		slotDecode: createWGSLProgram({
+			name: 'attend.slotDecode',
+			entry: {
+				name: 'main',
+				size: [256, 1, 1],
+				source: /* wgsl */ `
+	let local = invocation.local_invocation_index;
+	let warp = local / 32u;
+	let lane = local % 32u;
+	let item = readPlace(dispatch);
+	let live = item < shape.count * shape.heads;
+	let token = item / shape.heads;
+	let headIdx = item % shape.heads;
+	let bundle = headIdx / shape.ratio;
+	let width = shape.width;
+	let query = shape.queries + token * shape.queryStride + headIdx * shape.queryPitch;
+	let key = shape.keys + bundle * width;
+	let value = shape.values + bundle * width;
+	if (live && local < width) {
+		qDecode[local] = state[query + local];
+	}
+	workgroupBarrier();
+	let positions = select(0u, shape.past + token + 1u, live);
+	let iters = (positions + 7u) >> 3u;
+	var wPeak = -3.4028234663852886e38;
+	var wMass = 0.0;
+	var wOut = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+	for (var step = 0u; step < iters; step += 1u) {
+		let pos = step * 8u + warp;
+		let hasPos = live && pos < positions;
+		var dotSum = 0.0;
+		if (hasPos) {
+			let kRow = key + pos * shape.span;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				let d = lane + slot * 32u;
+				if (d < width) {
+					dotSum = dotSum + qDecode[d] * cache[kRow + d];
+				}
+			}
+		}
+		let score = warpSum32(invocation, dispatch, dotSum) * bitcast<f32>(shape.scale);
+		if (hasPos) {
+			let nextPeak = max(wPeak, score);
+			let alpha = select(0.0, exp(wPeak - nextPeak), wMass > 0.0);
+			let beta = exp(score - nextPeak);
+			wMass = wMass * alpha + beta;
+			wPeak = nextPeak;
+			let vRow = value + pos * shape.span;
+			for (var slot = 0u; slot < 8u; slot += 1u) {
+				let d = lane + slot * 32u;
+				if (d < width) {
+					wOut[slot] = wOut[slot] * alpha + beta * cache[vRow + d];
+				}
+			}
+		}
+	}
+	if (lane == 0u) {
+		wPeaks[warp] = wPeak;
+		wMasses[warp] = wMass;
+	}
+	for (var slot = 0u; slot < 8u; slot += 1u) {
+		let d = lane + slot * 32u;
+		if (d < width) {
+			wOuts[warp * 256u + d] = wOut[slot];
+		}
+	}
+	workgroupBarrier();
+	finishAttendDecode(live, local, width, token, headIdx);
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				cache: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.attendDecodeState, FORWARD_FRAGMENTS.attendDecode],
 		}),
@@ -18549,6 +18627,73 @@ var<workgroup> routeScalar: f32;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				table: { access: 'read', element: 'f32' },
+			},
+			uniform: { name: 'shape', struct: PASS_SHAPES.ropeCache },
+			uses: [WGSL_PLACE],
+		}),
+		slot: createWGSLProgram({
+			name: 'ropeCache.slot',
+			entry: {
+				name: 'main',
+				size: [64, 1, 1],
+				source: /* wgsl */ `
+	let index = readPlace(dispatch) * 64u + invocation.local_invocation_index;
+	let qItems = shape.qHeads * shape.pairs;
+	let kRem = shape.head - shape.pairs;
+	let kItems = shape.kvHeads * kRem;
+	let vItems = shape.kvHeads * shape.head;
+	let each = qItems + kItems + vItems;
+	let token = index / each;
+	if (token >= shape.count) {
+		return;
+	}
+	let rel = index % each;
+	let interleaved = shape.interleaved == 1u;
+	if (rel < qItems) {
+		let headIdx = rel / shape.pairs;
+		let pair = rel % shape.pairs;
+		let start = shape.qBase + token * shape.stride + headIdx * shape.qPitch + select(pair, 2u * pair, interleaved);
+		let partner = select(start + shape.pairs, start + 1u, interleaved);
+		let at = shape.angles + 2u * ((shape.past + token) * shape.pairs + pair);
+		let cosine = table[at];
+		let sine = table[at + 1u];
+		let first = state[start];
+		let second = state[partner];
+		state[start] = first * cosine - second * sine;
+		state[partner] = second * cosine + first * sine;
+		return;
+	}
+	let kvSpan = shape.kvHeads * shape.head;
+	if (rel < qItems + kItems) {
+		let kRel = rel - qItems;
+		let headIdx = kRel / kRem;
+		let elem = kRel % kRem;
+		let kSrc = shape.kBase + token * shape.stride + headIdx * shape.head;
+		let kDst = shape.keyCache + token * kvSpan + headIdx * shape.head;
+		if (elem < shape.pairs) {
+			let off0 = select(elem, 2u * elem, interleaved);
+			let off1 = select(elem + shape.pairs, 2u * elem + 1u, interleaved);
+			let at = shape.angles + 2u * ((shape.past + token) * shape.pairs + elem);
+			let cosine = table[at];
+			let sine = table[at + 1u];
+			let first = state[kSrc + off0];
+			let second = state[kSrc + off1];
+			cache[kDst + off0] = first * cosine - second * sine;
+			cache[kDst + off1] = second * cosine + first * sine;
+		} else {
+			let tail = elem + shape.pairs;
+			cache[kDst + tail] = state[kSrc + tail];
+		}
+		return;
+	}
+	let vRel = rel - qItems - kItems;
+	cache[shape.valCache + token * kvSpan + vRel] = state[shape.vBase + token * shape.stride + vRel];
+`,
+			},
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				table: { access: 'read', element: 'f32' },
+				cache: { access: 'read_write', element: 'f32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.ropeCache },
 			uses: [WGSL_PLACE],

@@ -4,20 +4,29 @@ import type { BatchPage } from '@src/core'
 import {
 	Adapter,
 	computeCacheRowBytes,
+	computeChannels,
+	computeMemoryLayout,
 	computeMixers,
 	computePassAdapterLayout,
+	computePassStateLayout,
 	computeRotaryImage,
+	CONVOLUTION_TAPS,
 	FORWARD_CHUNK,
 	GraphicsForward,
 	isInferError,
+	planPasses,
+	readDeviceLimits,
+	Section,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildMoEBase,
+	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
 	createBackboneOptions,
+	createMockGraphicsDevice,
 	stageNothing,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
@@ -222,15 +231,15 @@ describe('GraphicsForward', () => {
 		])
 		await hybridForward.warmup()
 		await hybridForward.destroy()
-		expect(hybridCompiled).toContain('convolve.main')
-		expect(hybridCompiled).toContain('recur.main')
+		expect(hybridCompiled).toContain('convolve.slot')
+		expect(hybridCompiled).toContain('recur.slot')
 		expect(hybridCompiled).toContain('deltaPrep.main')
 		expect(hybridCompiled).toContain('deltaGateNorm.main')
 		expect(hybridCompiled).toContain('convolve.slots')
 		expect(hybridCompiled).not.toContain('recur.slots')
-		expect(hybridCompiled).toContain('attend.decode')
-		expect(hybridCompiled).toContain('attend.fast')
-		expect(hybridCompiled).toContain('ropeCache.main')
+		expect(hybridCompiled).toContain('attend.slotDecode')
+		expect(hybridCompiled).toContain('attend.slotFast')
+		expect(hybridCompiled).toContain('ropeCache.slot')
 		expect(hybridCompiled).toContain('attend.slots')
 		expect(hybridCompiled).toContain('attend.slotsFast')
 		expect(hybridCompiled).toContain('copy.slots')
@@ -276,8 +285,8 @@ describe('GraphicsForward', () => {
 		])
 		await attnForward.warmup()
 		await attnForward.destroy()
-		expect(attnCompiled).toContain('attend.decode')
-		expect(attnCompiled).toContain('attend.fast')
+		expect(attnCompiled).toContain('attend.slotDecode')
+		expect(attnCompiled).toContain('attend.slotFast')
 		expect(attnCompiled).toContain('copy.slots')
 		expect(attnCompiled.some((name) => name.startsWith('convolve'))).toBe(false)
 		expect(attnCompiled.some((name) => name.startsWith('recur'))).toBe(false)
@@ -335,8 +344,8 @@ describe('GraphicsForward', () => {
 		])
 		await deltaOnlyForward.warmup()
 		await deltaOnlyForward.destroy()
-		expect(deltaOnlyCompiled).toContain('convolve.main')
-		expect(deltaOnlyCompiled).toContain('recur.main')
+		expect(deltaOnlyCompiled).toContain('convolve.slot')
+		expect(deltaOnlyCompiled).toContain('recur.slot')
 		expect(deltaOnlyCompiled).toContain('convolve.slots')
 		expect(deltaOnlyCompiled.some((name) => name.startsWith('attend'))).toBe(false)
 		expect(deltaOnlyCompiled.some((name) => name.startsWith('ropeCache'))).toBe(false)
@@ -1254,5 +1263,265 @@ describe('GraphicsForward', () => {
 			],
 			check: stageNothing,
 		})
+	})
+
+	it('splits Buffer 0 from multi-bank cache buffers under tight binding limits across save, load, shift, verify, restore, and cached decode', async () => {
+		// 1. Hybrid model under binding cap strictly smaller than monolithic Buffer 0 and multi-bank caches
+		const hybridLimit = 4096
+		const hybridOpts = await createBackboneOptions(buildTinyHybridBase(), hybridLimit)
+		onTestFinished(() => hybridOpts.executor.destroy())
+		const hybridArch = hybridOpts.context.architecture
+		const hybridMono = computeMemoryLayout(hybridArch, hybridLimit)
+		const hybridState = computePassStateLayout(hybridArch, hybridLimit)
+		const hybridDelta = hybridArch.delta
+		expect(hybridDelta).toBeDefined()
+		const winElems =
+			hybridDelta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(hybridDelta)
+		const matElems =
+			hybridDelta === undefined ? 0 : hybridDelta.values * hybridDelta.head * hybridDelta.head
+		const deltaSliceBytes = 4 * (winElems + matElems)
+		const attnSliceBytes = 8 * hybridLimit * hybridArch.groups * hybridArch.head
+		// Pick a tight buffer cap that admits Buffer 0, every single weight tensor, and every single cache
+		// slice, while forcing multiple cache banks AND staying below monolithic Buffer 0.
+		const bindingLimit = Math.min(
+			134_217_728,
+			Math.max(hybridState.length, deltaSliceBytes, attnSliceBytes) + 4096,
+		)
+		const bufferLimit = Math.max(bindingLimit, deltaSliceBytes + 4096, attnSliceBytes + 4096)
+		expect(bindingLimit).toBeLessThan(hybridMono.weights)
+
+		const hybridMock = createMockGraphicsDevice({
+			maxBufferSize: bufferLimit,
+			maxStorageBufferBindingSize: bindingLimit,
+		})
+		const hybridPlan = planPasses({
+			architecture: hybridArch,
+			weights: hybridOpts.weights,
+			limit: hybridLimit,
+			limits: readDeviceLimits(hybridMock.limits),
+			count: 1,
+			past: 0,
+			depth: hybridArch.layers,
+		})
+		expect(hybridPlan.caches.buffers.length).toBeGreaterThanOrEqual(2)
+		const hybridForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			hybridMock.device,
+			{ context: { ...hybridOpts.context, strict: false }, weights: hybridOpts.weights },
+		])
+		const stateBufRecord = hybridMock.buffers[0]
+		expect(stateBufRecord?.size).toBe(hybridState.length)
+
+		// Round-trip save/load across multiple cache banks without writing cache data into Buffer 0
+		const kvRows = 4
+		const kvElems = kvRows * hybridArch.groups * hybridArch.head
+		const attnCount = hybridPlan.caches.blocks.filter((b) => b.mixer === 'attention').length
+		const deltaCount = hybridPlan.caches.blocks.filter((b) => b.mixer === 'delta').length
+		const savedKeys = Array.from({ length: attnCount }, (_block, b) =>
+			Float32Array.from({ length: kvElems }, (_elem, i) => (b + 1) * 100 + i * 0.25),
+		)
+		const savedValues = Array.from({ length: attnCount }, (_block, b) =>
+			Float32Array.from({ length: kvElems }, (_elem, i) => -(b + 1) * 50 - i * 0.5),
+		)
+		const savedWindows = Array.from({ length: deltaCount }, (_block, b) =>
+			Float32Array.from({ length: winElems }, (_elem, i) => (b + 1) * 10 + i * 0.125),
+		)
+		const savedMatrices = Array.from({ length: deltaCount }, (_block, b) =>
+			Float32Array.from({ length: matElems }, (_elem, i) => (b + 1) * 20 + i * 0.0625),
+		)
+		stateBufRecord?.bytes.fill(0)
+		await hybridForward.load({
+			state: {
+				rows: kvRows,
+				keys: savedKeys,
+				values: savedValues,
+				delta: { past: kvRows, windows: savedWindows, matrices: savedMatrices },
+			},
+		})
+		expect(stateBufRecord?.bytes.every((byte) => byte === 0)).toBe(true)
+		const reloaded = await hybridForward.save({ rows: kvRows })
+		expect(reloaded.rows).toBe(kvRows)
+		expect(reloaded.keys).toStrictEqual(savedKeys)
+		expect(reloaded.values).toStrictEqual(savedValues)
+		expect(reloaded.delta?.windows).toStrictEqual(savedWindows)
+		expect(reloaded.delta?.matrices).toStrictEqual(savedMatrices)
+
+		// Verify snapshots delta caches from split cache bank buffers, and restore writes them back
+		const verified = await hybridForward.verify({
+			sequence: [1, 2, 3, 4, 5, 6],
+			past: kvRows,
+			count: 2,
+			check: stageNothing,
+		})
+		const vramMarker = verified.state
+		expect(vramMarker).toBeDefined()
+		// Overwrite delta slices in cache banks with zeros through load, then restore from VRAM snapshot
+		await hybridForward.load({
+			state: {
+				rows: kvRows,
+				keys: savedKeys,
+				values: savedValues,
+				delta: {
+					past: kvRows,
+					windows: savedWindows.map((w) => new Float32Array(w.length)),
+					matrices: savedMatrices.map((m) => new Float32Array(m.length)),
+				},
+			},
+		})
+		// Re-run verify to establish a fresh VRAM marker after load cleared #vramDelta, then mutate cache buffers directly
+		const verifiedFresh = await hybridForward.verify({
+			sequence: [1, 2, 3, 4, 5, 6],
+			past: kvRows,
+			count: 2,
+			check: stageNothing,
+		})
+		const freshMarker = verifiedFresh.state
+		expect(freshMarker).toBeDefined()
+		const cacheBufStart = hybridPlan.caches.blocks[0]?.buffer ?? 0
+		const cacheBufEnd = cacheBufStart + hybridPlan.caches.buffers.length
+		for (let id = cacheBufStart; id < cacheBufEnd; id += 1) {
+			hybridMock.buffers[id]?.bytes.fill(0x7f)
+		}
+		if (freshMarker === undefined) throw new Error('expected verify VRAM marker')
+		await hybridForward.restore({ state: freshMarker, count: 1 })
+		const restored = await hybridForward.save({ rows: kvRows })
+		// Restored delta windows/matrices must match the zeroed state snapshotted before cache corruption
+		expect(restored.delta?.windows).toStrictEqual(
+			savedWindows.map((w) => new Float32Array(w.length)),
+		)
+		expect(restored.delta?.matrices).toStrictEqual(
+			savedMatrices.map((m) => new Float32Array(m.length)),
+		)
+
+		// Cached decode (past >= 1) hits #ensurePlan with ropeCache.slot + attend.slotDecode
+		await hybridForward.select({
+			sequence: [1, 2, 3],
+			past: 2,
+			limit: 1,
+			check: stageNothing,
+		})
+		// Unrolled advance snapshots delta slices from split cache banks and patches ropeCache.slot across steps
+		const advanced = await hybridForward.advance({
+			sequence: [1, 2, 3],
+			past: 2,
+			count: 2,
+			check: stageNothing,
+		})
+		expect(advanced.ids).toHaveLength(2)
+		expect(advanced.state).toBeDefined()
+		if (advanced.state === undefined) throw new Error('expected advance VRAM marker')
+		await hybridForward.restore({ state: advanced.state, count: 1 })
+		expect(hybridMock.compiled).toContain('ropeCache.slot')
+		expect(hybridMock.compiled).toContain('attend.slotDecode')
+		expect(hybridMock.compiled).toContain('convolve.slot')
+		expect(hybridMock.compiled).toContain('recur.slot')
+		for (const entry of hybridMock.bindEntries) {
+			expect(entry.size).toBeLessThanOrEqual(bindingLimit)
+			expect(entry.offset % 256).toBe(0)
+		}
+		await hybridForward.destroy()
+		for (let id = cacheBufStart; id < cacheBufEnd; id += 1) {
+			expect(hybridMock.buffers[id]?.destroyed).toBe(true)
+		}
+
+		// 2. Attention-only multi-bank shift copies inside each block's own cache bank buffer (not Buffer 0)
+		const attnLimit = 1024
+		const attnOpts = await createBackboneOptions(buildTinyBase(), attnLimit)
+		onTestFinished(() => attnOpts.executor.destroy())
+		const attnArch = attnOpts.context.architecture
+		const attnState = computePassStateLayout(attnArch, attnLimit)
+		const perBlockKv = 8 * attnLimit * attnArch.groups * attnArch.head
+		const attnBufCap = Math.max(
+			attnState.length,
+			perBlockKv + 4096,
+			attnOpts.weights.length - computeMemoryLayout(attnArch, attnLimit).weights + 65_536,
+		)
+		const attnMock = createMockGraphicsDevice({
+			maxBufferSize: attnBufCap,
+			maxStorageBufferBindingSize: Math.min(134_217_728, attnBufCap),
+		})
+		const attnPlan = planPasses({
+			architecture: attnArch,
+			weights: attnOpts.weights,
+			limit: attnLimit,
+			limits: readDeviceLimits(attnMock.limits),
+			count: 1,
+			past: 0,
+			depth: attnArch.layers,
+		})
+		expect(attnPlan.caches.buffers.length).toBeGreaterThanOrEqual(2)
+		const attnForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			attnMock.device,
+			{ context: { ...attnOpts.context, strict: false }, weights: attnOpts.weights },
+		])
+		onTestFinished(() => attnForward.destroy())
+		const span = attnArch.groups * attnArch.head
+		const totalRows = 8
+		const keysBefore = Array.from({ length: attnArch.layers }, (_block, layer) =>
+			Float32Array.from({ length: totalRows * span }, (_elem, idx) => {
+				const row = Math.floor(idx / span)
+				const col = idx % span
+				return (layer + 1) * 1000 + row * 10 + col
+			}),
+		)
+		const valuesBefore = Array.from({ length: attnArch.layers }, (_block, layer) =>
+			Float32Array.from({ length: totalRows * span }, (_elem, idx) => {
+				const row = Math.floor(idx / span)
+				const col = idx % span
+				return -(layer + 1) * 1000 - row * 10 - col
+			}),
+		)
+		await attnForward.load({ state: { rows: totalRows, keys: keysBefore, values: valuesBefore } })
+		attnMock.copies.length = 0
+		await attnForward.shift({ keep: 2, discard: 3, rows: totalRows })
+		// Every shift copy must touch cache bank buffers (>= 1 + weightBuffers), never Buffer 0
+		expect(attnMock.copies.length).toBe(attnArch.layers * 4)
+		expect(attnMock.copies.every((op) => op.srcId !== 0 && op.dstId !== 0)).toBe(true)
+		expect(attnMock.compiled).toContain('rotate.shift')
+		const shifted = await attnForward.save({ rows: 5 })
+		for (let layer = 0; layer < attnArch.layers; layer += 1) {
+			const kBefore = keysBefore[layer]
+			const vBefore = valuesBefore[layer]
+			const kAfter = shifted.keys[layer]
+			const vAfter = shifted.values[layer]
+			expect(kAfter?.slice(0, 2 * span)).toStrictEqual(kBefore?.slice(0, 2 * span))
+			expect(kAfter?.slice(2 * span, 5 * span)).toStrictEqual(kBefore?.slice(5 * span, 8 * span))
+			expect(vAfter?.slice(0, 2 * span)).toStrictEqual(vBefore?.slice(0, 2 * span))
+			expect(vAfter?.slice(2 * span, 5 * span)).toStrictEqual(vBefore?.slice(5 * span, 8 * span))
+		}
+
+		// Attaching both an adapter and a section patch after multi-bank caches shifts adapter/section
+		// buffer indices past `1 + weightBanks + cacheBanks` across `predict` bind groups.
+		const preTailBufferCount = attnMock.buffers.length
+		const attnAdapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: attnArch.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(attnArch, 0, 'ffn_gate')],
+		})
+		const attnSection = new Section({
+			digest: 'b'.repeat(64),
+			family: attnArch.family,
+			entries: [buildSectionEntry(attnArch, 'attn_output', 1)],
+		})
+		await attnForward.adapt({ adapter: attnAdapter })
+		await attnForward.section({ patch: attnSection })
+		const adapterBufId = preTailBufferCount
+		const sectionBufId = preTailBufferCount + 1
+		expect(attnMock.buffers.length).toBe(preTailBufferCount + 2)
+		attnMock.boundIds.clear()
+		attnMock.bindEntries.length = 0
+		await attnForward.predict({ sequence: [1, 2, 3, 4, 5, 6, 7], past: 5, check: stageNothing })
+		expect(attnMock.boundIds.has(0)).toBe(true)
+		expect(attnMock.boundIds.has(1)).toBe(true)
+		expect(attnMock.boundIds.has(adapterBufId)).toBe(true)
+		expect(attnMock.boundIds.has(sectionBufId)).toBe(true)
+		const cacheStartId = attnPlan.caches.blocks[0]?.buffer ?? 0
+		expect(attnMock.boundIds.has(cacheStartId)).toBe(true)
+		expect(attnMock.boundIds.has(cacheStartId + attnPlan.caches.buffers.length - 1)).toBe(true)
+		for (const entry of attnMock.bindEntries) {
+			expect(entry.size).toBeLessThanOrEqual(attnMock.limits.maxStorageBufferBindingSize)
+			expect(entry.offset % 256).toBe(0)
+			expect(entry.offset + entry.size).toBeLessThanOrEqual(entry.bufferSize)
+		}
 	})
 })

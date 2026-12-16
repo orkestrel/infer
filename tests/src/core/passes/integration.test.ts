@@ -6,6 +6,7 @@ import {
 	buildPassWeights,
 	computeMemoryLayout,
 	computePassGroups,
+	computePassStateLayout,
 	computePassTable,
 	computeRotaryImage,
 	computeRotaryTable,
@@ -51,8 +52,9 @@ describe('planPasses', () => {
 				past: 0,
 				depth: architecture.layers,
 			})
+			expect(plan.caches.buffers.length).toBeGreaterThanOrEqual(1)
 			expect(plan.buffers).toStrictEqual([
-				computeMemoryLayout(architecture, limit).weights,
+				computePassStateLayout(architecture, limit).length,
 				computePassTable({
 					architecture,
 					weights: options.weights,
@@ -63,6 +65,7 @@ describe('planPasses', () => {
 					depth: architecture.layers,
 				}) +
 					4 * limit * architecture.rotary,
+				...plan.caches.buffers,
 			])
 			expect(plan.passes[0]?.program).toBe('embed')
 			expect(plan.passes.at(-1)?.program).toBe('add')
@@ -114,7 +117,7 @@ describe('planPasses', () => {
 	it('splits the embedding by rows across bindings, covering each row once, when a small binding holds the state', () => {
 		const llama = requireValue(held.llama, 'the llama options')
 		const { architecture, limit } = llama.context
-		const state = computeMemoryLayout(architecture, limit).weights
+		const state = computePassStateLayout(architecture, limit).length
 		const plan = planPasses({
 			architecture,
 			weights: llama.weights,
@@ -164,7 +167,7 @@ describe('planPasses', () => {
 	it('refuses a state past the binding limit, and a buffer past the buffer limit, with DEVICE', () => {
 		const llama = requireValue(held.llama, 'the llama options')
 		const { architecture, limit } = llama.context
-		const state = computeMemoryLayout(architecture, limit).weights
+		const state = computePassStateLayout(architecture, limit).length
 		const input = {
 			architecture,
 			weights: llama.weights,

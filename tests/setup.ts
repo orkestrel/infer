@@ -147,6 +147,7 @@ import {
 	computeProjection,
 	computeElements,
 	computeMemoryLayout,
+	computePassStateLayout,
 	computeRoundLayout,
 	computeSignature,
 	computeTensorBytes,
@@ -14249,6 +14250,7 @@ export async function buildPassBlockCase(
 	}
 	await options.executor.destroy()
 	const layout = computeMemoryLayout(architecture, limit)
+	const stateLayout = computePassStateLayout(architecture, limit)
 	const residual = layout.activations + layout.residual
 	const rows = warm ? tokens.length - split : tokens.length
 	const reference = Float64Array.from(readRegion(memory, residual, rows * architecture.dimension))
@@ -14261,6 +14263,7 @@ export async function buildPassBlockCase(
 		past: 0,
 		depth: warm ? architecture.layers : depth,
 	}
+	const firstPlan = planPasses(first)
 	const forwards: ReadonlyArray<readonly [typeof first, readonly number[]]> = warm
 		? [
 				[first, tokens.slice(0, split)],
@@ -14271,23 +14274,18 @@ export async function buildPassBlockCase(
 	return {
 		name,
 		buffers: [
-			new Uint8Array(layout.weights),
+			new Uint8Array(stateLayout.length),
 			buildPassWeights(new Uint8Array(memory.buffer), first),
+			...firstPlan.caches.buffers.map((size) => new Uint8Array(size)),
 		],
 		steps: forwards.map(([input, ids]): PassStep => {
 			const { passes } = planPasses(input)
 			return {
-				writes: [
-					[
-						0,
-						4 * (layout.activations + layout.normed),
-						new Uint8Array(Uint32Array.from(ids).buffer),
-					],
-				],
+				writes: [[0, 4 * stateLayout.normed, new Uint8Array(Uint32Array.from(ids).buffer)]],
 				passes: fault ? plantPassFault(passes) : passes,
 			}
 		}),
-		output: [residual, rows * architecture.dimension],
+		output: [stateLayout.residual, rows * architecture.dimension],
 		reference,
 		bounds: reference.map(() => PASS_BLOCK_BOUND * rms + PASS_FLUSH),
 		width: architecture.dimension,
@@ -24445,4 +24443,175 @@ export function buildQ8SlotTestBase(
 			max_position_embeddings: 128,
 		}),
 	)
+}
+
+/**
+ * Creates an in-memory mock `GPUDevice` with byte-backed buffers, copy tracking, compiled shader
+ * label recording, and bind-group entry inspection for CPU-only WebGPU unit tests.
+ *
+ * @param rawLimits - Buffer and storage binding byte caps enforced on the mock device
+ * @returns The mock device alongside recorded allocations, copies, shader labels, and bindings
+ */
+export function createMockGraphicsDevice(rawLimits: {
+	readonly maxBufferSize: number
+	readonly maxStorageBufferBindingSize: number
+}) {
+	const compiled: string[] = []
+	const buffers: Array<{
+		readonly id: number
+		readonly size: number
+		readonly usage: number
+		readonly bytes: Uint8Array<ArrayBuffer>
+		destroyed: boolean
+	}> = []
+	const copies: Array<{
+		readonly srcId: number
+		readonly srcOff: number
+		readonly dstId: number
+		readonly dstOff: number
+		readonly size: number
+	}> = []
+	const boundIds = new Set<number>()
+	const bindEntries: Array<{
+		readonly bufferId: number
+		readonly offset: number
+		readonly size: number
+		readonly bufferSize: number
+	}> = []
+	const limits = {
+		maxBufferSize: rawLimits.maxBufferSize,
+		maxStorageBufferBindingSize: rawLimits.maxStorageBufferBindingSize,
+		maxStorageBuffersPerShaderStage: 8,
+		minStorageBufferOffsetAlignment: 256,
+		minUniformBufferOffsetAlignment: 256,
+		maxComputeWorkgroupsPerDimension: 65_535,
+		maxComputeInvocationsPerWorkgroup: 256,
+		maxComputeWorkgroupStorageSize: 16_384,
+	}
+	const device = Object.assign(
+		{
+			limits,
+			features: new Set<string>(),
+			lost: new Promise<never>(stageNothing),
+			queue: {
+				writeBuffer: (
+					target: { readonly bytes: Uint8Array<ArrayBuffer> },
+					bufferOffset: number,
+					data: ArrayBufferView | ArrayBuffer,
+					dataOffset = 0,
+					size?: number,
+				) => {
+					const src =
+						data instanceof ArrayBuffer
+							? new Uint8Array(data, dataOffset, size ?? data.byteLength - dataOffset)
+							: ArrayBuffer.isView(data)
+								? new Uint8Array(
+										data.buffer,
+										data.byteOffset +
+											('BYTES_PER_ELEMENT' in data && typeof data.BYTES_PER_ELEMENT === 'number'
+												? dataOffset * data.BYTES_PER_ELEMENT
+												: dataOffset),
+										size === undefined
+											? data.byteLength -
+													('BYTES_PER_ELEMENT' in data && typeof data.BYTES_PER_ELEMENT === 'number'
+														? dataOffset * data.BYTES_PER_ELEMENT
+														: dataOffset)
+											: 'BYTES_PER_ELEMENT' in data && typeof data.BYTES_PER_ELEMENT === 'number'
+												? size * data.BYTES_PER_ELEMENT
+												: size,
+									)
+								: new Uint8Array(0)
+					target.bytes.set(src, bufferOffset)
+				},
+				submit: () => undefined,
+				onSubmittedWorkDone: async () => undefined,
+			},
+			pushErrorScope: () => undefined,
+			destroy: () => undefined,
+		},
+		{
+			createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+				const record = {
+					id: buffers.length,
+					size: descriptor.size,
+					usage: descriptor.usage,
+					bytes: new Uint8Array(descriptor.size),
+					destroyed: false,
+				}
+				buffers.push(record)
+				return {
+					id: record.id,
+					size: record.size,
+					usage: record.usage,
+					bytes: record.bytes,
+					destroy: () => {
+						record.destroyed = true
+					},
+					mapAsync: async () => undefined,
+					getMappedRange: (offset = 0, size = record.size - offset) =>
+						record.bytes.slice(offset, offset + size).buffer,
+					unmap: () => undefined,
+				}
+			},
+			createBindGroupLayout: () => ({}),
+			createBindGroup: (descriptor: {
+				readonly entries: ReadonlyArray<{
+					readonly resource?: {
+						readonly buffer?: { readonly id?: number; readonly size?: number }
+						readonly offset?: number
+						readonly size?: number
+					}
+				}>
+			}) => {
+				for (const entry of descriptor.entries) {
+					const buf = entry.resource?.buffer
+					if (buf?.id !== undefined) {
+						bindEntries.push({
+							bufferId: buf.id,
+							offset: entry.resource?.offset ?? 0,
+							size: entry.resource?.size ?? buf.size ?? 0,
+							bufferSize: buf.size ?? 0,
+						})
+						boundIds.add(buf.id)
+					}
+				}
+				return {}
+			},
+			createPipelineLayout: () => ({}),
+			createShaderModule: (descriptor: { readonly label?: string }) => {
+				if (descriptor.label !== undefined) compiled.push(descriptor.label)
+				return { getCompilationInfo: async () => ({ messages: [] }) }
+			},
+			createComputePipelineAsync: async () => ({}),
+			createCommandEncoder: () => ({
+				beginComputePass: () => ({
+					setPipeline: () => undefined,
+					setBindGroup: () => undefined,
+					dispatchWorkgroups: () => undefined,
+					end: () => undefined,
+				}),
+				clearBuffer: (
+					target: { readonly bytes: Uint8Array<ArrayBuffer> },
+					offset = 0,
+					size?: number,
+				) => {
+					const end = size === undefined ? target.bytes.byteLength : offset + size
+					target.bytes.fill(0, offset, end)
+				},
+				copyBufferToBuffer: (
+					src: { readonly id: number; readonly bytes: Uint8Array<ArrayBuffer> },
+					srcOff: number,
+					dst: { readonly id: number; readonly bytes: Uint8Array<ArrayBuffer> },
+					dstOff: number,
+					size: number,
+				) => {
+					copies.push({ srcId: src.id, srcOff, dstId: dst.id, dstOff, size })
+					dst.bytes.set(src.bytes.subarray(srcOff, srcOff + size), dstOff)
+				},
+				finish: () => ({}),
+			}),
+			popErrorScope: async () => null,
+		},
+	)
+	return { device, compiled, buffers, copies, boundIds, bindEntries, limits }
 }

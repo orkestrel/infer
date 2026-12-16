@@ -51,6 +51,7 @@ import {
 	matchesPassAlignment,
 	computeDecay,
 	computePassSectionLayout,
+	computePassStateLayout,
 	computeRowScale,
 	computeSigmoid,
 	computeSoftplus,
@@ -513,6 +514,8 @@ import {
 	PASS_SKINNY_SPAN,
 	PASS_BANK_CAP,
 	planPassBanks,
+	planPassCaches,
+	planPassRotary,
 	planPasses,
 	resolvePassBank,
 	readAdapter,
@@ -12474,9 +12477,9 @@ describe('planPasses', () => {
 		expect(multi.banks.length).toBeGreaterThanOrEqual(2)
 		const loraPasses = multi.passes.filter((pass) => pass.program === 'lora')
 		expect(loraPasses.length).toBeGreaterThan(0)
-		expect(loraPasses.every((pass) => pass.bindings[1]?.buffer === 1 + multi.banks.length)).toBe(
-			true,
-		)
+		expect(multi.adapter).toBe(1 + multi.banks.length + multi.caches.buffers.length)
+		expect(multi.section).toBe(1 + (multi.adapter ?? 0))
+		expect(loraPasses.every((pass) => pass.bindings[1]?.buffer === multi.adapter)).toBe(true)
 		const rotatePasses = multi.passes.filter((pass) => pass.program === 'rotate')
 		expect(rotatePasses.length).toBeGreaterThan(0)
 		expect(
@@ -12507,8 +12510,14 @@ describe('planPasses', () => {
 		}
 		const spilled = planPasses(spilledInput)
 		const spilledRotaryBuffer = 1 + spilled.banks.length
-		expect(spilled.buffers.length).toBe(spilledRotaryBuffer + 3)
+		expect(spilled.buffers.length).toBe(spilledRotaryBuffer + spilled.caches.buffers.length + 3)
 		expect(spilled.buffers[spilledRotaryBuffer]).toBe(rotaryBytes)
+		expect(spilled.rotary).toStrictEqual({
+			buffer: spilledRotaryBuffer,
+			offset: 0,
+			size: rotaryBytes,
+		})
+		expect(spilled.caches.blocks.every((block) => block.buffer > spilledRotaryBuffer)).toBe(true)
 		const spilledRotate = spilled.passes.filter((pass) => pass.program === 'rotate')
 		expect(spilledRotate.length).toBeGreaterThan(0)
 		expect(
@@ -12521,9 +12530,9 @@ describe('planPasses', () => {
 		).toBe(true)
 		const spilledLora = spilled.passes.filter((pass) => pass.program === 'lora')
 		expect(spilledLora.length).toBeGreaterThan(0)
-		expect(spilledLora.every((pass) => pass.bindings[1]?.buffer === spilledRotaryBuffer + 1)).toBe(
-			true,
-		)
+		expect(spilledLora.every((pass) => pass.bindings[1]?.buffer === spilled.adapter)).toBe(true)
+		expect(spilled.adapter).toBe(spilledRotaryBuffer + 1 + spilled.caches.buffers.length)
+		expect(spilled.section).toBe((spilled.adapter ?? 0) + 1)
 		expect(buildAttentionPasses(spilledInput, 0)).toStrictEqual(
 			spilled.passes.slice(
 				spilled.spans[0] ?? 0,
@@ -12607,6 +12616,400 @@ describe('planPasses', () => {
 			const span = singleBank.end - singleBank.start
 			expect(streamed.subarray(0, span)).toStrictEqual(mono.subarray(0, span))
 		}
+	})
+
+	it('meets 128 MiB binding and bank buffer caps across Option 2 (T=2048/4096/8192) and Qwen3.5-4B (T=4096/8192) with ropeCache.slot and attend.slotDecode', () => {
+		const opt2Arch: Architecture = {
+			family: 'llama',
+			dimension: 512,
+			layers: 24,
+			queries: 8,
+			groups: 4,
+			head: 64,
+			rotary: 64,
+			width: 1536,
+			vocabulary: 16_384,
+			theta: 500_000,
+			epsilon: Math.fround(1e-5),
+		}
+		const qwen4bArch: Architecture = {
+			...QWEN35_ARCHITECTURE,
+			dimension: 2560,
+			layers: 32,
+			queries: 16,
+			groups: 4,
+			head: 256,
+			rotary: 64,
+			width: 9216,
+			vocabulary: 248_320,
+			delta: { interval: 4, keys: 16, values: 32, head: 128, taps: 4 },
+		}
+		const opt2Tensors = buildLayoutTensors(opt2Arch, {})
+		const qwen4bTensors: readonly GGUFTensor[] = listQwen35Tensors(qwen4bArch, true).map(
+			([, name, dimensions]): GGUFTensor => ({
+				name,
+				dimensions,
+				format: dimensions.length === 1 || name.endsWith('.ssm_conv1d.weight') ? 'F32' : 'Q8_0',
+				offset: 0,
+			}),
+		)
+		const bindingCap = 134_217_728
+		const cases: ReadonlyArray<{
+			readonly name: string
+			readonly architecture: Architecture
+			readonly tensors: readonly GGUFTensor[]
+			readonly limit: number
+			readonly bufferCap: number
+			readonly minCacheBanks: number
+			readonly hasDelta: boolean
+		}> = [
+			{
+				name: 'Option 2 T=2048',
+				architecture: opt2Arch,
+				tensors: opt2Tensors,
+				limit: 2048,
+				bufferCap: 268_435_456,
+				minCacheBanks: 1,
+				hasDelta: false,
+			},
+			{
+				name: 'Option 2 T=4096',
+				architecture: opt2Arch,
+				tensors: opt2Tensors,
+				limit: 4096,
+				bufferCap: 268_435_456,
+				minCacheBanks: 1,
+				hasDelta: false,
+			},
+			{
+				name: 'Option 2 T=8192',
+				architecture: opt2Arch,
+				tensors: opt2Tensors,
+				limit: 8192,
+				bufferCap: 268_435_456,
+				minCacheBanks: 2,
+				hasDelta: false,
+			},
+			{
+				name: 'Qwen3.5-4B T=4096',
+				architecture: qwen4bArch,
+				tensors: qwen4bTensors,
+				limit: 4096,
+				bufferCap: 1_073_741_824,
+				minCacheBanks: 1,
+				hasDelta: true,
+			},
+			{
+				name: 'Qwen3.5-4B T=8192',
+				architecture: qwen4bArch,
+				tensors: qwen4bTensors,
+				limit: 8192,
+				bufferCap: 1_073_741_824,
+				minCacheBanks: 1,
+				hasDelta: true,
+			},
+		]
+		for (const item of cases) {
+			const limits: DeviceLimits = {
+				buffer: item.bufferCap,
+				binding: bindingCap,
+				bindings: 8,
+				alignment: 256,
+				groups: 65_535,
+				invocations: 256,
+				storage: 16_384,
+			}
+			const weights = computeWeightLayout(item.architecture, item.limit, item.tensors)
+			const plan = planPasses({
+				architecture: item.architecture,
+				weights,
+				limit: item.limit,
+				limits,
+				count: 1,
+				past: 1,
+				depth: item.architecture.layers,
+			})
+			expect(plan.buffers[0]).toBeLessThanOrEqual(bindingCap)
+			expect(plan.buffers.every((bytes) => bytes <= limits.buffer)).toBe(true)
+			expect(plan.caches.buffers.length).toBeGreaterThanOrEqual(item.minCacheBanks)
+			expect(plan.caches.blocks).toHaveLength(item.architecture.layers)
+			const loose = fusePasses(plan.passes, { limits, strict: false })
+			const strictFused = fusePasses(plan.passes, { limits, strict: true })
+			for (const list of [plan.passes, loose, strictFused]) {
+				for (const pass of list) {
+					expect(pass.bindings.length).toBeLessThanOrEqual(8)
+					for (const bind of pass.bindings) {
+						expect(bind.size).toBeLessThanOrEqual(bindingCap)
+						expect(bind.offset % 256).toBe(0)
+						const bufBytes = plan.buffers[bind.buffer] ?? 0
+						expect(bind.offset + bind.size).toBeLessThanOrEqual(bufBytes)
+					}
+				}
+			}
+			const looseSelections = loose.map((pass) => resolvePassProgram(pass))
+			expect(looseSelections).toContainEqual({ program: 'ropeCache', entry: 'slot' })
+			expect(looseSelections).toContainEqual({ program: 'attend', entry: 'slotDecode' })
+			const strictSelections = strictFused.map((pass) => resolvePassProgram(pass))
+			expect(strictSelections).toContainEqual({ program: 'ropeCache', entry: 'slot' })
+			expect(strictSelections).toContainEqual({ program: 'attend', entry: 'slot' })
+			expect(
+				looseSelections.some((sel) => sel.program === 'convolve' && sel.entry === 'slot'),
+			).toBe(item.hasDelta)
+			expect(looseSelections.some((sel) => sel.program === 'recur' && sel.entry === 'slot')).toBe(
+				item.hasDelta,
+			)
+		}
+	})
+})
+
+describe('computePassStateLayout', () => {
+	it('sizes Option 2 dense at 8.81 MiB, Qwen3.5-4B dense at 66.03 MiB, includes hidden on MoE, and leaves computeMemoryLayout untouched', () => {
+		const opt2Arch: Architecture = {
+			family: 'llama',
+			dimension: 512,
+			layers: 24,
+			queries: 8,
+			groups: 4,
+			head: 64,
+			rotary: 64,
+			width: 1536,
+			vocabulary: 16_384,
+			theta: 500_000,
+			epsilon: Math.fround(1e-5),
+		}
+		const qwen4bArch: Architecture = {
+			...QWEN35_ARCHITECTURE,
+			dimension: 2560,
+			layers: 32,
+			queries: 16,
+			groups: 4,
+			head: 256,
+			rotary: 64,
+			width: 9216,
+			vocabulary: 248_320,
+			delta: { interval: 4, keys: 16, values: 32, head: 128, taps: 4 },
+		}
+		const opt2State = computePassStateLayout(opt2Arch, 4096)
+		expect(opt2State.projected).toBe(0)
+		expect(opt2State.hidden).toBeUndefined()
+		expect(opt2State.experts).toBeUndefined()
+		expect(opt2State.length).toBe(9_240_576)
+		expect((opt2State.length / 2 ** 20).toFixed(2)).toBe('8.81')
+		expect(computePassStateLayout(opt2Arch, 8192).length).toBe(opt2State.length)
+
+		const qwen4bState = computePassStateLayout(qwen4bArch, 4096)
+		expect(qwen4bState.projected).toBe(0)
+		expect(qwen4bState.hidden).toBeUndefined()
+		expect(qwen4bState.experts).toBeUndefined()
+		expect(qwen4bState.length).toBe(69_232_640)
+		expect((qwen4bState.length / 2 ** 20).toFixed(2)).toBe('66.03')
+		expect(computePassStateLayout(qwen4bArch, 8192).length).toBe(qwen4bState.length)
+
+		const moeState = computePassStateLayout(TINY_MOE_ARCHITECTURE, 64)
+		expect(moeState.projected).toBe(0)
+		expect(moeState.experts).toBeDefined()
+		expect(moeState.hidden).toBeDefined()
+		const widest = Math.max(
+			TINY_MOE_ARCHITECTURE.dimension,
+			TINY_MOE_ARCHITECTURE.queries * TINY_MOE_ARCHITECTURE.head,
+			TINY_MOE_ARCHITECTURE.width,
+		)
+		const active = Math.min(64, FORWARD_CHUNK)
+		expect(moeState.length).toBe(
+			4 * alignOffset((moeState.hidden ?? 0) + active * widest, MEMORY_ALIGNMENT),
+		)
+
+		// Verify computeMemoryLayout and computeMemoryLength still include caches + quantized scratch
+		const monoOpt2 = computeMemoryLayout(opt2Arch, 4096)
+		expect(monoOpt2.activations).toBeGreaterThan(0)
+		expect(monoOpt2.weights).toBe(4 * computeMemoryLength(opt2Arch, 4096))
+		expect(monoOpt2.weights).toBeGreaterThan(134_217_728)
+		expect(opt2State.length).toBeLessThan(monoOpt2.weights)
+	})
+})
+
+describe('planPassRotary', () => {
+	it('places rotary inline on the last bank, spills when the cap is exceeded, and returns undefined for delta-only models', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const input = {
+			architecture,
+			weights: options.weights,
+			limit: 32,
+			limits: PASS_LIMITS,
+			count: 1,
+			past: 0,
+			depth: architecture.layers,
+		}
+		const banks = planPassBanks(options.weights, PASS_LIMITS)
+		const lastBank = requireValue(banks.at(-1))
+		const expectedSize = 4 * 32 * architecture.rotary
+		const tailAligned = alignOffset(lastBank.end - lastBank.start, PASS_LIMITS.alignment)
+
+		const inline = planPassRotary(input, banks)
+		expect(inline).toStrictEqual({
+			buffer: banks.length,
+			offset: tailAligned,
+			size: expectedSize,
+		})
+
+		const spilled = planPassRotary({ ...input, cap: tailAligned }, banks)
+		expect(spilled).toStrictEqual({
+			buffer: 1 + banks.length,
+			offset: 0,
+			size: expectedSize,
+		})
+
+		const noBanks = planPassRotary(input, [])
+		expect(noBanks).toStrictEqual({
+			buffer: 1,
+			offset: 0,
+			size: expectedSize,
+		})
+
+		const hybrid = await createBackboneOptions(buildTinyHybridBase(), 32)
+		await hybrid.executor.destroy()
+		const deltaOnly = {
+			...input,
+			architecture: { ...hybrid.context.architecture, layers: 1 },
+			weights: { ...hybrid.weights, blocks: hybrid.weights.blocks.slice(0, 1) },
+		}
+		expect(planPassRotary(deltaOnly, banks)).toBeUndefined()
+		expect(
+			planPassRotary({ ...input, architecture: { ...architecture, rotary: 0 } }, banks),
+		).toBeUndefined()
+	})
+})
+
+describe('planPassCaches', () => {
+	it('packs multi-bank aligned cache slices under tight buffer caps and enforces the 128 MiB binding limit', async () => {
+		const hybrid = await createBackboneOptions(buildTinyHybridBase(), 32)
+		await hybrid.executor.destroy()
+		const { architecture } = hybrid.context
+		const delta = requireValue(architecture.delta)
+		const winElems = (delta.taps - 1) * computeChannels(delta)
+		const matElems = delta.values * delta.head * delta.head
+		const deltaSliceBytes = 4 * (winElems + matElems)
+		const attnSliceBytes = 8 * 32 * architecture.groups * architecture.head
+		const singleCap = Math.max(deltaSliceBytes, attnSliceBytes)
+		// Tight buffer cap forces each slice into its own bank when two do not fit together, ignoring input.cap
+		const tightLimits: DeviceLimits = {
+			...PASS_LIMITS,
+			buffer: alignOffset(singleCap, PASS_LIMITS.alignment) + 256,
+			binding: 134_217_728,
+			alignment: 256,
+		}
+		const plan = planPassCaches(
+			{
+				architecture,
+				weights: hybrid.weights,
+				limit: 32,
+				limits: tightLimits,
+				count: 1,
+				past: 0,
+				depth: architecture.layers,
+				cap: 1024,
+			},
+			4,
+		)
+		expect(plan.blocks).toHaveLength(architecture.layers)
+		expect(plan.buffers.length).toBeGreaterThanOrEqual(2)
+		for (const bytes of plan.buffers) {
+			expect(bytes).toBeLessThanOrEqual(tightLimits.buffer)
+		}
+		for (const block of plan.blocks) {
+			expect(block.offset % 256).toBe(0)
+			expect(block.buffer).toBeGreaterThanOrEqual(4)
+			const bankBytes = plan.buffers[block.buffer - 4] ?? 0
+			expect(block.offset + block.size).toBeLessThanOrEqual(bankBytes)
+		}
+		expect(
+			plan.blocks.map((block) =>
+				block.mixer === 'attention'
+					? {
+							mixer: block.mixer,
+							keys: block.keys,
+							values: block.values,
+							stride: block.stride,
+							size: block.size,
+						}
+					: {
+							mixer: block.mixer,
+							window: block.window,
+							matrix: block.matrix,
+							size: block.size,
+						},
+			),
+		).toStrictEqual(
+			computeMixers(architecture).map((mixer) =>
+				mixer === 'attention'
+					? {
+							mixer,
+							keys: 0,
+							values: 32 * architecture.groups * architecture.head,
+							stride: 4 * architecture.groups * architecture.head,
+							size: attnSliceBytes,
+						}
+					: {
+							mixer,
+							window: 0,
+							matrix: winElems,
+							size: deltaSliceBytes,
+						},
+			),
+		)
+
+		// Boundary check: exact 128 MiB single attention slice allowed; > 128 MiB refused with DEVICE
+		const boundaryArch: Architecture = {
+			family: 'llama',
+			dimension: 1024,
+			layers: 2,
+			queries: 4,
+			groups: 4,
+			head: 256,
+			rotary: 64,
+			width: 2048,
+			vocabulary: 256,
+			theta: 500_000,
+			epsilon: Math.fround(1e-5),
+		}
+		const boundaryLimits: DeviceLimits = {
+			...PASS_LIMITS,
+			buffer: 268_435_456,
+			binding: 134_217_728,
+			alignment: 256,
+		}
+		const exact = planPassCaches(
+			{
+				architecture: boundaryArch,
+				weights: hybrid.weights,
+				limit: 16_384,
+				limits: boundaryLimits,
+				count: 1,
+				past: 0,
+				depth: 2,
+			},
+			2,
+		)
+		expect(exact.blocks.map((block) => block.size)).toStrictEqual([134_217_728, 134_217_728])
+		expect(exact.buffers).toStrictEqual([268_435_456])
+
+		const refused = captureError(() =>
+			planPassCaches(
+				{
+					architecture: boundaryArch,
+					weights: hybrid.weights,
+					limit: 16_385,
+					limits: boundaryLimits,
+					count: 1,
+					past: 0,
+					depth: 2,
+				},
+				2,
+			),
+		)
+		expect(isInferError(refused) ? refused.code : refused).toBe('DEVICE')
 	})
 })
 
@@ -13490,7 +13893,7 @@ describe('buildRouterPasses', () => {
 		const options = await createBackboneOptions(buildMoEBase(), 8)
 		await options.executor.destroy()
 		const { architecture } = options.context
-		const layout = computeMemoryLayout(architecture, 8)
+		const layout = computePassStateLayout(architecture, 8)
 		const scratch = requireValue(layout.experts)
 		const passes = buildRouterPasses(
 			{
@@ -13506,15 +13909,8 @@ describe('buildRouterPasses', () => {
 			777,
 		)
 		expect(passes.map((pass) => pass.program)).toStrictEqual(['multiply', 'route', 'route'])
-		expect(passes[0]?.parameters.slice(5, 8)).toStrictEqual([
-			layout.activations + scratch.scores,
-			4,
-			3,
-		])
-		expect(passes[2]?.parameters.slice(7, 9)).toStrictEqual([
-			layout.activations + scratch.ledger,
-			777,
-		])
+		expect(passes[0]?.parameters.slice(5, 8)).toStrictEqual([scratch.scores, 4, 3])
+		expect(passes[2]?.parameters.slice(7, 9)).toStrictEqual([scratch.ledger, 777])
 	})
 
 	it('refuses a block that holds no experts with ARGUMENT', async () => {
@@ -13543,7 +13939,7 @@ describe('buildExpertFeedPasses', () => {
 		const options = await createBackboneOptions(buildMoEBase(), 8)
 		await options.executor.destroy()
 		const { architecture } = options.context
-		const layout = computeMemoryLayout(architecture, 8)
+		const layout = computePassStateLayout(architecture, 8)
 		const scratch = requireValue(layout.experts)
 		const passes = buildExpertFeedPasses(
 			{
@@ -13570,13 +13966,13 @@ describe('buildExpertFeedPasses', () => {
 			'factor',
 			'add',
 		])
-		expect(passes[3]?.parameters[8]).toBe(layout.activations + scratch.ledger + 1 + 3)
+		expect(passes[3]?.parameters[8]).toBe(scratch.ledger + 1 + 3)
 		expect(passes[4]?.parameters.slice(7, 14)).toStrictEqual([
-			layout.activations + scratch.routes,
-			layout.activations + layout.normed,
+			scratch.routes,
+			layout.normed,
 			32,
 			2,
-			layout.activations + scratch.scratch,
+			scratch.scratch,
 			32,
 			6,
 		])
@@ -13590,8 +13986,8 @@ describe('buildExpertFeedPasses', () => {
 		)
 		await options.executor.destroy()
 		const { architecture } = options.context
-		const layout = computeMemoryLayout(architecture, 2)
-		const routes = layout.activations + requireValue(layout.experts).routes
+		const layout = computePassStateLayout(architecture, 2)
+		const routes = requireValue(layout.experts).routes
 		const passes = buildExpertFeedPasses(
 			{
 				architecture,
@@ -13665,8 +14061,8 @@ describe('buildFeedPasses', () => {
 		const options = await createBackboneOptions(buildMoEBase(), 8)
 		await options.executor.destroy()
 		const { architecture } = options.context
-		const layout = computeMemoryLayout(architecture, 8)
-		const ledger = layout.activations + requireValue(layout.experts).ledger
+		const layout = computePassStateLayout(architecture, 8)
+		const ledger = requireValue(layout.experts).ledger
 		const input = {
 			architecture,
 			weights: options.weights,
@@ -16578,8 +16974,67 @@ describe('fusePasses', () => {
 		const slotCopyPasses = passes.map((pass) =>
 			pass.program === 'copy' ? { ...pass, bindings: [...pass.bindings, slotCache] } : pass,
 		)
-		const slotKept = fusePasses(slotCopyPasses, { limits: PASS_LIMITS, strict: true })
-		expect(slotKept.map((pass) => pass.program)).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
+		const slotFused = fusePasses(slotCopyPasses, { limits: PASS_LIMITS, strict: true })
+		expect(slotFused).toHaveLength(1)
+		expect(resolvePassProgram(requireValue(slotFused[0]))).toStrictEqual({
+			program: 'ropeCache',
+			entry: 'slot',
+		})
+		expect(slotFused[0]?.bindings).toStrictEqual([state, table, slotCache])
+		expect(slotFused[0]?.parameters).toStrictEqual(fused[0]?.parameters)
+
+		// With split state and cache buffers (`kCache !== undefined`), `copy` dst offsets may match
+		// state `kBase` / `cVSrc` (`0`-based cache slice offsets) and still fuse into `ropeCache.slot`
+		const sameOffsetSlotPasses = slotCopyPasses.map((pass, at) => {
+			if (at === 2) {
+				const params = [...pass.parameters]
+				params[2] = 228
+				return { ...pass, parameters: params }
+			}
+			if (at === 3) {
+				const params = [...pass.parameters]
+				params[2] = 292
+				return { ...pass, parameters: params }
+			}
+			return pass
+		})
+		const sameOffsetStateOnly = sameOffsetSlotPasses.map((pass) =>
+			pass.program === 'copy' ? { ...pass, bindings: [state] } : pass,
+		)
+		expect(fusePasses(sameOffsetStateOnly, { limits: PASS_LIMITS, strict: true })).toHaveLength(4)
+		const sameOffsetSlotFused = fusePasses(sameOffsetSlotPasses, {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
+		expect(sameOffsetSlotFused).toHaveLength(1)
+		expect(resolvePassProgram(requireValue(sameOffsetSlotFused[0]))).toStrictEqual({
+			program: 'ropeCache',
+			entry: 'slot',
+		})
+		expect(sameOffsetSlotFused[0]?.bindings).toStrictEqual([state, table, slotCache])
+		expect(sameOffsetSlotFused[0]?.parameters[13]).toBe(228)
+		expect(sameOffsetSlotFused[0]?.parameters[14]).toBe(292)
+
+		const mismatchedCache = slotCopyPasses.map((pass, at) =>
+			at === 3 ? { ...pass, bindings: [state, { ...slotCache, offset: 256 }] } : pass,
+		)
+		expect(
+			fusePasses(mismatchedCache, { limits: PASS_LIMITS, strict: true }).map(
+				(pass) => pass.program,
+			),
+		).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
+		const mixedBindings = passes.map((pass, at) =>
+			at === 3 ? { ...pass, bindings: [state, slotCache] } : pass,
+		)
+		expect(
+			fusePasses(mixedBindings, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+		).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
+		const batchedCopies = slotCopyPasses.map((pass) =>
+			pass.program === 'copy' ? { ...pass, parameters: [...pass.parameters, 1] } : pass,
+		)
+		expect(
+			fusePasses(batchedCopies, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+		).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
 	})
 
 	it('fuses delta unit + sigmoid + decay into deltaPrep and normalize + copy + gate into deltaGateNorm', () => {
@@ -17136,7 +17591,7 @@ describe('fusePasses', () => {
 	it('promotes 14-word and 15-word attend.main and attend.slot passes to fast and slotFast under strict false', () => {
 		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
 		const baseFast = [0, 64, 64, 128, 192, 256, 512, 64, 1, 9, 2, 2, 64, 1]
-		const baseSlot = [0, 64, 64, 128, 192, 256, 512, 64, 1, 1, 2, 2, 64, 1]
+		const baseSlot = [0, 64, 64, 128, 192, 256, 512, 64, 1, 9, 2, 2, 64, 1]
 		const cases = [
 			{ bindings: [state], base: baseFast, parameters: baseFast, entry: 'fast' },
 			{ bindings: [state], base: baseFast, parameters: [...baseFast, 0], entry: 'fast' },
@@ -17210,7 +17665,31 @@ describe('fusePasses', () => {
 				strict: false,
 			})[0],
 		)
-		expect(resolvePassProgram(slotted)).toStrictEqual({ program: 'attend', entry: 'slotFast' })
+		expect(resolvePassProgram(slotted)).toStrictEqual({ program: 'attend', entry: 'slotDecode' })
+		expect(slotted.parameters).toStrictEqual([...decodePass.parameters, 2])
+		expect(slotted.bindings).toStrictEqual([state, slotCache])
+		expect(slotted.groups).toStrictEqual([32, 1, 1])
+
+		const slottedWide = requireValue(
+			fusePasses(
+				[
+					{
+						...decodePass,
+						bindings: [state, slotCache],
+						parameters: [0, 64, 64, 128, 192, 256, 512, 64, 1, 9, 8, 4, 128, 1],
+					},
+				],
+				{ limits: PASS_LIMITS, strict: false },
+			)[0],
+		)
+		expect(resolvePassProgram(slottedWide)).toStrictEqual({ program: 'attend', entry: 'slotFast' })
+		const slottedStrict = requireValue(
+			fusePasses([{ ...decodePass, bindings: [state, slotCache] }], {
+				limits: PASS_LIMITS,
+				strict: true,
+			})[0],
+		)
+		expect(resolvePassProgram(slottedStrict)).toStrictEqual({ program: 'attend', entry: 'slot' })
 	})
 
 	it('promotes eligible addNorm passes to fast when non-strict and width divides by 4, keeping strict and unaligned widths on main', () => {
