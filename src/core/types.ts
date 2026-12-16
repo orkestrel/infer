@@ -4486,6 +4486,8 @@ export interface PassPlanInput {
 	readonly lookahead?: boolean
 	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
 	readonly cap?: number
+	/** Holds the single-sequence attention KV cache format; defaults to `'F32'`. */
+	readonly cache?: CacheFormat
 }
 
 /**
@@ -4582,6 +4584,8 @@ export interface PassAttentionCache extends PassBinding {
 	readonly values: number
 	/** Holds one cached KV row width in bytes. */
 	readonly stride: number
+	/** Holds the stored attention KV cache format; absent means `'F32'`. */
+	readonly format?: CacheFormat
 }
 
 /**
@@ -4632,12 +4636,13 @@ export interface PassCachePlan {
  *
  * @remarks
  * `buffers` holds each device buffer's byte length, each at most the limits' `buffer`, ordered as
- * `[state, ...banks, rotary?, ...caches, adapter?, section?]`. `banks` holds the planned
+ * `[state, ...banks, rotary?, ...caches, table?, adapter?, section?]`. `banks` holds the planned
  * kernel-memory byte windows backing device buffers `1..banks.length`; when the rotary table does
  * not fit at the aligned tail of the last bank, it spills into buffer `1 + banks.length`; `caches`
  * holds the planned attention KV and delta cache buffers right after the weight banks and any
- * spilled rotary buffer, shifting any active `adapter` and `section` buffers by their count. Every
- * binding of `passes` lies inside one of them.
+ * spilled rotary buffer; when `cache` is `'F16'` or `'Q8_0'`, `table` holds the single-sequence
+ * descriptor table buffer right after `caches`, shifting any active `adapter` and `section` buffers
+ * by their count. Every binding of `passes` lies inside one of them.
  * `passes` runs the embedding rows and the blocks the input names, in order, and the readout's
  * passes follow them. `spans` holds the number of the embedding rows' passes, then the number of
  * each block's, in order, so it sums to the length of `passes`; `computePassSubmissions` groups the
@@ -4657,6 +4662,8 @@ export interface PassPlan {
 	readonly rotary?: PassRotary
 	/** Holds the planned cache buffer sizes and per-block cache slices. */
 	readonly caches: PassCachePlan
+	/** Holds the device buffer index of the single-sequence descriptor table when `cache` is `'F16'` or `'Q8_0'`. */
+	readonly table?: number
 	/** Holds the device buffer index of the active LoRA adapter when bound. */
 	readonly adapter?: number
 	/** Holds the device buffer index of the active section patch when bound. */
@@ -7754,6 +7761,8 @@ export interface ForwardSetup {
 	readonly taper?: number
 	/** Holds an optional per-bank byte ceiling for multi-bank weight layouts of the graphics rung. */
 	readonly cap?: number
+	/** Holds the single-sequence GPU attention KV cache format of the graphics rung. */
+	readonly cache?: CacheFormat
 	/** Holds optional shader feature overrides of the graphics rung. */
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions of the graphics rung, as a list a clone carries. */
@@ -8881,6 +8890,8 @@ export interface GraphicsForwardOptions extends ForwardOptions, GraphicsShaderOp
 	readonly taper?: number
 	/** Holds an optional per-bank weight byte cap; defaults to `PASS_BANK_CAP`. */
 	readonly cap?: number
+	/** Holds the single-sequence GPU attention KV cache format; defaults to `'F32'`. */
+	readonly cache?: CacheFormat
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }

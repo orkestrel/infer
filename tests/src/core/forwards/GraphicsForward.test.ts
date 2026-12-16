@@ -22,6 +22,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildMoEBase,
+	buildQ8SlotTestBase,
 	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -1523,5 +1524,517 @@ describe('GraphicsForward', () => {
 			expect(entry.offset % 256).toBe(0)
 			expect(entry.offset + entry.size).toBeLessThanOrEqual(entry.bufferSize)
 		}
+	})
+
+	it('packs multi-window layer-major batch banks under tight binding caps, grows only the tail window, and invalidates cached plans across window sets', async () => {
+		const limit = 8192
+		const options = await createBackboneOptions(buildTinyHybridBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const delta = arch.delta
+		expect(delta).toBeDefined()
+		const mixers = computeMixers(arch)
+		const attnLayers = mixers.filter((m) => m === 'attention').length
+		const deltaLayers = mixers.filter((m) => m === 'delta').length
+		const kvSpan = arch.groups * arch.head
+		const kvRowBytes = computeCacheRowBytes(kvSpan, 'F32')
+		const attnLayerBytes = 2 * limit * kvRowBytes
+		const winElems = delta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(delta)
+		const matElems = delta === undefined ? 0 : delta.values * delta.head * delta.head
+		const deltaLayerBytes = 4 * (winElems + matElems)
+		const stateLayout = computePassStateLayout(arch, limit)
+		// Force attnWindowSlots = 2 by bounding maxStorageBufferBindingSize strictly below 3 * attnLayerBytes
+		// while still admitting Buffer 0, single weight tensors, and >= 2 slots of attention KV.
+		const twoAttn = 2 * attnLayerBytes
+		const threeAttn = 3 * attnLayerBytes
+		expect(stateLayout.length).toBeLessThan(threeAttn)
+		const bindingLimit = Math.max(stateLayout.length, twoAttn, deltaLayerBytes) + 256
+		expect(Math.floor(bindingLimit / attnLayerBytes)).toBe(2)
+		const bufferLimit = Math.max(bindingLimit * 4, 2 * 1024 * 1024)
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: bufferLimit,
+			maxStorageBufferBindingSize: bindingLimit,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: true }, weights: options.weights },
+		])
+		// 1. Two spans fill Window 0 (capacity 2, full).
+		const pages = Array.from({ length: 4 }, (_, idx): BatchPage => ({
+			id: idx + 1,
+			format: 'F32',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(attnLayers * attnLayerBytes),
+		}))
+		const page1 = pages[0]
+		const page2 = pages[1]
+		const page3 = pages[2]
+		const page4 = pages[3]
+		if (page1 === undefined || page2 === undefined || page3 === undefined || page4 === undefined) {
+			throw new Error('expected four batch pages')
+		}
+		const deltas = Array.from({ length: 4 }, () => ({
+			past: 0,
+			windows: Array.from({ length: deltaLayers }, () => new Float32Array(winElems)),
+			matrices: Array.from({ length: deltaLayers }, () => new Float32Array(matElems)),
+		}))
+		const delta1 = deltas[0]
+		const delta2 = deltas[1]
+		const delta3 = deltas[2]
+		const delta4 = deltas[3]
+		if (
+			delta1 === undefined ||
+			delta2 === undefined ||
+			delta3 === undefined ||
+			delta4 === undefined
+		) {
+			throw new Error('expected four delta states')
+		}
+		const preBatchCount = mock.buffers.length
+		const out2 = await forward.batch({
+			spans: [
+				{
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [page1],
+					delta: delta1,
+					readout: true,
+				},
+				{
+					entries: [2],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [page2],
+					delta: delta2,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(out2.logits).toHaveLength(2)
+		// Capture all buffers allocated for Window 0 (plus initial table/staging).
+		const win0End = mock.buffers.length
+		const win0Ids = new Set(
+			Array.from({ length: win0End - preBatchCount }, (_, idx) => preBatchCount + idx),
+		)
+
+		// 2. Three concurrent spans open Window 1 with 1 slot; Window 0 buffers stay untouched (0 copies from win0).
+		mock.copies.length = 0
+		await forward.batch({
+			spans: [
+				{
+					entries: [3],
+					past: 1,
+					positions: [[1, 1, 1]],
+					pages: [page1],
+					delta: delta1,
+					readout: true,
+				},
+				{
+					entries: [4],
+					past: 1,
+					positions: [[1, 1, 1]],
+					pages: [page2],
+					delta: delta2,
+					readout: true,
+				},
+				{
+					entries: [5],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [page3],
+					delta: delta3,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const win1PartialStart = win0End
+		const win1PartialEnd = mock.buffers.length
+		const win1PartialIds = new Set(
+			Array.from({ length: win1PartialEnd - win1PartialStart }, (_, idx) => win1PartialStart + idx),
+		)
+		// Window 0 bank buffers were never copied into a replacement bank and never destroyed.
+		expect(
+			[...win0Ids].every((id) => {
+				const buf = mock.buffers[id]
+				return (
+					buf === undefined ||
+					(buf.usage & WGSL_USAGE.storage) === 0 ||
+					buf.size < twoAttn ||
+					!buf.destroyed
+				)
+			}),
+		).toBe(true)
+
+		// 3. Four concurrent spans grow ONLY partially-filled Window 1 (1 -> 2 slots);
+		//    copies read from Window 1's old buffer (1 * attnLayerBytes per attention layer) and retire it,
+		//    while Window 0's full bank buffer has zero bank-growth copies and stays alive!
+		mock.copies.length = 0
+		await forward.batch({
+			spans: [
+				{
+					entries: [6],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [page1],
+					delta: delta1,
+					readout: true,
+				},
+				{
+					entries: [7],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [page2],
+					delta: delta2,
+					readout: true,
+				},
+				{
+					entries: [8],
+					past: 1,
+					positions: [[1, 1, 1]],
+					pages: [page3],
+					delta: delta3,
+					readout: true,
+				},
+				{
+					entries: [9],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [page4],
+					delta: delta4,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const win0LargeIds = new Set(
+			[...win0Ids].filter((id) => {
+				const buf = mock.buffers[id]
+				return buf !== undefined && (buf.usage & WGSL_USAGE.storage) !== 0 && buf.size >= twoAttn
+			}),
+		)
+		const win1OldStorageIds = new Set(
+			[...win1PartialIds].filter((id) => {
+				const buf = mock.buffers[id]
+				return (
+					buf !== undefined && (buf.usage & WGSL_USAGE.storage) !== 0 && buf.size >= attnLayerBytes
+				)
+			}),
+		)
+		const win1GrownStart = win1PartialEnd
+		const win1GrownIds = new Set(
+			Array.from(
+				{ length: mock.buffers.length - win1GrownStart },
+				(_, idx) => win1GrownStart + idx,
+			).filter((id) => {
+				const buf = mock.buffers[id]
+				return (
+					buf !== undefined && (buf.usage & WGSL_USAGE.storage) !== 0 && buf.size >= attnLayerBytes
+				)
+			}),
+		)
+		expect(win0LargeIds.size).toBeGreaterThanOrEqual(1)
+		expect(win1OldStorageIds.size).toBeGreaterThanOrEqual(1)
+		expect(win1GrownIds.size).toBeGreaterThanOrEqual(1)
+		// Window 0 had zero growth copies into new storage buffers and remains undestroyed.
+		expect(
+			mock.copies.some((copy) => win0LargeIds.has(copy.srcId) && win1GrownIds.has(copy.dstId)),
+		).toBe(false)
+		for (const id of win0LargeIds) {
+			expect(mock.buffers[id]?.destroyed).toBe(false)
+		}
+		// Window 1's partial buffer copied per-layer existing slots into its grown buffer and was retired!
+		const growthCopies = mock.copies.filter(
+			(copy) => win1OldStorageIds.has(copy.srcId) && win1GrownIds.has(copy.dstId),
+		)
+		expect(growthCopies.length).toBeGreaterThanOrEqual(attnLayers)
+		for (const id of win1OldStorageIds) {
+			expect(mock.buffers[id]?.destroyed).toBe(true)
+		}
+
+		// 4. Plan-cache window-set sensitivity: 1 row in Window 0 caches a plan for attnWindows = [0];
+		//    a subsequent 1-row batch in Window 1 (equal total row count!) must invalidate that plan
+		//    and bind Window 1's buffer at table offset 0 instead of reusing Window 0's cached plan.
+		await forward.batch({
+			spans: [
+				{
+					entries: [10],
+					past: 3,
+					positions: [[3, 3, 3]],
+					pages: [page1],
+					delta: delta1,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+
+		mock.boundIds.clear()
+		await forward.batch({
+			spans: [
+				{
+					entries: [11],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [page3],
+					delta: delta3,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect([...win1GrownIds].some((id) => mock.boundIds.has(id))).toBe(true)
+		expect([...win0LargeIds].some((id) => mock.boundIds.has(id))).toBe(false)
+
+		// Repeating the same Window 1 single-row shape reuses the cached plan with zero additional bind groups.
+		mock.boundIds.clear()
+		await forward.batch({
+			spans: [
+				{
+					entries: [12],
+					past: 3,
+					positions: [[3, 3, 3]],
+					pages: [page3],
+					delta: delta3,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(mock.boundIds.size).toBe(0)
+
+		// Every binding across all multi-window dispatches stays strictly within limits.
+		for (const entry of mock.bindEntries) {
+			expect(entry.size).toBeLessThanOrEqual(bindingLimit)
+			expect(entry.offset % 256).toBe(0)
+			expect(entry.offset + entry.size).toBeLessThanOrEqual(entry.bufferSize)
+		}
+
+		await forward.destroy()
+		for (const id of [...win0LargeIds, ...win1GrownIds]) {
+			expect(mock.buffers[id]?.destroyed).toBe(true)
+		}
+	})
+
+	it('supports single-sequence F16 and Q8_0 cache formats across predict, select, verify, advance, embed, prefixes, save/load, and refuses invalid configs or shift', async () => {
+		const limit = 16
+		const q8Opts = await createBackboneOptions(buildQ8SlotTestBase('normal'), limit)
+		onTestFinished(() => q8Opts.executor.destroy())
+		const q8Arch = q8Opts.context.architecture
+		const span = q8Arch.groups * q8Arch.head
+		const bigLimits = { maxBufferSize: 2 ** 30, maxStorageBufferBindingSize: 134_217_728 }
+
+		// Constructor ARGUMENT refusals
+		const strictRefusal = captureError(() =>
+			Reflect.construct(GraphicsForward, [
+				createMockGraphicsDevice(bigLimits).device,
+				{
+					context: { ...q8Opts.context, strict: true },
+					weights: q8Opts.weights,
+					cache: 'F16',
+				},
+			]),
+		)
+		const oddHeadRefusal = captureError(() =>
+			Reflect.construct(GraphicsForward, [
+				createMockGraphicsDevice(bigLimits).device,
+				{
+					context: {
+						...q8Opts.context,
+						strict: false,
+						architecture: { ...q8Arch, head: 31 },
+					},
+					weights: q8Opts.weights,
+					cache: 'F16',
+				},
+			]),
+		)
+		const badQ8Refusal = captureError(() =>
+			Reflect.construct(GraphicsForward, [
+				createMockGraphicsDevice(bigLimits).device,
+				{
+					context: {
+						...q8Opts.context,
+						strict: false,
+						architecture: { ...q8Arch, head: 16, groups: 2 },
+					},
+					weights: q8Opts.weights,
+					cache: 'Q8_0',
+				},
+			]),
+		)
+		expect(
+			[strictRefusal, oddHeadRefusal, badQ8Refusal].map((e) => (isInferError(e) ? e.code : e)),
+		).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'ARGUMENT'])
+
+		for (const format of ['F16', 'Q8_0'] as const) {
+			const mock = createMockGraphicsDevice(bigLimits)
+			const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+				mock.device,
+				{
+					context: { ...q8Opts.context, strict: false },
+					weights: q8Opts.weights,
+					cache: format,
+				},
+			])
+			const copyLabel = format === 'F16' ? 'copy.slotsF16' : 'copy.slotsQ8_0'
+			const attendFastLabel = format === 'F16' ? 'attend.slotsF16Fast' : 'attend.slotsQ8_0Fast'
+			const attendDecodeLabel =
+				format === 'F16' ? 'attend.slotsF16Decode' : 'attend.slotsQ8_0Decode'
+
+			// Transcode round-trip through save / load without leaking KV bytes into Buffer 0
+			const kvRows = 3
+			const keysIn = Array.from({ length: q8Arch.layers }, (_, layer) =>
+				Float32Array.from(
+					{ length: kvRows * span },
+					(__, idx) => Math.sin((layer + 1) * 0.7 + idx * 0.13) * 1.5,
+				),
+			)
+			const valuesIn = Array.from({ length: q8Arch.layers }, (_, layer) =>
+				Float32Array.from(
+					{ length: kvRows * span },
+					(__, idx) => Math.cos((layer + 1) * 0.5 + idx * 0.17) * 1.25,
+				),
+			)
+			mock.buffers[0]?.bytes.fill(0)
+			await forward.load({ state: { rows: kvRows, keys: keysIn, values: valuesIn } })
+			expect(mock.buffers[0]?.bytes.every((byte) => byte === 0)).toBe(true)
+			const saved = await forward.save({ rows: kvRows })
+			expect(saved.rows).toBe(kvRows)
+			const maxTol = format === 'F16' ? 2e-3 : 5e-2
+			for (let layer = 0; layer < q8Arch.layers; layer += 1) {
+				const kExp = keysIn[layer]
+				const vExp = valuesIn[layer]
+				const kGot = saved.keys[layer]
+				const vGot = saved.values[layer]
+				expect(kGot?.length).toBe(kExp?.length)
+				expect(vGot?.length).toBe(vExp?.length)
+				const kErr = (kGot ?? new Float32Array(0)).reduce(
+					(best, val, idx) => Math.max(best, Math.abs(val - (kExp?.[idx] ?? 0))),
+					0,
+				)
+				const vErr = (vGot ?? new Float32Array(0)).reduce(
+					(best, val, idx) => Math.max(best, Math.abs(val - (vExp?.[idx] ?? 0))),
+					0,
+				)
+				expect(kErr).toBeLessThan(maxTol)
+				expect(vErr).toBeLessThan(maxTol)
+			}
+
+			// Single-sequence operations: predict, select, verify, advance (sequential fallback), embed, prefixes
+			await forward.predict({ sequence: [1, 2, 3], past: 0, check: stageNothing })
+			await forward.select({ sequence: [1, 2, 3, 4], past: 3, limit: 1, check: stageNothing })
+			const verified = await forward.verify({
+				sequence: [1, 2, 3, 4, 5, 6],
+				past: 4,
+				count: 2,
+				check: stageNothing,
+			})
+			expect(verified.logits).toHaveLength(2)
+			const advanced = await forward.advance({
+				sequence: [1, 2, 3, 4],
+				past: 3,
+				count: 2,
+				check: stageNothing,
+			})
+			expect(advanced.ids).toHaveLength(2)
+			await forward.embed({ tokens: [1, 2, 3], depth: q8Arch.layers, check: stageNothing })
+			await forward.prefixes({
+				tokens: new Uint32Array([1, 2, 3]),
+				depth: q8Arch.layers,
+				check: stageNothing,
+			})
+
+			expect(mock.compiled).toContain(copyLabel)
+			expect(
+				mock.compiled.includes(attendFastLabel) || mock.compiled.includes(attendDecodeLabel),
+			).toBe(true)
+			expect(mock.compiled).not.toContain('ropeCache.slot')
+
+			// Adapter + Section bind past the single-sequence table buffer cleanly
+			const adapter = new Adapter({
+				digest: 'c'.repeat(64),
+				family: q8Arch.family,
+				alpha: 4,
+				pairs: [buildAdapterPair(q8Arch, 0, 'ffn_gate')],
+			})
+			const section = new Section({
+				digest: 'd'.repeat(64),
+				family: q8Arch.family,
+				entries: [buildSectionEntry(q8Arch, 'attn_output', 0)],
+			})
+			const preTail = mock.buffers.length
+			await forward.adapt({ adapter })
+			await forward.section({ patch: section })
+			mock.boundIds.clear()
+			mock.bindEntries.length = 0
+			await forward.predict({ sequence: [1, 2, 3, 4, 5], past: 3, check: stageNothing })
+			expect(mock.boundIds.has(preTail)).toBe(true)
+			expect(mock.boundIds.has(preTail + 1)).toBe(true)
+			for (const entry of mock.bindEntries) {
+				expect(entry.offset % 256).toBe(0)
+				expect(entry.offset + entry.size).toBeLessThanOrEqual(entry.bufferSize)
+			}
+
+			// shift throws UNSUPPORTED for compact single-sequence caches
+			await expect(forward.shift({ keep: 1, discard: 1, rows: 3 })).rejects.toMatchObject({
+				code: 'UNSUPPORTED',
+			})
+			await forward.destroy()
+		}
+
+		// Hybrid model with cache: 'F16' keeps delta snapshots lossless F32 while transcoding attention KV
+		const hybridOpts = await createBackboneOptions(buildTinyHybridBase(), limit)
+		onTestFinished(() => hybridOpts.executor.destroy())
+		const hybridArch = hybridOpts.context.architecture
+		const hybridDelta = hybridArch.delta
+		expect(hybridDelta).toBeDefined()
+		const hybridMixers = computeMixers(hybridArch)
+		const hAttn = hybridMixers.filter((m) => m === 'attention').length
+		const hDelta = hybridMixers.filter((m) => m === 'delta').length
+		const hSpan = hybridArch.groups * hybridArch.head
+		const hWin =
+			hybridDelta === undefined ? 0 : (CONVOLUTION_TAPS - 1) * computeChannels(hybridDelta)
+		const hMat =
+			hybridDelta === undefined ? 0 : hybridDelta.values * hybridDelta.head * hybridDelta.head
+		const hybridMock = createMockGraphicsDevice(bigLimits)
+		const hybridForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			hybridMock.device,
+			{
+				context: { ...hybridOpts.context, strict: false },
+				weights: hybridOpts.weights,
+				cache: 'F16',
+			},
+		])
+		onTestFinished(() => hybridForward.destroy())
+		const hRows = 2
+		const hKeys = Array.from({ length: hAttn }, () =>
+			Float32Array.from({ length: hRows * hSpan }, (_, i) => (i + 1) * 0.25),
+		)
+		const hValues = Array.from({ length: hAttn }, () =>
+			Float32Array.from({ length: hRows * hSpan }, (_, i) => -(i + 1) * 0.125),
+		)
+		const hWindows = Array.from({ length: hDelta }, (_, b) =>
+			Float32Array.from({ length: hWin }, (__, i) => (b + 1) * 1.1234567 + i * 0.000123),
+		)
+		const hMatrices = Array.from({ length: hDelta }, (_, b) =>
+			Float32Array.from({ length: hMat }, (__, i) => -(b + 1) * 2.3456789 - i * 0.000321),
+		)
+		await hybridForward.load({
+			state: {
+				rows: hRows,
+				keys: hKeys,
+				values: hValues,
+				delta: { past: hRows, windows: hWindows, matrices: hMatrices },
+			},
+		})
+		const hSaved = await hybridForward.save({ rows: hRows })
+		expect(hSaved.keys).toStrictEqual(hKeys)
+		expect(hSaved.values).toStrictEqual(hValues)
+		expect(hSaved.delta?.windows).toStrictEqual(hWindows)
+		expect(hSaved.delta?.matrices).toStrictEqual(hMatrices)
 	})
 })

@@ -563,6 +563,7 @@ import {
 	WASM_OPCODES,
 	buildAttendPass,
 	buildAttentionPasses,
+	buildCopyPass,
 	buildFeedPasses,
 	buildExpertFeedPasses,
 	buildExpertLoraPasses,
@@ -691,6 +692,7 @@ import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildFixtureAdapterGGUF,
 	buildAdapterPair,
+	buildQ8SlotTestBase,
 	buildMoEBase,
 	buildMoEMetadata,
 	buildChatBaseCheckpoint,
@@ -13011,6 +13013,209 @@ describe('planPassCaches', () => {
 		)
 		expect(isInferError(refused) ? refused.code : refused).toBe('DEVICE')
 	})
+
+	it('sizes F16 and Q8_0 attention caches for Opt2 and 4B scales at 4K and 8K and enforces alignment with ARGUMENT', async () => {
+		const options = await createBackboneOptions(buildQ8SlotTestBase('normal'), 16)
+		await options.executor.destroy()
+		const limits128: DeviceLimits = {
+			...PASS_LIMITS,
+			buffer: 1_073_741_824,
+			binding: 134_217_728,
+			alignment: 256,
+		}
+		const opt2Arch: Architecture = {
+			family: 'qwen35',
+			dimension: 2048,
+			layers: 32,
+			queries: 16,
+			groups: 2,
+			head: 256,
+			rotary: 64,
+			width: 6144,
+			vocabulary: 264,
+			theta: 10_000_000,
+			epsilon: Math.fround(1e-6),
+		}
+		const fourBArch: Architecture = {
+			...opt2Arch,
+			dimension: 2560,
+			layers: 36,
+			queries: 16,
+			groups: 4,
+			head: 256,
+		}
+		for (const [arch, limit, format] of [
+			[opt2Arch, 4096, 'F16'],
+			[opt2Arch, 8192, 'F16'],
+			[opt2Arch, 4096, 'Q8_0'],
+			[opt2Arch, 8192, 'Q8_0'],
+			[fourBArch, 4096, 'F16'],
+			[fourBArch, 8192, 'F16'],
+			[fourBArch, 4096, 'Q8_0'],
+			[fourBArch, 8192, 'Q8_0'],
+		] as const) {
+			const plan = planPassCaches(
+				{
+					architecture: arch,
+					weights: options.weights,
+					limit,
+					limits: limits128,
+					count: 1,
+					past: 0,
+					depth: arch.layers,
+					cache: format,
+				},
+				4,
+			)
+			const rowBytes = computeCacheRowBytes(arch.groups * arch.head, format)
+			const expectedSlice = 2 * limit * rowBytes
+			expect(plan.blocks).toHaveLength(arch.layers)
+			for (const block of plan.blocks) {
+				if (block.mixer !== 'attention') throw new Error('expected attention cache block')
+				expect(block.format).toBe(format)
+				expect(block.stride).toBe(rowBytes)
+				expect(block.values).toBe((limit * rowBytes) / 4)
+				expect(block.size).toBe(expectedSlice)
+				expect(block.size).toBeLessThanOrEqual(limits128.binding)
+				expect(block.offset % limits128.alignment).toBe(0)
+			}
+			for (const bytes of plan.buffers) {
+				expect(bytes).toBeLessThanOrEqual(PASS_BANK_CAP)
+			}
+		}
+
+		// Refusals: odd head for F16, unaligned head or span for Q8_0
+		const oddHead = captureError(() =>
+			planPassCaches(
+				{
+					architecture: { ...options.context.architecture, head: 31 },
+					weights: options.weights,
+					limit: 16,
+					limits: limits128,
+					count: 1,
+					past: 0,
+					depth: 1,
+					cache: 'F16',
+				},
+				2,
+			),
+		)
+		const badQ8Head = captureError(() =>
+			planPassCaches(
+				{
+					architecture: { ...options.context.architecture, head: 16, groups: 4 },
+					weights: options.weights,
+					limit: 16,
+					limits: limits128,
+					count: 1,
+					past: 0,
+					depth: 1,
+					cache: 'Q8_0',
+				},
+				2,
+			),
+		)
+		const badQ8Span = captureError(() =>
+			planPassCaches(
+				{
+					architecture: { ...options.context.architecture, head: 32, groups: 1 },
+					weights: options.weights,
+					limit: 16,
+					limits: limits128,
+					count: 1,
+					past: 0,
+					depth: 1,
+					cache: 'Q8_0',
+				},
+				2,
+			),
+		)
+		expect(
+			[oddHead, badQ8Head, badQ8Span].map((e) => (isInferError(e) ? e.code : e)),
+		).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'ARGUMENT'])
+	})
+
+	it('emits plan.table, shifts adapter/section indices, and selects slotsF16/slotsQ8_0 in planPasses while keeping F32 identical', async () => {
+		const options = await createBackboneOptions(buildQ8SlotTestBase('normal'), 16)
+		await options.executor.destroy()
+		const arch = options.context.architecture
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: arch.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(arch, 0, 'ffn_gate')],
+		})
+		const section = new Section({
+			digest: 'b'.repeat(64),
+			family: arch.family,
+			entries: [buildSectionEntry(arch, 'attn_output', 0)],
+		})
+		const f32Plan = planPasses({
+			architecture: arch,
+			weights: options.weights,
+			limit: 16,
+			limits: PASS_LIMITS,
+			count: 3,
+			past: 5,
+			depth: arch.layers,
+			adapter,
+			patch: section,
+		})
+		expect(f32Plan.table).toBeUndefined()
+		const f32RotarySpill =
+			f32Plan.rotary !== undefined && f32Plan.rotary.buffer > f32Plan.banks.length ? 1 : 0
+		const f32CacheEnd = 1 + f32Plan.banks.length + f32RotarySpill + f32Plan.caches.buffers.length
+		const f32Lora = f32Plan.passes.find((pass) => pass.program === 'lora')
+		expect(f32Lora?.bindings[1]?.buffer).toBe(f32CacheEnd)
+		expect(
+			f32Plan.passes.some((pass) => pass.bindings.some((b) => b.buffer === f32CacheEnd + 1)),
+		).toBe(true)
+
+		for (const format of ['F16', 'Q8_0'] as const) {
+			const compactPlan = planPasses({
+				architecture: arch,
+				weights: options.weights,
+				limit: 16,
+				limits: PASS_LIMITS,
+				count: 3,
+				past: 5,
+				depth: arch.layers,
+				cache: format,
+				adapter,
+				patch: section,
+			})
+			const rotarySpill =
+				compactPlan.rotary !== undefined && compactPlan.rotary.buffer > compactPlan.banks.length
+					? 1
+					: 0
+			const cacheEnd =
+				1 + compactPlan.banks.length + rotarySpill + compactPlan.caches.buffers.length
+			expect(compactPlan.table).toBe(cacheEnd)
+			expect(compactPlan.buffers[cacheEnd]).toBe(alignOffset(4 * (4 + 2 * 16), 16))
+			const compactLora = compactPlan.passes.find((pass) => pass.program === 'lora')
+			expect(compactLora?.bindings[1]?.buffer).toBe(cacheEnd + 1)
+			expect(
+				compactPlan.passes.some((pass) => pass.bindings.some((b) => b.buffer === cacheEnd + 2)),
+			).toBe(true)
+			const copies = compactPlan.passes.filter((pass) => pass.program === 'copy')
+			const attends = compactPlan.passes.filter((pass) => pass.program === 'attend')
+			expect(copies.length).toBeGreaterThanOrEqual(2)
+			expect(attends.length).toBeGreaterThanOrEqual(1)
+			const copyEntry = format === 'F16' ? 'slotsF16' : 'slotsQ8_0'
+			const attendEntry = format === 'F16' ? 'slotsF16Fast' : 'slotsQ8_0Fast'
+			for (const copy of copies) {
+				expect(copy.bindings).toHaveLength(3)
+				expect(copy.bindings[2]?.buffer).toBe(cacheEnd)
+				expect(resolvePassProgram(copy)).toStrictEqual({ program: 'copy', entry: copyEntry })
+			}
+			for (const attend of attends) {
+				expect(attend.bindings).toHaveLength(3)
+				expect(attend.bindings[2]?.buffer).toBe(cacheEnd)
+				expect(attend.parameters[8]).toBe(8)
+				expect(resolvePassProgram(attend)).toStrictEqual({ program: 'attend', entry: attendEntry })
+			}
+		}
+	})
 })
 
 describe('computeExpertScratch', () => {
@@ -13832,6 +14037,80 @@ describe('buildAttendPass', () => {
 		expect(buildAttendPass(PASS_LIMITS, state, { ...options, scale: 0.0625 }).parameters[13]).toBe(
 			readFloatBits(0.0625),
 		)
+	})
+
+	it('emits 3-binding slots passes for table + format + variant and refuses mismatched bindings with ARGUMENT', () => {
+		const state = { buffer: 0, offset: 0, size: 4096 }
+		const cache = { buffer: 1, offset: 0, size: 8192 }
+		const table = { buffer: 2, offset: 0, size: 256 }
+		const f16Fast = buildAttendPass(PASS_LIMITS, state, {
+			...options,
+			cache,
+			table,
+			format: 'F16',
+			variant: 'fast',
+		})
+		expect(f16Fast.bindings).toStrictEqual([state, cache, table])
+		expect(f16Fast.groups).toStrictEqual([2, 1, 1])
+		expect(resolvePassProgram(f16Fast)).toStrictEqual({ program: 'attend', entry: 'slotsF16Fast' })
+
+		const q8Decode = buildAttendPass(PASS_LIMITS, state, {
+			...options,
+			cache,
+			table,
+			format: 'Q8_0',
+			variant: 'decode',
+		})
+		expect(q8Decode.bindings).toStrictEqual([state, cache, table])
+		expect(q8Decode.groups).toStrictEqual([4, 1, 1])
+		expect(resolvePassProgram(q8Decode)).toStrictEqual({
+			program: 'attend',
+			entry: 'slotsQ8_0Decode',
+		})
+
+		const copyQ8 = buildCopyPass(PASS_LIMITS, state, {
+			source: { offset: 0, stride: 64 },
+			destination: { offset: 0, stride: 17 },
+			count: 2,
+			width: 64,
+			cache,
+			table,
+			format: 'Q8_0',
+		})
+		expect(copyQ8.bindings).toStrictEqual([state, cache, table])
+		expect(resolvePassProgram(copyQ8)).toStrictEqual({ program: 'copy', entry: 'slotsQ8_0' })
+
+		const copyFaults = [
+			captureError(() =>
+				buildCopyPass(PASS_LIMITS, state, {
+					source: { offset: 0, stride: 64 },
+					destination: { offset: 0, stride: 64 },
+					count: 1,
+					width: 64,
+					table,
+				}),
+			),
+			captureError(() =>
+				buildCopyPass(PASS_LIMITS, state, {
+					source: { offset: 0, stride: 64 },
+					destination: { offset: 0, stride: 32 },
+					count: 1,
+					width: 64,
+					cache,
+					format: 'F16',
+				}),
+			),
+			captureError(() => buildAttendPass(PASS_LIMITS, state, { ...options, table })),
+			captureError(() =>
+				buildAttendPass(PASS_LIMITS, state, { ...options, cache, format: 'Q8_0' }),
+			),
+		]
+		expect(copyFaults.map((e) => (isInferError(e) ? e.code : e))).toStrictEqual([
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+			'ARGUMENT',
+		])
 	})
 })
 

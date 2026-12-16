@@ -2795,19 +2795,8 @@ export async function runRaggedAttendSlotsPass(opened: PassDevice): Promise<{
 	const slotStride = 200
 	const keysOffset = 0
 	const valuesOffset = 100
-	const rowTable = 400
-	const spanTable = 404
-	const header = 408
-	const cache = new Float32Array(412)
-	const cacheWords = new Uint32Array(cache.buffer)
-	cacheWords[rowTable] = 0
-	cacheWords[rowTable + 1] = 5
-	cacheWords[rowTable + 2] = 1
-	cacheWords[rowTable + 3] = 70
-	cacheWords[header] = slotStride
-	cacheWords[header + 1] = rowTable
-	cacheWords[header + 2] = spanTable
-	cacheWords[header + 3] = 0
+	const cache = new Float32Array(2 * slotStride)
+	const table = new Uint32Array([slotStride, 4, 8, 0, 0, 5, 1, 70])
 	const slot0Keys = [0.2, -0.3, 0.5, 0.1, -0.4, 0.3]
 	const slot0Values = [1.1, -2.0, 0.5, 3.0, 0.25, -1.5]
 	for (let p = 0; p < 6; p += 1) {
@@ -2832,7 +2821,8 @@ export async function runRaggedAttendSlotsPass(opened: PassDevice): Promise<{
 	state[1] = 1
 	const stateBind = { buffer: 0, offset: 0, size: state.byteLength }
 	const cacheBind = { buffer: 1, offset: 0, size: cache.byteLength }
-	const raw = buildAttendPass(opened.limits, stateBind, {
+	const tableBind = { buffer: 2, offset: 0, size: table.byteLength }
+	const slotsPass = buildAttendPass(opened.limits, stateBind, {
 		query: { offset: 0, stride: 1, pitch: 1 },
 		keys: keysOffset,
 		values: valuesOffset,
@@ -2844,19 +2834,22 @@ export async function runRaggedAttendSlotsPass(opened: PassDevice): Promise<{
 		ratio: 1,
 		width: 1,
 		scale: 1,
+		cache: cacheBind,
+		table: tableBind,
+		format: 'F32',
+		variant: 'main',
 	})
-	const slotsPass: PassDispatch = {
-		...raw,
-		bindings: [stateBind, cacheBind],
-		parameters: [...raw.parameters, 0, 1],
-	}
 	const strictPasses = fusePasses([slotsPass], { limits: opened.limits, strict: true })
 	const fastPasses = fusePasses([slotsPass], { limits: opened.limits, strict: false })
 	const strictEntry = resolvePassProgram(requireValue(strictPasses[0], 'attend.slots pass'))
 	const fastEntry = resolvePassProgram(requireValue(fastPasses[0], 'attend.slotsFast pass'))
 	const strictOut = await runPassCase(opened.device, {
 		name: 'attend.slots ragged',
-		buffers: [new Uint8Array(state.buffer), new Uint8Array(cache.buffer)],
+		buffers: [
+			new Uint8Array(state.buffer),
+			new Uint8Array(cache.buffer),
+			new Uint8Array(table.buffer),
+		],
 		steps: [{ writes: [], passes: strictPasses }],
 		output: [16, 2],
 		reference: new Float64Array(0),
@@ -2865,7 +2858,11 @@ export async function runRaggedAttendSlotsPass(opened: PassDevice): Promise<{
 	})
 	const fastOut = await runPassCase(opened.device, {
 		name: 'attend.slotsFast ragged',
-		buffers: [new Uint8Array(state.buffer), new Uint8Array(cache.buffer)],
+		buffers: [
+			new Uint8Array(state.buffer),
+			new Uint8Array(cache.buffer),
+			new Uint8Array(table.buffer),
+		],
 		steps: [{ writes: [], passes: fastPasses }],
 		output: [16, 2],
 		reference: new Float64Array(0),
@@ -2916,6 +2913,8 @@ export function pickWorkerForwardOptions(options: WorkerForwardOptions): WorkerF
 			patch: options.patch,
 			chunk: options.chunk,
 			taper: options.taper,
+			cap: options.cap,
+			cache: options.cache,
 			features: options.features,
 			languages: options.languages,
 			request: options.request,

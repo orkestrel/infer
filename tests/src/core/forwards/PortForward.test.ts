@@ -152,6 +152,18 @@ describe('PortForward', () => {
 					runtime: 'graphics',
 				},
 				{ context: { strict, architecture, limit }, weights: options.weights },
+				{
+					context: { strict: true, architecture, limit },
+					weights: options.weights,
+					bytes,
+					cache: 'F16',
+				},
+				{
+					context: { strict: false, architecture, limit },
+					weights: options.weights,
+					bytes,
+					cache: 'Q8_0',
+				},
 			].map((setup) => {
 				const { port1, port2 } = new MessageChannel()
 				const worker = createForwardWorker({ port: port1 })
@@ -165,7 +177,12 @@ describe('PortForward', () => {
 				return reply
 			}),
 		)
-		expect(replies).toMatchObject([{ error: { code: 'HOST' } }, { error: { code: 'ARGUMENT' } }])
+		expect(replies).toMatchObject([
+			{ error: { code: 'HOST' } },
+			{ error: { code: 'ARGUMENT' } },
+			{ error: { code: 'ARGUMENT' } },
+			{ error: { code: 'ARGUMENT' } },
+		])
 	})
 
 	it('rejects the calls in flight and every later call with the reason its failure signal aborts with, and offers no fail method', async () => {

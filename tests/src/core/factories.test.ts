@@ -1204,6 +1204,26 @@ describe('graphics factories', () => {
 			{ context: options.context, weights: options.weights, owned: true },
 			null,
 			{ context: options.context, weights: options.weights, device: null },
+			{ context: options.context, weights: options.weights, cache: 'Q4_K' },
+			{
+				context: { ...options.context, strict: true },
+				weights: options.weights,
+				cache: 'F16',
+			},
+			{
+				context: { ...options.context, strict: false },
+				weights: options.weights,
+				cache: 'Q8_0',
+			},
+			{
+				context: {
+					...options.context,
+					strict: false,
+					architecture: { ...options.context.architecture, head: 7 },
+				},
+				weights: options.weights,
+				cache: 'F16',
+			},
 		]
 		const backwardFaults: readonly unknown[] = [
 			{ context: options.context, weights: options.weights, typo: 1 },

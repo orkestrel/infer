@@ -14107,16 +14107,20 @@ export const FORWARD_PROGRAMS: {
 	if (row >= shape.count) {
 		return;
 	}
+	let entry = table[1u] + row * 2u;
+	let slot = table[entry];
+	if (slot == 0xffffffffu) {
+		return;
+	}
 	let lane = flat % shape.width;
-	let header = arrayLength(&cache) - 4u;
-	let entry = cache[header + 1u] + row * 2u;
-	let base = cache[entry] * cache[header] + shape.destination + cache[entry + 1u] * shape.destinationStride;
+	let base = slot * table[0u] + shape.destination + table[entry + 1u] * shape.destinationStride;
 	cache[base + lane] = state[shape.source + row * shape.sourceStride + lane];
 `,
 			},
 			slots: {
 				state: { access: 'read', element: 'u32' },
 				cache: { access: 'read_write', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.copy },
 			uses: [WGSL_PLACE],
@@ -14132,10 +14136,13 @@ export const FORWARD_PROGRAMS: {
 	if (row >= shape.count) {
 		return;
 	}
+	let entry = table[1u] + row * 2u;
+	let slot = table[entry];
+	if (slot == 0xffffffffu) {
+		return;
+	}
 	let lane = flat % shape.width;
-	let header = arrayLength(&cache) - 4u;
-	let entry = cache[header + 1u] + row * 2u;
-	let base = cache[entry] * cache[header] + shape.destination + cache[entry + 1u] * shape.destinationStride;
+	let base = slot * table[0u] + shape.destination + table[entry + 1u] * shape.destinationStride;
 	let src = shape.source + row * shape.sourceStride + lane * 2u;
 	let pair = vec2<f32>(bitcast<f32>(state[src]), bitcast<f32>(state[src + 1u]));
 	cache[base + lane] = pack2x16float(clamp(pair, vec2<f32>(-65504.0), vec2<f32>(65504.0)));
@@ -14144,6 +14151,7 @@ export const FORWARD_PROGRAMS: {
 			slots: {
 				state: { access: 'read', element: 'u32' },
 				cache: { access: 'read_write', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.copy },
 			uses: [WGSL_PLACE],
@@ -14159,11 +14167,14 @@ export const FORWARD_PROGRAMS: {
 	let wg = readPlace(dispatch);
 	let row = wg / pairs;
 	let pair = wg % pairs;
-	let live = row < shape.count;
+	let inRange = row < shape.count;
+	let entry = table[1u] + select(0u, row, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let active = inRange && slot != 0xffffffffu;
 	let half = local >> 5u;
 	let lane = local & 31u;
 	var val = 0.0;
-	if (live) {
+	if (active) {
 		val = bitcast<f32>(state[shape.source + row * shape.sourceStride + pair * 64u + local]);
 	}
 	let peak = peakBlock32(invocation, dispatch, abs(val));
@@ -14178,10 +14189,8 @@ export const FORWARD_PROGRAMS: {
 		q8Scales[half] = scalePacked;
 	}
 	workgroupBarrier();
-	if (live && local < 17u) {
-		let header = arrayLength(&cache) - 4u;
-		let entry = cache[header + 1u] + row * 2u;
-		let base = cache[entry] * cache[header] + shape.destination + cache[entry + 1u] * shape.destinationStride + pair * 17u;
+	if (active && local < 17u) {
+		let base = slot * table[0u] + shape.destination + table[entry + 1u] * shape.destinationStride + pair * 17u;
 		var word = 0u;
 		if (local == 0u) {
 			word = q8Scales[0u] | (q8Bytes[0u] << 16u) | (q8Bytes[1u] << 24u);
@@ -14201,6 +14210,7 @@ export const FORWARD_PROGRAMS: {
 			slots: {
 				state: { access: 'read', element: 'u32' },
 				cache: { access: 'read_write', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.copy },
 			uses: [FORWARD_FRAGMENTS.q8SlotShared, FORWARD_FRAGMENTS.peakBlock32],
@@ -14787,15 +14797,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * shape.heads;
+	let inRange = item < shape.count * shape.heads;
 	let token = item / shape.heads;
 	let index = item % shape.heads;
 	let bundle = index / shape.ratio;
-	let header = arrayLength(&cache) - 4u;
-	let entry = bitcast<u32>(cache[header + 1u]) + select(0u, token, live) * 2u;
-	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
-	let rowPositions = select(0u, bitcast<u32>(cache[entry + 1u]) + 1u, live);
-	let bound = select(0u, shape.past, live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, table[entry + 1u] + 1u, live);
+	let bound = select(0u, shape.past, inRange);
 	let query = shape.queries + token * shape.queryStride + index * shape.queryPitch;
 	let key = shape.keys + slotBase + bundle * shape.width;
 	let value = shape.values + slotBase + bundle * shape.width;
@@ -14841,6 +14852,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'f32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.peakRow, FORWARD_FRAGMENTS.attentionSlot],
@@ -14854,15 +14866,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let local = invocation.local_invocation_index;
 	let kvGroups = (shape.heads + shape.ratio - 1u) / shape.ratio;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * kvGroups;
+	let inRange = item < shape.count * kvGroups;
 	let token = item / kvGroups;
 	let bundle = item % kvGroups;
 	let headStart = bundle * shape.ratio;
-	let header = arrayLength(&cache) - 4u;
-	let entry = bitcast<u32>(cache[header + 1u]) + select(0u, token, live) * 2u;
-	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
-	let rowPositions = select(0u, bitcast<u32>(cache[entry + 1u]) + 1u, live);
-	let bound = select(0u, shape.past, live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, table[entry + 1u] + 1u, live);
+	let bound = select(0u, shape.past, inRange);
 	let key = shape.keys + slotBase + bundle * shape.width;
 	let value = shape.values + slotBase + bundle * shape.width;
 	let r = local >> 4u;
@@ -15060,6 +15073,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'f32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [
@@ -15084,15 +15098,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let local = invocation.local_invocation_index;
 	let kvGroups = (shape.heads + shape.ratio - 1u) / shape.ratio;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * kvGroups;
+	let inRange = item < shape.count * kvGroups;
 	let token = item / kvGroups;
 	let bundle = item % kvGroups;
 	let headStart = bundle * shape.ratio;
-	let header = arrayLength(&cache) - 4u;
-	let entry = cache[header + 1u] + select(0u, token, live) * 2u;
-	let slotBase = cache[entry] * cache[header];
-	let rowPositions = select(0u, cache[entry + 1u] + 1u, live);
-	let bound = select(0u, shape.past, live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, table[entry + 1u] + 1u, live);
+	let bound = select(0u, shape.past, inRange);
 	let headWords = shape.width >> 1u;
 	let key = shape.keys + slotBase + bundle * headWords;
 	let value = shape.values + slotBase + bundle * headWords;
@@ -15305,6 +15320,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [
@@ -15329,15 +15345,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let local = invocation.local_invocation_index;
 	let kvGroups = (shape.heads + shape.ratio - 1u) / shape.ratio;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * kvGroups;
+	let inRange = item < shape.count * kvGroups;
 	let token = item / kvGroups;
 	let bundle = item % kvGroups;
 	let headStart = bundle * shape.ratio;
-	let header = arrayLength(&cache) - 4u;
-	let entry = cache[header + 1u] + select(0u, token, live) * 2u;
-	let slotBase = cache[entry] * cache[header];
-	let rowPositions = select(0u, cache[entry + 1u] + 1u, live);
-	let bound = select(0u, shape.past, live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, table[entry + 1u] + 1u, live);
+	let bound = select(0u, shape.past, inRange);
 	let headBlocks = shape.width >> 5u;
 	let headWords = shape.width >> 1u;
 	let keyByte0 = (shape.keys + slotBase) * 4u + bundle * headBlocks * 34u;
@@ -15558,6 +15575,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [
@@ -15735,15 +15753,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let warp = local / 32u;
 	let lane = local % 32u;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * shape.heads;
+	let inRange = item < shape.count * shape.heads;
 	let token = item / shape.heads;
 	let headIdx = item % shape.heads;
 	let bundle = headIdx / shape.ratio;
 	let width = shape.width;
-	let header = arrayLength(&cache) - 4u;
-	let entry = bitcast<u32>(cache[header + 1u]) + select(0u, token, live) * 2u;
-	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
-	let rowPositions = select(0u, min(shape.past, bitcast<u32>(cache[entry + 1u]) + 1u), live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, min(shape.past, table[entry + 1u] + 1u), live);
 	let query = shape.queries + token * shape.queryStride + headIdx * shape.queryPitch;
 	let key = shape.keys + slotBase + bundle * width;
 	let value = shape.values + slotBase + bundle * width;
@@ -15804,6 +15823,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'f32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.attendDecodeState, FORWARD_FRAGMENTS.attendDecode],
@@ -15818,16 +15838,17 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let warp = local / 32u;
 	let lane = local % 32u;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * shape.heads;
+	let inRange = item < shape.count * shape.heads;
 	let token = item / shape.heads;
 	let headIdx = item % shape.heads;
 	let bundle = headIdx / shape.ratio;
 	let width = shape.width;
 	let headWords = width >> 1u;
-	let header = arrayLength(&cache) - 4u;
-	let entry = cache[header + 1u] + select(0u, token, live) * 2u;
-	let slotBase = cache[entry] * cache[header];
-	let rowPositions = select(0u, min(shape.past, cache[entry + 1u] + 1u), live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, min(shape.past, table[entry + 1u] + 1u), live);
 	let query = shape.queries + token * shape.queryStride + headIdx * shape.queryPitch;
 	let key = shape.keys + slotBase + bundle * headWords;
 	let value = shape.values + slotBase + bundle * headWords;
@@ -15890,6 +15911,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.attendDecodeState, FORWARD_FRAGMENTS.attendDecode],
@@ -15904,16 +15926,17 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let warp = local / 32u;
 	let lane = local % 32u;
 	let item = readPlace(dispatch);
-	let live = item < shape.count * shape.heads;
+	let inRange = item < shape.count * shape.heads;
 	let token = item / shape.heads;
 	let headIdx = item % shape.heads;
 	let bundle = headIdx / shape.ratio;
 	let width = shape.width;
 	let headBlocks = width >> 5u;
-	let header = arrayLength(&cache) - 4u;
-	let entry = cache[header + 1u] + select(0u, token, live) * 2u;
-	let slotBase = cache[entry] * cache[header];
-	let rowPositions = select(0u, min(shape.past, cache[entry + 1u] + 1u), live);
+	let entry = table[1u] + select(0u, token, inRange) * 2u;
+	let slot = select(0xffffffffu, table[entry], inRange);
+	let live = inRange && slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let rowPositions = select(0u, min(shape.past, table[entry + 1u] + 1u), live);
 	let query = shape.queries + token * shape.queryStride + headIdx * shape.queryPitch;
 	let keyByte0 = (shape.keys + slotBase) * 4u + bundle * headBlocks * 34u;
 	let valByte0 = (shape.values + slotBase) * 4u + bundle * headBlocks * 34u;
@@ -15976,6 +15999,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read', element: 'u32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.attend },
 			uses: [
@@ -16154,11 +16178,14 @@ var<workgroup> kvTile: array<f32, 1040>;
 	if (channel >= shape.channels) {
 		return;
 	}
-	let header = arrayLength(&cache) - 4u;
-	let entry = bitcast<u32>(cache[header + 2u]) + span * 4u;
-	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
-	let row = bitcast<u32>(cache[entry + 1u]);
-	let cold = bitcast<u32>(cache[entry + 2u]);
+	let entry = table[2u] + span * 4u;
+	let slot = table[entry];
+	if (slot == 0xffffffffu) {
+		return;
+	}
+	let slotBase = slot * table[0u];
+	let row = table[entry + 1u];
+	let cold = table[entry + 2u];
 	let tap = shape.taps + 4u * channel;
 	let oldest = bitcast<f32>(weights[tap]);
 	let older = bitcast<f32>(weights[tap + 1u]);
@@ -16186,6 +16213,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 				state: { access: 'read_write', element: 'f32' },
 				weights: { access: 'read', element: 'u32' },
 				cache: { access: 'read_write', element: 'f32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.convolve },
 			uses: [WGSL_PLACE],
@@ -16704,11 +16732,12 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let head = sub >> 1u;
 	let local = invocation.local_invocation_index;
 	let baseLine = (sub & 1u) * 64u;
-	let header = arrayLength(&cache) - 4u;
-	let entry = bitcast<u32>(cache[header + 2u]) + span * 4u;
-	let slotBase = bitcast<u32>(cache[entry]) * bitcast<u32>(cache[header]);
-	let packed = bitcast<u32>(cache[entry + 1u]);
-	let cold = bitcast<u32>(cache[entry + 2u]);
+	let entry = table[2u] + span * 4u;
+	let slot = table[entry];
+	let live = slot != 0xffffffffu;
+	let slotBase = select(0u, slot * table[0u], live);
+	let packed = select(0u, table[entry + 1u], live);
+	let cold = select(1u, table[entry + 2u], live);
 	let row = shape.rows + packed * shape.stride;
 	let lane = (head % shape.keys) * 128u;
 	let query = row + lane;
@@ -16716,14 +16745,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 	let value = row + 2u * shape.keys * 128u + head * 128u;
 	let channels = (2u * shape.keys + shape.values) * 128u;
 	let inner = shape.values * 128u;
-	let beta = state[row + channels + inner + head];
-	let decay = state[row + channels + inner + shape.values + head];
+	let beta = select(0.0, state[row + channels + inner + head], live);
+	let decay = select(0.0, state[row + channels + inner + shape.values + head], live);
 	let outScale = bitcast<f32>(shape.scale);
 	let cellBase = shape.cells + slotBase + (head * 128u + baseLine) * 128u;
-	kTile[local] = state[key + local];
-	kTile[local + 64u] = state[key + local + 64u];
-	qTile[local] = state[query + local];
-	qTile[local + 64u] = state[query + local + 64u];
+	if (live) {
+		kTile[local] = state[key + local];
+		kTile[local + 64u] = state[key + local + 64u];
+		qTile[local] = state[query + local];
+		qTile[local + 64u] = state[query + local + 64u];
+	}
 	workgroupBarrier();
 	let tr = local >> 2u;
 	let tl = local & 3u;
@@ -16756,7 +16787,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 		let predicted = (p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u]);
 		workgroupBarrier();
 		let line = baseLine + rBase + tr;
-		let change = (state[value + line] - predicted) * beta;
+		let change = select(0.0, (state[value + line] - predicted) * beta, live);
 		var outAcc = 0.0;
 		for (var col = tl; col < 128u; col += 4u) {
 			let v = sTile[sRow + col] + change * kTile[col];
@@ -16765,14 +16796,16 @@ var<workgroup> kvTile: array<f32, 1040>;
 		}
 		p4[local] = outAcc;
 		workgroupBarrier();
-		if (tl == 0u) {
+		if (live && tl == 0u) {
 			state[shape.destination + packed * shape.spacing + head * 128u + line] = ((p4[pBase] + p4[pBase + 1u]) + (p4[pBase + 2u] + p4[pBase + 3u])) * outScale;
 		}
-		for (var r = 0u; r < 16u; r += 1u) {
-			let cOff = cellBase + (rBase + r) * 128u;
-			let sOff = r * 128u;
-			cache[cOff + local] = sTile[sOff + local];
-			cache[cOff + local + 64u] = sTile[sOff + local + 64u];
+		if (live) {
+			for (var r = 0u; r < 16u; r += 1u) {
+				let cOff = cellBase + (rBase + r) * 128u;
+				let sOff = r * 128u;
+				cache[cOff + local] = sTile[sOff + local];
+				cache[cOff + local + 64u] = sTile[sOff + local + 64u];
+			}
 		}
 		workgroupBarrier();
 	}
@@ -16781,6 +16814,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 			slots: {
 				state: { access: 'read_write', element: 'f32' },
 				cache: { access: 'read_write', element: 'f32' },
+				table: { access: 'read', element: 'u32' },
 			},
 			uniform: { name: 'shape', struct: PASS_SHAPES.recur },
 			uses: [WGSL_PLACE, FORWARD_FRAGMENTS.recurTile],

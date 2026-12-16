@@ -455,6 +455,20 @@ describe('browser factories', () => {
 				{ context: options.context, weights: options.weights, pager: { stage: () => undefined } },
 			]),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'pager' } })
+		await expect(
+			createWorkerForward({
+				context: { ...options.context, strict: true },
+				weights: options.weights,
+				cache: 'F16',
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'cache' } })
+		await expect(
+			createWorkerForward({
+				context: { ...options.context, strict: false },
+				weights: options.weights,
+				cache: 'Q8_0',
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'cache' } })
 		const forward = await createWorkerForward({
 			context: options.context,
 			weights: options.weights,

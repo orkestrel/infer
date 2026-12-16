@@ -1010,25 +1010,23 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 
 			// Verify batched slotsFast and slotsF16Fast with two heterogeneous slots sharing ratio=4 K/V.
 			const slotStride = 2 * kvSize
-			const rowTable = 2 * slotStride
-			const spanTable = rowTable + 2 * count
-			const header = spanTable
-			const cacheF32 = new Float32Array(header + 4)
-			const cacheF32Words = new Uint32Array(cacheF32.buffer)
+			const cacheF32 = new Float32Array(2 * slotStride)
 			cacheF32.set(state.subarray(kOff, kOff + kvSize), 0)
 			cacheF32.set(state.subarray(vOff, vOff + kvSize), kvSize)
 			cacheF32.set(state.subarray(kOff, kOff + kvSize), slotStride)
 			cacheF32.set(state.subarray(vOff, vOff + kvSize), slotStride + kvSize)
+			const tableF32 = new Uint32Array(4 + 2 * count)
+			tableF32[0] = slotStride
+			tableF32[1] = 4
+			tableF32[2] = 4 + 2 * count
+			tableF32[3] = 0
 			for (let t = 0; t < count; t += 1) {
-				cacheF32Words[rowTable + 2 * t] = t % 2
-				cacheF32Words[rowTable + 2 * t + 1] = past + t
+				tableF32[4 + 2 * t] = t % 2
+				tableF32[4 + 2 * t + 1] = past + t
 			}
-			cacheF32Words[header] = slotStride
-			cacheF32Words[header + 1] = rowTable
-			cacheF32Words[header + 2] = spanTable
-			cacheF32Words[header + 3] = 0
 			const slotsF32Bind = { buffer: 1, offset: 0, size: cacheF32.byteLength }
-			const slotsRaw = buildAttendPass(opened.limits, stateBind, {
+			const tableF32Bind = { buffer: 2, offset: 0, size: tableF32.byteLength }
+			const slotsF32Pass = buildAttendPass(opened.limits, stateBind, {
 				query: { offset: qOff, stride: queryStride, pitch: width },
 				keys: 0,
 				values: kvSize,
@@ -1040,24 +1038,23 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				ratio,
 				width,
 				scale,
+				cache: slotsF32Bind,
+				table: tableF32Bind,
+				format: 'F32',
+				variant: 'main',
 			})
-			const slotsFastPasses = fusePasses(
-				[
-					{
-						...slotsRaw,
-						bindings: [stateBind, slotsF32Bind],
-						parameters: [...slotsRaw.parameters, 0, 1],
-					},
-				],
-				{ limits: opened.limits, strict: false },
-			)
+			const slotsFastPasses = fusePasses([slotsF32Pass], { limits: opened.limits, strict: false })
 			expect(resolvePassProgram(requireValue(slotsFastPasses[0], 'gqa slotsFast'))).toStrictEqual({
 				program: 'attend',
 				entry: 'slotsFast',
 			})
 			const slotsOut = await runPassCase(opened.device, {
 				name: `gqa slotsFast width=${width}`,
-				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF32.buffer)],
+				buffers: [
+					new Uint8Array(state.buffer),
+					new Uint8Array(cacheF32.buffer),
+					new Uint8Array(tableF32.buffer),
+				],
 				steps: [{ writes: [], passes: slotsFastPasses }],
 				output: [dstOff, qSize],
 				reference: new Float64Array(0),
@@ -1073,10 +1070,8 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			// Packed u32 F16 cache (2 f16 values per u32 word).
 			const kvWords = kvSize >> 1
 			const f16SlotWords = 2 * kvWords
-			const f16RowTable = 2 * f16SlotWords
-			const f16Header = f16RowTable + 2 * count
 			const stateWords = new Uint32Array(state.buffer)
-			const cacheF16Words = new Uint32Array(f16Header + 4)
+			const cacheF16Words = new Uint32Array(2 * f16SlotWords)
 			for (let s = 0; s < 2; s += 1) {
 				const base = s * f16SlotWords
 				for (let w = 0; w < kvWords; w += 1) {
@@ -1088,16 +1083,18 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 					cacheF16Words[base + kvWords + w] = vLo | (vHi << 16)
 				}
 			}
+			const tableF16 = new Uint32Array(4 + 2 * count)
+			tableF16[0] = f16SlotWords
+			tableF16[1] = 4
+			tableF16[2] = 4 + 2 * count
+			tableF16[3] = 0
 			for (let t = 0; t < count; t += 1) {
-				cacheF16Words[f16RowTable + 2 * t] = t % 2
-				cacheF16Words[f16RowTable + 2 * t + 1] = past + t
+				tableF16[4 + 2 * t] = t % 2
+				tableF16[4 + 2 * t + 1] = past + t
 			}
-			cacheF16Words[f16Header] = f16SlotWords
-			cacheF16Words[f16Header + 1] = f16RowTable
-			cacheF16Words[f16Header + 2] = f16Header
-			cacheF16Words[f16Header + 3] = 0
 			const slotsF16Bind = { buffer: 1, offset: 0, size: cacheF16Words.byteLength }
-			const slotsF16Raw = buildAttendPass(opened.limits, stateBind, {
+			const tableF16Bind = { buffer: 2, offset: 0, size: tableF16.byteLength }
+			const slotsF16Pass = buildAttendPass(opened.limits, stateBind, {
 				query: { offset: qOff, stride: queryStride, pitch: width },
 				keys: 0,
 				values: kvWords,
@@ -1109,20 +1106,22 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				ratio,
 				width,
 				scale,
+				cache: slotsF16Bind,
+				table: tableF16Bind,
+				format: 'F16',
+				variant: 'fast',
 			})
-			const slotsF16Pass: PassDispatch = {
-				...slotsF16Raw,
-				bindings: [stateBind, slotsF16Bind],
-				groups: [count * groups, 1, 1],
-				parameters: [...slotsF16Raw.parameters, 1, 2],
-			}
 			expect(resolvePassProgram(slotsF16Pass)).toStrictEqual({
 				program: 'attend',
 				entry: 'slotsF16Fast',
 			})
 			const slotsF16Out = await runPassCase(opened.device, {
 				name: `gqa slotsF16Fast width=${width}`,
-				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF16Words.buffer)],
+				buffers: [
+					new Uint8Array(state.buffer),
+					new Uint8Array(cacheF16Words.buffer),
+					new Uint8Array(tableF16.buffer),
+				],
 				steps: [{ writes: [], passes: [slotsF16Pass] }],
 				output: [dstOff, qSize],
 				reference: new Float64Array(0),
@@ -1165,10 +1164,7 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				state[qOff + i] = (((i * 19) % 23) - 11) * 0.04
 			}
 			const f32SlotElems = 2 * kvSize
-			const f32RowTable = 2 * f32SlotElems
-			const f32Header = f32RowTable + 2 * count
-			const cacheF32 = new Float32Array(f32Header + 4)
-			const cacheF32Words = new Uint32Array(cacheF32.buffer)
+			const cacheF32 = new Float32Array(2 * f32SlotElems)
 			for (let s = 0; s < 2; s += 1) {
 				const base = s * f32SlotElems
 				for (let i = 0; i < kvSize; i += 1) {
@@ -1176,14 +1172,15 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 					cacheF32[base + kvSize + i] = ((((i + s * 31) * 7) % 19) - 9) * 0.05
 				}
 			}
+			const tableF32 = new Uint32Array(4 + 2 * count)
+			tableF32[0] = f32SlotElems
+			tableF32[1] = 4
+			tableF32[2] = 4 + 2 * count
+			tableF32[3] = 0
 			for (let t = 0; t < count; t += 1) {
-				cacheF32Words[f32RowTable + 2 * t] = t % 2
-				cacheF32Words[f32RowTable + 2 * t + 1] = slotPos[t] ?? 0
+				tableF32[4 + 2 * t] = t % 2
+				tableF32[4 + 2 * t + 1] = slotPos[t] ?? 0
 			}
-			cacheF32Words[f32Header] = f32SlotElems
-			cacheF32Words[f32Header + 1] = f32RowTable
-			cacheF32Words[f32Header + 2] = f32Header
-			cacheF32Words[f32Header + 3] = 0
 
 			const references = new Float64Array(qSize)
 			for (let token = 0; token < count; token += 1) {
@@ -1218,7 +1215,8 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 
 			const stateBind = { buffer: 0, offset: 0, size: state.byteLength }
 			const slotsF32Bind = { buffer: 1, offset: 0, size: cacheF32.byteLength }
-			const slotsF32Raw = buildAttendPass(opened.limits, stateBind, {
+			const tableF32Bind = { buffer: 2, offset: 0, size: tableF32.byteLength }
+			const slotsF32Pass = buildAttendPass(opened.limits, stateBind, {
 				query: { offset: qOff, stride: queryStride, pitch: width },
 				keys: 0,
 				values: kvSize,
@@ -1230,24 +1228,23 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				ratio,
 				width,
 				scale,
+				cache: slotsF32Bind,
+				table: tableF32Bind,
+				format: 'F32',
+				variant: 'main',
 			})
-			const f32Passes = fusePasses(
-				[
-					{
-						...slotsF32Raw,
-						bindings: [stateBind, slotsF32Bind],
-						parameters: [...slotsF32Raw.parameters, 0, 1],
-					},
-				],
-				{ limits: opened.limits, strict: false },
-			)
+			const f32Passes = fusePasses([slotsF32Pass], { limits: opened.limits, strict: false })
 			expect(resolvePassProgram(requireValue(f32Passes[0], 'slotsDecode'))).toStrictEqual({
 				program: 'attend',
 				entry: 'slotsDecode',
 			})
 			const f32Out = await runPassCase(opened.device, {
 				name: `gqa slotsDecode width=${width}`,
-				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF32.buffer)],
+				buffers: [
+					new Uint8Array(state.buffer),
+					new Uint8Array(cacheF32.buffer),
+					new Uint8Array(tableF32.buffer),
+				],
 				steps: [{ writes: [], passes: f32Passes }],
 				output: [dstOff, qSize],
 				reference: new Float64Array(0),
@@ -1263,10 +1260,8 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 
 			const kvWords = kvSize >> 1
 			const f16SlotWords = 2 * kvWords
-			const f16RowTable = 2 * f16SlotWords
-			const f16Header = f16RowTable + 2 * count
 			const f32Bits = new Uint32Array(cacheF32.buffer)
-			const cacheF16Words = new Uint32Array(f16Header + 4)
+			const cacheF16Words = new Uint32Array(2 * f16SlotWords)
 			for (let s = 0; s < 2; s += 1) {
 				const srcBase = s * f32SlotElems
 				const dstBase = s * f16SlotWords
@@ -1279,16 +1274,18 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 					cacheF16Words[dstBase + kvWords + w] = vLo | (vHi << 16)
 				}
 			}
+			const tableF16 = new Uint32Array(4 + 2 * count)
+			tableF16[0] = f16SlotWords
+			tableF16[1] = 4
+			tableF16[2] = 4 + 2 * count
+			tableF16[3] = 0
 			for (let t = 0; t < count; t += 1) {
-				cacheF16Words[f16RowTable + 2 * t] = t % 2
-				cacheF16Words[f16RowTable + 2 * t + 1] = slotPos[t] ?? 0
+				tableF16[4 + 2 * t] = t % 2
+				tableF16[4 + 2 * t + 1] = slotPos[t] ?? 0
 			}
-			cacheF16Words[f16Header] = f16SlotWords
-			cacheF16Words[f16Header + 1] = f16RowTable
-			cacheF16Words[f16Header + 2] = f16Header
-			cacheF16Words[f16Header + 3] = 0
 			const slotsF16Bind = { buffer: 1, offset: 0, size: cacheF16Words.byteLength }
-			const slotsF16Raw = buildAttendPass(opened.limits, stateBind, {
+			const tableF16Bind = { buffer: 2, offset: 0, size: tableF16.byteLength }
+			const slotsF16Pass = buildAttendPass(opened.limits, stateBind, {
 				query: { offset: qOff, stride: queryStride, pitch: width },
 				keys: 0,
 				values: kvWords,
@@ -1300,24 +1297,23 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 				ratio,
 				width,
 				scale,
+				cache: slotsF16Bind,
+				table: tableF16Bind,
+				format: 'F16',
+				variant: 'main',
 			})
-			const f16Passes = fusePasses(
-				[
-					{
-						...slotsF16Raw,
-						bindings: [stateBind, slotsF16Bind],
-						parameters: [...slotsF16Raw.parameters, 0, 2],
-					},
-				],
-				{ limits: opened.limits, strict: false },
-			)
+			const f16Passes = fusePasses([slotsF16Pass], { limits: opened.limits, strict: false })
 			expect(resolvePassProgram(requireValue(f16Passes[0], 'slotsF16Decode'))).toStrictEqual({
 				program: 'attend',
 				entry: 'slotsF16Decode',
 			})
 			const f16Out = await runPassCase(opened.device, {
 				name: `gqa slotsF16Decode width=${width}`,
-				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF16Words.buffer)],
+				buffers: [
+					new Uint8Array(state.buffer),
+					new Uint8Array(cacheF16Words.buffer),
+					new Uint8Array(tableF16.buffer),
+				],
 				steps: [{ writes: [], passes: f16Passes }],
 				output: [dstOff, qSize],
 				reference: new Float64Array(0),
@@ -1336,7 +1332,11 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			const zeroF16 = requireValue(f16Passes[0], 'zero f16')
 			const zeroF32Out = await runPassCase(opened.device, {
 				name: `zero positions slotsDecode width=${width}`,
-				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF32.buffer)],
+				buffers: [
+					new Uint8Array(state.buffer),
+					new Uint8Array(cacheF32.buffer),
+					new Uint8Array(tableF32.buffer),
+				],
 				steps: [
 					{
 						writes: [],
@@ -1352,7 +1352,11 @@ describe('FORWARD_PROGRAMS', { timeout: 120_000 }, () => {
 			})
 			const zeroF16Out = await runPassCase(opened.device, {
 				name: `zero positions slotsF16Decode width=${width}`,
-				buffers: [new Uint8Array(state.buffer), new Uint8Array(cacheF16Words.buffer)],
+				buffers: [
+					new Uint8Array(state.buffer),
+					new Uint8Array(cacheF16Words.buffer),
+					new Uint8Array(tableF16.buffer),
+				],
 				steps: [
 					{
 						writes: [],

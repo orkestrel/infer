@@ -465,6 +465,7 @@ import {
 	isAdapterTarget,
 	isBaseImportSource,
 	isByteSource,
+	isCacheFormat,
 	isCLIPTokenizer,
 	isCompactDither,
 	isDiffuserAdapter,
@@ -28695,12 +28696,15 @@ export function buildRotatePass(
  * Row `t` reads from `source.offset + t * source.stride` and writes to `destination.offset + t *
  * destination.stride`; the two ranges must not overlap. Offsets count the state's elements. With a
  * `cache` binding the destination rows land in that cache slice, so the destination offset counts its
- * elements and the program runs as the `slot` entry.
+ * elements and the program runs as the `slot` entry. With both `cache` and `table` bindings the pass
+ * runs the `slots` (`F32`), `slotsF16` (`F16`), or `slotsQ8_0` (`Q8_0`) entry over `[state, cache,
+ * table]`. Thrown with the `ARGUMENT` code when `table` is given without `cache`, or when `format`
+ * is `'F16'` or `'Q8_0'` without both `cache` and `table`.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
- * @param options - The row count, the row width, where the rows are read and written, and an optional
- * cache slice binding the destination rows land in
+ * @param options - The row count, the row width, where the rows are read and written, optional
+ * cache and descriptor table bindings, and optional cache storage format
  * @returns The pass
  *
  * @example
@@ -28717,12 +28721,36 @@ export function buildCopyPass(
 		readonly source: { readonly offset: number; readonly stride: number }
 		readonly destination: { readonly offset: number; readonly stride: number }
 		readonly cache?: PassBinding
+		readonly table?: PassBinding
+		readonly format?: CacheFormat
 	},
 ): PassDispatch {
-	const { count, width, source, destination, cache } = options
+	const { count, width, source, destination, cache, table, format } = options
+	if (format !== undefined && !isCacheFormat(format)) {
+		throw new InferError(`A copy pass requires a valid cache format; received ${String(format)}.`, {
+			code: 'ARGUMENT',
+			context: { format },
+		})
+	}
+	if (table !== undefined && cache === undefined) {
+		throw new InferError('A copy pass requires a cache binding whenever a table binding is set.', {
+			code: 'ARGUMENT',
+			context: { field: 'table' },
+		})
+	}
+	if ((format === 'F16' || format === 'Q8_0') && (cache === undefined || table === undefined)) {
+		throw new InferError(
+			`A copy pass in ${format} format requires both cache and table bindings.`,
+			{ code: 'ARGUMENT', context: { format } },
+		)
+	}
+	const resolvedFormat: CacheFormat = format ?? 'F32'
+	const mode =
+		table === undefined ? 0 : resolvedFormat === 'Q8_0' ? 3 : resolvedFormat === 'F16' ? 2 : 1
 	return {
 		program: 'copy',
-		bindings: cache === undefined ? [state] : [state, cache],
+		bindings:
+			cache === undefined ? [state] : table === undefined ? [state, cache] : [state, cache, table],
 		groups: computePassGroups(Math.ceil((count * width) / PASS_WORKGROUP), limits),
 		parameters: [
 			source.offset,
@@ -28731,6 +28759,7 @@ export function buildCopyPass(
 			destination.stride,
 			count,
 			width,
+			...(mode === 0 ? [] : [mode]),
 		],
 	}
 }
@@ -28746,14 +28775,18 @@ export function buildCopyPass(
  * and an `ArchitectureScales` attention multiplier where the base declares one, its weights
  * `exp(score - peak)`, and its output, at `destination.offset + t * destination.stride + h * width`,
  * the weighted mean of the values. Offsets count the state's elements, but with a `cache` binding the
- * `keys` and `values` count that cache slice's elements and the pass binds it second. Thrown with the
- * `ARGUMENT` code when `width` passes 512, the most lanes the program's workgroup holds.
+ * `keys` and `values` count that cache slice's elements and the pass binds it second. With both
+ * `cache` and `table` bindings the pass runs the descriptor-table `slots*` entries over `[state,
+ * cache, table]`, selecting `format` (`F32`, `F16`, or `Q8_0`) and `variant` (`main`, `fast`, or
+ * `decode`). Thrown with the `ARGUMENT` code when `width` passes 512, when `table` is given without
+ * `cache`, or when `format` is `'F16'` or `'Q8_0'` without both `cache` and `table`.
  *
  * @param limits - The device's limits
  * @param state - The state's binding
  * @param options - Where the queries, keys, values, and outputs sit, the cache row width as `span`,
  * the past, the token count, the query heads, the query heads per group as `ratio`, the head width,
- * the optional score scale, and an optional cache slice binding
+ * the optional score scale, optional cache and descriptor table bindings, optional format, and
+ * optional variant
  * @returns The pass
  *
  * @example
@@ -28777,6 +28810,9 @@ export function buildAttendPass(
 		readonly width: number
 		readonly scale?: number
 		readonly cache?: PassBinding
+		readonly table?: PassBinding
+		readonly format?: CacheFormat
+		readonly variant?: 'main' | 'fast' | 'decode'
 	},
 ): PassDispatch {
 	const {
@@ -28791,6 +28827,9 @@ export function buildAttendPass(
 		ratio,
 		width,
 		cache,
+		table,
+		format,
+		variant,
 		scale = 1 / Math.sqrt(width),
 	} = options
 	if (width > 8 * PASS_WORKGROUP) {
@@ -28799,26 +28838,72 @@ export function buildAttendPass(
 			{ code: 'ARGUMENT', context: { width } },
 		)
 	}
+	if (format !== undefined && !isCacheFormat(format)) {
+		throw new InferError(
+			`An attention pass requires a valid cache format; received ${String(format)}.`,
+			{ code: 'ARGUMENT', context: { format } },
+		)
+	}
+	if (table !== undefined && cache === undefined) {
+		throw new InferError(
+			'An attention pass requires a cache binding whenever a table binding is set.',
+			{ code: 'ARGUMENT', context: { field: 'table' } },
+		)
+	}
+	if ((format === 'F16' || format === 'Q8_0') && (cache === undefined || table === undefined)) {
+		throw new InferError(
+			`An attention pass in ${format} format requires both cache and table bindings.`,
+			{ code: 'ARGUMENT', context: { format } },
+		)
+	}
+	if (variant !== undefined && variant !== 'main' && variant !== 'fast' && variant !== 'decode') {
+		throw new InferError(
+			`An attention pass requires variant 'main', 'fast', or 'decode'; received ${String(variant)}.`,
+			{ code: 'ARGUMENT', context: { variant } },
+		)
+	}
+	const resolvedFormat: CacheFormat = format ?? 'F32'
+	const mode =
+		table === undefined ? 0 : resolvedFormat === 'Q8_0' ? 3 : resolvedFormat === 'F16' ? 2 : 1
+	const variantCode =
+		variant === 'decode'
+			? 2
+			: variant === 'fast'
+				? 1
+				: variant === 'main'
+					? 0
+					: mode === 2 || mode === 3
+						? 1
+						: 0
+	const useGroupedFast = variantCode === 1 || (variantCode === 0 && (mode === 2 || mode === 3))
+	const groupItems = useGroupedFast ? count * Math.ceil(heads / Math.max(1, ratio)) : count * heads
+	const baseParameters = [
+		query.offset,
+		query.stride,
+		query.pitch,
+		keys,
+		values,
+		span,
+		destination.offset,
+		destination.stride,
+		past,
+		count,
+		heads,
+		ratio,
+		width,
+		readFloatBits(scale),
+	]
 	return {
 		program: 'attend',
-		bindings: cache === undefined ? [state] : [state, cache],
-		groups: computePassGroups(count * heads, limits),
-		parameters: [
-			query.offset,
-			query.stride,
-			query.pitch,
-			keys,
-			values,
-			span,
-			destination.offset,
-			destination.stride,
-			past,
-			count,
-			heads,
-			ratio,
-			width,
-			readFloatBits(scale),
-		],
+		bindings:
+			cache === undefined ? [state] : table === undefined ? [state, cache] : [state, cache, table],
+		groups: computePassGroups(groupItems, limits),
+		parameters:
+			mode > 0
+				? [...baseParameters, variantCode, mode]
+				: variantCode > 0
+					? [...baseParameters, variantCode]
+					: baseParameters,
 	}
 }
 
@@ -30450,7 +30535,18 @@ export function buildAttentionPasses(
 	}
 	const adapterBuffer = resolvedPlan.adapter ?? 0
 	const sectionBuffer = resolvedPlan.section ?? 0
+	const cacheFormat: CacheFormat = cache.format ?? input.cache ?? 'F32'
 	const cacheBinding: PassBinding = { buffer: cache.buffer, offset: cache.offset, size: cache.size }
+	const tableBinding: PassBinding | undefined =
+		cacheFormat !== 'F32' && resolvedPlan.table !== undefined
+			? {
+					buffer: resolvedPlan.table,
+					offset: 0,
+					size: resolvedPlan.buffers[resolvedPlan.table] ?? 0,
+				}
+			: undefined
+	const rowWords = cache.stride / 4
+	const copyWidth = cacheFormat === 'F16' ? span / 2 : span
 	const attnNormPatch = sectionLayout?.entries.get(`${layer}:attn_norm`)
 	const qPatch = sectionLayout?.entries.get(`${layer}:attn_q`)
 	const kPatch = sectionLayout?.entries.get(`${layer}:attn_k`)
@@ -30621,34 +30717,74 @@ export function buildAttentionPasses(
 			bank: rotaryBuffer,
 			limit,
 		}),
-		buildCopyPass(limits, state, {
-			count,
-			width: span,
-			source: { offset: projected + keyed, stride: projection },
-			destination: { offset: cache.keys + past * span, stride: span },
-			cache: cacheBinding,
-		}),
-		buildCopyPass(limits, state, {
-			count,
-			width: span,
-			source: { offset: projected + keyed + span, stride: projection },
-			destination: { offset: cache.values + past * span, stride: span },
-			cache: cacheBinding,
-		}),
-		buildAttendPass(limits, state, {
-			query: { offset: projected, stride: projection, pitch },
-			keys: cache.keys,
-			values: cache.values,
-			span,
-			destination: { offset: attended, stride: width },
-			past,
-			count,
-			heads: queries,
-			ratio: queries / groups,
-			width: head,
-			cache: cacheBinding,
-			...(architecture.scales === undefined ? {} : { scale: architecture.scales.attention }),
-		}),
+		...(tableBinding === undefined
+			? [
+					buildCopyPass(limits, state, {
+						count,
+						width: span,
+						source: { offset: projected + keyed, stride: projection },
+						destination: { offset: cache.keys + past * span, stride: span },
+						cache: cacheBinding,
+					}),
+					buildCopyPass(limits, state, {
+						count,
+						width: span,
+						source: { offset: projected + keyed + span, stride: projection },
+						destination: { offset: cache.values + past * span, stride: span },
+						cache: cacheBinding,
+					}),
+					buildAttendPass(limits, state, {
+						query: { offset: projected, stride: projection, pitch },
+						keys: cache.keys,
+						values: cache.values,
+						span,
+						destination: { offset: attended, stride: width },
+						past,
+						count,
+						heads: queries,
+						ratio: queries / groups,
+						width: head,
+						cache: cacheBinding,
+						...(architecture.scales === undefined ? {} : { scale: architecture.scales.attention }),
+					}),
+				]
+			: [
+					buildCopyPass(limits, state, {
+						count,
+						width: copyWidth,
+						source: { offset: projected + keyed, stride: projection },
+						destination: { offset: cache.keys, stride: rowWords },
+						cache: cacheBinding,
+						table: tableBinding,
+						format: cacheFormat,
+					}),
+					buildCopyPass(limits, state, {
+						count,
+						width: copyWidth,
+						source: { offset: projected + keyed + span, stride: projection },
+						destination: { offset: cache.values, stride: rowWords },
+						cache: cacheBinding,
+						table: tableBinding,
+						format: cacheFormat,
+					}),
+					buildAttendPass(limits, state, {
+						query: { offset: projected, stride: projection, pitch },
+						keys: cache.keys,
+						values: cache.values,
+						span: rowWords,
+						destination: { offset: attended, stride: width },
+						past: past + count,
+						count,
+						heads: queries,
+						ratio: queries / groups,
+						width: head,
+						cache: cacheBinding,
+						table: tableBinding,
+						format: cacheFormat,
+						variant: 'fast',
+						...(architecture.scales === undefined ? {} : { scale: architecture.scales.attention }),
+					}),
+				]),
 		...(gated
 			? [buildScalePass(limits, state, { base: attended, factors: gates, length: count * width })]
 			: []),
@@ -31727,14 +31863,42 @@ export function planPassRotary(
 export function planPassCaches(input: PassPlanInput, base: number): PassCachePlan {
 	const { architecture, limit, limits } = input
 	const { groups, head, delta } = architecture
+	const format: CacheFormat = input.cache ?? 'F32'
+	if (!isCacheFormat(format)) {
+		throw new InferError(
+			`Pass cache planning requires a valid cache format; received ${String(format)}.`,
+			{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
+		)
+	}
+	if (format !== 'F32') {
+		if (!LITTLE_ENDIAN) {
+			throw new InferError(`Pass cache format ${format} requires a little-endian host.`, {
+				code: 'ARGUMENT',
+				context: { field: 'cache', cache: format },
+			})
+		}
+		if (format === 'F16' && head % 2 !== 0) {
+			throw new InferError(
+				`Pass cache format F16 requires an even attention head width; received ${head}.`,
+				{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head } },
+			)
+		}
+		if (format === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
+			throw new InferError(
+				`Pass cache format Q8_0 requires 32-aligned head width and 64-aligned KV span; received head ${head} and span ${groups * head}.`,
+				{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head, groups } },
+			)
+		}
+	}
+	const span = groups * head
+	const rowBytes = computeCacheRowBytes(span, format)
 	const cap = Math.min(PASS_BANK_CAP, limits.buffer)
 	const buffers: number[] = []
 	const blocks: PassBlockCache[] = []
 	for (const mixer of computeMixers(architecture)) {
-		const keyed = limit * groups * head
 		const window = delta === undefined ? 0 : (delta.taps - 1) * computeChannels(delta)
 		const matrix = delta === undefined ? 0 : delta.values * delta.head * delta.head
-		const size = mixer === 'attention' ? 8 * keyed : 4 * (window + matrix)
+		const size = mixer === 'attention' ? 2 * limit * rowBytes : 4 * (window + matrix)
 		if (size > limits.binding || size > limits.buffer) {
 			throw new InferError(
 				`A ${mixer} block's cache slice of ${size} bytes passes the device's binding limit of ${limits.binding} or buffer limit of ${limits.buffer} bytes.`,
@@ -31753,7 +31917,14 @@ export function planPassCaches(input: PassPlanInput, base: number): PassCachePla
 		const binding: PassBinding = { buffer: base + index, offset, size }
 		blocks.push(
 			mixer === 'attention'
-				? { ...binding, mixer, keys: 0, values: keyed, stride: 4 * groups * head }
+				? {
+						...binding,
+						mixer,
+						keys: 0,
+						values: (limit * rowBytes) / 4,
+						stride: rowBytes,
+						format,
+					}
 				: { ...binding, mixer, window: 0, matrix: window },
 		)
 	}
@@ -31935,8 +32106,8 @@ export function resolvePassBank(
 
 /**
  * Plans one graphics forward's passes: its positional device buffers (`[state, ...banks, rotary?,
- * ...caches, adapter?, section?]`), the embedding rows, and the first `depth` blocks over `count` rows
- * into cache rows `past` onward.
+ * ...caches, table?, adapter?, section?]`), the embedding rows, and the first `depth` blocks over
+ * `count` rows into cache rows `past` onward.
  *
  * @remarks
  * Buffer `0` holds the state, the activation and scratch rows of `computePassStateLayout`, from
@@ -32010,21 +32181,27 @@ export function planPasses(input: PassPlanInput): PassPlan {
 			: computePassAdapterLayout(activeAdapter, limit, limits.alignment)
 	const sectionLayout =
 		input.patch === undefined ? undefined : computePassSectionLayout(input.patch, limits.alignment)
+	const cacheFormat: CacheFormat = input.cache ?? 'F32'
+	const hasTable = cacheFormat !== 'F32'
 	const cacheBase = 1 + banks.length + (rotarySpill ? 1 : 0)
 	const caches = planPassCaches(input, cacheBase)
-	const adapterBuffer = cacheBase + caches.buffers.length
+	const tableBuffer = hasTable ? cacheBase + caches.buffers.length : undefined
+	const tableBytes = hasTable ? alignOffset(4 * (4 + 2 * activeLimit), 16) : 0
+	const adapterBuffer = cacheBase + caches.buffers.length + (hasTable ? 1 : 0)
 	const sectionBuffer = adapterBuffer + (activeAdapter === undefined ? 0 : 1)
 	const buffers = [
 		stateLayout.length,
 		...bankSizes,
 		...(rotary !== undefined && rotarySpill ? [rotary.size] : []),
 		...caches.buffers,
+		...(hasTable ? [tableBytes] : []),
 		...(adapterLayout === undefined ? [] : [adapterLayout.length]),
 		...(sectionLayout === undefined ? [] : [sectionLayout.length]),
 	]
 	const widestBinding = Math.max(
 		stateLayout.length,
 		rotary?.size ?? 0,
+		tableBytes,
 		adapterLayout?.length ?? 0,
 		...caches.blocks.map((block) => block.size),
 	)
@@ -32039,6 +32216,7 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		banks,
 		...(rotary === undefined ? {} : { rotary }),
 		caches,
+		...(tableBuffer === undefined ? {} : { table: tableBuffer }),
 		...(activeAdapter === undefined ? {} : { adapter: adapterBuffer }),
 		...(sectionLayout === undefined ? {} : { section: sectionBuffer }),
 		passes: [],
@@ -32096,6 +32274,7 @@ export function planPasses(input: PassPlanInput): PassPlan {
 		banks,
 		...(rotary === undefined ? {} : { rotary }),
 		caches,
+		...(tableBuffer === undefined ? {} : { table: tableBuffer }),
 		...(activeAdapter === undefined ? {} : { adapter: adapterBuffer }),
 		...(sectionLayout === undefined ? {} : { section: sectionBuffer }),
 		passes: [...embedding, ...blocks.flat()],

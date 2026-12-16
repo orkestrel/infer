@@ -6881,4 +6881,225 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		expect(crossCmp.maxDiff).toBeLessThan(5e-2)
 		expect(uncaptured).toStrictEqual([])
 	})
+
+	it('matches single-sequence F32 across single-sequence F16 and Q8_0 cache formats (predict, select, save/load, verify, advance) and rejects shift', async () => {
+		const limit = 24
+		const base = buildQ8SlotTestBase('normal')
+		const [f32Opts, f16Opts, q8Opts] = await Promise.all([
+			createBackboneOptions(base, limit),
+			createBackboneOptions(base, limit),
+			createBackboneOptions(base, limit),
+		])
+		await Promise.all([
+			f32Opts.executor.destroy(),
+			f16Opts.executor.destroy(),
+			q8Opts.executor.destroy(),
+		])
+		const [f32Opened, f16Opened, q8Opened] = await Promise.all([
+			openPassDevice(),
+			openPassDevice(),
+			openPassDevice(),
+		])
+		const f16Dispatched = recordDispatchedPipelines(f16Opened.device)
+		const q8Dispatched = recordDispatchedPipelines(q8Opened.device)
+		const f32Forward = new GraphicsForward(f32Opened.device, {
+			context: { ...f32Opts.context, strict: false },
+			weights: f32Opts.weights,
+		})
+		const f16Forward = new GraphicsForward(f16Opened.device, {
+			context: { ...f16Opts.context, strict: false },
+			weights: f16Opts.weights,
+			cache: 'F16',
+		})
+		const q8Forward = new GraphicsForward(q8Opened.device, {
+			context: { ...q8Opts.context, strict: false },
+			weights: q8Opts.weights,
+			cache: 'Q8_0',
+		})
+		onTestFinished(async () => {
+			await Promise.all([f32Forward.destroy(), f16Forward.destroy(), q8Forward.destroy()])
+			f32Opened.device.destroy()
+			f16Opened.device.destroy()
+			q8Opened.device.destroy()
+		})
+
+		const prompt = [1, 2, 3, 4, 5]
+		const [f32Pred, f16Pred, q8Pred] = await Promise.all([
+			f32Forward.predict({ sequence: prompt, past: 0, check: stageNothing }),
+			f16Forward.predict({ sequence: prompt, past: 0, check: stageNothing }),
+			q8Forward.predict({ sequence: prompt, past: 0, check: stageNothing }),
+		])
+		expect(compareVectors(f16Pred, f32Pred).cosine).toBeGreaterThan(0.9999)
+		expect(compareVectors(q8Pred, f32Pred).cosine).toBeGreaterThan(0.999)
+
+		// Decode step through select and save/load round-trip parity
+		const [f32Sel, f16Sel, q8Sel] = await Promise.all([
+			f32Forward.select({
+				sequence: [...prompt, 6],
+				past: prompt.length,
+				limit: 1,
+				check: stageNothing,
+			}),
+			f16Forward.select({
+				sequence: [...prompt, 6],
+				past: prompt.length,
+				limit: 1,
+				check: stageNothing,
+			}),
+			q8Forward.select({
+				sequence: [...prompt, 6],
+				past: prompt.length,
+				limit: 1,
+				check: stageNothing,
+			}),
+		])
+		expect(f16Sel.ids[0]).toBe(f32Sel.ids[0])
+		expect(q8Sel.ids[0]).toBe(f32Sel.ids[0])
+
+		const [f16Saved, q8Saved] = await Promise.all([
+			f16Forward.save({ rows: prompt.length + 1 }),
+			q8Forward.save({ rows: prompt.length + 1 }),
+		])
+		await Promise.all([f16Forward.load({ state: f16Saved }), q8Forward.load({ state: q8Saved })])
+
+		const [f32Ver, f16Ver, q8Ver] = await Promise.all([
+			f32Forward.verify({
+				sequence: [...prompt, 6, 7, 8],
+				past: prompt.length + 1,
+				count: 2,
+				check: stageNothing,
+			}),
+			f16Forward.verify({
+				sequence: [...prompt, 6, 7, 8],
+				past: prompt.length + 1,
+				count: 2,
+				check: stageNothing,
+			}),
+			q8Forward.verify({
+				sequence: [...prompt, 6, 7, 8],
+				past: prompt.length + 1,
+				count: 2,
+				check: stageNothing,
+			}),
+		])
+		expect(
+			compareVectors(
+				requireValue(f16Ver.logits[1], 'f16 verify logit'),
+				requireValue(f32Ver.logits[1], 'f32 verify logit'),
+			).cosine,
+		).toBeGreaterThan(0.9999)
+		expect(
+			compareVectors(
+				requireValue(q8Ver.logits[1], 'q8 verify logit'),
+				requireValue(f32Ver.logits[1], 'f32 verify logit'),
+			).cosine,
+		).toBeGreaterThan(0.999)
+
+		const [f32Adv, f16Adv, q8Adv] = await Promise.all([
+			f32Forward.advance({
+				sequence: [...prompt, 6],
+				past: prompt.length + 1,
+				count: 2,
+				check: stageNothing,
+			}),
+			f16Forward.advance({
+				sequence: [...prompt, 6],
+				past: prompt.length + 1,
+				count: 2,
+				check: stageNothing,
+			}),
+			q8Forward.advance({
+				sequence: [...prompt, 6],
+				past: prompt.length + 1,
+				count: 2,
+				check: stageNothing,
+			}),
+		])
+		expect(f16Adv.ids).toStrictEqual(f32Adv.ids)
+		expect(q8Adv.ids).toStrictEqual(f32Adv.ids)
+		expect(f16Dispatched.has('copy.slotsF16')).toBe(true)
+		expect(q8Dispatched.has('copy.slotsQ8_0')).toBe(true)
+		await expect(f16Forward.shift({ keep: 1, discard: 1, rows: 4 })).rejects.toMatchObject({
+			code: 'UNSUPPORTED',
+		})
+		await expect(q8Forward.shift({ keep: 1, discard: 1, rows: 4 })).rejects.toMatchObject({
+			code: 'UNSUPPORTED',
+		})
+	})
+
+	it('maintains multi-window batch parity against single-sequence F32 under tight binding cap', async () => {
+		const limit = 24
+		const base = buildQ8SlotTestBase('normal')
+		const [batchOpts, refOpts] = await Promise.all([
+			createBackboneOptions(base, limit),
+			createBackboneOptions(base, limit),
+		])
+		await Promise.all([batchOpts.executor.destroy(), refOpts.executor.destroy()])
+		const arch = batchOpts.context.architecture
+		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const attnLayerBytes = 2 * limit * kvRowBytes
+		const opened = await openPassDevice()
+		const refOpened = await openPassDevice()
+		const tightCap = Math.max(2 * attnLayerBytes + 256, 65_536)
+		const limitedDevice = new Proxy(opened.device, {
+			get(target, prop, receiver) {
+				if (prop === 'limits') {
+					return new Proxy(target.limits, {
+						get(limTarget, limProp) {
+							if (limProp === 'maxStorageBufferBindingSize') {
+								return Math.min(limTarget.maxStorageBufferBindingSize, tightCap)
+							}
+							return Reflect.get(limTarget, limProp)
+						},
+					})
+				}
+				const value = Reflect.get(target, prop, receiver)
+				return typeof value === 'function' ? value.bind(target) : value
+			},
+		})
+		const batchForward = new GraphicsForward(limitedDevice, {
+			context: { ...batchOpts.context, strict: false },
+			weights: batchOpts.weights,
+		})
+		const refForward = new GraphicsForward(refOpened.device, {
+			context: { ...refOpts.context, strict: false },
+			weights: refOpts.weights,
+		})
+		onTestFinished(async () => {
+			await Promise.all([batchForward.destroy(), refForward.destroy()])
+			opened.device.destroy()
+			refOpened.device.destroy()
+		})
+
+		const slotCount = Math.floor(tightCap / attnLayerBytes) + 2
+		const pages: BatchPage[] = Array.from({ length: slotCount }, (_, idx) => ({
+			id: idx + 1,
+			format: 'F32',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(arch.layers * attnLayerBytes),
+		}))
+		const prompts = Array.from({ length: slotCount }, (_, idx) => [1 + (idx % 5), 2 + (idx % 7), 3])
+		const batchResult = await batchForward.batch({
+			spans: prompts.map((entries, idx) => ({
+				entries,
+				past: 0,
+				positions: entries.map((_, p) => [p, p, p] as const),
+				pages: [requireValue(pages[idx], 'multi-window page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
+		expect(batchResult.logits).toHaveLength(slotCount)
+		for (const idx of [0, slotCount - 1]) {
+			const expected = await refForward.predict({
+				sequence: requireValue(prompts[idx], 'prompt'),
+				past: 0,
+				check: stageNothing,
+			})
+			const cmp = compareVectors(requireValue(batchResult.logits[idx], 'batch logit'), expected)
+			expect(cmp.cosine).toBeGreaterThan(0.9999)
+			expect(cmp.maxDiff).toBeLessThan(1e-3)
+		}
+	})
 })

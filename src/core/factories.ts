@@ -100,6 +100,7 @@ import {
 	ENCODER_LIMIT,
 	GGUF_KEYS,
 	KERNEL_PAGES,
+	LITTLE_ENDIAN,
 	LLAMA_TENSORS,
 	LOAD_PIECES,
 	MEMORY_PAGE,
@@ -187,6 +188,7 @@ import { servePeer } from './handlers.js'
 import { parseRangeResponse } from './parsers.js'
 import {
 	isByteSource,
+	isCacheFormat,
 	isCLIPTokenizer,
 	isDiffuserAdapter,
 	isDiffuserTokenizerSource,
@@ -1948,6 +1950,7 @@ export async function createGraphicsForward(
 			chunk: optionalOption(isNumber),
 			taper: optionalOption(isNumber),
 			cap: optionalOption(isNumber),
+			cache: optionalOption(isCacheFormat),
 			device: optionalOption(
 				(value): value is GPUDevice =>
 					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
@@ -1976,6 +1979,34 @@ export async function createGraphicsForward(
 				if (candidate.taper !== undefined)
 					checkCount(candidate.taper, 'A graphics forward', 'taper')
 				if (candidate.cap !== undefined) checkCount(candidate.cap, 'A graphics forward', 'cap')
+				const format = candidate.cache
+				if (format !== undefined && format !== 'F32') {
+					const { head, groups } = candidate.context.architecture
+					if (candidate.context.strict) {
+						throw new InferError(
+							`A graphics forward rejects cache format ${format} in strict mode; use 'F32' or disable strict mode.`,
+							{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
+						)
+					}
+					if (!LITTLE_ENDIAN) {
+						throw new InferError(
+							`A graphics forward rejects cache format ${format} on a big-endian host.`,
+							{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
+						)
+					}
+					if (format === 'F16' && head % 2 !== 0) {
+						throw new InferError(
+							`A graphics forward requires an even attention head width for F16 cache; received ${head}.`,
+							{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head } },
+						)
+					}
+					if (format === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
+						throw new InferError(
+							`A graphics forward requires 32-aligned head width and 64-aligned KV span for Q8_0 cache; received head ${head} and span ${groups * head}.`,
+							{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head, groups } },
+						)
+					}
+				}
 			},
 		},
 	)
@@ -2000,6 +2031,7 @@ export async function createGraphicsForward(
 					chunk: resolved.chunk,
 					taper: resolved.taper,
 					cap: resolved.cap,
+					cache: resolved.cache,
 					features: resolved.features,
 					languages,
 				}),

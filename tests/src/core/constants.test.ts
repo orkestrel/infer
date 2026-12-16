@@ -126,11 +126,11 @@ const BATCHED: ReadonlyArray<{
 	readonly words: readonly number[]
 	readonly entry: string
 }> = [
-	{ program: 'copy', bindings: 2, words: [6], entry: 'slots' },
-	{ program: 'attend', bindings: 2, words: [15], entry: 'slots' },
-	{ program: 'attend', bindings: 2, words: [14, 15], entry: 'slotsFast' },
-	{ program: 'convolve', bindings: 3, words: [7], entry: 'slots' },
-	{ program: 'recur', bindings: 2, words: [11], entry: 'slots' },
+	{ program: 'copy', bindings: 3, words: [6], entry: 'slots' },
+	{ program: 'attend', bindings: 3, words: [15], entry: 'slots' },
+	{ program: 'attend', bindings: 3, words: [14, 15], entry: 'slotsFast' },
+	{ program: 'convolve', bindings: 4, words: [7], entry: 'slots' },
+	{ program: 'recur', bindings: 3, words: [11], entry: 'slots' },
 ]
 
 const DISPATCHES: readonly PassDispatch[] = FORMATS.flatMap((format) => [
@@ -378,7 +378,7 @@ describe('FORWARD_PROGRAMS', () => {
 		})
 	})
 
-	it('binds each slots program exactly as its slot counterpart, in the same order', () => {
+	it('binds each slots program with its slot counterpart bindings plus a trailing u32 table slot', () => {
 		const pairs: ReadonlyArray<readonly [WGSLProgram, WGSLProgram]> = [
 			[FORWARD_PROGRAMS.copy.slots, FORWARD_PROGRAMS.copy.slot],
 			[FORWARD_PROGRAMS.attend.slots, FORWARD_PROGRAMS.attend.slot],
@@ -386,59 +386,83 @@ describe('FORWARD_PROGRAMS', () => {
 			[FORWARD_PROGRAMS.convolve.slots, FORWARD_PROGRAMS.convolve.slot],
 			[FORWARD_PROGRAMS.recur.slots, FORWARD_PROGRAMS.recur.slot],
 		]
-		expect(pairs.map(([batched]) => [batched.slots, Object.keys(batched.slots)])).toStrictEqual(
-			pairs.map(([, single]) => [single.slots, Object.keys(single.slots)]),
+		expect(pairs.map(([batched]) => Object.keys(batched.slots))).toStrictEqual(
+			pairs.map(([, single]) => [...Object.keys(single.slots), 'table']),
 		)
 		expect(
 			pairs.map(([batched]) => [batched.uniform, batched.entry.size, batched.fragments]),
 		).toStrictEqual(
 			pairs.map(([, single]) => [single.uniform, single.entry.size, single.fragments]),
 		)
+		const allTwelve: readonly WGSLProgram[] = [
+			FORWARD_PROGRAMS.copy.slots,
+			FORWARD_PROGRAMS.copy.slotsF16,
+			FORWARD_PROGRAMS.copy.slotsQ8_0,
+			FORWARD_PROGRAMS.attend.slots,
+			FORWARD_PROGRAMS.attend.slotsFast,
+			FORWARD_PROGRAMS.attend.slotsF16Fast,
+			FORWARD_PROGRAMS.attend.slotsQ8_0Fast,
+			FORWARD_PROGRAMS.attend.slotsDecode,
+			FORWARD_PROGRAMS.attend.slotsF16Decode,
+			FORWARD_PROGRAMS.attend.slotsQ8_0Decode,
+			FORWARD_PROGRAMS.convolve.slots,
+			FORWARD_PROGRAMS.recur.slots,
+		]
+		for (const program of allTwelve) {
+			const keys = Object.keys(program.slots)
+			expect(keys[keys.length - 1]).toBe('table')
+			expect(program.slots.table).toStrictEqual({ access: 'read', element: 'u32' })
+		}
 		expect(FORWARD_PROGRAMS.copy.slots.slots).toStrictEqual({
 			state: { access: 'read', element: 'u32' },
 			cache: { access: 'read_write', element: 'u32' },
+			table: { access: 'read', element: 'u32' },
 		})
 		expect(FORWARD_PROGRAMS.attend.slots.slots).toStrictEqual({
 			state: { access: 'read_write', element: 'f32' },
 			cache: { access: 'read', element: 'f32' },
+			table: { access: 'read', element: 'u32' },
 		})
 		expect(FORWARD_PROGRAMS.attend.slotsFast.slots).toStrictEqual({
 			state: { access: 'read_write', element: 'f32' },
 			cache: { access: 'read', element: 'f32' },
+			table: { access: 'read', element: 'u32' },
 		})
 		expect(FORWARD_PROGRAMS.convolve.slots.slots).toStrictEqual({
 			state: { access: 'read_write', element: 'f32' },
 			weights: { access: 'read', element: 'u32' },
 			cache: { access: 'read_write', element: 'f32' },
+			table: { access: 'read', element: 'u32' },
 		})
 		expect(FORWARD_PROGRAMS.recur.slots.slots).toStrictEqual({
 			state: { access: 'read_write', element: 'f32' },
 			cache: { access: 'read_write', element: 'f32' },
+			table: { access: 'read', element: 'u32' },
 		})
 	})
 
-	it('reads the descriptor table header from the tail of cache in every slots program', () => {
+	it('reads the descriptor table header from table[0u..2u] with sentinel handling in all twelve slots programs', () => {
 		const neither = { extensions: { f16: false, subgroups: false } }
-		const floats = [
+		const allTwelve = [
+			FORWARD_PROGRAMS.copy.slots,
+			FORWARD_PROGRAMS.copy.slotsF16,
+			FORWARD_PROGRAMS.copy.slotsQ8_0,
 			FORWARD_PROGRAMS.attend.slots,
 			FORWARD_PROGRAMS.attend.slotsFast,
+			FORWARD_PROGRAMS.attend.slotsF16Fast,
+			FORWARD_PROGRAMS.attend.slotsQ8_0Fast,
+			FORWARD_PROGRAMS.attend.slotsDecode,
+			FORWARD_PROGRAMS.attend.slotsF16Decode,
+			FORWARD_PROGRAMS.attend.slotsQ8_0Decode,
 			FORWARD_PROGRAMS.convolve.slots,
 			FORWARD_PROGRAMS.recur.slots,
 		].map((program) => renderWGSLProgram(program, neither))
-		const words = renderWGSLProgram(FORWARD_PROGRAMS.copy.slots, neither)
-		expect(
-			[words, ...floats].map((source) => source.includes('arrayLength(&cache) - 4u')),
-		).toStrictEqual([true, true, true, true, true])
-		expect(floats.map((source) => source.includes('bitcast<u32>(cache['))).toStrictEqual([
-			true,
-			true,
-			true,
-			true,
-		])
-		expect(words).not.toContain('bitcast<u32>(cache[')
-		expect(
-			floats.map((source) => /\bcache\[(?:header|entry)[^\]]*\](?!\))/u.test(source)),
-		).toStrictEqual([false, false, false, false])
+		for (const source of allTwelve) {
+			expect(source).not.toContain('arrayLength(&cache) - 4u')
+			expect(source).not.toContain('bitcast<u32>(cache[')
+			expect(source).toContain('table[0u]')
+			expect(source).toContain('0xffffffffu')
+		}
 	})
 
 	it('bounds every attend slots barrier loop by the uniform past word and each row by its table position', () => {
@@ -448,7 +472,7 @@ describe('FORWARD_PROGRAMS', () => {
 		)
 		expect(
 			sources.map((source) => [
-				source.includes('let bound = select(0u, shape.past, live);'),
+				source.includes('let bound = select(0u, shape.past, inRange);'),
 				source.includes('for (var start = 0u; start < bound; start += 64u)'),
 				source.includes('start < rowPositions'),
 				source.includes('for (var start = 0u; start < rowPositions'),
@@ -645,17 +669,17 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(renderWGSLProgram(FORWARD_FAMILIES.expert.Q8_0.fast, sg)).not.toContain('readInputs')
 	})
 
-	it('renders copy.slotsQ8_0, attend.slotsQ8_0Fast, and attend.slotsQ8_0Decode with cache tail descriptors and 17-word Q8_0 packing', () => {
+	it('renders copy.slotsQ8_0, attend.slotsQ8_0Fast, and attend.slotsQ8_0Decode with table descriptors and 17-word Q8_0 packing', () => {
 		const sg = { extensions: { f16: false, subgroups: true } }
 		const copyQ8 = renderWGSLProgram(FORWARD_PROGRAMS.copy.slotsQ8_0, sg)
 		const fastQ8 = renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsQ8_0Fast, sg)
 		const decQ8 = renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsQ8_0Decode, sg)
-		expect(copyQ8).toContain('arrayLength(&cache) - 4u')
+		expect(copyQ8).toContain('table[0u]')
 		expect(copyQ8).toContain('pair * 17u')
 		expect(copyQ8).toContain('subgroupMax(')
-		expect(fastQ8).toContain('arrayLength(&cache) - 4u')
+		expect(fastQ8).toContain('table[0u]')
 		expect(fastQ8).toContain('* 34u')
-		expect(decQ8).toContain('arrayLength(&cache) - 4u')
+		expect(decQ8).toContain('table[0u]')
 		expect(decQ8).toContain('* 34u')
 	})
 })
