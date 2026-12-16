@@ -2876,7 +2876,7 @@ export class KernelBackward implements BackwardInterface {
 	): number {
 		const { dimension, vocabulary, epsilon } = this.#context.architecture
 		const { strict, memory, module } = this.#context
-		const { activations, residual, normed, logits } = this.#layout
+		const { activations, residual, normed, gated, logits } = this.#layout
 		const view = this.#view
 		const totalRows = tokens.length
 		const normSlot = this.#readActiveSection(undefined, 'output_norm')
@@ -2896,8 +2896,11 @@ export class KernelBackward implements BackwardInterface {
 		const readout = this.#weights.output ?? this.#weights.embedding
 		const { elements: blockElements, bytes: blockBytes } = GGUF_BLOCKS[readout.format]
 		const rowBytes = (dimension / blockElements) * blockBytes
+		const active = Math.min(this.#context.limit, FORWARD_CHUNK)
+		const logitSlot = gated < logits ? gated : logits
+		const logitRoom = logits + vocabulary - logitSlot
 		const stripWidth = Math.min(VOCABULARY_STRIP, vocabulary)
-		const batchSize = Math.max(1, Math.floor(vocabulary / stripWidth))
+		const batchSize = Math.max(1, Math.min(active, Math.floor(logitRoom / stripWidth)))
 		const singleStrip = vocabulary <= stripWidth
 		const logitScale = resolveArchitectureScales(this.#context.architecture).logit
 		const inverseLogitScale = logitScale === 1 ? 1 : Math.fround(1 / logitScale)
@@ -2939,7 +2942,7 @@ export class KernelBackward implements BackwardInterface {
 							vRows,
 							dimension,
 							activations + normed + batch * dimension,
-							activations + logits,
+							activations + logitSlot,
 							vRows,
 							bCount,
 							strict,
@@ -2951,7 +2954,7 @@ export class KernelBackward implements BackwardInterface {
 							rows: vRows,
 							columns: dimension,
 							input: normed + batch * dimension,
-							output: logits,
+							output: logitSlot,
 							stride: vRows,
 							count: bCount,
 						})
@@ -2961,7 +2964,7 @@ export class KernelBackward implements BackwardInterface {
 							readout.format,
 							readout.offset + v0 * rowBytes,
 							activations + normed + batch * dimension,
-							activations + logits,
+							activations + logitSlot,
 							vRows,
 							dimension,
 							bCount,
@@ -2969,7 +2972,7 @@ export class KernelBackward implements BackwardInterface {
 						)
 					}
 					for (let r = 0; r < bCount; r += 1) {
-						const rowOff = activations + logits + r * vRows
+						const rowOff = activations + logitSlot + r * vRows
 						scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = tokens[hitStart + batch + r + 1] ?? 0
 						if (targetId >= v0 && targetId < v0 + vRows) {
@@ -3026,7 +3029,7 @@ export class KernelBackward implements BackwardInterface {
 								vRows,
 								dimension,
 								activations + normed + batch * dimension,
-								activations + logits,
+								activations + logitSlot,
 								vRows,
 								bCount,
 								strict,
@@ -3038,7 +3041,7 @@ export class KernelBackward implements BackwardInterface {
 								rows: vRows,
 								columns: dimension,
 								input: normed + batch * dimension,
-								output: logits,
+								output: logitSlot,
 								stride: vRows,
 								count: bCount,
 							})
@@ -3048,7 +3051,7 @@ export class KernelBackward implements BackwardInterface {
 								readout.format,
 								readout.offset + v0 * rowBytes,
 								activations + normed + batch * dimension,
-								activations + logits,
+								activations + logitSlot,
 								vRows,
 								dimension,
 								bCount,
@@ -3057,7 +3060,7 @@ export class KernelBackward implements BackwardInterface {
 						}
 					}
 					for (let r = 0; r < bCount; r += 1) {
-						const rowOff = activations + logits + r * vRows
+						const rowOff = activations + logitSlot + r * vRows
 						if (!singleStrip) scaleSlice(view, rowOff, vRows, inverseLogitScale)
 						const targetId = tokens[hitStart + batch + r + 1] ?? 0
 						const targetIndex = hitStart + batch + r - (prompt - 1)
@@ -3077,7 +3080,7 @@ export class KernelBackward implements BackwardInterface {
 					if (readoutOverride !== undefined) {
 						multiplyTransposeSection(
 							view,
-							activations + logits,
+							activations + logitSlot,
 							vRows,
 							readoutOverride,
 							v0,
@@ -3091,7 +3094,7 @@ export class KernelBackward implements BackwardInterface {
 						if (readoutActiveSlot !== undefined) {
 							accumulateSectionGradient(
 								view,
-								activations + logits,
+								activations + logitSlot,
 								vRows,
 								view,
 								activations + normed + batch * dimension,
@@ -3115,7 +3118,7 @@ export class KernelBackward implements BackwardInterface {
 								format: readout.format,
 								rows: vRows,
 								columns: dimension,
-								input: logits,
+								input: logitSlot,
 								output: residual,
 								stride: vRows,
 								count: bCount,
@@ -3125,7 +3128,7 @@ export class KernelBackward implements BackwardInterface {
 								memory,
 								readout.format,
 								readout.offset + v0 * rowBytes,
-								4 * (activations + logits),
+								4 * (activations + logitSlot),
 								4 * (activations + residual),
 								vRows,
 								dimension,

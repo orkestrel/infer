@@ -8,6 +8,7 @@ import {
 	createKernelForward,
 	DELTA_WY_CHUNK,
 	digestBytes,
+	importBase,
 	isAdapterOptions,
 	isInferError,
 	isOptimizerStep,
@@ -16,17 +17,24 @@ import {
 	isStepReading,
 	isTokenSpan,
 	KernelBackward,
+	quantizeBase,
 	Section,
 	stepAdamW,
+	VOCABULARY_STRIP,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildCompressedBase,
+	buildConfigJSON,
+	buildFixtureModel,
+	buildFixtureSafetensors,
+	buildFixtureValues,
 	buildFormatPlan,
 	buildMoEBase,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyUntiedBase,
+	buildTokenizerJSON,
 	checkKernelFiniteDiff,
 	createBackboneOptions,
 	createConfiguredBackward,
@@ -1589,4 +1597,213 @@ describe('KernelBackward', () => {
 			expect(cauRel).toBeLessThan(1e-8)
 		}
 	})
+
+	it(
+		'matches Tier 2 finite differences on Option 2 geometry (hd=64, GQA 2:1) Q4_K_M mixed tied-Q6_K base across adapter and section/LISA modes',
+		{ timeout: 60_000 },
+		async () => {
+			const hidden = 256
+			const kv = 128
+			const ffn = 512
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, hidden]],
+				...([0, 1] as const).flatMap(
+					(layer): ReadonlyArray<readonly [string, readonly number[]]> => [
+						[`model.layers.${layer}.input_layernorm.weight`, [hidden]],
+						[`model.layers.${layer}.self_attn.q_proj.weight`, [hidden, hidden]],
+						[`model.layers.${layer}.self_attn.k_proj.weight`, [kv, hidden]],
+						[`model.layers.${layer}.self_attn.v_proj.weight`, [kv, hidden]],
+						[`model.layers.${layer}.self_attn.o_proj.weight`, [hidden, hidden]],
+						[`model.layers.${layer}.post_attention_layernorm.weight`, [hidden]],
+						[`model.layers.${layer}.mlp.gate_proj.weight`, [ffn, hidden]],
+						[`model.layers.${layer}.mlp.up_proj.weight`, [ffn, hidden]],
+						[`model.layers.${layer}.mlp.down_proj.weight`, [hidden, ffn]],
+					],
+				),
+				['model.norm.weight', [hidden]],
+			]
+			const f32Base = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const size = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, size), (v) =>
+							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
+						)
+						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: hidden,
+					intermediate_size: ffn,
+					num_attention_heads: 4,
+					num_key_value_heads: 2,
+					num_hidden_layers: 2,
+					max_position_embeddings: 256,
+				}),
+			)
+			const q4kmBase = quantizeBase(f32Base, 'Q4_K_M')
+			const adapterDut = await createConfiguredBackward(q4kmBase, 32, {
+				mode: 'adapter',
+				segment: 64,
+				adapter: {
+					rank: 2,
+					alpha: 4,
+					targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_gate', 'ffn_up', 'ffn_down'],
+				},
+			})
+			onTestFinished(async () => {
+				await adapterDut.backward.destroy()
+				await adapterDut.options.executor.destroy()
+			})
+			expect(adapterDut.options.weights.embedding.format).toBe('Q6_K')
+			expect(
+				adapterDut.options.weights.blocks.some((b) => b.gate.every((g) => g.format === 'Q4_K')),
+			).toBe(true)
+			expect(adapterDut.options.weights.blocks.some((b) => b.down.format === 'Q6_K')).toBe(true)
+
+			const span = { tokens: Uint32Array.of(1, 7, 15, 29, 43, 61, 83, 101), prompt: 2 } as const
+			const adapterReport = await checkKernelFiniteDiff(adapterDut.backward, span, 1e-3, 4)
+			expect(adapterReport.cosine).toBeGreaterThanOrEqual(0.999)
+			await adapterDut.backward.zero()
+			const r1 = await adapterDut.backward.accumulate(span)
+			expect(Number.isFinite(r1.loss)).toBe(true)
+			await adapterDut.backward.step({
+				step: 1,
+				rate: 5e-4,
+				decay: 0,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			})
+			await adapterDut.backward.zero()
+			const r2 = await adapterDut.backward.accumulate(span)
+			expect(Number.isFinite(r2.loss)).toBe(true)
+
+			const sectionDut = await createConfiguredBackward(q4kmBase, 32, {
+				mode: 'section',
+				segment: 64,
+				section: {
+					targets: ['token_embd', 'attn_norm', 'ffn_down'],
+					blocks: 1,
+					interval: 1,
+					norms: true,
+				},
+			})
+			onTestFinished(async () => {
+				await sectionDut.backward.destroy()
+				await sectionDut.options.executor.destroy()
+			})
+			const sectionReport = await checkKernelFiniteDiff(sectionDut.backward, span, 1e-3, 4)
+			expect(sectionReport.cosine).toBeGreaterThanOrEqual(0.999)
+		},
+	)
+
+	it(
+		'matches finite differences and single-row parity across VOCABULARY_STRIP single-strip (16384) and multi-strip (16385) readout batching',
+		{ timeout: 60_000 },
+		async () => {
+			for (const vocab of [VOCABULARY_STRIP, VOCABULARY_STRIP + 1]) {
+				const hidden = 32
+				const ffn = 128
+				const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+					['model.embed_tokens.weight', [vocab, hidden]],
+					['model.layers.0.input_layernorm.weight', [hidden]],
+					['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+					['model.layers.0.self_attn.k_proj.weight', [16, hidden]],
+					['model.layers.0.self_attn.v_proj.weight', [16, hidden]],
+					['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+					['model.layers.0.post_attention_layernorm.weight', [hidden]],
+					['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+					['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+					['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+					['model.norm.weight', [hidden]],
+				]
+				const extraVocab = Object.fromEntries(
+					Array.from({ length: vocab - 264 }, (_, i) => [`<v${264 + i}>`, 264 + i]),
+				)
+				const base = importBase(
+					buildFixtureSafetensors(
+						specs.map(([name, shape], index) => {
+							const size = shape.reduce((acc, dim) => acc * dim, 1)
+							const vals = Float32Array.from(buildFixtureValues(index, size), (v) =>
+								name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
+							)
+							return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+						}),
+					),
+					buildTokenizerJSON({ model: buildFixtureModel({}, extraVocab) }),
+					buildConfigJSON({
+						hidden_size: hidden,
+						intermediate_size: ffn,
+						num_attention_heads: 2,
+						num_key_value_heads: 1,
+						num_hidden_layers: 1,
+						vocab_size: vocab,
+						max_position_embeddings: 256,
+					}),
+				)
+				const tokens = Uint32Array.of(1, 42, 300, vocab - 1, 17, 512, 99, 255)
+				const span = { tokens, prompt: 2 } as const
+
+				const plan = {
+					mode: 'section',
+					segment: 64,
+					section: { targets: ['ffn_down', 'output_norm', 'token_embd'], norms: true },
+				} as const
+				const dutStrict = await createConfiguredBackward(base, 128, plan)
+				onTestFinished(async () => {
+					await dutStrict.backward.destroy()
+					await dutStrict.options.executor.destroy()
+				})
+				const report = await checkKernelFiniteDiff(dutStrict.backward, span, 1e-3, 4)
+				expect(report.cosine).toBeGreaterThanOrEqual(0.9999)
+
+				// Compare multi-row batched #readoutBackward (batchSize >= 4) against single-row scaled accumulation.
+				const singleDut = await createConfiguredBackward(base, 128, plan)
+				onTestFinished(async () => {
+					await singleDut.backward.destroy()
+					await singleDut.options.executor.destroy()
+				})
+				await dutStrict.backward.zero()
+				const multiReading = await dutStrict.backward.accumulate(span)
+				const targetCount = tokens.length - span.prompt
+				await singleDut.backward.zero()
+				const singleLosses: number[] = []
+				for (let t = 0; t < targetCount; t += 1) {
+					const weights = new Float32Array(targetCount)
+					weights[t] = 1
+					const part = await singleDut.backward.accumulate({
+						tokens,
+						prompt: span.prompt,
+						weights,
+						scale: 1 / targetCount,
+					})
+					singleLosses.push(part.loss)
+				}
+				const singleLossSum = singleLosses.reduce((sum, item) => sum + item, 0)
+				expect(Math.abs(multiReading.loss - singleLossSum)).toBeLessThan(1e-5)
+				const probeOpt = {
+					step: 1,
+					rate: 1e-3,
+					decay: 0,
+					first: 0.9,
+					second: 0.999,
+					epsilon: 1e-8,
+					clip: 0,
+				} as const
+				await dutStrict.backward.step(probeOpt)
+				await singleDut.backward.step(probeOpt)
+				const multiSnap = await dutStrict.backward.snapshot()
+				const singleSnap = await singleDut.backward.snapshot()
+				for (const [idx, entry] of multiSnap.entries()) {
+					const singleEntry = requireValue(singleSnap[idx], 'matching single-row entry')
+					for (let j = 0; j < entry.first.length; j += 1) {
+						expect(Math.abs((entry.first[j] ?? 0) - (singleEntry.first[j] ?? 0))).toBeLessThan(1e-6)
+					}
+				}
+			}
+		},
+	)
 })

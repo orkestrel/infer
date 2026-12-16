@@ -13615,6 +13615,31 @@ describe('buildExpertFeedPasses', () => {
 		).toStrictEqual([routes, routes + 6])
 	})
 
+	it('caps gate and down item runs at 3 * FORWARD_CHUNK when limit exceeds FORWARD_CHUNK', async () => {
+		const overLimit = FORWARD_CHUNK + 128
+		const options = await createBackboneOptions(
+			buildMoEBase({ architecture: { ...TINY_MOE_ARCHITECTURE, moe: { experts: 4, active: 4 } } }),
+			overLimit,
+		)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const passes = buildExpertFeedPasses(
+			{
+				architecture,
+				weights: options.weights,
+				limit: overLimit,
+				limits: PASS_LIMITS,
+				count: FORWARD_CHUNK,
+				past: 0,
+				depth: 2,
+			},
+			0,
+		)
+		expect(
+			passes.filter((pass) => pass.program === 'gate').map((pass) => pass.parameters[3]),
+		).toStrictEqual([3 * FORWARD_CHUNK, FORWARD_CHUNK])
+	})
+
 	it('refuses a dense block with ARGUMENT', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()

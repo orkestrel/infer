@@ -38,7 +38,13 @@ import {
 	resolveOptions,
 } from '@orkestrel/contract'
 import { createWGSLSession, isWGSLError } from '@orkestrel/wgsl'
-import { FORWARD_FAMILIES, FORWARD_PROGRAMS, GGUF_BLOCKS, PASS_WORKGROUP } from '../constants.js'
+import {
+	FORWARD_CHUNK,
+	FORWARD_FAMILIES,
+	FORWARD_PROGRAMS,
+	GGUF_BLOCKS,
+	PASS_WORKGROUP,
+} from '../constants.js'
 import { InferError } from '../errors.js'
 import {
 	alignOffset,
@@ -58,6 +64,7 @@ import {
 	computeDrafterPrefix,
 	computeMemoryLayout,
 	computePassGroups,
+	computeRowPasses,
 	computeTensorBytes,
 	createPassBuffer,
 	fusePasses,
@@ -609,30 +616,44 @@ export class GraphicsDrafter implements DrafterInterface {
 		const { dimension } = this.#context.architecture
 		const { activations, normed, gated } = this.#layout
 		const fuseOptions = { limits: this.#limits, strict: this.#context.strict }
+		const prefixChunks = computeRowPasses(0, missingTokens.length, FORWARD_CHUNK)
+		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
+			await this.#shared.graphics.ready
+		}
+		this.#check(signal)
+		const buffers =
+			this.#embeddingBuffer === undefined
+				? [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
+				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer, this.#unrollBuffer]
+		for (const [start, end] of prefixChunks.slice(0, -1)) {
+			await this.#runPrefixChunk(
+				missingTokens.slice(start, end),
+				fed.slice(start, end),
+				past + start,
+				buffers,
+				signal,
+			)
+		}
+		const [lastStart, lastEnd] = prefixChunks.at(-1) ?? [0, 0]
+		const lastTokens = missingTokens.slice(lastStart, lastEnd)
+		const lastFed = fed.slice(lastStart, lastEnd)
 		const passes = Array.from({ length: this.#count }, (_, stepIndex) =>
 			fusePasses(
 				this.#buildStepPasses(
-					stepIndex === 0 ? missingTokens.length : 1,
-					stepIndex === 0 ? past : tokens.length + stepIndex - 1,
+					stepIndex === 0 ? lastTokens.length : 1,
+					stepIndex === 0 ? past + lastStart : tokens.length + stepIndex - 1,
 					stepIndex,
 				),
 				fuseOptions,
 			),
 		).flat()
 		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
-		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
-			await this.#shared.graphics.ready
-		}
 		this.#check(signal)
-		const fedData = new Float32Array(missingTokens.length * dimension)
-		for (const [row, state] of fed.entries()) {
+		const fedData = new Float32Array(lastTokens.length * dimension)
+		for (const [row, state] of lastFed.entries()) {
 			fedData.set(state, row * dimension)
 		}
-		const tokenData = Uint32Array.from(missingTokens)
-		const buffers =
-			this.#embeddingBuffer === undefined
-				? [this.#buffers[0], this.#buffers[1], this.#unrollBuffer]
-				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer, this.#unrollBuffer]
+		const tokenData = Uint32Array.from(lastTokens)
 		const bytes = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
@@ -729,6 +750,45 @@ export class GraphicsDrafter implements DrafterInterface {
 		]
 	}
 
+	// Runs one intermediate prefix chunk through the draft block without computing final logits or unroll state.
+	async #runPrefixChunk(
+		tokens: readonly number[],
+		fed: readonly Float32Array[],
+		past: number,
+		buffers: readonly GPUBuffer[],
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		const { dimension } = this.#context.architecture
+		const { activations, normed, gated } = this.#layout
+		const passes = fusePasses(this.#buildStepPasses(tokens.length, past, undefined, false), {
+			limits: this.#limits,
+			strict: this.#context.strict,
+		})
+		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		this.#check(signal)
+		const fedData = new Float32Array(tokens.length * dimension)
+		for (const [row, state] of fed.entries()) {
+			fedData.set(state, row * dimension)
+		}
+		const tokenData = Uint32Array.from(tokens)
+		await this.#finishBatches(async (executions) => {
+			const batch = this.#session.batch()
+			try {
+				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + gated) }, tokenData)
+				batch.write({ buffer: this.#buffers[0], offset: 4 * (activations + normed) }, fedData)
+				this.#encodePasses(batch, statements, passes, buffers)
+				batch.submit()
+				const done = this.#settle(batch)
+				executions.push(done)
+				await done
+			} catch (cause) {
+				if (!batch.submitted) batch.abort()
+				throw cause
+			}
+		})
+		this.#check(signal)
+	}
+
 	// Runs one draft step and reads back the last row's logits and the drafter's own state.
 	async #forwardStepLogits(
 		tokens: readonly number[],
@@ -738,24 +798,41 @@ export class GraphicsDrafter implements DrafterInterface {
 	): Promise<readonly [scores: Float32Array, state: Float32Array]> {
 		const { dimension, vocabulary } = this.#context.architecture
 		const { activations, normed, gated, logits } = this.#layout
-		const passes = fusePasses(this.#buildStepPasses(tokens.length, past, undefined), {
-			limits: this.#limits,
-			strict: this.#context.strict,
-		})
-		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		const chunks = computeRowPasses(0, tokens.length, FORWARD_CHUNK)
 		if (this.#shared?.graphics !== undefined && !this.#ownsEmbeddingBuffer) {
 			await this.#shared.graphics.ready
 		}
 		this.#check(signal)
-		const fedData = new Float32Array(tokens.length * dimension)
-		for (const [row, state] of fed.entries()) {
-			fedData.set(state, row * dimension)
-		}
-		const tokenData = Uint32Array.from(tokens)
 		const buffers =
 			this.#embeddingBuffer === undefined
 				? [this.#buffers[0], this.#buffers[1]]
 				: [this.#buffers[0], this.#buffers[1], this.#embeddingBuffer]
+		for (const [start, end] of chunks.slice(0, -1)) {
+			await this.#runPrefixChunk(
+				tokens.slice(start, end),
+				fed.slice(start, end),
+				past + start,
+				buffers,
+				signal,
+			)
+		}
+		const [lastStart, lastEnd] = chunks.at(-1) ?? [0, 0]
+		const lastTokens = tokens.slice(lastStart, lastEnd)
+		const lastFed = fed.slice(lastStart, lastEnd)
+		const passes = fusePasses(
+			this.#buildStepPasses(lastTokens.length, past + lastStart, undefined),
+			{
+				limits: this.#limits,
+				strict: this.#context.strict,
+			},
+		)
+		const statements = await Promise.all(passes.map((pass) => this.#preparePass(pass)))
+		this.#check(signal)
+		const fedData = new Float32Array(lastTokens.length * dimension)
+		for (const [row, state] of lastFed.entries()) {
+			fedData.set(state, row * dimension)
+		}
+		const tokenData = Uint32Array.from(lastTokens)
 		const [stateBytes, logitBytes] = await this.#finishBatches(async (executions) => {
 			const batch = this.#session.batch()
 			try {
@@ -783,11 +860,12 @@ export class GraphicsDrafter implements DrafterInterface {
 		]
 	}
 
-	// Builds one draft step's GPU pass sequence, optionally ending with argmax selection and unroll copies.
+	// Builds one draft step's GPU pass sequence, optionally ending with final readout, argmax selection, and unroll copies.
 	#buildStepPasses(
 		count: number,
 		past: number,
 		stepIndex: number | undefined,
+		readout = true,
 	): readonly PassDispatch[] {
 		const { architecture, limit } = this.#context
 		const { dimension, vocabulary, epsilon } = architecture
@@ -849,6 +927,10 @@ export class GraphicsDrafter implements DrafterInterface {
 			),
 			...buildAttentionPasses(planInput, 0),
 			...buildFeedPasses(planInput, 0),
+		]
+		if (!readout) return corePasses
+		const readoutPasses: readonly PassDispatch[] = [
+			...corePasses,
 			buildNormalizePass(this.#limits, stateBinding, this.#weights.norm - base, {
 				width: dimension,
 				epsilon,
@@ -869,7 +951,7 @@ export class GraphicsDrafter implements DrafterInterface {
 				buffer: embeddingBufferIndex,
 			}),
 		]
-		if (stepIndex === undefined) return corePasses
+		if (stepIndex === undefined) return readoutPasses
 		const [selectPasses, selectDest] = this.#planArgmaxPasses()
 		const unrollSize = alignOffset(Math.max(16, 8 * this.#count), 16)
 		const unrollBinding: PassBinding = {
@@ -894,7 +976,7 @@ export class GraphicsDrafter implements DrafterInterface {
 						}),
 					]
 				: []
-		return [...corePasses, ...selectPasses, copyToUnroll, ...copyNextToken]
+		return [...readoutPasses, ...selectPasses, copyToUnroll, ...copyNextToken]
 	}
 
 	// Plans two-pass GPU argmax in `[activations, activations + normed)` without touching `ownState` at `activations + normed`.

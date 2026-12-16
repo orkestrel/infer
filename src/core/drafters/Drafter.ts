@@ -22,7 +22,7 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { GGUF_BLOCKS } from '../constants.js'
+import { FORWARD_CHUNK, GGUF_BLOCKS } from '../constants.js'
 import { InferError } from '../errors.js'
 import {
 	buildRunCommands,
@@ -31,6 +31,7 @@ import {
 	checkSignal,
 	computeMemoryLayout,
 	computeDrafterPrefix,
+	computeRowPasses,
 	computeTensorBytes,
 	computeTopK,
 	matchesBlocks,
@@ -526,60 +527,78 @@ export class Drafter implements DrafterInterface {
 		const { activations, residual, normed, gated, logits } = this.#layout
 		const weights = this.#weights
 		const view = this.#view
-		const count = tokens.length
 		const shared = this.#shared
-		if (shared?.context !== undefined) {
-			shared.check()
-			for (let row = 0; row < count; row += 1) {
-				view.set(
-					readEmbeddingRow(shared.context.memory, shared.embedding, dimension, tokens[row] ?? 0),
-					activations + residual + row * dimension,
+		const chunks = computeRowPasses(0, tokens.length, FORWARD_CHUNK)
+		for (const [start, end] of chunks) {
+			if (start > 0) {
+				await yieldTurn()
+				this.#check(signal)
+			}
+			const count = end - start
+			const chunkPast = past + start
+			if (shared?.context !== undefined) {
+				shared.check()
+				for (let row = 0; row < count; row += 1) {
+					view.set(
+						readEmbeddingRow(
+							shared.context.memory,
+							shared.embedding,
+							dimension,
+							tokens[start + row] ?? 0,
+						),
+						activations + residual + row * dimension,
+					)
+				}
+			} else {
+				writeSequenceRows(
+					this.#context.memory,
+					weights.embedding,
+					dimension,
+					tokens,
+					start,
+					end,
+					activations + residual,
 				)
 			}
-		} else {
-			writeSequenceRows(
-				this.#context.memory,
-				weights.embedding,
-				dimension,
-				tokens,
-				0,
-				count,
-				activations + residual,
-			)
+			for (let row = 0; row < count; row += 1) {
+				const state = states[start + row]
+				if (state !== undefined) {
+					view.set(state, activations + normed + row * dimension)
+				}
+			}
+			for (let row = 0; row < count; row += 1) {
+				const joined = activations + gated + 2 * row * dimension
+				writeNormedRows(
+					view,
+					weights.token / 4,
+					activations + residual + row * dimension,
+					joined,
+					1,
+					dimension,
+					epsilon,
+				)
+				writeNormedRows(
+					view,
+					weights.state / 4,
+					activations + normed + row * dimension,
+					joined + dimension,
+					1,
+					dimension,
+					epsilon,
+				)
+			}
+			this.#multiply([weights.projection], 2 * dimension, gated, residual, dimension, count)
+			if (chunkPast === 0) this.#mixer.clear(0)
+			this.#mixer.mix(0, count, chunkPast)
+			this.#add(count)
+			this.#feed(count)
 		}
-		for (const [row, state] of states.entries()) {
-			view.set(state, activations + normed + row * dimension)
-		}
-		for (let row = 0; row < count; row += 1) {
-			const joined = activations + gated + 2 * row * dimension
-			writeNormedRows(
-				view,
-				weights.token / 4,
-				activations + residual + row * dimension,
-				joined,
-				1,
-				dimension,
-				epsilon,
-			)
-			writeNormedRows(
-				view,
-				weights.state / 4,
-				activations + normed + row * dimension,
-				joined + dimension,
-				1,
-				dimension,
-				epsilon,
-			)
-		}
-		this.#multiply([weights.projection], 2 * dimension, gated, residual, dimension, count)
-		if (past === 0) this.#mixer.clear(0)
-		this.#mixer.mix(0, count, past)
-		this.#add(count)
-		this.#feed(count)
+		const lastRange = chunks.at(-1)
+		const finalCount = lastRange === undefined ? 0 : lastRange[1] - lastRange[0]
 		writeNormedRows(
 			view,
 			weights.norm / 4,
-			activations + residual + (count - 1) * dimension,
+			activations + residual + (finalCount - 1) * dimension,
 			activations + normed,
 			1,
 			dimension,

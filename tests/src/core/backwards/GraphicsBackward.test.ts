@@ -1,10 +1,13 @@
 import type { PassDispatch } from '@src/core'
 import { captureError, createRecorder } from '@orkestrel/test'
+import { renderWGSLProgram, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	BACKWARD_LIMITS,
 	BACKWARD_PROGRAMS,
 	BACKWARD_SHAPES,
+	computeMemoryLayout,
 	DELTA_WY_CHUNK,
+	FORWARD_CHUNK,
 	GraphicsBackward,
 	importBase,
 	isInferError,
@@ -14,7 +17,6 @@ import {
 	quantizeBase,
 	resolveSkinnyPass,
 } from '@src/core'
-import { renderWGSLProgram } from '@orkestrel/wgsl'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildConfigJSON,
@@ -688,6 +690,224 @@ describe('GraphicsBackward', () => {
 			await backward.destroy()
 			expect(dispatched.includes('wideMultiplyQ8_0.main')).toBe(expectWideQ8)
 			expect(dispatched.includes('tallTransposeQ8_0.main')).toBe(expectTallQ8)
+		},
+	)
+
+	it(
+		'ignores unused layout.weights vs limits.binding in ctor, accepts Q4_K_M tied-Q6_K, and distinguishes whole-buffer vs sliced storage limits.binding',
+		{ timeout: 20_000 },
+		async () => {
+			const hidden = 256
+			const kv = 128
+			const ffn = 512
+			const layers = 6
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, hidden]],
+				...Array.from({ length: layers }, (_, layer) => layer).flatMap(
+					(layer): ReadonlyArray<readonly [string, readonly number[]]> => [
+						[`model.layers.${layer}.input_layernorm.weight`, [hidden]],
+						[`model.layers.${layer}.self_attn.q_proj.weight`, [hidden, hidden]],
+						[`model.layers.${layer}.self_attn.k_proj.weight`, [kv, hidden]],
+						[`model.layers.${layer}.self_attn.v_proj.weight`, [kv, hidden]],
+						[`model.layers.${layer}.self_attn.o_proj.weight`, [hidden, hidden]],
+						[`model.layers.${layer}.post_attention_layernorm.weight`, [hidden]],
+						[`model.layers.${layer}.mlp.gate_proj.weight`, [ffn, hidden]],
+						[`model.layers.${layer}.mlp.up_proj.weight`, [ffn, hidden]],
+						[`model.layers.${layer}.mlp.down_proj.weight`, [hidden, ffn]],
+					],
+				),
+				['model.norm.weight', [hidden]],
+			]
+			const f32Base = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const size = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, size), (v) =>
+							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
+						)
+						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: hidden,
+					intermediate_size: ffn,
+					num_attention_heads: 4,
+					num_key_value_heads: 2,
+					num_hidden_layers: layers,
+					max_position_embeddings: 4096,
+				}),
+			)
+			const q4kmBase = quantizeBase(f32Base, 'Q4_K_M')
+			const options = await createBackboneOptions(q4kmBase, 4096)
+			onTestFinished(() => options.executor.destroy())
+			const unusedForwardLayout = computeMemoryLayout(options.context.architecture, 4096)
+			const rotaryBytes = 4 * 4096 * options.context.architecture.rotary
+			const tightBindingLimit = Math.max(
+				rotaryBytes + 1024,
+				Math.floor(unusedForwardLayout.weights * 0.75),
+			)
+			expect(unusedForwardLayout.weights).toBeGreaterThan(tightBindingLimit)
+
+			const storageDescriptors: Array<{ readonly size: number; readonly usage: number }> = []
+			const seqLen = 1024
+			const blockEntryBytes = (options.weights.blocks.length + 1) * seqLen * hidden * 4
+			const midBindingLimit = Math.floor(blockEntryBytes * 0.75)
+			const [tightDevice, midDevice, tinyStorageDevice, lisaDevice, recoverableDevice] = [
+				tightBindingLimit,
+				midBindingLimit,
+				rotaryBytes + 1024,
+				midBindingLimit,
+				Math.max(rotaryBytes + 1024, Math.floor(blockEntryBytes * 0.65)),
+			].map((maxBinding) =>
+				Object.assign(
+					{
+						limits: {
+							maxBufferSize: 2 ** 30,
+							maxStorageBufferBindingSize: maxBinding,
+							maxStorageBuffersPerShaderStage: 10,
+							minStorageBufferOffsetAlignment: 256,
+							minUniformBufferOffsetAlignment: 256,
+							maxComputeWorkgroupsPerDimension: 65_535,
+							maxComputeInvocationsPerWorkgroup: 256,
+							maxComputeWorkgroupStorageSize: 16_384,
+						},
+						features: new Set<string>(),
+						lost: new Promise<never>(stageNothing),
+						queue: {
+							writeBuffer: () => undefined,
+							submit: () => undefined,
+							onSubmittedWorkDone: async () => undefined,
+						},
+						pushErrorScope: () => undefined,
+						destroy: () => undefined,
+					},
+					{
+						createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+							storageDescriptors.push(descriptor)
+							return {
+								size: descriptor.size,
+								usage: descriptor.usage,
+								destroy: () => undefined,
+								mapAsync: async () => undefined,
+								getMappedRange: () => new ArrayBuffer(descriptor.size),
+								unmap: () => undefined,
+							}
+						},
+						createBindGroupLayout: () => ({}),
+						createBindGroup: () => ({}),
+						createPipelineLayout: () => ({}),
+						createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+						createComputePipelineAsync: async () => ({}),
+						createCommandEncoder: () => ({
+							clearBuffer: () => undefined,
+							copyBufferToBuffer: () => undefined,
+							beginComputePass: () => ({
+								setPipeline: () => undefined,
+								setBindGroup: () => undefined,
+								dispatchWorkgroups: () => undefined,
+								end: () => undefined,
+							}),
+							finish: () => ({}),
+						}),
+						popErrorScope: async () => null,
+					},
+				),
+			)
+
+			// 1. Constructor succeeds even when unused layout.weights > limits.binding, and runs Q4_K_M batch.
+			const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				tightDevice,
+				{ context: options.context, weights: options.weights },
+			])
+			onTestFinished(() => backward.destroy())
+			await backward.configure({
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'] },
+			})
+			await backward.zero()
+			await backward.batch([
+				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+			])
+
+			// 2. Sliced storage #blockEntryBuf may exceed limits.binding (bounded by limits.buffer while its per-layer slice and #workBuf stay below).
+			storageDescriptors.length = 0
+			const copyAllowedBackward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				midDevice,
+				{ context: options.context, weights: options.weights },
+			])
+			onTestFinished(() => copyAllowedBackward.destroy())
+			await copyAllowedBackward.configure({
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'] },
+			})
+			await copyAllowedBackward.zero()
+			await copyAllowedBackward.batch([
+				{ tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % 16), prompt: 2 },
+			])
+			const entryAlloc = storageDescriptors.find((d) => d.size >= blockEntryBytes)
+			expect(entryAlloc).toBeDefined()
+			expect((entryAlloc?.usage ?? 0) & WGSL_USAGE.storage).toBe(WGSL_USAGE.storage)
+
+			// 3. Whole-bound workspace exceeding limits.binding rejects cleanly with DEVICE.
+			const narrowBackward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				tinyStorageDevice,
+				{ context: options.context, weights: options.weights },
+			])
+			onTestFinished(() => narrowBackward.destroy())
+			await narrowBackward.configure({
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'] },
+			})
+			await narrowBackward.zero()
+			await expect(
+				narrowBackward.batch([
+					{ tokens: Uint32Array.from({ length: FORWARD_CHUNK }, (_, i) => i % 16), prompt: 2 },
+				]),
+			).rejects.toMatchObject({ code: 'DEVICE' })
+
+			// 4. Sliced LISA inactive #overlayBuf > limits.binding (<= limits.buffer) succeeds cleanly.
+			const lisaBackward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				lisaDevice,
+				{ context: options.context, weights: options.weights },
+			])
+			onTestFinished(() => lisaBackward.destroy())
+			await lisaBackward.configure({
+				mode: 'section',
+				segment: 64,
+				section: { targets: ['ffn_gate', 'ffn_up', 'ffn_down'], blocks: 1, interval: 1 },
+			})
+			await lisaBackward.zero()
+			await lisaBackward.batch([
+				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+			])
+
+			// 5. Refusing an oversized batch does not destroy an existing smaller workspace.
+			const recoverableBackward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				recoverableDevice,
+				{ context: options.context, weights: options.weights },
+			])
+			onTestFinished(() => recoverableBackward.destroy())
+			await recoverableBackward.configure({
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'] },
+			})
+			await recoverableBackward.zero()
+			await recoverableBackward.batch([
+				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+			])
+			await expect(
+				recoverableBackward.batch([
+					{ tokens: Uint32Array.from({ length: 4096 }, (_, i) => i % 16), prompt: 2 },
+				]),
+			).rejects.toMatchObject({ code: 'DEVICE' })
+			await recoverableBackward.batch([
+				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+			])
 		},
 	)
 })

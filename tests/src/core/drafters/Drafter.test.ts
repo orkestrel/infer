@@ -5,6 +5,7 @@ import {
 	createDrafter,
 	createSampler,
 	Drafter,
+	FORWARD_CHUNK,
 	MEMORY_PAGE,
 	MemorySource,
 	readDrafterArchitecture,
@@ -511,4 +512,59 @@ describe('Drafter', () => {
 				}),
 		).toThrow(expect.objectContaining({ code: 'ARGUMENT' }))
 	})
+
+	it(
+		'chunks missing prefixes longer than FORWARD_CHUNK cleanly across propose and draft with exact parity',
+		{ timeout: 60_000 },
+		async () => {
+			const draft = requireValue(held.draft, 'the draft file')
+			const baseBytes = requireValue(held.base, 'the base')
+			const limit = FORWARD_CHUNK + 64
+			const promptLength = FORWARD_CHUNK + 24
+			const backbone = await createBackbone(new MemorySource(baseBytes), {
+				executor: new SerialExecutor(),
+				strict: true,
+				limit,
+			})
+			onTestFinished(() => backbone.destroy())
+
+			const tokens = Array.from(
+				{ length: promptLength },
+				(_, i) => (i * 17 + 5) % TINY_HYBRID_ARCHITECTURE.vocabulary,
+			)
+			const states = buildDrafterStates(tokens.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 23)
+
+			const oneShot = await createDrafter(new MemorySource(draft), {
+				backbone,
+				executor: new SerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => oneShot.destroy())
+			const twoStage = await createDrafter(new MemorySource(draft), {
+				backbone,
+				executor: new SerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => twoStage.destroy())
+
+			await twoStage.propose(tokens.slice(0, 200), states.slice(0, 199))
+			const expected = await twoStage.propose(tokens, states)
+			const actual = await oneShot.propose(tokens, states)
+			expect(actual).toStrictEqual(expected)
+			expect(actual).toHaveLength(2)
+
+			const oneShotCoupled = requireValue(oneShot.draft?.bind(oneShot), 'oneShot draft')
+			const twoStageCoupled = requireValue(twoStage.draft?.bind(twoStage), 'twoStage draft')
+			const coupledActual = await oneShotCoupled(tokens, states, createSampler({ temperature: 0 }))
+			await twoStage.propose(tokens.slice(0, 200), states.slice(0, 199))
+			const coupledExpected = await twoStageCoupled(
+				tokens,
+				states,
+				createSampler({ temperature: 0 }),
+			)
+			expect(coupledActual.map((item) => item.token)).toStrictEqual(
+				coupledExpected.map((item) => item.token),
+			)
+		},
+	)
 })

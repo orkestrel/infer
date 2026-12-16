@@ -7,6 +7,7 @@ import {
 	computeMixers,
 	computePassAdapterLayout,
 	computeRotaryImage,
+	FORWARD_CHUNK,
 	GraphicsForward,
 	isInferError,
 } from '@src/core'
@@ -1147,5 +1148,111 @@ describe('GraphicsForward', () => {
 		await tinyForward.destroy()
 		expect(tinyCompiled).not.toContain('copy.slotsQ8_0')
 		expect(tinyCompiled).toContain('copy.slots')
+	})
+
+	it('respects custom smaller chunk in embed and bounds batchSlotBuffer row metadata to FORWARD_CHUNK', async () => {
+		const largeLimit = FORWARD_CHUNK * 4
+		const options = await createBackboneOptions(buildTinyBase(), largeLimit)
+		await options.executor.destroy()
+		const slotBytes = computeCacheRowBytes(
+			options.context.architecture.groups * options.context.architecture.head,
+			'F32',
+		)
+		const attnLayers = computeMixers(options.context.architecture).filter(
+			(m) => m === 'attention',
+		).length
+		const minSlotAlloc =
+			attnLayers *
+				2 *
+				largeLimit *
+				options.context.architecture.groups *
+				options.context.architecture.head *
+				4 +
+			4 * (4 + 2 * FORWARD_CHUNK + 4) +
+			256
+		const submits: number[] = []
+		const device = Object.assign(
+			{
+				limits: {
+					maxBufferSize: 2 ** 30,
+					maxStorageBufferBindingSize: Math.max(2 ** 20, minSlotAlloc),
+					maxStorageBuffersPerShaderStage: 8,
+					minStorageBufferOffsetAlignment: 256,
+					minUniformBufferOffsetAlignment: 256,
+					maxComputeWorkgroupsPerDimension: 65_535,
+					maxComputeInvocationsPerWorkgroup: 256,
+					maxComputeWorkgroupStorageSize: 16_384,
+				},
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: (batches: readonly unknown[]) => {
+						submits.push(batches.length)
+					},
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+					mapAsync: async () => undefined,
+					getMappedRange: () => new ArrayBuffer(descriptor.size),
+					unmap: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+				createComputePipelineAsync: async () => ({}),
+				createCommandEncoder: () => ({
+					beginComputePass: () => ({
+						setPipeline: () => undefined,
+						setBindGroup: () => undefined,
+						dispatchWorkgroups: () => undefined,
+						end: () => undefined,
+					}),
+					clearBuffer: () => undefined,
+					copyBufferToBuffer: () => undefined,
+					finish: () => ({}),
+				}),
+				popErrorScope: async () => null,
+			},
+		)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			device,
+			{ context: { ...options.context, strict: true }, weights: options.weights, chunk: 8 },
+		])
+		onTestFinished(() => forward.destroy())
+		await forward.embed({
+			tokens: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+			depth: 1,
+			check: stageNothing,
+		})
+		expect(submits.length).toBeGreaterThanOrEqual(2)
+
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: largeLimit,
+			stride: slotBytes,
+			buffer: new ArrayBuffer(attnLayers * 2 * largeLimit * slotBytes),
+		}
+		await forward.batch({
+			spans: [
+				{
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [page],
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
 	})
 })

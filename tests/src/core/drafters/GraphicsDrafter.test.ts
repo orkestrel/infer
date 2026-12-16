@@ -1,18 +1,28 @@
-import { captureError } from '@orkestrel/test'
+import { captureError, createRecorder } from '@orkestrel/test'
 import {
 	computeDrafterLayout,
 	createBackbone,
 	createGraphicsDrafter,
+	createSampler,
 	digestBytes,
+	FORWARD_CHUNK,
 	GraphicsDrafter,
 	isInferError,
+	MEMORY_PAGE,
 	MemorySource,
 	readDrafterArchitecture,
 	readGGUFHeader,
 	SerialExecutor,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { buildTinyDrafterFile, buildTinyHybridBase, TINY_HYBRID_LIMIT } from '../../../setup.js'
+import {
+	buildDrafterStates,
+	buildTinyDrafterFile,
+	buildTinyHybridBase,
+	stageNothing,
+	TINY_HYBRID_ARCHITECTURE,
+	TINY_HYBRID_LIMIT,
+} from '../../../setup.js'
 
 describe('GraphicsDrafter', () => {
 	it('refuses a mismatched options.device, invalid count, and short memory in the constructor with ARGUMENT', async () => {
@@ -92,5 +102,116 @@ describe('GraphicsDrafter', () => {
 			code: 'HOST',
 			context: { capability: 'navigator.gpu' },
 		})
+	})
+
+	it('chunks missing prefixes longer than FORWARD_CHUNK in propose and draft on a mock GPUDevice without overflowing state scratch', async () => {
+		const draft = buildTinyDrafterFile()
+		const header = readGGUFHeader(draft)
+		const architecture = readDrafterArchitecture(header.metadata)
+		const limit = FORWARD_CHUNK + 64
+		const weights = computeDrafterLayout(architecture, limit, header.tensors)
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const context = { memory, strict: true, architecture, limit }
+		const digest = await digestBytes(draft)
+		const base = await digestBytes(buildTinyHybridBase())
+
+		const tokenWriteBytes: number[] = []
+		const readSizes: number[] = []
+		const writes = createRecorder()
+		const limits = {
+			maxBufferSize: 2 ** 30,
+			maxStorageBufferBindingSize: 2 ** 30,
+			maxStorageBuffersPerShaderStage: 8,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const device = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: (
+						_buffer: unknown,
+						_offset: number,
+						data: ArrayBufferView | ArrayBuffer,
+						_dataOffset?: number,
+						size?: number,
+					) => {
+						writes.handler(data)
+						if (data instanceof Uint32Array) {
+							tokenWriteBytes.push(size ?? data.byteLength)
+						}
+					},
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+					mapAsync: async () => undefined,
+					getMappedRange: () => {
+						readSizes.push(descriptor.size)
+						return new ArrayBuffer(descriptor.size)
+					},
+					unmap: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: () => ({
+					getCompilationInfo: async () => ({ messages: [] }),
+				}),
+				createComputePipelineAsync: async () => ({}),
+				createCommandEncoder: () => ({
+					clearBuffer: () => undefined,
+					copyBufferToBuffer: () => undefined,
+					beginComputePass: () => ({
+						setPipeline: () => undefined,
+						setBindGroup: () => undefined,
+						dispatchWorkgroups: () => undefined,
+						end: () => undefined,
+					}),
+					finish: () => ({}),
+				}),
+				popErrorScope: async () => null,
+			},
+		)
+
+		const drafter: GraphicsDrafter = Reflect.construct(GraphicsDrafter, [
+			device,
+			{ context, weights, digest, base, count: 2 },
+		])
+		onTestFinished(() => drafter.destroy())
+
+		const promptLength = FORWARD_CHUNK + 24
+		const tokens = Array.from(
+			{ length: promptLength },
+			(_, i) => (i * 13 + 1) % TINY_HYBRID_ARCHITECTURE.vocabulary,
+		)
+		const states = buildDrafterStates(tokens.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 37)
+
+		const proposed = await drafter.propose(tokens, states)
+		expect(proposed).toHaveLength(2)
+		expect(tokenWriteBytes).toStrictEqual([4 * FORWARD_CHUNK, 4 * 24])
+		expect(readSizes).toHaveLength(1)
+		expect(readSizes[0]).toBeGreaterThanOrEqual(16)
+
+		tokenWriteBytes.length = 0
+		readSizes.length = 0
+		const reversedTokens = [...tokens].reverse()
+		const coupled = drafter.draft?.(reversedTokens, states, createSampler({ temperature: 0 }))
+		const proposals = await coupled
+		expect(proposals).toHaveLength(2)
+		expect(tokenWriteBytes).toStrictEqual([4 * FORWARD_CHUNK, 4 * 24, 4])
 	})
 })

@@ -815,7 +815,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { tokens, depth, check } = command
 		const { dimension, epsilon } = this.#context.architecture
 		const { activations, residual, normed } = this.#layout
-		const activeLimit = Math.min(this.#context.limit, FORWARD_CHUNK)
 		if (
 			depth > 0 &&
 			tokens.length > 0 &&
@@ -827,7 +826,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		if (
 			tokens.length === 0 ||
 			tokens.length > this.#context.limit ||
-			tokens.length <= activeLimit
+			tokens.length <= this.#chunk
 		) {
 			const { passes, spans } = planPasses(this.#input(tokens.length, 0, depth))
 			const [normOffset, normBuffer] = this.#resolveOutputNorm()
@@ -6269,7 +6268,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		) {
 			return { buffer: this.#batchSlotBuffer, retired: undefined }
 		}
-		const targetRows = Math.max(this.#batchRowCapacity, this.#context.limit, rows)
+		const targetRows = Math.max(
+			this.#batchRowCapacity,
+			Math.min(this.#context.limit, FORWARD_CHUNK),
+			rows,
+		)
 		const tailBytes = alignOffset(4 * (4 + 2 * targetRows + 4 * targetSlots), 16)
 		const totalBytes = targetSlots * slotBytes + tailBytes
 		if (totalBytes > this.#limits.buffer || totalBytes > this.#limits.binding) {

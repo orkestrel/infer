@@ -83,6 +83,7 @@ import {
 	FORWARD_PROGRAMS,
 	FRAME_SLICE_MS,
 	GGUF_BLOCKS,
+	PASS_BANK_CAP,
 	PASS_DECODE,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
@@ -137,7 +138,7 @@ import {
 	digestParameterPayload,
 	encodeCompactTensor,
 	fillAdapterDown,
-	planPasses,
+	planPassBanks,
 	quoteFaultText,
 	readBaseMatrix,
 	readDeviceLimits,
@@ -371,6 +372,42 @@ export class GraphicsBackward implements BackwardInterface {
 		this.#view = new Float32Array(resolved.context.memory.buffer)
 
 		const { architecture, limit, memory } = resolved.context
+		const banks = planPassBanks(resolved.weights, this.#limits, resolved.cap)
+		const attention = resolved.weights.blocks.some((block) => block.mixer === 'attention')
+		const rotaryBytes = attention ? 4 * limit * architecture.rotary : 0
+		if (rotaryBytes > 0) {
+			this.#checkBufferBound(rotaryBytes, 'rotary', true)
+		}
+		const lastBank = banks.at(-1)
+		const tailAligned =
+			lastBank === undefined
+				? 0
+				: alignOffset(lastBank.end - lastBank.start, this.#limits.alignment)
+		const bankCap = Math.min(resolved.cap ?? PASS_BANK_CAP, this.#limits.buffer)
+		const rotarySpill =
+			rotaryBytes > 0 && (lastBank === undefined || tailAligned + rotaryBytes > bankCap)
+		const bankSizes = banks.map((bank, index) =>
+			index === banks.length - 1
+				? rotarySpill
+					? alignOffset(bank.end - bank.start, 4)
+					: tailAligned + rotaryBytes
+				: alignOffset(bank.end - bank.start, 4),
+		)
+		const weightSizes = [...bankSizes, ...(rotarySpill ? [rotaryBytes] : [])]
+		const weightBufferCount = weightSizes.length
+		this.#banks = banks
+		this.#rotaryBuffer = rotarySpill
+			? banks.length === 0
+				? 1
+				: 11 + banks.length
+			: banks.length <= 1
+				? 1
+				: 10 + banks.length
+		this.#rotaryOffset = rotarySpill ? 0 : tailAligned
+		this.#weightBuffers = (weightBufferCount > 0 ? weightSizes : [16]).map((size) => {
+			this.#checkBufferBound(size, 'weights', false)
+			return createPassBuffer(device, size)
+		})
 		const planInput = {
 			architecture,
 			weights: resolved.weights,
@@ -381,29 +418,6 @@ export class GraphicsBackward implements BackwardInterface {
 			depth: 0,
 			...(resolved.cap === undefined ? {} : { cap: resolved.cap }),
 		}
-		const plan = planPasses(planInput)
-		const weightBufferCount = plan.buffers.length - 1
-		const rotarySpill = weightBufferCount > plan.banks.length
-		const lastBank = plan.banks.at(-1)
-		const tailAligned =
-			lastBank === undefined
-				? 0
-				: alignOffset(lastBank.end - lastBank.start, this.#limits.alignment)
-		this.#banks = plan.banks
-		this.#rotaryBuffer = rotarySpill
-			? plan.banks.length === 0
-				? 1
-				: 11 + plan.banks.length
-			: plan.banks.length <= 1
-				? 1
-				: 10 + plan.banks.length
-		this.#rotaryOffset = rotarySpill ? 0 : tailAligned
-		this.#weightBuffers = (
-			weightBufferCount > 0 ? plan.buffers.slice(1, 1 + weightBufferCount) : [16]
-		).map((size) => {
-			this.#checkBufferBound(size, 'weights')
-			return createPassBuffer(device, size)
-		})
 		const rawMemory = new Uint8Array(memory.buffer)
 		const uploadChunk = 64 * 1024 * 1024
 		for (const [bankIndex, bank] of this.#banks.entries()) {
@@ -2542,9 +2556,13 @@ export class GraphicsBackward implements BackwardInterface {
 		return bytes.map((raw) => new Float32Array(raw))
 	}
 
-	// Checks that a single GPUBuffer allocation respects both device limits and the 2 GiB ceiling.
-	#checkBufferBound(bytes: number, label: string): void {
-		const maxAllowed = Math.min(this.#limits.buffer, BACKWARD_LIMITS.bufferLimit)
+	// Checks that a single GPUBuffer allocation respects device limits (`limits.binding` for storage-bound buffers) and the 2 GiB ceiling.
+	#checkBufferBound(bytes: number, label: string, storageBound = true): void {
+		const maxAllowed = Math.min(
+			this.#limits.buffer,
+			BACKWARD_LIMITS.bufferLimit,
+			...(storageBound ? [this.#limits.binding] : []),
+		)
 		if (bytes > maxAllowed) {
 			throw new InferError(
 				`The WebGPU backward ${label} buffer needs ${bytes} bytes; the device ceiling is ${maxAllowed} bytes.`,
@@ -2556,10 +2574,30 @@ export class GraphicsBackward implements BackwardInterface {
 	// Allocates a checked storage GPUBuffer with COPY_SRC and COPY_DST usage.
 	#createStorageBuffer(bytes: number, label: string): GPUBuffer {
 		const size = Math.max(16, alignOffset(bytes, 4))
-		this.#checkBufferBound(size, label)
+		this.#checkBufferBound(size, label, true)
 		return this.#device.createBuffer({
 			size,
 			usage: WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination,
+		})
+	}
+
+	// Allocates a storage GPUBuffer (`STORAGE | COPY_SRC | COPY_DST`) larger than a single binding, accessed through sub-range slices `<= limits.binding`.
+	#createSlicedStorageBuffer(bytes: number, label: string): GPUBuffer {
+		const size = Math.max(16, alignOffset(bytes, 4))
+		this.#checkBufferBound(size, label, false)
+		return this.#device.createBuffer({
+			size,
+			usage: WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination,
+		})
+	}
+
+	// Allocates a checked copy-only GPUBuffer (`COPY_SRC | COPY_DST`), bounded by `limits.buffer` rather than `limits.binding`.
+	#createCopyBuffer(bytes: number, label: string): GPUBuffer {
+		const size = Math.max(16, alignOffset(bytes, 4))
+		this.#checkBufferBound(size, label, false)
+		return this.#device.createBuffer({
+			size,
+			usage: WGSL_USAGE.source | WGSL_USAGE.destination,
 		})
 	}
 
@@ -2980,8 +3018,10 @@ export class GraphicsBackward implements BackwardInterface {
 			decoded.push({ key, values })
 			cursor += values.length
 		}
+		const overlayBytes = Math.max(16, alignOffset(cursor * 4, 4))
+		this.#checkBufferBound(overlayBytes, 'overlays', false)
 		this.#overlayBuf.destroy()
-		this.#overlayBuf = this.#createStorageBuffer(Math.max(16, cursor * 4), 'overlays')
+		this.#overlayBuf = this.#createSlicedStorageBuffer(overlayBytes, 'overlays')
 		this.#bindingCache.clear()
 		if (cursor > 0) {
 			const host = new Float32Array(cursor)
@@ -3499,6 +3539,48 @@ export class GraphicsBackward implements BackwardInterface {
 				})
 			: prev
 
+		const needEntryFloats = (layers + 1) * totalLen * dimension
+		const needDResFloats = totalLen * dimension
+		const deltaLayers = this.#weights.blocks.filter((b) => b.mixer === 'delta').length
+		const needBoundsFloats =
+			delta === undefined || deltaLayers === 0
+				? 0
+				: deltaLayers *
+					normalizedDeltaBatches *
+					segmentCount *
+					((CONVOLUTION_TAPS - 1) * deltaChannels + deltaMatLen)
+		const needTokens = Math.max(totalLen, tokensCapacity)
+		const numStrips = Math.ceil(vocabulary / layout.readout.strip)
+		const needScalars =
+			BACKWARD_LIMITS.scalarWords + layout.readout.batch * (4 + numStrips) + extraScalars
+
+		// Validate every storage/copy growth bound before destroying any existing buffer.
+		if (needWorkRealloc) {
+			this.#checkBufferBound(Math.max(16, alignOffset(layout.floats * 4, 4)), 'workspace', true)
+		}
+		if (this.#blockEntryBuf === undefined || this.#blockEntryFloats < needEntryFloats) {
+			this.#checkBufferBound(Math.max(16, alignOffset(needEntryFloats * 4, 4)), 'blockEntry', false)
+		}
+		if (this.#dResidualBuf === undefined || this.#dResidualFloats < needDResFloats) {
+			this.#checkBufferBound(Math.max(16, alignOffset(needDResFloats * 4, 4)), 'dResidual', true)
+		}
+		if (
+			needBoundsFloats > 0 &&
+			(this.#deltaBoundsBuf === undefined || this.#deltaBoundsFloats < needBoundsFloats)
+		) {
+			this.#checkBufferBound(
+				Math.max(16, alignOffset(needBoundsFloats * 4, 4)),
+				'deltaBounds',
+				false,
+			)
+		}
+		if (this.#tokensCapacity < needTokens) {
+			this.#checkBufferBound(Math.max(16, alignOffset(needTokens * 4, 4)), 'tokens', true)
+		}
+		if (this.#scalarCapacityFloats < needScalars) {
+			this.#checkBufferBound(Math.max(16, alignOffset(needScalars * 4, 4)), 'scalars', true)
+		}
+
 		if (needWorkRealloc) {
 			const wyScratch = this.#computeDeltaWyScratch(
 				normalizedDeltaBatches,
@@ -3516,43 +3598,29 @@ export class GraphicsBackward implements BackwardInterface {
 			this.#deltaWyScratchFloats = wyScratch.floats
 			this.#deltaWyScratchSlots = wyScratch.slots
 		}
-		const needEntryFloats = (layers + 1) * totalLen * dimension
 		if (this.#blockEntryBuf === undefined || this.#blockEntryFloats < needEntryFloats) {
 			this.#blockEntryBuf?.destroy()
-			this.#blockEntryBuf = this.#createStorageBuffer(needEntryFloats * 4, 'blockEntry')
+			this.#blockEntryBuf = this.#createSlicedStorageBuffer(needEntryFloats * 4, 'blockEntry')
 			this.#blockEntryFloats = needEntryFloats
 		}
-		const needDResFloats = totalLen * dimension
 		if (this.#dResidualBuf === undefined || this.#dResidualFloats < needDResFloats) {
 			this.#dResidualBuf?.destroy()
 			this.#dResidualBuf = this.#createStorageBuffer(needDResFloats * 4, 'dResidual')
 			this.#dResidualFloats = needDResFloats
 		}
-		const deltaLayers = this.#weights.blocks.filter((b) => b.mixer === 'delta').length
-		const needBoundsFloats =
-			delta === undefined || deltaLayers === 0
-				? 0
-				: deltaLayers *
-					normalizedDeltaBatches *
-					segmentCount *
-					((CONVOLUTION_TAPS - 1) * deltaChannels + deltaMatLen)
 		if (
 			needBoundsFloats > 0 &&
 			(this.#deltaBoundsBuf === undefined || this.#deltaBoundsFloats < needBoundsFloats)
 		) {
 			this.#deltaBoundsBuf?.destroy()
-			this.#deltaBoundsBuf = this.#createStorageBuffer(needBoundsFloats * 4, 'deltaBounds')
+			this.#deltaBoundsBuf = this.#createCopyBuffer(needBoundsFloats * 4, 'deltaBounds')
 			this.#deltaBoundsFloats = needBoundsFloats
 		}
-		const needTokens = Math.max(totalLen, tokensCapacity)
 		if (this.#tokensCapacity < needTokens) {
 			this.#tokensBuf.destroy()
 			this.#tokensCapacity = needTokens
 			this.#tokensBuf = this.#createStorageBuffer(this.#tokensCapacity * 4, 'tokens')
 		}
-		const numStrips = Math.ceil(vocabulary / layout.readout.strip)
-		const needScalars =
-			BACKWARD_LIMITS.scalarWords + layout.readout.batch * (4 + numStrips) + extraScalars
 		if (this.#scalarCapacityFloats < needScalars) {
 			this.#scalarBuf.destroy()
 			this.#scalarCapacityFloats = needScalars
@@ -3562,6 +3630,7 @@ export class GraphicsBackward implements BackwardInterface {
 			const cacheBytes = layout.readout.batch * vocabulary * 4
 			const maxAllowed = Math.min(
 				this.#limits.buffer,
+				this.#limits.binding,
 				BACKWARD_LIMITS.bufferLimit,
 				BACKWARD_LIMITS.readoutCacheCap,
 			)
@@ -7239,6 +7308,7 @@ export class GraphicsBackward implements BackwardInterface {
 			entryLayerByteEnd,
 			this.#limits,
 		)
+		this.#checkBufferBound(entryBinding.size, 'blockEntrySlice', true)
 		const entryFloatOff = entryRelByteOff / 4
 		const dResBinding: PassBinding | undefined =
 			this.#dResidualBuf === undefined

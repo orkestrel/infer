@@ -31418,10 +31418,11 @@ export function buildExpertFeedPasses(
 		count,
 		rank === 0 ? count : Math.min(count, Math.floor(room / (active * rank))),
 	)
+	const activeLimit = Math.min(limit, FORWARD_CHUNK)
 	const itemRuns = computeRowPasses(
 		0,
 		items,
-		Math.min(3 * limit, down.lora === undefined ? items : Math.floor(room / down.lora.rank)),
+		Math.min(3 * activeLimit, down.lora === undefined ? items : Math.floor(room / down.lora.rank)),
 	)
 	return [
 		buildNormalizePass(limits, state, ffnNormOff, {
