@@ -23,6 +23,7 @@ import {
 	importBase,
 	isParameterReading,
 	planPasses,
+	quantizeBase,
 	readDeviceLimits,
 	readFloatBits,
 	readShaderFeatures,
@@ -4568,5 +4569,297 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 		const eftOut = new Float32Array(await outBytes)
 		expect(eftOut[0]).toBe(1.0)
 		expect(eftOut[1]).toBe(tinySubUlp)
+	})
+
+	it.for([{ head: 32 }, { head: 48 }, { head: 64 }])(
+		'matches strict mode and KernelBackward across attendBwd Fast64 at head=$head under subgroups on and off',
+		async ({ head }) => {
+			const hidden = head * 2
+			const kv = head
+			const ffn = hidden * 2
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, hidden]],
+				['model.layers.0.input_layernorm.weight', [hidden]],
+				['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+				['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+				['model.layers.0.post_attention_layernorm.weight', [hidden]],
+				['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+				['model.norm.weight', [hidden]],
+			]
+			const baseBytes = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const count = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
+							name.endsWith('norm.weight') ? 1 + v / 120 : v / 96,
+						)
+						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: hidden,
+					intermediate_size: ffn,
+					num_attention_heads: 2,
+					num_key_value_heads: 1,
+					num_hidden_layers: 1,
+					max_position_embeddings: 256,
+				}),
+			)
+			const [cpuOpts, strictOpts, fastOpts, sharedOpts] = await Promise.all([
+				createBackboneOptions(baseBytes, 128),
+				createBackboneOptions(baseBytes, 128),
+				createBackboneOptions(baseBytes, 128),
+				createBackboneOptions(baseBytes, 128),
+			])
+			await Promise.all([
+				strictOpts.executor.destroy(),
+				fastOpts.executor.destroy(),
+				sharedOpts.executor.destroy(),
+			])
+			const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+			const [strictGpu, fastSubgroups, fastShared] = await Promise.all([
+				createGraphicsBackward({
+					context: { ...strictOpts.context, strict: true },
+					weights: strictOpts.weights,
+					languages: navigator.gpu.wgslLanguageFeatures,
+				}),
+				createGraphicsBackward({
+					context: { ...fastOpts.context, strict: false },
+					weights: fastOpts.weights,
+					languages: navigator.gpu.wgslLanguageFeatures,
+				}),
+				createGraphicsBackward({
+					context: { ...sharedOpts.context, strict: false },
+					weights: sharedOpts.weights,
+					features: { subgroups: false, f16: false },
+				}),
+			])
+			onTestFinished(async () => {
+				await Promise.all([
+					strictGpu.destroy(),
+					fastSubgroups.destroy(),
+					fastShared.destroy(),
+					cpu.destroy(),
+					cpuOpts.executor.destroy(),
+				])
+			})
+			const plan: TrainPlan = {
+				mode: 'section',
+				segment: 80,
+				section: {
+					layers: [0],
+					targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
+				},
+			}
+			await Promise.all([
+				cpu.configure(plan),
+				strictGpu.configure(plan),
+				fastSubgroups.configure(plan),
+				fastShared.configure(plan),
+			])
+			const spans: readonly TokenSpan[] = [
+				{
+					tokens: Uint32Array.from({ length: 128 }, (_, i) => (i * 13 + 3) % 64),
+					prompt: 8,
+				},
+				{
+					tokens: Uint32Array.from({ length: 128 }, (_, i) => (i * 17 + 9) % 64),
+					prompt: 12,
+				},
+			]
+			await Promise.all([cpu.zero(), strictGpu.zero(), fastSubgroups.zero(), fastShared.zero()])
+			const [cpuReads, strictReads, subReads, sharedReads] = await Promise.all([
+				cpu.batch(spans),
+				strictGpu.batch(spans),
+				fastSubgroups.batch(spans),
+				fastShared.batch(spans),
+			])
+			expect(subReads).toHaveLength(2)
+			expect(sharedReads).toHaveLength(2)
+			expect(Math.abs((subReads[0]?.loss ?? 0) - (cpuReads[0]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-4,
+			)
+			expect(Math.abs((sharedReads[0]?.loss ?? 0) - (cpuReads[0]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-4,
+			)
+			expect(Math.abs((subReads[1]?.loss ?? 0) - (strictReads[1]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-5,
+			)
+			const optStep: OptimizerStep = {
+				step: 1,
+				rate: 1e-2,
+				decay: 0,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			}
+			await Promise.all([
+				cpu.step(optStep),
+				strictGpu.step(optStep),
+				fastSubgroups.step(optStep),
+				fastShared.step(optStep),
+			])
+			const [cpuSnap, strictSnap, subSnap, sharedSnap] = await Promise.all([
+				cpu.snapshot(),
+				strictGpu.snapshot(),
+				fastSubgroups.snapshot(),
+				fastShared.snapshot(),
+			])
+			expect(subSnap).toHaveLength(cpuSnap.length)
+			expect(sharedSnap).toHaveLength(cpuSnap.length)
+			cpuSnap.forEach((c, i) => {
+				const st = requireValue(strictSnap[i], `strict snap[${i}]`)
+				const su = requireValue(subSnap[i], `subgroups snap[${i}]`)
+				const sh = requireValue(sharedSnap[i], `shared snap[${i}]`)
+				expect(compareVectors(st.first, su.first).cosine).toBeGreaterThanOrEqual(0.99999)
+				expect(compareVectors(st.first, su.first).maxDiff).toBeLessThanOrEqual(1e-5)
+				expect(compareVectors(st.first, sh.first).cosine).toBeGreaterThanOrEqual(0.99999)
+				expect(compareVectors(st.first, sh.first).maxDiff).toBeLessThanOrEqual(1e-5)
+				expect(compareVectors(c.first, su.first).cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(compareVectors(c.first, su.first).maxDiff).toBeLessThanOrEqual(1e-4)
+				expect(compareVectors(c.first, sh.first).cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(compareVectors(c.first, sh.first).maxDiff).toBeLessThanOrEqual(1e-4)
+				expect(compareVectors(c.values, su.values).cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(compareVectors(c.values, sh.values).cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(compareVectors(st.values, su.values).cosine).toBeGreaterThanOrEqual(0.99995)
+				expect(compareVectors(st.values, sh.values).cosine).toBeGreaterThanOrEqual(0.99995)
+			})
+		},
+	)
+
+	it('matches strict mode and KernelBackward across Q8_0 backward linear passes using wideMultiplyQ8_0 and tallTransposeQ8_0', async () => {
+		const hidden = 256
+		const kv = 128
+		const ffn = 512
+		const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+			['model.embed_tokens.weight', [264, hidden]],
+			['model.layers.0.input_layernorm.weight', [hidden]],
+			['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+			['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+			['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+			['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+			['model.layers.0.post_attention_layernorm.weight', [hidden]],
+			['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+			['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+			['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+			['model.norm.weight', [hidden]],
+		]
+		const f32Base = importBase(
+			buildFixtureSafetensors(
+				specs.map(([name, shape], index) => {
+					const count = shape.reduce((acc, dim) => acc * dim, 1)
+					const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
+						name.endsWith('norm.weight') ? 1 + v / 120 : v / 512,
+					)
+					return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+				}),
+			),
+			buildTokenizerJSON(),
+			buildConfigJSON({
+				hidden_size: hidden,
+				intermediate_size: ffn,
+				num_attention_heads: 4,
+				num_key_value_heads: 2,
+				num_hidden_layers: 1,
+				max_position_embeddings: 512,
+			}),
+		)
+		const q8Base = quantizeBase(f32Base, 'Q8_0')
+		const [cpuOpts, strictOpts, fastOpts] = await Promise.all([
+			createBackboneOptions(q8Base, 256),
+			createBackboneOptions(q8Base, 256),
+			createBackboneOptions(q8Base, 256),
+		])
+		await Promise.all([strictOpts.executor.destroy(), fastOpts.executor.destroy()])
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		const [strictGpu, fastGpu] = await Promise.all([
+			createGraphicsBackward({
+				context: { ...strictOpts.context, strict: true },
+				weights: strictOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			}),
+			createGraphicsBackward({
+				context: { ...fastOpts.context, strict: false },
+				weights: fastOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			}),
+		])
+		onTestFinished(async () => {
+			await Promise.all([
+				strictGpu.destroy(),
+				fastGpu.destroy(),
+				cpu.destroy(),
+				cpuOpts.executor.destroy(),
+			])
+		})
+		const plan: TrainPlan = {
+			mode: 'adapter',
+			segment: 256,
+			adapter: {
+				rank: 2,
+				alpha: 4,
+				targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_gate', 'ffn_up', 'ffn_down'],
+				seed: 19,
+			},
+		}
+		await Promise.all([cpu.configure(plan), strictGpu.configure(plan), fastGpu.configure(plan)])
+		const spans: readonly TokenSpan[] = Array.from({ length: 4 }, (_, b) => ({
+			tokens: Uint32Array.from({ length: 256 }, (__, i) => (i * 23 + b * 11 + 3) % 64),
+			prompt: 8,
+		}))
+		await Promise.all([cpu.zero(), strictGpu.zero(), fastGpu.zero()])
+		const [cpuReads, strictReads, fastReads] = await Promise.all([
+			cpu.batch(spans),
+			strictGpu.batch(spans),
+			fastGpu.batch(spans),
+		])
+		expect(fastReads).toHaveLength(4)
+		spans.forEach((_, b) => {
+			expect(Math.abs((fastReads[b]?.loss ?? 0) - (strictReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-5,
+			)
+			expect(Math.abs((fastReads[b]?.loss ?? 0) - (cpuReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-4,
+			)
+		})
+		const optStep: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		await Promise.all([cpu.step(optStep), strictGpu.step(optStep), fastGpu.step(optStep)])
+		const [cpuSnap, strictSnap, fastSnap] = await Promise.all([
+			cpu.snapshot(),
+			strictGpu.snapshot(),
+			fastGpu.snapshot(),
+		])
+		expect(fastSnap).toHaveLength(strictSnap.length)
+		cpuSnap.forEach((c, i) => {
+			const s = requireValue(strictSnap[i], `q8 strict snap[${i}]`)
+			const f = requireValue(fastSnap[i], `q8 fast snap[${i}]`)
+			expect(f.name).toBe(s.name)
+			const sfGrad = compareVectors(s.first, f.first)
+			expect(sfGrad.cosine, `${s.name} Q8_0 strict vs fast grad cos`).toBeGreaterThanOrEqual(
+				0.99999,
+			)
+			expect(sfGrad.maxDiff, `${s.name} Q8_0 strict vs fast grad maxDiff`).toBeLessThanOrEqual(1e-5)
+			const cfGrad = compareVectors(c.first, f.first)
+			expect(cfGrad.cosine, `${s.name} Q8_0 cpu vs fast grad cos`).toBeGreaterThanOrEqual(0.9999)
+			expect(cfGrad.maxDiff, `${s.name} Q8_0 cpu vs fast grad maxDiff`).toBeLessThanOrEqual(1e-4)
+			const sf = compareVectors(s.values, f.values)
+			expect(sf.cosine, `${s.name} Q8_0 strict vs fast cos`).toBeGreaterThanOrEqual(0.999)
+			const cf = compareVectors(c.values, f.values)
+			expect(cf.cosine, `${s.name} Q8_0 cpu vs fast cos`).toBeGreaterThanOrEqual(0.999)
+		})
 	})
 })

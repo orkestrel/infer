@@ -273,6 +273,65 @@ export function recordDevice(device: GPUDevice): DeviceRecord {
 }
 
 /**
+ * Wraps `createComputePipeline`, `createComputePipelineAsync`, and `createCommandEncoder` on a
+ * single `GPUDevice` instance to record the label of every compute pipeline actually dispatched
+ * through `setPipeline`, leaving prototypes and all other devices untouched.
+ *
+ * @param device - The device instance to instrument
+ * @returns A mutable set populated with dispatched pipeline/shader labels
+ */
+export function recordDispatchedPipelines(device: GPUDevice): Set<string> {
+	const dispatched = new Set<string>()
+	const labels = new WeakMap<GPUComputePipeline, string>()
+	const origCreateSync = device.createComputePipeline.bind(device)
+	const origCreateAsync = device.createComputePipelineAsync.bind(device)
+	const origCreateEncoder = device.createCommandEncoder.bind(device)
+	Object.defineProperty(device, 'createComputePipeline', {
+		configurable: true,
+		value: (descriptor: GPUComputePipelineDescriptor): GPUComputePipeline => {
+			const created = origCreateSync(descriptor)
+			const label = descriptor.label ?? descriptor.compute.module.label ?? ''
+			if (label.length > 0) labels.set(created, label)
+			return created
+		},
+	})
+	Object.defineProperty(device, 'createComputePipelineAsync', {
+		configurable: true,
+		value: async (descriptor: GPUComputePipelineDescriptor): Promise<GPUComputePipeline> => {
+			const created = await origCreateAsync(descriptor)
+			const label = descriptor.label ?? descriptor.compute.module.label ?? ''
+			if (label.length > 0) labels.set(created, label)
+			return created
+		},
+	})
+	Object.defineProperty(device, 'createCommandEncoder', {
+		configurable: true,
+		value: (descriptor?: GPUCommandEncoderDescriptor): GPUCommandEncoder => {
+			const encoder = origCreateEncoder(descriptor)
+			const origBeginComputePass = encoder.beginComputePass.bind(encoder)
+			Object.defineProperty(encoder, 'beginComputePass', {
+				configurable: true,
+				value: (passDesc?: GPUComputePassDescriptor): GPUComputePassEncoder => {
+					const pass = origBeginComputePass(passDesc)
+					const origSetPipeline = pass.setPipeline.bind(pass)
+					Object.defineProperty(pass, 'setPipeline', {
+						configurable: true,
+						value: (pipeline: GPUComputePipeline): void => {
+							const label = labels.get(pipeline)
+							if (label !== undefined) dispatched.add(label)
+							origSetPipeline(pipeline)
+						},
+					})
+					return pass
+				},
+			})
+			return encoder
+		},
+	})
+	return dispatched
+}
+
+/**
  * Resolves the `@orkestrel/wgsl` program selected by one pass dispatch.
  *
  * @param dispatch - Forward or backward pass dispatch descriptor

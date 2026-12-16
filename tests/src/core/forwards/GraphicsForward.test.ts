@@ -1,7 +1,10 @@
 import { captureError, createRecorder } from '@orkestrel/test'
 import { WGSL_USAGE } from '@orkestrel/wgsl'
+import type { BatchPage } from '@src/core'
 import {
 	Adapter,
+	computeCacheRowBytes,
+	computeMixers,
 	computePassAdapterLayout,
 	computeRotaryImage,
 	GraphicsForward,
@@ -728,5 +731,421 @@ describe('GraphicsForward', () => {
 			)
 			await forward.destroy()
 		}
+	})
+
+	it('dispatches lora.projectFast, addNorm.fast, and multiplyBitset.compact with select.bitset on sparse bitsets, falling back cleanly on zero and dense bitsets', async () => {
+		const options = await createBackboneOptions(
+			buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'Q8_0'),
+			32,
+		)
+		onTestFinished(() => options.executor.destroy())
+		const adapter = new Adapter({
+			digest: 'd'.repeat(64),
+			family: TINY_HYBRID_ARCHITECTURE.family,
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'attn_output'),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_gate'),
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 3, 'ffn_up'),
+			],
+		})
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const fastPipelines = new WeakMap<object, string>()
+		const fastDispatches: Array<{
+			readonly label: string
+			readonly groups: readonly [number, number, number]
+		}> = []
+		const fastDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+					mapAsync: async () => undefined,
+					getMappedRange: () => new ArrayBuffer(descriptor.size),
+					unmap: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => ({
+					label: descriptor.label ?? '',
+					getCompilationInfo: async () => ({ messages: [] }),
+				}),
+				createComputePipelineAsync: async (descriptor: {
+					readonly compute: { readonly module: { readonly label?: string } }
+				}) => {
+					const pipeline = {}
+					fastPipelines.set(pipeline, descriptor.compute.module.label ?? '')
+					return pipeline
+				},
+				createCommandEncoder: () => ({
+					beginComputePass: () => {
+						const state = { label: '' }
+						return {
+							setPipeline: (pipeline: object) => {
+								state.label = fastPipelines.get(pipeline) ?? ''
+							},
+							setBindGroup: () => undefined,
+							dispatchWorkgroups: (x: number, y = 1, z = 1) => {
+								fastDispatches.push({ label: state.label, groups: [x, y, z] })
+							},
+							end: () => undefined,
+						}
+					},
+					copyBufferToBuffer: () => undefined,
+					finish: () => ({}),
+				}),
+				popErrorScope: async () => null,
+			},
+		)
+		const fastForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			fastDevice,
+			{
+				context: { ...options.context, strict: false },
+				weights: options.weights,
+				adapter,
+			},
+		])
+		onTestFinished(() => fastForward.destroy())
+
+		const vocab = TINY_HYBRID_ARCHITECTURE.vocabulary
+		const words = Math.ceil(vocab / 32)
+		const sparseBitset = new Uint32Array(words)
+		sparseBitset[0] = 1
+		const zeroBitset = new Uint32Array(words)
+		const denseBitset = new Uint32Array(words).fill(0xffff_ffff)
+
+		// Warm cached decode path (past >= 1).
+		await fastForward.predict({ sequence: [1, 2], past: 0, check: stageNothing })
+		fastDispatches.length = 0
+		await fastForward.select({
+			sequence: [1, 2, 3],
+			past: 2,
+			limit: 4,
+			bitset: sparseBitset,
+			check: stageNothing,
+		})
+		const sparseCompact = fastDispatches.filter((d) => d.label === 'multiplyBitset.Q8_0.compact')
+		const sparseSelectBitset = fastDispatches.filter((d) => d.label === 'select.bitset')
+		expect(sparseCompact).toHaveLength(1)
+		expect(sparseCompact[0]?.groups).toStrictEqual([1, 1, 1])
+		expect(sparseSelectBitset).toHaveLength(1)
+		expect(fastDispatches.some((d) => d.label === 'lora.projectFast')).toBe(true)
+		expect(fastDispatches.some((d) => d.label === 'addNorm.fast')).toBe(true)
+
+		// Zero bitset falls back to multiplyBitset.main + select.bitset.
+		fastDispatches.length = 0
+		await fastForward.select({
+			sequence: [1, 2, 3],
+			past: 2,
+			limit: 4,
+			bitset: zeroBitset,
+			check: stageNothing,
+		})
+		expect(fastDispatches.filter((d) => d.label === 'multiplyBitset.Q8_0.compact')).toHaveLength(0)
+		expect(fastDispatches.filter((d) => d.label === 'multiplyBitset.Q8_0.main')).toHaveLength(1)
+		expect(fastDispatches.filter((d) => d.label === 'select.bitset')).toHaveLength(1)
+
+		// Dense bitset (>= totalGroups / 2) falls back to multiplyBitset.main + select.bitset.
+		fastDispatches.length = 0
+		await fastForward.select({
+			sequence: [1, 2, 3],
+			past: 2,
+			limit: 4,
+			bitset: denseBitset,
+			check: stageNothing,
+		})
+		expect(fastDispatches.filter((d) => d.label === 'multiplyBitset.Q8_0.compact')).toHaveLength(0)
+		expect(fastDispatches.filter((d) => d.label === 'multiplyBitset.Q8_0.main')).toHaveLength(1)
+		expect(fastDispatches.filter((d) => d.label === 'select.bitset')).toHaveLength(1)
+
+		// Strict mode must never compile or dispatch projectFast, addNorm.fast, or compact.
+		const strictLabels: string[] = []
+		const strictDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+					mapAsync: async () => undefined,
+					getMappedRange: () => new ArrayBuffer(descriptor.size),
+					unmap: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) strictLabels.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				createCommandEncoder: () => ({
+					beginComputePass: () => ({
+						setPipeline: () => undefined,
+						setBindGroup: () => undefined,
+						dispatchWorkgroups: () => undefined,
+						end: () => undefined,
+					}),
+					copyBufferToBuffer: () => undefined,
+					finish: () => ({}),
+				}),
+				popErrorScope: async () => null,
+			},
+		)
+		const strictForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			strictDevice,
+			{
+				context: { ...options.context, strict: true },
+				weights: options.weights,
+				adapter,
+			},
+		])
+		onTestFinished(() => strictForward.destroy())
+		await strictForward.warmup()
+		expect(strictLabels).not.toContain('lora.projectFast')
+		expect(strictLabels).not.toContain('addNorm.fast')
+		expect(strictLabels.some((label) => label.endsWith('.compact'))).toBe(false)
+	})
+
+	it('allocates Q8_0 slotted KV buffers and dispatches Q8_0 slot kernels when gated, keeping F32 fallback when strict or unaligned', async () => {
+		const limit = 32
+		const q8Arch = {
+			...TINY_MOE_ARCHITECTURE,
+			dimension: 64,
+			queries: 2,
+			groups: 2,
+			head: 32,
+			rotary: 32,
+			width: 64,
+		}
+		const q8Opts = await createBackboneOptions(
+			buildMoEBase({ architecture: q8Arch, format: 'Q8_0', seed: 13 }),
+			limit,
+		)
+		const tinyOpts = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(async () => {
+			await q8Opts.executor.destroy()
+			await tinyOpts.executor.destroy()
+		})
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const arch = q8Opts.context.architecture
+		const attnCount = computeMixers(arch).filter((m) => m === 'attention').length
+		const spanWidth = arch.groups * arch.head
+		const q8Stride = computeCacheRowBytes(spanWidth, 'Q8_0')
+		const f32Stride = computeCacheRowBytes(spanWidth, 'F32')
+
+		// Expected Q8_0 slot buffer size vs F32 slot buffer size for 1 slot.
+		const expectedQ8Attn = attnCount * 2 * limit * q8Stride
+		const expectedF32Attn = attnCount * 2 * limit * f32Stride
+		expect(q8Stride / f32Stride).toBeLessThanOrEqual(0.27)
+		expect(expectedQ8Attn).toBeLessThan(expectedF32Attn)
+
+		for (const strict of [false, true]) {
+			const compiled: string[] = []
+			const createdSizes: number[] = []
+			const device = Object.assign(
+				{
+					limits,
+					features: new Set<string>(),
+					lost: new Promise<never>(stageNothing),
+					queue: {
+						writeBuffer: () => undefined,
+						submit: () => undefined,
+						onSubmittedWorkDone: async () => undefined,
+					},
+					pushErrorScope: () => undefined,
+					destroy: () => undefined,
+				},
+				{
+					createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+						createdSizes.push(descriptor.size)
+						return {
+							size: descriptor.size,
+							usage: descriptor.usage,
+							destroy: () => undefined,
+							mapAsync: async () => undefined,
+							getMappedRange: () => new ArrayBuffer(descriptor.size),
+							unmap: () => undefined,
+						}
+					},
+					createBindGroupLayout: () => ({}),
+					createBindGroup: () => ({}),
+					createPipelineLayout: () => ({}),
+					createShaderModule: (descriptor: { readonly label?: string }) => {
+						if (descriptor.label !== undefined) compiled.push(descriptor.label)
+						return { getCompilationInfo: async () => ({ messages: [] }) }
+					},
+					createComputePipelineAsync: async () => ({}),
+					createCommandEncoder: () => ({
+						beginComputePass: () => ({
+							setPipeline: () => undefined,
+							setBindGroup: () => undefined,
+							dispatchWorkgroups: () => undefined,
+							end: () => undefined,
+						}),
+						clearBuffer: () => undefined,
+						copyBufferToBuffer: () => undefined,
+						finish: () => ({}),
+					}),
+					popErrorScope: async () => null,
+				},
+			)
+			const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+				device,
+				{
+					context: { ...q8Opts.context, strict },
+					weights: q8Opts.weights,
+				},
+			])
+			const page: BatchPage = {
+				id: 1,
+				format: 'Q8_0',
+				block: limit,
+				stride: q8Stride,
+				buffer: new ArrayBuffer(attnCount * 2 * limit * q8Stride),
+			}
+			await forward.batch({
+				spans: [
+					{
+						entries: [1, 2],
+						past: 0,
+						positions: [
+							[0, 0, 0],
+							[1, 1, 1],
+						],
+						pages: [page],
+						readout: true,
+					},
+				],
+				check: stageNothing,
+			})
+			await forward.destroy()
+			expect(compiled.includes('copy.slotsQ8_0')).toBe(!strict)
+			expect(compiled.includes('attend.slotsQ8_0Decode')).toBe(!strict)
+			expect(compiled.includes('copy.slots')).toBe(strict)
+			expect(compiled.includes('attend.slots')).toBe(strict)
+		}
+
+		// Tiny architecture (head = 8, spanWidth = 16) fails head % 32 === 0 and spanWidth % 64 === 0, so falls back to F32.
+		const tinyCompiled: string[] = []
+		const tinyDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: () => undefined,
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+					size: descriptor.size,
+					usage: descriptor.usage,
+					destroy: () => undefined,
+					mapAsync: async () => undefined,
+					getMappedRange: () => new ArrayBuffer(descriptor.size),
+					unmap: () => undefined,
+				}),
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: (descriptor: { readonly label?: string }) => {
+					if (descriptor.label !== undefined) tinyCompiled.push(descriptor.label)
+					return { getCompilationInfo: async () => ({ messages: [] }) }
+				},
+				createComputePipelineAsync: async () => ({}),
+				createCommandEncoder: () => ({
+					beginComputePass: () => ({
+						setPipeline: () => undefined,
+						setBindGroup: () => undefined,
+						dispatchWorkgroups: () => undefined,
+						end: () => undefined,
+					}),
+					clearBuffer: () => undefined,
+					copyBufferToBuffer: () => undefined,
+					finish: () => ({}),
+				}),
+				popErrorScope: async () => null,
+			},
+		)
+		const tinyForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			tinyDevice,
+			{ context: { ...tinyOpts.context, strict: false }, weights: tinyOpts.weights },
+		])
+		const tinySpan = tinyOpts.context.architecture.groups * tinyOpts.context.architecture.head
+		const tinyStride = computeCacheRowBytes(tinySpan, 'Q8_0')
+		const tinyAttn = computeMixers(tinyOpts.context.architecture).filter(
+			(m) => m === 'attention',
+		).length
+		await tinyForward.batch({
+			spans: [
+				{
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [
+						{
+							id: 1,
+							format: 'Q8_0',
+							block: limit,
+							stride: tinyStride,
+							buffer: new ArrayBuffer(tinyAttn * 2 * limit * tinyStride),
+						},
+					],
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		await tinyForward.destroy()
+		expect(tinyCompiled).not.toContain('copy.slotsQ8_0')
+		expect(tinyCompiled).toContain('copy.slots')
 	})
 })

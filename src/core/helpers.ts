@@ -396,6 +396,7 @@ import {
 	MULTIPLY_LOCALS,
 	PASS_BANK_CAP,
 	PASS_DECODE,
+	PASS_FAST_MASKS,
 	PASS_GEMM_MIN,
 	PASS_GEMM_TILE,
 	PASS_SKINNY_RANK,
@@ -28194,6 +28195,31 @@ export function computePassGroups(
 }
 
 /**
+ * Checks whether a pass's weight offset, scale offset, and column count satisfy the alignment
+ * bitmasks required by `PASS_FAST_MASKS[format]` for vectorized WGSL execution.
+ *
+ * @param format - The weight matrix format
+ * @param weights - The weight byte offset or bitwise OR of combined weight offsets/strides
+ * @param scales - The scale byte offset or bitwise OR of combined scale offsets/pitches
+ * @param columns - The matrix column count (must be positive)
+ * @returns `true` when `columns > 0` and all masked bits are zero
+ *
+ * @example
+ * ```ts
+ * matchesPassAlignment('Q8_0', 0, 0, 64) // true
+ * ```
+ */
+export function matchesPassAlignment(
+	format: WeightFormat,
+	weights: number,
+	scales: number,
+	columns: number,
+): boolean {
+	const [wMask, sMask, cMask] = PASS_FAST_MASKS[format]
+	return columns > 0 && (weights & wMask) === 0 && (scales & sMask) === 0 && (columns & cMask) === 0
+}
+
+/**
  * Builds the storage binding that holds a byte range of one device buffer, its offset rounded down to
  * the device's alignment, and the range's byte offset within it.
  *
@@ -37220,14 +37246,17 @@ export function resolveSkinnyPass(
  * @remarks
  * A `multiply` pass runs `fast`, `gate`, or `gateFast` by its optional ninth parameter (`1`, `2`,
  * or `3`) or else `decode` below `PASS_GEMM_MIN` activation rows, `tile32` below `PASS_GEMM_TILE`,
- * and `tile` from there, its row count read from parameter 7; a `transpose` pass runs `decode`
+ * and `tile` from there, its row count read from parameter 7; a `multiplyBitset` pass runs `main`
+ * or `compact` by its tenth parameter (`0` or `1`); a `transpose` pass runs `decode`
  * below `PASS_GEMM_MIN` rows, `tile32` below `PASS_GEMM_TILE`, and `tile` from there, its count
  * read from index 8; an `embed` pass runs
  * `main`; an `expert` pass runs `main`, `gradient`, `fast`, or `tile32` by its sixteenth parameter
  * (0, 1, 2, or 3); an `expertGate` pass runs `main`, `fast`, or `tile32` by its nineteenth
  * parameter (0, 1, or 2); an `expertBucket` pass runs `main`; a `route` pass runs `main`,
- * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `project` when its first
- * parameter is 0 and `accumulate` otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`,
+ * `tally`, or `combined` by its thirteenth parameter; a `lora` pass runs `accumulate` when its
+ * first parameter is 1, `projectFast` when its first parameter is 0 and its eleventh parameter is 1,
+ * and `project` otherwise; an `addNorm` pass runs `fast` when its tenth parameter is 1 and `main`
+ * otherwise; a `select` pass runs `argmax1`, `argmax2`, `topk1`,
  * `topk2`, `mask`, or `bitset` by its first parameter (0, 1, 2, 3, 4, or 5); an `adamw` pass runs
  * `norm`, `reduce`, or `update` by its first parameter; a `rotate` pass runs `main`, `inverse`, or
  * `shift` by its optional tenth parameter; `copy`, `attend`, and `recur` run `slot` when given
@@ -37235,9 +37264,11 @@ export function resolveSkinnyPass(
  * when `bindings.length > 2` and `main` otherwise; a trailing `slots` selector word of 1 (index 6
  * on `copy`, 15 on `attend`, 7 on `convolve`, and 11 on `recur`) selects the batched `slots` entry
  * before the binding count is read, an `attend` pass whose `fast` word at index 14 is also 1 runs
- * `slotsFast`, a `copy` pass with index 6 equal to 2 runs `slotsF16`, an `attend` pass with index
- * 15 equal to 2 runs `slotsF16Fast` (or `slotsF16Decode` when index 14 is 2), an `attend` pass
- * with index 15 equal to 1 and index 14 equal to 2 runs `slotsDecode`, and a `multiplyLora` pass
+ * `slotsFast`, a `copy` pass with index 6 equal to 2 or 3 runs `slotsF16` or `slotsQ8_0`, an
+ * `attend` pass with index 15 equal to 2 runs `slotsF16Fast` (or `slotsF16Decode` when index 14
+ * is 2), an `attend` pass with index 15 equal to 3 runs `slotsQ8_0Fast` (or `slotsQ8_0Decode` when
+ * index 14 is 2), an `attend` pass with index 15 equal to 1 and index 14 equal to 2 runs
+ * `slotsDecode`, and a `multiplyLora` pass
  * runs `fast1`, `fast`, `gateFast1`, or `gateFast` (or `q4kFast1`, `q4kFast`, `q4kGateFast1`, or
  * `q4kGateFast` when `format` is `Q4_K`) by its twenty-eighth parameter (0, 1, 2, or 3); every other pass runs `main`. The selection holds `format`
  * exactly when the program is a `PassFamily` member. Thrown with the `ARGUMENT` code when a
@@ -37267,7 +37298,9 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 				context: { program },
 			})
 		}
-		if (program === 'multiplyBitset') return { program, entry: 'main', format }
+		if (program === 'multiplyBitset') {
+			return { program, entry: (parameters[9] ?? 0) === 1 ? 'compact' : 'main', format }
+		}
 		if (program === 'multiply') {
 			const mode = parameters[8] ?? 0
 			const count = parameters[7] ?? 0
@@ -37304,7 +37337,11 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		return { program, entry: mode === 1 ? 'tally' : mode === 2 ? 'combined' : 'main' }
 	}
 	if (program === 'lora') {
-		return { program, entry: (parameters[0] ?? 0) === 0 ? 'project' : 'accumulate' }
+		if ((parameters[0] ?? 0) === 1) return { program, entry: 'accumulate' }
+		return { program, entry: (parameters[10] ?? 0) === 1 ? 'projectFast' : 'project' }
+	}
+	if (program === 'addNorm') {
+		return { program, entry: (parameters[9] ?? 0) === 1 ? 'fast' : 'main' }
 	}
 	if (program === 'select') {
 		const mode = parameters[0] ?? 0
@@ -37350,11 +37387,15 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
 		const mode = parameters[6] ?? 0
 		if (mode === 1) return { program, entry: 'slots' }
 		if (mode === 2) return { program, entry: 'slotsF16' }
+		if (mode === 3) return { program, entry: 'slotsQ8_0' }
 		return { program, entry: dispatch.bindings.length > 1 ? 'slot' : 'main' }
 	}
 	if (program === 'attend') {
 		const mode = parameters[15] ?? 0
 		const variant = parameters[14] ?? 0
+		if (mode === 3) {
+			return { program, entry: variant === 2 ? 'slotsQ8_0Decode' : 'slotsQ8_0Fast' }
+		}
 		if (mode === 2) {
 			return { program, entry: variant === 2 ? 'slotsF16Decode' : 'slotsF16Fast' }
 		}
@@ -37410,9 +37451,11 @@ export function resolvePassProgram(dispatch: PassDispatch): PassSelection {
  * and `copy.slots` batched passes never fuse). When `options.strict` is `false`, also promotes
  * eligible passes to `multiply.fast` and `multiply.gateFast` (including up to `16` activation rows
  * on `F32`, `BF16`, `Q8_0`, `Q4_K`, and `Q6_K`), `expert.fast`, `expertGate.fast`, `attend.decode` /
- * `attend.slotsDecode` / `attend.slotsF16Decode`
- * (for short-window passes with `1 <= count <= 8` and `width <= 256`, even `width` for `F16`),
- * `attend.fast`/`attend.slotFast`, `attend.slotsFast`, and `routeFused` (requiring
+ * `attend.slotsDecode` / `attend.slotsF16Decode` / `attend.slotsQ8_0Decode`
+ * (for short-window passes with `1 <= count <= 8` and `width <= 256`, even `width` for `F16` and
+ * 32-aligned `width` for `Q8_0`),
+ * `attend.fast`/`attend.slotFast`, `attend.slotsFast`, `addNorm.fast` (when `width % 4 === 0`),
+ * `lora.projectFast` (when `columns % 4 === 0`), and `routeFused` (requiring
  * format-specific weight, scale, and span alignment and block or column divisibility). Never
  * fuses past LoRA dispatches or across submission boundaries. An `expertBucket` pass, an `expert`
  * pass whose selector word at index 15 is 3 (`tile32`), and an `expertGate` pass whose selector
@@ -37433,16 +37476,6 @@ export function fusePasses(
 	options: PassFuseOptions,
 ): readonly PassDispatch[] {
 	const { limits, strict } = options
-	const fastMasks: Readonly<
-		Record<WeightFormat, readonly [weightMask: number, scaleMask: number, colMask: number]>
-	> = {
-		F32: [3, 0, 0],
-		BF16: [3, 0, 1],
-		Q8_0: [3, 1, 31],
-		Q5_0: [1, 0, 31],
-		Q4_K: [3, 0, 255],
-		Q6_K: [1, 0, 255],
-	}
 	const output: PassDispatch[] = []
 	const cursor = [0]
 	for (const _ of passes) {
@@ -37517,7 +37550,10 @@ export function fusePasses(
 					program: 'addNorm',
 					bindings: p2.bindings,
 					groups: computePassGroups(nCount, limits),
-					parameters: [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, fScale, 1],
+					parameters:
+						!strict && nWidth % 4 === 0
+							? [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, fScale, 1, 1]
+							: [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, fScale, 1],
 				})
 				cursor[0] = i + 3
 				continue
@@ -37557,7 +37593,10 @@ export function fusePasses(
 					program: 'addNorm',
 					bindings: p1.bindings,
 					groups: computePassGroups(nCount, limits),
-					parameters: [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, 0, 0],
+					parameters:
+						!strict && nWidth % 4 === 0
+							? [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, 0, 0, 1]
+							: [aBase, aSrc, nDst, nCount, nWidth, nGain, nEps, 0, 0],
 				})
 				cursor[0] = i + 2
 				continue
@@ -37802,9 +37841,7 @@ export function fusePasses(
 			const gDst = p1.parameters[1] ?? 0
 			const gWidth = p1.parameters[2] ?? 0
 			const gCount = p1.parameters[3] ?? 0
-			const [wMask, sMask, cMask] = fastMasks[p0.format]
-			const aligned =
-				cols > 0 && (wOff & wMask) === 0 && (sOff & sMask) === 0 && (cols & cMask) === 0
+			const aligned = matchesPassAlignment(p0.format, wOff, sOff, cols)
 			const fastBatchFormat =
 				p0.format === 'F32' ||
 				p0.format === 'Q8_0' ||
@@ -37898,13 +37935,14 @@ export function fusePasses(
 				gDstStride === 2 * gateWidth &&
 				p1.parameters[12] === 2 * gateWidth
 			) {
-				const [wMask, sMask, cMask] = fastMasks[p0.format]
 				const fast =
 					!strict &&
-					cols > 0 &&
-					((gWOff | uWOff | gSpan | uSpan) & wMask) === 0 &&
-					((gSOff | uSOff | gPitch | uPitch) & sMask) === 0 &&
-					(cols & cMask) === 0
+					matchesPassAlignment(
+						p0.format,
+						gWOff | uWOff | gSpan | uSpan,
+						gSOff | uSOff | gPitch | uPitch,
+						cols,
+					)
 				const fusedBindings =
 					p0.format === 'Q8_0' && gScaleBind !== undefined && uScaleBind !== undefined
 						? [stateBind, gWeightBind, gScaleBind, uWeightBind, uScaleBind]
@@ -38059,17 +38097,13 @@ export function fusePasses(
 			const sOff = p0.parameters[1] ?? 0
 			const rows = p0.parameters[2] ?? 0
 			const cols = p0.parameters[3] ?? 0
-			const [wMask, sMask, cMask] = fastMasks[p0.format]
 			const fastOk =
 				(p0.format === 'F32' ||
 					p0.format === 'Q4_K' ||
 					p0.format === 'Q6_K' ||
 					p0.format === 'Q8_0' ||
 					p0.format === 'BF16') &&
-				cols > 0 &&
-				(wOff & wMask) === 0 &&
-				(sOff & sMask) === 0 &&
-				(cols & cMask) === 0
+				matchesPassAlignment(p0.format, wOff, sOff, cols)
 			if (fastOk) {
 				output.push({
 					...p0,
@@ -38104,12 +38138,7 @@ export function fusePasses(
 			const span = p0.parameters[2] ?? 0
 			const pitch = p0.parameters[3] ?? 0
 			const cols = p0.parameters[6] ?? 0
-			const [wMask, sMask, cMask] = fastMasks[p0.format]
-			const fastOk =
-				cols > 0 &&
-				((wOff | span) & wMask) === 0 &&
-				((sOff | pitch) & sMask) === 0 &&
-				(cols & cMask) === 0
+			const fastOk = matchesPassAlignment(p0.format, wOff | span, sOff | pitch, cols)
 			if (fastOk) {
 				output.push({
 					...p0,
@@ -38170,6 +38199,15 @@ export function fusePasses(
 				cursor[0] = i + 1
 				continue
 			}
+			if (mode === 3 && (variant === 0 || variant === 1) && decodeWindow && (width & 31) === 0) {
+				output.push({
+					...p0,
+					groups: computePassGroups(count * heads, limits),
+					parameters: [...p0.parameters.slice(0, 14), 2, 3],
+				})
+				cursor[0] = i + 1
+				continue
+			}
 			if (variant === 0) {
 				const ratio = Math.max(1, p0.parameters[11] ?? 1)
 				const kvGroups = Math.ceil(heads / ratio)
@@ -38177,6 +38215,62 @@ export function fusePasses(
 					...p0,
 					groups: computePassGroups(count * kvGroups, limits),
 					parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
+				})
+				cursor[0] = i + 1
+				continue
+			}
+		}
+		if (
+			!strict &&
+			p0.program === 'addNorm' &&
+			(p0.parameters[9] ?? 0) === 0 &&
+			(p0.parameters[4] ?? 0) > 0 &&
+			(p0.parameters[4] ?? 0) % 4 === 0
+		) {
+			output.push({
+				...p0,
+				parameters: [
+					p0.parameters[0] ?? 0,
+					p0.parameters[1] ?? 0,
+					p0.parameters[2] ?? 0,
+					p0.parameters[3] ?? 0,
+					p0.parameters[4] ?? 0,
+					p0.parameters[5] ?? 0,
+					p0.parameters[6] ?? 0,
+					p0.parameters[7] ?? 0,
+					p0.parameters[8] ?? 0,
+					1,
+				],
+			})
+			cursor[0] = i + 1
+			continue
+		}
+		if (
+			!strict &&
+			p0.program === 'lora' &&
+			(p0.parameters[0] ?? 0) === 0 &&
+			(p0.parameters[10] ?? 0) === 0
+		) {
+			const cols = p0.parameters[6] ?? 0
+			const rank = p0.parameters[7] ?? 0
+			const count = p0.parameters[8] ?? 0
+			if (cols > 0 && cols % 4 === 0 && rank > 0 && count > 0) {
+				output.push({
+					...p0,
+					groups: computePassGroups(count * Math.ceil(rank / 8), limits),
+					parameters: [
+						0,
+						p0.parameters[1] ?? 0,
+						p0.parameters[2] ?? 0,
+						p0.parameters[3] ?? 0,
+						p0.parameters[4] ?? 0,
+						p0.parameters[5] ?? 0,
+						cols,
+						rank,
+						count,
+						p0.parameters[9] ?? 0,
+						1,
+					],
 				})
 				cursor[0] = i + 1
 				continue
@@ -38195,7 +38289,8 @@ export function fusePasses(
  *
  * @remarks
  * A parameter past the struct's last member is dropped, so the selector word a `rotate`, `route`,
- * `attend`, or `expert` pass carries at index 9, 12, 14, or 15 never reaches its uniform block,
+ * `attend`, `expert`, `addNorm`, `multiplyBitset`, or `lora` pass carries at index 9, 12, 14, 15,
+ * 9, 9, or 10 never reaches its uniform block,
  * and neither does the trailing `slots` word of a `copy` (index 6), `attend` (index 15),
  * `convolve` (index 7), or `recur` (index 11) pass.
  *

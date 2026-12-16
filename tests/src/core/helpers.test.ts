@@ -48,6 +48,7 @@ import {
 	buildRunCommands,
 	buildSelectPasses,
 	buildTransposePasses,
+	matchesPassAlignment,
 	computeDecay,
 	computePassSectionLayout,
 	computeRowScale,
@@ -578,6 +579,7 @@ import {
 	STACKED_TARGETS,
 	buildPassValues,
 	PASS_SHAPES,
+	computeCacheRowBytes,
 	writeCacheRow,
 	readCacheRow,
 	WASM_SIMD,
@@ -17186,6 +17188,131 @@ describe('fusePasses', () => {
 		expect(resolvePassProgram(slotted)).toStrictEqual({ program: 'attend', entry: 'slotFast' })
 	})
 
+	it('promotes eligible addNorm passes to fast when non-strict and width divides by 4, keeping strict and unaligned widths on main', () => {
+		const raw: PassDispatch[] = [
+			{ program: 'add', bindings: [state], groups: [1, 1, 1], parameters: [0, 128, 64] },
+			{
+				program: 'normalize',
+				bindings: [state, gain],
+				groups: [1, 1, 1],
+				parameters: [0, 64, 64, 128, 64, 64, 1, 1, 64, 16, 0x3727c5ac],
+			},
+		]
+		const fastFused = fusePasses(raw, { limits: PASS_LIMITS, strict: false })
+		expect(resolvePassProgram(requireValue(fastFused[0]))).toStrictEqual({
+			program: 'addNorm',
+			entry: 'fast',
+		})
+		const strictFused = fusePasses(raw, { limits: PASS_LIMITS, strict: true })
+		expect(resolvePassProgram(requireValue(strictFused[0]))).toStrictEqual({
+			program: 'addNorm',
+			entry: 'main',
+		})
+		const oddStandalone: PassDispatch = {
+			program: 'addNorm',
+			bindings: [state, gain],
+			groups: [1, 1, 1],
+			parameters: [0, 128, 256, 1, 66, 16, 0x3727c5ac, 0, 0],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([oddStandalone], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'addNorm', entry: 'main' })
+		const evenStandalone: PassDispatch = {
+			...oddStandalone,
+			parameters: [0, 128, 256, 1, 64, 16, 0x3727c5ac, 0, 0],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([evenStandalone], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'addNorm', entry: 'fast' })
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([evenStandalone], { limits: PASS_LIMITS, strict: true })[0]),
+			),
+		).toStrictEqual({ program: 'addNorm', entry: 'main' })
+	})
+
+	it('promotes lora.project to projectFast when non-strict and columns divide by 4, leaving parameters[0] and accumulate untouched', () => {
+		const adapter = { buffer: 2, offset: 0, size: 4096 }
+		const proj: PassDispatch = {
+			program: 'lora',
+			bindings: [state, adapter],
+			groups: [16, 1, 1],
+			parameters: [0, 0, 1024, 64, 128, 256, 128, 16, 2, 0],
+		}
+		const acc: PassDispatch = {
+			program: 'lora',
+			bindings: [state, adapter],
+			groups: [8, 1, 1],
+			parameters: [1, 2048, 1024, 64, 256, 256, 128, 16, 2, 0x3f800000],
+		}
+		const oddProj: PassDispatch = {
+			...proj,
+			parameters: [0, 0, 1024, 64, 130, 256, 130, 16, 2, 0],
+		}
+		const fastOut = fusePasses([proj, acc], { limits: PASS_LIMITS, strict: false })
+		const fastProj = requireValue(fastOut[0])
+		const fastAcc = requireValue(fastOut[1])
+		expect(fastProj.parameters[0]).toBe(0)
+		expect(fastProj.parameters[10]).toBe(1)
+		expect(fastProj.groups).toStrictEqual([4, 1, 1])
+		expect(resolvePassProgram(fastProj)).toStrictEqual({ program: 'lora', entry: 'projectFast' })
+		expect(resolvePassProgram(fastAcc)).toStrictEqual({ program: 'lora', entry: 'accumulate' })
+		expect(fastAcc.parameters).toStrictEqual(acc.parameters)
+
+		const strictOut = fusePasses([proj, acc], { limits: PASS_LIMITS, strict: true })
+		expect(resolvePassProgram(requireValue(strictOut[0]))).toStrictEqual({
+			program: 'lora',
+			entry: 'project',
+		})
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([oddProj], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'lora', entry: 'project' })
+	})
+
+	it('promotes attend.slotsQ8_0 (mode 3) to slotsQ8_0Decode for short 32-aligned decode windows and slotsQ8_0Fast otherwise', () => {
+		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
+		const shortQ8: PassDispatch = {
+			program: 'attend',
+			bindings: [state, slotCache],
+			groups: [2, 1, 1],
+			parameters: [0, 64, 64, 128, 192, 136, 512, 64, 1, 4, 8, 4, 256, 1, 1, 3],
+		}
+		const decodedQ8 = requireValue(fusePasses([shortQ8], { limits: PASS_LIMITS, strict: false })[0])
+		expect(resolvePassProgram(decodedQ8)).toStrictEqual({
+			program: 'attend',
+			entry: 'slotsQ8_0Decode',
+		})
+		expect(decodedQ8.groups).toStrictEqual([32, 1, 1])
+		expect(decodedQ8.parameters[14]).toBe(2)
+		expect(decodedQ8.parameters[15]).toBe(3)
+
+		const longQ8: PassDispatch = {
+			...shortQ8,
+			parameters: [0, 64, 64, 128, 192, 136, 512, 64, 1, 12, 8, 4, 256, 1, 0, 3],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([longQ8], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'attend', entry: 'slotsQ8_0Fast' })
+
+		const unalignedQ8: PassDispatch = {
+			...shortQ8,
+			parameters: [0, 64, 64, 128, 192, 136, 512, 64, 1, 4, 8, 4, 48, 1, 1, 3],
+		}
+		expect(
+			resolvePassProgram(
+				requireValue(fusePasses([unalignedQ8], { limits: PASS_LIMITS, strict: false })[0]),
+			),
+		).toStrictEqual({ program: 'attend', entry: 'slotsQ8_0Fast' })
+	})
+
 	it('passes convolve.slots and recur.slots through unchanged under strict true and strict false', () => {
 		const passes: PassDispatch[] = [
 			{
@@ -17210,6 +17337,17 @@ describe('fusePasses', () => {
 				expect(resolvePassProgram(kept)).toStrictEqual({ program: pass.program, entry: 'slots' })
 			}
 		}
+	})
+})
+
+describe('computeCacheRowBytes', () => {
+	it('computes 68-byte (17 u32 word) Q8_0 rows per 64-value pair at <= 0.27x F32 bytes', () => {
+		expect(computeCacheRowBytes(64, 'Q8_0')).toBe(68)
+		expect(computeCacheRowBytes(64, 'Q8_0') % 4).toBe(0)
+		expect(computeCacheRowBytes(512, 'Q8_0')).toBe(544)
+		expect(
+			computeCacheRowBytes(512, 'Q8_0') / computeCacheRowBytes(512, 'F32'),
+		).toBeLessThanOrEqual(0.27)
 	})
 })
 
@@ -21059,5 +21197,26 @@ describe('control-token safety helpers (H2b)', () => {
 				Float32Array.of(0),
 			),
 		).toThrow('matching compensation length')
+	})
+
+	it('checks fast-kernel offset and column alignment via matchesPassAlignment across all formats', () => {
+		expect(matchesPassAlignment('F32', 4, 0, 1)).toBe(true)
+		expect(matchesPassAlignment('F32', 2, 0, 4)).toBe(false)
+		expect(matchesPassAlignment('BF16', 4, 0, 2)).toBe(true)
+		expect(matchesPassAlignment('BF16', 4, 0, 3)).toBe(false)
+		expect(matchesPassAlignment('Q8_0', 4, 2, 32)).toBe(true)
+		expect(matchesPassAlignment('Q8_0', 2, 2, 32)).toBe(false)
+		expect(matchesPassAlignment('Q8_0', 4, 1, 32)).toBe(false)
+		expect(matchesPassAlignment('Q8_0', 4, 2, 30)).toBe(false)
+		expect(matchesPassAlignment('Q5_0', 2, 0, 32)).toBe(true)
+		expect(matchesPassAlignment('Q5_0', 1, 0, 32)).toBe(false)
+		expect(matchesPassAlignment('Q4_K', 4, 0, 256)).toBe(true)
+		expect(matchesPassAlignment('Q4_K', 2, 0, 256)).toBe(false)
+		expect(matchesPassAlignment('Q6_K', 2, 0, 256)).toBe(true)
+		expect(matchesPassAlignment('Q6_K', 2, 0, 128)).toBe(false)
+		expect(matchesPassAlignment('Q8_0', 0 | 4, 0 | 2, 64)).toBe(true)
+		expect(matchesPassAlignment('Q8_0', 0 | 2, 0 | 2, 64)).toBe(false)
+		expect(matchesPassAlignment('F32', 0, 0, 0)).toBe(false)
+		expect(matchesPassAlignment('F32', 0, 0, -4)).toBe(false)
 	})
 })

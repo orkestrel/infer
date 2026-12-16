@@ -24359,3 +24359,56 @@ export function packDiffuserTensorForTest(
 	}
 	return { name, context, weights, tensor }
 }
+
+/**
+ * Builds a synthetic Llama GQA checkpoint (`head = 32`, `queries = 4`, `groups = 2`,
+ * `spanWidth = 64`) that satisfies the `Q8_0` slotted KV alignment gate (`head % 32 === 0` and
+ * `spanWidth % 64 === 0`) across normal, zero-K/V, or extreme-magnitude K/V weights.
+ *
+ * @param mode - Weight initialization profile for `k_proj` and `v_proj`
+ * @returns The imported GGUF model bytes
+ */
+export function buildQ8SlotTestBase(
+	mode: 'normal' | 'zeroKV' | 'extremeKV',
+): Uint8Array<ArrayBuffer> {
+	const hidden = 128
+	const kv = 64
+	const ffn = 256
+	const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+		['model.embed_tokens.weight', [264, hidden]],
+		['model.layers.0.input_layernorm.weight', [hidden]],
+		['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+		['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+		['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+		['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+		['model.layers.0.post_attention_layernorm.weight', [hidden]],
+		['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+		['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+		['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+		['model.norm.weight', [hidden]],
+	]
+	return importBase(
+		buildFixtureSafetensors(
+			specs.map(([name, shape], index) => {
+				const count = shape.reduce((acc, dim) => acc * dim, 1)
+				const isKV = name.includes('k_proj.weight') || name.includes('v_proj.weight')
+				const vals = Float32Array.from(buildFixtureValues(index, count), (v) => {
+					if (name.endsWith('norm.weight')) return 1 + v / 120
+					if (isKV && mode === 'zeroKV') return 0
+					if (isKV && mode === 'extremeKV') return v * 50_000
+					return v / 128
+				})
+				return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+			}),
+		),
+		buildTokenizerJSON(),
+		buildConfigJSON({
+			hidden_size: hidden,
+			intermediate_size: ffn,
+			num_attention_heads: 4,
+			num_key_value_heads: 2,
+			num_hidden_layers: 1,
+			max_position_embeddings: 128,
+		}),
+	)
+}

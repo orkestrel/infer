@@ -2155,6 +2155,7 @@ export class GraphicsBackward implements BackwardInterface {
 			...Array.from(this.#overlays.values(), (compact) => compact.format),
 		])
 		const strict = this.#context.strict
+		const hasQ8_0 = formats.has('Q8_0')
 		const maxMatDim = Math.max(
 			dimension,
 			2 * width,
@@ -2183,9 +2184,13 @@ export class GraphicsBackward implements BackwardInterface {
 			'skinnyMultiply',
 			'skinnyTranspose',
 			...(strict || maxMatDim < 256 ? ([] as const) : (['wideMultiply'] as const)),
+			...(strict || !hasQ8_0 || maxMatDim < 256 ? ([] as const) : (['wideMultiplyQ8_0'] as const)),
 			...(strict || maxMatDim < PASS_TILE
 				? ([] as const)
 				: (['tallMultiply', 'tallTranspose'] as const)),
+			...(strict || !hasQ8_0 || maxMatDim < PASS_TILE
+				? ([] as const)
+				: (['tallTransposeQ8_0'] as const)),
 			...(strict || maxMatDim < 512 ? ([] as const) : (['wideOuter'] as const)),
 		]
 		const deltaPrograms = ['unitBwd', 'convolveBwd', 'deltaRecurBwd', 'deltaDecayBwd']
@@ -2212,6 +2217,8 @@ export class GraphicsBackward implements BackwardInterface {
 						...(maxMatDim >= 256 ? [FORWARD_PROGRAMS.outer.tile128] : []),
 					]),
 		]
+		const attendFast16 = !strict && head <= 16
+		const attendFast64 = this.#useAttendFast64(head)
 		const programs: readonly WGSLProgram[] = [
 			...backward
 				.filter(
@@ -2219,7 +2226,31 @@ export class GraphicsBackward implements BackwardInterface {
 						(delta !== undefined || !deltaPrograms.includes(name)) &&
 						(moe !== undefined || name !== 'mixtureBwd'),
 				)
-				.flatMap((name) => Object.values<WGSLProgram>(BACKWARD_PROGRAMS[name])),
+				.flatMap((name) =>
+					name === 'attendBwd'
+						? [
+								BACKWARD_PROGRAMS.attendBwd.fwdStats,
+								BACKWARD_PROGRAMS.attendBwd.prepDelta,
+								BACKWARD_PROGRAMS.attendBwd.bwdQ,
+								BACKWARD_PROGRAMS.attendBwd.bwdKV,
+								...(strict ? [] : [BACKWARD_PROGRAMS.attendBwd.prepDeltaFast]),
+								...(attendFast16
+									? [
+											BACKWARD_PROGRAMS.attendBwd.fwdStatsFast,
+											BACKWARD_PROGRAMS.attendBwd.bwdQFast,
+											BACKWARD_PROGRAMS.attendBwd.bwdKVFast,
+										]
+									: []),
+								...(attendFast64
+									? [
+											BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64,
+											BACKWARD_PROGRAMS.attendBwd.bwdQFast64,
+											BACKWARD_PROGRAMS.attendBwd.bwdKVFast64,
+										]
+									: []),
+							]
+						: Object.values<WGSLProgram>(BACKWARD_PROGRAMS[name]),
+				),
 			...core
 				.filter((name) => moe !== undefined || (name !== 'route' && name !== 'mixture'))
 				.flatMap((name) => Object.values<WGSLProgram>(FORWARD_PROGRAMS[name])),
@@ -2362,6 +2393,16 @@ export class GraphicsBackward implements BackwardInterface {
 		return (
 			!this.#context.strict && head <= 16 && batchCount * Math.ceil(length / 128) * queries >= 192
 		)
+	}
+
+	// Returns whether a head width qualifies for the 128-thread Fast64 attention backward kernels.
+	#useAttendFast64(head: number): boolean {
+		return !this.#context.strict && head > 16 && head <= 64 && head % 4 === 0
+	}
+
+	// Returns the rows owned by one 128-thread Fast64 workgroup for a qualifying head width.
+	#attendFast64Rows(head: number): number {
+		return head <= 32 ? 64 : 32
 	}
 
 	// Returns how the device was lost, when it is lost by the time the host's queued tasks have run.
@@ -4420,6 +4461,65 @@ export class GraphicsBackward implements BackwardInterface {
 				}
 			}
 		}
+		if (!this.#context.strict && dispatch.format === 'Q8_0') {
+			if (
+				dispatch.program === 'multiply' &&
+				(dispatch.parameters[8] ?? 0) === 0 &&
+				dispatch.bindings.length === 3
+			) {
+				const rows = dispatch.parameters[2] ?? 0
+				const columns = dispatch.parameters[3] ?? 0
+				const count = dispatch.parameters[7] ?? 0
+				const gx = Math.ceil(rows / 128)
+				const gy = Math.ceil(count / PASS_TILE)
+				if (
+					((dispatch.parameters[0] ?? 0) & 3) === 0 &&
+					((dispatch.parameters[1] ?? 0) & 1) === 0 &&
+					columns % 32 === 0 &&
+					rows >= 256 &&
+					count >= 128 &&
+					gx * gy >= 44 &&
+					gx <= this.#limits.groups &&
+					gy <= this.#limits.groups
+				) {
+					this.#dispatchBackwardPass(
+						batch,
+						'wideMultiplyQ8_0',
+						'main',
+						dispatch.bindings,
+						dispatch.parameters,
+						[gx, gy, 1],
+					)
+					return
+				}
+			}
+			if (dispatch.program === 'transpose' && dispatch.bindings.length === 3) {
+				const columns = dispatch.parameters[3] ?? 0
+				const count = dispatch.parameters[8] ?? 0
+				const gx = Math.ceil(columns / PASS_TILE)
+				const gy = Math.ceil(count / 128)
+				if (
+					((dispatch.parameters[0] ?? 0) & 3) === 0 &&
+					((dispatch.parameters[1] ?? 0) & 1) === 0 &&
+					columns % 32 === 0 &&
+					columns >= PASS_TILE &&
+					count >= 128 &&
+					gx * gy >= 48 &&
+					gx <= this.#limits.groups &&
+					gy <= this.#limits.groups
+				) {
+					this.#dispatchBackwardPass(
+						batch,
+						'tallTransposeQ8_0',
+						'main',
+						dispatch.bindings,
+						dispatch.parameters,
+						[gx, gy, 1],
+					)
+					return
+				}
+			}
+		}
 		if (dispatch.program === 'outer' && !this.#context.strict) {
 			this.#dispatchOuter(batch, dispatch)
 			return
@@ -5749,10 +5849,17 @@ export class GraphicsBackward implements BackwardInterface {
 			batchStride: seqLen * span,
 		})
 		const useFwdFast = !this.#context.strict && head <= 16
+		const useFwdFast64 = this.#useAttendFast64(head)
+		const fwdEntry = useFwdFast ? 'fwdStatsFast' : useFwdFast64 ? 'fwdStatsFast64' : 'fwdStats'
+		const fwdRows = useFwdFast
+			? 128
+			: useFwdFast64
+				? this.#attendFast64Rows(head)
+				: this.#attendRowsPerGroup(head)
 		this.#dispatchBackwardPass(
 			batch,
 			'attendBwd',
-			useFwdFast ? 'fwdStatsFast' : 'fwdStats',
+			fwdEntry,
 			[state],
 			[
 				wl.attention.queries.rotated,
@@ -5775,12 +5882,7 @@ export class GraphicsBackward implements BackwardInterface {
 				wl.attention.deltas,
 				batchCount,
 			],
-			computePassGroups(
-				Math.ceil(count / (useFwdFast ? 128 : this.#attendRowsPerGroup(head))) *
-					queries *
-					batchCount,
-				this.#limits,
-			),
+			computePassGroups(Math.ceil(count / fwdRows) * queries * batchCount, this.#limits),
 		)
 		if (attnCache !== undefined && gated) {
 			this.#copyWorkToCacheBatch(
@@ -8162,10 +8264,17 @@ export class GraphicsBackward implements BackwardInterface {
 					batchStride: segLen * qWidth,
 				})
 				const useFwdFast = !this.#context.strict && head <= 16
+				const useFwdFast64 = this.#useAttendFast64(head)
+				const fwdEntry = useFwdFast ? 'fwdStatsFast' : useFwdFast64 ? 'fwdStatsFast64' : 'fwdStats'
+				const fwdRows = useFwdFast
+					? 128
+					: useFwdFast64
+						? this.#attendFast64Rows(head)
+						: this.#attendRowsPerGroup(head)
 				this.#dispatchBackwardPass(
 					batch,
 					'attendBwd',
-					useFwdFast ? 'fwdStatsFast' : 'fwdStats',
+					fwdEntry,
 					[state],
 					[
 						wl.attention.queries.rotated,
@@ -8188,12 +8297,7 @@ export class GraphicsBackward implements BackwardInterface {
 						wl.attention.deltas,
 						batchCount,
 					],
-					computePassGroups(
-						Math.ceil(segLen / (useFwdFast ? 128 : this.#attendRowsPerGroup(head))) *
-							queries *
-							batchCount,
-						this.#limits,
-					),
+					computePassGroups(Math.ceil(segLen / fwdRows) * queries * batchCount, this.#limits),
 				)
 				if (gated) {
 					this.#dispatchCorePass(
@@ -8345,26 +8449,28 @@ export class GraphicsBackward implements BackwardInterface {
 			)
 			const attendRows = this.#attendRowsPerGroup(head, true)
 			const useBwdQFast = this.#useAttendBwdQFast(head, segLen, queries, batchCount)
+			const useFast64 = this.#useAttendFast64(head)
+			const bwdQEntry = useBwdQFast ? 'bwdQFast' : useFast64 ? 'bwdQFast64' : 'bwdQ'
+			const bwdQRows = useBwdQFast ? 128 : useFast64 ? this.#attendFast64Rows(head) : attendRows
 			this.#dispatchBackwardPass(
 				batch,
 				'attendBwd',
-				useBwdQFast ? 'bwdQFast' : 'bwdQ',
+				bwdQEntry,
 				[state],
 				attendParams,
-				computePassGroups(
-					Math.ceil(segLen / (useBwdQFast ? 128 : attendRows)) * queries * batchCount,
-					this.#limits,
-				),
+				computePassGroups(Math.ceil(segLen / bwdQRows) * queries * batchCount, this.#limits),
 			)
 			const useBwdKVFast = !this.#context.strict && head <= 16
+			const bwdKVEntry = useBwdKVFast ? 'bwdKVFast' : useFast64 ? 'bwdKVFast64' : 'bwdKV'
+			const bwdKVRows = useFast64 ? this.#attendFast64Rows(head) : attendRows
 			this.#dispatchBackwardPass(
 				batch,
 				'attendBwd',
-				useBwdKVFast ? 'bwdKVFast' : 'bwdKV',
+				bwdKVEntry,
 				[state],
 				attendParams,
 				computePassGroups(
-					Math.ceil(Math.min(seqLen, t0 + segLen) / attendRows) * groups * batchCount,
+					Math.ceil(Math.min(seqLen, t0 + segLen) / bwdKVRows) * groups * batchCount,
 					this.#limits,
 				),
 			)

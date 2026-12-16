@@ -34,6 +34,7 @@ import {
 	HOST_SIMDS,
 	isInferError,
 	KERNEL_PROGRAM,
+	PASS_FAST_MASKS,
 	PASS_PROGRAMS,
 	PASS_SHAPES,
 	PASS_SKINNY_RANK,
@@ -197,11 +198,11 @@ const BUFFERS: readonly GPUBuffer[] = [
 ]
 
 describe('FORWARD_PROGRAMS', () => {
-	it('counts 70 format-free programs and 108 family programs, 178 forward programs in all', () => {
-		expect(FREE).toHaveLength(70)
-		expect(FAMILY_PROGRAMS).toHaveLength(108)
-		expect(PROGRAMS).toHaveLength(178)
-		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(178)
+	it('counts 75 format-free programs and 114 family programs, 189 forward programs in all', () => {
+		expect(FREE).toHaveLength(75)
+		expect(FAMILY_PROGRAMS).toHaveLength(114)
+		expect(PROGRAMS).toHaveLength(189)
+		expect(new Set(PROGRAMS.map((program) => program.name)).size).toBe(189)
 	})
 
 	it('covers each pass program the families leave out, one program per entry', () => {
@@ -213,7 +214,7 @@ describe('FORWARD_PROGRAMS', () => {
 			['normalize', ['main']],
 			['sigmoid', ['main']],
 			['rotate', ['main', 'inverse', 'shift']],
-			['copy', ['main', 'slot', 'slots', 'slotsF16']],
+			['copy', ['main', 'slot', 'slots', 'slotsF16', 'slotsQ8_0']],
 			[
 				'attend',
 				[
@@ -224,9 +225,11 @@ describe('FORWARD_PROGRAMS', () => {
 					'slots',
 					'slotsFast',
 					'slotsF16Fast',
+					'slotsQ8_0Fast',
 					'decode',
 					'slotsDecode',
 					'slotsF16Decode',
+					'slotsQ8_0Decode',
 				],
 			],
 			['scale', ['main']],
@@ -237,7 +240,7 @@ describe('FORWARD_PROGRAMS', () => {
 			['decay', ['main']],
 			['recur', ['main', 'slot', 'slots']],
 			['pool', ['main']],
-			['lora', ['project', 'accumulate']],
+			['lora', ['project', 'projectFast', 'accumulate']],
 			['select', ['argmax1', 'argmax2', 'topk1', 'topk2', 'mask', 'bitset']],
 			['outer', ['main', 'tile', 'tile128', 'reduce']],
 			[
@@ -256,7 +259,7 @@ describe('FORWARD_PROGRAMS', () => {
 			['route', ['main', 'tally', 'combined']],
 			['mixture', ['main']],
 			['factor', ['main']],
-			['addNorm', ['main']],
+			['addNorm', ['main', 'fast']],
 			['ropeCache', ['main']],
 			['deltaPrep', ['main']],
 			['deltaGateNorm', ['main']],
@@ -278,7 +281,7 @@ describe('FORWARD_PROGRAMS', () => {
 		])
 	})
 
-	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer, routeFused, expertBucket, multiplyLora, and attend decode variants at 256', () => {
+	it('names each program after its pass program and entry, reads its uniform as shape over its pass struct, and sizes it 64 invocations but outer, routeFused, expertBucket, multiplyLora, lora.projectFast, and attend decode variants at 256', () => {
 		const readings = Object.entries<Readonly<Record<string, WGSLProgram>>>(
 			FORWARD_PROGRAMS,
 		).flatMap(([program, entries]) =>
@@ -290,7 +293,7 @@ describe('FORWARD_PROGRAMS', () => {
 				built.uniform.struct === SHAPES[program],
 			]),
 		)
-		expect(readings).toHaveLength(70)
+		expect(readings).toHaveLength(75)
 		expect(
 			readings.map(([, entry, size, uniform, struct]) => [entry, size, uniform, struct]),
 		).toStrictEqual(
@@ -299,7 +302,9 @@ describe('FORWARD_PROGRAMS', () => {
 					Object.keys(entries).map((entry) => [
 						'main',
 						['outer', 'routeFused', 'expertBucket', 'multiplyLora'].includes(program) ||
-						(program === 'attend' && ['decode', 'slotsDecode', 'slotsF16Decode'].includes(entry))
+						(program === 'lora' && entry === 'projectFast') ||
+						(program === 'attend' &&
+							['decode', 'slotsDecode', 'slotsF16Decode', 'slotsQ8_0Decode'].includes(entry))
 							? [256, 1, 1]
 							: [64, 1, 1],
 						'shape',
@@ -521,11 +526,12 @@ describe('FORWARD_PROGRAMS', () => {
 		const f32 = [
 			...Object.values(FORWARD_FAMILIES.multiply.F32),
 			FORWARD_FAMILIES.multiplyBitset.F32.main,
+			FORWARD_FAMILIES.multiplyBitset.F32.compact,
 			...Object.values(FORWARD_FAMILIES.transpose.F32),
 			FORWARD_PROGRAMS.outer.tile128,
 			BACKWARD_PROGRAMS.wideMultiply.main,
 		]
-		expect(f32).toHaveLength(12)
+		expect(f32).toHaveLength(13)
 		expect(
 			f32
 				.filter((program) => renderWGSLProgram(program, both).includes('enable f16;'))
@@ -584,7 +590,9 @@ describe('FORWARD_PROGRAMS', () => {
 		for (const program of [
 			FORWARD_FAMILIES.multiply.F32.fast,
 			FORWARD_FAMILIES.multiplyBitset.F32.main,
+			FORWARD_FAMILIES.multiplyBitset.F32.compact,
 			FORWARD_FAMILIES.multiplyBitset.Q8_0.main,
+			FORWARD_FAMILIES.multiplyBitset.Q8_0.compact,
 			FORWARD_PROGRAMS.multiplyLora.fast1,
 			FORWARD_PROGRAMS.multiplyLora.fast,
 			FORWARD_PROGRAMS.multiplyLora.gateFast1,
@@ -614,14 +622,38 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.decode, sg)).toContain('subgroupAdd(')
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsDecode, sg)).toContain('subgroupAdd(')
 		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsF16Decode, sg)).toContain('subgroupAdd(')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsQ8_0Decode, sg)).toContain('subgroupAdd(')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.lora.projectFast, sg)).toContain('subgroupAdd(')
+		expect(renderWGSLProgram(FORWARD_PROGRAMS.addNorm.fast, sg)).toContain('subgroupAdd(')
 		expect(
-			FORMATS.every((format) =>
-				renderWGSLProgram(FORWARD_FAMILIES.multiplyBitset[format].main, sg).includes(
-					'workgroupUniformLoad(&sharedMask8)',
-				),
+			FORMATS.every(
+				(format) =>
+					renderWGSLProgram(FORWARD_FAMILIES.multiplyBitset[format].main, sg).includes(
+						'workgroupUniformLoad(&sharedMask8)',
+					) &&
+					renderWGSLProgram(FORWARD_FAMILIES.multiplyBitset[format].compact, sg).includes(
+						'workgroupUniformLoad(&sharedMask8)',
+					) &&
+					renderWGSLProgram(FORWARD_FAMILIES.multiplyBitset[format].compact, sg).includes(
+						'bitset[shape.groupsOffset + compactIdx]',
+					),
 			),
 		).toBe(true)
 		expect(renderWGSLProgram(FORWARD_FAMILIES.expert.Q8_0.fast, sg)).not.toContain('readInputs')
+	})
+
+	it('renders copy.slotsQ8_0, attend.slotsQ8_0Fast, and attend.slotsQ8_0Decode with cache tail descriptors and 17-word Q8_0 packing', () => {
+		const sg = { extensions: { f16: false, subgroups: true } }
+		const copyQ8 = renderWGSLProgram(FORWARD_PROGRAMS.copy.slotsQ8_0, sg)
+		const fastQ8 = renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsQ8_0Fast, sg)
+		const decQ8 = renderWGSLProgram(FORWARD_PROGRAMS.attend.slotsQ8_0Decode, sg)
+		expect(copyQ8).toContain('arrayLength(&cache) - 4u')
+		expect(copyQ8).toContain('pair * 17u')
+		expect(copyQ8).toContain('subgroupMax(')
+		expect(fastQ8).toContain('arrayLength(&cache) - 4u')
+		expect(fastQ8).toContain('* 34u')
+		expect(decQ8).toContain('arrayLength(&cache) - 4u')
+		expect(decQ8).toContain('* 34u')
 	})
 })
 
@@ -899,6 +931,63 @@ describe('resolvePassProgram', () => {
 			}),
 		).toStrictEqual({ program: 'attend', entry: 'slotsF16Decode' })
 		expect(
+			resolvePassProgram({
+				program: 'copy',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 6 ? 3 : value)),
+			}),
+		).toStrictEqual({ program: 'copy', entry: 'slotsQ8_0' })
+		expect(
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 1 : at === 15 ? 3 : value)),
+			}),
+		).toStrictEqual({ program: 'attend', entry: 'slotsQ8_0Fast' })
+		expect(
+			resolvePassProgram({
+				program: 'attend',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 14 ? 2 : at === 15 ? 3 : value)),
+			}),
+		).toStrictEqual({ program: 'attend', entry: 'slotsQ8_0Decode' })
+		expect(
+			resolvePassProgram({
+				program: 'lora',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 10 ? 1 : value)),
+			}),
+		).toStrictEqual({ program: 'lora', entry: 'projectFast' })
+		expect(
+			resolvePassProgram({
+				program: 'lora',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 0 ? 1 : at === 10 ? 1 : value)),
+			}),
+		).toStrictEqual({ program: 'lora', entry: 'accumulate' })
+		expect(
+			resolvePassProgram({
+				program: 'addNorm',
+				bindings: [binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 9 ? 1 : value)),
+			}),
+		).toStrictEqual({ program: 'addNorm', entry: 'fast' })
+		expect(
+			resolvePassProgram({
+				program: 'multiplyBitset',
+				format: 'Q8_0',
+				bindings: [binding, binding, binding, binding],
+				groups: GROUPS,
+				parameters: WORDS.map((value, at) => (at === 9 ? 1 : value)),
+			}),
+		).toStrictEqual({ program: 'multiplyBitset', format: 'Q8_0', entry: 'compact' })
+		expect(
 			[0, 1, 2, 3].map((mode) =>
 				resolvePassProgram({
 					program: 'multiplyLora',
@@ -938,6 +1027,9 @@ describe('buildPassValues', () => {
 		{ program: 'recur', members: 11 },
 		{ program: 'attend', members: 14 },
 		{ program: 'multiplyLora', members: 27 },
+		{ program: 'addNorm', members: 9 },
+		{ program: 'multiplyBitset', members: 9 },
+		{ program: 'lora', members: 10 },
 	])(
 		'drops the trailing selector word of a $program pass beyond its $members members',
 		({ program, members }) => {
@@ -1410,23 +1502,28 @@ const BACKWARD_FIELDS: ReadonlyArray<{
 	{ module: 'skinnyMultiply', fields: 8 },
 	{ module: 'skinnyTranspose', fields: 10 },
 	{ module: 'wideMultiply', fields: 8 },
+	{ module: 'wideMultiplyQ8_0', fields: 8 },
 	{ module: 'tallMultiply', fields: 8 },
 	{ module: 'tallTranspose', fields: 10 },
+	{ module: 'tallTransposeQ8_0', fields: 10 },
 	{ module: 'wideOuter', fields: 10 },
 ]
 
 const BOTH = { extensions: { f16: true, subgroups: true } }
+const NEITHER_EXT = { extensions: { f16: false, subgroups: false } }
 
 describe('BACKWARD_PROGRAMS', () => {
-	it('counts 55 distinct backward programs across 22 modules with expected workgroup sizes', () => {
-		expect(BACKWARD_MODULES.size).toBe(22)
-		expect(BACKWARD).toHaveLength(55)
-		expect(new Set(BACKWARD.map((program) => program.name)).size).toBe(55)
+	it('counts 60 distinct backward programs across 24 modules with expected workgroup sizes', () => {
+		expect(BACKWARD_MODULES.size).toBe(24)
+		expect(BACKWARD).toHaveLength(60)
+		expect(new Set(BACKWARD.map((program) => program.name)).size).toBe(60)
 		expect(BACKWARD.map((program) => program.entry.size)).toStrictEqual(
 			BACKWARD.map((program) =>
 				program.name === 'wideMultiply.main' ||
+				program.name === 'wideMultiplyQ8_0.main' ||
 				program.name === 'tallMultiply.main' ||
 				program.name === 'tallTranspose.main' ||
+				program.name === 'tallTransposeQ8_0.main' ||
 				program.name === 'wideOuter.main' ||
 				program.name === 'deltaRecurBwd.wyGram' ||
 				program.name === 'deltaRecurBwd.wyProjB' ||
@@ -1436,7 +1533,11 @@ describe('BACKWARD_PROGRAMS', () => {
 				program.name === 'deltaRecurBwd.wyBwdQK' ||
 				program.name === 'deltaRecurBwd.wyBwdStateUpdate'
 					? [256, 1, 1]
-					: program.name === 'attendBwd.fwdStatsFast' || program.name === 'attendBwd.bwdQFast'
+					: program.name === 'attendBwd.fwdStatsFast' ||
+						  program.name === 'attendBwd.fwdStatsFast64' ||
+						  program.name === 'attendBwd.bwdQFast' ||
+						  program.name === 'attendBwd.bwdQFast64' ||
+						  program.name === 'attendBwd.bwdKVFast64'
 						? [128, 1, 1]
 						: [64, 1, 1],
 			),
@@ -1453,7 +1554,7 @@ describe('BACKWARD_PROGRAMS', () => {
 				built.uniform.name,
 			]),
 		)
-		expect(readings).toHaveLength(55)
+		expect(readings).toHaveLength(60)
 		expect(
 			readings.every(
 				([named, entry, uniform]) => named === true && entry === 'main' && uniform === 'shape',
@@ -1479,12 +1580,15 @@ describe('BACKWARD_PROGRAMS', () => {
 				[
 					'fwdStats',
 					'fwdStatsFast',
+					'fwdStatsFast64',
 					'prepDelta',
 					'prepDeltaFast',
 					'bwdQ',
 					'bwdQFast',
+					'bwdQFast64',
 					'bwdKV',
 					'bwdKVFast',
+					'bwdKVFast64',
 				],
 			],
 			['unitBwd', ['main']],
@@ -1517,8 +1621,10 @@ describe('BACKWARD_PROGRAMS', () => {
 			['skinnyMultiply', ['main']],
 			['skinnyTranspose', ['main']],
 			['wideMultiply', ['main']],
+			['wideMultiplyQ8_0', ['main']],
 			['tallMultiply', ['main']],
 			['tallTranspose', ['main']],
+			['tallTransposeQ8_0', ['main']],
 			['wideOuter', ['main']],
 		])
 	})
@@ -1612,6 +1718,11 @@ describe('BACKWARD_PROGRAMS', () => {
 			state: floats,
 			weights: words,
 		})
+		expect(BACKWARD_PROGRAMS.wideMultiplyQ8_0.main.slots).toStrictEqual({
+			state: floats,
+			weights: words,
+			scales: words,
+		})
 		expect(BACKWARD_PROGRAMS.tallMultiply.main.slots).toStrictEqual({
 			state: floats,
 			weights: words,
@@ -1620,18 +1731,26 @@ describe('BACKWARD_PROGRAMS', () => {
 			state: floats,
 			weights: words,
 		})
+		expect(BACKWARD_PROGRAMS.tallTransposeQ8_0.main.slots).toStrictEqual({
+			state: floats,
+			weights: words,
+			scales: words,
+		})
 		expect(BACKWARD_PROGRAMS.wideOuter.main.slots).toStrictEqual({
 			state: { access: 'read', element: 'f32' },
 			outGrad: floats,
 		})
 		expect(BACKWARD_PROGRAMS.attendBwd.fwdStatsFast.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64.slots).toStrictEqual({ state: floats })
 		expect(BACKWARD_PROGRAMS.attendBwd.prepDeltaFast.slots).toStrictEqual({ state: floats })
 		expect(BACKWARD_PROGRAMS.attendBwd.bwdQFast.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdQFast64.slots).toStrictEqual({ state: floats })
 		expect(BACKWARD_PROGRAMS.attendBwd.bwdKVFast.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdKVFast64.slots).toStrictEqual({ state: floats })
 	})
 
 	it.for(EXTENSIONS)(
-		'renders all 53 backward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
+		'renders all 60 backward programs under $label with no leftover legacy syntax and no duplicate workgroup variable',
 		({ extensions }) => {
 			const leftovers = BACKWARD.filter((program) =>
 				/place\(invocation\)|invocation\.workgroup_id|(?:^|[^.\w])partials\[/u.test(
@@ -1724,23 +1843,85 @@ describe('BACKWARD_PROGRAMS', () => {
 			FORWARD_PROGRAMS.outer.tile,
 			FORWARD_PROGRAMS.outer.tile128,
 			BACKWARD_PROGRAMS.wideMultiply.main,
+			BACKWARD_PROGRAMS.wideMultiplyQ8_0.main,
 			BACKWARD_PROGRAMS.tallMultiply.main,
 			BACKWARD_PROGRAMS.tallTranspose.main,
+			BACKWARD_PROGRAMS.tallTransposeQ8_0.main,
 			BACKWARD_PROGRAMS.wideOuter.main,
 			BACKWARD_PROGRAMS.swigluBwd.fast,
 			BACKWARD_PROGRAMS.gateFast.main,
 			BACKWARD_PROGRAMS.rotateBatch.main,
 			BACKWARD_PROGRAMS.rotateBatch.inverse,
 			BACKWARD_PROGRAMS.attendBwd.fwdStatsFast,
+			BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64,
 			BACKWARD_PROGRAMS.attendBwd.prepDeltaFast,
 			BACKWARD_PROGRAMS.attendBwd.bwdQFast,
+			BACKWARD_PROGRAMS.attendBwd.bwdQFast64,
 			BACKWARD_PROGRAMS.attendBwd.bwdKVFast,
+			BACKWARD_PROGRAMS.attendBwd.bwdKVFast64,
 		]
 		expect(
 			pureF32
 				.filter((program) => renderWGSLProgram(program, BOTH).includes('enable f16;'))
 				.map((program) => program.name),
 		).toStrictEqual([])
+	})
+
+	it('bounds workgroup storage at <= 16384 bytes and emits subgroupShuffleXor + shared fallback for Fast64', () => {
+		const elemBytes: Record<string, number> = {
+			f32: 4,
+			u32: 4,
+			i32: 4,
+			f16: 2,
+			vec2f: 8,
+			'vec2<f32>': 8,
+			vec4f: 16,
+			'vec4<f32>': 16,
+		}
+		const targetPrograms = [
+			BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64,
+			BACKWARD_PROGRAMS.attendBwd.bwdQFast64,
+			BACKWARD_PROGRAMS.attendBwd.bwdKVFast64,
+			BACKWARD_PROGRAMS.wideMultiplyQ8_0.main,
+			BACKWARD_PROGRAMS.tallTransposeQ8_0.main,
+		]
+		const totals = targetPrograms.flatMap((program) =>
+			[BOTH, NEITHER_EXT].map((opts) => {
+				const source = renderWGSLProgram(program, opts)
+				return [
+					...source.matchAll(
+						/\bvar<workgroup>\s+\w+\s*:\s*array<\s*([^,>]+(?:<[^>]+>)?)\s*,\s*(\d+)u?\s*>/gu,
+					),
+				].reduce((sum, match) => {
+					const width = elemBytes[match[1]?.trim() ?? ''] ?? 0
+					const count = Number(match[2] ?? 0)
+					expect(width).toBeGreaterThan(0)
+					return sum + width * count
+				}, 0)
+			}),
+		)
+		expect(totals.every((total) => total <= 16_384)).toBe(true)
+		for (const program of [
+			BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64,
+			BACKWARD_PROGRAMS.attendBwd.bwdQFast64,
+			BACKWARD_PROGRAMS.attendBwd.bwdKVFast64,
+		]) {
+			const withSubgroups = renderWGSLProgram(program, BOTH)
+			expect(withSubgroups).toContain('subgroupShuffleXor(')
+			expect(withSubgroups).not.toContain('subgroupAdd(')
+			const fallback = renderWGSLProgram(program, NEITHER_EXT)
+			expect(fallback).toContain('reduceD4Vec4Shared')
+			expect(fallback).not.toContain('subgroup')
+		}
+		for (const program of [
+			BACKWARD_PROGRAMS.wideMultiplyQ8_0.main,
+			BACKWARD_PROGRAMS.tallTransposeQ8_0.main,
+		]) {
+			const rendered = renderWGSLProgram(program, NEITHER_EXT)
+			expect(rendered).toContain('unpackSignedBytes(')
+			expect(rendered).toContain('readScale(')
+			expect(rendered).toContain('fn readByte(')
+		}
 	})
 
 	it('links WGSL_COMPENSATED and WGSL_EFT precision primitives into reduction and recurrence kernels', () => {
@@ -2235,5 +2416,20 @@ describe('DIFFUSER_BUFFERS', () => {
 		expect(
 			kept.every((name) => DIFFUSER_BUFFERS.every((pattern) => name.search(pattern) === -1)),
 		).toBe(true)
+	})
+
+	it('freezes PASS_FAST_MASKS tuples for every weight format', () => {
+		expect(Object.isFrozen(PASS_FAST_MASKS)).toBe(true)
+		expect(PASS_FAST_MASKS).toStrictEqual({
+			F32: [3, 0, 0],
+			BF16: [3, 0, 1],
+			Q8_0: [3, 1, 31],
+			Q5_0: [1, 0, 31],
+			Q4_K: [3, 0, 255],
+			Q6_K: [1, 0, 255],
+		})
+		for (const tuple of Object.values(PASS_FAST_MASKS)) {
+			expect(Object.isFrozen(tuple)).toBe(true)
+		}
 	})
 })

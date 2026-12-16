@@ -76,6 +76,7 @@ import {
 	buildHybridMetadata,
 	buildHybridTensors,
 	buildMoEBase,
+	buildQ8SlotTestBase,
 	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
@@ -109,6 +110,7 @@ import {
 	openPassDevice,
 	pickWorkerForwardOptions,
 	recordDevice,
+	recordDispatchedPipelines,
 } from '../../../setupBrowser.js'
 
 // Every case runs on this page's default WebGPU adapter, against the strict CPU forward on the same
@@ -6179,5 +6181,702 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		const gpuLogits = await gpuForward.predict({ sequence: seq, past: 2048, check: stageNothing })
 		const cpuLogits = await cpuForward.predict({ sequence: seq, past: 0, check: stageNothing })
 		expect(compareVectors(gpuLogits, cpuLogits).maxDiff).toBeLessThan(1e-4)
+	})
+
+	it('matches strict GPU across lora.projectFast, addNorm.fast, and multiplyBitset.compact including odd v0 slices on WebGPU', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(13, 264, [], 'F32'), 64)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const adapter = new Adapter({
+			digest: 'b'.repeat(64),
+			family: arch.family,
+			alpha: 8,
+			pairs: [
+				buildAdapterPair(arch, 0, 'ffn_gate', 2, 16, 701),
+				buildAdapterPair(arch, 0, 'ffn_up', 2, 16, 702),
+				buildAdapterPair(arch, 0, 'ffn_down', 2, 16, 703),
+				buildAdapterPair(arch, 3, 'attn_q', 2, 16, 704),
+				buildAdapterPair(arch, 3, 'attn_output', 2, 16, 705),
+				buildAdapterPair(arch, 3, 'ffn_down', 2, 16, 706),
+			],
+		})
+		const strictOpened = await openPassDevice()
+		const fastOpened = await openPassDevice()
+		const uncaptured: GPUError[] = []
+		strictOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		fastOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const refGpu = new GraphicsForward(strictOpened.device, {
+			context: { ...options.context, strict: true },
+			weights: options.weights,
+			adapter,
+		})
+		const fastGpu = new GraphicsForward(fastOpened.device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+			adapter,
+		})
+		onTestFinished(async () => {
+			await Promise.all([refGpu.destroy(), fastGpu.destroy()])
+			strictOpened.device.destroy()
+			fastOpened.device.destroy()
+		})
+		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+
+		const prompt = [1, 3, 5, 7, 9, 11]
+		expect(
+			compareVectors(
+				await fastGpu.predict({ sequence: prompt, past: 0, check: stageNothing }),
+				await refGpu.predict({ sequence: prompt, past: 0, check: stageNothing }),
+			).maxDiff,
+		).toBeLessThan(1e-3)
+
+		const vocab = arch.vocabulary
+		const sparseBitset = new Uint32Array(Math.ceil(vocab / 32))
+		for (const id of [2, 17, 130, 260]) {
+			sparseBitset[id >>> 5] = (sparseBitset[id >>> 5] ?? 0) | (1 << (id & 31))
+		}
+		const denseBitset = new Uint32Array(Math.ceil(vocab / 32)).fill(0xffff_ffff)
+		const zeroBitset = new Uint32Array(Math.ceil(vocab / 32))
+
+		for (const m of [1, 3]) {
+			const seq = [...prompt, ...Array.from({ length: m }, (_, i) => i + 20)]
+			const fastLogits = await fastGpu.predict({
+				sequence: seq,
+				past: prompt.length,
+				check: stageNothing,
+			})
+			const refLogits = await refGpu.predict({
+				sequence: seq,
+				past: prompt.length,
+				check: stageNothing,
+			})
+			expect(compareVectors(fastLogits, refLogits).maxDiff).toBeLessThan(1e-3)
+
+			for (const bitset of [sparseBitset, denseBitset]) {
+				const cmd = { sequence: seq, past: prompt.length, limit: 4, bitset, check: stageNothing }
+				const [rSel, fSel] = await Promise.all([refGpu.select(cmd), fastGpu.select(cmd)])
+				expect(Array.from(fSel.ids)).toStrictEqual(Array.from(rSel.ids))
+				expect(compareVectors(fSel.logits, rSel.logits).maxDiff).toBeLessThan(1e-3)
+			}
+		}
+
+		const zeroSel = await fastGpu.select({
+			sequence: [...prompt, 31],
+			past: prompt.length,
+			limit: 4,
+			bitset: zeroBitset,
+			check: stageNothing,
+		})
+		expect(Array.from(zeroSel.logits)).toStrictEqual([
+			Number.NEGATIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+		])
+
+		// Direct odd v0 (v0 = 29) cross-word multiplyBitset.compact dispatch with groupsOffset.
+		const directOpened = await openPassDevice()
+		directOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const session = createWGSLSession(directOpened.device)
+		onTestFinished(async () => {
+			await session.destroy()
+			directOpened.device.destroy()
+		})
+		const rows = 24
+		const cols = 16
+		const v0 = 29
+		const weightData = Float32Array.from({ length: rows * cols }, (_, idx) => ((idx % 9) - 4) * 0.2)
+		const stateData = new Float32Array(cols + rows)
+		for (let c = 0; c < cols; c += 1) stateData[c] = (c + 1) * 0.1
+		// Global bit 31 (local 2 -> group 0) and global bit 34 (local 5 -> group 0); groups 1 and 2 empty.
+		const rawBitset = new Uint32Array([0x8000_0000 >>> 0, 1 << 2, 0])
+		const liveGroups = Uint32Array.of(0)
+		const groupsOffset = rawBitset.length
+		const packedBitset = new Uint32Array(groupsOffset + liveGroups.length)
+		packedBitset.set(rawBitset, 0)
+		packedBitset.set(liveGroups, groupsOffset)
+		const stateBuf = createPassBuffer(directOpened.device, stateData.byteLength)
+		const weightBuf = createPassBuffer(directOpened.device, weightData.byteLength)
+		const bitsetBuf = createPassBuffer(directOpened.device, Math.max(256, packedBitset.byteLength))
+		directOpened.device.queue.writeBuffer(stateBuf, 0, stateData)
+		directOpened.device.queue.writeBuffer(weightBuf, 0, weightData)
+		directOpened.device.queue.writeBuffer(bitsetBuf, 0, packedBitset)
+		const program = FORWARD_FAMILIES.multiplyBitset.F32.compact
+		const statement = await session.prepare(program)
+		const binding = statement.bind(
+			buildPassBuffers(
+				program,
+				[
+					{ buffer: 0, offset: 0, size: stateBuf.size },
+					{ buffer: 1, offset: 0, size: weightBuf.size },
+					{ buffer: 2, offset: 0, size: bitsetBuf.size },
+				],
+				[stateBuf, weightBuf, bitsetBuf],
+			),
+		)
+		const batch = session.batch()
+		batch.encode(
+			binding,
+			buildPassValues(PASS_SHAPES.multiplyBitset, [
+				0,
+				0,
+				rows,
+				cols,
+				0,
+				cols,
+				v0,
+				liveGroups.length,
+				groupsOffset,
+			]),
+			[liveGroups.length, 1, 1],
+		)
+		const readPromise = batch.read(stateBuf, 4 * cols, 4 * 8)
+		batch.submit()
+		const actual = new Float32Array(await readPromise)
+		stateBuf.destroy()
+		weightBuf.destroy()
+		bitsetBuf.destroy()
+		const expected = Array.from({ length: 8 }, (_, r) => {
+			const g = v0 + r
+			const allowed = ((rawBitset[g >>> 5] ?? 0) >>> (g & 31)) & 1
+			return allowed === 1
+				? Array.from(
+						{ length: cols },
+						(__, c) => (weightData[r * cols + c] ?? 0) * (stateData[c] ?? 0),
+					).reduce((a, b) => a + b, 0)
+				: -3.4028234663852886e38
+		})
+		for (let r = 0; r < 8; r += 1) {
+			expect(Math.abs((actual[r] ?? 0) - (expected[r] ?? 0))).toBeLessThan(1e-4)
+		}
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('dispatches real copy.slotsQ8_0, attend.slotsQ8_0Decode, and attend.slotsQ8_0Fast on head=32 GQA and matches strict GPU across B = 4, 8, and 12', async () => {
+		const limit = 64
+		const base = buildQ8SlotTestBase('normal')
+		const options = await createBackboneOptions(base, limit)
+		await options.executor.destroy()
+		const strictOpened = await openPassDevice()
+		const fastOpened = await openPassDevice()
+		const strictDispatched = recordDispatchedPipelines(strictOpened.device)
+		const fastDispatched = recordDispatchedPipelines(fastOpened.device)
+		const uncaptured: GPUError[] = []
+		strictOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		fastOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const refGpu = new GraphicsForward(strictOpened.device, {
+			context: { ...options.context, strict: true },
+			weights: options.weights,
+		})
+		const fastGpu = new GraphicsForward(fastOpened.device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+		})
+		onTestFinished(async () => {
+			await Promise.all([refGpu.destroy(), fastGpu.destroy()])
+			strictOpened.device.destroy()
+			fastOpened.device.destroy()
+		})
+		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+
+		const arch = options.context.architecture
+		expect(arch.head).toBe(32)
+		expect(arch.groups * arch.head).toBe(64)
+		const attnCount = computeMixers(arch).filter((mixer) => mixer === 'attention').length
+		const deltaCount = computeMixers(arch).filter((mixer) => mixer === 'delta').length
+		const [winSize, matSize] = computeDeltaStateSizes(arch)
+		const spanWidth = arch.groups * arch.head
+		const stride = computeCacheRowBytes(spanWidth, 'Q8_0')
+		expect(stride / computeCacheRowBytes(spanWidth, 'F32')).toBeLessThanOrEqual(0.27)
+		const pageBytes = Math.max(1, attnCount) * 2 * limit * stride
+		const promptLengths = [1, 3, 7, 8, 15, 19, 25, 33, 35, 37, 39, 41] as const
+		const [refPages, fastPages] = Array.from({ length: 2 }, () =>
+			Array.from({ length: promptLengths.length }, (_, id): BatchPage => ({
+				id: id + 1,
+				format: 'Q8_0',
+				block: limit,
+				stride,
+				buffer: new ArrayBuffer(pageBytes),
+			})),
+		)
+		const [refDeltas, fastDeltas] = Array.from({ length: 2 }, () =>
+			Array.from({ length: promptLengths.length }, (): DeltaState => ({
+				past: 0,
+				windows: Array.from({ length: deltaCount }, () => new Float32Array(winSize)),
+				matrices: Array.from({ length: deltaCount }, () => new Float32Array(matSize)),
+			})),
+		)
+
+		fastDispatched.clear()
+		strictDispatched.clear()
+		for (let idx = 0; idx < promptLengths.length; idx += 1) {
+			const len = promptLengths[idx] ?? 1
+			const entries = Array.from({ length: len }, (_, t) => ((t + idx * 5) % 23) + 1)
+			const pos: readonly RotaryPosition[] = entries.map((_, p) => [p, p, p])
+			await Promise.all([
+				refGpu.batch({
+					spans: [
+						{
+							entries,
+							past: 0,
+							positions: pos,
+							pages: [requireValue(refPages?.[idx], 'q8 ref page')],
+							delta: requireValue(refDeltas?.[idx], 'q8 ref delta'),
+							readout: false,
+						},
+					],
+					check: stageNothing,
+				}),
+				fastGpu.batch({
+					spans: [
+						{
+							entries,
+							past: 0,
+							positions: pos,
+							pages: [requireValue(fastPages?.[idx], 'q8 fast page')],
+							delta: requireValue(fastDeltas?.[idx], 'q8 fast delta'),
+							readout: false,
+						},
+					],
+					check: stageNothing,
+				}),
+			])
+		}
+		expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
+		expect(fastDispatched.has('copy.slots')).toBe(false)
+		expect(strictDispatched.has('copy.slotsQ8_0')).toBe(false)
+
+		// B = 4, 8 -> attend.slotsQ8_0Decode; B = 12 (> 8) -> attend.slotsQ8_0Fast.
+		const currentPast: number[] = [...promptLengths]
+		for (const bSize of [4, 8, 12]) {
+			const refSpans: readonly BatchSpan[] = currentPast.slice(0, bSize).map((past, idx) => ({
+				entries: [((past + idx * 7) % 31) + 1],
+				past,
+				positions: [[past, past, past]],
+				pages: [requireValue(refPages?.[idx], 'q8 decode ref page')],
+				delta: requireValue(refDeltas?.[idx], 'q8 decode ref delta'),
+				readout: true,
+			}))
+			const fastSpans: readonly BatchSpan[] = currentPast.slice(0, bSize).map((past, idx) => ({
+				entries: [((past + idx * 7) % 31) + 1],
+				past,
+				positions: [[past, past, past]],
+				pages: [requireValue(fastPages?.[idx], 'q8 decode fast page')],
+				delta: requireValue(fastDeltas?.[idx], 'q8 decode fast delta'),
+				readout: true,
+			}))
+			fastDispatched.clear()
+			const [refOut, fastOut] = await Promise.all([
+				refGpu.batch({ spans: refSpans, check: stageNothing }),
+				fastGpu.batch({ spans: fastSpans, check: stageNothing }),
+			])
+			expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
+			expect(fastDispatched.has('copy.slots')).toBe(false)
+			expect(
+				fastDispatched.has(bSize <= 8 ? 'attend.slotsQ8_0Decode' : 'attend.slotsQ8_0Fast'),
+			).toBe(true)
+			expect(fastDispatched.has(bSize <= 8 ? 'attend.slotsDecode' : 'attend.slotsFast')).toBe(false)
+			expect(fastDispatched.has('attend.slots')).toBe(false)
+			expect(fastOut.logits).toHaveLength(bSize)
+			for (let idx = 0; idx < bSize; idx += 1) {
+				const rLogit = requireValue(refOut.logits[idx], 'ref q8 batch logits')
+				const fLogit = requireValue(fastOut.logits[idx], 'fast q8 batch logits')
+				for (const value of fLogit) expect(Number.isFinite(value)).toBe(true)
+				const cmp = compareVectors(fLogit, rLogit)
+				expect(cmp.cosine).toBeGreaterThan(0.999)
+				expect(cmp.maxDiff).toBeLessThan(5e-2)
+				currentPast[idx] = (currentPast[idx] ?? 0) + 1
+			}
+		}
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('preserves strict parity and finite logits across zero-norm KV blocks on real Q8_0 slotted kernels', async () => {
+		const limit = 32
+		const base = buildQ8SlotTestBase('zeroKV')
+		const options = await createBackboneOptions(base, limit)
+		await options.executor.destroy()
+		const strictOpened = await openPassDevice()
+		const fastOpened = await openPassDevice()
+		const fastDispatched = recordDispatchedPipelines(fastOpened.device)
+		const uncaptured: GPUError[] = []
+		fastOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const refGpu = new GraphicsForward(strictOpened.device, {
+			context: { ...options.context, strict: true },
+			weights: options.weights,
+		})
+		const fastGpu = new GraphicsForward(fastOpened.device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+		})
+		onTestFinished(async () => {
+			await Promise.all([refGpu.destroy(), fastGpu.destroy()])
+			strictOpened.device.destroy()
+			fastOpened.device.destroy()
+		})
+		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+		const arch = options.context.architecture
+		const stride = computeCacheRowBytes(arch.groups * arch.head, 'Q8_0')
+		const pageBytes = 2 * limit * stride
+		const refPages = Array.from({ length: 12 }, (_, id): BatchPage => ({
+			id: id + 1,
+			format: 'Q8_0',
+			block: limit,
+			stride,
+			buffer: new ArrayBuffer(pageBytes),
+		}))
+		const fastPages = Array.from({ length: 12 }, (_, id): BatchPage => ({
+			id: id + 1,
+			format: 'Q8_0',
+			block: limit,
+			stride,
+			buffer: new ArrayBuffer(pageBytes),
+		}))
+		for (let idx = 0; idx < 12; idx += 1) {
+			const entries = [((idx * 3) % 19) + 1, ((idx * 5 + 2) % 23) + 1]
+			await Promise.all([
+				refGpu.batch({
+					spans: [
+						{
+							entries,
+							past: 0,
+							positions: [
+								[0, 0, 0],
+								[1, 1, 1],
+							],
+							pages: [requireValue(refPages[idx], 'zeroKV ref page')],
+							readout: false,
+						},
+					],
+					check: stageNothing,
+				}),
+				fastGpu.batch({
+					spans: [
+						{
+							entries,
+							past: 0,
+							positions: [
+								[0, 0, 0],
+								[1, 1, 1],
+							],
+							pages: [requireValue(fastPages[idx], 'zeroKV fast page')],
+							readout: false,
+						},
+					],
+					check: stageNothing,
+				}),
+			])
+		}
+		fastDispatched.clear()
+		const [refDecode, fastDecode] = await Promise.all([
+			refGpu.batch({
+				spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
+					entries: [((idx + 11) % 31) + 1],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [requireValue(refPages[idx], 'zeroKV ref decode page')],
+					readout: true,
+				})),
+				check: stageNothing,
+			}),
+			fastGpu.batch({
+				spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
+					entries: [((idx + 11) % 31) + 1],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [requireValue(fastPages[idx], 'zeroKV fast decode page')],
+					readout: true,
+				})),
+				check: stageNothing,
+			}),
+		])
+		expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
+		expect(fastDispatched.has('attend.slotsQ8_0Decode')).toBe(true)
+		fastDispatched.clear()
+		const fastWide = await fastGpu.batch({
+			spans: Array.from({ length: 12 }, (_, idx): BatchSpan => ({
+				entries: [((idx + 11) % 31) + 1],
+				past: 2,
+				positions: [[2, 2, 2]],
+				pages: [requireValue(fastPages[idx], 'zeroKV fast wide page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
+		expect(fastDispatched.has('attend.slotsQ8_0Fast')).toBe(true)
+		for (let idx = 0; idx < 4; idx += 1) {
+			const fLogit = requireValue(fastDecode.logits[idx], 'zeroKV fast decode logits')
+			const rLogit = requireValue(refDecode.logits[idx], 'zeroKV ref decode logits')
+			for (const value of fLogit) expect(Number.isFinite(value)).toBe(true)
+			const cmp = compareVectors(fLogit, rLogit)
+			expect(cmp.cosine).toBeGreaterThan(0.99999)
+			expect(cmp.maxDiff).toBeLessThan(1e-4)
+		}
+		for (const logit of fastWide.logits) {
+			for (const value of logit) expect(Number.isFinite(value)).toBe(true)
+		}
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('clamps extreme-magnitude KV scales to finite F16 without NaN or Inf on real Q8_0 slotted kernels', async () => {
+		const limit = 32
+		const base = buildQ8SlotTestBase('extremeKV')
+		const options = await createBackboneOptions(base, limit)
+		await options.executor.destroy()
+		const fastOpened = await openPassDevice()
+		const fastDispatched = recordDispatchedPipelines(fastOpened.device)
+		const uncaptured: GPUError[] = []
+		fastOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const fastGpu = new GraphicsForward(fastOpened.device, {
+			context: { ...options.context, strict: false },
+			weights: options.weights,
+		})
+		onTestFinished(async () => {
+			await fastGpu.destroy()
+			fastOpened.device.destroy()
+		})
+		await fastGpu.warmup()
+		const arch = options.context.architecture
+		const stride = computeCacheRowBytes(arch.groups * arch.head, 'Q8_0')
+		const pageBytes = 2 * limit * stride
+		const fastPages = Array.from({ length: 12 }, (_, id): BatchPage => ({
+			id: id + 1,
+			format: 'Q8_0',
+			block: limit,
+			stride,
+			buffer: new ArrayBuffer(pageBytes),
+		}))
+		for (let idx = 0; idx < 12; idx += 1) {
+			const entries = [((idx * 3) % 19) + 1, ((idx * 5 + 2) % 23) + 1]
+			await fastGpu.batch({
+				spans: [
+					{
+						entries,
+						past: 0,
+						positions: [
+							[0, 0, 0],
+							[1, 1, 1],
+						],
+						pages: [requireValue(fastPages[idx], 'extremeKV fast page')],
+						readout: false,
+					},
+				],
+				check: stageNothing,
+			})
+		}
+		fastDispatched.clear()
+		const fastDecode = await fastGpu.batch({
+			spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
+				entries: [((idx + 11) % 31) + 1],
+				past: 2,
+				positions: [[2, 2, 2]],
+				pages: [requireValue(fastPages[idx], 'extremeKV fast decode page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
+		expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
+		expect(fastDispatched.has('attend.slotsQ8_0Decode')).toBe(true)
+		fastDispatched.clear()
+		const fastWide = await fastGpu.batch({
+			spans: Array.from({ length: 12 }, (_, idx): BatchSpan => ({
+				entries: [((idx + 11) % 31) + 1],
+				past: 2,
+				positions: [[2, 2, 2]],
+				pages: [requireValue(fastPages[idx], 'extremeKV fast wide page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
+		expect(fastDispatched.has('attend.slotsQ8_0Fast')).toBe(true)
+		for (const logit of [...fastDecode.logits, ...fastWide.logits]) {
+			for (const value of logit) expect(Number.isFinite(value)).toBe(true)
+			expect(logit.some((value) => Math.abs(value) > 0)).toBe(true)
+		}
+		expect(uncaptured).toStrictEqual([])
+	})
+
+	it('preserves exact tokens across Q8_0 prefix page writeback, reload, and readCacheRow compatibility on real Q8_0 slotted kernels', async () => {
+		const prefixBase = buildQ8SlotTestBase('normal')
+		const warmOpts = await createBackboneOptions(prefixBase, 24)
+		const coldOpts = await createBackboneOptions(prefixBase, 24)
+		const fastCrossOpts = await createBackboneOptions(prefixBase, 24)
+		const strictCrossOpts = await createBackboneOptions(prefixBase, 24)
+		await Promise.all([
+			warmOpts.executor.destroy(),
+			coldOpts.executor.destroy(),
+			fastCrossOpts.executor.destroy(),
+			strictCrossOpts.executor.destroy(),
+		])
+		const warmOpened = await openPassDevice()
+		const warmDispatched = recordDispatchedPipelines(warmOpened.device)
+		const uncaptured: GPUError[] = []
+		warmOpened.device.addEventListener('uncapturederror', (event) => {
+			uncaptured.push(event.error)
+		})
+		const warmForward = new GraphicsForward(warmOpened.device, {
+			context: { ...warmOpts.context, strict: false },
+			weights: warmOpts.weights,
+		})
+		const coldForward = await createGraphicsForward(pickGraphicsForwardInput(coldOpts))
+		const warmScheduler = new BatchScheduler({
+			forward: warmForward,
+			tokenizer: warmOpts.tokenizer,
+			architecture: warmOpts.context.architecture,
+			digest: warmOpts.digest,
+			limit: 24,
+			slots: 4,
+			block: 4,
+			chunk: 4,
+			cache: 'Q8_0',
+		})
+		const coldScheduler = new BatchScheduler({
+			forward: coldForward,
+			tokenizer: coldOpts.tokenizer,
+			architecture: coldOpts.context.architecture,
+			digest: coldOpts.digest,
+			limit: 24,
+			slots: 4,
+			block: 4,
+			chunk: 4,
+			cache: 'Q8_0',
+		})
+		const fastCrossOpened = await openPassDevice()
+		const strictCrossOpened = await openPassDevice()
+		const fastCross = new GraphicsForward(fastCrossOpened.device, {
+			context: { ...fastCrossOpts.context, strict: false },
+			weights: fastCrossOpts.weights,
+		})
+		const strictCross = new GraphicsForward(strictCrossOpened.device, {
+			context: { ...strictCrossOpts.context, strict: true },
+			weights: strictCrossOpts.weights,
+		})
+		onTestFinished(async () => {
+			await Promise.all([
+				warmScheduler.destroy(),
+				coldScheduler.destroy(),
+				fastCross.destroy(),
+				strictCross.destroy(),
+			])
+			warmOpened.device.destroy()
+			fastCrossOpened.device.destroy()
+			strictCrossOpened.device.destroy()
+		})
+
+		const seedPrompt = [1, 2, 3, 4, 5, 6]
+		const sharedPrompt = [1, 2, 3, 4, 7]
+		const disjointPrompt = [8, 9, 10, 11]
+		await collectGeneration(
+			warmScheduler.generate(seedPrompt, { limit: 3, sampler: createSampler({ temperature: 0 }) }),
+		)
+		const warmShared = await collectGeneration(
+			warmScheduler.generate(sharedPrompt, {
+				limit: 3,
+				sampler: createSampler({ temperature: 0 }),
+			}),
+		)
+		const coldShared = await collectGeneration(
+			coldScheduler.generate(sharedPrompt, {
+				limit: 3,
+				sampler: createSampler({ temperature: 0 }),
+			}),
+		)
+		const warmDisjoint = await collectGeneration(
+			warmScheduler.generate(disjointPrompt, {
+				limit: 3,
+				sampler: createSampler({ temperature: 0 }),
+			}),
+		)
+		const coldDisjoint = await collectGeneration(
+			coldScheduler.generate(disjointPrompt, {
+				limit: 3,
+				sampler: createSampler({ temperature: 0 }),
+			}),
+		)
+		expect(warmShared).toStrictEqual(coldShared)
+		expect(warmDisjoint).toStrictEqual(coldDisjoint)
+		expect(warmScheduler.stats().hits).toBeGreaterThanOrEqual(1)
+		expect(warmDispatched.has('copy.slotsQ8_0')).toBe(true)
+		expect(warmDispatched.has('attend.slotsQ8_0Decode')).toBe(true)
+		expect(warmDispatched.has('attend.slots')).toBe(false)
+
+		// Byte-layout cross-check: GPU copy.slotsQ8_0 page bytes vs CPU readCacheRow unpacking on strict: true.
+		await Promise.all([fastCross.warmup(), strictCross.warmup()])
+		const crossArch = fastCrossOpts.context.architecture
+		const crossStride = computeCacheRowBytes(crossArch.groups * crossArch.head, 'Q8_0')
+		const crossPageBytes = 2 * 24 * crossStride
+		const sharedPage: BatchPage = {
+			id: 91,
+			format: 'Q8_0',
+			block: 24,
+			stride: crossStride,
+			buffer: new ArrayBuffer(crossPageBytes),
+		}
+		await fastCross.batch({
+			spans: [
+				{
+					entries: [1, 2, 3, 4],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+						[3, 3, 3],
+					],
+					pages: [sharedPage],
+					readout: false,
+				},
+			],
+			check: stageNothing,
+		})
+		const [fastOut, strictOut] = await Promise.all([
+			fastCross.batch({
+				spans: [
+					{
+						entries: [5],
+						past: 4,
+						positions: [[4, 4, 4]],
+						pages: [sharedPage],
+						writeback: false,
+						readout: true,
+					},
+				],
+				check: stageNothing,
+			}),
+			strictCross.batch({
+				spans: [
+					{
+						entries: [5],
+						past: 4,
+						positions: [[4, 4, 4]],
+						pages: [sharedPage],
+						writeback: false,
+						readout: true,
+					},
+				],
+				check: stageNothing,
+			}),
+		])
+		const crossCmp = compareVectors(
+			requireValue(fastOut.logits[0], 'cross fast logit'),
+			requireValue(strictOut.logits[0], 'cross strict logit'),
+		)
+		expect(crossCmp.cosine).toBeGreaterThan(0.9999)
+		expect(crossCmp.maxDiff).toBeLessThan(5e-2)
+		expect(uncaptured).toStrictEqual([])
 	})
 })

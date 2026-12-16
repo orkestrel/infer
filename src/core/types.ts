@@ -8360,9 +8360,12 @@ export type PassFamily = Extract<
  * `argmax1`, `argmax2`, `topk1`, `topk2`, and `mask` stages, `adamw` its `norm`, `reduce`, and
  * `update` stages, `route` its `tally` and `combined` modes, `expert` its `gradient`, `fast`, and
  * `tile32` modes, `expertGate` its `main`, `fast`, and `tile32` entries, `attend` its `main`,
- * `slot`, `fast`, `slotFast`, `slots`, and `slotsFast` entries, and `copy`, `convolve`, and
- * `recur` their GPU-resident batched `slot` entries and multi-slot batched `slots` entries
- * alongside `main`. Every other member keeps the one entry `main`. The fused passes are
+ * `slot`, `fast`, `slotFast`, `slots`, `slotsFast`, `slotsF16Fast`, `slotsQ8_0Fast`, `decode`,
+ * `slotsDecode`, `slotsF16Decode`, and `slotsQ8_0Decode` entries, `copy` its `main`, `slot`,
+ * `slots`, `slotsF16`, and `slotsQ8_0` entries, `multiplyBitset` its `main` and `compact` entries,
+ * `addNorm` its `main` and `fast` entries, and `convolve` and `recur` their GPU-resident batched
+ * `slot` entries and multi-slot batched `slots` entries alongside `main`. Every other member keeps
+ * the one entry `main`. The fused passes are
  * `addNorm`, `ropeCache`, `deltaPrep`, `deltaGateNorm`, and `routeFused`; `expertBucket` is a
  * single-entry tile-bucketing pass whose one program runs on the `state` and `buckets` buffers
  * in every weight format.
@@ -8384,7 +8387,7 @@ export interface PassEntryMap {
 	/** Names the entries of the `rotate` pass program. */
 	readonly rotate: 'main' | 'inverse' | 'shift'
 	/** Names the entries of the `copy` pass program. */
-	readonly copy: 'main' | 'slot' | 'slots' | 'slotsF16'
+	readonly copy: 'main' | 'slot' | 'slots' | 'slotsF16' | 'slotsQ8_0'
 	/** Names the entries of the `attend` pass program. */
 	readonly attend:
 		| 'main'
@@ -8394,9 +8397,11 @@ export interface PassEntryMap {
 		| 'slots'
 		| 'slotsFast'
 		| 'slotsF16Fast'
+		| 'slotsQ8_0Fast'
 		| 'decode'
 		| 'slotsDecode'
 		| 'slotsF16Decode'
+		| 'slotsQ8_0Decode'
 	/** Names the entry of the `scale` pass program. */
 	readonly scale: 'main'
 	/** Names the entry of the `add` pass program. */
@@ -8414,7 +8419,7 @@ export interface PassEntryMap {
 	/** Names the entry of the `pool` pass program. */
 	readonly pool: 'main'
 	/** Names the entries of the `lora` pass program. */
-	readonly lora: 'project' | 'accumulate'
+	readonly lora: 'project' | 'projectFast' | 'accumulate'
 	/** Names the entries of the `select` pass program. */
 	readonly select: 'argmax1' | 'argmax2' | 'topk1' | 'topk2' | 'mask' | 'bitset'
 	/** Names the entries of the `transpose` pass program. */
@@ -8439,8 +8444,8 @@ export interface PassEntryMap {
 	readonly mixture: 'main'
 	/** Names the entry of the `factor` pass program. */
 	readonly factor: 'main'
-	/** Names the entry of the `addNorm` pass program. */
-	readonly addNorm: 'main'
+	/** Names the entries of the `addNorm` pass program. */
+	readonly addNorm: 'main' | 'fast'
 	/** Names the entry of the `ropeCache` pass program. */
 	readonly ropeCache: 'main'
 	/** Names the entry of the `deltaPrep` pass program. */
@@ -8453,8 +8458,8 @@ export interface PassEntryMap {
 	readonly expertGate: 'main' | 'fast' | 'tile32'
 	/** Names the entry of the `expertBucket` pass program. */
 	readonly expertBucket: 'main'
-	/** Names the entry of the `multiplyBitset` pass program. */
-	readonly multiplyBitset: 'main'
+	/** Names the entries of the `multiplyBitset` pass program. */
+	readonly multiplyBitset: 'main' | 'compact'
 	/** Names the entries of the `multiplyLora` pass program. */
 	readonly multiplyLora:
 		| 'fast1'
@@ -8521,10 +8526,13 @@ export type PassSelection<P extends PassProgram = PassProgram> = {
  * `wy*` gated delta rule entries and `reduceGrouped`. `skinnyMultiply` and `skinnyTranspose` each
  * declare one `main` entry on 64-invocation workgroups, which `resolveSkinnyPass` routes an `F32`
  * low-rank `multiply` or `transpose` pass to outside strict mode. `wideMultiply` (`128×64×16`),
- * `tallMultiply` (`64×128×16`), `tallTranspose` (`64×128×16`), and `wideOuter` (`64×128×16`) run
- * 256-invocation `vec4<f32>` wide/tall tile passes outside strict mode, while for `head <= 16`
- * outside strict mode, `attendBwd.fwdStatsFast` (`64`), `attendBwd.bwdQFast` (`128`), and
- * `attendBwd.bwdKVFast` (`64`) run `lse2` + optional `f16` fast-path attention passes.
+ * `wideMultiplyQ8_0` (`128×64×32`), `tallMultiply` (`64×128×16`), `tallTranspose` (`64×128×16`),
+ * `tallTransposeQ8_0` (`64×128×32`), and `wideOuter` (`64×128×16`) run 256-invocation `vec4<f32>`
+ * wide/tall tile passes outside strict mode, while outside strict mode `attendBwd.fwdStatsFast`
+ * (`128`), `attendBwd.bwdQFast` (`128`), and `attendBwd.bwdKVFast` (`64`) run `head <= 16` `lse2`
+ * fast-path attention passes and `attendBwd.fwdStatsFast64`, `attendBwd.bwdQFast64`, and
+ * `attendBwd.bwdKVFast64` (`128`) run `16 < head <= 64` (`head % 4 === 0`) `lse2` fast-path
+ * attention passes.
  *
  * @example
  * ```ts
@@ -8550,12 +8558,15 @@ export interface BackwardEntryMap {
 	readonly attendBwd:
 		| 'fwdStats'
 		| 'fwdStatsFast'
+		| 'fwdStatsFast64'
 		| 'prepDelta'
 		| 'prepDeltaFast'
 		| 'bwdQ'
 		| 'bwdQFast'
+		| 'bwdQFast64'
 		| 'bwdKV'
 		| 'bwdKVFast'
+		| 'bwdKVFast64'
 	/** Names the entry of the unit normalization backward program. */
 	readonly unitBwd: 'main'
 	/** Names the entries of the causal convolution backward program. */
@@ -8593,10 +8604,14 @@ export interface BackwardEntryMap {
 	readonly skinnyTranspose: 'main'
 	/** Names the entry of the wide `F32` tiled multiply program (`128×64×16`). */
 	readonly wideMultiply: 'main'
+	/** Names the entry of the wide `Q8_0` tiled multiply program (`128×64×32`). */
+	readonly wideMultiplyQ8_0: 'main'
 	/** Names the entry of the tall `F32` tiled multiply program (`64×128×16`). */
 	readonly tallMultiply: 'main'
 	/** Names the entry of the tall `F32` tiled transposed multiply program (`64×128×16`). */
 	readonly tallTranspose: 'main'
+	/** Names the entry of the tall `Q8_0` tiled transposed multiply program (`64×128×32`). */
+	readonly tallTransposeQ8_0: 'main'
 	/** Names the entry of the wide `F32` tiled outer-product gradient program (`64×128×16`). */
 	readonly wideOuter: 'main'
 }

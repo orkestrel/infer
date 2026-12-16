@@ -1,23 +1,30 @@
 import type { PassDispatch } from '@src/core'
-import { captureError } from '@orkestrel/test'
+import { captureError, createRecorder } from '@orkestrel/test'
 import {
 	BACKWARD_LIMITS,
 	BACKWARD_PROGRAMS,
 	BACKWARD_SHAPES,
 	DELTA_WY_CHUNK,
 	GraphicsBackward,
+	importBase,
 	isInferError,
 	PASS_GEMM_MIN,
 	PASS_SKINNY_RANK,
 	PASS_SKINNY_SPAN,
+	quantizeBase,
 	resolveSkinnyPass,
 } from '@src/core'
 import { renderWGSLProgram } from '@orkestrel/wgsl'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildConfigJSON,
+	buildFixtureSafetensors,
+	buildFixtureValues,
 	buildMoEBase,
 	buildTinyBase,
+	buildTokenizerJSON,
 	createBackboneOptions,
+	stageNothing,
 	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
 
@@ -223,4 +230,464 @@ describe('GraphicsBackward', () => {
 			expect(slots).toBe(item.expectReuse ? item.batches * wyChunks : item.batches)
 		}
 	})
+
+	it.for([
+		{ format: 'F32' as const, strict: false, expectQ8: false },
+		{ format: 'Q8_0' as const, strict: false, expectQ8: true },
+		{ format: 'Q8_0' as const, strict: true, expectQ8: false },
+	])(
+		'prepares wideMultiplyQ8_0 and tallTransposeQ8_0 for $format strict=$strict only when Q8_0 and non-strict',
+		async ({ format, strict, expectQ8 }) => {
+			const hidden = 256
+			const kv = 128
+			const ffn = 512
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, hidden]],
+				['model.layers.0.input_layernorm.weight', [hidden]],
+				['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+				['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+				['model.layers.0.post_attention_layernorm.weight', [hidden]],
+				['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+				['model.norm.weight', [hidden]],
+			]
+			const f32Base = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const count = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
+							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
+						)
+						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: hidden,
+					intermediate_size: ffn,
+					num_attention_heads: 4,
+					num_key_value_heads: 2,
+					num_hidden_layers: 1,
+				}),
+			)
+			const baseBytes = format === 'Q8_0' ? quantizeBase(f32Base, 'Q8_0') : f32Base
+			const options = await createBackboneOptions(baseBytes, 64)
+			onTestFinished(() => options.executor.destroy())
+			const compiled: string[] = []
+			const bufferEnds = createRecorder()
+			const writes = createRecorder()
+			const submits = createRecorder()
+			const pushes = createRecorder()
+			const deviceEnds = createRecorder()
+			const limits = {
+				maxBufferSize: 2 ** 32,
+				maxStorageBufferBindingSize: 2 ** 32,
+				maxStorageBuffersPerShaderStage: 10,
+				minStorageBufferOffsetAlignment: 256,
+				minUniformBufferOffsetAlignment: 256,
+				maxComputeWorkgroupsPerDimension: 65_535,
+				maxComputeInvocationsPerWorkgroup: 256,
+				maxComputeWorkgroupStorageSize: 16_384,
+			}
+			const device = Object.assign(
+				{
+					limits,
+					features: new Set<string>(),
+					lost: new Promise<never>(stageNothing),
+					queue: {
+						writeBuffer: writes.handler,
+						submit: submits.handler,
+						onSubmittedWorkDone: async () => undefined,
+					},
+					pushErrorScope: pushes.handler,
+					destroy: deviceEnds.handler,
+				},
+				{
+					createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+						size: descriptor.size,
+						usage: descriptor.usage,
+						destroy: bufferEnds.handler,
+						mapAsync: async () => undefined,
+						getMappedRange: () => new ArrayBuffer(descriptor.size),
+						unmap: () => undefined,
+					}),
+					createBindGroupLayout: () => ({}),
+					createBindGroup: () => ({}),
+					createPipelineLayout: () => ({}),
+					createShaderModule: (descriptor: { readonly label?: string }) => {
+						if (descriptor.label !== undefined) compiled.push(descriptor.label)
+						return { getCompilationInfo: async () => ({ messages: [] }) }
+					},
+					createComputePipelineAsync: async () => ({}),
+					createCommandEncoder: () => ({
+						clearBuffer: () => undefined,
+						copyBufferToBuffer: () => undefined,
+						beginComputePass: () => ({
+							setPipeline: () => undefined,
+							setBindGroup: () => undefined,
+							dispatchWorkgroups: () => undefined,
+							end: () => undefined,
+						}),
+						finish: () => ({}),
+					}),
+					popErrorScope: async () => null,
+				},
+			)
+			const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				device,
+				{
+					context: { ...options.context, strict },
+					weights: options.weights,
+				},
+			])
+			await backward.configure({
+				mode: 'section',
+				segment: 64,
+				section: { targets: ['attn_q'] },
+			})
+			await backward.zero()
+			await backward.accumulate({
+				tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 8),
+				prompt: 2,
+			})
+			await backward.destroy()
+			expect(compiled.includes('wideMultiplyQ8_0.main')).toBe(expectQ8)
+			expect(compiled.includes('tallTransposeQ8_0.main')).toBe(expectQ8)
+			expect(compiled.includes('attendBwd.fwdStatsFast64')).toBe(!strict)
+			expect(compiled.includes('attendBwd.bwdQFast64')).toBe(!strict)
+			expect(compiled.includes('attendBwd.bwdKVFast64')).toBe(!strict)
+			expect(compiled.includes('attendBwd.fwdStatsFast')).toBe(false)
+		},
+	)
+
+	it.for([
+		{
+			head: 16,
+			strict: false,
+			expected: ['attendBwd.fwdStatsFast', 'attendBwd.bwdQ', 'attendBwd.bwdKVFast'],
+		},
+		{
+			head: 18,
+			strict: false,
+			expected: ['attendBwd.fwdStats', 'attendBwd.bwdQ', 'attendBwd.bwdKV'],
+		},
+		{
+			head: 20,
+			strict: false,
+			expected: ['attendBwd.fwdStatsFast64', 'attendBwd.bwdQFast64', 'attendBwd.bwdKVFast64'],
+		},
+		{
+			head: 32,
+			strict: false,
+			expected: ['attendBwd.fwdStatsFast64', 'attendBwd.bwdQFast64', 'attendBwd.bwdKVFast64'],
+		},
+		{
+			head: 48,
+			strict: false,
+			expected: ['attendBwd.fwdStatsFast64', 'attendBwd.bwdQFast64', 'attendBwd.bwdKVFast64'],
+		},
+		{
+			head: 64,
+			strict: false,
+			expected: ['attendBwd.fwdStatsFast64', 'attendBwd.bwdQFast64', 'attendBwd.bwdKVFast64'],
+		},
+		{
+			head: 128,
+			strict: false,
+			expected: ['attendBwd.fwdStats', 'attendBwd.bwdQ', 'attendBwd.bwdKV'],
+		},
+		{
+			head: 32,
+			strict: true,
+			expected: ['attendBwd.fwdStats', 'attendBwd.bwdQ', 'attendBwd.bwdKV'],
+		},
+		{
+			head: 48,
+			strict: true,
+			expected: ['attendBwd.fwdStats', 'attendBwd.bwdQ', 'attendBwd.bwdKV'],
+		},
+		{
+			head: 64,
+			strict: true,
+			expected: ['attendBwd.fwdStats', 'attendBwd.bwdQ', 'attendBwd.bwdKV'],
+		},
+	])(
+		'routes attendBwd for head=$head strict=$strict to the gated entries',
+		async ({ head, strict, expected }) => {
+			const hidden = head * 2
+			const kv = head
+			const ffn = hidden * 2
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, hidden]],
+				['model.layers.0.input_layernorm.weight', [hidden]],
+				['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+				['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+				['model.layers.0.post_attention_layernorm.weight', [hidden]],
+				['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+				['model.norm.weight', [hidden]],
+			]
+			const f32Base = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const count = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
+							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
+						)
+						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: hidden,
+					intermediate_size: ffn,
+					num_attention_heads: 2,
+					num_key_value_heads: 1,
+					num_hidden_layers: 1,
+				}),
+			)
+			const options = await createBackboneOptions(f32Base, 64)
+			onTestFinished(() => options.executor.destroy())
+			const dispatched: string[] = []
+			const bufferEnds = createRecorder()
+			const writes = createRecorder()
+			const submits = createRecorder()
+			const pushes = createRecorder()
+			const deviceEnds = createRecorder()
+			const limits = {
+				maxBufferSize: 2 ** 32,
+				maxStorageBufferBindingSize: 2 ** 32,
+				maxStorageBuffersPerShaderStage: 10,
+				minStorageBufferOffsetAlignment: 256,
+				minUniformBufferOffsetAlignment: 256,
+				maxComputeWorkgroupsPerDimension: 65_535,
+				maxComputeInvocationsPerWorkgroup: 256,
+				maxComputeWorkgroupStorageSize: 16_384,
+			}
+			const device = Object.assign(
+				{
+					limits,
+					features: new Set<string>(),
+					lost: new Promise<never>(stageNothing),
+					queue: {
+						writeBuffer: writes.handler,
+						submit: submits.handler,
+						onSubmittedWorkDone: async () => undefined,
+					},
+					pushErrorScope: pushes.handler,
+					destroy: deviceEnds.handler,
+				},
+				{
+					createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+						size: descriptor.size,
+						usage: descriptor.usage,
+						destroy: bufferEnds.handler,
+						mapAsync: async () => undefined,
+						getMappedRange: () => new ArrayBuffer(descriptor.size),
+						unmap: () => undefined,
+					}),
+					createBindGroupLayout: () => ({}),
+					createBindGroup: () => ({}),
+					createPipelineLayout: () => ({}),
+					createShaderModule: (descriptor: { readonly label?: string }) => ({
+						label: descriptor.label ?? '',
+						getCompilationInfo: async () => ({ messages: [] }),
+					}),
+					createComputePipelineAsync: async (descriptor: {
+						readonly compute: { readonly module: { readonly label?: string } }
+					}) => ({ label: descriptor.compute.module.label ?? '' }),
+					createCommandEncoder: () => ({
+						clearBuffer: () => undefined,
+						copyBufferToBuffer: () => undefined,
+						beginComputePass: () => ({
+							setPipeline: (pipe: { readonly label?: string }) => {
+								if (pipe.label !== undefined && pipe.label.length > 0) {
+									dispatched.push(pipe.label)
+								}
+							},
+							setBindGroup: () => undefined,
+							dispatchWorkgroups: () => undefined,
+							end: () => undefined,
+						}),
+						finish: () => ({}),
+					}),
+					popErrorScope: async () => null,
+				},
+			)
+			const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				device,
+				{
+					context: { ...options.context, strict },
+					weights: options.weights,
+				},
+			])
+			await backward.configure({
+				mode: 'section',
+				segment: 64,
+				section: { targets: ['attn_q'] },
+			})
+			await backward.zero()
+			await backward.accumulate({
+				tokens: Uint32Array.from({ length: 64 }, (_, i) => i % 16),
+				prompt: 8,
+			})
+			await backward.destroy()
+			const attendDispatches = Array.from(
+				new Set(dispatched.filter((label) => label.startsWith('attendBwd.'))),
+			)
+			expect(expected.every((name) => attendDispatches.includes(name))).toBe(true)
+			expect(
+				attendDispatches.some(
+					(name) =>
+						(name === 'attendBwd.fwdStatsFast64' ||
+							name === 'attendBwd.bwdQFast64' ||
+							name === 'attendBwd.bwdKVFast64') &&
+						!expected.includes(name),
+				),
+			).toBe(false)
+		},
+	)
+
+	it.for([
+		{ strict: false, count: 1024, expectWideQ8: true, expectTallQ8: true },
+		{ strict: true, count: 1024, expectWideQ8: false, expectTallQ8: false },
+		{ strict: false, count: 64, expectWideQ8: false, expectTallQ8: false },
+	])(
+		'gates wideMultiplyQ8_0 and tallTransposeQ8_0 on strict=$strict and count=$count',
+		async ({ strict, count, expectWideQ8, expectTallQ8 }) => {
+			const hidden = 256
+			const kv = 128
+			const ffn = 512
+			const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+				['model.embed_tokens.weight', [264, hidden]],
+				['model.layers.0.input_layernorm.weight', [hidden]],
+				['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+				['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+				['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+				['model.layers.0.post_attention_layernorm.weight', [hidden]],
+				['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+				['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+				['model.norm.weight', [hidden]],
+			]
+			const f32Base = importBase(
+				buildFixtureSafetensors(
+					specs.map(([name, shape], index) => {
+						const size = shape.reduce((acc, dim) => acc * dim, 1)
+						const vals = Float32Array.from(buildFixtureValues(index, size), (v) =>
+							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
+						)
+						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+					}),
+				),
+				buildTokenizerJSON(),
+				buildConfigJSON({
+					hidden_size: hidden,
+					intermediate_size: ffn,
+					num_attention_heads: 4,
+					num_key_value_heads: 2,
+					num_hidden_layers: 1,
+					max_position_embeddings: 512,
+				}),
+			)
+			const q8Base = quantizeBase(f32Base, 'Q8_0')
+			const options = await createBackboneOptions(q8Base, 256)
+			onTestFinished(() => options.executor.destroy())
+			const dispatched: string[] = []
+			const bufferEnds = createRecorder()
+			const writes = createRecorder()
+			const submits = createRecorder()
+			const pushes = createRecorder()
+			const deviceEnds = createRecorder()
+			const limits = {
+				maxBufferSize: 2 ** 32,
+				maxStorageBufferBindingSize: 2 ** 32,
+				maxStorageBuffersPerShaderStage: 10,
+				minStorageBufferOffsetAlignment: 256,
+				minUniformBufferOffsetAlignment: 256,
+				maxComputeWorkgroupsPerDimension: 65_535,
+				maxComputeInvocationsPerWorkgroup: 256,
+				maxComputeWorkgroupStorageSize: 16_384,
+			}
+			const device = Object.assign(
+				{
+					limits,
+					features: new Set<string>(),
+					lost: new Promise<never>(stageNothing),
+					queue: {
+						writeBuffer: writes.handler,
+						submit: submits.handler,
+						onSubmittedWorkDone: async () => undefined,
+					},
+					pushErrorScope: pushes.handler,
+					destroy: deviceEnds.handler,
+				},
+				{
+					createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => ({
+						size: descriptor.size,
+						usage: descriptor.usage,
+						destroy: bufferEnds.handler,
+						mapAsync: async () => undefined,
+						getMappedRange: () => new ArrayBuffer(descriptor.size),
+						unmap: () => undefined,
+					}),
+					createBindGroupLayout: () => ({}),
+					createBindGroup: () => ({}),
+					createPipelineLayout: () => ({}),
+					createShaderModule: (descriptor: { readonly label?: string }) => ({
+						label: descriptor.label ?? '',
+						getCompilationInfo: async () => ({ messages: [] }),
+					}),
+					createComputePipelineAsync: async (descriptor: {
+						readonly compute: { readonly module: { readonly label?: string } }
+					}) => ({ label: descriptor.compute.module.label ?? '' }),
+					createCommandEncoder: () => ({
+						clearBuffer: () => undefined,
+						copyBufferToBuffer: () => undefined,
+						beginComputePass: () => ({
+							setPipeline: (pipe: { readonly label?: string }) => {
+								if (pipe.label !== undefined && pipe.label.length > 0) {
+									dispatched.push(pipe.label)
+								}
+							},
+							setBindGroup: () => undefined,
+							dispatchWorkgroups: () => undefined,
+							end: () => undefined,
+						}),
+						finish: () => ({}),
+					}),
+					popErrorScope: async () => null,
+				},
+			)
+			const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				device,
+				{
+					context: { ...options.context, strict },
+					weights: options.weights,
+				},
+			])
+			await backward.configure({
+				mode: 'adapter',
+				segment: 256,
+				adapter: { rank: 2, alpha: 4, targets: ['attn_q', 'ffn_down'] },
+			})
+			await backward.zero()
+			const batchSize = count / 256
+			const spans = Array.from({ length: Math.max(1, batchSize) }, () => ({
+				tokens: Uint32Array.from({ length: Math.min(256, count) }, (_, i) => i % 16),
+				prompt: 8,
+			}))
+			await backward.batch(spans)
+			await backward.destroy()
+			expect(dispatched.includes('wideMultiplyQ8_0.main')).toBe(expectWideQ8)
+			expect(dispatched.includes('tallTransposeQ8_0.main')).toBe(expectTallQ8)
+		},
+	)
 })
