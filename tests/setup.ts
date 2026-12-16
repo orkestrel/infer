@@ -118,6 +118,7 @@ import type {
 import type { Result } from '@orkestrel/contract'
 import type { Raster } from '@orkestrel/image'
 import type { MatrixCase, MatrixSubject, RecorderInterface } from '@orkestrel/test'
+import { WGSL_USAGE } from '@orkestrel/wgsl'
 import {
 	Adapter,
 	ADAPTER_KEYS,
@@ -24614,4 +24615,168 @@ export function createMockGraphicsDevice(rawLimits: {
 		},
 	)
 	return { device, compiled, buffers, copies, boundIds, bindEntries, limits }
+}
+
+/** Captures buffer allocations, destruction counts, and storage-binding validation findings for a mock WebGPU device. */
+export interface MockGpuReport {
+	readonly created: Array<{
+		readonly buffer: object
+		readonly size: number
+		readonly usage: number
+	}>
+	readonly destroyed: Set<object>
+	readonly bindingViolations: string[]
+	readonly aliasViolations: string[]
+}
+
+/**
+ * Builds a CPU mock WebGPU device that enforces `maxBufferSize`, `maxStorageBufferBindingSize`,
+ * offset alignment, storage usage flags, zero read/write buffer aliasing per bind group, and
+ * complete buffer destruction.
+ *
+ * @param limits - Buffer, binding, and alignment limits enforced on every allocation and bind group
+ * @returns The mock device handle and live validation report
+ */
+export function createValidatedMockDevice(limits: {
+	readonly maxBufferSize: number
+	readonly maxStorageBufferBindingSize: number
+	readonly minStorageBufferOffsetAlignment?: number
+}): { readonly device: object; readonly report: MockGpuReport } {
+	const alignment = limits.minStorageBufferOffsetAlignment ?? 256
+	const created: Array<{ readonly buffer: object; readonly size: number; readonly usage: number }> =
+		[]
+	const destroyed = new Set<object>()
+	const bindingViolations: string[] = []
+	const aliasViolations: string[] = []
+	const device = Object.assign(
+		{
+			limits: {
+				maxBufferSize: limits.maxBufferSize,
+				maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize,
+				maxStorageBuffersPerShaderStage: 10,
+				minStorageBufferOffsetAlignment: alignment,
+				minUniformBufferOffsetAlignment: 256,
+				maxComputeWorkgroupsPerDimension: 65_535,
+				maxComputeInvocationsPerWorkgroup: 256,
+				maxComputeWorkgroupStorageSize: 16_384,
+			},
+			features: new Set<string>(),
+			lost: new Promise<never>(stageNothing),
+			queue: {
+				writeBuffer: () => undefined,
+				submit: () => undefined,
+				onSubmittedWorkDone: async () => undefined,
+			},
+			pushErrorScope: () => undefined,
+			popErrorScope: async () => null,
+			destroy: () => undefined,
+		},
+		{
+			createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+				if (descriptor.size > limits.maxBufferSize) {
+					bindingViolations.push(
+						`buffer size ${descriptor.size} > maxBufferSize ${limits.maxBufferSize}`,
+					)
+				}
+				const buf = Object.assign(
+					{
+						size: descriptor.size,
+						usage: descriptor.usage,
+					},
+					{
+						destroy: () => {
+							destroyed.add(buf)
+						},
+						mapAsync: async () => undefined,
+						getMappedRange: () => new ArrayBuffer(Math.min(descriptor.size, 65_536)),
+						unmap: () => undefined,
+					},
+				)
+				created.push({ buffer: buf, size: descriptor.size, usage: descriptor.usage })
+				return buf
+			},
+			createBindGroupLayout: (descriptor: {
+				readonly entries: ReadonlyArray<{
+					readonly binding: number
+					readonly buffer?: { readonly type?: string }
+				}>
+			}) => ({ entries: descriptor.entries }),
+			createBindGroup: (descriptor: {
+				readonly layout: {
+					readonly entries?: ReadonlyArray<{
+						readonly binding: number
+						readonly buffer?: { readonly type?: string }
+					}>
+				}
+				readonly entries: ReadonlyArray<{
+					readonly binding: number
+					readonly resource: {
+						readonly buffer: { readonly size: number; readonly usage: number }
+						readonly offset?: number
+						readonly size?: number
+					}
+				}>
+			}) => {
+				const layoutMap = new Map<number, string>()
+				for (const entry of descriptor.layout.entries ?? []) {
+					if (entry.buffer?.type !== undefined) {
+						layoutMap.set(entry.binding, entry.buffer.type)
+					}
+				}
+				const accessByBuffer = new Map<object, string[]>()
+				for (const entry of descriptor.entries) {
+					const kind = layoutMap.get(entry.binding)
+					if (kind !== 'storage' && kind !== 'read-only-storage') continue
+					const { buffer } = entry.resource
+					const offset = entry.resource.offset ?? 0
+					const size = entry.resource.size ?? buffer.size - offset
+					if ((buffer.usage & WGSL_USAGE.storage) !== WGSL_USAGE.storage) {
+						bindingViolations.push(`binding ${entry.binding} lacks STORAGE usage`)
+					}
+					if (size > limits.maxStorageBufferBindingSize) {
+						bindingViolations.push(
+							`binding ${entry.binding} size ${size} > maxStorageBufferBindingSize ${limits.maxStorageBufferBindingSize}`,
+						)
+					}
+					if (offset % alignment !== 0) {
+						bindingViolations.push(
+							`binding ${entry.binding} offset ${offset} unaligned to ${alignment}`,
+						)
+					}
+					if (offset + size > buffer.size) {
+						bindingViolations.push(
+							`binding ${entry.binding} range ${offset}+${size} > buffer.size ${buffer.size}`,
+						)
+					}
+					const list = accessByBuffer.get(buffer) ?? []
+					list.push(kind)
+					accessByBuffer.set(buffer, list)
+				}
+				for (const kinds of accessByBuffer.values()) {
+					if (kinds.includes('storage') && kinds.length > 1) {
+						aliasViolations.push(`storage buffer aliased in same bind group: ${kinds.join(',')}`)
+					}
+				}
+				return {}
+			},
+			createPipelineLayout: () => ({}),
+			createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+			createComputePipelineAsync: async () => ({}),
+			createCommandEncoder: () => ({
+				clearBuffer: () => undefined,
+				copyBufferToBuffer: () => undefined,
+				beginComputePass: () => ({
+					setPipeline: () => undefined,
+					setBindGroup: () => undefined,
+					dispatchWorkgroups: () => undefined,
+					end: () => undefined,
+				}),
+				finish: () => ({}),
+			}),
+		},
+	)
+	return {
+		device,
+		report: { created, destroyed, bindingViolations, aliasViolations },
+	}
 }

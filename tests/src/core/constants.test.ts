@@ -1833,13 +1833,48 @@ describe('BACKWARD_PROGRAMS', () => {
 			state: { access: 'read', element: 'f32' },
 			outGrad: floats,
 		})
-		expect(BACKWARD_PROGRAMS.attendBwd.fwdStatsFast.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64.slots).toStrictEqual({ state: floats })
+		const readFloats = { access: 'read', element: 'f32' }
+		expect(BACKWARD_PROGRAMS.attendBwd.fwdStats.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.fwdStatsFast.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.fwdStatsFast64.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.prepDelta.slots).toStrictEqual({ state: floats })
 		expect(BACKWARD_PROGRAMS.attendBwd.prepDeltaFast.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.attendBwd.bwdQFast.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.attendBwd.bwdQFast64.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.attendBwd.bwdKVFast.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.attendBwd.bwdKVFast64.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdQ.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdQFast.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdQFast64.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdKV.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+			layerGrad: floats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdKVFast.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+			layerGrad: floats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.bwdKVFast64.slots).toStrictEqual({
+			state: floats,
+			layerKV: readFloats,
+			layerGrad: floats,
+		})
 	})
 
 	it.for(EXTENSIONS)(

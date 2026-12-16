@@ -9157,17 +9157,17 @@ export interface GraphicsWorkLayout {
 		/** Holds the readout strip logits offset. */
 		readonly logits: number
 	}
-	/** Holds active attention layer cached key/value offsets and gradients. */
+	/** Holds element offsets inside the dedicated active-layer key/value cache and gradient buffers. */
 	readonly layer: {
-		/** Holds the active attention layer's cached keys offset. */
+		/** Holds the active attention layer's cached keys offset inside the dedicated key/value buffer. */
 		readonly keys: number
-		/** Holds the active attention layer's cached values offset. */
+		/** Holds the active attention layer's cached values offset inside the dedicated key/value buffer. */
 		readonly values: number
-		/** Holds the active attention layer's key and value gradient offsets. */
+		/** Holds the active attention layer's key and value gradient offsets inside the dedicated gradient buffer. */
 		readonly gradients: {
-			/** Holds the active attention layer's key gradients offset. */
+			/** Holds the active attention layer's key gradients offset inside the dedicated gradient buffer. */
 			readonly keys: number
-			/** Holds the active attention layer's value gradients offset. */
+			/** Holds the active attention layer's value gradients offset inside the dedicated gradient buffer. */
 			readonly values: number
 		}
 	}

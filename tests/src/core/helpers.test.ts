@@ -22002,4 +22002,218 @@ describe('control-token safety helpers (H2b)', () => {
 		expect(matchesPassAlignment('F32', 0, 0, 0)).toBe(false)
 		expect(matchesPassAlignment('F32', 0, 0, -4)).toBe(false)
 	})
+
+	it('caps coalesced outer section runs at cap bytes without splitting forward or transpose runs', () => {
+		const columns = 256
+		const sliceBytes = 64 * columns * 4
+		const slices: readonly SectionRun[] = [
+			{
+				buffer: 2,
+				weightOffset: 0,
+				rows: 64,
+				activationOffset: 0,
+				activationStride: 192,
+				activeOffset: 0,
+			},
+			{
+				buffer: 2,
+				weightOffset: 64 * columns,
+				rows: 64,
+				activationOffset: 64,
+				activationStride: 192,
+				activeOffset: 64 * columns,
+			},
+			{
+				buffer: 2,
+				weightOffset: 128 * columns,
+				rows: 64,
+				activationOffset: 128,
+				activationStride: 192,
+				activeOffset: 128 * columns,
+			},
+		]
+		const uncapped = buildSectionRuns(slices, columns, true, 'outer')
+		expect(uncapped).toHaveLength(1)
+		expect(uncapped[0]?.rows).toBe(192)
+
+		const cappedTwo = buildSectionRuns(slices, columns, true, 'outer', sliceBytes * 2)
+		expect(cappedTwo).toHaveLength(2)
+		expect(cappedTwo[0]?.rows).toBe(128)
+		expect(cappedTwo[1]?.rows).toBe(64)
+
+		const cappedOne = buildSectionRuns(slices, columns, true, 'outer', sliceBytes)
+		expect(cappedOne).toHaveLength(3)
+		expect(cappedOne.map((run) => run.rows)).toStrictEqual([64, 64, 64])
+
+		const fwdCapped = buildSectionRuns(slices, columns, true, 'forward', sliceBytes)
+		const transCapped = buildSectionRuns(slices, columns, true, 'transpose', sliceBytes)
+		expect(fwdCapped).toHaveLength(1)
+		expect(transCapped).toHaveLength(1)
+	})
+
+	it('preserves single-window AdamW invariance and windows 224 MiB slabs under 128 MiB binding across standard, cautious, and compensated modes', () => {
+		const bindingLimit = 128 * 1024 * 1024
+		const limits: DeviceLimits = {
+			buffer: 256 * 1024 * 1024,
+			binding: bindingLimit,
+			bindings: 10,
+			alignment: 256,
+			groups: 65_535,
+			invocations: 256,
+			storage: 16_384,
+		}
+		const baseUpdate: OptimizerStep = {
+			step: 3,
+			rate: 1e-3,
+			decay: 1e-2,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+
+		// 1. Single-window fast path emits identical dispatch structure with partialOffset = 0 at word 13.
+		const smallSize = 4096
+		const smallBindings: readonly [
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+		] = [
+			{ buffer: 2, offset: 0, size: smallSize },
+			{ buffer: 3, offset: 0, size: smallSize },
+			{ buffer: 4, offset: 0, size: smallSize },
+			{ buffer: 5, offset: 0, size: smallSize },
+			{ buffer: 6, offset: 0, size: 4096 },
+		]
+		const smallComp = { buffer: -2, offset: 0, size: smallSize }
+		const smallStandard = buildAdamWPasses(limits, smallBindings, {
+			total: 1024,
+			update: baseUpdate,
+			gradScale: 1,
+			slices: [{ offset: 0, length: 1024, localStep: 3 }],
+		})
+		expect(smallStandard.map((pass) => pass.parameters[0])).toStrictEqual([0, 1, 2])
+		for (const pass of smallStandard) {
+			expect(pass.parameters).toHaveLength(14)
+			expect(pass.parameters[13]).toBe(0)
+			expect(pass.bindings).toStrictEqual(smallBindings)
+		}
+		const smallCautiousComp = buildAdamWPasses(limits, smallBindings, {
+			total: 1024,
+			update: { ...baseUpdate, compensated: true },
+			gradScale: 1,
+			compensation: smallComp,
+			slices: [{ offset: 0, length: 1024, localStep: 3, cautious: true }],
+		})
+		expect(smallCautiousComp.map((pass) => pass.parameters[0])).toStrictEqual([0, 1, 3, 4, 7])
+		for (const pass of smallCautiousComp) {
+			expect(pass.parameters).toHaveLength(14)
+			expect(pass.parameters[13]).toBe(0)
+		}
+
+		// 2. Multi-window path for 224 MiB slabs under 128 MiB binding limit across all 4 mode combinations.
+		const totalBytes = 224 * 1024 * 1024
+		const totalFloats = totalBytes / 4
+		const largeBindings: readonly [
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+		] = [
+			{ buffer: 2, offset: 0, size: totalBytes },
+			{ buffer: 3, offset: 0, size: totalBytes },
+			{ buffer: 4, offset: 0, size: totalBytes },
+			{ buffer: 5, offset: 0, size: totalBytes },
+			{ buffer: 6, offset: 0, size: 4096 },
+		]
+		const largeComp = { buffer: -2, offset: 0, size: totalBytes }
+		const boundaryCrossSlice = { offset: 17, length: totalFloats - 17, localStep: 3 }
+		const cases: ReadonlyArray<{
+			readonly compensated: boolean
+			readonly cautious: boolean
+			readonly updateMode: number
+		}> = [
+			{ compensated: false, cautious: false, updateMode: 2 },
+			{ compensated: false, cautious: true, updateMode: 5 },
+			{ compensated: true, cautious: false, updateMode: 6 },
+			{ compensated: true, cautious: true, updateMode: 7 },
+		]
+
+		for (const variant of cases) {
+			const passes = buildAdamWPasses(limits, largeBindings, {
+				total: totalFloats,
+				update: { ...baseUpdate, compensated: variant.compensated },
+				gradScale: 0.5,
+				...(variant.compensated ? { compensation: largeComp } : {}),
+				slices: [
+					{ offset: 0, length: 17, localStep: 3, cautious: variant.cautious },
+					{ ...boundaryCrossSlice, cautious: variant.cautious },
+				],
+			})
+			for (const pass of passes) {
+				expect(pass.parameters).toHaveLength(14)
+				for (const binding of pass.bindings) {
+					expect(binding.size).toBeLessThanOrEqual(limits.binding)
+					expect(binding.offset % limits.alignment).toBe(0)
+				}
+			}
+
+			const normPasses = passes.filter((pass) => pass.parameters[0] === 0)
+			const reducePasses = passes.filter((pass) => pass.parameters[0] === 1)
+			expect(normPasses).toHaveLength(2)
+			expect(reducePasses).toHaveLength(1)
+			const normCovered = { elements: 0, partials: 0 }
+			for (const pass of normPasses) {
+				expect(pass.parameters[13]).toBe(normCovered.partials)
+				normCovered.elements += pass.parameters[2] ?? 0
+				normCovered.partials += pass.parameters[3] ?? 0
+			}
+			expect(normCovered.elements).toBe(totalFloats)
+			expect(normCovered.partials).toBeLessThanOrEqual(256)
+			expect(reducePasses[0]?.parameters[3]).toBe(normCovered.partials)
+			expect(reducePasses[0]?.bindings[0]?.size).toBe(16)
+			expect(reducePasses[0]?.bindings[1]?.size).toBe(16)
+
+			const countPasses = passes.filter((pass) => pass.parameters[0] === 3)
+			const tallyPasses = passes.filter((pass) => pass.parameters[0] === 4)
+			expect(tallyPasses).toHaveLength(variant.cautious ? 2 : 0)
+			expect(countPasses.length).toBe(variant.cautious ? 3 : 0)
+			const bigCountPasses = countPasses.slice(1)
+			const bigCount = { elements: 0, partials: 0 }
+			for (const pass of bigCountPasses) {
+				expect(pass.parameters[13]).toBe(bigCount.partials)
+				bigCount.elements += pass.parameters[2] ?? 0
+				bigCount.partials += pass.parameters[3] ?? 0
+			}
+			expect(bigCount.elements).toBe(variant.cautious ? boundaryCrossSlice.length : 0)
+			expect(bigCount.partials).toBeLessThanOrEqual(256)
+			expect(tallyPasses[1]?.parameters[2]).toBe(
+				variant.cautious ? boundaryCrossSlice.length : undefined,
+			)
+			expect(tallyPasses[1]?.parameters[3]).toBe(variant.cautious ? bigCount.partials : undefined)
+
+			const updatePasses = passes.filter((pass) => pass.parameters[0] === variant.updateMode)
+			expect(updatePasses.length).toBeGreaterThanOrEqual(3)
+			const expectedSlotCount = variant.compensated ? 6 : 5
+			const updatedRanges: Array<readonly [start: number, end: number]> = []
+			for (const pass of updatePasses) {
+				expect(pass.bindings).toHaveLength(expectedSlotCount)
+				const paramBind = pass.bindings[0]
+				const relFloatOff = pass.parameters[1] ?? 0
+				const length = pass.parameters[2] ?? 0
+				const absStart = (paramBind?.offset ?? 0) / 4 + relFloatOff
+				updatedRanges.push([absStart, absStart + length])
+			}
+			const cursor = { next: 0 }
+			for (const [start, end] of updatedRanges) {
+				expect(start).toBe(cursor.next)
+				expect(end).toBeGreaterThan(start)
+				cursor.next = end
+			}
+			expect(cursor.next).toBe(totalFloats)
+		}
+	})
 })

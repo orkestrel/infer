@@ -30258,6 +30258,11 @@ export function buildAdamWSlices(
  * `updateCompensated`, or `count`, `tally`, `cautious`, `cautiousCompensated`) for
  * global-L2-norm-clipped decoupled AdamW over contiguous parameter slabs.
  *
+ * @remarks
+ * Keeps the single-window dispatch layout when every slab binding fits within `limits.binding`,
+ * and splits oversized slabs into alignment-bounded storage windows within `limits.binding` while
+ * packing at most 256 partial reduction slots into `scalars` through `partialOffset`.
+ *
  * @param limits - The device's limits
  * @param bindings - The five storage bindings (`params`, `grads`, `firsts`, `seconds`, `scalars`)
  * @param options - Total active parameter count, update hyperparameters, gradient scale, optional `compensation` storage binding, and slices
@@ -30299,91 +30304,496 @@ export function buildAdamWPasses(
 			code: 'ARGUMENT',
 		})
 	}
+	const [paramBinding, gradBinding, firstBinding, secondBinding, scalarBinding] = bindings
 	const updateBindings: readonly PassBinding[] =
 		update.compensated === true && compensation !== undefined
 			? [...bindings, compensation]
 			: bindings
 	const updateMode = update.compensated === true ? 6 : 2
 	const cautiousMode = update.compensated === true ? 7 : 5
-	const blocks = Math.min(256, Math.max(1, Math.ceil(total / PASS_WORKGROUP)), limits.groups)
 	const gradScaleBits = readFloatBits(gradScale)
 	const clipBits = readFloatBits(update.clip)
 	const beta1Bits = readFloatBits(update.first)
 	const beta2Bits = readFloatBits(update.second)
 	const epsilonBits = readFloatBits(update.epsilon)
-	const passes: PassDispatch[] = [
-		{
-			program: 'adamw',
-			bindings,
-			groups: [blocks, 1, 1],
-			parameters: [0, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0],
-		},
-		{
-			program: 'adamw',
-			bindings,
-			groups: [1, 1, 1],
-			parameters: [1, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0],
-		},
+	const singleWindow =
+		paramBinding.size <= limits.binding &&
+		gradBinding.size <= limits.binding &&
+		firstBinding.size <= limits.binding &&
+		secondBinding.size <= limits.binding &&
+		(compensation === undefined || compensation.size <= limits.binding)
+
+	if (singleWindow) {
+		const blocks = Math.min(256, Math.max(1, Math.ceil(total / PASS_WORKGROUP)), limits.groups)
+		const passes: PassDispatch[] = [
+			{
+				program: 'adamw',
+				bindings,
+				groups: [blocks, 1, 1],
+				parameters: [0, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
+			},
+			{
+				program: 'adamw',
+				bindings,
+				groups: [1, 1, 1],
+				parameters: [1, 0, total, blocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
+			},
+		]
+		for (const slice of slices) {
+			const corr1 = 1 - update.first ** slice.localStep
+			const corr2 = 1 - update.second ** slice.localStep
+			const rateBits = readFloatBits(slice.rate ?? update.rate)
+			const decayBits = readFloatBits(slice.decay ?? update.decay)
+			const corr1Bits = readFloatBits(corr1)
+			const corr2Bits = readFloatBits(corr2)
+			if (slice.cautious === true) {
+				const sliceBlocks = Math.min(
+					256,
+					Math.max(1, Math.ceil(slice.length / PASS_WORKGROUP)),
+					limits.groups,
+				)
+				const shared = [
+					slice.offset,
+					slice.length,
+					sliceBlocks,
+					gradScaleBits,
+					clipBits,
+					rateBits,
+					decayBits,
+					beta1Bits,
+					beta2Bits,
+					corr1Bits,
+					corr2Bits,
+					epsilonBits,
+					0,
+				] as const
+				passes.push(
+					{ program: 'adamw', bindings, groups: [sliceBlocks, 1, 1], parameters: [3, ...shared] },
+					{ program: 'adamw', bindings, groups: [1, 1, 1], parameters: [4, ...shared] },
+					{
+						program: 'adamw',
+						bindings: updateBindings,
+						groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
+						parameters: [cautiousMode, ...shared],
+					},
+				)
+				continue
+			}
+			passes.push({
+				program: 'adamw',
+				bindings: updateBindings,
+				groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
+				parameters: [
+					updateMode,
+					slice.offset,
+					slice.length,
+					blocks,
+					gradScaleBits,
+					clipBits,
+					rateBits,
+					decayBits,
+					beta1Bits,
+					beta2Bits,
+					corr1Bits,
+					corr2Bits,
+					epsilonBits,
+					0,
+				],
+			})
+		}
+		return passes
+	}
+
+	const maxPartials = Math.min(256, limits.groups)
+	const alignedStepBytes = Math.floor(limits.binding / limits.alignment) * limits.alignment
+	const stepBytes = alignedStepBytes >= 4 ? alignedStepBytes : limits.binding - (limits.binding % 4)
+	const [paramHead] = buildPassBinding(
+		paramBinding.buffer,
+		paramBinding.offset,
+		paramBinding.offset + Math.min(paramBinding.size, 16),
+		limits,
+	)
+	const [gradHead] = buildPassBinding(
+		gradBinding.buffer,
+		gradBinding.offset,
+		gradBinding.offset + Math.min(gradBinding.size, 16),
+		limits,
+	)
+	const [firstHead] = buildPassBinding(
+		firstBinding.buffer,
+		firstBinding.offset,
+		firstBinding.offset + Math.min(firstBinding.size, 16),
+		limits,
+	)
+	const [secondHead] = buildPassBinding(
+		secondBinding.buffer,
+		secondBinding.offset,
+		secondBinding.offset + Math.min(secondBinding.size, 16),
+		limits,
+	)
+	const headBindings: readonly [PassBinding, PassBinding, PassBinding, PassBinding, PassBinding] = [
+		paramHead,
+		gradHead,
+		firstHead,
+		secondHead,
+		scalarBinding,
 	]
+	const passes: PassDispatch[] = []
+
+	const normWindows: Array<{
+		readonly start: number
+		readonly end: number
+		readonly length: number
+	}> = []
+	const normCursor = { value: 0 }
+	while (normCursor.value < total) {
+		const startByte = gradBinding.offset + normCursor.value * 4
+		const alignedByte = startByte - (startByte % limits.alignment)
+		const endByte = Math.min(gradBinding.offset + total * 4, alignedByte + stepBytes)
+		const nextCursor =
+			endByte > startByte ? Math.floor((endByte - gradBinding.offset) / 4) : normCursor.value + 1
+		normWindows.push({
+			start: normCursor.value,
+			end: nextCursor,
+			length: nextCursor - normCursor.value,
+		})
+		normCursor.value = nextCursor
+	}
+	if (normWindows.length > maxPartials) {
+		throw new InferError(
+			`Windowed AdamW requires ${normWindows.length} windows, exceeding the ${maxPartials}-partial reduction budget.`,
+			{ code: 'DEVICE', context: { windows: normWindows.length, limit: maxPartials } },
+		)
+	}
+	const normPartial = { offset: 0 }
+	if (normWindows.length === 0) {
+		passes.push({
+			program: 'adamw',
+			bindings: headBindings,
+			groups: [1, 1, 1],
+			parameters: [0, 0, 0, 1, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
+		})
+		normPartial.offset = 1
+	} else {
+		const naturalNorm = normWindows.map((win) =>
+			Math.min(maxPartials, Math.max(1, Math.ceil(win.length / PASS_WORKGROUP))),
+		)
+		const naturalNormSum = naturalNorm.reduce((acc, value) => acc + value, 0)
+		const normBlocks: number[] =
+			naturalNormSum <= maxPartials
+				? [...naturalNorm]
+				: normWindows.map((win, idx) =>
+						Math.min(
+							naturalNorm[idx] ?? 1,
+							1 + Math.floor(((maxPartials - normWindows.length) * win.length) / total),
+						),
+					)
+		const normAssigned = { count: normBlocks.reduce((acc, value) => acc + value, 0) }
+		if (naturalNormSum > maxPartials) {
+			for (let w = 0; w < normBlocks.length; w += 1) {
+				if (normAssigned.count >= maxPartials) break
+				const current = normBlocks[w] ?? 1
+				const cap = naturalNorm[w] ?? 1
+				if (current < cap) {
+					const add = Math.min(cap - current, maxPartials - normAssigned.count)
+					normBlocks[w] = current + add
+					normAssigned.count += add
+				}
+			}
+		}
+		for (let w = 0; w < normWindows.length; w += 1) {
+			const win = normWindows[w]
+			if (win === undefined) continue
+			const winBlocks = normBlocks[w] ?? 1
+			const [gradWin, relByteOff] = buildPassBinding(
+				gradBinding.buffer,
+				gradBinding.offset + win.start * 4,
+				gradBinding.offset + win.end * 4,
+				limits,
+			)
+			passes.push({
+				program: 'adamw',
+				bindings: [paramHead, gradWin, firstHead, secondHead, scalarBinding],
+				groups: [winBlocks, 1, 1],
+				parameters: [
+					0,
+					relByteOff / 4,
+					win.length,
+					winBlocks,
+					gradScaleBits,
+					clipBits,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					normPartial.offset,
+				],
+			})
+			normPartial.offset += winBlocks
+		}
+	}
+	passes.push({
+		program: 'adamw',
+		bindings: headBindings,
+		groups: [1, 1, 1],
+		parameters: [1, 0, total, normPartial.offset, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
+	})
+
 	for (const slice of slices) {
+		if (slice.length <= 0) continue
 		const corr1 = 1 - update.first ** slice.localStep
 		const corr2 = 1 - update.second ** slice.localStep
 		const rateBits = readFloatBits(slice.rate ?? update.rate)
 		const decayBits = readFloatBits(slice.decay ?? update.decay)
 		const corr1Bits = readFloatBits(corr1)
 		const corr2Bits = readFloatBits(corr2)
+		const sliceEnd = slice.offset + slice.length
+		const sliceWindows: Array<{
+			readonly start: number
+			readonly end: number
+			readonly length: number
+		}> = []
+		const sliceCursor = { value: slice.offset }
+		while (sliceCursor.value < sliceEnd) {
+			const startByte = paramBinding.offset + sliceCursor.value * 4
+			const alignedByte = startByte - (startByte % limits.alignment)
+			const endByte = Math.min(paramBinding.offset + sliceEnd * 4, alignedByte + stepBytes)
+			const nextCursor =
+				endByte > startByte
+					? Math.floor((endByte - paramBinding.offset) / 4)
+					: sliceCursor.value + 1
+			sliceWindows.push({
+				start: sliceCursor.value,
+				end: nextCursor,
+				length: nextCursor - sliceCursor.value,
+			})
+			sliceCursor.value = nextCursor
+		}
 		if (slice.cautious === true) {
-			const sliceBlocks = Math.min(
-				256,
-				Math.max(1, Math.ceil(slice.length / PASS_WORKGROUP)),
-				limits.groups,
+			if (sliceWindows.length > maxPartials) {
+				throw new InferError(
+					`Windowed cautious AdamW requires ${sliceWindows.length} windows, exceeding the ${maxPartials}-partial reduction budget.`,
+					{ code: 'DEVICE', context: { windows: sliceWindows.length, limit: maxPartials } },
+				)
+			}
+			const naturalCount = sliceWindows.map((win) =>
+				Math.min(maxPartials, Math.max(1, Math.ceil(win.length / PASS_WORKGROUP))),
 			)
-			const shared = [
-				slice.offset,
-				slice.length,
-				sliceBlocks,
-				gradScaleBits,
-				clipBits,
-				rateBits,
-				decayBits,
-				beta1Bits,
-				beta2Bits,
-				corr1Bits,
-				corr2Bits,
-				epsilonBits,
-			] as const
-			passes.push(
-				{ program: 'adamw', bindings, groups: [sliceBlocks, 1, 1], parameters: [3, ...shared] },
-				{ program: 'adamw', bindings, groups: [1, 1, 1], parameters: [4, ...shared] },
-				{
+			const naturalCountSum = naturalCount.reduce((acc, value) => acc + value, 0)
+			const countBlocks: number[] =
+				naturalCountSum <= maxPartials
+					? [...naturalCount]
+					: sliceWindows.map((win, idx) =>
+							Math.min(
+								naturalCount[idx] ?? 1,
+								1 + Math.floor(((maxPartials - sliceWindows.length) * win.length) / slice.length),
+							),
+						)
+			const countAssigned = { count: countBlocks.reduce((acc, value) => acc + value, 0) }
+			if (naturalCountSum > maxPartials) {
+				for (let w = 0; w < countBlocks.length; w += 1) {
+					if (countAssigned.count >= maxPartials) break
+					const current = countBlocks[w] ?? 1
+					const cap = naturalCount[w] ?? 1
+					if (current < cap) {
+						const add = Math.min(cap - current, maxPartials - countAssigned.count)
+						countBlocks[w] = current + add
+						countAssigned.count += add
+					}
+				}
+			}
+			const countPartial = { offset: 0 }
+			for (let w = 0; w < sliceWindows.length; w += 1) {
+				const win = sliceWindows[w]
+				if (win === undefined) continue
+				const winBlocks = countBlocks[w] ?? 1
+				const [gradWin, relByteOff] = buildPassBinding(
+					gradBinding.buffer,
+					gradBinding.offset + win.start * 4,
+					gradBinding.offset + win.end * 4,
+					limits,
+				)
+				const [firstWin] = buildPassBinding(
+					firstBinding.buffer,
+					firstBinding.offset + win.start * 4,
+					firstBinding.offset + win.end * 4,
+					limits,
+				)
+				passes.push({
 					program: 'adamw',
-					bindings: updateBindings,
-					groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
-					parameters: [cautiousMode, ...shared],
-				},
-			)
+					bindings: [paramHead, gradWin, firstWin, secondHead, scalarBinding],
+					groups: [winBlocks, 1, 1],
+					parameters: [
+						3,
+						relByteOff / 4,
+						win.length,
+						winBlocks,
+						gradScaleBits,
+						clipBits,
+						rateBits,
+						decayBits,
+						beta1Bits,
+						beta2Bits,
+						corr1Bits,
+						corr2Bits,
+						epsilonBits,
+						countPartial.offset,
+					],
+				})
+				countPartial.offset += winBlocks
+			}
+			passes.push({
+				program: 'adamw',
+				bindings: headBindings,
+				groups: [1, 1, 1],
+				parameters: [
+					4,
+					0,
+					slice.length,
+					countPartial.offset,
+					gradScaleBits,
+					clipBits,
+					rateBits,
+					decayBits,
+					beta1Bits,
+					beta2Bits,
+					corr1Bits,
+					corr2Bits,
+					epsilonBits,
+					0,
+				],
+			})
+			for (const win of sliceWindows) {
+				const [paramWin, relByteOff] = buildPassBinding(
+					paramBinding.buffer,
+					paramBinding.offset + win.start * 4,
+					paramBinding.offset + win.end * 4,
+					limits,
+				)
+				const [gradWin] = buildPassBinding(
+					gradBinding.buffer,
+					gradBinding.offset + win.start * 4,
+					gradBinding.offset + win.end * 4,
+					limits,
+				)
+				const [firstWin] = buildPassBinding(
+					firstBinding.buffer,
+					firstBinding.offset + win.start * 4,
+					firstBinding.offset + win.end * 4,
+					limits,
+				)
+				const [secondWin] = buildPassBinding(
+					secondBinding.buffer,
+					secondBinding.offset + win.start * 4,
+					secondBinding.offset + win.end * 4,
+					limits,
+				)
+				const winBindings: readonly PassBinding[] =
+					update.compensated === true && compensation !== undefined
+						? [
+								paramWin,
+								gradWin,
+								firstWin,
+								secondWin,
+								scalarBinding,
+								buildPassBinding(
+									compensation.buffer,
+									compensation.offset + win.start * 4,
+									compensation.offset + win.end * 4,
+									limits,
+								)[0],
+							]
+						: [paramWin, gradWin, firstWin, secondWin, scalarBinding]
+				passes.push({
+					program: 'adamw',
+					bindings: winBindings,
+					groups: computePassGroups(Math.ceil(win.length / PASS_WORKGROUP), limits),
+					parameters: [
+						cautiousMode,
+						relByteOff / 4,
+						win.length,
+						countPartial.offset,
+						gradScaleBits,
+						clipBits,
+						rateBits,
+						decayBits,
+						beta1Bits,
+						beta2Bits,
+						corr1Bits,
+						corr2Bits,
+						epsilonBits,
+						0,
+					],
+				})
+			}
 			continue
 		}
-		passes.push({
-			program: 'adamw',
-			bindings: updateBindings,
-			groups: computePassGroups(Math.ceil(slice.length / PASS_WORKGROUP), limits),
-			parameters: [
-				updateMode,
-				slice.offset,
-				slice.length,
-				blocks,
-				gradScaleBits,
-				clipBits,
-				rateBits,
-				decayBits,
-				beta1Bits,
-				beta2Bits,
-				corr1Bits,
-				corr2Bits,
-				epsilonBits,
-			],
-		})
+		for (const win of sliceWindows) {
+			const [paramWin, relByteOff] = buildPassBinding(
+				paramBinding.buffer,
+				paramBinding.offset + win.start * 4,
+				paramBinding.offset + win.end * 4,
+				limits,
+			)
+			const [gradWin] = buildPassBinding(
+				gradBinding.buffer,
+				gradBinding.offset + win.start * 4,
+				gradBinding.offset + win.end * 4,
+				limits,
+			)
+			const [firstWin] = buildPassBinding(
+				firstBinding.buffer,
+				firstBinding.offset + win.start * 4,
+				firstBinding.offset + win.end * 4,
+				limits,
+			)
+			const [secondWin] = buildPassBinding(
+				secondBinding.buffer,
+				secondBinding.offset + win.start * 4,
+				secondBinding.offset + win.end * 4,
+				limits,
+			)
+			const winBindings: readonly PassBinding[] =
+				update.compensated === true && compensation !== undefined
+					? [
+							paramWin,
+							gradWin,
+							firstWin,
+							secondWin,
+							scalarBinding,
+							buildPassBinding(
+								compensation.buffer,
+								compensation.offset + win.start * 4,
+								compensation.offset + win.end * 4,
+								limits,
+							)[0],
+						]
+					: [paramWin, gradWin, firstWin, secondWin, scalarBinding]
+			passes.push({
+				program: 'adamw',
+				bindings: winBindings,
+				groups: computePassGroups(Math.ceil(win.length / PASS_WORKGROUP), limits),
+				parameters: [
+					updateMode,
+					relByteOff / 4,
+					win.length,
+					normPartial.offset,
+					gradScaleBits,
+					clipBits,
+					rateBits,
+					decayBits,
+					beta1Bits,
+					beta2Bits,
+					corr1Bits,
+					corr2Bits,
+					epsilonBits,
+					0,
+				],
+			})
+		}
 	}
 	return passes
 }
@@ -30396,11 +30806,13 @@ export function buildAdamWPasses(
  * Only merges adjacent slices in the same weight buffer whose weight matrices, activation offsets,
  * activation strides, and (for `outer`) writable gradient slabs are contiguous. Read-only overlay
  * slices (`activeOffset` absent) are omitted in `outer` mode and never merged with active buffer `2`.
+ * When `cap` is supplied in `outer` mode, merging stops before a coalesced gradient span exceeds `cap` bytes.
  *
  * @param slices - Ordered resolved section slices from a linear group
  * @param columns - Input feature width per weight row in `F32` elements
  * @param coalesce - True to merge contiguous slices; false to preserve each slice individually
  * @param mode - Pass kind being partitioned (`'forward'`, `'outer'`, or `'transpose'`)
+ * @param cap - Optional maximum coalesced gradient span in bytes for `'outer'` mode
  * @returns Frozen contiguous section runs in dispatch order
  *
  * @example
@@ -30413,6 +30825,7 @@ export function buildSectionRuns(
 	columns: number,
 	coalesce: boolean,
 	mode: 'forward' | 'outer' | 'transpose',
+	cap?: number,
 ): readonly SectionRun[] {
 	const candidates =
 		mode === 'outer' ? slices.filter((slice) => slice.activeOffset !== undefined) : slices
@@ -30431,6 +30844,10 @@ export function buildSectionRuns(
 			prev.activeOffset !== undefined &&
 			slice.activeOffset !== undefined &&
 			prev.activeOffset + prev.rows * columns === slice.activeOffset
+		const withinCap =
+			mode !== 'outer' ||
+			cap === undefined ||
+			(prev !== undefined && (prev.rows + slice.rows) * columns * 4 <= cap)
 		if (
 			coalesce &&
 			prev !== undefined &&
@@ -30438,7 +30855,7 @@ export function buildSectionRuns(
 			prev.weightOffset + prev.rows * columns === slice.weightOffset &&
 			prev.activationStride === slice.activationStride &&
 			prev.activationOffset + prev.rows === slice.activationOffset &&
-			(mode !== 'outer' || activeContiguous)
+			(mode !== 'outer' || (activeContiguous && withinCap))
 		) {
 			prev.rows += slice.rows
 			if (!activeContiguous) {

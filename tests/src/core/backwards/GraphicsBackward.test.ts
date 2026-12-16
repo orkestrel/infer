@@ -1,4 +1,11 @@
-import type { PassDispatch } from '@src/core'
+import type {
+	AttentionLayout,
+	DeltaLayout,
+	ExecutorContext,
+	OptimizerStep,
+	PassDispatch,
+	WeightLayout,
+} from '@src/core'
 import { captureError, createRecorder } from '@orkestrel/test'
 import { renderWGSLProgram, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
@@ -26,6 +33,7 @@ import {
 	buildTinyBase,
 	buildTokenizerJSON,
 	createBackboneOptions,
+	createValidatedMockDevice,
 	stageNothing,
 	TINY_MOE_ARCHITECTURE,
 } from '../../../setup.js'
@@ -758,7 +766,7 @@ describe('GraphicsBackward', () => {
 				midBindingLimit,
 				rotaryBytes + 1024,
 				midBindingLimit,
-				Math.max(rotaryBytes + 1024, Math.floor(blockEntryBytes * 0.65)),
+				Math.max(rotaryBytes + 1024, Math.floor(4096 * hidden * 4 * 0.75)),
 			].map((maxBinding) =>
 				Object.assign(
 					{
@@ -908,6 +916,324 @@ describe('GraphicsBackward', () => {
 			await recoverableBackward.batch([
 				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
 			])
+		},
+	)
+
+	it('separates attendBwd layerKV and layerGrad slots cleanly with zero subgroupAdd and keeps prepDelta 1-slot', () => {
+		const prepNames = ['prepDelta', 'prepDeltaFast'] as const
+		const readOnlyLayerNames = [
+			'fwdStats',
+			'fwdStatsFast',
+			'fwdStatsFast64',
+			'bwdQ',
+			'bwdQFast',
+			'bwdQFast64',
+		] as const
+		const gradLayerNames = ['bwdKV', 'bwdKVFast', 'bwdKVFast64'] as const
+		for (const name of prepNames) {
+			const program = BACKWARD_PROGRAMS.attendBwd[name]
+			expect(Object.keys(program.slots)).toStrictEqual(['state'])
+			const wgsl = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
+			expect(wgsl).not.toContain('layerKV')
+			expect(wgsl).not.toContain('layerGrad')
+			expect(wgsl).not.toContain('subgroupAdd')
+		}
+		for (const name of readOnlyLayerNames) {
+			const program = BACKWARD_PROGRAMS.attendBwd[name]
+			expect(Object.keys(program.slots)).toStrictEqual(['state', 'layerKV'])
+			expect(program.slots.layerKV?.access).toBe('read')
+			const wgsl = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
+			expect(wgsl).toContain('layerKV')
+			expect(wgsl).not.toContain('layerGrad')
+			expect(wgsl).not.toContain('subgroupAdd')
+		}
+		for (const name of gradLayerNames) {
+			const program = BACKWARD_PROGRAMS.attendBwd[name]
+			expect(Object.keys(program.slots)).toStrictEqual(['state', 'layerKV', 'layerGrad'])
+			expect(program.slots.layerKV?.access).toBe('read')
+			expect(program.slots.layerGrad?.access).toBe('read_write')
+			const wgsl = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
+			expect(wgsl).toContain('layerKV')
+			expect(wgsl).toContain('layerGrad')
+			expect(wgsl).not.toContain('subgroupAdd')
+		}
+	})
+
+	it(
+		'runs Option 2 T=8192 LoRA and tied full-param (> 128 MiB) under 128 MiB binding / 256 MiB buffer with banked entries, zero aliasing, and clean destroy',
+		{ timeout: 30_000 },
+		async () => {
+			const bindingLimit = 128 * 1024 * 1024
+			const bufferLimit = 256 * 1024 * 1024
+			const dimension = 768
+			const queries = 12
+			const groups = 4
+			const head = 64
+			const kvSpan = groups * head
+			const width = 1536
+			const layers = 11
+			const vocabulary = 4096
+			const seqLen = 8192
+			const backingBytes = vocabulary * dimension * 4
+			const memory = new WebAssembly.Memory({ initial: Math.ceil(backingBytes / 65_536) })
+			const context: ExecutorContext = {
+				memory,
+				strict: false,
+				limit: seqLen,
+				architecture: {
+					family: 'llama',
+					dimension,
+					layers,
+					queries,
+					groups,
+					head,
+					rotary: head,
+					width,
+					vocabulary,
+					epsilon: 1e-5,
+					theta: 10_000,
+				},
+			}
+			const attnBlock: AttentionLayout = {
+				mixer: 'attention',
+				attention: 0,
+				projection: [
+					{ offset: 0, format: 'F32', rows: dimension },
+					{ offset: 0, format: 'F32', rows: kvSpan },
+					{ offset: 0, format: 'F32', rows: kvSpan },
+				],
+				output: { offset: 0, format: 'F32', rows: dimension },
+				feedforward: 0,
+				gate: [
+					{ offset: 0, format: 'F32', rows: width },
+					{ offset: 0, format: 'F32', rows: width },
+				],
+				down: { offset: 0, format: 'F32', rows: dimension },
+			}
+			const weights: WeightLayout = {
+				embedding: { offset: 0, format: 'F32', rows: vocabulary },
+				blocks: Array.from({ length: layers }, () => attnBlock),
+				norm: 0,
+				length: backingBytes,
+			}
+
+			// 1. Option 2 T=8192 LoRA: multi-bank #blockEntryBanks (240 MiB copy + 48 MiB storage), #layerBuf/#layerGradBuf 16 MiB, #workBuf decoupled from totalLen growth.
+			const loraMock = createValidatedMockDevice({
+				maxBufferSize: bufferLimit,
+				maxStorageBufferBindingSize: bindingLimit,
+			})
+			const loraBackward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				loraMock.device,
+				{ context, weights },
+			])
+			onTestFinished(() => loraBackward.destroy())
+			await loraBackward.configure({
+				mode: 'adapter',
+				segment: 64,
+				adapter: { rank: 4, alpha: 8, targets: ['attn_q', 'attn_k', 'attn_v', 'ffn_down'] },
+			})
+			await loraBackward.zero()
+			await loraBackward.batch([
+				{ tokens: Uint32Array.from({ length: 64 }, (_, i) => i % vocabulary), prompt: 4 },
+			])
+			const afterSmallCount = loraMock.report.created.length
+			await loraBackward.batch([
+				{ tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % vocabulary), prompt: 4 },
+			])
+			const growthAllocs = loraMock.report.created.slice(afterSmallCount)
+			const layerSizeBytes = 2 * seqLen * kvSpan * 4
+			expect(growthAllocs.filter((entry) => entry.size === layerSizeBytes)).toHaveLength(2)
+			const bank0Bytes = 10 * seqLen * dimension * 4
+			const bank1Bytes = 2 * seqLen * dimension * 4
+			const bank0 = growthAllocs.find((entry) => entry.size === bank0Bytes)
+			const bank1 = growthAllocs.find((entry) => entry.size === bank1Bytes)
+			expect(bank0).toBeDefined()
+			expect((bank0?.usage ?? 0) & WGSL_USAGE.storage).toBe(0)
+			expect(bank1).toBeDefined()
+			expect((bank1?.usage ?? 0) & WGSL_USAGE.storage).toBe(WGSL_USAGE.storage)
+			expect(loraMock.report.bindingViolations).toStrictEqual([])
+			expect(loraMock.report.aliasViolations).toStrictEqual([])
+			await loraBackward.destroy()
+			expect(loraMock.report.destroyed.size).toBe(loraMock.report.created.length)
+
+			// 2. Option 2 tied full-param (> 128 MiB slabs, <= 256 MiB buffer) at T=128 + windowed AdamW across standard, cautious, and compensated modes.
+			const fullMock = createValidatedMockDevice({
+				maxBufferSize: bufferLimit,
+				maxStorageBufferBindingSize: bindingLimit,
+			})
+			const fullBackward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				fullMock.device,
+				{ context, weights },
+			])
+			onTestFinished(() => fullBackward.destroy())
+			await fullBackward.configure({
+				mode: 'section',
+				segment: 64,
+				section: {
+					targets: [
+						'token_embd',
+						'attn_norm',
+						'attn_q',
+						'attn_k',
+						'attn_v',
+						'attn_output',
+						'ffn_norm',
+						'ffn_gate',
+						'ffn_up',
+						'ffn_down',
+						'output_norm',
+					],
+				},
+			})
+			const oversizedSlabs = fullMock.report.created.filter(
+				(entry) => entry.size > bindingLimit && entry.size <= bufferLimit,
+			)
+			expect(oversizedSlabs.length).toBeGreaterThanOrEqual(4)
+			await fullBackward.zero()
+			await fullBackward.batch([
+				{ tokens: Uint32Array.from({ length: 128 }, (_, i) => i % vocabulary), prompt: 4 },
+			])
+			const stepBase: OptimizerStep = {
+				step: 1,
+				rate: 1e-4,
+				decay: 1e-2,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: 1,
+			}
+			await fullBackward.step(stepBase)
+			await fullBackward.step({ ...stepBase, step: 2, cautious: true })
+			await fullBackward.step({ ...stepBase, step: 3, compensated: true })
+			await fullBackward.step({ ...stepBase, step: 4, cautious: true, compensated: true })
+			expect(fullMock.report.bindingViolations).toStrictEqual([])
+			expect(fullMock.report.aliasViolations).toStrictEqual([])
+			await fullBackward.destroy()
+			expect(fullMock.report.destroyed.size).toBe(fullMock.report.created.length)
+		},
+	)
+
+	it(
+		'allocates Qwen3.5-4B T=4096 banked #blockEntryBanks under 1 GiB and 32 MiB #layerBuf/#layerGradBuf with zero binding or alias violations',
+		{ timeout: 30_000 },
+		async () => {
+			const bindingLimit = 512 * 1024 * 1024
+			const bufferLimit = 1024 * 1024 * 1024
+			const dimension = 2560
+			const layers = 32
+			const queries = 16
+			const groups = 4
+			const head = 256
+			const kvSpan = groups * head
+			const width = 9216
+			const vocabulary = 1024
+			const seqLen = 4096
+			const delta = { keys: 16, values: 32, head: 128, interval: 4, taps: 4 }
+			const deltaChannels = 2 * delta.keys * delta.head + delta.values * delta.head
+			const deltaInner = delta.values * delta.head
+			const backingBytes = Math.max(width * dimension * 4, deltaChannels * dimension * 4)
+			const memory = new WebAssembly.Memory({ initial: Math.ceil(backingBytes / 65_536) })
+			const context: ExecutorContext = {
+				memory,
+				strict: false,
+				limit: seqLen,
+				architecture: {
+					family: 'qwen35',
+					dimension,
+					layers,
+					queries,
+					groups,
+					head,
+					rotary: 64,
+					width,
+					vocabulary,
+					epsilon: 1e-6,
+					theta: 10_000_000,
+					delta,
+				},
+			}
+			const attnBlock: AttentionLayout = {
+				mixer: 'attention',
+				attention: 0,
+				projection: [
+					{ offset: 0, format: 'F32', rows: 2 * queries * head },
+					{ offset: 0, format: 'F32', rows: kvSpan },
+					{ offset: 0, format: 'F32', rows: kvSpan },
+				],
+				query: 0,
+				key: 0,
+				output: { offset: 0, format: 'F32', rows: dimension },
+				feedforward: 0,
+				gate: [
+					{ offset: 0, format: 'F32', rows: width },
+					{ offset: 0, format: 'F32', rows: width },
+				],
+				down: { offset: 0, format: 'F32', rows: dimension },
+			}
+			const deltaBlock: DeltaLayout = {
+				mixer: 'delta',
+				delta: 0,
+				projection: [
+					{ offset: 0, format: 'F32', rows: deltaChannels },
+					{ offset: 0, format: 'F32', rows: deltaInner },
+					{ offset: 0, format: 'F32', rows: delta.values },
+					{ offset: 0, format: 'F32', rows: delta.values },
+				],
+				taps: 0,
+				bias: 0,
+				decay: 0,
+				norm: 0,
+				output: { offset: 0, format: 'F32', rows: dimension },
+				feedforward: 0,
+				gate: [
+					{ offset: 0, format: 'F32', rows: width },
+					{ offset: 0, format: 'F32', rows: width },
+				],
+				down: { offset: 0, format: 'F32', rows: dimension },
+			}
+			const weights: WeightLayout = {
+				embedding: { offset: 0, format: 'F32', rows: vocabulary },
+				blocks: Array.from({ length: layers }, (_, layer) =>
+					(layer + 1) % 4 === 0 ? attnBlock : deltaBlock,
+				),
+				norm: 0,
+				length: backingBytes,
+			}
+
+			const qwenMock = createValidatedMockDevice({
+				maxBufferSize: bufferLimit,
+				maxStorageBufferBindingSize: bindingLimit,
+			})
+			const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+				qwenMock.device,
+				{ context, weights },
+			])
+			onTestFinished(() => backward.destroy())
+			await backward.configure({
+				mode: 'adapter',
+				segment: 256,
+				adapter: { rank: 4, alpha: 8, targets: ['attn_q', 'ffn_down'] },
+			})
+			await backward.zero()
+			await backward.batch([
+				{ tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % vocabulary), prompt: 4 },
+			])
+			const expectedLayerBytes = 32 * 1024 * 1024
+			expect(
+				qwenMock.report.created.filter((entry) => entry.size === expectedLayerBytes),
+			).toHaveLength(2)
+			const bank0Bytes = 25 * seqLen * dimension * 4
+			const bank1Bytes = 8 * seqLen * dimension * 4
+			const bank0 = qwenMock.report.created.find((entry) => entry.size === bank0Bytes)
+			const bank1 = qwenMock.report.created.find((entry) => entry.size === bank1Bytes)
+			expect(bank0).toBeDefined()
+			expect((bank0?.usage ?? 0) & WGSL_USAGE.storage).toBe(0)
+			expect(bank1).toBeDefined()
+			expect((bank1?.usage ?? 0) & WGSL_USAGE.storage).toBe(WGSL_USAGE.storage)
+			expect(qwenMock.report.bindingViolations).toStrictEqual([])
+			expect(qwenMock.report.aliasViolations).toStrictEqual([])
+			await backward.destroy()
+			expect(qwenMock.report.destroyed.size).toBe(qwenMock.report.created.length)
 		},
 	)
 })

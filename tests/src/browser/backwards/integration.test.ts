@@ -4862,4 +4862,372 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			expect(cf.cosine, `${s.name} Q8_0 cpu vs fast cos`).toBeGreaterThanOrEqual(0.999)
 		})
 	})
+
+	it('maintains 0-ULP strict backward determinism and multi-segment parity across dedicated layerKV/layerGrad and banked entry buffers on Llama and Qwen3.5', async () => {
+		const llamaBase = buildTinyBase()
+		const [cpuOpts, strictAOpts, strictBOpts, singleSegOpts] = await Promise.all([
+			createBackboneOptions(llamaBase, 32),
+			createBackboneOptions(llamaBase, 32),
+			createBackboneOptions(llamaBase, 32),
+			createBackboneOptions(llamaBase, 32),
+		])
+		const cpu = createKernelBackward(pickKernelBackwardOptions(cpuOpts))
+		const [strictA, strictB, singleSeg] = await Promise.all([
+			createGraphicsBackward({
+				context: { ...strictAOpts.context, strict: true },
+				weights: strictAOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			}),
+			createGraphicsBackward({
+				context: { ...strictBOpts.context, strict: true },
+				weights: strictBOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			}),
+			createGraphicsBackward({
+				context: { ...singleSegOpts.context, strict: true },
+				weights: singleSegOpts.weights,
+				languages: navigator.gpu.wgslLanguageFeatures,
+			}),
+		])
+		onTestFinished(async () => {
+			await Promise.all([
+				strictA.destroy(),
+				strictB.destroy(),
+				singleSeg.destroy(),
+				cpu.destroy(),
+				cpuOpts.executor.destroy(),
+				strictAOpts.executor.destroy(),
+				strictBOpts.executor.destroy(),
+				singleSegOpts.executor.destroy(),
+			])
+		})
+		const sectionTargets = [
+			'token_embd',
+			'attn_norm',
+			'attn_q',
+			'attn_k',
+			'attn_v',
+			'attn_output',
+			'ffn_norm',
+			'ffn_gate',
+			'ffn_up',
+			'ffn_down',
+			'output_norm',
+		] as const
+		const multiSegPlan: TrainPlan = {
+			mode: 'section',
+			segment: 8,
+			section: { targets: sectionTargets },
+		}
+		const singleSegPlan: TrainPlan = {
+			mode: 'section',
+			segment: 32,
+			section: { targets: sectionTargets },
+		}
+		await Promise.all([
+			cpu.configure(multiSegPlan),
+			strictA.configure(multiSegPlan),
+			strictB.configure(multiSegPlan),
+			singleSeg.configure(singleSegPlan),
+		])
+		const spans: readonly TokenSpan[] = [
+			{ tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 17 + 3) % 264), prompt: 4 },
+			{ tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 29 + 7) % 264), prompt: 4 },
+		]
+		await Promise.all([cpu.zero(), strictA.zero(), strictB.zero(), singleSeg.zero()])
+		const [cpuReads, strictAReads, strictBReads, singleReads] = await Promise.all([
+			cpu.batch(spans),
+			strictA.batch(spans),
+			strictB.batch(spans),
+			singleSeg.batch(spans),
+		])
+		for (let b = 0; b < spans.length; b += 1) {
+			expect(strictAReads[b]?.loss).toBe(strictBReads[b]?.loss)
+			expect(
+				Math.abs((strictAReads[b]?.loss ?? 0) - (singleReads[b]?.loss ?? 0)),
+			).toBeLessThanOrEqual(1e-5)
+			expect(Math.abs((strictAReads[b]?.loss ?? 0) - (cpuReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
+				1e-4,
+			)
+		}
+		const optStep: OptimizerStep = {
+			step: 1,
+			rate: 1e-2,
+			decay: 1e-2,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+			clip: 1,
+		}
+		const [cpuNorm, strictANorm, strictBNorm, singleNorm] = await Promise.all([
+			cpu.step(optStep),
+			strictA.step(optStep),
+			strictB.step(optStep),
+			singleSeg.step(optStep),
+		])
+		expect(strictANorm).toBe(strictBNorm)
+		expect(Math.abs(strictANorm - singleNorm)).toBeLessThanOrEqual(1e-4)
+		expect(Math.abs(strictANorm - cpuNorm)).toBeLessThanOrEqual(1e-3)
+		const [cpuSnap, strictASnap, strictBSnap, singleSnap] = await Promise.all([
+			cpu.snapshot(),
+			strictA.snapshot(),
+			strictB.snapshot(),
+			singleSeg.snapshot(),
+		])
+		expect(snapshotsMatchBits(strictASnap, strictBSnap)).toBe(true)
+		for (let i = 0; i < cpuSnap.length; i += 1) {
+			const c = requireValue(cpuSnap[i], `llama cpu snap[${i}]`)
+			const a = requireValue(strictASnap[i], `llama strictA snap[${i}]`)
+			const s = requireValue(singleSnap[i], `llama singleSeg snap[${i}]`)
+			expect(compareVectors(a.first, s.first).maxDiff).toBeLessThanOrEqual(1e-5)
+			expect(compareVectors(a.values, s.values).maxDiff).toBeLessThanOrEqual(1e-5)
+			expect(compareVectors(c.first, a.first).cosine).toBeGreaterThanOrEqual(0.9999)
+			expect(compareVectors(c.values, a.values).cosine).toBeGreaterThanOrEqual(0.9999)
+		}
+
+		// Hybrid Qwen3.5 (gated + normed attention + DeltaNet) strict multi-segment parity.
+		const hybridParity = await runBackwardParity(
+			buildTinyHybridBase(23, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+			{
+				mode: 'section',
+				segment: 8,
+				section: {
+					layers: [0, 1, 2, 3],
+					targets: [
+						'attn_q',
+						'attn_k',
+						'attn_v',
+						'attn_q_norm',
+						'attn_k_norm',
+						'attn_output',
+						'attn_norm',
+						'ffn_gate',
+						'ffn_up',
+						'ffn_down',
+						'post_attention_norm',
+						'output_norm',
+					],
+				},
+			},
+			{ tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 31 + 5) % 264), prompt: 4 },
+			2,
+			1e-2,
+		)
+		expect(hybridParity.maxLossDiff).toBeLessThanOrEqual(1e-4)
+		expect(hybridParity.minCosine).toBeGreaterThanOrEqual(0.99995)
+	})
+
+	it('matches single-window and multi-window WebGPU AdamW step and clip parity across standard, cautious, and compensated modes', async () => {
+		const { device } = await openPassDevice()
+		const total = 2048
+		const slabBytes = total * 4
+		const initParams = Float32Array.from(
+			{ length: total },
+			(_, i) => Math.sin(i * 0.13 + 0.5) * 0.5,
+		)
+		const initGrads = Float32Array.from({ length: total }, (_, i) => Math.cos(i * 0.19 - 0.3) * 0.8)
+		const initFirst = Float32Array.from({ length: total }, (_, i) => Math.sin(i * 0.07 - 0.2) * 0.1)
+		const initSecond = Float32Array.from(
+			{ length: total },
+			(_, i) => 0.02 + Math.abs(Math.sin(i * 0.11)) * 0.05,
+		)
+		const initComp = Float32Array.from({ length: total }, (_, i) => ((i % 7) - 3) * 1e-7)
+		const initScalars = new Float32Array(260)
+
+		const bParams = createPassBuffer(device, slabBytes)
+		const bGrads = createPassBuffer(device, slabBytes)
+		const bFirst = createPassBuffer(device, slabBytes)
+		const bSecond = createPassBuffer(device, slabBytes)
+		const bScalars = createPassBuffer(device, initScalars.byteLength)
+		const bComp = createPassBuffer(device, slabBytes)
+		const session = createWGSLSession(device, { extensions: { f16: false, subgroups: false } })
+		onTestFinished(async () => {
+			await session.destroy()
+			bParams.destroy()
+			bGrads.destroy()
+			bFirst.destroy()
+			bSecond.destroy()
+			bScalars.destroy()
+			bComp.destroy()
+			device.destroy()
+		})
+
+		const [sNorm, sReduce, sUpdate, sCount, sTally, sCautious, sUpdateComp, sCautiousComp] =
+			await Promise.all([
+				session.prepare(FORWARD_PROGRAMS.adamw.norm),
+				session.prepare(FORWARD_PROGRAMS.adamw.reduce),
+				session.prepare(FORWARD_PROGRAMS.adamw.update),
+				session.prepare(FORWARD_PROGRAMS.adamw.count),
+				session.prepare(FORWARD_PROGRAMS.adamw.tally),
+				session.prepare(FORWARD_PROGRAMS.adamw.cautious),
+				session.prepare(FORWARD_PROGRAMS.adamw.updateCompensated),
+				session.prepare(FORWARD_PROGRAMS.adamw.cautiousCompensated),
+			])
+		const statementsByMode = new Map([
+			[0, sNorm],
+			[1, sReduce],
+			[2, sUpdate],
+			[3, sCount],
+			[4, sTally],
+			[5, sCautious],
+			[6, sUpdateComp],
+			[7, sCautiousComp],
+		])
+		const buffers = [bParams, bGrads, bFirst, bSecond, bScalars, bComp]
+		const fullLimits = readDeviceLimits(device.limits)
+		const tightLimits = { ...fullLimits, binding: 2048 }
+		const slabBindings: readonly [
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{ readonly buffer: number; readonly offset: number; readonly size: number },
+		] = [
+			{ buffer: 0, offset: 0, size: bParams.size },
+			{ buffer: 1, offset: 0, size: bGrads.size },
+			{ buffer: 2, offset: 0, size: bFirst.size },
+			{ buffer: 3, offset: 0, size: bSecond.size },
+			{ buffer: 4, offset: 0, size: bScalars.size },
+		]
+		const compBinding = { buffer: 5, offset: 0, size: bComp.size }
+		const variants: ReadonlyArray<{
+			readonly label: string
+			readonly cautious: boolean
+			readonly compensated: boolean
+			readonly clip: number
+			readonly maxDiff: number
+		}> = [
+			{ label: 'standard-unclipped', cautious: false, compensated: false, clip: 0, maxDiff: 0 },
+			{ label: 'standard-clipped', cautious: false, compensated: false, clip: 0.5, maxDiff: 1e-6 },
+			{ label: 'cautious-clipped', cautious: true, compensated: false, clip: 0.5, maxDiff: 1e-6 },
+			{ label: 'compensated-unclipped', cautious: false, compensated: true, clip: 0, maxDiff: 0 },
+			{
+				label: 'compensated-clipped',
+				cautious: false,
+				compensated: true,
+				clip: 0.5,
+				maxDiff: 1e-6,
+			},
+			{
+				label: 'cautious-compensated-clipped',
+				cautious: true,
+				compensated: true,
+				clip: 0.5,
+				maxDiff: 1e-6,
+			},
+		]
+
+		for (const variant of variants) {
+			const update: OptimizerStep = {
+				step: 3,
+				rate: 1e-2,
+				decay: 1e-2,
+				first: 0.9,
+				second: 0.999,
+				epsilon: 1e-8,
+				clip: variant.clip,
+				cautious: variant.cautious,
+				compensated: variant.compensated,
+			}
+			const slices = [
+				{ offset: 0, length: 17, localStep: 2, cautious: variant.cautious },
+				{
+					offset: 17,
+					length: total - 17,
+					localStep: 3,
+					rate: 5e-3,
+					decay: 0,
+					cautious: variant.cautious,
+				},
+			]
+			const singlePasses = buildAdamWPasses(fullLimits, slabBindings, {
+				total,
+				update,
+				gradScale: 0.75,
+				...(variant.compensated ? { compensation: compBinding } : {}),
+				slices,
+			})
+			const multiPasses = buildAdamWPasses(tightLimits, slabBindings, {
+				total,
+				update,
+				gradScale: 0.75,
+				...(variant.compensated ? { compensation: compBinding } : {}),
+				slices,
+			})
+			expect(multiPasses.length).toBeGreaterThan(singlePasses.length)
+			for (const pass of multiPasses) {
+				for (const binding of pass.bindings) {
+					expect(binding.size).toBeLessThanOrEqual(tightLimits.binding)
+					expect(binding.offset % tightLimits.alignment).toBe(0)
+				}
+			}
+
+			const results: Array<{
+				readonly params: Float32Array
+				readonly first: Float32Array
+				readonly second: Float32Array
+				readonly comp: Float32Array
+				readonly scalars: Float32Array
+			}> = []
+			for (const passList of [singlePasses, multiPasses]) {
+				device.queue.writeBuffer(bParams, 0, initParams)
+				device.queue.writeBuffer(bGrads, 0, initGrads)
+				device.queue.writeBuffer(bFirst, 0, initFirst)
+				device.queue.writeBuffer(bSecond, 0, initSecond)
+				device.queue.writeBuffer(bComp, 0, initComp)
+				device.queue.writeBuffer(bScalars, 0, initScalars)
+				const batch = session.batch()
+				for (const pass of passList) {
+					const mode = pass.parameters[0] ?? 0
+					const stmt = requireValue(statementsByMode.get(mode), `adamw statement mode ${mode}`)
+					batch.encode(
+						stmt.bind(buildPassBuffers(stmt.program, pass.bindings, buffers)),
+						buildPassValues(stmt.program.uniform.struct, pass.parameters),
+						pass.groups,
+					)
+				}
+				const outParams = batch.read(bParams, 0, slabBytes)
+				const outFirst = batch.read(bFirst, 0, slabBytes)
+				const outSecond = batch.read(bSecond, 0, slabBytes)
+				const outComp = batch.read(bComp, 0, slabBytes)
+				const outScalars = batch.read(bScalars, 0, 16)
+				await batch.execute()
+				results.push({
+					params: new Float32Array(await outParams),
+					first: new Float32Array(await outFirst),
+					second: new Float32Array(await outSecond),
+					comp: new Float32Array(await outComp),
+					scalars: new Float32Array(await outScalars),
+				})
+			}
+
+			const single = requireValue(results[0], `${variant.label} single`)
+			const multi = requireValue(results[1], `${variant.label} multi`)
+			expect(
+				Math.abs((single.scalars[2] ?? 0) - (multi.scalars[2] ?? 0)),
+				`${variant.label} normSq`,
+			).toBeLessThanOrEqual(1e-4)
+			expect(
+				Math.abs((single.scalars[3] ?? 0) - (multi.scalars[3] ?? 0)),
+				`${variant.label} clipScale`,
+			).toBeLessThanOrEqual(1e-6)
+			expect(
+				compareVectors(single.params, multi.params).maxDiff,
+				`${variant.label} params`,
+			).toBeLessThanOrEqual(variant.maxDiff)
+			expect(
+				compareVectors(single.first, multi.first).maxDiff,
+				`${variant.label} first`,
+			).toBeLessThanOrEqual(variant.maxDiff)
+			expect(
+				compareVectors(single.second, multi.second).maxDiff,
+				`${variant.label} second`,
+			).toBeLessThanOrEqual(variant.maxDiff)
+			expect(
+				compareVectors(single.comp, multi.comp).maxDiff,
+				`${variant.label} comp`,
+			).toBeLessThanOrEqual(variant.maxDiff)
+		}
+	})
 })

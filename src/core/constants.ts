@@ -5286,6 +5286,7 @@ export const PASS_SHAPES: Readonly<Record<PassProgram, WGSLStruct>> = Object.fre
 		corr1: 'u32',
 		corr2: 'u32',
 		epsilon: 'u32',
+		partialOffset: 'u32',
 	}),
 	route: createWGSLStruct('Shape', {
 		logits: 'u32',
@@ -17801,7 +17802,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 	}
 	let total = sumPartials(invocation, acc.sum) + sumPartials(invocation, acc.error);
 	if (local == 0u && group < shape.blocks) {
-		scalars[4u + group] = total;
+		scalars[4u + shape.partialOffset + group] = total;
 	}
 	if (shape.mode == 99u) {
 		params[0] = params[0] + firsts[0] + seconds[0];
@@ -17914,7 +17915,7 @@ var<workgroup> kvTile: array<f32, 1040>;
 	}
 	let total = sumPartials(invocation, acc.sum) + sumPartials(invocation, acc.error);
 	if (local == 0u && group < shape.blocks) {
-		scalars[4u + group] = total;
+		scalars[4u + shape.partialOffset + group] = total;
 	}
 	if (shape.mode == 99u) {
 		params[0] = params[0] + seconds[0];
@@ -19837,6 +19838,25 @@ fn readHead4(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) {
+		return vec4<f32>(0.0);
+	}
+	if (col + 3u < width) {
+		return vec4<f32>(
+			layerKV[base + col],
+			layerKV[base + col + 1u],
+			layerKV[base + col + 2u],
+			layerKV[base + col + 3u],
+		);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn writeHead4(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) {
 		return;
@@ -19960,6 +19980,18 @@ fn readHead4Fwd(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4Fwd(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) { return vec4<f32>(0.0); }
+	if (col + 3u < width) {
+		return vec4<f32>(layerKV[base + col], layerKV[base + col + 1u], layerKV[base + col + 2u], layerKV[base + col + 3u]);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn writeHead4Fwd(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) { return; }
 	if (col + 3u < width) {
@@ -20015,16 +20047,16 @@ fn runAttendFwdFast(invocation: Invocation, dispatch: Dispatch) {
 		let reach = min(64u, tileLimit - uStart);
 		if (t0 < reach) {
 			let kvRow0 = kvBatchOff + (uStart + t0) * kvSpan + g * shape.width;
-			tileFwdA[local] = readHead4Fwd(shape.keys + kvRow0, cLoad, shape.width);
-			tileFwdB[local] = readHead4Fwd(shape.values + kvRow0, cLoad, shape.width);
+			tileFwdA[local] = readLayerKV4Fwd(shape.keys + kvRow0, cLoad, shape.width);
+			tileFwdB[local] = readLayerKV4Fwd(shape.values + kvRow0, cLoad, shape.width);
 		} else {
 			tileFwdA[local] = vec4<f32>(0.0);
 			tileFwdB[local] = vec4<f32>(0.0);
 		}
 		if (t1 < reach) {
 			let kvRow1 = kvBatchOff + (uStart + t1) * kvSpan + g * shape.width;
-			tileFwdA[slot1] = readHead4Fwd(shape.keys + kvRow1, cLoad, shape.width);
-			tileFwdB[slot1] = readHead4Fwd(shape.values + kvRow1, cLoad, shape.width);
+			tileFwdA[slot1] = readLayerKV4Fwd(shape.keys + kvRow1, cLoad, shape.width);
+			tileFwdB[slot1] = readLayerKV4Fwd(shape.values + kvRow1, cLoad, shape.width);
 		} else {
 			tileFwdA[slot1] = vec4<f32>(0.0);
 			tileFwdB[slot1] = vec4<f32>(0.0);
@@ -20100,6 +20132,18 @@ fn readHead4Q(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4Q(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) { return vec4<f32>(0.0); }
+	if (col + 3u < width) {
+		return vec4<f32>(layerKV[base + col], layerKV[base + col + 1u], layerKV[base + col + 2u], layerKV[base + col + 3u]);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn writeHead4Q(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) { return; }
 	if (col + 3u < width) {
@@ -20166,16 +20210,16 @@ fn runAttendBwdQFast(invocation: Invocation, dispatch: Dispatch) {
 		let reach = min(64u, tileLimit - uStart);
 		if (t0 < reach) {
 			let kvRow = kvBatchOff + (uStart + t0) * kvSpan + g * shape.width;
-			tileBwdQA[local] = readHead4Q(shape.keys + kvRow, c0, shape.width);
-			tileBwdQB[local] = readHead4Q(shape.values + kvRow, c0, shape.width);
+			tileBwdQA[local] = readLayerKV4Q(shape.keys + kvRow, c0, shape.width);
+			tileBwdQB[local] = readLayerKV4Q(shape.values + kvRow, c0, shape.width);
 		} else {
 			tileBwdQA[local] = vec4<f32>(0.0);
 			tileBwdQB[local] = vec4<f32>(0.0);
 		}
 		if (t1 < reach) {
 			let kvRow = kvBatchOff + (uStart + t1) * kvSpan + g * shape.width;
-			tileBwdQA[slot1] = readHead4Q(shape.keys + kvRow, c0, shape.width);
-			tileBwdQB[slot1] = readHead4Q(shape.values + kvRow, c0, shape.width);
+			tileBwdQA[slot1] = readLayerKV4Q(shape.keys + kvRow, c0, shape.width);
+			tileBwdQB[slot1] = readLayerKV4Q(shape.values + kvRow, c0, shape.width);
 		} else {
 			tileBwdQA[slot1] = vec4<f32>(0.0);
 			tileBwdQB[slot1] = vec4<f32>(0.0);
@@ -20242,16 +20286,28 @@ fn readHead4KV(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4Fast(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) { return vec4<f32>(0.0); }
+	if (col + 3u < width) {
+		return vec4<f32>(layerKV[base + col], layerKV[base + col + 1u], layerKV[base + col + 2u], layerKV[base + col + 3u]);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn addHead4KV(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) { return; }
 	if (col + 3u < width) {
-		state[base + col] += value.x; state[base + col + 1u] += value.y;
-		state[base + col + 2u] += value.z; state[base + col + 3u] += value.w;
+		layerGrad[base + col] += value.x; layerGrad[base + col + 1u] += value.y;
+		layerGrad[base + col + 2u] += value.z; layerGrad[base + col + 3u] += value.w;
 		return;
 	}
-	state[base + col] += value.x;
-	if (col + 1u < width) { state[base + col + 1u] += value.y; }
-	if (col + 2u < width) { state[base + col + 2u] += value.z; }
+	layerGrad[base + col] += value.x;
+	if (col + 1u < width) { layerGrad[base + col + 1u] += value.y; }
+	if (col + 2u < width) { layerGrad[base + col + 2u] += value.z; }
 }
 
 fn runAttendBwdKVFast(invocation: Invocation, dispatch: Dispatch) {
@@ -20288,14 +20344,14 @@ fn runAttendBwdKVFast(invocation: Invocation, dispatch: Dispatch) {
 	var k0 = vec4<f32>(0.0); var k1 = vec4<f32>(0.0); var k2 = vec4<f32>(0.0); var k3 = vec4<f32>(0.0);
 	var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
 	if (live) {
-		k0 = readHead4KV(kOff, 0u, shape.width) * scale2;
-		k1 = readHead4KV(kOff, 4u, shape.width) * scale2;
-		k2 = readHead4KV(kOff, 8u, shape.width) * scale2;
-		k3 = readHead4KV(kOff, 12u, shape.width) * scale2;
-		v0 = readHead4KV(vOff, 0u, shape.width);
-		v1 = readHead4KV(vOff, 4u, shape.width);
-		v2 = readHead4KV(vOff, 8u, shape.width);
-		v3 = readHead4KV(vOff, 12u, shape.width);
+		k0 = readLayerKV4Fast(kOff, 0u, shape.width) * scale2;
+		k1 = readLayerKV4Fast(kOff, 4u, shape.width) * scale2;
+		k2 = readLayerKV4Fast(kOff, 8u, shape.width) * scale2;
+		k3 = readLayerKV4Fast(kOff, 12u, shape.width) * scale2;
+		v0 = readLayerKV4Fast(vOff, 0u, shape.width);
+		v1 = readLayerKV4Fast(vOff, 4u, shape.width);
+		v2 = readLayerKV4Fast(vOff, 8u, shape.width);
+		v3 = readLayerKV4Fast(vOff, 12u, shape.width);
 	}
 	var dk0 = vec4<f32>(0.0); var dk1 = vec4<f32>(0.0); var dk2 = vec4<f32>(0.0); var dk3 = vec4<f32>(0.0);
 	var dv0 = vec4<f32>(0.0); var dv1 = vec4<f32>(0.0); var dv2 = vec4<f32>(0.0); var dv3 = vec4<f32>(0.0);
@@ -20413,6 +20469,18 @@ fn readHead4Fwd64(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4Fwd64(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) { return vec4<f32>(0.0); }
+	if (col + 3u < width) {
+		return vec4<f32>(layerKV[base + col], layerKV[base + col + 1u], layerKV[base + col + 2u], layerKV[base + col + 3u]);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn writeHead4Fwd64(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) { return; }
 	if (col + 3u < width) {
@@ -20475,8 +20543,8 @@ fn runAttendFwdFast64(invocation: Invocation, dispatch: Dispatch) {
 			let lv = slot % vecsPerTok;
 			if (lt < reach) {
 				let kvRow = kvBatchOff + (uStart + lt) * kvSpan + g * shape.width;
-				tileFwdA64[slot] = readHead4Fwd64(shape.keys + kvRow, lv * 4u, shape.width);
-				tileFwdB64[slot] = readHead4Fwd64(shape.values + kvRow, lv * 4u, shape.width);
+				tileFwdA64[slot] = readLayerKV4Fwd64(shape.keys + kvRow, lv * 4u, shape.width);
+				tileFwdB64[slot] = readLayerKV4Fwd64(shape.values + kvRow, lv * 4u, shape.width);
 			} else {
 				tileFwdA64[slot] = vec4<f32>(0.0);
 				tileFwdB64[slot] = vec4<f32>(0.0);
@@ -20586,6 +20654,18 @@ fn readHead4Q64(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4Q64(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) { return vec4<f32>(0.0); }
+	if (col + 3u < width) {
+		return vec4<f32>(layerKV[base + col], layerKV[base + col + 1u], layerKV[base + col + 2u], layerKV[base + col + 3u]);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn writeHead4Q64(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) { return; }
 	if (col + 3u < width) {
@@ -20658,8 +20738,8 @@ fn runAttendBwdQFast64(invocation: Invocation, dispatch: Dispatch) {
 			let lv = slot % vecsPerTok;
 			if (lt < reach) {
 				let kvRow = kvBatchOff + (uStart + lt) * kvSpan + g * shape.width;
-				tileBwdQA64[slot] = readHead4Q64(shape.keys + kvRow, lv * 4u, shape.width);
-				tileBwdQB64[slot] = readHead4Q64(shape.values + kvRow, lv * 4u, shape.width);
+				tileBwdQA64[slot] = readLayerKV4Q64(shape.keys + kvRow, lv * 4u, shape.width);
+				tileBwdQB64[slot] = readLayerKV4Q64(shape.values + kvRow, lv * 4u, shape.width);
 			} else {
 				tileBwdQA64[slot] = vec4<f32>(0.0);
 				tileBwdQB64[slot] = vec4<f32>(0.0);
@@ -20748,16 +20828,28 @@ fn readHead4KV64(base: u32, col: u32, width: u32) -> vec4<f32> {
 	return out;
 }
 
+fn readLayerKV4Fast64(base: u32, col: u32, width: u32) -> vec4<f32> {
+	if (col >= width) { return vec4<f32>(0.0); }
+	if (col + 3u < width) {
+		return vec4<f32>(layerKV[base + col], layerKV[base + col + 1u], layerKV[base + col + 2u], layerKV[base + col + 3u]);
+	}
+	var out = vec4<f32>(0.0);
+	out.x = layerKV[base + col];
+	if (col + 1u < width) { out.y = layerKV[base + col + 1u]; }
+	if (col + 2u < width) { out.z = layerKV[base + col + 2u]; }
+	return out;
+}
+
 fn addHead4KV64(base: u32, col: u32, width: u32, value: vec4<f32>) {
 	if (col >= width) { return; }
 	if (col + 3u < width) {
-		state[base + col] += value.x; state[base + col + 1u] += value.y;
-		state[base + col + 2u] += value.z; state[base + col + 3u] += value.w;
+		layerGrad[base + col] += value.x; layerGrad[base + col + 1u] += value.y;
+		layerGrad[base + col + 2u] += value.z; layerGrad[base + col + 3u] += value.w;
 		return;
 	}
-	state[base + col] += value.x;
-	if (col + 1u < width) { state[base + col + 1u] += value.y; }
-	if (col + 2u < width) { state[base + col + 2u] += value.z; }
+	layerGrad[base + col] += value.x;
+	if (col + 1u < width) { layerGrad[base + col + 1u] += value.y; }
+	if (col + 2u < width) { layerGrad[base + col + 2u] += value.z; }
 }
 
 fn runAttendBwdKVFast64(invocation: Invocation, dispatch: Dispatch) {
@@ -20797,14 +20889,14 @@ fn runAttendBwdKVFast64(invocation: Invocation, dispatch: Dispatch) {
 	var k0 = vec4<f32>(0.0); var k1 = vec4<f32>(0.0); var k2 = vec4<f32>(0.0); var k3 = vec4<f32>(0.0);
 	var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
 	if (live) {
-		k0 = readHead4KV64(kOff, dBase, shape.width) * scale2;
-		k1 = readHead4KV64(kOff, dBase + 4u, shape.width) * scale2;
-		k2 = readHead4KV64(kOff, dBase + 8u, shape.width) * scale2;
-		k3 = readHead4KV64(kOff, dBase + 12u, shape.width) * scale2;
-		v0 = readHead4KV64(vOff, dBase, shape.width);
-		v1 = readHead4KV64(vOff, dBase + 4u, shape.width);
-		v2 = readHead4KV64(vOff, dBase + 8u, shape.width);
-		v3 = readHead4KV64(vOff, dBase + 12u, shape.width);
+		k0 = readLayerKV4Fast64(kOff, dBase, shape.width) * scale2;
+		k1 = readLayerKV4Fast64(kOff, dBase + 4u, shape.width) * scale2;
+		k2 = readLayerKV4Fast64(kOff, dBase + 8u, shape.width) * scale2;
+		k3 = readLayerKV4Fast64(kOff, dBase + 12u, shape.width) * scale2;
+		v0 = readLayerKV4Fast64(vOff, dBase, shape.width);
+		v1 = readLayerKV4Fast64(vOff, dBase + 4u, shape.width);
+		v2 = readLayerKV4Fast64(vOff, dBase + 8u, shape.width);
+		v3 = readLayerKV4Fast64(vOff, dBase + 12u, shape.width);
 	}
 	var dk0 = vec4<f32>(0.0); var dk1 = vec4<f32>(0.0); var dk2 = vec4<f32>(0.0); var dk3 = vec4<f32>(0.0);
 	var dv0 = vec4<f32>(0.0); var dv1 = vec4<f32>(0.0); var dv2 = vec4<f32>(0.0); var dv3 = vec4<f32>(0.0);
@@ -21619,32 +21711,32 @@ export const BACKWARD_PROGRAMS: {
 			let reach = min(64u, tileLimit - uStart);
 			if (t0 < reach) {
 				let kvRow = kvBatchOff + (uStart + t0) * kvSpan + g * shape.width;
-				tileA[local] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[local] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[local] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[local] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[local] = vec4<f32>(0.0);
 				tileB[local] = vec4<f32>(0.0);
 			}
 			if (t1 < reach) {
 				let kvRow = kvBatchOff + (uStart + t1) * kvSpan + g * shape.width;
-				tileA[slot1] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[slot1] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[slot1] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[slot1] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[slot1] = vec4<f32>(0.0);
 				tileB[slot1] = vec4<f32>(0.0);
 			}
 			if (t2 < reach) {
 				let kvRow = kvBatchOff + (uStart + t2) * kvSpan + g * shape.width;
-				tileA[slot2] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[slot2] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[slot2] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[slot2] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[slot2] = vec4<f32>(0.0);
 				tileB[slot2] = vec4<f32>(0.0);
 			}
 			if (t3 < reach) {
 				let kvRow = kvBatchOff + (uStart + t3) * kvSpan + g * shape.width;
-				tileA[slot3] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[slot3] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[slot3] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[slot3] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[slot3] = vec4<f32>(0.0);
 				tileB[slot3] = vec4<f32>(0.0);
@@ -21764,8 +21856,8 @@ export const BACKWARD_PROGRAMS: {
 				let lv = slot % vecsPerTok;
 				if (lt < reach) {
 					let kvRow = kvBatchOff + (uStart + lt) * kvSpan + g * shape.width;
-					tileA[slot] = readHead4(shape.keys + kvRow, lv * 4u, shape.width);
-					tileB[slot] = readHead4(shape.values + kvRow, lv * 4u, shape.width);
+					tileA[slot] = readLayerKV4(shape.keys + kvRow, lv * 4u, shape.width);
+					tileB[slot] = readLayerKV4(shape.values + kvRow, lv * 4u, shape.width);
 				} else {
 					tileA[slot] = vec4<f32>(0.0);
 					tileB[slot] = vec4<f32>(0.0);
@@ -21825,7 +21917,7 @@ export const BACKWARD_PROGRAMS: {
 			for (var d0 = 0u; d0 < shape.width; d0 += 16u) {
 				let cLoad = d0 + cOffLoad;
 				if (tLoad < reach) {
-					tileA[local] = readHead4(shape.keys + kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width, cLoad, shape.width);
+					tileA[local] = readLayerKV4(shape.keys + kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width, cLoad, shape.width);
 				} else {
 					tileA[local] = vec4<f32>(0.0);
 				}
@@ -21914,7 +22006,7 @@ export const BACKWARD_PROGRAMS: {
 			for (var d0 = 0u; d0 < shape.width; d0 += 16u) {
 				let cLoad = d0 + cOffLoad;
 				if (tLoad < reach) {
-					tileB[local] = readHead4(shape.values + kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width, cLoad, shape.width);
+					tileB[local] = readLayerKV4(shape.values + kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width, cLoad, shape.width);
 				} else {
 					tileB[local] = vec4<f32>(0.0);
 				}
@@ -21968,7 +22060,10 @@ export const BACKWARD_PROGRAMS: {
 	}
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwd, BACKWARD_FRAGMENTS.attendReduce],
 		}),
@@ -21981,7 +22076,10 @@ export const BACKWARD_PROGRAMS: {
 	runAttendFwdFast(invocation, dispatch);
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendFwdFast],
 		}),
@@ -21994,7 +22092,10 @@ export const BACKWARD_PROGRAMS: {
 	runAttendFwdFast64(invocation, dispatch);
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwdReduce64, BACKWARD_FRAGMENTS.attendFwdFast64],
 		}),
@@ -22026,7 +22127,7 @@ export const BACKWARD_PROGRAMS: {
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
-			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwd, BACKWARD_FRAGMENTS.treeSum],
+			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.treeSum],
 		}),
 		prepDeltaFast: createWGSLProgram({
 			name: 'attendBwd.prepDeltaFast',
@@ -22071,7 +22172,7 @@ export const BACKWARD_PROGRAMS: {
 			},
 			slots: { state: { access: 'read_write', element: 'f32' } },
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
-			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwd, BACKWARD_FRAGMENTS.quadSum, WGSL_EFT],
+			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.quadSum, WGSL_EFT],
 		}),
 		bwdQ: createWGSLProgram({
 			name: 'attendBwd.bwdQ',
@@ -22157,32 +22258,32 @@ export const BACKWARD_PROGRAMS: {
 			let reach = min(64u, tileLimit - uStart);
 			if (t0 < reach) {
 				let kvRow = kvBatchOff + (uStart + t0) * kvSpan + g * shape.width;
-				tileA[local] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[local] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[local] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[local] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[local] = vec4<f32>(0.0);
 				tileB[local] = vec4<f32>(0.0);
 			}
 			if (t1 < reach) {
 				let kvRow = kvBatchOff + (uStart + t1) * kvSpan + g * shape.width;
-				tileA[slot1] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[slot1] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[slot1] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[slot1] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[slot1] = vec4<f32>(0.0);
 				tileB[slot1] = vec4<f32>(0.0);
 			}
 			if (t2 < reach) {
 				let kvRow = kvBatchOff + (uStart + t2) * kvSpan + g * shape.width;
-				tileA[slot2] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[slot2] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[slot2] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[slot2] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[slot2] = vec4<f32>(0.0);
 				tileB[slot2] = vec4<f32>(0.0);
 			}
 			if (t3 < reach) {
 				let kvRow = kvBatchOff + (uStart + t3) * kvSpan + g * shape.width;
-				tileA[slot3] = readHead4(shape.keys + kvRow, c0, shape.width);
-				tileB[slot3] = readHead4(shape.values + kvRow, c0, shape.width);
+				tileA[slot3] = readLayerKV4(shape.keys + kvRow, c0, shape.width);
+				tileB[slot3] = readLayerKV4(shape.values + kvRow, c0, shape.width);
 			} else {
 				tileA[slot3] = vec4<f32>(0.0);
 				tileB[slot3] = vec4<f32>(0.0);
@@ -22285,8 +22386,8 @@ export const BACKWARD_PROGRAMS: {
 				let lv = slot % vecsPerTok;
 				if (lt < reach) {
 					let kvRow = kvBatchOff + (uStart + lt) * kvSpan + g * shape.width;
-					tileA[slot] = readHead4(shape.keys + kvRow, lv * 4u, shape.width);
-					tileB[slot] = readHead4(shape.values + kvRow, lv * 4u, shape.width);
+					tileA[slot] = readLayerKV4(shape.keys + kvRow, lv * 4u, shape.width);
+					tileB[slot] = readLayerKV4(shape.values + kvRow, lv * 4u, shape.width);
 				} else {
 					tileA[slot] = vec4<f32>(0.0);
 					tileB[slot] = vec4<f32>(0.0);
@@ -22346,8 +22447,8 @@ export const BACKWARD_PROGRAMS: {
 				let cLoad = d0 + cOffLoad;
 				if (tLoad < reach) {
 					let kvRow = kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width;
-					tileA[local] = readHead4(shape.keys + kvRow, cLoad, shape.width);
-					tileB[local] = readHead4(shape.values + kvRow, cLoad, shape.width);
+					tileA[local] = readLayerKV4(shape.keys + kvRow, cLoad, shape.width);
+					tileB[local] = readLayerKV4(shape.values + kvRow, cLoad, shape.width);
 				} else {
 					tileA[local] = vec4<f32>(0.0);
 					tileB[local] = vec4<f32>(0.0);
@@ -22426,7 +22527,7 @@ export const BACKWARD_PROGRAMS: {
 			for (var d0 = 0u; d0 < shape.width; d0 += 16u) {
 				let cLoad = d0 + cOffLoad;
 				if (tLoad < reach) {
-					tileA[local] = readHead4(shape.keys + kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width, cLoad, shape.width);
+					tileA[local] = readLayerKV4(shape.keys + kvBatchOff + (uStart + tLoad) * kvSpan + g * shape.width, cLoad, shape.width);
 				} else {
 					tileA[local] = vec4<f32>(0.0);
 				}
@@ -22467,7 +22568,10 @@ export const BACKWARD_PROGRAMS: {
 	}
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwd, BACKWARD_FRAGMENTS.attendReduce],
 		}),
@@ -22480,7 +22584,10 @@ export const BACKWARD_PROGRAMS: {
 	runAttendBwdQFast(invocation, dispatch);
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwdQFast],
 		}),
@@ -22493,7 +22600,10 @@ export const BACKWARD_PROGRAMS: {
 	runAttendBwdQFast64(invocation, dispatch);
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwdReduce64, BACKWARD_FRAGMENTS.attendBwdQFast64],
 		}),
@@ -22542,14 +22652,14 @@ export const BACKWARD_PROGRAMS: {
 		var k0 = vec4<f32>(0.0); var k1 = vec4<f32>(0.0); var k2 = vec4<f32>(0.0); var k3 = vec4<f32>(0.0);
 		var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
 		if (live) {
-			k0 = readHead4(kOff, 0u, shape.width);
-			k1 = readHead4(kOff, 4u, shape.width);
-			k2 = readHead4(kOff, 8u, shape.width);
-			k3 = readHead4(kOff, 12u, shape.width);
-			v0 = readHead4(vOff, 0u, shape.width);
-			v1 = readHead4(vOff, 4u, shape.width);
-			v2 = readHead4(vOff, 8u, shape.width);
-			v3 = readHead4(vOff, 12u, shape.width);
+			k0 = readLayerKV4(kOff, 0u, shape.width);
+			k1 = readLayerKV4(kOff, 4u, shape.width);
+			k2 = readLayerKV4(kOff, 8u, shape.width);
+			k3 = readLayerKV4(kOff, 12u, shape.width);
+			v0 = readLayerKV4(vOff, 0u, shape.width);
+			v1 = readLayerKV4(vOff, 4u, shape.width);
+			v2 = readLayerKV4(vOff, 8u, shape.width);
+			v3 = readLayerKV4(vOff, 12u, shape.width);
 		}
 		var dk0 = vec4<f32>(0.0); var dk1 = vec4<f32>(0.0); var dk2 = vec4<f32>(0.0); var dk3 = vec4<f32>(0.0);
 		var dv0 = vec4<f32>(0.0); var dv1 = vec4<f32>(0.0); var dv2 = vec4<f32>(0.0); var dv3 = vec4<f32>(0.0);
@@ -22693,14 +22803,14 @@ export const BACKWARD_PROGRAMS: {
 			dv1 = dv1 + tileB[sBase + 1u];
 			dv2 = dv2 + tileB[sBase + 2u];
 			dv3 = dv3 + tileB[sBase + 3u];
-			addHead4(dkOff, 0u, shape.width, dk0);
-			addHead4(dkOff, 4u, shape.width, dk1);
-			addHead4(dkOff, 8u, shape.width, dk2);
-			addHead4(dkOff, 12u, shape.width, dk3);
-			addHead4(dvOff, 0u, shape.width, dv0);
-			addHead4(dvOff, 4u, shape.width, dv1);
-			addHead4(dvOff, 8u, shape.width, dv2);
-			addHead4(dvOff, 12u, shape.width, dv3);
+			addLayerGrad4(dkOff, 0u, shape.width, dk0);
+			addLayerGrad4(dkOff, 4u, shape.width, dk1);
+			addLayerGrad4(dkOff, 8u, shape.width, dk2);
+			addLayerGrad4(dkOff, 12u, shape.width, dk3);
+			addLayerGrad4(dvOff, 0u, shape.width, dv0);
+			addLayerGrad4(dvOff, 4u, shape.width, dv1);
+			addLayerGrad4(dvOff, 8u, shape.width, dv2);
+			addLayerGrad4(dvOff, 12u, shape.width, dv3);
 		}
 	} else if (shape.width <= 256u) {
 		let laneD = local % lanes;
@@ -22712,14 +22822,14 @@ export const BACKWARD_PROGRAMS: {
 		var k0 = vec4<f32>(0.0); var k1 = vec4<f32>(0.0); var k2 = vec4<f32>(0.0); var k3 = vec4<f32>(0.0);
 		var v0 = vec4<f32>(0.0); var v1 = vec4<f32>(0.0); var v2 = vec4<f32>(0.0); var v3 = vec4<f32>(0.0);
 		if (live) {
-			k0 = readHead4(kOff, dBase, shape.width);
-			k1 = readHead4(kOff, dBase + 4u, shape.width);
-			k2 = readHead4(kOff, dBase + 8u, shape.width);
-			k3 = readHead4(kOff, dBase + 12u, shape.width);
-			v0 = readHead4(vOff, dBase, shape.width);
-			v1 = readHead4(vOff, dBase + 4u, shape.width);
-			v2 = readHead4(vOff, dBase + 8u, shape.width);
-			v3 = readHead4(vOff, dBase + 12u, shape.width);
+			k0 = readLayerKV4(kOff, dBase, shape.width);
+			k1 = readLayerKV4(kOff, dBase + 4u, shape.width);
+			k2 = readLayerKV4(kOff, dBase + 8u, shape.width);
+			k3 = readLayerKV4(kOff, dBase + 12u, shape.width);
+			v0 = readLayerKV4(vOff, dBase, shape.width);
+			v1 = readLayerKV4(vOff, dBase + 4u, shape.width);
+			v2 = readLayerKV4(vOff, dBase + 8u, shape.width);
+			v3 = readLayerKV4(vOff, dBase + 12u, shape.width);
 		}
 		var dk0 = vec4<f32>(0.0); var dk1 = vec4<f32>(0.0); var dk2 = vec4<f32>(0.0); var dk3 = vec4<f32>(0.0);
 		var dv0 = vec4<f32>(0.0); var dv1 = vec4<f32>(0.0); var dv2 = vec4<f32>(0.0); var dv3 = vec4<f32>(0.0);
@@ -22783,14 +22893,14 @@ export const BACKWARD_PROGRAMS: {
 			}
 		}
 		if (live) {
-			addHead4(dkOff, dBase, shape.width, dk0);
-			addHead4(dkOff, dBase + 4u, shape.width, dk1);
-			addHead4(dkOff, dBase + 8u, shape.width, dk2);
-			addHead4(dkOff, dBase + 12u, shape.width, dk3);
-			addHead4(dvOff, dBase, shape.width, dv0);
-			addHead4(dvOff, dBase + 4u, shape.width, dv1);
-			addHead4(dvOff, dBase + 8u, shape.width, dv2);
-			addHead4(dvOff, dBase + 12u, shape.width, dv3);
+			addLayerGrad4(dkOff, dBase, shape.width, dk0);
+			addLayerGrad4(dkOff, dBase + 4u, shape.width, dk1);
+			addLayerGrad4(dkOff, dBase + 8u, shape.width, dk2);
+			addLayerGrad4(dkOff, dBase + 12u, shape.width, dk3);
+			addLayerGrad4(dvOff, dBase, shape.width, dv0);
+			addLayerGrad4(dvOff, dBase + 4u, shape.width, dv1);
+			addLayerGrad4(dvOff, dBase + 8u, shape.width, dv2);
+			addLayerGrad4(dvOff, dBase + 12u, shape.width, dv3);
 		}
 	} else {
 		let tLoad = local / 4u;
@@ -22834,14 +22944,14 @@ export const BACKWARD_PROGRAMS: {
 					workgroupBarrier();
 
 					if (hasRows) {
-						let k0 = readHead4(kOff, d0, shape.width);
-						let k1 = readHead4(kOff, d0 + 4u, shape.width);
-						let k2 = readHead4(kOff, d0 + 8u, shape.width);
-						let k3 = readHead4(kOff, d0 + 12u, shape.width);
-						let v0 = readHead4(vOff, d0, shape.width);
-						let v1 = readHead4(vOff, d0 + 4u, shape.width);
-						let v2 = readHead4(vOff, d0 + 8u, shape.width);
-						let v3 = readHead4(vOff, d0 + 12u, shape.width);
+						let k0 = readLayerKV4(kOff, d0, shape.width);
+						let k1 = readLayerKV4(kOff, d0 + 4u, shape.width);
+						let k2 = readLayerKV4(kOff, d0 + 8u, shape.width);
+						let k3 = readLayerKV4(kOff, d0 + 12u, shape.width);
+						let v0 = readLayerKV4(vOff, d0, shape.width);
+						let v1 = readLayerKV4(vOff, d0 + 4u, shape.width);
+						let v2 = readLayerKV4(vOff, d0 + 8u, shape.width);
+						let v3 = readLayerKV4(vOff, d0 + 12u, shape.width);
 						s0 += dot(tileA[0u], k0) + dot(tileA[1u], k1) + dot(tileA[2u], k2) + dot(tileA[3u], k3);
 						dv0 += dot(tileB[0u], v0) + dot(tileB[1u], v1) + dot(tileB[2u], v2) + dot(tileB[3u], v3);
 						s1 += dot(tileA[4u], k0) + dot(tileA[5u], k1) + dot(tileA[6u], k2) + dot(tileA[7u], k3);
@@ -22985,14 +23095,14 @@ export const BACKWARD_PROGRAMS: {
 							+ pv8 * tileB[35u] + pv9 * tileB[39u] + pv10 * tileB[43u] + pv11 * tileB[47u]
 							+ pv12 * tileB[51u] + pv13 * tileB[55u] + pv14 * tileB[59u] + pv15 * tileB[63u];
 
-						addHead4(dkOff, d0, shape.width, dk0);
-						addHead4(dkOff, d0 + 4u, shape.width, dk1);
-						addHead4(dkOff, d0 + 8u, shape.width, dk2);
-						addHead4(dkOff, d0 + 12u, shape.width, dk3);
-						addHead4(dvOff, d0, shape.width, dvAcc0);
-						addHead4(dvOff, d0 + 4u, shape.width, dvAcc1);
-						addHead4(dvOff, d0 + 8u, shape.width, dvAcc2);
-						addHead4(dvOff, d0 + 12u, shape.width, dvAcc3);
+						addLayerGrad4(dkOff, d0, shape.width, dk0);
+						addLayerGrad4(dkOff, d0 + 4u, shape.width, dk1);
+						addLayerGrad4(dkOff, d0 + 8u, shape.width, dk2);
+						addLayerGrad4(dkOff, d0 + 12u, shape.width, dk3);
+						addLayerGrad4(dvOff, d0, shape.width, dvAcc0);
+						addLayerGrad4(dvOff, d0 + 4u, shape.width, dvAcc1);
+						addLayerGrad4(dvOff, d0 + 8u, shape.width, dvAcc2);
+						addLayerGrad4(dvOff, d0 + 12u, shape.width, dvAcc3);
 					}
 					workgroupBarrier();
 				}
@@ -23001,9 +23111,37 @@ export const BACKWARD_PROGRAMS: {
 	}
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+				layerGrad: { access: 'read_write', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
-			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwd, BACKWARD_FRAGMENTS.attendReduce],
+			uses: [
+				WGSL_PLACE,
+				BACKWARD_FRAGMENTS.attendBwd,
+				BACKWARD_FRAGMENTS.attendReduce,
+				createWGSLFragment({
+					name: 'attendBwdGrad',
+					source: /* wgsl */ `
+fn addLayerGrad4(base: u32, col: u32, width: u32, value: vec4<f32>) {
+	if (col >= width) {
+		return;
+	}
+	if (col + 3u < width) {
+		layerGrad[base + col] = layerGrad[base + col] + value.x;
+		layerGrad[base + col + 1u] = layerGrad[base + col + 1u] + value.y;
+		layerGrad[base + col + 2u] = layerGrad[base + col + 2u] + value.z;
+		layerGrad[base + col + 3u] = layerGrad[base + col + 3u] + value.w;
+		return;
+	}
+	layerGrad[base + col] = layerGrad[base + col] + value.x;
+	if (col + 1u < width) { layerGrad[base + col + 1u] = layerGrad[base + col + 1u] + value.y; }
+	if (col + 2u < width) { layerGrad[base + col + 2u] = layerGrad[base + col + 2u] + value.z; }
+}
+`,
+				}),
+			],
 		}),
 		bwdKVFast: createWGSLProgram({
 			name: 'attendBwd.bwdKVFast',
@@ -23014,7 +23152,11 @@ export const BACKWARD_PROGRAMS: {
 	runAttendBwdKVFast(invocation, dispatch);
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+				layerGrad: { access: 'read_write', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [WGSL_PLACE, BACKWARD_FRAGMENTS.attendBwdKVFast],
 		}),
@@ -23027,7 +23169,11 @@ export const BACKWARD_PROGRAMS: {
 	runAttendBwdKVFast64(invocation, dispatch);
 `,
 			},
-			slots: { state: { access: 'read_write', element: 'f32' } },
+			slots: {
+				state: { access: 'read_write', element: 'f32' },
+				layerKV: { access: 'read', element: 'f32' },
+				layerGrad: { access: 'read_write', element: 'f32' },
+			},
 			uniform: { name: 'shape', struct: BACKWARD_SHAPES.attendBwd },
 			uses: [
 				WGSL_PLACE,
