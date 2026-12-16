@@ -27,6 +27,7 @@ import {
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	createBpeSchemaTokenizer,
 	createSchemaTestTokenizer,
 	observeSchemaMaskMatrixCase,
 	runConstrainedSampling,
@@ -348,12 +349,9 @@ describe('SchemaMask', () => {
 			tokenizer,
 			vocabulary,
 		})
-		const openForced = statusMask.force(statusMask.clear()) ?? []
-		expect(tokenizer.decode([...openForced])).toBe('{"status":')
-		const afterOpen = { current: statusMask.clear() }
-		for (let index = 0; index < openForced.length; index += 1) {
-			afterOpen.current = statusMask.advance(afterOpen.current, openForced[index] ?? 0)
-		}
+		const statusForced = statusMask.force(statusMask.clear())
+		expect(statusForced).toBeUndefined()
+		const afterOpen = { current: statusMask.advance(statusMask.clear(), ids['open_status'] ?? 0) }
 		expect(statusMask.force(afterOpen.current)).toBeUndefined()
 		const afterValue = statusMask.advance(afterOpen.current, ids['true'] ?? 0)
 		expect(statusMask.force(afterValue)).toStrictEqual([0x7d, endId])
@@ -361,6 +359,18 @@ describe('SchemaMask', () => {
 		expect(statusMask.force(afterClose)).toStrictEqual([endId])
 		const done = statusMask.advance(afterClose, endId)
 		expect(statusMask.force(done)).toBeUndefined()
+
+		const verdictMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { verdict: { type: 'boolean' } },
+				required: ['verdict'],
+				additionalProperties: false,
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		expect(tokenizer.decode([...(verdictMask.force(verdictMask.clear()) ?? [])])).toBe('{"verdict"')
 
 		const enumPrefixMask = createSchemaMask({
 			grammar: compileSchemaGrammar({ enum: ['prefix_a', 'prefix_b'] }),
@@ -825,5 +835,267 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		const smallRef = requireValue(secondStandalone.bitset(secondStandalone.clear(), smaller))
 		expect(Array.from(smallBits)).toStrictEqual(Array.from(smallRef))
 		expect(byteReads.count).toBeGreaterThan(afterFirst)
+	})
+
+	it('trims BPE-splitting prefixes safely across JSON delimiters, interior merges, force limits, and unindexed vocabularies', () => {
+		const fullBpe = createBpeSchemaTokenizer([
+			['{', '"'],
+			['"', ':'],
+			['":', '"'],
+			[':', ' '],
+			[':', '-'],
+			['"', '"'],
+			['":', '""'],
+			[',', '"'],
+			[',', ' '],
+			['"', '}'],
+			['"}', ','],
+			['}', '}'],
+			['[', '"'],
+			['[', ']'],
+			['{', '}'],
+			['1', '0'],
+			['_', 'a'],
+			['x', 'x'],
+			['xx', 'xx'],
+			['r', 'e'],
+			['a', 's'],
+			['re', 'as'],
+			['o', 'n'],
+			['reas', 'on'],
+		])
+		const fullTok = fullBpe.tokenizer
+		const fullV = fullBpe.vocabulary
+
+		const openDoc: SchemaDocument = {
+			oneOf: [
+				{
+					type: 'object',
+					properties: { abstain: { const: true }, reason: { type: 'string' } },
+					required: ['abstain', 'reason'],
+					additionalProperties: false,
+				},
+				{
+					type: 'object',
+					properties: {
+						abstain: { const: false },
+						amount: { type: 'number' },
+					},
+					required: ['abstain', 'amount'],
+					additionalProperties: false,
+				},
+			],
+		}
+		const openMask = createSchemaMask({
+			grammar: compileSchemaGrammar(openDoc),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		// Must refuse `{` when `{"` / `{}` are admitted at oneOf root.
+		expect(openMask.force(openMask.clear())).toBeUndefined()
+
+		const afterAbstainTrue = fullTok
+			.encode('{"abstain":true', { special: false })
+			.reduce((state, id) => openMask.advance(state, id), openMask.clear())
+		// Trims `":"` (extended by `":"`) while STILL forcing `,"reason` without cascading.
+		const reasonForced = openMask.force(afterAbstainTrue) ?? []
+		expect(fullTok.decode([...reasonForced])).toBe(',"reason')
+
+		// Without `":""` (V=4K style with only `":` and `":"`), Phase A catches interior `":` at `"`.
+		const v4kLike = createBpeSchemaTokenizer([
+			['{', '"'],
+			['"', ':'],
+			['":', '"'],
+			[',', '"'],
+			['"', '}'],
+			['r', 'e'],
+			['a', 's'],
+			['re', 'as'],
+			['o', 'n'],
+			['reas', 'on'],
+		])
+		const v4kMask = createSchemaMask({
+			grammar: compileSchemaGrammar(openDoc),
+			tokenizer: v4kLike.tokenizer,
+			vocabulary: v4kLike.vocabulary,
+		})
+		const v4kAfterTrue = v4kLike.tokenizer
+			.encode('{"abstain":true', { special: false })
+			.reduce((state, id) => v4kMask.advance(state, id), v4kMask.clear())
+		expect(v4kLike.tokenizer.decode([...(v4kMask.force(v4kAfterTrue) ?? [])])).toBe(',"reason')
+
+		// Colon / comma / quote / close-brace / open-bracket boundary splits.
+		const afterReasonKey = v4kLike.tokenizer
+			.encode('{"abstain":true,"reason"', { special: false })
+			.reduce((state, id) => v4kMask.advance(state, id), v4kMask.clear())
+		expect(v4kMask.force(afterReasonKey)).toStrictEqual([0x3a])
+		const fullAfterReasonKey = fullTok
+			.encode('{"abstain":true,"reason"', { special: false })
+			.reduce((state, id) => openMask.advance(state, id), openMask.clear())
+		expect(openMask.force(fullAfterReasonKey)).toBeUndefined()
+
+		const intMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { count: { type: 'integer' } },
+				required: ['count'],
+				additionalProperties: false,
+			}),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		// Before an integer, `":` merges `"` with `:` and can extend into `":-`, so force stops cleanly after `{"count`.
+		expect(fullTok.decode([...(intMask.force(intMask.clear()) ?? [])])).toBe('{"count')
+
+		const nestedMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { items: { type: 'array', items: { type: 'string' }, minItems: 1 } },
+				required: ['items'],
+				additionalProperties: false,
+			}),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		// Must trim `[` before array elements when `["` is admitted (`fullTok` stops cleanly after `":`).
+		expect(fullTok.decode([...(nestedMask.force(nestedMask.clear()) ?? [])])).toBe('{"items":')
+		const afterArrColon = fullTok
+			.encode('{"items":', { special: false })
+			.reduce((state, id) => nestedMask.advance(state, id), nestedMask.clear())
+		expect(nestedMask.force(afterArrColon)).toBeUndefined()
+
+		// Optional-member close/comma splits (`}` extended by `}}`/`"},`, `,` extended by `,"`/`", `).
+		const optObjMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { a: { type: 'integer' }, b: { type: 'integer' } },
+				required: ['a'],
+				additionalProperties: false,
+			}),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		const afterA = fullTok
+			.encode('{"a":1', { special: false })
+			.reduce((state, id) => optObjMask.advance(state, id), optObjMask.clear())
+		expect(optObjMask.force(afterA)).toBeUndefined()
+
+		// Prefix-overlapping enums: `10` prevents forcing `1`, `_a` trims `_`.
+		const numEnumMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ enum: [1, 10] }),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		expect(numEnumMask.force(numEnumMask.clear())).toBeUndefined()
+
+		const strEnumMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ enum: ['prefix_a', 'prefix_b'] }),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		expect(fullTok.decode([...(strEnumMask.force(strEnumMask.clear()) ?? [])])).toBe('"prefix')
+
+		// Bug D interior merge priority: `"foo"` (through `foo"` -> `"foo"`) ranks ahead of `{"`.
+		const priorityBpe = createBpeSchemaTokenizer([
+			['f', 'o'],
+			['fo', 'o'],
+			['foo', '"'],
+			['"', 'foo"'],
+			['{', '"'],
+		])
+		// Interior offset `p=1` crosses the branch boundary with `"foo"` even when `{"foo` splits cleanly.
+		const atOpenKeyMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { foo: { type: 'boolean' }, food: { type: 'boolean' } },
+				required: ['foo'],
+				additionalProperties: false,
+			}),
+			tokenizer: priorityBpe.tokenizer,
+			vocabulary: priorityBpe.vocabulary,
+		})
+		expect(atOpenKeyMask.force(atOpenKeyMask.clear())).toBeUndefined()
+
+		// SCHEMA_FORCE_LIMIT never splits a mergeable `xx`/`xxxx` run across the 64-byte boundary.
+		const longBpeMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'x'.repeat(SCHEMA_FORCE_LIMIT + 32) }),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+		})
+		const longChunk = longBpeMask.force(longBpeMask.clear()) ?? []
+		expect(longChunk.length).toBeGreaterThan(0)
+		const midState = longChunk.reduce(
+			(state, id) => longBpeMask.advance(state, id),
+			longBpeMask.clear(),
+		)
+		const restChunk = longBpeMask.force(midState) ?? []
+		expect(restChunk.at(-1)).toBe(fullBpe.endId)
+		expect(fullTok.decode([...longChunk, ...restChunk.slice(0, -1)])).toBe(
+			`"${'x'.repeat(SCHEMA_FORCE_LIMIT + 32)}"`,
+		)
+
+		// Mid-4-byte emoji at SCHEMA_FORCE_LIMIT prefers trimmed UTF-8 BPE prefix over single-byte fallback.
+		const emojiStr = `${'a'.repeat(SCHEMA_FORCE_LIMIT - 2)}\u{1F680}end`
+		const emojiBpe = createBpeSchemaTokenizer([
+			['a', 'a'],
+			['aa', 'aa'],
+		])
+		const emojiMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: emojiStr }),
+			tokenizer: emojiBpe.tokenizer,
+			vocabulary: emojiBpe.vocabulary,
+		})
+		const emojiFirst = emojiMask.force(emojiMask.clear()) ?? []
+		expect(emojiFirst.length).toBeGreaterThan(0)
+		expect(emojiBpe.tokenizer.bytes(emojiFirst[0] ?? 0).length).toBeLessThanOrEqual(4)
+		expect(emojiFirst.some((id) => emojiBpe.tokenizer.bytes(id).length > 1)).toBe(true)
+
+		// Unindexed vocabulary fails closed on non-terminal force(clear), then recovers after bitset/mask.
+		const unindexed = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { flag: { type: 'boolean' } },
+				required: ['flag'],
+				additionalProperties: false,
+			}),
+			tokenizer: fullTok,
+		})
+		expect(unindexed.forced).toBe(true)
+		expect(unindexed.force(unindexed.clear())).toBeUndefined()
+		unindexed.bitset(unindexed.clear(), fullV)
+		expect(fullTok.decode([...(unindexed.force(unindexed.clear()) ?? [])])).toBe('{"flag')
+
+		// `forced: false` disables forcing even on terminal states while still validating state and option types.
+		const disabled = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'ok' }),
+			tokenizer: fullTok,
+			vocabulary: fullV,
+			forced: false,
+		})
+		expect(disabled.forced).toBe(false)
+		expect(disabled.force(disabled.clear())).toBeUndefined()
+		expect(captureError(() => disabled.force(JSON.parse('{}')))).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				invokeUnchecked(SchemaMask, (opts: never) => new SchemaMask(opts), [
+					{ grammar: compileSchemaGrammar({ const: 'ok' }), tokenizer: fullTok, forced: 'no' },
+				]),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('refuses to split multi-byte UTF-8 continuation fallback tokens when SchemaMask forces across orphan continuation bytes', () => {
+		const { tokenizer, vocabulary, endId, ids } = createSchemaTestTokenizer()
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'caf\u00e9' }),
+			tokenizer,
+			vocabulary,
+		})
+		// Advance mid-UTF-8 through `"caf` + leading 0xC3 byte, leaving `[0xA9, 0x22]` matching `e_cont_quote`.
+		const afterLead = mask.advance(mask.clear(), ids['caf_lead'] ?? 0)
+		const forced = mask.force(afterLead)
+		expect(forced).toBeUndefined()
+		const afterTail = mask.advance(afterLead, ids['e_cont_quote'] ?? 0)
+		expect(mask.force(afterTail)).toStrictEqual([endId])
 	})
 })

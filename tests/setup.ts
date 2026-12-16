@@ -17171,6 +17171,40 @@ export function createSchemaTestTokenizer(): {
 	return { tokenizer, vocabulary: tokens.length, endId, ids }
 }
 
+function encodeBpeRawPiece(alphabet: readonly string[], raw: string): string {
+	return Array.from(UTF8_ENCODER.encode(raw), (byte) => alphabet[byte] ?? '').join('')
+}
+
+/**
+ * Builds a minimal byte-level BPE `Tokenizer` with caller-supplied sequential pair merges and a
+ * trailing `<|im_end|>` control token.
+ */
+export function createBpeSchemaTokenizer(
+	mergeSpecs: ReadonlyArray<readonly [left: string, right: string]>,
+): { readonly tokenizer: TokenizerInterface; readonly vocabulary: number; readonly endId: number } {
+	const alphabet = buildByteTable()
+	const tokens = [...alphabet]
+	const merges: string[] = []
+	for (const [left, right] of mergeSpecs) {
+		const leftPiece = encodeBpeRawPiece(alphabet, left)
+		const rightPiece = encodeBpeRawPiece(alphabet, right)
+		tokens.push(`${leftPiece}${rightPiece}`)
+		merges.push(`${leftPiece} ${rightPiece}`)
+	}
+	const end = tokens.length
+	tokens.push('<|im_end|>')
+	const types = tokens.map((_, index) => (index === end ? TOKEN_TYPES.control : TOKEN_TYPES.normal))
+	const tokenizer = new Tokenizer({
+		tokens,
+		types,
+		merges,
+		patterns: [],
+		end,
+		ends: [end],
+	})
+	return { tokenizer, vocabulary: tokens.length, endId: end }
+}
+
 /**
  * Evaluates one `(construct, split, step)` cell of `tests/fixtures/matrices/schemaMask.md`
  * against real `compileSchemaGrammar` and `SchemaMask` executions, returning a `MatrixCase`.

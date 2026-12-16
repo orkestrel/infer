@@ -7164,6 +7164,8 @@ export interface SchemaMaskOptions {
 	readonly tokenizer: TokenizerInterface
 	/** Holds an optional vocabulary size bound; defaults to the logits length observed on the first mask call. */
 	readonly vocabulary?: number
+	/** If `true`, `force` emits BPE-safe deterministic token runs; if `false`, `force` always returns `undefined` so every step samples from logits. Default: `true`. */
+	readonly forced?: boolean
 }
 
 /**
@@ -7257,6 +7259,8 @@ export interface MaskInterface<TState extends MaskState = MaskState> {
 export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
 	/** Holds the compiled schema grammar enforced by this mask. */
 	readonly grammar: SchemaGrammar
+	/** True if `force` emits BPE-safe deterministic token runs; false if forcing is disabled. */
+	readonly forced: boolean
 	/**
 	 * Checks whether the grammar state represents a complete valid JSON document.
 	 *
@@ -7270,11 +7274,13 @@ export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
 	 */
 	accepts(state: SchemaMaskState): boolean
 	/**
-	 * Returns deterministic forced token ids implied by the current grammar state, or undefined when
-	 * sampling must choose.
+	 * Returns BPE-safe deterministic forced token ids implied by the current grammar state, failing
+	 * closed to `undefined` when `forced` is `false`, when a non-terminal run cannot be verified
+	 * because the vocabulary is unindexed, or when an admitted vocabulary token merges across the
+	 * forced boundary.
 	 *
 	 * @param state - The grammar state to inspect
-	 * @returns Deterministic forced token ids, or undefined when multiple choices remain
+	 * @returns BPE-safe deterministic forced token ids, or undefined when sampling must choose
 	 *
 	 * @example
 	 * ```ts

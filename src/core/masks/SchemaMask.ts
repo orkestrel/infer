@@ -11,6 +11,8 @@ import type {
 } from '../types.js'
 import {
 	attempt,
+	defaultOption,
+	isBoolean,
 	isNonNegativeInteger,
 	isNumber,
 	isObject,
@@ -66,6 +68,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	>()
 	readonly #grammar: SchemaGrammar
 	readonly #tokenizer: TokenizerInterface
+	readonly #forcedEnabled: boolean
 	readonly #ends: readonly number[]
 	readonly #endsSet: ReadonlySet<number>
 	readonly #specials: ReadonlySet<number>
@@ -102,6 +105,7 @@ export class SchemaMask implements SchemaMaskInterface {
 						isObject(value) && 'ends' in value && 'specials' in value && 'bytes' in value,
 				),
 				vocabulary: optionalOption(isNumber),
+				forced: defaultOption(isBoolean, true),
 			} satisfies OptionFieldsFor<SchemaMaskOptions>,
 			{
 				door: 'SchemaMask',
@@ -136,6 +140,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		)
 		this.#grammar = resolved.grammar
 		this.#tokenizer = resolved.tokenizer
+		this.#forcedEnabled = resolved.forced
 		this.#ends = [...resolved.tokenizer.ends]
 		this.#endsSet = new Set(resolved.tokenizer.ends)
 		this.#specials = resolved.tokenizer.specials
@@ -159,6 +164,11 @@ export class SchemaMask implements SchemaMaskInterface {
 
 	get grammar(): SchemaGrammar {
 		return this.#grammar
+	}
+
+	/** True if `force` emits BPE-safe deterministic token runs; false if forcing is disabled. */
+	get forced(): boolean {
+		return this.#forcedEnabled
 	}
 
 	/**
@@ -303,20 +313,23 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	/**
-	 * Returns deterministic forced token ids implied by the current grammar state, or undefined when
-	 * multiple choices remain or no valid encoding matches the forced byte sequence.
+	 * Returns BPE-safe deterministic forced token ids implied by the current grammar state, failing
+	 * closed to `undefined` when `forced` is `false`, when a non-terminal run cannot be verified
+	 * because the vocabulary is unindexed, or when an admitted vocabulary token merges across the
+	 * forced boundary.
 	 *
 	 * @param state - The grammar state to inspect
-	 * @returns Deterministic forced token ids, or undefined when sampling must choose
+	 * @returns BPE-safe deterministic forced token ids, or undefined when sampling must choose
 	 */
 	force(state: SchemaMaskState): readonly number[] | undefined {
 		if (!isSchemaMaskState(state)) {
 			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
 		}
-		if (state.threads.length === 0) return undefined
+		if (!this.#forcedEnabled || state.threads.length === 0) return undefined
 		if (this.#forced.has(state.key)) return this.#forced.get(state.key)
 		const sim = { current: state }
 		const collected: number[] = []
+		const simStates: SchemaMaskState[] = [state]
 		for (
 			let step = 0;
 			step < SCHEMA_FORCE_LIMIT && collected.length < SCHEMA_FORCE_LIMIT;
@@ -324,11 +337,11 @@ export class SchemaMask implements SchemaMaskInterface {
 		) {
 			const chunk = this.#nextForcedBytes(sim.current)
 			if (chunk === undefined || chunk.length === 0) break
-			const [advanced, ok] = this.#advanceForcedChunk(sim.current, chunk, collected)
+			const [advanced, ok] = this.#advanceForcedChunk(sim.current, chunk, collected, simStates)
 			sim.current = advanced
 			if (!ok) break
 		}
-		const result = this.#encodeForcedBytes(collected, sim.current)
+		const result = this.#encodeForcedBytes(collected, sim.current, simStates)
 		this.#forced.set(state.key, result)
 		return result
 	}
@@ -1273,6 +1286,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		initial: SchemaMaskState,
 		chunk: Uint8Array,
 		collected: number[],
+		simStates: SchemaMaskState[],
 	): readonly [state: SchemaMaskState, ok: boolean] {
 		const take = Math.min(chunk.length, SCHEMA_FORCE_LIMIT - collected.length)
 		const cur = { current: initial }
@@ -1283,6 +1297,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (nextThreads.length === 0) return [cur.current, false]
 			cur.current = this.#buildState(nextThreads)
 			collected.push(byte)
+			simStates.push(cur.current)
 		}
 		return [cur.current, true]
 	}
@@ -1427,10 +1442,11 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 	}
 
-	// Encodes collected forced bytes into tokenizer ids and appends canonical EOS when complete.
+	// Encodes collected forced bytes into BPE-safe tokenizer ids and appends canonical EOS when complete.
 	#encodeForcedBytes(
 		collected: readonly number[],
 		sim: SchemaMaskState,
+		simStates: readonly SchemaMaskState[],
 	): readonly number[] | undefined {
 		const eos =
 			this.#tokenizer.end !== undefined && this.#endsSet.has(this.#tokenizer.end)
@@ -1447,19 +1463,143 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		const raw = Uint8Array.from(collected)
 		const utf8 = this.#encodeForcedUtf8(raw)
+		if (utf8 !== undefined) {
+			if (utf8.tokens.length === 0) return undefined
+			if (utf8.covered === raw.length && canClose) {
+				return Object.freeze([...utf8.tokens, eos])
+			}
+			if (this.#vocabulary === 0) return undefined
+			return this.#trimBpeSafeUtf8(utf8.tokens, raw, simStates)
+		}
 		const single = this.#encodeForcedSingleBytes(raw)
-		const chosen =
-			utf8 !== undefined && utf8.covered === raw.length
-				? utf8
-				: single !== undefined && single.covered === raw.length
-					? single
-					: utf8 !== undefined && (single === undefined || utf8.covered >= single.covered)
-						? utf8
-						: single
-		if (chosen === undefined || chosen.tokens.length === 0) return undefined
+		if (single === undefined || single.tokens.length === 0 || this.#vocabulary === 0) {
+			return undefined
+		}
+		for (let j = 0; j < single.tokens.length; j += 1) {
+			const cutThreads = simStates[j + 1]?.threads ?? []
+			if (this.#hasAdmittedExtension(cutThreads, raw.subarray(j, j + 1))) {
+				return j > 0 ? Object.freeze(single.tokens.slice(0, j)) : undefined
+			}
+		}
 		const tokens =
-			chosen.covered === raw.length && canClose ? [...chosen.tokens, eos] : [...chosen.tokens]
+			single.covered === raw.length && canClose ? [...single.tokens, eos] : [...single.tokens]
 		return Object.freeze(tokens)
+	}
+
+	// Trims a candidate forced token sequence at any interior or token-start merge extending across cut.
+	#trimBpeSafeUtf8(
+		tokens: readonly number[],
+		raw: Uint8Array,
+		simStates: readonly SchemaMaskState[],
+	): readonly number[] | undefined {
+		const offsets: number[] = [0]
+		for (let index = 0; index < tokens.length; index += 1) {
+			const tok = tokens[index]
+			if (tok === undefined) return undefined
+			const bytes = this.#readTokenBytes(tok)
+			if (bytes === undefined || bytes.length === 0) return undefined
+			offsets.push((offsets[index] ?? 0) + bytes.length)
+		}
+		const trim = { k: tokens.length }
+		const endCut = offsets[trim.k] ?? 0
+		const endThreads = simStates[endCut]?.threads ?? []
+		// Phase A checks every byte offset crossing the branch boundary so interior merges (for example `":`) are trimmed.
+		for (let p = 0; p < endCut; p += 1) {
+			if (this.#hasAdmittedExtension(endThreads, raw.subarray(p, endCut))) {
+				for (let j = 0; j < tokens.length; j += 1) {
+					const start = offsets[j] ?? 0
+					const nextStart = offsets[j + 1] ?? 0
+					if (p >= start && p < nextStart) {
+						trim.k = j
+						break
+					}
+				}
+				break
+			}
+		}
+		// Phase B iterates token-start checks at the trimmed cut until no token boundary can be extended.
+		while (trim.k > 0) {
+			const cut = offsets[trim.k] ?? 0
+			const cutThreads = simStates[cut]?.threads ?? []
+			const step = { trimmed: false }
+			for (let j = 0; j < trim.k; j += 1) {
+				const start = offsets[j] ?? 0
+				if (this.#hasAdmittedExtension(cutThreads, raw.subarray(start, cut))) {
+					trim.k = j
+					step.trimmed = true
+					break
+				}
+			}
+			if (!step.trimmed) break
+		}
+		return trim.k > 0 ? Object.freeze(tokens.slice(0, trim.k)) : undefined
+	}
+
+	// Checks in O(log V + tail) whether any admitted vocabulary token strictly starts with `prefix`.
+	#hasAdmittedExtension(cutThreads: readonly MaskThread[], prefix: Uint8Array): boolean {
+		const sorted = this.#sortedPieces
+		if (sorted.length === 0 || prefix.length === 0 || cutThreads.length === 0) return false
+		const bounds = { lo: 0, hi: sorted.length }
+		while (bounds.lo < bounds.hi) {
+			const mid = (bounds.lo + bounds.hi) >>> 1
+			const candidate = sorted[mid]
+			if (candidate !== undefined && SchemaMask.#compareTokenBytes(candidate.bytes, prefix) < 0) {
+				bounds.lo = mid + 1
+			} else {
+				bounds.hi = mid
+			}
+		}
+		const lo = bounds.lo
+		const first = sorted[lo]
+		if (first === undefined || !SchemaMask.#startsWithBytes(first.bytes, prefix)) return false
+		const lcp = this.#lcp
+		const stack: Array<readonly MaskThread[]> = [cutThreads]
+		const cursor = { valid: 0, fail: Number.POSITIVE_INFINITY }
+		const tracker = { hasPrev: false }
+		for (let i = lo; i < sorted.length; i += 1) {
+			if (i > lo && (lcp[i] ?? 0) < prefix.length) break
+			const entry = sorted[i]
+			if (entry === undefined) continue
+			const bytes = entry.bytes
+			if (bytes.length <= prefix.length) continue
+			const commonTail = tracker.hasPrev ? Math.max(0, (lcp[i] ?? 0) - prefix.length) : 0
+			tracker.hasPrev = true
+			if (commonTail >= cursor.fail) continue
+			const startTail = Math.min(commonTail, cursor.valid)
+			const matchedTail = this.#advanceLcpTail(stack, startTail, bytes, prefix.length)
+			if (matchedTail === bytes.length - prefix.length) return true
+			cursor.valid = matchedTail
+			cursor.fail = matchedTail + 1
+		}
+		return false
+	}
+
+	// Advances cached LCP thread stack across `bytes[prefixLen + startTail..]` and returns tail depth.
+	#advanceLcpTail(
+		stack: Array<readonly MaskThread[]>,
+		startTail: number,
+		bytes: Uint8Array,
+		prefixLen: number,
+	): number {
+		const tailLen = bytes.length - prefixLen
+		for (let d = startTail; d < tailLen; d += 1) {
+			const prev = stack[d]
+			const byte = bytes[prefixLen + d]
+			if (prev === undefined || byte === undefined) return d
+			const next = this.#stepByte(prev, byte)
+			if (next.length === 0) return d
+			stack[d + 1] = next
+		}
+		return tailLen
+	}
+
+	// Checks whether `bytes` starts with `prefix` at the byte level.
+	static #startsWithBytes(bytes: Uint8Array, prefix: Uint8Array): boolean {
+		if (bytes.length < prefix.length) return false
+		for (let index = 0; index < prefix.length; index += 1) {
+			if (bytes[index] !== prefix[index]) return false
+		}
+		return true
 	}
 
 	// Encodes the longest complete valid UTF-8 prefix of forced bytes through tokenizer.encode.

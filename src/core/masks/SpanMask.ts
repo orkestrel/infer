@@ -261,9 +261,9 @@ export class SpanMask<TInner extends MaskState = MaskState> implements SpanMaskI
 		for (let index = 0; index < forced.length; index += 1) {
 			const token = forced[index]
 			if (token === undefined) break
-			kept.push(token)
 			const next = attempt(() => this.#inner.advance(cur.current, token))
 			if (!next.success) break
+			kept.push(token)
 			cur.current = next.value
 			if (cur.current.accepted) break
 		}

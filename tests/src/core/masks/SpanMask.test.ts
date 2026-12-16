@@ -21,6 +21,7 @@ import {
 	buildTinyHybridBase,
 	collectGeneration,
 	createBackboneOptions,
+	createBpeSchemaTokenizer,
 	createBrokenForceMask,
 	createForcedTestMask,
 	createImmediateAcceptMask,
@@ -42,6 +43,25 @@ const NO_BITSET_MASK = {
 		logits.fill(0)
 	},
 	advance: (state: { key: string; accepted: boolean; free: boolean }) => state,
+}
+
+const THROWING_FORCE_MASK = {
+	clear: () => ({ key: '0', accepted: false, free: false }),
+	mask: (_state: unknown, logits: Float32Array) => {
+		logits.fill(0)
+	},
+	advance: (state: { key: string; accepted: boolean; free: boolean }, token: number) => {
+		if (token === 2) throw new Error('Bad forced continuation.')
+		return { key: `${state.key}:${token}`, accepted: false, free: false }
+	},
+	force: () => [1, 2, 3],
+}
+
+const IMMEDIATE_THROW_FORCE_MASK = {
+	...THROWING_FORCE_MASK,
+	advance: () => {
+		throw new Error('First forced token rejected.')
+	},
 }
 
 describe('SpanMask', () => {
@@ -387,5 +407,71 @@ describe('SpanMask', () => {
 		).toMatchObject({
 			code: 'ARGUMENT',
 		})
+	})
+
+	it('propagates BPE-safe force(), forced: false opt-out, unindexed fail-closed handoff, and safe repeat trimming', () => {
+		const { tokenizer: tok, vocabulary } = createBpeSchemaTokenizer([['{', '"']])
+		const nlId = 0x0a
+		const oneOfDoc = {
+			oneOf: [
+				{
+					type: 'object',
+					properties: { abstain: { const: true }, reason: { type: 'string' } },
+					required: ['abstain', 'reason'],
+					additionalProperties: false,
+				},
+				{
+					type: 'object',
+					properties: { abstain: { const: false }, count: { type: 'integer' } },
+					required: ['abstain', 'count'],
+					additionalProperties: false,
+				},
+			],
+		} as const
+
+		// Handoff into indexed and unindexed oneOf BPE SchemaMasks never forces single-byte `{`.
+		for (const vocabOpt of [vocabulary, undefined]) {
+			const inner = createSchemaMask({
+				grammar: compileSchemaGrammar(oneOfDoc),
+				tokenizer: tok,
+				...(vocabOpt === undefined ? {} : { vocabulary: vocabOpt }),
+			})
+			const span = createSpanMask({ inner, open: [nlId], limit: 4 })
+			const sInner = span.advance(span.clear(), nlId)
+			expect(sInner.phase).toBe('inner')
+			expect(span.force(sInner)).toBeUndefined()
+		}
+
+		// With `forced: false`, SpanMask still forces `open` at `limit`, returns `undefined` in `inner`, and supports `repeat: true`.
+		const noForceInner = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'ok' }),
+			tokenizer: tok,
+			vocabulary,
+			forced: false,
+		})
+		const spanNoForce = createSpanMask({
+			inner: noForceInner,
+			open: [nlId],
+			limit: 1,
+			repeat: true,
+		})
+		const atLimit = spanNoForce.advance(spanNoForce.clear(), 0x20)
+		expect(spanNoForce.force(atLimit)).toStrictEqual([nlId])
+		const insideNoForce = spanNoForce.advance(atLimit, nlId)
+		expect(insideNoForce.phase).toBe('inner')
+		expect(spanNoForce.force(insideNoForce)).toBeUndefined()
+
+		// Repeat trimming stops BEFORE pushing any token on which inner.advance throws.
+		const throwingSpan = createSpanMask({ inner: THROWING_FORCE_MASK, open: [nlId], repeat: true })
+		const entered = throwingSpan.advance(throwingSpan.clear(), nlId)
+		expect(throwingSpan.force(entered)).toStrictEqual([1])
+
+		const immediateThrowSpan = createSpanMask({
+			inner: IMMEDIATE_THROW_FORCE_MASK,
+			open: [nlId],
+			repeat: true,
+		})
+		const enteredImmediate = immediateThrowSpan.advance(immediateThrowSpan.clear(), nlId)
+		expect(immediateThrowSpan.force(enteredImmediate)).toBeUndefined()
 	})
 })
