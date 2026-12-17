@@ -552,6 +552,7 @@ describe('src core entry', () => {
 				'computePieces',
 				'finishSHA256',
 				'updateSHA256',
+				'checkCacheFormat',
 				'checkCount',
 				'CONTENT_RANGE_PATTERN',
 				'HTTPSource',

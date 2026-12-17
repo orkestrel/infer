@@ -7531,6 +7531,40 @@ export interface SpanMaskInterface<TInner extends MaskState = MaskState> extends
 }
 
 /**
+ * Describes one attention or delta mixer layer's byte range inside a `BatchWindow` GPU buffer bank.
+ *
+ * @example
+ * ```ts
+ * const slice: BatchWindowSlice = { buffer, offset: 0, size: 4096 }
+ * ```
+ */
+export interface BatchWindowSlice {
+	/** Holds the GPU buffer backing this layer's slice. */
+	readonly buffer: GPUBuffer
+	/** Holds the aligned byte offset of this slice within `buffer`. */
+	readonly offset: number
+	/** Holds the byte length allocated to this layer's slice. */
+	readonly size: number
+}
+
+/**
+ * Describes one resident window of contiguous batch cache slots allocated across banked GPU buffers.
+ *
+ * @example
+ * ```ts
+ * const window: BatchWindow = { slots: 8, buffers: [buffer], layers: [{ buffer, offset: 0, size: 4096 }] }
+ * ```
+ */
+export interface BatchWindow {
+	/** Holds the number of batch sequence slots in this window. */
+	readonly slots: number
+	/** Holds the GPU buffers allocated for this window's layer banks. */
+	readonly buffers: readonly GPUBuffer[]
+	/** Holds the per-mixer layer slices referencing `buffers` in layer rank order. */
+	readonly layers: readonly BatchWindowSlice[]
+}
+
+/**
  * Carries one physical attention KV page storing `block` token rows across every attention block
  * in the configured cache format (`F32`, `F16`, or `Q8_0`).
  *

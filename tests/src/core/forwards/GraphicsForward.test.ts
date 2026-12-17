@@ -2037,4 +2037,380 @@ describe('GraphicsForward', () => {
 		expect(hSaved.delta?.windows).toStrictEqual(hWindows)
 		expect(hSaved.delta?.matrices).toStrictEqual(hMatrices)
 	})
+
+	it('rolls back staged window buffers and preserves warm batch slots when growth throws mid-allocation', async () => {
+		const limit = 32
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const attnLayerBytes = 2 * limit * kvRowBytes
+		const stateLen = computePassStateLayout(arch, limit).length
+		const tightCap = Math.max(stateLen, 2 * attnLayerBytes + 256)
+		const baseMock = createMockGraphicsDevice({
+			maxBufferSize: tightCap,
+			maxStorageBufferBindingSize: tightCap,
+		})
+		const guard = { throwAfter: Number.POSITIVE_INFINITY }
+		const guardedDevice = Object.assign({}, baseMock.device, {
+			createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+				if (baseMock.buffers.length >= guard.throwAfter) {
+					throw new Error('simulated OOM during second batch window allocation')
+				}
+				return baseMock.device.createBuffer(descriptor)
+			},
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			guardedDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(arch.layers * attnLayerBytes),
+		}
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [page],
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const warmCount = baseMock.buffers.length
+		guard.throwAfter = warmCount + 1
+		await expect(
+			forward.batch({
+				spans: Array.from({ length: Math.floor(tightCap / attnLayerBytes) + 2 }, (_, idx) => ({
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]] as const,
+					pages: [{ ...page, id: idx + 10 }],
+					readout: false,
+				})),
+				check: stageNothing,
+			}),
+		).rejects.toThrow('simulated OOM')
+		expect(baseMock.buffers.slice(warmCount).every((entry) => entry.destroyed)).toBe(true)
+		guard.throwAfter = Number.POSITIVE_INFINITY
+		const retry = await forward.batch({
+			spans: [{ entries: [3], past: 2, positions: [[2, 2, 2]], pages: [page], readout: true }],
+			check: stageNothing,
+		})
+		expect(retry.logits).toHaveLength(1)
+	})
+
+	it('preserves warm batch slots and rolls back staged window buffers on async out-of-memory error scopes', async () => {
+		const limit = 32
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const attnLayerBytes = 2 * limit * kvRowBytes
+		const stateLen = computePassStateLayout(arch, limit).length
+		const tightCap = Math.max(stateLen, 2 * attnLayerBytes + 256)
+		const baseMock = createMockGraphicsDevice({
+			maxBufferSize: tightCap,
+			maxStorageBufferBindingSize: tightCap,
+		})
+		const scopeQueue: boolean[] = []
+		const oomControl = { failNextScope: false }
+		const windowUsage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+		const windowWrites: number[] = []
+		const scopedDevice = Object.assign({}, baseMock.device, {
+			queue: Object.assign({}, baseMock.device.queue, {
+				writeBuffer: (
+					target: {
+						readonly id: number
+						readonly size: number
+						readonly usage: number
+						readonly bytes: Uint8Array<ArrayBuffer>
+					},
+					bufferOffset: number,
+					data: ArrayBufferView | ArrayBuffer,
+					dataOffset?: number,
+					size?: number,
+				) => {
+					// Batch window banks hold whole layer slices, unlike the state, table, and scratch buffers.
+					if (
+						target.usage === windowUsage &&
+						target.size >= attnLayerBytes &&
+						target.size % attnLayerBytes === 0
+					) {
+						windowWrites.push(data.byteLength)
+					}
+					baseMock.device.queue.writeBuffer(target, bufferOffset, data, dataOffset, size)
+				},
+			}),
+			pushErrorScope: (filter: GPUErrorFilter) => {
+				baseMock.device.pushErrorScope()
+				scopeQueue.push(filter === 'out-of-memory' && oomControl.failNextScope)
+			},
+			popErrorScope: async () => {
+				await baseMock.device.popErrorScope()
+				const trigger = scopeQueue.pop() ?? false
+				return trigger
+					? Object.assign(new Error('Out of memory'), { message: 'Out of memory' })
+					: null
+			},
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			scopedDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(arch.layers * attnLayerBytes),
+		}
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [page],
+					writeback: false,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const warmCount = baseMock.buffers.length
+		oomControl.failNextScope = true
+		const fault = await forward
+			.batch({
+				spans: Array.from({ length: Math.floor(tightCap / attnLayerBytes) + 2 }, (_, idx) => ({
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]] as const,
+					pages: [{ ...page, id: idx + 10 }],
+					readout: false,
+				})),
+				check: stageNothing,
+			})
+			.catch((error: unknown) => error)
+		expect(isInferError(fault)).toBe(true)
+		expect(fault).toMatchObject({ code: 'DEVICE' })
+		expect(baseMock.buffers.slice(0, warmCount).every((entry) => !entry.destroyed)).toBe(true)
+		expect(baseMock.buffers.slice(warmCount).every((entry) => entry.destroyed)).toBe(true)
+		oomControl.failNextScope = false
+		const failedCount = baseMock.buffers.length
+		windowWrites.length = 0
+		const retry = await forward.batch({
+			spans: [{ entries: [3], past: 2, positions: [[2, 2, 2]], pages: [page], readout: true }],
+			check: stageNothing,
+		})
+		expect(retry.logits).toHaveLength(1)
+		expect(retry.logits[0]?.length).toBe(arch.vocabulary)
+		// The warm slot served the retry: no new window bank exists and the cached prefix page stayed put.
+		expect(
+			baseMock.buffers
+				.slice(failedCount)
+				.filter(
+					(entry) =>
+						entry.usage === windowUsage &&
+						entry.size >= attnLayerBytes &&
+						entry.size % attnLayerBytes === 0,
+				),
+		).toHaveLength(0)
+		expect(windowWrites).toHaveLength(0)
+		// A cold page at the same past uploads its prefix into a window bank, proving the probe observes uploads.
+		await forward.batch({
+			spans: [
+				{
+					entries: [4],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [{ ...page, id: 99 }],
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(windowWrites.length).toBeGreaterThan(0)
+	})
+	it('rolls back staged step buffers and retries cleanly after an async out-of-memory step growth', async () => {
+		const limit = 32
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const attnLayerBytes = 2 * limit * kvRowBytes
+		const stateLen = computePassStateLayout(arch, limit).length
+		const tightCap = Math.max(stateLen, 2 * attnLayerBytes + 256)
+		const baseMock = createMockGraphicsDevice({
+			maxBufferSize: tightCap,
+			maxStorageBufferBindingSize: tightCap,
+		})
+		const scopeQueue: boolean[] = []
+		const oomControl = { failNextScope: false }
+		const scopedDevice = Object.assign({}, baseMock.device, {
+			pushErrorScope: (filter: GPUErrorFilter) => {
+				baseMock.device.pushErrorScope()
+				scopeQueue.push(filter === 'out-of-memory' && oomControl.failNextScope)
+			},
+			popErrorScope: async () => {
+				await baseMock.device.popErrorScope()
+				const trigger = scopeQueue.pop() ?? false
+				return trigger
+					? Object.assign(new Error('Out of memory'), { message: 'Out of memory' })
+					: null
+			},
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			scopedDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(arch.layers * attnLayerBytes),
+		}
+		// The warm batch reads nothing back, so it sizes the step scratch buffer at its 16 byte floor.
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [page],
+					writeback: false,
+					readout: false,
+				},
+			],
+			check: stageNothing,
+		})
+		const warmCount = baseMock.buffers.length
+		const grown = {
+			spans: [
+				{
+					entries: [3],
+					past: 2,
+					positions: [[2, 2, 2]] as const,
+					pages: [page],
+					writeback: false,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		}
+		// One logits row needs `4 * vocabulary` scratch bytes, so only the step buffers must grow.
+		oomControl.failNextScope = true
+		const fault = await forward.batch(grown).catch((error: unknown) => error)
+		expect(isInferError(fault)).toBe(true)
+		expect(fault).toMatchObject({ code: 'DEVICE', context: { phase: 'step' } })
+		const staged = baseMock.buffers.slice(warmCount)
+		expect(staged.length).toBeGreaterThan(0)
+		expect(staged.every((entry) => entry.destroyed)).toBe(true)
+		expect(baseMock.buffers.slice(0, warmCount).every((entry) => !entry.destroyed)).toBe(true)
+		oomControl.failNextScope = false
+		const failedCount = baseMock.buffers.length
+		const retry = await forward.batch(grown)
+		expect(retry.logits).toHaveLength(1)
+		expect(retry.logits[0]?.length).toBe(arch.vocabulary)
+		const regrown = baseMock.buffers.slice(failedCount)
+		expect(regrown.some((entry) => !entry.destroyed && entry.size >= 4 * arch.vocabulary)).toBe(
+			true,
+		)
+		const again = await forward.batch(grown)
+		expect(again.logits[0]?.length).toBe(arch.vocabulary)
+	})
+
+	it('sizes a format-switch batch window to its active spans instead of the outgoing format dirty slots', async () => {
+		const limit = 32
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		expect(arch.head % 2).toBe(0)
+		const spanWidth = arch.groups * arch.head
+		const rowBytes16 = computeCacheRowBytes(spanWidth, 'F16')
+		const rowBytes32 = computeCacheRowBytes(spanWidth, 'F32')
+		const layerBytes16 = 2 * limit * rowBytes16
+		const layerBytes32 = 2 * limit * rowBytes32
+		const baseMock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 30,
+			maxStorageBufferBindingSize: 134_217_728,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			baseMock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		const dirtySlots = 4
+		await forward.batch({
+			spans: Array.from({ length: dirtySlots }, (_, idx) => ({
+				entries: [1],
+				past: 0,
+				positions: [[0, 0, 0]] as const,
+				pages: [
+					{
+						id: idx + 1,
+						format: 'F16' as const,
+						block: limit,
+						stride: rowBytes16,
+						buffer: new ArrayBuffer(arch.layers * layerBytes16),
+					},
+				],
+				writeback: false,
+				readout: false,
+			})),
+			check: stageNothing,
+		})
+		const warmCount = baseMock.buffers.length
+		await forward.batch({
+			spans: [
+				{
+					entries: [1],
+					past: 0,
+					positions: [[0, 0, 0]],
+					pages: [
+						{
+							id: 50,
+							format: 'F32',
+							block: limit,
+							stride: rowBytes32,
+							buffer: new ArrayBuffer(arch.layers * layerBytes32),
+						},
+					],
+					readout: false,
+				},
+			],
+			check: stageNothing,
+		})
+		// The outgoing format's slots clear on commit, so the new format's window holds exactly one slot.
+		const windowUsage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+		const windows = baseMock.buffers
+			.slice(warmCount)
+			.filter(
+				(entry) =>
+					entry.usage === windowUsage &&
+					entry.size >= layerBytes32 &&
+					entry.size % layerBytes32 === 0,
+			)
+		expect(windows.length).toBeGreaterThan(0)
+		expect(windows.reduce((sum, entry) => sum + entry.size, 0)).toBe(arch.layers * layerBytes32)
+	})
 })

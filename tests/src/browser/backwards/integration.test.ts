@@ -4979,8 +4979,10 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			const c = requireValue(cpuSnap[i], `llama cpu snap[${i}]`)
 			const a = requireValue(strictASnap[i], `llama strictA snap[${i}]`)
 			const s = requireValue(singleSnap[i], `llama singleSeg snap[${i}]`)
-			expect(compareVectors(a.first, s.first).maxDiff).toBeLessThanOrEqual(1e-5)
-			expect(compareVectors(a.values, s.values).maxDiff).toBeLessThanOrEqual(1e-5)
+			expect(compareVectors(a.first, s.first).maxDiff).toBeLessThanOrEqual(1e-8)
+			// AdamW step 1 amplifies ~1e-10 multi-segment Float32 grad noise near |g| ~ epsilon (1e-8) by ~rate/epsilon.
+			expect(compareVectors(a.values, s.values).cosine).toBeGreaterThanOrEqual(0.999999)
+			expect(compareVectors(a.values, s.values).maxDiff).toBeLessThanOrEqual(2e-4)
 			expect(compareVectors(c.first, a.first).cosine).toBeGreaterThanOrEqual(0.9999)
 			expect(compareVectors(c.values, a.values).cosine).toBeGreaterThanOrEqual(0.9999)
 		}

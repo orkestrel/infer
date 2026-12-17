@@ -1,5 +1,5 @@
 import { captureError, requireValue } from '@orkestrel/test'
-import { renderWGSLProgram } from '@orkestrel/wgsl'
+import { renderWGSLProgram, WGSL_RESERVED_WORDS } from '@orkestrel/wgsl'
 import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
 import {
 	BACKWARD_PROGRAMS,
@@ -96,7 +96,10 @@ const COUNTS: readonly number[] = [0, 3, 4, 31, 32, 100]
 const WORDS: readonly number[] = Array.from({ length: 28 }, () => 0)
 
 const EXTENSIONS = [
-	{ label: 'neither extension', extensions: { f16: false, subgroups: false } },
+	{
+		label: 'neither extension',
+		extensions: { f16: false, subgroups: false },
+	},
 	{ label: 'f16 alone', extensions: { f16: true, subgroups: false } },
 	{ label: 'subgroups alone', extensions: { f16: false, subgroups: true } },
 	{ label: 'both extensions', extensions: { f16: true, subgroups: true } },
@@ -411,7 +414,10 @@ describe('FORWARD_PROGRAMS', () => {
 		for (const program of allTwelve) {
 			const keys = Object.keys(program.slots)
 			expect(keys[keys.length - 1]).toBe('table')
-			expect(program.slots.table).toStrictEqual({ access: 'read', element: 'u32' })
+			expect(program.slots.table).toStrictEqual({
+				access: 'read',
+				element: 'u32',
+			})
 		}
 		expect(FORWARD_PROGRAMS.copy.slots.slots).toStrictEqual({
 			state: { access: 'read', element: 'u32' },
@@ -583,9 +589,9 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(
 			tiles
 				.filter((program) =>
-					renderWGSLProgram(program, { extensions: { f16: false, subgroups: true } }).includes(
-						'enable f16;',
-					),
+					renderWGSLProgram(program, {
+						extensions: { f16: false, subgroups: true },
+					}).includes('enable f16;'),
 				)
 				.map((program) => program.name),
 		).toStrictEqual([])
@@ -601,9 +607,9 @@ describe('FORWARD_PROGRAMS', () => {
 		expect(
 			experts
 				.filter((program) =>
-					renderWGSLProgram(program, { extensions: { f16: true, subgroups: true } }).includes(
-						'subgroupAdd',
-					),
+					renderWGSLProgram(program, {
+						extensions: { f16: true, subgroups: true },
+					}).includes('subgroupAdd'),
 				)
 				.map((program) => program.name),
 		).toStrictEqual([])
@@ -732,7 +738,11 @@ describe('resolvePassProgram', () => {
 			groups: GROUPS,
 			parameters: WORDS.map((value, at) => (at === 7 ? count : value)),
 		})
-		expect(selection).toStrictEqual({ program: 'multiply', entry, format: 'Q8_0' })
+		expect(selection).toStrictEqual({
+			program: 'multiply',
+			entry,
+			format: 'Q8_0',
+		})
 	})
 
 	it.for([
@@ -749,7 +759,11 @@ describe('resolvePassProgram', () => {
 			groups: GROUPS,
 			parameters: WORDS.map((value, at) => (at === 8 ? count : value)),
 		})
-		expect(selection).toStrictEqual({ program: 'transpose', entry, format: 'BF16' })
+		expect(selection).toStrictEqual({
+			program: 'transpose',
+			entry,
+			format: 'BF16',
+		})
 	})
 
 	it('selects the entry a selector word names for expert, expertGate, rotate, lora, select, adamw, route, and attend', () => {
@@ -1079,7 +1093,11 @@ describe('resolvePassProgram', () => {
 				groups: GROUPS,
 				parameters: WORDS.map((value, at) => (at === 9 ? 1 : value)),
 			}),
-		).toStrictEqual({ program: 'multiplyBitset', format: 'Q8_0', entry: 'compact' })
+		).toStrictEqual({
+			program: 'multiplyBitset',
+			format: 'Q8_0',
+			entry: 'compact',
+		})
 		expect(
 			[0, 1, 2, 3].map((mode) =>
 				resolvePassProgram({
@@ -1102,7 +1120,12 @@ describe('resolvePassProgram', () => {
 		'throws an ARGUMENT error when a $program pass names no weight format',
 		({ program }) => {
 			const fault = captureError(() =>
-				resolvePassProgram({ program, bindings: [], groups: GROUPS, parameters: WORDS }),
+				resolvePassProgram({
+					program,
+					bindings: [],
+					groups: GROUPS,
+					parameters: WORDS,
+				}),
 			)
 			expect(isInferError(fault) && fault.code).toBe('ARGUMENT')
 		},
@@ -1160,7 +1183,11 @@ describe('buildPassValues', () => {
 describe('buildPassBuffers', () => {
 	it.for([
 		{ count: 1, program: FORWARD_PROGRAMS.add.main, slots: ['state'] },
-		{ count: 2, program: FORWARD_PROGRAMS.rotate.main, slots: ['state', 'table'] },
+		{
+			count: 2,
+			program: FORWARD_PROGRAMS.rotate.main,
+			slots: ['state', 'table'],
+		},
 		{
 			count: 3,
 			program: FORWARD_FAMILIES.multiply.Q8_0.tile32,
@@ -1171,7 +1198,11 @@ describe('buildPassBuffers', () => {
 			program: FORWARD_PROGRAMS.adamw.norm,
 			slots: ['params', 'grads', 'firsts', 'seconds', 'scalars'],
 		},
-		{ count: 2, program: FORWARD_PROGRAMS.expertBucket.main, slots: ['state', 'buckets'] },
+		{
+			count: 2,
+			program: FORWARD_PROGRAMS.expertBucket.main,
+			slots: ['state', 'buckets'],
+		},
 		{
 			count: 3,
 			program: FORWARD_FAMILIES.expert.Q4_K.tile32,
@@ -1196,7 +1227,11 @@ describe('buildPassBuffers', () => {
 				Object.fromEntries(
 					slots.map((name, at) => [
 						name,
-						{ buffer: BUFFERS[at % BUFFERS.length], offset: 256 * at, size: 64 + at },
+						{
+							buffer: BUFFERS[at % BUFFERS.length],
+							offset: 256 * at,
+							size: 64 + at,
+						},
 					]),
 				),
 			)
@@ -1217,7 +1252,11 @@ describe('buildPassBuffers', () => {
 		const fault = captureError(() =>
 			buildPassBuffers(
 				FORWARD_PROGRAMS.add.main,
-				Array.from({ length: bindings }, (): PassBinding => ({ buffer: 0, offset: 0, size: 64 })),
+				Array.from({ length: bindings }, (): PassBinding => ({
+					buffer: 0,
+					offset: 0,
+					size: 64,
+				})),
 				BUFFERS,
 			),
 		)
@@ -1546,7 +1585,13 @@ describe('ring and skinny constants', () => {
 			progress: 5,
 			arrived: 6,
 		})
-		expect(RING_FIELDS).toStrictEqual({ opcode: 0, shares: 1, total: 2, band: 3, arguments: 4 })
+		expect(RING_FIELDS).toStrictEqual({
+			opcode: 0,
+			shares: 1,
+			total: 2,
+			band: 3,
+			arguments: 4,
+		})
 		expect([Object.isFrozen(RING_SLOTS), Object.isFrozen(RING_FIELDS)]).toStrictEqual([true, true])
 		expect(CONTROL_SLOTS.arguments + RING_SLOTS.arrived).toBeLessThan(CONTROL_SLOTS.bounds)
 	})
@@ -1588,7 +1633,7 @@ const BACKWARD_FIELDS: ReadonlyArray<{
 	{ module: 'convolveBwd', fields: 11 },
 	{ module: 'deltaRecurBwd', fields: 27 },
 	{ module: 'deltaDecayBwd', fields: 14 },
-	{ module: 'scatterEmb', fields: 7 },
+	{ module: 'scatterEmb', fields: 9 },
 	{ module: 'rows', fields: 5 },
 	{ module: 'scaleCopy', fields: 8 },
 	{ module: 'mixtureBwd', fields: 19 },
@@ -1788,9 +1833,15 @@ describe('BACKWARD_PROGRAMS', () => {
 				grads: floats,
 			})),
 		)
-		expect(BACKWARD_PROGRAMS.swigluBwd.main.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.swigluBwd.fast.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.gateFast.main.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.swigluBwd.main.slots).toStrictEqual({
+			state: floats,
+		})
+		expect(BACKWARD_PROGRAMS.swigluBwd.fast.slots).toStrictEqual({
+			state: floats,
+		})
+		expect(BACKWARD_PROGRAMS.gateFast.main.slots).toStrictEqual({
+			state: floats,
+		})
 		expect(BACKWARD_PROGRAMS.rotateBatch.main.slots).toStrictEqual({
 			state: floats,
 			table: { access: 'read', element: 'f32' },
@@ -1846,8 +1897,12 @@ describe('BACKWARD_PROGRAMS', () => {
 			state: floats,
 			layerKV: readFloats,
 		})
-		expect(BACKWARD_PROGRAMS.attendBwd.prepDelta.slots).toStrictEqual({ state: floats })
-		expect(BACKWARD_PROGRAMS.attendBwd.prepDeltaFast.slots).toStrictEqual({ state: floats })
+		expect(BACKWARD_PROGRAMS.attendBwd.prepDelta.slots).toStrictEqual({
+			state: floats,
+		})
+		expect(BACKWARD_PROGRAMS.attendBwd.prepDeltaFast.slots).toStrictEqual({
+			state: floats,
+		})
 		expect(BACKWARD_PROGRAMS.attendBwd.bwdQ.slots).toStrictEqual({
 			state: floats,
 			layerKV: readFloats,
@@ -2345,7 +2400,11 @@ describe('DIFFUSER_SHADERS', () => {
 			expect(struct.name).toBe('Shape')
 			expect(struct.size).toBe(fields.length * 4)
 			expect(struct.members).toStrictEqual(
-				fields.map(([name, element], word) => ({ name, element, word })),
+				fields.map(([name, element], word) => ({
+					name,
+					element,
+					word,
+				})),
 			)
 			expect(Object.values(struct.offsets)).toStrictEqual(fields.map((_, word) => word * 4))
 			const bound: readonly WGSLProgram[] =
@@ -2559,5 +2618,49 @@ describe('DIFFUSER_BUFFERS', () => {
 		for (const tuple of Object.values(PASS_FAST_MASKS)) {
 			expect(Object.isFrozen(tuple)).toBe(true)
 		}
+	})
+})
+
+describe('WGSL_RESERVED_WORDS', () => {
+	it('never declares W3C WGSL keywords or reserved words in any rendered forward or backward program', () => {
+		const legalBuiltins = new Set(['step', 'sign', 'dot'])
+		const reserved = new Set(WGSL_RESERVED_WORDS.filter((word) => !legalBuiltins.has(word)))
+		const pattern = /\b(?:let|var|const|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g
+		const addressed = /\bvar\s*<[^>]+>\s+([A-Za-z_][A-Za-z0-9_]*)\b/g
+		const functionList = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(((?:[^()]|\([^()]*\))*)\)/g
+		const attribute = /@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?/g
+		const parameter = /([A-Za-z_][A-Za-z0-9_]*)\s*:/g
+		const familyGroups = Object.values(FORWARD_FAMILIES).flatMap(
+			(byFormat): ReadonlyArray<Record<string, WGSLProgram>> => Object.values(byFormat),
+		)
+		const groups: ReadonlyArray<Record<string, WGSLProgram>> = [
+			...Object.values(FORWARD_PROGRAMS),
+			...Object.values(BACKWARD_PROGRAMS),
+			...familyGroups,
+		]
+		const programs = groups.flatMap((group) => Object.values(group))
+		const configs = [
+			{ label: 'base', extensions: { f16: false, subgroups: false } },
+			{ label: 'ext', extensions: { f16: true, subgroups: true } },
+		] as const
+		const violations = programs.flatMap((program) =>
+			configs.flatMap((config) => {
+				const source = renderWGSLProgram(program, {
+					extensions: config.extensions,
+				})
+				const declared = [...source.matchAll(pattern), ...source.matchAll(addressed)].map(
+					(match) => match[1],
+				)
+				const parameters = [...source.matchAll(functionList)].flatMap((head) =>
+					[...(head[1] ?? '').replace(attribute, '').matchAll(parameter)].map((match) => match[1]),
+				)
+				return [...declared, ...parameters].flatMap((identifier) =>
+					identifier !== undefined && reserved.has(identifier)
+						? [`${program.name}(${config.label}): ${identifier}`]
+						: [],
+				)
+			}),
+		)
+		expect(violations).toStrictEqual([])
 	})
 })

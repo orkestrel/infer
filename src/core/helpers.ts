@@ -18685,6 +18685,60 @@ export function matchesCount(value: number, floor: number): boolean {
 }
 
 /**
+ * Validates a paged attention KV cache format against `architecture`, `strict` mode, and host
+ * endianness, refusing unsupported configurations with the `ARGUMENT` code.
+ *
+ * @param format - Cache format candidate (`undefined` and `'F32'` require no alignment)
+ * @param architecture - Architecture head width and key-value head count
+ * @param strict - If `true`, refuses compact cache formats `'F16'` and `'Q8_0'`; if `false`, admits valid compact alignments on little-endian hosts
+ * @param subject - Subject phrase leading the error message
+ *
+ * @example
+ * ```ts
+ * checkCacheFormat('F32', { head: 64, groups: 2 }, true, 'A graphics forward')
+ * ```
+ */
+export function checkCacheFormat(
+	format: CacheFormat | undefined,
+	architecture: Pick<Architecture, 'head' | 'groups'>,
+	strict: boolean,
+	subject: string,
+): void {
+	if (format === undefined || format === 'F32') return
+	if (!isCacheFormat(format)) {
+		throw new InferError(`${subject} requires a valid cache format; received ${String(format)}.`, {
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: format },
+		})
+	}
+	if (strict) {
+		throw new InferError(
+			`${subject} rejects cache format ${format} in strict mode; use 'F32' or disable strict mode.`,
+			{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
+		)
+	}
+	if (!LITTLE_ENDIAN) {
+		throw new InferError(`${subject} rejects cache format ${format} on a big-endian host.`, {
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: format },
+		})
+	}
+	const { head, groups } = architecture
+	if (format === 'F16' && head % 2 !== 0) {
+		throw new InferError(
+			`${subject} requires an even attention head width for F16 cache; received ${head}.`,
+			{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head } },
+		)
+	}
+	if (format === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
+		throw new InferError(
+			`${subject} requires 32-aligned head width and 64-aligned KV span for Q8_0 cache; received head ${head} and span ${groups * head}.`,
+			{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head, groups } },
+		)
+	}
+}
+
+/**
  * Refuses a count that is not a positive integer, with the `ARGUMENT` code.
  *
  * @remarks
@@ -28690,7 +28744,8 @@ export function buildRotatePass(
 }
 
 /**
- * Builds the `copy` pass that copies `count` rows of `width` elements bit for bit.
+ * Builds the `copy` pass that copies `count` rows of `width` elements, bit for bit in `F32` or
+ * encoded in `F16` / `Q8_0` when copying into a compact batch slot cache.
  *
  * @remarks
  * Row `t` reads from `source.offset + t * source.stride` and writes to `destination.offset + t *
@@ -30440,32 +30495,69 @@ export function buildAdamWPasses(
 	]
 	const passes: PassDispatch[] = []
 
-	const normWindows: Array<{
-		readonly start: number
-		readonly end: number
-		readonly length: number
-	}> = []
-	const normCursor = { value: 0 }
-	while (normCursor.value < total) {
-		const startByte = gradBinding.offset + normCursor.value * 4
-		const alignedByte = startByte - (startByte % limits.alignment)
-		const endByte = Math.min(gradBinding.offset + total * 4, alignedByte + stepBytes)
-		const nextCursor =
-			endByte > startByte ? Math.floor((endByte - gradBinding.offset) / 4) : normCursor.value + 1
-		normWindows.push({
-			start: normCursor.value,
-			end: nextCursor,
-			length: nextCursor - normCursor.value,
-		})
-		normCursor.value = nextCursor
-	}
-	if (normWindows.length > maxPartials) {
+	const normMaxCount = Math.min(
+		maxPartials + 1,
+		total <= 0 ? 0 : Math.ceil((total * 4 + limits.alignment) / stepBytes) + 2,
+	)
+	const { cursor: normCursor, windows: normWindows } = Array.from({
+		length: normMaxCount,
+	}).reduce<{
+		readonly cursor: number
+		readonly windows: ReadonlyArray<{
+			readonly start: number
+			readonly end: number
+			readonly length: number
+		}>
+	}>(
+		(acc) => {
+			if (acc.cursor >= total) return acc
+			const startByte = gradBinding.offset + acc.cursor * 4
+			const alignedByte = startByte - (startByte % limits.alignment)
+			const endByte = Math.min(gradBinding.offset + total * 4, alignedByte + stepBytes)
+			const nextCursor =
+				endByte > startByte ? Math.floor((endByte - gradBinding.offset) / 4) : acc.cursor + 1
+			return {
+				cursor: nextCursor,
+				windows: [
+					...acc.windows,
+					{ start: acc.cursor, end: nextCursor, length: nextCursor - acc.cursor },
+				],
+			}
+		},
+		{ cursor: 0, windows: [] },
+	)
+	if (normCursor < total || normWindows.length > maxPartials) {
 		throw new InferError(
-			`Windowed AdamW requires ${normWindows.length} windows, exceeding the ${maxPartials}-partial reduction budget.`,
+			`Windowed AdamW requires more than ${maxPartials} windows, exceeding the ${maxPartials}-partial reduction budget.`,
 			{ code: 'DEVICE', context: { windows: normWindows.length, limit: maxPartials } },
 		)
 	}
-	const normPartial = { offset: 0 }
+	const normNatural = normWindows.map((win) =>
+		Math.min(maxPartials, Math.max(1, Math.ceil(win.length / PASS_WORKGROUP))),
+	)
+	const normNaturalSum = normNatural.reduce((acc, value) => acc + value, 0)
+	const normBase =
+		normNaturalSum <= maxPartials
+			? normNatural
+			: normWindows.map((win, idx) =>
+					Math.min(
+						normNatural[idx] ?? 1,
+						1 + Math.floor(((maxPartials - normWindows.length) * win.length) / total),
+					),
+				)
+	const normBaseSum = normBase.reduce((acc, value) => acc + value, 0)
+	const normBlocks =
+		normNaturalSum <= maxPartials || normBaseSum >= maxPartials
+			? normBase
+			: normBase.reduce<{ readonly remaining: number; readonly list: readonly number[] }>(
+					(acc, current, idx) => {
+						const add = Math.min((normNatural[idx] ?? 1) - current, acc.remaining)
+						return { remaining: acc.remaining - add, list: [...acc.list, current + add] }
+					},
+					{ remaining: maxPartials - normBaseSum, list: [] },
+				).list
+	const normTotalBlocks =
+		normWindows.length === 0 ? 1 : normBlocks.reduce((acc, value) => acc + value, 0)
 	if (normWindows.length === 0) {
 		passes.push({
 			program: 'adamw',
@@ -30473,38 +30565,12 @@ export function buildAdamWPasses(
 			groups: [1, 1, 1],
 			parameters: [0, 0, 0, 1, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
 		})
-		normPartial.offset = 1
 	} else {
-		const naturalNorm = normWindows.map((win) =>
-			Math.min(maxPartials, Math.max(1, Math.ceil(win.length / PASS_WORKGROUP))),
-		)
-		const naturalNormSum = naturalNorm.reduce((acc, value) => acc + value, 0)
-		const normBlocks: number[] =
-			naturalNormSum <= maxPartials
-				? [...naturalNorm]
-				: normWindows.map((win, idx) =>
-						Math.min(
-							naturalNorm[idx] ?? 1,
-							1 + Math.floor(((maxPartials - normWindows.length) * win.length) / total),
-						),
-					)
-		const normAssigned = { count: normBlocks.reduce((acc, value) => acc + value, 0) }
-		if (naturalNormSum > maxPartials) {
-			for (let w = 0; w < normBlocks.length; w += 1) {
-				if (normAssigned.count >= maxPartials) break
-				const current = normBlocks[w] ?? 1
-				const cap = naturalNorm[w] ?? 1
-				if (current < cap) {
-					const add = Math.min(cap - current, maxPartials - normAssigned.count)
-					normBlocks[w] = current + add
-					normAssigned.count += add
-				}
-			}
-		}
 		for (let w = 0; w < normWindows.length; w += 1) {
 			const win = normWindows[w]
 			if (win === undefined) continue
 			const winBlocks = normBlocks[w] ?? 1
+			const partialOffset = normBlocks.slice(0, w).reduce((acc, value) => acc + value, 0)
 			const [gradWin, relByteOff] = buildPassBinding(
 				gradBinding.buffer,
 				gradBinding.offset + win.start * 4,
@@ -30529,17 +30595,16 @@ export function buildAdamWPasses(
 					0,
 					0,
 					0,
-					normPartial.offset,
+					partialOffset,
 				],
 			})
-			normPartial.offset += winBlocks
 		}
 	}
 	passes.push({
 		program: 'adamw',
 		bindings: headBindings,
 		groups: [1, 1, 1],
-		parameters: [1, 0, total, normPartial.offset, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
+		parameters: [1, 0, total, normTotalBlocks, gradScaleBits, clipBits, 0, 0, 0, 0, 0, 0, 0, 0],
 	})
 
 	for (const slice of slices) {
@@ -30551,27 +30616,36 @@ export function buildAdamWPasses(
 		const corr1Bits = readFloatBits(corr1)
 		const corr2Bits = readFloatBits(corr2)
 		const sliceEnd = slice.offset + slice.length
-		const sliceWindows: Array<{
-			readonly start: number
-			readonly end: number
-			readonly length: number
-		}> = []
-		const sliceCursor = { value: slice.offset }
-		while (sliceCursor.value < sliceEnd) {
-			const startByte = paramBinding.offset + sliceCursor.value * 4
-			const alignedByte = startByte - (startByte % limits.alignment)
-			const endByte = Math.min(paramBinding.offset + sliceEnd * 4, alignedByte + stepBytes)
-			const nextCursor =
-				endByte > startByte
-					? Math.floor((endByte - paramBinding.offset) / 4)
-					: sliceCursor.value + 1
-			sliceWindows.push({
-				start: sliceCursor.value,
-				end: nextCursor,
-				length: nextCursor - sliceCursor.value,
-			})
-			sliceCursor.value = nextCursor
-		}
+		const sliceMaxCount = Math.min(
+			slice.length,
+			Math.ceil((slice.length * 4 + limits.alignment) / Math.max(4, stepBytes - limits.alignment)) +
+				2,
+		)
+		const { windows: sliceWindows } = Array.from({ length: sliceMaxCount }).reduce<{
+			readonly cursor: number
+			readonly windows: ReadonlyArray<{
+				readonly start: number
+				readonly end: number
+				readonly length: number
+			}>
+		}>(
+			(acc) => {
+				if (acc.cursor >= sliceEnd) return acc
+				const startByte = paramBinding.offset + acc.cursor * 4
+				const alignedByte = startByte - (startByte % limits.alignment)
+				const endByte = Math.min(paramBinding.offset + sliceEnd * 4, alignedByte + stepBytes)
+				const nextCursor =
+					endByte > startByte ? Math.floor((endByte - paramBinding.offset) / 4) : acc.cursor + 1
+				return {
+					cursor: nextCursor,
+					windows: [
+						...acc.windows,
+						{ start: acc.cursor, end: nextCursor, length: nextCursor - acc.cursor },
+					],
+				}
+			},
+			{ cursor: slice.offset, windows: [] },
+		)
 		if (slice.cautious === true) {
 			if (sliceWindows.length > maxPartials) {
 				throw new InferError(
@@ -30579,37 +30653,36 @@ export function buildAdamWPasses(
 					{ code: 'DEVICE', context: { windows: sliceWindows.length, limit: maxPartials } },
 				)
 			}
-			const naturalCount = sliceWindows.map((win) =>
+			const countNatural = sliceWindows.map((win) =>
 				Math.min(maxPartials, Math.max(1, Math.ceil(win.length / PASS_WORKGROUP))),
 			)
-			const naturalCountSum = naturalCount.reduce((acc, value) => acc + value, 0)
-			const countBlocks: number[] =
-				naturalCountSum <= maxPartials
-					? [...naturalCount]
+			const countNaturalSum = countNatural.reduce((acc, value) => acc + value, 0)
+			const countBase =
+				countNaturalSum <= maxPartials
+					? countNatural
 					: sliceWindows.map((win, idx) =>
 							Math.min(
-								naturalCount[idx] ?? 1,
+								countNatural[idx] ?? 1,
 								1 + Math.floor(((maxPartials - sliceWindows.length) * win.length) / slice.length),
 							),
 						)
-			const countAssigned = { count: countBlocks.reduce((acc, value) => acc + value, 0) }
-			if (naturalCountSum > maxPartials) {
-				for (let w = 0; w < countBlocks.length; w += 1) {
-					if (countAssigned.count >= maxPartials) break
-					const current = countBlocks[w] ?? 1
-					const cap = naturalCount[w] ?? 1
-					if (current < cap) {
-						const add = Math.min(cap - current, maxPartials - countAssigned.count)
-						countBlocks[w] = current + add
-						countAssigned.count += add
-					}
-				}
-			}
-			const countPartial = { offset: 0 }
+			const countBaseSum = countBase.reduce((acc, value) => acc + value, 0)
+			const countBlocks =
+				countNaturalSum <= maxPartials || countBaseSum >= maxPartials
+					? countBase
+					: countBase.reduce<{ readonly remaining: number; readonly list: readonly number[] }>(
+							(acc, current, idx) => {
+								const add = Math.min((countNatural[idx] ?? 1) - current, acc.remaining)
+								return { remaining: acc.remaining - add, list: [...acc.list, current + add] }
+							},
+							{ remaining: maxPartials - countBaseSum, list: [] },
+						).list
+			const countTotalBlocks = countBlocks.reduce((acc, value) => acc + value, 0)
 			for (let w = 0; w < sliceWindows.length; w += 1) {
 				const win = sliceWindows[w]
 				if (win === undefined) continue
 				const winBlocks = countBlocks[w] ?? 1
+				const partialOffset = countBlocks.slice(0, w).reduce((acc, value) => acc + value, 0)
 				const [gradWin, relByteOff] = buildPassBinding(
 					gradBinding.buffer,
 					gradBinding.offset + win.start * 4,
@@ -30640,10 +30713,9 @@ export function buildAdamWPasses(
 						corr1Bits,
 						corr2Bits,
 						epsilonBits,
-						countPartial.offset,
+						partialOffset,
 					],
 				})
-				countPartial.offset += winBlocks
 			}
 			passes.push({
 				program: 'adamw',
@@ -30653,7 +30725,7 @@ export function buildAdamWPasses(
 					4,
 					0,
 					slice.length,
-					countPartial.offset,
+					countTotalBlocks,
 					gradScaleBits,
 					clipBits,
 					rateBits,
@@ -30715,7 +30787,7 @@ export function buildAdamWPasses(
 						cautiousMode,
 						relByteOff / 4,
 						win.length,
-						countPartial.offset,
+						countTotalBlocks,
 						gradScaleBits,
 						clipBits,
 						rateBits,
@@ -30780,7 +30852,7 @@ export function buildAdamWPasses(
 					updateMode,
 					relByteOff / 4,
 					win.length,
-					normPartial.offset,
+					normTotalBlocks,
 					gradScaleBits,
 					clipBits,
 					rateBits,
@@ -32281,32 +32353,7 @@ export function planPassCaches(input: PassPlanInput, base: number): PassCachePla
 	const { architecture, limit, limits } = input
 	const { groups, head, delta } = architecture
 	const format: CacheFormat = input.cache ?? 'F32'
-	if (!isCacheFormat(format)) {
-		throw new InferError(
-			`Pass cache planning requires a valid cache format; received ${String(format)}.`,
-			{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
-		)
-	}
-	if (format !== 'F32') {
-		if (!LITTLE_ENDIAN) {
-			throw new InferError(`Pass cache format ${format} requires a little-endian host.`, {
-				code: 'ARGUMENT',
-				context: { field: 'cache', cache: format },
-			})
-		}
-		if (format === 'F16' && head % 2 !== 0) {
-			throw new InferError(
-				`Pass cache format F16 requires an even attention head width; received ${head}.`,
-				{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head } },
-			)
-		}
-		if (format === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
-			throw new InferError(
-				`Pass cache format Q8_0 requires 32-aligned head width and 64-aligned KV span; received head ${head} and span ${groups * head}.`,
-				{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head, groups } },
-			)
-		}
-	}
+	checkCacheFormat(format, architecture, false, 'Pass cache planning')
 	const span = groups * head
 	const rowBytes = computeCacheRowBytes(span, format)
 	const cap = Math.min(PASS_BANK_CAP, limits.buffer)

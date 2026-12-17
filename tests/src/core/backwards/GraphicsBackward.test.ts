@@ -13,6 +13,7 @@ import {
 	BACKWARD_PROGRAMS,
 	BACKWARD_SHAPES,
 	computeMemoryLayout,
+	computeTensorDimensions,
 	DELTA_WY_CHUNK,
 	FORWARD_CHUNK,
 	GraphicsBackward,
@@ -23,6 +24,7 @@ import {
 	PASS_SKINNY_SPAN,
 	quantizeBase,
 	resolveSkinnyPass,
+	SECTION_TARGET_SUFFIXES,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -45,10 +47,17 @@ describe('GraphicsBackward', () => {
 		const mismatch = captureError(() =>
 			Reflect.construct(GraphicsBackward, [
 				{},
-				{ context: options.context, weights: options.weights, device: {} },
+				{
+					context: options.context,
+					weights: options.weights,
+					device: {},
+				},
 			]),
 		)
-		expect(mismatch).toMatchObject({ code: 'ARGUMENT', context: { field: 'device' } })
+		expect(mismatch).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'device' },
+		})
 	})
 
 	it('refuses head widths past BACKWARD_LIMITS.headLimit with UNSUPPORTED and admits a granitemoe architecture to the device limits', async () => {
@@ -70,11 +79,18 @@ describe('GraphicsBackward', () => {
 			),
 		).toMatchObject({
 			code: 'UNSUPPORTED',
-			context: { head: BACKWARD_LIMITS.headLimit + 64, limit: BACKWARD_LIMITS.headLimit },
+			context: {
+				head: BACKWARD_LIMITS.headLimit + 64,
+				limit: BACKWARD_LIMITS.headLimit,
+			},
 		})
 
 		const moeOptions = await createBackboneOptions(
-			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			buildMoEBase({
+				architecture: TINY_MOE_ARCHITECTURE,
+				format: 'F32',
+				seed: 11,
+			}),
 			16,
 		)
 		await moeOptions.executor.destroy()
@@ -136,51 +152,96 @@ describe('GraphicsBackward', () => {
 			})),
 		)
 
-		const product = { program: 'multiply', format: 'F32', bindings, groups: [1, 1, 1] } as const
-		const gradient = { program: 'transpose', format: 'F32', bindings, groups: [1, 1, 1] } as const
+		const product = {
+			program: 'multiply',
+			format: 'F32',
+			bindings,
+			groups: [1, 1, 1],
+		} as const
+		const gradient = {
+			program: 'transpose',
+			format: 'F32',
+			bindings,
+			groups: [1, 1, 1],
+		} as const
 		const skipped: ReadonlyArray<readonly [label: string, dispatch: PassDispatch]> = [
 			[
 				'a multiply past PASS_SKINNY_RANK rows',
-				{ ...product, parameters: [0, 0, PASS_SKINNY_RANK + 1, 1000, 0, 0, 17, 5] },
+				{
+					...product,
+					parameters: [0, 0, PASS_SKINNY_RANK + 1, 1000, 0, 0, 17, 5],
+				},
 			],
 			['a multiply of no rows', { ...product, parameters: [0, 0, 0, 1000, 0, 0, 1, 5] }],
 			[
 				'a multiply short of PASS_SKINNY_SPAN columns',
-				{ ...product, parameters: [0, 0, 3, PASS_SKINNY_SPAN - 1, 0, 0, 3, 5] },
+				{
+					...product,
+					parameters: [0, 0, 3, PASS_SKINNY_SPAN - 1, 0, 0, 3, 5],
+				},
 			],
 			[
 				'a multiply short of PASS_GEMM_MIN rows',
-				{ ...product, parameters: [0, 0, 3, 1000, 0, 0, 3, PASS_GEMM_MIN - 1] },
+				{
+					...product,
+					parameters: [0, 0, 3, 1000, 0, 0, 3, PASS_GEMM_MIN - 1],
+				},
 			],
 			[
 				'a multiply past the workgroup limit',
 				{ ...product, parameters: [0, 0, 3, 1000, 0, 0, 3, limit + 1] },
 			],
 			['a fused multiply mode', { ...product, parameters: [0, 0, 3, 1000, 0, 0, 3, 5, 1] }],
-			['a Q8_0 multiply', { ...product, format: 'Q8_0', parameters: [0, 0, 3, 1024, 0, 0, 3, 5] }],
+			[
+				'a Q8_0 multiply',
+				{
+					...product,
+					format: 'Q8_0',
+					parameters: [0, 0, 3, 1024, 0, 0, 3, 5],
+				},
+			],
 			[
 				'a transpose past PASS_SKINNY_RANK columns',
-				{ ...gradient, parameters: [0, 0, 1000, PASS_SKINNY_RANK + 1, 0, 1000, 0, 17, 5, 0] },
+				{
+					...gradient,
+					parameters: [0, 0, 1000, PASS_SKINNY_RANK + 1, 0, 1000, 0, 17, 5, 0],
+				},
 			],
 			[
 				'a transpose of no columns',
-				{ ...gradient, parameters: [0, 0, 1000, 0, 0, 1000, 0, 1, 5, 0] },
+				{
+					...gradient,
+					parameters: [0, 0, 1000, 0, 0, 1000, 0, 1, 5, 0],
+				},
 			],
 			[
 				'a transpose short of PASS_SKINNY_SPAN rows',
-				{ ...gradient, parameters: [0, 0, PASS_SKINNY_SPAN - 1, 3, 0, 255, 0, 3, 5, 0] },
+				{
+					...gradient,
+					parameters: [0, 0, PASS_SKINNY_SPAN - 1, 3, 0, 255, 0, 3, 5, 0],
+				},
 			],
 			[
 				'a transpose short of PASS_GEMM_MIN rows',
-				{ ...gradient, parameters: [0, 0, 1000, 3, 0, 1000, 0, 3, PASS_GEMM_MIN - 1, 1] },
+				{
+					...gradient,
+					parameters: [0, 0, 1000, 3, 0, 1000, 0, 3, PASS_GEMM_MIN - 1, 1],
+				},
 			],
 			[
 				'a transpose past the workgroup limit',
-				{ ...gradient, parameters: [0, 0, 1000, 3, 0, 1000, 0, 3, limit + 1, 1] },
+				{
+					...gradient,
+					parameters: [0, 0, 1000, 3, 0, 1000, 0, 3, limit + 1, 1],
+				},
 			],
 			[
 				'a Q8_0 transpose',
-				{ ...gradient, format: 'Q8_0', parameters: [0, 0, 1024, 3, 0, 1024, 0, 3, 5, 0] },
+				{
+					...gradient,
+					format: 'Q8_0',
+					parameters: [0, 0, 1024, 3, 0, 1024, 0, 3, 5, 0],
+				},
 			],
 			[
 				'an outer pass',
@@ -217,16 +278,36 @@ describe('GraphicsBackward', () => {
 			BACKWARD_SHAPES.deltaRecurBwd.members.slice(-6).map((member) => member.name),
 		).toStrictEqual(['batch', 'rowStride', 'stateStride', 'scratchStride', 'chunks', 'slotChunks'])
 		const rendered = Object.values(BACKWARD_PROGRAMS.deltaRecurBwd).map((program) =>
-			renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } }),
+			renderWGSLProgram(program, {
+				extensions: { f16: false, subgroups: false },
+			}),
 		)
 		expect(rendered).toHaveLength(15)
 		expect(rendered.every((source) => source.includes('shape.batch'))).toBe(true)
 
 		// Verify per-(b, c) WY scratch slot sizing across non-multiple-of-64 lengths and > 96 MiB fallback
 		const cases = [
-			{ batches: 2, perSeqSeg: 96, values: 4, head: 16, expectReuse: true },
-			{ batches: 2, perSeqSeg: 512, values: 16, head: 128, expectReuse: true },
-			{ batches: 4, perSeqSeg: 2048, values: 16, head: 128, expectReuse: false },
+			{
+				batches: 2,
+				perSeqSeg: 96,
+				values: 4,
+				head: 16,
+				expectReuse: true,
+			},
+			{
+				batches: 2,
+				perSeqSeg: 512,
+				values: 16,
+				head: 128,
+				expectReuse: true,
+			},
+			{
+				batches: 4,
+				perSeqSeg: 2048,
+				values: 16,
+				head: 128,
+				expectReuse: false,
+			},
 		]
 		for (const item of cases) {
 			const wyChunks = Math.max(1, Math.ceil(item.perSeqSeg / DELTA_WY_CHUNK))
@@ -271,7 +352,12 @@ describe('GraphicsBackward', () => {
 						const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
 							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
 						)
-						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+						return {
+							name,
+							dtype: 'F32' as const,
+							shape,
+							bytes: new Uint8Array(vals.buffer),
+						}
 					}),
 				),
 				buildTokenizerJSON(),
@@ -329,7 +415,9 @@ describe('GraphicsBackward', () => {
 					createPipelineLayout: () => ({}),
 					createShaderModule: (descriptor: { readonly label?: string }) => {
 						if (descriptor.label !== undefined) compiled.push(descriptor.label)
-						return { getCompilationInfo: async () => ({ messages: [] }) }
+						return {
+							getCompilationInfo: async () => ({ messages: [] }),
+						}
 					},
 					createComputePipelineAsync: async () => ({}),
 					createCommandEncoder: () => ({
@@ -450,7 +538,12 @@ describe('GraphicsBackward', () => {
 						const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
 							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
 						)
-						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+						return {
+							name,
+							dtype: 'F32' as const,
+							shape,
+							bytes: new Uint8Array(vals.buffer),
+						}
 					}),
 				),
 				buildTokenizerJSON(),
@@ -510,7 +603,9 @@ describe('GraphicsBackward', () => {
 						getCompilationInfo: async () => ({ messages: [] }),
 					}),
 					createComputePipelineAsync: async (descriptor: {
-						readonly compute: { readonly module: { readonly label?: string } }
+						readonly compute: {
+							readonly module: { readonly label?: string }
+						}
 					}) => ({ label: descriptor.compute.module.label ?? '' }),
 					createCommandEncoder: () => ({
 						clearBuffer: () => undefined,
@@ -594,7 +689,12 @@ describe('GraphicsBackward', () => {
 						const vals = Float32Array.from(buildFixtureValues(index, size), (v) =>
 							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
 						)
-						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+						return {
+							name,
+							dtype: 'F32' as const,
+							shape,
+							bytes: new Uint8Array(vals.buffer),
+						}
 					}),
 				),
 				buildTokenizerJSON(),
@@ -656,7 +756,9 @@ describe('GraphicsBackward', () => {
 						getCompilationInfo: async () => ({ messages: [] }),
 					}),
 					createComputePipelineAsync: async (descriptor: {
-						readonly compute: { readonly module: { readonly label?: string } }
+						readonly compute: {
+							readonly module: { readonly label?: string }
+						}
 					}) => ({ label: descriptor.compute.module.label ?? '' }),
 					createCommandEncoder: () => ({
 						clearBuffer: () => undefined,
@@ -733,7 +835,12 @@ describe('GraphicsBackward', () => {
 						const vals = Float32Array.from(buildFixtureValues(index, size), (v) =>
 							name.endsWith('norm.weight') ? 1 + v / 120 : v / 64,
 						)
-						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+						return {
+							name,
+							dtype: 'F32' as const,
+							shape,
+							bytes: new Uint8Array(vals.buffer),
+						}
 					}),
 				),
 				buildTokenizerJSON(),
@@ -757,7 +864,10 @@ describe('GraphicsBackward', () => {
 			)
 			expect(unusedForwardLayout.weights).toBeGreaterThan(tightBindingLimit)
 
-			const storageDescriptors: Array<{ readonly size: number; readonly usage: number }> = []
+			const storageDescriptors: Array<{
+				readonly size: number
+				readonly usage: number
+			}> = []
 			const seqLen = 1024
 			const blockEntryBytes = (options.weights.blocks.length + 1) * seqLen * hidden * 4
 			const midBindingLimit = Math.floor(blockEntryBytes * 0.75)
@@ -805,7 +915,9 @@ describe('GraphicsBackward', () => {
 						createBindGroupLayout: () => ({}),
 						createBindGroup: () => ({}),
 						createPipelineLayout: () => ({}),
-						createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+						createShaderModule: () => ({
+							getCompilationInfo: async () => ({ messages: [] }),
+						}),
 						createComputePipelineAsync: async () => ({}),
 						createCommandEncoder: () => ({
 							clearBuffer: () => undefined,
@@ -836,7 +948,10 @@ describe('GraphicsBackward', () => {
 			})
 			await backward.zero()
 			await backward.batch([
-				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+				{
+					tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16),
+					prompt: 2,
+				},
 			])
 
 			// 2. Sliced storage #blockEntryBuf may exceed limits.binding (bounded by limits.buffer while its per-layer slice and #workBuf stay below).
@@ -853,7 +968,10 @@ describe('GraphicsBackward', () => {
 			})
 			await copyAllowedBackward.zero()
 			await copyAllowedBackward.batch([
-				{ tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % 16), prompt: 2 },
+				{
+					tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % 16),
+					prompt: 2,
+				},
 			])
 			const entryAlloc = storageDescriptors.find((d) => d.size >= blockEntryBytes)
 			expect(entryAlloc).toBeDefined()
@@ -873,7 +991,10 @@ describe('GraphicsBackward', () => {
 			await narrowBackward.zero()
 			await expect(
 				narrowBackward.batch([
-					{ tokens: Uint32Array.from({ length: FORWARD_CHUNK }, (_, i) => i % 16), prompt: 2 },
+					{
+						tokens: Uint32Array.from({ length: FORWARD_CHUNK }, (_, i) => i % 16),
+						prompt: 2,
+					},
 				]),
 			).rejects.toMatchObject({ code: 'DEVICE' })
 
@@ -886,11 +1007,18 @@ describe('GraphicsBackward', () => {
 			await lisaBackward.configure({
 				mode: 'section',
 				segment: 64,
-				section: { targets: ['ffn_gate', 'ffn_up', 'ffn_down'], blocks: 1, interval: 1 },
+				section: {
+					targets: ['ffn_gate', 'ffn_up', 'ffn_down'],
+					blocks: 1,
+					interval: 1,
+				},
 			})
 			await lisaBackward.zero()
 			await lisaBackward.batch([
-				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+				{
+					tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16),
+					prompt: 2,
+				},
 			])
 
 			// 5. Refusing an oversized batch does not destroy an existing smaller workspace.
@@ -906,15 +1034,24 @@ describe('GraphicsBackward', () => {
 			})
 			await recoverableBackward.zero()
 			await recoverableBackward.batch([
-				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+				{
+					tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16),
+					prompt: 2,
+				},
 			])
 			await expect(
 				recoverableBackward.batch([
-					{ tokens: Uint32Array.from({ length: 4096 }, (_, i) => i % 16), prompt: 2 },
+					{
+						tokens: Uint32Array.from({ length: 4096 }, (_, i) => i % 16),
+						prompt: 2,
+					},
 				]),
 			).rejects.toMatchObject({ code: 'DEVICE' })
 			await recoverableBackward.batch([
-				{ tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16), prompt: 2 },
+				{
+					tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 16),
+					prompt: 2,
+				},
 			])
 		},
 	)
@@ -933,7 +1070,9 @@ describe('GraphicsBackward', () => {
 		for (const name of prepNames) {
 			const program = BACKWARD_PROGRAMS.attendBwd[name]
 			expect(Object.keys(program.slots)).toStrictEqual(['state'])
-			const wgsl = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
+			const wgsl = renderWGSLProgram(program, {
+				extensions: { f16: false, subgroups: false },
+			})
 			expect(wgsl).not.toContain('layerKV')
 			expect(wgsl).not.toContain('layerGrad')
 			expect(wgsl).not.toContain('subgroupAdd')
@@ -942,7 +1081,9 @@ describe('GraphicsBackward', () => {
 			const program = BACKWARD_PROGRAMS.attendBwd[name]
 			expect(Object.keys(program.slots)).toStrictEqual(['state', 'layerKV'])
 			expect(program.slots.layerKV?.access).toBe('read')
-			const wgsl = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
+			const wgsl = renderWGSLProgram(program, {
+				extensions: { f16: false, subgroups: false },
+			})
 			expect(wgsl).toContain('layerKV')
 			expect(wgsl).not.toContain('layerGrad')
 			expect(wgsl).not.toContain('subgroupAdd')
@@ -952,7 +1093,9 @@ describe('GraphicsBackward', () => {
 			expect(Object.keys(program.slots)).toStrictEqual(['state', 'layerKV', 'layerGrad'])
 			expect(program.slots.layerKV?.access).toBe('read')
 			expect(program.slots.layerGrad?.access).toBe('read_write')
-			const wgsl = renderWGSLProgram(program, { extensions: { f16: false, subgroups: false } })
+			const wgsl = renderWGSLProgram(program, {
+				extensions: { f16: false, subgroups: false },
+			})
 			expect(wgsl).toContain('layerKV')
 			expect(wgsl).toContain('layerGrad')
 			expect(wgsl).not.toContain('subgroupAdd')
@@ -975,7 +1118,9 @@ describe('GraphicsBackward', () => {
 			const vocabulary = 4096
 			const seqLen = 8192
 			const backingBytes = vocabulary * dimension * 4
-			const memory = new WebAssembly.Memory({ initial: Math.ceil(backingBytes / 65_536) })
+			const memory = new WebAssembly.Memory({
+				initial: Math.ceil(backingBytes / 65_536),
+			})
 			const context: ExecutorContext = {
 				memory,
 				strict: false,
@@ -1030,15 +1175,25 @@ describe('GraphicsBackward', () => {
 			await loraBackward.configure({
 				mode: 'adapter',
 				segment: 64,
-				adapter: { rank: 4, alpha: 8, targets: ['attn_q', 'attn_k', 'attn_v', 'ffn_down'] },
+				adapter: {
+					rank: 4,
+					alpha: 8,
+					targets: ['attn_q', 'attn_k', 'attn_v', 'ffn_down'],
+				},
 			})
 			await loraBackward.zero()
 			await loraBackward.batch([
-				{ tokens: Uint32Array.from({ length: 64 }, (_, i) => i % vocabulary), prompt: 4 },
+				{
+					tokens: Uint32Array.from({ length: 64 }, (_, i) => i % vocabulary),
+					prompt: 4,
+				},
 			])
 			const afterSmallCount = loraMock.report.created.length
 			await loraBackward.batch([
-				{ tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % vocabulary), prompt: 4 },
+				{
+					tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % vocabulary),
+					prompt: 4,
+				},
 			])
 			const growthAllocs = loraMock.report.created.slice(afterSmallCount)
 			const layerSizeBytes = 2 * seqLen * kvSpan * 4
@@ -1091,7 +1246,10 @@ describe('GraphicsBackward', () => {
 			expect(oversizedSlabs.length).toBeGreaterThanOrEqual(4)
 			await fullBackward.zero()
 			await fullBackward.batch([
-				{ tokens: Uint32Array.from({ length: 128 }, (_, i) => i % vocabulary), prompt: 4 },
+				{
+					tokens: Uint32Array.from({ length: 128 }, (_, i) => i % vocabulary),
+					prompt: 4,
+				},
 			])
 			const stepBase: OptimizerStep = {
 				step: 1,
@@ -1104,8 +1262,17 @@ describe('GraphicsBackward', () => {
 			}
 			await fullBackward.step(stepBase)
 			await fullBackward.step({ ...stepBase, step: 2, cautious: true })
-			await fullBackward.step({ ...stepBase, step: 3, compensated: true })
-			await fullBackward.step({ ...stepBase, step: 4, cautious: true, compensated: true })
+			await fullBackward.step({
+				...stepBase,
+				step: 3,
+				compensated: true,
+			})
+			await fullBackward.step({
+				...stepBase,
+				step: 4,
+				cautious: true,
+				compensated: true,
+			})
 			expect(fullMock.report.bindingViolations).toStrictEqual([])
 			expect(fullMock.report.aliasViolations).toStrictEqual([])
 			await fullBackward.destroy()
@@ -1128,11 +1295,19 @@ describe('GraphicsBackward', () => {
 			const width = 9216
 			const vocabulary = 1024
 			const seqLen = 4096
-			const delta = { keys: 16, values: 32, head: 128, interval: 4, taps: 4 }
+			const delta = {
+				keys: 16,
+				values: 32,
+				head: 128,
+				interval: 4,
+				taps: 4,
+			}
 			const deltaChannels = 2 * delta.keys * delta.head + delta.values * delta.head
 			const deltaInner = delta.values * delta.head
 			const backingBytes = Math.max(width * dimension * 4, deltaChannels * dimension * 4)
-			const memory = new WebAssembly.Memory({ initial: Math.ceil(backingBytes / 65_536) })
+			const memory = new WebAssembly.Memory({
+				initial: Math.ceil(backingBytes / 65_536),
+			})
 			const context: ExecutorContext = {
 				memory,
 				strict: false,
@@ -1216,7 +1391,10 @@ describe('GraphicsBackward', () => {
 			})
 			await backward.zero()
 			await backward.batch([
-				{ tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % vocabulary), prompt: 4 },
+				{
+					tokens: Uint32Array.from({ length: seqLen }, (_, i) => i % vocabulary),
+					prompt: 4,
+				},
 			])
 			const expectedLayerBytes = 32 * 1024 * 1024
 			expect(
@@ -1236,4 +1414,298 @@ describe('GraphicsBackward', () => {
 			expect(qwenMock.report.destroyed.size).toBe(qwenMock.report.created.length)
 		},
 	)
+
+	it('reallocates workspace buffers cleanly when configure increases LoRA rank alongside growing sequence length', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 64)
+		onTestFinished(() => options.executor.destroy())
+		const mock = createValidatedMockDevice({
+			maxBufferSize: 134_217_728,
+			maxStorageBufferBindingSize: 67_108_864,
+		})
+		const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+			mock.device,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'adapter',
+			segment: 32,
+			adapter: { rank: 4, alpha: 8, targets: ['attn_q', 'ffn_down'] },
+		})
+		await backward.zero()
+		await backward.batch([
+			{
+				tokens: Uint32Array.from({ length: 16 }, (_, i) => i % 64),
+				prompt: 2,
+			},
+		])
+		const workSizesRank4 = mock.report.created.map((entry) => entry.size)
+		const beforeCount = mock.report.created.length
+
+		await backward.configure({
+			mode: 'adapter',
+			segment: 32,
+			adapter: { rank: 32, alpha: 32, targets: ['attn_q', 'ffn_down'] },
+		})
+		await backward.zero()
+		await backward.batch([
+			{
+				tokens: Uint32Array.from({ length: 32 }, (_, i) => i % 64),
+				prompt: 2,
+			},
+		])
+		const addedSizesRank32 = mock.report.created.slice(beforeCount).map((entry) => entry.size)
+		expect(addedSizesRank32.some((size) => size > (workSizesRank4[0] ?? 0))).toBe(true)
+		expect(mock.report.bindingViolations).toStrictEqual([])
+		expect(mock.report.aliasViolations).toStrictEqual([])
+		await backward.destroy()
+		expect(mock.report.destroyed.size).toBe(mock.report.created.length)
+	})
+
+	it('chunks scatterEmb gradients cleanly when token_embd exceeds maxStorageBufferBindingSize', async () => {
+		const bindingLimit = 65_536
+		const bufferLimit = 262_144
+		const dimension = 32
+		const queries = 4
+		const groups = 2
+		const head = 8
+		const kvSpan = groups * head
+		const width = 64
+		const vocabulary = 1024
+		const seqLen = 8
+		const backingBytes = vocabulary * dimension * 4
+		const memory = new WebAssembly.Memory({
+			initial: Math.ceil(backingBytes / 65_536),
+		})
+		const context: ExecutorContext = {
+			memory,
+			strict: false,
+			limit: seqLen,
+			architecture: {
+				family: 'llama',
+				dimension,
+				layers: 1,
+				queries,
+				groups,
+				head,
+				rotary: head,
+				width,
+				vocabulary,
+				epsilon: 1e-5,
+				theta: 10_000,
+			},
+		}
+		const attnBlock: AttentionLayout = {
+			mixer: 'attention',
+			attention: 0,
+			projection: [
+				{ offset: 0, format: 'F32', rows: dimension },
+				{ offset: 0, format: 'F32', rows: kvSpan },
+				{ offset: 0, format: 'F32', rows: kvSpan },
+			],
+			output: { offset: 0, format: 'F32', rows: dimension },
+			feedforward: 0,
+			gate: [
+				{ offset: 0, format: 'F32', rows: width },
+				{ offset: 0, format: 'F32', rows: width },
+			],
+			down: { offset: 0, format: 'F32', rows: dimension },
+		}
+		const weights: WeightLayout = {
+			embedding: { offset: 0, format: 'F32', rows: vocabulary },
+			blocks: [attnBlock],
+			norm: 0,
+			length: backingBytes,
+		}
+		const mock = createValidatedMockDevice({
+			maxBufferSize: bufferLimit,
+			maxStorageBufferBindingSize: bindingLimit,
+		})
+		const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+			mock.device,
+			{ context, weights },
+		])
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['token_embd'] },
+		})
+		await backward.zero()
+		const reading = await backward.accumulate({
+			tokens: Uint32Array.of(1, 300, 700, 1000),
+			prompt: 1,
+		})
+		expect(reading.count).toBe(3)
+		expect(Number.isFinite(reading.loss)).toBe(true)
+		const gradNorm = await backward.step({
+			step: 1,
+			rate: 1e-3,
+			clip: 1,
+			decay: 0,
+			first: 0.9,
+			second: 0.999,
+			epsilon: 1e-8,
+		})
+		expect(Number.isFinite(gradNorm)).toBe(true)
+		expect(mock.report.bindingViolations).toStrictEqual([])
+		expect(mock.report.aliasViolations).toStrictEqual([])
+		await backward.destroy()
+		expect(mock.report.destroyed.size).toBe(mock.report.created.length)
+	})
+
+	it('refuses oversized stacked MoE targets up front in configure() while preserving prior configuration', async () => {
+		const options = await createBackboneOptions(
+			buildMoEBase({
+				format: 'Q8_0',
+				architecture: {
+					...TINY_MOE_ARCHITECTURE,
+					layers: 1,
+					width: 64,
+					moe: { experts: 32, active: 2 },
+				},
+			}),
+			8,
+		)
+		onTestFinished(() => options.executor.destroy())
+		const mock = createValidatedMockDevice({
+			maxBufferSize: 524_288,
+			maxStorageBufferBindingSize: 131_072,
+		})
+		const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+			mock.device,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['ffn_norm'] },
+		})
+		const refused = await backward
+			.configure({
+				mode: 'section',
+				segment: 4,
+				section: { layers: [0], targets: ['ffn_gate_exps'] },
+			})
+			.catch((error: unknown) => error)
+		expect(isInferError(refused)).toBe(true)
+		expect(refused).toMatchObject({ code: 'DEVICE' })
+		await backward.zero()
+		const reading = await backward.accumulate({
+			tokens: Uint32Array.of(1, 2, 3, 4),
+			prompt: 1,
+		})
+		expect(reading.count).toBe(3)
+		await backward.destroy()
+		expect(mock.report.destroyed.size).toBe(mock.report.created.length)
+	})
+
+	it('rolls back partial workspace allocations and keeps live workspace intact when growth throws', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const baseMock = createValidatedMockDevice({
+			maxBufferSize: 134_217_728,
+			maxStorageBufferBindingSize: 67_108_864,
+		})
+		const faultState = { throwAfter: Number.POSITIVE_INFINITY }
+		const guardedDevice = Object.assign({}, baseMock.device, {
+			createBuffer: (descriptor: GPUBufferDescriptor) => {
+				if (baseMock.report.created.length >= faultState.throwAfter) {
+					throw new Error('simulated workspace allocation failure')
+				}
+				return baseMock.device.createBuffer(descriptor)
+			},
+		})
+		const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+			guardedDevice,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'adapter',
+			segment: 4,
+			adapter: { rank: 4, alpha: 8, targets: ['attn_q'] },
+		})
+		await backward.zero()
+		await backward.accumulate({
+			tokens: Uint32Array.of(1, 2, 3, 4),
+			prompt: 1,
+		})
+		const baselineCount = baseMock.report.created.length
+		faultState.throwAfter = baselineCount + 1
+		await expect(
+			backward.accumulate({
+				tokens: Uint32Array.of(1, 2, 3, 4, 5, 6, 7, 8),
+				prompt: 1,
+			}),
+		).rejects.toThrow('simulated workspace allocation failure')
+		expect(
+			baseMock.report.created
+				.slice(baselineCount)
+				.every((entry) => baseMock.report.destroyed.has(entry.buffer)),
+		).toBe(true)
+		faultState.throwAfter = Number.POSITIVE_INFINITY
+		const recovered = await backward.accumulate({
+			tokens: Uint32Array.of(1, 2, 3, 4),
+			prompt: 1,
+		})
+		expect(recovered.count).toBe(3)
+		await backward.destroy()
+		expect(baseMock.report.destroyed.size).toBe(baseMock.report.created.length)
+	})
+
+	it('refuses an oversized active restore target up front and keeps the live section state intact', async () => {
+		const architecture = {
+			...TINY_MOE_ARCHITECTURE,
+			layers: 1,
+			width: 64,
+			moe: { experts: 32, active: 2 },
+		}
+		const options = await createBackboneOptions(buildMoEBase({ format: 'Q8_0', architecture }), 8)
+		onTestFinished(() => options.executor.destroy())
+		const mock = createValidatedMockDevice({
+			maxBufferSize: 524_288,
+			maxStorageBufferBindingSize: 131_072,
+		})
+		const backward: GraphicsBackward = Reflect.construct(GraphicsBackward, [
+			mock.device,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => backward.destroy())
+		await backward.configure({
+			mode: 'section',
+			segment: 4,
+			section: { layers: [0], targets: ['ffn_norm'] },
+		})
+		const before = await backward.snapshot()
+		const oversizedName = `blk.0.${SECTION_TARGET_SUFFIXES.ffn_gate_exps}`
+		const oversizedShape = computeTensorDimensions(
+			SECTION_TARGET_SUFFIXES.ffn_gate_exps,
+			options.context.architecture,
+		)
+		const oversizedLength = oversizedShape.reduce((product, size) => product * size, 1)
+		const createdBefore = mock.report.created.length
+		const refused = await backward
+			.restore([
+				...before,
+				{
+					name: oversizedName,
+					shape: oversizedShape,
+					values: new Float32Array(oversizedLength),
+					first: new Float32Array(oversizedLength),
+					second: new Float32Array(oversizedLength),
+				},
+			])
+			.catch((error: unknown) => error)
+		expect(isInferError(refused)).toBe(true)
+		expect(refused).toMatchObject({
+			code: 'DEVICE',
+			context: { label: oversizedName },
+		})
+		expect(mock.report.created.length).toBe(createdBefore)
+		expect(await backward.snapshot()).toStrictEqual(before)
+		await backward.destroy()
+		expect(mock.report.destroyed.size).toBe(mock.report.created.length)
+	})
 })

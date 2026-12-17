@@ -25,13 +25,13 @@ import {
 } from '@orkestrel/contract'
 import {
 	adapterToOptions,
+	checkCacheFormat,
 	checkSignal,
 	computeMemoryLayout,
 	FORWARD_RUNTIMES,
 	INFER_ERROR_CODES,
 	InferError,
 	isCacheFormat,
-	LITTLE_ENDIAN,
 	PortForward,
 	resolveThreadTimeout,
 	sectionToOptions,
@@ -187,34 +187,12 @@ export async function createWorkerForward(
 				})
 			},
 			check: (candidate) => {
-				const format = candidate.cache
-				if (format !== undefined && format !== 'F32') {
-					const { head, groups } = candidate.context.architecture
-					if (candidate.context.strict) {
-						throw new InferError(
-							`A worker forward rejects cache format ${format} in strict mode; use 'F32' or disable strict mode.`,
-							{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
-						)
-					}
-					if (!LITTLE_ENDIAN) {
-						throw new InferError(
-							`A worker forward rejects cache format ${format} on a big-endian host.`,
-							{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
-						)
-					}
-					if (format === 'F16' && head % 2 !== 0) {
-						throw new InferError(
-							`A worker forward requires an even attention head width for F16 cache; received ${head}.`,
-							{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head } },
-						)
-					}
-					if (format === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
-						throw new InferError(
-							`A worker forward requires 32-aligned head width and 64-aligned KV span for Q8_0 cache; received head ${head} and span ${groups * head}.`,
-							{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head, groups } },
-						)
-					}
-				}
+				checkCacheFormat(
+					candidate.cache,
+					candidate.context.architecture,
+					candidate.context.strict,
+					'A worker forward',
+				)
 			},
 			compute: (candidate) => ({
 				timeout: resolveThreadTimeout(candidate.timeout),

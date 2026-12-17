@@ -24641,7 +24641,7 @@ export function createValidatedMockDevice(limits: {
 	readonly maxBufferSize: number
 	readonly maxStorageBufferBindingSize: number
 	readonly minStorageBufferOffsetAlignment?: number
-}): { readonly device: object; readonly report: MockGpuReport } {
+}) {
 	const alignment = limits.minStorageBufferOffsetAlignment ?? 256
 	const created: Array<{ readonly buffer: object; readonly size: number; readonly usage: number }> =
 		[]
@@ -24775,8 +24775,9 @@ export function createValidatedMockDevice(limits: {
 			}),
 		},
 	)
+	const report: MockGpuReport = { created, destroyed, bindingViolations, aliasViolations }
 	return {
 		device,
-		report: { created, destroyed, bindingViolations, aliasViolations },
+		report,
 	}
 }

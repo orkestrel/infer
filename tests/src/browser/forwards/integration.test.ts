@@ -38,6 +38,7 @@ import {
 	computeElements,
 	computeMemoryLayout,
 	computeMixers,
+	computePassStateLayout,
 	computeTopK,
 	createForwardWorker,
 	createGraphicsForward,
@@ -1625,11 +1626,66 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			],
 			readout: false,
 		}))
-		// Verify small batch works, oversized slot buffer rejects with DEVICE, and destroyed rejects with DESTROYED.
+		// Verify small and multi-window batches pass under tight binding limits while a single layer exceeding tightBound rejects with DEVICE.
 		const ok = await tightForward.batch({ spans: hugeSpans.slice(0, 1), check: () => undefined })
 		expect(ok.logits).toStrictEqual([])
+		const okHuge = await tightForward.batch({ spans: hugeSpans, check: () => undefined })
+		expect(okHuge.logits).toStrictEqual([])
+
+		const f16Limit = 4096
+		const f16Opts = await createBackboneOptions(buildTinyBase(), f16Limit)
+		onTestFinished(() => f16Opts.executor.destroy())
+		const f16Arch = f16Opts.context.architecture
+		const f16LayerSlice = 2 * f16Limit * computeCacheRowBytes(f16Arch.groups * f16Arch.head, 'F16')
+		const f32LayerSlice = 2 * f16Limit * computeCacheRowBytes(f16Arch.groups * f16Arch.head, 'F32')
+		const f16Opened = await openPassDevice()
+		const f16RealLimits = f16Opened.device.limits
+		const f16StateLen = computePassStateLayout(f16Arch, f16Limit).length
+		const f16Bound = Math.max(f16StateLen, f16LayerSlice + 4096)
+		expect(f16Bound).toBeLessThan(f32LayerSlice)
+		Object.defineProperty(f16Opened.device, 'limits', {
+			configurable: true,
+			value: {
+				maxBufferSize: f16RealLimits.maxBufferSize,
+				maxStorageBufferBindingSize: f16Bound,
+				maxStorageBuffersPerShaderStage: f16RealLimits.maxStorageBuffersPerShaderStage,
+				minStorageBufferOffsetAlignment: f16RealLimits.minStorageBufferOffsetAlignment,
+				maxComputeWorkgroupsPerDimension: f16RealLimits.maxComputeWorkgroupsPerDimension,
+				maxComputeInvocationsPerWorkgroup: f16RealLimits.maxComputeInvocationsPerWorkgroup,
+				maxComputeWorkgroupStorageSize: f16RealLimits.maxComputeWorkgroupStorageSize,
+				minUniformBufferOffsetAlignment: f16RealLimits.minUniformBufferOffsetAlignment,
+			},
+		})
+		const f16Forward = new GraphicsForward(f16Opened.device, {
+			context: { ...f16Opts.context, strict: false },
+			weights: f16Opts.weights,
+			cache: 'F16',
+		})
+		onTestFinished(async () => {
+			await f16Forward.destroy()
+			f16Opened.device.destroy()
+		})
 		await expect(
-			tightForward.batch({ spans: hugeSpans, check: () => undefined }),
+			f16Forward.batch({
+				spans: [
+					{
+						entries: [1],
+						past: 0,
+						positions: [[0, 0, 0]],
+						pages: [
+							{
+								id: 99,
+								format: 'F32',
+								block: 4,
+								stride: f16Arch.groups * f16Arch.head * 4,
+								buffer: new ArrayBuffer(65_536),
+							},
+						],
+						readout: false,
+					},
+				],
+				check: () => undefined,
+			}),
 		).rejects.toMatchObject({ code: 'DEVICE' })
 		await forward.destroy()
 		await expect(forward.batch({ spans: [], check: () => undefined })).rejects.toMatchObject({
@@ -6997,19 +7053,19 @@ describe('PortForward', { timeout: 120_000 }, () => {
 
 		const [f32Adv, f16Adv, q8Adv] = await Promise.all([
 			f32Forward.advance({
-				sequence: [...prompt, 6],
+				sequence: [...prompt, 6, 7],
 				past: prompt.length + 1,
 				count: 2,
 				check: stageNothing,
 			}),
 			f16Forward.advance({
-				sequence: [...prompt, 6],
+				sequence: [...prompt, 6, 7],
 				past: prompt.length + 1,
 				count: 2,
 				check: stageNothing,
 			}),
 			q8Forward.advance({
-				sequence: [...prompt, 6],
+				sequence: [...prompt, 6, 7],
 				past: prompt.length + 1,
 				count: 2,
 				check: stageNothing,
@@ -7028,7 +7084,7 @@ describe('PortForward', { timeout: 120_000 }, () => {
 	})
 
 	it('maintains multi-window batch parity against single-sequence F32 under tight binding cap', async () => {
-		const limit = 24
+		const limit = 128
 		const base = buildQ8SlotTestBase('normal')
 		const [batchOpts, refOpts] = await Promise.all([
 			createBackboneOptions(base, limit),
@@ -7038,22 +7094,23 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		const arch = batchOpts.context.architecture
 		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'F32')
 		const attnLayerBytes = 2 * limit * kvRowBytes
+		const stateBytes = computePassStateLayout(arch, limit).length
 		const opened = await openPassDevice()
 		const refOpened = await openPassDevice()
-		const tightCap = Math.max(2 * attnLayerBytes + 256, 65_536)
+		const tightCap = alignOffset(Math.max(stateBytes, 2 * attnLayerBytes + 256), 256)
 		const limitedDevice = new Proxy(opened.device, {
-			get(target, prop, receiver) {
+			get(target, prop) {
 				if (prop === 'limits') {
 					return new Proxy(target.limits, {
 						get(limTarget, limProp) {
 							if (limProp === 'maxStorageBufferBindingSize') {
 								return Math.min(limTarget.maxStorageBufferBindingSize, tightCap)
 							}
-							return Reflect.get(limTarget, limProp)
+							return Reflect.get(limTarget, limProp, limTarget)
 						},
 					})
 				}
-				const value = Reflect.get(target, prop, receiver)
+				const value = Reflect.get(target, prop, target)
 				return typeof value === 'function' ? value.bind(target) : value
 			},
 		})

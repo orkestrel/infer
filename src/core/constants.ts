@@ -805,9 +805,21 @@ export const GGUF_KEYS = Object.freeze({
  * ```
  */
 export const ARCHITECTURE_FAMILIES = Object.freeze({
-	llama: Object.freeze({ interleaved: true, normed: false, gated: false } as const),
-	qwen35: Object.freeze({ interleaved: false, normed: true, gated: true } as const),
-	granitemoe: Object.freeze({ interleaved: true, normed: false, gated: false } as const),
+	llama: Object.freeze({
+		interleaved: true,
+		normed: false,
+		gated: false,
+	} as const),
+	qwen35: Object.freeze({
+		interleaved: false,
+		normed: true,
+		gated: true,
+	} as const),
+	granitemoe: Object.freeze({
+		interleaved: true,
+		normed: false,
+		gated: false,
+	} as const),
 } as const)
 
 /**
@@ -3108,7 +3120,11 @@ export const INFER_PROVIDER_NAME = 'infer'
  * INFER_PROVIDER_SAMPLER.topK // 40
  * ```
  */
-export const INFER_PROVIDER_SAMPLER = Object.freeze({ temperature: 0.8, topK: 40, topP: 0.9 })
+export const INFER_PROVIDER_SAMPLER = Object.freeze({
+	temperature: 0.8,
+	topK: 40,
+	topP: 0.9,
+})
 
 /**
  * Holds the maximum number of compiled `SchemaMask` instances retained by an `InferProvider`'s
@@ -3968,7 +3984,11 @@ export const VISION_SHAPES: Readonly<Record<VisionPassProgram, WGSLStruct>> = Ob
 		count: 'u32',
 		groupsOffset: 'u32',
 	}),
-	add: createWGSLStruct('Shape', { base: 'u32', source: 'u32', length: 'u32' }),
+	add: createWGSLStruct('Shape', {
+		base: 'u32',
+		source: 'u32',
+		length: 'u32',
+	}),
 	rotate: createWGSLStruct('Shape', {
 		base: 'u32',
 		stride: 'u32',
@@ -3989,7 +4009,12 @@ export const VISION_SHAPES: Readonly<Record<VisionPassProgram, WGSLStruct>> = Ob
 		width: 'u32',
 		epsilon: 'u32',
 	}),
-	bias: createWGSLStruct('Shape', { destination: 'u32', bias: 'u32', width: 'u32', count: 'u32' }),
+	bias: createWGSLStruct('Shape', {
+		destination: 'u32',
+		bias: 'u32',
+		width: 'u32',
+		count: 'u32',
+	}),
 	gelu: createWGSLStruct('Shape', { offset: 'u32', length: 'u32' }),
 	attend: createWGSLStruct('Shape', {
 		projected: 'u32',
@@ -4893,7 +4918,11 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
 	}),
 	tile32: createWGSLProgram({
 		name: 'tile32',
-		entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: '\ttile32(invocation, dispatch);',
+		},
 		slots: {
 			state: { access: 'read_write', element: 'f32' },
 			weights: { access: 'read', element: 'u32' },
@@ -4903,7 +4932,11 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
 	}),
 	tile: createWGSLProgram({
 		name: 'tile',
-		entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: '\ttile(invocation, dispatch);',
+		},
 		slots: {
 			state: { access: 'read_write', element: 'f32' },
 			weights: { access: 'read', element: 'u32' },
@@ -4942,7 +4975,11 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
 	}),
 	tile32BF16: createWGSLProgram({
 		name: 'tile32BF16',
-		entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: '\ttile32(invocation, dispatch);',
+		},
 		slots: {
 			state: { access: 'read_write', element: 'f32' },
 			weights: { access: 'read', element: 'u32' },
@@ -4952,7 +4989,11 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
 	}),
 	tileBF16: createWGSLProgram({
 		name: 'tileBF16',
-		entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+		entry: {
+			name: 'main',
+			size: [256, 1, 1],
+			source: '\ttile(invocation, dispatch);',
+		},
 		slots: {
 			state: { access: 'read_write', element: 'f32' },
 			weights: { access: 'read', element: 'u32' },
@@ -5173,8 +5214,16 @@ export const PASS_SHAPES: Readonly<Record<PassProgram, WGSLStruct>> = Object.fre
 		width: 'u32',
 		scale: 'u32',
 	}),
-	scale: createWGSLStruct('Shape', { base: 'u32', factors: 'u32', length: 'u32' }),
-	add: createWGSLStruct('Shape', { base: 'u32', source: 'u32', length: 'u32' }),
+	scale: createWGSLStruct('Shape', {
+		base: 'u32',
+		factors: 'u32',
+		length: 'u32',
+	}),
+	add: createWGSLStruct('Shape', {
+		base: 'u32',
+		source: 'u32',
+		length: 'u32',
+	}),
 	gate: createWGSLStruct('Shape', {
 		source: 'u32',
 		destination: 'u32',
@@ -7241,7 +7290,12 @@ fn routeFused(invocation: Invocation, dispatch: Dispatch) {
 				element: 'vec4f',
 				reordered: true,
 			}),
-			createWGSLMonoidReduce({ name: 'reduceRouterExp', workgroup: 256, width: 64, monoid: 'exp' }),
+			createWGSLMonoidReduce({
+				name: 'reduceRouterExp',
+				workgroup: 256,
+				width: 64,
+				monoid: 'exp',
+			}),
 			createWGSLReduce({
 				name: 'reduceRouterMass',
 				workgroup: 256,
@@ -9514,7 +9568,11 @@ export const FORWARD_FAMILIES: {
 			}),
 			tile32: createWGSLProgram({
 				name: 'multiply.F32.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -9530,7 +9588,11 @@ export const FORWARD_FAMILIES: {
 			}),
 			tile: createWGSLProgram({
 				name: 'multiply.F32.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -9796,7 +9858,11 @@ export const FORWARD_FAMILIES: {
 			}),
 			tile32: createWGSLProgram({
 				name: 'multiply.BF16.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -10024,7 +10090,11 @@ fn tile32(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'multiply.BF16.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -10562,7 +10632,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		Q8_0: Object.freeze({
 			decode: createWGSLProgram({
 				name: 'multiply.Q8_0.decode',
-				entry: { name: 'main', size: [256, 1, 1], source: '\tdecodeVector(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\tdecodeVector(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -10579,7 +10653,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'multiply.Q8_0.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -10595,7 +10673,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'multiply.Q8_0.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -10910,7 +10992,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'multiply.Q5_0.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -10924,7 +11010,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'multiply.Q5_0.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -11021,7 +11111,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'multiply.Q4_K.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -11299,7 +11393,11 @@ fn tile32(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'multiply.Q4_K.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -11995,7 +12093,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'multiply.Q6_K.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12009,7 +12111,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'multiply.Q6_K.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12335,7 +12441,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'transpose.F32.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12351,7 +12461,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'transpose.F32.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12387,7 +12501,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'transpose.BF16.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12401,7 +12519,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'transpose.BF16.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12436,7 +12558,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'transpose.Q8_0.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12451,7 +12577,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'transpose.Q8_0.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12486,7 +12616,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'transpose.Q5_0.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12500,7 +12634,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'transpose.Q5_0.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12534,7 +12672,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'transpose.Q4_K.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12548,7 +12690,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'transpose.Q4_K.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12582,7 +12728,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile32: createWGSLProgram({
 				name: 'transpose.Q6_K.tile32',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile32(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile32(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12596,7 +12746,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			}),
 			tile: createWGSLProgram({
 				name: 'transpose.Q6_K.tile',
-				entry: { name: 'main', size: [256, 1, 1], source: '\ttile(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [256, 1, 1],
+					source: '\ttile(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'f32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12614,7 +12768,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		F32: Object.freeze({
 			main: createWGSLProgram({
 				name: 'embed.F32.main',
-				entry: { name: 'main', size: [64, 1, 1], source: '\tembedRows(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tembedRows(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12626,7 +12784,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		BF16: Object.freeze({
 			main: createWGSLProgram({
 				name: 'embed.BF16.main',
-				entry: { name: 'main', size: [64, 1, 1], source: '\tembedRows(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tembedRows(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12638,7 +12800,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		Q8_0: Object.freeze({
 			main: createWGSLProgram({
 				name: 'embed.Q8_0.main',
-				entry: { name: 'main', size: [64, 1, 1], source: '\tembedRows(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tembedRows(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12651,7 +12817,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		Q5_0: Object.freeze({
 			main: createWGSLProgram({
 				name: 'embed.Q5_0.main',
-				entry: { name: 'main', size: [64, 1, 1], source: '\tembedRows(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tembedRows(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12663,7 +12833,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		Q4_K: Object.freeze({
 			main: createWGSLProgram({
 				name: 'embed.Q4_K.main',
-				entry: { name: 'main', size: [64, 1, 1], source: '\tembedRows(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tembedRows(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
 					weights: { access: 'read', element: 'u32' },
@@ -12675,7 +12849,11 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		Q6_K: Object.freeze({
 			main: createWGSLProgram({
 				name: 'embed.Q6_K.main',
-				entry: { name: 'main', size: [64, 1, 1], source: '\tembedRows(invocation, dispatch);' },
+				entry: {
+					name: 'main',
+					size: [64, 1, 1],
+					source: '\tembedRows(invocation, dispatch);',
+				},
 				slots: {
 					state: { access: 'read_write', element: 'u32' },
 					weights: { access: 'read', element: 'u32' },
@@ -13867,22 +14045,23 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
  * triples in all with a 0 length past the last live tile, and the sorted item indices from
  * `itemsBase = 4 + maxTiles * 3`. The `expert` and `expertGate` `tile32` programs read that layout.
  *
- * A `slots` or `slotsFast` program runs every slot of a batch in one dispatch, with the slot maps
- * of its `slot` or `slotFast` counterpart and the same arithmetic per row. It reads a descriptor
- * table from the tail of `cache`, every word an unsigned integer that an `f32` cache reads back
- * through `bitcast<u32>`: a header of `[slotStride, rowTable, spanTable, 0]` in its last 4
- * elements, one `[slot, position]` pair per packed row at `rowTable`, and one
- * `[slot, row, cold, 0]` quad per single-row span at `spanTable`. Its `destination`, `keys`,
- * `values`, `window`, and `cells` are offsets inside one slot, which each row moves by
- * `slot * slotStride`. `count` is the packed row count on `copy` and `attend` and the span count on
- * `convolve` and `recur`. `attend.slots`, `attend.slotsFast`, `attend.slotsDecode`,
- * `attend.slotsF16Decode`, and `attend.slotsQ8_0Decode` take `past` as the uniform
- * position bound, at least 1 more than the highest position in the row table, so every barrier and
- * collective sits in uniform control flow while each row reads only its own positions. `copy.slotsF16`,
- * `attend.slotsF16Fast`, and `attend.slotsF16Decode` pack and unpack consecutive float pairs as
- * `u32` `F16` pairs through `pack2x16float` and `unpack2x16float`, and `copy.slotsQ8_0`,
- * `attend.slotsQ8_0Fast`, and `attend.slotsQ8_0Decode` pack and unpack consecutive 64-element pairs
- * as 17 `u32` words (two 34-byte `f16`-scale plus 32-`i8` blocks).
+ * A `slots`, `slotsFast`, or `slotsDecode` program runs every slot of one slot-window in one dispatch,
+ * with the slot maps of its `slot` or `slotFast` counterpart and the same arithmetic per row. It reads
+ * a dedicated read-only `u32` `table` buffer slot (`table[0u] = slotStride`, `table[1u] = rowTable`,
+ * `table[2u] = spanTable`), one `[slot, position]` pair per packed row at `rowTable`, and one
+ * `[slot, row, cold, 0]` quad per single-row span at `spanTable`, skipping entries whose `slot` is
+ * `0xffffffffu` (belonging to another slot window) while keeping barriers and reductions in uniform
+ * control flow. Its `destination`, `keys`, `values`, `window`, and `cells` are offsets inside one
+ * slot, which each row moves by `slot * slotStride`. `count` is the packed row count on `copy` and
+ * `attend` and the span count on `convolve` and `recur`. `attend.slots`, `attend.slotsFast`,
+ * `attend.slotsDecode`, `attend.slotsF16Fast`, `attend.slotsF16Decode`, `attend.slotsQ8_0Fast`, and
+ * `attend.slotsQ8_0Decode` take `past` as the uniform position bound, at least 1 more than the
+ * highest position in the row table, so every barrier and collective sits in uniform control flow
+ * while each row reads only its own positions. `copy.slotsF16`, `attend.slotsF16Fast`, and
+ * `attend.slotsF16Decode` pack and unpack consecutive float pairs as `u32` `F16` pairs through
+ * `pack2x16float` and `unpack2x16float`, and `copy.slotsQ8_0`, `attend.slotsQ8_0Fast`, and
+ * `attend.slotsQ8_0Decode` pack and unpack consecutive 64-element pairs as 17 `u32` words (two
+ * 34-byte `f16`-scale plus 32-`i8` blocks).
  *
  * @example
  * ```ts
@@ -14171,11 +14350,11 @@ export const FORWARD_PROGRAMS: {
 	let inRange = row < shape.count;
 	let entry = table[1u] + select(0u, row, inRange) * 2u;
 	let slot = select(0xffffffffu, table[entry], inRange);
-	let active = inRange && slot != 0xffffffffu;
+	let live = inRange && slot != 0xffffffffu;
 	let half = local >> 5u;
 	let lane = local & 31u;
 	var val = 0.0;
-	if (active) {
+	if (live) {
 		val = bitcast<f32>(state[shape.source + row * shape.sourceStride + pair * 64u + local]);
 	}
 	let peak = peakBlock32(invocation, dispatch, abs(val));
@@ -14190,7 +14369,7 @@ export const FORWARD_PROGRAMS: {
 		q8Scales[half] = scalePacked;
 	}
 	workgroupBarrier();
-	if (active && local < 17u) {
+	if (live && local < 17u) {
 		let base = slot * table[0u] + shape.destination + table[entry + 1u] * shape.destinationStride + pair * 17u;
 		var word = 0u;
 		if (local == 0u) {
@@ -19439,16 +19618,16 @@ var<workgroup> routeScalar: f32;
  * @remarks
  * Every struct is named `Shape` and read through the uniform variable `shape`. A float travels as
  * its single-precision bits, which the program reads back through `bitcast<f32>`. One struct serves
- * every entry of its module: `lossStrip` holds 10 members, `lossCache` 14, `normBwd` 10,
- * `swigluBwd` 5, `gateBwd` 9, `attendBwd` 18, `unitBwd` 12, `convolveBwd` 11, `deltaRecurBwd` 21,
- * `deltaDecayBwd` 14, `scatterEmb` 4, `scaleCopy` 8, `mixtureBwd` 19, `skinnyMultiply` 8, and
+ * every entry of its module: `lossStrip` holds 13 members, `lossCache` 17, `normBwd` 10,
+ * `swigluBwd` 5, `gateBwd` 9, `attendBwd` 19, `unitBwd` 12, `convolveBwd` 11, `deltaRecurBwd` 27,
+ * `deltaDecayBwd` 14, `scatterEmb` 9, `scaleCopy` 8, `mixtureBwd` 19, `skinnyMultiply` 8, and
  * `skinnyTranspose` 10. `skinnyMultiply` carries the members of `PASS_SHAPES.multiply` and
  * `skinnyTranspose` those of `PASS_SHAPES.transpose`, in the same order, so a routed pass dispatch's
  * parameters pass through unchanged.
  *
  * @example
  * ```ts
- * BACKWARD_SHAPES.scatterEmb.size // 16
+ * BACKWARD_SHAPES.scatterEmb.size // 36
  * ```
  */
 export const BACKWARD_SHAPES: Readonly<Record<BackwardPassProgram, WGSLStruct>> = Object.freeze({
@@ -19636,6 +19815,8 @@ export const BACKWARD_SHAPES: Readonly<Record<BackwardPassProgram, WGSLStruct>> 
 		tokensOffset: 'u32',
 		lengthsOffset: 'u32',
 		seqLen: 'u32',
+		vocabStart: 'u32',
+		vocabEnd: 'u32',
 	}),
 	rows: createWGSLStruct('Shape', {
 		source: 'u32',
@@ -21024,10 +21205,10 @@ fn runAttendBwdKVFast64(invocation: Invocation, dispatch: Dispatch) {
  * and their sum from `BACKWARD_FRAGMENTS.treeSum`, never `WGSL_SUM`. `finalize` links `treeSum`
  * alone, as it takes no workgroup index and no maximum. `attendBwd` (`fwdStats`, `fwdStatsFast`,
  * `fwdStatsFast64`, `prepDelta`, `bwdQ`, `bwdQFast`, `bwdQFast64`, `bwdKV`, `bwdKVFast`, `bwdKVFast64`)
- * links `BACKWARD_FRAGMENTS.attendBwd` for the baseline paths (plus `attendReduce` on `prepDelta`
- * and `bwdKV`), while the fast `head <= 16` paths link `attendFwdFast`, `attendBwdQFast`, and
- * `attendBwdKVFast` and the fast `16 < head <= 64` paths link `attendBwdReduce64` with
- * `attendFwdFast64`, `attendBwdQFast64`, and `attendBwdKVFast64`. `normBwd` and `unitBwd` link
+ * links `BACKWARD_FRAGMENTS.attendBwd` on baseline `fwdStats`/`bwdQ`/`bwdKV` paths, `treeSum` on
+ * `prepDelta`, and `attendReduce` on `fwdStats`, `bwdQ`, and `bwdKV`, while the fast `head <= 16` paths link `attendFwdFast`,
+ * `attendBwdQFast`, and `attendBwdKVFast` and the fast `16 < head <= 64` paths link `attendBwdReduce64`
+ * with `attendFwdFast64`, `attendBwdQFast64`, and `attendBwdKVFast64`. `normBwd` and `unitBwd` link
  * `WGSL_SUM`. `deltaRecurBwd` runs 15 entries over one struct and links `WGSL_SUM` on
  * `wyBwdLogSuffix` alone, the only entry that sums across the workgroup. `deltaDecayBwd` links
  * `WGSL_MATH`. `scatterEmb` binds its state read-only. `mixtureBwd` binds its state as words and
@@ -25061,16 +25242,16 @@ var<workgroup> wyStATile: array<f32, 16>;
 			if (pow2) {
 				for (var k = 0u; k < tileLen; k += 1u) {
 					let id = tokTile[k];
-					if (id != 0xffffffffu && (id & mask) == stripe) {
-						let dst = shape.destination + id * shape.dimension + lane;
+					if (id != 0xffffffffu && id >= shape.vocabStart && id < shape.vocabEnd && (id & mask) == stripe) {
+						let dst = shape.destination + (id - shape.vocabStart) * shape.dimension + lane;
 						grads[dst] = grads[dst] + state[shape.dResidual + (tBase + k) * shape.dimension + lane];
 					}
 				}
 			} else {
 				for (var k = 0u; k < tileLen; k += 1u) {
 					let id = tokTile[k];
-					if (id != 0xffffffffu && (id % stripes) == stripe) {
-						let dst = shape.destination + id * shape.dimension + lane;
+					if (id != 0xffffffffu && id >= shape.vocabStart && id < shape.vocabEnd && (id % stripes) == stripe) {
+						let dst = shape.destination + (id - shape.vocabStart) * shape.dimension + lane;
 						grads[dst] = grads[dst] + state[shape.dResidual + (tBase + k) * shape.dimension + lane];
 					}
 				}
@@ -25664,7 +25845,10 @@ var<workgroup> parts: array<f32, 1024>;
 				weights: { access: 'read', element: 'u32' },
 				scales: { access: 'read', element: 'u32' },
 			},
-			uniform: { name: 'shape', struct: BACKWARD_SHAPES.wideMultiplyQ8_0 },
+			uniform: {
+				name: 'shape',
+				struct: BACKWARD_SHAPES.wideMultiplyQ8_0,
+			},
 			uses: [
 				FORWARD_FRAGMENTS.bytes,
 				FORWARD_FRAGMENTS.readerQ8_0,
@@ -26194,7 +26378,10 @@ var<workgroup> parts: array<f32, 1024>;
 				weights: { access: 'read', element: 'u32' },
 				scales: { access: 'read', element: 'u32' },
 			},
-			uniform: { name: 'shape', struct: BACKWARD_SHAPES.tallTransposeQ8_0 },
+			uniform: {
+				name: 'shape',
+				struct: BACKWARD_SHAPES.tallTransposeQ8_0,
+			},
 			uses: [
 				FORWARD_FRAGMENTS.bytes,
 				FORWARD_FRAGMENTS.readerQ8_0,
@@ -27580,9 +27767,9 @@ export const DIFFUSER_SHADERS = Object.freeze({
 		uniform: { name: 'shape', struct: DIFFUSER_SHAPES.blend },
 		uses: [WGSL_PLACE, WGSL_RANDOM],
 	}),
-}) satisfies { readonly conv: Readonly<Record<GGUFFormat, WGSLProgram>> } & Readonly<
-	Record<Exclude<DiffuserProgram, 'conv'>, WGSLProgram>
->
+}) satisfies {
+	readonly conv: Readonly<Record<GGUFFormat, WGSLProgram>>
+} & Readonly<Record<Exclude<DiffuserProgram, 'conv'>, WGSLProgram>>
 
 /**
  * Maps every Hugging Face safetensors wire dtype name to its byte width per element.

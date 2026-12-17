@@ -53,7 +53,6 @@ import { compileKernel } from '../compilers.js'
 import {
 	ARCHITECTURE_FAMILIES,
 	FORWARD_IMAGE_LIMIT,
-	LITTLE_ENDIAN,
 	MEMORY_PAGE,
 	PASS_ADVANCE_LIMIT,
 	PASS_SELECT_LIMIT,
@@ -61,6 +60,7 @@ import {
 import { InferError, isInferError } from '../errors.js'
 import {
 	adjustSelectLogits,
+	checkCacheFormat,
 	checkSelectAdjustment,
 	collectBuffers,
 	computeDeltaStateSizes,
@@ -239,34 +239,12 @@ export class ForwardWorker implements ForwardWorkerInterface {
 
 	// Walks the runtime ladder: the forced rung, or the graphics rung with the kernel rung behind it.
 	async #open(setup: ForwardSetup): Promise<void> {
-		const format = setup.cache
-		if (format !== undefined && format !== 'F32') {
-			const { head, groups } = setup.context.architecture
-			if (setup.context.strict) {
-				throw new InferError(
-					`The forward worker rejects cache format ${format} in strict mode; use 'F32' or disable strict mode.`,
-					{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
-				)
-			}
-			if (!LITTLE_ENDIAN) {
-				throw new InferError(
-					`The forward worker rejects cache format ${format} on a big-endian host.`,
-					{ code: 'ARGUMENT', context: { field: 'cache', cache: format } },
-				)
-			}
-			if (format === 'F16' && head % 2 !== 0) {
-				throw new InferError(
-					`The forward worker requires an even attention head width for F16 cache; received ${head}.`,
-					{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head } },
-				)
-			}
-			if (format === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
-				throw new InferError(
-					`The forward worker requires 32-aligned head width and 64-aligned KV span for Q8_0 cache; received head ${head} and span ${groups * head}.`,
-					{ code: 'ARGUMENT', context: { field: 'cache', cache: format, head, groups } },
-				)
-			}
-		}
+		checkCacheFormat(
+			setup.cache,
+			setup.context.architecture,
+			setup.context.strict,
+			'The forward worker',
+		)
 		this.#stop = setup.stop === undefined ? undefined : new Int32Array(setup.stop)
 		this.#architecture = setup.context.architecture
 		this.#limit = setup.context.limit
@@ -274,8 +252,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		if (setup.runtime === 'kernel') return this.#kernel(setup)
 		try {
 			await this.#graphics(setup)
-		} catch (error) {
-			if (isInferError(error) && error.code === 'ARGUMENT') throw error
+		} catch {
 			await this.#release()
 			await this.#kernel(setup)
 		}

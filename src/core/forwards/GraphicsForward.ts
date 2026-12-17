@@ -19,6 +19,7 @@ import type {
 	BatchPage,
 	BatchResult,
 	BatchSpan,
+	BatchWindow,
 	CacheFormat,
 	CacheState,
 	DeltaState,
@@ -122,6 +123,7 @@ import {
 	buildSigmoidPass,
 	buildUnitPass,
 	checkAdapterBinding,
+	checkCacheFormat,
 	checkCount,
 	checkDestroyed,
 	checkSectionBinding,
@@ -295,24 +297,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#scoreAccumCapacity = 0
 	#scoreTokenBuffer: GPUBuffer | undefined
 	#scoreTokenCapacity = 0
-	readonly #batchAttnWindows: Array<{
-		readonly slots: number
-		readonly buffers: readonly GPUBuffer[]
-		readonly layers: ReadonlyArray<{
-			readonly buffer: GPUBuffer
-			readonly offset: number
-			readonly size: number
-		}>
-	}> = []
-	readonly #batchDeltaWindows: Array<{
-		readonly slots: number
-		readonly buffers: readonly GPUBuffer[]
-		readonly layers: ReadonlyArray<{
-			readonly buffer: GPUBuffer
-			readonly offset: number
-			readonly size: number
-		}>
-	}> = []
+	readonly #batchAttnWindows: BatchWindow[] = []
+	readonly #batchDeltaWindows: BatchWindow[] = []
 	#batchAttnWindowSlots = 0
 	#batchDeltaWindowSlots = 0
 	#batchAttnLayerBytes = 0
@@ -334,19 +320,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				readonly values: Record<string, number>
 				readonly groups: readonly [number, number, number]
 				readonly patch:
-					| { readonly kind: 'none' }
-					| { readonly kind: 'past' }
-					| { readonly kind: 'attendSlotsPast' }
+					| { readonly operation: 'none' }
+					| { readonly operation: 'past' }
+					| { readonly operation: 'attendSlotsPast' }
 					| {
-							readonly kind: 'ropeCache'
+							readonly operation: 'ropeCache'
 							readonly baseKeyCache: number
 							readonly baseValCache: number
 							readonly kvSpan: number
 					  }
-					| { readonly kind: 'copyDst'; readonly baseDst: number; readonly stride: number }
-					| { readonly kind: 'convolve'; readonly index: number }
+					| { readonly operation: 'copyDst'; readonly baseDst: number; readonly stride: number }
+					| { readonly operation: 'convolve'; readonly index: number }
 					| {
-							readonly kind: 'bitset'
+							readonly operation: 'bitset'
 							readonly v0: number
 							readonly rows: number
 							readonly mainBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
@@ -508,36 +494,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						checkCount(candidate.chunk, 'A graphics forward', 'chunk')
 					checkCount(candidate.taper, 'A graphics forward', 'taper')
 					if (candidate.cap !== undefined) checkCount(candidate.cap, 'A graphics forward', 'cap')
-					if (candidate.cache !== 'F32') {
-						const { head, groups } = candidate.context.architecture
-						if (candidate.context.strict) {
-							throw new InferError(
-								`A graphics forward rejects cache format ${candidate.cache} in strict mode; use 'F32' or disable strict mode.`,
-								{ code: 'ARGUMENT', context: { field: 'cache', cache: candidate.cache } },
-							)
-						}
-						if (!LITTLE_ENDIAN) {
-							throw new InferError(
-								`A graphics forward rejects cache format ${candidate.cache} on a big-endian host.`,
-								{ code: 'ARGUMENT', context: { field: 'cache', cache: candidate.cache } },
-							)
-						}
-						if (candidate.cache === 'F16' && head % 2 !== 0) {
-							throw new InferError(
-								`A graphics forward requires an even attention head width for F16 cache; received ${head}.`,
-								{ code: 'ARGUMENT', context: { field: 'cache', cache: candidate.cache, head } },
-							)
-						}
-						if (candidate.cache === 'Q8_0' && (head % 32 !== 0 || (groups * head) % 64 !== 0)) {
-							throw new InferError(
-								`A graphics forward requires 32-aligned head width and 64-aligned KV span for Q8_0 cache; received head ${head} and span ${groups * head}.`,
-								{
-									code: 'ARGUMENT',
-									context: { field: 'cache', cache: candidate.cache, head, groups },
-								},
-							)
-						}
-					}
+					checkCacheFormat(
+						candidate.cache,
+						candidate.context.architecture,
+						candidate.context.strict,
+						'A graphics forward',
+					)
 				},
 			},
 		)
@@ -1329,35 +1291,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return result
 	}
 
-	// Grows the persistent bitset buffer to hold `words` 32-bit bitset words, invalidating cached bindings.
-	#ensureBitsetBuffer(words: number): GPUBuffer {
-		const needed = 2 ** Math.ceil(Math.log2(Math.max(256, 4 * words)))
-		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
-			throw new InferError(
-				`A graphics forward bitset buffer of ${needed} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
-				{
-					code: 'DEVICE',
-					context: { bytes: needed, buffer: this.#limits.buffer, binding: this.#limits.binding },
-				},
-			)
-		}
-		if (this.#bitsetBuffer === undefined || this.#bitsetBuffer.size < needed) {
-			this.#bitsetBuffer?.destroy()
-			this.#bitsetBuffer = createPassBuffer(this.#device, needed)
-			this.#bitsetBinding = undefined
-			this.#batchPlan = undefined
-			this.#invalidateDecodePlans()
-		}
-		return this.#bitsetBuffer
-	}
-
 	// Ensures the persistent bitset buffer and binds `select.bitset` over state and bitset.
 	async #ensureBitset(words: number): Promise<{
 		readonly buffer: GPUBuffer
 		readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
 	}> {
 		const statement = await this.#prepareNamed(FORWARD_PROGRAMS.select.bitset)
-		const buffer = this.#ensureBitsetBuffer(words)
+		const buffer = this.#reserved(
+			(await this.#reserveStepBuffers('step', 0, { bitsetWords: words })).bitset,
+			'bitset',
+		)
 		const binding =
 			this.#bitsetBinding ??
 			statement.bind(
@@ -1412,9 +1355,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const statement = await this.#prepareNamed(FORWARD_PROGRAMS.select.mask)
 		const needed = 2 ** Math.ceil(Math.log2(Math.max(256, 4 * count)))
 		if (this.#maskBuffer === undefined || this.#maskBuffer.size < needed) {
-			this.#maskBuffer?.destroy()
-			this.#maskBuffer = createPassBuffer(this.#device, needed)
+			const next = await this.#allocateScoped('select', 0, (track) =>
+				track(createPassBuffer(this.#device, needed)),
+			)
+			const previous = this.#maskBuffer
+			this.#maskBuffer = next
 			this.#maskBinding = undefined
+			previous?.destroy()
 		}
 		const buffer = this.#maskBuffer
 		const binding =
@@ -1570,6 +1517,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	 * submission and one `8 * count` byte readback (`1 <= count <= PASS_ADVANCE_LIMIT`), retaining
 	 * pre-batch delta state and projected inputs for `restore` on hybrid models.
 	 *
+	 * @remarks
+	 * With compact `'F16'` or `'Q8_0'` single-sequence attention caches, falls back to the sequential
+	 * `select` loop instead of unrolling in one submission.
+	 *
 	 * @param command - The sequence, cached row count, token count, and stop check
 	 * @returns Decoded greedy token ids and their winning logits, in generation order, plus pre-batch
 	 * delta state on hybrid bases
@@ -1658,13 +1609,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const matBytes = delta === undefined ? 0 : 4 * delta.values * delta.head * delta.head
 			const deltaSnapshotBytes = deltaBlocks.length * (winBytes + matBytes)
 			const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
-			const snapshotBuf =
-				hasDelta && deltaSnapshotBytes > 0
-					? this.#ensureDeltaSnapshotBuffer(deltaSnapshotBytes)
-					: undefined
-			const roundBuf = hasDelta ? this.#ensureRoundBuffer(count) : undefined
+			const { snapshot: snapshotBuf, round: roundBuf } = await this.#reserveStepBuffers(
+				'advance',
+				0,
+				{
+					deltaSnapshotBytes: hasDelta && deltaSnapshotBytes > 0 ? deltaSnapshotBytes : undefined,
+					roundRows: hasDelta ? count : undefined,
+				},
+			)
 			const state = this.#stateBuffer
-			const unrollBuf = this.#ensureUnrollBuffer()
+			const unrollBuf = await this.#ensureUnrollBuffer()
 			const ledger = this.#ledgerReadback()
 			const unrollBytes = 8 * count
 			const ledgerBytes = ledger[0]?.[1] ?? 0
@@ -1700,16 +1654,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					for (let s = 0; s < count; s += 1) {
 						const pos = past + s
 						for (const entry of cache.entries) {
-							if (entry.patch.kind === 'past') {
+							if (entry.patch.operation === 'past') {
 								entry.values.past = pos
-							} else if (entry.patch.kind === 'ropeCache') {
+							} else if (entry.patch.operation === 'ropeCache') {
 								entry.values.past = pos
 								entry.values.keyCache = entry.patch.baseKeyCache + pos * entry.patch.kvSpan
 								entry.values.valCache = entry.patch.baseValCache + pos * entry.patch.kvSpan
-							} else if (entry.patch.kind === 'copyDst') {
+							} else if (entry.patch.operation === 'copyDst') {
 								entry.values.destination = entry.patch.baseDst + pos * entry.patch.stride
 							} else if (
-								entry.patch.kind === 'convolve' &&
+								entry.patch.operation === 'convolve' &&
 								roundBuf !== undefined &&
 								deltaStride > 0
 							) {
@@ -1883,11 +1837,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...prepared.map((item) => (item.run.images === undefined ? 0 : 4 * item.count * dimension)),
 		)
 		if (maxRotary > 0 || needRound || maxBucketBytes > 0 || maxImageBytes > 0) {
-			await this.#scoped('prefill', 0, () => {
-				if (maxRotary > 0) this.#ensureRotaryOverrideBuffer(maxRotary)
-				if (needRound) this.#ensureRoundBuffer(maxRoundRows)
-				if (maxBucketBytes > 0) this.#reserveExpertBucketBuffer(maxBucketBytes)
-				if (maxImageBytes > 0) this.#ensureMultimodalBuffer(maxImageBytes)
+			await this.#reserveStepBuffers('prefill', 0, {
+				rotaryBytes: maxRotary > 0 ? maxRotary : undefined,
+				roundRows: needRound ? maxRoundRows : undefined,
+				bucketBytes: maxBucketBytes > 0 ? maxBucketBytes : undefined,
+				multimodalBytes: maxImageBytes > 0 ? maxImageBytes : undefined,
 			})
 		}
 		const states: Float32Array[] = []
@@ -2011,10 +1965,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const winBytes = 4 * winElems
 		const matBytes = 4 * matElems
 		const deltaSnapshotBytes = deltaBlocks.length * (winBytes + matBytes)
-		const snapshotBuf =
-			hasDelta && mark > 0 && deltaSnapshotBytes > 0
-				? this.#ensureDeltaSnapshotBuffer(deltaSnapshotBytes)
-				: undefined
 		const savedDelta: DeltaState | undefined =
 			hasDelta && mark > 0
 				? Object.freeze({
@@ -2074,22 +2024,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const ledger = this.#ledgerReadback()
 		const ledgerBytes = ledger[0]?.[1] ?? 0
 		const totalReadBytes = Math.max(4, statesBytes + count * perRowBytes + ledgerBytes)
-		const { staging, rotaryOverride, roundBuf, multimodal } = await this.#scoped(
-			'verify',
-			roundFused.passes.length,
-			() => ({
-				staging: this.#ensureScratchBuffer(totalReadBytes),
-				rotaryOverride:
-					roundStep.rotarySlice === undefined
-						? undefined
-						: this.#ensureRotaryOverrideBuffer(roundStep.rotarySlice.byteLength),
-				roundBuf: this.#ensureRoundBuffer(count),
-				multimodal:
-					roundStep.images === undefined
-						? undefined
-						: this.#ensureMultimodalBuffer(4 * count * dimension),
-			}),
-		)
+		const reserved = await this.#reserveStepBuffers('verify', roundFused.passes.length, {
+			scratchBytes: totalReadBytes,
+			rotaryBytes: roundStep.rotarySlice?.byteLength,
+			roundRows: count,
+			multimodalBytes: roundStep.images === undefined ? undefined : 4 * count * dimension,
+			deltaSnapshotBytes:
+				hasDelta && mark > 0 && deltaSnapshotBytes > 0 ? deltaSnapshotBytes : undefined,
+		})
+		const staging = this.#reserved(reserved.scratch, 'scratch')
+		const { rotary: rotaryOverride, round: roundBuf, multimodal, snapshot: snapshotBuf } = reserved
 		const packed = await this.#finishBatches(async (executions) => {
 			const state = this.#stateBuffer
 			const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
@@ -2679,8 +2623,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	/**
-	 * Drops cache rows `[keep, keep + discard)` on attention-only models through GPU buffer copy and
-	 * rotates moved key rows back by `discard` positions on the GPU.
+	 * Drops cache rows `[keep, keep + discard)` on attention-only `F32` cache models through GPU
+	 * buffer copy and rotates moved key rows back by `discard` positions on the GPU.
+	 *
+	 * @remarks
+	 * Rejects with `UNSUPPORTED` when the forward holds `'F16'` or `'Q8_0'` attention caches or any
+	 * Gated DeltaNet block.
 	 *
 	 * @param command - Kept rows, discarded rows, and total cached rows
 	 */
@@ -2734,8 +2682,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		checkDestroyed(this.#destroyed, 'The forward')
 		this.#ensureRotaryDevice(discard + 1)
 		const buffers = this.#activeBuffers()
-		const scratch = await this.#scoped('shift', rotatePasses.length, () =>
-			this.#ensureScratchBuffer(moveBytes),
+		const scratch = this.#reserved(
+			(await this.#reserveStepBuffers('shift', rotatePasses.length, { scratchBytes: moveBytes }))
+				.scratch,
+			'scratch',
 		)
 		const batch = this.#session.batch()
 		try {
@@ -2982,7 +2932,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		])
 		checkDestroyed(this.#destroyed, 'The forward')
 		const accumFloats = batchSize * 3 + batchSize + 4
-		this.#ensureScoreBuffers(accumFloats * 4, Math.max(4, count) * 4)
+		await this.#ensureScoreBuffers(accumFloats * 4, Math.max(4, count) * 4)
 		const accumBuf = this.#scoreAccumBuffer
 		const tokenBuf = this.#scoreTokenBuffer
 		if (accumBuf === undefined || tokenBuf === undefined) {
@@ -3396,42 +3346,32 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				this.#batchDeltaLayerBytes !== deltaLayerBytes ||
 				this.#batchAttnWindowSlots !== attnWindowSlots ||
 				this.#batchDeltaWindowSlots !== deltaWindowSlots)
-		const retiredFormatBuffers: GPUBuffer[] = formatMismatch
-			? [
-					...this.#batchAttnWindows.flatMap((win) => win.buffers),
-					...this.#batchDeltaWindows.flatMap((win) => win.buffers),
-				]
-			: []
-		if (formatMismatch) {
-			this.#batchAttnWindows.length = 0
-			this.#batchDeltaWindows.length = 0
-			this.#batchAttnWindowSlots = 0
-			this.#batchDeltaWindowSlots = 0
-			this.#batchAttnLayerBytes = 0
-			this.#batchDeltaLayerBytes = 0
-			this.#batchSlotCapacity = 0
-			this.#clearBatchSlots()
-		}
-		const neededSlots = this.#computeBatchSlotNeed(
-			spans,
-			spanRows,
-			prefixPageIds,
-			stamps,
-			attnCount,
-			deltaCount,
-			activeCount,
-		)
-		const retiredGrowthBuffers = this.#ensureBatchWindows(
-			neededSlots,
-			attnCount,
-			attnLayerBytes,
-			attnWindowSlots,
-			deltaCount,
-			deltaLayerBytes,
-			deltaWindowSlots,
-			batchSlotFormat,
-		)
+		const retiredBuffers: GPUBuffer[] = []
 		try {
+			const neededSlots = formatMismatch
+				? activeCount
+				: this.#computeBatchSlotNeed(
+						spans,
+						spanRows,
+						prefixPageIds,
+						stamps,
+						attnCount,
+						deltaCount,
+						activeCount,
+					)
+			for (const growthRetired of await this.#ensureBatchWindows(
+				neededSlots,
+				formatMismatch,
+				attnCount,
+				attnLayerBytes,
+				attnWindowSlots,
+				deltaCount,
+				deltaLayerBytes,
+				deltaWindowSlots,
+				batchSlotFormat,
+			)) {
+				retiredBuffers.push(growthRetired)
+			}
 			const assignment = this.#assignBatchSlots(
 				spans,
 				spanRows,
@@ -3487,8 +3427,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const deltaTableBaseOffset = activeAttnWindows.length * attnTableSliceStride
 			const totalTableBytes =
 				deltaTableBaseOffset + activeDeltaWindows.length * deltaTableSliceStride
-			const batchTableBuffer =
-				totalTableBytes > 0 ? this.#ensureBatchTableBuffer(totalTableBytes) : undefined
+			const tableResult =
+				totalTableBytes > 0 ? await this.#ensureBatchTableBuffer(totalTableBytes) : undefined
+			const batchTableBuffer = tableResult?.[0]
+			if (tableResult?.[1] !== undefined) retiredBuffers.push(tableResult[1])
 			const neededBitsetWords = Math.ceil(vocabulary / 32)
 			const readouts: Array<{
 				readonly row: number
@@ -3572,35 +3514,30 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				bucketNeeded <= Math.min(this.#limits.buffer, this.#limits.binding)
 					? bucketNeeded
 					: undefined
-			// A capacity hit on every active buffer allocates nothing, so it skips the error scope pair.
-			const fits =
-				this.#scratchBuffer !== undefined &&
-				alignOffset(Math.max(totalReadBytes, 16), 16) <= this.#scratchCapacity &&
-				(rotaryBytes === undefined ||
-					(this.#rotaryOverrideBuffer !== undefined &&
-						alignOffset(Math.max(rotaryBytes, 16), 16) <= this.#rotaryOverrideCapacity)) &&
-				(readoutBufBytes === undefined ||
-					(this.#batchReadoutBuffer !== undefined &&
-						alignOffset(Math.max(readoutBufBytes, 16), 16) <= this.#batchReadoutCapacity)) &&
-				(bucketBytes === undefined ||
-					(this.#expertBucketBuffer !== undefined && bucketBytes <= this.#expertBucketCapacity))
-			const { staging, rotaryOverride, batchReadoutBuffer, expertBucketBuffer } = fits
-				? this.#reserveBuffers(totalReadBytes, rotaryBytes, readoutBufBytes, bucketBytes)
-				: await this.#scoped('step', 0, () =>
-						this.#reserveBuffers(totalReadBytes, rotaryBytes, readoutBufBytes, bucketBytes),
-					)
 			const hasImages = spans.some((span) =>
 				span.entries.some((entry) => typeof entry !== 'number'),
 			)
 			const placed = hasImages
 				? spans.map((span, index) => this.#placeImages(span.entries, 0, spanRows[index] ?? 0))
 				: []
-			const multimodal = hasImages
-				? await this.#scoped('step', 0, () => this.#ensureMultimodalBuffer(4 * total * dimension))
-				: undefined
 			const bitsetWordsTotal = bitsetReadoutCount * neededBitsetWords
-			const bitsetBuffer =
-				bitsetWordsTotal > 0 ? this.#ensureBitsetBuffer(bitsetWordsTotal) : undefined
+			// One reservation covers every step buffer; a capacity hit on all of them skips the error scope pair.
+			const reserved = await this.#reserveStepBuffers('step', 0, {
+				scratchBytes: totalReadBytes,
+				rotaryBytes,
+				readoutBytes: readoutBufBytes,
+				bucketBytes,
+				multimodalBytes: hasImages ? 4 * total * dimension : undefined,
+				bitsetWords: bitsetWordsTotal > 0 ? bitsetWordsTotal : undefined,
+			})
+			const staging = this.#reserved(reserved.scratch, 'scratch')
+			const {
+				rotary: rotaryOverride,
+				readout: batchReadoutBuffer,
+				bucket: expertBucketBuffer,
+				multimodal,
+				bitset: bitsetBuffer,
+			} = reserved
 			const packedBitsets =
 				bitsetWordsTotal > 0 ? this.#reserveBitsetUpload(bitsetWordsTotal) : undefined
 			if (packedBitsets !== undefined) {
@@ -3958,10 +3895,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			check()
 			return selections === undefined ? { logits } : { logits, selections }
 		} finally {
-			if (retiredGrowthBuffers.length > 0 || retiredFormatBuffers.length > 0) {
+			if (retiredBuffers.length > 0) {
 				await this.#device.queue.onSubmittedWorkDone().catch(() => undefined)
-				for (const retired of retiredGrowthBuffers) retired.destroy()
-				for (const retired of retiredFormatBuffers) retired.destroy()
+				for (const retired of retiredBuffers) retired.destroy()
 			}
 		}
 	}
@@ -4526,18 +4462,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
-	// Ensures the lazy multimodal buffer holds at least `byteLength` bytes of image rows.
-	#ensureMultimodalBuffer(byteLength: number): GPUBuffer {
-		const needed = alignOffset(Math.max(byteLength, 16), 16)
-		if (this.#multimodalBuffer !== undefined && needed <= this.#multimodalCapacity) {
-			return this.#multimodalBuffer
-		}
-		this.#multimodalBuffer?.destroy()
-		this.#multimodalBuffer = createPassBuffer(this.#device, needed)
-		this.#multimodalCapacity = needed
-		return this.#multimodalBuffer
-	}
-
 	// Grows the host `Float64` rotary table lazily in power-of-two chunks up to `context.limit`
 	// with 0-ULP identical `Math.cos`/`Math.sin` values.
 	#ensureRotaryTable(needed: number): void {
@@ -4702,134 +4626,330 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return { buffer: 0, offset: 0, size: this.#stateLayout.length }
 	}
 
-	// Ensures the persistent copy scratch buffer holds at least `byteLength` bytes, growing lazily, and
-	// refuses with DEVICE a size past the device's buffer limit.
-	#ensureScratchBuffer(byteLength: number): GPUBuffer {
-		const needed = alignOffset(Math.max(byteLength, 16), 16)
-		if (this.#scratchBuffer !== undefined && needed <= this.#scratchCapacity) {
-			return this.#scratchBuffer
-		}
-		if (needed > this.#limits.buffer) {
-			throw new InferError(
-				`A graphics forward scratch buffer of ${needed} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
-				{ code: 'DEVICE', context: { bytes: needed, buffer: this.#limits.buffer } },
+	// Allocates buffers inside one awaited error scope pair and destroys every buffer `allocate` tracked
+	// when the callback throws or the device refuses the allocation, so a failed growth leaves nothing staged.
+	async #allocateScoped<T>(
+		stage: string,
+		dispatches: number,
+		allocate: (track: (buffer: GPUBuffer) => GPUBuffer) => T,
+	): Promise<T> {
+		const staged: GPUBuffer[] = []
+		try {
+			return await this.#scoped(stage, dispatches, () =>
+				allocate((buffer) => {
+					staged.push(buffer)
+					return buffer
+				}),
 			)
+		} catch (cause) {
+			for (const buffer of staged) buffer.destroy()
+			throw cause
 		}
-		this.#scratchBuffer?.destroy()
-		this.#scratchBuffer = this.#device.createBuffer({
-			size: needed,
-			usage: WGSL_USAGE.source | WGSL_USAGE.destination,
-		})
-		this.#scratchCapacity = needed
-		this.#batchPlan = undefined
-		return this.#scratchBuffer
 	}
 
-	// Ensures optional lazy buffers for GPU `score` strip-mined loss accumulation.
-	#ensureScoreBuffers(accumBytes: number, tokenBytes: number): void {
+	// Ensures optional lazy buffers for GPU `score` strip-mined loss accumulation, committing each grown
+	// buffer and retiring its predecessor only after the awaited allocation scope resolves cleanly.
+	async #ensureScoreBuffers(accumBytes: number, tokenBytes: number): Promise<void> {
 		const aNeed = alignOffset(Math.max(accumBytes, 16), 16)
-		if (this.#scoreAccumBuffer === undefined || aNeed > this.#scoreAccumCapacity) {
-			this.#scoreAccumBuffer?.destroy()
-			this.#scoreAccumBuffer = createPassBuffer(this.#device, aNeed)
-			this.#scoreAccumCapacity = aNeed
-		}
 		const tNeed = alignOffset(Math.max(tokenBytes, 16), 16)
-		if (this.#scoreTokenBuffer === undefined || tNeed > this.#scoreTokenCapacity) {
-			this.#scoreTokenBuffer?.destroy()
-			this.#scoreTokenBuffer = createPassBuffer(this.#device, tNeed)
+		const needAccum = this.#scoreAccumBuffer === undefined || aNeed > this.#scoreAccumCapacity
+		const needToken = this.#scoreTokenBuffer === undefined || tNeed > this.#scoreTokenCapacity
+		if (!needAccum && !needToken) return
+		const grown = await this.#allocateScoped('score', 0, (track) => ({
+			accum: needAccum ? track(createPassBuffer(this.#device, aNeed)) : undefined,
+			token: needToken ? track(createPassBuffer(this.#device, tNeed)) : undefined,
+		}))
+		if (grown.accum !== undefined) {
+			const previousAccum = this.#scoreAccumBuffer
+			this.#scoreAccumBuffer = grown.accum
+			this.#scoreAccumCapacity = aNeed
+			previousAccum?.destroy()
+		}
+		if (grown.token !== undefined) {
+			const previousToken = this.#scoreTokenBuffer
+			this.#scoreTokenBuffer = grown.token
 			this.#scoreTokenCapacity = tNeed
+			previousToken?.destroy()
 		}
 	}
 
-	// Ensures optional lazy buffer for multimodal per-pass rotary angles.
-	#ensureRotaryOverrideBuffer(byteLength: number): GPUBuffer {
-		const needed = alignOffset(Math.max(byteLength, 16), 16)
-		if (this.#rotaryOverrideBuffer !== undefined && needed <= this.#rotaryOverrideCapacity) {
-			return this.#rotaryOverrideBuffer
+	// Refuses with DEVICE when a reservation that named a buffer returned none.
+	#reserved(buffer: GPUBuffer | undefined, name: string): GPUBuffer {
+		if (buffer === undefined) {
+			throw new InferError(`A graphics forward step reserved no ${name} buffer.`, {
+				code: 'DEVICE',
+				context: { buffer: name },
+			})
 		}
-		this.#rotaryOverrideBuffer?.destroy()
-		this.#rotaryOverrideBuffer = createPassBuffer(this.#device, needed)
-		this.#rotaryOverrideCapacity = needed
-		this.#batchPlan = undefined
-		return this.#rotaryOverrideBuffer
+		return buffer
 	}
 
-	// Reserves the batch step's copy scratch buffer plus the rotary override, multi-row readout, and
-	// expert bucket buffers when their byte sizes are present.
-	#reserveBuffers(
-		scratchBytes: number,
-		rotaryBytes: number | undefined,
-		readoutBytes: number | undefined,
-		bucketBytes: number | undefined,
-	): {
-		readonly staging: GPUBuffer
-		readonly rotaryOverride: GPUBuffer | undefined
-		readonly batchReadoutBuffer: GPUBuffer | undefined
-		readonly expertBucketBuffer: GPUBuffer | undefined
-	} {
-		return {
-			staging: this.#ensureScratchBuffer(scratchBytes),
-			rotaryOverride:
-				rotaryBytes === undefined ? undefined : this.#ensureRotaryOverrideBuffer(rotaryBytes),
-			batchReadoutBuffer:
-				readoutBytes === undefined ? undefined : this.#ensureBatchReadoutBuffer(readoutBytes),
-			expertBucketBuffer:
-				bucketBytes === undefined ? undefined : this.#reserveExpertBucketBuffer(bucketBytes),
-		}
-	}
-
-	// Holds the lazy GPU buffer storing pre-conv delta projections during `verify` rounds, growing
-	// it to hold at least `count` rows per delta block and at least the 3 rows a hybrid base starts at.
-	#ensureRoundBuffer(count: number): GPUBuffer | undefined {
-		const delta = this.#context.architecture.delta
+	// Reserves the step buffers `needs` names: validates every requested size against the device limits
+	// before any allocation, returns the live buffers untouched on a capacity hit, and otherwise
+	// allocates only the buffers that must grow inside one awaited error scope pair. The grown buffers
+	// commit and their predecessors retire only after that scope resolves cleanly, so a refused
+	// allocation leaves every live buffer in place.
+	async #reserveStepBuffers(
+		stage: string,
+		dispatches: number,
+		needs: {
+			readonly scratchBytes?: number | undefined
+			readonly rotaryBytes?: number | undefined
+			readonly readoutBytes?: number | undefined
+			readonly bucketBytes?: number | undefined
+			readonly multimodalBytes?: number | undefined
+			readonly roundRows?: number | undefined
+			readonly deltaSnapshotBytes?: number | undefined
+			readonly bitsetWords?: number | undefined
+		},
+	): Promise<{
+		readonly scratch: GPUBuffer | undefined
+		readonly rotary: GPUBuffer | undefined
+		readonly readout: GPUBuffer | undefined
+		readonly bucket: GPUBuffer | undefined
+		readonly multimodal: GPUBuffer | undefined
+		readonly round: GPUBuffer | undefined
+		readonly snapshot: GPUBuffer | undefined
+		readonly bitset: GPUBuffer | undefined
+	}> {
+		const { buffer: bufferLimit, binding: bindingLimit } = this.#limits
+		const { delta } = this.#context.architecture
 		const deltaCount = this.#deltaCaches().length
-		if (delta === undefined || deltaCount === 0) return undefined
-		const neededRows = Math.max(3, count)
-		if (this.#roundBuffer !== undefined && neededRows <= this.#roundCapacityRows) {
-			return this.#roundBuffer
-		}
-		const bytes = 4 * deltaCount * neededRows * computeDeltaProjection(delta)
-		if (bytes > this.#limits.buffer) {
+		const scratch =
+			needs.scratchBytes === undefined
+				? undefined
+				: alignOffset(Math.max(needs.scratchBytes, 16), 16)
+		const rotary =
+			needs.rotaryBytes === undefined ? undefined : alignOffset(Math.max(needs.rotaryBytes, 16), 16)
+		const readout =
+			needs.readoutBytes === undefined
+				? undefined
+				: alignOffset(Math.max(needs.readoutBytes, 16), 16)
+		const bucket =
+			needs.bucketBytes === undefined ? undefined : alignOffset(Math.max(needs.bucketBytes, 16), 16)
+		const multimodal =
+			needs.multimodalBytes === undefined
+				? undefined
+				: alignOffset(Math.max(needs.multimodalBytes, 16), 16)
+		const snapshot =
+			needs.deltaSnapshotBytes === undefined
+				? undefined
+				: alignOffset(Math.max(needs.deltaSnapshotBytes, 16), 16)
+		const bitset =
+			needs.bitsetWords === undefined
+				? undefined
+				: 2 ** Math.ceil(Math.log2(Math.max(256, 4 * needs.bitsetWords)))
+		const rows =
+			needs.roundRows !== undefined && delta !== undefined && deltaCount > 0
+				? Math.max(3, needs.roundRows)
+				: undefined
+		const roundBytes =
+			rows === undefined || delta === undefined
+				? undefined
+				: 4 * deltaCount * rows * computeDeltaProjection(delta)
+		if (scratch !== undefined && scratch > bufferLimit) {
 			throw new InferError(
-				`A graphics forward verification round buffer of ${bytes} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
-				{ code: 'DEVICE', context: { bytes, buffer: this.#limits.buffer } },
+				`A graphics forward scratch buffer of ${scratch} bytes passes the device's buffer limit of ${bufferLimit}.`,
+				{ code: 'DEVICE', context: { bytes: scratch, buffer: bufferLimit } },
 			)
 		}
-		this.#roundBuffer?.destroy()
-		this.#roundBuffer = createPassBuffer(this.#device, bytes)
-		this.#roundCapacityRows = neededRows
-		return this.#roundBuffer
-	}
-
-	// Ensures persistent GPU VRAM delta snapshot buffer for zero-PCIe `verify` / `restore`.
-	#ensureDeltaSnapshotBuffer(byteLength: number): GPUBuffer {
-		const needed = alignOffset(Math.max(byteLength, 16), 16)
-		if (this.#deltaSnapshotBuffer !== undefined && needed <= this.#deltaSnapshotBytes) {
-			return this.#deltaSnapshotBuffer
-		}
-		if (needed > this.#limits.buffer) {
+		if (readout !== undefined && (readout > bufferLimit || readout > bindingLimit)) {
 			throw new InferError(
-				`A graphics forward delta snapshot buffer of ${needed} bytes passes the device's buffer limit of ${this.#limits.buffer}.`,
-				{ code: 'DEVICE', context: { bytes: needed, buffer: this.#limits.buffer } },
+				`A graphics forward batch readout buffer of ${readout} bytes passes the device's limits of ${bufferLimit} and ${bindingLimit}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: readout, buffer: bufferLimit, binding: bindingLimit },
+				},
 			)
 		}
-		this.#deltaSnapshotBuffer?.destroy()
-		this.#deltaSnapshotBuffer = this.#device.createBuffer({
-			size: needed,
-			usage: WGSL_USAGE.source | WGSL_USAGE.destination,
-		})
-		this.#deltaSnapshotBytes = needed
-		return this.#deltaSnapshotBuffer
+		if (bucket !== undefined && (bucket > bufferLimit || bucket > bindingLimit)) {
+			throw new InferError(
+				`A graphics forward expert bucket buffer of ${bucket} bytes passes the device's limits of ${bufferLimit} and ${bindingLimit}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: bucket, buffer: bufferLimit, binding: bindingLimit },
+				},
+			)
+		}
+		if (roundBytes !== undefined && roundBytes > bufferLimit) {
+			throw new InferError(
+				`A graphics forward verification round buffer of ${roundBytes} bytes passes the device's buffer limit of ${bufferLimit}.`,
+				{ code: 'DEVICE', context: { bytes: roundBytes, buffer: bufferLimit } },
+			)
+		}
+		if (snapshot !== undefined && snapshot > bufferLimit) {
+			throw new InferError(
+				`A graphics forward delta snapshot buffer of ${snapshot} bytes passes the device's buffer limit of ${bufferLimit}.`,
+				{ code: 'DEVICE', context: { bytes: snapshot, buffer: bufferLimit } },
+			)
+		}
+		if (bitset !== undefined && (bitset > bufferLimit || bitset > bindingLimit)) {
+			throw new InferError(
+				`A graphics forward bitset buffer of ${bitset} bytes passes the device's limits of ${bufferLimit} and ${bindingLimit}.`,
+				{
+					code: 'DEVICE',
+					context: { bytes: bitset, buffer: bufferLimit, binding: bindingLimit },
+				},
+			)
+		}
+		const grow = {
+			scratch:
+				scratch !== undefined &&
+				(this.#scratchBuffer === undefined || scratch > this.#scratchCapacity)
+					? scratch
+					: undefined,
+			rotary:
+				rotary !== undefined &&
+				(this.#rotaryOverrideBuffer === undefined || rotary > this.#rotaryOverrideCapacity)
+					? rotary
+					: undefined,
+			readout:
+				readout !== undefined &&
+				(this.#batchReadoutBuffer === undefined || readout > this.#batchReadoutCapacity)
+					? readout
+					: undefined,
+			bucket:
+				bucket !== undefined &&
+				(this.#expertBucketBuffer === undefined || bucket > this.#expertBucketCapacity)
+					? bucket
+					: undefined,
+			multimodal:
+				multimodal !== undefined &&
+				(this.#multimodalBuffer === undefined || multimodal > this.#multimodalCapacity)
+					? multimodal
+					: undefined,
+			round:
+				rows !== undefined && (this.#roundBuffer === undefined || rows > this.#roundCapacityRows)
+					? roundBytes
+					: undefined,
+			snapshot:
+				snapshot !== undefined &&
+				(this.#deltaSnapshotBuffer === undefined || snapshot > this.#deltaSnapshotBytes)
+					? snapshot
+					: undefined,
+			bitset:
+				bitset !== undefined &&
+				(this.#bitsetBuffer === undefined || this.#bitsetBuffer.size < bitset)
+					? bitset
+					: undefined,
+		}
+		if (Object.values(grow).some((bytes) => bytes !== undefined)) {
+			const grown = await this.#allocateScoped(stage, dispatches, (track) => ({
+				scratch:
+					grow.scratch === undefined
+						? undefined
+						: track(
+								this.#device.createBuffer({
+									size: grow.scratch,
+									usage: WGSL_USAGE.source | WGSL_USAGE.destination,
+								}),
+							),
+				rotary:
+					grow.rotary === undefined
+						? undefined
+						: track(createPassBuffer(this.#device, grow.rotary)),
+				readout:
+					grow.readout === undefined
+						? undefined
+						: track(createPassBuffer(this.#device, grow.readout)),
+				bucket:
+					grow.bucket === undefined
+						? undefined
+						: track(createPassBuffer(this.#device, grow.bucket)),
+				multimodal:
+					grow.multimodal === undefined
+						? undefined
+						: track(createPassBuffer(this.#device, grow.multimodal)),
+				round:
+					grow.round === undefined ? undefined : track(createPassBuffer(this.#device, grow.round)),
+				snapshot:
+					grow.snapshot === undefined
+						? undefined
+						: track(
+								this.#device.createBuffer({
+									size: grow.snapshot,
+									usage: WGSL_USAGE.source | WGSL_USAGE.destination,
+								}),
+							),
+				bitset:
+					grow.bitset === undefined
+						? undefined
+						: track(createPassBuffer(this.#device, grow.bitset)),
+			}))
+			const retired: Array<GPUBuffer | undefined> = []
+			if (grown.scratch !== undefined && grow.scratch !== undefined) {
+				retired.push(this.#scratchBuffer)
+				this.#scratchBuffer = grown.scratch
+				this.#scratchCapacity = grow.scratch
+			}
+			if (grown.rotary !== undefined && grow.rotary !== undefined) {
+				retired.push(this.#rotaryOverrideBuffer)
+				this.#rotaryOverrideBuffer = grown.rotary
+				this.#rotaryOverrideCapacity = grow.rotary
+			}
+			if (grown.readout !== undefined && grow.readout !== undefined) {
+				retired.push(this.#batchReadoutBuffer)
+				this.#batchReadoutBuffer = grown.readout
+				this.#batchReadoutCapacity = grow.readout
+			}
+			if (grown.bucket !== undefined && grow.bucket !== undefined) {
+				retired.push(this.#expertBucketBuffer)
+				this.#expertBucketBuffer = grown.bucket
+				this.#expertBucketCapacity = grow.bucket
+			}
+			if (grown.multimodal !== undefined && grow.multimodal !== undefined) {
+				retired.push(this.#multimodalBuffer)
+				this.#multimodalBuffer = grown.multimodal
+				this.#multimodalCapacity = grow.multimodal
+			}
+			if (grown.round !== undefined && rows !== undefined) {
+				retired.push(this.#roundBuffer)
+				this.#roundBuffer = grown.round
+				this.#roundCapacityRows = rows
+			}
+			if (grown.snapshot !== undefined && grow.snapshot !== undefined) {
+				retired.push(this.#deltaSnapshotBuffer)
+				this.#deltaSnapshotBuffer = grown.snapshot
+				this.#deltaSnapshotBytes = grow.snapshot
+			}
+			if (grown.bitset !== undefined) {
+				retired.push(this.#bitsetBuffer)
+				this.#bitsetBuffer = grown.bitset
+				this.#bitsetBinding = undefined
+				this.#invalidateDecodePlans()
+			}
+			if (
+				grown.scratch !== undefined ||
+				grown.rotary !== undefined ||
+				grown.readout !== undefined ||
+				grown.bucket !== undefined ||
+				grown.bitset !== undefined
+			) {
+				this.#batchPlan = undefined
+			}
+			for (const buffer of retired) buffer?.destroy()
+		}
+		return {
+			scratch: scratch === undefined ? undefined : this.#scratchBuffer,
+			rotary: rotary === undefined ? undefined : this.#rotaryOverrideBuffer,
+			readout: readout === undefined ? undefined : this.#batchReadoutBuffer,
+			bucket: bucket === undefined ? undefined : this.#expertBucketBuffer,
+			multimodal: multimodal === undefined ? undefined : this.#multimodalBuffer,
+			round: rows === undefined ? undefined : this.#roundBuffer,
+			snapshot: snapshot === undefined ? undefined : this.#deltaSnapshotBuffer,
+			bitset: bitset === undefined ? undefined : this.#bitsetBuffer,
+		}
 	}
 
-	// Ensures persistent `PASS_ADVANCE_LIMIT * 8` byte buffer for unrolled greedy `advance` winners.
-	#ensureUnrollBuffer(): GPUBuffer {
+	// Ensures persistent `PASS_ADVANCE_LIMIT * 8` byte buffer for unrolled greedy `advance` winners,
+	// committing it only after the awaited allocation scope resolves cleanly.
+	async #ensureUnrollBuffer(): Promise<GPUBuffer> {
 		if (this.#unrollBuffer !== undefined) return this.#unrollBuffer
-		this.#unrollBuffer = createPassBuffer(
-			this.#device,
-			alignOffset(Math.max(16, 8 * PASS_ADVANCE_LIMIT), 16),
+		const next = await this.#allocateScoped('advance', 0, (track) =>
+			track(createPassBuffer(this.#device, alignOffset(Math.max(16, 8 * PASS_ADVANCE_LIMIT), 16))),
 		)
-		return this.#unrollBuffer
+		this.#unrollBuffer = next
+		return next
 	}
 
 	// Lazily prepares and caches `copy.slot` + `copy.main` bindings for multi-step greedy `advance`.
@@ -4850,7 +4970,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			return this.#decodeUnroll
 		}
 		const { normed } = this.#stateLayout
-		const unrollBuf = this.#ensureUnrollBuffer()
+		const unrollBuf = await this.#ensureUnrollBuffer()
 		const baseBuffers = this.#activeBuffers()
 		const slotBind: PassBinding = {
 			buffer: baseBuffers.length,
@@ -5424,19 +5544,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			readonly values: Record<string, number>
 			readonly groups: readonly [number, number, number]
 			readonly patch:
-				| { readonly kind: 'none' }
-				| { readonly kind: 'past' }
-				| { readonly kind: 'attendSlotsPast' }
+				| { readonly operation: 'none' }
+				| { readonly operation: 'past' }
+				| { readonly operation: 'attendSlotsPast' }
 				| {
-						readonly kind: 'ropeCache'
+						readonly operation: 'ropeCache'
 						readonly baseKeyCache: number
 						readonly baseValCache: number
 						readonly kvSpan: number
 				  }
-				| { readonly kind: 'copyDst'; readonly baseDst: number; readonly stride: number }
-				| { readonly kind: 'convolve'; readonly index: number }
+				| { readonly operation: 'copyDst'; readonly baseDst: number; readonly stride: number }
+				| { readonly operation: 'convolve'; readonly index: number }
 				| {
-						readonly kind: 'bitset'
+						readonly operation: 'bitset'
 						readonly v0: number
 						readonly rows: number
 						readonly mainBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
@@ -5458,7 +5578,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}> {
 		const { layers, groups: kvHeads, head } = this.#context.architecture
 		const bitsetBuf = useBitsetReadout
-			? this.#ensureBitsetBuffer(this.#computeBitsetBufferWords())
+			? (
+					await this.#reserveStepBuffers('step', 0, {
+						bitsetWords: this.#computeBitsetBufferWords(),
+					})
+				).bitset
 			: undefined
 		const key = this.#epoch * 32 + ((count << 1) | (useBitsetReadout ? 1 : 0))
 		const hit = this.#plans.get(key)
@@ -5520,7 +5644,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					values,
 					groups: pass.groups,
 					patch: {
-						kind: 'bitset' as const,
+						operation: 'bitset' as const,
 						v0: pass.parameters[6] ?? 0,
 						rows: pass.parameters[2] ?? 0,
 						mainBinding: binding,
@@ -5536,7 +5660,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					values,
 					groups: pass.groups,
 					patch: {
-						kind: 'ropeCache' as const,
+						operation: 'ropeCache' as const,
 						baseKeyCache: (pass.parameters[13] ?? 0) - kvSpan,
 						baseValCache: (pass.parameters[14] ?? 0) - kvSpan,
 						kvSpan,
@@ -5544,7 +5668,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				}
 			}
 			if (pass.program === 'rotate') {
-				return { binding, values, groups: pass.groups, patch: { kind: 'past' as const } }
+				return { binding, values, groups: pass.groups, patch: { operation: 'past' as const } }
 			}
 			if (pass.program === 'attend') {
 				return {
@@ -5553,13 +5677,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					groups: pass.groups,
 					patch:
 						(pass.parameters[15] ?? 0) > 0
-							? { kind: 'attendSlotsPast' as const }
-							: { kind: 'past' as const },
+							? { operation: 'attendSlotsPast' as const }
+							: { operation: 'past' as const },
 				}
 			}
 			if (pass.program === 'copy') {
 				if ((pass.parameters[6] ?? 0) > 0) {
-					return { binding, values, groups: pass.groups, patch: { kind: 'none' as const } }
+					return { binding, values, groups: pass.groups, patch: { operation: 'none' as const } }
 				}
 				const dst = pass.parameters[2] ?? 0
 				const width = pass.parameters[5] ?? 0
@@ -5578,7 +5702,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						binding,
 						values,
 						groups: pass.groups,
-						patch: { kind: 'copyDst' as const, baseDst: dst - width, stride: width },
+						patch: { operation: 'copyDst' as const, baseDst: dst - width, stride: width },
 					}
 				}
 			}
@@ -5588,12 +5712,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					values,
 					groups: pass.groups,
 					patch: {
-						kind: 'convolve' as const,
+						operation: 'convolve' as const,
 						index: fused.slice(0, index).filter((item) => item.program === 'convolve').length,
 					},
 				}
 			}
-			return { binding, values, groups: pass.groups, patch: { kind: 'none' as const } }
+			return { binding, values, groups: pass.groups, patch: { operation: 'none' as const } }
 		})
 		const built = {
 			bitsetFused,
@@ -5714,7 +5838,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...ledger,
 		]
 		const bitsetSlices = cache.entries.flatMap((entry) =>
-			entry.patch.kind === 'bitset' ? [{ v0: entry.patch.v0, rows: entry.patch.rows }] : [],
+			entry.patch.operation === 'bitset' ? [{ v0: entry.patch.v0, rows: entry.patch.rows }] : [],
 		)
 		const packedBitset =
 			bitset !== undefined && cache.bitsetFused && bitsetSlices.length > 0
@@ -5739,17 +5863,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				for (let index = 0; index < cache.entries.length; index += 1) {
 					const entry = cache.entries[index]
 					if (entry === undefined) continue
-					if (entry.patch.kind === 'past') {
+					if (entry.patch.operation === 'past') {
 						entry.values.past = past
-					} else if (entry.patch.kind === 'attendSlotsPast') {
+					} else if (entry.patch.operation === 'attendSlotsPast') {
 						entry.values.past = past + count
-					} else if (entry.patch.kind === 'ropeCache') {
+					} else if (entry.patch.operation === 'ropeCache') {
 						entry.values.past = past
 						entry.values.keyCache = entry.patch.baseKeyCache + past * entry.patch.kvSpan
 						entry.values.valCache = entry.patch.baseValCache + past * entry.patch.kvSpan
-					} else if (entry.patch.kind === 'copyDst') {
+					} else if (entry.patch.operation === 'copyDst') {
 						entry.values.destination = entry.patch.baseDst + past * entry.patch.stride
-					} else if (entry.patch.kind === 'bitset') {
+					} else if (entry.patch.operation === 'bitset') {
 						const bitsetPlan = packedBitset?.plans[bitsetIdx]
 						bitsetIdx += 1
 						if (bitsetPlan !== undefined && bitsetPlan.compact) {
@@ -6027,29 +6151,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return { passes: output, bucketBytes: peakBytes[0] ?? 0 }
 	}
 
-	// Reserves the lazily grown GPU buffer the `expertBucket` pass writes its tile table and sorted
-	// items into, keeping the buffer while it holds `byteLength` bytes and replacing it past that.
-	#reserveExpertBucketBuffer(byteLength: number): GPUBuffer {
-		const needed = alignOffset(Math.max(byteLength, 16), 16)
-		if (this.#expertBucketBuffer !== undefined && needed <= this.#expertBucketCapacity) {
-			return this.#expertBucketBuffer
-		}
-		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
-			throw new InferError(
-				`A graphics forward expert bucket buffer of ${needed} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
-				{
-					code: 'DEVICE',
-					context: { bytes: needed, buffer: this.#limits.buffer, binding: this.#limits.binding },
-				},
-			)
-		}
-		this.#expertBucketBuffer?.destroy()
-		this.#expertBucketBuffer = createPassBuffer(this.#device, needed)
-		this.#expertBucketCapacity = needed
-		this.#batchPlan = undefined
-		return this.#expertBucketBuffer
-	}
-
 	// Runs steps + readout and reads back one contiguous byte range from buffer 0.
 	async #run(
 		steps: ReadonlyArray<{
@@ -6167,11 +6268,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const batch = this.#session.batch()
 		try {
 			tail?.uploads?.(batch)
-			// One reservation at the largest need keeps every run's encoded bucket window on one buffer.
-			const expertBucket =
-				maxBucketBytes > 0 ? this.#reserveExpertBucketBuffer(maxBucketBytes) : undefined
-			// One reservation at the largest need keeps every run's image rows on one buffer.
-			const multimodal = imageBytes > 0 ? this.#ensureMultimodalBuffer(imageBytes) : undefined
+			// #submit and #prefill reserved the largest need, keeping every run's windows on one buffer.
+			const expertBucket = maxBucketBytes > 0 ? this.#expertBucketBuffer : undefined
+			const multimodal = imageBytes > 0 ? this.#multimodalBuffer : undefined
 			for (const [index, run] of runs.entries()) {
 				const { ids, images, rotarySlice, passes, statements, counts, keepDeltaRound } = run
 				if (index > 0) {
@@ -6179,10 +6278,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					check()
 					checkDestroyed(this.#destroyed, 'The forward')
 				}
-				const rotaryOverride =
-					rotarySlice === undefined
-						? undefined
-						: this.#ensureRotaryOverrideBuffer(rotarySlice.byteLength)
+				const rotaryOverride = rotarySlice === undefined ? undefined : this.#rotaryOverrideBuffer
 				if (rotaryOverride !== undefined && rotarySlice !== undefined) {
 					batch.write({ buffer: rotaryOverride }, rotarySlice)
 				}
@@ -6198,8 +6294,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				}
 				if (index === 0) this.#clearLedger(batch)
 				const roundRowCount = ids?.length ?? 0
-				const roundBuf =
-					keepDeltaRound === true ? this.#ensureRoundBuffer(roundRowCount) : undefined
+				const roundBuf = keepDeltaRound === true ? this.#roundBuffer : undefined
 				const groups = counts.length > 0 ? counts : index === last ? [0] : []
 				const groupPlans = groups.reduce<{
 					readonly start: number
@@ -6298,6 +6393,27 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		},
 	): Promise<ArrayBuffer> {
 		const dispatches = runs.reduce((sum, run) => sum + run.passes.length, 0)
+		const { dimension } = this.#context.architecture
+		const maxBucketBytes = Math.max(0, ...runs.map((run) => run.bucketBytes ?? 0))
+		const maxImageBytes = Math.max(
+			0,
+			...runs.map((run) => (run.images === undefined ? 0 : 4 * dimension * (run.ids ?? []).length)),
+		)
+		const needRotary = runs.some((run) => run.rotarySlice !== undefined)
+		const maxRotary = Math.max(0, ...runs.map((run) => run.rotarySlice?.byteLength ?? 0))
+		const needRound = runs.some((run) => run.keepDeltaRound === true)
+		const maxRoundRows = Math.max(
+			0,
+			...runs.map((run) => (run.keepDeltaRound === true ? (run.ids?.length ?? 0) : 0)),
+		)
+		if (needRotary || needRound || maxBucketBytes > 0 || maxImageBytes > 0) {
+			await this.#reserveStepBuffers('forward', dispatches, {
+				rotaryBytes: needRotary ? maxRotary : undefined,
+				roundRows: needRound ? maxRoundRows : undefined,
+				bucketBytes: maxBucketBytes > 0 ? maxBucketBytes : undefined,
+				multimodalBytes: maxImageBytes > 0 ? maxImageBytes : undefined,
+			})
+		}
 		return this.#finishBatches(async (executions) => {
 			const { settled, read } = await this.#scoped('forward', dispatches, () => {
 				const launched = this.#launchRuns(runs, readbacks, check, tail)
@@ -6673,33 +6789,30 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 
 	// Packs one layer-major batch slot window of `slots` slots across `layerCount` layers into bank
 	// buffers capped at `min(PASS_BANK_CAP, limits.buffer)` with `limits.alignment`-aligned slices.
-	#allocateBatchWindow(
-		slots: number,
-		layerCount: number,
-		layerBytes: number,
-	): {
-		readonly slots: number
-		readonly buffers: readonly GPUBuffer[]
-		readonly layers: ReadonlyArray<{
-			readonly buffer: GPUBuffer
-			readonly offset: number
-			readonly size: number
-		}>
-	} {
+	#allocateBatchWindow(slots: number, layerCount: number, layerBytes: number): BatchWindow {
 		const sliceBytes = slots * layerBytes
 		const bankCap = Math.min(PASS_BANK_CAP, this.#limits.buffer)
 		const alignment = this.#limits.alignment
-		const bankSizes: number[] = []
-		const placements: Array<{ readonly bankIndex: number; readonly offset: number }> = []
-		for (let layer = 0; layer < layerCount; layer += 1) {
-			const tail = bankSizes.at(-1)
-			const aligned = tail === undefined ? 0 : alignOffset(tail, alignment)
-			const joined = tail !== undefined && aligned + sliceBytes <= bankCap
-			const offset = joined ? aligned : 0
-			const bankIndex = joined ? bankSizes.length - 1 : bankSizes.length
-			bankSizes[bankIndex] = offset + sliceBytes
-			placements.push({ bankIndex, offset })
-		}
+		const { bankSizes, placements } = Array.from({ length: layerCount }).reduce<{
+			readonly bankSizes: readonly number[]
+			readonly placements: ReadonlyArray<{ readonly bankIndex: number; readonly offset: number }>
+		}>(
+			(acc) => {
+				const tail = acc.bankSizes.at(-1)
+				const aligned = tail === undefined ? 0 : alignOffset(tail, alignment)
+				const joined = tail !== undefined && aligned + sliceBytes <= bankCap
+				const offset = joined ? aligned : 0
+				const bankIndex = joined ? acc.bankSizes.length - 1 : acc.bankSizes.length
+				const nextSizes = joined
+					? [...acc.bankSizes.slice(0, -1), offset + sliceBytes]
+					: [...acc.bankSizes, offset + sliceBytes]
+				return {
+					bankSizes: nextSizes,
+					placements: [...acc.placements, { bankIndex, offset }],
+				}
+			},
+			{ bankSizes: [], placements: [] },
+		)
 		const buffers: GPUBuffer[] = []
 		try {
 			for (const size of bankSizes) {
@@ -6722,11 +6835,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return { slots, buffers, layers }
 	}
 
-	// Lazily grows layer-major banked attention and delta slot windows to hold `neededSlots` slots,
-	// keeping earlier full windows immutable (zero copies) and copying only a partially-filled tail
-	// window per layer into its replacement.
-	#ensureBatchWindows(
+	// Lazily grows layer-major banked attention and delta slot windows to hold `neededSlots` slots
+	// under awaited WebGPU error scopes, keeping earlier live windows and warm slot metadata intact
+	// if any allocation or copy fails asynchronously with OOM.
+	async #ensureBatchWindows(
 		neededSlots: number,
+		formatMismatch: boolean,
 		attnCount: number,
 		attnLayerBytes: number,
 		attnWindowSlots: number,
@@ -6734,29 +6848,29 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		deltaLayerBytes: number,
 		deltaWindowSlots: number,
 		batchSlotFormat: CacheFormat,
-	): readonly GPUBuffer[] {
-		const targetSlots = Math.max(1, neededSlots, this.#batchSlotCapacity)
-		const oldCap = this.#batchSlotCapacity
+	): Promise<readonly GPUBuffer[]> {
+		const baseAttn = formatMismatch ? [] : this.#batchAttnWindows
+		const baseDelta = formatMismatch ? [] : this.#batchDeltaWindows
+		const oldCap = formatMismatch ? 0 : this.#batchSlotCapacity
+		const targetSlots = Math.max(1, neededSlots, oldCap)
 		const attnSatisfied =
 			attnCount === 0 ||
-			(this.#batchAttnWindows.length >= Math.ceil(targetSlots / attnWindowSlots) &&
-				targetSlots <= oldCap)
+			(baseAttn.length >= Math.ceil(targetSlots / attnWindowSlots) && targetSlots <= oldCap)
 		const deltaSatisfied =
 			deltaCount === 0 ||
-			(this.#batchDeltaWindows.length >= Math.ceil(targetSlots / deltaWindowSlots) &&
-				targetSlots <= oldCap)
-		if (
-			attnSatisfied &&
-			deltaSatisfied &&
-			this.#batchSlotFormat === batchSlotFormat &&
-			this.#batchAttnLayerBytes === attnLayerBytes &&
-			this.#batchDeltaLayerBytes === deltaLayerBytes &&
-			this.#batchAttnWindowSlots === attnWindowSlots &&
-			this.#batchDeltaWindowSlots === deltaWindowSlots
-		) {
+			(baseDelta.length >= Math.ceil(targetSlots / deltaWindowSlots) && targetSlots <= oldCap)
+		if (!formatMismatch && attnSatisfied && deltaSatisfied) {
 			return []
 		}
-		const retired: GPUBuffer[] = []
+		const retired: GPUBuffer[] = formatMismatch
+			? [
+					...this.#batchAttnWindows.flatMap((win) => win.buffers),
+					...this.#batchDeltaWindows.flatMap((win) => win.buffers),
+				]
+			: []
+		const stagedBuffers: GPUBuffer[] = []
+		const stagedAttn: Array<{ readonly winIdx: number; readonly allocated: BatchWindow }> = []
+		const stagedDelta: Array<{ readonly winIdx: number; readonly allocated: BatchWindow }> = []
 		const copies: Array<{
 			readonly src: GPUBuffer
 			readonly srcOff: number
@@ -6764,67 +6878,85 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			readonly dstOff: number
 			readonly bytes: number
 		}> = []
-		if (attnCount > 0 && attnWindowSlots > 0) {
-			const neededWindows = Math.ceil(targetSlots / attnWindowSlots)
-			for (let winIdx = 0; winIdx < neededWindows; winIdx += 1) {
-				const desiredSlots = Math.min(attnWindowSlots, targetSlots - winIdx * attnWindowSlots)
-				const existing = this.#batchAttnWindows[winIdx]
-				if (existing !== undefined && existing.slots === desiredSlots) continue
-				const allocated = this.#allocateBatchWindow(desiredSlots, attnCount, attnLayerBytes)
-				if (existing !== undefined && existing.slots > 0) {
-					const copyBytes = existing.slots * attnLayerBytes
-					for (let layer = 0; layer < attnCount; layer += 1) {
-						const srcSlice = existing.layers[layer]
-						const dstSlice = allocated.layers[layer]
-						if (srcSlice !== undefined && dstSlice !== undefined && copyBytes > 0) {
-							copies.push({
-								src: srcSlice.buffer,
-								srcOff: srcSlice.offset,
-								dst: dstSlice.buffer,
-								dstOff: dstSlice.offset,
-								bytes: copyBytes,
-							})
+		try {
+			await this.#scoped('batch', 0, () => {
+				if (attnCount > 0 && attnWindowSlots > 0) {
+					const neededWindows = Math.ceil(targetSlots / attnWindowSlots)
+					for (let winIdx = 0; winIdx < neededWindows; winIdx += 1) {
+						const desiredSlots = Math.min(attnWindowSlots, targetSlots - winIdx * attnWindowSlots)
+						const existing = baseAttn[winIdx]
+						if (existing !== undefined && existing.slots === desiredSlots) continue
+						const allocated = this.#allocateBatchWindow(desiredSlots, attnCount, attnLayerBytes)
+						for (const buffer of allocated.buffers) stagedBuffers.push(buffer)
+						stagedAttn.push({ winIdx, allocated })
+						if (existing !== undefined && existing.slots > 0) {
+							const copyBytes = existing.slots * attnLayerBytes
+							for (let layer = 0; layer < attnCount; layer += 1) {
+								const srcSlice = existing.layers[layer]
+								const dstSlice = allocated.layers[layer]
+								if (srcSlice !== undefined && dstSlice !== undefined && copyBytes > 0) {
+									copies.push({
+										src: srcSlice.buffer,
+										srcOff: srcSlice.offset,
+										dst: dstSlice.buffer,
+										dstOff: dstSlice.offset,
+										bytes: copyBytes,
+									})
+								}
+							}
+							for (const oldBuf of existing.buffers) retired.push(oldBuf)
 						}
 					}
-					for (const oldBuf of existing.buffers) retired.push(oldBuf)
 				}
-				this.#batchAttnWindows[winIdx] = allocated
-			}
-		}
-		if (deltaCount > 0 && deltaWindowSlots > 0) {
-			const neededWindows = Math.ceil(targetSlots / deltaWindowSlots)
-			for (let winIdx = 0; winIdx < neededWindows; winIdx += 1) {
-				const desiredSlots = Math.min(deltaWindowSlots, targetSlots - winIdx * deltaWindowSlots)
-				const existing = this.#batchDeltaWindows[winIdx]
-				if (existing !== undefined && existing.slots === desiredSlots) continue
-				const allocated = this.#allocateBatchWindow(desiredSlots, deltaCount, deltaLayerBytes)
-				if (existing !== undefined && existing.slots > 0) {
-					const copyBytes = existing.slots * deltaLayerBytes
-					for (let layer = 0; layer < deltaCount; layer += 1) {
-						const srcSlice = existing.layers[layer]
-						const dstSlice = allocated.layers[layer]
-						if (srcSlice !== undefined && dstSlice !== undefined && copyBytes > 0) {
-							copies.push({
-								src: srcSlice.buffer,
-								srcOff: srcSlice.offset,
-								dst: dstSlice.buffer,
-								dstOff: dstSlice.offset,
-								bytes: copyBytes,
-							})
+				if (deltaCount > 0 && deltaWindowSlots > 0) {
+					const neededWindows = Math.ceil(targetSlots / deltaWindowSlots)
+					for (let winIdx = 0; winIdx < neededWindows; winIdx += 1) {
+						const desiredSlots = Math.min(deltaWindowSlots, targetSlots - winIdx * deltaWindowSlots)
+						const existing = baseDelta[winIdx]
+						if (existing !== undefined && existing.slots === desiredSlots) continue
+						const allocated = this.#allocateBatchWindow(desiredSlots, deltaCount, deltaLayerBytes)
+						for (const buffer of allocated.buffers) stagedBuffers.push(buffer)
+						stagedDelta.push({ winIdx, allocated })
+						if (existing !== undefined && existing.slots > 0) {
+							const copyBytes = existing.slots * deltaLayerBytes
+							for (let layer = 0; layer < deltaCount; layer += 1) {
+								const srcSlice = existing.layers[layer]
+								const dstSlice = allocated.layers[layer]
+								if (srcSlice !== undefined && dstSlice !== undefined && copyBytes > 0) {
+									copies.push({
+										src: srcSlice.buffer,
+										srcOff: srcSlice.offset,
+										dst: dstSlice.buffer,
+										dstOff: dstSlice.offset,
+										bytes: copyBytes,
+									})
+								}
+							}
+							for (const oldBuf of existing.buffers) retired.push(oldBuf)
 						}
 					}
-					for (const oldBuf of existing.buffers) retired.push(oldBuf)
 				}
-				this.#batchDeltaWindows[winIdx] = allocated
+			})
+			if (copies.length > 0) {
+				await this.#scoped('batch', 1, () => {
+					const encoder = this.#device.createCommandEncoder()
+					for (const item of copies) {
+						encoder.copyBufferToBuffer(item.src, item.srcOff, item.dst, item.dstOff, item.bytes)
+					}
+					this.#device.queue.submit([encoder.finish()])
+				})
 			}
+		} catch (cause) {
+			for (const buffer of stagedBuffers) buffer.destroy()
+			throw cause
 		}
-		if (copies.length > 0) {
-			const encoder = this.#device.createCommandEncoder()
-			for (const item of copies) {
-				encoder.copyBufferToBuffer(item.src, item.srcOff, item.dst, item.dstOff, item.bytes)
-			}
-			this.#device.queue.submit([encoder.finish()])
+		if (formatMismatch) {
+			this.#batchAttnWindows.length = 0
+			this.#batchDeltaWindows.length = 0
+			this.#clearBatchSlots()
 		}
+		for (const item of stagedAttn) this.#batchAttnWindows[item.winIdx] = item.allocated
+		for (const item of stagedDelta) this.#batchDeltaWindows[item.winIdx] = item.allocated
 		this.#batchSlotCapacity = targetSlots
 		this.#batchSlotFormat = batchSlotFormat
 		this.#batchAttnLayerBytes = attnLayerBytes
@@ -6832,17 +6964,25 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchAttnWindowSlots = attnWindowSlots
 		this.#batchDeltaWindowSlots = deltaWindowSlots
 		this.#batchPlan = undefined
-		for (let slot = oldCap; slot < targetSlots; slot += 1) {
-			this.#batchSlots.push({ pageIds: [], past: -1, lastUsed: 0, dirty: false })
-		}
+		this.#batchSlots.push(
+			...Array.from({ length: targetSlots - oldCap }, () => ({
+				pageIds: [],
+				past: -1,
+				lastUsed: 0,
+				dirty: false,
+			})),
+		)
 		return retired
 	}
 
-	// Lazily allocates or grows the dedicated descriptor table buffer for active batch slot windows.
-	#ensureBatchTableBuffer(neededBytes: number): GPUBuffer {
+	// Lazily allocates or grows the dedicated descriptor table buffer for active batch slot windows
+	// under an awaited error scope so OOM rolls back cleanly before retiring the old buffer.
+	async #ensureBatchTableBuffer(
+		neededBytes: number,
+	): Promise<readonly [buffer: GPUBuffer, retired: GPUBuffer | undefined]> {
 		const needed = alignOffset(Math.max(neededBytes, 16), 16)
 		if (this.#batchTableBuffer !== undefined && needed <= this.#batchTableCapacity) {
-			return this.#batchTableBuffer
+			return [this.#batchTableBuffer, undefined]
 		}
 		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
 			throw new InferError(
@@ -6853,11 +6993,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				},
 			)
 		}
-		this.#batchTableBuffer?.destroy()
-		this.#batchTableBuffer = createPassBuffer(this.#device, needed)
+		const next = await this.#allocateScoped('batch', 0, (track) =>
+			track(createPassBuffer(this.#device, needed)),
+		)
+		const previous = this.#batchTableBuffer
+		this.#batchTableBuffer = next
 		this.#batchTableCapacity = needed
 		this.#batchPlan = undefined
-		return this.#batchTableBuffer
+		return [next, previous]
 	}
 
 	// Packs one `limits.alignment`-aligned descriptor table slice per active attention window and
@@ -6911,6 +7054,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			}
 		}
 		if (singleSpanCount > 0) {
+			const singleSpans = spans.flatMap((span, index) =>
+				(spanRows[index] ?? 0) === 1
+					? [
+							{
+								slot: spanSlots[index] ?? 0,
+								baseRow: rowOffsets[index] ?? 0,
+								cold: span.past === 0 ? 1 : 0,
+							},
+						]
+					: [],
+			)
 			for (let wPos = 0; wPos < activeDeltaWindows.length; wPos += 1) {
 				const winIdx = activeDeltaWindows[wPos] ?? 0
 				const sliceBase = deltaBaseWords + wPos * deltaStrideWords
@@ -6918,46 +7072,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				table[sliceBase + 1] = 4
 				table[sliceBase + 2] = 4
 				table[sliceBase + 3] = 0
-				const singleCursor = { value: 0 }
-				for (let index = 0; index < spans.length; index += 1) {
-					const span = spans[index]
-					const count = spanRows[index] ?? 0
-					if (span === undefined || count !== 1) continue
-					const slot = spanSlots[index] ?? 0
-					const baseRow = rowOffsets[index] ?? 0
-					const inWindow = Math.floor(slot / deltaWindowSlots) === winIdx
-					const entry = sliceBase + 4 + 4 * singleCursor.value
-					table[entry] = inWindow ? slot - winIdx * deltaWindowSlots : 0xffffffff
-					table[entry + 1] = inWindow ? baseRow : 0
-					table[entry + 2] = inWindow ? (span.past === 0 ? 1 : 0) : 1
+				for (let sPos = 0; sPos < singleSpans.length; sPos += 1) {
+					const item = singleSpans[sPos]
+					if (item === undefined) continue
+					const inWindow = Math.floor(item.slot / deltaWindowSlots) === winIdx
+					const entry = sliceBase + 4 + 4 * sPos
+					table[entry] = inWindow ? item.slot - winIdx * deltaWindowSlots : 0xffffffff
+					table[entry + 1] = inWindow ? item.baseRow : 0
+					table[entry + 2] = inWindow ? item.cold : 1
 					table[entry + 3] = 0
-					singleCursor.value += 1
 				}
 			}
 		}
 		return table.subarray(0, totalWords)
-	}
-
-	// Lazily allocates or grows the multi-row batch readout scratch buffer.
-	#ensureBatchReadoutBuffer(neededBytes: number): GPUBuffer {
-		const needed = alignOffset(Math.max(neededBytes, 16), 16)
-		if (this.#batchReadoutBuffer !== undefined && needed <= this.#batchReadoutCapacity) {
-			return this.#batchReadoutBuffer
-		}
-		if (needed > this.#limits.buffer || needed > this.#limits.binding) {
-			throw new InferError(
-				`A graphics forward batch readout buffer of ${needed} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
-				{
-					code: 'DEVICE',
-					context: { bytes: needed, buffer: this.#limits.buffer, binding: this.#limits.binding },
-				},
-			)
-		}
-		this.#batchReadoutBuffer?.destroy()
-		this.#batchReadoutBuffer = createPassBuffer(this.#device, needed)
-		this.#batchReadoutCapacity = needed
-		this.#batchPlan = undefined
-		return this.#batchReadoutBuffer
 	}
 
 	// Compares two page-id prefix lists for exact identity.
@@ -7308,7 +7435,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		activeWindows: ReadonlySet<number>,
 		windowSlots: number,
 	): number {
-		const best = {
+		const initial = {
 			activeCleanSlot: -1,
 			activeCleanUsed: Number.POSITIVE_INFINITY,
 			anyCleanSlot: -1,
@@ -7318,32 +7445,31 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			anyDirtySlot: 0,
 			anyDirtyUsed: Number.POSITIVE_INFINITY,
 		}
-		for (let slot = 0; slot < this.#batchSlotCapacity; slot += 1) {
-			if (claimed.has(slot)) continue
+		const best = Array.from({ length: this.#batchSlotCapacity }, (_, slot) => slot).reduce<
+			typeof initial
+		>((acc, slot) => {
+			if (claimed.has(slot)) return acc
 			const meta = this.#batchSlots[slot]
 			const used = meta?.lastUsed ?? 0
 			const dirty = meta?.dirty ?? false
 			const inActive = windowSlots > 0 && activeWindows.has(Math.floor(slot / windowSlots))
 			if (!dirty) {
-				if (inActive && used < best.activeCleanUsed) {
-					best.activeCleanUsed = used
-					best.activeCleanSlot = slot
-				}
-				if (used < best.anyCleanUsed) {
-					best.anyCleanUsed = used
-					best.anyCleanSlot = slot
-				}
-			} else {
-				if (inActive && used < best.activeDirtyUsed) {
-					best.activeDirtyUsed = used
-					best.activeDirtySlot = slot
-				}
-				if (used < best.anyDirtyUsed) {
-					best.anyDirtyUsed = used
-					best.anyDirtySlot = slot
+				return {
+					...acc,
+					...(inActive && used < acc.activeCleanUsed
+						? { activeCleanUsed: used, activeCleanSlot: slot }
+						: {}),
+					...(used < acc.anyCleanUsed ? { anyCleanUsed: used, anyCleanSlot: slot } : {}),
 				}
 			}
-		}
+			return {
+				...acc,
+				...(inActive && used < acc.activeDirtyUsed
+					? { activeDirtyUsed: used, activeDirtySlot: slot }
+					: {}),
+				...(used < acc.anyDirtyUsed ? { anyDirtyUsed: used, anyDirtySlot: slot } : {}),
+			}
+		}, initial)
 		if (best.activeCleanSlot >= 0) return best.activeCleanSlot
 		if (best.anyCleanSlot >= 0) return best.anyCleanSlot
 		if (best.activeDirtySlot >= 0) return best.activeDirtySlot
@@ -7669,18 +7795,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				})
 			}
 		}
-		const cursors = {
-			attnRank: 0,
-			deltaRank: 0,
-			kvByte: readoutBytes,
-			deltaByte: readoutBytes + kvReadbackBytes,
-		}
 		for (let layer = 0; layer < layers; layer += 1) {
 			const block = this.#weights.blocks[layer]
 			const cache = this.#cachePlan.blocks[layer]
 			if (block === undefined || cache === undefined) continue
 			if (block.mixer === 'attention' && cache.mixer === 'attention') {
-				const attnRank = cursors.attnRank
+				const attnRank = this.#weights.blocks
+					.slice(0, layer)
+					.filter((item) => item.mixer === 'attention').length
 				const attnPasses = buildAttentionPasses(layerInput, layer)
 				const firstRotate = attnPasses.findIndex((pass) => pass.program === 'rotate')
 				const attendIdx = attnPasses.findIndex((pass) => pass.program === 'attend')
@@ -7795,12 +7917,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						const slotValsByte = slotKeysByte + attnHalfBytes
 						const newKvBytes = count * kvRowBytes
 						const appendOff = span.past * kvRowBytes
+						const kvByte =
+							readoutBytes + kvReadbacks.reduce((sum, item) => sum + 2 * item.count * kvRowBytes, 0)
 						deferredCopies.push({
 							op: 'copy',
 							src: layerSlice.buffer,
 							srcOff: slotKeysByte + appendOff,
 							dst: staging,
-							dstOff: cursors.kvByte,
+							dstOff: kvByte,
 							bytes: newKvBytes,
 						})
 						deferredCopies.push({
@@ -7808,23 +7932,23 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							src: layerSlice.buffer,
 							srcOff: slotValsByte + appendOff,
 							dst: staging,
-							dstOff: cursors.kvByte + newKvBytes,
+							dstOff: kvByte + newKvBytes,
 							bytes: newKvBytes,
 						})
 						kvReadbacks.push({
 							spanIndex: sIdx,
 							attnRank,
-							keyByte: cursors.kvByte,
-							valByte: cursors.kvByte + newKvBytes,
+							keyByte: kvByte,
+							valByte: kvByte + newKvBytes,
 							count,
 						})
-						cursors.kvByte += 2 * newKvBytes
 					}
 				}
 				for (const pass of attnPasses.slice(attendIdx + 1)) ops.push({ op: 'pass', pass })
-				cursors.attnRank += 1
 			} else if (block.mixer === 'delta' && cache.mixer === 'delta' && delta !== undefined) {
-				const deltaRank = cursors.deltaRank
+				const deltaRank = this.#weights.blocks
+					.slice(0, layer)
+					.filter((item) => item.mixer === 'delta').length
 				const deltaPasses = buildDeltaPasses(layerInput, layer)
 				const convIdx = deltaPasses.findIndex((pass) => pass.program === 'convolve')
 				const recurIdx = deltaPasses.findIndex((pass) => pass.program === 'recur')
@@ -7985,20 +8109,20 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						ops.push({ op: 'pass', pass: recurSlot })
 					}
 					if (span.delta !== undefined && span.writeback !== false) {
+						const deltaByte =
+							readoutBytes + kvReadbackBytes + deltaReadbacks.length * deltaLayerBytes
 						deferredCopies.push({
 							op: 'copy',
 							src: layerSlice.buffer,
 							srcOff: layerSlice.offset + localSlot * deltaLayerBytes,
 							dst: staging,
-							dstOff: cursors.deltaByte,
+							dstOff: deltaByte,
 							bytes: deltaLayerBytes,
 						})
-						deltaReadbacks.push({ spanIndex: sIdx, deltaRank, byteOffset: cursors.deltaByte })
-						cursors.deltaByte += deltaLayerBytes
+						deltaReadbacks.push({ spanIndex: sIdx, deltaRank, byteOffset: deltaByte })
 					}
 				}
 				for (const pass of deltaPasses.slice(recurIdx + 1)) ops.push({ op: 'pass', pass })
-				cursors.deltaRank += 1
 			}
 			for (const pass of buildFeedPasses(layerInput, layer)) ops.push({ op: 'pass', pass })
 		}

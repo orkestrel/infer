@@ -234,6 +234,7 @@ import {
 	matchesForwardRun,
 	readForwardRun,
 	createMockGraphicsDevice,
+	createValidatedMockDevice,
 } from './setup.js'
 import type { LeaseEvent } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
@@ -593,7 +594,9 @@ describe('setup compressed fixture', () => {
 		const header = readGGUFHeader(buildCompressedBase().compressed)
 		expect(header.tensors.every((tensor) => tensor.offset % 32 === 0)).toBe(true)
 		expect(OFFSET_SHIFTS.some((shift) => shift % 2 === 1)).toBe(true)
-		expect(captureHeaderRefusal(8, [31], 64)).toMatchObject({ code: 'FORMAT' })
+		expect(captureHeaderRefusal(8, [31], 64)).toMatchObject({
+			code: 'FORMAT',
+		})
 	})
 })
 
@@ -690,7 +693,12 @@ describe('setup model fixtures', () => {
 
 	it('builds a safetensors file whose header length prefix matches its JSON', () => {
 		const bytes = buildFixtureSafetensors([
-			{ name: 'a', dtype: 'F32', shape: [1], bytes: Uint8Array.of(1, 2, 3, 4) },
+			{
+				name: 'a',
+				dtype: 'F32',
+				shape: [1],
+				bytes: Uint8Array.of(1, 2, 3, 4),
+			},
 		])
 		const length = Number(new DataView(bytes.buffer).getBigUint64(0, true))
 		expect(new TextDecoder().decode(bytes.subarray(8, 8 + length))).toContain(
@@ -779,7 +787,9 @@ describe('setup model fixtures', () => {
 				entries.map((entry) => Array.from(entry.bytes)),
 			)
 			expect(parseJSON(index)).toStrictEqual({
-				metadata: { total_size: entries.reduce((total, entry) => total + entry.bytes.length, 0) },
+				metadata: {
+					total_size: entries.reduce((total, entry) => total + entry.bytes.length, 0),
+				},
 				weight_map: Object.fromEntries(read.map(([name, shard]) => [name, shard])),
 			})
 			expect(new Set(read.map(([, shard]) => shard)).size).toBe(count)
@@ -861,7 +871,10 @@ describe('setup kernel fixtures', () => {
 	it('creates a context with a module unless told not to', () => {
 		expect(createContext().module).toBeInstanceOf(WebAssembly.Module)
 		expect(createContext({ compiled: false }).module).toBeUndefined()
-		expect(createContext({ limit: 4, strict: false })).toMatchObject({ limit: 4, strict: false })
+		expect(createContext({ limit: 4, strict: false })).toMatchObject({
+			limit: 4,
+			strict: false,
+		})
 	})
 
 	it('copies a region rather than viewing it', () => {
@@ -889,7 +902,10 @@ describe('setup kernel fixtures', () => {
 
 	it('records the calls of an inert host', async () => {
 		const fixture = createInertHost(2)
-		const context = { ...createContext({ shared: true }), control: new SharedArrayBuffer(8) }
+		const context = {
+			...createContext({ shared: true }),
+			control: new SharedArrayBuffer(8),
+		}
 		await fixture.host.start(SLOT_PROGRAM, context)
 		fixture.host.wait(new Int32Array(2), 0, 0, 10)
 		await fixture.host.destroy()
@@ -945,7 +961,11 @@ describe('setup kernel fixtures', () => {
 			[
 				'throws an Error',
 				THROWING_PROGRAM,
-				{ worker: 3, name: 'Error', message: 'worker 3 fails on its first command' },
+				{
+					worker: 3,
+					name: 'Error',
+					message: 'worker 3 fails on its first command',
+				},
 			],
 			[
 				'throws a string',
@@ -1173,7 +1193,12 @@ describe('setup forward references', () => {
 	})
 
 	it('lets the first token attend only itself, and a later token average its causal window', () => {
-		const architecture = { ...TINY_ARCHITECTURE, dimension: 2, queries: 1, groups: 1 }
+		const architecture = {
+			...TINY_ARCHITECTURE,
+			dimension: 2,
+			queries: 1,
+			groups: 1,
+		}
 		const outputs = attendReference(
 			[
 				[0, 0],
@@ -1266,7 +1291,11 @@ describe('setup judge fixtures', () => {
 		onTestFinished(() => options.executor.destroy())
 		const inner = new KernelForward(pickKernelForwardOptions(options))
 		const recording = createRecordingForward(inner)
-		await recording.forward.embed({ tokens: [72, 101], depth: 1, check: () => undefined })
+		await recording.forward.embed({
+			tokens: [72, 101],
+			depth: 1,
+			check: () => undefined,
+		})
 		const logits = await recording.forward.predict({
 			sequence: [72, 101, 108],
 			past: 0,
@@ -1305,7 +1334,11 @@ describe('setup judge fixtures', () => {
 		expect(Object.keys(roundless).toSorted()).toStrictEqual(['destroy', 'embed', 'predict'])
 		expect([roundless.verify, roundless.restore]).toStrictEqual([undefined, undefined])
 		const { dimension, vocabulary } = options.context.architecture
-		const feature = await roundless.embed({ tokens: [72, 101], depth: 1, check: () => undefined })
+		const feature = await roundless.embed({
+			tokens: [72, 101],
+			depth: 1,
+			check: () => undefined,
+		})
 		const logits = await roundless.predict({
 			sequence: [72, 101, 108],
 			past: 0,
@@ -1416,7 +1449,9 @@ describe('setup parity and yield fixtures', () => {
 		const executor = createSerialExecutor()
 		const parity = await computeParity(base, executor)
 		expect(parity).toStrictEqual(await computeParity(base))
-		await expect(executor.start(createContext())).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(executor.start(createContext())).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
 	})
 
 	it('lists the generation digest cases: every generation case, then longer seeded and greedy runs that fit the chat base', () => {
@@ -1550,9 +1585,15 @@ describe('setup prediction and chat-base fixtures', () => {
 			model_max_length: 64,
 		})
 		const changed = parseJSON(
-			buildTokenizerConfigJSON({ chat_template: 'TEMPLATE', bos_token: undefined }),
+			buildTokenizerConfigJSON({
+				chat_template: 'TEMPLATE',
+				bos_token: undefined,
+			}),
 		)
-		expect(changed).toMatchObject({ chat_template: 'TEMPLATE', eos_token: '<|end|>' })
+		expect(changed).toMatchObject({
+			chat_template: 'TEMPLATE',
+			eos_token: '<|end|>',
+		})
 		expect(isRecord(changed) && Object.hasOwn(changed, 'bos_token')).toBe(false)
 	})
 
@@ -1687,7 +1728,10 @@ describe('setup completion and generation fixtures', () => {
 		try {
 			const generation = backbone.generate(backbone.tokenizer.encode('hello world'), { limit: 3 })
 			expect(await collectGeneration(generation)).toStrictEqual([[49, 3, 49], 'limit'])
-			expect(await generation.next()).toStrictEqual({ done: true, value: undefined })
+			expect(await generation.next()).toStrictEqual({
+				done: true,
+				value: undefined,
+			})
 		} finally {
 			await backbone.destroy()
 		}
@@ -1836,7 +1880,10 @@ describe('setup completion and generation fixtures', () => {
 			computeMedian(reading.runs.map((run) => run.rate)),
 		])
 		await expect(
-			readGenerationSpeed(backbone, { ...shape, sequence: [...shape.prompt, ...shape.sequence] }),
+			readGenerationSpeed(backbone, {
+				...shape,
+				sequence: [...shape.prompt, ...shape.sequence],
+			}),
 		).rejects.toThrow('both open with')
 	})
 
@@ -1894,7 +1941,9 @@ describe('setup completion and generation fixtures', () => {
 		expect(matchesBits(await backbone.predict(prompt), await inner.predict(prompt))).toBe(true)
 		expect(await backbone.embed(prompt, 1)).toStrictEqual(await inner.embed(prompt, 1))
 		await backbone.destroy()
-		await expect(inner.predict(prompt)).rejects.toMatchObject({ code: 'DESTROYED' })
+		await expect(inner.predict(prompt)).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
 	})
 
 	it('`collectHeardGeneration` pairs each yielded token with the count its recorder held at the yield', async () => {
@@ -1933,7 +1982,10 @@ describe('setup provider fixtures', () => {
 			new Map([[GGUF_KEYS.prepend, { encoding: 'bool', value: true }]]),
 		)
 		const [before, after] = [chat, prepend].map((bytes) => readGGUFHeader(bytes))
-		expect(after?.metadata.get(GGUF_KEYS.prepend)).toStrictEqual({ encoding: 'bool', value: true })
+		expect(after?.metadata.get(GGUF_KEYS.prepend)).toStrictEqual({
+			encoding: 'bool',
+			value: true,
+		})
 		expect(before?.metadata.get(GGUF_KEYS.prepend)).toStrictEqual({
 			encoding: 'bool',
 			value: false,
@@ -2000,9 +2052,16 @@ describe('setup provider fixtures', () => {
 					{ channel: 'content', text: '\n' },
 					{ channel: 'content', text: '\n' },
 				],
-				{ content: '\n\n', usage: { prompt: 21, completion: 2, total: 23 }, truncated: true },
+				{
+					content: '\n\n',
+					usage: { prompt: 21, completion: 2, total: 23 },
+					truncated: true,
+				},
 			])
-			expect(await stream.next()).toStrictEqual({ done: true, value: undefined })
+			expect(await stream.next()).toStrictEqual({
+				done: true,
+				value: undefined,
+			})
 		} finally {
 			await backbone.destroy()
 		}
@@ -2190,7 +2249,10 @@ describe('setup decoder helpers', () => {
 		expect(() =>
 			judgeDecodeLevels(
 				'Q8_0',
-				{ ...levels, steps: Float64Array.from([Number.POSITIVE_INFINITY]) },
+				{
+					...levels,
+					steps: Float64Array.from([Number.POSITIVE_INFINITY]),
+				},
 				zeros,
 				zeros,
 				'F32',
@@ -2204,7 +2266,12 @@ describe('setup decoder helpers', () => {
 		})
 		expect(() =>
 			readDecodeTensor(
-				{ name: 'plain', dimensions: [32, 1], format: 'F32', offset: 0 },
+				{
+					name: 'plain',
+					dimensions: [32, 1],
+					format: 'F32',
+					offset: 0,
+				},
 				new Uint8Array(128),
 				new Uint8Array(128),
 				'F32',
@@ -2279,7 +2346,10 @@ describe('setup decoder helpers', () => {
 		expect(clean.failures).toStrictEqual([])
 		expect(clean.unpassed).toStrictEqual([])
 		const fault = buildDecodeFaults(
-			{ nibble: { offset: 16, length: 128 }, ql: { offset: 0, length: 128 } },
+			{
+				nibble: { offset: 16, length: 128 },
+				ql: { offset: 0, length: 128 },
+			},
 			(value) => ((value & 0xf) << 4) | (value >> 4),
 		).scale
 		const tensor = findDecodeTensor(header, fault.format)
@@ -2325,9 +2395,19 @@ describe('setup decoder helpers', () => {
 	})
 
 	it('reads the middle row and block of a tensor, and one row of its data', () => {
-		const wide = { name: 'wide', dimensions: [512, 4], format: 'Q4_K', offset: 0 } as const
+		const wide = {
+			name: 'wide',
+			dimensions: [512, 4],
+			format: 'Q4_K',
+			offset: 0,
+		} as const
 		expect(computeDecodeCenter(wide)).toStrictEqual({ row: 2, block: 5 })
-		const tensor = { name: 'rows', dimensions: [64, 3], format: 'Q8_0', offset: 0 } as const
+		const tensor = {
+			name: 'rows',
+			dimensions: [64, 3],
+			format: 'Q8_0',
+			offset: 0,
+		} as const
 		const data = Uint8Array.from({ length: 204 }, (_, index) => index % 251)
 		expect(readDecodeRow(tensor, data, 1)).toStrictEqual(data.subarray(68, 136))
 	})
@@ -2337,8 +2417,16 @@ describe('setup decoder helpers', () => {
 		const copy = mapDecodeRun(bytes, 1, 3, (value) => value + 10)
 		expect([...copy]).toStrictEqual([1, 12, 13, 14, 5])
 		expect([...bytes]).toStrictEqual([1, 2, 3, 4, 5])
-		expect(scanDecodeChange(bytes, copy)).toStrictEqual({ count: 3, first: 1, last: 3 })
-		expect(scanDecodeChange(bytes, bytes)).toStrictEqual({ count: 0, first: -1, last: -1 })
+		expect(scanDecodeChange(bytes, copy)).toStrictEqual({
+			count: 3,
+			first: 1,
+			last: 3,
+		})
+		expect(scanDecodeChange(bytes, bytes)).toStrictEqual({
+			count: 0,
+			first: -1,
+			last: -1,
+		})
 		expect(() => scanDecodeChange(bytes, copy.subarray(1))).toThrow('another length')
 	})
 
@@ -2351,7 +2439,10 @@ describe('setup decoder helpers', () => {
 		'plants the %s fault inside its region of one block alone, and refuses a block it leaves alike or lacks',
 		([name, first, end]) => {
 			const fault = buildDecodeFaults(
-				{ nibble: { offset: 16, length: 128 }, ql: { offset: 0, length: 128 } },
+				{
+					nibble: { offset: 16, length: 128 },
+					ql: { offset: 0, length: 128 },
+				},
 				(value) => ((value & 0xf) << 4) | (value >> 4),
 			)[name]
 			const size = GGUF_BLOCKS[fault.format].bytes
@@ -2369,7 +2460,12 @@ describe('setup decoder helpers', () => {
 	)
 
 	it('reads the kernel arm around a planted row: both sides alike pass, and a mismatched pair fails', () => {
-		const tensor = { name: 'pair', dimensions: [64, 2], format: 'Q8_0', offset: 0 } as const
+		const tensor = {
+			name: 'pair',
+			dimensions: [64, 2],
+			format: 'Q8_0',
+			offset: 0,
+		} as const
 		const data = joinBytes([1, 2, 3, 4].map((seed) => buildQuantBlock('Q8_0', seed).bytes))
 		const control = readDecodeControl(
 			TEST_ARCHITECTURE,
@@ -2411,8 +2507,20 @@ describe('setup decoder helpers', () => {
 			ratio: 0.5,
 			strays: 0,
 		}
-		const product = { kernel: 1, decoded: 1, bound: 0.5, exact: true, passed: true }
-		const clean: DecodeEntry = { name: 'one', format: 'Q8_0', tally, row: 0, product }
+		const product = {
+			kernel: 1,
+			decoded: 1,
+			bound: 0.5,
+			exact: true,
+			passed: true,
+		}
+		const clean: DecodeEntry = {
+			name: 'one',
+			format: 'Q8_0',
+			tally,
+			row: 0,
+			product,
+		}
 		const failing: DecodeEntry = {
 			...clean,
 			name: 'two',
@@ -2425,7 +2533,13 @@ describe('setup decoder helpers', () => {
 			unpassed: [],
 		})
 		expect(summarizeDecodeEntries([clean, failing])).toStrictEqual({
-			formats: { Q8_0: { ...buildDecodeTotal(2, 64, 4, 1), failed: 3, passed: 1 } },
+			formats: {
+				Q8_0: {
+					...buildDecodeTotal(2, 64, 4, 1),
+					failed: 3,
+					passed: 1,
+				},
+			},
 			failures: [
 				['two', 4],
 				['two', 9],
@@ -2452,7 +2566,13 @@ describe('setup decoder helpers', () => {
 				ratio: 0.5,
 				strays: 0,
 			},
-			product: { kernel: 1, decoded: 1, bound: 0.5, exact: true, passed: true },
+			product: {
+				kernel: 1,
+				decoded: 1,
+				bound: 0.5,
+				exact: true,
+				passed: true,
+			},
 			share: 0,
 			seconds: { read: 0, rule: 0, kernel: 0 },
 			ticket: '2026-11-29T00:00:00.000Z',
@@ -2728,7 +2848,11 @@ describe('setup context fixtures', () => {
 		const options = await createBackboneOptions(buildTinyHybridBase(), TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())
 		const forward = new KernelForward(pickKernelForwardOptions(options))
-		await forward.predict({ sequence: [72, 101, 108], past: 0, check: () => undefined })
+		await forward.predict({
+			sequence: [72, 101, 108],
+			past: 0,
+			check: () => undefined,
+		})
 		const one = await forward.save({ rows: 3 })
 		const two = await forward.save({ rows: 3 })
 		const values = requireValue(two.values[0], "the attention block's value rows")
@@ -2837,7 +2961,9 @@ describe('buildAdapterPair', () => {
 				},
 			],
 		})
-		const tiny = buildTinyAdapterGGUF(TINY_ARCHITECTURE, [[0, 'attn_q']], { format: 'BF16' })
+		const tiny = buildTinyAdapterGGUF(TINY_ARCHITECTURE, [[0, 'attn_q']], {
+			format: 'BF16',
+		})
 		expect(raw.byteLength).toBeGreaterThan(0)
 		expect(tiny.byteLength).toBeGreaterThan(0)
 		const view = new Float32Array(pair.columns + pair.rows)
@@ -2861,7 +2987,11 @@ describe('setup batch scheduler fixtures', () => {
 		expect(BATCH_SCHEDULER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
 		expect(findArgmax(Float32Array.of(-2, 3.5, 3.5, 1))).toBe(1)
 
-		const fx = await createBatchSchedulerFixture(buildTinyBase(), { slots: 2, block: 4, chunk: 4 })
+		const fx = await createBatchSchedulerFixture(buildTinyBase(), {
+			slots: 2,
+			block: 4,
+			chunk: 4,
+		})
 		onTestFinished(() => fx.destroy())
 		const logits = await fx.scheduler.predict([1, 2, 3])
 		expect(logits.length).toBe(TINY_ARCHITECTURE.vocabulary)
@@ -2930,7 +3060,10 @@ describe('computeDeltaSequentialReference', () => {
 
 describe('setup MoE fixtures', () => {
 	it('builds synthetic granitemoe GGUF files, computes FP64 reference logits, and records pager calls', () => {
-		expect(TINY_MOE_ARCHITECTURE.moe).toStrictEqual({ experts: 4, active: 2 })
+		expect(TINY_MOE_ARCHITECTURE.moe).toStrictEqual({
+			experts: 4,
+			active: 2,
+		})
 		expect(QUANT_MOE_ARCHITECTURE.dimension).toBe(256)
 		const metadata = buildMoEMetadata(TINY_MOE_ARCHITECTURE)
 		expect(readArchitecture(metadata)).toStrictEqual(TINY_MOE_ARCHITECTURE)
@@ -3156,7 +3289,10 @@ describe('computeReferenceUNet', () => {
 			]) {
 				const key = `encoder.layers.${layer}.${suffix}`
 				const orig = requireValue(clipZero.get(key), key)
-				clipZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+				clipZero.set(key, {
+					shape: orig.shape,
+					values: new Float64Array(orig.values.length),
+				})
 			}
 		}
 		const clipId = computeReferenceCLIP(
@@ -3167,7 +3303,9 @@ describe('computeReferenceUNet', () => {
 		const tokEmb = requireReferenceTensor(sd1.weights.clip, 'embeddings.token_embedding.weight')
 		const posEmb = requireReferenceTensor(sd1.weights.clip, 'embeddings.position_embedding.weight')
 		const clipExpected = Float64Array.from(
-			{ length: sd1.architecture.clip.length * sd1.architecture.clip.dimension },
+			{
+				length: sd1.architecture.clip.length * sd1.architecture.clip.dimension,
+			},
 			(_, index) => {
 				const pos = Math.floor(index / sd1.architecture.clip.dimension)
 				const col = index % sd1.architecture.clip.dimension
@@ -3186,7 +3324,10 @@ describe('computeReferenceUNet', () => {
 		for (const suffix of ['conv2.weight', 'conv2.bias']) {
 			const key = `decoder.mid_block.resnets.0.${suffix}`
 			const orig = requireValue(vaeResZero.get(key), key)
-			vaeResZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+			vaeResZero.set(key, {
+				shape: orig.shape,
+				values: new Float64Array(orig.values.length),
+			})
 		}
 		expect(
 			computeReferenceResNet(
@@ -3207,7 +3348,10 @@ describe('computeReferenceUNet', () => {
 		for (const suffix of ['to_out.weight', 'to_out.bias']) {
 			const key = `decoder.mid_block.attentions.0.${suffix}`
 			const orig = requireValue(vaeMidZero.get(key), key)
-			vaeMidZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+			vaeMidZero.set(key, {
+				shape: orig.shape,
+				values: new Float64Array(orig.values.length),
+			})
 		}
 		expect(computeReferenceVAEMidAttention(resInput, 16, 2, 2, 4, 1e-6, vaeMidZero)).toStrictEqual(
 			resInput,
@@ -3220,7 +3364,10 @@ describe('computeReferenceUNet', () => {
 		for (const suffix of ['proj_out.weight', 'proj_out.bias']) {
 			const key = `${stPrefix}.${suffix}`
 			const orig = requireValue(stZero.get(key), key)
-			stZero.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+			stZero.set(key, {
+				shape: orig.shape,
+				values: new Float64Array(orig.values.length),
+			})
 		}
 		expect(
 			computeReferenceSpatialTransformer(
@@ -3245,12 +3392,30 @@ describe('computeReferenceUNet', () => {
 		const eye8 = new Float64Array(64)
 		for (let i = 0; i < 8; i += 1) eye8[i * 9] = 1
 		const stEps = new Map(sd1.weights.unet)
-		stEps.set(`${stPrefix}.norm.weight`, { shape: [8], values: new Float64Array(8).fill(1) })
-		stEps.set(`${stPrefix}.norm.bias`, { shape: [8], values: new Float64Array(8) })
-		stEps.set(`${stPrefix}.proj_in.weight`, { shape: [8, 8, 1, 1], values: eye8 })
-		stEps.set(`${stPrefix}.proj_in.bias`, { shape: [8], values: new Float64Array(8) })
-		stEps.set(`${stPrefix}.proj_out.weight`, { shape: [8, 8, 1, 1], values: eye8 })
-		stEps.set(`${stPrefix}.proj_out.bias`, { shape: [8], values: new Float64Array(8) })
+		stEps.set(`${stPrefix}.norm.weight`, {
+			shape: [8],
+			values: new Float64Array(8).fill(1),
+		})
+		stEps.set(`${stPrefix}.norm.bias`, {
+			shape: [8],
+			values: new Float64Array(8),
+		})
+		stEps.set(`${stPrefix}.proj_in.weight`, {
+			shape: [8, 8, 1, 1],
+			values: eye8,
+		})
+		stEps.set(`${stPrefix}.proj_in.bias`, {
+			shape: [8],
+			values: new Float64Array(8),
+		})
+		stEps.set(`${stPrefix}.proj_out.weight`, {
+			shape: [8, 8, 1, 1],
+			values: eye8,
+		})
+		stEps.set(`${stPrefix}.proj_out.bias`, {
+			shape: [8],
+			values: new Float64Array(8),
+		})
 		for (const suffix of [
 			'transformer_blocks.0.attn1.to_out.0.weight',
 			'transformer_blocks.0.attn1.to_out.0.bias',
@@ -3261,7 +3426,10 @@ describe('computeReferenceUNet', () => {
 		]) {
 			const key = `${stPrefix}.${suffix}`
 			const orig = requireValue(stEps.get(key), key)
-			stEps.set(key, { shape: orig.shape, values: new Float64Array(orig.values.length) })
+			stEps.set(key, {
+				shape: orig.shape,
+				values: new Float64Array(orig.values.length),
+			})
 		}
 		const stEpsOut = computeReferenceSpatialTransformer(
 			stInput,
@@ -3341,7 +3509,10 @@ describe('computeReferenceUNet', () => {
 			shape: taesdConvOut.shape,
 			values: new Float64Array(taesdConvOut.values.length),
 		})
-		taesdConst.set('decoder.conv_out.bias', { shape: [3], values: taesdBias })
+		taesdConst.set('decoder.conv_out.bias', {
+			shape: [3],
+			values: taesdBias,
+		})
 		const taesdBiasOut = computeReferenceVAE(
 			new Float64Array(4 * 4 * 4),
 			4,
@@ -3624,5 +3795,59 @@ describe('buildDiffuserFixture', () => {
 		src.destroy()
 		expect(mock.buffers[0]?.destroyed).toBe(true)
 		expect(mock.buffers[1]?.destroyed).toBe(false)
+	})
+})
+
+describe('createValidatedMockDevice', () => {
+	it('records size, binding, alignment, usage, and read-write aliasing violations in createValidatedMockDevice', () => {
+		const mock = createValidatedMockDevice({
+			maxBufferSize: 1024,
+			maxStorageBufferBindingSize: 512,
+			minStorageBufferOffsetAlignment: 256,
+		})
+		const storageBuf = mock.device.createBuffer({
+			size: 2048,
+			usage: 0x0080,
+		})
+		const copyOnlyBuf = mock.device.createBuffer({
+			size: 256,
+			usage: 0x0008,
+		})
+		const layout = mock.device.createBindGroupLayout({
+			entries: [
+				{ binding: 0, buffer: { type: 'storage' } },
+				{ binding: 1, buffer: { type: 'read-only-storage' } },
+				{ binding: 2, buffer: { type: 'storage' } },
+			],
+		})
+		mock.device.createBindGroup({
+			layout,
+			entries: [
+				{
+					binding: 0,
+					resource: { buffer: storageBuf, offset: 0, size: 1024 },
+				},
+				{
+					binding: 1,
+					resource: { buffer: storageBuf, offset: 128, size: 256 },
+				},
+				{
+					binding: 2,
+					resource: { buffer: copyOnlyBuf, offset: 0, size: 512 },
+				},
+			],
+		})
+		expect(mock.report.bindingViolations.some((msg) => msg.includes('maxBufferSize'))).toBe(true)
+		expect(
+			mock.report.bindingViolations.some((msg) => msg.includes('maxStorageBufferBindingSize')),
+		).toBe(true)
+		expect(mock.report.bindingViolations.some((msg) => msg.includes('unaligned'))).toBe(true)
+		expect(mock.report.bindingViolations.some((msg) => msg.includes('lacks STORAGE usage'))).toBe(
+			true,
+		)
+		expect(mock.report.bindingViolations.some((msg) => msg.includes('> buffer.size'))).toBe(true)
+		expect(mock.report.aliasViolations).toHaveLength(1)
+		storageBuf.destroy()
+		expect(mock.report.destroyed.has(storageBuf)).toBe(true)
 	})
 })

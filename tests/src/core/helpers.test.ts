@@ -36,6 +36,7 @@ import {
 	buildAdamWPasses,
 	buildAdamWSlices,
 	buildSectionRuns,
+	checkCacheFormat,
 	checkOptimizerStep,
 	computeParameterReading,
 	resolveOptimizerStep,
@@ -912,15 +913,27 @@ describe('computeImageGrid', () => {
 
 describe('normalizeRaster', () => {
 	it('writes three planes of each sample over 255, less its mean, over its scale, in single precision', () => {
-		const pixel = { width: 1, height: 1, samples: Uint8Array.of(0, 128, 255) }
+		const pixel = {
+			width: 1,
+			height: 1,
+			samples: Uint8Array.of(0, 128, 255),
+		}
 		// 128 / 255 rounds to 8421505 / 2^24; less 0.5 leaves 32897 / 2^24, which over 0.5 is 65794 / 2^24.
 		expect(Array.from(normalizeRaster(pixel, IMAGE_PROJECTOR))).toStrictEqual([
 			-1,
 			65794 / 2 ** 24,
 			1,
 		])
-		const pair = { width: 2, height: 1, samples: Uint8Array.of(255, 255, 255, 0, 0, 0) }
-		const projector = { ...IMAGE_PROJECTOR, mean: [0, 0.5, 1], scale: [1, 0.5, 0.25] }
+		const pair = {
+			width: 2,
+			height: 1,
+			samples: Uint8Array.of(255, 255, 255, 0, 0, 0),
+		}
+		const projector = {
+			...IMAGE_PROJECTOR,
+			mean: [0, 0.5, 1],
+			scale: [1, 0.5, 0.25],
+		}
 		expect(Array.from(normalizeRaster(pair, projector))).toStrictEqual([1, 0, 1, -1, 0, -4])
 	})
 
@@ -934,7 +947,12 @@ describe('normalizeRaster', () => {
 	it('refuses a mean that does not hold three numbers', () => {
 		const pixel = { width: 1, height: 1, samples: new Uint8Array(3) }
 		expect(
-			captureError(() => normalizeRaster(pixel, { ...IMAGE_PROJECTOR, mean: [0.5, 0.5] })),
+			captureError(() =>
+				normalizeRaster(pixel, {
+					...IMAGE_PROJECTOR,
+					mean: [0.5, 0.5],
+				}),
+			),
 		).toMatchObject({
 			code: 'ARGUMENT',
 			context: { mean: 2 },
@@ -948,7 +966,12 @@ describe('prepareImage', () => {
 			{ width: 2, height: 2, samples: new Uint8Array(12).fill(128) },
 			IMAGE_PROJECTOR,
 		)
-		expect(image.grid).toStrictEqual({ width: 96, height: 96, columns: 3, rows: 3 })
+		expect(image.grid).toStrictEqual({
+			width: 96,
+			height: 96,
+			columns: 3,
+			rows: 3,
+		})
 		expect(image.values.length).toBe(3 * 96 * 96)
 		expect(image.values.every((value) => value === 65794 / 2 ** 24)).toBe(true)
 	})
@@ -960,7 +983,12 @@ describe('prepareImage', () => {
 			samples: Uint8Array.from({ length: 128 * 64 * 3 }, (_, index) => (index * 7) % 256),
 		}
 		const image = prepareImage(raster, IMAGE_PROJECTOR)
-		expect(image.grid).toStrictEqual({ width: 128, height: 64, columns: 4, rows: 2 })
+		expect(image.grid).toStrictEqual({
+			width: 128,
+			height: 64,
+			columns: 4,
+			rows: 2,
+		})
 		expect(image.values).toStrictEqual(normalizeRaster(raster, IMAGE_PROJECTOR))
 	})
 
@@ -984,7 +1012,12 @@ describe('prepareImage', () => {
 			}).decode(),
 			IMAGE_PROJECTOR,
 		)
-		expect(image.grid).toStrictEqual({ width: 128, height: 96, columns: 4, rows: 3 })
+		expect(image.grid).toStrictEqual({
+			width: 128,
+			height: 96,
+			columns: 4,
+			rows: 3,
+		})
 		expect(await digestBytes(new Uint8Array(Float32Array.from(image.values).buffer))).toBe(
 			IMAGE_DIGEST,
 		)
@@ -1004,7 +1037,12 @@ describe('byte and range helpers', () => {
 	it('counts elements and tensor bytes', () => {
 		expect(computeElements([576, 49152])).toBe(28_311_552)
 		expect(computeElements([])).toBe(1)
-		const tensor: GGUFTensor = { name: 'w', dimensions: [3, 2], format: 'BF16', offset: 0 }
+		const tensor: GGUFTensor = {
+			name: 'w',
+			dimensions: [3, 2],
+			format: 'BF16',
+			offset: 0,
+		}
 		expect(computeTensorBytes(tensor)).toBe(12)
 		expect(computeTensorBytes({ ...tensor, format: 'F32' })).toBe(24)
 	})
@@ -1136,7 +1174,10 @@ describe('readGGUFHeader', () => {
 	it('records the byte a truncated header needs, and only for a truncation', () => {
 		const bytes = buildHandGGUF(HAND_FILE)
 		expect(() => readGGUFHeader(bytes.slice(0, 60), bytes.length)).toThrow(
-			expect.objectContaining({ code: 'FORMAT', context: expect.objectContaining({ end: 64 }) }),
+			expect.objectContaining({
+				code: 'FORMAT',
+				context: expect.objectContaining({ end: 64 }),
+			}),
 		)
 		expect(extractTruncation(new InferError('x', { code: 'FORMAT', context: { end: 64 } }))).toBe(
 			64,
@@ -1147,7 +1188,10 @@ describe('readGGUFHeader', () => {
 		).toBeUndefined()
 		expect(extractTruncation(new Error('x'))).toBeUndefined()
 		expect(() => checkBytes(new DataView(new ArrayBuffer(4)), 2, 4)).toThrow(
-			expect.objectContaining({ code: 'FORMAT', context: { offset: 2, end: 6, available: 4 } }),
+			expect.objectContaining({
+				code: 'FORMAT',
+				context: { offset: 2, end: 6, available: 4 },
+			}),
 		)
 	})
 })
@@ -1175,7 +1219,14 @@ describe('readGGUF', () => {
 			new Map<string, GGUFValue>([
 				['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
 			]),
-			[{ name: 'w', dimensions: [data.length / 4], format: 'F32', offset: 0 }],
+			[
+				{
+					name: 'w',
+					dimensions: [data.length / 4],
+					format: 'F32',
+					offset: 0,
+				},
+			],
 			data,
 		)
 		const { source, recorder } = createRecordingSource(bytes)
@@ -1250,7 +1301,11 @@ describe('readGGUFFile', () => {
 				'The head load',
 				controller.signal,
 			),
-		).rejects.toMatchObject({ code: 'ABORT', message: 'The head load was aborted.', cause: reason })
+		).rejects.toMatchObject({
+			code: 'ABORT',
+			message: 'The head load was aborted.',
+			cause: reason,
+		})
 	})
 
 	it('refuses bytes that are not GGUF with FORMAT, and a signal aborted before the read with ABORT', async () => {
@@ -1330,19 +1385,46 @@ describe('helpers ggml type names and block geometry', () => {
 	})
 
 	it('sizes a tensor by whole blocks a row', () => {
-		expect(computeTensorBytes({ name: 'w', dimensions: [64, 2], format: 'Q8_0', offset: 0 })).toBe(
-			4 * 34,
-		)
-		expect(computeTensorBytes({ name: 'w', dimensions: [96, 3], format: 'Q5_0', offset: 0 })).toBe(
-			9 * 22,
-		)
-		expect(computeTensorBytes({ name: 'w', dimensions: [512, 3], format: 'Q4_K', offset: 0 })).toBe(
-			6 * 144,
-		)
-		expect(computeTensorBytes({ name: 'w', dimensions: [256], format: 'Q6_K', offset: 0 })).toBe(
-			210,
-		)
-		expect(computeTensorBytes({ name: 'w', dimensions: [3, 5], format: 'F16', offset: 0 })).toBe(30)
+		expect(
+			computeTensorBytes({
+				name: 'w',
+				dimensions: [64, 2],
+				format: 'Q8_0',
+				offset: 0,
+			}),
+		).toBe(4 * 34)
+		expect(
+			computeTensorBytes({
+				name: 'w',
+				dimensions: [96, 3],
+				format: 'Q5_0',
+				offset: 0,
+			}),
+		).toBe(9 * 22)
+		expect(
+			computeTensorBytes({
+				name: 'w',
+				dimensions: [512, 3],
+				format: 'Q4_K',
+				offset: 0,
+			}),
+		).toBe(6 * 144)
+		expect(
+			computeTensorBytes({
+				name: 'w',
+				dimensions: [256],
+				format: 'Q6_K',
+				offset: 0,
+			}),
+		).toBe(210)
+		expect(
+			computeTensorBytes({
+				name: 'w',
+				dimensions: [3, 5],
+				format: 'F16',
+				offset: 0,
+			}),
+		).toBe(30)
 	})
 
 	it('reads a partial block as a mismatch of the innermost extent alone', () => {
@@ -1373,13 +1455,23 @@ describe('helpers block format admissions', () => {
 		const header = readGGUFHeader(
 			buildHandGGUF({
 				tensors: [
-					{ name: 'w', dimensions: [GGUF_BLOCKS[format].elements * 2, 2], code, offset: 0 },
+					{
+						name: 'w',
+						dimensions: [GGUF_BLOCKS[format].elements * 2, 2],
+						code,
+						offset: 0,
+					},
 				],
 				data: new Array<number>(GGUF_BLOCKS[format].bytes * 4).fill(0),
 			}),
 		)
 		expect(header.tensors).toStrictEqual([
-			{ name: 'w', dimensions: [GGUF_BLOCKS[format].elements * 2, 2], format, offset: 0 },
+			{
+				name: 'w',
+				dimensions: [GGUF_BLOCKS[format].elements * 2, 2],
+				format,
+				offset: 0,
+			},
 		])
 	})
 
@@ -1404,7 +1496,10 @@ describe('helpers block format admissions', () => {
 
 	it('refuses an identifier no ggml type holds, naming the number alone', () => {
 		const error = captureHeaderRefusal(99, [32], 64)
-		expect(error).toMatchObject({ code: 'FORMAT', context: { format: 99 } })
+		expect(error).toMatchObject({
+			code: 'FORMAT',
+			context: { format: 99 },
+		})
 		expect(isInferError(error) && error.message).toContain('format 99')
 	})
 
@@ -1421,14 +1516,29 @@ describe('helpers block format admissions', () => {
 			code: 'FORMAT',
 			context: { extent: 255 },
 		})
-		expect(captureHeaderRefusal(8, [64], 64)).toMatchObject({ code: 'FORMAT' })
-		expect(captureHeaderRefusal(12, [256], 128)).toMatchObject({ code: 'FORMAT' })
+		expect(captureHeaderRefusal(8, [64], 64)).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(captureHeaderRefusal(12, [256], 128)).toMatchObject({
+			code: 'FORMAT',
+		})
 	})
 
 	it('refuses a partial block in the records a writer is given, with ARGUMENT', () => {
 		expect(
 			captureError(() =>
-				checkGGUFTensors([{ name: 'w', dimensions: [16, 2], format: 'Q8_0', offset: 0 }], 64, 32),
+				checkGGUFTensors(
+					[
+						{
+							name: 'w',
+							dimensions: [16, 2],
+							format: 'Q8_0',
+							offset: 0,
+						},
+					],
+					64,
+					32,
+				),
 			),
 		).toMatchObject({ code: 'ARGUMENT' })
 		expect(() =>
@@ -1455,7 +1565,9 @@ describe('helpers block format admissions', () => {
 			const bytes = buildFixtureSafetensors([
 				{ name: 'a', dtype, shape: [32], bytes: new Uint8Array(34) },
 			])
-			expect(captureError(() => readSafetensors(bytes))).toMatchObject({ code: 'FORMAT' })
+			expect(captureError(() => readSafetensors(bytes))).toMatchObject({
+				code: 'FORMAT',
+			})
 			expect(
 				captureError(() =>
 					readSafetensorsEntry('a', { dtype, shape: [32], data_offsets: [0, 34] }, 34),
@@ -1464,7 +1576,12 @@ describe('helpers block format admissions', () => {
 		}
 		expect(
 			readSafetensorsEntry('a', { dtype: 'F16', shape: [2, 3], data_offsets: [0, 12] }, 12),
-		).toStrictEqual({ name: 'a', dimensions: [3, 2], format: 'F16', offset: 0 })
+		).toStrictEqual({
+			name: 'a',
+			dimensions: [3, 2],
+			format: 'F16',
+			offset: 0,
+		})
 	})
 
 	it('refuses a block whose scale is infinite or NaN, in any block of any format', () => {
@@ -1749,7 +1866,14 @@ describe('buildGGUF', () => {
 	it('round-trips through the reader, with a custom alignment', () => {
 		const metadata = new Map<string, GGUFValue>([
 			['general.alignment', { encoding: 'uint32', value: 64 }],
-			['a.i64s', { encoding: 'array', element: 'int64', value: [-1n, 2n ** 62n] }],
+			[
+				'a.i64s',
+				{
+					encoding: 'array',
+					element: 'int64',
+					value: [-1n, 2n ** 62n],
+				},
+			],
 			['a.empty', { encoding: 'array', element: 'string', value: [] }],
 			['a.text', { encoding: 'string', value: 'naïve 😀' }],
 		])
@@ -1765,7 +1889,12 @@ describe('buildGGUF', () => {
 
 	it('writes a file with no tensors and no metadata', () => {
 		const header = readGGUFHeader(buildGGUF(new Map(), [], new Uint8Array(0)))
-		expect(header).toStrictEqual({ version: 3, metadata: new Map(), tensors: [], offset: 32 })
+		expect(header).toStrictEqual({
+			version: 3,
+			metadata: new Map(),
+			tensors: [],
+			offset: 32,
+		})
 	})
 
 	it('encodes values as the hand encoder does', () => {
@@ -1778,7 +1907,14 @@ describe('buildGGUF', () => {
 			0, 0, 0, 0, 7,
 		])
 		expect(
-			Array.from(encodeGGUFTensor({ name: 'a', dimensions: [2], format: 'F32', offset: 0 })),
+			Array.from(
+				encodeGGUFTensor({
+					name: 'a',
+					dimensions: [2],
+					format: 'F32',
+					offset: 0,
+				}),
+			),
 		).toStrictEqual([
 			...encodeHandString('a'),
 			...encodeHandUnsigned(1, 4),
@@ -1814,7 +1950,12 @@ describe('buildGGUF', () => {
 	})
 
 	it('refuses tensor records that do not fit their data with ARGUMENT', () => {
-		const tensor: GGUFTensor = { name: 't', dimensions: [2], format: 'F32', offset: 0 }
+		const tensor: GGUFTensor = {
+			name: 't',
+			dimensions: [2],
+			format: 'F32',
+			offset: 0,
+		}
 		const cases: ReadonlyArray<readonly GGUFTensor[]> = [
 			[{ ...tensor, offset: 4 }],
 			[{ ...tensor, dimensions: [32] }],
@@ -1849,9 +1990,24 @@ describe('buildGGUF', () => {
 
 describe('findTensorOverlap', () => {
 	it('finds the first tensor, in data order, whose data starts inside the data before it', () => {
-		const wide: GGUFTensor = { name: 'wide', dimensions: [8], format: 'F32', offset: 0 }
-		const middle: GGUFTensor = { name: 'middle', dimensions: [4], format: 'F32', offset: 16 }
-		const last: GGUFTensor = { name: 'last', dimensions: [2, 2], format: 'BF16', offset: 48 }
+		const wide: GGUFTensor = {
+			name: 'wide',
+			dimensions: [8],
+			format: 'F32',
+			offset: 0,
+		}
+		const middle: GGUFTensor = {
+			name: 'middle',
+			dimensions: [4],
+			format: 'F32',
+			offset: 16,
+		}
+		const last: GGUFTensor = {
+			name: 'last',
+			dimensions: [2, 2],
+			format: 'BF16',
+			offset: 48,
+		}
 		expect(findTensorOverlap([wide, middle, last])).toBe(middle)
 		expect(findTensorOverlap([last, middle, wide])).toBe(middle)
 		const narrow: GGUFTensor = { ...wide, dimensions: [4] }
@@ -1860,8 +2016,18 @@ describe('findTensorOverlap', () => {
 	})
 
 	it('keeps the listed order of tensors at one offset, and finds nothing in fewer than two', () => {
-		const first: GGUFTensor = { name: 'first', dimensions: [4], format: 'F32', offset: 0 }
-		const second: GGUFTensor = { name: 'second', dimensions: [4], format: 'F32', offset: 0 }
+		const first: GGUFTensor = {
+			name: 'first',
+			dimensions: [4],
+			format: 'F32',
+			offset: 0,
+		}
+		const second: GGUFTensor = {
+			name: 'second',
+			dimensions: [4],
+			format: 'F32',
+			offset: 0,
+		}
 		expect(findTensorOverlap([first, second])).toBe(second)
 		expect(findTensorOverlap([second, first])).toBe(first)
 		expect(findTensorOverlap([first])).toBeUndefined()
@@ -1956,7 +2122,10 @@ describe('helpers metadata readers', () => {
 	it('requires a present value', () => {
 		expect(requireMetadata(3, 'k')).toBe(3)
 		expect(() => requireMetadata(undefined, 'llama.block_count')).toThrow(
-			expect.objectContaining({ code: 'FORMAT', context: { key: 'llama.block_count' } }),
+			expect.objectContaining({
+				code: 'FORMAT',
+				context: { key: 'llama.block_count' },
+			}),
 		)
 	})
 })
@@ -1995,8 +2164,16 @@ describe('readArchitecture', () => {
 		sparse.delete('llama.attention.head_count_kv')
 		sparse.delete('llama.vocab_size')
 		sparse.delete('llama.rope.freq_base')
-		sparse.set('tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: ['a', 'b'] })
-		expect(readArchitecture(sparse)).toMatchObject({ groups: 9, vocabulary: 2, theta: 10_000 })
+		sparse.set('tokenizer.ggml.tokens', {
+			encoding: 'array',
+			element: 'string',
+			value: ['a', 'b'],
+		})
+		expect(readArchitecture(sparse)).toMatchObject({
+			groups: 9,
+			vocabulary: 2,
+			theta: 10_000,
+		})
 	})
 
 	it('refuses another architecture, heads that do not divide, and an unusable value', () => {
@@ -2062,13 +2239,19 @@ describe('readArchitecture', () => {
 				...counted,
 				['qwen35.attention.recurrent_layers', flags],
 			])
-			expect(readArchitecture(metadata)).toStrictEqual({ ...HYBRID_ARCHITECTURE, predictors: 1 })
+			expect(readArchitecture(metadata)).toStrictEqual({
+				...HYBRID_ARCHITECTURE,
+				predictors: 1,
+			})
 		}
 		const defaulted = buildHybridMetadata([
 			['qwen35.attention.head_count_kv', undefined],
 			['qwen35.rope.freq_base', undefined],
 		])
-		expect(readArchitecture(defaulted)).toMatchObject({ groups: 2, theta: 10_000 })
+		expect(readArchitecture(defaulted)).toMatchObject({
+			groups: 2,
+			theta: 10_000,
+		})
 	})
 
 	it('reads an unlisted layer count past any file without building a list for it', () => {
@@ -2099,7 +2282,14 @@ describe('readArchitecture', () => {
 		const flagged = buildHybridMetadata([
 			['qwen35.block_count', { encoding: 'uint32', value: 5 }],
 			['qwen35.nextn_predict_layers', { encoding: 'uint32', value: 1 }],
-			[key, { encoding: 'array', element: 'bool', value: [true, true, true, false, true] }],
+			[
+				key,
+				{
+					encoding: 'array',
+					element: 'bool',
+					value: [true, true, true, false, true],
+				},
+			],
 		])
 		expect(captureError(() => readArchitecture(flagged))).toMatchObject({
 			code: 'FORMAT',
@@ -2169,7 +2359,10 @@ describe('readArchitecture', () => {
 			])
 			expect([name, captureError(() => readArchitecture(metadata))]).toMatchObject([
 				name,
-				{ code: 'FORMAT', message: expect.stringContaining('describes no') },
+				{
+					code: 'FORMAT',
+					message: expect.stringContaining('describes no'),
+				},
 			])
 		}
 		// The heads' inner width alone reaches the width, so the bound is read at its edge.
@@ -2195,7 +2388,10 @@ describe('readArchitecture', () => {
 			context: { key: 'qwen35.ssm.state_size' },
 		})
 		const other = new Map(llama)
-		other.set('general.architecture', { encoding: 'string', value: 'toString' })
+		other.set('general.architecture', {
+			encoding: 'string',
+			value: 'toString',
+		})
 		expect(captureError(() => readFamily(other))).toMatchObject({
 			code: 'FORMAT',
 			message:
@@ -2283,7 +2479,10 @@ describe('helpers head records', () => {
 
 	it('stores each member under its orkestrel key and encoding', () => {
 		const metadata = headRecordToMetadata(HEAD_RECORD_FIXTURE)
-		expect(metadata.get('orkestrel.depth')).toStrictEqual({ encoding: 'uint32', value: 18 })
+		expect(metadata.get('orkestrel.depth')).toStrictEqual({
+			encoding: 'uint32',
+			value: 18,
+		})
 		expect(metadata.get('orkestrel.calibration.temperature')).toStrictEqual({
 			encoding: 'float64',
 			value: 1.4,
@@ -2305,7 +2504,10 @@ describe('helpers head records', () => {
 		metadata.set('orkestrel.color', { encoding: 'string', value: 'red' })
 		expect(() => readHeadRecord(metadata)).toThrow(expect.objectContaining({ code: 'RECORD' }))
 		const nested = new Map(headRecordToMetadata(HEAD_RECORD_FIXTURE))
-		nested.set('orkestrel.calibration.scale', { encoding: 'float64', value: 2 })
+		nested.set('orkestrel.calibration.scale', {
+			encoding: 'float64',
+			value: 2,
+		})
 		expect(() => readHeadRecord(nested)).toThrow(expect.objectContaining({ code: 'RECORD' }))
 		expect(() => admitHeadRecord({ ...HEAD_RECORD_FIXTURE, color: 'red' })).toThrow(
 			expect.objectContaining({ code: 'RECORD' }),
@@ -2334,7 +2536,14 @@ describe('helpers head records', () => {
 			['orkestrel.seed', { encoding: 'int64', value: 7n }],
 			['orkestrel.calibration.temperature', { encoding: 'float64', value: 0 }],
 			['orkestrel.calibration.bias', { encoding: 'array', element: 'float64', value: [0, 0] }],
-			['orkestrel.labels', { encoding: 'array', element: 'string', value: ['a', 'a', 'b'] }],
+			[
+				'orkestrel.labels',
+				{
+					encoding: 'array',
+					element: 'string',
+					value: ['a', 'a', 'b'],
+				},
+			],
 			['orkestrel.labels', { encoding: 'array', element: 'string', value: ['a'] }],
 			['orkestrel.calibration', { encoding: 'float64', value: 1 }],
 			['orkestrel.metrics.auc', { encoding: 'float64', value: Number.NaN }],
@@ -2350,7 +2559,10 @@ describe('helpers head records', () => {
 		expect(() => readHeadRecord(new Map())).toThrow(expect.objectContaining({ code: 'RECORD' }))
 		for (const name of ['', 'a.b']) {
 			expect(() =>
-				headRecordToMetadata({ ...HEAD_RECORD_FIXTURE, metrics: { [name]: 1 } }),
+				headRecordToMetadata({
+					...HEAD_RECORD_FIXTURE,
+					metrics: { [name]: 1 },
+				}),
 			).toThrow(expect.objectContaining({ code: 'RECORD' }))
 		}
 	})
@@ -2375,7 +2587,12 @@ describe('helpers head records', () => {
 describe('helpers safetensors', () => {
 	it('reads entries with GGUF-ordered extents and data-section offsets', () => {
 		const bytes = buildFixtureSafetensors([
-			{ name: 'a', dtype: 'BF16', shape: [2, 3], bytes: new Uint8Array(12) },
+			{
+				name: 'a',
+				dtype: 'BF16',
+				shape: [2, 3],
+				bytes: new Uint8Array(12),
+			},
 			{ name: 'b', dtype: 'F32', shape: [2], bytes: new Uint8Array(8) },
 		])
 		const [tensors, start] = readSafetensors(bytes)
@@ -2387,7 +2604,12 @@ describe('helpers safetensors', () => {
 	})
 
 	it('refuses each malformed file with FORMAT', () => {
-		const entry = { name: 'a', dtype: 'F32', shape: [2], bytes: new Uint8Array(8) }
+		const entry = {
+			name: 'a',
+			dtype: 'F32',
+			shape: [2],
+			bytes: new Uint8Array(8),
+		}
 		const cases: readonly Uint8Array[] = [
 			buildFixtureSafetensors([entry]).slice(0, 4),
 			Uint8Array.from(encodeHandUnsigned(2n ** 40n, 8)),
@@ -2439,7 +2661,10 @@ describe('configToMetadata', () => {
 			encoding: 'uint32',
 			value: 4,
 		})
-		expect(metadata.get('llama.context_length')).toStrictEqual({ encoding: 'uint32', value: 64 })
+		expect(metadata.get('llama.context_length')).toStrictEqual({
+			encoding: 'uint32',
+			value: 64,
+		})
 		expect(metadata.get('tokenizer.ggml.bos_token_id')).toStrictEqual({
 			encoding: 'uint32',
 			value: 0,
@@ -2463,7 +2688,10 @@ describe('configToMetadata', () => {
 			encoding: 'uint32',
 			value: 2,
 		})
-		expect(metadata.get('llama.context_length')).toStrictEqual({ encoding: 'uint32', value: 2048 })
+		expect(metadata.get('llama.context_length')).toStrictEqual({
+			encoding: 'uint32',
+			value: 2048,
+		})
 		expect(metadata.has('tokenizer.ggml.bos_token_id')).toBe(false)
 	})
 
@@ -2516,7 +2744,11 @@ describe('configToMetadata', () => {
 			layer_types: ['linear_attention', 'linear_attention', 'linear_attention', 'full_attention'],
 		}
 		const nested = configToMetadata(
-			JSON.stringify({ model_type: 'qwen3_5', tie_word_embeddings: true, text_config: textConfig }),
+			JSON.stringify({
+				model_type: 'qwen3_5',
+				tie_word_embeddings: true,
+				text_config: textConfig,
+			}),
 		)
 		const flat = configToMetadata(JSON.stringify(textConfig))
 		expect(nested).toStrictEqual(flat)
@@ -2634,7 +2866,11 @@ describe('tokenizerToMetadata', () => {
 	it('reads the GPT-2 pre-tokenizer and the string merge form', () => {
 		expect(
 			readTokenizerPre({
-				pre_tokenizer: { type: 'ByteLevel', add_prefix_space: false, use_regex: true },
+				pre_tokenizer: {
+					type: 'ByteLevel',
+					add_prefix_space: false,
+					use_regex: true,
+				},
 			}),
 		).toBe('gpt-2')
 		expect(readMerges([['a', 'b'], 'c d'])).toStrictEqual(['a b', 'c d'])
@@ -2644,7 +2880,9 @@ describe('tokenizerToMetadata', () => {
 
 	it('marks a non-special added token as defined', () => {
 		const metadata = tokenizerToMetadata(
-			buildTokenizerJSON({ added_tokens: [buildFixtureAdded({ special: false })] }),
+			buildTokenizerJSON({
+				added_tokens: [buildFixtureAdded({ special: false })],
+			}),
 		)
 		expect(readMetadataIntegers(metadata, 'tokenizer.ggml.token_type')?.[0]).toBe(4)
 	})
@@ -2671,7 +2909,12 @@ describe('tokenizerToMetadata', () => {
 			buildChatBaseTokenizerJSON(),
 			buildTokenizerConfigJSON({
 				bos_token: '<|im_start|>',
-				eos_token: { content: '<|im_end|>', lstrip: false, normalized: false, special: true },
+				eos_token: {
+					content: '<|im_end|>',
+					lstrip: false,
+					normalized: false,
+					special: true,
+				},
 				eot_token: FIXTURE_SPECIAL,
 				eom_token: '<|im_end|>',
 				chat_template: CHAT_BASE_TEMPLATE,
@@ -2705,7 +2948,15 @@ describe('tokenizerToMetadata', () => {
 			[null, false, false],
 			[null, null, false],
 			[null, undefined, false],
-			[{ type: 'ByteLevel', add_prefix_space: false, trim_offsets: true }, true, false],
+			[
+				{
+					type: 'ByteLevel',
+					add_prefix_space: false,
+					trim_offsets: true,
+				},
+				true,
+				false,
+			],
 		] as const) {
 			const metadata = tokenizerToMetadata(
 				buildTokenizerJSON({ post_processor: processor }),
@@ -2747,7 +2998,12 @@ describe('tokenizerToMetadata', () => {
 			[{ eos_token: { content: 2 } }, 'eos_token'],
 			[{ eot_token: ['<|im_end|>'] }, 'eot_token'],
 			[{ eom_token: true }, 'eom_token'],
-			[{ chat_template: [{ name: 'default', template: CHAT_BASE_TEMPLATE }] }, 'chat_template'],
+			[
+				{
+					chat_template: [{ name: 'default', template: CHAT_BASE_TEMPLATE }],
+				},
+				'chat_template',
+			],
 			[{ add_bos_token: 'yes' }, 'add_bos_token'],
 		] as const) {
 			expect(
@@ -2801,7 +3057,11 @@ describe('tokenizerToMetadata', () => {
 					behavior: 'Isolated',
 					invert: false,
 				},
-				{ type: 'ByteLevel', add_prefix_space: false, use_regex: false },
+				{
+					type: 'ByteLevel',
+					add_prefix_space: false,
+					use_regex: false,
+				},
 			],
 		}
 		expect(readTokenizerPre({ pre_tokenizer: qwenPre })).toBe('qwen35')
@@ -2865,7 +3125,10 @@ describe('tokenizerToMetadata', () => {
 			tie_word_embeddings: true,
 		})
 		const { metadata: padded } = buildBaseMetadata(
-			buildTokenizerJSON({ normalizer: { type: 'NFC' }, pre_tokenizer: qwenPre }),
+			buildTokenizerJSON({
+				normalizer: { type: 'NFC' },
+				pre_tokenizer: qwenPre,
+			}),
 			qwenConfig,
 		)
 		expect(readMetadataStrings(padded, 'tokenizer.ggml.tokens')?.slice(264)).toStrictEqual([
@@ -3067,14 +3330,21 @@ describe('importBase', () => {
 			[buildConfigJSON({ bos_token_id: 300 }), undefined, 'tokenizer.ggml.bos_token_id', '300'],
 			[
 				buildConfigJSON({ bos_token_id: undefined }),
-				buildTokenizerConfigJSON({ bos_token: undefined, add_bos_token: true }),
+				buildTokenizerConfigJSON({
+					bos_token: undefined,
+					add_bos_token: true,
+				}),
 				'tokenizer.ggml.add_bos_token',
 				'add_bos_token',
 			],
 		] as const) {
 			expect(
 				captureError(() => importBase(weights, buildTokenizerJSON(), config, settings)),
-			).toMatchObject({ code: 'FORMAT', context: { key }, message: expect.stringContaining(named) })
+			).toMatchObject({
+				code: 'FORMAT',
+				context: { key },
+				message: expect.stringContaining(named),
+			})
 		}
 		expect(() =>
 			importBase(
@@ -3118,7 +3388,10 @@ describe('importBase', () => {
 					buildConfigJSON({ tie_word_embeddings: tie }),
 				),
 			)
-			expect(header.tensors.at(-1)).toMatchObject({ name: 'output.weight', dimensions: [8, 264] })
+			expect(header.tensors.at(-1)).toMatchObject({
+				name: 'output.weight',
+				dimensions: [8, 264],
+			})
 		}
 	})
 
@@ -3132,7 +3405,12 @@ describe('importBase', () => {
 				shape,
 				bytes: new Uint8Array(computeElements(shape) * 2),
 			})),
-			{ name: 'model.rotary.inv_freq', dtype: 'F32', shape: [2], bytes: new Uint8Array(8) },
+			{
+				name: 'model.rotary.inv_freq',
+				dtype: 'F32',
+				shape: [2],
+				bytes: new Uint8Array(8),
+			},
 		])
 		const missing = buildFixtureSafetensors(
 			FIXTURE_TENSORS.slice(1).map(([name, shape]) => ({
@@ -3468,7 +3746,11 @@ describe('matchesElements', () => {
 			captureError(() => readNamedTensor(base, header, 'output_norm.weight', [width, 1])),
 		).toMatchObject({
 			code: 'FORMAT',
-			context: { name: 'output_norm.weight', dimensions: [width], expected: [width, 1] },
+			context: {
+				name: 'output_norm.weight',
+				dimensions: [width],
+				expected: [width, 1],
+			},
 		})
 		const tensor: CheckpointTensor = {
 			name: 'grid',
@@ -3628,7 +3910,10 @@ describe('helpers checkpoint interop', () => {
 			captureError(() =>
 				importBase(weights, tokenizer, buildConfigJSON({ tie_word_embeddings: 'yes' })),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { key: 'tie_word_embeddings' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { key: 'tie_word_embeddings' },
+		})
 	})
 
 	it('refuses tensors that share a name or whose bytes disagree with their extents', () => {
@@ -3636,7 +3921,10 @@ describe('helpers checkpoint interop', () => {
 		const config = buildConfigJSON()
 		const first = requireValue(tensors[0], 'the fixture holds the embedding')
 		const duplicated = captureError(() => importTensors([...tensors, first], tokenizer, config))
-		expect(duplicated).toMatchObject({ code: 'FORMAT', context: { name: first.name } })
+		expect(duplicated).toMatchObject({
+			code: 'FORMAT',
+			context: { name: first.name },
+		})
 		expect(
 			captureError(() =>
 				importTensors(
@@ -3717,7 +4005,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		const streamed = joinBytes(
 			await Array.fromAsync(
 				streamBase({
-					source: { layout: 'single', weights: new MemorySource(weights) },
+					source: {
+						layout: 'single',
+						weights: new MemorySource(weights),
+					},
 					tokenizer,
 					config,
 					chunk: 256,
@@ -3765,7 +4056,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 					: joinBytes(
 							await Array.fromAsync(
 								streamBase({
-									source: { layout: 'single', weights: new MemorySource(weights) },
+									source: {
+										layout: 'single',
+										weights: new MemorySource(weights),
+									},
 									tokenizer,
 									config,
 									recipe,
@@ -3775,7 +4069,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 			const plain = joinBytes(
 				await Array.fromAsync(
 					streamBase({
-						source: { layout: 'single', weights: new MemorySource(trunk.weights) },
+						source: {
+							layout: 'single',
+							weights: new MemorySource(trunk.weights),
+						},
 						tokenizer: trunk.tokenizer,
 						config: trunk.config,
 						...(recipe === undefined ? {} : { recipe }),
@@ -3812,7 +4109,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 			})
 			onTestFinished(() => drafter.destroy())
 			const [plainTokens] = await collectDrafterGeneration(
-				backbone.generate(DRAFTER_PROMPT, { limit: 6, sampler: createSampler({ temperature: 0 }) }),
+				backbone.generate(DRAFTER_PROMPT, {
+					limit: 6,
+					sampler: createSampler({ temperature: 0 }),
+				}),
 			)
 			const [draftedTokens, drafted] = await collectDrafterGeneration(
 				backbone.generate(DRAFTER_PROMPT, {
@@ -3840,7 +4140,11 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		})
 		const misshapen = predictor.map((entry) =>
 			entry.name === 'mtp.norm.weight'
-				? { ...entry, shape: [entry.shape.length], bytes: entry.bytes.subarray(0, 4) }
+				? {
+						...entry,
+						shape: [entry.shape.length],
+						bytes: entry.bytes.subarray(0, 4),
+					}
 				: entry,
 		)
 		const checkpoint = readCheckpoint(
@@ -3861,7 +4165,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		const stray = { ...lone, name: 'mtp.layers.1.mlp.up_proj.weight' }
 		expect(
 			captureError(() => importTensors([...readCheckpoint(weights), stray], tokenizer, config)),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'mtp.layers.1.mlp.up_proj.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'mtp.layers.1.mlp.up_proj.weight' },
+		})
 		const root = requireValue(parseJSONAs(config, isRecord), 'config.json')
 		const text = root['text_config']
 		const textConfig = isRecord(text) ? text : {}
@@ -3892,14 +4199,22 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 					configToMetadata(
 						JSON.stringify({
 							...root,
-							text_config: { ...textConfig, mtp_num_hidden_layers: count },
+							text_config: {
+								...textConfig,
+								mtp_num_hidden_layers: count,
+							},
 						}),
 					),
 				),
 			).toMatchObject({ code: 'FORMAT' })
 			expect(
 				captureError(() =>
-					configToMetadata(JSON.stringify({ ...root, mtp_num_hidden_layers: count })),
+					configToMetadata(
+						JSON.stringify({
+							...root,
+							mtp_num_hidden_layers: count,
+						}),
+					),
 				),
 			).toMatchObject({ code: 'FORMAT' })
 		}
@@ -3942,12 +4257,17 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		expect(aFloats[0]).toBeCloseTo(-1, 6)
 		expect(aFloats[1]).toBeCloseTo(-2, 6)
 		const streamBad = streamBase({
-			source: { layout: 'single', weights: new MemorySource(Uint8Array.of(1)) },
+			source: {
+				layout: 'single',
+				weights: new MemorySource(Uint8Array.of(1)),
+			},
 			tokenizer: '{}',
 			config: '{}',
 			chunk: 0,
 		})
-		return expect(Array.fromAsync(streamBad)).rejects.toMatchObject({ code: 'ARGUMENT' })
+		return expect(Array.fromAsync(streamBad)).rejects.toMatchObject({
+			code: 'ARGUMENT',
+		})
 	})
 
 	it('reorders delta value-head rows and columns between HF grouped and GGUF tiled order', () => {
@@ -3992,7 +4312,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 				const single = joinBytes(
 					await Array.fromAsync(
 						streamBase({
-							source: { layout: 'single', weights: new MemorySource(weights) },
+							source: {
+								layout: 'single',
+								weights: new MemorySource(weights),
+							},
 							tokenizer,
 							config,
 							chunk: 64,
@@ -4015,7 +4338,11 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 				const sharded = joinBytes(
 					await Array.fromAsync(
 						streamBase({
-							source: { layout: 'sharded', index: shardIndex, shards: shardSources },
+							source: {
+								layout: 'sharded',
+								index: shardIndex,
+								shards: shardSources,
+							},
 							tokenizer,
 							config,
 							chunk: 64,
@@ -4047,7 +4374,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		const streamedImported = joinBytes(
 			await Array.fromAsync(
 				streamBase({
-					source: { layout: 'single', weights: new MemorySource(weights) },
+					source: {
+						layout: 'single',
+						weights: new MemorySource(weights),
+					},
 					tokenizer,
 					config,
 					chunk: 256,
@@ -4106,11 +4436,15 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		const shortPrefix = wrapByteSource(backing.size, async (offset, length, signal) =>
 			offset === 0 ? new Uint8Array(4) : backing.read(offset, length, signal),
 		)
-		await expect(readSafetensorsSource(shortPrefix)).rejects.toMatchObject({ code: 'FORMAT' })
+		await expect(readSafetensorsSource(shortPrefix)).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
 		const shortHeader = wrapByteSource(backing.size, async (offset, length, signal) =>
 			offset === 8 ? new Uint8Array(Math.max(0, length - 2)) : backing.read(offset, length, signal),
 		)
-		await expect(readSafetensorsSource(shortHeader)).rejects.toMatchObject({ code: 'FORMAT' })
+		await expect(readSafetensorsSource(shortHeader)).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
 		const [, dataOffset] = await readSafetensorsSource(backing)
 		const shortTensor = wrapByteSource(backing.size, async (offset, length, signal) =>
 			offset >= dataOffset ? new Uint8Array(0) : backing.read(offset, length, signal),
@@ -4154,7 +4488,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 					chunk: 64,
 				}),
 			),
-		).rejects.toMatchObject({ code: 'FORMAT', context: { name: 'lm_head.weight', received: 0 } })
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'lm_head.weight', received: 0 },
+		})
 		const tiedMixed = buildFixtureSafetensors([
 			...buildFixtureEntries('F32'),
 			buildFixtureOutput('F16'),
@@ -4177,7 +4514,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 					chunk: 64,
 				}),
 			),
-		).rejects.toMatchObject({ code: 'FORMAT', context: { name: 'lm_head.weight' } })
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'lm_head.weight' },
+		})
 		const seenProgress: Array<readonly [number, number]> = []
 		const firstGenerator = streamBase({
 			source: { layout: 'single', weights: backing },
@@ -4212,7 +4552,10 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 				start: dataOffset + tensor.offset,
 				end: dataOffset + tensor.offset + tensor.dimensions.reduce((a, b) => a * b, 1) * 4,
 			}))
-		const oversized: Array<{ readonly name: string; readonly length: number }> = []
+		const oversized: Array<{
+			readonly name: string
+			readonly length: number
+		}> = []
 		const spy = wrapByteSource(backing.size, async (offset, length, signal) => {
 			for (const range of targetRanges) {
 				if (offset >= range.start && offset < range.end && length > 31) {
@@ -4312,7 +4655,11 @@ describe('quantization encoders, quantizeBase, and streamQuantizedBase', () => {
 	})
 
 	it('resolves GGUF target tensor formats for Q8_0 and Q4_K_M across Llama, Qwen3.5, and small dimensions', () => {
-		const llama30 = { ...SMOLLM_ARCHITECTURE, family: 'llama' as const, layers: 30 }
+		const llama30 = {
+			...SMOLLM_ARCHITECTURE,
+			family: 'llama' as const,
+			layers: 30,
+		}
 		const qwenHybrid = { ...TINY_HYBRID_ARCHITECTURE, layers: 24 }
 		expect([
 			resolveQuantizedFormat(llama30, 'blk.0.attn_norm.weight', [576], 'BF16', true, 'Q4_K_M'),
@@ -4483,7 +4830,10 @@ describe('quantization encoders, quantizeBase, and streamQuantizedBase', () => {
 			const streamedSafetensors = joinBytes(
 				await Array.fromAsync(
 					streamBase({
-						source: { layout: 'single', weights: new MemorySource(weights) },
+						source: {
+							layout: 'single',
+							weights: new MemorySource(weights),
+						},
 						tokenizer,
 						config,
 						recipe,
@@ -4547,7 +4897,10 @@ describe('quantization encoders, quantizeBase, and streamQuantizedBase', () => {
 			const streamedSafetensors = joinBytes(
 				await Array.fromAsync(
 					streamBase({
-						source: { layout: 'single', weights: new MemorySource(weights) },
+						source: {
+							layout: 'single',
+							weights: new MemorySource(weights),
+						},
 						tokenizer,
 						config,
 						recipe,
@@ -4710,7 +5063,10 @@ describe('byte-level BPE helpers', () => {
 		] as const) {
 			expect(
 				captureError(() => checkVocabulary(list, kinds, merges, begin, prepend, ends)),
-			).toMatchObject({ code: 'FORMAT', message: expect.stringContaining(fault) })
+			).toMatchObject({
+				code: 'FORMAT',
+				message: expect.stringContaining(fault),
+			})
 		}
 	})
 })
@@ -5240,7 +5596,10 @@ describe('helpers memory layout', () => {
 		expect(computeProjection(QWEN35_ARCHITECTURE)).toBe(5120)
 		expect(computeProjectedWidth(QWEN35_ARCHITECTURE)).toBe(8224)
 		// Where the attention rows are the wider ones, they set the row.
-		const narrow = { ...QWEN35_ARCHITECTURE, delta: { ...delta, keys: 1, values: 1 } }
+		const narrow = {
+			...QWEN35_ARCHITECTURE,
+			delta: { ...delta, keys: 1, values: 1 },
+		}
 		expect(computeProjectedWidth(narrow)).toBe(5120)
 	})
 
@@ -5560,8 +5919,16 @@ describe('attendRows', () => {
 	})
 
 	it('matches compiled fast attend within 1e-5 of strict reference across past=0 and multi-key runs', () => {
-		const fastCtx = createContext({ compiled: true, strict: false, limit: 16 })
-		const strictCtx = createContext({ compiled: false, strict: true, limit: 16 })
+		const fastCtx = createContext({
+			compiled: true,
+			strict: false,
+			limit: 16,
+		})
+		const strictCtx = createContext({
+			compiled: false,
+			strict: true,
+			limit: 16,
+		})
 		const fastModule = new WebAssembly.Instance(
 			fastCtx.module ?? new WebAssembly.Module(buildKernel(false, false)),
 			{
@@ -5688,13 +6055,21 @@ describe('gateRows', () => {
 	})
 
 	it('matches compiled fast gate and fast exponential bit for bit with computeFastExponential', () => {
-		const context = createContext({ compiled: true, strict: false, limit: 16 })
+		const context = createContext({
+			compiled: true,
+			strict: false,
+			limit: 16,
+		})
 		const { activations } = computeMemoryLayout(context.architecture, context.limit)
 		const view = new Float32Array(context.memory.buffer)
 		const samples = Float32Array.from({ length: 74 }, (_, index) => (index - 37) * 0.6)
 		view.set(samples, activations + 200)
 		const kernel = new Kernel(context)
-		const twin = createContext({ compiled: false, strict: false, limit: 16 })
+		const twin = createContext({
+			compiled: false,
+			strict: false,
+			limit: 16,
+		})
 		new Float32Array(twin.memory.buffer).set(view)
 		const command = { input: 200, output: 1000, width: 37, count: 1 }
 		kernel.gate(command, 0, 37)
@@ -5725,7 +6100,10 @@ describe('gateRows', () => {
 })
 
 describe('checkContext', () => {
-	const context: ExecutorContext = createContext({ compiled: false, limit: 8 })
+	const context: ExecutorContext = createContext({
+		compiled: false,
+		limit: 8,
+	})
 
 	it('admits a context whose memory holds the layout', () => {
 		expect(() => checkContext(context)).not.toThrow()
@@ -5734,7 +6112,10 @@ describe('checkContext', () => {
 	it('refuses counts that are not positive integers, naming each', () => {
 		const error = captureError(() => checkContext({ ...context, limit: 0 }))
 		expect(error).toBeInstanceOf(InferError)
-		expect(error).toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('limit') })
+		expect(error).toMatchObject({
+			code: 'ARGUMENT',
+			message: expect.stringContaining('limit'),
+		})
 		expect(captureError(() => checkContext({ ...context, limit: 1.5 }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
@@ -5759,8 +6140,15 @@ describe('checkContext', () => {
 
 	it('admits a hybrid shape, and refuses its delta blocks, rotary width, or heads outside their bounds, each fault alone', () => {
 		const pages = Math.ceil(computeMemoryLayout(HYBRID_ARCHITECTURE, 8).weights / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-		const hybrid = { ...context, memory, architecture: HYBRID_ARCHITECTURE }
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
+		const hybrid = {
+			...context,
+			memory,
+			architecture: HYBRID_ARCHITECTURE,
+		}
 		const delta = requireValue(HYBRID_ARCHITECTURE.delta)
 		expect(() => checkContext(hybrid)).not.toThrow()
 		const faults: ReadonlyArray<readonly [fault: Partial<Architecture>, message: string]> = [
@@ -5793,16 +6181,29 @@ describe('checkContext', () => {
 		// 3 delta blocks of 192 + 256 elements at any limit, an attention block's key and value rows of 32,
 		// and fused rows of 192 and attention rows of 64: one page holds 8 of each row and not 64.
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
-		const hybrid = { ...context, memory, architecture: HYBRID_ARCHITECTURE }
+		const hybrid = {
+			...context,
+			memory,
+			architecture: HYBRID_ARCHITECTURE,
+		}
 		expect(() => checkContext({ ...hybrid, limit: 8 })).not.toThrow()
 		expect(captureError(() => checkContext({ ...hybrid, limit: 64 }))).toMatchObject({
 			code: 'ARGUMENT',
-			context: { bytes: MEMORY_PAGE, needed: 4 * (3 * 448 + 64 * (2 * 32 + 192 + 64)) },
+			context: {
+				bytes: MEMORY_PAGE,
+				needed: 4 * (3 * 448 + 64 * (2 * 32 + 192 + 64)),
+			},
 		})
 	})
 
 	it('refuses a SIMD head width that is not a multiple of 4', () => {
-		const architecture = { ...TEST_ARCHITECTURE, queries: 32, groups: 16, head: 2, rotary: 2 }
+		const architecture = {
+			...TEST_ARCHITECTURE,
+			queries: 32,
+			groups: 16,
+			head: 2,
+			rotary: 2,
+		}
 		const module = requireValue(createContext({ limit: 8 }).module)
 		expect(captureError(() => checkContext({ ...context, architecture, module }))).toMatchObject({
 			code: 'ARGUMENT',
@@ -5821,7 +6222,10 @@ describe('checkContext', () => {
 	it('caps checkContext activation scratch requirement at FORWARD_CHUNK when limit is larger', () => {
 		const largeLimit = 2048
 		const pages = Math.ceil((4 * computeMemoryLength(TEST_ARCHITECTURE, largeLimit)) / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		expect(() => checkContext({ ...context, memory, limit: largeLimit })).not.toThrow()
 		const minimumBytes =
 			(computeActivationOffset(TEST_ARCHITECTURE, largeLimit) +
@@ -5830,9 +6234,18 @@ describe('checkContext', () => {
 						TEST_ARCHITECTURE.queries * TEST_ARCHITECTURE.head)) *
 			4
 		const shortPages = Math.floor((minimumBytes - 4) / MEMORY_PAGE)
-		const shortMemory = new WebAssembly.Memory({ initial: shortPages, maximum: shortPages })
+		const shortMemory = new WebAssembly.Memory({
+			initial: shortPages,
+			maximum: shortPages,
+		})
 		expect(
-			captureError(() => checkContext({ ...context, memory: shortMemory, limit: largeLimit })),
+			captureError(() =>
+				checkContext({
+					...context,
+					memory: shortMemory,
+					limit: largeLimit,
+				}),
+			),
 		).toMatchObject({
 			code: 'ARGUMENT',
 			context: { bytes: shortPages * MEMORY_PAGE, needed: minimumBytes },
@@ -5849,13 +6262,21 @@ describe('checkBackboneOptions', () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		held.options = options
 		// One page holds what the kernels read at a limit of 128 and not the backbone's whole layout.
-		held.short = { ...options.context, memory: new WebAssembly.Memory({ initial: 1 }), limit: 128 }
+		held.short = {
+			...options.context,
+			memory: new WebAssembly.Memory({ initial: 1 }),
+			limit: 128,
+		}
 	})
 
 	it('admits the options a started executor holds, and a serial executor over a shared memory', () => {
 		const options = requireValue(held.options, 'the backbone options')
 		const pages = options.context.memory.buffer.byteLength / MEMORY_PAGE
-		const shared = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+		const shared = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+			shared: true,
+		})
 		expect(() => checkBackboneOptions(options)).not.toThrow()
 		const context = { ...options.context, memory: shared }
 		expect(() => checkBackboneOptions({ ...options, context })).not.toThrow()
@@ -5887,7 +6308,9 @@ describe('checkBackboneOptions', () => {
 		const options = requireValue(held.options, 'the backbone options')
 		const architecture = HYBRID_ARCHITECTURE
 		const bytes = 4 * computeMemoryLength(architecture, 8)
-		const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / MEMORY_PAGE) })
+		const memory = new WebAssembly.Memory({
+			initial: Math.ceil(bytes / MEMORY_PAGE),
+		})
 		const context = { memory, strict: true, architecture, limit: 8 }
 		expect(() => checkContext(context)).not.toThrow()
 		expect(() => checkBackboneOptions({ ...options, context })).not.toThrow()
@@ -5922,7 +6345,9 @@ describe('checkBackboneOptions', () => {
 			context: { bytes: MEMORY_PAGE, needed },
 			message: `A backbone refuses its options: the memory holds ${MEMORY_PAGE} bytes, fewer than the ${needed} its architecture lays out at a limit of 128.`,
 		})
-		const exact = new WebAssembly.Memory({ initial: Math.ceil(needed / MEMORY_PAGE) })
+		const exact = new WebAssembly.Memory({
+			initial: Math.ceil(needed / MEMORY_PAGE),
+		})
 		const fits = { ...short, memory: exact }
 		expect(() => checkBackboneOptions({ ...options, context: fits })).not.toThrow()
 	})
@@ -5944,17 +6369,33 @@ describe('checkBackboneOptions', () => {
 		const short = requireValue(held.short, 'the short context')
 		const error = captureError(() =>
 			invokeUnchecked(undefined, checkBackboneOptions, [
-				{ ...options, context: short, executor: threaded, digest: 'abc', tied: 1 },
+				{
+					...options,
+					context: short,
+					executor: threaded,
+					digest: 'abc',
+					tied: 1,
+				},
 			]),
 		)
 		expect(error).toMatchObject({
 			code: 'ARGUMENT',
-			context: { digest: 'abc', tied: 1, bytes: MEMORY_PAGE, needed, shared: true },
+			context: {
+				digest: 'abc',
+				tied: 1,
+				bytes: MEMORY_PAGE,
+				needed,
+				shared: true,
+			},
 		})
 		expect(isInferError(error) && error.message.split('; ')).toHaveLength(4)
 		expect(
 			captureError(() =>
-				checkBackboneOptions({ ...options, context: { ...short, limit: 0 }, digest: 'abc' }),
+				checkBackboneOptions({
+					...options,
+					context: { ...short, limit: 0 },
+					digest: 'abc',
+				}),
 			),
 		).toMatchObject({
 			code: 'ARGUMENT',
@@ -5967,10 +6408,18 @@ describe('checkShare and checkSignal', () => {
 	it('admits whole shares within the total and refuses the rest', () => {
 		expect(() => checkShare(0, 0, 4)).not.toThrow()
 		expect(() => checkShare(1, 4, 4)).not.toThrow()
-		expect(captureError(() => checkShare(2, 1, 4))).toMatchObject({ code: 'ARGUMENT' })
-		expect(captureError(() => checkShare(0, 5, 4))).toMatchObject({ code: 'ARGUMENT' })
-		expect(captureError(() => checkShare(-1, 2, 4))).toMatchObject({ code: 'ARGUMENT' })
-		expect(captureError(() => checkShare(0.5, 2, 4))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => checkShare(2, 1, 4))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => checkShare(0, 5, 4))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => checkShare(-1, 2, 4))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => checkShare(0.5, 2, 4))).toMatchObject({
+			code: 'ARGUMENT',
+		})
 	})
 
 	it('refuses an aborted signal with its reason as the cause', () => {
@@ -6097,7 +6546,14 @@ describe('buildMultiplyArguments', () => {
 	} as const
 
 	it('resolves byte addresses from the weight byte and the activations, and the stride', () => {
-		const command = { ...base, weight: 48, input: 8, output: 40, stride: 5, count: 3 }
+		const command = {
+			...base,
+			weight: 48,
+			input: 8,
+			output: 40,
+			stride: 5,
+			count: 3,
+		}
 		expect(buildMultiplyArguments(context, command)).toStrictEqual([
 			48,
 			(activations + 8) * 4,
@@ -6110,7 +6566,12 @@ describe('buildMultiplyArguments', () => {
 	})
 
 	it('reads a quantizing format from the quantized region', () => {
-		const command = { ...base, format: 'Q8_0', columns: 64, count: 2 } as const
+		const command = {
+			...base,
+			format: 'Q8_0',
+			columns: 64,
+			count: 2,
+		} as const
 		expect(buildMultiplyArguments(context, command)[1]).toBe(layout.quantized)
 		expect(buildQuantizeArguments(context, command)).toStrictEqual([
 			activations * 4,
@@ -6144,19 +6605,40 @@ describe('buildMultiplyArguments', () => {
 
 	it('admits a BF16 matrix at 2 bytes a weight, and refuses a compiled column count that is not a multiple of 4', () => {
 		const length = context.memory.buffer.byteLength
-		const half = { ...base, format: 'BF16', weight: length - 2 * 4 * 2 } as const
+		const half = {
+			...base,
+			format: 'BF16',
+			weight: length - 2 * 4 * 2,
+		} as const
 		expect(buildMultiplyArguments(context, half)[0]).toBe(length - 16)
 		expect(
-			captureError(() => buildMultiplyArguments(context, { ...half, weight: length - 14 })),
+			captureError(() =>
+				buildMultiplyArguments(context, {
+					...half,
+					weight: length - 14,
+				}),
+			),
 		).toMatchObject({ code: 'ARGUMENT' })
 		expect(
-			captureError(() => buildMultiplyArguments(context, { ...half, weight: 0, columns: 3 })),
+			captureError(() =>
+				buildMultiplyArguments(context, {
+					...half,
+					weight: 0,
+					columns: 3,
+				}),
+			),
 		).toMatchObject({ code: 'ARGUMENT', context: { columns: 3 } })
 	})
 
 	it('refuses a block row that is not whole blocks, and an unknown format', () => {
 		expect(
-			captureError(() => buildMultiplyArguments(context, { ...base, format: 'Q4_K', columns: 64 })),
+			captureError(() =>
+				buildMultiplyArguments(context, {
+					...base,
+					format: 'Q4_K',
+					columns: 64,
+				}),
+			),
 		).toMatchObject({
 			code: 'ARGUMENT',
 			message: 'A Q4_K row holds whole blocks of 256 values; 64 columns is not a multiple of 256.',
@@ -6173,12 +6655,30 @@ describe('buildMultiplyArguments', () => {
 		const last = { ...base, weight: length - 2 * 4 * 4 }
 		expect(buildMultiplyArguments(context, last)[0]).toBe(length - 32)
 		expect(
-			captureError(() => buildMultiplyArguments(context, { ...last, weight: length - 28 })),
-		).toMatchObject({ code: 'ARGUMENT', context: { weight: length - 28, length } })
-		const blocks = { ...base, format: 'Q8_0', columns: 32, weight: length - 2 * 34 } as const
+			captureError(() =>
+				buildMultiplyArguments(context, {
+					...last,
+					weight: length - 28,
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { weight: length - 28, length },
+		})
+		const blocks = {
+			...base,
+			format: 'Q8_0',
+			columns: 32,
+			weight: length - 2 * 34,
+		} as const
 		expect(buildMultiplyArguments(context, blocks)[0]).toBe(length - 68)
 		expect(
-			captureError(() => buildMultiplyArguments(context, { ...blocks, weight: length - 67 })),
+			captureError(() =>
+				buildMultiplyArguments(context, {
+					...blocks,
+					weight: length - 67,
+				}),
+			),
 		).toMatchObject({ code: 'ARGUMENT' })
 		expect(
 			captureError(() => buildMultiplyArguments(context, { ...base, weight: 2 ** 32 })),
@@ -6192,10 +6692,20 @@ describe('buildMultiplyArguments', () => {
 		const region = layout.weights - layout.quantized
 		const columns = 160
 		const fits = Math.floor(region / computeActivationBytes('Q8_0', columns))
-		const quantized = { ...base, format: 'Q8_0', columns, count: fits } as const
+		const quantized = {
+			...base,
+			format: 'Q8_0',
+			columns,
+			count: fits,
+		} as const
 		expect(() => buildMultiplyArguments(createContext({ limit: 8 }), quantized)).not.toThrow()
 		expect(
-			captureError(() => buildMultiplyArguments(context, { ...quantized, count: fits + 1 })),
+			captureError(() =>
+				buildMultiplyArguments(context, {
+					...quantized,
+					count: fits + 1,
+				}),
+			),
 		).toMatchObject({ code: 'ARGUMENT' })
 	})
 })
@@ -6256,11 +6766,19 @@ describe('buildAttendArguments', () => {
 	it('refuses count above active FORWARD_CHUNK scratch limit even when limit is larger', () => {
 		const largeContext = createContext({ limit: 512 })
 		expect(() =>
-			buildAttendArguments(largeContext, { layer: 0, count: FORWARD_CHUNK, past: 0 }),
+			buildAttendArguments(largeContext, {
+				layer: 0,
+				count: FORWARD_CHUNK,
+				past: 0,
+			}),
 		).not.toThrow()
 		expect(
 			captureError(() =>
-				buildAttendArguments(largeContext, { layer: 0, count: FORWARD_CHUNK + 1, past: 0 }),
+				buildAttendArguments(largeContext, {
+					layer: 0,
+					count: FORWARD_CHUNK + 1,
+					past: 0,
+				}),
 			),
 		).toMatchObject({ code: 'ARGUMENT' })
 	})
@@ -6319,7 +6837,12 @@ describe('buildGateArguments', () => {
 	})
 
 	it('admits rows that end at the memory and refuses rows past it', () => {
-		const fits = { input: length - 8, output: length - 4, width: 4, count: 1 }
+		const fits = {
+			input: length - 8,
+			output: length - 4,
+			width: 4,
+			count: 1,
+		}
 		expect(() => buildGateArguments(context, fits)).not.toThrow()
 		for (const command of [
 			{ ...fits, input: length - 7 },
@@ -6375,7 +6898,10 @@ describe('thread helpers', () => {
 		const cause = new Error('exit 1')
 		const known = new InferError('Worker failed.', { code: 'THREAD' })
 		expect(wrapThreadError(known, undefined)).toBe(known)
-		expect(wrapThreadError(cause, undefined)).toMatchObject({ code: 'THREAD', cause })
+		expect(wrapThreadError(cause, undefined)).toMatchObject({
+			code: 'THREAD',
+			cause,
+		})
 		const reason = new Error('stop')
 		expect(wrapThreadError(cause, AbortSignal.abort(reason))).toMatchObject({
 			code: 'ABORT',
@@ -6387,7 +6913,11 @@ describe('thread helpers', () => {
 	it('names the start bound when it passed, under the caller abort and an infer error', () => {
 		const cause = new Error('timed out')
 		const bounded = wrapThreadError(cause, undefined, 250)
-		expect(bounded).toMatchObject({ code: 'THREAD', context: { timeout: 250 }, cause })
+		expect(bounded).toMatchObject({
+			code: 'THREAD',
+			context: { timeout: 250 },
+			cause,
+		})
 		expect(bounded.message).toContain('within the start bound of 250 ms')
 		expect(wrapThreadError(cause, undefined).message).not.toContain('start bound')
 		const reason = new Error('stop')
@@ -6451,7 +6981,9 @@ describe('thread helpers', () => {
 		}
 		const refusal = captureError(() => checkThreadFault(status))
 		expect(refusal).toMatchObject({ code: 'THREAD' })
-		expect(isInferError(refusal) && refusal.context).toStrictEqual({ worker: 0 })
+		expect(isInferError(refusal) && refusal.context).toStrictEqual({
+			worker: 0,
+		})
 		expect(String(refusal)).toContain(
 			'Worker thread 0 failed after it started; destroy the host and start another.',
 		)
@@ -6471,7 +7003,9 @@ describe('thread helpers', () => {
 			const control = new Int32Array(new SharedArrayBuffer(8))
 			const record = loadThreadRecorder()
 			record(status.buffer, control.buffer, 2, thrown)
-			record(status.buffer, control.buffer, 5, { error: new Error('a later failure') })
+			record(status.buffer, control.buffer, 5, {
+				error: new Error('a later failure'),
+			})
 			const refusal = captureError(() => checkThreadFault(status))
 			expect(refusal).toMatchObject({ code: 'THREAD' })
 			expect(isInferError(refusal) && refusal.context).toStrictEqual(context)
@@ -6483,14 +7017,18 @@ describe('thread helpers', () => {
 		const record = loadThreadRecorder()
 		const control = new SharedArrayBuffer(4)
 		const exact = createThreadStatus()
-		record(exact.buffer, control, 0, { error: 'x'.repeat(THREAD_FAULT_LIMIT) })
+		record(exact.buffer, control, 0, {
+			error: 'x'.repeat(THREAD_FAULT_LIMIT),
+		})
 		const kept = captureError(() => checkThreadFault(exact))
 		expect(isInferError(kept) && kept.context).toStrictEqual({
 			worker: 0,
 			message: 'x'.repeat(THREAD_FAULT_LIMIT),
 		})
 		const long = createThreadStatus()
-		record(long.buffer, control, 0, { error: new RangeError('y'.repeat(THREAD_FAULT_LIMIT * 3)) })
+		record(long.buffer, control, 0, {
+			error: new RangeError('y'.repeat(THREAD_FAULT_LIMIT * 3)),
+		})
 		const cut = captureError(() => checkThreadFault(long))
 		const message = isInferError(cut) ? cut.context?.['message'] : undefined
 		expect(typeof message === 'string' && message.length).toBe(THREAD_FAULT_LIMIT)
@@ -6522,7 +7060,10 @@ describe('thread helpers', () => {
 		expect(() => checkIsolation(true)).not.toThrow()
 		const refusal = captureError(() => checkIsolation(false))
 		expect(isInferError(refusal)).toBe(true)
-		expect(refusal).toMatchObject({ code: 'HOST', context: { isolated: false } })
+		expect(refusal).toMatchObject({
+			code: 'HOST',
+			context: { isolated: false },
+		})
 		expect(String(refusal)).toContain(
 			'serve the document with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp',
 		)
@@ -6669,7 +7210,11 @@ describe('raceThreadStart', () => {
 				createThreadDeadline(60_000, undefined),
 				undefined,
 			),
-		).rejects.toMatchObject({ code: 'THREAD', message: 'A worker thread failed to start.', cause })
+		).rejects.toMatchObject({
+			code: 'THREAD',
+			message: 'A worker thread failed to start.',
+			cause,
+		})
 		expect(stops.calls).toStrictEqual([[false]])
 		expect(scopes.calls.map(([scope]) => scope.aborted)).toStrictEqual([true])
 	})
@@ -6797,10 +7342,18 @@ describe('forward helpers', () => {
 					mixer: 'attention',
 					attention: start,
 					projection: [{ offset: start + 2304, format: 'Q8_0', rows: 960 }],
-					output: { offset: start + 589_824, format: 'Q8_0', rows: 576 },
+					output: {
+						offset: start + 589_824,
+						format: 'Q8_0',
+						rows: 576,
+					},
 					feedforward: start + 942_336,
 					gate: [{ offset: start + 944_640, format: 'Q8_0', rows: 3072 }],
-					down: { offset: start + 2_824_704, format: 'Q8_0', rows: 576 },
+					down: {
+						offset: start + 2_824_704,
+						format: 'Q8_0',
+						rows: 576,
+					},
 				}
 			}),
 			norm: 153_639_936,
@@ -6946,7 +7499,10 @@ describe('forward helpers', () => {
 		const architecture = readArchitecture(header.metadata)
 		const weights = computeWeightLayout(architecture, 8, header.tensors)
 		const pages = Math.ceil(weights.length / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		writeWeights(memory, base, header, weights)
 		const [delta, attention] = [weights.blocks[1], weights.blocks[3]]
 		if (delta?.mixer !== 'delta' || attention?.mixer !== 'attention') {
@@ -7041,9 +7597,17 @@ describe('forward helpers', () => {
 		}
 		const layout = computeMemoryLayout(TINY_ARCHITECTURE, 16)
 		const pages = Math.ceil(layout.weights / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		expect(() =>
-			checkContext({ memory, strict: true, architecture: TINY_ARCHITECTURE, limit: 16 }),
+			checkContext({
+				memory,
+				strict: true,
+				architecture: TINY_ARCHITECTURE,
+				limit: 16,
+			}),
 		).not.toThrow()
 		const malformed = { ...TINY_ARCHITECTURE, layers: 4_000_000_000 }
 		expect(4 * computeMemoryLength(malformed, 1)).toBeGreaterThan(KERNEL_PAGES * MEMORY_PAGE)
@@ -7054,7 +7618,11 @@ describe('forward helpers', () => {
 		const tensors = buildLayoutTensors(LAYOUT_ARCHITECTURE, LAYOUT_FORMATS)
 		const weights = computeWeightLayout(LAYOUT_ARCHITECTURE, 16, tensors)
 		const start = computeMemoryLayout(LAYOUT_ARCHITECTURE, 16).weights
-		expect(weights.embedding).toStrictEqual({ offset: start, format: 'Q8_0', rows: 8 })
+		expect(weights.embedding).toStrictEqual({
+			offset: start,
+			format: 'Q8_0',
+			rows: 8,
+		})
 		const blocks = weights.blocks.filter((entry) => entry.mixer === 'attention')
 		expect(blocks).toHaveLength(2)
 		const block = requireValue(blocks[0], 'block 0')
@@ -7142,7 +7710,10 @@ describe('forward helpers', () => {
 					tensors.filter((tensor) => tensor.name !== 'blk.1.ffn_up.weight'),
 				),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'blk.1.ffn_up.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'blk.1.ffn_up.weight' },
+		})
 		expect(
 			captureError(() =>
 				computeWeightLayout(
@@ -7153,7 +7724,10 @@ describe('forward helpers', () => {
 					),
 				),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'output_norm.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'output_norm.weight' },
+		})
 	})
 
 	it('tabulates the cosine and the sine of each position and pair', () => {
@@ -7214,7 +7788,10 @@ describe('forward helpers', () => {
 		expect(weights.norm - down).toBe(256 * 256 * 2)
 		expect(widened.norm - (widened.blocks[1]?.down.offset ?? Number.NaN)).toBe(256 * 256 * 4)
 		const pages = Math.ceil(weights.length / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		writeWeights(memory, compressed, header, weights)
 		const stored = requireValue(
 			header.tensors.find((entry) => entry.name === 'blk.1.ffn_down.weight'),
@@ -7285,7 +7862,10 @@ describe('forward helpers', () => {
 		const header = readGGUFHeader(base)
 		const weights = computeWeightLayout(TINY_ARCHITECTURE, 16, header.tensors)
 		const pages = Math.ceil(weights.length / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		writeWeights(memory, base, header, weights)
 		const embedding = readTinyTensor(buildTinyWeights(), 'model.embed_tokens.weight')
 		expect(readEmbeddingRow(memory, weights.embedding, 16, 5)).toStrictEqual(
@@ -7329,7 +7909,10 @@ describe('forward helpers', () => {
 					weights,
 				),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'blk.2.ffn_gate.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'blk.2.ffn_gate.weight' },
+		})
 	})
 
 	it('refuses a forward outside the limit, the vocabulary, or the blocks with ARGUMENT', () => {
@@ -7563,7 +8146,10 @@ describe('extractDrafterTensors', () => {
 		const header = readGGUFHeader(buildTinyInlineDrafterBundle().combined)
 		const mtpTensors = header.tensors.map((tensor) =>
 			tensor.name.startsWith('blk.4.')
-				? { ...tensor, name: `mtp.${tensor.name.slice('blk.4.'.length)}` }
+				? {
+						...tensor,
+						name: `mtp.${tensor.name.slice('blk.4.'.length)}`,
+					}
 				: tensor,
 		)
 		const extracted = extractDrafterTensors(mtpTensors, 4)
@@ -7579,7 +8165,12 @@ describe('extractDrafterTensors', () => {
 		})
 		const pastLayer: readonly GGUFTensor[] = [
 			...header.tensors,
-			{ name: 'blk.5.attn_norm.weight', dimensions: [32], format: 'F32', offset: 0 },
+			{
+				name: 'blk.5.attn_norm.weight',
+				dimensions: [32],
+				format: 'F32',
+				offset: 0,
+			},
 		]
 		expect(captureError(() => extractDrafterTensors(pastLayer, 4))).toMatchObject({
 			code: 'FORMAT',
@@ -7608,7 +8199,10 @@ describe('writeDrafterSlices', () => {
 		const extracted = extractDrafterTensors(header.tensors, 4)
 		const tracked = createTrackingSource(bundle.combined)
 		const pages = Math.ceil(sharedLayout.length / 65_536)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		const digest = await writeDrafterSlices(memory, tracked.source, header, sharedLayout, extracted)
 		expect(digest).toMatch(/^[0-9a-f]{64}$/u)
 		expect(tracked.reads).toHaveLength(15)
@@ -7641,7 +8235,11 @@ describe('readSharedEmbedding and writeSharedEmbedding', () => {
 			check: () => undefined,
 		})
 		const stored = readSharedEmbedding(owner)
-		expect(stored?.embedding).toStrictEqual({ offset: 256, format: 'Q8_0', rows: 16 })
+		expect(stored?.embedding).toStrictEqual({
+			offset: 256,
+			format: 'Q8_0',
+			rows: 16,
+		})
 		expect(
 			captureError(() =>
 				writeSharedEmbedding(owner, {
@@ -7702,12 +8300,18 @@ describe('computeDrafterLayout', () => {
 		)
 		expect(
 			captureError(() => computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, bent)),
-		).toMatchObject({ code: 'FORMAT', context: { name: DRAFTER_TENSORS.state } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: DRAFTER_TENSORS.state },
+		})
 		expect(
 			captureError(() =>
 				computeDrafterLayout({ ...architecture, width: 16 }, TINY_HYBRID_LIMIT, header.tensors),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { width: 16, dimension: 32 } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { width: 16, dimension: 32 },
+		})
 	})
 })
 
@@ -7717,7 +8321,9 @@ describe('writeDrafterWeights', () => {
 		const header = readGGUFHeader(bytes)
 		const architecture = readDrafterArchitecture(header.metadata)
 		const layout = computeDrafterLayout(architecture, TINY_HYBRID_LIMIT, header.tensors)
-		const memory = new WebAssembly.Memory({ initial: Math.ceil(layout.length / 65_536) })
+		const memory = new WebAssembly.Memory({
+			initial: Math.ceil(layout.length / 65_536),
+		})
 		writeDrafterWeights(memory, bytes, header, layout)
 		const view = new Uint8Array(memory.buffer)
 		for (const [suffix, offset] of [
@@ -7748,7 +8354,11 @@ describe('checkDrafterBinding', () => {
 		expect(
 			captureError(() =>
 				checkDrafterBinding(
-					{ ...TINY_HYBRID_ARCHITECTURE, vocabulary: 266, dimension: 16 },
+					{
+						...TINY_HYBRID_ARCHITECTURE,
+						vocabulary: 266,
+						dimension: 16,
+					},
 					TINY_HYBRID_ARCHITECTURE,
 				),
 			),
@@ -7792,7 +8402,10 @@ describe('sumDrafterResults', () => {
 				{ accepted: 0, generated: 1 },
 			]),
 		).toStrictEqual({ accepted: 3, generated: 5 })
-		expect(sumDrafterResults([])).toStrictEqual({ accepted: 0, generated: 0 })
+		expect(sumDrafterResults([])).toStrictEqual({
+			accepted: 0,
+			generated: 0,
+		})
 	})
 })
 
@@ -7890,7 +8503,9 @@ describe('buildCompletion', () => {
 			text: 'Done.\nUser: next',
 			reason: 'limit',
 		})
-		expect(buildCompletion(bytes, [])).toStrictEqual({ text: 'Done.\nUser: next' })
+		expect(buildCompletion(bytes, [])).toStrictEqual({
+			text: 'Done.\nUser: next',
+		})
 	})
 
 	it('settles on the text the tokenizer decodes from the tokens a generation drew', () => {
@@ -7962,28 +8577,42 @@ describe('judge helpers', () => {
 		)
 		expect(await computeSignature({ ...JUDGE_QUESTIONS.choice })).toBe(signature)
 		expect(
-			await computeSignature({ ...JUDGE_QUESTIONS.choice, instructions: 'Which queue?' }),
+			await computeSignature({
+				...JUDGE_QUESTIONS.choice,
+				instructions: 'Which queue?',
+			}),
 		).not.toBe(signature)
 	})
 
 	it('admits a request as its state text and owned copies of its questions', () => {
-		const question = { form: 'noul', instructions: 'Is a refund owed?' } as const
+		const question = {
+			form: 'noul',
+			instructions: 'Is a refund owed?',
+		} as const
 		const [state, questions] = admitJudgeRequest({
 			state: 'Refund me',
 			questions: { refund: question },
 		})
 		expect([state, questions]).toStrictEqual(['Refund me', [['refund', question]]])
 		expect(questions[0]?.[1]).not.toBe(question)
-		expect(admitJudgeRequest({ state: { ticket: 7 }, questions: JUDGE_QUESTIONS })[0]).toBe(
-			'{"ticket":7}',
-		)
+		expect(
+			admitJudgeRequest({
+				state: { ticket: 7 },
+				questions: JUDGE_QUESTIONS,
+			})[0],
+		).toBe('{"ticket":7}')
 	})
 
 	it('refuses a request with no question, a state that is no entry, or a malformed question with QUESTION', () => {
 		const requests: readonly JudgeRequest[] = [
 			{ state: 'Refund me', questions: {} },
 			{ state: '', questions: JUDGE_QUESTIONS },
-			{ state: 'Refund me', questions: { lonely: { form: 'choice', criteria: { only: null } } } },
+			{
+				state: 'Refund me',
+				questions: {
+					lonely: { form: 'choice', criteria: { only: null } },
+				},
+			},
 		]
 		for (const request of requests) {
 			const error = captureError(() => admitJudgeRequest(request))
@@ -8049,10 +8678,20 @@ describe('head file helpers', () => {
 			captureError(() => buildHeadGGUF({ ...fixture.record, labels: ['true'] }, fixture.weights)),
 		).toMatchObject({ code: 'RECORD' })
 		for (const weights of [
-			{ ...fixture.weights, mean: new Float32Array(0), scale: new Float32Array(0) },
+			{
+				...fixture.weights,
+				mean: new Float32Array(0),
+				scale: new Float32Array(0),
+			},
 			{ ...fixture.weights, bias: Float32Array.of(0, 0, 0) },
-			{ ...fixture.weights, scale: Float32Array.from(fixture.weights.scale, () => -1) },
-			{ ...fixture.weights, matrix: Float32Array.from(fixture.weights.matrix, () => Infinity) },
+			{
+				...fixture.weights,
+				scale: Float32Array.from(fixture.weights.scale, () => -1),
+			},
+			{
+				...fixture.weights,
+				matrix: Float32Array.from(fixture.weights.matrix, () => Infinity),
+			},
 		]) {
 			expect(captureError(() => buildHeadGGUF(fixture.record, weights))).toMatchObject({
 				code: 'ARGUMENT',
@@ -8081,14 +8720,26 @@ describe('buildChatMessages', () => {
 
 	it('projects images, multimodal content parts, thinking, tool calls, and tool call ids', () => {
 		const projected = buildChatMessages([
-			{ id: 'm1', role: 'user', content: 'Describe', images: ['img-1'], thinking: '' },
+			{
+				id: 'm1',
+				role: 'user',
+				content: 'Describe',
+				images: ['img-1'],
+				thinking: '',
+			},
 			{ id: 'm2', role: 'user', content: 'Only text', images: [] },
 			{
 				id: 'm3',
 				role: 'assistant',
 				content: '',
 				thinking: 'Checking weather',
-				calls: [{ id: 'c1', name: 'weather', arguments: { city: 'Boston' } }],
+				calls: [
+					{
+						id: 'c1',
+						name: 'weather',
+						arguments: { city: 'Boston' },
+					},
+				],
 			},
 			{ id: 'm4', role: 'tool', content: '{"temp":20}', call: 'c1' },
 			{
@@ -8213,7 +8864,11 @@ describe('buildChatMessages', () => {
 			{ role: 'user', content: [123] },
 			{ role: 'assistant', content: 'x', thinking: 7 },
 			{ role: 'assistant', content: 'x', calls: 'bad' },
-			{ role: 'assistant', content: 'x', calls: [{ name: 'f', arguments: 'bad' }] },
+			{
+				role: 'assistant',
+				content: 'x',
+				calls: [{ name: 'f', arguments: 'bad' }],
+			},
 			{ role: 'tool', content: 'x', call: 9 },
 		]) {
 			expect(
@@ -8225,9 +8880,21 @@ describe('buildChatMessages', () => {
 
 describe('resolveProviderSampler', () => {
 	it("defaults each key to Ollama's temperature 0.8, top-k 40, and top-p 0.9 on its own, and leaves an absent seed absent", () => {
-		expect(INFER_PROVIDER_SAMPLER).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
-		expect(resolveProviderSampler()).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
-		expect(resolveProviderSampler({})).toStrictEqual({ temperature: 0.8, topK: 40, topP: 0.9 })
+		expect(INFER_PROVIDER_SAMPLER).toStrictEqual({
+			temperature: 0.8,
+			topK: 40,
+			topP: 0.9,
+		})
+		expect(resolveProviderSampler()).toStrictEqual({
+			temperature: 0.8,
+			topK: 40,
+			topP: 0.9,
+		})
+		expect(resolveProviderSampler({})).toStrictEqual({
+			temperature: 0.8,
+			topK: 40,
+			topP: 0.9,
+		})
 		expect(resolveProviderSampler({ seed: 7 })).toStrictEqual({
 			temperature: 0.8,
 			topK: 40,
@@ -8290,7 +8957,9 @@ describe('checkProviderOptions', () => {
 			])
 		}
 		const stops = captureError(() =>
-			checkProviderOptions({ stop: ['', 'User:', String.fromCodePoint(0xd800)] }),
+			checkProviderOptions({
+				stop: ['', 'User:', String.fromCodePoint(0xd800)],
+			}),
 		)
 		expect(isInferError(stops) && [stops.code, stops.context]).toStrictEqual([
 			'ARGUMENT',
@@ -8381,10 +9050,19 @@ describe('penalizeLogits', () => {
 	it('applies repeat, frequency, and presence penalties over the trailing window without mutating input', () => {
 		const logits = Float32Array.of(4, -2, 3)
 		expect(penalizeLogits(logits, [0, 1], { window: 0, presence: 2 })).toBe(logits)
-		expect(penalizeLogits(logits, [0, 1], { repeat: 1, frequency: 0, presence: 0 })).toBe(logits)
+		expect(
+			penalizeLogits(logits, [0, 1], {
+				repeat: 1,
+				frequency: 0,
+				presence: 0,
+			}),
+		).toBe(logits)
 		const repeated = penalizeLogits(logits, [0, 1], { repeat: 2 })
 		expect(Array.from(repeated)).toStrictEqual([2, -4, 3])
-		const frequent = penalizeLogits(logits, [0, 0, 2], { frequency: 0.5, window: 2 })
+		const frequent = penalizeLogits(logits, [0, 0, 2], {
+			frequency: 0.5,
+			window: 2,
+		})
 		expect(Array.from(frequent)).toStrictEqual([3.5, -2, 2.5])
 		expect(Array.from(logits)).toStrictEqual([4, -2, 3])
 	})
@@ -8394,7 +9072,11 @@ describe('biasLogits', () => {
 	it('adds finite and -Infinity token biases on a copy and returns logits unchanged when empty', () => {
 		const logits = Float32Array.of(1, 2, 3)
 		expect(biasLogits(logits, {})).toBe(logits)
-		const biased = biasLogits(logits, { 0: 2.5, 1: Number.NEGATIVE_INFINITY, 99: 5 })
+		const biased = biasLogits(logits, {
+			0: 2.5,
+			1: Number.NEGATIVE_INFINITY,
+			99: 5,
+		})
 		expect(Array.from(biased)).toStrictEqual([3.5, Number.NEGATIVE_INFINITY, 3])
 		expect(Array.from(logits)).toStrictEqual([1, 2, 3])
 	})
@@ -8410,9 +9092,11 @@ describe('computeAdjustedLogit', () => {
 		expect(computeAdjustedLogit(Math.fround(3.3), 2, undefined, penalty)).toBe(
 			Math.fround(frequent - 1.5),
 		)
-		expect(computeAdjustedLogit(Math.fround(-3.3), 1, undefined, { repeat: 1.3 })).toBe(
-			Math.fround(Math.fround(-3.3) * Math.fround(1.3)),
-		)
+		expect(
+			computeAdjustedLogit(Math.fround(-3.3), 1, undefined, {
+				repeat: 1.3,
+			}),
+		).toBe(Math.fround(Math.fround(-3.3) * Math.fround(1.3)))
 		expect(computeAdjustedLogit(2, 1, -0.5, { presence: 1.5 })).toBe(0)
 		expect(computeAdjustedLogit(2, 1, Number.NEGATIVE_INFINITY, penalty)).toBe(
 			Number.NEGATIVE_INFINITY,
@@ -8424,7 +9108,12 @@ describe('computeAdjustedLogit', () => {
 	it('equals biasLogits over penalizeLogits on every id, positive, negative, and zero logits', () => {
 		const logits = Float32Array.of(3.3, -3.3, 0, -0, 1e-3, 7.25)
 		const tokens = [0, 1, 1, 2, 3, 4, 4, 4]
-		const penalty = { presence: 1.5, frequency: 0.3, repeat: 1.7, window: 8 }
+		const penalty = {
+			presence: 1.5,
+			frequency: 0.3,
+			repeat: 1.7,
+			window: 8,
+		}
 		const bias = { 0: -0.75, 2: Number.NEGATIVE_INFINITY, 5: 1.5 }
 		const expected = biasLogits(penalizeLogits(logits, tokens, penalty), bias)
 		const counts = [1, 2, 1, 1, 3, 0]
@@ -8440,7 +9129,11 @@ describe('collectSelectEntries', () => {
 	it('counts the last window token ids and lists biased ids, ascending by id', () => {
 		expect(
 			collectSelectEntries(
-				{ sequence: [4, 2, 4], bias: { 7: Number.NEGATIVE_INFINITY }, penalty: { presence: 1 } },
+				{
+					sequence: [4, 2, 4],
+					bias: { 7: Number.NEGATIVE_INFINITY },
+					penalty: { presence: 1 },
+				},
 				8,
 			),
 		).toStrictEqual([
@@ -8459,7 +9152,13 @@ describe('collectSelectEntries', () => {
 	it('skips image embeddings, counting the window over token ids alone', async () => {
 		const image = await buildSequenceImage(2, 2, 4, 3)
 		expect(
-			collectSelectEntries({ sequence: [1, image, 2, 3], penalty: { frequency: 1, window: 3 } }, 8),
+			collectSelectEntries(
+				{
+					sequence: [1, image, 2, 3],
+					penalty: { frequency: 1, window: 3 },
+				},
+				8,
+			),
 		).toStrictEqual([
 			[1, 1, undefined],
 			[2, 1, undefined],
@@ -8476,7 +9175,14 @@ describe('collectSelectEntries', () => {
 			collectSelectEntries({ sequence: [1, 2], penalty: { presence: 2, window: 0 } }, 8),
 		).toStrictEqual([])
 		expect(
-			collectSelectEntries({ sequence: [1, 9], bias: { 8: 1, 3: 2 }, penalty: { presence: 1 } }, 8),
+			collectSelectEntries(
+				{
+					sequence: [1, 9],
+					bias: { 8: 1, 3: 2 },
+					penalty: { presence: 1 },
+				},
+				8,
+			),
 		).toStrictEqual([
 			[1, 1, undefined],
 			[3, 0, 2],
@@ -8489,7 +9195,12 @@ describe('adjustSelectLogits', () => {
 		const image = await buildSequenceImage(1, 1, 4, 5)
 		const logits = Float32Array.of(2.5, -1.25, 0.75, 3.5, -0.5, 1)
 		const sequence = [3, 1, image, 1, 0, 3, 3]
-		const penalty = { presence: 1.5, frequency: 0.25, repeat: 1.1, window: 5 }
+		const penalty = {
+			presence: 1.5,
+			frequency: 0.25,
+			repeat: 1.1,
+			window: 5,
+		}
 		const bias = { 4: 2, 5: Number.NEGATIVE_INFINITY }
 		const tokens = [3, 1, 1, 0, 3, 3]
 		expect(Array.from(adjustSelectLogits(logits, { sequence, bias, penalty }))).toStrictEqual(
@@ -8516,7 +9227,10 @@ describe('mergeSelectCandidates', () => {
 				{ sequence: [0], limit: 1, penalty: { presence: 1.5 } },
 				2,
 			),
-		).toStrictEqual({ ids: Uint32Array.of(0), logits: Float32Array.of(3.5) })
+		).toStrictEqual({
+			ids: Uint32Array.of(0),
+			logits: Float32Array.of(3.5),
+		})
 		// Id 2's raw 4 drops to 2.5, tying id 3's unmasked 2.5, so the lower id leads.
 		expect(
 			mergeSelectCandidates(
@@ -8525,7 +9239,10 @@ describe('mergeSelectCandidates', () => {
 				{ sequence: [2], limit: 2, penalty: { presence: 1.5 } },
 				6,
 			),
-		).toStrictEqual({ ids: Uint32Array.of(2, 3), logits: Float32Array.of(2.5, 2.5) })
+		).toStrictEqual({
+			ids: Uint32Array.of(2, 3),
+			logits: Float32Array.of(2.5, 2.5),
+		})
 	})
 
 	it('returns undefined when the cut keeps too few unmasked tokens to decide the selection', () => {
@@ -8533,7 +9250,10 @@ describe('mergeSelectCandidates', () => {
 		const command = { sequence: [0], limit: 2, penalty: { presence: 1 } }
 		expect(
 			mergeSelectCandidates(
-				{ ids: Uint32Array.of(1, 0), logits: Float32Array.of(-3.4e38, mask) },
+				{
+					ids: Uint32Array.of(1, 0),
+					logits: Float32Array.of(-3.4e38, mask),
+				},
 				Float32Array.of(2),
 				command,
 				4,
@@ -8541,12 +9261,18 @@ describe('mergeSelectCandidates', () => {
 		).toBeUndefined()
 		expect(
 			mergeSelectCandidates(
-				{ ids: Uint32Array.of(1, 0), logits: Float32Array.of(-3.4e38, mask) },
+				{
+					ids: Uint32Array.of(1, 0),
+					logits: Float32Array.of(-3.4e38, mask),
+				},
 				Float32Array.of(2),
 				command,
 				2,
 			),
-		).toStrictEqual({ ids: Uint32Array.of(0, 1), logits: Float32Array.of(1, -3.4e38) })
+		).toStrictEqual({
+			ids: Uint32Array.of(0, 1),
+			logits: Float32Array.of(1, -3.4e38),
+		})
 	})
 })
 
@@ -8556,7 +9282,12 @@ describe('checkSelectAdjustment', () => {
 		expect(
 			checkSelectAdjustment({
 				bias: { 0: Number.NEGATIVE_INFINITY, 5: -2 },
-				penalty: { presence: -1, frequency: 0.5, repeat: 1.1, window: 0 },
+				penalty: {
+					presence: -1,
+					frequency: 0.5,
+					repeat: 1.1,
+					window: 0,
+				},
 			}),
 		).toBeUndefined()
 	})
@@ -8567,7 +9298,12 @@ describe('checkSelectAdjustment', () => {
 		['a negative window', { penalty: { window: -1 } }, ['window']],
 		[
 			'a NaN presence and an infinite frequency',
-			{ penalty: { presence: Number.NaN, frequency: Number.POSITIVE_INFINITY } },
+			{
+				penalty: {
+					presence: Number.NaN,
+					frequency: Number.POSITIVE_INFINITY,
+				},
+			},
 			['presence', 'frequency'],
 		],
 		['a penalty that is no record', { penalty: 3 }, ['penalty']],
@@ -8584,7 +9320,12 @@ describe('resolveSelectAdjustment', () => {
 		expect(resolveSelectAdjustment({ temperature: 1, topK: 20 })).toStrictEqual({})
 		expect(resolveSelectAdjustment({ presence: 1.5, window: 0, bias: {} })).toStrictEqual({})
 		expect(resolveSelectAdjustment({ presence: 1.5, temperature: 1 })).toStrictEqual({
-			penalty: { presence: 1.5, frequency: 0, repeat: 1, window: PRESENCE_WINDOW },
+			penalty: {
+				presence: 1.5,
+				frequency: 0,
+				repeat: 1,
+				window: PRESENCE_WINDOW,
+			},
 		})
 		const bias = { 2: Number.NEGATIVE_INFINITY }
 		expect(resolveSelectAdjustment({ repeat: 1.1, window: 8, bias })).toStrictEqual({
@@ -8710,7 +9451,14 @@ describe('checkProviderRequest', () => {
 	})
 
 	it('admits images only with an encoder beside a chat format, and refuses them with an encoder alone', () => {
-		const images = [{ id: 'm4', role: 'user' as const, content: 'hi', images: ['aGk='] }]
+		const images = [
+			{
+				id: 'm4',
+				role: 'user' as const,
+				content: 'hi',
+				images: ['aGk='],
+			},
+		]
 		expect(() => checkProviderRequest(images, undefined, true, true)).not.toThrow()
 		const error = captureError(() => checkProviderRequest(images, undefined, false, true))
 		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
@@ -8746,7 +9494,11 @@ describe('checkImageChatOptions', () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
 		expect(() =>
-			checkImageChatOptions({ backbone, encoder, format: createQwen35Format() }),
+			checkImageChatOptions({
+				backbone,
+				encoder,
+				format: createQwen35Format(),
+			}),
 		).not.toThrow()
 		expect(() => checkImageChatOptions({ backbone })).not.toThrow()
 	})
@@ -8781,7 +9533,11 @@ describe('checkImageChatOptions', () => {
 		)
 		onTestFinished(() => other.destroy())
 		const error = captureError(() =>
-			checkImageChatOptions({ backbone, encoder: other, format: createQwen35Format() }),
+			checkImageChatOptions({
+				backbone,
+				encoder: other,
+				format: createQwen35Format(),
+			}),
 		)
 		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
@@ -8806,21 +9562,37 @@ describe('encodeImages', () => {
 		})
 		const embeddings = await encodeImages(
 			[
-				{ id: 'm1', role: 'user', content: 'a', images: [color.slice(color.indexOf(',') + 1)] },
+				{
+					id: 'm1',
+					role: 'user',
+					content: 'a',
+					images: [color.slice(color.indexOf(',') + 1)],
+				},
 				{ id: 'm2', role: 'assistant', content: 'b' },
-				{ id: 'm3', role: 'user', content: 'c', images: [palette.slice(palette.indexOf(',') + 1)] },
+				{
+					id: 'm3',
+					role: 'user',
+					content: 'c',
+					images: [palette.slice(palette.indexOf(',') + 1)],
+				},
 			],
 			encoder,
 		)
 		const first = await encoder.encode(
 			prepareImage(
-				createPNGDecoder(readPNGFixture(color), { checksum: false, strict: false }).decode(),
+				createPNGDecoder(readPNGFixture(color), {
+					checksum: false,
+					strict: false,
+				}).decode(),
 				IMAGE_CHAT_PROJECTOR,
 			),
 		)
 		const second = await encoder.encode(
 			prepareImage(
-				createPNGDecoder(readPNGFixture(palette), { checksum: false, strict: false }).decode(),
+				createPNGDecoder(readPNGFixture(palette), {
+					checksum: false,
+					strict: false,
+				}).decode(),
 				IMAGE_CHAT_PROJECTOR,
 			),
 		)
@@ -8884,7 +9656,10 @@ describe('encodeImages', () => {
 
 	it('refuses an image past the encoder limit with ARGUMENT before any encode', async () => {
 		const grid = prepareImage(
-			createPNGDecoder(readPNGFixture(palette), { checksum: false, strict: false }).decode(),
+			createPNGDecoder(readPNGFixture(palette), {
+				checksum: false,
+				strict: false,
+			}).decode(),
 			IMAGE_CHAT_PROJECTOR,
 		).grid
 		const recording = createRecordingExecutor(createSerialExecutor())
@@ -8923,7 +9698,10 @@ describe('encodeImages', () => {
 		const tinyBase64 = encodeBase64(tiny)
 		const paletteBase64 = palette.slice(palette.indexOf(',') + 1)
 		const grid = prepareImage(
-			createPNGDecoder(readPNGFixture(palette), { checksum: false, strict: false }).decode(),
+			createPNGDecoder(readPNGFixture(palette), {
+				checksum: false,
+				strict: false,
+			}).decode(),
 			IMAGE_CHAT_PROJECTOR,
 		).grid
 		const recording = createRecordingExecutor(createSerialExecutor())
@@ -8951,7 +9729,10 @@ describe('encodeImages', () => {
 				undefined,
 				(bytes) => {
 					calls.handler(bytes)
-					return createPNGDecoder(bytes, { checksum: false, strict: false }).decode()
+					return createPNGDecoder(bytes, {
+						checksum: false,
+						strict: false,
+					}).decode()
 				},
 			),
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
@@ -8981,8 +9762,18 @@ describe('encodeImageFiles', () => {
 		const fromFiles = await encodeImageFiles(raw, encoder)
 		const fromMessages = await encodeImages(
 			[
-				{ id: 'm1', role: 'user', content: 'a', images: [color.slice(color.indexOf(',') + 1)] },
-				{ id: 'm2', role: 'user', content: 'b', images: [palette.slice(palette.indexOf(',') + 1)] },
+				{
+					id: 'm1',
+					role: 'user',
+					content: 'a',
+					images: [color.slice(color.indexOf(',') + 1)],
+				},
+				{
+					id: 'm2',
+					role: 'user',
+					content: 'b',
+					images: [palette.slice(palette.indexOf(',') + 1)],
+				},
 			],
 			encoder,
 		)
@@ -9031,7 +9822,9 @@ describe('buildPDFSourceFault', () => {
 				(source) => buildPDFSourceFault(source)[1],
 			),
 		).toStrictEqual([false, false, false, false, false, false])
-		expect(buildPDFSourceFault('file.pdf')[0]).toStrictEqual({ source: 'string' })
+		expect(buildPDFSourceFault('file.pdf')[0]).toStrictEqual({
+			source: 'string',
+		})
 	})
 })
 
@@ -9077,7 +9870,10 @@ describe('renderPDFImages', () => {
 		)
 		expect(rasters.map(({ width, height }) => [width, height])).toStrictEqual(
 			pages.map((page) => {
-				const grid = computePDFGrid(page.width, page.height, { preset: 'balanced', align: 32 })
+				const grid = computePDFGrid(page.width, page.height, {
+					preset: 'balanced',
+					align: 32,
+				})
 				return [grid.width, grid.height]
 			}),
 		)
@@ -9095,7 +9891,10 @@ describe('renderPDFImages', () => {
 	it('renders each preset within its token budget, so a denser preset renders more tokens', async () => {
 		const tokens = await Promise.all(
 			(['sparse', 'balanced', 'dense'] as const).map(async (preset) => {
-				const [text] = await renderPDFImages(bytes, { pages: [0], preset })
+				const [text] = await renderPDFImages(bytes, {
+					pages: [0],
+					preset,
+				})
 				const { width, height } = createPNGDecoder(
 					requireValue(decodeBase64(requireValue(text))),
 				).decode()
@@ -9123,7 +9922,10 @@ describe('renderPDFImages', () => {
 		const expected = await Promise.all(
 			[2, 0].map(async (index) => {
 				const page = await document.page(index)
-				const grid = computePDFGrid(page.width, page.height, { tokens: 60, align: 28 })
+				const grid = computePDFGrid(page.width, page.height, {
+					tokens: 60,
+					align: 28,
+				})
 				return [grid.width, grid.height]
 			}),
 		)
@@ -9138,7 +9940,10 @@ describe('renderPDFImages', () => {
 		})
 		await expect(
 			invokeUnchecked(undefined, renderPDFImages, [bytes, { pages: [-1], preset: 'huge' }]),
-		).rejects.toMatchObject({ code: 'ARGUMENT', context: { options: 'object' } })
+		).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { options: 'object' },
+		})
 		await expect(renderPDFImages(bytes, { pages: [1, 3] })).rejects.toMatchObject({
 			code: 'ARGUMENT',
 			context: { pages: [3], count: 3 },
@@ -9184,7 +9989,11 @@ describe('encodePDFPages', () => {
 					tokens: IMAGE_CHAT_ENCODER_LIMIT,
 					align: 4,
 				}).render()
-				const raster = { width: result.width, height: result.height, samples: result.pixels }
+				const raster = {
+					width: result.width,
+					height: result.height,
+					samples: result.pixels,
+				}
 				expect([result.width, result.height]).toStrictEqual([grid.width, grid.height])
 				expect(computeImageGrid(result.width, result.height, IMAGE_CHAT_PROJECTOR)).toStrictEqual({
 					width: grid.width,
@@ -9193,7 +10002,12 @@ describe('encodePDFPages', () => {
 					rows: grid.rows,
 				})
 				return {
-					grid: { width: grid.width, height: grid.height, columns: grid.columns, rows: grid.rows },
+					grid: {
+						width: grid.width,
+						height: grid.height,
+						columns: grid.columns,
+						rows: grid.rows,
+					},
 					values: normalizeRaster(raster, IMAGE_CHAT_PROJECTOR),
 				}
 			}),
@@ -9209,14 +10023,21 @@ describe('encodePDFPages', () => {
 	it('encodes each preset at its own budget under a limit above every preset', async () => {
 		const encoder = await createEncoder(
 			new MemorySource(buildTinyProjector(IMAGE_CHAT_PROJECTOR)),
-			{ executor: createSerialExecutor(), strict: true, limit: PDF_GRID_PRESET_TOKENS.dense },
+			{
+				executor: createSerialExecutor(),
+				strict: true,
+				limit: PDF_GRID_PRESET_TOKENS.dense,
+			},
 		)
 		onTestFinished(() => encoder.destroy())
 		const document = await createPDFDocument(bytes)
 		const page = await document.page(2)
 		const tokens = await Promise.all(
 			(['sparse', 'balanced', 'dense'] as const).map(async (preset) => {
-				const [embedding] = await encodePDFPages(bytes, encoder, { pages: [2], preset })
+				const [embedding] = await encodePDFPages(bytes, encoder, {
+					pages: [2],
+					preset,
+				})
 				const grid = computePDFGrid(page.width, page.height, {
 					tokens: PDF_GRID_PRESET_TOKENS[preset],
 					align: 4,
@@ -9240,14 +10061,20 @@ describe('encodePDFPages', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const all = await encodePDFPages(bytes, encoder, { preset: 'sparse', tokens: 9 })
+		const all = await encodePDFPages(bytes, encoder, {
+			preset: 'sparse',
+			tokens: 9,
+		})
 		const chosen = await encodePDFPages(new PDFInMemorySource(bytes), encoder, {
 			pages: [2, 0],
 			tokens: 9,
 		})
 		expect(chosen).toStrictEqual([all[2], all[0]])
 		expect(all.every(({ grid }) => grid.columns * grid.rows <= 9)).toBe(true)
-		const [capped] = await encodePDFPages(bytes, encoder, { pages: [0], tokens: 5000 })
+		const [capped] = await encodePDFPages(bytes, encoder, {
+			pages: [0],
+			tokens: 5000,
+		})
 		const [limited] = await encodePDFPages(bytes, encoder, { pages: [0] })
 		expect(capped).toStrictEqual(limited)
 		const count = (capped?.grid.columns ?? 0) * (capped?.grid.rows ?? 0)
@@ -9260,13 +10087,20 @@ describe('encodePDFPages', () => {
 		onTestFinished(async () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
-		const [embedding] = await encodePDFPages(bytes, encoder, { pages: [0], tokens: 2 })
+		const [embedding] = await encodePDFPages(bytes, encoder, {
+			pages: [0],
+			tokens: 2,
+		})
 		const document = await createPDFDocument(bytes)
 		const result = await createPDFPageRenderer(await document.page(0), {
 			tokens: 2,
 			align: 4,
 		}).render()
-		const raster = { width: result.width, height: result.height, samples: result.pixels }
+		const raster = {
+			width: result.width,
+			height: result.height,
+			samples: result.pixels,
+		}
 		const tensor = prepareImage(raster, IMAGE_CHAT_PROJECTOR)
 		expect(tensor.grid.width * tensor.grid.height).toBeGreaterThan(result.width * result.height)
 		expect(embedding).toStrictEqual(await encoder.encode(tensor))
@@ -9281,7 +10115,10 @@ describe('encodePDFPages', () => {
 		onTestFinished(() => encoder.destroy())
 		const document = await createPDFDocument(bytes)
 		const page = await document.page(2)
-		const grid = computePDFGrid(page.width, page.height, { tokens: 8, align: 4 })
+		const grid = computePDFGrid(page.width, page.height, {
+			tokens: 8,
+			align: 4,
+		})
 		const enlarged = computeImageGrid(grid.width, grid.height, IMAGE_CHAT_PROJECTOR)
 		expect(grid.tokens).toBeLessThan(8)
 		expect(enlarged.columns * enlarged.rows).toBeGreaterThan(8)
@@ -9345,7 +10182,10 @@ describe('encodePDFPages', () => {
 		})
 		const sourceCopy = new Uint8Array(bytes)
 		const seenLimits: unknown[] = []
-		const direct = await encodePDFPages(sourceCopy, encoder, { pages: [2, 0], preset: 'sparse' })
+		const direct = await encodePDFPages(sourceCopy, encoder, {
+			pages: [2, 0],
+			preset: 'sparse',
+		})
 		const pooled = await encodePDFPages(sourceCopy, encoder, {
 			pages: [2, 0],
 			preset: 'sparse',
@@ -9356,7 +10196,9 @@ describe('encodePDFPages', () => {
 					// Simulate worker transfer detaching the job's copied buffer.
 					expect(
 						job.source.via === 'bytes' &&
-							structuredClone(job.source.bytes, { transfer: [job.source.bytes.buffer] }).byteLength,
+							structuredClone(job.source.bytes, {
+								transfer: [job.source.bytes.buffer],
+							}).byteLength,
 					).toBe(bytes.byteLength)
 					return executePDFJob(job, sourceCopy, opts?.signal)
 				},
@@ -9395,7 +10237,10 @@ describe('encodePDFPage', () => {
 		})
 		const document = await createPDFDocument(bytes)
 		const page = await document.page(1)
-		const single = await encodePDFPage(page, encoder, { preset: 'sparse', tokens: 12 })
+		const single = await encodePDFPage(page, encoder, {
+			preset: 'sparse',
+			tokens: 12,
+		})
 		const [listed] = await encodePDFPages(bytes, encoder, {
 			pages: [1],
 			preset: 'sparse',
@@ -9430,7 +10275,9 @@ describe('extractPDFPages', () => {
 			await Promise.all([backbone.destroy(), encoder.destroy()])
 		})
 		const document = await createPDFDocument(bytes)
-		const allContents = await extractPDFPages(bytes, encoder, { preset: 'sparse' })
+		const allContents = await extractPDFPages(bytes, encoder, {
+			preset: 'sparse',
+		})
 		expect(allContents).toHaveLength(document.count)
 		expect(allContents.every((entry) => entry.embedding !== undefined)).toBe(true)
 		expect(allContents.map((entry) => entry.text.index)).toStrictEqual([0, 1, 2])
@@ -9459,7 +10306,9 @@ describe('extractPDFPages', () => {
 				enqueue: async (job: PDFJob, opts?: { readonly signal?: AbortSignal }) => {
 					expect(
 						job.source.via === 'bytes' &&
-							structuredClone(job.source.bytes, { transfer: [job.source.bytes.buffer] }).byteLength,
+							structuredClone(job.source.bytes, {
+								transfer: [job.source.bytes.buffer],
+							}).byteLength,
 					).toBe(bytes.byteLength)
 					return executePDFJob(job, sourceCopy, opts?.signal)
 				},
@@ -9603,13 +10452,19 @@ describe('computeCompletionUsage', () => {
 				total: 24,
 			})
 		}
-		expect(computeCompletionUsage(0, 0)).toStrictEqual({ prompt: 0, completion: 0, total: 0 })
+		expect(computeCompletionUsage(0, 0)).toStrictEqual({
+			prompt: 0,
+			completion: 0,
+			total: 0,
+		})
 	})
 })
 
 describe('range helpers', () => {
 	it('builds range headers that keep the caller headers and replace their range', () => {
-		expect(buildRangeHeaders(undefined, 0, 3)).toStrictEqual({ range: 'bytes=0-3' })
+		expect(buildRangeHeaders(undefined, 0, 3)).toStrictEqual({
+			range: 'bytes=0-3',
+		})
 		expect(
 			buildRangeHeaders({ authorization: 'Bearer t', RANGE: 'x', range: 'y' }, 4, 4),
 		).toStrictEqual({
@@ -9657,7 +10512,9 @@ describe('range helpers', () => {
 	it('maps an unreadable body to SOURCE', async () => {
 		const response = new Response('body')
 		await response.text()
-		await expect(readResponseBytes(response)).rejects.toMatchObject({ code: 'SOURCE' })
+		await expect(readResponseBytes(response)).rejects.toMatchObject({
+			code: 'SOURCE',
+		})
 	})
 })
 
@@ -9668,7 +10525,10 @@ describe('renderRangeResponse', () => {
 		)
 		expect(
 			renderRangeResponse(
-				new Response(null, { status: 206, headers: { 'content-range': 'bytes 0-0/100' } }),
+				new Response(null, {
+					status: 206,
+					headers: { 'content-range': 'bytes 0-0/100' },
+				}),
 			),
 		).toBe('status 206 and Content-Range "bytes 0-0/100"')
 		expect(
@@ -9729,10 +10589,18 @@ describe('helpers delta block references', () => {
 		view.set(rows, projected)
 		view.set(taps, weight / 4)
 		view.fill(0, cache.window, cache.matrix)
-		const first = buildConvolveArguments(context, { layer: 0, weight, count: 4 })
+		const first = buildConvolveArguments(context, {
+			layer: 0,
+			weight,
+			count: 4,
+		})
 		convolveRows(context.memory, true, ...first, 0, 5)
 		convolveRows(context.memory, true, ...first, 5, channels)
-		const last = buildConvolveArguments(context, { layer: 0, weight, count: 2 })
+		const last = buildConvolveArguments(context, {
+			layer: 0,
+			weight,
+			count: 2,
+		})
 		convolveRows(
 			context.memory,
 			true,
@@ -9777,7 +10645,11 @@ describe('helpers delta block references', () => {
 		if (cache?.mixer !== 'delta') throw new Error('block 0 is a delta block')
 		fastView.fill(0, cache.window, cache.matrix)
 		new Float32Array(fastTwin.memory.buffer).set(fastView)
-		const cmd = buildConvolveArguments(fastContext, { layer: 0, weight, count: 4 })
+		const cmd = buildConvolveArguments(fastContext, {
+			layer: 0,
+			weight,
+			count: 4,
+		})
 		new Kernel(fastContext).convolve({ layer: 0, weight, count: 4 }, 0, channels)
 		convolveRows(fastTwin.memory, false, ...cmd, 0, channels)
 		expect(
@@ -9969,10 +10841,18 @@ describe('helpers delta block references', () => {
 			),
 		).toMatchObject({ code: 'ARGUMENT' })
 		expect(() =>
-			buildRecurArguments(largeContext, { layer: 0, count: FORWARD_CHUNK }),
+			buildRecurArguments(largeContext, {
+				layer: 0,
+				count: FORWARD_CHUNK,
+			}),
 		).not.toThrow()
 		expect(
-			captureError(() => buildRecurArguments(largeContext, { layer: 0, count: FORWARD_CHUNK + 1 })),
+			captureError(() =>
+				buildRecurArguments(largeContext, {
+					layer: 0,
+					count: FORWARD_CHUNK + 1,
+				}),
+			),
 		).toMatchObject({ code: 'ARGUMENT' })
 	})
 
@@ -9983,9 +10863,15 @@ describe('helpers delta block references', () => {
 		]) {
 			expect(
 				captureError(() =>
-					checkContext({ ...context, architecture: { ...architecture, delta: changed } }),
+					checkContext({
+						...context,
+						architecture: { ...architecture, delta: changed },
+					}),
 				),
-			).toMatchObject({ code: 'ARGUMENT', context: { taps: changed.taps, head: changed.head } })
+			).toMatchObject({
+				code: 'ARGUMENT',
+				context: { taps: changed.taps, head: changed.head },
+			})
 		}
 	})
 })
@@ -10152,7 +11038,15 @@ describe('computeProjectorLayout', () => {
 			tensors.map((tensor) =>
 				tensor.name === 'mm.0.weight' ? { ...tensor, format: 'Q8_0' } : tensor,
 			),
-			[...tensors, { name: 'v.pre_ln.weight', dimensions: [16], format: 'F32', offset: 0 }],
+			[
+				...tensors,
+				{
+					name: 'v.pre_ln.weight',
+					dimensions: [16],
+					format: 'F32',
+					offset: 0,
+				},
+			],
 		]
 		expect(
 			variants.map((variant) => {
@@ -10174,7 +11068,11 @@ describe('listProjectorRegions', () => {
 		const regions = listProjectorRegions(weights)
 		expect(regions).toHaveLength(listProjectorShapes(projector).length)
 		expect(regions[0]).toStrictEqual(weights.patch[0])
-		expect(regions.at(-1)).toStrictEqual({ offset: weights.output.bias, format: 'F32', rows: 1 })
+		expect(regions.at(-1)).toStrictEqual({
+			offset: weights.output.bias,
+			format: 'F32',
+			rows: 1,
+		})
 	})
 })
 
@@ -10185,7 +11083,10 @@ describe('writeProjectorWeights', () => {
 		const header = readGGUFHeader(bytes)
 		const weights = computeProjectorLayout(projector, 8, header.tensors)
 		const pages = Math.ceil(weights.length / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		writeProjectorWeights(memory, bytes, header, weights)
 		const regions = listProjectorRegions(weights)
 		const matched = listProjectorShapes(projector).map(([name], index) => {
@@ -10218,7 +11119,10 @@ describe('checkVisionContext', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const needed = computeVisionLayout(projector, 8).weights
 		const pages = Math.ceil(needed / MEMORY_PAGE)
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		const context = { memory, strict: true, projector, limit: 8 }
 		checkVisionContext(context)
 		checkContext(context)
@@ -10238,11 +11142,18 @@ describe('checkVisionCommand', () => {
 	it('refuses a decoder command on a vision context with ARGUMENT, naming the vision attention pass it runs, and passes a decoder context', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
-		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
+		const decoder = createContext({
+			architecture: TEST_ARCHITECTURE,
+			limit: 4,
+			compiled: false,
+		})
 		const refusal = captureError(() =>
 			checkVisionCommand({ memory, strict: true, projector, limit: 1 }, 'attend'),
 		)
-		expect(refusal).toMatchObject({ code: 'ARGUMENT', context: { command: 'attend' } })
+		expect(refusal).toMatchObject({
+			code: 'ARGUMENT',
+			context: { command: 'attend' },
+		})
 		expect(String(refusal)).toContain('multiply and the vision attention pass')
 		expect(captureError(() => checkVisionCommand(decoder, 'attend'))).toBeUndefined()
 	})
@@ -10277,7 +11188,11 @@ describe('buildVisionAttendArguments', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const context = { memory, strict: true, projector, limit: 8 }
-		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
+		const decoder = createContext({
+			architecture: TEST_ARCHITECTURE,
+			limit: 4,
+			compiled: false,
+		})
 		const refusals = [
 			captureError(() => buildVisionAttendArguments(decoder, { patches: 4 }, 0)),
 			captureError(() => buildVisionAttendArguments(context, { patches: 0 }, 0)),
@@ -10326,7 +11241,11 @@ describe('buildVisionTileArguments', () => {
 		const projector = requireValue(TINY_PROJECTORS[0], 'a projector').projector
 		const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 		const context = { memory, strict: true, projector, limit: 8 }
-		const decoder = createContext({ architecture: TEST_ARCHITECTURE, limit: 4, compiled: false })
+		const decoder = createContext({
+			architecture: TEST_ARCHITECTURE,
+			limit: 4,
+			compiled: false,
+		})
 		const refusals = [
 			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 0, 0)),
 			captureError(() => buildVisionTileArguments(context, { patches: 20 }, 0, 1.5)),
@@ -10577,7 +11496,13 @@ describe('computePatchPositions', () => {
 		expect(Array.from(computePatchPositions(view, 0, projector, 3, 3))).toStrictEqual([
 			0, 0.5, 1, 1, 1.5, 2, 2, 2.5, 3,
 		])
-		const multiLane = { ...projector, dimension: 4, patch: 2, merge: 2, size: 4 }
+		const multiLane = {
+			...projector,
+			dimension: 4,
+			patch: 2,
+			merge: 2,
+			size: 4,
+		}
 		const multiTable = Float32Array.from({ length: 16 }, (_, idx) => (idx - 7) * 0.25)
 		const resized = computePatchPositions(multiTable, 0, multiLane, 4, 2)
 		expect(resized).toHaveLength(4 * 2 * 4)
@@ -10739,7 +11664,10 @@ describe('emitGELU', () => {
 			const probes = buildGELUProbes()
 			const table = buildGELUTable()
 			const pages = Math.ceil((4 * (0x1_0000 + probes.length)) / 65_536)
-			const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+			const memory = new WebAssembly.Memory({
+				initial: pages,
+				maximum: pages,
+			})
 			new Float32Array(memory.buffer).set(table, 0)
 			new Uint32Array(memory.buffer).set(probes, 0x1_0000)
 			const instance = new WebAssembly.Instance(
@@ -10776,12 +11704,17 @@ describe('emitBias and biasRows', () => {
 		(strict) => {
 			const module = new WebAssembly.Module(buildKernel(strict, false))
 			for (const width of [1, 4, 7, 19]) {
-				const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+				const memory = new WebAssembly.Memory({
+					initial: 1,
+					maximum: 1,
+				})
 				const twin = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 				const values = Float32Array.from({ length: 4096 }, (_, at) => Math.sin(at * 0.37) * 3)
 				new Float32Array(memory.buffer).set(values)
 				new Float32Array(twin.buffer).set(values)
-				const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+				const instance = new WebAssembly.Instance(module, {
+					env: { memory, exp: Math.exp },
+				})
 				readExport(instance, 'bias')(64, 8192, width, 1, 5)
 				biasRows(twin, 64, 8192, width, 1, 5)
 				const written = new Float32Array(memory.buffer)
@@ -10800,15 +11733,23 @@ describe('emitLayerNorm', () => {
 			const [epsLo, epsHi] = splitFloat64(1e-6)
 			for (const width of [1, 3, 4, 16, 37]) {
 				for (const target of [1024, 256]) {
-					const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
-					const twin = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+					const memory = new WebAssembly.Memory({
+						initial: 1,
+						maximum: 1,
+					})
+					const twin = new WebAssembly.Memory({
+						initial: 1,
+						maximum: 1,
+					})
 					const values = Float32Array.from(
 						{ length: 4096 },
 						(_, at) => Math.sin(at * 0.61) * 2 + Math.cos(at * 0.11),
 					)
 					new Float32Array(memory.buffer).set(values)
 					new Float32Array(twin.buffer).set(values)
-					const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+					const instance = new WebAssembly.Instance(module, {
+						env: { memory, exp: Math.exp },
+					})
 					readExport(instance, 'center')(0, 256, 1024, 4 * target, width, epsLo, epsHi, 0, 5)
 					writeLayerNormRows(new Float32Array(twin.buffer), 0, 64, 256, target, 5, width, 1e-6)
 					const written = new Float32Array(memory.buffer)
@@ -10834,7 +11775,10 @@ describe('emitCopy and copyRows', () => {
 		(strict) => {
 			const module = new WebAssembly.Module(buildKernel(strict, false))
 			for (const width of [1, 4, 5, 9]) {
-				const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+				const memory = new WebAssembly.Memory({
+					initial: 1,
+					maximum: 1,
+				})
 				const twin = new WebAssembly.Memory({ initial: 1, maximum: 1 })
 				const values = Uint32Array.from({ length: 4096 }, (_, at) =>
 					at % 3 === 0
@@ -10845,7 +11789,9 @@ describe('emitCopy and copyRows', () => {
 				)
 				new Uint32Array(memory.buffer).set(values)
 				new Uint32Array(twin.buffer).set(values)
-				const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+				const instance = new WebAssembly.Instance(module, {
+					env: { memory, exp: Math.exp },
+				})
 				const args: readonly [number, number, number, number, number] = [
 					4 * 2048,
 					4 * 16,
@@ -10873,12 +11819,23 @@ describe('buildActivateArguments', () => {
 			64,
 			4 * table,
 		])
-		const small = { ...context, memory: new WebAssembly.Memory({ initial: 1, maximum: 1 }) }
+		const small = {
+			...context,
+			memory: new WebAssembly.Memory({ initial: 1, maximum: 1 }),
+		}
 		const refusals = [
 			captureError(() =>
-				buildActivateArguments(createContext({ compiled: false }), { target: 0, length: 4 }),
+				buildActivateArguments(createContext({ compiled: false }), {
+					target: 0,
+					length: 4,
+				}),
 			),
-			captureError(() => buildActivateArguments(context, { target: bytes / 4 - 3, length: 4 })),
+			captureError(() =>
+				buildActivateArguments(context, {
+					target: bytes / 4 - 3,
+					length: 4,
+				}),
+			),
 			captureError(() => buildActivateArguments(context, { target: 0, length: 0 })),
 			captureError(() => buildActivateArguments(context, { target: -1, length: 4 })),
 			captureError(() => buildActivateArguments(context, { target: 0.5, length: 4 })),
@@ -10892,8 +11849,14 @@ describe('buildActivateArguments', () => {
 	it('refuses a slice that overlaps the GELU table with ARGUMENT, and admits slices that end at its start or begin at its end', () => {
 		const context = createVisionContext({ compiled: false })
 		const { table } = computeVisionLayout(context.projector, context.limit)
-		const before = buildActivateArguments(context, { target: table - 16, length: 16 })
-		const after = buildActivateArguments(context, { target: table + 0x1_0000, length: 16 })
+		const before = buildActivateArguments(context, {
+			target: table - 16,
+			length: 16,
+		})
+		const after = buildActivateArguments(context, {
+			target: table + 0x1_0000,
+			length: 16,
+		})
 		expect([before, after]).toStrictEqual([
 			[4 * (table - 16), 4 * table],
 			[4 * (table + 0x1_0000), 4 * table],
@@ -11003,8 +11966,16 @@ describe('buildCenterArguments', () => {
 			width: 16,
 			epsilon: 1e-6,
 		}
-		const below = buildCenterArguments(context, { ...command, gain: 4032, bias: 4032 })
-		const above = buildCenterArguments(context, { ...command, gain: 4288, bias: 4288 })
+		const below = buildCenterArguments(context, {
+			...command,
+			gain: 4032,
+			bias: 4032,
+		})
+		const above = buildCenterArguments(context, {
+			...command,
+			gain: 4288,
+			bias: 4288,
+		})
 		expect([below.slice(0, 4), above.slice(0, 4)]).toStrictEqual([
 			[4032, 4032, 2048, 4096],
 			[4288, 4288, 2048, 4096],
@@ -11026,7 +11997,14 @@ describe('buildCopyArguments', () => {
 	it('returns byte addresses and steps, admits a target at or before an overlapping source, and refuses an upward overlap, overlapping rows, invalid bounds, and a command outside memory, with ARGUMENT', () => {
 		const context = createContext({ compiled: false })
 		const bytes = context.memory.buffer.byteLength
-		const command = { source: 0, target: 64, width: 16, count: 2, stride: 16, pitch: 32 }
+		const command = {
+			source: 0,
+			target: 64,
+			width: 16,
+			count: 2,
+			stride: 16,
+			pitch: 32,
+		}
 		expect(buildCopyArguments(context, command)).toStrictEqual([256, 0, 64, 128, 64])
 		expect(
 			buildCopyArguments(context, {
@@ -11049,8 +12027,22 @@ describe('buildCopyArguments', () => {
 			}),
 		).toStrictEqual([400, 0, 64, 0, 0])
 		const refusals = [
-			{ source: 0, target: 8, width: 16, count: 1, stride: 16, pitch: 16 },
-			{ source: 10, target: 0, width: 10, count: 3, stride: 10, pitch: 30 },
+			{
+				source: 0,
+				target: 8,
+				width: 16,
+				count: 1,
+				stride: 16,
+				pitch: 16,
+			},
+			{
+				source: 10,
+				target: 0,
+				width: 10,
+				count: 3,
+				stride: 10,
+				pitch: 30,
+			},
 			{ ...command, stride: 8 },
 			{ ...command, pitch: 8 },
 			{ ...command, width: 0 },
@@ -11071,7 +12063,11 @@ describe('checkEncoderOptions', () => {
 		const options = await createEncoderOptions(buildTinyProjector(projector), 8)
 		const shared = { ...options.executor, shared: true }
 		const fault = captureError(() =>
-			checkEncoderOptions({ ...options, executor: shared, digest: 'abc' }),
+			checkEncoderOptions({
+				...options,
+				executor: shared,
+				digest: 'abc',
+			}),
 		)
 		await options.executor.destroy()
 		expect(fault).toMatchObject({ code: 'ARGUMENT' })
@@ -11087,7 +12083,10 @@ describe('checkEncoderImage', () => {
 		const image = buildTinyImage(projector, 2, 2)
 		const fault = captureError(() =>
 			checkEncoderImage(
-				{ grid: { ...image.grid, columns: 3 }, values: new Float32Array(2) },
+				{
+					grid: { ...image.grid, columns: 3 },
+					values: new Float32Array(2),
+				},
 				projector,
 				3,
 			),
@@ -11521,7 +12520,9 @@ describe('readRotarySections', () => {
 				['qwen35.rope.dimension_sections', { encoding: 'string', value: '2,1,1,0' }],
 			]),
 		).metadata
-		expect(captureError(() => readArchitecture(text))).toMatchObject({ code: 'FORMAT' })
+		expect(captureError(() => readArchitecture(text))).toMatchObject({
+			code: 'FORMAT',
+		})
 	})
 })
 
@@ -11529,7 +12530,11 @@ describe('computeRotaryAxes', () => {
 	it("assigns each pair llama.cpp's interleaved sector: Qwen3.5's sections, the tiny sections, a fourth-axis pair, and every pair by time without sections", () => {
 		const architecture = TINY_HYBRID_ARCHITECTURE
 		expect(
-			computeRotaryAxes({ ...architecture, rotary: 64, sections: [11, 11, 10, 0] }),
+			computeRotaryAxes({
+				...architecture,
+				rotary: 64,
+				sections: [11, 11, 10, 0],
+			}),
 		).toStrictEqual([
 			0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
 			1,
@@ -11601,10 +12606,18 @@ describe('matchesSequenceEntry', () => {
 		const other = await buildSequenceImage(2, 2, 4, 2)
 		expect(matchesSequenceEntry(198, 198)).toBe(true)
 		expect(matchesSequenceEntry(198, 199)).toBe(false)
-		expect(matchesSequenceEntry(image, { ...image, values: image.values.slice() })).toBe(true)
+		expect(
+			matchesSequenceEntry(image, {
+				...image,
+				values: image.values.slice(),
+			}),
+		).toBe(true)
 		expect(matchesSequenceEntry(image, other)).toBe(false)
 		expect(
-			matchesSequenceEntry(image, { ...image, grid: { ...image.grid, columns: 4, rows: 1 } }),
+			matchesSequenceEntry(image, {
+				...image,
+				grid: { ...image.grid, columns: 4, rows: 1 },
+			}),
 		).toBe(false)
 		expect(matchesSequenceEntry(image, 198)).toBe(false)
 		expect(matchesSequenceEntry(198, image)).toBe(false)
@@ -11615,7 +12628,10 @@ describe('matchesSequenceEntry', () => {
 
 describe('checkForward', () => {
 	it('admits images on a base with sections, and refuses an image without them, of another width, at the end, or past the limit, with ARGUMENT', async () => {
-		const architecture = { ...TINY_HYBRID_ARCHITECTURE, sections: ROTARY_HYBRID_SECTIONS }
+		const architecture = {
+			...TINY_HYBRID_ARCHITECTURE,
+			sections: ROTARY_HYBRID_SECTIONS,
+		}
 		const image = await buildSequenceImage(2, 2, 32, 1)
 		expect(() => checkForward([1, image, 2], 4, architecture, 6)).not.toThrow()
 		for (const [sequence, shape, limit, index] of [
@@ -11690,7 +12706,10 @@ describe('checkRound', () => {
 		expect(() => checkRound([1, 2, 3, 4, 5, 6, 7, 8, 9], ROUND_ROWS, memory, round)).not.toThrow()
 		expect(
 			captureError(() => checkRound([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10, memory, round)),
-		).toMatchObject({ code: 'ARGUMENT', context: { count: ROUND_ROWS + 1 } })
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { count: ROUND_ROWS + 1 },
+		})
 		for (const count of [0, ROUND_ROWS + 1, 1.5, Number.NaN]) {
 			expect(captureError(() => checkRound([1, 2, 3, 4], count, memory, round))).toMatchObject({
 				code: 'ARGUMENT',
@@ -11758,7 +12777,10 @@ describe('restoreDeltaState', () => {
 		])
 		for (const shaped of [
 			{ ...state, windows: state.windows.slice(1) },
-			{ ...state, matrices: [...state.matrices.slice(1), new Float32Array(matrix - 1)] },
+			{
+				...state,
+				matrices: [...state.matrices.slice(1), new Float32Array(matrix - 1)],
+			},
 		]) {
 			expect(
 				captureError(() => restoreDeltaState(memory, TINY_HYBRID_ARCHITECTURE, layout, shaped)),
@@ -11886,7 +12908,10 @@ describe('buildGoTool', () => {
 
 	it('refuses a member Go cannot decode into its field with ARGUMENT, naming its path', () => {
 		const error = captureError(() =>
-			buildGoTool({ name: 'ping', parameters: { properties: { at: { description: 3 } } } }),
+			buildGoTool({
+				name: 'ping',
+				parameters: { properties: { at: { description: 3 } } },
+			}),
 		)
 		expect(isInferError(error) && [error.code, error.context]).toStrictEqual([
 			'ARGUMENT',
@@ -11950,21 +12975,31 @@ describe('readToolCall', () => {
 				'<function=note>\n<parameter=text>\n\na </function> & <b=c>\r\nz\n\n</parameter>\n</function>',
 				[],
 			),
-		).toStrictEqual({ name: 'note', arguments: { text: '\na </function> & <b name="c">\nz\n' } })
+		).toStrictEqual({
+			name: 'note',
+			arguments: { text: '\na </function> & <b name="c">\nz\n' },
+		})
 	})
 
 	it('keeps a repeated parameter in its first place with its last value, typed by the tool schema', () => {
 		const tools = [
 			buildGoTool({
 				name: 'add',
-				parameters: { properties: { a: { anyOf: [{ type: 'integer' }, { type: 'string' }] } } },
+				parameters: {
+					properties: {
+						a: { anyOf: [{ type: 'integer' }, { type: 'string' }] },
+					},
+				},
 			}),
 		]
 		const call = readToolCall(
 			'<function=add><parameter=a>1</parameter><parameter=b>2</parameter><parameter=a>x</parameter></function>',
 			tools,
 		)
-		expect(call).toStrictEqual({ name: 'add', arguments: { a: 'x', b: '2' } })
+		expect(call).toStrictEqual({
+			name: 'add',
+			arguments: { a: 'x', b: '2' },
+		})
 		expect(Object.keys(call.arguments)).toStrictEqual(['a', 'b'])
 	})
 
@@ -12100,7 +13135,11 @@ describe('chooseDevice', () => {
 
 	it('refuses a fallback adapter as fallback alone', () => {
 		expect(
-			chooseDevice({ reading: { ...reading, fallback: true }, buffer, binding }).refusals,
+			chooseDevice({
+				reading: { ...reading, fallback: true },
+				buffer,
+				binding,
+			}).refusals,
 		).toStrictEqual(['fallback'])
 	})
 
@@ -12185,9 +13224,9 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 			FORWARD_FAMILIES.transpose.F32.tile32,
 		]) {
 			expect(
-				renderWGSLProgram(program, { extensions: { subgroups: false, f16: true } }).includes(
-					'enable f16;',
-				),
+				renderWGSLProgram(program, {
+					extensions: { subgroups: false, f16: true },
+				}).includes('enable f16;'),
 			).toBe(false)
 		}
 
@@ -12196,9 +13235,13 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 			FORWARD_FAMILIES.multiply.Q8_0.tile,
 			FORWARD_FAMILIES.transpose.Q8_0.tile32,
 		]) {
-			const fallback = renderWGSLProgram(program, { extensions: { subgroups: false, f16: false } })
+			const fallback = renderWGSLProgram(program, {
+				extensions: { subgroups: false, f16: false },
+			})
 			expect(fallback.includes('enable f16;')).toBe(false)
-			const half = renderWGSLProgram(program, { extensions: { subgroups: false, f16: true } })
+			const half = renderWGSLProgram(program, {
+				extensions: { subgroups: false, f16: true },
+			})
 			expect(half.startsWith('enable f16;')).toBe(true)
 			expect(half.includes('f16')).toBe(true)
 		}
@@ -12309,7 +13352,13 @@ describe('inferDeviceTier & WGSL shader helpers', () => {
 			gradScale: 1,
 			slices: [
 				{ offset: 0, length: 16, localStep: 1 },
-				{ offset: 16, length: 16, localStep: 1, rate: 5e-4, decay: 0 },
+				{
+					offset: 16,
+					length: 16,
+					localStep: 1,
+					rate: 5e-4,
+					decay: 0,
+				},
 			],
 		})
 		expect(adam.map((p) => p.parameters[0])).toStrictEqual([0, 1, 2, 2])
@@ -12563,11 +13612,19 @@ describe('planPasses', () => {
 				[
 					[
 						'tokenizer.ggml.tokens',
-						{ encoding: 'array', element: 'string', value: [...buildFixtureTokens(), '<|odd|>'] },
+						{
+							encoding: 'array',
+							element: 'string',
+							value: [...buildFixtureTokens(), '<|odd|>'],
+						},
 					],
 					[
 						'tokenizer.ggml.token_type',
-						{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3] },
+						{
+							encoding: 'array',
+							element: 'int32',
+							value: [...buildFixtureTypes(), 3],
+						},
 					],
 				],
 				'Q8_0',
@@ -12582,7 +13639,11 @@ describe('planPasses', () => {
 			moe: { experts: 3, active: 2 },
 		}
 		const oddMoe = await createBackboneOptions(
-			buildMoEBase({ architecture: oddMoeArch, format: 'Q8_0', seed: 29 }),
+			buildMoEBase({
+				architecture: oddMoeArch,
+				format: 'Q8_0',
+				seed: 29,
+			}),
 			12,
 		)
 		await oddMoe.executor.destroy()
@@ -12736,7 +13797,10 @@ describe('planPasses', () => {
 			expect(plan.caches.buffers.length).toBeGreaterThanOrEqual(item.minCacheBanks)
 			expect(plan.caches.blocks).toHaveLength(item.architecture.layers)
 			const loose = fusePasses(plan.passes, { limits, strict: false })
-			const strictFused = fusePasses(plan.passes, { limits, strict: true })
+			const strictFused = fusePasses(plan.passes, {
+				limits,
+				strict: true,
+			})
 			for (const list of [plan.passes, loose, strictFused]) {
 				for (const pass of list) {
 					expect(pass.bindings.length).toBeLessThanOrEqual(8)
@@ -12749,11 +13813,23 @@ describe('planPasses', () => {
 				}
 			}
 			const looseSelections = loose.map((pass) => resolvePassProgram(pass))
-			expect(looseSelections).toContainEqual({ program: 'ropeCache', entry: 'slot' })
-			expect(looseSelections).toContainEqual({ program: 'attend', entry: 'slotDecode' })
+			expect(looseSelections).toContainEqual({
+				program: 'ropeCache',
+				entry: 'slot',
+			})
+			expect(looseSelections).toContainEqual({
+				program: 'attend',
+				entry: 'slotDecode',
+			})
 			const strictSelections = strictFused.map((pass) => resolvePassProgram(pass))
-			expect(strictSelections).toContainEqual({ program: 'ropeCache', entry: 'slot' })
-			expect(strictSelections).toContainEqual({ program: 'attend', entry: 'slot' })
+			expect(strictSelections).toContainEqual({
+				program: 'ropeCache',
+				entry: 'slot',
+			})
+			expect(strictSelections).toContainEqual({
+				program: 'attend',
+				entry: 'slot',
+			})
 			expect(
 				looseSelections.some((sel) => sel.program === 'convolve' && sel.entry === 'slot'),
 			).toBe(item.hasDelta)
@@ -12875,7 +13951,10 @@ describe('planPassRotary', () => {
 		const deltaOnly = {
 			...input,
 			architecture: { ...hybrid.context.architecture, layers: 1 },
-			weights: { ...hybrid.weights, blocks: hybrid.weights.blocks.slice(0, 1) },
+			weights: {
+				...hybrid.weights,
+				blocks: hybrid.weights.blocks.slice(0, 1),
+			},
 		}
 		expect(planPassRotary(deltaOnly, banks)).toBeUndefined()
 		expect(
@@ -13103,7 +14182,11 @@ describe('planPassCaches', () => {
 		const badQ8Head = captureError(() =>
 			planPassCaches(
 				{
-					architecture: { ...options.context.architecture, head: 16, groups: 4 },
+					architecture: {
+						...options.context.architecture,
+						head: 16,
+						groups: 4,
+					},
 					weights: options.weights,
 					limit: 16,
 					limits: limits128,
@@ -13118,7 +14201,11 @@ describe('planPassCaches', () => {
 		const badQ8Span = captureError(() =>
 			planPassCaches(
 				{
-					architecture: { ...options.context.architecture, head: 32, groups: 1 },
+					architecture: {
+						...options.context.architecture,
+						head: 32,
+						groups: 1,
+					},
 					weights: options.weights,
 					limit: 16,
 					limits: limits128,
@@ -13206,13 +14293,19 @@ describe('planPassCaches', () => {
 			for (const copy of copies) {
 				expect(copy.bindings).toHaveLength(3)
 				expect(copy.bindings[2]?.buffer).toBe(cacheEnd)
-				expect(resolvePassProgram(copy)).toStrictEqual({ program: 'copy', entry: copyEntry })
+				expect(resolvePassProgram(copy)).toStrictEqual({
+					program: 'copy',
+					entry: copyEntry,
+				})
 			}
 			for (const attend of attends) {
 				expect(attend.bindings).toHaveLength(3)
 				expect(attend.bindings[2]?.buffer).toBe(cacheEnd)
 				expect(attend.parameters[8]).toBe(8)
-				expect(resolvePassProgram(attend)).toStrictEqual({ program: 'attend', entry: attendEntry })
+				expect(resolvePassProgram(attend)).toStrictEqual({
+					program: 'attend',
+					entry: attendEntry,
+				})
 			}
 		}
 	})
@@ -13266,7 +14359,12 @@ describe('computeExpertScratch', () => {
 		const { moe: _moe, ...dense } = TINY_MOE_ARCHITECTURE
 		const sparse = computeMemoryLayout(TINY_MOE_ARCHITECTURE, 8)
 		const plain = computeMemoryLayout(dense, 8)
-		expect({ ...sparse, experts: undefined, quantized: 0, weights: 0 }).toStrictEqual({
+		expect({
+			...sparse,
+			experts: undefined,
+			quantized: 0,
+			weights: 0,
+		}).toStrictEqual({
 			...plain,
 			experts: undefined,
 			quantized: 0,
@@ -13338,12 +14436,18 @@ describe('computeLedgerLength', () => {
 			}),
 		).toBe(97)
 		expect(computeLedgerLength(TINY_MOE_ARCHITECTURE)).toBe(5)
-		expect(computeLedgerLength({ ...TINY_MOE_ARCHITECTURE, moe: { experts: 32, active: 8 } })).toBe(
-			5,
-		)
-		expect(computeLedgerLength({ ...TINY_MOE_ARCHITECTURE, moe: { experts: 33, active: 8 } })).toBe(
-			9,
-		)
+		expect(
+			computeLedgerLength({
+				...TINY_MOE_ARCHITECTURE,
+				moe: { experts: 32, active: 8 },
+			}),
+		).toBe(5)
+		expect(
+			computeLedgerLength({
+				...TINY_MOE_ARCHITECTURE,
+				moe: { experts: 33, active: 8 },
+			}),
+		).toBe(9)
 	})
 
 	it('returns 0 for a dense architecture', () => {
@@ -13382,7 +14486,11 @@ describe('readExpertLedger', () => {
 	})
 
 	it('reads masks that span more than one word', () => {
-		const architecture = { ...TINY_MOE_ARCHITECTURE, layers: 1, moe: { experts: 40, active: 8 } }
+		const architecture = {
+			...TINY_MOE_ARCHITECTURE,
+			layers: 1,
+			moe: { experts: 40, active: 8 },
+		}
 		const ledger = readExpertLedger(Uint32Array.of(0, 0x8000_0000, 0b1000_0001, 0, 0), architecture)
 		expect(ledger.predicted).toStrictEqual([[31, 32, 39]])
 		expect(ledger.routed).toStrictEqual([[]])
@@ -13435,7 +14543,12 @@ const TILE_PASSES: readonly PassDispatch[] = [
 		groups: [1, 2, 1],
 		parameters: [...UP_WORDS, 3],
 	},
-	{ program: 'gate', bindings: [TILE_STATE], groups: [1, 1, 1], parameters: [512, 0, 32, 2] },
+	{
+		program: 'gate',
+		bindings: [TILE_STATE],
+		groups: [1, 1, 1],
+		parameters: [512, 0, 32, 2],
+	},
 	{
 		program: 'expertGate',
 		format: 'Q4_K',
@@ -13463,7 +14576,13 @@ describe('resolvePassProgram', () => {
 	it.for(['F32', 'BF16', 'Q8_0', 'Q5_0', 'Q4_K', 'Q6_K'] as const)(
 		'resolves the %s expert selection, main for the forward and gradient for the transpose',
 		(format) => {
-			const stack = { offset: 0, format, rows: 32, experts: 2, stride: 4096 }
+			const stack = {
+				offset: 0,
+				format,
+				rows: 32,
+				experts: 2,
+				stride: 4096,
+			}
 			const options = {
 				columns: 256,
 				count: 2,
@@ -13473,8 +14592,14 @@ describe('resolvePassProgram', () => {
 				accumulate: false,
 			}
 			const state = { buffer: 0, offset: 0, size: 4096 }
-			const forward = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: false })
-			const gradient = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: true })
+			const forward = buildExpertPass(PASS_LIMITS, state, stack, {
+				...options,
+				transpose: false,
+			})
+			const gradient = buildExpertPass(PASS_LIMITS, state, stack, {
+				...options,
+				transpose: true,
+			})
 			expect(resolvePassProgram(forward)).toStrictEqual({
 				program: 'expert',
 				format,
@@ -13618,10 +14743,20 @@ describe('resolvePassProgram', () => {
 		for (const tail of [omitted, zero]) {
 			const copy = [0, 64, 128, 64, 1, 64, ...tail]
 			expect(
-				resolvePassProgram({ program: 'copy', bindings: [range], groups, parameters: copy }),
+				resolvePassProgram({
+					program: 'copy',
+					bindings: [range],
+					groups,
+					parameters: copy,
+				}),
 			).toStrictEqual({ program: 'copy', entry: 'main' })
 			expect(
-				resolvePassProgram({ program: 'copy', bindings: [range, other], groups, parameters: copy }),
+				resolvePassProgram({
+					program: 'copy',
+					bindings: [range, other],
+					groups,
+					parameters: copy,
+				}),
 			).toStrictEqual({ program: 'copy', entry: 'slot' })
 			const convolve = [0, 8224, 4, 1, 6144, 100, 0, ...tail]
 			expect(
@@ -13642,7 +14777,12 @@ describe('resolvePassProgram', () => {
 			).toStrictEqual({ program: 'convolve', entry: 'slot' })
 			const recur = [0, 8, 16, 4096, 1, 16, 16, 128, 8224, 0, 0, ...tail]
 			expect(
-				resolvePassProgram({ program: 'recur', bindings: [range], groups, parameters: recur }),
+				resolvePassProgram({
+					program: 'recur',
+					bindings: [range],
+					groups,
+					parameters: recur,
+				}),
 			).toStrictEqual({ program: 'recur', entry: 'main' })
 			expect(
 				resolvePassProgram({
@@ -13666,7 +14806,12 @@ describe('resolvePassProgram', () => {
 			const main = [...base, 0, ...tail]
 			const fast = [...base, 1, ...tail]
 			expect(
-				resolvePassProgram({ program: 'attend', bindings: [range], groups, parameters: main }),
+				resolvePassProgram({
+					program: 'attend',
+					bindings: [range],
+					groups,
+					parameters: main,
+				}),
 			).toStrictEqual({ program: 'attend', entry: 'main' })
 			expect(
 				resolvePassProgram({
@@ -13677,7 +14822,12 @@ describe('resolvePassProgram', () => {
 				}),
 			).toStrictEqual({ program: 'attend', entry: 'slot' })
 			expect(
-				resolvePassProgram({ program: 'attend', bindings: [range], groups, parameters: fast }),
+				resolvePassProgram({
+					program: 'attend',
+					bindings: [range],
+					groups,
+					parameters: fast,
+				}),
 			).toStrictEqual({ program: 'attend', entry: 'fast' })
 			expect(
 				resolvePassProgram({
@@ -13834,15 +14984,27 @@ describe('buildRotatePass', () => {
 			{ buffer: 1, offset: 512, size: 224 },
 		])
 		expect(
-			buildRotatePass(PASS_LIMITS, state, 512, { ...options, mode: 'shift' }).bindings,
+			buildRotatePass(PASS_LIMITS, state, 512, {
+				...options,
+				mode: 'shift',
+			}).bindings,
 		).toStrictEqual([state, { buffer: 1, offset: 512, size: 192 }])
 	})
 
 	it('binds the whole table of limit rows for every past, count, and mode, keeping its table offset', () => {
 		const passes = [
 			buildRotatePass(PASS_LIMITS, state, 512, { ...options, limit: 16 }),
-			buildRotatePass(PASS_LIMITS, state, 512, { ...options, past: 0, count: 9, limit: 16 }),
-			buildRotatePass(PASS_LIMITS, state, 512, { ...options, mode: 'shift', limit: 16 }),
+			buildRotatePass(PASS_LIMITS, state, 512, {
+				...options,
+				past: 0,
+				count: 9,
+				limit: 16,
+			}),
+			buildRotatePass(PASS_LIMITS, state, 512, {
+				...options,
+				mode: 'shift',
+				limit: 16,
+			}),
 		]
 		expect(passes.map((pass) => pass.bindings[1])).toStrictEqual([
 			{ buffer: 1, offset: 512, size: 512 },
@@ -13857,12 +15019,24 @@ describe('buildRotatePass', () => {
 			...options,
 			limit: 16,
 		})
-		expect(pass.bindings[1]).toStrictEqual({ buffer: 1, offset: 512, size: 224 })
+		expect(pass.bindings[1]).toStrictEqual({
+			buffer: 1,
+			offset: 512,
+			size: 224,
+		})
 	})
 
 	it('keeps the rows it reads for a table outside the weights buffer', () => {
-		const pass = buildRotatePass(PASS_LIMITS, state, 0, { ...options, buffer: 3, limit: 16 })
-		expect(pass.bindings[1]).toStrictEqual({ buffer: 3, offset: 0, size: 224 })
+		const pass = buildRotatePass(PASS_LIMITS, state, 0, {
+			...options,
+			buffer: 3,
+			limit: 16,
+		})
+		expect(pass.bindings[1]).toStrictEqual({
+			buffer: 3,
+			offset: 0,
+			size: 224,
+		})
 	})
 })
 
@@ -13878,8 +15052,17 @@ describe('buildExpertPass', () => {
 	}
 
 	it('binds the whole F32 stack once and writes its uniform members in order', () => {
-		const stack = { offset: 4400, format: 'F32' as const, rows: 16, experts: 4, stride: 2048 }
-		const pass = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: false })
+		const stack = {
+			offset: 4400,
+			format: 'F32' as const,
+			rows: 16,
+			experts: 4,
+			stride: 2048,
+		}
+		const pass = buildExpertPass(PASS_LIMITS, state, stack, {
+			...options,
+			transpose: false,
+		})
 		expect(pass.program).toBe('expert')
 		expect(pass.format).toBe('F32')
 		expect(pass.bindings).toStrictEqual([state, { buffer: 1, offset: 4352, size: 8240 }])
@@ -13890,7 +15073,13 @@ describe('buildExpertPass', () => {
 	})
 
 	it('binds a Q8_0 stack twice, its scales after each expert codes at the expert stride', () => {
-		const stack = { offset: 0, format: 'Q8_0' as const, rows: 16, experts: 2, stride: 544 }
+		const stack = {
+			offset: 0,
+			format: 'Q8_0' as const,
+			rows: 16,
+			experts: 2,
+			stride: 544,
+		}
 		const pass = buildExpertPass(PASS_LIMITS, state, stack, {
 			...options,
 			transpose: false,
@@ -13905,14 +15094,29 @@ describe('buildExpertPass', () => {
 	})
 
 	it('dispatches an invocation an element of the transpose and selects its gradient entry', () => {
-		const stack = { offset: 0, format: 'F32' as const, rows: 16, experts: 4, stride: 2048 }
-		const pass = buildExpertPass(PASS_LIMITS, state, stack, { ...options, transpose: true })
+		const stack = {
+			offset: 0,
+			format: 'F32' as const,
+			rows: 16,
+			experts: 4,
+			stride: 2048,
+		}
+		const pass = buildExpertPass(PASS_LIMITS, state, stack, {
+			...options,
+			transpose: true,
+		})
 		expect(pass.parameters[15]).toBe(1)
 		expect(pass.groups).toStrictEqual([3, 1, 1])
 	})
 
 	it('refuses a stack past the binding limit with DEVICE', () => {
-		const stack = { offset: 0, format: 'F32' as const, rows: 16, experts: 4, stride: 2048 }
+		const stack = {
+			offset: 0,
+			format: 'F32' as const,
+			rows: 16,
+			experts: 4,
+			stride: 2048,
+		}
 		expect(() =>
 			buildExpertPass({ ...PASS_LIMITS, binding: 4096 }, state, stack, {
 				...options,
@@ -14052,7 +15256,10 @@ describe('buildAttendPass', () => {
 		})
 		expect(f16Fast.bindings).toStrictEqual([state, cache, table])
 		expect(f16Fast.groups).toStrictEqual([2, 1, 1])
-		expect(resolvePassProgram(f16Fast)).toStrictEqual({ program: 'attend', entry: 'slotsF16Fast' })
+		expect(resolvePassProgram(f16Fast)).toStrictEqual({
+			program: 'attend',
+			entry: 'slotsF16Fast',
+		})
 
 		const q8Decode = buildAttendPass(PASS_LIMITS, state, {
 			...options,
@@ -14078,7 +15285,10 @@ describe('buildAttendPass', () => {
 			format: 'Q8_0',
 		})
 		expect(copyQ8.bindings).toStrictEqual([state, cache, table])
-		expect(resolvePassProgram(copyQ8)).toStrictEqual({ program: 'copy', entry: 'slotsQ8_0' })
+		expect(resolvePassProgram(copyQ8)).toStrictEqual({
+			program: 'copy',
+			entry: 'slotsQ8_0',
+		})
 
 		const copyFaults = [
 			captureError(() =>
@@ -14102,7 +15312,11 @@ describe('buildAttendPass', () => {
 			),
 			captureError(() => buildAttendPass(PASS_LIMITS, state, { ...options, table })),
 			captureError(() =>
-				buildAttendPass(PASS_LIMITS, state, { ...options, cache, format: 'Q8_0' }),
+				buildAttendPass(PASS_LIMITS, state, {
+					...options,
+					cache,
+					format: 'Q8_0',
+				}),
 			),
 		]
 		expect(copyFaults.map((e) => (isInferError(e) ? e.code : e))).toStrictEqual([
@@ -14119,8 +15333,20 @@ describe('buildExpertLoraPasses', () => {
 	const lora = {
 		rank: 2,
 		factor: 3,
-		down: { offset: 256, format: 'F32' as const, rows: 2, experts: 4, stride: 256 },
-		up: { offset: 1280, format: 'F32' as const, rows: 16, experts: 4, stride: 128 },
+		down: {
+			offset: 256,
+			format: 'F32' as const,
+			rows: 2,
+			experts: 4,
+			stride: 256,
+		},
+		up: {
+			offset: 1280,
+			format: 'F32' as const,
+			rows: 16,
+			experts: 4,
+			stride: 128,
+		},
 	}
 	const options = {
 		columns: 32,
@@ -14260,7 +15486,12 @@ describe('buildExpertFeedPasses', () => {
 
 	it('runs the gate and down multiplies over runs of items that fit three rows of the limit', async () => {
 		const options = await createBackboneOptions(
-			buildMoEBase({ architecture: { ...TINY_MOE_ARCHITECTURE, moe: { experts: 4, active: 4 } } }),
+			buildMoEBase({
+				architecture: {
+					...TINY_MOE_ARCHITECTURE,
+					moe: { experts: 4, active: 4 },
+				},
+			}),
 			2,
 		)
 		await options.executor.destroy()
@@ -14293,7 +15524,12 @@ describe('buildExpertFeedPasses', () => {
 	it('caps gate and down item runs at 3 * FORWARD_CHUNK when limit exceeds FORWARD_CHUNK', async () => {
 		const overLimit = FORWARD_CHUNK + 128
 		const options = await createBackboneOptions(
-			buildMoEBase({ architecture: { ...TINY_MOE_ARCHITECTURE, moe: { experts: 4, active: 4 } } }),
+			buildMoEBase({
+				architecture: {
+					...TINY_MOE_ARCHITECTURE,
+					moe: { experts: 4, active: 4 },
+				},
+			}),
 			overLimit,
 		)
 		await options.executor.destroy()
@@ -14406,7 +15642,12 @@ describe('buildPassWeights', () => {
 		const stack = { format: 'Q8_0' as const, rows: 16, experts: 4, stride }
 		const gate = { ...stack, offset: base }
 		const up = { ...stack, offset: base + 4 * stride }
-		const down = { ...stack, rows: 32, offset: base + 8 * stride, stride: (32 * 16 * 34) / 32 }
+		const down = {
+			...stack,
+			rows: 32,
+			offset: base + 8 * stride,
+			stride: (32 * 16 * 34) / 32,
+		}
 		const length = down.offset + 4 * down.stride
 		const memory = new Uint8Array(length)
 		writeMoEFormatSlice(memory, gate.offset, 'Q8_0', 4 * 16 * 32, 3)
@@ -14510,14 +15751,20 @@ describe('computeRowPasses', () => {
 			[0, Number.POSITIVE_INFINITY],
 		] as const) {
 			expect(() => computeRowPasses(from, to, 4)).toThrow(
-				expect.objectContaining({ code: 'ARGUMENT', context: { from, to } }),
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { from, to },
+				}),
 			)
 		}
 	})
 
 	it.each([0, -1, 1.5, Number.NaN])('refuses a chunk of %s with ARGUMENT', (chunk) => {
 		expect(() => computeRowPasses(0, 12, chunk)).toThrow(
-			expect.objectContaining({ code: 'ARGUMENT', context: { chunk } }),
+			expect.objectContaining({
+				code: 'ARGUMENT',
+				context: { chunk },
+			}),
 		)
 	})
 
@@ -14592,7 +15839,10 @@ describe('computeRowPasses', () => {
 
 	it.each([0, -1, 1.5, Number.NaN])('refuses a taper of %s with ARGUMENT', (taper) => {
 		expect(() => computeRowPasses(0, 12, 6, taper)).toThrow(
-			expect.objectContaining({ code: 'ARGUMENT', context: { taper } }),
+			expect.objectContaining({
+				code: 'ARGUMENT',
+				context: { taper },
+			}),
 		)
 	})
 })
@@ -14639,10 +15889,16 @@ describe('computePassSubmissions', () => {
 		'refuses a count or a chunk of %s with ARGUMENT',
 		(value) => {
 			expect(() => computePassSubmissions([1, 20], value, 128)).toThrow(
-				expect.objectContaining({ code: 'ARGUMENT', context: { count: value } }),
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { count: value },
+				}),
 			)
 			expect(() => computePassSubmissions([1, 20], 1, value)).toThrow(
-				expect.objectContaining({ code: 'ARGUMENT', context: { chunk: value } }),
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { chunk: value },
+				}),
 			)
 		},
 	)
@@ -14650,7 +15906,10 @@ describe('computePassSubmissions', () => {
 	it('refuses empty spans and a span that is no non-negative integer with ARGUMENT', () => {
 		for (const spans of [[], [1, -1], [1, 2.5], [Number.NaN]]) {
 			expect(() => computePassSubmissions(spans, 1, 128)).toThrow(
-				expect.objectContaining({ code: 'ARGUMENT', context: { spans } }),
+				expect.objectContaining({
+					code: 'ARGUMENT',
+					context: { spans },
+				}),
 			)
 		}
 	})
@@ -14671,10 +15930,27 @@ describe('checkAdapterOptions', () => {
 			}),
 		).not.toThrow()
 		for (const bad of [
-			{ digest: 'bad', family: 'llama' as const, alpha: 4, pairs: [pair] },
+			{
+				digest: 'bad',
+				family: 'llama' as const,
+				alpha: 4,
+				pairs: [pair],
+			},
 			{ digest, family: 'llama' as const, alpha: 0, pairs: [pair] },
-			{ digest, family: 'llama' as const, alpha: 4, base: 'bad', pairs: [pair] },
-			{ digest, family: 'llama' as const, alpha: 4, scale: Number.NaN, pairs: [pair] },
+			{
+				digest,
+				family: 'llama' as const,
+				alpha: 4,
+				base: 'bad',
+				pairs: [pair],
+			},
+			{
+				digest,
+				family: 'llama' as const,
+				alpha: 4,
+				scale: Number.NaN,
+				pairs: [pair],
+			},
 			{ digest, family: 'llama' as const, alpha: 4, pairs: [] },
 			{ digest, family: 'llama' as const, alpha: 4, pairs: [pair, pair] },
 		]) {
@@ -14705,7 +15981,12 @@ describe('checkAdapterBinding', () => {
 			pairs: [hybridDelta, hybridAttn],
 		})
 		expect(() => checkAdapterBinding(hybridAdapter, TINY_HYBRID_ARCHITECTURE)).not.toThrow()
-		const wrongFamily = new Adapter({ digest, family: 'qwen35', alpha: 4, pairs: [llamaPair] })
+		const wrongFamily = new Adapter({
+			digest,
+			family: 'qwen35',
+			alpha: 4,
+			pairs: [llamaPair],
+		})
 		expect(() => checkAdapterBinding(wrongFamily, TINY_ARCHITECTURE, base)).toThrow(
 			expect.objectContaining({ code: 'BINDING' }),
 		)
@@ -14802,13 +16083,28 @@ describe('readAdapter', () => {
 		const nanDown = Array.from(pair.down)
 		nanDown[0] = Number.NaN
 		const badFiles = [
-			buildFixtureAdapterGGUF({ role: 'model', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({
+				role: 'model',
+				tensors: [validA, validB],
+			}),
 			buildFixtureAdapterGGUF({ role: null, tensors: [validA, validB] }),
-			buildFixtureAdapterGGUF({ format: 'ia3', tensors: [validA, validB] }),
-			buildFixtureAdapterGGUF({ family: 'gemma', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({
+				format: 'ia3',
+				tensors: [validA, validB],
+			}),
+			buildFixtureAdapterGGUF({
+				family: 'gemma',
+				tensors: [validA, validB],
+			}),
 			buildFixtureAdapterGGUF({ alpha: 0, tensors: [validA, validB] }),
-			buildFixtureAdapterGGUF({ alpha: Number.NaN, tensors: [validA, validB] }),
-			buildFixtureAdapterGGUF({ base: 'not-a-digest', tensors: [validA, validB] }),
+			buildFixtureAdapterGGUF({
+				alpha: Number.NaN,
+				tensors: [validA, validB],
+			}),
+			buildFixtureAdapterGGUF({
+				base: 'not-a-digest',
+				tensors: [validA, validB],
+			}),
 			buildFixtureAdapterGGUF({ tensors: [] }),
 			buildFixtureAdapterGGUF({ tensors: [validA] }),
 			buildFixtureAdapterGGUF({
@@ -15013,8 +16309,14 @@ describe('buildLoraPasses and resolvePassProgram', () => {
 		expect(passes).toHaveLength(2)
 		const project = requireValue(passes[0])
 		const accumulate = requireValue(passes[1])
-		expect(resolvePassProgram(project)).toStrictEqual({ program: 'lora', entry: 'project' })
-		expect(resolvePassProgram(accumulate)).toStrictEqual({ program: 'lora', entry: 'accumulate' })
+		expect(resolvePassProgram(project)).toStrictEqual({
+			program: 'lora',
+			entry: 'project',
+		})
+		expect(resolvePassProgram(accumulate)).toStrictEqual({
+			program: 'lora',
+			entry: 'accumulate',
+		})
 		expect(project.bindings.map((binding) => binding.buffer)).toStrictEqual([0, 2])
 		expect(accumulate.bindings.map((binding) => binding.buffer)).toStrictEqual([0, 2])
 		expect(
@@ -15194,7 +16496,11 @@ describe('planPasses with adapter', () => {
 				architecture,
 				weights: options.weights,
 				limit: 12,
-				limits: { ...PASS_LIMITS, buffer: tightBuffer, binding: largeLayout.length },
+				limits: {
+					...PASS_LIMITS,
+					buffer: tightBuffer,
+					binding: largeLayout.length,
+				},
 				count: 1,
 				past: 0,
 				depth: 1,
@@ -15206,7 +16512,11 @@ describe('planPasses with adapter', () => {
 				architecture,
 				weights: options.weights,
 				limit: 12,
-				limits: { ...PASS_LIMITS, buffer: largeLayout.length, binding: tightBuffer },
+				limits: {
+					...PASS_LIMITS,
+					buffer: largeLayout.length,
+					binding: tightBuffer,
+				},
 				count: 1,
 				past: 0,
 				depth: 1,
@@ -15301,7 +16611,11 @@ describe('encodeCompactTensor', () => {
 		const value = Math.fround(1 + 2 ** -9)
 		const values = new Float32Array(count).fill(value)
 		const dithered = decodeCompactTensor(
-			encodeCompactTensor(values, 1, count, 'BF16', { seed: 7, step: 1, tensor: 0 }),
+			encodeCompactTensor(values, 1, count, 'BF16', {
+				seed: 7,
+				step: 1,
+				tensor: 0,
+			}),
 		)
 		const nearest = decodeCompactTensor(encodeCompactTensor(values, 1, count, 'BF16'))
 		const mean = dithered.reduce((sum, item) => sum + item, 0) / count
@@ -15362,14 +16676,23 @@ describe('encodeCompactTensor', () => {
 			0x7fc0,
 			0x4049,
 		)
-		const values = decodeCompactTensor({ format: 'BF16', rows: 1, columns: halves.length, halves })
+		const values = decodeCompactTensor({
+			format: 'BF16',
+			rows: 1,
+			columns: halves.length,
+			halves,
+		})
 		for (const [seed, step] of [
 			[0, 1],
 			[7, 10],
 			[SEED_LIMIT, 99],
 		] as const) {
 			expect(
-				encodeCompactTensor(values, 1, values.length, 'BF16', { seed, step, tensor: 5 }).halves,
+				encodeCompactTensor(values, 1, values.length, 'BF16', {
+					seed,
+					step,
+					tensor: 5,
+				}).halves,
 			).toStrictEqual(halves)
 		}
 	})
@@ -15394,7 +16717,11 @@ describe('encodeCompactTensor', () => {
 		] as const) {
 			expect(
 				decodeCompactTensor(
-					encodeCompactTensor(values, 1, values.length, 'BF16', { seed, step, tensor: 1 }),
+					encodeCompactTensor(values, 1, values.length, 'BF16', {
+						seed,
+						step,
+						tensor: 1,
+					}),
 				),
 			).toStrictEqual(Float32Array.of(largest, -largest, largest, largest))
 		}
@@ -15411,7 +16738,11 @@ describe('encodeCompactTensor', () => {
 		)
 		const value = Math.fround(0.3)
 		const dithered = decodeCompactTensor(
-			encodeCompactTensor(values, rows, columns, 'Q8_0', { seed: 5, step: 2, tensor: 1 }),
+			encodeCompactTensor(values, rows, columns, 'Q8_0', {
+				seed: 5,
+				step: 2,
+				tensor: 1,
+			}),
 		)
 		const nearest = decodeCompactTensor(encodeCompactTensor(values, rows, columns, 'Q8_0'))
 		const scale = (dithered[0] ?? 0) / 127
@@ -15440,7 +16771,11 @@ describe('encodeCompactTensor', () => {
 			[SEED_LIMIT, 99],
 		] as const) {
 			expect(
-				encodeCompactTensor(decoded, 8, 32, 'Q8_0', { seed, step, tensor: 2 }).bytes,
+				encodeCompactTensor(decoded, 8, 32, 'Q8_0', {
+					seed,
+					step,
+					tensor: 2,
+				}).bytes,
 			).toStrictEqual(compact.bytes)
 		}
 	})
@@ -15449,17 +16784,27 @@ describe('encodeCompactTensor', () => {
 		const values = Float32Array.from({ length: 64 }, (_, index) => 1 + index * 1e-3 + 1e-5)
 		const dither = { seed: 4, step: 3, tensor: 7 }
 		const whole = encodeCompactTensor(values, 1, 64, 'BF16', dither)
-		const part = encodeCompactTensor(values.subarray(16), 1, 48, 'BF16', { ...dither, offset: 16 })
+		const part = encodeCompactTensor(values.subarray(16), 1, 48, 'BF16', {
+			...dither,
+			offset: 16,
+		})
 		expect(part.halves).toStrictEqual(whole.halves?.slice(16))
 		const block = encodeCompactTensor(values, 1, 64, 'Q8_0', dither)
-		const tail = encodeCompactTensor(values.subarray(32), 1, 32, 'Q8_0', { ...dither, offset: 32 })
+		const tail = encodeCompactTensor(values.subarray(32), 1, 32, 'Q8_0', {
+			...dither,
+			offset: 32,
+		})
 		expect(tail.bytes).toStrictEqual(block.bytes?.slice(34))
 	})
 
 	it('ignores the dither for F32', () => {
 		const values = Float32Array.of(1 + 2 ** -20, -3)
 		expect(
-			encodeCompactTensor(values, 1, 2, 'F32', { seed: 1, step: 1, tensor: 0 }).floats,
+			encodeCompactTensor(values, 1, 2, 'F32', {
+				seed: 1,
+				step: 1,
+				tensor: 0,
+			}).floats,
 		).toStrictEqual(values)
 	})
 
@@ -15504,7 +16849,11 @@ describe('encodeCompactTensor', () => {
 			},
 		})
 		const values = Float32Array.from({ length: 32 }, (_, i) => (i + 1) * 0.1 + 2 ** -20)
-		const expected = encodeCompactTensor(values, 1, 32, 'Q8_0', { seed: 1, step: 1, tensor: 0 })
+		const expected = encodeCompactTensor(values, 1, 32, 'Q8_0', {
+			seed: 1,
+			step: 1,
+			tensor: 0,
+		})
 		const actual = invokeUnchecked(undefined, encodeCompactTensor, [
 			values,
 			1,
@@ -15523,7 +16872,12 @@ describe('checkTrainPlan', () => {
 			checkTrainPlan(
 				{
 					mode: 'section',
-					section: { blocks: 1, interval: 2, stochastic: true, seed: SEED_LIMIT },
+					section: {
+						blocks: 1,
+						interval: 2,
+						stochastic: true,
+						seed: SEED_LIMIT,
+					},
 				},
 				TINY_ARCHITECTURE,
 			),
@@ -16623,7 +17977,10 @@ describe('granitemoe MoE helpers', () => {
 		const router = Float32Array.of(2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0)
 		const predicted = computeLookaheadExperts(state, 0, gain, 0, router, 0, 4, 4, 2, 1, 1e-6, true)
 		expect(predicted).toStrictEqual([0, 1])
-		expect(computeLookaheadResult([0, 1], [0, 2])).toStrictEqual({ hits: 1, misses: 1 })
+		expect(computeLookaheadResult([0, 1], [0, 2])).toStrictEqual({
+			hits: 1,
+			misses: 1,
+		})
 	})
 
 	it('matches finite differences on backwardExpertRouter across softmax and top-k renormalization', () => {
@@ -16756,9 +18113,14 @@ describe('granitemoe MoE helpers', () => {
 	it('compiles SIMD quantizeQ8_K to match quantizeQ8_KRow byte-for-byte on ties, zeros, subnormals, NaN, and mixed values', () => {
 		const module = requireValue(compileKernel(false, false))
 		const pages = 2
-		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const memory = new WebAssembly.Memory({
+			initial: pages,
+			maximum: pages,
+		})
 		const floats = new Float32Array(memory.buffer)
-		const instance = new WebAssembly.Instance(module, { env: { memory, exp: Math.exp } })
+		const instance = new WebAssembly.Instance(module, {
+			env: { memory, exp: Math.exp },
+		})
 		const quantize = readExport(instance, 'quantizeQ8_K')
 		const rowBytes = computeActivationBytes('Q4_K', 256)
 		const cases = [
@@ -16804,19 +18166,31 @@ describe('granitemoe MoE helpers', () => {
 			architecture: TINY_MOE_ARCHITECTURE,
 			limit: 8,
 		}
-		expect(buildAttendArguments(tinyContext, { layer: 0, count: 2, past: 0 })[11]).toBe(
-			readFloatBits(0.0625),
-		)
+		expect(
+			buildAttendArguments(tinyContext, {
+				layer: 0,
+				count: 2,
+				past: 0,
+			})[11],
+		).toBe(readFloatBits(0.0625))
 
 		for (const [formatIndex, format] of formats.entries()) {
-			const stride = computeTensorBytes({ name: 'w', dimensions: [256, 256], format, offset: 0 })
+			const stride = computeTensorBytes({
+				name: 'w',
+				dimensions: [256, 256],
+				format,
+				offset: 0,
+			})
 			const matrixBytes = stride * 2
 			const gateOffset = alignOffset(computeMemoryLength(architecture, 2) * 4, GGUF_ALIGNMENT)
 			const upOffset = alignOffset(gateOffset + matrixBytes, GGUF_ALIGNMENT)
 			const downOffset = alignOffset(upOffset + matrixBytes, GGUF_ALIGNMENT)
 			const totalBytes = downOffset + matrixBytes
 			const pages = Math.ceil(totalBytes / MEMORY_PAGE)
-			const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+			const memory = new WebAssembly.Memory({
+				initial: pages,
+				maximum: pages,
+			})
 			const bytes = new Uint8Array(memory.buffer)
 			const floats = new Float32Array(memory.buffer)
 			const ints = new Int32Array(memory.buffer)
@@ -16834,11 +18208,37 @@ describe('granitemoe MoE helpers', () => {
 			ints[layout.activations + scratch.routes + 2] = 1
 			ints[layout.activations + scratch.routes + 3] = 0
 
-			const context: ExecutorContext = { memory, strict: true, architecture, limit: 2 }
+			const context: ExecutorContext = {
+				memory,
+				strict: true,
+				architecture,
+				limit: 2,
+			}
 			const command = {
-				gate: { offset: gateOffset, stride, format, rows: 256, columns: 256, experts: 2 },
-				up: { offset: upOffset, stride, format, rows: 256, columns: 256, experts: 2 },
-				down: { offset: downOffset, stride, format, rows: 256, columns: 256, experts: 2 },
+				gate: {
+					offset: gateOffset,
+					stride,
+					format,
+					rows: 256,
+					columns: 256,
+					experts: 2,
+				},
+				up: {
+					offset: upOffset,
+					stride,
+					format,
+					rows: 256,
+					columns: 256,
+					experts: 2,
+				},
+				down: {
+					offset: downOffset,
+					stride,
+					format,
+					rows: 256,
+					columns: 256,
+					experts: 2,
+				},
 				input: layout.normed,
 				routes: scratch.routes,
 				scratch: scratch.scratch,
@@ -16892,8 +18292,14 @@ describe('granitemoe MoE helpers', () => {
 				const layout = computeMemoryLayout(architecture, count)
 				const scratch = requireValue(layout.experts, 'moe scratch')
 				const pages = Math.ceil((computeMemoryLength(architecture, count) * 4) / MEMORY_PAGE)
-				const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
-				const twin = new WebAssembly.Memory({ initial: pages, maximum: pages })
+				const memory = new WebAssembly.Memory({
+					initial: pages,
+					maximum: pages,
+				})
+				const twin = new WebAssembly.Memory({
+					initial: pages,
+					maximum: pages,
+				})
 				const floats = new Float32Array(memory.buffer)
 				for (let i = 0; i < count * active * dimension; i += 1) {
 					floats[layout.activations + scratch.output + i] = Math.fround(Math.sin(i + 1) * 0.75)
@@ -16902,7 +18308,13 @@ describe('granitemoe MoE helpers', () => {
 					floats[layout.activations + scratch.weights + i] = Math.fround(((i % 7) + 1) * 0.1)
 				}
 				new Uint8Array(twin.buffer).set(new Uint8Array(memory.buffer))
-				const context: ExecutorContext = { memory, strict, architecture, limit: count, module }
+				const context: ExecutorContext = {
+					memory,
+					strict,
+					architecture,
+					limit: count,
+					module,
+				}
 				const kernel = new Kernel(context)
 				const gate = {
 					offset: layout.weights,
@@ -16950,7 +18362,12 @@ describe('granitemoe MoE helpers', () => {
 					code: 'ARGUMENT',
 				})
 				expect(
-					captureError(() => buildExpertArguments(context, { ...command, target: 100_000_000 })),
+					captureError(() =>
+						buildExpertArguments(context, {
+							...command,
+							target: 100_000_000,
+						}),
+					),
 				).toMatchObject({ code: 'ARGUMENT' })
 			}
 		},
@@ -17107,7 +18524,11 @@ describe('forward seam helpers', () => {
 	it('collects each unshared buffer of a value once', () => {
 		const shared = new Float32Array(4)
 		const values = new Float32Array(new SharedArrayBuffer(16))
-		const value = { logits: [shared, shared.subarray(1)], pages: [new Uint8Array(2)], values }
+		const value = {
+			logits: [shared, shared.subarray(1)],
+			pages: [new Uint8Array(2)],
+			values,
+		}
 		const buffers = collectBuffers(value)
 		expect(buffers).toHaveLength(2)
 		expect(buffers).toContain(shared.buffer)
@@ -17122,7 +18543,10 @@ describe('forward seam helpers', () => {
 			stride: 4,
 			buffer: Uint8Array.from({ length: 32 }, (_, index) => id * 32 + index).buffer,
 		}))
-		const targets = pages.map((page) => ({ ...page, buffer: new ArrayBuffer(32) }))
+		const targets = pages.map((page) => ({
+			...page,
+			buffer: new ArrayBuffer(32),
+		}))
 		const rows = extractBatchPageRows(pages, 2, 1, 2)
 		applyBatchPageRows(targets, 2, 1, 2, rows)
 		expect(extractBatchPageRows(targets, 2, 1, 2)).toStrictEqual(rows)
@@ -17174,7 +18598,12 @@ describe('fusePasses', () => {
 				groups: [1, 1, 1],
 				parameters: [128, 64, 128, 64, 1, 64, 0x3e6147ae],
 			},
-			{ program: 'add', bindings: [state], groups: [1, 1, 1], parameters: [0, 128, 64] },
+			{
+				program: 'add',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 128, 64],
+			},
 			{
 				program: 'normalize',
 				bindings: [state, gain],
@@ -17196,7 +18625,12 @@ describe('fusePasses', () => {
 				groups: [1, 1, 1],
 				parameters: [128, 64, 128, 64, 1, 64, 0x3e6147ae],
 			},
-			{ program: 'add', bindings: [state], groups: [1, 1, 1], parameters: [0, 128, 64] },
+			{
+				program: 'add',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 128, 64],
+			},
 			{
 				program: 'normalize',
 				bindings: [state, gain],
@@ -17204,7 +18638,10 @@ describe('fusePasses', () => {
 				parameters: [0, 64, 64, 256, 64, 64, 1, 1, 64, 16, 0x3727c5ac],
 			},
 		]
-		const partial = fusePasses(unaliased, { limits: PASS_LIMITS, strict: true })
+		const partial = fusePasses(unaliased, {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
 		expect(partial.map((pass) => pass.program)).toStrictEqual(['factor', 'addNorm'])
 	})
 
@@ -17246,14 +18683,23 @@ describe('fusePasses', () => {
 		const inverseFirst =
 			firstPass === undefined
 				? []
-				: [{ ...firstPass, parameters: [...firstPass.parameters, 1] }, ...passes.slice(1)]
+				: [
+						{
+							...firstPass,
+							parameters: [...firstPass.parameters, 1],
+						},
+						...passes.slice(1),
+					]
 		expect(fusePasses(inverseFirst, { limits: PASS_LIMITS, strict: true })).toHaveLength(4)
 
 		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
 		const slotCopyPasses = passes.map((pass) =>
 			pass.program === 'copy' ? { ...pass, bindings: [...pass.bindings, slotCache] } : pass,
 		)
-		const slotFused = fusePasses(slotCopyPasses, { limits: PASS_LIMITS, strict: true })
+		const slotFused = fusePasses(slotCopyPasses, {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
 		expect(slotFused).toHaveLength(1)
 		expect(resolvePassProgram(requireValue(slotFused[0]))).toStrictEqual({
 			program: 'ropeCache',
@@ -17280,7 +18726,12 @@ describe('fusePasses', () => {
 		const sameOffsetStateOnly = sameOffsetSlotPasses.map((pass) =>
 			pass.program === 'copy' ? { ...pass, bindings: [state] } : pass,
 		)
-		expect(fusePasses(sameOffsetStateOnly, { limits: PASS_LIMITS, strict: true })).toHaveLength(4)
+		expect(
+			fusePasses(sameOffsetStateOnly, {
+				limits: PASS_LIMITS,
+				strict: true,
+			}),
+		).toHaveLength(4)
 		const sameOffsetSlotFused = fusePasses(sameOffsetSlotPasses, {
 			limits: PASS_LIMITS,
 			strict: true,
@@ -17298,21 +18749,28 @@ describe('fusePasses', () => {
 			at === 3 ? { ...pass, bindings: [state, { ...slotCache, offset: 256 }] } : pass,
 		)
 		expect(
-			fusePasses(mismatchedCache, { limits: PASS_LIMITS, strict: true }).map(
-				(pass) => pass.program,
-			),
+			fusePasses(mismatchedCache, {
+				limits: PASS_LIMITS,
+				strict: true,
+			}).map((pass) => pass.program),
 		).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
 		const mixedBindings = passes.map((pass, at) =>
 			at === 3 ? { ...pass, bindings: [state, slotCache] } : pass,
 		)
 		expect(
-			fusePasses(mixedBindings, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+			fusePasses(mixedBindings, {
+				limits: PASS_LIMITS,
+				strict: true,
+			}).map((pass) => pass.program),
 		).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
 		const batchedCopies = slotCopyPasses.map((pass) =>
 			pass.program === 'copy' ? { ...pass, parameters: [...pass.parameters, 1] } : pass,
 		)
 		expect(
-			fusePasses(batchedCopies, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
+			fusePasses(batchedCopies, {
+				limits: PASS_LIMITS,
+				strict: true,
+			}).map((pass) => pass.program),
 		).toStrictEqual(['rotate', 'rotate', 'copy', 'copy'])
 	})
 
@@ -17339,7 +18797,10 @@ describe('fusePasses', () => {
 				parameters: [408, 512, 8, 1, 0, 64],
 			},
 		]
-		const prepFused = fusePasses(prep, { limits: PASS_LIMITS, strict: true })
+		const prepFused = fusePasses(prep, {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
 		expect(prepFused.map((pass) => pass.program)).toStrictEqual(['deltaPrep'])
 
 		const gateNorm: PassDispatch[] = [
@@ -17355,9 +18816,17 @@ describe('fusePasses', () => {
 				groups: [1, 1, 1],
 				parameters: [300, 512, 500, 256, 1, 128],
 			},
-			{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 900, 128, 1] },
+			{
+				program: 'gate',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [500, 900, 128, 1],
+			},
 		]
-		const gnFused = fusePasses(gateNorm, { limits: PASS_LIMITS, strict: true })
+		const gnFused = fusePasses(gateNorm, {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
 		expect(gnFused.map((pass) => pass.program)).toStrictEqual(['deltaGateNorm'])
 
 		const slotCache = { buffer: 2, offset: 0, size: 65_536 }
@@ -17378,11 +18847,21 @@ describe('fusePasses', () => {
 				groups: [16, 1, 1],
 				parameters: [0, 0, 128, 256, 100, 500, 128, 1],
 			},
-			{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 800, 64, 1] },
+			{
+				program: 'gate',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [500, 800, 64, 1],
+			},
 		]
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses(mlpGate, { limits: PASS_LIMITS, strict: true })[0]),
+				requireValue(
+					fusePasses(mlpGate, {
+						limits: PASS_LIMITS,
+						strict: true,
+					})[0],
+				),
 			),
 		).toStrictEqual({
 			program: 'multiply',
@@ -17391,7 +18870,12 @@ describe('fusePasses', () => {
 		})
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses(mlpGate, { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses(mlpGate, {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({
 			program: 'multiply',
@@ -17409,7 +18893,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([unalignedBF16], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([unalignedBF16], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({
 			program: 'multiply',
@@ -17432,18 +18921,41 @@ describe('fusePasses', () => {
 				groups: [8, 1, 1],
 				parameters: [0, 2048, 4096, 4096, 8, 64, 128, 10, 100, 128, 2, 564, 128, 2, 0, 0],
 			},
-			{ program: 'gate', bindings: [state], groups: [2, 1, 1], parameters: [500, 900, 64, 2] },
+			{
+				program: 'gate',
+				bindings: [state],
+				groups: [2, 1, 1],
+				parameters: [500, 900, 64, 2],
+			},
 		]
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses(expertGatePasses, { limits: PASS_LIMITS, strict: true })[0]),
+				requireValue(
+					fusePasses(expertGatePasses, {
+						limits: PASS_LIMITS,
+						strict: true,
+					})[0],
+				),
 			),
-		).toStrictEqual({ program: 'expertGate', format: 'Q8_0', entry: 'main' })
+		).toStrictEqual({
+			program: 'expertGate',
+			format: 'Q8_0',
+			entry: 'main',
+		})
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses(expertGatePasses, { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses(expertGatePasses, {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
-		).toStrictEqual({ program: 'expertGate', format: 'Q8_0', entry: 'fast' })
+		).toStrictEqual({
+			program: 'expertGate',
+			format: 'Q8_0',
+			entry: 'fast',
+		})
 
 		const routePair: PassDispatch[] = [
 			{
@@ -17471,12 +18983,22 @@ describe('fusePasses', () => {
 		]
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses(routerWithPair, { limits: PASS_LIMITS, strict: true })[1]),
+				requireValue(
+					fusePasses(routerWithPair, {
+						limits: PASS_LIMITS,
+						strict: true,
+					})[1],
+				),
 			),
 		).toStrictEqual({ program: 'route', entry: 'combined' })
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses(routerWithPair, { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses(routerWithPair, {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'routeFused', entry: 'main' })
 
@@ -17491,7 +19013,10 @@ describe('fusePasses', () => {
 					parameters: [0, 0, 128, 256, 100, 500, 128, count],
 				}
 				const strictMult = requireValue(
-					fusePasses([batchMult], { limits: PASS_LIMITS, strict: true })[0],
+					fusePasses([batchMult], {
+						limits: PASS_LIMITS,
+						strict: true,
+					})[0],
 				)
 				expect(resolvePassProgram(strictMult)).toStrictEqual({
 					program: 'multiply',
@@ -17499,7 +19024,10 @@ describe('fusePasses', () => {
 					entry: 'tile32',
 				})
 				const fastMult = requireValue(
-					fusePasses([batchMult], { limits: PASS_LIMITS, strict: false })[0],
+					fusePasses([batchMult], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
 				)
 				expect(resolvePassProgram(fastMult)).toStrictEqual({
 					program: 'multiply',
@@ -17525,11 +19053,23 @@ describe('fusePasses', () => {
 				]
 				expect(
 					resolvePassProgram(
-						requireValue(fusePasses(batchGate, { limits: PASS_LIMITS, strict: true })[0]),
+						requireValue(
+							fusePasses(batchGate, {
+								limits: PASS_LIMITS,
+								strict: true,
+							})[0],
+						),
 					),
-				).toStrictEqual({ program: 'multiply', format, entry: 'tile32' })
+				).toStrictEqual({
+					program: 'multiply',
+					format,
+					entry: 'tile32',
+				})
 				const fastGate = requireValue(
-					fusePasses(batchGate, { limits: PASS_LIMITS, strict: false })[0],
+					fusePasses(batchGate, {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
 				)
 				expect(resolvePassProgram(fastGate)).toStrictEqual({
 					program: 'multiply',
@@ -17548,7 +19088,12 @@ describe('fusePasses', () => {
 			}
 			expect(
 				resolvePassProgram(
-					requireValue(fusePasses([batchOver], { limits: PASS_LIMITS, strict: false })[0]),
+					requireValue(
+						fusePasses([batchOver], {
+							limits: PASS_LIMITS,
+							strict: false,
+						})[0],
+					),
 				),
 			).toStrictEqual({ program: 'multiply', format, entry: 'tile32' })
 		}
@@ -17563,7 +19108,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([oddColF32], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([oddColF32], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'multiply', format: 'F32', entry: 'fast' })
 
@@ -17577,9 +19127,18 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([unalignedF32], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([unalignedF32], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
-		).toStrictEqual({ program: 'multiply', format: 'F32', entry: 'tile32' })
+		).toStrictEqual({
+			program: 'multiply',
+			format: 'F32',
+			entry: 'tile32',
+		})
 
 		// BF16 accepts any even column count (cols & 1 === 0), including cols % 4 === 2.
 		const oddPairBf16: PassDispatch = {
@@ -17591,7 +19150,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([oddPairBf16], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([oddPairBf16], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'multiply', format: 'BF16', entry: 'fast' })
 
@@ -17610,7 +19174,11 @@ describe('fusePasses', () => {
 						parameters: [2, 0, 64, 128, 100, 500, 64, 1],
 					},
 				],
-				expected: { program: 'multiply', format: 'Q8_0', entry: 'decode' },
+				expected: {
+					program: 'multiply',
+					format: 'Q8_0',
+					entry: 'decode',
+				},
 			},
 			{
 				passes: [
@@ -17622,7 +19190,11 @@ describe('fusePasses', () => {
 						parameters: [0, 1, 128, 256, 100, 500, 128, 8],
 					},
 				],
-				expected: { program: 'multiply', format: 'Q8_0', entry: 'tile32' },
+				expected: {
+					program: 'multiply',
+					format: 'Q8_0',
+					entry: 'tile32',
+				},
 			},
 			{
 				passes: [
@@ -17634,7 +19206,11 @@ describe('fusePasses', () => {
 						parameters: [2, 0, 64, 256, 100, 500, 64, 1],
 					},
 				],
-				expected: { program: 'multiply', format: 'Q4_K', entry: 'decode' },
+				expected: {
+					program: 'multiply',
+					format: 'Q4_K',
+					entry: 'decode',
+				},
 			},
 			{
 				passes: [
@@ -17646,7 +19222,11 @@ describe('fusePasses', () => {
 						parameters: [1, 0, 64, 256, 100, 500, 64, 1],
 					},
 				],
-				expected: { program: 'multiply', format: 'Q6_K', entry: 'decode' },
+				expected: {
+					program: 'multiply',
+					format: 'Q6_K',
+					entry: 'decode',
+				},
 			},
 			{
 				passes: [
@@ -17676,15 +19256,29 @@ describe('fusePasses', () => {
 						groups: [8, 1, 1],
 						parameters: [0, 0, 4098, 4096, 8, 64, 128, 10, 100, 128, 2, 564, 128, 2, 0, 0],
 					},
-					{ program: 'gate', bindings: [state], groups: [2, 1, 1], parameters: [500, 900, 64, 2] },
+					{
+						program: 'gate',
+						bindings: [state],
+						groups: [2, 1, 1],
+						parameters: [500, 900, 64, 2],
+					},
 				],
-				expected: { program: 'expertGate', format: 'Q8_0', entry: 'main' },
+				expected: {
+					program: 'expertGate',
+					format: 'Q8_0',
+					entry: 'main',
+				},
 			},
 		]
 		for (const item of unalignedCases) {
 			expect(
 				resolvePassProgram(
-					requireValue(fusePasses(item.passes, { limits: PASS_LIMITS, strict: false })[0]),
+					requireValue(
+						fusePasses(item.passes, {
+							limits: PASS_LIMITS,
+							strict: false,
+						})[0],
+					),
 				),
 			).toStrictEqual(item.expected)
 		}
@@ -17734,7 +19328,12 @@ describe('fusePasses', () => {
 					groups: [1, 1, 1],
 					parameters: [300, 512, 500, 256, 1, 128, 1],
 				},
-				{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 900, 128, 1] },
+				{
+					program: 'gate',
+					bindings: [state],
+					groups: [1, 1, 1],
+					parameters: [500, 900, 128, 1],
+				},
 			]
 			for (const strict of [true, false]) {
 				expect(
@@ -17791,7 +19390,12 @@ describe('fusePasses', () => {
 				groups: [1, 1, 1],
 				parameters: [300, 512, 500, 256, 1, 128, 0],
 			},
-			{ program: 'gate', bindings: [state], groups: [1, 1, 1], parameters: [500, 900, 128, 1] },
+			{
+				program: 'gate',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [500, 900, 128, 1],
+			},
 		]
 		expect(
 			fusePasses(gateNorm, { limits: PASS_LIMITS, strict: true }).map((pass) => pass.program),
@@ -17807,11 +19411,17 @@ describe('fusePasses', () => {
 			parameters: [...base, 0, 1],
 		}
 		const strictSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: true })[0])
-		expect(resolvePassProgram(strictSlots)).toStrictEqual({ program: 'attend', entry: 'slots' })
+		expect(resolvePassProgram(strictSlots)).toStrictEqual({
+			program: 'attend',
+			entry: 'slots',
+		})
 		expect(strictSlots.parameters).toStrictEqual([...base, 0, 1])
 		expect(strictSlots.groups).toStrictEqual([1, 1, 1])
 		const looseSlots = requireValue(fusePasses([slots], { limits: PASS_LIMITS, strict: false })[0])
-		expect(resolvePassProgram(looseSlots)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+		expect(resolvePassProgram(looseSlots)).toStrictEqual({
+			program: 'attend',
+			entry: 'slotsFast',
+		})
 		expect(looseSlots.parameters).toStrictEqual([...base, 1, 1])
 		expect(looseSlots.groups).toStrictEqual([9, 1, 1])
 		const gqaPass: PassDispatch = {
@@ -17822,11 +19432,20 @@ describe('fusePasses', () => {
 		}
 		const gqaFused = requireValue(fusePasses([gqaPass], { limits: PASS_LIMITS, strict: false })[0])
 		expect(gqaFused.groups).toStrictEqual([18, 1, 1])
-		expect(resolvePassProgram(gqaFused)).toStrictEqual({ program: 'attend', entry: 'fast' })
-		const slotsFast: PassDispatch = { ...slots, parameters: [...base, 1, 1] }
+		expect(resolvePassProgram(gqaFused)).toStrictEqual({
+			program: 'attend',
+			entry: 'fast',
+		})
+		const slotsFast: PassDispatch = {
+			...slots,
+			parameters: [...base, 1, 1],
+		}
 		for (const strict of [true, false]) {
 			const kept = requireValue(fusePasses([slotsFast], { limits: PASS_LIMITS, strict })[0])
-			expect(resolvePassProgram(kept)).toStrictEqual({ program: 'attend', entry: 'slotsFast' })
+			expect(resolvePassProgram(kept)).toStrictEqual({
+				program: 'attend',
+				entry: 'slotsFast',
+			})
 			expect(kept.parameters).toStrictEqual([...base, 1, 1])
 		}
 		const decodeBase = [0, 64, 64, 128, 192, 256, 512, 64, 1, 4, 8, 4, 128, 1]
@@ -17842,14 +19461,25 @@ describe('fusePasses', () => {
 					parameters: [...decodeBase, initialVariant, mode],
 				}
 				const keptStrict = requireValue(
-					fusePasses([pass], { limits: PASS_LIMITS, strict: true })[0],
+					fusePasses([pass], {
+						limits: PASS_LIMITS,
+						strict: true,
+					})[0],
 				)
 				expect(resolvePassProgram(keptStrict)).toStrictEqual({
 					program: 'attend',
 					entry: mode === 2 ? 'slotsF16Fast' : initialVariant === 1 ? 'slotsFast' : 'slots',
 				})
-				const promoted = requireValue(fusePasses([pass], { limits: PASS_LIMITS, strict: false })[0])
-				expect(resolvePassProgram(promoted)).toStrictEqual({ program: 'attend', entry })
+				const promoted = requireValue(
+					fusePasses([pass], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				)
+				expect(resolvePassProgram(promoted)).toStrictEqual({
+					program: 'attend',
+					entry,
+				})
 				expect(promoted.groups).toStrictEqual([32, 1, 1])
 				expect(promoted.parameters).toStrictEqual([...decodeBase, 2, mode])
 			}
@@ -17862,7 +19492,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([oddF16], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([oddF16], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'attend', entry: 'slotsF16Fast' })
 	})
@@ -17872,9 +19507,24 @@ describe('fusePasses', () => {
 		const baseFast = [0, 64, 64, 128, 192, 256, 512, 64, 1, 9, 2, 2, 64, 1]
 		const baseSlot = [0, 64, 64, 128, 192, 256, 512, 64, 1, 9, 2, 2, 64, 1]
 		const cases = [
-			{ bindings: [state], base: baseFast, parameters: baseFast, entry: 'fast' },
-			{ bindings: [state], base: baseFast, parameters: [...baseFast, 0], entry: 'fast' },
-			{ bindings: [state, slotCache], base: baseSlot, parameters: baseSlot, entry: 'slotFast' },
+			{
+				bindings: [state],
+				base: baseFast,
+				parameters: baseFast,
+				entry: 'fast',
+			},
+			{
+				bindings: [state],
+				base: baseFast,
+				parameters: [...baseFast, 0],
+				entry: 'fast',
+			},
+			{
+				bindings: [state, slotCache],
+				base: baseSlot,
+				parameters: baseSlot,
+				entry: 'slotFast',
+			},
 			{
 				bindings: [state, slotCache],
 				base: baseSlot,
@@ -17893,7 +19543,10 @@ describe('fusePasses', () => {
 			expect(strictPass.parameters).toStrictEqual(item.parameters)
 			const promoted = requireValue(fusePasses([pass], { limits: PASS_LIMITS, strict: false })[0])
 			expect(promoted.parameters).toStrictEqual([...item.base, 1])
-			expect(resolvePassProgram(promoted)).toStrictEqual({ program: 'attend', entry: item.entry })
+			expect(resolvePassProgram(promoted)).toStrictEqual({
+				program: 'attend',
+				entry: item.entry,
+			})
 		}
 	})
 
@@ -17908,21 +19561,38 @@ describe('fusePasses', () => {
 		const strictKept = requireValue(
 			fusePasses([decodePass], { limits: PASS_LIMITS, strict: true })[0],
 		)
-		expect(resolvePassProgram(strictKept)).toStrictEqual({ program: 'attend', entry: 'main' })
+		expect(resolvePassProgram(strictKept)).toStrictEqual({
+			program: 'attend',
+			entry: 'main',
+		})
 		const promoted = requireValue(
 			fusePasses([decodePass], { limits: PASS_LIMITS, strict: false })[0],
 		)
-		expect(resolvePassProgram(promoted)).toStrictEqual({ program: 'attend', entry: 'decode' })
+		expect(resolvePassProgram(promoted)).toStrictEqual({
+			program: 'attend',
+			entry: 'decode',
+		})
 		expect(promoted.groups).toStrictEqual([32, 1, 1])
 		expect(promoted.parameters).toStrictEqual([...decodePass.parameters, 2])
 
 		const trailingZero = requireValue(
-			fusePasses([{ ...decodePass, parameters: [...decodePass.parameters, 0, 0] }], {
-				limits: PASS_LIMITS,
-				strict: false,
-			})[0],
+			fusePasses(
+				[
+					{
+						...decodePass,
+						parameters: [...decodePass.parameters, 0, 0],
+					},
+				],
+				{
+					limits: PASS_LIMITS,
+					strict: false,
+				},
+			)[0],
 		)
-		expect(resolvePassProgram(trailingZero)).toStrictEqual({ program: 'attend', entry: 'decode' })
+		expect(resolvePassProgram(trailingZero)).toStrictEqual({
+			program: 'attend',
+			entry: 'decode',
+		})
 		expect(trailingZero.parameters).toStrictEqual([...decodePass.parameters, 2])
 
 		const wideHead = requireValue(
@@ -17936,7 +19606,10 @@ describe('fusePasses', () => {
 				{ limits: PASS_LIMITS, strict: false },
 			)[0],
 		)
-		expect(resolvePassProgram(wideHead)).toStrictEqual({ program: 'attend', entry: 'fast' })
+		expect(resolvePassProgram(wideHead)).toStrictEqual({
+			program: 'attend',
+			entry: 'fast',
+		})
 
 		const slotted = requireValue(
 			fusePasses([{ ...decodePass, bindings: [state, slotCache] }], {
@@ -17944,7 +19617,10 @@ describe('fusePasses', () => {
 				strict: false,
 			})[0],
 		)
-		expect(resolvePassProgram(slotted)).toStrictEqual({ program: 'attend', entry: 'slotDecode' })
+		expect(resolvePassProgram(slotted)).toStrictEqual({
+			program: 'attend',
+			entry: 'slotDecode',
+		})
 		expect(slotted.parameters).toStrictEqual([...decodePass.parameters, 2])
 		expect(slotted.bindings).toStrictEqual([state, slotCache])
 		expect(slotted.groups).toStrictEqual([32, 1, 1])
@@ -17961,19 +19637,30 @@ describe('fusePasses', () => {
 				{ limits: PASS_LIMITS, strict: false },
 			)[0],
 		)
-		expect(resolvePassProgram(slottedWide)).toStrictEqual({ program: 'attend', entry: 'slotFast' })
+		expect(resolvePassProgram(slottedWide)).toStrictEqual({
+			program: 'attend',
+			entry: 'slotFast',
+		})
 		const slottedStrict = requireValue(
 			fusePasses([{ ...decodePass, bindings: [state, slotCache] }], {
 				limits: PASS_LIMITS,
 				strict: true,
 			})[0],
 		)
-		expect(resolvePassProgram(slottedStrict)).toStrictEqual({ program: 'attend', entry: 'slot' })
+		expect(resolvePassProgram(slottedStrict)).toStrictEqual({
+			program: 'attend',
+			entry: 'slot',
+		})
 	})
 
 	it('promotes eligible addNorm passes to fast when non-strict and width divides by 4, keeping strict and unaligned widths on main', () => {
 		const raw: PassDispatch[] = [
-			{ program: 'add', bindings: [state], groups: [1, 1, 1], parameters: [0, 128, 64] },
+			{
+				program: 'add',
+				bindings: [state],
+				groups: [1, 1, 1],
+				parameters: [0, 128, 64],
+			},
 			{
 				program: 'normalize',
 				bindings: [state, gain],
@@ -17981,12 +19668,18 @@ describe('fusePasses', () => {
 				parameters: [0, 64, 64, 128, 64, 64, 1, 1, 64, 16, 0x3727c5ac],
 			},
 		]
-		const fastFused = fusePasses(raw, { limits: PASS_LIMITS, strict: false })
+		const fastFused = fusePasses(raw, {
+			limits: PASS_LIMITS,
+			strict: false,
+		})
 		expect(resolvePassProgram(requireValue(fastFused[0]))).toStrictEqual({
 			program: 'addNorm',
 			entry: 'fast',
 		})
-		const strictFused = fusePasses(raw, { limits: PASS_LIMITS, strict: true })
+		const strictFused = fusePasses(raw, {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
 		expect(resolvePassProgram(requireValue(strictFused[0]))).toStrictEqual({
 			program: 'addNorm',
 			entry: 'main',
@@ -17999,7 +19692,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([oddStandalone], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([oddStandalone], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'addNorm', entry: 'main' })
 		const evenStandalone: PassDispatch = {
@@ -18008,12 +19706,22 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([evenStandalone], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([evenStandalone], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'addNorm', entry: 'fast' })
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([evenStandalone], { limits: PASS_LIMITS, strict: true })[0]),
+				requireValue(
+					fusePasses([evenStandalone], {
+						limits: PASS_LIMITS,
+						strict: true,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'addNorm', entry: 'main' })
 	})
@@ -18036,24 +19744,41 @@ describe('fusePasses', () => {
 			...proj,
 			parameters: [0, 0, 1024, 64, 130, 256, 130, 16, 2, 0],
 		}
-		const fastOut = fusePasses([proj, acc], { limits: PASS_LIMITS, strict: false })
+		const fastOut = fusePasses([proj, acc], {
+			limits: PASS_LIMITS,
+			strict: false,
+		})
 		const fastProj = requireValue(fastOut[0])
 		const fastAcc = requireValue(fastOut[1])
 		expect(fastProj.parameters[0]).toBe(0)
 		expect(fastProj.parameters[10]).toBe(1)
 		expect(fastProj.groups).toStrictEqual([4, 1, 1])
-		expect(resolvePassProgram(fastProj)).toStrictEqual({ program: 'lora', entry: 'projectFast' })
-		expect(resolvePassProgram(fastAcc)).toStrictEqual({ program: 'lora', entry: 'accumulate' })
+		expect(resolvePassProgram(fastProj)).toStrictEqual({
+			program: 'lora',
+			entry: 'projectFast',
+		})
+		expect(resolvePassProgram(fastAcc)).toStrictEqual({
+			program: 'lora',
+			entry: 'accumulate',
+		})
 		expect(fastAcc.parameters).toStrictEqual(acc.parameters)
 
-		const strictOut = fusePasses([proj, acc], { limits: PASS_LIMITS, strict: true })
+		const strictOut = fusePasses([proj, acc], {
+			limits: PASS_LIMITS,
+			strict: true,
+		})
 		expect(resolvePassProgram(requireValue(strictOut[0]))).toStrictEqual({
 			program: 'lora',
 			entry: 'project',
 		})
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([oddProj], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([oddProj], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'lora', entry: 'project' })
 	})
@@ -18081,7 +19806,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([longQ8], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([longQ8], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'attend', entry: 'slotsQ8_0Fast' })
 
@@ -18091,7 +19821,12 @@ describe('fusePasses', () => {
 		}
 		expect(
 			resolvePassProgram(
-				requireValue(fusePasses([unalignedQ8], { limits: PASS_LIMITS, strict: false })[0]),
+				requireValue(
+					fusePasses([unalignedQ8], {
+						limits: PASS_LIMITS,
+						strict: false,
+					})[0],
+				),
 			),
 		).toStrictEqual({ program: 'attend', entry: 'slotsQ8_0Fast' })
 	})
@@ -18113,11 +19848,17 @@ describe('fusePasses', () => {
 		]
 		for (const strict of [true, false]) {
 			for (const pass of passes) {
-				const fused = fusePasses([pass], { limits: PASS_LIMITS, strict })
+				const fused = fusePasses([pass], {
+					limits: PASS_LIMITS,
+					strict,
+				})
 				expect(fused).toHaveLength(1)
 				const kept = requireValue(fused[0])
 				expect(kept.parameters).toStrictEqual(pass.parameters)
-				expect(resolvePassProgram(kept)).toStrictEqual({ program: pass.program, entry: 'slots' })
+				expect(resolvePassProgram(kept)).toStrictEqual({
+					program: pass.program,
+					entry: 'slots',
+				})
 			}
 		}
 	})
@@ -18235,8 +19976,16 @@ describe('computeBindingKey', () => {
 				values: Float32Array.of(1, 2, 3, 4),
 			},
 		]
-		const patch = new Section({ digest: 'e'.repeat(64), family: 'llama', entries })
-		const swapped = new Section({ digest: 'f'.repeat(64), family: 'llama', entries })
+		const patch = new Section({
+			digest: 'e'.repeat(64),
+			family: 'llama',
+			entries,
+		})
+		const swapped = new Section({
+			digest: 'f'.repeat(64),
+			family: 'llama',
+			entries,
+		})
 		const base: BackboneInterface = {
 			...backbone,
 			digest: backbone.digest,
@@ -18264,7 +20013,14 @@ describe('computeBindingKey', () => {
 		expect(keys.every((key) => key.buffer instanceof ArrayBuffer)).toBe(true)
 		expect(encodeHex(await computeBindingKey(base))).toBe(hexes[0])
 		const zero = encodeHex(await computeBindingKey({ ...base, adapter: adapter.scaled(0) }))
-		expect(encodeHex(await computeBindingKey({ ...base, adapter: adapter.scaled(-0) }))).toBe(zero)
+		expect(
+			encodeHex(
+				await computeBindingKey({
+					...base,
+					adapter: adapter.scaled(-0),
+				}),
+			),
+		).toBe(zero)
 	})
 })
 
@@ -18296,7 +20052,14 @@ describe('computeRoundSeed', () => {
 
 describe('computeDraftCount', () => {
 	const link = { latency: 1, up: 1e9, down: 1e9 }
-	const input = { acceptance: 0.9, draft: 1, verify: 20, slope: 0.05, link, bytes: 256 }
+	const input = {
+		acceptance: 0.9,
+		draft: 1,
+		verify: 20,
+		slope: 0.05,
+		link,
+		bytes: 256,
+	}
 
 	it('drafts a bounded positive count where acceptance is high and the link and slope are low', () => {
 		const count = computeDraftCount(input)
@@ -18318,13 +20081,18 @@ describe('computeDraftCount', () => {
 			{ ...input, link: { ...link, up: 0 } },
 			{ ...input, bytes: Number.NaN },
 		]) {
-			expect(captureError(() => computeDraftCount(bad))).toMatchObject({ code: 'ARGUMENT' })
+			expect(captureError(() => computeDraftCount(bad))).toMatchObject({
+				code: 'ARGUMENT',
+			})
 		}
 	})
 })
 
 describe('computeTokenConfidence', () => {
-	const candidates = { ids: Uint32Array.of(4, 9, 2), logits: Float32Array.of(3, 1, 0) }
+	const candidates = {
+		ids: Uint32Array.of(4, 9, 2),
+		logits: Float32Array.of(3, 1, 0),
+	}
 
 	it('reads a greedy draw as certain at a temperature of 0', () => {
 		expect(computeTokenConfidence(candidates, 0)).toStrictEqual({
@@ -18357,7 +20125,10 @@ describe('computeTokenConfidence', () => {
 
 	it('refuses empty or mismatched candidates and a negative temperature with ARGUMENT', () => {
 		const empty = { ids: new Uint32Array(0), logits: new Float32Array(0) }
-		const mismatched = { ids: Uint32Array.of(1, 2), logits: Float32Array.of(1) }
+		const mismatched = {
+			ids: Uint32Array.of(1, 2),
+			logits: Float32Array.of(1),
+		}
 		expect(captureError(() => computeTokenConfidence(empty))).toMatchObject({ code: 'ARGUMENT' })
 		expect(captureError(() => computeTokenConfidence(mismatched))).toMatchObject({
 			code: 'ARGUMENT',
@@ -18385,7 +20156,12 @@ describe('chooseHost', () => {
 
 	it('runs everything on the local host without a remote host or link, frozen', () => {
 		const choice = chooseHost({ local, prompt: 64 })
-		expect(choice).toStrictEqual({ decode: 'local', prefill: 'local', count: 0, refusals: [] })
+		expect(choice).toStrictEqual({
+			decode: 'local',
+			prefill: 'local',
+			count: 0,
+			refusals: [],
+		})
 		expect(Object.isFrozen(choice)).toBe(true)
 		expect(Object.isFrozen(choice.refusals)).toBe(true)
 		expect(chooseHost({ local, remote, prompt: 64 }).decode).toBe('local')
@@ -18404,7 +20180,12 @@ describe('chooseHost', () => {
 			count: 0,
 			refusals: ['binding'],
 		})
-		const starved = chooseHost({ local, remote: { ...remote, memory: 0 }, link, prompt: 64 })
+		const starved = chooseHost({
+			local,
+			remote: { ...remote, memory: 0 },
+			link,
+			prompt: 64,
+		})
 		expect(starved).toStrictEqual({
 			decode: 'local',
 			prefill: 'local',
@@ -18416,13 +20197,21 @@ describe('chooseHost', () => {
 	it('refuses a verify slope of 1 or more with slope and a slow link with latency', () => {
 		const steep = chooseHost({
 			local,
-			remote: { ...remote, rates: { decode: 10, slope: 1.5, prefill: 5000 } },
+			remote: {
+				...remote,
+				rates: { decode: 10, slope: 1.5, prefill: 5000 },
+			},
 			link,
 			prompt: 64,
 		})
 		expect(steep.refusals).toStrictEqual(['slope'])
 		expect(steep.count).toBe(0)
-		const slow = chooseHost({ local, remote, link: { ...link, latency: 500 }, prompt: 64 })
+		const slow = chooseHost({
+			local,
+			remote,
+			link: { ...link, latency: 500 },
+			prompt: 64,
+		})
 		expect(slow).toStrictEqual({
 			decode: 'local',
 			prefill: 'local',
@@ -18432,7 +20221,13 @@ describe('chooseHost', () => {
 	})
 
 	it('decodes and prefills on the remote host where it is faster', () => {
-		const choice = chooseHost({ local, remote, link, prompt: 64, acceptance: 0.7 })
+		const choice = chooseHost({
+			local,
+			remote,
+			link,
+			prompt: 64,
+			acceptance: 0.7,
+		})
 		expect(choice.decode).toBe('remote')
 		expect(choice.prefill).toBe('remote')
 		expect(choice.count).toBe(0)
@@ -18460,66 +20255,142 @@ describe('chooseHost', () => {
 			language: [],
 		}
 		const bare: HostReading = { threads: 4, isolated: false, simd: 'none' }
-		const equipped = chooseHost({ local: bare, remote: { ...bare, device }, link, prompt: 8 })
+		const equipped = chooseHost({
+			local: bare,
+			remote: { ...bare, device },
+			link,
+			prompt: 8,
+		})
 		expect(equipped).toStrictEqual({
 			decode: 'remote',
 			prefill: 'remote',
 			count: 0,
 			refusals: [],
 		})
-		const emulated: HostReading = { ...bare, device: { ...device, fallback: true } }
-		const declined = chooseHost({ local: bare, remote: emulated, link, prompt: 8 })
+		const emulated: HostReading = {
+			...bare,
+			device: { ...device, fallback: true },
+		}
+		const declined = chooseHost({
+			local: bare,
+			remote: emulated,
+			link,
+			prompt: 8,
+		})
 		expect(declined.decode).toBe('local')
 		expect(declined.prefill).toBe('local')
 	})
 
 	it('refuses a non-finite memory with ARGUMENT and a memory of 0 with memory', () => {
 		const inputs: readonly HostChoiceInput[] = [
-			{ local: { ...local, memory: Number.NaN }, remote, link, prompt: 64 },
-			{ local: { ...local, memory: Number.POSITIVE_INFINITY }, prompt: 64 },
-			{ local, remote: { ...remote, memory: Number.NaN }, link, prompt: 64 },
-			{ local, remote: { ...remote, memory: Number.POSITIVE_INFINITY }, link, prompt: 64 },
-			{ local, remote: { ...remote, memory: Number.NEGATIVE_INFINITY }, link, prompt: 64 },
+			{
+				local: { ...local, memory: Number.NaN },
+				remote,
+				link,
+				prompt: 64,
+			},
+			{
+				local: { ...local, memory: Number.POSITIVE_INFINITY },
+				prompt: 64,
+			},
+			{
+				local,
+				remote: { ...remote, memory: Number.NaN },
+				link,
+				prompt: 64,
+			},
+			{
+				local,
+				remote: { ...remote, memory: Number.POSITIVE_INFINITY },
+				link,
+				prompt: 64,
+			},
+			{
+				local,
+				remote: { ...remote, memory: Number.NEGATIVE_INFINITY },
+				link,
+				prompt: 64,
+			},
 		]
 		for (const input of inputs) {
-			expect(captureError(() => chooseHost(input))).toMatchObject({ code: 'ARGUMENT' })
+			expect(captureError(() => chooseHost(input))).toMatchObject({
+				code: 'ARGUMENT',
+			})
 		}
-		const starved = chooseHost({ local, remote: { ...remote, memory: 0 }, link, prompt: 64 })
+		const starved = chooseHost({
+			local,
+			remote: { ...remote, memory: 0 },
+			link,
+			prompt: 64,
+		})
 		expect(starved.refusals).toStrictEqual(['memory'])
 	})
 
 	it('refuses invalid local and remote rates with ARGUMENT, even where the slope refuses', () => {
 		const inputs: readonly HostChoiceInput[] = [
-			{ local: { ...local, rates: { decode: 0, slope: 0.1, prefill: 900 } }, prompt: 64 },
-			{ local: { ...local, rates: { decode: 25, slope: 0.1, prefill: Number.NaN } }, prompt: 64 },
-			{ local: { ...local, rates: { decode: 25, slope: -0.1, prefill: 900 } }, prompt: 64 },
+			{
+				local: {
+					...local,
+					rates: { decode: 0, slope: 0.1, prefill: 900 },
+				},
+				prompt: 64,
+			},
+			{
+				local: {
+					...local,
+					rates: { decode: 25, slope: 0.1, prefill: Number.NaN },
+				},
+				prompt: 64,
+			},
+			{
+				local: {
+					...local,
+					rates: { decode: 25, slope: -0.1, prefill: 900 },
+				},
+				prompt: 64,
+			},
 			{
 				local,
-				remote: { ...remote, rates: { decode: Number.NaN, slope: 0.1, prefill: 5000 } },
+				remote: {
+					...remote,
+					rates: { decode: Number.NaN, slope: 0.1, prefill: 5000 },
+				},
 				link,
 				prompt: 64,
 			},
 			{
 				local,
-				remote: { ...remote, rates: { decode: 10, slope: 1.5, prefill: Number.NaN } },
+				remote: {
+					...remote,
+					rates: { decode: 10, slope: 1.5, prefill: Number.NaN },
+				},
 				link,
 				prompt: 64,
 			},
 			{
 				local,
-				remote: { ...remote, rates: { decode: 10, slope: Number.NaN, prefill: 5000 } },
+				remote: {
+					...remote,
+					rates: { decode: 10, slope: Number.NaN, prefill: 5000 },
+				},
 				link,
 				prompt: 64,
 			},
 			{
 				local: { ...local, base: 'a'.repeat(64) },
-				remote: { ...remote, base: 'b'.repeat(64), rates: { decode: -1, slope: 0, prefill: 1 } },
+				remote: {
+					...remote,
+					base: 'b'.repeat(64),
+					rates: { decode: -1, slope: 0, prefill: 1 },
+				},
 				link,
 				prompt: 64,
 			},
 		]
 		for (const input of inputs) {
-			expect(captureError(() => chooseHost(input))).toMatchObject({ code: 'ARGUMENT' })
+			expect(captureError(() => chooseHost(input))).toMatchObject({
+				code: 'ARGUMENT',
+			})
 		}
 	})
 
@@ -18641,9 +20512,21 @@ describe('draft round prefix stamps and wire validation', () => {
 
 	it('refuses an invalid elapsed and a missing verdict that keeps proposals with FORMAT', () => {
 		const verdicts: readonly DraftVerdict[] = [
-			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: Number.NaN },
+			{
+				past: 1,
+				accepted: 0,
+				token: 2,
+				status: 'settled',
+				elapsed: Number.NaN,
+			},
 			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: -1 },
-			{ past: 1, accepted: 0, token: 2, status: 'settled', elapsed: Number.POSITIVE_INFINITY },
+			{
+				past: 1,
+				accepted: 0,
+				token: 2,
+				status: 'settled',
+				elapsed: Number.POSITIVE_INFINITY,
+			},
 			{ past: 1, accepted: 2, token: 2, status: 'missing', elapsed: 1 },
 		]
 		for (const verdict of verdicts) {
@@ -18718,12 +20601,21 @@ describe('decodeHostReading validation', () => {
 })
 
 describe('maximal coupling probability validation', () => {
-	const valid = { ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(0.5, 0.5) }
+	const valid = {
+		ids: Uint32Array.of(0, 1),
+		probabilities: Float64Array.of(0.5, 0.5),
+	}
 
 	it('refuses a NaN or negative probability in either distribution with ARGUMENT', () => {
 		const invalid = [
-			{ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(Number.NaN, 0.5) },
-			{ ids: Uint32Array.of(0, 1), probabilities: Float64Array.of(-0.5, 1.5) },
+			{
+				ids: Uint32Array.of(0, 1),
+				probabilities: Float64Array.of(Number.NaN, 0.5),
+			},
+			{
+				ids: Uint32Array.of(0, 1),
+				probabilities: Float64Array.of(-0.5, 1.5),
+			},
 		]
 		for (const bad of invalid) {
 			expect(captureError(() => computeResidual(bad, valid))).toMatchObject({ code: 'ARGUMENT' })
@@ -18743,8 +20635,14 @@ describe('peer frame codecs', () => {
 	const digest = 'ab'.repeat(32)
 
 	it('round-trips a greedy round without its prefix tokens or distributions', () => {
-		const sure = { ids: Uint32Array.of(11), probabilities: Float64Array.of(1) }
-		const empty = { ids: new Uint32Array(0), probabilities: new Float64Array(0) }
+		const sure = {
+			ids: Uint32Array.of(11),
+			probabilities: Float64Array.of(1),
+		}
+		const empty = {
+			ids: new Uint32Array(0),
+			probabilities: new Float64Array(0),
+		}
 		const round: DraftRound = {
 			binding,
 			tokens: Uint32Array.of(5, 6, 7),
@@ -18763,13 +20661,22 @@ describe('peer frame codecs', () => {
 
 	it('round-trips a sampled round with its prefix, sampler, bias, and exact probabilities', () => {
 		const probabilities = Float64Array.of(0.1 + 0.2, 0.7 - 1e-17, 1 / 3)
-		const sure = { ids: Uint32Array.of(3), probabilities: Float64Array.of(1) }
+		const sure = {
+			ids: Uint32Array.of(3),
+			probabilities: Float64Array.of(1),
+		}
 		const round: DraftRound = {
 			binding,
 			tokens: Uint32Array.of(1, 2, 3, 4),
 			past: 4,
 			proposals: [
-				{ token: 9, distribution: { ids: Uint32Array.of(9, 3, 12), probabilities } },
+				{
+					token: 9,
+					distribution: {
+						ids: Uint32Array.of(9, 3, 12),
+						probabilities,
+					},
+				},
 				{ token: 3, distribution: sure },
 			],
 			greedy: false,
@@ -18794,8 +20701,20 @@ describe('peer frame codecs', () => {
 
 	it('round-trips settled and missing verdicts', () => {
 		for (const verdict of [
-			{ past: 3, accepted: 2, token: 7, status: 'settled' as const, elapsed: 12.5 },
-			{ past: 9, accepted: 0, token: 0, status: 'missing' as const, elapsed: 0.25 },
+			{
+				past: 3,
+				accepted: 2,
+				token: 7,
+				status: 'settled' as const,
+				elapsed: 12.5,
+			},
+			{
+				past: 9,
+				accepted: 0,
+				token: 0,
+				status: 'missing' as const,
+				elapsed: 0.25,
+			},
 		]) {
 			expect(decodeDraftVerdict(encodeDraftVerdict(verdict, binding))).toStrictEqual(verdict)
 		}
@@ -18872,7 +20791,11 @@ describe('peer frame codecs', () => {
 	})
 
 	it('round-trips a minimal and a full host reading', () => {
-		const minimal: HostReading = { threads: 8, isolated: true, simd: 'relaxed' }
+		const minimal: HostReading = {
+			threads: 8,
+			isolated: true,
+			simd: 'relaxed',
+		}
 		const full: HostReading = {
 			threads: 4,
 			isolated: false,
@@ -18906,7 +20829,14 @@ describe('peer frame codecs', () => {
 
 	it('refuses short, foreign, truncated, unknown, and padded frames with the FORMAT code', () => {
 		const round = encodeDraftRound(
-			{ binding, tokens: Uint32Array.of(1), past: 1, proposals: [], greedy: true, sampler: {} },
+			{
+				binding,
+				tokens: Uint32Array.of(1),
+				past: 1,
+				proposals: [],
+				greedy: true,
+				sampler: {},
+			},
 			true,
 		)
 		const verdict = encodeDraftVerdict(
@@ -18924,7 +20854,11 @@ describe('peer frame codecs', () => {
 			values: Float32Array.of(1, 2),
 			digest,
 		})
-		const host = encodeHostReading({ threads: 2, isolated: false, simd: 'none' })
+		const host = encodeHostReading({
+			threads: 2,
+			isolated: false,
+			simd: 'none',
+		})
 		const cases = [
 			{ decode: decodeDraftRound, frame: round, at: 21, code: 0x80 },
 			{ decode: decodeDraftVerdict, frame: verdict, at: 28, code: 9 },
@@ -18952,7 +20886,13 @@ describe('peer frame codecs', () => {
 
 	it('refuses a binding key that is not 8 bytes with the ARGUMENT code', () => {
 		const short = new Uint8Array(7)
-		const verdict = { past: 1, accepted: 0, token: 2, status: 'settled' as const, elapsed: 1 }
+		const verdict = {
+			past: 1,
+			accepted: 0,
+			token: 2,
+			status: 'settled' as const,
+			elapsed: 1,
+		}
 		const round: DraftRound = {
 			binding: short,
 			tokens: new Uint32Array(0),
@@ -19116,7 +21056,11 @@ describe('readUNetArchitecture', () => {
 				[0, 0, 0],
 			],
 		)
-		expect(sd15.middle).toStrictEqual({ transformers: 1, heads: 8, head: 160 })
+		expect(sd15.middle).toStrictEqual({
+			transformers: 1,
+			heads: 8,
+			head: 160,
+		})
 
 		const sdTurbo = readUNetArchitecture(
 			UTF8_ENCODER.encode(
@@ -19331,7 +21275,10 @@ describe('readDiffuserScheduleOptions', () => {
 		})
 		const sample = readDiffuserScheduleOptions(
 			UTF8_ENCODER.encode(
-				JSON.stringify({ prediction_type: 'sample', timestep_spacing: 'linspace' }),
+				JSON.stringify({
+					prediction_type: 'sample',
+					timestep_spacing: 'linspace',
+				}),
 			),
 		)
 		expect(sample.prediction).toBe('sample')
@@ -19438,7 +21385,11 @@ describe('readCLIPTokenizerSource', () => {
 			new Map<string, GGUFValue>([
 				[
 					'tokenizer.ggml.tokens',
-					{ encoding: 'array', element: 'string', value: ['<|startoftext|>', '<|endoftext|>'] },
+					{
+						encoding: 'array',
+						element: 'string',
+						value: ['<|startoftext|>', '<|endoftext|>'],
+					},
 				],
 				['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 0 }],
 				['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 0 }],
@@ -19704,7 +21655,10 @@ describe('computeDiffuserLayout', () => {
 		expect(layout.length).toBeGreaterThan(layout.quantized)
 		const wideGuidance = {
 			...buildDiffuserArchitecture('lcm'),
-			unet: { ...buildDiffuserArchitecture('lcm').unet, guidance: 131_072 },
+			unet: {
+				...buildDiffuserArchitecture('lcm').unet,
+				guidance: 131_072,
+			},
 		}
 		const guidanceLayout = computeDiffuserLayout(wideGuidance, 1024, 64)
 		expect(guidanceLayout.length - guidanceLayout.quantized).toBeGreaterThanOrEqual(131_072 * 4)
@@ -19761,7 +21715,10 @@ describe('checkDiffuserWeights', () => {
 				checkDiffuserWeights(
 					{
 						...context.architecture,
-						vae: { ...context.architecture.vae, channels: context.architecture.unet.channels + 1 },
+						vae: {
+							...context.architecture.vae,
+							channels: context.architecture.unet.channels + 1,
+						},
 					},
 					weights,
 					memoryBytes,
@@ -19780,7 +21737,10 @@ describe('checkDiffuserWeights', () => {
 			captureError(() =>
 				checkDiffuserWeights(context.architecture, shortBytesWeights, memoryBytes),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'encoder.layers.0.mlp.fc1.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'encoder.layers.0.mlp.fc1.weight' },
+		})
 		const wrongShapeWeights: DiffuserWeights = {
 			...weights,
 			clip: new Map(weights.clip).set('encoder.layers.0.mlp.fc1.weight', {
@@ -19794,14 +21754,20 @@ describe('checkDiffuserWeights', () => {
 			captureError(() =>
 				checkDiffuserWeights(context.architecture, wrongShapeWeights, memoryBytes),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'encoder.layers.0.mlp.fc1.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'encoder.layers.0.mlp.fc1.weight' },
+		})
 		const missingWeights: DiffuserWeights = {
 			...weights,
 			unet: new Map([...weights.unet.entries()].filter(([key]) => key !== 'conv_out.weight')),
 		}
 		expect(
 			captureError(() => checkDiffuserWeights(context.architecture, missingWeights, memoryBytes)),
-		).toMatchObject({ code: 'FORMAT', context: { name: 'conv_out.weight' } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { name: 'conv_out.weight' },
+		})
 		const gegluOut = requireValue(
 			weights.unet.get('down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight'),
 			'ff.net.2',
@@ -19822,7 +21788,9 @@ describe('checkDiffuserWeights', () => {
 			captureError(() => checkDiffuserWeights(context.architecture, badGegluWeights, memoryBytes)),
 		).toMatchObject({
 			code: 'FORMAT',
-			context: { name: 'down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight' },
+			context: {
+				name: 'down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight',
+			},
 		})
 	})
 })
@@ -19884,7 +21852,10 @@ describe('packDiffuserWeights', () => {
 		const architecture = buildDiffuserArchitecture('sd1')
 		expect(
 			captureError(() => packDiffuserWeights(architecture, [], [], [], 64, false)),
-		).toMatchObject({ code: 'FORMAT', context: { clip: 0, unet: 0, vae: 0 } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { clip: 0, unet: 0, vae: 0 },
+		})
 		expect(
 			captureError(() =>
 				packDiffuserWeights(
@@ -19903,7 +21874,10 @@ describe('packDiffuserWeights', () => {
 					false,
 				),
 			),
-		).toMatchObject({ code: 'FORMAT', context: { expected: 128, actual: 10 } })
+		).toMatchObject({
+			code: 'FORMAT',
+			context: { expected: 128, actual: 10 },
+		})
 		expect(
 			captureError(() =>
 				packDiffuserWeights(
@@ -19941,7 +21915,10 @@ describe('packDiffuserWeights', () => {
 			packDiffuserWeights(fixture.architecture, raw, raw, raw, 10_000_000, false),
 		)
 		expect(isInferError(fault)).toBe(true)
-		expect(fault).toMatchObject({ code: 'ARGUMENT', context: { limit: 10_000_000 } })
+		expect(fault).toMatchObject({
+			code: 'ARGUMENT',
+			context: { limit: 10_000_000 },
+		})
 		expect(
 			isInferError(fault) &&
 				typeof fault.context?.['pages'] === 'number' &&
@@ -20077,8 +22054,14 @@ describe('loadDiffuserSource', () => {
 		).rejects.toMatchObject({ code: 'FORMAT' })
 
 		const sameBoundaryMeta = new Map(header.metadata)
-		sameBoundaryMeta.set('tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 1 })
-		sameBoundaryMeta.set('tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 1 })
+		sameBoundaryMeta.set('tokenizer.ggml.bos_token_id', {
+			encoding: 'uint32',
+			value: 1,
+		})
+		sameBoundaryMeta.set('tokenizer.ggml.eos_token_id', {
+			encoding: 'uint32',
+			value: 1,
+		})
 		await expect(
 			loadDiffuserSource(
 				new MemorySource(buildGGUF(sameBoundaryMeta, header.tensors, rawData)),
@@ -20248,7 +22231,9 @@ describe('buildLCMSteps', () => {
 
 describe('resolveDiffuserSchedule', () => {
 	it('selects LCM for guidance-distilled UNets, Euler for trailing spacing, DDIM otherwise, or caller override', () => {
-		const lcm = resolveDiffuserSchedule(buildDiffuserArchitecture('lcm'), { prompt: 'cat' })
+		const lcm = resolveDiffuserSchedule(buildDiffuserArchitecture('lcm'), {
+			prompt: 'cat',
+		})
 		expect(lcm.steps[0]?.noise).toBeGreaterThan(0)
 
 		const sdxs = resolveDiffuserSchedule(buildDiffuserArchitecture('sdxs'), { prompt: 'cat' })
@@ -20265,7 +22250,15 @@ describe('resolveDiffuserSchedule', () => {
 
 		const custom: DiffuserSchedule = {
 			scale: 2,
-			steps: [{ timestep: 500, input: 0.5, state: 0.5, output: -0.5, noise: 0 }],
+			steps: [
+				{
+					timestep: 500,
+					input: 0.5,
+					state: 0.5,
+					output: -0.5,
+					noise: 0,
+				},
+			],
 		}
 		expect(
 			resolveDiffuserSchedule(buildDiffuserArchitecture('sd1'), {
@@ -20338,8 +22331,12 @@ describe('sampleDiffuserNoise', () => {
 	})
 
 	it('refuses negative counts or out-of-range seeds with the ARGUMENT code', () => {
-		expect(captureError(() => sampleDiffuserNoise(-1, 1))).toMatchObject({ code: 'ARGUMENT' })
-		expect(captureError(() => sampleDiffuserNoise(4, -1))).toMatchObject({ code: 'ARGUMENT' })
+		expect(captureError(() => sampleDiffuserNoise(-1, 1))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(captureError(() => sampleDiffuserNoise(4, -1))).toMatchObject({
+			code: 'ARGUMENT',
+		})
 		expect(captureError(() => sampleDiffuserNoise(4, 1, -1))).toMatchObject({ code: 'ARGUMENT' })
 	})
 })
@@ -20412,7 +22409,14 @@ describe('checkDiffuserOptions', () => {
 			captureError(() => Reflect.apply(checkDiffuserOptions, undefined, [null])),
 		).toMatchObject({ code: 'ARGUMENT', context: { options: 'object' } })
 		expect(
-			captureError(() => checkDiffuserOptions({ context, weights, tokenizer, digest: 'bad' })),
+			captureError(() =>
+				checkDiffuserOptions({
+					context,
+					weights,
+					tokenizer,
+					digest: 'bad',
+				}),
+			),
 		).toMatchObject({ code: 'ARGUMENT', context: { digest: 'bad' } })
 		const mismatchedTokenizer = new CLIPTokenizer({
 			tokens: [...CLIP_FIXTURE_TOKENS, 'extra</w>'],
@@ -20491,7 +22495,13 @@ describe('checkDiffuserOptions', () => {
 		expect(
 			captureError(() =>
 				checkDiffuserOptions({
-					context: { ...context, memory: new WebAssembly.Memory({ initial: 0, maximum: 0 }) },
+					context: {
+						...context,
+						memory: new WebAssembly.Memory({
+							initial: 0,
+							maximum: 0,
+						}),
+					},
 					weights,
 					tokenizer,
 					digest,
@@ -20506,7 +22516,14 @@ describe('checkDiffuserRequest', () => {
 		const architecture = buildDiffuserArchitecture('sd1')
 		expect(() =>
 			checkDiffuserRequest(
-				{ prompt: 'a red apple', width: 32, height: 64, steps: 4, guidance: 7.5, seed: 42 },
+				{
+					prompt: 'a red apple',
+					width: 32,
+					height: 64,
+					steps: 4,
+					guidance: 7.5,
+					seed: 42,
+				},
 				architecture,
 				64,
 			),
@@ -20521,12 +22538,18 @@ describe('checkDiffuserRequest', () => {
 			captureError(() =>
 				checkDiffuserRequest({ prompt: 'a', width: 24, height: 32 }, architecture, 64),
 			),
-		).toMatchObject({ code: 'ARGUMENT', context: { width: 24, stride: 16 } })
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { width: 24, stride: 16 },
+		})
 		expect(
 			captureError(() =>
 				checkDiffuserRequest({ prompt: 'a', width: 128, height: 32 }, architecture, 64),
 			),
-		).toMatchObject({ code: 'ARGUMENT', context: { width: 128, limit: 64 } })
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { width: 128, limit: 64 },
+		})
 		expect(
 			captureError(() => checkDiffuserRequest({ prompt: 'a', guidance: -1 }, architecture, 64)),
 		).toMatchObject({ code: 'ARGUMENT', context: { guidance: -1 } })
@@ -20903,7 +22926,17 @@ describe('planDiffuserBanks', () => {
 		expect(planDiffuserBanks(empty, PASS_LIMITS)).toStrictEqual([[], new Map()])
 		const oversized: DiffuserWeights = {
 			clip: new Map([
-				['w', { offset: 0, bytes: 1024, rows: 16, columns: 16, format: 'F32', shape: [16, 16] }],
+				[
+					'w',
+					{
+						offset: 0,
+						bytes: 1024,
+						rows: 16,
+						columns: 16,
+						format: 'F32',
+						shape: [16, 16],
+					},
+				],
 			]),
 			unet: new Map(),
 			vae: new Map(),
@@ -20911,12 +22944,26 @@ describe('planDiffuserBanks', () => {
 		}
 		expect(
 			captureError(() =>
-				planDiffuserBanks(oversized, { ...PASS_LIMITS, buffer: 512, binding: 512 }),
+				planDiffuserBanks(oversized, {
+					...PASS_LIMITS,
+					buffer: 512,
+					binding: 512,
+				}),
 			),
 		).toMatchObject({ code: 'DEVICE', context: { bytes: 1024, cap: 512 } })
 		const unaligned: DiffuserWeights = {
 			clip: new Map([
-				['w', { offset: 2, bytes: 16, rows: 4, columns: 1, format: 'F32', shape: [4, 1] }],
+				[
+					'w',
+					{
+						offset: 2,
+						bytes: 16,
+						rows: 4,
+						columns: 1,
+						format: 'F32',
+						shape: [4, 1],
+					},
+				],
 			]),
 			unet: new Map(),
 			vae: new Map(),
@@ -21012,7 +23059,10 @@ describe('readDiffuserSafetensors', () => {
 		const [singleCtx, singleWeights] = await loadDiffuserSource(
 			{
 				...fixture.source,
-				clip: { config: fixture.source.clip.config, weights: new MemorySource(clipWithPosBytes) },
+				clip: {
+					config: fixture.source.clip.config,
+					weights: new MemorySource(clipWithPosBytes),
+				},
 			},
 			64,
 			true,
@@ -21096,7 +23146,11 @@ describe('readDiffuserSafetensors', () => {
 		const badWeight = joinBytes([
 			buildSafetensorsHeader(
 				JSON.stringify({
-					'conv_in.weight': { dtype: 'I64', shape: [2], data_offsets: [0, 16] },
+					'conv_in.weight': {
+						dtype: 'I64',
+						shape: [2],
+						data_offsets: [0, 16],
+					},
 				}),
 			),
 			new Uint8Array(16),
@@ -21292,7 +23346,10 @@ describe('readDiffuserShards', () => {
 			),
 		).toMatchObject({
 			code: 'FORMAT',
-			context: { name: 'text_model.embeddings.position_ids', shard: shard1Name },
+			context: {
+				name: 'text_model.embeddings.position_ids',
+				shard: shard1Name,
+			},
 		})
 
 		// Negative control: shard1 omits position_ids while index.json claims shard1 holds it -> FORMAT.
@@ -21316,7 +23373,10 @@ describe('readDiffuserShards', () => {
 			),
 		).toMatchObject({
 			code: 'FORMAT',
-			context: { name: 'text_model.embeddings.position_ids', shard: shard1Name },
+			context: {
+				name: 'text_model.embeddings.position_ids',
+				shard: shard1Name,
+			},
 		})
 	})
 })
@@ -21393,7 +23453,13 @@ describe('control-token safety helpers (H2b)', () => {
 							id: 'm1',
 							role: 'assistant',
 							content: '',
-							calls: [{ id: 'c1', name: 'fn', arguments: { '<|im_end|>': 'v' } }],
+							calls: [
+								{
+									id: 'c1',
+									name: 'fn',
+									arguments: { '<|im_end|>': 'v' },
+								},
+							],
 						},
 					],
 					['<|im_end|>'],
@@ -21425,11 +23491,29 @@ describe('control-token safety helpers (H2b)', () => {
 		expect(QWEN35_IDENTIFIER_PATTERN.test('mcp.tool:v1-ok_2')).toBe(true)
 		expect(QWEN35_IDENTIFIER_PATTERN.test('bad><|im_end|>')).toBe(false)
 		expect(
-			captureError(() => renderToolCall({ id: 'c1', name: 'bad>\n<|im_end|>', arguments: {} })),
-		).toMatchObject({ code: 'ARGUMENT', context: { call: 'c1', name: 'bad>\n<|im_end|>' } })
+			captureError(() =>
+				renderToolCall({
+					id: 'c1',
+					name: 'bad>\n<|im_end|>',
+					arguments: {},
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { call: 'c1', name: 'bad>\n<|im_end|>' },
+		})
 		expect(
-			captureError(() => renderToolCall({ id: 'c1', name: 'ok', arguments: { 'bad>': 'x' } })),
-		).toMatchObject({ code: 'ARGUMENT', context: { call: 'c1', argument: 'bad>' } })
+			captureError(() =>
+				renderToolCall({
+					id: 'c1',
+					name: 'ok',
+					arguments: { 'bad>': 'x' },
+				}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { call: 'c1', argument: 'bad>' },
+		})
 		const callParts = buildToolCallParts({
 			id: 'c1',
 			name: 'refund',
@@ -21442,7 +23526,12 @@ describe('control-token safety helpers (H2b)', () => {
 		const framed = buildQwen35Prompt(
 			[
 				{ id: 'm1', role: 'user', content: 'Steal [img-0]' },
-				{ id: 'm2', role: 'user', content: 'See [img-9].', images: ['img'] },
+				{
+					id: 'm2',
+					role: 'user',
+					content: 'See [img-9].',
+					images: ['img'],
+				},
 			],
 			[],
 			false,
@@ -21534,11 +23623,24 @@ describe('control-token safety helpers (H2b)', () => {
 			clip: update.clip,
 		}
 		const uniformSlots = [
-			{ name: 'blk.0.attn_q.weight.lora_a', offset: 0, length: 8, localStep: 1 },
-			{ name: 'blk.0.attn_q.weight.lora_b', offset: 8, length: 8, localStep: 1 },
+			{
+				name: 'blk.0.attn_q.weight.lora_a',
+				offset: 0,
+				length: 8,
+				localStep: 1,
+			},
+			{
+				name: 'blk.0.attn_q.weight.lora_b',
+				offset: 8,
+				length: 8,
+				localStep: 1,
+			},
 		]
 		const slicesNone = buildAdamWSlices(uniformSlots, baseOnly)
-		const slicesEmpty = buildAdamWSlices(uniformSlots, { ...update, parameters: {} })
+		const slicesEmpty = buildAdamWSlices(uniformSlots, {
+			...update,
+			parameters: {},
+		})
 		const slicesOnes = buildAdamWSlices(uniformSlots, {
 			...update,
 			parameters: {
@@ -21552,10 +23654,30 @@ describe('control-token safety helpers (H2b)', () => {
 
 		const coalesced = buildAdamWSlices(
 			[
-				{ name: 'blk.0.attn_q.weight.lora_a', offset: 0, length: 8, localStep: 1 },
-				{ name: 'blk.1.attn_q.weight.lora_a', offset: 8, length: 8, localStep: 1 },
-				{ name: 'blk.0.attn_q.weight.lora_b', offset: 16, length: 8, localStep: 1 },
-				{ name: 'blk.0.attn_k.weight.lora_a', offset: 24, length: 8, localStep: 2 },
+				{
+					name: 'blk.0.attn_q.weight.lora_a',
+					offset: 0,
+					length: 8,
+					localStep: 1,
+				},
+				{
+					name: 'blk.1.attn_q.weight.lora_a',
+					offset: 8,
+					length: 8,
+					localStep: 1,
+				},
+				{
+					name: 'blk.0.attn_q.weight.lora_b',
+					offset: 16,
+					length: 8,
+					localStep: 1,
+				},
+				{
+					name: 'blk.0.attn_k.weight.lora_a',
+					offset: 24,
+					length: 8,
+					localStep: 2,
+				},
 			],
 			{
 				...update,
@@ -21581,7 +23703,10 @@ describe('control-token safety helpers (H2b)', () => {
 		expect(
 			captureError(() =>
 				checkOptimizerStep(
-					{ ...update, parameters: { 'blk.99.missing.weight': { rate: 1 } } },
+					{
+						...update,
+						parameters: { 'blk.99.missing.weight': { rate: 1 } },
+					},
 					known,
 				),
 			),
@@ -21756,17 +23881,55 @@ describe('control-token safety helpers (H2b)', () => {
 			cautious: true,
 		}
 		const mixedSlots = [
-			{ name: 'blk.0.attn_norm.weight', offset: 0, length: 4, localStep: 1, shape: [4] },
-			{ name: 'blk.0.ffn_norm.weight', offset: 4, length: 4, localStep: 1, shape: [4] },
-			{ name: 'blk.0.attn_q.weight', offset: 8, length: 16, localStep: 1, shape: [4, 4] },
-			{ name: 'blk.0.attn_k.weight', offset: 24, length: 16, localStep: 1, shape: [4, 4] },
+			{
+				name: 'blk.0.attn_norm.weight',
+				offset: 0,
+				length: 4,
+				localStep: 1,
+				shape: [4],
+			},
+			{
+				name: 'blk.0.ffn_norm.weight',
+				offset: 4,
+				length: 4,
+				localStep: 1,
+				shape: [4],
+			},
+			{
+				name: 'blk.0.attn_q.weight',
+				offset: 8,
+				length: 16,
+				localStep: 1,
+				shape: [4, 4],
+			},
+			{
+				name: 'blk.0.attn_k.weight',
+				offset: 24,
+				length: 16,
+				localStep: 1,
+				shape: [4, 4],
+			},
 		]
 		const slices = buildAdamWSlices(mixedSlots, cautiousStep)
 		// 1D norms coalesce together without cautious; 2D matrices remain separate per tensor
 		expect(slices).toStrictEqual([
 			{ offset: 0, length: 8, localStep: 1, rate: 1e-2, decay: 0.5 },
-			{ offset: 8, length: 16, localStep: 1, rate: 1e-2, decay: 0.5, cautious: true },
-			{ offset: 24, length: 16, localStep: 1, rate: 1e-2, decay: 0.5, cautious: true },
+			{
+				offset: 8,
+				length: 16,
+				localStep: 1,
+				rate: 1e-2,
+				decay: 0.5,
+				cautious: true,
+			},
+			{
+				offset: 24,
+				length: 16,
+				localStep: 1,
+				rate: 1e-2,
+				decay: 0.5,
+				cautious: true,
+			},
 		])
 		const passes = buildAdamWPasses(limits, bindings, {
 			total: 40,
@@ -21828,7 +23991,13 @@ describe('control-token safety helpers (H2b)', () => {
 			sparseM[i] = 1
 		}
 		const sparseReading = computeParameterReading(
-			{ name: 'sparse2d', shape: [12, 16], values: sparseW, first: sparseM, second: sparseV },
+			{
+				name: 'sparse2d',
+				shape: [12, 16],
+				values: sparseW,
+				first: sparseM,
+				second: sparseV,
+			},
 			sparseG,
 			cautiousStep,
 			1,
@@ -21859,7 +24028,13 @@ describe('control-token safety helpers (H2b)', () => {
 		const zeroM = Float32Array.of(-2, 2)
 		const zeroV = Float32Array.of(0.1, 0.1)
 		const zeroReading = computeParameterReading(
-			{ name: 'zero2d', shape: [2, 1], values: zeroW, first: zeroM, second: zeroV },
+			{
+				name: 'zero2d',
+				shape: [2, 1],
+				values: zeroW,
+				first: zeroM,
+				second: zeroV,
+			},
 			zeroG,
 			cautiousStep,
 			1,
@@ -21898,7 +24073,10 @@ describe('control-token safety helpers (H2b)', () => {
 			clip: 0,
 			compensated: true,
 		}
-		const subNaiveStep: OptimizerStep = { ...subUlpStep, compensated: false }
+		const subNaiveStep: OptimizerStep = {
+			...subUlpStep,
+			compensated: false,
+		}
 		const naiveW = Float32Array.of(1, -1)
 		const compW = Float32Array.of(1, -1)
 		const compRes = Float32Array.of(0, 0)
@@ -22075,11 +24253,31 @@ describe('control-token safety helpers (H2b)', () => {
 		// 1. Single-window fast path emits identical dispatch structure with partialOffset = 0 at word 13.
 		const smallSize = 4096
 		const smallBindings: readonly [
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
 		] = [
 			{ buffer: 2, offset: 0, size: smallSize },
 			{ buffer: 3, offset: 0, size: smallSize },
@@ -22117,11 +24315,31 @@ describe('control-token safety helpers (H2b)', () => {
 		const totalBytes = 224 * 1024 * 1024
 		const totalFloats = totalBytes / 4
 		const largeBindings: readonly [
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
-			{ readonly buffer: number; readonly offset: number; readonly size: number },
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
+			{
+				readonly buffer: number
+				readonly offset: number
+				readonly size: number
+			},
 		] = [
 			{ buffer: 2, offset: 0, size: totalBytes },
 			{ buffer: 3, offset: 0, size: totalBytes },
@@ -22130,7 +24348,11 @@ describe('control-token safety helpers (H2b)', () => {
 			{ buffer: 6, offset: 0, size: 4096 },
 		]
 		const largeComp = { buffer: -2, offset: 0, size: totalBytes }
-		const boundaryCrossSlice = { offset: 17, length: totalFloats - 17, localStep: 3 }
+		const boundaryCrossSlice = {
+			offset: 17,
+			length: totalFloats - 17,
+			localStep: 3,
+		}
 		const cases: ReadonlyArray<{
 			readonly compensated: boolean
 			readonly cautious: boolean
@@ -22149,7 +24371,12 @@ describe('control-token safety helpers (H2b)', () => {
 				gradScale: 0.5,
 				...(variant.compensated ? { compensation: largeComp } : {}),
 				slices: [
-					{ offset: 0, length: 17, localStep: 3, cautious: variant.cautious },
+					{
+						offset: 0,
+						length: 17,
+						localStep: 3,
+						cautious: variant.cautious,
+					},
 					{ ...boundaryCrossSlice, cautious: variant.cautious },
 				],
 			})
@@ -22215,5 +24442,58 @@ describe('control-token safety helpers (H2b)', () => {
 			}
 			expect(cursor.next).toBe(totalFloats)
 		}
+	})
+})
+
+describe('checkCacheFormat', () => {
+	it('validates paged attention KV cache formats', () => {
+		expect(() => checkCacheFormat(undefined, { head: 31, groups: 1 }, true, 'A test')).not.toThrow()
+		expect(() => checkCacheFormat('F32', { head: 31, groups: 1 }, true, 'A test')).not.toThrow()
+		expect(() => checkCacheFormat('F16', { head: 64, groups: 2 }, false, 'A test')).not.toThrow()
+		expect(() => checkCacheFormat('Q8_0', { head: 64, groups: 2 }, false, 'A test')).not.toThrow()
+
+		expect(
+			captureError(() =>
+				Reflect.apply(checkCacheFormat, undefined, [
+					'BF16',
+					{ head: 64, groups: 2 },
+					false,
+					'A test',
+				]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: 'BF16' },
+		})
+		expect(
+			captureError(() => checkCacheFormat('F16', { head: 64, groups: 2 }, true, 'A test')),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: 'F16' },
+		})
+		expect(
+			captureError(() => checkCacheFormat('Q8_0', { head: 64, groups: 2 }, true, 'A test')),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: 'Q8_0' },
+		})
+		expect(
+			captureError(() => checkCacheFormat('F16', { head: 63, groups: 2 }, false, 'A test')),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: 'F16', head: 63 },
+		})
+		expect(
+			captureError(() => checkCacheFormat('Q8_0', { head: 48, groups: 2 }, false, 'A test')),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: 'Q8_0', head: 48, groups: 2 },
+		})
+		expect(
+			captureError(() => checkCacheFormat('Q8_0', { head: 32, groups: 1 }, false, 'A test')),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'cache', cache: 'Q8_0', head: 32, groups: 1 },
+		})
 	})
 })
