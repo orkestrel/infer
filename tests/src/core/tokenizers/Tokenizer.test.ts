@@ -305,5 +305,14 @@ describe('Tokenizer', () => {
 				expect(error).toMatchObject({ code: 'ARGUMENT' })
 			}
 		})
+
+		it('decodes repeated BOM and invalid UTF-8 sequences cleanly using the stateless shared decoder', () => {
+			const first = tokenizer.decode([0xef + 1, 0xbb + 1, 0xbf + 1, 105])
+			const invalid = tokenizer.decode([0xff + 1, 0xfe + 1])
+			const afterInvalid = tokenizer.decode([105, 106])
+			expect(first).toBe('h')
+			expect(invalid).toBe('\ufffd\ufffd')
+			expect(afterInvalid).toBe('hi')
+		})
 	})
 })

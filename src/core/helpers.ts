@@ -7185,7 +7185,7 @@ export function encodeSigned(value: number): readonly number[] {
  * ```
  */
 export function encodeName(name: string): readonly number[] {
-	const bytes = [...new TextEncoder().encode(name)]
+	const bytes = [...UTF8_ENCODER.encode(name)]
 	return [...encodeUnsigned(bytes.length), ...bytes]
 }
 
@@ -44305,13 +44305,14 @@ export function inferDiffuserArchitecture(
 			const convShape = unetShapes.get(`input_blocks.${idx}.0.in_layers.2.weight`)
 			if (convShape === undefined) return acc
 			const stageChannels = convShape[0] ?? unetModel
+			const transformerPattern = new RegExp(
+				`^input_blocks\\.${idx}\\.1\\.transformer_blocks\\.(\\d+)\\.norm1\\.weight$`,
+				'u',
+			)
 			const tIds = [
 				...new Set(
 					[...unetShapes.keys()].flatMap((key) => {
-						const match = new RegExp(
-							`^input_blocks\\.${idx}\\.1\\.transformer_blocks\\.(\\d+)\\.norm1\\.weight$`,
-							'u',
-						).exec(key)
+						const match = transformerPattern.exec(key)
 						return match === null ? [] : [Number(match[1])]
 					}),
 				),
@@ -44340,25 +44341,27 @@ export function inferDiffuserArchitecture(
 		readonly cross: boolean
 	}> = isHFUNet
 		? hfStageIds.map((s) => {
+				const layerPattern = new RegExp(
+					`^down_blocks\\.${s}\\.resnets\\.(\\d+)\\.conv1\\.weight$`,
+					'u',
+				)
 				const layerIds = [
 					...new Set(
 						[...unetShapes.keys()].flatMap((key) => {
-							const match = new RegExp(
-								`^down_blocks\\.${s}\\.resnets\\.(\\d+)\\.conv1\\.weight$`,
-								'u',
-							).exec(key)
+							const match = layerPattern.exec(key)
 							return match === null ? [] : [Number(match[1])]
 						}),
 					),
 				]
 				const channels = unetShapes.get(`down_blocks.${s}.resnets.0.conv1.weight`)?.[0] ?? unetModel
+				const transformerPattern = new RegExp(
+					`^down_blocks\\.${s}\\.attentions\\.0\\.transformer_blocks\\.(\\d+)\\.norm1\\.weight$`,
+					'u',
+				)
 				const tIds = [
 					...new Set(
 						[...unetShapes.keys()].flatMap((key) => {
-							const match = new RegExp(
-								`^down_blocks\\.${s}\\.attentions\\.0\\.transformer_blocks\\.(\\d+)\\.norm1\\.weight$`,
-								'u',
-							).exec(key)
+							const match = transformerPattern.exec(key)
 							return match === null ? [] : [Number(match[1])]
 						}),
 					),
@@ -44677,13 +44680,14 @@ export function inferDiffuserArchitecture(
 			]
 				.toSorted((left, right) => left - right)
 				.map((u) => {
+					const blockPattern = new RegExp(
+						`^decoder\\.up_blocks\\.${u}\\.resnets\\.(\\d+)\\.conv1\\.weight$`,
+						'u',
+					)
 					const blockIds = [
 						...new Set(
 							[...vaeShapes.keys()].flatMap((key) => {
-								const match = new RegExp(
-									`^decoder\\.up_blocks\\.${u}\\.resnets\\.(\\d+)\\.conv1\\.weight$`,
-									'u',
-								).exec(key)
+								const match = blockPattern.exec(key)
 								return match === null ? [] : [Number(match[1])]
 							}),
 						),
@@ -44701,13 +44705,14 @@ export function inferDiffuserArchitecture(
 			]
 				.toSorted((left, right) => right - left)
 				.map((ldmIdx) => {
+					const blockPattern = new RegExp(
+						`^decoder\\.up\\.${ldmIdx}\\.block\\.(\\d+)\\.conv1\\.weight$`,
+						'u',
+					)
 					const blockIds = [
 						...new Set(
 							[...vaeShapes.keys()].flatMap((key) => {
-								const match = new RegExp(
-									`^decoder\\.up\\.${ldmIdx}\\.block\\.(\\d+)\\.conv1\\.weight$`,
-									'u',
-								).exec(key)
+								const match = blockPattern.exec(key)
 								return match === null ? [] : [Number(match[1])]
 							}),
 						),
@@ -49978,4 +49983,68 @@ export function computeDiffuserNoiseScale(
 	}
 	const alpha = alphas[timestep] ?? 0
 	return [Math.sqrt(alpha) / input, Math.sqrt(1 - alpha) / input]
+}
+
+/**
+ * Serializes a JSON-compatible schema value into a canonical cache key string, returning
+ * `undefined` for non-finite numbers (`NaN`, `Infinity`), accessors, cyclic graphs, sparse arrays,
+ * excessive nesting (`depth > 64`), or non-JSON values (`undefined`, functions, symbols, bigints).
+ *
+ * @param value - The value to serialize canonically
+ * @param depth - Current recursion depth. Default: `0`
+ * @param seen - Active ancestor object set for cycle detection
+ * @returns The canonical JSON key string, or undefined when `value` cannot be keyed safely
+ *
+ * @example
+ * ```ts
+ * buildSchemaKey({ b: 1, a: 2 }) === buildSchemaKey({ a: 2, b: 1 }) // true
+ * buildSchemaKey({ const: Number.NaN }) // undefined
+ * ```
+ */
+export function buildSchemaKey(value: unknown, depth = 0, seen?: Set<object>): string | undefined {
+	if (depth > 64) return undefined
+	if (value === null) return 'null'
+	if (typeof value === 'boolean') return value ? 'true' : 'false'
+	if (typeof value === 'string') return JSON.stringify(value)
+	if (typeof value === 'number') {
+		if (!Number.isFinite(value)) return undefined
+		return Object.is(value, -0) ? '0' : String(value)
+	}
+	if (isArray(value)) {
+		if (seen?.has(value)) return undefined
+		const tracker = seen ?? new Set<object>()
+		tracker.add(value)
+		try {
+			const parts: string[] = []
+			for (let index = 0; index < value.length; index += 1) {
+				const descriptor = Object.getOwnPropertyDescriptor(value, index)
+				if (descriptor === undefined || descriptor.get !== undefined) return undefined
+				const encoded = buildSchemaKey(descriptor.value, depth + 1, tracker)
+				if (encoded === undefined) return undefined
+				parts.push(encoded)
+			}
+			return `[${parts.join(',')}]`
+		} finally {
+			tracker.delete(value)
+		}
+	}
+	if (isRecord(value)) {
+		if (seen?.has(value)) return undefined
+		const tracker = seen ?? new Set<object>()
+		tracker.add(value)
+		try {
+			const parts: string[] = []
+			for (const key of Object.keys(value).toSorted()) {
+				const descriptor = Object.getOwnPropertyDescriptor(value, key)
+				if (descriptor === undefined || descriptor.get !== undefined) return undefined
+				const encoded = buildSchemaKey(descriptor.value, depth + 1, tracker)
+				if (encoded === undefined) return undefined
+				parts.push(`${JSON.stringify(key)}:${encoded}`)
+			}
+			return `{${parts.join(',')}}`
+		} finally {
+			tracker.delete(value)
+		}
+	}
+	return undefined
 }

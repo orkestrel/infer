@@ -18,6 +18,7 @@ import type {
 	ChatTemplateOptions,
 	ChatTemplateRenderOptions,
 } from '../types.js'
+import { TEMPLATE_TREE_CACHE } from '../constants.js'
 import { InferError } from '../errors.js'
 import { buildChatMessages, checkTemplateSpecials } from '../helpers.js'
 
@@ -45,6 +46,7 @@ import { buildChatMessages, checkTemplateSpecials } from '../helpers.js'
  * ```
  */
 export class ChatTemplate implements ChatTemplateInterface {
+	static readonly #treeCache = new Map<string, TemplateTreeInterface>()
 	readonly #source: string
 	readonly #tree: TemplateTreeInterface
 	readonly #bos: string | undefined
@@ -106,10 +108,23 @@ export class ChatTemplate implements ChatTemplateInterface {
 				},
 			},
 		)
-		try {
-			this.#tree = createTemplateTree({ source: resolved.source })
-		} catch (error) {
-			throw ChatTemplate.#translate(error)
+		const cachedTree = ChatTemplate.#treeCache.get(resolved.source)
+		if (cachedTree !== undefined) {
+			ChatTemplate.#treeCache.delete(resolved.source)
+			ChatTemplate.#treeCache.set(resolved.source, cachedTree)
+			this.#tree = cachedTree
+		} else {
+			try {
+				const compiled = createTemplateTree({ source: resolved.source })
+				if (ChatTemplate.#treeCache.size >= TEMPLATE_TREE_CACHE) {
+					const oldest = ChatTemplate.#treeCache.keys().next().value
+					if (oldest !== undefined) ChatTemplate.#treeCache.delete(oldest)
+				}
+				ChatTemplate.#treeCache.set(resolved.source, compiled)
+				this.#tree = compiled
+			} catch (error) {
+				throw ChatTemplate.#translate(error)
+			}
 		}
 		this.#source = resolved.source
 		this.#bos = resolved.bosToken

@@ -45,7 +45,6 @@ import { decodeBase64 } from '@orkestrel/codec'
 import { isImageError, readImageDimensions } from '@orkestrel/image'
 import {
 	attempt,
-	canonicalStringify,
 	defaultOption,
 	isArray,
 	isBoolean,
@@ -73,6 +72,7 @@ import {
 import { InferError, isInferError } from '../errors.js'
 import {
 	buildImageSequence,
+	buildSchemaKey,
 	checkGeneration,
 	checkImageChatOptions,
 	checkProviderOptions,
@@ -163,6 +163,7 @@ import { Sampler } from '../samplers/Sampler.js'
  * ```
  */
 export class InferProvider implements ProviderInterface {
+	static readonly #textDecoder = new TextDecoder()
 	readonly #id: string
 	readonly #name: string
 	readonly #model: string
@@ -184,6 +185,14 @@ export class InferProvider implements ProviderInterface {
 	readonly #timeout: number | undefined
 	readonly #trust: boolean
 	readonly #masks = new Map<string, SchemaMask>()
+	readonly #spanMasks = new Map<string, SpanMask<SchemaMaskState>>()
+	#cachedTokenizer: TokenizerInterface | undefined
+	#specials: ReadonlySet<number> | undefined
+	#specialThink: boolean | undefined
+	#specialTool: boolean | undefined
+	#thinkCloseResolved = false
+	#thinkCloseOpen: readonly number[] | undefined
+	#denied: readonly string[] | undefined
 
 	/**
 	 * Creates a provider over a backbone or batch scheduler, with the format option, the template
@@ -365,11 +374,12 @@ export class InferProvider implements ProviderInterface {
 		const { tokenizer } = this.#backbone
 		const last = messages.at(-1)
 		const prefill = last?.role === 'assistant' && last.content !== ''
-		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
+		const [schemaMask, schemaKey] = this.#resolveMask(options?.schema, tokenizer)
 		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
 		const thinkLimit = options?.think === undefined ? this.#thinkLimit : undefined
 		const [mask, spanMask] = this.#resolveGenerationMask(
 			schemaMask,
+			schemaKey,
 			think,
 			thinkLimit,
 			prefill,
@@ -380,11 +390,9 @@ export class InferProvider implements ProviderInterface {
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
 		}
 		const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, true)
-		const specials = tokenizer.specials
-		const specialThink = findSpecialToken(tokenizer, THINK_CLOSE) !== undefined
-		const specialTool =
-			findSpecialToken(tokenizer, QWEN35_TOOL_OPEN) !== undefined &&
-			findSpecialToken(tokenizer, QWEN35_TOOL_CLOSE) !== undefined
+		const specials = this.#resolveSpecials(tokenizer)
+		const specialThink = this.#resolveSpecialThink(tokenizer)
+		const specialTool = this.#resolveSpecialTool(tokenizer)
 		const idDrivenFormat =
 			format !== undefined &&
 			!this.#trust &&
@@ -571,10 +579,7 @@ export class InferProvider implements ProviderInterface {
 			return format.frame(messages, settings)
 		}
 		// Custom ChatFormatInterface without `frame` fails closed under `trust: false`.
-		const denied =
-			this.#encoder === undefined
-				? collectSpecialTexts(tokenizer)
-				: [...collectSpecialTexts(tokenizer), '[img-', '[img]']
+		const denied = this.#resolveDeniedSpecials(tokenizer)
 		checkTemplateSpecials(messages, denied, tools === undefined ? {} : { tools })
 		return { text: format.render(messages, settings), literal: [] }
 	}
@@ -672,48 +677,78 @@ export class InferProvider implements ProviderInterface {
 		}
 	}
 
-	// Resolves or caches a compiled SchemaMask instance keyed by canonical schema representation.
-	#resolveMask(
-		schema: SchemaDocument | undefined,
-		tokenizer: TokenizerInterface,
-	): SchemaMask | undefined {
-		if (schema === undefined) return undefined
-		const schemaKey = attempt(() => canonicalStringify(schema))
-		if (!schemaKey.success || schemaKey.value === undefined) {
-			return new SchemaMask({
-				grammar: compileSchemaGrammar(schema),
-				tokenizer,
-				vocabulary: this.#backbone.architecture.vocabulary,
-			})
-		}
-		const cached = this.#masks.get(schemaKey.value)
-		if (cached !== undefined) {
-			this.#masks.delete(schemaKey.value)
-			this.#masks.set(schemaKey.value, cached)
-			return cached
-		}
-		const built = new SchemaMask({
-			grammar: compileSchemaGrammar(schema),
-			tokenizer,
-			vocabulary: this.#backbone.architecture.vocabulary,
-		})
-		if (this.#masks.size >= PROVIDER_MASK_CACHE) {
-			const oldest = this.#masks.keys().next().value
-			if (oldest !== undefined) this.#masks.delete(oldest)
-		}
-		this.#masks.set(schemaKey.value, built)
-		return built
+	// Clears per-tokenizer cached masks and token metadata whenever the active tokenizer changes.
+	#invalidateTokenizer(tokenizer: TokenizerInterface): void {
+		if (this.#cachedTokenizer === tokenizer) return
+		this.#cachedTokenizer = tokenizer
+		this.#masks.clear()
+		this.#spanMasks.clear()
+		this.#specials = undefined
+		this.#specialThink = undefined
+		this.#specialTool = undefined
+		this.#thinkCloseResolved = false
+		this.#thinkCloseOpen = undefined
+		this.#denied = undefined
 	}
 
-	// Wraps a compiled schema mask in a SpanMask gated on THINK_CLOSE when reasoning precedes JSON.
-	#resolveGenerationMask(
-		schemaMask: SchemaMask | undefined,
-		think: boolean | undefined,
-		thinkLimit: number | undefined,
-		prefill: boolean,
-		tokenizer: TokenizerInterface,
-	): readonly [mask: MaskInterface | undefined, spanMask: SpanMask<SchemaMaskState> | undefined] {
-		if (schemaMask === undefined || think !== true || prefill) return [schemaMask, undefined]
+	// Returns cached specials set for `tokenizer`.
+	#resolveSpecials(tokenizer: TokenizerInterface): ReadonlySet<number> {
+		this.#invalidateTokenizer(tokenizer)
+		const cached = this.#specials
+		if (cached !== undefined) return cached
+		const resolved = tokenizer.specials
+		this.#specials = resolved
+		return resolved
+	}
+
+	// Returns whether `THINK_CLOSE` resolves to a single special token on `tokenizer`.
+	#resolveSpecialThink(tokenizer: TokenizerInterface): boolean {
+		this.#invalidateTokenizer(tokenizer)
+		const cached = this.#specialThink
+		if (cached !== undefined) return cached
+		const resolved = findSpecialToken(tokenizer, THINK_CLOSE) !== undefined
+		this.#specialThink = resolved
+		return resolved
+	}
+
+	// Returns whether Qwen3.5 tool delimiter tags resolve to single special tokens on `tokenizer`.
+	#resolveSpecialTool(tokenizer: TokenizerInterface): boolean {
+		this.#invalidateTokenizer(tokenizer)
+		const cached = this.#specialTool
+		if (cached !== undefined) return cached
+		const resolved =
+			findSpecialToken(tokenizer, QWEN35_TOOL_OPEN) !== undefined &&
+			findSpecialToken(tokenizer, QWEN35_TOOL_CLOSE) !== undefined
+		this.#specialTool = resolved
+		return resolved
+	}
+
+	// Returns the cached list of special-token texts refused inside untrusted template inputs.
+	#resolveDeniedSpecials(tokenizer: TokenizerInterface): readonly string[] {
+		this.#invalidateTokenizer(tokenizer)
+		const cached = this.#denied
+		if (cached !== undefined) return cached
+		const resolved =
+			this.#encoder === undefined
+				? collectSpecialTexts(tokenizer)
+				: Object.freeze([...collectSpecialTexts(tokenizer), '[img-', '[img]'])
+		this.#denied = resolved
+		return resolved
+	}
+
+	// Resolves or caches the non-empty token sequence encoding `THINK_CLOSE` for SpanMask gating.
+	#resolveThinkCloseOpen(tokenizer: TokenizerInterface): readonly number[] {
+		this.#invalidateTokenizer(tokenizer)
+		if (this.#thinkCloseResolved) {
+			const cached = this.#thinkCloseOpen
+			if (cached === undefined) {
+				throw new InferError(
+					`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning beside a schema.`,
+					{ code: 'ARGUMENT', context: { think: true, schema: true } },
+				)
+			}
+			return cached
+		}
 		const encoded = attempt(() => {
 			const prefix = tokenizer.encode('').length
 			return tokenizer.encode(THINK_CLOSE).slice(prefix)
@@ -726,16 +761,91 @@ export class InferProvider implements ProviderInterface {
 			!decoded?.success ||
 			decoded.value !== THINK_CLOSE
 		) {
+			this.#thinkCloseResolved = true
+			this.#thinkCloseOpen = undefined
 			throw new InferError(
 				`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning beside a schema.`,
 				{ code: 'ARGUMENT', context: { think: true, schema: true } },
 			)
+		}
+		this.#thinkCloseResolved = true
+		this.#thinkCloseOpen = open
+		return open
+	}
+
+	// Resolves or caches a compiled SchemaMask instance keyed by canonical schema representation.
+	#resolveMask(
+		schema: SchemaDocument | undefined,
+		tokenizer: TokenizerInterface,
+	): readonly [mask: SchemaMask | undefined, key: string | undefined] {
+		this.#invalidateTokenizer(tokenizer)
+		if (schema === undefined) return [undefined, undefined]
+		const schemaKey = buildSchemaKey(schema)
+		if (schemaKey === undefined) {
+			return [
+				new SchemaMask({
+					grammar: compileSchemaGrammar(schema),
+					tokenizer,
+					vocabulary: this.#backbone.architecture.vocabulary,
+				}),
+				undefined,
+			]
+		}
+		const cached = this.#masks.get(schemaKey)
+		if (cached !== undefined) {
+			this.#masks.delete(schemaKey)
+			this.#masks.set(schemaKey, cached)
+			return [cached, schemaKey]
+		}
+		const built = new SchemaMask({
+			grammar: compileSchemaGrammar(schema),
+			tokenizer,
+			vocabulary: this.#backbone.architecture.vocabulary,
+		})
+		if (this.#masks.size >= PROVIDER_MASK_CACHE) {
+			const oldest = this.#masks.keys().next().value
+			if (oldest !== undefined) this.#masks.delete(oldest)
+		}
+		this.#masks.set(schemaKey, built)
+		return [built, schemaKey]
+	}
+
+	// Wraps a compiled schema mask in a SpanMask gated on THINK_CLOSE when reasoning precedes JSON.
+	#resolveGenerationMask(
+		schemaMask: SchemaMask | undefined,
+		schemaKey: string | undefined,
+		think: boolean | undefined,
+		thinkLimit: number | undefined,
+		prefill: boolean,
+		tokenizer: TokenizerInterface,
+	): readonly [mask: MaskInterface | undefined, spanMask: SpanMask<SchemaMaskState> | undefined] {
+		if (schemaMask === undefined || think !== true || prefill) return [schemaMask, undefined]
+		const open = this.#resolveThinkCloseOpen(tokenizer)
+		if (schemaKey === undefined) {
+			const spanMask = new SpanMask({
+				inner: schemaMask,
+				open,
+				...pickDefined({ limit: thinkLimit }),
+			})
+			return [spanMask, spanMask]
+		}
+		const spanKey = `${schemaKey}\0${thinkLimit === undefined ? '' : String(thinkLimit)}`
+		const cached = this.#spanMasks.get(spanKey)
+		if (cached !== undefined) {
+			this.#spanMasks.delete(spanKey)
+			this.#spanMasks.set(spanKey, cached)
+			return [cached, cached]
 		}
 		const spanMask = new SpanMask({
 			inner: schemaMask,
 			open,
 			...pickDefined({ limit: thinkLimit }),
 		})
+		if (this.#spanMasks.size >= PROVIDER_MASK_CACHE) {
+			const oldest = this.#spanMasks.keys().next().value
+			if (oldest !== undefined) this.#spanMasks.delete(oldest)
+		}
+		this.#spanMasks.set(spanKey, spanMask)
 		return [spanMask, spanMask]
 	}
 
@@ -850,7 +960,7 @@ export class InferProvider implements ProviderInterface {
 		}
 		if (isSpecial) {
 			const flushed = decoder.decode()
-			const specialText = new TextDecoder().decode(tokenizer.bytes(token))
+			const specialText = InferProvider.#textDecoder.decode(tokenizer.bytes(token))
 			const specialAllowed =
 				spanGate === 'none'
 					? true

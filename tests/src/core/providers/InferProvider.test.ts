@@ -6,8 +6,8 @@ import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
 	KernelForward,
-	TOKEN_TYPES,
 	Tokenizer,
+	TOKEN_TYPES,
 	buildByteTable,
 	createBackbone,
 	createBatchScheduler,
@@ -27,7 +27,7 @@ import {
 	SerialExecutor,
 } from '@src/core'
 import type { ImageErrorCode } from '@orkestrel/image'
-import type { InferErrorCode, MaskInterface } from '@src/core'
+import type { InferErrorCode, MaskInterface, TokenizerInterface } from '@src/core'
 import { createJPEGDecoder, createPNGDecoder, ImageError, isImageError } from '@orkestrel/image'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -2291,5 +2291,138 @@ describe('InferProvider prefix', () => {
 		expect(framed.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([])
 		expect(recording.commands.calls.length).toBeGreaterThan(0)
 		expect(framed.commands.calls.length).toBeGreaterThan(0)
+	})
+
+	it('caches THINK_CLOSE open tokens and SpanMask across repeated turns, isolates thinkLimit, and invalidates on tokenizer swap', async () => {
+		const options = await createBackboneOptions(HYBRID_CHAT, 128)
+		const vocabulary = options.context.architecture.vocabulary
+		const encodeTexts: string[] = []
+		const byteCalls = { count: 0 }
+		const trackedBase = createTrackedTokenizer(options.tokenizer, byteCalls)
+		const tracked = Object.defineProperty(trackedBase, 'encode', {
+			value: (
+				text: string,
+				encodeOptions?: Parameters<TokenizerInterface['encode']>[1],
+			): readonly number[] => {
+				encodeTexts.push(text)
+				return options.tokenizer.encode(text, encodeOptions)
+			},
+		})
+		const schema = {
+			type: 'object',
+			properties: { ok: { type: 'boolean' } },
+			required: ['ok'],
+			additionalProperties: false,
+		} as const
+		const contract = createContract(schemaToShape(schema))
+		const closeTokens = Array.from(options.tokenizer.encode('</think>', { special: true }))
+		const colonTokens = Array.from(options.tokenizer.encode(':', { special: false }))
+		const trueTokens = Array.from(options.tokenizer.encode('true', { special: false }))
+		const innerForward = new KernelForward(pickKernelForwardOptions(options))
+		const thinkByte = options.tokenizer.encode('x', { special: false })[0] ?? 0
+		const scripted = createScriptedMaskForward(
+			createSelectionForward(innerForward).forward,
+			vocabulary,
+			[
+				[[closeTokens[0] ?? 0], closeTokens[1] ?? 0],
+				[[closeTokens[0] ?? 0, closeTokens[1] ?? 0], closeTokens[2] ?? 0],
+				[[closeTokens[1] ?? 0, closeTokens[2] ?? 0], closeTokens[3] ?? 0],
+				[[closeTokens[2] ?? 0, closeTokens[3] ?? 0], closeTokens[4] ?? 0],
+				[[closeTokens[3] ?? 0, closeTokens[4] ?? 0], closeTokens[5] ?? 0],
+				[[closeTokens[4] ?? 0, closeTokens[5] ?? 0], closeTokens[6] ?? 0],
+				[[closeTokens[5] ?? 0, closeTokens[6] ?? 0], closeTokens[7] ?? 0],
+				[colonTokens, trueTokens[0] ?? 0],
+				[[trueTokens[0] ?? 0], trueTokens[1] ?? 0],
+				[[trueTokens[0] ?? 0, trueTokens[1] ?? 0], trueTokens[2] ?? 0],
+				[[trueTokens[1] ?? 0, trueTokens[2] ?? 0], trueTokens[3] ?? 0],
+			],
+			thinkByte,
+		)
+		const activeTokenizer: { current: TokenizerInterface } = { current: tracked }
+		const seenMasks: Array<MaskInterface | undefined> = []
+		const baseBackbone = new Backbone({ ...options, forward: scripted.forward })
+		onTestFinished(() => baseBackbone.destroy())
+		const proxyBackbone = Object.defineProperty(
+			{
+				architecture: baseBackbone.architecture,
+				digest: baseBackbone.digest,
+				strict: baseBackbone.strict,
+				limit: baseBackbone.limit,
+				tokenizer: tracked,
+				embed: (
+					tokens: Parameters<Backbone['embed']>[0],
+					depth: Parameters<Backbone['embed']>[1],
+					signal: Parameters<Backbone['embed']>[2],
+				) => baseBackbone.embed(tokens, depth, signal),
+				predict: (
+					sequence: Parameters<Backbone['predict']>[0],
+					signal: Parameters<Backbone['predict']>[1],
+				) => baseBackbone.predict(sequence, signal),
+				generate: (
+					prompt: Parameters<Backbone['generate']>[0],
+					genOptions: Parameters<Backbone['generate']>[1],
+					signal: Parameters<Backbone['generate']>[2],
+				) => {
+					seenMasks.push(genOptions?.mask)
+					return baseBackbone.generate(prompt, genOptions, signal)
+				},
+				destroy: () => baseBackbone.destroy(),
+			},
+			'tokenizer',
+			{
+				enumerable: true,
+				configurable: true,
+				get: () => activeTokenizer.current,
+			},
+		)
+		const provider = new InferProvider({
+			backbone: proxyBackbone,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			think: { limit: 1 },
+		})
+		const messages: readonly Message[] = [{ id: 'm1', role: 'user', content: 'hi' }]
+		const firstResult = await provider.generate(messages, SIGNAL, undefined, { schema })
+		expect(admitValue(contract, parseJSON(firstResult.content)).success).toBe(true)
+
+		// Second turn with identical schema & thinkLimit reuses the cached SpanMask and never re-encodes THINK_CLOSE.
+		const thinkCloseEncodeBeforeSecond = encodeTexts.filter((text) => text === '</think>').length
+		const secondResult = await provider.generate(messages, SIGNAL, undefined, { schema })
+		expect(admitValue(contract, parseJSON(secondResult.content)).success).toBe(true)
+		expect(seenMasks[1]).toBe(seenMasks[0])
+		const thinkCloseEncodeAfterSecond = encodeTexts.filter((text) => text === '</think>').length
+		expect(thinkCloseEncodeAfterSecond).toBe(thinkCloseEncodeBeforeSecond)
+
+		// Passing explicit `think: true` drops the provider's `thinkLimit` -> distinct SpanMask instance.
+		await provider.generate(messages, SIGNAL, undefined, { schema, think: true })
+		expect(seenMasks[2]).not.toBe(seenMasks[0])
+
+		// Swapping the backbone's tokenizer invalidates cached masks cleanly.
+		const swappedCalls = { count: 0 }
+		activeTokenizer.current = createTrackedTokenizer(options.tokenizer, swappedCalls)
+		await provider.generate(messages, SIGNAL, undefined, { schema })
+		expect(seenMasks[3]).not.toBe(seenMasks[0])
+
+		// Unencodable THINK_CLOSE refuses consistently across repeated calls.
+		const brokenBackbone = new Backbone({
+			...options,
+			tokenizer: createThinklessTokenizer(),
+		})
+		onTestFinished(() => brokenBackbone.destroy())
+		const brokenProvider = new InferProvider({
+			backbone: brokenBackbone,
+			format: createQwen35Format(),
+			think: true,
+		})
+		for (let attemptIndex = 0; attemptIndex < 2; attemptIndex += 1) {
+			await expect(
+				Reflect.apply(brokenProvider.generate, brokenProvider, [
+					messages,
+					SIGNAL,
+					undefined,
+					{ schema },
+				]),
+			).rejects.toMatchObject({ code: 'ARGUMENT' })
+		}
 	})
 })

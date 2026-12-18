@@ -43,6 +43,7 @@ import { WordMerge } from './WordMerge.js'
  * ```
  */
 export class CLIPTokenizer implements CLIPTokenizerInterface {
+	static readonly #decoder = new TextDecoder()
 	readonly #tokens: readonly string[]
 	readonly #ids: ReadonlyMap<string, number>
 	readonly #ranks: ReadonlyMap<string, number>
@@ -193,7 +194,7 @@ export class CLIPTokenizer implements CLIPTokenizerInterface {
 						: [Uint8Array.of(0x20), this.#decodeSegment(segment)],
 				),
 		)
-		return new TextDecoder().decode(bytes).trim()
+		return CLIPTokenizer.#decoder.decode(bytes).trim()
 	}
 
 	// Encodes one pre-tokenized piece into vocabulary token ids.

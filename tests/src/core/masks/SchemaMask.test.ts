@@ -1374,5 +1374,17 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		expect(Array.from(requireValue(altMask.bitset(altMask.clear(), vocabulary)))).not.toStrictEqual(
 			Array.from(bits2),
 		)
+
+		// Shared fatal UTF-8 decoder handles forced multi-byte split and single-byte fallback cleanly across repeated calls.
+		const multiMask = createSchemaMask({
+			grammar: compileSchemaGrammar({ const: 'éa' }),
+			tokenizer: trackedTokenizer,
+			vocabulary,
+		})
+		const afterQuote = multiMask.advance(multiMask.clear(), '"'.charCodeAt(0))
+		const afterPartialUtf8 = multiMask.advance(afterQuote, 0xc3)
+		const forcedAfterPartial = requireValue(multiMask.force(afterPartialUtf8))
+		expect(trackedTokenizer.decode(forcedAfterPartial.slice(0, -1))).toBe('\ufffda"')
+		expect(multiMask.force(multiMask.clear())).toBeDefined()
 	})
 })

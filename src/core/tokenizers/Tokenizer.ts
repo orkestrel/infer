@@ -58,6 +58,7 @@ import { WordMerge } from './WordMerge.js'
  * ```
  */
 export class Tokenizer implements TokenizerInterface {
+	static readonly #decoder = new TextDecoder()
 	readonly #tokens: readonly string[]
 	readonly #ids: ReadonlyMap<string, number>
 	readonly #ranks: ReadonlyMap<string, number>
@@ -216,7 +217,7 @@ export class Tokenizer implements TokenizerInterface {
 	}
 
 	decode(tokens: readonly number[]): string {
-		return new TextDecoder().decode(joinBytes(tokens.map((id) => this.#readBytes(id))))
+		return Tokenizer.#decoder.decode(joinBytes(tokens.map((id) => this.#readBytes(id))))
 	}
 
 	bytes(token: number): Uint8Array<ArrayBuffer> {

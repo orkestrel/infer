@@ -58,6 +58,8 @@ import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../valida
  * ```
  */
 export class SchemaMask implements SchemaMaskInterface {
+	static readonly #decoder = new TextDecoder()
+	static readonly #fatalDecoder = new TextDecoder('utf-8', { fatal: true })
 	static readonly #vocabularyCache = new WeakMap<
 		TokenizerInterface,
 		Map<
@@ -1596,7 +1598,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			const parent = rest[rest.length - 1]
 			if (parent === undefined || parent.phase !== 'object') return []
 			const ancestors = rest.slice(0, -1)
-			const decoded = new TextDecoder().decode(
+			const decoded = SchemaMask.#decoder.decode(
 				Uint8Array.from(frame.raw, (char) => char.charCodeAt(0)),
 			)
 			const parsed = parseJSON(`"${decoded}"`)
@@ -2116,11 +2118,10 @@ export class SchemaMask implements SchemaMaskInterface {
 	#encodeForcedUtf8(
 		raw: Uint8Array,
 	): { readonly tokens: readonly number[]; readonly covered: number } | undefined {
-		const decoder = new TextDecoder('utf-8', { fatal: true })
 		const maxTrim = Math.min(3, raw.length - 1)
 		for (let trim = 0; trim <= maxTrim; trim += 1) {
 			const slice = raw.subarray(0, raw.length - trim)
-			const decoded = attempt(() => decoder.decode(slice))
+			const decoded = attempt(() => SchemaMask.#fatalDecoder.decode(slice))
 			if (!decoded.success || decoded.value.length === 0) continue
 			const encoded = attempt(() => this.#tokenizer.encode(decoded.value, { special: false }))
 			if (!encoded.success) return undefined

@@ -404,5 +404,26 @@ describe('ChatTemplate', () => {
 				parameters: 1,
 			})
 		})
+
+		it('shares compiled template trees per source across instances while keeping bosToken, eosToken, and specials isolated', () => {
+			const source =
+				'{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}{{ eos_token }}'
+			const one = new ChatTemplate({
+				source,
+				bosToken: '<|start|>',
+				eosToken: '<|end|>',
+				specials: ['<|stop|>'],
+			})
+			const two = new ChatTemplate({
+				source,
+				bosToken: '<s>',
+				eosToken: '</s>',
+				specials: ['<|other|>'],
+			})
+			const message: readonly Message[] = [{ id: 'm1', role: 'user', content: 'hello<|stop|>' }]
+			expect(two.render(message)).toBe('<s>hello<|stop|></s>')
+			const refused = captureError(() => one.render(message))
+			expect(isInferError(refused) && refused.code).toBe('ARGUMENT')
+		})
 	})
 })

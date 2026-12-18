@@ -3138,6 +3138,28 @@ export const INFER_PROVIDER_SAMPLER = Object.freeze({
 export const PROVIDER_MASK_CACHE = 16
 
 /**
+ * Holds the maximum number of compiled `SchemaGrammar` instances retained by the canonical LRU
+ * grammar cache in `compileSchemaGrammar`.
+ *
+ * @example
+ * ```ts
+ * SCHEMA_GRAMMAR_CACHE // 64
+ * ```
+ */
+export const SCHEMA_GRAMMAR_CACHE = 64
+
+/**
+ * Holds the maximum number of compiled chat template AST trees retained by `ChatTemplate`'s
+ * bounded LRU template-tree cache.
+ *
+ * @example
+ * ```ts
+ * TEMPLATE_TREE_CACHE // 32
+ * ```
+ */
+export const TEMPLATE_TREE_CACHE = 32
+
+/**
  * Holds the maximum consecutive RFC 8259 whitespace bytes admitted at one JSON structural gap in
  * `SchemaMask`.
  *

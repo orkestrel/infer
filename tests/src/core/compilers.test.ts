@@ -2,6 +2,7 @@ import type { SchemaDocument } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
 	ACTIVATION_FORMATS,
+	buildSchemaKey,
 	buildAttendArguments,
 	buildConvolveArguments,
 	buildGateArguments,
@@ -46,14 +47,19 @@ import {
 	exponentiate,
 	Kernel,
 	readExport,
+	SCHEMA_GRAMMAR_CACHE,
+	SchemaMask,
+	Tokenizer,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	CHAT_BASE_TEMPLATE,
 	computeGateReference,
 	computeRelativeError,
 	computeTransposeReference,
 	countSequence,
 	createContext,
+	createTrackedTokenizer,
 	encodeFixtureValues,
 	GATE_COMMANDS,
 	matchesBits,
@@ -1240,5 +1246,112 @@ describe('compileSchemaGrammar', () => {
 			const error = captureError(() => compileSchemaGrammar(schema))
 			expect(isInferError(error) && error.code).toBe('ARGUMENT')
 		}
+	})
+
+	it('caches canonical frozen grammars across key orders, avoids non-finite collisions, bounds LRU capacity, and shares SchemaMask entries', () => {
+		const orderedA: SchemaDocument = {
+			type: 'object',
+			properties: {
+				zeta: { type: 'integer', minimum: 1 },
+				alpha: { type: 'boolean' },
+			},
+			required: ['alpha', 'zeta'],
+			additionalProperties: false,
+		}
+		const orderedB: SchemaDocument = {
+			additionalProperties: false,
+			required: ['alpha', 'zeta'],
+			properties: {
+				alpha: { type: 'boolean' },
+				zeta: { minimum: 1, type: 'integer' },
+			},
+			type: 'object',
+		}
+		const grammarA = compileSchemaGrammar(orderedA)
+		const grammarB = compileSchemaGrammar(orderedB)
+		expect(grammarB).toBe(grammarA)
+		expect(Object.isFrozen(grammarA)).toBe(true)
+		expect(Object.isFrozen(grammarA.nodes)).toBe(true)
+		for (const node of grammarA.nodes) {
+			expect(Object.isFrozen(node)).toBe(true)
+		}
+		const nestedUnion = compileSchemaGrammar({
+			anyOf: [
+				{
+					type: 'object',
+					properties: { ok: { type: 'boolean' } },
+					required: ['ok'],
+					additionalProperties: false,
+				},
+				{ type: 'array', items: { type: 'string' } },
+			],
+		})
+		expect(Object.isFrozen(nestedUnion)).toBe(true)
+		for (const node of nestedUnion.nodes) {
+			expect(Object.isFrozen(node)).toBe(true)
+		}
+
+		// Non-finite numbers and undefined values never collide with null or empty records.
+		expect(buildSchemaKey({ const: Number.NaN })).toBeUndefined()
+		expect(buildSchemaKey({ const: undefined })).toBeUndefined()
+		const nullLiteral = compileSchemaGrammar({ const: null })
+		const nanLiteralError = captureError(() => compileSchemaGrammar({ const: Number.NaN }))
+		expect(isInferError(nanLiteralError) && nanLiteralError.code).toBe('ARGUMENT')
+		const emptyAny = compileSchemaGrammar({})
+		const undefinedConstError = captureError(() => compileSchemaGrammar({ const: undefined }))
+		expect(isInferError(undefinedConstError) && undefinedConstError.code).toBe('ARGUMENT')
+		expect(emptyAny).not.toBe(nullLiteral)
+		const enumNull = compileSchemaGrammar({ enum: [1, null] })
+		const enumNan = compileSchemaGrammar({ enum: [1, Number.NaN] })
+		expect(enumNan).not.toBe(enumNull)
+
+		// LRU eviction caps the grammar cache at SCHEMA_GRAMMAR_CACHE while keeping MRU entries hot.
+		const evictedKeySchema: SchemaDocument = { type: 'string', minLength: 901 }
+		const firstGrammar = compileSchemaGrammar(evictedKeySchema)
+		for (let i = 0; i < SCHEMA_GRAMMAR_CACHE; i += 1) {
+			compileSchemaGrammar({ type: 'string', minLength: 1000 + i })
+		}
+		expect(compileSchemaGrammar(evictedKeySchema)).not.toBe(firstGrammar)
+
+		// Separate calls with equivalent canonical schemas hit SchemaMask's shared WeakMap cache.
+		const baseTokenizer = new Tokenizer({
+			tokens: Array.from({ length: 256 }, (_, byte) => String.fromCharCode(byte)),
+			types: Array.from({ length: 256 }, () => 1),
+			merges: [],
+			patterns: [],
+			template: CHAT_BASE_TEMPLATE,
+		})
+		const byteCalls = { count: 0 }
+		const tracked = createTrackedTokenizer(baseTokenizer, byteCalls)
+		const freshA = compileSchemaGrammar({
+			type: 'object',
+			properties: { flag: { type: 'boolean' } },
+			required: ['flag'],
+			additionalProperties: false,
+		})
+		const freshB = compileSchemaGrammar({
+			additionalProperties: false,
+			required: ['flag'],
+			properties: { flag: { type: 'boolean' } },
+			type: 'object',
+		})
+		expect(freshB).toBe(freshA)
+		const vocabulary = 256
+		const maskA = new SchemaMask({
+			grammar: freshA,
+			tokenizer: tracked,
+			vocabulary,
+		})
+		const forcedA = maskA.force(maskA.clear())
+		const bitsA = Array.from(requireValue(maskA.bitset(maskA.clear(), vocabulary)))
+		const bytesBeforeB = byteCalls.count
+		const maskB = new SchemaMask({
+			grammar: freshB,
+			tokenizer: tracked,
+			vocabulary,
+		})
+		expect(Array.from(requireValue(maskB.bitset(maskB.clear(), vocabulary)))).toStrictEqual(bitsA)
+		expect(maskB.force(maskB.clear())).toStrictEqual(forcedA)
+		expect(byteCalls.count).toBe(bytesBeforeB)
 	})
 })
