@@ -1549,7 +1549,11 @@ export async function createHTTPSource(
  *
  * @remarks
  * Throws with the `ARGUMENT` code when `options.grammar` is not a valid compiled `SchemaGrammar` or
- * `options.vocabulary` is not a positive integer.
+ * `options.vocabulary` is not a positive integer. `SchemaMask` is stateless across requests
+ * (`clear()` returns an immutable initial state), so callers enforcing fixed schemas can reuse one
+ * `SchemaMask` instance rather than constructing per request; vocabulary indices, lazy string
+ * bitsets, and resolved bitmask and forced-token maps are also shared across instances bound to
+ * the same `(tokenizer, grammar, vocabulary)` through `WeakMap` caches.
  *
  * @param options - The compiled grammar, tokenizer, and optional vocabulary size
  * @returns The schema mask

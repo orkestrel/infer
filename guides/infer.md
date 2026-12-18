@@ -349,8 +349,12 @@ The provider's behavior, by concern:
 - **Structured output and refusals.** When a request sets `options.schema`, the provider compiles
   the `@orkestrel/contract` JSON Schema through `compileSchemaGrammar` into a `SchemaMask` and
   masks disallowed token logits before sampling on both Node and browser hosts; an unsatisfiable
-  or malformed schema rejects with the `ARGUMENT` code before any forward runs. When `think` is
-  `true` alongside `options.schema` outside an assistant content prefill, the provider gates the
+  or malformed schema rejects with the `ARGUMENT` code before any forward runs. `SchemaMask` is
+  stateless across requests (`clear()` returns an immutable initial state), so callers enforcing
+  fixed schemas can pre-compile and reuse one instance across prompts; vocabulary indices, lazy
+  string primitive bitsets, and resolved bitmask and forced-token maps are also shared across
+  instances bound to the same `(tokenizer, grammar, vocabulary)` through `WeakMap` caches. When
+  `think` is `true` alongside `options.schema` outside an assistant content prefill, the provider gates the
   `SchemaMask` behind a `SpanMask` on `</think>` (refusing with `ARGUMENT` when the tokenizer cannot
   encode `</think>`). Without a `format`, a request
   that advertises tools or carries a message with tool calls rejects with `ARGUMENT`, and without an
@@ -1235,6 +1239,13 @@ active):
   multi-byte UTF-8 tokens), `SchemaMask` compiles and indexes its first grammar state in 300.5 ms
   and 822.1 ms respectively, producing 100% schema-valid JSON across nested objects, enums,
   numbers, backslash escapes, and UTF-8 strings while unmasked control prompts emit non-JSON prose.
+  On the 3-branch FinQA `program-first` schema over Qwen3.5's tokenizer (`151,936` / `248,320`
+  vocabularies), lazy primitive string bitset indexing, closing-suffix LCP scans, first-byte
+  bucket jumps, and `(tokenizer, grammar, vocabulary)` `WeakMap` cache sharing reduce cold
+  free-string branches from `464.36–486.50 ms` (`151k`) and `753.24–768.11 ms` (`248k`) to
+  `76.88 ms` / `113.84 ms` on the initial string index build, `1.44–6.99 ms` / `1.39–6.65 ms` across
+  distinct grammars, and `0.42–0.85 ms` / `0.48–0.93 ms` across shared-grammar instances or warm
+  reused passes with `0 / 248,320` token bitset mismatches.
 - **Single-pass prefix embeddings (`Backbone.prefixes`).** On SmolLM2-135M-Instruct's `q8_0` file
   at length 128 and depth 18 under Phase 3, `Backbone.prefixes` reads 136.3 to 153.4 ms against
   8,527.1 to 8,662.2 ms for 128 separate `embed` calls: 56.5x to 62.6x speedup with a maximum

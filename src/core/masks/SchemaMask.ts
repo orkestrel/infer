@@ -35,11 +35,19 @@ import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../valida
  *
  * @remarks
  * Operates at the UTF-8 byte level over `tokenizer.bytes(id)`, grouping vocabulary tokens by first
- * byte so each unseen grammar state inspects only tokens whose opening byte is valid. Every token
- * in `tokenizer.specials` outside `tokenizer.ends` is excluded from indexing, forced prefixes, and
- * grammar transitions. Non-accepting states mask every token in `tokenizer.ends` to `-Infinity`;
- * accepting root completion states admit `tokenizer.ends` and mask trailing non-end tokens.
- * Construction refuses an invalid grammar or non-positive vocabulary size with the `ARGUMENT` code.
+ * byte so each unseen grammar state inspects only tokens whose opening byte is valid. Unbounded
+ * JSON string interior and closing-suffix classes are indexed lazily per `(tokenizer, vocabulary)`
+ * and ORed in word time with exact prefix/suffix validation. Every token in `tokenizer.specials`
+ * outside `tokenizer.ends` is excluded from indexing, forced prefixes, and grammar transitions.
+ * Non-accepting states mask every token in `tokenizer.ends` to `-Infinity`; accepting root completion
+ * states admit `tokenizer.ends` and mask trailing non-end tokens. Construction refuses an invalid
+ * grammar or non-positive vocabulary size with the `ARGUMENT` code.
+ *
+ * `SchemaMask` is stateless (`clear()` returns an immutable initial state), so callers enforcing
+ * fixed schemas across requests can pre-compile and reuse one `SchemaMask` instance rather than
+ * constructing per request. Vocabulary indices, lazy string primitive bitsets, and resolved bitmask
+ * and forced-token maps are shared automatically across instances bound to the same
+ * `(tokenizer, grammar, vocabulary)` through `WeakMap` caches.
  *
  * @example
  * ```ts
@@ -63,7 +71,49 @@ export class SchemaMask implements SchemaMaskInterface {
 				readonly lcp: Uint32Array<ArrayBuffer>
 				readonly hasLargeExpToken: boolean
 				readonly byteTokens: Int32Array<ArrayBuffer>
+				readonly byteEnd: Uint32Array<ArrayBuffer>
+				readonly stringCache: Map<
+					string,
+					{
+						readonly interiorBits: Uint32Array<ArrayBuffer>
+						readonly freeStringBits: Uint32Array<ArrayBuffer>
+						readonly emptySuffixClosing: ReadonlyArray<{
+							readonly prefixChars: number
+							readonly ids: readonly number[]
+						}>
+						readonly closingSuffixes: ReadonlyArray<{
+							readonly bytes: Uint8Array
+							readonly allIds: readonly number[]
+							readonly byChars: ReadonlyArray<{
+								readonly prefixChars: number
+								readonly ids: readonly number[]
+							}>
+						}>
+						readonly closingSuffixLcp: Uint32Array<ArrayBuffer>
+						readonly closingSuffixByteEnd: Uint32Array<ArrayBuffer>
+						readonly closingPieces: ReadonlyArray<{
+							readonly bytes: Uint8Array
+							readonly ids: readonly number[]
+						}>
+						readonly closingPieceLcp: Uint32Array<ArrayBuffer>
+						readonly closingPieceByteEnd: Uint32Array<ArrayBuffer>
+						readonly maxStringUnits: number
+					}
+				>
 			}
+		>
+	>()
+	static readonly #maskCache = new WeakMap<
+		TokenizerInterface,
+		WeakMap<
+			SchemaGrammar,
+			Map<
+				number,
+				{
+					readonly bitmasks: Map<string, Uint32Array>
+					readonly forced: Map<string, readonly number[] | undefined>
+				}
+			>
 		>
 	>()
 	readonly #grammar: SchemaGrammar
@@ -78,8 +128,8 @@ export class SchemaMask implements SchemaMaskInterface {
 	readonly #falseBytes: Uint8Array
 	readonly #initial: SchemaMaskState
 	readonly #done: SchemaMaskState
-	readonly #cache = new Map<string, Uint32Array>()
-	readonly #forced = new Map<string, readonly number[] | undefined>()
+	#cache: Map<string, Uint32Array> = new Map()
+	#forced: Map<string, readonly number[] | undefined> = new Map()
 	#vocabulary = 0
 	#pieces: ReadonlyArray<Uint8Array | undefined> = []
 	#sortedPieces: ReadonlyArray<{
@@ -89,6 +139,35 @@ export class SchemaMask implements SchemaMaskInterface {
 	#lcp = new Uint32Array(0)
 	#hasLargeExpToken = false
 	#byteTokens = new Int32Array(256).fill(-1)
+	#byteEnd = new Uint32Array(256)
+	#stringCache: Map<
+		string,
+		{
+			readonly interiorBits: Uint32Array<ArrayBuffer>
+			readonly freeStringBits: Uint32Array<ArrayBuffer>
+			readonly emptySuffixClosing: ReadonlyArray<{
+				readonly prefixChars: number
+				readonly ids: readonly number[]
+			}>
+			readonly closingSuffixes: ReadonlyArray<{
+				readonly bytes: Uint8Array
+				readonly allIds: readonly number[]
+				readonly byChars: ReadonlyArray<{
+					readonly prefixChars: number
+					readonly ids: readonly number[]
+				}>
+			}>
+			readonly closingSuffixLcp: Uint32Array<ArrayBuffer>
+			readonly closingSuffixByteEnd: Uint32Array<ArrayBuffer>
+			readonly closingPieces: ReadonlyArray<{
+				readonly bytes: Uint8Array
+				readonly ids: readonly number[]
+			}>
+			readonly closingPieceLcp: Uint32Array<ArrayBuffer>
+			readonly closingPieceByteEnd: Uint32Array<ArrayBuffer>
+			readonly maxStringUnits: number
+		}
+	> = new Map()
 
 	/**
 	 * Creates a schema mask bound to a compiled grammar and tokenizer.
@@ -157,6 +236,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			free: false,
 			threads: Object.freeze([]),
 		})
+		this.#bindSharedCaches(0)
 		if (resolved.vocabulary !== undefined) {
 			this.#indexVocabulary(resolved.vocabulary)
 		}
@@ -326,7 +406,12 @@ export class SchemaMask implements SchemaMaskInterface {
 			throw new InferError('A schema mask requires a valid SchemaMaskState.', { code: 'ARGUMENT' })
 		}
 		if (!this.#forcedEnabled || state.threads.length === 0) return undefined
-		if (this.#forced.has(state.key)) return this.#forced.get(state.key)
+		if (this.#forced.has(state.key)) {
+			const cached = this.#forced.get(state.key)
+			this.#forced.delete(state.key)
+			this.#forced.set(state.key, cached)
+			return cached
+		}
 		const sim = { current: state }
 		const collected: number[] = []
 		const simStates: SchemaMaskState[] = [state]
@@ -342,14 +427,46 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (!ok) break
 		}
 		const result = this.#encodeForcedBytes(collected, sim.current, simStates)
+		if (this.#forced.size >= 512) {
+			const oldest = this.#forced.keys().next()
+			if (oldest.done !== true && oldest.value !== undefined) {
+				this.#forced.delete(oldest.value)
+			}
+		}
 		this.#forced.set(state.key, result)
 		return result
 	}
 
+	// Binds instance bitmask and forced caches to the WeakMap entry shared across (tokenizer, grammar, vocabulary).
+	#bindSharedCaches(vocabulary: number): void {
+		const existingByTokenizer = SchemaMask.#maskCache.get(this.#tokenizer)
+		const byGrammar = existingByTokenizer ?? new WeakMap()
+		if (existingByTokenizer === undefined) {
+			SchemaMask.#maskCache.set(this.#tokenizer, byGrammar)
+		}
+		const existingByGrammar = byGrammar.get(this.#grammar)
+		const byVocab = existingByGrammar ?? new Map()
+		if (existingByGrammar === undefined) {
+			byGrammar.set(this.#grammar, byVocab)
+		}
+		const existingEntry = byVocab.get(vocabulary)
+		if (existingEntry !== undefined) {
+			this.#cache = existingEntry.bitmasks
+			this.#forced = existingEntry.forced
+			return
+		}
+		const created = Object.freeze({
+			bitmasks: new Map<string, Uint32Array>(),
+			forced: new Map<string, readonly number[] | undefined>(),
+		})
+		byVocab.set(vocabulary, created)
+		this.#cache = created.bitmasks
+		this.#forced = created.forced
+	}
+
 	// Builds cached token byte pieces and UTF-8 byte-sorted LCP index for a vocabulary size.
 	#indexVocabulary(vocabulary: number): void {
-		this.#cache.clear()
-		this.#forced.clear()
+		this.#bindSharedCaches(vocabulary)
 		this.#vocabulary = vocabulary
 		this.#pieces = []
 		const cached = SchemaMask.#vocabularyCache.get(this.#tokenizer)?.get(vocabulary)
@@ -359,6 +476,8 @@ export class SchemaMask implements SchemaMaskInterface {
 			this.#lcp = cached.lcp
 			this.#hasLargeExpToken = cached.hasLargeExpToken
 			this.#byteTokens = cached.byteTokens
+			this.#byteEnd = cached.byteEnd
+			this.#stringCache = cached.stringCache
 			return
 		}
 		const pieces: Array<Uint8Array | undefined> = Array.from(
@@ -400,21 +519,9 @@ export class SchemaMask implements SchemaMaskInterface {
 				.sort((a, b) => SchemaMask.#compareTokenBytes(a.bytes, b.bytes))
 				.map((entry) => Object.freeze({ bytes: entry.bytes, ids: Object.freeze(entry.ids) })),
 		)
-		const lcp = new Uint32Array(sorted.length)
-		for (let i = 1; i < sorted.length; i += 1) {
-			const prev = sorted[i - 1]?.bytes
-			const curr = sorted[i]?.bytes
-			if (prev !== undefined && curr !== undefined) {
-				const limit = Math.min(prev.length, curr.length)
-				lcp[i] = limit
-				for (let prefix = 0; prefix < limit; prefix += 1) {
-					if (prev[prefix] !== curr[prefix]) {
-						lcp[i] = prefix
-						break
-					}
-				}
-			}
-		}
+		const lcp = SchemaMask.#buildLcp(sorted)
+		const byteEnd = SchemaMask.#buildByteEnd(sorted)
+		const stringCache = new Map()
 		const frozenPieces = Object.freeze(pieces)
 		const existing = SchemaMask.#vocabularyCache.get(this.#tokenizer)
 		const bySize = existing ?? new Map()
@@ -429,6 +536,8 @@ export class SchemaMask implements SchemaMaskInterface {
 				lcp,
 				hasLargeExpToken: flags.hasLargeExp,
 				byteTokens,
+				byteEnd,
+				stringCache,
 			}),
 		)
 		this.#pieces = frozenPieces
@@ -436,6 +545,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		this.#lcp = lcp
 		this.#hasLargeExpToken = flags.hasLargeExp
 		this.#byteTokens = byteTokens
+		this.#byteEnd = byteEnd
+		this.#stringCache = stringCache
 	}
 
 	// Reads one token's UTF-8 bytes from cache or tokenizer, returning undefined when out of range.
@@ -448,7 +559,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		return result.success ? result.value : undefined
 	}
 
-	// Computes the Uint32Array valid-token bitmask for one grammar state over byte-sorted LCP pieces.
+	// Computes the Uint32Array valid-token bitmask using lazy string bitsets and byte-sorted LCP scans.
 	#computeBitmask(state: SchemaMaskState): Uint32Array {
 		const words = new Uint32Array(Math.ceil(this.#vocabulary / 32))
 		if (state.accepted) {
@@ -460,31 +571,313 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 		}
 		if (state.threads.length === 0) return words
-		const stack: Array<readonly MaskThread[]> = [state.threads]
-		const cursor = { valid: 0, fail: Number.POSITIVE_INFINITY }
-		const sorted = this.#sortedPieces
-		const lcp = this.#lcp
-		for (let i = 0; i < sorted.length; i += 1) {
+		const needsStringIndex = state.threads.some((thread) => {
+			const top = thread.frames[thread.frames.length - 1]
+			return (
+				top !== undefined &&
+				((top.phase === 'string' && top.escape === 0 && top.pending === 0) ||
+					(top.phase === 'openKey' && top.escape === 0 && top.pending === 0))
+			)
+		})
+		const stringIndex = needsStringIndex ? this.#resolveStringIndex() : undefined
+		const stringThreads: MaskThread[] = []
+		const openKeyThreads: MaskThread[] = []
+		const generalThreads: MaskThread[] = []
+		for (const thread of state.threads) {
+			const top = thread.frames[thread.frames.length - 1]
+			if (
+				top !== undefined &&
+				stringIndex !== undefined &&
+				top.phase === 'string' &&
+				top.escape === 0 &&
+				top.pending === 0 &&
+				(top.max === undefined ||
+					(stringIndex.maxStringUnits > 0 && top.max - top.length >= stringIndex.maxStringUnits))
+			) {
+				stringThreads.push(thread)
+			} else if (
+				top !== undefined &&
+				stringIndex !== undefined &&
+				top.phase === 'openKey' &&
+				top.escape === 0 &&
+				top.pending === 0
+			) {
+				openKeyThreads.push(thread)
+			} else {
+				generalThreads.push(thread)
+			}
+		}
+		if (stringIndex !== undefined) {
+			for (const thread of stringThreads) {
+				this.#applyStringThreadBitmask(words, thread, stringIndex)
+			}
+			if (openKeyThreads.length > 0) {
+				SchemaMask.#orWords(words, stringIndex.interiorBits)
+				this.#scanLcpPieces(
+					words,
+					openKeyThreads,
+					stringIndex.closingPieces,
+					stringIndex.closingPieceLcp,
+					stringIndex.closingPieceByteEnd,
+				)
+			}
+		}
+		if (generalThreads.length > 0) {
+			this.#scanLcpPieces(words, generalThreads, this.#sortedPieces, this.#lcp, this.#byteEnd)
+		}
+		return words
+	}
+
+	// Lazily classifies sorted pieces once per (tokenizer, vocabulary) for primitive string and openKey fast paths.
+	#resolveStringIndex(): {
+		readonly interiorBits: Uint32Array<ArrayBuffer>
+		readonly freeStringBits: Uint32Array<ArrayBuffer>
+		readonly emptySuffixClosing: ReadonlyArray<{
+			readonly prefixChars: number
+			readonly ids: readonly number[]
+		}>
+		readonly closingSuffixes: ReadonlyArray<{
+			readonly bytes: Uint8Array
+			readonly allIds: readonly number[]
+			readonly byChars: ReadonlyArray<{
+				readonly prefixChars: number
+				readonly ids: readonly number[]
+			}>
+		}>
+		readonly closingSuffixLcp: Uint32Array<ArrayBuffer>
+		readonly closingSuffixByteEnd: Uint32Array<ArrayBuffer>
+		readonly closingPieces: ReadonlyArray<{
+			readonly bytes: Uint8Array
+			readonly ids: readonly number[]
+		}>
+		readonly closingPieceLcp: Uint32Array<ArrayBuffer>
+		readonly closingPieceByteEnd: Uint32Array<ArrayBuffer>
+		readonly maxStringUnits: number
+	} {
+		const cached = this.#stringCache.get('string')
+		if (cached !== undefined) return cached
+		const wordCount = Math.ceil(this.#vocabulary / 32)
+		const interiorBits = new Uint32Array(wordCount)
+		const freeStringBits = new Uint32Array(wordCount)
+		const emptyByChars = new Map<number, number[]>()
+		const suffixMap = new Map<
+			string,
+			{
+				readonly suffix: Uint8Array
+				readonly allIds: number[]
+				readonly byChars: Map<number, number[]>
+			}
+		>()
+		const closingPieces: Array<{ readonly bytes: Uint8Array; readonly ids: readonly number[] }> = []
+		const bounds = { maxUnits: 0 }
+		for (const entry of this.#sortedPieces) {
+			const cls = SchemaMask.#classifyStringBytes(entry.bytes)
+			if (cls.kind === 'invalid') continue
+			if (cls.kind === 'interior') {
+				if (cls.units > bounds.maxUnits) bounds.maxUnits = cls.units
+				SchemaMask.#setTokenBits(interiorBits, entry.ids)
+				SchemaMask.#setTokenBits(freeStringBits, entry.ids)
+				continue
+			}
+			if (cls.prefixChars > bounds.maxUnits) bounds.maxUnits = cls.prefixChars
+			closingPieces.push(entry)
+			if (cls.suffix.length === 0) {
+				SchemaMask.#setTokenBits(freeStringBits, entry.ids)
+				const bucket = emptyByChars.get(cls.prefixChars)
+				if (bucket === undefined) {
+					emptyByChars.set(cls.prefixChars, [...entry.ids])
+				} else {
+					bucket.push(...entry.ids)
+				}
+				continue
+			}
+			let key = ''
+			for (let idx = 0; idx < cls.suffix.length; idx += 1) {
+				key += String.fromCharCode(cls.suffix[idx] ?? 0)
+			}
+			const existing = suffixMap.get(key)
+			const allIds: number[] = []
+			const byChars = new Map<number, number[]>()
+			const group =
+				existing ??
+				Object.freeze({
+					suffix: cls.suffix,
+					allIds,
+					byChars,
+				})
+			if (existing === undefined) suffixMap.set(key, group)
+			group.allIds.push(...entry.ids)
+			const bucket = group.byChars.get(cls.prefixChars)
+			if (bucket === undefined) {
+				group.byChars.set(cls.prefixChars, [...entry.ids])
+			} else {
+				bucket.push(...entry.ids)
+			}
+		}
+		const emptySuffixClosing = Object.freeze(
+			Array.from(emptyByChars.entries()).map(([prefixChars, ids]) =>
+				Object.freeze({ prefixChars, ids: Object.freeze(ids) }),
+			),
+		)
+		const closingSuffixes = Object.freeze(
+			Array.from(suffixMap.values())
+				.sort((left, right) => SchemaMask.#compareTokenBytes(left.suffix, right.suffix))
+				.map((group) =>
+					Object.freeze({
+						bytes: group.suffix,
+						allIds: Object.freeze(group.allIds),
+						byChars: Object.freeze(
+							Array.from(group.byChars.entries()).map(([prefixChars, ids]) =>
+								Object.freeze({ prefixChars, ids: Object.freeze(ids) }),
+							),
+						),
+					}),
+				),
+		)
+		const frozenClosingPieces = Object.freeze(closingPieces)
+		const built = Object.freeze({
+			interiorBits,
+			freeStringBits,
+			emptySuffixClosing,
+			closingSuffixes,
+			closingSuffixLcp: SchemaMask.#buildLcp(closingSuffixes),
+			closingSuffixByteEnd: SchemaMask.#buildByteEnd(closingSuffixes),
+			closingPieces: frozenClosingPieces,
+			closingPieceLcp: SchemaMask.#buildLcp(frozenClosingPieces),
+			closingPieceByteEnd: SchemaMask.#buildByteEnd(frozenClosingPieces),
+			maxStringUnits: bounds.maxUnits,
+		})
+		this.#stringCache.set('string', built)
+		return built
+	}
+
+	// ORs cached interior/quote bits and steps unique closing suffixes for a string thread without scanning interior tokens.
+	#applyStringThreadBitmask(
+		words: Uint32Array,
+		thread: MaskThread,
+		stringIndex: {
+			readonly interiorBits: Uint32Array<ArrayBuffer>
+			readonly freeStringBits: Uint32Array<ArrayBuffer>
+			readonly emptySuffixClosing: ReadonlyArray<{
+				readonly prefixChars: number
+				readonly ids: readonly number[]
+			}>
+			readonly closingSuffixes: ReadonlyArray<{
+				readonly bytes: Uint8Array
+				readonly allIds: readonly number[]
+				readonly byChars: ReadonlyArray<{
+					readonly prefixChars: number
+					readonly ids: readonly number[]
+				}>
+			}>
+			readonly closingSuffixLcp: Uint32Array<ArrayBuffer>
+			readonly closingSuffixByteEnd: Uint32Array<ArrayBuffer>
+		},
+	): void {
+		const top = thread.frames[thread.frames.length - 1]
+		if (top === undefined || top.phase !== 'string') return
+		const needed = Math.max(0, top.min - top.length)
+		if (needed === 0) {
+			SchemaMask.#orWords(words, stringIndex.freeStringBits)
+		} else {
+			SchemaMask.#orWords(words, stringIndex.interiorBits)
+			for (const group of stringIndex.emptySuffixClosing) {
+				if (group.prefixChars >= needed) {
+					SchemaMask.#setTokenBits(words, group.ids)
+				}
+			}
+		}
+		const rest = thread.frames.slice(0, -1)
+		if (rest.length === 0) return
+		const suffixes = stringIndex.closingSuffixes
+		const lcp = stringIndex.closingSuffixLcp
+		const byteEnd = stringIndex.closingSuffixByteEnd
+		const stack: Array<readonly MaskThread[]> = [[this.#buildThread(rest)]]
+		const cursor = { index: 0, valid: 0, fail: Number.POSITIVE_INFINITY }
+		while (cursor.index < suffixes.length) {
+			const i = cursor.index
 			const common = lcp[i] ?? 0
-			if (common >= cursor.fail) continue
-			const entry = sorted[i]
-			if (entry === undefined) continue
+			if (common >= cursor.fail) {
+				cursor.index = i + 1
+				continue
+			}
+			const entry = suffixes[i]
+			if (entry === undefined) {
+				cursor.index = i + 1
+				continue
+			}
 			const bytes = entry.bytes
 			const startDepth = Math.min(common, cursor.valid)
 			const matched = this.#advanceLcpPiece(stack, startDepth, bytes)
 			if (matched < bytes.length) {
 				cursor.valid = matched
 				cursor.fail = matched + 1
+				if (matched === 0) {
+					const lead = bytes[0]
+					const end = lead === undefined ? 0 : (byteEnd[lead] ?? 0)
+					cursor.index = end > i + 1 ? end : i + 1
+				} else {
+					cursor.index = i + 1
+				}
 				continue
 			}
 			cursor.valid = bytes.length
 			cursor.fail = Number.POSITIVE_INFINITY
-			for (const tokenId of entry.ids) {
-				const wordIndex = tokenId >>> 5
-				words[wordIndex] = (words[wordIndex] ?? 0) | (1 << (tokenId & 31))
+			if (needed === 0) {
+				SchemaMask.#setTokenBits(words, entry.allIds)
+			} else {
+				for (const group of entry.byChars) {
+					if (group.prefixChars >= needed) {
+						SchemaMask.#setTokenBits(words, group.ids)
+					}
+				}
 			}
+			cursor.index = i + 1
 		}
-		return words
+	}
+
+	// Scans sorted pieces with LCP prefix reuse and O(1) first-byte bucket skipping on depth-0 mismatches.
+	#scanLcpPieces(
+		words: Uint32Array,
+		threads: readonly MaskThread[],
+		pieces: ReadonlyArray<{ readonly bytes: Uint8Array; readonly ids: readonly number[] }>,
+		lcp: Uint32Array<ArrayBuffer>,
+		byteEnd: Uint32Array<ArrayBuffer>,
+	): void {
+		const stack: Array<readonly MaskThread[]> = [threads]
+		const cursor = { index: 0, valid: 0, fail: Number.POSITIVE_INFINITY }
+		while (cursor.index < pieces.length) {
+			const i = cursor.index
+			const common = lcp[i] ?? 0
+			if (common >= cursor.fail) {
+				cursor.index = i + 1
+				continue
+			}
+			const entry = pieces[i]
+			if (entry === undefined) {
+				cursor.index = i + 1
+				continue
+			}
+			const bytes = entry.bytes
+			const startDepth = Math.min(common, cursor.valid)
+			const matched = this.#advanceLcpPiece(stack, startDepth, bytes)
+			if (matched < bytes.length) {
+				cursor.valid = matched
+				cursor.fail = matched + 1
+				if (matched === 0) {
+					const lead = bytes[0]
+					const end = lead === undefined ? 0 : (byteEnd[lead] ?? 0)
+					cursor.index = end > i + 1 ? end : i + 1
+				} else {
+					cursor.index = i + 1
+				}
+				continue
+			}
+			cursor.valid = bytes.length
+			cursor.fail = Number.POSITIVE_INFINITY
+			SchemaMask.#setTokenBits(words, entry.ids)
+			cursor.index = i + 1
+		}
 	}
 
 	// Advances cached LCP thread stack across `bytes[startDepth..]` and returns matched depth.
@@ -536,6 +929,123 @@ export class SchemaMask implements SchemaMaskInterface {
 		const phase = SchemaMask.#classifyUnboundedNumberPhase(frame.text)
 		const rem = 24 - frame.text.length
 		return `n${frame.node}:${phase}:${rem}`
+	}
+
+	// Builds longest-common-prefix byte counts across a sorted slice of byte pieces.
+	static #buildLcp(
+		pieces: ReadonlyArray<{ readonly bytes: Uint8Array }>,
+	): Uint32Array<ArrayBuffer> {
+		const lcp = new Uint32Array(pieces.length)
+		for (let i = 1; i < pieces.length; i += 1) {
+			const prev = pieces[i - 1]?.bytes
+			const curr = pieces[i]?.bytes
+			if (prev !== undefined && curr !== undefined) {
+				const limit = Math.min(prev.length, curr.length)
+				lcp[i] = limit
+				for (let prefix = 0; prefix < limit; prefix += 1) {
+					if (prev[prefix] !== curr[prefix]) {
+						lcp[i] = prefix
+						break
+					}
+				}
+			}
+		}
+		return lcp
+	}
+
+	// Builds exclusive end indices for each opening byte bucket in a sorted piece array.
+	static #buildByteEnd(
+		pieces: ReadonlyArray<{ readonly bytes: Uint8Array }>,
+	): Uint32Array<ArrayBuffer> {
+		const byteEnd = new Uint32Array(256)
+		for (let i = 0; i < pieces.length; i += 1) {
+			const lead = pieces[i]?.bytes[0]
+			if (lead !== undefined) byteEnd[lead] = i + 1
+		}
+		return byteEnd
+	}
+
+	// Classifies a token byte sequence as string interior, closing quote + suffix, or string-invalid.
+	static #classifyStringBytes(
+		bytes: Uint8Array,
+	):
+		| { readonly kind: 'interior'; readonly units: number }
+		| { readonly kind: 'closing'; readonly prefixChars: number; readonly suffix: Uint8Array }
+		| { readonly kind: 'invalid' } {
+		const st = { escape: 0, pending: 0, low: 0x80, high: 0xbf, astral: false, chars: 0 }
+		for (let i = 0; i < bytes.length; i += 1) {
+			const byte = bytes[i]
+			if (byte === undefined) return { kind: 'invalid' }
+			if (st.pending > 0) {
+				if (byte < st.low || byte > st.high) return { kind: 'invalid' }
+				st.pending -= 1
+				if (st.pending > 0) {
+					st.low = 0x80
+					st.high = 0xbf
+				} else {
+					st.chars += st.astral ? 2 : 1
+					st.low = 0x80
+					st.high = 0xbf
+					st.astral = false
+				}
+			} else if (st.escape === 1) {
+				if (byte === 0x75) {
+					st.escape = 2
+				} else if (
+					byte === 0x22 ||
+					byte === 0x5c ||
+					byte === 0x2f ||
+					byte === 0x62 ||
+					byte === 0x66 ||
+					byte === 0x6e ||
+					byte === 0x72 ||
+					byte === 0x74
+				) {
+					st.escape = 0
+					st.chars += 1
+				} else {
+					return { kind: 'invalid' }
+				}
+			} else if (st.escape >= 2) {
+				if (!SchemaMask.#isHex(byte)) return { kind: 'invalid' }
+				if (st.escape < 5) {
+					st.escape += 1
+				} else {
+					st.escape = 0
+					st.chars += 1
+				}
+			} else if (byte === 0x22) {
+				return { kind: 'closing', prefixChars: st.chars, suffix: bytes.subarray(i + 1) }
+			} else if (byte === 0x5c) {
+				st.escape = 1
+			} else if (byte >= 0x20 && byte <= 0x7f) {
+				st.chars += 1
+			} else {
+				const utf8 = SchemaMask.#readUtf8Lead(byte)
+				if (utf8 === undefined) return { kind: 'invalid' }
+				st.pending = utf8[0]
+				st.low = utf8[1]
+				st.high = utf8[2]
+				st.astral = utf8[3]
+			}
+		}
+		const units = st.chars + (st.escape > 0 ? 1 : 0) + (st.pending > 0 ? (st.astral ? 2 : 1) : 0)
+		return { kind: 'interior', units }
+	}
+
+	// Sets one bit per token id in a packed 32-bit bitset.
+	static #setTokenBits(words: Uint32Array, ids: readonly number[]): void {
+		for (const tokenId of ids) {
+			const wordIndex = tokenId >>> 5
+			words[wordIndex] = (words[wordIndex] ?? 0) | (1 << (tokenId & 31))
+		}
+	}
+
+	// Performs bitwise OR of `source` into `target` in place across 32-bit words.
+	static #orWords(target: Uint32Array, source: Uint32Array): void {
+		for (let i = 0; i < source.length; i += 1) {
+			target[i] = (target[i] ?? 0) | (source[i] ?? 0)
+		}
 	}
 
 	// Compares two raw token byte slices lexicographically by unsigned byte order.

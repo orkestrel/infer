@@ -1098,4 +1098,281 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		const afterTail = mask.advance(afterLead, ids['e_cont_quote'] ?? 0)
 		expect(mask.force(afterTail)).toStrictEqual([endId])
 	})
+
+	it('matches brute-force advance() bit-for-bit across primitive string, min/max bounds, openKey, and escape states', () => {
+		const extraPieces = [
+			'hello',
+			'foo"',
+			'bar",',
+			'baz"}',
+			'",',
+			'"}',
+			'"]',
+			'", ',
+			'":"',
+			'\\"',
+			'\\"end',
+			'foo\\',
+			'\\n',
+			'\\u0041',
+			'\\u004',
+			'caf\u00e9',
+			'caf',
+			'🚀',
+			'🚀"',
+			'a\nb',
+			'a\u0000b',
+			'a\u007fb',
+			'k":1',
+			'extra":true',
+			'{"a":',
+			'"a":',
+			'"b":',
+		]
+		const base = buildByteTable()
+		const extraStrings = extraPieces.map((piece) =>
+			Array.from(UTF8_ENCODER.encode(piece), (byte) => base[byte] ?? '').join(''),
+		)
+		const splitStrings = [
+			Array.from([0x63, 0x61, 0x66, 0xc3], (byte) => base[byte] ?? '').join(''),
+			Array.from([0xa9, 0x22], (byte) => base[byte] ?? '').join(''),
+			Array.from([0xe2, 0x82], (byte) => base[byte] ?? '').join(''),
+			Array.from([0xac, 0x22, 0x7d], (byte) => base[byte] ?? '').join(''),
+		]
+		const tokens = [...base, ...extraStrings, ...splitStrings, '<|im_end|>']
+		const eosId = tokens.length - 1
+		const types = tokens.map((_, index) =>
+			index === eosId ? TOKEN_TYPES.control : TOKEN_TYPES.normal,
+		)
+		const tokenizer = new Tokenizer({
+			tokens,
+			types,
+			merges: [],
+			patterns: [],
+			end: eosId,
+			ends: [eosId],
+		})
+		const vocab = tokens.length
+
+		const rootStringMask = new SchemaMask({
+			grammar: compileSchemaGrammar({ type: 'string' }),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const minStrMask = new SchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { s: { type: 'string', minLength: 2 } },
+				required: ['s'],
+				additionalProperties: false,
+			}),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const maxSmallMask = new SchemaMask({
+			grammar: compileSchemaGrammar({ type: 'string', minLength: 1, maxLength: 2 }),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const maxLargeMask = new SchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { s: { type: 'string', minLength: 1, maxLength: 32 } },
+				required: ['s'],
+				additionalProperties: false,
+			}),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const openObjMask = new SchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { k: { type: 'integer' } },
+				additionalProperties: { type: 'boolean' },
+			}),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const openAnyMask = new SchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				additionalProperties: true,
+			}),
+			tokenizer,
+			vocabulary: vocab,
+		})
+		const unionMask = new SchemaMask({
+			grammar: compileSchemaGrammar({
+				anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }],
+			}),
+			tokenizer,
+			vocabulary: vocab,
+		})
+
+		const cases: ReadonlyArray<readonly [string, SchemaMask, string]> = [
+			['root-open', rootStringMask, '"'],
+			['root-escape', rootStringMask, '"\\'],
+			['root-hex', rootStringMask, '"\\u00'],
+			['root-utf8', rootStringMask, '"caf'],
+			['min2-0', minStrMask, '{"s":"'],
+			['min2-1', minStrMask, '{"s":"a'],
+			['min2-2', minStrMask, '{"s":"🚀'],
+			['min2-3', minStrMask, '{"s":"ab'],
+			['max2-open', maxSmallMask, '"'],
+			['max2-1', maxSmallMask, '"a'],
+			['max2-2', maxSmallMask, '"🚀'],
+			['max32-open', maxLargeMask, '{"s":"'],
+			['max32-mid', maxLargeMask, `{"s":"${'x'.repeat(28)}`],
+			['openKey-obj', openObjMask, '{"'],
+			['openKey-prefix', openObjMask, '{"k'],
+			['openKey-afterColon', openObjMask, '{"k":'],
+			['openAny-key', openAnyMask, '{"extra'],
+			['union-root', unionMask, ''],
+			['union-str', unionMask, '"'],
+		]
+
+		const mismatches = cases.flatMap(([label, mask, prefix]) => {
+			const state = Array.from(UTF8_ENCODER.encode(prefix)).reduce(
+				(cur, byte) => mask.advance(cur, byte),
+				mask.clear(),
+			)
+			const packed = requireValue(mask.bitset(state, vocab), `${label} bitset`)
+			const oracle = Array.from(
+				{ length: vocab },
+				(_, id) => attempt(() => mask.advance(state, id)).success,
+			)
+			const got = Array.from(
+				{ length: vocab },
+				(_, id) => (((packed[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 1,
+			)
+			return JSON.stringify(got) === JSON.stringify(oracle) ? [] : [label]
+		})
+		expect(mismatches).toStrictEqual([])
+
+		const splitLeadState = Array.from([0x22, 0xe2]).reduce(
+			(cur, byte) => rootStringMask.advance(cur, byte),
+			rootStringMask.clear(),
+		)
+		const splitPacked = requireValue(rootStringMask.bitset(splitLeadState, vocab), 'split bitset')
+		const splitOracle = Array.from(
+			{ length: vocab },
+			(_, id) => attempt(() => rootStringMask.advance(splitLeadState, id)).success,
+		)
+		const splitGot = Array.from(
+			{ length: vocab },
+			(_, id) => (((splitPacked[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 1,
+		)
+		expect(splitGot).toStrictEqual(splitOracle)
+	})
+
+	it('shares bitmask and forced-token WeakMap caches across instances without cross-grammar or forced-false pollution', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const byteReads = { count: 0 }
+		const encodeReads = { count: 0 }
+		const trackedTokenizer: TokenizerInterface = Object.assign(
+			{
+				span: tokenizer.span,
+				...(tokenizer.template === undefined ? {} : { template: tokenizer.template }),
+				...(tokenizer.begin === undefined ? {} : { begin: tokenizer.begin }),
+				...(tokenizer.end === undefined ? {} : { end: tokenizer.end }),
+				ends: tokenizer.ends,
+				specials: tokenizer.specials,
+			},
+			{
+				encode: (text: string, options?: { readonly special?: boolean }) => {
+					encodeReads.count += 1
+					return tokenizer.encode(text, options)
+				},
+				decode: (tokens: readonly number[]) => tokenizer.decode(tokens),
+				bytes: (token: number) => {
+					byteReads.count += 1
+					return tokenizer.bytes(token)
+				},
+			},
+		)
+		const sharedGrammar = compileSchemaGrammar({
+			type: 'object',
+			properties: {
+				verdict: { enum: ['met', 'unmet'] },
+				note: { type: 'string' },
+			},
+			required: ['verdict', 'note'],
+			additionalProperties: false,
+		})
+		const altGrammar = compileSchemaGrammar({
+			type: 'array',
+			items: { type: 'boolean' },
+			minItems: 1,
+		})
+
+		const m1 = createSchemaMask({ grammar: sharedGrammar, tokenizer: trackedTokenizer, vocabulary })
+		const bytesAfterInit = byteReads.count
+		expect(bytesAfterInit).toBeGreaterThan(0)
+		const encodeBeforeForce = encodeReads.count
+		const forced1 = requireValue(m1.force(m1.clear()), 'm1 forced')
+		const encodeAfterForce1 = encodeReads.count
+		expect(encodeAfterForce1).toBeGreaterThan(encodeBeforeForce)
+
+		const bits1 = requireValue(m1.bitset(m1.clear(), vocabulary), 'm1 clear bitset')
+		const openNoteState = UTF8_ENCODER.encode('{"verdict":"met","note":"').reduce(
+			(st, byte) => m1.advance(st, byte),
+			m1.clear(),
+		)
+		const noteBits1 = requireValue(m1.bitset(openNoteState, vocabulary), 'm1 note bitset')
+
+		const m2 = createSchemaMask({ grammar: sharedGrammar, tokenizer: trackedTokenizer, vocabulary })
+		expect(byteReads.count).toBe(bytesAfterInit)
+		const encodeBeforeM2Force = encodeReads.count
+		expect(m2.force(m2.clear())).toStrictEqual(forced1)
+		expect(encodeReads.count).toBe(encodeBeforeM2Force)
+		const bits2 = requireValue(m2.bitset(m2.clear(), vocabulary), 'm2 clear bitset')
+		expect(Array.from(bits2)).toStrictEqual(Array.from(bits1))
+		expect(Array.from(requireValue(m2.bitset(openNoteState, vocabulary)))).toStrictEqual(
+			Array.from(noteBits1),
+		)
+
+		// Mutating caller bitset copies never corrupts shared cached entries.
+		bits1.fill(0)
+		expect(Array.from(requireValue(m2.bitset(m2.clear(), vocabulary)))).toStrictEqual(
+			Array.from(bits2),
+		)
+
+		// `forced: false` shares bitmasks without overwriting or disabling `forced: true` entries.
+		const m3 = createSchemaMask({
+			grammar: sharedGrammar,
+			tokenizer: trackedTokenizer,
+			vocabulary,
+			forced: false,
+		})
+		expect(m3.force(m3.clear())).toBeUndefined()
+		expect(m1.force(m1.clear())).toStrictEqual(forced1)
+		expect(m2.force(m2.clear())).toStrictEqual(forced1)
+		expect(Array.from(requireValue(m3.bitset(m3.clear(), vocabulary)))).toStrictEqual(
+			Array.from(bits2),
+		)
+
+		// An unindexed instance fails closed at vocabulary=0 without evicting `vocabulary` cache entries.
+		const m4 = createSchemaMask({ grammar: sharedGrammar, tokenizer: trackedTokenizer })
+		expect(m4.force(m4.clear())).toBeUndefined()
+		expect(m1.force(m1.clear())).toStrictEqual(forced1)
+		expect(Array.from(requireValue(m4.bitset(m4.clear(), vocabulary)))).toStrictEqual(
+			Array.from(bits2),
+		)
+		const encodeBeforeM4Force = encodeReads.count
+		expect(m4.force(m4.clear())).toStrictEqual(forced1)
+		expect(encodeReads.count).toBe(encodeBeforeM4Force)
+
+		// Distinct grammars remain isolated while still sharing the cached tokenizer vocabulary index.
+		const bytesBeforeAlt = byteReads.count
+		const altMask = createSchemaMask({
+			grammar: altGrammar,
+			tokenizer: trackedTokenizer,
+			vocabulary,
+		})
+		expect(byteReads.count).toBe(bytesBeforeAlt)
+		expect(altMask.force(altMask.clear())).toBeDefined()
+		expect(Array.from(requireValue(altMask.bitset(altMask.clear(), vocabulary)))).not.toStrictEqual(
+			Array.from(bits2),
+		)
+	})
 })
