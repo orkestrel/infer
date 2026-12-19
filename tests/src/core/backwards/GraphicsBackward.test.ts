@@ -33,7 +33,7 @@ import {
 	buildFixtureValues,
 	buildMoEBase,
 	buildTinyBase,
-	buildTokenizerJSON,
+	buildFixtureTokenizerJSON,
 	createBackboneOptions,
 	createValidatedMockDevice,
 	stageNothing,
@@ -360,7 +360,7 @@ describe('GraphicsBackward', () => {
 						}
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: hidden,
 					intermediate_size: ffn,
@@ -546,7 +546,7 @@ describe('GraphicsBackward', () => {
 						}
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: hidden,
 					intermediate_size: ffn,
@@ -697,7 +697,7 @@ describe('GraphicsBackward', () => {
 						}
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: hidden,
 					intermediate_size: ffn,
@@ -843,7 +843,7 @@ describe('GraphicsBackward', () => {
 						}
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: hidden,
 					intermediate_size: ffn,

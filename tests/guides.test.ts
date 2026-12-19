@@ -155,7 +155,7 @@ await new GuideCommand({
 		buildTinyChatBase,
 		buildTinyProjector,
 		buildTinyWeights,
-		buildTokenizerJSON,
+		buildFixtureTokenizerJSON,
 		createContext,
 		createRangeFetch,
 		encodeHandFloat64,
@@ -547,7 +547,7 @@ await new GuideCommand({
 					bytes: new Uint8Array(readTinyTensor(weights, name).buffer),
 				}))
 				const single = buildFixtureSafetensors(entries)
-				const tokenizer = buildTokenizerJSON()
+				const tokenizer = buildFixtureTokenizerJSON()
 				const config = buildConfigJSON(TINY_CONFIG)
 				writeFileSync(join(CHECKPOINT, 'model.safetensors'), single)
 				writeFileSync(join(CHECKPOINT, 'tokenizer.json'), tokenizer)

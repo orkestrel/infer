@@ -40,7 +40,7 @@ import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyUntiedBase,
-	buildTokenizerJSON,
+	buildFixtureTokenizerJSON,
 	createBackboneOptions,
 	pickKernelBackwardOptions,
 	runBackwardSteps,
@@ -846,7 +846,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					}
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: hidden,
 				intermediate_size: ffn,
@@ -927,7 +927,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 						}
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: geometry.hidden,
 					intermediate_size: geometry.ffn,
@@ -1825,7 +1825,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					}
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: head32Hidden,
 				intermediate_size: head32Ffn,
@@ -1958,7 +1958,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					}
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: hidden,
 				intermediate_size: ffn,
@@ -2354,7 +2354,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					}
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: hidden,
 				intermediate_size: ffn,
@@ -3079,7 +3079,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					return { name, dtype: 'F32', shape, bytes: new Uint8Array(vals.buffer) }
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: 64,
 				intermediate_size: 512,
@@ -3336,7 +3336,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					return { name, dtype: 'F32', shape, bytes: new Uint8Array(vals.buffer) }
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: 192,
 				intermediate_size: 512,
@@ -4600,7 +4600,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: hidden,
 					intermediate_size: ffn,
@@ -4760,7 +4760,7 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
 				}),
 			),
-			buildTokenizerJSON(),
+			buildFixtureTokenizerJSON(),
 			buildConfigJSON({
 				hidden_size: hidden,
 				intermediate_size: ffn,

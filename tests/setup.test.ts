@@ -99,7 +99,7 @@ import {
 	buildShardIndex,
 	buildShardNames,
 	buildShards,
-	buildTokenizerJSON,
+	buildFixtureTokenizerJSON,
 	encodeF16,
 	encodeFixtureValues,
 	FIXTURE_INV_FREQ,
@@ -687,7 +687,7 @@ describe('setup model fixtures', () => {
 		expect(
 			buildTokenizerMetadata([['tokenizer.ggml.merges', undefined]]).has('tokenizer.ggml.merges'),
 		).toBe(false)
-		expect(buildTokenizerJSON()).toContain('"individual_digits":true')
+		expect(buildFixtureTokenizerJSON()).toContain('"individual_digits":true')
 		expect(buildConfigJSON({ hidden_size: 16 })).toContain('"hidden_size":16')
 	})
 

@@ -729,7 +729,7 @@ import {
 	buildTinyChatBase,
 	buildTinyWeights,
 	buildTokenizerConfigJSON,
-	buildTokenizerJSON,
+	buildFixtureTokenizerJSON,
 	buildTokenizerMetadata,
 	CHAT_BASE_TEMPLATE,
 	COMPLETION_CASES,
@@ -2841,7 +2841,7 @@ describe('configToMetadata', () => {
 
 describe('tokenizerToMetadata', () => {
 	it('projects the vocabulary, its types, its merges, and the SmolLM pre-tokenizer', () => {
-		const metadata = tokenizerToMetadata(buildTokenizerJSON())
+		const metadata = tokenizerToMetadata(buildFixtureTokenizerJSON())
 		expect(metadata.get('tokenizer.ggml.model')).toStrictEqual({
 			encoding: 'string',
 			value: 'gpt2',
@@ -2880,7 +2880,7 @@ describe('tokenizerToMetadata', () => {
 
 	it('marks a non-special added token as defined', () => {
 		const metadata = tokenizerToMetadata(
-			buildTokenizerJSON({
+			buildFixtureTokenizerJSON({
 				added_tokens: [buildFixtureAdded({ special: false })],
 			}),
 		)
@@ -2959,7 +2959,7 @@ describe('tokenizerToMetadata', () => {
 			],
 		] as const) {
 			const metadata = tokenizerToMetadata(
-				buildTokenizerJSON({ post_processor: processor }),
+				buildFixtureTokenizerJSON({ post_processor: processor }),
 				buildTokenizerConfigJSON({ add_bos_token: asked }),
 			)
 			expect([processor, asked, metadata.get('tokenizer.ggml.add_bos_token')]).toStrictEqual([
@@ -3017,7 +3017,9 @@ describe('tokenizerToMetadata', () => {
 			})
 		}
 		for (const text of ['[]', 'not json']) {
-			expect(captureError(() => tokenizerToMetadata(buildTokenizerJSON(), text))).toMatchObject({
+			expect(
+				captureError(() => tokenizerToMetadata(buildFixtureTokenizerJSON(), text)),
+			).toMatchObject({
 				code: 'FORMAT',
 				context: { subject: 'tokenizer_config.json' },
 			})
@@ -3041,7 +3043,7 @@ describe('tokenizerToMetadata', () => {
 			{ added_tokens: ['x'] },
 		]
 		for (const changes of cases) {
-			expect(() => tokenizerToMetadata(buildTokenizerJSON(changes))).toThrow(
+			expect(() => tokenizerToMetadata(buildFixtureTokenizerJSON(changes))).toThrow(
 				expect.objectContaining({ code: 'FORMAT' }),
 			)
 		}
@@ -3066,7 +3068,7 @@ describe('tokenizerToMetadata', () => {
 		}
 		expect(readTokenizerPre({ pre_tokenizer: qwenPre })).toBe('qwen35')
 		const metadata = tokenizerToMetadata(
-			buildTokenizerJSON({
+			buildFixtureTokenizerJSON({
 				normalizer: { type: 'NFC' },
 				pre_tokenizer: qwenPre,
 			}),
@@ -3098,7 +3100,7 @@ describe('tokenizerToMetadata', () => {
 		])
 		expect(() =>
 			tokenizerToMetadata(
-				buildTokenizerJSON({ pre_tokenizer: qwenPre }),
+				buildFixtureTokenizerJSON({ pre_tokenizer: qwenPre }),
 				JSON.stringify({
 					added_tokens_decoder: {
 						0: { content: 'conflict', special: true },
@@ -3125,7 +3127,7 @@ describe('tokenizerToMetadata', () => {
 			tie_word_embeddings: true,
 		})
 		const { metadata: padded } = buildBaseMetadata(
-			buildTokenizerJSON({
+			buildFixtureTokenizerJSON({
 				normalizer: { type: 'NFC' },
 				pre_tokenizer: qwenPre,
 			}),
@@ -3140,14 +3142,15 @@ describe('tokenizerToMetadata', () => {
 		])
 		expect(
 			readMetadataStrings(
-				buildBaseMetadata(buildTokenizerJSON(), buildConfigJSON({ vocab_size: 266 })).metadata,
+				buildBaseMetadata(buildFixtureTokenizerJSON(), buildConfigJSON({ vocab_size: 266 }))
+					.metadata,
 				'tokenizer.ggml.tokens',
 			),
 		).toHaveLength(264)
 		expect(() =>
 			importBase(
 				buildFixtureCheckpoint(true),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({ vocab_size: 266 }),
 			),
 		).toThrow(expect.objectContaining({ code: 'FORMAT' }))
@@ -3156,12 +3159,16 @@ describe('tokenizerToMetadata', () => {
 
 describe('importBase', () => {
 	it('imports a tied checkpoint into a GGUF file the reader reads back', () => {
-		const base = importBase(buildFixtureCheckpoint(true), buildTokenizerJSON(), buildConfigJSON())
+		const base = importBase(
+			buildFixtureCheckpoint(true),
+			buildFixtureTokenizerJSON(),
+			buildConfigJSON(),
+		)
 		const header = readGGUFHeader(base)
 		expect(header.metadata).toStrictEqual(
 			new Map([
 				...configToMetadata(buildConfigJSON()),
-				...tokenizerToMetadata(buildTokenizerJSON()),
+				...tokenizerToMetadata(buildFixtureTokenizerJSON()),
 			]),
 		)
 		expect(header.tensors.map((tensor) => tensor.name)).toStrictEqual(FIXTURE_TARGETS)
@@ -3178,7 +3185,11 @@ describe('importBase', () => {
 		for (const format of ['F32', 'F16', 'BF16'] as const) {
 			const entries = buildFixtureEntries(format)
 			const source = new MemorySource(
-				importBase(buildFixtureSafetensors(entries), buildTokenizerJSON(), buildConfigJSON()),
+				importBase(
+					buildFixtureSafetensors(entries),
+					buildFixtureTokenizerJSON(),
+					buildConfigJSON(),
+				),
 			)
 			const header = await readGGUF(source)
 			const gains = header.tensors.filter((tensor) => tensor.dimensions.length === 1)
@@ -3214,7 +3225,7 @@ describe('importBase', () => {
 				bytes: encodeBF16(Array.from(readTinyTensor(weights, name))),
 			})),
 		)
-		const base = importBase(checkpoint, buildTokenizerJSON(), buildConfigJSON(TINY_CONFIG))
+		const base = importBase(checkpoint, buildFixtureTokenizerJSON(), buildConfigJSON(TINY_CONFIG))
 		const header = readGGUFHeader(base)
 		const gains = header.tensors.filter((tensor) => tensor.dimensions.length === 1)
 		expect(gains).toHaveLength(2 * TINY_ARCHITECTURE.layers + 1)
@@ -3302,10 +3313,10 @@ describe('importBase', () => {
 
 	it("imports a checkpoint without a tokenizer_config.json as before: config.json's ids, no template, nothing prepended", () => {
 		const weights = buildFixtureCheckpoint(true)
-		const base = importBase(weights, buildTokenizerJSON(), buildConfigJSON())
-		expect(importBase(weights, buildTokenizerJSON(), buildConfigJSON(), undefined)).toStrictEqual(
-			base,
-		)
+		const base = importBase(weights, buildFixtureTokenizerJSON(), buildConfigJSON())
+		expect(
+			importBase(weights, buildFixtureTokenizerJSON(), buildConfigJSON(), undefined),
+		).toStrictEqual(base)
 		const { metadata } = readGGUFHeader(base)
 		expect(readMetadataInteger(metadata, 'tokenizer.ggml.bos_token_id')).toBe(0)
 		expect(readMetadataInteger(metadata, 'tokenizer.ggml.eos_token_id')).toBe(0)
@@ -3318,9 +3329,9 @@ describe('importBase', () => {
 			expect([key, metadata.has(key)]).toStrictEqual([key, false])
 		}
 		const settings = buildTokenizerConfigJSON()
-		expect(importBase(weights, buildTokenizerJSON(), buildConfigJSON(), settings)).toStrictEqual(
-			base,
-		)
+		expect(
+			importBase(weights, buildFixtureTokenizerJSON(), buildConfigJSON(), settings),
+		).toStrictEqual(base)
 	})
 
 	it('refuses a special id past the vocabulary, and add_bos_token with no beginning-of-sequence id, with FORMAT', () => {
@@ -3339,7 +3350,7 @@ describe('importBase', () => {
 			],
 		] as const) {
 			expect(
-				captureError(() => importBase(weights, buildTokenizerJSON(), config, settings)),
+				captureError(() => importBase(weights, buildFixtureTokenizerJSON(), config, settings)),
 			).toMatchObject({
 				code: 'FORMAT',
 				context: { key },
@@ -3349,7 +3360,7 @@ describe('importBase', () => {
 		expect(() =>
 			importBase(
 				weights,
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({ bos_token_id: undefined }),
 				buildTokenizerConfigJSON({ add_bos_token: true }),
 			),
@@ -3357,7 +3368,11 @@ describe('importBase', () => {
 	})
 
 	it('keeps every value, reordering only the query and key rows into interleaved heads', async () => {
-		const base = importBase(buildFixtureCheckpoint(true), buildTokenizerJSON(), buildConfigJSON())
+		const base = importBase(
+			buildFixtureCheckpoint(true),
+			buildFixtureTokenizerJSON(),
+			buildConfigJSON(),
+		)
 		const source = new MemorySource(base)
 		const header = await readGGUF(source)
 		const orders = new Map([
@@ -3384,7 +3399,7 @@ describe('importBase', () => {
 			const header = readGGUFHeader(
 				importBase(
 					buildFixtureCheckpoint(false),
-					buildTokenizerJSON(),
+					buildFixtureTokenizerJSON(),
 					buildConfigJSON({ tie_word_embeddings: tie }),
 				),
 			)
@@ -3396,7 +3411,7 @@ describe('importBase', () => {
 	})
 
 	it('refuses a checkpoint that lacks a tensor, holds an unmapped one, or disagrees with the configuration, naming the tensor', () => {
-		const tokenizer = buildTokenizerJSON()
+		const tokenizer = buildFixtureTokenizerJSON()
 		const config = buildConfigJSON()
 		const extra = buildFixtureSafetensors([
 			...FIXTURE_TENSORS.map(([name, shape]) => ({
@@ -3499,7 +3514,7 @@ describe('importBase', () => {
 			const error = captureError(() =>
 				importBase(
 					buildFixtureCheckpoint(true),
-					buildTokenizerJSON(),
+					buildFixtureTokenizerJSON(),
 					buildConfigJSON({ num_hidden_layers: layers }),
 				),
 			)
@@ -3515,7 +3530,11 @@ describe('importBase', () => {
 				message: expect.stringContaining(String(layers)),
 			})
 		}
-		const base = importBase(buildFixtureCheckpoint(true), buildTokenizerJSON(), buildConfigJSON())
+		const base = importBase(
+			buildFixtureCheckpoint(true),
+			buildFixtureTokenizerJSON(),
+			buildConfigJSON(),
+		)
 		expect(readArchitecture(readGGUFHeader(base).metadata).layers).toBe(1)
 	})
 
@@ -3523,7 +3542,7 @@ describe('importBase', () => {
 		const error = captureError(() =>
 			importBase(
 				buildFixtureCheckpoint(true),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({ intermediate_size: 45_000_000 }),
 			),
 		)
@@ -3764,7 +3783,7 @@ describe('matchesElements', () => {
 })
 
 describe('helpers checkpoint interop', () => {
-	const tokenizer = buildTokenizerJSON()
+	const tokenizer = buildFixtureTokenizerJSON()
 	const formats = ['F32', 'F16', 'BF16'] as const
 
 	it('imports one file and its 2-shard, 3-shard, and single-shard forms to the same bytes, in each format, tied and untied', () => {
@@ -4299,7 +4318,7 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 	})
 
 	it('streams Llama checkpoints byte-for-byte with importBase and importShards at small chunk sizes', async () => {
-		const tokenizer = buildTokenizerJSON()
+		const tokenizer = buildFixtureTokenizerJSON()
 		for (const format of ['F32', 'F16', 'BF16'] as const) {
 			for (const tied of [true, false]) {
 				const config = buildConfigJSON({ tie_word_embeddings: tied })
@@ -4453,7 +4472,7 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 			Array.fromAsync(
 				streamBase({
 					source: { layout: 'single', weights: shortTensor },
-					tokenizer: buildTokenizerJSON(),
+					tokenizer: buildFixtureTokenizerJSON(),
 					config: buildConfigJSON(),
 					chunk: 64,
 				}),
@@ -4483,7 +4502,7 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 			Array.fromAsync(
 				streamBase({
 					source: { layout: 'single', weights: tiedSameShort },
-					tokenizer: buildTokenizerJSON(),
+					tokenizer: buildFixtureTokenizerJSON(),
 					config: buildConfigJSON({ tie_word_embeddings: true }),
 					chunk: 64,
 				}),
@@ -4509,7 +4528,7 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 			Array.fromAsync(
 				streamBase({
 					source: { layout: 'single', weights: tiedCrossShort },
-					tokenizer: buildTokenizerJSON(),
+					tokenizer: buildFixtureTokenizerJSON(),
 					config: buildConfigJSON({ tie_word_embeddings: true }),
 					chunk: 64,
 				}),
@@ -4521,7 +4540,7 @@ describe('Qwen3.5 & streamBase import helpers', () => {
 		const seenProgress: Array<readonly [number, number]> = []
 		const firstGenerator = streamBase({
 			source: { layout: 'single', weights: backing },
-			tokenizer: buildTokenizerJSON(),
+			tokenizer: buildFixtureTokenizerJSON(),
 			config: buildConfigJSON(),
 			chunk: 64,
 			progress: (bytes, size) => seenProgress.push([bytes, size]),
@@ -4771,7 +4790,7 @@ describe('quantization encoders, quantizeBase, and streamQuantizedBase', () => {
 			num_key_value_heads: 2,
 			head_dim: 64,
 		})
-		const tokenizer = buildTokenizerJSON()
+		const tokenizer = buildFixtureTokenizerJSON()
 		const architecture = {
 			...SMOLLM_ARCHITECTURE,
 			family: 'llama' as const,

@@ -1115,7 +1115,7 @@ export function buildSafetensorsHeader(text: string): Uint8Array<ArrayBuffer> {
  * @param changes - The top-level members to replace
  * @returns The JSON text
  */
-export function buildTokenizerJSON(changes: Readonly<Record<string, unknown>> = {}): string {
+export function buildFixtureTokenizerJSON(changes: Readonly<Record<string, unknown>> = {}): string {
 	return JSON.stringify({
 		version: '1.0',
 		truncation: null,
@@ -1734,7 +1734,7 @@ export function buildTokenizerConfigJSON(changes: Readonly<Record<string, unknow
  * @returns The JSON text
  */
 export function buildChatBaseTokenizerJSON(): string {
-	return buildTokenizerJSON({
+	return buildFixtureTokenizerJSON({
 		added_tokens: [
 			buildFixtureAdded(),
 			buildFixtureAdded({ id: 264, content: '<|im_start|>' }),
@@ -4873,7 +4873,7 @@ export function buildTinyBase(): Uint8Array<ArrayBuffer> {
 				bytes: new Uint8Array(readTinyTensor(weights, name).buffer),
 			})),
 		),
-		buildTokenizerJSON(),
+		buildFixtureTokenizerJSON(),
 		buildConfigJSON(TINY_CONFIG),
 	)
 }
@@ -5001,7 +5001,7 @@ export function buildCompressedBase(plan: typeof COMPRESSED_PLAN = COMPRESSED_PL
 				requireValue(values.get(tensor.name), `the fixture holds ${tensor.name}`).buffer,
 			),
 		})),
-		buildTokenizerJSON(),
+		buildFixtureTokenizerJSON(),
 		buildConfigJSON(COMPRESSED_CONFIG),
 	)
 	const header = readGGUFHeader(twin)
@@ -20076,7 +20076,10 @@ export async function buildTinyHybridSafetensors(
 			{ type: 'ByteLevel', add_prefix_space: false, use_regex: false },
 		],
 	}
-	const tokenizer = buildTokenizerJSON({ normalizer: { type: 'NFC' }, pre_tokenizer: qwenPre })
+	const tokenizer = buildFixtureTokenizerJSON({
+		normalizer: { type: 'NFC' },
+		pre_tokenizer: qwenPre,
+	})
 	const config = JSON.stringify({
 		model_type: 'qwen3_5',
 		tie_word_embeddings: true,
@@ -24434,7 +24437,7 @@ export function buildQ8SlotTestBase(
 				return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
 			}),
 		),
-		buildTokenizerJSON(),
+		buildFixtureTokenizerJSON(),
 		buildConfigJSON({
 			hidden_size: hidden,
 			intermediate_size: ffn,

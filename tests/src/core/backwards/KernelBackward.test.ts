@@ -34,7 +34,7 @@ import {
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyUntiedBase,
-	buildTokenizerJSON,
+	buildFixtureTokenizerJSON,
 	checkKernelFiniteDiff,
 	createBackboneOptions,
 	createConfiguredBackward,
@@ -1632,7 +1632,7 @@ describe('KernelBackward', () => {
 						return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
 					}),
 				),
-				buildTokenizerJSON(),
+				buildFixtureTokenizerJSON(),
 				buildConfigJSON({
 					hidden_size: hidden,
 					intermediate_size: ffn,
@@ -1733,7 +1733,7 @@ describe('KernelBackward', () => {
 							return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
 						}),
 					),
-					buildTokenizerJSON({ model: buildFixtureModel({}, extraVocab) }),
+					buildFixtureTokenizerJSON({ model: buildFixtureModel({}, extraVocab) }),
 					buildConfigJSON({
 						hidden_size: hidden,
 						intermediate_size: ffn,

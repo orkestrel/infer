@@ -80,7 +80,7 @@ import {
 	buildTinyChatBase,
 	buildTinyHybridBase,
 	buildTinyWeights,
-	buildTokenizerJSON,
+	buildFixtureTokenizerJSON,
 	collectGeneration,
 	computeHybridLogits,
 	HYBRID_ABORT_MULTIPLY,
@@ -121,12 +121,12 @@ const STATES: ReadonlyArray<readonly number[]> = [
 // The importer fixture's 8-wide, 1-block decoder, with its output projection tied and untied.
 const TIED = importBase(
 	buildFixtureSafetensors(buildFixtureEntries('F32')),
-	buildTokenizerJSON(),
+	buildFixtureTokenizerJSON(),
 	buildConfigJSON({ tie_word_embeddings: true }),
 )
 const UNTIED = importBase(
 	buildFixtureSafetensors([...buildFixtureEntries('F32'), buildFixtureOutput('F32')]),
-	buildTokenizerJSON(),
+	buildFixtureTokenizerJSON(),
 	buildConfigJSON({ tie_word_embeddings: false }),
 )
 // Each family names its base and its limit, for the deferred execution proof.
