@@ -62,7 +62,7 @@
 		"check:src:core": "tsc --noEmit -p configs/src/tsconfig.core.json",
 		"check:src:browser": "tsc --noEmit -p configs/src/tsconfig.browser.json",
 		"check:src:server": "tsc --noEmit -p configs/src/tsconfig.server.json",
-		"test": "npm run test:src && npm run test:policy && npm run test:config && npm run test:setup && npm run test:setup:browser && npm run test:guides",
+		"test": "npm run test:src && npm run test:policy && npm run test:config && npm run test:setup && npm run test:setup:browser && npm run test:guides && npm run test:tree",
 		"test:src": "vitest run --config vite.config.ts --no-cache --project src:core --project src:browser --project src:server",
 		"test:src:core": "vitest run --config vite.config.ts --no-cache --project src:core",
 		"test:src:browser": "vitest run --config vite.config.ts --no-cache --project src:browser",
@@ -84,7 +84,8 @@
 		"test:service:ollama": "vitest run --config vite.config.ts --no-cache --project service:ollama",
 		"test:studies": "vitest run --config vite.config.ts --no-cache --project studies",
 		"test:guides": "node --experimental-strip-types tests/guides.test.ts",
-		"test:setup:browser": "vitest run --config vite.config.ts --no-cache --project setup:browser"
+		"test:setup:browser": "vitest run --config vite.config.ts --no-cache --project setup:browser",
+		"test:tree": "vitest run --config vite.config.ts --no-cache --project tree"
 	},
 	"dependencies": {
 		"@orkestrel/agent": "^0.0.63",
@@ -109,12 +110,13 @@
 		"@orkestrel/process": "^0.0.27",
 		"@orkestrel/scaffold": "^0.0.170",
 		"@orkestrel/study": "^0.0.43",
-		"@orkestrel/test": "^0.0.61",
+		"@orkestrel/test": "^0.0.62",
 		"@types/node": "^26.6.12",
 		"@vitest/browser-playwright": "^5.1.2",
 		"oxfmt": "^0.83.0",
 		"oxlint": "1.96.0",
 		"playwright": "^1.66.1",
+		"tla": "0.0.22",
 		"typescript": "^7.1.2",
 		"vite": "^8.4.4",
 		"vitest": "^5.1.2"

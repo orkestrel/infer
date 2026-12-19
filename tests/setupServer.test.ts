@@ -58,6 +58,8 @@ import {
 	PROVIDER_MATRIX_SPOKEN,
 	QWEN35_PARSER_MATRIX_EVENTS,
 	QWEN35_PARSER_MATRIX_SPOKEN,
+	TLA_CASES,
+	TLA_FIXTURES_DIRECTORY,
 	QWEN35_PARSER_MATRIX_STATES,
 	readBackboneMatrix,
 	readInstalledForward,
@@ -625,5 +627,21 @@ describe('createSlotRecordingBackbone, observeAdaptCache, runBackboneMatrixCell,
 			'',
 		)
 		expect(providerCell.subject).toStrictEqual({ mode: 'template', request: 'plain' })
+	})
+
+	it('declares all 13 sorted TLA-ts cases matching the fixtures directory', () => {
+		const names = TLA_CASES.map((entry) => entry.name)
+		expect(names).toHaveLength(13)
+		expect(names).toStrictEqual(
+			[...names].toSorted((left, right) => left.localeCompare(right, 'en')),
+		)
+		expect(new Set(names).size).toBe(13)
+		expect(
+			readdirSync(TLA_FIXTURES_DIRECTORY).filter((file) => file.endsWith('.tla.ts')),
+		).toHaveLength(13)
+		for (const entry of TLA_CASES) {
+			expect(entry.subjects.length).toBeGreaterThan(0)
+			expect(entry.controls.length).toBeGreaterThan(0)
+		}
 	})
 })

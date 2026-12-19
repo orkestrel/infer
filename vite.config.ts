@@ -387,6 +387,22 @@ export function guides(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
+export function tree(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'tree', color: 'magenta' },
+			include: ['tests/tree.test.ts'],
+			setupFiles: ['./tests/setup.ts', './tests/setupServer.ts'],
+			pool: 'threads',
+			isolate: false,
+			environment: 'node',
+			browser: { enabled: false },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
 // The caller prepares each live external service before its project. `tests/setupServices.ts`
 // verifies readiness, `tests/setup<Service>.ts` adds one service's own setup where the file
 // exists, and no service project runs in `npm test`, because a real service answers it.
@@ -528,6 +544,7 @@ export default defineConfig({
 			setup,
 			setupBrowser,
 			guides,
+			tree,
 			serviceLlamacpp,
 			serviceOllama,
 			studies,

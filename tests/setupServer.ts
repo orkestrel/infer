@@ -16,7 +16,7 @@ import type {
 } from '@src/core'
 import type { Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
 import type { ThreadBackwardInput, ThreadForwardInput } from '@src/server'
-import type { Matrix, MatrixCase, MatrixValue, RecorderInterface } from '@orkestrel/test'
+import type { Matrix, MatrixCase, MatrixValue, RecorderInterface, TLACase } from '@orkestrel/test'
 import type { LoopbackInterface } from '@orkestrel/test/server'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { MessagePort } from 'node:worker_threads'
@@ -2224,3 +2224,333 @@ export function runQwen35ParserMatrixCell(
 		}
 	}
 }
+
+/** Holds the directory storing tracked TLA-ts concurrency specifications. */
+export const TLA_FIXTURES_DIRECTORY = join(WORKSPACE_ROOT, 'tests', 'fixtures', 'tla')
+
+/** Lists every tracked TLA-ts specification contract, state ceiling, and red control mutant. */
+export const TLA_CASES: readonly TLACase[] = Object.freeze([
+	{
+		name: 'backbonePool',
+		subjects: ['src/core/pools/BackbonePool.ts'],
+		contract: 'src/core/pools/BackbonePool.ts',
+		deadlock: false,
+		invariants: ['noDuplicateSlot', 'slotConservation', 'disposedWhileLeasedOnlyAfterPoolDestroy'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noDuplicateSlot',
+				from: 'if (state.slot0Free) {\n\t\tstate.slot0Free = false\n\t} else if (state.slot1Free) {',
+				to: 'if (false) {\n\t\tstate.slot0Free = false\n\t} else if (false) {',
+			},
+			{
+				target: 'slotConservation',
+				from: "state.firstHeld = false\n\t\tif (member === 'm0') {",
+				to: "state.firstHeld = true\n\t\tif (member === 'm0') {",
+			},
+			{
+				target: 'disposedWhileLeasedOnlyAfterPoolDestroy',
+				from: "if (state.m0State === 'leased') state.disposedWhileGenerating = true",
+				to: "if (state.m0State === 'leased') {\n\t\tstate.disposedWhileGenerating = true\n\t\tstate.poolDestroyed = false\n\t}",
+			},
+		],
+	},
+	{
+		name: 'batchSchedulerFence',
+		subjects: ['src/core/schedulers/BatchScheduler.ts'],
+		deadlock: false,
+		invariants: ['noActiveDuringAdapterSwitch', 'fencedWhileAdaptPending', 'cleanAfterDestroy'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noActiveDuringAdapterSwitch',
+				from: 'if (state.fenceCount === 0) {',
+				to: 'if (state.fenceCount >= 0) {',
+			},
+			{
+				target: 'fencedWhileAdaptPending',
+				from: "if (state.a1 !== 'draining') return\n\t\tstate.a1 = 'aborted'\n\t\tstate.fenceCount -= 1",
+				to: "if (state.a1 !== 'draining') return\n\t\tstate.a1 = 'aborted'\n\t\tstate.fenceCount = 0",
+			},
+			{
+				target: 'cleanAfterDestroy',
+				from: "if (state.j1 === 'active') state.j1 = 'cancelled'\n\tif (state.j2 === 'active') state.j2 = 'cancelled'",
+				to: '// mutant: leak active jobs across destroyFinish',
+			},
+		],
+	},
+	{
+		name: 'batchSchedulerPages',
+		subjects: ['src/core/schedulers/BatchScheduler.ts'],
+		deadlock: false,
+		invariants: [
+			'refcountMatchesLiveRefs',
+			'noCowViolation',
+			'noUseAfterFreeOrDoubleFree',
+			'noPageLeakWhenIdle',
+		],
+		states: 5000,
+		controls: [
+			{
+				target: 'refcountMatchesLiveRefs',
+				from: 'retainPage(state.prefPage)\n\t\tstate.slotPage[s] = state.prefPage',
+				to: 'state.slotPage[s] = state.prefPage',
+			},
+			{
+				target: 'noCowViolation',
+				from: 'if (state.slotNeedsWrite[s] && (state.pageRefs[p] ?? 0) > 1) {',
+				to: 'if (state.slotNeedsWrite[s] && (state.pageRefs[p] ?? 0) > 99) {',
+			},
+			{
+				target: 'noUseAfterFreeOrDoubleFree',
+				from: 'if (state.prefPage !== -1) {\n\t\t\t\treleasePage(state.prefPage)\n\t\t\t}\n\t\t\tstate.prefPage = p',
+				to: 'if (state.prefPage !== -1) {\n\t\t\t\treleasePage(state.prefPage)\n\t\t\t\treleasePage(state.prefPage)\n\t\t\t}\n\t\t\tstate.prefPage = p',
+			},
+			{
+				target: 'noPageLeakWhenIdle',
+				from: 'if (finishThis) {\n\t\t\tstate.slotPage[s] = -1\n\t\t\tstate.slotTag[s] = 0\n\t\t\tstate.slotNeedsWrite[s] = false\n\t\t\treleasePage(p)\n\t\t}',
+				to: 'if (finishThis) {\n\t\t\tstate.slotPage[s] = -1\n\t\t\tstate.slotTag[s] = 0\n\t\t\tstate.slotNeedsWrite[s] = false\n\t\t}',
+			},
+		],
+	},
+	{
+		name: 'batchSchedulerPrefixes',
+		subjects: ['src/core/schedulers/BatchScheduler.ts'],
+		deadlock: false,
+		invariants: [
+			'refcountMatchesPrefixNodes',
+			'deltaCountWithinCap',
+			'noOrphanNonDeltaLeaf',
+			'noPageLeakWhenCleared',
+		],
+		states: 5000,
+		controls: [
+			{
+				target: 'refcountMatchesPrefixNodes',
+				from: 'release(orphan === 0 ? 0 : orphan === 1 ? 1 : 2)',
+				to: '// mutant: skip releasing orphan page',
+			},
+			{
+				target: 'deltaCountWithinCap',
+				from: 'if (step < 0 || countDeltas() <= 1) break',
+				to: 'if (step >= 0 || countDeltas() <= 1) break',
+			},
+			{
+				target: 'noOrphanNonDeltaLeaf',
+				from: 'const orphan = [0, 1, 2].find(',
+				to: 'const orphan = ([] as number[]).find(',
+			},
+			{
+				target: 'noPageLeakWhenCleared',
+				from: 'state.orderSeq = 0',
+				to: 'state.pageAllocated[0] = true\n\tstate.orderSeq = 0',
+			},
+		],
+	},
+	{
+		name: 'grammarCache',
+		subjects: ['src/core/compilers.ts', 'src/core/chats/ChatTemplate.ts'],
+		deadlock: false,
+		invariants: ['lruBoundsRespected'],
+		states: 5000,
+		controls: [
+			{
+				target: 'lruBoundsRespected',
+				from: 'if (state.lruKeys[target] !== 0) {\n\t\tstate.lruSize -= 1\n\t}',
+				to: '// mutant: forget to decrement lruSize on eviction',
+			},
+		],
+	},
+	{
+		name: 'inferProviderStream',
+		subjects: [
+			'src/core/providers/InferProvider.ts',
+			'src/core/pools/BackbonePool.ts',
+			'src/core/schedulers/BatchScheduler.ts',
+		],
+		deadlock: false,
+		invariants: ['leaseReleasedWhenStreamSettled', 'poolCapacityRespected'],
+		states: 5000,
+		controls: [
+			{
+				target: 'leaseReleasedWhenStreamSettled',
+				from: "function closeInFinally(outcome: 'done' | 'failed'): void {\n\tstate.genState = 'closed'\n\tstate.leasedSlots -= 1\n\tstate.streamPhase = outcome\n}",
+				to: "function closeInFinally(outcome: 'done' | 'failed'): void {\n\tstate.streamPhase = outcome\n}",
+			},
+			{
+				target: 'poolCapacityRespected',
+				from: 'state.leasedSlots += 1',
+				to: 'state.leasedSlots += POOL_SLOTS + 1',
+			},
+		],
+	},
+	{
+		name: 'inferProviderTokenizer',
+		subjects: ['src/core/providers/InferProvider.ts'],
+		deadlock: false,
+		invariants: ['noStaleTokenizerCache'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noStaleTokenizerCache',
+				from: "state.maskCacheTok = 'none'",
+				to: '// mutant: forget to invalidate maskCacheTok',
+			},
+		],
+	},
+	{
+		name: 'portForwardAdapt',
+		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
+		deadlock: false,
+		invariants: ['noSilentZeroPageRead', 'noSilentZeroDeltaRead', 'deltaBijection'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noSilentZeroPageRead',
+				from: 'if (state.clientEpoch === epoch) {\n\t\tstate.clientPage = true',
+				to: 'if (state.clientEpoch >= 0) {\n\t\tstate.clientPage = true',
+			},
+			{
+				target: 'noSilentZeroDeltaRead',
+				from: "const sendDelta = pastPos && state.clientDelta !== 'known'",
+				to: 'const sendDelta = false',
+			},
+			{
+				target: 'deltaBijection',
+				from: "state.clientDelta = 'none'\n\tstate.clientDeltaState = false",
+				to: "state.clientDelta = 'none'",
+			},
+		],
+	},
+	{
+		name: 'portForwardDestroy',
+		subjects: ['src/core/forwards/PortForward.ts'],
+		deadlock: false,
+		invariants: ['noValueAfterDestroy', 'noCacheMutationAfterDestroy'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noValueAfterDestroy',
+				from: "if (!state.clientDestroyed) {\n\t\t\tstate.callPhase = 'settledValue'\n\t\t} else {",
+				to: "if (false) {\n\t\t\tstate.callPhase = 'settledValue'\n\t\t} else {",
+			},
+			{
+				target: 'noCacheMutationAfterDestroy',
+				from: "\t\tstate.callPhase === 'sent' ||\n\t\tstate.callPhase === 'workerRepliedValue' ||\n\t\tstate.callPhase === 'workerRepliedFault'\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function clientDeliverReply",
+				to: "\t\tfalse\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function clientDeliverReply",
+			},
+		],
+	},
+	{
+		name: 'portForwardEviction',
+		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
+		deadlock: false,
+		invariants: ['noSilentZeroPageRead', 'clientPagesSubsetOfWorkerPages'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noSilentZeroPageRead',
+				from: 'const sendBuf = pastPos && !state.clientPages[p]',
+				to: 'const sendBuf = false',
+			},
+			{
+				target: 'clientPagesSubsetOfWorkerPages',
+				from: 'if (orderSize(state.clientOrder) > PAGE_LIMIT) {',
+				to: 'if (orderSize(state.clientOrder) > PAGE_LIMIT + 9) {',
+			},
+		],
+	},
+	{
+		name: 'schemaMaskCache',
+		subjects: ['src/core/masks/SchemaMask.ts'],
+		deadlock: false,
+		invariants: ['schemaMaskCacheCoherent'],
+		states: 5000,
+		controls: [
+			{
+				target: 'schemaMaskCacheCoherent',
+				from: 'state.boundSlot = 32',
+				to: '// mutant: keep #forced bound to unindexed vocab=0 slot',
+			},
+			{
+				target: 'schemaMaskCacheCoherent',
+				from: 'const UNFORCED_ENABLED = false',
+				to: 'const UNFORCED_ENABLED = true',
+			},
+		],
+	},
+	{
+		name: 'threadExecutorRing',
+		subjects: ['src/core/executors/ThreadExecutor.ts', 'src/core/constants.ts'],
+		deadlock: true,
+		invariants: [
+			'noProgressOverwriteAfterAbort',
+			'noCrossDispatchInterference',
+			'arrivedBounded',
+			'doneBounded',
+			'noWorkerExecutesAfterAbort',
+		],
+		states: 5000,
+		controls: [
+			{
+				target: 'noProgressOverwriteAfterAbort',
+				from: 'if (state.abortFlag !== 0 || state.progress !== expected) return',
+				to: 'if (state.progress !== expected && state.progress !== -1) return',
+			},
+			{
+				target: 'noCrossDispatchInterference',
+				from: "if (state.mainPhase !== 'ringReturned') return",
+				to: "if (state.mainPhase !== 'ringWait1' && state.mainPhase !== 'ringReturned') return",
+			},
+			{
+				target: 'arrivedBounded',
+				from: "if (state.arrived === 3) {\n\t\tstate.arrived = 0\n\t\trecordProgress(0, 1)\n\t}\n\tstate.mainPhase = 'ringWait1'",
+				to: "state.arrived += 3\n\tstate.mainPhase = 'ringWait1'",
+			},
+			{
+				target: 'doneBounded',
+				from: "state.done = 0\n\tstate.mainPhase = 'd2Started'",
+				to: "state.done = 2\n\tstate.mainPhase = 'd2Started'",
+			},
+			{
+				target: 'noWorkerExecutesAfterAbort',
+				from: "export function w0Enter0(): void {\n\tif (state.w0Phase !== 'wait0') return\n\tif (state.progress < 0 || state.abortFlag !== 0) {\n\t\tstate.w0Phase = 'done'\n\t\treturn\n\t}\n\tif (state.progress === 0) {",
+				to: "export function w0Enter0(): void {\n\tif (state.w0Phase !== 'wait0') return\n\tif (state.progress === 0 || state.abortFlag !== 0) {",
+			},
+			{
+				target: 'deadlock',
+				from: 'state.idleFlip = !state.idleFlip',
+				to: '// mutant: remove terminal stuttering',
+			},
+		],
+	},
+	{
+		name: 'threadExecutorWake',
+		subjects: ['src/core/executors/ThreadExecutor.ts', 'src/core/constants.ts'],
+		deadlock: true,
+		invariants: ['noUninvitedWorkerExecution', 'noPrematureDone', 'doneBounded'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noUninvitedWorkerExecution',
+				from: "state.mainPhase = state.activeTarget === 2 ? 'writingWake1' : 'checkingSleepers'",
+				to: "state.mainPhase = 'writingWake1'",
+			},
+			{
+				target: 'noPrematureDone',
+				from: "if (state.mainPhase !== 'settling' || state.done < state.activeTarget) return",
+				to: "if (state.mainPhase !== 'settling') return",
+			},
+			{
+				target: 'doneBounded',
+				from: "state.done += 1\n\t\tstate.w0Phase = 'loopCheck'",
+				to: "state.done += 3\n\t\tstate.w0Phase = 'loopCheck'",
+			},
+			{
+				target: 'deadlock',
+				from: 'state.idleFlip = !state.idleFlip',
+				to: '// mutant: remove terminal stuttering',
+			},
+		],
+	},
+])
