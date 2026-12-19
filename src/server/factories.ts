@@ -58,7 +58,7 @@ import {
 } from '@src/core'
 import { once } from 'node:events'
 import { stat } from 'node:fs/promises'
-import { MessageChannel, Worker } from 'node:worker_threads'
+import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads'
 import { BACKWARD_BOOTSTRAP, FORWARD_BOOTSTRAP } from './constants.js'
 import { BackwardWorker } from './backwards/BackwardWorker.js'
 import { ThreadBackward } from './backwards/ThreadBackward.js'
@@ -349,6 +349,15 @@ export async function createThreadForward(
 					)
 				}),
 				once(worker, 'exit', { signal: scope }).then((codes: readonly unknown[]) => {
+					const pending = receiveMessageOnPort(channel.port1)
+					if (
+						pending !== undefined &&
+						isRecord(pending.message) &&
+						isRecord(pending.message['error']) &&
+						isString(pending.message['error']['message'])
+					) {
+						return [pending.message]
+					}
 					throw new InferError(
 						`The forward worker exited with code ${String(codes[0])} before it reported ready.`,
 						{ code: 'THREAD', context: { exit: codes[0] } },

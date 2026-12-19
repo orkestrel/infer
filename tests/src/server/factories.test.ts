@@ -205,6 +205,28 @@ describe('createThreadForward', { timeout: 30_000 }, () => {
 		).rejects.toMatchObject({ code: 'THREAD', message: expect.stringContaining('address option') })
 	})
 
+	it('keeps the bootstrap fault when the worker exits before the channel delivers its message', async () => {
+		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
+		const executor = createThreadExecutor(createNodeThreadHost({ size: 1 }))
+		const { backbone, options } = await loadRecordedBackbone(base, {
+			limit,
+			executor,
+			forward: (forwardOptions) =>
+				Promise.resolve(createKernelForward({ ...forwardOptions, executor })),
+		})
+		onTestFinished(() => backbone.destroy())
+		const pending = createThreadForward({
+			context: options.context,
+			weights: options.weights,
+			address: FORWARD_EMPTY_ENTRY,
+		})
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
+		await expect(pending).rejects.toMatchObject({
+			code: 'THREAD',
+			message: expect.stringContaining('address option'),
+		})
+	})
+
 	it("creates a thread forward over the fixture entry that predicts the serial CPU half's bits", async () => {
 		const [, base, limit] = requireValue(LLAMA, 'the Llama base')
 		const { backbone, options } = await loadThreadBackbone(base, limit)
