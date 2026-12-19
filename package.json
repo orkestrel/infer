@@ -88,7 +88,7 @@
 		"test:tree": "vitest run --config vite.config.ts --no-cache --project tree"
 	},
 	"dependencies": {
-		"@orkestrel/agent": "^0.0.63",
+		"@orkestrel/agent": "^0.0.64",
 		"@orkestrel/codec": "^0.0.19",
 		"@orkestrel/contract": "^0.0.31",
 		"@orkestrel/emitter": "^0.0.23",
