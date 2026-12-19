@@ -12,6 +12,7 @@ import {
 	isInferError,
 	KERNEL_PROGRAM,
 	InferError,
+	RING_SLOTS,
 	SerialExecutor,
 	THREAD_OPCODES,
 	THREAD_TIMEOUT,
@@ -1481,6 +1482,77 @@ describe('NodeThreadHost', () => {
 		expect(captureError(() => executor.execute())).toBe(fault)
 		Atomics.store(words, 0, 1)
 		Atomics.notify(words, 0)
+		await expect(executor.destroy()).resolves.toBeUndefined()
+	})
+
+	it('keeps ring progress negative after a timeout abort when a late worker arrives at the command barrier', async () => {
+		const realHost = new NodeThreadHost({ size: 2, timeout: 10_000 })
+		const context = {
+			...createContext({ shared: true }),
+			module: new WebAssembly.Module(STALL_RING_BYTES),
+		}
+		const words = new Int32Array(context.memory.buffer)
+		Atomics.store(words, 0, 0)
+		const shift = { ms: 0 }
+		const captured: { control?: Int32Array } = {}
+		const originalNow = performance.now.bind(performance)
+		const executor = new ThreadExecutor({
+			size: 2,
+			start: async (program, setup, signal) => {
+				captured.control = new Int32Array(setup.control)
+				await realHost.start(program, setup, signal)
+			},
+			wait: (control, index, value, timeout) => {
+				realHost.wait(control, index, value, Math.min(timeout, 40))
+				shift.ms += THREAD_TIMEOUT
+			},
+			destroy: async () => realHost.destroy(),
+		})
+		onTestFinished(async () => {
+			Object.defineProperty(performance, 'now', {
+				configurable: true,
+				writable: true,
+				value: originalNow,
+			})
+			Atomics.store(words, 0, 1)
+			Atomics.notify(words, 0)
+			await executor.destroy()
+		})
+		await executor.start(context)
+		const control = requireValue(captured.control, 'the executor control slots')
+		Object.defineProperty(performance, 'now', {
+			configurable: true,
+			writable: true,
+			value: () => originalNow() + shift.ms,
+		})
+		executor.defer()
+		// Worker 0 parks inside its bias share while main and worker 1 have already arrived (arrived = 2).
+		executor.bias({ bias: 0, target: 4096, width: 4096, count: 4 })
+		executor.copy({
+			source: 4096,
+			target: 20_480,
+			width: 4096,
+			count: 4,
+			stride: 4096,
+			pitch: 4096,
+		})
+		const fault = captureError(() => executor.execute())
+		expect(fault).toMatchObject({ code: 'THREAD', context: { progress: 0, length: 2 } })
+		const progressSlot = CONTROL_SLOTS.arguments + RING_SLOTS.progress
+		await waitForCondition(
+			'the surviving worker leaves the aborted ring',
+			() => Atomics.load(control, CONTROL_SLOTS.done) >= 1,
+			{ budget: 200 },
+		)
+		// Release stalled worker 0 so it arrives as the final share of command 0.
+		Atomics.store(words, 0, 1)
+		Atomics.notify(words, 0)
+		await waitForCondition(
+			'the released stalled worker leaves the aborted ring',
+			() => Atomics.load(control, CONTROL_SLOTS.done) >= 2,
+			{ budget: 500 },
+		)
+		expect(Atomics.load(control, progressSlot)).toBe(-1)
 		await expect(executor.destroy()).resolves.toBeUndefined()
 	})
 })

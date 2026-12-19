@@ -987,4 +987,265 @@ describe('PortForward', () => {
 		expect(result.state).toStrictEqual(expectedState)
 		await forward.destroy()
 	})
+
+	it('preserves worker batch caches when an adapt call fails and keeps delta maps aligned across concurrent adapt and batch', async () => {
+		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const executor = createSerialExecutor()
+		await executor.start(context)
+		onTestFinished(() => executor.destroy())
+		const reference = new KernelForward({ context, weights: options.weights, executor })
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const forward = new PortForward({ port: port2, context })
+		const pageBytes = computeCachePageBytes(architecture, 16, 'F32')
+		const stride = computeCacheRowBytes(architecture.groups * architecture.head, 'F32')
+		const pagePort: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(pageBytes),
+			stride,
+		}
+		const pageRef: BatchPage = { ...pagePort, buffer: new ArrayBuffer(pageBytes) }
+		const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
+		const blocks = computeMixers(architecture).filter((mixer) => mixer === 'delta').length
+		const deltaPort: DeltaState = {
+			past: 0,
+			windows: Array.from({ length: blocks }, () => new Float32Array(windowSize)),
+			matrices: Array.from({ length: blocks }, () => new Float32Array(matrixSize)),
+		}
+		const deltaRef: DeltaState = {
+			past: 0,
+			windows: Array.from({ length: blocks }, () => new Float32Array(windowSize)),
+			matrices: Array.from({ length: blocks }, () => new Float32Array(matrixSize)),
+		}
+		const firstPositions: readonly RotaryPosition[] = [
+			[0, 0, 0],
+			[1, 1, 1],
+			[2, 2, 2],
+		]
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: firstPositions,
+					pages: [pagePort],
+					delta: deltaPort,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		await reference.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: firstPositions,
+					pages: [pageRef],
+					delta: deltaRef,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const badAdapter = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'granitemoe',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_gate')],
+		})
+		// A rescale request sent directly over the port fails with BINDING after #adapt clears caches.
+		const badAdaptReply = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.postMessage({
+			id: 99,
+			command: 'adapt',
+			input: { digest: badAdapter.digest, scale: 1 },
+		})
+		expect(await badAdaptReply).toMatchObject({
+			id: 99,
+			outcome: 'fault',
+			error: { code: 'BINDING' },
+		})
+		const nextPositions: readonly RotaryPosition[] = [
+			[3, 3, 3],
+			[4, 4, 4],
+		]
+		const afterFailPort = await forward.batch({
+			spans: [
+				{
+					entries: [4, 5],
+					past: 3,
+					positions: nextPositions,
+					pages: [pagePort],
+					delta: deltaPort,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const afterFailRef = await reference.batch({
+			spans: [
+				{
+					entries: [4, 5],
+					past: 3,
+					positions: nextPositions,
+					pages: [pageRef],
+					delta: deltaRef,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(afterFailPort.logits).toStrictEqual(afterFailRef.logits)
+		expect(deltaPort).toStrictEqual(deltaRef)
+
+		// Concurrent adapt({}) + batch() followed by batch() reusing the delta slot must match reference.
+		const pageTwoPort: BatchPage = {
+			id: 2,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(pageBytes),
+			stride,
+		}
+		const pageTwoRef: BatchPage = { ...pageTwoPort, buffer: new ArrayBuffer(pageBytes) }
+		const deltaTwoPort: DeltaState = {
+			past: 0,
+			windows: Array.from({ length: blocks }, () => new Float32Array(windowSize)),
+			matrices: Array.from({ length: blocks }, () => new Float32Array(matrixSize)),
+		}
+		const deltaTwoRef: DeltaState = {
+			past: 0,
+			windows: Array.from({ length: blocks }, () => new Float32Array(windowSize)),
+			matrices: Array.from({ length: blocks }, () => new Float32Array(matrixSize)),
+		}
+		const [overlapPort] = await Promise.all([
+			forward.batch({
+				spans: [
+					{
+						entries: [1, 2, 3],
+						past: 0,
+						positions: firstPositions,
+						pages: [pageTwoPort],
+						delta: deltaTwoPort,
+						readout: true,
+					},
+				],
+				check: stageNothing,
+			}),
+			forward.adapt({}),
+		])
+		const overlapRef = await reference.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: firstPositions,
+					pages: [pageTwoRef],
+					delta: deltaTwoRef,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(overlapPort.logits).toStrictEqual(overlapRef.logits)
+		const followPort = await forward.batch({
+			spans: [
+				{
+					entries: [4, 5],
+					past: 3,
+					positions: nextPositions,
+					pages: [pageTwoPort],
+					delta: deltaTwoPort,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const followRef = await reference.batch({
+			spans: [
+				{
+					entries: [4, 5],
+					past: 3,
+					positions: nextPositions,
+					pages: [pageTwoRef],
+					delta: deltaTwoRef,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(followPort.logits).toStrictEqual(followRef.logits)
+		expect(deltaTwoPort).toStrictEqual(deltaTwoRef)
+	})
+
+	it('rejects in-flight calls immediately with DESTROYED when destroy starts before the worker replies', async () => {
+		const { port1, port2 } = new MessageChannel()
+		onTestFinished(() => port1.close())
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const pendingIds: number[] = []
+		const events: string[] = []
+		const predictArrived = Promise.withResolvers<void>()
+		port1.addEventListener('message', (event) => {
+			if (!isForwardRequest(event.data)) return
+			if (event.data.command === 'predict') {
+				pendingIds.push(event.data.id)
+				predictArrived.resolve()
+				return
+			}
+			if (event.data.command === 'destroy') {
+				events.push('workerDestroy')
+				const destroyId = event.data.id
+				for (const targetId of pendingIds) {
+					port1.postMessage({ id: targetId, outcome: 'value', value: new Float32Array(1) })
+				}
+				queueMicrotask(() =>
+					port1.postMessage({ id: destroyId, outcome: 'value', value: undefined }),
+				)
+			}
+		})
+		port1.start()
+		const forward = new PortForward({ port: port2, context: options.context })
+		const pending = forward.predict({ sequence: [1], past: 0, check: stageNothing })
+		await predictArrived.promise
+		const settled = pending.then(
+			() => {
+				events.push('settled')
+				return 'resolved'
+			},
+			(error: unknown) => {
+				events.push('settled')
+				return isInferError(error) ? error.code : 'other'
+			},
+		)
+		const closing = forward.destroy()
+		expect(await settled).toBe('DESTROYED')
+		await closing
+		expect(events).toStrictEqual(['settled', 'workerDestroy'])
+	})
 })

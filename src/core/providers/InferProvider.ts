@@ -544,6 +544,8 @@ export class InferProvider implements ProviderInterface {
 					),
 					isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
 				)
+			} finally {
+				await generation.return({ reason: 'end' }).catch(() => undefined)
 			}
 		} finally {
 			deadline?.clear()

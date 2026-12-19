@@ -1371,4 +1371,90 @@ describe('BatchScheduler prefix boundary', () => {
 			expect(fx.calls.count).toBe(0)
 		},
 	)
+
+	it('keeps waiting requests fenced until every overlapping adapt finishes', async () => {
+		const options = await createBackboneOptions(LLAMA_BASE, 32)
+		const inner = new KernelForward({
+			context: options.context,
+			weights: options.weights,
+			executor: options.executor,
+		})
+		const enteredB = Promise.withResolvers<void>()
+		const adaptCalls: Array<{ readonly index: number; readonly active: number }> = []
+		const holder: { scheduler?: BatchScheduler } = {}
+		const scheduler = new BatchScheduler({
+			forward: {
+				embed: (command) => inner.embed(command),
+				predict: (command) => inner.predict(command),
+				verify: (command) => inner.verify(command),
+				prefill: (command) => inner.prefill(command),
+				restore: (command) => inner.restore(command),
+				save: (command) => inner.save(command),
+				load: (command) => inner.load(command),
+				shift: (command) => inner.shift(command),
+				score: (command) => inner.score(command),
+				prefixes: (command) => inner.prefixes(command),
+				batch: (command) => inner.batch(command),
+				adapt: async (command) => {
+					adaptCalls.push({
+						index: adaptCalls.length,
+						active: holder.scheduler?.stats().active ?? -1,
+					})
+					enteredB.resolve()
+					await inner.adapt(command)
+				},
+				destroy: () => inner.destroy(),
+			},
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 2,
+		})
+		holder.scheduler = scheduler
+		onTestFinished(() => scheduler.destroy())
+		const adapterA = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(options.context.architecture, [[0, 'attn_q']], {
+					base: options.digest,
+					seed: 31,
+				}),
+			),
+		)
+		const adapterB = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(options.context.architecture, [[0, 'attn_q']], {
+					base: options.digest,
+					seed: 37,
+				}),
+			),
+		)
+		const controllerA = new AbortController()
+		const liveJob = scheduler.generate([4, 5, 6], { limit: 4 })
+		const liveFirst = await liveJob.next()
+		expect(liveFirst.done).toBe(false)
+		const firstAdapt = scheduler.adapt(adapterA, { signal: controllerA.signal })
+		const secondAdapt = scheduler.adapt(adapterB)
+		const waiting = scheduler.generate([1, 2, 3], { limit: 2 })
+		const pendingToken = waiting.next()
+		// Aborting firstAdapt clears the boolean #fenced while secondAdapt is still draining liveJob.
+		controllerA.abort()
+		await expect(firstAdapt).rejects.toMatchObject({ code: 'ABORT' })
+		// With #fenced cleared, step() admits `waiting` into the second slot while liveJob is active.
+		const beforeStep = scheduler.stats()
+		await scheduler.step()
+		const afterStep = scheduler.stats()
+		expect([
+			beforeStep.queued,
+			beforeStep.active,
+			afterStep.queued,
+			afterStep.active,
+		]).toStrictEqual([1, 1, 1, 1])
+		await liveJob.return({ reason: 'end' })
+		await enteredB.promise
+		await secondAdapt
+		const firstYield = await pendingToken
+		expect(firstYield.done).toBe(false)
+		expect(adaptCalls).toStrictEqual([{ index: 0, active: 0 }])
+		await waiting.return({ reason: 'end' })
+	})
 })

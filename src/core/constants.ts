@@ -2810,6 +2810,10 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 				const start = plan[pBase + 3]
 				const end = plan[pBase + 4]
 				let progress = Atomics.load(control, ringProgressSlot)
+				if (progress < 0 || Atomics.load(control, ringAbortSlot) !== 0) {
+					aborted = true
+					break
+				}
 				if (progress !== k) {
 					if (progress < 0 || Atomics.load(control, ringAbortSlot) !== 0) {
 						aborted = true
@@ -2848,8 +2852,9 @@ export const KERNEL_PROGRAM: ThreadProgram = Object.freeze({
 				}
 				if (Atomics.add(control, ringArrivedSlot, 1) + 1 === totalShares) {
 					Atomics.store(control, ringArrivedSlot, 0)
-					Atomics.store(control, ringProgressSlot, k + 1)
-					if (Atomics.load(control, ringSleepersSlot) > 0) Atomics.notify(control, ringProgressSlot)
+					if (Atomics.load(control, ringAbortSlot) === 0 && Atomics.compareExchange(control, ringProgressSlot, k, k + 1) === k) {
+						if (Atomics.load(control, ringSleepersSlot) > 0) Atomics.notify(control, ringProgressSlot)
+					}
 				}
 			}
 			if (aborted) {

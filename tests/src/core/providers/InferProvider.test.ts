@@ -1,10 +1,11 @@
-import type { AgentChunk, Message } from '@orkestrel/agent'
+import type { AgentChunk, Message, ProviderDelta } from '@orkestrel/agent'
 import { createAgent, isProviderAbortError } from '@orkestrel/agent'
 import { decodeBase64, encodeBase64 } from '@orkestrel/codec'
 import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Backbone,
+	BackbonePool,
 	KernelForward,
 	Tokenizer,
 	TOKEN_TYPES,
@@ -2424,5 +2425,74 @@ describe('InferProvider prefix', () => {
 				]),
 			).rejects.toMatchObject({ code: 'ARGUMENT' })
 		}
+	})
+
+	it('releases a BackbonePool lease and BatchScheduler slot when a stream ends on a stop sequence or caller break', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const firstBackbone = new Backbone(options)
+		const pool = new BackbonePool(firstBackbone, {
+			size: 1,
+			create: async () => new Backbone(options),
+		})
+		onTestFinished(() => pool.destroy())
+		const scriptedFirst = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => scriptedFirst.destroy())
+		const probe = await collectGeneration(
+			scriptedFirst.generate(scriptedFirst.tokenizer.encode(GENERATION_CHAT_PROMPT), { limit: 4 }),
+		)
+		const stopText = scriptedFirst.tokenizer.decode(probe[0].slice(0, 1))
+		expect(stopText.length).toBeGreaterThan(0)
+		const pooledProvider = new InferProvider({
+			backbone: pool,
+			sampler: { temperature: 0 },
+			limit: 4,
+			stop: [stopText],
+		})
+		await collectProviderStream(
+			pooledProvider.stream(
+				[{ id: 'u1', role: 'user', content: 'hi' }],
+				AbortSignal.timeout(2_000),
+			),
+		)
+		const [, secondResult] = await collectProviderStream(
+			pooledProvider.stream(
+				[{ id: 'u2', role: 'user', content: 'hi' }],
+				AbortSignal.timeout(2_000),
+			),
+		)
+		expect(secondResult.content).toBe('')
+
+		const forward = new KernelForward({
+			context: options.context,
+			weights: options.weights,
+			executor: options.executor,
+		})
+		const scheduler = createBatchScheduler({
+			forward,
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 1,
+		})
+		onTestFinished(() => scheduler.destroy())
+		const batchedProvider = new InferProvider({
+			backbone: scheduler,
+			sampler: { temperature: 0 },
+			limit: 6,
+		})
+		const seenChunks: ProviderDelta[] = []
+		for await (const chunk of batchedProvider.stream(
+			[{ id: 'b1', role: 'user', content: 'hi' }],
+			AbortSignal.timeout(2_000),
+		)) {
+			seenChunks.push(chunk)
+			break
+		}
+		expect(seenChunks).toHaveLength(1)
+		expect(scheduler.stats().active).toBe(0)
 	})
 })

@@ -138,6 +138,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	>()
 	#nextDelta = 0
 	#count = 0
+	#epoch = 0
 	#adapter: Digest | undefined
 	#failure: InferError | undefined
 	#destroyed = false
@@ -417,9 +418,9 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		}
 		const { adapter } = command
 		if (adapter === undefined) {
+			this.#clear()
 			await this.#send('adapt', {}, () => undefined, isUndefined)
 			this.#adapter = undefined
-			this.#reset()
 			return
 		}
 		const scale = command.scale ?? adapter.scale
@@ -431,16 +432,17 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		}
 		const resolved = scale === 0 ? 0 : scale
 		if (this.#adapter === adapter.digest) {
+			this.#clear()
 			await this.#send(
 				'adapt',
 				{ digest: adapter.digest, scale: resolved },
 				() => undefined,
 				isUndefined,
 			)
-			this.#reset()
 			return
 		}
 		const options = adapterToOptions(adapter)
+		this.#clear()
 		await this.#send(
 			'adapt',
 			{ adapter: options, scale: resolved },
@@ -449,7 +451,6 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			collectBuffers(options),
 		)
 		this.#adapter = adapter.digest
-		this.#reset()
 	}
 
 	/**
@@ -461,11 +462,12 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	async section(command: SectionCommand): Promise<void> {
 		this.#admit()
 		if (command.patch === undefined) {
+			this.#clear()
 			await this.#send('section', {}, () => undefined, isUndefined)
-			this.#reset()
 			return
 		}
 		const options = sectionToOptions(command.patch)
+		this.#clear()
 		await this.#send(
 			'section',
 			{ patch: options },
@@ -473,7 +475,6 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			isUndefined,
 			collectBuffers(options),
 		)
-		this.#reset()
 	}
 
 	/**
@@ -524,6 +525,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		this.#admit()
 		const { spans, check } = command
 		if (spans.length === 0) return { logits: [] }
+		const epoch = this.#epoch
 		const rows = spans.map((span) => countSequenceRows(span.entries))
 		const transfer: Transferable[] = []
 		const fresh: Digest[] = []
@@ -597,17 +599,23 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			transfer,
 			fresh,
 		).catch((error: unknown) => {
-			for (const [index, span] of spans.entries()) {
-				const id = ids[index]
-				if (span.delta !== undefined) this.#deltas.delete(span.delta)
-				if (id !== undefined) this.#deltaStates.delete(id)
+			if (this.#epoch === epoch && !this.#destroyed) {
+				for (const [index, span] of spans.entries()) {
+					const id = ids[index]
+					if (span.delta !== undefined) this.#deltas.delete(span.delta)
+					if (id !== undefined) this.#deltaStates.delete(id)
+				}
 			}
 			throw error
 		})
-		for (const id of reply.evictedDeltas) {
-			const state = this.#deltaStates.get(id)
-			if (state !== undefined) this.#deltas.delete(state)
-			this.#deltaStates.delete(id)
+		const current = this.#epoch === epoch && !this.#destroyed
+		const evicted = new Set(reply.evictedDeltas)
+		if (current) {
+			for (const id of evicted) {
+				const state = this.#deltaStates.get(id)
+				if (state !== undefined) this.#deltas.delete(state)
+				this.#deltaStates.delete(id)
+			}
 		}
 		const layers = computeMixers(this.#context.architecture).filter(
 			(mixer) => mixer === 'attention',
@@ -622,14 +630,16 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			}
 			const end = span.past + count
 			const touched = first === undefined ? 0 : Math.ceil(end / first.block)
-			for (const page of span.pages.slice(0, touched)) {
-				const covered = Math.min(page.block, end - span.pages.indexOf(page) * page.block)
-				const prior = this.#pages.get(page.buffer)
-				this.#pages.set(page.buffer, {
-					id: page.id,
-					rows:
-						prior !== undefined && prior.id === page.id ? Math.max(prior.rows, covered) : covered,
-				})
+			if (current) {
+				for (const page of span.pages.slice(0, touched)) {
+					const covered = Math.min(page.block, end - span.pages.indexOf(page) * page.block)
+					const prior = this.#pages.get(page.buffer)
+					this.#pages.set(page.buffer, {
+						id: page.id,
+						rows:
+							prior !== undefined && prior.id === page.id ? Math.max(prior.rows, covered) : covered,
+					})
+				}
 			}
 			const id = ids[index]
 			const update = reply.deltas[index]
@@ -641,9 +651,12 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			for (const [at, matrix] of (update?.matrices ?? []).entries()) {
 				span.delta.matrices[at]?.set(matrix)
 			}
-			this.#deltas.set(span.delta, { id, past: end, stamp: computeDeltaStamp(span.delta) })
+			if (current && !evicted.has(id)) {
+				this.#deltas.set(span.delta, { id, past: end, stamp: computeDeltaStamp(span.delta) })
+				this.#deltaStates.set(id, span.delta)
+			}
 		}
-		if (this.#pageOrder.size > 1024) {
+		if (current && this.#pageOrder.size > 1024) {
 			for (const [id, buffer] of this.#pageOrder) {
 				if (this.#pageOrder.size <= 512) break
 				if (active.has(id)) continue
@@ -664,6 +677,13 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		if (this.#destroyed) return
 		const live = this.#failure === undefined
 		this.#destroyed = true
+		const failure = new InferError('The port forward has been destroyed.', {
+			code: 'DESTROYED',
+		})
+		for (const call of this.#calls.values()) call.reply.reject(failure)
+		this.#calls.clear()
+		this.#clear()
+		this.#images.clear()
 		try {
 			if (live) {
 				const call = this.#post('destroy', {}, () => undefined, [])
@@ -679,9 +699,6 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			this.#scope.abort()
 			this.#port.removeEventListener?.('message', this.#listener)
 			this.#port.close?.()
-			const failure = new InferError('The port forward has been destroyed.', {
-				code: 'DESTROYED',
-			})
 			for (const call of this.#calls.values()) call.reply.reject(failure)
 			this.#calls.clear()
 			await this.#terminate?.()
@@ -711,6 +728,9 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		check()
 		const call = this.#post(command, input, check, transfer)
 		const reply = await call.reply.promise
+		if (this.#destroyed) {
+			throw new InferError('The port forward has been destroyed.', { code: 'DESTROYED' })
+		}
 		if (reply.outcome === 'value') {
 			for (const digest of fresh) {
 				this.#images.add(digest)
@@ -823,7 +843,8 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	}
 
 	// Forgets every page and delta slot the worker held, which an adapter or a patch change clears.
-	#reset(): void {
+	#clear(): void {
+		this.#epoch += 1
 		this.#pages = new WeakMap()
 		this.#deltas = new WeakMap()
 		this.#pageOrder.clear()

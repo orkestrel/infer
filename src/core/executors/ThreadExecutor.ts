@@ -1013,8 +1013,13 @@ export class ThreadExecutor implements ExecutorInterface {
 			}
 			if (shares === 1 || Atomics.add(control, arrivedSlot, 1) + 1 === shares) {
 				Atomics.store(control, arrivedSlot, 0)
-				Atomics.store(control, progressSlot, k + 1)
-				if (Atomics.load(control, sleepersSlot) > 0) Atomics.notify(control, progressSlot)
+				if (
+					Atomics.load(control, CONTROL_SLOTS.arguments + RING_SLOTS.abort) === 0 &&
+					Atomics.compareExchange(control, progressSlot, k, k + 1) === k &&
+					Atomics.load(control, sleepersSlot) > 0
+				) {
+					Atomics.notify(control, progressSlot)
+				}
 			}
 		}
 		this.#settleRing(length, length, spin, deadline, workerCount)

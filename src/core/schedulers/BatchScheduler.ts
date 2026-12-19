@@ -220,6 +220,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 	>()
 	readonly #aborted = new Set<number>()
+	readonly #fences = new Set<symbol>()
 	readonly #drainers = new Set<PromiseWithResolvers<void>>()
 	#adapter: AdapterInterface | undefined
 	#nextJobId = 0
@@ -228,7 +229,6 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	#hits = 0
 	#misses = 0
 	#epoch = 0
-	#fenced = false
 	#scheduled = false
 	#driving = false
 	#busy: Promise<unknown> = Promise.resolve()
@@ -653,7 +653,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				: scale === undefined || scale === adapter.scale
 					? adapter
 					: adapter.scaled(scale)
-		this.#fenced = true
+		const fence = Symbol('adapt')
+		this.#fences.add(fence)
 		try {
 			await this.#drainActive(signal)
 			await this.#serialize(async () => {
@@ -670,8 +671,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				}
 			})
 		} finally {
-			this.#fenced = false
-			if (this.#waiting.length > 0) this.#scheduleDrive()
+			this.#fences.delete(fence)
+			if (this.#fences.size === 0 && this.#waiting.length > 0) this.#scheduleDrive()
 		}
 	}
 
@@ -733,6 +734,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		this.#clearPrefixes()
 		this.#pages.clear()
 		this.#aborted.clear()
+		this.#fences.clear()
 		try {
 			await this.#forward.destroy()
 		} finally {
@@ -937,7 +939,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	// Reports whether any waiting or active request awaits a token or logit result.
 	#hasDemand(): boolean {
 		const waitingDemand =
-			!this.#fenced && this.#waiting.some((job) => job.mode === 'predict' || job.waiters.length > 0)
+			this.#fences.size === 0 &&
+			this.#waiting.some((job) => job.mode === 'predict' || job.waiters.length > 0)
 		if (waitingDemand) return true
 		for (const active of this.#active.values()) {
 			if (this.#aborted.has(active.id)) return true
@@ -1358,7 +1361,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 
 	// Admits waiting FIFO requests into free slots while not fenced behind an `adapt()` drain.
 	#admitWaiting(): void {
-		if (this.#fenced || this.#destroyed) return
+		if (this.#fences.size > 0 || this.#destroyed) return
 		for (let slot = 0; slot < this.#slots && this.#waiting.length > 0; slot += 1) {
 			if (this.#active.has(slot)) continue
 			while (this.#waiting.length > 0) {

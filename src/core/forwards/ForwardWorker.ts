@@ -507,16 +507,18 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		}
 		if (command === 'section') {
 			if (forward.section === undefined) throw this.#unsupported(command)
-			this.#pages.clear()
-			this.#deltas.clear()
 			if (isRecord(input) && Object.hasOwn(input, 'patch')) {
 				this.#family(input.patch)
 				const { patch } = this.#read(input, recordOf({ patch: isSectionOptions }), command)
 				await forward.section({ patch: new Section(patch) })
+				this.#pages.clear()
+				this.#deltas.clear()
 				return undefined
 			}
 			this.#read(input, recordOf({}), command)
 			await forward.section({})
+			this.#pages.clear()
+			this.#deltas.clear()
 			return undefined
 		}
 		if (command !== 'batch') throw this.#malformed(command)
@@ -651,8 +653,6 @@ export class ForwardWorker implements ForwardWorkerInterface {
 	// digest and a scale rescale the adapter the worker holds, and an empty record clears it.
 	async #adapt(forward: BatchForwardInterface, input: unknown): Promise<void> {
 		if (forward.adapt === undefined) throw this.#unsupported('adapt')
-		this.#pages.clear()
-		this.#deltas.clear()
 		if (isRecord(input) && Object.hasOwn(input, 'adapter')) {
 			this.#family(input.adapter)
 			const { adapter, scale } = this.#read(
@@ -662,6 +662,8 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			)
 			const next = new Adapter(adapter)
 			await forward.adapt({ adapter: next, ...(scale === undefined ? {} : { scale }) })
+			this.#pages.clear()
+			this.#deltas.clear()
 			this.#adapter = scale === undefined || scale === next.scale ? next : next.scaled(scale)
 			return
 		}
@@ -679,11 +681,15 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				})
 			}
 			await forward.adapt({ adapter: active, scale })
+			this.#pages.clear()
+			this.#deltas.clear()
 			this.#adapter = active.scale === scale ? active : active.scaled(scale)
 			return
 		}
 		this.#read(input, recordOf({}), 'adapt')
 		await forward.adapt({})
+		this.#pages.clear()
+		this.#deltas.clear()
 		this.#adapter = undefined
 	}
 
