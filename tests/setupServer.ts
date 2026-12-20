@@ -37,7 +37,7 @@ import {
 	isString,
 	parseJSON,
 } from '@orkestrel/contract'
-import { createRecorder } from '@orkestrel/test'
+import { createRecorder, resolveRoot } from '@orkestrel/test'
 import { createLoopback, executeNodeScript, readMatrix } from '@orkestrel/test/server'
 import {
 	Adapter,
@@ -171,7 +171,7 @@ export interface ModelPin {
 }
 
 /** Holds the workspace root, which this module sits one directory below. */
-export const WORKSPACE_ROOT = fileURLToPath(new URL('..', import.meta.url))
+export const WORKSPACE_ROOT = fileURLToPath(resolveRoot(import.meta))
 
 /** Holds the git-ignored directory of SmolLM2-135M at Hugging Face commit `93efa2f`. */
 export const MODEL_ROOT = join(WORKSPACE_ROOT, 'tmp', 'ref', 'smollm2-135m')
