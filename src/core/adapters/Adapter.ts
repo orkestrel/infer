@@ -1,6 +1,7 @@
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdapterInterface,
+	AdapterMember,
 	AdapterOptions,
 	AdapterPair,
 	ArchitectureFamily,
@@ -48,12 +49,13 @@ export class Adapter implements AdapterInterface {
 	readonly #base: Digest | undefined
 	readonly #scale: number
 	readonly #pairs: readonly AdapterPair[]
+	readonly #members: readonly AdapterMember[] | undefined
 
 	/**
 	 * Creates an immutable LoRA adapter from validated options.
 	 *
-	 * @param options - The digest, target family, alpha, optional base digest, optional scale, and
-	 * low-rank pairs
+	 * @param options - The digest, target family, alpha, optional base digest, optional scale,
+	 * optional composed members, and low-rank pairs
 	 */
 	constructor(options: AdapterOptions) {
 		const trusted = Adapter.#trusted.delete(options)
@@ -65,6 +67,7 @@ export class Adapter implements AdapterInterface {
 			this.#base = options.base
 			this.#scale = scale === 0 ? 0 : scale
 			this.#pairs = options.pairs
+			this.#members = options.members
 			return
 		}
 		const resolved = resolveOptions(
@@ -76,6 +79,7 @@ export class Adapter implements AdapterInterface {
 				pairs: requiredOption((value): value is readonly AdapterPair[] => isArray(value)),
 				base: optionalOption(isString),
 				scale: defaultOption(isNumber, 1),
+				members: optionalOption((value): value is readonly AdapterMember[] => isArray(value)),
 			} satisfies OptionFieldsFor<AdapterOptions>,
 			{
 				door: 'Adapter',
@@ -97,7 +101,7 @@ export class Adapter implements AdapterInterface {
 						alpha: candidate.alpha,
 						pairs: candidate.pairs,
 						scale: candidate.scale,
-						...pickDefined({ base: candidate.base }),
+						...pickDefined({ base: candidate.base, members: candidate.members }),
 					})
 				},
 			},
@@ -109,6 +113,10 @@ export class Adapter implements AdapterInterface {
 		this.#base = resolved.base
 		this.#scale = scale === 0 ? 0 : scale
 		this.#pairs = Object.freeze(resolved.pairs.map((pair) => Object.freeze({ ...pair })))
+		this.#members =
+			resolved.members === undefined
+				? undefined
+				: Object.freeze(resolved.members.map((member) => Object.freeze({ ...member })))
 	}
 
 	get digest(): Digest {
@@ -133,6 +141,10 @@ export class Adapter implements AdapterInterface {
 
 	get pairs(): readonly AdapterPair[] {
 		return this.#pairs
+	}
+
+	get members(): readonly AdapterMember[] | undefined {
+		return this.#members
 	}
 
 	/**
@@ -164,7 +176,7 @@ export class Adapter implements AdapterInterface {
 			alpha: this.#alpha,
 			pairs: this.#pairs,
 			scale: scale === 0 ? 0 : scale,
-			...pickDefined({ base: this.#base }),
+			...pickDefined({ base: this.#base, members: this.#members }),
 		}
 		Adapter.#trusted.add(view)
 		return new Adapter(view)

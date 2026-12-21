@@ -2,14 +2,15 @@ import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	Message,
 	ProviderDelta,
-	ProviderInterface,
 	ProviderRequest,
 	ProviderResult,
-	ProviderStreamOptions,
 	ThinkingReplay,
 	ThinkSplitterInterface,
 } from '@orkestrel/agent'
 import type {
+	AdapterInterface,
+	AdapterManagerInterface,
+	AdaptOptions,
 	BackboneInterface,
 	BatchSchedulerInterface,
 	ChatFormatInterface,
@@ -21,7 +22,10 @@ import type {
 	EncoderInterface,
 	ImageDecodeHandler,
 	ImageEmbedding,
+	InferProviderInterface,
 	InferProviderOptions,
+	InferProviderResult,
+	InferProviderStreamOptions,
 	MaskInterface,
 	SamplerOptions,
 	SchemaDocument,
@@ -71,6 +75,7 @@ import {
 } from '../constants.js'
 import { InferError, isInferError } from '../errors.js'
 import {
+	buildAdapterSum,
 	buildImageSequence,
 	buildSchemaKey,
 	checkGeneration,
@@ -90,6 +95,7 @@ import {
 	sliceTokenPieces,
 	truncateSequence,
 } from '../helpers.js'
+import { AdapterManager } from '../adapters/AdapterManager.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { ThinkParser } from '../chats/ThinkParser.js'
 import { isThinkOptions } from '../validators.js'
@@ -162,7 +168,7 @@ import { Sampler } from '../samplers/Sampler.js'
  * const result = await provider.generate([{ id: 'm1', role: 'user', content: 'Where is my refund?' }], signal)
  * ```
  */
-export class InferProvider implements ProviderInterface {
+export class InferProvider implements InferProviderInterface {
 	static readonly #textDecoder = new TextDecoder()
 	readonly #id: string
 	readonly #name: string
@@ -184,8 +190,27 @@ export class InferProvider implements ProviderInterface {
 	readonly #truncate: boolean
 	readonly #timeout: number | undefined
 	readonly #trust: boolean
+	readonly #adapters: AdapterManager
+	readonly #composed = new Map<string, AdapterInterface>()
 	readonly #masks = new Map<string, SchemaMask>()
 	readonly #spanMasks = new Map<string, SpanMask<SchemaMaskState>>()
+	readonly #gateWaiters: Array<{
+		readonly mode: 'read' | 'write'
+		readonly targetKey: string | undefined
+		readonly requestedInput: string | readonly string[] | undefined
+		readonly revision: number
+		readonly resolve: (enteredAsWriter: boolean) => void
+		readonly reject: (error: unknown) => void
+	}> = []
+	readonly #activeWaiters = new Set<object>()
+	#defaultAdapter: AdapterInterface | undefined
+	#defaultDirty = false
+	#adapterRevision = 0
+	#overridden = false
+	#overrideKey: string | undefined
+	#activeReaders = 0
+	#readerTargetKey: string | undefined
+	#writerActive = false
 	#cachedTokenizer: TokenizerInterface | undefined
 	#specials: ReadonlySet<number> | undefined
 	#specialThink: boolean | undefined
@@ -239,6 +264,9 @@ export class InferProvider implements ProviderInterface {
 				truncate: defaultOption(isBoolean, false),
 				timeout: optionalOption(isNumber),
 				trust: defaultOption(isBoolean, false),
+				adapters: optionalOption((value): value is Readonly<Record<string, AdapterInterface>> =>
+					isRecord(value),
+				),
 			} satisfies OptionFieldsFor<InferProviderOptions>,
 			{
 				door: 'InferProvider',
@@ -263,6 +291,16 @@ export class InferProvider implements ProviderInterface {
 					checkSamplerOptions(candidate.sampler ?? {})
 					checkProviderOptions(candidate)
 					checkImageChatOptions(candidate)
+					if (
+						candidate.adapters !== undefined &&
+						Object.keys(candidate.adapters).length > 0 &&
+						candidate.backbone.adapt === undefined
+					) {
+						throw new InferError(
+							'The infer provider runs over a backbone that does not support adapters; remove adapters or use a backbone or batch scheduler that implements adapt.',
+							{ code: 'UNSUPPORTED' },
+						)
+					}
 				},
 			},
 		)
@@ -288,6 +326,13 @@ export class InferProvider implements ProviderInterface {
 		this.#truncate = resolved.truncate
 		this.#timeout = resolved.timeout
 		this.#trust = resolved.trust
+		this.#adapters = new AdapterManager({
+			architecture: backbone.architecture,
+			base: backbone.digest,
+			...pickDefined({ adapters: resolved.adapters }),
+			change: (removed, replacement) => this.#handleAdaptersChange(removed, replacement),
+		})
+		this.#defaultAdapter = backbone.adapter
 	}
 
 	get id(): string {
@@ -306,6 +351,62 @@ export class InferProvider implements ProviderInterface {
 		return this.#replay
 	}
 
+	get adapter(): AdapterInterface | undefined {
+		return this.#backbone.adapter
+	}
+
+	get adapters(): AdapterManagerInterface {
+		return this.#adapters
+	}
+
+	/**
+	 * Binds, rescales, composes, or clears the active LoRA adapter on the underlying backbone or
+	 * batch scheduler.
+	 *
+	 * @remarks
+	 * Passing a list composes active adapters through `buildAdapterSum` in digest-sorted order.
+	 * Passing `[]` or `undefined` clears to the unadapted base. Rejects with the `UNSUPPORTED` code
+	 * when the underlying backbone leaves `adapt` out.
+	 *
+	 * @param adapter - One LoRA adapter, a list composed with `buildAdapterSum`, or `[]`/`undefined` to clear
+	 * @param options - Optional scale override and abort signal
+	 */
+	async adapt(
+		adapter?: AdapterInterface | readonly AdapterInterface[],
+		options?: AdaptOptions,
+	): Promise<void> {
+		if (this.#backbone.adapt === undefined) {
+			throw new InferError(
+				'The infer provider runs over a backbone that does not support adapters; use a backbone or batch scheduler that implements adapt.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		if (options?.signal?.aborted) {
+			throw new InferError('The adapter switch was aborted.', {
+				code: 'ABORT',
+				cause: options.signal.reason,
+			})
+		}
+		const target =
+			adapter === undefined
+				? undefined
+				: isArray(adapter)
+					? adapter.length === 0
+						? undefined
+						: buildAdapterSum(adapter)
+					: adapter
+		await this.#acquireWriter(options?.signal)
+		try {
+			await this.#backbone.adapt(target, options)
+			this.#defaultAdapter = this.#backbone.adapter
+			this.#overridden = false
+			this.#overrideKey = undefined
+			this.#defaultDirty = false
+		} finally {
+			this.#releaseWriter()
+		}
+	}
+
 	/**
 	 * Generates one assistant turn and resolves the assembled result.
 	 *
@@ -314,12 +415,10 @@ export class InferProvider implements ProviderInterface {
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
-	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; wraps
-	 * the compiled `SchemaMask` in a `SpanMask` gated on `</think>` when `think` is `true` outside
-	 * an assistant content prefill, and refuses malformed, unsatisfiable, or unencodable inputs
-	 * with `ARGUMENT`
-	 * @returns The turn's content, its reasoning and tool calls when present, its usage, and whether
-	 * it was truncated
+	 * @param options - Optional reasoning switch, JSON Schema for constrained decoding, and named
+	 * adapter key registered on `InferProviderOptions.adapters`
+	 * @returns The turn's content, its reasoning and tool calls when present, its usage, whether it
+	 * was truncated, and the active adapter label or digest when applicable
 	 *
 	 * @example
 	 * ```ts
@@ -331,8 +430,8 @@ export class InferProvider implements ProviderInterface {
 		messages: readonly Message[],
 		signal: AbortSignal,
 		tools?: ProviderRequest['tools'],
-		options?: ProviderStreamOptions,
-	): Promise<ProviderResult> {
+		options?: InferProviderStreamOptions,
+	): Promise<InferProviderResult> {
 		const stream = this.stream(messages, signal, tools, options)
 		for (;;) {
 			const step = await stream.next()
@@ -348,12 +447,11 @@ export class InferProvider implements ProviderInterface {
 	 * `{ content: '' }` when the signal aborted before the call, and otherwise the text so far with its
 	 * usage
 	 * @param tools - The tools the turn may call; refused without a format when it advertises one
-	 * @param options - Optional reasoning switch and JSON Schema for constrained decoding; wraps
-	 * the compiled `SchemaMask` in a `SpanMask` gated on `</think>` when `think` is `true` outside
-	 * an assistant content prefill, and refuses malformed, unsatisfiable, or unencodable inputs
-	 * with `ARGUMENT`
+	 * @param options - Optional reasoning switch, JSON Schema for constrained decoding, and named
+	 * adapter key registered on `InferProviderOptions.adapters`
 	 * @returns A generator of each settled delta, returning the turn's content, its reasoning and tool
-	 * calls when present, its usage, and whether it was truncated
+	 * calls when present, its usage, whether it was truncated, and the active adapter label or digest
+	 * when applicable
 	 *
 	 * @example
 	 * ```ts
@@ -365,9 +463,11 @@ export class InferProvider implements ProviderInterface {
 		messages: readonly Message[],
 		signal: AbortSignal,
 		tools?: ProviderRequest['tools'],
-		options?: ProviderStreamOptions,
-	): AsyncGenerator<ProviderDelta, ProviderResult> {
+		options?: InferProviderStreamOptions,
+	): AsyncGenerator<ProviderDelta, InferProviderResult> {
 		if (signal.aborted) throw new ProviderAbortError({ content: '' })
+		const requestedInput = options?.adapter
+		const requested = this.#resolveRequestedAdapter(requestedInput)
 		const format = this.#format
 		const requestedThink = options?.think ?? this.#think
 		checkProviderRequest(messages, tools, format !== undefined, this.#encoder !== undefined)
@@ -420,7 +520,10 @@ export class InferProvider implements ProviderInterface {
 				: new Timeout({ ms: Math.ceil(this.#timeout), signal })
 		deadline?.start()
 		const active = deadline === undefined ? signal : AbortSignal.any([signal, deadline.signal])
+		const lease = { held: false }
 		try {
+			const usedAdapter = await this.#acquireReader(requestedInput, requested, active)
+			lease.held = true
 			const embeddings = await this.#encode(messages, active, decodedImages)
 			// An encoder reads the signal between its blocks, so an abort in the last one resolves.
 			if (embeddings.length > 0 && active.aborted) throw new ProviderAbortError({ content: '' })
@@ -529,6 +632,7 @@ export class InferProvider implements ProviderInterface {
 							steps.map((entry) => entry.settled).join(''),
 							computeCompletionUsage(rows, count, reason),
 							settledReason === 'limit' || settledReason === 'context' ? true : undefined,
+							usedAdapter,
 						)
 					}
 				}
@@ -548,7 +652,412 @@ export class InferProvider implements ProviderInterface {
 				await generation.return({ reason: 'end' }).catch(() => undefined)
 			}
 		} finally {
+			if (lease.held) this.#releaseReader()
 			deadline?.clear()
+		}
+	}
+
+	// Invalidates composed caches and affected default bindings after live registry mutations.
+	#handleAdaptersChange(
+		removed: readonly AdapterInterface[],
+		replacement: AdapterInterface | undefined,
+	): void {
+		this.#adapterRevision += 1
+		this.#composed.clear()
+		if (this.#defaultAdapter === undefined) return
+		const removedDigests = new Set(removed.map((entry) => entry.digest))
+		const hit =
+			removedDigests.has(this.#defaultAdapter.digest) ||
+			(this.#defaultAdapter.members?.some((member) => removedDigests.has(member.digest)) ?? false)
+		if (!hit) return
+		if (
+			replacement !== undefined &&
+			removed.length === 1 &&
+			this.#defaultAdapter.digest === removed[0]?.digest
+		) {
+			this.#defaultAdapter = replacement
+		} else {
+			this.#defaultAdapter = undefined
+		}
+		this.#defaultDirty = true
+	}
+
+	// Validates a per-call adapter key or list of keys and composes multi-adapter selections through
+	// `buildAdapterSum` in canonical sorted order.
+	#resolveRequestedAdapter(input: string | readonly string[] | undefined):
+		| { readonly mode: 'default' }
+		| {
+				readonly mode: 'override'
+				readonly labels: readonly string[]
+				readonly adapter: AdapterInterface | undefined
+		  } {
+		if (input === undefined) return { mode: 'default' }
+		if (isString(input)) {
+			if (input.trim().length === 0 || input !== input.trim() || /[>#@]/.test(input)) {
+				throw new InferError(
+					`An infer provider adapter label must be a non-empty trimmed string without '>', '#', or '@'; received ${JSON.stringify(input)}.`,
+					{ code: 'ARGUMENT', context: { adapter: input } },
+				)
+			}
+			const adapter = this.#adapters.get(input)
+			if (adapter === undefined) {
+				throw new InferError(
+					`The infer provider holds no registered adapter named ${JSON.stringify(input)}.`,
+					{ code: 'ARGUMENT', context: { adapter: input } },
+				)
+			}
+			if (this.#backbone.adapt === undefined) {
+				throw new InferError(
+					'The infer provider runs over a backbone that does not support adapters; use a backbone or batch scheduler that implements adapt.',
+					{ code: 'UNSUPPORTED' },
+				)
+			}
+			return { mode: 'override', labels: [input], adapter }
+		}
+		if (!isArray(input)) {
+			throw new InferError(
+				`An infer provider adapter selection must be a label string or array of label strings; received ${JSON.stringify(input)}.`,
+				{ code: 'ARGUMENT', context: { adapter: input } },
+			)
+		}
+		if (this.#backbone.adapt === undefined) {
+			throw new InferError(
+				'The infer provider runs over a backbone that does not support adapters; use a backbone or batch scheduler that implements adapt.',
+				{ code: 'UNSUPPORTED' },
+			)
+		}
+		if (input.length === 0) {
+			return { mode: 'override', labels: [], adapter: undefined }
+		}
+		for (const item of input) {
+			if (
+				!isString(item) ||
+				item.trim().length === 0 ||
+				item !== item.trim() ||
+				/[>#@]/.test(item)
+			) {
+				throw new InferError(
+					`An infer provider adapter label must be a non-empty trimmed string without '>', '#', or '@'; received ${JSON.stringify(item)}.`,
+					{ code: 'ARGUMENT', context: { adapter: item } },
+				)
+			}
+		}
+		const labels = Array.from(new Set(input)).toSorted()
+		const resolvedItems: AdapterInterface[] = []
+		for (const label of labels) {
+			const adapter = this.#adapters.get(label)
+			if (adapter === undefined) {
+				throw new InferError(
+					`The infer provider holds no registered adapter named ${JSON.stringify(label)}.`,
+					{ code: 'ARGUMENT', context: { adapter: label } },
+				)
+			}
+			resolvedItems.push(adapter)
+		}
+		if (labels.length === 1) {
+			return { mode: 'override', labels, adapter: resolvedItems[0] }
+		}
+		const cacheKey = labels.join('\0')
+		const cached = this.#composed.get(cacheKey)
+		if (cached !== undefined) {
+			return { mode: 'override', labels, adapter: cached }
+		}
+		const composed = buildAdapterSum(resolvedItems)
+		if (composed !== undefined) this.#composed.set(cacheKey, composed)
+		return { mode: 'override', labels, adapter: composed }
+	}
+
+	// Builds the canonical binding key used by the adapter-epoch readers-writer gate.
+	#adapterKey(adapter: AdapterInterface | undefined): string {
+		if (adapter === undefined || adapter.scale === 0) return 'none'
+		return `${adapter.digest}:${adapter.scale === 0 ? 0 : adapter.scale}`
+	}
+
+	// Resolves canonical label(s) or digest matching one `(digest, scale)` pair in `#adapters`.
+	#findAdapterLabel(digest: string, scale: number): string | undefined {
+		const normalized = scale === 0 ? 0 : scale
+		for (const label of this.#adapters.list()) {
+			const candidate = this.#adapters.get(label)
+			if (candidate === undefined) continue
+			const candidateScale = candidate.scale === 0 ? 0 : candidate.scale
+			if (candidate.digest === digest && candidateScale === normalized) return label
+		}
+		return undefined
+	}
+
+	// Returns canonical active adapter attribution (label, sorted label list, or digest) when active.
+	#resolveActiveAdapterLabel(
+		request:
+			| { readonly mode: 'default' }
+			| {
+					readonly mode: 'override'
+					readonly labels: readonly string[]
+					readonly adapter: AdapterInterface | undefined
+			  },
+	): string | readonly string[] | undefined {
+		if (request.mode === 'override') {
+			const active = request.labels.filter((label) => {
+				const found = this.#adapters.get(label)
+				return found !== undefined && found.scale !== 0
+			})
+			if (active.length === 0) return undefined
+			if (active.length === 1) return active[0]
+			return Object.freeze(active)
+		}
+		const active = this.#backbone.adapter
+		if (active === undefined || active.scale === 0) return undefined
+		if (active.members === undefined) {
+			return this.#findAdapterLabel(active.digest, active.scale) ?? active.digest
+		}
+		const labels = Array.from(
+			new Set(
+				active.members.map(
+					(member) => this.#findAdapterLabel(member.digest, member.scale) ?? member.digest,
+				),
+			),
+		).toSorted()
+		if (labels.length === 0) return undefined
+		if (labels.length === 1) return labels[0]
+		return Object.freeze(labels)
+	}
+
+	// Acquires a reader lease for the requested adapter binding, switching under writer exclusivity
+	// when needed and restoring `#defaultAdapter` when returning from a per-call override or mutation.
+	async #acquireReader(
+		requestedInput: string | readonly string[] | undefined,
+		initialRequest:
+			| { readonly mode: 'default' }
+			| {
+					readonly mode: 'override'
+					readonly labels: readonly string[]
+					readonly adapter: AdapterInterface | undefined
+			  },
+		signal: AbortSignal,
+	): Promise<string | readonly string[] | undefined> {
+		const startRevision = this.#adapterRevision
+		const currentKey = this.#adapterKey(this.#backbone.adapter)
+		if (this.#overridden && currentKey !== this.#overrideKey) {
+			this.#overridden = false
+			this.#overrideKey = undefined
+		}
+		const restoreDefault =
+			initialRequest.mode === 'default' && (this.#overridden || this.#defaultDirty)
+		const desiredAdapter =
+			initialRequest.mode === 'override'
+				? initialRequest.adapter
+				: restoreDefault
+					? this.#defaultAdapter
+					: this.#backbone.adapter
+		const targetKey = this.#adapterKey(desiredAdapter)
+		const gate = Promise.withResolvers<boolean>()
+		if (
+			!this.#writerActive &&
+			this.#gateWaiters.length === 0 &&
+			!restoreDefault &&
+			(this.#activeReaders === 0 || this.#readerTargetKey === targetKey) &&
+			currentKey === targetKey
+		) {
+			this.#activeReaders += 1
+			this.#readerTargetKey = targetKey
+			gate.resolve(false)
+		} else if (signal.aborted) {
+			throw new ProviderAbortError({ content: '' })
+		} else {
+			const waiter = {
+				mode: 'read' as const,
+				targetKey,
+				requestedInput,
+				revision: startRevision,
+				resolve: gate.resolve,
+				reject: gate.reject,
+			}
+			this.#activeWaiters.add(waiter)
+			signal.addEventListener(
+				'abort',
+				() => {
+					if (!this.#activeWaiters.delete(waiter)) return
+					const idx = this.#gateWaiters.indexOf(waiter)
+					if (idx !== -1) this.#gateWaiters.splice(idx, 1)
+					waiter.reject(new ProviderAbortError({ content: '' }))
+					this.#pumpGate()
+				},
+				{ once: true },
+			)
+			this.#gateWaiters.push(waiter)
+			this.#pumpGate()
+		}
+		const enteredAsWriter = await gate.promise
+		if (enteredAsWriter) {
+			try {
+				if (signal.aborted) throw new ProviderAbortError({ content: '' })
+				const effectiveRequest =
+					initialRequest.mode === 'override' && this.#adapterRevision !== startRevision
+						? this.#resolveRequestedAdapter(requestedInput)
+						: initialRequest
+				const current = this.#backbone.adapter
+				if (this.#overridden && this.#adapterKey(current) !== this.#overrideKey) {
+					this.#overridden = false
+					this.#overrideKey = undefined
+				}
+				const nextRestore =
+					effectiveRequest.mode === 'default' && (this.#overridden || this.#defaultDirty)
+				const nextAdapter =
+					effectiveRequest.mode === 'override'
+						? effectiveRequest.adapter
+						: nextRestore
+							? this.#defaultAdapter
+							: current
+				const needsSwitch =
+					current?.digest !== nextAdapter?.digest || current?.scale !== nextAdapter?.scale
+				if (needsSwitch && this.#backbone.adapt !== undefined) {
+					if (effectiveRequest.mode === 'override' && !this.#overridden) {
+						this.#defaultAdapter = current
+					}
+					await this.#backbone.adapt(nextAdapter, { signal })
+				} else if (effectiveRequest.mode === 'override' && !this.#overridden) {
+					this.#defaultAdapter = current
+				}
+				if (effectiveRequest.mode === 'override') {
+					this.#overridden = true
+					this.#overrideKey = this.#adapterKey(this.#backbone.adapter)
+				} else if (nextRestore) {
+					this.#overridden = false
+					this.#overrideKey = undefined
+					this.#defaultDirty = false
+				}
+				const activeKey = this.#adapterKey(this.#backbone.adapter)
+				this.#writerActive = false
+				this.#activeReaders = 1
+				this.#readerTargetKey = activeKey
+				this.#pumpGate()
+				return this.#resolveActiveAdapterLabel(effectiveRequest)
+			} catch (error) {
+				this.#writerActive = false
+				this.#pumpGate()
+				if (signal.aborted) {
+					throw new ProviderAbortError(
+						{ content: '' },
+						isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
+					)
+				}
+				throw error
+			}
+		}
+		return this.#resolveActiveAdapterLabel(initialRequest)
+	}
+
+	// Acquires an exclusive writer lease for `provider.adapt()`.
+	async #acquireWriter(signal: AbortSignal | undefined): Promise<void> {
+		if (!this.#writerActive && this.#activeReaders === 0 && this.#gateWaiters.length === 0) {
+			this.#writerActive = true
+			return
+		}
+		if (signal?.aborted) {
+			throw new InferError('The adapter switch was aborted.', {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		const gate = Promise.withResolvers<boolean>()
+		const waiter = {
+			mode: 'write' as const,
+			targetKey: undefined,
+			requestedInput: undefined,
+			revision: this.#adapterRevision,
+			resolve: gate.resolve,
+			reject: gate.reject,
+		}
+		this.#activeWaiters.add(waiter)
+		signal?.addEventListener(
+			'abort',
+			() => {
+				if (!this.#activeWaiters.delete(waiter)) return
+				const idx = this.#gateWaiters.indexOf(waiter)
+				if (idx !== -1) this.#gateWaiters.splice(idx, 1)
+				waiter.reject(
+					new InferError('The adapter switch was aborted.', {
+						code: 'ABORT',
+						cause: signal.reason,
+					}),
+				)
+				this.#pumpGate()
+			},
+			{ once: true },
+		)
+		this.#gateWaiters.push(waiter)
+		this.#pumpGate()
+		await gate.promise
+	}
+
+	// Releases one reader lease and advances queued writers or readers.
+	#releaseReader(): void {
+		if (this.#activeReaders > 0) this.#activeReaders -= 1
+		if (this.#activeReaders === 0) {
+			this.#readerTargetKey = undefined
+			this.#pumpGate()
+		}
+	}
+
+	// Releases the exclusive writer lease and advances queued writers or readers.
+	#releaseWriter(): void {
+		this.#writerActive = false
+		this.#pumpGate()
+	}
+
+	// Advances FIFO waiters on the adapter-epoch readers-writer gate without writer starvation.
+	#pumpGate(): void {
+		if (this.#writerActive) return
+		const head = this.#gateWaiters[0]
+		if (head === undefined) return
+		const activeKey = this.#adapterKey(this.#backbone.adapter)
+		if (this.#overridden && activeKey !== this.#overrideKey) {
+			this.#overridden = false
+			this.#overrideKey = undefined
+		}
+		if (head.mode === 'write') {
+			if (this.#activeReaders > 0) return
+			this.#gateWaiters.shift()
+			this.#activeWaiters.delete(head)
+			this.#writerActive = true
+			head.resolve(true)
+			return
+		}
+		const effectiveRestore =
+			head.requestedInput === undefined && (this.#overridden || this.#defaultDirty)
+		const effectiveKey =
+			head.requestedInput !== undefined
+				? head.targetKey
+				: effectiveRestore
+					? this.#adapterKey(this.#defaultAdapter)
+					: activeKey
+		const needsSwitch =
+			effectiveRestore || effectiveKey !== activeKey || head.revision !== this.#adapterRevision
+		if (needsSwitch) {
+			if (this.#activeReaders > 0) return
+			this.#gateWaiters.shift()
+			this.#activeWaiters.delete(head)
+			this.#writerActive = true
+			head.resolve(true)
+			return
+		}
+		if (this.#activeReaders > 0 && this.#readerTargetKey !== effectiveKey) return
+		for (;;) {
+			const next = this.#gateWaiters[0]
+			if (next === undefined || next.mode !== 'read') return
+			const nextRestore =
+				next.requestedInput === undefined && (this.#overridden || this.#defaultDirty)
+			const nextKey =
+				next.requestedInput !== undefined
+					? next.targetKey
+					: nextRestore
+						? this.#adapterKey(this.#defaultAdapter)
+						: activeKey
+			if (nextRestore || nextKey !== activeKey || next.revision !== this.#adapterRevision) return
+			this.#gateWaiters.shift()
+			this.#activeWaiters.delete(next)
+			this.#activeReaders += 1
+			this.#readerTargetKey = activeKey
+			next.resolve(false)
 		}
 	}
 
@@ -1021,17 +1530,24 @@ export class InferProvider implements ProviderInterface {
 		text: string,
 		usage: NonNullable<ProviderResult['usage']>,
 		truncated: boolean | undefined,
-	): ProviderResult {
-		if (parser !== undefined) {
-			const { content, thinking, calls } = parser.result
-			return buildProviderResult(content, thinking, calls, usage, truncated)
-		}
-		return buildProviderResult(
-			splitter === undefined ? text : splitter.content,
-			splitter?.thinking ?? '',
-			[],
-			usage,
-			truncated,
-		)
+		adapter?: string | readonly string[],
+	): InferProviderResult {
+		const base =
+			parser !== undefined
+				? buildProviderResult(
+						parser.result.content,
+						parser.result.thinking,
+						parser.result.calls,
+						usage,
+						truncated,
+					)
+				: buildProviderResult(
+						splitter === undefined ? text : splitter.content,
+						splitter?.thinking ?? '',
+						[],
+						usage,
+						truncated,
+					)
+		return adapter === undefined ? base : { ...base, adapter }
 	}
 }

@@ -3599,6 +3599,28 @@ export const ADAPTER_FORMATS = Object.freeze(['F32', 'F16', 'BF16'] as const)
 export const ADAPTER_TENSOR_PATTERN = /^blk\.(\d+)\.([a-z0-9_]+)\.weight\.(lora_a|lora_b)$/
 
 /**
+ * Holds the default CPU memory cap in bytes across all parked bindings, slots, and prefix
+ * snapshots kept by a `Backbone` (`256 MiB`).
+ *
+ * @example
+ * ```ts
+ * BINDING_BUDGET // 268435456
+ * ```
+ */
+export const BINDING_BUDGET = 2 ** 28
+
+/**
+ * Holds the default GPU memory cap in bytes across pooled adapter buffers kept resident by a
+ * `GraphicsForward` (`256 MiB`).
+ *
+ * @example
+ * ```ts
+ * ADAPTER_BUDGET // 268435456
+ * ```
+ */
+export const ADAPTER_BUDGET = 2 ** 28
+
+/**
  * Holds the vocabulary strip width used by strip-mined cross-entropy scoring and readout passes.
  *
  * @example

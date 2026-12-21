@@ -4524,4 +4524,551 @@ describe('Backbone hybrid advance rewind', () => {
 		expect(secondStep.done).toBe(true)
 		expect(restoreCounts).toHaveLength(restoresBeforeResume)
 	})
+
+	it.each([
+		['llama-q8', BASE, TINY_ARCHITECTURE, 16, 'attn_q'],
+		['hybrid-q8', HYBRID, TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT, 'attn_qkv'],
+	] as const)(
+		'parks and restores per-binding KV and delta caches across adapt A -> B -> A in Q8_0/F16 (%s)',
+		async (_label, bytes, arch, limit, target) => {
+			const options = await createBackboneOptions(bytes, limit)
+			const context = { ...options.context, strict: false }
+			const inner = new KernelForward({ ...pickKernelForwardOptions(options), context })
+			const stats: { loads: number; saves: number; pasts: number[] } = {
+				loads: 0,
+				saves: 0,
+				pasts: [],
+			}
+			const backbone = new Backbone({
+				...options,
+				context,
+				bindings: 2,
+				forward: Object.assign(createSelectionForward(inner).forward, {
+					save: async (command: Parameters<NonNullable<typeof inner.save>>[0]) => {
+						stats.saves += 1
+						return inner.save(command)
+					},
+					load: async (command: Parameters<NonNullable<typeof inner.load>>[0]) => {
+						stats.loads += 1
+						return inner.load(command)
+					},
+					predict: (command: PredictCommand) => {
+						stats.pasts.push(command.past)
+						return inner.predict(command)
+					},
+					adapt: (command: Parameters<NonNullable<typeof inner.adapt>>[0]) => inner.adapt(command),
+				}),
+			})
+			onTestFinished(() => backbone.destroy())
+			const adapterA = new Adapter({
+				digest: 'a'.repeat(64),
+				family: arch.family,
+				alpha: 4,
+				base: options.digest,
+				pairs: [buildAdapterPair(arch, 0, target, 2, 4, 7)],
+			})
+			const adapterB = new Adapter({
+				digest: 'b'.repeat(64),
+				family: arch.family,
+				alpha: 4,
+				base: options.digest,
+				pairs: [buildAdapterPair(arch, 0, target, 2, 4, 13)],
+			})
+			const prefix = [1, 2, 3]
+			const nextSeq = [1, 2, 3, 4]
+			await backbone.adapt?.(adapterA)
+			await backbone.predict(prefix)
+			await backbone.adapt?.(adapterB)
+			await backbone.predict(prefix)
+			expect(stats.saves).toBeGreaterThanOrEqual(1)
+			const loadsBeforeReturn = stats.loads
+			await backbone.adapt?.(adapterA)
+			expect(stats.loads).toBe(loadsBeforeReturn + 1)
+			const warmA = await backbone.predict(nextSeq)
+			expect(stats.pasts.at(-1)).toBe(prefix.length)
+
+			const coldOptions = await createBackboneOptions(bytes, limit)
+			const coldContext = { ...coldOptions.context, strict: false }
+			const cold = new Backbone({
+				...coldOptions,
+				context: coldContext,
+				forward: new KernelForward({
+					...pickKernelForwardOptions(coldOptions),
+					context: coldContext,
+				}),
+			})
+			onTestFinished(() => cold.destroy())
+			await cold.adapt?.(adapterA)
+			const coldA = await cold.predict(nextSeq)
+			const maxDiff = warmA.reduce(
+				(best, value, idx) => Math.max(best, Math.abs(value - (coldA[idx] ?? 0))),
+				0,
+			)
+			expect(maxDiff).toBeLessThan(0.5)
+		},
+	)
+
+	it.each([
+		['llama-f32', BASE, TINY_ARCHITECTURE, 16, 'attn_q'],
+		['hybrid-f32', HYBRID, TINY_HYBRID_ARCHITECTURE, TINY_HYBRID_LIMIT, 'attn_qkv'],
+	] as const)(
+		'parks and restores per-binding KV and delta caches across adapt A -> B -> A in strict F32 (%s)',
+		async (_label, bytes, arch, limit, target) => {
+			const options = await createBackboneOptions(bytes, limit)
+			const context = { ...options.context, strict: true }
+			const inner = new KernelForward({ ...pickKernelForwardOptions(options), context })
+			const stats: { loads: number; saves: number; pasts: number[] } = {
+				loads: 0,
+				saves: 0,
+				pasts: [],
+			}
+			const backbone = new Backbone({
+				...options,
+				context,
+				bindings: 2,
+				forward: Object.assign(createSelectionForward(inner).forward, {
+					save: async (command: Parameters<NonNullable<typeof inner.save>>[0]) => {
+						stats.saves += 1
+						return inner.save(command)
+					},
+					load: async (command: Parameters<NonNullable<typeof inner.load>>[0]) => {
+						stats.loads += 1
+						return inner.load(command)
+					},
+					predict: (command: PredictCommand) => {
+						stats.pasts.push(command.past)
+						return inner.predict(command)
+					},
+					adapt: (command: Parameters<NonNullable<typeof inner.adapt>>[0]) => inner.adapt(command),
+				}),
+			})
+			onTestFinished(() => backbone.destroy())
+			const adapterA = new Adapter({
+				digest: 'a'.repeat(64),
+				family: arch.family,
+				alpha: 4,
+				base: options.digest,
+				pairs: [buildAdapterPair(arch, 0, target, 2, 4, 7)],
+			})
+			const adapterB = new Adapter({
+				digest: 'b'.repeat(64),
+				family: arch.family,
+				alpha: 4,
+				base: options.digest,
+				pairs: [buildAdapterPair(arch, 0, target, 2, 4, 13)],
+			})
+			const prefix = [1, 2, 3]
+			const nextSeq = [1, 2, 3, 4]
+			await backbone.adapt?.(adapterA)
+			await backbone.predict(prefix)
+			await backbone.adapt?.(adapterB)
+			await backbone.predict(prefix)
+			expect(stats.saves).toBeGreaterThanOrEqual(1)
+			const loadsBeforeReturn = stats.loads
+			await backbone.adapt?.(adapterA)
+			expect(stats.loads).toBe(loadsBeforeReturn + 1)
+			const warmA = await backbone.predict(nextSeq)
+			expect(stats.pasts.at(-1)).toBe(prefix.length)
+
+			const coldOptions = await createBackboneOptions(bytes, limit)
+			const coldContext = { ...coldOptions.context, strict: true }
+			const cold = new Backbone({
+				...coldOptions,
+				context: coldContext,
+				forward: new KernelForward({
+					...pickKernelForwardOptions(coldOptions),
+					context: coldContext,
+				}),
+			})
+			onTestFinished(() => cold.destroy())
+			await cold.adapt?.(adapterA)
+			const coldA = await cold.predict(nextSeq)
+			expect(warmA).toStrictEqual(coldA)
+		},
+	)
+
+	it('auto-parks the live keyed slot before cold embed, score, and prefixes calls overwrite row 0', async () => {
+		const options = await createBackboneOptions(BASE, 24)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const baseForward = createSelectionForward(inner).forward
+		const pasts: number[] = []
+		const stats = { saves: 0, loads: 0 }
+		const backbone = new Backbone({
+			...options,
+			slots: 2,
+			bindings: 2,
+			forward: Object.assign({}, baseForward, {
+				save: async (command: Parameters<NonNullable<typeof inner.save>>[0]) => {
+					stats.saves += 1
+					return inner.save(command)
+				},
+				load: async (command: Parameters<NonNullable<typeof inner.load>>[0]) => {
+					stats.loads += 1
+					return inner.load(command)
+				},
+				select: (command: Parameters<typeof baseForward.select>[0]) => {
+					pasts.push(command.past)
+					return baseForward.select(command)
+				},
+				predict: (command: PredictCommand) => {
+					pasts.push(command.past)
+					return inner.predict(command)
+				},
+				score: (command: Parameters<NonNullable<typeof inner.score>>[0]) => inner.score(command),
+				prefixes: (command: Parameters<NonNullable<typeof inner.prefixes>>[0]) =>
+					inner.prefixes(command),
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+		const prefix = [1, 2, 3]
+		const [first] = await collectGeneration(backbone.generate(prefix, { limit: 1, slot: 'chat-1' }))
+		expect(first.length).toBe(1)
+		const savesAfterTurn = stats.saves
+		await backbone.embed([7, 8], 1)
+		expect(stats.saves).toBeGreaterThan(savesAfterTurn)
+		await collectGeneration(backbone.generate([...prefix, ...first], { limit: 1, slot: 'chat-1' }))
+		expect(stats.loads).toBeGreaterThanOrEqual(1)
+		expect(pasts.at(-1)).toBeGreaterThan(0)
+
+		const savesBeforeScore = stats.saves
+		await backbone.score?.([4, 5, 6])
+		expect(stats.saves).toBeGreaterThan(savesBeforeScore)
+
+		// Re-activate chat-1 so prefixes also sees a live keyed slot to auto-park.
+		await collectGeneration(backbone.generate([...prefix, ...first], { limit: 1, slot: 'chat-1' }))
+		const savesBeforePrefixes = stats.saves
+		await backbone.prefixes?.([4, 5, 6])
+		expect(stats.saves).toBeGreaterThan(savesBeforePrefixes)
+	})
+
+	it('evicts LRU inactive bindings by bindings count and budget, fails soft for oversize, and clears on destroy', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const stats = { loads: 0 }
+		const backbone = new Backbone({
+			...options,
+			bindings: 2,
+			forward: Object.assign(createSelectionForward(inner).forward, {
+				load: async (command: Parameters<NonNullable<typeof inner.load>>[0]) => {
+					stats.loads += 1
+					return inner.load(command)
+				},
+				adapt: (command: Parameters<NonNullable<typeof inner.adapt>>[0]) => inner.adapt(command),
+			}),
+		})
+		const a = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 3)],
+		})
+		const b = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 5)],
+		})
+		const c = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+		})
+		await backbone.adapt?.(a)
+		await backbone.predict([1, 2, 3])
+		await backbone.adapt?.(b)
+		await backbone.predict([1, 2, 3])
+		await backbone.adapt?.(c)
+		await backbone.predict([1, 2, 3])
+		const loadsBeforeA = stats.loads
+		await backbone.adapt?.(a)
+		expect(stats.loads).toBe(loadsBeforeA)
+		await backbone.destroy()
+
+		// Oversize budget fails soft (never throws, skips parking and misses on return).
+		const tinyBudgetOptions = await createBackboneOptions(BASE, 16)
+		const tinyInner = new KernelForward(pickKernelForwardOptions(tinyBudgetOptions))
+		const tinyStats = { loads: 0 }
+		const tinyBudget = new Backbone({
+			...tinyBudgetOptions,
+			bindings: 2,
+			budget: 1,
+			forward: Object.assign(createSelectionForward(tinyInner).forward, {
+				load: async (command: Parameters<NonNullable<typeof tinyInner.load>>[0]) => {
+					tinyStats.loads += 1
+					return tinyInner.load(command)
+				},
+				adapt: (command: Parameters<NonNullable<typeof tinyInner.adapt>>[0]) =>
+					tinyInner.adapt(command),
+			}),
+		})
+		onTestFinished(() => tinyBudget.destroy())
+		await tinyBudget.adapt?.(a)
+		await tinyBudget.predict([1, 2, 3])
+		await tinyBudget.adapt?.(b)
+		await tinyBudget.adapt?.(a)
+		expect(tinyStats.loads).toBe(0)
+	})
+
+	it('preserves active binding on abort during save, clears live slot on abort after switch, and refuses bindings > 1 without save/load', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const unsupported = captureError(
+			() =>
+				new Backbone({
+					...options,
+					bindings: 2,
+					forward: {
+						embed: (command) => inner.embed(command),
+						predict: (command) => inner.predict(command),
+						adapt: (command) => inner.adapt(command),
+						destroy: () => inner.destroy(),
+					},
+				}),
+		)
+		expect(unsupported).toMatchObject({ code: 'UNSUPPORTED' })
+
+		const controller = new AbortController()
+		const backbone = new Backbone({
+			...options,
+			bindings: 2,
+			forward: Object.assign(createSelectionForward(inner).forward, {
+				save: async (command: Parameters<NonNullable<typeof inner.save>>[0]) => {
+					controller.abort()
+					return inner.save(command)
+				},
+				adapt: (command: Parameters<NonNullable<typeof inner.adapt>>[0]) => inner.adapt(command),
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 3)],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 5)],
+		})
+		await backbone.adapt?.(adapterA)
+		await backbone.predict([1, 2, 3])
+		await expect(backbone.adapt?.(adapterB, { signal: controller.signal })).rejects.toMatchObject({
+			code: 'ABORT',
+		})
+		expect(backbone.adapter?.digest).toBe(adapterA.digest)
+
+		// Single-slot Cache Bag (slots: 1, bindings: 2) still auto-parks conversation KV on embed.
+		const singleSlotOptions = await createBackboneOptions(BASE, 24)
+		const singleInner = new KernelForward(pickKernelForwardOptions(singleSlotOptions))
+		const singleBaseForward = createSelectionForward(singleInner).forward
+		const singleStats: { saves: number; loads: number; pasts: number[] } = {
+			saves: 0,
+			loads: 0,
+			pasts: [],
+		}
+		const singleBackbone = new Backbone({
+			...singleSlotOptions,
+			slots: 1,
+			bindings: 2,
+			forward: Object.assign({}, singleBaseForward, {
+				save: async (command: Parameters<NonNullable<typeof singleInner.save>>[0]) => {
+					singleStats.saves += 1
+					return singleInner.save(command)
+				},
+				load: async (command: Parameters<NonNullable<typeof singleInner.load>>[0]) => {
+					singleStats.loads += 1
+					return singleInner.load(command)
+				},
+				select: (command: Parameters<typeof singleBaseForward.select>[0]) => {
+					singleStats.pasts.push(command.past)
+					return singleBaseForward.select(command)
+				},
+				predict: (command: PredictCommand) => {
+					singleStats.pasts.push(command.past)
+					return singleInner.predict(command)
+				},
+				adapt: (command: Parameters<NonNullable<typeof singleInner.adapt>>[0]) =>
+					singleInner.adapt(command),
+			}),
+		})
+		onTestFinished(() => singleBackbone.destroy())
+		const [singleFirst] = await collectGeneration(
+			singleBackbone.generate([1, 2, 3], { limit: 1, slot: 'solo' }),
+		)
+		const singleSavesBeforeEmbed = singleStats.saves
+		await singleBackbone.embed([7, 8], 1)
+		expect(singleStats.saves).toBeGreaterThan(singleSavesBeforeEmbed)
+		await collectGeneration(
+			singleBackbone.generate([1, 2, 3, ...singleFirst], { limit: 1, slot: 'solo' }),
+		)
+		expect(singleStats.loads).toBeGreaterThanOrEqual(1)
+		expect(singleStats.pasts.at(-1)).toBeGreaterThan(0)
+
+		// undefined <-> adapter.scaled(0) share 'none|none' key and preserve warm KV.
+		await singleBackbone.predict([1, 2, 3])
+		await singleBackbone.adapt?.(adapterA.scaled(0))
+		await singleBackbone.predict([1, 2, 3, 4])
+		expect(singleStats.pasts.at(-1)).toBe(3)
+
+		// Abort after forward switch (during load on return) leaves live slot empty (past === 0).
+		const abortLoadCtrl = new AbortController()
+		const abortLoadOptions = await createBackboneOptions(BASE, 16)
+		const abortLoadInner = new KernelForward(pickKernelForwardOptions(abortLoadOptions))
+		const abortLoadControl = { armed: false }
+		const abortLoadPasts: number[] = []
+		const abortLoadBackbone = new Backbone({
+			...abortLoadOptions,
+			bindings: 2,
+			forward: Object.assign(createSelectionForward(abortLoadInner).forward, {
+				predict: (command: PredictCommand) => {
+					abortLoadPasts.push(command.past)
+					return abortLoadInner.predict(command)
+				},
+				adapt: async (command: Parameters<NonNullable<typeof abortLoadInner.adapt>>[0]) => {
+					await abortLoadInner.adapt(command)
+					if (abortLoadControl.armed) abortLoadCtrl.abort()
+				},
+			}),
+		})
+		onTestFinished(() => abortLoadBackbone.destroy())
+		await abortLoadBackbone.adapt?.(adapterA)
+		await abortLoadBackbone.predict([1, 2, 3])
+		await abortLoadBackbone.adapt?.(adapterB)
+		await abortLoadBackbone.predict([1, 2, 3])
+		abortLoadControl.armed = true
+		await expect(
+			abortLoadBackbone.adapt?.(adapterA, { signal: abortLoadCtrl.signal }),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		await abortLoadBackbone.predict([1, 2, 3, 4])
+		expect(abortLoadPasts.at(-1)).toBe(0)
+	})
+
+	it('switches Cache Bag entries when clearing adapt(undefined) or section(undefined) with bindings > 1', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const stats: { loads: number; saves: number; pasts: number[] } = {
+			loads: 0,
+			saves: 0,
+			pasts: [],
+		}
+		const backbone = new Backbone({
+			...options,
+			bindings: 2,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				save: async (command: Parameters<NonNullable<typeof inner.save>>[0]) => {
+					stats.saves += 1
+					return inner.save(command)
+				},
+				load: async (command: Parameters<NonNullable<typeof inner.load>>[0]) => {
+					stats.loads += 1
+					return inner.load(command)
+				},
+				predict: (command: PredictCommand) => {
+					stats.pasts.push(command.past)
+					return inner.predict(command)
+				},
+				adapt: (command: Parameters<NonNullable<typeof inner.adapt>>[0]) => inner.adapt(command),
+				section: (command: Parameters<NonNullable<typeof inner.section>>[0]) =>
+					inner.section(command),
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+
+		const coldOptions = await createBackboneOptions(BASE, 16)
+		const cold = new Backbone({
+			...coldOptions,
+			forward: new KernelForward(pickKernelForwardOptions(coldOptions)),
+		})
+		onTestFinished(() => cold.destroy())
+
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: TINY_ARCHITECTURE.family,
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+		})
+		const prefix = [1, 2, 3]
+		const nextSeq = [1, 2, 3, 4]
+		const coldBase = await cold.predict(nextSeq)
+		await cold.adapt?.(adapterA)
+		const coldAdapterA = await cold.predict(nextSeq)
+
+		// base -> adapt(adapterA) -> adapt(undefined) -> adapt(adapterA)
+		await backbone.predict(prefix)
+		await backbone.adapt?.(adapterA)
+		await backbone.predict(prefix)
+		const savesBeforeClearAdapt = stats.saves
+		const loadsBeforeClearAdapt = stats.loads
+		await backbone.adapt?.(undefined)
+		expect(stats.saves).toBe(savesBeforeClearAdapt + 1)
+		expect(stats.loads).toBe(loadsBeforeClearAdapt + 1)
+		const warmBaseAfterAdapt = await backbone.predict(nextSeq)
+		expect(stats.pasts.at(-1)).toBe(prefix.length)
+		expect(warmBaseAfterAdapt).toStrictEqual(coldBase)
+
+		const loadsBeforeReturnAdapt = stats.loads
+		await backbone.adapt?.(adapterA)
+		expect(stats.loads).toBe(loadsBeforeReturnAdapt + 1)
+		const warmAdapterA = await backbone.predict(nextSeq)
+		expect(stats.pasts.at(-1)).toBe(prefix.length)
+		expect(warmAdapterA).toStrictEqual(coldAdapterA)
+
+		// base -> section(patchA) -> section(undefined)
+		const sectionOptions = await createBackboneOptions(BASE, 16)
+		const sectionInner = new KernelForward(pickKernelForwardOptions(sectionOptions))
+		const sectionStats: { loads: number; saves: number; pasts: number[] } = {
+			loads: 0,
+			saves: 0,
+			pasts: [],
+		}
+		const sectionBackbone = new Backbone({
+			...sectionOptions,
+			bindings: 2,
+			forward: Object.assign({}, createSelectionForward(sectionInner).forward, {
+				save: async (command: Parameters<NonNullable<typeof sectionInner.save>>[0]) => {
+					sectionStats.saves += 1
+					return sectionInner.save(command)
+				},
+				load: async (command: Parameters<NonNullable<typeof sectionInner.load>>[0]) => {
+					sectionStats.loads += 1
+					return sectionInner.load(command)
+				},
+				predict: (command: PredictCommand) => {
+					sectionStats.pasts.push(command.past)
+					return sectionInner.predict(command)
+				},
+				adapt: (command: Parameters<NonNullable<typeof sectionInner.adapt>>[0]) =>
+					sectionInner.adapt(command),
+				section: (command: Parameters<NonNullable<typeof sectionInner.section>>[0]) =>
+					sectionInner.section(command),
+			}),
+		})
+		onTestFinished(() => sectionBackbone.destroy())
+		const sectionPatch = new Section({
+			digest: 'c'.repeat(64),
+			family: 'llama',
+			base: sectionOptions.digest,
+			entries: [buildSectionEntry(sectionOptions.context.architecture, 'output_norm')],
+		})
+		await sectionBackbone.predict(prefix)
+		await sectionBackbone.section?.(sectionPatch)
+		await sectionBackbone.predict(prefix)
+		const savesBeforeClearSection = sectionStats.saves
+		const loadsBeforeClearSection = sectionStats.loads
+		await sectionBackbone.section?.(undefined)
+		expect(sectionStats.saves).toBe(savesBeforeClearSection + 1)
+		expect(sectionStats.loads).toBe(loadsBeforeClearSection + 1)
+		const warmBaseAfterSection = await sectionBackbone.predict(nextSeq)
+		expect(sectionStats.pasts.at(-1)).toBe(prefix.length)
+		expect(warmBaseAfterSection).toStrictEqual(coldBase)
+	})
 })

@@ -1,6 +1,6 @@
 import type { EmitterErrorHandler, EmitterHooks } from '@orkestrel/emitter'
 import type { OptionFieldsFor } from '@orkestrel/contract'
-import type { JudgeInterface, ProviderInterface } from '@orkestrel/agent'
+import type { JudgeInterface } from '@orkestrel/agent'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
 	AdapterInput,
@@ -53,6 +53,7 @@ import type {
 	KernelBackwardOptions,
 	KernelForwardOptions,
 	InferJudgeOptions,
+	InferProviderInterface,
 	InferProviderOptions,
 	MaskState,
 	SamplerInterface,
@@ -469,6 +470,8 @@ export async function createBackbone(
 			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 			slots: optionalOption(isNumber),
 			prefixes: optionalOption(isNumber),
+			bindings: optionalOption(isNumber),
+			budget: optionalOption(isNumber),
 			adapter: optionalOption(
 				(value): value is AdapterInterface =>
 					isObject(value) &&
@@ -500,6 +503,9 @@ export async function createBackbone(
 			check: (candidate) => {
 				checkCount(candidate.limit, 'A backbone', 'limit')
 				if (candidate.slots !== undefined) checkCount(candidate.slots, 'A backbone', 'slots')
+				if (candidate.bindings !== undefined)
+					checkCount(candidate.bindings, 'A backbone', 'bindings')
+				if (candidate.budget !== undefined) checkCount(candidate.budget, 'A backbone', 'budget')
 				if (candidate.prefixes !== undefined && !matchesCount(candidate.prefixes, 0)) {
 					throw new InferError(
 						`A backbone needs a non-negative integer prefixes; ${renderNumber(candidate.prefixes)} is not one.`,
@@ -621,6 +627,8 @@ export async function createBackbone(
 					error: resolved.error,
 					slots: resolved.slots,
 					prefixes: resolved.prefixes,
+					bindings: resolved.bindings,
+					budget: resolved.budget,
 					pager: resolved.pager,
 				}),
 			})
@@ -1467,7 +1475,7 @@ export function createQwen35Format(): ChatFormatInterface {
  * const result = await agent.generate({ prompt: { content: 'Where is my refund?' } })
  * ```
  */
-export function createInferProvider(options: InferProviderOptions): ProviderInterface {
+export function createInferProvider(options: InferProviderOptions): InferProviderInterface {
 	return new InferProvider(options)
 }
 
@@ -1773,6 +1781,8 @@ export async function createSharedBackbone(
 			error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 			slots: optionalOption(isNumber),
 			prefixes: optionalOption(isNumber),
+			bindings: optionalOption(isNumber),
+			budget: optionalOption(isNumber),
 			pager: optionalOption(isExpertPager),
 		} satisfies OptionFieldsFor<SharedBackboneInput>,
 		{
@@ -1797,6 +1807,9 @@ export async function createSharedBackbone(
 					)
 				}
 				if (candidate.slots !== undefined) checkCount(candidate.slots, 'A backbone', 'slots')
+				if (candidate.bindings !== undefined)
+					checkCount(candidate.bindings, 'A backbone', 'bindings')
+				if (candidate.budget !== undefined) checkCount(candidate.budget, 'A backbone', 'budget')
 				if (candidate.prefixes !== undefined && !matchesCount(candidate.prefixes, 0)) {
 					throw new InferError(
 						`A backbone needs a non-negative integer prefixes; ${renderNumber(candidate.prefixes)} is not one.`,
@@ -1858,6 +1871,8 @@ export async function createSharedBackbone(
 					error: resolved.error,
 					slots: resolved.slots,
 					prefixes: resolved.prefixes,
+					bindings: resolved.bindings,
+					budget: resolved.budget,
 					pager: resolved.pager,
 				}),
 			})
@@ -1955,6 +1970,8 @@ export async function createGraphicsForward(
 			taper: optionalOption(isNumber),
 			cap: optionalOption(isNumber),
 			cache: optionalOption(isCacheFormat),
+			adapters: optionalOption(isNumber),
+			budget: optionalOption(isNumber),
 			device: optionalOption(
 				(value): value is GPUDevice =>
 					isObject(value) && 'queue' in value && 'pushErrorScope' in value,
@@ -1989,6 +2006,10 @@ export async function createGraphicsForward(
 					candidate.context.strict,
 					'A graphics forward',
 				)
+				if (candidate.adapters !== undefined)
+					checkCount(candidate.adapters, 'A graphics forward', 'adapters')
+				if (candidate.budget !== undefined)
+					checkCount(candidate.budget, 'A graphics forward', 'budget')
 			},
 		},
 	)
@@ -2014,6 +2035,8 @@ export async function createGraphicsForward(
 					taper: resolved.taper,
 					cap: resolved.cap,
 					cache: resolved.cache,
+					adapters: resolved.adapters,
+					budget: resolved.budget,
 					features: resolved.features,
 					languages,
 				}),

@@ -11,6 +11,7 @@ import {
 } from '@orkestrel/agent'
 import { captureError, requireValue } from '@orkestrel/test'
 import {
+	Adapter,
 	buildHeadGGUF,
 	digestBytes,
 	createBackbone,
@@ -24,6 +25,7 @@ import {
 } from '@src/core'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildHeadFixture,
 	buildTinyBase,
 	buildTinyWeights,
@@ -457,5 +459,34 @@ describe('InferJudge', () => {
 		expect(isJudgeAbortError(abortError)).toBe(true)
 		expect(abortError).toHaveProperty(['partial', 'answers', 'noul', 'form'], 'noul')
 		expect(abortError).not.toHaveProperty(['partial', 'answers', 'choice'])
+	})
+
+	it('updates live model with active non-zero-scale adapter digest and scale without > or #', async () => {
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => backbone.destroy())
+		const judge = new InferJudge({ backbone, readout: true })
+		const baseModel = `${INFER_MODEL_PREFIX}${backbone.digest}`
+		expect(judge.model).toBe(baseModel)
+		const adapter = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: backbone.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')],
+		})
+		await backbone.adapt?.(adapter.scaled(0))
+		expect(judge.model).toBe(baseModel)
+		await backbone.adapt?.(adapter)
+		expect(judge.model).toBe(`${baseModel}+${adapter.digest}`)
+		expect(judge.model).not.toMatch(/[>#]/)
+		await backbone.adapt?.(adapter.scaled(0.5))
+		expect(judge.model).toBe(`${baseModel}+${adapter.digest}@0.5`)
+		expect(judge.model).not.toMatch(/[>#]/)
+		await backbone.adapt?.(undefined)
+		expect(judge.model).toBe(baseModel)
 	})
 })

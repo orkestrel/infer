@@ -126,6 +126,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	readonly #chunk: number
 	readonly #cache: CacheFormat
 	readonly #prefixCap: number
+	readonly #bindings: number
 	readonly #hybrid: boolean
 	readonly #deltaCount: number
 	readonly #deltaWindowSize: number
@@ -147,6 +148,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	readonly #prefixNodes = new Map<
 		string,
 		{
+			readonly binding: string
 			readonly hash: string
 			readonly parent: string
 			readonly entries: readonly SequenceEntry[]
@@ -158,6 +160,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly order: number
 		}
 	>()
+	readonly #bindingOrder = new Map<string, number>()
 	readonly #waiting: Array<{
 		readonly id: number
 		readonly mode: 'predict' | 'generate'
@@ -226,6 +229,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	#nextJobId = 0
 	#nextPageId = 0
 	#prefixOrder = 0
+	#bindingClock = 0
 	#hits = 0
 	#misses = 0
 	#epoch = 0
@@ -269,6 +273,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				chunk: defaultOption(isNumber, BATCH_CHUNK),
 				cache: defaultOption(isCacheFormat, 'F32'),
 				prefixes: defaultOption(isNumber, BATCH_PREFIXES),
+				bindings: defaultOption(isNumber, 1),
 				adapter: optionalOption(
 					(value): value is AdapterInterface =>
 						isObject(value) &&
@@ -313,6 +318,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					checkCount(candidate.slots, 'A batch scheduler', 'slots')
 					checkCount(candidate.block, 'A batch scheduler', 'block')
 					checkCount(candidate.chunk, 'A batch scheduler', 'chunk')
+					checkCount(candidate.bindings, 'A batch scheduler', 'bindings')
 					if (!matchesCount(candidate.prefixes, 0)) {
 						throw new InferError(
 							`A batch scheduler needs a non-negative integer prefix budget; it received ${String(candidate.prefixes)}.`,
@@ -342,6 +348,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			chunk,
 			cache,
 			prefixes,
+			bindings,
 			adapter,
 		} = resolved
 		this.#forward = forward
@@ -354,6 +361,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		this.#chunk = chunk
 		this.#cache = cache
 		this.#prefixCap = prefixes
+		this.#bindings = bindings
 		this.#adapter = adapter
 		const mixers = computeMixers(architecture)
 		const deltaCount = mixers.filter((mixer) => mixer === 'delta').length
@@ -659,6 +667,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			await this.#drainActive(signal)
 			await this.#serialize(async () => {
 				this.#check(signal, 'The adapter switch')
+				const prevKey = this.#adapterKey(this.#adapter)
+				const nextKey = this.#adapterKey(next)
 				const same = this.#adapter?.digest === next?.digest && this.#adapter?.scale === next?.scale
 				if (this.#forward.adapt !== undefined) {
 					await this.#forward.adapt(next === undefined ? {} : { adapter: next, scale: next.scale })
@@ -666,7 +676,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				this.#adapter = next
 				if (!same) {
 					this.#epoch += 1
-					this.#clearPrefixes()
+					if (this.#bindings <= 1) {
+						if (prevKey !== nextKey) this.#clearPrefixes()
+					} else {
+						this.#bindingClock += 1
+						this.#bindingOrder.set(nextKey, this.#bindingClock)
+						this.#evictBindings(nextKey)
+					}
 					this.#emitter.emit('adapt', this.#epoch, next?.digest)
 				}
 			})
@@ -1453,7 +1469,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			this.#zeroDeltaSlot(slot)
 			return { rows: 0, pages: [], prefixHashes: [] }
 		}
-		const adapterKey = this.#adapterKey()
+		const adapterKey = this.#adapterKey(this.#adapter)
 		const matched: Array<{
 			readonly hash: string
 			readonly pageId: number
@@ -1470,7 +1486,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const hash = computePrefixHash(adapterKey, priorHash, slice)
 			fullHashes.push(hash)
 			const node = this.#prefixNodes.get(hash)
-			if (node === undefined || !this.#matchesEntries(node.entries, slice)) break
+			if (
+				node === undefined ||
+				node.binding !== adapterKey ||
+				!this.#matchesEntries(node.entries, slice)
+			) {
+				break
+			}
 			this.#touchPrefix(hash)
 			cursor += this.#block
 			priorHash = hash
@@ -1488,7 +1510,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const slice = prompt.slice(cursor, cursor + len)
 			const hash = computePrefixHash(adapterKey, priorHash, slice)
 			const node = this.#prefixNodes.get(hash)
-			if (node === undefined || !this.#matchesEntries(node.entries, slice)) continue
+			if (
+				node === undefined ||
+				node.binding !== adapterKey ||
+				!this.#matchesEntries(node.entries, slice)
+			) {
+				continue
+			}
 			if (this.#hybrid && node.delta === undefined) continue
 			this.#touchPrefix(hash)
 			matched.push({
@@ -1543,7 +1571,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		if (active.prompt.length !== active.promptRows) return
 		const end = Math.min(nextProcessed, active.promptRows)
 		if (end <= prevProcessed) return
-		const adapterKey = this.#adapterKey()
+		const adapterKey = this.#adapterKey(this.#adapter)
 		const fullCount = Math.floor(end / this.#block)
 		const cachedBlocks = Math.min(active.progress[2] ?? 0, active.prefixHashes.length)
 		// Blocks below the watermark ended at or before `prevProcessed`, so only a hybrid prompt-end
@@ -1573,6 +1601,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 						? this.#snapshotDeltaSlot(active.slot, blockEnd)
 						: undefined
 				this.#insertPrefixNode(
+					adapterKey,
 					hash,
 					priorHash,
 					slice,
@@ -1595,6 +1624,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			if (pageId !== undefined && !this.#prefixNodes.has(hash)) {
 				const snapshot = this.#hybrid ? this.#snapshotDeltaSlot(active.slot, end) : undefined
 				this.#insertPrefixNode(
+					adapterKey,
 					hash,
 					priorHash,
 					slice,
@@ -1610,6 +1640,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 
 	// Inserts one radix prefix node, retains its physical KV page, and enforces LRU eviction limits.
 	#insertPrefixNode(
+		binding: string,
 		hash: string,
 		parent: string,
 		entries: readonly SequenceEntry[],
@@ -1621,7 +1652,10 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	): void {
 		this.#retainPage(pageId)
 		this.#prefixOrder += 1
+		this.#bindingClock += 1
+		this.#bindingOrder.set(binding, this.#bindingClock)
 		this.#prefixNodes.set(hash, {
+			binding,
 			hash,
 			parent,
 			entries: Array.from(entries),
@@ -1632,23 +1666,51 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			...(deltaBacking === undefined ? {} : { deltaBacking }),
 			order: this.#prefixOrder,
 		})
-		this.#evictPrefixes(hash)
+		this.#evictBindings(binding)
+		this.#evictPrefixes(binding, hash)
 	}
 
-	// Evicts least-recently-used prefix nodes when exceeding snapshot or cache capacity.
-	#evictPrefixes(protectedHash?: string): void {
+	// Evicts oldest inactive bindings whenever distinct cached bindings exceed `#bindings`.
+	#evictBindings(activeBinding: string): void {
+		const evictedCount = { total: 0 }
+		for (;;) {
+			const present = new Set<string>()
+			for (const node of this.#prefixNodes.values()) present.add(node.binding)
+			if (present.size <= this.#bindings) break
+			const victim = Array.from(present)
+				.filter((key) => key !== activeBinding)
+				.reduce<readonly [string, number] | undefined>((best, key) => {
+					const order = this.#bindingOrder.get(key) ?? 0
+					return best === undefined || order < best[1] ? [key, order] : best
+				}, undefined)
+			if (victim === undefined) break
+			for (const [hash, node] of Array.from(this.#prefixNodes.entries())) {
+				if (node.binding !== victim[0]) continue
+				this.#prefixNodes.delete(hash)
+				this.#releasePage(node.pageId)
+				this.#recycleDeltaSnapshot(node.delta, node.deltaBacking)
+				evictedCount.total += 1
+			}
+			this.#bindingOrder.delete(victim[0])
+		}
+		if (evictedCount.total > 0) this.#emitter.emit('evict', evictedCount.total)
+	}
+
+	// Evicts least-recently-used prefix nodes within `binding` when exceeding snapshot or cache capacity.
+	#evictPrefixes(binding: string, protectedHash?: string): void {
 		const evicted = this.#hybrid
-			? this.#evictHybridSnapshots(protectedHash) + this.#pruneHybridOrphans(protectedHash)
-			: this.#evictAttentionNodes(protectedHash)
+			? this.#evictHybridSnapshots(binding, protectedHash) +
+				this.#pruneHybridOrphans(binding, protectedHash)
+			: this.#evictAttentionNodes(binding, protectedHash)
 		if (evicted > 0) this.#emitter.emit('evict', evicted)
 	}
 
-	// Evicts oldest hybrid delta snapshots beyond `#prefixCap`, freeing leaf nodes immediately.
-	#evictHybridSnapshots(protectedHash?: string): number {
-		let evicted = 0
+	// Evicts oldest hybrid delta snapshots in `binding` beyond `#prefixCap`, freeing leaf nodes immediately.
+	#evictHybridSnapshots(binding: string, protectedHash?: string): number {
+		const count = { evicted: 0 }
 		for (let guard = 0; guard < 1024; guard += 1) {
 			const deltaNodes = Array.from(this.#prefixNodes.values()).filter(
-				(node) => node.delta !== undefined,
+				(node) => node.binding === binding && node.delta !== undefined,
 			)
 			if (deltaNodes.length <= this.#prefixCap) break
 			const sorted = deltaNodes
@@ -1657,10 +1719,11 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			const victim = sorted[0]
 			if (victim === undefined) break
 			const hasChild = Array.from(this.#prefixNodes.values()).some(
-				(node) => node.parent === victim.hash,
+				(node) => node.binding === binding && node.parent === victim.hash,
 			)
 			if (hasChild) {
 				this.#prefixNodes.set(victim.hash, {
+					binding: victim.binding,
 					hash: victim.hash,
 					parent: victim.parent,
 					entries: victim.entries,
@@ -1672,55 +1735,65 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			} else {
 				this.#prefixNodes.delete(victim.hash)
 				this.#releasePage(victim.pageId)
-				evicted += 1
+				count.evicted += 1
 			}
 			this.#recycleDeltaSnapshot(victim.delta, victim.deltaBacking)
 		}
-		return evicted
+		return count.evicted
 	}
 
-	// Prunes orphan non-delta hybrid leaves that no longer lead to any live delta snapshot.
-	#pruneHybridOrphans(protectedHash?: string): number {
-		let pruned = 0
+	// Prunes orphan non-delta hybrid leaves in `binding` that no longer lead to any live delta snapshot.
+	#pruneHybridOrphans(binding: string, protectedHash?: string): number {
+		const count = { pruned: 0 }
 		for (let guard = 0; guard < 1024; guard += 1) {
 			const parents = new Set<string>()
 			for (const node of this.#prefixNodes.values()) {
-				if (node.parent.length > 0) parents.add(node.parent)
+				if (node.binding === binding && node.parent.length > 0) parents.add(node.parent)
 			}
 			const orphan = Array.from(this.#prefixNodes.values()).find(
 				(node) =>
-					node.delta === undefined && node.hash !== protectedHash && !parents.has(node.hash),
+					node.binding === binding &&
+					node.delta === undefined &&
+					node.hash !== protectedHash &&
+					!parents.has(node.hash),
 			)
 			if (orphan === undefined) break
 			this.#prefixNodes.delete(orphan.hash)
 			this.#releasePage(orphan.pageId)
-			pruned += 1
+			count.pruned += 1
 		}
-		return pruned
+		return count.pruned
 	}
 
-	// Evicts least-recently-used attention prefix nodes beyond `#prefixCap`.
-	#evictAttentionNodes(protectedHash?: string): number {
-		let evicted = 0
-		for (let guard = 0; guard < 1024 && this.#prefixNodes.size > this.#prefixCap; guard += 1) {
-			const victim = this.#findEvictionVictim(protectedHash)
+	// Evicts least-recently-used attention prefix nodes in `binding` beyond `#prefixCap`.
+	#evictAttentionNodes(binding: string, protectedHash?: string): number {
+		const count = { evicted: 0 }
+		for (let guard = 0; guard < 1024; guard += 1) {
+			const size = Array.from(this.#prefixNodes.values()).filter(
+				(node) => node.binding === binding,
+			).length
+			if (size <= this.#prefixCap) break
+			const victim = this.#findEvictionVictim(binding, protectedHash)
 			if (victim === undefined) break
 			this.#prefixNodes.delete(victim.hash)
 			this.#releasePage(victim.pageId)
-			evicted += 1
+			count.evicted += 1
 		}
-		return evicted
+		return count.evicted
 	}
 
-	// Picks the least-recently-used leaf prefix node (excluding the newly inserted node) for eviction.
+	// Picks the least-recently-used leaf prefix node in `binding` (excluding the newly inserted node).
 	#findEvictionVictim(
+		binding: string,
 		protectedHash?: string,
 	): { readonly hash: string; readonly pageId: number } | undefined {
 		const parents = new Set<string>()
 		for (const node of this.#prefixNodes.values()) {
-			if (node.parent.length > 0) parents.add(node.parent)
+			if (node.binding === binding && node.parent.length > 0) parents.add(node.parent)
 		}
-		const all = Array.from(this.#prefixNodes.values()).filter((node) => node.hash !== protectedHash)
+		const all = Array.from(this.#prefixNodes.values()).filter(
+			(node) => node.binding === binding && node.hash !== protectedHash,
+		)
 		const leaves = all.filter((node) => !parents.has(node.hash))
 		const pool = leaves.length > 0 ? leaves : all
 		const sorted = pool.toSorted((left, right) => left.order - right.order)
@@ -1728,11 +1801,13 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		return chosen === undefined ? undefined : { hash: chosen.hash, pageId: chosen.pageId }
 	}
 
-	// Updates a prefix node's LRU timestamp on a cache hit.
+	// Updates a prefix node's and its binding's LRU timestamp on a cache hit.
 	#touchPrefix(hash: string): void {
 		const existing = this.#prefixNodes.get(hash)
 		if (existing === undefined) return
 		this.#prefixOrder += 1
+		this.#bindingClock += 1
+		this.#bindingOrder.set(existing.binding, this.#bindingClock)
 		this.#prefixNodes.set(hash, { ...existing, order: this.#prefixOrder })
 	}
 
@@ -1742,6 +1817,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			this.#releasePage(node.pageId)
 		}
 		this.#prefixNodes.clear()
+		this.#bindingOrder.clear()
 		this.#deltaSnapshotPool.length = 0
 	}
 
@@ -2018,8 +2094,9 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	}
 
 	// Builds the canonical adapter binding string included in every prefix block hash.
-	#adapterKey(): string {
-		return this.#adapter === undefined ? 'none' : `${this.#adapter.digest}:${this.#adapter.scale}`
+	#adapterKey(adapter: AdapterInterface | undefined): string {
+		if (adapter === undefined || adapter.scale === 0) return 'none'
+		return `${adapter.digest}:${adapter.scale === 0 ? 0 : adapter.scale}`
 	}
 
 	// Checks exact entry-by-entry equality between a cached prefix slice and a prompt slice.

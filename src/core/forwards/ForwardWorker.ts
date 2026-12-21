@@ -279,6 +279,8 @@ export class ForwardWorker implements ForwardWorkerInterface {
 					...(setup.taper === undefined ? {} : { taper: setup.taper }),
 					...(setup.cap === undefined ? {} : { cap: setup.cap }),
 					...(setup.cache === undefined ? {} : { cache: setup.cache }),
+					...(setup.adapters === undefined ? {} : { adapters: setup.adapters }),
+					...(setup.budget === undefined ? {} : { budget: setup.budget }),
 					...(setup.features === undefined ? {} : { features: setup.features }),
 					...(adapter === undefined ? {} : { adapter }),
 					...(patch === undefined ? {} : { patch }),

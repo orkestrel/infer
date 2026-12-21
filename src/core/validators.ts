@@ -952,12 +952,24 @@ export function isAdapterOptions(value: unknown): value is AdapterOptions {
 					base: (candidate): candidate is string =>
 						isString(candidate) && SHA256_PATTERN.test(candidate),
 					scale: isFiniteNumber,
+					members: arrayOf(
+						recordOf({
+							digest: (candidate): candidate is string =>
+								isString(candidate) && SHA256_PATTERN.test(candidate),
+							scale: isPositiveNumber,
+						}),
+					),
 				},
-				['base', 'scale'],
+				['base', 'scale', 'members'],
 			)(value) ||
 			value.pairs.length === 0
 		) {
 			return false
+		}
+		if (value.members !== undefined) {
+			if (value.members.length === 0) return false
+			const memberDigests = new Set(value.members.map((member) => member.digest))
+			if (memberDigests.size !== value.members.length) return false
 		}
 		const keys = new Set(value.pairs.map((pair) => `${pair.layer}:${pair.target}`))
 		const names = new Set(value.pairs.map((pair) => pair.name))
@@ -2114,6 +2126,8 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					taper: isPositiveInteger,
 					cap: isPositiveInteger,
 					cache: isCacheFormat,
+					adapters: isPositiveInteger,
+					budget: isPositiveInteger,
 					features: isRecord,
 					languages: arrayOf(isString),
 				},
@@ -2131,6 +2145,8 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					'taper',
 					'cap',
 					'cache',
+					'adapters',
+					'budget',
 					'features',
 					'languages',
 				],

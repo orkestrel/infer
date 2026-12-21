@@ -57,7 +57,9 @@ import {
  * shallowest first, and each head's distribution becomes its question's answer. A `BackbonePool` as
  * the `backbone` serves concurrent asks, each embed on one leased backbone.
  * `model` is `INFER_MODEL_PREFIX` followed by the base digest and the head digests in ascending
- * order, joined by `+`, so it changes whenever a file that changes an answer changes.
+ * order, joined by `+`; when a non-zero-scale adapter is bound on the backbone, it appends
+ * `+${adapter.digest}` (and `@${adapter.scale}` when `adapter.scale !== 1`, with no `>` or `#`),
+ * so `Classifier` never reuses cached judgments across swapped adapters.
  *
  * `ask` throws a `JudgeError` coded `QUESTION` before inference for a request `admitJudgeRequest`
  * refuses, a state the tokenizer cannot encode, and a state that encodes to more tokens than the
@@ -157,7 +159,10 @@ export class InferJudge implements JudgeInterface {
 	}
 
 	get model(): string {
-		return this.#model
+		const adapter = this.#backbone.adapter
+		if (adapter === undefined || adapter.scale === 0) return this.#model
+		const suffix = adapter.scale === 1 ? adapter.digest : `${adapter.digest}@${adapter.scale}`
+		return `${this.#model}+${suffix}`
 	}
 
 	/**

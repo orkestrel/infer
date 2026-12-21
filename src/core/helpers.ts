@@ -43,6 +43,7 @@ import {
 import type {
 	ActivateCommand,
 	AdapterInterface,
+	AdapterMember,
 	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
@@ -458,6 +459,7 @@ import {
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
+import { Adapter } from './adapters/Adapter.js'
 import { parseGoFloat, parseGoInteger } from './parsers.js'
 import {
 	isAbsent,
@@ -22498,6 +22500,14 @@ export function adapterToOptions(adapter: AdapterInterface): AdapterOptions {
 		alpha: adapter.alpha,
 		scale: adapter.scale,
 		...(adapter.base === undefined ? {} : { base: adapter.base }),
+		...(adapter.members === undefined
+			? {}
+			: {
+					members: adapter.members.map((member) => ({
+						digest: member.digest,
+						scale: member.scale,
+					})),
+				}),
 		pairs: adapter.pairs.map((pair) => ({
 			name: pair.name,
 			layer: pair.layer,
@@ -33033,6 +33043,35 @@ export function checkAdapterOptions(options: AdapterOptions): void {
 		seen.add(slot)
 		names.add(pair.name)
 	}
+	if (options.members !== undefined) {
+		if (!isArray(options.members) || options.members.length === 0) {
+			throw new InferError('A composed adapter needs a non-empty list of members.', {
+				code: 'ARGUMENT',
+				context: { members: isArray(options.members) ? options.members.length : 0 },
+			})
+		}
+		const seenMembers = new Set<string>()
+		for (const member of options.members) {
+			if (
+				!isRecord(member) ||
+				!isString(member.digest) ||
+				!SHA256_PATTERN.test(member.digest) ||
+				!isPositiveNumber(member.scale)
+			) {
+				throw new InferError(
+					'Each composed adapter member needs a SHA-256 digest and a positive finite scale.',
+					{ code: 'ARGUMENT' },
+				)
+			}
+			if (seenMembers.has(member.digest)) {
+				throw new InferError(
+					`A composed adapter repeats member digest ${quoteFaultText(member.digest)}.`,
+					{ code: 'ARGUMENT', context: { digest: member.digest } },
+				)
+			}
+			seenMembers.add(member.digest)
+		}
+	}
 }
 
 /**
@@ -33119,6 +33158,265 @@ export function checkAdapterBinding(
 			)
 		}
 	}
+}
+
+/**
+ * Composes zero or more compatible LoRA adapters into one canonical immutable adapter whose effect
+ * equals the weighted sum of its active members.
+ *
+ * @remarks
+ * Validates every input adapter before stripping zero-scale entries. Refuses non-array inputs,
+ * invalid adapter options, non-finite or negative scales, and repeated adapter digests with the
+ * `ARGUMENT` code; mismatched families, conflicting defined `base` digests, and mismatched
+ * `(columns, rows)` shapes on a shared `(layer, target)` coordinate with the `BINDING` code; and
+ * any pair carrying `experts` with the `UNSUPPORTED` code.
+ *
+ * Returns `undefined` when empty or all zero-scale, and returns the sole remaining adapter
+ * zero-copy when one active adapter remains. With two or more active adapters, sorts members
+ * lexicographically by `digest`, hashes `'orkestrel.compose.v1\0'` together with `family`, `base`,
+ * and each sorted `(digest, float64LE(scale))` through `updateSHA256` and `finishSHA256`, shares
+ * single-touched target arrays zero-copy with `alpha = pair.alpha * member.scale`, and concatenates
+ * multi-touched targets across rank with `rank = sum(r_k)` and `alpha = rank`. The returned adapter
+ * carries `scale = 1`, `alpha = 1`, and its sorted `members`.
+ *
+ * @param adapters - The LoRA adapters to sum
+ * @returns The canonical composed adapter, the sole active adapter, or undefined when all zero
+ *
+ * @example
+ * ```ts
+ * const sum = buildAdapterSum([first, second])
+ * sum?.members?.length // 2
+ * ```
+ */
+export function buildAdapterSum(
+	adapters: readonly AdapterInterface[],
+): AdapterInterface | undefined {
+	if (!isArray(adapters)) {
+		throw new InferError('Composing adapters requires an array of adapters.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const seenDigests = new Set<string>()
+	const shapes = new Map<string, readonly [columns: number, rows: number]>()
+	const identity: {
+		family: ArchitectureFamily | undefined
+		base: Digest | undefined
+	} = {
+		family: undefined,
+		base: undefined,
+	}
+	for (const adapter of adapters) {
+		if (!isObject(adapter)) {
+			throw new InferError('Each adapter passed to buildAdapterSum must be an object.', {
+				code: 'ARGUMENT',
+			})
+		}
+		checkAdapterOptions({
+			digest: adapter.digest,
+			family: adapter.family,
+			alpha: adapter.alpha,
+			pairs: adapter.pairs,
+			scale: adapter.scale,
+			...pickDefined({ base: adapter.base, members: adapter.members }),
+		})
+		if (!isFiniteNumber(adapter.scale) || adapter.scale < 0) {
+			throw new InferError(
+				`Composing adapters requires non-negative finite scales; received ${renderNumber(adapter.scale)}.`,
+				{ code: 'ARGUMENT', context: { digest: adapter.digest, scale: adapter.scale } },
+			)
+		}
+		if (seenDigests.has(adapter.digest)) {
+			throw new InferError(
+				`Composing adapters refuses repeated digest ${quoteFaultText(adapter.digest)}.`,
+				{ code: 'ARGUMENT', context: { digest: adapter.digest } },
+			)
+		}
+		seenDigests.add(adapter.digest)
+		if (identity.family === undefined) {
+			identity.family = adapter.family
+		} else if (adapter.family !== identity.family) {
+			throw new InferError(
+				`Composing adapters refuses mismatched families: ${quoteFaultText(identity.family)} and ${quoteFaultText(adapter.family)}.`,
+				{ code: 'BINDING', context: { expected: identity.family, family: adapter.family } },
+			)
+		}
+		if (adapter.base !== undefined) {
+			if (identity.base === undefined) {
+				identity.base = adapter.base
+			} else if (adapter.base !== identity.base) {
+				throw new InferError(
+					`Composing adapters refuses conflicting base digests: ${quoteFaultText(identity.base)} and ${quoteFaultText(adapter.base)}.`,
+					{ code: 'BINDING', context: { expected: identity.base, base: adapter.base } },
+				)
+			}
+		}
+		for (const pair of adapter.pairs) {
+			if (pair.experts !== undefined) {
+				throw new InferError(
+					`Composing adapters does not support 3D expert LoRA pair ${quoteFaultText(pair.name)}.`,
+					{ code: 'UNSUPPORTED', context: { name: pair.name, experts: pair.experts } },
+				)
+			}
+			const coordinate = `${pair.layer}:${pair.target}`
+			const existing = shapes.get(coordinate)
+			if (existing === undefined) {
+				shapes.set(coordinate, [pair.columns, pair.rows])
+			} else if (existing[0] !== pair.columns || existing[1] !== pair.rows) {
+				throw new InferError(
+					`Composing adapters refuses mismatched shapes for ${quoteFaultText(pair.name)}: [${existing[0]}, ${existing[1]}] and [${pair.columns}, ${pair.rows}].`,
+					{
+						code: 'BINDING',
+						context: {
+							name: pair.name,
+							expected: existing,
+							dimensions: [pair.columns, pair.rows],
+						},
+					},
+				)
+			}
+		}
+	}
+	const active = adapters.filter((adapter) => adapter.scale !== 0)
+	if (active.length === 0) return undefined
+	if (active.length === 1) return active[0]
+	const sorted = active.toSorted((left, right) =>
+		left.digest < right.digest ? -1 : left.digest > right.digest ? 1 : 0,
+	)
+	const family = sorted[0]?.family
+	if (family === undefined) return undefined
+	const base = sorted.find((member) => member.base !== undefined)?.base
+	const scaleBytes = new Uint8Array(8)
+	const scaleView = new DataView(scaleBytes.buffer)
+	const hashState = {
+		current: updateSHA256(
+			updateSHA256(
+				updateSHA256(
+					updateSHA256(SHA256_START, UTF8_ENCODER.encode('orkestrel.compose.v1\0')),
+					UTF8_ENCODER.encode(family),
+				),
+				Uint8Array.of(0),
+			),
+			base === undefined
+				? Uint8Array.of(0)
+				: joinBytes([Uint8Array.of(1), UTF8_ENCODER.encode(base)]),
+		),
+	}
+	for (const member of sorted) {
+		const scale = member.scale === 0 ? 0 : member.scale
+		scaleView.setFloat64(0, scale, true)
+		hashState.current = updateSHA256(
+			updateSHA256(hashState.current, UTF8_ENCODER.encode(member.digest)),
+			scaleBytes,
+		)
+	}
+	const digest = finishSHA256(hashState.current)
+	const grouped = new Map<
+		string,
+		Array<{ readonly member: AdapterInterface; readonly pair: AdapterPair }>
+	>()
+	for (const member of sorted) {
+		for (const pair of member.pairs) {
+			const coordinate = `${pair.layer}:${pair.target}`
+			const list = grouped.get(coordinate)
+			if (list === undefined) {
+				grouped.set(coordinate, [{ member, pair }])
+			} else {
+				list.push({ member, pair })
+			}
+		}
+	}
+	const entries = Array.from(grouped.values()).toSorted((left, right) => {
+		const a = left[0]?.pair
+		const b = right[0]?.pair
+		if (a === undefined || b === undefined) return 0
+		if (a.layer !== b.layer) return a.layer - b.layer
+		return ADAPTER_TARGETS.indexOf(a.target) - ADAPTER_TARGETS.indexOf(b.target)
+	})
+	const pairs: AdapterPair[] = []
+	for (const group of entries) {
+		const first = group[0]
+		if (first === undefined) continue
+		if (group.length === 1) {
+			const alpha = first.pair.alpha * (first.member.scale === 0 ? 0 : first.member.scale)
+			if (!isPositiveNumber(alpha)) {
+				throw new InferError(
+					`Composed adapter pair ${quoteFaultText(first.pair.name)} produced a non-positive or non-finite alpha ${renderNumber(alpha)}.`,
+					{ code: 'ARGUMENT', context: { name: first.pair.name, alpha } },
+				)
+			}
+			pairs.push({
+				name: first.pair.name,
+				layer: first.pair.layer,
+				group: first.pair.group,
+				slot: first.pair.slot,
+				target: first.pair.target,
+				columns: first.pair.columns,
+				rows: first.pair.rows,
+				rank: first.pair.rank,
+				alpha,
+				down: first.pair.down,
+				up: first.pair.up,
+			})
+			continue
+		}
+		const { columns, rows } = first.pair
+		const rank = group.reduce((sum, entry) => sum + entry.pair.rank, 0)
+		const down = new Float32Array(rank * columns)
+		const up = new Float32Array(rows * rank)
+		const cursor = { rank: 0 }
+		for (const entry of group) {
+			const scale = entry.member.scale === 0 ? 0 : entry.member.scale
+			const multiplier = scale * (entry.pair.alpha / entry.pair.rank)
+			if (!isFiniteNumber(multiplier)) {
+				throw new InferError(
+					`Composed adapter pair ${quoteFaultText(entry.pair.name)} produced a non-finite multiplier ${renderNumber(multiplier)}.`,
+					{ code: 'ARGUMENT', context: { name: entry.pair.name, multiplier } },
+				)
+			}
+			down.set(entry.pair.down, cursor.rank * columns)
+			for (let row = 0; row < rows; row += 1) {
+				const sourceOffset = row * entry.pair.rank
+				const targetOffset = row * rank + cursor.rank
+				for (let col = 0; col < entry.pair.rank; col += 1) {
+					const scaled = Math.fround(multiplier * (entry.pair.up[sourceOffset + col] ?? 0))
+					if (!Number.isFinite(scaled)) {
+						throw new InferError(
+							`Composed adapter pair ${quoteFaultText(entry.pair.name)} produced a non-finite weight.`,
+							{ code: 'ARGUMENT', context: { name: entry.pair.name, row, col } },
+						)
+					}
+					up[targetOffset + col] = scaled
+				}
+			}
+			cursor.rank += entry.pair.rank
+		}
+		pairs.push({
+			name: first.pair.name,
+			layer: first.pair.layer,
+			group: first.pair.group,
+			slot: first.pair.slot,
+			target: first.pair.target,
+			columns,
+			rows,
+			rank,
+			alpha: rank,
+			down,
+			up,
+		})
+	}
+	const members: readonly AdapterMember[] = sorted.map((member) => ({
+		digest: member.digest,
+		scale: member.scale === 0 ? 0 : member.scale,
+	}))
+	return new Adapter({
+		digest,
+		family,
+		alpha: 1,
+		scale: 1,
+		pairs,
+		members,
+		...pickDefined({ base }),
+	})
 }
 
 /**

@@ -8,9 +8,9 @@ import type {
 	BackboneInterface,
 	BackboneOptions,
 	CacheFormat,
-	CacheSlot,
 	CacheSnapshot,
 	CacheState,
+	DeltaSnapshot,
 	DeltaSnapshotFormat,
 	DeltaState,
 	Digest,
@@ -70,6 +70,7 @@ import { Emitter } from '@orkestrel/emitter'
 import {
 	ADVANCE_COUNT,
 	BATCH_BLOCK,
+	BINDING_BUDGET,
 	DELTA_FORMATS,
 	DRAFT_COUNT,
 	DRAFT_SPARSE_LIMIT,
@@ -92,6 +93,7 @@ import {
 	computeCacheRowBytes,
 	computeContextRound,
 	computeDeltaCount,
+	computeDeltaSnapshotBytes,
 	computeDeltaStateSizes,
 	computeMixers,
 	computePrefixStamp,
@@ -227,16 +229,77 @@ export class Backbone implements BackboneInterface {
 	readonly #round: RoundLayout
 	readonly #slots: number
 	readonly #capacity: number
+	readonly #bindings: number
+	readonly #budget: number
 	readonly #emitter: Emitter<BackboneEventMap>
 	readonly #forwards = new Set<Promise<unknown>>()
 	#cached: readonly SequenceEntry[] = []
-	#snapshots: readonly CacheSlot[] = []
+	#snapshots: ReadonlyArray<{
+		readonly cached: readonly SequenceEntry[]
+		readonly rows: number
+		readonly format: CacheFormat
+		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly delta?: DeltaSnapshot
+		readonly bytes: number
+		readonly order: number
+	}> = []
 	#settled: readonly number[] = []
 	#checkpoint: { readonly cached: readonly number[]; readonly cache: CacheState } | undefined
 	#state: DeltaState | undefined
 	#key: string | undefined
 	#loaded = false
-	#parked: ReadonlyMap<string, CacheSlot> = new Map()
+	#parked: ReadonlyMap<
+		string,
+		{
+			readonly cached: readonly SequenceEntry[]
+			readonly rows: number
+			readonly format: CacheFormat
+			readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+			readonly delta?: DeltaSnapshot
+			readonly bytes: number
+			readonly order: number
+		}
+	> = new Map()
+	readonly #bag = new Map<
+		string,
+		{
+			readonly parked: ReadonlyMap<
+				string,
+				{
+					readonly cached: readonly SequenceEntry[]
+					readonly rows: number
+					readonly format: CacheFormat
+					readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+					readonly delta?: DeltaSnapshot
+					readonly bytes: number
+					readonly order: number
+				}
+			>
+			readonly snapshots: ReadonlyArray<{
+				readonly cached: readonly SequenceEntry[]
+				readonly rows: number
+				readonly format: CacheFormat
+				readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+				readonly delta?: DeltaSnapshot
+				readonly bytes: number
+				readonly order: number
+			}>
+			readonly live?: {
+				readonly cached: readonly SequenceEntry[]
+				readonly rows: number
+				readonly format: CacheFormat
+				readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+				readonly delta?: DeltaSnapshot
+				readonly bytes: number
+				readonly order: number
+			}
+			readonly liveKey?: string
+			readonly liveLoaded: boolean
+			readonly order: number
+		}
+	>()
+	#slotOrder = 0
+	#bagOrder = 0
 	#adapter: AdapterInterface | undefined
 	#patch: SectionInterface | undefined
 	#epoch = 0
@@ -304,6 +367,8 @@ export class Backbone implements BackboneInterface {
 				error: optionalOption((value): value is EmitterErrorHandler => isFunction(value)),
 				slots: defaultOption(isNumber, 1),
 				prefixes: defaultOption(isNumber, 0),
+				bindings: defaultOption(isNumber, 1),
+				budget: defaultOption(isNumber, BINDING_BUDGET),
 				adapter: optionalOption(
 					(value): value is AdapterInterface =>
 						isObject(value) &&
@@ -348,11 +413,15 @@ export class Backbone implements BackboneInterface {
 			tokenizer,
 			slots,
 			prefixes,
+			bindings,
+			budget,
 			adapter,
 			patch,
 			pager,
 		} = resolved
 		checkCount(slots, 'A backbone', 'slots')
+		checkCount(bindings, 'A backbone', 'bindings')
+		checkCount(budget, 'A backbone', 'budget')
 		if (!matchesCount(prefixes, 0)) {
 			throw new InferError(
 				`A backbone needs a non-negative integer prefixes; ${renderNumber(prefixes)} is not one.`,
@@ -398,6 +467,12 @@ export class Backbone implements BackboneInterface {
 				{ code: 'UNSUPPORTED', context: { prefixes } },
 			)
 		}
+		if (bindings > 1 && (forward.save === undefined || forward.load === undefined)) {
+			throw new InferError(
+				`A backbone keeps ${bindings} parked bindings only over a forward that saves and loads its cache, and its forward leaves save or load out; load it with one binding, or on a forward that saves and loads, such as the default KernelForward.`,
+				{ code: 'UNSUPPORTED', context: { bindings } },
+			)
+		}
 		if (adapter !== undefined && adapter.scale !== 0 && forward.adapt === undefined) {
 			throw new InferError(
 				'The backbone runs over a forward seam that does not support adapters; use a forward that implements adapt, such as the default KernelForward.',
@@ -415,6 +490,8 @@ export class Backbone implements BackboneInterface {
 		this.#forward = forward
 		this.#slots = slots
 		this.#capacity = prefixes
+		this.#bindings = bindings
+		this.#budget = budget
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
@@ -1187,6 +1264,7 @@ export class Backbone implements BackboneInterface {
 		this.#loaded = false
 		this.#parked = new Map()
 		this.#snapshots = []
+		this.#bag.clear()
 		try {
 			await this.#forward.destroy()
 		} finally {
@@ -1902,27 +1980,35 @@ export class Backbone implements BackboneInterface {
 	#unpack(
 		snapshot: CacheSnapshot,
 	): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
+		return this.#unpackPages(snapshot.tokens.length, snapshot.format, snapshot.pages)
+	}
+
+	// Unpacks packed attention cache pages for `rows` rows in `format`.
+	#unpackPages(
+		rows: number,
+		format: CacheFormat,
+		pages: ReadonlyArray<Uint8Array<ArrayBuffer>>,
+	): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
 		const { architecture } = this.#context
-		const rows = snapshot.tokens.length
 		const span = architecture.groups * architecture.head
 		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
 		const keys = Array.from({ length: attention }, () => new Float32Array(rows * span))
 		const values = Array.from({ length: attention }, () => new Float32Array(rows * span))
 		if (attention === 0) return [keys, values]
 		const count = Math.ceil(rows / BATCH_BLOCK)
-		if (snapshot.pages.length !== count) {
+		if (pages.length !== count) {
 			throw new InferError(
-				`A cache snapshot of ${rows} rows holds ${count} pages; this one holds ${snapshot.pages.length}.`,
-				{ code: 'FORMAT', context: { rows, pages: snapshot.pages.length } },
+				`A cache snapshot of ${rows} rows holds ${count} pages; this one holds ${pages.length}.`,
+				{ code: 'FORMAT', context: { rows, pages: pages.length } },
 			)
 		}
 		for (let page = 0; page < count; page += 1) {
 			const block = Math.min(BATCH_BLOCK, rows - page * BATCH_BLOCK)
-			const bytes = snapshot.pages[page]
-			const length = computeCachePageBytes(architecture, block, snapshot.format)
+			const bytes = pages[page]
+			const length = computeCachePageBytes(architecture, block, format)
 			if (bytes === undefined || bytes.byteLength !== length) {
 				throw new InferError(
-					`Page ${page} of a cache snapshot holds ${bytes?.byteLength ?? 0} bytes; its ${block} rows in ${snapshot.format} hold ${length}.`,
+					`Page ${page} of a cache snapshot holds ${bytes?.byteLength ?? 0} bytes; its ${block} rows in ${format} hold ${length}.`,
 					{ code: 'FORMAT', context: { page, bytes: bytes?.byteLength ?? 0, length } },
 				)
 			}
@@ -1932,10 +2018,10 @@ export class Backbone implements BackboneInterface {
 					: bytes.slice().buffer
 			const source = {
 				id: page,
-				format: snapshot.format,
+				format,
 				block,
 				buffer,
-				stride: computeCacheRowBytes(span, snapshot.format),
+				stride: computeCacheRowBytes(span, format),
 			}
 			for (let rank = 0; rank < attention; rank += 1) {
 				const key = keys[rank]
@@ -1949,6 +2035,208 @@ export class Backbone implements BackboneInterface {
 			}
 		}
 		return [keys, values]
+	}
+
+	// Packs `state` when defined, advancing `#slotOrder` once.
+	#packOptionalState(
+		cached: readonly SequenceEntry[],
+		state: CacheState | undefined,
+	):
+		| {
+				readonly cached: readonly SequenceEntry[]
+				readonly rows: number
+				readonly format: CacheFormat
+				readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+				readonly delta?: DeltaSnapshot
+				readonly bytes: number
+				readonly order: number
+		  }
+		| undefined {
+		if (state === undefined) return undefined
+		this.#slotOrder += 1
+		return this.#packState(cached, state, this.#slotOrder)
+	}
+
+	// Packs a saved `CacheState` for resting RAM storage (`Q8_0`/`F16` outside strict mode, exact
+	// `F32`/`F32` in strict mode).
+	#packState(
+		cached: readonly SequenceEntry[],
+		state: CacheState,
+		order: number,
+	): {
+		readonly cached: readonly SequenceEntry[]
+		readonly rows: number
+		readonly format: CacheFormat
+		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly delta?: DeltaSnapshot
+		readonly bytes: number
+		readonly order: number
+	} {
+		const format: CacheFormat = this.#context.strict ? 'F32' : 'Q8_0'
+		const deltaFormat: DeltaSnapshotFormat = this.#context.strict ? 'F32' : 'F16'
+		const rows = state.rows
+		const pages =
+			state.keys.length === 0
+				? []
+				: Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
+						this.#pack(state, page, rows, format),
+					)
+		const delta =
+			state.delta === undefined ? undefined : encodeDeltaSnapshot(state.delta, deltaFormat)
+		const bytes =
+			pages.reduce((sum, page) => sum + page.byteLength, 0) +
+			(delta === undefined ? 0 : computeDeltaSnapshotBytes(delta))
+		return {
+			cached,
+			rows,
+			format,
+			pages,
+			...(delta === undefined ? {} : { delta }),
+			bytes,
+			order,
+		}
+	}
+
+	// Unpacks a resting packed entry back into a live `CacheState` for `forward.load`.
+	#unpackState(entry: {
+		readonly rows: number
+		readonly format: CacheFormat
+		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly delta?: DeltaSnapshot
+	}): CacheState {
+		const [keys, values] = this.#unpackPages(entry.rows, entry.format, entry.pages)
+		const { architecture } = this.#context
+		const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
+		const count = computeDeltaCount(architecture, architecture.layers)
+		const delta: DeltaState | undefined =
+			this.#hybrid && entry.delta !== undefined
+				? {
+						past: entry.rows,
+						windows: Array.from({ length: count }, () => new Float32Array(windowSize)),
+						matrices: Array.from({ length: count }, () => new Float32Array(matrixSize)),
+					}
+				: undefined
+		if (delta !== undefined && entry.delta !== undefined) {
+			decodeDeltaSnapshot(entry.delta, delta)
+		}
+		return { rows: entry.rows, keys, values, ...(delta === undefined ? {} : { delta }) }
+	}
+
+	// Builds the canonical Cache Bag key for `(adapter, scale, patch)`, normalizing `scale === 0`.
+	#bindingKey(adapter: AdapterInterface | undefined, patch: SectionInterface | undefined): string {
+		const adapterPart =
+			adapter === undefined || adapter.scale === 0
+				? 'none'
+				: `${adapter.digest}:${adapter.scale === 0 ? 0 : adapter.scale}`
+		const patchPart = patch === undefined ? 'none' : patch.digest
+		return `${adapterPart}|${patchPart}`
+	}
+
+	// Sums packed resting bytes across active parked slots, active snapshots, and inactive bindings.
+	#totalCacheBytes(): number {
+		const activeParked = Array.from(this.#parked.values()).reduce(
+			(sum, slot) => sum + slot.bytes,
+			0,
+		)
+		const activeSnapshots = this.#snapshots.reduce((sum, slot) => sum + slot.bytes, 0)
+		const inactiveBag = Array.from(this.#bag.values()).reduce(
+			(sum, entry) =>
+				sum +
+				(entry.live?.bytes ?? 0) +
+				Array.from(entry.parked.values()).reduce((inner, slot) => inner + slot.bytes, 0) +
+				entry.snapshots.reduce((inner, slot) => inner + slot.bytes, 0),
+			0,
+		)
+		return activeParked + activeSnapshots + inactiveBag
+	}
+
+	// Evicts resting cache entries until `neededBytes` fits `#budget`, dropping LRU inactive bindings
+	// first, then oldest active parked slots, then oldest active snapshots.
+	#enforceBudget(neededBytes: number, protectedBinding?: string): void {
+		for (;;) {
+			if (this.#totalCacheBytes() + neededBytes <= this.#budget) return
+			const oldestBag = Array.from(this.#bag.entries())
+				.filter(([key]) => key !== protectedBinding)
+				.reduce<readonly [string, number] | undefined>(
+					(best, [key, entry]) =>
+						best === undefined || entry.order < best[1] ? [key, entry.order] : best,
+					undefined,
+				)
+			if (oldestBag !== undefined) {
+				this.#bag.delete(oldestBag[0])
+				continue
+			}
+			const oldestSlot = Array.from(this.#parked.entries()).reduce<
+				readonly [string, number] | undefined
+			>(
+				(best, [key, slot]) =>
+					best === undefined || slot.order < best[1] ? [key, slot.order] : best,
+				undefined,
+			)
+			if (oldestSlot !== undefined) {
+				const next = new Map(this.#parked)
+				next.delete(oldestSlot[0])
+				this.#parked = next
+				continue
+			}
+			if (this.#snapshots.length > 0) {
+				this.#snapshots = this.#snapshots.slice(0, -1)
+				continue
+			}
+			return
+		}
+	}
+
+	// Evicts oldest inactive bag bindings so inserting one more keeps total bindings (active + parked) <= `#bindings`.
+	#evictBagCount(): void {
+		for (;;) {
+			if (this.#bag.size + 1 < this.#bindings) return
+			const oldest = Array.from(this.#bag.entries()).reduce<readonly [string, number] | undefined>(
+				(best, [key, entry]) =>
+					best === undefined || entry.order < best[1] ? [key, entry.order] : best,
+				undefined,
+			)
+			if (oldest === undefined) return
+			this.#bag.delete(oldest[0])
+		}
+	}
+
+	// Auto-parks the live keyed conversation slot before cold `#embed`, `#score`, or `#prefixes`
+	// overwrites row 0.
+	async #parkLiveForCold(signal?: AbortSignal): Promise<void> {
+		const liveKey = this.#key
+		const cached = this.#cached
+		if (
+			liveKey === undefined ||
+			cached.length === 0 ||
+			(this.#bindings <= 1 && this.#slots <= 1) ||
+			this.#forward.save === undefined
+		) {
+			return
+		}
+		const saved = await this.#forward.save({ rows: countSequenceRows(cached) })
+		this.#check(signal)
+		this.#slotOrder += 1
+		const packed = this.#packState(cached, saved, this.#slotOrder)
+		if (packed.bytes > this.#budget) return
+		const next = new Map(this.#parked)
+		next.delete(liveKey)
+		while (next.size >= this.#slots) {
+			const oldest = Array.from(next.entries()).reduce<readonly [string, number] | undefined>(
+				(best, [key, slot]) =>
+					best === undefined || slot.order < best[1] ? [key, slot.order] : best,
+				undefined,
+			)
+			if (oldest === undefined) break
+			next.delete(oldest[0])
+		}
+		this.#parked = next
+		this.#enforceBudget(packed.bytes)
+		if (this.#totalCacheBytes() + packed.bytes <= this.#budget) {
+			const updated = new Map(this.#parked)
+			updated.set(liveKey, packed)
+			this.#parked = updated
+		}
 	}
 
 	// Writes a snapshot's rows into the forward's cache, and claims its tokens as the cached prefix.
@@ -2051,7 +2339,8 @@ export class Backbone implements BackboneInterface {
 	}
 
 	// Switches or clears the active adapter after earlier forwards settle, clearing cached KV, delta,
-	// and parked slot state whenever `(adapter?.digest, scale)` changes.
+	// and parked slot state when `#bindings === 1`, or parking and restoring through the Cache Bag
+	// when `#bindings > 1`.
 	async #adapt(
 		prior: ReadonlyArray<Promise<unknown>>,
 		next: AdapterInterface | undefined,
@@ -2059,25 +2348,91 @@ export class Backbone implements BackboneInterface {
 	): Promise<void> {
 		await this.#follow(prior, signal)
 		const same = this.#adapter?.digest === next?.digest && this.#adapter?.scale === next?.scale
+		if (this.#bindings <= 1) {
+			if (this.#forward.adapt !== undefined) {
+				await this.#forward.adapt(next === undefined ? {} : { adapter: next, scale: next.scale })
+			}
+			if (!same) {
+				this.#epoch += 1
+				this.#cached = []
+				this.#settled = []
+				this.#checkpoint = undefined
+				this.#state = undefined
+				this.#parked = new Map()
+				this.#snapshots = []
+				this.#key = undefined
+				this.#loaded = false
+			}
+			this.#adapter = next
+			return
+		}
+		const prevKey = this.#bindingKey(this.#adapter, this.#patch)
+		const nextKey = this.#bindingKey(next, this.#patch)
+		if (prevKey === nextKey) {
+			if (this.#forward.adapt !== undefined) {
+				await this.#forward.adapt(next === undefined ? {} : { adapter: next, scale: next.scale })
+			}
+			if (!same) this.#epoch += 1
+			this.#adapter = next
+			return
+		}
+		const liveCached = this.#cached
+		const savedLive =
+			liveCached.length > 0 && this.#forward.save !== undefined
+				? await this.#forward.save({ rows: countSequenceRows(liveCached) })
+				: undefined
+		this.#check(signal, 'The adapter switch')
+		const packedLive = this.#packOptionalState(liveCached, savedLive)
+		const keepLive =
+			packedLive !== undefined && packedLive.bytes <= this.#budget ? packedLive : undefined
 		if (this.#forward.adapt !== undefined) {
 			await this.#forward.adapt(next === undefined ? {} : { adapter: next, scale: next.scale })
 		}
-		if (!same) {
-			this.#epoch += 1
-			this.#cached = []
-			this.#settled = []
-			this.#checkpoint = undefined
-			this.#state = undefined
-			this.#parked = new Map()
-			this.#snapshots = []
-			this.#key = undefined
-			this.#loaded = false
-		}
+		const prevParked = this.#parked
+		const prevSnapshots = this.#snapshots
+		const prevLiveKey = this.#key
+		const prevLiveLoaded = this.#loaded
 		this.#adapter = next
+		this.#epoch += 1
+		this.#cached = []
+		this.#settled = []
+		this.#checkpoint = undefined
+		this.#state = undefined
+		this.#key = undefined
+		this.#loaded = false
+		this.#parked = new Map()
+		this.#snapshots = []
+		const restored = this.#bag.get(nextKey)
+		if (restored !== undefined) {
+			this.#bag.delete(nextKey)
+			this.#parked = restored.parked
+			this.#snapshots = restored.snapshots
+		}
+		if (keepLive !== undefined || prevParked.size > 0 || prevSnapshots.length > 0) {
+			this.#evictBagCount()
+			this.#bagOrder += 1
+			this.#bag.set(prevKey, {
+				parked: prevParked,
+				snapshots: prevSnapshots,
+				...(keepLive === undefined ? {} : { live: keepLive }),
+				...(prevLiveKey === undefined ? {} : { liveKey: prevLiveKey }),
+				liveLoaded: prevLiveLoaded,
+				order: this.#bagOrder,
+			})
+		}
+		this.#enforceBudget(0)
+		if (restored?.live !== undefined && this.#forward.load !== undefined) {
+			this.#check(signal, 'The adapter switch')
+			await this.#forward.load({ state: this.#unpackState(restored.live) })
+			this.#cached = restored.live.cached
+			this.#key = restored.liveKey
+			this.#loaded = restored.liveLoaded
+		}
 	}
 
 	// Switches or clears the active section patch after earlier forwards settle, clearing cached KV,
-	// delta, and parked slot state whenever the patch digest changes.
+	// delta, and parked slot state when `#bindings === 1`, or parking and restoring through the Cache
+	// Bag when `#bindings > 1`.
 	async #section(
 		prior: ReadonlyArray<Promise<unknown>>,
 		next: SectionInterface | undefined,
@@ -2085,21 +2440,86 @@ export class Backbone implements BackboneInterface {
 	): Promise<void> {
 		await this.#follow(prior, signal)
 		const same = this.#patch?.digest === next?.digest
+		if (this.#bindings <= 1) {
+			if (this.#forward.section !== undefined) {
+				await this.#forward.section(next === undefined ? {} : { patch: next })
+			}
+			if (!same) {
+				this.#epoch += 1
+				this.#cached = []
+				this.#settled = []
+				this.#checkpoint = undefined
+				this.#state = undefined
+				this.#parked = new Map()
+				this.#snapshots = []
+				this.#key = undefined
+				this.#loaded = false
+			}
+			this.#patch = next
+			return
+		}
+		const prevKey = this.#bindingKey(this.#adapter, this.#patch)
+		const nextKey = this.#bindingKey(this.#adapter, next)
+		if (prevKey === nextKey) {
+			if (this.#forward.section !== undefined) {
+				await this.#forward.section(next === undefined ? {} : { patch: next })
+			}
+			if (!same) this.#epoch += 1
+			this.#patch = next
+			return
+		}
+		const liveCached = this.#cached
+		const savedLive =
+			liveCached.length > 0 && this.#forward.save !== undefined
+				? await this.#forward.save({ rows: countSequenceRows(liveCached) })
+				: undefined
+		this.#check(signal, 'The section patch switch')
+		const packedLive = this.#packOptionalState(liveCached, savedLive)
+		const keepLive =
+			packedLive !== undefined && packedLive.bytes <= this.#budget ? packedLive : undefined
 		if (this.#forward.section !== undefined) {
 			await this.#forward.section(next === undefined ? {} : { patch: next })
 		}
-		if (!same) {
-			this.#epoch += 1
-			this.#cached = []
-			this.#settled = []
-			this.#checkpoint = undefined
-			this.#state = undefined
-			this.#parked = new Map()
-			this.#snapshots = []
-			this.#key = undefined
-			this.#loaded = false
-		}
+		const prevParked = this.#parked
+		const prevSnapshots = this.#snapshots
+		const prevLiveKey = this.#key
+		const prevLiveLoaded = this.#loaded
 		this.#patch = next
+		this.#epoch += 1
+		this.#cached = []
+		this.#settled = []
+		this.#checkpoint = undefined
+		this.#state = undefined
+		this.#key = undefined
+		this.#loaded = false
+		this.#parked = new Map()
+		this.#snapshots = []
+		const restored = this.#bag.get(nextKey)
+		if (restored !== undefined) {
+			this.#bag.delete(nextKey)
+			this.#parked = restored.parked
+			this.#snapshots = restored.snapshots
+		}
+		if (keepLive !== undefined || prevParked.size > 0 || prevSnapshots.length > 0) {
+			this.#evictBagCount()
+			this.#bagOrder += 1
+			this.#bag.set(prevKey, {
+				parked: prevParked,
+				snapshots: prevSnapshots,
+				...(keepLive === undefined ? {} : { live: keepLive }),
+				...(prevLiveKey === undefined ? {} : { liveKey: prevLiveKey }),
+				liveLoaded: prevLiveLoaded,
+				order: this.#bagOrder,
+			})
+		}
+		this.#enforceBudget(0)
+		if (restored?.live !== undefined && this.#forward.load !== undefined) {
+			this.#check(signal, 'The section patch switch')
+			await this.#forward.load({ state: this.#unpackState(restored.live) })
+			this.#cached = restored.live.cached
+			this.#key = restored.liveKey
+			this.#loaded = restored.liveLoaded
+		}
 	}
 
 	// Evaluates teacher-forced cross-entropy loss and logprobs cold from position 0.
@@ -2110,6 +2530,7 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<ScoreResult> {
 		await this.#follow(prior, signal)
+		await this.#parkLiveForCold(signal)
 		this.#state = undefined
 		this.#settled = []
 		this.#key = undefined
@@ -2135,6 +2556,7 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<Float32Array> {
 		await this.#follow(prior, signal)
+		await this.#parkLiveForCold(signal)
 		this.#state = undefined
 		this.#settled = []
 		this.#key = undefined
@@ -2160,6 +2582,7 @@ export class Backbone implements BackboneInterface {
 		signal: AbortSignal | undefined,
 	): Promise<Float32Array<ArrayBuffer>> {
 		await this.#follow(prior, signal)
+		await this.#parkLiveForCold(signal)
 		this.#state = undefined
 		this.#settled = []
 		this.#key = undefined
@@ -2377,7 +2800,7 @@ export class Backbone implements BackboneInterface {
 				computeSharedPrefix(slot.cached, prefix) === prefix.length,
 		)
 		if (held !== undefined) {
-			this.#keep(held.cached, held.cache)
+			this.#touchSnapshot(held)
 			return
 		}
 		const run = this.#forward.save
@@ -2429,7 +2852,7 @@ export class Backbone implements BackboneInterface {
 	// slot would be held, then loads the key's parked copy, or leaves the list empty for the key.
 	async #select(key: string | undefined): Promise<void> {
 		if (key === undefined || key === this.#key) return
-		if (this.#slots === 1) {
+		if (this.#slots === 1 && this.#bindings === 1) {
 			this.#key = key
 			return
 		}
@@ -2437,22 +2860,26 @@ export class Backbone implements BackboneInterface {
 		const cached = this.#cached
 		const target = this.#parked.get(key)
 		const others = Array.from(this.#parked).filter(([held]) => held !== key)
-		const parks = live !== undefined && cached.length > 0
-		const oldest = Math.min(...others.map(([, slot]) => slot.order))
-		const kept =
-			others.length + (parks ? 1 : 0) >= this.#slots
-				? others.filter(([, slot]) => slot.order !== oldest)
-				: others
-		const cache = parks
+		const parks = this.#slots > 1 && live !== undefined && cached.length > 0
+		const saved = parks
 			? await this.#forward.save?.({ rows: countSequenceRows(cached) })
 			: undefined
-		const order = 1 + Math.max(0, ...kept.map(([, slot]) => slot.order))
-		this.#parked = new Map<string, CacheSlot>([
-			...kept,
-			...(live === undefined || cache === undefined
-				? []
-				: [[live, { cached, cache, order }] as const]),
-		])
+		const packed = this.#packOptionalState(cached, saved)
+		const keepLive = packed !== undefined && packed.bytes <= this.#budget ? packed : undefined
+		const oldest =
+			others.length + (parks ? 1 : 0) >= this.#slots
+				? Math.min(...others.map(([, slot]) => slot.order))
+				: undefined
+		const kept = oldest === undefined ? others : others.filter(([, slot]) => slot.order !== oldest)
+		this.#parked = new Map(kept)
+		if (live !== undefined && keepLive !== undefined) {
+			this.#enforceBudget(keepLive.bytes)
+			if (this.#totalCacheBytes() + keepLive.bytes <= this.#budget) {
+				const updated = new Map(this.#parked)
+				updated.set(live, keepLive)
+				this.#parked = updated
+			}
+		}
 		this.#key = key
 		this.#state = undefined
 		this.#settled = []
@@ -2460,7 +2887,7 @@ export class Backbone implements BackboneInterface {
 		this.#cached = []
 		this.#loaded = false
 		if (target === undefined) return
-		await this.#forward.load?.({ state: target.cache })
+		await this.#forward.load?.({ state: this.#unpackState(target) })
 		this.#cached = target.cached
 	}
 
@@ -2531,14 +2958,38 @@ export class Backbone implements BackboneInterface {
 
 	// Finds the longest prefix snapshot whose token ids a sequence starts with, at most `bound` long.
 	// A snapshot holds token ids alone, so an image embedding in the sequence never matches one.
-	#recall(sequence: readonly SequenceEntry[], bound: number): CacheSlot | undefined {
+	#recall(
+		sequence: readonly SequenceEntry[],
+		bound: number,
+	):
+		| {
+				readonly cached: readonly SequenceEntry[]
+				readonly rows: number
+				readonly format: CacheFormat
+				readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+				readonly delta?: DeltaSnapshot
+				readonly bytes: number
+				readonly order: number
+		  }
+		| undefined {
 		return this.#snapshots
 			.filter(
 				(slot) =>
 					slot.cached.length <= bound &&
 					computeSharedPrefix(slot.cached, sequence) === slot.cached.length,
 			)
-			.reduce<CacheSlot | undefined>(
+			.reduce<
+				| {
+						readonly cached: readonly SequenceEntry[]
+						readonly rows: number
+						readonly format: CacheFormat
+						readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+						readonly delta?: DeltaSnapshot
+						readonly bytes: number
+						readonly order: number
+				  }
+				| undefined
+			>(
 				(best, slot) =>
 					best === undefined || slot.cached.length > best.cached.length ? slot : best,
 				undefined,
@@ -2548,28 +2999,63 @@ export class Backbone implements BackboneInterface {
 	// Loads a prefix snapshot into the forward's cache, marks it used most recently, and returns the
 	// rows it holds. On a base with delta blocks the cached list stays empty until the forward
 	// resolves.
-	async #restore(stored: CacheSlot): Promise<number> {
+	async #restore(stored: {
+		readonly cached: readonly SequenceEntry[]
+		readonly rows: number
+		readonly format: CacheFormat
+		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly delta?: DeltaSnapshot
+		readonly bytes: number
+		readonly order: number
+	}): Promise<number> {
 		const run = this.#forward.load
 		this.#cached = []
 		this.#loaded = false
 		if (run === undefined) return 0
-		this.#keep(stored.cached, stored.cache)
-		await run.call(this.#forward, { state: stored.cache })
+		this.#touchSnapshot(stored)
+		await run.call(this.#forward, { state: this.#unpackState(stored) })
 		this.#cached = this.#hybrid ? [] : stored.cached
 		return stored.cached.length
 	}
 
-	// Keeps a prefix snapshot as the one used most recently, replacing any of the same token ids, and
-	// drops the ones used least recently past the capacity.
+	// Marks an already-packed snapshot as most recently used without unpacking or re-packing.
+	#touchSnapshot(stored: {
+		readonly cached: readonly SequenceEntry[]
+		readonly rows: number
+		readonly format: CacheFormat
+		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly delta?: DeltaSnapshot
+		readonly bytes: number
+		readonly order: number
+	}): void {
+		const others = this.#snapshots.filter(
+			(slot) =>
+				slot.cached.length !== stored.cached.length ||
+				computeSharedPrefix(slot.cached, stored.cached) !== stored.cached.length,
+		)
+		this.#slotOrder += 1
+		this.#snapshots = [{ ...stored, order: this.#slotOrder }, ...others]
+			.toSorted((left, right) => right.order - left.order)
+			.slice(0, this.#capacity)
+	}
+
+	// Packs and keeps a prefix snapshot as most recently used, replacing any of the same token ids,
+	// enforcing `#budget`, and dropping the ones used least recently past the capacity.
 	#keep(cached: readonly SequenceEntry[], cache: CacheState): void {
+		if (this.#capacity === 0) return
+		this.#slotOrder += 1
+		const packed = this.#packState(cached, cache, this.#slotOrder)
+		if (packed.bytes > this.#budget) return
 		const others = this.#snapshots.filter(
 			(slot) =>
 				slot.cached.length !== cached.length ||
 				computeSharedPrefix(slot.cached, cached) !== cached.length,
 		)
-		const order = 1 + Math.max(0, ...others.map((slot) => slot.order))
-		this.#snapshots = [...others, { cached, cache, order }]
-			.sort((left, right) => right.order - left.order)
+		this.#snapshots = others
+		this.#enforceBudget(packed.bytes)
+		if (this.#totalCacheBytes() + packed.bytes > this.#budget) return
+		this.#snapshots = [packed, ...this.#snapshots]
+			.toSorted((left, right) => right.order - left.order)
 			.slice(0, this.#capacity)
 	}
 

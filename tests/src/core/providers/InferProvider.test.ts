@@ -4,6 +4,7 @@ import { decodeBase64, encodeBase64 } from '@orkestrel/codec'
 import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
+	Adapter,
 	Backbone,
 	BackbonePool,
 	KernelForward,
@@ -18,6 +19,7 @@ import {
 	createSampler,
 	createSerialExecutor,
 	encodeImages,
+	GraphicsForward,
 	prepareImage,
 	GGUF_KEYS,
 	isInferError,
@@ -32,6 +34,7 @@ import type { InferErrorCode, MaskInterface, TokenizerInterface } from '@src/cor
 import { createJPEGDecoder, createPNGDecoder, ImageError, isImageError } from '@orkestrel/image'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildAdapterPair,
 	buildProviderChatBase,
 	buildTinyBase,
 	buildTinyChatBase,
@@ -44,6 +47,7 @@ import {
 	createJPEGChat,
 	createBackboneOptions,
 	createDelayedBackbone,
+	createMockGraphicsDevice,
 	createRecordingBackbone,
 	createRecordingExecutor,
 	createRecordingForward,
@@ -2494,5 +2498,358 @@ describe('InferProvider prefix', () => {
 		}
 		expect(seenChunks).toHaveLength(1)
 		expect(scheduler.stats().active).toBe(0)
+	})
+
+	it('keeps model base-pinned, validates adapters, swaps per-call with attribution, and serializes switches behind the RW gate', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const backbone = new Backbone(options)
+		onTestFinished(() => backbone.destroy())
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 13)],
+		})
+		const baseModel = `${INFER_MODEL_PREFIX}${options.digest}`
+		const provider = createInferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 4,
+			adapters: { alpha: adapterA, beta: adapterB },
+		})
+		expect(provider.model).toBe(baseModel)
+		expect(provider.adapter).toBeUndefined()
+
+		// Rejects malformed adapter labels and incompatible backbones.
+		for (const badLabel of ['', ' lead', 'a>b', 'a#b', 'a@b']) {
+			expect(
+				captureError(() => new InferProvider({ backbone, adapters: { [badLabel]: adapterA } })),
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
+		expect(
+			captureError(
+				() =>
+					new InferProvider({
+						backbone,
+						adapters: {
+							wrong: new Adapter({
+								digest: adapterA.digest,
+								family: adapterA.family,
+								alpha: adapterA.alpha,
+								pairs: adapterA.pairs,
+								base: 'f'.repeat(64),
+							}),
+						},
+					}),
+			),
+		).toMatchObject({ code: 'BINDING' })
+
+		// Explicit adapt() updates provider.adapter while keeping model base-pinned.
+		await provider.adapt(adapterA)
+		expect(provider.adapter?.digest).toBe(adapterA.digest)
+		expect(provider.model).toBe(baseModel)
+
+		// Per-call { adapter } switches cleanly, attributes result.adapter, and restores default afterward.
+		const messages = [{ id: 'm1', role: 'user' as const, content: 'hi' }]
+		const betaRes = await provider.generate(messages, SIGNAL, undefined, { adapter: 'beta' })
+		expect(betaRes.adapter).toBe('beta')
+		expect(provider.model).toBe(baseModel)
+		const defaultRes = await provider.generate(messages, SIGNAL)
+		expect(defaultRes.adapter).toBe('alpha')
+		expect(provider.adapter?.digest).toBe(adapterA.digest)
+
+		// RW gate blocks concurrent adapt() and conflicting adapter call until active stream settles.
+		const events: string[] = []
+		const streamGen = provider.stream(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'alpha',
+		})
+		const firstDelta = await streamGen.next()
+		events.push('delta-1')
+		expect(firstDelta.done).toBe(false)
+		const adaptPromise = provider.adapt(adapterB).then(() => events.push('adapt-done'))
+		const betaPromise = provider
+			.generate(messages, AbortSignal.timeout(5_000), undefined, { adapter: 'beta' })
+			.then(() => events.push('beta-done'))
+		await Promise.resolve()
+		await Promise.resolve()
+		expect(events).toStrictEqual(['delta-1'])
+		for await (const delta of streamGen) {
+			void delta
+		}
+		events.push('stream-done')
+		await Promise.all([adaptPromise, betaPromise])
+		expect(events.indexOf('stream-done')).toBeLessThan(events.indexOf('adapt-done'))
+		expect(events.indexOf('adapt-done')).toBeLessThan(events.indexOf('beta-done'))
+
+		// Aborting a queued writer rejects with ABORT and leaves the gate healthy.
+		const heldStream = provider.stream(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'alpha',
+		})
+		await heldStream.next()
+		const abortCtrl = new AbortController()
+		const abortedAdapt = provider.adapt(undefined, { signal: abortCtrl.signal })
+		abortCtrl.abort()
+		await expect(abortedAdapt).rejects.toMatchObject({ code: 'ABORT' })
+		await heldStream.return({ content: '' })
+		await provider.adapt(undefined)
+		expect(provider.adapter).toBeUndefined()
+
+		// Direct backbone.adapt() both before and after a per-call override is preserved without clobbering.
+		await backbone.adapt?.(adapterB)
+		const extBefore = await provider.generate(messages, SIGNAL)
+		expect(extBefore.adapter).toBe('beta')
+		expect(provider.adapter?.digest).toBe(adapterB.digest)
+
+		const extOverride = provider.stream(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'alpha',
+		})
+		for await (const delta of extOverride) {
+			void delta
+		}
+		expect(provider.adapter?.digest).toBe(adapterA.digest)
+		await backbone.adapt?.(adapterB)
+		const extAfter = await provider.generate(messages, SIGNAL)
+		expect(extAfter.adapter).toBe('beta')
+		expect(provider.adapter?.digest).toBe(adapterB.digest)
+	})
+
+	it('preserves seamless cache pickup across live add, remove, replace, and reorder on Backbone and GraphicsForward', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const baseForward = createSelectionForward(inner).forward
+		const telemetry: { saves: number; loads: number; adapts: number; pasts: number[] } = {
+			saves: 0,
+			loads: 0,
+			adapts: 0,
+			pasts: [],
+		}
+		const backbone = new Backbone({
+			...options,
+			bindings: 8,
+			forward: Object.assign({}, baseForward, {
+				save: async (command: Parameters<NonNullable<typeof inner.save>>[0]) => {
+					telemetry.saves += 1
+					return inner.save(command)
+				},
+				load: async (command: Parameters<NonNullable<typeof inner.load>>[0]) => {
+					telemetry.loads += 1
+					return inner.load(command)
+				},
+				select: (command: Parameters<typeof baseForward.select>[0]) => {
+					telemetry.pasts.push(command.past)
+					return baseForward.select(command)
+				},
+				adapt: async (command: Parameters<NonNullable<typeof inner.adapt>>[0]) => {
+					telemetry.adapts += 1
+					return inner.adapt(command)
+				},
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+
+		const gpuMock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const graphics: GraphicsForward = Reflect.construct(GraphicsForward, [
+			gpuMock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 8 },
+		])
+		onTestFinished(() => graphics.destroy())
+
+		const aV1 = new Adapter({
+			digest: '1'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 3)],
+		})
+		const bV1 = new Adapter({
+			digest: '2'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 5)],
+		})
+		const cV1 = new Adapter({
+			digest: '3'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11)],
+		})
+		const aV2 = new Adapter({
+			digest: '4'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 17)],
+		})
+
+		const provider = createInferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 2,
+			adapters: { a: aV1, b: bV1 },
+		})
+		const messages = [{ id: 'slot-multi', role: 'user' as const, content: 'hi' }]
+
+		// base -> ['a'] -> ['a', 'b'] -> ['b', 'a'] (exact cache hit, zero adapt, zero GPU re-upload)
+		const baseStart = telemetry.pasts.length
+		const baseFirst = await provider.generate(messages, SIGNAL)
+		expect(baseFirst.adapter).toBeUndefined()
+		expect(telemetry.pasts[baseStart]).toBe(0)
+
+		const onlyAStart = telemetry.pasts.length
+		const onlyA = await provider.generate(messages, SIGNAL, undefined, { adapter: ['a'] })
+		expect(onlyA.adapter).toBe('a')
+		expect(telemetry.pasts[onlyAStart]).toBe(0)
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		const gpuAfterA = gpuMock.buffers.length
+
+		const abStart = telemetry.pasts.length
+		const ab = await provider.generate(messages, SIGNAL, undefined, { adapter: ['a', 'b'] })
+		expect(ab.adapter).toStrictEqual(['a', 'b'])
+		expect(telemetry.pasts[abStart]).toBe(0)
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		const gpuAfterAB = gpuMock.buffers.length
+		expect(gpuAfterAB).toBeGreaterThan(gpuAfterA)
+
+		const adaptsBeforeReorder = telemetry.adapts
+		const loadsBeforeReorder = telemetry.loads
+		const baStart = telemetry.pasts.length
+		const ba = await provider.generate(messages, SIGNAL, undefined, { adapter: ['b', 'a'] })
+		expect(ba.adapter).toStrictEqual(['a', 'b'])
+		expect(telemetry.adapts).toBe(adaptsBeforeReorder)
+		expect(telemetry.loads).toBe(loadsBeforeReorder)
+		expect(telemetry.pasts[baStart]).toBeGreaterThan(0)
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		expect(gpuMock.buffers.length).toBe(gpuAfterAB)
+
+		// -> ['b'] -> live add('c', cV1) -> ['c'] -> ['a', 'b'] (warm cache hit, zero GPU re-upload)
+		const onlyB = await provider.generate(messages, SIGNAL, undefined, { adapter: ['b'] })
+		expect(onlyB.adapter).toBe('b')
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		const gpuAfterB = gpuMock.buffers.length
+
+		provider.adapters.add('c', cV1)
+		expect(provider.adapters.list()).toStrictEqual(['a', 'b', 'c'])
+		const onlyC = await provider.generate(messages, SIGNAL, undefined, { adapter: ['c'] })
+		expect(onlyC.adapter).toBe('c')
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		const gpuAfterC = gpuMock.buffers.length
+
+		const loadsBeforeWarmAB = telemetry.loads
+		const warmABStart = telemetry.pasts.length
+		const warmAB = await provider.generate(messages, SIGNAL, undefined, { adapter: ['a', 'b'] })
+		expect(warmAB.adapter).toStrictEqual(['a', 'b'])
+		expect(telemetry.loads).toBe(loadsBeforeWarmAB + 1)
+		expect(telemetry.pasts[warmABStart]).toBeGreaterThan(0)
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		expect(gpuMock.buffers.length).toBe(gpuAfterC)
+		expect(gpuAfterB).toBeGreaterThan(gpuAfterAB)
+
+		// -> live replace('a', aV2): new digest active, zero stale aV1 cache on 'a' and ['a', 'b'].
+		provider.adapters.replace('a', aV2)
+		const replacedAStart = telemetry.pasts.length
+		const replacedA = await provider.generate(messages, SIGNAL, undefined, { adapter: 'a' })
+		expect(replacedA.adapter).toBe('a')
+		expect(provider.adapter?.digest).toBe(aV2.digest)
+		expect(telemetry.pasts[replacedAStart]).toBe(0)
+		await graphics.adapt(
+			provider.adapter === undefined ? {} : { adapter: provider.adapter, scale: 1 },
+		)
+		const gpuAfterA2 = gpuMock.buffers.length
+		expect(gpuAfterA2).toBeGreaterThan(gpuAfterC)
+
+		const replacedABStart = telemetry.pasts.length
+		const replacedAB = await provider.generate(messages, SIGNAL, undefined, { adapter: ['a', 'b'] })
+		expect(replacedAB.adapter).toStrictEqual(['a', 'b'])
+		expect(provider.adapter?.members).toStrictEqual([
+			{ digest: bV1.digest, scale: 1 },
+			{ digest: aV2.digest, scale: 1 },
+		])
+		expect(telemetry.pasts[replacedABStart]).toBe(0)
+
+		// -> live remove('c'): ['c'] rejects with ARGUMENT; [] selects base with warm base cache hit.
+		expect(provider.adapters.remove('c')).toBe(true)
+		await expect(
+			provider.generate(messages, SIGNAL, undefined, { adapter: ['c'] }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		const savesBeforeBase = telemetry.saves
+		const loadsBeforeBase = telemetry.loads
+		const baseReturnStart = telemetry.pasts.length
+		const baseReturn = await provider.generate(messages, SIGNAL, undefined, { adapter: [] })
+		expect(baseReturn.adapter).toBeUndefined()
+		expect(provider.adapter).toBeUndefined()
+		expect(baseReturn.content).toBe(baseFirst.content)
+		expect(telemetry.saves).toBe(savesBeforeBase + 1)
+		expect(telemetry.loads).toBe(loadsBeforeBase + 1)
+		expect(telemetry.pasts[baseReturnStart]).toBeGreaterThan(0)
+
+		// Composed default adapt([aV2, bV1]), explicit [] override without fallthrough, and clear/replace invalidation.
+		await provider.adapt([aV2, bV1])
+		const composedDefault = await provider.generate(messages, SIGNAL)
+		expect(composedDefault.adapter).toStrictEqual(['a', 'b'])
+		const explicitBase = await provider.generate(messages, SIGNAL, undefined, { adapter: [] })
+		expect(explicitBase.adapter).toBeUndefined()
+		const restoredComposed = await provider.generate(messages, SIGNAL)
+		expect(restoredComposed.adapter).toStrictEqual(['a', 'b'])
+
+		await provider.adapt([])
+		expect(provider.adapter).toBeUndefined()
+
+		// replace on active default updates subsequent un-overridden call; clear resets default cleanly.
+		provider.adapters.replace('a', aV1)
+		await provider.adapt(aV1)
+		provider.adapters.replace('a', aV2)
+		const afterDefaultReplace = await provider.generate(messages, SIGNAL)
+		expect(afterDefaultReplace.adapter).toBe('a')
+		expect(provider.adapter?.digest).toBe(aV2.digest)
+		provider.adapters.clear()
+		const afterClear = await provider.generate(messages, SIGNAL)
+		expect(afterClear.adapter).toBeUndefined()
+		expect(provider.adapter).toBeUndefined()
+
+		// Concurrent replace while reader streams: active reader finishes on old digest, queued reader uses new digest.
+		provider.adapters.add('live', aV1)
+		const liveStream = provider.stream(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'live',
+		})
+		const first = await liveStream.next()
+		expect(first.done).toBe(false)
+		expect(provider.adapter?.digest).toBe(aV1.digest)
+		provider.adapters.replace('live', aV2)
+		const queuedGen = provider
+			.generate(messages, AbortSignal.timeout(5_000), undefined, { adapter: 'live' })
+			.then((res) => ({ label: res.adapter, digest: provider.adapter?.digest }))
+		await Promise.resolve()
+		expect(provider.adapter?.digest).toBe(aV1.digest)
+		for await (const delta of liveStream) {
+			void delta
+		}
+		const queuedOutcome = await queuedGen
+		expect(queuedOutcome).toStrictEqual({ label: 'live', digest: aV2.digest })
 	})
 })

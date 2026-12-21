@@ -1457,4 +1457,116 @@ describe('BatchScheduler prefix boundary', () => {
 		expect(adaptCalls).toStrictEqual([{ index: 0, active: 0 }])
 		await waiting.return({ reason: 'end' })
 	})
+
+	it.each(BASES)(
+		'retains per-binding prefixes across adapt A -> B -> A with bindings > 1, shares none for scale 0, evicts LRU, and clears on default bindings 1 (%s)',
+		async (family, bytes, limit) => {
+			const options = await createBackboneOptions(bytes, limit)
+			const inner = createKernelForward({
+				context: options.context,
+				weights: options.weights,
+				executor: options.executor,
+			})
+			const scheduler = new BatchScheduler({
+				forward: inner,
+				tokenizer: options.tokenizer,
+				architecture: options.context.architecture,
+				digest: options.digest,
+				slots: 2,
+				block: 2,
+				prefixes: 4,
+				bindings: 2,
+			})
+			onTestFinished(() => scheduler.destroy())
+			const target = family === 'qwen35' ? 'attn_qkv' : 'attn_q'
+			const adapterA = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(options.context.architecture, [[0, target]], {
+						base: options.digest,
+						seed: 41,
+					}),
+				),
+			)
+			const adapterB = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(options.context.architecture, [[0, target]], {
+						base: options.digest,
+						seed: 47,
+					}),
+				),
+			)
+			const adapterC = await createAdapter(
+				new MemorySource(
+					buildTinyAdapterGGUF(options.context.architecture, [[0, target]], {
+						base: options.digest,
+						seed: 53,
+					}),
+				),
+			)
+			const prompt = [1, 2, 3, 4]
+			const extended = [1, 2, 3, 4, 5]
+			// Base unadapted run populates 'none'; scale === 0 must share 'none' and hit warmly.
+			await scheduler.predict(prompt)
+			const baseLogits = await scheduler.predict(extended)
+			const hitsBeforeZero = scheduler.stats().hits
+			await scheduler.adapt(adapterA.scaled(0))
+			await scheduler.predict(extended)
+			expect(scheduler.stats().hits).toBeGreaterThan(hitsBeforeZero)
+
+			// Clearing back to undefined after an active adapter must hit 'none' and not reuse adapterA prefixes.
+			await scheduler.adapt(adapterA)
+			await scheduler.predict(prompt)
+			const hitsBeforeClear = scheduler.stats().hits
+			await scheduler.adapt(undefined)
+			const clearedLogits = await scheduler.predict(extended)
+			expect(scheduler.stats().hits).toBeGreaterThan(hitsBeforeClear)
+			expect(clearedLogits).toStrictEqual(baseLogits)
+
+			// Adapt A -> B -> A retains both A and B prefix subtrees (bindings: 2).
+			await scheduler.adapt(adapterA)
+			await scheduler.predict(prompt)
+			const logitsA1 = await scheduler.predict(extended)
+			await scheduler.adapt(adapterB)
+			await scheduler.predict(prompt)
+			const hitsBeforeReturnA = scheduler.stats().hits
+			await scheduler.adapt(adapterA)
+			const logitsA2 = await scheduler.predict(extended)
+			expect(scheduler.stats().hits).toBeGreaterThan(hitsBeforeReturnA)
+			expect(logitsA2).toStrictEqual(logitsA1)
+
+			// Adding C evicts LRU inactive binding B while keeping A warm if recently used.
+			await scheduler.adapt(adapterC)
+			await scheduler.predict(prompt)
+			const hitsBeforeEvictedB = scheduler.stats().hits
+			await scheduler.adapt(adapterB)
+			await scheduler.predict(extended)
+			expect(scheduler.stats().hits).toBe(hitsBeforeEvictedB)
+
+			// Default bindings: 1 clears cached prefixes when switching binding.
+			const defaultOptions = await createBackboneOptions(bytes, limit)
+			const defaultInner = createKernelForward({
+				context: defaultOptions.context,
+				weights: defaultOptions.weights,
+				executor: defaultOptions.executor,
+			})
+			const defaultScheduler = new BatchScheduler({
+				forward: defaultInner,
+				tokenizer: defaultOptions.tokenizer,
+				architecture: defaultOptions.context.architecture,
+				digest: defaultOptions.digest,
+				slots: 2,
+				block: 2,
+				prefixes: 4,
+			})
+			onTestFinished(() => defaultScheduler.destroy())
+			await defaultScheduler.predict(prompt)
+			expect(defaultScheduler.stats().prefixes).toBeGreaterThan(0)
+			await defaultScheduler.adapt(adapterA)
+			expect(defaultScheduler.stats().prefixes).toBe(0)
+			await defaultScheduler.predict(prompt)
+			expect(defaultScheduler.stats().prefixes).toBeGreaterThan(0)
+			await defaultScheduler.adapt(undefined)
+			expect(defaultScheduler.stats().prefixes).toBe(0)
+		},
+	)
 })

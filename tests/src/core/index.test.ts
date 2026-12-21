@@ -6,6 +6,7 @@ describe('src core entry', () => {
 		expect(Object.keys(entry).toSorted()).toStrictEqual(
 			[
 				'ACTIVATION_FORMATS',
+				'ADAPTER_BUDGET',
 				'ADAPTER_FORMATS',
 				'ADAPTER_GROUPS',
 				'ADAPTER_KEYS',
@@ -15,6 +16,7 @@ describe('src core entry', () => {
 				'ADAPTER_TENSOR_PATTERN',
 				'ADVANCE_COUNT',
 				'Adapter',
+				'AdapterManager',
 				'ARCHITECTURE_FAMILIES',
 				'ARCHITECTURE_KEYS',
 				'ATTEND_LOCALS',
@@ -807,6 +809,7 @@ describe('src core entry', () => {
 				'BATCH_CHUNK',
 				'BATCH_PREFIXES',
 				'BATCH_SLOTS',
+				'BINDING_BUDGET',
 				'BatchScheduler',
 				'DELTA_SNAPSHOT_MAX',
 				'attendPagedSpan',
@@ -1119,6 +1122,7 @@ describe('src core entry', () => {
 				'findImageTag',
 				'sliceTokenPieces',
 				'buildAdamWSlices',
+				'buildAdapterSum',
 				'buildSectionRuns',
 				'computeParameterReading',
 				'isParameterReading',

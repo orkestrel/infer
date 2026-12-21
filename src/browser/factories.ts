@@ -26,6 +26,7 @@ import {
 import {
 	adapterToOptions,
 	checkCacheFormat,
+	checkCount,
 	checkSignal,
 	computeMemoryLayout,
 	FORWARD_RUNTIMES,
@@ -162,6 +163,8 @@ export async function createWorkerForward(
 			taper: optionalOption(isNumber),
 			cap: optionalOption(isNumber),
 			cache: optionalOption(isCacheFormat),
+			adapters: optionalOption(isNumber),
+			budget: optionalOption(isNumber),
 			features: optionalOption(isRecord),
 			languages: optionalOption(
 				(value): value is NonNullable<WorkerForwardOptions['languages']> =>
@@ -193,6 +196,10 @@ export async function createWorkerForward(
 					candidate.context.strict,
 					'A worker forward',
 				)
+				if (candidate.adapters !== undefined)
+					checkCount(candidate.adapters, 'A worker forward', 'adapters')
+				if (candidate.budget !== undefined)
+					checkCount(candidate.budget, 'A worker forward', 'budget')
 			},
 			compute: (candidate) => ({
 				timeout: resolveThreadTimeout(candidate.timeout),
@@ -245,6 +252,8 @@ export async function createWorkerForward(
 			taper: resolved.taper,
 			cap: resolved.cap,
 			cache: resolved.cache,
+			adapters: resolved.adapters,
+			budget: resolved.budget,
 			features: resolved.features,
 			languages: resolved.languages === undefined ? undefined : Array.from(resolved.languages),
 		}),

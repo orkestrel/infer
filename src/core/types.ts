@@ -1,8 +1,10 @@
 import type {
 	Message,
 	ProviderDelta,
+	ProviderInterface,
 	ProviderRequest,
 	ProviderResult,
+	ProviderStreamOptions,
 	ThinkingReplay,
 } from '@orkestrel/agent'
 import type { JSONSchema } from '@orkestrel/contract'
@@ -2866,6 +2868,10 @@ export interface BackboneOptions {
 	readonly slots?: number
 	/** Holds the most LRU prefix state snapshots the backbone keeps. Default: 0. */
 	readonly prefixes?: number
+	/** Holds the most distinct `(adapter, scale, patch)` bindings kept parked. Default: `1` (`> 1` requires `forward.save` and `forward.load`). */
+	readonly bindings?: number
+	/** Holds the maximum CPU memory bytes across all parked bindings, slots, and snapshots. Default: `BINDING_BUDGET`. */
+	readonly budget?: number
 	/** Holds the active LoRA adapter bound to the backbone at construction. */
 	readonly adapter?: AdapterInterface
 	/** Holds the active full-rank section patch bound to the backbone at construction. */
@@ -2928,6 +2934,10 @@ export interface BackboneInput {
 	 * states it. Default: 0.
 	 */
 	readonly prefixes?: number
+	/** Holds the most distinct `(adapter, scale, patch)` bindings kept parked. Default: `1` (`> 1` requires `save` and `load`). */
+	readonly bindings?: number
+	/** Holds the maximum CPU memory bytes across all parked bindings, slots, and snapshots. Default: `BINDING_BUDGET`. */
+	readonly budget?: number
 	/** Holds the initial LoRA adapter bound to the loaded backbone. */
 	readonly adapter?: AdapterInterface
 	/** Holds the initial full-rank section patch bound to the loaded backbone. */
@@ -5831,6 +5841,172 @@ export interface InferProviderOptions {
 	readonly timeout?: number
 	/** If `true`, enables special tokens and caller-typed `[img-K]` tags inside message text; if `false`, keeps untrusted content literal and refuses special tokens in Jinja template inputs. Default: `false`. */
 	readonly trust?: boolean
+	/** Holds named LoRA adapters selectable per call through `InferProviderStreamOptions.adapter`. */
+	readonly adapters?: Readonly<Record<string, AdapterInterface>>
+}
+
+/**
+ * Configures an `AdapterManager`: optional target architecture and base digest bindings, optional
+ * initial labeled adapters, and an optional change callback fired on `replace`, `remove`, or
+ * `clear`.
+ *
+ * @example
+ * ```ts
+ * const options: AdapterManagerOptions = { architecture, base, adapters: { support } }
+ * ```
+ */
+export interface AdapterManagerOptions {
+	/** Holds the decoder architecture every registered adapter must bind to when present. */
+	readonly architecture?: Architecture
+	/** Holds the 64-character lowercase SHA-256 base digest every registered adapter must match when present. */
+	readonly base?: Digest
+	/** Holds initial labeled LoRA adapters to register at construction. */
+	readonly adapters?: Readonly<Record<string, AdapterInterface>>
+	/** Fires after `replace`, `remove`, or `clear` mutates registered entries. */
+	readonly change?: (removed: readonly AdapterInterface[], replacement?: AdapterInterface) => void
+}
+
+/**
+ * Manages a live labeled registry of validated LoRA adapters selectable by name on an
+ * `InferProvider`.
+ *
+ * @example
+ * ```ts
+ * provider.adapters.add('support', supportAdapter)
+ * provider.adapters.list() // ['support']
+ * ```
+ */
+export interface AdapterManagerInterface {
+	/**
+	 * Registers a validated LoRA adapter under a unique label.
+	 *
+	 * @param label - Non-empty trimmed label without `>`, `#`, or `@`
+	 * @param adapter - Validated LoRA adapter bound to the manager's architecture and base
+	 */
+	add(label: string, adapter: AdapterInterface): void
+	/**
+	 * Atomically replaces an existing registered adapter under `label`.
+	 *
+	 * @param label - Existing registered label
+	 * @param adapter - Replacement LoRA adapter bound to the manager's architecture and base
+	 */
+	replace(label: string, adapter: AdapterInterface): void
+	/**
+	 * Removes a registered adapter by label.
+	 *
+	 * @param label - Registered label to delete
+	 * @returns `true` if a binding was removed; `false` otherwise
+	 */
+	remove(label: string): boolean
+	/**
+	 * Looks up a registered adapter by label.
+	 *
+	 * @param label - Registered label to look up
+	 * @returns The bound adapter, or `undefined` when absent
+	 */
+	get(label: string): AdapterInterface | undefined
+	/**
+	 * Checks whether `label` is registered.
+	 *
+	 * @param label - Registered label to test
+	 * @returns `true` when registered; `false` otherwise
+	 */
+	has(label: string): boolean
+	/**
+	 * Lists every registered adapter label in ascending code-unit order.
+	 *
+	 * @returns Sorted list of registered labels
+	 */
+	list(): readonly string[]
+	/** Removes every registered adapter binding. */
+	clear(): void
+}
+
+/**
+ * Configures one `InferProvider` call with an optional named LoRA adapter key or list of keys
+ * registered on `InferProvider.adapters`.
+ *
+ * @example
+ * ```ts
+ * const options: InferProviderStreamOptions = { adapter: ['support', 'tone'], think: false }
+ * ```
+ */
+export interface InferProviderStreamOptions extends ProviderStreamOptions {
+	/** Names one or more registered adapter keys on `InferProvider.adapters`; `[]` selects explicit unadapted base. */
+	readonly adapter?: string | readonly string[]
+}
+
+/**
+ * Carries one `InferProvider` turn result together with the active adapter label or digest when an
+ * active non-zero-scale adapter served the turn.
+ *
+ * @example
+ * ```ts
+ * const result: InferProviderResult = await provider.generate(messages, signal)
+ * result.adapter // 'support', ['support', 'tone'], or undefined
+ * ```
+ */
+export interface InferProviderResult extends ProviderResult {
+	/** Holds the active canonical registered label, sorted label list, or digest when non-zero-scale adapters served the turn. */
+	readonly adapter?: string | readonly string[]
+}
+
+/**
+ * Exposes `ProviderInterface` together with the active LoRA adapter, live adapter registry, and
+ * hot-swap method on an in-process `InferProvider`.
+ *
+ * @example
+ * ```ts
+ * await provider.adapt([first, second])
+ * provider.adapter?.members?.length // 2
+ * ```
+ */
+export interface InferProviderInterface extends ProviderInterface {
+	/** Holds the active LoRA adapter bound to the underlying backbone or scheduler, or undefined when unadapted. */
+	readonly adapter: AdapterInterface | undefined
+	/** Holds the live labeled adapter registry used by per-call `adapter` selection. */
+	readonly adapters: AdapterManagerInterface
+	/**
+	 * Generates one assistant turn with optional per-call adapter selection.
+	 *
+	 * @param messages - The conversation so far
+	 * @param signal - Cancels the call
+	 * @param tools - Optional tools the turn may call
+	 * @param options - Optional reasoning switch, JSON Schema, and named adapter key or keys
+	 * @returns The assembled turn result with optional adapter attribution
+	 */
+	generate(
+		messages: readonly Message[],
+		signal: AbortSignal,
+		tools?: ProviderRequest['tools'],
+		options?: InferProviderStreamOptions,
+	): Promise<InferProviderResult>
+	/**
+	 * Streams one assistant turn with optional per-call adapter selection.
+	 *
+	 * @param messages - The conversation so far
+	 * @param signal - Cancels the call
+	 * @param tools - Optional tools the turn may call
+	 * @param options - Optional reasoning switch, JSON Schema, and named adapter key or keys
+	 * @returns A generator of deltas returning the assembled result with optional adapter attribution
+	 */
+	stream(
+		messages: readonly Message[],
+		signal: AbortSignal,
+		tools?: ProviderRequest['tools'],
+		options?: InferProviderStreamOptions,
+	): AsyncGenerator<ProviderDelta, InferProviderResult>
+	/**
+	 * Binds, rescales, composes, or clears the active LoRA adapter on the underlying backbone or
+	 * batch scheduler.
+	 *
+	 * @param adapter - One LoRA adapter, a list composed with `buildAdapterSum`, or `[]`/`undefined` to clear
+	 * @param options - Optional scale override and abort signal
+	 */
+	adapt(
+		adapter?: AdapterInterface | readonly AdapterInterface[],
+		options?: AdaptOptions,
+	): Promise<void>
 }
 
 /**
@@ -6041,8 +6217,24 @@ export interface AdapterPair {
 }
 
 /**
+ * Identifies one constituent adapter and its positive finite scale inside a composed adapter
+ * returned by `buildAdapterSum`.
+ *
+ * @example
+ * ```ts
+ * const member: AdapterMember = { digest, scale: 0.5 }
+ * ```
+ */
+export interface AdapterMember {
+	/** Holds the 64-character lowercase SHA-256 digest of the constituent adapter. */
+	readonly digest: Digest
+	/** Holds the positive finite scale multiplier applied to the constituent adapter. */
+	readonly scale: number
+}
+
+/**
  * Configures a LoRA adapter: its file digest, architecture family, scaling numerator, pairs,
- * optional base digest binding, and optional scale multiplier.
+ * optional base digest binding, optional scale multiplier, and optional composed member list.
  *
  * @remarks
  * `scale` defaults to `1`; `0` disables weight application while keeping binding checks active.
@@ -6065,6 +6257,8 @@ export interface AdapterOptions {
 	readonly base?: Digest | undefined
 	/** Holds the optional finite scale multiplier. Default: `1`. */
 	readonly scale?: number
+	/** Holds the constituent adapters and scales of a composed adapter; undefined on atomic adapters. */
+	readonly members?: readonly AdapterMember[] | undefined
 }
 
 /**
@@ -6094,6 +6288,8 @@ export interface AdapterInterface {
 	readonly scale: number
 	/** Holds the immutable low-rank projection pairs. */
 	readonly pairs: readonly AdapterPair[]
+	/** Holds the constituent adapters and scales of a composed adapter; undefined on atomic adapters. */
+	readonly members?: readonly AdapterMember[] | undefined
 	/**
 	 * Returns an immutable adapter view with another finite scale, sharing every pair's weight arrays.
 	 *
@@ -7797,6 +7993,10 @@ export interface ForwardSetup {
 	readonly cap?: number
 	/** Holds the single-sequence GPU attention KV cache format of the graphics rung. */
 	readonly cache?: CacheFormat
+	/** Holds the maximum adapter `GPUBuffer` entries kept resident in VRAM by the graphics rung. */
+	readonly adapters?: number
+	/** Holds the maximum VRAM bytes across pooled adapter buffers on the graphics rung. */
+	readonly budget?: number
 	/** Holds optional shader feature overrides of the graphics rung. */
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions of the graphics rung, as a list a clone carries. */
@@ -8187,6 +8387,8 @@ export interface BatchSchedulerOptions {
 	readonly cache?: CacheFormat
 	/** Holds the maximum cached hybrid `DeltaState` prefix snapshots. Default: `BATCH_PREFIXES`. */
 	readonly prefixes?: number
+	/** Holds the maximum distinct adapter bindings whose prefix subtrees stay cached across `adapt()` calls. Default: `1`. */
+	readonly bindings?: number
 	/** Holds the initial LoRA adapter already bound to `forward`, if any. */
 	readonly adapter?: AdapterInterface
 	/** Holds the event hooks registered on the scheduler's emitter. */
@@ -8393,6 +8595,10 @@ export interface SharedBackboneInput {
 	 * it. Default: `0`.
 	 */
 	readonly prefixes?: number
+	/** Holds the most distinct `(adapter, scale, patch)` bindings kept parked. Default: `1`. */
+	readonly bindings?: number
+	/** Holds the maximum CPU memory bytes across all parked bindings, slots, and snapshots. Default: `BINDING_BUDGET`. */
+	readonly budget?: number
 	/** Holds the optional expert pager used for lookahead prefetching and exact verification. */
 	readonly pager?: ExpertPagerInterface
 }
@@ -8926,6 +9132,10 @@ export interface GraphicsForwardOptions extends ForwardOptions, GraphicsShaderOp
 	readonly cap?: number
 	/** Holds the single-sequence GPU attention KV cache format; defaults to `'F32'`. */
 	readonly cache?: CacheFormat
+	/** Holds the maximum adapter `GPUBuffer` entries kept resident in VRAM. Default: `1`. */
+	readonly adapters?: number
+	/** Holds the maximum VRAM bytes across pooled adapter buffers. Default: `ADAPTER_BUDGET`. */
+	readonly budget?: number
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }

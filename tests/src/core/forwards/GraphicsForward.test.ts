@@ -2413,4 +2413,247 @@ describe('GraphicsForward', () => {
 		expect(windows.length).toBeGreaterThan(0)
 		expect(windows.reduce((sum, entry) => sum + entry.size, 0)).toBe(arch.layers * layerBytes32)
 	})
+
+	it('pools resident adapter buffers across adapt A -> B -> A, reuses buffers on rescale, evicts by adapters and budget, retries once on OOM, enforces packed limits, and cleans up on device loss', async () => {
+		const limit = 32
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const pairA = buildAdapterPair(arch, 0, 'attn_q', 2, 4, 7)
+		const pairB = buildAdapterPair(arch, 0, 'attn_q', 2, 4, 13)
+		const pairC = buildAdapterPair(arch, 0, 'attn_q', 2, 4, 19)
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [pairA],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [pairB],
+		})
+		const adapterC = new Adapter({
+			digest: 'c'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [pairC],
+		})
+
+		const adapterUsage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+		// 1. LRU eviction at adapters: 2, rescale reuse, warm A -> B -> A hit, device.lost cleanup.
+		const baseMock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const lost = Promise.withResolvers<GPUDeviceLostInfo>()
+		const device = Object.assign({}, baseMock.device, { lost: lost.promise })
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 2 },
+		])
+		const beforeA = baseMock.buffers.length
+		await forward.adapt({ adapter: adapterA, scale: 1 })
+		const buffersAfterA = baseMock.buffers.length
+		expect(buffersAfterA).toBeGreaterThan(beforeA)
+		const adapterBufA = baseMock.buffers
+			.slice(beforeA, buffersAfterA)
+			.find((entry) => entry.usage === adapterUsage)
+		expect(adapterBufA).toBeDefined()
+		const adapterSize = adapterBufA?.size ?? 0
+
+		await forward.adapt({ adapter: adapterA, scale: 0.5 })
+		expect(baseMock.buffers.length).toBe(buffersAfterA)
+
+		await forward.adapt({ adapter: adapterB, scale: 1 })
+		const buffersAfterB = baseMock.buffers.length
+		expect(buffersAfterB).toBeGreaterThan(buffersAfterA)
+		expect(adapterBufA?.destroyed).toBe(false)
+		await forward.adapt({ adapter: adapterA, scale: 1 })
+		expect(baseMock.buffers.length).toBe(buffersAfterB)
+
+		const bufB = baseMock.buffers
+			.slice(buffersAfterA, buffersAfterB)
+			.find((entry) => entry.usage === adapterUsage)
+		await forward.adapt({ adapter: adapterC, scale: 1 })
+		expect(bufB?.destroyed).toBe(true)
+
+		lost.resolve({ reason: 'destroyed', message: 'lost' })
+		await Promise.resolve()
+		await Promise.resolve()
+		await forward.destroy()
+		expect(baseMock.buffers.every((entry) => entry.destroyed)).toBe(true)
+
+		// 2. OOM retry once with adapters: 3 (evicts LRU inactive A before retry; double OOM throws DEVICE).
+		const oomMock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const scopeQueue: boolean[] = []
+		const oomControl = { failCount: 0 }
+		const oomDevice = Object.assign({}, oomMock.device, {
+			pushErrorScope: (filter: GPUErrorFilter) => {
+				oomMock.device.pushErrorScope()
+				const fail = filter === 'out-of-memory' && oomControl.failCount > 0
+				if (fail) oomControl.failCount -= 1
+				scopeQueue.push(fail)
+			},
+			popErrorScope: async () => {
+				await oomMock.device.popErrorScope()
+				const fail = scopeQueue.pop() ?? false
+				return fail ? Object.assign(new Error('Out of memory'), { message: 'Out of memory' }) : null
+			},
+		})
+		const oomForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			oomDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 3 },
+		])
+		onTestFinished(() => oomForward.destroy())
+		const oomBeforeA = oomMock.buffers.length
+		await oomForward.adapt({ adapter: adapterA, scale: 1 })
+		const oomBufA = oomMock.buffers.slice(oomBeforeA).find((entry) => entry.usage === adapterUsage)
+		await oomForward.adapt({ adapter: adapterB, scale: 1 })
+		oomControl.failCount = 1
+		await oomForward.adapt({ adapter: adapterC, scale: 1 })
+		expect(oomBufA?.destroyed).toBe(true)
+
+		oomControl.failCount = 2
+		await expect(oomForward.adapt({ adapter: adapterA, scale: 1 })).rejects.toMatchObject({
+			code: 'DEVICE',
+		})
+
+		// 3. Tight budget fits 1 adapter buffer (not 2): uploading B evicts A.
+		const budgetMock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const budgetForward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			budgetMock.device,
+			{
+				context: { ...options.context, strict: false },
+				weights: options.weights,
+				adapters: 4,
+				budget: adapterSize,
+			},
+		])
+		onTestFinished(() => budgetForward.destroy())
+		const budgetBeforeA = budgetMock.buffers.length
+		await budgetForward.adapt({ adapter: adapterA, scale: 1 })
+		const budgetBufA = budgetMock.buffers
+			.slice(budgetBeforeA)
+			.find((entry) => entry.usage === adapterUsage)
+		await budgetForward.adapt({ adapter: adapterB, scale: 1 })
+		expect(budgetBufA?.destroyed).toBe(true)
+
+		// 4. Defense-in-depth limits check refuses an adapter buffer exceeding device limits.
+		const tinyMock = createMockGraphicsDevice({
+			maxBufferSize: 16,
+			maxStorageBufferBindingSize: 16,
+		})
+		const tinyErr = captureError(() =>
+			Reflect.construct(GraphicsForward, [
+				tinyMock.device,
+				{
+					context: { ...options.context, strict: false },
+					weights: options.weights,
+					adapter: adapterA,
+				},
+			]),
+		)
+		expect(isInferError(tinyErr)).toBe(true)
+	})
+
+	it('isolates reused batch slot ids across adapt(A) -> adapt(B) and reuses slot warmly when returning to A', async () => {
+		const limit = 32
+		const options = await createBackboneOptions(buildTinyBase(), limit)
+		onTestFinished(() => options.executor.destroy())
+		const arch = options.context.architecture
+		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'F32')
+		const layerBytes = 2 * limit * kvRowBytes
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 2 },
+		])
+		onTestFinished(() => forward.destroy())
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(arch, 0, 'attn_q', 2, 4, 7)],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(arch, 0, 'attn_q', 2, 4, 13)],
+		})
+		const page: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(arch.layers * layerBytes),
+		}
+		await forward.adapt({ adapter: adapterA, scale: 1 })
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+					],
+					pages: [page],
+					writeback: true,
+					readout: false,
+				},
+			],
+			check: stageNothing,
+		})
+		const copiesAfterA = mock.copies.length
+		// Switching to B with the same page.id must NOT hit A's cached VRAM slot (re-uploads KV).
+		await forward.adapt({ adapter: adapterB, scale: 1 })
+		await forward.batch({
+			spans: [
+				{
+					entries: [3],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [page],
+					writeback: true,
+					readout: false,
+				},
+			],
+			check: stageNothing,
+		})
+		const copiesAfterB = mock.copies.length
+		expect(copiesAfterB).toBeGreaterThan(copiesAfterA)
+		// Returning to A hits A's clean slot without throwing or leaking B's state.
+		await forward.adapt({ adapter: adapterA, scale: 1 })
+		const resA = await forward.batch({
+			spans: [
+				{
+					entries: [3],
+					past: 2,
+					positions: [[2, 2, 2]],
+					pages: [page],
+					writeback: true,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		expect(resA.logits).toHaveLength(1)
+	})
 })

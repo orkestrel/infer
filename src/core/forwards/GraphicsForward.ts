@@ -76,6 +76,7 @@ import {
 } from '@orkestrel/contract'
 import { createWGSLSession, isWGSLError, WGSL_USAGE } from '@orkestrel/wgsl'
 import {
+	ADAPTER_BUDGET,
 	ADVANCE_COUNT,
 	ARCHITECTURE_FAMILIES,
 	BACKWARD_PROGRAMS,
@@ -243,6 +244,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>
 	>()
 	readonly #batchSlots: Array<{
+		readonly binding: string
 		readonly pageIds: readonly number[]
 		readonly past: number
 		readonly lastUsed: number
@@ -251,11 +253,102 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}> = []
 	#batchDeltaSlots = new WeakMap<
 		DeltaState,
-		{ readonly slot: number; readonly past: number; readonly stamp: Float32Array }
+		{
+			readonly binding: string
+			readonly slot: number
+			readonly past: number
+			readonly stamp: Float32Array
+		}
 	>()
 	#tail: Promise<void> = Promise.resolve()
 	#scratchBuffer: GPUBuffer | undefined
 	#scratchCapacity = 0
+	readonly #adapterLimit: number
+	readonly #adapterBudget: number
+	readonly #adapterPool = new Map<
+		Digest,
+		{
+			readonly buffer: GPUBuffer
+			readonly meta:
+				| {
+						readonly length: number
+						readonly scratchWord: number
+						readonly groups: ReadonlyMap<
+							string,
+							{
+								readonly stackedDownWord: number
+								readonly totalRank: number
+								readonly offsets: ReadonlyMap<number, number>
+							}
+						>
+				  }
+				| undefined
+			readonly bytes: number
+			readonly order: number
+			readonly epoch: number
+			readonly planGeneration: number
+			readonly plansScale: number | undefined
+			readonly plans: ReadonlyMap<
+				number,
+				{
+					readonly bitsetFused: boolean
+					readonly entries: ReadonlyArray<{
+						readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+						readonly values: Record<string, number>
+						readonly groups: readonly [number, number, number]
+						readonly patch:
+							| { readonly operation: 'none' }
+							| { readonly operation: 'past' }
+							| { readonly operation: 'attendSlotsPast' }
+							| {
+									readonly operation: 'ropeCache'
+									readonly baseKeyCache: number
+									readonly baseValCache: number
+									readonly kvSpan: number
+							  }
+							| { readonly operation: 'copyDst'; readonly baseDst: number; readonly stride: number }
+							| { readonly operation: 'convolve'; readonly index: number }
+							| {
+									readonly operation: 'bitset'
+									readonly v0: number
+									readonly rows: number
+									readonly mainBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+									readonly compactBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+									readonly mainGroups: readonly [number, number, number]
+							  }
+					}>
+					readonly selectByLimit: Map<
+						number,
+						{
+							readonly entries: ReadonlyArray<{
+								readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+								readonly values: Record<string, number>
+								readonly groups: readonly [number, number, number]
+							}>
+							readonly destination: number
+						}
+					>
+				}
+			>
+			readonly decodeUnroll:
+				| {
+						readonly destination: number
+						readonly copySlot: {
+							readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+							readonly values: Record<string, number>
+							readonly groups: readonly [number, number, number]
+						}
+						readonly copyMain: {
+							readonly binding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>
+							readonly values: Record<string, number>
+							readonly groups: readonly [number, number, number]
+						}
+				  }
+				| undefined
+		}
+	>()
+	#adapterOrder = 0
+	#planGeneration = 0
 	#adapter: AdapterInterface | undefined
 	#adapterBuffer: GPUBuffer | undefined
 	#adapterDigest: Digest | undefined
@@ -472,6 +565,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				taper: defaultOption(isNumber, FORWARD_TAPER),
 				cap: optionalOption(isNumber),
 				cache: defaultOption(isCacheFormat, 'F32'),
+				adapters: defaultOption(isNumber, 1),
+				budget: defaultOption(isNumber, ADAPTER_BUDGET),
 				features: optionalOption(isRecord),
 				languages: optionalOption(
 					(value): value is NonNullable<GraphicsForwardOptions['languages']> =>
@@ -500,11 +595,26 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						candidate.context.strict,
 						'A graphics forward',
 					)
+					checkCount(candidate.adapters, 'A graphics forward', 'adapters')
+					checkCount(candidate.budget, 'A graphics forward', 'budget')
 				},
 			},
 		)
-		const { context, weights, adapter, patch, chunk, taper, cap, cache, features, pager, owned } =
-			resolved
+		const {
+			context,
+			weights,
+			adapter,
+			patch,
+			chunk,
+			taper,
+			cap,
+			cache,
+			adapters,
+			budget,
+			features,
+			pager,
+			owned,
+		} = resolved
 		const limits = readDeviceLimits(device.limits)
 		if (adapter !== undefined) {
 			if (!isFiniteNumber(adapter.scale)) {
@@ -574,6 +684,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#taper = taper
 		this.#cap = cap
 		this.#cacheFormat = cache
+		this.#adapterLimit = adapters
+		this.#adapterBudget = budget
 		this.#limits = limits
 		this.#features = readShaderFeatures(device, context.strict, features)
 		this.#stateLayout = computePassStateLayout(context.architecture, context.limit)
@@ -627,7 +739,21 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		if (adapter !== undefined && adapterLayout !== undefined) {
 			const baseBytes = buildPassAdapter(adapter, context.limit, limits)
 			const fused = this.#buildFusedAdapterData(adapter, adapterLayout, baseBytes)
-			const adapterBuffer = createPassBuffer(device, Math.max(16, fused.bytes.byteLength))
+			const uploadBytes = Math.max(16, fused.bytes.byteLength)
+			if (fused.bytes.byteLength > Math.min(limits.buffer, limits.binding)) {
+				throw new InferError(
+					`A graphics forward adapter buffer of ${fused.bytes.byteLength} bytes passes the device's limits of ${limits.buffer} and ${limits.binding}.`,
+					{
+						code: 'DEVICE',
+						context: {
+							bytes: fused.bytes.byteLength,
+							buffer: limits.buffer,
+							binding: limits.binding,
+						},
+					},
+				)
+			}
+			const adapterBuffer = createPassBuffer(device, uploadBytes)
 			if (fused.bytes.byteLength > 0) {
 				device.queue.writeBuffer(adapterBuffer, 0, fused.bytes)
 			}
@@ -635,6 +761,28 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#adapterBuffer = adapterBuffer
 			this.#fusedAdapter = fused.meta
 			this.#adapterDigest = adapter.digest
+			if (this.#adapterLimit > 1 && uploadBytes <= this.#adapterBudget) {
+				this.#adapterOrder += 1
+				this.#adapterPool.set(adapter.digest, {
+					buffer: adapterBuffer,
+					meta: fused.meta,
+					bytes: uploadBytes,
+					order: this.#adapterOrder,
+					epoch: this.#epoch,
+					planGeneration: this.#planGeneration,
+					plansScale: adapter.scale,
+					plans: new Map(),
+					decodeUnroll: undefined,
+				})
+			}
+		}
+		if (device.lost !== undefined && typeof device.lost.then === 'function') {
+			void device.lost.then(
+				() => {
+					this.#dropAdapterPool()
+				},
+				() => undefined,
+			)
 		}
 		if (patch !== undefined && sectionLayout !== undefined) {
 			const sectionBuffer = createPassBuffer(device, sectionLayout.length)
@@ -2736,7 +2884,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return this.#serialize(() => this.#adapt(command))
 	}
 
-	// Runs `adapt` once the commands before it settle.
+	// Runs `adapt` once the commands before it settle, swapping through the bounded VRAM adapter pool
+	// and preserving `#batchSlots` tagged by binding key.
 	async #adapt(command: AdaptCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The graphics forward')
 		this.#vramDelta = undefined
@@ -2747,10 +2896,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 		}
 		if (command.adapter === undefined) {
-			this.#adapterBuffer?.destroy()
+			this.#saveActiveAdapterPlans()
+			const outgoing = this.#adapterBuffer
+			if (outgoing !== undefined && !this.#isBufferPooled(outgoing)) {
+				outgoing.destroy()
+			}
 			this.#adapterBuffer = undefined
 			this.#fusedAdapter = undefined
-			this.#clearBatchSlots()
+			this.#batchPlan = undefined
 			this.#invalidateDecodePlans()
 			this.#adapterDigest = undefined
 			this.#adapter = undefined
@@ -2767,14 +2920,48 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		checkAdapterBinding(command.adapter, this.#context.architecture)
 		const nextAdapter =
 			resolved === command.adapter.scale ? command.adapter : command.adapter.scaled(resolved)
-		if (this.#adapterDigest === command.adapter.digest && this.#adapterBuffer !== undefined) {
+		if (this.#adapterDigest === nextAdapter.digest && this.#adapterBuffer !== undefined) {
+			const pooled = this.#adapterPool.get(nextAdapter.digest)
+			if (pooled !== undefined) {
+				this.#adapterOrder += 1
+				this.#adapterPool.set(nextAdapter.digest, { ...pooled, order: this.#adapterOrder })
+			}
 			if (this.#adapter?.scale !== nextAdapter.scale) {
-				this.#clearBatchSlots()
+				this.#batchPlan = undefined
 				this.#invalidateDecodePlans()
 			}
 			this.#adapter = nextAdapter
 			return
 		}
+		const hit = this.#adapterPool.get(nextAdapter.digest)
+		if (hit !== undefined) {
+			this.#saveActiveAdapterPlans()
+			const outgoing = this.#adapterBuffer
+			if (outgoing !== undefined && !this.#isBufferPooled(outgoing)) {
+				outgoing.destroy()
+			}
+			this.#adapterBuffer = hit.buffer
+			this.#fusedAdapter = hit.meta
+			this.#adapterDigest = nextAdapter.digest
+			this.#adapter = nextAdapter
+			this.#adapterOrder += 1
+			this.#adapterPool.set(nextAdapter.digest, { ...hit, order: this.#adapterOrder })
+			this.#batchPlan = undefined
+			if (
+				hit.planGeneration === this.#planGeneration &&
+				hit.plansScale === nextAdapter.scale &&
+				hit.plans.size > 0
+			) {
+				this.#epoch = hit.epoch
+				this.#plans.clear()
+				for (const [key, value] of hit.plans.entries()) this.#plans.set(key, value)
+				this.#decodeUnroll = hit.decodeUnroll
+			} else {
+				this.#invalidateDecodePlans()
+			}
+			return
+		}
+		this.#saveActiveAdapterPlans()
 		const baseLayout = computePassAdapterLayout(
 			nextAdapter,
 			this.#context.limit,
@@ -2795,29 +2982,161 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		const baseBytes = buildPassAdapter(nextAdapter, this.#context.limit, this.#limits)
 		const packed = this.#buildFusedAdapterData(nextAdapter, baseLayout, baseBytes)
+		if (packed.bytes.byteLength > Math.min(this.#limits.buffer, this.#limits.binding)) {
+			throw new InferError(
+				`A graphics forward adapter buffer of ${packed.bytes.byteLength} bytes passes the device's limits of ${this.#limits.buffer} and ${this.#limits.binding}.`,
+				{
+					code: 'DEVICE',
+					context: {
+						bytes: packed.bytes.byteLength,
+						buffer: this.#limits.buffer,
+						binding: this.#limits.binding,
+					},
+				},
+			)
+		}
+		const uploadBytes = Math.max(16, packed.bytes.byteLength)
+		if (this.#adapterLimit > 1) {
+			while (
+				this.#adapterPool.size >= this.#adapterLimit ||
+				this.#adapterPoolBytes() + uploadBytes > this.#adapterBudget
+			) {
+				if (!this.#evictOldestInactiveAdapter()) break
+			}
+		}
+		const first = await this.#uploadAdapterBuffer(packed.bytes)
+		const uploaded =
+			!first.ok && first.oom && this.#evictOldestInactiveAdapter()
+				? await this.#uploadAdapterBuffer(packed.bytes)
+				: first
+		if (!uploaded.ok) {
+			throw new InferError(
+				`The graphics device refused the adapter weights: ${uploaded.error.message}`,
+				{
+					code: 'DEVICE',
+					cause: uploaded.error,
+				},
+			)
+		}
+		const outgoing = this.#adapterBuffer
+		if (outgoing !== undefined && !this.#isBufferPooled(outgoing)) {
+			outgoing.destroy()
+		}
+		this.#adapterBuffer = uploaded.buffer
+		this.#fusedAdapter = packed.meta
+		this.#adapterDigest = nextAdapter.digest
+		this.#adapter = nextAdapter
+		if (this.#adapterLimit > 1 && uploadBytes <= this.#adapterBudget) {
+			while (
+				this.#adapterPool.size >= this.#adapterLimit ||
+				this.#adapterPoolBytes() + uploadBytes > this.#adapterBudget
+			) {
+				if (!this.#evictOldestInactiveAdapter()) break
+			}
+			this.#adapterOrder += 1
+			this.#adapterPool.set(nextAdapter.digest, {
+				buffer: uploaded.buffer,
+				meta: packed.meta,
+				bytes: uploadBytes,
+				order: this.#adapterOrder,
+				epoch: this.#epoch,
+				planGeneration: this.#planGeneration,
+				plansScale: nextAdapter.scale,
+				plans: new Map(),
+				decodeUnroll: undefined,
+			})
+		}
+		this.#batchPlan = undefined
+		this.#invalidateDecodePlans()
+	}
+
+	// Uploads packed adapter bytes under error scopes, returning structured OOM status for retry.
+	async #uploadAdapterBuffer(
+		bytes: Uint8Array<ArrayBuffer>,
+	): Promise<
+		| { readonly ok: true; readonly buffer: GPUBuffer }
+		| { readonly ok: false; readonly oom: boolean; readonly error: GPUError }
+	> {
 		const device = this.#device
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
-		const buffer = createPassBuffer(device, packed.bytes.byteLength)
-		device.queue.writeBuffer(buffer, 0, packed.bytes)
+		const buffer = createPassBuffer(device, Math.max(16, bytes.byteLength))
+		if (bytes.byteLength > 0) device.queue.writeBuffer(buffer, 0, bytes)
 		await device.queue.onSubmittedWorkDone()
 		const invalid = await device.popErrorScope()
 		const exhausted = await device.popErrorScope()
 		const error = invalid ?? exhausted
 		if (error !== null) {
 			buffer.destroy()
-			throw new InferError(`The graphics device refused the adapter weights: ${error.message}`, {
-				code: 'DEVICE',
-				cause: error,
-			})
+			return { ok: false, oom: invalid === null && exhausted !== null, error }
 		}
-		this.#adapterBuffer?.destroy()
-		this.#adapterBuffer = buffer
-		this.#fusedAdapter = packed.meta
-		this.#adapterDigest = nextAdapter.digest
-		this.#adapter = nextAdapter
-		this.#clearBatchSlots()
-		this.#invalidateDecodePlans()
+		return { ok: true, buffer }
+	}
+
+	// Persists the active pooled adapter's cached decode plans before swapping away.
+	#saveActiveAdapterPlans(): void {
+		const digest = this.#adapterDigest
+		if (digest === undefined) return
+		const entry = this.#adapterPool.get(digest)
+		if (entry === undefined) return
+		this.#adapterOrder += 1
+		this.#adapterPool.set(digest, {
+			...entry,
+			order: this.#adapterOrder,
+			epoch: this.#epoch,
+			planGeneration: this.#planGeneration,
+			plansScale: this.#adapter?.scale,
+			plans: new Map(this.#plans),
+			decodeUnroll: this.#decodeUnroll,
+		})
+	}
+
+	// Sums resident VRAM bytes across pooled adapter buffers.
+	#adapterPoolBytes(): number {
+		return Array.from(this.#adapterPool.values()).reduce((sum, entry) => sum + entry.bytes, 0)
+	}
+
+	// Returns true when `buffer` is retained inside `#adapterPool`.
+	#isBufferPooled(buffer: GPUBuffer): boolean {
+		for (const entry of this.#adapterPool.values()) {
+			if (entry.buffer === buffer) return true
+		}
+		return false
+	}
+
+	// Evicts the least-recently-used inactive pooled adapter buffer without touching `#adapterDigest`.
+	#evictOldestInactiveAdapter(): boolean {
+		const victim = Array.from(this.#adapterPool.entries())
+			.filter(([digest]) => digest !== this.#adapterDigest)
+			.reduce<readonly [Digest, number] | undefined>(
+				(best, [digest, entry]) =>
+					best === undefined || entry.order < best[1] ? [digest, entry.order] : best,
+				undefined,
+			)
+		if (victim === undefined) return false
+		const entry = this.#adapterPool.get(victim[0])
+		this.#adapterPool.delete(victim[0])
+		entry?.buffer.destroy()
+		return true
+	}
+
+	// Destroys and clears all pooled adapter handles after `device.lost`.
+	#dropAdapterPool(): void {
+		const unique = new Set<GPUBuffer>()
+		for (const entry of this.#adapterPool.values()) unique.add(entry.buffer)
+		if (this.#adapterBuffer !== undefined) unique.add(this.#adapterBuffer)
+		for (const buffer of unique) {
+			try {
+				buffer.destroy()
+			} catch {
+				// Ignore handles on a lost device.
+			}
+		}
+		this.#adapterPool.clear()
+		this.#adapterBuffer = undefined
+		this.#fusedAdapter = undefined
+		this.#adapterDigest = undefined
+		this.#adapter = undefined
 	}
 
 	/**
@@ -2838,6 +3157,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#sectionBuffer?.destroy()
 			this.#sectionBuffer = undefined
 			this.#clearBatchSlots()
+			this.#planGeneration += 1
 			this.#invalidateDecodePlans()
 			this.#sectionLayout = undefined
 			this.#patch = undefined
@@ -2883,6 +3203,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#sectionLayout = layout
 		this.#patch = command.patch
 		this.#clearBatchSlots()
+		this.#planGeneration += 1
 		this.#invalidateDecodePlans()
 	}
 
@@ -3856,6 +4177,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					throw fault
 				}
 			}
+			const commitBinding = this.#batchBindingKey()
 			for (let index = 0; index < spans.length; index += 1) {
 				const span = spans[index]
 				const count = spanRows[index] ?? 0
@@ -3874,6 +4196,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const nextDirty = span.writeback === false || (wasHit && prevDirty)
 				this.#batchClock += 1
 				this.#batchSlots[slot] = {
+					binding: commitBinding,
 					pageIds: nextPageIds,
 					past: nextPast,
 					lastUsed: this.#batchClock,
@@ -3883,6 +4206,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				if (deltaCount > 0 && span.delta !== undefined) {
 					// A writeback rewrites `span.delta`; a skipped writeback keeps the step's stamp.
 					this.#batchDeltaSlots.set(span.delta, {
+						binding: commitBinding,
 						slot,
 						past: nextPast,
 						stamp:
@@ -3956,7 +4280,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchTokenIds = new Uint32Array(0)
 		this.#batchRotaryAngles = new Float32Array(0)
 		this.#batchTable = new Uint32Array(0)
-		this.#adapterBuffer?.destroy()
+		const adapterBuffers = new Set<GPUBuffer>()
+		for (const entry of this.#adapterPool.values()) adapterBuffers.add(entry.buffer)
+		if (this.#adapterBuffer !== undefined) adapterBuffers.add(this.#adapterBuffer)
+		for (const buffer of adapterBuffers) buffer.destroy()
+		this.#adapterPool.clear()
 		this.#adapterBuffer = undefined
 		this.#fusedAdapter = undefined
 		this.#adapterDigest = undefined
@@ -4916,6 +5244,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				retired.push(this.#bitsetBuffer)
 				this.#bitsetBuffer = grown.bitset
 				this.#bitsetBinding = undefined
+				this.#planGeneration += 1
 				this.#invalidateDecodePlans()
 			}
 			if (
@@ -6690,6 +7019,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchPlan = undefined
 	}
 
+	// Builds the canonical binding tag isolating VRAM batch KV/delta slots across adapter/patch swaps.
+	#batchBindingKey(): string {
+		const adapterPart =
+			this.#adapter === undefined || this.#adapter.scale === 0
+				? 'none'
+				: `${this.#adapter.digest}:${this.#adapter.scale === 0 ? 0 : this.#adapter.scale}`
+		const patchPart = this.#patch === undefined ? 'none' : this.#patch.digest
+		return `${adapterPart}|${patchPart}`
+	}
+
 	// Computes the slot capacity needed so unmatched spans never evict an idle dirty GPU slot.
 	#computeBatchSlotNeed(
 		spans: readonly BatchSpan[],
@@ -6702,6 +7041,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	): number {
 		const capacity = this.#batchSlotCapacity
 		if (capacity === 0) return activeCount
+		const currentBinding = this.#batchBindingKey()
 		const claimed = new Set<number>()
 		const matched = Array.from({ length: spans.length }, () => false)
 		for (let index = 0; index < spans.length; index += 1) {
@@ -6713,6 +7053,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const deltaRec = this.#batchDeltaSlots.get(span.delta)
 				if (
 					deltaRec !== undefined &&
+					deltaRec.binding === currentBinding &&
 					deltaRec.slot >= 0 &&
 					deltaRec.slot < capacity &&
 					!claimed.has(deltaRec.slot) &&
@@ -6723,9 +7064,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					const kvHit =
 						attnCount === 0 ||
 						(meta !== undefined &&
+							meta.binding === currentBinding &&
 							meta.past === span.past &&
 							this.#matchesPageIds(meta.pageIds, pageIds))
-					if (meta !== undefined && meta.delta === span.delta && kvHit) {
+					if (
+						meta !== undefined &&
+						meta.binding === currentBinding &&
+						meta.delta === span.delta &&
+						kvHit
+					) {
 						claimed.add(deltaRec.slot)
 						matched[index] = true
 					}
@@ -6734,6 +7081,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const pageCandidate = this.#batchSlots.findIndex(
 					(meta, slotIdx) =>
 						!claimed.has(slotIdx) &&
+						meta.binding === currentBinding &&
 						meta.past === span.past &&
 						this.#matchesPageIds(meta.pageIds, pageIds),
 				)
@@ -6752,9 +7100,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const prev = this.#batchDeltaSlots.get(span.delta)
 				if (
 					prev !== undefined &&
+					prev.binding === currentBinding &&
 					prev.slot >= 0 &&
 					prev.slot < capacity &&
 					!claimed.has(prev.slot) &&
+					this.#batchSlots[prev.slot]?.binding === currentBinding &&
 					this.#batchSlots[prev.slot]?.delta === span.delta
 				) {
 					claimed.add(prev.slot)
@@ -6966,6 +7316,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchPlan = undefined
 		this.#batchSlots.push(
 			...Array.from({ length: targetSlots - oldCap }, () => ({
+				binding: '',
 				pageIds: [],
 				past: -1,
 				lastUsed: 0,
@@ -7195,6 +7546,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { groups, head } = this.#context.architecture
 		const spanWidth = groups * head
 		const capacity = this.#batchSlotCapacity
+		const currentBinding = this.#batchBindingKey()
 		const claimed = new Set<number>()
 		const assigned: number[] = Array.from({ length: spans.length }, () => -1)
 		const reusedHit: boolean[] = Array.from({ length: spans.length }, () => false)
@@ -7208,6 +7560,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const deltaRec = this.#batchDeltaSlots.get(span.delta)
 				if (
 					deltaRec !== undefined &&
+					deltaRec.binding === currentBinding &&
 					deltaRec.slot >= 0 &&
 					deltaRec.slot < capacity &&
 					!claimed.has(deltaRec.slot) &&
@@ -7218,9 +7571,15 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					const kvHit =
 						attnCount === 0 ||
 						(meta !== undefined &&
+							meta.binding === currentBinding &&
 							meta.past === span.past &&
 							this.#matchesPageIds(meta.pageIds, pageIds))
-					if (meta !== undefined && meta.delta === span.delta && kvHit) {
+					if (
+						meta !== undefined &&
+						meta.binding === currentBinding &&
+						meta.delta === span.delta &&
+						kvHit
+					) {
 						claimed.add(deltaRec.slot)
 						assigned[index] = deltaRec.slot
 						reusedHit[index] = true
@@ -7230,6 +7589,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const pageCandidate = this.#batchSlots.findIndex(
 					(meta, slotIdx) =>
 						!claimed.has(slotIdx) &&
+						meta.binding === currentBinding &&
 						meta.past === span.past &&
 						this.#matchesPageIds(meta.pageIds, pageIds),
 				)
@@ -7249,9 +7609,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const prev = this.#batchDeltaSlots.get(span.delta)
 				if (
 					prev !== undefined &&
+					prev.binding === currentBinding &&
 					prev.slot >= 0 &&
 					prev.slot < capacity &&
 					!claimed.has(prev.slot) &&
+					this.#batchSlots[prev.slot]?.binding === currentBinding &&
 					this.#batchSlots[prev.slot]?.delta === span.delta
 				) {
 					claimed.add(prev.slot)
@@ -7289,6 +7651,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				span.past > 0 &&
 				(attnCount === 0 ||
 					(prevMeta !== undefined &&
+						prevMeta.binding === currentBinding &&
 						prevMeta.past === span.past &&
 						this.#matchesPageIds(prevMeta.pageIds, prefixPageIds[index] ?? [])))
 			const deltaRec = span.delta === undefined ? undefined : this.#batchDeltaSlots.get(span.delta)
@@ -7297,8 +7660,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				(deltaCount === 0 ||
 					(span.delta !== undefined &&
 						deltaRec !== undefined &&
+						deltaRec.binding === currentBinding &&
 						deltaRec.slot === slot &&
-						prevMeta?.delta === span.delta &&
+						prevMeta?.binding === currentBinding &&
+						prevMeta.delta === span.delta &&
 						deltaRec.past === span.past &&
 						this.#matchesStamp(stamps[index], deltaRec.stamp)))
 			if (
@@ -7308,7 +7673,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			) {
 				this.#batchDeltaSlots.delete(prevMeta.delta)
 			}
-			this.#batchSlots[slot] = { pageIds: [], past: -1, lastUsed: 0, dirty: false }
+			this.#batchSlots[slot] = { binding: '', pageIds: [], past: -1, lastUsed: 0, dirty: false }
 			if (span.past === 0) continue
 			if (!kvHit && attnCount > 0 && attnWindowSlots > 0) {
 				const winIdx = Math.floor(slot / attnWindowSlots)
