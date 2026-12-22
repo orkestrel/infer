@@ -31,7 +31,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 | `@orkestrel/capture`    | `0.0.30`  | L5    |
 | `@orkestrel/codec`      | `0.0.19`  | L1    |
 | `@orkestrel/console`    | `0.0.28`  | L2    |
-| `@orkestrel/contract`   | `0.0.31`  | L0    |
+| `@orkestrel/contract`   | `0.0.32`  | L0    |
 | `@orkestrel/csv`        | `0.0.23`  | L2    |
 | `@orkestrel/database`   | `0.0.37`  | L2    |
 | `@orkestrel/emitter`    | `0.0.23`  | L1    |
