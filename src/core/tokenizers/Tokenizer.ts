@@ -275,13 +275,13 @@ export class Tokenizer implements TokenizerInterface {
 			const match = matches[index]
 			if (match === undefined) continue
 			if (match.index > cursor) {
-				ids.push(...this.#encodeText(text.slice(cursor, match.index)))
+				for (const id of this.#encodeText(text.slice(cursor, match.index))) ids.push(id)
 			}
 			ids.push(this.#readId(match[0]))
 			cursor = match.index + match[0].length
 		}
 		if (cursor < text.length) {
-			ids.push(...this.#encodeText(text.slice(cursor)))
+			for (const id of this.#encodeText(text.slice(cursor))) ids.push(id)
 		}
 		return ids
 	}

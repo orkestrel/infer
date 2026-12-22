@@ -98,7 +98,7 @@ export class ThinkParser implements ChatParserInterface {
 					return []
 				}
 				if (!this.#opened) {
-					this.#thinking.push(...this.#content)
+					for (const piece of this.#content) this.#thinking.push(piece)
 					this.#content.length = 0
 					this.#opened = true
 					return []

@@ -910,7 +910,7 @@ export class GraphicsBackward implements BackwardInterface {
 		const seqLen = run[0]?.example.tokens.length ?? 0
 		const maxB = run.length >= 2 ? this.#fitPackedBatch(seqLen, run.length) : 1
 		if (maxB < 2) {
-			seqQueue.push(...run)
+			for (const entry of run) seqQueue.push(entry)
 			return
 		}
 		this.#flushSequentialQueue(seqQueue, chunks, maxChunkScalars)

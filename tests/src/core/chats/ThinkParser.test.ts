@@ -26,6 +26,18 @@ describe('ThinkParser', () => {
 		})
 	})
 
+	it('reclassifies a long run of prior content on an implicit special </think>', () => {
+		const parser = new ThinkParser()
+		const pieces = 600_000
+		for (let index = 0; index < pieces; index += 1) parser.read('a', { special: false })
+		expect(parser.read('</think>', { special: true })).toStrictEqual([])
+		expect(parser.result).toStrictEqual({
+			thinking: 'a'.repeat(pieces),
+			content: '',
+			calls: [],
+		})
+	})
+
 	it('opens reasoning on special <think> and reclassifies prior content on implicit special </think>', () => {
 		const explicit = new ThinkParser()
 		expect(explicit.read('<think>', { special: true })).toStrictEqual([])

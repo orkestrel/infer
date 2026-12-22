@@ -18602,6 +18602,13 @@ describe('forward seam helpers', () => {
 		expect(buffers).not.toContain(values.buffer)
 	})
 
+	it('collects a buffer behind a long array', () => {
+		const values = new Float32Array(1)
+		const items: unknown[] = Array.from({ length: 600_000 }, (_, index) => index)
+		items.push(values)
+		expect(collectBuffers([items])).toStrictEqual([values.buffer])
+	})
+
 	it('packs the rows a batch appended and writes them back to other pages bit for bit', () => {
 		const pages = [0, 1].map((id) => ({
 			id,

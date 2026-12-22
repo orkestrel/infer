@@ -22593,7 +22593,7 @@ export function collectBuffers(value: unknown): Transferable[] {
 		}
 		if (typeof item !== 'object' || item === null || seen.has(item)) continue
 		seen.add(item)
-		pending.push(...(isArray(item) ? item : Object.values(item)))
+		for (const child of isArray(item) ? item : Object.values(item)) pending.push(child)
 	}
 	return Array.from(found)
 }

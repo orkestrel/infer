@@ -604,7 +604,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			if (!upload) return { ...base, delta: { id } }
 			const windows = span.delta.windows.map((window) => window.slice())
 			const matrices = span.delta.matrices.map((matrix) => matrix.slice())
-			transfer.push(...collectBuffers([windows, matrices]))
+			for (const buffer of collectBuffers([windows, matrices])) transfer.push(buffer)
 			return { ...base, delta: { id, state: { past: span.delta.past, windows, matrices } } }
 		})
 		// A batch that rejects may leave the worker's delta slots half written, so the forward forgets

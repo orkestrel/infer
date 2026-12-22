@@ -1387,4 +1387,76 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		expect(trackedTokenizer.decode(forcedAfterPartial.slice(0, -1))).toBe('\ufffda"')
 		expect(multiMask.force(multiMask.clear())).toBeDefined()
 	})
+
+	it.each([
+		['closes a string outright', `${' '.repeat(18)}a"`, `${' '.repeat(19)}"`, 0],
+		[
+			'closes a string before a suffix',
+			`"${' '.repeat(16)},${' '.repeat(2)}`,
+			`${' '.repeat(19)}"`,
+			0,
+		],
+		[
+			'closes a required character before a suffix',
+			`b"${' '.repeat(16)},${' '.repeat(2)}`,
+			`a"${' '.repeat(16)},${' '.repeat(2)}`,
+			1,
+		],
+	])(
+		'admits every one of many same-byte tokens whose piece %s',
+		(_label, text, first, minLength) => {
+			const alphabet = buildByteTable()
+			const segments = text.split(' ')
+			// A space byte has a raw spelling and a byte-level spelling, so each token string is distinct.
+			const spellings = Array.from({ length: 2 ** 18 }, (_, spelling) =>
+				segments.reduce(
+					(built, segment, position) =>
+						`${built}${((spelling >> (position - 1)) & 1) === 1 ? alphabet[0x20] : ' '}${segment}`,
+				),
+			)
+			const tokens = [...alphabet, first]
+			for (const spelling of spellings) tokens.push(spelling)
+			const tokenizer = new Tokenizer({
+				tokens,
+				types: tokens.map(() => TOKEN_TYPES.normal),
+				merges: [],
+				patterns: [],
+			})
+			const mask = new SchemaMask({
+				grammar: compileSchemaGrammar({ type: 'array', items: { type: 'string', minLength } }),
+				tokenizer,
+				vocabulary: tokens.length,
+			})
+			const open = mask.advance(mask.advance(mask.clear(), 0x5b), 0x22)
+			const words = requireValue(mask.bitset(open, tokens.length), 'the string bitset')
+			const missing = tokens.findIndex(
+				(_, id) => id > alphabet.length && ((words[id >>> 5] ?? 0) & (1 << (id & 31))) === 0,
+			)
+			expect(missing).toBe(-1)
+		},
+		30_000,
+	)
+
+	it('steps an array element whose union has many branches', () => {
+		const branches = Array.from({ length: 600_000 }, () => 2)
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const mask = new SchemaMask({
+			grammar: {
+				root: 0,
+				nodes: [
+					{ form: 'array', element: 1, min: 0 },
+					{ form: 'union', branches },
+					{ form: 'null' },
+				],
+			},
+			tokenizer,
+			vocabulary,
+			forced: false,
+		})
+		const state = Array.from(UTF8_ENCODER.encode('[null]')).reduce(
+			(current, byte) => mask.advance(current, byte),
+			mask.clear(),
+		)
+		expect(mask.accepts(state)).toBe(true)
+	})
 })

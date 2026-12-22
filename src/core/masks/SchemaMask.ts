@@ -689,7 +689,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				if (bucket === undefined) {
 					emptyByChars.set(cls.prefixChars, [...entry.ids])
 				} else {
-					bucket.push(...entry.ids)
+					for (const id of entry.ids) bucket.push(id)
 				}
 				continue
 			}
@@ -708,12 +708,12 @@ export class SchemaMask implements SchemaMaskInterface {
 					byChars,
 				})
 			if (existing === undefined) suffixMap.set(key, group)
-			group.allIds.push(...entry.ids)
+			for (const id of entry.ids) group.allIds.push(id)
 			const bucket = group.byChars.get(cls.prefixChars)
 			if (bucket === undefined) {
 				group.byChars.set(cls.prefixChars, [...entry.ids])
 			} else {
-				bucket.push(...entry.ids)
+				for (const id of entry.ids) bucket.push(id)
 			}
 		}
 		const emptySuffixClosing = Object.freeze(
@@ -1395,7 +1395,9 @@ export class SchemaMask implements SchemaMaskInterface {
 					count: nextCount,
 					spaces: 0,
 				}
-				results.push(...this.#stepValue([...rest, parent], item, SCHEMA_SPACE_LIMIT, byte))
+				for (const frames of this.#stepValue([...rest, parent], item, SCHEMA_SPACE_LIMIT, byte)) {
+					results.push(frames)
+				}
 			}
 			return results
 		}

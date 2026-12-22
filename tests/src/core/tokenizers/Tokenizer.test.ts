@@ -49,6 +49,25 @@ describe('Tokenizer', () => {
 		expect(tokenizer.decode([105, 106, 0])).toBe(`hi${FIXTURE_SPECIAL}`)
 	})
 
+	it('encodes a long run of plain text beside a control token', () => {
+		const text = 'ab '.repeat(200_000)
+		const plain = tokenizer.encode(text)
+		const cases: ReadonlyArray<readonly [input: string, controls: readonly number[]]> = [
+			[`${text}${FIXTURE_SPECIAL}`, [plain.length]],
+			[`${FIXTURE_SPECIAL}${text}`, [0]],
+			[`${text}${FIXTURE_SPECIAL}${text}`, [plain.length]],
+		]
+		for (const [input, controls] of cases) {
+			const ids = tokenizer.encode(input)
+			const rest = ids.filter((id) => id !== 0)
+			const expected = input.length > text.length * 2 ? [...plain, ...plain] : plain
+			expect(ids).toHaveLength(expected.length + controls.length)
+			expect(ids.flatMap((id, index) => (id === 0 ? [index] : []))).toStrictEqual(controls)
+			expect(rest).toHaveLength(expected.length)
+			expect(rest.findIndex((id, index) => id !== expected[index])).toBe(-1)
+		}
+	})
+
 	it('encodes a control token as bytes when its type is normal', () => {
 		const plain = new Tokenizer({ ...options, types: buildFixtureTokens().map(() => 1) })
 		expect(plain.encode(FIXTURE_SPECIAL)).not.toContain(0)
