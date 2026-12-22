@@ -43,6 +43,47 @@ describe('Tokenizer', () => {
 		expect(gpt2.encode('a12')).toStrictEqual([98, 263])
 	})
 
+	it('splits text at each match of a pattern into the ids a hand derivation gives', () => {
+		const matched = new Tokenizer({ ...options, patterns: [/l/gu] })
+		expect(matched.encode('hello')).toStrictEqual([257, 109, 109, 112])
+		expect(matched.encode('lhe')).toStrictEqual([109, 257])
+		expect(matched.encode('hehe')).toStrictEqual([257, 257])
+		expect(matched.encode('hello')).toStrictEqual([257, 109, 109, 112])
+	})
+
+	it('splits text at each empty match of a pattern, stepping over a whole character', () => {
+		const empty = new Tokenizer({ ...options, patterns: [/(?=l)/gu] })
+		expect(empty.encode('hello')).toStrictEqual([257, 109, 109, 112])
+		expect(empty.encode('ll')).toStrictEqual([109, 109])
+		const paired = new Tokenizer({ ...options, patterns: [/(?<=e)/gu] })
+		expect(paired.encode('he😀ll')).toStrictEqual([257, 241, 160, 153, 129, 258])
+		expect(paired.encode('hell')).toStrictEqual([257, 258])
+	})
+
+	it('steps one unit over an empty match without the u flag, which parts a surrogate pair', () => {
+		const whole = new Tokenizer({ ...options, patterns: [/x*/gu] })
+		expect(whole.encode('😀')).toStrictEqual([241, 160, 153, 129])
+		const parted = new Tokenizer({ ...options, patterns: [/x*/g] })
+		expect(parted.encode('😀')).toStrictEqual([240, 192, 190, 240, 192, 190])
+	})
+
+	it('splits each text from its first character whatever position a caller’s pattern holds', () => {
+		const digit = /\p{N}/gu
+		digit.lastIndex = 2
+		const moved = new Tokenizer({ ...options, patterns: [digit, ...TOKENIZER_PATTERNS['gpt-2']] })
+		expect(moved.encode('12')).toStrictEqual([50, 51])
+		expect(moved.encode('12')).toStrictEqual([50, 51])
+		expect(digit.lastIndex).toBe(2)
+		expect(tokenizer.encode('a12')).toStrictEqual([98, 50, 51])
+		expect(TOKENIZER_PATTERNS.smollm.map((pattern) => pattern.lastIndex)).toStrictEqual([0, 0])
+	})
+
+	it('refuses to split text by a pattern without the g flag, and encodes empty text', () => {
+		const single = new Tokenizer({ ...options, patterns: [/l/u] })
+		expect(single.encode('')).toStrictEqual([])
+		expect(captureError(() => single.encode('hello'))).toBeInstanceOf(TypeError)
+	})
+
 	it('splits a control token out of text and decodes it as its own text', () => {
 		expect(tokenizer.encode(`hi${FIXTURE_SPECIAL}hi`)).toStrictEqual([105, 106, 0, 105, 106])
 		expect(tokenizer.encode(FIXTURE_SPECIAL)).toStrictEqual([0])

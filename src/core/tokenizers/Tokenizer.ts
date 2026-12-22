@@ -10,6 +10,7 @@ import {
 	isArray,
 	isBoolean,
 	isNumber,
+	isRegExp,
 	isString,
 	optionalOption,
 	optionFaultToError,
@@ -140,7 +141,10 @@ export class Tokenizer implements TokenizerInterface {
 		this.#tokens = [...tokens]
 		this.#ids = new Map(tokens.map((token, id) => [token, id]))
 		this.#ranks = new Map(merges.map((merge, rank) => [merge, rank]))
-		this.#patterns = [...patterns]
+		// Each copy is this tokenizer's own, so a walk never moves a caller's pattern.
+		this.#patterns = patterns.map((pattern) =>
+			isRegExp(pattern) ? new RegExp(pattern.source, pattern.flags) : pattern,
+		)
 		this.#specials = new Set(specials)
 		this.#split =
 			texts.length === 0
@@ -289,7 +293,7 @@ export class Tokenizer implements TokenizerInterface {
 	// Splits text by each pattern in turn, then encodes each piece without emitting special ids.
 	#encodeText(text: string): readonly number[] {
 		const pieces = this.#patterns.reduce<readonly string[]>(
-			(current, pattern) => current.flatMap((piece) => splitPieces(piece, pattern)),
+			(current, pattern) => current.flatMap((piece) => this.#splitPiece(piece, pattern)),
 			text.length === 0 ? [] : [text],
 		)
 		const ids: number[] = []
@@ -297,6 +301,31 @@ export class Tokenizer implements TokenizerInterface {
 			for (const id of this.#readPiece(piece)) ids.push(id)
 		}
 		return ids
+	}
+
+	// Splits text into the pieces `splitPieces` gives, reading each match through `exec` on a pattern
+	// copy this tokenizer owns: `matchAll` clones its pattern and allocates an iterator on every call.
+	// A pattern without the `g` flag takes `splitPieces`, which refuses it.
+	#splitPiece(text: string, pattern: RegExp): readonly string[] {
+		if (!pattern.global) return splitPieces(text, pattern)
+		// A walk that threw left its position behind.
+		pattern.lastIndex = 0
+		const pieces: string[] = []
+		let cursor = 0
+		for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+			const found = match[0]
+			if (match.index > cursor) pieces.push(text.slice(cursor, match.index))
+			if (found.length > 0) pieces.push(found)
+			// An empty match leaves the position in place, so the walk steps over one character: a
+			// whole surrogate pair under the `u` or `v` flag, one unit without either.
+			else {
+				const paired = pattern.unicode || pattern.unicodeSets
+				pattern.lastIndex += paired && (text.codePointAt(pattern.lastIndex) ?? 0) > 0xffff ? 2 : 1
+			}
+			cursor = match.index + found.length
+		}
+		if (cursor < text.length) pieces.push(text.slice(cursor))
+		return pieces
 	}
 
 	// Returns a piece's ids, merging it when the cache lacks it, and keeps a short piece's ids in place
