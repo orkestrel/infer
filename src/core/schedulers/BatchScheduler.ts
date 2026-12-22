@@ -693,6 +693,26 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	}
 
 	/**
+	 * Drops the adapter weights the scheduler's forward keeps resident for the named digests, between
+	 * iterations and without draining the active epoch.
+	 *
+	 * @remarks
+	 * Resolves without work for no digests and over a forward that leaves `evict` out. Rejects with
+	 * `DESTROYED` after `destroy`.
+	 *
+	 * @param digests - The digests of the adapters to drop
+	 */
+	async evict(digests: readonly Digest[]): Promise<void> {
+		this.#check(undefined)
+		if (digests.length === 0 || this.#forward.evict === undefined) return
+		const dropped = Array.from(digests)
+		await this.#serialize(async () => {
+			this.#check(undefined)
+			await this.#forward.evict?.({ digests: dropped })
+		})
+	}
+
+	/**
 	 * Returns a point-in-time snapshot of queue, slot, paged KV, prefix cache, and epoch telemetry.
 	 *
 	 * @returns The telemetry snapshot
@@ -763,7 +783,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		checkSignal(signal, subject)
 	}
 
-	// Serializes exclusive forward access (`step`, `score`, `prefixes`, `adapt`).
+	// Serializes exclusive forward access (`step`, `score`, `prefixes`, `adapt`, `evict`).
 	async #serialize<T>(work: () => Promise<T>): Promise<T> {
 		const prior = this.#busy
 		const gate = Promise.withResolvers<void>()

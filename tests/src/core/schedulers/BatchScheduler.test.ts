@@ -3,6 +3,7 @@ import type {
 	BatchPage,
 	CacheFormat,
 	DeltaState,
+	EvictCommand,
 	GenerationOptions,
 	InferMetricName,
 	SamplerOptions,
@@ -1569,4 +1570,39 @@ describe('BatchScheduler prefix boundary', () => {
 			expect(defaultScheduler.stats().prefixes).toBe(0)
 		},
 	)
+
+	it('passes an evict to its forward between the steps of a running generation, whose tokens and epoch stay as they were', async () => {
+		const options = await createBackboneOptions(LLAMA_BASE, 32)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const evictions = createRecorder<readonly [digests: readonly string[]]>()
+		const scheduler = new BatchScheduler({
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				batch: inner.batch.bind(inner),
+				evict: async (command: EvictCommand) => evictions.handler(command.digests),
+			}),
+			tokenizer: options.tokenizer,
+			architecture: options.context.architecture,
+			digest: options.digest,
+			slots: 2,
+			block: 2,
+		})
+		const [expected] = await collectGeneration(scheduler.generate([1, 2, 3], { limit: 6 }))
+		const running = scheduler.generate([1, 2, 3], { limit: 6 })
+		const head = await running.next()
+		const { epoch } = scheduler.stats()
+		await scheduler.evict(['a'.repeat(64)])
+		await scheduler.evict([])
+		expect(scheduler.stats().epoch).toBe(epoch)
+		const [rest] = await collectGeneration(running)
+		expect([head.value, ...rest]).toStrictEqual(expected)
+		expect(evictions.calls).toStrictEqual([[['a'.repeat(64)]]])
+		await scheduler.destroy()
+		await expect(scheduler.evict(['a'.repeat(64)])).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('resolves an evict without work over a forward that leaves evict out', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { limit: 16 })
+		onTestFinished(() => fx.destroy())
+		await expect(fx.scheduler.evict?.(['a'.repeat(64)])).resolves.toBeUndefined()
+	})
 })

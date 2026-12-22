@@ -26,9 +26,10 @@ import { checkAdapterBinding, renderNumber } from '../helpers.js'
  *
  * @remarks
  * Every label must be a non-empty trimmed string without `>`, `#`, or `@`. Every adapter added or
- * replaced is validated for shape, finite `scale`, and optional binding against `architecture` and
- * `base`. Mutations through `replace`, `remove`, and `clear` notify the optional `change` hook so
- * owning providers invalidate cached compositions and active bindings safely.
+ * replaced is validated for shape, finite `scale`, and optional binding against `architecture`. A
+ * manager that holds a `base` refuses an adapter that declares another base, or none, with the
+ * `BINDING` code. Mutations through `replace`, `remove`, and `clear` notify the optional `change`
+ * hook so owning providers invalidate cached compositions and active bindings safely.
  *
  * @example
  * ```ts
@@ -219,9 +220,22 @@ export class AdapterManager implements AdapterManagerInterface {
 				{ code: 'ARGUMENT', context: { adapter: label, scale: adapter.scale } },
 			)
 		}
-		if (this.#architecture !== undefined) {
-			checkAdapterBinding(adapter, this.#architecture, this.#base)
+		if (this.#base !== undefined && adapter.base !== this.#base) {
+			throw new InferError(
+				adapter.base === undefined
+					? `The adapter for ${JSON.stringify(label)} declares no base digest; the manager binds ${JSON.stringify(this.#base)}.`
+					: `The adapter for ${JSON.stringify(label)} binds base ${JSON.stringify(adapter.base)}; the manager binds ${JSON.stringify(this.#base)}.`,
+				{
+					code: 'BINDING',
+					context: {
+						adapter: label,
+						expected: this.#base,
+						...(adapter.base === undefined ? {} : { base: adapter.base }),
+					},
+				},
+			)
 		}
+		if (this.#architecture !== undefined) checkAdapterBinding(adapter, this.#architecture)
 		return adapter
 	}
 

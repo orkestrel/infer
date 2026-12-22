@@ -10,6 +10,7 @@ import type {
 	DeltaState,
 	Digest,
 	EmbedCommand,
+	EvictCommand,
 	ExecutorContext,
 	ForwardBatchValue,
 	ForwardCall,
@@ -451,6 +452,24 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			collectBuffers(options),
 		)
 		this.#adapter = adapter.digest
+	}
+
+	/**
+	 * Drops the adapter weights the worker's forward keeps resident for the named digests.
+	 *
+	 * @remarks
+	 * Resolves without work over a worker whose forward keeps no inactive adapter, such as the kernel
+	 * rung. The batch pages and delta slots the worker holds stay.
+	 *
+	 * @param command - The digests of the adapters to drop
+	 */
+	async evict(command: EvictCommand): Promise<void> {
+		await this.#send(
+			'evict',
+			{ digests: Array.from(command.digests) },
+			() => undefined,
+			isUndefined,
+		)
 	}
 
 	/**

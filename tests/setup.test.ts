@@ -234,7 +234,9 @@ import {
 	matchesForwardRun,
 	readForwardRun,
 	createMockGraphicsDevice,
+	createRecordingAdapter,
 	createValidatedMockDevice,
+	recordUploads,
 } from './setup.js'
 import type { LeaseEvent } from './setup.js'
 import type { AttendCommand, GateCommand, MultiplyCommand } from '@src/core'
@@ -2938,6 +2940,25 @@ describe('createFloatBlockContext', () => {
 	)
 })
 
+describe('createRecordingAdapter', () => {
+	it('records each weight read and shares the pairs with a scaled view', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 13)
+		const { adapter, reads } = createRecordingAdapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [pair],
+		})
+		const scaled = adapter.scaled(0.5)
+		expect([adapter.scale, scaled.scale]).toStrictEqual([1, 0.5])
+		expect(scaled.pairs).toBe(adapter.pairs)
+		expect(reads.count).toBe(0)
+		expect(scaled.pairs[0]?.up).toBe(pair.up)
+		expect(adapter.pairs[0]?.down).toBe(pair.down)
+		expect(reads.calls).toStrictEqual([['attn_q.up'], ['attn_q.down']])
+	})
+})
+
 describe('buildAdapterPair', () => {
 	it('builds deterministic adapter pairs, GGUF bytes, and reference updates', () => {
 		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 13)
@@ -3795,6 +3816,34 @@ describe('buildDiffuserFixture', () => {
 		src.destroy()
 		expect(mock.buffers[0]?.destroyed).toBe(true)
 		expect(mock.buffers[1]?.destroyed).toBe(false)
+	})
+
+	it('groups queue writes by wait and counts one queued during a wait with recordUploads', async () => {
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 4096,
+			maxStorageBufferBindingSize: 1024,
+		})
+		const uploads = recordUploads(mock)
+		const buffer = uploads.device.createBuffer({ size: 16, usage: 0 })
+		uploads.device.queue.writeBuffer(buffer, 0, Uint8Array.of(1, 2, 3, 4))
+		uploads.device.queue.writeBuffer(buffer, 4, Uint8Array.of(5, 6, 7, 8), 0, 4)
+		await uploads.device.queue.onSubmittedWorkDone()
+		expect(uploads.state.overlaps).toBe(0)
+		const wait = uploads.device.queue.onSubmittedWorkDone()
+		uploads.device.queue.writeBuffer(buffer, 8, new Uint8Array(8))
+		await wait
+		expect(uploads.state).toStrictEqual({ waits: 0, overlaps: 1 })
+		expect(uploads.segments).toStrictEqual([
+			[
+				[0, 4],
+				[0, 4],
+			],
+			[],
+			[[0, 8]],
+		])
+		expect(mock.buffers[0]?.bytes.subarray(0, 8)).toStrictEqual(
+			Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8),
+		)
 	})
 })
 

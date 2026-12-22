@@ -14384,6 +14384,42 @@ export function buildAdapterPair(
 }
 
 /**
+ * Builds an adapter whose pairs record every read of their weights, so a test counts how often a
+ * consumer reads them.
+ *
+ * @param options - The adapter's options, unvalidated
+ * @returns The adapter, whose scaled views share its pairs, and the recorder of each read's
+ * `<target>.down` or `<target>.up`
+ */
+export function createRecordingAdapter(options: AdapterOptions) {
+	const reads = createRecorder<readonly [name: string]>()
+	const pairs = Object.freeze(
+		options.pairs.map((pair) =>
+			Object.freeze({
+				...pair,
+				get down() {
+					reads.handler(`${pair.target}.down`)
+					return pair.down
+				},
+				get up() {
+					reads.handler(`${pair.target}.up`)
+					return pair.up
+				},
+			}),
+		),
+	)
+	const adapter: AdapterInterface = Object.freeze({
+		scale: 1,
+		...options,
+		pairs,
+		scaled(scale: number): AdapterInterface {
+			return Object.freeze({ ...adapter, scale })
+		},
+	})
+	return { adapter, reads }
+}
+
+/**
  * Builds the bytes of a synthetic GGUF LoRA adapter file from metadata overrides and tensor specs.
  *
  * @param options - Metadata fields (`null` omits a key) and tensor entries
@@ -24618,6 +24654,42 @@ export function createMockGraphicsDevice(rawLimits: {
 		},
 	)
 	return { device, compiled, buffers, copies, boundIds, bindEntries, limits }
+}
+
+/**
+ * Wraps a mock graphics device whose queue takes one turn to finish each wait, recording the writes
+ * between waits.
+ *
+ * @param mock - The mock device to wrap
+ * @returns The device to construct over; `segments`, each write's `[buffer id, bytes]` before each
+ * wait, the open segment last; and `state`, whose `overlaps` counts the writes queued during a wait
+ */
+export function recordUploads(mock: ReturnType<typeof createMockGraphicsDevice>) {
+	const segments: Array<Array<readonly [id: number, bytes: number]>> = [[]]
+	const state = { waits: 0, overlaps: 0 }
+	const device = Object.assign({}, mock.device, {
+		queue: {
+			...mock.device.queue,
+			writeBuffer: (
+				target: { readonly id: number; readonly bytes: Uint8Array<ArrayBuffer> },
+				offset: number,
+				data: ArrayBufferView | ArrayBuffer,
+				dataOffset?: number,
+				size?: number,
+			) => {
+				if (state.waits > 0) state.overlaps += 1
+				segments.at(-1)?.push([target.id, size ?? data.byteLength])
+				mock.device.queue.writeBuffer(target, offset, data, dataOffset, size)
+			},
+			onSubmittedWorkDone: async () => {
+				segments.push([])
+				state.waits += 1
+				await waitForDelay(0)
+				state.waits -= 1
+			},
+		},
+	})
+	return { device, segments, state }
 }
 
 /** Captures buffer allocations, destruction counts, and storage-binding validation findings for a mock WebGPU device. */

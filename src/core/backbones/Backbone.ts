@@ -29,6 +29,7 @@ import type {
 	GenerationResult,
 	MaskInterface,
 	MaskState,
+	MatrixLayout,
 	PrefillResult,
 	PrefixInput,
 	RoundLayout,
@@ -44,6 +45,7 @@ import type {
 	SelectForwardInterface,
 	SelectResult,
 	SequenceEntry,
+	SharedEmbedding,
 	TokenConfidence,
 	TokenDistribution,
 	TokenizerInterface,
@@ -485,7 +487,20 @@ export class Backbone implements BackboneInterface {
 				{ code: 'UNSUPPORTED' },
 			)
 		}
-		this.#context = context
+		// `createBackbone` binds a handle to a context whose memory its device forward never reads. The
+		// backbone then keeps the context's shape over an empty memory, and the handle's embedding.
+		const released = readSharedEmbedding(context)
+		const round = computeContextRound(context, weights.length)
+		this.#context =
+			released === undefined
+				? context
+				: {
+						memory: new WebAssembly.Memory({ initial: 0, maximum: 0 }),
+						strict: context.strict,
+						architecture: context.architecture,
+						limit: context.limit,
+						...pickDefined({ offset: context.offset }),
+					}
 		this.#executor = executor
 		this.#forward = forward
 		this.#slots = slots
@@ -495,23 +510,17 @@ export class Backbone implements BackboneInterface {
 		this.#digest = digest
 		this.#tokenizer = tokenizer
 		this.#hybrid = weights.blocks.some((block) => block.mixer === 'delta')
-		this.#round = computeContextRound(context, weights.length)
+		this.#round = released === undefined ? round : { ...round, length: 0 }
 		this.#adapter = adapter
 		this.#patch = patch
 		this.#emitter = new Emitter<BackboneEventMap>(
 			pickDefined({ on: resolved.on, error: resolved.error }),
 		)
-		const forwardShared = readSharedEmbedding(forward)
-		writeSharedEmbedding(this, {
-			embedding: weights.embedding,
-			context,
-			lock: (work) => this.#runShared(work),
-			...(forwardShared?.graphics === undefined ? {} : { graphics: forwardShared.graphics }),
-			check: () => {
-				checkDestroyed(this.#destroyed, 'The backbone')
-				forwardShared?.check()
-			},
-		})
+		this.#share(
+			released?.embedding ?? weights.embedding,
+			released === undefined ? context : released.context,
+			readSharedEmbedding(forward),
+		)
 	}
 
 	get architecture(): Architecture {
@@ -590,6 +599,22 @@ export class Backbone implements BackboneInterface {
 					? adapter
 					: adapter.scaled(scale)
 		return this.#track(this.#adapt(Array.from(this.#forwards), next, options?.signal))
+	}
+
+	/**
+	 * Drops the adapter weights this backbone's forward keeps resident for the named digests,
+	 * serialized behind in-flight forwards, without changing the active binding or any cached state.
+	 *
+	 * @remarks
+	 * Resolves without work for no digests and over a forward that leaves `evict` out. Rejects with
+	 * `DESTROYED` after `destroy`.
+	 *
+	 * @param digests - The digests of the adapters to drop
+	 */
+	async evict(digests: readonly Digest[]): Promise<void> {
+		this.#check(undefined)
+		if (digests.length === 0 || this.#forward.evict === undefined) return
+		return this.#track(this.#evict(Array.from(this.#forwards), Array.from(digests)))
 	}
 
 	/**
@@ -1270,6 +1295,24 @@ export class Backbone implements BackboneInterface {
 		} finally {
 			await this.#executor.destroy().finally(() => this.#emitter.destroy())
 		}
+	}
+
+	// Registers the embedding handle drafters read. Its closures live as long as the backbone, so they
+	// are created here, out of the constructor's scope, which holds the options and their memory.
+	#share(
+		embedding: MatrixLayout,
+		context: ExecutorContext | undefined,
+		forward: SharedEmbedding | undefined,
+	): void {
+		writeSharedEmbedding(this, {
+			embedding,
+			...pickDefined({ context, graphics: forward?.graphics }),
+			lock: (work) => this.#runShared(work),
+			check: () => {
+				checkDestroyed(this.#destroyed, 'The backbone')
+				forward?.check()
+			},
+		})
 	}
 
 	#check(signal: AbortSignal | undefined, subject = 'The forward'): void {
@@ -2336,6 +2379,12 @@ export class Backbone implements BackboneInterface {
 	): Promise<void> {
 		await Promise.allSettled(prior)
 		this.#check(signal)
+	}
+
+	// Drops the forward's resident adapters of the digests after earlier forwards settle.
+	async #evict(prior: ReadonlyArray<Promise<unknown>>, digests: readonly Digest[]): Promise<void> {
+		await this.#follow(prior, undefined)
+		await this.#forward.evict?.({ digests })
 	}
 
 	// Switches or clears the active adapter after earlier forwards settle, clearing cached KV, delta,

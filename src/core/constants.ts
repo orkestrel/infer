@@ -3611,14 +3611,47 @@ export const BINDING_BUDGET = 2 ** 28
 
 /**
  * Holds the default GPU memory cap in bytes across pooled adapter buffers kept resident by a
- * `GraphicsForward` (`256 MiB`).
+ * `GraphicsForward` (`160 MiB`).
  *
  * @example
  * ```ts
- * ADAPTER_BUDGET // 268435456
+ * ADAPTER_BUDGET // 167772160
  * ```
  */
-export const ADAPTER_BUDGET = 2 ** 28
+export const ADAPTER_BUDGET = 160 * 2 ** 20
+
+/**
+ * Holds the highest combined rank of the active adapters in one composition, each adapter counting
+ * the highest rank among its pairs.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_RANK_LIMIT // 16
+ * ```
+ */
+export const ADAPTER_RANK_LIMIT = 16
+
+/**
+ * Holds the most compositions an `InferProvider` keeps for reuse; one more evicts the least
+ * recently used.
+ *
+ * @example
+ * ```ts
+ * ADAPTER_SUM_LIMIT // 8
+ * ```
+ */
+export const ADAPTER_SUM_LIMIT = 8
+
+/**
+ * Holds the most bytes a graphics upload queues before it waits for the device (`4 MiB`), which
+ * bounds the staging memory the upload keeps.
+ *
+ * @example
+ * ```ts
+ * UPLOAD_CHUNK // 4194304
+ * ```
+ */
+export const UPLOAD_CHUNK = 4 * 2 ** 20
 
 /**
  * Holds the vocabulary strip width used by strip-mined cross-entropy scoring and readout passes.

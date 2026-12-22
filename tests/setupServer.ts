@@ -27,17 +27,20 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { MessageChannel, Worker } from 'node:worker_threads'
 import { isProviderAbortError } from '@orkestrel/agent'
 import {
 	isArray,
 	isArrayBuffer,
+	isFunction,
 	isNumber,
 	isRecord,
 	isString,
 	parseJSON,
 } from '@orkestrel/contract'
-import { createRecorder, resolveRoot } from '@orkestrel/test'
+import { createRecorder, resolveRoot, waitForDelay } from '@orkestrel/test'
 import { createLoopback, executeNodeScript, readMatrix } from '@orkestrel/test/server'
 import {
 	Adapter,
@@ -92,6 +95,31 @@ import {
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from './setup.js'
+
+/**
+ * Runs full garbage collections, a macrotask apart, until every reference is cleared or the rounds
+ * run out, so a test can tell an object nothing holds from one something retains.
+ *
+ * @param references - The weak references to watch
+ * @param rounds - The most collections to run
+ * @returns How many references still hold their target
+ */
+export async function countRetainedTargets(
+	references: ReadonlyArray<WeakRef<object>>,
+	rounds = 20,
+): Promise<number> {
+	setFlagsFromString('--expose-gc')
+	const collect: unknown = runInNewContext('gc')
+	if (!isFunction(collect)) throw new Error('This Node build exposes no garbage collector.')
+	for (let round = 0; round < rounds; round += 1) {
+		// A read of a WeakRef keeps its target alive until the task ends, so each round gets its own.
+		await waitForDelay(1)
+		Reflect.apply(collect, undefined, [])
+		await waitForDelay(1)
+		if (references.every((reference) => reference.deref() === undefined)) return 0
+	}
+	return references.filter((reference) => reference.deref() !== undefined).length
+}
 
 /** Holds one E1 labelled row: its id, the state text the probes embedded, and its label. */
 export interface LabelledRow {

@@ -1,5 +1,6 @@
 import { computeWGSLPhilox, renderWGSLProgram } from '@orkestrel/wgsl'
 import type {
+	AdapterPair,
 	Architecture,
 	CheckpointTensor,
 	GGUFTensor,
@@ -215,6 +216,7 @@ import {
 	resolveQuantizedFormat,
 	splitPieces,
 	streamBase,
+	streamPassWeights,
 	streamQuantizedBase,
 	tokenizerToMetadata,
 	transformBaseTensor,
@@ -837,6 +839,7 @@ import {
 	createThinklessTokenizer,
 	buildTinyHybridChatBase,
 	createImageChat,
+	createRecordingAdapter,
 	createRecordingExecutor,
 	IMAGE_CHAT_ENCODER_LIMIT,
 	IMAGE_CHAT_PROJECTOR,
@@ -13623,7 +13626,7 @@ describe('planPasses', () => {
 		]).toStrictEqual(['ARGUMENT', 'ARGUMENT', 'DEVICE'])
 	})
 
-	it('streams odd-block Q8_0 matrices and odd-stride Q8_0 MoE stacks with 4-byte-aligned writes matching buildPassWeights bit-for-bit', async () => {
+	it('streams odd-block Q8_0 matrices and odd-stride Q8_0 MoE stacks through streamPassWeights with 4-byte-aligned writes matching buildPassWeights bit-for-bit', async () => {
 		const oddHybrid = await createBackboneOptions(
 			buildTinyHybridBase(
 				13,
@@ -13682,21 +13685,25 @@ describe('planPasses', () => {
 			const [bank] = planPassBanks(options.weights, PASS_LIMITS)
 			const singleBank = requireValue(bank, 'single bank')
 			const streamed = new Uint8Array(alignOffset(singleBank.end - singleBank.start, 4))
-			const writes: Array<readonly [number, number]> = []
-			const empty = buildPassWeights(raw, input, {
-				bank: singleBank,
-				chunk: 2048,
-				write: (offset, data, start = 0, length = data.byteLength - start) => {
-					expect(offset % 4).toBe(0)
-					expect(length % 4).toBe(0)
-					writes.push([offset, length])
-					streamed.set(data.subarray(start, start + length), offset)
-				},
-			})
-			expect(empty.byteLength).toBe(0)
+			// A chunk that is no multiple of 4 goes down to one.
+			const writes = Array.from(streamPassWeights(raw, input, singleBank, 2050))
 			expect(writes.length).toBeGreaterThan(1)
+			for (const { offset, bytes } of writes) {
+				expect([offset % 4, bytes.byteLength % 4]).toStrictEqual([0, 0])
+				expect(bytes.byteLength).toBeLessThanOrEqual(2048)
+				streamed.set(bytes, offset)
+			}
 			const span = singleBank.end - singleBank.start
 			expect(streamed.subarray(0, span)).toStrictEqual(mono.subarray(0, span))
+			// The weights in place view the memory, so a bank streams without a copy of itself.
+			expect(writes[0]?.bytes.buffer).toBe(raw.buffer)
+			const { embedding } = options.weights
+			const size = (embedding.rows * options.context.architecture.dimension * 34) / 32
+			const at = embedding.offset - singleBank.start
+			expect(embedding.format).toBe('Q8_0')
+			expect(streamed.subarray(at, at + size)).toStrictEqual(
+				repackQ8_0Run(raw.subarray(embedding.offset, embedding.offset + size)),
+			)
 		}
 	})
 
@@ -16277,6 +16284,47 @@ describe('computePassAdapterLayout', () => {
 		expect(first.up).toBeGreaterThanOrEqual(first.down + qPair.down.byteLength)
 		expect(second.down).toBeGreaterThanOrEqual(first.up + qPair.up.byteLength)
 		expect(layout.length).toBeGreaterThanOrEqual(second.up + ffnPair.up.byteLength)
+	})
+
+	it('sizes flat and stacked expert pairs from their dimensions and reads no weight', () => {
+		const flat = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 3, 4, 17)
+		const experts = 5
+		const stacked: AdapterPair = {
+			...flat,
+			name: 'blk.1.ffn_gate_exps.weight',
+			layer: 1,
+			group: 'moe',
+			slot: 'gate',
+			target: 'ffn_gate_exps',
+			experts,
+			down: new Float32Array(experts * flat.rank * flat.columns),
+			up: new Float32Array(experts * flat.rows * flat.rank),
+		}
+		const { adapter, reads } = createRecordingAdapter({
+			digest: 'a'.repeat(64),
+			family: 'granitemoe',
+			alpha: 4,
+			pairs: [flat, stacked],
+		})
+		const layout = computePassAdapterLayout(adapter, 12, 4)
+		expect(reads.count).toBe(0)
+		const scratch = 4 * 12 * flat.rank
+		const [down = 0, up = 0, wideDown = 0, wideUp = 0] = [
+			flat.down,
+			flat.up,
+			stacked.down,
+			stacked.up,
+		].map((array) => array.byteLength)
+		expect(layout).toStrictEqual({
+			scratch: 0,
+			pairs: [
+				{ down: scratch, up: scratch + down },
+				{ down: scratch + down + up, up: scratch + down + up + wideDown },
+			],
+			length: scratch + down + up + wideDown + wideUp,
+		})
+		buildPassAdapter(adapter, 12, PASS_LIMITS)
+		expect(reads.count).toBe(4)
 	})
 })
 

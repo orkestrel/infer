@@ -1,13 +1,18 @@
 import type { TokenizerOptions } from '@src/core'
 import { joinBytes, Tokenizer, TOKENIZER_PATTERNS } from '@src/core'
+import { arrayOf, isRecord } from '@orkestrel/contract'
 import { captureError } from '@orkestrel/test'
+import { Session } from 'node:inspector/promises'
 import { describe, expect, it } from 'vitest'
 import {
 	buildFixtureTokens,
 	buildFixtureTypes,
+	buildMergeRanks,
 	CHAT_BASE_TEMPLATE,
+	encodeByteLevel,
 	FIXTURE_MERGES,
 	FIXTURE_SPECIAL,
+	mergeByRescan,
 	TOKENIZER_SAMPLE,
 } from '../../../setup.js'
 
@@ -241,6 +246,147 @@ describe('Tokenizer', () => {
 		const second = tokenizer.bytes(259)
 		expect(second).toStrictEqual(expected)
 		expect(tokenizer.decode([259, 112, 262, 109, 101])).toBe('hello world')
+	})
+
+	describe('the piece cache', () => {
+		const ranks = buildMergeRanks(FIXTURE_MERGES, 1)
+		const tokens = buildFixtureTokens()
+		// Without patterns the whole text is one piece, so a case's length is its piece's length.
+		const whole: TokenizerOptions = { ...options, patterns: [] }
+
+		it.each([
+			['31 ASCII units', 'hello wor12'.repeat(3).slice(0, 31), 31],
+			['32 ASCII units', 'hello wor12'.repeat(3).slice(0, 32), 32],
+			['33 ASCII units', 'hello wor12'.repeat(3).slice(0, 33), 33],
+			['31 units of multi-byte characters', 'é日ü한'.repeat(8).slice(0, 31), 31],
+			['32 units of multi-byte characters', 'é日ü한'.repeat(8), 32],
+			['33 units of multi-byte characters', `${'é日ü한'.repeat(8)}é`, 33],
+			['31 units of surrogate pairs and one letter', `${'😀'.repeat(15)}h`, 31],
+			['32 units of surrogate pairs', '😀'.repeat(16), 32],
+			['33 units of surrogate pairs and one letter', `h${'😀'.repeat(16)}`, 33],
+			['a joined emoji sequence', '👩‍👩‍👧‍👦', 11],
+			['a code snippet', 'if (x[12] !== y) { return `he` }', 32],
+			['punctuation and white space', ' \t\r\n.,;:!?—…  ()[]{}', 20],
+			['the text of a special token', FIXTURE_SPECIAL, 7],
+			['a special token inside other text', `hell${FIXTURE_SPECIAL} wor`, 15],
+		])('repeats the rescan reference ids for %s', (_, piece, length) => {
+			const expected = mergeByRescan(encodeByteLevel(piece), ranks).map((symbol) =>
+				tokens.indexOf(symbol),
+			)
+			const caching = new Tokenizer(whole)
+			const first = caching.encode(piece, { special: false })
+			expect(piece).toHaveLength(length)
+			expect(first).toStrictEqual(expected)
+			expect(caching.encode(piece, { special: false })).toStrictEqual(expected)
+			expect(caching.encode(piece, { special: false })).not.toBe(first)
+		})
+
+		it('repeats a cold tokenizer’s ids over every split pattern and sample text', () => {
+			for (const patterns of Object.values(TOKENIZER_PATTERNS)) {
+				const caching = new Tokenizer({ ...options, patterns })
+				for (const text of [...TOKENIZER_SAMPLE, ...TOKENIZER_SAMPLE]) {
+					expect(caching.encode(text)).toStrictEqual(
+						new Tokenizer({ ...options, patterns }).encode(text),
+					)
+				}
+			}
+		})
+
+		it('repeats each spelling of a special token whichever spelling it cached first', () => {
+			const synthetic: TokenizerOptions = {
+				...options,
+				tokens: [...buildFixtureTokens(), 'xy'],
+				types: [...buildFixtureTypes(), 3],
+				merges: [...FIXTURE_MERGES, 'x y'],
+			}
+			const special = buildFixtureTokens().length
+			const literal = { literal: [{ start: 0, end: 2 }] }
+			const bytes = [tokens.indexOf('x'), tokens.indexOf('y')]
+			const caching = new Tokenizer(synthetic)
+			for (let round = 0; round < 2; round += 1) {
+				expect(caching.encode('xy', { special: false })).toStrictEqual(bytes)
+				expect(caching.encode('xy')).toStrictEqual([special])
+				expect(caching.encode('xy', literal)).toStrictEqual(bytes)
+				expect(caching.encode('xyxy', literal)).toStrictEqual([...bytes, special])
+			}
+		})
+
+		it('keeps each instance’s ids apart when two vocabularies share a piece', () => {
+			const shifted = new Tokenizer({
+				...options,
+				tokens: ['<|pad|>', ...buildFixtureTokens()],
+				types: [3, ...buildFixtureTypes()],
+			})
+			const ids = tokenizer.encode('hello world')
+			expect(shifted.encode('hello world')).toStrictEqual(ids.map((id) => id + 1))
+			expect(tokenizer.encode('hello world')).toStrictEqual(ids)
+			expect(new Tokenizer(options).encode('hello world')).toStrictEqual(ids)
+		})
+
+		it('keeps its ids when a caller writes over an earlier result', () => {
+			const caching = new Tokenizer(whole)
+			const first = caching.encode('hello')
+			const expected = Array.from(first)
+			Reflect.set(first, 0, -1)
+			expect(caching.encode('hello')).toStrictEqual(expected)
+		})
+
+		it('refuses a byte the vocabulary lacks on every call, and encodes the piece beside it', () => {
+			const absent = String.fromCodePoint(0x104)
+			const partial = new Tokenizer({
+				...whole,
+				tokens: buildFixtureTokens().filter((token) => token !== absent),
+				types: buildFixtureTypes().slice(1),
+			})
+			for (let round = 0; round < 2; round += 1) {
+				expect(() => partial.encode('a\u0004b')).toThrow(
+					expect.objectContaining({ code: 'ARGUMENT' }),
+				)
+				expect(partial.decode(partial.encode('ab'))).toBe('ab')
+			}
+		})
+
+		it('holds at most 131,072 pieces, and repeats the ids of a piece it dropped', async () => {
+			const caching = new Tokenizer(whole)
+			const first = caching.encode('hello 0')
+			const session = new Session()
+			session.connect()
+			try {
+				Reflect.set(globalThis, 'inspectedTokenizer', caching)
+				const { result } = await session.post('Runtime.evaluate', {
+					expression: 'globalThis.inspectedTokenizer',
+				})
+				const objectId = result.objectId ?? ''
+				const sizes: Array<string | undefined> = []
+				for (const [start, end] of [
+					[1, 131_071],
+					[131_071, 131_072],
+					[131_072, 140_000],
+				] as const) {
+					for (let index = start; index < end; index += 1) caching.encode(`hello ${index}`)
+					// The debugger reads the private map's size without the class exposing it.
+					const properties = await session.post('Runtime.getProperties', {
+						objectId,
+						ownProperties: true,
+					})
+					const listed: unknown = Reflect.get(properties, 'privateProperties')
+					const held: unknown = (arrayOf(isRecord)(listed) ? listed : []).find(
+						(property) => property.name === '#pieces',
+					)?.value
+					sizes.push(
+						isRecord(held) && typeof held.description === 'string' ? held.description : undefined,
+					)
+				}
+				expect(sizes).toStrictEqual(['Map(131071)', 'Map(131072)', 'Map(131072)'])
+			} finally {
+				Reflect.deleteProperty(globalThis, 'inspectedTokenizer')
+				session.disconnect()
+			}
+			expect(caching.encode('hello 0')).toStrictEqual(first)
+			expect(caching.encode('hello 139999')).toStrictEqual(
+				new Tokenizer(whole).encode('hello 139999'),
+			)
+		}, 60_000)
 	})
 
 	describe('specials and literal-range encoding', () => {

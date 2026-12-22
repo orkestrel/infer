@@ -9,8 +9,10 @@ import {
 	createDiffuser,
 	createHead,
 	createInferJudge,
+	createKernelForward,
 	createSerialExecutor,
 	createThreadExecutor,
+	GraphicsForward,
 	MemorySource,
 } from '@src/core'
 import { requireValue } from '@orkestrel/test'
@@ -54,8 +56,12 @@ import {
 	COMPRESSED_FIXTURES,
 	computeCompressedDigest,
 	createBlockContext,
+	createMockGraphicsDevice,
+	pickGraphicsForwardOptions,
 	readRegion,
+	TINY_HYBRID_LIMIT,
 } from '../../setup.js'
+import { countRetainedTargets } from '../../setupServer.js'
 
 // The block multiplies across Node workers: each format's planted matrix, multiplied through
 // KERNEL_PROGRAM on four workers, writes the bits the serial executor writes, the activation
@@ -330,6 +336,55 @@ describe('end-to-end diffusion image generation and PNG verification in Node', (
 		} finally {
 			await Promise.all([sd1HF.destroy(), sd1GGUF.destroy(), sdxsHF.destroy(), sdxsGGUF.destroy()])
 		}
+	})
+})
+
+describe('createBackbone memory reclaim over a graphics forward', () => {
+	it.for([
+		['llama', buildTinyBase(), 16],
+		['qwen35', buildTinyHybridBase(), TINY_HYBRID_LIMIT],
+	] as const)(
+		'leaves the loaded %s memory collectable while the backbone lives',
+		async ([, base, limit]) => {
+			const mock = createMockGraphicsDevice({
+				maxBufferSize: 2 ** 26,
+				maxStorageBufferBindingSize: 2 ** 26,
+			})
+			const loaded: Array<WeakRef<object>> = []
+			const backbone = await createBackbone(new MemorySource(base), {
+				executor: createSerialExecutor(),
+				strict: true,
+				limit,
+				forward: async (input) => {
+					loaded.push(new WeakRef(input.context.memory), new WeakRef(input.context.memory.buffer))
+					return Reflect.construct(GraphicsForward, [
+						mock.device,
+						pickGraphicsForwardOptions(input),
+					])
+				},
+			})
+			expect(loaded).toHaveLength(2)
+			expect(await countRetainedTargets(loaded)).toBe(0)
+			expect(backbone.limit).toBe(limit)
+			await backbone.destroy()
+		},
+	)
+
+	it('retains the loaded memory of a kernel forward, which reads its weights there', async () => {
+		const loaded: Array<WeakRef<object>> = []
+		const executor = createSerialExecutor()
+		const backbone = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor,
+			strict: true,
+			limit: 16,
+			forward: async (input) => {
+				loaded.push(new WeakRef(input.context.memory))
+				return createKernelForward({ ...input, executor })
+			},
+		})
+		expect(await countRetainedTargets(loaded, 3)).toBe(1)
+		expect(await backbone.predict([1, 2, 3])).toHaveLength(TINY_ARCHITECTURE.vocabulary)
+		await backbone.destroy()
 	})
 })
 

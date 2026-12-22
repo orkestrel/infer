@@ -540,6 +540,60 @@ describe('GraphicsDrafter', { timeout: 120_000 }, () => {
 		await expect(tempInline.propose(TOKENS, states)).rejects.toMatchObject({ code: 'DESTROYED' })
 	})
 
+	it('reads the compact embedding copy of a released graphics backbone from an inline CPU drafter and from one on another device', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const opened = await openPassDevice()
+		onTestFinished(() => opened.device.destroy())
+		const other = await openPassDevice()
+		onTestFinished(() => other.device.destroy())
+		const executor = createSerialExecutor()
+		const backbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor,
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+			forward: (input, signal) =>
+				createGraphicsForward(
+					{ ...pickGraphicsForwardInput(input), device: opened.device },
+					signal,
+				),
+		})
+		onTestFinished(() => backbone.destroy())
+		const kept = requireValue(readSharedEmbedding(backbone)?.context, 'the compact context')
+		await expect(executor.start(kept)).rejects.toMatchObject({ code: 'DESTROYED' })
+		expect(await backbone.predict(TOKENS)).toHaveLength(TINY_HYBRID_ARCHITECTURE.vocabulary)
+
+		const reference = await createBackbone(new MemorySource(bundle.combined), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => reference.destroy())
+		const states = buildDrafterStates(TOKENS.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 19)
+		for (const target of [backbone, reference]) {
+			const cpu = await createDrafter(new MemorySource(bundle.combined), {
+				backbone: target,
+				executor: createSerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => cpu.destroy())
+			const gpu = await createGraphicsDrafter(new MemorySource(bundle.combined), {
+				backbone: target,
+				count: 2,
+				device: other.device,
+			})
+			onTestFinished(() => gpu.destroy())
+			const standalone = await createDrafter(new MemorySource(bundle.standalone), {
+				backbone: reference,
+				executor: createSerialExecutor(),
+				count: 2,
+			})
+			onTestFinished(() => standalone.destroy())
+			const expected = await standalone.propose(TOKENS, states)
+			expect(await cpu.propose(TOKENS, states)).toStrictEqual(expected)
+			expect(await gpu.propose(TOKENS, states)).toStrictEqual(expected)
+		}
+	})
+
 	it('refuses cross-device GPU-only and out-of-bounds SharedEmbedding handles on GraphicsDrafter and falls back cleanly in createGraphicsDrafter', async () => {
 		const bundle = buildTinyInlineDrafterBundle()
 		const openedA = await openPassDevice()

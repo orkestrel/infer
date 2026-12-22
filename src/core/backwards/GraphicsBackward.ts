@@ -110,7 +110,6 @@ import {
 	buildNormalizePass,
 	buildOuterPass,
 	buildPassBinding,
-	buildPassWeights,
 	buildRotatePass,
 	buildRoutePasses,
 	buildSectionRuns,
@@ -153,6 +152,7 @@ import {
 	resolveSkinnyPass,
 	resolveSpanWeights,
 	selectLisaLayers,
+	streamPassWeights,
 	widenTensor,
 	wrapWGSLError,
 	yieldFrame,
@@ -418,17 +418,12 @@ export class GraphicsBackward implements BackwardInterface {
 			return createPassBuffer(device, size)
 		})
 		const rawMemory = new Uint8Array(memory.buffer)
-		const uploadChunk = 64 * 1024 * 1024
 		for (const [bankIndex, bank] of this.#banks.entries()) {
 			const bankBuf = this.#weightBuffers[bankIndex]
 			if (bankBuf === undefined) continue
-			buildPassWeights(rawMemory, planInput, {
-				bank,
-				chunk: uploadChunk,
-				write: (offset, data, start, length) => {
-					device.queue.writeBuffer(bankBuf, offset, data, start, length)
-				},
-			})
+			for (const { offset, bytes } of streamPassWeights(rawMemory, planInput, bank)) {
+				device.queue.writeBuffer(bankBuf, offset, bytes)
+			}
 		}
 		if (resolved.weights.blocks.some((block) => block.mixer === 'attention')) {
 			const rotaryImage = computeRotaryImage(architecture, limit)

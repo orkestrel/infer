@@ -518,6 +518,78 @@ describe('PortForward', () => {
 		])
 	})
 
+	it('sends an evict request with its digests, and resolves over a kernel worker that keeps no inactive adapter', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		const requests: unknown[] = []
+		port1.addEventListener('message', (event) => requests.push(event.data))
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		const setup = {
+			context: { strict, architecture, limit },
+			weights: options.weights,
+			bytes,
+			runtime: 'kernel',
+		}
+		port2.postMessage(setup, [bytes.buffer])
+		expect(await ready).toStrictEqual({ ready: true })
+		const forward = new PortForward({ port: port2, context: options.context })
+		const adapter = new Adapter({
+			digest: 'e'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q', 2, 4, 7)],
+		})
+		await forward.adapt({ adapter })
+		const bound = await forward.predict({ sequence: TOKENS, past: 0, check: stageNothing })
+		await expect(forward.evict({ digests: [adapter.digest] })).resolves.toBeUndefined()
+		expect(requests).toContainEqual(
+			expect.objectContaining({ command: 'evict', input: { digests: [adapter.digest] } }),
+		)
+		expect(await forward.predict({ sequence: TOKENS, past: 0, check: stageNothing })).toStrictEqual(
+			bound,
+		)
+		await forward.destroy()
+		await expect(forward.evict({ digests: [adapter.digest] })).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
+	})
+
+	it('answers an evict request without digests with an ARGUMENT fault', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		const setup = {
+			context: { strict, architecture, limit },
+			weights: options.weights,
+			bytes,
+			runtime: 'kernel',
+		}
+		port2.postMessage(setup, [bytes.buffer])
+		expect(await ready).toStrictEqual({ ready: true })
+		const reply = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.postMessage({ id: 1, command: 'evict', input: { digests: [7] } })
+		expect(await reply).toMatchObject({ id: 1, outcome: 'fault', error: { code: 'ARGUMENT' } })
+	})
+
 	it('starts a recycled delta slot from zeros when a cold span reopens it, bit for bit as a fresh kernel forward', async () => {
 		const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
 		onTestFinished(() => options.executor.destroy())

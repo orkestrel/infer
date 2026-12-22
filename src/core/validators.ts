@@ -914,14 +914,15 @@ export function isAdapterPair(value: unknown): value is AdapterPair {
 		const spec = ADAPTER_TARGET_SPECS[value.target]
 		if (isStackedTarget(value.target) !== (value.experts !== undefined)) return false
 		const experts = value.experts ?? 1
+		const { down, up } = value
 		return (
 			value.name === `blk.${value.layer}.${value.target}.weight` &&
 			value.group === spec.group &&
 			value.slot === spec.slot &&
-			value.down.length === experts * value.rank * value.columns &&
-			value.up.length === experts * value.rows * value.rank &&
-			value.down.every(Number.isFinite) &&
-			value.up.every(Number.isFinite)
+			down.length === experts * value.rank * value.columns &&
+			up.length === experts * value.rows * value.rank &&
+			down.every(Number.isFinite) &&
+			up.every(Number.isFinite)
 		)
 	})
 }
@@ -2198,6 +2199,7 @@ export function isForwardRequest(value: unknown): value is ForwardRequest {
 						'load',
 						'shift',
 						'adapt',
+						'evict',
 						'section',
 						'score',
 						'prefixes',

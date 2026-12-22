@@ -130,6 +130,7 @@ import {
 	computePieces,
 	computePrefixStamp,
 	computeSharedPoolLayout,
+	computeMemoryLayout,
 	computeTensorBytes,
 	createPassBuffer,
 	decodeDraftRound,
@@ -152,6 +153,7 @@ import {
 	readGGUF,
 	readSection,
 	readSharedEmbedding,
+	writeSharedEmbedding,
 	resolvePassBank,
 	updateSHA256,
 	widenTensor,
@@ -414,6 +416,18 @@ export function createThreadDeadline(
  * construction rejects, it destroys any created forward and the executor and rejects with that failure.
  * Without one, the backbone runs a `KernelForward` over the executor.
  *
+ * A forward that runs on a graphics device and reads no kernel memory after its creation, as
+ * `createGraphicsForward` creates, leaves the loaded memory unread: its weights, its cache, and its
+ * activations. The load then destroys `input.executor`, which the backbone owns, and keeps no
+ * reference to that memory, so the host can reclaim it. The backbone's `destroy` calls the
+ * executor's `destroy` again, which does nothing. A caller that reuses that executor meets the
+ * `DESTROYED` code; run a CPU engine beside such a backbone over an executor of its own, started on
+ * the context `forward` receives. A qwen35 base keeps a compact copy of its token embedding alone,
+ * which a draft file that shares the embedding reads from the CPU or from another device; a base of
+ * any other family keeps no weights in CPU memory. The memory still exists at its full size during
+ * the load. `createSharedBackbone` and a `Backbone` constructed directly release no executor and
+ * no memory before their `destroy`.
+ *
  * The file is read in order, in pieces of a power-of-two length, at most `LOAD_PIECES` of them as
  * that constant states, and each read starts on a piece boundary of a cached source whose pieces are
  * a power of two long. After each piece the load emits `load` with the bytes read so far and the file's size, to the
@@ -612,8 +626,47 @@ export async function createBackbone(
 		try {
 			const output = LLAMA_TENSORS['lm_head.weight']
 			const tied = !header.tensors.some((tensor) => tensor.name === output)
+			const bound: ExecutorContext = { ...context }
+			const resident = forward === undefined ? undefined : readSharedEmbedding(forward)
+			if (resident?.graphics !== undefined && resident.context === undefined) {
+				// The device holds every weight and cache row. The handle bound to the backbone's own context
+				// tells it to keep no reference to the memory, and holds what outlives it: for a qwen35
+				// base, the embedding rows an inline drafter reads, behind one row's workspace.
+				const { embedding } = weights
+				if (family === 'qwen35') {
+					const { delta: _delta, predictors: _predictors, ...shape } = architecture
+					const compact = { ...shape, layers: 1 }
+					const start = computeMemoryLayout(compact, 1).weights
+					const span = computeTensorBytes({
+						name: 'token_embd.weight',
+						dimensions: [architecture.dimension, embedding.rows],
+						format: embedding.format,
+						offset: embedding.offset,
+					})
+					const least = Math.ceil((start + span) / MEMORY_PAGE)
+					const kept = new WebAssembly.Memory({ initial: least, maximum: least, shared })
+					new Uint8Array(kept.buffer).set(
+						new Uint8Array(memory.buffer, embedding.offset, span),
+						start,
+					)
+					writeSharedEmbedding(bound, {
+						embedding: { ...embedding, offset: start },
+						context: {
+							memory: kept,
+							strict,
+							architecture: compact,
+							limit: 1,
+							...pickDefined({ module }),
+						},
+						check: resident.check,
+					})
+				} else {
+					writeSharedEmbedding(bound, { embedding, check: resident.check })
+				}
+				await executor.destroy()
+			}
 			return new Backbone({
-				context,
+				context: bound,
 				weights,
 				executor,
 				digest,

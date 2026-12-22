@@ -62,7 +62,12 @@ import {
 	THREAD_STATUS_SLOTS,
 	ThreadExecutor,
 	createForwardWorker,
+	createKernelBackward,
+	createSharedBackbone,
+	createSharedWeights,
 	ForwardWorker,
+	GraphicsForward,
+	readSharedEmbedding,
 } from '@src/core'
 import {
 	captureError,
@@ -107,8 +112,15 @@ import {
 	TINY_ARCHITECTURE,
 	buildTinyProjector,
 	createEncoderOptions,
+	pickGraphicsForwardOptions,
 	pickKernelForwardOptions,
 	TINY_PROJECTORS,
+	buildDrafterStates,
+	buildTinyInlineDrafterBundle,
+	createConfiguredBackward,
+	createMockGraphicsDevice,
+	runBackwardSteps,
+	stageNothing,
 } from '../../setup.js'
 
 const BASE = buildTinyBase()
@@ -661,6 +673,186 @@ describe('createBackbone memory sharing and streamed load', () => {
 			'destroy',
 		])
 		await worker.destroy()
+	})
+})
+
+describe('createBackbone memory release over a graphics forward', () => {
+	it('destroys the executor it owns after a llama load, keeps no weights in CPU memory, and tolerates each later destroy', async () => {
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
+			strict: true,
+			limit: 16,
+			forward: async (input) =>
+				Reflect.construct(GraphicsForward, [mock.device, pickGraphicsForwardOptions(input)]),
+		})
+		const context = requireValue(recording.starts.calls[0], 'the started context')[0]
+		await expect(recording.executor.start(context)).rejects.toMatchObject({ code: 'DESTROYED' })
+		const shared = requireValue(readSharedEmbedding(backbone), 'the shared embedding')
+		expect(shared.context).toBeUndefined()
+		expect(shared.graphics).toBeDefined()
+		// The caller's context gains no handle, so a CPU engine over it still reads its memory.
+		expect(readSharedEmbedding(context)).toBeUndefined()
+		expect([backbone.limit, backbone.strict, backbone.architecture]).toStrictEqual([
+			16,
+			true,
+			context.architecture,
+		])
+		await backbone.destroy()
+		await backbone.destroy()
+		await recording.executor.destroy()
+		expect(mock.buffers.every((entry) => entry.destroyed)).toBe(true)
+	})
+
+	it('keeps a compact copy of a qwen35 token embedding that an inline CPU drafter reads bit for bit', async () => {
+		const bundle = buildTinyInlineDrafterBundle()
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 26,
+			maxStorageBufferBindingSize: 2 ** 26,
+		})
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const backbone = await createBackbone(new MemorySource(bundle.combined), {
+			executor: recording.executor,
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+			forward: async (input) =>
+				Reflect.construct(GraphicsForward, [mock.device, pickGraphicsForwardOptions(input)]),
+		})
+		onTestFinished(() => backbone.destroy())
+		const context = requireValue(recording.starts.calls[0], 'the started context')[0]
+		await expect(recording.executor.start(context)).rejects.toMatchObject({ code: 'DESTROYED' })
+		const shared = requireValue(readSharedEmbedding(backbone), 'the shared embedding')
+		const kept = requireValue(shared.context, 'the compact context')
+		expect(kept.memory).not.toBe(context.memory)
+		expect(kept.memory.buffer.byteLength).toBeLessThan(context.memory.buffer.byteLength)
+		const header = readGGUFHeader(bundle.combined)
+		const tensor = requireValue(
+			header.tensors.find((entry) => entry.name === 'token_embd.weight'),
+			'token_embd.weight',
+		)
+		const start = header.offset + tensor.offset
+		expect(
+			new Uint8Array(kept.memory.buffer, shared.embedding.offset, computeTensorBytes(tensor)),
+		).toStrictEqual(bundle.combined.slice(start, start + computeTensorBytes(tensor)))
+
+		const reference = await createBackbone(new MemorySource(bundle.combined), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: TINY_HYBRID_LIMIT,
+		})
+		onTestFinished(() => reference.destroy())
+		const tokens = [72, 101, 108, 108, 111, 33, 7]
+		const states = buildDrafterStates(tokens.length - 1, TINY_HYBRID_ARCHITECTURE.dimension, 17)
+		const [inline, expected] = await Promise.all(
+			[backbone, reference].map((target) =>
+				createDrafter(new MemorySource(bundle.combined), {
+					backbone: target,
+					executor: createSerialExecutor(),
+					count: 2,
+				}),
+			),
+		)
+		onTestFinished(() => requireValue(inline, 'the inline drafter').destroy())
+		onTestFinished(() => requireValue(expected, 'the reference drafter').destroy())
+		expect(await inline?.propose(tokens, states)).toStrictEqual(
+			await requireValue(expected, 'the reference drafter').propose(tokens, states),
+		)
+	})
+
+	it('keeps the executor of a kernel forward running, and its context shared, after the load', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: recording.executor,
+			strict: true,
+			forward: async (input) => createKernelForward({ ...input, executor: recording.executor }),
+		})
+		onTestFinished(() => backbone.destroy())
+		const context = requireValue(recording.starts.calls[0], 'the started context')[0]
+		expect(readSharedEmbedding(backbone)?.context?.memory).toBe(context.memory)
+		expect(await backbone.predict([1, 2, 3])).toHaveLength(TINY_ARCHITECTURE.vocabulary)
+		expect(recording.multiplies.count).toBeGreaterThan(0)
+	})
+
+	it('leaves a caller-supplied executor and memory of a direct Backbone and of createSharedBackbone usable over a graphics forward', async () => {
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const options = await createBackboneOptions(BASE, 16)
+		const graphics: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			pickGraphicsForwardOptions(options),
+		])
+		const direct = new Backbone({ ...options, forward: graphics })
+		onTestFinished(() => direct.destroy())
+		expect(readSharedEmbedding(direct)?.context?.memory).toBe(options.context.memory)
+		const kernel = new KernelForward(pickKernelForwardOptions(options))
+		const expected = await kernel.predict({ sequence: [1, 2, 3], past: 0, check: stageNothing })
+		expect(expected).toHaveLength(TINY_ARCHITECTURE.vocabulary)
+
+		const weights = await createSharedWeights(new MemorySource(BASE), { slots: 1, limit: 16 })
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const pooled = await createSharedBackbone(weights, {
+			slot: 0,
+			executor: recording.executor,
+			strict: true,
+			forward: async (input) =>
+				Reflect.construct(GraphicsForward, [mock.device, pickGraphicsForwardOptions(input)]),
+		})
+		onTestFinished(() => pooled.destroy())
+		expect(readSharedEmbedding(pooled)?.context?.memory).toBe(weights.memory)
+		const started = requireValue(recording.starts.calls[0], 'the started context')[0]
+		const beside = new KernelForward({
+			context: started,
+			weights: weights.weights,
+			executor: recording.executor,
+		})
+		// The pool compiles a kernel module and `options` holds none, so the two round differently.
+		const logits = await beside.predict({ sequence: [1, 2, 3], past: 0, check: stageNothing })
+		expect(computeRelativeError(expected, logits)).toBeLessThan(1e-5)
+	})
+
+	it('leaves a kernel backward engine over its own SerialExecutor training on the context the forward received', async () => {
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const received = createRecorder<readonly [ForwardOptions]>()
+		const backbone = await createBackbone(new MemorySource(BASE), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 16,
+			forward: async (input) => {
+				received.handler(input)
+				return Reflect.construct(GraphicsForward, [mock.device, pickGraphicsForwardOptions(input)])
+			},
+		})
+		const { context, weights } = requireValue(received.calls[0], 'the forward input')[0]
+		const executor = new SerialExecutor()
+		await executor.start(context)
+		const backward = createKernelBackward({ context, weights, executor, base: backbone.digest })
+		onTestFinished(async () => {
+			await backward.destroy()
+			await executor.destroy()
+		})
+		const plan = { mode: 'adapter', segment: 64, adapter: { rank: 4, alpha: 8, seed: 43 } } as const
+		await backward.configure(plan)
+		const span = { tokens: Uint32Array.of(1, 3, 5, 7, 2, 4, 6, 8), prompt: 2 }
+		const { losses } = await runBackwardSteps(backward, span, 1, 3, 5e-2)
+		await backbone.destroy()
+		const after = await runBackwardSteps(backward, span, 4, 2, 5e-2)
+
+		const reference = await createConfiguredBackward(BASE, 16, plan)
+		onTestFinished(async () => {
+			await reference.backward.destroy()
+			await reference.options.executor.destroy()
+		})
+		const expected = await runBackwardSteps(reference.backward, span, 1, 5, 5e-2)
+		expect([...losses, ...after.losses]).toStrictEqual(expected.losses)
 	})
 })
 

@@ -2,6 +2,7 @@ import type { OptionFieldsFor } from '@orkestrel/contract'
 import type {
 	AdaptCommand,
 	AdapterInterface,
+	AdapterPair,
 	AdapterTarget,
 	AttentionCache,
 	AttentionLayout,
@@ -51,6 +52,7 @@ import {
 	isObject,
 	optionalOption,
 	optionFaultToError,
+	pickDefined,
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
@@ -209,6 +211,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 	readonly #axes: readonly number[]
 	readonly #copies: DeltaState | undefined
 	#adapter: AdapterInterface | undefined
+	#pairs: readonly AdapterPair[] | undefined
 	#patch: SectionInterface | undefined
 	#batchAttended: Float32Array | undefined
 	#batchDeltaGate: Float32Array | undefined
@@ -315,7 +318,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		this.#weights = weights
 		this.#chunk = chunk === undefined ? undefined : Math.min(chunk, FORWARD_CHUNK)
 		this.#pager = pager
-		this.#adapter = adapter
+		this.#adapter = adapter === undefined ? undefined : this.#widen(adapter)
 		this.#patch = patch
 		this.#rotary = new Float64Array(0)
 		this.#axes = computeRotaryAxes(context.architecture)
@@ -631,6 +634,7 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 		}
 		if (command.adapter === undefined) {
 			this.#adapter = undefined
+			this.#pairs = undefined
 			return
 		}
 		const scale = command.scale ?? command.adapter.scale
@@ -641,8 +645,30 @@ export class KernelForward implements SelectForwardInterface, BatchForwardInterf
 			)
 		}
 		checkAdapterBinding(command.adapter, this.#context.architecture)
-		this.#adapter =
-			scale === command.adapter.scale ? command.adapter : command.adapter.scaled(scale)
+		this.#adapter = this.#widen(
+			scale === command.adapter.scale ? command.adapter : command.adapter.scaled(scale),
+		)
+	}
+
+	// Reads every pair's weights a single time for the binding, because a pair can rebuild them on each
+	// read, and keeps the arrays when the same pairs bind again at another scale.
+	#widen(adapter: AdapterInterface): AdapterInterface {
+		const pairs =
+			this.#adapter !== undefined && this.#pairs === adapter.pairs
+				? this.#adapter.pairs
+				: Object.freeze(adapter.pairs.map((pair) => Object.freeze({ ...pair })))
+		this.#pairs = adapter.pairs
+		return Object.freeze({
+			digest: adapter.digest,
+			family: adapter.family,
+			alpha: adapter.alpha,
+			scale: adapter.scale,
+			pairs,
+			...pickDefined({ base: adapter.base, members: adapter.members }),
+			scaled(scale: number): AdapterInterface {
+				return adapter.scaled(scale)
+			},
+		})
 	}
 
 	/**

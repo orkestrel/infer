@@ -5,6 +5,7 @@ import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
+	ADAPTER_SUM_LIMIT,
 	Backbone,
 	BackbonePool,
 	KernelForward,
@@ -30,8 +31,16 @@ import {
 	SerialExecutor,
 } from '@src/core'
 import type { ImageErrorCode } from '@orkestrel/image'
-import type { InferErrorCode, MaskInterface, TokenizerInterface } from '@src/core'
+import type {
+	AdaptCommand,
+	AdapterInterface,
+	EvictCommand,
+	InferErrorCode,
+	MaskInterface,
+	TokenizerInterface,
+} from '@src/core'
 import { createJPEGDecoder, createPNGDecoder, ImageError, isImageError } from '@orkestrel/image'
+import { WGSL_USAGE } from '@orkestrel/wgsl'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
@@ -2227,6 +2236,278 @@ describe('InferProvider', () => {
 			code: 'ARGUMENT',
 			context: { token: '<|im_end|>', path: 'tools[0].description' },
 		})
+	})
+})
+
+describe('InferProvider adapter registry changes', () => {
+	const messages = [{ id: 'registry', role: 'user' as const, content: 'hi' }]
+	const usage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+
+	it('destroys the pooled buffers of each digest no label names after replace, remove, and clear, and keeps a digest a second label names', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const graphics: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 8 },
+		])
+		onTestFinished(() => graphics.destroy())
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const evictions = createRecorder<readonly [digests: readonly string[]]>()
+		// Decodes on the CPU, and mirrors each adapter command onto the graphics forward's pool.
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				adapt: async (command: AdaptCommand) => {
+					await inner.adapt(command)
+					await graphics.adapt(command)
+				},
+				evict: async (command: EvictCommand) => {
+					evictions.handler(command.digests)
+					await graphics.evict(command)
+				},
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+		const [a, b, c, next] = [3, 5, 11, 17].map(
+			(seed, index) =>
+				new Adapter({
+					digest: `${index + 1}`.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					base: options.digest,
+					pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, seed)],
+				}),
+		)
+		const first = requireValue(a, 'adapter a')
+		const provider = createInferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 1,
+			adapters: {
+				a: first,
+				alias: first,
+				b: requireValue(b, 'adapter b'),
+				c: requireValue(c, 'adapter c'),
+			},
+		})
+		const start = mock.buffers.length
+		const digests: Array<string | undefined> = []
+		for (const adapter of ['a', ['a', 'b'], ['b', 'c'], 'c', 'b']) {
+			await provider.generate(messages, SIGNAL, undefined, { adapter })
+			digests.push(provider.adapter?.digest)
+		}
+		const uploads = mock.buffers.slice(start).filter((entry) => entry.usage === usage)
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual(Array(5).fill(false))
+
+		// Another label still names a's digest, so only the composition through the label `a` goes.
+		expect(provider.adapters.remove('a')).toBe(true)
+		await backbone.predict([1])
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([
+			false,
+			true,
+			false,
+			false,
+			false,
+		])
+		expect(provider.adapters.remove('alias')).toBe(true)
+		await backbone.predict([1])
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([true, true, false, false, false])
+		provider.adapters.replace('c', requireValue(next, 'the replacement'))
+		await backbone.predict([1])
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([true, true, true, true, false])
+
+		// b is bound, so its buffer lasts until the next call switches away from it.
+		provider.adapters.clear()
+		await backbone.predict([1])
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([true, true, true, true, false])
+		await provider.generate(messages, SIGNAL)
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual(Array(5).fill(true))
+		expect(evictions.calls.map(([call]) => call)).toStrictEqual([
+			[digests[1]],
+			[digests[0]],
+			[digests[3], digests[2]],
+			[digests[4], requireValue(next, 'the replacement').digest],
+		])
+	})
+
+	it('keeps the buffer a streaming reply reads after its adapter is replaced, and destroys it when the next call switches', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const graphics: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 8 },
+		])
+		onTestFinished(() => graphics.destroy())
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				adapt: async (command: AdaptCommand) => {
+					await inner.adapt(command)
+					await graphics.adapt(command)
+				},
+				evict: (command: EvictCommand) => graphics.evict(command),
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+		const [old, next] = [3, 17].map(
+			(seed, index) =>
+				new Adapter({
+					digest: `${index + 1}`.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					base: options.digest,
+					pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, seed)],
+				}),
+		)
+		const provider = createInferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 3,
+			adapters: { live: requireValue(old, 'the first adapter') },
+		})
+		const start = mock.buffers.length
+		const stream = provider.stream(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'live',
+		})
+		expect((await stream.next()).done).toBe(false)
+		const bound = requireValue(
+			mock.buffers.slice(start).find((entry) => entry.usage === usage),
+			'the bound adapter buffer',
+		)
+		provider.adapters.replace('live', requireValue(next, 'the replacement'))
+		for await (const delta of stream) void delta
+		expect(provider.adapter?.digest).toBe(old?.digest)
+		expect(bound.destroyed).toBe(false)
+		await provider.generate(messages, SIGNAL, undefined, { adapter: 'live' })
+		expect(provider.adapter?.digest).toBe(next?.digest)
+		expect(bound.destroyed).toBe(true)
+	})
+
+	it('keeps the ADAPTER_SUM_LIMIT most recently used compositions, evicts the weights of each one it drops, and serves a repeated label without a composition', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const evictions = createRecorder<readonly [digests: readonly string[]]>()
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				adapt: (command: AdaptCommand) => inner.adapt(command),
+				evict: async (command: EvictCommand) => evictions.handler(command.digests),
+			}),
+		})
+		onTestFinished(() => backbone.destroy())
+		const labels = ['a', 'b', 'c', 'd', 'e']
+		const adapters = Object.fromEntries(
+			labels.map((label, index) => [
+				label,
+				new Adapter({
+					digest: `${index + 1}`.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					base: options.digest,
+					pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 3 + index)],
+				}),
+			]),
+		)
+		const provider = createInferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 1,
+			adapters,
+		})
+		const repeated = await provider.generate(messages, SIGNAL, undefined, { adapter: ['a', 'a'] })
+		expect(repeated.adapter).toBe('a')
+		expect(provider.adapter).toBe(adapters['a'])
+		expect(provider.adapter?.members).toBeUndefined()
+
+		const selections = labels.flatMap((left, index) =>
+			labels.slice(index + 1).map((right) => [left, right]),
+		)
+		const [oldest, second, ...rest] = selections.slice(0, ADAPTER_SUM_LIMIT)
+		const extras = selections.slice(ADAPTER_SUM_LIMIT)
+		const sums = new Map<unknown, AdapterInterface | undefined>()
+		for (const adapter of [oldest, second, ...rest]) {
+			await provider.generate(messages, SIGNAL, undefined, { adapter: adapter ?? [] })
+			sums.set(adapter, provider.adapter)
+		}
+		expect(sums.size).toBe(ADAPTER_SUM_LIMIT)
+		expect(evictions.count).toBe(0)
+
+		// A repeated label on either side selects the held composition and makes it the most recent.
+		await provider.generate(messages, SIGNAL, undefined, {
+			adapter: [...(oldest ?? []), ...(oldest ?? [])],
+		})
+		expect(provider.adapter).toBe(sums.get(oldest))
+		for (const adapter of extras) {
+			await provider.generate(messages, SIGNAL, undefined, { adapter })
+		}
+		expect(extras).toHaveLength(2)
+		expect(evictions.calls.map(([digests]) => digests)).toStrictEqual([
+			[sums.get(second)?.digest],
+			[sums.get(rest[0])?.digest],
+		])
+		await provider.generate(messages, SIGNAL, undefined, { adapter: oldest ?? [] })
+		expect(provider.adapter).toBe(sums.get(oldest))
+		await provider.generate(messages, SIGNAL, undefined, { adapter: second ?? [] })
+		expect(provider.adapter).not.toBe(sums.get(second))
+		expect(provider.adapter?.digest).toBe(sums.get(second)?.digest)
+	})
+
+	it('reuses the composition of an unaffected pair after a change to another label, and rebuilds one whose zero-scale label changes', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const backbone = new Backbone(options)
+		onTestFinished(() => backbone.destroy())
+		const [a, b, c, next] = [3, 5, 11, 17].map(
+			(seed, index) =>
+				new Adapter({
+					digest: `${index + 1}`.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					base: options.digest,
+					pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, seed)],
+				}),
+		)
+		const replacement = requireValue(next, 'the replacement')
+		const provider = createInferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 1,
+			adapters: {
+				a: requireValue(a, 'adapter a'),
+				b: requireValue(b, 'adapter b'),
+				c: requireValue(c, 'adapter c'),
+				mute: requireValue(a, 'adapter a').scaled(0),
+			},
+		})
+		await provider.generate(messages, SIGNAL, undefined, { adapter: ['a', 'b'] })
+		const affected = requireValue(provider.adapter, 'the composition of a and b')
+		await provider.generate(messages, SIGNAL, undefined, { adapter: ['b', 'c'] })
+		const kept = requireValue(provider.adapter, 'the composition of b and c')
+		await provider.generate(messages, SIGNAL, undefined, { adapter: ['c', 'mute'] })
+		expect(provider.adapter?.digest).toBe(c?.digest)
+
+		provider.adapters.add('extra', replacement)
+		provider.adapters.remove('extra')
+		provider.adapters.replace('a', replacement)
+		await provider.generate(messages, SIGNAL, undefined, { adapter: ['c', 'b'] })
+		expect(provider.adapter).toBe(kept)
+		await provider.generate(messages, SIGNAL, undefined, { adapter: ['a', 'b'] })
+		expect(provider.adapter).not.toBe(affected)
+		expect(provider.adapter?.members?.map((member) => member.digest).toSorted()).toStrictEqual(
+			[requireValue(b, 'adapter b').digest, replacement.digest].toSorted(),
+		)
+
+		provider.adapters.replace('mute', replacement)
+		await provider.generate(messages, SIGNAL, undefined, { adapter: ['c', 'mute'] })
+		expect(provider.adapter?.members?.map((member) => member.digest).toSorted()).toStrictEqual(
+			[requireValue(c, 'adapter c').digest, replacement.digest].toSorted(),
+		)
 	})
 })
 

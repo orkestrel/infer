@@ -18,6 +18,7 @@ import type {
 	ChatFormatResult,
 	ChatParserInterface,
 	ChatTemplateInterface,
+	Digest,
 	DrafterInterface,
 	EncoderInterface,
 	ImageDecodeHandler,
@@ -67,6 +68,7 @@ import {
 import { Timeout } from '@orkestrel/timeout'
 import { compileSchemaGrammar } from '../compilers.js'
 import {
+	ADAPTER_SUM_LIMIT,
 	INFER_MODEL_PREFIX,
 	INFER_PROVIDER_NAME,
 	PROVIDER_MASK_CACHE,
@@ -191,7 +193,11 @@ export class InferProvider implements InferProviderInterface {
 	readonly #timeout: number | undefined
 	readonly #trust: boolean
 	readonly #adapters: AdapterManager
-	readonly #composed = new Map<string, AdapterInterface>()
+	// Holds at most `ADAPTER_SUM_LIMIT` compositions, the least recently used first.
+	readonly #composed = new Map<
+		string,
+		{ readonly adapter: AdapterInterface; readonly sources: readonly AdapterInterface[] }
+	>()
 	readonly #masks = new Map<string, SchemaMask>()
 	readonly #spanMasks = new Map<string, SpanMask<SchemaMaskState>>()
 	readonly #gateWaiters: Array<{
@@ -657,15 +663,22 @@ export class InferProvider implements InferProviderInterface {
 		}
 	}
 
-	// Invalidates composed caches and affected default bindings after live registry mutations.
+	// Invalidates the compositions and the default binding a live registry mutation affects, and evicts
+	// the weights no registered label or kept composition still names.
 	#handleAdaptersChange(
 		removed: readonly AdapterInterface[],
 		replacement: AdapterInterface | undefined,
 	): void {
 		this.#adapterRevision += 1
-		this.#composed.clear()
-		if (this.#defaultAdapter === undefined) return
 		const removedDigests = new Set(removed.map((entry) => entry.digest))
+		// A composition goes stale where one of its labels no longer names the adapter it was summed
+		// from. Its members alone cannot tell, because a sum leaves its zero-scale adapters out.
+		const stale = Array.from(this.#composed).filter(([key, { sources }]) =>
+			key.split('\0').some((label, index) => this.#adapters.get(label) !== sources[index]),
+		)
+		for (const [key] of stale) this.#composed.delete(key)
+		this.#evict([...removedDigests, ...stale.map(([, { adapter }]) => adapter.digest)])
+		if (this.#defaultAdapter === undefined) return
 		const hit =
 			removedDigests.has(this.#defaultAdapter.digest) ||
 			(this.#defaultAdapter.members?.some((member) => removedDigests.has(member.digest)) ?? false)
@@ -680,6 +693,24 @@ export class InferProvider implements InferProviderInterface {
 			this.#defaultAdapter = undefined
 		}
 		this.#defaultDirty = true
+	}
+
+	// Asks the backbone to drop the resident weights of each digest that no registered adapter, member
+	// of a registered composition, or kept composition still names. The backbone keeps an active match
+	// until its next switch, so readers in flight finish on it.
+	#evict(digests: readonly Digest[]): void {
+		const held = new Set<Digest>()
+		for (const label of this.#adapters.list()) {
+			const adapter = this.#adapters.get(label)
+			if (adapter === undefined) continue
+			held.add(adapter.digest)
+			for (const member of adapter.members ?? []) held.add(member.digest)
+		}
+		for (const { adapter } of this.#composed.values()) held.add(adapter.digest)
+		const retired = Array.from(new Set(digests)).filter((digest) => !held.has(digest))
+		if (retired.length === 0) return
+		// A failed eviction leaves the weights to the pool's own bounds, so the mutation still stands.
+		void this.#backbone.evict?.(retired).catch(() => undefined)
 	}
 
 	// Validates a per-call adapter key or list of keys and composes multi-adapter selections through
@@ -760,10 +791,21 @@ export class InferProvider implements InferProviderInterface {
 		const cacheKey = labels.join('\0')
 		const cached = this.#composed.get(cacheKey)
 		if (cached !== undefined) {
-			return { mode: 'override', labels, adapter: cached }
+			// The map iterates in insertion order, so this makes the composition the most recent.
+			this.#composed.delete(cacheKey)
+			this.#composed.set(cacheKey, cached)
+			return { mode: 'override', labels, adapter: cached.adapter }
 		}
 		const composed = buildAdapterSum(resolvedItems)
-		if (composed !== undefined) this.#composed.set(cacheKey, composed)
+		if (composed !== undefined) {
+			this.#composed.set(cacheKey, { adapter: composed, sources: resolvedItems })
+			const oldest = Array.from(this.#composed).slice(
+				0,
+				Math.max(0, this.#composed.size - ADAPTER_SUM_LIMIT),
+			)
+			for (const [key] of oldest) this.#composed.delete(key)
+			this.#evict(oldest.map(([, { adapter }]) => adapter.digest))
+		}
 		return { mode: 'override', labels, adapter: composed }
 	}
 

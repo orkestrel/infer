@@ -40,6 +40,7 @@ import {
 	collectBackboneMatrixCases,
 	collectProviderMatrixCases,
 	collectQwen35ParserMatrixCases,
+	countRetainedTargets,
 	computeFirstFloor,
 	createRecordedThreadForward,
 	createSlotRecordingBackbone,
@@ -124,6 +125,18 @@ describe('computeFirstFloor', () => {
 			expect(() => computeFirstFloor(ratios)).toThrow('finite positive ratios')
 		},
 	)
+})
+
+describe('countRetainedTargets', () => {
+	it('counts 0 for memories nothing holds, and counts each one a variable still holds', async () => {
+		const held = new WebAssembly.Memory({ initial: 1, maximum: 1 })
+		const dropped = [1, 2].map(
+			(pages) => new WeakRef(new WebAssembly.Memory({ initial: pages, maximum: pages })),
+		)
+		expect(await countRetainedTargets(dropped)).toBe(0)
+		expect(await countRetainedTargets([new WeakRef(held)], 3)).toBe(1)
+		expect(held.buffer.byteLength).toBe(65_536)
+	})
 })
 
 describe('setupServer helpers', () => {

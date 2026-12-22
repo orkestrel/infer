@@ -42,7 +42,10 @@ import { WordMerge } from './WordMerge.js'
  * stay intact, while splitting any synthetic BPE merge that equals a special id back to bytes). It
  * splits the rest by `patterns` in order, maps each piece's UTF-8 bytes
  * to GPT-2's byte-level alphabet, merges each piece by the merge ranks through a `WordMerge`, and
- * emits each symbol's id. It prepends `begin` when `prepend` is `true`. Decoding writes each
+ * emits each symbol's id. Each tokenizer keeps the ids of up to 131,072 distinct pieces of at most
+ * 32 UTF-16 code units and, when full, evicts the piece it stored first, however often that piece
+ * was read; the cache never changes the ids it returns. It prepends `begin` when `prepend` is
+ * `true`. Decoding writes each
  * `control` and `defined` token as its text and every other token through the byte-level alphabet,
  * then decodes the bytes as UTF-8, replacing a malformed sequence. `span` is the longest of those
  * decodings in bytes, the most of a text one token stands for. `ends` holds `end`, the declared
@@ -59,6 +62,8 @@ import { WordMerge } from './WordMerge.js'
  */
 export class Tokenizer implements TokenizerInterface {
 	static readonly #decoder = new TextDecoder()
+	static readonly #capacity = 2 ** 17
+	static readonly #reach = 32
 	readonly #tokens: readonly string[]
 	readonly #ids: ReadonlyMap<string, number>
 	readonly #ranks: ReadonlyMap<string, number>
@@ -73,6 +78,10 @@ export class Tokenizer implements TokenizerInterface {
 	readonly #ends: readonly number[]
 	readonly #template: string | undefined
 	readonly #byteCache: Array<Uint8Array<ArrayBuffer> | undefined>
+	readonly #pieces = new Map<string, readonly number[]>()
+	// Walks the cache from its oldest piece. One held iterator stays past every evicted entry, where a
+	// fresh one would scan the holes they leave on each eviction.
+	readonly #oldest = this.#pieces.keys()
 	readonly #span: number
 
 	/**
@@ -283,18 +292,41 @@ export class Tokenizer implements TokenizerInterface {
 			(current, pattern) => current.flatMap((piece) => splitPieces(piece, pattern)),
 			text.length === 0 ? [] : [text],
 		)
-		return pieces.flatMap((piece) =>
-			new WordMerge(
-				Array.from(UTF8_ENCODER.encode(piece), (byte) => this.#alphabet[byte] ?? ''),
-				{ ranks: this.#ranks },
-			)
-				.execute()
-				.flatMap((symbol) => {
-					const id = this.#readId(symbol)
-					if (!this.#specials.has(id) || symbol.length <= 1) return [id]
-					return Array.from(symbol, (character) => this.#readId(character))
-				}),
+		const ids: number[] = []
+		for (const piece of pieces) {
+			for (const id of this.#readPiece(piece)) ids.push(id)
+		}
+		return ids
+	}
+
+	// Returns a piece's ids, merging it when the cache lacks it, and keeps a short piece's ids in place
+	// of the oldest ones held. A piece's ids depend on the piece alone, never on `special` or `literal`.
+	#readPiece(piece: string): readonly number[] {
+		if (piece.length > Tokenizer.#reach) return this.#mergePiece(piece)
+		const cached = this.#pieces.get(piece)
+		if (cached !== undefined) return cached
+		const ids = this.#mergePiece(piece)
+		if (this.#pieces.size >= Tokenizer.#capacity) {
+			const oldest = this.#oldest.next()
+			if (oldest.done !== true) this.#pieces.delete(oldest.value)
+		}
+		// A slice keeps the whole text it was cut from reachable, so the cache holds a copy.
+		this.#pieces.set(piece.split('').join(''), ids)
+		return ids
+	}
+
+	// Merges one piece's bytes by rank, and returns a merge that equals a special token to bytes.
+	#mergePiece(piece: string): readonly number[] {
+		return new WordMerge(
+			Array.from(UTF8_ENCODER.encode(piece), (byte) => this.#alphabet[byte] ?? ''),
+			{ ranks: this.#ranks },
 		)
+			.execute()
+			.flatMap((symbol) => {
+				const id = this.#readId(symbol)
+				if (!this.#specials.has(id) || symbol.length <= 1) return [id]
+				return Array.from(symbol, (character) => this.#readId(character))
+			})
 	}
 
 	// A merge only joins two tokens into a token, so a symbol without an id is one byte's character

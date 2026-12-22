@@ -1,8 +1,11 @@
-import { captureError, createRecorder } from '@orkestrel/test'
+import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import { WGSL_USAGE } from '@orkestrel/wgsl'
 import type { BatchPage } from '@src/core'
 import {
 	Adapter,
+	ADAPTER_BUDGET,
+	buildAdapterSum,
+	buildPassAdapter,
 	computeCacheRowBytes,
 	computeChannels,
 	computeMemoryLayout,
@@ -17,6 +20,7 @@ import {
 	planPasses,
 	readDeviceLimits,
 	Section,
+	UPLOAD_CHUNK,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -28,6 +32,8 @@ import {
 	buildTinyHybridBase,
 	createBackboneOptions,
 	createMockGraphicsDevice,
+	matchesBits,
+	recordUploads,
 	stageNothing,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
@@ -2565,6 +2571,314 @@ describe('GraphicsForward', () => {
 			]),
 		)
 		expect(isInferError(tinyErr)).toBe(true)
+	})
+
+	it('uploads the first adapter and section after the weights, and a later adapter and section, in waited writes of at most UPLOAD_CHUNK bytes', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const rank = 2 ** 16
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 1)
+		// A prime period repeats at no chunk boundary, so a misplaced chunk changes the bytes.
+		const [first, next] = [251, 241].map((period, index) => {
+			const weights = new Float32Array(rank * pair.columns).map((_, at) => (at % period) + 1)
+			return new Adapter({
+				digest: `${index + 1}`.repeat(64),
+				family: 'llama',
+				alpha: 4,
+				base: options.digest,
+				pairs: [{ ...pair, rank, down: weights, up: weights }],
+			})
+		})
+		const [patch, later] = [1, 2].map(
+			(scale) =>
+				new Section({
+					digest: `${scale + 4}`.repeat(64),
+					family: 'llama',
+					entries: [buildSectionEntry(TINY_ARCHITECTURE, 'ffn_down', 0, scale)],
+				}),
+		)
+		const adapter = requireValue(first, 'the first adapter')
+		const replacement = requireValue(next, 'the later adapter')
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 26,
+			maxStorageBufferBindingSize: 2 ** 26,
+		})
+		const uploads = recordUploads(mock)
+		const limits = readDeviceLimits(mock.limits)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			uploads.device,
+			{ context: options.context, weights: options.weights, adapter, patch },
+		])
+		onTestFinished(() => forward.destroy())
+		const bytes = buildPassAdapter(adapter, 16, limits)
+		expect(bytes.byteLength).toBeGreaterThan(2 * UPLOAD_CHUNK)
+		const bound = requireValue(
+			mock.buffers.find((entry) => entry.size === bytes.byteLength),
+			'the constructor adapter buffer',
+		)
+		const sections = mock.buffers.at(-1)
+		expect(bound.bytes.some((byte) => byte !== 0)).toBe(false)
+		expect(sections?.bytes.some((byte) => byte !== 0)).toBe(false)
+
+		// Any command waits for the whole constructor upload.
+		await forward.evict({ digests: [] })
+		expect(matchesBits(new Float32Array(bound.bytes.buffer), new Float32Array(bytes.buffer))).toBe(
+			true,
+		)
+		expect(sections?.bytes.some((byte) => byte !== 0)).toBe(true)
+		const order = uploads.segments.flat().map(([id]) => id)
+		expect(order.indexOf(bound.id)).toBeGreaterThan(0)
+		expect(order.slice(0, order.indexOf(bound.id))).not.toContain(sections?.id)
+		expect(order.at(-1)).toBe(sections?.id)
+
+		await forward.adapt({ adapter: replacement, scale: 1 })
+		const packed = buildPassAdapter(replacement, 16, limits)
+		const swapped = requireValue(mock.buffers.at(-1), 'the later adapter buffer')
+		expect(
+			matchesBits(new Float32Array(swapped.bytes.buffer), new Float32Array(packed.buffer)),
+		).toBe(true)
+		await forward.section({ patch: requireValue(later, 'the later section') })
+		expect(mock.buffers.at(-1)?.bytes.some((byte) => byte !== 0)).toBe(true)
+
+		const totals = uploads.segments.map((segment) =>
+			segment.reduce((total, [, size]) => total + size, 0),
+		)
+		expect(Math.max(...totals)).toBe(UPLOAD_CHUNK)
+		expect(totals.at(-1)).toBe(0)
+		expect(uploads.state.overlaps).toBe(0)
+	})
+
+	it('names the refused overlay when the device refuses the first adapter, and stops an upload at destroy', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2 ** 15, 4, 7)],
+		})
+		const settings = { context: options.context, weights: options.weights, adapter }
+		const size = { maxBufferSize: 2 ** 26, maxStorageBufferBindingSize: 2 ** 26 }
+		const refusing = createMockGraphicsDevice(size)
+		const scopes = { opened: 0, popped: 0 }
+		const device = Object.assign({}, refusing.device, {
+			pushErrorScope: () => {
+				scopes.opened += 1
+			},
+			// The weights take the first pair of scopes, so the second pair covers the adapter.
+			popErrorScope: async () => {
+				scopes.popped += 1
+				return scopes.popped === 4
+					? Object.assign(new Error('Out of memory'), { message: 'Out of memory' })
+					: null
+			},
+		})
+		const refused: GraphicsForward = Reflect.construct(GraphicsForward, [device, settings])
+		await expect(refused.evict({ digests: [] })).rejects.toMatchObject({
+			code: 'DEVICE',
+			message: 'The graphics device refused the adapter weights: Out of memory',
+		})
+		expect(scopes).toStrictEqual({ opened: 4, popped: 4 })
+		await refused.destroy()
+		expect(refusing.buffers.every((entry) => entry.destroyed)).toBe(true)
+
+		const stopped = createMockGraphicsDevice(size)
+		const uploads = recordUploads(stopped)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [uploads.device, settings])
+		await forward.destroy()
+		expect(uploads.segments.flat()).toHaveLength(uploads.segments[0]?.length ?? 0)
+		expect(stopped.buffers.every((entry) => entry.destroyed)).toBe(true)
+	})
+
+	it('loads a cache state in waited writes of at most UPLOAD_CHUNK bytes and saves the same rows', async () => {
+		const rows = 2 ** 15
+		const options = await createBackboneOptions(buildTinyBase(), rows)
+		onTestFinished(() => options.executor.destroy())
+		const span = TINY_ARCHITECTURE.groups * TINY_ARCHITECTURE.head
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 27,
+			maxStorageBufferBindingSize: 2 ** 27,
+		})
+		const uploads = recordUploads(mock)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			uploads.device,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		await forward.evict({ digests: [] })
+		const start = uploads.segments.length - 1
+		const [keys, values] = [1, -1].map((sign) =>
+			[1, 2, 3].map((layer) =>
+				Float32Array.from({ length: rows * span }, (_, at) => sign * (at + layer)),
+			),
+		)
+		const state = { rows, keys: keys ?? [], values: values ?? [] }
+		await forward.load({ state })
+		const totals = uploads.segments
+			.slice(start)
+			.map((segment) => segment.reduce((total, [, size]) => total + size, 0))
+		const total = 2 * TINY_ARCHITECTURE.layers * rows * 4 * span
+		expect(total).toBeGreaterThan(UPLOAD_CHUNK)
+		expect(totals.reduce((sum, size) => sum + size, 0)).toBe(total)
+		expect(totals.every((size) => size <= UPLOAD_CHUNK)).toBe(true)
+		expect(totals.at(-1)).toBe(0)
+		expect(uploads.state.overlaps).toBe(0)
+		const saved = await forward.save({ rows })
+		expect(saved.keys).toStrictEqual(state.keys)
+		expect(saved.values).toStrictEqual(state.values)
+	})
+
+	it('keeps pooled adapter buffers within the default 160 MiB budget as adapters churn, evicting the least recently used', async () => {
+		expect(ADAPTER_BUDGET).toBe(160 * 2 ** 20)
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const usage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 28,
+			maxStorageBufferBindingSize: 2 ** 28,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: options.context, weights: options.weights, adapters: 8 },
+		])
+		onTestFinished(() => forward.destroy())
+		const start = mock.buffers.length
+		// One rank takes 128 bytes of weights and 64 of scratch, so each buffer is close to 64 MiB: two
+		// fit the budget and three do not, though three would fit 256 MiB.
+		const rank = Math.floor((64 * 2 ** 20) / 192)
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 1)
+		const weights = {
+			down: new Float32Array(rank * pair.columns),
+			up: new Float32Array(rank * pair.rows),
+		}
+		const adapters = ['a', 'b', 'c'].map(
+			(name) =>
+				new Adapter({
+					digest: name.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					base: options.digest,
+					pairs: [{ ...pair, rank, ...weights }],
+				}),
+		)
+		const resident: string[] = []
+		for (const at of [0, 1, 0, 2, 0, 1, 2]) {
+			const adapter = requireValue(adapters[at], 'an adapter')
+			const count = mock.buffers.length
+			await forward.adapt({ adapter, scale: 1 })
+			resident.push(mock.buffers.length === count ? 'held' : 'uploaded')
+			const live = mock.buffers
+				.slice(start)
+				.filter((entry) => entry.usage === usage && !entry.destroyed)
+			expect(live.reduce((total, entry) => total + entry.size, 0)).toBeLessThanOrEqual(
+				ADAPTER_BUDGET,
+			)
+			expect(live.length).toBeLessThanOrEqual(2)
+		}
+		// c drops b and not a, which was used after b; then b drops c, and c drops a.
+		expect(resident).toStrictEqual([
+			'uploaded',
+			'uploaded',
+			'held',
+			'uploaded',
+			'held',
+			'uploaded',
+			'uploaded',
+		])
+		// A replaced or removed label evicts by digest, which leaves room without dropping the other.
+		await forward.evict({ digests: ['b'.repeat(64)] })
+		await forward.adapt({ adapter: requireValue(adapters[0], 'adapter a'), scale: 1 })
+		const settled = mock.buffers.length
+		await forward.adapt({ adapter: requireValue(adapters[2], 'adapter c'), scale: 1 })
+		expect(mock.buffers.length).toBe(settled)
+	})
+
+	it('destroys an evicted inactive adapter buffer and every composition holding it, and keeps each sibling warm', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		onTestFinished(() => options.executor.destroy())
+		const [a, b, c] = ['a', 'b', 'c'].map(
+			(name, index) =>
+				new Adapter({
+					digest: name.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					base: options.digest,
+					pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7 + 6 * index)],
+				}),
+		)
+		const first = requireValue(a, 'adapter a')
+		const second = requireValue(b, 'adapter b')
+		const third = requireValue(c, 'adapter c')
+		const pair = requireValue(buildAdapterSum([first, second]), 'the composition of a and b')
+		const usage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 8 },
+		])
+		onTestFinished(() => forward.destroy())
+		const start = mock.buffers.length
+		for (const adapter of [first, second, pair, third]) await forward.adapt({ adapter, scale: 1 })
+		const uploads = mock.buffers.slice(start).filter((entry) => entry.usage === usage)
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([false, false, false, false])
+
+		await forward.evict({ digests: ['f'.repeat(64)] })
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([false, false, false, false])
+		await forward.evict({ digests: [first.digest] })
+		expect(uploads.map((entry) => entry.destroyed)).toStrictEqual([true, false, true, false])
+
+		const warm = mock.buffers.length
+		await forward.adapt({ adapter: second, scale: 1 })
+		await forward.adapt({ adapter: third, scale: 1 })
+		expect(mock.buffers.length).toBe(warm)
+		await forward.adapt({ adapter: first, scale: 1 })
+		expect(mock.buffers.slice(warm).filter((entry) => entry.usage === usage)).toHaveLength(1)
+	})
+
+	it('keeps an evicted active adapter buffer until the next adapter replaces it, rescales it without an upload, and rejects after destroy', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		onTestFinished(() => options.executor.destroy())
+		const active = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+		})
+		const usage = WGSL_USAGE.storage | WGSL_USAGE.source | WGSL_USAGE.destination
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, adapters: 8 },
+		])
+		const start = mock.buffers.length
+		await forward.adapt({ adapter: active, scale: 1 })
+		const bound = requireValue(
+			mock.buffers.slice(start).find((entry) => entry.usage === usage),
+			'the active adapter buffer',
+		)
+		const count = mock.buffers.length
+		await forward.evict({ digests: [active.digest] })
+		await forward.adapt({ adapter: active, scale: 0.5 })
+		expect(bound.destroyed).toBe(false)
+		expect(mock.buffers.length).toBe(count)
+		await forward.adapt({})
+		expect(bound.destroyed).toBe(true)
+
+		await forward.adapt({ adapter: active, scale: 1 })
+		await forward.evict({ digests: [active.digest] })
+		await forward.destroy()
+		expect(mock.buffers.every((entry) => entry.destroyed)).toBe(true)
+		await expect(forward.evict({ digests: [active.digest] })).rejects.toMatchObject({
+			code: 'DESTROYED',
+		})
 	})
 
 	it('isolates reused batch slot ids across adapt(A) -> adapt(B) and reuses slot warmly when returning to A', async () => {

@@ -1504,6 +1504,50 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		).toBe(true)
 	})
 
+	it('destroys an evicted inactive adapter buffer on the device, and predicts the active adapter bit for bit after its own eviction', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
+		const [first, second] = [301, 302].map(
+			(seed, index) =>
+				new Adapter({
+					digest: `${index + 1}`.repeat(64),
+					family: 'llama',
+					alpha: 4,
+					pairs: [buildAdapterPair(options.context.architecture, 0, 'attn_q', 2, 4, seed)],
+				}),
+		)
+		const idle = requireValue(first, 'the inactive adapter')
+		const active = requireValue(second, 'the active adapter')
+		const record = recordDevice(device)
+		await forward.adapt({ adapter: idle })
+		const buffer = requireValue(record.buffers.calls[0]?.[0], 'the inactive adapter buffer')
+		await forward.adapt({ adapter: active })
+		const bound = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		await forward.evict({ digests: [idle.digest, active.digest] })
+		// Writing to the destroyed buffer reports a WebGPU validation error.
+		device.pushErrorScope('validation')
+		device.queue.writeBuffer(buffer, 0, new Uint32Array(4))
+		expect(await device.popErrorScope()).not.toBeNull()
+		device.pushErrorScope('validation')
+		const after = await forward.predict({
+			sequence: PASS_BLOCK_TOKENS,
+			past: 0,
+			check: () => undefined,
+		})
+		expect(await device.popErrorScope()).toBeNull()
+		expect(matchesBits(bound, after)).toBe(true)
+	})
+
 	it('refuses invalid initial options.adapter in constructor with ARGUMENT or BINDING', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()

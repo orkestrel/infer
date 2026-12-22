@@ -507,6 +507,12 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			await this.#adapt(forward, input)
 			return undefined
 		}
+		if (command === 'evict') {
+			const { digests } = this.#read(input, recordOf({ digests: arrayOf(isString) }), command)
+			// A forward that keeps no inactive adapter holds nothing to drop.
+			await forward.evict?.({ digests })
+			return undefined
+		}
 		if (command === 'section') {
 			if (forward.section === undefined) throw this.#unsupported(command)
 			if (isRecord(input) && Object.hasOwn(input, 'patch')) {

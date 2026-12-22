@@ -2417,7 +2417,7 @@ export interface ExecutorInterface {
 	 * ```
 	 */
 	center?(command: CenterCommand): void
-	/** Stops every thread and releases it. */
+	/** Stops every thread and releases it; a second call does nothing. */
 	destroy(): Promise<void>
 }
 
@@ -3167,6 +3167,23 @@ export interface BackboneInterface {
 	 * ```
 	 */
 	adapt?(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void>
+	/**
+	 * Drops the adapter weights the backbone's forward keeps resident for the named digests, as
+	 * `ForwardInterface.evict` states.
+	 *
+	 * @remarks
+	 * Serializes behind forwards in flight and changes no active binding and no cached state. Resolves
+	 * without work over a forward that leaves `evict` out, and rejects with the `DESTROYED` code after
+	 * `destroy`.
+	 *
+	 * @param digests - The digests of the adapters to drop
+	 *
+	 * @example
+	 * ```ts
+	 * await backbone.evict?.([retired.digest])
+	 * ```
+	 */
+	evict?(digests: readonly Digest[]): Promise<void>
 	/**
 	 * Binds or clears an immutable full-rank section patch on the backbone, clearing cached states
 	 * whenever the active patch digest changes.
@@ -3983,6 +4000,24 @@ export interface ForwardInterface {
 	 */
 	adapt?(command: AdaptCommand): Promise<void>
 	/**
+	 * Drops the adapter weights the forward keeps resident for the named digests.
+	 *
+	 * @remarks
+	 * Matches each kept adapter by its own `digest` and by the `digest` of each of its `members`, so
+	 * one digest drops the adapter and every composition that holds it. Releases an inactive match at
+	 * once. The active adapter keeps running and releases its weights when a later `adapt` replaces or
+	 * clears it. Ignores a digest the forward does not hold, and keeps every other adapter resident. An
+	 * implementation that keeps no inactive adapter leaves `evict` out.
+	 *
+	 * @param command - The digests of the adapters to drop
+	 *
+	 * @example
+	 * ```ts
+	 * await forward.evict?.({ digests: [retired.digest] })
+	 * ```
+	 */
+	evict?(command: EvictCommand): Promise<void>
+	/**
 	 * Applies or removes an immutable full-rank section patch on the forward without mutating base
 	 * weights.
 	 *
@@ -4385,6 +4420,25 @@ export interface PassBank {
 	readonly start: number
 	/** Holds the exclusive byte offset where the bank ends in kernel memory. */
 	readonly end: number
+}
+
+/**
+ * Carries one write of a weight bank's bytes to its device buffer.
+ *
+ * @remarks
+ * `offset` and the length of `bytes` are multiples of 4. A later write of the same bank can cover
+ * an earlier one, so a caller applies the writes in order.
+ *
+ * @example
+ * ```ts
+ * const write: PassWrite = { offset: 0, bytes: new Uint8Array(4) }
+ * ```
+ */
+export interface PassWrite {
+	/** Holds the byte offset in the bank's device buffer where the write begins. */
+	readonly offset: number
+	/** Holds the bytes to write, a view of the kernel memory where they need no repacking. */
+	readonly bytes: Uint8Array
 }
 
 /**
@@ -5858,7 +5912,7 @@ export interface InferProviderOptions {
 export interface AdapterManagerOptions {
 	/** Holds the decoder architecture every registered adapter must bind to when present. */
 	readonly architecture?: Architecture
-	/** Holds the 64-character lowercase SHA-256 base digest every registered adapter must match when present. */
+	/** Holds the 64-character lowercase SHA-256 base digest every registered adapter must declare when present. */
 	readonly base?: Digest
 	/** Holds initial labeled LoRA adapters to register at construction. */
 	readonly adapters?: Readonly<Record<string, AdapterInterface>>
@@ -6170,7 +6224,8 @@ export type StackedTarget = (typeof STACKED_TARGETS)[number]
  * @remarks
  * `name` is the base GGUF tensor name (`blk.<layer>.<target>.weight`). `down` holds the `[rank,
  * columns]` row-major `lora_a` projection and `up` holds the `[rows, rank]` row-major `lora_b`
- * projection, both in single precision.
+ * projection, both in single precision. A pair of an `Adapter` or an `AdapterSum` can build `down`
+ * and `up` on every read, so a caller that reads one repeatedly keeps the array.
  *
  * @example
  * ```ts
@@ -6266,8 +6321,8 @@ export interface AdapterOptions {
  * weights.
  *
  * @remarks
- * `scaled` returns a fresh immutable adapter view sharing the underlying `down` and `up` typed
- * arrays with zero weight copying.
+ * `scaled` returns a fresh immutable adapter view sharing the stored weights with zero weight
+ * copying.
  *
  * @example
  * ```ts
@@ -6291,7 +6346,7 @@ export interface AdapterInterface {
 	/** Holds the constituent adapters and scales of a composed adapter; undefined on atomic adapters. */
 	readonly members?: readonly AdapterMember[] | undefined
 	/**
-	 * Returns an immutable adapter view with another finite scale, sharing every pair's weight arrays.
+	 * Returns an immutable adapter view with another finite scale, sharing every pair's stored weights.
 	 *
 	 * @param scale - The finite scale multiplier for the returned view
 	 * @returns The scaled adapter view
@@ -6352,6 +6407,20 @@ export interface AdaptCommand {
 	readonly adapter?: AdapterInterface
 	/** Holds an optional finite scale override. */
 	readonly scale?: number
+}
+
+/**
+ * Describes one `evict` command sent to a forward seam: the digests of the adapters whose resident
+ * weights it drops.
+ *
+ * @example
+ * ```ts
+ * const command: EvictCommand = { digests: [adapter.digest] }
+ * ```
+ */
+export interface EvictCommand {
+	/** Holds the digests to match against each kept adapter and its composition members. */
+	readonly digests: readonly Digest[]
 }
 
 /**
@@ -8074,6 +8143,7 @@ export type ForwardCommand =
 	| 'load'
 	| 'shift'
 	| 'adapt'
+	| 'evict'
 	| 'section'
 	| 'score'
 	| 'prefixes'
@@ -8128,9 +8198,9 @@ export interface ForwardRequest {
  * Carries a forward worker's answer to a request: the command's value.
  *
  * @remarks
- * `value` is absent for `restore`, `load`, `shift`, `adapt`, `section`, and `destroy`, and is the
- * command's result for the others, its arrays transferred rather than copied; the calling side
- * narrows it by the command the request named.
+ * `value` is absent for `restore`, `load`, `shift`, `adapt`, `evict`, `section`, and `destroy`, and
+ * is the command's result for the others, its arrays transferred rather than copied; the calling
+ * side narrows it by the command the request named.
  *
  * @example
  * ```ts
@@ -8480,6 +8550,23 @@ export interface BatchSchedulerInterface {
 	 * @param options - Optional scale override and abort signal
 	 */
 	adapt(adapter?: AdapterInterface, options?: AdaptOptions): Promise<void>
+	/**
+	 * Drops the adapter weights the scheduler's forward keeps resident for the named digests, between
+	 * iterations and without draining the active epoch.
+	 *
+	 * @remarks
+	 * Matches digests as `ForwardInterface.evict` states, and changes no active binding. Resolves
+	 * without work over a forward that leaves `evict` out, and rejects with the `DESTROYED` code after
+	 * `destroy`.
+	 *
+	 * @param digests - The digests of the adapters to drop
+	 *
+	 * @example
+	 * ```ts
+	 * await scheduler.evict?.([retired.digest])
+	 * ```
+	 */
+	evict?(digests: readonly Digest[]): Promise<void>
 	/**
 	 * Returns a point-in-time snapshot of queue, slot, paged KV, prefix cache, and epoch telemetry.
 	 *

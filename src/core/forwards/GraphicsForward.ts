@@ -26,6 +26,7 @@ import type {
 	DeviceLimits,
 	Digest,
 	EmbedCommand,
+	EvictCommand,
 	ExecutorContext,
 	ExpertPagerInterface,
 	GraphicsForwardOptions,
@@ -42,6 +43,7 @@ import type {
 	PassRotary,
 	PassSectionLayout,
 	PassStateLayout,
+	PassWrite,
 	PredictCommand,
 	PrefillResult,
 	PrefixesCommand,
@@ -94,6 +96,7 @@ import {
 	PASS_GEMM_TILE,
 	PASS_SELECT_LIMIT,
 	ROUND_ROWS,
+	UPLOAD_CHUNK,
 	VOCABULARY_STRIP,
 } from '../constants.js'
 import { InferError } from '../errors.js'
@@ -116,7 +119,6 @@ import {
 	buildPassBuffers,
 	buildPassSection,
 	buildPassValues,
-	buildPassWeights,
 	buildPoolPass,
 	buildRecurPass,
 	buildRotatePass,
@@ -160,6 +162,7 @@ import {
 	resolveArchitectureScales,
 	resolvePassBank,
 	resolvePassProgram,
+	streamPassWeights,
 	wrapWGSLError,
 	writeCacheRow,
 	writeSharedEmbedding,
@@ -283,6 +286,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						>
 				  }
 				| undefined
+			readonly members: readonly Digest[]
 			readonly bytes: number
 			readonly order: number
 			readonly epoch: number
@@ -713,11 +717,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			plan.table === undefined
 				? new Uint32Array(0)
 				: new Uint32Array(4 + 2 * Math.min(context.limit, FORWARD_CHUNK))
-		this.#upload = this.#uploadWeights(new Uint8Array(context.memory.buffer), input)
-		this.#tail = this.#upload.then(
-			() => undefined,
-			() => undefined,
-		)
 		const uniformAlignment = device.limits.minUniformBufferOffsetAlignment
 		const planned = planPasses(this.#input(1, 0, context.architecture.layers)).passes.length
 		const initialUniformBytes = Math.min(
@@ -736,6 +735,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			...(options.languages === undefined ? {} : { languages: options.languages }),
 			uniform: { size: initialUniformBytes },
 		})
+		const overlays: Array<readonly [name: string, buffer: GPUBuffer, bytes: Uint8Array]> = []
 		if (adapter !== undefined && adapterLayout !== undefined) {
 			const baseBytes = buildPassAdapter(adapter, context.limit, limits)
 			const fused = this.#buildFusedAdapterData(adapter, adapterLayout, baseBytes)
@@ -754,9 +754,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				)
 			}
 			const adapterBuffer = createPassBuffer(device, uploadBytes)
-			if (fused.bytes.byteLength > 0) {
-				device.queue.writeBuffer(adapterBuffer, 0, fused.bytes)
-			}
+			overlays.push(['adapter', adapterBuffer, fused.bytes])
 			this.#adapter = adapter
 			this.#adapterBuffer = adapterBuffer
 			this.#fusedAdapter = fused.meta
@@ -766,6 +764,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				this.#adapterPool.set(adapter.digest, {
 					buffer: adapterBuffer,
 					meta: fused.meta,
+					members: (adapter.members ?? []).map((member) => member.digest),
 					bytes: uploadBytes,
 					order: this.#adapterOrder,
 					epoch: this.#epoch,
@@ -786,11 +785,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		if (patch !== undefined && sectionLayout !== undefined) {
 			const sectionBuffer = createPassBuffer(device, sectionLayout.length)
-			device.queue.writeBuffer(sectionBuffer, 0, buildPassSection(patch, limits))
+			overlays.push(['section', sectionBuffer, buildPassSection(patch, limits)])
 			this.#patch = patch
 			this.#sectionBuffer = sectionBuffer
 			this.#sectionLayout = sectionLayout
 		}
+		// Every command waits on this upload, so none reads a buffer the constructor has yet to fill.
+		this.#upload = this.#fill(new Uint8Array(context.memory.buffer), input, overlays)
+		this.#tail = this.#upload.then(
+			() => undefined,
+			() => undefined,
+		)
 		if (weights.embedding.rows > 0) {
 			const [embOffset, embBufferIndex] = resolvePassBank(this.#banks, weights.embedding.offset)
 			const embBuffer = this.#weightBuffers[embBufferIndex - 1]
@@ -2417,14 +2422,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				},
 			)
 		}
-		if (!useVram) {
-			this.#writeDeltaState(state)
-		}
+		if (!useVram) await this.#writeCaches(this.#deltaWrites(state))
 		const hasReplay = count > 0 && delta !== undefined && this.#roundBuffer !== undefined
-		if (!hasReplay && !useVram) {
-			await this.#device.queue.onSubmittedWorkDone()
-			return
-		}
+		if (!hasReplay && !useVram) return
 		const deltaLayers = hasReplay
 			? this.#weights.blocks.flatMap((block, layer) => (block.mixer === 'delta' ? [layer] : []))
 			: []
@@ -2695,79 +2695,58 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	async #load(command: LoadCommand): Promise<void> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		this.#vramDelta = undefined
-		const { state } = command
+		await this.#writeCaches(this.#cacheWrites(command.state))
+	}
+
+	// Yields a saved state's writes to the cache buffers, encoding one block's keys or values at a time.
+	*#cacheWrites(state: CacheState): Generator<readonly [buffer: GPUBuffer, write: PassWrite]> {
+		for (const [index, block] of this.#attentionCaches().entries()) {
+			const buffer = this.#cacheBuffer(block)
+			const keys = this.#encodeCache(state.keys[index])
+			yield* GraphicsForward.#split(buffer, [
+				{ offset: block.offset + 4 * block.keys, bytes: keys },
+			])
+			const values = this.#encodeCache(state.values[index])
+			yield* GraphicsForward.#split(buffer, [
+				{ offset: block.offset + 4 * block.values, bytes: values },
+			])
+		}
+		if (state.delta !== undefined) yield* this.#deltaWrites(state.delta)
+	}
+
+	// Encodes one block's saved keys or values in the cache format, whole rows alone.
+	#encodeCache(values: Float32Array | undefined): Uint8Array {
+		if (values === undefined) return new Uint8Array(0)
+		if (this.#cacheFormat === 'F32') {
+			return new Uint8Array(values.buffer, values.byteOffset, values.byteLength)
+		}
 		const { groups, head } = this.#context.architecture
 		const span = groups * head
-		const rowBytes = computeCacheRowBytes(span, this.#cacheFormat)
-		const attnBlocks = this.#attentionCaches()
-		for (const [index, block] of attnBlocks.entries()) {
-			const k = state.keys[index]
-			if (k !== undefined && k.byteLength > 0) {
-				if (this.#cacheFormat === 'F32') {
-					this.#device.queue.writeBuffer(
-						this.#cacheBuffer(block),
-						block.offset + 4 * block.keys,
-						k.buffer,
-						k.byteOffset,
-						k.byteLength,
-					)
-				} else {
-					const kRows = Math.floor(k.length / span)
-					if (kRows > 0) {
-						const kPage: BatchPage = {
-							id: 0,
-							format: this.#cacheFormat,
-							block: kRows,
-							buffer: new ArrayBuffer(kRows * rowBytes),
-							stride: rowBytes,
-						}
-						for (let r = 0; r < kRows; r += 1) {
-							writeCacheRow(kPage, 0, false, r, k, r * span, span)
-						}
-						this.#device.queue.writeBuffer(
-							this.#cacheBuffer(block),
-							block.offset + 4 * block.keys,
-							kPage.buffer,
-						)
-					}
-				}
-			}
-			const v = state.values[index]
-			if (v !== undefined && v.byteLength > 0) {
-				if (this.#cacheFormat === 'F32') {
-					this.#device.queue.writeBuffer(
-						this.#cacheBuffer(block),
-						block.offset + 4 * block.values,
-						v.buffer,
-						v.byteOffset,
-						v.byteLength,
-					)
-				} else {
-					const vRows = Math.floor(v.length / span)
-					if (vRows > 0) {
-						const vPage: BatchPage = {
-							id: 0,
-							format: this.#cacheFormat,
-							block: vRows,
-							buffer: new ArrayBuffer(vRows * rowBytes),
-							stride: rowBytes,
-						}
-						for (let r = 0; r < vRows; r += 1) {
-							writeCacheRow(vPage, 0, false, r, v, r * span, span)
-						}
-						this.#device.queue.writeBuffer(
-							this.#cacheBuffer(block),
-							block.offset + 4 * block.values,
-							vPage.buffer,
-						)
-					}
-				}
-			}
+		const rows = Math.floor(values.length / span)
+		const stride = computeCacheRowBytes(span, this.#cacheFormat)
+		const page: BatchPage = {
+			id: 0,
+			format: this.#cacheFormat,
+			block: rows,
+			buffer: new ArrayBuffer(rows * stride),
+			stride,
 		}
-		if (state.delta !== undefined) {
-			this.#writeDeltaState(state.delta)
+		for (let row = 0; row < rows; row += 1) {
+			writeCacheRow(page, 0, false, row, values, row * span, span)
 		}
-		await this.#device.queue.onSubmittedWorkDone()
+		return new Uint8Array(page.buffer)
+	}
+
+	// Writes cache bytes through `#transfer` and refuses with DEVICE when the device refuses them.
+	async #writeCaches(
+		entries: Iterable<readonly [buffer: GPUBuffer, write: PassWrite]>,
+	): Promise<void> {
+		const refusal = await this.#transfer(entries)
+		if (refusal === undefined) return
+		throw new InferError(`The graphics device refused the cache state: ${refusal.error.message}`, {
+			code: 'DEVICE',
+			cause: refusal.error,
+		})
 	}
 
 	/**
@@ -3004,10 +2983,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				if (!this.#evictOldestInactiveAdapter()) break
 			}
 		}
-		const first = await this.#uploadAdapterBuffer(packed.bytes)
+		const first = await this.#uploadBuffer(uploadBytes, packed.bytes)
 		const uploaded =
 			!first.ok && first.oom && this.#evictOldestInactiveAdapter()
-				? await this.#uploadAdapterBuffer(packed.bytes)
+				? await this.#uploadBuffer(uploadBytes, packed.bytes)
 				: first
 		if (!uploaded.ok) {
 			throw new InferError(
@@ -3037,6 +3016,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#adapterPool.set(nextAdapter.digest, {
 				buffer: uploaded.buffer,
 				meta: packed.meta,
+				members: (nextAdapter.members ?? []).map((member) => member.digest),
 				bytes: uploadBytes,
 				order: this.#adapterOrder,
 				epoch: this.#epoch,
@@ -3050,9 +3030,38 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#invalidateDecodePlans()
 	}
 
-	// Uploads packed adapter bytes under error scopes, returning structured OOM status for retry.
-	async #uploadAdapterBuffer(
-		bytes: Uint8Array<ArrayBuffer>,
+	/**
+	 * Drops the pooled adapter buffers of the named digests, and of every composition that holds one
+	 * of them, after the commands before it settle.
+	 *
+	 * @remarks
+	 * Destroys an inactive match's buffer at once. The active adapter leaves the pool and keeps its
+	 * buffer until a later `adapt` replaces or clears it, so a generation in flight keeps its weights.
+	 * Every other pooled adapter stays resident with its cached plans.
+	 *
+	 * @param command - The digests of the adapters to drop
+	 */
+	async evict(command: EvictCommand): Promise<void> {
+		return this.#serialize(() => this.#evict(command))
+	}
+
+	// Runs `evict` once the commands before it settle.
+	async #evict(command: EvictCommand): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The graphics forward')
+		const digests = new Set(command.digests)
+		for (const [digest, entry] of Array.from(this.#adapterPool)) {
+			if (!digests.has(digest) && !entry.members.some((member) => digests.has(member))) continue
+			this.#adapterPool.delete(digest)
+			// `#adapt` and `#close` destroy an active buffer the pool no longer holds.
+			if (entry.buffer !== this.#adapterBuffer) entry.buffer.destroy()
+		}
+	}
+
+	// Creates a buffer of `size` bytes and fills it from its start, destroying it when the device refuses
+	// either step and reporting whether memory ran out, so a caller can evict and retry.
+	async #uploadBuffer(
+		size: number,
+		bytes: Uint8Array,
 	): Promise<
 		| { readonly ok: true; readonly buffer: GPUBuffer }
 		| { readonly ok: false; readonly oom: boolean; readonly error: GPUError }
@@ -3060,17 +3069,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const device = this.#device
 		device.pushErrorScope('out-of-memory')
 		device.pushErrorScope('validation')
-		const buffer = createPassBuffer(device, Math.max(16, bytes.byteLength))
-		if (bytes.byteLength > 0) device.queue.writeBuffer(buffer, 0, bytes)
-		await device.queue.onSubmittedWorkDone()
-		const invalid = await device.popErrorScope()
-		const exhausted = await device.popErrorScope()
+		const buffer = createPassBuffer(device, size)
+		const [invalid, exhausted] = await Promise.all([device.popErrorScope(), device.popErrorScope()])
 		const error = invalid ?? exhausted
-		if (error !== null) {
-			buffer.destroy()
-			return { ok: false, oom: invalid === null && exhausted !== null, error }
-		}
-		return { ok: true, buffer }
+		const refusal =
+			error === null
+				? await this.#transfer(GraphicsForward.#split(buffer, [{ offset: 0, bytes }]))
+				: { oom: invalid === null, error }
+		if (refusal === undefined) return { ok: true, buffer }
+		buffer.destroy()
+		return { ok: false, ...refusal }
 	}
 
 	// Persists the active pooled adapter's cached decode plans before swapping away.
@@ -3182,24 +3190,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				},
 			)
 		}
-		const device = this.#device
-		device.pushErrorScope('out-of-memory')
-		device.pushErrorScope('validation')
-		const buffer = createPassBuffer(device, layout.length)
-		device.queue.writeBuffer(buffer, 0, buildPassSection(command.patch, this.#limits))
-		await device.queue.onSubmittedWorkDone()
-		const invalid = await device.popErrorScope()
-		const exhausted = await device.popErrorScope()
-		const error = invalid ?? exhausted
-		if (error !== null) {
-			buffer.destroy()
-			throw new InferError(`The graphics device refused the section weights: ${error.message}`, {
-				code: 'DEVICE',
-				cause: error,
-			})
+		const uploaded = await this.#uploadBuffer(
+			layout.length,
+			buildPassSection(command.patch, this.#limits),
+		)
+		if (!uploaded.ok) {
+			throw new InferError(
+				`The graphics device refused the section weights: ${uploaded.error.message}`,
+				{ code: 'DEVICE', cause: uploaded.error },
+			)
 		}
 		this.#sectionBuffer?.destroy()
-		this.#sectionBuffer = buffer
+		this.#sectionBuffer = uploaded.buffer
 		this.#sectionLayout = layout
 		this.#patch = command.patch
 		this.#clearBatchSlots()
@@ -4317,43 +4319,94 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
-	// Streams weight banks into GPU buffers in <= 64 MiB chunks with per-bank error scopes and sync.
-	async #uploadWeights(rawMemory: Uint8Array, uploadInput: PassPlanInput): Promise<void> {
-		const chunkLimit = 64 * 1024 * 1024
-		const scoped =
-			typeof this.#device.pushErrorScope === 'function' &&
-			typeof this.#device.popErrorScope === 'function'
-		const syncQueue = typeof this.#device.queue.onSubmittedWorkDone === 'function'
-		for (const [bankIndex, bank] of this.#banks.entries()) {
+	// Fills the buffers the constructor made: every weight bank, then the first adapter and section.
+	async #fill(
+		memory: Uint8Array,
+		input: PassPlanInput,
+		overlays: ReadonlyArray<readonly [name: string, buffer: GPUBuffer, bytes: Uint8Array]>,
+	): Promise<void> {
+		for (const [index, bank] of this.#banks.entries()) {
 			if (this.#destroyed) return
-			const buffer = this.#weightBuffers[bankIndex]
+			const buffer = this.#weightBuffers[index]
 			if (buffer === undefined) continue
-			if (scoped) {
-				this.#device.pushErrorScope('out-of-memory')
-				this.#device.pushErrorScope('validation')
-			}
-			buildPassWeights(rawMemory, uploadInput, {
-				bank,
-				chunk: chunkLimit,
-				write: (offset, data, start, length) => {
-					this.#device.queue.writeBuffer(buffer, offset, data, start, length)
-				},
-			})
-			const invalidScope = scoped ? this.#device.popErrorScope() : undefined
-			const exhaustedScope = scoped ? this.#device.popErrorScope() : undefined
-			if (syncQueue) await this.#device.queue.onSubmittedWorkDone()
-			if (invalidScope !== undefined && exhaustedScope !== undefined) {
-				const invalid = await invalidScope
-				const exhausted = await exhaustedScope
-				const error = invalid ?? exhausted
-				if (error !== null) {
-					throw new InferError(
-						`The graphics device refused weight bank ${bankIndex}: ${error.message}`,
-						{ code: 'DEVICE', cause: error },
-					)
-				}
+			const refusal = await this.#transfer(
+				GraphicsForward.#split(buffer, streamPassWeights(memory, input, bank)),
+			)
+			if (refusal === undefined) continue
+			throw new InferError(
+				`The graphics device refused weight bank ${index}: ${refusal.error.message}`,
+				{ code: 'DEVICE', cause: refusal.error },
+			)
+		}
+		for (const [name, buffer, bytes] of overlays) {
+			if (this.#destroyed) return
+			const refusal = await this.#transfer(GraphicsForward.#split(buffer, [{ offset: 0, bytes }]))
+			if (refusal === undefined) continue
+			throw new InferError(
+				`The graphics device refused the ${name} weights: ${refusal.error.message}`,
+				{ code: 'DEVICE', cause: refusal.error },
+			)
+		}
+	}
+
+	// Aims each write at `buffer`, cut into pieces of at most `UPLOAD_CHUNK` bytes.
+	static *#split(
+		buffer: GPUBuffer,
+		writes: Iterable<PassWrite>,
+	): Generator<readonly [buffer: GPUBuffer, write: PassWrite]> {
+		for (const { offset, bytes } of writes) {
+			for (let at = 0; at < bytes.byteLength; at += UPLOAD_CHUNK) {
+				yield [buffer, { offset: offset + at, bytes: bytes.subarray(at, at + UPLOAD_CHUNK) }]
 			}
 		}
+	}
+
+	// Applies the writes in order and waits for the device before each `UPLOAD_CHUNK` of bytes would
+	// pass, so the device's staging memory stays bounded. Returns the first refusal, and stops where
+	// the forward is destroyed.
+	async #transfer(
+		entries: Iterable<readonly [buffer: GPUBuffer, write: PassWrite]>,
+	): Promise<{ readonly oom: boolean; readonly error: GPUError } | undefined> {
+		const segment: Array<readonly [buffer: GPUBuffer, write: PassWrite]> = []
+		const cursor = { bytes: 0 }
+		for (const entry of entries) {
+			const size = entry[1].bytes.byteLength
+			if (segment.length > 0 && cursor.bytes + size > UPLOAD_CHUNK) {
+				const refusal = await this.#flush(segment)
+				if (refusal !== undefined || this.#destroyed) return refusal
+				segment.length = 0
+				cursor.bytes = 0
+			}
+			segment.push(entry)
+			cursor.bytes += size
+		}
+		return segment.length === 0 ? undefined : this.#flush(segment)
+	}
+
+	// Queues one segment of writes and waits for the device to take them. The error scopes open and
+	// close with no await between, because every caller of the device shares one scope stack.
+	async #flush(
+		segment: ReadonlyArray<readonly [buffer: GPUBuffer, write: PassWrite]>,
+	): Promise<{ readonly oom: boolean; readonly error: GPUError } | undefined> {
+		const device = this.#device
+		const scoped =
+			typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function'
+		if (scoped) {
+			device.pushErrorScope('out-of-memory')
+			device.pushErrorScope('validation')
+		}
+		for (const [buffer, { offset, bytes }] of segment) {
+			device.queue.writeBuffer(buffer, offset, bytes)
+		}
+		const scopes = scoped ? [device.popErrorScope(), device.popErrorScope()] : []
+		const [[invalid = null, exhausted = null]] = await Promise.all([
+			Promise.all(scopes),
+			typeof device.queue.onSubmittedWorkDone === 'function'
+				? device.queue.onSubmittedWorkDone()
+				: undefined,
+		])
+		const error = invalid ?? exhausted
+		return error === null ? undefined : { oom: invalid === null, error }
 	}
 
 	// Builds the planner's input for `count` rows into cache rows `past` onward through `depth` blocks.
@@ -4922,30 +4975,21 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return buffer
 	}
 
-	// Writes a `DeltaState`'s windows and matrices back into the delta blocks' cache slices.
-	#writeDeltaState(state: DeltaState): void {
-		const blocks = this.#deltaCaches()
-		for (const [index, block] of blocks.entries()) {
-			const win = state.windows[index]
-			if (win !== undefined && win.byteLength > 0) {
-				this.#device.queue.writeBuffer(
-					this.#cacheBuffer(block),
-					block.offset + 4 * block.window,
-					win.buffer,
-					win.byteOffset,
-					win.byteLength,
-				)
-			}
-			const mat = state.matrices[index]
-			if (mat !== undefined && mat.byteLength > 0) {
-				this.#device.queue.writeBuffer(
-					this.#cacheBuffer(block),
-					block.offset + 4 * block.matrix,
-					mat.buffer,
-					mat.byteOffset,
-					mat.byteLength,
-				)
-			}
+	// Yields a `DeltaState`'s windows and matrices as writes to the delta blocks' cache slices.
+	*#deltaWrites(state: DeltaState): Generator<readonly [buffer: GPUBuffer, write: PassWrite]> {
+		for (const [index, block] of this.#deltaCaches().entries()) {
+			const window = state.windows[index] ?? new Float32Array(0)
+			const matrix = state.matrices[index] ?? new Float32Array(0)
+			yield* GraphicsForward.#split(this.#cacheBuffer(block), [
+				{
+					offset: block.offset + 4 * block.window,
+					bytes: new Uint8Array(window.buffer, window.byteOffset, window.byteLength),
+				},
+				{
+					offset: block.offset + 4 * block.matrix,
+					bytes: new Uint8Array(matrix.buffer, matrix.byteOffset, matrix.byteLength),
+				},
+			])
 		}
 	}
 
@@ -5402,7 +5446,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	#buildFusedAdapterData(
 		adapter: AdapterInterface,
 		baseLayout: PassAdapterLayout,
-		baseBytes: Uint8Array,
+		baseBytes: Uint8Array<ArrayBuffer>,
 	): {
 		readonly bytes: Uint8Array<ArrayBuffer>
 		readonly meta:
@@ -5420,9 +5464,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			  }
 			| undefined
 	} {
-		if (this.#context.strict) {
-			return { bytes: new Uint8Array(baseBytes), meta: undefined }
-		}
+		if (this.#context.strict) return { bytes: baseBytes, meta: undefined }
 		const alignment = this.#limits.alignment
 		const layers = new Set(adapter.pairs.map((pair) => pair.layer))
 		const targetGroups: ReadonlyArray<readonly AdapterTarget[]> = [
@@ -5437,7 +5479,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				readonly downWord: number
 				readonly rank: number
 				readonly columns: number
-				readonly down: Float32Array
 			}>
 			readonly totalRank: number
 			readonly offsets: ReadonlyMap<number, number>
@@ -5451,7 +5492,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					readonly downWord: number
 					readonly rank: number
 					readonly columns: number
-					readonly down: Float32Array
 				}> = []
 				for (const target of targets) {
 					const index = adapter.pairs.findIndex((p) => p.layer === layer && p.target === target)
@@ -5462,7 +5502,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							downWord: offsets.down / 4,
 							rank: pair.rank,
 							columns: pair.columns,
-							down: pair.down,
 						})
 					}
 				}
@@ -5492,7 +5531,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const scratchOffset = alignOffset(cursor.bytes, alignment)
 		const totalLength = alignOffset(scratchOffset + 4 * active * rankCap.max, alignment)
 		if (totalLength > this.#limits.buffer || totalLength > this.#limits.binding) {
-			return { bytes: new Uint8Array(baseBytes), meta: undefined }
+			return { bytes: baseBytes, meta: undefined }
 		}
 		const bytes = new Uint8Array(totalLength)
 		bytes.set(baseBytes, 0)
@@ -5507,11 +5546,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		for (const spec of stackedSpecs) {
 			const writePos = { off: spec.byteOffset }
 			for (const member of spec.pairs) {
-				const slice = new Uint8Array(
-					member.down.buffer,
-					member.down.byteOffset,
-					member.down.byteLength,
-				)
+				// Copies the packed `down` weights, because reading the pair can rebuild them.
+				const from = 4 * member.downWord
+				const slice = baseBytes.subarray(from, from + 4 * member.rank * member.columns)
 				bytes.set(slice, writePos.off)
 				writePos.off += slice.byteLength
 			}

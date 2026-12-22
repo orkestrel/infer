@@ -51,7 +51,7 @@ describe('Adapter', () => {
 		expect(Object.is(zero.scale, 0)).toBe(true)
 	})
 
-	it('returns a scaled immutable view sharing exact down and up weight arrays with zero copy', () => {
+	it('returns a scaled immutable view sharing the pairs with zero copy', () => {
 		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'ffn_gate')
 		const adapter = new Adapter({
 			digest: DIGEST,
@@ -67,9 +67,52 @@ describe('Adapter', () => {
 		expect(scaled.digest).toBe(adapter.digest)
 		expect(scaled.base).toBe(adapter.base)
 		expect(scaled.pairs).toBe(adapter.pairs)
-		expect(scaled.pairs[0]?.down).toBe(adapter.pairs[0]?.down)
-		expect(scaled.pairs[0]?.up).toBe(adapter.pairs[0]?.up)
+		expect(scaled.pairs[0]?.down).toStrictEqual(pair.down)
+		expect(scaled.pairs[0]?.up).toStrictEqual(pair.up)
 		expect(Object.is(adapter.scaled(-0).scale, 0)).toBe(true)
+	})
+
+	it('packs every finite BF16 value without a bit of loss and keeps no reference to the array', () => {
+		// Every 16-bit pattern whose exponent is not all ones, both zeros and subnormals included.
+		const patterns = Uint32Array.from({ length: 2 ** 16 }, (_, high) => high << 16).filter(
+			(bits) => (bits & 0x7f80_0000) !== 0x7f80_0000,
+		)
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const rank = Math.floor(patterns.length / pair.columns)
+		const buffer = new ArrayBuffer(4 * (rank * pair.columns + 1))
+		const down = new Float32Array(buffer, 4)
+		new Uint32Array(buffer, 4).set(patterns.subarray(0, down.length))
+		const expected = new Uint32Array(buffer.slice(4))
+		expect(expected).toHaveLength(patterns.length)
+		const adapter = new Adapter({
+			digest: DIGEST,
+			family: 'llama',
+			alpha: 4,
+			pairs: [{ ...pair, rank, down, up: new Float32Array(rank * pair.rows) }],
+		})
+		down.fill(7)
+		const held = adapter.pairs[0]?.down ?? new Float32Array(0)
+		expect(new Uint32Array(held.buffer, held.byteOffset, held.length)).toStrictEqual(expected)
+		expect(adapter.pairs[0]?.down).not.toBe(held)
+		expect(Object.keys(adapter.pairs[0] ?? {}).toSorted()).toStrictEqual(
+			Object.keys(pair).toSorted(),
+		)
+	})
+
+	it('keeps an array with one value BF16 cannot hold as given, each array on its own', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const up = pair.up.slice()
+		up[up.length - 1] = 0.1
+		const adapter = new Adapter({
+			digest: DIGEST,
+			family: 'llama',
+			alpha: 4,
+			pairs: [{ ...pair, up }],
+		})
+		expect(adapter.pairs[0]?.up).toBe(up)
+		expect(adapter.scaled(2).pairs[0]?.up).toBe(up)
+		expect(adapter.pairs[0]?.down).not.toBe(pair.down)
+		expect(adapter.pairs[0]?.down).toStrictEqual(pair.down)
 	})
 
 	it('refuses invalid constructor options with ARGUMENT', () => {
@@ -203,10 +246,10 @@ describe('Adapter', () => {
 			{ digest: DIGEST, scale: 0.5 },
 			{ digest: DIGEST_B, scale: 1.5 },
 		])
-		// Disjoint ffn_gate pair keeps zero-copy weight array references with scaled alpha.
+		// The disjoint ffn_gate pair reads its member's weights with a scaled alpha.
 		const mergedDisjoint = ab?.pairs.find((item) => item.target === 'ffn_gate')
-		expect(mergedDisjoint?.down).toBe(pairDisjoint.down)
-		expect(mergedDisjoint?.up).toBe(pairDisjoint.up)
+		expect(mergedDisjoint?.down).toStrictEqual(pairDisjoint.down)
+		expect(mergedDisjoint?.up).toStrictEqual(pairDisjoint.up)
 		expect(mergedDisjoint?.alpha).toBe(pairDisjoint.alpha * 1.5)
 		// Touched attn_q pair concatenates ranks (2 + 2 = 4) and matches sum of individual linear deltas.
 		const mergedTouched = ab?.pairs.find((item) => item.target === 'attn_q')

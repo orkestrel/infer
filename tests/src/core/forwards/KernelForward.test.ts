@@ -11,6 +11,7 @@ import {
 	Adapter,
 	Backbone,
 	biasLogits,
+	buildAdapterSum,
 	compileKernel,
 	computeCachePageBytes,
 	computeCacheRowBytes,
@@ -46,6 +47,7 @@ import {
 	computeRelativeError,
 	createBackboneOptions,
 	createBatchSchedulerFixture,
+	createRecordingAdapter,
 	createRecordingExecutor,
 	createRecordingExpertPager,
 	createRecordingForward,
@@ -744,6 +746,58 @@ describe('KernelForward', () => {
 				requireValue(full.states[0], 'the first cold row'),
 			),
 		).toBe(false)
+	})
+
+	it("reads each adapter weight a single time at the bind, none per forward or rescale, and matches the summed adapters' plain weights", async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const settings = {
+			digest: 'd'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11),
+				buildAdapterPair(TINY_ARCHITECTURE, 2, 'ffn_down', 2, 4, 17),
+			],
+		} as const
+		const { adapter, reads } = createRecordingAdapter(settings)
+		const once = ['attn_q.down', 'attn_q.up', 'ffn_down.down', 'ffn_down.up']
+		const command = { sequence: TOKENS, past: 0, check: stageNothing }
+		const forward = new KernelForward({ ...pickKernelForwardOptions(options), adapter })
+		expect(reads.calls.flat().toSorted()).toStrictEqual(once)
+		const bound = await forward.predict(command)
+		await forward.predict(command)
+		await forward.adapt({ adapter, scale: 0.5 })
+		const halved = await forward.predict(command)
+		await forward.adapt({ adapter, scale: 1 })
+		expect(matchesBits(await forward.predict(command), bound)).toBe(true)
+		expect(reads.count).toBe(once.length)
+		await forward.adapt({})
+		await forward.adapt({ adapter })
+		expect(reads.count).toBe(2 * once.length)
+
+		const plain = new Adapter({ ...settings, scale: 0.5 })
+		await forward.adapt({ adapter: plain })
+		expect(matchesBits(await forward.predict(command), halved)).toBe(true)
+
+		// A composition binds the same bits as an adapter that holds its concatenated weights.
+		const other = new Adapter({
+			...settings,
+			digest: 'e'.repeat(64),
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 3, 6, 29)],
+		})
+		const sum = requireValue(buildAdapterSum([plain, other]), 'the composition')
+		await forward.adapt({ adapter: sum })
+		const summed = await forward.predict(command)
+		await forward.adapt({
+			adapter: new Adapter({
+				...settings,
+				alpha: 1,
+				pairs: sum.pairs.map((pair) => ({ ...pair })),
+			}),
+		})
+		expect(matchesBits(await forward.predict(command), summed)).toBe(true)
+		expect(matchesBits(summed, halved)).toBe(false)
 	})
 
 	it('applies ffn_gate, ffn_up, and ffn_down LoRA updates, preserves base weights, is bit-equal at scale 0, and keeps verify/restore parity on adapted hybrid delta blocks', async () => {

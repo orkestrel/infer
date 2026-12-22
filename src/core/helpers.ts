@@ -43,7 +43,6 @@ import {
 import type {
 	ActivateCommand,
 	AdapterInterface,
-	AdapterMember,
 	AdapterOptions,
 	AdapterPair,
 	AdapterTarget,
@@ -175,6 +174,7 @@ import type {
 	PassSectionLayout,
 	PassSelection,
 	PassStateLayout,
+	PassWrite,
 	PromptPart,
 	QuantizationFormat,
 	QuantizationRecipe,
@@ -370,6 +370,7 @@ import {
 	DIFFUSER_BUFFERS,
 	TOKEN_TYPES,
 	END_TOKEN_NAMES,
+	UPLOAD_CHUNK,
 	UTF8_ENCODER,
 	ATTEND_LOCALS,
 	ATTEND_TILE,
@@ -459,7 +460,7 @@ import {
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
-import { Adapter } from './adapters/Adapter.js'
+import { AdapterSum } from './adapters/AdapterSum.js'
 import { parseGoFloat, parseGoInteger } from './parsers.js'
 import {
 	isAbsent,
@@ -23862,7 +23863,9 @@ export function readSharedEmbedding(owner: object): SharedEmbedding | undefined 
  *
  * @remarks
  * Each owner accepts at most one registration for its lifetime, keeping the bound handle immutable
- * across concurrent drafters.
+ * across concurrent drafters. `createBackbone` also binds a handle to the `ExecutorContext` of a
+ * load whose forward reads its weights from a device alone, and a `Backbone` constructed over that
+ * context keeps no reference to its memory and takes the handle's embedding.
  *
  * @param owner - The backbone or forward object that owns the resident embedding
  * @param entry - The readonly shared embedding handle to bind
@@ -29659,22 +29662,18 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 
 /**
  * Builds the bytes of a pass plan's weights buffer from the kernel memory's: its weights, each `Q8_0`
- * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block; or
- * streams one `PassBank` in 4-byte-aligned chunks when `stream` is given.
+ * run repacked by `repackQ8_0Run`, then the rotary table where the base runs an attention block.
  *
  * @remarks
  * A stacked `Q8_0` expert tensor repacks expert by expert, each `stride`-byte slice on its own, so
  * every expert's codes open its slice and its half scales follow its codes.
  * Every weight keeps its byte offset from the memory's `weights` byte, so a `WeightLayout` offset
  * less that byte counts the buffer's bytes. The table, `computeRotaryImage`'s values, starts at
- * `computePassTable`. When `stream` is supplied, emits `stream.bank`'s raw bytes and coalesced
- * 4-byte-aligned repacked `Q8_0` slices through `stream.write` in chunks of at most `stream.chunk`
- * bytes (default 64 MiB) without allocating a full-model staging buffer, and returns an empty array.
+ * `computePassTable`. `streamPassWeights` yields the same weights without the full copy.
  *
  * @param memory - The kernel memory's bytes, its weights in place
  * @param input - The plan's input
- * @param stream - Optional single-bank streaming sink `{ bank, chunk?, write }`
- * @returns A fresh array of the buffer's bytes, or an empty array when `stream` is provided
+ * @returns A fresh array of the buffer's bytes
  *
  * @example
  * ```ts
@@ -29684,13 +29683,53 @@ export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 export function buildPassWeights(
 	memory: Uint8Array,
 	input: PassPlanInput,
-	stream?: {
-		readonly bank: PassBank
-		readonly chunk?: number
-		readonly write: (offset: number, data: Uint8Array, start?: number, length?: number) => void
-	},
 ): Uint8Array<ArrayBuffer> {
 	const { architecture, weights, limit } = input
+	const start = computeMemoryLayout(architecture, limit).weights
+	const table = computePassTable(input)
+	const attention = weights.blocks.some((block) => block.mixer === 'attention')
+	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
+	const bytes = new Uint8Array(table + image.byteLength)
+	const bank: PassBank = { start, end: weights.length }
+	for (const write of streamPassWeights(memory, input, bank)) {
+		bytes.set(write.bytes.subarray(0, table - write.offset), write.offset)
+	}
+	bytes.set(new Uint8Array(image.buffer), table)
+	return bytes
+}
+
+/**
+ * Yields the writes that fill one weight bank's device buffer from the kernel memory: the bank's
+ * bytes in place, then each `Q8_0` run of it repacked by `repackQ8_0Run`.
+ *
+ * @remarks
+ * Each write counts its offset from the bank's start. The offset and the byte count are multiples of
+ * 4, so the last write can carry up to 3 zero bytes past the bank's end, and `Q8_0` slices that
+ * share a 4-byte word repack together. A repacked write covers bytes an earlier write placed, so a
+ * caller applies the writes in order. A stacked `Q8_0` expert tensor repacks expert by expert. The
+ * rotary table is not part of a bank.
+ *
+ * @param memory - The kernel memory's bytes, its weights in place
+ * @param input - The plan's input
+ * @param bank - The window of the memory to write
+ * @param chunk - The most bytes one write carries, taken down to a multiple of 4 and at least 4.
+ * Default: `UPLOAD_CHUNK`
+ * @returns A generator of the writes, in order
+ *
+ * @example
+ * ```ts
+ * for (const { offset, bytes } of streamPassWeights(memory, input, bank)) {
+ * 	device.queue.writeBuffer(buffer, offset, bytes)
+ * }
+ * ```
+ */
+export function* streamPassWeights(
+	memory: Uint8Array,
+	input: PassPlanInput,
+	bank: PassBank,
+	chunk = UPLOAD_CHUNK,
+): Generator<PassWrite> {
+	const { architecture, weights } = input
 	const { dimension, queries, head, width, delta } = architecture
 	const inner = (delta?.values ?? 0) * (delta?.head ?? 0)
 	const runs: ReadonlyArray<readonly [run: MatrixLayout, columns: number]> = [
@@ -29722,97 +29761,53 @@ export function buildPassWeights(
 						),
 		),
 	]
-	if (stream !== undefined) {
-		const { bank, write } = stream
-		const rawChunk = stream.chunk ?? 64 * 1024 * 1024
-		const chunk = Math.max(4, rawChunk - (rawChunk % 4))
-		for (let cursor = bank.start; cursor < bank.end; cursor += chunk) {
-			const end = Math.min(bank.end, cursor + chunk)
-			const span = end - cursor
-			if (span % 4 === 0) {
-				write(cursor - bank.start, memory, cursor, span)
-			} else {
-				const aligned = alignOffset(span, 4)
-				const tail = new Uint8Array(aligned)
-				tail.set(memory.subarray(cursor, end))
-				write(cursor - bank.start, tail, 0, aligned)
-			}
+	const step = Math.max(4, chunk - (chunk % 4))
+	for (let cursor = bank.start; cursor < bank.end; cursor += step) {
+		const span = memory.subarray(cursor, Math.min(bank.end, cursor + step))
+		yield {
+			offset: cursor - bank.start,
+			bytes:
+				span.length % 4 === 0 ? span : joinBytes([span, new Uint8Array(4 - (span.length % 4))]),
 		}
-		const inBank = slices
-			.filter(([offset, size]) => size > 0 && offset >= bank.start && offset + size <= bank.end)
-			.toSorted(([left], [right]) => left - right)
-		// Coalesce Q8_0 slices sharing a 4-byte word (such as odd-stride MoE experts where
-		// stride % 4 === 2) so every write stays 4-byte aligned in offset and length without clobbering
-		// neighboring repacked bytes.
-		const groups = inBank.reduce<
-			ReadonlyArray<{
-				readonly alignedStart: number
-				readonly alignedEnd: number
-				readonly items: ReadonlyArray<readonly [offset: number, size: number]>
-			}>
-		>((acc, item) => {
-			const [offset, size] = item
-			const localStart = offset - bank.start
-			const alignedStart = localStart - (localStart % 4)
-			const alignedEnd = alignOffset(localStart + size, 4)
-			const previous = acc.at(-1)
-			if (previous !== undefined && alignedStart < previous.alignedEnd) {
-				return [
-					...acc.slice(0, -1),
-					{
-						alignedStart: previous.alignedStart,
-						alignedEnd: Math.max(previous.alignedEnd, alignedEnd),
-						items: [...previous.items, item],
-					},
-				]
-			}
-			return [...acc, { alignedStart, alignedEnd, items: [item] }]
-		}, [])
-		for (const group of groups) {
-			const { alignedStart, alignedEnd, items } = group
-			const single = items.length === 1 ? items[0] : undefined
-			if (
-				single !== undefined &&
-				single[0] - bank.start === alignedStart &&
-				single[1] === alignedEnd - alignedStart
-			) {
-				const [offset, size] = single
-				const repacked = repackQ8_0Run(memory.subarray(offset, offset + size))
-				for (let pos = 0; pos < repacked.byteLength; pos += chunk) {
-					const len = Math.min(chunk, repacked.byteLength - pos)
-					write(alignedStart + pos, repacked, pos, len)
-				}
-				continue
-			}
-			const staged = new Uint8Array(alignedEnd - alignedStart)
-			const rawEnd = Math.min(bank.end, bank.start + alignedEnd)
-			if (rawEnd > bank.start + alignedStart) {
-				staged.set(memory.subarray(bank.start + alignedStart, rawEnd), 0)
-			}
+	}
+	const banked = slices
+		.filter(([offset, size]) => size > 0 && offset >= bank.start && offset + size <= bank.end)
+		.toSorted(([left], [right]) => left - right)
+	// `Q8_0` slices that share a 4-byte word, such as experts whose stride is not a multiple of 4,
+	// group into one write, so no write clobbers a neighbor's repacked bytes.
+	const groups: Array<{
+		readonly start: number
+		end: number
+		readonly items: Array<readonly [offset: number, size: number]>
+	}> = []
+	for (const item of banked) {
+		const local = item[0] - bank.start
+		const start = local - (local % 4)
+		const end = alignOffset(local + item[1], 4)
+		const previous = groups.at(-1)
+		if (previous !== undefined && start < previous.end) {
+			previous.end = Math.max(previous.end, end)
+			previous.items.push(item)
+		} else {
+			groups.push({ start, end, items: [item] })
+		}
+	}
+	for (const { start, end, items } of groups) {
+		const from = bank.start + start
+		const window = memory.subarray(from, Math.min(bank.end, bank.start + end))
+		// A single slice that fills its words needs no staging copy beside the repacked one.
+		const whole = items.length === 1 && items[0]?.[0] === from && items[0][1] === end - start
+		const staged = whole ? repackQ8_0Run(window) : new Uint8Array(end - start)
+		if (!whole) {
+			staged.set(window)
 			for (const [offset, size] of items) {
-				staged.set(
-					repackQ8_0Run(memory.subarray(offset, offset + size)),
-					offset - bank.start - alignedStart,
-				)
-			}
-			for (let pos = 0; pos < staged.byteLength; pos += chunk) {
-				const len = Math.min(chunk, staged.byteLength - pos)
-				write(alignedStart + pos, staged, pos, len)
+				staged.set(repackQ8_0Run(memory.subarray(offset, offset + size)), offset - from)
 			}
 		}
-		return new Uint8Array(0)
+		for (let at = 0; at < staged.length; at += step) {
+			yield { offset: start + at, bytes: staged.subarray(at, at + step) }
+		}
 	}
-	const base = computeMemoryLayout(architecture, limit).weights
-	const table = computePassTable(input)
-	const attention = weights.blocks.some((block) => block.mixer === 'attention')
-	const image = attention ? computeRotaryImage(architecture, limit) : new Float32Array(0)
-	const bytes = new Uint8Array(table + image.byteLength)
-	bytes.set(memory.subarray(base, weights.length))
-	for (const [offset, size] of slices) {
-		bytes.set(repackQ8_0Run(memory.subarray(offset, offset + size)), offset - base)
-	}
-	bytes.set(new Uint8Array(image.buffer), table)
-	return bytes
 }
 
 /**
@@ -29823,6 +29818,7 @@ export function buildPassWeights(
  * Places the `h` scratch region at byte 0 with room for `Math.min(limit, FORWARD_CHUNK) * maxRank`
  * single-precision values, then places each pair's `down` (`[rank, columns]`) and `up`
  * (`[rows, rank]`) matrices in `adapter.pairs` order, every region aligned to `alignment` bytes.
+ * Sizes each matrix from the pair's dimensions and reads no weight array.
  *
  * @param adapter - The LoRA adapter whose pairs buffer 2 holds
  * @param limit - The backbone's state limit in rows
@@ -29844,10 +29840,10 @@ export function computePassAdapterLayout(
 	const active = Math.min(limit, FORWARD_CHUNK)
 	const scratchBytes = alignOffset(Math.max(16, 4 * active * maxRank), alignment)
 	const spans = adapter.pairs.map(
-		(pair) =>
+		({ columns, rows, rank, experts = 1 }) =>
 			[
-				alignOffset(pair.down.byteLength, alignment),
-				alignOffset(pair.up.byteLength, alignment),
+				alignOffset(4 * experts * rank * columns, alignment),
+				alignOffset(4 * experts * rows * rank, alignment),
 			] as const,
 	)
 	const pairs = spans.map(([downSpan], index): PassAdapterPair => {
@@ -29892,11 +29888,9 @@ export function buildPassAdapter(
 	for (const [index, pair] of adapter.pairs.entries()) {
 		const offsets = layout.pairs[index]
 		if (offsets === undefined) continue
-		bytes.set(
-			new Uint8Array(pair.down.buffer, pair.down.byteOffset, pair.down.byteLength),
-			offsets.down,
-		)
-		bytes.set(new Uint8Array(pair.up.buffer, pair.up.byteOffset, pair.up.byteLength), offsets.up)
+		const { down, up } = pair
+		bytes.set(new Uint8Array(down.buffer, down.byteOffset, down.byteLength), offsets.down)
+		bytes.set(new Uint8Array(up.buffer, up.byteOffset, up.byteLength), offsets.up)
 	}
 	return bytes
 }
@@ -33165,19 +33159,16 @@ export function checkAdapterBinding(
  * equals the weighted sum of its active members.
  *
  * @remarks
- * Validates every input adapter before stripping zero-scale entries. Refuses non-array inputs,
- * invalid adapter options, non-finite or negative scales, and repeated adapter digests with the
- * `ARGUMENT` code; mismatched families, conflicting defined `base` digests, and mismatched
- * `(columns, rows)` shapes on a shared `(layer, target)` coordinate with the `BINDING` code; and
- * any pair carrying `experts` with the `UNSUPPORTED` code.
+ * Validates every input adapter, the zero-scale ones too. Returns `undefined` when no adapter is
+ * active, the sole active adapter itself when one is, and an `AdapterSum` otherwise, which reads its
+ * weights from its members and copies none. The order of `adapters` changes neither the digest nor
+ * the pairs.
  *
- * Returns `undefined` when empty or all zero-scale, and returns the sole remaining adapter
- * zero-copy when one active adapter remains. With two or more active adapters, sorts members
- * lexicographically by `digest`, hashes `'orkestrel.compose.v1\0'` together with `family`, `base`,
- * and each sorted `(digest, float64LE(scale))` through `updateSHA256` and `finishSHA256`, shares
- * single-touched target arrays zero-copy with `alpha = pair.alpha * member.scale`, and concatenates
- * multi-touched targets across rank with `rank = sum(r_k)` and `alpha = rank`. The returned adapter
- * carries `scale = 1`, `alpha = 1`, and its sorted `members`.
+ * Thrown with the `ARGUMENT` code for a value that is not an array of adapters, a negative or
+ * non-finite scale, a repeated digest, or two or more active adapters whose highest pair ranks total
+ * more than `ADAPTER_RANK_LIMIT`; with the `BINDING` code for mismatched families, conflicting base
+ * digests, or mismatched shapes on one target; and with the `UNSUPPORTED` code for a pair carrying
+ * `experts`.
  *
  * @param adapters - The LoRA adapters to sum
  * @returns The canonical composed adapter, the sole active adapter, or undefined when all zero
@@ -33191,232 +33182,9 @@ export function checkAdapterBinding(
 export function buildAdapterSum(
 	adapters: readonly AdapterInterface[],
 ): AdapterInterface | undefined {
-	if (!isArray(adapters)) {
-		throw new InferError('Composing adapters requires an array of adapters.', {
-			code: 'ARGUMENT',
-		})
-	}
-	const seenDigests = new Set<string>()
-	const shapes = new Map<string, readonly [columns: number, rows: number]>()
-	const identity: {
-		family: ArchitectureFamily | undefined
-		base: Digest | undefined
-	} = {
-		family: undefined,
-		base: undefined,
-	}
-	for (const adapter of adapters) {
-		if (!isObject(adapter)) {
-			throw new InferError('Each adapter passed to buildAdapterSum must be an object.', {
-				code: 'ARGUMENT',
-			})
-		}
-		checkAdapterOptions({
-			digest: adapter.digest,
-			family: adapter.family,
-			alpha: adapter.alpha,
-			pairs: adapter.pairs,
-			scale: adapter.scale,
-			...pickDefined({ base: adapter.base, members: adapter.members }),
-		})
-		if (!isFiniteNumber(adapter.scale) || adapter.scale < 0) {
-			throw new InferError(
-				`Composing adapters requires non-negative finite scales; received ${renderNumber(adapter.scale)}.`,
-				{ code: 'ARGUMENT', context: { digest: adapter.digest, scale: adapter.scale } },
-			)
-		}
-		if (seenDigests.has(adapter.digest)) {
-			throw new InferError(
-				`Composing adapters refuses repeated digest ${quoteFaultText(adapter.digest)}.`,
-				{ code: 'ARGUMENT', context: { digest: adapter.digest } },
-			)
-		}
-		seenDigests.add(adapter.digest)
-		if (identity.family === undefined) {
-			identity.family = adapter.family
-		} else if (adapter.family !== identity.family) {
-			throw new InferError(
-				`Composing adapters refuses mismatched families: ${quoteFaultText(identity.family)} and ${quoteFaultText(adapter.family)}.`,
-				{ code: 'BINDING', context: { expected: identity.family, family: adapter.family } },
-			)
-		}
-		if (adapter.base !== undefined) {
-			if (identity.base === undefined) {
-				identity.base = adapter.base
-			} else if (adapter.base !== identity.base) {
-				throw new InferError(
-					`Composing adapters refuses conflicting base digests: ${quoteFaultText(identity.base)} and ${quoteFaultText(adapter.base)}.`,
-					{ code: 'BINDING', context: { expected: identity.base, base: adapter.base } },
-				)
-			}
-		}
-		for (const pair of adapter.pairs) {
-			if (pair.experts !== undefined) {
-				throw new InferError(
-					`Composing adapters does not support 3D expert LoRA pair ${quoteFaultText(pair.name)}.`,
-					{ code: 'UNSUPPORTED', context: { name: pair.name, experts: pair.experts } },
-				)
-			}
-			const coordinate = `${pair.layer}:${pair.target}`
-			const existing = shapes.get(coordinate)
-			if (existing === undefined) {
-				shapes.set(coordinate, [pair.columns, pair.rows])
-			} else if (existing[0] !== pair.columns || existing[1] !== pair.rows) {
-				throw new InferError(
-					`Composing adapters refuses mismatched shapes for ${quoteFaultText(pair.name)}: [${existing[0]}, ${existing[1]}] and [${pair.columns}, ${pair.rows}].`,
-					{
-						code: 'BINDING',
-						context: {
-							name: pair.name,
-							expected: existing,
-							dimensions: [pair.columns, pair.rows],
-						},
-					},
-				)
-			}
-		}
-	}
-	const active = adapters.filter((adapter) => adapter.scale !== 0)
-	if (active.length === 0) return undefined
-	if (active.length === 1) return active[0]
-	const sorted = active.toSorted((left, right) =>
-		left.digest < right.digest ? -1 : left.digest > right.digest ? 1 : 0,
-	)
-	const family = sorted[0]?.family
-	if (family === undefined) return undefined
-	const base = sorted.find((member) => member.base !== undefined)?.base
-	const scaleBytes = new Uint8Array(8)
-	const scaleView = new DataView(scaleBytes.buffer)
-	const hashState = {
-		current: updateSHA256(
-			updateSHA256(
-				updateSHA256(
-					updateSHA256(SHA256_START, UTF8_ENCODER.encode('orkestrel.compose.v1\0')),
-					UTF8_ENCODER.encode(family),
-				),
-				Uint8Array.of(0),
-			),
-			base === undefined
-				? Uint8Array.of(0)
-				: joinBytes([Uint8Array.of(1), UTF8_ENCODER.encode(base)]),
-		),
-	}
-	for (const member of sorted) {
-		const scale = member.scale === 0 ? 0 : member.scale
-		scaleView.setFloat64(0, scale, true)
-		hashState.current = updateSHA256(
-			updateSHA256(hashState.current, UTF8_ENCODER.encode(member.digest)),
-			scaleBytes,
-		)
-	}
-	const digest = finishSHA256(hashState.current)
-	const grouped = new Map<
-		string,
-		Array<{ readonly member: AdapterInterface; readonly pair: AdapterPair }>
-	>()
-	for (const member of sorted) {
-		for (const pair of member.pairs) {
-			const coordinate = `${pair.layer}:${pair.target}`
-			const list = grouped.get(coordinate)
-			if (list === undefined) {
-				grouped.set(coordinate, [{ member, pair }])
-			} else {
-				list.push({ member, pair })
-			}
-		}
-	}
-	const entries = Array.from(grouped.values()).toSorted((left, right) => {
-		const a = left[0]?.pair
-		const b = right[0]?.pair
-		if (a === undefined || b === undefined) return 0
-		if (a.layer !== b.layer) return a.layer - b.layer
-		return ADAPTER_TARGETS.indexOf(a.target) - ADAPTER_TARGETS.indexOf(b.target)
-	})
-	const pairs: AdapterPair[] = []
-	for (const group of entries) {
-		const first = group[0]
-		if (first === undefined) continue
-		if (group.length === 1) {
-			const alpha = first.pair.alpha * (first.member.scale === 0 ? 0 : first.member.scale)
-			if (!isPositiveNumber(alpha)) {
-				throw new InferError(
-					`Composed adapter pair ${quoteFaultText(first.pair.name)} produced a non-positive or non-finite alpha ${renderNumber(alpha)}.`,
-					{ code: 'ARGUMENT', context: { name: first.pair.name, alpha } },
-				)
-			}
-			pairs.push({
-				name: first.pair.name,
-				layer: first.pair.layer,
-				group: first.pair.group,
-				slot: first.pair.slot,
-				target: first.pair.target,
-				columns: first.pair.columns,
-				rows: first.pair.rows,
-				rank: first.pair.rank,
-				alpha,
-				down: first.pair.down,
-				up: first.pair.up,
-			})
-			continue
-		}
-		const { columns, rows } = first.pair
-		const rank = group.reduce((sum, entry) => sum + entry.pair.rank, 0)
-		const down = new Float32Array(rank * columns)
-		const up = new Float32Array(rows * rank)
-		const cursor = { rank: 0 }
-		for (const entry of group) {
-			const scale = entry.member.scale === 0 ? 0 : entry.member.scale
-			const multiplier = scale * (entry.pair.alpha / entry.pair.rank)
-			if (!isFiniteNumber(multiplier)) {
-				throw new InferError(
-					`Composed adapter pair ${quoteFaultText(entry.pair.name)} produced a non-finite multiplier ${renderNumber(multiplier)}.`,
-					{ code: 'ARGUMENT', context: { name: entry.pair.name, multiplier } },
-				)
-			}
-			down.set(entry.pair.down, cursor.rank * columns)
-			for (let row = 0; row < rows; row += 1) {
-				const sourceOffset = row * entry.pair.rank
-				const targetOffset = row * rank + cursor.rank
-				for (let col = 0; col < entry.pair.rank; col += 1) {
-					const scaled = Math.fround(multiplier * (entry.pair.up[sourceOffset + col] ?? 0))
-					if (!Number.isFinite(scaled)) {
-						throw new InferError(
-							`Composed adapter pair ${quoteFaultText(entry.pair.name)} produced a non-finite weight.`,
-							{ code: 'ARGUMENT', context: { name: entry.pair.name, row, col } },
-						)
-					}
-					up[targetOffset + col] = scaled
-				}
-			}
-			cursor.rank += entry.pair.rank
-		}
-		pairs.push({
-			name: first.pair.name,
-			layer: first.pair.layer,
-			group: first.pair.group,
-			slot: first.pair.slot,
-			target: first.pair.target,
-			columns,
-			rows,
-			rank,
-			alpha: rank,
-			down,
-			up,
-		})
-	}
-	const members: readonly AdapterMember[] = sorted.map((member) => ({
-		digest: member.digest,
-		scale: member.scale === 0 ? 0 : member.scale,
-	}))
-	return new Adapter({
-		digest,
-		family,
-		alpha: 1,
-		scale: 1,
-		pairs,
-		members,
-		...pickDefined({ base }),
-	})
+	if (isArray(adapters) && adapters.length === 0) return undefined
+	const sum = new AdapterSum(adapters)
+	return sum.members.length > 1 ? sum : adapters.find((adapter) => adapter.scale !== 0)
 }
 
 /**

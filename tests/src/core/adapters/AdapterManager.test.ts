@@ -1,6 +1,6 @@
 import type { AdapterInterface } from '@src/core'
-import { captureError } from '@orkestrel/test'
-import { Adapter, AdapterManager } from '@src/core'
+import { captureError, requireValue } from '@orkestrel/test'
+import { Adapter, AdapterManager, buildAdapterSum } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildAdapterPair, TINY_ARCHITECTURE, TINY_HYBRID_ARCHITECTURE } from '../../../setup.js'
 
@@ -122,5 +122,82 @@ describe('AdapterManager', () => {
 		expect(captureError(() => manager.add('wrong-family', wrongFamily))).toMatchObject({
 			code: 'BINDING',
 		})
+		const boundFamily = new Adapter({
+			digest: DIGEST_C,
+			family: 'qwen35',
+			alpha: 4,
+			base: BASE,
+			pairs: [buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2, 4, 11)],
+		})
+		expect(captureError(() => manager.add('wrong-family', boundFamily))).toMatchObject({
+			code: 'BINDING',
+		})
+	})
+
+	it.each([
+		['with an architecture', { architecture: TINY_ARCHITECTURE, base: BASE }],
+		['without an architecture', { base: BASE }],
+	])(
+		'refuses a missing base, another base, and a composition over a missing base with BINDING %s',
+		(_name, options) => {
+			const [bound, silent, foreign] = [BASE, undefined, 'f'.repeat(64)].map(
+				(base, index) =>
+					new Adapter({
+						digest: `${index + 1}`.repeat(64),
+						family: 'llama',
+						alpha: 4,
+						...(base === undefined ? {} : { base }),
+						pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 5 + index)],
+					}),
+			)
+			const first = requireValue(bound, 'the bound adapter')
+			const second = requireValue(silent, 'the adapter without a base')
+			const third = requireValue(foreign, 'the adapter of another base')
+			const manager = new AdapterManager(options)
+			manager.add('bound', first)
+			const partial = requireValue(buildAdapterSum([first, second]), 'the partial composition')
+			for (const adapter of [second, partial]) {
+				expect(captureError(() => manager.add('silent', adapter))).toMatchObject({
+					code: 'BINDING',
+					message: expect.stringContaining('declares no base digest'),
+					context: { adapter: 'silent', expected: BASE },
+				})
+				expect(captureError(() => manager.replace('bound', adapter))).toMatchObject({
+					code: 'BINDING',
+				})
+			}
+			expect(captureError(() => manager.add('foreign', third))).toMatchObject({
+				code: 'BINDING',
+				context: { adapter: 'foreign', expected: BASE, base: third.base },
+			})
+			expect(
+				captureError(() => new AdapterManager({ ...options, adapters: { silent: second } })),
+			).toMatchObject({ code: 'BINDING' })
+			expect(manager.list()).toStrictEqual(['bound'])
+			expect(manager.get('bound')).toBe(first)
+
+			const twin = new Adapter({
+				digest: DIGEST_A,
+				family: 'llama',
+				alpha: 4,
+				base: BASE,
+				pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11)],
+			})
+			const whole = requireValue(buildAdapterSum([first, twin]), 'the whole composition')
+			manager.add('whole', whole)
+			expect(manager.get('whole')).toBe(whole)
+		},
+	)
+
+	it('admits an adapter without a base where the manager holds none', () => {
+		const adapter = new Adapter({
+			digest: DIGEST_A,
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+		})
+		const manager = new AdapterManager({ architecture: TINY_ARCHITECTURE })
+		manager.add('open', adapter)
+		expect(manager.get('open')).toBe(adapter)
 	})
 })

@@ -2,6 +2,7 @@ import type {
 	AdvanceCommand,
 	BackboneInterface,
 	EmbedCommand,
+	EvictCommand,
 	GenerationResult,
 	ImageEmbedding,
 	InferMetricName,
@@ -4407,6 +4408,50 @@ describe('Backbone prefix snapshots', () => {
 		const backbone = new Backbone({ ...options, forward: recording.forward })
 		await collectGeneration(backbone.generate([...system, ...first], { limit: 1, prefix: 6 }))
 		expect(recording.commands.calls).toStrictEqual([['predict', 0]])
+	})
+})
+
+describe('Backbone evict', () => {
+	it('passes the digests to its forward behind the forwards before it, and leaves its binding and logits as they were', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const order = createRecorder<readonly [step: string, digests?: readonly string[]]>()
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				predict: async (command: PredictCommand) => {
+					const logits = await inner.predict(command)
+					order.handler('predict')
+					return logits
+				},
+				evict: async (command: EvictCommand) => order.handler('evict', command.digests),
+			}),
+		})
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(backbone.architecture, [[0, 'attn_q']], {
+					base: backbone.digest,
+					seed: 19,
+				}),
+			),
+		)
+		await backbone.adapt(adapter)
+		const [logits] = await Promise.all([
+			backbone.predict([1, 2, 3]),
+			backbone.evict([adapter.digest]),
+		])
+		await backbone.evict([])
+		expect(order.calls).toStrictEqual([['predict'], ['evict', [adapter.digest]]])
+		expect(backbone.adapter?.digest).toBe(adapter.digest)
+		expect(await backbone.predict([1, 2, 3])).toStrictEqual(logits)
+		await backbone.destroy()
+		await expect(backbone.evict([adapter.digest])).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('resolves without work over a forward that leaves evict out', async () => {
+		const backbone = new Backbone(await createBackboneOptions(BASE, 16))
+		onTestFinished(() => backbone.destroy())
+		await expect(backbone.evict(['a'.repeat(64)])).resolves.toBeUndefined()
 	})
 })
 

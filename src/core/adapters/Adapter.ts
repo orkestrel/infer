@@ -11,6 +11,7 @@ import {
 	defaultOption,
 	isArray,
 	isFiniteNumber,
+	isFloat32Array,
 	isNumber,
 	isString,
 	keyOf,
@@ -29,16 +30,18 @@ import { checkAdapterOptions, renderNumber } from '../helpers.js'
  * mutating base weights.
  *
  * @remarks
- * Construction validates `options` through `checkAdapterOptions` and freezes the pair descriptors
- * while retaining their `down` and `up` typed arrays. `scale` defaults to `1` and normalizes `-0`
- * to `0`. Calling `scaled` returns a fresh immutable `Adapter` view sharing the underlying `down`
- * and `up` arrays with zero weight copying. `createAdapter` reads one from a GGUF adapter file.
+ * Construction validates `options` through `checkAdapterOptions` and freezes the pair descriptors.
+ * A `down` or `up` array whose every value fits `BF16` exactly is held at 2 bytes a value, and each
+ * read builds a fresh `Float32Array` of the same bits; any other array is retained as given. `scale`
+ * defaults to `1` and normalizes `-0` to `0`. Calling `scaled` returns a fresh immutable `Adapter`
+ * view sharing the pairs with zero weight copying. `createAdapter` reads one from a GGUF adapter
+ * file.
  *
  * @example
  * ```ts
  * const adapter = new Adapter({ digest, family: 'llama', alpha: 4, pairs })
  * const halved = adapter.scaled(0.5)
- * halved.pairs[0]?.down === adapter.pairs[0]?.down // true
+ * halved.pairs === adapter.pairs // true
  * ```
  */
 export class Adapter implements AdapterInterface {
@@ -112,7 +115,7 @@ export class Adapter implements AdapterInterface {
 		this.#alpha = resolved.alpha
 		this.#base = resolved.base
 		this.#scale = scale === 0 ? 0 : scale
-		this.#pairs = Object.freeze(resolved.pairs.map((pair) => Object.freeze({ ...pair })))
+		this.#pairs = Object.freeze(resolved.pairs.map((pair) => Adapter.#hold(pair)))
 		this.#members =
 			resolved.members === undefined
 				? undefined
@@ -148,8 +151,8 @@ export class Adapter implements AdapterInterface {
 	}
 
 	/**
-	 * Returns a fresh immutable adapter view with another finite scale, sharing every pair's `down`
-	 * and `up` typed arrays with zero weight copying.
+	 * Returns a fresh immutable adapter view with another finite scale, sharing every pair with zero
+	 * weight copying.
 	 *
 	 * @remarks
 	 * Thrown with the `ARGUMENT` code when `scale` is not a finite number.
@@ -180,5 +183,38 @@ export class Adapter implements AdapterInterface {
 		}
 		Adapter.#trusted.add(view)
 		return new Adapter(view)
+	}
+
+	// Freezes a pair over its packed weights, widening them on each read.
+	static #hold(pair: AdapterPair): AdapterPair {
+		const { down, up, ...rest } = pair
+		const first = Adapter.#pack(down)
+		const second = Adapter.#pack(up)
+		return Object.freeze({
+			...rest,
+			get down() {
+				return Adapter.#widen(first)
+			},
+			get up() {
+				return Adapter.#widen(second)
+			},
+		})
+	}
+
+	// Keeps the high half of every value where each low half is zero, and the array itself otherwise.
+	static #pack(values: Float32Array): Uint16Array | Float32Array {
+		const bits = new Uint32Array(values.buffer, values.byteOffset, values.length)
+		if (bits.some((word) => (word & 0xffff) !== 0)) return values
+		const words = new Uint16Array(bits.length)
+		for (let index = 0; index < bits.length; index += 1) words[index] = (bits[index] ?? 0) >>> 16
+		return words
+	}
+
+	// Rebuilds the single-precision values of packed weights.
+	static #widen(words: Uint16Array | Float32Array): Float32Array {
+		if (isFloat32Array(words)) return words
+		const bits = new Uint32Array(words.length)
+		for (let index = 0; index < words.length; index += 1) bits[index] = (words[index] ?? 0) << 16
+		return new Float32Array(bits.buffer)
 	}
 }
