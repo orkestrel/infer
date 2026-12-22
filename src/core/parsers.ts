@@ -1,3 +1,4 @@
+import type { UTF8Lead } from './types.js'
 import { CONTENT_RANGE_PATTERN } from './constants.js'
 
 /**
@@ -103,4 +104,29 @@ export function parseRangeResponse(
 	return response.status === 206
 		? parseContentRange(response.headers.get('content-range'))
 		: undefined
+}
+
+/**
+ * Parses a UTF-8 lead byte into its continuation count, the range of its next byte, and whether it
+ * opens a surrogate pair.
+ *
+ * @param byte - The byte
+ * @returns The lead's description, or `undefined` for a byte that opens no multi-byte character
+ *
+ * @example
+ * ```ts
+ * parseUTF8Lead(0xc3) // [1, 0x80, 0xbf, false]
+ * ```
+ */
+export function parseUTF8Lead(byte: number): UTF8Lead | undefined {
+	if (byte >= 0xc2 && byte <= 0xdf) return [1, 0x80, 0xbf, false]
+	if (byte === 0xe0) return [2, 0xa0, 0xbf, false]
+	if ((byte >= 0xe1 && byte <= 0xec) || byte === 0xee || byte === 0xef) {
+		return [2, 0x80, 0xbf, false]
+	}
+	if (byte === 0xed) return [2, 0x80, 0x9f, false]
+	if (byte === 0xf0) return [3, 0x90, 0xbf, true]
+	if (byte >= 0xf1 && byte <= 0xf3) return [3, 0x80, 0xbf, true]
+	if (byte === 0xf4) return [3, 0x80, 0x8f, true]
+	return undefined
 }

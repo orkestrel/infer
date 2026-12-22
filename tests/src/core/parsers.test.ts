@@ -1,4 +1,10 @@
-import { parseContentRange, parseGoFloat, parseGoInteger, parseRangeResponse } from '@src/core'
+import {
+	parseContentRange,
+	parseGoFloat,
+	parseGoInteger,
+	parseRangeResponse,
+	parseUTF8Lead,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { createRangeFetch } from '../../setup.js'
 
@@ -94,5 +100,27 @@ describe('parseGoFloat', () => {
 		for (const text of ['1e400', '-1e400', '+nan', 'infin', '0x1.8', '1_0', '', '.', 'e5']) {
 			expect(parseGoFloat(text)).toBeUndefined()
 		}
+	})
+})
+
+describe('parseUTF8Lead', () => {
+	it.each([
+		[0x41, undefined],
+		[0xc1, undefined],
+		[0xc2, [1, 0x80, 0xbf, false]],
+		[0xdf, [1, 0x80, 0xbf, false]],
+		[0xe0, [2, 0xa0, 0xbf, false]],
+		[0xe1, [2, 0x80, 0xbf, false]],
+		[0xec, [2, 0x80, 0xbf, false]],
+		[0xed, [2, 0x80, 0x9f, false]],
+		[0xee, [2, 0x80, 0xbf, false]],
+		[0xef, [2, 0x80, 0xbf, false]],
+		[0xf0, [3, 0x90, 0xbf, true]],
+		[0xf1, [3, 0x80, 0xbf, true]],
+		[0xf3, [3, 0x80, 0xbf, true]],
+		[0xf4, [3, 0x80, 0x8f, true]],
+		[0xf5, undefined],
+	])('parses the UTF-8 lead byte %i', (byte, lead) => {
+		expect(parseUTF8Lead(byte)).toStrictEqual(lead)
 	})
 })

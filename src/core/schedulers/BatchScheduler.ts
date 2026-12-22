@@ -1407,8 +1407,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					next.cleanup()
 					continue
 				}
-				const cleared =
-					next.mask === undefined ? undefined : BatchScheduler.#clearMaskSafe(next.mask)
+				const cleared = next.mask === undefined ? undefined : this.#clearMaskSafe(next.mask)
 				if (cleared !== undefined && !cleared.ok) {
 					next.cleanup()
 					this.#rejectPending(next, cleared.error)
@@ -2041,7 +2040,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		| { readonly ok: false; readonly error: unknown } {
 		try {
 			const { vocabulary } = this.#architecture
-			const scores = BatchScheduler.#applyMask(logits, mask, maskState)
+			const scores = this.#applyMask(logits, mask, maskState)
 			const token =
 				sampler === undefined
 					? (computeTopK(scores, 1)[0] ?? 0)
@@ -2059,7 +2058,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	}
 
 	// Returns logits unchanged unless an active non-free mask requires a mutable copy.
-	static #applyMask(
+	#applyMask(
 		logits: Float32Array,
 		mask: MaskInterface | undefined,
 		maskState: MaskState | undefined,
@@ -2071,7 +2070,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	}
 
 	// Initializes a sequence's token mask safely when admitting a waiting request.
-	static #clearMaskSafe(
+	#clearMaskSafe(
 		mask: MaskInterface,
 	):
 		| { readonly ok: true; readonly state: MaskState }

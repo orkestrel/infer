@@ -31,6 +31,7 @@ import type {
 	QuantizationRecipe,
 	UNetArchitecture,
 	VAEArchitecture,
+	MaskFrame,
 } from '@src/core'
 import type { QuantFormat } from '../../setup.js'
 import {
@@ -89,6 +90,11 @@ import {
 	createThreadDeadline,
 	findTensorOverlap,
 	matchesElements,
+	compareTokenBytes,
+	computeMaskLength,
+	matchesHexDigit,
+	matchesJSONSpace,
+	renderMaskFrameKey,
 	raceThreadStart,
 	readGGUFFile,
 	renderNumber,
@@ -24569,5 +24575,104 @@ describe('checkCacheFormat', () => {
 			code: 'ARGUMENT',
 			context: { field: 'cache', cache: 'Q8_0', head: 32, groups: 1 },
 		})
+	})
+})
+
+describe('schema mask byte helpers', () => {
+	it('matches hexadecimal digits up to each boundary of the three ranges', () => {
+		const bytes = [0x2f, 0x30, 0x39, 0x3a, 0x40, 0x41, 0x46, 0x47, 0x60, 0x61, 0x66, 0x67]
+		expect(bytes.filter((byte) => matchesHexDigit(byte))).toStrictEqual([
+			0x30, 0x39, 0x41, 0x46, 0x61, 0x66,
+		])
+	})
+
+	it('matches the four JSON white space bytes and no other', () => {
+		const bytes = Array.from({ length: 256 }, (_, byte) => byte)
+		expect(bytes.filter((byte) => matchesJSONSpace(byte))).toStrictEqual([0x09, 0x0a, 0x0d, 0x20])
+	})
+
+	it('compares byte sequences by unsigned order with a prefix first', () => {
+		const pairs: ReadonlyArray<readonly [left: readonly number[], right: readonly number[]]> = [
+			[
+				[1, 2],
+				[1, 2],
+			],
+			[[1], [1, 2]],
+			[[1, 2], [1]],
+			[
+				[1, 5],
+				[2, 5],
+			],
+			[
+				[5, 2],
+				[5, 1],
+			],
+			[[0x7f], [0x80]],
+			[[0xff], [0x01]],
+		]
+		expect(
+			pairs.map(([left, right]) =>
+				Math.sign(compareTokenBytes(Uint8Array.from(left), Uint8Array.from(right))),
+			),
+		).toStrictEqual([0, -1, 1, -1, 1, -1, 1])
+	})
+
+	it('computes a string length capped at the minimum only without a maximum', () => {
+		expect([
+			computeMaskLength(1, 1, 4, undefined),
+			computeMaskLength(3, 1, 4, undefined),
+			computeMaskLength(3, 2, 4, undefined),
+			computeMaskLength(4, 1, 4, undefined),
+			computeMaskLength(1, 1, 4, 8),
+			computeMaskLength(3, 2, 4, 8),
+			computeMaskLength(8, 1, 4, 8),
+		]).toStrictEqual([2, 4, 4, 4, 2, 5, 9])
+	})
+
+	it.each<readonly [frame: MaskFrame, key: string]>([
+		[{ phase: 'value', node: 3, spaces: 1 }, 'v3:1'],
+		[{ phase: 'bytes', bytes: Uint8Array.of(116, 114, 117, 101), offset: 1 }, 'b1:114,117,101'],
+		[{ phase: 'enum', node: 2, offset: 4, choices: [0, 2] }, 'e2:4:0,2'],
+		[
+			{
+				phase: 'string',
+				min: 1,
+				max: 8,
+				length: 3,
+				escape: 2,
+				pending: 1,
+				low: 128,
+				high: 191,
+				astral: true,
+			},
+			's1:8:3:2:1:128:191:1',
+		],
+		[
+			{
+				phase: 'string',
+				min: 0,
+				length: 0,
+				escape: 0,
+				pending: 0,
+				low: 0,
+				high: 0,
+				astral: false,
+			},
+			's0::0:0:0:0:0:0',
+		],
+		[{ phase: 'number', node: -1, text: '-1.5' }, 'n-1:-1.5'],
+		[{ phase: 'array', node: 1, stage: 'comma', count: 2, spaces: 0 }, 'a1:comma:2:0'],
+		[
+			{ phase: 'object', node: 0, stage: 'colon', seen: ['a', 'b'], active: 1, spaces: 2 },
+			'o0:colon:1:2:a\u0000b',
+		],
+		[{ phase: 'object', node: 0, stage: 'open', seen: [], spaces: 0 }, 'o0:open::0:'],
+		[{ phase: 'key', node: 0, offset: 2, choices: [1] }, 'k0:2:1'],
+		[
+			{ phase: 'openKey', node: 5, escape: 1, pending: 0, low: 0, high: 0, raw: 'ab' },
+			'ok5:1:0:0:0:ab',
+		],
+	])('renders the key of the frame %o', (frame, key) => {
+		expect(renderMaskFrameKey(frame)).toBe(key)
 	})
 })

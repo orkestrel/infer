@@ -240,6 +240,7 @@ import type {
 	UNetMiddle,
 	UNetStage,
 	VAEArchitecture,
+	MaskFrame,
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
 import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
@@ -50113,4 +50114,118 @@ export function buildSchemaKey(value: unknown, depth = 0, seen?: Set<object>): s
 		}
 	}
 	return undefined
+}
+
+/**
+ * Renders the deterministic key of one schema mask stack frame.
+ *
+ * @param frame - The stack frame
+ * @returns The key, which opens with a tag for the frame's phase
+ *
+ * @example
+ * ```ts
+ * renderMaskFrameKey({ phase: 'value', node: 0, spaces: 0 }) // 'v0:0'
+ * ```
+ */
+export function renderMaskFrameKey(frame: MaskFrame): string {
+	switch (frame.phase) {
+		case 'value':
+			return `v${frame.node}:${frame.spaces}`
+		case 'bytes':
+			return `b${frame.offset}:${Array.from(frame.bytes.subarray(frame.offset)).join(',')}`
+		case 'enum':
+			return `e${frame.node}:${frame.offset}:${frame.choices.join(',')}`
+		case 'string':
+			return `s${frame.min}:${frame.max ?? ''}:${frame.length}:${frame.escape}:${frame.pending}:${frame.low}:${frame.high}:${frame.astral ? '1' : '0'}`
+		case 'number':
+			return `n${frame.node}:${frame.text}`
+		case 'array':
+			return `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}`
+		case 'object':
+			return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaces}:${frame.seen.join('\u0000')}`
+		case 'key':
+			return `k${frame.node}:${frame.offset}:${frame.choices.join(',')}`
+		case 'openKey':
+			return `ok${frame.node}:${frame.escape}:${frame.pending}:${frame.low}:${frame.high}:${frame.raw}`
+	}
+}
+
+/**
+ * Compares two byte sequences by unsigned byte order, the shorter first when one is a prefix of the
+ * other.
+ *
+ * @param left - One byte sequence
+ * @param right - Another byte sequence
+ * @returns A negative number if `left` sorts first, a positive number if `right` does, and 0 if
+ * they are equal
+ *
+ * @example
+ * ```ts
+ * compareTokenBytes(Uint8Array.of(1), Uint8Array.of(1, 2)) // -1
+ * ```
+ */
+export function compareTokenBytes(left: Uint8Array, right: Uint8Array): number {
+	const limit = Math.min(left.length, right.length)
+	for (let index = 0; index < limit; index += 1) {
+		const diff = (left[index] ?? 0) - (right[index] ?? 0)
+		if (diff !== 0) return diff
+	}
+	return left.length - right.length
+}
+
+/**
+ * Checks whether a byte is JSON white space as RFC 8259 defines it.
+ *
+ * @param byte - The byte
+ * @returns True if the byte is a space, tab, line feed, or carriage return; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesJSONSpace(0x20) // true
+ * ```
+ */
+export function matchesJSONSpace(byte: number): boolean {
+	return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d
+}
+
+/**
+ * Checks whether a byte is an ASCII hexadecimal digit in either case.
+ *
+ * @param byte - The byte
+ * @returns True if the byte is `0`-`9`, `A`-`F`, or `a`-`f`; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesHexDigit(0x46) // true
+ * ```
+ */
+export function matchesHexDigit(byte: number): boolean {
+	return (
+		(byte >= 0x30 && byte <= 0x39) ||
+		(byte >= 0x41 && byte <= 0x46) ||
+		(byte >= 0x61 && byte <= 0x66)
+	)
+}
+
+/**
+ * Computes a string frame's next UTF-16 length, capped at `min` when the string has no maximum.
+ *
+ * @param current - The length so far
+ * @param delta - The UTF-16 code units to add
+ * @param min - The string's minimum length
+ * @param max - The string's maximum length, or `undefined` for an unbounded string
+ * @returns The next length
+ *
+ * @example
+ * ```ts
+ * computeMaskLength(3, 2, 4, undefined) // 4
+ * ```
+ */
+export function computeMaskLength(
+	current: number,
+	delta: number,
+	min: number,
+	max: number | undefined,
+): number {
+	return max === undefined ? Math.min(current + delta, min) : current + delta
 }

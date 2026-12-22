@@ -314,7 +314,7 @@ export class InferProvider implements InferProviderInterface {
 		this.#format = resolved.format
 		this.#encoder = resolved.encoder
 		this.#decoder = resolved.decoder
-		this.#template = resolved.format === undefined ? InferProvider.#compile(resolved) : undefined
+		this.#template = resolved.format === undefined ? this.#compile(resolved) : undefined
 		this.#id = resolved.id
 		this.#name = resolved.name
 		this.#model = resolved.model ?? `${INFER_MODEL_PREFIX}${backbone.digest}`
@@ -322,7 +322,7 @@ export class InferProvider implements InferProviderInterface {
 		this.#sampler = resolveProviderSampler(resolved.sampler)
 		this.#limit = resolved.limit
 		this.#stop = [...(resolved.stop ?? [])]
-		this.#stopTables = this.#stop.map((stop) => InferProvider.#buildStopTable(stop))
+		this.#stopTables = this.#stop.map((stop) => this.#buildStopTable(stop))
 		this.#think =
 			resolved.think === undefined ? undefined : isBoolean(resolved.think) ? resolved.think : true
 		this.#thinkLimit = isThinkOptions(resolved.think) ? resolved.think.limit : undefined
@@ -594,7 +594,7 @@ export class InferProvider implements InferProviderInterface {
 								: nextSpan?.phase === 'inner'
 									? 'inner'
 									: 'free'
-					const incoming = InferProvider.#decodeStep(
+					const incoming = this.#decodeStep(
 						decoder,
 						tokenizer,
 						step.done === true ? undefined : step.value,
@@ -603,14 +603,14 @@ export class InferProvider implements InferProviderInterface {
 					)
 					const queued = [...prevTail, ...incoming]
 					const combined = queued.map((entry) => entry.text).join('')
-					const match = InferProvider.#matchStop(combined, this.#stop, this.#stopTables)
+					const match = this.#matchStop(combined, this.#stop, this.#stopTables)
 					const settledReason = match !== undefined ? 'stop' : reason
 					const settleCount =
 						match !== undefined
 							? match[0]
 							: settledReason !== undefined
 								? combined.length
-								: combined.length - InferProvider.#holdback(combined, this.#stop, this.#stopTables)
+								: combined.length - this.#holdback(combined, this.#stop, this.#stopTables)
 					const [settledPieces, restTail] = sliceTokenPieces(
 						queued,
 						settleCount,
@@ -623,7 +623,7 @@ export class InferProvider implements InferProviderInterface {
 						tail: settledReason !== undefined ? [] : restTail,
 						span: nextSpan,
 					})
-					const found = InferProvider.#read(
+					const found = this.#read(
 						parser,
 						splitter,
 						settledPieces,
@@ -632,7 +632,7 @@ export class InferProvider implements InferProviderInterface {
 					)
 					yield* found
 					if (settledReason !== undefined) {
-						return InferProvider.#assemble(
+						return this.#assemble(
 							parser,
 							splitter,
 							steps.map((entry) => entry.settled).join(''),
@@ -645,7 +645,7 @@ export class InferProvider implements InferProviderInterface {
 			} catch (error) {
 				if (!active.aborted) throw error
 				throw new ProviderAbortError(
-					InferProvider.#assemble(
+					this.#assemble(
 						parser,
 						splitter,
 						steps.map((entry) => entry.settled).join(''),
@@ -1403,7 +1403,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Compiles the template option, or the base file's template when the options hold none.
-	static #compile(options: InferProviderOptions): ChatTemplateInterface {
+	#compile(options: InferProviderOptions): ChatTemplateInterface {
 		const backbone = options.backbone
 		const { begin, end } = backbone.tokenizer
 		const given = options.template
@@ -1426,7 +1426,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Precomputes the KMP prefix function over one stop string at provider construction.
-	static #buildStopTable(stop: string): Int32Array {
+	#buildStopTable(stop: string): Int32Array {
 		const table = new Int32Array(stop.length)
 		const state = { matched: 0 }
 		for (let i = 1; i < stop.length; i += 1) {
@@ -1441,7 +1441,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Returns the `[start, length]` pair of the earliest-completing stop string in `text`.
-	static #matchStop(
+	#matchStop(
 		text: string,
 		stops: readonly string[],
 		tables: readonly Int32Array[],
@@ -1476,7 +1476,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Computes the longest suffix of `text` matching a proper prefix of any configured stop using cached tables.
-	static #holdback(text: string, stops: readonly string[], tables: readonly Int32Array[]): number {
+	#holdback(text: string, stops: readonly string[], tables: readonly Int32Array[]): number {
 		const textLength = text.length
 		if (textLength === 0) return 0
 		const state = { best: 0, overlap: 0 }
@@ -1500,7 +1500,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Decodes one stream step into tagged pieces, flushing incomplete UTF-8 before any special token.
-	static #decodeStep(
+	#decodeStep(
 		decoder: TextDecoder,
 		tokenizer: TokenizerInterface,
 		token: number | undefined,
@@ -1532,7 +1532,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Passes settled pieces through the format/think parser or think splitter, ending it on the last piece.
-	static #read(
+	#read(
 		parser: ChatParserInterface | undefined,
 		splitter: ThinkSplitterInterface | undefined,
 		pieces: readonly TokenPiece[],
@@ -1566,7 +1566,7 @@ export class InferProvider implements InferProviderInterface {
 	}
 
 	// Assembles the result from the format parser, think splitter, or raw settled text.
-	static #assemble(
+	#assemble(
 		parser: ChatParserInterface | undefined,
 		splitter: ThinkSplitterInterface | undefined,
 		text: string,

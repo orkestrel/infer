@@ -7443,6 +7443,17 @@ export interface SchemaGrammar {
 }
 
 /**
+ * Describes what a UTF-8 lead byte requires of the bytes after it: the continuation count, the
+ * lowest and highest value of the next byte, and whether the character takes a surrogate pair.
+ *
+ * @example
+ * ```ts
+ * const lead: UTF8Lead = [1, 0x80, 0xbf, false]
+ * ```
+ */
+export type UTF8Lead = readonly [remaining: number, low: number, high: number, astral: boolean]
+
+/**
  * Represents one pushdown stack frame inside an active `MaskThread`, discriminated by `phase`.
  *
  * @example

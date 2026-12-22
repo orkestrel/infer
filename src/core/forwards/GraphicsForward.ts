@@ -2703,13 +2703,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		for (const [index, block] of this.#attentionCaches().entries()) {
 			const buffer = this.#cacheBuffer(block)
 			const keys = this.#encodeCache(state.keys[index])
-			yield* GraphicsForward.#split(buffer, [
-				{ offset: block.offset + 4 * block.keys, bytes: keys },
-			])
+			yield* this.#split(buffer, [{ offset: block.offset + 4 * block.keys, bytes: keys }])
 			const values = this.#encodeCache(state.values[index])
-			yield* GraphicsForward.#split(buffer, [
-				{ offset: block.offset + 4 * block.values, bytes: values },
-			])
+			yield* this.#split(buffer, [{ offset: block.offset + 4 * block.values, bytes: values }])
 		}
 		if (state.delta !== undefined) yield* this.#deltaWrites(state.delta)
 	}
@@ -3074,7 +3070,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const error = invalid ?? exhausted
 		const refusal =
 			error === null
-				? await this.#transfer(GraphicsForward.#split(buffer, [{ offset: 0, bytes }]))
+				? await this.#transfer(this.#split(buffer, [{ offset: 0, bytes }]))
 				: { oom: invalid === null, error }
 		if (refusal === undefined) return { ok: true, buffer }
 		buffer.destroy()
@@ -4330,7 +4326,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const buffer = this.#weightBuffers[index]
 			if (buffer === undefined) continue
 			const refusal = await this.#transfer(
-				GraphicsForward.#split(buffer, streamPassWeights(memory, input, bank)),
+				this.#split(buffer, streamPassWeights(memory, input, bank)),
 			)
 			if (refusal === undefined) continue
 			throw new InferError(
@@ -4340,7 +4336,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		for (const [name, buffer, bytes] of overlays) {
 			if (this.#destroyed) return
-			const refusal = await this.#transfer(GraphicsForward.#split(buffer, [{ offset: 0, bytes }]))
+			const refusal = await this.#transfer(this.#split(buffer, [{ offset: 0, bytes }]))
 			if (refusal === undefined) continue
 			throw new InferError(
 				`The graphics device refused the ${name} weights: ${refusal.error.message}`,
@@ -4350,7 +4346,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	}
 
 	// Aims each write at `buffer`, cut into pieces of at most `UPLOAD_CHUNK` bytes.
-	static *#split(
+	*#split(
 		buffer: GPUBuffer,
 		writes: Iterable<PassWrite>,
 	): Generator<readonly [buffer: GPUBuffer, write: PassWrite]> {
@@ -4980,7 +4976,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		for (const [index, block] of this.#deltaCaches().entries()) {
 			const window = state.windows[index] ?? new Float32Array(0)
 			const matrix = state.matrices[index] ?? new Float32Array(0)
-			yield* GraphicsForward.#split(this.#cacheBuffer(block), [
+			yield* this.#split(this.#cacheBuffer(block), [
 				{
 					offset: block.offset + 4 * block.window,
 					bytes: new Uint8Array(window.buffer, window.byteOffset, window.byteLength),

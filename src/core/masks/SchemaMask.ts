@@ -25,7 +25,16 @@ import {
 } from '@orkestrel/contract'
 import { SCHEMA_FORCE_LIMIT, SCHEMA_SPACE_LIMIT, UTF8_ENCODER } from '../constants.js'
 import { InferError } from '../errors.js'
-import { computeCommonPrefixBytes } from '../helpers.js'
+import {
+	compareTokenBytes,
+	computeCommonPrefixBytes,
+	computeMaskLength,
+	matchesElements,
+	matchesHexDigit,
+	matchesJSONSpace,
+	renderMaskFrameKey,
+} from '../helpers.js'
+import { parseUTF8Lead } from '../parsers.js'
 import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../validators.js'
 
 /**
@@ -518,11 +527,11 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		const sorted = Object.freeze(
 			Array.from(byText.values())
-				.sort((a, b) => SchemaMask.#compareTokenBytes(a.bytes, b.bytes))
+				.sort((a, b) => compareTokenBytes(a.bytes, b.bytes))
 				.map((entry) => Object.freeze({ bytes: entry.bytes, ids: Object.freeze(entry.ids) })),
 		)
-		const lcp = SchemaMask.#buildLcp(sorted)
-		const byteEnd = SchemaMask.#buildByteEnd(sorted)
+		const lcp = this.#buildLcp(sorted)
+		const byteEnd = this.#buildByteEnd(sorted)
 		const stringCache = new Map()
 		const frozenPieces = Object.freeze(pieces)
 		const existing = SchemaMask.#vocabularyCache.get(this.#tokenizer)
@@ -614,7 +623,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				this.#applyStringThreadBitmask(words, thread, stringIndex)
 			}
 			if (openKeyThreads.length > 0) {
-				SchemaMask.#orWords(words, stringIndex.interiorBits)
+				this.#orWords(words, stringIndex.interiorBits)
 				this.#scanLcpPieces(
 					words,
 					openKeyThreads,
@@ -673,18 +682,18 @@ export class SchemaMask implements SchemaMaskInterface {
 		const closingPieces: Array<{ readonly bytes: Uint8Array; readonly ids: readonly number[] }> = []
 		const bounds = { maxUnits: 0 }
 		for (const entry of this.#sortedPieces) {
-			const cls = SchemaMask.#classifyStringBytes(entry.bytes)
+			const cls = this.#classifyStringBytes(entry.bytes)
 			if (cls.kind === 'invalid') continue
 			if (cls.kind === 'interior') {
 				if (cls.units > bounds.maxUnits) bounds.maxUnits = cls.units
-				SchemaMask.#setTokenBits(interiorBits, entry.ids)
-				SchemaMask.#setTokenBits(freeStringBits, entry.ids)
+				this.#setTokenBits(interiorBits, entry.ids)
+				this.#setTokenBits(freeStringBits, entry.ids)
 				continue
 			}
 			if (cls.prefixChars > bounds.maxUnits) bounds.maxUnits = cls.prefixChars
 			closingPieces.push(entry)
 			if (cls.suffix.length === 0) {
-				SchemaMask.#setTokenBits(freeStringBits, entry.ids)
+				this.#setTokenBits(freeStringBits, entry.ids)
 				const bucket = emptyByChars.get(cls.prefixChars)
 				if (bucket === undefined) {
 					emptyByChars.set(cls.prefixChars, [...entry.ids])
@@ -723,7 +732,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		)
 		const closingSuffixes = Object.freeze(
 			Array.from(suffixMap.values())
-				.sort((left, right) => SchemaMask.#compareTokenBytes(left.suffix, right.suffix))
+				.sort((left, right) => compareTokenBytes(left.suffix, right.suffix))
 				.map((group) =>
 					Object.freeze({
 						bytes: group.suffix,
@@ -742,11 +751,11 @@ export class SchemaMask implements SchemaMaskInterface {
 			freeStringBits,
 			emptySuffixClosing,
 			closingSuffixes,
-			closingSuffixLcp: SchemaMask.#buildLcp(closingSuffixes),
-			closingSuffixByteEnd: SchemaMask.#buildByteEnd(closingSuffixes),
+			closingSuffixLcp: this.#buildLcp(closingSuffixes),
+			closingSuffixByteEnd: this.#buildByteEnd(closingSuffixes),
 			closingPieces: frozenClosingPieces,
-			closingPieceLcp: SchemaMask.#buildLcp(frozenClosingPieces),
-			closingPieceByteEnd: SchemaMask.#buildByteEnd(frozenClosingPieces),
+			closingPieceLcp: this.#buildLcp(frozenClosingPieces),
+			closingPieceByteEnd: this.#buildByteEnd(frozenClosingPieces),
 			maxStringUnits: bounds.maxUnits,
 		})
 		this.#stringCache.set('string', built)
@@ -780,12 +789,12 @@ export class SchemaMask implements SchemaMaskInterface {
 		if (top === undefined || top.phase !== 'string') return
 		const needed = Math.max(0, top.min - top.length)
 		if (needed === 0) {
-			SchemaMask.#orWords(words, stringIndex.freeStringBits)
+			this.#orWords(words, stringIndex.freeStringBits)
 		} else {
-			SchemaMask.#orWords(words, stringIndex.interiorBits)
+			this.#orWords(words, stringIndex.interiorBits)
 			for (const group of stringIndex.emptySuffixClosing) {
 				if (group.prefixChars >= needed) {
-					SchemaMask.#setTokenBits(words, group.ids)
+					this.#setTokenBits(words, group.ids)
 				}
 			}
 		}
@@ -826,11 +835,11 @@ export class SchemaMask implements SchemaMaskInterface {
 			cursor.valid = bytes.length
 			cursor.fail = Number.POSITIVE_INFINITY
 			if (needed === 0) {
-				SchemaMask.#setTokenBits(words, entry.allIds)
+				this.#setTokenBits(words, entry.allIds)
 			} else {
 				for (const group of entry.byChars) {
 					if (group.prefixChars >= needed) {
-						SchemaMask.#setTokenBits(words, group.ids)
+						this.#setTokenBits(words, group.ids)
 					}
 				}
 			}
@@ -877,7 +886,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			cursor.valid = bytes.length
 			cursor.fail = Number.POSITIVE_INFINITY
-			SchemaMask.#setTokenBits(words, entry.ids)
+			this.#setTokenBits(words, entry.ids)
 			cursor.index = i + 1
 		}
 	}
@@ -914,7 +923,7 @@ export class SchemaMask implements SchemaMaskInterface {
 
 	// Renders one stack frame key for bitmask lookup while keeping `state.key` & `force()` exact.
 	#renderBitmaskFrameKey(frame: MaskFrame): string {
-		if (frame.phase !== 'number') return SchemaMask.#renderFrameKey(frame)
+		if (frame.phase !== 'number') return renderMaskFrameKey(frame)
 		const rawNode = frame.node === -1 ? undefined : this.#grammar.nodes[frame.node]
 		const unbounded =
 			rawNode === undefined ||
@@ -926,17 +935,27 @@ export class SchemaMask implements SchemaMaskInterface {
 			frame.text.includes('E') ||
 			(!integer && this.#hasLargeExpToken)
 		) {
-			return SchemaMask.#renderFrameKey(frame)
+			return renderMaskFrameKey(frame)
 		}
-		const phase = SchemaMask.#classifyUnboundedNumberPhase(frame.text)
+		// The finite automaton phase of an exponent-free unbounded number prefix.
+		const phase =
+			frame.text === ''
+				? 'empty'
+				: frame.text === '-'
+					? 'sign'
+					: frame.text === '0' || frame.text === '-0'
+						? 'zero'
+						: frame.text.endsWith('.')
+							? 'point'
+							: frame.text.includes('.')
+								? 'fraction'
+								: 'whole'
 		const rem = 24 - frame.text.length
 		return `n${frame.node}:${phase}:${rem}`
 	}
 
 	// Builds longest-common-prefix byte counts across a sorted slice of byte pieces.
-	static #buildLcp(
-		pieces: ReadonlyArray<{ readonly bytes: Uint8Array }>,
-	): Uint32Array<ArrayBuffer> {
+	#buildLcp(pieces: ReadonlyArray<{ readonly bytes: Uint8Array }>): Uint32Array<ArrayBuffer> {
 		const lcp = new Uint32Array(pieces.length)
 		for (let i = 1; i < pieces.length; i += 1) {
 			const prev = pieces[i - 1]?.bytes
@@ -956,9 +975,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	// Builds exclusive end indices for each opening byte bucket in a sorted piece array.
-	static #buildByteEnd(
-		pieces: ReadonlyArray<{ readonly bytes: Uint8Array }>,
-	): Uint32Array<ArrayBuffer> {
+	#buildByteEnd(pieces: ReadonlyArray<{ readonly bytes: Uint8Array }>): Uint32Array<ArrayBuffer> {
 		const byteEnd = new Uint32Array(256)
 		for (let i = 0; i < pieces.length; i += 1) {
 			const lead = pieces[i]?.bytes[0]
@@ -968,7 +985,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	// Classifies a token byte sequence as string interior, closing quote + suffix, or string-invalid.
-	static #classifyStringBytes(
+	#classifyStringBytes(
 		bytes: Uint8Array,
 	):
 		| { readonly kind: 'interior'; readonly units: number }
@@ -1009,7 +1026,7 @@ export class SchemaMask implements SchemaMaskInterface {
 					return { kind: 'invalid' }
 				}
 			} else if (st.escape >= 2) {
-				if (!SchemaMask.#isHex(byte)) return { kind: 'invalid' }
+				if (!matchesHexDigit(byte)) return { kind: 'invalid' }
 				if (st.escape < 5) {
 					st.escape += 1
 				} else {
@@ -1023,7 +1040,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			} else if (byte >= 0x20 && byte <= 0x7f) {
 				st.chars += 1
 			} else {
-				const utf8 = SchemaMask.#readUtf8Lead(byte)
+				const utf8 = parseUTF8Lead(byte)
 				if (utf8 === undefined) return { kind: 'invalid' }
 				st.pending = utf8[0]
 				st.low = utf8[1]
@@ -1036,7 +1053,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	// Sets one bit per token id in a packed 32-bit bitset.
-	static #setTokenBits(words: Uint32Array, ids: readonly number[]): void {
+	#setTokenBits(words: Uint32Array, ids: readonly number[]): void {
 		for (const tokenId of ids) {
 			const wordIndex = tokenId >>> 5
 			words[wordIndex] = (words[wordIndex] ?? 0) | (1 << (tokenId & 31))
@@ -1044,29 +1061,10 @@ export class SchemaMask implements SchemaMaskInterface {
 	}
 
 	// Performs bitwise OR of `source` into `target` in place across 32-bit words.
-	static #orWords(target: Uint32Array, source: Uint32Array): void {
+	#orWords(target: Uint32Array, source: Uint32Array): void {
 		for (let i = 0; i < source.length; i += 1) {
 			target[i] = (target[i] ?? 0) | (source[i] ?? 0)
 		}
-	}
-
-	// Compares two raw token byte slices lexicographically by unsigned byte order.
-	static #compareTokenBytes(left: Uint8Array, right: Uint8Array): number {
-		const limit = Math.min(left.length, right.length)
-		for (let index = 0; index < limit; index += 1) {
-			const diff = (left[index] ?? 0) - (right[index] ?? 0)
-			if (diff !== 0) return diff
-		}
-		return left.length - right.length
-	}
-
-	// Classifies an exponent-free unbounded number prefix into its finite automaton phase.
-	static #classifyUnboundedNumberPhase(text: string): string {
-		if (text === '') return 'empty'
-		if (text === '-') return 'sign'
-		if (text === '0' || text === '-0') return 'zero'
-		if (text.endsWith('.')) return 'point'
-		return text.includes('.') ? 'fraction' : 'whole'
 	}
 
 	// Steps threads through all bytes of a token piece.
@@ -1140,7 +1138,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		spaces: number,
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
-		if (spaces < SCHEMA_SPACE_LIMIT && SchemaMask.#isSpace(byte)) {
+		if (spaces < SCHEMA_SPACE_LIMIT && matchesJSONSpace(byte)) {
 			return [[...rest, { phase: 'value', node: nodeIndex, spaces: spaces + 1 }]]
 		}
 		const node: SchemaNode =
@@ -1288,12 +1286,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (remaining > 0) {
 				return [[...rest, { ...frame, pending: remaining, low: 0x80, high: 0xbf }]]
 			}
-			const nextLength = SchemaMask.#advanceLength(
-				frame.length,
-				frame.astral ? 2 : 1,
-				frame.min,
-				frame.max,
-			)
+			const nextLength = computeMaskLength(frame.length, frame.astral ? 2 : 1, frame.min, frame.max)
 			return [
 				[
 					...rest,
@@ -1315,18 +1308,18 @@ export class SchemaMask implements SchemaMaskInterface {
 				byte === 0x72 ||
 				byte === 0x74
 			) {
-				const nextLength = SchemaMask.#advanceLength(frame.length, 1, frame.min, frame.max)
+				const nextLength = computeMaskLength(frame.length, 1, frame.min, frame.max)
 				return [[...rest, { ...frame, escape: 0, length: nextLength }]]
 			}
 			return []
 		}
 		if (frame.escape >= 2) {
-			if (!SchemaMask.#isHex(byte)) return []
+			if (!matchesHexDigit(byte)) return []
 			if (frame.escape < 5) {
 				const nextEscape = frame.escape === 2 ? 3 : frame.escape === 3 ? 4 : 5
 				return [[...rest, { ...frame, escape: nextEscape }]]
 			}
-			const nextLength = SchemaMask.#advanceLength(frame.length, 1, frame.min, frame.max)
+			const nextLength = computeMaskLength(frame.length, 1, frame.min, frame.max)
 			return [[...rest, { ...frame, escape: 0, length: nextLength }]]
 		}
 		if (byte === 0x22) {
@@ -1338,10 +1331,10 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		if (byte >= 0x20 && byte <= 0x7f) {
 			if (frame.max !== undefined && frame.length + 1 > frame.max) return []
-			const nextLength = SchemaMask.#advanceLength(frame.length, 1, frame.min, frame.max)
+			const nextLength = computeMaskLength(frame.length, 1, frame.min, frame.max)
 			return [[...rest, { ...frame, length: nextLength }]]
 		}
-		const utf8 = SchemaMask.#readUtf8Lead(byte)
+		const utf8 = parseUTF8Lead(byte)
 		if (utf8 === undefined) return []
 		const units = utf8[3] ? 2 : 1
 		if (frame.max !== undefined && frame.length + units > frame.max) return []
@@ -1356,7 +1349,14 @@ export class SchemaMask implements SchemaMaskInterface {
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
 		const results: Array<readonly MaskFrame[]> = []
-		if (SchemaMask.#isNumberChar(byte)) {
+		if (
+			(byte >= 0x30 && byte <= 0x39) ||
+			byte === 0x2d ||
+			byte === 0x2b ||
+			byte === 0x2e ||
+			byte === 0x65 ||
+			byte === 0x45
+		) {
 			const next = `${text}${String.fromCharCode(byte)}`
 			if (this.#isFeasibleNumberPrefix(nodeIndex, next)) {
 				results.push([...rest, { phase: 'number', node: nodeIndex, text: next }])
@@ -1378,7 +1378,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.element : -1
 		const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
 		const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
-		if (frame.spaces < SCHEMA_SPACE_LIMIT && SchemaMask.#isSpace(byte)) {
+		if (frame.spaces < SCHEMA_SPACE_LIMIT && matchesJSONSpace(byte)) {
 			return [[...rest, { ...frame, spaces: frame.spaces + 1 }]]
 		}
 		if (frame.stage === 'open') {
@@ -1429,7 +1429,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		const properties = rawNode !== undefined && rawNode.form === 'object' ? rawNode.properties : []
 		const required = rawNode !== undefined && rawNode.form === 'object' ? rawNode.required : []
 		const additional = rawNode !== undefined && rawNode.form === 'object' ? rawNode.additional : -1
-		if (frame.spaces < SCHEMA_SPACE_LIMIT && SchemaMask.#isSpace(byte)) {
+		if (frame.spaces < SCHEMA_SPACE_LIMIT && matchesJSONSpace(byte)) {
 			return [[...rest, { ...frame, spaces: frame.spaces + 1 }]]
 		}
 		const allRequired = required.every((name) => frame.seen.includes(name))
@@ -1586,7 +1586,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			return []
 		}
 		if (frame.escape >= 2) {
-			if (!SchemaMask.#isHex(byte)) return []
+			if (!matchesHexDigit(byte)) return []
 			const nextEscape =
 				frame.escape === 2 ? 3 : frame.escape === 3 ? 4 : frame.escape === 4 ? 5 : 0
 			return [
@@ -1637,7 +1637,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		if (byte >= 0x20 && byte <= 0x7f) {
 			return [[...rest, { ...frame, raw: `${frame.raw}${String.fromCharCode(byte)}` }]]
 		}
-		const utf8 = SchemaMask.#readUtf8Lead(byte)
+		const utf8 = parseUTF8Lead(byte)
 		if (utf8 === undefined) return []
 		return [
 			[
@@ -2057,7 +2057,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		while (bounds.lo < bounds.hi) {
 			const mid = (bounds.lo + bounds.hi) >>> 1
 			const candidate = sorted[mid]
-			if (candidate !== undefined && SchemaMask.#compareTokenBytes(candidate.bytes, prefix) < 0) {
+			if (candidate !== undefined && compareTokenBytes(candidate.bytes, prefix) < 0) {
 				bounds.lo = mid + 1
 			} else {
 				bounds.hi = mid
@@ -2065,7 +2065,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		const lo = bounds.lo
 		const first = sorted[lo]
-		if (first === undefined || !SchemaMask.#startsWithBytes(first.bytes, prefix)) return false
+		if (first === undefined || !matchesElements(first.bytes.subarray(0, prefix.length), prefix))
+			return false
 		const lcp = this.#lcp
 		const stack: Array<readonly MaskThread[]> = [cutThreads]
 		const cursor = { valid: 0, fail: Number.POSITIVE_INFINITY }
@@ -2105,15 +2106,6 @@ export class SchemaMask implements SchemaMaskInterface {
 			stack[d + 1] = next
 		}
 		return tailLen
-	}
-
-	// Checks whether `bytes` starts with `prefix` at the byte level.
-	static #startsWithBytes(bytes: Uint8Array, prefix: Uint8Array): boolean {
-		if (bytes.length < prefix.length) return false
-		for (let index = 0; index < prefix.length; index += 1) {
-			if (bytes[index] !== prefix[index]) return false
-		}
-		return true
 	}
 
 	// Encodes the longest complete valid UTF-8 prefix of forced bytes through tokenizer.encode.
@@ -2194,86 +2186,10 @@ export class SchemaMask implements SchemaMaskInterface {
 
 	// Builds an immutable MaskThread with a canonical frame-stack key.
 	#buildThread(frames: readonly MaskFrame[]): MaskThread {
-		const key = frames.map((frame) => SchemaMask.#renderFrameKey(frame)).join('/')
+		const key = frames.map(renderMaskFrameKey).join('/')
 		return Object.freeze({
 			key,
 			frames: Object.freeze(frames),
 		})
-	}
-
-	// Renders a deterministic string key for one pushdown stack frame.
-	static #renderFrameKey(frame: MaskFrame): string {
-		switch (frame.phase) {
-			case 'value':
-				return `v${frame.node}:${frame.spaces}`
-			case 'bytes':
-				return `b${frame.offset}:${Array.from(frame.bytes.subarray(frame.offset)).join(',')}`
-			case 'enum':
-				return `e${frame.node}:${frame.offset}:${frame.choices.join(',')}`
-			case 'string':
-				return `s${frame.min}:${frame.max ?? ''}:${frame.length}:${frame.escape}:${frame.pending}:${frame.low}:${frame.high}:${frame.astral ? '1' : '0'}`
-			case 'number':
-				return `n${frame.node}:${frame.text}`
-			case 'array':
-				return `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}`
-			case 'object':
-				return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaces}:${frame.seen.join('\u0000')}`
-			case 'key':
-				return `k${frame.node}:${frame.offset}:${frame.choices.join(',')}`
-			case 'openKey':
-				return `ok${frame.node}:${frame.escape}:${frame.pending}:${frame.low}:${frame.high}:${frame.raw}`
-		}
-	}
-
-	// Advances a string UTF-16 length counter, clamping unbounded strings at minLength for finite cache keys.
-	static #advanceLength(
-		current: number,
-		delta: number,
-		min: number,
-		max: number | undefined,
-	): number {
-		return max === undefined ? Math.min(current + delta, min) : current + delta
-	}
-
-	// Decodes a UTF-8 multi-byte lead byte into [remaining, nextLow, nextHigh, isAstral].
-	static #readUtf8Lead(
-		byte: number,
-	): readonly [remaining: number, low: number, high: number, astral: boolean] | undefined {
-		if (byte >= 0xc2 && byte <= 0xdf) return [1, 0x80, 0xbf, false]
-		if (byte === 0xe0) return [2, 0xa0, 0xbf, false]
-		if ((byte >= 0xe1 && byte <= 0xec) || byte === 0xee || byte === 0xef) {
-			return [2, 0x80, 0xbf, false]
-		}
-		if (byte === 0xed) return [2, 0x80, 0x9f, false]
-		if (byte === 0xf0) return [3, 0x90, 0xbf, true]
-		if (byte >= 0xf1 && byte <= 0xf3) return [3, 0x80, 0xbf, true]
-		if (byte === 0xf4) return [3, 0x80, 0x8f, true]
-		return undefined
-	}
-
-	// Checks whether a byte is an RFC 8259 JSON whitespace character.
-	static #isSpace(byte: number): boolean {
-		return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d
-	}
-
-	// Checks whether a byte is an ASCII hexadecimal digit.
-	static #isHex(byte: number): boolean {
-		return (
-			(byte >= 0x30 && byte <= 0x39) ||
-			(byte >= 0x41 && byte <= 0x46) ||
-			(byte >= 0x61 && byte <= 0x66)
-		)
-	}
-
-	// Checks whether a byte can appear inside an RFC 8259 JSON number token.
-	static #isNumberChar(byte: number): boolean {
-		return (
-			(byte >= 0x30 && byte <= 0x39) ||
-			byte === 0x2d ||
-			byte === 0x2b ||
-			byte === 0x2e ||
-			byte === 0x65 ||
-			byte === 0x45
-		)
 	}
 }
