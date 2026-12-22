@@ -679,6 +679,10 @@ import {
 	packIm2ColStrip,
 	rasterizeVAEOutput,
 	planDiffuserBanks,
+	BYTE_LEVEL_PATTERN,
+	CLIP_PATTERN,
+	DIGIT_PATTERN,
+	QWEN35_PATTERN,
 } from '@src/core'
 import type { JudgeRequest } from '@orkestrel/agent'
 import { isJudgeError } from '@orkestrel/agent'
@@ -867,6 +871,7 @@ import {
 	computeReferenceTimestep,
 	computeReferenceUpsample2x,
 	convertNCHWToRGB,
+	buildSeededWords,
 } from '../../setup.js'
 import { isRecord, parseJSONAs, seededRandom } from '@orkestrel/contract'
 import {
@@ -5024,6 +5029,61 @@ describe('byte-level BPE helpers', () => {
 		expect(splitPieces('ab12c', /\p{N}/gu)).toStrictEqual(['ab', '1', '2', 'c'])
 		expect(splitPieces('', /\p{N}/gu)).toStrictEqual([])
 		expect(splitPieces('abc', /\p{N}/gu)).toStrictEqual(['abc'])
+	})
+
+	it('splits text at an empty match and keeps no empty piece', () => {
+		expect(splitPieces('abab', /(?=b)/gu)).toStrictEqual(['a', 'ba', 'b'])
+		expect(splitPieces('ab', /x*/gu)).toStrictEqual(['a', 'b'])
+		expect(splitPieces('a1', /(?<=a)1|\s*/gu)).toStrictEqual(['a', '1'])
+	})
+
+	it.for([
+		{ label: 'the digit pattern', pattern: DIGIT_PATTERN },
+		{ label: 'the byte-level pattern', pattern: BYTE_LEVEL_PATTERN },
+		{ label: 'the Qwen3.5 pattern', pattern: QWEN35_PATTERN },
+		{ label: 'the CLIP pattern', pattern: CLIP_PATTERN },
+		{ label: 'a pattern of empty matches', pattern: /(?=b)|(?<=\s)/gu },
+		{ label: 'a pattern mixing empty and lookbehind matches', pattern: /(?<=a)b|\s*|'s/gu },
+	])('splits seeded texts by $label into the pieces its cut list gives', ({ pattern }) => {
+		const alphabet = [
+			'a',
+			'b',
+			'Z',
+			'\u{e9}',
+			'x\u{301}',
+			'1',
+			'7',
+			'\u{663}',
+			' ',
+			'  ',
+			'\n',
+			'\r\n',
+			'\t',
+			"'s",
+			"'LL",
+			'!',
+			'.',
+			'-',
+			'<|endoftext|>',
+			'\u{4e2d}',
+			'\u{1f600}',
+		]
+		const texts = buildSeededWords(20_261_222, alphabet, 400, 64).map((word) => word.join(''))
+		for (const text of texts) {
+			const bounds = Array.from(text.matchAll(pattern), (match) => [
+				match.index,
+				match.index + match[0].length,
+			]).flat()
+			const cuts = [0, ...bounds, text.length]
+			const expected = cuts
+				.slice(1)
+				.map((end, index) => text.slice(cuts[index] ?? 0, end))
+				.filter((piece) => piece.length > 0)
+			const pieces = splitPieces(text, pattern)
+			expect(pieces).toStrictEqual(expected)
+			expect(pieces.join('')).toBe(text)
+		}
+		expect(pattern.lastIndex).toBe(0)
 	})
 
 	it('finds the pair ranked first, leftmost on a tie', () => {

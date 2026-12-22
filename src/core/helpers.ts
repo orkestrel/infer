@@ -6963,15 +6963,18 @@ export function buildByteTable(): readonly string[] {
  * ```
  */
 export function splitPieces(text: string, pattern: RegExp): readonly string[] {
-	const bounds = Array.from(text.matchAll(pattern), (match) => [
-		match.index,
-		match.index + match[0].length,
-	]).flat()
-	const cuts = [0, ...bounds, text.length]
-	return cuts
-		.slice(1)
-		.map((end, index) => text.slice(cuts[index] ?? 0, end))
-		.filter((piece) => piece.length > 0)
+	const matches = Array.from(text.matchAll(pattern))
+	const pieces: string[] = []
+	let cursor = 0
+	for (let index = 0; index < matches.length; index += 1) {
+		const match = matches[index]
+		if (match === undefined) continue
+		if (match.index > cursor) pieces.push(text.slice(cursor, match.index))
+		if (match[0].length > 0) pieces.push(match[0])
+		cursor = match.index + match[0].length
+	}
+	if (cursor < text.length) pieces.push(text.slice(cursor))
+	return pieces
 }
 
 /**
