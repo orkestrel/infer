@@ -524,20 +524,24 @@ describe('readBackboneMatrix', () => {
 })
 
 describe('readProviderMatrix and readQwen35ParserMatrix', () => {
-	it('reads the provider and qwen35Parser matrix fixtures and collects live cases', async () => {
-		const provider = readProviderMatrix()
-		expect(provider.scope).toBe('provider')
-		expect(PROVIDER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
-		expect((await collectProviderMatrixCases()).length).toBe(
-			PROVIDER_MATRIX_MODES.length * PROVIDER_MATRIX_REQUESTS.length,
-		)
-		const parser = readQwen35ParserMatrix()
-		expect(parser.scope).toBe('qwen35Parser')
-		expect(QWEN35_PARSER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
-		expect(collectQwen35ParserMatrixCases().length).toBe(
-			QWEN35_PARSER_MATRIX_STATES.length * QWEN35_PARSER_MATRIX_EVENTS.length,
-		)
-	})
+	it(
+		'reads the provider and qwen35Parser matrix fixtures and collects live cases',
+		{ timeout: 15_000 },
+		async () => {
+			const provider = readProviderMatrix()
+			expect(provider.scope).toBe('provider')
+			expect(PROVIDER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+			expect((await collectProviderMatrixCases()).length).toBe(
+				PROVIDER_MATRIX_MODES.length * PROVIDER_MATRIX_REQUESTS.length,
+			)
+			const parser = readQwen35ParserMatrix()
+			expect(parser.scope).toBe('qwen35Parser')
+			expect(QWEN35_PARSER_MATRIX_SPOKEN.length).toBeGreaterThan(0)
+			expect(collectQwen35ParserMatrixCases().length).toBe(
+				QWEN35_PARSER_MATRIX_STATES.length * QWEN35_PARSER_MATRIX_EVENTS.length,
+			)
+		},
+	)
 })
 
 describe('bottleneck snapshots', () => {

@@ -3065,11 +3065,17 @@ describe('Backbone', () => {
 		})
 
 		it.for([
-			['the attention base', BASE, 32],
-			['the hybrid base', HYBRID, 32],
+			['the attention base', 0, BASE, 32],
+			['the attention base', 1, BASE, 32],
+			['the attention base', 2, BASE, 32],
+			['the attention base', 3, BASE, 32],
+			['the hybrid base', 0, HYBRID, 32],
+			['the hybrid base', 1, HYBRID, 32],
+			['the hybrid base', 2, HYBRID, 32],
+			['the hybrid base', 3, HYBRID, 32],
 		] as const)(
-			'matches single-step generation token for token when SpanMask transitions out of free phase at batch indices 0, 1, 2, or 3 on %s',
-			async ([, base, limit]) => {
+			'matches single-step generation token for token on %s when SpanMask transitions out of free phase at batch index %s',
+			async ([, transitionIndex, base, limit]) => {
 				const { tokenizer, thinkCloseId } = createThinkSchemaTokenizer()
 				const schema = {
 					type: 'object',
@@ -3088,122 +3094,120 @@ describe('Backbone', () => {
 					}),
 				)
 				expect(freeTrace.length).toBeGreaterThanOrEqual(5)
-				for (const transitionIndex of [0, 1, 2, 3] as const) {
-					const advOpts = await createRoundOptions(base, limit)
-					const advSelectable = createSelectionForward(
-						new KernelForward(pickKernelForwardOptions(advOpts)),
-					)
-					const advBackbone = new Backbone({
-						...advOpts,
+				const advOpts = await createRoundOptions(base, limit)
+				const advSelectable = createSelectionForward(
+					new KernelForward(pickKernelForwardOptions(advOpts)),
+				)
+				const advBackbone = new Backbone({
+					...advOpts,
+					tokenizer,
+					forward: advSelectable.forward,
+				})
+				const stepOpts = await createRoundOptions(base, limit)
+				const stepSelectable = createSelectionForward(
+					new KernelForward(pickKernelForwardOptions(stepOpts)),
+				)
+				const { advance: _drop, ...stepOnly } = stepSelectable.forward
+				const stepBackbone = new Backbone({
+					...stepOpts,
+					tokenizer,
+					forward: stepOnly,
+				})
+				onTestFinished(async () => {
+					await advBackbone.destroy()
+					await stepBackbone.destroy()
+				})
+				const open = freeTrace.slice(0, 2 + transitionIndex)
+				const vocabulary = advOpts.context.architecture.vocabulary
+				const advMask = createSpanMask({
+					inner: createSchemaMask({
+						grammar: compileSchemaGrammar(schema),
 						tokenizer,
-						forward: advSelectable.forward,
-					})
-					const stepOpts = await createRoundOptions(base, limit)
-					const stepSelectable = createSelectionForward(
-						new KernelForward(pickKernelForwardOptions(stepOpts)),
-					)
-					const { advance: _drop, ...stepOnly } = stepSelectable.forward
-					const stepBackbone = new Backbone({
-						...stepOpts,
+						vocabulary,
+					}),
+					open,
+				})
+				const stepMask = createSpanMask({
+					inner: createSchemaMask({
+						grammar: compileSchemaGrammar(schema),
 						tokenizer,
-						forward: stepOnly,
-					})
-					onTestFinished(async () => {
-						await advBackbone.destroy()
-						await stepBackbone.destroy()
-					})
-					const open = freeTrace.slice(0, 2 + transitionIndex)
-					const vocabulary = advOpts.context.architecture.vocabulary
-					const advMask = createSpanMask({
-						inner: createSchemaMask({
-							grammar: compileSchemaGrammar(schema),
-							tokenizer,
-							vocabulary,
-						}),
-						open,
-					})
-					const stepMask = createSpanMask({
-						inner: createSchemaMask({
-							grammar: compileSchemaGrammar(schema),
-							tokenizer,
-							vocabulary,
-						}),
-						open,
-					})
-					const advRes = await collectGeneration(
-						advBackbone.generate(prompt, {
-							limit: 16,
-							sampler: createSampler({ temperature: 0 }),
-							mask: advMask,
-						}),
-					)
-					const stepRes = await collectGeneration(
-						stepBackbone.generate(prompt, {
-							limit: 16,
-							sampler: createSampler({ temperature: 0 }),
-							mask: stepMask,
-						}),
-					)
-					expect(advRes).toStrictEqual(stepRes)
-					expect(advRes[0].slice(0, 2 + transitionIndex)).toStrictEqual(open)
-					expect(
-						advSelectable.calls.calls.some(([op, , count]) => op === 'advance' && count === 4),
-					).toBe(true)
+						vocabulary,
+					}),
+					open,
+				})
+				const advRes = await collectGeneration(
+					advBackbone.generate(prompt, {
+						limit: 16,
+						sampler: createSampler({ temperature: 0 }),
+						mask: advMask,
+					}),
+				)
+				const stepRes = await collectGeneration(
+					stepBackbone.generate(prompt, {
+						limit: 16,
+						sampler: createSampler({ temperature: 0 }),
+						mask: stepMask,
+					}),
+				)
+				expect(advRes).toStrictEqual(stepRes)
+				expect(advRes[0].slice(0, 2 + transitionIndex)).toStrictEqual(open)
+				expect(
+					advSelectable.calls.calls.some(([op, , count]) => op === 'advance' && count === 4),
+				).toBe(true)
 
-					// Also verify SpanMask limit-triggered </think>{ transition at the same batch index.
-					const limAdvOpts = await createRoundOptions(base, limit)
-					const limAdvSel = createSelectionForward(
-						new KernelForward(pickKernelForwardOptions(limAdvOpts)),
-					)
-					const limAdvBb = new Backbone({ ...limAdvOpts, tokenizer, forward: limAdvSel.forward })
-					const limStepOpts = await createRoundOptions(base, limit)
-					const limStepSel = createSelectionForward(
-						new KernelForward(pickKernelForwardOptions(limStepOpts)),
-					)
-					const { advance: _dropLim, ...limStepOnly } = limStepSel.forward
-					const limStepBb = new Backbone({ ...limStepOpts, tokenizer, forward: limStepOnly })
-					onTestFinished(async () => {
-						await limAdvBb.destroy()
-						await limStepBb.destroy()
-					})
-					const spanLimit = 2 + transitionIndex
-					const limAdvRes = await collectGeneration(
-						limAdvBb.generate(prompt, {
-							limit: 16,
-							sampler: createSampler({ temperature: 0 }),
-							mask: createSpanMask({
-								inner: createSchemaMask({
-									grammar: compileSchemaGrammar(schema),
-									tokenizer,
-									vocabulary,
-								}),
-								open: [thinkCloseId],
-								limit: spanLimit,
+				// Also verify SpanMask limit-triggered </think>{ transition at the same batch index.
+				const limAdvOpts = await createRoundOptions(base, limit)
+				const limAdvSel = createSelectionForward(
+					new KernelForward(pickKernelForwardOptions(limAdvOpts)),
+				)
+				const limAdvBb = new Backbone({ ...limAdvOpts, tokenizer, forward: limAdvSel.forward })
+				const limStepOpts = await createRoundOptions(base, limit)
+				const limStepSel = createSelectionForward(
+					new KernelForward(pickKernelForwardOptions(limStepOpts)),
+				)
+				const { advance: _dropLim, ...limStepOnly } = limStepSel.forward
+				const limStepBb = new Backbone({ ...limStepOpts, tokenizer, forward: limStepOnly })
+				onTestFinished(async () => {
+					await limAdvBb.destroy()
+					await limStepBb.destroy()
+				})
+				const spanLimit = 2 + transitionIndex
+				const limAdvRes = await collectGeneration(
+					limAdvBb.generate(prompt, {
+						limit: 16,
+						sampler: createSampler({ temperature: 0 }),
+						mask: createSpanMask({
+							inner: createSchemaMask({
+								grammar: compileSchemaGrammar(schema),
+								tokenizer,
+								vocabulary,
 							}),
+							open: [thinkCloseId],
+							limit: spanLimit,
 						}),
-					)
-					const limStepRes = await collectGeneration(
-						limStepBb.generate(prompt, {
-							limit: 16,
-							sampler: createSampler({ temperature: 0 }),
-							mask: createSpanMask({
-								inner: createSchemaMask({
-									grammar: compileSchemaGrammar(schema),
-									tokenizer,
-									vocabulary,
-								}),
-								open: [thinkCloseId],
-								limit: spanLimit,
+					}),
+				)
+				const limStepRes = await collectGeneration(
+					limStepBb.generate(prompt, {
+						limit: 16,
+						sampler: createSampler({ temperature: 0 }),
+						mask: createSpanMask({
+							inner: createSchemaMask({
+								grammar: compileSchemaGrammar(schema),
+								tokenizer,
+								vocabulary,
 							}),
+							open: [thinkCloseId],
+							limit: spanLimit,
 						}),
-					)
-					expect(limAdvRes).toStrictEqual(limStepRes)
-					expect(limAdvRes[0][spanLimit]).toBe(thinkCloseId)
-					expect(limAdvRes[0][spanLimit + 1]).toBe('{'.charCodeAt(0))
-					expect(
-						limAdvSel.calls.calls.some(([op, , count]) => op === 'advance' && count === 4),
-					).toBe(true)
-				}
+					}),
+				)
+				expect(limAdvRes).toStrictEqual(limStepRes)
+				expect(limAdvRes[0][spanLimit]).toBe(thinkCloseId)
+				expect(limAdvRes[0][spanLimit + 1]).toBe('{'.charCodeAt(0))
+				expect(limAdvSel.calls.calls.some(([op, , count]) => op === 'advance' && count === 4)).toBe(
+					true,
+				)
 			},
 		)
 	})
