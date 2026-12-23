@@ -239,6 +239,32 @@ describe('repackQ8_0Run', () => {
 		)
 		expect(Array.from(packed.subarray(64))).toStrictEqual([0, 1, 34, 35])
 	})
+
+	it('returns any window of a repacked run equal to the same window of the whole run', () => {
+		// Three whole blocks and 5 stray bytes, which no window reads.
+		const blocks = Uint8Array.from({ length: 107 }, (_, index) => (index * 37 + 11) % 256)
+		const whole = Array.from({ length: 102 }, (_, at) =>
+			at < 96
+				? blocks[Math.floor(at / 32) * 34 + 2 + (at % 32)]
+				: blocks[Math.floor((at - 96) / 2) * 34 + (at % 2)],
+		)
+		expect(Array.from(repackQ8_0Run(blocks))).toStrictEqual(whole)
+		for (const [start, end] of [
+			[0, 102],
+			[0, 0],
+			[5, 9],
+			[31, 33],
+			[17, 80],
+			[95, 97],
+			[60, 101],
+			[96, 102],
+			[97, 100],
+			[101, 102],
+		] as const) {
+			expect(Array.from(repackQ8_0Run(blocks, start, end))).toStrictEqual(whole.slice(start, end))
+		}
+		expect(Array.from(repackQ8_0Run(blocks, 50))).toStrictEqual(whole.slice(50))
+	})
 })
 
 describe('computeRotaryImage', () => {

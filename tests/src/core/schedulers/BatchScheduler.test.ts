@@ -1,6 +1,7 @@
 import type {
 	AdapterTarget,
 	BatchPage,
+	BatchResult,
 	CacheFormat,
 	DeltaState,
 	EvictCommand,
@@ -75,6 +76,7 @@ import {
 	createBatchSchedulerFixture,
 	createBrokenClearMask,
 	createForbiddingMask,
+	createForcedTestMask,
 	createRecordingForward,
 	createSelectionForward,
 	findArgmax,
@@ -129,7 +131,7 @@ describe('BatchScheduler', () => {
 			onTestFinished(() => fx.destroy())
 
 			const stepEvents = createRecorder<[rows: number, active: number]>()
-			const tokenEvents = createRecorder<[slot: number, token: number]>()
+			const tokenEvents = createRecorder<[slot: number, token: number, forced: boolean]>()
 			fx.scheduler.emitter.on('step', stepEvents.handler)
 			fx.scheduler.emitter.on('token', tokenEvents.handler)
 
@@ -1604,5 +1606,457 @@ describe('BatchScheduler prefix boundary', () => {
 		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { limit: 16 })
 		onTestFinished(() => fx.destroy())
 		await expect(fx.scheduler.evict?.(['a'.repeat(64)])).resolves.toBeUndefined()
+	})
+})
+
+describe('BatchScheduler forced ids', () => {
+	it('marks each forced id in its token event', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { limit: 16 })
+		onTestFinished(() => fx.destroy())
+		const heard = createRecorder<[slot: number, token: number, forced: boolean]>()
+		fx.scheduler.emitter.on('token', heard.handler)
+		expect(
+			await collectGeneration(
+				fx.scheduler.generate([1, 2, 3], {
+					mask: createForcedTestMask([10, 11], 12).mask,
+					limit: 4,
+				}),
+			),
+		).toStrictEqual([[10, 11, 12, 12], 'limit'])
+		expect(heard.calls).toStrictEqual([
+			[0, 10, true],
+			[0, 11, true],
+			[0, 12, false],
+			[0, 12, false],
+		])
+	})
+
+	it('delivers the opening forced ids after the last prompt row is read', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { limit: 16, chunk: 2 })
+		onTestFinished(() => fx.destroy())
+		const heard = createRecorder<[token: number, steps: number]>()
+		fx.scheduler.emitter.on('token', (_, token) => heard.handler(token, fx.calls.count))
+		const generation = fx.scheduler.generate([1, 2, 3, 4, 5], {
+			mask: createForcedTestMask([10, 11], 12).mask,
+			limit: 3,
+		})
+		expect(await generation.next()).toStrictEqual({ done: false, value: 10 })
+		expect(heard.calls).toStrictEqual([
+			[10, 3],
+			[11, 3],
+		])
+		expect(await collectGeneration(generation)).toStrictEqual([[11, 12], 'limit'])
+		expect(fx.scheduler.stats().active).toBe(0)
+	})
+
+	it('delivers a fully forced reply without a batch', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { limit: 16 })
+		onTestFinished(() => fx.destroy())
+		const heard = createRecorder<[slot: number, token: number, forced: boolean]>()
+		fx.scheduler.emitter.on('token', heard.handler)
+		expect(
+			await collectGeneration(
+				fx.scheduler.generate([1, 2, 3], {
+					mask: createForcedTestMask([10, 11], 12).mask,
+					limit: 2,
+				}),
+			),
+		).toStrictEqual([[10, 11], 'limit'])
+		expect(heard.calls).toStrictEqual([
+			[0, 10, true],
+			[0, 11, true],
+		])
+		expect(fx.calls.count).toBe(0)
+	})
+})
+
+describe('BatchScheduler caller code inside a step', () => {
+	const PROMPT = [1, 2, 3, 4, 5, 6, 7, 8]
+	const IDLE = { active: 0, queued: 0 }
+
+	it('completes a request a token listener starts while the only slot has a consumer that pulls late', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 1 })
+		onTestFinished(() => fx.destroy())
+		const started: Array<ReturnType<typeof collectGeneration>> = []
+		fx.scheduler.emitter.once('token', () => {
+			started.push(collectGeneration(fx.scheduler.generate([4, 5, 6], { limit: 3 })))
+		})
+		const first: number[] = []
+		for await (const token of fx.scheduler.generate([1, 2, 3], { limit: 3 })) {
+			first.push(token)
+			await new Promise((resolve) => setTimeout(resolve, 5))
+		}
+		expect([first, 'limit']).toStrictEqual(
+			await collectGeneration(fx.reference.generate([1, 2, 3], { limit: 3 })),
+		)
+		expect(await Promise.all(started)).toStrictEqual([
+			await collectGeneration(fx.reference.generate([4, 5, 6], { limit: 3 })),
+		])
+		expect(fx.scheduler.stats()).toMatchObject(IDLE)
+	})
+
+	it('completes a waiting request after a paused consumer that holds a slot aborts', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 2 })
+		onTestFinished(() => fx.destroy())
+		const controller = new AbortController()
+		const paused = [
+			fx.scheduler.generate([1, 2, 3], { limit: 4 }, controller.signal),
+			fx.scheduler.generate([7, 8, 9], { limit: 4 }),
+		]
+		await Promise.all(paused.map((generation) => generation.next()))
+		const waiting = collectGeneration(fx.scheduler.generate([4, 5, 6], { limit: 3 }))
+		await new Promise((resolve) => setTimeout(resolve, 5))
+		expect(fx.scheduler.stats()).toMatchObject({ active: 2, queued: 1 })
+		controller.abort()
+		expect(await waiting).toStrictEqual(
+			await collectGeneration(fx.reference.generate([4, 5, 6], { limit: 3 })),
+		)
+	})
+
+	it('serves a request that extends a prompt an evict listener aborted while it was cached', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { block: 4, prefixes: 2 })
+		onTestFinished(() => fx.destroy())
+		await collectGeneration(fx.scheduler.generate([11, 12, 13, 14, 15, 16, 17, 18], { limit: 1 }))
+		const controller = new AbortController()
+		fx.scheduler.emitter.once('evict', () => controller.abort())
+		await expect(
+			collectGeneration(fx.scheduler.generate(PROMPT, { limit: 2 }, controller.signal)),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		const extended = [...PROMPT, 9, 10]
+		expect(await collectGeneration(fx.scheduler.generate(extended, { limit: 3 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate(extended, { limit: 3 })),
+		)
+		expect(fx.scheduler.stats()).toMatchObject(IDLE)
+	})
+
+	it('rejects a request whose mask throws in bitset, completes its sibling, and serves a later request', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 2, prefixes: 0 })
+		onTestFinished(() => fx.destroy())
+		const fault = new Error('Broken mask bitset.')
+		const [broken, sibling] = await Promise.allSettled([
+			collectGeneration(
+				fx.scheduler.generate([1, 2, 3], {
+					limit: 2,
+					mask: {
+						...createForcedTestMask([]).mask,
+						bitset: () => {
+							throw fault
+						},
+					},
+				}),
+			),
+			collectGeneration(fx.scheduler.generate([4, 5, 6], { limit: 2 })),
+		])
+		const expected = await collectGeneration(fx.reference.generate([4, 5, 6], { limit: 2 }))
+		expect(broken).toStrictEqual({ status: 'rejected', reason: fault })
+		expect(sibling).toStrictEqual({ status: 'fulfilled', value: expected })
+		expect(await collectGeneration(fx.scheduler.generate([4, 5, 6], { limit: 2 }))).toStrictEqual(
+			expected,
+		)
+		expect(fx.scheduler.stats()).toMatchObject({ ...IDLE, pages: 0 })
+	})
+
+	it('rejects a request whose mask forces null and serves a later request', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { prefixes: 0 })
+		onTestFinished(() => fx.destroy())
+		await expect(
+			collectGeneration(
+				fx.scheduler.generate([1, 2, 3], {
+					limit: 2,
+					mask: { ...createForcedTestMask([]).mask, force: () => JSON.parse('null') },
+				}),
+			),
+		).rejects.toBeInstanceOf(TypeError)
+		expect(await collectGeneration(fx.scheduler.generate([1, 2, 3], { limit: 2 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate([1, 2, 3], { limit: 2 })),
+		)
+		expect(fx.scheduler.stats()).toMatchObject({ ...IDLE, pages: 0 })
+	})
+
+	it('rejects a request whose forward throws before it returns a promise and serves a later request', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE)
+		onTestFinished(() => fx.destroy())
+		const fault = new Error('Broken batch call.')
+		const faults = [fault]
+		const scheduler = new BatchScheduler({
+			forward: {
+				...fx.forward,
+				batch: (command) => {
+					const error = faults.shift()
+					if (error !== undefined) throw error
+					return fx.forward.batch(command)
+				},
+				destroy: async () => undefined,
+			},
+			tokenizer: fx.options.tokenizer,
+			architecture: fx.options.context.architecture,
+			digest: fx.options.digest,
+			prefixes: 0,
+		})
+		onTestFinished(() => scheduler.destroy())
+		await expect(collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 }))).rejects.toBe(fault)
+		const abandoned = scheduler.generate([1, 2, 3], { limit: 2 })
+		await abandoned.next()
+		await abandoned.return({ reason: 'end' })
+		expect(scheduler.stats()).toMatchObject({ ...IDLE, pages: 0 })
+		expect(await collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate([1, 2, 3], { limit: 2 })),
+		)
+	})
+
+	it('rejects every packed request when reading select from the forward throws and serves a later request', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE)
+		onTestFinished(() => fx.destroy())
+		const fault = new Error('Broken select accessor.')
+		const faults = [fault]
+		const scheduler = new BatchScheduler({
+			forward: Object.defineProperty({ ...fx.forward, destroy: async () => undefined }, 'select', {
+				get: () => {
+					const error = faults.shift()
+					if (error !== undefined) throw error
+					return undefined
+				},
+			}),
+			tokenizer: fx.options.tokenizer,
+			architecture: fx.options.context.architecture,
+			digest: fx.options.digest,
+			slots: 2,
+			prefixes: 0,
+		})
+		onTestFinished(() => scheduler.destroy())
+		expect(
+			await Promise.allSettled([
+				collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 })),
+				scheduler.predict([4, 5, 6]),
+			]),
+		).toStrictEqual([
+			{ status: 'rejected', reason: fault },
+			{ status: 'rejected', reason: fault },
+		])
+		expect(scheduler.stats()).toMatchObject({ ...IDLE, pages: 0 })
+		expect(await collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate([1, 2, 3], { limit: 2 })),
+		)
+	})
+
+	it('rejects every packed request when reading the batch result throws and serves a later request', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE)
+		onTestFinished(() => fx.destroy())
+		const fault = new Error('Broken batch result.')
+		const broken: BatchResult[] = [
+			{
+				logits: new Proxy<Array<Float32Array<ArrayBuffer>>>([], {
+					get: () => {
+						throw fault
+					},
+				}),
+			},
+		]
+		const scheduler = new BatchScheduler({
+			forward: {
+				...fx.forward,
+				batch: async (command) => broken.shift() ?? fx.forward.batch(command),
+				destroy: async () => undefined,
+			},
+			tokenizer: fx.options.tokenizer,
+			architecture: fx.options.context.architecture,
+			digest: fx.options.digest,
+			slots: 2,
+			prefixes: 0,
+		})
+		onTestFinished(() => scheduler.destroy())
+		expect(
+			await Promise.allSettled([
+				collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 })),
+				scheduler.predict([4, 5, 6]),
+			]),
+		).toStrictEqual([
+			{ status: 'rejected', reason: fault },
+			{ status: 'rejected', reason: fault },
+		])
+		expect(scheduler.stats()).toMatchObject({ ...IDLE, pages: 0 })
+		expect(await collectGeneration(scheduler.generate([1, 2, 3], { limit: 2 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate([1, 2, 3], { limit: 2 })),
+		)
+	})
+
+	it.each<readonly [method: string, forced: readonly number[]]>([
+		['clear', []],
+		['force', [10]],
+		['bitset', []],
+		['mask', []],
+		['advance', []],
+		['advance', [10]],
+	])(
+		'delivers no token of a request aborted inside mask.%s with forced ids %j and serves a later request',
+		async (method, forced) => {
+			const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 1, prefixes: 0 })
+			onTestFinished(() => fx.destroy())
+			const heard = createRecorder<[slot: number, token: number, forced: boolean]>()
+			fx.scheduler.emitter.on('token', heard.handler)
+			const controller = new AbortController()
+			const controllers = new Map([[method, controller]])
+			const { mask } = createForcedTestMask(forced)
+			await expect(
+				collectGeneration(
+					fx.scheduler.generate(
+						[1, 2, 3],
+						{
+							limit: 3,
+							mask: {
+								clear: () => {
+									controllers.get('clear')?.abort()
+									return mask.clear()
+								},
+								force: (state) => {
+									controllers.get('force')?.abort()
+									return mask.force?.(state)
+								},
+								bitset: () => {
+									controllers.get('bitset')?.abort()
+									return undefined
+								},
+								mask: (state, logits) => {
+									controllers.get('mask')?.abort()
+									mask.mask(state, logits)
+								},
+								advance: (state, token) => {
+									controllers.get('advance')?.abort()
+									return mask.advance(state, token)
+								},
+							},
+						},
+						controller.signal,
+					),
+				),
+			).rejects.toMatchObject({ code: 'ABORT' })
+			expect(heard.calls).toStrictEqual([])
+			expect(await collectGeneration(fx.scheduler.generate([1, 2, 3], { limit: 2 }))).toStrictEqual(
+				await collectGeneration(fx.reference.generate([1, 2, 3], { limit: 2 })),
+			)
+			expect(fx.scheduler.stats()).toMatchObject({ ...IDLE, pages: 0 })
+		},
+	)
+
+	it('rejects a request whose mask destroys the scheduler in clear', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE)
+		onTestFinished(() => fx.destroy())
+		const { mask } = createForcedTestMask([])
+		await expect(
+			collectGeneration(
+				fx.scheduler.generate([1, 2, 3], {
+					limit: 2,
+					mask: {
+						...mask,
+						clear: () => {
+							void fx.scheduler.destroy()
+							return mask.clear()
+						},
+					},
+				}),
+			),
+		).rejects.toMatchObject({ code: 'DESTROYED' })
+	})
+
+	it('switches the adapter a mask requests in clear with no active request and admits none behind it', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 2 })
+		onTestFinished(() => fx.destroy())
+		const adapter = await createAdapter(
+			new MemorySource(
+				buildTinyAdapterGGUF(fx.options.context.architecture, [[0, 'attn_q']], {
+					base: fx.options.digest,
+					seed: 29,
+				}),
+			),
+		)
+		const switches: Array<Promise<void>> = []
+		const active = createRecorder<[active: number]>()
+		const steps = createRecorder<[rows: number, active: number]>()
+		fx.scheduler.emitter.on('adapt', () => active.handler(fx.scheduler.stats().active))
+		fx.scheduler.emitter.on('step', steps.handler)
+		const { mask } = createForcedTestMask([])
+		const [first] = await Promise.all([
+			collectGeneration(
+				fx.scheduler.generate([1, 2, 3], {
+					limit: 3,
+					mask: {
+						...mask,
+						clear: () => {
+							switches.push(fx.scheduler.adapt(adapter))
+							return mask.clear()
+						},
+					},
+				}),
+			),
+			collectGeneration(fx.scheduler.generate([4, 5, 6], { limit: 2 })),
+		])
+		await Promise.all(switches)
+		expect(switches).toHaveLength(1)
+		expect(active.calls).toStrictEqual([[0]])
+		expect(steps.calls[0]).toStrictEqual([3, 1])
+		expect(first).toStrictEqual(
+			await collectGeneration(
+				fx.reference.generate([1, 2, 3], { limit: 3, mask: createForcedTestMask([]).mask }),
+			),
+		)
+		expect(fx.scheduler.adapter).toBe(adapter)
+		expect(fx.scheduler.stats()).toMatchObject(IDLE)
+	})
+})
+
+describe('BatchScheduler aborts from a token listener', () => {
+	const PROMPT = [1, 2, 3, 4, 5, 6, 7, 8]
+
+	it('ends a request aborted on its first drawn token and serves a request that extends its prompt', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, { limit: 32, block: 4, prefixes: 4 })
+		onTestFinished(() => fx.destroy())
+		const controller = new AbortController()
+		const steps = createRecorder<[rows: number, active: number]>()
+		fx.scheduler.emitter.on('step', steps.handler)
+		fx.scheduler.emitter.on('token', () => controller.abort())
+		await expect(
+			collectGeneration(fx.scheduler.generate(PROMPT, { limit: 4 }, controller.signal)),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(steps.calls).toStrictEqual([[8, 0]])
+		const extended = [...PROMPT, 9, 10]
+		expect(await collectGeneration(fx.scheduler.generate(extended, { limit: 3 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate(extended, { limit: 3 })),
+		)
+		expect(fx.scheduler.stats()).toMatchObject({ active: 0, queued: 0 })
+	})
+
+	it('ends a request aborted before its turn in the same step and serves a request that extends its prompt', async () => {
+		const fx = await createBatchSchedulerFixture(LLAMA_BASE, {
+			limit: 32,
+			slots: 2,
+			block: 4,
+			prefixes: 4,
+		})
+		onTestFinished(() => fx.destroy())
+		const controller = new AbortController()
+		const steps = createRecorder<[rows: number, active: number]>()
+		const slots = createRecorder<[slot: number]>()
+		fx.scheduler.emitter.on('step', steps.handler)
+		fx.scheduler.emitter.on('token', (slot) => {
+			slots.handler(slot)
+			controller.abort()
+		})
+		const first = [11, 12, 13, 14, 15, 16, 17, 18]
+		const [kept, ended] = await Promise.allSettled([
+			collectGeneration(fx.scheduler.generate(first, { limit: 3 })),
+			collectGeneration(fx.scheduler.generate(PROMPT, { limit: 3 }, controller.signal)),
+		])
+		expect(steps.calls[0]).toStrictEqual([16, 1])
+		expect(slots.calls).toStrictEqual([[0], [0], [0]])
+		expect(ended).toMatchObject({ status: 'rejected', reason: { code: 'ABORT' } })
+		expect(kept).toStrictEqual({
+			status: 'fulfilled',
+			value: await collectGeneration(fx.reference.generate(first, { limit: 3 })),
+		})
+		const extended = [...PROMPT, 9, 10]
+		expect(await collectGeneration(fx.scheduler.generate(extended, { limit: 3 }))).toStrictEqual(
+			await collectGeneration(fx.reference.generate(extended, { limit: 3 })),
+		)
+		expect(fx.scheduler.stats()).toMatchObject({ active: 0, queued: 0 })
 	})
 })

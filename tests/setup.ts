@@ -15,6 +15,7 @@ import type {
 	BatchResult,
 	BatchSchedulerInterface,
 	BatchSchedulerOptions,
+	BatchSpan,
 	ByteSourceInterface,
 	CacheFormat,
 	CacheState,
@@ -10220,7 +10221,7 @@ export async function collectDrafterGeneration(
  */
 export async function collectHeardGeneration(
 	generation: AsyncGenerator<number, GenerationResult>,
-	recorder: RecorderInterface<[token: number]>,
+	recorder: RecorderInterface<[token: number, forced: boolean]>,
 ): Promise<ReadonlyArray<readonly [token: number, heard: number]>> {
 	const steps: Array<readonly [token: number, heard: number]> = []
 	for await (const token of generation) steps.push([token, recorder.count])
@@ -19667,6 +19668,50 @@ export function pickGraphicsForwardInput(options: GraphicsForwardInput): Graphic
 	}
 }
 
+/**
+ * Builds a cold batch span over one `F32` page and, on a hybrid base, one zeroed delta state of its own.
+ *
+ * @param architecture - The base's architecture
+ * @param limit - The rows the page holds
+ * @param id - The page's identifier
+ * @param entries - The token ids of the span
+ * @returns The span, which reads out its last row and leaves its rows on the device
+ */
+export function buildBatchSpan(
+	architecture: Architecture,
+	limit: number,
+	id: number,
+	entries: readonly number[],
+): BatchSpan {
+	const deltas = computeMixers(architecture).filter((mixer) => mixer === 'delta').length
+	const [window, matrix] = deltas === 0 ? [0, 0] : computeDeltaStateSizes(architecture)
+	return {
+		entries,
+		past: 0,
+		positions: entries.map((_, at) => [at, at, at]),
+		pages: [
+			{
+				id,
+				format: 'F32',
+				block: limit,
+				buffer: new ArrayBuffer(computeCachePageBytes(architecture, limit, 'F32')),
+				stride: computeCacheRowBytes(architecture.groups * architecture.head, 'F32'),
+			},
+		],
+		...(deltas === 0
+			? {}
+			: {
+					delta: {
+						past: 0,
+						windows: Array.from({ length: deltas }, () => new Float32Array(window)),
+						matrices: Array.from({ length: deltas }, () => new Float32Array(matrix)),
+					},
+				}),
+		readout: true,
+		writeback: false,
+	}
+}
+
 const noopMaskFn = (): undefined => undefined
 
 /** Provides a valid `MaskInterface` fixture for validator admission tests. */
@@ -20072,6 +20117,107 @@ export function createThinklessTokenizer(): TokenizerInterface {
 		patterns: [],
 		end: endId,
 		ends: [endId],
+	})
+}
+
+/**
+ * Scores the next token of a scripted reasoning model. The first choice is the ids of `reasoning` in
+ * order while the last think block is open, repeating the last of them, and the ids of `answer` in
+ * order after it closes, and then `end`; the second choice is the letter `A`. Line breaks right after
+ * a tag advance neither script.
+ *
+ * @param sequence - The prompt and the generated token ids
+ * @param vocabulary - The count of token ids
+ * @param tags - The opening and closing think tag ids
+ * @param script - The reasoning ids, the answer ids, and the end id
+ * @returns The next token's logits
+ */
+export function scoreThinkScript(
+	sequence: readonly SequenceEntry[],
+	vocabulary: number,
+	tags: readonly [open: number, close: number],
+	script: readonly [reasoning: readonly number[], answer: readonly number[], end: number],
+): Float32Array<ArrayBuffer> {
+	const [reasoning, answer, end] = script
+	const open = sequence.lastIndexOf(tags[0])
+	const close = sequence.lastIndexOf(tags[1])
+	const tail = sequence.slice(Math.max(open, close) + 1)
+	const start = tail.findIndex((entry) => entry !== 0x0a)
+	const written = start < 0 ? 0 : tail.length - start
+	const logits = new Float32Array(vocabulary)
+	logits[0x41] = 6
+	logits[
+		close > open ? (answer[written] ?? end) : (reasoning[written] ?? reasoning.at(-1) ?? end)
+	] = 12
+	return logits
+}
+
+/**
+ * Builds a backbone whose tokenizer holds one id per byte beside the chat, think, and tool tags as
+ * special ids, and whose forward scores each next token with `scoreThinkScript`, honoring a
+ * selection's bitset.
+ *
+ * @param reasoning - The text the model writes while its think block is open, its last id repeated
+ * @param answer - The text the model writes after the block closes, before the end token
+ * @param limit - The most tokens of one conversation
+ * @param merged - Whether the tokenizer leaves the closing think tag out of its special ids and
+ * merges the tag's `>` with two line breaks after it. Default: `false`
+ * @returns The backbone, which holds its tokenizer
+ */
+export async function createThinkBackbone(
+	reasoning: string,
+	answer: string,
+	limit: number,
+	merged = false,
+): Promise<Backbone> {
+	const options = await createBackboneOptions(buildTinyChatBase(), limit)
+	const inner = new KernelForward(pickKernelForwardOptions(options))
+	const alphabet = buildByteTable()
+	const tokens = [
+		...alphabet,
+		'<|im_start|>',
+		'<|im_end|>',
+		'<think>',
+		merged ? '<|pad|>' : '</think>',
+		'<tool_call>',
+		'</tool_call>',
+		...(merged ? ['ĊĊ', '>ĊĊ'] : []),
+	]
+	const end = alphabet.length + 1
+	const tokenizer = new Tokenizer({
+		tokens,
+		types: tokens.map((_, id) =>
+			id < alphabet.length || id >= alphabet.length + 6 ? TOKEN_TYPES.normal : TOKEN_TYPES.control,
+		),
+		merges: merged ? ['Ċ Ċ', '> ĊĊ'] : [],
+		patterns: [],
+		end,
+		ends: [end],
+	})
+	const tags = [alphabet.length + 2, alphabet.length + 3] as const
+	const script = [tokenizer.encode(reasoning), tokenizer.encode(answer), end] as const
+	return new Backbone({
+		...options,
+		tokenizer,
+		context: {
+			...options.context,
+			architecture: { ...options.context.architecture, vocabulary: tokens.length },
+		},
+		forward: Object.assign(createRoundlessForward(inner), {
+			predict: async (command: PredictCommand) =>
+				scoreThinkScript(command.sequence, tokens.length, tags, script),
+			select: async (command: SelectCommand): Promise<SelectResult> => {
+				const { bitset } = command
+				const logits = scoreThinkScript(command.sequence, tokens.length, tags, script).map(
+					(value, id) =>
+						bitset === undefined || (((bitset[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 1
+							? value
+							: Number.NEGATIVE_INFINITY,
+				)
+				const ids = Uint32Array.from(computeTopK(logits, command.limit))
+				return { ids, logits: Float32Array.from(ids, (id) => logits[id] ?? 0) }
+			},
+		}),
 	})
 }
 

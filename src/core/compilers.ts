@@ -1,6 +1,7 @@
 import type { SchemaDocument, SchemaGrammar, SchemaNode, SchemaObjectProperty } from './types.js'
 import {
 	attempt,
+	canonicalStringify,
 	isArray,
 	isBoolean,
 	isFiniteNumber,
@@ -60,6 +61,11 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
  * `oneOf`, and unconstrained `{}` schemas. Contradictory bounds, empty `enum`/`anyOf`/`oneOf`,
  * unsatisfiable `not: {}`, or `required` keys absent from `properties` under
  * `additionalProperties: false` throw `InferError` with code `'ARGUMENT'`.
+ *
+ * An object node lists its properties in the order `properties` enumerates them, which is the order
+ * `SchemaMask` writes them in, so two schemas that differ only in that order compile to two
+ * grammars. JavaScript enumerates array-index keys, integers below 2^32 − 1, first, in numeric
+ * order.
  *
  * @param schema - The JSON Schema document to compile
  * @returns The compiled immutable grammar
@@ -347,12 +353,14 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 				}
 				const jsonText = JSON.stringify(item)
 				if (jsonText === undefined) continue
-				if (
-					hasConst &&
-					enumList !== undefined &&
-					!enumList.some((allowed) => JSON.stringify(allowed) === jsonText)
-				) {
-					continue
+				if (hasConst && enumList !== undefined) {
+					const canonical = canonicalStringify(item)
+					if (
+						canonical === undefined ||
+						!enumList.some((allowed) => canonicalStringify(allowed) === canonical)
+					) {
+						continue
+					}
 				}
 				const matchesType =
 					declaredType === undefined ||
@@ -573,9 +581,8 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 				const nodes: SchemaNode[] = []
 				const properties: SchemaObjectProperty[] = []
 				const declaredKeys = new Set<string>()
-				for (const [name, propSchema] of Object.entries(propertiesRaw ?? {}).toSorted(
-					([left], [right]) => (left < right ? -1 : left > right ? 1 : 0),
-				)) {
+				const refused: string[] = []
+				for (const [name, propSchema] of Object.entries(propertiesRaw ?? {})) {
 					if (!isRecord(propSchema)) {
 						throw new InferError(
 							`A schema grammar requires property ${JSON.stringify(name)} to be a JSON Schema object.`,
@@ -594,6 +601,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 									{ code: 'ARGUMENT', context: { unsatisfiable: true, property: name } },
 								)
 							}
+							refused.push(name)
 							continue
 						}
 						throw compiledProp.error
@@ -702,6 +710,9 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 						properties: Object.freeze(properties),
 						required: Object.freeze(requiredList),
 						additional: additionalNode,
+						...(refused.length === 0 || additionalNode === false
+							? {}
+							: { refused: Object.freeze(refused) }),
 					}),
 				)
 				compiled.grammar = Object.freeze({ root, nodes: Object.freeze(nodes) })

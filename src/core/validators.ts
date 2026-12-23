@@ -71,6 +71,7 @@ import type {
 	StepReading,
 	TextRange,
 	ThinkOptions,
+	ThinkUsage,
 	ThreadProgram,
 	TokenSpan,
 	TrainAdapterPlan,
@@ -110,6 +111,7 @@ import {
 	recordOf,
 	unionOf,
 } from '@orkestrel/contract'
+import { THINK_CLOSE } from '@orkestrel/agent'
 import { PDF_GRID_PRESET_TOKENS } from '@orkestrel/pdf'
 import { isTimeoutSignal } from '@orkestrel/timeout'
 import {
@@ -288,14 +290,14 @@ export function isThinkingReplay(value: unknown): value is ThinkingReplay {
 
 /**
  * Checks whether a value is a valid `ThinkOptions` record with an optional non-negative safe
- * integer `limit`.
+ * integer `limit` and `reserve`, and an optional non-empty `cue` without the closing think tag.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `ThinkOptions` record; false otherwise
  *
  * @example
  * ```ts
- * isThinkOptions({ limit: 128 }) // true
+ * isThinkOptions({ reserve: 512, cue: 'I will answer now.' }) // true
  * isThinkOptions({ limit: -1 }) // false
  * ```
  */
@@ -304,9 +306,34 @@ export function isThinkOptions(value: unknown): value is ThinkOptions {
 		recordOf(
 			{
 				limit: andOf(isNonNegativeInteger, isSafeInteger),
+				reserve: andOf(isNonNegativeInteger, isSafeInteger),
+				cue: (cue): cue is string => isNonEmptyString(cue) && !cue.includes(THINK_CLOSE),
 			},
-			['limit'],
+			['limit', 'reserve', 'cue'],
 		)(value),
+	)
+}
+
+/**
+ * Checks whether a value is a `ThinkUsage` carrying non-negative safe integer `tokens` and `forced`
+ * counts and a boolean `cut`.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ThinkUsage`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isThinkUsage({ tokens: 494, cut: true, forced: 18 }) // true
+ * isThinkUsage({ tokens: -1, cut: true, forced: 18 }) // false
+ * ```
+ */
+export function isThinkUsage(value: unknown): value is ThinkUsage {
+	return holds(() =>
+		recordOf({
+			tokens: andOf(isNonNegativeInteger, isSafeInteger),
+			cut: isBoolean,
+			forced: andOf(isNonNegativeInteger, isSafeInteger),
+		})(value),
 	)
 }
 
@@ -1533,7 +1560,11 @@ export function isSchemaGrammar(value: unknown): value is SchemaGrammar {
 			return false
 		}
 		if (value.nodes.length === 0 || value.root >= value.nodes.length) return false
-		return value.nodes.every((node) => isNonEmptyString(node['form']))
+		return value.nodes.every(
+			(node) =>
+				isNonEmptyString(node['form']) &&
+				(node['refused'] === undefined || arrayOf(isString)(node['refused'])),
+		)
 	})
 }
 
@@ -1619,8 +1650,8 @@ export function isMaskInterface(value: unknown): value is MaskInterface {
 }
 
 /**
- * Checks whether a value is a `SpanMaskState` carrying `MaskState` fields, a `free` or `inner`
- * phase discriminant, token counters, and an inner `MaskState` when in the `inner` phase.
+ * Checks whether a value is a `SpanMaskState` carrying `MaskState` fields, a `free`, `concluding`, or
+ * `inner` phase discriminant, token counters, and an inner `MaskState` when in the `inner` phase.
  *
  * @param value - The value to inspect
  * @returns True if the value is a valid `SpanMaskState`; false otherwise
@@ -1641,6 +1672,14 @@ export function isSpanMaskState(value: unknown): value is SpanMaskState {
 				phase: literalOf(['free']),
 				count: andOf(isNonNegativeInteger, isSafeInteger),
 				matched: andOf(isNonNegativeInteger, isSafeInteger),
+			}),
+			recordOf({
+				key: isString,
+				accepted: isBoolean,
+				free: isBoolean,
+				phase: literalOf(['concluding']),
+				count: andOf(isNonNegativeInteger, isSafeInteger),
+				position: andOf(isNonNegativeInteger, isSafeInteger),
 			}),
 			recordOf({
 				key: isString,

@@ -61,6 +61,7 @@ import {
 	isSeed,
 	isShiftOptions,
 	isThinkOptions,
+	isThinkUsage,
 	isTokenSpan,
 	isSpanMaskState,
 	isStop,
@@ -424,8 +425,12 @@ describe('isAdapterOptions', () => {
 describe('isSchemaGrammar', () => {
 	it('admits compiled schema grammars and refuses empty, out-of-range, or hostile values', () => {
 		expect(isSchemaGrammar(compileSchemaGrammar({ type: 'boolean' }))).toBe(true)
+		const open = compileSchemaGrammar({ type: 'object', properties: { gone: { not: {} } } })
+		expect(open.nodes[open.root]).toMatchObject({ refused: ['gone'] })
+		expect(isSchemaGrammar(open)).toBe(true)
 		expect(
 			[
+				{ ...open, nodes: open.nodes.map((node) => ({ ...node, refused: 'gone' })) },
 				{ root: 0, nodes: [] },
 				{ root: 2, nodes: [{ form: 'boolean' }] },
 				{ root: -1, nodes: [{ form: 'boolean' }] },
@@ -499,7 +504,33 @@ describe('isSpanMaskState', () => {
 			}),
 		).toBe(true)
 		expect(
+			isSpanMaskState({
+				key: 'concluding:2:1',
+				accepted: false,
+				free: false,
+				phase: 'concluding',
+				count: 2,
+				position: 1,
+			}),
+		).toBe(true)
+		expect(
 			[
+				{
+					key: 'concluding:2:1',
+					accepted: false,
+					free: false,
+					phase: 'concluding',
+					count: 2,
+					position: -1,
+				},
+				{
+					key: 'concluding:2:1',
+					accepted: false,
+					free: false,
+					phase: 'concluding',
+					count: 2,
+					matched: 1,
+				},
 				{ key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: -1, matched: 0 },
 				{ key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: 1.5, matched: 0 },
 				{
@@ -592,10 +623,24 @@ describe('isThinkingReplay', () => {
 
 describe('isThinkOptions', () => {
 	it('admits valid think option records and refuses invalid bounds or extra keys', () => {
-		expect([{}, { limit: 0 }, { limit: 128 }].every((value) => isThinkOptions(value))).toBe(true)
+		expect(
+			[
+				{},
+				{ limit: 0 },
+				{ limit: 128 },
+				{ reserve: 0 },
+				{ limit: 128, reserve: 512, cue: 'I will answer now.' },
+			].every((value) => isThinkOptions(value)),
+		).toBe(true)
 		expect(
 			[
 				{ limit: -1 },
+				{ reserve: -1 },
+				{ reserve: 1.5 },
+				{ reserve: Number.POSITIVE_INFINITY },
+				{ limit: 2, cue: '' },
+				{ limit: 2, cue: 'Done.</think>' },
+				{ limit: 2, cue: 3 },
 				{ limit: 1.5 },
 				{ limit: Number.NaN },
 				{ limit: Number.POSITIVE_INFINITY },
@@ -609,6 +654,28 @@ describe('isThinkOptions', () => {
 					(value) => !holds(() => isRecord(value) && Object.keys(value).length === 0),
 				),
 			].some((value) => isThinkOptions(value)),
+		).toBe(false)
+	})
+})
+
+describe('isThinkUsage', () => {
+	it('admits exact reasoning counts and refuses invalid counts, missing fields, and extra keys', () => {
+		expect(
+			[
+				{ tokens: 0, cut: false, forced: 0 },
+				{ tokens: 494, cut: true, forced: 18 },
+			].every((value) => isThinkUsage(value)),
+		).toBe(true)
+		expect(
+			[
+				{ tokens: -1, cut: false, forced: 0 },
+				{ tokens: 1.5, cut: false, forced: 0 },
+				{ tokens: 1, cut: 'yes', forced: 0 },
+				{ tokens: 1, cut: false, forced: -1 },
+				{ tokens: 1, cut: false },
+				{ tokens: 1, cut: false, forced: 0, extra: true },
+				...createHostileValues(),
+			].some((value) => isThinkUsage(value)),
 		).toBe(false)
 	})
 })

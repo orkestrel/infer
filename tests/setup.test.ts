@@ -1949,8 +1949,8 @@ describe('setup completion and generation fixtures', () => {
 	})
 
 	it('`collectHeardGeneration` pairs each yielded token with the count its recorder held at the yield', async () => {
-		const heard = createRecorder<[token: number]>()
-		const quiet = createRecorder<[token: number]>()
+		const heard = createRecorder<[token: number, forced: boolean]>()
+		const quiet = createRecorder<[token: number, forced: boolean]>()
 		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
 			executor: createSerialExecutor(),
 			strict: true,

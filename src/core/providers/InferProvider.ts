@@ -30,12 +30,12 @@ import type {
 	MaskInterface,
 	SamplerOptions,
 	SchemaDocument,
-	SchemaMaskState,
 	SequenceEntry,
 	ShiftOptions,
 	SpanMaskState,
 	TextRange,
 	ThinkOptions,
+	ThinkUsage,
 	TokenPiece,
 	TokenizerInterface,
 } from '../types.js'
@@ -89,6 +89,8 @@ import {
 	collectSpecialTexts,
 	computeCompletionUsage,
 	computeImageGrid,
+	computeThinkLimit,
+	computeThinkUsage,
 	countSequenceRows,
 	encodeImageFiles,
 	encodeImages,
@@ -101,6 +103,7 @@ import { AdapterManager } from '../adapters/AdapterManager.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { ThinkParser } from '../chats/ThinkParser.js'
 import { isThinkOptions } from '../validators.js'
+import { AnswerMask } from '../masks/AnswerMask.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
 import { SpanMask } from '../masks/SpanMask.js'
 import { Sampler } from '../samplers/Sampler.js'
@@ -141,9 +144,20 @@ import { Sampler } from '../samplers/Sampler.js'
  * replies through `ThinkParser` when `trust` is `false` and the tokenizer exposes `</think>` as a
  * special token, or `@orkestrel/agent`'s `createThinkSplitter()` otherwise, so reasoning and content
  * separate cleanly into deltas and join into `result.thinking` and `result.content`. When `think`
- * is passed as a `ThinkOptions` record, reasoning defaults to enabled and an optional non-negative
- * safe integer `limit` bounds the free-phase tokens before `SpanMask` forces `</think>` beside a
- * schema when no per-call `think` override is passed. `generate`
+ * is passed as a `ThinkOptions` record, reasoning defaults to enabled, and its `limit` and `reserve`
+ * bound each call that reasons, one that passes `think: true` included.
+ *
+ * A call's reasoning is gated by a `SpanMask` beside a schema, and without a schema when the
+ * provider bounds reasoning, the rendered prompt leaves a think block open, and `</think>` is one
+ * special id. At the limit
+ * `computeThinkLimit` computes, the mask forces the `cue`, `</think>`, and, without a schema, the
+ * line breaks the renderer writes after an empty think block, and the answer follows in the same
+ * generation. A bounded call refuses the tokenizer's end and special tokens while it reasons, and
+ * without a schema until the answer holds visible text or a tool call. A bounded call without a
+ * schema runs unmasked, as `think: true` does, where the prompt leaves no think block open, where
+ * `</think>` is no special id, and where nothing yields a limit: a `reserve` alone beside `shift`
+ * without a `limit`. A gated call reports
+ * its reasoning counts as `result.reasoning`, on an abort's `partial` too. `generate`
  * returns the result alone. The result's `usage` counts the prompt's rows, one
  * per token and one per image token, and the generated tokens, an end-of-generation draw included,
  * as `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
@@ -185,7 +199,8 @@ export class InferProvider implements InferProviderInterface {
 	readonly #stop: readonly string[]
 	readonly #stopTables: readonly Int32Array[]
 	readonly #think: boolean | undefined
-	readonly #thinkLimit: number | undefined
+	// Holds the reasoning bounds, only where a `limit` or a `reserve` bounds the reasoning.
+	readonly #bounds: ThinkOptions | undefined
 	readonly #replay: ThinkingReplay
 	readonly #shift: ShiftOptions | undefined
 	readonly #drafter: DrafterInterface | undefined
@@ -199,7 +214,6 @@ export class InferProvider implements InferProviderInterface {
 		{ readonly adapter: AdapterInterface; readonly sources: readonly AdapterInterface[] }
 	>()
 	readonly #masks = new Map<string, SchemaMask>()
-	readonly #spanMasks = new Map<string, SpanMask<SchemaMaskState>>()
 	readonly #gateWaiters: Array<{
 		readonly mode: 'read' | 'write'
 		readonly targetKey: string | undefined
@@ -223,6 +237,7 @@ export class InferProvider implements InferProviderInterface {
 	#specialTool: boolean | undefined
 	#thinkCloseResolved = false
 	#thinkCloseOpen: readonly number[] | undefined
+	#lineBreak: readonly number[] | undefined
 	#denied: readonly string[] | undefined
 
 	/**
@@ -325,7 +340,11 @@ export class InferProvider implements InferProviderInterface {
 		this.#stopTables = this.#stop.map((stop) => this.#buildStopTable(stop))
 		this.#think =
 			resolved.think === undefined ? undefined : isBoolean(resolved.think) ? resolved.think : true
-		this.#thinkLimit = isThinkOptions(resolved.think) ? resolved.think.limit : undefined
+		this.#bounds =
+			isThinkOptions(resolved.think) &&
+			(resolved.think.limit !== undefined || resolved.think.reserve !== undefined)
+				? { ...resolved.think }
+				: undefined
 		this.#replay = resolved.replay ?? 'none'
 		this.#shift = resolved.shift === undefined ? undefined : pickDefined(resolved.shift)
 		this.#drafter = resolved.drafter
@@ -480,45 +499,45 @@ export class InferProvider implements InferProviderInterface {
 		const { tokenizer } = this.#backbone
 		const last = messages.at(-1)
 		const prefill = last?.role === 'assistant' && last.content !== ''
-		const [schemaMask, schemaKey] = this.#resolveMask(options?.schema, tokenizer)
+		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
 		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
-		const thinkLimit = options?.think === undefined ? this.#thinkLimit : undefined
-		const [mask, spanMask] = this.#resolveGenerationMask(
-			schemaMask,
-			schemaKey,
-			think,
-			thinkLimit,
-			prefill,
-			tokenizer,
-		)
+		const reasons = think === true && !prefill
+		if (reasons && schemaMask !== undefined && !this.#resolveSpecialThink(tokenizer)) {
+			throw new InferError(
+				`Reasoning beside a schema needs a tokenizer that holds ${JSON.stringify(THINK_CLOSE)} as one special token.`,
+				{ code: 'ARGUMENT', context: { think: true } },
+			)
+		}
 		const settings: ChatFormatOptions = {
 			...(think === undefined ? {} : { think }),
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
 		}
 		const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, true)
+		const opened = framed.text.trimEnd().endsWith(THINK_OPEN)
 		const specials = this.#resolveSpecials(tokenizer)
 		const specialThink = this.#resolveSpecialThink(tokenizer)
+		// A model can write a closing tag of ordinary ids with other ids than the mask matches.
+		const gated =
+			reasons &&
+			(schemaMask !== undefined || (this.#bounds !== undefined && opened && specialThink))
 		const specialTool = this.#resolveSpecialTool(tokenizer)
 		const idDrivenFormat =
 			format !== undefined &&
 			!this.#trust &&
 			specialThink &&
-			(spanMask !== undefined || (tools?.length ?? 0) === 0 || specialTool)
+			((gated && schemaMask !== undefined) || (tools?.length ?? 0) === 0 || specialTool)
 		const idDrivenTemplate = format === undefined && think === true && !this.#trust && specialThink
 		const parser: ChatParserInterface | undefined =
 			format !== undefined
 				? format.parse(messages, settings)
 				: idDrivenTemplate
-					? new ThinkParser({
-							open: spanMask !== undefined || framed.text.trimEnd().endsWith(THINK_OPEN),
-						})
+					? new ThinkParser({ open: gated || opened })
 					: undefined
 		const splitter: ThinkSplitterInterface | undefined =
 			format === undefined && think === true && !idDrivenTemplate
 				? createThinkSplitter()
 				: undefined
 		const idDriven = idDrivenFormat || idDrivenTemplate
-		const singleSpanOpen = spanMask !== undefined && spanMask.open.length === 1
 		const decodedImages = this.#admit(messages, framed.text, framed.literal)
 		const deadline =
 			this.#timeout === undefined
@@ -536,6 +555,16 @@ export class InferProvider implements InferProviderInterface {
 			const built = buildImageSequence(tokenizer, framed.text, embeddings, framed.literal)
 			const prompt = this.#truncate ? truncateSequence(built, this.#backbone.limit - 1) : built
 			const rows = countSequenceRows(prompt)
+			const spanMask = gated
+				? this.#resolveGenerationMask(
+						schemaMask,
+						opened,
+						(tools?.length ?? 0) > 0,
+						this.#shift === undefined ? this.#backbone.limit - rows : Number.POSITIVE_INFINITY,
+						tokenizer,
+					)
+				: undefined
+			const mask = spanMask ?? schemaMask
 			const slot = messages[0]?.id
 			const prior =
 				messages.length < 2
@@ -564,11 +593,15 @@ export class InferProvider implements InferProviderInterface {
 				active,
 			)
 			const decoder = new TextDecoder()
+			// A gated call reports its counts from the first token on, and an ungated one reports none.
+			const unread: ThinkUsage | undefined =
+				spanMask === undefined ? undefined : { tokens: 0, cut: false, forced: 0 }
 			const steps: Array<{
 				readonly settled: string
 				readonly count: number
 				readonly tail: readonly TokenPiece[]
-				readonly span: SpanMaskState<SchemaMaskState> | undefined
+				readonly span: SpanMaskState | undefined
+				readonly reasoning: ThinkUsage | undefined
 			}> = []
 			try {
 				for (;;) {
@@ -583,17 +616,31 @@ export class InferProvider implements InferProviderInterface {
 						step.done !== true && spanMask !== undefined && prevSpan !== undefined
 							? spanMask.advance(prevSpan, step.value)
 							: prevSpan
-					const spanTransition = prevSpan?.phase === 'free' && nextSpan?.phase === 'inner'
-					const isSpecial =
-						step.done !== true && (specials.has(step.value) || (singleSpanOpen && spanTransition))
+					const previousReasoning = previous === undefined ? unread : previous.reasoning
+					const reasoning =
+						step.done !== true &&
+						previousReasoning !== undefined &&
+						prevSpan !== undefined &&
+						nextSpan !== undefined
+							? computeThinkUsage(previousReasoning, prevSpan, nextSpan)
+							: previousReasoning
+					// A conclusion ends past its closing tag, so the tag's own id marks the transition.
+					const spanTransition =
+						step.done !== true &&
+						spanMask?.open.length === 1 &&
+						prevSpan?.phase !== 'inner' &&
+						step.value === spanMask.open[0]
+					const isSpecial = step.done !== true && (specials.has(step.value) || spanTransition)
 					const spanGate: 'none' | 'free' | 'transition' | 'inner' =
 						step.done === true || spanMask === undefined
 							? 'none'
 							: spanTransition
 								? 'transition'
-								: nextSpan?.phase === 'inner'
-									? 'inner'
-									: 'free'
+								: nextSpan?.phase !== 'inner'
+									? 'free'
+									: schemaMask === undefined
+										? 'none'
+										: 'inner'
 					const incoming = this.#decodeStep(
 						decoder,
 						tokenizer,
@@ -622,6 +669,7 @@ export class InferProvider implements InferProviderInterface {
 						count,
 						tail: settledReason !== undefined ? [] : restTail,
 						span: nextSpan,
+						reasoning,
 					})
 					const found = this.#read(
 						parser,
@@ -638,6 +686,7 @@ export class InferProvider implements InferProviderInterface {
 							steps.map((entry) => entry.settled).join(''),
 							computeCompletionUsage(rows, count, reason),
 							settledReason === 'limit' || settledReason === 'context' ? true : undefined,
+							reasoning,
 							usedAdapter,
 						)
 					}
@@ -651,6 +700,7 @@ export class InferProvider implements InferProviderInterface {
 						steps.map((entry) => entry.settled).join(''),
 						computeCompletionUsage(rows, steps.at(-1)?.count ?? 0),
 						undefined,
+						steps.at(-1)?.reasoning ?? unread,
 					),
 					isInferError(error) && error.code === 'ABORT' ? undefined : { cause: error },
 				)
@@ -1235,12 +1285,12 @@ export class InferProvider implements InferProviderInterface {
 		if (this.#cachedTokenizer === tokenizer) return
 		this.#cachedTokenizer = tokenizer
 		this.#masks.clear()
-		this.#spanMasks.clear()
 		this.#specials = undefined
 		this.#specialThink = undefined
 		this.#specialTool = undefined
 		this.#thinkCloseResolved = false
 		this.#thinkCloseOpen = undefined
+		this.#lineBreak = undefined
 		this.#denied = undefined
 	}
 
@@ -1296,8 +1346,8 @@ export class InferProvider implements InferProviderInterface {
 			const cached = this.#thinkCloseOpen
 			if (cached === undefined) {
 				throw new InferError(
-					`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning beside a schema.`,
-					{ code: 'ARGUMENT', context: { think: true, schema: true } },
+					`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning.`,
+					{ code: 'ARGUMENT', context: { think: true } },
 				)
 			}
 			return cached
@@ -1317,8 +1367,8 @@ export class InferProvider implements InferProviderInterface {
 			this.#thinkCloseResolved = true
 			this.#thinkCloseOpen = undefined
 			throw new InferError(
-				`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning beside a schema.`,
-				{ code: 'ARGUMENT', context: { think: true, schema: true } },
+				`The tokenizer cannot encode ${JSON.stringify(THINK_CLOSE)} for reasoning.`,
+				{ code: 'ARGUMENT', context: { think: true } },
 			)
 		}
 		this.#thinkCloseResolved = true
@@ -1330,25 +1380,22 @@ export class InferProvider implements InferProviderInterface {
 	#resolveMask(
 		schema: SchemaDocument | undefined,
 		tokenizer: TokenizerInterface,
-	): readonly [mask: SchemaMask | undefined, key: string | undefined] {
+	): SchemaMask | undefined {
 		this.#invalidateTokenizer(tokenizer)
-		if (schema === undefined) return [undefined, undefined]
+		if (schema === undefined) return undefined
 		const schemaKey = buildSchemaKey(schema)
 		if (schemaKey === undefined) {
-			return [
-				new SchemaMask({
-					grammar: compileSchemaGrammar(schema),
-					tokenizer,
-					vocabulary: this.#backbone.architecture.vocabulary,
-				}),
-				undefined,
-			]
+			return new SchemaMask({
+				grammar: compileSchemaGrammar(schema),
+				tokenizer,
+				vocabulary: this.#backbone.architecture.vocabulary,
+			})
 		}
 		const cached = this.#masks.get(schemaKey)
 		if (cached !== undefined) {
 			this.#masks.delete(schemaKey)
 			this.#masks.set(schemaKey, cached)
-			return [cached, schemaKey]
+			return cached
 		}
 		const built = new SchemaMask({
 			grammar: compileSchemaGrammar(schema),
@@ -1360,46 +1407,86 @@ export class InferProvider implements InferProviderInterface {
 			if (oldest !== undefined) this.#masks.delete(oldest)
 		}
 		this.#masks.set(schemaKey, built)
-		return [built, schemaKey]
+		return built
 	}
 
-	// Wraps a compiled schema mask in a SpanMask gated on THINK_CLOSE when reasoning precedes JSON.
+	// Gates the answer behind THINK_CLOSE, bounded where the provider's options yield a limit in the
+	// `window` of rows after the prompt; returns undefined for an answer with neither a schema nor a limit.
 	#resolveGenerationMask(
 		schemaMask: SchemaMask | undefined,
-		schemaKey: string | undefined,
-		think: boolean | undefined,
-		thinkLimit: number | undefined,
-		prefill: boolean,
+		opened: boolean,
+		advertised: boolean,
+		window: number,
 		tokenizer: TokenizerInterface,
-	): readonly [mask: MaskInterface | undefined, spanMask: SpanMask<SchemaMaskState> | undefined] {
-		if (schemaMask === undefined || think !== true || prefill) return [schemaMask, undefined]
+	): SpanMask | undefined {
 		const open = this.#resolveThinkCloseOpen(tokenizer)
-		if (schemaKey === undefined) {
-			const spanMask = new SpanMask({
-				inner: schemaMask,
-				open,
-				...pickDefined({ limit: thinkLimit }),
+		const bounds = this.#bounds
+		if (bounds === undefined) {
+			return schemaMask === undefined ? undefined : new SpanMask({ inner: schemaMask, open })
+		}
+		const cue = bounds.cue === undefined ? [] : this.#encodeText(bounds.cue, tokenizer)
+		const closing =
+			schemaMask === undefined ? [...open, ...this.#resolveLineBreak(tokenizer)] : open
+		const room = Math.min(this.#limit ?? Number.POSITIVE_INFINITY, window)
+		const limit = computeThinkLimit(bounds, room, cue.length + closing.length)
+		if (limit === undefined) {
+			return schemaMask === undefined ? undefined : new SpanMask({ inner: schemaMask, open })
+		}
+		const denied = [...new Set([...tokenizer.specials, ...tokenizer.ends])]
+		const tag = findSpecialToken(tokenizer, THINK_OPEN)
+		// Beside a schema, a model whose prompt opens no think block opens it itself.
+		const refused = denied.filter(
+			(id) => !open.includes(id) && (schemaMask === undefined || opened || id !== tag),
+		)
+		const inner: MaskInterface =
+			schemaMask ??
+			new AnswerMask({
+				tokenizer,
+				// A tool call opens with its own special tag, so tools leave only the ends and think tags out.
+				refused: advertised
+					? denied.filter((id) => tokenizer.ends.includes(id) || open.includes(id) || id === tag)
+					: denied,
 			})
-			return [spanMask, spanMask]
-		}
-		const spanKey = `${schemaKey}\0${thinkLimit === undefined ? '' : String(thinkLimit)}`
-		const cached = this.#spanMasks.get(spanKey)
-		if (cached !== undefined) {
-			this.#spanMasks.delete(spanKey)
-			this.#spanMasks.set(spanKey, cached)
-			return [cached, cached]
-		}
-		const spanMask = new SpanMask({
-			inner: schemaMask,
+		return new SpanMask({
+			inner,
 			open,
-			...pickDefined({ limit: thinkLimit }),
+			refused,
+			limit,
+			conclusion: limit === 0 ? closing : [...cue, ...closing],
 		})
-		if (this.#spanMasks.size >= PROVIDER_MASK_CACHE) {
-			const oldest = this.#spanMasks.keys().next().value
-			if (oldest !== undefined) this.#spanMasks.delete(oldest)
-		}
-		this.#spanMasks.set(spanKey, spanMask)
-		return [spanMask, spanMask]
+	}
+
+	// Encodes text as ordinary token ids, without the tokenizer's beginning-of-sequence token.
+	#encodeText(text: string, tokenizer: TokenizerInterface): readonly number[] {
+		return tokenizer.encode(text, { special: false }).slice(tokenizer.encode('').length)
+	}
+
+	// Resolves or caches the ids of the line breaks the renderer writes after an empty think block, so
+	// a forced closing tag continues as the model's own does. A renderer that writes other text there,
+	// or refuses the render, yields none.
+	#resolveLineBreak(tokenizer: TokenizerInterface): readonly number[] {
+		this.#invalidateTokenizer(tokenizer)
+		const cached = this.#lineBreak
+		if (cached !== undefined) return cached
+		const rendered = attempt(
+			() =>
+				this.#renderPrompt(
+					[{ id: 'break', role: 'user', content: 'Hi' }],
+					this.#format,
+					{ think: false },
+					false,
+					undefined,
+					tokenizer,
+					true,
+				).text,
+		)
+		const text = rendered.success ? rendered.value : ''
+		const close = text.lastIndexOf(THINK_CLOSE)
+		const tail = close < 0 ? '' : text.slice(close + THINK_CLOSE.length)
+		const resolved =
+			tail.length > 0 && tail.trim().length === 0 ? this.#encodeText(tail, tokenizer) : []
+		this.#lineBreak = resolved
+		return resolved
 	}
 
 	// Compiles the template option, or the base file's template when the options hold none.
@@ -1572,6 +1659,7 @@ export class InferProvider implements InferProviderInterface {
 		text: string,
 		usage: NonNullable<ProviderResult['usage']>,
 		truncated: boolean | undefined,
+		reasoning: ThinkUsage | undefined,
 		adapter?: string | readonly string[],
 	): InferProviderResult {
 		const base =
@@ -1590,6 +1678,6 @@ export class InferProvider implements InferProviderInterface {
 						usage,
 						truncated,
 					)
-		return adapter === undefined ? base : { ...base, adapter }
+		return { ...base, ...pickDefined({ adapter, reasoning }) }
 	}
 }

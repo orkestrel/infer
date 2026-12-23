@@ -5093,8 +5093,8 @@ export const VISION_PROGRAMS: Readonly<Record<VisionProgram, WGSLProgram>> = Obj
  * A pass from row 0 runs up to 320 rows and submits one block at a time, later passes run fewer as
  * `FORWARD_TAPER` shortens them, and a one-row step submits up to 320 blocks at once. The value is
  * fitted on Qwen3.5-0.8B's `Q8_0` file and a GeForce GTX 1660 SUPER (2026-11-30): a pass long enough
- * that the wait between passes costs under 5% of a prompt, and short enough that a pass on that card
- * stays under 1 s.
+ * that splitting a prompt into passes costs under 5% of it, and short enough that a pass on that card
+ * stays under 1 s. `FORWARD_FLIGHT`, not this value, bounds the submissions the device holds.
  *
  * @example
  * ```ts
@@ -5119,6 +5119,23 @@ export const FORWARD_CHUNK: number = 320
  * ```
  */
 export const FORWARD_TAPER: number = 1280
+
+/**
+ * Holds the most submissions of one graphics forward command the device holds unfinished: 2.
+ *
+ * @remarks
+ * A forward records the next submission of a prompt after the device finishes the one this many
+ * before it, and calls the command's `check` before it records, so an abort waits for at most this
+ * many submissions. The value is fitted on Qwen3.5-0.8B's `Q8_0` file, a GeForce GTX 1660 SUPER, and
+ * an Intel UHD Graphics 630 (2026-12-23): the smallest of 2, 4, and 8 whose mean prompt time stays
+ * inside the range of the runs without a bound.
+ *
+ * @example
+ * ```ts
+ * FORWARD_FLIGHT // 2
+ * ```
+ */
+export const FORWARD_FLIGHT: number = 2
 
 /**
  * Holds the most image embeddings a port forward and its worker each keep by digest: 16.

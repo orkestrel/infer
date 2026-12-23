@@ -5,6 +5,7 @@ import {
 	WGSL_USAGE,
 } from '@orkestrel/wgsl'
 import type {
+	Architecture,
 	BatchPage,
 	BatchSpan,
 	CacheFormat,
@@ -15,9 +16,9 @@ import type {
 	SamplerOptions,
 	SequenceEntry,
 } from '@src/core'
-import { isRecord } from '@orkestrel/contract'
-import { createRecorder, requireValue, waitForEvent } from '@orkestrel/test'
-import { createWorkerForward } from '@src/browser'
+import { isRecord, pickDefined } from '@orkestrel/contract'
+import { createRecorder, requireValue, waitForDelay, waitForEvent } from '@orkestrel/test'
+import { createWorkerForward, readDevice } from '@src/browser'
 import {
 	ADAPTER_TARGET_SPECS,
 	Adapter,
@@ -48,15 +49,18 @@ import {
 	digestBytes,
 	FORWARD_CHUNK,
 	FORWARD_FAMILIES,
+	FORWARD_FLIGHT,
 	FORWARD_FRAGMENTS,
 	FORWARD_IMAGE_LIMIT,
 	FORWARD_PROGRAMS,
 	GraphicsForward,
+	InferError,
 	isInferError,
 	joinBytes,
 	KernelForward,
 	PASS_SHAPES,
 	penalizeLogits,
+	planPassBanks,
 	planPasses,
 	PortForward,
 	readCacheRow,
@@ -70,6 +74,7 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildBatchSpan,
 	buildCompressedBase,
 	buildFixtureTokens,
 	buildFixtureTypes,
@@ -121,6 +126,32 @@ const SHIFTED = [...PASS_BLOCK_TOKENS.slice(1), ...PASS_BLOCK_TOKENS.slice(0, 1)
 // Twelve rows, the tiny Llama base's limit: one pass of them takes the multiply's `tile` entry, and
 // passes of 4 or of 5, 5, and 2 rows take its `decode` entry.
 const ROWS = [...PASS_BLOCK_TOKENS, ...PASS_BLOCK_TOKENS.slice(0, 5)]
+
+// Runs one cold command over `ROWS`, whose submissions the flight window bounds.
+const WINDOW_COMMANDS: ReadonlyArray<
+	readonly [
+		name: string,
+		run: (
+			forward: GraphicsForward,
+			architecture: Architecture,
+			check: () => void,
+		) => Promise<unknown>,
+	]
+> = [
+	['predict', (forward, _, check) => forward.predict({ sequence: ROWS, past: 0, check })],
+	['prefill', (forward, _, check) => forward.prefill({ sequence: ROWS, past: 0, check })],
+	[
+		'verify',
+		(forward, _, check) =>
+			forward.verify({ sequence: ROWS.slice(0, ROUND_ROWS), past: 0, count: ROUND_ROWS, check }),
+	],
+	['score', (forward, _, check) => forward.score({ sequence: ROWS, prompt: 1, check })],
+	[
+		'batch',
+		(forward, architecture, check) =>
+			forward.batch({ spans: [buildBatchSpan(architecture, 12, 1, ROWS)], check }),
+	],
+]
 
 // The seed of the wide hybrid base's draws, advanced by a linear congruential step per draw.
 const WIDE_SEED = Uint32Array.of(13)
@@ -328,6 +359,109 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		},
 	)
 
+	// A cap one embedding matrix fits splits the tiny base's weights over several banks.
+	it('reports every uploaded byte in ascending counts and ends at the size one time', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { device, limits } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const banks = planPassBanks(options.weights, limits, 17_000)
+		const total = banks.reduce((sum, { start, end }) => sum + alignOffset(end - start, 4), 0)
+		const reports = createRecorder<readonly [bytes: number, size: number]>()
+		const forward = await createGraphicsForward({
+			...pickGraphicsForwardInput({ ...options, device }),
+			cap: 17_000,
+			progress: reports.handler,
+		})
+		onTestFinished(() => forward.destroy())
+		const counts = reports.calls.map(([bytes]) => bytes)
+		expect(counts.length).toBe(banks.length)
+		expect(counts.length).toBeGreaterThan(1)
+		expect(reports.calls.every(([, size]) => size === total)).toBe(true)
+		expect(counts).toStrictEqual(
+			Array.from(new Set(counts)).toSorted((left, right) => left - right),
+		)
+		expect(counts.indexOf(total)).toBe(counts.length - 1)
+	})
+
+	it('counts the first adapter in the upload it reports and reports nothing for a later adapt', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const adapter = new Adapter({
+			digest: '5'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 501)],
+		})
+		const plain = createRecorder<readonly [bytes: number, size: number]>()
+		const adapted = createRecorder<readonly [bytes: number, size: number]>()
+		const base = await createGraphicsForward({
+			...pickGraphicsForwardInput(options),
+			progress: plain.handler,
+		})
+		onTestFinished(() => base.destroy())
+		const forward = await createGraphicsForward({
+			...pickGraphicsForwardInput({ ...options, adapter }),
+			progress: adapted.handler,
+		})
+		onTestFinished(() => forward.destroy())
+		const [, size = 0] = requireValue(adapted.calls.at(-1), 'the last report')
+		expect(adapted.calls.at(-1)).toStrictEqual([size, size])
+		expect(size).toBeGreaterThan(requireValue(plain.calls.at(-1), 'the last report')[1])
+		const before = adapted.count
+		await forward.adapt?.({})
+		await forward.adapt?.({ adapter })
+		expect(adapted.count).toBe(before)
+	})
+
+	it('reports no upload after its destroy', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const reports = createRecorder<readonly [bytes: number, size: number]>()
+		const forward = new GraphicsForward(device, {
+			context: options.context,
+			weights: options.weights,
+			progress: reports.handler,
+		})
+		// The whole base rides in one segment, whose flush is waiting when the destroy lands.
+		await forward.destroy()
+		expect(reports.count).toBe(0)
+	})
+
+	it('reports the reading of the device it runs on, borrowed or requested', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const { device, limits } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const borrowed = new GraphicsForward(device, {
+			context: options.context,
+			weights: options.weights,
+		})
+		onTestFinished(() => borrowed.destroy())
+		const reading = readDevice(adapter)
+		expect(borrowed.device).toStrictEqual({
+			...reading,
+			subgroups: false,
+			f16: false,
+			limits,
+			features: Array.from(device.features).toSorted(),
+			language: [],
+		})
+		expect(Object.isFrozen(borrowed.device)).toBe(true)
+		const requested = await createGraphicsForward(pickGraphicsForwardInput(options))
+		onTestFinished(() => requested.destroy())
+		expect(requested.device).toMatchObject({
+			vendor: reading.vendor,
+			architecture: reading.architecture,
+			tier: reading.tier,
+			fallback: reading.fallback,
+			language: reading.language,
+		})
+	})
+
 	it('calls its check before its one pass of rows and once after the readback at the default chunk, for each command', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
@@ -341,11 +475,11 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 	})
 
 	it.for([
-		[4, 4],
-		[5, 4],
-		[12, 2],
+		[4, 10],
+		[5, 9],
+		[12, 4],
 	] as const)(
-		'calls its check before each pass of a 12-row prompt at chunk %s and once after the readback, %s times',
+		'calls its check before each submission of a 12-row prompt at chunk %s and once after the readback, %s times',
 		async ([chunk, calls]) => {
 			const options = await createBackboneOptions(buildTinyBase(), 12)
 			await options.executor.destroy()
@@ -389,7 +523,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 
 	// At chunk 6 and taper 6, 12 rows from row 0 run in passes of 6, 3, 2, and 1 rows, and 7 rows from
 	// row 5 in passes of 3, 3, and 1.
-	it('calls its check before each of the four passes of a 12-row prompt at chunk 6 and taper 6, and once after the readback', async () => {
+	it('calls its check before each of the 7 submissions of a 12-row prompt at chunk 6 and taper 6, and once after the readback', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
 		const forward = await createGraphicsForward({
@@ -401,7 +535,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		onTestFinished(() => forward.destroy())
 		const checks = createRecorder<readonly []>()
 		await forward.predict({ sequence: ROWS, past: 0, check: checks.handler })
-		expect(checks.count).toBe(5)
+		expect(checks.count).toBe(8)
 	})
 
 	it('submits at chunk 6 and taper 6 a 12-row prompt in 7 submissions, a one-row step in 1, and an embed in 7', async () => {
@@ -481,7 +615,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 	})
 
 	it.for(FORWARD_CASES)(
-		'rejects %s at the check before its second pass of rows with ABORT, its first pass alone submitted, then predicts within bound from row 0',
+		'rejects %s at the check before its second submission with ABORT, its first alone submitted, then predicts within bound from row 0',
 		async ([name, base, limit]) => {
 			const { options, kase } = await buildPredictForwardCase(
 				name,
@@ -513,7 +647,7 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 					},
 				}),
 			).rejects.toMatchObject({ code: 'ABORT' })
-			expect(submits.count).toBe(options.context.architecture.layers)
+			expect(submits.count).toBe(1)
 			// Every error scope the command and session opened was closed, with zero per-pass buffer allocations.
 			expect(pushes.count).toBeGreaterThanOrEqual(2)
 			expect(pops.count).toBe(pushes.count)
@@ -524,6 +658,400 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 			)
 			expect(check.refusal).toBeUndefined()
 			expect(check.ratio, `${name}: logit ${check.worst}`).toBeLessThanOrEqual(1)
+		},
+	)
+
+	// The message leaves from inside the first submission, so it can land only where the forward yields
+	// between submissions: at chunk 4 the prompt takes 9 of them.
+	it('rejects a predict with ABORT before its last submission when the signal aborts from a posted message during the prompt', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, {
+			context: options.context,
+			weights: options.weights,
+			chunk: 4,
+		})
+		const { port1, port2 } = new MessageChannel()
+		onTestFinished(async () => {
+			port1.close()
+			await forward.destroy()
+			device.destroy()
+		})
+		await forward.warmup()
+		const stop = new AbortController()
+		port1.addEventListener('message', () => stop.abort())
+		port1.start()
+		const { submits } = recordDevice(device)
+		const submit = device.queue.submit.bind(device.queue)
+		Object.defineProperty(device.queue, 'submit', {
+			configurable: true,
+			value: (buffers: Iterable<GPUCommandBuffer>) => {
+				if (submits.count === 0) port2.postMessage('stop')
+				submit(buffers)
+			},
+		})
+		await expect(
+			forward.predict({
+				sequence: ROWS,
+				past: 0,
+				check: () => checkSignal(stop.signal, 'The forward'),
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(submits.count).toBeGreaterThanOrEqual(1)
+		expect(submits.count).toBeLessThan(9)
+	})
+
+	it.for(FORWARD_CASES)(
+		'returns the logits of a fresh forward from %s after an aborted prompt',
+		async ([name, base, limit]) => {
+			const { options } = await buildPredictForwardCase(name, base(), limit, ROWS, ROWS.length, 0)
+			const aborted = await createGraphicsForward({ ...options, chunk: 4 })
+			onTestFinished(() => aborted.destroy())
+			const fresh = await createGraphicsForward({ ...options, chunk: 4 })
+			onTestFinished(() => fresh.destroy())
+			const checks = createRecorder<readonly []>()
+			const stop = new AbortController()
+			await expect(
+				aborted.predict({
+					sequence: SHIFTED,
+					past: 0,
+					check: () => {
+						checks.handler()
+						if (checks.count === 4) stop.abort()
+						checkSignal(stop.signal, 'The forward')
+					},
+				}),
+			).rejects.toMatchObject({ code: 'ABORT' })
+			expect(
+				matchesBits(
+					await aborted.predict({ sequence: ROWS, past: 0, check: () => undefined }),
+					await fresh.predict({ sequence: ROWS, past: 0, check: () => undefined }),
+				),
+			).toBe(true)
+		},
+	)
+
+	it.for(
+		FORWARD_CASES.flatMap(([base, build, limit]) =>
+			WINDOW_COMMANDS.map(([name, run]) => [name, base, build, limit, run] as const),
+		),
+	)(
+		'submits nothing after the stop of a %s over %s, rejects with ABORT, and then returns the logits of a fresh forward',
+		async ([, , build, limit, run]) => {
+			const options = await createBackboneOptions(build(), limit)
+			await options.executor.destroy()
+			const { architecture } = options.context
+			const { device } = await openPassDevice()
+			const settings = { context: options.context, weights: options.weights, chunk: 4 }
+			const whole = new GraphicsForward(device, settings)
+			const aborted = new GraphicsForward(device, settings)
+			onTestFinished(async () => {
+				await whole.destroy()
+				await aborted.destroy()
+				device.destroy()
+			})
+			await whole.warmup()
+			await aborted.warmup()
+			const { submits } = recordDevice(device)
+			await run(whole, architecture, stageNothing)
+			const full = submits.count
+			expect(full).toBeGreaterThan(FORWARD_FLIGHT)
+			const stop = full - 1
+			await expect(
+				run(aborted, architecture, () => {
+					if (submits.count >= full + stop) {
+						throw new InferError('The run stops.', { code: 'ABORT' })
+					}
+				}),
+			).rejects.toMatchObject({ code: 'ABORT' })
+			expect(submits.count).toBe(full + stop)
+			expect(
+				matchesBits(
+					await aborted.predict({ sequence: ROWS, past: 0, check: stageNothing }),
+					await whole.predict({ sequence: ROWS, past: 0, check: stageNothing }),
+				),
+			).toBe(true)
+		},
+	)
+
+	it.for(['predict', 'prefill', 'verify'] as const)(
+		'submits nothing for a %s that stops while its step buffers grow',
+		async (command) => {
+			const options = await createBackboneOptions(
+				buildTinyHybridBase(13, 264, [], 'F32'),
+				TINY_HYBRID_LIMIT,
+			)
+			await options.executor.destroy()
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+			onTestFinished(async () => {
+				await forward.destroy()
+				device.destroy()
+			})
+			await forward.warmup()
+			const { dimension } = options.context.architecture
+			const image: ImageEmbedding = {
+				grid: { width: 28, height: 28, columns: 2, rows: 1 },
+				values: Float32Array.from({ length: 2 * dimension }, (_, index) => ((index % 7) - 3) * 0.1),
+				digest: 'c'.repeat(64),
+			}
+			const { submits, buffers } = recordDevice(device)
+			await expect(
+				forward[command]({
+					sequence: [3, image, 5],
+					past: 0,
+					count: 4,
+					check: () => {
+						if (buffers.count > 0) throw new InferError('The run stops.', { code: 'ABORT' })
+					},
+				}),
+			).rejects.toMatchObject({ code: 'ABORT' })
+			expect(buffers.count).toBeGreaterThan(0)
+			expect(submits.count).toBe(0)
+		},
+	)
+
+	it('submits nothing for a multi-token advance that stops while its step buffers grow', async () => {
+		const options = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
+		await forward.warmup()
+		await forward.predict({ sequence: [2, 4], past: 0, check: stageNothing })
+		const { submits, buffers } = recordDevice(device)
+		await expect(
+			forward.advance({
+				sequence: [2, 4, 6],
+				past: 2,
+				count: 4,
+				check: () => {
+					if (buffers.count > 0) throw new InferError('The run stops.', { code: 'ABORT' })
+				},
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(buffers.count).toBeGreaterThan(0)
+		expect(submits.count).toBe(0)
+	})
+
+	it.for(WINDOW_COMMANDS.filter(([name]) => name === 'predict' || name === 'batch'))(
+		'rejects a %s with DEVICE when its device is lost between two submissions, and every command after it',
+		async ([, run]) => {
+			const options = await createBackboneOptions(buildTinyBase(), 12)
+			await options.executor.destroy()
+			const { architecture } = options.context
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, {
+				context: options.context,
+				weights: options.weights,
+				chunk: 4,
+			})
+			onTestFinished(() => forward.destroy())
+			await forward.warmup()
+			await forward.predict({ sequence: ROWS, past: 0, check: stageNothing })
+			const state = await forward.save({ rows: 2 })
+			const { submits } = recordDevice(device)
+			await expect(
+				run(forward, architecture, () => {
+					if (submits.count === 1) device.destroy()
+				}),
+			).rejects.toMatchObject({ code: 'DEVICE', context: { lost: { reason: 'destroyed' } } })
+			expect(submits.count).toBeGreaterThan(0)
+			const adapter = new Adapter({
+				digest: 'a'.repeat(64),
+				family: 'llama',
+				alpha: 4,
+				base: options.digest,
+				pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 1)],
+			})
+			const patch = new Section({
+				digest: 'b'.repeat(64),
+				family: 'llama',
+				entries: [buildSectionEntry(TINY_ARCHITECTURE, 'ffn_down', 0, 1)],
+			})
+			const later = await Promise.allSettled([
+				...WINDOW_COMMANDS.map(([, next]) => next(forward, architecture, stageNothing)),
+				forward.load({ state }),
+				forward.adapt({ adapter }),
+				forward.section({ patch }),
+			])
+			expect(
+				later.map((entry) =>
+					entry.status === 'rejected' && isInferError(entry.reason) ? entry.reason.code : 'none',
+				),
+			).toStrictEqual(later.map(() => 'DEVICE'))
+		},
+	)
+
+	it.for(['prefill', 'advance'] as const)(
+		'leaves no rejection unhandled when the device is lost under the last submission of a %s',
+		async (command) => {
+			const options = await createBackboneOptions(buildTinyBase(), 12)
+			await options.executor.destroy()
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+			const { handler, calls } = createRecorder<readonly [event: PromiseRejectionEvent]>()
+			window.addEventListener('unhandledrejection', handler)
+			onTestFinished(async () => {
+				window.removeEventListener('unhandledrejection', handler)
+				await forward.destroy()
+			})
+			await forward.warmup()
+			await forward.predict({ sequence: [2, 4], past: 0, check: stageNothing })
+			const submit = device.queue.submit.bind(device.queue)
+			Object.defineProperty(device.queue, 'submit', {
+				configurable: true,
+				value: (buffers: Iterable<GPUCommandBuffer>) => {
+					submit(buffers)
+					device.destroy()
+				},
+			})
+			await expect(
+				forward[command]({ sequence: [2, 4, 6], past: 2, count: 4, check: stageNothing }),
+			).rejects.toMatchObject({ code: 'DEVICE' })
+			await waitForDelay(50)
+			expect(calls).toStrictEqual([])
+		},
+	)
+
+	it.for(FORWARD_CASES)(
+		'returns the same bits from a batch over %s in one submission and in one per block',
+		async ([, build, limit]) => {
+			const options = await createBackboneOptions(build(), limit)
+			await options.executor.destroy()
+			const { architecture } = options.context
+			const { device } = await openPassDevice()
+			const [joined, split] = [undefined, 4].map(
+				(chunk) =>
+					new GraphicsForward(device, {
+						context: options.context,
+						weights: options.weights,
+						...pickDefined({ chunk }),
+					}),
+			)
+			const pair = [requireValue(joined, 'a forward'), requireValue(split, 'a forward')]
+			onTestFinished(async () => {
+				for (const forward of pair) await forward.destroy()
+				device.destroy()
+			})
+			for (const forward of pair) await forward.warmup()
+			const { submits } = recordDevice(device)
+			const counts: number[] = []
+			const results: Array<readonly Float32Array[]> = []
+			for (const forward of pair) {
+				const before = submits.count
+				const { logits } = await forward.batch({
+					spans: [
+						buildBatchSpan(architecture, limit, 1, ROWS.slice(0, 7)),
+						buildBatchSpan(architecture, limit, 2, ROWS.slice(7)),
+					],
+					check: stageNothing,
+				})
+				counts.push(submits.count - before)
+				results.push(logits)
+			}
+			expect(counts).toStrictEqual([1, architecture.layers])
+			expect(
+				[0, 1].map((at) =>
+					matchesBits(
+						requireValue(results[0]?.[at], 'the joined logits'),
+						requireValue(results[1]?.[at], 'the split logits'),
+					),
+				),
+			).toStrictEqual([true, true])
+		},
+	)
+
+	it('keeps an idle sequence that only the device holds when the batch of another one stops', async () => {
+		const options = await createBackboneOptions(
+			buildTinyHybridBase(13, 264, [], 'F32'),
+			TINY_HYBRID_LIMIT,
+		)
+		await options.executor.destroy()
+		const { architecture } = options.context
+		const { device } = await openPassDevice()
+		const settings = { context: options.context, weights: options.weights, chunk: 4 }
+		const stopped = new GraphicsForward(device, settings)
+		const fresh = new GraphicsForward(device, settings)
+		onTestFinished(async () => {
+			await stopped.destroy()
+			await fresh.destroy()
+			device.destroy()
+		})
+		const kept = buildBatchSpan(architecture, TINY_HYBRID_LIMIT, 1, [3, 1, 4])
+		const moving = buildBatchSpan(architecture, TINY_HYBRID_LIMIT, 2, [2, 7, 1])
+		const twin = buildBatchSpan(architecture, TINY_HYBRID_LIMIT, 1, [3, 1, 4])
+		const beside = buildBatchSpan(architecture, TINY_HYBRID_LIMIT, 2, [2, 7, 1])
+		await stopped.batch({ spans: [kept, moving], check: stageNothing })
+		await fresh.batch({ spans: [twin, beside], check: stageNothing })
+		const { submits } = recordDevice(device)
+		await expect(
+			stopped.batch({
+				spans: [
+					{
+						...moving,
+						entries: ROWS,
+						past: 3,
+						positions: ROWS.map((_, at) => [at + 3, at + 3, at + 3] as const),
+					},
+				],
+				check: () => {
+					if (submits.count > 1) throw new InferError('The run stops.', { code: 'ABORT' })
+				},
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(submits.count).toBe(2)
+		const next = { entries: [8], past: 3, positions: [[3, 3, 3]] as const }
+		const resumed = await stopped.batch({ spans: [{ ...kept, ...next }], check: stageNothing })
+		const expected = await fresh.batch({ spans: [{ ...twin, ...next }], check: stageNothing })
+		expect(
+			matchesBits(
+				requireValue(resumed.logits[0], 'the resumed logits'),
+				requireValue(expected.logits[0], 'the expected logits'),
+			),
+		).toBe(true)
+	})
+
+	it.for(WINDOW_COMMANDS)(
+		'keeps at most FORWARD_FLIGHT submissions of a %s unfinished',
+		async ([, run]) => {
+			const options = await createBackboneOptions(buildTinyBase(), 12)
+			await options.executor.destroy()
+			const { device } = await openPassDevice()
+			const forward = new GraphicsForward(device, {
+				context: options.context,
+				weights: options.weights,
+				chunk: 2,
+			})
+			onTestFinished(async () => {
+				await forward.destroy()
+				device.destroy()
+			})
+			await forward.warmup()
+			const { submits } = recordDevice(device)
+			const finished = createRecorder<readonly []>()
+			const flights = createRecorder<readonly [unfinished: number]>()
+			const submit = device.queue.submit.bind(device.queue)
+			Object.defineProperty(device.queue, 'submit', {
+				configurable: true,
+				value: (buffers: Iterable<GPUCommandBuffer>) => {
+					submit(buffers)
+					flights.handler(submits.count - finished.count)
+					void device.queue.onSubmittedWorkDone().then(() => finished.handler())
+				},
+			})
+			await run(forward, options.context.architecture, stageNothing)
+			expect(submits.count).toBeGreaterThan(FORWARD_FLIGHT)
+			expect(Math.max(...flights.calls.map(([unfinished]) => unfinished))).toBeLessThanOrEqual(
+				FORWARD_FLIGHT,
+			)
 		},
 	)
 

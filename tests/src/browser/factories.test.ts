@@ -1,4 +1,5 @@
 import { createIndexedDBDatabase } from '@orkestrel/indexeddb'
+import { pickDefined } from '@orkestrel/contract'
 import { createRecorder, requireValue } from '@orkestrel/test'
 import {
 	CACHE_STORES,
@@ -6,6 +7,7 @@ import {
 	createCachedSource,
 	createWebThreadHost,
 	createWorkerForward,
+	readDevice,
 	WebThreadHost,
 	WORKER_BOOTSTRAP,
 } from '@src/browser'
@@ -16,6 +18,8 @@ import {
 	createGraphicsBackward,
 	createGraphicsForward,
 	createSerialExecutor,
+	createSharedBackbone,
+	createSharedWeights,
 	digestBytes,
 	ForwardWorker,
 	GraphicsBackward,
@@ -23,18 +27,26 @@ import {
 	HTTPSource,
 	KernelForward,
 	MEMORY_PAGE,
+	MemorySource,
+	planPassBanks,
 	PortForward,
 	resolveGraphicsDevice,
+	UPLOAD_CHUNK,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
+	buildFixtureTokens,
+	buildFixtureTypes,
 	buildTinyBase,
+	buildTinyHybridBase,
 	createBackboneOptions,
 	createRangeFetch,
 	matchesBits,
 	PASS_BLOCK_TOKENS,
 	pickGraphicsForwardInput,
+	TINY_HYBRID_LIMIT,
 } from '../../setup.js'
+import { openPassDevice, recordDevice } from '../../setupBrowser.js'
 
 // The factory's refusal of a page with no `navigator.gpu` is not driven here: every page this
 // project's browser runs offers WebGPU, and replacing the platform's `gpu` member would test a fake.
@@ -91,6 +103,176 @@ describe('browser factories', () => {
 		).rejects.toMatchObject({
 			code: 'ABORT',
 		})
+	})
+
+	// A cap one embedding matrix fits splits the tiny base's weights over several banks.
+	it('stops the upload at the segment in flight and rejects with ABORT when its signal aborts during the upload, leaving a borrowed device alive', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const device = await adapter.requestDevice()
+		onTestFinished(() => device.destroy())
+		const controller = new AbortController()
+		const reports = createRecorder<readonly [bytes: number, size: number]>()
+		await expect(
+			createGraphicsForward(
+				{
+					...pickGraphicsForwardInput({ ...options, device }),
+					cap: 17_000,
+					progress: (bytes, size) => {
+						reports.handler(bytes, size)
+						controller.abort()
+					},
+				},
+				controller.signal,
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(reports.count).toBe(1)
+		const [bytes, size] = requireValue(reports.calls[0], 'the one report')
+		expect(bytes).toBeLessThan(size)
+		const forward = await createGraphicsForward(pickGraphicsForwardInput({ ...options, device }))
+		onTestFinished(() => forward.destroy())
+		const logits = await forward.predict({ sequence: [3, 0, 5], past: 0, check: () => undefined })
+		expect(logits.every(Number.isFinite)).toBe(true)
+	})
+
+	it('queues no write after its signal aborts inside progress on a bank longer than one segment', async () => {
+		const tokens = buildFixtureTokens()
+		const types = buildFixtureTypes()
+		const options = await createBackboneOptions(
+			buildTinyHybridBase(
+				13,
+				40_000,
+				[
+					[
+						'tokenizer.ggml.tokens',
+						{
+							encoding: 'array',
+							element: 'string',
+							value: Array.from({ length: 40_000 }, (_, id) => tokens[id] ?? `token${id}`),
+						},
+					],
+					[
+						'tokenizer.ggml.token_type',
+						{
+							encoding: 'array',
+							element: 'int32',
+							value: Array.from({ length: 40_000 }, (_, id) => types[id] ?? 1),
+						},
+					],
+				],
+				'F32',
+			),
+			TINY_HYBRID_LIMIT,
+		)
+		await options.executor.destroy()
+		const { device, limits } = await openPassDevice()
+		onTestFinished(() => device.destroy())
+		const [bank] = planPassBanks(options.weights, limits)
+		const { start, end } = requireValue(bank, 'the first bank')
+		expect(end - start).toBeGreaterThan(UPLOAD_CHUNK)
+		const { writes } = recordDevice(device)
+		const controller = new AbortController()
+		const queued = createRecorder<readonly [count: number]>()
+		await expect(
+			createGraphicsForward(
+				{
+					...pickGraphicsForwardInput({ ...options, device }),
+					progress: () => {
+						controller.abort()
+						queued.handler(writes.count)
+					},
+				},
+				controller.signal,
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(queued.count).toBe(1)
+		expect(writes.count).toBe(queued.calls[0]?.[0])
+	})
+
+	it.for([
+		['microtask', queueMicrotask],
+		['task', setTimeout],
+	] as const)(
+		'rejects with ABORT when its signal aborts one %s after the last progress report, on a device it owns',
+		async ([, defer]) => {
+			const options = await createBackboneOptions(buildTinyBase(), 12)
+			await options.executor.destroy()
+			const controller = new AbortController()
+			await expect(
+				createGraphicsForward(
+					{
+						...pickGraphicsForwardInput(options),
+						progress: (bytes, size) => {
+							if (bytes === size) defer(() => controller.abort())
+						},
+					},
+					controller.signal,
+				),
+			).rejects.toMatchObject({ code: 'ABORT' })
+			expect(controller.signal.aborted).toBe(true)
+		},
+	)
+
+	it('emits upload after the last load event through createBackbone', async () => {
+		const events = createRecorder<readonly [name: string, bytes: number, size: number]>()
+		const backbone = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor: createSerialExecutor(),
+			limit: 12,
+			on: {
+				load: (bytes, size) => events.handler('load', bytes, size),
+				upload: (bytes, size) => events.handler('upload', bytes, size),
+			},
+			forward: (options, signal, progress) =>
+				createGraphicsForward({ ...options, cap: 17_000, ...pickDefined({ progress }) }, signal),
+		})
+		onTestFinished(() => backbone.destroy())
+		const names = events.calls.map(([name]) => name)
+		const uploads = events.calls.filter(([name]) => name === 'upload')
+		expect(uploads.length).toBeGreaterThan(1)
+		expect(names.indexOf('upload')).toBe(names.lastIndexOf('load') + 1)
+		const size = requireValue(uploads.at(-1), 'the last upload')[2]
+		expect(uploads.at(-1)).toStrictEqual(['upload', size, size])
+		expect(uploads.filter(([, bytes]) => bytes === size).length).toBe(1)
+	})
+
+	it('emits upload for each bind through createSharedBackbone', async () => {
+		const shared = await createSharedWeights(new MemorySource(buildTinyBase()), {
+			slots: 2,
+			limit: 12,
+		})
+		for (const slot of [0, 1]) {
+			const uploads = createRecorder<readonly [bytes: number, size: number]>()
+			const backbone = await createSharedBackbone(shared, {
+				slot,
+				executor: createSerialExecutor(),
+				on: { upload: uploads.handler },
+				forward: (options, signal, progress) =>
+					createGraphicsForward({ ...options, ...pickDefined({ progress }) }, signal),
+			})
+			onTestFinished(() => backbone.destroy())
+			const [, size = 0] = requireValue(uploads.calls.at(-1), 'the last upload')
+			expect(size).toBeGreaterThan(0)
+			expect(uploads.calls.at(-1)).toStrictEqual([size, size])
+		}
+	})
+
+	it("exposes the forward's device reading on the backbone and leaves it out over a CPU forward", async () => {
+		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
+		const graphics = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor: createSerialExecutor(),
+			limit: 12,
+			forward: createGraphicsForward,
+		})
+		onTestFinished(() => graphics.destroy())
+		const { vendor, architecture, tier } = readDevice(adapter)
+		expect(graphics.device).toMatchObject({ vendor, architecture, tier })
+		const kernel = await createBackbone(new MemorySource(buildTinyBase()), {
+			executor: createSerialExecutor(),
+			limit: 12,
+		})
+		onTestFinished(() => kernel.destroy())
+		expect(kernel.device).toBeUndefined()
 	})
 
 	it('creates a cached source a backbone loads through twice, the second load sending no range request', async () => {
@@ -439,7 +621,7 @@ describe('browser factories', () => {
 		})
 	})
 
-	it('refuses options.device and options.pager with ARGUMENT and creates a PortForward over the worker', async () => {
+	it('refuses options.device, options.pager, and options.progress with ARGUMENT and creates a PortForward over the worker', async () => {
 		const options = await createBackboneOptions(buildTinyBase(), 12)
 		await options.executor.destroy()
 		const adapter = requireValue(await navigator.gpu.requestAdapter(), 'a WebGPU adapter')
@@ -455,6 +637,11 @@ describe('browser factories', () => {
 				{ context: options.context, weights: options.weights, pager: { stage: () => undefined } },
 			]),
 		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'pager' } })
+		await expect(
+			Reflect.apply(createWorkerForward, undefined, [
+				{ context: options.context, weights: options.weights, progress: () => undefined },
+			]),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { field: 'progress' } })
 		await expect(
 			createWorkerForward({
 				context: { ...options.context, strict: true },

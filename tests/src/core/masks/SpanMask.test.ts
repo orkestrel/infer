@@ -1,5 +1,5 @@
 import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
-import { captureError, invokeUnchecked } from '@orkestrel/test'
+import { captureError, createRecorder, invokeUnchecked } from '@orkestrel/test'
 import {
 	Backbone,
 	compileSchemaGrammar,
@@ -93,6 +93,124 @@ describe('SpanMask', () => {
 		expect(captureError(() => new SpanMask({ inner, open: [10], limit: 1.5 }))).toMatchObject({
 			code: 'ARGUMENT',
 		})
+		for (const options of [
+			{ limit: 2, conclusion: [] },
+			{ limit: 2, conclusion: [7, 8] },
+			{ limit: 2, conclusion: [10, 7, 10] },
+			{ limit: 2, conclusion: [7, 1.5, 10] },
+			{ conclusion: [7, 10] },
+			{ refused: [-1] },
+			{ refused: [9, 10] },
+		]) {
+			expect(
+				captureError(() => new SpanMask({ inner, open: [10], ...options })),
+				`${JSON.stringify(options)}`,
+			).toMatchObject({ code: 'ARGUMENT' })
+		}
+	})
+
+	it('forces the conclusion in order and then enters the inner mask', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary,
+		})
+		const mask = createSpanMask({ inner, open: [10], limit: 2, conclusion: [7, 8, 10, 9] })
+		const s0 = mask.clear()
+		expect(mask.force(s0)).toBeUndefined()
+		const s1 = mask.advance(s0, 20)
+		const s2 = mask.advance(s1, 21)
+		expect(s2).toMatchObject({ phase: 'concluding', count: 2, position: 0, free: false })
+		expect(mask.force(s2)).toStrictEqual([7, 8, 10, 9])
+		expect(captureError(() => mask.advance(s2, 8))).toMatchObject({ code: 'ARGUMENT' })
+		const logits = new Float32Array(vocabulary)
+		mask.mask(s2, logits)
+		expect(Array.from(logits.keys()).filter((id) => logits[id] === 0)).toStrictEqual([7])
+		expect(mask.bitset(s2, vocabulary)?.[0]).toBe(1 << 7)
+		const s3 = mask.advance(s2, 7)
+		const s4 = mask.advance(s3, 8)
+		const s5 = mask.advance(s4, 10)
+		expect(s5).toMatchObject({ phase: 'concluding', count: 2, position: 3 })
+		expect(mask.force(s5)).toStrictEqual([9])
+		expect(mask.advance(s5, 9).phase).toBe('inner')
+		expect(
+			captureError(() =>
+				mask.force({
+					key: 'concluding:2:4',
+					accepted: false,
+					free: false,
+					phase: 'concluding',
+					count: 2,
+					position: 4,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		// A delimiter the model completes itself enters the inner mask without the conclusion.
+		expect(mask.advance(s1, 10).phase).toBe('inner')
+		expect(
+			createSpanMask({ inner, open: [10], limit: 0, conclusion: [7, 10] }).clear(),
+		).toMatchObject({ phase: 'concluding', count: 0, position: 0 })
+		const repeating = createSpanMask({
+			inner: createImmediateAcceptMask([1]),
+			open: [10],
+			limit: 1,
+			conclusion: [7, 10],
+			repeat: true,
+		})
+		const concluding = repeating.advance(repeating.clear(), 20)
+		expect(repeating.advance(repeating.advance(concluding, 7), 10)).toMatchObject({
+			phase: 'free',
+			count: 0,
+		})
+	})
+
+	it('finishes a partly drawn delimiter without the text before it', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary,
+		})
+		const mask = createSpanMask({
+			inner,
+			open: [10, 11, 12],
+			limit: 3,
+			conclusion: [7, 8, 10, 11, 12, 9],
+		})
+		const drawn = mask.advance(mask.advance(mask.advance(mask.clear(), 20), 10), 11)
+		expect(drawn).toMatchObject({ phase: 'concluding', count: 1, position: 4 })
+		expect(mask.force(drawn)).toStrictEqual([12, 9])
+		expect(mask.advance(mask.advance(drawn, 12), 9).phase).toBe('inner')
+	})
+
+	it('refuses the refused ids while free, in logits and in bitset', () => {
+		const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
+		const inner = createSchemaMask({
+			grammar: compileSchemaGrammar({ type: 'boolean' }),
+			tokenizer,
+			vocabulary,
+		})
+		const mask = createSpanMask({ inner, open: [10], refused: [3, endId, vocabulary + 40] })
+		const state = mask.clear()
+		expect(state).toMatchObject({ phase: 'free', free: false })
+		const logits = new Float32Array(vocabulary)
+		mask.mask(state, logits)
+		expect(
+			Array.from(logits.keys()).filter((id) => logits[id] === Number.NEGATIVE_INFINITY),
+		).toStrictEqual([3, endId])
+		const words = mask.bitset(state, vocabulary) ?? new Uint32Array()
+		expect(words).toHaveLength(Math.ceil(vocabulary / 32))
+		expect(
+			Array.from({ length: words.length * 32 }, (_, id) => id).filter(
+				(id) => (((words[id >>> 5] ?? 0) >>> (id & 31)) & 1) === 0,
+			),
+		).toStrictEqual([
+			3,
+			endId,
+			...Array.from({ length: words.length * 32 - vocabulary }, (_, index) => vocabulary + index),
+		])
+		expect(mask.advance(state, 10).phase).toBe('inner')
 	})
 
 	it('matches multi-token delimiters via KMP, enforces limit, and transitions into inner mask', () => {
@@ -114,12 +232,9 @@ describe('SpanMask', () => {
 		const s3 = mask.advance(s2, 2)
 		const s4 = mask.advance(s3, 1)
 		const s5 = mask.advance(s4, 2)
-		expect(s5.matched).toBe(2)
+		expect(s5).toMatchObject({ phase: 'free', matched: 2 })
 		const s6 = mask.advance(s5, 1)
-		expect(s6.phase).toBe('free')
-		expect(s6.count).toBe(6)
-		expect(s6.matched).toBe(3)
-		expect(s6.free).toBe(false)
+		expect(s6).toMatchObject({ phase: 'concluding', count: 3, position: 3, free: false })
 		expect(mask.force(s6)).toStrictEqual([3])
 
 		const logits = new Float32Array(vocabulary)
@@ -363,14 +478,16 @@ describe('SpanMask', () => {
 		// Abort triggered inside token listener stops forced drain cleanly.
 		const controller = new AbortController()
 		const forcedState = createForcedTestMask([10, 11, 12], 0)
-		scheduler.emitter.on('token', () => {
+		const heard = createRecorder<[slot: number, token: number, forced: boolean]>()
+		scheduler.emitter.on('token', (slot, token, forced) => {
+			heard.handler(slot, token, forced)
 			controller.abort()
 		})
 		const aborted = await collectGeneration(
 			scheduler.generate(siblingPrompt, { mask: forcedState.mask, limit: 6 }, controller.signal),
 		).catch((caught: unknown) => caught)
 		expect(isInferError(aborted) && aborted.code).toBe('ABORT')
-		expect(forcedState.advanced).toStrictEqual([10])
+		expect(heard.calls).toStrictEqual([[0, 10, true]])
 		expect(scheduler.stats().active).toBe(0)
 	})
 

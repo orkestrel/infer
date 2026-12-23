@@ -75,12 +75,13 @@ import {
 } from '@src/server'
 import {
 	buildAdapterPair,
+	buildFixtureTokens,
+	buildFixtureTypes,
 	buildImageChatBase,
 	buildTinyAdapterGGUF,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTinyHybridBase,
-	buildTinyHybridChatBase,
 	buildTinyProjector,
 	collectGeneration,
 	createBackboneOptions,
@@ -1819,7 +1820,16 @@ export async function collectProviderMatrixCases(
 		await readFile(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'png', 'rgb8.png'))
 	).toString('base64')
 	const templateBase = buildTinyChatBase()
-	const formatBase = buildTinyHybridChatBase()
+	const tokens = [...buildFixtureTokens(), '<|im_start|>', '<|im_end|>', '<think>', '</think>']
+	// The format base alone holds one special id for each think tag.
+	const formatBase = buildTinyHybridBase(13, tokens.length, [
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
+		[
+			'tokenizer.ggml.token_type',
+			{ encoding: 'array', element: 'int32', value: [...buildFixtureTypes(), 3, 3, 3, 3] },
+		],
+		['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 265 }],
+	])
 	const imageBase = buildImageChatBase()
 	const imageProjector = buildTinyProjector(IMAGE_CHAT_PROJECTOR)
 	const immediate = await Promise.all(
@@ -2372,6 +2382,62 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 				target: 'noPageLeakWhenCleared',
 				from: 'state.orderSeq = 0',
 				to: 'state.pageAllocated[0] = true\n\tstate.orderSeq = 0',
+			},
+		],
+	},
+	{
+		name: 'batchSchedulerStep',
+		subjects: ['src/core/schedulers/BatchScheduler.ts'],
+		deadlock: false,
+		invariants: [
+			'failureEndsPackedJobs',
+			'driveReschedulesOnProgress',
+			'parkedDriveHasNoWork',
+			'endedJobHoldsNothing',
+			'adapterSwitchesAlone',
+			'admissionFindsNoFence',
+		],
+		states: 7000,
+		controls: [
+			{
+				target: 'failureEndsPackedJobs',
+				from: "for (const job of [0, 1]) if (state.packed[job] && holds(job)) end(job)\n\tfinishStep('failure')",
+				to: "finishStep('failure')",
+			},
+			{
+				target: 'driveReschedulesOnProgress',
+				from: "countHeld() < state.slots && state.jobs.includes('waiting')",
+				to: "state.jobs.includes('waiting')",
+			},
+			{
+				target: 'driveReschedulesOnProgress',
+				from: "failStep()\n\t\treturn\n\t}\n\tif (result === 'refused') {",
+				to: "finishStep('nothing')\n\t\treturn\n\t}\n\tif (result === 'refused') {",
+			},
+			{
+				target: 'parkedDriveHasNoWork',
+				from: "state.consumers[job] = 'settled'\n\twake()",
+				to: "state.consumers[job] = 'settled'",
+			},
+			{
+				target: 'endedJobHoldsNothing',
+				from: "if (state.jobs[job] !== 'active') {\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tif (state.nodes[job] === 1)",
+				to: 'if (state.nodes[job] === 1)',
+			},
+			{
+				target: 'endedJobHoldsNothing',
+				from: "if (state.jobs[job] !== 'active') {\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tstate.jobs[job] = 'active'",
+				to: "if (state.jobs[job] !== 'active') {\n\t\tstate.consumers[job] = 'paused'\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tstate.jobs[job] = 'active'",
+			},
+			{
+				target: 'adapterSwitchesAlone',
+				from: "countHeld() > 0 ? 'draining' : 'queued'",
+				to: "'queued'",
+			},
+			{
+				target: 'admissionFindsNoFence',
+				from: 'countHeld() < state.slots && !isFenced()',
+				to: "countHeld() < state.slots && state.adapter !== 'queued'",
 			},
 		],
 	},

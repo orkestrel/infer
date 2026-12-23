@@ -45,6 +45,29 @@ const SCHEMA_MASK_MATRIX_TEXT = requireValue(
 	MATRIX_FILES['../../../fixtures/matrices/schemaMask.md'],
 	'the schemaMask matrix fixture',
 )
+const GONE_SCHEMA: SchemaDocument = Object.freeze({
+	type: 'object',
+	properties: { gone: { not: {} } },
+})
+const INVOICE_SCHEMA: SchemaDocument = Object.freeze({
+	type: 'object',
+	properties: {
+		vendor: { type: 'string' },
+		number: { type: 'string' },
+		total: { type: 'number' },
+		items: {
+			type: 'array',
+			items: {
+				type: 'object',
+				properties: { description: { type: 'string' }, amount: { type: 'number' } },
+				required: ['description', 'amount'],
+				additionalProperties: false,
+			},
+		},
+	},
+	required: ['vendor', 'number', 'total', 'items'],
+	additionalProperties: false,
+})
 
 describe('SchemaMask', () => {
 	it('masks end tokens before root completion and admits them once the root object closes', () => {
@@ -566,6 +589,309 @@ describe('SchemaMask', () => {
 	})
 })
 
+describe('SchemaMask key order', () => {
+	it('forces the first declared key of an opened object and refuses a later key', () => {
+		// Whole-key tokens make each key one draw, as a trained vocabulary does.
+		const { tokenizer, vocabulary } = createBpeSchemaTokenizer(
+			['total', 'number', 'vendor', 'items'].flatMap((name) =>
+				Array.from(
+					{ length: name.length - 1 },
+					(_, index) => [name.slice(0, index + 1), name.charAt(index + 1)] as const,
+				),
+			),
+		)
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar(INVOICE_SCHEMA),
+			tokenizer,
+			vocabulary,
+		})
+		expect(tokenizer.decode([...(mask.force(mask.clear()) ?? [])])).toMatch(/^\{"vendor":/u)
+		const opened = Array.from(UTF8_ENCODER.encode('{"')).reduce(
+			(state, byte) => mask.advance(state, byte),
+			mask.clear(),
+		)
+		const logits = new Float32Array(vocabulary)
+		mask.mask(opened, logits)
+		const admitted = Array.from(logits.entries()).flatMap(([id, logit]) =>
+			logit === 0 ? [tokenizer.decode([id])] : [],
+		)
+		expect(admitted).toStrictEqual(['v', 've', 'ven', 'vend', 'vendo', 'vendor'])
+		expect(captureError(() => mask.advance(opened, 0x74))).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it.each<
+		readonly [
+			label: string,
+			schema: SchemaDocument,
+			accepted: readonly string[],
+			refused: readonly string[],
+		]
+	>([
+		[
+			'required keys of a closed object',
+			INVOICE_SCHEMA,
+			[
+				'{"vendor":"a","number":"1","total":2,"items":[]}',
+				'{"vendor":"a","number":"1","total":2,"items":[{"description":"b","amount":3}]}',
+			],
+			[
+				'{"total":2,"vendor":"a","number":"1","items":[]}',
+				'{"vendor":"a","total":2,"number":"1","items":[]}',
+				'{"vendor":"a","number":"1","total":2}',
+				'{"vendor":"a","number":"1","total":2,"items":[{"amount":3,"description":"b"}]}',
+			],
+		],
+		[
+			'optional keys of a closed object',
+			{
+				type: 'object',
+				properties: {
+					zeta: { type: 'boolean' },
+					mid: { type: 'boolean' },
+					alpha: { type: 'boolean' },
+				},
+				required: ['mid'],
+				additionalProperties: false,
+			},
+			[
+				'{"mid":true}',
+				'{"zeta":true,"mid":true}',
+				'{"mid":true,"alpha":true}',
+				'{"zeta":true,"mid":true,"alpha":true}',
+			],
+			[
+				'{}',
+				'{"zeta":true}',
+				'{"zeta":true,"alpha":true,"mid":true}',
+				'{"alpha":true,"mid":true}',
+				'{"mid":true,"zeta":true}',
+				'{"mid":true,"mid":true}',
+			],
+		],
+		[
+			'declared and additional keys of an open object',
+			{
+				type: 'object',
+				properties: {
+					zeta: { type: 'boolean' },
+					mid: { type: 'boolean' },
+					alpha: { type: 'boolean' },
+				},
+				required: ['mid', 'extra'],
+				additionalProperties: { type: 'integer' },
+			},
+			[
+				'{"mid":true,"extra":1}',
+				'{"zeta":true,"mid":true,"alpha":true,"extra":1}',
+				'{"mid":true,"other":1,"extra":1}',
+				'{"mid":true,"extra":1,"other":1}',
+				'{"mid":true,"al\\u0070ha":true,"extra":1}',
+			],
+			[
+				'{"mid":true}',
+				'{"extra":1,"mid":true}',
+				'{"other":1,"mid":true,"extra":1}',
+				'{"alpha":true,"mid":true,"extra":1}',
+				'{"mid":true,"zeta":true,"extra":1}',
+				'{"mid":true,"mid":true,"extra":1}',
+				'{"m\\u0069d":true,"extra":1}',
+				'{"mid":true,"m\\u0069d":1,"extra":1}',
+				'{"mid":true,"extra":1,"alpha":true}',
+				'{"mid":true,"extra":1,"alpha":1}',
+				'{"mid":true,"other":1,"alpha":true,"extra":1}',
+			],
+		],
+		[
+			'the branches of a union',
+			{
+				anyOf: [
+					{
+						type: 'object',
+						properties: { zeta: { type: 'boolean' }, alpha: { type: 'boolean' } },
+						required: ['zeta', 'alpha'],
+						additionalProperties: false,
+					},
+					{
+						type: 'object',
+						properties: { mid: { type: 'boolean' }, beta: { type: 'boolean' } },
+						required: ['mid', 'beta'],
+						additionalProperties: false,
+					},
+				],
+			},
+			['{"zeta":true,"alpha":true}', '{"mid":true,"beta":true}'],
+			['{"alpha":true,"zeta":true}', '{"beta":true,"mid":true}'],
+		],
+	])('accepts %s in the declared order alone', (_label, schema, accepted, refused) => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const mask = createSchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer, vocabulary })
+		const admitted = [...accepted, ...refused].filter((text) => {
+			const read = attempt(() =>
+				Array.from(UTF8_ENCODER.encode(text)).reduce(
+					(state, byte) => mask.advance(state, byte),
+					mask.clear(),
+				),
+			)
+			return read.success && mask.accepts(read.value)
+		})
+		expect(admitted).toStrictEqual(accepted)
+	})
+
+	it.each<
+		readonly [
+			label: string,
+			keys: Readonly<Record<string, boolean>>,
+			open: boolean,
+			prefix: string,
+			forced: string | undefined,
+		]
+	>([
+		[
+			'the prefix the next keys share',
+			{ alpha: false, alto: true, zeta: false },
+			false,
+			'{',
+			'"al',
+		],
+		['the next required key', { zeta: true, alpha: true }, false, '{', '"zeta":'],
+		[
+			'the required key after a comma',
+			{ alpha: false, alto: true, zeta: false },
+			false,
+			'{"alpha":true,',
+			'"alto":',
+		],
+		[
+			'the comma and the required key after a value',
+			{ alpha: true, alto: true, zeta: false },
+			false,
+			'{"alpha":true',
+			',"alto":',
+		],
+		[
+			'the closing brace after the last key',
+			{ alpha: false, zeta: true },
+			false,
+			'{"zeta":true',
+			'}',
+		],
+		['the required key of an open object', { zeta: true, alpha: true }, true, '{', '"zeta":'],
+		[
+			'the required key of an open object after a comma',
+			{ zeta: true, alpha: true },
+			true,
+			'{"zeta":true,',
+			'"alpha":',
+		],
+		[
+			'only the quote after the last required key of an open object',
+			{ zeta: true, alpha: false },
+			true,
+			'{"zeta":true,',
+			'"',
+		],
+		[
+			'nothing while an optional key or the closing brace can follow',
+			{ zeta: true, alpha: false },
+			false,
+			'{"zeta":true',
+			undefined,
+		],
+	])('forces %s', (_label, keys, open, prefix, forced) => {
+		const { tokenizer, vocabulary, endId } = createBpeSchemaTokenizer([])
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: Object.fromEntries(
+					Object.keys(keys).map((name) => [name, { type: 'boolean' }]),
+				),
+				required: Object.keys(keys).filter((name) => keys[name] === true),
+				additionalProperties: open,
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const state = Array.from(UTF8_ENCODER.encode(prefix)).reduce(
+			(current, byte) => mask.advance(current, byte),
+			mask.clear(),
+		)
+		const run = mask.force(state)
+		const ids = run?.filter((id) => id !== endId)
+		expect(ids === undefined ? undefined : tokenizer.decode(ids)).toBe(forced)
+	})
+})
+
+describe('SchemaMask refused keys', () => {
+	it.each<
+		readonly [
+			label: string,
+			schema: SchemaDocument,
+			around: readonly [before: string, after: string],
+			open: boolean,
+		]
+	>([
+		['an open object', GONE_SCHEMA, ['', ''], true],
+		[
+			'an object inside a property',
+			{ properties: { outer: GONE_SCHEMA }, required: ['outer'], additionalProperties: false },
+			['{"outer":', '}'],
+			true,
+		],
+		['an object inside a union', { anyOf: [{ type: 'null' }, GONE_SCHEMA] }, ['', ''], true],
+		[
+			'an object with an additional schema',
+			{ ...GONE_SCHEMA, additionalProperties: { type: 'integer' } },
+			['', ''],
+			true,
+		],
+		['a closed object', { ...GONE_SCHEMA, additionalProperties: false }, ['', ''], false],
+	])(
+		'refuses the key of a property no value satisfies in %s',
+		(_label, schema, [before, after], open) => {
+			const { tokenizer, vocabulary } = createBpeSchemaTokenizer([])
+			const mask = createSchemaMask({
+				grammar: compileSchemaGrammar(schema),
+				tokenizer,
+				vocabulary,
+			})
+			const admitted = [
+				'{}',
+				'{"other":1}',
+				'{"gonex":1}',
+				'{"gone":1}',
+				'{"g\\u006fne":1}',
+				'{"other":1,"gone":1}',
+			].filter((text) => {
+				const read = attempt(() =>
+					Array.from(UTF8_ENCODER.encode(`${before}${text}${after}`)).reduce(
+						(state, byte) => mask.advance(state, byte),
+						mask.clear(),
+					),
+				)
+				return read.success && mask.accepts(read.value)
+			})
+			expect(admitted).toStrictEqual(open ? ['{}', '{"other":1}', '{"gonex":1}'] : ['{}'])
+		},
+	)
+
+	it('admits a longer key while it refuses the closing quote of a refused key', () => {
+		const { tokenizer, vocabulary } = createBpeSchemaTokenizer([])
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar(GONE_SCHEMA),
+			tokenizer,
+			vocabulary,
+		})
+		const state = Array.from(UTF8_ENCODER.encode('{"gone')).reduce(
+			(current, byte) => mask.advance(current, byte),
+			mask.clear(),
+		)
+		const logits = new Float32Array(vocabulary)
+		mask.mask(state, logits)
+		expect(logits[0x22]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logits[0x78]).toBe(0)
+	})
+})
+
 describe('SchemaMask matrix', () => {
 	it('passes parseMatrix, scanMatrix, scanMatrixUnlisted, scanMatrixCases, scanMatrixIdle, and scanMatrixSilent with zero findings', () => {
 		const matrix = parseMatrix('schemaMask', SCHEMA_MASK_MATRIX_TEXT)
@@ -1007,7 +1333,7 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		const atOpenKeyMask = createSchemaMask({
 			grammar: compileSchemaGrammar({
 				type: 'object',
-				properties: { foo: { type: 'boolean' }, food: { type: 'boolean' } },
+				properties: { food: { type: 'boolean' }, foo: { type: 'boolean' } },
 				required: ['foo'],
 				additionalProperties: false,
 			}),
@@ -1226,6 +1552,7 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 			['openKey-obj', openObjMask, '{"'],
 			['openKey-prefix', openObjMask, '{"k'],
 			['openKey-afterColon', openObjMask, '{"k":'],
+			['openKey-repeat', openObjMask, '{"k":1,"k'],
 			['openAny-key', openAnyMask, '{"extra'],
 			['union-root', unionMask, ''],
 			['union-str', unionMask, '"'],

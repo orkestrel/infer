@@ -193,6 +193,9 @@ import type {
 	ShaderFeatures,
 	SHA256State,
 	SkinnyPass,
+	SpanMaskState,
+	ThinkOptions,
+	ThinkUsage,
 	ThreadMessage,
 	ThreadSetup,
 	TextRange,
@@ -25257,7 +25260,15 @@ export function checkProviderOptions(
 			[
 				{ think: options.think },
 				options.think === undefined || isBoolean(options.think) || isThinkOptions(options.think),
-				'its think is neither a boolean nor a ThinkOptions record carrying a non-negative safe integer limit',
+				'its think is neither a boolean nor a ThinkOptions record carrying a non-negative safe integer limit, a non-negative safe integer reserve, and a non-empty cue without the closing think tag',
+			],
+			[
+				{ think: options.think },
+				!isThinkOptions(options.think) ||
+					options.think.cue === undefined ||
+					options.think.limit !== undefined ||
+					options.think.reserve !== undefined,
+				'its think sets a cue without a limit or a reserve, so nothing forces the cue',
 			],
 			[
 				{ replay: options.replay },
@@ -26368,6 +26379,74 @@ export function computeCompletionUsage(
 ): NonNullable<ProviderResult['usage']> {
 	const completion = reason === 'end' ? tokens + 1 : tokens
 	return { prompt, completion, total: prompt + completion }
+}
+
+/**
+ * Computes the reasoning limit of one call: the smaller of `limit` and the share of the room that
+ * remains after the reserve and the forced text.
+ *
+ * @remarks
+ * The reserve takes at most half of the room, rounded up, so a short room still holds reasoning. A
+ * share shorter than the forced text is 0, because a cut there would write more than it reasoned.
+ * Without `reserve`, or in an endless room, no share exists and `limit` alone bounds the call.
+ *
+ * @param options - The reasoning bounds of the call
+ * @param room - The tokens the call can generate, or `Infinity` where nothing caps them
+ * @param length - The count of token ids forced at the limit
+ * @returns The most reasoning tokens before the forced text, or undefined where nothing bounds them
+ *
+ * @example
+ * ```ts
+ * computeThinkLimit({ reserve: 512 }, 1024, 18) // 494
+ * computeThinkLimit({ reserve: 512 }, 64, 18) // 0
+ * ```
+ */
+export function computeThinkLimit(
+	options: ThinkOptions,
+	room: number,
+	length: number,
+): number | undefined {
+	const { limit, reserve } = options
+	if (reserve === undefined || !Number.isFinite(room)) return limit
+	const share = room - Math.min(reserve, Math.ceil(room / 2)) - length
+	return Math.min(limit ?? Number.POSITIVE_INFINITY, share < length ? 0 : share)
+}
+
+/**
+ * Computes the reasoning counts of a gated generation after one token, from the span mask state
+ * before the token and the state after it.
+ *
+ * @remarks
+ * A closing think tag the model draws itself leaves `tokens` without the tag's ids and `cut` false.
+ * A token after the reasoning closed changes nothing.
+ *
+ * @param previous - The counts before the token
+ * @param before - The span mask state the token was admitted in
+ * @param after - The span mask state after the token
+ * @returns The counts after the token
+ *
+ * @example
+ * ```ts
+ * const before = mask.clear()
+ * computeThinkUsage({ tokens: 0, cut: false, forced: 0 }, before, mask.advance(before, 40))
+ * // { tokens: 1, cut: false, forced: 0 }
+ * ```
+ */
+export function computeThinkUsage(
+	previous: ThinkUsage,
+	before: SpanMaskState,
+	after: SpanMaskState,
+): ThinkUsage {
+	if (before.phase === 'inner') return previous
+	if (before.phase === 'concluding') {
+		return {
+			tokens: previous.tokens,
+			cut: after.phase === 'inner',
+			forced: previous.forced + 1,
+		}
+	}
+	const tokens = after.phase === 'inner' ? before.count - before.matched : after.count
+	return { tokens, cut: false, forced: 0 }
 }
 
 /**
@@ -29643,25 +29722,40 @@ export function computeRotaryImage(
  *
  * @remarks
  * Bytes move unchanged, so the repacked run holds as many bytes as the run, and a row of `columns`
- * codes starts on a 32-byte boundary of it.
+ * codes starts on a 32-byte boundary of it. `start` and `end` name a window of the repacked run, so a
+ * caller repacks a long run one window at a time.
  *
  * @param bytes - The run's blocks, 34 bytes each
- * @returns A fresh array of the repacked bytes
+ * @param start - The repacked run's byte the window begins at. Default: 0
+ * @param end - The byte the window ends before, at most the whole blocks' length. Default: that length
+ * @returns A fresh array of the window's repacked bytes
  *
  * @example
  * ```ts
  * repackQ8_0Run(blocks).length === blocks.length // true
+ * repackQ8_0Run(blocks, 32, 64) // the second block's codes
  * ```
  */
-export function repackQ8_0Run(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+export function repackQ8_0Run(
+	bytes: Uint8Array,
+	start = 0,
+	end = Math.floor(bytes.length / GGUF_BLOCKS.Q8_0.bytes) * GGUF_BLOCKS.Q8_0.bytes,
+): Uint8Array<ArrayBuffer> {
 	const { elements, bytes: size } = GGUF_BLOCKS.Q8_0
-	const blocks = Math.floor(bytes.length / size)
-	const codes = blocks * elements
-	return Uint8Array.from({ length: blocks * size }, (_, at) =>
-		at < codes
-			? (bytes[Math.floor(at / elements) * size + 2 + (at % elements)] ?? 0)
-			: (bytes[Math.floor((at - codes) / 2) * size + ((at - codes) % 2)] ?? 0),
-	)
+	const codes = Math.floor(bytes.length / size) * elements
+	const output = new Uint8Array(end - start)
+	const coded = Math.min(end, codes)
+	for (let block = Math.floor(start / elements); block * elements < coded; block += 1) {
+		const from = Math.max(start, block * elements)
+		const to = Math.min(coded, (block + 1) * elements)
+		const shift = block * (size - elements) + 2
+		for (let at = from; at < to; at += 1) output[at - start] = bytes[at + shift] ?? 0
+	}
+	for (let at = Math.max(start, codes); at < end; at += 1) {
+		const scale = at - codes
+		output[at - start] = bytes[Math.floor(scale / 2) * size + (scale % 2)] ?? 0
+	}
+	return output
 }
 
 /**
@@ -29703,15 +29797,15 @@ export function buildPassWeights(
 }
 
 /**
- * Yields the writes that fill one weight bank's device buffer from the kernel memory: the bank's
- * bytes in place, then each `Q8_0` run of it repacked by `repackQ8_0Run`.
+ * Yields the writes that fill one weight bank's device buffer from the kernel memory, each byte one
+ * time in ascending order, with every `Q8_0` run of the bank repacked by `repackQ8_0Run`.
  *
  * @remarks
- * Each write counts its offset from the bank's start. The offset and the byte count are multiples of
- * 4, so the last write can carry up to 3 zero bytes past the bank's end, and `Q8_0` slices that
- * share a 4-byte word repack together. A repacked write covers bytes an earlier write placed, so a
- * caller applies the writes in order. A stacked `Q8_0` expert tensor repacks expert by expert. The
- * rotary table is not part of a bank.
+ * Each write counts its offset from the bank's start and begins where the write before it ends. The
+ * offset and the byte count are multiples of 4, so the last write can carry up to 3 zero bytes past
+ * the bank's end. A write that meets no `Q8_0` run views the memory; every other write carries a
+ * fresh array. A stacked `Q8_0` expert tensor repacks expert by expert. The rotary table is not part
+ * of a bank.
  *
  * @param memory - The kernel memory's bytes, its weights in place
  * @param input - The plan's input
@@ -29766,50 +29860,38 @@ export function* streamPassWeights(
 		),
 	]
 	const step = Math.max(4, chunk - (chunk % 4))
-	for (let cursor = bank.start; cursor < bank.end; cursor += step) {
-		const span = memory.subarray(cursor, Math.min(bank.end, cursor + step))
-		yield {
-			offset: cursor - bank.start,
-			bytes:
-				span.length % 4 === 0 ? span : joinBytes([span, new Uint8Array(4 - (span.length % 4))]),
-		}
-	}
 	const banked = slices
 		.filter(([offset, size]) => size > 0 && offset >= bank.start && offset + size <= bank.end)
-		.toSorted(([left], [right]) => left - right)
-	// `Q8_0` slices that share a 4-byte word, such as experts whose stride is not a multiple of 4,
-	// group into one write, so no write clobbers a neighbor's repacked bytes.
-	const groups: Array<{
-		readonly start: number
-		end: number
-		readonly items: Array<readonly [offset: number, size: number]>
-	}> = []
-	for (const item of banked) {
-		const local = item[0] - bank.start
-		const start = local - (local % 4)
-		const end = alignOffset(local + item[1], 4)
-		const previous = groups.at(-1)
-		if (previous !== undefined && start < previous.end) {
-			previous.end = Math.max(previous.end, end)
-			previous.items.push(item)
-		} else {
-			groups.push({ start, end, items: [item] })
-		}
-	}
-	for (const { start, end, items } of groups) {
-		const from = bank.start + start
-		const window = memory.subarray(from, Math.min(bank.end, bank.start + end))
-		// A single slice that fills its words needs no staging copy beside the repacked one.
-		const whole = items.length === 1 && items[0]?.[0] === from && items[0][1] === end - start
-		const staged = whole ? repackQ8_0Run(window) : new Uint8Array(end - start)
-		if (!whole) {
-			staged.set(window)
-			for (const [offset, size] of items) {
-				staged.set(repackQ8_0Run(memory.subarray(offset, offset + size)), offset - from)
+		.map(([offset, size]) => [offset, offset + size] as const)
+	for (let cursor = bank.start; cursor < bank.end; cursor += step) {
+		const limit = Math.min(bank.end, cursor + step)
+		const met = banked.filter(([start, end]) => start < limit && end > cursor)
+		const offset = cursor - bank.start
+		const window = memory.subarray(cursor, limit)
+		const aligned = window.length % 4 === 0
+		const [first] = met
+		if (first === undefined && aligned) {
+			yield { offset, bytes: window }
+		} else if (first !== undefined && aligned && first[0] <= cursor && first[1] >= limit) {
+			const [start, end] = first
+			yield {
+				offset,
+				bytes: repackQ8_0Run(memory.subarray(start, end), cursor - start, limit - start),
 			}
-		}
-		for (let at = 0; at < staged.length; at += step) {
-			yield { offset: start + at, bytes: staged.subarray(at, at + step) }
+		} else {
+			// The slices that meet this window, such as experts whose stride is not a multiple of 4,
+			// land over one fresh copy of its bytes.
+			const staged = new Uint8Array(alignOffset(window.length, 4))
+			staged.set(window)
+			for (const [start, end] of met) {
+				const from = Math.max(cursor, start)
+				const to = Math.min(limit, end)
+				staged.set(
+					repackQ8_0Run(memory.subarray(start, end), from - start, to - start),
+					from - cursor,
+				)
+			}
+			yield { offset, bytes: staged }
 		}
 	}
 }
@@ -32877,6 +32959,7 @@ export function computePassSubmissions(
  * ```ts
  * inferDeviceTier('nvidia', 'turing', false) // 'discrete'
  * inferDeviceTier('google', 'swiftshader', true) // 'software'
+ * inferDeviceTier('amd', 'rdna-3', false) // 'unknown': cards and built-in GPUs share the family
  * ```
  */
 export function inferDeviceTier(
@@ -32886,27 +32969,31 @@ export function inferDeviceTier(
 	description = '',
 ): DeviceTier {
 	if (fallback) return 'software'
-	const text = `${vendor} ${architecture} ${description}`.toLowerCase()
+	const text = `${vendor} ${architecture} ${description}`
+		.toLowerCase()
+		.replaceAll(/\((?:r|tm)\)/g, '')
 	if (
 		/\b(swiftshader|llvmpipe|lavapipe|warp|software|cpu)\b/.test(text) ||
 		text.includes('microsoft basic render')
 	) {
 		return 'software'
 	}
+	if (/\bxe\d?-\d?lpg?\b/.test(text)) return 'integrated'
 	if (
-		/\b(nvidia|geforce|rtx|gtx|quadro|tesla|turing|ampere|ada|hopper|blackwell|pascal|maxwell|rdna|navi|polaris|alchemist|battlemage|arc)\b/.test(
+		/\b(nvidia|geforce|rtx|gtx|quadro|tesla|turing|ampere|ada|hopper|blackwell|pascal|maxwell|navi|polaris|alchemist|battlemage)\b/.test(
 			text,
 		) ||
+		// The B370 and B390 names belong to built-in GPUs.
+		/\barc (?:pro )?(?:a|b(?!3[79]0\b))\d/.test(text) ||
 		text.includes('radeon rx') ||
 		text.includes('radeon pro')
 	) {
 		return 'discrete'
 	}
 	if (
-		/\b(apple|intel|uhd|iris|adreno|mali|immortalis|powervr|qualcomm|arm|integrated)\b/.test(
-			text,
-		) ||
-		/\b(gen-?\d+|xe|m[1-9])\b/.test(text) ||
+		/\b(apple|uhd|iris|adreno|mali|immortalis|powervr|qualcomm|arm|integrated)\b/.test(text) ||
+		/\b(gen-?\d+(?:lp)?|xe(?!-)|m[1-9])\b/.test(text) ||
+		text.includes('intel hd graphics') ||
 		text.includes('radeon graphics')
 	) {
 		return 'integrated'
@@ -40735,6 +40822,42 @@ export function readDeviceLimits(
 		groups: limits.maxComputeWorkgroupsPerDimension,
 		invocations: limits.maxComputeInvocationsPerWorkgroup,
 		storage: limits.maxComputeWorkgroupStorageSize,
+	}
+}
+
+/**
+ * Builds a device reading from an adapter's metadata and the limits, features, and WGSL language
+ * names of the adapter or of the device made from it.
+ *
+ * @param adapter - The metadata, a `GPUAdapter`'s `info` or a `GPUDevice`'s `adapterInfo`
+ * @param limits - The adapter's or the device's limits
+ * @param features - The names of the adapter's or the device's features
+ * @param language - The names of the WGSL language features
+ * @returns The reading, its lists of names sorted and frozen
+ *
+ * @example
+ * ```ts
+ * buildDeviceReading(device.adapterInfo, device.limits, device.features, []).vendor // 'nvidia'
+ * ```
+ */
+export function buildDeviceReading(
+	adapter: Pick<GPUAdapterInfo, 'vendor' | 'architecture' | 'description' | 'isFallbackAdapter'>,
+	limits: Parameters<typeof readDeviceLimits>[0],
+	features: Iterable<string>,
+	language: Iterable<string>,
+): DeviceReading {
+	const { vendor, architecture, description, isFallbackAdapter } = adapter
+	const names = Object.freeze(Array.from(features).toSorted())
+	return {
+		vendor,
+		architecture,
+		tier: inferDeviceTier(vendor, architecture, isFallbackAdapter, description),
+		fallback: isFallbackAdapter,
+		subgroups: names.includes('subgroups'),
+		f16: names.includes('shader-f16'),
+		limits: readDeviceLimits(limits),
+		features: names,
+		language: Object.freeze(Array.from(language).toSorted()),
 	}
 }
 
@@ -50060,6 +50183,11 @@ export function computeDiffuserNoiseScale(
  * `undefined` for non-finite numbers (`NaN`, `Infinity`), accessors, cyclic graphs, sparse arrays,
  * excessive nesting (`depth > 64`), or non-JSON values (`undefined`, functions, symbols, bigints).
  *
+ * @remarks
+ * The order of the keywords of a schema the compiler reads leaves the key unchanged. The order of
+ * the keys inside `properties`, `const`, and `enum` changes it, because a schema grammar writes
+ * those keys in the order the schema declares them.
+ *
  * @param value - The value to serialize canonically
  * @param depth - Current recursion depth. Default: `0`
  * @param seen - Active ancestor object set for cycle detection
@@ -50067,7 +50195,8 @@ export function computeDiffuserNoiseScale(
  *
  * @example
  * ```ts
- * buildSchemaKey({ b: 1, a: 2 }) === buildSchemaKey({ a: 2, b: 1 }) // true
+ * buildSchemaKey({ type: 'array', minItems: 1 }) === buildSchemaKey({ minItems: 1, type: 'array' }) // true
+ * buildSchemaKey({ properties: { b: {}, a: {} } }) === buildSchemaKey({ properties: { a: {}, b: {} } }) // false
  * buildSchemaKey({ const: Number.NaN }) // undefined
  * ```
  */
@@ -50107,9 +50236,20 @@ export function buildSchemaKey(value: unknown, depth = 0, seen?: Set<object>): s
 			for (const key of Object.keys(value).toSorted()) {
 				const descriptor = Object.getOwnPropertyDescriptor(value, key)
 				if (descriptor === undefined || descriptor.get !== undefined) return undefined
-				const encoded = buildSchemaKey(descriptor.value, depth + 1, tracker)
+				const member: unknown = descriptor.value
+				// A property name is no keyword, so the map is keyed as its entries, in their own order.
+				if (key === 'properties' && isRecord(member)) {
+					const descriptors = Object.values(Object.getOwnPropertyDescriptors(member))
+					if (descriptors.some((entry) => entry.get !== undefined)) return undefined
+					const entries = buildSchemaKey(Object.entries(member), depth, tracker)
+					if (entries === undefined) return undefined
+					parts.push(`"properties":{${entries}}`)
+					continue
+				}
+				const encoded = buildSchemaKey(member, depth + 1, tracker)
 				if (encoded === undefined) return undefined
-				parts.push(`${JSON.stringify(key)}:${encoded}`)
+				const literal = key === 'const' || key === 'enum'
+				parts.push(`${JSON.stringify(key)}:${literal ? JSON.stringify(member) : encoded}`)
 			}
 			return `{${parts.join(',')}}`
 		} finally {

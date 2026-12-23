@@ -4,10 +4,9 @@ import { isFiniteNumber } from '@orkestrel/contract'
 import { createRasterDecoder, detectImageFormat, isImageError } from '@orkestrel/image'
 import { decodeBrowserImage } from '@orkestrel/image/browser'
 import {
+	buildDeviceReading,
 	checkSignal,
-	inferDeviceTier,
 	InferError,
-	readDeviceLimits,
 	readHostSimd,
 	recordThreadFault,
 	resolveThreadSize,
@@ -116,19 +115,12 @@ export function watchThreadWorker(worker: Worker, status: Int32Array, index: num
  * ```
  */
 export function readDevice(adapter: GPUAdapter): DeviceReading {
-	const { vendor, architecture, description, isFallbackAdapter } = adapter.info
-	const features = Object.freeze(Array.from(adapter.features).toSorted())
-	return {
-		vendor,
-		architecture,
-		tier: inferDeviceTier(vendor, architecture, isFallbackAdapter, description),
-		fallback: isFallbackAdapter,
-		subgroups: features.includes('subgroups'),
-		f16: features.includes('shader-f16'),
-		limits: readDeviceLimits(adapter.limits),
-		features,
-		language: Object.freeze(Array.from(navigator.gpu.wgslLanguageFeatures).toSorted()),
-	}
+	return buildDeviceReading(
+		adapter.info,
+		adapter.limits,
+		adapter.features,
+		navigator.gpu.wgslLanguageFeatures,
+	)
 }
 
 /**

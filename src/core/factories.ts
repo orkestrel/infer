@@ -432,8 +432,10 @@ export function createThreadDeadline(
  * that constant states, and each read starts on a piece boundary of a cached source whose pieces are
  * a power of two long. After each piece the load emits `load` with the bytes read so far and the file's size, to the
  * `on` hooks alone, through an emitter of its own that routes a listener's throw to `error`; the last
- * piece's event reports the size, and a file of 0 bytes reports one event of 0 bytes. The backbone
- * it returns takes the same `on` and `error`.
+ * piece's event reports the size, and a file of 0 bytes reports one event of 0 bytes. The load hands
+ * `forward` a `progress` callback that emits `upload` through the same emitter, so a graphics forward
+ * that passes it on reports the bytes the device has taken. The backbone it returns takes the same
+ * `on` and `error`.
  *
  * Nothing is built per layer before two checks pass. A header holding fewer tensors than
  * `computeTensorCount` gives for its family's `block_count` refuses with the `FORMAT` code, naming
@@ -622,6 +624,7 @@ export async function createBackbone(
 				...pickDefined({ adapter, patch }),
 			},
 			signal,
+			(sent, total) => emitter.emit('upload', sent, total),
 		)
 		try {
 			const output = LLAMA_TENSORS['lm_head.weight']
@@ -1636,11 +1639,12 @@ export function createSchemaMask(options: SchemaMaskOptions): SchemaMaskInterfac
  *
  * @remarks
  * Throws with the `ARGUMENT` code when `options.inner` is not a valid `MaskInterface`,
- * `options.open` is empty or contains non-integer token ids, or `options.limit` is negative or not
- * a safe integer.
+ * `options.open` is empty or contains non-integer token ids, `options.limit` is negative or not
+ * a safe integer, `options.conclusion` comes without a limit or does not hold `options.open` exactly
+ * once, or `options.refused` holds an id of `options.open`.
  *
- * @param options - The inner mask, opening delimiter token ids, optional free-phase limit, and
- * repeat switch
+ * @param options - The inner mask, opening delimiter token ids, optional free-phase limit with the
+ * conclusion it forces, optional refused ids, and repeat switch
  * @returns The span mask
  *
  * @example
@@ -1781,6 +1785,10 @@ export async function createSharedWeights(
  * `SharedArrayBuffer` weight region while isolating this slot's cache, activations, quantized
  * scratch, and verification round region at `shared.offsets[input.slot]`.
  *
+ * @remarks
+ * Each bind creates its own forward, which uploads its own weights, so each bind hands `forward` a
+ * `progress` callback that emits `upload` to its `on` hooks, as `createBackbone` does.
+ *
  * @param shared - The loaded shared-weight memory allocation
  * @param input - The slot index, unstarted executor, strict mode, optional forward seam, adapter,
  * section patch, and abort signal
@@ -1886,6 +1894,9 @@ export async function createSharedBackbone(
 	)
 	const { slot, executor, strict, signal, adapter, patch } = resolved
 	checkSignal(signal, 'The shared backbone bind')
+	const emitter = createEmitter<BackboneEventMap>(
+		pickDefined({ on: resolved.on, error: resolved.error }),
+	)
 	const offset = shared.offsets[slot] ?? 0
 	const module = compileKernel(strict, true)
 	const context: ExecutorContext = {
@@ -1907,6 +1918,7 @@ export async function createSharedBackbone(
 				...pickDefined({ adapter, patch }),
 			},
 			signal,
+			(sent, total) => emitter.emit('upload', sent, total),
 		)
 		try {
 			return new Backbone({
@@ -1960,7 +1972,9 @@ export async function createSharedBackbone(
  * constructor refuses it; with the `DEVICE` code when the host offers no adapter for the request,
  * the adapter refuses the device, the device's limits cannot hold the plan, or the weights' write
  * reports a validation or an out-of-memory error; and with the `ABORT` code when the signal
- * aborts. When `options.device` is omitted, destroys the created device on any startup rejection
+ * aborts, stopping the weights' upload at the segment of at most `UPLOAD_CHUNK` bytes in flight.
+ * `options.progress` receives the bytes uploaded so far and the upload's size after each segment.
+ * When `options.device` is omitted, destroys the created device on any startup rejection
  * and on `destroy()`. When `options.device` is supplied, frees only internal GPU buffers and
  * leaves the caller's device alive.
  *
@@ -2036,6 +2050,9 @@ export async function createGraphicsForward(
 				(value): value is NonNullable<GraphicsDeviceOptions['languages']> =>
 					isArray(value) || isObject(value),
 			),
+			progress: optionalOption((value): value is NonNullable<GraphicsForwardInput['progress']> =>
+				isFunction(value),
+			),
 		} satisfies OptionFieldsFor<GraphicsForwardInput>,
 		{
 			door: 'createGraphicsForward',
@@ -2076,6 +2093,7 @@ export async function createGraphicsForward(
 		owned,
 		'The graphics forward',
 		async () => {
+			checkSignal(signal, 'The graphics forward')
 			const forward = new GraphicsForward(device, {
 				context: resolved.context,
 				weights: resolved.weights,
@@ -2092,10 +2110,25 @@ export async function createGraphicsForward(
 					budget: resolved.budget,
 					features: resolved.features,
 					languages,
+					progress: resolved.progress,
 				}),
 			})
-			await forward.warmup()
-			return forward
+			// A destroyed forward stops its upload at the segment in flight, so an abort waits for no more.
+			const settled = new AbortController()
+			signal?.addEventListener('abort', () => void forward.destroy(), {
+				once: true,
+				signal: settled.signal,
+			})
+			try {
+				await forward.warmup()
+				return forward
+			} catch (cause) {
+				await forward.destroy()
+				checkSignal(signal, 'The graphics forward')
+				throw cause
+			} finally {
+				settled.abort()
+			}
 		},
 		signal,
 	)

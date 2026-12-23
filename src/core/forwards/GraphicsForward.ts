@@ -24,6 +24,7 @@ import type {
 	CacheState,
 	DeltaState,
 	DeviceLimits,
+	DeviceReading,
 	Digest,
 	EmbedCommand,
 	EvictCommand,
@@ -68,6 +69,7 @@ import {
 	isArray,
 	isBoolean,
 	isFiniteNumber,
+	isFunction,
 	isNumber,
 	isObject,
 	isRecord,
@@ -85,6 +87,7 @@ import {
 	CONVOLUTION_TAPS,
 	FORWARD_CHUNK,
 	FORWARD_FAMILIES,
+	FORWARD_FLIGHT,
 	FORWARD_PROGRAMS,
 	FORWARD_TAPER,
 	FRAME_SLICE_MS,
@@ -99,7 +102,7 @@ import {
 	UPLOAD_CHUNK,
 	VOCABULARY_STRIP,
 } from '../constants.js'
-import { InferError } from '../errors.js'
+import { InferError, isInferError } from '../errors.js'
 import {
 	adjustSelectLogits,
 	alignOffset,
@@ -109,6 +112,7 @@ import {
 	buildCopyPass,
 	buildDecayPass,
 	buildDeltaPasses,
+	buildDeviceReading,
 	buildEmbedPasses,
 	buildFactorPass,
 	buildFeedPasses,
@@ -223,6 +227,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #cacheFormat: CacheFormat
 	readonly #limits: DeviceLimits
 	readonly #features: ShaderFeatures
+	readonly #reading: DeviceReading | undefined
 	readonly #stateLayout: PassStateLayout
 	#rotaryTable: Float64Array = new Float64Array(0)
 	#rotaryDeviceRows = 0
@@ -576,6 +581,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					(value): value is NonNullable<GraphicsForwardOptions['languages']> =>
 						isArray(value) || isObject(value),
 				),
+				progress: optionalOption(
+					(value): value is NonNullable<GraphicsForwardOptions['progress']> => isFunction(value),
+				),
 				owned: defaultOption(isBoolean, false),
 			} satisfies OptionFieldsFor<GraphicsForwardOptions>,
 			{
@@ -617,6 +625,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			budget,
 			features,
 			pager,
+			progress,
 			owned,
 		} = resolved
 		const limits = readDeviceLimits(device.limits)
@@ -692,6 +701,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#adapterBudget = budget
 		this.#limits = limits
 		this.#features = readShaderFeatures(device, context.strict, features)
+		this.#reading =
+			'adapterInfo' in device
+				? Object.freeze(
+						buildDeviceReading(
+							device.adapterInfo,
+							device.limits,
+							device.features,
+							options.languages ?? [],
+						),
+					)
+				: undefined
 		this.#stateLayout = computePassStateLayout(context.architecture, context.limit)
 		this.#rotaryAxes = computeRotaryAxes(context.architecture)
 		this.#pager = pager
@@ -791,7 +811,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#sectionLayout = sectionLayout
 		}
 		// Every command waits on this upload, so none reads a buffer the constructor has yet to fill.
-		this.#upload = this.#fill(new Uint8Array(context.memory.buffer), input, overlays)
+		this.#upload = this.#fill(new Uint8Array(context.memory.buffer), input, overlays, progress)
 		this.#tail = this.#upload.then(
 			() => undefined,
 			() => undefined,
@@ -818,6 +838,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	/** Holds the active optional WGSL shader feature flags (`subgroups`, `f16`). */
 	get features(): ShaderFeatures {
 		return this.#features
+	}
+
+	/**
+	 * Holds the reading of the device the forward runs on, borrowed or owned, or undefined where the
+	 * device reports no `adapterInfo`.
+	 */
+	get device(): DeviceReading | undefined {
+		return this.#reading
 	}
 
 	/**
@@ -1702,15 +1730,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		ledgerWindow: readonly [byteOffset: number, byteLength: number] | undefined,
 		ledgerBytes: number,
 	): Promise<readonly [unroll: ArrayBuffer, ledger: ArrayBuffer | undefined]> {
-		if (ledgerWindow === undefined) {
-			return batch.read(unrollBuf, 0, unrollBytes).then((unroll) => [unroll, undefined] as const)
-		}
-		return batch
+		const read = batch
 			.read([
 				{ buffer: unrollBuf, offset: 0, size: unrollBytes },
-				{ buffer: this.#stateBuffer, offset: ledgerWindow[0], size: ledgerBytes },
+				...(ledgerWindow === undefined
+					? []
+					: [{ buffer: this.#stateBuffer, offset: ledgerWindow[0], size: ledgerBytes }]),
 			])
 			.then(([unroll, ledger]) => [unroll ?? new ArrayBuffer(0), ledger] as const)
+		// A caller whose submission fails throws before it awaits the read.
+		read.catch(() => undefined)
+		return read
 	}
 
 	// Runs `advance` once the commands before it settle.
@@ -1751,8 +1781,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			const cache = await this.#ensurePlan(1, false)
 			const selectEntry = await this.#ensureDecodeSelect(cache, 1)
 			const unroll = await this.#ensureDecodeUnroll(selectEntry.destination)
-			check()
-			checkDestroyed(this.#destroyed, 'The forward')
 			this.#ensureRotaryDevice(past + count)
 			const { delta } = this.#context.architecture
 			const { normed, projected } = this.#stateLayout
@@ -1772,6 +1800,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			)
 			const state = this.#stateBuffer
 			const unrollBuf = await this.#ensureUnrollBuffer()
+			check()
+			checkDestroyed(this.#destroyed, 'The forward')
 			const ledger = this.#ledgerReadback()
 			const unrollBytes = 8 * count
 			const ledgerBytes = ledger[0]?.[1] ?? 0
@@ -1976,8 +2006,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				}
 			}),
 		)
-		check()
-		checkDestroyed(this.#destroyed, 'The forward')
 		const maxRotary = Math.max(0, ...prepared.map((item) => item.run.rotarySlice?.byteLength ?? 0))
 		const needRound = prepared.some((item) => item.run.keepDeltaRound === true)
 		const maxRoundRows = Math.max(
@@ -1997,6 +2025,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				multimodalBytes: maxImageBytes > 0 ? maxImageBytes : undefined,
 			})
 		}
+		check()
+		checkDestroyed(this.#destroyed, 'The forward')
 		const states: Float32Array[] = []
 		const logitsHolder: Array<Float32Array<ArrayBuffer>> = []
 		await this.#finishBatches(async (executions) => {
@@ -2004,14 +2034,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				readonly count: number
 				readonly isLast: boolean
 				readonly windows: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>
-				readonly settled: Promise<void>
+				readonly settled: ReadonlyArray<Promise<void>>
 				readonly read: Promise<ArrayBuffer>
 			}> = []
 			for (const item of prepared) {
-				check()
-				checkDestroyed(this.#destroyed, 'The forward')
-				const { settled, read } = this.#launchRuns([item.run], item.windows, check)
-				executions.push(settled)
+				const { settled, read } = await this.#launchRuns(
+					[item.run],
+					item.windows,
+					check,
+					executions,
+					'prefill',
+				)
 				const prev = inflight[0]
 				inflight[0] = {
 					count: item.count,
@@ -2021,7 +2054,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					read: read ?? Promise.resolve(new ArrayBuffer(0)),
 				}
 				if (prev !== undefined) {
-					await prev.settled
+					await Promise.all(prev.settled)
 					const packed = await prev.read
 					const slices = this.#unpackPrefillSlices(
 						packed,
@@ -2039,7 +2072,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			}
 			const tail = inflight[0]
 			if (tail !== undefined) {
-				await tail.settled
+				await Promise.all(tail.settled)
 				const packed = await tail.read
 				const slices = this.#unpackPrefillSlices(
 					packed,
@@ -2069,7 +2102,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return this.#serialize(() => this.#verify(command))
 	}
 
-	// Runs `verify` once the commands before it settle in one GPU submit with VRAM delta snapshotting.
+	// Runs `verify` once the commands before it settle, with VRAM delta snapshotting.
 	async #verify(command: RoundCommand): Promise<RoundResult> {
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { sequence, past, count, selection, check } = command
@@ -2169,8 +2202,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			this.#preparePasses(roundFused.passes),
 			...readoutPassLists.map((passes) => this.#preparePasses(passes)),
 		])
-		check()
-		checkDestroyed(this.#destroyed, 'The forward')
 		const statesBytes = 4 * count * dimension
 		const perRowBytes =
 			selectPlan === undefined || selLimit === undefined ? 4 * vocabulary : 8 * selLimit
@@ -2185,81 +2216,83 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			deltaSnapshotBytes:
 				hasDelta && mark > 0 && deltaSnapshotBytes > 0 ? deltaSnapshotBytes : undefined,
 		})
+		check()
+		checkDestroyed(this.#destroyed, 'The forward')
 		const staging = this.#reserved(reserved.scratch, 'scratch')
 		const { rotary: rotaryOverride, round: roundBuf, multimodal, snapshot: snapshotBuf } = reserved
 		const packed = await this.#finishBatches(async (executions) => {
 			const state = this.#stateBuffer
 			const deltaStride = delta === undefined ? 0 : computeDeltaProjection(delta)
 			const buffers = this.#activeBuffers(rotaryOverride)
-			const batch = this.#session.batch()
-			try {
-				if (rotaryOverride !== undefined && roundStep.rotarySlice !== undefined) {
-					batch.write({ buffer: rotaryOverride }, roundStep.rotarySlice)
-				}
-				if (roundStep.ids !== undefined && roundStep.ids.length > 0) {
-					batch.write({ buffer: state, offset: 4 * normed }, Uint32Array.from(roundStep.ids))
-				}
-				if (this.#singleTableBuffer !== undefined) {
-					this.#writeSingleTable(batch, mark, count)
-				}
-				if (multimodal !== undefined && roundStep.images !== undefined) {
-					this.#writeImages(batch, multimodal, roundStep.images)
-				}
-				this.#clearLedger(batch)
-				if (snapshotBuf !== undefined) {
-					let snapCursor = 0
-					for (let bIdx = 0; bIdx < deltaBlocks.length; bIdx += 1) {
-						const block = deltaBlocks[bIdx]
-						if (block === undefined) continue
-						if (winBytes > 0) {
-							batch.copy(
-								{ buffer: this.#cacheBuffer(block), offset: block.offset + 4 * block.window },
-								{ buffer: snapshotBuf, offset: snapCursor },
-								winBytes,
-							)
-							snapCursor += winBytes
+			const groups = roundFused.counts.length > 0 ? roundFused.counts : [0]
+			const groupPlans = groups.reduce<{
+				readonly start: number
+				readonly deltaRound: number
+				readonly items: ReadonlyArray<{
+					readonly group: number
+					readonly start: number
+					readonly end: number
+					readonly deltaRoundBase: number
+				}>
+			}>(
+				(acc, size, group) => {
+					const end = acc.start + size
+					const convolves =
+						roundBuf !== undefined && count > 0
+							? roundFused.passes
+									.slice(acc.start, end)
+									.filter((pass) => pass.program === 'convolve').length
+							: 0
+					return {
+						start: end,
+						deltaRound: acc.deltaRound + convolves,
+						items: [...acc.items, { group, start: acc.start, end, deltaRoundBase: acc.deltaRound }],
+					}
+				},
+				{ start: 0, deltaRound: 0, items: [] },
+			).items
+			const reads: Array<Promise<ArrayBuffer>> = []
+			for (const item of groupPlans) {
+				await executions.at(-FORWARD_FLIGHT)
+				this.#launch(check, executions, (batch) => {
+					if (item.group === 0) {
+						if (rotaryOverride !== undefined && roundStep.rotarySlice !== undefined) {
+							batch.write({ buffer: rotaryOverride }, roundStep.rotarySlice)
 						}
-						if (matBytes > 0) {
-							batch.copy(
-								{ buffer: this.#cacheBuffer(block), offset: block.offset + 4 * block.matrix },
-								{ buffer: snapshotBuf, offset: snapCursor },
-								matBytes,
-							)
-							snapCursor += matBytes
+						if (roundStep.ids !== undefined && roundStep.ids.length > 0) {
+							batch.write({ buffer: state, offset: 4 * normed }, Uint32Array.from(roundStep.ids))
+						}
+						if (this.#singleTableBuffer !== undefined) {
+							this.#writeSingleTable(batch, mark, count)
+						}
+						if (multimodal !== undefined && roundStep.images !== undefined) {
+							this.#writeImages(batch, multimodal, roundStep.images)
+						}
+						this.#clearLedger(batch)
+						if (snapshotBuf !== undefined) {
+							let snapCursor = 0
+							for (let bIdx = 0; bIdx < deltaBlocks.length; bIdx += 1) {
+								const block = deltaBlocks[bIdx]
+								if (block === undefined) continue
+								if (winBytes > 0) {
+									batch.copy(
+										{ buffer: this.#cacheBuffer(block), offset: block.offset + 4 * block.window },
+										{ buffer: snapshotBuf, offset: snapCursor },
+										winBytes,
+									)
+									snapCursor += winBytes
+								}
+								if (matBytes > 0) {
+									batch.copy(
+										{ buffer: this.#cacheBuffer(block), offset: block.offset + 4 * block.matrix },
+										{ buffer: snapshotBuf, offset: snapCursor },
+										matBytes,
+									)
+									snapCursor += matBytes
+								}
+							}
 						}
 					}
-				}
-				const groups = roundFused.counts.length > 0 ? roundFused.counts : [0]
-				const groupPlans = groups.reduce<{
-					readonly start: number
-					readonly deltaRound: number
-					readonly items: ReadonlyArray<{
-						readonly group: number
-						readonly start: number
-						readonly end: number
-						readonly deltaRoundBase: number
-					}>
-				}>(
-					(acc, size, group) => {
-						const end = acc.start + size
-						const convolves =
-							roundBuf !== undefined && count > 0
-								? roundFused.passes
-										.slice(acc.start, end)
-										.filter((pass) => pass.program === 'convolve').length
-								: 0
-						return {
-							start: end,
-							deltaRound: acc.deltaRound + convolves,
-							items: [
-								...acc.items,
-								{ group, start: acc.start, end, deltaRoundBase: acc.deltaRound },
-							],
-						}
-					},
-					{ start: 0, deltaRound: 0, items: [] },
-				).items
-				for (const item of groupPlans) {
 					const convolveSlots =
 						roundBuf !== undefined && count > 0
 							? roundFused.passes
@@ -2292,48 +2325,43 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					if (item.group === 0 && multimodal !== undefined && roundStep.images !== undefined) {
 						this.#copyImages(batch, multimodal, roundStep.images)
 					}
-					if (item.group < groupPlans.length - 1) batch.flush()
-				}
-				if (statesBytes >= 4) {
-					batch.copy(
-						{ buffer: state, offset: 4 * normed },
-						{ buffer: staging, offset: 0 },
-						statesBytes,
-					)
-				}
-				const readSrcByteOff = selectPlan === undefined ? 4 * logits : 4 * selectPlan.destination
-				for (let r = 0; r < count; r += 1) {
-					this.#encodePasses(
-						batch,
-						readoutStatementLists[r] ?? [],
-						readoutPassLists[r] ?? [],
-						buffers,
-					)
-					if (perRowBytes >= 4) {
+					if (item.group < groupPlans.length - 1) return
+					if (statesBytes >= 4) {
 						batch.copy(
-							{ buffer: state, offset: readSrcByteOff },
-							{ buffer: staging, offset: statesBytes + r * perRowBytes },
-							perRowBytes,
+							{ buffer: state, offset: 4 * normed },
+							{ buffer: staging, offset: 0 },
+							statesBytes,
 						)
 					}
-				}
-				if (ledger[0] !== undefined && ledgerBytes >= 4) {
-					batch.copy(
-						{ buffer: state, offset: ledger[0][0] },
-						{ buffer: staging, offset: statesBytes + count * perRowBytes },
-						ledgerBytes,
-					)
-				}
-				const batchRead = batch.read(staging, 0, totalReadBytes)
-				batch.submit()
-				const batchSettled = this.#settle(batch)
-				executions.push(batchSettled)
-				await batchSettled
-				return await batchRead
-			} catch (cause) {
-				if (!batch.submitted) batch.abort()
-				throw cause
+					const readSrcByteOff = selectPlan === undefined ? 4 * logits : 4 * selectPlan.destination
+					for (let r = 0; r < count; r += 1) {
+						this.#encodePasses(
+							batch,
+							readoutStatementLists[r] ?? [],
+							readoutPassLists[r] ?? [],
+							buffers,
+						)
+						if (perRowBytes >= 4) {
+							batch.copy(
+								{ buffer: state, offset: readSrcByteOff },
+								{ buffer: staging, offset: statesBytes + r * perRowBytes },
+								perRowBytes,
+							)
+						}
+					}
+					if (ledger[0] !== undefined && ledgerBytes >= 4) {
+						batch.copy(
+							{ buffer: state, offset: ledger[0][0] },
+							{ buffer: staging, offset: statesBytes + count * perRowBytes },
+							ledgerBytes,
+						)
+					}
+					reads.push(batch.read(staging, 0, totalReadBytes))
+				})
 			}
+			await Promise.all(executions)
+			const [read] = await Promise.all(reads)
+			return read ?? new ArrayBuffer(0)
 		})
 		if (ledgerBytes > 0) {
 			this.#settleLedger(
@@ -3354,13 +3382,11 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				const inflight: Array<{
 					readonly bCount: number
 					readonly posStart: number
-					readonly settled: Promise<void>
-					readonly read: Promise<ArrayBuffer>
+					readonly settled: ReadonlyArray<Promise<void>>
+					readonly reads: ReadonlyArray<Promise<ArrayBuffer>>
 				}> = []
 				for (const chunk of chunks) {
-					check()
-					checkDestroyed(this.#destroyed, 'The forward')
-					const next = this.#submitScoreChunk(
+					const next = await this.#submitScoreChunk(
 						chunk,
 						accumBuf,
 						accumFloats,
@@ -3371,30 +3397,33 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						statsBinding,
 						finalize,
 						finalizeBinding,
+						check,
+						executions,
 					)
-					executions.push(next.settled)
 					const prev = inflight[0]
 					inflight[0] = next
 					if (prev !== undefined) {
-						await prev.settled
-						const raw = await prev.read
-						const vals = new Float32Array(raw)
-						for (let r = 0; r < prev.bCount; r += 1) {
-							logprobs[prev.posStart + r] = vals[r] ?? 0
+						await Promise.all(prev.settled)
+						for (const raw of await Promise.all(prev.reads)) {
+							const vals = new Float32Array(raw)
+							for (let r = 0; r < prev.bCount; r += 1) {
+								logprobs[prev.posStart + r] = vals[r] ?? 0
+							}
+							lossAcc[0] = (lossAcc[0] ?? 0) + (vals[batchSize] ?? 0)
 						}
-						lossAcc[0] = (lossAcc[0] ?? 0) + (vals[batchSize] ?? 0)
 						check()
 					}
 				}
 				const tail = inflight[0]
 				if (tail !== undefined) {
-					await tail.settled
-					const raw = await tail.read
-					const vals = new Float32Array(raw)
-					for (let r = 0; r < tail.bCount; r += 1) {
-						logprobs[tail.posStart + r] = vals[r] ?? 0
+					await Promise.all(tail.settled)
+					for (const raw of await Promise.all(tail.reads)) {
+						const vals = new Float32Array(raw)
+						for (let r = 0; r < tail.bCount; r += 1) {
+							logprobs[tail.posStart + r] = vals[r] ?? 0
+						}
+						lossAcc[0] = (lossAcc[0] ?? 0) + (vals[batchSize] ?? 0)
 					}
-					lossAcc[0] = (lossAcc[0] ?? 0) + (vals[batchSize] ?? 0)
 					check()
 				}
 			})
@@ -4036,51 +4065,61 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						)
 			check()
 			checkDestroyed(this.#destroyed, 'The forward')
+			const blocks = Math.max(1, Math.floor(this.#chunk / total))
+			const parts = Math.ceil(this.#context.architecture.layers / blocks)
 			const range = await this.#finishBatches(
 				async (executions) => {
-					const batch = this.#session.batch()
-					try {
-						if (batchTableBuffer !== undefined && packedTables !== undefined) {
-							batch.write({ buffer: batchTableBuffer, offset: 0 }, packedTables)
-						}
-						if (bitsetBuffer !== undefined && packedBitsets !== undefined) {
-							batch.write({ buffer: bitsetBuffer }, packedBitsets)
-						}
-						this.#clearLedger(batch)
-						this.#uploadBatchInputs(
-							spans,
-							spanRows,
-							rowOffsets,
-							total,
-							placed,
-							multimodal,
-							rotaryOverride,
-						)
-						for (const item of ops) {
-							if (item.op === 'copy') {
-								if (item.bytes >= 4 && item.src !== item.dst) {
-									batch.copy(
-										{ buffer: item.src, offset: item.srcOff },
-										{ buffer: item.dst, offset: item.dstOff },
-										item.bytes,
-									)
+					const reads: Array<Promise<ArrayBuffer>> = []
+					for (let part = 0; part < parts; part += 1) {
+						await executions.at(-FORWARD_FLIGHT)
+						this.#launch(check, executions, (batch) => {
+							if (part === 0) {
+								if (batchTableBuffer !== undefined && packedTables !== undefined) {
+									batch.write({ buffer: batchTableBuffer, offset: 0 }, packedTables)
 								}
-								continue
+								if (bitsetBuffer !== undefined && packedBitsets !== undefined) {
+									batch.write({ buffer: bitsetBuffer }, packedBitsets)
+								}
+								this.#clearLedger(batch)
+								this.#uploadBatchInputs(
+									spans,
+									spanRows,
+									rowOffsets,
+									total,
+									placed,
+									multimodal,
+									rotaryOverride,
+								)
 							}
-							if (item.patchPast) item.values.past = attendPast
-							batch.encode(item.binding, item.values, item.groups)
-						}
-						const read = rawReadBytes >= 4 ? batch.read(staging, 0, rawReadBytes) : undefined
-						batch.submit()
-						executions.push(this.#settle(batch))
-						await Promise.all(executions)
-						return read === undefined ? new ArrayBuffer(0) : await read
-					} catch (cause) {
-						if (!batch.submitted) batch.abort()
-						throw cause
+							const from = Math.floor((part * ops.length) / parts)
+							const to = Math.floor(((part + 1) * ops.length) / parts)
+							for (const item of ops.slice(from, to)) {
+								if (item.op === 'copy') {
+									if (item.bytes >= 4 && item.src !== item.dst) {
+										batch.copy(
+											{ buffer: item.src, offset: item.srcOff },
+											{ buffer: item.dst, offset: item.dstOff },
+											item.bytes,
+										)
+									}
+									continue
+								}
+								if (item.patchPast) item.values.past = attendPast
+								batch.encode(item.binding, item.values, item.groups)
+							}
+							if (part === parts - 1 && rawReadBytes >= 4) {
+								reads.push(batch.read(staging, 0, rawReadBytes))
+							}
+						})
 					}
+					await Promise.all(executions)
+					const [read] = await Promise.all(reads)
+					return read ?? new ArrayBuffer(0)
 				},
-				() => this.#clearBatchSlots(),
+				(cause) => {
+					if (isInferError(cause) && cause.code === 'ABORT') this.#dropBatchSlots(spanSlots)
+					else this.#clearBatchSlots()
+				},
 			)
 			const logits: Array<Float32Array<ArrayBuffer>> = readouts.map((entry) =>
 				entry.selection !== undefined
@@ -4315,33 +4354,42 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
-	// Fills the buffers the constructor made: every weight bank, then the first adapter and section.
+	// Fills the buffers the constructor made: every weight bank, then the first adapter and section,
+	// reporting the running count after each segment the device takes.
 	async #fill(
 		memory: Uint8Array,
 		input: PassPlanInput,
 		overlays: ReadonlyArray<readonly [name: string, buffer: GPUBuffer, bytes: Uint8Array]>,
+		progress?: (bytes: number, size: number) => void,
 	): Promise<void> {
-		for (const [index, bank] of this.#banks.entries()) {
+		const size =
+			this.#banks.reduce((sum, { start, end }) => sum + alignOffset(end - start, 4), 0) +
+			overlays.reduce((sum, [, , bytes]) => sum + bytes.byteLength, 0)
+		const fills = [
+			...this.#banks.map((bank, index) => ({
+				name: `weight bank ${index}`,
+				buffer: this.#weightBuffers[index],
+				writes: streamPassWeights(memory, input, bank),
+			})),
+			...overlays.map(([name, buffer, bytes]) => ({
+				name: `the ${name} weights`,
+				buffer,
+				writes: [{ offset: 0, bytes }],
+			})),
+		]
+		const sent = { bytes: 0 }
+		for (const { name, buffer, writes } of fills) {
 			if (this.#destroyed) return
-			const buffer = this.#weightBuffers[index]
 			if (buffer === undefined) continue
-			const refusal = await this.#transfer(
-				this.#split(buffer, streamPassWeights(memory, input, bank)),
-			)
+			const refusal = await this.#transfer(this.#split(buffer, writes), (bytes) => {
+				sent.bytes += bytes
+				progress?.(sent.bytes, size)
+			})
 			if (refusal === undefined) continue
-			throw new InferError(
-				`The graphics device refused weight bank ${index}: ${refusal.error.message}`,
-				{ code: 'DEVICE', cause: refusal.error },
-			)
-		}
-		for (const [name, buffer, bytes] of overlays) {
-			if (this.#destroyed) return
-			const refusal = await this.#transfer(this.#split(buffer, [{ offset: 0, bytes }]))
-			if (refusal === undefined) continue
-			throw new InferError(
-				`The graphics device refused the ${name} weights: ${refusal.error.message}`,
-				{ code: 'DEVICE', cause: refusal.error },
-			)
+			throw new InferError(`The graphics device refused ${name}: ${refusal.error.message}`, {
+				code: 'DEVICE',
+				cause: refusal.error,
+			})
 		}
 	}
 
@@ -4359,9 +4407,10 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 
 	// Applies the writes in order and waits for the device before each `UPLOAD_CHUNK` of bytes would
 	// pass, so the device's staging memory stays bounded. Returns the first refusal, and stops where
-	// the forward is destroyed.
+	// the forward is destroyed. `report` receives the byte count of each segment the device took.
 	async #transfer(
 		entries: Iterable<readonly [buffer: GPUBuffer, write: PassWrite]>,
+		report?: (bytes: number) => void,
 	): Promise<{ readonly oom: boolean; readonly error: GPUError } | undefined> {
 		const segment: Array<readonly [buffer: GPUBuffer, write: PassWrite]> = []
 		const cursor = { bytes: 0 }
@@ -4370,13 +4419,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			if (segment.length > 0 && cursor.bytes + size > UPLOAD_CHUNK) {
 				const refusal = await this.#flush(segment)
 				if (refusal !== undefined || this.#destroyed) return refusal
+				report?.(cursor.bytes)
+				if (this.#destroyed) return undefined
 				segment.length = 0
 				cursor.bytes = 0
 			}
 			segment.push(entry)
 			cursor.bytes += size
 		}
-		return segment.length === 0 ? undefined : this.#flush(segment)
+		if (segment.length === 0) return undefined
+		const refusal = await this.#flush(segment)
+		if (refusal === undefined && !this.#destroyed) report?.(cursor.bytes)
+		return refusal
 	}
 
 	// Queues one segment of writes and waits for the device to take them. The error scopes open and
@@ -6284,8 +6338,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return primaryBytes
 	}
 
-	// Submits one score chunk's vocabulary strips + finalization in one flushed batch for 2-in-flight overlap.
-	#submitScoreChunk(
+	// Submits one score chunk's vocabulary strips, one submission each, the last with the finalization and the read.
+	async #submitScoreChunk(
 		chunk: {
 			readonly bCount: number
 			readonly posStart: number
@@ -6307,17 +6361,21 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		statsBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>,
 		finalize: WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>,
 		finalizeBinding: WGSLBinding<WGSLSlotMap, WGSLFieldMap>,
-	): {
+		check: () => void,
+		executions: Array<Promise<void>>,
+	): Promise<{
 		readonly bCount: number
 		readonly posStart: number
-		readonly settled: Promise<void>
-		readonly read: Promise<ArrayBuffer>
-	} {
+		readonly settled: ReadonlyArray<Promise<void>>
+		readonly reads: ReadonlyArray<Promise<ArrayBuffer>>
+	}> {
 		const { logits } = this.#stateLayout
-		const batch = this.#session.batch()
-		try {
-			batch.clear(accumBuf, 0, accumFloats * 4)
-			for (const [index, strip] of chunk.strips.entries()) {
+		const from = executions.length
+		const reads: Array<Promise<ArrayBuffer>> = []
+		for (const [index, strip] of chunk.strips.entries()) {
+			await executions.at(-FORWARD_FLIGHT)
+			this.#launch(check, executions, (batch) => {
+				if (index === 0) batch.clear(accumBuf, 0, accumFloats * 4)
 				this.#encodePasses(batch, chunk.statements[index] ?? [], strip.passes, buffers)
 				batch.encode(
 					statsBinding,
@@ -6335,30 +6393,31 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 					]),
 					computePassGroups(chunk.bCount, this.#limits),
 				)
-				batch.flush()
-			}
-			batch.encode(
-				finalizeBinding,
-				buildPassValues(finalize.program.uniform.struct, [
-					logits,
-					chunk.posStart,
-					0,
-					batchSize * 3,
-					batchSize * 4,
-					chunk.bCount,
-					stripWidth,
-					0,
-					0,
-					0,
-				]),
-				[1, 1, 1],
-			)
-			const read = batch.read(accumBuf, batchSize * 3 * 4, (batchSize + 1) * 4)
-			batch.submit()
-			return { bCount: chunk.bCount, posStart: chunk.posStart, settled: this.#settle(batch), read }
-		} catch (cause) {
-			if (!batch.submitted) batch.abort()
-			throw cause
+				if (index < chunk.strips.length - 1) return
+				batch.encode(
+					finalizeBinding,
+					buildPassValues(finalize.program.uniform.struct, [
+						logits,
+						chunk.posStart,
+						0,
+						batchSize * 3,
+						batchSize * 4,
+						chunk.bCount,
+						stripWidth,
+						0,
+						0,
+						0,
+					]),
+					[1, 1, 1],
+				)
+				reads.push(batch.read(accumBuf, batchSize * 3 * 4, (batchSize + 1) * 4))
+			})
+		}
+		return {
+			bCount: chunk.bCount,
+			posStart: chunk.posStart,
+			settled: executions.slice(from),
+			reads,
 		}
 	}
 
@@ -6579,8 +6638,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				}
 			}),
 		)
-		check()
-		checkDestroyed(this.#destroyed, 'The forward')
 		const ledger = this.#ledgerReadback()
 		const windows = [...readbacks, ...ledger]
 		const bytes = await this.#submit(runs, windows, check, tail)
@@ -6598,9 +6655,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		return ledger.length === 0 ? slices : slices.slice(0, -1)
 	}
 
-	// Launches all runs and TDR groups in ONE `@orkestrel/wgsl` batch using `batch.flush()`
-	// between TDR chunks and `queue.writeBuffer` boundaries, and submits once with optional reads.
-	#launchRuns(
+	// Submits every run's pass groups in order, one `@orkestrel/wgsl` batch per group, the last one
+	// carrying the tail and the reads. Each group records inside its own error scopes after the device
+	// finishes the command's group `FORWARD_FLIGHT` before it, and every group but the command's first
+	// calls `check` as it records, so an abort stops the submissions between two groups. Each group's
+	// settlement joins `executions`, which the caller awaits whole before it trusts the reads.
+	async #launchRuns(
 		runs: ReadonlyArray<{
 			readonly ids?: readonly number[]
 			readonly past?: number
@@ -6614,11 +6674,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}>,
 		readbacks: ReadonlyArray<readonly [byteOffset: number, byteLength: number]>,
 		check: () => void,
+		executions: Array<Promise<void>>,
+		phase: string,
 		tail?: {
 			readonly uploads?: (batch: WGSLBatchInterface) => void
 			readonly encode: (batch: WGSLBatchInterface) => void
 		},
-	): { readonly settled: Promise<void>; readonly read: Promise<ArrayBuffer> | undefined } {
+	): Promise<{
+		readonly settled: ReadonlyArray<Promise<void>>
+		readonly read: Promise<ArrayBuffer> | undefined
+	}> {
 		const state = this.#stateBuffer
 		const { normed, projected } = this.#stateLayout
 		const { dimension, delta } = this.#context.architecture
@@ -6627,114 +6692,128 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const maxBucketBytes = Math.max(0, ...runs.map((run) => run.bucketBytes ?? 0))
 		const imageRows = runs.map((run) => (run.images === undefined ? 0 : (run.ids ?? []).length))
 		const imageBytes = 4 * dimension * Math.max(0, ...imageRows)
-		const batch = this.#session.batch()
-		try {
-			tail?.uploads?.(batch)
-			// #submit and #prefill reserved the largest need, keeping every run's windows on one buffer.
-			const expertBucket = maxBucketBytes > 0 ? this.#expertBucketBuffer : undefined
-			const multimodal = imageBytes > 0 ? this.#multimodalBuffer : undefined
-			for (const [index, run] of runs.entries()) {
-				const { ids, images, rotarySlice, passes, statements, counts, keepDeltaRound } = run
-				if (index > 0) {
-					batch.flush()
-					check()
-					checkDestroyed(this.#destroyed, 'The forward')
-				}
-				const rotaryOverride = rotarySlice === undefined ? undefined : this.#rotaryOverrideBuffer
-				if (rotaryOverride !== undefined && rotarySlice !== undefined) {
-					batch.write({ buffer: rotaryOverride }, rotarySlice)
-				}
-				const buffers = this.#activeBuffers(rotaryOverride, expertBucket)
-				if (ids !== undefined && ids.length > 0) {
-					batch.write({ buffer: state, offset: 4 * normed }, Uint32Array.from(ids))
-					if (this.#singleTableBuffer !== undefined) {
-						this.#writeSingleTable(batch, run.past ?? 0, ids.length)
-					}
-				}
-				if (multimodal !== undefined && images !== undefined) {
-					this.#writeImages(batch, multimodal, images)
-				}
-				if (index === 0) this.#clearLedger(batch)
-				const roundRowCount = ids?.length ?? 0
-				const roundBuf = keepDeltaRound === true ? this.#roundBuffer : undefined
-				const groups = counts.length > 0 ? counts : index === last ? [0] : []
-				const groupPlans = groups.reduce<{
+		const dispatches = runs.reduce((sum, run) => sum + run.passes.length, 0)
+		// #submit and #prefill reserved the largest need, keeping every run's windows on one buffer.
+		const expertBucket = maxBucketBytes > 0 ? this.#expertBucketBuffer : undefined
+		const multimodal = imageBytes > 0 ? this.#multimodalBuffer : undefined
+		const plans = runs.flatMap((run, index) => {
+			const { ids, passes, counts, keepDeltaRound } = run
+			const convolved = keepDeltaRound === true && (ids?.length ?? 0) > 0
+			// Only the last run submits with no pass, to carry the readback.
+			const groups = counts.length > 0 ? counts : index === last ? [0] : []
+			return groups.reduce<{
+				readonly start: number
+				readonly rounds: number
+				readonly items: ReadonlyArray<{
+					readonly run: (typeof runs)[number]
+					readonly opens: boolean
 					readonly start: number
-					readonly deltaRound: number
-					readonly items: ReadonlyArray<{
-						readonly group: number
-						readonly start: number
-						readonly end: number
-						readonly deltaRoundBase: number
-					}>
-				}>(
-					(acc, size, group) => {
-						const end = acc.start + size
-						const convolves =
-							roundBuf !== undefined && roundRowCount > 0
-								? passes.slice(acc.start, end).filter((pass) => pass.program === 'convolve').length
-								: 0
-						return {
-							start: end,
-							deltaRound: acc.deltaRound + convolves,
-							items: [
-								...acc.items,
-								{ group, start: acc.start, end, deltaRoundBase: acc.deltaRound },
-							],
+					readonly end: number
+					readonly convolves: readonly number[]
+					readonly rounds: number
+				}>
+			}>(
+				(planned, size, group) => {
+					const { start, rounds } = planned
+					const end = start + size
+					const convolves = convolved
+						? passes
+								.slice(start, end)
+								.flatMap((pass, offset) => (pass.program === 'convolve' ? [start + offset] : []))
+						: []
+					return {
+						start: end,
+						rounds: rounds + convolves.length,
+						items: [...planned.items, { run, opens: group === 0, start, end, convolves, rounds }],
+					}
+				},
+				{ start: 0, rounds: 0, items: [] },
+			).items
+		})
+		const from = executions.length
+		const reads: Array<Promise<ArrayBuffer>> = []
+		for (const [position, { run, opens, start, end, convolves, rounds }] of plans.entries()) {
+			const { ids, images, rotarySlice, passes, statements } = run
+			await executions.at(-FORWARD_FLIGHT)
+			await this.#scoped(phase, dispatches, () =>
+				this.#launch(check, executions, (batch) => {
+					if (position === 0) tail?.uploads?.(batch)
+					const rotaryOverride = rotarySlice === undefined ? undefined : this.#rotaryOverrideBuffer
+					const buffers = this.#activeBuffers(rotaryOverride, expertBucket)
+					if (opens) {
+						if (rotaryOverride !== undefined && rotarySlice !== undefined) {
+							batch.write({ buffer: rotaryOverride }, rotarySlice)
 						}
-					},
-					{ start: 0, deltaRound: 0, items: [] },
-				).items
-				for (const item of groupPlans) {
-					const convolveSlots =
-						roundBuf !== undefined && roundRowCount > 0
-							? passes
-									.slice(item.start, item.end)
-									.flatMap((pass, offset) =>
-										pass.program === 'convolve' ? [item.start + offset] : [],
-									)
-							: []
-					const segmentStarts = [item.start, ...convolveSlots]
-					const segmentEnds = [...convolveSlots, item.end]
-					for (const [seg, segStart] of segmentStarts.entries()) {
-						const segEnd = segmentEnds[seg] ?? item.end
+						if (ids !== undefined && ids.length > 0) {
+							batch.write({ buffer: state, offset: 4 * normed }, Uint32Array.from(ids))
+							if (this.#singleTableBuffer !== undefined) {
+								this.#writeSingleTable(batch, run.past ?? 0, ids.length)
+							}
+						}
+						if (multimodal !== undefined && images !== undefined) {
+							this.#writeImages(batch, multimodal, images)
+						}
+					}
+					if (position === 0) this.#clearLedger(batch)
+					const slots = this.#roundBuffer === undefined ? [] : convolves
+					const segmentEnds = [...slots, end]
+					for (const [seg, segStart] of [start, ...slots].entries()) {
+						const segEnd = segmentEnds[seg] ?? end
 						this.#encodePasses(
 							batch,
 							statements.slice(segStart, segEnd),
 							passes.slice(segStart, segEnd),
 							buffers,
 						)
-						if (seg < convolveSlots.length && roundBuf !== undefined) {
+						if (seg < slots.length && this.#roundBuffer !== undefined) {
 							batch.copy(
 								{ buffer: state, offset: 4 * projected },
 								{
-									buffer: roundBuf,
-									offset: 4 * (item.deltaRoundBase + seg) * this.#roundCapacityRows * deltaStride,
+									buffer: this.#roundBuffer,
+									offset: 4 * (rounds + seg) * this.#roundCapacityRows * deltaStride,
 								},
-								4 * roundRowCount * deltaStride,
+								4 * (ids?.length ?? 0) * deltaStride,
 							)
 						}
 					}
-					if (item.group === 0 && multimodal !== undefined && images !== undefined) {
+					if (opens && multimodal !== undefined && images !== undefined) {
 						this.#copyImages(batch, multimodal, images)
 					}
-					if (!(index === last && item.group === groupPlans.length - 1)) {
-						batch.flush()
+					if (position === plans.length - 1) {
+						tail?.encode(batch)
+						const read = this.#recordState(batch, readbacks)
+						if (read !== undefined) reads.push(read)
 					}
-				}
-			}
-			tail?.encode(batch)
-			const read = this.#recordState(batch, readbacks)
+				}),
+			)
+		}
+		return { settled: executions.slice(from), read: reads[0] }
+	}
+
+	// Records and submits one batch, calling `check` first when the command submitted one before it.
+	#launch<T>(
+		check: () => void,
+		executions: Array<Promise<void>>,
+		record: (batch: WGSLBatchInterface) => T,
+	): T {
+		if (executions.length > 0) {
+			check()
+			checkDestroyed(this.#destroyed, 'The forward')
+		}
+		const batch = this.#session.batch()
+		try {
+			const value = record(batch)
 			batch.submit()
-			return { settled: this.#settle(batch), read }
+			executions.push(this.#settle(batch))
+			return value
 		} catch (cause) {
 			if (!batch.submitted) batch.abort()
 			throw cause
 		}
 	}
 
-	// Submits every run's pass groups through one `@orkestrel/wgsl` batch inside one error scope pair,
-	// settling once at the end.
+	// Submits every run's pass groups through `#launchRuns` and returns the reads once every
+	// submission settles.
 	async #submit(
 		runs: ReadonlyArray<{
 			readonly ids?: readonly number[]
@@ -6776,22 +6855,37 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				multimodalBytes: maxImageBytes > 0 ? maxImageBytes : undefined,
 			})
 		}
+		check()
+		checkDestroyed(this.#destroyed, 'The forward')
 		return this.#finishBatches(async (executions) => {
-			const { settled, read } = await this.#scoped('forward', dispatches, () => {
-				const launched = this.#launchRuns(runs, readbacks, check, tail)
-				executions.push(launched.settled)
-				return launched
-			})
-			await settled
+			const { read } = await this.#launchRuns(runs, readbacks, check, executions, 'forward', tail)
+			await Promise.all(executions)
 			return read === undefined ? new ArrayBuffer(0) : await read
 		})
 	}
 
-	// Runs one command after every command before it settles, keeping the queue alive past a rejection.
+	// Runs one command after every command before it settles, keeping the queue alive past a rejection
+	// and mapping a failure outside a submission, such as a bind on a lost device.
 	#serialize<T>(work: () => Promise<T>): Promise<T> {
 		const run = this.#tail.then(async () => {
 			await this.#upload
-			return work()
+			try {
+				const value = await work()
+				// A write alone reports no loss, so the session's status decides.
+				if (this.#session.status !== 'failed') return value
+				const lost = await this.#readLoss()
+				throw new InferError(
+					`The graphics device failed under the command${lost === undefined ? '' : `; the device was lost with the reason '${lost.reason}': ${JSON.stringify(lost.message)}`}.`,
+					{
+						code: 'DEVICE',
+						...(lost === undefined
+							? {}
+							: { context: { lost: { reason: lost.reason, message: lost.message } } }),
+					},
+				)
+			} catch (cause) {
+				throw await this.#refuse(cause)
+			}
 		})
 		this.#tail = run.then(
 			() => undefined,
@@ -6925,9 +7019,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const [first] = windows
 		if (first === undefined) return undefined
 		if (windows.length === 1) return batch.read(first[2] ?? state, first[0], first[1])
-		return batch
+		const read = batch
 			.read(windows.map(([offset, size, buffer]) => ({ buffer: buffer ?? state, offset, size })))
 			.then((parts) => joinBytes(parts.map((part) => new Uint8Array(part))).buffer)
+		// A caller whose submission fails throws before it awaits the read.
+		read.catch(() => undefined)
+		return read
 	}
 
 	// Reads byte ranges of buffer 0, or of the buffer a range names, in one batch, packed in order; a
@@ -6954,14 +7051,14 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	// Awaits submitted batch settlements on failure and maps any refusal cleanly.
 	async #finishBatches<T>(
 		work: (executions: Array<Promise<void>>) => Promise<T>,
-		onRefuse?: () => void,
+		onRefuse?: (cause: unknown) => void,
 	): Promise<T> {
 		const executions: Array<Promise<void>> = []
 		try {
 			return await work(executions)
 		} catch (cause) {
 			await Promise.allSettled(executions)
-			onRefuse?.()
+			onRefuse?.(cause)
 			throw await this.#refuse(cause)
 		}
 	}
@@ -7050,6 +7147,16 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		this.#batchDeltaSlots = new WeakMap()
 		this.#batchClock = 0
 		this.#batchPlan = undefined
+	}
+
+	// Forgets only the slots a stopped batch wrote: an idle dirty slot holds rows no host page has.
+	#dropBatchSlots(slots: readonly number[]): void {
+		for (const slot of slots) {
+			const meta = this.#batchSlots[slot]
+			if (meta === undefined) continue
+			if (meta.delta !== undefined) this.#batchDeltaSlots.delete(meta.delta)
+			this.#batchSlots[slot] = { binding: '', pageIds: [], past: -1, lastUsed: 0, dirty: false }
+		}
 	}
 
 	// Builds the canonical binding tag isolating VRAM batch KV/delta slots across adapter/patch swaps.

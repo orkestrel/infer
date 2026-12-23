@@ -59,9 +59,11 @@ import {
 	collectDrafterGeneration,
 	collectHeardGeneration,
 	createForbiddingMask,
+	createForcedTestMask,
 	createKeepingSampler,
 	createMockAdvanceForward,
 	createScriptedDrafter,
+	createScriptedMaskForward,
 	createSelectionForward,
 	createSingleForbiddenMask,
 	createThinkSchemaTokenizer,
@@ -1722,7 +1724,7 @@ describe('Backbone', () => {
 		})
 
 		it('emits one token event per yielded token, before the generator yields it, without and with a drafter', async () => {
-			const heard = createRecorder<[token: number]>()
+			const heard = createRecorder<[token: number, forced: boolean]>()
 			const backbone = await createBackbone(new MemorySource(HYBRID), {
 				executor: new SerialExecutor(),
 				strict: true,
@@ -1745,7 +1747,7 @@ describe('Backbone', () => {
 			expect(
 				await collectHeardGeneration(backbone.generate(prompt, { drafter, limit: 9 }), heard),
 			).toStrictEqual(tokens.map((token, index) => [token, tokens.length + index + 1]))
-			expect(heard.calls).toStrictEqual([...tokens, ...tokens].map((token) => [token]))
+			expect(heard.calls).toStrictEqual([...tokens, ...tokens].map((token) => [token, false]))
 		})
 
 		it('reports the first, prefill, decode, draft, and restore metrics over a drafted generation that rejects every proposal', async () => {
@@ -1880,7 +1882,7 @@ describe('Backbone', () => {
 		})
 
 		it('reaches a listener added through the emitter after creation, and destroys the emitter with the backbone', async () => {
-			const heard = createRecorder<[token: number]>()
+			const heard = createRecorder<[token: number, forced: boolean]>()
 			const backbone = await createBackbone(new MemorySource(HYBRID), {
 				executor: new SerialExecutor(),
 				strict: true,
@@ -1890,7 +1892,7 @@ describe('Backbone', () => {
 			const emitter = requireValue(backbone.emitter, 'the emitter')
 			emitter.on('token', heard.handler)
 			const [tokens] = await collectDrafterGeneration(backbone.generate(prompt, { limit: 9 }))
-			expect(heard.calls).toStrictEqual(tokens.map((token) => [token]))
+			expect(heard.calls).toStrictEqual(tokens.map((token) => [token, false]))
 			expect(emitter.destroyed).toBe(false)
 			await backbone.destroy()
 			expect(emitter.destroyed).toBe(true)
@@ -5119,5 +5121,210 @@ describe('Backbone hybrid advance rewind', () => {
 		const warmBaseAfterSection = await sectionBackbone.predict(nextSeq)
 		expect(sectionStats.pasts.at(-1)).toBe(prefix.length)
 		expect(warmBaseAfterSection).toStrictEqual(coldBase)
+	})
+})
+
+describe('Backbone forced ids', () => {
+	it('marks each forced id in its token event and raises first and decode for drawn ids alone', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const heard = createRecorder<[token: number, forced: boolean]>()
+		const metrics = createRecorder<[name: InferMetricName, value: number]>()
+		const backbone = new Backbone({
+			...options,
+			on: { token: heard.handler, metric: metrics.handler },
+		})
+		onTestFinished(() => backbone.destroy())
+		const [tokens, reason] = await collectGeneration(
+			backbone.generate([1, 2, 3], { mask: createForcedTestMask([10, 11], 12).mask, limit: 5 }),
+		)
+		expect([tokens, reason]).toStrictEqual([[10, 11, 12, 12, 12], 'limit'])
+		expect(heard.calls).toStrictEqual([
+			[10, true],
+			[11, true],
+			[12, false],
+			[12, false],
+			[12, false],
+		])
+		expect(
+			metrics.calls.map(([name]) => name).filter((name) => name === 'first' || name === 'decode'),
+		).toStrictEqual(['first', 'decode', 'decode'])
+	})
+
+	it('yields the opening forced ids after the forward that reads the prompt', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const order: string[] = []
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				predict: (command: PredictCommand) => {
+					order.push(`predict:${command.sequence.length}`)
+					return inner.predict(command)
+				},
+			}),
+			on: { token: (token) => order.push(`token:${token}`) },
+		})
+		onTestFinished(() => backbone.destroy())
+		const [tokens] = await collectGeneration(
+			backbone.generate([1, 2, 3], { mask: createForcedTestMask([10, 11], 12).mask, limit: 4 }),
+		)
+		expect(tokens).toStrictEqual([10, 11, 12, 12])
+		expect(order).toStrictEqual([
+			'predict:5',
+			'token:10',
+			'token:11',
+			'token:12',
+			'predict:6',
+			'token:12',
+		])
+	})
+
+	it('yields a fully forced reply without a forward', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const forward = createSelectionForward(inner)
+		const heard = createRecorder<[token: number, forced: boolean]>()
+		const end = requireValue(options.tokenizer.ends[0], 'an end id')
+		const backbone = new Backbone({
+			...options,
+			forward: forward.forward,
+			on: { token: heard.handler },
+		})
+		onTestFinished(() => backbone.destroy())
+		expect(
+			await collectGeneration(
+				backbone.generate([1, 2, 3], { mask: createForcedTestMask([10, 11], 12).mask, limit: 2 }),
+			),
+		).toStrictEqual([[10, 11], 'limit'])
+		expect(
+			await collectGeneration(
+				backbone.generate([1, 2, 3], { mask: createForcedTestMask([10, end], 12).mask }),
+			),
+		).toStrictEqual([[10], 'end'])
+		expect(heard.calls).toStrictEqual([
+			[10, true],
+			[11, true],
+			[10, true],
+		])
+		expect(forward.calls.count).toBe(0)
+	})
+
+	it.each([
+		['full logits', false],
+		['a selection', true],
+	])('yields each held id one time before a draw from %s throws', async (_, free) => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const forward = createSelectionForward(inner)
+		const heard = createRecorder<[token: number, forced: boolean]>()
+		const backbone = new Backbone({
+			...options,
+			forward: forward.forward,
+			on: { token: heard.handler },
+		})
+		onTestFinished(() => backbone.destroy())
+		const { mask } = createForcedTestMask([10, 11], 12)
+		const thrown = new Error('The sampler refuses.')
+		await expect(
+			collectGeneration(
+				backbone.generate([1, 2, 3], {
+					mask: {
+						...mask,
+						advance: (state, token) => ({ ...mask.advance(state, token), free }),
+					},
+					sampler: {
+						seed: 0,
+						limit: 4,
+						sample: () => {
+							throw thrown
+						},
+						select: () => {
+							throw thrown
+						},
+					},
+				}),
+			),
+		).rejects.toBe(thrown)
+		expect(forward.calls.count).toBe(free ? 1 : 0)
+		expect(heard.calls).toStrictEqual([
+			[10, true],
+			[11, true],
+		])
+	})
+
+	it('yields no held id when the prompt pass is aborted', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const controller = new AbortController()
+		const heard = createRecorder<[token: number, forced: boolean]>()
+		const backbone = new Backbone({
+			...options,
+			forward: Object.assign({}, createSelectionForward(inner).forward, {
+				predict: (command: PredictCommand) => {
+					controller.abort()
+					return inner.predict(command)
+				},
+			}),
+			on: { token: heard.handler },
+		})
+		onTestFinished(() => backbone.destroy())
+		await expect(
+			collectGeneration(
+				backbone.generate(
+					[1, 2, 3],
+					{ mask: createForcedTestMask([10, 11], 12).mask, limit: 4 },
+					controller.signal,
+				),
+			),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(heard.calls).toStrictEqual([])
+	})
+
+	it('raises the first token event after the prompt pass on a cold and on a cached prompt under a schema mask', async () => {
+		const { tokenizer, vocabulary } = createThinkSchemaTokenizer()
+		const options = await createBackboneOptions(BASE, 32)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const colon = requireValue(tokenizer.encode(':')[0], 'the colon id')
+		const start = requireValue(tokenizer.encode('t')[0], 'the id of t')
+		const scripted = createScriptedMaskForward(
+			createSelectionForward(inner).forward,
+			vocabulary,
+			[[[colon], start]],
+			start,
+		)
+		const heard = createRecorder<[token: number, forced: boolean, forwards: number]>()
+		const backbone = new Backbone({
+			...options,
+			context: {
+				...options.context,
+				architecture: { ...options.context.architecture, vocabulary },
+			},
+			tokenizer,
+			forward: scripted.forward,
+			on: { token: (token, forced) => heard.handler(token, forced, scripted.calls.count) },
+		})
+		onTestFinished(() => backbone.destroy())
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { met: { type: 'boolean' } },
+				required: ['met'],
+				additionalProperties: false,
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const [cold] = await collectGeneration(backbone.generate([1, 2], { mask }))
+		expect(tokenizer.decode(cold)).toBe('{"met":true}')
+		expect(heard.calls.flatMap(([, forced], index) => (forced ? [] : [index]))).toStrictEqual([
+			'{"met":'.length,
+		])
+		expect(heard.calls[0]?.[2]).toBe(1)
+		const before = heard.count
+		const forwards = scripted.calls.count
+		const [cached] = await collectGeneration(backbone.generate([1, 2], { mask }))
+		expect(cached).toStrictEqual(cold)
+		expect(scripted.calls.calls[forwards]?.[1]).toBeGreaterThan(0)
+		expect(heard.calls[before]?.[2]).toBe(forwards + 1)
 	})
 })

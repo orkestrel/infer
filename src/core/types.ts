@@ -2895,10 +2895,10 @@ export interface BackboneOptions {
  *
  * `forward` creates the forward seam the loaded backbone runs through, over the context and the
  * weights the load lays out, once the executor has started. Default: the CPU half over them and
- * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` events
- * reach these hooks alone, since they fire before the backbone exists, and the backbone's later
- * events reach them too. `error` receives a listener's throw. `slots` and `prefixes` are the
- * backbone's, as `BackboneOptions` states them.
+ * `executor`. `on` wires the initial listeners of `BackboneEventMap`: the load's `load` and
+ * `upload` events reach these hooks alone, because they fire before the backbone exists, and the
+ * backbone's later events reach them too. `error` receives a listener's throw. `slots` and
+ * `prefixes` are the backbone's, as `BackboneOptions` states them.
  *
  * `shared` selects whether the load allocates a shared memory and compiles the kernel for it.
  * Default: the executor's `shared`. Thrown with the `ARGUMENT` code for `shared: false` under a
@@ -3013,6 +3013,11 @@ export interface BackboneInterface {
 	readonly adapter?: AdapterInterface | undefined
 	/** Holds the active full-rank section patch bound to the backbone, or undefined when unpatched. */
 	readonly patch?: SectionInterface | undefined
+	/**
+	 * Holds the reading of the graphics device the backbone's forward runs on, or undefined where the
+	 * forward reports none, as `ForwardInterface.device` states it.
+	 */
+	readonly device?: DeviceReading | undefined
 	/**
 	 * Embeds one state at a feature depth.
 	 *
@@ -3877,10 +3882,11 @@ export interface ShiftCommand {
  *
  * Each command's `check` throws to stop the forward. The CPU half yields to the host before each
  * block after the first and calls `check` then, so an abort or a `destroy` rejects at the next
- * block, and no check follows the last block's. The graphics half cannot stop inside a pass of rows
- * it has submitted: it calls `check` before each pass of rows, after the device has finished the
- * pass before, and after it reads back, so an abort rejects at the next pass or after the readback
- * ends. Its `predict` runs passes of at most its `chunk` rows, and its `embed` one pass.
+ * block, and no check follows the last block's. The graphics half cannot stop a submission the
+ * device holds: under `embed`, `predict`, `select`, `prefill`, `verify`, `score`, and `batch` it calls
+ * `check` before each submission after the first and after it reads back, and holds at most
+ * `FORWARD_FLIGHT` of them unfinished, so an abort rejects after the device finishes those. Its
+ * `predict` runs passes of at most its `chunk` rows, and its `embed` one pass.
  *
  * `verify` and `restore` run a verification round and return the delta blocks to its kept rows,
  * and `prefill` runs a drafted generation's prompt in one forward, keeping each row's final state.
@@ -3900,6 +3906,15 @@ export interface ShiftCommand {
  * ```
  */
 export interface ForwardInterface {
+	/**
+	 * Holds the reading of the graphics device the forward runs on, or undefined where it runs on none
+	 * or cannot report it.
+	 *
+	 * @remarks
+	 * Plain data, not the live `GPUDevice`. `limits` and `features` are the running device's, which can
+	 * be smaller than its adapter's. A CPU forward and a forward behind a port report none.
+	 */
+	readonly device?: DeviceReading | undefined
 	/**
 	 * Runs a state cold through its first `depth` blocks and pools its final-normalized rows.
 	 *
@@ -4293,17 +4308,22 @@ export interface KernelForwardOptions extends ForwardOptions {
  * Creates a forward seam over a loaded base's context and weights.
  *
  * @remarks
- * `createBackbone` calls it once its executor has started, and the backbone then owns the forward.
- * `signal` cancels the creation; it then rejects with the `ABORT` code.
+ * `createBackbone` calls it after its executor has started, and the backbone then owns the forward.
+ * `signal` cancels the creation; it then rejects with the `ABORT` code. `progress` receives the bytes
+ * of the weights the device has taken so far and the whole upload's size, as
+ * `GraphicsForwardOptions.progress` states them. A forward that uploads nothing, or that runs behind
+ * a worker's or a thread's port, never calls it.
  *
  * @example
  * ```ts
- * const input: BackboneInput = { executor: createSerialExecutor(), forward }
+ * const forward: ForwardFunction = (options, signal, progress) =>
+ * 	createGraphicsForward({ ...options, ...pickDefined({ progress }) }, signal)
  * ```
  */
 export type ForwardFunction = (
 	options: ForwardOptions,
 	signal?: AbortSignal,
+	progress?: (bytes: number, size: number) => void,
 ) => Promise<ForwardInterface>
 
 /**
@@ -4311,13 +4331,20 @@ export type ForwardFunction = (
  *
  * @remarks
  * `load` reports the bytes of the base file read so far and the file's size: its `bytes` never
- * decrease, and it reports `bytes` equal to `size` exactly once, last. `token` reports each token a
- * generation yields, once per token, before the generator yields it. `metric` reports one named
- * measure of a generation or of a forward pass: `first` and `decode` per yielded token, `draft` per
+ * decrease, and it reports `bytes` equal to `size` exactly once, last. `upload` reports the bytes of
+ * the weights the graphics device has taken so far and the upload's size, by the same rule: it fires
+ * after the last `load`, while the load's forward uploads, and starts again from 0. A load whose
+ * forward uploads nothing or runs behind a port reports no `upload`. `token` reports each token a
+ * generation yields, once per token, before the generator yields it; its `forced` is `true` for a
+ * token the mask forced and `false` for one the model drew, so a decode rate counts the tokens whose
+ * `forced` is `false`. The ids a mask forces before the first forward are reported after that forward
+ * has read the prompt, or at the end of a generation that runs no forward. `metric` reports one named
+ * measure of a generation or of a forward pass: `first` and `decode` per drawn token, `draft` per
  * drafter call, and `prefill` and `restore` per forward pass, whether a generation, `predict`,
- * `select`, or a prefill ran it. `first` is the time from the generation's start to its first token,
- * which includes the whole prompt forward; `decode` is the time from one yield to the next, so it
- * includes the consumer's own time between pulls. `prefill` is the rate of one forward pass over
+ * `select`, or a prefill ran it. `first` is the time from the generation's start to its first drawn
+ * token, which includes the whole prompt forward; `decode` is the time from one drawn token to the
+ * next, so it includes the consumer's own time between pulls and the time of the forced tokens
+ * between the two. `prefill` is the rate of one forward pass over
  * its own rows, so it differs from `first`, which also carries sampling and the generator's start.
  * With no `metric` listener attached, a generation reads no clock. A throwing listener never stops
  * the work; its error reaches the `error` handler.
@@ -4329,7 +4356,8 @@ export type ForwardFunction = (
  */
 export type BackboneEventMap = {
 	readonly load: readonly [bytes: number, size: number]
-	readonly token: readonly [token: number]
+	readonly upload: readonly [bytes: number, size: number]
+	readonly token: readonly [token: number, forced: boolean]
 	readonly metric: readonly [name: InferMetricName, value: number]
 }
 
@@ -4426,8 +4454,8 @@ export interface PassBank {
  * Carries one write of a weight bank's bytes to its device buffer.
  *
  * @remarks
- * `offset` and the length of `bytes` are multiples of 4. A later write of the same bank can cover
- * an earlier one, so a caller applies the writes in order.
+ * `offset` and the length of `bytes` are multiples of 4. The writes of one bank cover each of its
+ * bytes one time, in ascending order.
  *
  * @example
  * ```ts
@@ -4789,8 +4817,8 @@ export interface DeviceLimits {
 export type DeviceTier = (typeof DEVICE_TIERS)[number]
 
 /**
- * Carries what a page read of its graphics adapter: who made it, its hardware tier, whether it is a
- * fallback adapter, its limits, and its features.
+ * Carries what a page read of its graphics adapter, or a forward of the device it runs on: who made
+ * it, its hardware tier, whether it is a fallback adapter, its limits, and its features.
  *
  * @remarks
  * `vendor` and `architecture` mirror `GPUAdapterInfo`'s members of those names, `tier` classifies
@@ -5807,16 +5835,51 @@ export interface ChatTemplateOptions {
 }
 
 /**
- * Configures reasoning behavior when passed as `InferProviderOptions.think`.
+ * Configures reasoning when passed as `InferProviderOptions.think`: reasoning defaults to on, and
+ * `limit` or `reserve` bounds it.
+ *
+ * @remarks
+ * A bounded call closes the reasoning at its limit and writes the answer in the same generation.
+ * With `reserve`, the limit is the smaller of `limit` and the share of the room that remains after
+ * the reserve and the forced text, as `computeThinkLimit` computes it; the room is the smaller of
+ * the provider's `limit` and the backbone's rows after the prompt, without the latter when the
+ * provider shifts its context. At a limit of 0 the closing tag is forced without the `cue`. `cue` has
+ * no default: a closing tag without one can leave a model drafting in the answer. Without a schema, a
+ * call is bounded only when its rendered prompt leaves a think block open, or it generates unbounded.
+ * It also generates unbounded when the tokenizer holds no special `</think>` id.
+ * Beside a schema, a call that reasons is refused with the `ARGUMENT` code without that id.
+ * A bounded call generates under a mask, so it refuses a `drafter` with the `UNSUPPORTED` code.
  *
  * @example
  * ```ts
- * const options: ThinkOptions = { limit: 128 }
+ * const options: ThinkOptions = { reserve: 512, cue: 'I will answer from what I have.' }
  * ```
  */
 export interface ThinkOptions {
-	/** Holds the maximum free-phase reasoning tokens emitted before forcing `</think>` beside a schema. */
+	/** Holds the most reasoning tokens generated before the closing think tag is forced. */
 	readonly limit?: number
+	/** Holds the tokens of the room kept for the answer, at most half of the room. */
+	readonly reserve?: number
+	/** Holds the text forced before the closing think tag at the limit; refused without `limit` or `reserve`. */
+	readonly cue?: string
+}
+
+/**
+ * Counts the reasoning of one gated generation: the tokens the model drew before the closing think
+ * tag, and what the limit forced.
+ *
+ * @example
+ * ```ts
+ * const usage: ThinkUsage = { tokens: 494, cut: true, forced: 18 }
+ * ```
+ */
+export interface ThinkUsage {
+	/** Holds the count of reasoning tokens, without the closing think tag and the forced conclusion. */
+	readonly tokens: number
+	/** True if the reasoning reached its limit and the whole conclusion was yielded; false otherwise. */
+	readonly cut: boolean
+	/** Holds the count of conclusion ids the generation yielded. */
+	readonly forced: number
 }
 
 /**
@@ -5881,7 +5944,7 @@ export interface InferProviderOptions {
 	readonly limit?: number
 	/** Holds the strings that end a call's text; mirrors Ollama's `stop` option. */
 	readonly stop?: readonly string[]
-	/** Holds the default reasoning switch or limit configuration overridden by per-call `ProviderStreamOptions.think`. */
+	/** Holds the default reasoning switch, which a per-call `ProviderStreamOptions.think` overrides, or the bounds of every call that reasons, which `think: true` keeps. */
 	readonly think?: boolean | ThinkOptions
 	/** Holds the stored-thinking replay policy exposed on `ProviderInterface.replay`. */
 	readonly replay?: ThinkingReplay
@@ -6003,6 +6066,8 @@ export interface InferProviderStreamOptions extends ProviderStreamOptions {
 export interface InferProviderResult extends ProviderResult {
 	/** Holds the active canonical registered label, sorted label list, or digest when non-zero-scale adapters served the turn. */
 	readonly adapter?: string | readonly string[]
+	/** Holds the reasoning counts of a call whose reasoning was gated; named `reasoning` because `thinking` holds the reasoning text. */
+	readonly reasoning?: ThinkUsage
 }
 
 /**
@@ -7422,6 +7487,7 @@ export type SchemaNode =
 			readonly properties: readonly SchemaObjectProperty[]
 			readonly required: readonly string[]
 			readonly additional: number | false
+			readonly refused?: readonly string[]
 	  }
 	| { readonly form: 'union'; readonly branches: readonly number[] }
 	| { readonly form: 'any' }
@@ -7720,6 +7786,12 @@ export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
  * Carries an immutable delimiter-gated span mask decoding state produced by `SpanMask.clear` and
  * `SpanMask.advance`, discriminated by `phase`.
  *
+ * @remarks
+ * `free` counts the tokens drawn before `open` completes, and `matched` the ids of `open` the last of
+ * them match. `concluding` forces the conclusion: `count` keeps the tokens drawn before it, without
+ * the ids of `open` the model began, and `position` is the index in the conclusion of the next forced
+ * id. `inner` runs the inner mask.
+ *
  * @example
  * ```ts
  * const state: SpanMaskState = { key: 'free:0:0:1', accepted: false, free: true, phase: 'free', count: 0, matched: 0 }
@@ -7727,6 +7799,11 @@ export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
  */
 export type SpanMaskState<TInner extends MaskState = MaskState> =
 	| (MaskState & { readonly phase: 'free'; readonly count: number; readonly matched: number })
+	| (MaskState & {
+			readonly phase: 'concluding'
+			readonly count: number
+			readonly position: number
+	  })
 	| (MaskState & {
 			readonly phase: 'inner'
 			readonly count: number
@@ -7736,11 +7813,12 @@ export type SpanMaskState<TInner extends MaskState = MaskState> =
 
 /**
  * Configures a `SpanMask` over an inner mask, an opening delimiter token sequence, an optional
- * free-phase token limit, and a repeat policy.
+ * free-phase token limit with the token ids it forces, the ids the free phase refuses, and a repeat
+ * policy.
  *
  * @example
  * ```ts
- * const options: SpanMaskOptions = { inner, open: [10], limit: 32, repeat: false }
+ * const options: SpanMaskOptions = { inner, open: [10], limit: 32, conclusion: [7, 8, 10], repeat: false }
  * ```
  */
 export interface SpanMaskOptions<TInner extends MaskState = MaskState> {
@@ -7748,10 +7826,29 @@ export interface SpanMaskOptions<TInner extends MaskState = MaskState> {
 	readonly inner: MaskInterface<TInner>
 	/** Holds the non-empty token id sequence whose completion activates `inner`. */
 	readonly open: readonly number[]
-	/** Holds an optional non-negative safe integer bound on free-phase tokens before forcing `open`. */
+	/** Holds an optional non-negative safe integer bound on free-phase tokens before forcing `conclusion`. */
 	readonly limit?: number
+	/** Holds the token ids forced at `limit`, which contain `open` exactly once; refused without `limit`. Default: `open`. */
+	readonly conclusion?: readonly number[]
+	/** Holds the token ids refused during the free phase, none of them in `open`. Default: none. */
+	readonly refused?: readonly number[]
 	/** If `true`, resets back to the free phase when `inner` accepts; if `false`, remains in `inner`. Default: `false`. */
 	readonly repeat?: boolean
+}
+
+/**
+ * Configures an `AnswerMask` over a tokenizer and the token ids it refuses until the answer starts.
+ *
+ * @example
+ * ```ts
+ * const options: AnswerMaskOptions = { tokenizer, refused: tokenizer.ends }
+ * ```
+ */
+export interface AnswerMaskOptions {
+	/** Holds the tokenizer that decodes each drawn token. */
+	readonly tokenizer: TokenizerInterface
+	/** Holds the token ids refused until a token with visible text is drawn. */
+	readonly refused: readonly number[]
 }
 
 /**
@@ -7772,12 +7869,12 @@ export interface SpanMaskInterface<TInner extends MaskState = MaskState> extends
 	readonly inner: MaskInterface<TInner>
 	/** Holds the immutable non-empty delimiter token id sequence. */
 	readonly open: readonly number[]
-	/** Holds the maximum free-phase tokens admitted before forcing `open`, or undefined when unbounded. */
+	/** Holds the maximum free-phase tokens admitted before forcing the conclusion, or undefined when unbounded. */
 	readonly limit: number | undefined
 	/** True if reaching an accepted inner state resets back to the free phase; false otherwise. */
 	readonly repeat: boolean
 	/**
-	 * Returns deterministic forced token ids from the active opening delimiter or inner mask, or
+	 * Returns deterministic forced token ids from the conclusion or the inner mask, or
 	 * undefined when sampling must choose.
 	 *
 	 * @param state - The current span mask state
@@ -7791,8 +7888,8 @@ export interface SpanMaskInterface<TInner extends MaskState = MaskState> extends
 	force(state: SpanMaskState<TInner>): readonly number[] | undefined
 	/**
 	 * Returns a fresh packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words for
-	 * `state` when forcing the opening delimiter or delegating to `inner.bitset`, or undefined while
-	 * unconstrained or when `inner` provides none.
+	 * `state` when forcing the conclusion, refusing the `refused` ids while free, or delegating to
+	 * `inner.bitset`, or undefined while unconstrained or when `inner` provides none.
 	 *
 	 * @param state - The current span mask state
 	 * @param vocabulary - The model's vocabulary size
@@ -8412,6 +8509,10 @@ export interface BatchStats {
  * Names the events a continuous batch scheduler emits, each to its listener's arguments.
  *
  * @remarks
+ * `token` reports each generated token before its request receives it; its `forced` is `true` for a
+ * token the mask forced and `false` for one the model drew. The ids a mask forces before a request's
+ * prompt is read are reported after the step that reads the last prompt row, or at the end of a
+ * reply that runs no step.
  * `metric` reports the duration of a step that ran decode rows: `gap` for a decode-only step and
  * `stall` for a step that also ran prefill rows. With no `metric` listener attached, a step reads
  * no clock.
@@ -8423,7 +8524,7 @@ export interface BatchStats {
  */
 export type BatchEventMap = {
 	readonly step: readonly [rows: number, active: number]
-	readonly token: readonly [slot: number, token: number]
+	readonly token: readonly [slot: number, token: number, forced: boolean]
 	readonly adapt: readonly [epoch: number, digest: Digest | undefined]
 	readonly evict: readonly [prefixes: number]
 	readonly metric: readonly [name: InferMetricName, value: number]
@@ -9234,6 +9335,15 @@ export interface GraphicsForwardOptions extends ForwardOptions, GraphicsShaderOp
 	readonly adapters?: number
 	/** Holds the maximum VRAM bytes across pooled adapter buffers. Default: `ADAPTER_BUDGET`. */
 	readonly budget?: number
+	/**
+	 * Receives the bytes uploaded to the device so far and the total upload size; must not throw.
+	 *
+	 * @remarks
+	 * The first upload alone reports: every weight bank, then the first adapter and section. `bytes`
+	 * never decreases, and it equals `size` exactly once, last. A refused or destroyed upload reports no
+	 * further, and a throw rejects the forward's commands.
+	 */
+	readonly progress?: (bytes: number, size: number) => void
 	/** True when the instance owns the passed `GPUDevice` and destroys it on `destroy()`. Default: `false`. */
 	readonly owned?: boolean
 }

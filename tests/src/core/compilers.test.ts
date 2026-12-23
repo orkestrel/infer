@@ -1248,7 +1248,79 @@ describe('compileSchemaGrammar', () => {
 		}
 	})
 
-	it('caches canonical frozen grammars across key orders, avoids non-finite collisions, bounds LRU capacity, and shares SchemaMask entries', () => {
+	it('compiles properties in the declared order and two orders to two grammars', () => {
+		const forward: SchemaDocument = {
+			type: 'object',
+			properties: { vendor: { type: 'string' }, number: { type: 'string' } },
+			required: ['vendor', 'number'],
+			additionalProperties: false,
+		}
+		const reversed: SchemaDocument = {
+			...forward,
+			properties: { number: { type: 'string' }, vendor: { type: 'string' } },
+		}
+		const orders = [forward, reversed].flatMap((schema) =>
+			[schema, { type: 'array', items: schema }].map((document) =>
+				compileSchemaGrammar(document).nodes.flatMap((node) =>
+					node.form === 'object' ? node.properties.map((property) => property.name) : [],
+				),
+			),
+		)
+		expect(orders).toStrictEqual([
+			['vendor', 'number'],
+			['vendor', 'number'],
+			['number', 'vendor'],
+			['number', 'vendor'],
+		])
+		expect(compileSchemaGrammar(reversed)).not.toBe(compileSchemaGrammar(forward))
+	})
+
+	it('lists the names no value satisfies on an open object alone and throws for a required one', () => {
+		const schema = { type: 'object', properties: { gone: { not: {} }, kept: { type: 'null' } } }
+		const lists = [
+			schema,
+			{ type: 'array', items: schema },
+			{ ...schema, additionalProperties: false },
+			{ type: 'object', properties: { kept: { type: 'null' } } },
+		].map((document) =>
+			compileSchemaGrammar(document).nodes.flatMap((node) =>
+				node.form === 'object'
+					? ['refused' in node, node.refused, Object.isFrozen(node.refused)]
+					: [],
+			),
+		)
+		expect(lists).toStrictEqual([
+			[true, ['gone'], true],
+			[true, ['gone'], true],
+			[false, undefined, true],
+			[false, undefined, true],
+		])
+		const error = captureError(() => compileSchemaGrammar({ ...schema, required: ['gone'] }))
+		expect(isInferError(error) && error.code).toBe('ARGUMENT')
+	})
+
+	it('compiles an object literal in the key order its own schema writes', () => {
+		const literals = [
+			{ const: { unit: 'day', count: 3 } },
+			{ const: { count: 3, unit: 'day' } },
+			{ enum: [{ unit: 'week', count: 1 }] },
+			{ enum: [{ count: 1, unit: 'week' }] },
+			{ const: { a: 1, b: 2 }, enum: [{ b: 2, a: 1 }] },
+		].map((schema) =>
+			compileSchemaGrammar(schema).nodes.map((node) =>
+				node.form === 'literal' ? new TextDecoder().decode(node.bytes) : node.form,
+			),
+		)
+		expect(literals).toStrictEqual([
+			['{"unit":"day","count":3}'],
+			['{"count":3,"unit":"day"}'],
+			['{"unit":"week","count":1}'],
+			['{"count":1,"unit":"week"}'],
+			['{"a":1,"b":2}'],
+		])
+	})
+
+	it('caches canonical frozen grammars across keyword orders, avoids non-finite collisions, bounds LRU capacity, and shares SchemaMask entries', () => {
 		const orderedA: SchemaDocument = {
 			type: 'object',
 			properties: {
@@ -1262,8 +1334,8 @@ describe('compileSchemaGrammar', () => {
 			additionalProperties: false,
 			required: ['alpha', 'zeta'],
 			properties: {
-				alpha: { type: 'boolean' },
 				zeta: { minimum: 1, type: 'integer' },
+				alpha: { type: 'boolean' },
 			},
 			type: 'object',
 		}

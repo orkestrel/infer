@@ -13,6 +13,9 @@ import type {
 	PassDispatch,
 	SectionRun,
 	SkinnyPass,
+	SpanMaskState,
+	ThinkOptions,
+	ThinkUsage,
 	WeightFormat,
 	BatchPage,
 	BackboneInterface,
@@ -66,6 +69,7 @@ import {
 	FORWARD_FAMILIES,
 	FORWARD_PROGRAMS,
 	FORWARD_TAPER,
+	buildDeviceReading,
 	inferDeviceTier,
 	readDeviceLimits,
 	readShaderFeatures,
@@ -90,6 +94,7 @@ import {
 	createThreadDeadline,
 	findTensorOverlap,
 	matchesElements,
+	buildSchemaKey,
 	compareTokenBytes,
 	computeMaskLength,
 	matchesHexDigit,
@@ -406,6 +411,8 @@ import {
 	computeCommonPrefixBytes,
 	truncateSequence,
 	computeCompletionUsage,
+	computeThinkLimit,
+	computeThinkUsage,
 	GGUF_KEYS,
 	INFER_PROVIDER_SAMPLER,
 	buildRangeHeaders,
@@ -590,6 +597,7 @@ import {
 	readExpertLedger,
 	repackQ8_0Run,
 	STACKED_TARGETS,
+	UPLOAD_CHUNK,
 	buildPassValues,
 	PASS_SHAPES,
 	computeCacheRowBytes,
@@ -9031,6 +9039,8 @@ describe('checkProviderOptions', () => {
 			{ think: {} },
 			{ think: { limit: 0 } },
 			{ think: { limit: 16 } },
+			{ think: { reserve: 512, cue: 'I will answer now.' } },
+			{ think: { limit: 16, cue: 'I will answer now.' } },
 		]) {
 			expect(() => checkProviderOptions(options)).not.toThrow()
 		}
@@ -9063,7 +9073,15 @@ describe('checkProviderOptions', () => {
 			code: 'ARGUMENT',
 			context: { model: '' },
 		})
-		for (const think of [{ limit: -1 }, { limit: 1.5 }, { limit: Number.NaN }]) {
+		for (const think of [
+			{ limit: -1 },
+			{ limit: 1.5 },
+			{ limit: Number.NaN },
+			{ reserve: -1 },
+			{ limit: 2, cue: '' },
+			{ limit: 2, cue: 'Done.</think>' },
+			{ cue: 'I will answer now.' },
+		]) {
 			expect(captureError(() => checkProviderOptions({ think }))).toMatchObject({
 				code: 'ARGUMENT',
 				context: { think },
@@ -10518,6 +10536,102 @@ describe('buildImageSequence', () => {
 		).toMatchObject({
 			code: 'FORMAT',
 		})
+	})
+})
+
+describe('computeThinkLimit', () => {
+	it.each<
+		readonly [
+			options: ThinkOptions,
+			room: number,
+			length: number,
+			limit: number | undefined,
+			reason: string,
+		]
+	>([
+		[{}, 1024, 18, undefined, 'no bound'],
+		[{ limit: 128 }, 1024, 18, 128, 'the limit alone'],
+		[{ limit: 128 }, Infinity, 18, 128, 'the limit alone in an endless room'],
+		[{ limit: 0, reserve: 512 }, 1024, 18, 0, 'a limit of 0'],
+		[{ reserve: 512 }, 1024, 18, 494, 'the room without the reserve and the forced text'],
+		[{ reserve: 512 }, 512, 18, 238, 'a reserve held to half of the room'],
+		[{ reserve: 512 }, 64, 18, 0, 'a share shorter than the forced text'],
+		[{ reserve: 512 }, 1, 1, 0, 'a room of one token'],
+		[{ reserve: 0 }, 100, 10, 90, 'a reserve of 0'],
+		[{ limit: 100, reserve: 512 }, 1024, 18, 100, 'the limit below the share'],
+		[{ limit: 900, reserve: 512 }, 1024, 18, 494, 'the share below the limit'],
+		[{ reserve: 512 }, Infinity, 18, undefined, 'a reserve alone in an endless room'],
+		[{ limit: 7, reserve: 512 }, Infinity, 18, 7, 'the limit beside a reserve in an endless room'],
+	])(
+		'resolves %j in a room of %d with %d forced ids to %s, for %s',
+		(options, room, length, limit) => {
+			expect(computeThinkLimit(options, room, length)).toBe(limit)
+		},
+	)
+})
+
+describe('computeThinkUsage', () => {
+	it('folds each step of a span mask into reasoning tokens, cut, and forced conclusion ids', () => {
+		const empty = { tokens: 0, cut: false, forced: 0 }
+		const free = { key: 'free', accepted: false, free: true, phase: 'free' } as const
+		const concluding = {
+			key: 'concluding',
+			accepted: false,
+			free: false,
+			phase: 'concluding',
+		} as const
+		const inner = {
+			key: 'inner',
+			accepted: false,
+			free: true,
+			phase: 'inner',
+			count: 0,
+			matched: 2,
+			inner: { key: 'open', accepted: true, free: true },
+		} as const
+		const cases: ReadonlyArray<
+			readonly [
+				previous: ThinkUsage,
+				before: SpanMaskState,
+				after: SpanMaskState,
+				usage: ThinkUsage,
+			]
+		> = [
+			[
+				empty,
+				{ ...free, count: 0, matched: 0 },
+				{ ...free, count: 1, matched: 0 },
+				{ tokens: 1, cut: false, forced: 0 },
+			],
+			[
+				{ tokens: 3, cut: false, forced: 0 },
+				{ ...free, count: 3, matched: 1 },
+				inner,
+				{ tokens: 2, cut: false, forced: 0 },
+			],
+			[
+				{ tokens: 3, cut: false, forced: 0 },
+				{ ...free, count: 3, matched: 0 },
+				{ ...concluding, count: 3, position: 1 },
+				{ tokens: 3, cut: false, forced: 0 },
+			],
+			[
+				{ tokens: 3, cut: false, forced: 1 },
+				{ ...concluding, count: 3, position: 1 },
+				{ ...concluding, count: 3, position: 2 },
+				{ tokens: 3, cut: false, forced: 2 },
+			],
+			[
+				{ tokens: 3, cut: false, forced: 2 },
+				{ ...concluding, count: 3, position: 2 },
+				inner,
+				{ tokens: 3, cut: true, forced: 3 },
+			],
+			[{ tokens: 3, cut: true, forced: 3 }, inner, inner, { tokens: 3, cut: true, forced: 3 }],
+		]
+		for (const [previous, before, after, usage] of cases) {
+			expect(computeThinkUsage(previous, before, after)).toStrictEqual(usage)
+		}
 	})
 })
 
@@ -13274,12 +13388,70 @@ describe('chooseDevice', () => {
 describe('inferDeviceTier & WGSL shader helpers', () => {
 	it('classifies discrete, integrated, software, and unknown WebGPU adapters accurately', () => {
 		expect(inferDeviceTier('nvidia', 'turing', false)).toBe('discrete')
-		expect(inferDeviceTier('amd', 'rdna-3', false)).toBe('discrete')
+		expect(inferDeviceTier('amd', 'rdna-3', false, 'AMD Radeon(TM) RX 7800 XT')).toBe('discrete')
+		expect(inferDeviceTier('amd', 'rdna-3', false, 'AMD Radeon(TM) Graphics')).toBe('integrated')
 		expect(inferDeviceTier('apple', 'common-3', false)).toBe('integrated')
+		expect(inferDeviceTier('intel', 'gen-9', false)).toBe('integrated')
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) HD Graphics 530')).toBe('integrated')
 		expect(inferDeviceTier('intel', 'gen-12lp', false)).toBe('integrated')
 		expect(inferDeviceTier('google', 'swiftshader', false)).toBe('software')
 		expect(inferDeviceTier('nvidia', 'turing', true)).toBe('software')
 		expect(inferDeviceTier('custom', 'mystery', false)).toBe('unknown')
+	})
+
+	it('leaves unknown the tier of a GPU whose names fit both a card and a built-in GPU', () => {
+		expect(inferDeviceTier('amd', 'rdna-3', false)).toBe('unknown')
+		expect(inferDeviceTier('intel', '', false)).toBe('unknown')
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) Arc(TM) Graphics')).toBe('unknown')
+	})
+
+	it('tells a separate Arc card from a built-in Arc GPU by the model name', () => {
+		expect(inferDeviceTier('intel', 'xe-lpg', false, 'Intel(R) Arc(TM) Graphics')).toBe(
+			'integrated',
+		)
+		expect(inferDeviceTier('intel', 'xe-3lpg', false, 'Intel(R) Arc(TM) B390 GPU')).toBe(
+			'integrated',
+		)
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) Arc(TM) B390 GPU')).toBe('unknown')
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) Arc(TM) B370 GPU')).toBe('unknown')
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) Arc(TM) B580 Graphics')).toBe('discrete')
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) Arc(TM) A770 Graphics')).toBe('discrete')
+		expect(inferDeviceTier('intel', '', false, 'Intel(R) Arc(TM) Pro B50 Graphics')).toBe(
+			'discrete',
+		)
+	})
+
+	it('builds one device reading from the metadata, limits, and names it is given', () => {
+		const limits = {
+			maxBufferSize: 1024,
+			maxStorageBufferBindingSize: 512,
+			maxStorageBuffersPerShaderStage: 8,
+			minStorageBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const reading = buildDeviceReading(
+			{ vendor: 'nvidia', architecture: 'turing', description: '', isFallbackAdapter: false },
+			limits,
+			new Set(['subgroups', 'shader-f16']),
+			['b', 'a'],
+		)
+		expect(reading).toStrictEqual({
+			vendor: 'nvidia',
+			architecture: 'turing',
+			tier: 'discrete',
+			fallback: false,
+			subgroups: true,
+			f16: true,
+			limits: readDeviceLimits(limits),
+			features: ['shader-f16', 'subgroups'],
+			language: ['a', 'b'],
+		})
+		expect([Object.isFrozen(reading.features), Object.isFrozen(reading.language)]).toStrictEqual([
+			true,
+			true,
+		])
 	})
 
 	it('feature-gates subgroups and f16 cleanly in renderWGSLProgram while keeping f32 accumulators', () => {
@@ -13761,8 +13933,15 @@ describe('planPasses', () => {
 			}
 			const span = singleBank.end - singleBank.start
 			expect(streamed.subarray(0, span)).toStrictEqual(mono.subarray(0, span))
-			// The weights in place view the memory, so a bank streams without a copy of itself.
-			expect(writes[0]?.bytes.buffer).toBe(raw.buffer)
+			// The final normalization's gain needs no repacking, so the writes inside it view the memory.
+			const gain = options.weights.norm - singleBank.start
+			const plain = Array.from(streamPassWeights(raw, input, singleBank, 16)).filter(
+				({ offset, bytes }) =>
+					offset >= gain &&
+					offset + bytes.byteLength <= gain + 4 * options.context.architecture.dimension,
+			)
+			expect(plain.length).toBeGreaterThan(1)
+			expect(plain.every(({ bytes }) => bytes.buffer === raw.buffer)).toBe(true)
 			const { embedding } = options.weights
 			const size = (embedding.rows * options.context.architecture.dimension * 34) / 32
 			const at = embedding.offset - singleBank.start
@@ -13770,6 +13949,101 @@ describe('planPasses', () => {
 			expect(streamed.subarray(at, at + size)).toStrictEqual(
 				repackQ8_0Run(raw.subarray(embedding.offset, embedding.offset + size)),
 			)
+		}
+	})
+
+	it('writes each byte of a bank once, in ascending order, with every Q8_0 slice repacked', async () => {
+		const hybrid = await createBackboneOptions(buildTinyHybridBase(), 12)
+		// 33 rows of one block and 17-row experts end inside a 4-byte word.
+		const moe = await createBackboneOptions(
+			buildMoEBase({
+				architecture: {
+					...TINY_MOE_ARCHITECTURE,
+					width: 17,
+					vocabulary: 33,
+					moe: { experts: 3, active: 2 },
+				},
+				format: 'Q8_0',
+				seed: 29,
+			}),
+			12,
+		)
+		await Promise.all([hybrid.executor.destroy(), moe.executor.destroy()])
+		for (const options of [hybrid, moe]) {
+			const { architecture } = options.context
+			const { dimension, queries, head, width, delta } = architecture
+			const { embedding, output, blocks } = options.weights
+			const inner = (delta?.values ?? 0) * (delta?.head ?? 0)
+			const input = {
+				architecture,
+				weights: options.weights,
+				limit: 12,
+				limits: PASS_LIMITS,
+				count: 1,
+				past: 0,
+				depth: architecture.layers,
+			}
+			const raw = new Uint8Array(options.context.memory.buffer)
+			const [bank] = planPassBanks(options.weights, PASS_LIMITS)
+			const { start, end } = requireValue(bank, 'single bank')
+			const expected = new Uint8Array(alignOffset(end - start, 4))
+			expected.set(raw.subarray(start, end))
+			const runs = [
+				[embedding, dimension] as const,
+				...(output === undefined ? [] : [[output, dimension] as const]),
+				...blocks.flatMap((block) => [
+					...block.projection.map((run) => [run, dimension] as const),
+					[block.output, block.mixer === 'attention' ? queries * head : inner] as const,
+					...block.gate.map((run) => [run, dimension] as const),
+					[block.down, width] as const,
+				]),
+			]
+			const slices = [
+				...runs
+					.filter(([run]) => run.format === 'Q8_0' && run.rows > 0)
+					.map(([run, columns]) => [run.offset, (run.rows * columns) / 32] as const),
+				...blocks.flatMap((block) =>
+					block.experts === undefined
+						? []
+						: [block.experts.gate, block.experts.up, block.experts.down]
+								.filter((stack) => stack.format === 'Q8_0')
+								.flatMap((stack) =>
+									Array.from(
+										{ length: stack.experts },
+										(_, expert) =>
+											[stack.offset + expert * stack.stride, stack.stride / 34] as const,
+									),
+								),
+				),
+			]
+			expect(slices.length).toBeGreaterThan(1)
+			for (const [offset, count] of slices) {
+				// The layout by its definition: every block's 32 codes, then every block's 2 scale bytes.
+				expected.set(
+					Uint8Array.from({ length: 34 * count }, (_, at) =>
+						requireValue(
+							at < 32 * count
+								? raw[offset + Math.floor(at / 32) * 34 + 2 + (at % 32)]
+								: raw[offset + Math.floor((at - 32 * count) / 2) * 34 + (at % 2)],
+							'a source byte',
+						),
+					),
+					offset - start,
+				)
+			}
+			for (const chunk of [36, 2050, undefined]) {
+				const written = { bytes: 0 }
+				const streamed = new Uint8Array(expected.length)
+				for (const { offset, bytes } of streamPassWeights(raw, input, { start, end }, chunk)) {
+					expect(offset).toBe(written.bytes)
+					expect(bytes.byteLength % 4).toBe(0)
+					expect(bytes.byteLength).toBeLessThanOrEqual(chunk ?? UPLOAD_CHUNK)
+					streamed.set(bytes, offset)
+					written.bytes += bytes.byteLength
+				}
+				expect(written.bytes).toBe(expected.length)
+				expect(streamed).toStrictEqual(expected)
+			}
 		}
 	})
 
@@ -24635,6 +24909,89 @@ describe('checkCacheFormat', () => {
 			code: 'ARGUMENT',
 			context: { field: 'cache', cache: 'Q8_0', head: 32, groups: 1 },
 		})
+	})
+})
+
+describe('buildSchemaKey', () => {
+	it('returns one key for two equal documents and for two keyword orders', () => {
+		const key = buildSchemaKey({
+			type: 'object',
+			properties: { vendor: { type: 'string', minLength: 1 }, number: { type: 'string' } },
+		})
+		expect(key).toBeTypeOf('string')
+		expect(
+			buildSchemaKey({
+				type: 'object',
+				properties: { vendor: { type: 'string', minLength: 1 }, number: { type: 'string' } },
+			}),
+		).toBe(key)
+		expect(
+			buildSchemaKey({
+				properties: { vendor: { minLength: 1, type: 'string' }, number: { type: 'string' } },
+				type: 'object',
+			}),
+		).toBe(key)
+	})
+
+	it.each(['enum', 'const', 'properties'])(
+		'returns one key for two keyword orders under a property named %s',
+		(name) => {
+			const first = buildSchemaKey({ properties: { [name]: { type: 'string', minLength: 1 } } })
+			expect(first).toBeTypeOf('string')
+			expect(buildSchemaKey({ properties: { [name]: { minLength: 1, type: 'string' } } })).toBe(
+				first,
+			)
+		},
+	)
+
+	it('returns two keys for a properties map and the list of its entries', () => {
+		expect(buildSchemaKey({ properties: [['vendor', {}]] })).not.toBe(
+			buildSchemaKey({ properties: { vendor: {} } }),
+		)
+	})
+
+	it.each<readonly [label: string, first: unknown, second: unknown]>([
+		[
+			'properties',
+			{ properties: { vendor: {}, number: {} } },
+			{ properties: { number: {}, vendor: {} } },
+		],
+		[
+			'nested properties',
+			{ items: { properties: { vendor: {}, number: {} } } },
+			{ items: { properties: { number: {}, vendor: {} } } },
+		],
+		[
+			'properties below a property named properties',
+			{ properties: { properties: { properties: { vendor: {}, number: {} } } } },
+			{ properties: { properties: { properties: { number: {}, vendor: {} } } } },
+		],
+		['a const value', { const: [{ unit: 1, count: 2 }] }, { const: [{ count: 2, unit: 1 }] }],
+		['an enum value', { enum: [{ unit: 1, count: 2 }] }, { enum: [{ count: 2, unit: 1 }] }],
+	])('returns two keys for two key orders of %s', (_label, first, second) => {
+		const keys = [first, second].map((value) => buildSchemaKey(value))
+		expect(keys.every((key) => typeof key === 'string')).toBe(true)
+		expect(new Set(keys).size).toBe(2)
+	})
+
+	it('returns undefined for a value that no key describes', () => {
+		const cyclic: Record<string, unknown> = {}
+		cyclic['const'] = cyclic
+		const looped: Record<string, unknown> = {}
+		looped['properties'] = looped
+		const refused = [
+			looped,
+			{
+				properties: Object.defineProperty({}, 'total', { enumerable: true, get: () => ({}) }),
+			},
+			{ const: Number.NaN },
+			{ enum: [undefined] },
+			{ properties: { total: { minimum: Number.POSITIVE_INFINITY } } },
+			cyclic,
+		]
+		expect(refused.map((value) => buildSchemaKey(value))).toStrictEqual(
+			refused.map(() => undefined),
+		)
 	})
 })
 

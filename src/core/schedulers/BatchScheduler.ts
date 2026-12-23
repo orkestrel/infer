@@ -197,6 +197,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			readonly positions: readonly RotaryPosition[]
 			readonly sequence: SequenceEntry[]
 			readonly history: number[]
+			readonly held: number[]
 			readonly sampler?: SamplerInterface
 			readonly mask?: MaskInterface
 			maskState?: MaskState
@@ -972,10 +973,11 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		return true
 	}
 
-	// Reports whether any waiting or active request awaits a token or logit result.
+	// Reports whether a step can progress: an active request awaits a result, or a waiting one has a free slot.
 	#hasDemand(): boolean {
 		const waitingDemand =
 			this.#fences.size === 0 &&
+			this.#active.size < this.#slots &&
 			this.#waiting.some((job) => job.mode === 'predict' || job.waiters.length > 0)
 		if (waitingDemand) return true
 		for (const active of this.#active.values()) {
@@ -1107,187 +1109,200 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			})
 			prefillRows += slice.rows
 		}
-		const usedRows = decodeRows + prefillRows
-		if (packed.length === 0) {
+		// Masks run before any page is prepared, so a job one of them ends holds no prepared page.
+		const bitsets = new Map<number, { readonly masked: boolean; readonly bitset?: Uint32Array }>()
+		for (const { active } of packed) {
+			if (!this.#holds(active) || active.mask === undefined || active.maskState === undefined) {
+				continue
+			}
+			const read = this.#bitsetMaskSafe(active.mask, active.maskState)
+			if (!this.#holds(active)) continue
+			if (!read.ok) {
+				active.cleanup()
+				this.#rejectPending(active, read.error)
+				this.#releaseSlot(active.slot)
+				continue
+			}
+			bitsets.set(active.id, read)
+		}
+		const live = packed.filter((item) => this.#holds(item.active))
+		if (live.length === 0) {
 			this.#notifyDrained()
 			return 0
 		}
-		const selectCapable = isSelectForward(this.#forward)
-		const spans: BatchSpan[] = packed.map((item) => {
-			const pages = this.#preparePages(item.active.pages, item.past, item.rows)
-			const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
-			// Both forwards may mutate `span.delta` (the CPU forward ignores `writeback`), so mark dirty first.
-			if (this.#hybrid) this.#deltaZeroed[item.active.slot] = 0
-			// Past a caller's prefix boundary, a hybrid prompt keeps no prefix node, so its rows stay on
-			// the device; before it, the radix pages must hold their rows on the host.
-			const writeback =
-				!this.#hybrid ||
-				(this.#prefixCap > 0 &&
-					item.past < item.active.promptRows &&
-					item.past < (item.active.boundary ?? item.active.promptRows))
-			const masked =
-				item.active.mask !== undefined &&
-				item.active.maskState !== undefined &&
-				!item.active.maskState.free
-			const bitset =
-				masked && item.active.mask !== undefined && item.active.maskState !== undefined
-					? item.active.mask.bitset?.(item.active.maskState, this.#architecture.vocabulary)
-					: undefined
-			// A span's selection carries no bias or penalty, so a sampler with either reads full logits.
-			const adjustment = resolveSelectAdjustment(
-				item.active.sampler instanceof Sampler ? item.active.sampler.options : undefined,
-			)
-			const selection =
-				selectCapable &&
-				item.readout &&
-				item.active.mode === 'generate' &&
-				(!masked || bitset !== undefined) &&
-				adjustment.bias === undefined &&
-				adjustment.penalty === undefined
-					? item.active.sampler === undefined
-						? 1
-						: item.active.sampler instanceof Sampler
-							? item.active.sampler.limit
-							: undefined
-					: undefined
-			return {
-				entries: item.entries,
-				past: item.past,
-				positions: item.positions,
-				pages,
-				...(delta === undefined ? {} : { delta }),
-				readout: item.readout,
-				...(writeback ? {} : { writeback: false }),
-				...(selection === undefined ? {} : { selection }),
-				...(selection !== undefined && bitset !== undefined ? { bitset } : {}),
-			}
-		})
-		this.#inBatch = true
-		const outcome = await this.#forward
-			.batch({
+		const usedRows = live.reduce((sum, item) => sum + item.rows, 0)
+		const decodes = live.some((item) => item.active.state.phase === 'decoding')
+		const prefills = live.some((item) => item.active.state.phase === 'prefilling')
+		try {
+			const selectCapable = isSelectForward(this.#forward)
+			const spans: BatchSpan[] = live.map((item) => {
+				const pages = this.#preparePages(item.active.pages, item.past, item.rows)
+				const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
+				// Both forwards may mutate `span.delta` (the CPU forward ignores `writeback`), so mark dirty first.
+				if (this.#hybrid) this.#deltaZeroed[item.active.slot] = 0
+				// Past a caller's prefix boundary, a hybrid prompt keeps no prefix node, so its rows stay on
+				// the device; before it, the radix pages must hold their rows on the host.
+				const writeback =
+					!this.#hybrid ||
+					(this.#prefixCap > 0 &&
+						item.past < item.active.promptRows &&
+						item.past < (item.active.boundary ?? item.active.promptRows))
+				const { masked, bitset } = bitsets.get(item.active.id) ?? { masked: false }
+				// A span's selection carries no bias or penalty, so a sampler with either reads full logits.
+				const adjustment = resolveSelectAdjustment(
+					item.active.sampler instanceof Sampler ? item.active.sampler.options : undefined,
+				)
+				const selection =
+					selectCapable &&
+					item.readout &&
+					item.active.mode === 'generate' &&
+					(!masked || bitset !== undefined) &&
+					adjustment.bias === undefined &&
+					adjustment.penalty === undefined
+						? item.active.sampler === undefined
+							? 1
+							: item.active.sampler instanceof Sampler
+								? item.active.sampler.limit
+								: undefined
+						: undefined
+				return {
+					entries: item.entries,
+					past: item.past,
+					positions: item.positions,
+					pages,
+					...(delta === undefined ? {} : { delta }),
+					readout: item.readout,
+					...(writeback ? {} : { writeback: false }),
+					...(selection === undefined ? {} : { selection }),
+					...(selection !== undefined && bitset !== undefined ? { bitset } : {}),
+				}
+			})
+			this.#inBatch = true
+			const result = await this.#forward.batch({
 				spans,
 				check: () => this.#check(signal, 'The batch step'),
 			})
-			.then((value) => ({ ok: true as const, value }))
-			.catch((error: unknown) => ({ ok: false as const, error }))
-		this.#inBatch = false
-		if (!outcome.ok) {
-			this.#purgeAborted()
-			if (!this.#destroyed) {
-				for (const item of packed) {
-					if (!this.#aborted.has(item.active.id)) {
-						this.#rejectPending(item.active, outcome.error)
-						this.#releaseSlot(item.active.slot)
-					}
-				}
-			}
-			this.#notifyDrained()
-			throw outcome.error
-		}
-		const logitsList = outcome.value.logits
-		const selectionsList = outcome.value.selections
-		let readoutCursor = 0
-		for (let index = 0; index < packed.length; index += 1) {
-			const item = packed[index]
-			if (item === undefined) continue
-			const logits = item.readout ? logitsList[readoutCursor] : undefined
-			const selection = item.readout ? selectionsList?.[readoutCursor] : undefined
-			if (item.readout) readoutCursor += 1
-			if (this.#aborted.has(item.active.id) || this.#destroyed) {
-				this.#releaseSlot(item.active.slot)
-				continue
-			}
-			const prevProcessed = item.active.progress[0] ?? 0
-			const nextProcessed = prevProcessed + item.rows
-			item.active.progress[0] = nextProcessed
-			this.#cachePrefixBlocks(item.active, prevProcessed, nextProcessed)
-			const prefillTotal = item.active.promptRows + (item.active.progress[1] ?? 0)
-			if (
-				item.active.state.phase === 'prefilling' &&
-				nextProcessed === item.active.promptRows &&
-				prefillTotal > item.active.promptRows
-			) {
-				this.#active.set(item.active.slot, {
-					...item.active,
-					state: { phase: 'decoding' },
-				})
-			}
-			if (!item.readout) continue
-			if (logits === undefined) {
-				this.#rejectPending(
-					item.active,
-					new InferError('The batch forward returned fewer logit rows than requested readouts.', {
-						code: 'THREAD',
-					}),
-				)
-				this.#releaseSlot(item.active.slot)
-				continue
-			}
-			if (item.active.mode === 'predict') {
-				item.active.cleanup()
-				item.active.predict?.resolve(logits)
-				this.#releaseSlot(item.active.slot)
-				continue
-			}
-			const drawn =
-				selection !== undefined
-					? this.#selectSafe(selection, item.active.sampler)
-					: this.#drawSafe(
-							logits,
-							item.active.history,
-							item.active.sampler,
-							item.active.mask,
-							item.active.maskState,
-						)
-			if (!drawn.ok) {
-				item.active.cleanup()
-				this.#rejectPending(item.active, drawn.error)
-				this.#releaseSlot(item.active.slot)
-				continue
-			}
-			const token = drawn.token
-			if (item.active.mask !== undefined && item.active.maskState !== undefined) {
-				const advanced = this.#advanceMaskSafe(item.active.mask, item.active.maskState, token)
-				if (!advanced.ok) {
-					item.active.cleanup()
-					this.#rejectPending(item.active, advanced.error)
+			this.#inBatch = false
+			const logitsList = result.logits
+			const selectionsList = result.selections
+			const readouts = live.filter((item) => item.readout)
+			for (const item of live) {
+				const cursor = readouts.indexOf(item)
+				const logits = item.readout ? logitsList[cursor] : undefined
+				const selection = item.readout ? selectionsList?.[cursor] : undefined
+				if (!this.#holds(item.active)) {
 					this.#releaseSlot(item.active.slot)
 					continue
 				}
-				item.active.maskState = advanced.state
+				const prevProcessed = item.active.progress[0] ?? 0
+				const nextProcessed = prevProcessed + item.rows
+				item.active.progress[0] = nextProcessed
+				this.#cachePrefixBlocks(item.active, prevProcessed, nextProcessed)
+				if (!this.#holds(item.active)) continue
+				if (nextProcessed >= item.active.promptRows && !this.#releaseHeld(item.active)) continue
+				const prefillTotal = item.active.promptRows + (item.active.progress[1] ?? 0)
+				if (
+					item.active.state.phase === 'prefilling' &&
+					nextProcessed === item.active.promptRows &&
+					prefillTotal > item.active.promptRows
+				) {
+					this.#active.set(item.active.slot, {
+						...item.active,
+						state: { phase: 'decoding' },
+					})
+				}
+				if (!item.readout) continue
+				if (logits === undefined) {
+					item.active.cleanup()
+					this.#rejectPending(
+						item.active,
+						new InferError('The batch forward returned fewer logit rows than requested readouts.', {
+							code: 'THREAD',
+						}),
+					)
+					this.#releaseSlot(item.active.slot)
+					continue
+				}
+				if (item.active.mode === 'predict') {
+					item.active.cleanup()
+					item.active.predict?.resolve(logits)
+					this.#releaseSlot(item.active.slot)
+					continue
+				}
+				const drawn =
+					selection !== undefined
+						? this.#selectSafe(selection, item.active.sampler)
+						: this.#drawSafe(
+								logits,
+								item.active.history,
+								item.active.sampler,
+								item.active.mask,
+								item.active.maskState,
+							)
+				if (!this.#holds(item.active)) continue
+				if (!drawn.ok) {
+					item.active.cleanup()
+					this.#rejectPending(item.active, drawn.error)
+					this.#releaseSlot(item.active.slot)
+					continue
+				}
+				const token = drawn.token
+				if (item.active.mask !== undefined && item.active.maskState !== undefined) {
+					const advanced = this.#advanceMaskSafe(item.active.mask, item.active.maskState, token)
+					if (!this.#holds(item.active)) continue
+					if (!advanced.ok) {
+						item.active.cleanup()
+						this.#rejectPending(item.active, advanced.error)
+						this.#releaseSlot(item.active.slot)
+						continue
+					}
+					item.active.maskState = advanced.state
+				}
+				if (this.#tokenizer.ends.includes(token)) {
+					item.active.cleanup()
+					this.#deliver(item.active, { done: true, result: { reason: 'end' } })
+					this.#releaseSlot(item.active.slot)
+					continue
+				}
+				item.active.sequence.push(token)
+				item.active.history.push(token)
+				const generated = (item.active.progress[1] ?? 0) + 1
+				item.active.progress[1] = generated
+				this.#emitter.emit('token', item.active.slot, token, false)
+				if (!this.#holds(item.active)) continue
+				this.#deliver(item.active, { done: false, token })
+				const totalRows = item.active.promptRows + generated
+				const reachedLimit = generated >= item.active.maxTokens
+				const reachedContext = totalRows >= this.#limit
+				if (reachedLimit || reachedContext) {
+					const reason: GenerationReason = reachedContext ? 'context' : 'limit'
+					item.active.cleanup()
+					this.#deliver(item.active, { done: true, result: { reason } })
+					this.#releaseSlot(item.active.slot)
+					continue
+				}
+				if (item.active.state.phase !== 'decoding') {
+					this.#active.set(item.active.slot, {
+						...item.active,
+						state: { phase: 'decoding' },
+					})
+				}
 			}
-			if (this.#tokenizer.ends.includes(token)) {
-				item.active.cleanup()
-				this.#deliver(item.active, { done: true, result: { reason: 'end' } })
-				this.#releaseSlot(item.active.slot)
-				continue
+		} catch (error) {
+			this.#inBatch = false
+			this.#purgeAborted()
+			for (const { active } of live) {
+				if (!this.#holds(active)) continue
+				active.cleanup()
+				this.#rejectPending(active, error)
+				this.#releaseSlot(active.slot)
 			}
-			item.active.sequence.push(token)
-			item.active.history.push(token)
-			const generated = (item.active.progress[1] ?? 0) + 1
-			item.active.progress[1] = generated
-			this.#emitter.emit('token', item.active.slot, token)
-			this.#deliver(item.active, { done: false, token })
-			const totalRows = item.active.promptRows + generated
-			const reachedLimit = generated >= item.active.maxTokens
-			const reachedContext = totalRows >= this.#limit
-			if (reachedLimit || reachedContext) {
-				const reason: GenerationReason = reachedContext ? 'context' : 'limit'
-				item.active.cleanup()
-				this.#deliver(item.active, { done: true, result: { reason } })
-				this.#releaseSlot(item.active.slot)
-				continue
-			}
-			if (item.active.state.phase !== 'decoding') {
-				this.#active.set(item.active.slot, {
-					...item.active,
-					state: { phase: 'decoding' },
-				})
-			}
+			this.#notifyDrained()
+			throw error
 		}
 		this.#purgeAborted()
-		if (metered && decodeRows > 0) {
-			this.#emitter.emit('metric', prefillRows > 0 ? 'stall' : 'gap', performance.now() - begun)
+		if (metered && decodes) {
+			this.#emitter.emit('metric', prefills ? 'stall' : 'gap', performance.now() - begun)
 		}
 		this.#emitter.emit('step', usedRows, this.#active.size)
 		this.#notifyDrained()
@@ -1303,7 +1318,43 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 	}
 
-	// Emits deterministic forced tokens for active generate slots with demand before forward packing.
+	// Reports and delivers the forced ids held while the prompt was unread, emptying the list, and
+	// returns whether the job still runs, which a listener ends by aborting it.
+	#releaseHeld(active: {
+		readonly id: number
+		readonly slot: number
+		readonly held: number[]
+		readonly queue: Array<
+			| { readonly done: false; readonly token: number }
+			| { readonly done: true; readonly result: GenerationResult }
+			| { readonly done: true; readonly error: unknown }
+		>
+		readonly waiters: Array<
+			PromiseWithResolvers<
+				| { readonly done: false; readonly token: number }
+				| { readonly done: true; readonly result: GenerationResult }
+			>
+		>
+	}): boolean {
+		for (const token of active.held.splice(0)) {
+			this.#emitter.emit('token', active.slot, token, true)
+			if (!this.#holds(active)) return false
+			this.#deliver(active, { done: false, token })
+		}
+		return this.#holds(active)
+	}
+
+	// Checks that a job still runs: caller code that aborts it empties its slot at once.
+	#holds(active: { readonly id: number; readonly slot: number }): boolean {
+		return (
+			!this.#destroyed &&
+			!this.#aborted.has(active.id) &&
+			this.#active.get(active.slot)?.id === active.id
+		)
+	}
+
+	// Appends deterministic forced tokens to active generate slots with demand before forward packing,
+	// delivering each at once after the prompt is read and holding it before.
 	#drainForced(explicit: boolean): void {
 		for (const active of Array.from(this.#active.values())) {
 			if (this.#destroyed) return
@@ -1311,12 +1362,11 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			if (!explicit && active.waiters.length === 0) continue
 			if (active.mask === undefined || active.maskState === undefined) continue
 			for (let step = 0; step < this.#limit; step += 1) {
-				if (this.#destroyed || this.#aborted.has(active.id) || !this.#active.has(active.slot)) {
-					break
-				}
+				if (!this.#holds(active)) break
 				const generatedBefore = active.progress[1] ?? 0
 				const totalBefore = active.promptRows + generatedBefore
 				if (generatedBefore >= active.maxTokens || totalBefore >= this.#limit) {
+					if (!this.#releaseHeld(active)) break
 					const reason: GenerationReason = totalBefore >= this.#limit ? 'context' : 'limit'
 					active.cleanup()
 					this.#deliver(active, { done: true, result: { reason } })
@@ -1324,6 +1374,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					break
 				}
 				const forcedResult = this.#forceMaskSafe(active.mask, active.maskState)
+				if (!this.#holds(active)) break
 				if (!forcedResult.ok) {
 					active.cleanup()
 					this.#rejectPending(active, forcedResult.error)
@@ -1333,12 +1384,11 @@ export class BatchScheduler implements BatchSchedulerInterface {
 				const forced = forcedResult.tokens
 				if (forced === undefined || forced.length === 0) break
 				for (let index = 0; index < forced.length; index += 1) {
-					if (this.#destroyed || this.#aborted.has(active.id) || !this.#active.has(active.slot)) {
-						break
-					}
+					if (!this.#holds(active)) break
 					const currentGenerated = active.progress[1] ?? 0
 					const currentTotal = active.promptRows + currentGenerated
 					if (currentGenerated >= active.maxTokens || currentTotal >= this.#limit) {
+						if (!this.#releaseHeld(active)) break
 						const reason: GenerationReason = currentTotal >= this.#limit ? 'context' : 'limit'
 						active.cleanup()
 						this.#deliver(active, { done: true, result: { reason } })
@@ -1360,6 +1410,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 						break
 					}
 					const advanced = this.#advanceMaskSafe(active.mask, active.maskState, token)
+					if (!this.#holds(active)) break
 					if (!advanced.ok) {
 						active.cleanup()
 						this.#rejectPending(active, advanced.error)
@@ -1368,6 +1419,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					}
 					active.maskState = advanced.state
 					if (this.#tokenizer.ends.includes(token)) {
+						if (!this.#releaseHeld(active)) break
 						active.cleanup()
 						this.#deliver(active, { done: true, result: { reason: 'end' } })
 						this.#releaseSlot(active.slot)
@@ -1377,13 +1429,11 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					active.history.push(token)
 					const generated = currentGenerated + 1
 					active.progress[1] = generated
-					this.#emitter.emit('token', active.slot, token)
-					if (this.#destroyed || this.#aborted.has(active.id) || !this.#active.has(active.slot)) {
-						break
-					}
-					this.#deliver(active, { done: false, token })
+					active.held.push(token)
+					if ((active.progress[0] ?? 0) >= active.promptRows && !this.#releaseHeld(active)) break
 					const totalRows = active.promptRows + generated
 					if (generated >= active.maxTokens || totalRows >= this.#limit) {
+						if (!this.#releaseHeld(active)) break
 						const reason: GenerationReason = totalRows >= this.#limit ? 'context' : 'limit'
 						active.cleanup()
 						this.#deliver(active, { done: true, result: { reason } })
@@ -1395,29 +1445,14 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		}
 	}
 
-	// Admits waiting FIFO requests into free slots while not fenced behind an `adapt()` drain.
+	// Admits waiting FIFO requests into free slots while not fenced behind an `adapt()` drain. A request
+	// takes its slot before its mask runs, so an abort, a destroy, or a fence from the mask reaches it.
 	#admitWaiting(): void {
-		if (this.#fences.size > 0 || this.#destroyed) return
-		for (let slot = 0; slot < this.#slots && this.#waiting.length > 0; slot += 1) {
-			if (this.#active.has(slot)) continue
-			while (this.#waiting.length > 0) {
+		for (let slot = 0; slot < this.#slots; slot += 1) {
+			while (!this.#active.has(slot)) {
+				if (this.#fences.size > 0 || this.#destroyed) return
 				const next = this.#waiting.shift()
-				if (next === undefined) break
-				if (this.#aborted.has(next.id)) {
-					next.cleanup()
-					continue
-				}
-				const cleared = next.mask === undefined ? undefined : this.#clearMaskSafe(next.mask)
-				if (cleared !== undefined && !cleared.ok) {
-					next.cleanup()
-					this.#rejectPending(next, cleared.error)
-					continue
-				}
-				const matched = this.#matchPrefix(next.prompt, next.promptRows, slot)
-				const progress = new Int32Array(3)
-				progress[0] = matched.rows
-				progress[1] = 0
-				progress[2] = Math.floor(matched.rows / this.#block)
+				if (next === undefined) return
 				const history = next.prompt.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
 				this.#active.set(slot, {
 					id: next.id,
@@ -1428,10 +1463,9 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					positions: next.positions,
 					sequence: Array.from(next.prompt),
 					history,
+					held: [],
 					...(next.sampler === undefined ? {} : { sampler: next.sampler }),
-					...(next.mask === undefined || cleared === undefined
-						? {}
-						: { mask: next.mask, maskState: cleared.state }),
+					...(next.mask === undefined ? {} : { mask: next.mask }),
 					maxTokens: next.maxTokens,
 					...(next.boundary === undefined ? {} : { boundary: next.boundary }),
 					...(next.signal === undefined ? {} : { signal: next.signal }),
@@ -1439,12 +1473,29 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					...(next.predict === undefined ? {} : { predict: next.predict }),
 					queue: next.queue,
 					waiters: next.waiters,
-					pages: matched.pages,
-					prefixHashes: matched.prefixHashes,
-					progress,
+					pages: [],
+					prefixHashes: [],
+					progress: new Int32Array(3),
 					state: { phase: 'prefilling' },
 				})
-				break
+				const active = this.#active.get(slot)
+				if (active === undefined) return
+				if (active.mask !== undefined) {
+					const cleared = this.#clearMaskSafe(active.mask)
+					if (!this.#holds(active)) continue
+					if (!cleared.ok) {
+						active.cleanup()
+						this.#rejectPending(active, cleared.error)
+						this.#releaseSlot(slot)
+						continue
+					}
+					active.maskState = cleared.state
+				}
+				const matched = this.#matchPrefix(active.prompt, active.promptRows, slot)
+				active.pages.push(...matched.pages)
+				active.prefixHashes.push(...matched.prefixHashes)
+				active.progress[0] = matched.rows
+				active.progress[2] = Math.floor(matched.rows / this.#block)
 			}
 		}
 	}
@@ -1575,6 +1626,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	// `DeltaState` snapshot there.
 	#cachePrefixBlocks(
 		active: {
+			readonly id: number
 			readonly slot: number
 			readonly prompt: readonly SequenceEntry[]
 			readonly promptRows: number
@@ -1630,6 +1682,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					snapshot?.delta,
 					snapshot?.backing,
 				)
+				if (!this.#holds(active)) return
 			}
 			priorHash = hash
 		}
@@ -1921,6 +1974,7 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		this.#active.delete(slot)
 		this.#aborted.delete(active.id)
 		for (const pageId of active.pages) this.#releasePage(pageId)
+		if (this.#waiting.length > 0) this.#scheduleDrive()
 	}
 
 	// Zeroes an exclusive hybrid `DeltaState` slot once per dirty period; fresh and zeroed slots return early.
@@ -2106,7 +2160,24 @@ export class BatchScheduler implements BatchSchedulerInterface {
 		| { readonly ok: false; readonly error: unknown } {
 		if (mask.force === undefined) return { ok: true, tokens: undefined }
 		try {
-			return { ok: true, tokens: mask.force(state) }
+			const tokens = mask.force(state)
+			return { ok: true, tokens: tokens === undefined ? undefined : Array.from(tokens) }
+		} catch (error) {
+			return { ok: false, error }
+		}
+	}
+
+	// Reads safely whether a mask state constrains the next token, and its bitset when it does.
+	#bitsetMaskSafe(
+		mask: MaskInterface,
+		state: MaskState,
+	):
+		| { readonly ok: true; readonly masked: boolean; readonly bitset?: Uint32Array }
+		| { readonly ok: false; readonly error: unknown } {
+		try {
+			if (state.free) return { ok: true, masked: false }
+			const bitset = mask.bitset?.(state, this.#architecture.vocabulary)
+			return { ok: true, masked: true, ...(bitset === undefined ? {} : { bitset }) }
 		} catch (error) {
 			return { ok: false, error }
 		}

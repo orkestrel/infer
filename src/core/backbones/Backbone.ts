@@ -13,6 +13,7 @@ import type {
 	DeltaSnapshot,
 	DeltaSnapshotFormat,
 	DeltaState,
+	DeviceReading,
 	Digest,
 	DrafterInterface,
 	DrafterResult,
@@ -555,6 +556,10 @@ export class Backbone implements BackboneInterface {
 		return this.#patch
 	}
 
+	get device(): DeviceReading | undefined {
+		return this.#forward.device
+	}
+
 	/**
 	 * Binds, rescales, or clears the active LoRA adapter on this backbone, serialized behind in-flight
 	 * forwards, clearing cached KV/delta/parked slots whenever `(adapter?.digest, scale)` changes.
@@ -800,7 +805,7 @@ export class Backbone implements BackboneInterface {
 			throw new InferError('A masked generation runs without a drafter.', { code: 'UNSUPPORTED' })
 		}
 		const maskState: { current: MaskState | undefined } = { current: mask?.clear() }
-		// Holds the generation's start, its last token's time, and its token count; a local, since
+		// Holds the generation's start, its last drawn token's time, and its drawn count; a local, since
 		// concurrent generations interleave.
 		const clock =
 			this.#emitter.count('metric') > 0 ? Float64Array.of(performance.now(), 0, 0) : undefined
@@ -855,13 +860,21 @@ export class Backbone implements BackboneInterface {
 		// The sampler's history: the prompt's token ids and every token drawn, which a shift keeps.
 		const history = Array.from(tokens)
 		const total = tokens.length + (options.limit ?? Number.POSITIVE_INFINITY)
+		// The ids the mask forces before a forward reads the prompt; that forward's return releases them.
+		const held: number[] = []
 		for (;;) {
 			const forced = maskState.current === undefined ? undefined : mask?.force?.(maskState.current)
 			if (forced !== undefined && forced.length > 0) {
 				for (let index = 0; index < forced.length; index += 1) {
 					const fullNow = sequence.length >= room
-					if (fullNow && shift === undefined) return { reason: 'context' }
-					if (history.length >= total) return { reason: 'limit' }
+					if (fullNow && shift === undefined) {
+						yield* this.#release(held, signal)
+						return { reason: 'context' }
+					}
+					if (history.length >= total) {
+						yield* this.#release(held, signal)
+						return { reason: 'limit' }
+					}
 					if (fullNow) {
 						const keep = Math.max(0, Math.min(limit - 4, shift?.keep ?? 0))
 						const left = sequence.length - 1 - keep
@@ -869,7 +882,10 @@ export class Backbone implements BackboneInterface {
 							Math.max(0, shift?.discard ?? Math.floor(left / 2)),
 							Math.max(0, left - 1),
 						)
-						if (discard === 0) return { reason: 'context' }
+						if (discard === 0) {
+							yield* this.#release(held, signal)
+							return { reason: 'context' }
+						}
 						await this.#track(
 							this.#shift(Array.from(this.#forwards), sequence, keep, discard, signal, slot),
 						)
@@ -886,19 +902,33 @@ export class Backbone implements BackboneInterface {
 					if (mask !== undefined && maskState.current !== undefined) {
 						maskState.current = mask.advance(maskState.current, token)
 					}
-					if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
+					if (this.#tokenizer.ends.includes(token)) {
+						yield* this.#release(held, signal)
+						return { reason: 'end' }
+					}
+					// Every id generated so far is held only until the first forward returns.
+					const opening = held.length === history.length - tokens.length
 					sequence.push(token)
 					history.push(token)
-					this.#emitter.emit('token', token)
-					if (clock !== undefined) this.#mark(clock)
+					if (opening) {
+						held.push(token)
+						continue
+					}
+					this.#emitter.emit('token', token, true)
 					yield token
 					this.#check(signal, 'The generation')
 				}
 				continue
 			}
 			const full = sequence.length >= room
-			if (full && shift === undefined) return { reason: 'context' }
-			if (history.length >= total) return { reason: 'limit' }
+			if (full && shift === undefined) {
+				yield* this.#release(held, signal)
+				return { reason: 'context' }
+			}
+			if (history.length >= total) {
+				yield* this.#release(held, signal)
+				return { reason: 'limit' }
+			}
 			if (full) {
 				// As llama.cpp's `pre_decode` shifts: the cache holds every row but the last token's.
 				const keep = Math.max(0, Math.min(limit - 4, shift?.keep ?? 0))
@@ -907,7 +937,10 @@ export class Backbone implements BackboneInterface {
 					Math.max(0, shift?.discard ?? Math.floor(left / 2)),
 					Math.max(0, left - 1),
 				)
-				if (discard === 0) return { reason: 'context' }
+				if (discard === 0) {
+					yield* this.#release(held, signal)
+					return { reason: 'context' }
+				}
 				await this.#track(
 					this.#shift(Array.from(this.#forwards), sequence, keep, discard, signal, slot),
 				)
@@ -962,6 +995,7 @@ export class Backbone implements BackboneInterface {
 				const advanced = await this.#track(
 					this.#advanceTokens(Array.from(this.#forwards), entries, advanceCount, signal, slot),
 				)
+				yield* this.#release(held, signal)
 				for (let idx = 0; idx < advanced.ids.length; idx += 1) {
 					if (idx > 0 && this.#epoch !== generationEpoch) break
 					const token =
@@ -992,7 +1026,7 @@ export class Backbone implements BackboneInterface {
 					}
 					sequence.push(token)
 					history.push(token)
-					this.#emitter.emit('token', token)
+					this.#emitter.emit('token', token, false)
 					if (clock !== undefined) this.#mark(clock)
 					yield token
 					this.#check(signal, 'The generation')
@@ -1013,32 +1047,38 @@ export class Backbone implements BackboneInterface {
 				}
 				continue
 			}
-			const token =
-				pickLimit !== undefined
-					? await this.#pick(
-							Array.from(this.#forwards),
-							entries,
-							pickLimit,
-							adjustment,
-							sampler,
-							signal,
-							slot,
-							maskBitset,
+			const read =
+				pickLimit === undefined
+					? await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot))
+					: await this.#track(
+							this.#selectTop(
+								Array.from(this.#forwards),
+								entries,
+								pickLimit,
+								adjustment,
+								signal,
+								slot,
+								maskBitset,
+							),
 						)
-					: this.#drawMasked(
-							await this.#track(this.#predict(Array.from(this.#forwards), entries, signal, slot)),
+			yield* this.#release(held, signal)
+			const token =
+				read instanceof Float32Array
+					? this.#drawMasked(
+							read,
 							history,
 							sampler,
 							masked ? mask : undefined,
 							masked ? maskState.current : undefined,
 						)
+					: this.#pick(read, sampler)
 			if (mask !== undefined && maskState.current !== undefined) {
 				maskState.current = mask.advance(maskState.current, token)
 			}
 			if (this.#tokenizer.ends.includes(token)) return { reason: 'end' }
 			sequence.push(token)
 			history.push(token)
-			this.#emitter.emit('token', token)
+			this.#emitter.emit('token', token, false)
 			if (clock !== undefined) this.#mark(clock)
 			yield token
 			this.#check(signal, 'The generation')
@@ -1631,7 +1671,7 @@ export class Backbone implements BackboneInterface {
 			if (this.#tokenizer.ends.includes(token)) return 'end'
 			sequence.push(token)
 			states.push(rows[index] ?? new Float32Array())
-			this.#emitter.emit('token', token)
+			this.#emitter.emit('token', token, false)
 			if (clock !== undefined) this.#mark(clock)
 			yield token
 			this.#check(signal, 'The generation')
@@ -1640,8 +1680,19 @@ export class Backbone implements BackboneInterface {
 		return undefined
 	}
 
-	// Reports a yielded token's time to a `metric` listener: `first` since the generation began for its
-	// first token, `decode` since the token before for every later one, and moves the clock on.
+	// Reports and yields the forced ids held while the prompt was unread, emptying the list, so a
+	// consumer reads no token before the pass whose cost it carries.
+	async *#release(held: number[], signal: AbortSignal | undefined): AsyncGenerator<number, void> {
+		for (const token of held.splice(0)) {
+			this.#emitter.emit('token', token, true)
+			yield token
+			this.#check(signal, 'The generation')
+		}
+	}
+
+	// Reports a drawn token's time to a `metric` listener: `first` since the generation began for its
+	// first drawn token, `decode` since the drawn token before for every later one, and moves the
+	// clock on.
 	#mark(clock: Float64Array): void {
 		const now = performance.now()
 		const count = clock[2] ?? 0
@@ -2641,21 +2692,9 @@ export class Backbone implements BackboneInterface {
 		return this.#forward.embed({ tokens, depth, check: () => this.#check(signal) })
 	}
 
-	// Runs every block over the rows the slot a key names does not hold, selects top-k candidates on
-	// the device, and draws one token id without reading back the full vocabulary.
-	async #pick(
-		prior: ReadonlyArray<Promise<unknown>>,
-		sequence: readonly SequenceEntry[],
-		limit: number,
-		adjustment: Pick<SelectCommand, 'bias' | 'penalty'>,
-		sampler: SamplerInterface | undefined,
-		signal: AbortSignal | undefined,
-		key: string | undefined,
-		bitset?: Uint32Array,
-	): Promise<number> {
-		const top = await this.#track(
-			this.#selectTop(prior, sequence, limit, adjustment, signal, key, bitset),
-		)
+	// Draws one token id from the candidates a device-side selection read, refusing a draw outside
+	// the vocabulary.
+	#pick(top: SelectResult, sampler: SamplerInterface | undefined): number {
 		const { vocabulary } = this.#context.architecture
 		const token =
 			sampler !== undefined && typeof sampler.select === 'function'

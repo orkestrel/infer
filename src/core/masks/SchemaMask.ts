@@ -52,6 +52,11 @@ import { isPositiveInteger, isSchemaGrammar, isSchemaMaskState } from '../valida
  * states admit `tokenizer.ends` and mask trailing non-end tokens. Construction refuses an invalid
  * grammar or non-positive vocabulary size with the `ARGUMENT` code.
  *
+ * An object holds its declared keys in the grammar's order. A required key cannot be left out, an
+ * optional key can be left out in its place and cannot follow a later key, and a key that
+ * `additionalProperties` admits follows every declared key. While a declared required key is due, a
+ * declared key takes its plain `JSON.stringify` spelling.
+ *
  * `SchemaMask` is stateless (`clear()` returns an immutable initial state), so callers enforcing
  * fixed schemas across requests can pre-compile and reuse one `SchemaMask` instance rather than
  * constructing per request. Vocabulary indices, lazy string primitive bitsets, and resolved bitmask
@@ -1438,7 +1443,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (byte === 0x7d && allRequired) {
 				results.push(rest)
 			}
-			results.push(...this.#startObjectKey(rest, frame, properties, additional, byte))
+			results.push(...this.#startObjectKey(rest, frame, properties, required, additional, byte))
 			return results
 		}
 		if (frame.stage === 'colon') {
@@ -1460,14 +1465,30 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		if (frame.stage === 'after') {
 			if (byte === 0x7d && allRequired) return [rest]
-			const canAddMore =
-				additional !== false || properties.some((prop) => !frame.seen.includes(prop.name))
-			if (byte === 0x2c && canAddMore) {
+			if (
+				byte === 0x2c &&
+				(additional !== false || this.#findKeys(properties, required, frame.seen)[0].length > 0)
+			) {
 				return [[...rest, { ...frame, stage: 'comma', spaces: 0 }]]
 			}
 			return []
 		}
-		return this.#startObjectKey(rest, frame, properties, additional, byte)
+		return this.#startObjectKey(rest, frame, properties, required, additional, byte)
+	}
+
+	// Finds the declared keys that can come next in the declared order: each key past the last one
+	// passed, up to the first required one, which `pending` reports.
+	#findKeys(
+		properties: ReadonlyArray<{ readonly name: string }>,
+		required: readonly string[],
+		seen: readonly string[],
+	): readonly [choices: readonly number[], pending: boolean] {
+		const start = properties.findLastIndex((prop) => seen.includes(prop.name)) + 1
+		const stop = properties.findIndex(
+			(prop, index) => index >= start && required.includes(prop.name),
+		)
+		const end = stop === -1 ? properties.length : stop + 1
+		return [Array.from({ length: end - start }, (_, index) => start + index), stop !== -1]
 	}
 
 	// Starts matching the next property key inside an object frame.
@@ -1475,13 +1496,12 @@ export class SchemaMask implements SchemaMaskInterface {
 		rest: readonly MaskFrame[],
 		frame: Extract<MaskFrame, { readonly phase: 'object' }>,
 		properties: ReadonlyArray<{ readonly name: string }>,
+		required: readonly string[],
 		additional: number | false,
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
-		if (additional === false) {
-			const choices = properties.flatMap((prop, index) =>
-				frame.seen.includes(prop.name) ? [] : [index],
-			)
+		const [choices, pending] = this.#findKeys(properties, required, frame.seen)
+		if (additional === false || pending) {
 			if (choices.length === 0) return []
 			return this.#stepKey([...rest, frame], frame.node, 0, choices, byte)
 		}
@@ -1503,7 +1523,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		]
 	}
 
-	// Steps a closed-schema object property key literal match.
+	// Steps a literal match over the declared property keys that can come next.
 	#stepKey(
 		rest: readonly MaskFrame[],
 		nodeIndex: number,
@@ -1606,17 +1626,23 @@ export class SchemaMask implements SchemaMaskInterface {
 			const parsed = parseJSON(`"${decoded}"`)
 			if (typeof parsed !== 'string') return []
 			const rawNode = frame.node === -1 ? undefined : this.#grammar.nodes[frame.node]
-			const prop =
-				rawNode !== undefined && rawNode.form === 'object'
-					? rawNode.properties.find((entry) => entry.name === parsed)
-					: undefined
+			if (rawNode?.form === 'object' && rawNode.refused?.includes(parsed) === true) return []
+			const properties =
+				rawNode !== undefined && rawNode.form === 'object' ? rawNode.properties : []
 			const required = rawNode !== undefined && rawNode.form === 'object' ? rawNode.required : []
 			const additional =
 				rawNode !== undefined && rawNode.form === 'object' ? rawNode.additional : -1
+			const [choices] = this.#findKeys(properties, required, parent.seen)
+			const index = properties.findIndex((entry) => entry.name === parsed)
+			if (index !== -1 && !choices.includes(index)) return []
+			const prop = properties[index]
 			const active = prop !== undefined ? prop.node : additional === false ? -1 : additional
 			const tracked = prop !== undefined || required.includes(parsed)
-			const seen =
-				tracked && !parent.seen.includes(parsed) ? [...parent.seen, parsed].toSorted() : parent.seen
+			// No declared key follows an undeclared one, so the last declared key counts as passed.
+			const passed = prop === undefined ? properties.slice(-1).map((entry) => entry.name) : []
+			const seen = Array.from(
+				new Set([...parent.seen, ...(tracked ? [parsed] : []), ...passed]),
+			).toSorted()
 			return [
 				[
 					...ancestors,
@@ -1893,30 +1919,17 @@ export class SchemaMask implements SchemaMaskInterface {
 				const allRequired = required.every((name) => top.seen.includes(name))
 				if (top.stage === 'colon') return Uint8Array.of(0x3a)
 				if (top.stage === 'beforeValue') return this.#forcedForValueNode(top.active ?? -1)
-				if (top.stage === 'open') {
-					if (additional === false) {
-						const unseen = properties.filter((prop) => !top.seen.includes(prop.name))
-						if (allRequired && unseen.length === 0) return Uint8Array.of(0x7d)
-						if (!allRequired && unseen.length > 0) {
-							return computeCommonPrefixBytes(unseen.map((prop) => prop.bytes))
-						}
-						return undefined
-					}
-					return allRequired ? undefined : Uint8Array.of(0x22)
+				const [choices, pending] = this.#findKeys(properties, required, top.seen)
+				const canAddMore = additional !== false || choices.length > 0
+				if (top.stage !== 'comma' && allRequired) {
+					return canAddMore ? undefined : Uint8Array.of(0x7d)
 				}
-				if (top.stage === 'comma') {
-					if (additional === false) {
-						const unseen = properties.filter((prop) => !top.seen.includes(prop.name))
-						if (unseen.length === 0) return undefined
-						return computeCommonPrefixBytes(unseen.map((prop) => prop.bytes))
-					}
-					return Uint8Array.of(0x22)
-				}
-				const canAddMore =
-					additional !== false || properties.some((prop) => !top.seen.includes(prop.name))
-				if (allRequired && !canAddMore) return Uint8Array.of(0x7d)
-				if (!allRequired && canAddMore) return Uint8Array.of(0x2c)
-				return undefined
+				if (!canAddMore) return undefined
+				if (top.stage === 'after') return Uint8Array.of(0x2c)
+				if (additional !== false && !pending) return Uint8Array.of(0x22)
+				return computeCommonPrefixBytes(
+					choices.flatMap((choice) => properties[choice]?.bytes ?? []),
+				)
 			}
 		}
 	}
