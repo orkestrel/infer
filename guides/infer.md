@@ -1844,6 +1844,12 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   from the `service:ollama` project's harness, which launches the pinned Chromium with
   `--force_high_performance_gpu` so that WebGPU takes the NVIDIA card rather than the integrated
   one. Which card a consumer's browser picks is outside infer.
+- **Two devices at the same time.** Two WebGPU devices that compute at the same time in one browser
+  can return wrong values with no error on some adapters. A raw WebGPU chain with no Infer code read
+  wrong in 91 of 828 rounds beside a second device on an Intel UHD 630 adapter (Direct3D 12,
+  Chrome 161, 2026-12-23), and in 0 of 828 on one device and with the two devices in turn. Infer
+  raises no error for it, because WebGPU reports none. Run the forwards of one page on one device,
+  or let one device compute at a time.
 - **An abort on the graphics half.** A submission the device holds can't stop partway, so an abort
   of an `embed`, a `predict`, a `select`, a `prefill`, a `verify`, a `score`, or a `batch` waits for
   at most `FORWARD_FLIGHT` submissions. On 2026-12-23, at the defaults, a stop

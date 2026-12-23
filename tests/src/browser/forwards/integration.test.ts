@@ -890,6 +890,28 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		},
 	)
 
+	it('rejects a load with DEVICE after a submission fails on a device that is not lost', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		const { device } = await openPassDevice()
+		const { buffers } = recordDevice(device)
+		const forward = new GraphicsForward(device, pickGraphicsForwardOptions(options))
+		onTestFinished(async () => {
+			await forward.destroy()
+			device.destroy()
+		})
+		const command = { sequence: ROWS, past: 0, check: stageNothing }
+		await forward.warmup()
+		await forward.predict(command)
+		const state = await forward.save({ rows: 2 })
+		// The constructor creates the state buffer first.
+		requireValue(buffers.calls[0]?.[0], 'the state buffer').destroy()
+		await expect(forward.predict(command)).rejects.toMatchObject({ code: 'DEVICE' })
+		const refusal: unknown = await forward.load({ state }).catch((error: unknown) => error)
+		expect(refusal).toMatchObject({ code: 'DEVICE' })
+		expect(refusal).not.toHaveProperty('context.lost')
+	})
+
 	it.for(['prefill', 'advance'] as const)(
 		'leaves no rejection unhandled when the device is lost under the last submission of a %s',
 		async (command) => {
@@ -6588,7 +6610,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 				strictOpened.device.destroy()
 				fastOpened.device.destroy()
 			})
-			await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+			await refGpu.warmup()
+			await fastGpu.warmup()
 
 			const arch = options.context.architecture
 			const attnCount = computeMixers(arch).filter((mixer) => mixer === 'attention').length
@@ -6620,34 +6643,32 @@ describe('PortForward', { timeout: 120_000 }, () => {
 				const len = promptLengths[idx] ?? 1
 				const entries = Array.from({ length: len }, (_, t) => ((t + idx * 5) % 23) + 1)
 				const pos: readonly RotaryPosition[] = entries.map((_, p) => [p, p, p])
-				await Promise.all([
-					refGpu.batch({
-						spans: [
-							{
-								entries,
-								past: 0,
-								positions: pos,
-								pages: [requireValue(refPages?.[idx], 'batch page')],
-								delta: requireValue(refDeltas?.[idx], 'delta state'),
-								readout: false,
-							},
-						],
-						check: stageNothing,
-					}),
-					fastGpu.batch({
-						spans: [
-							{
-								entries,
-								past: 0,
-								positions: pos,
-								pages: [requireValue(fastPages?.[idx], 'batch page')],
-								delta: requireValue(fastDeltas?.[idx], 'delta state'),
-								readout: false,
-							},
-						],
-						check: stageNothing,
-					}),
-				])
+				await refGpu.batch({
+					spans: [
+						{
+							entries,
+							past: 0,
+							positions: pos,
+							pages: [requireValue(refPages?.[idx], 'batch page')],
+							delta: requireValue(refDeltas?.[idx], 'delta state'),
+							readout: false,
+						},
+					],
+					check: stageNothing,
+				})
+				await fastGpu.batch({
+					spans: [
+						{
+							entries,
+							past: 0,
+							positions: pos,
+							pages: [requireValue(fastPages?.[idx], 'batch page')],
+							delta: requireValue(fastDeltas?.[idx], 'delta state'),
+							readout: false,
+						},
+					],
+					check: stageNothing,
+				})
 			}
 
 			// Single-token decode across B = 4 then B = 8 triggers attend.slotsDecode / slotsF16Decode.
@@ -6669,10 +6690,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 					delta: requireValue(fastDeltas?.[idx], 'decode delta'),
 					readout: true,
 				}))
-				const [refOut, fastOut] = await Promise.all([
-					refGpu.batch({ spans: refSpans, check: stageNothing }),
-					fastGpu.batch({ spans: fastSpans, check: stageNothing }),
-				])
+				const refOut = await refGpu.batch({ spans: refSpans, check: stageNothing })
+				const fastOut = await fastGpu.batch({ spans: fastSpans, check: stageNothing })
 				expect(fastOut.logits).toHaveLength(bSize)
 				for (let idx = 0; idx < bSize; idx += 1) {
 					const rLogit = requireValue(refOut.logits[idx], 'ref batch logits')
