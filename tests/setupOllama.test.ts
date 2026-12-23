@@ -1,4 +1,5 @@
 import { captureError } from '@orkestrel/test'
+import { isRunning } from '@orkestrel/test/server'
 import {
 	createBackbone,
 	createBatchScheduler,
@@ -15,6 +16,7 @@ import {
 } from './setup.js'
 import { createStudyGenerationFixture } from './setupStudy.js'
 import {
+	buildHarnessLaunch,
 	buildOllamaRequest,
 	buildPageCall,
 	callHarnessPage,
@@ -22,7 +24,10 @@ import {
 	computeTokenRate,
 	findUndecided,
 	HARNESS_CONTEXT,
+	HARNESS_DOCUMENT,
+	HARNESS_SANDBOX,
 	HARNESS_SMOKE_VARIABLE,
+	HARNESS_SWITCH,
 	HARNESS_WORKERS,
 	openHarnessPage,
 	readAgreementReplay,
@@ -62,6 +67,78 @@ describe('openHarnessPage', { timeout: 180_000 }, () => {
 		} finally {
 			await host.destroy()
 		}
+	})
+
+	it('serves the loaded, isolated document with no switch and leaves no browser process after destroy', async () => {
+		const host = await openHarnessPage({ switched: false, timeout: 120_000 })
+		try {
+			const reply = await host.page.send('Runtime.evaluate', {
+				expression:
+					'({ url: location.href, title: document.title, state: document.readyState, isolated: crossOriginIsolated })',
+				returnByValue: true,
+			})
+			expect(readPageReply(reply)).toStrictEqual({
+				url: `${host.origin}${HARNESS_DOCUMENT}`,
+				title: 'infer harness',
+				state: 'complete',
+				isolated: true,
+			})
+			expect(isRunning(host.pid)).toBe(true)
+		} finally {
+			await host.destroy()
+		}
+		expect(isRunning(host.pid)).toBe(false)
+	})
+})
+
+describe('buildHarnessLaunch', () => {
+	const resolved = {
+		launchOptions: { executablePath: '/browsers/chrome', args: ['--lang=en-GB', '--mute-audio'] },
+	}
+
+	it('keeps the executable and the resolver’s arguments with no switch', () => {
+		expect(buildHarnessLaunch(resolved, { switched: false, root: false })).toStrictEqual({
+			executable: '/browsers/chrome',
+			args: ['--lang=en-GB', '--mute-audio'],
+		})
+	})
+
+	it('appends the graphics switch after the resolver’s arguments only when switched', () => {
+		expect(buildHarnessLaunch(resolved, { switched: true, root: false }).args).toStrictEqual([
+			'--lang=en-GB',
+			'--mute-audio',
+			HARNESS_SWITCH,
+		])
+		expect(
+			buildHarnessLaunch(
+				{ launchOptions: { executablePath: '/browsers/chrome' } },
+				{ switched: false, root: false },
+			).args,
+		).toStrictEqual([])
+	})
+
+	it('adds the sandbox argument for root, and only when the resolver names none', () => {
+		expect(buildHarnessLaunch(resolved, { switched: true, root: true }).args).toStrictEqual([
+			'--lang=en-GB',
+			'--mute-audio',
+			HARNESS_SANDBOX,
+			HARNESS_SWITCH,
+		])
+		expect(
+			buildHarnessLaunch(
+				{ launchOptions: { executablePath: '/browsers/chrome', args: [HARNESS_SANDBOX] } },
+				{ switched: false, root: true },
+			).args,
+		).toStrictEqual([HARNESS_SANDBOX])
+	})
+
+	it.for([
+		['a channel', { launchOptions: { channel: 'chrome' } }],
+		['an endpoint', { connectOptions: { wsEndpoint: 'ws://127.0.0.1:9222/' } }],
+	] as const)('refuses %s, which the switch cannot reach', ([, options]) => {
+		expect(
+			captureError(() => buildHarnessLaunch(options, { switched: true, root: false })),
+		).toMatchObject({ message: expect.stringContaining('named a channel or an endpoint') })
 	})
 })
 

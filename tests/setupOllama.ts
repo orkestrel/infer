@@ -19,6 +19,7 @@ import type {
 	TokenSpan,
 	TokenizerInterface,
 } from '@src/core'
+import type { PlaywrightProviderOptions } from '@vitest/browser-playwright'
 import type { SpeedReading } from './setup.js'
 import type {
 	PageAdapter,
@@ -119,6 +120,9 @@ import {
 } from './setupStudy.js'
 
 export const HARNESS_SWITCH = '--force_high_performance_gpu'
+
+/** Holds the argument that turns Chromium's sandbox off; Chromium refuses to start as root on Linux without it. */
+export const HARNESS_SANDBOX = '--no-sandbox'
 
 /** Holds the path, from the workspace root, of the empty document the page host serves. */
 export const HARNESS_DOCUMENT = '/tests/services/ollama/fixtures/harness.html'
@@ -238,8 +242,26 @@ export interface HarnessPage {
 	readonly page: BrowserPageInterface
 	/** Holds the origin of the Vite server that serves the page and learn's source. */
 	readonly origin: string
+	/** Holds the process id of the Chromium the page host launched. */
+	readonly pid: number
 	/** Closes the page, the browser, and the server, in that order. */
 	readonly destroy: () => Promise<void>
+}
+
+/** Configures one Chromium launch of the page host. */
+export interface HarnessLaunchOptions {
+	/** If `true`, adds `HARNESS_SWITCH`; if `false`, adds no switch. */
+	readonly switched: boolean
+	/** If `true`, adds `HARNESS_SANDBOX`, as a launch by root on Linux needs; if `false`, keeps the sandbox. */
+	readonly root: boolean
+}
+
+/** Holds one Chromium launch of the page host. */
+export interface HarnessLaunch {
+	/** Holds the path of the Chromium to launch. */
+	readonly executable: string
+	/** Holds the arguments the launch passes, the browser resolver's first. */
+	readonly args: readonly string[]
 }
 
 /** Holds one streamed Ollama generation: when it was sent, when each token arrived, and its counts. */
@@ -308,14 +330,53 @@ export interface AgreementRequest {
 export type AgreementPart = 'subset' | 'first' | 'second'
 
 /**
+ * Builds the page host's Chromium launch from the browser resolver's options: its executable path,
+ * and its arguments followed by `HARNESS_SANDBOX` for root and `HARNESS_SWITCH` when switched.
+ *
+ * @remarks
+ * Thrown when the resolver names no executable path, as it does for a channel or an endpoint
+ * override, because the switch reaches only a browser the page host launches. An argument the
+ * resolver already names is not added twice.
+ *
+ * @param resolved - The options `resolveBrowser` returned
+ * @param options - Whether the switch is on, and whether the launch runs as root on Linux
+ * @returns The executable and its arguments
+ *
+ * @example
+ * ```ts
+ * buildHarnessLaunch(
+ * 	{ launchOptions: { executablePath: '/browsers/chrome' } },
+ * 	{ switched: true, root: false },
+ * ).args // ['--force_high_performance_gpu']
+ * ```
+ */
+export function buildHarnessLaunch(
+	resolved: PlaywrightProviderOptions,
+	options: HarnessLaunchOptions,
+): HarnessLaunch {
+	const executable = resolved.launchOptions?.executablePath
+	if (executable === undefined) {
+		throw new Error(
+			'The page host launches the pinned Chromium by its path; the resolver named a channel or an endpoint, which the switch cannot reach.',
+		)
+	}
+	const args = resolved.launchOptions?.args ?? []
+	const added = [
+		...(options.root ? [HARNESS_SANDBOX] : []),
+		...(options.switched ? [HARNESS_SWITCH] : []),
+	]
+	return { executable, args: [...args, ...added.filter((arg) => !args.includes(arg))] }
+}
+
+/**
  * Opens the page host: a Vite server over the workspace root with the `src:browser` project's
  * aliases, pre-bundled dependencies, and cross-origin isolation headers, and the pinned Chromium,
- * launched headless with `HARNESS_SWITCH` when `switched` asks for it, on `HARNESS_DOCUMENT`.
+ * launched headless as `buildHarnessLaunch` composes it, on `HARNESS_DOCUMENT`.
  *
  * @remarks
  * Loads `vite`, the root configuration, and `configs/browsers.ts` inside the call. Vite's cache sits
- * under `HARNESS_ROOT`. Thrown when the resolver names no executable path, as it does for a channel
- * or an endpoint override, because the switch reaches only a browser this call launches.
+ * under `HARNESS_ROOT`. Thrown as `buildHarnessLaunch` throws. It never attaches to a Chromium that
+ * is already listening, whose switches it cannot set.
  *
  * @param options - Whether the switch is on, and each call's bound
  * @returns The open host, which the caller destroys
@@ -330,13 +391,13 @@ export async function openHarnessPage(options: HarnessPageOptions): Promise<Harn
 	const { createServer } = await import('vite')
 	const { srcBrowser } = await import('../vite.config.js')
 	const { resolveBrowser, resolvePinnedBrowser } = await import('../configs/browsers.js')
-	const executable = resolveBrowser(resolvePinnedBrowser(), process.platform, process.env)
-		.launchOptions?.executablePath
-	if (executable === undefined) {
-		throw new Error(
-			'The page host launches the pinned Chromium by its path; the resolver named a channel or an endpoint, which the switch cannot reach.',
-		)
-	}
+	const launch = buildHarnessLaunch(
+		resolveBrowser(resolvePinnedBrowser(), process.platform, process.env),
+		{
+			switched: options.switched,
+			root: process.platform === 'linux' && process.getuid?.() === 0,
+		},
+	)
 	const project = srcBrowser()
 	mkdirSync(HARNESS_ROOT, { recursive: true })
 	const server = await createServer({
@@ -364,9 +425,10 @@ export async function openHarnessPage(options: HarnessPageOptions): Promise<Harn
 	)
 	const browser = new Browser({
 		headless: true,
-		executable,
+		executable: launch.executable,
+		cdp: { discover: false },
 		timeout: options.timeout,
-		args: options.switched ? [HARNESS_SWITCH] : [],
+		args: launch.args,
 	})
 	try {
 		await browser.connect()
@@ -377,6 +439,7 @@ export async function openHarnessPage(options: HarnessPageOptions): Promise<Harn
 		return {
 			page,
 			origin,
+			pid: requireValue(browser.pid, 'the launched browser’s process id'),
 			destroy: async () => {
 				await page.close()
 				await browser.close()
