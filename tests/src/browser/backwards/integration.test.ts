@@ -4656,12 +4656,10 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					targets: ['attn_q', 'attn_k', 'attn_v', 'attn_output'],
 				},
 			}
-			await Promise.all([
-				cpu.configure(plan),
-				strictGpu.configure(plan),
-				fastSubgroups.configure(plan),
-				fastShared.configure(plan),
-			])
+			await cpu.configure(plan)
+			await strictGpu.configure(plan)
+			await fastSubgroups.configure(plan)
+			await fastShared.configure(plan)
 			const spans: readonly TokenSpan[] = [
 				{
 					tokens: Uint32Array.from({ length: 128 }, (_, i) => (i * 13 + 3) % 64),
@@ -4672,13 +4670,14 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 					prompt: 12,
 				},
 			]
-			await Promise.all([cpu.zero(), strictGpu.zero(), fastSubgroups.zero(), fastShared.zero()])
-			const [cpuReads, strictReads, subReads, sharedReads] = await Promise.all([
-				cpu.batch(spans),
-				strictGpu.batch(spans),
-				fastSubgroups.batch(spans),
-				fastShared.batch(spans),
-			])
+			await cpu.zero()
+			await strictGpu.zero()
+			await fastSubgroups.zero()
+			await fastShared.zero()
+			const cpuReads = await cpu.batch(spans)
+			const strictReads = await strictGpu.batch(spans)
+			const subReads = await fastSubgroups.batch(spans)
+			const sharedReads = await fastShared.batch(spans)
 			expect(subReads).toHaveLength(2)
 			expect(sharedReads).toHaveLength(2)
 			expect(Math.abs((subReads[0]?.loss ?? 0) - (cpuReads[0]?.loss ?? 0))).toBeLessThanOrEqual(
@@ -4699,18 +4698,14 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				epsilon: 1e-8,
 				clip: 1,
 			}
-			await Promise.all([
-				cpu.step(optStep),
-				strictGpu.step(optStep),
-				fastSubgroups.step(optStep),
-				fastShared.step(optStep),
-			])
-			const [cpuSnap, strictSnap, subSnap, sharedSnap] = await Promise.all([
-				cpu.snapshot(),
-				strictGpu.snapshot(),
-				fastSubgroups.snapshot(),
-				fastShared.snapshot(),
-			])
+			await cpu.step(optStep)
+			await strictGpu.step(optStep)
+			await fastSubgroups.step(optStep)
+			await fastShared.step(optStep)
+			const cpuSnap = await cpu.snapshot()
+			const strictSnap = await strictGpu.snapshot()
+			const subSnap = await fastSubgroups.snapshot()
+			const sharedSnap = await fastShared.snapshot()
 			expect(subSnap).toHaveLength(cpuSnap.length)
 			expect(sharedSnap).toHaveLength(cpuSnap.length)
 			cpuSnap.forEach((c, i) => {
@@ -4808,17 +4803,19 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 				seed: 19,
 			},
 		}
-		await Promise.all([cpu.configure(plan), strictGpu.configure(plan), fastGpu.configure(plan)])
+		await cpu.configure(plan)
+		await strictGpu.configure(plan)
+		await fastGpu.configure(plan)
 		const spans: readonly TokenSpan[] = Array.from({ length: 4 }, (_, b) => ({
 			tokens: Uint32Array.from({ length: 256 }, (__, i) => (i * 23 + b * 11 + 3) % 64),
 			prompt: 8,
 		}))
-		await Promise.all([cpu.zero(), strictGpu.zero(), fastGpu.zero()])
-		const [cpuReads, strictReads, fastReads] = await Promise.all([
-			cpu.batch(spans),
-			strictGpu.batch(spans),
-			fastGpu.batch(spans),
-		])
+		await cpu.zero()
+		await strictGpu.zero()
+		await fastGpu.zero()
+		const cpuReads = await cpu.batch(spans)
+		const strictReads = await strictGpu.batch(spans)
+		const fastReads = await fastGpu.batch(spans)
 		expect(fastReads).toHaveLength(4)
 		spans.forEach((_, b) => {
 			expect(Math.abs((fastReads[b]?.loss ?? 0) - (strictReads[b]?.loss ?? 0))).toBeLessThanOrEqual(
@@ -4837,12 +4834,12 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			epsilon: 1e-8,
 			clip: 1,
 		}
-		await Promise.all([cpu.step(optStep), strictGpu.step(optStep), fastGpu.step(optStep)])
-		const [cpuSnap, strictSnap, fastSnap] = await Promise.all([
-			cpu.snapshot(),
-			strictGpu.snapshot(),
-			fastGpu.snapshot(),
-		])
+		await cpu.step(optStep)
+		await strictGpu.step(optStep)
+		await fastGpu.step(optStep)
+		const cpuSnap = await cpu.snapshot()
+		const strictSnap = await strictGpu.snapshot()
+		const fastSnap = await fastGpu.snapshot()
 		expect(fastSnap).toHaveLength(strictSnap.length)
 		cpuSnap.forEach((c, i) => {
 			const s = requireValue(strictSnap[i], `q8 strict snap[${i}]`)
@@ -4924,23 +4921,22 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			segment: 32,
 			section: { targets: sectionTargets },
 		}
-		await Promise.all([
-			cpu.configure(multiSegPlan),
-			strictA.configure(multiSegPlan),
-			strictB.configure(multiSegPlan),
-			singleSeg.configure(singleSegPlan),
-		])
+		await cpu.configure(multiSegPlan)
+		await strictA.configure(multiSegPlan)
+		await strictB.configure(multiSegPlan)
+		await singleSeg.configure(singleSegPlan)
 		const spans: readonly TokenSpan[] = [
 			{ tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 17 + 3) % 264), prompt: 4 },
 			{ tokens: Uint32Array.from({ length: 16 }, (_, i) => (i * 29 + 7) % 264), prompt: 4 },
 		]
-		await Promise.all([cpu.zero(), strictA.zero(), strictB.zero(), singleSeg.zero()])
-		const [cpuReads, strictAReads, strictBReads, singleReads] = await Promise.all([
-			cpu.batch(spans),
-			strictA.batch(spans),
-			strictB.batch(spans),
-			singleSeg.batch(spans),
-		])
+		await cpu.zero()
+		await strictA.zero()
+		await strictB.zero()
+		await singleSeg.zero()
+		const cpuReads = await cpu.batch(spans)
+		const strictAReads = await strictA.batch(spans)
+		const strictBReads = await strictB.batch(spans)
+		const singleReads = await singleSeg.batch(spans)
 		for (let b = 0; b < spans.length; b += 1) {
 			expect(strictAReads[b]?.loss).toBe(strictBReads[b]?.loss)
 			expect(
@@ -4959,21 +4955,17 @@ describe('GraphicsBackward', { timeout: 180_000 }, () => {
 			epsilon: 1e-8,
 			clip: 1,
 		}
-		const [cpuNorm, strictANorm, strictBNorm, singleNorm] = await Promise.all([
-			cpu.step(optStep),
-			strictA.step(optStep),
-			strictB.step(optStep),
-			singleSeg.step(optStep),
-		])
+		const cpuNorm = await cpu.step(optStep)
+		const strictANorm = await strictA.step(optStep)
+		const strictBNorm = await strictB.step(optStep)
+		const singleNorm = await singleSeg.step(optStep)
 		expect(strictANorm).toBe(strictBNorm)
 		expect(Math.abs(strictANorm - singleNorm)).toBeLessThanOrEqual(1e-4)
 		expect(Math.abs(strictANorm - cpuNorm)).toBeLessThanOrEqual(1e-3)
-		const [cpuSnap, strictASnap, strictBSnap, singleSnap] = await Promise.all([
-			cpu.snapshot(),
-			strictA.snapshot(),
-			strictB.snapshot(),
-			singleSeg.snapshot(),
-		])
+		const cpuSnap = await cpu.snapshot()
+		const strictASnap = await strictA.snapshot()
+		const strictBSnap = await strictB.snapshot()
+		const singleSnap = await singleSeg.snapshot()
 		expect(snapshotsMatchBits(strictASnap, strictBSnap)).toBe(true)
 		for (let i = 0; i < cpuSnap.length; i += 1) {
 			const c = requireValue(cpuSnap[i], `llama cpu snap[${i}]`)

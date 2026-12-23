@@ -3523,8 +3523,8 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 				}),
 			)
 			expect(rigs.map((rig) => rig.head)).toStrictEqual([head, head, head, head])
-			await Promise.all(
-				rigs.flatMap(({ forward, lanes }) =>
+			for (const { forward, lanes } of rigs) {
+				await Promise.all(
 					lanes.map((lane) =>
 						forward.batch({
 							spans: [
@@ -3541,38 +3541,39 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 							check: () => undefined,
 						}),
 					),
-				),
-			)
-			for (const step of [0, 1, 2, 3]) {
-				const rows = await Promise.all(
-					rigs.map(async ({ forward, groups, lanes }) => {
-						const batches = await Promise.all(
-							groups.map((group) =>
-								forward.batch({
-									spans: lanes
-										.filter((lane) => group.includes(lane.id))
-										.map((lane): BatchSpan => {
-											const past = lane.prompt.length + step
-											return {
-												entries: [30 + 8 * step + lane.id],
-												past,
-												positions: [[past, past, past]],
-												pages: [lane.page],
-												delta: lane.delta,
-												readout: true,
-												writeback: false,
-												...pick,
-											}
-										}),
-									check: () => undefined,
-								}),
-							),
-						)
-						return batches.flatMap((batch) =>
-							batch.logits.map((logits, at) => ({ logits, selection: batch.selections?.[at] })),
-						)
-					}),
 				)
+			}
+			for (const step of [0, 1, 2, 3]) {
+				const rows = []
+				for (const { forward, groups, lanes } of rigs) {
+					const batches = await Promise.all(
+						groups.map((group) =>
+							forward.batch({
+								spans: lanes
+									.filter((lane) => group.includes(lane.id))
+									.map((lane): BatchSpan => {
+										const past = lane.prompt.length + step
+										return {
+											entries: [30 + 8 * step + lane.id],
+											past,
+											positions: [[past, past, past]],
+											pages: [lane.page],
+											delta: lane.delta,
+											readout: true,
+											writeback: false,
+											...pick,
+										}
+									}),
+								check: () => undefined,
+							}),
+						),
+					)
+					rows.push(
+						batches.flatMap((batch) =>
+							batch.logits.map((logits, at) => ({ logits, selection: batch.selections?.[at] })),
+						),
+					)
+				}
 				const one = requireValue(rows[0], 'the rows of 1 slot')
 				const three = requireValue(rows[1], 'the rows of 3 slots')
 				const four = requireValue(rows[2], 'the rows of 4 slots')
@@ -5098,7 +5099,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			await multi.destroy()
 			multiOpened.device.destroy()
 		})
-		await Promise.all([single.warmup(), multi.warmup()])
+		await single.warmup()
+		await multi.warmup()
 
 		const tokens = [1, 2, 3, 4]
 		const refLogits = await single.predict({ sequence: tokens, past: 0, check: () => undefined })
@@ -5189,7 +5191,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			await spilled.destroy()
 			spillOpened.device.destroy()
 		})
-		await Promise.all([single.warmup(), spilled.warmup()])
+		await single.warmup()
+		await spilled.warmup()
 
 		const tokens = [1, 2, 3, 4]
 		const refLogits = await single.predict({ sequence: tokens, past: 0, check: () => undefined })
@@ -5338,7 +5341,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			moeSingleOpened.device.destroy()
 			moeMultiOpened.device.destroy()
 		})
-		await Promise.all([moeSingle.warmup(), moeMulti.warmup()])
+		await moeSingle.warmup()
+		await moeMulti.warmup()
 		const moeRef = await moeSingle.predict({ sequence: tokens, past: 0, check: () => undefined })
 		const moeActual = await moeMulti.predict({ sequence: tokens, past: 0, check: () => undefined })
 		expect(moeRef.every((value) => Number.isFinite(value))).toBe(true)
@@ -6338,8 +6342,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			strictOpened.device.destroy()
 			fastOpened.device.destroy()
 		})
-		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
-		await Promise.all([refGpu.adapt({ adapter }), fastGpu.adapt({ adapter })])
+		await refGpu.warmup()
+		await fastGpu.warmup()
+		await refGpu.adapt({ adapter })
+		await fastGpu.adapt({ adapter })
 
 		const vocab = options.context.architecture.vocabulary
 		const bitset = new Uint32Array(Math.ceil(vocab / 32))
@@ -6377,10 +6383,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		}
 
 		// Rescale and detach epochs.
-		await Promise.all([
-			refGpu.adapt({ adapter, scale: 0.5 }),
-			fastGpu.adapt({ adapter, scale: 0.5 }),
-		])
+		await refGpu.adapt({ adapter, scale: 0.5 })
+		await fastGpu.adapt({ adapter, scale: 0.5 })
 		const scaledExt = [...prompt, 51, 52]
 		expect(
 			compareVectors(
@@ -6389,7 +6393,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			).maxDiff,
 		).toBeLessThan(1e-3)
 
-		await Promise.all([refGpu.adapt({}), fastGpu.adapt({})])
+		await refGpu.adapt({})
+		await fastGpu.adapt({})
 		expect(
 			compareVectors(
 				await fastGpu.predict({
@@ -6548,8 +6553,10 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			strictOpened.device.destroy()
 			fastOpened.device.destroy()
 		})
-		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
-		await Promise.all([refGpu.adapt({ adapter }), fastGpu.adapt({ adapter })])
+		await refGpu.warmup()
+		await fastGpu.warmup()
+		await refGpu.adapt({ adapter })
+		await fastGpu.adapt({ adapter })
 
 		const seed = [1, 5, 9]
 		expect(
@@ -6567,10 +6574,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 				).maxDiff,
 			).toBeLessThan(1e-3)
 		}
-		await Promise.all([
-			refGpu.adapt({ adapter, scale: 0.5 }),
-			fastGpu.adapt({ adapter, scale: 0.5 }),
-		])
+		await refGpu.adapt({ adapter, scale: 0.5 })
+		await fastGpu.adapt({ adapter, scale: 0.5 })
 		expect(
 			compareVectors(
 				await fastGpu.predict({ sequence: [...seed, 25], past: seed.length, check: stageNothing }),
@@ -6873,7 +6878,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			strictOpened.device.destroy()
 			fastOpened.device.destroy()
 		})
-		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+		await refGpu.warmup()
+		await fastGpu.warmup()
 
 		const prompt = [1, 3, 5, 7, 9, 11]
 		expect(
@@ -6907,7 +6913,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 
 			for (const bitset of [sparseBitset, denseBitset]) {
 				const cmd = { sequence: seq, past: prompt.length, limit: 4, bitset, check: stageNothing }
-				const [rSel, fSel] = await Promise.all([refGpu.select(cmd), fastGpu.select(cmd)])
+				const rSel = await refGpu.select(cmd)
+				const fSel = await fastGpu.select(cmd)
 				expect(Array.from(fSel.ids)).toStrictEqual(Array.from(rSel.ids))
 				expect(compareVectors(fSel.logits, rSel.logits).maxDiff).toBeLessThan(1e-3)
 			}
@@ -7036,7 +7043,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			strictOpened.device.destroy()
 			fastOpened.device.destroy()
 		})
-		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+		await refGpu.warmup()
+		await fastGpu.warmup()
 
 		const arch = options.context.architecture
 		expect(arch.head).toBe(32)
@@ -7072,34 +7080,32 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			const len = promptLengths[idx] ?? 1
 			const entries = Array.from({ length: len }, (_, t) => ((t + idx * 5) % 23) + 1)
 			const pos: readonly RotaryPosition[] = entries.map((_, p) => [p, p, p])
-			await Promise.all([
-				refGpu.batch({
-					spans: [
-						{
-							entries,
-							past: 0,
-							positions: pos,
-							pages: [requireValue(refPages?.[idx], 'q8 ref page')],
-							delta: requireValue(refDeltas?.[idx], 'q8 ref delta'),
-							readout: false,
-						},
-					],
-					check: stageNothing,
-				}),
-				fastGpu.batch({
-					spans: [
-						{
-							entries,
-							past: 0,
-							positions: pos,
-							pages: [requireValue(fastPages?.[idx], 'q8 fast page')],
-							delta: requireValue(fastDeltas?.[idx], 'q8 fast delta'),
-							readout: false,
-						},
-					],
-					check: stageNothing,
-				}),
-			])
+			await refGpu.batch({
+				spans: [
+					{
+						entries,
+						past: 0,
+						positions: pos,
+						pages: [requireValue(refPages?.[idx], 'q8 ref page')],
+						delta: requireValue(refDeltas?.[idx], 'q8 ref delta'),
+						readout: false,
+					},
+				],
+				check: stageNothing,
+			})
+			await fastGpu.batch({
+				spans: [
+					{
+						entries,
+						past: 0,
+						positions: pos,
+						pages: [requireValue(fastPages?.[idx], 'q8 fast page')],
+						delta: requireValue(fastDeltas?.[idx], 'q8 fast delta'),
+						readout: false,
+					},
+				],
+				check: stageNothing,
+			})
 		}
 		expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
 		expect(fastDispatched.has('copy.slots')).toBe(false)
@@ -7125,10 +7131,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 				readout: true,
 			}))
 			fastDispatched.clear()
-			const [refOut, fastOut] = await Promise.all([
-				refGpu.batch({ spans: refSpans, check: stageNothing }),
-				fastGpu.batch({ spans: fastSpans, check: stageNothing }),
-			])
+			const refOut = await refGpu.batch({ spans: refSpans, check: stageNothing })
+			const fastOut = await fastGpu.batch({ spans: fastSpans, check: stageNothing })
 			expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
 			expect(fastDispatched.has('copy.slots')).toBe(false)
 			expect(
@@ -7175,7 +7179,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			strictOpened.device.destroy()
 			fastOpened.device.destroy()
 		})
-		await Promise.all([refGpu.warmup(), fastGpu.warmup()])
+		await refGpu.warmup()
+		await fastGpu.warmup()
 		const arch = options.context.architecture
 		const stride = computeCacheRowBytes(arch.groups * arch.head, 'Q8_0')
 		const pageBytes = 2 * limit * stride
@@ -7195,62 +7200,58 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		}))
 		for (let idx = 0; idx < 12; idx += 1) {
 			const entries = [((idx * 3) % 19) + 1, ((idx * 5 + 2) % 23) + 1]
-			await Promise.all([
-				refGpu.batch({
-					spans: [
-						{
-							entries,
-							past: 0,
-							positions: [
-								[0, 0, 0],
-								[1, 1, 1],
-							],
-							pages: [requireValue(refPages[idx], 'zeroKV ref page')],
-							readout: false,
-						},
-					],
-					check: stageNothing,
-				}),
-				fastGpu.batch({
-					spans: [
-						{
-							entries,
-							past: 0,
-							positions: [
-								[0, 0, 0],
-								[1, 1, 1],
-							],
-							pages: [requireValue(fastPages[idx], 'zeroKV fast page')],
-							readout: false,
-						},
-					],
-					check: stageNothing,
-				}),
-			])
+			await refGpu.batch({
+				spans: [
+					{
+						entries,
+						past: 0,
+						positions: [
+							[0, 0, 0],
+							[1, 1, 1],
+						],
+						pages: [requireValue(refPages[idx], 'zeroKV ref page')],
+						readout: false,
+					},
+				],
+				check: stageNothing,
+			})
+			await fastGpu.batch({
+				spans: [
+					{
+						entries,
+						past: 0,
+						positions: [
+							[0, 0, 0],
+							[1, 1, 1],
+						],
+						pages: [requireValue(fastPages[idx], 'zeroKV fast page')],
+						readout: false,
+					},
+				],
+				check: stageNothing,
+			})
 		}
 		fastDispatched.clear()
-		const [refDecode, fastDecode] = await Promise.all([
-			refGpu.batch({
-				spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
-					entries: [((idx + 11) % 31) + 1],
-					past: 2,
-					positions: [[2, 2, 2]],
-					pages: [requireValue(refPages[idx], 'zeroKV ref decode page')],
-					readout: true,
-				})),
-				check: stageNothing,
-			}),
-			fastGpu.batch({
-				spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
-					entries: [((idx + 11) % 31) + 1],
-					past: 2,
-					positions: [[2, 2, 2]],
-					pages: [requireValue(fastPages[idx], 'zeroKV fast decode page')],
-					readout: true,
-				})),
-				check: stageNothing,
-			}),
-		])
+		const refDecode = await refGpu.batch({
+			spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
+				entries: [((idx + 11) % 31) + 1],
+				past: 2,
+				positions: [[2, 2, 2]],
+				pages: [requireValue(refPages[idx], 'zeroKV ref decode page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
+		const fastDecode = await fastGpu.batch({
+			spans: Array.from({ length: 4 }, (_, idx): BatchSpan => ({
+				entries: [((idx + 11) % 31) + 1],
+				past: 2,
+				positions: [[2, 2, 2]],
+				pages: [requireValue(fastPages[idx], 'zeroKV fast decode page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
 		expect(fastDispatched.has('copy.slotsQ8_0')).toBe(true)
 		expect(fastDispatched.has('attend.slotsQ8_0Decode')).toBe(true)
 		fastDispatched.clear()
@@ -7464,7 +7465,8 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		expect(warmDispatched.has('attend.slots')).toBe(false)
 
 		// Byte-layout cross-check: GPU copy.slotsQ8_0 page bytes vs CPU readCacheRow unpacking on strict: true.
-		await Promise.all([fastCross.warmup(), strictCross.warmup()])
+		await fastCross.warmup()
+		await strictCross.warmup()
 		const crossArch = fastCrossOpts.context.architecture
 		const crossStride = computeCacheRowBytes(crossArch.groups * crossArch.head, 'Q8_0')
 		const crossPageBytes = 2 * 24 * crossStride
@@ -7492,34 +7494,32 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			],
 			check: stageNothing,
 		})
-		const [fastOut, strictOut] = await Promise.all([
-			fastCross.batch({
-				spans: [
-					{
-						entries: [5],
-						past: 4,
-						positions: [[4, 4, 4]],
-						pages: [sharedPage],
-						writeback: false,
-						readout: true,
-					},
-				],
-				check: stageNothing,
-			}),
-			strictCross.batch({
-				spans: [
-					{
-						entries: [5],
-						past: 4,
-						positions: [[4, 4, 4]],
-						pages: [sharedPage],
-						writeback: false,
-						readout: true,
-					},
-				],
-				check: stageNothing,
-			}),
-		])
+		const fastOut = await fastCross.batch({
+			spans: [
+				{
+					entries: [5],
+					past: 4,
+					positions: [[4, 4, 4]],
+					pages: [sharedPage],
+					writeback: false,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		const strictOut = await strictCross.batch({
+			spans: [
+				{
+					entries: [5],
+					past: 4,
+					positions: [[4, 4, 4]],
+					pages: [sharedPage],
+					writeback: false,
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
 		const crossCmp = compareVectors(
 			requireValue(fastOut.logits[0], 'cross fast logit'),
 			requireValue(strictOut.logits[0], 'cross strict logit'),
@@ -7571,64 +7571,57 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		})
 
 		const prompt = [1, 2, 3, 4, 5]
-		const [f32Pred, f16Pred, q8Pred] = await Promise.all([
-			f32Forward.predict({ sequence: prompt, past: 0, check: stageNothing }),
-			f16Forward.predict({ sequence: prompt, past: 0, check: stageNothing }),
-			q8Forward.predict({ sequence: prompt, past: 0, check: stageNothing }),
-		])
+		const f32Pred = await f32Forward.predict({ sequence: prompt, past: 0, check: stageNothing })
+		const f16Pred = await f16Forward.predict({ sequence: prompt, past: 0, check: stageNothing })
+		const q8Pred = await q8Forward.predict({ sequence: prompt, past: 0, check: stageNothing })
 		expect(compareVectors(f16Pred, f32Pred).cosine).toBeGreaterThan(0.9999)
 		expect(compareVectors(q8Pred, f32Pred).cosine).toBeGreaterThan(0.999)
 
 		// Decode step through select and save/load round-trip parity
-		const [f32Sel, f16Sel, q8Sel] = await Promise.all([
-			f32Forward.select({
-				sequence: [...prompt, 6],
-				past: prompt.length,
-				limit: 1,
-				check: stageNothing,
-			}),
-			f16Forward.select({
-				sequence: [...prompt, 6],
-				past: prompt.length,
-				limit: 1,
-				check: stageNothing,
-			}),
-			q8Forward.select({
-				sequence: [...prompt, 6],
-				past: prompt.length,
-				limit: 1,
-				check: stageNothing,
-			}),
-		])
+		const f32Sel = await f32Forward.select({
+			sequence: [...prompt, 6],
+			past: prompt.length,
+			limit: 1,
+			check: stageNothing,
+		})
+		const f16Sel = await f16Forward.select({
+			sequence: [...prompt, 6],
+			past: prompt.length,
+			limit: 1,
+			check: stageNothing,
+		})
+		const q8Sel = await q8Forward.select({
+			sequence: [...prompt, 6],
+			past: prompt.length,
+			limit: 1,
+			check: stageNothing,
+		})
 		expect(f16Sel.ids[0]).toBe(f32Sel.ids[0])
 		expect(q8Sel.ids[0]).toBe(f32Sel.ids[0])
 
-		const [f16Saved, q8Saved] = await Promise.all([
-			f16Forward.save({ rows: prompt.length + 1 }),
-			q8Forward.save({ rows: prompt.length + 1 }),
-		])
-		await Promise.all([f16Forward.load({ state: f16Saved }), q8Forward.load({ state: q8Saved })])
+		const f16Saved = await f16Forward.save({ rows: prompt.length + 1 })
+		const q8Saved = await q8Forward.save({ rows: prompt.length + 1 })
+		await f16Forward.load({ state: f16Saved })
+		await q8Forward.load({ state: q8Saved })
 
-		const [f32Ver, f16Ver, q8Ver] = await Promise.all([
-			f32Forward.verify({
-				sequence: [...prompt, 6, 7, 8],
-				past: prompt.length + 1,
-				count: 2,
-				check: stageNothing,
-			}),
-			f16Forward.verify({
-				sequence: [...prompt, 6, 7, 8],
-				past: prompt.length + 1,
-				count: 2,
-				check: stageNothing,
-			}),
-			q8Forward.verify({
-				sequence: [...prompt, 6, 7, 8],
-				past: prompt.length + 1,
-				count: 2,
-				check: stageNothing,
-			}),
-		])
+		const f32Ver = await f32Forward.verify({
+			sequence: [...prompt, 6, 7, 8],
+			past: prompt.length + 1,
+			count: 2,
+			check: stageNothing,
+		})
+		const f16Ver = await f16Forward.verify({
+			sequence: [...prompt, 6, 7, 8],
+			past: prompt.length + 1,
+			count: 2,
+			check: stageNothing,
+		})
+		const q8Ver = await q8Forward.verify({
+			sequence: [...prompt, 6, 7, 8],
+			past: prompt.length + 1,
+			count: 2,
+			check: stageNothing,
+		})
 		expect(
 			compareVectors(
 				requireValue(f16Ver.logits[1], 'f16 verify logit'),
@@ -7642,26 +7635,24 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			).cosine,
 		).toBeGreaterThan(0.999)
 
-		const [f32Adv, f16Adv, q8Adv] = await Promise.all([
-			f32Forward.advance({
-				sequence: [...prompt, 6, 7],
-				past: prompt.length + 1,
-				count: 2,
-				check: stageNothing,
-			}),
-			f16Forward.advance({
-				sequence: [...prompt, 6, 7],
-				past: prompt.length + 1,
-				count: 2,
-				check: stageNothing,
-			}),
-			q8Forward.advance({
-				sequence: [...prompt, 6, 7],
-				past: prompt.length + 1,
-				count: 2,
-				check: stageNothing,
-			}),
-		])
+		const f32Adv = await f32Forward.advance({
+			sequence: [...prompt, 6, 7],
+			past: prompt.length + 1,
+			count: 2,
+			check: stageNothing,
+		})
+		const f16Adv = await f16Forward.advance({
+			sequence: [...prompt, 6, 7],
+			past: prompt.length + 1,
+			count: 2,
+			check: stageNothing,
+		})
+		const q8Adv = await q8Forward.advance({
+			sequence: [...prompt, 6, 7],
+			past: prompt.length + 1,
+			count: 2,
+			check: stageNothing,
+		})
 		expect(f16Adv.ids).toStrictEqual(f32Adv.ids)
 		expect(q8Adv.ids).toStrictEqual(f32Adv.ids)
 		expect(f16Dispatched.has('copy.slotsF16')).toBe(true)

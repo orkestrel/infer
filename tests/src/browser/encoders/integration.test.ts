@@ -287,11 +287,8 @@ describe('GraphicsEncoder', () => {
 
 		const [[columns = 1, rows = 1] = []] = grids
 		const image = buildTinyImage(shape, columns, rows, 23)
-		const [refOut, bf16Out, multiOut] = await Promise.all([
-			f32Gpu.encode(image),
-			streamed.encode(image),
-			multiGpu.encode(image),
-		])
+		const [refOut, bf16Out] = await Promise.all([f32Gpu.encode(image), streamed.encode(image)])
+		const multiOut = await multiGpu.encode(image)
 		expect(bf16Out.digest).toBe(refOut.digest)
 		expect(multiOut.digest).toBe(refOut.digest)
 	})

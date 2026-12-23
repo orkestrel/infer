@@ -1702,24 +1702,25 @@ describe('BACKWARD_PROGRAMS skinny F32', { timeout: 120_000 }, () => {
 			await Promise.all(arms.map((arm) => arm.destroy()))
 			await kernelOptions.executor.destroy()
 		})
-		await Promise.all(arms.map((arm) => arm.configure(plan)))
+		for (const arm of arms) await arm.configure(plan)
 		const seeded = (await kernel.snapshot()).map((tensor) => ({
 			...tensor,
 			values: tensor.name.endsWith('.lora_b')
 				? Float32Array.from(tensor.values, (_, index) => ((index % 5) - 2) * 0.05)
 				: tensor.values,
 		}))
-		await Promise.all(arms.map((arm) => arm.restore(seeded)))
-		const readings = await Promise.all(
-			arms.map(async (arm) => {
-				await arm.zero()
-				return arm.accumulate(example)
-			}),
-		)
-		await Promise.all(arms.map((arm) => arm.step(probe)))
-		const slabs = (await Promise.all(arms.map((arm) => arm.snapshot()))).map((state) =>
-			state.filter((tensor) => tensor.name.includes('.lora_')),
-		)
+		for (const arm of arms) await arm.restore(seeded)
+		const readings = []
+		for (const arm of arms) {
+			await arm.zero()
+			readings.push(await arm.accumulate(example))
+		}
+		for (const arm of arms) await arm.step(probe)
+		const slabs = []
+		for (const arm of arms) {
+			const state = await arm.snapshot()
+			slabs.push(state.filter((tensor) => tensor.name.includes('.lora_')))
+		}
 		const cpu = requireValue(slabs[0], 'the CPU slabs')
 		const strict = requireValue(slabs[1], 'the strict slabs')
 		const fast = requireValue(slabs[2], 'the fast slabs')
