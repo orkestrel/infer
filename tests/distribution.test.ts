@@ -136,7 +136,8 @@ process.stdout.write(createHash('sha256').update(JSON.stringify(answers)).digest
 		const options = {
 			cwd: root,
 			encoding: 'utf8',
-			env: { ...process.env, NODE_COMPILE_CACHE: undefined },
+			// A caller that disables the cache would leave the directory unfilled.
+			env: { ...process.env, NODE_COMPILE_CACHE: undefined, NODE_DISABLE_COMPILE_CACHE: undefined },
 			windowsHide: true,
 			// `spawnSync` blocks the worker, so only this stops a hung child.
 			timeout: 30_000,

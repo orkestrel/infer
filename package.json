@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/infer",
-	"version": "0.0.23",
+	"version": "0.0.24",
 	"description": "The @orkestrel/infer package.",
 	"keywords": [],
 	"homepage": "https://github.com/orkestrel/infer#readme",
@@ -99,7 +99,7 @@
 		"@orkestrel/server": "^0.0.38",
 		"@orkestrel/template": "^0.0.27",
 		"@orkestrel/timeout": "^0.0.25",
-		"@orkestrel/wgsl": "^0.0.13"
+		"@orkestrel/wgsl": "^0.0.14"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.2",
