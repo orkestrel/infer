@@ -345,7 +345,7 @@ The provider's behavior, by concern:
   on their own to Ollama's temperature 0.8, top-k 40, and top-p 0.9, as `INFER_PROVIDER_SAMPLER`
   holds them. A set `seed` repeats the same text on every call; without one, each call draws its
   own seed.
-- **Text.** `stream` assembles the tokens' bytes through `buildCompletion` with the `stop` strings,
+- **Text.** `stream` decodes the tokens' bytes up to the first of the `stop` strings,
   which the text excludes. Without a `format`, where `think` is `true`, it feeds each piece through `ThinkParser`
   where `</think>` is one special id and `trust` is `false`, and through `@orkestrel/agent`'s
   `createThinkSplitter()` otherwise, so `<think>…</think>` spans separate cleanly into `thinking` and `content`

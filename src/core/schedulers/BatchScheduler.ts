@@ -1125,16 +1125,17 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			}
 			bitsets.set(active.id, read)
 		}
-		const live = packed.filter((item) => this.#holds(item.active))
-		if (live.length === 0) {
-			this.#notifyDrained()
-			return 0
-		}
-		const usedRows = live.reduce((sum, item) => sum + item.rows, 0)
-		const decodes = live.some((item) => item.active.state.phase === 'decoding')
-		const prefills = live.some((item) => item.active.state.phase === 'prefilling')
 		try {
 			const selectCapable = isSelectForward(this.#forward)
+			// The `select` read can run caller code, so the filter follows it.
+			const live = packed.filter((item) => this.#holds(item.active))
+			if (live.length === 0) {
+				this.#notifyDrained()
+				return 0
+			}
+			const usedRows = live.reduce((sum, item) => sum + item.rows, 0)
+			const decodes = live.some((item) => item.active.state.phase === 'decoding')
+			const prefills = live.some((item) => item.active.state.phase === 'prefilling')
 			const spans: BatchSpan[] = live.map((item) => {
 				const pages = this.#preparePages(item.active.pages, item.past, item.rows)
 				const delta = this.#hybrid ? this.#deltaPool[item.active.slot] : undefined
@@ -1288,10 +1289,17 @@ export class BatchScheduler implements BatchSchedulerInterface {
 					})
 				}
 			}
+			this.#purgeAborted()
+			if (metered && decodes) {
+				this.#emitter.emit('metric', prefills ? 'stall' : 'gap', performance.now() - begun)
+			}
+			this.#emitter.emit('step', usedRows, this.#active.size)
+			this.#notifyDrained()
+			return usedRows
 		} catch (error) {
 			this.#inBatch = false
 			this.#purgeAborted()
-			for (const { active } of live) {
+			for (const { active } of packed) {
 				if (!this.#holds(active)) continue
 				active.cleanup()
 				this.#rejectPending(active, error)
@@ -1300,13 +1308,6 @@ export class BatchScheduler implements BatchSchedulerInterface {
 			this.#notifyDrained()
 			throw error
 		}
-		this.#purgeAborted()
-		if (metered && decodes) {
-			this.#emitter.emit('metric', prefills ? 'stall' : 'gap', performance.now() - begun)
-		}
-		this.#emitter.emit('step', usedRows, this.#active.size)
-		this.#notifyDrained()
-		return usedRows
 	}
 
 	// Releases any active slots marked aborted outside an in-flight batch forward.
@@ -2158,9 +2159,8 @@ export class BatchScheduler implements BatchSchedulerInterface {
 	):
 		| { readonly ok: true; readonly tokens: readonly number[] | undefined }
 		| { readonly ok: false; readonly error: unknown } {
-		if (mask.force === undefined) return { ok: true, tokens: undefined }
 		try {
-			const tokens = mask.force(state)
+			const tokens = mask.force?.(state)
 			return { ok: true, tokens: tokens === undefined ? undefined : Array.from(tokens) }
 		} catch (error) {
 			return { ok: false, error }

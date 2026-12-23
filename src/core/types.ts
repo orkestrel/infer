@@ -5898,7 +5898,8 @@ export interface ThinkUsage {
  * them to the format, and returns the reasoning and the calls the format's parser reads. Options that
  * hold both `template` and `format` refuse with the `ARGUMENT` code. Default: none, so the provider
  * renders with a template (passing `enableThinking` when `think` is set) and splits `<think>…</think>`
- * reasoning through `@orkestrel/agent`'s `createThinkSplitter()`. `encoder` reads the images of a request's
+ * reasoning through a `ThinkParser` where `</think>` is one special id and `trust` is `false`, and through
+ * `@orkestrel/agent`'s `createThinkSplitter()` otherwise. `encoder` reads the images of a request's
  * messages beside a `format`: the provider encodes each image into the encoder's own memory and
  * generates after the image rows, which `buildImageSequence` places. Options that hold an encoder
  * that `checkImageChatOptions` refuses refuse with the `ARGUMENT` code. Default: none, so the

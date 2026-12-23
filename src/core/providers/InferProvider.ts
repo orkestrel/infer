@@ -121,8 +121,9 @@ import { Sampler } from '../samplers/Sampler.js'
  * place of its tag, and generates through the backbone with a fresh `Sampler` of the provider's
  * sampler options and its `limit`, on the cache slot its first message's `id` keys, so a
  * conversation's next turn on a backbone that keeps several slots forwards only what its slot does
- * not hold. `stream` assembles each token's bytes through `buildCompletion` with the provider's
- * `stop` strings. A `BackbonePool` as the `backbone` serves concurrent calls, one backbone each.
+ * not hold. `stream` assembles each token's bytes through a `TextDecoder` and ends the text before the
+ * first of the provider's `stop` strings. A `BackbonePool` as the `backbone` serves concurrent calls,
+ * one backbone each.
  *
  * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
  * or JPEG files, or also WebP and GIF files when its `decoder` option turns each file into a

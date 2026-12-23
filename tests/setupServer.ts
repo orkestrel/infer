@@ -2415,6 +2415,16 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 				to: "finishStep('nothing')\n\t\treturn\n\t}\n\tif (result === 'refused') {",
 			},
 			{
+				target: 'driveReschedulesOnProgress',
+				from: 'countHeld() < state.slots && !isFenced()',
+				to: 'countHeld() + 1 < state.slots && !isFenced()',
+			},
+			{
+				target: 'driveReschedulesOnProgress',
+				from: "if (result === 'throws') failStep()",
+				to: "if (result === 'throws') finishStep('progress')",
+			},
+			{
 				target: 'parkedDriveHasNoWork',
 				from: "state.consumers[job] = 'settled'\n\twake()",
 				to: "state.consumers[job] = 'settled'",
@@ -2428,6 +2438,16 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 				target: 'endedJobHoldsNothing',
 				from: "if (state.jobs[job] !== 'active') {\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tstate.jobs[job] = 'active'",
 				to: "if (state.jobs[job] !== 'active') {\n\t\tstate.consumers[job] = 'paused'\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tstate.jobs[job] = 'active'",
+			},
+			{
+				target: 'endedJobHoldsNothing',
+				from: "if (result !== 'none' && state.jobs[job] === 'active') end(job)",
+				to: "if (result !== 'none' && state.jobs[job] === 'active') state.jobs[job] = 'ended'",
+			},
+			{
+				target: 'endedJobHoldsNothing',
+				from: "if (state.packed[job] && state.jobs[job] === 'active') end(job)",
+				to: "if (state.packed[job] && state.jobs[job] === 'active') state.jobs[job] = 'ended'",
 			},
 			{
 				target: 'adapterSwitchesAlone',

@@ -13,15 +13,21 @@ describe('TLA-ts concurrency models', () => {
 		)
 	})
 
-	it.for(TLA_CASES)(
-		'verifies $name TLA-ts model and negative controls',
-		{ timeout: 60_000 },
-		async (entry) => {
-			const source = readTLASpec(TLA_FIXTURES_DIRECTORY, entry.name)
-			expect(renderTLAFindings(scanTLACitations(WORKSPACE_ROOT, entry, source))).toBe('')
-			const result = await scanTLA(tla, entry, source)
-			expect(renderTLAFindings(result.findings)).toBe('')
-			expect(result.distinct).toBeGreaterThan(0)
-		},
-	)
+	// The step model takes about 40 s without a stored result, so it alone has a longer limit.
+	describe.for([
+		{ timeout: 60_000, entries: TLA_CASES.filter((entry) => entry.name !== 'batchSchedulerStep') },
+		{ timeout: 240_000, entries: TLA_CASES.filter((entry) => entry.name === 'batchSchedulerStep') },
+	])('within $timeout ms', ({ timeout, entries }) => {
+		it.for(entries)(
+			'verifies $name TLA-ts model and negative controls',
+			{ timeout },
+			async (entry) => {
+				const source = readTLASpec(TLA_FIXTURES_DIRECTORY, entry.name)
+				expect(renderTLAFindings(scanTLACitations(WORKSPACE_ROOT, entry, source))).toBe('')
+				const result = await scanTLA(tla, entry, source)
+				expect(renderTLAFindings(result.findings)).toBe('')
+				expect(result.distinct).toBeGreaterThan(0)
+			},
+		)
+	})
 })

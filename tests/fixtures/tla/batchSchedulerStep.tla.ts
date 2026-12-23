@@ -1,25 +1,34 @@
 // Model: BatchScheduler step, drive loop, and adapter fence while caller code runs inside a step
 // Traces:
+// - src/core/schedulers/BatchScheduler.ts:443-538 (predict, generate)
 // - src/core/schedulers/BatchScheduler.ts:634-694 (adapt)
 // - src/core/schedulers/BatchScheduler.ts:788-798 (#serialize)
 // - src/core/schedulers/BatchScheduler.ts:801-829 (#pull)
 // - src/core/schedulers/BatchScheduler.ts:832-856 (#deliver)
+// - src/core/schedulers/BatchScheduler.ts:859-881 (#rejectPending)
+// - src/core/schedulers/BatchScheduler.ts:884-902 (#bindAbort)
 // - src/core/schedulers/BatchScheduler.ts:906-923 (#cancelJob)
 // - src/core/schedulers/BatchScheduler.ts:926-955 (#scheduleDrive, #drive)
+// - src/core/schedulers/BatchScheduler.ts:959-964 (#yieldConsumers)
 // - src/core/schedulers/BatchScheduler.ts:977-989 (#hasDemand)
 // - src/core/schedulers/BatchScheduler.ts:992-1024 (#drainActive, #notifyDrained)
-// - src/core/schedulers/BatchScheduler.ts:1029-1319 (#runStep, #purgeAborted)
-// - src/core/schedulers/BatchScheduler.ts:1348-1354 (#holds)
-// - src/core/schedulers/BatchScheduler.ts:1358-1446 (#drainForced)
-// - src/core/schedulers/BatchScheduler.ts:1450-1501 (#admitWaiting)
-// - src/core/schedulers/BatchScheduler.ts:1627-1743 (#cachePrefixBlocks, #insertPrefixNode)
-// - src/core/schedulers/BatchScheduler.ts:1971-1978 (#releaseSlot)
+// - src/core/schedulers/BatchScheduler.ts:1029-1320 (#runStep, #purgeAborted)
+// - src/core/schedulers/BatchScheduler.ts:1324-1346 (#releaseHeld)
+// - src/core/schedulers/BatchScheduler.ts:1349-1355 (#holds)
+// - src/core/schedulers/BatchScheduler.ts:1359-1447 (#drainForced)
+// - src/core/schedulers/BatchScheduler.ts:1451-1502 (#admitWaiting)
+// - src/core/schedulers/BatchScheduler.ts:1628-1744 (#cachePrefixBlocks, #insertPrefixNode)
+// - src/core/schedulers/BatchScheduler.ts:1747-1779 (#evictBindings, #evictPrefixes)
+// - src/core/schedulers/BatchScheduler.ts:1972-1979 (#releaseSlot)
+// - src/core/schedulers/BatchScheduler.ts:2065-2184 (caller code guards)
 //
 // Bounds:
 // - 2 jobs (0, 1), 2 pages and 2 prefix nodes per job
 // - 1 or 2 slots
 // - 1 adapter switch
 // - `destroy`, an aborted switch, a direct `step()`, and the drain notification stay with batchSchedulerFence and the tests
+// - No transition: a pull of a paused sibling from caller code inside a step, a forced token delivered while its job runs on,
+//   a prefill chunk with no readout, and another holder of the `#serialize` gate
 //
 // Caller code runs in the steps 'clearing', 'forcing', 'packed', 'caching', and 'drawing', where
 // `abort`, `start`, and `adaptStart` interleave. In 'drawing', a throw ends its job as `last` does.
@@ -108,11 +117,17 @@ function insertNode(job: number): void {
 }
 
 function finishStep(outcome: 'progress' | 'nothing' | 'failure'): void {
+	const unserved =
+		outcome === 'progress' && [0, 1].some((job) => state.packed[job] && isPulling(job))
+	const unadmitted = outcome === 'nothing' && (state.step === 'idle' || state.step === 'clearing')
 	for (const job of [0, 1]) {
 		if (state.jobs[job] === 'aborted') end(job)
 		if (outcome !== 'failure') state.packed[job] = false
 	}
-	const stalled = outcome === 'nothing' && (isPulling(0) || isPulling(1))
+	const stalled =
+		unserved ||
+		(unadmitted && canProgress()) ||
+		(outcome === 'nothing' && (isPulling(0) || isPulling(1)))
 	state.step = 'idle'
 	state.cursor = 0
 	state.admittedAt = 'idle'
