@@ -1,5 +1,5 @@
 import type { TokenizerOptions } from '@src/core'
-import { joinBytes, Tokenizer, TOKENIZER_PATTERNS } from '@src/core'
+import { joinBytes, splitPieces, Tokenizer, TOKENIZER_PATTERNS, WordMerge } from '@src/core'
 import { arrayOf, isRecord } from '@orkestrel/contract'
 import { captureError } from '@orkestrel/test'
 import { Session } from 'node:inspector/promises'
@@ -394,7 +394,7 @@ describe('Tokenizer', () => {
 		it('refuses a byte the vocabulary lacks on every call, and encodes the piece beside it', () => {
 			const absent = String.fromCodePoint(0x104)
 			const partial = new Tokenizer({
-				...whole,
+				...options,
 				tokens: buildFixtureTokens().filter((token) => token !== absent),
 				types: buildFixtureTypes().slice(1),
 			})
@@ -509,6 +509,107 @@ describe('Tokenizer', () => {
 			]) {
 				const error = captureError(() => Reflect.apply(tokenizer.encode, tokenizer, ['hi', bad]))
 				expect(error).toMatchObject({ code: 'ARGUMENT' })
+			}
+		})
+
+		it('matches WordMerge and mergeByRescan across sample text, every pattern preset, and pieces above 4,096 bytes', () => {
+			const fixtureTokens = buildFixtureTokens()
+			const tokenIds = new Map(fixtureTokens.map((token, id) => [token, id]))
+			const ranks = new Map(FIXTURE_MERGES.map((merge, rank) => [merge, rank]))
+			const longWord = 'hello'.repeat(900)
+			const samples = [...TOKENIZER_SAMPLE, longWord, `${FIXTURE_SPECIAL}${longWord}world`]
+			for (const patterns of Object.values(TOKENIZER_PATTERNS)) {
+				const candidate = new Tokenizer({ ...options, patterns })
+				for (const text of samples) {
+					const expected: number[] = []
+					const currentPieces = patterns.reduce<readonly string[]>(
+						(pieces, pattern) => pieces.flatMap((piece) => splitPieces(piece, pattern)),
+						text.length === 0 ? [] : [text],
+					)
+					for (const piece of currentPieces) {
+						for (const symbol of new WordMerge(encodeByteLevel(piece), { ranks }).execute()) {
+							expected.push(tokenIds.get(symbol) ?? -1)
+						}
+					}
+					expect(candidate.encode(text, { special: false })).toStrictEqual(expected)
+				}
+			}
+			const raw = new Tokenizer({ ...options, patterns: [] })
+			const rescanned: number[] = []
+			for (const symbol of mergeByRescan(encodeByteLevel(longWord), ranks)) {
+				rescanned.push(tokenIds.get(symbol) ?? -1)
+			}
+			expect(raw.encode(longWord, { special: false })).toStrictEqual(rescanned)
+		})
+
+		it('gives the last entry precedence when a merge string repeats', () => {
+			const repeated = new Tokenizer({
+				tokens: [...buildFixtureTokens(), 'ab', 'bc', 'abc'],
+				types: [...buildFixtureTypes(), 1, 1, 1],
+				merges: ['a b', 'b c', 'a b'],
+				patterns: [],
+			})
+			const base = buildFixtureTokens().length
+			expect(repeated.encode('abc')).toStrictEqual([98, base + 1])
+		})
+
+		it('encodes lone surrogates identically to U+FFFD inside and outside the cache', () => {
+			const patterns: readonly RegExp[] = []
+			const raw = new Tokenizer({ ...options, patterns })
+			const longLone = `${'a'.repeat(40)}\ud800b`
+			const longReplacement = `${'a'.repeat(40)}\ufffdb`
+			expect(raw.encode('\ud800')).toStrictEqual(raw.encode('\ufffd'))
+			expect(raw.encode('a\udc00b')).toStrictEqual(raw.encode('a\ufffdb'))
+			expect(raw.encode(longLone)).toStrictEqual(raw.encode(longReplacement))
+		})
+
+		it('encodes a single-ASCII special token as its byte id and refuses a standalone missing byte', () => {
+			const tokens = buildFixtureTokens()
+			const types = buildFixtureTypes().map((type, id) => (tokens[id] === 'a' ? 3 : type))
+			const singleSpecial = new Tokenizer({
+				tokens,
+				types,
+				merges: FIXTURE_MERGES,
+				patterns: [],
+			})
+			expect(singleSpecial.encode('a', { special: false })).toStrictEqual([98])
+			const absent = String.fromCodePoint(0x104)
+			const partial = new Tokenizer({
+				...options,
+				tokens: buildFixtureTokens().filter((token) => token !== absent),
+				types: buildFixtureTypes().slice(1),
+			})
+			const error = captureError(() => partial.encode('\u0004'))
+			expect(error).toMatchObject({ code: 'ARGUMENT', context: { byte: 4 } })
+		})
+
+		it('resolves pair-table hash collisions identically to WordMerge', () => {
+			const baseTokens = buildFixtureTokens()
+			const extraTokens: string[] = []
+			const extraMerges: string[] = []
+			const extraTypes: number[] = []
+			for (let left = 0; left < 20; left += 1) {
+				const a = baseTokens[66 + left] ?? 'a'
+				const b = baseTokens[66 + ((left + 1) % 20)] ?? 'b'
+				extraTokens.push(`${a}${b}`)
+				extraTypes.push(1)
+				extraMerges.push(`${a} ${b}`)
+			}
+			const colliding = new Tokenizer({
+				tokens: [...baseTokens, ...extraTokens],
+				types: [...buildFixtureTypes(), ...extraTypes],
+				merges: [...FIXTURE_MERGES, ...extraMerges],
+				patterns: TOKENIZER_PATTERNS.smollm,
+			})
+			const allMerges = [...FIXTURE_MERGES, ...extraMerges]
+			const ranks = new Map(allMerges.map((merge, rank) => [merge, rank]))
+			const map = new Map([...baseTokens, ...extraTokens].map((token, id) => [token, id]))
+			for (const word of ['AB', 'BC', 'CD', 'DE', 'EF', 'TA', 'ABAB']) {
+				const expected: number[] = []
+				for (const symbol of new WordMerge(encodeByteLevel(word), { ranks }).execute()) {
+					expected.push(map.get(symbol) ?? -1)
+				}
+				expect(colliding.encode(word)).toStrictEqual(expected)
 			}
 		})
 

@@ -12,8 +12,8 @@ import { InferError } from '../errors.js'
  * Each symbol is keyed by the position of its first character, so a merge keeps the left symbol's
  * key, drops the right symbol's, and leaves every other pair as it stood. A queue ordered by rank,
  * then by position, holds each ranked pair as it forms, and an entry whose symbols have since merged
- * into others is skipped when it reaches the front. `Tokenizer.encode` runs one per piece over its
- * merge list's ranks.
+ * into others is skipped when it reaches the front. `CLIPTokenizer.encode` runs one per piece over
+ * its merge list's ranks.
  *
  * @example
  * ```ts
