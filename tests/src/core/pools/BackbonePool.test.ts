@@ -13,6 +13,7 @@ import {
 	createSharedWeights,
 	isInferError,
 	InferError,
+	KernelForward,
 	MEMORY_ALIGNMENT,
 	MemorySource,
 } from '@src/core'
@@ -24,11 +25,13 @@ import {
 	collectGeneration,
 	createBackboneOptions,
 	createRecordingExecutor,
+	createRecordingForward,
 	createRoundOptions,
 	createTracedBackbone,
 	matchesBits,
 	matchesConcurrentMembers,
 	matchesSharedLease,
+	pickKernelForwardOptions,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
 
@@ -155,6 +158,62 @@ describe('BackbonePool', () => {
 			lone.limit,
 		])
 	})
+
+	it('hands a prefix list to the backbone it leases, which keeps a snapshot at each count and loads the longest for the next step', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const pool = await createBackbonePool({
+			create: async () => new Backbone({ ...options, forward: recording.forward, prefixes: 2 }),
+			size: 1,
+		})
+		onTestFinished(() => pool.destroy())
+		const lone = new Backbone(await createBackboneOptions(HYBRID, 32))
+		onTestFinished(() => lone.destroy())
+		const head = [72, 101, 108, 108, 111, 33]
+		const one = [...head, 10, 11, 12, 40, 41]
+		const two = [...head, 10, 11, 12, 50, 60, 70, 40, 41]
+		const [first] = await collectGeneration(pool.generate(one, { limit: 1, prefix: [6, 9] }))
+		const [second] = await collectGeneration(pool.generate(two, { limit: 1, prefix: [6, 12] }))
+		expect(recording.commands.calls).toStrictEqual([
+			['predict', 0],
+			['save', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+			['load', 9],
+			['predict', 9],
+			['save', 12],
+			['predict', 12],
+		])
+		expect([first, second]).toStrictEqual([
+			(await collectGeneration(lone.generate(one, { limit: 1 })))[0],
+			(await collectGeneration(lone.generate(two, { limit: 1 })))[0],
+		])
+	})
+
+	it.each([[-1], [1.5], [Number.NaN], [[4, -1]], [[1.5]], [[Number.NaN]]])(
+		'refuses a generation prefix of %j with ARGUMENT and the value as its context, and releases the lease',
+		async (value) => {
+			const pool = await createBackbonePool({
+				create: async () => new Backbone(await createBackboneOptions(BASE, 16)),
+				size: 1,
+			})
+			onTestFinished(() => pool.destroy())
+			const refusal = await pool
+				.generate(ONE, { prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+				context: { prefix: value },
+			})
+			const [tokens] = await collectGeneration(
+				pool.generate(ONE, { limit: 2 }, AbortSignal.timeout(LEASE_WAIT)),
+			)
+			expect(tokens).toHaveLength(2)
+		},
+	)
 
 	it('refuses a created backbone of another base with BINDING and destroys it, refuses a size that is no positive integer with ARGUMENT before it loads, and rejects every call after destroy with DESTROYED', async () => {
 		const events = createRecorder<LeaseEvent>()

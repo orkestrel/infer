@@ -4086,6 +4086,17 @@ describe('Backbone prefix snapshots', () => {
 		[33, 17, 90, 11],
 	]
 	const tail: readonly number[] = [44, 55]
+	const question: readonly number[] = [10, 11, 12]
+	const opener: readonly number[] = [40, 41]
+	// The prompts of a loop's six steps: the 6 system rows, the 3 question rows, one finished turn of
+	// 3 rows for each step before, and the 2 opener rows, so step k's conversation closes at row
+	// 9 + 3k. A finished turn holds other rows than the opener the step before it ran.
+	const steps: ReadonlyArray<readonly number[]> = Array.from({ length: 6 }, (_entry, step) => [
+		...system,
+		...question,
+		...Array.from({ length: step }, (_row, turn) => [50 + turn, 60 + turn, 70 + turn]).flat(),
+		...opener,
+	])
 
 	it('restores a hybrid system prefix for the next conversation, so it forwards only the rows after it and draws the tokens and logits of a cold backbone', async () => {
 		const options = await createBackboneOptions(HYBRID, TINY_HYBRID_LIMIT)
@@ -4364,6 +4375,884 @@ describe('Backbone prefix snapshots', () => {
 		const [coldDrawn] = await collectGeneration(cold.generate(pictured, { limit: 1 }))
 		expect([drawn, again]).toStrictEqual([coldDrawn, coldDrawn])
 	})
+
+	it('keeps a head and a conversation boundary in one generation, so the next step loads the conversation and forwards its new rows alone, and another conversation loads the head', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(HYBRID, 32))
+		onTestFinished(() => cold.destroy())
+		const [one, two, three] = steps
+		const other = [...system, ...second, ...opener]
+		const [opened] = await collectGeneration(
+			backbone.generate(requireValue(one), { limit: 1, prefix: [6, 9] }),
+		)
+		const stepped = recording.commands.calls.length
+		const [next] = await collectGeneration(
+			backbone.generate(requireValue(two), { limit: 1, prefix: [6, 12] }),
+		)
+		const read = recording.commands.calls.length
+		const warm = await backbone.predict(requireValue(three))
+		const branched = recording.commands.calls.length
+		const [fresh] = await collectGeneration(backbone.generate(other, { limit: 1, prefix: [6, 9] }))
+		// The first step runs the 6 head rows, keeps them, runs the 3 question rows, keeps the 9, and
+		// runs the opening.
+		expect(recording.commands.calls.slice(0, stepped)).toStrictEqual([
+			['predict', 0],
+			['save', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+		])
+		// The second step's prompt leaves the live rows inside the first opening, which a delta block
+		// cannot rewind into: it loads the 9 rows the first step kept and runs the 3 of the turn.
+		expect(recording.commands.calls.slice(stepped, read)).toStrictEqual([
+			['load', 9],
+			['predict', 9],
+			['save', 12],
+			['predict', 12],
+		])
+		expect(recording.commands.calls.slice(read, branched)).toStrictEqual([
+			['load', 12],
+			['predict', 12],
+		])
+		expect(recording.commands.calls.slice(branched)).toStrictEqual([
+			['load', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+		])
+		const [coldOpened] = await collectGeneration(cold.generate(requireValue(one), { limit: 1 }))
+		const [coldNext] = await collectGeneration(cold.generate(requireValue(two), { limit: 1 }))
+		const [coldFresh] = await collectGeneration(cold.generate(other, { limit: 1 }))
+		expect([opened, next, fresh]).toStrictEqual([coldOpened, coldNext, coldFresh])
+		expect(matchesBits(warm, await predictCold(HYBRID, requireValue(three), 32))).toBe(true)
+	})
+
+	it.each([
+		[
+			[6, 9],
+			[
+				['predict', 0],
+				['save', 6],
+				['predict', 6],
+				['save', 9],
+				['predict', 9],
+			],
+		],
+		[
+			[9, 6, 6, 0],
+			[
+				['predict', 0],
+				['save', 6],
+				['predict', 6],
+				['save', 9],
+				['predict', 9],
+			],
+		],
+		[
+			[16],
+			[
+				['predict', 0],
+				['save', 10],
+				['predict', 10],
+			],
+		],
+		[
+			[10, 16],
+			[
+				['predict', 0],
+				['save', 10],
+				['predict', 10],
+			],
+		],
+		[
+			[6],
+			[
+				['predict', 0],
+				['save', 6],
+				['predict', 6],
+			],
+		],
+		[
+			6,
+			[
+				['predict', 0],
+				['save', 6],
+				['predict', 6],
+			],
+		],
+		[[], [['predict', 0]]],
+		[[0], [['predict', 0]]],
+	] as const)(
+		'reads a prefix of %j as a set of counts in ascending order, each at most the rows before the last',
+		async (prefix, commands) => {
+			const options = await createBackboneOptions(HYBRID, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => backbone.destroy())
+			const cold = new Backbone(await createBackboneOptions(HYBRID, 32))
+			onTestFinished(() => cold.destroy())
+			const prompt = requireValue(steps[0])
+			const [drawn] = await collectGeneration(backbone.generate(prompt, { limit: 1, prefix }))
+			const [coldDrawn] = await collectGeneration(cold.generate(prompt, { limit: 1 }))
+			expect(prompt).toHaveLength(11)
+			expect(recording.commands.calls).toStrictEqual(commands)
+			expect(drawn).toStrictEqual(coldDrawn)
+		},
+	)
+
+	it('holds the head and the latest conversation boundary through six steps with prefixes 2, so each step loads the boundary before it and another conversation loads the head', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(HYBRID, 32))
+		onTestFinished(() => cold.destroy())
+		const drawn: Array<readonly number[]> = []
+		const reference: Array<readonly number[]> = []
+		for (const [step, prompt] of steps.entries()) {
+			const [tokens] = await collectGeneration(
+				backbone.generate(prompt, { limit: 1, prefix: [6, 9 + 3 * step] }),
+			)
+			const [coldTokens] = await collectGeneration(cold.generate(prompt, { limit: 1 }))
+			drawn.push(tokens)
+			reference.push(coldTokens)
+		}
+		const looped = recording.commands.calls.length
+		await collectGeneration(
+			backbone.generate([...system, ...second, ...opener], { limit: 1, prefix: [6, 9] }),
+		)
+		expect(steps).toHaveLength(6)
+		expect(recording.commands.calls.slice(0, looped)).toStrictEqual([
+			['predict', 0],
+			['save', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+			...[9, 12, 15, 18, 21].flatMap((held) => [
+				['load', held],
+				['predict', held],
+				['save', held + 3],
+				['predict', held + 3],
+			]),
+		])
+		expect(recording.commands.calls.slice(looped)).toStrictEqual([
+			['load', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+		])
+		expect(drawn).toStrictEqual(reference)
+	})
+
+	it('keeps the longest boundary alone with prefixes 1, so a list runs the commands of its longest count step after step and the head is not held', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 1 })
+		onTestFinished(() => backbone.destroy())
+		const loneOptions = await createBackboneOptions(HYBRID, 32)
+		const loneRecording = createRecordingForward(
+			new KernelForward(pickKernelForwardOptions(loneOptions)),
+		)
+		const lone = new Backbone({ ...loneOptions, forward: loneRecording.forward, prefixes: 1 })
+		onTestFinished(() => lone.destroy())
+		for (const [step, prompt] of steps.entries()) {
+			await collectGeneration(backbone.generate(prompt, { limit: 1, prefix: [6, 9 + 3 * step] }))
+			await collectGeneration(lone.generate(prompt, { limit: 1, prefix: 9 + 3 * step }))
+		}
+		const looped = recording.commands.calls.length
+		await collectGeneration(
+			backbone.generate([...system, ...second, ...opener], { limit: 1, prefix: [6, 9] }),
+		)
+		expect(recording.commands.calls.slice(0, looped)).toStrictEqual([
+			['predict', 0],
+			['save', 9],
+			['predict', 9],
+			...[9, 12, 15, 18, 21].flatMap((held) => [
+				['load', held],
+				['predict', held],
+				['save', held + 3],
+				['predict', held + 3],
+			]),
+		])
+		expect(loneRecording.commands.calls).toStrictEqual(recording.commands.calls.slice(0, looped))
+		// No snapshot holds the head, so another conversation over it runs from row 0.
+		expect(recording.commands.calls.slice(looped)).toStrictEqual([
+			['predict', 0],
+			['save', 9],
+			['predict', 9],
+		])
+	})
+
+	it('marks a snapshot used when a generation names its boundary or its prompt loads it, never when a capture continues from it', async () => {
+		const [a, b, c] = [
+			[...system, 10, 11, 12],
+			[...system, 20, 21, 22],
+			[...system, 30, 31, 32],
+		]
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		await collectGeneration(backbone.generate([...system, ...tail], { limit: 1, prefix: 6 }))
+		const headed = recording.commands.calls.length
+		await collectGeneration(
+			backbone.generate([...requireValue(a), ...tail], { limit: 1, prefix: 9 }),
+		)
+		await collectGeneration(
+			backbone.generate([...requireValue(b), ...tail], { limit: 1, prefix: 9 }),
+		)
+		const dropped = recording.commands.calls.length
+		await collectGeneration(
+			backbone.generate([...requireValue(c), ...tail], { limit: 1, prefix: 9 }),
+		)
+		// The second and third captures continue from the head without marking it used, so the third's
+		// snapshot drops the head, and the fourth generation runs from row 0.
+		expect(recording.commands.calls.slice(headed, dropped)).toStrictEqual([
+			['load', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+			['load', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+		])
+		expect(recording.commands.calls.slice(dropped)).toStrictEqual([
+			['predict', 0],
+			['save', 9],
+			['predict', 9],
+		])
+		const namedOptions = await createBackboneOptions(HYBRID, 32)
+		const namedRecording = createRecordingForward(
+			new KernelForward(pickKernelForwardOptions(namedOptions)),
+		)
+		const named = new Backbone({ ...namedOptions, forward: namedRecording.forward, prefixes: 2 })
+		onTestFinished(() => named.destroy())
+		await collectGeneration(named.generate([...system, ...tail], { limit: 1, prefix: 6 }))
+		const kept = namedRecording.commands.calls.length
+		for (const conversation of [a, b, c]) {
+			await collectGeneration(
+				named.generate([...requireValue(conversation), ...tail], { limit: 1, prefix: [6, 9] }),
+			)
+		}
+		// Naming the head in each generation keeps it: every one of them loads it.
+		expect(namedRecording.commands.calls.slice(kept)).toStrictEqual(
+			[a, b, c].flatMap(() => [
+				['load', 6],
+				['predict', 6],
+				['save', 9],
+				['predict', 9],
+			]),
+		)
+	})
+
+	it('keeps no snapshot of a head no snapshot holds while a longer held snapshot starts the prompt, so the step forwards no row before that snapshot', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 3 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(HYBRID, 32))
+		onTestFinished(() => cold.destroy())
+		const [one, two, three] = steps
+		const rival = [...requireValue(heads[1]), 1, 2, ...question, ...opener]
+		await collectGeneration(backbone.generate(requireValue(one), { limit: 1, prefix: [6, 9] }))
+		await collectGeneration(backbone.generate(requireValue(two), { limit: 1, prefix: [6, 12] }))
+		// Another conversation under another head: its two snapshots drop the first head.
+		await collectGeneration(backbone.generate(rival, { limit: 1, prefix: [6, 9] }))
+		const before = recording.commands.calls.length
+		const [drawn] = await collectGeneration(
+			backbone.generate(requireValue(three), { limit: 1, prefix: [6, 15] }),
+		)
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['load', 12],
+			['predict', 12],
+			['save', 15],
+			['predict', 15],
+		])
+		const [coldDrawn] = await collectGeneration(cold.generate(requireValue(three), { limit: 1 }))
+		expect(drawn).toStrictEqual(coldDrawn)
+		// The head ran in no generation since it dropped, so the next conversation over it runs it.
+		const after = recording.commands.calls.length
+		await collectGeneration(
+			backbone.generate([...system, ...second, ...opener], { limit: 1, prefix: [6, 9] }),
+		)
+		expect(recording.commands.calls.slice(after)).toStrictEqual([
+			['predict', 0],
+			['save', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+		])
+	})
+
+	it.each([
+		{ name: 'attention blocks alone', base: BASE },
+		{ name: 'delta blocks', base: HYBRID },
+	])(
+		"keeps no snapshot of a head no snapshot holds while the slot's parked rows start the prompt and run past it on a base of $name, so the step runs the commands of naming its conversation alone",
+		async ({ base }) => {
+			const options = await createBackboneOptions(base, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({
+				...options,
+				forward: recording.forward,
+				prefixes: 2,
+				slots: 2,
+			})
+			onTestFinished(() => backbone.destroy())
+			const cold = new Backbone(await createBackboneOptions(base, 32))
+			onTestFinished(() => cold.destroy())
+			const one = [...requireValue(heads[0]), ...question, ...opener]
+			const rival = [...requireValue(heads[2]), ...question, ...opener]
+			const two = [...one, 50, 51, 52, ...opener]
+			await collectGeneration(backbone.generate(one, { limit: 1, slot: 'a', prefix: [4, 7] }))
+			// Another conversation on another slot: its two snapshots drop both of the first one's, whose
+			// 9 rows stay parked.
+			await collectGeneration(backbone.generate(rival, { limit: 1, slot: 'b', prefix: [4, 7] }))
+			const before = recording.commands.calls.length
+			const [drawn] = await collectGeneration(
+				backbone.generate(two, { limit: 1, slot: 'a', prefix: [4, 12] }),
+			)
+			// The step parks the rival's 9 rows, loads its own 9, and continues them: the 4 head rows run
+			// in no forward again, and no snapshot of them is kept.
+			expect(recording.commands.calls.slice(before)).toStrictEqual([
+				['save', 9],
+				['load', 9],
+				['predict', 9],
+				['save', 12],
+				['predict', 12],
+			])
+			const [coldDrawn] = await collectGeneration(cold.generate(two, { limit: 1 }))
+			expect(drawn).toStrictEqual(coldDrawn)
+			// The head ran in no generation since it dropped, so another conversation over it runs it.
+			const after = recording.commands.calls.length
+			await collectGeneration(
+				backbone.generate([...requireValue(heads[0]), ...second, ...opener], {
+					limit: 1,
+					slot: 'c',
+					prefix: [4, 7],
+				}),
+			)
+			expect(
+				recording.commands.calls.slice(after).filter(([operation]) => operation === 'save'),
+			).toContainEqual(['save', 4])
+		},
+	)
+
+	it.each([
+		{ name: 'attention blocks alone', base: BASE },
+		{ name: 'delta blocks', base: HYBRID },
+	])(
+		'continues the live rows of a base of $name under a head and a conversation no snapshot holds, where a budget keeps none',
+		async ({ base }) => {
+			const options = await createBackboneOptions(base, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({
+				...options,
+				forward: recording.forward,
+				prefixes: 2,
+				budget: 1,
+			})
+			onTestFinished(() => backbone.destroy())
+			const cold = new Backbone(await createBackboneOptions(base, 32))
+			onTestFinished(() => cold.destroy())
+			const one = [...requireValue(heads[0]), ...question, ...opener]
+			const two = [...one, 50, 51, 52, ...opener]
+			await collectGeneration(backbone.generate(one, { limit: 1, prefix: [4, 7] }))
+			const before = recording.commands.calls.length
+			const [drawn] = await collectGeneration(backbone.generate(two, { limit: 1, prefix: [4, 12] }))
+			// No snapshot fits the budget, so each step's saves keep none; the second step still continues
+			// the 9 rows the first left live, as a step that names no boundary does.
+			expect(recording.commands.calls.slice(before)).toStrictEqual([
+				['predict', 9],
+				['save', 12],
+				['predict', 12],
+			])
+			const [coldDrawn] = await collectGeneration(cold.generate(two, { limit: 1 }))
+			expect(drawn).toStrictEqual(coldDrawn)
+		},
+	)
+
+	it('continues the rows a prompt shares with the live rows of a base of attention blocks alone past a head no snapshot holds, where the prompt parts from them and a budget keeps none', async () => {
+		const options = await createBackboneOptions(BASE, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({
+			...options,
+			forward: recording.forward,
+			prefixes: 2,
+			budget: 1,
+		})
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(BASE, 32))
+		onTestFinished(() => cold.destroy())
+		const head = requireValue(heads[0])
+		const one = [...head, ...question, ...opener]
+		const two = [...head, ...question, 50, 51, 52, ...opener]
+		await collectGeneration(backbone.generate(one, { limit: 1, prefix: [4, 7] }))
+		const before = recording.commands.calls.length
+		const [drawn] = await collectGeneration(backbone.generate(two, { limit: 1, prefix: [4, 10] }))
+		// The second prompt holds 7 of the 9 live rows, the head and the question, then parts from them:
+		// the step continues those 7, and the 4 head rows run in no forward again.
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['predict', 7],
+			['save', 10],
+			['predict', 10],
+		])
+		const [coldDrawn] = await collectGeneration(cold.generate(two, { limit: 1 }))
+		expect(drawn).toStrictEqual(coldDrawn)
+	})
+
+	it.each([
+		{ name: 'attention blocks alone', base: BASE },
+		{ name: 'delta blocks', base: HYBRID },
+	])(
+		"keeps the copy of a count the slot's live rows end at with no forward on a base of $name, so a later forward that loads it returns the logits of a cold backbone",
+		async ({ base }) => {
+			const options = await createBackboneOptions(base, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => backbone.destroy())
+			const cold = new Backbone(await createBackboneOptions(base, 32))
+			onTestFinished(() => cold.destroy())
+			const one = [...requireValue(heads[0]), ...question, ...opener]
+			const two = [...one, 50, 51, 52, ...opener]
+			await backbone.predict(one)
+			const before = recording.commands.calls.length
+			const [drawn] = await collectGeneration(backbone.generate(two, { limit: 1, prefix: 9 }))
+			// The forward holds exactly the 9 rows the count names, so their copy is taken as they stand.
+			expect(recording.commands.calls.slice(before)).toStrictEqual([
+				['save', 9],
+				['predict', 9],
+			])
+			const [coldDrawn] = await collectGeneration(cold.generate(two, { limit: 1 }))
+			expect(drawn).toStrictEqual(coldDrawn)
+			// Another sequence takes the live rows; a sequence over the 9 rows then loads their copy.
+			await backbone.predict([...requireValue(heads[2]), ...question])
+			const sequence = [...one, 80, 81]
+			const after = recording.commands.calls.length
+			const warm = await backbone.predict(sequence)
+			const fresh = await cold.predict(sequence)
+			expect(recording.commands.calls.slice(after)).toStrictEqual([
+				['load', 9],
+				['predict', 9],
+			])
+			expect(matchesBits(warm, fresh)).toBe(true)
+		},
+	)
+
+	it.each([
+		{
+			name: 'attention blocks alone, with no forward',
+			base: BASE,
+			commands: [
+				['save', 4],
+				['predict', 4],
+				['save', 7],
+				['predict', 7],
+			],
+		},
+		{
+			name: 'delta blocks, by a forward from row 0',
+			base: HYBRID,
+			commands: [
+				['predict', 0],
+				['save', 4],
+				['predict', 4],
+				['save', 7],
+				['predict', 7],
+			],
+		},
+	])(
+		'keeps the copy of a head where the prompt parts from the live rows of a base of $name, so a later forward that loads it returns the logits of a cold backbone',
+		async ({ base, commands }) => {
+			const options = await createBackboneOptions(base, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => backbone.destroy())
+			const cold = new Backbone(await createBackboneOptions(base, 32))
+			onTestFinished(() => cold.destroy())
+			const head = requireValue(heads[0])
+			const next = [...head, ...second, ...opener]
+			await backbone.predict([...head, ...question, ...opener])
+			const before = recording.commands.calls.length
+			const [drawn] = await collectGeneration(backbone.generate(next, { limit: 1, prefix: [4, 7] }))
+			// The live rows hold the 4 head rows and 5 rows the prompt does not: an attention block's
+			// first rows stand as a forward over the head leaves them, and a delta block's state does not.
+			expect(recording.commands.calls.slice(before)).toStrictEqual(commands)
+			const [coldDrawn] = await collectGeneration(cold.generate(next, { limit: 1 }))
+			expect(drawn).toStrictEqual(coldDrawn)
+			// Another sequence takes the live rows; a sequence over the head then loads its copy.
+			await backbone.predict([...requireValue(heads[2]), ...question])
+			const sequence = [...head, 80, 81]
+			const after = recording.commands.calls.length
+			const warm = await backbone.predict(sequence)
+			const fresh = await cold.predict(sequence)
+			expect(recording.commands.calls.slice(after)).toStrictEqual([
+				['load', 4],
+				['predict', 4],
+			])
+			expect(matchesBits(warm, fresh)).toBe(true)
+		},
+	)
+
+	it("keeps the copy of a count that ends one row before the prompt's last with no forward where the live rows of a base of attention blocks alone hold the whole prompt, so a retry forwards its last row alone", async () => {
+		const options = await createBackboneOptions(BASE, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(BASE, 32))
+		onTestFinished(() => cold.destroy())
+		const prompt = [...requireValue(heads[0]), ...question, ...opener]
+		await collectGeneration(backbone.generate(prompt, { limit: 1 }))
+		const before = recording.commands.calls.length
+		const [drawn] = await collectGeneration(backbone.generate(prompt, { limit: 1, prefix: 8 }))
+		// The retry's first forward runs the prompt's last row over the 8 live rows before it, which
+		// are the count's rows.
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['save', 8],
+			['predict', 8],
+		])
+		const [coldDrawn] = await collectGeneration(cold.generate(prompt, { limit: 1 }))
+		expect(drawn).toStrictEqual(coldDrawn)
+		// Another sequence takes the live rows; a sequence over the 8 rows then loads their copy.
+		await backbone.predict([...requireValue(heads[2]), ...question])
+		const sequence = [...prompt.slice(0, 8), 80, 81]
+		const after = recording.commands.calls.length
+		const warm = await backbone.predict(sequence)
+		const fresh = await cold.predict(sequence)
+		expect(recording.commands.calls.slice(after)).toStrictEqual([
+			['load', 8],
+			['predict', 8],
+		])
+		expect(matchesBits(warm, fresh)).toBe(true)
+	})
+
+	it.each([
+		{ name: 'the head and a boundary the second step supersedes', named: [4, 7] },
+		{ name: 'the head alone', named: [4] },
+	])(
+		"drops the snapshot a step's boundary supersedes before it makes room in the budget, so another conversation's parked rows stay where the first step named $name",
+		async ({ named }) => {
+			const options = await createBackboneOptions(HYBRID, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			// A snapshot or a parked slot of n rows rests in 256 n + 16,896 bytes here. The budget holds
+			// the 4-row head, the 10-row boundary, and 9 parked rows (56,576 bytes), and not the 7-row
+			// boundary beside them (75,264 bytes).
+			const backbone = new Backbone({
+				...options,
+				forward: recording.forward,
+				prefixes: 2,
+				slots: 2,
+				budget: 65_920,
+			})
+			onTestFinished(() => backbone.destroy())
+			const head = requireValue(heads[0])
+			const one = [...head, ...question, ...opener]
+			const other = [...requireValue(heads[2]), ...question, ...opener]
+			const two = [...head, ...question, 60, 61, 62, ...opener]
+			await collectGeneration(backbone.generate(one, { limit: 1, slot: 'a', prefix: named }))
+			await collectGeneration(backbone.generate(other, { limit: 1, slot: 'b' }))
+			await collectGeneration(backbone.generate(two, { limit: 1, slot: 'a', prefix: [4, 10] }))
+			const before = recording.commands.calls.length
+			await collectGeneration(backbone.generate([...other, 70, 71], { limit: 1, slot: 'b' }))
+			// The other conversation parks the first one's 12 rows, loads its own 9, and continues them.
+			expect(recording.commands.calls.slice(before)).toStrictEqual([
+				['save', 12],
+				['load', 9],
+				['predict', 9],
+			])
+			const after = recording.commands.calls.length
+			await backbone.predict([...two.slice(0, 10), 80, 81])
+			expect(recording.commands.calls.slice(after)).toStrictEqual([
+				['load', 10],
+				['predict', 10],
+			])
+		},
+	)
+
+	it('restores a prefix snapshot to the bit in the fast mode, so a forward that loads it returns the logits of a backbone without snapshots', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const context = { ...options.context, strict: false }
+		const recording = createRecordingForward(
+			new KernelForward({ ...pickKernelForwardOptions(options), context }),
+		)
+		const backbone = new Backbone({ ...options, context, forward: recording.forward, prefixes: 1 })
+		onTestFinished(() => backbone.destroy())
+		const coldOptions = await createBackboneOptions(HYBRID, 32)
+		const coldContext = { ...coldOptions.context, strict: false }
+		const cold = new Backbone({
+			...coldOptions,
+			context: coldContext,
+			forward: new KernelForward({
+				...pickKernelForwardOptions(coldOptions),
+				context: coldContext,
+			}),
+		})
+		onTestFinished(() => cold.destroy())
+		const boundary = [...system, ...question]
+		const sequence = [...boundary, 50, 60, 70, 40, 41]
+		await collectGeneration(backbone.generate([...boundary, ...opener], { limit: 1, prefix: 9 }))
+		const before = recording.commands.calls.length
+		const warm = await backbone.predict(sequence)
+		const fresh = await cold.predict(sequence)
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['load', 9],
+			['predict', 9],
+		])
+		expect(warm.every((value) => Number.isFinite(value))).toBe(true)
+		expect(
+			warm.reduce((most, value, index) => Math.max(most, Math.abs(value - (fresh[index] ?? 0))), 0),
+		).toBe(0)
+		expect(matchesBits(warm, fresh)).toBe(true)
+	})
+
+	it('runs the steps of a loop in the fast mode over two boundaries a step, so each step loads the boundary before it and draws the tokens and logits of a backbone without snapshots', async () => {
+		const options = await createBackboneOptions(HYBRID, 32)
+		const context = { ...options.context, strict: false }
+		const recording = createRecordingForward(
+			new KernelForward({ ...pickKernelForwardOptions(options), context }),
+		)
+		const backbone = new Backbone({ ...options, context, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const coldOptions = await createBackboneOptions(HYBRID, 32)
+		const coldContext = { ...coldOptions.context, strict: false }
+		const cold = new Backbone({
+			...coldOptions,
+			context: coldContext,
+			forward: new KernelForward({
+				...pickKernelForwardOptions(coldOptions),
+				context: coldContext,
+			}),
+		})
+		onTestFinished(() => cold.destroy())
+		const drawn: Array<readonly number[]> = []
+		const reference: Array<readonly number[]> = []
+		for (const [step, prompt] of steps.slice(0, 4).entries()) {
+			const [tokens] = await collectGeneration(
+				backbone.generate(prompt, { limit: 2, prefix: [6, 9 + 3 * step] }),
+			)
+			const [coldTokens] = await collectGeneration(cold.generate(prompt, { limit: 2 }))
+			drawn.push(tokens)
+			reference.push(coldTokens)
+		}
+		const before = recording.commands.calls.length
+		const warm = await backbone.predict(requireValue(steps[4]))
+		const fresh = await cold.predict(requireValue(steps[4]))
+		expect(recording.commands.calls.filter(([operation]) => operation === 'load')).toStrictEqual([
+			['load', 9],
+			['load', 12],
+			['load', 15],
+			['load', 18],
+		])
+		expect(recording.commands.calls.slice(before)).toStrictEqual([
+			['load', 18],
+			['predict', 18],
+		])
+		expect(drawn).toStrictEqual(reference)
+		expect(warm.every((value) => Number.isFinite(value))).toBe(true)
+		expect(matchesBits(warm, fresh)).toBe(true)
+	})
+
+	it('keeps two boundaries a step on a base of attention blocks alone, so a step continues its live rows, another conversation loads the head, and each draws the tokens of a cold backbone', async () => {
+		const options = await createBackboneOptions(BASE, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(BASE, 32))
+		onTestFinished(() => cold.destroy())
+		const drawn: Array<readonly number[]> = []
+		const reference: Array<readonly number[]> = []
+		for (const [step, prompt] of steps.entries()) {
+			const [tokens] = await collectGeneration(
+				backbone.generate(prompt, { limit: 1, prefix: [6, 9 + 3 * step] }),
+			)
+			const [coldTokens] = await collectGeneration(cold.generate(prompt, { limit: 1 }))
+			drawn.push(tokens)
+			reference.push(coldTokens)
+		}
+		const looped = recording.commands.calls.length
+		await backbone.predict([1, 2, 3])
+		const warm = await backbone.predict(requireValue(steps[5]))
+		const loaded = recording.commands.calls.length
+		const other = [...system, ...second, ...opener]
+		const [fresh] = await collectGeneration(backbone.generate(other, { limit: 1, prefix: [6, 9] }))
+		const [coldFresh] = await collectGeneration(cold.generate(other, { limit: 1 }))
+		// Attention rows rewind, so each step continues the 9 + 3k rows its prompt shares with the live
+		// rows and loads nothing.
+		expect(recording.commands.calls.slice(0, looped)).toStrictEqual([
+			['predict', 0],
+			['save', 6],
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+			...[9, 12, 15, 18, 21].flatMap((held) => [
+				['predict', held],
+				['save', held + 3],
+				['predict', held + 3],
+			]),
+		])
+		// Another sequence takes the live rows; the loop's last prompt then loads its 24 kept rows.
+		expect(recording.commands.calls.slice(looped, loaded)).toStrictEqual([
+			['predict', 0],
+			['load', 24],
+			['predict', 24],
+		])
+		expect(matchesBits(warm, await predictCold(BASE, requireValue(steps[5]), 32))).toBe(true)
+		// The other conversation shares the 6 head rows with the live rows, which the held head covers.
+		expect(recording.commands.calls.slice(loaded)).toStrictEqual([
+			['predict', 6],
+			['save', 9],
+			['predict', 9],
+		])
+		expect([...drawn, fresh]).toStrictEqual([...reference, coldFresh])
+	})
+
+	it('keeps the shorter count of token ids alone where a longer count holds an image embedding', async () => {
+		const rotary = buildRotaryHybridBase()
+		const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => cold.destroy())
+		const pictured: readonly SequenceEntry[] = [72, 101, image, 108, 5]
+		const [drawn] = await collectGeneration(
+			backbone.generate(pictured, { limit: 1, prefix: [2, 4] }),
+		)
+		const [coldDrawn] = await collectGeneration(cold.generate(pictured, { limit: 1 }))
+		expect(recording.commands.calls).toStrictEqual([
+			['predict', 0],
+			['save', 2],
+			['predict', 2],
+		])
+		expect(drawn).toStrictEqual(coldDrawn)
+	})
+
+	it('keeps no snapshot of a list under a drafter or with prefixes 0, and yields the tokens of a generation without the list', async () => {
+		const prompt = requireValue(steps[0])
+		const alone = new Backbone(await createBackboneOptions(HYBRID, 32))
+		onTestFinished(() => alone.destroy())
+		const [tokens] = await collectDrafterGeneration(alone.generate(prompt, { limit: 4 }))
+		const options = await createBackboneOptions(HYBRID, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const { drafter } = createScriptedDrafter(backbone.digest, 4, [...prompt, ...tokens])
+		const [drafted] = await collectDrafterGeneration(
+			backbone.generate(prompt, { limit: 4, drafter, prefix: [6, 9] }),
+		)
+		expect(drafted).toStrictEqual(tokens)
+		expect(recording.commands.calls.map(([operation]) => operation)).not.toContain('save')
+		expect(recording.commands.calls.at(0)).toStrictEqual(['prefill', 0])
+		const plainOptions = await createBackboneOptions(HYBRID, 32)
+		const plainRecording = createRecordingForward(
+			new KernelForward(pickKernelForwardOptions(plainOptions)),
+		)
+		const plain = new Backbone({ ...plainOptions, forward: plainRecording.forward })
+		onTestFinished(() => plain.destroy())
+		const [undrafted] = await collectGeneration(
+			plain.generate(prompt, { limit: 1, prefix: [6, 9] }),
+		)
+		expect(undrafted).toStrictEqual(tokens.slice(0, 1))
+		expect(plainRecording.commands.calls).toStrictEqual([['predict', 0]])
+	})
+
+	it('keeps no snapshot of a list under a drafter the image in the prompt turns off, and yields the tokens of a generation without the drafter and the list', async () => {
+		const rotary = buildRotaryHybridBase()
+		const image = await buildSequenceImage(2, 2, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const options = await createBackboneOptions(rotary, TINY_HYBRID_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const cold = new Backbone(await createBackboneOptions(rotary, TINY_HYBRID_LIMIT))
+		onTestFinished(() => cold.destroy())
+		const pictured: readonly SequenceEntry[] = [72, 101, image, 108, 5]
+		const { drafter, proposals } = createScriptedDrafter(backbone.digest, 2, [])
+		// The image sends the generation down the path without rounds, where the two rows before the
+		// image would hold a snapshot; the drafter in its options still keeps none.
+		const [drafted] = await collectDrafterGeneration(
+			backbone.generate(pictured, { limit: 1, drafter, prefix: [2, 4] }),
+		)
+		const [coldDrawn] = await collectGeneration(cold.generate(pictured, { limit: 1 }))
+		expect(recording.commands.calls).toStrictEqual([['predict', 0]])
+		expect(proposals.count).toBe(0)
+		expect(drafted).toStrictEqual(coldDrawn)
+	})
+
+	it('keeps no snapshot of a head no snapshot holds while a longer held snapshot starts the prompt on a base of attention blocks alone, and restores to the bit in the fast mode there', async () => {
+		const options = await createBackboneOptions(BASE, 32)
+		const context = { ...options.context, strict: false }
+		const recording = createRecordingForward(
+			new KernelForward({ ...pickKernelForwardOptions(options), context }),
+		)
+		const backbone = new Backbone({ ...options, context, forward: recording.forward, prefixes: 3 })
+		onTestFinished(() => backbone.destroy())
+		const coldOptions = await createBackboneOptions(BASE, 32)
+		const coldContext = { ...coldOptions.context, strict: false }
+		const cold = new Backbone({
+			...coldOptions,
+			context: coldContext,
+			forward: new KernelForward({
+				...pickKernelForwardOptions(coldOptions),
+				context: coldContext,
+			}),
+		})
+		onTestFinished(() => cold.destroy())
+		const [one, two, three] = steps
+		const rival = [...requireValue(heads[1]), 1, 2, ...question, ...opener]
+		await collectGeneration(backbone.generate(requireValue(one), { limit: 1, prefix: [6, 9] }))
+		await collectGeneration(backbone.generate(requireValue(two), { limit: 1, prefix: [6, 12] }))
+		// Another conversation under another head: its two snapshots drop the first head, and its rows
+		// take the live ones.
+		await collectGeneration(backbone.generate(rival, { limit: 1, prefix: [6, 9] }))
+		const before = recording.commands.calls.length
+		const warm = await backbone.predict(requireValue(two))
+		const loaded = recording.commands.calls.length
+		await backbone.predict(rival)
+		const again = recording.commands.calls.length
+		const [drawn] = await collectGeneration(
+			backbone.generate(requireValue(three), { limit: 1, prefix: [6, 15] }),
+		)
+		expect(backbone.strict).toBe(false)
+		expect(recording.commands.calls.slice(before, loaded)).toStrictEqual([
+			['load', 12],
+			['predict', 12],
+		])
+		expect(matchesBits(warm, await cold.predict(requireValue(two)))).toBe(true)
+		// The step loads the 12 rows a snapshot holds and runs no row of the head it names.
+		expect(recording.commands.calls.slice(again)).toStrictEqual([
+			['load', 12],
+			['predict', 12],
+			['save', 15],
+			['predict', 15],
+		])
+		const [coldDrawn] = await collectGeneration(cold.generate(requireValue(three), { limit: 1 }))
+		expect(drawn).toStrictEqual(coldDrawn)
+	})
+
+	it.each([[[4, -1]], [[1.5]], [[Number.NaN]], [[2, 4, Number.POSITIVE_INFINITY]]])(
+		'refuses a generation prefix list of %j with ARGUMENT and the list as its context',
+		async (value) => {
+			const options = await createBackboneOptions(BASE, 16)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => backbone.destroy())
+			const refusal = await backbone
+				.generate([72, 101, 108], { prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+				context: { prefix: value },
+			})
+			expect(recording.commands.calls).toStrictEqual([])
+		},
+	)
 
 	it.each([-1, 1.5, Number.NaN])(
 		'refuses a prefixes or a generation prefix of %s with ARGUMENT',

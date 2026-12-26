@@ -2836,9 +2836,21 @@ export interface Projector {
  * a copy the forward's `save` took at a generation's `prefix` boundary, which a later forward
  * whose sequence starts with those token ids loads instead of running them again. A `load` keeps
  * none, since a cache snapshot's tokens hold an image's rows as zero ids, and a `prefix` over the
- * rows it wrote runs from row 0 or a kept snapshot. Default: 0, so the backbone keeps none. A
- * count that is no non-negative integer refuses with the `ARGUMENT` code, and more than 0 over a
- * forward that leaves `save` or `load` out with the `UNSUPPORTED` code.
+ * rows it wrote runs from row 0 or a kept snapshot. 2 keeps one conversation's system head and
+ * its latest boundary through a loop of any length. Under `InferProvider`, which names a head and
+ * a conversation boundary, 1 keeps the conversation boundary alone, so requests that share only
+ * their system message run it from row 0 each time, and 2 keeps that head. Beyond 2 the snapshots
+ * are kept least recently used. Each step of another conversation keeps one more boundary, and
+ * naming a head marks it used, so a conversation that idles while one under another head, or with
+ * no system message, steps loses its head first, then its boundary. A snapshot rests exact in
+ * both kernel modes, as 32-bit floats, so a forward that loads it computes what a forward from
+ * row 0 computes: on Qwen3.5-0.8B and on Qwen3.5-2B a snapshot is 24,576 bytes a row plus
+ * 20,201,472 bytes. With `slots` above 1 outside the strict mode a parked slot does not rest
+ * exact, so a snapshot taken over rows a parked slot loaded holds that slot's loss. `budget`
+ * bounds the snapshots with the parked slots and bindings, and a
+ * snapshot that does not fit in it is not kept. Default: 0, so the backbone keeps none. A count
+ * that is no non-negative integer refuses with the `ARGUMENT` code, and more than 0 over a forward
+ * that leaves `save` or `load` out with the `UNSUPPORTED` code.
  *
  * @example
  * ```ts
@@ -5302,15 +5314,27 @@ export type GenerationReason = 'end' | 'limit' | 'context'
  * rather than ending with `context`. Default: none, so the shift is off, as llama.cpp's server
  * leaves it.
  *
- * `prefix` counts the prompt's leading rows the generation keeps as a reusable prefix state
- * snapshot, a non-negative integer, such as the rows of the conversation before its last message.
- * On a backbone whose `prefixes` is more than 0, a generation without a drafter over a prompt
- * whose first `prefix` entries are token ids runs those rows first, copies the cache after them,
- * then runs the rest; a `prefix` at or past the prompt's last row keeps the rows before that last
- * one. A later forward whose sequence starts with those token ids loads the copy instead of
- * running them again. A batch scheduler keeps the boundary rounded down to its `block`, as
- * `BatchScheduler` states. A `prefix` that is no non-negative integer refuses with the `ARGUMENT`
- * code on the first `next()`. Default: none, and `0` keeps no snapshot.
+ * `prefix` names the prompt's leading rows the generation keeps as reusable prefix state
+ * snapshots: one count of rows or a list of counts, each a non-negative integer, such as the rows
+ * of a conversation's system message and the rows of the conversation before the reply opens. On a
+ * backbone whose `prefixes` is more than 0, a generation without a drafter takes the counts in
+ * ascending order, whatever order the option lists them in: it runs the rows up to the first,
+ * copies the cache after them, continues from there to the next, and runs the rest after the last.
+ * A count whose rows hold an image embedding keeps no snapshot, a count at or past the prompt's
+ * last row keeps the rows before that last one, counts that name the same rows keep one snapshot,
+ * and of more counts than the backbone's `prefixes` the generation keeps the longest. A count no
+ * snapshot holds keeps none while a longer held snapshot starts the prompt, because the generation
+ * loads that one, and none while the slot's rows start the prompt and run past the count, because
+ * the generation continues those rows; the count is kept the next time a generation runs through
+ * its rows. A count that ends exactly where the slot's rows that start the prompt end is copied
+ * with no forward, on a base with delta blocks only where the slot holds no row past it. A later
+ * forward whose sequence starts with a snapshot's token ids loads the copy instead of running
+ * them again. A batch scheduler keeps each boundary rounded down to its `block`, and its own
+ * `prefixes` option bounds the snapshots it holds, the one used least recently dropping first: a
+ * head that conversations share is the first dropped when one conversation's loop holds more
+ * boundaries than that option, as `BatchScheduler` states. A `prefix` that is neither a
+ * non-negative integer nor a list of them refuses with the `ARGUMENT` code on the first `next()`.
+ * Default: none; `0` and an empty list keep no snapshot.
  *
  * @example
  * ```ts
@@ -5331,10 +5355,10 @@ export interface GenerationOptions {
 	/** Holds the context shift's kept prefix and dropped run, which turn the shift on. */
 	readonly shift?: ShiftOptions
 	/**
-	 * Holds the number of leading prompt rows the generation keeps as a reusable prefix state
-	 * snapshot.
+	 * Holds the counts of leading prompt rows the generation keeps as reusable prefix state
+	 * snapshots, one count or a list.
 	 */
-	readonly prefix?: number
+	readonly prefix?: number | readonly number[]
 }
 
 /**
@@ -5489,8 +5513,8 @@ export interface ChatTemplateInterface {
 }
 
 /**
- * Configures one render of a chat format, and the parse of the reply after it: the reasoning switch
- * and the tools the request advertises.
+ * Configures one render of a chat format, and the parse of the reply after it: the reasoning
+ * switch, the tools the request advertises, and whether the render ends closed.
  *
  * @remarks
  * `think` mirrors Ollama's `think` request field. If `true`, the prompt opens the reply's reasoning
@@ -5498,6 +5522,15 @@ export interface ChatTemplateInterface {
  * block and the parser reads content alone. Default: the format's own, `true` for Ollama's `qwen3.5`
  * renderer. `tools` holds the tool definitions the system turn advertises, which the parser also
  * types each call's arguments by. Default: none.
+ *
+ * `closed` ends the render after the conversation's last message. If `true`, the text ends with
+ * that message's end marker: it opens no reply, and a last assistant message is closed as every
+ * earlier turn is, not left open to continue. If `false`, the text opens the assistant's reply, or
+ * leaves a last assistant message open. Default: `false`. A chat template states the same switch
+ * the other way round, as `ChatTemplateRenderOptions.addGenerationPrompt`. `InferProvider` reads a
+ * closed render's token ids as the boundary of a prefix snapshot, and only where the prompt starts
+ * with exactly those ids, so a format that leaves `closed` unread keeps no snapshot there. A parse
+ * does not read it.
  *
  * @example
  * ```ts
@@ -5509,6 +5542,8 @@ export interface ChatFormatOptions {
 	readonly think?: boolean
 	/** Holds the tool definitions the request advertises. */
 	readonly tools?: ProviderRequest['tools']
+	/** If `true`, the render ends after the last message and opens no reply; if `false`, it opens the reply. */
+	readonly closed?: boolean
 }
 
 /**
@@ -5663,7 +5698,8 @@ export interface ChatParserInterface {
  * the built-in renderer Ollama writes a model's prompt with in place of the model's own template.
  * `render` writes every message with its reasoning, its tool calls, and its tool results, each image
  * as the tag that marks its place, the tools `options` advertises, and the text that opens the
- * assistant's reply; it refuses a conversation the format cannot write with the `ARGUMENT` code.
+ * assistant's reply unless `options.closed` is `true`; it refuses a conversation the format cannot
+ * write with the `ARGUMENT` code.
  * `parse` returns a fresh parser for the reply that follows the text `render` writes for the same
  * messages and options.
  *
@@ -5675,10 +5711,11 @@ export interface ChatParserInterface {
  */
 export interface ChatFormatInterface {
 	/**
-	 * Renders a conversation into prompt text that opens the assistant's reply.
+	 * Renders a conversation into prompt text, which opens the assistant's reply unless the options
+	 * close it.
 	 *
 	 * @param messages - The conversation, in order
-	 * @param options - The reasoning switch and the advertised tools
+	 * @param options - The reasoning switch, the advertised tools, and whether the render ends closed
 	 * @returns The prompt text
 	 *
 	 * @example
@@ -5691,7 +5728,7 @@ export interface ChatFormatInterface {
 	 * Frames a conversation into prompt text and the UTF-16 ranges of its untrusted literal content.
 	 *
 	 * @param messages - The conversation, in order
-	 * @param options - The reasoning switch and the advertised tools
+	 * @param options - The reasoning switch, the advertised tools, and whether the render ends closed
 	 * @returns The prompt text and its literal ranges
 	 *
 	 * @example
@@ -6072,8 +6109,8 @@ export interface InferProviderResult extends ProviderResult {
 }
 
 /**
- * Exposes `ProviderInterface` together with the active LoRA adapter, live adapter registry, and
- * hot-swap method on an in-process `InferProvider`.
+ * Exposes `ProviderInterface` together with the active LoRA adapter, live adapter registry, prompt
+ * measure, and hot-swap method on an in-process `InferProvider`.
  *
  * @example
  * ```ts
@@ -6116,6 +6153,38 @@ export interface InferProviderInterface extends ProviderInterface {
 		tools?: ProviderRequest['tools'],
 		options?: InferProviderStreamOptions,
 	): AsyncGenerator<ProviderDelta, InferProviderResult>
+	/**
+	 * Measures the rows a conversation's prompt fills, as `stream` reports them in `usage.prompt`,
+	 * without running a forward.
+	 *
+	 * @remarks
+	 * The count is the one a `stream` call with the same messages, tools, and options reports. The
+	 * call resolves the reasoning switch and the schema, checks the request, renders the prompt,
+	 * builds its sequence, and truncates it as `stream` does, then counts its rows. An image counts
+	 * the rows of the grid its header gives. The call binds no adapter, encodes no image, and waits
+	 * on no turn, so it answers while a turn streams. It throws what `stream` rejects with before
+	 * `stream` binds an adapter or runs a forward, with the same code and message, and for an image:
+	 * one that is not canonical Base64, a header the reader refuses, a grid over the encoder's
+	 * `limit`, and a format the provider has no decoder for. An image whose bytes fail to decode
+	 * after a readable header is measured, not refused; `stream` rejects it. It refuses no prompt
+	 * for its length: a count of the backbone's `limit` or more is a prompt `stream` refuses.
+	 *
+	 * @param messages - The conversation so far
+	 * @param tools - Optional tools the turn may call
+	 * @param options - Optional reasoning switch, JSON Schema, and named adapter key or keys
+	 * @returns The rows the prompt fills
+	 *
+	 * @example
+	 * ```ts
+	 * const measure = (messages: readonly Message[]) => provider.measure(messages, tools)
+	 * measure(messages) // the next turn's usage.prompt
+	 * ```
+	 */
+	measure(
+		messages: readonly Message[],
+		tools?: ProviderRequest['tools'],
+		options?: InferProviderStreamOptions,
+	): number
 	/**
 	 * Binds, rescales, composes, or clears the active LoRA adapter on the underlying backbone or
 	 * batch scheduler.

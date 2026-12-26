@@ -48,7 +48,6 @@ import {
 	createThreadDeadline,
 	INFER_ERROR_CODES,
 	InferError,
-	PIECE_LIMIT,
 	PortForward,
 	quoteFaultText,
 	raceThreadStart,
@@ -59,7 +58,7 @@ import {
 import { once } from 'node:events'
 import { stat } from 'node:fs/promises'
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads'
-import { BACKWARD_BOOTSTRAP, FORWARD_BOOTSTRAP } from './constants.js'
+import { BACKWARD_BOOTSTRAP, FORWARD_BOOTSTRAP, RANGE_PIECE } from './constants.js'
 import { BackwardWorker } from './backwards/BackwardWorker.js'
 import { ThreadBackward } from './backwards/ThreadBackward.js'
 import { serveRange } from './handlers.js'
@@ -143,7 +142,10 @@ export function createNodeThreadHost(options?: ThreadHostOptions): ThreadHostInt
  *
  * @remarks
  * Throws a `InferError` with the `ARGUMENT` code when `options.piece` is not an integer from 1 to
- * `PIECE_LIMIT`. The handler copies `options.headers` at creation, and it serves any route of an
+ * `PIECE_LIMIT`. Where the options name no piece, the handler reads its source `RANGE_PIECE` bytes
+ * at a time, so an answer holds a megabyte of the file whatever the file's size; a handler that
+ * relays an `HTTPSource` passes a larger piece, since each of its reads is one request upstream.
+ * The handler copies `options.headers` at creation, and it serves any route of an
  * `@orkestrel/router` dispatcher.
  *
  * @param options - The file's source, the headers each answer adds, and the piece
@@ -169,7 +171,7 @@ export function createRangeHandler(
 			headers: optionalOption((value): value is Readonly<Record<string, string>> =>
 				isRecord(value),
 			),
-			piece: defaultOption(isNumber, PIECE_LIMIT),
+			piece: defaultOption(isNumber, RANGE_PIECE),
 		} satisfies OptionFieldsFor<RangeHandlerOptions>,
 		{
 			door: 'createRangeHandler',

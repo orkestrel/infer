@@ -31,7 +31,10 @@ import type { open } from 'node:fs/promises'
  * file source. `headers` are added to every answer, such as `Cross-Origin-Resource-Policy` for a
  * cross-origin isolated page, and a `Content-Type` among them replaces the default
  * `application/octet-stream`. `piece` is the most bytes one source read takes while an answer
- * streams, an integer from 1 to `PIECE_LIMIT`. Default: `PIECE_LIMIT`.
+ * streams, an integer from 1 to `PIECE_LIMIT`, and the most of the file an answer holds at a time.
+ * Pass a larger piece where each source read costs a round trip of its own, as it does for a
+ * handler that relays an `HTTPSource`, whose every read is one request upstream. Default:
+ * `RANGE_PIECE`.
  *
  * @example
  * ```ts

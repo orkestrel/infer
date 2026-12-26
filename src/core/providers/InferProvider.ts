@@ -33,7 +33,6 @@ import type {
 	SequenceEntry,
 	ShiftOptions,
 	SpanMaskState,
-	TextRange,
 	ThinkOptions,
 	ThinkUsage,
 	TokenPiece,
@@ -46,7 +45,6 @@ import {
 	THINK_CLOSE,
 	THINK_OPEN,
 } from '@orkestrel/agent'
-import { decodeBase64 } from '@orkestrel/codec'
 import { isImageError, readImageDimensions } from '@orkestrel/image'
 import {
 	attempt,
@@ -79,13 +77,16 @@ import { InferError, isInferError } from '../errors.js'
 import {
 	buildAdapterSum,
 	buildImageSequence,
+	buildProviderSequence,
 	buildSchemaKey,
 	checkGeneration,
 	checkImageChatOptions,
+	checkImageTokens,
 	checkProviderOptions,
 	checkProviderRequest,
 	checkSamplerOptions,
 	checkTemplateSpecials,
+	collectImageFiles,
 	collectSpecialTexts,
 	computeCompletionUsage,
 	computeImageGrid,
@@ -93,11 +94,9 @@ import {
 	computeThinkUsage,
 	countSequenceRows,
 	encodeImageFiles,
-	encodeImages,
 	findSpecialToken,
 	resolveProviderSampler,
 	sliceTokenPieces,
-	truncateSequence,
 } from '../helpers.js'
 import { AdapterManager } from '../adapters/AdapterManager.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
@@ -115,15 +114,17 @@ import { Sampler } from '../samplers/Sampler.js'
  *
  * @remarks
  * Implements `ProviderInterface` in-process. Each call refuses what `checkProviderRequest` refuses,
- * renders the messages, encodes the conversation's images with `encodeImages` when the provider holds
- * an encoder, builds the prompt with `buildImageSequence`, so the prompt holds one
- * beginning-of-sequence token where the base file's `add_bos_token` holds and each image's rows in
- * place of its tag, and generates through the backbone with a fresh `Sampler` of the provider's
- * sampler options and its `limit`, on the cache slot its first message's `id` keys, so a
- * conversation's next turn on a backbone that keeps several slots forwards only what its slot does
- * not hold. `stream` assembles each token's bytes through a `TextDecoder` and ends the text before the
- * first of the provider's `stop` strings. A `BackbonePool` as the `backbone` serves concurrent calls,
- * one backbone each.
+ * renders the messages, reads the conversation's images with `collectImageFiles` and encodes them
+ * with `encodeImageFiles` when the provider holds an encoder, builds the prompt with
+ * `buildProviderSequence`, so the prompt holds one beginning-of-sequence token where the base
+ * file's `add_bos_token` holds and each image's rows in place of its tag, and generates through
+ * the backbone with a fresh `Sampler` of the provider's sampler options and its `limit`, on the
+ * cache slot its first message's `id` keys, so a conversation's next turn on a backbone that keeps
+ * several slots forwards only what its slot does not hold. `stream` assembles each token's bytes
+ * through a `TextDecoder` and ends the text before the first of the provider's `stop` strings. A
+ * `BackbonePool` as the `backbone` serves concurrent calls, one backbone each. `measure` runs the
+ * same steps up to the prompt and counts its rows, with no encode and no forward, so it returns the
+ * `usage.prompt` the turn reports.
  *
  * With an `encoder` beside its `format`, the provider admits each message's `images`, as base64 PNG
  * or JPEG files, or also WebP and GIF files when its `decoder` option turns each file into a
@@ -163,6 +164,17 @@ import { Sampler } from '../samplers/Sampler.js'
  * per token and one per image token, and the generated tokens, an end-of-generation draw included,
  * as `computeCompletionUsage` counts them, and `truncated` is `true` when the text ended at the
  * provider's `limit` or at the backbone's `limit`, and absent otherwise.
+ *
+ * Each generation names up to two boundaries as its `prefix`, so a backbone whose `prefixes` is
+ * more than 0 keeps a snapshot at each and the conversation's next step forwards the rows after the
+ * last one alone. The head is the leading system message, where another message follows it, and
+ * the conversation is every message but a last assistant message, which the prompt continues. Each
+ * is rendered closed, with the format's `closed` option or without the template's generation
+ * prompt, and encoded apart from the prompt; the provider names its row count only where the
+ * prompt the generation runs starts with exactly those token ids and runs past them. A format that
+ * leaves `closed` unread, a boundary whose rows hold an image, a `truncate` that cuts rows the
+ * boundary holds, and a closed render that throws each name no count there, and the turn runs as it
+ * does without one.
  *
  * A cancel through the call's signal throws a `ProviderAbortError` in one of two shapes, and leaves
  * the backbone ready for its next call. A signal that has aborted before the call starts, or while
@@ -495,25 +507,17 @@ export class InferProvider implements InferProviderInterface {
 		const requestedInput = options?.adapter
 		const requested = this.#resolveRequestedAdapter(requestedInput)
 		const format = this.#format
-		const requestedThink = options?.think ?? this.#think
-		checkProviderRequest(messages, tools, format !== undefined, this.#encoder !== undefined)
-		const { tokenizer } = this.#backbone
-		const last = messages.at(-1)
-		const prefill = last?.role === 'assistant' && last.content !== ''
-		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
-		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
-		const reasons = think === true && !prefill
-		if (reasons && schemaMask !== undefined && !this.#resolveSpecialThink(tokenizer)) {
-			throw new InferError(
-				`Reasoning beside a schema needs a tokenizer that holds ${JSON.stringify(THINK_CLOSE)} as one special token.`,
-				{ code: 'ARGUMENT', context: { think: true } },
-			)
-		}
-		const settings: ChatFormatOptions = {
-			...(think === undefined ? {} : { think }),
-			...(tools === undefined || tools.length === 0 ? {} : { tools }),
-		}
-		const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, true)
+		const {
+			tokenizer,
+			schemaMask,
+			think,
+			reasons,
+			settings,
+			framed,
+			files,
+			sequence,
+			parser: reader,
+		} = this.#prepare(messages, tools, options)
 		const opened = framed.text.trimEnd().endsWith(THINK_OPEN)
 		const specials = this.#resolveSpecials(tokenizer)
 		const specialThink = this.#resolveSpecialThink(tokenizer)
@@ -529,17 +533,16 @@ export class InferProvider implements InferProviderInterface {
 			((gated && schemaMask !== undefined) || (tools?.length ?? 0) === 0 || specialTool)
 		const idDrivenTemplate = format === undefined && think === true && !this.#trust && specialThink
 		const parser: ChatParserInterface | undefined =
-			format !== undefined
-				? format.parse(messages, settings)
-				: idDrivenTemplate
-					? new ThinkParser({ open: gated || opened })
-					: undefined
+			reader ?? (idDrivenTemplate ? new ThinkParser({ open: gated || opened }) : undefined)
 		const splitter: ThinkSplitterInterface | undefined =
 			format === undefined && think === true && !idDrivenTemplate
 				? createThinkSplitter()
 				: undefined
 		const idDriven = idDrivenFormat || idDrivenTemplate
-		const decodedImages = this.#admit(messages, framed.text, framed.literal)
+		// A prompt with images is refused for its rows before its first encode, by its header grids.
+		if (files.length > 0) {
+			checkGeneration(sequence, {}, this.#backbone.architecture, this.#backbone.limit)
+		}
 		const deadline =
 			this.#timeout === undefined
 				? undefined
@@ -550,11 +553,20 @@ export class InferProvider implements InferProviderInterface {
 		try {
 			const usedAdapter = await this.#acquireReader(requestedInput, requested, active)
 			lease.held = true
-			const embeddings = await this.#encode(messages, active, decodedImages)
+			const embeddings = await this.#encode(files, active)
 			// An encoder reads the signal between its blocks, so an abort in the last one resolves.
 			if (embeddings.length > 0 && active.aborted) throw new ProviderAbortError({ content: '' })
-			const built = buildImageSequence(tokenizer, framed.text, embeddings, framed.literal)
-			const prompt = this.#truncate ? truncateSequence(built, this.#backbone.limit - 1) : built
+			// A prompt without images is the sequence `measure` counts; one with images is built
+			// again over the rows the encoder wrote, by the same build and the same cut.
+			const prompt =
+				embeddings.length === 0
+					? sequence
+					: buildProviderSequence(
+							tokenizer,
+							framed,
+							embeddings,
+							this.#truncate ? this.#backbone.limit - 1 : undefined,
+						)
 			const rows = countSequenceRows(prompt)
 			const spanMask = gated
 				? this.#resolveGenerationMask(
@@ -567,19 +579,20 @@ export class InferProvider implements InferProviderInterface {
 				: undefined
 			const mask = spanMask ?? schemaMask
 			const slot = messages[0]?.id
-			const prior =
-				messages.length < 2
-					? undefined
-					: this.#renderPrior(messages.slice(0, -1), format, settings, think, tools, tokenizer)
-			// The earlier turns' tokens bound a prefix snapshot only where the prompt starts with them
-			// exactly, as token ids, and runs past them.
-			const prefix =
-				prior !== undefined &&
-				prior.length > 0 &&
-				prior.length < prompt.length &&
-				prior.every((entry, index) => typeof entry === 'number' && entry === prompt[index])
-					? prior.length
-					: undefined
+			// The conversation is every message but a last assistant message, which the prompt continues;
+			// the head is its leading system message, where another of its messages follows, so the two
+			// never name the same rows. Each bounds a prefix snapshot only where the prompt starts with
+			// its closed render exactly, as token ids, and runs past it.
+			const turns = messages.at(-1)?.role === 'assistant' ? messages.slice(0, -1) : messages
+			const head = turns.length > 1 && turns[0]?.role === 'system' ? turns.slice(0, 1) : []
+			const prefix = [head, turns].flatMap((leading) => {
+				const boundary = this.#renderBoundary(leading, format, settings, think, tools, tokenizer)
+				return boundary.length > 0 &&
+					boundary.length < prompt.length &&
+					boundary.every((entry, index) => entry === prompt[index])
+					? [boundary.length]
+					: []
+			})
 			const generation = this.#backbone.generate(
 				prompt,
 				{
@@ -589,7 +602,7 @@ export class InferProvider implements InferProviderInterface {
 					...(slot === undefined ? {} : { slot }),
 					...(this.#shift === undefined ? {} : { shift: this.#shift }),
 					...(this.#drafter === undefined ? {} : { drafter: this.#drafter }),
-					...(prefix === undefined ? {} : { prefix }),
+					...(prefix.length === 0 ? {} : { prefix }),
 				},
 				active,
 			)
@@ -712,6 +725,42 @@ export class InferProvider implements InferProviderInterface {
 			if (lease.held) this.#releaseReader()
 			deadline?.clear()
 		}
+	}
+
+	/**
+	 * Measures the rows a conversation's prompt fills, as `stream` reports them in `usage.prompt`,
+	 * without running a forward.
+	 *
+	 * @remarks
+	 * The count is the one a `stream` call with the same messages, tools, and options reports. The
+	 * call resolves the reasoning switch and the schema, checks the request, renders the prompt,
+	 * builds its sequence, and truncates it as `stream` does, then counts its rows. An image counts
+	 * the rows of the grid its header gives. The call binds no adapter, encodes no image, and waits
+	 * on no turn, so it answers while a turn streams. It throws what `stream` rejects with before
+	 * `stream` binds an adapter or runs a forward, with the same code and message, and for an image:
+	 * one that is not canonical Base64, a header the reader refuses, a grid over the encoder's
+	 * `limit`, and a format the provider has no decoder for. An image whose bytes fail to decode
+	 * after a readable header is measured, not refused; `stream` rejects it. It refuses no prompt
+	 * for its length: a count of the backbone's `limit` or more is a prompt `stream` refuses.
+	 *
+	 * @param messages - The conversation so far
+	 * @param tools - Optional tools the turn may call
+	 * @param options - Optional reasoning switch, JSON Schema, and named adapter key or keys
+	 * @returns The rows the prompt fills
+	 *
+	 * @example
+	 * ```ts
+	 * const measure = (messages: readonly Message[]) => provider.measure(messages, tools)
+	 * measure(messages) // the next turn's usage.prompt
+	 * ```
+	 */
+	measure(
+		messages: readonly Message[],
+		tools?: ProviderRequest['tools'],
+		options?: InferProviderStreamOptions,
+	): number {
+		this.#resolveRequestedAdapter(options?.adapter)
+		return countSequenceRows(this.#prepare(messages, tools, options).sequence)
 	}
 
 	// Invalidates the compositions and the default binding a live registry mutation affects, and evicts
@@ -1154,8 +1203,9 @@ export class InferProvider implements InferProviderInterface {
 		}
 	}
 
-	// Renders the conversation with the format or template, honoring `trust` policy; `opening` adds the
-	// template's generation prompt.
+	// Renders the conversation with the format or template, honoring `trust` policy. If `closed` is
+	// `true`, the render ends after the last message: the template writes no generation prompt and
+	// the format reads `closed`; if `false`, the render opens the reply.
 	#renderPrompt(
 		messages: readonly Message[],
 		format: ChatFormatInterface | undefined,
@@ -1163,67 +1213,101 @@ export class InferProvider implements InferProviderInterface {
 		think: boolean | undefined,
 		tools: ProviderRequest['tools'],
 		tokenizer: TokenizerInterface,
-		opening: boolean,
+		closed: boolean,
 	): ChatFormatResult {
 		if (format === undefined) {
 			return {
 				text:
 					this.#template?.render(messages, {
-						addGenerationPrompt: opening,
+						addGenerationPrompt: !closed,
 						...(think === undefined ? {} : { enableThinking: think }),
 						trust: this.#trust,
 					}) ?? '',
 				literal: [],
 			}
 		}
+		const chat: ChatFormatOptions = closed ? { ...settings, closed } : settings
 		if (this.#trust) {
-			return { text: format.render(messages, settings), literal: [] }
+			return { text: format.render(messages, chat), literal: [] }
 		}
 		if (format.frame !== undefined) {
-			return format.frame(messages, settings)
+			return format.frame(messages, chat)
 		}
 		// Custom ChatFormatInterface without `frame` fails closed under `trust: false`.
 		const denied = this.#resolveDeniedSpecials(tokenizer)
 		checkTemplateSpecials(messages, denied, tools === undefined ? {} : { tools })
-		return { text: format.render(messages, settings), literal: [] }
+		return { text: format.render(messages, chat), literal: [] }
 	}
 
-	// Renders and encodes the conversation before its last message, without the template's generation
-	// prompt and without image rows. A render that refuses the shorter conversation keeps no prefix
-	// snapshot rather than failing a turn whose whole conversation renders.
-	#renderPrior(
+	// Renders a run of the conversation's leading messages closed and encodes it without image rows,
+	// as the boundary of a prefix snapshot. No messages, and a render that refuses the run, give no
+	// rows, which keeps no snapshot rather than failing a turn whose whole conversation renders.
+	#renderBoundary(
 		messages: readonly Message[],
 		format: ChatFormatInterface | undefined,
 		settings: ChatFormatOptions,
 		think: boolean | undefined,
 		tools: ProviderRequest['tools'],
 		tokenizer: TokenizerInterface,
-	): readonly SequenceEntry[] | undefined {
+	): readonly SequenceEntry[] {
+		if (messages.length === 0) return []
 		try {
-			const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, false)
+			const framed = this.#renderPrompt(messages, format, settings, think, tools, tokenizer, true)
 			return buildImageSequence(tokenizer, framed.text, [], framed.literal)
 		} catch {
-			return undefined
+			return []
 		}
 	}
 
-	// Refuses, before any image encodes, what the prompt of the images' grids refuses, and returns
-	// the decoded byte buffers for #encode to reuse. It leaves an image `encodeImages` refuses to
-	// that call, which refuses it before its first encode.
-	#admit(
+	// Runs what a turn does before it binds an adapter or runs a forward, for `stream` and `measure`
+	// alike: checks the request, resolves the schema and the reasoning switch, renders the prompt,
+	// reads each image's file and header grid, builds and cuts the sequence, and last asks the format
+	// for the parser of the reply, which a format may refuse. An image stands in the sequence as rows
+	// without values, since its grid alone decides the rows it fills, so the sequence of a prompt
+	// without images is the one the turn runs.
+	#prepare(
 		messages: readonly Message[],
-		text: string,
-		literal: readonly TextRange[],
-	): readonly Uint8Array[] | undefined {
+		tools: ProviderRequest['tools'],
+		options: InferProviderStreamOptions | undefined,
+	): {
+		readonly tokenizer: TokenizerInterface
+		readonly schemaMask: SchemaMask | undefined
+		readonly think: boolean | undefined
+		readonly reasons: boolean
+		readonly settings: ChatFormatOptions
+		readonly framed: ChatFormatResult
+		readonly files: readonly Uint8Array[]
+		readonly sequence: readonly SequenceEntry[]
+		readonly parser: ChatParserInterface | undefined
+	} {
+		const chat = this.#format
 		const encoder = this.#encoder
-		if (encoder === undefined) return undefined
-		const images = messages.flatMap((message) => message.images ?? [])
-		const files = images.flatMap((image) => {
-			const bytes = decodeBase64(image)
-			return bytes === undefined ? [] : [bytes]
-		})
-		if (images.length === 0) return []
-		if (files.length < images.length) return undefined
+		const requestedThink = options?.think ?? this.#think
+		checkProviderRequest(messages, tools, chat !== undefined, encoder !== undefined)
+		const { digest, limit, tokenizer } = this.#backbone
+		const last = messages.at(-1)
+		const prefill = last?.role === 'assistant' && last.content !== ''
+		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
+		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
+		const reasons = think === true && !prefill
+		if (reasons && schemaMask !== undefined && !this.#resolveSpecialThink(tokenizer)) {
+			throw new InferError(
+				`Reasoning beside a schema needs a tokenizer that holds ${JSON.stringify(THINK_CLOSE)} as one special token.`,
+				{ code: 'ARGUMENT', context: { think: true } },
+			)
+		}
+		const settings: ChatFormatOptions = {
+			...(think === undefined ? {} : { think }),
+			...(tools === undefined || tools.length === 0 ? {} : { tools }),
+		}
+		const framed = this.#renderPrompt(messages, chat, settings, think, tools, tokenizer, false)
+		const prepared = { tokenizer, schemaMask, think, reasons, settings, framed }
+		const cut = this.#truncate ? limit - 1 : undefined
+		if (encoder === undefined) {
+			const sequence = buildProviderSequence(tokenizer, framed, [], cut)
+			return { ...prepared, files: [], sequence, parser: chat?.parse(messages, settings) }
+		}
+		const files = collectImageFiles(messages)
 		const grids = files.map((file) => {
 			try {
 				const { format, width, height } = readImageDimensions(file)
@@ -1245,33 +1329,27 @@ export class InferProvider implements InferProviderInterface {
 				throw error
 			}
 		})
-		if (grids.some(({ columns, rows }) => columns * rows > encoder.limit)) return files
-		const { architecture, digest, limit, tokenizer } = this.#backbone
-		// The sequence's tags and rows depend on each image's grid alone, not on its embedding rows.
-		const built = buildImageSequence(
+		// A grid over the encoder's limit is refused after every header, as an encode refuses it.
+		for (const grid of grids) checkImageTokens(grid, encoder.limit)
+		const sequence = buildProviderSequence(
 			tokenizer,
-			text,
+			framed,
 			grids.map((grid) => ({ grid, values: new Float32Array(0), digest })),
-			literal,
+			cut,
 		)
-		const sequence = this.#truncate ? truncateSequence(built, limit - 1) : built
-		checkGeneration(sequence, {}, architecture, limit)
-		return files
+		return { ...prepared, files, sequence, parser: chat?.parse(messages, settings) }
 	}
 
-	// Encodes the conversation's images, turning an abort during the encodes into the provider's abort.
+	// Encodes the image files a prompt carries, turning an abort during the encodes into the
+	// provider's abort.
 	async #encode(
-		messages: readonly Message[],
+		files: readonly Uint8Array[],
 		signal: AbortSignal,
-		decoded?: readonly Uint8Array[],
 	): Promise<readonly ImageEmbedding[]> {
 		const encoder = this.#encoder
-		if (encoder === undefined) return []
-		if (decoded !== undefined && decoded.length === 0) return []
+		if (encoder === undefined || files.length === 0) return []
 		try {
-			return decoded === undefined
-				? await encodeImages(messages, encoder, signal, this.#decoder)
-				: await encodeImageFiles(decoded, encoder, signal, this.#decoder)
+			return await encodeImageFiles(files, encoder, signal, this.#decoder)
 		} catch (error) {
 			if (!signal.aborted) throw error
 			throw new ProviderAbortError(
@@ -1478,7 +1556,7 @@ export class InferProvider implements InferProviderInterface {
 					false,
 					undefined,
 					tokenizer,
-					true,
+					false,
 				).text,
 		)
 		const text = rendered.success ? rendered.value : ''

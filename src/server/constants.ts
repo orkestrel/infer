@@ -1,6 +1,23 @@
 import { THREAD_FAULT_RECORDER } from '@src/core'
 
 /**
+ * Holds the most bytes one source read of a range answer takes, when the handler's options name no
+ * piece: 1 MiB.
+ *
+ * @remarks
+ * `createRangeHandler` and `serveRange` default their `piece` to it, so an answer holds one piece
+ * of the file at a time, whatever the file's size and whatever span the request names.
+ * `PIECE_LIMIT` stays the most a caller's own `piece` may be, and the default `piece` of a
+ * `FileSource` and of an `HTTPSource`.
+ *
+ * @example
+ * ```ts
+ * RANGE_PIECE // 1048576
+ * ```
+ */
+export const RANGE_PIECE = 2 ** 20
+
+/**
  * Holds the bootstrap line a `NodeThreadHost` appends to a program's source before a worker
  * evaluates it.
  *

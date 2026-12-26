@@ -11,6 +11,7 @@ describe('src server entry', () => {
 				'FileSource',
 				'NODE_THREAD_BOOTSTRAP',
 				'NodeThreadHost',
+				'RANGE_PIECE',
 				'ThreadBackward',
 				'collectBackwardBuffers',
 				'createBackwardWorker',

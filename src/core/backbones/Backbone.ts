@@ -188,17 +188,29 @@ import { isCacheFormat, isSelectForward } from '../validators.js'
  * round's delta copy, so a rewind inside that round's rows runs from position 0.
  *
  * The options' `prefixes` sets how many prefix snapshots the backbone keeps, each a copy the
- * forward's `save` took of a token-id prefix's rows. A generation without a drafter whose options
- * carry a `prefix` runs that many leading prompt rows first, at most all but the last, and keeps
- * their copy, unless the head holds an image embedding. A `load` keeps no snapshot, since a cache
- * snapshot's tokens hold an image's rows as zero ids; its rows serve the slot it writes alone, and
- * a prefix a generation keeps over them runs from row 0 or a kept snapshot, wherever that slot
- * moves. A prefix a generation keeps again marks its snapshot used most recently. A forward
- * whose sequence starts with a snapshot's token ids, past what the cached list, a round's copy,
- * or a draft checkpoint keeps of it, loads the longest such snapshot and runs the rows after it,
- * so a base with delta blocks reuses a shared system prompt across conversations that diverge
- * after it. Snapshots serve every slot. When the snapshots are all held, the one used least
- * recently is dropped. A change of adapter or section patch drops them all, as `destroy` does.
+ * forward's `save` took of a token-id prefix's rows, which rests exact in both kernel modes. A
+ * generation without a drafter whose options carry a `prefix` takes the counts it names in
+ * ascending order, each at most all the prompt's rows but the last: it runs the rows up to the
+ * first count and keeps their copy, continues to the next, and so on, leaving out a count whose
+ * rows hold an image embedding and, of more counts than `prefixes`, all but the longest. A `load`
+ * keeps no snapshot, because a cache snapshot's tokens hold an image's rows as zero ids; its rows
+ * serve the slot it writes alone, and a prefix a generation keeps over them runs from row 0 or a
+ * kept snapshot, wherever that slot moves. A forward whose sequence starts with a snapshot's token
+ * ids, past what the cached list, a round's copy, or a draft checkpoint keeps of it, loads the
+ * longest such snapshot and runs the rows after it, so a base with delta blocks reuses a shared
+ * system prompt across conversations that diverge after it, and a conversation's next step
+ * forwards the rows after the boundary its last step kept. No generation forwards a row before
+ * the longest held snapshot its prompt starts with: a count no snapshot holds keeps none while a
+ * longer held snapshot starts the prompt. Such a count keeps none either while the slot's rows
+ * start the prompt and run past it, where the generation's first forward continues those rows, as
+ * it does for a base with delta blocks only when the prompt holds them all; the count is kept the
+ * next time a generation runs through its rows. A count that ends where that first forward would
+ * start keeps the copy of the rows the slot holds, with no forward: on a base with delta blocks,
+ * only when the slot holds no row past the count. Snapshots serve every slot. A snapshot is used
+ * when a generation names its boundary or a forward's sequence loads it; a load that only starts
+ * the capture of a longer count is no use. When the snapshots are all held, the one used least
+ * recently is dropped, so naming a boundary in each generation is how a caller keeps it. A change
+ * of adapter or section patch drops them all, as `destroy` does.
  *
  * Calls run one at a time, in the order they arrive, because they share the memory's activation and
  * cache rows. Each forward checks its signal and `destroy` when its turn comes, and its command's
@@ -785,7 +797,7 @@ export class Backbone implements BackboneInterface {
 	 *
 	 * @param prompt - The prompt's token ids and image embeddings, filling 1 to `limit` − 1 cache rows
 	 * @param options - The sampler, the cap on new tokens, the drafter, the conversation's slot key,
-	 * the context shift, and the prompt rows to keep as a prefix snapshot
+	 * the context shift, and the counts of prompt rows to keep as prefix snapshots
 	 * @param signal - Cancels the generation; the pending `next()` then rejects with the `ABORT` code.
 	 * An abort after a step's last block check lets that step yield its token, after which the next
 	 * `next()` rejects, or return `end` for an end token.
@@ -849,13 +861,28 @@ export class Backbone implements BackboneInterface {
 			const end = Math.min(room, sequence.length + (options.limit ?? limit))
 			return yield* this.#accept(tokens, drafter, sampler, end, signal, slot, clock)
 		}
-		// A snapshot keys token ids alone, so a head that holds an image embedding keeps none.
-		const boundary = Math.min(options.prefix ?? 0, sequence.length - 1)
-		const head = sequence
-			.slice(0, boundary)
-			.flatMap((entry) => (typeof entry === 'number' ? [entry] : []))
-		if (drafter === undefined && this.#capacity > 0 && boundary > 0 && head.length === boundary) {
-			await this.#track(this.#capture(Array.from(this.#forwards), head, signal, slot))
+		// A snapshot keys token ids alone, so a count whose rows hold an image embedding keeps none, and
+		// of more counts than the backbone keeps snapshots, the longest are kept. Each capture
+		// continues from the one before it.
+		const image = sequence.findIndex((entry) => typeof entry !== 'number')
+		const named = options.prefix ?? []
+		const counts =
+			drafter === undefined && this.#capacity > 0
+				? [
+						...new Set(
+							(typeof named === 'number' ? [named] : named).map((count) =>
+								Math.min(count, sequence.length - 1),
+							),
+						),
+					]
+						.filter((count) => count > 0 && (image < 0 || count <= image))
+						.toSorted((left, right) => left - right)
+						.slice(-this.#capacity)
+				: []
+		for (const count of counts) {
+			await this.#track(
+				this.#capture(Array.from(this.#forwards), tokens.slice(0, count), sequence, signal, slot),
+			)
 		}
 		// The sampler's history: the prompt's token ids and every token drawn, which a shift keeps.
 		const history = Array.from(tokens)
@@ -2151,12 +2178,13 @@ export class Backbone implements BackboneInterface {
 		return this.#packState(cached, state, this.#slotOrder)
 	}
 
-	// Packs a saved `CacheState` for resting RAM storage (`Q8_0`/`F16` outside strict mode, exact
-	// `F32`/`F32` in strict mode).
+	// Packs a saved `CacheState` for resting RAM storage: exact `F32`/`F32` in strict mode and where
+	// `exact` is `true`, `Q8_0`/`F16` otherwise.
 	#packState(
 		cached: readonly SequenceEntry[],
 		state: CacheState,
 		order: number,
+		exact = false,
 	): {
 		readonly cached: readonly SequenceEntry[]
 		readonly rows: number
@@ -2166,8 +2194,8 @@ export class Backbone implements BackboneInterface {
 		readonly bytes: number
 		readonly order: number
 	} {
-		const format: CacheFormat = this.#context.strict ? 'F32' : 'Q8_0'
-		const deltaFormat: DeltaSnapshotFormat = this.#context.strict ? 'F32' : 'F16'
+		const format: CacheFormat = this.#context.strict || exact ? 'F32' : 'Q8_0'
+		const deltaFormat: DeltaSnapshotFormat = this.#context.strict || exact ? 'F32' : 'F16'
 		const rows = state.rows
 		const pages =
 			state.keys.length === 0
@@ -2872,12 +2900,21 @@ export class Backbone implements BackboneInterface {
 
 	// Runs a generation's prefix of token ids on the slot a key names, reusing what the cache or a
 	// shorter snapshot holds of it, and keeps the forward's copy of its rows as a prefix snapshot. A
-	// prefix a snapshot already holds runs nothing, since the generation's first forward loads it or
-	// the live cache covers it, and marks that snapshot used most recently. Rows a `load` wrote serve
-	// no prefix, since their zero ids may stand for an image's rows, so the prefix runs past them.
+	// prefix a snapshot already holds runs nothing, because the generation's first forward loads it
+	// or the live cache covers it; the capture marks that snapshot used most recently. A prefix no
+	// snapshot holds keeps none while a longer held snapshot starts the generation's prompt: the
+	// first forward loads that one, so running the prefix would forward rows the generation never
+	// needs. It keeps none either while the slot's rows start the prompt and run past the prefix,
+	// where the first forward continues them: cutting them back to the prefix would forward again
+	// what the slot holds, every row of it on a base with delta blocks. A prefix that ends where the
+	// first forward would start over the slot's rows runs nothing and keeps the copy of the rows the
+	// slot holds. A shorter snapshot the prefix continues from is not marked used, so the prefix
+	// kept here drops it before a snapshot a generation named. Rows a `load` wrote serve no prefix,
+	// because their zero ids may stand for an image's rows, so the prefix runs past them.
 	async #capture(
 		prior: ReadonlyArray<Promise<unknown>>,
 		prefix: readonly number[],
+		sequence: readonly SequenceEntry[],
 		signal: AbortSignal | undefined,
 		key: string | undefined,
 	): Promise<void> {
@@ -2891,16 +2928,31 @@ export class Backbone implements BackboneInterface {
 			this.#touchSnapshot(held)
 			return
 		}
+		const longest = this.#recall(sequence, sequence.length - 1)
+		if (longest !== undefined && longest.cached.length > prefix.length) return
 		const run = this.#forward.save
 		if (run === undefined) return
 		this.#settled = []
 		await this.#select(key)
-		const past = await this.#rewind(prefix, 1, false)
-		const metered = this.#emitter.count('metric') > 0
-		const begun = metered ? performance.now() : 0
-		await this.#forward.predict({ sequence: prefix, past, check: () => this.#check(signal) })
-		if (metered) this.#rate(prefix.length - past, begun)
-		this.#cached = prefix
+		// The rows of the slot the first forward continues: on a base with delta blocks, all of them or
+		// none.
+		const live = this.#loaded ? [] : this.#cached
+		const shared = computeSharedPrefix(live, sequence)
+		const whole = shared === live.length && shared < sequence.length
+		const reach = Math.min(shared, sequence.length - 1)
+		if ((whole || !this.#hybrid) && reach > prefix.length) return
+		// Where the first forward would start at the prefix's end, the forward holds the prefix's rows
+		// as a forward over them leaves them, and their copy is taken with no forward: on a base with
+		// delta blocks, only when the slot holds no row past them, because a delta block's state
+		// stands after every row it ran.
+		if (reach !== prefix.length || (this.#hybrid && live.length !== prefix.length)) {
+			const past = await this.#rewind(prefix, 1, false, false)
+			const metered = this.#emitter.count('metric') > 0
+			const begun = metered ? performance.now() : 0
+			await this.#forward.predict({ sequence: prefix, past, check: () => this.#check(signal) })
+			if (metered) this.#rate(prefix.length - past, begun)
+			this.#cached = prefix
+		}
 		this.#keep(prefix, await run.call(this.#forward, { rows: prefix.length }))
 	}
 
@@ -2985,12 +3037,14 @@ export class Backbone implements BackboneInterface {
 	// inside them. Where no round's copy serves, it has the forward load the one checkpoint a draft
 	// round took, when the sequence keeps that checkpoint's whole prefix, so only the rows after the
 	// prefix run again. A prefix snapshot whose tokens the sequence starts with, and which reaches
-	// past every other way to keep rows, loads instead. Without `allowLoaded`, rows a `load` wrote
-	// count as none, so only a prefix snapshot or row 0 serves.
+	// past every other way to keep rows, loads instead, and is marked used most recently unless
+	// `touch` is `false`. Without `allowLoaded`, rows a `load` wrote count as none, so only a prefix
+	// snapshot or row 0 serves.
 	async #rewind(
 		sequence: readonly SequenceEntry[],
 		need: number,
 		allowLoaded = true,
+		touch = true,
 	): Promise<number> {
 		const cold = this.#loaded && !allowLoaded
 		const cached = cold ? [] : this.#cached
@@ -3005,7 +3059,7 @@ export class Backbone implements BackboneInterface {
 		const stored = this.#recall(sequence, bound)
 		const stretch = stored?.cached.length ?? 0
 		if (!this.#hybrid) {
-			if (stored !== undefined && stretch > reach) return this.#restore(stored)
+			if (stored !== undefined && stretch > reach) return this.#restore(stored, touch)
 			this.#cached = sequence.slice(0, reach)
 			if (reach === 0) this.#loaded = false
 			return countSequenceRows(this.#cached)
@@ -3039,7 +3093,7 @@ export class Backbone implements BackboneInterface {
 			await this.#forward.load({ state: checkpoint.cache })
 			return checkpoint.cached.length
 		}
-		if (stored !== undefined) return this.#restore(stored)
+		if (stored !== undefined) return this.#restore(stored, touch)
 		this.#loaded = false
 		return 0
 	}
@@ -3084,23 +3138,26 @@ export class Backbone implements BackboneInterface {
 			)
 	}
 
-	// Loads a prefix snapshot into the forward's cache, marks it used most recently, and returns the
-	// rows it holds. On a base with delta blocks the cached list stays empty until the forward
-	// resolves.
-	async #restore(stored: {
-		readonly cached: readonly SequenceEntry[]
-		readonly rows: number
-		readonly format: CacheFormat
-		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
-		readonly delta?: DeltaSnapshot
-		readonly bytes: number
-		readonly order: number
-	}): Promise<number> {
+	// Loads a prefix snapshot into the forward's cache, marks it used most recently when `touch` is
+	// `true`, and returns the rows it holds. On a base with delta blocks the cached list stays empty
+	// until the forward resolves.
+	async #restore(
+		stored: {
+			readonly cached: readonly SequenceEntry[]
+			readonly rows: number
+			readonly format: CacheFormat
+			readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+			readonly delta?: DeltaSnapshot
+			readonly bytes: number
+			readonly order: number
+		},
+		touch: boolean,
+	): Promise<number> {
 		const run = this.#forward.load
 		this.#cached = []
 		this.#loaded = false
 		if (run === undefined) return 0
-		this.#touchSnapshot(stored)
+		if (touch) this.#touchSnapshot(stored)
 		await run.call(this.#forward, { state: this.#unpackState(stored) })
 		this.#cached = this.#hybrid ? [] : stored.cached
 		return stored.cached.length
@@ -3128,11 +3185,14 @@ export class Backbone implements BackboneInterface {
 	}
 
 	// Packs and keeps a prefix snapshot as most recently used, replacing any of the same token ids,
-	// enforcing `#budget`, and dropping the ones used least recently past the capacity.
+	// dropping the ones used least recently past the capacity, then enforcing `#budget`. The capacity
+	// drops first, so the budget never drops a binding or a parked slot to make room beside a
+	// snapshot this call drops anyway. A prefix snapshot rests exact in both kernel modes, so a
+	// forward that loads it computes what a forward from row 0 computes.
 	#keep(cached: readonly SequenceEntry[], cache: CacheState): void {
 		if (this.#capacity === 0) return
 		this.#slotOrder += 1
-		const packed = this.#packState(cached, cache, this.#slotOrder)
+		const packed = this.#packState(cached, cache, this.#slotOrder, true)
 		if (packed.bytes > this.#budget) return
 		const others = this.#snapshots.filter(
 			(slot) =>
@@ -3140,11 +3200,11 @@ export class Backbone implements BackboneInterface {
 				computeSharedPrefix(slot.cached, cached) !== cached.length,
 		)
 		this.#snapshots = others
+			.toSorted((left, right) => right.order - left.order)
+			.slice(0, this.#capacity - 1)
 		this.#enforceBudget(packed.bytes)
 		if (this.#totalCacheBytes() + packed.bytes > this.#budget) return
 		this.#snapshots = [packed, ...this.#snapshots]
-			.toSorted((left, right) => right.order - left.order)
-			.slice(0, this.#capacity)
 	}
 
 	// Reports a forward's prompt rate to a `metric` listener as `prefill`, in rows per second, when it

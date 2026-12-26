@@ -22,8 +22,73 @@ import {
 	QWEN35_SEPARATORS,
 } from '../../../setup.js'
 
+// Every leading run of every render fixture's conversation, with thinking on and off.
+const CLOSED_CASES = Object.freeze(
+	QWEN35_RENDERS.flatMap((fixture, rank) =>
+		fixture.messages.flatMap((_, index) =>
+			[true, false].map((think) =>
+				Object.freeze({
+					name: `the first ${index + 1} of render case ${rank + 1} with think ${think}`,
+					messages: Object.freeze(fixture.messages.slice(0, index + 1)),
+					options: Object.freeze({
+						think,
+						...(fixture.tools === undefined ? {} : { tools: fixture.tools }),
+					}),
+				}),
+			),
+		),
+	),
+)
+// The runs a reply follows: their last message is no assistant message.
+const CLOSED_TURN_CASES = Object.freeze(
+	CLOSED_CASES.filter((entry) => entry.messages.at(-1)?.role !== 'assistant'),
+)
+// The runs whose last message is an assistant message, which an open render leaves open.
+const CLOSED_REPLY_CASES = Object.freeze(
+	CLOSED_CASES.filter((entry) => entry.messages.at(-1)?.role === 'assistant'),
+)
+const TURN_END = '<|im_end|>\n'
+
 describe('Qwen35Format', () => {
 	describe('render()', () => {
+		it.each(QWEN35_RENDERS)('writes $name byte for byte with closed false', (fixture) => {
+			const format = new Qwen35Format()
+			const options = {
+				...(fixture.tools === undefined ? {} : { tools: fixture.tools }),
+				...(fixture.think === undefined ? {} : { think: fixture.think }),
+			}
+			expect(format.render(fixture.messages, { ...options, closed: false })).toBe(fixture.expected)
+			expect(format.frame(fixture.messages, { ...options, closed: false })).toStrictEqual(
+				format.frame(fixture.messages, options),
+			)
+		})
+
+		it.each(CLOSED_TURN_CASES)(
+			'ends $name after its last end marker when closed, opening no reply',
+			({ messages, options }) => {
+				const format = new Qwen35Format()
+				const open = format.render(messages, options)
+				const closed = format.render(messages, { ...options, closed: true })
+				const cut = open.lastIndexOf(TURN_END) + TURN_END.length
+				expect(cut).toBeLessThan(open.length)
+				expect(closed).toBe(open.slice(0, cut))
+			},
+		)
+
+		it.each(CLOSED_REPLY_CASES)(
+			'closes the last assistant turn of $name when closed, as an earlier turn is closed',
+			({ messages, options }) => {
+				const format = new Qwen35Format()
+				const next = format.render(
+					[...messages, { id: 'next', role: 'tool', content: 'ok' }],
+					options,
+				)
+				const closed = format.render(messages, { ...options, closed: true })
+				expect(closed).toBe(next.slice(0, next.lastIndexOf('<|im_start|>user\n<tool_response>')))
+				expect(closed).toBe(`${format.render(messages, options)}${TURN_END}`)
+			},
+		)
+
 		it.each(QWEN35_RENDERS)('writes $name byte for byte', (fixture) => {
 			const format = new Qwen35Format()
 			expect(
@@ -286,7 +351,83 @@ describe('Qwen35Format', () => {
 		})
 	})
 
+	describe('frame()', () => {
+		it.each(CLOSED_TURN_CASES)(
+			"frames $name closed as the open frame cut after its last end marker, with the open frame's literal ranges before the cut",
+			({ messages, options }) => {
+				const format = new Qwen35Format()
+				const open = format.frame(messages, options)
+				const closed = format.frame(messages, { ...options, closed: true })
+				const cut = open.text.lastIndexOf(TURN_END) + TURN_END.length
+				expect(cut).toBeLessThan(open.text.length)
+				expect(closed.text).toBe(open.text.slice(0, cut))
+				expect(closed.literal).toStrictEqual(open.literal.filter((range) => range.end <= cut))
+			},
+		)
+
+		it.each(CLOSED_REPLY_CASES)(
+			'frames $name closed as the frame of the same messages and one tool result, up to the end of the assistant turn',
+			({ messages, options }) => {
+				const format = new Qwen35Format()
+				const next = format.frame(
+					[...messages, { id: 'next', role: 'tool', content: 'ok' }],
+					options,
+				)
+				const closed = format.frame(messages, { ...options, closed: true })
+				const cut = next.text.lastIndexOf('<|im_start|>user\n<tool_response>')
+				expect(closed.text).toBe(next.text.slice(0, cut))
+				expect(closed.text.endsWith(TURN_END)).toBe(true)
+				expect(closed.literal).toStrictEqual(next.literal.filter((range) => range.end <= cut))
+			},
+		)
+
+		it.each(CLOSED_TURN_CASES)(
+			"encodes the closed frame of $name as a proper prefix of the open frame's token ids",
+			({ messages, options }) => {
+				const tokenizer = createTokenizer(buildQwen35Metadata('qwen35'))
+				const format = new Qwen35Format()
+				const open = format.frame(messages, options)
+				const closed = format.frame(messages, { ...options, closed: true })
+				const ids = Array.from(tokenizer.encode(open.text, { literal: open.literal }))
+				const head = Array.from(tokenizer.encode(closed.text, { literal: closed.literal }))
+				expect(head.length).toBeGreaterThan(0)
+				expect(head.length).toBeLessThan(ids.length)
+				expect(ids.slice(0, head.length)).toStrictEqual(head)
+			},
+		)
+
+		it.each(CLOSED_REPLY_CASES)(
+			"encodes the closed frame of the messages before the last of $name as a proper prefix of the open frame's token ids",
+			({ messages, options }) => {
+				const tokenizer = createTokenizer(buildQwen35Metadata('qwen35'))
+				const format = new Qwen35Format()
+				const open = format.frame(messages, options)
+				const closed = format.frame(messages.slice(0, -1), { ...options, closed: true })
+				const ids = Array.from(tokenizer.encode(open.text, { literal: open.literal }))
+				const head = Array.from(tokenizer.encode(closed.text, { literal: closed.literal }))
+				expect(head.length).toBeGreaterThan(0)
+				expect(head.length).toBeLessThan(ids.length)
+				expect(ids.slice(0, head.length)).toStrictEqual(head)
+			},
+		)
+	})
+
 	describe('parse()', () => {
+		it('reads a reply after a closed render as it reads one after an open render', () => {
+			const format = new Qwen35Format()
+			const user = [{ id: 'm1', role: 'user' as const, content: 'Hi' }]
+			const prefilled = [...user, { id: 'm2', role: 'assistant' as const, content: 'Hel' }]
+			expect(format.parse(user, { closed: true }).read('Plan.</think>Hi.')).toStrictEqual(
+				format.parse(user).read('Plan.</think>Hi.'),
+			)
+			expect(
+				format.parse(user, { think: false, closed: true }).read('Plan.</think>Hi.'),
+			).toStrictEqual(format.parse(user, { think: false }).read('Plan.</think>Hi.'))
+			expect(format.parse(prefilled, { closed: true }).read('lo.')).toStrictEqual(
+				format.parse(prefilled).read('lo.'),
+			)
+		})
+
 		it('opens the parser in reasoning by default and in content after a prefill or with thinking off', () => {
 			const format = new Qwen35Format()
 			const user = [{ id: 'm1', role: 'user' as const, content: 'Hi' }]

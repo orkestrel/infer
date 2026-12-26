@@ -23375,10 +23375,11 @@ export function computeDeltaStateSizes(architecture: Architecture): readonly [nu
  * A generation reads a prompt of token ids and image embeddings that fills 1 to `limit` − 1 cache
  * rows, as `countSequenceRows` counts them, so one drawn token fits within `limit`, each id a safe
  * integer from 0 to below `architecture.vocabulary`, an `options.limit` that is absent or a
- * positive integer, and an `options.prefix` that is absent or a non-negative integer. An
- * embedding's own shape is the forward's to refuse. The error's `context` holds `rows`, the rows the
- * prompt fills, when that count is out of range; `index`, the first entry that holds no id of the
- * vocabulary; and `limit` and `prefix`, each the option's value, when it is faulty.
+ * positive integer, and an `options.prefix` that is absent, a non-negative integer, or a list of
+ * non-negative integers. An embedding's own shape is the forward's to refuse. The error's `context`
+ * holds `rows`, the rows the prompt fills, when that count is out of range; `index`, the first
+ * entry that holds no id of the vocabulary; and `limit` and `prefix`, each the option's value, when
+ * it is faulty. A faulty list names its first entry that is no non-negative integer.
  *
  * @param sequence - The prompt's token ids and image embeddings
  * @param options - The generation's options
@@ -23400,6 +23401,9 @@ export function checkGeneration(
 	const index = sequence.findIndex(
 		(entry) => typeof entry === 'number' && matchesOutOfVocabulary(entry, architecture.vocabulary),
 	)
+	const prefix: unknown = options.prefix
+	const counts = isArray(prefix) ? prefix : prefix === undefined ? [] : [prefix]
+	const stray = counts.findIndex((count) => !(isNumber(count) && matchesCount(count, 0)))
 	checkFaults(
 		[
 			[
@@ -23420,9 +23424,10 @@ export function checkGeneration(
 			buildLimitFault(options.limit),
 			[
 				{ prefix: options.prefix },
-				options.prefix === undefined ||
-					(isNumber(options.prefix) && matchesCount(options.prefix, 0)),
-				`its prefix is ${renderNumber(options.prefix)}, not a non-negative integer`,
+				stray < 0,
+				isArray(prefix)
+					? `entry ${stray} of its prefix is ${renderNumber(counts[stray])}, not a non-negative integer`
+					: `its prefix is ${renderNumber(prefix)}, not a non-negative integer or a list of them`,
 			],
 		],
 		(named) => `A generation refuses its input: ${named}.`,
@@ -25578,13 +25583,46 @@ export function checkImageChatOptions(
 }
 
 /**
+ * Refuses an image whose grid holds more tokens than an encoder reads in one encode, with the
+ * `ARGUMENT` code.
+ *
+ * @remarks
+ * A grid holds its `columns` times its `rows` tokens. `encodeImageFiles` refuses each file's header
+ * grid with it before it decodes a pixel, and `InferProvider` refuses the same grid with it before
+ * it builds a prompt, so a call that encodes nothing names the fault an encode would. The error's
+ * `context` holds `tokens`, the grid's tokens, and `limit`.
+ *
+ * @param grid - The image's token grid
+ * @param limit - The most image tokens one encode reads
+ *
+ * @example
+ * ```ts
+ * checkImageTokens({ width: 32, height: 32, columns: 8, rows: 8 }, 16) // throws a InferError with the ARGUMENT code
+ * ```
+ */
+export function checkImageTokens(grid: ImageGrid, limit: number): void {
+	const tokens = grid.columns * grid.rows
+	checkFaults(
+		[
+			[
+				{ tokens, limit },
+				tokens <= limit,
+				`the image takes ${tokens} tokens, more than the limit of ${limit}`,
+			],
+		],
+		(named) => `An encoder refuses the image: ${named}.`,
+	)
+}
+
+/**
  * Encodes decoded image file buffers into embedding rows with a vision encoder, in order.
  *
  * @remarks
  * Validates `files`, `encoder`, and optional `decoder` with `ARGUMENT` before reading any file,
- * checks every file's header dimensions and grid token ceiling against `encoder.limit` before
- * decoding pixels, prepares each decoded raster through `prepareImage`, validates each prepared
- * tensor through `checkEncoderImage` before the first encode, and then encodes each tensor in turn.
+ * checks every file's header dimensions and, through `checkImageTokens`, its grid's tokens against
+ * `encoder.limit` before decoding pixels, prepares each decoded raster through `prepareImage`,
+ * validates each prepared tensor through `checkEncoderImage` before the first encode, and then
+ * encodes each tensor in turn.
  * Without `decoder`, each file decodes synchronously through `@orkestrel/image`'s
  * `createRasterDecoder` with `stb_image`-compatible PNG options, and an unrecognized or malformed
  * file refuses with `FORMAT`. With `decoder`, files whose headers `readImageDimensions` cannot parse
@@ -25636,18 +25674,7 @@ export async function encodeImageFiles(
 		try {
 			const { format, width, height } = readImageDimensions(bytes)
 			if (decoder === undefined && format !== 'png' && format !== 'jpeg') continue
-			const grid = computeImageGrid(width, height, encoder.projector)
-			const tokens = grid.columns * grid.rows
-			checkFaults(
-				[
-					[
-						{ tokens, limit: encoder.limit },
-						tokens <= encoder.limit,
-						`the image takes ${tokens} tokens, more than the limit of ${encoder.limit}`,
-					],
-				],
-				(named) => `An encoder refuses the image: ${named}.`,
-			)
+			checkImageTokens(computeImageGrid(width, height, encoder.projector), encoder.limit)
 		} catch (error) {
 			if (isInferError(error)) throw error
 			if (isImageError(error)) {
@@ -25693,11 +25720,49 @@ export async function encodeImageFiles(
 }
 
 /**
+ * Collects the image files a conversation's messages carry, in conversation order, as Ollama
+ * numbers them, reading each image as canonical padded Base64.
+ *
+ * @remarks
+ * `decodeBase64` reads each image's text. A text that is not canonical padded Base64 refuses with
+ * the `ARGUMENT` code, naming each one by its message's id and its index, in `images`. A
+ * conversation without images returns an empty list.
+ *
+ * @param messages - The conversation, in order
+ * @returns One file per image, in conversation order
+ *
+ * @example
+ * ```ts
+ * collectImageFiles([{ id: 'm1', role: 'user', content: 'What is this?', images: [png] }]) // [bytes]
+ * ```
+ */
+export function collectImageFiles(messages: readonly Message[]): readonly Uint8Array[] {
+	const texts = messages.flatMap((message) =>
+		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
+	)
+	const decoded = texts.map(({ text }) => decodeBase64(text))
+	const faults = texts.flatMap(({ message, index }, position) =>
+		decoded[position] === undefined ? [{ message, index }] : [],
+	)
+	checkFaults(
+		[
+			[
+				{ images: faults },
+				faults.length === 0,
+				`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
+			],
+		],
+		(named) => `An infer provider refuses its request: ${named}.`,
+	)
+	return decoded.flatMap((bytes) => (bytes === undefined ? [] : [bytes]))
+}
+
+/**
  * Encodes every image a conversation's messages carry into embedding rows, in conversation order, as
  * Ollama numbers them.
  *
  * @remarks
- * Each image is read as canonical padded Base64 by `decodeBase64` and forwarded to
+ * Each image is read as canonical padded Base64 by `collectImageFiles` and forwarded to
  * `encodeImageFiles`. A text that is not Base64 refuses with the `ARGUMENT` code, naming each one
  * by its message's id and its index, in `images`; the other refusals (`ARGUMENT`, `FORMAT`, and
  * `ABORT`) are `encodeImageFiles`'s, the decoder's, and the encoder's. A conversation without
@@ -25721,25 +25786,7 @@ export async function encodeImages(
 	signal?: AbortSignal,
 	decoder?: ImageDecodeHandler,
 ): Promise<readonly ImageEmbedding[]> {
-	const texts = messages.flatMap((message) =>
-		(message.images ?? []).map((text, index) => ({ message: message.id, index, text })),
-	)
-	const decoded = texts.map(({ text }) => decodeBase64(text))
-	const faults = texts.flatMap(({ message, index }, position) =>
-		decoded[position] === undefined ? [{ message, index }] : [],
-	)
-	checkFaults(
-		[
-			[
-				{ images: faults },
-				faults.length === 0,
-				`the images ${faults.map(({ message, index }) => `${index} of ${quoteFaultText(message)}`).join(', ')} are not canonical Base64 text`,
-			],
-		],
-		(named) => `An infer provider refuses its request: ${named}.`,
-	)
-	const files = decoded.flatMap((bytes) => (bytes === undefined ? [] : [bytes]))
-	return encodeImageFiles(files, encoder, signal, decoder)
+	return encodeImageFiles(collectImageFiles(messages), encoder, signal, decoder)
 }
 
 /**
@@ -26351,6 +26398,38 @@ export function buildImageSequence(
 		const embedding = embeddings[index]
 		return embedding === undefined ? ids : [...ids, open, embedding, close]
 	})
+}
+
+/**
+ * Builds the sequence an infer provider's prompt runs: a framed prompt's token ids with each image's
+ * rows in place of its tag, cut to its last `limit` rows where a limit is given.
+ *
+ * @remarks
+ * `buildImageSequence` builds the sequence from `framed.text` and `framed.literal`, with its
+ * refusals, and `truncateSequence` cuts it. `InferProvider` builds with it both the prompt a turn
+ * generates from and the prompt `measure` counts, so the two hold the same rows. An embedding's
+ * `grid` alone decides the rows it fills, so an embedding whose `values` are empty stands for an
+ * image that has not been encoded.
+ *
+ * @param tokenizer - The base file's tokenizer
+ * @param framed - The rendered prompt and its literal ranges
+ * @param embeddings - The images' rows, in conversation order
+ * @param limit - The most cache rows the sequence keeps, counted from its end. Default: every row
+ * @returns The sequence
+ *
+ * @example
+ * ```ts
+ * buildProviderSequence(tokenizer, { text: '<|im_start|>user\nhi', literal: [] }, [], 4).length // 4
+ * ```
+ */
+export function buildProviderSequence(
+	tokenizer: TokenizerInterface,
+	framed: ChatFormatResult,
+	embeddings: readonly ImageEmbedding[],
+	limit?: number,
+): readonly SequenceEntry[] {
+	const built = buildImageSequence(tokenizer, framed.text, embeddings, framed.literal)
+	return limit === undefined ? built : truncateSequence(built, limit)
 }
 
 /**
@@ -27701,10 +27780,16 @@ export function renderGoValue(value: GoValue): string {
  * ordinary text. If `trust` is `true`, legacy `renderImageTags` runs and `literal` is empty.
  * Default: `false`.
  *
+ * If `closed` is `true`, the text ends with the last message's end marker: no reply is opened, and
+ * a last assistant message is closed as an earlier assistant turn is, not left open. That text is
+ * this package's own cut of the conversation, which Ollama's renderer never writes. Where the last
+ * message is not an assistant message, the open text of the same messages starts with it.
+ *
  * @param messages - The conversation, in order
  * @param tools - The tools the system turn advertises, as `buildGoTool` builds them
  * @param think - If `true`, thinking is on; if `false`, it is off
  * @param trust - If `true`, trust message content and typed image tags; if `false`, bracket untrusted content in `literal` ranges. Default: `false`
+ * @param closed - If `true`, the text ends after the last message and opens no reply; if `false`, it opens the reply. Default: `false`
  * @returns The prompt text and its literal UTF-16 ranges
  *
  * @example
@@ -27718,6 +27803,7 @@ export function buildQwen35Prompt(
 	tools: readonly GoObject[],
 	think: boolean,
 	trust = false,
+	closed = false,
 ): ChatFormatResult {
 	const isLiteral = !trust
 	const entries = messages.map((message, index) => {
@@ -27780,9 +27866,9 @@ export function buildQwen35Prompt(
 	const turns: readonly PromptPart[] = messages.flatMap<PromptPart>((message, index) => {
 		const entry = entries[index] ?? { prefix: '', body: '', full: '' }
 		const last = index === messages.length - 1
-		const prefill = last && message.role === 'assistant'
+		const prefill = last && !closed && message.role === 'assistant'
 		const opening: readonly PromptPart[] =
-			last && !prefill
+			last && !closed && !prefill
 				? [
 						{
 							text: `${QWEN35_TURN_OPEN}assistant\n${think ? '<think>\n' : '<think>\n\n</think>\n\n'}`,
@@ -27872,9 +27958,14 @@ export function buildQwen35Prompt(
  * assistant message is a prefill, left open; otherwise the text ends by opening the assistant's turn,
  * with `<think>` and a line break when thinking is on and an empty think block when it is off.
  *
+ * If `closed` is `true`, the text ends with the last message's end marker instead: no reply is
+ * opened, and a last assistant message is closed as an earlier assistant turn is. That text is this
+ * package's own cut of the conversation, not a render Ollama writes.
+ *
  * @param messages - The conversation, in order
  * @param tools - The tools the system turn advertises, as `buildGoTool` builds them
  * @param think - If `true`, thinking is on; if `false`, it is off
+ * @param closed - If `true`, the text ends after the last message and opens no reply; if `false`, it opens the reply. Default: `false`
  * @returns The prompt text
  *
  * @example
@@ -27887,8 +27978,9 @@ export function renderQwen35Prompt(
 	messages: readonly Message[],
 	tools: readonly GoObject[],
 	think: boolean,
+	closed = false,
 ): string {
-	return buildQwen35Prompt(messages, tools, think, true).text
+	return buildQwen35Prompt(messages, tools, think, true, closed).text
 }
 
 /**

@@ -10879,6 +10879,67 @@ export function createScriptedBackbone(inner: BackboneInterface, reply: string):
 }
 
 /**
+ * Records one generation a replay backbone answered: the prompt it was given, image embeddings
+ * included, and the options beside it.
+ */
+export type ReplayRecord = [
+	prompt: readonly SequenceEntry[],
+	options: GenerationOptions | undefined,
+]
+
+/**
+ * Holds a backbone that answers every generation with one scripted reply, and the recorder of what
+ * each generation was given.
+ */
+export interface ReplayBackbone {
+	/** Holds the backbone, which runs no forward for a generation. */
+	readonly backbone: BackboneInterface
+	/** Records each generation's prompt and options, when its first step is asked for. */
+	readonly generations: RecorderInterface<ReplayRecord>
+}
+
+/**
+ * Records a generation's prompt and options, then generates a fixed run of token ids and ends with
+ * `end`, as `replayTokens` does.
+ *
+ * @param prompt - The prompt the generation was given
+ * @param options - The options beside it
+ * @param tokens - The ids to yield
+ * @param recorder - The recorder the prompt and the options go to
+ * @returns The generation
+ */
+export async function* replayGeneration(
+	prompt: readonly SequenceEntry[],
+	options: GenerationOptions | undefined,
+	tokens: readonly number[],
+	recorder: RecorderInterface<ReplayRecord>,
+): AsyncGenerator<number, GenerationResult> {
+	recorder.handler(prompt, options)
+	return yield* replayTokens(tokens)
+}
+
+/**
+ * Creates a backbone that answers every generation with one scripted reply and records the prompt
+ * and the options it was given, so a proof reads what a consumer names a generation, such as its
+ * `prefix`, where the prompt is too long to forward. Every other call runs on another backbone.
+ *
+ * @param inner - The backbone whose facts and tokenizer the replay backbone carries
+ * @param reply - The text of the scripted reply, encoded with the inner backbone's tokenizer
+ * @returns The replay backbone and its recorder
+ */
+export function createReplayBackbone(inner: BackboneInterface, reply: string): ReplayBackbone {
+	const generations = createRecorder<ReplayRecord>()
+	const tokens = inner.tokenizer.encode(reply)
+	return {
+		generations,
+		backbone: {
+			...createScriptedBackbone(inner, reply),
+			generate: (prompt, options) => replayGeneration(prompt, options, tokens, generations),
+		},
+	}
+}
+
+/**
  * Holds the tiny projector the image chat proofs encode with: 2-pixel patches merged 2 by 2, so each
  * token covers 4 by 4 pixels, writing rows as wide as the tiny hybrid base's `dimension`, through 2
  * blocks, so an encode checks its signal between them.
